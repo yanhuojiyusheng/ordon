@@ -1,6 +1,6 @@
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -482,11 +482,146 @@ export const READ_ONLY_HINT = "空团队首建调研期仅放行只读命令（g
  * 沙箱不可用（非 Linux、没装 bwrap、容器里不许建 user namespace）时返回 `undefined`，
  * 调用方回退到字符串白名单——降级要说出来，不能假装还安全。
  */
-export function sandboxCommand(command: string, cwd?: string): string[] | undefined {
+const NODE_MODULES_EPHEMERAL_SUBDIRS = [".vite-temp", ".vite", ".cache"] as const;
+const MAX_NODE_MODULES_MOUNTS = 4;
+
+let tmpOverlayVerdict: { bwrap: string; ok: boolean } | undefined;
+
+/** 探测本机 bwrap 是否支持无特权 `--tmp-overlay`（bubblewrap >= 0.9 + 内核 unprivileged overlayfs）。 */
+function supportsTmpOverlay(bwrap: string): boolean {
+	if (tmpOverlayVerdict?.bwrap === bwrap) return tmpOverlayVerdict.ok;
+	let ok = false;
+	try {
+		execFileSync(
+			bwrap,
+			[
+				"--ro-bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--tmpfs", "/tmp",
+				"--overlay-src", "/etc",
+				"--tmp-overlay", "/etc",
+				"--chdir", "/",
+				"--die-with-parent",
+				"--",
+				"true",
+			],
+			{ stdio: "ignore", timeout: 5_000 },
+		);
+		ok = true;
+	} catch {
+		ok = false;
+	}
+	tmpOverlayVerdict = { bwrap, ok };
+	return ok;
+}
+
+/** 收集与本条命令相关的项目目录（cwd 向上逐级 + 命令文本里显式引用的 worktree/子目录路径）。 */
+function collectCandidateProjectDirs(target: string, command: string): string[] {
+	const dirs: string[] = [];
+	const seen = new Set<string>();
+	const home = canonicalPath(homedir());
+	const addDir = (candidate: string): void => {
+		const abs = resolve(candidate);
+		if (seen.has(abs)) return;
+		seen.add(abs);
+		dirs.push(abs);
+	};
+
+	let cursor = resolve(target);
+	for (let depth = 0; depth < 6; depth += 1) {
+		addDir(cursor);
+		const parent = dirname(cursor);
+		if (parent === cursor || parent === "/" || canonicalPath(parent) === home) break;
+		cursor = parent;
+	}
+
+	// 兼容审查员在主仓 cwd 里执行 `cd <worktree> && pnpm unit` 或 `vitest --root <worktree>`。
+	const rawTokens = command.match(/(?:'[^']*'|"[^"]*"|[^\s;|&<>()]+)/g) ?? [];
+	for (const raw of rawTokens) {
+		const cleaned = raw.replace(/^['"]|['"]$/g, "");
+		if (!cleaned || cleaned.startsWith("-") || (!cleaned.includes("/") && cleaned !== ".")) continue;
+		const resolved = resolve(target, cleaned);
+		try {
+			if (statSync(resolved).isDirectory()) addDir(resolved);
+		} catch {
+			// 非有效目录 token，忽略。
+		}
+	}
+	return dirs;
+}
+
+/**
+ * 为只读沙箱中的 `node_modules` 生成临时内存挂载参数：
+ * - 优先使用 `--overlay-src <nm> --tmp-overlay <nm>`：整个 `node_modules` 保持底层只读、上层纯内存 tmpfs
+ *   （命令结束即销毁，零落盘），同时解决 Vitest/Vite `.vite-temp`、Jest/ESLint `.cache` 等在新建 worktree
+ *   尚未预建子目录时的 EROFS 报错；
+ * - 旧版 bwrap 或内核不支持 `--tmp-overlay` 时，降级为对已存在的 `.vite-temp` / `.vite` / `.cache`
+ *   真实子目录挂 `--tmpfs`（不存在的不强挂，避免 `--ro-bind / /` 下 `bwrap: Can't mkdir` 崩溃）。
+ */
+export function ephemeralNodeModulesMounts(
+	target: string,
+	command: string,
+	options: { tmpfsCoversTmp: boolean; useTmpOverlay: boolean },
+): string[] {
+	const args: string[] = [];
+	const mounted = new Set<string>();
+	for (const dir of collectCandidateProjectDirs(target, command)) {
+		if (mounted.size >= MAX_NODE_MODULES_MOUNTS) break;
+		const nm = join(dir, "node_modules");
+		let mountPath: string | undefined;
+		try {
+			const st = lstatSync(nm);
+			if (st.isDirectory()) {
+				mountPath = resolve(nm);
+			} else if (st.isSymbolicLink()) {
+				const real = canonicalPath(nm);
+				if (statSync(real).isDirectory()) mountPath = real;
+			}
+		} catch {
+			continue;
+		}
+		if (!mountPath) continue;
+		if (options.tmpfsCoversTmp && isCoveredByTmpfs(mountPath)) continue;
+		const key = canonicalPath(mountPath);
+		if (mounted.has(key)) continue;
+		mounted.add(key);
+
+		if (options.useTmpOverlay) {
+			args.push("--overlay-src", mountPath, "--tmp-overlay", mountPath);
+			continue;
+		}
+		for (const sub of NODE_MODULES_EPHEMERAL_SUBDIRS) {
+			const subPath = join(mountPath, sub);
+			try {
+				if (lstatSync(subPath).isDirectory()) {
+					args.push("--tmpfs", subPath);
+				}
+			} catch {
+				// 子目录不存在或为软链：跳过，避免 ro-bind 下 mkdir 失败。
+			}
+		}
+	}
+	return args;
+}
+
+export function sandboxCommand(
+	command: string,
+	cwd?: string,
+	options?: { useTmpOverlay?: boolean },
+): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
 	if (!bwrap) return undefined;
 	const target = cwd ?? process.cwd();
+	const tmpfsCoversTmp = !covered(target);
+	const nmMounts =
+		target === "/"
+			? []
+			: ephemeralNodeModulesMounts(target, command, {
+					tmpfsCoversTmp,
+					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
+				});
 	return [
 		bwrap,
 		"--ro-bind", "/", "/",
@@ -499,7 +634,8 @@ export function sandboxCommand(command: string, cwd?: string): string[] | undefi
 		// （`--tmpfs /tmp` 会把 cwd 一起遮住，bwrap 直接失败），那种情况就不挂 tmpfs。
 		// 判断要覆盖 `/tmp` 本身和 `TMPDIR` 指到的真实目录（macOS 下是 /var/folders/...），
 		// 不能只匹配 `/tmp/` 前缀：cwd 正好是 `/tmp` 时那样会把它自己盖住。
-		...covered(target) ? [] : ["--tmpfs", "/tmp"],
+		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
+		...nmMounts,
 		"--chdir", target,
 		"--die-with-parent",
 		"--",

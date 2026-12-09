@@ -26,7 +26,7 @@
 		"lint": "biome lint src test scripts",
 		"e2e": "python3 scripts/e2e-tui.py",
 		"dev": "pi -e .",
-		"unit": "vitest run",
+		"unit": "vitest run --configLoader native",
 		"analyze:tokens": "node scripts/analyze-tokens.mjs",
 		"probe:roles": "node scripts/role-probe.mjs",
 		"probe:bili": "node scripts/bili-probe.mjs",
@@ -35,7 +35,7 @@
 		"check:docs": "node scripts/check-docs.mjs",
 		"probe:reply": "node scripts/reply-probe.mjs",
 		"probe:terminal": "node scripts/terminal-probe.mjs",
-		"test": "vitest run",
+		"test": "vitest run --configLoader native",
 		"test:watch": "vitest",
 		"check:strip-types": "node --experimental-strip-types -e \"import('./src/rack/rack-protocol.ts').then(() => import('./src/rack/member-tasks.ts')).then(() => import('./src/rack/model-cost.ts')).then(() => import('./src/rack/model-spec.ts')).then(() => import('./src/rack/trace-extract.ts')).then(() => import('./src/workflow/readonly.ts')).then(() => import('./src/workflow/clone-seed.ts')).then(() => import('./src/rack/worktree-guard.ts'))\""
 	},
