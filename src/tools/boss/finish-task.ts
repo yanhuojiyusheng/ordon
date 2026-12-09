@@ -50,6 +50,7 @@ export function createFinishTaskTool(
 		name: "finish_task",
 		label: "Finish Task",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"验收并正式结单一条或多条真实任务（单条传 taskId，多条传 taskIds 一次批量结清，内部自动先结子单再结父单/boss 根任务；结单时自动归档关联 plan 至报告并从 [TASKS] 移除）。",
 		promptSnippet: "验收结单单条或多条直属子任务，支持传 taskIds 一次批量结清（可含根任务）。",

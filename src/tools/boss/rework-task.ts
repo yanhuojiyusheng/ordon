@@ -24,6 +24,7 @@ export function createReworkTaskTool(
 		name: "rework_task",
 		label: "Rework Task",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			`显式打回指定任务返工：将待验收工单重新激活、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。成员空闲时立即重激活为 active；同一成员已有回合在跑时先落 queued 排队，轮到并切回原 worktree 后才执行。仅用于验收打回返工；若只是询问事实或提醒一句（不想重跑工单），请用 talk；若需求契约本身变更，请用 update_task。`,
 		promptSnippet: `打回指定 taskId 返工并重挂原 worktree（限 ${REWORK_MAX_CHARS} 字，持久化进对方 [TASKS]）。`,

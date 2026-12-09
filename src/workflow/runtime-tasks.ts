@@ -3857,6 +3857,9 @@ export class TaskController {
 		if (this.host.isWriteTask(target)) {
 			await (this.host.dispatchBatch ??= nextTurn().then(() => { this.host.dispatchBatch = undefined; }));
 		}
+		while (active() && !this.host.closing && this.host.worktrees.isSettling?.()) {
+			await this.host.worktrees.waitForSettling();
+		}
 		if (!active() || this.host.closing) {
 			return undefined;
 		}
@@ -3883,8 +3886,17 @@ export class TaskController {
 		// 部门 worker 的写任务一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支：
 		// 否则「只有一个写者」时会直接写根主目录、绕过部门主分支与部长验收。它不落主目录，也就不必等主目录写者。
 		const departmentIsolate = effectiveWriteTask && this.host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
-		while (active() && effectiveWriteTask && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && this.host.mainWriter) {
-			await this.host.mainWriter;
+		while (
+			active() &&
+			!this.host.closing &&
+			(this.host.worktrees.isSettling?.() ||
+				(effectiveWriteTask && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && this.host.mainWriter))
+		) {
+			if (this.host.worktrees.isSettling?.()) {
+				await this.host.worktrees.waitForSettling();
+			} else if (this.host.mainWriter) {
+				await this.host.mainWriter;
+			}
 		}
 		this.host.reload();
 		const member = this.host.team.members[target];

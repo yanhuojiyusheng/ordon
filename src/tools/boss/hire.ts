@@ -71,6 +71,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		name: "hire",
 		label: "Hire",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"批量招募团队成员。按任务难度与缺口配置人力，优先复用已有空闲匹配成员。空团队首批需审批；已有团队招完少于 10 人直接免审入册；满 10 人后单批达现有规模 30%（向上取整）才需审批；超过硬上限会被拒绝。",
 		promptSnippet: "按任务难度与缺口批量招募团队成员（支持 cloneFrom 免重读克隆）。",

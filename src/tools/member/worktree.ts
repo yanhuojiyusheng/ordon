@@ -26,6 +26,7 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 		name: "worktree",
 		label: "Worktree",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"本部门主分支与隔离 git worktree 管理工具：按需建本部门主分支（init），查看 diff（show），将本部门下属/子部门分支合入本部门主分支（merge），拉齐上级基线自解冲突（sync），以及清理无效隔离目录（drop / prune）。严禁将本部门主分支自行合入上级主分支，最终合入由上级验收执行。",
 		promptSnippet: "管理本部门主分支与下属隔离 worktree（init/list/show/merge/sync/drop/prune）。",

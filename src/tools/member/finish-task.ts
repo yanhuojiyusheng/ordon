@@ -28,6 +28,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		name: "finish_task",
 		label: "Finish Task",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"验收并正式结单一条或多条你派出/接管的任务（单条传 taskId，多条传 taskIds 一次批量结清）。结单后会落盘报告、从对方状态块 [TASKS] 删除该任务并重锚最新状态块。",
 		promptSnippet: "验收结单或取消单条（taskId）或多条（taskIds）你本人派出/接管的任务。",

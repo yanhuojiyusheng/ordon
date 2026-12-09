@@ -95,6 +95,7 @@ export function createReportTool(
 		name: "report",
 		label: "Report",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters,

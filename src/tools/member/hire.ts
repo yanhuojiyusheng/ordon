@@ -37,6 +37,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		name: "hire",
 		label: "Hire",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"给本部门批量招人（仅限本部门 worker/reviewer/planner）。优先复用本部门已有空闲成员；遇角色缺口、独立子任务可并行加速但空闲 worker 不足、或跨子模块需隔离上下文时，应主动补员。全队招完少于 10 人免审直接入册；满 10 人后单批达到全队 30%（向上取整，如 10 人时一次招 3 人及以上）才需审批。",
 		promptSnippet: "为本部门按缺口批量招人（支持 cloneFrom 免重读克隆）。",

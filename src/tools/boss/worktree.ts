@@ -50,6 +50,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		name: "worktree",
 		label: "Worktree",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，嵌套部门主分支默认 no-ff 保基线，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
 		promptSnippet: "查看、合并（根默认 squash、嵌套部门默认 no-ff）、丢弃或清理隔离 git worktree。",

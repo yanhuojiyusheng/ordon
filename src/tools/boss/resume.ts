@@ -11,6 +11,7 @@ export function createResumeTool(
 		name: "resume",
 		label: "Resume",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"恢复由 pause 暂停的工作：仅唤醒暂停前在工作的成员（清除旧状态块并重新注入最新 [STEWARD ACTIVE] 状态块），空闲（idle）成员保持 idle。",
 		parameters,

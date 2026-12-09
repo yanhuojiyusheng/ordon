@@ -42,6 +42,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 		name: "update_task",
 		label: "Update Task",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description:
 			"局部修改由你本人派出的未结单任务契约；契约先写入任务账本，对方 [TASKS] 状态块同步仅为尽力而为，未确认送达时对方下一轮/重连或 get_task 仍可读到（若原处于 pending_review 会自动重激活并重挂原 worktree；返工只短时观察，未确认时回执以账本为准）。只传需要改的字段。",
 		promptSnippet: "局部修订你派出的未结单任务契约字段。",

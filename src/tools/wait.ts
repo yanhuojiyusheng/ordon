@@ -43,6 +43,7 @@ export function createWaitTool(
 		name: "wait",
 		label: "Wait",
 		exposure: "model-only",
+		executionMode: "sequential",
 		description: role === "boss"
 			? "单独调用。挂起当前轮，默认 mode=\"any\"（任意任务返回/告警/用户消息立即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。"
 			: "单独调用。挂起当前轮并保留当前任务，默认 mode=\"any\"（任意下属返回或收到回复即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。",

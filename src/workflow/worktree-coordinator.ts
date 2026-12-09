@@ -58,6 +58,9 @@ export class WorktreeCoordinator {
 	private readonly boundWorktrees = new Map<string, { release: () => void; dir: string }>();
 	/** 复位未确认却被新绑定顶替的旧锁：停止时兜底释放，免得永久留在磁盘上。 */
 	private readonly orphanedLocks = new Set<() => void>();
+	/** 串行化并发 `settleWorktree`（merge/drop），并供 `prepareTaskWorkspace` 等待在途合入完成。 */
+	private settleChain: Promise<void> = Promise.resolve();
+	private activeSettles = 0;
 
 	private readonly cwd: string;
 	private readonly paths: StewardPaths;
@@ -75,6 +78,16 @@ export class WorktreeCoordinator {
 
 	boundDirOf(member: string): string | undefined {
 		return this.boundWorktrees.get(member)?.dir;
+	}
+
+	/** 是否有正在执行中的 `settleWorktree`（merge / drop）操作。 */
+	isSettling(): boolean {
+		return this.activeSettles > 0;
+	}
+
+	/** 等待当前在途的 `settleWorktree` 队列全部落定，避免新任务起跑与合并/删树互踩。 */
+	async waitForSettling(): Promise<void> {
+		await this.settleChain;
 	}
 
 	releaseAllLocks(): void {
@@ -539,6 +552,35 @@ export class WorktreeCoordinator {
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
 			/** 操作发起人（见 `precheckSettle`）：仅用于豁免「发起人本人驻留」的目标树，不放宽他人驻留。 */
+			requester?: string;
+			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
+		} = {},
+	): Promise<{ ok: boolean; message: string }> {
+		const prev = this.settleChain;
+		let release!: () => void;
+		this.settleChain = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		this.activeSettles += 1;
+		try {
+			await prev;
+			return await this.executeSettleWorktree(taskId, action, run, options);
+		} finally {
+			this.activeSettles = Math.max(0, this.activeSettles - 1);
+			release();
+		}
+	}
+
+	private async executeSettleWorktree(
+		taskId: string,
+		action: "merge" | "drop",
+		run: () => { ok: boolean; message: string },
+		options: {
+			force?: boolean;
+			mainWriter?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			isMemberActive?: (member: string) => boolean;
 			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
