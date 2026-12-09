@@ -265,6 +265,8 @@ export type RackEvent =
 				name: string;
 				codename?: string;
 				role?: string;
+				department?: string;
+				parentDepartment?: string;
 				persona?: string;
 				model?: string;
 				thinkingLevel?: ThinkingLevel;

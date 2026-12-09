@@ -1274,10 +1274,12 @@ export class RosterController {
 			pending = inputs.map((input) => {
 				const cloneFrom = this.resolveCloneSource(input.cloneFrom, applicant);
 				const cloneFocus = input.cloneFocus?.trim() ? input.cloneFocus.trim().slice(0, 300) : undefined;
+				const parentDepartment = input.parentDepartment?.trim() || undefined;
 				return {
 					...input,
 					role: input.role ?? ("worker" as const),
 					department: (input.department ?? "").trim(),
+					...(parentDepartment ? { parentDepartment } : { parentDepartment: undefined }),
 					...(cloneFrom ? { cloneFrom } : { cloneFrom: undefined }),
 					...(cloneFocus ? { cloneFocus } : { cloneFocus: undefined }),
 				};
@@ -1290,7 +1292,7 @@ export class RosterController {
 		const permission = applicant && this.managedHireBlock(applicant, pending);
 		if (permission) return { ok: false, status: "error", message: permission, members: [] };
 
-		const guard = checkDepartments(this.host.team, pending);
+		const guard = checkDepartments(this.host.team, pending, { maxDepth: this.host.config.maxDepartmentDepth });
 		if (!guard.ok) return { ok: false, status: "error", message: guard.reason, members: [] };
 
 		const verdict = evaluateHire(this.host.team, this.host.config, pending.length);
@@ -1340,8 +1342,40 @@ export class RosterController {
 		}
 		const verdict = authorize(this.host.team, { from: member.name, action: "hire", department: applicant.department });
 		if (!verdict.ok) return verdict.reason ?? "拒绝：原申请人无招聘权限";
-		if (members.some((entry) => !isStaffRole(entry.role) || entry.department !== applicant.department)) {
-			return "拒绝：现任主管只能为本部门招聘 worker、reviewer 或 planner";
+		for (const entry of members) {
+			const targetDept = (entry.department ?? "").trim();
+			const parentDept = (entry.parentDepartment ?? "").trim();
+			if (targetDept === applicant.department) {
+				if (parentDept) {
+					return `拒绝：本部门「${applicant.department}」直属招人不能指定 parentDepartment`;
+				}
+				if (!isStaffRole(entry.role)) {
+					return "拒绝：现任主管只能为本部门招聘 worker、reviewer 或 planner";
+				}
+				continue;
+			}
+			if (!targetDept) {
+				return `拒绝：现任主管只能为本部门「${applicant.department}」或直属子部门招人`;
+			}
+			const existingSub = departmentBy(this.host.team, targetDept);
+			if (existingSub) {
+				if ((existingSub.parent ?? "") !== applicant.department) {
+					return `拒绝：现任主管只能为本部门「${applicant.department}」或直属子部门招人（「${targetDept}」不属于你的直属子部门）`;
+				}
+				if (parentDept && parentDept !== applicant.department) {
+					return `拒绝：直属子部门「${targetDept}」的上级必须为「${applicant.department}」`;
+				}
+				if (!isStaffRole(entry.role) && entry.role !== "manager") {
+					return "拒绝：子部门仅允许招聘 manager、worker、reviewer 或 planner";
+				}
+				continue;
+			}
+			if (parentDept !== applicant.department) {
+				return `拒绝：现任主管新建子部门「${targetDept}」必须挂在本部门「${applicant.department}」下`;
+			}
+			if (!isStaffRole(entry.role) && entry.role !== "manager") {
+				return "拒绝：子部门仅允许招聘 manager、worker、reviewer 或 planner";
+			}
 		}
 		return undefined;
 	}
@@ -1425,7 +1459,7 @@ export class RosterController {
 		const beforeBindings = this.teamBindingMap(team);
 		let added: Member[];
 		try {
-			added = applyHire(team, this.host.paths, pending, hireMembers);
+			added = applyHire(team, this.host.paths, pending, hireMembers, { maxDepth: this.host.config.maxDepartmentDepth });
 		} catch (error) {
 			const reason = (error as Error).message;
 			return request ? this.rejectRequest(request, reason) : { ok: false, status: "error", message: reason, members: [] };
@@ -1463,12 +1497,14 @@ export class RosterController {
 			}
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
+		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" })))];
+		const targetSummary = deptLabels.join(" / ");
 		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
 		const result: HireResult = {
 			ok: true,
 			status: "admitted",
 			requestId: request?.id,
-			message: `hired ${hired.length}: ${who} → ${departmentLabel({ department: pending[0]?.department ?? "" })} (${detail})${cloneSuffix}`,
+			message: `hired ${hired.length}: ${who} → ${targetSummary} (${detail})${cloneSuffix}`,
 			members: hired,
 		};
 		if (rebindNames.length > 0) pendingHireRebinds.set(result, rebindNames);
@@ -1572,11 +1608,11 @@ export class RosterController {
 			if (result.ok && result.status === "admitted") {
 				const directCount = directReportsOf(this.host.team, actor).length;
 				const maxDepth = this.host.config.maxDepartmentDepth;
-				if (directCount > 5) {
+				if (directCount >= 7) {
 					if (actor === "boss" && maxDepth >= 1) {
 						result = {
 							...result,
-							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（>5），建议按职责用 dept({ action: "create", name, manager, members }) 划分部门，再由各部长统筹本部门工作。`,
+							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（≥7），建议按职能用 dept({ action: "create", name, manager, members }) 划分部门（或后续直接用 hire({ departments: [...] }) 按部门建制），再由各部长统筹本部门工作。`,
 						};
 					} else if (actor !== "boss") {
 						const actorMember = this.host.team.members[actor];
@@ -1584,7 +1620,7 @@ export class RosterController {
 						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
 							result = {
 								...result,
-								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（>5），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门以降低管理跨度。`,
+								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（≥7），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门（或后续用 hire({ departments: [...] }) 直接建子部门）以降低管理跨度。`,
 							};
 						}
 					}

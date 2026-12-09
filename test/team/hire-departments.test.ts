@@ -1,0 +1,419 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.js";
+import type { RackEvent } from "../../src/rack/rack-protocol.js";
+
+type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
+import { loadApproval } from "../../src/team/approval.js";
+import { departmentBy } from "../../src/team/department.js";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
+import { createHireTool as createBossHireTool } from "../../src/tools/boss/hire.js";
+import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+const dummyCtx = {} as ExtensionToolContext;
+
+function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
+}
+
+function makeRuntime(
+	dir: string,
+	options: { approve?: boolean; autoApprove?: boolean } = {},
+): StewardRuntime {
+	const rt = new StewardRuntime({
+		cwd: dir,
+		...(options.autoApprove === false
+			? {}
+			: { requestHireApproval: async () => options.approve ?? true }),
+		deliverToBoss: () => {},
+		onChange: () => {},
+	});
+	const internal = rt as unknown as {
+		pool: {
+			rebindRole: () => Promise<boolean>;
+			say: () => Promise<boolean>;
+			setContext: () => Promise<void>;
+		};
+	};
+	internal.pool.rebindRole = async () => true;
+	internal.pool.say = async () => true;
+	internal.pool.setContext = async () => {};
+	return rt;
+}
+
+describe("按部门成组 hire 与直属 7 人软提醒", () => {
+	it("boss hire({ departments, members }) 一次建齐多部门、嵌套子部门与直属成员，且 parentDepartment 跨审批持久化", async () => {
+		const dir = makeTempDir("steward-hire-depts-boss-");
+		const paths = stewardPaths(dir);
+
+		// 先不自动弹窗，验证待审批 JSON 正确持久化 parentDepartment，再批准入册
+		const rt = makeRuntime(dir, { autoApprove: false });
+		try {
+			const bossHire = createBossHireTool(() => rt);
+			const pendingRes = await bossHire.execute(
+				"call-1",
+				{
+					departments: [
+						{
+							name: "研发部",
+							manager: { name: "rd_lead", codename: "老周" },
+							members: [{ name: "rd_w1", codename: "阿岩", role: "worker" }],
+						},
+						{
+							name: "前端部",
+							parent: "研发部",
+							manager: { name: "fe_lead", codename: "小安" },
+							members: [{ name: "fe_w1", codename: "小陆", role: "worker" }],
+						},
+						{
+							name: "质量部",
+							manager: { name: "qa_lead", codename: "老陈" },
+							members: [{ name: "qa_r1", codename: "小满", role: "reviewer" }],
+						},
+					],
+					members: [{ name: "arch", codename: "阿宁", role: "planner" }],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+
+			expect(pendingRes.isError).toBeFalsy();
+			expect(pendingRes.details?.status).toBe("pending");
+
+			const savedApproval = loadApproval(paths);
+			expect(savedApproval?.status).toBe("pending");
+			expect(savedApproval?.members.find((m) => m.name === "fe_lead")?.parentDepartment).toBe("研发部");
+			expect(savedApproval?.members.find((m) => m.name === "fe_w1")?.parentDepartment).toBe("研发部");
+
+			const approved = await rt.approveHire(savedApproval?.id);
+			expect(approved.ok).toBe(true);
+			expect(approved.status).toBe("admitted");
+			expect(approved.members).toHaveLength(7);
+
+			const team = loadTeam(paths);
+			expect(departmentBy(team, "研发部")?.manager).toBe("rd_lead");
+			expect(departmentBy(team, "研发部")?.parent).toBeUndefined();
+			expect(departmentBy(team, "前端部")?.manager).toBe("fe_lead");
+			expect(departmentBy(team, "前端部")?.parent).toBe("研发部");
+			expect(departmentBy(team, "质量部")?.manager).toBe("qa_lead");
+			expect(team.members.rd_lead?.role).toBe("manager");
+			expect(team.members.fe_lead?.role).toBe("manager");
+			expect(team.members.fe_w1?.department).toBe("前端部");
+			expect(team.members.qa_r1?.role).toBe("reviewer");
+			expect(team.members.arch?.department).toBe("");
+			expect(team.members.arch?.role).toBe("planner");
+
+			// 向已有部门补员可省略 manager
+			const expandRes = await bossHire.execute(
+				"call-2",
+				{
+					departments: [
+						{
+							name: "前端部",
+							members: [{ name: "fe_w2", codename: "阿舟", role: "worker" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(expandRes.isError).toBeFalsy();
+			expect(expandRes.details?.status).toBe("admitted");
+			expect(loadTeam(paths).members.fe_w2?.department).toBe("前端部");
+			expect(departmentBy(loadTeam(paths), "前端部")?.parent).toBe("研发部");
+		} finally {
+			rt.stop();
+		}
+	});
+
+	it("boss hire 校验：拒绝空批、拒绝在已有在任部长部门再招 manager、拒绝 dept.members 放 manager、拒绝超最大层级深度", async () => {
+		const dir = makeTempDir("steward-hire-depts-guard-");
+		const rt = makeRuntime(dir, { approve: true });
+		try {
+			const bossHire = createBossHireTool(() => rt);
+
+			// 空批次被拒
+			const emptyRes = await bossHire.execute("c-empty", {}, undefined, undefined, dummyCtx);
+			expect(emptyRes.isError).toBe(true);
+			expect(textOf(emptyRes)).toContain("至少");
+
+			// 空部门项被拒
+			const emptyDept = await bossHire.execute(
+				"c-empty-dept",
+				{ departments: [{ name: "研发部" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(emptyDept.isError).toBe(true);
+			expect(textOf(emptyDept)).toContain("manager 或 members");
+
+			// 超过默认 maxDepartmentDepth=2（3 级部门）被拒
+			const deepRes = await bossHire.execute(
+				"c-deep",
+				{
+					departments: [
+						{ name: "研发部", manager: { name: "m1", codename: "甲一" } },
+						{ name: "前端部", parent: "研发部", manager: { name: "m2", codename: "甲二" } },
+						{ name: "组件组", parent: "前端部", manager: { name: "m3", codename: "甲三" } },
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(deepRes.isError).toBe(true);
+			expect(textOf(deepRes)).toContain("部门层级超出上限");
+
+			// 先合法建立研发部，再尝试向已有在任部长的研发部再招 manager → 被拒
+			const okRes = await bossHire.execute(
+				"c-ok",
+				{
+					departments: [
+						{
+							name: "研发部",
+							manager: { name: "m1", codename: "老周" },
+							members: [{ name: "w1", codename: "阿岩" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(okRes.isError).toBeFalsy();
+
+			const dupMgr = await bossHire.execute(
+				"c-dup-mgr",
+				{
+					departments: [
+						{
+							name: "研发部",
+							manager: { name: "m2", codename: "老李" },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(dupMgr.isError).toBe(true);
+			expect(textOf(dupMgr)).toContain("已有在任部长");
+		} finally {
+			rt.stop();
+		}
+	});
+
+	it("boss hire 工具直属软提醒阈值改为 7：6 人不提醒，第 7 人提醒但不拦截，按部门建制不误报", async () => {
+		const dir = makeTempDir("steward-hire-span-7-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "甲一", role: "worker", department: "" },
+			{ name: "w2", codename: "甲二", role: "worker", department: "" },
+			{ name: "w3", codename: "甲三", role: "worker", department: "" },
+			{ name: "w4", codename: "甲四", role: "worker", department: "" },
+			{ name: "w5", codename: "甲五", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = makeRuntime(dir, { approve: true });
+		try {
+			const bossHire = createBossHireTool(() => rt);
+
+			// 第 6 名直属成员：不触发组织跨度提醒
+			const res6 = await bossHire.execute(
+				"c-6",
+				{ members: [{ name: "w6", codename: "甲六", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res6.isError).toBeFalsy();
+			expect(res6.details?.status).toBe("admitted");
+			expect(textOf(res6)).not.toContain("组织跨度提醒");
+			expect(textOf(res6)).not.toContain("组织建议");
+
+			// 第 7 名直属成员：仍正常入册（软提醒），并附带组织跨度提醒
+			const res7 = await bossHire.execute(
+				"c-7",
+				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res7.isError).toBeFalsy();
+			expect(res7.details?.status).toBe("admitted");
+			expect(textOf(res7)).toContain("组织跨度提醒");
+			expect(textOf(res7)).toContain("7 人");
+
+			// 按 departments 建部招人：没有招无部门直属成员，不追加工具侧直属跨度提醒
+			const deptRes = await bossHire.execute(
+				"c-dept",
+				{
+					departments: [
+						{
+							name: "质量部",
+							manager: { name: "qa_lead", codename: "老陈" },
+							members: [{ name: "qa_r1", codename: "小满", role: "reviewer" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(deptRes.isError).toBeFalsy();
+			expect(deptRes.details?.status).toBe("admitted");
+			expect(textOf(deptRes)).not.toContain("组织跨度提醒");
+		} finally {
+			rt.stop();
+		}
+	});
+
+	it("manager hire({ departments, members })：L1 部长可一次新建/扩编直属子部门，越权跨部与超深度被拒", async () => {
+		const dir = makeTempDir("steward-hire-depts-mgr-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "rd_lead", codename: "老周", role: "manager", department: "研发部" },
+			{ name: "qa_lead", codename: "老陈", role: "manager", department: "质量部" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = makeRuntime(dir, { approve: true });
+		try {
+			const dispatchFor = (actor: { name: string; generation: number }) => {
+				const tool = createMemberHireTool(
+					actor.generation,
+					() => true,
+					async (req) => {
+						if (req.kind !== "delegate") return { ok: false, text: "unexpected rpc" };
+						const outcome = await (
+							rt as unknown as {
+								delivery: {
+									executeDelegate: (
+										who: { name: string; generation: number },
+										event: DelegateEvent,
+										opts?: { fromRpc?: boolean },
+									) => Promise<{ ok: boolean; text: string; details?: Record<string, unknown> }>;
+								};
+							}
+						).delivery.executeDelegate(actor, req, { fromRpc: true });
+						return {
+							ok: outcome.ok,
+							text: outcome.text,
+							details: outcome.details,
+						};
+					},
+				);
+				return tool;
+			};
+
+			const rdTool = dispatchFor({ name: "rd_lead", generation: 1 });
+
+			// L1 部长同批招 1 名本部门直属 + 1 个直属子部门（含子部长和组员）
+			const res1 = await rdTool.execute(
+				"m-1",
+				{
+					members: [{ name: "rd_w1", codename: "阿岩", role: "worker" }],
+					departments: [
+						{
+							name: "前端部",
+							manager: { name: "fe_lead", codename: "小安" },
+							members: [{ name: "fe_w1", codename: "小陆", role: "worker" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res1.isError, textOf(res1)).toBeFalsy();
+			const after1 = loadTeam(paths);
+			expect(after1.members.rd_w1?.department).toBe("研发部");
+			expect(after1.members.fe_lead?.role).toBe("manager");
+			expect(after1.members.fe_lead?.department).toBe("前端部");
+			expect(after1.members.fe_w1?.department).toBe("前端部");
+			expect(departmentBy(after1, "前端部")?.parent).toBe("研发部");
+
+			// L1 部长往已有直属子部门补员（不填 manager）
+			const res2 = await rdTool.execute(
+				"m-2",
+				{
+					departments: [
+						{
+							name: "前端部",
+							members: [{ name: "fe_r1", codename: "小满", role: "reviewer" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res2.isError).toBeFalsy();
+			expect(loadTeam(paths).members.fe_r1?.department).toBe("前端部");
+
+			// L1 部长试图往兄弟部门「质量部」招人 → 拒绝
+			const crossDept = await rdTool.execute(
+				"m-cross",
+				{
+					departments: [
+						{
+							name: "质量部",
+							members: [{ name: "qa_x", codename: "阿七", role: "worker" }],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(crossDept.isError).toBe(true);
+			expect(textOf(crossDept)).toContain("不属于你的直属子部门");
+
+			// L2 子部长（前端部，已达默认 maxDepartmentDepth=2）试图再建三级子部门 → 拒绝
+			const feTool = dispatchFor({ name: "fe_lead", generation: 1 });
+			const tooDeep = await feTool.execute(
+				"m-deep",
+				{
+					departments: [
+						{
+							name: "组件组",
+							manager: { name: "ui_lead", codename: "阿八" },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(tooDeep.isError).toBe(true);
+			expect(textOf(tooDeep)).toContain("部门层级超出上限");
+		} finally {
+			rt.stop();
+		}
+	});
+});

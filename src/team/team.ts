@@ -629,7 +629,16 @@ export function findMember(team: Team, name: string): Member | undefined {
 export function hireMember(
 	team: Team,
 	paths: StewardPaths,
-	input: { name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel },
+	input: {
+		name: string;
+		codename?: string;
+		role: Role;
+		department: string;
+		parentDepartment?: string;
+		manager?: string;
+		model?: string;
+		thinkingLevel?: ThinkingLevel;
+	},
 ): Member {
 	const name = assertSafeName(input.name, "member name");
 	if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
@@ -657,11 +666,19 @@ export function hireMember(
 
 	if (member.department) {
 		let dept = team.departments.find((d) => d.name === member.department);
+		const parentDept = input.parentDepartment?.trim();
 		if (!dept) {
 			// 新部门：部长留空（等 boss 补任），除非这一批里明确带了 manager。
-			dept = { name: member.department, manager: input.manager ?? "", members: [] } satisfies Department;
+			dept = {
+				name: member.department,
+				manager: input.manager ?? "",
+				members: [],
+				...(parentDept ? { parent: parentDept } : {}),
+			} satisfies Department;
 			reviveDepartment(team, member.department);
 			team.departments.push(dept);
+		} else if (!dept.parent && parentDept && parentDept !== dept.name) {
+			dept.parent = parentDept;
 		}
 		if (!dept.members.includes(name)) dept.members.push(name);
 		if (input.manager) dept.manager = input.manager;
@@ -758,7 +775,16 @@ export function validateHireMembers(
 export function hireMembers(
 	team: Team,
 	paths: StewardPaths,
-	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel }>,
+	inputs: Array<{
+		name: string;
+		codename?: string;
+		role: Role;
+		department: string;
+		parentDepartment?: string;
+		manager?: string;
+		model?: string;
+		thinkingLevel?: ThinkingLevel;
+	}>,
 ): Member[] {
 	validateHireMembers(team, paths, inputs);
 	return inputs.map((input) => hireMember(team, paths, input));

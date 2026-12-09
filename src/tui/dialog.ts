@@ -56,8 +56,11 @@ export async function hireApprovalDialog(
 		`雇佣审批 · ${request.id}`,
 		request.reason,
 		...request.members.map((member) => {
+			const deptNote = member.parentDepartment
+				? `${member.parentDepartment}/${departmentLabel(member)}`
+				: departmentLabel(member);
 			const cloneNote = member.cloneFrom ? ` · 克隆自 ${member.cloneFrom}` : "";
-			return `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${departmentLabel(member)}${cloneNote}`;
+			return `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${deptNote}${cloneNote}`;
 		}),
 		"Esc 暂缓 · /steward status 可重新打开",
 	].join("\n");

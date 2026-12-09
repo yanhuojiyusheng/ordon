@@ -414,12 +414,22 @@ export function hireDepartment(team: Team, from: string, requested: string | und
 export function applyHire(
 	team: Team,
 	paths: StewardPaths,
-	inputs: Array<{ name: string; codename?: string; role: Role; department: string; manager?: string; model?: string; thinkingLevel?: ThinkingLevel }>,
+	inputs: Array<{
+		name: string;
+		codename?: string;
+		role: Role;
+		department: string;
+		parentDepartment?: string;
+		manager?: string;
+		model?: string;
+		thinkingLevel?: ThinkingLevel;
+	}>,
 	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
+	options?: { maxDepth?: number },
 ): Member[] {
 	// 落人之前先确认这批不会造出没部长的部门（在这之后抛错会留下半批人）。
 	// 调用方（runtime）通常已经先查过一次，这里兜住直接调用 applyHire 的场景。
-	const guard = checkDepartments(team, inputs);
+	const guard = checkDepartments(team, inputs, options);
 	if (!guard.ok) throw new TeamError(guard.reason, paths.team);
 	const added = hired(team, paths, inputs);
 	// 同一批里带了部长就就地任命：再要求 boss 走一次 /steward dept lead 是多余的一步，

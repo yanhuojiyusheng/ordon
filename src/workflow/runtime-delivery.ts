@@ -1308,7 +1308,17 @@ export class DeliveryController {
 		if (event.hire?.length) {
 			const department = manager.department;
 			const result = await this.host.hire(
-				event.hire.map((member) => ({ ...member, role: (member.role as Role | undefined) ?? "worker", department })),
+				event.hire.map((member) => {
+					const targetDept = member.department?.trim() || department;
+					const explicitParent = member.parentDepartment?.trim();
+					const parentDepartment = explicitParent || (targetDept !== department ? department : undefined);
+					return {
+						...member,
+						role: (member.role as Role | undefined) ?? "worker",
+						department: targetDept,
+						...(parentDepartment ? { parentDepartment } : {}),
+					};
+				}),
 				{ ...actor, department },
 				options?.fromRpc ? { nonBlockingApproval: true } : undefined,
 			);

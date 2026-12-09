@@ -103,6 +103,8 @@ export interface HireInput {
 	codename?: string;
 	role?: Role;
 	department?: string;
+	/** 可选：新建嵌套子部门时的上级部门名（按部门整建制招募时传入）。 */
+	parentDepartment?: string;
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;

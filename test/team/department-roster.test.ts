@@ -873,7 +873,7 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 	}
 });
 
-it("hire 超员提醒：直属人数超过 5 人时提示建部门/子部门，已达层级上限不误报", async () => {
+it("hire 超员提醒：直属人数达 7 人时提示建部门/子部门，已达层级上限不误报", async () => {
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-hire-hint-")));
 	try {
 		const paths = stewardPaths(dir);
@@ -884,6 +884,7 @@ it("hire 超员提醒：直属人数超过 5 人时提示建部门/子部门，�
 			{ name: "d2", codename: "甲二", role: "worker", department: "" },
 			{ name: "d3", codename: "甲三", role: "worker", department: "" },
 			{ name: "d4", codename: "甲四", role: "worker", department: "" },
+			{ name: "d5", codename: "甲五", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -897,22 +898,22 @@ it("hire 超员提醒：直属人数超过 5 人时提示建部门/子部门，�
 		inner(rt).pool.say = async () => true;
 		inner(rt).pool.setContext = async () => {};
 		try {
-			// 第 5 人：正好 5 人，不触发提醒
-			const h5 = await rt.hire([{ name: "d5", codename: "甲五", role: "worker", department: "" }]);
-			expect(h5.ok && !msgOf(h5).includes("组织建议"), `直属 5 人不应触发超员提醒：${msgOf(h5)}`).toBeTruthy();
-			// 第 6 人：超过 5 人，触发 boss 建部建议
+			// 第 6 人：未达 7 人阈值，不触发提醒
 			const h6 = await rt.hire([{ name: "d6", codename: "甲六", role: "worker", department: "" }]);
-			expect(h6.ok && msgOf(h6).includes("组织建议") && msgOf(h6).includes("dept"), `直属 6 人应提示用 dept 建部：${msgOf(h6)}`).toBeTruthy();
+			expect(h6.ok && !msgOf(h6).includes("组织建议"), `直属 6 人不应触发超员提醒：${msgOf(h6)}`).toBeTruthy();
+			// 第 7 人：达到 7 人阈值，触发 boss 建部建议
+			const h7 = await rt.hire([{ name: "d7", codename: "甲七", role: "worker", department: "" }]);
+			expect(h7.ok && msgOf(h7).includes("组织建议") && msgOf(h7).includes("dept"), `直属 7 人应提示用 dept 建部：${msgOf(h7)}`).toBeTruthy();
 
-			// 建一级部 eng，L1 部长扩编到直属 6 人 → 触发子部门建议
-			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6"] });
+			// 建一级部 eng，L1 部长扩编到直属 7 人 → 触发子部门建议
+			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
 			const l1Hire = await rt.hire(
 				[{ name: "e1", codename: "乙一", role: "worker", department: "eng" }],
 				{ name: "d1", generation: 1, department: "eng" },
 			);
-			expect(l1Hire.ok && msgOf(l1Hire).includes("组织建议") && msgOf(l1Hire).includes("子部门"), `一级部长直属超 5 人应提示划分子部门：${msgOf(l1Hire)}`).toBeTruthy();
+			expect(l1Hire.ok && msgOf(l1Hire).includes("组织建议") && msgOf(l1Hire).includes("子部门"), `一级部长直属达 7 人应提示划分子部门：${msgOf(l1Hire)}`).toBeTruthy();
 
-			// 建二级部 cache，L2 部长满 6 人（已达 maxDepartmentDepth=2）不误报划分子部门
+			// 建二级部 cache，L2 部长满 7 人（已达 maxDepartmentDepth=2）不误报划分子部门
 			await rt.createDepartment("cache", "d2", { parent: "eng" });
 			const l2Hire = await rt.hire(
 				[
@@ -922,6 +923,7 @@ it("hire 超员提醒：直属人数超过 5 人时提示建部门/子部门，�
 					{ name: "c4", codename: "丙四", role: "worker", department: "cache" },
 					{ name: "c5", codename: "丙五", role: "worker", department: "cache" },
 					{ name: "c6", codename: "丙六", role: "worker", department: "cache" },
+					{ name: "c7", codename: "丙七", role: "worker", department: "cache" },
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);

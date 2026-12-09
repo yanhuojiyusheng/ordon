@@ -14,6 +14,8 @@ export interface HireRequestMember {
 	codename?: string;
 	role: Role;
 	department: string;
+	/** 可选：新建嵌套子部门时的上级部门名（按部门整建制招募时携带）。 */
+	parentDepartment?: string;
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
@@ -69,6 +71,9 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		// 缺部门 = 直属 boss（空串）。这里不能填 "general"：那个兜底部门已经退役，
 		// 填它会让批准时被 `assertDepartmentName()` 当非法部门名整批拒掉。
 		department: typeof raw.department === "string" ? raw.department.trim() : "",
+		...(typeof raw.parentDepartment === "string" && raw.parentDepartment.trim()
+			? { parentDepartment: raw.parentDepartment.trim() }
+			: {}),
 		...(typeof raw.persona === "string" && raw.persona ? { persona: raw.persona } : {}),
 		...(typeof raw.model === "string" && raw.model.trim() ? { model: raw.model.trim() } : {}),
 		...(isThinkingLevel(raw.thinkingLevel) ? { thinkingLevel: raw.thinkingLevel } : {}),

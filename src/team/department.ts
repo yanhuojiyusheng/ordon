@@ -469,12 +469,23 @@ export function appointManager(
  */
 export function checkDepartments(
 	team: Team,
-	pending: ReadonlyArray<{ name: string; role: Role; department?: string }>,
+	pending: ReadonlyArray<{ name: string; role: Role; department?: string; parentDepartment?: string }>,
+	options?: { maxDepth?: number },
 ): { ok: true } | { ok: false; reason: string } {
+	const maxDepth = Math.max(1, Math.floor(options?.maxDepth ?? DEFAULT_CONFIG.maxDepartmentDepth));
 	const fresh = new Map<string, boolean>();
+	const freshParents = new Map<string, string | undefined>();
+	const batchManagersByDept = new Map<string, number>();
+
 	for (const entry of pending) {
 		const raw = (entry.department ?? "").trim();
-		if (!raw) continue;
+		const rawParent = (entry.parentDepartment ?? "").trim();
+		if (!raw) {
+			if (rawParent) {
+				return { ok: false, reason: "拒绝：未指定 department 时不能单独指定 parentDepartment" };
+			}
+			continue;
+		}
 		// 入册入口（runtime-roster / authz）只走这里，必须和建部共用同一套名字校验：
 		// 原型键会当字典键破坏 handover 数据；换行会截断 rolePrompt 身份行、把面板一行撑成两行。
 		let dept: string;
@@ -484,7 +495,50 @@ export function checkDepartments(
 			if (!(error instanceof TeamError)) throw error;
 			return { ok: false, reason: error.message.replace(/ \(\)$/, "") };
 		}
-		if (departmentBy(team, dept)) continue;
+		if (entry.role === "manager") {
+			const count = (batchManagersByDept.get(dept) ?? 0) + 1;
+			if (count > 1) {
+				return { ok: false, reason: `部门「${dept}」只能指定一名部长（role: "manager"）` };
+			}
+			batchManagersByDept.set(dept, count);
+		}
+
+		const existing = departmentBy(team, dept);
+		if (existing) {
+			if (rawParent && rawParent !== (existing.parent ?? "")) {
+				return {
+					ok: false,
+					reason: `部门「${dept}」已存在且隶属「${existing.parent ?? "boss 直属"}」，不能在 hire 中改挂到「${rawParent}」`,
+				};
+			}
+			if (entry.role === "manager" && existing.manager && team.members[existing.manager]) {
+				return {
+					ok: false,
+					reason: `部门「${dept}」已有在任部长（${existing.manager}），不能再招入新 manager；更换部长请调 dept({ action: "lead" })`,
+				};
+			}
+			continue;
+		}
+
+		if (rawParent) {
+			let parentName: string;
+			try {
+				parentName = assertDepartmentName(rawParent);
+			} catch (error) {
+				if (!(error instanceof TeamError)) throw error;
+				return { ok: false, reason: error.message.replace(/ \(\)$/, "") };
+			}
+			if (parentName === dept) {
+				return { ok: false, reason: `部门「${dept}」不能将自身设为上级部门` };
+			}
+			if (freshParents.has(dept) && freshParents.get(dept) !== parentName) {
+				return { ok: false, reason: `同一批次中部门「${dept}」的上级部门 parent 不一致` };
+			}
+			freshParents.set(dept, parentName);
+		} else if (!freshParents.has(dept)) {
+			freshParents.set(dept, undefined);
+		}
+
 		const hasManager = pending.some((p) => (p.department ?? "").trim() === dept && p.role === "manager");
 		// 整批只招一个人、且它是工人：允许（他成为这个部门的第一位成员，部长等 boss 补任）。
 		// 为什么不用「必须同批带部长」一刀切：boss 常见的路径就是先招一个干活的人，
@@ -498,6 +552,36 @@ export function checkDepartments(
 			return {
 				ok: false,
 				reason: `新建部门「${dept}」必须同批带一名部长（role: "manager"）：没有部长的部门收不了汇报，也没人管它的事。或者先把 department 留空，让他直属 boss`,
+			};
+		}
+	}
+	// 校验新建子部门的父部门存在性、无环与最大层级深度。
+	for (const [dept, parentName] of freshParents) {
+		if (!parentName) continue;
+		const seen = new Set<string>([dept]);
+		let depth = 1;
+		let cur: string | undefined = parentName;
+		while (cur) {
+			if (seen.has(cur)) {
+				return { ok: false, reason: `部门层级存在循环引用：${dept} → ${cur}` };
+			}
+			seen.add(cur);
+			const existingParent = departmentBy(team, cur);
+			if (existingParent) {
+				depth += departmentDepth(team, existingParent.name);
+				break;
+			}
+			if (freshParents.has(cur)) {
+				depth += 1;
+				cur = freshParents.get(cur);
+				continue;
+			}
+			return { ok: false, reason: `父部门不存在：${cur}（新建子部门「${dept}」时父部门必须已存在或在同批中一并创建）` };
+		}
+		if (depth > maxDepth) {
+			return {
+				ok: false,
+				reason: `部门层级超出上限：最多允许 ${maxDepth} 级部门（含 boss 共 ${maxDepth + 1} 级管理层），不能在「${parentName}」下再建子部门「${dept}」`,
 			};
 		}
 	}
