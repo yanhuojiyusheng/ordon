@@ -169,6 +169,15 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			await runStewardCommand("settings set hireApprovalMinSize 15", deps as unknown as CommandDeps);
 			expect(rt.config.hireApprovalMinSize, "hireApprovalMinSize 应热更新为 15").toBe(15);
 
+			await runStewardCommand("settings set directSpanRemindThreshold 9", deps as unknown as CommandDeps);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold 应热更新为 9").toBe(9);
+
+			await runStewardCommand("settings set directSpanRemindThreshold off", deps as unknown as CommandDeps);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold off 应置为 0").toBe(0);
+
+			await runStewardCommand("settings set directSpanRemindThreshold 7", deps as unknown as CommandDeps);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold 应恢复为 7").toBe(7);
+
 			await runStewardCommand("settings set managerModels.1 anthropic/claude-opus-4-6", deps as unknown as CommandDeps);
 			await runStewardCommand("settings set managerModels.2 openai/gpt-5.3-codex", deps as unknown as CommandDeps);
 			await runStewardCommand("settings set managerThinking.2 medium", deps as unknown as CommandDeps);
@@ -189,6 +198,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			expect(
 				notices.at(-1)?.msg.includes("Steward Active Settings") &&
 					notices.at(-1)?.msg.includes("hireApprovalMinSize") &&
+					notices.at(-1)?.msg.includes("directSpanRemindThreshold") &&
 					notices.at(-1)?.msg.includes("memberCompaction.bili") &&
 					notices.at(-1)?.msg.includes("cloneInlineTokenLimit"),
 				`默认英文 plain 摘要应列出关键配置项：${notices.at(-1)?.msg}`,
@@ -266,8 +276,17 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			comp.handleInput("\r");
 			expect(rt.config.hireApprovalMinSize, "纯数字输入应过滤非数字字符并提交 24").toBe(24);
 
-			// 向上移到「角色与分级部长模型」（index 13 -> index 9，4 次 ↑），按 Enter 打开多级部长子菜单
-			for (let i = 0; i < 4; i += 1) comp.handleInput("\x1b[A");
+			// 再向下 2 格到「划分部门直属提醒人数」（index 13 -> index 15），测 ←/→ 步进
+			comp.handleInput("\x1b[B");
+			comp.handleInput("\x1b[B");
+			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "光标应落在划分部门直属提醒人数项").toBeTruthy();
+			comp.handleInput("\x1b[C");
+			expect(rt.config.directSpanRemindThreshold, "右方向键应步进 +1 (7 -> 8)").toBe(8);
+			comp.handleInput("\x1b[D");
+			expect(rt.config.directSpanRemindThreshold, "左方向键应步进 -1 (8 -> 7)").toBe(7);
+
+			// 向上移到「角色与分级部长模型」（index 15 -> index 9，6 次 ↑），按 Enter 打开多级部长子菜单
+			for (let i = 0; i < 6; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");
 			expect(

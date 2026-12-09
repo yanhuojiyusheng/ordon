@@ -90,9 +90,6 @@ import { inspectWorktreeValidity, type WorktreeRecord } from "./worktree.js";
 /** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
-/** 触发 steward 系统身份主动提醒划分部门的直属下属人数阈值（严格大于该值，即 ≥ 7 人）。 */
-const DIRECT_SPAN_PROMPT_THRESHOLD = 6;
-
 /** hire 入册时被新部长改变绑定的留守成员；publishHireResult 同步返回后再异步重绑。 */
 const pendingHireRebinds = new WeakMap<HireResult, string[]>();
 
@@ -1608,11 +1605,12 @@ export class RosterController {
 			if (result.ok && result.status === "admitted") {
 				const directCount = directReportsOf(this.host.team, actor).length;
 				const maxDepth = this.host.config.maxDepartmentDepth;
-				if (directCount >= 7) {
+				const remindThreshold = this.host.config.directSpanRemindThreshold;
+				if (remindThreshold > 0 && directCount >= remindThreshold) {
 					if (actor === "boss" && maxDepth >= 1) {
 						result = {
 							...result,
-							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（≥7），建议按职能用 dept({ action: "create", name, manager, members }) 划分部门（或后续直接用 hire({ departments: [...] }) 按部门建制），再由各部长统筹本部门工作。`,
+							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（≥${remindThreshold}），建议按职能用 dept({ action: "create", name, manager, members }) 划分部门（或后续直接用 hire({ departments: [...] }) 按部门建制），再由各部长统筹本部门工作。`,
 						};
 					} else if (actor !== "boss") {
 						const actorMember = this.host.team.members[actor];
@@ -1620,13 +1618,13 @@ export class RosterController {
 						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
 							result = {
 								...result,
-								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（≥7），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门（或后续用 hire({ departments: [...] }) 直接建子部门）以降低管理跨度。`,
+								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（≥${remindThreshold}），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门（或后续用 hire({ departments: [...] }) 直接建子部门）以降低管理跨度。`,
 							};
 						}
 					}
-				}
-				if (options?.notifyDirectSpan !== false && directCount > DIRECT_SPAN_PROMPT_THRESHOLD) {
-					this.notifyDirectSpanOverflow(actor, directCount, maxDepth);
+					if (options?.notifyDirectSpan !== false) {
+						this.notifyDirectSpanOverflow(actor, directCount, maxDepth, remindThreshold);
+					}
 				}
 			}
 		}
@@ -1635,18 +1633,19 @@ export class RosterController {
 	}
 
 	/**
-	 * 当某负责人（boss 或尚未触达层级上限的部长）经 hire 后直属下属超过 6 人且存在未划入部门的直属成员时，
+	 * 当某负责人（boss 或尚未触达层级上限的部长）经 hire 后直属下属达到配置阈值（默认 7 人）且存在未划入部门的直属成员时，
 	 * 以 steward 系统身份直接向该模型投递划分部门提醒（最好全部纳入部门，如非必要才保留部分直属下属）。
 	 */
-	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number): void {
+	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number, remindThreshold: number): void {
 		if (this.host.stopped || this.host.closing) return;
+		const thresholdLabel = remindThreshold >= 2 ? `超过 ${remindThreshold - 1} 人` : "达到 1 人";
 		if (actor === "boss") {
 			if (maxDepth < 1) return;
 			const unassignedDirect = membersOf(this.host.team, "");
 			if (unassignedDirect.length === 0) return;
 			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
 			const prompt =
-				`[组织跨度提醒] 本次 hire 后你的直属下属已超过 6 人（共 ${directCount} 人，其中未划入部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
+				`[组织跨度提醒] 本次 hire 后你的直属下属已${thresholdLabel}（共 ${directCount} 人，其中未划入部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
 				`请立即考虑将已有成员按常驻职能划分部门（使用 dept({ action: "create", name, manager, members }) 建部并任命部长，或用 dept({ action: "move", ... }) 归并至已有部门，禁用代码模块名作部门名）：` +
 				`最好将全部成员纳入对应部门统一管理，如非有必要才保留部分直属下属。`;
 			this.host.emitViz({
@@ -1654,7 +1653,7 @@ export class RosterController {
 				from: "system",
 				to: "boss",
 				messageKind: "system",
-				summary: `直属下属超过 6 人（${directCount} 人），提醒划分部门`,
+				summary: `直属下属${thresholdLabel}（${directCount} 人），提醒划分部门`,
 			});
 			this.host.deliverBossDirect(messageFrom("steward", prompt), true);
 			return;
@@ -1667,7 +1666,7 @@ export class RosterController {
 		if (unassignedDirect.length === 0) return;
 		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
 		const prompt =
-			`[组织跨度提醒] 本次 hire 后你在「${actorDept}」的直属下属已超过 6 人（共 ${directCount} 人，其中未划入子部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
+			`[组织跨度提醒] 本次 hire 后你在「${actorDept}」的直属下属已${thresholdLabel}（共 ${directCount} 人，其中未划入子部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
 			`请立即考虑将已有成员按职能划分子部门（使用 dept({ action: "create", name, manager, members }) 建子部门并任命子部长，或用 dept({ action: "move", ... }) 归并至已有子部门）：` +
 			`最好将全部成员纳入对应子部门统一管理，如非有必要才保留部分直属下属。`;
 		this.host.emitViz({
@@ -1676,7 +1675,7 @@ export class RosterController {
 			to: actor,
 			messageKind: "system",
 			department: actorDept,
-			summary: `「${actorDept}」直属下属超过 6 人（${directCount} 人），提醒划分子部门`,
+			summary: `「${actorDept}」直属下属${thresholdLabel}（${directCount} 人），提醒划分子部门`,
 		});
 		void this.host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
 	}

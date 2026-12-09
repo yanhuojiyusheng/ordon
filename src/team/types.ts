@@ -237,6 +237,8 @@ export interface StewardConfig {
 	maxTeamSize: number;
 	/** Maximum nested department depth (default 2: boss -> L1 dept -> L2 sub-dept -> staff, 3 management tiers). */
 	maxDepartmentDepth: number;
+	/** Direct-report count that triggers soft reminders to organize into departments (default 7; 0 = Off). */
+	directSpanRemindThreshold: number;
 	/** Minimum resulting team size at which expansion batches are subject to growth approval (default 10; < threshold auto-approved). */
 	hireApprovalMinSize: number;
 	/** Fractional growth requiring approval when the resulting team reaches hireApprovalMinSize (ceil(current * ratio)). */
@@ -320,6 +322,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	rackSize: 6,
 	maxTeamSize: 30,
 	maxDepartmentDepth: 2,
+	directSpanRemindThreshold: 7,
 	hireApprovalMinSize: 10,
 	growthApprovalThreshold: 0.3,
 	absoluteApprovalThreshold: 9,

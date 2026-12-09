@@ -67,10 +67,17 @@ it("settings/cli-duration：其它数值分支同样不做 NaN 静默放行（�
 		["maxTeamSize", "2.5"],
 		["maxDepartmentDepth", "-1"],
 		["hireApprovalMinSize", "abc"],
+		["directSpanRemindThreshold", "abc"],
+		["directSpanRemindThreshold", "-1"],
+		["directSpanRemindThreshold", "3.5"],
 		["memberCompaction.maxTokens", "abc"],
 		["cloneInlineTokenLimit", "abc"],
 	] as const) {
 		const res = parseSettingCliAssignment(key, value);
 		expect(res.ok, `${key}=${value} 必须拒绝`).toBe(false);
 	}
+	const validSpan = parseSettingCliAssignment("directSpanRemindThreshold", "9");
+	expect(validSpan.ok && validSpan.patch.directSpanRemindThreshold === 9).toBe(true);
+	const offSpan = parseSettingCliAssignment("directSpanRemindThreshold", "off");
+	expect(offSpan.ok && offSpan.patch.directSpanRemindThreshold === 0).toBe(true);
 });

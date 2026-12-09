@@ -1422,7 +1422,9 @@ export default function (pi: ExtensionAPI) {
 		const isExplicitUserMessage = isUserTurn && (!userPrompt || userPrompt.startsWith("[from user]\n"));
 		if (pendingTaskStaffing && isExplicitUserMessage && runtime) {
 			pendingTaskStaffing = false;
-			const staffing = buildTaskStaffingPrompt(runtime.reload());
+			const staffing = buildTaskStaffingPrompt(runtime.reload(), {
+				directSpanRemindThreshold: runtime.config.directSpanRemindThreshold,
+			});
 			return {
 				...(promptResult ?? {}),
 				message: {

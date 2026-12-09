@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
+import { buildTaskStaffingPrompt } from "../../src/prompts/boss.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
 
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
@@ -412,6 +413,67 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(tooDeep.isError).toBe(true);
 			expect(textOf(tooDeep)).toContain("部门层级超出上限");
+		} finally {
+			rt.stop();
+		}
+	});
+
+	it("directSpanRemindThreshold 可热配置：自定义阈值 4 提前提醒，设为 0 关闭全部直属提醒，建制指引同步反映", async () => {
+		const dir = makeTempDir("steward-hire-span-config-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "甲一", role: "worker", department: "" },
+			{ name: "w2", codename: "甲二", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = makeRuntime(dir, { approve: true });
+		try {
+			const bossHire = createBossHireTool(() => rt);
+
+			// 1) 热更新阈值为 4：第 3 人不提醒，第 4 人触发提醒
+			rt.updateConfig({ directSpanRemindThreshold: 4 });
+			expect(rt.config.directSpanRemindThreshold).toBe(4);
+			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 4 })).toContain("达 4 人");
+
+			const res3 = await bossHire.execute(
+				"cfg-3",
+				{ members: [{ name: "w3", codename: "甲三", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res3.isError).toBeFalsy();
+			expect(textOf(res3)).not.toContain("组织跨度提醒");
+			expect(textOf(res3)).not.toContain("组织建议");
+
+			const res4 = await bossHire.execute(
+				"cfg-4",
+				{ members: [{ name: "w4", codename: "甲四", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res4.isError).toBeFalsy();
+			expect(textOf(res4)).toContain("组织跨度提醒");
+			expect(textOf(res4)).toContain("4 人");
+
+			// 2) 热更新阈值为 0（关闭提醒）：继续招到第 5 人不再出现任何组织提醒
+			rt.updateConfig({ directSpanRemindThreshold: 0 });
+			expect(rt.config.directSpanRemindThreshold).toBe(0);
+			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("达 7 人");
+
+			const res5 = await bossHire.execute(
+				"cfg-5",
+				{ members: [{ name: "w5", codename: "甲五", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res5.isError).toBeFalsy();
+			expect(textOf(res5)).not.toContain("组织跨度提醒");
+			expect(textOf(res5)).not.toContain("组织建议");
 		} finally {
 			rt.stop();
 		}

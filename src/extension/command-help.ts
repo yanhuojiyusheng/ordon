@@ -310,7 +310,7 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			"交互界面沿用 Pi 原生 `/settings` 风格（默认英文界面、支持 `language` 切换 `en`/`zh`；直接输入搜索、↑↓ 选择、`←`/`→` 调数值或双向切换、Enter 弹出纯数字输入框或子菜单、Esc 返回）。",
-			"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型与思考强度（`managerModels.<level>` / `managerThinking.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking`、扩编审批起始人数（`hireApprovalMinSize`，默认 10）与增幅比例、团队人数/层级、超时项与视图动效。",
+			"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型与思考强度（`managerModels.<level>` / `managerThinking.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking`、扩编审批起始人数（`hireApprovalMinSize`，默认 10）与增幅比例、划分部门直属提醒人数（`directSpanRemindThreshold`，默认 7，0 关闭）、团队人数/层级、超时项与视图动效。",
 			"所有改动实时原子写入所选层级（全局/项目/团队）的 `config.json` 并原地热生效：Boss `codemode` 与全局策略立刻生效，受影响的成员会话不打断在途回合、在下次派活或重连时自动按新配置重建。",
 		],
 		examples: [

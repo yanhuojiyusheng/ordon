@@ -1,11 +1,9 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { THINKING_LEVELS } from "../../team/types.js";
+import { DEFAULT_CONFIG, THINKING_LEVELS } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
-
-const DIRECT_SPAN_WARN_THRESHOLD = 7;
 
 const basePersonFields = {
 	name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
@@ -209,10 +207,12 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 
 			let text = result.message;
 			const canCreateDept = (runtime.config?.maxDepartmentDepth ?? 1) >= 1;
+			const remindThreshold =
+				runtime.config?.directSpanRemindThreshold ?? DEFAULT_CONFIG.directSpanRemindThreshold;
 			const hiredDirect = flattened.inputs.some((m) => !m.department?.trim());
-			if (result.ok && result.status === "admitted" && canCreateDept && hiredDirect) {
+			if (result.ok && result.status === "admitted" && canCreateDept && hiredDirect && remindThreshold > 0) {
 				const directMembers = runtime.directMembers?.() ?? [];
-				if (directMembers.length >= DIRECT_SPAN_WARN_THRESHOLD) {
+				if (directMembers.length >= remindThreshold) {
 					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join("、");
 					const reminder = `[组织跨度提醒] 当前无部门直属成员已达 ${directMembers.length} 人（${list}）。建议调 dept({ action: "create", name, manager, members }) 按职能（如研发部/质量部，禁用代码模块名）建部并任命部长，将同职能直属成员一并划入，或后续直接用 hire({ departments: [...] }) 按部门建制。`;
 					text = text.includes("\n[组织建议] ")

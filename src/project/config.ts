@@ -228,6 +228,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		rackSize: pickNumber("rackSize", 1, true),
 		maxTeamSize: pickNumber("maxTeamSize", 1, true),
 		maxDepartmentDepth: pickNumber("maxDepartmentDepth", 1, true),
+		directSpanRemindThreshold: pickNumber("directSpanRemindThreshold", 0, true),
 		hireApprovalMinSize: pickNumber("hireApprovalMinSize", 1, true),
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
@@ -347,6 +348,7 @@ export interface ConfigPatch {
 	rackSize?: number;
 	maxTeamSize?: number;
 	maxDepartmentDepth?: number;
+	directSpanRemindThreshold?: number;
 	hireApprovalMinSize?: number;
 	growthApprovalThreshold?: number;
 	stallTimeoutMs?: number;
@@ -414,6 +416,7 @@ export function patchConfigFile(
 		"rackSize",
 		"maxTeamSize",
 		"maxDepartmentDepth",
+		"directSpanRemindThreshold",
 		"hireApprovalMinSize",
 		"growthApprovalThreshold",
 		"stallTimeoutMs",

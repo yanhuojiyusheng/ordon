@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentFile, projectStewardRoot, type StewardPaths } from "../project/paths.js";
 import { departmentOf, membersOf } from "../team/department.js";
-import type { Team } from "../team/types.js";
+import { DEFAULT_CONFIG, type Team } from "../team/types.js";
 import { readPromptTemplate } from "./template.js";
 
 /** boss 的内置系统提示词（聚焦团队控制与交付把关，始终由代码注入）。 */
@@ -50,14 +50,25 @@ export function buildBossPrompt(paths?: StewardPaths): string {
 	return custom ? `${BOSS_PROMPT}\n\n## 项目补充说明\n\n${custom}` : BOSS_PROMPT;
 }
 
+function applyDirectSpanThreshold(text: string, threshold?: number): string {
+	if (threshold === undefined || threshold === DEFAULT_CONFIG.directSpanRemindThreshold) return text;
+	if (threshold <= 0) {
+		return text.replace(" / 规模或直属达 7 人", "").replace("在岗直属达 7 人或", "");
+	}
+	return text.replaceAll("达 7 人", `达 ${Math.floor(threshold)} 人`);
+}
+
 /**
  * 按当前花名册生成 `/steward <任务>` 单次下发的团队建制指引：
  * - 花名册为空：注入按任务难度三档招募与按职能建部的完整指引；
  * - 已有成员：概括现有直属/部门编制，引导 boss 评估新增需求是否需复用、补员或建部。
  */
-export function buildTaskStaffingPrompt(team: Team): string {
+export function buildTaskStaffingPrompt(
+	team: Team,
+	options?: { directSpanRemindThreshold?: number },
+): string {
 	const members = Object.values(team.members);
-	if (members.length === 0) return STAFFING_EMPTY_PROMPT;
+	if (members.length === 0) return applyDirectSpanThreshold(STAFFING_EMPTY_PROMPT, options?.directSpanRemindThreshold);
 
 	const directMembers = members.filter((m) => !departmentOf(m));
 	const roleCounts = new Map<string, number>();
@@ -81,7 +92,10 @@ export function buildTaskStaffingPrompt(team: Team): string {
 		summary = `当前团队已有 ${members.length} 名成员（${roleBreakdown}；直属 ${directMembers.length} 人，常驻部门 ${team.departments.length} 个：${deptBriefs.join("、")}）`;
 	}
 
-	return STAFFING_EXISTING_TEMPLATE.replace("{{rosterSummary}}", () => summary);
+	return applyDirectSpanThreshold(
+		STAFFING_EXISTING_TEMPLATE.replace("{{rosterSummary}}", () => summary),
+		options?.directSpanRemindThreshold,
+	);
 }
 
 /** 默认完整 boss 提示词（未配置 `.pi/steward/agents/boss.md` 时的基线）。 */

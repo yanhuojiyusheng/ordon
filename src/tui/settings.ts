@@ -433,6 +433,23 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		toPatch: (n) => ({ growthApprovalThreshold: n / 100 }),
 	},
 	{
+		id: "directSpanRemindThreshold",
+		title: { en: "Dept Split Reminder Threshold", zh: "划分部门直属提醒人数" },
+		description: {
+			en: "Soft reminder to organize into departments once direct reports reach this count (default 7; 0 = Off)",
+			zh: "直属下属达到该人数时提示按职能划分部门/子部门（纯提醒不拦截；默认 7，0 = 关闭）",
+		},
+		min: 0,
+		max: 100,
+		step: 1,
+		zeroHint: { en: "0 = Off", zh: "0 = 关闭" },
+		unitName: { en: "members", zh: "人" },
+		getDisplayInt: (cfg) => cfg.directSpanRemindThreshold,
+		formatDisplay: (cfg, lang) =>
+			cfg.directSpanRemindThreshold <= 0 ? offLabel(lang) : String(cfg.directSpanRemindThreshold),
+		toPatch: (n) => ({ directSpanRemindThreshold: n }),
+	},
+	{
 		id: "rackSize",
 		title: { en: "Rack Process Capacity", zh: "单 Rack 进程容量" },
 		description: {
@@ -1536,6 +1553,7 @@ export class StewardSettingsComponent extends Container {
 			numeric("maxDepartmentDepth"),
 			numeric("hireApprovalMinSize"),
 			numeric("growthApprovalThreshold"),
+			numeric("directSpanRemindThreshold"),
 			numeric("rackSize"),
 			numeric("stallTimeoutMs"),
 			numeric("taskTimeoutMs"),
@@ -1803,6 +1821,31 @@ export function parseSettingCliAssignment(
 			}
 			return { ok: true, patch: { [key]: num }, display: `${key} = ${num}` };
 		}
+		case "directSpanRemindThreshold": {
+			const lower = val.toLowerCase();
+			if (lower === "off" || lower === "false" || lower === "none" || lower === "0") {
+				return {
+					ok: true,
+					patch: { directSpanRemindThreshold: 0 },
+					display: `directSpanRemindThreshold = ${offLabel(lang)}`,
+				};
+			}
+			const num = Number(val);
+			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+				return {
+					ok: false,
+					message:
+						lang === "zh"
+							? "directSpanRemindThreshold 必须为 ≥ 0 的整数（0 或 off 表示关闭提醒）"
+							: "directSpanRemindThreshold must be an integer >= 0 (0 or off disables reminders)",
+				};
+			}
+			return {
+				ok: true,
+				patch: { directSpanRemindThreshold: num },
+				display: `directSpanRemindThreshold = ${num}`,
+			};
+		}
 		case "growthApprovalThreshold": {
 			const lower = val.toLowerCase();
 			const num = lower.endsWith("%") ? Number(lower.slice(0, -1)) / 100 : Number(lower);
@@ -1985,7 +2028,7 @@ export function parseSettingCliAssignment(
 				return { ok: true, patch: { roleThinking: { [role]: lower } }, display: `roleThinking.${role} = ${lower}` };
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -2024,6 +2067,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  maxDepartmentDepth              ${cfg.maxDepartmentDepth}`,
 		`  hireApprovalMinSize             ${cfg.hireApprovalMinSize}`,
 		`  growthApprovalThreshold         ${formatGrowthRatio(cfg.growthApprovalThreshold, lang)}`,
+		`  directSpanRemindThreshold       ${cfg.directSpanRemindThreshold <= 0 ? offLabel(lang) : cfg.directSpanRemindThreshold}`,
 		`  rackSize                        ${cfg.rackSize}`,
 		`  stallTimeoutMs                  ${formatDurationMs(cfg.stallTimeoutMs, "120s")}`,
 		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, offLabel(lang))}`,
