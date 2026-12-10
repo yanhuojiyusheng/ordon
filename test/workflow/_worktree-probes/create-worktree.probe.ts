@@ -1,6 +1,6 @@
 /**
- * 同 taskId 并发建树探针：只有一个能成功，另一个必须被「已有待验收 worktree」挡住。
- * 结果打在 stdout（父进程按它断言，不靠退出码猜）。
+ * Concurrent worktree-creation probe for the same taskId: only one may succeed, the other must be blocked by the "worktree already awaiting acceptance" check.
+ * The result goes to stdout (the parent asserts on it instead of guessing from the exit code).
  */
 import { createWorktree } from "../../../src/workflow/worktree.ts";
 

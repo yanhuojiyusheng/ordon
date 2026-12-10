@@ -1,6 +1,6 @@
 /**
- * 建树期间的 state 锁探针：由 `post-checkout` hook 在「建树中途」拉起，
- * 结果写进 outFile（`free` = 建树没攥着 state 锁；否则是错误类型名）。
+ * State-lock probe during worktree creation: launched by the `post-checkout` hook "mid-creation";
+ * the result is written to outFile (`free` = creation holds no state lock; otherwise the error type name).
  */
 import { writeFileSync } from "node:fs";
 import { acquireProjectLock } from "../../../src/project/lock.ts";

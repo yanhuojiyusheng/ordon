@@ -1,6 +1,6 @@
 /**
- * 部门主分支懒建探针：起一份 runtime 调 `ensureDepartmentWorktree`，结果写 stdout。
- * 用来验「两个前台同时 ensure 都 ok」「索引丢失仍幂等」这类并发/落败方现场。
+ * Lazy department main-branch probe: boots a runtime, calls `ensureDepartmentWorktree` and writes the result to stdout.
+ * Used to verify concurrency / loser scenarios such as "two foregrounds ensure at once, both ok" and "idempotent even when the index is lost".
  */
 import { StewardRuntime } from "../../../src/workflow/runtime.ts";
 

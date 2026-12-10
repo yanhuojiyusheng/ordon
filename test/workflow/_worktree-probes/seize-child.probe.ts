@@ -1,9 +1,9 @@
 /**
- * 夺权窗口里的建树子进程。
+ * The worktree-creation child process inside the seize window.
  *
- * 判完→夺权、搬完→还回两段暂停点都由被测算代码自己按 env 里的握手文件推进
- * （`PI_STEWARD_TEST_CLAIM_*`），本探针只负责：按需延后启动、建树、把结果落盘。
- * `PI_WT_SEIZE_MODE=crash` 造「读模块前就炸」的现场，校验父进程的失败诊断真带 stderr。
+ * Both pause points ("decided -> seize" and "moved -> handed back") are advanced by the code under test via the handshake files in env
+ * (`PI_STEWARD_TEST_CLAIM_*`); this probe only delays the start as needed, creates the worktree, and persists the result.
+ * `PI_WT_SEIZE_MODE=crash` reproduces "explodes before the module is read", verifying that the parent's failure diagnostics really carry stderr.
  */
 import { writeFileSync } from "node:fs";
 import { createWorktree } from "../../../src/workflow/worktree.ts";

@@ -1,6 +1,6 @@
 /**
- * 独占锁持有者：拿到独占锁就写 signal 报「已持有」，等父进程 ack 才释放。
- * 用来造「验收/合并中的目录」现场（共享锁必须当场被拒 ProjectBusyError）。
+ * Exclusive-lock holder: once it acquires the exclusive lock it writes the signal file to report "held" and only releases after the parent acks.
+ * Used to stage the "directory being verified / merged" scenario (shared locks must be rejected on the spot with ProjectBusyError).
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { acquireProjectLock } from "../../../src/project/lock.ts";

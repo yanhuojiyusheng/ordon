@@ -1,6 +1,6 @@
 /**
- * 只回收陈旧占位：结果 JSON 写进 outFile（抛错也落盘，父进程按 payload.ok 断言）。
- * `PI_STEWARD_TEST_PRUNE_DELAY_MS` 由被测算代码自己读，用来撑开「判完到动手」的窗口。
+ * Reclaim stale placeholders only: the result JSON goes to outFile (written even when it throws; the parent asserts on payload.ok).
+ * `PI_STEWARD_TEST_PRUNE_DELAY_MS` is read by the code under test itself, widening the window between "decided" and "acted".
  */
 import { writeFileSync } from "node:fs";
 import { pruneStaleWorktreeArtifacts } from "../../../src/workflow/worktree.ts";

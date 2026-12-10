@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：返工入队、队尾合并与隔离目录切换。
+ * Domain B (`task-ledger-persist`): rework enqueueing, tail merging and isolated-directory switching.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim. Shared fixtures live in `_ledger-fixture.ts`,
+ * cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { expect, it } from "vitest";
@@ -82,8 +82,8 @@ it("task-ledger-persist/D9-原地追加（R5）：成员已在该 worktree 里�
 				talk.ok,
 				`原地追加不写基础事务，锁忙也必须成功：${JSON.stringify(talk)}`,
 			).toBeTruthy();
-			// R5 投递后只尝试一次「补写返工正文」的单事务；外部锁仍被占着，这次补写只能失败，
-			// 但它的失败绝不能回滚投递（否则就是拿无关锁忙拒掉已开跑成员的最新指令）：mutateCalls 恒为 1。
+			// After delivery R5 makes exactly one single-transaction attempt at "rewriting the rework body": the foreign lock is still held, so that attempt can only fail,
+			// and its failure must never roll back the delivery (that would mean a busy unrelated lock rejects the latest instruction of a member already running): mutateCalls stays 1.
 			expect(
 				mutateCalls,
 				`原地追加只允许一次不拦投递的尽力补写：mutateCalls=${mutateCalls}`,
@@ -111,7 +111,7 @@ it("task-ledger-persist/D9-原地追加（R5）：成员已在该 worktree 里�
 				dirDuringTalk,
 				`投递时成员仍应在该 worktree：${dirDuringTalk}`,
 			).toBe(wtRec.path);
-			// 投递不能被锁忙牵连，但调用者必须看见「已送达、补写未登记（锁忙）」。
+			// The delivery must not be dragged down by a busy lock, but the caller must see "delivered, rewrite not recorded (lock busy)".
 			expect(
 				talk.message.includes("body delivered") &&
 					talk.message.includes("ledger write-back was not registered") &&
@@ -191,11 +191,11 @@ it("task-ledger-persist/D10-待启动返工追加（R2/R2b）：R2 真激活并�
 	};
 	rt.pending.set(withRunId, withRunPending);
 	rt.pending.set(noRunId, noRunPending);
-	// 两条 pending 都已经排在独立回合上（`taskPromises` 有链）⇒ 投递方式是 `defer`：靠 pending 正文送达，不再 insert。
+	// Both pending entries already sit on independent turns (`taskPromises` has a chain) so the delivery mode is `defer`: pending bodies deliver it, nothing is inserted again.
 	rt.taskPromises.set(withRunId, Promise.resolve());
 	rt.taskPromises.set(noRunId, Promise.resolve());
 	try {
-		// R2：行里有 run ⇒ 只把正文并进 run 快照。
+		// R2: the row has run => merge the body into the run snapshot only.
 		const talkR2 = await rt.reworkTask(
 			"boss",
 			withRunId,
@@ -220,7 +220,7 @@ it("task-ledger-persist/D10-待启动返工追加（R2/R2b）：R2 真激活并�
 				withRunPending.reworkPrompt.includes("加断言"),
 			`R2 必须回写内存 pending.reworkPrompt：${withRunPending.reworkPrompt}`,
 		).toBeTruthy();
-		// 待启动 pending 上的同一段要求被重试再次提交：只保留一份，不重复追加。
+		// The same request resubmitted by a retry on a pending row about to start: keep exactly one copy, never append twice.
 		const r2Retry = await rt.reworkTask(
 			"boss",
 			withRunId,
@@ -244,7 +244,7 @@ it("task-ledger-persist/D10-待启动返工追加（R2/R2b）：R2 真激活并�
 			).split(`再补一句：${withRunId} 加断言`).length - 1,
 			`R2 重试不得把同一段正文写两遍进 run：${JSON.stringify(r2RetryRow?.run?.reworkPrompt)}`,
 		).toBe(1);
-		// R2b：行里没有 run ⇒ 只翻 state，不造 run、不再排队。
+		// R2b: the row has no run => flip the state only, create no run and enqueue nothing.
 		const talkR2b = await rt.reworkTask(
 			"boss",
 			noRunId,

@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：返工并进批量插入消息。
+ * Domain B (`task-ledger-persist`): reworks merged into the batch-insert message.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim. Shared fixtures live in `_ledger-fixture.ts`,
+ * cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { expect, it } from "vitest";
@@ -56,8 +56,8 @@ it("task-ledger-persist/E5(R2)-已排队的 pending（taskPromises 驱动）再�
 	};
 	const taskId = "t-20261203180000-r2-driven";
 	try {
-		// 先用一条长任务占住成员队列：后面那条返工 pending 才会停在「已挂链（taskPromises 有它）、还没开跑」。
-		// 顺序很要紧：`insert` 的 `hasPausedTask` 会把账本里还没出报告的待验收行当成「暂停中的任务」，先建单再落种子才不被挡。
+		// First occupy the member queue with one long task: only then does the following rework pending stop at "chained (taskPromises holds it) but not started yet".
+		// Order matters: `insert`'s `hasPausedTask` treats ledger rows still awaiting acceptance without a report yet as "a paused task", so the task must be created before the seed lands or it gets blocked.
 		await rt.createTask("w1", "占住队列的长任务");
 		await waitFor(() => runs === 1, "前置：占位长任务必须已经开始跑");
 	} catch (error) {
@@ -172,7 +172,7 @@ it("task-ledger-persist/E6(R2)-无驱动者的 pending 必须真入队（schedul
 	const observations = observeDelivery(rt);
 	const prompts: Array<{ text: string }> = [];
 	let runs = 0;
-	// 返工那一轮卡在 gate 上：跑起来之后、收尾之前读账本，才能看到 `run` 快照。
+	// The rework round is wedged at the gate: reading the ledger after it starts but before it wraps up is the only way to see the `run` snapshot.
 	const runGate = Promise.withResolvers();
 	rt.pool.runTask = async (_name, text) => {
 		runs += 1;
@@ -233,7 +233,7 @@ it("task-ledger-persist/E6(R2)-无驱动者的 pending 必须真入队（schedul
 			talk.ok,
 			`未驱动 pending 必须真入队，ok:true：${JSON.stringify(talk)}`,
 		).toBeTruthy();
-		// 没有任何驱动者 ⇒ `schedule`：这一轮必须自己把 pending 挂上队列并跑起来（否则正文静默丢失）。
+		// Nobody drives it, so `schedule` applies: this round must enqueue itself into pending and run, or the body is silently lost.
 		for (let i = 0; i < 400 && runs === runsBefore; i += 1)
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(

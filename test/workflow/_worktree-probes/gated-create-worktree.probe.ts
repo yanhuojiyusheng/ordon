@@ -1,6 +1,6 @@
 /**
- * 双进程抢同一份死 pid 残骸：两边先写 `ready-<tag>` 站到起跑线，父进程写 `go` 才一起放闸，
- * 让夺权窗口真正重叠。结果写入 `out-<tag>`。
+ * Two processes competing for the same dead-pid leftover: both write `ready-<tag>` to reach the start line and only start together once the parent
+ * writes `go`, so the seize window truly overlaps. The results go to `out-<tag>`.
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

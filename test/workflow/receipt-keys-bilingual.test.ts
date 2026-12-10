@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { summarizeReceipt } from "../../src/workflow/report.ts";
 
-/** 一条超过摘要阈值的噪声行：确保走「按要点头抽取」分支而不是原样返回。 */
+/** One noisy line above the summary threshold: forces the "extract by requested keys" branch instead of returning it verbatim. */
 const NOISE = `背景噪声 ${"x".repeat(700)}`;
 
 it("回执摘要：无模板依据的英文键不再抢占摘要，模板键仍可抽取", () => {
@@ -17,8 +17,8 @@ it("回执摘要：无模板依据的英文键不再抢占摘要，模板键仍�
 	].join("\n");
 
 	const summary = summarizeReceipt(reply, undefined, "t-en-keys", "t-en-keys.md", 600);
-	// 模板依据（src/prompts/*.md）只有 Verdict/Plan；findings/evidence/approach/open questions 无模板键行，
-	// 收窄白名单后不得再被当成要点，否则任意噪声行都能伪造 `Evidence:` 挤占摘要预算。
+	// The template basis (src/prompts/*.md) only has Verdict/Plan; findings/evidence/approach/open questions have no template key lines,
+	// so after narrowing the whitelist they must no longer count as points, or any noise line could forge `Evidence:` and eat the summary budget.
 	for (const marker of ["迁移方案验证通过", "下一步交给审查"]) {
 		expect(summary.includes(marker), `模板键要点「${marker}」应被抽取：${summary}`).toBeTruthy();
 	}

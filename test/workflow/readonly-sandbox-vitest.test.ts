@@ -11,17 +11,17 @@ it("ephemeralNodeModulesMounts：overlay 覆盖 cwd 与命令引用的 worktree 
 		const nm = join(root, "node_modules");
 		const viteTemp = join(nm, ".vite-temp");
 		mkdirSync(viteTemp, { recursive: true });
-		// 软链缓存目录必须被忽略，不能对其挂 --tmpfs
+		// Symlinked cache directories must be ignored and must never get a --tmpfs mount
 		const outside = join(root, "outside");
 		mkdirSync(outside, { recursive: true });
 		symlinkSync(outside, join(nm, ".cache"));
 
-		// 新建 worktree 只有 node_modules，没有 .vite-temp
+		// A freshly created worktree has only node_modules, no .vite-temp
 		const wt = join(root, ".pi", "steward", "teams", "default", "worktrees", "t-demo");
 		const wtNm = join(wt, "node_modules");
 		mkdirSync(wtNm, { recursive: true });
 
-		// 1) --tmp-overlay 模式：同时覆盖 cwd 与 `cd <worktree>` 引用的 node_modules
+		// 1) --tmp-overlay mode: covers both cwd and the node_modules referenced by `cd <worktree>`
 		const overlayArgs = ephemeralNodeModulesMounts(root, `cd ${wt} && pnpm unit`, {
 			tmpfsCoversTmp: false,
 			useTmpOverlay: true,
@@ -31,14 +31,14 @@ it("ephemeralNodeModulesMounts：overlay 覆盖 cwd 与命令引用的 worktree 
 			"--overlay-src", wtNm, "--tmp-overlay", wtNm,
 		]);
 
-		// 2) 降级 --tmpfs 模式：仅对已存在的真实目录 `.vite-temp` 挂 tmpfs，跳过软链 `.cache` 与不存在的 `.vite`/worktree `.vite-temp`
+		// 2) Degraded --tmpfs mode: mount tmpfs only onto the existing real directory `.vite-temp`, skipping the `.cache` symlink and the absent `.vite`/worktree `.vite-temp`
 		const tmpfsArgs = ephemeralNodeModulesMounts(root, `cd ${wt} && pnpm unit`, {
 			tmpfsCoversTmp: false,
 			useTmpOverlay: false,
 		});
 		expect(tmpfsArgs).toEqual(["--tmpfs", viteTemp]);
 
-		// 3) 当 `--tmpfs /tmp` 生效时，跳过落在 `/tmp` 下的 node_modules，避免 mount 目标被遮蔽
+		// 3) When `--tmpfs /tmp` is active, skip node_modules living under `/tmp` so the mount target is not shadowed
 		const skippedInTmp = ephemeralNodeModulesMounts(root, "pnpm unit", {
 			tmpfsCoversTmp: true,
 			useTmpOverlay: true,
@@ -59,7 +59,7 @@ it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落�
 		mkdirSync(join(nm, ".vite-temp"), { recursive: true });
 		writeFileSync(join(root, "src.ts"), "export const a = 1;\n");
 
-		// 1) 在只读沙箱内模拟 Vitest 写 node_modules/.vite-temp/config.mjs：必须成功且退出后宿主机零落盘
+		// 1) Inside the read-only sandbox simulate Vitest writing node_modules/.vite-temp/config.mjs: it must succeed with zero host writes afterwards
 		const probeFile = join(nm, ".vite-temp", "vitest.config.ts.timestamp-test.mjs");
 		const writeTempCmd = "printf 'export default {}' > node_modules/.vite-temp/vitest.config.ts.timestamp-test.mjs && test -f node_modules/.vite-temp/vitest.config.ts.timestamp-test.mjs";
 		const argv1 = sandboxCommand(writeTempCmd, root);
@@ -67,7 +67,7 @@ it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落�
 		execFileSync(argv1![0]!, argv1!.slice(1), { cwd: root, stdio: "pipe" });
 		expect(existsSync(probeFile), "沙箱内写入 node_modules/.vite-temp 必须仅存在内存层、绝不落盘").toBe(false);
 
-		// 2) 仓库源码目录仍处于只读状态，任何写入必须报 EROFS / Read-only
+		// 2) The repository source tree stays read-only: any write must fail with EROFS / Read-only
 		const argv2 = sandboxCommand("echo bad > src.ts", root);
 		expect(argv2).toBeTruthy();
 		let failed = false;

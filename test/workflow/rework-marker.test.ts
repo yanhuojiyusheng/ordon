@@ -2,9 +2,9 @@ import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { REWORK_SECTION_MARKER } from "../../src/workflow/brief.ts";
 
-// 复审 P2②：返工段标记此前是散落的中文字面量（`[最新返工要求]`），现在抽成常量。
-// 这条锁住「值只允许英文一套」+「两处消费点都用常量拼」，防止有人改回字面量或分叉出第二个写法。
-// 纯注释里提到旧标记名不算违规（Phase 8 才清注释），所以负断言只看代码行。
+// Review P2②: the rework-section marker used to be a Chinese string literal scattered across call sites; it is now extracted into a constant.
+// This pins down both "the value may only be the English one" and "both consumption sites build it from the constant", so nobody reverts to a literal or forks a second spelling.
+// Mentioning the old marker name inside a plain comment is not a violation (Phase 8 only cleans up comments), so the negative assertion inspects code lines only.
 function codeLines(source: string): string[] {
 	return source.split("\n").filter((line) => {
 		const trimmed = line.trim();

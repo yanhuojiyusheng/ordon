@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：窗口竞态：双前台、重激活与接管。
+ * Domain B (`task-ledger-persist`): window races: dual foregrounds, reactivation and takeover.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim. Shared fixtures live in `_ledger-fixture.ts`,
+ * cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync } from "node:fs";
@@ -105,7 +105,7 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 			rt.taskPromises.has(taskId),
 			"隔离活 pending 的追加必须真入队一次（同步建驱动链）",
 		).toBeTruthy();
-		// 模拟重启：新 runtime 只从账本恢复，正文仍应在 run.reworkPrompt 上。
+		// Simulate a restart: the new runtime restores from the ledger only, and the body must still be on run.reworkPrompt.
 		const reborn = runtimeInternals(
 			new StewardRuntime({
 				cwd: fixture.dir,
@@ -164,7 +164,7 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 			},
 		]);
 		rt.tasks.reloadAssignedTasks();
-		// 另一个前台在「本进程还没起跑」的窗口里锁内改派，并把 run 换成它自己的快照。
+		// Another foreground reassigns inside the lock while this process has not started the round yet, replacing run with its own snapshot.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		expectDefined(row, "前置：row 必须存在").target = "w2";
@@ -294,7 +294,7 @@ it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写�
 			reportPath,
 		);
 		await roundEntered.promise;
-		// 投递已经发生（`runTask` 已在跑）：另一个前台此刻锁内改派，并把状态翻回待验收。
+		// Delivery already happened (`runTask` is running): another foreground reassigns inside the lock right now and flips the state back to awaiting review.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		expectDefined(row, "前置：row 必须存在").target = "w2";
@@ -375,7 +375,7 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 		let attempts = 0;
 		rt.pool.runTask = async () => {
 			attempts += 1;
-			// 首轮：先抛错，随后在 catch 里把账本改派掉，重试前的权威读必须读到这个结果。
+			// First round: throw first, then reassign the ledger from the catch; the authoritative read before the retry must see that result.
 			if (attempts === 1) {
 				const ledger = readTaskLedger(fixture.paths);
 				const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");

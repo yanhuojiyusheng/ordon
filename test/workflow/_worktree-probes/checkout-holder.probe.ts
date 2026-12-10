@@ -1,10 +1,10 @@
 /**
- * 前台会话持有 checkout 的子进程：把成员 checkout 交给它的 rack，然后停在那里等父进程推进。
+ * Child process holding the checkout for the foreground session: it hands the member checkout to its rack, then stays put waiting for the parent to advance.
  *
- * 交接由三个文件推进（父进程摆好现场才写下一个）：
- * `ready`（已拿到 checkout 记录）→ `startRack` → `rackReady`（rack pid）。
- * `PI_STEWARD_TEST_HOLDER_DEADLINE_AT` 是父进程算好的绝对截止时间：放行门只防「父进程永远不写
- * startRack」的挂死，与父进程两段等待共享同一个预算。
+ * The handoff goes through three files (the parent writes the next one only after staging the scenario):
+ * `ready` (checkout record obtained) -> `startRack` -> `rackReady` (rack pid).
+ * `PI_STEWARD_TEST_HOLDER_DEADLINE_AT` is the absolute deadline computed by the parent: the release gate only guards against a parent that never
+ * writes `startRack`, sharing one budget with the parent's two waits.
  */
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import type { TaskOutcome } from "../../../src/rack/host.ts";
