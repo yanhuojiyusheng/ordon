@@ -1516,7 +1516,7 @@ export class RosterController {
 			}
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
-		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" })))];
+		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
 		const targetSummary = deptLabels.join(" / ");
 		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
 		const result: HireResult = {
