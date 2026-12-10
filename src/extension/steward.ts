@@ -20,9 +20,9 @@ import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-c
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
-import { isThinkingLevel, type BossDelivery, type Role, type ThinkingLevel } from "../team/types.js";
+import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
-import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostTab } from "../tui/cost/index.js";
+import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
@@ -850,7 +850,9 @@ export default function (pi: ExtensionAPI) {
 
 	const ensureCost = (): CostOverlayController => {
 		if (!costController) {
-			costController = new CostOverlayController({
+			// `CostHostBridge.getLanguage?()` 的可选签名正由界面部在 `src/tui/cost/controller.ts:21-26` 补齐，
+			// 本分支基线尚未含该字段：先用交类型承接接线，控制器侧落地后无需返工，缺省仍由它 "en" 兜底。
+			const bridge: CostHostBridge & { getLanguage: () => StewardLanguage } = {
 				getCtx: () => lastCtx,
 				getSnapshotInput: () => {
 					const synced = resolveBossUsage();
@@ -864,8 +866,10 @@ export default function (pi: ExtensionAPI) {
 					};
 				},
 				getViewConfig: () => runtime?.config.view,
+				getLanguage: () => runtime?.config.language ?? "en",
 				subscribe: (onChange) => viewFeed.onUpdate(onChange),
-			});
+			};
+			costController = new CostOverlayController(bridge);
 			unregisterCostDialogGuard = registerDialogGuard({
 				before: () => costController?.suspend(),
 				after: () => costController?.resume(),
