@@ -9,7 +9,7 @@ import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 import type { WorktreeRecord } from "./worktree.js";
 
-/** 单条任务在途运行快照（仅在当前执行回合未落盘结算前存在；结单前任务本身保留在统一账本中）。 */
+/* Snapshot of a single task running in flight (exists only before the current execution round settles to disk; when closing out, the task itself stays in the unified ledger). */
 export interface TaskRunSnapshot {
 	sessionId?: string;
 	sender: string;
@@ -24,7 +24,7 @@ export interface TaskRunSnapshot {
 	priorReportKey?: string;
 }
 
-/** 统一任务真相源记录（version=2，持久化于 `.pi/steward/tasks.json`）。 */
+/* Unified single source of truth task record (version=2, persisted to `.pi/steward/tasks.json`). */
 export interface UnifiedTaskRecord {
 	taskId: string;
 	target: string;
@@ -32,57 +32,57 @@ export interface UnifiedTaskRecord {
 	assignerLabel: string;
 	assignerDepartment?: string;
 	assignerGeneration?: number;
-	/** ≤20 字简短任务标题（选填，用于树形视图、等待树与成员上级摘要）。 */
+ /* Short task title of <= 20 characters (optional; used by the tree view, wait tree and member superior summaries). */
 	title?: string;
-	/** 直属上级任务编号（形成多级任务树；根任务留空）。 */
+ /* Task id of the direct superior task (forming a multi-level task tree; empty for the root task). */
 	parentTaskId?: string;
-	/** 所属顶层根任务编号（用于按大目标聚合历史与成本统计）。 */
+ /* Task id of the owning top-level root task (used to aggregate history and cost per big goal). */
 	rootTaskId?: string;
 	text: string;
 	/**
-	 * 派活时的结构化契约快照（新工单才写；旧账本无此字段）。
-	 * 展示仍用紧凑的 `text`，`update_task` 的局部合并从这份字段出发，避免正文不可逆解析丢数据。
+  * Structured contract snapshot taken at assignment time (written only for new work orders; old ledgers have no such field).
+  * Display still uses the compact `text`; partial merges in `update_task` start from this field so no data is lost to irreversible body parsing.
 	 */
 	brief?: StoredBrief;
 	taskFile?: string;
 	state: TaskLifecycleState;
 	worktreeBranch?: string;
-	/** 只读分析单标记：不建 worktree、不占主写锁，执行期启用只读守卫（仅允许写入 `.pi/steward/tmp/`）。 */
+ /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/steward/tmp/` is writable). */
 	readOnly?: boolean;
 	reportPath: string;
 	lastReportText?: string;
-	/** 最近一次 rework_task 打回返工的要求正文（持久化于账本，随 [TASKS] Current 注入防压缩失忆）。 */
+ /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
 	reportedDone?: boolean;
 	createdAt: number;
-	/** 执行者入册代次（避免跨文件 join）。 */
+ /* Roster generation of the executor (avoids cross-file joins). */
 	generation?: number;
-	/** 最近一次写入 metrics.jsonl 的状态，用于避免重复计费及补记提前结单的 done 指标。 */
+ /* Last state written to metrics.jsonl, used to avoid double billing and to back-fill the done metric of an early closeout. */
 	metricStatus?: "done" | "unknown" | "failed";
-	/** 执行人为该工单维护的个人自驱步骤清单（结单时归档至报告）。 */
+ /* Personal self-driven step plan maintained by the executor for this work order (archived into the report at closeout). */
 	plan?: TaskPlanSnapshot;
-	/** 在途执行快照；回合落盘结算后清除，任务仍保留至 `finish_task` 结单。 */
+ /* In-flight execution snapshot; cleared once the round settles to disk, while the task itself stays until `finish_task` closes it. */
 	run?: TaskRunSnapshot;
 	/**
-	 * 无 sessionId 返工登记的目录认领（执行凭据）：这类登记写不出 `run`（`toStoredTask` 只读 sessionId 行），
-	 * 但这份活仍需要原隔离目录。清理条件：与 `run` 完全同生命周期 —— 交卷/失败/停止/结单/恢复清理时
-	 * 由 `clearTaskRun` 一并删除；成员会话接跑写入 `run` 时也随之删除（此后由 `run` 充当凭据）。
+  * Rework registration that has no sessionId, claiming a directory (execution credential): such a registration cannot write `run` (`toStoredTask` reads only sessionId rows),
+  * yet the work still needs its isolated directory. Cleanup rule: the exact same lifecycle as `run` -
+  * removed by `clearTaskRun` on submit/failure/stop/closeout/recovery cleanup, and also removed when a member session resumes and writes `run` (from then on `run` is the credential).
 	 */
 	worktreeClaim?: WorktreeClaim;
 }
 
-/** 返工登记对原隔离目录的认领（路径 + 建树时间戳，用来拒绝已被替换的目录）。 */
+/* Directory claim made by a rework registration (path + creation timestamp, used to reject a directory that has since been replaced). */
 export interface WorktreeClaim {
 	path: string;
 	createdAt: number;
 	/**
-	 * 认领者进程 pid（可选；旧账本没有这个字段）：跨前台/跨进程的恢复清理靠它判活。
-	 * 缺失时按旧语义当孤儿清理；读盘对未知字段原样透传，不动读写通路。
+  * Process pid of the claimant (optional; old ledgers lack this field): cross-foreground/cross-process recovery cleanup relies on it to tell whether the owner is alive.
+  * When missing, it is cleaned up as an orphan per the old semantics; unknown fields are passed through verbatim on read, leaving the read/write path untouched.
 	 */
 	ownerPid?: number;
 	/**
-	 * 认领者运行时实例 ID（可选）：区分同进程内的多个 `StewardRuntime` 实例（如 `/new`、切团队、
-	 * `stop()` 后重启新实例），避免同进程实例停机后遗留的 claim 因 `ownerPid === process.pid` 永不释放。
+  * Runtime instance id of the claimant (optional): tells several `StewardRuntime` instances in one process apart (e.g. `/new`, a team switch, or a new instance after
+  * `stop()`), so a claim left behind by a stopped in-process instance is not kept forever by `ownerPid === process.pid`.
 	 */
 	ownerInstanceId?: string;
 }
@@ -90,11 +90,11 @@ export interface WorktreeClaim {
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
 
 /**
- * 账本合法状态：与 `inject.ts` 的 `TaskLifecycleState` 同一集合。
+ * Legal ledger states: the same set as `inject.ts`'s `TaskLifecycleState`.
  *
- * `src/rack/member-tasks.ts` 的读盘校验带同一份字面量：rack 子进程钩 `--experimental-strip-types`，
- * 只能值导入带 `.ts` 后缀的模块，导不了这里的常量，故两处各置一份，由
- * `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` / `task-store-v1-snapshot-settle.test.ts` 的 F 系列用例锁住「同一坏账本两侧判定一致」。
+ * The disk validation in `src/rack/member-tasks.ts` carries the same literals: the rack child process runs with `--experimental-strip-types`,
+ * so it can only value-import `.ts`-suffixed modules and cannot import the constant here; both copies exist and are held together by
+ * the F-series cases in `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` / `task-store-v1-snapshot-settle.test.ts`, which pin "both sides judge the same broken ledger identically".
  */
 export const TASK_LEDGER_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
@@ -103,10 +103,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * 账本文件**存在但读不出来**（0 字节、坏 JSON、版本/条目缺必需字段）时抛出。
+ * Thrown when the ledger file **exists but cannot be read** (0 bytes, broken JSON, missing required fields on version/entries).
  *
- * 必须与「文件不存在 ⇒ 空账本」严格区分：后者是正常首次运行，前者是用户数据损坏，
- * 静默当成空账本会让成员状态块、`get_task` 与下一次写盘把全部工单一起抹掉。
+ * It must be strictly distinguished from "file absent => empty ledger": the latter is a normal first run, the former is user data corruption,
+ * and silently treating it as an empty ledger would let member status blocks, `get_task` and the next write erase every work order at once.
  */
 export class TaskLedgerCorruptError extends Error {
 	readonly path: string;
@@ -118,7 +118,7 @@ export class TaskLedgerCorruptError extends Error {
 	}
 }
 
-/** 账本里 `text` 可能是缺失/非字符串（旧版本写入、外部工具或手改过）：统一在读取边界收口成字符串。 */
+/* Ledger `text` may be missing or not a string (old versions, external tools or manual edits): normalised at the read boundary. */
 function normalizeLedgerText(text: unknown): string {
 	if (typeof text === "string") return text;
 	if (typeof text === "number" || typeof text === "boolean") return String(text);
@@ -155,53 +155,53 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
 }
 
 /**
- * 旧包 `assigned-tasks.json`（`{version:1,tasks:[{taskId,target,…}]}`）的读取结果。
+ * Read result of the legacy package `assigned-tasks.json` (`{version:1,tasks:[{taskId,target,…}]}`).
  *
- * 「无此文件」与「文件在但读不出来」必须分开：前者是正常首次运行，后者是用户数据还留在盘上但没法解析，
- * 一旦当成空包处理，下一次写盘就会把这份旧包直接删掉（不可恢复）。
+ * "No such file" and "file present but unreadable" must stay separate: the former is a normal first run, the latter is user data still on disk but unparsable,
+ * and once treated as an empty package the next write deletes that legacy package outright (irreversibly).
  */
 export type LegacyAssignedRead =
 	| { status: "absent" }
 	| { status: "parsed"; records: LegacyAssignedRecord[]; invalid: string[]; fingerprint: string }
 	| { status: "broken"; reason: string; fingerprint: string };
 
-/** 读取/写入账本时可选的诊断与迁移凭据落点（告警走后缀的 `host.onWarning`）。 */
+/* Optional landing points for diagnostics and migration evidence when reading/writing the ledger (warnings go through the trailing `host.onWarning`). */
 export interface LegacyLedgerFaultSink {
 	onLegacyFault?: (message: string) => void;
 	/**
-	 * v1 旧运行快照 `tasks.json` 里的记录级非法 state：按迁移兼容逐行跳过，只给一条诊断。
+  * Record-level illegal state inside the v1 legacy run snapshot `tasks.json`: skipped row by row for migration compatibility, with one diagnostic only.
 	 *
-	 * 与 `onLegacyFault` 分开：去重键不同（主账本 vs 旧包），同一事件不会互相吞掉告警；
-	 * 也不许把这份诊断当成「整本账读不出来」（主账本其余行仍然可读）。
+  * Separate from `onLegacyFault`: the dedupe keys differ (main ledger vs legacy package), so the same event cannot swallow the other's warning;
+  * and this diagnostic must never be treated as "the whole ledger is unreadable" (the other rows of the main ledger remain readable).
 	 */
 	onSnapshotFault?: (message: string) => void;
 	/**
-	 * 本次读取对旧包的解析结果（即 `readLegacyAssigned` 的返回值）。
+  * The legacy package parse result of this read (i.e. the return value of `readLegacyAssigned`).
 	 *
-	 * 读改写链路（`TaskStore.commitOnce`）靠它把「这张 map 确实来自一次成功的旧包合并」传给随后的
-	 * `writeTaskLedger`：此时 map 里缺席的旧记录是被**有意移除**的（停活/结单），可按已合并清理旧包；
-	 * 没有该凭据的无读写盘仍要求每条旧记录都在主表里，避免把从没合并过的旧包删掉。
+  * The read-modify-write chain (`TaskStore.commitOnce`) uses it to pass "this map really came from one successful legacy merge" to the following
+  * `writeTaskLedger`: at that point legacy records missing from the map have been **intentionally removed** (stopped/closed), so the legacy package may be cleaned up as merged;
+  * without that credential a write still requires every legacy record to be in the main table, so a package that was never merged is not deleted.
 	 */
 	onLegacyRead?: (read: LegacyAssignedRead) => void;
 }
 
-/** `writeTaskLedger` 的选项：带上本次写入 map 的读取凭据（见 `LegacyLedgerFaultSink.onLegacyRead`）。 */
+/* Options of `writeTaskLedger`: carry the credential of the read that produced the map being written (see `LegacyLedgerFaultSink.onLegacyRead`). */
 export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
 	legacyRead?: LegacyAssignedRead;
-	/** 本次读账本读到的已迁移名单。缺省时写盘前回读 v2 头补齐，不会把已迁移证据写丢。 */
+ /* The migrated list read along with this ledger read. When omitted it is back-filled by re-reading the v2 header before writing, so migration evidence is never lost. */
 	legacyMigrated?: readonly string[];
 	/**
-	 * 本次读补回的无凭据孤儿（见 `TaskLedgerRead.legacyUnverified`）：可见，但不得当「已迁移」证据。
-	 * 缺省时写盘前回读 v2 头 `legacyUnverified` 补齐，避免「首写不给证据、第二次写又给」的半截口径。
+  * Credential-less orphans recovered by this read (see `TaskLedgerRead.legacyUnverified`): visible, but never usable as "already migrated" evidence.
+  * When omitted it is back-filled from the v2 header's `legacyUnverified` before writing, avoiding the half-baked behaviour of "no evidence on the first write, evidence on the second".
 	 */
 	legacyUnverified?: readonly string[];
 }
 
 /**
- * 只读解析旧包，不做任何迁移或删除。
+ * Parses the legacy package read-only: no migration and no deletion.
  *
- * 记录级非法（缺 `taskId`/`target`）不算整包损坏：主账本照常加载，非法条目记进 `invalid` 供诊断；
- * 只有「解析不出结构」（0 字节、坏 JSON、顶层不是对象、version 不是 1、`tasks` 不是数组）才是 `broken`。
+ * A record-level fault (missing `taskId`/`target`) is not whole-package corruption: the main ledger still loads, and illegal entries go into `invalid` for diagnostics;
+ * only "structure cannot be parsed at all" (0 bytes, broken JSON, top level not an object, version not 1, `tasks` not an array) makes it `broken`.
  */
 export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	if (!existsSync(paths.assignedTasks)) return { status: "absent" };
@@ -212,8 +212,8 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 		return { status: "broken", reason: `file read failed: ${(error as Error).message}`, fingerprint: "" };
 	}
 	const raw = bytes.toString("utf8");
-	// 指纹一律取「本次真读到的字节」：写侧删旧包前要靠它确认盘上还是同一份文件。
-	// 必须是字节级（不是解码后的字符串）：换个非法 UTF-8 字节序列可能解出同一个字符串，字符串指纹会让门禁失效。
+ // The fingerprint is always "the bytes actually read this time": the write side relies on it to confirm the file on disk is still the same one before deleting the legacy package.
+ // It must be byte-level (not a decoded string): a different byte sequence of invalid UTF-8 may decode to the same string, and a string fingerprint would defeat the gate.
 	const fingerprint = createHash("sha256").update(bytes).digest("hex");
 	if (raw.trim().length === 0) return { status: "broken", reason: "file exists but is 0 bytes; nothing to parse", fingerprint };
 	let parsed: unknown;
@@ -241,7 +241,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			invalid.push(`record #${index + 1} (taskId=${taskId}) is missing target`);
 			continue;
 		}
-		// 旧包天然允许缺 `state`（迁移时归一 active）；显式写坏了属于该条非法，记进 invalid 而非整包报错。
+  // The legacy package naturally allows a missing `state` (normalised to active during migration); an explicitly broken value is legal to reject for that one entry and goes into invalid rather than failing the whole package.
 		if (entry.state !== undefined && !TASK_LEDGER_STATES.includes(entry.state as TaskLifecycleState)) {
 			invalid.push(`record #${index + 1} (taskId=${taskId}) has invalid state: ${String(entry.state)}`);
 			continue;
@@ -256,14 +256,14 @@ function legacyChangedMessage(paths: StewardPaths): string {
 }
 
 /**
- * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
+ * Set of taskIds from the closed/stopped task history (`task-history.jsonl`, including the file at the legacy location).
  *
- * 它是「这一行迁入过且已终结」的独立证据：结单/停止会把行从 v2 删掉并向历史追加一条，旧包却可能还留着它。
- * 旧版本写的 v2 头没有 `legacyMigrated`，升级首读只能靠这份历史认出已终结的旧行，否则它们会复活。
- * 证据边界：只在旧包里存在孤儿行（主表没有、也从未迁入）时才读历史；只认**终结态**
- * `done`/`cancelled`/`stopped`（与 `task-history.ts:isValidOutcome` 同口径），缺 outcome/其他取值的行
- * 一律不算证据（不能把有效旧单隐去）；坏行跳过。`taskId` 全仓唯一不回收，角色与 target 不参与判定；
- * 历史按 500 行压缩，被裁掉的极旧结单记录无法凭历史识别 —— 那类行退回「从未迁入」可见，只补回不隐去、不删旧包。
+ * It is independent evidence that "this row was migrated in and has already terminated": closeout/stop deletes the row from v2 and appends a history entry, yet the legacy package may still hold it.
+ * A v2 header written by an older version has no `legacyMigrated`, so the first read after upgrading can only recognise already-terminated legacy rows through this history; otherwise they come back to life.
+ * Evidence boundary: history is read only when orphan rows exist in the legacy package (not in the main table and never migrated in); only **terminal** states
+ * `done`/`cancelled`/`stopped` count (same rule as `task-history.ts:isValidOutcome`); rows with a missing outcome or any other value
+ * are never evidence (a live legacy order must not be hidden); broken rows are skipped. `taskId` is unique repo-wide and never recycled, and role/target play no part in the decision;
+ * history is compacted to 500 lines, so very old closeouts that were trimmed cannot be recognised through it - such rows fall back to "never migrated" and are visible, only recovered, never hidden and never deleted from the legacy package.
  */
 function settledTaskIds(paths: StewardPaths): Set<string> {
 	const ids = new Set<string>();
@@ -274,29 +274,29 @@ function settledTaskIds(paths: StewardPaths): Set<string> {
 		try {
 			content = readFileSync(file, "utf8");
 		} catch {
-			// 没有历史文件/读不出来不影响迁移主路径：没有证据就按「从未迁入」处理。
+   // A missing/unreadable history file does not affect the main migration path: with no evidence a row is treated as "never migrated".
 			continue;
 		}
-		// 首行 BOM（外部编辑器/Windows 工具留下）会让 JSON.parse 整行失败：唯一那条终结证据就这么丢了，
-		// 已结单孤儿随即复活。只剥文件首个字符，其余行一个字节都不许改。
+  // A leading BOM (left by external editors or Windows tools) makes `JSON.parse` fail on the whole line, losing the only terminal evidence there is,
+  // and the already-closed orphan comes straight back. Only the very first character of the file is stripped; not one byte of the other lines may change.
 		if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
 		for (const line of content.split("\n")) {
 			if (!line.trim()) continue;
 			try {
 				const row = JSON.parse(line) as { taskId?: unknown; outcome?: unknown };
 				if (!isRecord(row) || typeof row.taskId !== "string" || !row.taskId.trim()) continue;
-				// 只认终结态：普通/非终结历史行不得把有效旧单隐去（与 `task-history.ts` 的 `isValidOutcome` 同口径）。
+    // Only terminal states count: an ordinary/non-terminal history row must not hide a live legacy order (same rule as `isValidOutcome` in `task-history.ts`).
 				if (row.outcome !== "done" && row.outcome !== "cancelled" && row.outcome !== "stopped") continue;
 				ids.add(row.taskId.trim());
 			} catch {
-				// 坏行跳过：历史整体可用性不靠单行。
+    // Broken rows are skipped: the overall usability of the history does not depend on a single row.
 			}
 		}
 	}
 	return ids;
 }
 
-/** 回读盘上 v2 头里的已迁移名单（写盘侧缺省补齐用；读不到/坏账本时返回空，不影响主路径）。 */
+/* Re-reads the migrated list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken, without affecting the main path). */
 function readMigratedHeader(paths: StewardPaths): string[] {
 	try {
 		const raw = JSON.parse(readFileSync(paths.tasks, "utf8")) as { legacyMigrated?: unknown };
@@ -309,7 +309,7 @@ function readMigratedHeader(paths: StewardPaths): string[] {
 	}
 }
 
-/** 回读盘上 v2 头的无凭据孤儿名单（写盘侧缺省补齐用；读不到/坏账本时返回空）。 */
+/* Re-reads the credential-less orphan list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken). */
 function readUnverifiedHeader(paths: StewardPaths): string[] {
 	try {
 		const raw = JSON.parse(readFileSync(paths.tasks, "utf8")) as { legacyUnverified?: unknown };
@@ -335,7 +335,7 @@ function legacyUnmergedMessage(
 	const parts: string[] = [];
 	if (invalid.length > 0) parts.push(`${invalid.length} invalid record(s) (${invalid.join("; ")})`);
 	if (unmerged.length > 0) parts.push(`${unmerged.length} record(s) did not make it into the main ledger (${unmerged.join(", ")})`);
-	// 非法行与无凭据孤儿经常同存于同一份旧包：两类问题必须并进同一条诊断，别让「没有迁移证据」被非法行分支吞掉。
+ // Illegal rows and credential-less orphans often live in the same legacy package: both problems must go into one single diagnostic, so "no migration evidence" is not swallowed by the illegal-row branch.
 	if (unproven.length > 0) parts.push(`${unproven.length} record(s) have no migration evidence (${unproven.join(", ")}): re-added as visible but not recorded in the migrated list`);
 	return `legacy task ledger assigned-tasks.json could not be fully merged (${parts.join("; ")}); the original file is kept for manual confirmation: ${paths.assignedTasks}`;
 }
@@ -355,8 +355,8 @@ function mergeLegacyAssigned(
 	path: string,
 ): void {
 	for (const rec of legacyTasks) {
-		// 旧包（v1 `assigned-tasks.json`、旧 `tasks.json` 快照）天然没有 `state`：归一成 `active` 才不会被
-		// 状态块与列表当成非法状态而整条隐去。已带 state 但值不在合法集合里属于真损坏，显式报错。
+  // The legacy package (v1 `assigned-tasks.json`, the old `tasks.json` snapshot) naturally has no `state`: normalising it to `active` keeps the status block
+  // and lists from treating it as an illegal state and hiding the whole entry. A file that carries a state outside the legal set is genuinely corrupt and must fail explicitly.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (!TASK_LEDGER_STATES.includes(state)) {
 			throw new TaskLedgerCorruptError(path, `legacy ledger record (taskId=${rec.taskId}) has invalid state: ${String(state)}`);
@@ -366,7 +366,7 @@ function mergeLegacyAssigned(
 			tasks.set(rec.taskId, { ...rec, state });
 			continue;
 		}
-		// v2 的 tasks.json 已经是统一真相源，不让残留的旧 assigned-tasks.json 覆盖更新的状态。
+  // v2 tasks.json is already the single source of truth; a leftover legacy assigned-tasks.json must not overwrite newer state.
 		if (tasksVersion === 2) continue;
 		tasks.set(rec.taskId, {
 			...rec,
@@ -378,29 +378,29 @@ function mergeLegacyAssigned(
 }
 
 /**
- * 读取统一任务账本：
- * - 支持 `tasks.json` v2（统一格式）与 v1（旧运行快照）；
- * - 若存在旧 `assigned-tasks.json`，**只补「从未迁入过」的行**（以 v2 头 `legacyMigrated` 为准）；
- *   只有真正写盘成功且旧包每条记录都已迁移时才由 `writeTaskLedger` 清理旧文件（读坏时保留字节 + 诊断）。
+ * Reads the unified task ledger:
+ * - supports `tasks.json` v2 (unified format) and v1 (old run snapshot);
+ * - when a legacy `assigned-tasks.json` exists, it recovers **only rows that were never migrated in** (based on the v2 header's `legacyMigrated`);
+ * `writeTaskLedger` cleans up the legacy file only after a write really succeeded and every legacy record has been migrated (a broken read keeps the bytes plus a diagnostic).
  */
 export interface TaskLedgerRead {
 	tasks: Map<string, UnifiedTaskRecord>;
-	/** 已记录「迁入过」的旧包编号（旧包只补这份名单之外的行）。 */
+ /* Legacy package ids already recorded as "migrated in" (only rows outside this list are recovered from the legacy package). */
 	legacyMigrated: string[];
 	/**
-	 * 本次读补回、却没有任何迁移证据的孤儿行（旧包有、主表没有、结单历史也认不出来）。
+  * Orphan rows recovered by this read with no migration evidence at all (present in the legacy package, absent from the main table, and unrecognisable from the closeout history).
 	 *
-	 * 它们照常进主表可见，但不是「迁入过」的证据：写盘不得把它们写进 `legacyMigrated`，
-	 * 也不得因为它们触动旧包清理（旧包字节是这类行唯一的修复依据）。
+  * They still enter the main table and are visible, but they are not evidence of "migrated in": a write must not record them in `legacyMigrated`,
+  * nor let them trigger legacy-package cleanup (the bytes of that package are the only basis for repairing such rows).
 	 */
 	legacyUnverified: string[];
 }
 
 export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): TaskLedgerRead {
 	const map = new Map<string, UnifiedTaskRecord>();
-	// 已迁移事实：迁入过、之后又被结单/停活删掉的单，不能因为旧包里还留着就复活。
+ // Migration fact: a work order that was migrated in and later deleted by closeout/stop must not come back just because the legacy package still holds it.
 	const migrated = new Set<string>();
-	// 补回可见、但没有迁移证据的孤儿：持久化在 v2 头 `legacyUnverified`，跨重启也不得被当成证据。
+ // Recovered-but-unevidenced orphans: persisted in the v2 header's `legacyUnverified`, and never treated as evidence across restarts either.
 	const unverified = new Set<string>();
 	let tasksVersion: 0 | 1 | 2 = 0;
 
@@ -409,7 +409,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	try {
 		rawText = readFileSync(paths.tasks, "utf8");
 	} catch (error) {
-		// 只有「文件不存在」才是合法的空账本；其余读失败（权限、EISDIR…）都是用户数据坏掉。
+  // Only "file absent" is a legal empty ledger; any other read failure (permissions, EISDIR...) is user data corruption.
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
 			throw new TaskLedgerCorruptError(paths.tasks, `file read failed: ${(error as Error).message}`);
 		}
@@ -442,8 +442,8 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 		}
 		if (rawTasks.version === 2) {
 			for (const [index, entry] of rawTasks.tasks.entries()) {
-				// 缺字段不能 `continue`：内存少一条，下次写盘就把它从盘上永久抹掉。宁可整份读失败，
-				// 也要让用户看到「第几条坏了、原文件没动」，由人手工修复后再继续。
+    // Missing fields must not `continue`: one record less in memory is one record permanently wiped from disk on the next write. Better the whole read fails,
+    // so the user sees "which entry broke, original file untouched" and can repair it by hand before continuing.
 				if (!isRecord(entry)) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is not an object`);
 				}
@@ -454,9 +454,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
-				// state 是调度/列表/结单的硬依据：显式写了非法值（手改、旧版本残留）会让这条任务在所有视图里同时
-				// 「消失」却又不能被 finish_task 结束，变成永久僵尸 —— 与缺 taskId/target 同口径整份报错。
-				// 旧包（v1 assigned-tasks.json）迁移过来的行天然没有 state，属兼容缺省字段，归一成 active。
+    // state is the hard basis for scheduling, lists and closeout: an explicitly illegal value (manual edit, old-version residue) makes this task
+    // "disappear" from every view at once while `finish_task` cannot close it - a permanent zombie - so the whole read fails exactly like a missing taskId/target.
+    // Rows migrated from the legacy package (v1 assigned-tasks.json) naturally have no state: a compatible default field, normalised to active.
 				const state = entry.state === undefined ? "active" : entry.state;
 				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
 					throw new TaskLedgerCorruptError(
@@ -465,7 +465,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					);
 				}
 				const rec = { ...(entry as unknown as UnifiedTaskRecord), state: state as TaskLifecycleState };
-				// 手工改过或旧版本残留的畸形 brief 不带进内存：`update_task` 会用它覆盖正文。
+    // A malformed brief left by manual edits or an old version is not loaded into memory: `update_task` would overwrite the body with it.
 				if (entry.brief !== undefined) {
 					const brief = toStoredBrief(entry.brief);
 					if (brief) rec.brief = brief;
@@ -497,9 +497,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				map.set(rec.taskId, rec);
 			}
 		} else {
-			// v1 是引入统一账本之前的旧运行快照：契约上记录可以没有 `state`（缺省归一 `active`），
-			// 显式写了合法 state 的（迁移期手写/旧工具写入）照旧保留；写了非法值属手改/迁移残留，
-			// 按迁移兼容逐行跳过 + 一条诊断，不整份报坏（v2 主账本仍严格，见上一分支）。
+   // v1 is the old run snapshot from before the unified ledger: contractually a record may have no `state` (defaults to `active`),
+   // an explicit legal state (hand-written or written by an old tool during migration) is kept as-is; an illegal value is a manual edit or migration residue,
+   // so it is skipped row by row for migration compatibility with one diagnostic instead of failing the whole file (the v2 main ledger stays strict, see the previous branch).
 			const snapshotInvalid: string[] = [];
 			for (const [index, entry] of rawTasks.tasks.entries()) {
 				if (!isRecord(entry)) {
@@ -526,45 +526,45 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 		}
 	}
 
-	// 旧包读坏/记录非法不能阻断主账本：照常返回已解析的部分，并给出可读诊断（同一份坏文件只报一次由调用方去重）。
+ // A broken legacy package or an illegal record must not block the main ledger: the parsed part is returned as usual with a readable diagnostic (the caller dedupes so one broken file is reported once).
 	const legacy = readLegacyAssigned(paths);
 	options.onLegacyRead?.(legacy);
 	if (legacy.status === "parsed") {
-		// 升级首读（旧版本写的 v2 头没有 `legacyMigrated`）：旧包里那些已结单/停止、v2 已删掉的行，
-		// 只能靠结单历史（跨重启留存的独立证据）认出「迁入过且已终结」，不靠它就会在首读复活。
-		// 只在存在孤儿行时才读历史：没有孤儿行就不碰这份文件。
+  // First read after upgrading (a v2 header written by an old version has no `legacyMigrated`): rows already closed/stopped and deleted from v2
+  // can only be recognised as "migrated in and terminated" through the closeout history (independent evidence that survives restarts); without it they resurrect on the first read.
+  // History is read only when orphan rows exist: without orphans that file is never touched.
 		const orphans = legacy.records.filter((rec) => !map.has(rec.taskId) && !migrated.has(rec.taskId));
 		if (orphans.length > 0) {
 			const settled = settledTaskIds(paths);
-			// 主账本压根不是 v2（文件不存在或还是 v1 旧快照）时，旧包是唯一真相源：根本不存在 v2 头的
-			// 已迁移名单，这些行**不可能**已经迁入过 v2，合并它们本身就叫迁移，可以直接记账
-			// （否则正常升级的旧包永远无法清理）。
-			// 反之 v2 账本已存在（哪怕只是空表）就无法判断旧行迁没迁过，一律按「无迁移证据」保守处理。
+   // When the main ledger is not v2 at all (file absent or still the v1 legacy snapshot), the legacy package is the only source of truth: there is no v2 header's
+   // migrated list whatsoever, so these rows **cannot** have been migrated into v2 yet, and merging them is itself the migration, so they may be recorded directly
+   // (otherwise a normally upgraded legacy package could never be cleaned up).
+   // Conversely, once a v2 ledger exists (even an empty one) whether the legacy rows were migrated cannot be determined, so the conservative "no migration evidence" rule applies.
 			const firstMigration = tasksVersion !== 2;
 			for (const rec of orphans) {
 				if (settled.has(rec.taskId)) {
 					migrated.add(rec.taskId);
 					unverified.delete(rec.taskId);
 				} else if (!firstMigration) {
-					// 没有迁移证据：照常补回可见（P3 保持现状），但不盖章——盖章会让旧包失去修复依据。
-					// 首次迁移不在此列：那些行会被下面的「可解析旧行全算已记账」一并记账。
+     // No migration evidence: recovered as visible as usual (P3 keeps the status quo), but not stamped - a stamp would remove the legacy package's repair basis.
+     // The first migration is not in this case: those rows are recorded by the "every parsable legacy row counts as recorded" rule below.
 					unverified.add(rec.taskId);
 				}
 			}
 		}
-		// 权威边界：v2 表里已经没有这条、但它已经迁入过（`migrated`）—— 那是结单/停活后被有意删掉的，
-		// 保留的旧包不得把它复活；旧包只补从未迁入过的行。已在主表里的照旧交给 mergeLegacyAssigned 按版本规则处理。
+  // Authority boundary: this row is gone from the v2 table but was already migrated in (`migrated`) - it was intentionally removed by closeout/stop,
+  // so the retained legacy package must not resurrect it; the legacy package only recovers rows that were never migrated in. Rows already in the main table are handled by mergeLegacyAssigned's version rules as before.
 		const pending = legacy.records.filter((rec) => map.has(rec.taskId) || !migrated.has(rec.taskId));
 		mergeLegacyAssigned(map, pending, tasksVersion, paths.assignedTasks);
-		// 本次看到的可解析旧行都算「已记账」：合并进去的和被 v2 真相源覆盖的都不会再迁移第二次。
-		// 无凭据孤儿除外：它们只是被补回可见，从没被证明「迁入过」，写侧不得拿它们当证据。
+  // Every parsable legacy row seen this time counts as "recorded": neither the merged ones nor those overwritten by the v2 source of truth will migrate a second time.
+  // Credential-less orphans excepted: they were only recovered as visible and never proven "migrated in", so the write side must not use them as evidence.
 		for (const rec of legacy.records) {
 			if (unverified.has(rec.taskId)) continue;
 			migrated.add(rec.taskId);
 		}
 		if (legacy.invalid.length > 0) {
-			// 混合旧包（非法行 + 无凭据孤儿）只报一条诊断，但两类问题都得点名：
-			// 否则用户看到「记录非法」就修，修好再读才发现「已丢失修复依据/未盖章」的孤儿，白跑一轮。
+   // A mixed legacy package (illegal rows + credential-less orphans) reports one diagnostic, but both problems must be named:
+   // otherwise the user fixes what "illegal record" says, reads again and only then discovers the orphans whose repair basis was lost/never stamped - a wasted round.
 			const unproven = legacy.records.map((rec) => rec.taskId).filter((taskId) => unverified.has(taskId));
 			options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, [], unproven));
 		}
@@ -572,8 +572,8 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
 	}
 
-	// 正文取自 `task.text`，`currentTask`/`get_task`/TUI 摘要都会拿它跑 `extractTaskGoal`（字符串切分）。
-	// 缺字段或非字符串的记录不能带着原值流出去：一处没判就抛 TypeError，整块视图/入口直接崩。
+ // The body comes from `task.text`; `currentTask`/`get_task`/TUI summaries all run `extractTaskGoal` on it (string slicing).
+ // A record with a missing field or a non-string value must not flow out carrying the original value: one unguarded place throws a TypeError and the whole view/entry crashes.
 	for (const [taskId, rec] of map) {
 		if (typeof rec.text === "string") continue;
 		map.set(taskId, { ...rec, text: normalizeLedgerText(rec.text) });
@@ -582,23 +582,23 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	return { tasks: map, legacyMigrated: [...migrated], legacyUnverified: [...unverified] };
 }
 
-/** 只要任务表的调用方入口（旧包已迁移名单由写盘侧按需回读/透传，见 `TaskLedgerWriteOptions.legacyMigrated`）。 */
+/* Entry point for callers that only need the task table (the migrated legacy list is back-read/passed through on demand by the write side, see `TaskLedgerWriteOptions.legacyMigrated`). */
 export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
 	return readTaskLedgerState(paths, options).tasks;
 }
 
 /**
- * 将统一任务账本原子写入 `tasks.json`（v2，含已迁移名单），并在**确认旧包已被成功解析且每条都已迁移**后
- * 清理旧 `assigned-tasks.json`。
+ * Atomically writes the unified task ledger to `tasks.json` (v2, including the migrated list), and cleans up the legacy `assigned-tasks.json` only after
+ * **confirming the legacy package was parsed successfully and every record has been migrated**.
  *
- * 删除是不可恢复的：读坏、version 不符、记录非法时一律保留字节并上报诊断 ——
- * 「解析失败 ⇒ 当成空包删掉」会让用户的旧工单在无人知晓的情况下永久消失。
- * 「完整合并」的判定：有本次读的凭据（`options.legacyRead`，即这张 map 就是那次读旧包读出来的）时，
- * 把旧包合并进去后又在 map 里缺席的记录只可能是被有意移除（停活/结单），可以直接清理；
- * 没凭据（调用方自备 map）则要求每条旧记录都在主表里，否则保留旧包。
- * 无凭据孤儿（`options.legacyUnverified`，本次读补回可见、从没被证明「迁入过」的行）既不当证据、
- * 也不触动删包：它们还在旧包里就保留旧包（那是唯一的修复依据），名单里不盖章。
- * 删之前还会核对旧包字节指纹是否仍是读取时那一份：读后被别人改过的旧包一律保留。
+ * Deletion is irreversible: on a broken read, a version mismatch or an illegal record the bytes are always kept and a diagnostic is reported -
+ * "parse failed => delete as empty" would make the user's legacy work orders vanish for good without anyone noticing.
+ * "Fully merged" decision: with the credential of this read (`options.legacyRead`, i.e. this map is exactly what that legacy read produced),
+ * records missing from the map after the legacy merge can only have been intentionally removed (stopped/closed), so cleanup may proceed;
+ * without that credential (the caller brought its own map) every legacy record must be in the main table, otherwise the legacy package is kept.
+ * Credential-less orphans (`options.legacyUnverified`, rows recovered as visible by this read and never proven "migrated in") are neither evidence
+ * nor a reason to delete: while they remain in the legacy package the package is kept (that is the only repair basis) and the list is not stamped.
+ * Before deleting, the legacy package's byte fingerprint is checked against the one seen at read time: a package changed by someone else after the read is always kept.
  */
 export function writeTaskLedger(
 	paths: StewardPaths,
@@ -606,23 +606,23 @@ export function writeTaskLedger(
 	options: TaskLedgerWriteOptions = {},
 ): void {
 	const legacy = options.legacyRead ?? readLegacyAssigned(paths);
-	// 已迁移名单是持久证据：缺省时回读盘上 v2 头补齐，任何调用方都不会把它写丢（丢了就会让结单的单复活）。
+ // The migrated list is persistent evidence: when omitted it is back-filled from the v2 header on disk, so no caller can lose it (losing it resurrects closed work orders).
 	const priorMigrated = new Set(options.legacyMigrated ?? readMigratedHeader(paths));
-	// 无凭据孤儿名单同样持久化：它们从没被证明「迁入过」，写侧既不能盖章，也不能凭它们删旧包。
+ // The credential-less orphan list is persisted the same way: they were never proven "migrated in", so the write side may neither stamp them nor delete the legacy package on their strength.
 	const unverified = new Set(options.legacyUnverified ?? readUnverifiedHeader(paths));
 	for (const taskId of priorMigrated) unverified.delete(taskId);
 	const evidence = new Set(priorMigrated);
 	if (legacy.status === "parsed") {
-		// 标记是「迁入过」的持久证据，只认两种来源：本次读凭据（这张 map 就是那次读旧包读出来的），
-		// 或该行确实已经在主表里（已合并/已在 v2）。否则首写就会给从未合并的行盖上「已迁移」章，
-		// 下一次两侧读取把它隐去、再写一次就删掉原包（丢活）。无凭据孤儿连这两种都不算：
-		// 它们在主表里只是因为本次读把它们补回可见，把它当证据就是自我证明。
+  // The marker is persistent evidence of "migrated in" and accepts only two sources: the credential of this read (this map is exactly what that legacy read produced),
+  // or the row really being in the main table already (merged/in v2). Otherwise the first write would stamp rows that were never merged as "migrated",
+  // the next reads on both sides would hide them, and one more write would delete the original package (losing live work). Credential-less orphans are neither:
+  // they are in the main table only because this read recovered them as visible, so using them as evidence is self-proof.
 		for (const rec of legacy.records) {
 			if (unverified.has(rec.taskId)) continue;
 			if (options.legacyRead || tasks.has(rec.taskId)) evidence.add(rec.taskId);
 		}
 	}
-	// 读不出来的旧包宁可让清单保持原样，也不能写伪造证据。
+ // An unreadable legacy package leaves the list as-is rather than writing forged evidence.
 	writeJsonAtomic(paths.tasks, {
 		version: 2,
 		tasks: [...tasks.values()],
@@ -634,8 +634,8 @@ export function writeTaskLedger(
 		options.onLegacyFault?.(legacyBrokenMessage(paths, legacy.reason));
 		return;
 	}
-	// 无凭据孤儿不被证明迁入：旧包字节是它们唯一的修复依据，一律保留（名单不盖章、头不扩写）。
-	// 与非法行同时先算出来，两类问题一起并进同一条诊断（否则非法行分支 return 会把「没有迁移证据」吞掉）。
+ // Credential-less orphans are not proven migrated: the legacy package's bytes are their only repair basis, so they are always kept (list not stamped, header not extended).
+ // They are computed up front together with illegal rows, and both problems go into the same diagnostic (otherwise the illegal-row branch's return swallows "no migration evidence").
 	const unproven = legacy.records.map((rec) => rec.taskId).filter((taskId) => unverified.has(taskId));
 	if (legacy.invalid.length > 0) {
 		options.onLegacyFault?.(legacyUnmergedMessage(paths, legacy.invalid, [], unproven));
@@ -646,8 +646,8 @@ export function writeTaskLedger(
 		return;
 	}
 	if (!options.legacyRead) {
-		// 没有读凭据 = 这张 map 不是这次读旧包读出来的：任何一条旧记录不在主表里就说明没合并过，删了就是丢活。
-		// 已迁入过（名单里）的旧行不在主表里只可能是被有意删掉的；从未迁入过的行缺席才是「没合并」。
+  // No read credential = this map did not come from reading the legacy package now: any legacy record missing from the main table means the merge never happened, and deleting it loses live work.
+  // A legacy row already in the list can only be absent from the main table because it was intentionally deleted; only a row that was never migrated in is truly "not merged" when absent.
 		const unmerged = legacy.records
 			.map((rec) => rec.taskId)
 			.filter((taskId) => !tasks.has(taskId) && !priorMigrated.has(taskId));
@@ -656,7 +656,7 @@ export function writeTaskLedger(
 			return;
 		}
 	}
-	// 第二道门禁：旧包字节必须仍是读取时那一份。读后被追加/替换/删空的旧包一律保留（v2 已先落盘，不丢本次改动）。
+ // Second gate: the legacy package bytes must still be the ones seen at read time. A package appended to, replaced or emptied after the read is always kept (v2 was already written first, so this change is not lost).
 	let fingerprint: string;
 	try {
 		fingerprint = createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
@@ -670,11 +670,11 @@ export function writeTaskLedger(
 	try {
 		rmSync(paths.assignedTasks, { force: true });
 	} catch {
-		// 旧文件清理失败不影响新账本一致性。
+  // A failed legacy-file cleanup does not affect the consistency of the new ledger.
 	}
 }
 
-/** 构造用于写入 `UnifiedTaskRecord.run` 的运行快照。 */
+/* Builds the run snapshot written into `UnifiedTaskRecord.run`. */
 export function toRunSnapshot(
 	pending: PendingTask & { sender: string; generation: number; acceptedAt: number; started?: TaskStart; reworkPrompt?: string; reworkWorktree?: WorktreeRecord; priorReportKey?: string },
 	sessionId?: string,
@@ -694,32 +694,32 @@ export function toRunSnapshot(
 	};
 }
 
-/** 账本未落盘的原因：锁忙（可重试）、读盘/解析损坏、写盘 IO 失败。 */
+/* Why the ledger was not persisted: lock busy (retryable), read/parse corruption, or write IO failure. */
 /**
- * 未落盘的原因：
- * - `busy`：锁一直被别的 Steward 进程占着，重试预算耗尽（回调一次都没执行）；
- * - `read`：账本读不出来或 JSON 损坏（fail-closed，回调一次都没执行）；
- * - `write`：回调执行了但写盘失败（内存不前进，内存与磁盘仍然一致）；
- * - `callback`：回调自身抛错（含回调内部抢锁被拒），不可能靠重试救回来。
+ * Reasons for not persisting:
+ * - `busy`: the lock stayed held by another Steward process and the retry budget ran out (the callback never ran);
+ * - `read`: the ledger cannot be read or its JSON is broken (fail-closed, the callback never ran);
+ * - `write`: the callback ran but the write failed (memory does not advance, memory and disk stay consistent);
+ * - `callback`: the callback itself threw (including a rejected lock acquisition inside it); no retry can save that.
  */
 export type TaskLedgerUnpersistedReason = "busy" | "read" | "write" | "callback";
 
 /**
- * `mutate` 的返回：要么真的落盘了并给出回调结果，要么明确说「没落盘 + 为什么」。
+ * Return of `mutate`: either it really persisted and gives the callback result, or it says clearly "not persisted + why".
  *
- * 调用方必须按 `applied` 分支处理，不允许把 `{ applied: false }` 当成功用；
- * 只有 `closing`（进程正在退出，有意不落盘）会返回 `applied: true`。
+ * Callers must branch on `applied` and must never treat `{ applied: false }` as success;
+ * only `closing` (the process is exiting and deliberately does not persist) returns `applied: true`.
  */
 export type TaskStoreMutation<T> =
 	| { applied: true; value: T }
 	| { applied: false; reason: TaskLedgerUnpersistedReason };
 
 /**
- * 账本本次未落盘的统一错误。
+ * Unified error for a ledger that was not persisted this time.
  *
- * `strict` 调用点（建单、已开工凭据、回滚删除、结单删除）必须拿到确定的失败，不能被
- * 「非 strict 降级」掩盖成一次成功；`cause` 保留原始的 `ProjectBusyError` 或 IO 错误，
- * 调用方据此判断是否值得重试。
+ * `strict` call sites (task creation, already-started credentials, rollback deletion, closeout deletion) must get a definite failure and must not have it masked as a success by
+ * the "non-strict degradation"; `cause` keeps the original `ProjectBusyError` or the IO error,
+ * so callers can tell whether a retry is worthwhile.
  */
 export class TaskLedgerUnpersistedError extends Error {
 	readonly reason: TaskLedgerUnpersistedReason;
@@ -731,10 +731,10 @@ export class TaskLedgerUnpersistedError extends Error {
 	}
 }
 
-/** 锁忙同步重试预算：5ms 间隔 × 约 100 次 ≈ 500ms（真实竞争通常只占一个写盘的几毫秒）。 */
+/* Retry budget for a busy lock (synchronous): 5ms interval x about 100 tries ≈ 500ms (real contention usually lasts only a few milliseconds of one write). */
 export const TASK_LEDGER_RETRY_DEFAULTS = { attempts: 100, intervalMs: 5 } as const;
 
-/** 同步睡眠：只阻塞本进程这几毫秒，比在同步读改写里塞 await 安全（锁回调必须是同步的）。 */
+/* Synchronous sleep: blocks only this process for a few milliseconds, safer than putting an await inside a synchronous read-modify-write (the lock callback must be synchronous). */
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepSync(ms: number): void {
@@ -742,64 +742,64 @@ function sleepSync(ms: number): void {
 	Atomics.wait(sleepCell, 0, 0, ms);
 }
 
-/** `mutate` 的可选参数：关闭关闸、重试预算、告警落点都从这里注入。 */
+/* Optional parameters of `mutate`: closing, retry budget and warning landing point are all injected here. */
 export interface TaskStoreMutateOptions<T = unknown> {
-	/** 写盘失败（含读坏、锁忙重试耗尽）直接抛 `TaskLedgerUnpersistedError`。 */
+ /* A failed write (including a broken read or an exhausted busy-lock retry) throws `TaskLedgerUnpersistedError` directly. */
 	strict?: boolean;
-	/** 关闸后有意不再落盘：保持既有语义，不重试、不告警。 */
+ /* After closing it deliberately does not persist: the existing semantics are kept, with no retry and no warning. */
 	closing?: boolean;
-	/** 锁忙同步重试预算，覆盖构造期默认值（单测用它走快路径）。 */
+ /* Retry budget for a busy lock, overriding the constructor default (unit tests use it to take the fast path). */
 	retry?: { attempts?: number; intervalMs?: number };
-	/** 未落盘告警落点（宿主接到 `host.onWarning`）。 */
+ /* Landing point for not-persisted warnings (the host wires it to `host.onWarning`). */
 	onUnpersisted?: (message: string) => void;
 	/**
-	 * `writeTaskLedger` 成功且仍持有 `state.sqlite` 独占锁时同步执行（如原子 `renameSync` 报告与追加指标），
-	 * 消除锁外盲覆写与跨文件竞态；回调异常不会回滚已落盘的账本，由调用方内部采集处理。
+  * Runs synchronously after `writeTaskLedger` succeeded while still holding the exclusive `state.sqlite` lock (e.g. an atomic `renameSync` report plus metric appends),
+  * eliminating blind overwrites outside the lock and cross-file races; a callback exception never rolls back the persisted ledger and is collected by the caller.
 	 */
 	afterWrite?: (value: T) => void;
 	/**
-	 * 回滚回调/写盘失败时仍在 `state.sqlite` 独占锁内执行（用于撤销本次回调已经落地的伴生文件），
-	 * 绝不能在释放锁后补偿，否则会覆盖别人的后写。
+  * Runs while still holding the exclusive `state.sqlite` lock when a rollback callback or the write fails (to undo companion files the callback already landed);
+  * it must never be compensated after the lock is released, or it would overwrite someone else's later write.
 	 */
 	onFailure?: (error: unknown) => void;
 }
 
-/** 构造期依赖：单测可以注入告警回调与更短的重试预算。 */
+/* Constructor dependencies: unit tests can inject a warning callback and a shorter retry budget. */
 export interface TaskStoreDeps {
 	onUnpersisted?: (message: string) => void;
 	/**
-	 * 账本文件存在但读不出来（损坏/0 字节/缺字段）时上报一次。
+  * Reported once when the ledger file exists but cannot be read (corrupt / 0 bytes / missing fields).
 	 *
-	 * 与 `onUnpersisted` 分开：读坏不是「本次变更没落盘」，而是「现有盘上数据不可信」，
-	 * 启动时就必须让用户看见，不能等到第一次写盘才暴露。
+  * Separate from `onUnpersisted`: a broken read is not "this change was not persisted" but "the data on disk cannot be trusted",
+  * so the user must see it at startup rather than only when the first write happens.
 	 */
 	onReadFault?: (message: string) => void;
 	retry?: { attempts?: number; intervalMs?: number };
 }
 
 /**
- * 统一任务账本管理器：
- * - 单一真相源 `.pi/steward/tasks.json`（version=2）
- * - 跨前台按 `withStateLock` 同步读改写并同步本进程内存 Map
+ * Unified task ledger manager:
+ * - single source of truth `.pi/steward/tasks.json` (version=2)
+ * - cross-foreground synchronous read-modify-write via `withStateLock`, syncing this process's in-memory Map
  *
- * 写盘的唯一合法顺序是：**拿锁 → 读盘 → 回调执行一次 → 写盘 → 成功后才同步内存**。
- * 所以内存永远只会收敛到「最近一次成功读/写的磁盘态」，不会出现「内存有、盘上无」的幽灵；
- * 任何一步失败都不写盘、也不动内存，只给出告警或抛错。
+ * The only legal write order is: **take the lock -> read disk -> run the callback once -> write disk -> sync memory only after success**.
+ * So memory only ever converges to "the disk state of the last successful read/write"; no ghost "in memory but not on disk" can appear;
+ * and any failing step writes nothing and touches no memory, only warning or throwing.
  */
 export class TaskStore {
 	readonly records = new Map<string, UnifiedTaskRecord>();
 	private readonly paths: StewardPaths;
 	private readonly deps: TaskStoreDeps;
 	private statKey: string | undefined;
-	/** 最近一次读盘失败的原因；成功读到后清空。`getTaskText` 等入口据此回可见错误而不是空账本。 */
+ /* Reason for the last failed disk read; cleared after a successful read. Entry points such as `getTaskText` use it to return a visible error instead of an empty ledger. */
 	private readFaultError: Error | undefined;
-	/** 已经上报过读坏的 `statKey`：同一份坏文件反复 reload 只告警一次。 */
+ /* `statKey` of the already-reported broken read: repeatedly reloading the same broken file warns once. */
 	private readFaultKey: string | undefined;
-	/** 旧包（`assigned-tasks.json`）告警去重：同一份坏/未合并旧包反复读只报一次，内容变了再报。 */
+ /* Dedupe for legacy package (`assigned-tasks.json`) warnings: repeatedly reading the same broken/unmerged package reports once, and again only when its content changes. */
 	private legacyFaultKey: string | undefined;
-	/** v1 旧快照记录级非法 state 的告警去重：同一份 `tasks.json` 反复读只报一次，内容变了再报。 */
+ /* Dedupe for illegal-state warnings on v1 legacy snapshot records: repeatedly reading the same `tasks.json` reports once, and again only when its content changes. */
 	private snapshotFaultKey: string | undefined;
-	/** 同一条未落盘告警 5 秒内只报一次，避免一次锁忙把 20 多处调用点刷成告警风暴。 */
+ /* The same not-persisted warning is reported once per 5 seconds, so one busy lock does not flood 20+ call sites into a warning storm. */
 	private lastWarning: { message: string; at: number } | undefined;
 
 	constructor(paths: StewardPaths, deps: TaskStoreDeps = {}) {
@@ -820,12 +820,12 @@ export class TaskStore {
 		this.reload(true);
 	}
 
-	/** 当前盘上账本是否处于「存在但读不出来」状态（undefined = 正常或尚无账本）。 */
+ /* "exists but cannot be read" state of the ledger currently on disk (`undefined` = normal, or no ledger yet). */
 	get readFault(): Error | undefined {
 		return this.readFaultError;
 	}
 
-	/** 本进程是否至少成功读过一次账本（`statKey` 仅在成功读盘后推进）。读坏时用来区分「旧快照/曾读到空」与真正冷启动，不落盘。 */
+ /* Whether this process ever read the ledger successfully (`statKey` only advances after a successful read). On a broken read it distinguishes "old snapshot / once read as empty" from a genuine cold start, without persisting. */
 	get hasLoadedLedger(): boolean {
 		return this.statKey !== undefined;
 	}
@@ -837,7 +837,7 @@ export class TaskStore {
 
 	private reportReadFault(error: Error, statKey: string): void {
 		this.readFaultError = error;
-		// 同一份坏文件（statKey 不变）只报一次；修好或再坏一次（内容变化）会重新上报。
+  // The same broken file (unchanged statKey) is reported once; after a repair or a new break (content change) it is reported again.
 		if (this.readFaultKey === statKey) return;
 		this.readFaultKey = statKey;
 		this.deps.onReadFault?.(
@@ -846,10 +846,10 @@ export class TaskStore {
 	}
 
 	/**
-	 * 旧包 `assigned-tasks.json` 读坏/未完整合并的告警：只与旧包自己的 statKey 去重。
+  * Warning for a broken/partially merged legacy package `assigned-tasks.json`: deduped only against that package's own statKey.
 	 *
-	 * 与 `onReadFault` 共用宿主告警通道，但**不**写入 `readFaultError`：主账本本身仍然可读，
-	 * 拿它当「整本账读不出来」会让 GET_TASK / 状态块误报故障快照。
+  * It shares the host warning channel with `onReadFault` but **does not** write `readFaultError`: the main ledger itself is still readable,
+  * and treating this as "the whole ledger is unreadable" would make GET_TASK and the status block report a fault snapshot wrongly.
 	 */
 	private reportLegacyFault(message: string): void {
 		const key = reportStatKey(this.paths.assignedTasks);
@@ -859,8 +859,8 @@ export class TaskStore {
 	}
 
 	/**
-	 * v1 旧快照里被迁移兼容跳过的行：只与 `tasks.json` 自己的 statKey 去重，且不写 `readFaultError`
-	 * （其余行照常可读，拿它当「整本账读不出来」会让 GET_TASK / 状态块误报故障快照）。
+  * Rows skipped by migration compatibility inside the v1 legacy snapshot: deduped only against `tasks.json`'s own statKey, and they do not write `readFaultError`
+  * (the other rows remain readable; treating this as "the whole ledger is unreadable" would make GET_TASK and the status block report a fault snapshot wrongly).
 	 */
 	private reportSnapshotFault(message: string): void {
 		const key = reportStatKey(this.paths.tasks);
@@ -871,7 +871,7 @@ export class TaskStore {
 
 	reload(force = false): void {
 		const nextKey = this.currentStatKey();
-		// 读坏时缓存命中也要重读：修复方式可能是「删掉坏文件/内容改回旧键」，键相同并不代表已恢复。
+  // A cache hit must still re-read when the ledger is broken: the repair may be "delete the broken file / restore the old keys", so the same key does not mean recovered.
 		if (!force && this.readFaultError === undefined && nextKey === this.statKey) return;
 		try {
 			const disk = readTaskLedger(this.paths, {
@@ -882,9 +882,9 @@ export class TaskStore {
 			this.statKey = nextKey;
 			this.clearReadFault();
 		} catch (error) {
-			// 读盘失败时保留当前内存态（不静默清空），但绝不把它当「没有任务」：
-			// 记录故障并上报，让启动告警 / get_task 回执都能看见；也不推进 statKey，
-			// 否则同一文件状态下的后续普通 reload 会被缓存命中跳过、永远读不到恢复后的账本。
+   // On a failed disk read the in-memory state is kept (not silently cleared), but it is never treated as "no tasks":
+   // the fault is recorded and reported so both the startup warning and `get_task` receipts can see it; `statKey` is not advanced either,
+   // otherwise ordinary later reloads under the same file state would be skipped by the cache hit and the recovered ledger would never be read.
 			this.reportReadFault(error instanceof Error ? error : new Error(String(error)), nextKey);
 		}
 	}
@@ -894,7 +894,7 @@ export class TaskStore {
 		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
 		if (options?.closing) {
-			// 关闸后有意不落盘（进程正在退出，盘上文件由下次启动重新读）：不重试、不告警。
+   // After closing, it deliberately does not persist (the process is exiting and the file on disk is re-read at the next start): no retry, no warning.
 			const value = mutate(this.records, () => {});
 			options.afterWrite?.(value);
 			return { applied: true, value };
@@ -909,33 +909,33 @@ export class TaskStore {
 			} catch (error) {
 				if (!(error instanceof ProjectBusyError)) {
 					if (error instanceof TaskLedgerUnpersistedError && !options?.strict) {
-						// 读坏、写坏、回调抛错：重试救不回来，直接告警降级 —— 但返回值明确写「没落盘」，
-						// 调用方拿不到假结果。
+      // Broken read, broken write or a throwing callback: no retry can save it, so warn and degrade directly - but the return value clearly says "not persisted",
+      // so the caller never gets a fake result.
 						this.warn(options, error.message);
 						return { applied: false, reason: error.reason };
 					}
 					throw error;
 				}
-				// 只有锁忙值得重试；读坏/写坏重试也没用，已经在上面的分支里抛出了。
+    // Only a busy lock is worth retrying; a broken read/write is not helped by retries and was already thrown in the branches above.
 				busy = error;
 			}
 		}
 		const message = `task ledger is busy (another Steward process holds the lock); nothing was persisted this time, please retry later: ${busy?.message ?? ""}`;
-		// strict 也要告警：调用方拿到的是一条可重试错误，用户/前台还需一条「这次真没落盘」的提示；
-		// 只有 `closing` 是有意不落盘，永不告警。
+  // Even strict mode warns: the caller receives a retryable error, while the user/foreground still needs the "this really was not persisted" hint;
+  // only `closing` deliberately does not persist and never warns.
 		this.warn(options, message);
 		if (options?.strict) throw new TaskLedgerUnpersistedError("busy", message, busy);
-		// 非 strict：回调从未执行，内存账本也不前进 —— 与磁盘保持一致，不制造幽灵任务。
+  // Non-strict: the callback never ran and the in-memory ledger does not advance - consistent with disk, creating no ghost task.
 		return { applied: false, reason: "busy" };
 	}
 
-	/** 拿锁后的一次完整提交：读盘 → 回调一次 → 写盘 → 写成功后才同步内存。 */
+ /* One complete commit after taking the lock: read disk -> callback once -> write disk -> sync memory only after the write succeeded. */
 	private commitOnce<T>(
 		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
 		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
-		// `withStateLock` 的泛型要求回调同步且不可 thenable；这里把锁内结果当 unknown 收窄，再断言回 `T`。
-		// TaskStore.mutate 外层已自带可配置重试循环，单次尝试显式传 timeoutMs: 0 避免重试与 busy_timeout 叠加放大。
+  // `withStateLock`'s generic requires a synchronous, non-thenable callback; the in-lock result is narrowed as unknown and then asserted back to `T`.
+  // TaskStore.mutate already has its own configurable retry loop, so a single attempt passes timeoutMs: 0 explicitly to stop retries stacking onto busy_timeout.
 		const committed = withStateLock(this.paths, (): unknown => {
 			let disk: Map<string, UnifiedTaskRecord>;
 			let legacyRead: LegacyAssignedRead | undefined;
@@ -952,11 +952,11 @@ export class TaskStore {
 				disk = ledger.tasks;
 				legacyMigrated = ledger.legacyMigrated;
 				legacyUnverified = ledger.legacyUnverified;
-				// 本次读成功：无论之前报过什么读坏，都视为账本已恢复。
+    // This read succeeded: whatever broken-read warning was reported before, the ledger counts as recovered.
 				this.clearReadFault();
 			} catch (error) {
-				// fail-closed：绝不拿本进程内存当基底整份覆盖。那会把另一个前台刚写的工单
-				// （含 pending_review 与 lastReportText）连同回滚路线一起静默抹掉。
+    // fail-closed: never overwrite the whole ledger using this process's memory as the base. That would silently erase a work order another foreground just wrote
+    // (including pending_review and lastReportText) together with its rollback path.
 				throw new TaskLedgerUnpersistedError(
 					"read",
 					`Task ledger is corrupt; nothing was persisted this time: ${(error as Error).message}`,
@@ -964,10 +964,10 @@ export class TaskStore {
 				);
 			}
 			let dirty = false;
-			// 回调可能改了记录却漏调 markDirty（71 处调用点全靠人工纪律，批量改多行时最易漏）。
-			// 漏调时旧实现照样 syncMemory(disk) 并返回 applied:true：内存停在盘上旧值、盘上没写，
-			// 调用方却拿着「已生效」继续跑。所以 `dirty` 只能当「疑似需要写」的提速提示，
-			// 不是「是否落盘」的语义开关——回调前后快照一变就照常写盘。
+   // A callback may change records yet forget markDirty (71 call sites rely on manual discipline, and multi-row edits are where it is missed most).
+   // When missed, the old implementation still did syncMemory(disk) and returned applied:true: memory stayed at the old disk value, nothing was written,
+   // yet the caller carried on believing it had taken effect. So `dirty` is only a speed hint for "probably needs a write",
+   // not the semantic switch for "whether to persist" - as soon as the snapshot differs before and after the callback, it writes as usual.
 			const before = JSON.stringify([...disk.entries()]);
 			let result: T;
 			try {
@@ -975,12 +975,12 @@ export class TaskStore {
 					dirty = true;
 				});
 			} catch (error) {
-				// 回调**只能执行一次**：从回调里冒出来的锁忙绝不能被外层循环当成「没拿到锁」而
-				// sleep 后重跑回调（那会让回调带着半截变更再执行一次）。统一归成不可重试的 callback 失败。
+    // The callback must run **exactly once**: a busy lock raised from inside the callback must never be mistaken by the outer loop for "lock not acquired"
+    // and re-run the callback after a sleep (that would run it again with half a change). It is always classified as a non-retryable callback failure.
 				try {
 					options?.onFailure?.(error);
 				} catch {
-					// 补偿是尽力而为，保留原始回调错误。
+     // Compensation is best effort and preserves the original callback error.
 				}
 				if (error instanceof ProjectBusyError) {
 					throw new TaskLedgerUnpersistedError(
@@ -989,8 +989,8 @@ export class TaskStore {
 						error,
 					);
 				}
-				// 回调里的非锁错误（如 `insert` 的「任务 X 已存在」「…还有暂停的任务」）是调用方自己的
-				// 业务失败，两种模式都原样上抛 —— 包装成持久化失败会被降级路径吞成静默。
+    // A non-lock error inside the callback (e.g. `insert`'s "task X already exists" / "... still has paused tasks") is the caller's own
+    // business failure and is thrown as-is in both modes - wrapping it as a persistence failure would be swallowed into silence by the degraded path.
 				throw error;
 			}
 			if (!dirty && JSON.stringify([...disk.entries()]) !== before) dirty = true;
@@ -1006,7 +1006,7 @@ export class TaskStore {
 					try {
 						options?.onFailure?.(error);
 					} catch {
-						// 补偿是尽力而为，保留原始写盘错误。
+      // Compensation is best effort and preserves the original write error.
 					}
 					if (options?.strict) {
 						throw new TaskLedgerUnpersistedError(
@@ -1015,20 +1015,20 @@ export class TaskStore {
 							error,
 						);
 					}
-					// 非 strict：一个字节都不改内存（内存与磁盘仍然一致），并明确返回「未应用」——
-					// 回调确实执行过一次，但结果没落盘，调用方绝不能把它当成功。
+     // Non-strict: not a byte of memory changes (memory and disk stay consistent) and "not applied" is returned explicitly -
+     // the callback really did run once but its result was not persisted, so the caller must never treat it as success.
 					this.warn(options, `task ledger write failed; nothing was persisted this time, please retry later: ${(error as Error).message}`);
 					return { applied: false, reason: "write" };
 				}
 			}
-			// 只有真写进盘（或本就无需写）才同步内存：内存与磁盘一致只从这里收敛。
+   // Memory is synced only after a real write to disk (or when no write was needed): memory/disk consistency converges only here.
 			this.syncMemory(disk);
 			this.statKey = this.currentStatKey();
 			if (options?.afterWrite) {
 				try {
 					options.afterWrite(result);
 				} catch {
-					// afterWrite 属于账本已提交后的同锁伴生落盘，异常由调用方内部采集，不伪造账本未落盘。
+     // afterWrite is companion persistence under the same lock after the ledger has been committed; exceptions are collected inside the caller and never forged into "ledger not persisted".
 				}
 			}
 			return { applied: true, value: result };
@@ -1036,7 +1036,7 @@ export class TaskStore {
 		return committed as TaskStoreMutation<T>;
 	}
 
-	/** 一条未落盘告警：同一文案 5 秒内只打一次，避免刷屏。 */
+ /* One not-persisted warning: the same text is printed once per 5 seconds to avoid flooding. */
 	private warn(options: Pick<TaskStoreMutateOptions, "onUnpersisted"> | undefined, message: string): void {
 		const onUnpersisted = options?.onUnpersisted ?? this.deps.onUnpersisted;
 		if (!onUnpersisted) return;

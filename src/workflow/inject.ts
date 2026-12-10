@@ -1,11 +1,11 @@
 /**
- * boss 与成员侧的动态 `[STEWARD ACTIVE]` 状态块（对标 pi-goal-x compact-v2）。
+ * Dynamic `[STEWARD ACTIVE]` status block for boss and members (modelled on pi-goal-x compact-v2).
  *
- * 设计原则：
- * 1. **统一 `[SECTION]` 段落**：全程只用方括号头分段，不用 XML 双标签，省 token 且视觉一致。
- * 2. **有界游标 + 按需拉取**：计划步骤与成员任务都只展开 Current + Next，其余折叠并提示 `get_task()` / `board()`。
- * 3. **一块、一个位置、一个 run 内冻结**（见 `retention.ts`），粗粒度 scope 变化才重锚，保住 prompt cache。
- * 4. **没事就不注入**：不在模式里、没有成员也没有可提醒的事 → 返回 undefined。
+ * Design principles:
+ * 1. **Uniform `[SECTION]` segments**: only bracketed headers split the block, never XML tags - fewer tokens and a consistent look.
+ * 2. **Bounded cursor + fetch on demand**: plan steps and member tasks expand only Current + Next, everything else is folded with a `get_task()` / `board()` hint.
+ * 3. **One block, one position, frozen for a run** (see `retention.ts`); only coarse scope changes re-anchor, preserving the prompt cache.
+ * 4. **Inject nothing when there is nothing to say**: not in the mode, no members and nothing to remind -> return undefined.
  */
 
 import { notesFile, STEWARD_DIR, taskBodyHint, type StewardPaths } from "../project/paths.js";
@@ -26,59 +26,59 @@ import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
 /**
- * 状态块指路所需的团队路径子集。
+ * Subset of team paths needed to point the status block at files.
  *
- * 命名团队的状态目录在 `.pi/steward/teams/<name>/` 下，成员又常在隔离 worktree 里开工：
- * 硬编码默认团队的 `.pi/steward/...` 会让 `read` 读到别的团队的黑板/笔记，或者干脆不存在。
- * 因此指路一律用当前团队派生的路径；调用点拿不到 `paths` 时才回退旧的默认团队文案。
+ * The state directory of a named team lives under `.pi/steward/teams/<name>/`, and members often start work inside an isolated worktree:
+ * hardcoding the default team's `.pi/steward/...` would make `read` open another team's board/notes, or a path that does not exist at all.
+ * So every pointer uses the current team's derived path; only call sites without `paths` fall back to the old default-team wording.
  */
 export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "notes"> & Partial<Pick<StewardPaths, "boards">>;
 
-/** 块里显示的团队快照。 */
+/* Team snapshot shown in the block. */
 export interface InjectInput {
 	task?: string;
-	/** 兼容保留字段：已不再渲染到 `[TEAM]`，实时在途工单按需由 `get_task()` 拉取。 */
+ /* Compatibility field: no longer rendered into `[TEAM]`; in-flight tasks are fetched on demand via `get_task()`. */
 	tasks?: Map<string, string>;
-	/** 兼容保留字段：已不再渲染到 `[TEAM]`，待验收工单按需由 `get_task()` 拉取。 */
+ /* Compatibility field: no longer rendered into `[TEAM]`; tasks awaiting review are fetched on demand via `get_task()`. */
 	pendingReview?: ReadonlyMap<string, readonly string[]>;
 	team: Team;
-	/** 兼容保留字段：实时忙闲与工具态不再进入注入块与 scope，避免频繁重锚破坏前缀缓存。 */
+ /* Compatibility field: live busy/idle state and tool state no longer enter the injected block or the scope, avoiding frequent re-anchoring that breaks the prefix cache. */
 	statuses: MemberStatus[];
 	/**
-	 * 当前团队的状态目录布局：截断指路要用真实团队路径（命名团队在 `teams/<name>/` 下），
-	 * 不再硬编码默认团队的 `.pi/steward/`。不传时回退默认团队的旧文案。
+  * State directory layout of the current team: truncation pointers need the real team path (named teams live under `teams/<name>/`)
+  * instead of a hardcoded default-team `.pi/steward/`. Falls back to the old default-team wording when omitted.
 	 */
 	paths?: StatePaths;
 	board?: string;
-	/** boss 上一轮是否亲自动手改过文件（只用于报告计数，不进注入块）。 */
+ /* Whether boss personally edited files in the previous round (used only for report counting, never in the injected block). */
 	selfEdit?: { tool: string; path?: string };
-	/** boss 自己名下未结单的根任务列表（`target === "boss"`）。 */
+ /* Root tasks still open under boss itself (`target === "boss"`). */
 	bossTasks?: readonly MemberTaskEntry[];
-	/** 是否已经收尾。 */
+ /* Whether the team has already been wrapped up. */
 	finished?: boolean;
-	/** 卡死告警（来自 StatusTracker）。 */
+ /* Stuck warnings (from StatusTracker). */
 	stalls?: string[];
-	/** 首批雇佣申请的状态。 */
+ /* Status of the first-batch hiring application. */
 	approval?: "pending" | "rejected";
-	/** 待批准申请的名单（一句话，已按代号渲染）。 */
+ /* List of applications awaiting approval (one line, rendered by codename). */
 	approvalWho?: string;
-	/** 团队当前是否通过 pause 暂停了在途工作。 */
+ /* Whether the team currently paused in-flight work via pause. */
 	paused?: boolean;
-	/** 已暂停的在途任务数。 */
+ /* Number of paused in-flight tasks. */
 	pausedTasks?: number;
-	/** 已暂停的工作成员数。 */
+ /* Number of paused working members. */
 	pausedMembers?: number;
-	/** 可选的暂停原因。 */
+ /* Optional pause reason. */
 	pausedReason?: string;
-	/** 非 Boss 主体（如 manager 自主招人/离职/调部）引起的外部组织变更版本号，纳入 Boss 强一致 scope 立即重锚。 */
+ /* Version of external organizational changes caused by non-boss subjects (e.g. a manager hiring/leaving/moving a department), part of boss's strong-consistency scope and re-anchored immediately. */
 	externalRevision?: number;
-	/** 任务账本当前读不出来（`TaskStore.readFault`）：任务区必须显式标注，不得当成空闲/零任务。 */
+ /* The task ledger cannot be read right now (`TaskStore.readFault`): the task section must say so explicitly instead of masquerading as idle/zero tasks. */
 	tasksReadFault?: boolean;
-	/** 本进程此前成功读过账本（`TaskStore.hasLoadedLedger`）：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+ /* This process read the ledger successfully before (`TaskStore.hasLoadedLedger`): when the read fails and memory is empty it distinguishes "once read as empty" from a cold start. */
 	ledgerLoadedOnce?: boolean;
 }
 
-/** 块 + 它属于哪个 scope（`scope` 变立刻重锚，`lazyScope` 变走搭便车与 33 轮兜底）。 */
+/* The block plus the scope it belongs to (`scope` changes re-anchor immediately, `lazyScope` changes ride along and fall back to the 33-round rule). */
 export interface StewardState {
 	state: string;
 	scope: string;
@@ -89,21 +89,21 @@ export interface StewardState {
 	pinned?: boolean;
 }
 
-/** 兼容旧调用点：XML 尖括号转义。 */
+/* Compatibility with old call sites: XML angle-bracket escaping. */
 export function escapePromptPayload(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
- * 行首「非可见空白 + 段落标记」判据：Unicode 空白（`\s`，含 NBSP / BOM / 全角空格）与
- * `runtime-types.ts` 的零宽集合共用同一字符集口径；命中后缩进两格，防止自由文本伪造顶层
- * `[SECTION]` / XML 闭合分段。
+ * Line-start rule for "invisible whitespace + section marker": Unicode whitespace (`\s`, including NBSP / BOM / full-width space) shares one character set with
+ * the zero-width set in `runtime-types.ts`; a match is indented by two spaces so free text cannot forge a top-level
+ * `[SECTION]` / XML close segment.
  */
 const SECTION_HEAD_RE = new RegExp(`^[\\s${INVISIBLE_CHARS}]*(?:\\[|<\\/[A-Za-z])`);
 
 /**
- * 纯 `[SECTION]` 载荷防逃逸：把行首以 `[` 开头或 XML 闭合标签行缩进，
- * 防止自由文本伪造顶层 `[NOW]` / `[TASKS]` / `[TEAM]` 分段，同时保留代码里的 `<T>` / `a > b`。
+ * Escape prevention for pure `[SECTION]` payloads: indent lines that start with `[` or are XML closing tags,
+ * so free text cannot forge top-level `[NOW]` / `[TASKS]` / `[TEAM]` segments while code like `<T>` / `a > b` stays intact.
  */
 export function sanitizeSectionPayload(text: string): string {
 	return text
@@ -113,19 +113,19 @@ export function sanitizeSectionPayload(text: string): string {
 		.join("\n");
 }
 
-/** 目标文本内联上限。 */
+/* Inline limit for the goal text. */
 export const GOAL_MAX_CHARS = 300;
-/** 黑板注入上限：超出按行边界截断并指路 `board()` / 当前团队的真实 `board.md`。 */
+/* Board injection limit: content beyond it is truncated at a line boundary with a pointer to `board()` / the current team's real `board.md`. */
 export const BOARD_MAX_CHARS = 600;
-/** 上一级看板缩略大纲上限（优先抽 Markdown 标题，无标题回退前 3 行）。 */
+/* Outline limit for the parent-level board digest (prefer Markdown headings, fall back to the first 3 lines when there are none). */
 export const PARENT_BOARD_OUTLINE_MAX_CHARS = 160;
-/** 成员状态块里当前任务正文上限：超长时落盘到当前团队的 `tasks/<taskId>.md` 并指路 `get_task`。 */
+/* Limit for the current task body in the member status block: when too long it is persisted to the current team's `tasks/<taskId>.md` with a `get_task` pointer. */
 export const MEMBER_TASK_MAX_CHARS = 1200;
-/** 成员状态块里个人笔记上限。 */
+/* Limit for personal notes in the member status block. */
 export const MEMBER_NOTES_MAX_CHARS = 800;
-/** 每条活在 TEAM 行里只留一句话，够 boss 对上号就行。 */
+/* Each live task gets one line in the TEAM section, just enough for boss to map it. */
 const TASK_LINE_MAX = 48;
-/** Next 排队任务单行摘要上限。 */
+/* Summary limit for one queued Next task line. */
 const NEXT_TASK_LINE_MAX = 120;
 
 export type TaskLifecycleState = "active" | "queued" | "pending_review";
@@ -135,20 +135,20 @@ export interface MemberTaskEntry {
 	assigner: string;
 	assignerLabel: string;
 	state: TaskLifecycleState;
-	/** ≤20 字简短任务标题（选填）。 */
+ /* Short task title of <= 20 characters (optional). */
 	title?: string;
-	/** 直属上级任务编号（仅暴露 1 层，防上下文膨胀）。 */
+ /* Task id of the direct parent task (only 1 level is exposed, to prevent context bloat). */
 	parentTaskId?: string;
-	/** 直属上级任务精简标题（≤20 字）。 */
+ /* Compact title of the direct parent task (<= 20 characters). */
 	parentTitle?: string;
-	/** 直属上级任务正文文件路径（仅超长已落盘时提供，便于成员按需只读）。 */
+ /* File path of the direct parent task body (only provided when an over-long body was persisted, so members can read it on demand). */
 	parentTaskFile?: string;
 	text: string;
-	/** 最近一次 rework_task 打回返工要求（紧跟 Current 任务正文展示，防会话压缩后失忆）。 */
+ /* Most recent rework_task demand (shown right after the Current task body so a compressed session does not forget it). */
 	lastReworkText?: string;
 	taskFile?: string;
 	worktreeBranch?: string;
-	/** 个人执行计划快照（不参与 scope 计算，仅在重锚时顺带注入未完结步骤）。 */
+ /* Personal plan snapshot (not part of scope computation; unfinished steps ride along when re-anchoring). */
 	plan?: TaskPlanSnapshot;
 }
 
@@ -157,34 +157,34 @@ export interface MemberInjectInput {
 	team: Team;
 	statuses: MemberStatus[];
 	bossState?: string;
-	/** 本级看板原文（直属 boss 成员为根看板；部门成员/部长为本部门看板）。 */
+ /* Raw text of this level's board (the root board for boss's direct members; the department board for department members/managers). */
 	board?: string;
-	/** 本级看板文件路径（超长截断时用于 `read` 指路）。 */
+ /* File path of this level's board (used for `read` pointers when content is truncated). */
 	boardPath?: string;
-	/** 上一级看板原文（一级部门对应根看板，二级子部门对应一级父部门看板）；注入时仅展示标题大纲。 */
+ /* Raw text of the parent-level board (the root board for first-level departments, the level-1 parent department board for level-2 sub-departments); only the heading outline is injected. */
 	parentBoard?: string;
-	/** 上一级看板展示标签（如 `根看板` / `上级「研发部」看板`）。 */
+ /* Display label of the parent-level board (e.g. `root board` / `parent "engineering" board`). */
 	parentBoardLabel?: string;
-	/** 上一级看板文件路径（用于按需 `read` 完整内容）。 */
+ /* File path of the parent-level board (for reading the full content on demand). */
 	parentBoardPath?: string;
 	notes?: string;
 	facts?: string;
 	tasks: readonly MemberTaskEntry[];
-	/** 当前团队状态目录布局：黑板/笔记/长任务正文的截断指路按它派生（不传时回退默认团队文案）。 */
+ /* State directory layout of the current team: truncation pointers for board/notes/long task bodies derive from it (falls back to default-team wording when omitted). */
 	paths?: StatePaths;
-	/** 强制删老块并在最新位置重锚（如刚收到新任务或刚结单）。 */
+ /* Force removal of the old block and a re-anchor at the newest position (e.g. right after receiving a new task or closing one out). */
 	reanchor?: boolean;
-	/** 任务账本当前读不出来：任务区必须显式标注，不得当成空闲/零任务。 */
+ /* The task ledger cannot be read right now: the task section must say so explicitly instead of masquerading as idle/zero tasks. */
 	tasksReadFault?: boolean;
-	/** 本进程此前成功读过账本：读坏且内存为空时用它区分「曾读到空」与冷启动。 */
+ /* This process read the ledger successfully before: when the read fails and memory is empty it distinguishes "once read as empty" from a cold start. */
 	ledgerLoadedOnce?: boolean;
 }
 
 /**
- * 抽取上一级看板的缩略大纲：
- * - 优先提取 Markdown 标题行（`#` / `##` / `###`，忽略代码块内 `#` 注释）；
- * - 若无标题，回退前 3 个非空行；
- * - 最终按行边界截断至 `maxChars`（默认 160 字）。
+ * Extracts the outline of the parent-level board:
+ * - prefer Markdown heading lines (`#` / `##` / `###`, ignoring `#` comments inside code blocks);
+ * - with no headings, fall back to the first 3 non-empty lines;
+ * - finally truncate at a line boundary to `maxChars` (default 160 characters).
  */
 export function summarizeBoardOutline(content: string, maxChars = PARENT_BOARD_OUTLINE_MAX_CHARS): string {
 	const normalized = content.replace(/\r\n/g, "\n").trim();
@@ -211,12 +211,12 @@ export function summarizeBoardOutline(content: string, maxChars = PARENT_BOARD_O
 	return cut.truncated ? `${cut.text}\n…` : cut.text;
 }
 
-/** 一行文本压成一行并限长。 */
+/* Squeezes one line of text into a single line and limits its length. */
 function oneLine(text: string, limit = TASK_LINE_MAX): string {
 	return clipText(text.replace(/\s+/g, " ").trim(), limit);
 }
 
-/** 按行边界截断多行文本（单行超长时才在行内截断），避免腰斩句子。 */
+/* Truncates multi-line text at a line boundary (in-line truncation only when a single line is over-long), so sentences are not cut in half. */
 function truncateLines(text: string, maxChars: number): { text: string; truncated: boolean; totalChars: number } {
 	const normalized = text.replace(/\r\n/g, "\n").trim();
 	const totalChars = normalized.length;
@@ -239,7 +239,7 @@ function truncateLines(text: string, maxChars: number): { text: string; truncate
 	return { text: kept.join("\n"), truncated: true, totalChars };
 }
 
-/** 找出同代号冲突集合：仅当多个成员同名时附加内部 name 消歧。 */
+/* Finds codename collisions: the internal name is appended for disambiguation only when several members share one codename. */
 function duplicateCodenames(members: readonly Member[]): Set<string> {
 	const seen = new Set<string>();
 	const dups = new Set<string>();
@@ -262,11 +262,11 @@ function memberLabel(member: Member | undefined, fallbackName: string, dups: Rea
 }
 
 export interface LeaderVisibility {
-	/** 第一级（直属 · 优先派活）：本级未再分部成员 + 直属下级部门部长。 */
+ /* First level (direct reports, assigned first): members not filed under any department + managers of direct sub-departments. */
 	direct: Member[];
-	/** 第二级（下级编制 · 仅参考）：第一级各部长的直属下属（不含第三级孙部门底层员工）。 */
+ /* Second level (sub-organization, reference only): the direct reports of each first-level manager (excluding the rank-and-file of level-3 grandchild departments). */
 	secondTier: Array<{ department: string; members: Member[] }>;
-	/** 全部两级内可见成员（去重）。 */
+ /* All members visible within the two levels (deduplicated). */
 	allVisible: Member[];
 }
 
@@ -290,10 +290,10 @@ function secondTierOfDept(team: Team, deptName: string): Member[] {
 }
 
 /**
- * 计算 boss 的向下两级可见编制：
- * - 第一级（直属）：未进部门直属成员 + 一级部门部长；
- * - 第二级（一级部下级）：每个一级部门的直属员工 + 该一级部下属二级子部门的部长；
- * - 第三级及以下（如二级子部门的普通员工）：对 boss 透明不可见。
+ * Computes the two-level-down headcount visible to boss:
+ * - level 1 (direct): members not filed into a department + level-1 department managers;
+ * - level 2 (reports of level-1 departments): the direct staff of each level-1 department + the managers of its level-2 sub-departments;
+ * - level 3 and below (e.g. rank-and-file of level-2 sub-departments) are transparent to boss and not visible.
  */
 export function bossVisibleMembers(team: Team): LeaderVisibility {
 	const direct = directReportsOf(team, "boss");
@@ -325,9 +325,9 @@ function activeDepartmentLead(team: Team, deptName: string): Member | undefined 
 }
 
 /**
- * 渲染第二级部门编制行：
- * - 若该部门有在任部长，将普通成员折叠为角色人数统计（`worker×N · reviewer×M`），子部门仅列子部门名，不暴露个体代号以免诱发上级越级双头指挥；
- * - 若该部门部长空缺（上级成为临时代理直管人），自动展开具体成员代号以便直接接管。
+ * Renders a level-2 department line:
+ * - with a manager in post, rank-and-file members are folded into per-role counts (`worker×N · reviewer×M`) and sub-departments are listed by name only, never exposing individual codenames that would invite cross-level double command;
+ * - with the manager seat vacant (the superior acts as temporary direct owner), member codenames are expanded so the superior can take over directly.
  */
 function formatSecondTierDepartmentLine(
 	team: Team,
@@ -363,11 +363,11 @@ function formatSecondTierDepartmentLine(
 }
 
 /**
- * 渲染 boss 侧的稳定编制表 `[TEAM]`（仅展示向下两级，显式突出「直属优先派活」）。
+ * Renders boss's stable `[TEAM]` roster (two levels down only, explicitly highlighting "direct reports are assigned first").
  *
- * 不放实时忙闲（`running`/`waiting`/`idle`）、当前工具（`正在 bash`）、在途工单与摘要：
- * 高频实况放进常驻注入块会导致每轮重锚击穿 GPT/OpenAI 前缀缓存；实时进展由对话流中的
- * `create_task` / `report` 消息与按需调用的 `get_task()` 承载。
+ * No live busy/idle (`running`/`waiting`/`idle`), current tool (`running bash`), in-flight tasks or summaries are included:
+ * high-frequency live state inside a resident injected block re-anchors every round and breaks the GPT/OpenAI prefix cache; live progress is carried by
+ * `create_task` / `report` messages in the conversation stream and by `get_task()` calls on demand.
  */
 function formatBossTeam(team: Team): string {
 	const { direct, secondTier, allVisible } = bossVisibleMembers(team);
@@ -394,7 +394,7 @@ function formatBossTeam(team: Team): string {
 }
 
 /**
- * 拼出这一轮的 boss 状态块；返回 undefined 表示「这一轮没什么好说的，别注入」。
+ * Builds boss's status block for this round; returning undefined means "nothing to say this round, do not inject".
  */
 export function buildStewardState(input: InjectInput): StewardState | undefined {
 	const { team } = input;
@@ -407,9 +407,9 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
 	const staleSnapshot = tasksFault && bossTasks.length > 0;
 
-	// 强一致 scope：空团队首建切换（0 ↔ N）、审批状态切换、卡死告警及非 Boss 主体引发的组织变更会立刻重锚；
-	// 收尾终态（finished）与其余由 Boss 自身工具触发的变更归入 lazyScope，保住前缀缓存。
-	// 账本读坏同样进 scope：告警必须立刻出现在这一轮，不能等 lazy 兜底（修好后也会立刻退回正常块）。
+ // Strong-consistency scope: first-team creation switches (0 <-> N), approval state switches, stuck warnings and organizational changes caused by non-boss subjects re-anchor immediately;
+ // the finished final state and other changes triggered by boss's own tools go into lazyScope, preserving the prefix cache.
+ // A broken ledger read is also part of scope: the warning must appear in this round and cannot wait for the lazy fallback (a recovered ledger returns to the normal block immediately as well).
 	const scope = [
 		members.length === 0 ? "empty" : "has-team",
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
@@ -505,15 +505,15 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`)
 		.join(",");
-	// 其余由 Boss 自身工具触发的编制/黑板/根任务/暂停/收尾终态变化（tool_result 已在上下文尾部）归入 lazyScope，
-	// 走压缩/TTL 免费搭便车 + 33 轮兜底（plan 更新仍不进入任一 scope）。
+ // Other roster/board/root-task/pause/finished-state changes triggered by boss's own tools (the tool_result is already at the end of the context) go into lazyScope,
+ // riding along for free on compaction/TTL plus the 33-round fallback (plan updates still enter no scope at all).
 	const bossSlots = taskRenderSlots(bossTasks);
 	const lazyScope = [
 		input.paused ? "paused" : "active",
 		input.finished ? "finished" : "open",
 		rosterSig,
 		renderedSignature(board, BOARD_MAX_CHARS),
-		// [GOAL] 的截断提示只写 `get_task()` 指路、不写字数：纯长度变化块里看不出来。
+  // [GOAL]'s truncation hint only points at `get_task()` without character counts: a pure length change is invisible in the block.
 		bossTasks.length === 0 ? visibleBodySignature(taskText, GOAL_MAX_CHARS) : "",
 		bossTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, bossSlots)}`).join(","),
 	].join("|");
@@ -527,12 +527,12 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 }
 
 /**
- * 注入指纹口径：只对「真正渲染进块里的那部分」取指纹。
+ * Injection fingerprint rule: fingerprint only the part that is actually rendered into the block.
  *
- * `scope`/`lazyScope` 一漂移就立即重锚，而块本身只渲染截断后的前若干字（目标 300 / 黑板 600 /
- * 任务正文 1200 / 笔记 800）。指纹若取未截断全文，截断线之后的改动会让 scope 判定「强一致变更」
- * 而重锚——可块里一个字都没变（连「共 N 字」提示也不变），纯白丢一次前缀缓存。
- * 截断后的可见文本 + 截断提示里的总字数才是「块里看得见的东西」，指纹就只跟这两者走。
+ * `scope`/`lazyScope` re-anchor immediately on any drift, while the block itself only renders the truncated first characters (goal 300 / board 600 /
+ * task body 1200 / notes 800). Fingerprinting the untruncated full text would make changes beyond the cut-off look like a "strong-consistency change"
+ * and re-anchor - even though not a byte in the block changed (not even the "N characters total" hint), wasting a prefix cache for nothing.
+ * The truncated visible text plus the total count in the truncation hint are "what can be seen in the block", so the fingerprint follows only those two.
  */
 function renderedSignature(text: string, maxChars: number): string {
 	const cut = truncateLines(text, maxChars);
@@ -540,9 +540,9 @@ function renderedSignature(text: string, maxChars: number): string {
 }
 
 /**
- * 同 `renderedSignature`，但用于「提示只写『已截断』、不写字数」的块（`[GOAL]` / `[NOTES]` / `[最新返工要求]`）：
- * 指纹 = 可见截断正文 + 是否被截断这一布尔。跨过截断阈值时提示行会凭空多出一行——那是块里真看得见的变化，
- * 必须失效；两边都已截断时，截断线之后的总字数变化块里看不出来，一律忽略。
+ * Same as `renderedSignature`, but for blocks whose hint says only "truncated" without a count (`[GOAL]` / `[NOTES]` / `[latest rework demand]`):
+ * fingerprint = visible truncated text + whether it was truncated. Crossing the truncation threshold adds a hint line - a change genuinely visible in the block, so it
+ * must invalidate; once both sides are truncated, count changes beyond the cut-off are invisible and are always ignored.
  */
 function visibleBodySignature(text: string, maxChars: number): string {
 	const cut = truncateLines(text, maxChars);
@@ -550,23 +550,23 @@ function visibleBodySignature(text: string, maxChars: number): string {
 }
 
 /**
- * `formatMemberTasks` 的逐条渲染口径：渲染与指纹共用这一处判定，避免「渲染改了、指纹没跟」的漂移。
- * Current = `active` 里第一条（其后接 `queued`），Next = 第二条，其余条目在块里只剩计数/省略行。
+ * Per-entry rendering rule of `formatMemberTasks`: rendering and fingerprinting share this one decision, so "rendering changed but the fingerprint did not" cannot drift.
+ * Current = the first entry of `active` (followed by `queued`), Next = the second entry, the rest leave only a count/omission line in the block.
  */
 function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 	current: MemberTaskEntry | undefined;
 	next: MemberTaskEntry | undefined;
 } {
-	// 渲染口径 = `[...active, ...queued]` 的前两条：active 全排在前，没有 active 时 queued 补位（q1 → Current、q2 → Next）。
+ // Rendering rule = the first two of `[...active, ...queued]`: active entries come first and queued ones fill in when there is no active (q1 -> Current, q2 -> Next).
 	const actionable = [...tasks.filter((t) => t.state === "active"), ...tasks.filter((t) => t.state === "queued")];
 	return { current: actionable[0], next: actionable[1] };
 }
 
 /**
- * 单条工单在块里「真正可见」的字段指纹，与 `formatMemberTasks` 的渲染物一一对应：
- * - Current 渲染标题、上级任务编号、正文（截断提示带「共 N 字」）与最新返工要求（截断提示不带字数，仅写「已截断」+ `get_task` 指路）；
- * - Next 只渲染标题或目标首行（120 字）；
- * - 其余条目只剩计数/省略行——正文、标题、上级编号与上级标题一个字节都不出现。
+ * Fingerprint of the fields of one task that are "really visible" in the block, in one-to-one correspondence with what `formatMemberTasks` renders:
+ * - Current renders the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_task` pointer);
+ * - Next renders only the title or the first line of the goal (120 characters);
+ * - the rest leave only a count/omission line - body, title, parent id and parent title do not appear at all.
  */
 function renderedTaskSignature(
 	t: MemberTaskEntry,
@@ -592,12 +592,12 @@ function shortHash(text: string): string {
 }
 
 /**
- * 截断后的「完整内容在哪」指路路径。
+ * Pointer path telling where the full content of a truncated piece lives.
  *
- * 命名团队的状态目录在 `.pi/steward/teams/<name>/` 下，成员又常在隔离 worktree 里开工：
- * 硬编码默认团队的 `.pi/steward/...` 会让 `read` 读到别的团队的黑板/笔记，或者干脆不存在。
- * 有 `paths` 时一律给当前团队的真实绝对路径（worktree 里也可直接打开）；没有 `paths`
- * （纯文案拼装的调用点）才回退默认团队的旧相对路径。
+ * The state directory of a named team lives under `.pi/steward/teams/<name>/`, and members often start work inside an isolated worktree:
+ * hardcoding the default team's `.pi/steward/...` would make `read` open another team's board/notes, or a path that does not exist at all.
+ * With `paths` available, always give the current team's real absolute path (openable from inside the worktree too); without `paths`
+ * (pure text-assembly call sites) fall back to the default team's old relative path.
  */
 function boardHintPath(paths: StatePaths | undefined): string {
 	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
@@ -613,29 +613,29 @@ function taskBodyHintPath(
 	recorded?: string,
 	expected?: string,
 ): string | undefined {
-	// 拿不到 `paths` 的纯文案调用点保留旧行为（账本原值）；有 `paths` 时只认本团队实际存在的正文，
-	// 缺失一律不给 read 指路（`get_task` 仍然可用，绝不把 read 引到别的团队的同 ID 正文）。
+ // Pure text call sites without `paths` keep the old behaviour (the ledger's raw value); with `paths`, only the current team's existing body is accepted,
+ // and a missing one gets no read pointer at all (`get_task` still works, and `read` is never pointed at another team's body with the same id).
 	if (!paths) return recorded;
 	return taskBodyHint(paths, taskId, expected);
 }
 
-/** 兼容旧调用点：只要块文本。 */
+/* Compatibility with old call sites: the block text alone. */
 export function buildStewardContext(input: InjectInput): string {
 	return buildStewardState(input)?.state ?? "";
 }
 
 /**
- * 按分形组织树裁剪 `[TEAM]` 可见范围（同一套规则递归适用于树的每一层：同一上级下的直属成员与直属子部门部长互为同级）：
- * - 部长（manager，直属上级为 `parent = parentOf(dept)`，一级部长 `parent === undefined` 即 boss）：
- *   - 向上：直线上级链（父部部长 → … → boss）；
- *   - 平级：同父级下的直属成员（`siblingDirects`：一级部长见 Boss 直属成员，二级部长见父部门直属员工）与兄弟部门现任部长（`otherManagers`）；
- *   - 向下（两级）：本部门直属下属 + 直接子部门部长（第 1 级），以及直接子部门的直属成员/孙部长（第 2 级）；第 3 级透明；
- * - 部门内普通成员（直属上级为本部门部长）：
- *   - 向上：直线上级链（本部长 → 父部长 → … → boss）；
- *   - 平级：本部门同事（`peers`）+ 本部门直接子部门的现任部长（`otherManagers`）；不可见外分支或子部门底层员工；
- * - Boss 直属成员（`department === ""`）：
- *   - 向上：`boss`；
- *   - 平级：其他 Boss 直属成员（`peers`）+ 一级部门现任部长（`otherManagers`）。
+ * Clips the `[TEAM]` visible range by the fractal org tree (the same rules apply recursively at every level: direct members and direct sub-department managers under one superior are peers):
+ * - manager (whose direct superior is `parent = parentOf(dept)`, level-1 managers have `parent === undefined`, i.e. boss):
+ * - upwards: the straight superior chain (parent department manager -> ... -> boss);
+ * - sideways: direct members under the same parent (`siblingDirects`: level-1 managers see boss's direct members, level-2 managers see the parent department's direct staff) and other managers of sibling departments (`otherManagers`);
+ * - downwards (two levels): this department's direct reports + direct sub-department managers (level 1), and the direct members/grandchild managers of direct sub-departments (level 2); level 3 is transparent;
+ * - rank-and-file member of a department (direct superior is this department's manager):
+ * - upwards: the straight superior chain (this manager -> parent manager -> ... -> boss);
+ * - sideways: colleagues in this department (`peers`) + managers of this department's direct sub-departments (`otherManagers`); other branches or rank-and-file of sub-departments are not visible;
+ * - boss's direct member (`department === ""`):
+ * - upwards: `boss`;
+ * - sideways: other boss direct members (`peers`) + managers of level-1 departments (`otherManagers`).
  */
 export function visibleTeamMembersFor(member: Member, team: Team): {
 	peers: Member[];
@@ -708,7 +708,7 @@ function formatMemberTasks(
 	const queued = tasks.filter((t) => t.state === "queued");
 	const review = tasks.filter((t) => t.state === "pending_review");
 
-	// 故障时任务计数不可靠（可能只是没读到），一律省略 0 计数，只保留 ledger 标注。
+ // Task counts are unreliable during a fault (they may simply not have been read), so the 0 count is always omitted and only the ledger marker is kept.
 	const headerFlags = [
 		...(fault ? ["ledger=corrupt"] : [`active=${active.length}`]),
 		...(fault ? [] : queued.length > 0 ? [`queued=${queued.length}`] : []),
@@ -790,7 +790,7 @@ function formatMemberTasks(
 }
 
 /**
- * 拼出非 boss 成员的 `[STEWARD ACTIVE]` 动态状态块（纯 `[SECTION]` + Current/Next 游标）。
+ * Builds the `[STEWARD ACTIVE]` dynamic status block for a non-boss member (pure `[SECTION]` + a Current/Next cursor).
  */
 export function buildMemberState(input: MemberInjectInput): StewardState {
 	const { member, team, tasks } = input;
@@ -825,7 +825,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	}
 	const visibleAll = [...visibleMap.values()];
 	const dups = duplicateCodenames(visibleAll);
-	// 成员侧 `[TEAM]` 按分形三层坐标（上级 / 同级 / 下级）展示稳定协作名单，不塞实时态以保缓存。
+ // The member-side `[TEAM]` shows the stable roster by fractal three-layer coordinates (superior / peers / subordinates) and carries no live state, preserving the cache.
 	const teamLines: string[] = [];
 	const isHead = Boolean(dept && member.role === "manager" && departmentBy(team, dept)?.manager === member.name);
 	if (ancestors.length > 0) {
@@ -915,12 +915,12 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 			formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
 	);
 
-	// 成员侧双层 scope + 纯收敛保缓存元数据：
-	// - 强一致 scope：自身角色/部门、个人交接笔记、本级看板正文（[BOARD]）与可执行工单（active/queued）变化进入 scope；
-	// - 慢变 lazyScope：同事名单（[TEAM]）、上级任务标题、上一级看板大纲与 pending_review 待验收单号走搭便车 + 33 轮兜底；
-	// - taskScopeBase / taskScopeEntries：仅记录非任务基线与 active/queued 工单的槽位无关契约指纹，
-	//   供 LiveContext 识别「report(done) / finish_task(done) 纯收敛（无新单/无改契约/无取消）」，原地保缓存不炸前缀；
-	// - [FACTS] 与 plan 不进任一 scope（下次自然重锚/切单时顺带刷新，避免并行多 worker 任一人完工把全员在途缓存集体打穿）。
+ // Member-side two-layer scope plus cache-preserving convergence metadata:
+ // - strong-consistency scope: own role/department, personal handover notes, this level's board text ([BOARD]) and actionable tasks (active/queued) changes enter scope;
+ // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, parent board outline and pending_review ids ride along plus the 33-round fallback;
+ // - taskScopeBase / taskScopeEntries: only record the slot-independent contract fingerprint of the non-task baseline and active/queued tasks,
+ // letting LiveContext recognize "report(done) / finish_task(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
+ // - [FACTS] and plan enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
 	const reviewTasks = tasks.filter((t) => t.state === "pending_review");
@@ -928,7 +928,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
-		// [NOTES] 的截断提示只指路文件、不写字数：纯长度变化不该漂移。
+  // [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
 		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
 		renderedSignature(board, BOARD_MAX_CHARS),
 	].join("|");
@@ -949,7 +949,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	].join("|");
 	const lazyScope = [
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
-		// 上级任务标题只对 Current 渲染（"上级任务: … · 标题"），其余条目看不到它。
+  // The parent task title is rendered only for Current ("parent task: ... - title"); the other entries cannot see it.
 		slots.current?.parentTitle ?? "",
 		shortHash(parentOutline),
 		reviewTasks.map((t) => t.taskId).join(","),
@@ -965,7 +965,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	};
 }
 
-/** 只有 boss 才需要看到 boss 版状态块（成员在 rack 侧注入 `buildMemberState`）。 */
+/* Only boss needs the boss version of the status block (members get `buildMemberState` injected on the rack side). */
 export function shouldInject(inMode: boolean): boolean {
 	return inMode;
 }
