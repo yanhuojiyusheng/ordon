@@ -18,7 +18,7 @@ Why tmux instead of a bare pty:
 Checks (any failure makes the exit code non-zero):
   1. entering the mode without a bare `start` works: the `steward · talking to …` status bar appears above the editor
   2. the native Pi footer (path + token/context/model) stays visible
-  3. the real approval dialog is approved only after it appears, and the approval end state matches the `.pi/steward/team.json` batch
+  3. the real approval dialog is approved only after it appears, and the approval end state matches the `.pi/steward/teams/default/team.json` batch
   4. members really ran tools (the status bar showed `N running`, N >= 1)
   5. esc while boss is idle leaves the mode (shell disappears) without exiting the process; esc while busy only interrupts this turn
      (decideEscape at src/tui/ui.ts:70-74 returns let-host-handle while busy),
@@ -685,8 +685,8 @@ def window_live_row(rows: list[str] | None) -> str:
 
 
 def read_members(cwd: str) -> dict[str, dict]:
-    """Read the roster (empty table when the file is missing)."""
-    path = os.path.join(cwd, ".pi/steward", "team.json")
+    """Read the roster from `.pi/steward/teams/default/team.json` (empty table when missing)."""
+    path = os.path.join(cwd, ".pi/steward/teams/default", "team.json")
     if not os.path.exists(path):
         return {}
     try:
@@ -755,10 +755,7 @@ def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
 
 def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     """Switch to a member and capture the title plus the continuously changing window text."""
-    team_path = os.path.join(cwd, ".pi/steward", "team.json")
-    members = {}
-    if os.path.exists(team_path):
-        members = json.load(open(team_path, encoding="utf-8")).get("members", {})
+    members = read_members(cwd)
     if not members:
         return
     name, member = next(iter(members.items()))
@@ -1162,9 +1159,6 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         footer_note += "；" + "；".join(footer_miss)
     add("Pi 原生页脚可见，无附加状态行", len(footer_lines) == 2, footer_note)
 
-    steward = os.path.join(cwd, ".pi/steward")
-    team_path = os.path.join(steward, "team.json")
-
     # Check the roster and the receipt spelling both while running and when wrapping up.
     members: dict[str, dict] = {}
     seen_members = snapshots.get("members_seen", "{}")
@@ -1172,8 +1166,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         members = json.loads(seen_members)
     except json.JSONDecodeError:
         members = {}
-    if os.path.exists(team_path):
-        live = json.load(open(team_path, encoding="utf-8")).get("members", {})
+    live = read_members(cwd)
+    if live:
         members = {**members, **live}
     named = {name: m.get("codename") for name, m in members.items()}
     add("boss 招了人", bool(members), f"members={list(members)}" if members else "team.json 不存在或为空")
