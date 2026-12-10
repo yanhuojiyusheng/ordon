@@ -16,6 +16,10 @@ import { freshProject } from "../helpers/fixture.ts";
 import { hireApproved } from "../helpers/team-factory.ts";
 import type { Member, Team } from "../../src/team/types.ts";
 
+// 与 src/workflow/report.ts:361 的 KEY_EN_RE 保持一致，用于校验模板头不越出白名单。
+const KEY_EN_RE =
+	/^(?:summary|conclusion|results?|verdict|findings?|evidence|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|approach|open\s+questions?|blockers?|next\s+steps?)\s*:/i;
+
 // 旧脚本用的 Promise.withResolvers 要 lib es2024，测试侧手写等价物。
 const deferred = <T = void>() => {
 	let resolve!: (value: T) => void;
@@ -155,12 +159,25 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 			expect(prompt.includes("[STEWARD ACTIVE]"), `${name} 提示词应说明动态状态块 [STEWARD ACTIVE] 语义`).toBeTruthy();
 			expect(prompt.includes('kind: "progress"'), `${name} 提示词应强调阶段性发现或进展主动上报`).toBeTruthy();
 			expect(prompt.includes('kind: "done"'), `${name} 提示词应说明交卷验收流程`).toBeTruthy();
-			expect(prompt.includes("固定交付模板") || prompt.includes("固定向上汇总模板"), `${name} 提示词应给出明确交付模板`).toBeTruthy();
+			expect(
+				prompt.includes("固定交付模板") ||
+					prompt.includes("固定向上汇总模板") ||
+					prompt.includes("Fixed Delivery Template") ||
+					prompt.includes("Fixed Upward Summary Template"),
+				`${name} 提示词应给出明确交付模板`,
+			).toBeTruthy();
 			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
-			const headers = [...prompt.matchAll(/`(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：`/g)].map((m) => m[1]);
+			// 过渡期：四份角色模板逐份英文化，断言先兼容中英两式，四份齐备后再收紧为英文口径。
+			const headers = [...prompt.matchAll(/`(?:(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：|([A-Z][A-Za-z ]+):)/g)].map(
+				(m) => m[1] ?? m[2] ?? "",
+			);
 			expect(headers.length, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join("、")}`).toBeGreaterThanOrEqual(3);
+			for (const h of headers) {
+				if (!/^[A-Z]/.test(h)) continue;
+				expect(KEY_EN_RE.test(`${h}:`), `${name} 模板要点头「${h}:」不在 report.ts KEY_EN_RE 白名单内`).toBeTruthy();
+			}
 			const sample = [
-				...headers.map((h) => `${h}：示例内容-${h}`),
+				...headers.map((h) => `${h}${/^[A-Z]/.test(h) ? ":" : "："} 示例内容-${h}`),
 				...Array.from({ length: 30 }, (_, i) => `细节过程行 ${i}：${"a".repeat(25)}`),
 			].join("\n");
 			const summary = summarizeReceipt(sample, undefined, `t-${name}`, `t-${name}.md`, 300);
