@@ -128,7 +128,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			// 统一走安全入口：先预检（在途/下级依赖/有效内容），只对部门主分支释放驻留部长，失败自动重绑。
+			// Go through the safe entry point: pre-check (in-flight / subordinate dependencies / effective content), release the seated manager only for a department main branch, and rebind automatically on failure.
 			const result = await runtime.settleWorktree(taskId, params.action, {
 				force: params.force === true,
 				...(params.action === "merge" && params.strategy ? { strategy: params.strategy } : {}),

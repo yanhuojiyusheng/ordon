@@ -27,8 +27,8 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 			const runtime = getRuntime(ctx);
 			const targetDept = params.department?.trim();
 			if (targetDept && params.content !== undefined) {
-				// 两个参数互斥：department 只用于只读查看。不先拦下会掉进授权层的写部门分支，
-				// 报出「看板应由该部门部长维护」——把参数误用误导读成权限不足。
+				// The two parameters are mutually exclusive: department is for read-only viewing only. Without this guard the call
+				// falls into the authorization layer's write-department branch and reports "the board should be maintained by that department's manager" — a param misuse misread as insufficient permission.
 				return {
 					content: [
 						{

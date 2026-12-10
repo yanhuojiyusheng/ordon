@@ -125,8 +125,8 @@ export function createReportTool(
 					);
 				}
 			}
-			// 显式 taskId 是路由与结算声明：只认账本里确实派给自己的未结单工单。
-			// 编号写错/属于他人时必须当场拒绝并给出可汇报编号，绝不回退到自动绑定或借该编号投递。
+			// An explicit taskId is the routing and settlement declaration: only accept an unfinished ticket actually assigned to this member in the ledger.
+			// A wrong id or someone else's must be refused on the spot with the reportable ids, and must never fall back to auto-binding or delivery under that id.
 			if (taskId && listOwnOpenTasks) {
 				const ownIds = listOwnOpenTasks().map((t) => t.taskId.trim()).filter(Boolean);
 				if (!ownIds.includes(taskId)) {
@@ -142,9 +142,9 @@ export function createReportTool(
 			let escalate = false;
 			if (wantsBoss) {
 				if (role === "manager" && dept && !parentDept) {
-					// 一级部长的 report 本来就会直达 boss（无 taskId）或派活人（带 taskId）；
-					// 再传 to="boss" 只会被静默受理却不标越级（R-11）。这里不能提 severity/reason，
-					// 本分支先 return，写了也会被同一分支拦，只会让部长反复重试。
+					// A top-level manager's report already goes straight to boss (no taskId) or to the assigner (with taskId);
+					// passing to="boss" again is only silently accepted without marking escalation (R-11). Do not mention severity/reason here:
+					// this branch returns first, so writing them would trip the same branch and only make the manager retry.
 					return refused(
 						`A manager need not pass to="boss": report without taskId goes straight to boss and report with taskId routes to the assigner; just call report without to.`,
 					);

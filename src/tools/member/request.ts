@@ -4,7 +4,7 @@ import type { MemberRpcPayload, MemberRpcReply, RackEvent } from "../../rack/rac
 export type EmitMemberEvent = (event: RackEvent) => boolean;
 export type CallHostRpc = (request: MemberRpcPayload) => Promise<MemberRpcReply>;
 
-/** 每次管理请求的编号。 */
+/** Id of each management request. */
 export function nextRequestId(kind: string): string {
 	return `${kind}-${randomUUID()}`;
 }
@@ -14,7 +14,7 @@ export type MemberRequestDetails =
 	| ({ status: "unknown"; ok: false; requestId: string } & Record<string, unknown>)
 	| { status: "error"; ok: false; requestId?: string };
 
-/** 统一形状：请求未能送达或前台返回明确失败。 */
+/** Uniform shape: the request could not be delivered, or the front desk returned an explicit failure. */
 export function refused(message: string, requestId?: string) {
 	return {
 		content: [{ type: "text" as const, text: message }],
@@ -24,9 +24,9 @@ export function refused(message: string, requestId?: string) {
 }
 
 /**
- * 成员管理/协作工具统一派发入口：
- * - 真实 rack 运行（注入了 `callHost`）：等待前台同步 RPC 执行完毕，在当轮 `tool_result` 直接返回真实结果；
- * - 未传 `callHost` 的旧版单测桩：回退至单向 `emit(event)` 兼容路径。
+ * Uniform dispatch entry for member management/collaboration tools:
+ * - real rack run (with `callHost` injected): await the front desk's synchronous RPC, and return the real result inside the current turn's `tool_result`;
+ * - legacy unit-test stub without `callHost`: fall back to the one-way `emit(event)` compatibility path.
  */
 export async function dispatchMemberRequest(
 	request: MemberRpcPayload,
@@ -41,8 +41,8 @@ export async function dispatchMemberRequest(
 	if (callHost) {
 		const reply = await callHost(request);
 		if (!reply.ok) {
-			// 等待超时只丢了 rack 本地等待项，宿主可能仍在执行或已落盘：必须把「结果未知」单独回给上层，
-			// 保留请求编号并提示先核对状态，避免它被当成明确拒绝后按新请求重试而重复执行。
+			// A wait timeout only drops the rack-local wait entry; the host may still be executing or may have persisted: report "result unknown" separately upward,
+			// keep the request id and ask to verify state first, so it is not taken as an explicit refusal and retried as a new request (which would duplicate execution).
 			if (reply.details?.status === "unknown") {
 				return {
 					content: [{ type: "text" as const, text: reply.text }],

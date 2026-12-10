@@ -103,8 +103,8 @@ export function createMemberPlanTool(
 			if (targetTaskId) {
 				const found = ownOpen.find((t) => t.taskId === targetTaskId);
 				if (!found) {
-					// 成员在 report(done) 之后习惯性补勾全部 done 或清空计划：
-					// 仅当该 taskId 确属本人待验收单或本会话刚交卷过，返回温和幂等无错回执，避免 isError 刺激多余恢复轮次。
+					// Members habitually re-tick every step done or clear the plan after report(done):
+					// only when that taskId truly belongs to the member's own pending-review ticket, or this session just submitted it, return a gentle idempotent no-error receipt so isError does not provoke extra recovery turns.
 					const isOwnReportedDone =
 						allOwn.some((t) => t.taskId === targetTaskId && t.state === "pending_review") ||
 						wasRecentlyReportedDone?.(targetTaskId) === true;

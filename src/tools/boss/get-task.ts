@@ -32,10 +32,10 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 				taskId: params.taskId,
 				section: params.section,
 			});
-			// 显式 taskId 未命中只回一句「找不到任务：…」：必须标 isError，
-			// 否则模型会把查不到当成成功（与 finish_task/worktree/dept 的失败态对齐）。
+			// An explicit taskId miss replies only with "task not found: …": it must be flagged isError,
+			// otherwise the model treats a miss as success (aligned with the failure states of finish_task/worktree/dept).
 			const missing = Boolean(taskId) && text.startsWith(TASK_NOT_FOUND_PREFIX);
-			// 账本损坏必须标失败态：读坏不能伪装成「没有任务」或「找不到任务」的成功回执。
+			// A corrupt ledger must also be a failure state: an unreadable ledger must never masquerade as a "no tasks" or "task not found" success.
 			const unreadable = text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX);
 			return {
 				content: [{ type: "text", text }],
