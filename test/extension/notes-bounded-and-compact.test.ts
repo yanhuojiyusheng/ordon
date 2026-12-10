@@ -25,7 +25,7 @@ it("笔记限长：appendBoundedNote 超出字符上限时自动裁切最早条�
 		expect(content.length, `笔记文件应控制在上限内，实际 ${content.length}`).toBeLessThanOrEqual(220);
 		expect(content.includes("#10") && content.includes("第 10 条笔记"), `应保留最新条目：${content}`).toBeTruthy();
 		expect(!content.includes("#1\n") && !content.includes("第 1 条笔记"), `最早条目应被裁切：${content}`).toBeTruthy();
-		expect(content.includes("早期交接笔记已按上限裁剪"), `裁切后应保留省略提示头：${content}`).toBeTruthy();
+		expect(content.includes("(earlier handover notes were trimmed to the cap)"), `裁切后应保留省略提示头：${content}`).toBeTruthy();
 		// R-19：预算连中间标记都放不下时的「从头硬切」兜底同样不得劈开代理对
 		// （utf8 落盘会把孤立代理写成 U+FFFD，因此用替换符缺席来探真）。
 		const tight = join(dir, "w2.md");
@@ -49,13 +49,13 @@ it("笔记限长：单条超长笔记与旧条目并存时，带裁剪提示的�
 		expect(content.length, `带提示头的笔记也必须控制在上限内，实际 ${content.length}`).toBeLessThanOrEqual(8000);
 		expect(content.includes("B".repeat(100)) && !content.includes("旧条目：别动导出名"), `应保留最新条目内容并裁掉旧条目`).toBeTruthy();
 		// 单条自身就放不下时只能截掉它的头部，没有任何旧条目留存，不应谎写「早期笔记已裁剪」。
-		expect(!content.includes("早期交接笔记已按上限裁剪"), `只截了单条尾部时不得写提示头`).toBeTruthy();
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `只截了单条尾部时不得写提示头`).toBeTruthy();
 		// R-19：head+tail 两段切点都可能劈代理对——前段末位是 😀 高位、尾段首位是另一对 😀 的低位。
 		const wide = join(dir, "w2.md");
 		const entry = `${"x".repeat(3990)}😀${"y".repeat(100)}😀${"z".repeat(3990)}`;
 		appendBoundedNote(wide, entry, 8000);
 		const clipped = readFileSync(wide, "utf8");
-		expect(clipped.length <= 8000 && isWellFormed(clipped) && !clipped.includes("\uFFFD") && clipped.includes("中间已省略")
+		expect(clipped.length <= 8000 && isWellFormed(clipped) && !clipped.includes("\uFFFD") && clipped.includes("the middle was elided")
 				&& clipped.startsWith("x".repeat(20)) && clipped.trimEnd().endsWith("z".repeat(20)), `head+tail 裁剪不得劈半个代理对且必须保留首尾与省略标记：len=${clipped.length}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -75,7 +75,7 @@ it("笔记限长：全部条目本来就放得下时不得为提示头预留空�
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `未裁剪时也不得超限，实际 ${content.length}`).toBeLessThanOrEqual(200);
 		expect(content.includes(first) && content.includes(second), `两条都放得下就必须都保留：${content.length}`).toBeTruthy();
-		expect(!content.includes("早期交接笔记已按上限裁剪"), `没真裁掉条目时不得写提示头`).toBeTruthy();
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `没真裁掉条目时不得写提示头`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -92,7 +92,7 @@ it("笔记限长：maxChars 小于提示头长度时宁可不写提示头也不�
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `极小上限也必须是硬上限，实际 ${content.length}`).toBeLessThanOrEqual(20);
 		expect(content.trim().includes("CDEFGHIJK"), `应保留最新条目的尾部：${content}`).toBeTruthy();
-		expect(!content.includes("早期交接笔记已按上限裁剪"), `提示头放不下时不得写提示头：${content}`).toBeTruthy();
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `提示头放不下时不得写提示头：${content}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -121,7 +121,7 @@ it("笔记限长：真裁掉旧条目时以提示头开头，且提示头计入�
 		for (let i = 1; i <= 4; i++) appendBoundedNote(file, body(`#${i} `), 200);
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `提示头 + 保留条目不得超过上限，实际 ${content.length}`).toBeLessThanOrEqual(200);
-		expect(content.startsWith("（早期交接笔记已按上限裁剪）"), `丢了旧条目就应以提示头开头：${content.slice(0, 40)}`).toBeTruthy();
+		expect(content.startsWith("(earlier handover notes were trimmed to the cap)"), `丢了旧条目就应以提示头开头：${content.slice(0, 40)}`).toBeTruthy();
 		expect(content.includes("#4 "), `最新条目必须保留`).toBeTruthy();
 		expect(!content.includes("#1 "), `最早的条目应被裁掉`).toBeTruthy();
 		// 提示头真的吃掉了预算：192（3 条无提示头）放得下，但 192+21 超限，所以只能保留 2 条。

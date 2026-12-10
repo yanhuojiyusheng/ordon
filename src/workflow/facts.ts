@@ -28,7 +28,7 @@ const FACT_SUMMARY_MAX_CHARS = 280;
 function normalizeGoal(taskText: string): string {
 	const beforeContract = taskText.split(/\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
-	if (!flat) return "(未填写目标)";
+	if (!flat) return "(no goal provided)";
 	return flat.length <= GOAL_MAX_CHARS ? flat : clipText(flat, GOAL_MAX_CHARS);
 }
 
@@ -85,10 +85,10 @@ export function readFacts(paths: StewardPaths): SharedFact[] {
 	try {
 		raw = JSON.parse(text) as { version?: number; facts?: unknown };
 	} catch (error) {
-		throw new CorruptFactsError(`无法解析共享事实 ${paths.facts}：${(error as Error).message}`);
+		throw new CorruptFactsError(`Cannot parse shared facts ${paths.facts}: ${(error as Error).message}`);
 	}
 	if (raw?.version !== 1 || !Array.isArray(raw.facts)) {
-		throw new CorruptFactsError(`共享事实格式无效：${paths.facts}`);
+		throw new CorruptFactsError(`Invalid shared facts format: ${paths.facts}`);
 	}
 	return raw.facts.filter(
 		(item): item is SharedFact =>
@@ -156,12 +156,12 @@ export function formatFacts(facts: SharedFact[], excludeTaskId?: string): string
 	const selected: string[] = [];
 	let totalChars = 0;
 	for (const fact of [...candidates].reverse()) {
-		const wt = fact.worktreeBranch ? ` · worktree:${fact.worktreeBranch}(待合并)` : "";
+		const wt = fact.worktreeBranch ? ` · worktree:${fact.worktreeBranch}(pending merge)` : "";
 		const filesLine = fact.touchedFiles?.length
-			? `\n  改动文件：${fact.touchedFiles.slice(0, 6).join("、")}${fact.touchedFiles.length > 6 ? ` 等 ${fact.touchedFiles.length} 个` : ""}`
+			? `\n  Changed files: ${fact.touchedFiles.slice(0, 6).join(", ")}${fact.touchedFiles.length > 6 ? ` (+${fact.touchedFiles.length - 6} more, ${fact.touchedFiles.length} total)` : ""}`
 			: "";
 		const line = escapeFactsClosingTag(
-			`- [${fact.codename} · ${fact.taskId}${wt}] 目标：${fact.goal}${filesLine}\n  结果：${fact.summary}（详见 ${fact.report}）`,
+			`- [${fact.codename} · ${fact.taskId}${wt}] Goal: ${fact.goal}${filesLine}\n  Result: ${fact.summary} (see ${fact.report})`,
 		);
 		const cost = line.length + (selected.length > 0 ? 1 : 0);
 		if (selected.length > 0 && totalChars + cost > FACTS_MAX_CHARS) break;

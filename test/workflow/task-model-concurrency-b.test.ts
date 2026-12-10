@@ -616,7 +616,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		const clipped = readFileSync(notePath, "utf8");
 		expect(clipped.length, `笔记总长应受限，实际 ${clipped.length}`).toBeLessThanOrEqual(MAX_NOTES_CHARS);
 		expect(clipped.includes(heading), `超长笔记必须保留头部署名，实际开头 ${JSON.stringify(clipped.slice(0, 60))}`).toBeTruthy();
-		expect(clipped.includes("本条笔记过长，中间已省略"), "超长笔记应显式标注中间省略").toBeTruthy();
+		expect(clipped.includes("this note is too long"), "超长笔记应显式标注中间省略").toBeTruthy();
 		const release = acquireProjectLock(join(paths.locks, notesLockName(notePath)), "exclusive");
 		try {
 			let writeError;

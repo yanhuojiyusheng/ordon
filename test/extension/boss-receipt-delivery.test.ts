@@ -433,7 +433,7 @@ it("共享事实：从 git 实测采集 worktree 与主目录真实改动文件�
 		// 后续派活给 w2 时，成员动态状态块 [FACTS] 应直接带出改动文件清单。
 		await runtime.executeTask("t-git-next", "w2", "写测试", join(paths.reports, "t-git-next.md"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
-		expect(w2State.includes("改动文件：src/feature.ts"), `共享事实应向后续成员状态块注入改动文件清单：${w2State}`).toBeTruthy();
+		expect(w2State.includes("Changed files: src/feature.ts"), `共享事实应向后续成员状态块注入改动文件清单：${w2State}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -463,7 +463,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 				!summary1.includes("pnpm_config_verify_deps_before_run") &&
 				summary1.includes("[REDACTED]"), `命令摘要应保留真实命令、剥离注入前缀并遮蔽密钥：${summary1}`).toBeTruthy();
 		const line1 = formatTimeoutDiagnostic(requireOne(out1.timeoutContext, "out1.timeoutContext"));
-		expect(line1.includes("超时现场：卡在 bash:") && line1.includes("勿原样重跑同一命令"), `运行中工具诊断文案不符：${line1}`).toBeTruthy();
+		expect(line1.includes("Timeout scene: stuck in bash:") && line1.includes("do not rerun the same command unchanged"), `运行中工具诊断文案不符：${line1}`).toBeTruthy();
 
 		// 工具结束后才无活动超时：应标 toolActive=false 并提示「最后执行的工具为」。
 		const p2 = pool.runTask("w1", "工具后挂起", 80);
@@ -473,12 +473,12 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		}, 10);
 		const out2 = await p2;
 		expect(out2.timeoutContext?.toolActive === false && out2.timeoutContext.toolName === "read", `工具结束后超时应标 toolActive=false：${JSON.stringify(out2.timeoutContext)}`).toBeTruthy();
-		expect(formatTimeoutDiagnostic(requireOne(out2.timeoutContext, "out2.timeoutContext")).includes("最后执行的工具为 read: src/workflow/worktree.ts"), "工具后挂起文案不符").toBeTruthy();
+		expect(formatTimeoutDiagnostic(requireOne(out2.timeoutContext, "out2.timeoutContext")).includes("Timeout scene: last executed tool was read: src/workflow/worktree.ts"), "工具后挂起文案不符").toBeTruthy();
 
 		// 从未调用工具就超时：明确说明未在执行工具。
 		const out3 = await pool.runTask("w1", "纯等待超时", 60);
 		expect(out3.timeoutContext && out3.timeoutContext.toolName === undefined, `无工具超时不应伪造工具名：${JSON.stringify(out3.timeoutContext)}`).toBeTruthy();
-		expect(formatTimeoutDiagnostic(requireOne(out3.timeoutContext, "out3.timeoutContext")).includes("当时未在执行工具"), "无工具超时文案不符").toBeTruthy();
+		expect(formatTimeoutDiagnostic(requireOne(out3.timeoutContext, "out3.timeoutContext")).includes("Timeout scene: no tool was running"), "无工具超时文案不符").toBeTruthy();
 	} finally {
 		pool.shutdown();
 	}
@@ -522,10 +522,10 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		await runtime.settlePending();
 		const receipt1 = delivered.find((msg) => msg.includes(t1.taskId)) ?? "";
 		expect(receipt1.includes(`[task ${t1.taskId} failed] no settle (idle 900s)`) &&
-				receipt1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `失败回执必须带上超时现场：${receipt1}`).toBeTruthy();
+				receipt1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `失败回执必须带上超时现场：${receipt1}`).toBeTruthy();
 		const report1 = readFileSync(join(runtime.paths.reports, `${t1.taskId}.md`), "utf8");
 		expect(report1.includes("error: no settle (idle 900s)") &&
-				report1.includes("超时现场：卡在 bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `任务报告必须记录超时现场：${report1}`).toBeTruthy();
+				report1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `任务报告必须记录超时现场：${report1}`).toBeTruthy();
 		const diskStatus = getStatus(runtime.paths, "w1");
 		expect(diskStatus?.note === "last task failed: no settle (idle 900s)" && !diskStatus.currentTool, `落盘 status.json 仍应遵守 M13 脱敏：${JSON.stringify(diskStatus)}`).toBeTruthy();
 

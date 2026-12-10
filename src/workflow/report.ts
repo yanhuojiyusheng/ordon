@@ -124,15 +124,15 @@ export function describeToolForTimeout(tool: string, args: unknown): { toolName:
 export function formatTimeoutDiagnostic(ctx: TimeoutDiagnostic): string {
 	if (ctx.toolSummary) {
 		if (ctx.toolActive) {
-			const dur = ctx.toolRunningSeconds !== undefined ? `持续约 ${ctx.toolRunningSeconds}s 无响应` : `已超时 ${ctx.elapsedSeconds}s`;
-			return `超时现场：卡在 ${ctx.toolSummary}（该工具${dur}；请先排查卡死原因或缩小范围，勿原样重跑同一命令）`;
+			const dur = ctx.toolRunningSeconds !== undefined ? `unresponsive for ~${ctx.toolRunningSeconds}s` : `timed out after ${ctx.elapsedSeconds}s`;
+			return `Timeout scene: stuck in ${ctx.toolSummary} (this tool ${dur}; investigate the hang or narrow the scope first — do not rerun the same command unchanged)`;
 		}
-		return `超时现场：最后执行的工具为 ${ctx.toolSummary}（之后持续 ${ctx.elapsedSeconds}s 无新输出）`;
+		return `Timeout scene: last executed tool was ${ctx.toolSummary} (no new output for ${ctx.elapsedSeconds}s since)`;
 	}
 	if (ctx.toolName) {
-		return `超时现场：卡在工具 ${ctx.toolName}（持续 ${ctx.elapsedSeconds}s 无活动）`;
+		return `Timeout scene: stuck in tool ${ctx.toolName} (no activity for ${ctx.elapsedSeconds}s)`;
 	}
-	return `超时现场：当时未在执行工具（连续 ${ctx.elapsedSeconds}s 无模型输出或工具事件）`;
+	return `Timeout scene: no tool was running (no model output or tool event for ${ctx.elapsedSeconds}s)`;
 }
 
 /** Produce a content fingerprint for cross-task dedup of injections. */
@@ -184,7 +184,7 @@ export function composeMemberContext(input: {
 }
 
 /** Middle-elision marker for a single note exceeding its own limit (head and signature are kept; neither end is silently dropped). */
-const NOTE_CLIP_MARKER = "\n…（本条笔记过长，中间已省略）…\n";
+const NOTE_CLIP_MARKER = "\n…(this note is too long; the middle was elided)…\n";
 
 /** Clip a note to `budget` characters: keep the head (signature/title) and the tail (sign-off/latest conclusion), eliding the middle. */
 function clipNoteEntry(entry: string, budget: number): string {
@@ -221,7 +221,7 @@ export function writeNoteFile(filePath: string, content: string): void {
 export function appendBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS, locksDir?: string): void {
 	const write = (): void => {
 		const sep = "\n\n---\n\n";
-		const notice = "（早期交接笔记已按上限裁剪）";
+		const notice = "(earlier handover notes were trimmed to the cap)";
 		const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
 		const existingParts = existing
 			? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
