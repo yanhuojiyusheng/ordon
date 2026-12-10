@@ -1,112 +1,113 @@
-# 审查结案表
+# Review Resolution Table
 
-## 第一轮审查的 21 项发现
+## The 21 Findings of the First Review Round
 
-审查报告为 `pi-steward-review.md`，基线 `d54f599`，补审区间 `d54f599..028c517`。
-每一行都指向一个**可复跑**的断言；「红过」表示做过「故意改坏 → 断言失败 → 改回」的验证。
+The review report is `pi-steward-review.md`, baseline `d54f599`, follow-up range `d54f599..028c517`.
+Every row points to a **re-runnable** assertion; "went red" means a "deliberately break → assertion fails → revert" round was actually verified.
+Review verdicts use the same vocabulary as `src/prompts/reviewer.md`: **`Accepted`** when there is no material defect, **`Changes Required`** for blocking findings. A `Changes Required` verdict is sent back with `rework_task`; after a clean review the reviewer submits `report({ taskId, kind: "done", text })` whose verdict line reads `Verdict: Accepted`, and the assigner closes the task with `finish_task`.
 
-| 编号 | 结论 | 证据位置（脚本 + 断言名） | 红过 |
+| ID | Conclusion | Evidence location (script + assertion name) | Went red |
 | --- | --- | --- | --- |
-| H1 | 已接受风险（用户裁定）：只读是角色约定，不是文件系统强制 | `scripts/check-docs.mjs` → `H1：README 写明「只读是约定，不是沙箱」并列出后果`、`H1：docs/DESIGN.md 同样写明只读是约定`、`H1：文档里的角色工具表与 ROLE_TOOLS 一致（reviewer 只读含 bash，manager 同构含 write/edit/board/worktree 且带根仓守卫）` | 删风险段 → 红 |
-| H2 | 已修：前台统一授权（`src/team/authz.ts:authorize`），越权一律拒 | `pnpm unit` → `H2：主管不能解雇别的部门的人`、`H2：主管不能给越权部门的人写交接笔记`、`H2：主管往别的部门招人被拒，往自己部门招人放行`、`H2：worker 没有管理权限…`、`H2：主管不能开除自己或别的主管` | `authorize` 直接放行 → 5 条全红 |
-| H3 | 已修：解雇即代次+1，同名重招是新会话（`generation` / `retired`）；旧代次事件在 `onMemberEvent` 里丢弃 | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`、`H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）`（投真事件给 `runtime.pool.eventHandlers`，不再在测试里重写判据）；`pnpm probe:generation`（真起 rack，4/4） | 代次固定 1 → 红；删掉 `src/workflow/runtime.ts` 的代次过滤 → 红（「第 1 代的事件串到了第 2 代面板上」）；判据改成 `>=` → 红；连无代次帧也丢 → 红（协议兼容） |
-| H4 | 已修：终态三态 done/unknown/failed，失败带 error，不再折叠成 done | `pnpm unit` → `H4：报告三态…`、`H4：宿主把「超时 / 报错 / 没正文」翻成三种结局`；`pnpm probe:terminal`（真起 rack，8/8） | 超时判 unknown → 红 |
-| H5 | 已修：`pi.on("input")` 只认 `source === "interactive"` | `pnpm unit` → `H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入`、`H5：没有可接活的成员时，用户的话退回 boss` | 删来源判断 → 红 |
-| M1 | 已修：审批后落盘前重读花名册复核（额度/重名/申请方） | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`、`M1：申请期间队伍被改过，批准时按当时的花名册复核` | 跳过复核 → 红 |
-| M2 | 已修：clear 取消运行中和排队的任务，等 rack 退出后清理 | `pnpm unit` → `M2：clear 取消在跑和排队的任务，等 rack 退出再清理` | 等任务自然完成或提前删目录 → 红 |
-| M3 | 已修：重启后无法对账的 running 标 `interrupted` | `pnpm unit` → `M3：重启后遗留的 running 标成 interrupted，不再被判 stuck` | hydrate 改回 idle → 红 |
-| M4 | 已修（已随 `Task + Plan` 重构演进）：`Plan` 先校验再落盘，非法输入零污染，Boss `PlanEntry` 随分支回退 | `pnpm unit` → `M4：先校验再落盘`、`M4：切树回退与 reload 恢复 Boss PlanEntry` | 非法输入写盘 / 切树不回退 → 红 |
-| M5 | 已修：回执改追加 `custom_message`，不触发模型；答复只按 user 轮切片 | `pnpm unit` → `M5：回执走追加（不触发模型）；答复切片只认 user 轮`；`pnpm probe:reply`（真起 rack，7/7：3 秒内 assistant 消息数不变） | say 改回 sendUserMessage → 探针红（1→2） |
-| M6 | 已修：`revision` + `tombstones` + `saveTeam` 合并写 | `pnpm unit` → `M6：旧花名册覆盖写入时，成员不会丢（合并 + revision）`；`scripts/check-docs.mjs` → `M6/M7：README 说明花名册并发语义` | 去掉并集 → 红 |
-| M7 | 已修：fire 先整体去重 + 预检，失败零副作用 | `pnpm unit` → `M7：fire 目标重复时零副作用` | 不去重 / 忽略墓碑 → 红 |
-| M8 | 已修：部长由 boss 任命或同批指定，工人不再自己当主管；上报打给部长 | `pnpm unit` → `M8：新建部门的工人不会自己当主管，部长到岗后上报才指过去`、`部门：多人进新部门必须带部长，单人可以先落位等补任` | 让首个进部门的人当部长 → 红；`applyHire` 不就地任命同批部长 → 红 |
-| M9 | 已修：面板行与提示行统一按显示宽度裁剪（CJK 2 格） | `pnpm unit` → `M9：40 列下面板每一行都不超宽`、`M9：编辑器提示行也按宽度裁` | 左半边不裁 → 红（129 列）；提示不裁 → 红 |
-| M10 | 已修（已随 `Task + Plan` 重构演进）：`/steward plan` 直达视图「执行计划」页签，`--plain` 回退完整纯文本步骤树 | `pnpm unit` → `M10：/steward plan 优先打开视图「执行计划」页签`；`scripts/check-docs.mjs` → `M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/steward plan」入口` | 不跳 plans 页签 / 截断步骤 → 红 |
-| M11 | 已修：管理工具首回执只报「已提交」，处理结论自动发回发起人；笔记随活投递 | `pnpm unit` → `M11：被拒的派活只回「已提交」…`、`M11：被拒的派活结论里不出现「已派给」`、`M11：笔记真的随下一次任务带进去` | 回执改回「已派给」/ 笔记不拼 prompt → 红 |
-| M12 | 已修：attach 不改标题；delivery 用解析后的模式；switch 认代号、重名报错 | `pnpm unit` → `M12：/steward attach 不动任务标题`、`M12：/steward delivery 用解析后的模式`、`M12：/steward switch 认代号；代号重名时报错而不是猜人`；`scripts/check-docs.mjs` → `M12：README 写清 attach、delivery、switch 的行为` | 四种退化各红一次 |
-| M13 | 已修：落盘只留工具名（`currentToolName`），注入块不含实时工具与参数，参数仅内存 | `pnpm unit` → `M13：status json 里不留命令原文，只留工具名`、`M13：注入块不泄漏工具参数与实时工具态`；`scripts/check-docs.mjs` → `M13：README 说明落盘脱敏` | 不剥 `currentTool` / 注入回退 → 红 |
-| M14 | 已修（单轨 Vitest）：异步失败不被吞；`forks` 进程隔离；旧 runner 退役且门禁表基线不高于实测条数 | `pnpm unit` → `M14：异步用例里的断言失败会被计入失败`、`文档口径：审批阈值的三要素与 README 描述一致`；`scripts/check-docs.mjs` → `M14：README 写清 Vitest 单测的隔离与失败口径`、`M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致` | 不 `await` → 故意抛错用例变红；`pool` 改回线程池 → 门禁红；门禁表基线高于实测条数 → 红 |
-| L1 | 已修：README / package.json / `VERSION` 三处一致；e2e 条数与脚本对账 | `scripts/check-docs.mjs` → `L1：README 版本号与 package.json / src/extension/steward.ts 一致`、`L1：README 写的 e2e 条数与脚本一致` | 写 v0.4.0 / 写 16 项 → 红 |
-| L2 | 已修：`engines.node >= 22.19.0` | `scripts/check-docs.mjs` → `L2：engines.node 不低于 22.19.0` | 改回 `>=22` → 红 |
+| H1 | `Accepted` risk (user-adjudicated): read-only is a role convention, not filesystem enforcement | `scripts/check-docs.mjs` → `H1：README 写明「只读是约定，不是沙箱」并列出后果`, `H1：docs/DESIGN.md 同样写明只读是约定`, `H1：文档里的角色工具表与 ROLE_TOOLS 一致（reviewer 只读含 bash，manager 同构含 write/edit/board/worktree 且带根仓守卫）` | Deleting the risk section → red |
+| H2 | Fixed: unified front-end authorization (`src/team/authz.ts:authorize`), every privilege escalation rejected | `pnpm unit` → `H2：主管不能解雇别的部门的人`, `H2：主管不能给越权部门的人写交接笔记`, `H2：主管往别的部门招人被拒，往自己部门招人放行`, `H2：worker 没有管理权限…`, `H2：主管不能开除自己或别的主管` | `authorize` allows directly → all 5 red |
+| H3 | Fixed: firing bumps the generation (+1), and re-hiring the same name is a new session (`generation` / `retired`); stale-generation events are dropped in `onMemberEvent` | `pnpm unit` → `H3：解雇后同名重招是新人——代次+1、换新建 session 文件`, `H3：旧代次的事件不会进入新成员的面板状态（走真 runtime 的 onMemberEvent）` (feeding real events to `runtime.pool.eventHandlers`, no longer rewriting the predicate in tests); `pnpm probe:generation` (real rack, 4/4) | Generation pinned at 1 → red; deleting the generation filter in `src/workflow/runtime.ts` → red ("generation-1 events leaked onto the generation-2 panel"); predicate changed to `>=` → red; dropping even generation-less frames → red (protocol compatibility) |
+| H4 | Fixed: three-valued terminal state done/unknown/failed, failures carry error and are no longer collapsed into done | `pnpm unit` → `H4：报告三态…`, `H4：宿主把「超时 / 报错 / 没正文」翻成三种结局`; `pnpm probe:terminal` (real rack, 8/8) | Timeout judged unknown → red |
+| H5 | Fixed: `pi.on("input")` accepts only `source === "interactive"` | `pnpm unit` → `H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入`, `H5：没有可接活的成员时，用户的话退回 boss` | Deleting the source check → red |
+| M1 | Fixed: re-read the roster after approval and before persisting to re-verify (quota/duplicate name/applicant) | `pnpm unit` → `M1：两批并发招聘不会一起越过硬上限`, `M1：申请期间队伍被改过，批准时按当时的花名册复核` | Skipping the re-check → red |
+| M2 | Fixed: clear cancels running and queued tasks and cleans up after rack exits | `pnpm unit` → `M2：clear 取消在跑和排队的任务，等 rack 退出再清理` | Waiting for tasks to finish naturally, or deleting the directory early → red |
+| M3 | Fixed: running tasks that cannot be reconciled after a restart are marked `interrupted` | `pnpm unit` → `M3：重启后遗留的 running 标成 interrupted，不再被判 stuck` | hydrate reverted to idle → red |
+| M4 | Fixed (evolved with the `Task + Plan` refactor): `Plan` is validated before persisting, invalid input causes zero pollution, and the Boss `PlanEntry` rolls back with branch switches | `pnpm unit` → `M4：先校验再落盘`, `M4：切树回退与 reload 恢复 Boss PlanEntry` | Invalid input persisted / no rollback on tree switch → red |
+| M5 | Fixed: receipts now append `custom_message` without triggering the model; replies are sliced only by user turns | `pnpm unit` → `M5：回执走追加（不触发模型）；答复切片只认 user 轮`; `pnpm probe:reply` (real rack, 7/7: assistant message count unchanged within 3 seconds) | say reverted to sendUserMessage → probe red (1→2) |
+| M6 | Fixed: `revision` + `tombstones` + `saveTeam` merged write | `pnpm unit` → `M6：旧花名册覆盖写入时，成员不会丢（合并 + revision）`; `scripts/check-docs.mjs` → `M6/M7：README 说明花名册并发语义` | Removing the union → red |
+| M7 | Fixed: fire deduplicates globally first plus a pre-check, with zero side effects on failure | `pnpm unit` → `M7：fire 目标重复时零副作用` | No dedup / ignoring tombstones → red |
+| M8 | Fixed: the manager is appointed by boss or designated in the same batch, workers no longer make themselves managers; reports go to the manager | `pnpm unit` → `M8：新建部门的工人不会自己当主管，部长到岗后上报才指过去`, `部门：多人进新部门必须带部长，单人可以先落位等补任` | Letting the first person into a department become manager → red; `applyHire` not appointing the same-batch manager in place → red |
+| M9 | Fixed: panel rows and hint lines are clipped uniformly by display width (CJK counts as 2 cells) | `pnpm unit` → `M9：40 列下面板每一行都不超宽`, `M9：编辑器提示行也按宽度裁` | Left half not clipped → red (129 columns); hint not clipped → red |
+| M10 | Fixed (evolved with the `Task + Plan` refactor): `/steward plan` opens the plan tab directly, with `--plain` falling back to the full plain-text step tree | `pnpm unit` → `M10：/steward plan 优先打开视图「执行计划」页签`; `scripts/check-docs.mjs` → `M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/steward plan」入口` | Not jumping to the plans tab / truncating steps → red |
+| M11 | Fixed: the first management-tool receipt only reports "submitted", the handling conclusion is sent back to the initiator automatically; notes ride along with the next task | `pnpm unit` → `M11：被拒的派活只回「已提交」…`, `M11：被拒的派活结论里不出现「已派给」`, `M11：笔记真的随下一次任务带进去` | Receipt reverted to "assigned" / notes not concatenated into the prompt → red |
+| M12 | Fixed: attach does not change the title; delivery uses the resolved mode; switch recognizes codenames and errors on duplicates | `pnpm unit` → `M12：/steward attach 不动任务标题`, `M12：/steward delivery 用解析后的模式`, `M12：/steward switch 认代号；代号重名时报错而不是猜人`; `scripts/check-docs.mjs` → `M12：README 写清 attach、delivery、switch 的行为` | Each of the four regressions went red once |
+| M13 | Fixed: persistence keeps only the tool name (`currentToolName`), the injected block contains no live tools or arguments, and arguments stay in memory only | `pnpm unit` → `M13：status json 里不留命令原文，只留工具名`, `M13：注入块不泄漏工具参数与实时工具态`; `scripts/check-docs.mjs` → `M13：README 说明落盘脱敏` | Not stripping `currentTool` / injection fallback → red |
+| M14 | Fixed (single-track Vitest): async failures are not swallowed; `forks` process isolation; the old runner is retired and the gate-table baseline is no higher than the measured count | `pnpm unit` → `M14：异步用例里的断言失败会被计入失败`, `文档口径：审批阈值的三要素与 README 描述一致`; `scripts/check-docs.mjs` → `M14：README 写清 Vitest 单测的隔离与失败口径`, `M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致` | Not `await`ing → the deliberately throwing case turns red; `pool` reverted to the thread pool → gate red; gate-table baseline above the measured count → red |
+| L1 | Fixed: README / package.json / `VERSION` agree in all three places; the e2e count reconciles with the script | `scripts/check-docs.mjs` → `L1：README 版本号与 package.json / src/extension/steward.ts 一致`, `L1：README 写的 e2e 条数与脚本一致` | Writing v0.4.0 / writing 16 items → red |
+| L2 | Fixed: `engines.node >= 22.19.0` | `scripts/check-docs.mjs` → `L2：engines.node 不低于 22.19.0` | Reverting to `>=22` → red |
 
-## 本轮目标的验收对照
+## Acceptance Cross-Check for This Round's Goals
 
-| 目标 | 证据 |
+| Goal | Evidence |
 | --- | --- |
-| 首次组队审批（无时限、重启仍待处理、拒绝后继续拦、批准后放行） | `pnpm unit` → `审批：首批申请落盘，重启后仍然待处理`、`审批：拒绝后继续拦截实施与派活，团队保持为空`、`审批：批准入册后 boss 可以亲自执行计划里的任何环节`。`pnpm e2e` → `首批雇佣自动弹窗，批准前无人入册`、`选择同意后审批和入册批次持久化`。 |
-| 常驻部门、部长任命、直属 boss 与汇报路由 | `pnpm unit` → `部门：只有 boss 能建部，且建部必须带在岗部长`、`部门：多人进新部门必须带部长，单人可以先落位等补任`、`部门：跨任务保存，老数据里的 general 迁成「直属 boss」`、`部门：部长管本部门，兜底部门 general 已经不存在`、`部门：部长不能靠「往新部门招人」凭空造部门（越权扩权）`、`部门：部长离任后部门留着空缺，补任时旧部长降回工人`、`部门：成员提示词首行写清部门归属或 boss 直属身份`；`pnpm unit` → `回执路由：manager 派的回 manager，boss 派的回 boss，派活人没了退回 boss` |
-| 部长空缺期间落盘、补任按序交接 | `pnpm unit` → `交接：部长离任后，发给它部门的回执与汇报先落盘，不丢`、`交接：补任部长后按到达顺序交付，跨重启仍有效`、`交接：部长离任后成员汇报进交接档，不是掉进空洞` |
-| 建部/补任即任命（落盘不回滚、会话身份重绑） | `pnpm unit` → `部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话` |
-| 单独召回时原部门未恢复即直属 boss | `pnpm unit` → `暂离：部门解散后单独召回普通成员，成员直属 boss，不重建空部门` |
-| 个人/部门暂离、停任务、归档路径、召回与 30 分钟到期 | `pnpm unit` → `暂离：解雇会停活、归档现场并给出归档路径与召回窗口`、`暂离：30 分钟窗口按实际时间算，逾期自动离职且召回被拒`、`暂离：解散中文部门整批暂离并返回归档路径，整部门召回恢复部长`、`暂离：召回只校验在岗硬上限（不重新走审批），超额直接拒`、`暂离：重启后过期的暂离自动离职（start() 按实际时间清理）` |
-| 终端界面（保留 Pi 页脚、单行状态条、boss 计划框、窄窗口） | `pnpm e2e` → `Pi 原生页脚可见，无附加状态行`、`面板不再常驻成员名单`、`switch 后面板展开该成员的实时窗口`。`pnpm unit` → `面板：不再常驻成员名单，异常成员在状态条右侧计数；/steward status 仍给完整名单`、`计划框：boss 有计划时挂在状态条上方，标题 + 三态步骤，最多 9 行`。 |
-| 文档与提示词一致 | `pnpm check:docs` → `界面：不画整屏框、不接管页脚，状态条写清对话对象/人数/运行数`、`暂离召回：归档内容、30 分钟窗口与合并写反向记号都写清了` |
+| First-team hire approval (no time limit, still pending after restart, keeps blocking after rejection, released after approval) | `pnpm unit` → `审批：首批申请落盘，重启后仍然待处理`, `审批：拒绝后继续拦截实施与派活，团队保持为空`, `审批：批准入册后 boss 可以亲自执行计划里的任何环节`. `pnpm e2e` → `首批雇佣自动弹窗，批准前无人入册`, `选择同意后审批和入册批次持久化`. |
+| Standing departments, manager appointment, Boss-direct status and report routing | `pnpm unit` → `部门：只有 boss 能建部，且建部必须带在岗部长`, `部门：多人进新部门必须带部长，单人可以先落位等补任`, `部门：跨任务保存，老数据里的 general 迁成「直属 boss」`, `部门：部长管本部门，兜底部门 general 已经不存在`, `部门：部长不能靠「往新部门招人」凭空造部门（越权扩权）`, `部门：部长离任后部门留着空缺，补任时旧部长降回工人`, `部门：成员提示词首行写清部门归属或 boss 直属身份`; `pnpm unit` → `回执路由：manager 派的回 manager，boss 派的回 boss，派活人没了退回 boss` |
+| Persisting while the manager seat is vacant, and ordered handoff on reappointment | `pnpm unit` → `交接：部长离任后，发给它部门的回执与汇报先落盘，不丢`, `交接：补任部长后按到达顺序交付，跨重启仍有效`, `交接：部长离任后成员汇报进交接档，不是掉进空洞` |
+| Appointment on department creation/reappointment (persistence does not roll back, session identity is rebound) | `pnpm unit` → `部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话` |
+| Recalling a member alone while the original department is not restored means Boss-direct | `pnpm unit` → `暂离：部门解散后单独召回普通成员，成员直属 boss，不重建空部门` |
+| Individual/department temporary leave, task stopping, archive paths, recall and the 30-minute expiry | `pnpm unit` → `暂离：解雇会停活、归档现场并给出归档路径与召回窗口`, `暂离：30 分钟窗口按实际时间算，逾期自动离职且召回被拒`, `暂离：解散中文部门整批暂离并返回归档路径，整部门召回恢复部长`, `暂离：召回只校验在岗硬上限（不重新走审批），超额直接拒`, `暂离：重启后过期的暂离自动离职（start() 按实际时间清理）` |
+| Terminal UI (Pi footer kept, single-line status bar, boss plan box, narrow windows) | `pnpm e2e` → `Pi 原生页脚可见，无附加状态行`, `面板不再常驻成员名单`, `switch 后面板展开该成员的实时窗口`. `pnpm unit` → `面板：不再常驻成员名单，异常成员在状态条右侧计数；/steward status 仍给完整名单`, `计划框：boss 有计划时挂在状态条上方，标题 + 三态步骤，最多 9 行`. |
+| Documentation matches prompts | `pnpm check:docs` → `界面：不画整屏框、不接管页脚，状态条写清对话对象/人数/运行数`, `暂离召回：归档内容、30 分钟窗口与合并写反向记号都写清了` |
 
-## 前一轮收尾门禁（2026-11-27 实测）
+## Previous Round's Closing Gates (measured 2026-11-27)
 
-| 命令 | 结果 |
+| Command | Result |
 | --- | --- |
 | `pnpm typecheck` | exit 0 |
-| `pnpm unit` | 132 项全部通过（0 FAIL） |
-| `pnpm check:docs` | 23 项全部通过 |
+| `pnpm unit` | 132 tests all passing (0 FAIL) |
+| `pnpm check:docs` | 23 checks all passing |
 | `pnpm e2e --budget 340` | 28 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 PASS |
 | `pnpm probe:insert` | 4 PASS |
 | `pnpm probe:generation` | 5 PASS |
 | `pnpm probe:terminal` | 8 PASS |
 | `pnpm probe:reply` | 7 PASS |
-| `python3 scripts/probe-flicker.py` | 40 帧面板行数恒为 9 → 不闪 PASS |
-| `npm pack --dry-run` | 成功（21 files, 100.5 kB） |
-| `git status` | 干净 |
+| `python3 scripts/probe-flicker.py` | Panel row count constant at 9 across 40 frames → no flicker, PASS |
+| `npm pack --dry-run` | succeeded (21 files, 100.5 kB) |
+| `git status` | clean |
 
-> 上表只记 2026-11-27 当天真跑过的命令与数字，不改写；其中 `pnpm e2e --budget 340` 是当时手工显式传参（`scripts/e2e-tui.py` 的 `--budget` 默认为 180）。
+> The table only records commands and numbers actually run on 2026-11-27 and is not rewritten; the `pnpm e2e --budget 340` row used a manual explicit flag at the time (`scripts/e2e-tui.py` defaults `--budget` to 180).
 >
-> Nightly 自动化是之后才有的：`.github/workflows/nightly.yml` 由 `619bd94`（2026-11-30）引入，每天 18:23 UTC（北京时间 02:23）定时跑 `pnpm e2e`（不传 `--budget`，用脚本默认的 180 秒），另有 `workflow_dispatch` 手动触发，且只在默认分支上跑、没有 `OPENAI_API_KEY` 仓库密钥时跳过。因此它不能当作上表 340 秒那行的复现手段。
+> Nightly automation came later: `.github/workflows/nightly.yml` was introduced by `619bd94` (2026-11-30), running `pnpm e2e` daily at 18:23 UTC (02:23 Beijing time) (without `--budget`, using the script default of 180 seconds), with an additional manual `workflow_dispatch` trigger; it runs only on the default branch and is skipped when there is no `OPENAI_API_KEY` repository secret. It therefore cannot serve as a reproduction method for the 340-second row above.
 >
-> 那天之后才引入的探针也不并入上表：`pnpm probe:bili`（`scripts/bili-probe.mjs`）由 `9b09b51`（2026-11-30）引入，当前 3 PASS（bili-loaded / bili-absent / unrelated-extension），不是 11-27 实测。
+> Probes introduced after that day are not merged into the table either: `pnpm probe:bili` (`scripts/bili-probe.mjs`) was introduced by `9b09b51` (2026-11-30) and currently reports 3 PASS (bili-loaded / bili-absent / unrelated-extension), which is not a 11-27 measurement.
 
-## `df68bb6` 审查的处理结果
+## Handling Results of the `df68bb6` Review
 
-逐项对照 `pi-steward-review-df68bb6.md`。下表的单测可用 `pnpm unit` 复跑，真实终端用例可用 `pnpm e2e --budget 340` 复跑。
+Cross-checked item by item against `pi-steward-review-df68bb6.md`. Unit tests in the table below can be re-run with `pnpm unit`, and real terminal cases with `pnpm e2e --budget 340`.
 
-| 编号 | 结论与验收依据 |
+| ID | Conclusion and acceptance evidence |
 | --- | --- |
-| P1-1 | 已修。仅现任部长可为本部门招聘执行者、审查者或规划者。批准前复核申请人身份、代次和职务。见 `授权：只接受现任主管的普通成员招聘，批准前复核申请人`。 |
-| P1-2 | 已修。同名重聘清除旧转换记录、创建新代次与会话，入册答复使用已保存的名册。重新读盘复核，见 `花名册：同名重聘与重复暂离保存后只有一个有效身份`。 |
-| P1-3 | 已修。按名册版本裁决召回与再次暂离，保留单调的代次计数，过期快照不会把成员加回在岗名册。见同名重聘与重复暂离单测。 |
-| P1-4 | 已修。批准按本次申请 ID 保存名册及终态，再刷新界面。启动时可按批次标记补齐终态。单测模拟落盘间中断和刷新，真实终端核对申请与入册批次一致。 |
-| P1-5 | 已修。rack 确认消息写入成员会话后才移除该条交接。失败重试按原顺序，已接收条目去重。见 `交接：补任部长后按到达顺序交付，跨重启仍有效`。真实 rack 探针还验证了普通 `followUp` 应答与交接重投。 |
-| P1-6 | 已修。错分支拒绝合并并保留工作树。见 `worktree：拒绝错分支合并，建树重试保留原 checkout`。 |
-| P1-7 | 已修。同一成员完成上一任务并恢复目录后才接下一任务，每单单独结算。见 `worktree：同成员连续接活串行换目录，运行中不能合并或丢弃`。 |
-| P1-8 | 已修。请求按 rack 绑定的成员名和代次授权，处理结论发回原发起会话。见 `请求归属：同请求号的结论分别回到各自发起人` 和主管请求授权单测。 |
-| P1-9 | 已修。成员空闲时重绑角色，继续使用原会话及会话文件。真实 rack 探针核对了重绑前历史和重绑后投递。 |
-| P1-10 | 已修。任务待处理、成员仍绑定工作树、或另一个前台与 rack 仍持有该 checkout 的锁时，都拒绝合并与丢弃；rack 自己持有锁，前台退出也不会让另一个实例清掉正在使用的目录。见 `worktree：同成员连续接活串行换目录，运行中不能合并或丢弃` 和 `worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录`。 |
-| P2-1 | 已修。立申请、复核、入册和审批终态在同一把跨进程状态锁下完成；已入册的批次不会被另一进程改回 `pending` 或覆盖成 `rejected`。额度或成员冲突导致复核失败时落盘终态和原因。见 `审批：跨进程提交和决定在同一批次上串行`、`M1：两批并发招聘不会一起越过硬上限` 和 `M1：申请期间队伍被改过，批准时按当时的花名册复核（额度/重名）`。 |
-| P2-2 | 已修。建部只保存一份部门记录，按最终成员表重算索引，整部门暂离使用当前归属。见 `部门：只有 boss 能建部，且建部必须带在岗部长` 和 `部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话`。 |
-| P2-3 | 已修。主动汇报按当前名册找上级，任务回执保留派活人身份与部门。补任后带旧收件人的事件仍送给现任部长。见 `交接：部长离任后成员汇报进交接档，不是掉进空洞`。 |
-| P2-4 | 已修。部门已有现任时，原部长召回为普通成员，授权以现任索引为准。主管招聘单测覆盖先换人、再召回、复核旧申请。 |
-| P2-5 | 已修。暂离先取消在途任务，再请求 rack 停活。中止尚未返回时收到迟到结果，也不落报告或发回执。见 `暂离：晚到的任务结算不写报告也不回执`。 |
-| P2-6 | 已修。同代成员的累计用量写入最新名册，忽略过时代次与回退的累计值。见 `花名册：用量事件更新实际落盘的同代成员`。 |
-| P2-7 | 已修。预览覆盖已提交、暂存、未暂存和未跟踪改动，并标明截断。见 `worktree：预览所有改动，重启恢复索引并保护清理现场`。 |
-| P2-8 | 已修。任务编号、工作树跟踪路径和基线落盘，重启后核对 Git 并恢复索引。`clear` 保留待验收现场。见工作树预览及恢复单测。 |
-| P2-9 | 已修（已随 `Task + Plan` 重构演进）。空团队首建期只读沙箱拦截写命令，Boss `PlanEntry` 随分支切换与 reload 恢复。见 `门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦` 及 `M4：切树回退与 reload 恢复 Boss PlanEntry`。 |
-| P2-10 | 已修（已随 `Task + Plan` 重构演进）。`/steward plan` 在交互终端直达视图「执行计划」页签，`--plain` 输出完整步骤树。见 `M10：/steward plan 优先打开视图「执行计划」页签`。 |
-| E2E-1 | 已修。每次测试指定独立 `--session-dir`，仅采集本次项目的 JSONL。回执须与 `talk` 工具返回的任务编号及完成报告对应。 |
-| E2E-2 | 已修。比较首次 `propose_plan`、用户确认后的 `steward-plan` 记录和首次 `hire` 的位置。本次实际会话分别位于第 16、18、20 行。 |
+| P1-1 | Fixed. Only the sitting manager may hire executors, reviewers or planners for this department. Applicant identity, generation and role are re-checked before approval. See `授权：只接受现任主管的普通成员招聘，批准前复核申请人`. |
+| P1-2 | Fixed. Re-hiring the same name clears the old conversion record and creates a new generation and session, and the enrolment reply uses the saved roster. Re-checked by re-reading from disk; see `花名册：同名重聘与重复暂离保存后只有一个有效身份`. |
+| P1-3 | Fixed. Recall and repeated temporary leave are adjudicated by roster revision, the monotonic generation counter is preserved, and a stale snapshot cannot add a member back to the active roster. See the same-name rehire and repeated-leave unit tests. |
+| P1-4 | Fixed. Approval saves the roster and terminal state under this application's ID, then refreshes the UI. On startup, terminal state can be completed from the batch marker. Unit tests simulate interruption during persistence and refresh; real terminal runs verify that the application and enrolment batch agree. |
+| P1-5 | Fixed. A handoff entry is removed only after the rack confirmation message is written into the member session. Failed retries keep the original order, and already received entries are deduplicated. See `交接：补任部长后按到达顺序交付，跨重启仍有效`. The real rack probe also verified plain `followUp` replies and handoff re-delivery. |
+| P1-6 | Fixed. A merge from the wrong branch is rejected and the worktree is kept. See `worktree：拒绝错分支合并，建树重试保留原 checkout`. |
+| P1-7 | Fixed. A member takes the next task only after finishing the previous one and restoring the directory, and each task is settled separately. See `worktree：同成员连续接活串行换目录，运行中不能合并或丢弃`. |
+| P1-8 | Fixed. A request is authorized by the member name and generation bound by the rack, and the handling conclusion is sent back to the original initiating session. See `请求归属：同请求号的结论分别回到各自发起人` and the manager-request authorization unit test. |
+| P1-9 | Fixed. When a member is idle its role is rebound while keeping the original session and session file. The real rack probe checked history before rebinding and delivery after rebinding. |
+| P1-10 | Fixed. When a task is pending, the member is still bound to a worktree, or another front end and the rack still hold the checkout lock, merge and discard are both rejected; the rack holds the lock itself, so a front-end exit cannot let another instance clean up a directory in use. See `worktree：同成员连续接活串行换目录，运行中不能合并或丢弃` and `worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录`. |
+| P2-1 | Fixed. Application creation, re-check, enrolment and approval terminal state complete under the same cross-process state lock; an enrolled batch cannot be changed back to `pending` or overwritten as `rejected` by another process. When a quota or member conflict makes the re-check fail, the terminal state and reason are persisted. See `审批：跨进程提交和决定在同一批次上串行`, `M1：两批并发招聘不会一起越过硬上限` and `M1：申请期间队伍被改过，批准时按当时的花名册复核（额度/重名）`. |
+| P2-2 | Fixed. Department creation saves a single department record, recomputes indexes from the final member table, and whole-department temporary leave uses the current affiliation. See `部门：只有 boss 能建部，且建部必须带在岗部长` and `部门：建部/补任经 runtime 落盘后角色不丢，身份也重绑到会话`. |
+| P2-3 | Fixed. Proactive reporting finds the superior by the current roster, and task receipts keep the assigner's identity and department. After reappointment, events carrying an old recipient are still delivered to the current manager. See `交接：部长离任后成员汇报进交接档，不是掉进空洞`. |
+| P2-4 | Fixed. When the department already has a sitting manager, the former manager is recalled as an ordinary member and authorization follows the current-manager index. The manager-hire unit test covers replacing the person, recalling, and re-checking the old application. |
+| P2-5 | Fixed. Temporary leave first cancels in-flight tasks, then asks the rack to stop activity. A late result arriving before the abort returns is neither reported nor receipted. See `暂离：晚到的任务结算不写报告也不回执`. |
+| P2-6 | Fixed. Accumulated usage of same-generation members is written to the latest roster, ignoring stale generations and rolled-back cumulative values. See `花名册：用量事件更新实际落盘的同代成员`. |
+| P2-7 | Fixed. The preview covers committed, staged, unstaged and untracked changes, and marks truncation. See `worktree：预览所有改动，重启恢复索引并保护清理现场`. |
+| P2-8 | Fixed. Task ID, worktree tracking paths and baseline are persisted, and Git is reconciled and the index restored after restart. `clear` keeps the pending-acceptance site. See the worktree preview and restore unit tests. |
+| P2-9 | Fixed (evolved with the `Task + Plan` refactor). During empty-team bootstrap the read-only sandbox intercepts write commands, and the Boss `PlanEntry` is restored across branch switches and reloads. See `门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦` and `M4：切树回退与 reload 恢复 Boss PlanEntry`. |
+| P2-10 | Fixed (evolved with the `Task + Plan` refactor). `/steward plan` goes directly to the plan tab in the interactive terminal, and `--plain` prints the full step tree. See `M10：/steward plan 优先打开视图「执行计划」页签`. |
+| E2E-1 | Fixed. Each test specifies an independent `--session-dir` and collects only this project's JSONL. Receipts must correspond to the task ID returned by the `talk` tool and the completion report. |
+| E2E-2 | Fixed. Compares the position of the first `propose_plan`, the `steward-plan` record after user confirmation, and the first `hire`. In this actual session they are at lines 16, 18 and 20. |
 
-## 本轮收尾门禁（2026-11-28 实测）
+## This Round's Closing Gates (measured 2026-11-28)
 
-| 命令或场景 | 结果 |
+| Command or scenario | Result |
 | --- | --- |
-| `pnpm typecheck` | 通过 |
-| `pnpm unit` | ≥ 954 项全部通过（正常环境；实时条数以 `pnpm unit` 输出为准） |
-| `pnpm check:docs` | ≥ 23 项全部通过（实时条数以 `pnpm check:docs` 输出为准） |
+| `pnpm typecheck` | passed |
+| `pnpm unit` | ≥ 954 tests all passing (normal environment; live counts per `pnpm unit` output) |
+| `pnpm check:docs` | ≥ 23 checks all passing (live counts per `pnpm check:docs` output) |
 | `pnpm e2e --budget 340` | ≥ 29 PASS / 0 FAIL |
-| `pnpm probe:roles` | 7 项通过 |
-| `git diff --check` | 通过 |
-| 跨进程回归 | 两个真实进程争同一批审批时只写入一个终态；前台被 kill 后，仍持有 checkout 锁的 rack 能阻止另一实例丢弃目录。 |
-| 独立 Pi 终端探针 | 首批雇佣 Esc 后重启恢复原申请，可同意入册。需审批的扩编自动弹窗，明确拒绝后保存终态。120 列与 56 列成员名单保留绿色人名和原生页脚，淡色输出向左滚动并保留末帧。审批探针跑在独立临时项目，端到端会话来自 `/tmp/steward-e2e-u6nzsbbn`（本次运行）。 |
-| 真实 rack 探针 | 重绑保留成员会话路径和历史，普通 `followUp` 应答，交接入会话才确认，同一 ID 重试去重。 |
-| 审查报告落地（2026-11-28） | H1–H6、M1–M9、L1–L5 与 L8 逐条修复，每项独立提交；e2e 三条陈旧断言（名单行格式、`running` 判据、cost 通知框被覆盖）改为按真实磁盘状态核对，29 项全绿。 |
+| `pnpm probe:roles` | 7 checks passed |
+| `git diff --check` | passed |
+| Cross-process regression | When two real processes contend for the same approval batch, only one terminal state is written; after the front end is killed, the rack still holding the checkout lock prevents another instance from discarding the directory. |
+| Standalone Pi terminal probe | After the first hire batch is Esc'd, a restart restores the original application and it can be approved. Approval-required expansion pops up automatically, and an explicit refusal saves the terminal state. 120-column and 56-column member lists keep the green member names and the native footer; dimmed output scrolls left and keeps the last frame. The approval probe runs in a separate temporary project; the end-to-end session comes from `/tmp/steward-e2e-u6nzsbbn` (this run). |
+| Real rack probe | Rebind keeps the member session path and history, a plain `followUp` replies, handoff is confirmed only once it reaches the session, and retries with the same ID are deduplicated. |
+| Review report follow-through (2026-11-28) | H1–H6, M1–M9, L1–L5 and L8 were fixed one by one, each in an independent commit; three stale e2e assertions (member-list line format, the `running` predicate, the cost notification box being overwritten) were switched to checks against real on-disk state, and all 29 checks are green. |
 
-> 受限环境显式跳过口径：root + 无 bwrap 环境下有 3 项显式 `SKIP`（草案期只读沙箱无 `bwrap`、`task-ledger-persist/I1` 在 root 下造不出 `EACCES`、`黑板：chmod 失败不能让已成功的写入变失败` 在 root 下 `chmod` 不报 `EPERM`），汇总行区分通过与跳过（`N 项通过，M 项跳过（共 X 项）`），不再冒充 `PASS`；win32 上依赖 POSIX 文件名的五条（`worktree：Git 仓库根路径保留尾随空格、换行和回车`、`worktree：前台退出后，尚未退出的 rack 仍占着 checkout`、`代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名`、`代码地图：-z 输出保留文件名里的反斜杠` 与上述 `黑板：chmod 失败…`）同样显式 `SKIP`；正常环境全部通过。
+> Explicit skip policy in restricted environments: with root + no bwrap there are 3 explicit `SKIP`s (the bootstrap read-only sandbox without `bwrap`, `task-ledger-persist/I1` cannot produce `EACCES` under root, and `黑板：chmod 失败不能让已成功的写入变失败` does not report `EPERM` for `chmod` under root), and the summary line distinguishes passed from skipped (`N passed, M skipped (X total)`) instead of masquerading as `PASS`; on win32 the five POSIX-filename-dependent cases (`worktree：Git 仓库根路径保留尾随空格、换行和回车`, `worktree：前台退出后，尚未退出的 rack 仍占着 checkout`, `代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名`, `代码地图：-z 输出保留文件名里的反斜杠` and the `黑板：chmod 失败…` above) are likewise explicitly `SKIP`; normal environments pass everything.

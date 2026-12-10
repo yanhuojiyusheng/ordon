@@ -702,9 +702,8 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	);
 	const doneBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
 	assert(
-		doneBudgetDocs.filter((doc) => doc.includes("600 字内") || /600 characters/i.test(doc)).length ===
-			doneBudgetDocs.length,
-		"README、docs/TASK-MODEL.md 与 src/tools/member/AGENTS.md 都要写出 600 字内口径",
+		doneBudgetDocs.filter((doc) => doc.includes("600 字内") || /600 characters/i.test(doc)).length === doneBudgetDocs.length,
+		"README、docs/TASK-MODEL.md 与 src/tools/member/AGENTS.md 都要写出 600 字内口径（中文或 within 600 characters）",
 	);
 	// rework 上限口径：代码是 REWORK_MAX_CHARS=2400（rack-protocol.ts），文档不得再写成作废的 1200
 	const reworkDocs = [
@@ -801,16 +800,16 @@ check("结案表：门禁表基线不高于实测条数", () => {
 	const unitCount = testScripts.flatMap((file) => read(file).match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
-	const latestIdx = table.lastIndexOf("## 本轮收尾门禁");
-	assert(latestIdx >= 0, "结案表缺少「## 本轮收尾门禁」一节");
+	const latestIdx = table.lastIndexOf("## This Round's Closing Gates");
+	assert(latestIdx >= 0, "the resolution table is missing the “This Round's Closing Gates” section");
 	const latestSection = table.slice(latestIdx);
 	const parseBaseline = (re, label) => {
 		const match = re.exec(latestSection);
 		assert(match, `门禁表缺少 ${label} 基线行`);
 		return Number(match[1]);
 	};
-	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*(?:≥\s*)?(\d+)\s*项/, "pnpm unit");
-	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*(?:≥\s*)?(\d+)\s*项/, "pnpm check:docs");
+	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*(?:≥\s*)?(\d+)\s*(?:项|tests?)/, "pnpm unit");
+	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*(?:≥\s*)?(\d+)\s*(?:项|tests?|checks?)/, "pnpm check:docs");
 	const e2eBaseline = parseBaseline(/\|\s*`pnpm e2e --budget 340`\s*\|\s*(?:≥\s*)?(\d+)\s*PASS/, "pnpm e2e --budget 340");
 	assert(unitCount >= unitBaseline, `实测 unit 条数（${unitCount}）低于门禁表基线（${unitBaseline}），疑似误删测试`);
 	assert(docsCount >= docsBaseline, `实测 check:docs 条数（${docsCount}）低于门禁表基线（${docsBaseline}），疑似误删文档断言`);
@@ -875,7 +874,10 @@ check("工具契约：rework_task 独立、report.kind 必填、note 统一默�
 	]) {
 		assert(src.includes("queued") && src.includes("active"), `${label} rework_task 描述必须写明空闲 active / 占用 queued 契约`);
 	}
-	assert(read("docs/TASK-MODEL.md").includes("先落 \`queued\` 排队"), "TASK-MODEL 的 rework_task 行必须写明 queued 排队契约");
+	assert(
+		/先落 \`queued\` 排队|lands as \`queued\` first/i.test(read("docs/TASK-MODEL.md")),
+		"the rework_task row in TASK-MODEL must state the queued contract",
+	);
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts 的 kind 必须为必填 Type.Enum（不可 Type.Optional）");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts 不允许默认回退 blocker");
