@@ -55,20 +55,18 @@ export function buildBossPrompt(paths?: StewardPaths): string {
  * 于是可配置阈值只需一处数值替换（`7+` → `N+`）与一处「≤ 0 关闭」剔除。
  * 关闭时按模板里的两种句式整段剔除提醒，不留半句：
  * - `(… / 7+ direct reports)` → 剔除 ` / 7+ direct reports`；
- * - `7+ direct reports or …` → 剔除 `7+ direct reports or `，余下条件仍成句。
- * Wave B 英译完成前模板仍是中文，故同一函数并用一组旧中文措辞的过渡兼容（Phase 8 统一清理）。
+ * - `7+ direct reports exist, … or …` → 剔除 `7+ direct reports exist, a large-scale multi-round refactor is planned, or `，余下条件仍成句。
  */
-const DIRECT_SPAN_VALUE_RE = /7\+ direct reports|达 7 人/g;
-const DIRECT_SPAN_ZERO_CUT_RE = / \/ 7\+ direct reports|7\+ direct reports or | \/ 规模或直属达 7 人|在岗直属达 7 人或/g;
+const DIRECT_SPAN_VALUE_RE = /7\+ direct reports/g;
+const DIRECT_SPAN_ZERO_CUT_RE =
+	/ \/ 7\+ direct reports|7\+ direct reports exist, a large-scale multi-round refactor is planned, or |7\+ direct reports exist or /g;
 
 /** 按配置的直属规模阈值改写建制指引（默认阈值原样返回）。 */
 export function applyDirectSpanThreshold(text: string, threshold?: number): string {
 	if (threshold === undefined || threshold === DEFAULT_CONFIG.directSpanRemindThreshold) return text;
 	const span = Math.floor(threshold);
 	if (span <= 0) return text.replace(DIRECT_SPAN_ZERO_CUT_RE, "");
-	return text.replace(DIRECT_SPAN_VALUE_RE, (match) =>
-		match === "达 7 人" ? `达 ${span} 人` : `${span}+ direct reports`,
-	);
+	return text.replace(DIRECT_SPAN_VALUE_RE, `${span}+ direct reports`);
 }
 
 /**

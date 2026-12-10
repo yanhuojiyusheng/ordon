@@ -583,8 +583,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const managerRules = read("src/prompts/manager.md");
 	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(
-		`${bossRules}\n${bossStaffing}`.includes("常驻部门") ||
-			`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
+		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
 		"boss 提示词或建制指引要写部门是常驻部门",
 	);
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 提示词要明确返工用 rework_task");
@@ -778,7 +777,7 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	const budgets = [
 		["src/prompts/boss.md", 6000],
 		["src/prompts/staffing-empty.md", 2200],
-		["src/prompts/staffing-existing.md", 1200],
+		["src/prompts/staffing-existing.md", 2000],
 		["src/prompts/manager.md", 5400],
 		["src/prompts/member.md", 3500],
 		["src/prompts/worker.md", 2800],

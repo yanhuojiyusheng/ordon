@@ -435,7 +435,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			// 1) 热更新阈值为 4：第 3 人不提醒，第 4 人触发提醒
 			rt.updateConfig({ directSpanRemindThreshold: 4 });
 			expect(rt.config.directSpanRemindThreshold).toBe(4);
-			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 4 })).toContain("达 4 人");
+			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 4 })).toContain("4+ direct reports");
 
 			const res3 = await bossHire.execute(
 				"cfg-3",
@@ -462,7 +462,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			// 2) 热更新阈值为 0（关闭提醒）：继续招到第 5 人不再出现任何组织提醒
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
-			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("达 7 人");
+			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("7+ direct reports");
 
 			const res5 = await bossHire.execute(
 				"cfg-5",

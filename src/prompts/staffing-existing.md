@@ -1,6 +1,6 @@
-[steward 团队编制评估指引]
-{{rosterSummary}}（编制明细见 `[TEAM]`，实时忙闲与在途工单调 `get_task()`）。请结合本次需求的难度、角色缺口与并行写边界评估现有团队编制：
+[steward team staffing assessment guide]
+{{rosterSummary}} (see `[TEAM]` for staffing details; call `get_task()` for real-time busy/idle and in-flight tasks). Assess the existing team against this requirement's difficulty, role gaps, and parallel write boundaries:
 
-- **优先复用空闲成员**：已有匹配角色时直接向直属梯队委派，不重复招人。
-- **按需精准增减员**：确有角色缺口（缺 `reviewer` 做纯只读排查/复审、缺 `planner` 做复杂方案，或缺 `worker` 开独立并行写线）时调 `hire` 补齐（`name` 用稳定 ASCII，`codename` 用自然人名、禁用岗位名；满 10 人后单批 ≥ 30% 需审批，其余免审入册）；阶段性冗余调 `fire` 暂离（30 分钟内可召回），无成员与未合入分支的空壳部门可调 `dept({ action: "dissolve" })` 解散。
-- **按职能建部收口**：在岗直属达 7 人或出现多轮独立职能线时，直接用 `hire({ departments: [{ name, manager, members }] })` 一次建齐常驻部门，或调 `dept({ action: "create", name, manager, members })` 将已有直属成员按**职能**收编为常驻部门（如 `研发部`、`质量部`，严禁用代码目录或技术名词作部门名）并由 `manager` 统筹部门看板与部门主分支合并。
+- **Reuse idle members first**: When a matching role exists, delegate to your direct echelon; do not hire duplicates.
+- **Precisely add or remove as needed**: When a role is genuinely missing (no `reviewer` for pure read-only diagnosis/review, no `planner` for a complex plan, or no `worker` to open an independent parallel write lane), call `hire` to fill it (stable ASCII `name`; natural person `codename`, never a job title; after 10 members a single batch ≥ 30% needs approval, otherwise onboarding is exempt); for temporary redundancy call `fire` to furlough (recallable within 30 minutes); an empty-shell department with no members and no unmerged branch can be dissolved via `dept({ action: "dissolve" })`.
+- **Consolidate into departments by function**: When 7+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear, directly use `hire({ departments: [{ name, manager, members }] })` to create standing departments in one batch, or call `dept({ action: "create", name, manager, members })` to fold existing direct members into standing departments by **function** (e.g. research, quality; never use code directories or technical nouns as department names), with `manager` coordinating the department board and department main-branch merges.

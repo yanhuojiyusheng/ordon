@@ -3,7 +3,14 @@ import * as __load3 from "../../src/extension/steward.ts";
 import { runStewardCommand } from "../../src/index.ts";
 import * as __load5 from "../../src/project/paths.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
-import { BOSS_PROMPT, STAFFING_EMPTY_PROMPT, applyDirectSpanThreshold, buildBossPrompt, buildTaskStaffingPrompt } from "../../src/prompts/boss.ts";
+import {
+	BOSS_PROMPT,
+	STAFFING_EMPTY_PROMPT,
+	STAFFING_EXISTING_TEMPLATE,
+	applyDirectSpanThreshold,
+	buildBossPrompt,
+	buildTaskStaffingPrompt,
+} from "../../src/prompts/boss.ts";
 import * as __load1 from "../../src/prompts/roles.ts";
 import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
 import * as hostModule from "../../src/rack/host.ts";
@@ -152,37 +159,31 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 		]);
 		const existingStaffing = buildTaskStaffingPrompt(team);
 		expect(!/\{\{[^}]+\}\}/.test(existingStaffing), "已有团队建制评估指引不应有未展开占位符").toBeTruthy();
-		expect(existingStaffing.includes("currently has 4 members") && existingStaffing.includes("优先复用空闲成员"), `已有团队建制指引应含现状与复用评估：${existingStaffing}`).toBeTruthy();
+				expect(
+					existingStaffing.includes("currently has 4 members") &&
+						existingStaffing.includes("Reuse idle members first"),
+					`已有团队建制指引应含现状与复用评估：${existingStaffing}`,
+				).toBeTruthy();
 		for (const name of ["m1", "w1", "r1", "p1"]) {
 			const prompt = rolePrompt(team, team.members[name]!, paths);
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} 提示词不应包含未展开占位符`).toBeTruthy();
 			expect(prompt.includes("[STEWARD ACTIVE]"), `${name} 提示词应说明动态状态块 [STEWARD ACTIVE] 语义`).toBeTruthy();
 			expect(prompt.includes('kind: "progress"'), `${name} 提示词应强调阶段性发现或进展主动上报`).toBeTruthy();
 			expect(prompt.includes('kind: "done"'), `${name} 提示词应说明交卷验收流程`).toBeTruthy();
-			expect(
-				prompt.includes("固定交付模板") ||
-					prompt.includes("固定向上汇总模板") ||
-					prompt.includes("Fixed Delivery Template") ||
-					prompt.includes("Fixed Upward Summary Template"),
-				`${name} 提示词应给出明确交付模板`,
-			).toBeTruthy();
+			expect(prompt.includes("Fixed Delivery Template") || prompt.includes("Fixed Upward Summary Template"), `${name} 提示词应给出明确交付模板`).toBeTruthy();
 			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
-			// 过渡期：四份角色模板逐份英文化，断言先兼容中英两式，四份齐备后再收紧为英文口径。
-			const headers = [...prompt.matchAll(/`(?:(结论|改动|改动文件|验证|风险|阻塞|下一步|未决假设)：|([A-Z][A-Za-z ]+):)/g)].map(
-				(m) => m[1] ?? m[2] ?? "",
-			);
-			expect(headers.length, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join("、")}`).toBeGreaterThanOrEqual(3);
+			const headers = [...prompt.matchAll(/`([A-Z][A-Za-z ]+):`/g)].map((m) => m[1]);
+			expect(headers.length, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join(", ")}`).toBeGreaterThanOrEqual(3);
 			for (const h of headers) {
-				if (!/^[A-Z]/.test(h)) continue;
 				expect(KEY_EN_RE.test(`${h}:`), `${name} 模板要点头「${h}:」不在 report.ts KEY_EN_RE 白名单内`).toBeTruthy();
 			}
 			const sample = [
-				...headers.map((h) => `${h}${/^[A-Z]/.test(h) ? ":" : "："} 示例内容-${h}`),
-				...Array.from({ length: 30 }, (_, i) => `细节过程行 ${i}：${"a".repeat(25)}`),
+				...headers.map((h) => `${h}: 示例内容-${h}`),
+				...Array.from({ length: 30 }, (_, i) => `细节过程行 ${i}: ${"a".repeat(25)}`),
 			].join("\n");
 			const summary = summarizeReceipt(sample, undefined, `t-${name}`, `t-${name}.md`, 300);
 			for (const h of headers.slice(0, 3)) {
-				expect(summary.includes(`示例内容-${h}`), `${name} 模板要点头「${h}：」应被 summarizeReceipt 精准抽取：${summary}`).toBeTruthy();
+				expect(summary.includes(`示例内容-${h}`), `${name} 模板要点头「${h}:」应被 summarizeReceipt 精准抽取：${summary}`).toBeTruthy();
 			}
 		}
 	} finally {
@@ -486,7 +487,7 @@ it("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引
 				existingRes.message.display === false &&
 				existingRes.message.content.includes("currently has 2 members") &&
 				existingRes.message.content.includes("研发部") &&
-				existingRes.message.content.includes("优先复用空闲成员"), `已有团队下发新任务应注入编制评估指引：${JSON.stringify(existingRes)}`).toBeTruthy();
+				existingRes.message.content.includes("Reuse idle members first"), `已有团队下发新任务应注入编制评估指引：${JSON.stringify(existingRes)}`).toBeTruthy();
 
 		await sessionShutdown({ reason: "exit" }, ctx);
 	} finally {
@@ -650,7 +651,7 @@ it("M13：任务失败结算的回执、tracker 与 timeline.jsonl 一律脱敏�
 it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、非默认阈值只换数字", () => {
 	// 模板契约：英译后的 staffing-*.md 统一写成 `7+ direct reports`。
 	const enEmpty = "- **High difficulty**: multi-round rework / cross-module coordination / 7+ direct reports) use `hire`.";
-	const enExisting = "- **Dept setup**: 7+ direct reports or multiple independent function lines call for `hire`.";
+	const enExisting = "- **Dept setup**: When 7+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear, directly use `hire`.";
 
 	// 1) 默认 7（或未配置）：逐字节不动。
 	expect(applyDirectSpanThreshold(enEmpty)).toBe(enEmpty);
@@ -660,19 +661,33 @@ it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、
 	const zeroEmpty = applyDirectSpanThreshold(enEmpty, 0);
 	const zeroExisting = applyDirectSpanThreshold(enExisting, 0);
 	expect(!zeroEmpty.includes("direct reports") && zeroEmpty.includes("cross-module coordination)"), `阈值 0 只剔除提醒：${zeroEmpty}`).toBeTruthy();
-	expect(!zeroExisting.includes("direct reports") && zeroExisting.includes("multiple independent function lines call for"), `阈值 0 只剔除提醒：${zeroExisting}`).toBeTruthy();
+	expect(
+		!zeroExisting.includes("7+ direct reports") && zeroExisting.includes("When multiple independent function lines appear, "),
+		`阈值 0 只剔除提醒且余句完整：${zeroExisting}`,
+	).toBeTruthy();
+	expect(
+		!zeroEmpty.includes("At or") && !zeroExisting.includes("At or"),
+		`阈值 0 不得出现残缺半句 "At or"：${zeroEmpty} | ${zeroExisting}`,
+	).toBeTruthy();
+	expect(!/ or ,/g.test(zeroEmpty) && !/ or ,/g.test(zeroExisting), `阈值 0 不得残留 " or ,"：${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
 	expect(!/\/\s*\)/.test(zeroEmpty) && !/ or\b.*call for/.test(zeroExisting), `阈值 0 不得残留半句：${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
+
+	// 回归：直接作用于两份真实模板时，0 关闭后语法完整、无残留默认阈值。
+	const zeroRealEmpty = applyDirectSpanThreshold(STAFFING_EMPTY_PROMPT, 0);
+	const zeroRealExisting = applyDirectSpanThreshold(STAFFING_EXISTING_TEMPLATE, 0);
+	for (const out of [zeroEmpty, zeroExisting, zeroRealEmpty, zeroRealExisting]) {
+		expect(!out.includes("7+ direct reports"), `阈值 0 不得残留默认阈值：${out}`).toBeTruthy();
+		expect(!out.includes("At or") && !/ or ,/.test(out), `阈值 0 不得出现残缺英文：${out}`).toBeTruthy();
+	}
+	expect(zeroRealExisting.includes("When multiple independent function lines appear, ")).toBeTruthy();
 
 	// 3) 非默认阈值：只替换数字，其余措辞不变。
 	const fourEmpty = applyDirectSpanThreshold(enEmpty, 4);
 	const fourExisting = applyDirectSpanThreshold(enExisting, 4.9);
 	expect(fourEmpty.includes("cross-module coordination / 4+ direct reports) use `hire`."), `阈值 4 只换数字：${fourEmpty}`).toBeTruthy();
-	expect(fourExisting.includes("4+ direct reports or multiple independent function lines"), `阈值 4.9 向下取整为 4：${fourExisting}`).toBeTruthy();
+	expect(
+		fourExisting.includes("When 4+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear"),
+		`阈值 4.9 向下取整为 4：${fourExisting}`,
+	).toBeTruthy();
 	expect(!fourEmpty.includes("7+") && !fourExisting.includes("7+"), "替换后不得残留默认阈值字面").toBeTruthy();
-
-	// 4) Wave B 英译前的旧中文模板措辞仍按同一语义处理（过渡兼容）。
-	const zhExisting = "在岗直属达 7 人或出现多轮独立职能线时，直接用 hire。";
-	expect(applyDirectSpanThreshold(zhExisting, 4).includes("在岗直属达 4 人或出现多轮独立职能线时")).toBeTruthy();
-	expect(!applyDirectSpanThreshold(zhExisting, 0).includes("7 人")).toBeTruthy();
-	expect(applyDirectSpanThreshold(zhExisting, 0).includes("出现多轮独立职能线时")).toBeTruthy();
 });
