@@ -1,5 +1,5 @@
 export type PlanStepStatus = "pending" | "in_progress" | "done";
-/** 入参兼容 OpenAI/Codex 的 `"completed"` 状态别名，内部统一归一化为 `"done"`。 */
+/* Accepts the OpenAI/Codex `"completed"` status alias on input and normalizes it to `"done"` internally. */
 export type PlanStepInputStatus = PlanStepStatus | "completed";
 
 export interface PlanStep {
@@ -48,13 +48,13 @@ function normalizeStepTitle(rawTitle: string): string {
 }
 
 /**
- * 校验并归一化 `plan` 工具入参（吸收 Codex `update_plan` 极简防滥用设计）：
- * - `steps` 传 `[]` 表示清空计划；非空时要求 `2～8` 步（琐碎/单步任务严禁建表）；
- * - 兼容跨模型肌肉记忆：`completed → done`、`explanation → note`、`plan → steps`、`step → title`；
- * - 自动剥离步骤标题前缀序号/复选框（如 `1. `、`- [ ] `），拦截重复步骤标题；
- * - `note <= 100` 字且禁换行；每步 `title` 非空、`<= 80` 字且禁换行；
- * - 同时 `in_progress` 步骤数 `<= 1`；
- * - 若有步骤且 `in_progress` 数为 0，同时存在 `pending` 步骤，自动将首个 `pending` 推进为 `in_progress`。
+ * Validates and normalizes the `plan` tool input (absorbing Codex `update_plan`'s minimal anti-abuse design):
+ * `steps: []` clears the plan; a non-empty list requires `2-8` steps (trivial or single-step tasks must not open a checklist);
+ * tolerates cross-model muscle memory: `completed -> done`, `explanation -> note`, `plan -> steps`, `step -> title`;
+ * strips step-title prefixes (numbers and checkboxes such as `1. ` or `- [ ] `) and rejects duplicate step titles;
+ * `note` is at most 100 chars and must not contain newlines; every `title` is non-empty, at most 80 chars and newline-free;
+ * at most one step may be `in_progress`;
+ * with steps but no `in_progress` while some step is `pending`, the first `pending` step is promoted to `in_progress`.
  */
 export function validatePlanInput(
 	raw: unknown,
@@ -177,7 +177,7 @@ export function validatePlanInput(
 	};
 }
 
-/** 从快照计算进度统计与当前聚焦步骤标题。 */
+/* Computes progress stats and the focused step title from the snapshot. */
 export function planCounts(
 	plan: Pick<TaskPlanSnapshot, "steps"> | undefined,
 ): { done: number; total: number; current?: string } {
@@ -204,7 +204,7 @@ export function planCounts(
 	};
 }
 
-/** `plan` 工具返回给模型的零 Token 常量回执（对齐 Codex `update_plan`，绝不把步骤表或长 ID 回吐进上下文）。 */
+/* Zero-token constant receipt the `plan` tool returns to the model (mirrors Codex `update_plan`: never echo the step table or long ids back into the context). */
 export function formatPlanReceipt(
 	plan: Pick<TaskPlanSnapshot, "steps"> | undefined,
 	_taskId?: string,
@@ -213,7 +213,7 @@ export function formatPlanReceipt(
 	return counts.total === 0 ? PLAN_CLEARED_MESSAGE : PLAN_UPDATED_MESSAGE;
 }
 
-/** 渲染紧凑树形结构（用于工具卡片、聚焦视图、详情页与重锚注入）。 */
+/* Renders the compact tree (tool card, focused view, detail page and re-anchor injection). */
 export function renderPlanTreeLines(
 	plan: Pick<TaskPlanSnapshot, "note" | "steps">,
 	options: { ascii?: boolean; indent?: string } = {},
@@ -236,7 +236,7 @@ export function renderPlanTreeLines(
 	return lines;
 }
 
-/** 渲染结单归档进 `reports/<taskId>.md` 的 Markdown 段落。 */
+/* Renders the Markdown section archived into `reports/<taskId>.md` on closeout. */
 export function renderPlanMarkdownSection(
 	plan: Pick<TaskPlanSnapshot, "note" | "steps"> | undefined,
 ): string | undefined {
@@ -254,7 +254,7 @@ export function renderPlanMarkdownSection(
 	return lines.join("\n");
 }
 
-/** 解析磁盘中可能存在的 `plan` 字段，结构损坏时安全忽略（兼容历史单步落盘数据）。 */
+/* Parses the `plan` field that may exist on disk, silently ignoring structurally broken payloads (tolerates historic single-step data). */
 export function normalizeStoredPlan(raw: unknown): TaskPlanSnapshot | undefined {
 	if (!isRecord(raw) || !Array.isArray(raw.steps) || raw.steps.length === 0) return undefined;
 	const checked = validatePlanInput({ note: raw.note, steps: raw.steps }, { allowSingleStep: true });

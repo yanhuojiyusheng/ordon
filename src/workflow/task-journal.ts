@@ -12,7 +12,7 @@ import {
 } from "./task-store.js";
 import type { WorktreeRecord } from "./worktree.js";
 
-/** 任务正文和派活时的汇报关系。 */
+/* Task body and the reporting relationship captured at dispatch time. */
 export interface PendingTask {
 	target: string;
 	text: string;
@@ -29,7 +29,7 @@ export interface TaskStart {
 	worktree?: Pick<WorktreeRecord, "path" | "createdAt">;
 }
 
-/** 按派活顺序保存未完成任务。模型等待及其计时只在内存里。 */
+/* Stores unfinished tasks in dispatch order. Model waiting and its timing live only in memory. */
 export interface StoredTask extends PendingTask {
 	sessionId: string;
 	taskId: string;
@@ -37,20 +37,20 @@ export interface StoredTask extends PendingTask {
 	generation: number;
 	acceptedAt: number;
 	started?: TaskStart;
-	/** 隔离任务返工时注入的对话正文（替代「新增任务」触发句）。 */
+ /* Conversation body injected when reworking an isolated task (replaces the "new task" trigger sentence). */
 	reworkPrompt?: string;
-	/** 隔离任务返工时复用的既有 worktree 记录。 */
+ /* Existing worktree record reused when reworking an isolated task. */
 	reworkWorktree?: WorktreeRecord;
-	/** 返工开始前既有报告文件的 stat 签名，用于区分首轮报告与返工结算报告。 */
+ /* stat signature of the pre-existing report file before the rework starts; tells the first-round report apart from the rework settlement report. */
 	priorReportKey?: string;
 }
 
 /**
- * 报告路径的 lstat：只有**可读的普通文件**才算报告。
+ * lstat of the report path: only a readable regular file counts as a report.
  *
- * `reportPath` 被占成目录或是指向别处的符号链接时都返回 `undefined` —— 报告是用
- * `writeFile + renameSync` 落成的普通文件；目录的 ino/mtime/size 也能装成「报告已更新」，
- * 拿它当凭据会把还在跑的回合误结算成已交卷。`lstat` 不跟随链接，链接同样不算。
+ * Returns `undefined` when `reportPath` is occupied by a directory or is a symlink pointing elsewhere - a report is a
+ * regular file produced by `writeFile + renameSync`; a directory's ino/mtime/size can also masquerade as "the report was updated",
+ * so trusting it would settle a still-running turn as delivered. `lstat` does not follow links, so links do not count either.
  */
 function reportFileStat(path: string): Stats | undefined {
 	try {
@@ -61,17 +61,17 @@ function reportFileStat(path: string): Stats | undefined {
 	}
 }
 
-/** 一次报告快照：同一份 lstat 既当「有可读普通文件」的证据，又给出 key 与 mtime。 */
+/* One report snapshot: the same lstat both proves "a readable regular file exists" and yields the key plus the mtime. */
 export interface ReportSnapshot {
 	key: string;
 	mtimeMs: number;
 }
 
 /**
- * 取报告路径的单次 lstat 快照；目录/符号链接/stat 失败一律 `undefined`。
+ * Single lstat snapshot of the report path; a directory, a symlink or a failed stat all yield `undefined`.
  *
- * 结算判定必须只用这一份快照：先验证存在性、再单独 stat 一次算 key 会留出窗口 ——
- * 文件恰好在两次 stat 之间消失时，第二次会给出 `"missing"` 与旧 `priorReportKey` 比成「已结算」。
+ * Settlement detection must use only this one snapshot: verifying existence and then statting again for the key opens a window -
+ * if the file vanishes between the two stats, the second yields `"missing"`, which compares against the old `priorReportKey` as "settled".
  */
 export function reportSnapshot(path: string): ReportSnapshot | undefined {
 	const stat = reportFileStat(path);
@@ -79,17 +79,17 @@ export function reportSnapshot(path: string): ReportSnapshot | undefined {
 	return { key: `${stat.ino}:${stat.mtimeMs}:${stat.size}`, mtimeMs: stat.mtimeMs };
 }
 
-/** 取报告文件的轻量 stat 签名（writeFile + renameSync 每次换新 inode）；目录/链接/stat 失败一律 `"missing"`。 */
+/* Cheap stat signature of the report file (`writeFile + renameSync` swaps the inode every time); directory/link/stat failure yield `"missing"`. */
 export function reportStatKey(path: string): string {
 	return reportSnapshot(path)?.key ?? "missing";
 }
 
 /**
- * 判断某条在途任务是否已经写出本次结算报告。返工任务允许首轮报告已存在，直到报告文件变更才算本次已结算。
+ * Decides whether an in-flight task has already written this round's settlement report. Rework tasks may keep the first-round report until the file changes.
  *
- * 旧版账本（merge/窗口分支只写 `reworkPrompt`）没有 `priorReportKey` 基线：此时用报告写入时间与本轮起跑
- * 时间对照判定归属 —— 报告早于起跑必然是上一轮的旧报告（仍需重跑）；晚于起跑则是本轮已经交卷，不能
- * 再被 `resumeTasks` 误恢复成在途任务。
+ * Older ledgers (merge/window branches that only wrote `reworkPrompt`) carry no `priorReportKey` baseline: there the report write
+ * time is compared against this round's start time - a report older than the start must be the stale report of the previous round (so rework is still
+ * needed); anything newer means this round already reported and must not be restored as in flight by `resumeTasks`.
  */
 export function isTaskReportSettled(
 	paths: StewardPaths,
@@ -99,8 +99,8 @@ export function isTaskReportSettled(
 	>,
 ): boolean {
 	const file = reportFile(paths, assertSafeName(task.taskId, "task id"));
-	// 只做一次 lstat 快照：它既证明「有可读普通文件」，又提供 key/mtime，避免两次 stat 之间文件消失
-	// 导致 "missing" 与旧 priorReportKey 比成「已结算」。
+ // Only one lstat snapshot: it proves "a readable regular file exists" and yields key/mtime at once, so the file cannot vanish between two stats and
+ // turn "missing" into "settled" against a stale priorReportKey.
 	const snap = reportSnapshot(file);
 	if (!snap) return false;
 	if (task.reworkPrompt || task.reworkWorktree) {
@@ -111,16 +111,16 @@ export function isTaskReportSettled(
 }
 
 /**
- * 已交卷待验收：成员已用 `report(done)` 登记交付（账本行被翻成 `pending_review`）。
+ * Delivered, awaiting review: the member registered delivery via `report(done)` (the ledger row flips to `pending_review`).
  *
- * 这种行上的 `run` / `worktreeClaim` 只能是**未回收的残留凭据**：交付登记与收尾是两步，任何一步被跳过
- * （返工轮尚未起跑就交卷、收尾被归属判定拒绝等）都会把它留在行上。它绝不能再当「在途」用 —— 否则
- * merge/drop/prune 被「任务 X 还未完成」永久拒绝，重启还会被 `resumeTasks` 当成未结算中断整轮重跑。
+ * `run` / `worktreeClaim` on such a row can only be **unreclaimed leftover credentials**: registering delivery and reaping are two steps, and skipping either
+ * (reporting right after a rework round started but before it ran, reaping refused by attribution, ...) leaves them on the row. They must never be used as "in flight" again - otherwise
+ * merge/drop/prune stay permanently refused with "task X is still running", and a restart makes `resumeTasks` treat the interrupted round as unsettled and rerun it.
  *
- * 为什么看「报告文件在盘上」而不看它新旧：`isTaskReportSettled` 回答的是「收尾报告是否**本轮**落盘」，
- * 报告没刷新的返工轮残留恰好永远为假，而待验收的人已能凭 `lastReportText` 决定返工还是结单。
- * 但「根本没有报告文件」是另一回事 —— 那是收尾被中断（写失败/abort 还没补写），必须留在在途里让
- * `resumeTasks` 补一轮写报告，不能当成已交付。
+ * Why look at "a report file exists on disk" instead of its recency: `isTaskReportSettled` answers "did the settlement report land **this round**";
+ * a rework round whose report was never refreshed is exactly always-false, while the reviewer can already use `lastReportText` to decide rework vs closeout.
+ * But "there is no report file at all" is a different story - settlement was interrupted (the write failed or an abort left it unwritten), so it must stay in flight and let
+ * `resumeTasks` redo one report-writing round; it cannot be treated as delivered.
  */
 export function isDeliveredAwaitingReview(
 	paths: StewardPaths,
@@ -165,10 +165,10 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 }
 
 /**
- * 清掉一份在途执行凭据（`run` 快照 + 无 sessionId 返工登记留下的 `worktreeClaim`）。
+ * Clears one in-flight execution credential (the `run` snapshot plus the `worktreeClaim` left by a sessionId-less rework registration).
  *
- * 两者是同一凭据的两种落点，必须同时清除：否则旧 active 行会凭残留凭据永久挡住
- * prune / merge / drop（僵尸保护）。交卷、失败、停止、恢复清理、结单都走这里。
+ * Both are two landing spots of the same credential and must be cleared together: otherwise the old active row keeps blocking
+ * prune / merge / drop forever through the leftover credential (zombie protection). Report, failure, stop, recovery cleanup and closeout all come here.
  */
 export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim">): boolean {
 	let changed = false;
@@ -185,8 +185,8 @@ export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim
 
 export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
-		// 同一把锁内读后写：把本次读旧包的凭据与已迁移名单一起交给写盘，
-		// 完整合并后才能正常清理旧包，已删的行也不会被贴上新标记。
+  // Read-then-write inside one lock: hand the credentials read from the old pack plus the migrated list to the write side;
+  // only after a complete merge may the old pack be cleaned up, and deleted rows never get a fresh marker.
 		let legacyRead: LegacyAssignedRead | undefined;
 		const state = readTaskLedgerState(paths, {
 			onLegacyRead: (read) => {
@@ -205,8 +205,8 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		for (const [taskId, rec] of [...ledger]) {
 			if (!rec.run?.sessionId) continue;
 			if (nextMap.has(taskId)) continue;
-			// 若该条记录没有进入 pending_review 且未交卷、也未保存正式交付结果，兼容旧「直接移除快照」语义整行删掉；
-			// 否则只清除 run 快照，保留待验收工单。
+   // If the record never reached pending_review, was not reported and has no formal delivery result, keep the old "drop the snapshot outright" semantics and delete the whole row;
+   // otherwise clear only the run snapshot and keep the pending-review task.
 			if (rec.state !== "pending_review" && !rec.reportedDone && !rec.lastReportText) {
 				ledger.delete(taskId);
 			} else {
@@ -232,7 +232,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 			if (existing) {
 				existing.generation = task.generation;
 				existing.run = run;
-				// 成员会话接跑后 `run` 就是凭据本体，不再留着无 sessionId 时的目录认领。
+    // After the member session continues, the `run` snapshot is the credential itself, so the directory claim from the sessionId-less era is dropped.
 				delete existing.worktreeClaim;
 			} else {
 				ledger.set(task.taskId, {
@@ -255,15 +255,15 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		writeTaskLedger(paths, ledger, {
 			...(legacyRead ? { legacyRead } : {}),
 			legacyMigrated: state.legacyMigrated,
-			// 无凭据孤儿（旧包有、主表没有、结单历史也认不出）读过就得原样交回写盘：漏传会让写侧按
-			// 「回读 v2 头」拿到空名单，再配上本次 `legacyRead` 凭据就把它们盖章成 `legacyMigrated`、
-			// 顺带删掉旧包（孤儿唯一的修复依据跟着没）—— 这一步不可逆。
+   // Credential-free orphans (present in the old pack, absent from the main table, unknown to closeout history) must be handed back verbatim on write: dropping them makes the write side read
+   // an empty list from the "v2 header re-read" and, combined with this call's `legacyRead` credential, stamp them `legacyMigrated`
+   // and delete the old pack (taking the orphans' only repair evidence with it) - that step is irreversible.
 			...(state.legacyUnverified.length > 0 ? { legacyUnverified: state.legacyUnverified } : {}),
 		});
 	});
 }
 
-/** 同一个前台会话只能由一个 Pi 实例接管。等 rack 退出后释放。 */
+/* A foreground session can only be taken over by one Pi instance. Released once the rack has exited. */
 export function lockTaskSession(paths: StewardPaths, sessionId: string): () => void {
 	const key = createHash("sha256").update(sessionId).digest("hex");
 	return acquireProjectLock(join(paths.locks, `session-${key}.sqlite`), "exclusive");

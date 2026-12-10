@@ -1,15 +1,15 @@
 /**
- * 汇聚等待屏障（Join Barrier）：
+ * Join barrier:
  *
- * boss 或 manager 并行派出多条任务后调用 `wait({ tasks?, mode: "all" })`，
- * 屏障会缓冲非紧急的常规完工回执，直到目标任务全部结束（或 1 小时兜底超时 / 紧急失败 / 用户介入），
- * 再合并成一条批量回执唤醒调用方，避免每完工一条就唤醒一次整轮模型推理。
+ * after dispatching several tasks in parallel, a boss or manager calls `wait({ tasks?, mode: "all" })`;
+ * the barrier buffers non-urgent routine completion receipts until every target task has ended (or the 1-hour fallback timeout / an urgent failure / user intervention),
+ * then merges them into one batch receipt and wakes the caller, instead of waking the whole model turn once per completion.
  */
 
-/** 内置兜底唤醒时长：1 小时（3600 秒）。 */
+/* Built-in fallback wake-up window: 1 hour (3600 seconds). */
 export const DEFAULT_WAIT_SECONDS = 60 * 60;
 
-/** 取生效的兜底等待秒数（生产固定 1 小时；单测可通过 `PI_STEWARD_WAIT_SECONDS` 缩短）。 */
+/* Returns the effective fallback wait in seconds (1 hour in production; tests may shorten it via `PI_STEWARD_WAIT_SECONDS`). */
 export function resolveWaitSeconds(): number {
 	const override = Number(process.env.PI_STEWARD_WAIT_SECONDS);
 	return Number.isFinite(override) && override > 0 ? override : DEFAULT_WAIT_SECONDS;
@@ -29,40 +29,40 @@ export interface BufferedReceipt {
 	department?: string;
 	text: string;
 	/**
-	 * 这条回执是否代表「该工单已结束」——只有结单类回执才收缩 `remaining`。
-	 * 调用方核过归属（`taskMatchesSender`）后传 `true`。
+  * Whether this receipt means "that task has ended" - only closeout-style receipts shrink `remaining`.
+  * The caller passes `true` after verifying attribution (`taskMatchesSender`).
 	 */
 	settlesTask?: boolean;
 	/**
-	 * 是否可以「等待收齐再合并」，而不必打断调用方当前回合。
-	 * 完工回执（done）传 `true`：属本批就进缓冲，不属本批按原模式直投（不破屏障）；
-	 * 失败 / 阻塞 / 卡死等紧急告警不传，一律立即断屏。
+  * Whether the receipt may be merged after the batch completes instead of interrupting the caller's current turn.
+  * Completion receipts (done) pass `true`: in this batch they are buffered, outside it they are delivered directly in the original mode (the barrier survives);
+  * failures / blockers / stalls and other urgent alerts pass nothing and always break the screen immediately.
 	 */
 	deferrable?: boolean;
 }
 
 export interface BarrierEntry {
 	owner: string;
-	/** 登记时的目标任务集合（按顺序保留，便于渲染汇总头）。 */
+ /* The registered target task set (order preserved for the summary header). */
 	targets: string[];
-	/** 尚未收口的任务编号。 */
+ /* Task ids that have not settled yet. */
 	remaining: Set<string>;
-	/** 已缓冲待合并投递的非紧急回执。 */
+ /* Non-urgent receipts buffered for merged delivery. */
 	collected: BufferedReceipt[];
 }
 
 export type BarrierOutcome =
-	/** 不进缓冲：调用方按原样直投（无屏障、非本批工单、无编号系统消息、只报进展的回执都走这里）。 */
+ /* Not buffered: delivered directly as-is (no active barrier, task outside this batch, system message without id, progress-only receipt). */
 	| { action: "pass" }
 	| { action: "buffered"; remaining: number }
 	| { action: "flush"; text: string; urgent: boolean; collected: BufferedReceipt[] };
 
-/** 根据参数推导生效的等待模式：仅显式传 mode="all" 时开启汇聚屏障，默认一律 "any"（谁先完工/报进展立刻唤醒）。 */
+/* Derives the effective wait mode from the arguments: the join barrier is enabled only when `mode="all"` is passed explicitly, the default being `"any"` (wake as soon as anyone finishes or reports progress). */
 export function resolveWaitMode(request: Pick<WaitRequest, "tasks" | "mode">): WaitMode {
 	return request.mode === "all" ? "all" : "any";
 }
 
-/** 将多条缓冲回执合并成一条紧凑消息。 */
+/* Merges several buffered receipts into one compact message. */
 export function formatBarrierBatch(
 	collected: readonly BufferedReceipt[],
 	options: {
@@ -97,8 +97,8 @@ export function formatBarrierBatch(
 }
 
 /**
- * 管理所有等待者（`"boss"` 与各 `manager` 成员）的汇聚屏障。
- * 纯内存数据结构，零磁盘 IO，方便单测直接驱动。
+ * Owns the join barrier of every waiter (`"boss"` and each `manager` member).
+ * Pure in-memory data structure with zero disk I/O, so tests can drive it directly.
  */
 export class WaitBarrierManager {
 	private readonly barriers = new Map<string, BarrierEntry>();
@@ -112,8 +112,8 @@ export class WaitBarrierManager {
 	}
 
 	/**
-	 * 为调用方登记一个 `mode: "all"` 屏障。
-	 * 若目标任务均不在途（`activeTaskIds` 为空），不登记屏障，返回 `undefined`。
+  * Registers a `mode: "all"` barrier for the caller.
+  * When no target task is in flight (`activeTaskIds` empty) no barrier is registered and `undefined` is returned.
 	 */
 	arm(owner: string, activeTaskIds: readonly string[]): BarrierEntry | undefined {
 		const unique = [...new Set(activeTaskIds.filter(Boolean))];
@@ -123,7 +123,7 @@ export class WaitBarrierManager {
 			owner,
 			targets: unique,
 			remaining: new Set(unique),
-			// 保留前一个未刷出的缓冲（理论上极少发生），绝不丢回执。
+   // Keeps the previous unflushed buffer (extremely rare in theory) and never drops a receipt.
 			collected: existing ? [...existing.collected] : [],
 		};
 		this.barriers.set(owner, entry);
@@ -131,12 +131,12 @@ export class WaitBarrierManager {
 	}
 
 	/**
-	 * 拦截投递给 `owner` 的一条回执或紧急消息。
+  * Intercepts one receipt or urgent message about to be delivered to `owner`.
 	 *
-	 * - 没有活跃屏障 → `pass`（调用方照常投递）；
-	 * - 紧急消息（失败 / 卡死 / 阻塞 report）→ 立刻打破屏障并合并已缓冲回执返回 `flush`（不看归属）；
-	 * - 常规结单回执 → 缓冲并扣减 `remaining`，全部收口时返回 `flush`，否则返回 `buffered`；
-	 * - 其它回执（外来工单 / 不结单的进展 / 无编号系统消息）→ `pass`，调用方原样直投且门闩保留。
+  * - no active barrier -> `pass` (the caller delivers as usual);
+  * - urgent message (failure / stall / blocker report) -> breaks the barrier immediately and returns the buffered receipts as `flush` (attribution ignored);
+  * - routine closeout receipt -> buffers and decrements `remaining`, returning `flush` once everything settled, otherwise `buffered`;
+  * - other receipts (foreign task, progress that does not settle, system message without id) -> `pass`, delivered as-is with the latch kept.
 	 */
 	intercept(owner: string, receipt: BufferedReceipt & { urgent?: boolean }): BarrierOutcome {
 		const entry = this.barriers.get(owner);
@@ -146,11 +146,11 @@ export class WaitBarrierManager {
 		const inBatch = typeof taskId === "string" && entry.remaining.has(taskId);
 		const settles = receipt.settlesTask ?? true;
 
-		// 真正紧急的回执一律先打破屏障，不看归属：外来工单的失败/阻塞同样要把调用方立刻唤醒。
-		// 例外是完工回执（`deferrable`）：它属于「结单类」，可以等收齐合并，不必打断回合。
+  // Genuinely urgent receipts always break the barrier first, attribution ignored: a failure/blocker of a foreign task must wake the caller too.
+  // The exception is a completion receipt (`deferrable`): it is closeout-style, so it can wait for the batch and need not interrupt the turn.
 		if (receipt.urgent && !receipt.deferrable) {
-			// 只有「已知 id 且确属结单」的紧急回执才从 `remaining` 摘下（如已终止任务的自动失败结算），
-			// 否则（如仍活跃的阻塞 report）继续留在 `remaining`，聚合头里仍应显示为在途。
+   // Only urgent receipts whose id is known and that really settle their task are removed from `remaining` (e.g. the automatic failure settlement of a dead task);
+   // anything else (e.g. a still-active blocker report) stays in `remaining` and must still show as in flight in the summary header.
 			if (inBatch && settles) entry.remaining.delete(taskId!);
 			entry.collected.push({
 				taskId,
@@ -167,10 +167,10 @@ export class WaitBarrierManager {
 			return { action: "flush", text, urgent: true, collected: entry.collected };
 		}
 
-		// 普通回执必须同时满足「仍在收口清单里」和「确属该工单的结单回执」才进缓冲：
-		// `targets` 是登记时的快照，工单早前已收口时 `includes` 仍为真，不能当本批判据；
-		// 归属由调用方（`taskMatchesSender` / `routeTarget`）核过后以 `settlesTask` 表达。
-		// 不属于本屏障 → `pass`：调用方按原 route/紧急度直投，屏障原样保留。
+  // A routine receipt is buffered only if it is both still in the unsettled list and really settles that task:
+  // `targets` is a snapshot taken at registration time, so `includes` stays true after the task settled earlier and cannot decide this batch;
+  // attribution is verified by the caller (`taskMatchesSender` / `routeTarget`) and expressed as `settlesTask`.
+  // Not part of this barrier -> `pass`: the caller delivers by the original route/urgency and the barrier stays as it was.
 		if (!inBatch || !settles) return { action: "pass" };
 
 		entry.remaining.delete(taskId!);
@@ -191,18 +191,18 @@ export class WaitBarrierManager {
 	}
 
 	/**
-	 * 任务被取消或停活时通知所有关注它的屏障（与显式 `cancelled` 结单同一实现）。
-	 * 若某屏障因此再无在途目标，立即释放并返回待投递内容。
+  * Notifies every barrier that watches a task when it is cancelled or stopped (same implementation as an explicit `cancelled` closeout).
+  * If a barrier thereby loses its last in-flight target, it is released immediately and its pending delivery is returned.
 	 */
 	notifyCancelled(taskIds: ReadonlySet<string>): Array<{ owner: string; text: string; collected: BufferedReceipt[] }> {
 		return this.settle(taskIds, "cancelled");
 	}
 
 	/**
-	 * 显式结单（`finish_task` 验收 done / 取消 cancelled）时结算所有关注该工单的屏障。
-	 * 与 `notifyCancelled` 同构，只是按 `kind` 区分回执文案：
-	 * 验收结单记「已验收结单」（reason `completed`），停止/取消记「已停止/取消」（reason `interrupted`）。
-	 * 只对仍在 `entry.remaining` 里的工单号生效；未收齐时留在缓冲，`remaining` 归零才释放。
+  * Settles every barrier watching the task on an explicit closeout (`finish_task` accepted done / cancelled).
+  * Mirrors `notifyCancelled`, only distinguishing the receipt text by `kind`:
+  * acceptance closeout records "accepted" (reason `completed`), stop/cancel records "stopped/cancelled" (reason `interrupted`).
+  * Only task ids still in `entry.remaining` count; while anything is unsettled the receipts stay buffered and the barrier is released only when `remaining` hits zero.
 	 */
 	settle(
 		taskIds: ReadonlySet<string>,
@@ -212,8 +212,8 @@ export class WaitBarrierManager {
 		for (const [owner, entry] of this.barriers) {
 			let touched = false;
 			for (const id of taskIds) {
-				// 以 `remaining` 为准（`targets` 只是登记快照，工单早前收口后仍在快照里）；
-				// 同一 id 重复 settle 只记一条缓冲，collected 长度不会溢出 targets 长度。
+    // `remaining` is authoritative (`targets` is only the registration snapshot, still containing tasks that settled earlier);
+    // settling the same id twice records one buffered receipt only, so `collected` never exceeds `targets`.
 				if (!entry.remaining.has(id)) continue;
 				entry.remaining.delete(id);
 				touched = true;
@@ -239,7 +239,7 @@ export class WaitBarrierManager {
 		return released;
 	}
 
-	/** 主动释放并取出已缓冲的回执（超时、用户介入、成员被解雇交接时用）。 */
+ /* Releases the barrier voluntarily and takes its buffered receipts (used for timeouts, user intervention and handover when a member is fired). */
 	release(
 		owner: string,
 		reason: "timeout" | "interrupted" = "interrupted",
@@ -254,24 +254,24 @@ export class WaitBarrierManager {
 		return { text, collected: entry.collected, remaining, total: entry.targets.length };
 	}
 
-	/** 停机清空全部屏障，不投递。 */
+ /* Clears every barrier on shutdown without delivering. */
 	clear(): void {
 		this.barriers.clear();
 	}
 }
 
 export interface WaitGraphSnapshot {
-	/** 当前处于 waiting 状态的全部节点（`"boss"` 或成员名）。 */
+ /* Every node currently in the waiting state (`"boss"` or a member name). */
 	waiters: ReadonlySet<string>;
-	/** 当前处于活跃运行态（running、存在 pending 任务或正在投递 talk）的节点。 */
+ /* Every node currently active (running, holding pending tasks, or delivering a talk). */
 	activeNodes: ReadonlySet<string>;
-	/** 每个 waiting 节点所等待的目标节点列表。 */
+ /* The target nodes each waiting node waits for. */
 	edges: ReadonlyMap<string, ReadonlyArray<string>>;
-	/** 节点优先级（死锁环中选出优先唤醒者：数字越大越优先，如 boss=3, manager=2, 其他=1）。 */
+ /* Node priority (used to pick the preferred breaker in a deadlock cycle: higher wins, e.g. boss=3, manager=2, others=1). */
 	priority?: ReadonlyMap<string, number>;
 	/**
-	 * 每个 waiting 节点的等待语义：`"any"`（默认 wait，任一目标回执即可唤醒）或 `"all"`（屏障，
-	 * 必须等齐全部目标）。缺省按 `"all"` 保守处理（宁可唤醒也不漏掉真死锁）。
+  * Wait semantics of each waiting node: `"any"` (default wait, any target receipt wakes it) or `"all"` (barrier,
+  * must collect every target). Missing entries fall back to `"all"` conservatively (better a spurious wake than a missed real deadlock).
 	 */
 	modes?: ReadonlyMap<string, WaitMode>;
 }
@@ -281,21 +281,21 @@ export type WaitStall =
 	| { kind: "orphan"; waiter: string };
 
 /**
- * 纯函数检查当前等待有向图中的两类停滞：
- * 1. `deadlock`：全部节点处于 `waiting` 的循环依赖环（如 `A -> B -> A`），挑选优先级最高者作为 `breaker` 唤醒；
- *    但若环上某个节点仍有可推进的唤醒路径（`any` 语义下任一目标可达活跃节点，`all` 语义下全部目标可达），
- *    它并不真的被卡住，该环不算死锁。
- * 2. `orphan`：某个 `waiting` 节点既无活跃目标（`activeNodes`），也没有指向其它仍有望推进的 `waiting` 节点
- *    （即其依赖目标均已回 `idle`/离职，且不属于已被死锁检测覆盖的环）。
+ * Pure function checking the current wait graph for the two kinds of stall:
+ * 1. `deadlock`: a cyclic dependency in which every node is `waiting` (e.g. `A -> B -> A`); the highest-priority member is picked as the `breaker` to wake;
+ * but if some node on the cycle still has a wakeable path to progress (any reachable-active target under `any` semantics, all targets under `all`),
+ * it is not really stuck and the cycle is not a deadlock.
+ * 2. `orphan`: a `waiting` node with neither an active target (`activeNodes`) nor a path to another `waiting` node that could still progress
+ * (that is, its dependencies all returned to `idle`/left, and it is not part of a cycle already covered by deadlock detection).
  *
- * 链式等待（如 `boss(waiting) -> m1(waiting) -> w1(idle)`）只唤醒末端的 `m1`，避免无谓同时唤醒整条链。
+ * Chained waits (e.g. `boss(waiting) -> m1(waiting) -> w1(idle)`) wake only the tail `m1`, avoiding a pointless wake-up of the whole chain.
  */
 export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
 	const { waiters, activeNodes, edges, priority, modes } = snapshot;
 	if (waiters.size === 0) return [];
 
-	// 先求「可推进」不动点：只有真正在跑（未被 waiting 卡住）的节点才可作为推进起点，
-	// 仅因挂着 pending 工单而被计入 activeNodes 的 waiting 节点不能自我“救活”死锁环。
+ // First compute the "can progress" fixed point: only nodes that are really running (not blocked waiting) can seed progress,
+ // and a waiting node counted in activeNodes merely because it holds pending tasks cannot revive a deadlock cycle on its own.
 	const progressable = new Set<string>();
 	for (const node of activeNodes) {
 		if (!waiters.has(node)) progressable.add(node);
@@ -318,8 +318,8 @@ export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
 		}
 	}
 
-	// 只在「不可推进」节点诱导出的子图上找环：可推进节点即使与环共享也不能参与 DFS，
-	// 否则它会把路径上的环成员先标记为已完成，导致共享该节点的真死锁被漏报。
+ // Search for cycles only in the subgraph induced by non-progressing nodes: a progressing node must not take part in the DFS even if it shares a member with the cycle,
+ // otherwise it would mark cycle members on its path as finished and a real deadlock sharing that node would be missed.
 	const stuckWaiters = new Set<string>();
 	for (const waiter of waiters) {
 		if (!progressable.has(waiter)) stuckWaiters.add(waiter);
@@ -327,7 +327,7 @@ export function detectWaitStalls(snapshot: WaitGraphSnapshot): WaitStall[] {
 
 	const stalls: WaitStall[] = [];
 	const inDeadlock = new Set<string>();
-	const color = new Map<string, 0 | 1 | 2>(); // 0=未访问, 1=在栈中, 2=已完成
+	const color = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=on stack, 2=done
 	const stack: string[] = [];
 	const seenCycleKeys = new Set<string>();
 
