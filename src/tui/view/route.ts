@@ -16,11 +16,11 @@ export interface OffscreenEdge {
 }
 
 export interface RouteResult {
-	/** 从起点到终点的连续正交格点（含首尾）。 */
+	/** Contiguous orthogonal grid points from start to end (endpoints included). */
 	points: GridPoint[];
-	/** 抵达目标入口处的箭头朝向。 */
+	/** Arrow head orientation at the target entry point. */
 	entryDir: ArrowDirection;
-	/** 当目标位于屏外时，在边缘显示的方向标。 */
+	/** Direction marker drawn at the edge when the target is off-screen. */
 	offscreenEdge?: OffscreenEdge;
 }
 
@@ -33,8 +33,8 @@ function centerY(rect: Rect): number {
 }
 
 /**
- * 成员卡片的连线端口列：取右侧（离右边框 3 格）而不是正中，
- * 这样竖线穿过部门标题行时落在 `┄┄┄` 填充上，不会盖住左侧的部门名与人数。
+ * Column of the member card's connection port: the right side (3 cells in from the right border) instead of the middle,
+ * so a vertical line crossing the department header row lands on the `┄┄┄` fill and does not cover the department name or headcount on the left.
  */
 export function portX(rect: Rect): number {
 	if (rect.w < 12) return centerX(rect);
@@ -53,7 +53,7 @@ function bottomBorderY(rect: Rect): number {
 	return rect.y + rect.h - 1;
 }
 
-/** 追加一段正交折线（自动去重连续同点）。 */
+/** Append one orthogonal polyline segment (consecutive duplicate points are de-duplicated). */
 function pushSegment(points: GridPoint[], toX: number, toY: number): void {
 	if (points.length === 0) {
 		points.push({ x: toX, y: toY });
@@ -73,8 +73,8 @@ function pushSegment(points: GridPoint[], toX: number, toY: number): void {
 }
 
 /**
- * 选一条离某列最近的垂直走廊 X（不会穿过卡片）。
- * 优先用栏间走廊而不是贴着外框的边缘走廊：首栏只能往右，其余栏走左侧。
+ * Pick the vertical corridor X closest to a column (it never crosses a card).
+ * Prefer corridors between columns over edge corridors hugging the outer frame: the first column can only go right, the others go left.
  */
 function nearestCorridorX(layout: ViewLayout, colIndex: number | undefined, _preferRight: boolean): number {
 	const gaps = layout.colGapXs;
@@ -88,7 +88,7 @@ function nearestCorridorX(layout: ViewLayout, colIndex: number | undefined, _pre
 	return gaps[leftIdx]!;
 }
 
-/** 选一条目标卡片上方最近的水平走廊 Y。 */
+/** Pick the horizontal corridor Y closest to the area above the target card. */
 function entryCorridorY(layout: ViewLayout, anchor: NodeAnchor): number {
 	const col = anchor.colIndex !== undefined ? layout.columns[anchor.colIndex] : undefined;
 	const above = anchor.rect.y - 1;
@@ -97,7 +97,7 @@ function entryCorridorY(layout: ViewLayout, anchor: NodeAnchor): number {
 	return Math.max(layout.busY ?? 0, above);
 }
 
-/** 选一条起点卡片离开后走的水平走廊 Y。 */
+/** Pick the horizontal corridor Y the start card takes after leaving. */
 function exitCorridorY(layout: ViewLayout, anchor: NodeAnchor): number {
 	const col = anchor.colIndex !== undefined ? layout.columns[anchor.colIndex] : undefined;
 	const above = anchor.rect.y - 1;
@@ -106,7 +106,7 @@ function exitCorridorY(layout: ViewLayout, anchor: NodeAnchor): number {
 	return Math.max(layout.busY ?? 0, above);
 }
 
-/** 拐角字符集：细线（默认）与粗线（飞行中的彗星尾迹）。 */
+/** Corner glyph sets: thin lines (default) and thick lines (the comet trail while flying). */
 export interface CornerSet {
 	tl: string;
 	tr: string;
@@ -118,7 +118,7 @@ export interface CornerSet {
 export const THIN_CORNERS: CornerSet = { tl: "┌", tr: "┐", bl: "└", br: "┘", cross: "┼" };
 export const HEAVY_CORNERS: CornerSet = { tl: "┏", tr: "┓", bl: "┗", br: "┛", cross: "╋" };
 
-/** 计算正交路径上某一点应该画的线段或拐角字符。 */
+/** Compute the segment or corner glyph that should be drawn at a given point on the orthogonal path. */
 export function pathSegmentChar(
 	prev: GridPoint | undefined,
 	curr: GridPoint,
@@ -158,7 +158,7 @@ export function pathSegmentChar(
 	return corners.cross;
 }
 
-/** 计算从 `fromId` 到 `toId` 的正交路由路径，尽量沿走廊走线，不穿卡片。 */
+/** Compute the orthogonal route from `fromId` to `toId`, hugging corridors where possible and never crossing a card. */
 export function routeMessage(
 	layout: ViewLayout,
 	fromId: string,
@@ -172,7 +172,7 @@ export function routeMessage(
 	const busY = layout.busY;
 	const points: GridPoint[] = [];
 
-	// 1. 顶层快捷通道：user <-> boss 或 system <-> boss
+	// 1. Top-level shortcut channel: user <-> boss or system <-> boss
 	if ((from.id === "user" && to.id === "boss") || (from.id === "boss" && to.id === "user")) {
 		const y = Math.min(layout.bossCard.y + Math.floor(layout.bossCard.h / 2), Math.max(layout.bossCard.y + 1, from.rect.y));
 		if (from.id === "user") {
@@ -217,7 +217,7 @@ export function routeMessage(
 		}
 	}
 
-	// 2. 同栏上下级直连（两个卡片都可见，且在同一部门栏内）：从源卡边框出发，走栏内空隙，落在目标卡边框上。
+	// 2. Direct links between ranks in the same column (both cards visible and inside one department column): leave the source card border, run through the gap in the column, land on the target card border.
 	if (
 		from.visible &&
 		to.visible &&
@@ -229,7 +229,7 @@ export function routeMessage(
 		const startX = portX(from.rect);
 		const endX = portX(to.rect);
 		if (to.rect.y === from.rect.y) {
-			// 同一行左右相邻（双列网格）：从上边框出、经上方空隙、再从上边框进；若该行顶部已滚出视口，则沿标题行/总线折返。
+			// Adjacent left/right on the same row (two-column grid): exit the top border, cross the gap above, enter through the top border; if that row has scrolled above the viewport, fold back along the header row / bus.
 			const portY = Math.max(layout.deptArea.y, topBorderY(from.rect));
 			const gapY = Math.max(busY, portY - 1);
 			pushSegment(points, startX, portY);
@@ -250,7 +250,7 @@ export function routeMessage(
 			pushSegment(points, endX, endY);
 			return { points, entryDir: goingDown ? "down" : "up" };
 		}
-		// 跨越多行时沿本栏侧边垂直走廊走，避免穿过中间卡片。
+		// Spanning several rows: run along this column's side vertical corridor to avoid crossing cards in between.
 		const sideX = nearestCorridorX(layout, from.colIndex, false);
 		pushSegment(points, startX, exitGap);
 		pushSegment(points, sideX, exitGap);
@@ -260,14 +260,14 @@ export function routeMessage(
 		return { points, entryDir: goingDown ? "down" : "up" };
 	}
 
-	// 3. 通用总线路由（经由 busY）
+	// 3. Generic bus routing (via busY)
 	const start = computeBusDeparture(layout, from, busY);
 	const offscreenEdge = to.offscreen ? computeOffscreenEdge(layout, to) : undefined;
 
 	for (const pt of start) pushSegment(points, pt.x, pt.y);
 
 	if (offscreenEdge) {
-		// 飞向屏外目标：沿总线走到边缘，再转到边缘方向标。
+		// Flying to an off-screen target: run along the bus to the edge, then turn to the edge direction marker.
 		pushSegment(points, offscreenEdge.x, busY);
 		pushSegment(points, offscreenEdge.x, offscreenEdge.y);
 		const dir: ArrowDirection =
@@ -292,7 +292,7 @@ function isTopZone(anchor: NodeAnchor): boolean {
 
 function computeBusDeparture(layout: ViewLayout, from: NodeAnchor, busY: number): GridPoint[] {
 	if (from.id === "boss") {
-		// boss 卡下边框正好压在总线上方：从下边框中点出发。
+		// The boss card's bottom border sits right above the bus: start from the middle of the bottom border.
 		const sx = centerX(from.rect);
 		return [
 			{ x: sx, y: Math.min(busY, bottomBorderY(from.rect)) },
@@ -317,7 +317,7 @@ function computeBusDeparture(layout: ViewLayout, from: NodeAnchor, busY: number)
 	const sx = anchorPortX(from);
 	const cardsTop = layout.deptArea.y + 1;
 	const rowY = exitCorridorY(layout, from);
-	// 首行（或已滚动到视口最顶部/顶部被裁剪的卡片）直接向上到总线，不横穿标题行也不借列间走廊。
+	// First row (or cards already scrolled to the very top of the viewport / clipped at the top): go straight up to the bus without crossing the header row or borrowing the inter-column corridor.
 	if ((from.rowIndex ?? 0) === 0 || from.rect.y <= cardsTop || rowY <= busY) {
 		return [
 			{ x: sx, y: Math.max(layout.deptArea.y, topBorderY(from.rect)) },
@@ -387,7 +387,7 @@ function computeBusArrival(
 function computeOffscreenEdge(layout: ViewLayout, anchor: NodeAnchor): OffscreenEdge {
 	const side = anchor.offscreen ?? "right";
 	if (side === "left") {
-		// 屏外（其他页）目标：箭头停在部门标题行的边缘走廊上，方向标写在标题行里，不压卡片标题。
+		// Off-screen (other page) targets: the arrow stops on the edge corridor of the department header row, the direction marker is written inside the header row, and no card title is covered.
 		return { side, x: Math.max(0, layout.deptArea.x - 1), y: layout.deptArea.y, label: anchor.label };
 	}
 	if (side === "right") {
@@ -404,7 +404,7 @@ function computeOffscreenEdge(layout: ViewLayout, anchor: NodeAnchor): Offscreen
 	};
 }
 
-/** 供 list 模式检测某坐标是否接近卡片中心。 */
+/** Used by list mode to detect whether a coordinate is near a card center. */
 export function anchorCenter(rect: Rect): GridPoint {
 	return { x: centerX(rect), y: centerY(rect) };
 }

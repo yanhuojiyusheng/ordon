@@ -20,10 +20,10 @@ import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRo
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
 import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
 
-const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
-const IDLE_THROTTLE_MS = 100; // ~10fps（静止时事件触发刷新上限）
-const ERROR_RETRY_INITIAL_MS = 500; // 读盘失败后的首次自动重试间隔
-const ERROR_RETRY_MAX_MS = 2000; // 持续故障时的重试间隔上限（限频，避免空转读盘）
+const ANIM_FRAME_MS = 50; // const ANIM_FRAME_MS = 50; // ~20fps (while animating or streaming)
+const IDLE_THROTTLE_MS = 100; // const IDLE_THROTTLE_MS = 100; // ~10fps (refresh cap for event-driven redraws while idle)
+const ERROR_RETRY_INITIAL_MS = 500; // const ERROR_RETRY_INITIAL_MS = 500; // first automatic retry interval after a failed disk read
+const ERROR_RETRY_MAX_MS = 2000; // const ERROR_RETRY_MAX_MS = 2000; // retry interval cap under persistent failure (rate limited to avoid spinning on disk reads)
 
 export interface ViewHostBridge {
 	getCtx(): ExtensionContext | undefined;
@@ -34,12 +34,12 @@ export interface ViewHostBridge {
 }
 
 /**
- * 全屏团队可视化控制器。
+ * Full-screen team visualization controller.
  *
- * 职责：
- * - 用 `ctx.ui.custom(..., { overlay: true, overlayOptions })` 挂载占满终端的只读全屏层；
- * - 管理弹窗期间的 `suspend()` / `resume()`（弹窗打开前自动收起，结束后恢复）；
- * - 在关闭/重载时干净停表，不留挂起定时器。
+ * Responsibilities:
+ * - mount a terminal-filling read-only full-screen layer with `ctx.ui.custom(..., { overlay: true, overlayOptions })`;
+ * - manage `suspend()` / `resume()` around dialogs (collapse before a dialog opens, restore after it closes);
+ * - stop cleanly on close/reload, leaving no pending timers.
  */
 export class StewardViewController {
 	private openPromise: Promise<void> | undefined;
@@ -59,16 +59,16 @@ export class StewardViewController {
 		this.bridge = bridge;
 	}
 
-	/** 视图是否处于打开（或因弹窗临时挂起）状态。 */
+	/** Whether the view is open (or temporarily suspended for a dialog). */
 	get isOpen(): boolean {
 		return this.active || this.reopenAfterSuspend;
 	}
 
-	/** 打开全屏视图（已打开时直接复用；可传 initialTab 直接打开任务窗口对应页签）。 */
+	/** Open the full-screen view (reused when already open; pass initialTab to open the page matching the task window). */
 	open(ctxOverride?: ExtensionContext, initialTab?: TasksTab): boolean {
 		const ctx = ctxOverride ?? this.bridge.getCtx();
 		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
-			// 只表达「没打开」；是否提示交给调用方（/steward view 用 notifyReport 保证 print 也有回执）。
+			// Only expresses "not open"; whether to notify is up to the caller (/steward view uses notifyReport so print gets a receipt too).
 			return false;
 		}
 		if (this.active) {
@@ -85,14 +85,14 @@ export class StewardViewController {
 		return true;
 	}
 
-	/** 立即关闭视图（并清除挂起恢复标记）。 */
+	/** Close the view immediately (and clear the suspend/restore marker). */
 	close(): void {
 		this.reopenAfterSuspend = false;
 		this.closeActive?.();
 	}
 
 	/**
-	 * 弹窗前自动收起视图：支持嵌套计数，最外层 `resume()` 时若原本开着则自动重开。
+	 * Collapse the view before a dialog: supports nesting counters; the outermost `resume()` reopens it if it was open to begin with.
 	 */
 	suspend(): void {
 		this.suspendDepth += 1;
@@ -169,7 +169,7 @@ export class StewardViewController {
 	}
 }
 
-/** 全屏可视化 TUI 组件（单 overlay，行数固定等于终端高度，防闪烁）。 */
+/** Full-screen visualization TUI component (single overlay, row count fixed to the terminal height to avoid flicker). */
 export class StewardViewComponent implements Component {
 	capturesViewportInput = true;
 	private readonly animator: MessageAnimator;
@@ -178,7 +178,7 @@ export class StewardViewComponent implements Component {
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private disposed = false;
 	private lastRenderAt = 0;
-	/** 错误画面自动重试的当前间隔：失败一次翻倍，成功渲染后复位。 */
+	/** Current interval of the error-screen automatic retry: doubles on each failure, reset after a successful render. */
 	private errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 
 	private detailId: string | undefined;
@@ -189,7 +189,7 @@ export class StewardViewComponent implements Component {
 	private tasksCursor = 0;
 	private tasksDetailOpen = false;
 	private tasksDetailScroll = 0;
-	/** 渲染期回写的滚动上限，按键处理后据它把详情滚动钳回区间。 */
+	/** Scroll bound written back during rendering; key handlers use it to clamp detail scrolling back into range. */
 	private readonly scrollLimits = { detail: 0, tasksDetail: 0 };
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
@@ -264,10 +264,10 @@ export class StewardViewComponent implements Component {
 	invalidate(): void {}
 
 	/**
-	 * 错误画面的限频自动重试：失败一次把间隔翻倍（上限 ERROR_RETRY_MAX_MS），成功渲染时复位。
+	 * Rate-limited automatic retry of the error screen: doubles the interval on each failure (capped at ERROR_RETRY_MAX_MS) and resets on a successful render.
 	 *
-	 * 已有定时器在场（动画循环等）时不重复挂：它接下来还会触发一次渲染，届时再评估。
-	 * 定时器与 `dispose()` 共用 `timer` 句柄，关闭视图即被清除。
+	 * When a timer is already present (animation loop etc.) it is not mounted again: it will fire one more render and re-evaluate then.
+	 * The timer and `dispose()` share the `timer` handle, so closing the view clears it.
 	 */
 	private scheduleErrorRetry(): void {
 		if (this.disposed || this.timer) return;
@@ -300,7 +300,7 @@ export class StewardViewComponent implements Component {
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);
 		const lang: StewardLanguage = cfg?.language ?? "en";
-		// 语言只活在本次渲染调用里，用实例方法注入 feed 的下游播报兜底，避免模块级可变量。
+		// Language lives only inside this render call; it is injected via an instance method into feed's downstream announcement fallback to avoid a module-level mutable.
 		this.feed.setLanguage(lang);
 		this.animator.setMotion(cfg?.motion === "off" ? "off" : "on");
 
@@ -309,8 +309,8 @@ export class StewardViewComponent implements Component {
 			return emptyScreen(width, height, pickLang(lang, TXT.screen.notReady));
 		}
 
-		// 团队/交接/用量数据读失败不能冒到 pi-tui 定时渲染（宿主 uncaughtException 会退出），
-		// 退化成一行可读错误；下次渲染（数据修好后）会重新读取并自动恢复正常画面。
+		// A failure reading team/handoff/usage data must not escape into pi-tui's timed render (the host's uncaughtException would exit),
+		// so it degrades into one readable error line; the next render (once data is fixed) re-reads and automatically restores the normal screen.
 		let snapshot: ViewSnapshot;
 		let layout: ViewLayout;
 		try {
@@ -332,7 +332,7 @@ export class StewardViewComponent implements Component {
 		} catch (error) {
 			this.lastLayout = undefined;
 			this.lastSnapshot = undefined;
-			// 失败后没有事件可等：挂一个限频重试，数据修好后无需按键即自动恢复正常画面。
+			// After a failure there is no event to wait for: mount a rate-limited retry so the normal screen returns once data is fixed, without a key press.
 			this.scheduleErrorRetry();
 			return errorScreenLines(
 				width,
@@ -341,15 +341,15 @@ export class StewardViewComponent implements Component {
 				fill(lang, TXT.screen.reason, { reason: summarizeTuiError(error, Math.max(20, width - 10), lang) }),
 			);
 		}
-		// 读盘已恢复：错误重试间隔复位，避免下次偶发失败直接跳到上限。
+		// Disk reads recovered: reset the error retry interval so the next occasional failure does not jump straight to the cap.
 		this.errorRetryDelay = ERROR_RETRY_INITIAL_MS;
-		// 回写被边界钳制过的页码与滚动位置。
+		// Write back the page index and scroll position clamped by the bounds.
 		this.feed.prefs.page = layout.page;
 		this.feed.prefs.scrollY = layout.scrollY;
 		this.lastLayout = layout;
 		this.lastSnapshot = snapshot;
-		// 帮助浮层在当前尺寸下画不出来（w < 28 或 h 太小）时直接收起状态：
-		// 否则「按 h 打开后把窗口缩窄」会留下一个看不见却吞下一次按键的浮层。
+		// When the help overlay cannot be drawn at the current size (w < 28 or too short h), collapse its state outright:
+		// otherwise "pressing h and then shrinking the window" would leave an invisible overlay that swallows the next key press.
 		const helpVisible = helpOverlayGeometry(layout, ascii, lang) !== undefined;
 		if (this.showHelp && !helpVisible) this.showHelp = false;
 
@@ -374,11 +374,11 @@ export class StewardViewComponent implements Component {
 			scrollLimits: this.scrollLimits,
 		});
 
-		// 详情页滚过头后把状态钳回上限，否则要连按十几次才能看到内容回落。
+		// Clamp detail scroll state back to the bound after overscrolling, otherwise it takes a dozen key presses to see the content move back.
 		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 
-		// 有活跃动画、运行中成员或闪烁告警时维持 20fps 驱动；静止时不挂定时器。
+		// Keep a 20fps driver while there are active animations, running members or blinking alerts; mount no timer when idle.
 		const hasRunningMember = snapshot.departments.some((d) => d.runningCount > 0 || d.alertCount > 0);
 		const needsLoop =
 			this.animator.hasActive ||
@@ -403,7 +403,7 @@ export class StewardViewComponent implements Component {
 	handleInput(data: string): void {
 		if (this.disposed) return;
 
-		// 浮层只在真能画出来时才存在：画不出来时既不吞键，也不响应 `h`。
+		// The overlay exists only when it truly can be drawn: when it cannot, it neither swallows keys nor responds to `h`.
 		if (this.showHelp) {
 			const visible = this.helpOverlayVisible();
 			this.showHelp = false;
@@ -502,7 +502,7 @@ export class StewardViewComponent implements Component {
 
 		if (matchesKey(data, "up")) {
 			if (prefs.timelineMode === "expanded") {
-				// 消息列表实时缩短后游标可能越界：先收进边界再自减，首按 ↑ 就要真正上移。
+				// The cursor may be out of range after the message list shrinks live: bring it into range first, then position it, so the first ↑ really moves up.
 				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
 				const cur = Math.min(maxIdx, prefs.timelineCursor);
 				prefs.timelineCursor = Math.max(0, cur - 1);
@@ -524,10 +524,10 @@ export class StewardViewComponent implements Component {
 		}
 		if (matchesKey(data, "pageUp")) {
 			if (prefs.timelineMode === "expanded") {
-				// 展开态时间线由 `timelineCursor` 定位（滚动偏移在展开态被 layout 钳成 0），翻页必须移动游标。
+				// In the expanded timeline the position is located by `timelineCursor` (layout clamps the scroll offset to 0 when expanded), so paging must move the cursor.
 				const maxIdx = Math.max(0, this.filteredMessages().length - 1);
 				const step = Math.max(3, Math.floor(((this.lastLayout?.timelineRect?.h ?? 10) - 1) / 2));
-				// 先收进边界再减步长：列表缩短导致游标越界时，首按 PgUp 必须真正上翻而不是停在末条。
+				// Bring into range before subtracting the step: when the list shortening pushes the cursor out of range, the first PgUp must really go up rather than stay on the last entry.
 				const cur = Math.min(maxIdx, prefs.timelineCursor);
 				prefs.timelineCursor = Math.max(0, cur - step);
 			} else {
@@ -559,7 +559,7 @@ export class StewardViewComponent implements Component {
 					prefs.selectedId = reverse ? order[order.length - 1] : order[0];
 				} else {
 					const nextIdx = reverse ? idx - 1 : idx + 1;
-					// 转完一整圈回到「无选中」，方便解除高亮。
+					// A full cycle returns to "no selection" so the highlight can be cleared.
 					prefs.selectedId = nextIdx < 0 || nextIdx >= order.length ? undefined : order[nextIdx];
 				}
 				this.tui.requestRender();
@@ -591,7 +591,7 @@ export class StewardViewComponent implements Component {
 		if (data === "r" || data === "R") {
 			const list = this.filteredMessages().slice().reverse();
 			if (prefs.timelineMode === "expanded") {
-				// 与渲染高亮一致地把越界游标收进边界，否则 `list[cursor]` 为 undefined，重放静默失效。
+				// Bring the out-of-range cursor into range exactly as the render highlight does, otherwise `list[cursor]` is undefined and replay silently fails.
 				prefs.timelineCursor = Math.max(0, Math.min(prefs.timelineCursor, Math.max(0, list.length - 1)));
 			}
 			const target = prefs.timelineMode === "expanded" ? list[prefs.timelineCursor] : list[0];
@@ -634,8 +634,8 @@ export class StewardViewComponent implements Component {
 				return { handled: true };
 			}
 			if (this.tasksOpen) {
-				// 任务弹窗独占 `deptArea`：弹窗内点击一律吞掉不穿透到底层卡片，避免暗写 `detailId`；
-				// 弹窗外（顶/底栏）点击等价于关弹窗，同样不穿透。
+				// The task dialog owns `deptArea`: clicks inside the dialog are always swallowed and never reach the cards below, avoiding accidental `detailId` writes;
+				// clicks outside it (top/bottom bar) count as closing the dialog and likewise do not pass through.
 				const area = this.lastLayout.deptArea;
 				const inPane = event.x >= area.x && event.x < area.x + area.w && event.y >= area.y && event.y < area.y + area.h;
 				if (!inPane) {
@@ -676,7 +676,7 @@ export class StewardViewComponent implements Component {
 		}
 	}
 
-	/** 帮助浮层在当前布局下是否真能画出（与渲染侧同一判定）。 */
+	/** Whether the help overlay can really be drawn under the current layout (same check as the render side). */
 	private helpOverlayVisible(): boolean {
 		if (!this.lastLayout) return false;
 		return (
@@ -699,8 +699,8 @@ export class StewardViewComponent implements Component {
 	}
 
 	private handleTasksInput(data: string): void {
-		// 列表被实时清空后 render 已不再绘制详情（仅 listLen>0 才画）：先清掉失效详情态，
-		// 让本次按键继续走列表/页签路径，而不是被不可见的详情弹窗截获。
+		// After the list is cleared live, render no longer draws the detail view (it only draws when listLen>0): clear the stale detail state first,
+		// so this key press keeps going down the list/tab path instead of being intercepted by an invisible detail dialog.
 		if (this.tasksDetailOpen && this.currentTasksCount() === 0) {
 			this.tasksDetailOpen = false;
 			this.tasksDetailScroll = 0;
@@ -768,7 +768,7 @@ export class StewardViewComponent implements Component {
 		}
 		const count = this.currentTasksCount();
 		const maxIdx = Math.max(0, count - 1);
-		// 列表实时缩短后光标可能越界：先收敛到可见末行，↑/PageUp 才能从当前高亮行出发而不多耗一次按键。
+		// The cursor may go out of range after the list shrinks live: converge to the last visible row first so ↑/PageUp start from the current highlight without an extra key press.
 		this.tasksCursor = Math.min(this.tasksCursor, maxIdx);
 		if (matchesKey(data, "up")) {
 			this.tasksCursor = Math.max(0, this.tasksCursor - 1);

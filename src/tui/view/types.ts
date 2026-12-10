@@ -3,13 +3,13 @@ import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-
 import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { StewardLanguage } from "./text.js";
 
-/** 可视化视图配置（位于 config.json 的 `view` 字段）。 */
+/** Visualization view config (the `view` field of config.json). */
 export interface ViewConfig {
-	/** 动效开关：off 时箭头不飞行，直接整条出现 1 秒后消失。 */
+	/** Motion switch: with off the arrows do not fly; the whole message appears for 1s and then vanishes. */
 	motion?: "on" | "off";
-	/** 强制使用纯 ASCII 符号，兼容字体不全的终端。 */
+	/** Force pure ASCII glyphs for terminals with incomplete fonts. */
 	ascii?: boolean;
-	/** 界面语言（来自 `config.json` 的 `language`）；缺省 en。 */
+	/** UI language (from `config.json`'s `language`); defaults to en. */
 	language?: StewardLanguage;
 }
 
@@ -29,24 +29,24 @@ export type ViewMessageKind =
 export interface ViewMessage {
 	id: string;
 	ts: number;
-	/** 发送方标识：`"user" | "boss" | "system" | member.name | "dept:<name>"`。 */
+	/** Sender id: `"user" | "boss" | "system" | member.name | "dept:<name>"`. */
 	from: string;
 	fromLabel: string;
-	/** 接收方标识：`"boss" | "system" | member.name`。 */
+	/** Receiver id: `"boss" | "system" | member.name`. */
 	to: string;
 	toLabel: string;
 	kind: ViewMessageKind;
-	/** 回执成败标记；非回执省略。 */
+	/** Receipt success flag; omitted for non-receipts. */
 	ok?: boolean;
 	taskId?: string;
-	/** 已脱敏与裁切的单行摘要。 */
+	/** Redacted and clipped single-line summary. */
 	summary: string;
-	/** 卡片覆盖气泡与 `r` 键重放保留的扩展单行摘要（仅长于 `summary` 时写入）。 */
+	/** Extended single-line summary kept for the card overlay bubble and for `r` replay (written only when longer than `summary`). */
 	detail?: string;
 	department?: string;
 }
 
-/** 运行时向可视化层发出的事件（runtime 不依赖 UI，仅通过可选回调推送）。 */
+/** Events the runtime pushes to the view layer (the runtime does not depend on the UI; it only fires optional callbacks). */
 export type VizEvent =
 	| {
 			kind: "message";
@@ -70,12 +70,12 @@ export type VizEvent =
 			kind: "roster_event";
 			action: "hired" | "fired" | "recalled";
 			names: string[];
-			/** 发起者（默认 `"boss"`，主管代招/代裁时为该主管 name）。 */
+			/** Initiator (defaults to `"boss"`; a manager name when the manager hired/fired on someone's behalf). */
 			actor?: string;
 			actorLabel?: string;
-			/** 成员展示摘要，便于解雇后仍能在时间线显示代号与角色。 */
+			/** Member display summary so codename and role still show on the timeline after firing. */
 			details?: Array<{ name: string; codename: string; role?: Role; department?: string }>;
-			/** 补充说明（如部门解散）。 */
+			/** Extra note (e.g. department dissolved). */
 			note?: string;
 			ts?: number;
 	  };
@@ -100,23 +100,23 @@ export interface BossView {
 	model?: string;
 	thinkingLevel?: string;
 	runStartedAt?: number;
-	/** 当前未结束回合在 reload/暂停前已累计的活跃时长（毫秒）。 */
+	/** Active time already accumulated by the current unfinished turn before reload/pause (ms). */
 	priorRunMs?: number;
-	/** 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持久化）。 */
+	/** Historical accumulated active runtime (ms, persisted across restart/reload/pause). */
 	totalActiveMs?: number;
 	lastEventAt: number;
 	currentTool?: string;
-	/** 已完成的近期输出行。 */
+	/** Recent completed output lines. */
 	recent: string[];
-	/** 尚未换行的流式尾部文本。 */
+	/** Streaming tail text that has not reached a newline yet. */
 	liveTail?: string;
-	/** 待批提示（计划确认 / 雇佣审批）。 */
+	/** Pending-approval hint (plan confirmation / hiring approval). */
 	pendingHint?: string;
-	/** boss wait 到期时间（epoch ms）。 */
+	/** boss wait deadline (epoch ms). */
 	waitUntil?: number;
-	/** 等待状态时正在等待的目标成员代号列表。 */
+	/** Codename list of the target members being waited on while in the waiting state. */
 	waitingOn?: string[];
-	/** Boss 当前激活根任务的个人执行计划快照。 */
+	/** Personal plan snapshot of the boss's currently active root task. */
 	plan?: TaskPlanSnapshot;
 	usage?: MemberUsage;
 	cost: number;
@@ -137,13 +137,13 @@ export interface MemberView {
 	taskText?: string;
 	assigner?: string;
 	pendingReplies?: string[];
-	/** 等待状态时正在等待的目标成员代号列表。 */
+	/** Codename list of the target members being waited on while in the waiting state. */
 	waitingOn?: string[];
 	note?: string;
 	runStartedAt?: number;
-	/** 当前未结束回合在 reload/暂停前已累计的活跃时长（毫秒）。 */
+	/** Active time already accumulated by the current unfinished turn before reload/pause (ms). */
 	priorRunMs?: number;
-	/** 历史累计活跃运行时长（毫秒，跨重启/reload/pause 持久化）。 */
+	/** Historical accumulated active runtime (ms, persisted across restart/reload/pause). */
 	totalActiveMs?: number;
 	lastEventAt: number;
 	model?: string;
@@ -151,23 +151,23 @@ export interface MemberView {
 	usage?: MemberUsage;
 	cost: number;
 	worktreeBranch?: string;
-	/** 成员当前激活任务的个人执行计划快照。 */
+	/** Personal plan snapshot of the member's currently active task. */
 	plan?: TaskPlanSnapshot;
 	planDone?: number;
 	planTotal?: number;
-	/** 最近 60 秒按 5 秒分桶的活动计数（固定 12 格）。 */
+	/** Activity counts over the last 60s in 5s buckets (always 12 slots). */
 	activity: number[];
 }
 
 export interface DepartmentView {
-	/** 空字符串表示直属 boss。 */
+	/** An empty string means direct to boss. */
 	name: string;
 	label: string;
-	/** 父部门名（一级部门与直属为空）。 */
+	/** Parent department name (empty for top-level departments and direct members). */
 	parent?: string;
-	/** 部门层级深度（0 = 直属，1 = 一级部门，2 = 二级子部门…）。 */
+	/** Department depth (0 = direct, 1 = top-level department, 2 = sub-department…). */
 	depth?: number;
-	/** 完整层级路径标签（如 `eng/cache`，用于列表与详情视图）。 */
+	/** Full hierarchy path label (e.g. `eng/cache`, used by list and detail views). */
 	pathLabel?: string;
 	manager?: string;
 	vacancy: boolean;
@@ -187,7 +187,7 @@ export interface RecallView {
 
 export interface CardBubble {
 	msg: ViewMessage;
-	/** 整卡消息展示用的扩展摘要（缺省回退 msg.summary）。 */
+	/** Extended summary used by whole-card message display (falls back to msg.summary). */
 	text?: string;
 	expiresAt: number;
 }
@@ -210,13 +210,13 @@ export interface ViewSnapshot {
 	messages: ViewMessage[];
 	bubbles: Record<string, CardBubble>;
 	transitions: Record<string, CardTransition>;
-	/** 当前处于等待态的节点到被等待目标的依赖连线。 */
+	/** Dependency edges from nodes in the waiting state to their waited-on targets. */
 	waitingLinks: ViewLink[];
-	/** 当前未结单任务的派发关系数据（派活人 → 执行人；主视图当前不叠加绘制）。 */
+	/** Dispatch relations of open tasks (assigner → assignee; the main view does not draw them yet). */
 	assignLinks: ViewLink[];
-	/** 当前在途与待验收任务明细（按优先级与时间排序）。 */
+	/** In-flight and awaiting-acceptance task details (ordered by priority and time). */
 	tasks: ViewTaskItem[];
-	/** 已结单或停止的历史任务记录（最新在前，持久化于本地）。 */
+	/** Historical closed or stopped task records (newest first, persisted locally). */
 	taskHistory: ViewTaskHistoryItem[];
 	unreadWhileClosed: number;
 }

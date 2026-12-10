@@ -55,16 +55,16 @@ export interface RenderState {
 	timelineMode: TimelineMode;
 	timelineCursor: number;
 	arrows: readonly ActiveArrowState[];
-	/** 界面语言：由 `ViewConfig.language` 透传（默认 en，zh 逐字沿用旧中文）。 */
+	/** UI language: passed through from `ViewConfig.language` (defaults to en; zh keeps the legacy Chinese wording verbatim). */
 	lang?: StewardLanguage;
 	/**
-	 * 渲染期回写的「还能滚多远」上限：详情页画完就写入，调用方据此把
-	 * detailScroll / tasksDetailScroll 钳回区间，避免滚过头之后要连按十几次才回来。
+	 * Upper bound of "how much further can still be scrolled" written back during rendering: the detail view sets it when done drawing and
+	 * callers clamp detailScroll / tasksDetailScroll back into range so that overscrolling does not take a dozen key presses to recover.
 	 */
 	scrollLimits?: { detail: number; tasksDetail: number };
 }
 
-/** 把视图快照、布局与活跃箭头渲染到二维字符画布，返回固定行数 ANSI 文本。 */
+/** Render the view snapshot, layout and active arrows onto a 2D character canvas and return fixed-row ANSI text. */
 export function renderViewToCanvas(
 	inputSnapshot: ViewSnapshot,
 	layout: ViewLayout,
@@ -73,14 +73,14 @@ export function renderViewToCanvas(
 ): Canvas {
 	let snapshot = inputSnapshot;
 	const canvas = new Canvas(layout.width, layout.height);
-	// 每帧重算滚动上限：本帧没画到的详情页对应上限为 0（等于回到顶部）。
+	// Recompute the scroll bounds every frame: a detail view not drawn this frame gets a bound of 0 (i.e. back to the top).
 	if (state.scrollLimits) {
 		state.scrollLimits.detail = 0;
 		state.scrollLimits.tasksDetail = 0;
 	}
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
 
-	// 收集起飞高亮与抵达闪烁的目标集合；通过过滤的箭头目标处于起飞/飞行阶段时先不画气泡（实时与 `r` 重放同一条动画路径），抵达后再画。
+	// Collect the targets that should light up on takeoff and flash on arrival; any arrow target passing the filter does not draw its bubble during takeoff/flight (live view and `r` replay share one animation path) but does after arrival.
 	const glowingIds = new Set<string>();
 	const flashingIds = new Set<string>();
 	const inFlightTargets = new Set<string>();
@@ -151,15 +151,15 @@ function passesFilter(msg: ViewMessage, filter: ViewFilter, selectedId: string |
 }
 
 /**
- * 结构化标签行：正文与「标签」同源于双语字面，着色按 `labelKey` 判定，
- * 不再对行首文案做 `startsWith("任务内容：")` 之类的前缀匹配（en/zh 共用同一判定 token）。
+ * Structured label line: body and "label" both come from the bilingual literals, and coloring is decided by `labelKey`,
+ * with no more prefix matching such as `startsWith("task brief:")` on the line start (en and zh share the same decision token).
  */
 interface LabeledLine {
 	labelKey?: ViewLabelKey;
 	text: string;
 }
 
-/** 标签行的着色：accent 系为小节标题，`flow` 加粗正文，其余按 `fallback` 基调。 */
+/** Coloring of label lines: accent family means section heading, `flow` bolds the body, everything else uses the `fallback` base. */
 function labelLineStyle(palette: ViewPalette, labelKey: ViewLabelKey | undefined, fallback: "text" | "muted"): CellStyle {
 	switch (labelKey) {
 		case "chain":
@@ -178,7 +178,7 @@ function labelLineStyle(palette: ViewPalette, labelKey: ViewLabelKey | undefined
 	}
 }
 
-/** 把「标签 + 正文」整段折行，只有首行带 labelKey（窄窗截断后的前缀残片仍是同一行，着色不掉）。 */
+/** Wrap a whole "label + body" block, carrying labelKey on the first line only (a prefix fragment left by a narrow-window truncation still belongs to that line, so its coloring is kept). */
 function wrapLabeledLines(
 	labelKey: ViewLabelKey | undefined,
 	text: string,
@@ -271,14 +271,14 @@ function drawTopNodes(
 	const { userNode, bossCard, systemNode, mode } = layout;
 	const lang = state.lang ?? "en";
 
-	// 左上「(你)」节点。
+	// Top-left "(you)" node.
 	if (mode !== "list" && userNode.w >= 4) {
 		const userGlow = glowingIds.has("user");
 		const style = userGlow ? palette.style("text", { bold: true, inverse: true }) : palette.style("text", { bold: true });
 		canvas.drawText(userNode.x, userNode.y, fill(lang, TXT.node.youParen, {}), style, userNode.w, false, palette.ascii);
 	}
 
-	// 右上「⚙ steward」系统节点（专用系统配色）。
+	// Top-right "⚙ steward" system node (dedicated system color).
 	if (mode !== "list" && systemNode.w >= 4) {
 		const sysActive = glowingIds.has("system") || flashingIds.has("system");
 		const style = palette.systemStyle({ bold: true, inverse: sysActive });
@@ -286,7 +286,7 @@ function drawTopNodes(
 		canvas.drawText(systemNode.x, systemNode.y, label, style, systemNode.w, true, palette.ascii);
 	}
 
-	// 居中 BOSS 卡。
+	// Centered BOSS card.
 	const boss = snapshot.boss;
 	const selected = state.selectedId === "boss";
 	const glow = glowingIds.has("boss");
@@ -355,7 +355,7 @@ function drawTopNodes(
 		return;
 	}
 
-	// 当有 pendingHint 占了右上角时把状态放进第一行；若 boss 处于 waiting，弱弱地提示正在等谁。
+	// When a pendingHint takes the top-right corner, fold the state into the first row; if boss is waiting, faintly hint whom it waits for.
 	let rowOffset = 0;
 	if (boss.pendingHint && bodyRows >= 2) {
 		canvas.drawText(
@@ -375,7 +375,7 @@ function drawTopNodes(
 		rowOffset = 1;
 	}
 
-	// boss 有执行计划且卡片够高时，首行给一条计划进度：`计划 1/3 · ● 当前步骤`（完整步骤树按 p 查看）。
+	// When the boss has an execution plan and the card is tall enough, give the first row a plan progress line: `plan 1/3 · ● current step` (the full step tree is under p).
 	if (boss.plan?.steps.length && bossPlanCounts && bodyRows - rowOffset >= 3) {
 		const current =
 			boss.plan.steps.find((step) => step.status === "in_progress") ?? boss.plan.steps.find((step) => step.status === "pending");
@@ -446,7 +446,7 @@ function wrapDisplayLines(text: string, width: number, maxRows: number, ascii: b
 	return out;
 }
 
-/** 在气泡有效期内暂时借用目标卡片内部区域展示消息来源、类型与折行正文；正文超出卡片内宽或可用行数就截断。 */
+/** Borrow the target card's inner area for the bubble's lifetime to show message source, type and wrapped body; truncate once the body exceeds the card's inner width or available rows. */
 function drawCardMessageOverlay(
 	canvas: Canvas,
 	x: number,
@@ -461,7 +461,7 @@ function drawCardMessageOverlay(
 	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
 	const bodyText = bubble.text ?? bubble.msg.detail ?? bubble.msg.summary;
 	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok, lang);
-	// 系统消息的来源标签本身带 `⚙`，与类型图标重复时去掉一个（`⚙ 来自 steward`，而不是 `⚙ 来自 ⚙ steward`）。
+	// The system message source label already carries `⚙`; drop one when it duplicates the type icon (`⚙ from steward` rather than `⚙ from ⚙ steward`).
 	const fromLabel = bubble.msg.fromLabel.startsWith(`${msgVis.headChar} `)
 		? bubble.msg.fromLabel.slice(msgVis.headChar.length + 1)
 		: bubble.msg.fromLabel;
@@ -481,7 +481,7 @@ function drawCardMessageOverlay(
 	}
 }
 
-/** 外框左右两条竖线（顶栏、时间线标题、底栏各自画自己的角）。 */
+/** The two vertical lines of the outer frame (top bar, timeline header and bottom bar each draw their own corners). */
 function drawFrame(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): void {
 	const style = palette.style("borderMuted");
 	const v = palette.ascii ? "|" : "│";
@@ -496,15 +496,15 @@ function drawBusLine(canvas: Canvas, layout: ViewLayout, palette: ViewPalette): 
 	const busChar = palette.ascii ? "=" : "═";
 	const busStyle = palette.style("borderMuted");
 	canvas.drawHLine(1, y, Math.max(0, layout.width - 2), busChar, busStyle);
-	// 总线两端接到外框上。
+	// Both ends of the bus connect to the outer frame.
 	canvas.setCell(0, y, palette.ascii ? "+" : "╞", busStyle);
 	canvas.setCell(layout.width - 1, y, palette.ascii ? "+" : "╡", busStyle);
 }
 
 /**
- * 总线右端的标签位：
- * - 有消息在飞时显示最新一条的「发送方 → 接收方 · 类型」，颜色与箭头一致；
- * - 其余时候显示「消息总线」。
+ * Label slot at the right end of the bus:
+ * - while messages are in flight it shows the newest one as "sender → receiver · type", colored like the arrow;
+ * - otherwise it shows "message bus".
  */
 function drawBusLabel(
 	canvas: Canvas,
@@ -579,7 +579,7 @@ function drawDepartments(
 		canvas.drawText(col.x + 1, col.headerY, header, deptStyle, Math.max(1, col.w - 2), true, palette.ascii);
 	}
 
-	// 部门分页角标：画在总线左端（标题行右端留给屏外方向标）。
+	// Department page badge: drawn at the left end of the bus (the right end of the header row is kept for off-screen direction markers).
 	if (layout.totalPages > 1 && layout.busY !== undefined) {
 		const pageLabel = palette.ascii
 			? ` < ${layout.page + 1}/${layout.totalPages} > `
@@ -615,7 +615,7 @@ function drawDepartments(
 		},
 	);
 
-	// 纵向滚动提示画在卡片之后，避免被底部露头的局部卡片盖住。
+	// Draw the vertical scroll hint after the cards so partially visible cards peeking from the bottom do not cover it.
 	if (layout.maxScrollY > 0) {
 		const scrollTag = ` ${layout.scrollY > 0 ? "↑" : ""}${layout.scrollY < layout.maxScrollY ? "↓" : ""} `;
 		const sw = visibleWidth(scrollTag);
@@ -660,14 +660,14 @@ function drawMemberCard(
 	allDeptNames: readonly string[],
 	glowingIds: ReadonlySet<string>,
 	flashingIds: ReadonlySet<string>,
-	/** 无关键卡片调暗（主视图恒传 false，保留布局接口）。 */
+	/** Dim cards without a link (the main view always passes false, keeping the layout interface). */
 	dimmed = false,
 ): void {
 	const lang = state.lang ?? "en";
 	const tr = snapshot.transitions[member.name];
 	let { x, y, w, h } = card.rect;
 
-	// 失联抖动一次（左右偏移 1 列，前 240ms 内每 60ms 切一次）。
+	// Shake once when disconnected (shift 1 column left/right, switching every 60ms for the first 240ms).
 	if (tr?.kind === "dead") {
 		const elapsed = state.now - tr.startedAt;
 		if (elapsed < 240) {
@@ -676,7 +676,7 @@ function drawMemberCard(
 			x = Math.max(0, Math.min(layout.width - w, x + dx));
 		}
 	}
-	// 入职展开动画：前 240ms 逐行露出。
+	// Hire unfold animation: reveal row by row for the first 240ms.
 	if (tr?.kind === "enter") {
 		const progress = Math.min(1, (state.now - tr.startedAt) / 240);
 		h = Math.max(2, Math.ceil(h * progress));
@@ -691,7 +691,7 @@ function drawMemberCard(
 	const activeBubble = bubble && bubble.expiresAt > state.now ? bubble : undefined;
 	const bubbleVis = activeBubble ? palette.messageVisual(activeBubble.msg.kind, activeBubble.msg.ok) : undefined;
 
-	// 紧凑模式：2 行卡片。
+	// Compact mode: 2-row card.
 	if (layout.mode === "compact") {
 		const barStyle = bubbleVis
 			? { fg: bubbleVis.style.fg, bold: true }
@@ -731,7 +731,7 @@ function drawMemberCard(
 		return;
 	}
 
-	// 标准 / 宽屏模式：带边框卡片。
+	// Standard / wide mode: card with a border.
 	let borderStyle: CellStyle = deptBorder;
 	let borderKind: BorderStyle = "single";
 
@@ -787,7 +787,7 @@ function drawMemberCard(
 		return;
 	}
 
-	// 行 1：状态 + 时长（waiting 时在右侧弱提示正在等待谁；不再重复显示工具调用）。
+	// Row 1: state + duration (when waiting, faintly hint whom on the right; tool calls are no longer repeated here).
 	const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 	const durStr = memberDuration(member, state.now);
 	let statusLine = `${icon} ${stVis.label}`;
@@ -810,7 +810,7 @@ function drawMemberCard(
 
 	if (h < 4) return;
 
-	// 中间输出行（标准 1 行，宽屏 3 行）。
+	// Middle output rows (1 row in standard, 3 rows in wide).
 	const hasFooter = h >= 5;
 	const outputRows = Math.max(1, h - 2 - 1 - (hasFooter ? 1 : 0));
 	const outputLines = recentMemberLines(member, outputRows);
@@ -825,7 +825,7 @@ function drawMemberCard(
 		canvas.drawText(innerX, ry, line, lineStyle, innerW, true, palette.ascii);
 	}
 
-	// 底栏：worktree 标记 / 费用 / 火花线（宽屏）；任务编号统一留到详情页查看。
+	// Bottom bar: worktree marker / cost / sparkline (wide only); task ids are uniformly left to the detail view.
 	if (hasFooter) {
 		const footerY = y + h - 2;
 		const leftParts: string[] = [];
@@ -939,7 +939,7 @@ function drawTimeline(
 		return;
 	}
 
-	// 最新消息排在最前。
+	// Newest message first.
 	const reversed = filtered.slice().reverse();
 	const cursor = Math.max(0, Math.min(state.timelineCursor, reversed.length - 1));
 	const startIdx = state.timelineMode === "expanded" ? Math.max(0, cursor - Math.floor(rows / 2)) : 0;
@@ -1258,8 +1258,8 @@ export function planItemsOf(snapshot: ViewSnapshot, lang: StewardLanguage = "en"
 }
 
 /**
- * 在 `[x, maxX)` 内先为尾部元信息预留空间，把剩余列宽全部交给主文本；
- * 仅在整行真正放不下时截断主文本，并在主文本与元信息之间始终保留 1 格空白。
+ * Within `[x, maxX)` first reserve room for the trailing metadata, giving the remaining column width entirely to the main text;
+ * truncate the main text only when the whole row truly does not fit, always keeping 1 blank cell between the main text and the metadata.
  */
 function drawPrimaryWithMeta(
 	canvas: Canvas,
@@ -1345,7 +1345,7 @@ function drawTasksPane(
 	const arrow = palette.ascii ? "->" : "→";
 	const hLineChar = palette.ascii ? "-" : "─";
 
-	// 逐行画「标签行 + 正文行」：一行一个对象，着色只认 labelKey，不做文案前缀匹配。
+	// Draw "label row + body rows" line by line: one object per line, coloring only looks at labelKey and never matches text prefixes.
 	const drawLabeledLines = (
 		lines: readonly LabeledLine[],
 		fromY: number,
@@ -1544,7 +1544,7 @@ function drawTasksPane(
 		return;
 	}
 
-	// Tab 栏：1 任务树 / 2 等待树 / 3 计划 / 4 历史树
+	// Tab bar: 1 task tree / 2 wait tree / 3 plan / 4 history tree
 	let tabX = innerX;
 	const maxTabX = innerX + innerW;
 	const tabs: Array<[TasksTab, string]> = [
@@ -1563,7 +1563,7 @@ function drawTasksPane(
 		}
 		tabX += canvas.drawText(tabX, curY, tLabel, tabStyleOf(tKey), Math.max(0, maxTabX - tabX), true, palette.ascii);
 	}
-	// 副提示按实际文案列宽重标：整条放得下才画（恰好占满也保留），避免任何宽度下出现半行截断的提示残片。
+	// Re-measure the sub-hint by its actual label width: draw it only when the whole string fits (exactly filling the width is kept), so no width ever leaves a half-truncated hint fragment.
 	const subHint = pickLang(lang, TXT.tasks.subHint);
 	if (tabX + visibleWidth(subHint) <= maxTabX) {
 		canvas.drawText(tabX, curY, subHint, palette.style("dim"), Math.max(0, maxTabX - tabX), true, palette.ascii);
@@ -1815,11 +1815,11 @@ function drawBottomBar(
 	canvas.drawHLine(1, y, Math.max(0, w - 2), hChar, borderStyle);
 	canvas.setCell(w - 1, y, palette.ascii ? "+" : "╯", borderStyle);
 
-	// [按键, 说明, 优先级]：0 为必留项（当前页的关闭 / 返回键），数字越大越先整项让位。
-	// 让位顺序固定：`Esc`（恒留）→ `h 帮助` → `k 任务` → 其余附加提示。
-	// 每个词组都是「键 + 空格 + 完整说明」整体入座或整体让位，任何宽度下都不切半截。
-	// 详情页（成员详情 / 任务详情）的 `q` 与 `Esc` 一样只是返回上一层，故并进必留项，
-	// 省下的宽度留给下面真正可能需要让位的提示。
+	// [key, description, priority]: 0 is mandatory (the close/back key of the current page); larger numbers yield their slot first.
+	// The yield order is fixed: `Esc` (always kept) → `h help` → `k tasks` → remaining extra hints.
+	// Every group is "key + space + full description" and is placed or yielded as a whole, never cut in half at any width.
+	// The `q` of the detail pages (member detail / task detail) only goes back one level like `Esc`, so it joins the mandatory set,
+	// leaving the saved width to the hints below that may actually need to yield.
 	type Hint = [key: string, label: string, priority: number];
 	const lang = state.lang ?? "en";
 	const K = (key: keyof typeof TXT.keys) => pickLang(lang, TXT.keys[key]);
@@ -1831,7 +1831,7 @@ function drawBottomBar(
 	} else if (state.detailId) {
 		hints = [["Esc/q", K("back"), 0], ["↑↓", K("scrollLog"), 4]];
 	} else {
-		// 数组顺序即渲染顺序（宽屏下与原有提示顺序一致），优先级只决定谁先让位。
+		// Array order is render order (in wide mode it matches the legacy hint order); priority only decides who yields first.
 		hints = [
 			["Esc", K("close"), 0],
 			["Tab", K("pickMember"), 3],
@@ -1844,22 +1844,22 @@ function drawBottomBar(
 			...(layout.maxScrollY > 0 ? ([["↑↓", K("scroll"), 8]] as Hint[]) : []),
 		];
 	}
-	// 只有帮助浮层在当前宽度真能画出来时才广告 `h`：画不出来时整项不显示，
-	// 同时为 `h 帮助` 预留优先级槽位，避免在 27→28 列变宽时 `h 帮助` 突然挤掉原本已显示的次级提示。
+	// Advertise `h` only when the help overlay really fits at the current width: hide the whole item when it does not,
+	// and reserve a priority slot for `h help` so it does not suddenly push out already-shown secondary hints when the width grows from 27 to 28 columns.
 	const helpVisible = helpOverlayGeometry(layout, palette.ascii, lang) !== undefined;
 	if (helpVisible) hints.push(["h", K("help"), 1]);
 
 	const sep = " · ";
 	const cellW = ([key, label]: Hint) => visibleWidth(key) + 1 + visibleWidth(label);
 	/**
-	 * 词组总宽 = 各词组 + 词组间分隔符。底栏左右各占 1 列外框、词组区左侧留 1 列空白、
-	 * 右侧再留 2 列不贴框，因此可用宽度是 w - 5（20 列下限时正好只留当前页退出键）。
+	 * Total group width = the groups + separators between groups. The bottom bar takes 1 frame column on each side, the group area keeps 1 blank cell on the left
+	 * and 2 unframed columns on the right, so the usable width is w - 5 (at the 20-column floor it leaves exactly the current-page exit key).
 	 */
 	const barW = (list: Hint[]) =>
 		list.reduce((sum, hint) => sum + cellW(hint), 0) + Math.max(0, list.length - 1) * visibleWidth(sep);
 	const capacity = w - 5;
-	// 按优先级从低到高顺序入座，遇到第一个放不下的就停：让位严格按优先级递减，
-	// 不会出现「低优先级的小词组挤进来、高优先级的反而缺席」这种不连续的底栏。
+	// Place in ascending priority order and stop at the first one that does not fit: yielding strictly decreases by priority,
+	// so the bottom bar never becomes discontinuous (no low-priority group squeezing in while a high-priority one is missing).
 	const kept = new Set<number>([0]);
 	const candidates = hints
 		.slice(1)
@@ -1875,22 +1875,22 @@ function drawBottomBar(
 	const sepStyle = palette.style("dim");
 	let x = 2;
 	const end = w - 2;
-	// 按原始顺序渲染保留项：宽屏下提示顺序与键位保持不变。
+	// Render the kept items in their original order: in wide mode both hint order and key bindings stay unchanged.
 	let first = true;
 	for (const [i, [key, label]] of hints.entries()) {
 		if (!kept.has(i)) continue;
 		if (!first) x += canvas.drawText(x, y, sep, sepStyle, end - x, false, palette.ascii);
 		first = false;
-		// 正常保留项都经过宽度预算，不会触发省略号；只有极窄宽度下连必留项都放不下时
-		// 才退成省略号截断，避免溢出外框。
+		// Normal kept items all pass the width budget and never need an ellipsis; only at extremely narrow widths, when even the mandatory items do not fit,
+		// does it fall back to ellipsis truncation to avoid overflowing the frame.
 		x += canvas.drawText(x, y, key, keyStyle, end - x, false, palette.ascii);
 		x += canvas.drawText(x, y, ` ${label}`, labelStyle, end - x, true, palette.ascii);
 	}
 }
 
 /**
- * 帮助浮层的几何与可见性判定：底栏据此决定要不要广告 `h`，绘制与输入吞键也共用它，
- * 保证「广告的键一定可见」且「浮层画不出来时不会白吃按键」。
+ * Geometry and visibility check of the help overlay: the bottom bar decides from it whether to advertise `h`, and drawing plus input key swallowing share it,
+ * guaranteeing that "an advertised key is always visible" and "an overlay that cannot be drawn does not eat key presses".
  */
 export function helpOverlayGeometry(
 	layout: ViewLayout,
@@ -1959,14 +1959,14 @@ function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalett
 		ascii: palette.ascii,
 	});
 	const innerW = boxW - 4;
-	// 窄窗（如 28 列、innerW=20）下压缩键位列宽，保证说明文字绝不越过右边框 `│`。
+	// Compress the key column width in narrow windows (e.g. 28 columns, innerW=20) so the description text never crosses the right frame `│`.
 	const colKeyW = Math.min(keyW, Math.max(8, innerW - 6));
 	const lines: Array<[string, string, CellStyle] | undefined> = [
 		...rows.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("accent", { bold: true })]),
 		undefined,
 		...legend.map(([key, text]): [string, string, CellStyle] => [key, text, palette.style("success", { bold: true })]),
 	];
-	// 矮终端放不下全部快捷键时，最后一行要明说还有多少行没显示：默默截断会让人以为已经看全。
+	// When a short terminal cannot show all shortcuts, the last row must state how many rows are hidden: silent truncation would make people think they had seen it all.
 	const innerRows = boxH - 2;
 	const overflow = lines.length - innerRows;
 	const visible = overflow > 0 ? innerRows - 1 : innerRows;

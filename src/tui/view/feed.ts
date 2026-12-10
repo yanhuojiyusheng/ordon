@@ -20,13 +20,13 @@ import type {
 const MAX_MESSAGES = 500;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
-/** 气泡过期时间：起点 + 4.8 秒（入账 ts 或按 `r` 重放的 now）；`motion: on` 时目标处于起飞/飞行阶段不画（见 render），单条即时消息抵达后约可见 3.1～4.0 秒；后到消息覆盖同一卡片气泡并重设过期；`motion: off` 不飞箭头，总按过期时间画；关闭视图不清空气泡。 */
+/** Bubble lifetime: start + 4.8s (the credited ts, or now when replayed with `r`); with `motion: on` nothing is drawn while the target is taking off or in flight (see render), so a single instant message stays visible about 3.1–4.0s after arrival; a later message overrides the same card's bubble and resets the deadline; with `motion: off` no arrows fly and the bubble is always drawn until the deadline; closing the view does not clear bubbles. */
 const BUBBLE_TTL_MS = 4_800;
 const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
-/** 历史回放时可安全还原参数摘要的非 shell 工具白名单（严守 M13：bash/codemode 等绝不还原历史参数）。 */
+/** Allowlist of non-shell tools whose argument summary may safely be restored during history replay (strict M13: bash/codemode and the like never restore historical arguments). */
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"create_task",
 	"update_task",
@@ -79,13 +79,13 @@ export interface ViewPreferences {
 }
 
 /**
- * 视图内存数据源：
- * - 即使全屏视图未打开也持续记录 boss 流式输出、消息历史与成员活跃度；
- * - 视图打开时直接读取最新快照并订阅增量更新。
+ * In-memory data source for the view:
+ * - it keeps recording boss streaming output, message history and member activity even while the full-screen view is closed;
+ * - when the view opens it reads the latest snapshot directly and subscribes to incremental updates.
  */
 export class ViewFeed {
 	private messages: ViewMessage[] = [];
-	/** 界面语言：视图每次渲染前由 `ViewConfig.language` 注入，缺省回退到英文播报。 */
+	/** UI language: injected from `ViewConfig.language` before every render, falling back to English announcements. */
 	private lang: StewardLanguage = "en";
 	private bubbles = new Map<string, CardBubble>();
 	private activities = new Map<string, ActivitySeries>();
@@ -108,19 +108,19 @@ export class ViewFeed {
 	private isOpen = false;
 	private unreadCount = 0;
 	private unreadMessages: ViewMessage[] = [];
-	/** 持久化消息流水线文件路径（`.pi/steward/logs/timeline.jsonl`）。 */
+	/** Path of the persisted message pipeline file (`.pi/steward/logs/timeline.jsonl`). */
 	private timelineFile: string | undefined;
 
 	/**
-	 * 仅测试注入点：timeline 启动压缩在「本轮读盘 + 裁剪完成、即将补读磁盘尾巴」处回调一次。
-	 * 生产环境恒为 undefined，不产生任何副作用；用例借此把「压缩读盘之后的并发追加」摆进
-	 * read→rename 窗口，验证补尾巴分支确实把追加行写进了产物。
+	 * Test-only injection point: startup compaction calls it once at "this round's read is done and trimmed, about to re-read the disk tail".
+	 * It is always undefined in production and has no side effects; tests use it to place a concurrent append made after the compaction
+	 * inside the read→rename window and verify the tail-recovery branch really writes those appended lines into the output.
 	 */
 	compactDrainHook: (() => void) | undefined;
 
 	/**
-	 * 仅测试注入点：启动压缩在「补读完磁盘尾巴、即将 rename」处回调一次（生产恒 undefined）。
-	 * 追加方也持同一把锁之后，这段窗口里正常追加进不来；用例把窗口撑开，验证追加方确实被锁挡住。
+	 * Test-only injection point: startup compaction calls it once at "tail re-read done, about to rename" (always undefined in production).
+	 * Once appenders hold the same lock they cannot get in during that window; tests widen the window to verify appenders really are blocked by the lock.
 	 */
 	compactRenameHook: (() => void) | undefined;
 
@@ -138,7 +138,7 @@ export class ViewFeed {
 		return () => this.listeners.delete(listener);
 	}
 
-	/** 由视图层按 `ViewConfig.language` 注入界面语言（只影响本实例的播报兜底文案，不写盘、不做全局可变状态）。 */
+	/** UI language injected by the view layer from `ViewConfig.language` (only affects this instance's announcement fallback text; never persisted, no global mutable state). */
 	setLanguage(lang: StewardLanguage): void {
 		this.lang = lang;
 	}
@@ -153,12 +153,12 @@ export class ViewFeed {
 			try {
 				listener();
 			} catch {
-				// 视图回调异常不得拖垮主流程。
+				// A view callback throwing must not take the main flow down.
 			}
 		}
 	}
 
-	/** 运行时状态变更时通知视图刷新。 */
+	/** Notify the view to refresh when runtime state changes. */
 	poke(): void {
 		this.notify();
 	}
@@ -185,8 +185,8 @@ export class ViewFeed {
 	}
 
 	/**
-	 * 绑定项目级流水线持久化文件（`.pi/steward/logs/timeline.jsonl`，兼容读取旧位置 `.pi/steward/timeline.jsonl`），
-	 * 启动或切换项目时自动恢复历史消息，且不触发气泡与未读角标。
+	 * Bind the project-level pipeline persistence file (`.pi/steward/logs/timeline.jsonl`, also reading the legacy location `.pi/steward/timeline.jsonl`),
+	 * restoring history messages automatically on startup or project switch without triggering bubbles or unread badges.
 	 */
 	attachTimeline(filePath: string, legacyFilePath?: string): void {
 		if (this.timelineFile === filePath) return;
@@ -216,10 +216,10 @@ export class ViewFeed {
 			const current = loadFile(filePath);
 			if (legacy.messages.length === 0 && current.messages.length === 0) return;
 			const currentTrimmed = current.messages.length > MAX_MESSAGES ? current.messages.slice(-MAX_MESSAGES) : current.messages;
-			// 若磁盘累计超出上限，启动时顺手压回最近 MAX_MESSAGES 条，防止无限膨胀（绝不改写旧路径文件）。
-			// 压缩必须在锁内重读再落盘：拿锁前读到的内容可能已落后于其它进程的追加，
-			// 直接拿旧快照 rename 会把 read→rename 窗口期写入的行整段丢掉（第 5 轮换防实测丢了 m-601）。
-			// 拿不到锁就跳过本次压缩：既不阻塞启动，也不冒丢行的风险。
+			// If the on-disk total exceeds the cap, compact it back to the latest MAX_MESSAGES entries at startup to avoid unbounded growth (legacy-path files are never rewritten).
+			// Compaction must re-read inside the lock before writing: what we read before taking the lock may already lag behind appends from other processes,
+			// and renaming that stale snapshot would drop whole blocks of lines written during the read→rename window (the 5th hardening round measured m-601 lost).
+			// If the lock is unavailable, skip this compaction: it neither blocks startup nor risks losing lines.
 			if (current.lineCount > MAX_MESSAGES) {
 				try {
 					tryFileLock(`${filePath}.lock`, () => {
@@ -232,27 +232,27 @@ export class ViewFeed {
 							if (parsed) kept.push(JSON.stringify(parsed));
 						}
 						const tmp = `${filePath}.tmp.${process.pid}`;
-						// rename 失败（目标被换成目录、权限不足）或钩子/补读抛错时，只清理本次独占创建的 tmp：日志目录不能越积越脏。
+						// On rename failure (target replaced by a directory, insufficient permissions) or a hook/tail-recovery throw, only clean up the tmp created exclusively by this round: the log directory must not accumulate garbage.
 						replaceFileAtomic(tmp, filePath, (tmpPath) => {
 							writeFileSync(tmpPath, `${kept.join("\n")}\n`, "utf8");
-							// 测试注入点：生产环境恒空。放这里等于把「本轮读盘之后才到达的追加」摆到补读之前，
-							// 删掉下面的补尾巴分支用例就会红。
+							// Test injection point: always empty in production. Putting it here places "an append that arrived after this round's read" before tail recovery;
+							// deleting the tail-recovery branch below makes the test go red.
 							this.compactDrainHook?.();
-							// rename 前再读一眼：本轮读盘之后才追加的行（写 timeline 的外进程并不持锁）也要并进产物，
-							// 否则这些行写进的是马上被 rename 覆盖掉的旧 inode，等于凭空消失。
+							// Look once more before renaming: lines appended after this round's read (the external process writing the timeline holds no lock) must be merged into the output too,
+							// otherwise those lines end up in the old inode that rename is about to replace, i.e. they vanish into thin air.
 							const late = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
 							if (late.startsWith(fresh)) {
 								const appended = late.slice(fresh.length);
 								if (appended.trim().length > 0) appendFileSync(tmpPath, appended, "utf8");
 							}
-							// 测试注入点：生产恒空。这里已经是 rename 前最后一刻——没有锁的追加方会落进旧 inode，
-							// 持锁的追加方则会被挡在锁外，等 rename 之后才写。
+							// Test injection point: always empty in production. This is the last moment before rename — lock-free appenders land in the old inode,
+							// while lock-holding appenders are kept outside the lock and only write after the rename.
 							this.compactRenameHook?.();
 						});
 						return true;
 					});
 				} catch {
-					// 压缩失败不影响本次恢复。
+					// A failed compaction does not affect this restore.
 				}
 			}
 			const combined: ViewMessage[] = [];
@@ -270,11 +270,11 @@ export class ViewFeed {
 			this.messages = merged;
 			this.notify();
 		} catch {
-			// 历史文件读取失败不阻塞启动。
+			// A failed history file read does not block startup.
 		}
 	}
 
-	/** 清空内存中的流水线与实时状态（用于 `/steward clear`）。 */
+	/** Clear the in-memory pipeline and live state (used by `/steward clear`). */
 	clearHistory(): void {
 		this.messages = [];
 		this.bubbles.clear();
@@ -291,7 +291,7 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	/** 从前台 Pi 会话历史恢复 boss 最近的文字输出与工具名（仅在内存尚空时执行，不含工具参数）。 */
+	/** Restore boss's most recent text output and tool names from the foreground Pi session history (only while memory is still empty; tool arguments excluded). */
 	hydrateBossFromEntries(entries: readonly unknown[] | undefined): void {
 		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
 		const lines: string[] = [];
@@ -319,7 +319,7 @@ export class ViewFeed {
 					}
 				} else if (block.type === "toolCall" && typeof block.name === "string" && block.name.trim()) {
 					const toolName = block.name.trim();
-					// M13：shell/脚本类工具只保留工具名，不还原可能含敏感信息的历史参数；协作与路径类工具展示可读摘要。
+					// M13: shell/script tools keep only the tool name, never restoring historical arguments that may contain secrets; collaboration and path tools show a readable summary.
 					const rawArgs = block.arguments ?? block.args ?? block.input;
 					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs) : toolName;
 					lines.push(`▸ ${desc}`);
@@ -332,9 +332,9 @@ export class ViewFeed {
 		}
 	}
 
-	// ---- boss 状态与实时输出 ----
+	// ---- boss state and live output ----
 
-	/** 从磁盘或 reload handoff 恢复 boss 的累计活跃时长、最近时间戳与未结束回合续计时长。 */
+	/** Restore boss's accumulated active time, latest timestamp and continuation time of the unfinished turn from disk or the reload handoff. */
 	hydrateBossTiming(input: { totalActiveMs?: number; lastEventAt?: number; priorRunMs?: number }): void {
 		if (typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > this.bossTotalActiveMs) {
 			this.bossTotalActiveMs = input.totalActiveMs;
@@ -348,7 +348,7 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	/** reload 或关闭前结算 boss 当前运行段，返回待持久化/交接的计时快照。 */
+	/** Settle boss's current run segment before reload or close and return the timing snapshot to persist/hand over. */
 	flushBossTiming(now = Date.now()): { totalActiveMs: number; lastEventAt: number; priorRunMs: number } {
 		if (this.bossRunStartedAt !== undefined) {
 			const seg = Math.max(0, now - this.bossRunStartedAt);
@@ -478,7 +478,7 @@ export class ViewFeed {
 		};
 	}
 
-	// ---- 消息、气泡与活跃度 ----
+	// ---- Messages, bubbles and activity ----
 
 	pushMessage(input: {
 		from: string;
@@ -518,10 +518,10 @@ export class ViewFeed {
 			try {
 				mkdirSync(dirname(file), { recursive: true });
 				const line = `${JSON.stringify(msg)}\n`;
-				// 追加与启动压缩共用同一把 `<timeline>.lock`：压缩持锁期间这里会等它让出，
-				// 行就不会落进马上被 rename 覆盖掉的旧 inode（第 6 轮换防实测 8 路并发丢了 7/16 行）。
-				// 等不到锁（理论上不该发生：压缩只持几个同步 syscall）就直接写，宁可冒极小的窗口风险，
-				// 也不静默丢掉这一行。
+				// Appends and startup compaction share one `<timeline>.lock`: while compaction holds it, this side waits for it to let go,
+				// so lines never land in the old inode that rename is about to replace (the 6th hardening round measured 7 of 16 lines lost across 8 concurrent writers).
+				// If the lock cannot be acquired (which should not happen: compaction holds it only for a few synchronous syscalls), write directly — better a tiny window risk
+				// than silently dropping the line.
 				try {
 					withFileLock(`${file}.lock`, () => {
 						appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
@@ -530,7 +530,7 @@ export class ViewFeed {
 					appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
 				}
 			} catch {
-				// 流水线落盘失败不影响主流程与内存展示。
+				// A failed pipeline write does not affect the main flow or in-memory display.
 			}
 		}
 		const bubbleText = detail || summary;
@@ -548,7 +548,7 @@ export class ViewFeed {
 			try {
 				listener(msg);
 			} catch {
-				// 忽略单监听异常。
+				// Ignore exceptions from a single listener.
 			}
 		}
 		this.notify();
@@ -644,7 +644,7 @@ export class ViewFeed {
 		return this.messages.slice();
 	}
 
-	/** 重放一条历史消息时同步点亮目标卡片气泡，并从按下这一刻重新计算过期时间（起点 + 4.8 秒），与它是否仍在旧有效期内无关。 */
+	/** Light up the target card's bubble when replaying a history message and restart the deadline from the moment of the key press (start + 4.8s), regardless of whether it is still within the old lifetime. */
 	triggerBubble(msg: ViewMessage, now = Date.now()): void {
 		const text = msg.detail ?? msg.summary;
 		this.bubbles.set(msg.to, {
@@ -697,16 +697,16 @@ function advanceSeries(series: ActivitySeries, targetBucket: number): void {
 }
 
 /**
- * timeline 记录的内容身份：同一记录在 legacy / current 两份文件里的拷贝必须归并为一条（迁移副本去重），
- * 但旧记录里 id 撞车、字段各有差异的两条消息绝不能被当成同一条吞掉。
- * 身份取「全部可观察字段」，只有逐字段一致才算同一记录（`detail`/`ok`/`department` 差异都算不同）。
- * 不含 `fromLabel`/`toLabel`：它们是展示层派生值，同一记录在迁移前后可能被补算成不同文案。
- * 新记录 ID 由 `randomUUID()` 直接生成，全局唯一，不再依赖进程内序号或旧记录的序号推导；
- * 旧版纯数字 `m-N` 只按只读兼容解析，既不参与新编号，也不会被新编号撞上。
+ * Identity of a recorded timeline entry: copies of the same record in the legacy and current files must merge into one (migration-copy de-duplication),
+ * while two messages in the legacy records with colliding ids and differing fields must never be swallowed as one.
+ * Identity is "all observable fields": only a field-by-field match counts as the same record (`detail`/`ok`/`department` differences all mean different).
+ * `fromLabel`/`toLabel` are excluded: they are display-layer derived values, so the same record may get different text computed before and after migration.
+ * New record ids come straight from `randomUUID()`, globally unique, no longer derived from an in-process counter or an old record's sequence;
+ * legacy numeric `m-N` ids are parsed read-only for compatibility and neither take part in new numbering nor collide with it.
  *
- * 编码用 `JSON.stringify` 而不是拼接分隔符：字段里出现任意字符（包括 `\u0000`、引号、反斜杠）
- * 都会被 JSON 转义成有边界的形式，所以 `from="a\0b"/to="c"` 与 `from="a"/to="b\0c"`
- * 这类「分隔符藏在字段内」的两条不同记录不会被编成同一个键。
+ * Encoding uses `JSON.stringify` instead of joining with separators: any character in a field (including `\u0000`, quotes, backslashes)
+ * is escaped by JSON into a delimited form, so two different records like `from="a\0b"/to="c"` and `from="a"/to="b\0c"`
+ * — "separator hidden inside a field" — never key to the same value.
  */
 function recordIdentity(msg: ViewMessage): string {
 	return JSON.stringify([
@@ -763,7 +763,7 @@ export function defaultNodeLabel(id: string, lang: StewardLanguage = "en"): stri
 	return id;
 }
 
-/** 检查非空 JSONL 文件末尾是否为 `\n`：仅 ENOENT/0 字节返回 true；任何异常或短读保守返回 false，宁可多一空行也不粘坏记录。 */
+/** Check whether a non-empty JSONL file ends with `\n`: only ENOENT/0 bytes return true; any exception or short read conservatively returns false — rather one extra blank line than a glued broken record. */
 function fileEndsWithNewline(filePath: string): boolean {
 	let size = 0;
 	try {
@@ -785,7 +785,7 @@ function fileEndsWithNewline(filePath: string): boolean {
 			try {
 				closeSync(fd);
 			} catch {
-				// 忽略关闭句柄异常。
+				// Ignore a close-handle exception.
 			}
 		}
 	}

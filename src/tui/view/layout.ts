@@ -16,10 +16,10 @@ export interface NodeAnchor {
 	visible: boolean;
 	deptName?: string;
 	colIndex?: number;
-	/** 当节点位于其他部门页或滚动区外时，标记它相对于视口的方向。 */
+	/** When a node lives on another department page or outside the scroll area, mark its direction relative to the viewport. */
 	offscreen?: "left" | "right" | "up" | "down";
 	isManager?: boolean;
-	/** 该卡片在栏内的垂直行序号（0 = 主管行或首行）。 */
+	/** Vertical row index of this card inside its column (0 = manager row or first row). */
 	rowIndex?: number;
 }
 
@@ -41,7 +41,7 @@ export interface ColumnLayout {
 	x: number;
 	w: number;
 	headerY: number;
-	/** 卡片行之间的水平走廊 Y 坐标（可用于同栏或跨栏路由）。 */
+	/** Y coordinate of the horizontal corridor between card rows (usable for same-column or cross-column routing). */
 	rowGapYs: number[];
 }
 
@@ -53,7 +53,7 @@ export interface ViewLayout {
 	userNode: Rect;
 	bossCard: Rect;
 	systemNode: Rect;
-	/** boss 下方消息总线的 Y 行（list 模式下为 undefined）。 */
+	/** Y row of the message bus below boss (undefined in list mode). */
 	busY: number | undefined;
 	deptArea: Rect;
 	recallBar: Rect | undefined;
@@ -65,16 +65,16 @@ export interface ViewLayout {
 	scrollY: number;
 	maxScrollY: number;
 	columns: ColumnLayout[];
-	/** 列与列之间的垂直走廊 X 坐标（每两列间取中点，加最左/最右边缘通道）。 */
+	/** X coordinates of the vertical corridors between columns (midpoint of every pair, plus the leftmost/rightmost edge channels). */
 	colGapXs: number[];
 	cards: CardPlacement[];
-	/** 所有已知实体（user/boss/system/成员/部门收件箱）的锚点表。 */
+	/** Anchor table of all known entities (user/boss/system/members/department inboxes). */
 	anchors: Map<string, NodeAnchor>;
-	/** Tab 循环遍历顺序：`["boss", ...visibleAndAllMembers]`。 */
+	/** Tab cycle order: `["boss", ...visibleAndAllMembers]`. */
 	focusOrder: string[];
 }
 
-/** 按终端尺寸选择四档布局模式。 */
+/** Choose one of the four layout modes from the terminal size. */
 export function sizeModeFor(width: number, height: number): SizeMode {
 	if (width >= 120 && height >= 36) return "wide";
 	if (width >= 80 && height >= 24) return "standard";
@@ -86,7 +86,7 @@ export interface LayoutOptions {
 	page: number;
 	scrollY: number;
 	timelineMode: TimelineMode;
-	/** 界面语言：决定 `(你)` / `收件箱` 等锚点文案与它们占用的列宽（默认 en）。 */
+	/** UI language: decides anchor labels such as `(you)` / `inbox` and the column width they occupy (defaults to en). */
 	lang?: StewardLanguage;
 }
 
@@ -104,7 +104,7 @@ export function computeLayout(
 	const topBar: Rect = { x: 0, y: 0, w: W, h: 1 };
 	const bottomBar: Rect = { x: 0, y: H - 1, w: W, h: 1 };
 
-	// 顶部 boss 区高度：宽屏 8 行（6 行内容）、标准 6 行（4 行内容）、紧凑 4 行、列表 3 行。
+	// Height of the top boss area: wide 8 rows (6 rows of content), standard 6 rows (4 rows), compact 4 rows, list 3 rows.
 	const bossH = mode === "wide" ? 8 : mode === "standard" ? 6 : mode === "compact" ? 4 : 3;
 	const bossY = 1;
 	const sideNodeW = mode === "list" ? 0 : mode === "compact" ? 8 : 13;
@@ -116,7 +116,7 @@ export function computeLayout(
 	const bossX = Math.max(1, Math.floor((W - bossW) / 2));
 	const bossCard: Rect = { x: bossX, y: bossY, w: bossW, h: bossH };
 
-	// 「(你)」/「(you)」占用的列宽按实际文案量出来（zh `(你)` = 4 列 → 5，与旧值一致）。
+	// The column width taken by `(you)` is measured from the actual label (zh `(你)` = 4 cells → 5, matching the legacy value).
 	const userLabelW = Math.max(5, visibleWidth(fill(lang, TXT.node.youParen, {})) + 1);
 	const userW = Math.min(userLabelW, Math.max(4, bossX - 3));
 	const userNode: Rect = {
@@ -138,7 +138,7 @@ export function computeLayout(
 	const busY = mode === "list" ? undefined : bossY + bossH;
 	const deptTop = busY !== undefined ? busY + 1 : bossY + bossH;
 
-	// 底部区域：底栏(1) + 时间线 + 暂离条(若有)。
+	// Bottom area: bottom bar (1) + timeline + away bar (if any).
 	const hasRecalls = snapshot.recalls.length > 0 && H >= 14;
 	const recallH = hasRecalls ? 1 : 0;
 
@@ -147,7 +147,7 @@ export function computeLayout(
 	if (options.timelineMode === "expanded") {
 		timelineH = Math.max(4, Math.min(Math.floor(remainingAfterTop * 0.45), remainingAfterTop - 3));
 	} else if (options.timelineMode === "compact" && remainingAfterTop >= 6) {
-		timelineH = mode === "wide" ? 5 : 3; // 1 行标题 + 2~4 行消息
+		timelineH = mode === "wide" ? 5 : 3; // timelineH = mode === "wide" ? 5 : 3; // 1 header row + 2~4 message rows
 	}
 	timelineH = Math.max(0, Math.min(timelineH, Math.max(0, remainingAfterTop - 3)));
 
@@ -159,10 +159,10 @@ export function computeLayout(
 		: undefined;
 
 	const deptAreaH = Math.max(1, H - 1 - timelineH - recallH - deptTop);
-	// 左右各留 2 列：第 0 / W-1 列是外框竖线，第 1 / W-2 列是贴边走廊（连线不压外框）。
+	// Leave 2 columns on each side: columns 0 / W-1 are the outer frame verticals, columns 1 / W-2 are the edge corridors (links never cover the frame).
 	const deptArea: Rect = { x: 2, y: deptTop, w: Math.max(1, W - 4), h: deptAreaH };
 
-	// 建立基础锚点。
+	// Build the base anchors.
 	const anchors = new Map<string, NodeAnchor>();
 	anchors.set("user", { id: "user", label: pickLang(lang, TXT.node.you), rect: userNode, visible: mode !== "list" });
 	anchors.set("boss", { id: "boss", label: "boss", rect: bossCard, visible: true });
@@ -195,8 +195,8 @@ export function computeLayout(
 		});
 	}
 
-	// 计算部门分页与列宽。
-	// 栏间留 3 列：中间那列是竖向走廊，连线两侧各空一格，不贴着卡片边框走。
+	// Compute department pages and column widths.
+	// Leave 3 columns between columns: the middle cell is the vertical corridor, leaving one cell free on each side of a link so it does not hug the card border.
 	const colGap = 3;
 	const minColW = mode === "compact" ? 22 : 26;
 	const deptCount = snapshot.departments.length;
@@ -272,7 +272,7 @@ export function computeLayout(
 			}
 		}
 
-		// 下属网格：栏宽 ≥ 48 且非紧凑模式时每行排 2 张卡。
+		// Subordinate grid: 2 cards per row when the column width is ≥ 48 and not in compact mode.
 		const subCols = mode !== "compact" && colW >= 48 ? 2 : 1;
 		const subGap = 1;
 		const subW = subCols === 2 ? Math.floor((colW - subGap) / 2) : colW;
@@ -316,7 +316,7 @@ export function computeLayout(
 	const maxScrollY = Math.max(0, maxContentH - viewportH);
 	const scrollY = Math.max(0, Math.min(options.scrollY, maxScrollY));
 
-	// 把滚动偏移应用到可见卡片和行走廊。
+	// Apply the scroll offset to visible cards and row corridors.
 	const cards: CardPlacement[] = [];
 	for (const col of columns) {
 		col.rowGapYs = col.rowGapYs
@@ -328,7 +328,7 @@ export function computeLayout(
 	for (const raw of rawCards) {
 		const absY = cardsTop + raw.rect.y - scrollY;
 		const rect: Rect = { ...raw.rect, y: absY };
-		// 只要卡片与视口 [cardsTop, cardsBottom) 有交集即保留，渲染阶段按视口裁剪实现逐行平滑滚动。
+		// Keep any card intersecting the viewport [cardsTop, cardsBottom); the render stage clips per row to give smooth row-by-row scrolling.
 		const visible = absY + rect.h > cardsTop && absY < cardsBottom;
 		const inboxLabel = fill(lang, TXT.node.inbox, { dept: raw.deptName });
 		const label = raw.member ? raw.member.codename : inboxLabel;
@@ -347,7 +347,7 @@ export function computeLayout(
 			rowIndex: raw.rowIndex,
 			...(visible ? {} : { offscreen: offscreenSide }),
 		});
-		// 部门有在任主管时，`dept:<name>` 也锚定到主管卡片，便于交接箭头指向现任主管或空缺箱。
+		// When a department has an acting manager, `dept:<name>` also anchors to the manager card so handoff arrows point at the current manager or the vacancy box.
 		if (raw.isManager && raw.deptName) {
 			anchors.set(`dept:${raw.deptName}`, {
 				id: `dept:${raw.deptName}`,
@@ -363,7 +363,7 @@ export function computeLayout(
 		}
 	}
 
-	// 登记屏外部门（左侧或右侧页）的所有成员，路由时指向屏幕左右边缘方向标。
+	// Register every member of off-screen departments (left or right pages) so routing points at the left/right edge markers.
 	for (let dIdx = 0; dIdx < snapshot.departments.length; dIdx++) {
 		if (dIdx >= pageStart && dIdx < pageEnd) continue;
 		const dept = snapshot.departments[dIdx]!;
