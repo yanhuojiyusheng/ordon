@@ -8,7 +8,7 @@
 - [check-docs.mjs](check-docs.mjs)：强校验 `README.md`、`docs/*.md`、`AGENTS.md`、8 份内置提示词字符上限与口径、`ROLE_TOOLS`、双侧 `model-only` 矩阵与 `REVIEW-RESOLUTION.md` 基线；另扫描全部 Git 已跟踪文件（含 `.github/workflows`、配置与 `test/` 夹具）残留的未解冲突标记，按块判定并跳过二进制；断言旧 runner 路径已不存在；对应 `pnpm check:docs`。
 - [analyze-tokens.mjs](analyze-tokens.mjs)：离线解析 `token-trace.jsonl` 或 `--sessions` 会话日志，输出费用、模型、工具与 Cache Miss 归因报告。
 - 真子进程 Node 探针：`bili-probe.mjs`、`generation-probe.mjs`、`inject-probe.mjs`、`insert-probe.mjs`、`reply-probe.mjs`、`role-probe.mjs`、`terminal-probe.mjs`（命令见 `package.json` 的 `probe:*`）。
-- Python tmux 端到端套件：`probe_screen.py`、`probe-switch.py`、`probe-flicker.py`、`e2e-tui.py`（支持 `--selfcheck` 离线自检）。
+- Python tmux 端到端套件：`probe_screen.py`、`probe-switch.py`、`probe-flicker.py`、`e2e-tui.py`（支持 `--selfcheck` 离线自检；`--lang zh|en` 把运行目录项目级 `config.json` 钉成该界面语言，默认 `zh`，而真实默认是 en，故所有依赖 TUI 可见文案的判据都写成 en/zh 双语枚举）。
 
 ## 开发规范与硬约束
 

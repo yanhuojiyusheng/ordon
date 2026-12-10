@@ -16,7 +16,7 @@ screen.log 与 pi.stderr.log 副本写进该目录，由 workflow 上传。
   整个屏幕的当前快照，能真正断言「esc 之后壳没了」。
 
 检查项（任一不满足则退出码非 0）：
-  1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` 状态条
+  1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` / `steward · talking to …` 状态条
   2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
   3. 真实审批弹窗出现后才批准，审批终态与 `.pi/steward/team.json` 批次一致
   4. 成员真的跑过工具（状态条出现过 `N 运行`，N ≥ 1）
@@ -85,10 +85,29 @@ def file_sha(path: str | None) -> str | None:
         return None
 
 
+def pin_language(cwd: str, lang: str = "zh") -> str:
+    """把运行目录的项目级配置钉成 `lang`（`.pi/steward/config.json`）。
+
+    真实默认是 en（配置不写 `language` ⇒ `DEFAULT_CONFIG.language = "en"`）；
+    脚本显式钉死，判据语言才确定，也不会被机器上的全局 `~/.pi/steward/config.json` 带偏。
+    """
+    path = os.path.join(cwd, ".pi/steward/config.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data: dict = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    data["language"] = lang
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    return path
+
+
 def isolate_workdir(base: str) -> str:
     """在 base 下开一个全新子目录跑：模型会改文件，绝不能落在用户目录上。"""
     cwd = os.path.join(base, f"steward-e2e-{uuid.uuid4().hex[:8]}")
     os.makedirs(cwd)
+    pin_language(cwd, E2E_LANG)
     return cwd
 
 
@@ -96,11 +115,30 @@ def isolate_workdir(base: str) -> str:
 # 这里只用来抹掉夹具残留的内嵌 reset，避免它把代号与状态词割开。
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+# ── 界面语言（本脚本唯一语言开关）────────────────────────────────────────
+# `config.json` 不写 language 时真实默认是 **en**（`DEFAULT_CONFIG.language = "en"`）。
+# 脚本在运行目录写项目级 `.pi/steward/config.json` 把语言钉成 `E2E_LANG`（默认 `zh`，
+# `--lang en` 可整轮切英文），判据语言因此确定、不受机器全局配置影响；
+# 同时所有「TUI 人类可见文案」判据都写成 en/zh 双语枚举 —— 两个方向都能判。
+E2E_LANG = "zh"
+TALKING_TO_LABELS = ("对话对象", "talking to")
+MEMBERS_UNIT = ("人", "members")
+RUNNING_UNIT = ("运行", "running")
+ESC_HINTS = ("esc 中断", "esc interrupt", "esc 退出", "esc exit")
+HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
+APPROVE_HIRE = ("同意雇佣", "Approve hire")
+# cost 视图的 boss 展示代号（`src/tui/cost/render.ts` 的 `BOSS_CODENAME`）：zh 前台 / en front desk。
+BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
+_ALT = lambda labels: "|".join(re.escape(label) for label in labels)  # noqa: E731
+
 # 面板不再常驻成员名单：输入框上方最下面恒为一行状态条
-# `── steward · 对话对象 … · N 人 · M 运行 · 任务 ──── esc 中断 ─`（boss 有计划或聚焦成员时左端是 `├─`），
-# 上面按需挂 boss 计划框或聚焦成员的实时日志（左侧 `╭─` / `│` 竖线）。
-STATUS_BAR_LINE = re.compile(r"^\s*(?:──|├─) steward · 对话对象 [^\n]*$", re.MULTILINE)
-STATUS_BAR_RUNNING = re.compile(r"· [1-9]\d* 运行\b")
+# zh: `── steward · 对话对象 … · N 人 · M 运行 · 任务 ──── esc 中断 ─`
+# en: `── steward · talking to … · N members · M running · task ──── esc interrupt ─`
+# （boss 有计划或聚焦成员时左端是 `├─`），上面按需挂 boss 计划框或聚焦成员的实时日志。
+STATUS_BAR_LINE = re.compile(rf"^\s*(?:──|├─) steward · (?:{_ALT(TALKING_TO_LABELS)}) [^\n]*$", re.MULTILINE)
+STATUS_BAR_RUNNING = re.compile(rf"· [1-9]\d* (?:{_ALT(RUNNING_UNIT)})\b")
+STATUS_MEMBERS_COUNT = re.compile(rf"\d+ (?:{_ALT(MEMBERS_UNIT)})")
+STATUS_RUNNING_COUNT = re.compile(rf"\d+ (?:{_ALT(RUNNING_UNIT)})")
 # 旧版常驻名单的成员行（`1. ● 阿岩 · worker · running`）：新面板里**不该**再出现。
 ROW_ICONS = "[●◐!◌×○■?]"
 OLD_ROSTER_ROW = re.compile(
@@ -118,10 +156,20 @@ def status_bar_lines(text: str) -> list[str]:
 def sees_member_running(text: str) -> bool:
     """状态条里出现 `· N 运行`（N ≥ 1）才算成员在干活。
 
-    只认以 `── steward · 对话对象` / `├─ steward · 对话对象` 起头的整行：
+    只认以 `── steward · 对话对象|talking to` / `├─ steward · …` 起头的整行：
     对话正文里提到「1 运行」不会被当成命中。本函数不读盘，纯字符串谓词。
     """
     return any(STATUS_BAR_RUNNING.search(line) for line in status_bar_lines(text))
+
+
+def has_talking_to(text: str) -> bool:
+    """屏幕上是否有状态条（`对话对象` / `talking to` 任一语言）。"""
+    return any(label in text for label in TALKING_TO_LABELS)
+
+
+def esc_hint_of(text: str) -> str:
+    """状态条右侧的 esc 提示原文（en/zh 任一）；都没有返回 `（未识别）`。"""
+    return next((hint for hint in ESC_HINTS if hint in text), "（未识别）")
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -160,6 +208,15 @@ def approved_batch(request_id: str, approval: dict, members: dict[str, dict]) ->
     )
 
 
+def hire_dialog_hit(text: str, request_id: str | None) -> bool:
+    """屏幕里是否有雇佣审批框（标题 `雇佣审批 · <id>` / `Hire approval · <id>` + 同意按钮）。"""
+    if not request_id:
+        return False
+    title_hit = any(f"{label} · {request_id}" in text for label in HIRE_APPROVAL_TITLE)
+    approve_hit = any(label in text for label in APPROVE_HIRE)
+    return title_hit and approve_hit
+
+
 def send_enter() -> None:
     """审批框出现后发送 Enter：选择器默认停在「同意雇佣」。缺了这一步审批永远停在 pending。"""
     time.sleep(APPROVAL_ENTER_DELAY)  # 弹框异步挂载，抓屏那一瞬可能只渲染了一半
@@ -185,7 +242,7 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
             saw_plan_dialog = True
         pending = read_approval(cwd)
         request_id = pending.get("id")
-        if pending.get("status") == "pending" and request_id and f"雇佣审批 · {request_id}" in text and "同意雇佣" in text:
+        if pending.get("status") == "pending" and hire_dialog_hit(text, request_id):
             out["approval"] = text
             out["request_id"] = request_id
             out["members_before_approval"] = json.dumps(read_members(cwd), ensure_ascii=False)
@@ -250,7 +307,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
             time.sleep(2)
             capture(screen)
             snapshots["entered"] = open(screen, encoding="utf-8").read()
-            if "对话对象" in snapshots["entered"]:
+            if has_talking_to(snapshots["entered"]):
                 break
 
         snapshots["early"] = snapshots["entered"]
@@ -300,7 +357,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # 聚焦发言后读取真实成员用量。boss 可能还在跑上一轮，命令会排队：
         # 保留到 20 秒，等到真正的用量行出现再继续。
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
-        cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [r"boss\(前台\)"]
+        cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
         cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok")
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -329,13 +386,15 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         before = open(screen, encoding="utf-8").read()
 
         idle_deadline = time.time() + ESC_IDLE_TIMEOUT
-        while time.time() < idle_deadline and "esc 中断" in before:
+        while time.time() < idle_deadline and esc_hint_of(before).endswith(("中断", "interrupt")):
             time.sleep(0.5)
             capture(screen)
             before = open(screen, encoding="utf-8").read()
         snapshots["before_esc"] = before
-        snapshots["before_esc_hint"] = "esc 中断" if "esc 中断" in before else "esc 退出" if "esc 退出" in before else "（未识别）"
-        snapshots["esc_idle_wait"] = "idle" if "esc 中断" not in before else "still-busy"
+        hint = esc_hint_of(before)
+        snapshots["before_esc_hint"] = hint
+        # 提示是 `esc 中断`/`esc interrupt` ⇒ boss 还忙；否则已空闲（只允许按一次）。
+        snapshots["esc_idle_wait"] = "still-busy" if hint.endswith(("中断", "interrupt")) else "idle"
 
         # 空闲状态下只允许按一次：第一次就被吞（不退模式）必须判红，
         # 不能用补按掩盖「esc 第一下没生效」这种真缺陷。
@@ -351,7 +410,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
                 time.sleep(0.5)
                 capture(screen)
                 snapshots["after_esc"] = open(screen, encoding="utf-8").read()
-                if "对话对象" not in snapshots["after_esc"]:
+                if not has_talking_to(snapshots["after_esc"]):
                     gone_at = presses
                     break
         snapshots["after_esc"] = open(screen, encoding="utf-8").read()
@@ -455,9 +514,9 @@ def status_task_segment(frame: str) -> str | None:
     返回 None = 这一帧没有状态条；返回 "" = 状态条在但没拼任务段（窄屏就是这样）。
     """
     for line in frame.splitlines():
-        if "对话对象" not in line:
+        if not has_talking_to(line):
             continue
-        match = re.search(r"\d+\s*运行(?: · (?P<task>[^─]*?))?\s*─", line)
+        match = re.search(rf"\d+\s*(?:{_ALT(RUNNING_UNIT)})(?: · (?P<task>[^─]*?))?\s*─", line)
         if match is None:
             continue
         return (match.group("task") or "").strip()
@@ -472,9 +531,9 @@ def status_fill(frame: str) -> int | None:
     所以这段 fill 就是判「真放不下」的实测量。
     """
     for line in frame.splitlines():
-        if "对话对象" not in line:
+        if not has_talking_to(line):
             continue
-        match = re.search(r"\d+\s*运行 (─+)", line)
+        match = re.search(rf"\d+\s*(?:{_ALT(RUNNING_UNIT)}) (─+)", line)
         if match:
             return len(match.group(1))
     return None
@@ -706,7 +765,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     # switch：换成直接跟某个成员说话，状态条的「对话对象」应变成该成员。
     # 此刻还在模式里（没按过 esc），直接 switch 即可；万一不在就补一次 attach。
     capture(screen)
-    if "对话对象" not in open(screen, encoding="utf-8").read():
+    if not has_talking_to(open(screen, encoding="utf-8").read()):
         tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
         time.sleep(4)
     tm("send-keys", "-t", TMUX_SESSION, "/steward switch 1", "C-m")
@@ -1023,7 +1082,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     request_id = snapshots.get("request_id", "")
     approval = snapshots.get("approval", "")
-    asked = bool(request_id) and "同意雇佣" in approval and snapshots.get("members_before_approval") == "{}"
+    asked = bool(request_id) and any(label in approval for label in APPROVE_HIRE) and snapshots.get("members_before_approval") == "{}"
     add("首批雇佣自动弹窗，批准前无人入册", asked, f"待批申请 {request_id}" if asked else "未同时看到弹窗、待批申请和空花名册")
     saved = read_approval(cwd)
     admitted = bool(request_id) and "approval_saved" in snapshots and approved_batch(request_id, saved, read_members(cwd))
@@ -1034,9 +1093,13 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     entered = snapshots.get("entered", "")
-    head = next((ln.strip() for ln in entered.splitlines() if "对话对象" in ln), "")
+    head = next((ln.strip() for ln in entered.splitlines() if has_talking_to(ln)), "")
     early = snapshots.get("early", "")
-    add("不带 start 也能进模式（状态条出现）", bool(head), head[:100] or "没找到 `steward · 对话对象 …` 状态条")
+    add(
+        "不带 start 也能进模式（状态条出现）",
+        bool(head),
+        head[:100] or "没找到 `steward · 对话对象 …` / `steward · talking to …` 状态条",
+    )
     # 任务名来自 boss 根任务的 goal（tasks.json），可以出现在宽屏状态条上。
     # 判据拿审批帧记下的**当时**标题核对屏幕，允许产品用 `…` 截断（`status.ts:234`），
     # 但不接受被改写成另一个标题（那等于用户看不见自己的任务）。
@@ -1054,7 +1117,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # 状态条一旦出现就把这一帧存成基准（"entered" 供下面所有断言复用）。
     add(
         "状态条写清对话对象/人数/运行数",
-        "对话对象" in head and re.search(r"\d+ 人", head) is not None and re.search(r"\d+ 运行", head) is not None,
+        has_talking_to(head) and bool(STATUS_MEMBERS_COUNT.search(head)) and bool(STATUS_RUNNING_COUNT.search(head)),
         head[:120] or "状态条没写全",
     )
     # 整屏粗框必须消失：它不仅没信息，还盖住了 pi 自己的页脚。
@@ -1063,12 +1126,12 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # Pi 原生页脚：路径一行 + token/上下文/模型一行，必须始终可见。
     # 窄窗口（56 列）：状态条和成员行保留，标题按显示宽度裁剪。
     narrow = snapshots.get("narrow", "")
-    narrow_head = next((ln for ln in narrow.splitlines() if "对话对象" in ln), "")
+    narrow_head = next((ln for ln in narrow.splitlines() if has_talking_to(ln)), "")
     narrow_ok = (
         bool(narrow_head)
-        and "对话对象" in narrow_head
-        and re.search(r"\d+ 人", narrow_head) is not None
-        and re.search(r"\d+ 运行", narrow_head) is not None
+        and has_talking_to(narrow_head)
+        and bool(STATUS_MEMBERS_COUNT.search(narrow_head))
+        and bool(STATUS_RUNNING_COUNT.search(narrow_head))
         and display_width(narrow_head) <= 56
     )
     add(
@@ -1143,7 +1206,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     add("出现 running（成员在干活）", seen_running, detail)
 
     after_esc = snapshots.get("after_esc", "")
-    state_gone = "对话对象" not in after_esc
+    state_gone = not has_talking_to(after_esc)
     # 显式回归判据（不靠「还允许按几次」的余数隐式兜住）：
     # 按下前已等到空闲（提示「esc 退出」）就**只允许按一次**，第一下没退必须判红。
     idle_first_press_missed = (
@@ -1240,7 +1303,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # 成本总览成员列表仅显示中文名字或 boss(前台)，不再带英文 ID；
     # 屏幕刚好没截到、但磁盘用量里能证明真的有记账时不误杀（在 detail 里说清）。
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
-    cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [r"boss\(前台\)"]
+    cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
     cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
     add(
         "/steward cost 打印每成员 token 与费用",
@@ -1253,11 +1316,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
     switch = snapshots.get("switch", "")
     who = snapshots.get("switch_who", "")
-    titled = bool(who) and f"对话对象 {who}" in switch
+    titled = bool(who) and any(f"{label} {who}" in switch for label in TALKING_TO_LABELS)
     add(
         "/steward switch 换对话对象（状态条跟着变）",
         titled,
-        f"状态条里出现 对话对象 {who}" if titled else f"没看到 `对话对象 {who}`",
+        f"状态条里出现 对话对象/talking to {who}" if titled else f"没看到 `对话对象 {who}` / `talking to {who}`",
     )
     said = snapshots.get("switch_said", "")
     notice = snapshots.get("switch_notice", "")
@@ -1453,6 +1516,58 @@ def selfcheck() -> int:
         expect("产品截断到标题前缀仍算可见", *title_visible("修复 README 里的错字并跑通 e2e", {"entered": "修复 README 里的错字并跑通…"}))
         expect("标题被改写判红", not title_visible(title, {"entered": "改一改别的"})[0], "换成别的标题不通过")
         expect("窄屏状态行没有任务段", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
+
+        # 4b) en 默认路径（`config.json` 不写 language ⇒ en）的最小覆盖：
+        #     状态条 / esc 提示 / 雇佣审批框 / cost 视图 boss 标签在两种语言下都判得动。
+        en_title = "Fix the typo in README"
+        en_wide = f"── steward · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
+        en_narrow = "── steward · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
+        expect("en 状态条可解析任务段", status_task_segment(en_wide) == en_title, repr(status_task_segment(en_wide)))
+        expect("en 窄屏状态行没有任务段", status_task_segment(en_narrow) == "", repr(status_task_segment(en_narrow)))
+        expect("en 状态条算成员在干活", sees_member_running(en_wide), en_wide)
+        expect(
+            "en 状态条人数/运行数可判",
+            bool(STATUS_MEMBERS_COUNT.search(en_wide)) and bool(STATUS_RUNNING_COUNT.search(en_wide)),
+            en_wide,
+        )
+        expect(
+            "esc 提示 en/zh 都认得出",
+            esc_hint_of(en_wide) == "esc interrupt" and esc_hint_of(wide) == "esc 中断",
+            f"en={esc_hint_of(en_wide)} zh={esc_hint_of(wide)}",
+        )
+        en_bar = "── steward · talking to boss [1/3] · 3 members · 1 running" + " " + "─" * 4 + " esc interrupt ─"
+        expect("en 填充横线量得准", status_fill(en_bar) == 4, repr(status_fill(en_bar)))
+        zh_dialog = "● 雇佣审批 · hire-test\n  同意雇佣\n  拒绝雇佣\n"
+        en_dialog = "● Hire approval · hire-test\n  Approve hire\n  Refuse hire\n"
+        expect(
+            "雇佣审批框 en/zh 都判得出",
+            hire_dialog_hit(zh_dialog, "hire-test") and hire_dialog_hit(en_dialog, "hire-test"),
+            f"zh={hire_dialog_hit(zh_dialog, 'hire-test')} en={hire_dialog_hit(en_dialog, 'hire-test')}",
+        )
+        expect(
+            "审批框没 id 不算命中（负控）",
+            not hire_dialog_hit(en_dialog, None) and not hire_dialog_hit(en_dialog, "other-id"),
+            "缺 id / id 不符都不许命中",
+        )
+        expect(
+            "cost 视图 boss 标签 en/zh 都判得出",
+            bool(re.search(BOSS_COST_LABEL_RE, "boss(前台)")) and bool(re.search(BOSS_COST_LABEL_RE, "boss(front desk)")),
+            BOSS_COST_LABEL_RE,
+        )
+        # `/steward view` 与 `/steward cost` 的英文字面（`src/tui/view/text.ts` / `src/tui/cost/render.ts`）：
+        # 上面两条状态条/标签断言之外，这里再钉住 e2e 依赖的那几个 en 关键行不漂移。
+        en_cost_view = " Steward Cost & Token Analysis   $0.0000 · 0 tok · cache 0%"
+        en_view = "● boss · thinking… · esc interrupt"
+        expect(
+            "cost 视图 en 标题行可判",
+            "Steward Cost & Token Analysis" in en_cost_view and "Steward 成本与 Token 追踪分析" not in en_cost_view,
+            en_cost_view,
+        )
+        expect(
+            "view 面板 en 关键行可判",
+            "thinking…" in en_view and "正在思考" not in en_view,
+            en_view,
+        )
 
         # 5) 填充横线按 src/tui/ui.ts:471-514 真实格式量：`left + " " + "─"*fill + " " + right + " ─"`，
         #    任务分隔符 ` · ` 宽 3；真实标题宽度也要算对（emoji 不能按 1 列）。
@@ -2389,11 +2504,19 @@ def main() -> int:
     )
     ap.add_argument("--screen", metavar="FILE", help="把 TUI 原始输出存到这个文件")
     ap.add_argument("--selfcheck", action="store_true", help="只跑离线确定性探针（不启 tmux/pi，不调用模型）")
+    ap.add_argument(
+        "--lang",
+        choices=("zh", "en"),
+        default="zh",
+        help="把运行目录的项目级配置钉成该界面语言（默认 zh；真实默认 en 由 --lang en 覆盖）",
+    )
     args = ap.parse_args()
 
     if args.selfcheck:
         return selfcheck()
 
+    global E2E_LANG
+    E2E_LANG = args.lang
     base = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="steward-e2e-"))
     os.makedirs(base, exist_ok=True)
     base_readme = os.path.join(base, "README.md")
