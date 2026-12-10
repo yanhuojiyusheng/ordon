@@ -1,7 +1,7 @@
 /**
- * `view-*.test.ts` 共用的非测试夹具：假主题、团队快照、假时钟。
+  * Shared non-test fixtures for `view-*.test.ts`: fake theme, team snapshot, fake clock.
  *
- * 只放跨文件复用的东西；单个测试内部的小工坊仍写在各测试文件里。
+  * Only cross-file reusable pieces live here; one-off local helpers stay in their own test file.
  */
 
 import { vi } from "vitest";
@@ -13,17 +13,17 @@ import type { StewardViewComponent } from "../../src/tui/view/view.js";
 
 export type { RenderState, TUI, SnapshotSource, Team };
 
-/** 测试喉：把结构化假报文一次性收窄成产品类型，避免逐字段补类型。 */
+/** Test throat: narrow a structured fake payload to product types in one place instead of typing every field. */
 export function dev<T>(value: unknown): T {
 	return value as unknown as T;
 }
 
-/** 按位取项：`noUncheckedIndexedAccess` 下把「数组第 i 项」收窄成确定元素。 */
+/** Indexed access: under `noUncheckedIndexedAccess`, narrow "the i-th array item" to a definite element. */
 export function nth<T>(items: readonly T[], index: number): T {
 	return items[index] as T;
 }
 
-/** 取首/末项：测试里大量「第一行/最后一行」断言，避免 `noUncheckedIndexedAccess` 噪音。 */
+/** First/last item: the tests assert "first row / last row" a lot, avoiding `noUncheckedIndexedAccess` noise. */
 export function first<T>(items: readonly T[]): T {
 	return items[0] as T;
 }
@@ -32,15 +32,15 @@ export function last<T>(items: readonly T[]): T {
 	return items[items.length - 1] as T;
 }
 
-/** 只读窥探私有字段/内部态：`peek<{ tasksCursor: number }>(comp).tasksCursor`。 */
+/** Read-only peek at private fields / internal state: `peek<{ tasksCursor: number }>(comp).tasksCursor`. */
 export function peek<T>(target: unknown): T {
 	return target as unknown as T;
 }
 
-/** randomUUID 输出形状：`xxxxxxxx-xxxx-…`（8-4-4-4-12 hex）。 */
+/** randomUUID output shape: `xxxxxxxx-xxxx-...` (8-4-4-4-12 hex). */
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** 组件实际接受的主题形状（测试只用到 `appearance` / `getFgAnsi` / `getColorMode`）。 */
+/** The theme shape the component actually accepts (the test only uses `appearance` / `getFgAnsi` / `getColorMode`). */
 export type ViewTheme = ConstructorParameters<typeof StewardViewComponent>[1];
 
 export function fakeTheme(appearance = "dark"): ViewTheme {
@@ -184,8 +184,8 @@ export interface MockClock {
 }
 
 /**
- * 假时钟：包装 `vi.useFakeTimers()`，记下每次 `setTimeout` 排期与 `clearTimeout` 回收，
- * 让「限频重试间隔 / dispose 撤定时器」这类断言能直接看排期表。
+  * Fake clock: wraps `vi.useFakeTimers()`, recording every `setTimeout` schedule and `clearTimeout` cancellation, so
+  * assertions about rate-limited retry intervals / dispose clearing timers can read the schedule table directly.
  */
 export function useMockTimers({ now = 1000 }: { now?: number } = {}): MockClock {
 	vi.useFakeTimers({ now });

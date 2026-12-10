@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { dev, fakeTheme, last, makeSnapshotSource, makeTeamFixture, nth, peek, type RenderState, type SnapshotSource, type Team, type TUI } from "./_view-helpers.js";
 
-/** 组件私有态：测试要直接看光标/页签/最近布局，产品不暴露。 */
+/** Component-private state: the test reads cursor / tab / latest layout directly, which the product does not expose. */
 interface PanelInternals {
 	lastLayout: { cards: Array<{ id: string; rect: { x: number; y: number } }>; deptArea: { y: number } };
 	tasksCursor: number;
@@ -31,7 +31,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 		tasksDetail: { tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: true },
 		memberDetail: { detailId: "m1" },
 	};
-	// 每个词组都必须是「键 + 空格 + 完整说明」，白名单即唯一合法全集。
+	// Every phrase must be "key + space + full label"; the whitelist is the only legal set.
 	const allowed: Record<string, string[]> = {
 		main: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "←→ 翻页", "↑↓ 滚动", "h 帮助"],
 		tasks: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "Enter 详情", "q 关闭", "h 帮助"],
@@ -39,8 +39,8 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 		memberDetail: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
 	};
 	const exitKey: Record<string, string> = { main: "Esc 关闭", tasks: "Esc/k 返回主图", tasksDetail: "Esc/q 返回列表", memberDetail: "Esc/q 返回" };
-	// 列界实测（w 与 22 行高的浮层可达性联动）：w < 28 列连帮助浮层都画不出，
-	// 此时底栏不广告 `h`，详情页的 `q`（返回上一层）直接并进必留项；28 列起才出现 `h 帮助`。
+	// Column-bound measurement (coupled with overlay reachability at height 22): below 28 columns not even the help overlay can be drawn,
+	// so the bottom bar does not advertise `h`, and the detail page's `q` (back one level) folds into the mandatory set; `h Help` appears only from 28 columns on.
 	const expected: Record<string, Record<number, string[]>> = {
 		main: {
 			20: ["Esc 关闭"],
@@ -92,7 +92,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 		const lines = renderViewLines(snap, layout, palette, dev<RenderState>({ lang: "zh", ...base, ...states[name] }));
 		const bar = stripTerminalSequences(last(lines));
 		expect(visibleWidth(bar), `${name} w=${w} 底栏宽度应为 ${w}，实际 ${visibleWidth(bar)}`).toBe(w);
-		// 掐掉外框与右侧补白，再按分隔符切词组；任何残留（如 `h 帮助-+`）都会原样暴露。
+		// Trim the frame and right-hand padding, then split phrases by the separator; any leftover (e.g. `h Help-+`) is exposed verbatim.
 		return bar.slice(1, -1).replace(/[─-]+$/, "").replace(/^[─-]+/, "").split(" · ").map((g) => g.trim()).filter((g) => g.length > 0);
 	};
 
@@ -103,8 +103,8 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 			expect(got.length, `${name} w=${w} 应保留 ${want.length} 个词组，实际 ${got.length}：${got.join(" | ")}`).toBe(want.length);
 			for (let i = 0; i < want.length; i++) expect(got[i], `${name} w=${w} 第 ${i + 1} 个词组应为「${want[i]}」，实际「${got[i]}」：${got.join(" | ")}`).toBe(want[i]);
 		}
-		// 逐列扫：任何宽度下每个词组都必须完整命中白名单、退出键恒在、保留集合随宽度单调增大；
-		// 且 `h 帮助` 的出现必须与帮助浮层真能画出严格同步（w < 28 时广告 h 会被判不合格）。
+		// Sweep every column width: each phrase must hit the whitelist, the exit key must always be present, the kept set must grow monotonically with width;
+		// and `h Help` may only appear in exact sync with the overlay actually being drawable (advertising h below 28 columns counts as a failure).
 		let prev = new Set<string>();
 		for (let w = 20; w <= 90; w++) {
 			const got = bottomGroups(name, w);
@@ -117,7 +117,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 			prev = cur;
 		}
 	}
-	// 宽屏 130 列保持固定顺序（已移除空格连线）。
+	// Wide 130 columns keeps a fixed order (the space-connection overlay is gone).
 	const wide = bottomGroups("main", 130);
 	const fixed = ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "h 帮助"];
 	expect(fixed.every((group, i) => wide[i] === group), `宽屏底栏顺序应一致：${wide.join(" | ")}`).toBeTruthy();
@@ -152,7 +152,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 		const lines = comp.render(w).map((line) => stripTerminalSequences(line));
 		return last(lines).slice(1, -1).replace(/[─-]+$/, "").replace(/^[─-]+/, "").trim();
 	};
-	// 窄宽下浮层标题会被省略号截断，用不会被截掉的「任意键关」判定浮层是否真的画出来。
+	// Narrow widths truncate the overlay title with an ellipsis, so use the never-truncated "any key closes" line to tell whether the overlay is really drawn.
 	const helpShown = (w: number) => plain(w).includes("任意键关");
 	const immersive = ["main", "tasks", "tasksDetail", "memberDetail"];
 	const enter: Record<string, () => void> = {
@@ -164,7 +164,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 		},
 		memberDetail: () => comp.handleInput("\r"),
 	};
-	// 每个页面各自挑一个「一定会有可观察副作用」的键，用来证明按键没被隐形帮助吞掉。
+	// Each page picks one key with a guaranteed observable side effect, proving the keypress is not swallowed by the invisible help layer.
 	const probe: Record<string, () => boolean> = {
 		main: () => {
 			feed.prefs.filter = "all";
@@ -186,7 +186,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 	};
 	for (const name of immersive) {
 		for (const w of [22, 26, 27, 28]) {
-			// 每轮都从干净的主图状态出发，进入对应页面后再测帮助可见性与按键行为。
+			// Start from a clean main-map state each round, then measure help visibility and key behaviour after entering that page.
 			comp.handleInput("\x1b");
 			comp.handleInput("\x1b");
 			comp.handleInput("\x1b");
@@ -196,7 +196,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 			if (w < 28) {
 				expect(!barText.includes("h 帮助"), `${name} w=${w} 浮层画不出时底栏不应广告 h 帮助：${barText}`).toBeTruthy();
 				expect(!barText.includes("q 关闭"), `${name} w=${w} 详情页不应把 q 当成「关闭」广告：${barText}`).toBeTruthy();
-				// 按 h 不该打开一个看不见的浮层；随后的按键必须真正生效（证明没被吞）。
+				// h must not open an invisible overlay; the following keypress must really take effect (proving it was not swallowed).
 				comp.handleInput("h");
 				expect(!helpShown(w), `${name} w=${w} 按 h 不应进入不可见的帮助状态`).toBeTruthy();
 				expect(dev<() => boolean>(probe[name])(), `${name} w=${w} 隐形帮助不得吞掉下一次按键：${bar(w)}`).toBeTruthy();
@@ -204,14 +204,14 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 				expect(barText.includes("h 帮助"), `${name} w=28 浮层可画时底栏应广告 h 帮助：${barText}`).toBeTruthy();
 				comp.handleInput("h");
 				expect(helpShown(28), `${name} w=28 按 h 应打开帮助浮层`).toBeTruthy();
-				// 浮层打开后任意键只关闭浮层，不触发该键本身。
+				// With the overlay open, any key only closes the overlay and does not trigger that key's own action.
 				comp.handleInput("f");
 				expect(!helpShown(28) && feed.prefs.filter === "all", `${name} 浮层打开时第一键只关闭浮层`).toBeTruthy();
 				expect(dev<() => boolean>(probe[name])(), `${name} 关闭浮层后的下一键应正常生效`).toBeTruthy();
 			}
 		}
 	}
-	// 宽屏打开帮助后收窄到 27 列：浮层画不出来，状态必须自动收起，下一次按键仍生效。
+	// Open help on a wide screen then narrow to 27 columns: the overlay cannot be drawn, the state must auto-collapse, and the next keypress still works.
 	comp.handleInput("\x1b");
 	comp.handleInput("\x1b");
 	comp.handleInput("\x1b");
@@ -224,9 +224,9 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 	comp.handleInput("f");
 	expect(feed.prefs.filter, "收窄后留下的隐形帮助不得吞掉下一次按键").toBe("no-system");
 
-	// 详情页 q 与 Esc 一致：都是「返回上一层」，不是关闭视图。
-	// 主图上的 Esc/q 会关闭视图（closed 会涨），所以只看按 q / Esc 前后的增量。
-	// 之前若干轮的 Esc 已在主图上关过视图（closed 会涨），这里只看按 q / Esc 前后的增量。
+	// Detail page: q behaves like Esc, both mean "back one level", not "close the view".
+	// Esc/q on the main map do close the view (closed increases), so only look at the delta around pressing q / Esc.
+	// Earlier rounds already closed the view from the main map with Esc (closed increases); here only the delta around pressing q / Esc matters.
 	comp.handleInput("q");
 	comp.handleInput("\x1b");
 	comp.handleInput("\t");
@@ -240,7 +240,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 	comp.handleInput("\x1b");
 	expect(bar(27).includes("Esc 关闭") && closed === qBefore, "详情页按 Esc 也应回到主图").toBeTruthy();
 
-	// 任务面板：q 在列表页才是关闭视图，Esc 是返回主图。
+	// Task panel: on the list page q closes the view, while Esc returns to the main map.
 	comp.handleInput("k");
 	expect(bar(27).includes("Esc/k 返回主图"), `任务列表底栏应为「Esc/k 返回主图」：${bar(27)}`).toBeTruthy();
 	comp.handleInput("\x1b");
@@ -271,7 +271,7 @@ it("view：流水线主日志缺尾换行时自动补分隔，28 列帮助浮层
 		const summaries = feed2.allMessages().map((m) => m.summary);
 		expect(summaries.includes("旧消息") && summaries.includes("新消息"), `缺尾换行追加后两条消息都应可读：${JSON.stringify(summaries)}`).toBeTruthy();
 
-		// 28 列下帮助浮层（boxW=24）右边框 `│` 不得被文字覆盖。
+		// At 28 columns the overlay's right border `│` must not be overwritten by text.
 		const snap = buildViewSnapshot(makeSnapshotSource(makeTeamFixture(0, 0)), feed2, {
 			inMode: true,
 			bossCost: 0,
@@ -296,7 +296,7 @@ it("view：流水线主日志缺尾换行时自动补分隔，28 列帮助浮层
 		const plainLines = lines.map((l) => stripTerminalSequences(l));
 		for (let row = geo.y + 1; row < geo.y + geo.boxH - 1; row += 1) {
 			const chars = [...(plainLines[row] ?? "")];
-			// 28 列下帮助浮层每行左右边框列（geo.x 与 geo.x + geo.boxW - 1）都必须是 `│`，绝不被文字覆盖。
+			// At 28 columns every overlay line's left/right border columns (geo.x and geo.x + geo.boxW - 1) must be `│`, never overwritten by text.
 			expect(plainLines[row]?.includes("│"), `帮助浮层第 ${row} 行应含边框：${JSON.stringify(plainLines[row])}`).toBeTruthy();
 			const rightSlice = plainLines[row]?.slice(geo.x, geo.x + geo.boxW) ?? "";
 			expect(chars[geo.x] === "│" && visibleWidth(plainLines[row] ?? "") <= 28 && rightSlice.includes("│"), `28 列帮助浮层边框被破坏：${JSON.stringify(plainLines[row])}`).toBeTruthy();
@@ -368,7 +368,7 @@ it("view：多级树形部门全量展示（不按两级裁剪）、树序排列
 		bossTokens: 0,
 		now: 5000,
 	});
-	// 1) 快照树序：直属 → eng → cache（紧跟父部 eng 后）→ qa，且包含第三级底层员工阿岩（不裁剪）
+	// 1) Snapshot tree order: direct -> eng -> cache (right after its parent eng) -> qa, including the third-level member at the bottom (no pruning)
 	expect(snap.departments.map((d) => d.name).join(","), `视图快照应按完整部门树序排列：${snap.departments.map((d) => d.name).join(",")}`).toBe(",eng,cache,qa");
 	const cacheDept = dev<{ parent?: string; depth: number; pathLabel: string; members: Array<{ name: string }> }>(snap.departments.find((d) => d.name === "cache"));
 	expect(cacheDept?.parent === "eng" && cacheDept?.depth === 2 && cacheDept?.pathLabel === "eng/cache", `子部门视图元数据不完整：${JSON.stringify(cacheDept)}`).toBeTruthy();
@@ -388,17 +388,17 @@ it("view：多级树形部门全量展示（不按两级裁剪）、树序排列
 		arrows: [],
 		lang: "zh",
 	};
-	// 2) 宽屏卡片模式：子部门列头显示树形前缀与父部门标
+	// 2) Wide-screen card mode: sub-department column headers show the tree prefix and parent department tag
 	const wideLayout = computeLayout(snap, 140, 38, { page: 0, scrollY: 0, timelineMode: "hidden" });
 	const widePlain = renderViewLines(snap, wideLayout, palette, dev<RenderState>(baseState)).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(widePlain.includes("└─ cache ↖eng") && widePlain.includes("阿岩"), `宽屏视图应显示子部门层级标与底层员工：\n${widePlain}`).toBeTruthy();
 
-	// 3) 窄屏 list 模式：成员标签显示完整路径 [eng/cache]
+	// 3) Narrow-screen list mode: member labels show the full path [eng/cache]
 	const listLayout = computeLayout(snap, 54, 16, { page: 0, scrollY: 0, timelineMode: "hidden" });
 	const listPlain = renderViewLines(snap, listLayout, palette, dev<RenderState>(baseState)).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(listPlain.includes("[eng/cache]") && listPlain.includes("阿岩"), `窄屏列表模式应显示完整部门路径：\n${listPlain}`).toBeTruthy();
 
-	// 4) 详情面板：显示完整部门路径与上级部门
+	// 4) Detail panel: shows the full department path and the parent department
 	const detailPlain = renderViewLines(snap, wideLayout, palette, dev<RenderState>({ lang: "zh", ...baseState, detailId: "leaf_w" }))
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
@@ -500,21 +500,21 @@ it("view/task-and-wait-trees：k 面板四页签（在途任务树 / 递归等�
 	});
 	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000 });
 
-	// 1) 在途任务树：t-root -> t-l1 -> t-l2a，带完整祖先链与树形前缀
+	// 1) In-flight task tree: t-root -> t-l1 -> t-l2a, with the full ancestor chain and tree prefixes
 	const inflightRows = buildInflightTaskTreeRows(snap);
 	expect(inflightRows.map((r) => `${r.depth}:${r.taskId}`).join(","), `在途任务树顺序与深度错误：${inflightRows.map((r) => `${r.depth}:${r.taskId}`).join(",")}`).toBe("0:t-root,1:t-l1,2:t-l2a");
 	expect(nth(inflightRows, 2).ancestors.map((a) => a.taskId).join("->"), `叶子任务应携带完整祖先面包屑：${JSON.stringify(nth(inflightRows, 2).ancestors)}`).toBe("t-root->t-l1");
 
-	// 2) 等待树：boss -> 林舟(eng) -> 阿岩(eng)，递归展开且标出 edit 工具
+	// 2) Waiting tree: boss -> Lin Zhou (eng) -> Yan (eng), expanded recursively and the edit tool flagged
 	const waitRows = buildWaitingTreeRows(snap);
 	expect(waitRows.map((r) => `${r.depth}:${r.nodeId}`).join(","), `等待树应递归展开 boss -> m1 -> w1：${waitRows.map((r) => `${r.depth}:${r.nodeId}`).join(",")}`).toBe("0:boss,1:m1,2:w1");
 	expect(nth(waitRows, 2).statusNote.includes("edit cache.ts"), `等待树叶子应显示下游实时工具态：${nth(waitRows, 2).statusNote}`).toBeTruthy();
 
-	// 3) 历史树：t-l2b 已结单，但其父任务 t-l1、根任务 t-root 以及同树在途兄弟 t-l2a 均被纳入并标为 live-in-history
+	// 3) History tree: t-l2b already closed, but its parent t-l1, the root t-root and the in-flight sibling t-l2a are all included and marked live-in-history
 	const histRows = buildHistoryTaskTreeRows(snap);
 	expect(histRows.map((r) => `${r.depth}:${r.taskId}:${r.highlight ?? "closed"}`).join(","), `历史树应纳入仍在途的父/根/兄弟任务并做特殊标记：${histRows.map((r) => `${r.depth}:${r.taskId}:${r.highlight ?? "closed"}`).join(",")}`).toBe("0:t-root:live-in-history,1:t-l1:live-in-history,2:t-l2b:closed,2:t-l2a:live-in-history");
 
-	// 4) 渲染四页签与详情页验证
+	// 4) Render all four tabs plus detail-page verification
 	const layout = computeLayout(snap, 130, 32, { page: 0, scrollY: 0, timelineMode: "hidden" });
 	const palette = createPalette(undefined, false, "zh");
 	const renderTab = (tasksTab: string, cursor = 0, detailOpen = false) =>
@@ -550,12 +550,12 @@ it("view/task-and-wait-trees：k 面板四页签（在途任务树 / 递归等�
 });
 
 it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与点击边界保护", () => {
-	// 1) Canvas.withClip 裁剪边界与宽字符截断不越界。
+	// 1) Canvas.withClip clipping bounds and wide-char truncation never overflow.
 	const c = new Canvas(16, 6);
 	c.drawText(0, 0, "HEADER-LINE-KEEP", undefined, 16);
 	c.drawText(0, 5, "FOOTER-LINE-KEEP", undefined, 16);
 	c.withClip({ x: 1, y: 1, w: 14, h: 4 }, () => {
-		// 画一个上下均超出裁剪区的框：顶边(y=0)与底边(y=5)绝不能覆盖页眉页脚。
+		// Draw a box that sticks out above and below the clip region: its top edge (y=0) and bottom edge (y=5) must never cover the header or footer.
 		c.drawBox(2, 0, 10, 6, undefined, { title: " 标题 ", fill: true });
 		c.drawText(4, 2, "中文内容截断测试", undefined, 12);
 	});
@@ -567,7 +567,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 		expect(visibleWidth(line), `裁剪后每行显示宽度仍须严格为 16，实际 ${visibleWidth(line)}`).toBe(16);
 	}
 
-	// 2) 模拟 2 个 7 人部门，逐行滚动 scrollY = 0..maxScrollY，验证局部卡片连续可见且不留整块空白。
+	// 2) Simulate two departments of 7 members each, scrolling line by line with scrollY = 0..maxScrollY, verifying local cards stay continuously visible with no blank block.
 	const team = makeTeamFixture(2, 7);
 	delete team.members.d1;
 	nth(team.departments, 0).name = "修复部";
@@ -586,7 +586,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 	const cardsTop = baseLayout.deptArea.y + 1;
 	const cardsBottom = baseLayout.deptArea.y + baseLayout.deptArea.h;
 
-	// scrollY = 1：首行部长卡(高 7 行)仅顶边滚出 1 行，剩余 6 行必须仍显示在视口顶部，不得整卡消失。
+	// scrollY = 1: the first manager card (7 rows tall) has only its top edge scrolled out by one row; the remaining 6 rows must still start at the top of the viewport, never vanish whole.
 	const layout1 = computeLayout(snap, 120, 36, { page: 0, scrollY: 1, timelineMode: "compact" });
 	const m1Anchor1 = layout1.anchors.get("m1");
 	expect(m1Anchor1?.visible === true && m1Anchor1.rect.y === cardsTop - 1, `scrollY=1 时部长1 应处于局部可见态：${JSON.stringify(m1Anchor1)}`).toBeTruthy();
@@ -608,13 +608,13 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 	expect(nth(lines1, cardsTop + 5).includes("└") && nth(lines1, cardsTop + 5).includes("┘"), `scrollY=1 时 cardsTop+5 行应画出部长卡底边框：${nth(lines1, cardsTop + 5)}`).toBeTruthy();
 	expect(nth(lines1, cardsBottom).startsWith("├"), `底部局部卡片不得越界覆盖时间线顶边框：${nth(lines1, cardsBottom)}`).toBeTruthy();
 
-	// scrollY = 6：仅剩底边框 1 行仍可见；scrollY = 7：完全滚出视口并标记 offscreen="up"。
+	// scrollY = 6: only the bottom border row is still visible; scrollY = 7: fully scrolled out and flagged offscreen="up".
 	const layout6 = computeLayout(snap, 120, 36, { page: 0, scrollY: 6, timelineMode: "compact" });
 	expect(layout6.anchors.get("m1")?.visible, "scrollY=6 时部长1 底边 1 行仍应可见").toBe(true);
 	const layout7 = computeLayout(snap, 120, 36, { page: 0, scrollY: 7, timelineMode: "compact" });
 	expect(layout7.anchors.get("m1")?.visible === false && layout7.anchors.get("m1")?.offscreen === "up", "scrollY=7 时部长1 应完全离屏并标记 up").toBeTruthy();
 
-	// 全程遍历所有 scrollY 位置：行数、列宽、外框、标题行与消息路由均不破损。
+	// Sweep every scrollY position: row count, column widths, frame, title row and message routing all stay intact.
 	const anim = new MessageAnimator("on");
 	const msg = feed.pushMessage({ from: "boss", to: "m1", kind: "assign", summary: "派发任务", ts: 20_000 });
 	anim.enqueue(msg, 20_000, 30);
@@ -647,7 +647,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 		expect(plainHeader.includes("修复部 7人") && plainHeader.includes("审查部 7人"), `scrollY=${sy} 部门标题行应完整保留：${plainHeader}`).toBeTruthy();
 	}
 
-	// 3) 鼠标点击命中保护：scrollY=2 时点击部门标题行不得误中已上滚的部长卡，点击可见区内则应命中。
+	// 3) Click hit protection: at scrollY=2 clicking a department title row must not hit the manager card that already scrolled up, while clicks inside the visible area must hit.
 	const fakeTui = dev<TUI>({ terminal: { rows: 36 }, requestRender() {} });
 	const bridge = dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
 		getSource: () => source,
@@ -755,7 +755,7 @@ it("view/tasks-width：宽屏历史树与在途树按剩余列宽完整展示，
 		}
 	}
 
-	// 窄屏下应安全截断并保留主文本与元信息之间的空格，不破宽。
+	// Narrow screens must truncate safely and keep the space between main text and metadata, never breaking the width.
 	const narrowLayout = computeLayout(snap, 64, 20, { page: 0, scrollY: 0, timelineMode: "hidden" });
 	const narrowRendered = renderViewLines(snap, narrowLayout, palette, { lang: "zh",
 		now: 12_000,
@@ -813,14 +813,14 @@ it("view/tasks-panel：列表实时缩短后 ↑/PageUp 从可见高亮行开始
 	plain();
 	expect(panel(comp).tasksCursor === 2 && selected().includes("任务丙正文"), `三行时下移到末行应选中丙：\n${plain()}`).toBeTruthy();
 
-	// 实时缩短到两行：未按键前渲染只钳显示，光标仍是旧值；第一次 ↑ 应从可见末行弹到前一行。
+	// Shrink live to two rows: before any keypress rendering only clamps the display while the cursor keeps its old value; the first `up` should jump from the visible last row to the one before it.
 	rows = rowsOf(2);
 	plain();
 	expect(panel(comp).tasksCursor, `缩短后未按键盘时光标可保留旧值，等待输入前收敛：${panel(comp).tasksCursor}`).toBe(2);
 	comp.handleInput("\x1b[A");
 	expect(panel(comp).tasksCursor === 0 && selected().includes("任务甲正文"), `缩为两行后第一次 ↑ 不应停在末行，应选中甲：\n${plain()}`).toBeTruthy();
 
-	// 翻页键、PageDown、PageUp 也都从可见高亮行出发：十行末页缩到三行后 PageUp 应回到首行。
+	// Page keys, PageDown and PageUp also start from the visible highlighted row: after the ten-row last page shrinks to three rows, PageUp should return to the first row.
 	rows = rowsOf(10);
 	plain();
 	comp.handleInput("\x1b[6~");
@@ -858,7 +858,7 @@ it("view/tasks-panel：详情目标被实时清空后不再拦截导航输入", 
 	comp.handleInput("2");
 	expect(panel(comp).tasksTab, `详情打开期间数字键应仍由详情态处理：${panel(comp).tasksTab}`).toBe("inflight");
 
-	// 实时报表把列表清空：渲染不再画详情，键盘不能被不可见详情继续截获。
+	// A live report empties the list: rendering no longer draws details, and the keyboard must not be captured by the invisible detail view.
 	rows = [];
 	plain();
 	expect(panel(comp).tasksDetailOpen && !plain().includes("任务详情"), `列表清空后详情不应再绘制：\n${plain()}`).toBeTruthy();

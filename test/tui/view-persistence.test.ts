@@ -6,7 +6,7 @@ import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
 import { dev, nth, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
-/** runtime / feed 私有态：测试直接读在途 promise、工作树单例与时间线绑定。 */
+/** runtime / feed private state: the test reads in-flight promises, the worktree singleton and the timeline binding directly. */
 interface RuntimeInternals {
 	taskPromises: Map<string, Promise<unknown>>;
 	worktrees: { worktreeList: (...args: never[]) => unknown };
@@ -16,7 +16,7 @@ interface FeedInternals {
 	messages: unknown[];
 }
 type RenderViewArgs = Parameters<typeof renderViewLinesImpl>;
-/** 假渲染态常带产品不认识的字段，统一在此闸门收窄成 `RenderState`。 */
+/** Fake render state often carries fields the product does not know; narrow it to `RenderState` at this single gate. */
 function renderViewLines(snap: RenderViewArgs[0], layout: RenderViewArgs[1], palette: RenderViewArgs[2], state: object): string[] {
 	return renderViewLinesImpl(snap, layout, palette, state as unknown as RenderViewArgs[3]);
 }
@@ -46,13 +46,13 @@ it("view/tasks-persistence：在途任务与结单/停止历史跨重启留存�
 
 	try {
 		rt1.start();
-		// 1) m1 → w1 派发并等待回执，完成验收结单（done）。
+		// 1) m1: dispatch a task to w1 and wait for the receipt, then finish and close it (done).
 		const tDone = await rt1.createTask("w1", "修复任务历史记录", "m1");
 		await runtimeInner(rt1).taskPromises.get(tDone.taskId);
 		const finDone = await rt1.finishTask("m1", tDone.taskId, { outcome: "done", summary: "小满已完成修改" });
 		expect(finDone.ok, `m1 验收结单应成功：${finDone.message}`).toBeTruthy();
 
-		// 2) boss → m1 派发并保持在途，再造一个已入账但未结单的任务验证手动 stopWork 落盘历史。
+		// 2) boss -> m1 dispatch left in flight, plus a bookkeeping-only task that never closed, to verify manual stopWork persisting history.
 		let holdM1: (() => void) | undefined;
 		const gate = new Promise<void>((r) => {
 			holdM1 = r;
@@ -70,7 +70,7 @@ it("view/tasks-persistence：在途任务与结单/停止历史跨重启留存�
 		const liveM1 = liveList.find((item) => item.taskId === tInFlight.taskId);
 		expect(liveM1 && liveM1.assigner === "boss" && liveM1.assignerLabel === "boss" && liveM1.target === "m1" && liveM1.targetLabel === "承远", `在途任务应准确记录派活人 → 执行人：${JSON.stringify(liveM1)}`).toBeTruthy();
 
-		// 3) 模拟进程重启：关掉 rt1 并用同一项目目录重启 rt2，核对在途与历史均保留在本地。
+		// 3) Simulate a process restart: stop rt1 and restart rt2 on the same project directory; in-flight and history must both survive locally.
 		dev<() => void>(holdM1)();
 		await runtimeInner(rt1).taskPromises.get(tInFlight.taskId);
 		await rt1.stopAndWait();
@@ -94,7 +94,7 @@ it("view/tasks-persistence：在途任务与结单/停止历史跨重启留存�
 					doneHist.outcome === "done" &&
 					doneHist.summary === "小满已完成修改", `重启后应从 task-history.jsonl 读回完整历史：${JSON.stringify(doneHist)}`).toBeTruthy();
 
-			// 验证手动 stopWork 也会将正在运行（active）的任务计入 stopped 历史。
+			// Verify a manual stopWork also records the currently running (active) task into stopped history.
 			let holdM1Stop: (() => void) | undefined;
 			const gate2 = new Promise<void>((r) => {
 				holdM1Stop = r;
@@ -135,7 +135,7 @@ it("view/snapshot-frame：正常入口每帧只加载一次工作树映射且下
 	let realWorktreeList;
 	try {
 		rt.reload();
-		// 进入正常视图入口前写入一条在途任务；分支故意不写进账本，强制快照回查工作树映射。
+		// Write an in-flight task before entering the normal view; the branch deliberately skips the ledger to force a worktree-mapping lookup in the snapshot.
 		peek<{ tasks: { mutateAssignedTasks: (fn: (tasks: Map<string, unknown>, markDirty: () => void) => void) => void } }>(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.set(activeTask, {
 				taskId: activeTask,
@@ -150,7 +150,7 @@ it("view/snapshot-frame：正常入口每帧只加载一次工作树映射且下
 		});
 
 		realWorktreeList = runtimeInner(rt).worktrees.worktreeList.bind(runtimeInner(rt).worktrees);
-		// 只替身索引读取本身：每次真实快照入口应只经过这里一次；下一帧必须能读回新分支。
+		// Stub only the index read itself: every real snapshot entry must pass through here exactly once; the next frame must read the new branch back.
 		runtimeInner(rt).worktrees.worktreeList = () => {
 			loads += 1;
 			return [{ taskId: activeTask, branch }];
@@ -245,7 +245,7 @@ it("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、�
 	const snapshot = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now });
 	expect(snapshot.tasks.length === 2 && snapshot.taskHistory.length === 1, "快照应携带在途与历史任务").toBeTruthy();
 
-	// 全尺寸渲染不越界（wide / standard / compact / list），涵盖列表态与详情态。
+	// Full-size rendering never overflows (wide / standard / compact / list), covering both list and detail states.
 	const palette = createPalette(fakeTheme("dark"), false, "zh");
 	for (const [label, w, h] of [["wide", 130, 38], ["standard", 100, 30], ["compact", 70, 22], ["list", 46, 16]] as const) {
 		const layout = computeLayout(snapshot, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
@@ -269,7 +269,7 @@ it("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、�
 		}
 	}
 
-	// StewardViewComponent 交互闭环：k 打开 → 看在途流向 → Tab 切历史 → Enter 进详情 → Esc 逐层返回。
+	// StewardViewComponent interaction loop: k opens -> watch in-flight flow -> Tab switches to history -> Enter opens details -> Esc returns level by level.
 	let closed = false;
 	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
 	const comp = new StewardViewComponent(
@@ -322,13 +322,13 @@ it("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、�
 				detailPlain.includes("重构主题配色逻辑") &&
 				detailPlain.includes("颜色校验全部通过"), `任务详情页应保留完整流向、编号与摘要：${detailPlain}`).toBeTruthy();
 
-		comp.handleInput("\x1b"); // 详情 → 任务列表
-		comp.handleInput("\x1b"); // 任务列表 → 主图
+		comp.handleInput("\x1b"); // details -> task list
+		comp.handleInput("\x1b"); // task list -> main map
 		expect(!closed, "逐层 Esc 回到主图时不应直接关闭视图").toBeTruthy();
 		const backPlain = comp.render(110).map((l) => stripTerminalSequences(l)).join("\n");
 		expect(!backPlain.includes("[1] 任务树 (2)"), "关闭任务面板后应回到主图").toBeTruthy();
 
-		// p 快捷键直达 [3] 计划页签，再按 p 收回主图
+		// The p shortcut jumps straight to the [3] plan tab, pressing p again returns to the main map
 		source.bossActivePlan = dev<NonNullable<SnapshotSource["bossActivePlan"]>>(() => ({
 			taskId: "t-boss-root",
 			plan: {
@@ -381,7 +381,7 @@ it("view/replay-bubble：按 r 重放与 timeline 重启恢复保留扩展正文
 	expect(!pushed.summary.includes("【中段核验标记】"), "短 summary 仍保持 ~60 列紧凑口径").toBeTruthy();
 	expect(pushed.detail?.includes("【尾段核验标记】"), `detail 应完整保留长正文：${pushed.detail}`).toBeTruthy();
 
-	// 模拟重启恢复 timeline 后触发 r 键重放。
+	// Simulate a restart restoring the timeline, then trigger the r key replay.
 	const feed2 = new ViewFeed();
 	feed2.attachTimeline(paths.timeline);
 	const restored = feed2.allMessages();
@@ -416,10 +416,10 @@ it("view/animator：排队补位沿用真实路线长度，短路线不再被拉
 	const mk = (i: number) => ({ id: `m-${i}`, ts: 0, from: "boss", fromLabel: "boss", to: `w${i}`, toLabel: `w${i}`, kind: "assign", summary: `t${i}` });
 	for (let i = 0; i < 6; i++) anim.enqueue(dev<Parameters<typeof anim.enqueue>[0]>(mk(i)), 0, 40);
 	expect(anim.tick(10).length, "6 条并发槽应被前 6 条占满").toBe(6);
-	// 第 7 条只走 4 格（飞行 550ms），第 8 条 400 格（封顶 1500ms），都先进队列。
+	// Item 7 travels only 4 cells (550ms flight) and item 8 travels 400 cells (capped at 1500ms); both enter the queue first.
 	anim.enqueue(dev<Parameters<typeof anim.enqueue>[0]>(mk(6)), 20, 4);
 	anim.enqueue(dev<Parameters<typeof anim.enqueue>[0]>(mk(7)), 30, 400);
-	// 前 6 条生命周期 220+1000+500+650=2370ms，补位项在 t=2370 起飞。
+	// The first 6 lifetimes are 220+1000+500+650=2370ms, so the refill item launches at t=2370.
 	const drained = anim.tick(2370).filter((a) => a.msg.id === "m-6" || a.msg.id === "m-7");
 	expect(drained.length, `队列补位后应同时起飞两条款：${drained.map((a) => a.msg.id)}`).toBe(2);
 	const shortLine = anim.tick(2370 + 800).find((a) => a.msg.id === "m-6");
@@ -453,14 +453,14 @@ it("view/detail-scroll：详情日志滚过头后按键立刻有反应，不必�
 		comp.handleInput("\r");
 		const opened = stripTerminalSequences(comp.render(110).join("\n"));
 		expect(opened.includes("第 199 行日志"), `详情页默认停在最新日志：\n${opened.slice(0, 160)}`).toBeTruthy();
-		// 一路 pageUp 到顶（远超上限），每步都按真实循环重渲染。
+		// PageUp all the way to the top (well past the limit), re-rendering through the real loop at every step.
 		for (let i = 0; i < 60; i++) {
 			comp.handleInput("\x1b[5~");
 			comp.render(110);
 		}
 		const top = stripTerminalSequences(comp.render(110).join("\n"));
 		expect(top.includes("第 000 行日志"), `pageUp 到顶应露出最早一行：\n${top.slice(0, 160)}`).toBeTruthy();
-		// 到顶后按一次 pageDown 必须立刻回落；旧实现状态记着超出的偏移，这一下毫无反应。
+		// After reaching the top a single pageDown must fall back immediately; the old implementation kept the overshoot in state and did nothing here.
 		comp.handleInput("\x1b[6~");
 		const back = stripTerminalSequences(comp.render(110).join("\n"));
 		expect(!back.includes("第 000 行日志"), `到顶后按一次 pageDown 应立即离开顶部：\n${back.slice(0, 160)}`).toBeTruthy();
@@ -474,7 +474,7 @@ it("view/timeline-compact：启动压缩在锁内重读落盘，锁被别的进�
 	const { paths } = freshProject("view-timeline-compact");
 	const line = (i: number) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `第 ${i} 条` });
 	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
-	// 另一个 pi 进程：先拿 timeline 锁，再按老写法裸 appendFileSync 往下追加（写盘方不持锁）。
+	// Another pi process: grab the timeline lock, then append with the old bare appendFileSync (the writer does not hold the lock).
 	const holderScript = [
 		"(async () => {",
 		'  const { DatabaseSync } = await import("node:sqlite");',
@@ -514,7 +514,7 @@ it("view/timeline-compact：启动压缩在锁内重读落盘，锁被别的进�
 		});
 		expect(countLines().length, "占锁进程应已追加到 605 行").toBe(605);
 
-		// 锁被占：本次启动必须跳过压缩、不阻塞、不抛错，磁盘内容一字不动。
+		// Lock is taken: this start must skip compaction, never block, never throw, and leave the disk content untouched.
 		const lockedFeed = new ViewFeed();
 		const startedAt = Date.now();
 		lockedFeed.attachTimeline(paths.timeline);
@@ -528,7 +528,7 @@ it("view/timeline-compact：启动压缩在锁内重读落盘，锁被别的进�
 		await new Promise((resolve) => holder.once("exit", resolve));
 	}
 
-	// 锁释放后再启动：压缩只保留最近 500 条，且并发追加进来的 601~605 一条不少。
+	// After the lock is released: compaction keeps only the latest 500 rows, and the concurrently appended 601..605 are all still there.
 	const feed = new ViewFeed();
 	feed.attachTimeline(paths.timeline);
 	const compacted = countLines();
@@ -541,7 +541,7 @@ it("view/timeline-compact：启动压缩在锁内重读落盘，锁被别的进�
 
 it("view/timeline-multifront：两个独立前台写同一 timeline 各 N 条，恢复后必须全量（同 ID 不同消息不得互相吞）", () => {
 	const { paths } = freshProject("view-timeline-multifront");
-	// 两个独立 ViewFeed 同时开着（模拟同一项目里的两个前台），交替追加到同一 timeline.jsonl。
+	// Two independent ViewFeeds open at once (simulating two front-ends on one project), appending alternately to the same timeline.jsonl.
 	const frontA = new ViewFeed();
 	const frontB = new ViewFeed();
 	frontA.attachTimeline(paths.timeline);
@@ -556,15 +556,15 @@ it("view/timeline-multifront：两个独立前台写同一 timeline 各 N 条，
 	restored.attachTimeline(paths.timeline);
 	const all = restored.allMessages();
 	expect(all.length, `两前台各写 10 条，恢复后必须 20 条，实际 ${all.length}：${all.map((one) => `${one.id}/${one.summary}`).join(", ")}`).toBe(20);
-	// 每条原文都还在：既不因 ID 碰撞被吞，也不能出现重复副本。
+	// Every original line survives: none swallowed by an ID collision and no duplicate copies.
 	const texts = all.map((one) => one.summary);
 	expect(texts.filter((one) => one.startsWith("A-")).length, `A 前台的 10 条应全在，实际 ${texts.filter((one) => one.startsWith("A-")).length}`).toBe(10);
 	expect(texts.filter((one) => one.startsWith("B-")).length, `B 前台的 10 条应全在，实际 ${texts.filter((one) => one.startsWith("B-")).length}`).toBe(10);
 	expect(texts.length, `恢复结果不得出现重复副本：${texts.join(", ")}`).toBe(new Set(texts).size);
-	// 落盘顺序（按 ts 排序）也要完整，不能因为去重把中间那段整段丢掉。
+	// The on-disk order (sorted by ts) stays complete too; dedup must never drop the middle chunk entirely.
 	expect(all.every((one, i) => i === 0 || nth(all, i - 1).ts <= one.ts), "恢复顺序应按写入顺序保持递增").toBeTruthy();
 
-	// 重启后再追加：ID 仍必须与磁盘已有记录不撞车。
+	// Append after a restart: IDs must still not collide with records already on disk.
 	const again = restored.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "talk", summary: "C-0", ts: 5000 }));
 	expect(!all.some((one) => one.id === again.id), `重启后新消息 ID 不得与历史记录撞车，实际 ${again.id}`).toBeTruthy();
 });
@@ -575,7 +575,7 @@ it("view/timeline-id-unique：同毫秒同内容双写入者落盘必须两个�
 	const frontB = new ViewFeed();
 	frontA.attachTimeline(paths.timeline);
 	frontB.attachTimeline(paths.timeline);
-	// 两个独立写入者在同一毫秒发出完全相同的一条消息：ID 仍必须彼此不同（前缀区分写入者）。
+	// Two independent writers emit an identical message in the same millisecond: the IDs must still differ (the prefix distinguishes the writer).
 	const payload = dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", taskId: "t-x", summary: "同一毫秒同内容", ts: 2000 });
 	const a = frontA.pushMessage(payload);
 	const b = frontB.pushMessage(payload);
@@ -584,22 +584,22 @@ it("view/timeline-id-unique：同毫秒同内容双写入者落盘必须两个�
 	expect(lines.length, `磁盘必须是两行，实际 ${lines.length} 行`).toBe(2);
 	const ids = lines.map((one) => JSON.parse(one).id);
 	expect(ids.length === 2 && nth(ids, 0) !== nth(ids, 1), `磁盘两行的 ID 必须不同，实际 ${ids.join(", ")}`).toBeTruthy();
-	// 重启后两条都在，且不被内容去重合并。
+	// After a restart both are present and not merged away by content dedup.
 	const restored = new ViewFeed();
 	restored.attachTimeline(paths.timeline);
 	const all = restored.allMessages();
 	expect(all.length, `重启后必须保留两条（同内容不同 ID 不得被合并），实际 ${all.length}`).toBe(2);
 	expect(nth(all, 0).id, `恢复的两条 ID 必须不同：${all.map((one) => one.id).join(", ")}`).not.toBe(nth(all, 1).id);
 	expect(all.every((one) => one.summary === "同一毫秒同内容"), `两条内容应都保留原文：${all.map((one) => one.summary).join(", ")}`).toBeTruthy();
-	// 注：内存副本 vs 落盘副本的合并分支要首次 attach 才走得到（同路径二次 attach 会提前 return），
-	// 真正的覆盖见 view/timeline-memory-merge。
+	// Note: the in-memory-copy vs on-disk-copy merge branch is only reachable on the first attach (a second attach on the same path returns early);
+	// the real coverage lives in view/timeline-memory-merge.
 });
 
 it("view/timeline-identity-nul-split：分隔符藏在字段内的两条不同记录不得被编成同一内容键（从磁盘读入必须两条都保留）", () => {
 	const { paths } = freshProject("view-timeline-identity-nul");
 	const rec = (o: unknown) => JSON.stringify(o);
-	// 一对「拼分隔符才会撞」的记录：id/ts/summary 全同，只有 NUL 落在 from/to 的不同位置。
-	// 用 `\u0000` 拼接时两条会得到完全相同的键，读盘只剩 1 条；JSON 编码必须能区分。
+	// A pair that only collides when concatenating a separator: id/ts/summary are all equal and only a NUL sits at a different from/to position.
+	// Joined with `\u0000` the two records produce the very same key and only one survives a read; JSON encoding must keep them distinct.
 	const a = { id: "m-1", ts: 1000, from: "a\u0000b", to: "c", kind: "assign", summary: "同刻同正文" };
 	const b = { id: "m-1", ts: 1000, from: "a", to: "b\u0000c", kind: "assign", summary: "同刻同正文" };
 	mkdirSync(dirname(paths.timeline), { recursive: true });
@@ -617,9 +617,9 @@ it("view/timeline-migration-copy：真实迁移副本（同一条记录在旧日
 	const { paths } = freshProject("view-timeline-migration-copy");
 	const legacy = `${paths.timeline}.legacy.jsonl`;
 	const rec = (o: unknown) => JSON.stringify(o);
-	// 真实迁移场景：同一条记录被逐字段原样拷到新位置，旧位置也还在。
+	// Real migration scenario: one record copied field by field into a new position while the old one remains.
 	const migrated = { id: "m-3", ts: 1234, from: "boss", to: "w1", kind: "assign", taskId: "t-mig", summary: "迁移那条", detail: "带扩展正文的那条" };
-	// 再加一条只在旧位置、一条只在新位置，确认归并没有把无关记录一起吞掉。
+	// Add one record that only exists in the old position and one that only exists in the new one, confirming the merge does not swallow unrelated records.
 	const legacyOnly = { id: "m-4", ts: 1300, from: "w1", to: "boss", kind: "report", taskId: "t-mig", summary: "只在旧位置" };
 	const currentOnly = { id: "m-5", ts: 1400, from: "boss", to: "w1", kind: "finish", taskId: "t-mig", summary: "只在新位置" };
 	mkdirSync(dirname(paths.timeline), { recursive: true });
@@ -636,24 +636,24 @@ it("view/timeline-migration-copy：真实迁移副本（同一条记录在旧日
 
 it("view/timeline-memory-merge：attach 前内存里已有的记录与落盘副本归并成一条，仅存在于内存的记录也不丢", () => {
 	const { paths } = freshProject("view-timeline-memory-merge");
-	// 先不绑路径，直接在内存里造两条记录：A 稍后也落盘（同一条记录两份拷贝），B 只在内存里有。
+	// Without binding a path first, create two records in memory: A is later also persisted (two copies of one record) while B only exists in memory.
 	const feed = new ViewFeed();
 	const inMemoryA = feed.pushMessage({ from: "boss", to: "w1", kind: "assign", taskId: "t-m", summary: "内存里先有的那条", ts: 1000 });
 	const inMemoryB = feed.pushMessage({ from: "w1", to: "boss", kind: "report", taskId: "t-m", summary: "只在内存里有那条", ts: 1500 });
 	expect(feedInner(feed).timelineFile, "首次 attach 之前不应有绑定路径（夹具前提）").toBe(undefined);
 	expect(feed.allMessages().length, `attach 前内存应有 2 条，实际 ${feed.allMessages().length}`).toBe(2);
-	// 把 A 逐字段相同地落到磁盘，然后才首次 attach 同一路径：走「内存副本 vs 落盘副本」合并分支。
+	// Persist A field by field identically, then attach the same path for the first time: this enters the in-memory-copy vs on-disk-copy merge branch.
 	mkdirSync(dirname(paths.timeline), { recursive: true });
 	writeFileSync(paths.timeline, `${JSON.stringify(inMemoryA)}\n`, "utf8");
 	feed.attachTimeline(paths.timeline);
 	const after = feed.allMessages();
-	// A 只显示一次（贴盘副本与内存副本归并），B 不能因为读盘而被丢掉。
+	// A appears once (on-disk and in-memory copies merged); B must not be dropped because of the disk read.
 	expect(after.length, `A 应只留一条、B 必须保留，实际 ${after.length} 条：${after.map((one) => `${one.id}/${one.summary}`).join(", ")}`).toBe(2);
 	expect(after.filter((one) => one.id === inMemoryA.id && one.summary === "内存里先有的那条").length, `A 的内存副本与落盘副本必须归并成一条，实际 ${after.length} 条：${after.map((one) => `${one.id}/${one.summary}`).join(", ")}`).toBe(1);
 	expect(after.some((one) => one.id === inMemoryB.id), `只在内存里的 B 不得被读盘覆盖丢掉：${after.map((one) => one.id).join(", ")}`).toBeTruthy();
 	expect(feedInner(feed).timelineFile, "attach 后应绑定该路径").toBe(paths.timeline);
 
-	// 归并之后再写一条：与两条旧记录都不同，且继续落盘。
+	// One more write after the merge: distinct from both old records and persisted as usual.
 	const nextOne = feed.pushMessage({ from: "boss", to: "w1", kind: "talk", summary: "归并后新写的一条", ts: 2000 });
 	expect(nextOne.id !== inMemoryA.id && nextOne.id !== inMemoryB.id, `新记录 ID 必须与旧记录不同：${nextOne.id}`).toBeTruthy();
 	expect(feed.allMessages().length, `归并后追加应共 3 条，实际 ${feed.allMessages().length}`).toBe(3);
@@ -665,10 +665,10 @@ it("view/timeline-memory-merge：attach 前内存里已有的记录与落盘副�
 
 it("view/timeline-legacy-bigint-id：读入 m-9007199254740992 这类超大数字 ID 后，新消息 ID 不撞它且可连续写多条", () => {
 	const { paths } = freshProject("view-timeline-bigint-id");
-	const HUGEST = "m-9007199254740992"; // 2^53：Number.MAX_SAFE_INTEGER+1，+1 在 JS 里仍是原值
+	const HUGEST = "m-9007199254740992"; // 2^53: Number.MAX_SAFE_INTEGER+1; adding 1 in JS still yields the same value
 	const rec = (o: unknown) => JSON.stringify(o);
-	// 注意：这类数字在 JS 里做 `+1` 会「粘住」不动（9007199254740992 + 1 === 9007199254740992），
-	// 所以这里手写递增字符串，别用数值加法生成 ID 文案。
+	// Note: `+1` on such a number is stuck in JS (9007199254740992 + 1 === 9007199254740992),
+	// so the increment string is written by hand here; do not build ID text with numeric addition.
 	const oldRecords = Array.from({ length: 3 }, (_, i) => ({
 		id: ["m-9007199254740992", "m-9007199254740993", "m-9007199254740994"][i],
 		ts: 1000 + i,
@@ -685,7 +685,7 @@ it("view/timeline-legacy-bigint-id：读入 m-9007199254740992 这类超大数�
 	expect(loaded.length === 3 && nth(loaded, 0).id === HUGEST, `旧超大数字 ID 必须原样只读兼容读入：${loaded.map((one) => one.id).join(", ")}`).toBeTruthy();
 	expect(Number(HUGEST.slice(2)) + 1, "夹具前提：该数字 +1 在 JS 里仍是原值（旧序号推导必然撞号）").toBe(Number(HUGEST.slice(2)));
 
-	// 同一实例连续写多条：ID 全部是合法 UUID，互不相同，也绝不等于那个超大数字 ID。
+	// Several writes from one instance in a row: every ID is a valid UUID, all distinct, and never equal to that oversized numeric ID.
 	const written = [];
 	for (let i = 0; i < 5; i += 1) {
 		written.push(feed.pushMessage({ from: "boss", to: "w1", kind: "talk", summary: `新记录 ${i}`, ts: 4000 + i }));
@@ -705,9 +705,9 @@ it("view/timeline-legacy-dedupe：旧位置迁移副本按内容去重（同一�
 	const { paths } = freshProject("view-timeline-legacy-dedupe");
 	const legacy = `${paths.timeline}.legacy.jsonl`;
 	const rec = (o: unknown) => JSON.stringify(o);
-	// 同一条记录同时留在旧位置与新位置（迁移时的拷贝）：只应显示一次。
+	// One record sitting in both the old and new positions (a copy made during migration): it should appear exactly once.
 	const shared = { id: "m-1", ts: 1000, from: "boss", to: "w1", kind: "assign", taskId: "t-a", summary: "迁移前那一条" };
-	// 旧位置独有的一条，且数字 ID 与新位置另一条撞车（内容完全不同）：两条都必须保留。
+	// A record only in the old position whose numeric ID collides with a completely different record in the new position: both must survive.
 	const legacyOnly = { id: "m-2", ts: 1100, from: "w1", to: "boss", kind: "report", summary: "只有旧位置有" };
 	const currentSameId = { id: "m-2", ts: 1200, from: "boss", to: "w2", kind: "assign", summary: "只有新位置有" };
 	writeFileSync(legacy, `${rec(shared)}\n${rec(legacyOnly)}\n`, "utf8");
@@ -720,7 +720,7 @@ it("view/timeline-legacy-dedupe：旧位置迁移副本按内容去重（同一�
 	expect(texts.includes("只有旧位置有") && texts.includes("只有新位置有"), `同 ID 的两条不同消息都必须保留：${texts.join(", ")}`).toBeTruthy();
 	expect(!readFileSync(legacy, "utf8").includes("只有新位置有"), "旧位置文件不得被改写").toBeTruthy();
 
-	// 旧碰撞记录里 detail / ok 不同也是两条不同消息，内容身份必须能区分，不能合并成一条。
+	// Old colliding records also differ in detail / ok, so they are two distinct messages; content identity must tell them apart instead of merging.
 	const legacy2 = `${paths.timeline}.legacy2.jsonl`;
 	const clashBase = { id: "m-7", ts: 1500, from: "boss", to: "w1", kind: "receipt", summary: "同一句摘要" };
 	writeFileSync(legacy2, `${rec({ ...clashBase, ok: true, detail: "长正文甲" })}\n${rec({ ...clashBase, ok: false, detail: "长正文乙" })}\n`, "utf8");
@@ -738,8 +738,8 @@ it("view/timeline-compact：压缩读盘之后、rename 之前到达的并发追
 	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
 	const feed = new ViewFeed();
 	let drained = 0;
-	// 注入点落在「本轮读盘 + 裁剪写完 tmp」之后、「补读磁盘尾巴」之前：这里追加等于
-	// 另一进程正好在 read→rename 窗口里写了一行（写方不持锁，压缩侧只能靠补读兜住）。
+	// The injection point falls after "read + trimmed write to tmp" and before "re-read the disk tail": an append here equals
+	// another process writing a line inside the read->rename window (the writer holds no lock, so the compacting side can only catch it by re-reading).
 	feed.compactDrainHook = () => {
 		drained += 1;
 		appendFileSync(paths.timeline, `${line(601)}\n${line(602)}\n`, "utf8");
@@ -763,7 +763,7 @@ it("view/timeline-compact：rename 失败只清理本次 tmp，原目标不动�
 	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
 	const feed = new ViewFeed();
 	let hooked = 0;
-	// 注入点在 rename 前一瞬：把目标换成目录，制造可重复的 rename 失败。
+	// Injected right before rename: replace the target with a directory to force a reproducible rename failure.
 	feed.compactRenameHook = () => {
 		hooked += 1;
 		rmSync(paths.timeline);
@@ -789,7 +789,7 @@ it("view/timeline-compact：tmp 写好之后补读/追加抛错也要清掉本�
 	let hooked = 0;
 	feed.compactDrainHook = () => {
 		hooked += 1;
-		// tmp 已经写成功，此刻补读/追加/钩子抛错：旧 helper 认为「没创建」，tmp 会残留。
+		// tmp is already written; if the re-read / append / hook throws now, the old helper thinks "nothing was created" and the tmp file leaks.
 		throw new Error("补读失败");
 	};
 	try {
@@ -816,11 +816,11 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 	const startedFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `started-${i}`));
 	const doneFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `done-${i}`));
 	const stallFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `stall-${i}`));
-	// 夹具窗口预算：独立于生产 `withFileLock` 的 5s 追加锁等待（`src/project/lock.ts:50`），
-	// 3000ms 自旋 + 400ms 宽窗 = 持锁最多 3400ms，明显小于 5000。
-	// 预算内没到齐就立刻释放压缩锁并点名判红，绝不让早到的写者撞上生产锁超时后的无锁写入。
+	// Fixture window budget: independent of the production `withFileLock` 5s append-lock wait (`src/project/lock.ts:50`),
+	// 3000ms spin + 400ms wide window = at most 3400ms holding the lock, clearly below 5000.
+	// If not all writers arrive within the budget, release the compaction lock immediately and fail by name, so an early writer never hits lockless writes after the production lock times out.
 	const WINDOW_BUDGET_MS = 3_000;
-	// 子进程直跑 `src/` 最新源码（`--experimental-strip-types` + ts-loader），不依赖任何编译产物。
+	// Child processes run the latest `src/` sources directly (`--experimental-strip-types` + ts-loader), with no build artifacts.
 	const loaderPath = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 	const feedUrl = new URL("../../src/tui/view/feed.ts", import.meta.url).href;
 	const childScript = [
@@ -834,10 +834,10 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 		"const bornAt = Date.now();",
 		"const feed = new ViewFeed();",
 		"feed.attachTimeline(timeline);",
-		// attach 完成必须显式上报：父进程收齐 8 份 ready 才写种子并开窗，不再靠 sleep 猜谁已经 attach 完；
-		// 文件内容记本路真实 attach 耗时（失败时点名用）。
+		// Attach completion must be reported explicitly: the parent writes the seed and opens the window only after all 8 ready files arrive, instead of guessing with sleeps;
+		// the file content records each path's real attach time (for naming failures).
 		"writeFileSync(readyFile, String(Date.now() - bornAt));",
-		// 仅夹具用：制造「某一路迟迟不进窗口」的负控场景（验证夹具预算能点名判红而不是挂起）。
+		// Fixture-only: the negative control where one path never reaches the window (proving the fixture budget fails by name instead of hanging).
 		"if (lateMs > 0 && tag === lateTag) {",
 		"  writeFileSync(stallFile, String(lateMs));",
 		"  await new Promise((resolve) => setTimeout(resolve, lateMs));",
@@ -845,16 +845,16 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 		"const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);",
 		"const spin = (path, limitMs) => { const t0 = Date.now(); while (!existsSync(path)) { if (Date.now() - t0 > limitMs) return false; sleepSync(5); } return true; };",
 		"if (!spin(windowFile, 10_000)) { process.exit(3); }",
-		// 进窗口先打标记，父进程据此确认 8 路都真的站到了 rename 窗口里（而不是还在启动）。
+		// Mark the entry into the window so the parent can confirm all 8 paths really reached the rename window (rather than still starting up).
 		"writeFileSync(startedFile, '1');",
 		"const pushAt = Date.now();",
 		"for (let i = 0; i < 20; i += 1) feed.pushMessage({ from: 'boss', to: `w${tag}`, kind: 'assign', summary: `${tag}-${i}`, ts: Date.now() });",
-		// 记下这 20 次追加的总耗时（包含等锁），用来证明全程没撞上生产 `withFileLock` 的 5s 等待上限、
-		// 因而不会走无锁降级写入。
+		// Record the total time of these 20 appends (lock waits included) to prove nothing hit the production `withFileLock` 5s wait cap,
+		// and therefore no lockless fallback write happened.
 		"writeFileSync(doneFile, String(Date.now() - pushAt));",
 	].join("\n");
-	// 8 个真实子进程先各自 attach 并写 ready 文件（此时文件还是空的，不会触发压缩），
-	// 父进程等齐 8 份 ready 才写种子并开窗，压缩只由下面的父进程做一次。
+	// The 8 real child processes attach first and write their ready files (the file is still empty then, so no compaction triggers);
+	// the parent writes the seed and opens the window only after all 8 readies arrive, so compaction runs exactly once, in the parent.
 	const children = readyFiles.map((readyFile, i) =>
 		spawn(
 			process.execPath,
@@ -876,7 +876,7 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
 		),
 	);
-	// 等齐一批标记文件；任一路子进程提前退出或超时就抛错——失败有界，不会在 try 里挂死。
+	// Wait for a batch of marker files; if any child exits early or times out, throw — failures are bounded and never hang inside try.
 	const waitForMarks = async (label: string, files: string[], deadlineMs = 15_000) => {
 		const t0 = Date.now();
 		while (!files.every((one) => existsSync(one))) {
@@ -893,14 +893,14 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 	let windowShortfall = "";
 	try {
 		await waitForMarks("attach 上报", readyFiles);
-		// 种子行放在 8 路 attach 之后：它们 attach 时不该触发压缩，压缩只由下面的父进程做一次。
+		// Seed rows come after the 8 attaches: attaching must not trigger compaction, which only the parent below performs once.
 		writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
 		const feed = new ViewFeed();
-		// 注入点选在「补读完磁盘尾巴、即将 rename」这一刻：这是没有锁时唯一还会丢行的窗口。
-		// 追加方也持锁之后这里进不来（子进程会卡在锁上，等 rename 完成后才写），所以此处自旋是安全的。
+		// The injection point sits at "disk tail re-read done, about to rename": the only window that can still lose a row without a lock.
+		// Once appenders hold the lock too this point is unreachable (children block on the lock until rename finishes), so spinning here is safe.
 		feed.compactRenameHook = () => {
 			writeFileSync(windowFile, "1");
-			// 只等夹具自己的预算：不再拿生产 5s 追加锁超时当护栏。
+			// Wait only for the fixture's own budget; the production 5s append-lock timeout is no longer used as a guard rail.
 			const syncSleep = new Int32Array(new SharedArrayBuffer(4));
 			const openedAt = Date.now();
 			while (Date.now() - openedAt < WINDOW_BUDGET_MS && !startedFiles.every((one) => existsSync(one))) {
@@ -908,8 +908,8 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 			}
 			enteredWindow = startedFiles.filter((one) => existsSync(one)).length;
 			if (enteredWindow < 8) {
-				// 超限立刻返回：放掉 rename 与压缩锁，把「谁没到」留给断言点名，
-				// 不让早到的写者去撞生产锁超时、更不让它们走无锁降级写入。
+				// Return immediately when over budget: drop the rename and compaction locks and leave "who is missing" to the assertion, so
+				// early writers neither hit the production lock timeout nor fall back to lockless writes.
 				const elapsed = (file: string) => {
 					if (!existsSync(file)) return "未上报";
 					const mark = Number(readFileSync(file, "utf8").trim());
@@ -925,8 +925,8 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 				windowShortfall = `夹具窗口预算 ${WINDOW_BUDGET_MS}ms 内仍有 ${missing.length} 路写者未进入 rename 窗口：${missing.join("、")}；各子进程 attach 耗时 ${readyFiles.map((one) => elapsed(one)).join(" / ")}`;
 				return;
 			}
-			// 8 路到齐后再撑一小段：持锁的追加方写不进来，不持锁的会立刻落进旧 inode。
-			// 这段宽窗既保留「锁把追加挡到 rename 之后」的因果，也让「删掉追加方持锁」必然判红。
+			// After all 8 arrive, hold a little longer: a lock-holding appender cannot write in, while a lockless one lands in the old inode immediately.
+			// This wide window preserves the causality of "the lock defers appends until after rename" and makes "remove the appender's lock" fail by name.
 			const extraUntil = Date.now() + 400;
 			while (Date.now() < extraUntil && !doneFiles.every((one) => existsSync(one))) {
 				Atomics.wait(syncSleep, 0, 0, 10);
@@ -958,7 +958,7 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 		for (const result of closeResults) {
 			if (result.status === "rejected") throw result.reason;
 		}
-		// 每次追加的等锁耗时都必须远低于生产 5s 上限：否则说明夹具窗口把写者逼进了生产超时后的无锁分支。
+		// Every append's lock wait must stay far below the production 5s cap: otherwise the fixture window pushed writers into the lockless branch after the production timeout.
 		const pushElapsed = doneFiles.map((one) => Number(readFileSync(one, "utf8").trim()));
 		expect(pushElapsed.every((one) => Number.isFinite(one) && one < 5_000), `追加耗时应远低于生产 5s 锁等待，实际 ${pushElapsed.join(" / ")}ms（说明夹具窗口逼出了无锁降级写入）`).toBeTruthy();
 		const texts = readLines().map((one) => JSON.parse(one).summary);
@@ -968,7 +968,7 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 		}
 		expect(missing.length, `并发追加的行不得落进被 rename 覆盖的旧 inode，丢了 ${missing.length} 条：${missing.slice(0, 8).join(",")}`).toBe(0);
 		expect(readLines().length, `压缩产物应为 500 条留存 + 160 条并发追加，实际 ${readLines().length} 条`).toBe(660);
-		// 第二轮：再启动一次（660 行 > 上限）压回 500 条，追加进来的行必须仍一条不少——两轮压缩不累计丢行。
+		// Second round: start once more (660 rows > cap) and compact back to 500; appended rows must still be complete — two rounds never cumulatively lose rows.
 		new ViewFeed().attachTimeline(paths.timeline);
 		const again = readLines().map((one) => JSON.parse(one).summary);
 		const lostAgain = again.filter((one) => /^\d+-\d+$/.test(String(one))).length;
@@ -976,7 +976,7 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 		expect(lostAgain, `第二轮压缩后并发追加的 160 条仍须全在，实际 ${lostAgain} 条`).toBe(160);
 	} finally {
 		for (const child of children) child.kill("SIGKILL");
-		// 等 8 路真的收尸（最多 3s）再清临时目录，失败路径也不留下还在跑的子进程。
+		// Wait for all 8 children to exit (at most 3s) before cleaning the temp directory, so failure paths never leave a running child behind.
 		const alive = children.filter((child) => child.exitCode === null && child.signalCode === null);
 		if (alive.length > 0) {
 			await Promise.race([
@@ -990,8 +990,8 @@ it("view/timeline-compact：8 路并发追加与启动压缩共用同一把锁�
 
 it("view/timeline-compact：timeline 锁路径被占成目录时消息仍照常落盘（降级直写）", () => {
 	const { paths } = freshProject("view-timeline-lock-degraded");
-	// 把锁路径占成目录：SQLite 打不开（errcode 非 5/6），withFileLock 必然抛错，
-	// 正好逼出 pushMessage 的降级直写分支。
+	// Turn the lock path into a directory: SQLite cannot open it (errcode is not 5/6) and withFileLock must throw,
+	// which conveniently forces pushMessage's degraded direct-write branch.
 	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
 	const feed = new ViewFeed();
 	feed.attachTimeline(paths.timeline);

@@ -3,14 +3,14 @@ import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
-/** feed 私有偏好态：测试直接读游标与滚动偏移。 */
+/** feed private preference state: the test reads the cursor and scroll offset directly. */
 interface FeedPrefs {
 	timelineMode: string;
 	timelineCursor: number;
 	scrollY: number;
 }
 
-/** 造一个 110×32 的 view 组件，时间线里塞 `count` 条消息（最新在前）。 */
+/** Build a 110x32 view component with `count` messages in the timeline (newest first). */
 function mountView(
 	count: number,
 	size: { rows: number; columns: number; depts?: number; workers?: number } = { rows: 32, columns: 110 },
@@ -49,7 +49,7 @@ it("view/timeline-paging：展开时间线下 PgUp/PgDn 移动游标并钳在列
 		expect(prefs.timelineMode, "按一次 t 应进入展开时间线").toBe("expanded");
 		expect(prefs.timelineCursor).toBe(0);
 
-		// 展开态下滚动偏移被 layout 钳成 0：改动只能通过游标体现。
+		// In the expanded state the scroll offset is clamped to 0 by layout, so only the cursor can show the change.
 		prefs.scrollY = 0;
 		comp.handleInput("\x1b[6~");
 		comp.render(110);
@@ -57,20 +57,20 @@ it("view/timeline-paging：展开时间线下 PgUp/PgDn 移动游标并钳在列
 		expect(afterDown, `PgDn 应至少移动一屏的下半截（实际 ${afterDown}）`).toBeGreaterThanOrEqual(3);
 		expect(prefs.scrollY, "展开态翻页不应再去改无效的 scrollY").toBe(0);
 
-		// 反复 PgDn 到末尾：游标钳在最后一条，绝不越界。
+		// Repeated PgDn to the end: the cursor clamps to the last row and never overflows.
 		for (let i = 0; i < 40; i++) {
 			comp.handleInput("\x1b[6~");
 			comp.render(110);
 		}
 		expect(prefs.timelineCursor, "PgDn 到底应停在最后一条").toBe(29);
 
-		// 再按 PgUp 必须立刻有反应（旧实现整帧不动）。
+		// PgUp then must react immediately (the old implementation left the whole frame unchanged).
 		comp.handleInput("\x1b[5~");
 		comp.render(110);
 		const afterUp = prefs.timelineCursor;
 		expect(afterUp, `到底后按一次 PgUp 应立刻上移（实际 ${afterUp}）`).toBeLessThanOrEqual(29 - 3);
 
-		// 反复 PgUp 到顶：钳在 0，且画面回到最新一条。
+		// Repeated PgUp to the top: clamped at 0 and the frame returns to the newest row.
 		for (let i = 0; i < 40; i++) {
 			comp.handleInput("\x1b[5~");
 			comp.render(110);
@@ -91,7 +91,7 @@ it("view/timeline-paging：列表缩短后 PgDn 先把游标收回边界内，Pg
 		comp.render(110);
 		expect(prefs.timelineCursor).toBe(29);
 
-		// 真实流水缩短：只剩 4 条（旧游标 29 已越界）。
+		// Live flow shrinks: only 4 rows remain (the old cursor 29 is now out of range).
 		const keep = feed.allMessages().slice(0, 4);
 		const feedInner = peek<{ messages: unknown[] }>(feed);
 		feedInner.messages = keep.slice();
@@ -100,7 +100,7 @@ it("view/timeline-paging：列表缩短后 PgDn 先把游标收回边界内，Pg
 		comp.handleInput("\x1b[5~");
 		comp.render(110);
 		const cursor = prefs.timelineCursor;
-		// 先收进边界再减步长：首按必须真正从末条（3）上翻，而不是先被 min() 拍回 3 等于没动。
+		// Clamp into bounds before stepping back: the first press must really move up from the last row (3), instead of being clamped back to 3 by min() and doing nothing.
 		expect(cursor, `越界游标下首次 PgUp 应真正上翻（实际 ${cursor}）`).toBeLessThan(3);
 		expect(cursor).toBeGreaterThanOrEqual(0);
 		const frame = stripTerminalSequences(comp.render(110).join("\n"));
