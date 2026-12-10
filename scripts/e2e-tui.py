@@ -47,8 +47,8 @@ import uuid
 from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TASK = "修复 README 里的错字"
-SWITCH_TASK = "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。"
+TASK = "fix the typo in the README"
+SWITCH_TASK = "In one long unbroken stretch of prose describe what you just did to the README, at least 200 characters, no periods question marks or exclamation marks, and no line breaks: say it all in one go."
 
 
 def strip_ansi(raw: str) -> str:
@@ -169,7 +169,7 @@ def has_talking_to(text: str) -> bool:
 
 def esc_hint_of(text: str) -> str:
     """Raw esc hint on the right side of the status bar (either language); returns `(unrecognized)` when neither matches."""
-    return next((hint for hint in ESC_HINTS if hint in text), "（未识别）")
+    return next((hint for hint in ESC_HINTS if hint in text), "(unrecognized)")
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -235,7 +235,7 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
     while time.time() < deadline:
         time.sleep(0.5)
         if not capture(screen, check=False):
-            out["hire_wait_timeout"] = "等待审批时 tmux 窗格已不可读"
+            out["hire_wait_timeout"] = "the tmux pane became unreadable while waiting for the approval"
             return out
         text = open(screen, encoding="utf-8").read()
         if REMOVED_PLAN_DIALOG in text:
@@ -249,10 +249,10 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
             break
     else:
         out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
-        out["hire_wait_timeout"] = f"{HIRE_DIALOG_TIMEOUT}s 内没等到雇佣审批框"
+        out["hire_wait_timeout"] = f"no hire approval dialog within {HIRE_DIALOG_TIMEOUT}s"
         return out
     out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
-    print("已直接进入首批雇佣审批（无计划确认框）", flush=True)
+    print("went straight into the first-batch hire approval (no plan confirmation box)", flush=True)
     # pin the root task title at the approval frame: the root task is archived after closing, later reads only see the archive.
     out["root_titles"] = json.dumps(boss_root_titles(cwd), ensure_ascii=False)
     send_enter()
@@ -261,10 +261,10 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
         approval = read_approval(cwd)
         if approved_batch(request_id, approval, read_members(cwd)):
             out["approval_saved"] = json.dumps(approval, ensure_ascii=False)
-            print(f"申请 {request_id} 已批准并入册", flush=True)
+            print(f"request {request_id} approved and entered the roster", flush=True)
             return out
         time.sleep(0.25)
-    out["approval_timeout"] = f"Enter 后 {APPROVAL_ADMIT_TIMEOUT}s 内审批未转 approved"
+        out["approval_timeout"] = f"the approval did not turn approved within {APPROVAL_ADMIT_TIMEOUT}s after Enter"
     return out
 
 
@@ -291,7 +291,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
     try:
         time.sleep(9)  # wait for pi to boot and finish first-screen rendering
         # key point: no bare `start`. A non-subcommand first word is treated as a task.
-        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}，请派一位执行者处理并验收。", "C-m")
+        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}: assign one executor to handle it and accept it.", "C-m")
 
         # new flow (932386f): boss itself creates the root task via `create_task({ target: "boss" })`,
         # so there is no upfront plan confirmation dialog; the first hire approval is still the human gate.
@@ -348,7 +348,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         if not sees_member_running(frame):
             snapshots["busy_miss"] = busy_miss_reason(frame, session_dir, cwd)
         if os.environ.get("STEWARD_E2E_DEBUG"):
-            print("[debug] busy 之后屏幕:")
+            print("[debug] screen after busy:")
             print(frame[-1500:])
         snapshots["members_seen"] = json.dumps(read_members(cwd), ensure_ascii=False)
 
@@ -545,7 +545,7 @@ def title_on_status(title: str, frames: dict[str, str]) -> tuple[bool, str]:
     The product deducts ` · ` (3 columns) + title from the filler, so "filler remaining >= needed width + 1 yet no task name"
     is a real regression; otherwise it is a normal downgrade on a wide screen (not red, but the assertion is not dropped either).
     """
-    segments = {f"{name} 状态行": status_task_segment(frame) for name, frame in frames.items()}
+    segments = {f"{name} status row": status_task_segment(frame) for name, frame in frames.items()}
     ok, note = title_visible(title, segments)
     if ok:
         return True, note
@@ -553,11 +553,11 @@ def title_on_status(title: str, frames: dict[str, str]) -> tuple[bool, str]:
         return False, note
     fills = [f for f in (status_fill(frame) for frame in frames.values()) if f is not None]
     if not fills:
-        return False, f"{note}（既没任务段、也没可量的填充横线）"
+        return False, f"{note} (neither a task segment nor measurable filler dashes)"
     need = 3 + display_width(title)  # ` · ` + title
     if min(fills) >= need + 1:
-        return False, f"状态条还剩 {min(fills)} 列填充，标题只需 {need} 列却没拼任务名（{note}）"
-    return True, f"标题需 {need} 列 > 状态条剩 {min(fills)} 列填充，产品整段让位"
+        return False, f"the status bar still has {min(fills)} filler columns while the title only needs {need}, yet no task name was laid in ({note})"
+    return True, f"the title needs {need} columns > {min(fills)} filler columns left, so the product yields the whole segment"
 
 
 def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, str]:
@@ -573,21 +573,21 @@ def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, st
         if seg is None:
             continue
         if not seg:
-            seen.append(f"{name}：空（状态行没拼任务名，窄屏就是这样）")
+            seen.append(f"{name}: empty (the status row carries no task name, as intended on a narrow screen)")
             continue
         if seg == title:
-            return True, f"{name} 完整显示 {seg!r}"
+            return True, f"{name} shows it in full {seg!r}"
         if "…" in seg:
             if not seg.endswith("…"):
-                seen.append(f"{name}：省略号不在结尾 {seg!r}")
+                seen.append(f"{name}: the ellipsis is not at the end {seg!r}")
                 continue
             body = seg[:-1]
             if body and title.startswith(body):
-                return True, f"{name} 截断到 {body!r}（{display_width(body)} 列）+ `…`"
-            seen.append(f"{name}：截断后是 {body!r}，不是标题前缀")
+                return True, f"{name} truncated to {body!r} ({display_width(body)} columns) + `…`"
+            seen.append(f"{name}: the truncated form {body!r} is not a prefix of the title")
             continue
-        seen.append(f"{name}：屏幕上写的是 {seg!r}")
-    return False, "；".join(seen) or "屏幕上没有状态条"
+        seen.append(f"{name}: the screen shows {seg!r}")
+    return False, "; ".join(seen) or "no status bar on screen"
 
 
 # the host footer's usage line is **conditionally rendered**: `dist/modes/interactive/components/footer.js:151-154`
@@ -734,23 +734,23 @@ def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
     Called once after the busy-wait phase times out (it reads disk) and never inside the 1s sampling loop.
     """
     if not frame:
-        return "会话已退出：一帧都没抓到"
+        return "the session already exited: not a single frame captured"
     entries, note = read_session(session_dir, cwd)
     if not entries:
         # `read_session()` yields the session file path as the second item on success and the reason on failure; empty entries can only be a failure.
-        return f"会话不可用：{note}"
+        return f"session unavailable: {note}"
     assignment = first_assignment(entries)
     if not assignment:
-        return "还没派活：会话里没有任何成功的 create_task/talk 结果"
+        return "nothing assigned yet: no successful create_task/talk result in the session"
     task_id = assignment["taskId"]
     assign_ms = first_assign_ms(cwd, task_id)
     if assign_ms is None:
-        elapsed = "派活时刻未知（timeline 里没有该 taskId 的 assign 记录）"
+        elapsed = "assignment time unknown (the timeline has no assign record for this taskId)"
     else:
-        elapsed = f"派活后 {(time.time() * 1000 - assign_ms) / 1000:.1f}s "
+        elapsed = f"{(time.time() * 1000 - assign_ms) / 1000:.1f}s since assignment "
     bars = [line.strip() for line in status_bar_lines(frame)]
-    tail = f"；帧里最后看到的状态条：{bars[-1][:100]}" if bars else "；帧里没有状态条"
-    return f"{elapsed}仍未出现 running（task {task_id} → {assignment['target'] or '?'}）{tail}"
+    tail = f"; last status bar seen in the frames: {bars[-1][:100]}" if bars else "; no status bar in the frames"
+    return f"{elapsed}still no running (task {task_id} → {assignment['target'] or '?'}){tail}"
 
 
 def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
@@ -783,7 +783,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         "C-m",
     )
     # the focused input is confirmed by notifications; boss's earlier dispatch result must not count as its receipt.
-    notice = f"已送给 {member.get('codename')}（taskId="
+    notice = f"delivered to {member.get('codename')} (taskId="
     snapshots["switch_notice"] = notice
     snapshots["switch_member"] = name
     receipt = ""
@@ -870,7 +870,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         snapshots["switch_live_changed"] = ""
     snapshots["switch_live_samples"] = str(len(live_samples))
     if os.environ.get("STEWARD_E2E_DEBUG"):
-        print(f"[debug] switch 采样 {len(seen)} 帧，▸ 行 {len(live_samples)} 次，尾行 {len(trail)} 帧")
+        print(f"[debug] switch sampled {len(seen)} frames, ▸ rows {len(live_samples)}, tail {len(trail)} frames")
     if not got_live:
         time.sleep(6)
         capture(screen)
@@ -882,16 +882,16 @@ def read_session(session_dir: str, cwd: str) -> tuple[list[dict], str]:
     """Read only the dedicated directory given at startup and verify the single session's project path."""
     files = sorted(name for name in os.listdir(session_dir) if name.endswith(".jsonl"))
     if len(files) != 1:
-        return [], f"本轮会话应有一份 JSONL，实际有 {len(files)} 份：{session_dir}"
+        return [], f"this round should have exactly one JSONL, found {len(files)}: {session_dir}"
     path = os.path.join(session_dir, files[0])
     try:
         with open(path, encoding="utf-8") as fh:
             entries = [json.loads(line) for line in fh if line.strip()]
     except (OSError, json.JSONDecodeError) as error:
-        return [], f"无法读取本轮会话 {path}: {error}"
+        return [], f"cannot read this round's session {path}: {error}"
     header = entries[0] if entries else {}
     if header.get("type") != "session" or header.get("cwd") != cwd:
-        return [], f"会话项目路径与本轮不符：{path}"
+        return [], f"the session project path does not match this round: {path}"
     return entries, path
 
 
@@ -1054,7 +1054,7 @@ def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
             if name == "hire" and hire is None:
                 hire = line
     ordered = root is not None and hire is not None and root < hire
-    return ordered, f"create_task(target=boss) 第 {root} 行，首次 hire 第 {hire} 行"
+    return ordered, f"create_task(target=boss) at line {root}, first hire at line {hire}"
 
 
 def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
@@ -1069,57 +1069,57 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     titles = json.loads(snapshots.get("root_titles", "[]"))
     no_dialog = snapshots.get("saw_plan_dialog") != "true"
     add(
-        "立项不弹计划确认框（create_task 自建根任务）",
+        "no plan confirmation dialog when starting the task (create_task builds the root task)",
         no_dialog and bool(titles),
-        f"根任务『{titles[0][:40]}』，全程未出现计划确认框"
+        f"root task '{titles[0][:40]}', no plan confirmation dialog throughout"
         if no_dialog and titles
-        else f"计划确认框闪现={not no_dialog}；运行中记下的根任务标题={titles or '无'}"
-        f"；等待结果={snapshots.get('hire_wait_timeout', '已等到审批框')}",
+        else f"plan confirmation dialog flashed={not no_dialog}; root task title captured at runtime={titles or 'none'}"
+        f"; wait result={snapshots.get('hire_wait_timeout', 'approval dialog reached')}",
     )
 
     request_id = snapshots.get("request_id", "")
     approval = snapshots.get("approval", "")
     asked = bool(request_id) and any(label in approval for label in APPROVE_HIRE) and snapshots.get("members_before_approval") == "{}"
-    add("首批雇佣自动弹窗，批准前无人入册", asked, f"待批申请 {request_id}" if asked else "未同时看到弹窗、待批申请和空花名册")
+    add("first-batch hire pops up automatically; nobody joins before approval", asked, f"pending request {request_id}" if asked else "did not see the dialog, the pending request and the empty roster at the same time")
     saved = read_approval(cwd)
     admitted = bool(request_id) and "approval_saved" in snapshots and approved_batch(request_id, saved, read_members(cwd))
     add(
-        "选择同意后审批和入册批次持久化",
+        "after choosing Approve the approval and the roster batch are persisted",
         admitted,
-        f"申请 {saved.get('id')} 终态 {saved.get('status')}；{snapshots.get('approval_timeout', 'Enter 后已入册')}",
+        f"request {saved.get('id')} final state {saved.get('status')}; {snapshots.get('approval_timeout', 'admitted after Enter')}",
     )
 
     entered = snapshots.get("entered", "")
     head = next((ln.strip() for ln in entered.splitlines() if has_talking_to(ln)), "")
     early = snapshots.get("early", "")
     add(
-        "不带 start 也能进模式（状态条出现）",
+        "entering the mode without `start` also works (the status bar shows up)",
         bool(head),
-        head[:100] or "没找到 `steward · 对话对象 …` / `steward · talking to …` 状态条",
+        head[:100] or "no `steward · talking to …` status bar found",
     )
     # The task name comes from boss's root task goal (tasks.json) and may appear on a wide status bar.
     # The criterion checks the screen against the title **as it was** at the approval frame, accepting product truncation with `…` (`status.ts:234`),
     # but never accepting a rewrite into another title (that would mean the user cannot see their own task).
-    titled, title_note = False, "运行中没记下 boss 根任务标题（判红，不跳过）"
+    titled, title_note = False, "no boss root task title captured at runtime (red, not skipped)"
     for title in titles:
         titled, title_note = title_on_status(title, {"entered": entered, "early": early})
-        title_note = f"标题 {title!r}：{title_note}"
+        title_note = f"title {title!r}: {title_note}"
         if titled:
             break
     add(
-        "任务名仍然可见（状态行）",
+        "the task name is still visible (status row)",
         titled,
-        f"屏幕上能找到任务名（{title_note}）" if titled else f"屏幕上没有任务名：{title_note}；状态条={head[:100]}",
+        f"the task name is on screen ({title_note})" if titled else f"no task name on screen: {title_note}; status bar={head[:100]}",
     )
     # As soon as the status bar appears, store that frame as the baseline ("entered" reused by every assertion below).
     add(
-        "状态条写清对话对象/人数/运行数",
+        "the status bar spells out the dialog target / member count / running count",
         has_talking_to(head) and bool(STATUS_MEMBERS_COUNT.search(head)) and bool(STATUS_RUNNING_COUNT.search(head)),
-        head[:120] or "状态条没写全",
+        head[:120] or "the status bar is incomplete",
     )
     # The full-screen heavy border must be gone: it carries no information and covers pi's own footer.
     railed = [ln for ln in entered.splitlines() if ln.strip().startswith("┃")]
-    add("不再画整屏粗框", not railed, "没有护栏" if not railed else f"{len(railed)} 行还带着护栏 `┃`")
+    add("no full-screen heavy frame any more", not railed, "no rails" if not railed else f"{len(railed)} rows still carry the `┃` rail")
     # The native Pi footer: a path line plus a token/context/model line, which must stay visible at all times.
     # Narrow window (56 columns): the status bar and member rows survive, the title is clipped by display width.
     narrow = snapshots.get("narrow", "")
@@ -1132,32 +1132,32 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         and display_width(narrow_head) <= 56
     )
     add(
-        "窄窗口（56 列）状态条仍在且不超宽",
+        "the status bar still fits and stays non-overwide in a narrow (56-column) window",
         narrow_ok,
-        f"宽 {display_width(narrow_head)} 列：{narrow_head.strip()[:90]}" if narrow_head else "窄窗口里看不到状态条",
+        f"width {display_width(narrow_head)} columns: {narrow_head.strip()[:90]}" if narrow_head else "no status bar in the narrow window",
     )
     foot = snapshots.get("footer", "")
     # Look for the native path and usage lines at both widths and check there is no Steward status near the footer.
     # The positional contract is not relaxed: the line **immediately above** the usage line must be the cwd basename (no searching upwards for pwd,
     # or a fake footer would slip through). Only "how the usage line is recognized" is relaxed — frames without tokens only have the context segment.
     footer_lines, footer_miss = [], []
-    for label, frame in (("宽帧", foot), ("窄帧", narrow)):
+    for label, frame in (("wide frame", foot), ("narrow frame", narrow)):
         lines = [line.strip() for line in frame.splitlines() if line.strip()]
         usage = usage_line_index(lines)
         if usage is None:
-            footer_miss.append(f"{label}没有用量行")
+            footer_miss.append(f"{label} has no usage row")
         elif usage == 0:
-            footer_miss.append(f"{label}用量行上方没有路径行")
+            footer_miss.append(f"{label} has no path row above the usage row")
         elif os.path.basename(cwd) not in lines[usage - 1]:
-            footer_miss.append(f"{label}上一行不是 {os.path.basename(cwd)}：{lines[usage - 1][:60]}")
+            footer_miss.append(f"{label} previous row is not {os.path.basename(cwd)}: {lines[usage - 1][:60]}")
         elif any("steward ·" in line for line in lines[usage + 1 :]):
-            footer_miss.append(f"{label}用量行下面还有 steward 状态行")
+            footer_miss.append(f"{label} still has a steward status row below the usage row")
         else:
             footer_lines.append(lines[usage][:100])
-    footer_note = " / ".join(footer_lines) or "未找到原生页脚"
+    footer_note = " / ".join(footer_lines) or "no native footer found"
     if footer_miss:
-        footer_note += "；" + "；".join(footer_miss)
-    add("Pi 原生页脚可见，无附加状态行", len(footer_lines) == 2, footer_note)
+        footer_note += "; " + "; ".join(footer_miss)
+    add("Pi native footer is visible with no extra status row", len(footer_lines) == 2, footer_note)
 
     # Check the roster and the receipt spelling both while running and when wrapping up.
     members: dict[str, dict] = {}
@@ -1170,11 +1170,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     if live:
         members = {**members, **live}
     named = {name: m.get("codename") for name, m in members.items()}
-    add("boss 招了人", bool(members), f"members={list(members)}" if members else "team.json 不存在或为空")
+    add("boss hired members", bool(members), f"members={list(members)}" if members else "team.json missing or empty")
     add(
-        "每个人都带代号",
+        "every member carries a codename",
         bool(members) and all(named.values()),
-        f"codename={named}" if members else "没有人",
+        f"codename={named}" if members else "no members",
     )
 
     # The panel no longer keeps a member roster: no legacy `1. ● <name> · worker · running` member row in either width,
@@ -1182,22 +1182,22 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     stale_rows = [m.group(0).strip() for frame in (foot, narrow) for m in OLD_ROSTER_ROW.finditer(ANSI_RE.sub("", frame))]
     bars = status_bar_lines(foot)
     add(
-        "面板不再常驻成员名单",
+        "the panel no longer keeps a permanent member roster",
         not stale_rows and len(bars) == 1,
-        f"状态条：{bars[0].strip()[:100]}" if bars and not stale_rows
-        else f"仍有名单行：{stale_rows[:2]}" if stale_rows
-        else f"状态条行数 {len(bars)}（应为 1）",
+        f"status bar: {bars[0].strip()[:100]}" if bars and not stale_rows
+        else f"roster rows still present: {stale_rows[:2]}" if stale_rows
+        else f"status bar rows {len(bars)} (expected 1)",
     )
 
     busy = snapshots.get("busy", "")
     seen_running = sees_member_running(busy)
     detail = (
-        f"状态条里有 N 运行（第一段等待 {snapshots.get('busy_wait', '?')}，"
-        f"命中 at_ms={snapshots.get('busy_at_ms', '?')}）"
+        f"the status bar shows N running (first stage wait {snapshots.get('busy_wait', '?')}, "
+        f"matched at_ms={snapshots.get('busy_at_ms', '?')})"
         if seen_running
-        else f"第一段（等首次 running）{snapshots.get('busy_wait', '?')} 未命中：{snapshots.get('busy_miss', '状态条里没有 N 运行')}"
+        else f"first stage (waiting for the first running) {snapshots.get('busy_wait', '?')} missed: {snapshots.get('busy_miss', 'no N running in the status bar')}"
     )
-    add("出现 running（成员在干活）", seen_running, detail)
+    add("running shows up (a member is working)", seen_running, detail)
 
     after_esc = snapshots.get("after_esc", "")
     state_gone = not has_talking_to(after_esc)
@@ -1209,26 +1209,26 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     esc_ok = state_gone and not idle_first_press_missed
     if esc_ok:
         esc_note = (
-            f"按 esc 后状态条消失（按下时提示={snapshots.get('before_esc_hint', '?')}，"
-            f"等待结果={snapshots.get('esc_idle_wait', '?')}，按了 {snapshots.get('esc_presses', '?')} 次，"
-            f"命中 {snapshots.get('esc_gone_after', '?')}）"
+            f"the status bar disappeared after esc (hint when pressed={snapshots.get('before_esc_hint', '?')}, "
+            f"wait result={snapshots.get('esc_idle_wait', '?')}, pressed {snapshots.get('esc_presses', '?')} times, "
+            f"gone after={snapshots.get('esc_gone_after', '?')})"
         )
     elif idle_first_press_missed:
         esc_note = (
-            f"空闲态按一次 esc 却没退（按下时提示={snapshots.get('before_esc_hint', '?')}，"
-            f"结果={snapshots.get('esc_gone_after', '?')}，按了 {snapshots.get('esc_presses', '?')} 次）——"
-            f"这是真产品回归，不给补按洗绿，帧见 {snapshots.get('screen_path', '?')}"
+            f"pressed esc once in the idle state yet did not leave (hint when pressed={snapshots.get('before_esc_hint', '?')}, "
+            f"result={snapshots.get('esc_gone_after', '?')}, pressed {snapshots.get('esc_presses', '?')} times) -- "
+            f"this is a real product regression, no extra presses to make it green; frames at {snapshots.get('screen_path', '?')}"
         )
     else:
         esc_note = (
-            f"按 esc {snapshots.get('esc_presses', '?')} 次后状态条还在"
-            f"（按下时提示={snapshots.get('before_esc_hint', '?')}，"
-            f"等待结果={snapshots.get('esc_idle_wait', '?')}）——"
-            f"一直等不到空闲又退不出，按真缺陷判红，帧见 {snapshots.get('screen_path', '?')}"
+            f"after {snapshots.get('esc_presses', '?')} esc presses the status bar is still there"
+            f"(hint when pressed={snapshots.get('before_esc_hint', '?')}, "
+            f"wait result={snapshots.get('esc_idle_wait', '?')}) -- "
+            f"never reaching idle and never leaving is a real defect, judged red; frames at {snapshots.get('screen_path', '?')}"
         )
-    add("esc 立刻退出模式", esc_ok, esc_note)
+    add("esc leaves the mode immediately", esc_ok, esc_note)
     add(
-        "esc 没有杀掉 pi（后台继续）",
+        "esc did not kill pi (it keeps running in the background)",
         snapshots.get("alive_after_esc") == "true",
         f"has-session={snapshots.get('alive_after_esc')}",
     )
@@ -1242,13 +1242,13 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     except (FileNotFoundError, OSError):
         status_line = ""
     report_wait = snapshots.get("report_wait", "")
-    waited = f"；结算等待 {report_wait}" if report_wait else ""
+    waited = f"; settle wait {report_wait}" if report_wait else ""
     add(
-        "退出后任务跑完（报告 status: done）",
+        "after exiting the task finishes (report status: done)",
         done,
-        (f"任务 {task_id}：{status_line or '报告不存在'}" if task_id else "未找到 boss 的派活结果") + waited,
+        (f"task {task_id}: {status_line or 'report missing'}" if task_id else "no boss assignment result found") + waited,
     )
-    add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的 boss 回执（给其他成员的头不算）：{session_path}")
+    add("the report gets back to the boss conversation", bool(delivered), delivered[0].splitlines()[0] if delivered else f"this round's session has no boss receipt for task {task_id} (heads addressed to other members do not count): {session_path}")
 
     # Inspect only the receipt's actual first line, allowing a codename identical to the internal name.
     everyone = {n: m.get("codename") for n, m in members.items()}
@@ -1265,11 +1265,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     assignment = first_assignment(entries)
     wanted = recipient_codename(members, assignment) if assignment else ""
     heads = {m.group(1) for text in delivered if (m := RECEIPT_LABEL.match(text))}
-    where = f"收件人 {assignment.get('target')}" if assignment else "没有首单"
+    where = f"recipient {assignment.get('target')}" if assignment else "no first assignment"
     add(
-        "回执用代号而不是内部 name",
+        "receipts use the codename, not the internal name",
         bool(wanted) and heads == {wanted} and not bad,
-        f"回执代号：{sorted(heads)}，期望代号：{wanted or '未知'}（{where}），漏出内部名：{bad}",
+        f"receipt codenames: {sorted(heads)}, expected: {wanted or 'unknown'} ({where}), leaked internal names: {bad}",
     )
 
     persisted = sum(
@@ -1277,20 +1277,20 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         for entry in entries
     )
     add(
-        "注入块不落盘（只重放，不进历史）",
+        "injected blocks are not persisted (replay only, never into history)",
         bool(entries) and persisted == 0,
-        f"注入块 {persisted} 条，检查 {session_path}" if entries else session_path,
+        f"{persisted} injected blocks, checked {session_path}" if entries else session_path,
     )
     planned_ok, planned_detail = root_task_before_hire(entries)
-    add("本轮先建根任务再首次招聘", planned_ok, planned_detail if entries else session_path)
+    add("this round builds the root task before the first hire", planned_ok, planned_detail if entries else session_path)
 
     # The first typed character must not be covered by the left bar (a real v0.4 bug: typing abcdef showed only bcdef).
     typed = snapshots.get("typed", "")
     typed_ok = "abcdef" in typed
     add(
-        "输入的第一个字符可见",
+        "the first typed character is visible",
         typed_ok,
-        "输入 abcdef 完整显示" if typed_ok else "输入 abcdef 时首字符被盖住",
+        "typing abcdef shows it in full" if typed_ok else "the first character is covered while typing abcdef",
     )
 
     cost = snapshots.get("cost", "")
@@ -1300,11 +1300,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
     cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
     add(
-        "/steward cost 打印每成员 token 与费用",
+        "/steward cost prints per-member tokens and cost",
         bool(cost_hit) or bool(usage),
         f"{cost_hit.group(1)} {cost_hit.group(2)} tok"
         if cost_hit
-        else f"屏幕未截到，磁盘用量 {len(usage)} 名成员有 token 记录" if usage else "屏幕和磁盘都没有用量",
+        else f"not captured on screen; on disk {len(usage)} members have token records" if usage else "no usage on screen or on disk",
     )
 
     # switch: the title must follow, and this sentence must go to that member (no longer boss's).
@@ -1312,9 +1312,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     who = snapshots.get("switch_who", "")
     titled = bool(who) and any(f"{label} {who}" in switch for label in TALKING_TO_LABELS)
     add(
-        "/steward switch 换对话对象（状态条跟着变）",
+        "/steward switch changes the dialog target (the status bar follows)",
         titled,
-        f"状态条里出现 对话对象/talking to {who}" if titled else f"没看到 `对话对象 {who}` / `talking to {who}`",
+        f"the status bar shows talking to {who}" if titled else f"no `talking to {who}` status bar",
     )
     said = snapshots.get("switch_said", "")
     notice = snapshots.get("switch_notice", "")
@@ -1328,9 +1328,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
                 routed = True
                 break
     add(
-        "switch 后的话真的派给了那个成员",
+        "after the switch the message really went to that member",
         routed,
-        "匹配到该成员的派活通知或对应报告" if routed else "未找到对应的派活通知和报告",
+        "matched that member's assignment notice or its report" if routed else "no matching assignment notice and report found",
     )
 
     # Focus view: the header switches to this member plus his **scroll window** underneath.
@@ -1342,17 +1342,17 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     head_hit = bool(head) and head in live
     rows = panel_window(live)
     add(
-        "switch 后面板展开该成员的实时窗口",
+        "after the switch the panel expands that member's live window",
         head_hit and rows is not None and len(rows) == 8,
-        f"头部 `{head}` + 固定 8 行窗口" if head_hit and rows is not None and len(rows) == 8 else f"缺头部或窗口行数不对（head={head_hit}, rows={len(rows or [])}）",
+        f"header `{head}` + a fixed 8-row window" if head_hit and rows is not None and len(rows) == 8 else f"missing header or wrong window row count (head={head_hit}, rows={len(rows or [])})",
     )
 
     # The window must have **body text**: the fallback text (`… thinking (no output yet)`) does not count.
     first_body = snapshots.get("switch_first_body", "")
     add(
-        "窗口里能看到成员的真正文（不是兜底文案/空白）",
+        "the window shows the member's real text (not the fallback copy or blank)",
         bool(first_body),
-        first_body if first_body else "窗口只有兜底文案或全空",
+        first_body if first_body else "the window only has the fallback copy or is entirely blank",
     )
 
     # The decisive one: a `▸` row must have appeared in the window.
@@ -1361,23 +1361,23 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # Feeding live as undefined (measured) keeps the other two green and turns only this one red.
     live_row = snapshots.get("switch_live_row", "")
     add(
-        "窗口里出现过「正在写」的那一行（▸）",
+        "the row of the sentence being written (`▸`) showed up in the window",
         bool(live_row),
-        live_row if live_row else "没抓到 ▸ 行（只有兜底文案或已说完的句子）",
+        live_row if live_row else "no ▸ row captured (only fallback copy or an already finished sentence)",
     )
 
     # The window content moves (not frozen on one frame): at least two different body versions were captured.
     # Complementary to the previous check: that one proves "a line is being written", this one proves "the screen updates".
     frames = int(snapshots.get("switch_frames", "0") or 0)
     add(
-        "窗口内容在变（不是定格在一帧）",
+        "the window content keeps changing (not frozen on one frame)",
         frames >= 2,
-        f"抓到 {frames} 种不同窗口内容" if frames >= 2 else f"只抓到 {frames} 种，屏幕像停住了",
+        f"captured {frames} distinct window contents" if frames >= 2 else f"only captured {frames}, the screen looks stuck",
     )
     # Stronger evidence (not part of the assertions): print it when a ▸ line happened to change within 0.25s.
     live_changed = snapshots.get("switch_live_changed", "")
     if live_changed:
-        print(f"      （额外证据：▸ 行 {live_changed}）")
+            print(f"      (extra evidence: ▸ rows {live_changed})")
 
     # The typo must be fixed, but "fixed into what" must not be pinned (the model may write `Hello, World!`).
     # Also verify the README outside the run directory is untouched byte for byte: with --keep on a user project the model may only touch the subdirectory.
@@ -1386,9 +1386,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     fixed = "recieve" not in low and "helo" not in low and "hello" in low
     untouched = file_sha(snapshots.get("base_readme_path")) == snapshots.get("base_readme_sha")
     add(
-        "README 错字已修，且未改到运行目录之外",
+        "the README typo is fixed and nothing outside the run directory changed",
         fixed and untouched,
-        f"{readme.strip().replace(chr(10), ' ⏎ ')}；外层 README 未变={untouched}",
+        f"{readme.strip().replace(chr(10), ' ⏎ ')}; outer README untouched={untouched}",
     )
 
     return results
@@ -1411,14 +1411,14 @@ def selfcheck() -> int:
         # 1) --keep points at a user project: only a fresh subdirectory inside it may run, the outer README must not change.
         base_readme = os.path.join(work, "README.md")
         with open(base_readme, "w", encoding="utf-8") as fh:
-            fh.write("# 我自己的项目\n\n别动我\n")
+            fh.write("# my own project\n\ndo not touch me\n")
         before = file_sha(base_readme)
         cwd = isolate_workdir(work)
         seeded, _ = seed_workdir(cwd)
         expect(
-            "--keep 在子目录里跑，外层 README 不动",
+            "--keep runs in a subdirectory and leaves the outer README alone",
             os.path.dirname(cwd) == work and seeded and file_sha(base_readme) == before,
-            f"cwd={os.path.relpath(cwd, work)} 铺了演示 README={seeded}",
+            f"cwd={os.path.relpath(cwd, work)} seeded demo README={seeded}",
         )
 
         # 2) The task name comes from boss's root task (the active one) goal with the files/context/… tail stripped; v1 ledgers read the same.
@@ -1429,27 +1429,27 @@ def selfcheck() -> int:
                 {
                     "version": 2,
                     "tasks": [
-                        {"taskId": "t-old", "target": "boss", "text": "旧任务\n", "state": "done"},
+                        {"taskId": "t-old", "target": "boss", "text": "old task\n", "state": "done"},
                         {
                             "taskId": "t-live",
                             "target": "boss",
-                            "text": "修复 README 里的错字\n- files: README.md\n- verify: 看文件\n",
+                            "text": "fix the typo in the README\n- files: README.md\n- verify: read the file\n",
                             "state": "active",
                         },
-                        {"taskId": "t-sub", "target": "worker", "text": "子任务\n", "state": "active"},
+                        {"taskId": "t-sub", "target": "worker", "text": "subtask\n", "state": "active"},
                     ],
                 },
                 fh,
                 ensure_ascii=False,
             )
         expect(
-            "根任务取 active 那条的 goal",
-            boss_task_title(proj) == "修复 README 里的错字" and boss_root_titles(proj)[0] == "修复 README 里的错字",
+            "the root task takes the goal of the active entry",
+            boss_task_title(proj) == "fix the typo in the README" and boss_root_titles(proj)[0] == "fix the typo in the README",
             repr(boss_root_titles(proj)),
         )
         with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
-            json.dump({"tasks": [{"taskId": "t-v1", "target": "boss", "text": "v1 任务\n", "state": "active"}]}, fh)
-        expect("v1 账本也能读出根任务", boss_task_title(proj) == "v1 任务", repr(boss_task_title(proj)))
+            json.dump({"tasks": [{"taskId": "t-v1", "target": "boss", "text": "v1 task\n", "state": "active"}]}, fh)
+        expect("the v1 ledger also yields the root task", boss_task_title(proj) == "v1 task", repr(boss_task_title(proj)))
 
         def call(name: str, call_id: str = "", **arguments) -> dict:
             block = {"type": "toolCall", "name": name, "arguments": arguments}
@@ -1463,88 +1463,88 @@ def selfcheck() -> int:
             }
 
         current_flow = [
-            {"type": "message", "message": {"role": "user", "content": "修 README"}},
+            {"type": "message", "message": {"role": "user", "content": "fix the README"}},
             call("read", path="README.md"),
-            call("create_task", target="boss", goal="修复 README 里的错字"),
-            call("hire", members=[{"name": "小满", "role": "worker"}]),
+            call("create_task", target="boss", goal="fix the typo in the README"),
+            call("hire", members=[{"name": "Max", "role": "worker"}]),
         ]
 
         # 3) New criterion: the self-created root task precedes the first hire; inverted order and target=self each fail on their own.
-        expect("新流程判定：create_task 早于首次 hire", *root_task_before_hire(current_flow))
+        expect("new flow verdict: create_task before the first hire", *root_task_before_hire(current_flow))
         relaxed = root_task_before_hire([call("create_task", target="self", goal="x"), call("hire", members=[])])
-        expect("create_task(target=self) 也认作自建根任务", *relaxed)
+        expect("create_task(target=self) also counts as a self-built root task", *relaxed)
         reversed_flow = root_task_before_hire([call("hire", members=[]), call("create_task", target="boss", goal="x")])
-        expect("顺序颠倒判红", not reversed_flow[0], reversed_flow[1])
+        expect("a reversed order is red", not reversed_flow[0], reversed_flow[1])
 
         # 3') Real Pi session shape: create_task(target=boss) creates the root task, then a dispatch to a member; the first task must not be shadowed by the root task.
         real_flow = [
-            call("create_task", "c1", target="boss", goal="修复 README 里的错字"),
+            call("create_task", "c1", target="boss", goal="fix the typo in the README"),
             result("create_task", "c1", taskId="t-root", target="boss"),
             call("hire", "c2", members=[{"name": "audit-member", "role": "worker"}]),
             result("hire", "c2", ok=True, status="admitted", requestId="hire-1"),
-            call("create_task", "c3", target="audit-member", goal="修复 README 里的错字"),
+            call("create_task", "c3", target="audit-member", goal="fix the typo in the README"),
             result("create_task", "c3", taskId="t-member", target="audit-member"),
-            {"message": {"role": "user", "content": "[reply from 小泉] (task t-member, report t-member.md)\n已完成。"}},
+            {"message": {"role": "user", "content": "[reply from Quinn] (task t-member, report t-member.md)\nDone."}},
         ]
         first = first_assignment(real_flow)
         expect(
-            "首单筛掉自建根单，取派给成员那单",
+            "the first assignment skips self-built root tasks and takes the one assigned to a member",
             bool(first) and first["taskId"] == "t-member" and first["target"] == "audit-member",
             repr(first),
         )
-        expect("只有根单时没有首单", first_assignment(real_flow[:2]) is None, repr(first_assignment(real_flow[:2])))
+        expect("no first assignment when only a root task exists", first_assignment(real_flow[:2]) is None, repr(first_assignment(real_flow[:2])))
         tid, _, delivered = first_task_result(proj, real_flow)
-        expect("成员单的 boss 回执配对正确", tid == "t-member" and bool(delivered), repr((tid, delivered)))
+        expect("the member task's boss receipt pairs correctly", tid == "t-member" and bool(delivered), repr((tid, delivered)))
         expect(
-            "回执代号绑到首单成员",
-            recipient_codename({"audit-member": {"codename": "小泉"}}, first or {}) == "小泉",
-            repr(recipient_codename({"audit-member": {"codename": "小泉"}}, first or {})),
+            "the receipt codename binds to the first-assignment member",
+            recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {}) == "Quinn",
+            repr(recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {})),
         )
 
         # 4) Status-bar criteria: full/truncated counts as visible, a rewrite fails, a narrow screen has no task segment.
-        title = "修复 README 里的错字"
+        title = "fix the typo in the README"
         wide = f"── steward · 对话对象 boss [1/3] · 3 人 · 1 运行 · {title} ──── esc 中断 ─"
         narrow = "── steward · 对话对象 boss [1/4] · 3 人 · 1 运行 ──── esc 中断 ─"
-        expect("状态条任务段可解析", status_task_segment(wide) == title, repr(status_task_segment(wide)))
-        expect("标题完整可见即通过", *title_visible(title, {"entered": status_task_segment(wide)}))
-        expect("产品截断到标题前缀仍算可见", *title_visible("修复 README 里的错字并跑通 e2e", {"entered": "修复 README 里的错字并跑通…"}))
-        expect("标题被改写判红", not title_visible(title, {"entered": "改一改别的"})[0], "换成别的标题不通过")
-        expect("窄屏状态行没有任务段", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
+        expect("the status-bar task segment parses", status_task_segment(wide) == title, repr(status_task_segment(wide)))
+        expect("a fully visible title passes", *title_visible(title, {"entered": status_task_segment(wide)}))
+        expect("the product truncating to a title prefix still counts as visible", *title_visible("fix the typo in the README and get e2e green", {"entered": "fix the typo in the README and get…"}))
+        expect("a rewritten title is red", not title_visible(title, {"entered": "change some other thing"})[0], "a different title does not pass")
+        expect("a narrow status row has no task segment", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
 
         # 4b) Minimal coverage of the en default path (`config.json` without language ⇒ en):
         #      status bar / esc hint / hire approval box / cost view boss label are all judgeable in both languages.
         en_title = "Fix the typo in README"
         en_wide = f"── steward · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
         en_narrow = "── steward · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
-        expect("en 状态条可解析任务段", status_task_segment(en_wide) == en_title, repr(status_task_segment(en_wide)))
-        expect("en 窄屏状态行没有任务段", status_task_segment(en_narrow) == "", repr(status_task_segment(en_narrow)))
-        expect("en 状态条算成员在干活", sees_member_running(en_wide), en_wide)
+        expect("the en status bar task segment parses", status_task_segment(en_wide) == en_title, repr(status_task_segment(en_wide)))
+        expect("an en narrow status row has no task segment", status_task_segment(en_narrow) == "", repr(status_task_segment(en_narrow)))
+        expect("the en status bar counts as a member working", sees_member_running(en_wide), en_wide)
         expect(
-            "en 状态条人数/运行数可判",
+            "the en status bar member/running counts are detectable",
             bool(STATUS_MEMBERS_COUNT.search(en_wide)) and bool(STATUS_RUNNING_COUNT.search(en_wide)),
             en_wide,
         )
         expect(
-            "esc 提示 en/zh 都认得出",
+            "the esc hint is recognized in both en and zh",
             esc_hint_of(en_wide) == "esc interrupt" and esc_hint_of(wide) == "esc 中断",
             f"en={esc_hint_of(en_wide)} zh={esc_hint_of(wide)}",
         )
         en_bar = "── steward · talking to boss [1/3] · 3 members · 1 running" + " " + "─" * 4 + " esc interrupt ─"
-        expect("en 填充横线量得准", status_fill(en_bar) == 4, repr(status_fill(en_bar)))
+        expect("en filler dashes are measured exactly", status_fill(en_bar) == 4, repr(status_fill(en_bar)))
         zh_dialog = "● 雇佣审批 · hire-test\n  同意雇佣\n  拒绝雇佣\n"
         en_dialog = "● Hire approval · hire-test\n  Approve hire\n  Refuse hire\n"
         expect(
-            "雇佣审批框 en/zh 都判得出",
+            "the hire approval box is detectable in both en and zh",
             hire_dialog_hit(zh_dialog, "hire-test") and hire_dialog_hit(en_dialog, "hire-test"),
             f"zh={hire_dialog_hit(zh_dialog, 'hire-test')} en={hire_dialog_hit(en_dialog, 'hire-test')}",
         )
         expect(
-            "审批框没 id 不算命中（负控）",
+            "an approval box without an id is not a hit (negative control)",
             not hire_dialog_hit(en_dialog, None) and not hire_dialog_hit(en_dialog, "other-id"),
-            "缺 id / id 不符都不许命中",
+            "a missing id or a mismatched id must not hit",
         )
         expect(
-            "cost 视图 boss 标签 en/zh 都判得出",
+            "the cost view boss label is detectable in both en and zh",
             bool(re.search(BOSS_COST_LABEL_RE, "boss(前台)")) and bool(re.search(BOSS_COST_LABEL_RE, "boss(front desk)")),
             BOSS_COST_LABEL_RE,
         )
@@ -1553,12 +1553,12 @@ def selfcheck() -> int:
         en_cost_view = " Steward Cost & Token Analysis   $0.0000 · 0 tok · cache 0%"
         en_view = "● boss · thinking… · esc interrupt"
         expect(
-            "cost 视图 en 标题行可判",
+            "the cost view en title row is detectable",
             "Steward Cost & Token Analysis" in en_cost_view and "Steward 成本与 Token 追踪分析" not in en_cost_view,
             en_cost_view,
         )
         expect(
-            "view 面板 en 关键行可判",
+            "the view panel en key row is detectable",
             "thinking…" in en_view and "正在思考" not in en_view,
             en_view,
         )
@@ -1568,12 +1568,12 @@ def selfcheck() -> int:
         def bar(fill: int, right: str = "esc 中断") -> str:
             return "── steward · 对话对象 boss [1/3] · 3 人 · 1 运行" + " " + "─" * fill + f" {right} ─"
 
-        long_title = "修复终端端到端测试仍等待已移除编制计划弹窗及其衍生旧断言的问题"
-        expect("填充横线按真实格式量得准", status_fill(bar(4)) == 4, repr(status_fill(bar(4))))
-        expect("无右侧提示时同样量得准", status_fill(bar(7, "")) == 7, repr(status_fill(bar(7, ""))))
-        expect("任务名真放不下时整段让位算通过", *title_on_status(long_title, {"entered": bar(4)}))
+        long_title = "the terminal end-to-end test still waits for the removed plan dialog and its derived legacy assertions"
+        expect("filler dashes are measured exactly on the real format", status_fill(bar(4)) == 4, repr(status_fill(bar(4))))
+        expect("measured exactly without a right-hand hint too", status_fill(bar(7, "")) == 7, repr(status_fill(bar(7, ""))))
+        expect("when the task name truly does not fit, yielding the whole segment passes", *title_on_status(long_title, {"entered": bar(4)}))
         roomy = title_on_status(title, {"entered": bar(40)})
-        expect("放得下却没拼任务名判红", not roomy[0], roomy[1])
+        expect("fits but no task name laid in is red", not roomy[0], roomy[1])
 
         # 6) Wrap-up: on failure keep an uploadable scene (with secrets redacted), only success honours STEWARD_E2E_CLEANUP,
         #    and --keep never deletes anything.
@@ -1587,7 +1587,7 @@ def selfcheck() -> int:
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
     passed = sum(1 for _, ok, _ in results if ok)
-    print(f"{passed}/{len(results)} 项通过")
+    print(f"{passed}/{len(results)} checks passed")
     return 0 if passed == len(results) else 1
 
 
@@ -1605,7 +1605,7 @@ def retention_checks(expect, work: str) -> None:
     def fake_drive(cwd, screen, session_dir, budget, busy_budget):
         # Like the real drive: the screen snapshot lands in screen, stderr lands in cwd/pi.stderr.log.
         with open(screen, "w", encoding="utf-8") as fh:
-            fh.write(f"FAIL 某断言\napi_key={secret}\n")
+            fh.write(f"FAIL some assertion\napi_key={secret}\n")
         with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
             fh.write(f"Authorization: Bearer {secret}\nstack\n")
         os.makedirs(os.path.join(cwd, "pi-session-fixture"), exist_ok=True)
@@ -1616,8 +1616,8 @@ def retention_checks(expect, work: str) -> None:
             fh.write("{}\n")
         return {"screen_path": screen}
 
-    failing = lambda *a, **k: [("合成断言", False, "故意判红")]  # noqa: E731
-    passing = lambda *a, **k: [("合成断言", True, "故意判绿")]  # noqa: E731
+    failing = lambda *a, **k: [("synthetic assertion", False, "deliberately red")]  # noqa: E731
+    passing = lambda *a, **k: [("synthetic assertion", True, "deliberately green")]  # noqa: E731
 
     def run(
         tag: str,
@@ -1668,42 +1668,42 @@ def retention_checks(expect, work: str) -> None:
     stderr_log = os.path.join(cwd, "pi.stderr.log")
     exposed = sorted(os.listdir(artifacts)) if os.path.isdir(artifacts) else []
     expect(
-        "失败时保留运行目录与两份证据",
+        "keeps the run directory and both evidence copies on failure",
         code == 1 and os.path.isfile(screened) and os.path.isfile(stderr_log),
-        f"退出码={code} 目录={'在' if os.path.isdir(base) else '没了'}",
+        f"exit={code} dir={'present' if os.path.isdir(base) else 'gone'}",
     )
-    expect("artifact 只含屏幕快照与 Pi stderr", exposed == ["pi.stderr.log", "screen.log"], f"artifact={exposed}")
+    expect("the artifact holds only the screen snapshot and Pi stderr", exposed == ["pi.stderr.log", "screen.log"], f"artifact={exposed}")
     leaked = [p for p in exposed if secret in open(os.path.join(artifacts, p), encoding="utf-8").read()]
-    expect("上传副本里抹掉 API key 原文", not leaked, f"泄漏文件={leaked}")
+    expect("the uploaded copy redacts the raw API key", not leaked, f"leaked files={leaked}")
     expect(
-        "本地原始日志保持不动（只在副本脱敏）",
-        secret in open(screened, encoding="utf-8").read() and "FAIL 某断言" in open(screened, encoding="utf-8").read(),
-        "现场原文被就地改写或丢内容",
+        "local raw logs stay untouched (only copies are redacted)",
+        secret in open(screened, encoding="utf-8").read() and "FAIL some assertion" in open(screened, encoding="utf-8").read(),
+        "the local original was rewritten in place or lost content",
     )
 
     pass_said: list[str] = []
     code, _, artifacts = run("pass", passing, capture=pass_said, pin_keep=False)
     pass_log = pass_said[0] if pass_said else ""
-    pass_field = next((line.split(":", 1)[1].strip() for line in pass_log.splitlines() if line.startswith("工作目录:")), "")
+    pass_field = next((line.split(":", 1)[1].strip() for line in pass_log.splitlines() if line.startswith("working directory:")), "")
     pass_run = os.path.dirname(pass_field) if pass_field else ""
     expect(
-        "成功后按 STEWARD_E2E_CLEANUP 清理",
+        "success respects STEWARD_E2E_CLEANUP for cleanup",
         code == 0 and bool(pass_run) and not os.path.exists(pass_run),
-        f"退出码={code} 真实运行目录={pass_run!r} 残留={bool(pass_run) and os.path.exists(pass_run)}",
+        f"exit={code} real run dir={pass_run!r} leftover={bool(pass_run) and os.path.exists(pass_run)}",
     )
-    expect("成功分支不产生 artifact 目录", not os.path.exists(artifacts), f"残留={os.path.exists(artifacts)}")
+    expect("the success branch creates no artifact directory", not os.path.exists(artifacts), f"leftover={os.path.exists(artifacts)}")
 
     # Without --keep but with STEWARD_E2E_CLEANUP=1, a failure must still keep the real run directory.
     unpinned_fail_said: list[str] = []
     uf_code, _, uf_artifacts = run("unpinned-fail", failing, capture=unpinned_fail_said, pin_keep=False)
     uf_log = unpinned_fail_said[0] if unpinned_fail_said else ""
-    uf_field = next((line.split(":", 1)[1].strip() for line in uf_log.splitlines() if line.startswith("工作目录:")), "")
+    uf_field = next((line.split(":", 1)[1].strip() for line in uf_log.splitlines() if line.startswith("working directory:")), "")
     uf_run = os.path.dirname(uf_field) if uf_field else ""
     try:
         expect(
-            "未传 --keep 失败时 STEWARD_E2E_CLEANUP=1 不得误删真实运行目录",
+            "on failure without --keep, STEWARD_E2E_CLEANUP=1 must not delete the real run directory",
             uf_code == 1 and bool(uf_run) and os.path.isdir(uf_run) and os.path.isfile(os.path.join(uf_field, "screen.log")),
-            f"退出码={uf_code} 运行目录={uf_run!r}",
+            f"exit={uf_code} run dir={uf_run!r}",
         )
     finally:
         if uf_run and os.path.isdir(uf_run):
@@ -1718,23 +1718,23 @@ def retention_checks(expect, work: str) -> None:
     empty_said: list[str] = []
     code, empty_base, artifacts = run("empty", empty, capture=empty_said, pin_keep=False)
     empty_log = empty_said[0] if empty_said else ""
-    field = next((line.split(":", 1)[1].strip() for line in empty_log.splitlines() if line.startswith("工作目录:")), "")
+    field = next((line.split(":", 1)[1].strip() for line in empty_log.splitlines() if line.startswith("working directory:")), "")
     empty_run = os.path.dirname(field) if field else ""
     empty_exposed = sorted(os.listdir(artifacts)) if os.path.isdir(artifacts) else []
     expect(
-        "一条断言都没执行时必须判红、退出 1 并保留现场",
+        "no assertion executed must be red, exit 1 and keep the scene",
         code == 1 and bool(empty_run) and os.path.isdir(empty_run) and os.path.isfile(os.path.join(field, "screen.log")),
-        f"退出码={code} 运行目录={'在' if empty_run and os.path.isdir(empty_run) else '没了'}",
+        f"exit={code} run dir={'present' if empty_run and os.path.isdir(empty_run) else 'gone'}",
     )
     expect(
-        "空结果也走失败产物分支（脱敏副本照旧写出）",
+        "an empty result also takes the failure-artifact branch (redacted copies are still written)",
         empty_exposed == ["pi.stderr.log", "screen.log"],
         f"artifact={empty_exposed}",
     )
     expect(
-        "空结果给出可读诊断，且仍打印现场路径",
-        "一条断言都没有执行" in empty_log and "排障现场已保留" in empty_log,
-        f"诊断={'有' if '一条断言都没有执行' in empty_log else '无'} 现场提示={'有' if '排障现场已保留' in empty_log else '无'}",
+        "an empty result yields a readable diagnostic and still prints the scene path",
+        "no assertion was executed" in empty_log and "troubleshooting scene kept" in empty_log,
+        f"diagnostic={'yes' if 'no assertion was executed' in empty_log else 'no'} scene hint={'yes' if 'troubleshooting scene kept' in empty_log else 'no'}",
     )
     # This one deliberately goes through mkdtemp (no --keep) and deletes the kept scene afterwards,
     # so every --selfcheck does not leak a steward-e2e-* directory into /tmp.
@@ -1748,11 +1748,11 @@ def retention_checks(expect, work: str) -> None:
     # the `run()` fixture is used directly (not another nested patch) and the exception is caught by `error_sink`.
     class Uniterable:
         def __iter__(self):
-            raise TypeError("结果对象不可遍历")
+            raise TypeError("result object is not iterable")
 
     for case, check_impl, expectation in (
-        ("uniterable", lambda *a, **k: Uniterable(), (TypeError, "结果对象不可遍历")),
-        ("malformed", lambda *a, **k: [("只两项", False)], (ValueError, "not enough values to unpack")),
+        ("uniterable", lambda *a, **k: Uniterable(), (TypeError, "result object is not iterable")),
+        ("malformed", lambda *a, **k: [("only two items", False)], (ValueError, "not enough values to unpack")),
     ):
         said: list[str] = []
         raised: list[BaseException] = []
@@ -1766,19 +1766,19 @@ def retention_checks(expect, work: str) -> None:
         # Both copies must really be redacted: only checking "the file exists" would green an empty or unredacted copy.
         copies = [open(os.path.join(raised_artifacts, n), encoding="utf-8", errors="replace").read() for n in uploaded]
         expect(
-            f"结果{('读取' if case == 'uniterable' else '解包')}阶段抛异常：原异常仍上抛、现场与两份脱敏副本都在",
+            f"the result {'read' if case == 'uniterable' else 'unpack'} stage raised: the original exception still propagates and the scene plus both redacted copies survive",
             code is None
             and isinstance(err, expectation[0])
             and expectation[1] in str(err)
             and local
             and uploaded == ["pi.stderr.log", "screen.log"]
             and all(secret not in body and REDACTED in body for body in copies)
-            and "排障现场已保留" in (said[0] if said else ""),
-            f"异常={type(err).__name__ if err else '无'} 本地现场={'在' if local else '没了'} 副本={uploaded} 脱敏={'是' if uploaded and all(REDACTED in b for b in copies) else '否'}",
+            and "troubleshooting scene kept" in (said[0] if said else ""),
+            f"exception={type(err).__name__ if err else 'none'} local scene={'present' if local else 'gone'} copies={uploaded} redacted={'yes' if uploaded and all(REDACTED in b for b in copies) else 'no'}",
         )
 
     code, base, artifacts = run("keep", passing, keep_dir=os.path.join(root, "keep"))
-    expect("成功且显式 --keep 时不清理", code == 0 and os.path.isdir(base), f"退出码={code}")
+    expect("success with an explicit --keep does not clean up", code == 0 and os.path.isdir(base), f"exit={code}")
 
     # Real screen wrapping: in an 80-column pane a long credential is soft-wrapped by the terminal into several segments (2 here); no residue may remain in the copy.
     wide = "sk-proj-" + "".join(chr(0x30 + i % 10) + chr(0x61 + i % 26) for i in range(56))
@@ -1787,7 +1787,7 @@ def retention_checks(expect, work: str) -> None:
         # Wrapped at 80 columns: prefix + 38 characters per line, line breaks as newline + continuation indent (the actual shape of terminal wrapping).
         chunks = [wide[i : i + 38] for i in range(0, len(wide), 38)]
         with open(screen, "w", encoding="utf-8") as fh:
-            fh.write("FAIL 抬手到网络层\n")
+            fh.write("FAIL hand the failure up to the network layer\n")
             fh.write("OPENAI_API_KEY=" + chunks[0] + "\n")
             for chunk in chunks[1:]:
                 fh.write("  " + chunk + "\n")
@@ -1811,7 +1811,7 @@ def retention_checks(expect, work: str) -> None:
     for name in uploaded:
         path = os.path.join(artifacts, name)
         if not os.path.isfile(path):
-            residual.append(f"{name} 缺失")
+            residual.append(f"{name} missing")
             continue
         body = open(path, encoding="utf-8").read()
         flat = unfold(body)
@@ -1822,17 +1822,17 @@ def retention_checks(expect, work: str) -> None:
     local_stderr = open(os.path.join(wrap_cwd, "pi.stderr.log"), encoding="utf-8").read()
     wrapped_lines = max(len(local_body.splitlines()), len(local_stderr.splitlines())) >= 3
     expect(
-        "折行后的凭证残片不进上传副本",
+        "credential fragments after line-wrapping never reach the uploaded copy",
         code == 1 and not residual and wrapped_lines,
-        f"退出码={code} 折行={'是' if wrapped_lines else '否'} 残留={residual[:3] or '无'}",
+        f"exit={code} wrapped={'yes' if wrapped_lines else 'no'} residual={residual[:3] or 'none'}",
     )
     expect(
-        "折行场景本地原文保持不动、报错信息照旧",
+        "in the wrapped case the local original stays untouched and the error text is unchanged",
         "401" in local_stderr
-        and "FAIL 抬手到网络层" in local_body
+        and "FAIL hand the failure up to the network layer" in local_body
         and wide in _compact_for_match(local_body)[0]
         and wide in _compact_for_match(local_stderr)[0],
-        f"stderr401={'401' in local_stderr} 拼回={'是' if wide in _compact_for_match(local_body)[0] else '否'}",
+        f"stderr401={'401' in local_stderr} stitched={'yes' if wide in _compact_for_match(local_body)[0] else 'no'}",
     )
 
     # Short synthetic credential (<8 characters, shorter than the fragment window): the whole string must be masked, with surrounding text untouched.
@@ -1841,7 +1841,7 @@ def retention_checks(expect, work: str) -> None:
 
     def short_drive(cwd, screen, session_dir, budget, busy_budget):
         with open(screen, "w", encoding="utf-8") as fh:
-            fh.write("FAIL 认证被拒\n" + short_body)
+            fh.write("FAIL authentication rejected\n" + short_body)
         with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
             fh.write(short_body)
         return {"screen_path": screen}
@@ -1850,14 +1850,14 @@ def retention_checks(expect, work: str) -> None:
     short_cwd = os.path.join(base, os.listdir(base)[0])
     short_uploaded = [open(os.path.join(artifacts, n), encoding="utf-8").read() for n in uploaded]
     expect(
-        "短合成凭证整串遮盖且不动周边文本",
+        "a short synthetic credential is masked wholesale without touching surrounding text",
         code == 1 and all(short_key not in body for body in short_uploaded) and "reason=invalid_api_key" in short_uploaded[1],
-        f"退出码={code} 残留={[n for n, b in zip(uploaded, short_uploaded) if short_key in b] or '无'} 周边文本完整={'reason=invalid_api_key' in short_uploaded[1]}",
+        f"exit={code} residual={[n for n, b in zip(uploaded, short_uploaded) if short_key in b] or 'none'} surrounding text intact={'reason=invalid_api_key' in short_uploaded[1]}",
     )
     expect(
-        "短凭证也只在副本脱敏（本地原文不动）",
+        "short credentials are redacted only in copies (local originals untouched)",
         short_key in open(os.path.join(short_cwd, "screen.log"), encoding="utf-8").read(),
-        "本地 screen.log 里的凭证被就地抹掉了",
+        "the credential inside the local screen.log was erased in place",
     )
 
     # The fragment table is the hand-written sequence of 8-character windows (expected values hard-coded in this case, not derived from production).
@@ -1875,18 +1875,18 @@ def retention_checks(expect, work: str) -> None:
     ]
     actual_windows = _secret_fragments(windowed)
     expect(
-        "残片表等于手写的 8 字符窗口序列",
+        "the fragment table equals the hand-written 8-character window sequence",
         actual_windows == expected_windows,
-        f"实际={len(actual_windows)} 项 期望={len(expected_windows)} 项",
+        f"actual={len(actual_windows)} expected={len(expected_windows)}",
     )
 
     # Deduplicate repeated windows: the same 8-character fragment of a fixed credential enters the table only once, avoiding repeated entries at one position.
     repetitive = "abababab" * 4
     fragments_of = _secret_fragments(repetitive)
     expect(
-        "重复窗口去重（同一片段只入表一次）",
+        "repeated windows deduplicate (each fragment enters the table once)",
         len(fragments_of) == len(set(fragments_of)),
-        f"入表={len(fragments_of)} 去重后={len(set(fragments_of))}",
+        f"entries={len(fragments_of)} deduped={len(set(fragments_of))}",
     )
 
     # The redaction step itself throws: no plaintext may remain in the upload directory (the old copy-then-redact version fails here).
@@ -1896,12 +1896,12 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(raise_src, exist_ok=True)
     raise_screen = os.path.join(raise_src, "screen.log")
     with open(raise_screen, "w", encoding="utf-8") as fh:
-        fh.write(f"FAIL 某断言 api_key={secret}\n")
+        fh.write(f"FAIL some assertion api_key={secret}\n")
     with open(os.path.join(raise_src, "pi.stderr.log"), "w", encoding="utf-8") as fh:
         fh.write(f"Authorization: Bearer {secret}\n")
 
     def boom(text, s=None):
-        raise OSError("模拟脱敏写盘失败")
+        raise OSError("simulated redaction write failure")
 
     with (
         patch.dict(os.environ, {"OPENAI_API_KEY": secret}),
@@ -1911,9 +1911,9 @@ def retention_checks(expect, work: str) -> None:
     leftovers = sorted(os.listdir(raise_dir))
     plain = [n for n in leftovers if secret in open(os.path.join(raise_dir, n), encoding="utf-8", errors="replace").read()]
     expect(
-        "脱敏抛错时上传目录不留原文",
+        "no raw text in the upload dir when redaction throws",
         plain == [] and raised == [],
-        f"上报={raised} 落盘={leftovers} 含原文={plain}",
+        f"reported={raised} written={leftovers} contains raw={plain}",
     )
 
     def read_or_empty(path: str) -> str:
@@ -1928,12 +1928,12 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(occupied_artifacts, exist_ok=True)
     # The previous round's screen.log copy location is occupied by a directory (unlinking it raises IsADirectoryError).
     os.makedirs(os.path.join(occupied_artifacts, "screen.log"))
-    with open(os.path.join(occupied_artifacts, "screen.log", "旧内容"), "w", encoding="utf-8") as fh:
-        fh.write("上一轮塞进去的东西\n")
+    with open(os.path.join(occupied_artifacts, "screen.log", "old-content"), "w", encoding="utf-8") as fh:
+        fh.write("left over from the previous run\n")
     # This round's screen.log source is missing, but pi.stderr.log is produced as usual.
     occupied_stderr = os.path.join(run_occupied_cwd, "pi.stderr.log")
     with open(occupied_stderr, "w", encoding="utf-8") as fh:
-        fh.write(f"原始失败: 脱手到网络层 api_key={secret}\n")
+        fh.write(f"original failure: handed up to the network layer api_key={secret}\n")
     warnings = io.StringIO()
     cleared: list[bool] = []
     # Mutation-verification anchor: catch the exception here and fail (do not raise), so moving the missing-source branch back outside the try reports a FAIL.
@@ -1953,32 +1953,32 @@ def retention_checks(expect, work: str) -> None:
     except OSError as err:
         cleared.append(False)
         warnings.seek(0)
-        warnings.write(f"::warning::异常逃出 finish_run（会盖掉 E2E 原失败）: {err}\n")
+        warnings.write(f"::warning::exception escaped finish_run (it would mask the original E2E failure): {err}\n")
     said = warnings.getvalue()
     occupied_uploaded = sorted(n for n in os.listdir(occupied_artifacts) if n != "screen.log")
     expect(
-        "旧副本被目录占住时只报警、不抛，并继续收集后面的证据",
+        "when the old copy is blocked by a directory only warn, never throw, and keep collecting the later evidence",
         cleared == [True]
         and occupied_uploaded == ["pi.stderr.log"]
         and "::warning::" in said
-        and "排障现场已保留" in said,
-        f"异常逃出={'是' if cleared != [True] else '否'} 上报={occupied_uploaded} 有告警={'::warning::' in said} 原始失败行={'排障现场已保留' in said}",
+        and "troubleshooting scene kept" in said,
+        f"exception escaped={'yes' if cleared != [True] else 'no'} reported={occupied_uploaded} warned={'::warning::' in said} original failure line={'troubleshooting scene kept' in said}",
     )
     # Upload copies are still redacted, and the original E2E failure message survives (not hidden by the collection failure).
     occupied_copy = read_or_empty(os.path.join(occupied_artifacts, "pi.stderr.log"))
     expect(
-        "目录占用时 stderr 副本仍脱敏且原始失败信息在",
-        occupied_copy != "" and secret not in occupied_copy and "原始失败" in occupied_copy,
-        f"副本={'有' if occupied_copy else '无'} 原文混入={secret in occupied_copy} 失败信息={'原始失败' in occupied_copy}",
+        "with the directory occupied the stderr copy is still redacted and carries the original failure",
+        occupied_copy != "" and secret not in occupied_copy and "original failure" in occupied_copy,
+        f"copy={'present' if occupied_copy else 'none'} raw leaked={secret in occupied_copy} failure text={'original failure' in occupied_copy}",
     )
 
     # Empty secret (the script does not run at all without a configured secret; this only guarantees the redaction path neither throws nor rewrites text):
     # with nothing to mask `redact_text` returns the input unchanged, and the log is not altered by mistake.
-    plain_text = "FAIL 演示失败\nTraceback ...\napi_key=<空>\n"
+    plain_text = "FAIL demo failure\nTraceback ...\napi_key=<empty>\n"
     expect(
-        "空密钥时脱敏不改文本也不报错",
+        "an empty key leaves the text unchanged and raises nothing",
         redact_text(plain_text, secret="") == plain_text and redact_text(plain_text, secret=None) == plain_text,
-        f"空串={redact_text(plain_text, secret='') == plain_text} None={redact_text(plain_text, secret=None) == plain_text}",
+        f"empty={redact_text(plain_text, secret='') == plain_text} none={redact_text(plain_text, secret=None) == plain_text}",
     )
 
     # The same-source branch is only a defence: nightly.yml opens a new evidence directory per run (with run_id/run_attempt),
@@ -1999,13 +1999,13 @@ def retention_checks(expect, work: str) -> None:
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
     expect(
-        "Nightly 上传目录与运行目录互不重叠（走不到同源分支）",
+        "the Nightly upload dir and run dir never overlap (the same-root branch is unreachable)",
         len(workflow_paths) == 2
         and names_ok
         and len(under_root) == 2
         and overlaps == []
         and e2e_artifacts_env == "${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}",
-        f"上传路径={len(workflow_paths)} 项 清单吻合={names_ok} 同根={len(under_root)} 重叠={overlaps or '无'} env={e2e_artifacts_env or '缺'}",
+        f"upload paths={len(workflow_paths)} matches the list={names_ok} same root={len(under_root)} overlaps={overlaps or 'none'} env={e2e_artifacts_env or 'missing'}",
     )
 
     # Two Nightly runs (same runner.temp, different run_id/attempt): the new directory must not pick up the previous round's stale copies.
@@ -2013,13 +2013,13 @@ def retention_checks(expect, work: str) -> None:
     second_run = _nightly_artifact_paths(run_id="1002", run_attempt="1")
     rerun_same = _nightly_artifact_paths(run_id="1001", run_attempt="2")
     expect(
-        "两次 Nightly 运行的证据目录互相独立（含重跑）",
+        "two Nightly runs keep independent evidence dirs (reruns included)",
         len(first_run) == 2
         and second_run != first_run
         and rerun_same != first_run
         and all(os.path.dirname(p) != os.path.dirname(q) for p in first_run for q in second_run)
         and all(os.path.dirname(p) != os.path.dirname(q) for p in first_run for q in rerun_same),
-        f"首轮目录={len(set(os.path.dirname(p) for p in first_run))} 次轮={os.path.dirname(second_run[0]) if second_run else '缺'} 重跑={os.path.dirname(rerun_same[0]) if rerun_same else '缺'}",
+        f"first run dir={len(set(os.path.dirname(p) for p in first_run))} second={os.path.dirname(second_run[0]) if second_run else 'missing'} rerun={os.path.dirname(rerun_same[0]) if rerun_same else 'missing'}",
     )
     # Real isolation: the previous round's directory holds two stale copies (including `.part`), this round wraps up in another directory,
     # so the old content must not be taken as this round's evidence and the old directory must not be rewritten.
@@ -2029,12 +2029,12 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(iso_run1, exist_ok=True)
     for stub in ("screen.log", "pi.stderr.log.part"):
         with open(os.path.join(iso_run1, stub), "w", encoding="utf-8") as fh:
-            fh.write(f"上一轮旧副本 api_key={secret}\n")
+            fh.write(f"previous-run old copy api_key={secret}\n")
     iso_run1_before = sorted(os.listdir(iso_run1))
     iso_cwd = os.path.join(iso_root, "run")
     os.makedirs(iso_cwd, exist_ok=True)
     with open(os.path.join(iso_cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
-        fh.write(f"本轮失败 api_key={secret}\n")
+            fh.write(f"this-run failure api_key={secret}\n")
     with (
         patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": iso_run2}),
         contextlib.redirect_stdout(io.StringIO()),
@@ -2043,12 +2043,12 @@ def retention_checks(expect, work: str) -> None:
     iso_fresh = sorted(os.listdir(iso_run2)) if os.path.isdir(iso_run2) else []
     iso_fresh_body = read_or_empty(os.path.join(iso_run2, "pi.stderr.log")) if iso_fresh else ""
     expect(
-        "两次合成 Nightly 运行各自独立、新目录不拾取旧副本",
+        "two synthetic Nightly runs stay independent and a new dir never picks up an old copy",
         iso_fresh == ["pi.stderr.log"]
-        and "本轮失败" in iso_fresh_body
+        and "this-run failure" in iso_fresh_body
         and secret not in iso_fresh_body
         and sorted(os.listdir(iso_run1)) == iso_run1_before,
-        f"新目录={iso_fresh} 本轮内容={'在' if '本轮失败' in iso_fresh_body else '缺'} 上轮目录变动={sorted(os.listdir(iso_run1)) != iso_run1_before}",
+        f"new dir={iso_fresh} this-run content={'present' if 'this-run failure' in iso_fresh_body else 'missing'} previous run dir changed={sorted(os.listdir(iso_run1)) != iso_run1_before}",
     )
 
     # The source produced nothing this round: the previous round's leftover copies must be removed, not uploaded as this round's evidence (the whole wrap-up path, not just the helper).
@@ -2059,17 +2059,17 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(stale_artifacts, exist_ok=True)
     stale_screen = os.path.join(stale_artifacts, "screen.log")
     with open(stale_screen, "w", encoding="utf-8") as fh:
-        fh.write(f"上一轮的旧现场 api_key={secret}\n")
+            fh.write(f"previous run's old scene api_key={secret}\n")
     with open(f"{stale_screen}.part", "w", encoding="utf-8") as fh:
-        fh.write("半个旧副本\n")
+            fh.write("half an old copy\n")
     # This round produced no evidence at all (the source files do not exist).
     with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": stale_artifacts}):
         finish_run(stale_root, os.path.join(stale_cwd, "screen.log"), stale_cwd, passed=False, keep=True)
     leftovers = sorted(os.listdir(stale_artifacts))
     expect(
-        "源缺失时清掉遗留的上传副本",
+        "a missing source clears the leftover upload copy",
         leftovers == [] and not os.path.exists(os.path.join(stale_cwd, "pi.stderr.log")),
-        f"遗留={leftovers or '无'}",
+        f"leftovers={leftovers or 'none'}",
     )
 
     # Source and upload target share a path: never rewrite in place, keep only the local raw log and report explicitly that nothing is uploaded.
@@ -2077,14 +2077,14 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(same_dir, exist_ok=True)
     same_log = os.path.join(same_dir, "screen.log")
     with open(same_log, "w", encoding="utf-8") as fh:
-        fh.write(f"本地原日志 api_key={secret}\n")
+            fh.write(f"local raw log api_key={secret}\n")
     with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": same_dir}):
         written = write_artifacts(same_log, os.path.join(root, "nowhere", "pi.stderr.log"), same_dir)
     same_after = read_or_empty(same_log)
     expect(
-        "同源同目标时保留本地原日志且不上传",
+        "same source and target keeps the local raw log and uploads nothing",
         written == [] and f"api_key={secret}" in same_after,
-        f"上报={written} 现场被改写={'是' if f'api_key={secret}' not in same_after else '否'}",
+        f"reported={written} scene rewritten={'yes' if f'api_key={secret}' not in same_after else 'no'}",
     )
 
     # Symlink alias: when the upload directory is a symlink to the run directory the two paths differ by abspath but point at the same raw log.
@@ -2093,7 +2093,7 @@ def retention_checks(expect, work: str) -> None:
     os.makedirs(alias_run, exist_ok=True)
     alias_screen = os.path.join(alias_run, "screen.log")
     with open(alias_screen, "w", encoding="utf-8") as fh:
-        fh.write(f"FAIL 真实现场 api_key={secret}\n")
+            fh.write(f"FAIL real scene api_key={secret}\n")
     alias_artifacts = os.path.join(root, "alias", "artifacts")
     os.symlink(alias_run, alias_artifacts, target_is_directory=True)
     alias_before = os.path.getsize(alias_screen), hashlib.sha256(open(alias_screen, "rb").read()).hexdigest()
@@ -2116,12 +2116,12 @@ def retention_checks(expect, work: str) -> None:
     )
     alias_files = sorted(os.listdir(alias_run))
     expect(
-        "上传目录是运行目录软链时原始证据逐字节不变",
+        "when the upload dir symlinks the run dir the original evidence stays byte-identical",
         alias_raised == [True]
         and os.path.islink(alias_artifacts)
         and alias_exists
         and alias_after == alias_before,
-        f"异常={'无' if alias_raised == [True] else '有'} 软链={'在' if os.path.islink(alias_artifacts) else '没了'} 现场={'在' if alias_exists else '被删'} 字节一致={alias_after == alias_before} 目录={alias_files}",
+        f"exception={'none' if alias_raised == [True] else 'raised'} symlink={'present' if os.path.islink(alias_artifacts) else 'gone'} scene={'present' if alias_exists else 'deleted'} bytes identical={alias_after == alias_before} dir={alias_files}",
     )
 
     # The probe crashing itself (Traceback) also keeps the scene on failure, instead of throwing the directory and its evidence away.
@@ -2131,11 +2131,11 @@ def retention_checks(expect, work: str) -> None:
         except RuntimeError:
             pass
         else:
-            raise AssertionError("drive 抛错时 main() 必须继续上抛")
+            raise AssertionError("main() must keep propagating when drive() throws")
     expect(
-        "崩溃时也保留运行目录",
+        "the run directory survives a crash",
         os.path.isdir(os.path.join(root, "crash")),
-        f"base={'在' if os.path.isdir(os.path.join(root, 'crash')) else '没了'}",
+        f"base={'present' if os.path.isdir(os.path.join(root, 'crash')) else 'gone'}",
     )
 
     # I/O failure halfway through writing the redacted copy: warn only, do not raise (never hide the original E2E failure), and leave no plaintext.
@@ -2150,13 +2150,13 @@ def retention_checks(expect, work: str) -> None:
         try:
             finish_run(os.path.join(root, "crash"), crash_screen, crash_cwd, passed=False, keep=False)
         except OSError:
-            raise AssertionError("收集失败不得抛给上游（会掩盖 E2E 的原始失败）")
+            raise AssertionError("a collection failure must not throw upstream (it would mask the original E2E failure)")
     stray = secret in open(broken, encoding="utf-8").read()
     untouched = not os.path.isfile(crash_screen) or open(crash_screen, encoding="utf-8").read() == raw_before
     expect(
-        "收集失败不掩盖原始失败且不上传原文",
+        "a collection failure does not mask the original failure and uploads no raw text",
         not stray and untouched,
-        f"原文混进上传路径={stray} 本地现场被改写={not untouched}",
+        f"raw text in the upload path={stray} local scene rewritten={not untouched}",
     )
 
 
@@ -2171,10 +2171,10 @@ def driver_layer_checks(expect, work: str) -> None:
     screen = os.path.join(root, "screen.log")
     with open(os.path.join(state, "frame"), "w", encoding="utf-8") as fh:
         fh.write(
-            "── steward · 对话对象 boss [1/3] · 0 人 · 0 运行 ──── esc 中断 ─\n"
-            "● 雇佣审批 · hire-test\n"
-            "  团队还是空的，先批一批人\n"
-            "  同意雇佣\n  拒绝雇佣\n"
+            "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+            "● Hire approval · hire-test\n"
+            "  the team is still empty, approve a first batch\n"
+            "  Approve hire\n  Refuse hire\n"
         )
     fake_tmux = os.path.join(bin_dir, "tmux")
     with open(fake_tmux, "w", encoding="utf-8") as fh:
@@ -2190,7 +2190,7 @@ def driver_layer_checks(expect, work: str) -> None:
             '    if [ "$last" = "Enter" ] && [ "${FAKE_IGNORE_ENTER:-0}" != "1" ]; then\n'
             '      cwd=$(cat "$state/cwd-path")\n'
             "      sed -i 's/\"pending\"/\"approved\"/' \"$cwd/.pi/steward/teams/default/approval.json\"\n"
-            "      printf '%s' '{\"members\":{\"小满\":{\"name\":\"小满\",\"codename\":\"小满\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
+            "      printf '%s' '{\"members\":{\"Max\":{\"name\":\"Max\",\"codename\":\"Max\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
             "    fi ;;\n"
             "  has-session) ;;\n"
             "esac\n"
@@ -2203,11 +2203,11 @@ def driver_layer_checks(expect, work: str) -> None:
         with open(os.path.join(state, "cwd-path"), "w", encoding="utf-8") as fh:
             fh.write(cwd)
         with open(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), "w", encoding="utf-8") as fh:
-            fh.write('{"id":"hire-test","status":"pending","members":[{"name":"小满"}]}')
+            fh.write('{"id":"hire-test","status":"pending","members":[{"name":"Max"}]}')
         with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write('{"members":{}}')
         with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
-            fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"修错字\\n","state":"active"}]}')
+            fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"fix typo\\n","state":"active"}]}')
 
     def run(ignore_enter: bool) -> tuple[dict, str]:
         log_path = os.path.join(state, "tmux.log")
@@ -2233,25 +2233,25 @@ def driver_layer_checks(expect, work: str) -> None:
     approval = json.loads(snap.get("approval_saved", "{}"))
     members = json.loads(open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), encoding="utf-8").read())["members"]
     expect(
-        "驱动层：命中审批框后真发 Enter 并转入册终态",
+        "drive layer: after hitting the approval box really send Enter and move to the admitted state",
         "approval" in snap
         and "send-keys" in log
         and "Enter" in log
         and approval.get("status") == "approved"
         and all(members.get(m["name"], {}).get("hireRequestId") == "hire-test" for m in approval.get("members", []))
         and snap.get("root_titles") not in (None, "[]"),
-        f"snap={sorted(snap)}；Enter={'Enter' in log}",
+        f"snap={sorted(snap)}; Enter={'Enter' in log}",
     )
     snap, _ = run(ignore_enter=True)
     expect(
-        "驱动层：Enter 不生效必须判出未入册（负控）",
+        "drive layer: a dead Enter must be judged not-admitted (negative control)",
         "approval" in snap and "approval_saved" not in snap and "approval_timeout" in snap,
         f"snap={sorted(snap)}",
     )
     with patch(f"{__name__}.tm", return_value=subprocess.CompletedProcess(["tmux"], 1)):
         snap = await_hire_approval(cwd, screen)
     expect(
-        "驱动层：窗格消失时报告审批不可用",
+        "drive layer: an unreadable pane reports the approval as unavailable",
         "approval" not in snap and "hire_wait_timeout" in snap,
         repr(snap),
     )
@@ -2422,7 +2422,7 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
     try:
         os.makedirs(artifacts, exist_ok=True)
     except OSError as err:
-        print(f"::warning::artifact 目录不可用（{err}）；不上传任何证据")
+        print(f"::warning::artifact directory unusable ({err}); uploading no evidence")
         return written
     for name in ARTIFACT_EVIDENCE:
         src = sources[name]
@@ -2435,14 +2435,14 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
         # Every Nightly upload directory is newly opened (nightly.yml carries `github.run_id`/`run_attempt`), while the run directory is a separate
         # tree from `mkdtemp` (or `--keep`); the two never overlap ⇒ the normal flow never reaches this branch.
         if _same_file(src, dst):
-            print(f"::warning::证据 {name} 与上传目标同路径；保留本地原日志，不上传该文件")
+            print(f"::warning::evidence {name} shares its path with the upload target; keeping the local raw log and not uploading it")
             continue
         try:
             # This round produced no such file: the previous round's copy must not be kept and uploaded as this round's evidence.
             if not os.path.isfile(src):
                 stale = _discard_stale(dst)
                 print(
-                    f"::warning::证据 {name} 本轮未生成（{src}）；{'已清理遗留副本' if stale else '无遗留副本'}，不上传"
+                    f"::warning::evidence {name} was not produced this round ({src}); {'cleared a leftover copy' if stale else 'no leftover copy'}, not uploading"
                 )
                 continue
             # Remove a same-named stale copy from the last attempt first, so a failure now does not leave old plaintext in the upload directory.
@@ -2455,7 +2455,7 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
         except OSError as err:
             # Cleaning the stale copy may fail too (e.g. the old location is occupied by a directory → IsADirectoryError):
             # handled here as well, warning and continuing with the next file.
-            print(f"::warning::证据 {name} 未能收集进 artifact 目录（{err}）；不上传未脱敏原文")
+            print(f"::warning::evidence {name} could not be collected into the artifact directory ({err}); not uploading unredacted raw text")
             continue
         finally:
             with contextlib.suppress(OSError):
@@ -2478,9 +2478,9 @@ def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> No
         if artifacts:
             exposed = write_artifacts(screen, stderr_log, artifacts)
         print()
-        print(f"排障现场已保留: {base}")
+        print(f"troubleshooting scene kept: {base}")
         for path in exposed:
-            print(f"证据: {path}")
+            print(f"evidence: {path}")
         return
     if not keep and os.environ.get("STEWARD_E2E_CLEANUP") == "1":
         shutil.rmtree(base, ignore_errors=True)
@@ -2488,21 +2488,21 @@ def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> No
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--keep", metavar="DIR", help="在指定目录下创建独立的演示项目")
-    ap.add_argument("--budget", type=int, default=180, help="等 boss 干活的最长秒数")
+    ap.add_argument("--keep", metavar="DIR", help="create the isolated demo project under this directory")
+    ap.add_argument("--budget", type=int, default=180, help="longest wait in seconds for boss to get to work")
     ap.add_argument(
         "--busy-budget",
         type=int,
         default=150,
-        help="等成员首次进入 running 的最长秒数（与 --budget 的结算等待分开计）",
+        help="longest wait in seconds for a member to first enter running (counted separately from the --budget settle wait)",
     )
-    ap.add_argument("--screen", metavar="FILE", help="把 TUI 原始输出存到这个文件")
-    ap.add_argument("--selfcheck", action="store_true", help="只跑离线确定性探针（不启 tmux/pi，不调用模型）")
+    ap.add_argument("--screen", metavar="FILE", help="write the raw TUI output to this file")
+    ap.add_argument("--selfcheck", action="store_true", help="run only the offline deterministic probes (no tmux/pi, no model calls)")
     ap.add_argument(
         "--lang",
         choices=("zh", "en"),
         default="zh",
-        help="把运行目录的项目级配置钉成该界面语言（默认 zh；真实默认 en 由 --lang en 覆盖）",
+        help="pin the run directory's project-level config to that UI language (default zh; the real default en is overridden by --lang en)",
     )
     args = ap.parse_args()
 
@@ -2520,10 +2520,10 @@ def main() -> int:
     screen = args.screen or os.path.join(cwd, "screen.log")
     session_dir = tempfile.mkdtemp(prefix="pi-session-", dir=cwd)
 
-    print(f"工作目录: {cwd}")
-    print(f"README 演示文件: {'已铺设' if seeded else '已存在，未覆盖'}")
-    print(f"屏幕记录: {screen}")
-    print(f"本轮 Pi 会话目录: {session_dir}")
+    print(f"working directory: {cwd}")
+    print(f"demo README: {'seeded' if seeded else 'already present, not overwritten'}")
+    print(f"screen log: {screen}")
+    print(f"this round's Pi session directory: {session_dir}")
     try:
         snapshots = drive(cwd, screen, session_dir, args.budget, args.busy_budget)
         snapshots["base_readme_path"] = base_readme
@@ -2548,7 +2548,7 @@ def main() -> int:
     # deleting the only failure scene together with its directory and leaving Nightly no evidence to upload.
     # An empty result itself means the probe is broken (criteria replaced or short-circuited) and must be handled as a failure with the scene kept.
     if not items:
-        print("FAIL  一条断言都没有执行：探针判据缺失，按失败处理（不清理现场）")
+        print("FAIL  no assertion was executed: probe criteria missing, treated as failure (scene kept)")
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
         return 1
 

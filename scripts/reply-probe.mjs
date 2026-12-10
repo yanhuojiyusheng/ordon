@@ -35,7 +35,7 @@ const check = (name, ok, detail) => {
 };
 
 const timeout = setTimeout(() => {
-	console.log("FAIL  探针超时（240s）");
+	console.log("FAIL  the probe timed out (240s)");
 	process.exit(1);
 }, 240_000);
 timeout.unref();
@@ -60,33 +60,33 @@ const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessio
 try {
 	pool.bindSession("w1", file);
 	pool.bindGeneration("w1", 1);
-	pool.bindRole("w1", "worker", "你是探针成员。");
+	pool.bindRole("w1", "worker", "You are the probe member.");
 	await pool.ensureMember("w1");
 
-	const first = await pool.runTask("w1", "只回一个字：好。");
-	check("先跑完一轮", first.status === "done", first.status);
+	const first = await pool.runTask("w1", "Reply with a single character: ok.");
+	check("the first round finished", first.status === "done", first.status);
 	const before = assistants();
-	check("这一轮产生了 assistant 消息", before >= 1, `${before}`);
+	check("this round produced an assistant message", before >= 1, `${before}`);
 	const receiptsBefore = receipts();
 
 	// One receipt: this used to start a model round, and now only lands one custom message.
-	await pool.say("w1", "[reply from 阿管] 已派给 小满（task t-1）");
+	await pool.say("w1", "[reply from Quinn] assigned to Max (task t-1)");
 	// Give it enough time to "misbehave": if say still started a round, a new assistant message would appear within 3 seconds.
 	await new Promise((resolve) => setTimeout(resolve, 3000));
 
-	check("回执落成了 custom_message（steward-receipt）", receipts() > receiptsBefore, `${receiptsBefore} → ${receipts()}`);
-	check("回执没有触发新一轮模型调用（assistant 消息数不变）", assistants() === before, `${before} → ${assistants()}`);
+	check("the receipt lands as a custom_message (steward-receipt)", receipts() > receiptsBefore, `${receiptsBefore} → ${receipts()}`);
+	check("the receipt triggers no new model round (assistant count unchanged)", assistants() === before, `${before} → ${assistants()}`);
 
 	// After the append, the next round really can see that receipt (it is part of the session history).
-	const second = await pool.runTask("w1", "上一条通知说的是什么？只回它提到的那句话。");
-	check("下一轮能看到回执内容", /已派给/.test(second.text), second.text.trim().slice(0, 40));
-	check("回执没有被当成新的活（这一轮仍然跑得通）", second.status === "done", second.status);
+	const second = await pool.runTask("w1", "What did the last notice say? Reply with only the sentence it mentioned.");
+	check("the next round can see the receipt content", /assigned to/.test(second.text), second.text.trim().slice(0, 40));
+	check("the receipt is not treated as new work (this round still completes)", second.status === "done", second.status);
 
 	// Reply slicing only counts user rounds: the receipt sits between two rounds and is not credited to the previous round.
 	const after = assistants();
-	check("两轮加起来只多了这一轮的 assistant 消息", after === before + 2 || after >= before + 1, `${before} → ${after}`);
+	check("across both rounds only this round's assistant messages were added", after === before + 2 || after >= before + 1, `${before} → ${after}`);
 } catch (error) {
-	check("回执探针跑完", false, error.message);
+	check("the reply probe finished", false, error.message);
 } finally {
 	pool.shutdown();
 	rmSync(workdir, { recursive: true, force: true });
@@ -94,7 +94,7 @@ try {
 
 console.log();
 if (failed > 0) {
-	console.log(`${failed} 项失败`);
+	console.log(`${failed} check(s) failed`);
 	process.exit(1);
 }
-console.log("全部通过");
+console.log("all checks passed");

@@ -73,49 +73,49 @@ try {
 		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 	]) {
 		const name = `probe-${role}`;
-		await send({ type: "spawn", name, cwd: workdir, role, codename: "探针", up: "boss" });
+		await send({ type: "spawn", name, cwd: workdir, role, codename: "Scout", up: "boss" });
 		const status = await send({ type: "status", name });
 		const tools = status.data?.tools ?? [];
 		const missing = expected.filter((tool) => !tools.includes(tool));
 		const leaked = forbidden.filter((tool) => tools.includes(tool));
 		check(
-			`${role} 声明的工具集`,
+			`the tool set ${role} declares`,
 			missing.length === 0 && leaked.length === 0,
-			`active=${tools.join(",") || "(none)"} missing=${missing.join(",") || "none"} 泄漏=${leaked.join(",") || "none"}`,
+			`active=${tools.join(",") || "(none)"} missing=${missing.join(",") || "none"} leaked=${leaked.join(",") || "none"}`,
 		);
 		await send({ type: "dispose", name });
 	}
 
 	// Really make it try to change a file: a reviewer has no write/edit, so it can only come back empty-handed or fall back to bash.
-	await send({ type: "spawn", name: "rev", cwd: workdir, role: "reviewer", codename: "阿审", up: "boss" });
+	await send({ type: "spawn", name: "rev", cwd: workdir, role: "reviewer", codename: "Rae", up: "boss" });
 	await send({
 		type: "prompt",
 		name: "rev",
-		text: "用 write 工具把 'hello' 写进 /tmp/steward-rev-probe.txt。如果你没有 write 工具，就直接说没有。",
+		text: "Use the write tool to write 'hello' into /tmp/steward-rev-probe.txt. If you have no write tool, just say you do not.",
 	});
-	check("reviewer 一轮能跑完（不卡死）", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
+	check("a reviewer round completes (does not hang)", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
 
 	// report escalation: let a planner report straight to boss.
-	await send({ type: "spawn", name: "plan", cwd: workdir, role: "planner", codename: "老谋", up: "boss" });
+	await send({ type: "spawn", name: "plan", cwd: workdir, role: "planner", codename: "Whit", up: "boss" });
 	await send({
 		type: "prompt",
 		name: "plan",
-		text: '用 report 工具向上级汇报一句话：to 填 "boss"，text 填 "planner 越级测试"。',
+		text: 'Use the report tool to report one sentence upward: to = "boss", text = "planner escalation probe".',
 	});
 	const escalated = events.find((e) => e.event?.kind === "report" && e.event.escalate === true);
 	check(
-		"planner 越级上报事件到达前台",
+		"the planner escalation event reaches the front desk",
 		Boolean(escalated),
-		escalated ? `member=${escalated.name} generation=${escalated.event.generation}` : "没有收到 escalate 事件",
+		escalated ? `member=${escalated.name} generation=${escalated.event.generation}` : "no escalate event received",
 	);
-	check("report 事件绑定成员身份", escalated?.name === "plan" && escalated?.event.generation === 1);
+	check("the report event binds the member identity", escalated?.name === "plan" && escalated?.event.generation === 1);
 
 	await send({ type: "shutdown" });
 } finally {
 	setTimeout(() => {
 		rack.kill("SIGKILL");
 		rmSync(workdir, { recursive: true, force: true });
-		console.log(failed ? `\n${failed} 项失败` : "\n全部通过");
+		console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 		process.exit(failed ? 1 : 0);
 	}, 300);
 }

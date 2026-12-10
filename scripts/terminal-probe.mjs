@@ -39,7 +39,7 @@ const check = (name, ok, detail) => {
 };
 
 const timeout = setTimeout(() => {
-	console.log("FAIL  探针超时（240s）");
+		console.log("FAIL  the probe timed out (240s)");
 	process.exit(1);
 }, 240_000);
 timeout.unref();
@@ -49,15 +49,15 @@ try {
 	const wire = (p) => {
 		p.bindSession("w1", sessionFile(paths, "w1", 1));
 		p.bindGeneration("w1", 1);
-		p.bindRole("w1", "worker", "你是探针成员。");
+		p.bindRole("w1", "worker", "You are the probe member.");
 	};
 	wire(pool);
 	await pool.ensureMember("w1");
 
 	// 1) Normal round: must be done.
-	const ok = await pool.runTask("w1", "只回一个字：好。");
-	check("正常一轮判 done", ok.status === "done" && ok.text.trim().length > 0, `${ok.status} / ${ok.text.trim().slice(0, 20)}`);
-	check("正常一轮不报错", ok.error === undefined, ok.error ?? "(none)");
+	const ok = await pool.runTask("w1", "Reply with a single character: ok.");
+	check("a normal round is judged done", ok.status === "done" && ok.text.trim().length > 0, `${ok.status} / ${ok.text.trim().slice(0, 20)}`);
+	check("a normal round raises no error", ok.error === undefined, ok.error ?? "(none)");
 
 	// 2) Make this round inside the rack really throw (PI_STEWARD_DEBUG_BROKEN=1 is the rack's debug hook),
 	//    and the frontend must judge failed and carry the reason -- this path used to collapse into done (report H4).
@@ -66,9 +66,9 @@ try {
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
 	wire(pool);
 	await pool.ensureMember("w1");
-	const bad = await pool.runTask("w1", "这一轮应当失败。", 60_000);
-	check("失败的一轮判 failed（不是 done/unknown）", bad.status === "failed", `${bad.status} / ${bad.text.slice(0, 20)}`);
-	check("失败带上了错误原因", typeof bad.error === "string" && bad.error.length > 0, bad.error ?? "(none)");
+	const bad = await pool.runTask("w1", "This round must fail.", 60_000);
+	check("a failing round is judged failed (not done/unknown)", bad.status === "failed", `${bad.status} / ${bad.text.slice(0, 20)}`);
+	check("the failure carries an error reason", typeof bad.error === "string" && bad.error.length > 0, bad.error ?? "(none)");
 	delete process.env.PI_STEWARD_DEBUG_BROKEN;
 
 	// 3) At the report layer: neither failed nor unknown may be written as done.
@@ -76,7 +76,7 @@ try {
 	const md = renderReport({
 		taskId: "t-probe-failed",
 		member: "w1",
-		task: "这一轮应当失败。",
+		task: "This round must fail.",
 		reply: "",
 		error: bad.error,
 		startedAt: Date.now() - 1000,
@@ -85,13 +85,13 @@ try {
 		selfEdits: 0,
 		outcome: bad,
 	});
-	check("报告写 status: failed", /- status: failed/.test(md), md.split("\n").find((l) => l.startsWith("- status:")) ?? "");
-	check("报告里带 error 文本", /error: /.test(md), md.split("\n").find((l) => l.startsWith("error:")) ?? "");
+	check("the report writes status: failed", /- status: failed/.test(md), md.split("\n").find((l) => l.startsWith("- status:")) ?? "");
+	check("the report carries the error text", /error: /.test(md), md.split("\n").find((l) => l.startsWith("error:")) ?? "");
 
 	const mdUnknown = renderReport({
 		taskId: "t-probe-unknown",
 		member: "w1",
-		task: "这一轮不说话",
+		task: "This round says nothing",
 		reply: "",
 		startedAt: Date.now() - 1000,
 		finishedAt: Date.now(),
@@ -99,10 +99,10 @@ try {
 		selfEdits: 0,
 		outcome: { status: "unknown", text: "" },
 	});
-	check("没正文时报告写 status: unknown（不是 done）", /- status: unknown/.test(mdUnknown));
-	check("没正文时不写「done」", !/- status: done/.test(mdUnknown));
+	check("without body text the report writes status: unknown (not done)", /- status: unknown/.test(mdUnknown));
+	check("without body text it does not write `done`", !/- status: done/.test(mdUnknown));
 } catch (error) {
-	check("终态探针跑完", false, error.message);
+	check("the terminal probe finished", false, error.message);
 } finally {
 	pool.shutdown();
 	rmSync(workdir, { recursive: true, force: true });
@@ -110,7 +110,7 @@ try {
 
 console.log();
 if (failed > 0) {
-	console.log(`${failed} 项失败`);
+	console.log(`${failed} check(s) failed`);
 	process.exit(1);
 }
-console.log("全部通过");
+console.log("all checks passed");

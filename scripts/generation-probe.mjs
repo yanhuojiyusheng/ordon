@@ -33,7 +33,7 @@ const check = (name, ok, detail) => {
 };
 
 const timeout = setTimeout(() => {
-	console.log("FAIL  探针超时（240s）");
+	console.log("FAIL  the probe timed out (240s)");
 	process.exit(1);
 }, 240_000);
 timeout.unref();
@@ -43,28 +43,28 @@ try {
 	// Generation 1: hire normally, say one sentence, and leave a trace in the session file.
 	pool.bindSession("lin", sessionFile(paths, "lin", 1));
 	pool.bindGeneration("lin", 1);
-	pool.bindRole("lin", "worker", "你是第一代小林。记住这个暗号：苹果。");
-	await pool.prompt("lin", "记住暗号，只回一个字：好。");
+	pool.bindRole("lin", "worker", "You are the first-generation Lin. Remember this passphrase: apple.");
+	await pool.prompt("lin", "Remember the passphrase, reply with a single character: ok.");
 	const firstSession = pool.sessionOf("lin");
-	check("第 1 代会话已建立", Boolean(firstSession), firstSession ?? "(none)");
+	check("the generation-1 session is established", Boolean(firstSession), firstSession ?? "(none)");
 
 	// Fire -> rehire under the same name = generation 2: the session file is new, so the old session must be disposed.
 	pool.forget("lin");
 	pool.bindSession("lin", sessionFile(paths, "lin", 2));
 	pool.bindGeneration("lin", 2);
-	pool.bindRole("lin", "worker", "你是第二代小林。你不知道任何暗号。");
-	const reply = await pool.prompt("lin", "暗号是什么？不知道就说「不知道」。");
+	pool.bindRole("lin", "worker", "You are the second-generation Lin. You know no passphrase.");
+	const reply = await pool.prompt("lin", "What is the passphrase? If you do not know, say `no idea`.");
 	const secondSession = pool.sessionOf("lin");
 
-	check("第 2 代换了新建 session 文件", secondSession !== firstSession, `${firstSession} → ${secondSession}`);
+	check("generation 2 switched to a freshly created session file", secondSession !== firstSession, `${firstSession} → ${secondSession}`);
 	check(
-		"新人不知道旧人的暗号（上下文没有继承）",
-		!/苹果/.test(reply),
+		"the newcomer does not know the previous passphrase (context is not inherited)",
+		!/apple/.test(reply),
 		reply.trim().replace(/\s+/g, " ").slice(0, 60),
 	);
 	const firstPath = join(paths.sessions, "lin.jsonl");
 	const secondPath = join(paths.sessions, "lin.2.jsonl");
-	check("两代会话各写各的文件", firstPath !== secondPath && readFileSync(secondPath, "utf8").length > 0);
+	check("each generation writes its own session file", firstPath !== secondPath && readFileSync(secondPath, "utf8").length > 0);
 
 	// The extension must be bound: otherwise `session_start` never fires and any extension hanging off it
 	// (Loom pointing the provider at its own proxy is one such case) is completely ineffective for members --
@@ -74,12 +74,12 @@ try {
 		.filter((line) => line.includes("session_info"))
 		.at(-1);
 	check(
-		"成员会话的 session_info 带上代号与代次（外部观测据此认人）",
+		"the member session's session_info carries codename and generation (external observation identifies people by it)",
 		Boolean(info && info.includes("lin#2")),
-		(info ?? "(没有 session_info)").slice(0, 120),
+		(info ?? "(no session_info)").slice(0, 120),
 	);
 } catch (error) {
-	check("代次探针跑完", false, error.message);
+	check("the generation probe finished", false, error.message);
 } finally {
 	pool.shutdown();
 	rmSync(workdir, { recursive: true, force: true });
@@ -87,7 +87,7 @@ try {
 
 console.log();
 if (failed > 0) {
-	console.log(`${failed} 项失败`);
+	console.log(`${failed} check(s) failed`);
 	process.exit(1);
 }
-console.log("全部通过");
+console.log("all checks passed");
