@@ -3,6 +3,8 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { DEFAULT_CONFIG, THINKING_LEVELS } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
 
 const basePersonFields = {
@@ -178,8 +180,8 @@ type HireDetails = {
 };
 
 const APPROVAL_SUMMARIES = {
-	pending: "待审批",
-	rejected: "未获批准",
+	pending: { en: "Pending approval", zh: "待审批" },
+	rejected: { en: "Not approved", zh: "未获批准" },
 } as const;
 
 export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters, HireDetails> {
@@ -195,6 +197,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const blocked = runtime.hireBlock();
 			if (blocked) {
 				return { content: [{ type: "text", text: blocked }], details: { ok: false, status: "blocked", members: [] }, isError: true };
@@ -235,11 +238,11 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "admitted") {
-				const names = details.members.map(({ name, codename }) => codename || name).join("、");
-				return new Text(`${theme.fg("success", "已入册")} · ${names}`, outputPad, 0);
+				const names = cardJoin(details.members.map(({ name, codename }) => codename || name));
+				return new Text(`${theme.fg("success", pickLang(cardLang(), { en: "Hired", zh: "已入册" }))} · ${names}`, outputPad, 0);
 			}
 			if (!expanded && (details?.status === "pending" || details?.status === "rejected")) {
-				const label = theme.fg("warning", APPROVAL_SUMMARIES[details.status]);
+				const label = theme.fg("warning", pickLang(cardLang(), APPROVAL_SUMMARIES[details.status]));
 				return new Text(details.requestId ? `${label} · ${details.requestId}` : label, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");

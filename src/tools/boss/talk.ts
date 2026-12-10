@@ -4,6 +4,8 @@ import { Type } from "typebox";
 import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[required] Recipient (a team member's name or codename; \"boss\" is not allowed)" }),
@@ -45,6 +47,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				};
 			}
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const blocked = runtime.blockedByDraft();
 			if (blocked) {
 				return {
@@ -97,7 +100,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "sent") {
-				return new Text(`${theme.fg("accent", "已对话")} · ${details.codename}`, outputPad, 0);
+				return new Text(`${theme.fg("accent", pickLang(cardLang(), { en: "Talk sent", zh: "已对话" }))} · ${details.codename}`, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);

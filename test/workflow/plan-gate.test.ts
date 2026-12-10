@@ -6,6 +6,7 @@ import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import type { Member } from "../../src/team/types.js";
 import type { StewardCommandDeps } from "../../src/extension/steward.js";
 import * as __load3 from "../../src/tools/boss/create-task.js";
+import { setCardLang } from "../../src/tools/card-lang.js";
 import * as __load0 from "../../src/workflow/readonly.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
@@ -613,10 +614,12 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 	expect(opened === 1 && hired.details?.status === "admitted", "hire 应自动弹窗并返回用户通过后的结果").toBeTruthy();
 	const theme = { fg: (_color: string, text: string) => text };
 	const renderContext = { outputPad: 0 };
+	setCardLang("zh");
 	const summary = renderer(hireTool).renderResult(hired, { expanded: false }, theme, renderContext).render(80).join("\n");
 	expect(summary.includes("已入册") && summary.includes("阿岩"), `雇佣摘要应显示结果和成员：${summary}`).toBeTruthy();
 	const { createCreateTaskTool } = __load3;
 	const fakeHost = {
+		config: { language: "zh" },
 		blockedByDraft: () => undefined,
 		codenameOf: () => "阿岩",
 		createTask: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),

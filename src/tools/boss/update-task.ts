@@ -2,6 +2,8 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[required] Unclosed taskId to modify (boss's own root task, or a sub-task assigned to a member)" }),
@@ -56,6 +58,7 @@ export function createUpdateTaskTool(
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const result = await runtime.updateTask("boss", params.taskId, {
 				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),
@@ -90,7 +93,7 @@ export function createUpdateTaskTool(
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "updated") {
-				return new Text(`${theme.fg("accent", "已改任务")} · ${details.codename} · ${details.taskId}`, outputPad, 0);
+				return new Text(`${theme.fg("accent", pickLang(cardLang(), { en: "Task updated", zh: "已改任务" }))} · ${details.codename} · ${details.taskId}`, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);

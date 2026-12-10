@@ -2,6 +2,8 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
@@ -66,6 +68,7 @@ export function createCreateTaskTool(
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const isSelf = SELF_TARGETS.has(params.target.trim().toLowerCase());
 			if (!isSelf) {
 				const blocked = runtime.blockedByDraft?.() ?? runtime.firstBatchBlock?.();
@@ -123,7 +126,7 @@ export function createCreateTaskTool(
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "accepted") {
-				return new Text(`${theme.fg("success", "已建任务")} · ${details.codename} · ${details.taskId}`, outputPad, 0);
+				return new Text(`${theme.fg("success", pickLang(cardLang(), { en: "Task created", zh: "已建任务" }))} · ${details.codename} · ${details.taskId}`, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);

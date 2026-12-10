@@ -3,6 +3,8 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -57,6 +59,7 @@ export function createFinishTaskTool(
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			try {
 				const ids = collectFinishTaskIds(params.taskId, params.taskIds);
 				if (ids.length === 0) {
@@ -134,20 +137,28 @@ export function createFinishTaskTool(
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "finished") {
-				const label = details.outcome === "cancelled" ? "已取消任务" : "已验收结单";
+				const label = details.outcome === "cancelled"
+					? pickLang(cardLang(), { en: "Task cancelled", zh: "已取消任务" })
+					: pickLang(cardLang(), { en: "Accepted & closed", zh: "已验收结单" });
 				return new Text(`${theme.fg("success", label)} · ${details.codename} · ${details.taskId}`, outputPad, 0);
 			}
 			if (!expanded && details?.status === "batch") {
-				const verb = details.outcome === "cancelled" ? "取消" : "验收结单";
+				const what = details.outcome === "cancelled"
+					? pickLang(cardLang(), { en: `Cancelled ${details.succeeded} task(s)`, zh: `已批量取消 ${details.succeeded} 项` })
+					: pickLang(cardLang(), { en: `Accepted & closed ${details.succeeded} task(s)`, zh: `已批量验收结单 ${details.succeeded} 项` });
 				if (details.failed === 0) {
 					return new Text(
-						`${theme.fg("success", `已批量${verb} ${details.succeeded} 项`)} · ${details.taskIds.join("、")}`,
+						`${theme.fg("success", what)} · ${cardJoin(details.taskIds)}`,
 						outputPad,
 						0,
 					);
 				}
+				const verb = details.outcome === "cancelled" ? "cancel" : "close";
 				return new Text(
-					theme.fg("error", `批量${verb}：成功 ${details.succeeded} / 失败 ${details.failed}`),
+					theme.fg("error", pickLang(cardLang(), {
+						en: `Batch ${verb}: ${details.succeeded} succeeded / ${details.failed} failed`,
+						zh: `批量${details.outcome === "cancelled" ? "取消" : "验收结单"}：成功 ${details.succeeded} / 失败 ${details.failed}`,
+					})),
 					outputPad,
 					0,
 				);

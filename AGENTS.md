@@ -14,6 +14,7 @@ pi-steward 是一个面向多角色、层级化 AI 团队协作的 pi 扩展。�
 ## 全局开发规范与门禁
 
 - **语言与静态规范**：TypeScript 使用 `NodeNext` + `erasableSyntaxOnly`；`biome.json` 强制禁止显式 `any`。
+- **提示词一律英文**：`src/prompts/*.md` 是模型侧提示词 SSOT，只写英文；人类可见中文走 `src/i18n` 与 `renderResult` 卡片，`check:docs` 有防回退门禁。
 - **源码直跑红线（Strip-Types）**：`src/rack/rack.ts` 及其直接值导入链会被 Node `--experimental-strip-types` 直跑加载，值导入必须保留 `.ts` 后缀，禁止引入重依赖或非 `.ts` 相对值导入。
 - **锁与脱敏红线**：`withStateLock` 等 SQLite 同步锁**严禁传入 `async` 回调或跨 `await` 持锁**；所有状态文件、日志与时间线落盘必须经 M13 脱敏（严禁写入未脱敏命令或工具参数）。
 - **提交前校验**：改动代码、提示词、工具描述或命令后，必须同步更新相关单测与文档并运行 `pnpm check`（涵盖 `tsc --noEmit`、`tsc -p tsconfig.test.json --noEmit`、`biome lint src test scripts`、`pnpm unit`（即 `vitest run`）、`pnpm check:docs`、`pnpm check:strip-types`）。

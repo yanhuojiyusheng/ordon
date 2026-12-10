@@ -4,6 +4,8 @@ import { Type } from "typebox";
 import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.js";
 import type { TaskLifecycleState } from "../../workflow/inject.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[required] Task id to send back for rework (t-xxx)" }),
@@ -38,6 +40,7 @@ export function createReworkTaskTool(
 				};
 			}
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const blocked = runtime.blockedByDraft();
 			if (blocked) {
 				return {
@@ -85,7 +88,9 @@ export function createReworkTaskTool(
 		renderResult(result, { expanded }, theme, { outputPad }) {
 			const { details } = result;
 			if (!expanded && details?.status === "reworked") {
-				const label = details.state === "queued" ? "已排队返工" : "已打回返工";
+				const label = details.state === "queued"
+					? pickLang(cardLang(), { en: "Requeued for rework", zh: "已排队返工" })
+					: pickLang(cardLang(), { en: "Sent back for rework", zh: "已打回返工" });
 				return new Text(`${theme.fg("warning", label)} · ${details.codename} · ${details.taskId}`, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");

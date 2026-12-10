@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
 	names: Type.Array(Type.String(), { description: "Member names to suspend (fire); the whole batch takes effect at once" }),
@@ -18,6 +19,7 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const result = await runtime.fire(params.names);
 			return {
 				content: [{ type: "text", text: result.message }],

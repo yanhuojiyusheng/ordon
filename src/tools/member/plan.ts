@@ -12,6 +12,8 @@ import {
 	type PlanStep,
 } from "../../workflow/task-plan.ts";
 import { refused, type EmitMemberEvent } from "./request.ts";
+import { pickLang } from "../../i18n/index.ts";
+import { cardLang } from "../card-lang.ts";
 
 const stepSchema = Type.Object({
 	title: Type.String({
@@ -164,7 +166,7 @@ export function createMemberPlanTool(
 			const { details } = result;
 			if (details?.status === "updated") {
 				if (details.steps.length === 0) {
-					return new Text(theme.fg("muted", `已清空执行计划 (${details.taskId})`), outputPad, 0);
+					return new Text(theme.fg("muted", pickLang(cardLang(), { en: `Plan cleared (${details.taskId})`, zh: `已清空执行计划 (${details.taskId})` })), outputPad, 0);
 				}
 				const counts = planCounts({ steps: details.steps });
 				const notePart = details.note ? ` · ${theme.fg("muted", details.note)}` : "";

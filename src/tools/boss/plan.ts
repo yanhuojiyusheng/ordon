@@ -3,6 +3,8 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pickLang } from "../../i18n/index.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 import {
 	PLAN_MAX_STEPS,
 	PLAN_MIN_STEPS,
@@ -67,6 +69,7 @@ export function createPlanTool(
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			setCardLang(runtime.config?.language);
 			const result = runtime.updatePlan("boss", params);
 			if (!result.ok) {
 				return {
@@ -94,7 +97,7 @@ export function createPlanTool(
 			if (details?.status === "updated") {
 				const plan = details.plan;
 				if (!plan || plan.steps.length === 0) {
-					return new Text(theme.fg("muted", `已清空执行计划 (${details.taskId})`), outputPad, 0);
+					return new Text(theme.fg("muted", pickLang(cardLang(), { en: `Plan cleared (${details.taskId})`, zh: `已清空执行计划 (${details.taskId})` })), outputPad, 0);
 				}
 				const counts = planCounts(plan);
 				const notePart = plan.note ? ` · ${theme.fg("muted", plan.note)}` : "";

@@ -553,6 +553,11 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	assert(/if \(options\.department\) \{[\s\S]{0,400}?disk\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
 	assert(/restoreMember\(disk, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
 	assert(/原部门未恢复，现在直属 boss/.test(runtime), "召回结论要说清直属 boss");
+	// Phase 5 把模型侧文案切成英文（head），中文只留 headZh；英文生产文案必须同样说清「直属 boss」。
+	assert(
+		/original department not restored, now boss direct/.test(runtime),
+		"召回英文生产文案要说清直属 boss（original department not restored, now boss direct）",
+	);
 	assert(readme.includes("原部门已解散的话，人回「直属 boss」"), "README 要写这条规则");
 	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");
 	// 整部门召回的恢复顺序与「召回即复任」的交接，都是审计踩出来过的坑，机制必须写在 DESIGN 里。
@@ -1093,6 +1098,22 @@ check("仓库：冲突标记门禁自测（合成 Git 仓命中 workflow/config/
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// Phase 5F 防回退：`src/prompts/*.md` 是模型侧提示词 SSOT，一律英文；中文只允许走 `src/i18n` 或
+// `renderResult` 的人类卡片轨，不许再写回提示词模板，否则中英两条轨道会再度混在一起。
+check("提示词：src/prompts/*.md 一律英文（禁中文回退）", () => {
+	const dir = join(root, "src/prompts");
+	const cjk = /[\u3400-\u9fff\uf900-\ufaff]/;
+	const files = readdirSync(dir).filter((file) => file.endsWith(".md"));
+	assert(files.length > 0, "src/prompts/ 下应该有提示词模板");
+	for (const file of files) {
+		const hit = cjk.exec(readFileSync(join(dir, file), "utf8"));
+		assert(
+			!hit,
+			`src/prompts/${file} 出现中文「${hit?.[0]}」：提示词属模型侧 SSOT，一律英文（人类文案走 src/i18n 或 renderResult 卡片）`,
+		);
 	}
 });
 
