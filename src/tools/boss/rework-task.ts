@@ -6,10 +6,10 @@ import type { TaskLifecycleState } from "../../workflow/inject.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "[必填] 要打回返工的任务编号（t-xxx）" }),
+	taskId: Type.String({ minLength: 1, description: "[required] Task id to send back for rework (t-xxx)" }),
 	text: Type.String({
 		minLength: 1,
-		description: `[必填] 本轮增量修改要求或验收未通过的具体缺口（限 ${REWORK_MAX_CHARS} 字内，写清问题点、file:line 与回归判据；禁贴完整原始日志）`,
+		description: `[required] Incremental change requirements for this round, or the specific gaps that failed acceptance (≤ ${REWORK_MAX_CHARS} chars; state the problem points, file:line, and regression criteria; no full raw logs)`,
 	}),
 });
 
@@ -26,8 +26,8 @@ export function createReworkTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			`显式打回指定任务返工：将待验收工单重新激活、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。成员空闲时立即重激活为 active；同一成员已有回合在跑时先落 queued 排队，轮到并切回原 worktree 后才执行。仅用于验收打回返工；若只是询问事实或提醒一句（不想重跑工单），请用 talk；若需求契约本身变更，请用 update_task。`,
-		promptSnippet: `打回指定 taskId 返工并重挂原 worktree（限 ${REWORK_MAX_CHARS} 字，持久化进对方 [TASKS]）。`,
+			`Explicitly send a specific task back for rework: reactivate the pending-review task, persist the latest rework requirements into the recipient's [TASKS], re-attach the original isolated worktree, and queue it for execution (≤ ${REWORK_MAX_CHARS} chars). If the member is idle it is reactivated to active immediately; if that member already has a running turn, it is first left queued and only executes after its turn comes and it switches back to the original worktree. Use only for acceptance-driven rework; to merely ask for a fact or send a one-line reminder (without rerunning the task), use talk; if the requirement contract itself changes, use update_task.`,
+		promptSnippet: `Send the given taskId back for rework and re-attach its original worktree (≤ ${REWORK_MAX_CHARS} chars, persisted into the recipient's [TASKS]).`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {

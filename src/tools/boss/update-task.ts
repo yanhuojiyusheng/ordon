@@ -4,36 +4,36 @@ import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "[必填] 要修改的未结单 taskId（boss 自己的根任务，或派给成员的子任务）" }),
+	taskId: Type.String({ minLength: 1, description: "[required] Unclosed taskId to modify (boss's own root task, or a sub-task assigned to a member)" }),
 	title: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的 ≤20 字简短任务标题（传空串清空，不传保留原值）",
+			description: "[optional] Updated short task title ≤20 chars (empty string clears it; omit to keep the original)",
 		}),
 	),
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "[选填] 更新后的核心目标或修改点（不传则保留原 goal）",
+			description: "[optional] Updated core objective or change points (omit to keep the original goal)",
 		}),
 	),
 	files: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 更新后的入口文件、file:line 或 worktree 路径（传 [] 清空，不传保留原值）",
+			description: "[optional] Updated entry files, file:line, or worktree paths ([] clears, omit to keep)",
 		}),
 	),
 	context: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的前置事实（传空串清空，不传保留原值）",
+			description: "[optional] Updated prerequisite facts (empty string clears, omit to keep)",
 		}),
 	),
 	boundaries: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 更新后的边界条件词条（传 [] 清空，不传保留原值）",
+			description: "[optional] Updated boundary-condition phrases ([] clears, omit to keep)",
 		}),
 	),
 	verify: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的验收命令或判据（传空串清空，不传保留原值）",
+			description: "[optional] Updated acceptance command or criterion (empty string clears, omit to keep)",
 		}),
 	),
 });
@@ -51,8 +51,8 @@ export function createUpdateTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"根据用户新需求或推进情况局部修改未结单的任务契约（支持修改 boss 自己的根任务，或调整派给下属的 active / queued / pending_review 工单）。契约先写入任务账本；最新 [TASKS] 状态块同步仅为尽力而为，未确认送达时下一轮/重连或 get_task 仍可读到。pending_review 返工只短时观察，未确认时回执以账本为准，勿重复触发返工。只传需要变更的字段，未传字段保持不变。",
-		promptSnippet: "局部修订自身根任务或直属未结单任务的契约字段。",
+			"Locally amend the task contract of an unclosed task per new user requirements or progress (supports boss's own root task, or active / queued / pending_review tasks assigned to subordinates). The contract is written to the task ledger first; syncing the latest [TASKS] state block is best-effort, and get_task can still read it on the next turn/reconnect while delivery is unconfirmed. For pending_review rework only observe briefly: until delivery is confirmed, treat the ledger as authoritative and do not re-trigger rework. Pass only the fields to change; unpassed fields stay as they are.",
+		promptSnippet: "Locally amend the contract fields of your own root task or a direct unclosed task.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

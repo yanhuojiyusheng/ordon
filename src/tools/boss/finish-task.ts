@@ -6,21 +6,21 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
-		Type.String({ description: "单条结单时的真实任务编号（tasks.json 中的 t-xxx：成员子工单，或 boss 自己的根任务）" }),
+		Type.String({ description: "Real task id for a single close (the t-xxx in tasks.json: a member sub-task, or boss's own root task)" }),
 	),
 	taskIds: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "批量结单的任务编号列表（一次结清多条待验收子单或连同根任务一并结单，内部自动按子单优先于父单/根单顺序执行）",
+			description: "Task ids to close in a batch (close several sub-tasks pending acceptance at once, or together with the root task; internally sub-tasks always close before parent/root tasks)",
 		}),
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "结单状态：done（默认，验收通过/根任务完成）或 cancelled（取消作废该工单；批量时作用于本次全部任务）",
+			description: "Close status: done (default, acceptance passed/root task complete) or cancelled (cancel and void the task; in a batch it applies to every task in this call)",
 		}),
 	),
 	summary: Type.Optional(
 		Type.String({
-			description: "[选填] 仅在 outcome=\"cancelled\" 时说明取消原因；常规 done 验收自动归档成员报告，请留空",
+			description: "[optional] Only explain the cancellation reason when outcome=\"cancelled\"; for regular done acceptance the member report is archived automatically, so leave it empty",
 		}),
 	),
 });
@@ -52,8 +52,8 @@ export function createFinishTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"验收并正式结单一条或多条真实任务（单条传 taskId，多条传 taskIds 一次批量结清，内部自动先结子单再结父单/boss 根任务；结单时自动归档关联 plan 至报告并从 [TASKS] 移除）。",
-		promptSnippet: "验收结单单条或多条直属子任务，支持传 taskIds 一次批量结清（可含根任务）。",
+			"Accept and formally close one or several real tasks (taskId for one, taskIds to close several at once; internally sub-tasks always close before parent/boss root tasks; closing archives the related plan into the report and removes it from [TASKS]).",
+		promptSnippet: "Accept and close one or several direct sub-tasks; pass taskIds to batch-close in one call (root task included).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

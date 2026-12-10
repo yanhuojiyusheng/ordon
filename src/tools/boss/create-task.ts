@@ -8,45 +8,45 @@ const SELF_TARGETS = new Set(["boss", "self", "me"]);
 
 const parameters = Type.Object({
 	target: Type.String({
-		description: "[必填] 接收人：填 \"boss\" 表示为自己建立当前用户需求的根任务；填成员名 name 或代号 codename 表示下派子任务",
+		description: '[required] Recipient: "boss" creates a root task for the current user requirement; a member name or codename assigns a sub-task',
 	}),
 	title: Type.Optional(
 		Type.String({
-			description: "[选填] ≤20 字的简短任务标题（便于任务树、等待树、统计与下级查看上级任务；省略时自动从 goal 提炼）",
+			description: "[optional] Short task title ≤20 chars (for the task tree, wait tree, stats, and letting subordinates see the parent task; derived from goal when omitted)",
 		}),
 	),
 	goal: Type.String({
 		minLength: 1,
-		description: "[必填] 仅写本次要达成的目标、增量修改点或核查点（禁写背景、边界、测试命令与大段具体代码实现）",
+		description: "[required] Write only the goal, incremental change points, or check points for this task (no background, boundaries, test commands, or long code implementations)",
 	}),
 	parentTaskId: Type.Optional(
 		Type.String({
-			description: "[选填] 上级任务 taskId。派给成员时，仅在你名下恰好 1 条活跃父任务（无活跃时仅 1 条排队）时自动挂载；多个候选会拒绝，必须显式指定。",
+			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[选填] 入口文件、file:line 或 worktree 路径" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Entry files, file:line, or worktree paths" })),
 	context: Type.Optional(
 		Type.String({
-			description: "[选填] 仅补充接收人尚不知道的前置事实（已在 [BOARD]/[FACTS] 或该成员历史对话中的信息留空）",
+			description: "[optional] Only add prerequisite facts the recipient does not know yet (leave empty for facts already in [BOARD]/[FACTS] or in the member's conversation history)",
 		}),
 	),
 	boundaries: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 禁改范围与必须守住的边界条件（短词条列表）；简单任务留空",
+			description: "[optional] Off-limits scope and boundary conditions to hold (short phrase list); leave empty for simple tasks",
 		}),
 	),
-	verify: Type.Optional(Type.String({ description: "[选填] 验收命令或判据；纯查询/总结留空" })),
+	verify: Type.Optional(Type.String({ description: "[optional] Acceptance command or criterion; leave empty for a pure query/summary" })),
 	isolate: Type.Optional(
-		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时显式强制分配独立 git worktree；与 readOnly: true 互斥）" }),
+		Type.Boolean({ description: "[optional] Parallel-write isolation (set true to force a dedicated git worktree; mutually exclusive with readOnly: true)" }),
 	),
 	readOnly: Type.Optional(
 		Type.Boolean({
-			description: "[选填] 只读分析单（设为 true 时不建 git worktree、不占主写锁，支持多 worker 并行调研，运行期仅放行读仓库与写入 .pi/steward/tmp/；与 isolate: true 互斥）",
+			description: "[optional] Read-only analysis task (set true to skip the git worktree and the main write lock so multiple workers can investigate in parallel; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
-			description: "[选填] 紧急越级开关：默认禁止绕过在任部长直接向部门成员或子部门派单；仅在部长失联或紧急止损时显式设为 true",
+			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
 		}),
 	),
 });
@@ -61,8 +61,8 @@ export function createCreateTaskTool(
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"创建任务（生成 taskId 写入 [TASKS]）：实质需求先传 target=\"boss\" 建根任务（闲聊无需建单）；拆子任务传成员名或代号。goal 只写核心目标，其余选填。",
-		promptSnippet: "自建根任务（target=\"boss\"）或向直属梯队下派任务契约。",
+			'Create a task (generates a taskId into [TASKS]): for a substantive requirement, create the root task first with target="boss" (chit-chat needs no task); pass a member name or codename to split off sub-tasks. goal holds only the core objective; everything else is optional.',
+		promptSnippet: 'Create your own root task (target="boss") or dispatch a task contract to your direct echelon.',
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
