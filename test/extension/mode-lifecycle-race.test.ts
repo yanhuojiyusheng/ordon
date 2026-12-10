@@ -13,14 +13,14 @@ import { fireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { MemberMessage, ReanchorRecord, deferred, hireStaff, internals, mustGet, waitSignal } from "./_receipt-fixture.ts";
 
 
-it("C10：暂停门闩期间成员被解雇并同名重招，不得把新代写成 interrupted", async () => {
+it("C10: a member fired and rehired under the same name while the pause latch is held must not be written as interrupted", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-c10-generation-"));
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
-			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 
@@ -64,45 +64,45 @@ it("C10：暂停门闩期间成员被解雇并同名重招，不得把新代写�
 			return "";
 		};
 
-		const t1 = await runtime.createTask("w1", "写模块一");
-		const t2 = await runtime.createTask("w2", "写模块二");
-		await Promise.all([mustGet(started, "w1", "w1 起跑信号").promise, mustGet(started, "w2", "w2 起跑信号").promise]);
+		const t1 = await runtime.createTask("w1", "write module one");
+		const t2 = await runtime.createTask("w2", "write module two");
+		await Promise.all([mustGet(started, "w1", "w1 start signal").promise, mustGet(started, "w2", "w2 start signal").promise]);
 
 		// Start the pause: it parks on the w1 gate of `Promise.allSettled([...taskTargets].map(abort))`.
-		const pausing = runtime.pauseWork("门闩期间换代");
+		const pausing = runtime.pauseWork("generation swap while the latch is held");
 		await entered.promise;
 
 		// While latched: fire w1 and rehire generation 2 under the same name (the generation derives from retired in hireMember; the in-memory generation must not be edited).
 		const fired = await runtime.fire(["w1"]);
-		expect(fired.ok, `门闩期间应能解雇 w1：${JSON.stringify(fired)}`).toBeTruthy();
+		expect(fired.ok, `w1 should be fired while the latch is held: ${JSON.stringify(fired)}`).toBeTruthy();
 		const disk = loadTeam(paths);
-		hireStaff(disk, paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+		hireStaff(disk, paths, [{ name: "w1", codename: "Nova", role: "worker", department: "core" }]);
 		saveTeam(paths, disk);
 
 		release.resolve();
 		const paused = await pausing;
 
 		// The generation really changed (otherwise the assertions below only test the old generation, i.e. a vacuous test).
-		expect(runtime.team.members.w1?.generation, `门闩期间 w1 应为第 2 代，实际 ${JSON.stringify(runtime.team.members.w1?.generation)}`).toBe(2);
+		expect(runtime.team.members.w1?.generation, `w1 should be generation 2 while the latch is held, actual ${JSON.stringify(runtime.team.members.w1?.generation)}`).toBe(2);
 		// The new generation must not inherit the previous one's interrupted state: it is not the working member that was paused.
-		expect(runtime.tracker.get("w1")?.state, `换代后的 w1 不得被写成 interrupted，实际 ${JSON.stringify(runtime.tracker.get("w1"))}`).not.toBe("interrupted");
+		expect(runtime.tracker.get("w1")?.state, `w1 must not be written as interrupted after a generation swap, actual ${JSON.stringify(runtime.tracker.get("w1"))}`).not.toBe("interrupted");
 		// The summary shares its source with "the set that really wrote markPaused": skipped members must disappear with it.
-		expect(!paused.pausedMembers.includes("w1"), `pausedMembers 不得含已换代的 w1：${JSON.stringify(paused.pausedMembers)}`).toBeTruthy();
-		expect(paused.pausedMembers.length === 1 && paused.pausedMembers[0] === "w2", `应只暂停 w2，实际 ${JSON.stringify(paused.pausedMembers)}`).toBeTruthy();
+		expect(!paused.pausedMembers.includes("w1"), `pausedMembers must not contain the swapped w1: ${JSON.stringify(paused.pausedMembers)}`).toBeTruthy();
+		expect(paused.pausedMembers.length === 1 && paused.pausedMembers[0] === "w2", `only w2 should pause, actual ${JSON.stringify(paused.pausedMembers)}`).toBeTruthy();
 		// The same-generation normal path loses nothing: another member actually running is still paused, so the pause itself is not broken.
-		expect(runtime.tracker.get("w2")?.state, `同代的 w2 应被正常暂停，实际 ${JSON.stringify(runtime.tracker.get("w2"))}`).toBe("interrupted");
-		expect(runtime.tracker.get("w2")?.taskId, `w2 应保留自己的在途 taskId，实际 ${JSON.stringify(runtime.tracker.get("w2")?.taskId)}`).toBe(t2.taskId);
-		expect(paused.pausedTasks, `任务快照不受换代影响，应仍为 2 条，实际 ${JSON.stringify(paused.pausedTasks)}`).toBe(2);
-		expect(runtime.hasPausedTasks(), "暂停态应仍然成立（不得因换代整体作废）").toBe(true);
-		expect(paused.message.includes("Paused 1 working member(s)"), `摘要里的名数应与实际一致：${paused.message}`).toBeTruthy();
-		expect(t1.taskId !== t2.taskId && abortCalls.includes("w2") && worktreeCalls.includes("w1"), `前置核对：两条任务与 abort/release 路径都应走到：${JSON.stringify({ abortCalls, worktreeCalls })}`).toBeTruthy();
+		expect(runtime.tracker.get("w2")?.state, `same-generation w2 should pause normally, actual ${JSON.stringify(runtime.tracker.get("w2"))}`).toBe("interrupted");
+		expect(runtime.tracker.get("w2")?.taskId, `w2 should keep its own in-flight taskId, actual ${JSON.stringify(runtime.tracker.get("w2")?.taskId)}`).toBe(t2.taskId);
+		expect(paused.pausedTasks, `the task snapshot is unaffected by the swap and should still hold 2, actual ${JSON.stringify(paused.pausedTasks)}`).toBe(2);
+		expect(runtime.hasPausedTasks(), "the paused state must still hold (a swap must not void it wholesale)").toBe(true);
+		expect(paused.message.includes("Paused 1 working member(s)"), `the count in the summary should match reality: ${paused.message}`).toBeTruthy();
+		expect(t1.taskId !== t2.taskId && abortCalls.includes("w2") && worktreeCalls.includes("w1"), `setup check: both tasks and the abort/release paths should be exercised: ${JSON.stringify({ abortCalls, worktreeCalls })}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupted，也不得留旧代的重试与暂停快照", async () => {
+it("C10-b route B: a generation swap inside the pause/resume window must not write the new generation as interrupted nor leave the old generation's retry and pause snapshots", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-b-"));
 	// Every gate is registered and then released in `finally`: a mid-assertion throw must not leave a dangling promise.
 	const gates = [];
@@ -110,8 +110,8 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
-			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 
@@ -133,9 +133,9 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 			const status = runtime.tracker.get("w1");
 			// `fire`'s `drop()` already removed the entry, and the generation-change branch contract is "leave no trace": no interrupted write,
 			// and no running or other terminal state either (whether it is visible is up to the enrolment flow).
-			expect(status === undefined || status.state !== "interrupted" || !String(status.note ?? "").includes(pauseNote), `${label}：新代不得带暂停中断态，实际 ${JSON.stringify(status)}`).toBeTruthy();
-			expect(status === undefined || status.state !== "running", `${label}：新代不得被写成 running，实际 ${JSON.stringify(status)}`).toBeTruthy();
-			expect(internals(runtime).retryMembers.get("w1"), `${label}：不得留 w1 的旧代重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(undefined);
+			expect(status === undefined || status.state !== "interrupted" || !String(status.note ?? "").includes(pauseNote), `${label}: the new generation must not carry the paused-interrupted state, actual ${JSON.stringify(status)}`).toBeTruthy();
+			expect(status === undefined || status.state !== "running", `${label}: the new generation must not be written as running, actual ${JSON.stringify(status)}`).toBeTruthy();
+			expect(internals(runtime).retryMembers.get("w1"), `${label}: no old-generation retry record for w1 may remain, actual ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(undefined);
 		};
 
 		// ---- Phase 1: generation change while the pause gate is held (C10 already guarantees no trace on the pause side; this guards regressions) ----
@@ -153,31 +153,31 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		};
 		// Simulate w1 handling an ordinary talk (no pending task) while w2 is idle.
 		runtime.tracker.begin("w1");
-		const pausing = runtime.pauseWork("门闩期间换代");
+		const pausing = runtime.pauseWork("generation swap while the latch is held");
 		await pauseEntered.promise;
 		const fired = await runtime.fire(["w1"]);
-		expect(fired.ok, `门闩期间应能解雇 w1：${JSON.stringify(fired)}`).toBeTruthy();
+		expect(fired.ok, `w1 should be fired while the latch is held: ${JSON.stringify(fired)}`).toBeTruthy();
 		const disk = loadTeam(paths);
-		hireStaff(disk, paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+		hireStaff(disk, paths, [{ name: "w1", codename: "Nova", role: "worker", department: "core" }]);
 		saveTeam(paths, disk);
 		pauseGate.resolve();
 		const paused = await pausing;
-		expect(paused.ok, `暂停应成功：${JSON.stringify(paused)}`).toBeTruthy();
-		expect(runtime.team.members.w1?.generation, `门闩期间 w1 应为第 2 代，实际 ${JSON.stringify(runtime.team.members.w1?.generation)}`).toBe(2);
-		assertNoPauseTrace("暂停换代");
-		expect(!internals(runtime).pausedTalkMembers.includes("w1"), `旧代的暂停快照必须清干净，实际 ${JSON.stringify(internals(runtime).pausedTalkMembers)}`).toBeTruthy();
-		expect(!internals(runtime).pausedTasks.some((task) => task.target === "w1"), `旧代任务快照不得残留：${JSON.stringify(internals(runtime).pausedTasks)}`).toBeTruthy();
-		expect(runtime.hasPausedTasks(), `旧代换代后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
+		expect(paused.ok, `pausing should succeed: ${JSON.stringify(paused)}`).toBeTruthy();
+		expect(runtime.team.members.w1?.generation, `w1 should be generation 2 while the latch is held, actual ${JSON.stringify(runtime.team.members.w1?.generation)}`).toBe(2);
+		assertNoPauseTrace("pause with generation swap");
+		expect(!internals(runtime).pausedTalkMembers.includes("w1"), `the old generation's pause snapshot must be fully cleared, actual ${JSON.stringify(internals(runtime).pausedTalkMembers)}`).toBeTruthy();
+		expect(!internals(runtime).pausedTasks.some((task) => task.target === "w1"), `no old-generation task snapshot may remain: ${JSON.stringify(internals(runtime).pausedTasks)}`).toBeTruthy();
+		expect(runtime.hasPausedTasks(), `no resumable items should remain after the old generation is replaced, actual ${runtime.hasPausedTasks()}`).toBe(false);
 		// The next resume must not report "awaiting retry": the old generation's retry record must not exist.
 		const emptyResume = await runtime.resumeWork();
-		expect(!emptyResume.message.includes("awaiting retry") && !emptyResume.message.includes("failed to wake"), `换代后不得凭空报待重试：${emptyResume.message}`).toBeTruthy();
+		expect(!emptyResume.message.includes("awaiting retry") && !emptyResume.message.includes("failed to wake"), `after a generation swap no pending retry may be reported out of nowhere: ${emptyResume.message}`).toBeTruthy();
 
 		// ---- Phase 2: the generation had already changed at the moment recovery failed (generation re-check in the catch branch) ----
 		runtime.pool.abort = async () => {};
 		runtime.tracker.begin("w1");
-		expect(runtime.tracker.get("w1")?.state, "第二段前置：w1（第 2 代）应在 running").toBe("running");
-		const paused2 = await runtime.pauseWork("第二次暂停");
-		expect(paused2.ok && paused2.pausedMembers.includes("w1"), `第二段应暂停 w1：${JSON.stringify(paused2)}`).toBeTruthy();
+		expect(runtime.tracker.get("w1")?.state, "second leg setup: w1 (generation 2) should be running").toBe("running");
+		const paused2 = await runtime.pauseWork("second pause");
+		expect(paused2.ok && paused2.pausedMembers.includes("w1"), `the second leg should pause w1: ${JSON.stringify(paused2)}`).toBeTruthy();
 		const insertEntered = deferred();
 		const insertGate = deferred();
 		gates.push(insertGate);
@@ -185,33 +185,33 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 			if (name !== "w1" || !text.includes("Work resumed; continue")) return "";
 			insertEntered.resolve();
 			await insertGate.promise;
-			throw new Error("rack 未注册会话");
+			throw new Error("rack session not registered");
 		};
 		const resuming = runtime.resumeWork();
 		await insertEntered.promise;
 		const fired2 = await runtime.fire(["w1"]);
-		expect(fired2.ok, `第二段门闩期间应能解雇 w1：${JSON.stringify(fired2)}`).toBeTruthy();
+		expect(fired2.ok, `w1 should be fired during the second latch window: ${JSON.stringify(fired2)}`).toBeTruthy();
 		const disk2 = loadTeam(paths);
-		hireStaff(disk2, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		hireStaff(disk2, paths, [{ name: "w1", codename: "Nova Again", role: "worker", department: "core" }]);
 		saveTeam(paths, disk2);
 		insertGate.resolve();
 		const resumed2 = await resuming;
-		expect(runtime.team.members.w1?.generation === 3 || loadTeam(paths).members.w1?.generation === 3, `第二段门闩期间 w1 应再换代，实际 ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`).toBeTruthy();
+		expect(runtime.team.members.w1?.generation === 3 || loadTeam(paths).members.w1?.generation === 3, `w1 should swap generation again during the second latch window, actual ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`).toBeTruthy();
 		// The failure happened after the generation change: the new generation must not be painted interrupted, no old-generation retry may be recorded, and no noisy warning may be emitted.
-		assertNoPauseTrace("恢复失败换代");
-		expect(!resumed2.resumedMembers.includes("w1"), `失败且换代时不得谎报唤醒了 w1：${JSON.stringify(resumed2.resumedMembers)}`).toBeTruthy();
-		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
+		assertNoPauseTrace("resume failure with generation swap");
+		expect(!resumed2.resumedMembers.includes("w1"), `on failure with a generation swap, waking w1 must not be falsely reported: ${JSON.stringify(resumed2.resumedMembers)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `a failure caused by a generation swap must not alert the boss, actual ${JSON.stringify(warnings)}`).toBeTruthy();
 		// Side evidence of "no stale entry left": the next resume reports no retry and no dangling pending-recovery item remains.
 		const again = await runtime.resumeWork();
-		expect(!again.message.includes("awaiting retry") && !again.message.includes("failed to wake"), `换代后不得凭空报待重试：${again.message}`).toBeTruthy();
-		expect(runtime.hasPausedTasks(), `第二段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
+		expect(!again.message.includes("awaiting retry") && !again.message.includes("failed to wake"), `after a generation swap no pending retry may be reported out of nowhere: ${again.message}`).toBeTruthy();
+		expect(runtime.hasPausedTasks(), `second leg: no resumable items should remain after wrap-up, actual ${runtime.hasPausedTasks()}`).toBe(false);
 
 		// ---- Phase 3: the member had already left the roster when the recovery failed (fire does not rehire) ----
 		// On roster departure `undefined ?? 1` matches the old generation 1, so the old code wrote an interrupted entry plus a retry record plus a
 		// warning for someone no longer enrolled. This guards the `!current` branch.
 		runtime.tracker.begin("w1");
-		const paused3 = await runtime.pauseWork("第三次暂停");
-		expect(paused3.ok && paused3.pausedMembers.includes("w1"), `第三段应暂停 w1：${JSON.stringify(paused3)}`).toBeTruthy();
+		const paused3 = await runtime.pauseWork("third pause");
+		expect(paused3.ok && paused3.pausedMembers.includes("w1"), `the third leg should pause w1: ${JSON.stringify(paused3)}`).toBeTruthy();
 		const departedEntered = deferred();
 		const departedGate = deferred();
 		gates.push(departedGate);
@@ -219,21 +219,21 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 			if (name !== "w1" || !text.includes("Work resumed; continue")) return "";
 			departedEntered.resolve();
 			await departedGate.promise;
-			throw new Error("rack 未注册会话");
+			throw new Error("rack session not registered");
 		};
 		const resuming3 = runtime.resumeWork();
 		await departedEntered.promise;
 		const fired3 = await runtime.fire(["w1"]);
-		expect(fired3.ok, `第三段门闩期间应能解雇 w1：${JSON.stringify(fired3)}`).toBeTruthy();
-		expect(!loadTeam(paths).members.w1, `第三段：w1 应已离册，实际 ${JSON.stringify(loadTeam(paths).members.w1?.name)}`).toBeTruthy();
+		expect(fired3.ok, `w1 should be fired during the third latch window: ${JSON.stringify(fired3)}`).toBeTruthy();
+		expect(!loadTeam(paths).members.w1, `③ third leg: w1 should have left the roster, actual ${JSON.stringify(loadTeam(paths).members.w1?.name)}`).toBeTruthy();
 		departedGate.resolve();
 		const resumed3 = await resuming3;
 		const gone = runtime.tracker.get("w1");
-		expect(gone === null || gone === undefined, `离册后不得给 w1 留状态条目（尤其不得是 interrupted），实际 ${JSON.stringify(gone)}`).toBeTruthy();
-		expect(internals(runtime).retryMembers.size, `离册后不得留重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
-		expect(!resumed3.resumedMembers.includes("w1"), `离册时不得谎报唤醒了 w1：${JSON.stringify(resumed3.resumedMembers)}`).toBeTruthy();
-		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `离册导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
-		expect(runtime.hasPausedTasks(), `第三段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
+		expect(gone === null || gone === undefined, `after leaving the roster w1 must get no tracker entry (especially not interrupted), actual ${JSON.stringify(gone)}`).toBeTruthy();
+		expect(internals(runtime).retryMembers.size, `after leaving the roster no retry record may remain, actual ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
+		expect(!resumed3.resumedMembers.includes("w1"), `leaving the roster must not falsely report waking w1: ${JSON.stringify(resumed3.resumedMembers)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `a failure caused by leaving the roster must not alert the boss, actual ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(runtime.hasPausedTasks(), `③ third leg: no resumable items should remain after wrap-up, actual ${runtime.hasPausedTasks()}`).toBe(false);
 		runtime.stop();
 	} finally {
 		for (const gate of gates) gate.resolve();
@@ -241,15 +241,15 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 	}
 });
 
-it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakePrompt、也不许谎报唤醒或写 tracker 条目", async () => {
+it("C10-b route A: a generation swap while awaiting the wake must not deliver the old wakePrompt to the new generation, nor falsely report a wake or write a tracker entry", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-a-"));
 	const gates = [];
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
-			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 		const oldSession = loadTeam(paths).members.w1?.sessionFile;
@@ -274,7 +274,7 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 
 		runtime.tracker.begin("w1");
 		const paused = await runtime.pauseWork();
-		expect(paused.ok && paused.pausedMembers.includes("w1"), `前置：应暂停在跑 talk 的 w1，实际 ${JSON.stringify(paused)}`).toBeTruthy();
+		expect(paused.ok && paused.pausedMembers.includes("w1"), `setup: w1, running a talk conversation, should be paused, actual ${JSON.stringify(paused)}`).toBeTruthy();
 
 		// `syncMemberContext(name, true)` is the only signature of the wake path: the re-anchor gate can only hang there.
 		// Hanging it on `pool.insert` would be hit early by the pre-start insert and never exercise this window.
@@ -295,34 +295,34 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 		await entered.promise;
 		// Change the generation inside the window between the wake request being sent and it reaching insert.
 		const fired = await runtime.fire(["w1"]);
-		expect(fired.ok, `唤醒窗口里应能解雇 w1：${JSON.stringify(fired)}`).toBeTruthy();
+		expect(fired.ok, `w1 should be fired inside the wake window: ${JSON.stringify(fired)}`).toBeTruthy();
 		const disk = loadTeam(paths);
-		hireStaff(disk, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		hireStaff(disk, paths, [{ name: "w1", codename: "Nova Again", role: "worker", department: "core" }]);
 		saveTeam(paths, disk);
 		gate.resolve();
 		const resumed = await resuming;
 
-		expect(runtime.team.members.w1?.generation === 2 || loadTeam(paths).members.w1?.generation === 2, `唤醒窗口里 w1 应换代，实际 ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`).toBeTruthy();
+		expect(runtime.team.members.w1?.generation === 2 || loadTeam(paths).members.w1?.generation === 2, `w1 should swap generation inside the wake window, actual ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`).toBeTruthy();
 		// The wake request does not belong to the new generation: the old generation's wakePrompt must not be delivered.
-		expect(!inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `换代后不得向新代投递旧代唤醒：${JSON.stringify(inserts)}`).toBeTruthy();
+		expect(!inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `after a generation swap the old wake must not be delivered to the new generation: ${JSON.stringify(inserts)}`).toBeTruthy();
 		// And it must not falsely claim that "re-injecting the status block woke w1".
-		expect(!resumed.resumedMembers.includes("w1"), `resumedMembers 不得含已换代的 w1：${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
-		expect(!resumed.message.includes("阿再(w1)"), `摘要不得声称唤醒了新代：${resumed.message}`).toBeTruthy();
+		expect(!resumed.resumedMembers.includes("w1"), `resumedMembers must not contain w1 after a generation swap: ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
+		expect(!resumed.message.includes("Nova Again(w1)"), `the summary must not claim the new generation was woken: ${resumed.message}`).toBeTruthy();
 		// The generation-change branch leaves no trace: `fire`'s `drop()` already removed the entry, so no idle write is allowed here, nor running/paused state.
 		// Assert explicitly that there is no entry: `null` also satisfies `!== "interrupted"`, so a state-word-only assertion would miss this path.
 		const status = runtime.tracker.get("w1");
-		expect(status === null || status === undefined, `换代后新代在 tracker 里不得有条目（fire 已 drop，不得替他补），实际 ${JSON.stringify(status)}`).toBeTruthy();
-		expect(status === undefined || status.state !== "running", `新代不得被写成 running：${JSON.stringify(status)}`).toBeTruthy();
-		expect(status === undefined || !String(status.note ?? "").includes(NOTE_PAUSED), `新代不得带暂停 note：${JSON.stringify(status)}`).toBeTruthy();
-		expect(internals(runtime).retryMembers.get("w1"), `不得留 w1 的旧代重试记录：${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(undefined);
+		expect(status === null || status === undefined, `after the swap the new generation must have no tracker entry (fire already dropped it; do not backfill), actual ${JSON.stringify(status)}`).toBeTruthy();
+		expect(status === undefined || status.state !== "running", `the new generation must not be written as running: ${JSON.stringify(status)}`).toBeTruthy();
+		expect(status === undefined || !String(status.note ?? "").includes(NOTE_PAUSED), `the new generation must not carry the pause note: ${JSON.stringify(status)}`).toBeTruthy();
+		expect(internals(runtime).retryMembers.get("w1"), `no old-generation retry record for w1 may remain: ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(undefined);
 		// The new generation may only use its own session file and must not fall back to the old generation's.
 		const newSession = loadTeam(paths).members.w1?.sessionFile;
-		expect(Boolean(newSession) && newSession !== oldSession, `新代应有自己的会话文件，实际 ${JSON.stringify({ oldSession, newSession })}`).toBeTruthy();
+		expect(Boolean(newSession) && newSession !== oldSession, `the new generation should have its own session file, actual ${JSON.stringify({ oldSession, newSession })}`).toBeTruthy();
 		// The old generation's status block must not be pushed to the new one (the block in `syncMemberContext` was snapshotted before the change and only fits the old generation).
-		expect(!contexts.some((one) => one.name === "w1" && !one.reanchor && (one.state ?? "").includes("阿一")), `不得把旧代状态块推给新代：${JSON.stringify(contexts)}`).toBeTruthy();
+		expect(!contexts.some((one) => one.name === "w1" && !one.reanchor && (one.state ?? "").includes("Alex")), `the old generation's state block must not be pushed to the new generation: ${JSON.stringify(contexts)}`).toBeTruthy();
 		// Close out without dangling pending-recovery items and without spurious warnings.
-		expect(runtime.hasPausedTasks(), `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
-		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(runtime.hasPausedTasks(), `no resumable items should remain after wrap-up, actual ${runtime.hasPausedTasks()}`).toBe(false);
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `a generation swap is not a failure and must not alert: ${JSON.stringify(warnings)}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		for (const gate of gates) gate.resolve();
@@ -330,15 +330,15 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 	}
 });
 
-it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」记到新代头上", async () => {
+it("C10-b route C: a generation swap before `pool.insert` returns must not record 'resumed' against the new generation", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-c-"));
 	const gates = [];
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
-			{ name: "w2", codename: "阿二", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 
@@ -358,18 +358,18 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 
 		// ---- Control group: without a generation change the same path must still record "recovered", proving this gate only fires in the change window ----
 		runtime.tracker.begin("w1");
-		const paused1 = await runtime.pauseWork("对照暂停");
-		expect(paused1.ok && paused1.pausedMembers.includes("w1"), `对照组应暂停 w1：${JSON.stringify(paused1)}`).toBeTruthy();
+		const paused1 = await runtime.pauseWork("control pause");
+		expect(paused1.ok && paused1.pausedMembers.includes("w1"), `the control leg should pause w1: ${JSON.stringify(paused1)}`).toBeTruthy();
 		const resumed1 = await runtime.resumeWork();
-		expect(JSON.stringify(resumed1.resumedMembers), `对照组：未换代时必须照常记「已恢复 w1」，实际 ${JSON.stringify(resumed1.resumedMembers)}`).toBe('["w1"]');
-		expect(runtime.tracker.get("w1")?.state, `对照组：未换代时唤醒后应为 running，实际 ${JSON.stringify(runtime.tracker.get("w1"))}`).toBe("running");
-		expect(resumed1.message.includes("re-injected the latest state block to wake 1 previously working member(s)"), `对照组：未换代时应播报唤醒成功，实际 ${resumed1.message}`).toBeTruthy();
+		expect(JSON.stringify(resumed1.resumedMembers), `control: without a swap, "w1 resumed" must be recorded as usual, actual ${JSON.stringify(resumed1.resumedMembers)}`).toBe('["w1"]');
+		expect(runtime.tracker.get("w1")?.state, `control: without a swap the wake should leave it running, actual ${JSON.stringify(runtime.tracker.get("w1"))}`).toBe("running");
+		expect(resumed1.message.includes("re-injected the latest state block to wake 1 previously working member(s)"), `control: without a swap the wake should be announced as successful, actual ${resumed1.message}`).toBeTruthy();
 
 		// ---- Case under test: the generation had already changed when `pool.insert` returned success ----
 		runtime.tracker.begin("w1");
-		expect(runtime.tracker.get("w1")?.state, "被测段前置：w1 应在 running").toBe("running");
-		const paused2 = await runtime.pauseWork("insert 成功返回窗口");
-		expect(paused2.ok && paused2.pausedMembers.includes("w1"), `被测段应暂停 w1：${JSON.stringify(paused2)}`).toBeTruthy();
+		expect(runtime.tracker.get("w1")?.state, "subject setup: w1 should be running").toBe("running");
+		const paused2 = await runtime.pauseWork("insert-returns window");
+		expect(paused2.ok && paused2.pausedMembers.includes("w1"), `the subject leg should pause w1: ${JSON.stringify(paused2)}`).toBeTruthy();
 		const entered = deferred();
 		const gate = deferred();
 		gates.push(gate);
@@ -388,25 +388,25 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 		const resuming = runtime.resumeWork();
 		await entered.promise;
 		const fired = await runtime.fire(["w1"]);
-		expect(fired.ok, `insert 窗口里应能解雇 w1：${JSON.stringify(fired)}`).toBeTruthy();
+		expect(fired.ok, `w1 should be fired inside the insert window: ${JSON.stringify(fired)}`).toBeTruthy();
 		const disk = loadTeam(paths);
-		hireStaff(disk, paths, [{ name: "w1", codename: "阿再", role: "worker", department: "core" }]);
+		hireStaff(disk, paths, [{ name: "w1", codename: "Nova Again", role: "worker", department: "core" }]);
 		saveTeam(paths, disk);
 		// Release: the old generation's insert returns success, which is precisely the defect condition.
 		gate.resolve();
 		const resumed2 = await resuming;
 
-		expect(loadTeam(paths).members.w1?.generation, `insert 窗口里 w1 应换代，实际 ${JSON.stringify(loadTeam(paths).members.w1?.generation)}`).toBe(2);
-		expect(inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `前置：旧代的 wake 必须真的投递出去了，实际 ${JSON.stringify(inserts)}`).toBeTruthy();
+		expect(loadTeam(paths).members.w1?.generation, `w1 should swap generation inside the insert window, actual ${JSON.stringify(loadTeam(paths).members.w1?.generation)}`).toBe(2);
+		expect(inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `setup: the old generation's wake must really have been delivered, actual ${JSON.stringify(inserts)}`).toBeTruthy();
 		// The wake went to an old generation that no longer exists: "recovered" must not be recorded against the current one.
-		expect(resumed2.resumedMembers.length, `换代窗口里 insert 成功返回不得记「已恢复」，实际 ${JSON.stringify(resumed2.resumedMembers)}`).toBe(0);
-		expect(resumed2.resumedTasks, `不得续跑任务，实际 ${resumed2.resumedTasks}`).toBe(0);
-		expect(!resumed2.message.includes("re-injected the latest state block to wake"), `不得播报唤醒成功：${resumed2.message}`).toBeTruthy();
+		expect(resumed2.resumedMembers.length, `inside a generation-swap window a successful insert must not record resumed, actual ${JSON.stringify(resumed2.resumedMembers)}`).toBe(0);
+		expect(resumed2.resumedTasks, `no task should be resumed, actual ${resumed2.resumedTasks}`).toBe(0);
+		expect(!resumed2.message.includes("re-injected the latest state block to wake"), `the wake must not be announced as successful: ${resumed2.message}`).toBeTruthy();
 		const status = runtime.tracker.get("w1");
-		expect(status === null || status === undefined || (status.state !== "running" && status.state !== "interrupted"), `新代不得被写成 running/interrupted，实际 ${JSON.stringify(status)}`).toBeTruthy();
-		expect(internals(runtime).retryMembers.size, `不得留待重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
-		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代窗口不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
-		expect(runtime.hasPausedTasks(), `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
+		expect(status === null || status === undefined || (status.state !== "running" && status.state !== "interrupted"), `the new generation must not be written as running/interrupted, actual ${JSON.stringify(status)}`).toBeTruthy();
+		expect(internals(runtime).retryMembers.size, `no pending-retry record may remain, actual ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `a generation-swap window is not a failure and must not alert: ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(runtime.hasPausedTasks(), `no resumable items should remain after wrap-up, actual ${runtime.hasPausedTasks()}`).toBe(false);
 		runtime.stop();
 	} finally {
 		for (const gate of gates) gate.resolve();
@@ -450,10 +450,10 @@ const eStopScenario = (tag: string) => {
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireStaff(team, paths, [
-		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
-		{ name: "w2", codename: "阿二", role: "worker", department: "core" },
-		{ name: "w3", codename: "阿三", role: "worker", department: "core" },
-		{ name: "m1", codename: "阿话", role: "manager", department: "core" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+		{ name: "w2", codename: "Blair", role: "worker", department: "core" },
+		{ name: "w3", codename: "Cory", role: "worker", department: "core" },
+		{ name: "m1", codename: "Ada", role: "manager", department: "core" },
 	]);
 	saveTeam(paths, team);
 	const inserts: MemberMessage[] = [];
@@ -485,25 +485,25 @@ const eStopScenario = (tag: string) => {
 	return { paths, runtime, inserts, started, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 };
 
-it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9，禁泛化清 interrupted）", async () => {
+it("E: after /steward stop in the paused state, reset relies on the pause snapshot (5 positive / 9 negative cases, no blanket interrupted clearing)", async () => {
 	// Positive (1): a formal task is paused -> stop w1 -> idle plus "stopped" plus a cleared taskId.
 	{
 		const s = eStopScenario("pos1");
 		try {
-			const task = await s.runtime.createTask("w1", "写模块一");
-			await mustGet(s.started, "w1", "w1 起跑信号").promise;
-			const paused = await s.runtime.pauseWork("E 正例①");
-			expect(paused.ok && paused.pausedMembers.includes("w1"), `① 前置：w1 应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
-			expect(s.runtime.tracker.get("w1")?.state, `① 前置：w1 应为 interrupted：${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
+			const task = await s.runtime.createTask("w1", "write module one");
+			await mustGet(s.started, "w1", "w1 start signal").promise;
+			const paused = await s.runtime.pauseWork("E positive 1");
+			expect(paused.ok && paused.pausedMembers.includes("w1"), `① setup: w1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
+			expect(s.runtime.tracker.get("w1")?.state, `① setup: w1 should be interrupted: ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
 
 			const stopped = await s.runtime.stopWork("w1");
-			expect(stopped.ok, `① stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `① stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("w1");
-			expect(after?.state, `① stop 后 w1 必须复位成 idle，实际 ${JSON.stringify(after)}`).toBe("idle");
-			expect(after?.note, `① note 应为「已停止」，实际 ${JSON.stringify(after?.note)}`).toBe(NOTE_STOPPED);
-			expect(after && !("taskId" in after), `① taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
-			expect(task.taskId.length, "① 前置：工单应已登记").toBeGreaterThan(0);
-			expect(s.runtime.hasPausedTasks(), "① 停完后不得再报「还有暂停的任务」").toBe(false);
+			expect(after?.state, `① after stop w1 must reset to idle, actual ${JSON.stringify(after)}`).toBe("idle");
+			expect(after?.note, `① the note should be stopped, actual ${JSON.stringify(after?.note)}`).toBe(NOTE_STOPPED);
+			expect(after && !("taskId" in after), `① taskId must be cleared, actual ${JSON.stringify(after?.taskId)}`).toBeTruthy();
+			expect(task.taskId.length, "① setup: the ticket should be registered").toBeGreaterThan(0);
+			expect(s.runtime.hasPausedTasks(), "① after stopping, it must not report paused tasks again").toBe(false);
 		} finally {
 			s.cleanup();
 		}
@@ -514,15 +514,15 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 		const s = eStopScenario("pos2");
 		try {
 			s.runtime.tracker.begin("m1");
-			const paused = await s.runtime.pauseWork("E 正例②");
-			expect(paused.ok && paused.pausedMembers.includes("m1"), `② 前置：m1 应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
-			expect(s.runtime.tracker.get("m1")?.state, "② 前置：m1 应为 interrupted").toBe("interrupted");
+			const paused = await s.runtime.pauseWork("E positive 2");
+			expect(paused.ok && paused.pausedMembers.includes("m1"), `② setup: m1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
+			expect(s.runtime.tracker.get("m1")?.state, "② setup: m1 should be interrupted").toBe("interrupted");
 
 			const stopped = await s.runtime.stopWork("m1");
-			expect(stopped.ok, `② stop m1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `② stop m1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("m1");
-			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `② talk-only 停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
-			expect(after && !("taskId" in after), `② taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
+			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `② a talk-only stop should leave idle + stopped, actual ${JSON.stringify(after)}`).toBeTruthy();
+			expect(after && !("taskId" in after), `② taskId must be cleared, actual ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 		} finally {
 			s.cleanup();
 		}
@@ -542,18 +542,18 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 				return "";
 			};
 			s.runtime.tracker.begin("m1");
-			const paused = await s.runtime.pauseWork("E 正例③");
-			expect(paused.ok && paused.pausedMembers.includes("m1"), `③ 前置：m1 应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			const paused = await s.runtime.pauseWork("E positive 3");
+			expect(paused.ok && paused.pausedMembers.includes("m1"), `③ setup: m1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
 
 			await s.runtime.resumeWork();
-			expect(internals(s.runtime).retryMembers.get("m1"), `③ 前置：应留下 m1 的待重试记录（代次 1），实际 ${JSON.stringify([...internals(s.runtime).retryMembers])}`).toBe(1);
-			expect(s.runtime.tracker.get("m1")?.state, `③ 前置：唤醒失败后 m1 应仍是 interrupted：${JSON.stringify(s.runtime.tracker.get("m1"))}`).toBe("interrupted");
+			expect(internals(s.runtime).retryMembers.get("m1"), `③ setup: a pending-retry record for m1 should exist (generation 1), actual ${JSON.stringify([...internals(s.runtime).retryMembers])}`).toBe(1);
+			expect(s.runtime.tracker.get("m1")?.state, `③ setup: m1 should still be interrupted after the wake failure: ${JSON.stringify(s.runtime.tracker.get("m1"))}`).toBe("interrupted");
 
 			const stopped = await s.runtime.stopWork("m1");
-			expect(stopped.ok, `③ stop m1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `③ stop m1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("m1");
-			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `③ 待重试成员停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
-			expect(internals(s.runtime).retryMembers.size, `③ 停后待重试记录必须清空，实际 ${JSON.stringify([...internals(s.runtime).retryMembers])}`).toBe(0);
+			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `③ a pending-retry member should be idle + stopped after stopping, actual ${JSON.stringify(after)}`).toBeTruthy();
+			expect(internals(s.runtime).retryMembers.size, `③ the pending-retry record must be cleared after stopping, actual ${JSON.stringify([...internals(s.runtime).retryMembers])}`).toBe(0);
 		} finally {
 			s.cleanup();
 		}
@@ -563,21 +563,21 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("pos4");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await s.runtime.createTask("w2", "写模块二");
-			await Promise.all([mustGet(s.started, "w1", "w1 起跑信号").promise, mustGet(s.started, "w2", "w2 起跑信号").promise]);
-			const paused = await s.runtime.pauseWork("E 正例④");
-			expect(paused.ok && paused.pausedMembers.length === 2, `④ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			await s.runtime.createTask("w1", "write module one");
+			await s.runtime.createTask("w2", "write module two");
+			await Promise.all([mustGet(s.started, "w1", "w1 start signal").promise, mustGet(s.started, "w2", "w2 start signal").promise]);
+			const paused = await s.runtime.pauseWork("E positive 4");
+			expect(paused.ok && paused.pausedMembers.length === 2, `④ setup: both w1/w2 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
 
 			const stopped = await s.runtime.stopWork("all");
-			expect(stopped.ok, `④ stop all 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `④ stop all should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			for (const name of ["w1", "w2"]) {
 				const after = s.runtime.tracker.get(name);
-				expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `④ stop all 后 ${name} 应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
-				expect(after && !("taskId" in after), `④ ${name} 的 taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
+				expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `④ after stop all ${name} should be idle + stopped, actual ${JSON.stringify(after)}`).toBeTruthy();
+				expect(after && !("taskId" in after), `④ ${name} taskId must be cleared, actual ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 			}
 			// stop all takes a different branch (it skips prunePausedMembers), so the close-out must not be missed.
-			expect(internals(s.runtime).pausedTasks.length === 0 && internals(s.runtime).pausedTalkMembers.length === 0 && internals(s.runtime).retryMembers.size === 0, `④ stop all 后三份暂停快照必须清空，实际 ${JSON.stringify({ tasks: internals(s.runtime).pausedTasks.length, talk: internals(s.runtime).pausedTalkMembers.length, retry: internals(s.runtime).retryMembers.size })}`).toBeTruthy();
+			expect(internals(s.runtime).pausedTasks.length === 0 && internals(s.runtime).pausedTalkMembers.length === 0 && internals(s.runtime).retryMembers.size === 0, `④ after stop all the three pause snapshots must be empty, actual ${JSON.stringify({ tasks: internals(s.runtime).pausedTasks.length, talk: internals(s.runtime).pausedTalkMembers.length, retry: internals(s.runtime).retryMembers.size })}`).toBeTruthy();
 		} finally {
 			s.cleanup();
 		}
@@ -587,18 +587,18 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("pos5");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await mustGet(s.started, "w1", "w1 起跑信号").promise;
-			const paused = await s.runtime.pauseWork("E 正例⑤");
-			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑤ 前置：应能暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			await s.runtime.createTask("w1", "write module one");
+			await mustGet(s.started, "w1", "w1 start signal").promise;
+			const paused = await s.runtime.pauseWork("E positive 5");
+			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑤ setup: pausing should work: ${JSON.stringify(paused)}`).toBeTruthy();
 			await s.runtime.stopWork("w1");
 			s.inserts.length = 0;
 
 			const resumed = await s.runtime.resumeWork();
-			expect(resumed.ok, `⑤ resume 应成功：${JSON.stringify(resumed)}`).toBeTruthy();
-			expect(s.inserts.length, `⑤ 停完后 resume 不得插入任何唤醒（应 0 次），实际 ${s.inserts.length}：${JSON.stringify(s.inserts)}`).toBe(0);
-			expect(resumed.resumedMembers.length, `⑤ 不得报告已唤醒成员：${JSON.stringify(resumed.resumedMembers)}`).toBe(0);
-			expect(s.runtime.tracker.get("w1")?.state, `⑤ resume 不得把已停止的成员拉起来，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("idle");
+			expect(resumed.ok, `⑤ resume should succeed: ${JSON.stringify(resumed)}`).toBeTruthy();
+			expect(s.inserts.length, `⑤ after stopping, resume must not insert any wake (expected 0), actual ${s.inserts.length}: ${JSON.stringify(s.inserts)}`).toBe(0);
+			expect(resumed.resumedMembers.length, `⑤ no woken members should be reported: ${JSON.stringify(resumed.resumedMembers)}`).toBe(0);
+			expect(s.runtime.tracker.get("w1")?.state, `⑤ resume must not start stopped members, actual ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("idle");
 		} finally {
 			s.cleanup();
 		}
@@ -609,18 +609,18 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 		const s = eStopScenario("neg6");
 		try {
 			// Build the leftover state of "the previous process was killed": write interrupted to disk and hydrate it back into memory through the restart path.
-			const legacy = { name: "w1", state: "interrupted", note: "上一轮中断（进程重启，无法对账）", lastEventAt: Date.now() };
+			const legacy = { name: "w1", state: "interrupted", note: "previous run interrupted (process restart, cannot reconcile)", lastEventAt: Date.now() };
 			writeFileSync(statusFile(s.paths, "w1"), JSON.stringify(legacy));
 			s.runtime.tracker.drop("w1");
 			s.runtime.tracker.hydrate();
-			expect(s.runtime.tracker.get("w1")?.state, `⑥ 前置：w1 应接续盘上的历史 interrupted：${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
-			expect(internals(s.runtime).pausedTasks.length === 0 && internals(s.runtime).pausedTalkMembers.length === 0 && internals(s.runtime).retryMembers.size === 0, "⑥ 前置：本次暂停快照必须全空").toBeTruthy();
+			expect(s.runtime.tracker.get("w1")?.state, `⑥ setup: w1 should inherit the historical interrupted state from disk: ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
+			expect(internals(s.runtime).pausedTasks.length === 0 && internals(s.runtime).pausedTalkMembers.length === 0 && internals(s.runtime).retryMembers.size === 0, "⑥ setup: all pause snapshots should be empty this round").toBeTruthy();
 
 			const stopped = await s.runtime.stopWork("w1");
-			expect(stopped.ok, `⑥ stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑥ stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("w1");
-			expect(after?.state, `⑥ 只有历史 interrupted 的成员不得被泛化复位，实际 ${JSON.stringify(after)}`).toBe("interrupted");
-			expect(after?.note, `⑥ 诊断文案必须原样保留，实际 ${JSON.stringify(after?.note)}`).toBe("上一轮中断（进程重启，无法对账）");
+			expect(after?.state, `⑥ a member with only a historical interrupted state must not be broadly reset, actual ${JSON.stringify(after)}`).toBe("interrupted");
+			expect(after?.note, `⑥ the diagnostic note must be kept verbatim, actual ${JSON.stringify(after?.note)}`).toBe("previous run interrupted (process restart, cannot reconcile)");
 		} finally {
 			s.cleanup();
 		}
@@ -630,16 +630,16 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("neg7");
 		try {
-			const t1 = await s.runtime.createTask("w1", "写模块一");
-			const t2 = await s.runtime.createTask("w2", "写模块二");
-			await Promise.all([mustGet(s.started, "w1", "w1 起跑信号").promise, mustGet(s.started, "w2", "w2 起跑信号").promise]);
-			const paused = await s.runtime.pauseWork("E 反例⑦");
-			expect(paused.ok && paused.pausedMembers.length === 2, `⑦ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			const t1 = await s.runtime.createTask("w1", "write module one");
+			const t2 = await s.runtime.createTask("w2", "write module two");
+			await Promise.all([mustGet(s.started, "w1", "w1 start signal").promise, mustGet(s.started, "w2", "w2 start signal").promise]);
+			const paused = await s.runtime.pauseWork("E negative 7");
+			expect(paused.ok && paused.pausedMembers.length === 2, `⑦ setup: both w1/w2 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
 
 			const stopped = await s.runtime.stopWork("w2");
-			expect(stopped.ok, `⑦ stop w2 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑦ stop w2 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const w2 = s.runtime.tracker.get("w2");
-			expect(w2?.state === "idle" && w2?.note === NOTE_STOPPED, `⑦ 被 stop 的 w2 应复位，实际 ${JSON.stringify(w2)}`).toBeTruthy();
+			expect(w2?.state === "idle" && w2?.note === NOTE_STOPPED, `⑦ the stopped w2 should reset, actual ${JSON.stringify(w2)}`).toBeTruthy();
 			// A stopped task's report is removed (the same happens on a superior's cancellation): a report left on disk reads as "settled",
 			// and this step is the real precondition for a restarted session to reconcile, so skipping it lets w2's leftovers block w1's recovery.
 			rmSync(s.runtime.worktreeOf(t2.taskId)?.path ?? join(tmpdir(), "none"), { recursive: true, force: true });
@@ -647,19 +647,19 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			rmSync(reportFile(s.paths, t2.taskId), { force: true });
 			internals(s.runtime).pending.delete(t2.taskId);
 			// w1 is also in the pause snapshot but still owns other in-flight work (this stop cleared only w2's), so it must not be judged "idle".
-			expect(s.runtime.tracker.get("w1")?.state, `⑦ 仍有在途账本的 w1 不得被复位，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
+			expect(s.runtime.tracker.get("w1")?.state, `⑦ w1, which still has in-flight ledger records, must not be reset, actual ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
 			// The close-out may only touch "the members really stopped this time": w1's pause snapshot must stay verbatim so the next resume can wake it.
-			expect(internals(s.runtime).pausedTasks.some((task) => task.target === "w1"), `⑦ 前置：w1 的暂停快照不得被 w2 的 stop 顺带摘掉，实际 ${JSON.stringify(internals(s.runtime).pausedTasks.map((task) => task.target))}`).toBeTruthy();
+			expect(internals(s.runtime).pausedTasks.some((task) => task.target === "w1"), `⑦ setup: w2's stop must not take w1's pause snapshot down with it, actual ${JSON.stringify(internals(s.runtime).pausedTasks.map((task) => task.target))}`).toBeTruthy();
 
 			// Recovery uses the same pause snapshot: w1 must be queued back into a round while w2 is already stopped and must not start.
 			s.started.set("w1", waitSignal());
 			const resumed = await s.runtime.resumeWork();
-			expect(resumed.ok, `⑦ resume 应成功：${JSON.stringify(resumed)}`).toBeTruthy();
-			await mustGet(s.started, "w1", "w1 起跑信号").promise;
+			expect(resumed.ok, `⑦ resume should succeed: ${JSON.stringify(resumed)}`).toBeTruthy();
+			await mustGet(s.started, "w1", "w1 start signal").promise;
 			const w1After = s.runtime.tracker.get("w1");
-			expect(w1After?.state, `⑦ 恢复后 w1 必须重新开工，实际 ${JSON.stringify(w1After)}`).toBe("running");
-			expect(w1After?.taskId, `⑦ 恢复后 w1 应带回自己的 taskId，实际 ${JSON.stringify(w1After?.taskId)}`).toBe(t1.taskId);
-			expect(s.runtime.tracker.get("w2")?.state, `⑦ 已停掉的 w2 不得被同一次恢复拉起来，实际 ${JSON.stringify(s.runtime.tracker.get("w2"))}`).toBe("idle");
+			expect(w1After?.state, `⑦ after resume w1 must start working again, actual ${JSON.stringify(w1After)}`).toBe("running");
+			expect(w1After?.taskId, `⑦ after resume w1 should carry its own taskId, actual ${JSON.stringify(w1After?.taskId)}`).toBe(t1.taskId);
+			expect(s.runtime.tracker.get("w2")?.state, `⑦ the stopped w2 must not be started by the same resume, actual ${JSON.stringify(s.runtime.tracker.get("w2"))}`).toBe("idle");
 		} finally {
 			s.cleanup();
 		}
@@ -671,10 +671,10 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("neg7b");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await mustGet(s.started, "w1", "w1 起跑信号").promise;
-			const paused = await s.runtime.pauseWork("E 反例⑦b");
-			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑦b 前置：w1 应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			await s.runtime.createTask("w1", "write module one");
+			await mustGet(s.started, "w1", "w1 start signal").promise;
+			const paused = await s.runtime.pauseWork("E negative 7b");
+			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑦b setup: w1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
 			const gate = deferred();
 			const entered = deferred();
 			s.runtime.pool.abort = async () => {
@@ -689,9 +689,9 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 					target: "w1",
 					assigner: "boss",
 					assignerLabel: "boss",
-					assignerDepartment: "核心",
+					assignerDepartment: "core",
 					assignerGeneration: 1,
-					text: "崩溃前派下的另一条活",
+					text: "another job dispatched before the crash",
 					state: "queued",
 					reportPath: reportFile(s.paths, "t-20261202132829-000000000000"),
 					createdAt: Date.now(),
@@ -700,10 +700,10 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			});
 			gate.resolve();
 			const stopped = await stopping;
-			expect(stopped.ok, `⑦b stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
-			expect(s.runtime.assignedTasksOf("w1").some((rec) => rec.state === "active" || rec.state === "queued"), `⑦b 前置：遗留账本记录应仍在，实际 ${JSON.stringify(s.runtime.assignedTasksOf("w1"))}`).toBeTruthy();
+			expect(stopped.ok, `⑦b stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(s.runtime.assignedTasksOf("w1").some((rec) => rec.state === "active" || rec.state === "queued"), `⑦b setup: the leftover ledger records should still exist, actual ${JSON.stringify(s.runtime.assignedTasksOf("w1"))}`).toBeTruthy();
 			// Still owning work this stop did not stop: resetting to idle would make the panel say "idle" while a task is still attached.
-			expect(s.runtime.tracker.get("w1")?.state, `⑦b 账本仍有在途记录的成员不得被复位，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
+			expect(s.runtime.tracker.get("w1")?.state, `⑦b a member whose ledger still has in-flight records must not be reset, actual ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");
 		} finally {
 			s.cleanup();
 		}
@@ -714,20 +714,20 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 		const s = eStopScenario("neg8");
 		try {
 			const fired = await s.runtime.fire(["m1"]);
-			expect(fired.ok, `⑧ 前置：应能暂离 m1：${JSON.stringify(fired)}`).toBeTruthy();
+			expect(fired.ok, `⑧ setup: m1 should leave the roster: ${JSON.stringify(fired)}`).toBeTruthy();
 			const disk = loadTeam(s.paths);
-			hireStaff(disk, s.paths, [{ name: "m1", codename: "阿新", role: "manager", department: "core" }]);
+			hireStaff(disk, s.paths, [{ name: "m1", codename: "Nova", role: "manager", department: "core" }]);
 			saveTeam(s.paths, disk);
 			s.runtime.reload();
-			expect(s.runtime.team.members.m1?.generation, `⑧ 前置：m1 应为第 2 代，实际 ${JSON.stringify(s.runtime.team.members.m1?.generation)}`).toBe(2);
+			expect(s.runtime.team.members.m1?.generation, `⑧ setup: m1 should be generation 2, actual ${JSON.stringify(s.runtime.team.members.m1?.generation)}`).toBe(2);
 			// The old generation's retry record (value 1) disagrees with the current new generation (2): that is not "the new generation was paused".
 			internals(s.runtime).retryMembers.set("m1", 1);
 			s.runtime.tracker.markPaused("m1");
-			expect(s.runtime.tracker.get("m1")?.state, "⑧ 前置：m1 应为 interrupted").toBe("interrupted");
+			expect(s.runtime.tracker.get("m1")?.state, "⑧ setup: m1 should be interrupted").toBe("interrupted");
 
 			const stopped = await s.runtime.stopWork("m1");
-			expect(stopped.ok, `⑧ stop m1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
-			expect(s.runtime.tracker.get("m1")?.state, `⑧ 旧代待重试记录不得让新代被复位，实际 ${JSON.stringify(s.runtime.tracker.get("m1"))}`).toBe("interrupted");
+			expect(stopped.ok, `⑧ stop m1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(s.runtime.tracker.get("m1")?.state, `⑧ an old-generation retry record must not reset the new generation, actual ${JSON.stringify(s.runtime.tracker.get("m1"))}`).toBe("interrupted");
 		} finally {
 			s.cleanup();
 		}
@@ -739,17 +739,17 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("neg9");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await mustGet(s.started, "w1", "w1 起跑信号").promise;
-			expect(s.runtime.tracker.get("w1")?.state, `⑨ 前置：w1 应为 running，实际 ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("running");
+			await s.runtime.createTask("w1", "write module one");
+			await mustGet(s.started, "w1", "w1 start signal").promise;
+			expect(s.runtime.tracker.get("w1")?.state, `⑨ setup: w1 should be running, actual ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("running");
 
 			const stopped = await s.runtime.stopWork("w1");
-			expect(stopped.ok, `⑨ stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑨ stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("w1");
-			expect(after?.state, `⑨ 正常在途 stop 应回 idle，实际 ${JSON.stringify(after)}`).toBe("idle");
-			expect(after?.note, `⑨ 没被暂停过的成员不得留下暂停文案，实际 ${JSON.stringify(after?.note)}`).not.toBe(NOTE_PAUSED);
-			expect(after && !("taskId" in after), `⑨ taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
-			expect(s.runtime.hasPausedTasks(), "⑨ 正常 stop 不得造出暂停快照").toBe(false);
+			expect(after?.state, `⑨ a normal in-flight stop should return to idle, actual ${JSON.stringify(after)}`).toBe("idle");
+			expect(after?.note, `⑨ a member that was never paused must not keep a pause note, actual ${JSON.stringify(after?.note)}`).not.toBe(NOTE_PAUSED);
+			expect(after && !("taskId" in after), `⑨ taskId must be cleared, actual ${JSON.stringify(after?.taskId)}`).toBeTruthy();
+			expect(s.runtime.hasPausedTasks(), "⑨ a normal stop must not create a pause snapshot").toBe(false);
 		} finally {
 			s.cleanup();
 		}
@@ -763,39 +763,39 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 		try {
 			s.runtime.tracker.begin("w1");
 			s.runtime.tracker.begin("w2");
-			const paused = await s.runtime.pauseWork("E 反例⑫");
-			expect(paused.ok && paused.pausedMembers.length === 2, `⑫ 前置：w1/w2 都应被暂停（talk-only）：${JSON.stringify(paused)}`).toBeTruthy();
-			expect(internals(s.runtime).pausedTasks.length, `⑫ 前置：本轮不应有在途任务快照：${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBe(0);
-			expect(internals(s.runtime).pausedTalkMembers.length, `⑫ 前置：两位都应在 talk-only 快照里：${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBe(2);
-			expect(locate(s.runtime.team, "阿一")?.name, "⑫ 前置：代号「阿一」此刻应指向 w1").toBe("w1");
+			const paused = await s.runtime.pauseWork("E negative 12");
+			expect(paused.ok && paused.pausedMembers.length === 2, `⑫ setup: both w1/w2 should be paused (talk-only): ${JSON.stringify(paused)}`).toBeTruthy();
+			expect(internals(s.runtime).pausedTasks.length, `⑫ setup: there should be no in-flight task snapshot this round: ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBe(0);
+			expect(internals(s.runtime).pausedTalkMembers.length, `⑫ setup: both should be in the talk-only snapshot: ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBe(2);
+			expect(locate(s.runtime.team, "Alex")?.name, `⑫ setup: the codename ${"Alex"} should point at w1 here`).toBe("w1");
 
 			// The gate hangs on the roster's stop of w1: the roster already resolved "stop w1 this time" from the roster at request time.
 			const halt = holdAbort(s.runtime, "w1");
-			const stopping = s.runtime.stopWork("阿一");
-			expect(await halt.reached(), "⑫ 前置：应能停在停 w1 的那次 abort 上").toBeTruthy();
+			const stopping = s.runtime.stopWork("Alex");
+			expect(await halt.reached(), "⑫ setup: the stop should pause at w1's abort call").toBeTruthy();
 			// Another foreground swaps the two codenames in the same window: from then on locate('a-yi') points at w2.
 			const disk = loadTeam(s.paths);
-			mustOwn(disk.members, "w1", "成员 w1").codename = "阿二";
-			mustOwn(disk.members, "w2", "成员 w2").codename = "阿一";
+			mustOwn(disk.members, "w1", "member w1").codename = "Blair";
+			mustOwn(disk.members, "w2", "member w2").codename = "Alex";
 			saveTeam(s.paths, disk);
 			halt.release();
 			const stopped = await stopping;
-			expect(stopped.ok, `⑫ stop 阿一 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑫ stop Alex should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			s.runtime.reload();
-			expect(locate(s.runtime.team, "阿一")?.name, `⑫ 前置：await 之后代号应已指向 w2，实际 ${JSON.stringify(locate(s.runtime.team, "阿一")?.name)}`).toBe("w2");
+			expect(locate(s.runtime.team, "Alex")?.name, `⑫ setup: after the await the codename should point at w2, actual ${JSON.stringify(locate(s.runtime.team, "Alex")?.name)}`).toBe("w2");
 
 			// The stopped w1 is reset to idle and removed from the talk-only pause list.
 			const w1After = s.runtime.tracker.get("w1");
-			expect(w1After?.state === "idle" && w1After?.note === NOTE_STOPPED, `⑫ 被停掉的 w1 应复位，实际 ${JSON.stringify(w1After)}`).toBeTruthy();
-			expect(!internals(s.runtime).pausedTalkMembers.includes("w1"), `⑫ w1 应被摘出暂停名单，实际 ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
+			expect(w1After?.state === "idle" && w1After?.note === NOTE_STOPPED, `⑫ the stopped w1 should reset, actual ${JSON.stringify(w1After)}`).toBeTruthy();
+			expect(!internals(s.runtime).pausedTalkMembers.includes("w1"), `⑫ w1 should be removed from the pause list, actual ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
 			// The codename's new owner w2 was never stopped: it must stay paused verbatim and remain in the list, otherwise the next resume cannot wake it.
 			const w2After = s.runtime.tracker.get("w2");
-			expect(w2After?.state, `⑫ 未被停的 w2 不得被误复位，实际 ${JSON.stringify(w2After)}`).toBe("interrupted");
-			expect(w2After?.note, `⑫ w2 的暂停文案必须原样，实际 ${JSON.stringify(w2After?.note)}`).toBe(NOTE_PAUSED);
-			expect(internals(s.runtime).pausedTalkMembers.includes("w2"), `⑫ w2 必须仍在暂停名单里，实际 ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
+			expect(w2After?.state, `⑫ w2 was not stopped and must not be reset, actual ${JSON.stringify(w2After)}`).toBe("interrupted");
+			expect(w2After?.note, `⑫ w2's pause note must stay unchanged, actual ${JSON.stringify(w2After?.note)}`).toBe(NOTE_PAUSED);
+			expect(internals(s.runtime).pausedTalkMembers.includes("w2"), `⑫ w2 must still be in the pause list, actual ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
 			const resumed = await s.runtime.resumeWork();
-			expect(resumed.resumedMembers.includes("w2"), `⑫ 下一次 resume 必须仍能拾起 w2，实际 ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
-			expect(s.inserts.some((call) => call.name === "w2"), `⑫ 下一次 resume 必须给 w2 插唤醒消息，实际 ${JSON.stringify(s.inserts.map((c) => c.name))}`).toBeTruthy();
+			expect(resumed.resumedMembers.includes("w2"), `⑫ the next resume must still pick w2 up, actual ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
+			expect(s.inserts.some((call) => call.name === "w2"), `⑫ the next resume must insert a wake message for w2, actual ${JSON.stringify(s.inserts.map((c) => c.name))}`).toBeTruthy();
 		} finally {
 			s.cleanup();
 		}
@@ -803,48 +803,48 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("neg10");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await s.runtime.createTask("w2", "写模块二");
-			await Promise.all([mustGet(s.started, "w1", "w1 起跑信号").promise, mustGet(s.started, "w2", "w2 起跑信号").promise]);
-			const paused = await s.runtime.pauseWork("E 反例⑩");
-			expect(paused.ok && paused.pausedMembers.length === 2, `⑩ 前置：w1/w2 都应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
-			expect(s.runtime.tracker.get("w1")?.state, "⑩ 前置：w1 应为 interrupted").toBe("interrupted");
+			await s.runtime.createTask("w1", "write module one");
+			await s.runtime.createTask("w2", "write module two");
+			await Promise.all([mustGet(s.started, "w1", "w1 start signal").promise, mustGet(s.started, "w2", "w2 start signal").promise]);
+			const paused = await s.runtime.pauseWork("E negative 10");
+			expect(paused.ok && paused.pausedMembers.length === 2, `⑩ setup: both w1/w2 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
+			expect(s.runtime.tracker.get("w1")?.state, "⑩ setup: w1 should be interrupted").toBe("interrupted");
 
 			// The gate hangs after the roster re-check and before ledger cleanup (the last disk read before the roster commit): exactly
 			// the window where "the stop already ran inside the lock and the runtime has not begun its close-out", matching real concurrent generation changes.
 			const halt = holdAssignedTaskWrite(s.runtime);
 			const stopping = s.runtime.stopWork("w1");
-			expect(await halt.reached(), "⑩ 前置：应能停在停活锁内那一步").toBeTruthy();
+			expect(await halt.reached(), "⑩ setup: the stop should pause inside the work lock step").toBeTruthy();
 			// Another foreground fires w1 and rehires under the same name: the on-disk generation becomes 2 while this process's memory still says 1.
 			const before = loadTeam(s.paths);
 			fireMembers(before, s.paths, ["w1"]);
 			saveTeam(s.paths, before);
 			const after = loadTeam(s.paths);
-			hireStaff(after, s.paths, [{ name: "w1", codename: "阿新", role: "worker", department: "core" }]);
+			hireStaff(after, s.paths, [{ name: "w1", codename: "Nova", role: "worker", department: "core" }]);
 			saveTeam(s.paths, after);
 			halt.release();
 			const stopped = await stopping;
-			expect(stopped.ok, `⑩ stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑩ stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			s.runtime.reload();
 
 			// The new generation really exists (otherwise the assertions below only test the old one, i.e. a vacuous test).
-			expect(s.runtime.team.members.w1?.generation, `⑩ 前置：w1 应为第 2 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(2);
+			expect(s.runtime.team.members.w1?.generation, `⑩ setup: w1 should be generation 2, actual ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(2);
 			// The new generation was never paused: it must not be written interrupted, nor "stopped" by the old generation's stop.
 			const w1After = s.runtime.tracker.get("w1");
-			expect(w1After?.state, `⑩ 换代后的 w1 不得被这次 stop 复位成 idle，实际 ${JSON.stringify(w1After)}`).not.toBe("idle");
-			expect(w1After?.note, `⑩ 换代后的 w1 不得被写成「已停止」，实际 ${JSON.stringify(w1After?.note)}`).not.toBe(NOTE_STOPPED);
+			expect(w1After?.state, `⑩ the swapped w1 must not be reset to idle by this stop, actual ${JSON.stringify(w1After)}`).not.toBe("idle");
+			expect(w1After?.note, `⑩ the swapped w1 must not be written as stopped, actual ${JSON.stringify(w1After?.note)}`).not.toBe(NOTE_STOPPED);
 			// Note: `interrupted` itself lands on the status file keyed by name, so after a generation change the new generation still reads the old name's transient state — that is another
 			// existing name-keyed reuse semantic (the C10 domain), not this ticket; here we only pin "this stop must not claim the new generation as stopped".
 			// The member of the same batch that was neither named nor regenerated must stay paused verbatim (stop only affects the named member).
 			const w2After = s.runtime.tracker.get("w2");
-			expect(w2After?.state === "interrupted" && w2After?.note === NOTE_PAUSED, `⑩ w2 应保持暂停态，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
+			expect(w2After?.state === "interrupted" && w2After?.note === NOTE_PAUSED, `⑩ w2 should stay paused, actual ${JSON.stringify(w2After)}`).toBeTruthy();
 			// The old generation's snapshot must still be marked generation 1: rewriting it to 2 would claim the new generation as "paused",
 			// and the next resume would wake someone who never was paused.
 			const w1Snap = internals(s.runtime).pausedTasks.find((task) => task.target === "w1");
-			expect(w1Snap?.generation, `⑩ 旧代快照的代次必须保持 1，实际 ${JSON.stringify(w1Snap && [w1Snap.target, w1Snap.generation])}`).toBe(1);
+			expect(w1Snap?.generation, `⑩ the old-generation snapshot must keep generation 1, actual ${JSON.stringify(w1Snap && [w1Snap.target, w1Snap.generation])}`).toBe(1);
 			const resumed = await s.runtime.resumeWork();
-			expect(!resumed.resumedMembers.includes("w1"), `⑩ 下一次 resume 不得唤醒换代后的 w1，实际 ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
-			expect(!s.inserts.some((call) => call.name === "w1"), `⑩ 下一次 resume 不得给 w1 插入唤醒消息，实际 ${JSON.stringify(s.inserts.map((c) => c.name))}`).toBeTruthy();
+			expect(!resumed.resumedMembers.includes("w1"), `⑩ the next resume must not wake the swapped w1, actual ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
+			expect(!s.inserts.some((call) => call.name === "w1"), `⑩ the next resume must not insert a wake message for w1, actual ${JSON.stringify(s.inserts.map((c) => c.name))}`).toBeTruthy();
 		} finally {
 			s.cleanup();
 		}
@@ -856,26 +856,26 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 		const s = eStopScenario("neg13");
 		try {
 			s.runtime.tracker.begin("w1");
-			const paused = await s.runtime.pauseWork("E 反例⑬");
-			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑬ 前置：w1 应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
-			expect(s.runtime.tracker.get("w1")?.state, "⑬ 前置：w1 应为 interrupted").toBe("interrupted");
-			expect(internals(s.runtime).pausedTalkMembers.includes("w1"), `⑬ 前置：w1 应在 talk-only 快照里：${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
+			const paused = await s.runtime.pauseWork("E negative 13");
+			expect(paused.ok && paused.pausedMembers.includes("w1"), `⑬ setup: w1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
+			expect(s.runtime.tracker.get("w1")?.state, "⑬ setup: w1 should be interrupted").toBe("interrupted");
+			expect(internals(s.runtime).pausedTalkMembers.includes("w1"), `⑬ setup: w1 should be in the talk-only snapshot: ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
 			// Another foreground (this process never reloaded) fires w1 and rehires it as generation 2, keeping the codename "a-yi".
 			const disk = loadTeam(s.paths);
 			fireMembers(disk, s.paths, ["w1"]);
 			saveTeam(s.paths, disk);
 			const next = loadTeam(s.paths);
-			hireStaff(next, s.paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
+			hireStaff(next, s.paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 			saveTeam(s.paths, next);
-			expect(s.runtime.team.members.w1?.generation, `⑬ 前置：本进程内存仍应是第 1 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(1);
+			expect(s.runtime.team.members.w1?.generation, `⑬ setup: in-process memory should still be generation 1, actual ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(1);
 
 			const stopped = await s.runtime.stopWork("w1");
-			expect(stopped.ok, `⑬ stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑬ stop w1 should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			s.runtime.reload();
-			expect(s.runtime.team.members.w1?.generation, `⑬ 前置：盘上 w1 应是第 2 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(2);
+			expect(s.runtime.team.members.w1?.generation, `⑬ setup: w1 on disk should be generation 2, actual ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(2);
 			const fresh = s.runtime.tracker.get("w1");
-			expect(fresh?.state, `⑬ 同名第 2 代 w1 不得被旧代的暂停快照复位成 idle，实际 ${JSON.stringify(fresh)}`).not.toBe("idle");
-			expect(fresh?.note, `⑬ 同名第 2 代 w1 不得被写成「已停止」，实际 ${JSON.stringify(fresh?.note)}`).not.toBe(NOTE_STOPPED);
+			expect(fresh?.state, `⑬ the same-named generation 2 w1 must not be reset to idle by the old generation's pause snapshot, actual ${JSON.stringify(fresh)}`).not.toBe("idle");
+			expect(fresh?.note, `⑬ the same-named generation 2 w1 must not be written as stopped, actual ${JSON.stringify(fresh?.note)}`).not.toBe(NOTE_STOPPED);
 		} finally {
 			s.cleanup();
 		}
@@ -886,41 +886,41 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 	{
 		const s = eStopScenario("neg11");
 		try {
-			await s.runtime.createTask("w1", "写模块一");
-			await s.runtime.createTask("w2", "写模块二");
-			await s.runtime.createTask("w3", "写模块三");
-			await Promise.all([mustGet(s.started, "w1", "w1 起跑信号").promise, mustGet(s.started, "w2", "w2 起跑信号").promise, mustGet(s.started, "w3", "w3 起跑信号").promise]);
-			const paused = await s.runtime.pauseWork("E 反例⑪");
-			expect(paused.ok && paused.pausedMembers.length === 3, `⑪ 前置：w1/w2/w3 都应被暂停：${JSON.stringify(paused)}`).toBeTruthy();
+			await s.runtime.createTask("w1", "write module one");
+			await s.runtime.createTask("w2", "write module two");
+			await s.runtime.createTask("w3", "write module three");
+			await Promise.all([mustGet(s.started, "w1", "w1 start signal").promise, mustGet(s.started, "w2", "w2 start signal").promise, mustGet(s.started, "w3", "w3 start signal").promise]);
+			const paused = await s.runtime.pauseWork("E negative 11");
+			expect(paused.ok && paused.pausedMembers.length === 3, `⑪ setup: all of w1/w2/w3 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
 			// The request uses the codename "a-er", which the roster currently resolves to w2.
-			expect(locate(s.runtime.team, "阿二")?.name, "⑪ 前置：代号「阿二」此刻应指向 w2").toBe("w2");
+			expect(locate(s.runtime.team, "Blair")?.name, `⑪ setup: the codename ${"Blair"} should point at w2 here`).toBe("w2");
 
 			// The gate hangs on the roster's stop of w2: the roster already resolved "stop w2 this time" and this process has not finished the await.
 			const halt = holdAbort(s.runtime, "w2");
-			const stopping = s.runtime.stopWork("阿二");
-			expect(await halt.reached(), "⑪ 前置：应能停在停 w2 的那次 abort 上").toBeTruthy();
+			const stopping = s.runtime.stopWork("Blair");
+			expect(await halt.reached(), "⑪ setup: the stop should pause at w2's abort call").toBeTruthy();
 			// Another foreground only changes codenames: "a-er" moves off w2 and onto w3 (neither generation changes).
 			const disk = loadTeam(s.paths);
-			mustOwn(disk.members, "w2", "成员 w2").codename = "阿二汤";
-			mustOwn(disk.members, "w3", "成员 w3").codename = "阿二";
+			mustOwn(disk.members, "w2", "member w2").codename = "Blair Jr";
+			mustOwn(disk.members, "w3", "member w3").codename = "Blair";
 			saveTeam(s.paths, disk);
 			halt.release();
 			const stopped = await stopping;
-			expect(stopped.ok, `⑪ stop 阿二 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
+			expect(stopped.ok, `⑪ stop Blair should succeed: ${JSON.stringify(stopped)}`).toBeTruthy();
 			s.runtime.reload();
-			expect(locate(s.runtime.team, "阿二")?.name, `⑪ 前置：await 之后代号应已指向 w3，实际 ${JSON.stringify(locate(s.runtime.team, "阿二")?.name)}`).toBe("w3");
+			expect(locate(s.runtime.team, "Blair")?.name, `⑪ setup: after the await the codename should point at w3, actual ${JSON.stringify(locate(s.runtime.team, "Blair")?.name)}`).toBe("w3");
 
 			// The one really stopped is w2: it must be reset to idle plus "stopped", and its pause snapshot removed.
 			const w2After = s.runtime.tracker.get("w2");
-			expect(w2After?.state === "idle" && w2After?.note === NOTE_STOPPED, `⑪ 被停掉的 w2 应复位，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
-			expect(!internals(s.runtime).pausedTasks.some((task) => task.target === "w2"), `⑪ w2 的暂停快照应被摘掉，实际 ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
+			expect(w2After?.state === "idle" && w2After?.note === NOTE_STOPPED, `⑪ the stopped w2 should reset, actual ${JSON.stringify(w2After)}`).toBeTruthy();
+			expect(!internals(s.runtime).pausedTasks.some((task) => task.target === "w2"), `⑪ w2's pause snapshot should be removed, actual ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
 			// The codename's new owner w3 was never touched by this stop: its state and snapshot must stay verbatim, otherwise the next resume cannot wake it.
 			const w3After = s.runtime.tracker.get("w3");
-			expect(w3After?.state, `⑪ 代号新主人 w3 不得被误复位，实际 ${JSON.stringify(w3After)}`).toBe("interrupted");
-			expect(w3After?.note, `⑪ w3 的暂停文案必须原样，实际 ${JSON.stringify(w3After?.note)}`).toBe(NOTE_PAUSED);
-			expect(internals(s.runtime).pausedTasks.some((task) => task.target === "w3"), `⑪ w3 的暂停快照不得被删，实际 ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
+			expect(w3After?.state, `⑪ w3, the codename's new owner, must not be reset by mistake, actual ${JSON.stringify(w3After)}`).toBe("interrupted");
+			expect(w3After?.note, `⑪ w3's pause note must stay unchanged, actual ${JSON.stringify(w3After?.note)}`).toBe(NOTE_PAUSED);
+			expect(internals(s.runtime).pausedTasks.some((task) => task.target === "w3"), `⑪ w3's pause snapshot must not be removed, actual ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
 			const resumed = await s.runtime.resumeWork();
-			expect(resumed.resumedMembers.includes("w3"), `⑪ 下一次 resume 必须仍能拾起 w3，实际 ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
+			expect(resumed.resumedMembers.includes("w3"), `⑪ the next resume must still pick w3 up, actual ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
 		} finally {
 			s.cleanup();
 		}

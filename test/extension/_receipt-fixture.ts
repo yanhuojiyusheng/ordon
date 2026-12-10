@@ -275,7 +275,7 @@ export interface SentEntry {
 /** Get a required entry from a Map: a missing key is an in-place failure (`Map.get`'s `undefined` must not flow on silently). */
 export function mustGet<K, V>(map: Map<K, V>, key: K, label = "map"): V {
 	const value = map.get(key);
-	if (value === undefined) throw new Error(`${label} 缺键：${String(key)}`);
+	if (value === undefined) throw new Error(`${label} missing key: ${String(key)}`);
 	return value;
 }
 
@@ -345,14 +345,14 @@ export function toolViews(tools: readonly object[]): MemberToolView[] {
 /** Get the last item of a list (asserted once under `noUncheckedIndexedAccess`). */
 export function lastOf<T>(list: readonly T[], label: string): T {
 	const hit = list.at(-1);
-	if (hit === undefined) throw new Error(`缺少 ${label}`);
+	if (hit === undefined) throw new Error(`missing ${label}`);
 	return hit;
 }
 
 /** Get the last event that carries a request id: `create_task`/`finish_task`/`talk`/`hire`/`fire`/`note` each have their own kind, the common part is `requestId` and the generation. */
 export function lastRequest(events: readonly RackEvent[], label: string): Extract<RackEvent, { requestId: string }> {
 	const last = events.at(-1);
-	if (!last || !("requestId" in last)) throw new Error(`期望带 requestId 的请求事件，实际没有：${label}`);
+	if (!last || !("requestId" in last)) throw new Error(`expected a request event with requestId, found none: ${label}`);
 	return last as Extract<RackEvent, { requestId: string }>;
 }
 
@@ -363,19 +363,19 @@ export function toolDetails(result: { readonly details?: unknown }): Record<stri
 
 /** Get the first text segment of a tool receipt (`content[0].text`); a missing one is an error rather than a silent empty string. */
 export function toolText(result: { readonly content?: readonly { readonly type?: string; readonly text?: string }[] }, label: string): string {
-	return mustIndex(result.content ?? [], 0, `工具 ${label} 的回执`).text ?? "";
+	return mustIndex(result.content ?? [], 0, `the ${label} tool receipt`).text ?? "";
 }
 
 /** Get an entry that must exist in an array (asserted once under `noUncheckedIndexedAccess`). */
 export function mustIndex<T>(list: readonly T[], index: number, label: string): T {
 	const hit = list[index];
-	if (hit === undefined) throw new Error(`缺少 ${label}`);
+	if (hit === undefined) throw new Error(`missing ${label}`);
 	return hit;
 }
 
 /** Get the first entry of a heterogeneous member tool array (`createMemberTools`'s return value has no unified call signature). */
 export function firstTool<T>(tools: readonly T[], label: string): T {
-	return mustIndex(tools, 0, `工具 ${label}`);
+	return mustIndex(tools, 0, `the ${label} tool`);
 }
 
 /** Narrow a rack event by `kind` (for assertion chains that only care about one class of event). */
@@ -384,15 +384,15 @@ export function eventOfKind<K extends RackEvent["kind"]>(
 	kind: K,
 	label: string,
 ): Extract<RackEvent, { kind: K }> {
-	if (!event) throw new Error(`期望 ${kind} 事件，实际没有事件：${label}`);
-	if (event.kind !== kind) throw new Error(`期望 ${kind} 事件，实际 ${event.kind}：${label}`);
+	if (!event) throw new Error(`expected a ${kind} event, found none: ${label}`);
+	if (event.kind !== kind) throw new Error(`expected a ${kind} event, got ${event.kind}: ${label}`);
 	return event as Extract<RackEvent, { kind: K }>;
 }
 
 /** Get an entry that must exist in a `Record` (asserted once under `noUncheckedIndexedAccess`, so `?.` is not needed everywhere). */
 export function mustOwn<T>(record: Record<string, T>, key: string, label = key): T {
 	const hit = record[key];
-	if (hit === undefined) throw new Error(`缺少 ${label}`);
+	if (hit === undefined) throw new Error(`missing ${label}`);
 	return hit;
 }
 

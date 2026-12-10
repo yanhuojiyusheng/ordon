@@ -10,12 +10,12 @@ import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { type MemberMessage, deferred, hireStaff, internals, mustGet } from "./_receipt-fixture.ts";
 
 
-it("rack 结算切片：助手 stopReason=error 透传真实 error（不伪装 unknown），自动重试恢复后正常 done，跳过未跟踪 user 通知", async () => {
+it("rack settlement slicing: an assistant stopReason=error passes the real error through (never disguised as unknown), auto-retry recovery yields a normal done, and untracked user notices are skipped", async () => {
 	const { sliceInflightAnswers } = __load0;
 
 	// 1) Replays 89ee8b: after several tool calls the last assistant message errors with upstream_stream_interrupted and has no body.
 	const interruptedMessages = [
-		{ role: "user", content: [{ type: "text", text: "审一下结单竞态修复" }] },
+		{ role: "user", content: [{ type: "text", text: "review the settlement race fix" }] },
 		{ role: "assistant", stopReason: "toolUse", content: [{ type: "thinking", thinking: "check" }, { type: "toolCall", name: "bash" }] },
 		{ role: "toolResult", content: [{ type: "text", text: "ok" }] },
 		{
@@ -25,78 +25,78 @@ it("rack 结算切片：助手 stopReason=error 透传真实 error（不伪装 u
 			content: [{ type: "toolCall", name: "bash" }],
 		},
 	];
-	const [r1] = sliceInflightAnswers(interruptedMessages, [["p1", { text: "审一下结单竞态修复", from: 0 }]]);
-	expect(r1?.id, `应返回 p1：${JSON.stringify(r1)}`).toBe("p1");
-	expect(r1?.text, `报错且无正文时 text 为空：${JSON.stringify(r1)}`).toBe("");
-	expect(r1?.error, `末条助手 stopReason=error 必须透传 errorMessage，不能留空伪装 unknown：${JSON.stringify(r1)}`).toBe("[code=upstream_stream_interrupted] The response was interrupted. Please retry.");
+	const [r1] = sliceInflightAnswers(interruptedMessages, [["p1", { text: "review the settlement race fix", from: 0 }]]);
+	expect(r1?.id, `should return p1: ${JSON.stringify(r1)}`).toBe("p1");
+	expect(r1?.text, `text should be empty when the turn errored with no body: ${JSON.stringify(r1)}`).toBe("");
+	expect(r1?.error, `the last assistant stopReason=error must pass errorMessage through, never leaving it empty and disguised as unknown: ${JSON.stringify(r1)}`).toBe("[code=upstream_stream_interrupted] The response was interrupted. Please retry.");
 
 	// 2) Transitional text exists in between but the last assistant message has stopReason=error: it must still report error, never treat half-written text as done.
 	const partialErrorMessages = [
-		{ role: "user", content: [{ type: "text", text: "任务 B" }] },
-		{ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "先跑一下测试" }, { type: "toolCall", name: "bash" }] },
+		{ role: "user", content: [{ type: "text", text: "task B" }] },
+		{ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "run the tests first" }, { type: "toolCall", name: "bash" }] },
 		{ role: "toolResult", content: [{ type: "text", text: "pass" }] },
 		{ role: "assistant", stopReason: "error", errorMessage: "", content: [] },
 	];
-	const [r2] = sliceInflightAnswers(partialErrorMessages, [["p2", { text: "任务 B", from: 0 }]]);
-	expect(r2?.error, `errorMessage 为空时应给兜底 error：${JSON.stringify(r2)}`).toBe("assistant response error");
+	const [r2] = sliceInflightAnswers(partialErrorMessages, [["p2", { text: "task B", from: 0 }]]);
+	expect(r2?.error, `an empty errorMessage should fall back to a generic error: ${JSON.stringify(r2)}`).toBe("assistant response error");
 
 	// 3) The mid-stream error was retried successfully (last assistant message stopReason=stop): the body returns normally with no error.
 	const recoveredMessages = [
-		{ role: "user", content: [{ type: "text", text: "任务 C" }] },
+		{ role: "user", content: [{ type: "text", text: "task C" }] },
 		{ role: "assistant", stopReason: "error", errorMessage: "transient 503", content: [] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "全部核查通过" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "all checks passed" }] },
 	];
-	const [r3] = sliceInflightAnswers(recoveredMessages, [["p3", { text: "任务 C", from: 0 }]]);
-	expect(r3?.error === undefined && r3?.text === "全部核查通过", `自动重试恢复后应正常 done：${JSON.stringify(r3)}`).toBeTruthy();
+	const [r3] = sliceInflightAnswers(recoveredMessages, [["p3", { text: "task C", from: 0 }]]);
+	expect(r3?.error === undefined && r3?.text === "all checks passed", `auto-retry recovery should yield a normal done: ${JSON.stringify(r3)}`).toBeTruthy();
 
 	// 4) An untracked user notification is mixed in at the start offset: align to the user turn matching job.text so the answer is not misattributed.
 	const interleavedMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
-		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 6c65ff" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "6c65ff 已完成" }] },
+		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] run 6c65ff" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "6c65ff completed" }] },
 	];
-	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] 执行 6c65ff", from: 0 }]]);
-	expect(r4?.error === undefined && r4?.text === "6c65ff 已完成", `应跳过未跟踪通知并切出目标任务答复：${JSON.stringify(r4)}`).toBeTruthy();
+	const [r4] = sliceInflightAnswers(interleavedMessages, [["p4", { text: "[task from boss] run 6c65ff", from: 0 }]]);
+	expect(r4?.error === undefined && r4?.text === "6c65ff completed", `untracked notices should be skipped and the target task answer sliced out: ${JSON.stringify(r4)}`).toBeTruthy();
 
 	// 5) Tracked, but the conversation has no matching user turn (history rebuilt by compaction / template expansion rewrote the body / cleared before delivery):
 	//    the reply of an adjacent untracked notification must not count as that task's result; the cursor does not advance and later alignment still works.
 	const unmatchedMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
-		{ role: "user", content: [{ type: "text", text: "[task from boss] 执行 bbbb" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb 已完成" }] },
+		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] run bbbb" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb completed" }] },
 	];
 	const [lost, kept] = sliceInflightAnswers(unmatchedMessages, [
-		["lost", { text: "[task from boss] 执行 aaaa", from: 0 }],
-		["kept", { text: "[task from boss] 执行 bbbb", from: 2 }],
+		["lost", { text: "[task from boss] run aaaa", from: 0 }],
+		["kept", { text: "[task from boss] run bbbb", from: 2 }],
 	]);
-	expect(lost?.text === "" && lost?.error === undefined, `未匹配的任务不得借用他人答复：${JSON.stringify(lost)}`).toBeTruthy();
-	expect(kept?.error === undefined && kept?.text === "bbbb 已完成", `未匹配之后的任务仍需准确归属：${JSON.stringify(kept)}`).toBeTruthy();
+	expect(lost?.text === "" && lost?.error === undefined, `an unmatched task must not borrow another task's answer: ${JSON.stringify(lost)}`).toBeTruthy();
+	expect(kept?.error === undefined && kept?.text === "bbbb completed", `a task after an unmatched one still needs accurate attribution: ${JSON.stringify(kept)}`).toBeTruthy();
 
 	// 6) A formal empty-text sentinel (a task registered by wait-settled) has no body to match, so the existing range semantics stand.
 	const sentinelMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] 旧任务已结单" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "收到旧任务结单通知" }] },
+		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
 	];
 	const [s1] = sliceInflightAnswers(sentinelMessages, [["wait1", { text: "", from: 0 }]]);
-	expect(s1?.error === undefined && s1?.text === "收到旧任务结单通知", `空文本 sentinel 不应按未匹配处理：${JSON.stringify(s1)}`).toBeTruthy();
+	expect(s1?.error === undefined && s1?.text === "received the old-task settlement notice", `an empty-text sentinel must not be treated as unmatched: ${JSON.stringify(s1)}`).toBeTruthy();
 
 	// 7) Consecutive tasks with identical text: each slices its own range; equal text must not merge the segments.
 	const repeatedMessages = [
-		{ role: "user", content: [{ type: "text", text: "复跑" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第一次结果" }] },
-		{ role: "user", content: [{ type: "text", text: "复跑" }] },
-		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第二次结果" }] },
+		{ role: "user", content: [{ type: "text", text: "rerun" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "first result" }] },
+		{ role: "user", content: [{ type: "text", text: "rerun" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "second result" }] },
 	];
 	const [k1, k2] = sliceInflightAnswers(repeatedMessages, [
-		["k1", { text: "复跑", from: 0 }],
-		["k2", { text: "复跑", from: 2 }],
+		["k1", { text: "rerun", from: 0 }],
+		["k2", { text: "rerun", from: 2 }],
 	]);
-	expect(k1?.text === "第一次结果" && k2?.text === "第二次结果", `相同文本的连续任务应各自归位：${JSON.stringify([k1, k2])}`).toBeTruthy();
+	expect(k1?.text === "first result" && k2?.text === "second result", `consecutive tasks with identical text should each be attributed correctly: ${JSON.stringify([k1, k2])}`).toBeTruthy();
 });
 
-it("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _startRun 引发 already processing；异常后门控不死锁", async () => {
+it("rack preflight gating: concurrent prompts pass preflight serially so they never hit _startRun and trigger already processing; the gate never deadlocks after an exception", async () => {
 	const { createPromptGate } = __load0;
 	const gate = createPromptGate();
 
@@ -145,18 +145,18 @@ it("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _sta
 	const prompts = [fakePrompt("notice"), fakePrompt("6c65ff"), fakePrompt("628aca")];
 	// After all three paths have queued, drain microtasks only: with correct gating only the first round reaches the pre-check while the other two still hang on the prev chain.
 	for (let i = 0; i < 4; i += 1) await Promise.resolve();
-	expect(entered.join(","), `预检必须串行：后两路不得在首轮预检落地前进入：${entered.join(",")}`).toBe("notice");
-	expect(gate.pending.size, `三路都应挂在 pending：${gate.pending.size}`).toBe(3);
+	expect(entered.join(","), `preflight must be serial: the latter two must not enter before the first lands: ${entered.join(",")}`).toBe("notice");
+	expect(gate.pending.size, `all three should be pending: ${gate.pending.size}`).toBe(3);
 
 	preparations.resolve();
 	await Promise.all([mustGet(done, "6c65ff", "done").promise, mustGet(done, "628aca", "done").promise]);
-	expect(concurrentStarts, `不得出现并发进入 _startRun：实际 ${concurrentStarts}`).toBe(0);
-	expect(dispositions.join(","), `后两条必须在首轮占用期间以 queued 放行：${dispositions.join(",")}`).toBe("notice:started,6c65ff:queued,628aca:queued");
-	expect(activeStarts, `首轮占用期间只允许一条 _startRun 在跑：${activeStarts}`).toBe(1);
+	expect(concurrentStarts, `no concurrent entry into _startRun is allowed, actual ${concurrentStarts}`).toBe(0);
+	expect(dispositions.join(","), `the latter two must be released as queued while the first occupies the gate: ${dispositions.join(",")}`).toBe("notice:started,6c65ff:queued,628aca:queued");
+	expect(activeStarts, `only one _startRun may run while the first occupies the gate: ${activeStarts}`).toBe(1);
 
 	releaseWindow.resolve();
 	await Promise.all(prompts);
-	expect(gate.pending.size, `全部落地后 pending 应清空：${gate.pending.size}`).toBe(0);
+	expect(gate.pending.size, `pending should be empty once everything lands: ${gate.pending.size}`).toBe(0);
 
 	// Error path: a failing pre-check is released by the gate's finally; later submissions must not deadlock.
 	const failing = gate.enqueue(async () => {
@@ -167,17 +167,17 @@ it("rack 预检门控：并发 prompt 串行通过 preflight，避免撞进 _sta
 		return "ok";
 	});
 	const err = await failing.catch((e) => e);
-	expect(err instanceof Error && err.message === "auth failed", `首条应正常透传异常：${err}`).toBeTruthy();
-	expect((await next), "首条预检抛错后后续提交必须正常放行").toBe("ok");
-	expect(gate.pending.size, `异常退出后 pending 也必须清空：${gate.pending.size}`).toBe(0);
+	expect(err instanceof Error && err.message === "auth failed", `the first should pass the exception through: ${err}`).toBeTruthy();
+	expect((await next), "subsequent submissions must be released after the first throws").toBe("ok");
+	expect(gate.pending.size, `pending must also be empty after an exception exits: ${gate.pending.size}`).toBe(0);
 });
 
-it("finishTask 中止 waiting 主单并重排并发单时，结单通知走 say 不发 insert 抢跑新回合", async () => {
+it("finishTask aborting a waiting main task and rescheduling a concurrent one sends the settlement notice via say, never an insert that jumps the new turn", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-finish-requeue-"));
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
-		hireStaff(team, paths, [{ name: "lead", codename: "林舟", role: "manager", department: "修复部" }]);
+		hireStaff(team, paths, [{ name: "lead", codename: "Mira", role: "manager", department: "Fix Division" }]);
 		saveTeam(paths, team);
 		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-finish-requeue", deliverToBoss: () => {} });
 		const inserts: MemberMessage[] = [];
@@ -201,7 +201,7 @@ it("finishTask 中止 waiting 主单并重排并发单时，结单通知走 say 
 						settle();
 					};
 				});
-				return { status: "done", text: "6c65ff 正式交付完成" };
+				return { status: "done", text: "6c65ff delivered formally" };
 			};
 		});
 		runtime.pool.abort = async () => {};
@@ -215,25 +215,25 @@ it("finishTask 中止 waiting 主单并重排并发单时，结单通知走 say 
 		runtime.pool.setContext = async () => {};
 
 		try {
-			const t1 = await runtime.createTask("lead", "主单 e8e821");
+			const t1 = await runtime.createTask("lead", "main task e8e821");
 			// Wait for t1 to enter waiting.
 			for (let i = 0; i < 40 && runtime.tracker.get("lead")?.state !== "waiting"; i += 1) {
 				await new Promise((r) => setTimeout(r, 10));
 			}
-			expect(runtime.tracker.get("lead")?.state, `前置：主单应进入 waiting 态，实际 t1=${JSON.stringify(t1)} tracker=${JSON.stringify(runtime.tracker.get("lead"))}`).toBe("waiting");
+			expect(runtime.tracker.get("lead")?.state, `setup: the main task should be waiting, actual t1=${JSON.stringify(t1)} tracker=${JSON.stringify(runtime.tracker.get("lead"))}`).toBe("waiting");
 
 			// Attach the second concurrent non-writing task 6c65ff (createTask takes the concurrent + insert path while a manager is in flight).
-			const t2 = await runtime.createTask("lead", "并发单 6c65ff");
+			const t2 = await runtime.createTask("lead", "concurrent task 6c65ff");
 			inserts.length = 0; // clear the notifications from creating the concurrent task so only finishTask-phase calls are observed.
 
-			const fin = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "e8e821 验收通过" });
-			expect(fin.ok, `finishTask 应成功：${JSON.stringify(fin)}`).toBeTruthy();
+			const fin = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "e8e821 accepted" });
+			expect(fin.ok, `finishTask should succeed: ${JSON.stringify(fin)}`).toBeTruthy();
 			await t2Started;
 
 			const finishInserts = inserts.filter((item) => item.text.includes(t1.taskId));
 			const finishSays = says.filter((item) => item.text.includes(t1.taskId));
-			expect(finishInserts.length, `finishTask 中止旧回合触发并发单重排后不得再用 pool.insert 抢跑：实际 ${JSON.stringify(finishInserts)}`).toBe(0);
-			expect(finishSays.length, `finishTask 结单通知应走 pool.say 静默记入历史：实际 ${JSON.stringify(finishSays)}`).toBe(1);
+			expect(finishInserts.length, `after finishTask aborts the old turn and reschedules the concurrent task, pool.insert must not jump the turn, actual ${JSON.stringify(finishInserts)}`).toBe(0);
+			expect(finishSays.length, `the finishTask settlement notice should go through pool.say into history silently, actual ${JSON.stringify(finishSays)}`).toBe(1);
 
 			releaseT2?.();
 			await internals(runtime).taskPromises.get(t2.taskId);
@@ -241,7 +241,7 @@ it("finishTask 中止 waiting 主单并重排并发单时，结单通知走 say 
 			const rows = readTaskMetrics(paths);
 			const t2Rows = rows.filter((row) => row.taskId === t2.taskId);
 			const t2Row = t2Rows[0];
-			expect(t2Rows.length === 1 && t2Row?.status === "done", `重排后的并发单应正常结算为 done，不得出现 unknown：${JSON.stringify(t2Rows)}`).toBeTruthy();
+			expect(t2Rows.length === 1 && t2Row?.status === "done", `the rescheduled concurrent task should settle as done, never unknown: ${JSON.stringify(t2Rows)}`).toBeTruthy();
 		} finally {
 			releaseT2?.();
 			runtime.stop();

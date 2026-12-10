@@ -103,12 +103,12 @@ const reloadSnapshot = (): { sessionId?: string; bossBuffer?: ReloadItem[] } | u
 // Hook table of the fake pi: keys are hook names, values are callable handlers.
 const H = (handlers: Map<string, Handler>, key: string): Handler => {
 	const fn = handlers.get(key);
-	if (!fn) throw new Error(`未注册的扩展钩子：${key}`);
+	if (!fn) throw new Error(`unregistered extension hook: ${key}`);
 	return fn;
 };
 
 // ---------------------------------------------------------------- Level-by-level receipts: whoever dispatched the work gets the receipt first
-it("回执路由：manager 派的回 manager，boss 派的回 boss，派活人没了退回 boss", () => {
+it("receipt routing: manager-dispatched work replies to the manager, boss-dispatched to the boss, and a vanished assigner falls back to the boss", () => {
 	const { replyRoute } = runtimeModule;
 	const team = dev<Team>({
 		version: 1,
@@ -116,27 +116,27 @@ it("回执路由：manager 派的回 manager，boss 派的回 boss，派活人�
 		root: "/tmp",
 		departments: [{ name: "docs", manager: "m1" }],
 		members: {
-			m1: { name: "m1", codename: "阿管", role: "manager", department: "docs" },
-			w1: { name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			m1: { name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			w1: { name: "w1", codename: "Alex", role: "worker", department: "docs" },
 		},
 	});
 	// Dispatched by boss directly: dispatcher unset / explicitly boss.
-	expect(replyRoute({ target: "w1", text: "a" }, team), "没记派活人时应回 boss").toBe("boss");
-	expect(replyRoute({ target: "w1", text: "a", assigner: "boss" }, team), "boss 派的应回 boss").toBe("boss");
+	expect(replyRoute({ target: "w1", text: "a" }, team), "without a recorded assigner it should reply to the boss").toBe("boss");
+	expect(replyRoute({ target: "w1", text: "a", assigner: "boss" }, team), "boss-dispatched work should reply to the boss").toBe("boss");
 	// Dispatched by a manager: returns to the manager (name, not codename).
-	expect(replyRoute({ target: "w1", text: "a", assigner: "m1" }, team), "manager 派的应回给该 manager").toBe("m1");
+	expect(replyRoute({ target: "w1", text: "a", assigner: "m1" }, team), "manager-dispatched work should reply to that manager").toBe("m1");
 	// The dispatcher was fired mid-flight: no dangling receipt is left behind.
-	expect(replyRoute({ target: "w1", text: "a", assigner: "gone" }, team), "派活人不在花名册时应退回 boss").toBe("boss");
+	expect(replyRoute({ target: "w1", text: "a", assigner: "gone" }, team), "an assigner missing from the roster should fall back to the boss").toBe("boss");
 });
 
-it("回执路由：manager 派出的活完工后回执进主管会话，不进 boss 对话", async () => {
+it("receipt routing: a manager-dispatched job's completion receipt lands in the manager session, not the boss conversation", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-route-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
-		{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-		{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+		{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
 	]);
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
@@ -166,37 +166,37 @@ it("回执路由：manager 派出的活完工后回执进主管会话，不进 b
 		sent.push({ target, assigner });
 		return originalCreateTask(target, text, assigner, source, brief);
 	};
-	await dev<{ handleDelegate(who: unknown, payload: unknown): Promise<unknown> }>(runtime).handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "create_task-7", target: "w1", task: "改 README" });
-	expect(sent.length === 1 && idx(sent, 0).assigner === "m1", `manager 派活应带上派活人 m1：${JSON.stringify(sent)}`).toBeTruthy();
+	await dev<{ handleDelegate(who: unknown, payload: unknown): Promise<unknown> }>(runtime).handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "create_task-7", target: "w1", task: "update README" });
+	expect(sent.length === 1 && idx(sent, 0).assigner === "m1", `manager dispatch should carry assigner m1: ${JSON.stringify(sent)}`).toBeTruthy();
 
 	const prompt = await underway.promise;
 	const { lastEventAt, taskId } = runtime.tracker.get("w1");
 	const checkAt = lastEventAt + runtime.config.stallTimeoutMs + 1;
 	try {
-		expect(prompt.startsWith(`[from 阿管]\nNew task ${taskId}`), `主管派活用主管的代号作消息前缀：${prompt}`).toBeTruthy();
-		expect(runtime.memberContextOf("w1").state.includes("改 README"), "成员状态块应带上主管派活原文").toBeTruthy();
+		expect(prompt.startsWith(`[from Ada]\nNew task ${taskId}`), `manager dispatch should use the manager codename as the message prefix: ${prompt}`).toBeTruthy();
+		expect(runtime.memberContextOf("w1").state.includes("update README"), "the member state block should carry the manager's original dispatch text").toBeTruthy();
 		runtime.tracker.tick(checkAt);
 		runtime.tracker.tick(checkAt + 5_000);
 		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("may be stuck") && r.text.includes(taskId));
-		expect(alerts.length, "卡住时应只发一条能唤醒派活主管的消息").toBe(1);
+		expect(alerts.length, "when stuck, exactly one message should wake the dispatching manager").toBe(1);
 	} finally {
-		completion.resolve({ status: "done", text: "改完了，diff 一行" });
+		completion.resolve({ status: "done", text: "finished, one-line diff" });
 		await runtime.settlePending();
 	}
-	expect(toBoss.length, `manager 派的活不该直报 boss：${JSON.stringify(toBoss)}`).toBe(0);
-	const receipt = toMember.find((r) => r.name === "m1" && r.text.startsWith("[reply from 阿一]"));
-	expect(receipt, `回执应进主管会话：${JSON.stringify(toMember)}`).toBeTruthy();
-	expect(/summarize and report to boss/.test(dev<{ text: string }>(receipt).text), "回执头行要提醒主管汇总上报；不越过它").toBeTruthy();
+	expect(toBoss.length, `manager-dispatched work must not report straight to the boss: ${JSON.stringify(toBoss)}`).toBe(0);
+	const receipt = toMember.find((r) => r.name === "m1" && r.text.startsWith("[reply from Alex]"));
+	expect(receipt, `the receipt should land in the manager session: ${JSON.stringify(toMember)}`).toBeTruthy();
+	expect(/summarize and report to boss/.test(dev<{ text: string }>(receipt).text), "the receipt header should remind the manager to summarize upward, not skip it").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("回执路由：boss 派的活走 boss 对话；收件人没了退回 boss", async () => {
+it("receipt routing: boss-dispatched work goes to the boss conversation; a vanished recipient falls back to the boss", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-route2-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
 	const toMember: Array<{ name: string; text: string }> = [];
@@ -207,28 +207,28 @@ it("回执路由：boss 派的活走 boss 对话；收件人没了退回 boss", 
 		},
 		onChange: () => {},
 	}));
-	runtime.pool.runTask = async () => ({ status: "done", text: "做完了" });
+	runtime.pool.runTask = async () => ({ status: "done", text: "done" });
 	// The receipt goes through insert (a followUp that wakes an idle manager to summarise), not through a write-only say.
 	runtime.pool.insert = async (name: string, text: string) => {
 		toMember.push({ name, text });
 		return "";
 	};
-	await runtime.executeTask("t-boss-1", "w1", "查一下 README", join(paths.reports, "t-boss-1.md"));
-	expect(toBoss.some((t) => /^\[reply from 阿一\] \(task t-boss-1, report /.test(t)), `boss 派的活应落在 boss 对话：${JSON.stringify(toBoss)}`).toBeTruthy();
-	expect(toMember.length, "boss 派的活不该往成员会话里塞回执").toBe(0);
+	await runtime.executeTask("t-boss-1", "w1", "look into README", join(paths.reports, "t-boss-1.md"));
+	expect(toBoss.some((t) => /^\[reply from Alex\] \(task t-boss-1, report /.test(t)), `boss-dispatched work should land in the boss conversation: ${JSON.stringify(toBoss)}`).toBeTruthy();
+	expect(toMember.length, "boss-dispatched work must not push receipts into member sessions").toBe(0);
 	toBoss.length = 0;
 	const { lastEventAt } = runtime.tracker.begin("w1", "t-stuck-boss");
 	runtime.tracker.tick(lastEventAt + runtime.config.stallTimeoutMs + 1);
-	expect(toBoss.length === 1 && idx(toBoss, 0).includes("阿一") && idx(toBoss, 0).includes("t-stuck-boss"), "告警应作为消息推到 boss 对话").toBeTruthy();
+	expect(toBoss.length === 1 && idx(toBoss, 0).includes("Alex") && idx(toBoss, 0).includes("t-stuck-boss"), "the alert should be pushed to the boss conversation as a message").toBeTruthy();
 	// The recipient (the dispatching manager) was already fired: deliverReceipt falls back to boss instead of dropping it silently.
 	toBoss.length = 0;
-	runtime.deliverReceipt("gone", "[reply from 阿一]\n做完了");
-	expect(toBoss.length, `收件人不在且没有部门可交接时应退回 boss：${JSON.stringify(toBoss)}`).toBe(1);
+	runtime.deliverReceipt("gone", "[reply from Alex]\ndone");
+	expect(toBoss.length, `a missing recipient with no department to hand over to should fall back to the boss: ${JSON.stringify(toBoss)}`).toBe(1);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"boss\" 也照逐级走", async () => {
+it("escalation: only reviewer / planner reach the boss directly; a worker passing to:\"boss\" still walks level by level", async () => {
 	const { createReportTool } = __load0;
 	for (const role of ["manager", "worker", "reviewer", "planner"]) {
 		const events: Array<{ escalate?: boolean }> = [];
@@ -236,10 +236,10 @@ it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"bo
 			events.push(dev<{ escalate?: boolean }>(event));
 			return true;
 		});
-		await dev<LooseReport>(report).execute("call", { text: "结果", kind: "blocker", to: "boss" });
-		await dev<LooseReport>(report).execute("call", { text: "结果", kind: "blocker" });
-		expect(idx(events, 0)?.escalate, `${role} 越级权限不符`).toBe((role === "reviewer" || role === "planner"));
-		expect(idx(events, 1)?.escalate, `${role} 默认应逐级上报`).toBe(false);
+		await dev<LooseReport>(report).execute("call", { text: "result", kind: "blocker", to: "boss" });
+		await dev<LooseReport>(report).execute("call", { text: "result", kind: "blocker" });
+		expect(idx(events, 0)?.escalate, `${role} has the wrong escalation permission`).toBe((role === "reviewer" || role === "planner"));
+		expect(idx(events, 1)?.escalate, `${role} should escalate level by level by default`).toBe(false);
 	}
 	// A department manager passing to:"boss": it must not be quietly accepted through serving (neither a cross-level marker nor a direct delivery), so it is refused explicitly with instructions on how to send it (R-11).
 	const managerEvents: Array<{ escalate?: boolean }> = [];
@@ -247,21 +247,21 @@ it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"bo
 		managerEvents.push(dev<{ escalate?: boolean }>(event));
 		return true;
 	}));
-	const managerRes = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss" });
-	expect(managerEvents.length, `部长带 to:"boss" 不应落事件，实际 ${JSON.stringify(managerEvents)}`).toBe(0);
-	expect(managerRes.isError, `部长带 to:"boss" 应拒绝，实际 ${JSON.stringify(managerRes)}`).toBe(true);
-	expect(/need not pass/.test(managerRes.content?.[0]?.text ?? ""), `拒绝文案应指明怎么发，实际 ${JSON.stringify(managerRes.content)}`).toBeTruthy();
+	const managerRes = await managerReport.execute("call", { text: "result", kind: "blocker", to: "boss" });
+	expect(managerEvents.length, `a manager with to:"boss" must not emit an event, actual ${JSON.stringify(managerEvents)}`).toBe(0);
+	expect(managerRes.isError, `a manager with to:"boss" should be rejected, actual ${JSON.stringify(managerRes)}`).toBe(true);
+	expect(/need not pass/.test(managerRes.content?.[0]?.text ?? ""), `the rejection text should say how to send, actual ${JSON.stringify(managerRes.content)}`).toBeTruthy();
 	const managerText = managerRes.content?.[0]?.text ?? "";
 	// This branch returns first: the copy must not promise the severity/reason path any more, or the manager retries with critical and is refused again.
-	expect(!/severity|reason/.test(managerText), `部长拒绝文案不得承诺 severity/reason 路径，实际 ${JSON.stringify(managerText)}`).toBeTruthy();
-	const managerRetry = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss", severity: "critical", reason: "部长失联" });
-	expect(managerRetry.isError === true && managerEvents.length === 0, "带 critical+reason 重试仍应被同一分支拒掉（文案不得误导）").toBeTruthy();
-	const managerDefault = await managerReport.execute("call", { text: "结果", kind: "blocker" });
-	expect(managerEvents.length === 1 && idx(managerEvents, 0)?.escalate === false, "部长不带 to 的常规汇报应照常逐级报送").toBeTruthy();
-	expect(managerDefault.isError, "部长不带 to 的常规汇报不得被拒").not.toBe(true);
+	expect(!/severity|reason/.test(managerText), `the manager rejection text must not promise a severity/reason path, actual ${JSON.stringify(managerText)}`).toBeTruthy();
+	const managerRetry = await managerReport.execute("call", { text: "result", kind: "blocker", to: "boss", severity: "critical", reason: "manager unreachable" });
+	expect(managerRetry.isError === true && managerEvents.length === 0, "retrying with critical+reason should still be rejected by the same branch (the text must not mislead)").toBeTruthy();
+	const managerDefault = await managerReport.execute("call", { text: "result", kind: "blocker" });
+	expect(managerEvents.length === 1 && idx(managerEvents, 0)?.escalate === false, "a regular manager report without to should still escalate level by level").toBeTruthy();
+	expect(managerDefault.isError, "a regular manager report without to must not be rejected").not.toBe(true);
 });
 
-it("交接：部长离任后，发给它部门的回执与汇报先落盘，不丢", async () => {
+it("handover: after a manager departs, receipts and reports addressed to its department are persisted first and never lost", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-ho-"));
 	const paths = stewardPaths(dir);
@@ -271,8 +271,8 @@ it("交接：部长离任后，发给它部门的回执与汇报先落盘，不�
 		team,
 		paths,
 		[
-			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
 		],
 	);
 	alignDepartments(team);
@@ -292,23 +292,23 @@ it("交接：部长离任后，发给它部门的回执与汇报先落盘，不�
 	};
 	// Manager leaves office: the handover book records m1 as the manager of the docs department.
 	await runtime.fire(["m1"]);
-	expect(runtime.members().join(","), "部长应已离任").toBe("w1");
+	expect(runtime.members().join(","), "the manager should have departed").toBe("w1");
 	const vacated = deptOf(handoverOf(paths), "docs");
-	expect(vacated && Object.hasOwn(dev<Record<string, unknown>>(vacated.vacated), "m1"), `docs 应记下 m1 离任：${JSON.stringify(vacated)}`).toBeTruthy();
+	expect(vacated && Object.hasOwn(dev<Record<string, unknown>>(vacated.vacated), "m1"), `docs should record m1's departure: ${JSON.stringify(vacated)}`).toBeTruthy();
 	// A receipt addressed to the former manager is not lost: it lands in the docs handover file.
-	runtime.deliverReceipt("m1", "[reply from 阿一] (task t-1, report t-1.md)\n改完了", { from: "阿一", taskId: "t-1", department: "docs" });
+	runtime.deliverReceipt("m1", "[reply from Alex] (task t-1, report t-1.md)\nfinished", { from: "Alex", taskId: "t-1", department: "docs" });
 	const items = deptOf(handoverOf(paths), "docs").items;
-	expect(items.length, `回执应落进交接档，实际 ${items.length} 条`).toBe(1);
-	expect(idx(items, 0).kind === "receipt" && idx(items, 0).taskId === "t-1", "落盘内容应带 kind 与 taskId").toBeTruthy();
-	expect(toBoss.some((t) => /handover/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息").toBeTruthy();
+	expect(items.length, `the receipt should land in the handover file, actual ${items.length}`).toBe(1);
+	expect(idx(items, 0).kind === "receipt" && idx(items, 0).taskId === "t-1", "the persisted entry should carry kind and taskId").toBeTruthy();
+	expect(toBoss.some((t) => /handover/.test(t)), `the boss side must get a "holding it for now" note instead of silence`).toBeTruthy();
 	// The same holds for a member's own report.
 	runtime.pool.onMemberEvent(() => {});
-	expect(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "积压统计应看到 1 条").toBeTruthy();
+	expect(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "the backlog count should show 1").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("交接：补任部长后按到达顺序交付，跨重启仍有效", async () => {
+it("handover: after a manager is re-appointed, items are delivered in arrival order and survive a restart", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-ho2-"));
 	const paths = stewardPaths(dir);
@@ -318,19 +318,19 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 		team,
 		paths,
 		[
-			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
-			{ name: "m2", codename: "阿贰", role: "manager", department: "docs" },
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+			{ name: "m2", codename: "Ada Jr", role: "manager", department: "docs" },
 		],
 	);
 	alignDepartments(team);
 	saveTeam(paths, team);
 	// Part one: simulate the previous process where the manager left office and two messages piled up (timestamps staggered by hand to verify ordering).
 	handoverModule.vacate(paths, "docs", "m1");
-	const first = handoverModule.push(paths, "docs", { kind: "report", from: "阿一", to: "m1", text: "第一件事做完了" });
+	const first = handoverModule.push(paths, "docs", { kind: "report", from: "Alex", to: "m1", text: "the first job is done" });
 	await new Promise((r) => setTimeout(r, 5));
-	const second = handoverModule.push(paths, "docs", { kind: "receipt", from: "阿一", to: "m1", taskId: "t-2", text: "第二件事的回执" });
-	expect(first && second && first.at <= second.at, "两条消息应有先后").toBeTruthy();
+	const second = handoverModule.push(paths, "docs", { kind: "receipt", from: "Alex", to: "m1", taskId: "t-2", text: "the second job's receipt" });
+	expect(first && second && first.at <= second.at, "the two messages should be ordered").toBeTruthy();
 	// "Restart": a brand-new runtime reads the same state.
 	const toMember: Array<{ name: string; text: string }> = [];
 	const runtime = dev<LooseRuntime>(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
@@ -341,28 +341,28 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 	// Re-appointment: m2 takes over and the piled-up messages enter its session in order.
 	runtime.pool.rebindRole = async () => {};
 	const deliver = runtime.pool.insert;
-	runtime.pool.insert = async () => { throw new Error("rack 暂不可用"); };
+	runtime.pool.insert = async () => { throw new Error("rack temporarily unavailable"); };
 	const firstAttempt = await runtime.appointManager("docs", "m2");
-	expect(firstAttempt.ok && /pending handover/.test(firstAttempt.message), `应保留补任并报告仍待交接：${firstAttempt.message}`).toBeTruthy();
-	expect(runtime.handoverBacklog()[0]?.count, "失败的投递必须留在交接簿").toBe(2);
+	expect(firstAttempt.ok && /pending handover/.test(firstAttempt.message), `it should keep the appointment and report the pending handover: ${firstAttempt.message}`).toBeTruthy();
+	expect(runtime.handoverBacklog()[0]?.count, "a failed delivery must stay in the handover book").toBe(2);
 	runtime.pool.insert = deliver;
 	const result = await runtime.appointManager("docs", "m2");
-	expect(result.ok, `补任应成功：${result.message}`).toBeTruthy();
-	expect(/Handed over 2 item/.test(result.message), `回话要报数量：${result.message}`).toBeTruthy();
-	expect(toMember.length, `两条都应交出去，实际 ${toMember.length}`).toBe(2);
-	expect(toMember.every((m) => m.name === "m2"), "交给人应是新部长").toBeTruthy();
-	expect(idx(toMember, 0).text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`).toBeTruthy();
-	expect(idx(toMember, 1).text.includes("第二件事的回执"), "第二条顺序不对").toBeTruthy();
-	expect(/\[Handover · previous manager departed/.test(idx(toMember, 0).text), "交接消息要说明它是补任交接来的").toBeTruthy();
+	expect(result.ok, `the appointment should succeed: ${result.message}`).toBeTruthy();
+	expect(/Handed over 2 item/.test(result.message), `the reply should report the count: ${result.message}`).toBeTruthy();
+	expect(toMember.length, `both items should be handed over, actual ${toMember.length}`).toBe(2);
+	expect(toMember.every((m) => m.name === "m2"), "the recipient should be the new manager").toBeTruthy();
+	expect(idx(toMember, 0).text.includes("the first job is done"), `the order was scrambled: ${toMember.map((m) => m.text).join(" | ")}`).toBeTruthy();
+	expect(idx(toMember, 1).text.includes("the second job's receipt"), "the second message is out of order").toBeTruthy();
+	expect(/\[Handover · previous manager departed/.test(idx(toMember, 0).text), "the handover message should say it comes from a re-appointment handover").toBeTruthy();
 	// Cleared once handed over: no double delivery.
-	expect(deptOf(handoverOf(paths), "docs").items.length, "交付后应清空").toBe(0);
-	expect(runtime.handoverBacklog().length, "交付完不该还有积压").toBe(0);
-	expect(runtime.departmentLines().find((d) => d.name === "docs")?.vacancy, "补任后不应再是空缺").toBe(false);
+	expect(deptOf(handoverOf(paths), "docs").items.length, "should be empty after delivery").toBe(0);
+	expect(runtime.handoverBacklog().length, "no backlog should remain after delivery").toBe(0);
+	expect(runtime.departmentLines().find((d) => d.name === "docs")?.vacancy, "after re-appointment the seat should no longer be vacant").toBe(false);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("交接：部长离任后成员汇报进交接档，不是掉进空洞", async () => {
+it("handover: after a manager departs, member reports land in the handover file instead of a void", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-ho3-"));
 	const paths = stewardPaths(dir);
@@ -372,8 +372,8 @@ it("交接：部长离任后成员汇报进交接档，不是掉进空洞", asyn
 		team,
 		paths,
 		[
-			{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
 		],
 	);
 	alignDepartments(team);
@@ -391,27 +391,27 @@ it("交接：部长离任后成员汇报进交接档，不是掉进空洞", asyn
 	runtime.start();
 	// Uses the real event channel: start() subscribes to pool events (event -> deliverReport).
 	const handler = dev<Handler>(runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2));
-	expect(handler, "runtime 应已订阅成员事件").toBeTruthy();
-	handler("w1", { kind: "report", generation: 1, from: "阿一", to: "m1", text: "我这边卡住了", escalate: false, department: "docs" });
+	expect(handler, "runtime should have subscribed to member events").toBeTruthy();
+	handler("w1", { kind: "report", generation: 1, from: "Alex", to: "m1", text: "I'm stuck here", escalate: false, department: "docs" });
 	await new Promise((r) => setTimeout(r, 20));
 	const items = deptOf(handoverOf(paths), "docs").items;
-	expect(items.length, `汇报应落进交接档，实际 ${items.length}：${JSON.stringify(items)}`).toBe(1);
-	expect(idx(items, 0).kind, "类型应是 report").toBe("report");
-	expect(toBoss.some((t) => /handover/.test(t)), "boss 那边也要看到「先存着」").toBeTruthy();
+	expect(items.length, `the report should land in the handover file, actual ${items.length} : ${JSON.stringify(items)}`).toBe(1);
+	expect(idx(items, 0).kind, "the kind should be report").toBe("report");
+	expect(toBoss.some((t) => /handover/.test(t)), `the boss side should also see "holding it for now"`).toBeTruthy();
 	const recipients: Array<{ name: string; text: string }> = [];
 	runtime.pool.rebindRole = async () => {};
 	runtime.pool.insert = async (name: string, text: string) => { recipients.push({ name, text }); return ""; };
-	expect((await runtime.appointManager("docs", "w1")).ok, "补任应成功").toBeTruthy();
-	expect((await hireApproved(dev<Parameters<typeof hireApproved>[0]>(runtime), [{ name: "w2", role: "worker", department: "docs" }])).ok, "应招入新成员").toBeTruthy();
-	handler("w2", { kind: "report", generation: 1, from: "旧代号", to: "m1", text: "新的汇报", escalate: false });
+	expect((await runtime.appointManager("docs", "w1")).ok, "the appointment should succeed").toBeTruthy();
+	expect((await hireApproved(dev<Parameters<typeof hireApproved>[0]>(runtime), [{ name: "w2", role: "worker", department: "docs" }])).ok, "a new member should be hired").toBeTruthy();
+	handler("w2", { kind: "report", generation: 1, from: "OldCallsign", to: "m1", text: "a new report", escalate: false });
 	await new Promise((r) => setImmediate(r));
-	expect(recipients.some(({ name, text }) => name === "w1" && text.includes("新的汇报")), "汇报去向应随现任部长变化").toBeTruthy();
+	expect(recipients.some(({ name, text }) => name === "w1" && text.includes("a new report")), "the report destination should follow the current manager").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------- Shutdown-time follow-up buffering: storage and replay are separate (F ticket)
-it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会话 reload 回放且不丢不重", async () => {
+it("F: on shutdown a manager buffer lands in the real department handover book, while the boss buffer replays only with the same session, exactly once", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const install = (__load1).default;
 	// Replayed entries share the same merged delivery as regular ones; assertions reuse the product's merge function instead of hand-written joined strings.
@@ -425,8 +425,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			team,
 			paths,
 			[
-				{ name: "m1", codename: "阿管", role: "manager", department: "docs" },
-				{ name: "w1", codename: "阿一", role: "worker", department: "docs" },
+				{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+				{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
 			],
 		);
 		alignDepartments(team);
@@ -482,14 +482,14 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
 			await H(h1, "cmd:steward")("status", ctxFor("sess-f"));
 			const rt1 = lastStarted(started);
-			expect(rt1, "应能拿到扩展内部的运行时实例").toBeTruthy();
-			rt1.followUpBatcher.enqueue("m1", { text: "给部长的待办回执", kind: "receipt", from: "阿一", to: "m1" });
+			expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
+			rt1.followUpBatcher.enqueue("m1", { text: "pending receipt for the manager", kind: "receipt", from: "Alex", to: "m1" });
 			await H(h1, "session_shutdown")({ reason: "quit" }, ctxFor("sess-f"));
 			const docsItems = deptOf(handoverOf(paths), "docs")?.items ?? [];
-			expect(docsItems.length, `停机时部长缓冲必须落进 docs 交接簿，实际 ${docsItems.length}`).toBe(1);
-			expect(idx(docsItems, 0).text, `落盘正文必须原样：${JSON.stringify(idx(docsItems, 0).text)}`).toBe("给部长的待办回执");
-			expect(idx(docsItems, 0).to === "m1" && idx(docsItems, 0).from === "阿一", `落盘要保留收发双方：${JSON.stringify(idx(docsItems, 0))}`).toBeTruthy();
-			expect(sent1.length, `落盘期间不得投递任何消息：${JSON.stringify(sent1)}`).toBe(0);
+			expect(docsItems.length, `on shutdown the manager buffer must land in the docs handover book, actual ${docsItems.length}`).toBe(1);
+			expect(idx(docsItems, 0).text, `the persisted body must be unchanged: ${JSON.stringify(idx(docsItems, 0).text)}`).toBe("pending receipt for the manager");
+			expect(idx(docsItems, 0).to === "m1" && idx(docsItems, 0).from === "Alex", `persistence should keep both sender and recipient: ${JSON.stringify(idx(docsItems, 0))}`).toBeTruthy();
+			expect(sent1.length, `nothing may be delivered while persisting: ${JSON.stringify(sent1)}`).toBe(0);
 
 			// ---- 2) Boss buffering: leaves only through the same-session reload handoff, never into the handover ledger ----
 			// @segment-2
@@ -499,14 +499,14 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h2, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
 			await H(h2, "cmd:steward")("status", ctxFor("sess-f"));
 			const rt2 = lastStarted(started);
-			rt2.followUpBatcher.enqueue("boss", { text: "待投回执：w1 已完成" });
-			rt2.followUpBatcher.enqueue("boss", { text: "待投回执：w2 已完成" });
-			expect(rt2.followUpBatcher.count("boss"), "boss 缓冲应先压着 2 条").toBe(2);
+			rt2.followUpBatcher.enqueue("boss", { text: "pending receipt: w1 done" });
+			rt2.followUpBatcher.enqueue("boss", { text: "pending receipt: w2 done" });
+			expect(rt2.followUpBatcher.count("boss"), "the boss buffer should hold 2 items first").toBe(2);
 			await H(h2, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
 			const handoff = reloadSnapshot();
-			expect(handoff && Array.isArray(dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer) && dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer.length === 2, `reload handoff 应带上 boss 缓冲：${JSON.stringify(handoff?.bossBuffer)}`).toBeTruthy();
-			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer.map((item) => item.text).join("|"), "handoff 里的正文必须原样且保序").toBe("待投回执：w1 已完成|待投回执：w2 已完成");
-			expect(!(dev<{ items: ReloadItem[] } | undefined>(handoverOf(paths).departments["@boss"])?.items.length ?? 0), "boss 缓冲不得落进交接簿").toBeTruthy();
+			expect(handoff && Array.isArray(dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer) && dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer.length === 2, `the reload handoff should carry the boss buffer: ${JSON.stringify(handoff?.bossBuffer)}`).toBeTruthy();
+			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer.map((item) => item.text).join("|"), "the handoff bodies must be unchanged and ordered").toBe("pending receipt: w1 done|pending receipt: w2 done");
+			expect(!(dev<{ items: ReloadItem[] } | undefined>(handoverOf(paths).departments["@boss"])?.items.length ?? 0), "the boss buffer must not land in the handover book").toBeTruthy();
 
 			// ---- 3) Rebuilding the same session: the real reload alone delivers once, even with no follow-up event (B) ----
 			// @segment-3
@@ -517,16 +517,16 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			// Only wait for the one microtask the extension scheduled; do **not** call agent_settled and feed no input.
 			await microtaskBoundary();
 			const rt3 = lastStarted(started);
-			expect(sent3.length, `reload 后无后续事件也必须投出恰好一次，实际 ${sent3.length}：${JSON.stringify(sent3)}`).toBe(1);
+			expect(sent3.length, `after a reload it must deliver exactly once even with no follow-up event, actual ${sent3.length} : ${JSON.stringify(sent3)}`).toBe(1);
 			// Replayed entries go through the same merged delivery as regular ones (`followup-batch.ts` keeps that merge contract).
-			expect(idx(sent3, 0), `重放必须按合并契约投原文：${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "待投回执：w1 已完成" }, { text: "待投回执：w2 已完成" }]));
-			expect(!/\[Handover|previous manager departed/.test(idx(sent3, 0)), "boss 回放不得套用交接渲染头行").toBeTruthy();
-			expect(rt3.followUpBatcher.count("boss"), "投出后常规缓冲应清空").toBe(0);
-			expect(rt3.takeReplayedBoss().length, "投出后重放队列应清空").toBe(0);
+			expect(idx(sent3, 0), `the replay must deliver the originals per the merge contract: ${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "pending receipt: w1 done" }, { text: "pending receipt: w2 done" }]));
+			expect(!/\[Handover|previous manager departed/.test(idx(sent3, 0)), "the boss replay must not reuse the handover header").toBeTruthy();
+			expect(rt3.followUpBatcher.count("boss"), "the regular buffer should be empty after delivery").toBe(0);
+			expect(rt3.takeReplayedBoss().length, "the replay queue should be empty after delivery").toBe(0);
 			// Settle for real one more time: with both queues empty it must return false and must not deliver a second time.
 			await H(h3, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
 			await microtaskBoundary();
-			expect(sent3.length, `结算时两支队列皆空，不得重复投递，实际 ${sent3.length}`).toBe(1);
+			expect(sent3.length, `with both queues empty at settlement nothing may be delivered twice, actual ${sent3.length}`).toBe(1);
 
 			// ---- 2b) The replay queue must survive until `session_shutdown` calls takeBossBuffer: stopScheduling must not clear it ----
 			// @segment-2b
@@ -536,18 +536,18 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h2b, "session_start")({ reason: "startup" }, ctxFor("sess-f-2b"));
 			await H(h2b, "cmd:steward")("status", ctxFor("sess-f-2b"));
 			const rt2b = lastStarted(started);
-			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投甲" });
-			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投乙" });
-			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
+			rt2b.followUpBatcher.enqueue("boss", { text: "regular pending A" });
+			rt2b.followUpBatcher.enqueue("boss", { text: "regular pending B" });
+			rt2b.restoreBossBuffer([{ text: "replayed pending" }]);
 			// Simulate "the replay microtask has not run yet / delivery failed": entries are still sitting in the replay queue.
-			expect(rt2b.takeReplayedBoss().length, "前置：重放队列应有 1 条").toBe(1);
-			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
+			expect(rt2b.takeReplayedBoss().length, "setup: the replay queue should hold 1 item").toBe(1);
+			rt2b.restoreBossBuffer([{ text: "replayed pending" }]);
 			await H(h2b, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f-2b"));
 			const handoff2b = reloadSnapshot();
-			expect(handoff2b && Array.isArray(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer), `2b reload handoff 应带 bossBuffer：${JSON.stringify(handoff2b?.bossBuffer)}`).toBeTruthy();
+			expect(handoff2b && Array.isArray(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer), `2b reload handoff should carry bossBuffer: ${JSON.stringify(handoff2b?.bossBuffer)}`).toBeTruthy();
 			// Order: the replay queue is earlier in time, so `takeBossBuffer()` puts it ahead of the regular buffer.
-			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text).join("|"), `2b stopScheduling 不得清掉重放队列，实际 ${JSON.stringify(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text))}`).toBe("重放待投|常规待投甲|常规待投乙");
-			expect(sent2b.length, `2b 停机期间不得投递：${JSON.stringify(sent2b)}`).toBe(0);
+			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text).join("|"), `2b stopScheduling must not clear the replay queue, actual ${JSON.stringify(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text))}`).toBe("replayed pending|regular pending A|regular pending B");
+			expect(sent2b.length, `2b nothing may be delivered during shutdown: ${JSON.stringify(sent2b)}`).toBe(0);
 			delete reloadHandoff.__piStewardReload;
 
 			// ---- 4) Foreground unreachable: entries must go back to the buffer and wait, never be dropped silently ----
@@ -559,19 +559,19 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h5, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
 			await H(h5, "cmd:steward")("status", ctxFor("sess-f"));
 			const rt5 = lastStarted(started);
-			rt5.followUpBatcher.enqueue("boss", { text: "投不出去的回执" });
+			rt5.followUpBatcher.enqueue("boss", { text: "an undeliverable receipt" });
 			await H(h5, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
 			await wait();
-			expect(rt5.followUpBatcher.count("boss"), `投递失败时条目必须留在缓冲，实际 ${rt5.followUpBatcher.count("boss")}`).toBe(1);
+			expect(rt5.followUpBatcher.count("boss"), `on delivery failure the item must stay buffered, actual ${rt5.followUpBatcher.count("boss")}`).toBe(1);
 			dead.value = false;
 			await H(h5, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
 			await wait();
 			// Stage 3 already delivered one (merged); the extra delivery here is entry number two.
-			expect(rt5.followUpBatcher.count("boss") === 0 && sent3.length === 2, `恢复可达后应补投成功：缓冲 ${rt5.followUpBatcher.count("boss")} / 已收 ${sent3.length}`).toBeTruthy();
+			expect(rt5.followUpBatcher.count("boss") === 0 && sent3.length === 2, `once reachable again the redelivery should succeed: buffered ${rt5.followUpBatcher.count("boss")} / received ${sent3.length}`).toBeTruthy();
 
 			// ---- 5) A same-cwd reload of a different session must not consume someone else's buffer ----
 			// @segment-5
-			rt5.followUpBatcher.enqueue("boss", { text: "不该被别的会话吃掉" });
+			rt5.followUpBatcher.enqueue("boss", { text: "must not be consumed by another session" });
 			await H(h5, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
 			delete reloadHandoff.__piStewardReload;
 			const sent4: string[] = [];
@@ -582,8 +582,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			const rt6 = lastStarted(started);
 			await H(h6, "agent_settled")({ aborted: false }, ctxFor("sess-f-other"));
 			await wait();
-			expect(rt6.followUpBatcher.count("boss"), `异会话不得消费别人的缓冲，实际 ${rt6.followUpBatcher.count("boss")}`).toBe(0);
-			expect(sent4.length, `异会话不该收到任何回放，实际 ${JSON.stringify(sent4)}`).toBe(0);
+			expect(rt6.followUpBatcher.count("boss"), `another session must not consume someone else's buffer, actual ${rt6.followUpBatcher.count("boss")}`).toBe(0);
+			expect(sent4.length, `another session should receive no replay, actual ${JSON.stringify(sent4)}`).toBe(0);
 
 			// ---- 5b) Regression for the earlier delete-first bug: another session starting first must not eat the handoff, and the original session still gets it ----
 			// @segment-5b
@@ -593,10 +593,10 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(hA1, "session_start")({ reason: "startup" }, ctxFor("sess-owner"));
 			await H(hA1, "cmd:steward")("status", ctxFor("sess-owner"));
 			const rtOwner = lastStarted(started);
-			rtOwner.followUpBatcher.enqueue("boss", { text: "保序甲" });
-			rtOwner.followUpBatcher.enqueue("boss", { text: "保序乙" });
+			rtOwner.followUpBatcher.enqueue("boss", { text: "ordered A" });
+			rtOwner.followUpBatcher.enqueue("boss", { text: "ordered B" });
 			await H(hA1, "session_shutdown")({ reason: "reload" }, ctxFor("sess-owner"));
-			expect(reloadSnapshot()?.sessionId, `前置：reload 必须写出本会话的 handoff，实际 ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
+			expect(reloadSnapshot()?.sessionId, `setup: reload must write this session's handoff, actual ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
 
 			// A foreground with the same cwd but another sessionId starts first: it must not consume (before the fix this deleted the whole batch).
 			const sentIntruder: string[] = [];
@@ -605,8 +605,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(hB1, "session_start")({ reason: "reload" }, ctxFor("sess-intruder"));
 			await H(hB1, "cmd:steward")("status", ctxFor("sess-intruder"));
 			await microtaskBoundary();
-			expect(reloadSnapshot()?.sessionId, `异会话 start 不得吃掉别人的 handoff（错配必须原样保留），实际 ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
-			expect(sentIntruder.length, `异会话不得收到回放，实际 ${JSON.stringify(sentIntruder)}`).toBe(0);
+			expect(reloadSnapshot()?.sessionId, `another session's start must not consume the handoff of others (a mismatch must be preserved), actual ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
+			expect(sentIntruder.length, `another session must not receive a replay, actual ${JSON.stringify(sentIntruder)}`).toBe(0);
 
 			// The original session returns: delivered exactly once, per the merge contract and in order.
 			const sentOwner: string[] = [];
@@ -614,9 +614,9 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			install(dev<Parameters<typeof install>[0]>(piA2));
 			await H(hA2, "session_start")({ reason: "reload" }, ctxFor("sess-owner"));
 			await microtaskBoundary();
-			expect(sentOwner.length, `原会话回来必须恰好投一次，实际 ${sentOwner.length}：${JSON.stringify(sentOwner)}`).toBe(1);
-			expect(idx(sentOwner, 0), `回放必须按合并契约保序：${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "保序甲" }, { text: "保序乙" }]));
-			expect(reloadHandoff.__piStewardReload, "命中并投出后 handoff 必须被消费掉").toBe(undefined);
+			expect(sentOwner.length, `the original session returning must deliver exactly once, actual ${sentOwner.length} : ${JSON.stringify(sentOwner)}`).toBe(1);
+			expect(idx(sentOwner, 0), `the replay must stay ordered per the merge contract: ${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "ordered A" }, { text: "ordered B" }]));
+			expect(reloadHandoff.__piStewardReload, "once matched and delivered the handoff must be consumed").toBe(undefined);
 
 			// Start once more (same session): no double delivery.
 			const sentOwnerAgain: string[] = [];
@@ -624,7 +624,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			install(dev<Parameters<typeof install>[0]>(piA3));
 			await H(hA3, "session_start")({ reason: "reload" }, ctxFor("sess-owner"));
 			await microtaskBoundary();
-			expect(sentOwnerAgain.length, `handoff 已消费，重复 start 不得再投，实际 ${JSON.stringify(sentOwnerAgain)}`).toBe(0);
+			expect(sentOwnerAgain.length, `the handoff is consumed, a repeated start must not deliver again, actual ${JSON.stringify(sentOwnerAgain)}`).toBe(0);
 
 			// ---- 5c) Concurrent start: two instances receive the same session's reload => exactly one delivery in total ----
 			// @segment-5c
@@ -632,9 +632,9 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			install(dev<Parameters<typeof install>[0]>(piR0));
 			await H(hR0, "session_start")({ reason: "startup" }, ctxFor("sess-race"));
 			await H(hR0, "cmd:steward")("status", ctxFor("sess-race"));
-			lastStarted(started).followUpBatcher.enqueue("boss", { text: "并发只一次" });
+			lastStarted(started).followUpBatcher.enqueue("boss", { text: "concurrent once only" });
 			await H(hR0, "session_shutdown")({ reason: "reload" }, ctxFor("sess-race"));
-			expect(reloadSnapshot()?.sessionId, "前置：race 场景的 handoff 应已写出").toBe("sess-race");
+			expect(reloadSnapshot()?.sessionId, "setup: the race-scenario handoff should be written").toBe("sess-race");
 			const sentRaceX: string[] = [];
 			const sentRaceY: string[] = [];
 			const { handlers: hRX, pi: piRX } = makePi(sentRaceX, { value: false });
@@ -647,7 +647,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 				H(hRY, "session_start")({ reason: "reload" }, ctxFor("sess-race")),
 			]);
 			await microtaskBoundary();
-			expect(sentRaceX.length + sentRaceY.length, `并发 start 合计只许投一次，实际 ${sentRaceX.length + sentRaceY.length}：${JSON.stringify([...sentRaceX, ...sentRaceY])}`).toBe(1);
+			expect(sentRaceX.length + sentRaceY.length, `concurrent starts together may deliver once, actual ${sentRaceX.length + sentRaceY.length} : ${JSON.stringify([...sentRaceX, ...sentRaceY])}`).toBe(1);
 			delete reloadHandoff.__piStewardReload;
 			// ---- 6) Replayed entries must join the regular queue's **same** merged delivery, never be delivered one by one ----
 			// @segment-6
@@ -657,13 +657,13 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h7, "session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
 			await H(h7, "cmd:steward")("status", ctxFor("sess-f-merge"));
 			const rt7 = lastStarted(started);
-			rt7.restoreBossBuffer([{ text: "重放一" }, { text: "重放二" }]);
-			rt7.followUpBatcher.enqueue("boss", { text: "常规三" });
-			expect(rt7.flushFollowUps("boss"), "重放与常规都有条目时应投出并返回 true").toBe(true);
+			rt7.restoreBossBuffer([{ text: "replay one" }, { text: "replay two" }]);
+			rt7.followUpBatcher.enqueue("boss", { text: "regular three" });
+			expect(rt7.flushFollowUps("boss"), "with both replay and regular items it should deliver and return true").toBe(true);
 			await wait();
-			expect(sent6.length, `重放与常规必须合成一次交付，实际 ${sent6.length}：${JSON.stringify(sent6)}`).toBe(1);
-			expect(idx(sent6, 0), `必须按原序合并：${JSON.stringify(idx(sent6, 0))}`).toBe(mergeFollowUpTexts([{ text: "重放一" }, { text: "重放二" }, { text: "常规三" }]));
-			expect(rt7.followUpBatcher.count("boss") === 0 && rt7.takeReplayedBoss().length === 0, "投出后两支队列都要清空").toBeTruthy();
+			expect(sent6.length, `replay and regular must merge into one delivery, actual ${sent6.length} : ${JSON.stringify(sent6)}`).toBe(1);
+			expect(idx(sent6, 0), `must merge in original order: ${JSON.stringify(idx(sent6, 0))}`).toBe(mergeFollowUpTexts([{ text: "replay one" }, { text: "replay two" }, { text: "regular three" }]));
+			expect(rt7.followUpBatcher.count("boss") === 0 && rt7.takeReplayedBoss().length === 0, "both queues should be empty after delivery").toBeTruthy();
 
 			// 6b) When the foreground is unreachable both queues must be refilled in their original order, and recovery still yields one merged delivery.
 			const deadMerge = { value: true };
@@ -672,17 +672,17 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(h8, "session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
 			await H(h8, "cmd:steward")("status", ctxFor("sess-f-merge"));
 			const rt8 = lastStarted(started);
-			rt8.restoreBossBuffer([{ text: "重放甲" }, { text: "重放乙" }]);
-			rt8.followUpBatcher.enqueue("boss", { text: "常规丙" });
-			expect(rt8.flushFollowUps("boss"), "前台不可达时必须返回 false").toBe(false);
-			expect(rt8.takeReplayedBoss().length === 2 && rt8.followUpBatcher.count("boss") === 1, "失败后两支队列都要回填").toBeTruthy();
-			rt8.restoreBossBuffer([{ text: "重放甲" }, { text: "重放乙" }]);
+			rt8.restoreBossBuffer([{ text: "replay A" }, { text: "replay B" }]);
+			rt8.followUpBatcher.enqueue("boss", { text: "regular C" });
+			expect(rt8.flushFollowUps("boss"), "it must return false when the front-end is unreachable").toBe(false);
+			expect(rt8.takeReplayedBoss().length === 2 && rt8.followUpBatcher.count("boss") === 1, "both queues should be refilled after failure").toBeTruthy();
+			rt8.restoreBossBuffer([{ text: "replay A" }, { text: "replay B" }]);
 			deadMerge.value = false;
 			const sent6Before = sent6.length;
-			expect(rt8.flushFollowUps("boss"), "恢复可达后应投出").toBe(true);
+			expect(rt8.flushFollowUps("boss"), "once reachable again it should deliver").toBe(true);
 			await wait();
-			expect(sent6.length, `恢复可达后应只补投一次，实际 +${sent6.length - sent6Before}`).toBe(sent6Before + 1);
-			expect(last(sent6), `回填后必须保序合并：${JSON.stringify(last(sent6))}`).toBe(mergeFollowUpTexts([{ text: "重放甲" }, { text: "重放乙" }, { text: "常规丙" }]));
+			expect(sent6.length, `once reachable again it should redeliver once, actual +${sent6.length - sent6Before}`).toBe(sent6Before + 1);
+			expect(last(sent6), `after refilling it must merge in order: ${JSON.stringify(last(sent6))}`).toBe(mergeFollowUpTexts([{ text: "replay A" }, { text: "replay B" }, { text: "regular C" }]));
 			// ---- 7) Merged delivery: 3 regular + 2 replayed entries are delivered once; a failed refill does not cross-contaminate ----
 			// Count real calls with a `deliverToBoss` stub, asserting "called once" rather than only inspecting the body.
 			const delivered7: string[] = [];
@@ -704,26 +704,26 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 				return () => calls;
 			};
 			const readCalls = countDeliver();
-			const regular7 = [{ text: "常规一" }, { text: "常规二" }, { text: "常规三" }];
-			const replayed7 = [{ text: "重放一" }, { text: "重放二" }];
+			const regular7 = [{ text: "regular one" }, { text: "regular two" }, { text: "regular three" }];
+			const replayed7 = [{ text: "replay one" }, { text: "replay two" }];
 			rt9.restoreBossBuffer(replayed7);
 			for (const item of regular7) rt9.followUpBatcher.enqueue("boss", item);
 			const payload7 = mergeFollowUpTexts([...replayed7, ...regular7]);
-			expect(rt9.flushFollowUps("boss"), "前台不可达时必须返回 false").toBe(false);
-			expect(readCalls(), `两条来源必须只调一次 deliverToBoss，实际 ${readCalls()}`).toBe(1);
-			expect(idx(delivered7, 0), `payload 必须重放在前、常规在后并按 --- 连接：${JSON.stringify(idx(delivered7, 0))}`).toBe(payload7);
-			expect(idx(delivered7, 0).split("\n\n---\n\n").length, "payload 应是 5 条正文").toBe(5);
+			expect(rt9.flushFollowUps("boss"), "it must return false when the front-end is unreachable").toBe(false);
+			expect(readCalls(), `both sources must call deliverToBoss once, actual ${readCalls()}`).toBe(1);
+			expect(idx(delivered7, 0), `the payload must put replays first, regulars after, joined by ---: ${JSON.stringify(idx(delivered7, 0))}`).toBe(payload7);
+			expect(idx(delivered7, 0).split("\n\n---\n\n").length, "the payload should hold 5 bodies").toBe(5);
 			// Failed refill: replayed entries return to the replay queue and regular ones to the regular queue, each keeping its order.
 			// (`takeReplayedBoss` empties it, so store the value once and assert on that.)
 			const keptReplayed7 = rt9.takeReplayedBoss();
-			expect(keptReplayed7.length === 2 && rt9.followUpBatcher.count("boss") === 3, `失败后两支队列必须各自回填：重放 ${keptReplayed7.length} / 常规 ${rt9.followUpBatcher.count("boss")}`).toBeTruthy();
-			expect(keptReplayed7.map((item) => item.text).join("|"), `重放条必须原序回填：${JSON.stringify(keptReplayed7.map((item) => item.text))}`).toBe("重放一|重放二");
+			expect(keptReplayed7.length === 2 && rt9.followUpBatcher.count("boss") === 3, `after failure both queues must refill: replay ${keptReplayed7.length} / regular ${rt9.followUpBatcher.count("boss")}`).toBeTruthy();
+			expect(keptReplayed7.map((item) => item.text).join("|"), `replay items must refill in order: ${JSON.stringify(keptReplayed7.map((item) => item.text))}`).toBe("replay one|replay two");
 			rt9.restoreReplayedBoss(keptReplayed7);
 			dead7.value = false;
-			expect(rt9.flushFollowUps("boss"), "恢复可达后应投出").toBe(true);
-			expect(readCalls(), `恢复后应只再调一次，实际 ${readCalls()}`).toBe(2);
-			expect(idx(delivered7, 1), `重填后 payload 必须与失败那次逐字相同：${JSON.stringify(idx(delivered7, 1))}`).toBe(idx(delivered7, 0));
-			expect(rt9.followUpBatcher.count("boss") === 0 && rt9.takeReplayedBoss().length === 0, "投出后两支队列都要清空").toBeTruthy();
+			expect(rt9.flushFollowUps("boss"), "once reachable again it should deliver").toBe(true);
+			expect(readCalls(), `after recovery it should call once more, actual ${readCalls()}`).toBe(2);
+			expect(idx(delivered7, 1), `after refilling the payload must be identical to the failed one: ${JSON.stringify(idx(delivered7, 1))}`).toBe(idx(delivered7, 0));
+			expect(rt9.followUpBatcher.count("boss") === 0 && rt9.takeReplayedBoss().length === 0, "both queues should be empty after delivery").toBeTruthy();
 		} finally {
 			// Every constructed runtime carries timers (status heartbeat/poll), and one left running keeps the whole test process alive.
 			for (const rt of started) {
@@ -737,14 +737,14 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 });
 
 // ---------------------------------------------------------------- Corrupt ledger: reload recovery only degrades, it does not block buffered replay
-it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完成", async () => {
+it("reload: when the ledger is corrupt, interrupted-recovery only warns while the boss buffer replay still completes", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const registerSteward = (__load1).default;
 	const { mergeFollowUpTexts } = __load2;
 	const dir = mkdtempSync(join(tmpdir(), "steward-reload-corrupt-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	alignDepartments(team);
 	saveTeam(paths, team);
 	ensureDirs(paths);
@@ -798,11 +798,11 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 		await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-corrupt-reload"));
 		await H(h1, "cmd:steward")("status", ctxFor("sess-corrupt-reload"));
 		const rt1 = lastStarted(started);
-		expect(rt1, "应能拿到扩展内部的运行时实例").toBeTruthy();
-		rt1.followUpBatcher.enqueue("boss", { text: "待投回执：账本坏了也要到达" });
+		expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
+		rt1.followUpBatcher.enqueue("boss", { text: "pending receipt: must arrive even with a corrupt ledger" });
 		await H(h1, "session_shutdown")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
 		const handoff = reloadSnapshot();
-		expect(handoff && handoff.sessionId === "sess-corrupt-reload" && dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer?.length === 1, `reload handoff 应带本会话与 1 条 boss 缓冲：${JSON.stringify(handoff)}`).toBeTruthy();
+		expect(handoff && handoff.sessionId === "sess-corrupt-reload" && dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer?.length === 1, `the reload handoff should carry this session and 1 boss-buffer item: ${JSON.stringify(handoff)}`).toBeTruthy();
 		// Crash window: the ledger was truncated to 0 bytes and the old code threw inside resumeTasks, cutting the whole buffered replay.
 		writeFileSync(paths.tasks, "", "utf8");
 		notices.length = 0;
@@ -810,9 +810,9 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi2));
 		await H(h2, "session_start")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
 		await microtaskBoundary();
-		expect(sent.length, `坏账本不得阻断 boss 缓冲回放，实际收到 ${sent.length} 条：${JSON.stringify(sent)}`).toBe(1);
-		expect(idx(sent, 0), `回放正文必须原样：${JSON.stringify(idx(sent, 0))}`).toBe(mergeFollowUpTexts([{ text: "待投回执：账本坏了也要到达" }]));
-		expect(notices.some((notice) => notice.level === "warning" && notice.text.includes("ledger") && (notice.text.includes("unreadable") || notice.text.includes("corrupt"))), `坏账本必须向用户告警恢复已降级：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(sent.length, `a corrupt ledger must not block the boss buffer replay, actually received ${sent.length}: ${JSON.stringify(sent)}`).toBe(1);
+		expect(idx(sent, 0), `the replayed body must be unchanged: ${JSON.stringify(idx(sent, 0))}`).toBe(mergeFollowUpTexts([{ text: "pending receipt: must arrive even with a corrupt ledger" }]));
+		expect(notices.some((notice) => notice.level === "warning" && notice.text.includes("ledger") && (notice.text.includes("unreadable") || notice.text.includes("corrupt"))), `a corrupt ledger must warn the user that recovery is degraded: ${JSON.stringify(notices)}`).toBeTruthy();
 	} finally {
 		for (const rt of started) {
 			try {
@@ -828,7 +828,7 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 });
 
 // ---------------------------------------------------------------- headless: a corrupt-ledger warning does not depend on the UI
-it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示一次，缓冲仍回放一次", async () => {
+it("headless: a corrupt-ledger reload warning must be persisted, queryable and redacted, the UI prompts only once, and the buffer still replays once", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const extension = __load1;
 	const registerSteward = extension.default;
@@ -841,7 +841,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
 	process.env.PI_STEWARD_CRASH_LOG = crashFile;
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	alignDepartments(team);
 	saveTeam(paths, team);
 	ensureDirs(paths);
@@ -908,8 +908,8 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-headless-warn", true, uiNotices));
 		await H(h1, "cmd:steward")("status", ctxFor("sess-headless-warn", true, uiNotices));
 		const rt1 = lastStarted(started);
-		expect(rt1, "应能拿到扩展内部的运行时实例").toBeTruthy();
-		rt1.followUpBatcher.enqueue("boss", { text: "回放恰好一次" });
+		expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
+		rt1.followUpBatcher.enqueue("boss", { text: "replayed exactly once" });
 		await H(h1, "session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		writeFileSync(paths.tasks, "", "utf8");
 		uiNotices.length = 0;
@@ -917,17 +917,17 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi2));
 		await H(h2, "session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		await microtaskBoundary();
-		expect(sent.length, `坏账本不得阻断回放，实际投出 ${sent.length} 条`).toBe(1);
+		expect(sent.length, `a corrupt ledger must not block the replay, actually delivered ${sent.length}`).toBe(1);
 		const uiLedger = uiNotices.filter((notice) => notice.text.includes("Task ledger"));
 		const loggedLedger = warningBlocks().filter((block) => block.summary.includes("Task ledger"));
-		expect(uiLedger.length, `坏账本必须先向 UI 告警：${JSON.stringify(uiNotices)}`).toBeGreaterThan(0);
-		expect(loggedLedger.length, `每条 UI 告警恰好落盘一次、日志不得反过来增加 toast：ui=${uiLedger.length}, log=${loggedLedger.length}`).toBe(uiLedger.length);
-		expect(uiLedger.length, `UI 不得重复弹同一告警：${JSON.stringify(uiNotices)}`).toBe(new Set(uiLedger.map((notice) => notice.text)).size);
-		expect(loggedLedger.some((block) => block.summary.includes("skipping orphaned worktree claim cleanup") || block.summary.includes("skipping published-report reconciliation") || block.summary.includes("treating it as no tasks awaiting recovery")), `恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`).toBeTruthy();
-		expect(loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `告警必须带项目和团队上下文：${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(uiLedger.length, `a corrupt ledger must warn the UI first: ${JSON.stringify(uiNotices)}`).toBeGreaterThan(0);
+		expect(loggedLedger.length, `each UI warning must persist exactly once and logging must not add toasts back: ui=${uiLedger.length}, log=${loggedLedger.length}`).toBe(uiLedger.length);
+		expect(uiLedger.length, `the UI must not pop the same warning twice: ${JSON.stringify(uiNotices)}`).toBe(new Set(uiLedger.map((notice) => notice.text)).size);
+		expect(loggedLedger.some((block) => block.summary.includes("skipping orphaned worktree claim cleanup") || block.summary.includes("skipping published-report reconciliation") || block.summary.includes("treating it as no tasks awaiting recovery")), `the recovery entry's degradation must be locatable in logs: ${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `warnings must carry project and team context: ${JSON.stringify(warningBlocks())}`).toBeTruthy();
 
 		// ---- Phase 2: the same recovery entry with a headless foreground locates it purely from disk ----
-		lastStarted(started).followUpBatcher.enqueue("boss", { text: "headless 回放恰好一次" });
+		lastStarted(started).followUpBatcher.enqueue("boss", { text: "headless replay exactly once" });
 		await H(h2, "session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		sent.length = 0;
 		const headlessNotices: Array<{ text: string; level?: string }> = [];
@@ -936,11 +936,11 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi3));
 		await H(h3, "session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", false, headlessNotices));
 		await microtaskBoundary();
-		expect(sent.length, `headless 下缓冲仍必须恰好回放一次，实际 ${sent.length} 条`).toBe(1);
-		expect(headlessNotices.length, `headless 不得尝试 toast：${JSON.stringify(headlessNotices)}`).toBe(0);
+		expect(sent.length, `headless must still replay the buffer exactly once, actual ${sent.length}`).toBe(1);
+		expect(headlessNotices.length, `headless must not attempt a toast: ${JSON.stringify(headlessNotices)}`).toBe(0);
 		const headlessBlocks = warningBlocks().slice(beforeHeadless);
-		expect(headlessBlocks.some((block) => block.summary.includes("Task ledger")), `headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`).toBeTruthy();
-		expect(headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `headless 告警也必须可定位到项目与团队：${JSON.stringify(headlessBlocks)}`).toBeTruthy();
+		expect(headlessBlocks.some((block) => block.summary.includes("Task ledger")), `the headless recovery warning must be readable from logs: ${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `headless warnings must also locate the project and team: ${JSON.stringify(headlessBlocks)}`).toBeTruthy();
 
 		// ---- Phase 3: rotate/cleanup on the crash log, verifying redaction and failure isolation ----
 		// The token is concatenated at runtime: the source never stores the full form, so the test stub itself is not a leak point.
@@ -948,13 +948,13 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		const rotating = join(dir, "rotating", "crash.log");
 		const padding = "x".repeat(400);
 		// A small threshold synthesises the environment: the second entry must rotate the first to `.1` (appendCrashLog has the same 2 MiB rotation).
-		logRuntimeWarning(paths, `轮转甲 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
-		logRuntimeWarning(paths, `轮转乙 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
-		expect(existsSync(`${rotating}.1`), "超过 maxBytes 必须轮转出 .1，避免日志无界增长").toBeTruthy();
+		logRuntimeWarning(paths, `rotation A ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		logRuntimeWarning(paths, `rotation B ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
+		expect(existsSync(`${rotating}.1`), "exceeding maxBytes must rotate out .1 so logs never grow unbounded").toBeTruthy();
 		for (const file of [rotating, `${rotating}.1`]) {
 			const text = readFileSync(file, "utf8");
-			expect(!text.includes(secret), `${file} 不得落盘原始令牌`).toBeTruthy();
-			expect(text.includes("[REDACTED]"), `${file} 必须保留脱敏标记`).toBeTruthy();
+			expect(!text.includes(secret), `${file} must not persist the raw token`).toBeTruthy();
+			expect(text.includes("[REDACTED]"), `${file} must keep the redaction marker`).toBeTruthy();
 		}
 		// ---- Boundary regression: redaction must precede truncation, so a cut through the middle of a credential leaks no prefix ----
 		const boundary = join(dir, "boundary", "crash.log");
@@ -964,27 +964,27 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 			maxBytes: 64 * 1024 * 1024,
 		});
 		// detail 8000: place the cut inside a `token=` assignment (clip-first would leave a bare value fragment).
-		logRuntimeWarning(paths, "边界 detail 脱敏", {
+		logRuntimeWarning(paths, "boundary detail redaction", {
 			path: boundary,
 			maxBytes: 64 * 1024 * 1024,
 			detail: `${"B".repeat(7980)} token=s3cr3tvalue1234567890 and more padding here`,
 		});
 		const boundaryText = readFileSync(boundary, "utf8");
 		// Cut inside a credential: only "redact first" yields a prefix of [REDACTED] instead of the raw credential.
-		expect(boundaryText.includes("https://[REDACTED]@hos") && !boundaryText.includes("https://user:"), `URL 凭据截断处必须已替换成 [REDACTED]：${boundaryText.match(/https:\/\/[^…]*/) ?? "(无)"}`).toBeTruthy();
-		expect(boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"), `token= 赋值截断处必须已替换成 [REDACTED]：${boundaryText.match(/token=[^ ]*/) ?? "(无)"}`).toBeTruthy();
+		expect(boundaryText.includes("https://[REDACTED]@hos") && !boundaryText.includes("https://user:"), `the truncated URL credential must already be replaced with [REDACTED]: ${boundaryText.match(/https:\/\/[^…]*/) ?? "(none)"}`).toBeTruthy();
+		expect(boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"), `the truncated token= assignment must already be replaced with [REDACTED]: ${boundaryText.match(/token=[^ ]*/) ?? "(none)"}`).toBeTruthy();
 
 		// Failure isolation: disabled (none) and an unwritable path both return undefined and never throw.
 		process.env.PI_STEWARD_CRASH_LOG = "none";
-		expect(logRuntimeWarning(paths, `禁用配置 ${secret}`), "PI_STEWARD_CRASH_LOG=none 时必须静默跳过").toBe(undefined);
+		expect(logRuntimeWarning(paths, `disabled config ${secret}`), "it must silently skip when PI_STEWARD_CRASH_LOG=none").toBe(undefined);
 		process.env.PI_STEWARD_CRASH_LOG = crashFile;
 		const blocked = join(dir, "blocked");
 		mkdirSync(blocked, { recursive: true });
 		// Point path at a directory: appendFileSync must fail (EISDIR) and the existing exception isolation returns undefined.
-		expect(logRuntimeWarning(paths, "不可写路径", { path: blocked }), "日志落盘失败必须静默隔离").toBe(undefined);
+		expect(logRuntimeWarning(paths, "unwritable path", { path: blocked }), "a log persistence failure must be silently isolated").toBe(undefined);
 		// Existing cleanup: the same clearCrashLog used by /steward logs clear removes the main file and the rotated backup.
-		expect(clearCrashLog(crashFile), "既有清理入口应能清空崩溃日志").not.toBe(undefined);
-		expect(!existsSync(crashFile), "清理后主日志必须消失").toBeTruthy();
+		expect(clearCrashLog(crashFile), "the existing cleanup entry should clear the crash log").not.toBe(undefined);
+		expect(!existsSync(crashFile), "the main log must disappear after cleanup").toBeTruthy();
 	} finally {
 		for (const rt of started) {
 			try {
@@ -1002,7 +1002,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 });
 
 // ---------------------------------------------------------------- stopAndWait: the warning gap when shutdown fails
-it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告警并继续收尾，正常启停不刷日志", async () => {
+it("stopAndWait: a stop failure on session switch/team switch/close must leave a redacted warning and still wrap up, while normal start-stop logs nothing", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { createTeamDir, teamExists } = __load4;
 	const extension = __load1;
@@ -1025,7 +1025,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 	};
 	StewardRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
-		if (rejectStop) return Promise.reject(new Error(`rack 4s 未确认退出，残留 token=${leak}`));
+		if (rejectStop) return Promise.reject(new Error(`rack did not confirm exit within 4s, leftover token=${leak}`));
 		return dev<Promise<void>>((originalStopAndWait as (...a: unknown[]) => unknown).apply(this, args));
 	};
 	const makePi = (sent: string[]) => {
@@ -1075,35 +1075,35 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi));
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-a"));
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-a"));
-		expect(lastStarted(started), "前置：应先启动实例").toBeTruthy();
+		expect(lastStarted(started), "setup: the instance should be started first").toBeTruthy();
 
 		// ---- 1) session_start detaches the old instance (same cwd, new session) and its shutdown fails: the recovery chain continues ----
 		rejectStop = true;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-b"));
 		const afterDetach = warningBlocks();
-		expect(afterDetach.some((block) => block.includes("the old runtime on session/cwd switch")), `会话切换停机失败必须留告警：${JSON.stringify(afterDetach)}`).toBeTruthy();
+		expect(afterDetach.some((block) => block.includes("the old runtime on session/cwd switch")), `a session-switch stop failure must leave a warning: ${JSON.stringify(afterDetach)}`).toBeTruthy();
 		const detachBlock = afterDetach.find((block) => block.includes("the old runtime on session/cwd switch"));
-		expect(detachBlock?.includes("Old session: sess-stop-a") && detachBlock?.includes("new session: sess-stop-b"), `告警必须带会话上下文：${detachBlock}`).toBeTruthy();
-		expect(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak), `停机失败告警必须走 M13 脱敏：${detachBlock}`).toBeTruthy();
+		expect(detachBlock?.includes("Old session: sess-stop-a") && detachBlock?.includes("new session: sess-stop-b"), `the warning must carry session context: ${detachBlock}`).toBeTruthy();
+		expect(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak), `stop-failure warnings must go through M13 redaction: ${detachBlock}`).toBeTruthy();
 
 		// ---- 2) A team switch whose shutdown fails: the switch still completes ----
 		createTeamDir(dir, "beta");
-		expect(teamExists(dir, "beta"), "前置：命名团队必须已建好").toBeTruthy();
+		expect(teamExists(dir, "beta"), "setup: the named team should already exist").toBeTruthy();
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-b"));
 		notices.length = 0;
 		await H(h, "cmd:steward")("team use beta", ctxFor("sess-stop-b"));
-		expect(notices.some((notice) => notice.text.includes(`Switched to team "beta"`)), `停机失败不得阻断切团队：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((notice) => notice.text.includes(`Switched to team "beta"`)), `a stop failure must not block the team switch: ${JSON.stringify(notices)}`).toBeTruthy();
 		const switchBlock = warningBlocks().find((block) => block.includes(`switching to team "beta" continues`));
-		expect(switchBlock, `切团队停机失败必须留告警：${JSON.stringify(warningBlocks())}`).toBeTruthy();
-		expect(dev<string>(switchBlock).includes("Team before switch: default") && dev<string>(switchBlock).includes("target team: beta"), `切团队告警必须带前后团队：${switchBlock}`).toBeTruthy();
+		expect(switchBlock, `a team-switch stop failure must leave a warning: ${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(dev<string>(switchBlock).includes("Team before switch: default") && dev<string>(switchBlock).includes("target team: beta"), `the team-switch warning must carry both teams: ${switchBlock}`).toBeTruthy();
 
 		// ---- 3) A session close whose shutdown fails: closing and the reload snapshot still complete ----
 		rejectStop = true;
 		const beforeClose = warningBlocks().length;
 		await H(h, "session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-b"));
 		const closeBlock = warningBlocks().slice(beforeClose).find((block) => block.includes("session close and reload continue"));
-		expect(closeBlock, `关闭期停机失败必须留告警：${JSON.stringify(warningBlocks().slice(beforeClose))}`).toBeTruthy();
-		expect(dev<string>(closeBlock).includes("Close reason: shutdown") && dev<string>(closeBlock).includes("session: sess-stop-b"), `关闭告警必须带原因与会话：${closeBlock}`).toBeTruthy();
+		expect(closeBlock, `a shutdown stop failure must leave a warning: ${JSON.stringify(warningBlocks().slice(beforeClose))}`).toBeTruthy();
+		expect(dev<string>(closeBlock).includes("Close reason: shutdown") && dev<string>(closeBlock).includes("session: sess-stop-b"), `the close warning must carry the reason and session: ${closeBlock}`).toBeTruthy();
 
 		// ---- 3b) detach itself throws (a UI cleanup exception): it must stay inside the guard, the old instance must still stop, and the recovery must not be cut ----
 		// The test stub's ctx.ui has no setEditorComponent: after attach, detachRuntime's ui.exit always throws.
@@ -1113,20 +1113,20 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
 		const detachBlocks = warningBlocks().slice(beforeDetachThrow);
 		const detachThrowBlock = detachBlocks.find((block) => block.includes("the old runtime's UI"));
-		expect(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(detachBlocks)}`).toBeTruthy();
-		expect(dev<string>(detachThrowBlock).includes("setEditorComponent") || dev<string>(detachThrowBlock).includes("is not a function"), `detach 异常必须带真实错误：${detachThrowBlock}`).toBeTruthy();
-		expect(dev<string>(detachThrowBlock).includes("Old session: sess-stop-b") && dev<string>(detachThrowBlock).includes("old cwd:"), `界面清理告警必须带旧会话/旧目录：${detachThrowBlock}`).toBeTruthy();
-		expect(!detachBlocks.some((block) => block.includes("the old runtime on session/cwd switch")), `停机本身成功时不得误报停机失败：${JSON.stringify(detachBlocks)}`).toBeTruthy();
+		expect(detachThrowBlock, `a detach cleanup exception must leave a warning: ${JSON.stringify(detachBlocks)}`).toBeTruthy();
+		expect(dev<string>(detachThrowBlock).includes("setEditorComponent") || dev<string>(detachThrowBlock).includes("is not a function"), `the detach exception must carry the real error: ${detachThrowBlock}`).toBeTruthy();
+		expect(dev<string>(detachThrowBlock).includes("Old session: sess-stop-b") && dev<string>(detachThrowBlock).includes("old cwd:"), `the UI-cleanup warning must carry the old session/old cwd: ${detachThrowBlock}`).toBeTruthy();
+		expect(!detachBlocks.some((block) => block.includes("the old runtime on session/cwd switch")), `a successful stop must not be reported as a stop failure: ${JSON.stringify(detachBlocks)}`).toBeTruthy();
 		notices.length = 0;
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-e"));
-		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("steward")), `detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("steward")), `after a detach throw the recovery chain must still proceed: ${JSON.stringify(notices)}`).toBeTruthy();
 
 		// ---- 4) Normal repeated start/stop: no gratuitous warnings (only real failures are written to disk) ----
 		rejectStop = false;
 		const beforeNormal = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-c"));
 		await H(h, "session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-c"));
-		expect(warningBlocks().length, `正常启停不得新增停机告警：${JSON.stringify(warningBlocks().slice(beforeNormal))}`).toBe(beforeNormal);
+		expect(warningBlocks().length, `normal start-stop must add no stop warnings: ${JSON.stringify(warningBlocks().slice(beforeNormal))}`).toBe(beforeNormal);
 	} finally {
 		rejectStop = false;
 		for (const rt of started) {
@@ -1146,7 +1146,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 });
 
 // ---------------------------------------------------------------- detach exceptions: a UI cleanup throw must not leave the old instance behind
-it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，交接后绑定新会话身份", async () => {
+it("detach error: a throwing UI cleanup must still release the old instance and stop exactly once, and the handover binds the new session identity", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const extension = __load1;
 	const registerSteward = extension.default;
@@ -1169,7 +1169,7 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 	StewardRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		if (stopStub !== "off") {
 			stopped.push(dev<LooseRuntime>(this));
-			return stopStub === "reject" ? Promise.reject(new Error("rack 未确认退出")) : Promise.resolve();
+			return stopStub === "reject" ? Promise.reject(new Error("rack did not confirm exit")) : Promise.resolve();
 		}
 		return dev<Promise<void>>((originalStopAndWait as (...a: unknown[]) => unknown).apply(this, args));
 	};
@@ -1222,21 +1222,21 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-ui-old"));
 		await H(h, "cmd:steward")("attach", ctxFor("sess-ui-old"));
 		const old = lastStarted(started);
-		expect(old, "前置：attach 应先启动旧实例").toBeTruthy();
+		expect(old, "setup: attach should start the old instance first").toBeTruthy();
 		stopStub = "resolve";
 		const before = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-ui-new"));
 		const blocks = warningBlocks().slice(before);
-		expect(stopped.length === 1 && idx(stopped, 0) === old, `界面清理抛错后旧实例必须恰停一次：${stopped.length} 次`).toBeTruthy();
+		expect(stopped.length === 1 && idx(stopped, 0) === old, `after a UI-cleanup throw the old instance must stop exactly once: ${stopped.length}`).toBeTruthy();
 		const uiBlock = blocks.find((block) => block.includes("clean up the old runtime's UI"));
-		expect(uiBlock, `界面清理异常必须单独留诊断：${JSON.stringify(blocks)}`).toBeTruthy();
-		expect(dev<string>(uiBlock).includes("setEditorComponent") || dev<string>(uiBlock).includes("is not a function"), `界面诊断必须带真实错误：${uiBlock}`).toBeTruthy();
-		expect(!blocks.some((block) => block.includes("the old runtime on session/cwd switch")), `停机成功时不得报停机失败：${JSON.stringify(blocks)}`).toBeTruthy();
+		expect(uiBlock, `a UI-cleanup exception must leave its own diagnostic: ${JSON.stringify(blocks)}`).toBeTruthy();
+		expect(dev<string>(uiBlock).includes("setEditorComponent") || dev<string>(uiBlock).includes("is not a function"), `the UI diagnostic must carry the real error: ${uiBlock}`).toBeTruthy();
+		expect(!blocks.some((block) => block.includes("the old runtime on session/cwd switch")), `a successful stop must not be reported as a stop failure: ${JSON.stringify(blocks)}`).toBeTruthy();
 		// After the handover the new identity must be bound: ensureRuntime must not reuse the old instance.
 		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new"));
-		expect(lastStarted(started), "旧实例被复用：交接后仍命中旧 runtime").not.toBe(old);
-		expect(lastStarted(started).options.sessionId, `新实例必须绑新会话：${lastStarted(started).options.sessionId}`).toBe("sess-ui-new");
-		expect(stopped.length, `交接后不得再停旧实例：${stopped.length} 次`).toBe(1);
+		expect(lastStarted(started), "the old instance is reused: the handover still hits the old runtime").not.toBe(old);
+		expect(lastStarted(started).options.sessionId, `the new instance must bind the new session: ${lastStarted(started).options.sessionId}`).toBe("sess-ui-new");
+		expect(stopped.length, `after the handover the old instance must not be stopped again: ${stopped.length}`).toBe(1);
 
 		// Double failure: the UI cleanup throws and stopAndWait rejects. There must be one diagnosis each, and the UI log must not predict the shutdown outcome.
 		await H(h, "cmd:steward")("attach", ctxFor("sess-ui-new"));
@@ -1247,12 +1247,12 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		const doubleBlocks = warningBlocks().slice(beforeDouble);
 		const uiOnly = doubleBlocks.find((block) => block.includes("the old runtime's UI"));
 		const stopOnly = doubleBlocks.find((block) => block.includes("the old runtime on session/cwd switch"));
-		expect(uiOnly && stopOnly, `双失败必须两类诊断各一条：${JSON.stringify(doubleBlocks)}`).toBeTruthy();
-		expect(!dev<string>(uiOnly).includes("stop") && !dev<string>(uiOnly).includes("停机"), `界面日志不得预告停机结果：${uiOnly}`).toBeTruthy();
-		expect(dev<string>(stopOnly).includes("Old session: sess-ui-new") && dev<string>(stopOnly).includes("new session: sess-ui-new2"), `停机失败诊断必须带新旧会话：${stopOnly}`).toBeTruthy();
-		expect(stopped.length === 2 && last(stopped) === old2, `双失败下旧实例仍须恰停一次：${stopped.length} 次`).toBeTruthy();
+		expect(uiOnly && stopOnly, `a double failure must produce one diagnostic of each kind: ${JSON.stringify(doubleBlocks)}`).toBeTruthy();
+		expect(!dev<string>(uiOnly).includes("stop") && !dev<string>(uiOnly).includes("stop"), `the UI log must not pre-announce the stop outcome: ${uiOnly}`).toBeTruthy();
+		expect(dev<string>(stopOnly).includes("Old session: sess-ui-new") && dev<string>(stopOnly).includes("new session: sess-ui-new2"), `the stop-failure diagnostic must carry both sessions: ${stopOnly}`).toBeTruthy();
+		expect(stopped.length === 2 && last(stopped) === old2, `under a double failure the old instance must still stop exactly once: ${stopped.length}`).toBeTruthy();
 		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new2"));
-		expect(lastStarted(started).options.sessionId, `双失败后交接仍须绑新会话：${lastStarted(started)?.options.sessionId}`).toBe("sess-ui-new2");
+		expect(lastStarted(started).options.sessionId, `after a double failure the handover must still bind the new session: ${lastStarted(started)?.options.sessionId}`).toBe("sess-ui-new2");
 	} finally {
 		stopStub = "off";
 		for (const rt of started) {
@@ -1272,7 +1272,7 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 });
 
 // ---------------------------------------------------------------- Boss direct delivery fails: none of the three paths may swallow the receipt
-it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓冲里，恢复后按原序合成一次投出", async () => {
+it("deliverBossDirect: when front-end delivery fails, all three paths must keep the receipt buffered and deliver it merged in order once reachable", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { mergeFollowUpTexts } = __load2;
 	const dir = mkdtempSync(join(tmpdir(), "steward-boss-direct-"));
@@ -1294,52 +1294,52 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 
 		// A) Boss idle with 2 buffered entries and a failing delivery: the whole segment (this one included) stays buffered, order unchanged.
 		runtime.config.bossDelivery = "queue";
-		runtime.followUpBatcher.enqueue("boss", { text: "甲" });
-		runtime.followUpBatcher.enqueue("boss", { text: "乙" });
-		const mergedABC = mergeFollowUpTexts([{ text: "甲" }, { text: "乙" }, { text: "丙" }]);
+		runtime.followUpBatcher.enqueue("boss", { text: "A" });
+		runtime.followUpBatcher.enqueue("boss", { text: "B" });
+		const mergedABC = mergeFollowUpTexts([{ text: "A" }, { text: "B" }, { text: "C" }]);
 		dead.value = true;
-		runtime.delivery.deliverBossDirect("丙", false);
-		expect(sent.length === 1 && last(sent).text === mergedABC, `失败那次应按「已有 + 本次」合并投一次：${JSON.stringify(sent)}`).toBeTruthy();
-		expect(runtime.followUpBatcher.count("boss"), `失败后缓冲里应剩一条合成载荷，实际 ${runtime.followUpBatcher.count("boss")}`).toBe(1);
+		runtime.delivery.deliverBossDirect("C", false);
+		expect(sent.length === 1 && last(sent).text === mergedABC, `the failed attempt should merge "existing + this one" into one delivery: ${JSON.stringify(sent)}`).toBeTruthy();
+		expect(runtime.followUpBatcher.count("boss"), `after failure the buffer should hold one merged payload, actual ${runtime.followUpBatcher.count("boss")}`).toBe(1);
 
 		// B) Flush once the boss is reachable again: one synthesised payload goes out verbatim and never stacks a second `---`.
 		dead.value = false;
-		expect(runtime.flushFollowUps("boss"), "恢复可达后应投出并返回 true").toBe(true);
-		expect(sent.length, `恢复后应只补投一次，实际 ${sent.length}：${JSON.stringify(sent)}`).toBe(2);
-		expect(last(sent).text, `回填后正文必须与失败那次逐字相同：${JSON.stringify(last(sent).text)}`).toBe(mergedABC);
-		expect(segments(last(sent).text).length, `回填不得叠出多余分隔符：${JSON.stringify(last(sent).text)}`).toBe(3);
-		expect(runtime.followUpBatcher.count("boss"), "投出后缓冲应清空").toBe(0);
+		expect(runtime.flushFollowUps("boss"), "once reachable again it should deliver and return true").toBe(true);
+		expect(sent.length, `after recovery it should redeliver once, actual ${sent.length} : ${JSON.stringify(sent)}`).toBe(2);
+		expect(last(sent).text, `after refilling the body must match the failed one verbatim: ${JSON.stringify(last(sent).text)}`).toBe(mergedABC);
+		expect(segments(last(sent).text).length, `refilling must not stack extra separators: ${JSON.stringify(last(sent).text)}`).toBe(3);
+		expect(runtime.followUpBatcher.count("boss"), "the buffer should be empty after delivery").toBe(0);
 
 		// C-1) Configured as steer it cannot deliver: degrade by keeping it buffered rather than losing it (better to go through queue next round).
 		runtime.config.bossDelivery = "steer";
 		dead.value = true;
-		runtime.delivery.deliverBossDirect("急件一", false);
-		expect(last(sent).delivery, `应先按 steer 尝试：${JSON.stringify(last(sent))}`).toBe("steer");
-		expect(runtime.followUpBatcher.count("boss"), `steer 失败后必须降级留在缓冲，实际 ${runtime.followUpBatcher.count("boss")}`).toBe(1);
+		runtime.delivery.deliverBossDirect("urgent item one", false);
+		expect(last(sent).delivery, `it should first try steer: ${JSON.stringify(last(sent))}`).toBe("steer");
+		expect(runtime.followUpBatcher.count("boss"), `after a steer failure it must degrade and stay buffered, actual ${runtime.followUpBatcher.count("boss")}`).toBe(1);
 		dead.value = false;
-		expect(runtime.flushFollowUps("boss"), "降级条目恢复可达后应能投出").toBe(true);
-		expect(last(sent).text === "急件一" && last(sent).delivery === "queue", `降级条目应走 queue 投原文：${JSON.stringify(last(sent))}`).toBeTruthy();
-		expect(runtime.followUpBatcher.count("boss"), "降级条目投出后缓冲应清空").toBe(0);
+		expect(runtime.flushFollowUps("boss"), "a degraded item should deliver once reachable again").toBe(true);
+		expect(last(sent).text === "urgent item one" && last(sent).delivery === "queue", `a degraded item should go through queue with its original text: ${JSON.stringify(last(sent))}`).toBeTruthy();
+		expect(runtime.followUpBatcher.count("boss"), "the buffer should be empty after a degraded item delivers").toBe(0);
 
 		// C-2) Boss running plus sends up to the threshold: the segment `enqueue` hands over moves into steerBatcher, and a turn_end flush that cannot deliver must refill it whole.
 		runtime.config.bossDelivery = "auto";
 		runtime.setBossState("running");
 		dead.value = true;
-		const five = ["凑数一", "凑数二", "凑数三", "凑数四", "凑数五"];
+		const five = ["filler one", "filler two", "filler three", "filler four", "filler five"];
 		for (const text of five.slice(0, 4)) runtime.delivery.deliverBossDirect(text, false);
-		expect(runtime.followUpBatcher.count("boss"), `未到阈值应照常缓冲，实际 ${runtime.followUpBatcher.count("boss")}`).toBe(4);
+		expect(runtime.followUpBatcher.count("boss"), `below the threshold it should buffer as usual, actual ${runtime.followUpBatcher.count("boss")}`).toBe(4);
 		const mergedFive = mergeFollowUpTexts(five.map((text) => ({ text })));
 		runtime.delivery.deliverBossDirect(last(five), false);
-		expect(runtime.followUpBatcher.count("boss") === 0 && runtime.steerBatcher.count("boss") === 5, `第 5 条应整段转入 steerBatcher 待 turn_end 合并注入：fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`).toBeTruthy();
-		expect(runtime.flushSteers("boss"), "前台不可达时 flushSteers 应返回 false").toBe(false);
-		expect(last(sent).text === mergedFive && last(sent).delivery === "steer", `turn_end 应尝试一次 steer 投递：${JSON.stringify(last(sent))}`).toBeTruthy();
-		expect(runtime.followUpBatcher.count("boss") === 1 && runtime.steerBatcher.count("boss") === 0, `steer 失败后必须整段回填一条至 followUpBatcher：fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`).toBeTruthy();
+		expect(runtime.followUpBatcher.count("boss") === 0 && runtime.steerBatcher.count("boss") === 5, `the 5th should move the whole batch into steerBatcher for turn_end merge injection: fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`).toBeTruthy();
+		expect(runtime.flushSteers("boss"), "flushSteers should return false when the front-end is unreachable").toBe(false);
+		expect(last(sent).text === mergedFive && last(sent).delivery === "steer", `turn_end should attempt one steer delivery: ${JSON.stringify(last(sent))}`).toBeTruthy();
+		expect(runtime.followUpBatcher.count("boss") === 1 && runtime.steerBatcher.count("boss") === 0, `after a steer failure the whole batch must refill as one item into followUpBatcher: fu=${runtime.followUpBatcher.count("boss")}, steer=${runtime.steerBatcher.count("boss")}`).toBeTruthy();
 		dead.value = false;
 		runtime.setBossState("idle");
-		expect(runtime.flushFollowUps("boss"), "恢复可达后应投出").toBe(true);
-		expect(last(sent).text, `回填后 5 条必须原序保真：${JSON.stringify(last(sent).text)}`).toBe(mergedFive);
-		expect(segments(last(sent).text).length, "回填后仍是 5 条正文").toBe(5);
-		expect(runtime.followUpBatcher.count("boss"), "投出后缓冲应清空").toBe(0);
+		expect(runtime.flushFollowUps("boss"), "once reachable again it should deliver").toBe(true);
+		expect(last(sent).text, `after refilling the 5 items must stay in order, verbatim: ${JSON.stringify(last(sent).text)}`).toBe(mergedFive);
+		expect(segments(last(sent).text).length, "it should still be 5 bodies after refilling").toBe(5);
+		expect(runtime.followUpBatcher.count("boss"), "the buffer should be empty after delivery").toBe(0);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
