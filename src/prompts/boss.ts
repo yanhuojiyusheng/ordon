@@ -16,9 +16,9 @@ export const STAFFING_EXISTING_TEMPLATE = readPromptTemplate("./staffing-existin
 
 /** `/steward init` 写入 `.pi/steward/agents/boss.md` 的项目自定义补充模板。 */
 export const BOSS_CUSTOM_TEMPLATE = [
-	"# Boss 项目补充说明（可选）",
+	"# Boss Project Addendum (optional)",
 	"",
-	"这里的内容会追加在内置 boss 提示词之后，可补充本项目的沟通风格、技术偏好或额外约定。",
+	"Content here is appended after the built-in boss prompt; use it for this project's communication style, technical preferences, or extra conventions.",
 ].join("\n");
 
 function readCustomPromptFile(filePath: string): string | undefined {
@@ -47,15 +47,28 @@ function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
  */
 export function buildBossPrompt(paths?: StewardPaths): string {
 	const custom = readBossCustomPrompt(paths);
-	return custom ? `${BOSS_PROMPT}\n\n## 项目补充说明\n\n${custom}` : BOSS_PROMPT;
+	return custom ? `${BOSS_PROMPT}\n\n## Project Addendum\n\n${custom}` : BOSS_PROMPT;
 }
 
-function applyDirectSpanThreshold(text: string, threshold?: number): string {
+/**
+ * 直属规模提醒在模板里的**单一英文措辞**：模板（`staffing-*.md`）统一写成 `7+ direct reports`，
+ * 于是可配置阈值只需一处数值替换（`7+` → `N+`）与一处「≤ 0 关闭」剔除。
+ * 关闭时按模板里的两种句式整段剔除提醒，不留半句：
+ * - `(… / 7+ direct reports)` → 剔除 ` / 7+ direct reports`；
+ * - `7+ direct reports or …` → 剔除 `7+ direct reports or `，余下条件仍成句。
+ * Wave B 英译完成前模板仍是中文，故同一函数并用一组旧中文措辞的过渡兼容（Phase 8 统一清理）。
+ */
+const DIRECT_SPAN_VALUE_RE = /7\+ direct reports|达 7 人/g;
+const DIRECT_SPAN_ZERO_CUT_RE = / \/ 7\+ direct reports|7\+ direct reports or | \/ 规模或直属达 7 人|在岗直属达 7 人或/g;
+
+/** 按配置的直属规模阈值改写建制指引（默认阈值原样返回）。 */
+export function applyDirectSpanThreshold(text: string, threshold?: number): string {
 	if (threshold === undefined || threshold === DEFAULT_CONFIG.directSpanRemindThreshold) return text;
-	if (threshold <= 0) {
-		return text.replace(" / 规模或直属达 7 人", "").replace("在岗直属达 7 人或", "");
-	}
-	return text.replaceAll("达 7 人", `达 ${Math.floor(threshold)} 人`);
+	const span = Math.floor(threshold);
+	if (span <= 0) return text.replace(DIRECT_SPAN_ZERO_CUT_RE, "");
+	return text.replace(DIRECT_SPAN_VALUE_RE, (match) =>
+		match === "达 7 人" ? `达 ${span} 人` : `${span}+ direct reports`,
+	);
 }
 
 /**
@@ -77,19 +90,19 @@ export function buildTaskStaffingPrompt(
 	}
 	const roleBreakdown = [...roleCounts.entries()]
 		.map(([role, count]) => `${role} ${count}`)
-		.join("、");
+		.join(", ");
 
 	let summary: string;
 	if (team.departments.length === 0) {
-		summary = `当前团队已有 ${members.length} 名直属成员（${roleBreakdown}），尚未建立部门`;
+		summary = `The team currently has ${members.length} direct members (${roleBreakdown}); no departments yet`;
 	} else {
 		const deptBriefs = team.departments.map((d) => {
 			const count = membersOf(team, d.name).length;
 			const mgr = d.manager ? team.members[d.manager] : undefined;
-			const mgrLabel = mgr ? `部长 ${mgr.codename}` : "部长空缺";
-			return `${d.name} ${count}人/${mgrLabel}`;
+			const mgrLabel = mgr ? `manager ${mgr.codename}` : "manager vacant";
+			return `${d.name} ${count} members / ${mgrLabel}`;
 		});
-		summary = `当前团队已有 ${members.length} 名成员（${roleBreakdown}；直属 ${directMembers.length} 人，常驻部门 ${team.departments.length} 个：${deptBriefs.join("、")}）`;
+		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct, ${team.departments.length} standing departments: ${deptBriefs.join(", ")})`;
 	}
 
 	return applyDirectSpanThreshold(
