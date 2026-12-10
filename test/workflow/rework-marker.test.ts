@@ -12,12 +12,12 @@ function codeLines(source: string): string[] {
 	});
 }
 
-it("返工段标记只有英文一套：常量为 LATEST REWORK，两处消费点都用常量拼", () => {
-	expect(REWORK_SECTION_MARKER, `返工段标记必须仍是英文常量：${REWORK_SECTION_MARKER}`).toBe("LATEST REWORK");
+it("the rework section marker is English-only: the constant is LATEST REWORK and both consumers build it from the constant", () => {
+	expect(REWORK_SECTION_MARKER, `the rework section marker must stay the English constant: ${REWORK_SECTION_MARKER}`).toBe("LATEST REWORK");
 	for (const rel of ["../../src/workflow/runtime-tasks.ts", "../../src/workflow/inject.ts"]) {
 		const source = readFileSync(new URL(rel, import.meta.url), "utf8");
-		expect(source.includes("[${REWORK_SECTION_MARKER}]"), `${rel} 必须用常量拼标记，不得写死字面量`).toBe(true);
+		expect(source.includes("[${REWORK_SECTION_MARKER}]"), `${rel} must build the marker from the constant, not a hardcoded literal`).toBe(true);
 		const offenders = codeLines(source).filter((line) => line.includes("[最新返工要求]"));
-		expect(offenders.length, `${rel} 代码行不得再出现中文标记字面量：${offenders.join(" / ")}`).toBe(0);
+		expect(offenders.length, `${rel} must no longer contain a Chinese marker literal in code: ${offenders.join(" / ")}`).toBe(0);
 	}
 });

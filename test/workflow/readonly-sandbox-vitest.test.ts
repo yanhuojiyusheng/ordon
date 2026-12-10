@@ -12,7 +12,7 @@ import {
 	stewardTmpMount,
 } from "../../src/workflow/readonly.js";
 
-it("ephemeralNodeModulesMounts：overlay 覆盖 cwd 与命令引用的 worktree node_modules；无 overlay 时仅对已存在缓存子目录挂 tmpfs", () => {
+it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node_modules referenced by the command; without an overlay only existing cache subdirectories are tmpfs-mounted", () => {
 	const root = mkdtempSync(join(tmpdir(), "steward-ro-nm-"));
 	try {
 		const nm = join(root, "node_modules");
@@ -56,11 +56,11 @@ it("ephemeralNodeModulesMounts：overlay 覆盖 cwd 与命令引用的 worktree 
 	}
 });
 
-it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落盘），同时继续硬拦仓库源码写入", (ctx) => {
+it("inside the read-only bwrap sandbox: temporary writes to node_modules/.vite-temp are allowed (never persisted) while repo source writes stay hard-blocked", (ctx) => {
 	const root = mkdtempSync(join(tmpdir(), "steward-ro-bwrap-vite-"));
 	try {
 		if (!sandboxAvailable(root)) {
-			ctx.skip("当前环境不可用 Linux bwrap userns，跳过实机沙箱验证");
+			ctx.skip("Linux bwrap userns is unavailable in this environment, skipping the live sandbox check");
 		}
 		const nm = join(root, "node_modules");
 		mkdirSync(join(nm, ".vite-temp"), { recursive: true });
@@ -70,9 +70,9 @@ it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落�
 		const probeFile = join(nm, ".vite-temp", "vitest.config.ts.timestamp-test.mjs");
 		const writeTempCmd = "printf 'export default {}' > node_modules/.vite-temp/vitest.config.ts.timestamp-test.mjs && test -f node_modules/.vite-temp/vitest.config.ts.timestamp-test.mjs";
 		const argv1 = sandboxCommand(writeTempCmd, root);
-		expect(argv1, "应生成 bwrap 命令").toBeTruthy();
+		expect(argv1, "a bwrap command must be produced").toBeTruthy();
 		execFileSync(argv1![0]!, argv1!.slice(1), { cwd: root, stdio: "pipe" });
-		expect(existsSync(probeFile), "沙箱内写入 node_modules/.vite-temp 必须仅存在内存层、绝不落盘").toBe(false);
+		expect(existsSync(probeFile), "writes to node_modules/.vite-temp inside the sandbox must exist only in the memory layer and never touch disk").toBe(false);
 
 		// 2) The repository source tree stays read-only: any write must fail with EROFS / Read-only
 		const argv2 = sandboxCommand("echo bad > src.ts", root);
@@ -86,8 +86,8 @@ it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落�
 			const err = error as { stdout?: string; stderr?: string };
 			output = `${err.stdout ?? ""}${err.stderr ?? ""}`;
 		}
-		expect(failed, "沙箱内改写仓库源码仍必须失败").toBe(true);
-		expect(/read-only/i.test(output), `应报只读文件系统错误：${output}`).toBe(true);
+		expect(failed, "rewriting repo source inside the sandbox must still fail").toBe(true);
+		expect(/read-only/i.test(output), `a read-only filesystem error must be reported: ${output}`).toBe(true);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -29,11 +29,11 @@ const ctx = { cwd: "/tmp/message-zh-gate", hasUI: false, ui: { notify: () => {} 
 
 function assertNoLeak(label: string, result: unknown): void {
 	const json = JSON.stringify(result);
-	expect(json.includes("messageZh"), `${label} 的返回 JSON 不得出现 messageZh：${json}`).toBe(false);
-	expect(json.includes(ZH), `${label} 的返回 JSON 不得包含中文原文：${json}`).toBe(false);
+	expect(json.includes("messageZh"), `the JSON returned by ${label} must not contain messageZh: ${json}`).toBe(false);
+	expect(json.includes(ZH), `the JSON returned by ${label} must not contain the Chinese original: ${json}`).toBe(false);
 }
 
-it("dept 工具：create/move/lead/dissolve 的返回不含 messageZh", async () => {
+it("dept tool: create/move/lead/dissolve results carry no messageZh", async () => {
 	const tool = createDeptTool(() => stubRuntime());
 	// biome-ignore lint/suspicious/noExplicitAny: ToolDefinition's execute parameter types are inferred by typebox; the test feeds arbitrary parameters
 	const run = async (params: Record<string, unknown>) => (tool as any).execute("call-1", params, undefined, undefined, ctx);
@@ -43,7 +43,7 @@ it("dept 工具：create/move/lead/dissolve 的返回不含 messageZh", async ()
 	assertNoLeak("dept dissolve", await run({ action: "dissolve", department: "研发部" }));
 });
 
-it("worktree 工具：show/merge/drop/prune 的返回不含 messageZh", async () => {
+it("worktree tool: show/merge/drop/prune results carry no messageZh", async () => {
 	const tool = createWorktreeTool(() => stubRuntime());
 	// biome-ignore lint/suspicious/noExplicitAny: same as above
 	const run = async (params: Record<string, unknown>) => (tool as any).execute("call-2", params, undefined, undefined, ctx);

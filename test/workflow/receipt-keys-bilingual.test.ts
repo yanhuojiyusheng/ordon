@@ -4,7 +4,7 @@ import { summarizeReceipt } from "../../src/workflow/report.ts";
 /** One noisy line above the summary threshold: forces the "extract by requested keys" branch instead of returning it verbatim. */
 const NOISE = `背景噪声 ${"x".repeat(700)}`;
 
-it("回执摘要：无模板依据的英文键不再抢占摘要，模板键仍可抽取", () => {
+it("receipt summary: English keys without a template basis no longer take over the summary, while template keys are still extracted", () => {
 	const reply = [
 		NOISE,
 		"Verdict: 迁移方案验证通过",
@@ -20,15 +20,15 @@ it("回执摘要：无模板依据的英文键不再抢占摘要，模板键仍�
 	// The template basis (src/prompts/*.md) only has Verdict/Plan; findings/evidence/approach/open questions have no template key lines,
 	// so after narrowing the whitelist they must no longer count as points, or any noise line could forge `Evidence:` and eat the summary budget.
 	for (const marker of ["迁移方案验证通过", "下一步交给审查"]) {
-		expect(summary.includes(marker), `模板键要点「${marker}」应被抽取：${summary}`).toBeTruthy();
+		expect(summary.includes(marker), `the template-key bullet "${marker}" must be extracted: ${summary}`).toBeTruthy();
 	}
 	for (const marker of ["两处解析器分支已对齐", "全绿", "结构化字段替代字符串匹配", "是否需要保留旧键", "复数与多空格都要容错"]) {
-		expect(!summary.includes(marker), `无模板依据的键「${marker}」不应被抽取：${summary}`).toBeTruthy();
+		expect(!summary.includes(marker), `a key without a template basis ("${marker}") must not be extracted: ${summary}`).toBeTruthy();
 	}
-	expect(!summary.includes("背景噪声"), "非要点行不应挤占摘要").toBeTruthy();
+	expect(!summary.includes("背景噪声"), "non-bullet lines must not crowd the summary").toBeTruthy();
 });
 
-it("回执摘要：英文模板回执（`Summary:`/`Changes:`/`Verification:`/`Risks:`/`Assumptions:` 反引号包裹）可抽取", () => {
+it("receipt summary: an English template receipt (`Summary:`/`Changes:`/`Verification:`/`Risks:`/`Assumptions:` in backticks) is extracted", () => {
 	const reply = [
 		NOISE,
 		"- `Summary:` Phase 3 wave 3 receipt layer localized",
@@ -45,12 +45,12 @@ it("回执摘要：英文模板回执（`Summary:`/`Changes:`/`Verification:`/`R
 		"suffix text only",
 		"note markers left as-is",
 	]) {
-		expect(summary.includes(marker), `反引号英文要点「${marker}」应被抽取：${summary}`).toBeTruthy();
+		expect(summary.includes(marker), `the backticked English bullet "${marker}" must be extracted: ${summary}`).toBeTruthy();
 	}
-	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
+	expect(!summary.includes("背景噪声"), `non-bullet lines must not crowd the summary: ${summary}`).toBeTruthy();
 });
 
-it("回执摘要：历史中文回执（粗体/列表前缀/无装饰混写）仍能双兼容抽取", () => {
+it("receipt summary: legacy Chinese receipts (bold / list prefix / undecorated mixes) are still extracted for both cases", () => {
 	const reply = [
 		NOISE,
 		"- **结论**：历史回执双兼容",
@@ -61,12 +61,12 @@ it("回执摘要：历史中文回执（粗体/列表前缀/无装饰混写）�
 	].join("\n");
 	const summary = summarizeReceipt(reply, undefined, "t-zh-compat", "t-zh-compat.md", 600);
 	for (const marker of ["历史回执双兼容", "src/workflow/report.ts", "pnpm unit 全绿", "回执后缀已英译", "超时诊断保持原样"]) {
-		expect(summary.includes(marker), `历史中文要点「${marker}」应仍可抽取：${summary}`).toBeTruthy();
+		expect(summary.includes(marker), `the legacy Chinese bullet "${marker}" must still be extracted: ${summary}`).toBeTruthy();
 	}
-	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
+	expect(!summary.includes("背景噪声"), `non-bullet lines must not crowd the summary: ${summary}`).toBeTruthy();
 });
 
-it("回执摘要：旧中文要点抽取不回归", () => {
+it("receipt summary: stale Chinese bullet extraction does not regress", () => {
 	const reply = [
 		NOISE,
 		"结论：完成结构化字段改造",
@@ -76,7 +76,7 @@ it("回执摘要：旧中文要点抽取不回归", () => {
 
 	const summary = summarizeReceipt(reply, undefined, "t-zh-keys", "t-zh-keys.md", 600);
 	for (const marker of ["完成结构化字段改造", "pnpm check 全绿", "调用方暂不改动"]) {
-		expect(summary.includes(marker), `中文要点「${marker}」应被抽取：${summary}`).toBeTruthy();
+		expect(summary.includes(marker), `the Chinese bullet "${marker}" must be extracted: ${summary}`).toBeTruthy();
 	}
-	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
+	expect(!summary.includes("背景噪声"), `non-bullet lines must not crowd the summary: ${summary}`).toBeTruthy();
 });

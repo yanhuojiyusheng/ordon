@@ -36,7 +36,7 @@ function makeTurnTrace(input: {
 			name: input.member,
 			codename: input.member,
 			role: "worker",
-			department: "研发部",
+			department: "Research",
 			generation: input.generation ?? 1,
 		},
 		taskId: input.taskId,
@@ -59,7 +59,7 @@ function makeTurnTrace(input: {
 	};
 }
 
-it("aggregatePreCrashTraceUsage：按 sessionId / turnIndex 回绕分段累计活跃时长并严格过滤返工旧轮与旧代次", () => {
+it("aggregatePreCrashTraceUsage: accumulates active time per sessionId / turnIndex with wraparound segments and strictly filters stale rework turns and generations", () => {
 	const t0 = 1_796_720_000_000;
 	const traces: TokenTraceRecord[] = [
 		// Round 1 before the rework (ts <= afterTs, must be excluded)
@@ -93,11 +93,11 @@ it("aggregatePreCrashTraceUsage：按 sessionId / turnIndex 回绕分段累计�
 	expect(agg?.activeDurationMs).toBe(1_320_000);
 });
 
-it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续跑完成时累加增量、剔除停机空窗", async () => {
+it("after an ungraceful crash restart, unsettled usage is backfilled from token-trace, increments are added when the resumed task finishes, and downtime windows are excluded", async () => {
 	const { dir, paths } = freshProject("crash-usage-recovery-e2e");
 	try {
 		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		await hireApproved(rt1, [{ name: "yan", codename: "阿岩", role: "worker" }]);
+		await hireApproved(rt1, [{ name: "yan", codename: "Alex", role: "worker" }]);
 		rt1.stop();
 
 		const now = Date.now();
@@ -125,7 +125,7 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 						target: "yan",
 						assigner: "boss",
 						assignerLabel: "boss",
-						text: "Wave 2C 迁移",
+						text: "Wave 2C migration",
 						state: "active",
 						generation: 1,
 						createdAt: startTs,
@@ -195,7 +195,7 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 			);
 			tracker.observeUsage("yan", 1, afterUsage, resumedAt + 120_000);
 
-			const finished = await rt2.finishTask("boss", taskId, { summary: "Wave 2C 完成" });
+			const finished = await rt2.finishTask("boss", taskId, { summary: "Wave 2C complete" });
 			expect(finished.ok, finished.message).toBe(true);
 
 			const metrics = readTaskMetrics(paths).filter((m) => m.taskId === taskId);
@@ -216,13 +216,13 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 	}
 });
 
-it("suspended 回填桶不抢占其他新任务的用量，且不续跑直接结单也能完整结算崩溃前消耗", async () => {
+it("the suspended backfill bucket does not grab usage from other new tasks, and finishing directly without resuming still settles the pre-crash usage in full", async () => {
 	const tracker = new TaskUsageTracker();
 	const base = { usage: { input: 50_000, output: 10_000, cacheRead: 2_000_000, cacheWrite: 0, total: 2_060_000 }, cost: 0.04 };
 	const t0 = 1_796_720_000_000;
 	tracker.seedRehydratedTask(
 		"t-crashed",
-		{ member: "lu", generation: 1, role: "worker", department: "研发部", worktree: true, startedAt: t0 },
+		{ member: "lu", generation: 1, role: "worker", department: "Research", worktree: true, startedAt: t0 },
 		base,
 		base,
 		{ priorDurationMs: 600_000, reportedDone: false, now: t0 + 3_600_000 },
@@ -232,7 +232,7 @@ it("suspended 回填桶不抢占其他新任务的用量，且不续跑直接结
 	const tOtherStart = t0 + 3_610_000;
 	tracker.activatePrimary(
 		"t-other",
-		{ member: "lu", generation: 1, role: "worker", department: "研发部", worktree: false, startedAt: tOtherStart },
+		{ member: "lu", generation: 1, role: "worker", department: "Research", worktree: false, startedAt: tOtherStart },
 		base,
 		tOtherStart,
 	);
@@ -252,11 +252,11 @@ it("suspended 回填桶不抢占其他新任务的用量，且不续跑直接结
 	expect(settledCrashed?.durationMs).toBe(600_000);
 });
 
-it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新轮次，且已落盘 done 且无新 trace 时不重复记账", async () => {
+it("double-count prevention: a reworked task restart backfills only new rounds after the last metrics.jsonl write, and a done task already on disk with no new trace is not charged twice", async () => {
 	const { dir, paths } = freshProject("crash-usage-no-double-count");
 	try {
 		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		await hireApproved(rt1, [{ name: "lu", codename: "小陆", role: "worker" }]);
+		await hireApproved(rt1, [{ name: "lu", codename: "Lou", role: "worker" }]);
 		rt1.stop();
 
 		const t0 = Date.now() - 40 * 60_000;
@@ -270,7 +270,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 			version: 1,
 			taskId,
 			member: "lu",
-			codename: "小陆",
+			codename: "Lou",
 			role: "worker",
 			department: "",
 			status: "done",
@@ -286,7 +286,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 			version: 1,
 			taskId: doneTaskId,
 			member: "lu",
-			codename: "小陆",
+			codename: "Lou",
 			role: "worker",
 			department: "",
 			status: "done",
@@ -324,7 +324,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 						target: "lu",
 						assigner: "boss",
 						assignerLabel: "boss",
-						text: "返工中崩溃",
+						text: "crashed while reworking",
 						state: "active",
 						generation: 1,
 						createdAt: t0,
@@ -338,7 +338,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 						target: "lu",
 						assigner: "boss",
 						assignerLabel: "boss",
-						text: "已结算待结单",
+						text: "settled but not closed",
 						state: "pending_review",
 						reportedDone: true,
 						metricStatus: "done",
@@ -355,13 +355,13 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 			const tracker = (rt2 as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
 			// doneTaskId already has metrics.jsonl and no new trace => create no bucket, and finish_task writes no duplicate metrics
 			expect(tracker.hasUnsettledBucket("lu", 1, doneTaskId)).toBe(false);
-			const finDone = await rt2.finishTask("boss", doneTaskId, { summary: "验收" });
+			const finDone = await rt2.finishTask("boss", doneTaskId, { summary: "acceptance" });
 			expect(finDone.ok, finDone.message).toBe(true);
 			expect(readTaskMetrics(paths).filter((m) => m.taskId === doneTaskId).length).toBe(1);
 
 			// taskId backfills rework round 2 only (525_000 tok / $0.015), never counting round 1 (1_060_000 / $0.05) again
 			expect(tracker.hasUnsettledBucket("lu", 1, taskId)).toBe(true);
-			const finRework = await rt2.finishTask("boss", taskId, { summary: "返工验收" });
+			const finRework = await rt2.finishTask("boss", taskId, { summary: "rework acceptance" });
 			expect(finRework.ok, finRework.message).toBe(true);
 			const reworkRows = readTaskMetrics(paths).filter((m) => m.taskId === taskId);
 			expect(reworkRows.length).toBe(2);

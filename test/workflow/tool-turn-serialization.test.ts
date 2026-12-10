@@ -9,7 +9,7 @@ import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo, internals } from "./_worktree-fixture.js";
 
-it("工具执行模式契约：强状态/互斥控制工具声明 executionMode=sequential，纯派单 create_task 保持默认以保批量并行", () => {
+it("execution-mode contract: stateful/mutex tools declare executionMode=sequential, while the pure dispatcher create_task keeps the default so batches stay parallel", () => {
 	const bossTools = new Map<string, ToolDefinition>();
 	const fakePi = {
 		registerTool(tool: ToolDefinition) {
@@ -38,10 +38,10 @@ it("工具执行模式契约：强状态/互斥控制工具声明 executionMode=
 		"wait",
 	];
 	for (const name of bossSequential) {
-		expect(bossTools.get(name)?.executionMode, `Boss ${name} 必须声明 executionMode: "sequential"`).toBe("sequential");
+		expect(bossTools.get(name)?.executionMode, `Boss ${name} must declare executionMode: "sequential"`).toBe("sequential");
 	}
 	for (const name of ["create_task", "get_task", "board", "note", "plan", "talk"]) {
-		expect(bossTools.get(name)?.executionMode, `Boss ${name} 保持默认并发模式`).toBeUndefined();
+		expect(bossTools.get(name)?.executionMode, `Boss ${name} keeps the default concurrent mode`).toBeUndefined();
 	}
 
 	const memberTools = createMemberTools(
@@ -64,26 +64,26 @@ it("工具执行模式契约：强状态/互斥控制工具声明 executionMode=
 		],
 		1,
 		"manager",
-		"平台组",
+		"Platform",
 		() => true,
 		() => {},
 	);
 	const memberByName = new Map(memberTools.map((tool) => [tool.name, tool] as const));
 	for (const name of ["worktree", "finish_task", "dept", "hire", "fire", "rework_task", "update_task", "report", "wait"]) {
-		expect(memberByName.get(name)?.executionMode, `Member ${name} 必须声明 executionMode: "sequential"`).toBe("sequential");
+		expect(memberByName.get(name)?.executionMode, `Member ${name} must declare executionMode: "sequential"`).toBe("sequential");
 	}
 	for (const name of ["create_task", "get_task", "board", "note", "plan", "talk"]) {
-		expect(memberByName.get(name)?.executionMode, `Member ${name} 保持默认并发模式`).toBeUndefined();
+		expect(memberByName.get(name)?.executionMode, `Member ${name} keeps the default concurrent mode`).toBeUndefined();
 	}
 });
 
-it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前新单不抢跑、合并后基于最新 HEAD 起跑且双 settle 不互踩", async () => {
+it("in-flight settleWorktree serialization and new-task start waiting: a new task does not jump the queue before the merge finishes, starts from the latest HEAD after it, and two settles do not step on each other", async () => {
 	const dir = freshRepo("settle-barrier");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
-			{ name: "m1", codename: "阿满", role: "manager", department: "平台组" },
-			{ name: "w1", codename: "小一", role: "worker", department: "" },
+			{ name: "m1", codename: "Manny", role: "manager", department: "Platform" },
+			{ name: "w1", codename: "Ace", role: "worker", department: "" },
 		]);
 
 		const events: string[] = [];
@@ -118,7 +118,7 @@ it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前
 		};
 
 		// Prepare a department main-branch worktree with a resident manager, and commit one real change in it
-		const initRes = await runtime.ensureDepartmentWorktree("平台组", { owner: "m1", assigner: "boss" });
+		const initRes = await runtime.ensureDepartmentWorktree("Platform", { owner: "m1", assigner: "boss" });
 		if (!initRes.ok) throw new Error(initRes.message);
 		const deptWt = initRes.record;
 		const bindWarn = await runtime.bindMemberWorktree("m1", deptWt);
@@ -142,7 +142,7 @@ it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前
 			events.push("settle2:run");
 			return { ok: true, message: "noop" };
 		});
-		await runtime.createTask("w1", "合入后的新任务");
+		await runtime.createTask("w1", "new task after the merge");
 
 		// Yield to microtasks and the event loop briefly: settle2 and w1 must not start before settle1 is released
 		await new Promise((resolve) => setTimeout(resolve, 30));

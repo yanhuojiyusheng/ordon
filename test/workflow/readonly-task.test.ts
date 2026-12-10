@@ -17,7 +17,7 @@ import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo, TOOL_CTX } from "./_worktree-fixture.js";
 
-it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/团队账本/符号链接逃逸一律硬拦并明确提示", () => {
+it("read-only analysis task tool guard: only .pi/steward/tmp/** is allowed, while repo source, team ledgers and symlink escapes are hard-blocked with a clear message", () => {
 	const dir = freshRepo("readonly-task-guard");
 	try {
 		const tmpDir = join(dir, ".pi", "steward", "tmp");
@@ -90,14 +90,14 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 	}
 });
 
-it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 worktree、多 worker 真并行、动态开关只读守卫并拒绝与 isolate 共用", async () => {
+it("a sub-department manager dispatching a readOnly: true analysis task: no lazy department/task worktree, real parallelism across workers, the read-only guard toggles dynamically, and sharing with isolate is rejected", async () => {
 	const dir = freshRepo("dept-readonly-task");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
-			{ name: "ning", codename: "阿宁", role: "manager", department: "巨域攻坚组" },
-			{ name: "w1", codename: "小一", role: "worker", department: "巨域攻坚组" },
-			{ name: "w2", codename: "小二", role: "worker", department: "巨域攻坚组" },
+			{ name: "ning", codename: "Nina", role: "manager", department: "Big Domain Squad" },
+			{ name: "w1", codename: "Ace", role: "worker", department: "Big Domain Squad" },
+			{ name: "w2", codename: "Bea", role: "worker", department: "Big Domain Squad" },
 		]);
 
 		// Verify the member tool create_task passes the readOnly: true event payload through correctly
@@ -108,7 +108,7 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 		});
 		await memberCreateTask.execute(
 			"call-ro-1",
-			{ target: "w1", goal: "只读调研", readOnly: true },
+			{ target: "w1", goal: "read-only research", readOnly: true },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -117,7 +117,7 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 
 		// Mutual exclusion: passing readOnly: true together with isolate: true must be rejected
 		await expect(
-			runtime.createTask("w1", "冲突测试", "ning", undefined, { readOnly: true, isolate: true }),
+			runtime.createTask("w1", "conflict test", "ning", undefined, { readOnly: true, isolate: true }),
 		).rejects.toThrow("cannot set both readOnly: true and isolate: true");
 
 		// Intercept pool.runTask and setMemberTaskReadOnly to verify concurrent execution and the dynamic switch timing
@@ -146,11 +146,11 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 			await new Promise<void>((resolve) => {
 				gates.set(member, resolve);
 			});
-			return { status: "done", text: `${member} 分析完成` };
+			return { status: "done", text: `${member} analysis complete` };
 		};
 
-		const t1 = await runtime.createTask("w1", "调研 task-model 拆分", "ning", undefined, { readOnly: true });
-		const t2 = await runtime.createTask("w2", "调研 worktree 拆分", "ning", undefined, { readOnly: true });
+		const t1 = await runtime.createTask("w1", "research the task-model split", "ning", undefined, { readOnly: true });
+		const t2 = await runtime.createTask("w2", "research the worktree split", "ning", undefined, { readOnly: true });
 
 		// Two workers of the same department start concurrently (the main write lock is not held)
 		await bothStarted;
@@ -183,13 +183,13 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 	}
 });
 
-it("部门已有主分支工作树时，readOnly: true 复用部门目录只读且不建子 worktree，结束后自动释放共享绑定", async () => {
+it("when the department already has a main-branch worktree, readOnly: true reuses the department directory read-only without a child worktree and releases the shared binding afterwards", async () => {
 	const dir = freshRepo("dept-existing-wt-readonly");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
-			{ name: "ning", codename: "阿宁", role: "manager", department: "巨域攻坚组" },
-			{ name: "w1", codename: "小一", role: "worker", department: "巨域攻坚组" },
+			{ name: "ning", codename: "Nina", role: "manager", department: "Big Domain Squad" },
+			{ name: "w1", codename: "Ace", role: "worker", department: "Big Domain Squad" },
 		]);
 
 		const boundDirs: Array<{ member: string; dir: string | undefined }> = [];
@@ -215,16 +215,16 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 		};
 		pool.memberDir = () => curDir;
 		pool.setMemberTaskReadOnly = async () => {};
-		pool.runTask = async () => ({ status: "done", text: "只读核对完成" });
+		pool.runTask = async () => ({ status: "done", text: "read-only verification complete" });
 
 		// Create the department main-branch worktree explicitly first
-		const initRes = await runtime.ensureDepartmentWorktree("巨域攻坚组", { owner: "ning", assigner: "boss" });
+		const initRes = await runtime.ensureDepartmentWorktree("Big Domain Squad", { owner: "ning", assigner: "boss" });
 		expect(initRes.ok, initRes.message).toBe(true);
 		if (!initRes.ok) throw new Error(initRes.message);
 		const deptWt = initRes.record;
 		expect(runtime.worktreeList().length).toBe(1);
 
-		await runtime.createTask("w1", "只读检查部门分支代码", "ning", undefined, { readOnly: true });
+		await runtime.createTask("w1", "read-only review of the department branch code", "ning", undefined, { readOnly: true });
 		await runtime.settlePending();
 
 		// Still only the one department worktree — no extra task worktree was created
@@ -239,7 +239,7 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 	}
 });
 
-it("只读分析单的 shell 守卫：先判原始命令再注入 pnpm 环境前缀，隔离 worktree 内不再跳过改写", () => {
+it("shell guard for read-only analysis tasks: judge the raw command before injecting the pnpm env prefix, and no longer skip rewriting inside an isolated worktree", () => {
 	const prefix = "export pnpm_config_verify_deps_before_run=false\n";
 
 	// Degraded path (no bwrap): read-only commands pass and get the prefix — the old implementation returned early, so the prefix never appeared
@@ -270,7 +270,7 @@ it("只读分析单的 shell 守卫：先判原始命令再注入 pnpm 环境前
 	expect(guardReadOnlyTaskBashCall({ toolName: "bash", input: {} }, "/repo", { isolated: true })).toBeUndefined();
 });
 
-it("有 bwrap 时只读单命令走内核只读沙箱，且沙箱命令外层仍带 pnpm 环境前缀", () => {
+it("with bwrap the read-only task command runs in the kernel read-only sandbox and the sandbox command still carries the pnpm env prefix", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-sandbox-"));
 	try {
 		// When no usable bwrap exists on this machine (or the container forbids user namespaces), the degraded path is covered by the previous case

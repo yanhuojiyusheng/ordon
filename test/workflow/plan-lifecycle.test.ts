@@ -44,24 +44,24 @@ const deferred = <T>() => {
 };
 
 
-it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 plan 更新并随结单归档报告", async () => {
+it("M4: validate before writing — an invalid plan input never pollutes the ledger, while a valid plan updates and archives into the report on close", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-m4-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		// Calling plan before any root task exists errors out immediately and leaves no dirty record
 		const noRoot = runtime.updatePlan("boss", {
 			steps: [
-				{ title: "步骤一", status: "pending" },
-				{ title: "步骤二", status: "pending" },
+				{ title: "step one", status: "pending" },
+				{ title: "step two", status: "pending" },
 			],
 		});
-		expect(!noRoot.ok && /No active root task/.test(noRoot.message), `无根任务时应拒绝：${JSON.stringify(noRoot)}`).toBeTruthy();
+		expect(!noRoot.ok && /No active root task/.test(noRoot.message), `it must be rejected when there is no root task: ${JSON.stringify(noRoot)}`).toBeTruthy();
 
-		const rootTask = await runtime.createTask("boss", "重构计划系统", undefined, undefined, {
+		const rootTask = await runtime.createTask("boss", "rebuild the plan system", undefined, undefined, {
 			files: ["src/workflow/task-plan.ts"],
 			verify: "pnpm unit",
 		});
@@ -69,46 +69,46 @@ it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 pl
 		// An illegal plan (two in_progress) does not pollute the original snapshot
 		const bad = runtime.updatePlan("boss", {
 			steps: [
-				{ title: "步骤一", status: "in_progress" },
-				{ title: "步骤二", status: "in_progress" },
+				{ title: "step one", status: "in_progress" },
+				{ title: "step two", status: "in_progress" },
 			],
 		});
-		expect(!bad.ok && runtime.bossActivePlan() === undefined, "非法 plan 不得污染账本").toBeTruthy();
+		expect(!bad.ok && runtime.bossActivePlan() === undefined, "an invalid plan must not pollute the ledger").toBeTruthy();
 
 		// A valid plan is written to the ledger, does not block settling when checkmarks are missing, and block ## Plan is written into the report at settle time
 		const good = runtime.updatePlan("boss", {
-			note: "核心改造完成",
+			note: "core refactor complete",
 			steps: [
-				{ title: "梳理依赖", status: "done" },
-				{ title: "迁移单测", status: "in_progress" },
+				{ title: "map the dependencies", status: "done" },
+				{ title: "migrate the unit tests", status: "in_progress" },
 			],
 		});
-		expect(good.ok && runtime.bossActivePlan()?.plan.steps.length === 2, `合法 plan 应生效：${JSON.stringify(good)}`).toBeTruthy();
+		expect(good.ok && runtime.bossActivePlan()?.plan.steps.length === 2, `a valid plan must take effect: ${JSON.stringify(good)}`).toBeTruthy();
 
-		const closed = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done", summary: "全量完成" });
-		expect(closed.ok && runtime.bossActivePlan() === undefined, `根任务结单应清空活跃 Plan：${JSON.stringify(closed)}`).toBeTruthy();
-		if (!closed.ok) throw new Error(`根任务结单应成功：${closed.message}`);
+		const closed = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done", summary: "everything complete" });
+		expect(closed.ok && runtime.bossActivePlan() === undefined, `closing the root task must clear the active plan: ${JSON.stringify(closed)}`).toBeTruthy();
+		if (!closed.ok) throw new Error(`closing the root task must succeed: ${closed.message}`);
 		const reportPath = closed.reportPath;
-		if (reportPath === undefined) throw new Error("根任务结单应落盘报告");
-		expect(existsSync(reportPath), "根任务结单应落盘报告").toBeTruthy();
+		if (reportPath === undefined) throw new Error("closing the root task must write a report");
+		expect(existsSync(reportPath), "closing the root task must write a report").toBeTruthy();
 		const reportText = readFileSync(reportPath, "utf8");
 		expect(reportText.includes("## Plan") &&
-				reportText.includes("- [x] 梳理依赖") &&
-				reportText.includes("- [-] 迁移单测") &&
-				reportText.indexOf("## Plan") < reportText.indexOf("## Result"), `报告应在 ## Result 前归档最终 Plan 快照：\n${reportText}`).toBeTruthy();
+				reportText.includes("- [x] map the dependencies") &&
+				reportText.includes("- [-] migrate the unit tests") &&
+				reportText.indexOf("## Plan") < reportText.indexOf("## Result"), `the report must archive the final plan snapshot before ## Result: \n${reportText}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 会话记录）", async () => {
+it("M4: tree-switch rollback and reload restore the Boss PlanEntry (legacy version:1 session records stay compatible)", async () => {
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const { writePlanEntry, readPlanEntry } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-m4b-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
@@ -116,12 +116,12 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 		const fakePi = { appendEntry: (customType: string, data: unknown) => sm.appendCustomEntry(customType, data) };
 		const fakeCtx = { sessionManager: sm };
 
-		const rootTask = await runtime.createTask("boss", "分支回退测试");
+		const rootTask = await runtime.createTask("boss", "branch rollback test");
 		runtime.updatePlan("boss", {
-			note: "初版",
+			note: "first version",
 			steps: [
-				{ title: "第一步", status: "in_progress" },
-				{ title: "第二步", status: "pending" },
+				{ title: "first step", status: "in_progress" },
+				{ title: "second step", status: "pending" },
 			],
 		});
 		writePlanEntry(asApi(fakePi), {
@@ -133,10 +133,10 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 
 		// Advance to step two and record into a new branch node
 		runtime.updatePlan("boss", {
-			note: "二版",
+			note: "second version",
 			steps: [
-				{ title: "第一步", status: "done" },
-				{ title: "第二步", status: "in_progress" },
+				{ title: "first step", status: "done" },
+				{ title: "second step", status: "in_progress" },
 			],
 		});
 		writePlanEntry(asApi(fakePi), {
@@ -144,40 +144,40 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 			task: runtime.currentTask,
 			bossPlan: runtime.bossActivePlan()?.plan ?? null,
 		});
-		expect(runtime.bossActivePlan()?.plan.steps[0]?.status, "新分支首步已 done").toBe("done");
+		expect(runtime.bossActivePlan()?.plan.steps[0]?.status, "the first step of the new branch is done").toBe("done");
 
 		// /tree switches back to an old leaf: boss's Plan snapshot rolls back with it to the initial version
-		if (leafV1 === null) throw new Error("会话已有叶子节点");
+		if (leafV1 === null) throw new Error("the session already has a leaf node");
 		sm.branch(leafV1);
 		const restored = readPlanEntry(asCtx(fakeCtx));
 		runtime.restoreBossBranchPlan(restored);
 		const afterRollback = runtime.bossActivePlan()?.plan;
-		expect(afterRollback?.note === "初版" && afterRollback.steps[0]?.status === "in_progress", `切树回滚后应恢复旧分支的 Plan 快照：${JSON.stringify(afterRollback)}`).toBeTruthy();
+		expect(afterRollback?.note === "first version" && afterRollback.steps[0]?.status === "in_progress", `the tree-switch rollback must restore the old branch plan snapshot: ${JSON.stringify(afterRollback)}`).toBeTruthy();
 
 		// Compatible with a legacy version:1 entry: task is extracted read-only and nothing throws
 		const smLegacy = SessionManager.inMemory(dir);
-		smLegacy.appendCustomEntry("steward-plan", { version: 1, phase: "confirmed", draft: { task: "旧会话遗留任务" } });
+		smLegacy.appendCustomEntry("steward-plan", { version: 1, phase: "confirmed", draft: { task: "legacy task from an old session" } });
 		const legacyRestored = readPlanEntry(asCtx({ sessionManager: smLegacy }));
-		expect(legacyRestored?.task === "旧会话遗留任务" && legacyRestored.bossPlan === undefined, `旧 version:1 应平滑提取 task：${JSON.stringify(legacyRestored)}`).toBeTruthy();
+		expect(legacyRestored?.task === "legacy task from an old session" && legacyRestored.bossPlan === undefined, `version:1 records must extract the task smoothly: ${JSON.stringify(legacyRestored)}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("M10：/steward plan 优先打开视图「执行计划」页签，非交互或 --plain 回退完整纯文本步骤树", async () => {
+it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back to the full plain-text step tree when non-interactive or with --plain", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-m10-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		await runtime.createTask("boss", "多步架构升级");
+		await runtime.createTask("boss", "multi-step architecture upgrade");
 		runtime.updatePlan("boss", {
-			note: "推进中",
+			note: "in progress",
 			steps: Array.from({ length: 8 }, (_, i) => ({
-				title: `第 ${i + 1} 步关键动作`,
+				title: `key action for step ${i + 1}`,
 				status: i === 0 ? "done" : i === 1 ? "in_progress" : "pending",
 			})),
 		});
@@ -195,7 +195,7 @@ it("M10：/steward plan 优先打开视图「执行计划」页签，非交互�
 				return true;
 			},
 		});
-		expect(openedTabs.length === 1 && openedTabs[0] === "plans" && notes.length === 0, `/steward plan 交互环境应直达视图 plans 页签：${JSON.stringify({ openedTabs, notes })}`).toBeTruthy();
+		expect(openedTabs.length === 1 && openedTabs[0] === "plans" && notes.length === 0, `/steward plan in an interactive environment must go straight to the plans tab: ${JSON.stringify({ openedTabs, notes })}`).toBeTruthy();
 
 		// Explicit --plain or a non-interactive environment (openView returns false) prints the full step-tree text
 		await runStewardCommand("plan --plain", {
@@ -206,22 +206,22 @@ it("M10：/steward plan 优先打开视图「执行计划」页签，非交互�
 			reviewPendingHire: async () => {},
 			openView: () => true,
 		});
-		expect(notes.length === 1 && notes[0]?.includes("1/8 steps · 推进中") && notes[0]?.includes("第 8 步关键动作"), `--plain 应输出完整 8 步计划树：\n${notes[0]}`).toBeTruthy();
+		expect(notes.length === 1 && notes[0]?.includes("1/8 steps · in progress") && notes[0]?.includes("key action for step 8"), `--plain must print the full 8-step plan tree: \n${notes[0]}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("L2：旧配置里的 approvalTimeoutMs 仍能读，且不再出现在当前配置结构里", async () => {
+it("L2: approvalTimeoutMs in an old config is still readable and no longer part of the current config shape", async () => {
 	const { paths } = freshProject("config-legacy");
 	mkdirSync(paths.root, { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({ approvalTimeoutMs: 1000, rackSize: 2 }), "utf8");
-	expect(loadConfig(paths).rackSize, "旧配置里的有效字段仍要读出来").toBe(2);
-	expect(!("approvalTimeoutMs" in DEFAULT_CONFIG), "审批没有时限，配置结构里不该再留这个字段").toBeTruthy();
+	expect(loadConfig(paths).rackSize, "valid fields in an old config must still be read").toBe(2);
+	expect(!("approvalTimeoutMs" in DEFAULT_CONFIG), "approvals have no time limit, so this field must be gone from the config shape").toBeTruthy();
 });
 
-it("真实扩展钩子：Boss create_task + plan + update_task + reload 后完整保留根任务与步骤树", async () => {
+it("real extension hooks: after Boss create_task + plan + update_task + reload the root task and step tree survive intact", async () => {
 	const { default: install } = __load1;
 	const handlers = new Map<string, Handler>();
 	const branch: unknown[] = [];
@@ -235,13 +235,13 @@ it("真实扩展钩子：Boss create_task + plan + update_task + reload 后完�
 		sendUserMessage: () => {},
 	};
 	install(asApi(fakePi));
-	expect(!handlers.has("tool:propose_plan") && !handlers.has("tool:finish"), "已彻底移除 propose_plan 与 finish 工具").toBeTruthy();
-	expect(handlers.has("tool:plan") && handlers.has("tool:update_task"), "应注册 plan 与 update_task 工具").toBeTruthy();
+	expect(!handlers.has("tool:propose_plan") && !handlers.has("tool:finish"), "the propose_plan and finish tools are completely removed").toBeTruthy();
+	expect(handlers.has("tool:plan") && handlers.has("tool:update_task"), "the plan and update_task tools must be registered").toBeTruthy();
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-ext-plan-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const ctx = {
 		cwd: dir,
@@ -260,97 +260,97 @@ it("真实扩展钩子：Boss create_task + plan + update_task + reload 后完�
 	};
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start 登录改造", ctx);
+		await hook(handlers, "cmd:steward")("start login refactor", ctx);
 
 		const createTaskTool = asTool(hook(handlers, "tool:create_task"));
 		const planTool = asTool(hook(handlers, "tool:plan"));
 		const updateTaskTool = asTool(hook(handlers, "tool:update_task"));
 		const finishTaskTool = asTool(hook(handlers, "tool:finish_task"));
 
-		const created = await createTaskTool.execute("c1", { target: "boss", goal: "完成登录改造 v1", verify: "pnpm unit" }, undefined, undefined, ctx);
-		expect(!created.isError && created.details?.target === "boss", `Boss 自建根任务应成功：${JSON.stringify(created)}`).toBeTruthy();
+		const created = await createTaskTool.execute("c1", { target: "boss", goal: "complete login refactor v1", verify: "pnpm unit" }, undefined, undefined, ctx);
+		expect(!created.isError && created.details?.target === "boss", `the Boss-created root task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
 		const rootId = String(created.details?.taskId);
 
 		const planned = await planTool.execute("p1", {
-			note: "先改后端鉴权",
+			note: "fix backend auth first",
 			steps: [
-				{ title: "核查鉴权中间件", status: "done" },
-				{ title: "调整需求契约", status: "in_progress" },
-				{ title: "验收收尾", status: "pending" },
+				{ title: "audit the auth middleware", status: "done" },
+				{ title: "adjust the requirement contract", status: "in_progress" },
+				{ title: "acceptance wrap-up", status: "pending" },
 			],
 		}, undefined, undefined, ctx);
-		expect(!planned.isError && planned.content[0]?.text === "Plan updated", `plan 工具应返回零 Token 常量回执：${JSON.stringify(planned)}`).toBeTruthy();
+		expect(!planned.isError && planned.content[0]?.text === "Plan updated", `the plan tool must return the zero-token constant receipt: ${JSON.stringify(planned)}`).toBeTruthy();
 
-		const patched = await updateTaskTool.execute("u1", { taskId: rootId, goal: "完成登录改造 v2（支持 SSO）" }, undefined, undefined, ctx);
-		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_task 应成功修订根任务：${JSON.stringify(patched)}`).toBeTruthy();
+		const patched = await updateTaskTool.execute("u1", { taskId: rootId, goal: "complete login refactor v2 (with SSO)" }, undefined, undefined, ctx);
+		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_task must amend the root task: ${JSON.stringify(patched)}`).toBeTruthy();
 
 		// Trigger a session reload: neither the root task nor the step tree is lost
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		notes.length = 0;
 		await hook(handlers, "cmd:steward")("plan --plain", ctx);
-		expect(notes[0]?.includes("完成登录改造 v2（支持 SSO）") && notes[0]?.includes("1/3 steps · 先改后端鉴权"), `reload 后应保留更新后的根任务标题与 Plan 树：\n${notes[0]}`).toBeTruthy();
+		expect(notes[0]?.includes("complete login refactor v2 (with SSO)") && notes[0]?.includes("1/3 steps · fix backend auth first"), `after reload the updated root task title and plan tree must be kept: \n${notes[0]}`).toBeTruthy();
 
 		const finished = await finishTaskTool.execute("f1", { taskId: rootId, outcome: "done" }, undefined, undefined, ctx);
-		expect(!finished.isError, `finish_task 应能结掉自身根任务：${JSON.stringify(finished)}`).toBeTruthy();
+		expect(!finished.isError, `finish_task must be able to close its own root task: ${JSON.stringify(finished)}`).toBeTruthy();
 	} finally {
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("M6：多条根任务时主计划只读 Current 的步骤，省略 taskId 的 plan 写 Current，结掉 A 后切到 B", async () => {
+it("M6: with several root tasks the main plan reads only the Current steps, a plan without taskId writes Current, and closing A switches to B", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-m5-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		const a = await runtime.createTask("boss", "根任务 A：登录改造");
-		const b = await runtime.createTask("boss", "根任务 B：导出重构");
+		const a = await runtime.createTask("boss", "root task A: login refactor");
+		const b = await runtime.createTask("boss", "root task B: export refactor");
 
 		// Only B has a plan: Current is A, so the main plan must stay empty and B's step tree must not be paired with A's title.
 		const planB = runtime.updatePlan("boss", {
 			taskId: b.taskId,
 			steps: [
-				{ title: "B-盘点导出点", status: "in_progress" },
-				{ title: "B-补回归", status: "pending" },
+				{ title: "B-inventory export points", status: "in_progress" },
+				{ title: "B-add regression tests", status: "pending" },
 			],
 		});
-		expect(planB.ok && planB.taskId === b.taskId, `显式 taskId 仍须能写非 Current 的根单：${JSON.stringify(planB)}`).toBeTruthy();
-		expect(runtime.bossActivePlan(), `Current(A) 没有计划时不得借用 B 的步骤：${JSON.stringify(runtime.bossActivePlan())}`).toBe(undefined);
+		expect(planB.ok && planB.taskId === b.taskId, `an explicit taskId must still write a non-Current root task: ${JSON.stringify(planB)}`).toBeTruthy();
+		expect(runtime.bossActivePlan(), `when Current(A) has no plan the steps of B must not be borrowed: ${JSON.stringify(runtime.bossActivePlan())}`).toBe(undefined);
 
 		// taskId omitted: the target must follow the view's `[TASKS] Current` (A, created first), not the later B.
 		const planA = runtime.updatePlan("boss", {
 			steps: [
-				{ title: "A-定位旧回调", status: "in_progress" },
-				{ title: "A-补回归", status: "pending" },
+				{ title: "A-locate the legacy callback", status: "in_progress" },
+				{ title: "A-add regression tests", status: "pending" },
 			],
 		});
-		expect(planA.ok && planA.taskId === a.taskId, `省略 taskId 的 plan 必须落在 Current(A)：${JSON.stringify(planA)}`).toBeTruthy();
+		expect(planA.ok && planA.taskId === a.taskId, `a plan without taskId must land on Current(A): ${JSON.stringify(planA)}`).toBeTruthy();
 		const main = runtime.bossActivePlan();
-		expect(main?.taskId === a.taskId && main?.plan.steps[0]?.title === "A-定位旧回调", `主计划应与 Current 同一条根单：${JSON.stringify(main)}`).toBeTruthy();
+		expect(main?.taskId === a.taskId && main?.plan.steps[0]?.title === "A-locate the legacy callback", `the main plan must belong to the same root task as Current: ${JSON.stringify(main)}`).toBeTruthy();
 
 		// Settle A: Current and the main plan switch to B together, and a plan omitting taskId follows that switch too.
 		const closed = await runtime.finishTask("boss", a.taskId, { outcome: "done" });
-		expect(closed.ok, `结掉 A 应成功：${JSON.stringify(closed)}`).toBeTruthy();
+		expect(closed.ok, `closing A must succeed: ${JSON.stringify(closed)}`).toBeTruthy();
 		const switched = runtime.bossActivePlan();
-		expect(switched?.taskId === b.taskId && switched?.plan.steps[0]?.title === "B-盘点导出点", `结掉 A 后主计划必须切到 B 的步骤：${JSON.stringify(switched)}`).toBeTruthy();
+		expect(switched?.taskId === b.taskId && switched?.plan.steps[0]?.title === "B-inventory export points", `after closing A the main plan must switch to the steps of B: ${JSON.stringify(switched)}`).toBeTruthy();
 		const planB2 = runtime.updatePlan("boss", {
 			steps: [
-				{ title: "B-盘点导出点", status: "done" },
-				{ title: "B-补回归", status: "in_progress" },
+				{ title: "B-inventory export points", status: "done" },
+				{ title: "B-add regression tests", status: "in_progress" },
 			],
 		});
-		expect(planB2.ok && planB2.taskId === b.taskId, `结掉 A 后省略 taskId 的 plan 应落到 B：${JSON.stringify(planB2)}`).toBeTruthy();
+		expect(planB2.ok && planB2.taskId === b.taskId, `after closing A a plan without taskId must land on B: ${JSON.stringify(planB2)}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Current 走，结掉 A 后切到 B", async () => {
+it("real extension hooks: with two root tasks a plan without taskId follows [TASKS] Current, and closing A switches to B", async () => {
 	const { default: install } = __load1;
 	const handlers = new Map<string, Handler>();
 	const branch: unknown[] = [];
@@ -366,7 +366,7 @@ it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Cu
 	const dir = mkdtempSync(join(tmpdir(), "steward-ext-multiroot-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const ctx = {
 		cwd: dir,
@@ -386,7 +386,7 @@ it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Cu
 	};
 	// Real injection point: what `context_with_system` returns is exactly the dynamic state block boss sees next round.
 	const liveBlock = async (): Promise<string> => {
-		const applied = (await hook(handlers, "context_with_system")({ messages: [{ role: "user", content: "继续" }] }, ctx)) as
+		const applied = (await hook(handlers, "context_with_system")({ messages: [{ role: "user", content: "continue" }] }, ctx)) as
 			| { messages?: Array<{ content?: unknown }> }
 			| undefined;
 		const list = applied?.messages ?? [];
@@ -394,43 +394,43 @@ it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Cu
 		return typeof hit?.content === "string" ? hit.content : "";
 	};
 	const steps = (prefix: string) => [
-		{ title: `${prefix}-定位`, status: "in_progress" },
-		{ title: `${prefix}-收尾`, status: "pending" },
+		{ title: `${prefix}-locate`, status: "in_progress" },
+		{ title: `${prefix}-wrap up`, status: "pending" },
 	];
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start 多根任务顺序", ctx);
+		await hook(handlers, "cmd:steward")("start multi-root ordering", ctx);
 		const create = asTool(hook(handlers, "tool:create_task"));
 		const plan = asTool(hook(handlers, "tool:plan"));
 		const finish = asTool(hook(handlers, "tool:finish_task"));
-		const a = await create.execute("c1", { target: "boss", goal: "根任务 A：登录改造" }, undefined, undefined, ctx);
-		const b = await create.execute("c2", { target: "boss", goal: "根任务 B：导出重构" }, undefined, undefined, ctx);
+		const a = await create.execute("c1", { target: "boss", goal: "root task A: login refactor" }, undefined, undefined, ctx);
+		const b = await create.execute("c2", { target: "boss", goal: "root task B: export refactor" }, undefined, undefined, ctx);
 		const idA = a.details?.taskId ?? "";
 		const idB = b.details?.taskId ?? "";
-		expect(idA && idB && idA !== idB, `两条根任务都应建成：${JSON.stringify([a.details, b.details])}`).toBeTruthy();
+		expect(idA && idB && idA !== idB, `both root tasks must be created: ${JSON.stringify([a.details, b.details])}`).toBeTruthy();
 
 		const p1 = await plan.execute("p1", { steps: steps("A") }, undefined, undefined, ctx);
-		expect(!p1.isError && p1.details?.taskId === idA, `省略 taskId 的 plan 必须落到块里的 Current(A)：${JSON.stringify(p1.details)}`).toBeTruthy();
+		expect(!p1.isError && p1.details?.taskId === idA, `a plan without taskId must land on Current(A) inside the block: ${JSON.stringify(p1.details)}`).toBeTruthy();
 		const block1 = await liveBlock();
-		expect(block1.includes(`Current: ${idA}`) && block1.includes("A-定位") && !block1.includes("B-"), `状态块应把 A 显示为 Current 并只带 A 的步骤：\n${block1}`).toBeTruthy();
+		expect(block1.includes(`Current: ${idA}`) && block1.includes("A-locate") && !block1.includes("B-"), `the status block must show A as Current and carry only its steps: \n${block1}`).toBeTruthy();
 
 		const closed = await finish.execute("f1", { taskId: idA, outcome: "done" }, undefined, undefined, ctx);
-		expect(!closed.isError, `结掉 A 应成功：${JSON.stringify(closed)}`).toBeTruthy();
+		expect(!closed.isError, `closing A must succeed: ${JSON.stringify(closed)}`).toBeTruthy();
 		const p2 = await plan.execute("p2", { steps: steps("B") }, undefined, undefined, ctx);
-		expect(!p2.isError && p2.details?.taskId === idB, `结掉 A 后省略 taskId 的 plan 应切到 B：${JSON.stringify(p2.details)}`).toBeTruthy();
+		expect(!p2.isError && p2.details?.taskId === idB, `after closing A a plan without taskId must switch to B: ${JSON.stringify(p2.details)}`).toBeTruthy();
 		// Boss's own root-task changes land in lazyScope: while this round does not catch the compaction/TTL ride it stays frozen in place to preserve the cache; after triggering the compaction ride it re-anchors to the latest B.
 		const frozen = await liveBlock();
-		expect(frozen.includes(`Current: ${idA}`), `未到便车窗口时应继续原地冻结旧块保缓存：\n${frozen}`).toBeTruthy();
+		expect(frozen.includes(`Current: ${idA}`), `before the piggyback window the old block must stay frozen in place to preserve the cache: \n${frozen}`).toBeTruthy();
 		await hook(handlers, "session_compact")({}, ctx);
 		const block2 = await liveBlock();
-		expect(block2.includes(`Current: ${idB}`) && block2.includes("B-定位") && !block2.includes("A-"), `结掉 A 后重锚的状态块应把 B 显示为 Current 并只带 B 的步骤：\n${block2}`).toBeTruthy();
+		expect(block2.includes(`Current: ${idB}`) && block2.includes("B-locate") && !block2.includes("A-"), `after closing A the re-anchored status block must show B as Current and carry only its steps: \n${block2}`).toBeTruthy();
 	} finally {
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，结构化契约无损（逗号+空格文件名、context 含字段前缀行）", async () => {
+it("real extension hooks: create_task → reload → update_task changing only goal keeps the structured contract intact (comma+space file names, context with field-prefix lines)", async () => {
 	const { default: install } = __load1;
 	const handlers = new Map<string, Handler>();
 	const branch: unknown[] = [];
@@ -469,42 +469,42 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 	const files = ["src/part, draft.ts", "src/a.ts"];
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start 契约无损验证", ctx);
+		await hook(handlers, "cmd:steward")("start contract integrity check", ctx);
 		const created = await asTool(hook(handlers, "tool:create_task")).execute(
 			"c1",
-			{ target: "boss", goal: "迁移导出流水线", files, context, boundaries: ["不改 src/tui"], verify: "pnpm unit" },
+			{ target: "boss", goal: "migrate the export pipeline", files, context, boundaries: ["do not touch src/tui"], verify: "pnpm unit" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!created.isError, `create_task 应成功：${JSON.stringify(created)}`).toBeTruthy();
+		expect(!created.isError, `create_task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
 		const rootId = String(created.details?.taskId);
 		const createdRec = ledgerRecord(rootId);
-		expect(JSON.stringify(createdRec?.brief), `新工单必须落盘结构化契约（含 goal 原文）：${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "迁移导出流水线", files, context, boundaries: ["不改 src/tui"], verify: "pnpm unit" }));
+		expect(JSON.stringify(createdRec?.brief), `a new ticket must persist the structured contract (goal verbatim): ${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "migrate the export pipeline", files, context, boundaries: ["do not touch src/tui"], verify: "pnpm unit" }));
 
 		// A real reload: after restarting the session the ledger is read back from tasks.json.
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
-		expect(JSON.stringify(ledgerRecord(rootId)?.brief?.files), "重载不得丢掉结构化契约").toBe(JSON.stringify(files));
+		expect(JSON.stringify(ledgerRecord(rootId)?.brief?.files), "a reload must not lose the structured contract").toBe(JSON.stringify(files));
 
 		const updated = await asTool(hook(handlers, "tool:update_task")).execute(
 			"u1",
-			{ taskId: rootId, goal: "迁移导出流水线 v2" },
+			{ taskId: rootId, goal: "migrate the export pipeline v2" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!updated.isError && /updated/.test(updated.content[0]?.text ?? ""), `update_task 应成功：${JSON.stringify(updated)}`).toBeTruthy();
+		expect(!updated.isError && /updated/.test(updated.content[0]?.text ?? ""), `update_task must succeed: ${JSON.stringify(updated)}`).toBeTruthy();
 		const merged = ledgerRecord(rootId);
-		expect(merged.text.startsWith("迁移导出流水线 v2\n"), `只改 goal：\n${merged.text}`).toBeTruthy();
-		expect(JSON.stringify(merged.brief?.files), `文件名含「逗号+空格」不得被拆：${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));
-		expect(merged.brief?.context, `context 含字段前缀行必须原样保留：${JSON.stringify(merged.brief?.context)}`).toBe(context);
-		expect(merged.text.includes(`- context: ${context}`), `展示正文必须紧凑原样带着完整 context（含字段前缀行）：\n${merged.text}`).toBeTruthy();
-		expect(JSON.stringify(merged.brief?.boundaries), "未改字段不得丢失").toBe(JSON.stringify(["不改 src/tui"]));
+		expect(merged.text.startsWith("migrate the export pipeline v2\n"), `changing only goal: \n${merged.text}`).toBeTruthy();
+		expect(JSON.stringify(merged.brief?.files), `file names containing \"comma+space\" must not be split: ${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));
+		expect(merged.brief?.context, `a context with field-prefix lines must be kept verbatim: ${JSON.stringify(merged.brief?.context)}`).toBe(context);
+		expect(merged.text.includes(`- context: ${context}`), `the rendered body must carry the full context compactly and verbatim (field-prefix lines included): \n${merged.text}`).toBeTruthy();
+		expect(JSON.stringify(merged.brief?.boundaries), "untouched fields must not be lost").toBe(JSON.stringify(["do not touch src/tui"]));
 
 		// goal carries its own newlines + a `- verify:`-style line and no optional entry at all: body parsing stops at the first line,
 		// so when context is changed locally the goal must be preserved wholesale (which is why goal is part of the structured contract).
-		const trickyGoal = "迁移导出流水线（分两步）\n- verify: 手工核对导出样例";
+		const trickyGoal = "migrate the export pipeline (in two steps)\n- verify: check the export samples by hand";
 		const tricky = await asTool(hook(handlers, "tool:create_task")).execute(
 			"c2",
 			{ target: "boss", goal: trickyGoal },
@@ -512,34 +512,34 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 			undefined,
 			ctx,
 		);
-		expect(!tricky.isError, `无选填项的 create_task 也应成功：${JSON.stringify(tricky)}`).toBeTruthy();
+		expect(!tricky.isError, `a create_task without optional fields must also succeed: ${JSON.stringify(tricky)}`).toBeTruthy();
 		const trickyId = String(tricky.details?.taskId);
 		const trickyCreated = ledgerRecord(trickyId);
-		expect(trickyCreated?.brief?.goal, `无选填项工单也要存 goal 原文：${JSON.stringify(trickyCreated?.brief)}`).toBe(trickyGoal);
+		expect(trickyCreated?.brief?.goal, `a ticket without optional fields must still persist the goal verbatim: ${JSON.stringify(trickyCreated?.brief)}`).toBe(trickyGoal);
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		const trickyUpdated = await asTool(hook(handlers, "tool:update_task")).execute(
 			"u2",
-			{ taskId: trickyId, context: "补一条背景" },
+			{ taskId: trickyId, context: "add one background note" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!trickyUpdated.isError, `update_task 应成功：${JSON.stringify(trickyUpdated)}`).toBeTruthy();
+		expect(!trickyUpdated.isError, `update_task must succeed: ${JSON.stringify(trickyUpdated)}`).toBeTruthy();
 		const trickyRec = ledgerRecord(trickyId);
-		expect(trickyRec.text.startsWith(`${trickyGoal}\n`), `只改 context 时 goal 的换行与字段样式行不得被截断：\n${trickyRec.text}`).toBeTruthy();
-		expect(trickyRec.brief?.goal === trickyGoal && trickyRec.brief?.context === "补一条背景", "契约里 goal 与新字段都要在").toBeTruthy();
+		expect(trickyRec.text.startsWith(`${trickyGoal}\n`), `changing only context must not truncate the goal newline or field-style lines: \n${trickyRec.text}`).toBeTruthy();
+		expect(trickyRec.brief?.goal === trickyGoal && trickyRec.brief?.context === "add one background note", "the contract must keep both the goal and the new field").toBeTruthy();
 	} finally {
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执行且归属校验生效", async () => {
+it("worker with several active plans: reactivation outside git is reachable, an explicit taskId hint is actionable and ownership validation holds", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-worker-plan-probe-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.pool.insert = async () => "";
@@ -555,15 +555,15 @@ it("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执
 		return { status: "failed", text: "" };
 	};
 	try {
-		const b = await rt.createTask("w1", "任务 B");
+		const b = await rt.createTask("w1", "task B");
 		await rt.settlePending(3000);
-		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === b.taskId)?.state, "B 应待验收").toBe("pending_review");
-		const a = await rt.createTask("w1", "任务 A");
+		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === b.taskId)?.state, "B must await acceptance").toBe("pending_review");
+		const a = await rt.createTask("w1", "task A");
 		await entered.promise;
-		const upd = await rt.updateTask("boss", b.taskId, { goal: "改 B" });
-		expect(upd.ok, `update 应成功：${JSON.stringify(upd)}`).toBeTruthy();
+		const upd = await rt.updateTask("boss", b.taskId, { goal: "amend B" });
+		expect(upd.ok, `the update must succeed: ${JSON.stringify(upd)}`).toBeTruthy();
 		const states = rt.assignedTasksOf("w1").filter((r) => r.taskId === a.taskId || r.taskId === b.taskId).map((r) => r.state);
-		expect(states.filter((state) => state === "active").length, `非 git 重激活应形成两条 active：${states.join(",")}`).toBe(2);
+		expect(states.filter((state) => state === "active").length, `reactivation outside git must yield two active tasks: ${states.join(",")}`).toBe(2);
 
 		const { createMemberPlanTool } = __load2;
 		const emitted: Array<{ taskId?: string }> = [];
@@ -576,23 +576,23 @@ it("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执
 			},
 			"worker",
 		));
-		expect("taskId" in tool.parameters.properties, "worker 多活跃时 plan 必须暴露可选 taskId").toBeTruthy();
+		expect("taskId" in tool.parameters.properties, "with several active tasks the plan tool must expose an optional taskId").toBeTruthy();
 
 		const steps = [
-			{ title: "拆解", status: "in_progress" },
-			{ title: "汇总", status: "pending" },
+			{ title: "decompose", status: "in_progress" },
+			{ title: "aggregate", status: "pending" },
 		];
 		const ambiguous = await tool.execute("p0", { steps });
 		expect(ambiguous.isError && ambiguous.content[0]?.text?.includes(a.taskId) && ambiguous.content[0]?.text?.includes(b.taskId)
-				&& ambiguous.content[0]?.text?.includes("taskId"), `省略 taskId 应拒绝并给出可执行的 taskId 提示：${JSON.stringify(ambiguous)}`).toBeTruthy();
+				&& ambiguous.content[0]?.text?.includes("taskId"), `omitting taskId must be rejected with an actionable taskId hint: ${JSON.stringify(ambiguous)}`).toBeTruthy();
 		const chosen = await tool.execute("p1", { taskId: b.taskId, steps });
-		expect(!chosen.isError && emitted.at(-1)?.taskId === b.taskId, `显式 taskId 应写到指定工单：${JSON.stringify(chosen)}`).toBeTruthy();
+		expect(!chosen.isError && emitted.at(-1)?.taskId === b.taskId, `an explicit taskId must write to the named ticket: ${JSON.stringify(chosen)}`).toBeTruthy();
 		const foreign = await tool.execute("p2", { taskId: "t-foreign", steps });
-		expect(foreign.isError && foreign.content[0]?.text?.includes("No unfinished task of yours matches"), `跨归属 taskId 应拒绝：${JSON.stringify(foreign)}`).toBeTruthy();
+		expect(foreign.isError && foreign.content[0]?.text?.includes("No unfinished task of yours matches"), `a taskId owned by someone else must be rejected: ${JSON.stringify(foreign)}`).toBeTruthy();
 		const foreignRuntime = rt.updatePlan("w1", { taskId: "t-foreign", steps });
-		expect(!foreignRuntime.ok, "运行时入口同样不得为他人任务写 plan").toBeTruthy();
+		expect(!foreignRuntime.ok, "the runtime entry point must not write a plan for another owner either").toBeTruthy();
 		const planB = rt.updatePlan("w1", { taskId: b.taskId, steps });
-		expect(planB.ok && rt.getTaskText({ taskId: b.taskId }).includes("拆解"), "合法 taskId 应写入对应工单").toBeTruthy();
+		expect(planB.ok && rt.getTaskText({ taskId: b.taskId }).includes("decompose"), "a valid taskId must write to the matching ticket").toBeTruthy();
 		hold.resolve();
 		await rt.stopAndWait();
 	} finally {
@@ -601,11 +601,11 @@ it("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执
 	}
 });
 
-it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错回执，且 finish_task(done) 不强制重锚、不 pool.insert 额外唤醒", async () => {
+it("wrap-up cache safety: after report(done) a late all-done plan returns a gentle error-free receipt, and finish_task(done) neither forces a re-anchor nor wakes an extra round through pool.insert", async () => {
 	const { createMemberTools } = __load3;
 	const { dir, paths } = freshProject("post-report-plan-and-finish-done");
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "r1", codename: "小满", role: "reviewer", department: "" }]);
+	hireMembers(team, paths, [{ name: "r1", codename: "Mia", role: "reviewer", department: "" }]);
 	saveTeam(paths, team);
 
 	// 1) Tool layer: the report(done) receipt says plainly no need to call plan again; even if the model habitually calls an all-done plan (whether pending_review or already settled by finish_task)
@@ -627,41 +627,41 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	);
 	const reportTool = asTool(tools.find((t) => t.name === "report"));
 	const planTool = asTool(tools.find((t) => t.name === "plan"));
-	expect(reportTool && planTool, "reviewer 应同时拥有 report 与 plan 工具").toBeTruthy();
+	expect(reportTool && planTool, "a reviewer must hold both the report and plan tools").toBeTruthy();
 
-	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "结论：可验收" });
-	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("no need to call plan again"), `report(done) 回执应提醒no need to call plan again：${rptRes.content[0]?.text}`).toBeTruthy();
+	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "Conclusion: ready for acceptance" });
+	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("no need to call plan again"), `the report(done) receipt must say no need to call plan again: ${rptRes.content[0]?.text}`).toBeTruthy();
 
 	// Scene A: just delivered into pending_review, the model calls an all-done plan => gentle and error-free
 	openTasks = [{ taskId: "t-rev-1", state: "pending_review" }];
 	const planPending = await planTool.execute("p-1", {
 		taskId: "t-rev-1",
 		steps: [
-			{ title: "核查源码", status: "done" },
-			{ title: "提交报告", status: "done" },
+			{ title: "audit the source", status: "done" },
+			{ title: "submit the report", status: "done" },
 		],
 	});
-	expect(!planPending.isError && planPending.content[0]?.text === "Plan already archived on report(done)", `pending_review 后补勾全 done 应温和无错：${JSON.stringify(planPending)}`).toBeTruthy();
+	expect(!planPending.isError && planPending.content[0]?.text === "Plan already archived on report(done)", `an all-done late tick under pending_review must stay gentle and error-free: ${JSON.stringify(planPending)}`).toBeTruthy();
 
 	// Scene B: the manager already settled it with finish_task(done), removing it from the ledger, and the model omits taskId when calling an all-done plan => gentle and error-free
 	openTasks = [];
 	const planClosed = await planTool.execute("p-2", {
 		steps: [
-			{ title: "核查源码", status: "done" },
-			{ title: "提交报告", status: "done" },
+			{ title: "audit the source", status: "done" },
+			{ title: "submit the report", status: "done" },
 		],
 	});
-	expect(!planClosed.isError && planClosed.content[0]?.text === "Plan already archived on report(done)", `已结单后省略 taskId 补勾全 done 应温和无错：${JSON.stringify(planClosed)}`).toBeTruthy();
+	expect(!planClosed.isError && planClosed.content[0]?.text === "Plan already archived on report(done)", `an all-done late tick without taskId after close must stay gentle and error-free: ${JSON.stringify(planClosed)}`).toBeTruthy();
 
 	// Scene C: an unknown/foreign taskId is still rejected strictly (the cross-ownership safety boundary stays intact)
 	const planForeign = await planTool.execute("p-3", {
 		taskId: "t-other-999",
 		steps: [
-			{ title: "核查源码", status: "done" },
-			{ title: "提交报告", status: "done" },
+			{ title: "audit the source", status: "done" },
+			{ title: "submit the report", status: "done" },
 		],
 	});
-	expect(planForeign.isError, `非本人刚交卷的未知 taskId 仍必须拒绝：${JSON.stringify(planForeign)}`).toBe(true);
+	expect(planForeign.isError, `an unknown taskId that is not a just-submitted task of yours must still be rejected: ${JSON.stringify(planForeign)}`).toBe(true);
 
 	// 2) Runtime layer: syncing context for report(done) and finish_task(done) uses reanchor=false, and finish_task(done) goes through the silent pool.say instead of waking the member with pool.insert
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
@@ -691,7 +691,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 				target: "r1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "复审任务 1",
+				text: "review task 1",
 				state: "active",
 				reportPath: `${paths.reports}/t-done-1.md`,
 				createdAt: now,
@@ -702,7 +702,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 				target: "r1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "待取消任务",
+				text: "task to cancel",
 				state: "active",
 				reportPath: `${paths.reports}/t-cancel-1.md`,
 				createdAt: now,
@@ -714,28 +714,28 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 
 		// Delivering t-done-1: syncMemberContext must not carry reanchor=true
 		contextCalls.length = 0;
-		rtInternals.delivery.deliverReport(rt.team.members.r1, { kind: "report", reportKind: "done", escalate: false, taskId: "t-done-1", text: "结论：可验收" });
+		rtInternals.delivery.deliverReport(rt.team.members.r1, { kind: "report", reportKind: "done", escalate: false, taskId: "t-done-1", text: "Conclusion: ready for acceptance" });
 		await new Promise((r) => setTimeout(r, 20));
 		const reportCtx = contextCalls.filter((c) => c.name === "r1");
-		expect(reportCtx.length > 0 && reportCtx.every((c) => !c.reanchor), `report(done) 不得强制 reanchor：${JSON.stringify(reportCtx)}`).toBeTruthy();
+		expect(reportCtx.length > 0 && reportCtx.every((c) => !c.reanchor), `report(done) must not force a reanchor: ${JSON.stringify(reportCtx)}`).toBeTruthy();
 
 		// The manager settles instantly with finish_task(done) (r1 is still running): no forced re-anchor, and it uses pool.say rather than pool.insert
 		contextCalls.length = 0;
 		insertCalls.length = 0;
 		sayCalls.length = 0;
 		const finDone = await rt.finishTask("boss", "t-done-1", { outcome: "done" });
-		expect(finDone.ok, `finish_task(done) 应成功：${finDone.message}`).toBeTruthy();
-		expect(contextCalls.filter((c) => c.name === "r1").every((c) => !c.reanchor), `finish_task(done) 不得强制 reanchor：${JSON.stringify(contextCalls)}`).toBeTruthy();
-		expect(insertCalls.length, `finish_task(done) 不得用 pool.insert 唤醒成员多跑一轮：${JSON.stringify(insertCalls)}`).toBe(0);
-		expect(sayCalls.some((c) => c.name === "r1" && c.text.includes("t-done-1")), `finish_task(done) 应走静默 pool.say：${JSON.stringify(sayCalls)}`).toBeTruthy();
+		expect(finDone.ok, `finish_task(done) must succeed: ${finDone.message}`).toBeTruthy();
+		expect(contextCalls.filter((c) => c.name === "r1").every((c) => !c.reanchor), `finish_task(done) must not force a reanchor: ${JSON.stringify(contextCalls)}`).toBeTruthy();
+		expect(insertCalls.length, `finish_task(done) must not wake an extra member round through pool.insert: ${JSON.stringify(insertCalls)}`).toBe(0);
+		expect(sayCalls.some((c) => c.name === "r1" && c.text.includes("t-done-1")), `finish_task(done) must use the silent pool.say: ${JSON.stringify(sayCalls)}`).toBeTruthy();
 
 		// Control: finish_task(cancelled) still needs a forced re-anchor plus a notice to stop the running member
 		contextCalls.length = 0;
 		insertCalls.length = 0;
-		const finCancel = await rt.finishTask("boss", "t-cancel-1", { outcome: "cancelled", summary: "需求作废" });
-		expect(finCancel.ok, `finish_task(cancelled) 应成功：${finCancel.message}`).toBeTruthy();
-		expect(contextCalls.some((c) => c.name === "r1" && c.reanchor === true), `finish_task(cancelled) 必须带 reanchor=true：${JSON.stringify(contextCalls)}`).toBeTruthy();
-		expect(insertCalls.some((c) => c.name === "r1" && c.text.includes("t-cancel-1")), `finish_task(cancelled) 应唤醒运行中成员：${JSON.stringify(insertCalls)}`).toBeTruthy();
+		const finCancel = await rt.finishTask("boss", "t-cancel-1", { outcome: "cancelled", summary: "requirement dropped" });
+		expect(finCancel.ok, `finish_task(cancelled) must succeed: ${finCancel.message}`).toBeTruthy();
+		expect(contextCalls.some((c) => c.name === "r1" && c.reanchor === true), `finish_task(cancelled) must carry reanchor=true: ${JSON.stringify(contextCalls)}`).toBeTruthy();
+		expect(insertCalls.some((c) => c.name === "r1" && c.text.includes("t-cancel-1")), `finish_task(cancelled) must wake the running member: ${JSON.stringify(insertCalls)}`).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
