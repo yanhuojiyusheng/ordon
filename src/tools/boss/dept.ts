@@ -16,7 +16,7 @@ const parameters = Type.Object({
 	),
 	department: Type.Optional(
 		Type.String({
-			description: 'Target department name (required for move / lead / dissolve; for move, an empty string, "direct", or "直属" moves the member back to direct boss)',
+			description: 'Target department name (required for move / lead / dissolve; for move, an empty string or "direct" (legacy Chinese alias also accepted) moves the member back to direct boss)',
 		}),
 	),
 	parent: Type.Optional(

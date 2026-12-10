@@ -63,6 +63,9 @@ const trackTemp = (dir: string): string => {
 	leftoverDirs.push(dir);
 	return dir;
 };
+
+/** Occurrences of a marker in a text: a bare `includes` cannot tell "absent" from "present twice", which is the regression under test. */
+const countOf = (text: string, marker: string): number => text.split(marker).length - 1;
 afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -892,6 +895,12 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 // 6) boss may move members back to a direct report to boss
 			const back = await runTool(bossDeptTool, "t3", { action: "move", department: "", members: ["w4"] }, undefined, undefined, {});
 			expect(!back.isError && memberOf(loadTeam(paths), "w4").department === "", `boss 应可将成员调回直属：${textOf(back)}`).toBeTruthy();
+
+			// The tool description now advertises "direct" (the legacy Chinese alias is still accepted), so both spellings must really move back to direct.
+			const backWord = await runTool(bossDeptTool, "t3-direct", { action: "move", department: "direct", members: ["w3"] }, undefined, undefined, {});
+			expect(!backWord.isError && memberOf(loadTeam(paths), "w3").department === "", `boss 用 "direct" 应能调回直属：${textOf(backWord)}`).toBeTruthy();
+			const backAlias = await runTool(bossDeptTool, "t3-alias", { action: "move", department: "直属", members: ["w2"] }, undefined, undefined, {});
+			expect(!backAlias.isError && memberOf(loadTeam(paths), "w2").department === "", `旧中文别名「直属」必须继续被接受（兼容不删）：${textOf(backAlias)}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}
@@ -927,10 +936,10 @@ it("hire 超员提醒：直属人数达 7 人时提示建部门/子部门，已�
 		try {
 // 6th person: below the 7-person threshold, no reminder is triggered
 			const h6 = await rt.hire([{ name: "d6", codename: "甲六", role: "worker", department: "" }]);
-			expect(h6.ok && !msgOf(h6).includes("组织建议"), `直属 6 人不应触发超员提醒：${msgOf(h6)}`).toBeTruthy();
+			expect(h6.ok && countOf(msgOf(h6), "[org suggestion]") === 0 && countOf(msgOf(h6), "[org span warning]") === 0, `直属 6 人不应触发超员提醒：${msgOf(h6)}`).toBeTruthy();
 // 7th person: the 7-person threshold is reached, triggering boss's department-building suggestion
 			const h7 = await rt.hire([{ name: "d7", codename: "甲七", role: "worker", department: "" }]);
-			expect(h7.ok && msgOf(h7).includes("[org suggestion]") && msgOf(h7).includes("dept"), `直属 7 人应提示用 dept 建部：${msgOf(h7)}`).toBeTruthy();
+			expect(h7.ok && countOf(msgOf(h7), "[org suggestion]") === 1 && countOf(msgOf(h7), "[org span warning]") === 0 && msgOf(h7).includes("dept"), `直属 7 人应恰好一条用 dept 建部建议：${msgOf(h7)}`).toBeTruthy();
 
 // Create level-1 dept eng; the L1 manager grows to 7 direct members -> the sub-department suggestion fires
 			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
@@ -954,7 +963,7 @@ it("hire 超员提醒：直属人数达 7 人时提示建部门/子部门，已�
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);
-			expect(l2Hire.ok && !msgOf(l2Hire).includes("组织建议"), `已达最大部门层级的二级部长不应提示再建子部门：${msgOf(l2Hire)}`).toBeTruthy();
+			expect(l2Hire.ok && countOf(msgOf(l2Hire), "[org suggestion]") === 0 && countOf(msgOf(l2Hire), "[org span warning]") === 0, `已达最大部门层级的二级部长不应提示再建子部门：${msgOf(l2Hire)}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}

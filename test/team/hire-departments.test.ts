@@ -36,6 +36,11 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }): st
 	return result.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
 }
 
+/** Occurrences of a marker in a text: the span reminders must appear at most once, so a plain `includes` would be too weak. */
+function countOf(text: string, marker: string): number {
+	return text.split(marker).length - 1;
+}
+
 function makeRuntime(
 	dir: string,
 	options: { approve?: boolean; autoApprove?: boolean } = {},
@@ -253,8 +258,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(res6.isError).toBeFalsy();
 			expect(res6.details?.status).toBe("admitted");
-			expect(textOf(res6)).not.toContain("org span warning");
-			expect(textOf(res6)).not.toContain("组织建议");
+			expect(countOf(textOf(res6), "[org span warning]"), `直属 6 人不得出现 span warning：${textOf(res6)}`).toBe(0);
+			expect(countOf(textOf(res6), "[org suggestion]"), `直属 6 人不得出现 roster 层组织建议：${textOf(res6)}`).toBe(0);
 
 			// 7th direct member: still enrolled normally (soft reminder), carrying the org span warning
 			const res7 = await bossHire.execute(
@@ -288,6 +293,53 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(deptRes.isError).toBeFalsy();
 			expect(deptRes.details?.status).toBe("admitted");
 			expect(textOf(deptRes)).not.toContain("org span warning");
+		} finally {
+			rt.stop();
+		}
+	});
+
+	it("boss hire 去重：roster 层 [org suggestion] 被工具层就地改写为 [org span warning]，同一提醒不叠加两次", async () => {
+		const dir = makeTempDir("steward-hire-span-dedupe-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "甲一", role: "worker", department: "" },
+			{ name: "w2", codename: "甲二", role: "worker", department: "" },
+			{ name: "w3", codename: "甲三", role: "worker", department: "" },
+			{ name: "w4", codename: "甲四", role: "worker", department: "" },
+			{ name: "w5", codename: "甲五", role: "worker", department: "" },
+			{ name: "w6", codename: "甲六", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = makeRuntime(dir, { approve: true });
+		try {
+			const bossHire = createBossHireTool(() => rt);
+			// Capture the runtime-level message: the roster layer really appends `[org suggestion] …` before the tool sees it,
+			// so the dedupe branch (not the append branch) is the one under test.
+			let rosterMessage = "";
+			const originalHire = rt.hire.bind(rt) as (...args: unknown[]) => ReturnType<typeof rt.hire>;
+			(rt as unknown as { hire: unknown }).hire = async (...args: unknown[]) => {
+				const result = await originalHire(...args);
+				rosterMessage = result.message;
+				return result;
+			};
+
+			const res7 = await bossHire.execute(
+				"dedupe-7",
+				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res7.isError).toBeFalsy();
+			expect(res7.details?.status).toBe("admitted");
+			expect(countOf(rosterMessage, "\n[org suggestion] "), `roster 层必须先产出组织建议（否则测的不是去重分支）：${rosterMessage}`).toBe(1);
+			const toolText = textOf(res7);
+			expect(countOf(rosterMessage, "[org span warning]"), `名单层不得自留 span warning：${rosterMessage}`).toBe(0);
+			expect(countOf(toolText, "[org span warning]"), `工具层 span warning 必须恰好一次：${toolText}`).toBe(1);
+			expect(countOf(toolText, "[org suggestion]"), `被改写的 roster 行不得残留，否则模型看到两条提醒：${toolText}`).toBe(0);
+			expect(toolText.includes("have 7 direct members"), `保留下来的提醒必须仍是第 7 人阈值文案：${toolText}`).toBe(true);
 		} finally {
 			rt.stop();
 		}
@@ -445,8 +497,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res3.isError).toBeFalsy();
-			expect(textOf(res3)).not.toContain("org span warning");
-			expect(textOf(res3)).not.toContain("组织建议");
+			expect(countOf(textOf(res3), "[org span warning]"), `阈值 4 下第 3 人不得出 span warning：${textOf(res3)}`).toBe(0);
+			expect(countOf(textOf(res3), "[org suggestion]"), `阈值 4 下第 3 人不得出 roster 层组织建议：${textOf(res3)}`).toBe(0);
 
 			const res4 = await bossHire.execute(
 				"cfg-4",
@@ -472,8 +524,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res5.isError).toBeFalsy();
-			expect(textOf(res5)).not.toContain("org span warning");
-			expect(textOf(res5)).not.toContain("组织建议");
+			expect(countOf(textOf(res5), "[org span warning]"), `阈值 0 关闭全部提醒，不得出 span warning：${textOf(res5)}`).toBe(0);
+			expect(countOf(textOf(res5), "[org suggestion]"), `阈值 0 关闭全部提醒，不得出 roster 层组织建议：${textOf(res5)}`).toBe(0);
 		} finally {
 			rt.stop();
 		}

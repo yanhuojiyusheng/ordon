@@ -153,6 +153,11 @@ it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 /
 	const enUnknown = (await run("en", "-h nope"))[0] as string;
 	expect(zhUnknown.startsWith("未知子命令：nope"), `zh 配置下未知子命令前缀必须逐字为「未知子命令：」：${zhUnknown.slice(0, 40)}`).toBe(true);
 	expect(enUnknown.startsWith("Unknown subcommand: nope"), `en 配置下未知子命令前缀必须为英文：${enUnknown.slice(0, 40)}`).toBe(true);
+	// Verbatim pin on the code site (steward.ts:418): the first line is prefix + target, and the body after it is the whole help text.
+	expect(zhUnknown.split("\n")[0], `zh 首行必须逐字为「未知子命令：nope」：${zhUnknown.split("\n")[0]}`).toBe("未知子命令：nope");
+	expect(enUnknown.split("\n")[0], `en 首行必须逐字为「Unknown subcommand: nope」：${enUnknown.split("\n")[0]}`).toBe("Unknown subcommand: nope");
+	expect(enUnknown, "en 未知子命令正文必须逐字为 前缀+目标+全量帮助").toBe(`Unknown subcommand: nope\n\n${formatAllCommandsHelp("en")}`);
+	expect(zhUnknown, "zh 未知子命令正文必须逐字为 前缀+目标+全量帮助").toBe(`未知子命令：nope\n\n${formatAllCommandsHelp("zh")}`);
 	expect(CJK.test(enUnknown), "en 配置下未知子命令正文不得含 CJK").toBe(false);
 });
 
@@ -198,6 +203,9 @@ it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无
 	for (const raw of ["help nosuch", "-h nosuch"]) {
 		expect(resolveCommandHelp(raw, "en")?.text.startsWith("Unknown subcommand: nosuch"), `${raw} en 前缀`).toBe(true);
 		expect(resolveCommandHelp(raw, "zh")?.text.startsWith("未知子命令：nosuch"), `${raw} zh 前缀`).toBe(true);
+		expect(resolveCommandHelp(raw, "en")?.text, `${raw} en 正文必须逐字为 前缀+目标+全量帮助`).toBe(`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`);
+		expect(resolveCommandHelp(raw, "zh")?.text, `${raw} zh 正文必须逐字为 前缀+目标+全量帮助`).toBe(`未知子命令：nosuch\n\n${formatAllCommandsHelp("zh")}`);
+		expect(resolveCommandHelp(raw, "en")?.level, `${raw} 未知子命令必须按 warning 级别回执`).toBe("warning");
 		expect(CJK.test(resolveCommandHelp(raw, "en")?.text ?? ""), `${raw} en 正文不得含 CJK`).toBe(false);
 	}
 
