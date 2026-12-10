@@ -783,7 +783,7 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 		["src/prompts/member.md", 3500],
 		["src/prompts/worker.md", 2800],
 		["src/prompts/reviewer.md", 2600],
-		["src/prompts/planner.md", 900],
+		["src/prompts/planner.md", 2200],
 	];
 	for (const [file, maxChars] of budgets) {
 		const len = read(file).length;
