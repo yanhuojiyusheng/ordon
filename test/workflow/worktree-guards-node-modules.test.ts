@@ -263,7 +263,7 @@ it("worktree：活跃 mainWriter 写主目录期间禁止并发 mergeWorktree，
 		while (runtime.tracker.get("w2")?.state === "running" && Date.now() < deadline) {
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
-		expect(warnings.some((w) => w.includes("wip-main.txt") && w.includes("不包含这些未提交改动")), `主目录脏态切隔离 worktree 应发告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(warnings.some((w) => w.includes("wip-main.txt") && w.includes("does not include them")), `主目录脏态切隔离 worktree 应发告警：${JSON.stringify(warnings)}`).toBeTruthy();
 
 		// 3) w1 仍在主目录写：此时合并 w2 的隔离 worktree 必须被活跃 mainWriter 守卫拦下。
 		const blockedMerge = runtime.mergeWorktree(iso.taskId);

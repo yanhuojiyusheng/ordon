@@ -283,7 +283,7 @@ it("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后
 		expect(stuckViz.length, `卡死告警应只 emit 一次：${JSON.stringify(stuckViz)}`).toBe(1);
 		expect(stuckViz[0]?.landedAtEmit, `emit 必须发生在投递之后（旧码先 emit 再投递，此时本地落地数=0；同期交接簿已多 ${handover.length} 条同文）：${stuckViz[0]?.landedAtEmit}`).toBe(1);
 		expect(landed.length === 1 && landed[0]?.name === "m_fix", `告警应投给在岗部长一次：${JSON.stringify(landed)}`).toBeTruthy();
-		expect(warnings.some((m) => m.includes("未确认送达 m_fix") && m.includes(task.taskId)), `投递抛错必须留一条指名收件人与工单的可诊断告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(warnings.some((m) => m.includes("not confirmed delivered to m_fix") && m.includes(task.taskId)), `投递抛错必须留一条指名收件人与工单的可诊断告警：${JSON.stringify(warnings)}`).toBeTruthy();
 		expect(handover.length, `insert 抛错不得再补落一条同文交接（旧码在此会多 1 条，重启即二次投递）：${JSON.stringify(handover)}`).toBe(0);
 		runtime.stopAndWait?.();
 		runtime.stop();

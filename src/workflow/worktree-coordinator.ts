@@ -185,21 +185,21 @@ export class WorktreeCoordinator {
 				// Uncommitted changes must be queried on "the directory the task worktree was actually cut from": with a department main branch as baseline that is the department worktree
 				// (the manager's direct edits there are equally uncommitted and equally absent from the new task); otherwise it is the root main directory.
 				const baseDir = useDeptBase && deptBase ? deptBase.path : repo;
-				const whereZh = useDeptBase && deptBase ? `部门主分支工作树（${deptBase.branch}）` : "主目录";
+				const where = useDeptBase && deptBase ? `department main-branch worktree (${deptBase.branch})` : "main directory";
 				const dirty = dirtyProjectFiles(baseDir, 5);
 				if (dirty.ok && dirty.files.length > 0) {
 					const total = dirty.files.length + dirty.more;
 					const preview =
 						dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
 					warnings.push(
-						`注意：${whereZh}有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从其 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`,
+						`Note: ${where} has uncommitted changes (${preview}); the isolated worktree of task ${taskId} is cut from its HEAD and does not include them — commit them first if the work should build on them.`,
 					);
 				}
 			}
 			const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
 			if (brokenPnpm.total > 0) {
 				warnings.push(
-					`注意：主仓 node_modules/.pnpm 存在悬空软链，任务 ${taskId} 的隔离 worktree 未投影依赖目录；建议在主仓执行 pnpm install --frozen-lockfile 修复。`,
+					`Note: the main repo node_modules/.pnpm contains dangling symlinks, so the isolated worktree of task ${taskId} was created without projected dependencies; run pnpm install --frozen-lockfile in the main repo to repair it.`,
 				);
 			}
 			const warning = warnings.length > 0 ? warnings.join("\n") : undefined;

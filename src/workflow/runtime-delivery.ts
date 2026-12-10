@@ -78,7 +78,7 @@ export class DeliveryController {
 		// and pushing the handed-out merged text back as one item is merely buffered (threshold >= 2): content and order still hold.
 		if (outcome.action === "steer") {
 			const again = this.host.followUpBatcher.enqueue("boss", { text: outcome.text });
-			if (again.action === "steer") this.host.options.onWarning?.(`boss 回执缓冲回填失败，已丢失：${clipText(outcome.text, 80, "")}`);
+			if (again.action === "steer") this.host.options.onWarning?.(`failed to backfill the boss receipt buffer; the receipt is lost: ${clipText(outcome.text, 80, "")}`);
 		}
 	}
 
@@ -160,7 +160,7 @@ export class DeliveryController {
 			if (outcome.action === "steer") {
 				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => {
 					// The `steer` payload may already have landed (a reject does not guarantee non-delivery), and writing it again to the handover book would replay it twice after restart. Warn only.
-					this.noteUndelivered("部长 follow-up", owner, item.taskId);
+					this.noteUndelivered("manager follow-up", owner, item.taskId);
 				});
 			}
 			return;
@@ -169,7 +169,7 @@ export class DeliveryController {
 		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
 		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => {
 			// Same as above: leave only one diagnosable warning, do not write a duplicate handover.
-			this.noteUndelivered("部长 follow-up", owner, item.taskId);
+			this.noteUndelivered("manager follow-up", owner, item.taskId);
 		});
 	}
 
@@ -418,7 +418,7 @@ export class DeliveryController {
 	 */
 	private noteUndelivered(what: string, route: string, taskId?: string): void {
 		this.host.onWarning(
-			`${what}未确认送达 ${route}${taskId ? `（task ${taskId}）` : ""}：insert 抛错（可能已落地也可能未送达），未重复写入交接簿。`,
+			`${what} not confirmed delivered to ${route}${taskId ? ` (task ${taskId})` : ""}: insert threw (it may have landed or not been delivered); not written to the handover book a second time.`,
 		);
 	}
 
@@ -503,7 +503,7 @@ export class DeliveryController {
 			try {
 				department = departmentOfVacated(loadHandover(this.host.paths), route);
 			} catch (error) {
-				this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+				this.host.onWarning(`handover book unreadable; original file kept: ${(error as Error).message}`);
 			}
 		}
 		// Only when this delivery really is a "department assignment receipt" (the task's assigner === route and it belongs to that department)
@@ -551,7 +551,7 @@ export class DeliveryController {
 						: [{ ...item, department }];
 					void this.host.pool.insert(effectiveRoute, payload, undefined, "steer").catch(() => {
 						// The same aggregated payload may already have landed: queueing it again in the handover book means a second delivery after restart. Warn only.
-						this.noteUndelivered(fallbackItems.length > 1 ? "聚合回执" : "回执", effectiveRoute, meta.taskId);
+						this.noteUndelivered(fallbackItems.length > 1 ? "aggregated receipt" : "receipt", effectiveRoute, meta.taskId);
 					});
 					return "delivered";
 				}
@@ -566,7 +566,7 @@ export class DeliveryController {
 			}
 			void this.host.pool
 				.insert(effectiveRoute, text, undefined, meta.urgent === true ? "steer" : "followUp")
-				.catch(() => this.noteUndelivered("回执", effectiveRoute, meta.taskId));
+				.catch(() => this.noteUndelivered("receipt", effectiveRoute, meta.taskId));
 			return "delivered";
 		}
 		this.host.queueHandover(department, item);
@@ -633,13 +633,13 @@ export class DeliveryController {
 				// Ledger not persisted: the body is still delivered (delivery must not be swallowed), but "pending review" must not be claimed —
 				// do not clear concurrent/pending, do not clean tasks.json, do not release the wait barrier, do not prompt finish_task.
 				unregisteredReason = mutation.reason;
-				this.host.onWarning(`任务 ${doneTaskId} 的交付登记未落盘（reason=${mutation.reason}），本次 report/done 未登记 / 未结算；正文已照常投递。`);
+				this.host.onWarning(`delivery registration for task ${doneTaskId} was not persisted (reason=${mutation.reason}); this report(done) was neither registered nor settled, though the body was delivered as usual.`);
 			} else if (!mutation.value.registered) {
 				// The ledger is readable but this row is gone / target reassigned / already closed by another front end: the callback wrote nothing,
 				// and `applied: true` does not mean registration succeeded.
 				unregisteredReason = "no-op";
 				this.host.onWarning(
-					`任务 ${doneTaskId} 的交付未登记：账本上该工单已不存在（已被其他前台结单/取消），或归属已变（target 已改派给别的成员），本次 report/done 未结算；正文仅为交付内容。`,
+					`delivery not registered for task ${doneTaskId}: the ledger row is gone (closed/cancelled by another front end) or its ownership changed (the target was reassigned to another member); this report(done) was not settled and the body is delivery content only.`,
 				);
 			} else {
 				registeredRecord = mutation.value.record;
@@ -1449,7 +1449,7 @@ export class DeliveryController {
 		if (this.host.pausedTarget(member.name)) {
 			const saved = this.persistManagerReceipt(member, payload, true);
 			if (!saved) {
-				this.host.onWarning(`回执投递失败（${member.codename}）：成员处于暂停态且无部门交接簿可兜底，回执未落盘`);
+				this.host.onWarning(`receipt delivery failed (${member.codename}): the member is paused and no department handover book can hold it, so the receipt was not persisted`);
 			}
 			return;
 		}
@@ -1460,7 +1460,7 @@ export class DeliveryController {
 			// so that after a process restart replayHandovers can still deliver it to the recipient.
 			const saved = this.persistManagerReceipt(member, payload, false);
 			this.host.onWarning(
-				`回执投递失败（${member.codename}）：${(error as Error).message}${saved ? "；已保存到部门交接簿，重启后回放" : "；无部门交接簿可兜底，回执未落盘"}`,
+				`receipt delivery failed (${member.codename}): ${(error as Error).message}${saved ? "; saved to the department handover book and replayed after restart" : "; no department handover book to fall back on, so the receipt was not persisted"}`,
 			);
 		}
 	}

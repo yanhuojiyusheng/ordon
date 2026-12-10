@@ -400,7 +400,9 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 			).toBe(false);
 			expect(
 				warnings.some(
-					(text) => text.includes("未登记") && text.includes("未结算"),
+					(text) =>
+						text.includes("was neither registered nor settled") ||
+						(text.includes("delivery not registered") && text.includes("not settled")),
 				),
 				`必须告警未登记/未结算：${JSON.stringify(warnings)}`,
 			).toBeTruthy();

@@ -646,7 +646,7 @@ it("部门基线隔离的脏目录告警：检查部门工作树而非根主目�
 			// 2) 部长在部门工作树里有未提交改动：告警应指向部门工作树
 			writeFileSync(join(ensured.record.path, "mgr-wip.txt"), "wip\n", "utf8");
 			const dirty = isolateOf(internals(rt).worktrees.isolateFor("t-dirty-2", "w1", rt.team, verdict, undefined, "m1"));
-			expect(dirty.isolation && dirty.warning?.includes("部门主分支工作树") && dirty.warning.includes("mgr-wip.txt") && !dirty.warning.includes("主目录有未提交改动"), `应告警部门工作树的未提交改动：${dirty.warning}`).toBeTruthy();
+			expect(dirty.isolation && dirty.warning?.includes("department main-branch worktree") && dirty.warning.includes("mgr-wip.txt") && !dirty.warning.includes("main directory has uncommitted changes"), `应告警部门工作树的未提交改动：${dirty.warning}`).toBeTruthy();
 			await internals(rt).worktrees.releaseWorktree("w1");
 		} finally {
 			await rt.stopAndWait();

@@ -695,7 +695,7 @@ export function assertUnregisteredDone(
 	).toBeGreaterThanOrEqual(1);
 	expect(
 		observations.warnings.some(
-			(w) => w.includes("已不存在") || w.includes("归属已变"),
+			(w) => w.includes("the ledger row is gone") || w.includes("ownership changed"),
 		),
 		`no-op 告警必须点名成因：${JSON.stringify(observations.warnings)}`,
 	).toBeTruthy();

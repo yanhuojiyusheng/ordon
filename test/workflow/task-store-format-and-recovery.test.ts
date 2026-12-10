@@ -153,7 +153,7 @@ it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已�
 		expect(
 			warnings.some(
 				(message) =>
-					message.includes("回执投递失败") && message.includes("rack 已断开"),
+					message.includes("receipt delivery failed") && message.includes("rack 已断开"),
 			),
 			`insert 抛错必须留下可诊断告警：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
