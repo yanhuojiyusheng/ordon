@@ -1,3 +1,4 @@
+import type { BilingualText } from "../i18n/index.js";
 import type { StewardConfig, Team } from "./types.js";
 
 /** 一次招人请求的判定。 */
@@ -8,8 +9,10 @@ export interface HireVerdict {
 	needsApproval: boolean;
 	/** 是否属于可直接入册的「小额度」。 */
 	smallQuota: boolean;
-	/** 给人和日志看的解释。 */
+	/** 给人和日志看的解释（英文）。 */
 	reason: string;
+	/** 同一解释的中文原文（`reason` 的 zh 对位），供审批面板按语种取用。 */
+	reasonZh: string;
 }
 
 const HIRE_APPROVAL_MIN_SIZE = 10;
@@ -52,10 +55,20 @@ function exactPercent(ratio: number): string {
 /**
  * 阈值说明那一句。不写成等式：0 档的 `ceil(10×0%)` 算出来是 0，与门槛 1 不相等，印成等式读者只会以为算错。
  */
-function thresholdPhrase(current: number, growth: number): string {
+function thresholdPhrase(current: number, growth: number): BilingualText {
 	const exact = decimalRatio(growth);
-	if (!exact || exact.num === BigInt(0)) return "approval threshold 1 person (growth threshold 0%, minimum batch of 1)";
-	return `approval threshold ${approvalBatchThreshold(current, growth)} people (growth ${exactPercent(growth)})`;
+	if (!exact || exact.num === BigInt(0)) {
+		return {
+			en: "approval threshold 1 person (growth threshold 0%, minimum batch of 1)",
+			zh: "审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）",
+		};
+	}
+	const people = approvalBatchThreshold(current, growth);
+	const pctText = exactPercent(growth);
+	return {
+		en: `approval threshold ${people} people (growth ${pctText})`,
+		zh: `审批门槛 ${people} 人（增幅 ${pctText}）`,
+	};
 }
 
 /** 达到 10 人后触发审批的单批最小人数：按配置里的十进制字面量精确向上取整（BigInt 整数算术，不下浮点噪声）。 */
@@ -86,11 +99,18 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			needsApproval: false,
 			smallQuota: false,
 			reason: `hard cap reached: ${current}+${batch}=${next} > ${config.maxTeamSize}`,
+			reasonZh: `hard cap reached: ${current}+${batch}=${next} > ${config.maxTeamSize}`,
 		};
 	}
 
 	if (current === 0) {
-		return { allowed: true, needsApproval: true, smallQuota: false, reason: `batch ${batch}: first hire: team is empty` };
+		return {
+			allowed: true,
+			needsApproval: true,
+			smallQuota: false,
+			reason: `batch ${batch}: first hire: team is empty`,
+			reasonZh: `batch ${batch}: first hire: team is empty`,
+		};
 	}
 
 	const approvalMinSize =
@@ -99,7 +119,13 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			: HIRE_APPROVAL_MIN_SIZE;
 
 	if (next < approvalMinSize) {
-		return { allowed: true, needsApproval: false, smallQuota: true, reason: `small team: ${current}→${next} (< ${approvalMinSize})` };
+		return {
+			allowed: true,
+			needsApproval: false,
+			smallQuota: true,
+			reason: `small team: ${current}→${next} (< ${approvalMinSize})`,
+			reasonZh: `small team: ${current}→${next} (< ${approvalMinSize})`,
+		};
 	}
 
 	const growth = batch / current;
@@ -107,12 +133,16 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 	const overGrowth = batch >= thresholdBatch;
 	const smallQuota = !overGrowth;
 
+	const growthText = pct(growth);
+	const threshold = thresholdPhrase(current, config.growthApprovalThreshold);
+
 	if (!overGrowth) {
 		return {
 			allowed: true,
 			needsApproval: false,
 			smallQuota: true,
-			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}，${thresholdPhrase(current, config.growthApprovalThreshold)}，+${pct(growth)})`,
+			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}, ${threshold.en}, +${growthText})`,
+			reasonZh: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}，${threshold.zh}，+${growthText})`,
 		};
 	}
 
@@ -120,7 +150,8 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		allowed: true,
 		needsApproval: true,
 		smallQuota,
-		reason: `batch ${batch}: ${thresholdPhrase(current, config.growthApprovalThreshold)}, +${pct(growth)}`,
+		reason: `batch ${batch}: ${threshold.en}, +${growthText}`,
+		reasonZh: `batch ${batch}: ${threshold.zh}, +${growthText}`,
 	};
 }
 

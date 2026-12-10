@@ -62,7 +62,7 @@ export async function hireApprovalDialog(
 	if (!ctx.hasUI || signal.aborted) return undefined;
 	const title = [
 		pickLang(lang, { en: `Hire approval · ${request.id}`, zh: `雇佣审批 · ${request.id}` }),
-		request.reason,
+		pickLang(lang, { en: request.reason, zh: request.reasonZh ?? request.reason }),
 		...request.members.map((member) => {
 			const deptNote = member.parentDepartment
 				? `${member.parentDepartment}/${departmentLabel(member, lang)}`

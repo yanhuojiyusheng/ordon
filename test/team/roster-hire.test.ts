@@ -739,3 +739,48 @@ it("会话文件：分目录路径 sessions/a/2.jsonl 不误判为占用数字�
 	expect(loaded.members.a!.sessionFile, `成员 a 保持分目录路径，实际 ${loaded.members.a!.sessionFile}`).toBe(aCanonical);
 	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "sessions", "1.jsonl"), cwd: dir }), "成员名恰好为 sessions 时分目录回退仍应指回 stewardRoot").toBe(paths.root);
 });
+
+it("hire reason：英文与 zh 原文并出，审批弹窗按语种取；英文句内不留中文逗号", async () => {
+	const cjk = /[\u4e00-\u9fff]/;
+	const mk = (n: number): Team => {
+		const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+		for (let i = 0; i < n; i++) {
+			const name = `m${i}`;
+			team.members[name] = { name, codename: name, role: "worker", department: "d", hiredAt: "", sessionFile: "", generation: 1 };
+		}
+		return team;
+	};
+	const verdict = evaluateHire(mk(11), DEFAULT_CONFIG, 4);
+	expect(verdict.needsApproval, `11 人招 4 人应审批：${verdict.reason}`).toBe(true);
+	expect(cjk.test(verdict.reason), `英文 reason 不得含中文：${verdict.reason}`).toBe(false);
+	expect(/，/.test(verdict.reason), `英文 reason 不得留中文逗号：${verdict.reason}`).toBe(false);
+	expect(verdict.reason.includes("approval threshold 4 people"), `英文 reason 应写审批门槛：${verdict.reason}`).toBe(true);
+	expect(verdict.reasonZh.includes("审批门槛 4 人"), `zh 原文应写审批门槛：${verdict.reasonZh}`).toBe(true);
+	expect(verdict.reasonZh.includes("审批门槛 4 人（增幅 30%）"), `zh 原文应保留 e594474 的阈值文案：${verdict.reasonZh}`).toBe(true);
+	const smallGrowth = evaluateHire(mk(11), DEFAULT_CONFIG, 2);
+	expect(smallGrowth.needsApproval, `11 人招 2 人应免审：${smallGrowth.reason}`).toBe(false);
+	expect(/，/.test(smallGrowth.reason), `英文 small growth 不得留中文逗号：${smallGrowth.reason}`).toBe(false);
+	expect(smallGrowth.reasonZh.includes("，") && smallGrowth.reasonZh.includes("审批门槛 4 人（增幅 30%）"), `zh small growth 应逐字保留 e594474 中文逗号与阈值：${smallGrowth.reasonZh}`).toBe(true);
+	const zero = evaluateHire(mk(10), { ...DEFAULT_CONFIG, growthApprovalThreshold: 0 }, 1);
+	expect(zero.reasonZh, `0 档 zh 原文应逐字保留：${zero.reasonZh}`).toBe("batch 1: 审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）, +10%");
+
+	// 弹窗消费侧：同一申请 zh 取 reasonZh、en 取 reason（改坏任一分支都会红）。
+	const { hireApprovalDialog } = await import("../../src/tui/dialog.ts");
+	const request = {
+		id: "hire-reason-lang",
+		kind: "hire" as const,
+		status: "pending" as const,
+		requestedAt: 0,
+		first: false,
+		reason: verdict.reason,
+		reasonZh: verdict.reasonZh,
+		members: [{ name: "w1", role: "worker" as const, department: "" }],
+	};
+	const titles: string[] = [];
+	const ctx = { hasUI: true, ui: { select: async (title: string) => { titles.push(title); return undefined; } } } as unknown as Parameters<typeof hireApprovalDialog>[0];
+	await hireApprovalDialog(ctx, request, new AbortController().signal, "zh");
+	await hireApprovalDialog(ctx, request, new AbortController().signal, "en");
+	expect(titles[0]?.includes(verdict.reasonZh), `zh 弹窗应取 reasonZh：${titles[0]}`).toBe(true);
+	expect(titles[1]?.includes(verdict.reason), `en 弹窗应取 reason：${titles[1]}`).toBe(true);
+	expect(titles[0]?.includes(verdict.reason), `zh 弹窗不得把英文 reason 也渲一遍：${titles[0]}`).toBe(false);
+});

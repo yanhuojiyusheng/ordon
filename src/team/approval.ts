@@ -39,8 +39,10 @@ export interface HireRequest {
 	kind: "hire";
 	status: ApprovalStatus;
 	requestedAt: number;
-	/** 为什么需要审批（阈值判定原文），给人看。 */
+	/** 为什么需要审批（阈值判定原文，英文），给人看。 */
 	reason: string;
+	/** 同一阈值的 zh 原文，供审批面板按语种取用（旧申请无此字段时回落 `reason`）。 */
+	reasonZh?: string;
 	/** 是否首批（团队为空）。首批一律要审批，且没有超时。 */
 	first: boolean;
 	members: HireRequestMember[];
@@ -104,6 +106,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 		status,
 		requestedAt: typeof raw.requestedAt === "number" ? raw.requestedAt : Date.now(),
 		reason: typeof raw.reason === "string" ? raw.reason : "",
+		...(typeof raw.reasonZh === "string" ? { reasonZh: raw.reasonZh } : {}),
 		first: raw.first === true,
 		members,
 		...(applicant ? { applicant: applicant as unknown as HireApplicant } : {}),
@@ -154,9 +157,11 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig): H
 				for (const entry of request.members) delete team.members[entry.name];
 			}
 			const first = isEmptyTeam(Object.keys(team.members).length);
-			const refreshed = first === request.first ? request : {
-				...request, first, reason: evaluateHire(team, config, request.members.length).reason,
-			};
+			const verdict = evaluateHire(team, config, request.members.length);
+			// 无论首批标记是否变，都补齐 zh 对位，让审批面板在 zh 界面能取到中文原文。
+			const refreshed = first === request.first && request.reasonZh === verdict.reasonZh
+				? request
+				: { ...request, first, reason: verdict.reason, reasonZh: verdict.reasonZh };
 			if (!admitted) return refreshed;
 			const approved: HireRequest = { ...refreshed, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
 			saveApproval(paths, approved);
