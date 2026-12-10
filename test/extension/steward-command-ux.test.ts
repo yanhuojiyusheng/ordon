@@ -4,6 +4,7 @@ import * as __load6 from "../../src/extension/steward.js";
 import * as __load5 from "../../src/team/types.js";
 import { runStewardCommand } from "../../src/index.js";
 import { stewardPaths } from "../../src/project/paths.js";
+import { formatAllCommandsHelp, formatSubcommandHelp } from "../../src/extension/command-help.js";
 import { evaluateHire } from "../../src/team/hire.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
@@ -349,4 +350,24 @@ it("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零
 	}
 	expect(exits.length, `报表命令不应调用 process.exit：${JSON.stringify(exits)}`).toBe(0);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+it("i18n 门禁：命令总览与 help 详情两语言不同、en 零中文残留（细粒度逐行断言见 command-help-i18n.test.ts）", () => {
+	const cjk = /[\u4e00-\u9fff]/;
+	// 总览：en 默认、zh 传参，两者必须真的不同且只换文案不换行数。
+	const en = formatAllCommandsHelp();
+	const zh = formatAllCommandsHelp("zh");
+	expect(en.includes("pi-steward command overview"), `en 总览标题：${en.split("\n")[0]}`).toBe(true);
+	expect(zh.includes("pi-steward 专属命令总览"), `zh 总览标题：${zh.split("\n")[0]}`).toBe(true);
+	expect(en === zh, "总览两语言不得是同一份文案（en 未迁移或 zh 被误改都会撞这条）").toBe(false);
+	expect(en.split("\n").length, "总览两语言行数必须一致").toBe(zh.split("\n").length);
+	expect(cjk.test(en), `en 总览残留中文：\n${en}`).toBe(false);
+
+	// `help` 子命令详情：同样双语自洽（不传 lang 即 en）。
+	const enHelp = formatSubcommandHelp("help") ?? "";
+	const zhHelp = formatSubcommandHelp("help", "zh") ?? "";
+	expect(enHelp.startsWith("/steward help —— ") && zhHelp.startsWith("/steward help —— "), `/steward help 详情标题：en=${enHelp.split("\n")[0]} / zh=${zhHelp.split("\n")[0]}`).toBe(true);
+	expect(enHelp.includes("Usage:") && zhHelp.includes("用法："), "/steward help 详情的用法标签应随语言切换").toBe(true);
+	expect(enHelp === zhHelp, "/steward help 详情两语言不得相同").toBe(false);
+	expect(cjk.test(enHelp), `/steward help en 详情残留中文：\n${enHelp}`).toBe(false);
 });
