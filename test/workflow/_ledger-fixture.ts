@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）共享夹具：账本读写、投递观察、跨进程锁、旧包快照与恢复现场。
- * 三条不可 inline 的不变量：`holdLockElsewhere` 必须走真子进程 `BEGIN EXCLUSIVE`（同进程会重入放行）；
- * `seedLedger`（整表覆写）与 `appendLedger`（读改追加）分开，避免抹掉 `queueTask` 刚写的行；
- * 旧包快照族的 `openSnapshotFront`/`stopSnapshotFront` 必须成对。探针一律 `spawnProbe` + `ts-loader.mjs`。
+ * Domain B (`task-ledger-persist`) shared fixture: ledger reads/writes, delivery observation, cross-process locking, legacy-package snapshots and site restoration.
+ * Three invariants that cannot be inlined: `holdLockElsewhere` must use a real child process with `BEGIN EXCLUSIVE` (same-process re-entry would let it through);
+ * `seedLedger` (whole-table overwrite) and `appendLedger` (read-modify-append) stay separate so a row `queueTask` just wrote is never wiped;
+ * the `openSnapshotFront`/`stopSnapshotFront` pair must always be used together. Probes always go through `spawnProbe` + `ts-loader.mjs`.
  */
 
 import { spawn } from "node:child_process";
@@ -81,15 +81,15 @@ import {
 
 declare global {
 	/**
-	 * Node 22 的 `lib` 还停在 ES2022（`Promise.withResolvers` 是 ES2024 才进 `lib`），
-	 * 而宿主运行时（engines: >=22.19.0）早就有它 —— 宿主能力在夹具层补声明，别为了类型去手写 deferred。
+	 * Node 22's `lib` still stops at ES2022 (`Promise.withResolvers` only entered `lib` in ES2024),
+	 * while the host runtime (engines: >=22.19.0) has had it for long — declare the host capability in the fixture layer instead of hand-writing a deferred for the types.
 	 */
 	interface PromiseConstructor {
 		withResolvers<T>(): Deferred<T>;
 	}
 }
 
-/** 工具执行的 ctx 只有「读会话/模型」这类可选项：账本用例不需要真会话，给个空壳即可。 */
+/** The tool-execution ctx has only optional "read session/model"-ish fields: ledger cases need no real session, an empty shell is enough. */
 export function toolContext(): ExtensionToolContext {
 	return {} as ExtensionToolContext;
 }
@@ -100,13 +100,13 @@ export interface Deferred<T> {
 	readonly reject: (reason?: unknown) => void;
 }
 
-/** 断言型收窄：`expect(x !== undefined, msg).toBe(true)` 无法让 TS 收窄，需要在声明处走它。 */
+/** Assertion-style narrowing: `expect(x !== undefined, msg).toBe(true)` cannot narrow for TS, so this is used at the declaration site. */
 export function expectDefined<T>(
 	value: T | null | undefined,
 	message?: string,
 ): NonNullable<T> {
 	expect(value, message).toBeDefined();
-	// 断言函数不可返回，这里是普通函数：抛错路径由 `expect` 负责，返回仅用于收窄声明类型。
+	// An assertion function cannot return: this is an ordinary function. `expect` owns the throwing path; the return only narrows the declared type.
 	return value as NonNullable<T>;
 }
 
@@ -116,9 +116,9 @@ export interface LedgerFixture {
 	readonly team: Team;
 }
 
-// ---------------------------------------------------------------- 运行时内部视角
+// ---------------------------------------------------------------- runtime internals view
 
-/** 测试要戳的私有成员（生产代码不导出，测试侧用一个结构化视图收窄，避免 `as any`）。 */
+/** Private members the tests need to poke (not exported by production code; the test side narrows through a structural view to avoid `as any`). */
 export interface RuntimeWiring {
 	readonly tasks: TaskController;
 	readonly delivery: DeliveryController;
@@ -134,7 +134,7 @@ export interface RuntimeWiring {
 	closing: boolean;
 }
 
-/** 只取公开面（`keyof StewardRuntime` 天然不含私有成员），再叠加测试要戳的内部视图。 */
+/** Take the public surface only (`keyof StewardRuntime` naturally excludes private members), then layer the internal view the tests need. */
 type StewardRuntimePublic = { [K in keyof StewardRuntime]: StewardRuntime[K] };
 
 export type RuntimeInternals = StewardRuntimePublic & RuntimeWiring;
@@ -143,7 +143,7 @@ export function runtimeInternals(runtime: StewardRuntime): RuntimeInternals {
 	return runtime as unknown as RuntimeInternals;
 }
 
-/** 池子的私有面（`memberDirs`/`eventHandlers` 都是私有成员，用例只摆目录、不碰行为）。 */
+/** The pool's private surface (`memberDirs`/`eventHandlers` are both private members; cases only stage directories and never touch behaviour). */
 export interface PoolInternals {
 	readonly eventHandlers: Array<(member: string, event: unknown) => void>;
 	readonly memberDirs: Map<string, { cwd: string; worktreeLock?: unknown }>;
@@ -153,7 +153,7 @@ export function poolInternals(pool: unknown): PoolInternals {
 	return pool as PoolInternals;
 }
 
-/** `TaskController` 的公开面 + 测试要戳的私有结算入口。 */
+/** `TaskController`'s public surface plus the private settlement entry point the tests need. */
 type TaskControllerInternals = {
 	[K in keyof TaskController]: TaskController[K];
 } & {
@@ -180,7 +180,7 @@ export function tasksInternals(tasks: TaskController): TaskControllerInternals {
 	return tasks as unknown as TaskControllerInternals;
 }
 
-/** 账本行的 `run` 快照：用例的前置断言都要求它存在，缺了就是夹具写坏。 */
+/** The ledger row's `run` snapshot: every case's precondition requires it, so a missing one means a broken fixture. */
 export function runOf(
 	row: UnifiedTaskRecord,
 	why = "账本行必须带 run 快照",
@@ -188,12 +188,12 @@ export function runOf(
 	return expectDefined(row.run, why);
 }
 
-/** 在册成员（名字写死时用它收窄，避免每处都写一遍前置断言）。 */
+/** Roster members (used to narrow when names are hard-coded, so no site repeats the precondition assertion). */
 export function memberOf(team: Team, name: string): Member {
 	return expectDefined(team.members[name], `前置：${name} 必须在册`);
 }
 
-/** 成功分支收窄：`ok:false` 直接抛，断言面才能读到 `taskId`/`state`/`reactivated`/`outcome`。 */
+/** Success-branch narrowing: `ok:false` throws outright, so assertions can read `taskId`/`state`/`reactivated`/`outcome`. */
 export function okResult<T extends { ok: boolean; message: string }>(
 	result: T,
 	label: string,
@@ -202,7 +202,7 @@ export function okResult<T extends { ok: boolean; message: string }>(
 	return result as Extract<T, { ok: true }>;
 }
 
-/** 工具回执 `content[0]` 的文本（`TextContent | ImageContent` 收窄，非文本按空串处理）。 */
+/** The text of the tool receipt's `content[0]` (narrowing `TextContent | ImageContent`; non-text becomes an empty string). */
 export function firstText(
 	content: string | readonly { type?: string; text?: string }[] | undefined,
 ): string {
@@ -214,7 +214,7 @@ export function firstText(
 		: "";
 }
 
-/** `resumeTasks` 的入参行：内存 pending 的 `cancellation` 不落账本，所以要去掉它。 */
+/** The parameter row of `resumeTasks`: an in-memory pending's `cancellation` is never persisted, so it is dropped here. */
 export function reloadRow(
 	taskId: string,
 	overrides: Partial<PendingEntry> = {},
@@ -230,7 +230,7 @@ export function reloadRow(
 	return rest as ReloadTask;
 }
 
-/** `runTask` 覆写用的两种返回值（`TaskOutcome` 的 failed 也要带空 text）。 */
+/** The two return shapes used when overriding `runTask` (a failed `TaskOutcome` carries an empty text too). */
 export function doneOutcome(text = "完成"): TaskOutcome {
 	return { status: "done", text };
 }
@@ -239,7 +239,7 @@ export function failedOutcome(error: string): TaskOutcome {
 	return { status: "failed", text: "", error };
 }
 
-/** 手造 pending 行转成 `queueTask` 要的 `QueuedTask`（只补宿主侧必填字段）。 */
+/** Turn a hand-made pending row into the `QueuedTask` `queueTask` wants (only the host-required fields are filled in). */
 export function queuedTaskOf(
 	pending: PendingEntry,
 	overrides: Partial<QueuedTask> = {},
@@ -254,7 +254,7 @@ export function queuedTaskOf(
 	} as QueuedTask;
 }
 
-/** 从账本/映射里取行：不存在即失败（收窄 `Map.get` 的 `undefined`）。 */
+/** Get a row from the ledger/map: a missing one is a failure (narrows `Map.get`'s `undefined`). */
 export function mustGet<V>(
 	map: ReadonlyMap<string, V>,
 	key: string,
@@ -263,29 +263,29 @@ export function mustGet<V>(
 	return expectDefined(map.get(key), why);
 }
 
-/** 读盘结果的成功分支（`DiskLedgerRead` 是判别联合，失败态没有 tasks）。 */
+/** The success branch of a disk read (`DiskLedgerRead` is a discriminated union; the failure state has no tasks). */
 export function diskTasks(read: DiskLedgerRead): readonly DiskTaskRecord[] {
 	if (!read.ok) throw new Error(`前置：读盘必须成功，实际失败：${read.reason}`);
 	return read.tasks;
 }
 
-/** 直接喂 `queueTask` 的宽松体：用例把派活行字段一起写进来（旧 mjs 口径），这里剥掉。 */
+/** The loose body fed straight to `queueTask`: cases write dispatch rows with all fields (the old mjs convention), stripped here. */
 export function looseQueuedTask<T = QueuedTask>(input: object): T {
-	// 只补 `cancellation` 默认值，其余字段原样透传：手造 pending 行与 `queueTask` 的入参形态都要照抄用例给的字段。
+	// Only fill in the `cancellation` default and pass every other field through: both hand-made pending rows and `queueTask` arguments copy the fields the case provides.
 	return {
 		cancellation: new AbortController(),
 		...(input as Record<string, unknown>),
 	} as unknown as T;
 }
 
-/** `catch` 到的未知错误收窄为 `Error`（附上锁忙等场景读的 `reason` 字段）。 */
+/** Narrow an unknown error caught by `catch` to `Error` (plus the `reason` field read by lock-busy and similar scenarios). */
 export function asError(caught: unknown): Error & { readonly reason?: string } {
 	if (caught instanceof Error)
 		return caught as Error & { readonly reason?: string };
 	return new Error(String(caught));
 }
 
-/** 手造的 pending 行：用例只填关心的字段；刻意不 `extends QueuedTask`（那侧必填字段与观察面不是一回事）。 */
+/** A hand-made pending row: cases fill in only the fields they care about; deliberately not `extends QueuedTask` (that side's required fields are not the same thing as the observable surface). */
 export interface PendingEntry {
 	taskId: string;
 	target: string;
@@ -306,7 +306,7 @@ export interface PendingEntry {
 	readonly [extra: string]: unknown;
 }
 
-// ---------------------------------------------------------------- 投递观察
+// ---------------------------------------------------------------- delivery observation
 
 export interface DeliveryOptions {
 	taskId?: string;
@@ -332,7 +332,7 @@ export interface ObservedInsert {
 export interface DeliveryObservations {
 	readonly announced: ObservedAnnouncement[];
 	readonly inserts: ObservedInsert[];
-	/** 需要额外盯提示词时由用例挂上来（`runTask` 覆写里记下的原样条目）。 */
+	/** Attached by a case when the prompt itself must be watched (the verbatim entries recorded by the `runTask` override). */
 	prompts?: readonly (ObservedInsert | string)[];
 }
 
@@ -341,9 +341,9 @@ export interface DirObservations {
 	readonly prompts: ObservedInsert[];
 }
 
-// ---------------------------------------------------------------- 账本读写
+// ---------------------------------------------------------------- ledger reads and writes
 
-/** 返工起跑提示的正文判据：早期合并段随提示词带上，最新段由账本 `lastReworkText` 承载且不得两处重复。 */
+/** The body criterion for a rework kickoff prompt: the earlier merged section rides along with the prompt, the latest section lives in the ledger's `lastReworkText` and must not be duplicated. */
 export function reworkPromptReaches(
 	prompt: string,
 	row: UnifiedTaskRecord | undefined,
@@ -354,7 +354,7 @@ export function reworkPromptReaches(
 	return prompt.includes("get_task") && inPrompt !== inLedger;
 }
 
-/** 一条工单的共享夹具：w1 为本部门写者，m_fix 为它的部长。 */
+/** One task's shared fixture: w1 writes for this department, m_fix is its manager. */
 export function buildTeam({
 	paths,
 	team,
@@ -367,10 +367,10 @@ export function buildTeam({
 	saveTeam(paths, team);
 }
 
-/** **整表覆写**（仅用于从零构造账本）；用例只写关心的字段，其余按老 mjs 的「原样写盘」口径补默认。 */
+/** **Whole-table overwrite** (only for building a ledger from scratch); cases write just the fields they care about, the rest defaulted the way the old mjs "write verbatim" convention did. */
 export type LedgerSeed = Omit<Partial<UnifiedTaskRecord>, "state"> & {
 	readonly taskId: string;
-	/** 用例常从别处摊开 `state: string`（旧 mjs 是原样写盘口径），落到盘上再按生命周期收窄。 */
+	/** Cases often spread `state: string` from elsewhere (the old mjs wrote it verbatim); on disk it is narrowed by lifecycle again. */
 	state?: TaskLifecycleState | string;
 };
 
@@ -392,10 +392,10 @@ export function seedLedger(
 }
 
 /**
- * **读改追加**：成员手里已有在跑的头单（`queueTask` 已写下行）时必须用它，
- * 否则会把该行一并抹掉，后续回合被守卫拦成「账本上已没有该工单」。
+ * **Read-modify-append**: it is mandatory when the member already holds a running head task (`queueTask` has written the row),
+ * otherwise that row gets wiped along with everything else and later turns are blocked by the guard as "that task is no longer in the ledger".
  */
-/** 未落盘降级结果里取原因（`applied: true` 时返回 undefined，断言直接比即可）。 */
+/** Take the reason out of a degraded (not persisted) result (`undefined` when `applied: true`, so assertions can compare directly). */
 export function unpersistedReason(
 	result: TaskStoreMutation<unknown> | Error,
 ): string | undefined {
@@ -404,7 +404,7 @@ export function unpersistedReason(
 	return result.applied ? undefined : result.reason;
 }
 
-/** 跑一段「预期必抛」的代码并收窄成错误对象；没抛就 fail，避免用例被静默放过。 */
+/** Run a block that is expected to throw and narrow it into an error object; fail when nothing was thrown so a case is never silently let through. */
 export async function failureOf(
 	run: () => Promise<unknown>,
 	label: string,
@@ -417,7 +417,7 @@ export async function failureOf(
 	throw new Error(`${label}：预期抛错，实际成功返回`);
 }
 
-/** 同步版 `failureOf`：`await` 用不上时的同一口径（没抛就 fail）。 */
+/** The synchronous twin of `failureOf`: same criterion for the places `await` does not fit (fails when nothing is thrown). */
 export function failureOfSync(
 	run: () => unknown,
 	label: string,
@@ -430,14 +430,14 @@ export function failureOfSync(
 	throw new Error(`${label}：预期抛错，实际成功返回`);
 }
 
-/** `TaskRunSnapshot` 的最小可判别快照（sender/generation/acceptedAt 是必填三元）。 */
+/** The smallest discriminable `TaskRunSnapshot` (sender/generation/acceptedAt are the three required fields). */
 export function runSnapshot(
 	parts: Partial<TaskRunSnapshot> & { sessionId?: string } = {},
 ): TaskRunSnapshot {
 	return { sender: "boss", generation: 1, acceptedAt: 1, ...parts };
 }
 
-/** 一条字段齐全的 v2 记录（用例可再就地改字段，每次都是新对象）。 */
+/** A v2 record with every field present (a case may edit fields in place; each call returns a fresh object). */
 export function ledgerRecord(
 	paths: StewardPaths,
 	taskId: string,
@@ -460,7 +460,7 @@ export interface LedgerHeaderView {
 	readonly legacyUnverified: readonly string[];
 }
 
-/** 盘上 v2 账本原始头的只读视图（判「落没落盘」用：不参与写入、不合并旧包）。 */
+/** A read-only view of the raw v2 ledger header on disk (for judging "persisted or not": never written, never merged with a legacy package). */
 export function ledgerHeader(paths: StewardPaths): LedgerHeaderView {
 	const parsed = JSON.parse(readFileSync(paths.tasks, "utf8")) as {
 		tasks?: readonly UnifiedTaskRecord[];
@@ -487,7 +487,7 @@ export function ledgerIds(paths: StewardPaths): string[] {
 	return [...readTaskLedger(paths).keys()];
 }
 
-/** 读账本的原始字节：用 `Buffer.equals` 比较，`===` 比的是引用、永远为假。 */
+/** The ledger's raw bytes: compare with `Buffer.equals`, since `===` compares references and is always false. */
 export function ledgerBytes(paths: StewardPaths): Buffer | undefined {
 	return existsSync(paths.tasks) ? readFileSync(paths.tasks) : undefined;
 }
@@ -505,9 +505,9 @@ export function sha256(file: string): string {
 }
 
 /**
- * 造「真写盘失败」：`writeTaskLedger` 走 `writeJsonAtomic`，先写 `${path}.${pid}.tmp` 再 rename。
- * 先把 tmp 路径建成目录，写临时文件必 EISDIR/EACCES，而**读账本仍然正常** —— 这条才是写坏，
- * 换成把 `tasks.json` 变目录会先撞读坏（那是 E1 的场景）。
+ * Build a "real write failure": `writeTaskLedger` goes through `writeJsonAtomic`, writing `${path}.${pid}.tmp` then renaming.
+ * Turning the tmp path into a directory first makes the temp write fail with EISDIR/EACCES while **reading the ledger keeps working** — that is the write-broken case;
+ * replacing `tasks.json` with a directory instead would hit the read-broken case first (which is E1's scenario).
  */
 export function breakLedgerWrite(paths: StewardPaths): () => void {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
@@ -516,7 +516,7 @@ export function breakLedgerWrite(paths: StewardPaths): () => void {
 	return () => rmSync(tmp, { force: true, recursive: true });
 }
 
-/** 隔离返工需要真 worktree：一次性 git 仓库 + 与 `freshProject` 同形的 paths/team。 */
+/** Isolated rework needs a real worktree: a throwaway git repository plus paths/team shaped like `freshProject`'s. */
 export function freshGitProject(tag: string): LedgerFixture {
 	const dir = freshGitRepo(tag);
 	const paths = stewardPaths(dir);
@@ -524,7 +524,7 @@ export function freshGitProject(tag: string): LedgerFixture {
 	return { dir, paths, team: loadTeam(paths) };
 }
 
-/** 建一个一次性 git 仓库（带一次提交与一个分支），退出时自动清理。 */
+/** Create a throwaway git repository (one commit and one branch) that cleans itself up on exit. */
 function freshGitRepo(tag: string): string {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
@@ -543,9 +543,9 @@ function freshGitRepo(tag: string): string {
 	return dir;
 }
 
-// ---------------------------------------------------------------- 假 rack
+// ---------------------------------------------------------------- fake rack
 
-/** 用不阻塞事件循环的假回复顶掉真实 rack，测试只关心账本路径。 */
+/** Replace the real rack with a fake reply that does not block the event loop; tests only care about the ledger path. */
 export function stubPool(raw: StewardRuntime | RuntimeInternals): void {
 	const runtime = runtimeInternals(raw as StewardRuntime);
 	runtime.pool.say = async () => {};
@@ -554,7 +554,7 @@ export function stubPool(raw: StewardRuntime | RuntimeInternals): void {
 	runtime.pool.runTask = async () => ({ status: "done", text: "完成" });
 }
 
-// ---------------------------------------------------------------- 跨进程锁
+// ---------------------------------------------------------------- cross-process lock
 
 export interface HeldLock {
 	readonly ok: boolean;
@@ -562,9 +562,9 @@ export interface HeldLock {
 }
 
 /**
- * 另一进程用 `BEGIN EXCLUSIVE` 真正占住项目状态锁。
+ * Another process really holds the project state lock with `BEGIN EXCLUSIVE`.
  *
- * 子进程不跑 `ensureDirs`：锁目录得先由本进程建出来，否则 `DatabaseSync` 直接 ENOENT。
+ * The child does not run `ensureDirs`: this process must create the lock directory first, or `DatabaseSync` fails with ENOENT.
  */
 export async function holdLockElsewhere(
 	paths: StewardPaths,
@@ -603,15 +603,15 @@ export function probeScript(name: string): string {
 	return fileURLToPath(new URL(`./_ledger-probes/${name}`, import.meta.url));
 }
 
-/** 锁忙快路径：重试预算归零，用例不必真等 500ms。 */
+/** Lock-busy fast path: the retry budget starts at zero so a case never really waits 500ms. */
 export const NO_RETRY: Readonly<{ attempts: number; intervalMs: number }> = {
 	attempts: 0,
 	intervalMs: 0,
 };
 
-// ---------------------------------------------------------------- 投递观察
+// ---------------------------------------------------------------- delivery observation
 
-/** 抓投递结果：boss 直投与成员直投分开记，路由断言才有得看。 */
+/** Capture delivery results: boss-direct and member-direct are recorded separately so routing assertions have something to look at. */
 export function observeDelivery(
 	raw: StewardRuntime | RuntimeInternals,
 ): DeliveryObservations {
@@ -629,8 +629,8 @@ export function observeDelivery(
 }
 
 /**
- * 返工正文的可能落点：要么并进批量插入的消息（`pool.insert`），要么成为返工回合的 prompt（`pool.runTask`）。
- * 两种都算「投递到位」，但必须恰好一次 —— 未落盘时一次都不能有。
+ * The possible landing spots of a rework body: merged into the batch-inserted message (`pool.insert`) or turned into the rework turn's prompt (`pool.runTask`).
+ * Both count as "delivered", but exactly once — and not even once when nothing was persisted.
  */
 export function assertTalkDelivered(
 	observations: {
@@ -652,7 +652,7 @@ export function assertUnregisteredDone(
 	{ extraText }: { extraText?: string } = {},
 ): string {
 	const { announced, inserts } = observations;
-	// 越级 critical 还会额外抄送部长一条，所以只数 done 回执本身。
+	// A cross-level critical also copies the manager, so only the done receipt itself is counted.
 	const delivered = [
 		...announced.map((a) => a.text),
 		...inserts.map((i) => i.text),
@@ -707,7 +707,7 @@ export function assertNotSettled(observations: DeliveryObservations): void {
 		...observations.announced.map((a) => a.opts),
 		...observations.inserts.map((i) => i.opts),
 	].filter((o): o is DeliveryOptions => o !== undefined);
-	// 走成员直投时 settle 由 waitBarriers 收，这里以 boss 直投的 opts 或整体无 opts 为判据。
+	// On member-direct delivery settle is collected by waitBarriers, so the criterion here is boss-direct opts or no opts at all.
 	const settles = opts.filter((o) => o.settlesTask === true);
 	expect(
 		observations.announced.length === 0 || settles.length === 0,
@@ -719,7 +719,7 @@ export interface ObservedInsertWithOpts extends ObservedInsert {
 	readonly opts?: DeliveryOptions | undefined;
 }
 
-/** 统一的「未登记 done 回执」行：只填路由与账本必需的字段。 */
+/** The uniform "unregistered done receipt" row: only the fields routing and the ledger require. */
 export function noopRow(
 	paths: StewardPaths,
 	{
@@ -745,11 +745,11 @@ export function noopRow(
 	};
 }
 
-// ---------------------------------------------------------------- 现场观察
+// ---------------------------------------------------------------- site observation
 
 /**
- * 把投递/回合与「投递那一刻成员所在的目录」一起记下来。
- * `stubPool` 已经把 `insert`/`runTask` 换成桩函数，这里在桩上再套一层，只观察不改行为。
+ * Record deliveries/turns together with "the directory the member was in at delivery time".
+ * `stubPool` has already replaced `insert`/`runTask` with stubs; this wraps the stubs one more layer to observe without changing behaviour.
  */
 export function observeDirs(
 	raw: StewardRuntime | RuntimeInternals,
@@ -770,7 +770,7 @@ export function observeDirs(
 	return { inserts, prompts };
 }
 
-/** 手造「活回合」的 pending：账本行是 active、本进程这条 pending 已 started（可带 dirReady）。 */
+/** A hand-made "live turn" pending: the ledger row is active and this process's pending is already started (optionally with dirReady). */
 export function liveRoundPending(
 	taskId: string,
 	wtRec: Pick<WorktreeRecord, "path" | "createdAt"> | undefined,
@@ -798,8 +798,8 @@ export function liveRoundPending(
 }
 
 /**
- * 竞态一的栅栏：把 `syncMemberContext` 卡住，撑开「已登记、还没入队」的真实 await 窗口。
- * 第一条 talk 走进这个窗口后，第二条 talk 才可能撞上「内存没有 pending」的旧状态。
+ * Fence for race one: block `syncMemberContext` to open the real await window between "already registered" and "not yet queued".
+ * Only after the first talk walks into that window can the second talk hit the stale "no in-memory pending" state.
  */
 export function fenceSyncMemberContext(
 	raw: StewardRuntime | RuntimeInternals,
@@ -820,7 +820,7 @@ export function fenceSyncMemberContext(
 	return { entered: entered.promise, release: () => release.resolve() };
 }
 
-/** 路径是否为目录（副作用零：仅 stat）。 */
+/** Whether the path is a directory (zero side effects: stat only). */
 export function statIsDir(path: string): boolean {
 	try {
 		return statSync(path).isDirectory();
@@ -829,7 +829,7 @@ export function statIsDir(path: string): boolean {
 	}
 }
 
-/** 铺一个「A 已交卷待验收、成员正被 B 占在 B 的 worktree」的现场；返回 B 的闸门。 */
+/** Stage a site where "A has submitted and awaits review while the member is occupied by B in B's worktree"; returns B's gate. */
 export async function parkCompletedAAndBusyB(
 	fixture: LedgerFixture,
 	rt: RuntimeInternals,
@@ -894,7 +894,7 @@ export async function parkCompletedAAndBusyB(
 	return { bGate, aEntered, runs, wtA };
 }
 
-/** 一轮 `runTask` 的现场快照（测试里逐轮记录，最后整体对账）。 */
+/** A snapshot of one `runTask` round (recorded turn by turn in the test, then reconciled as a whole). */
 export interface RunRecord {
 	readonly name: string;
 	readonly prompt: string;
@@ -904,23 +904,23 @@ export interface RunRecord {
 
 export type ObservedRun = RunRecord & { readonly index: number };
 
-/** 账本行快照（`structuredClone` 出来的纯数据副本）。 */
+/** A ledger row snapshot (a plain data copy produced by `structuredClone`). */
 export type LedgerRow = UnifiedTaskRecord;
 
-/** `waitBarriers.intercept` 的入参记录。 */
+/** Recorded arguments of `waitBarriers.intercept`. */
 export interface InterceptRecord {
 	readonly owner: string;
 	readonly opts: Parameters<WaitBarrierManager["intercept"]>[1];
 }
 
-/** `onViz` 回调事件。 */
+/** `onViz` callback events. */
 export type VizEvent = Parameters<
 	NonNullable<StewardRuntimeOptions["onViz"]>
 >[0];
 
-// ---------------------------------------------------------------- 两侧同读
+// ---------------------------------------------------------------- both sides read the same ledger
 
-/** `content` 是文本/图片联合数组：账本断言只关心文本条目，图片条目按空串占位保持顺序稳定。 */
+/** `content` is a text/image union array: ledger assertions only care about text entries; image entries become empty strings to keep order stable. */
 function textContent(
 	content: readonly { readonly type: string; readonly text?: string }[],
 ): { readonly text: string }[] {
@@ -941,8 +941,8 @@ export interface LedgerSide {
 }
 
 /**
- * 同一份账本两侧一起读：前台走真 `StewardRuntime`（启动告警 + boss `get_task`），
- * rack 走成员侧同一入口 `readMemberTasksFromDisk`。返回两侧的可见判定供一致性断言复用。
+ * Read the same ledger from both sides: the front desk uses a real `StewardRuntime` (startup warnings + boss `get_task`),
+ * the rack uses the member-side entry point `readMemberTasksFromDisk`. Returns both sides' visibility verdicts for consistency assertions.
  */
 export async function readLedgerOnBothSides(
 	tag: string,
@@ -955,7 +955,7 @@ export async function readLedgerOnBothSides(
 		typeof ledger === "string" ? undefined : ledger.assignedText;
 	const fixture = freshProject(tag);
 	buildTeam(fixture);
-	// 按**文件角色**铺场景：只主格式（仅 tasks.json）、只旧包（仅 assigned-tasks.json）、两者同存（两份都写）。
+	// Stage by **file role**: main format only (tasks.json only), legacy package only (assigned-tasks.json only), both present (write both).
 	if (tasksText !== undefined)
 		writeFileSync(fixture.paths.tasks, tasksText, "utf8");
 	if (assignedText !== undefined)
@@ -994,7 +994,7 @@ export async function readLedgerOnBothSides(
 	};
 }
 
-/** 两侧对同一坏账本的共同判据：都点名「Task ledger is corrupt」、都复述同一原因片段，且都没改动原文件。 */
+/** The shared criterion both sides apply to the same corrupt ledger: both name "Task ledger is corrupt", both repeat the same reason fragment, and neither modifies the original file. */
 export function assertBothDiagnose(
 	side: LedgerSide,
 	reasonFragment: string,
@@ -1028,7 +1028,7 @@ export function assertBothDiagnose(
 		!side.rackText.includes("No unclosed tasks."),
 		`${label}：rack 侧不得把损坏读成「暂无任务」：${side.rackText}`,
 	).toBeTruthy();
-	// 第二条独立判据：诊断必须点名坏账本文件路径（不依赖任何固定句式，文案改写也不会恒真）。
+	// Second independent criterion: the diagnostic must name the corrupt ledger file path (no fixed phrasing, so rewording the copy can never make it vacuously true).
 	expect(
 		side.rackText.includes(side.fixture.paths.tasks),
 		`${label}：rack 侧诊断必须点名坏账本路径 ${side.fixture.paths.tasks}：${side.rackText}`,
@@ -1043,9 +1043,9 @@ export function assertBothDiagnose(
 	).toBeTruthy();
 }
 
-// ---------------------------------------------------------------- 旧包快照族
+// ---------------------------------------------------------------- legacy snapshot family
 
-/** 铺 500 行「已被压缩裁剪」的结单历史：`t-pruned` 那条已被裁掉，没有任何终结证据。 */
+/** Stage 500 already-compaction-trimmed close-history rows: the `t-pruned` row has been trimmed away, leaving no terminal evidence at all. */
 export function prunedHistoryRows(
 	count: number,
 	settledIds: readonly string[] = [],
@@ -1083,8 +1083,8 @@ export function prunedHistoryRows(
 }
 
 /**
- * 按 v2 账本格式铺现场（`legacyMigrated` 缺省为不写）。
- * v2 头的「已迁移名单」决定旧包里同名记录还算不算权威，两侧断言必须喂同一份。
+ * Stage the site in the v2 ledger format (`legacyMigrated` defaults to not written).
+ * The v2 header's "migrated names" decide whether a same-named record in the legacy package is still authoritative; both sides' assertions must be fed the same one.
  */
 export function snapshotV2Ledger(
 	tasks: readonly unknown[],
@@ -1093,7 +1093,7 @@ export function snapshotV2Ledger(
 	return `${JSON.stringify({ version: 2, tasks, ...(migrated === undefined ? {} : { legacyMigrated: migrated }) }, null, 2)}\n`;
 }
 
-/** 按旧 `assigned-tasks.json` 格式铺现场。 */
+/** Stage the site in the old `assigned-tasks.json` format. */
 export function snapshotLegacyPackage(tasks: readonly unknown[]): string {
 	return `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
 }
@@ -1108,7 +1108,7 @@ export interface SnapshotFront {
 	readonly text: string;
 }
 
-/** 起一个真前台读同一份磁盘快照，取「启动告警 + boss get_task 回执 + 运行时」三样。 */
+/** Start a real front desk reading the same disk snapshot and take the three pieces: startup warnings + boss get_task receipt + runtime. */
 export async function openSnapshotFront(
 	dir: string,
 	sessionId: string,
@@ -1146,12 +1146,12 @@ export async function stopSnapshotFront(front: SnapshotFront): Promise<void> {
 	front.rt.stop();
 }
 
-/** 按 v1 旧运行快照格式铺现场（无 `assigned-tasks.json`：只考验主快照，不与旧包场景混淆）。 */
+/** Stage the site in the v1 legacy run-snapshot format (no `assigned-tasks.json`: exercises the main snapshot only, not mixed with legacy-package scenarios). */
 export function snapshotV1Ledger(tasks: readonly unknown[]): string {
 	return `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
 }
 
-/** 只对 `LegacyAssignedRead` 的三种形态做断言用：把不可读判定写成布尔，避免用例里到处 `status ===`。 */
+/** Used only to assert the three shapes of `LegacyAssignedRead`: turn the unreadable verdict into a boolean so cases need not scatter `status ===`. */
 export function legacyReadBroken(
 	read: LegacyAssignedRead | undefined,
 ): boolean {
@@ -1159,8 +1159,8 @@ export function legacyReadBroken(
 }
 
 /**
- * 等子进程写出某个信号文件（三件事必须同时做到，否则用例会挂死到全局超时或把失败读成「环境慢」）：
- * 子进程早退立刻报错、等不到按 deadline 报错、报错能区分「先死了 / 启动慢 / 写错路径」。
+ * Wait for a child process to write a signal file (three things must all hold, or cases hang until the global timeout or misread a failure as "slow environment"):
+ * report at once when the child exits early, report against the deadline when it never comes, and distinguish "died first / slow start / wrote the wrong path".
  */
 export async function waitForChildFile(
 	path: string,
@@ -1187,7 +1187,7 @@ export async function waitForChildFile(
 	return readFileSync(path, "utf8");
 }
 
-/** 起一个真子进程（探针）跑外部脚本：与 `spawnProbe` 同源，但保留原始 `child` 便于挂 exit 监听。 */
+/** Start a real child process (probe) running an external script: same origin as `spawnProbe`, but keeps the raw `child` so an exit listener can be attached. */
 export function spawnChild(
 	script: string,
 	args: readonly string[],
@@ -1197,7 +1197,7 @@ export function spawnChild(
 	});
 }
 
-/** 探针目录的绝对路径（供需要 `cwd`/日志定位的用例使用）。 */
+/** The probe directory's absolute path (for cases that need `cwd`/log location). */
 export function probeDir(): string {
 	return dirname(probeScript("hold-state-lock.probe.ts"));
 }

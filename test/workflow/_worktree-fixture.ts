@@ -1,9 +1,9 @@
 /**
- * worktree 巨域共享夹具：真 git 仓库、跨进程探针、env 覆写与回收。
+ * Shared fixture for the worktree mega-domain: real git repositories, cross-process probes, env overrides and reclamation.
  *
- * 全部跨进程剧本都在 `_worktree-probes/*.probe.ts`：由 `spawnProbe`（`--experimental-strip-types`
- * + `test/helpers/ts-loader.mjs`）直接跑最新 `src/` 源码，**不存在任何编译产物目录**，
- * 因此也彻底去掉了旧 runner 的 `STEWARD_UNIT_BUILD`。
+ * Every cross-process scenario lives in `_worktree-probes/*.probe.ts`: run by `spawnProbe` (`--experimental-strip-types`
+ * plus `test/helpers/ts-loader.mjs`) straight against the latest `src/` sources, **with no build output directory at all**,
+ * which is why the old runner's `STEWARD_UNIT_BUILD` is gone for good.
  */
 
 import { type ChildProcess, execFileSync } from "node:child_process";
@@ -30,11 +30,11 @@ import { trackChild, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 export { freshProject, trackChild, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 export { fixtureTeam, hireApproved } from "../helpers/team-factory.ts";
 
-/** 无头等待的默认上界，与旧 `waitForChildFile` 默认值一致。 */
+/** Default upper bound for headless waits, matching the old `waitForChildFile` default. */
 const DEFAULT_WAIT_MS = 12_000;
 const STALL_REPORT_MS = 20;
 
-/** 干净 git 仓库（`withGit=false` 时只落一个 README，用来造「非 git 仓库」现场）。 */
+/** A clean git repository (`withGit=false` drops just a README, for staging the "not a git repository" site). */
 export function freshRepo(tag: string, withGit = true): string {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
@@ -50,12 +50,12 @@ export function freshRepo(tag: string, withGit = true): string {
 }
 
 /**
- * 等子进程写出某个信号文件。
+ * Wait for a child process to write a signal file.
  *
- * 三件事必须同时做到，否则用例会挂死到全局超时、或者把失败读成「环境慢」：
- * 1. 子进程早退（退出码/信号）立刻报错，带上已缓存的 stderr 与还剩多少预算；
- * 2. 等不到文件时按 deadline 报错，绝不 `while (!existsSync(...))` 无界自旋；
- * 3. 报错能区分「子进程先死了」「启动慢没赶上」「写错路径」三类现场。
+ * Three things must all hold, or cases hang until the global timeout or misread a failure as a "slow environment":
+ * 1. a child that exits early (exit code/signal) reports at once, with the buffered stderr and the remaining budget;
+ * 2. when the file never shows up it reports against the deadline, never unbounded-spinning with `while (!existsSync(...))`;
+ * 3. the error distinguishes "the child died first", "the start was too slow" and "the wrong path was written".
  */
 export async function waitForChildFile(
 	path: string,
@@ -70,8 +70,8 @@ export async function waitForChildFile(
 		seenExit = `${signal ? `signal=${signal}` : `code=${code}`}`;
 	};
 	child.once("exit", onExit);
-	// stderr 只在这里收集，用于失败诊断。挂上 data 监听后流保持流动，
-	// 子进程崩溃前写的最后一行才不会丢（否则诊断会变成空串）。
+	// stderr is collected only here, for failure diagnosis. A data listener keeps the stream flowing,
+	// so the last line the child wrote before crashing is not lost (otherwise the diagnosis becomes an empty string).
 	const stderrChunks: string[] = [];
 	const onStderr = (chunk: unknown) => {
 		stderrChunks.push(String(chunk));
@@ -97,7 +97,7 @@ export async function waitForChildFile(
 	}
 }
 
-/** 等一个「没有归属子进程」的信号文件（前台 rack 交接、FIFO 之类由别的进程推进的场景）。 */
+/** Wait for a signal file that has no owning child process (scenarios advanced by another process, like a front-desk rack handover or a FIFO). */
 export async function waitForFile(path: string, options: { timeoutMs?: number; label?: string } = {}): Promise<string> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_MS;
 	const label = options.label ?? path;
@@ -110,7 +110,7 @@ export async function waitForFile(path: string, options: { timeoutMs?: number; l
 	return readFileSync(path, "utf8");
 }
 
-/** 子进程现场描述：活着就报 pid 与终止状态，死了带退出码、信号与 stderr 尾行。 */
+/** Describe a child's site: report pid and termination state while alive; on death carry the exit code, signal and stderr tail lines. */
 function describeChild(child: ChildProcess, stderr: string, path: string): string {
 	const text = stderr.trim();
 	const tail = text ? `\n  子进程 stderr（尾 800 字）：${text.slice(-800)}` : "\n  子进程 stderr 为空";
@@ -121,9 +121,9 @@ function describeChild(child: ChildProcess, stderr: string, path: string): strin
 }
 
 /**
- * 用例内临时覆写环境变量：同步/异步回调都支持，结束（含抛错）必还原。
+ * Temporarily override environment variables inside a case: both sync and async callbacks are supported, and the variables are always restored at the end (errors included).
  *
- * 同步段一律走这里，别手写 save/restore：漏一处就会污染同文件后续用例（Vitest 同文件顺序执行）。
+ * Sync sections always go through here, never hand-written save/restore: one missed spot pollutes later cases in the same file (Vitest runs a file sequentially).
  */
 export function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => T): T {
 	const saved = new Map<string, string | undefined>();
@@ -152,7 +152,7 @@ export function withEnv<T>(overrides: Record<string, string | undefined>, fn: ()
 	return result;
 }
 
-/** `mkfifo` 是否可用：没有它造不出「判读卡在 open 上」的暂停点。 */
+/** Whether `mkfifo` is available: without it there is no pause point where a read blocks on open. */
 export function hasMkfifo(): boolean {
 	try {
 		execFileSync("mkfifo", ["--help"], { stdio: "ignore" });
@@ -164,13 +164,13 @@ export function hasMkfifo(): boolean {
 
 
 // ---------------------------------------------------------------------------
-// 内部视图：用例要直接驱动不做成公开方法的内部路径
+// Internal view: cases drive internal paths that were never turned into public methods
 // ---------------------------------------------------------------------------
 
 /**
- * runtime 内部句柄。worktree 巨域有一批用例必须按协调器口径驱动
- * （isolateFor / bind / settle / isBound、成员交付、任务控制器、主目录写者互斥），
- * 这些在 TS 里都是 private，集中在这里一次断言，13 个用例文件不再各写一份 `as unknown as`。
+ * Runtime internal handles. A batch of cases in the worktree mega-domain must be driven through the coordinator's view
+ * (isolateFor / bind / settle / isBound, member delivery, task controller, main-directory writer mutex);
+ * these are all private in TS, so they are asserted once here and the 13 case files no longer each write their own `as unknown as`.
  */
 export interface RuntimeInternals {
 	worktrees: WorktreeCoordinator;
@@ -178,8 +178,8 @@ export interface RuntimeInternals {
 	tasks: TaskController;
 	mainWriterMember: string | undefined;
 	/**
-	 * `StewardRuntime.isolateFor` 是私有方法，但用例要直接验证「该不该隔离」这一层裁决，
-	 * 这里按它在类里的真实签名（缺省 verdict 由 runtime 自己算）如实声明。
+	 * `StewardRuntime.isolateFor` is private, but cases must verify the "should it isolate" verdict layer directly,
+	 * so it is declared faithfully with its real signature in the class (the default verdict is computed by the runtime itself).
 	 */
 	isolateFor(
 		taskId: string,
@@ -192,7 +192,7 @@ export interface RuntimeInternals {
 
 export const internals = (rt: StewardRuntime): RuntimeInternals => rt as unknown as RuntimeInternals;
 
-/** rack 进程内部登记（`spawned` 成员集合、成员 → 目录）。 */
+/** Registration inside the rack process (`spawned` member set, member -> directory). */
 export interface RackInternals {
 	spawned: Set<string>;
 	dirs: Map<string, { cwd: string }>;
@@ -200,7 +200,7 @@ export interface RackInternals {
 
 export const rackInternals = (rack: RackProcess): RackInternals => rack as unknown as RackInternals;
 
-/** rack 池内部登记（成员 → 目录、成员 → rack）。 */
+/** Registration inside the rack pool (member -> directory, member -> rack). */
 export interface PoolInternals {
 	memberDirs: Map<string, { cwd: string }>;
 	rackFor(member: string): RackProcess;
@@ -209,42 +209,42 @@ export interface PoolInternals {
 export const poolInternals = (pool: RackPool): PoolInternals => pool as unknown as PoolInternals;
 
 // ---------------------------------------------------------------------------
-// 探针剧本入口
+// Probe script entry points
 // ---------------------------------------------------------------------------
 
 const PROBE_DIR = fileURLToPath(new URL("./_worktree-probes/", import.meta.url));
 const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 
-/** 探针文件的绝对路径。 */
+/** A probe file's absolute path. */
 export const probePath = (name: string): string => join(PROBE_DIR, name);
 
-/** 给 git hook 之类「不能起 JS 进程」的现场拼一条带 loader 的 node 命令行。 */
+/** Build a node command line carrying the loader, for sites like git hooks that "cannot start a JS process". */
 export function stripTypesProbeCommand(name: string, args: string[]): string {
 	return [process.execPath, "--experimental-strip-types", "--import", LOADER, probePath(name), ...args]
 		.map((part) => `'${part.replaceAll("'", "'\\''")}'`)
 		.join(" ");
 }
 
-/** 起一个探针，并把「超时 reject」兜住：用例只等 close 时不会留下未处理拒绝。 */
+/** Start a probe and catch the "timeout reject": a case that only awaits close leaves no unhandled rejection behind. */
 function startProbe(name: string, args: string[], env: Record<string, string> = {}, timeoutMs = 60_000): Probe {
 	const probe = spawnProbe(probePath(name), { args, env, timeoutMs });
 	probe.done.catch(() => {});
 	return probe;
 }
 
-/** 建树子进程：`createWorktree` 结果写进 stdout（父进程按它断言，不靠退出码猜）。 */
+/** Create-worktree child: the `createWorktree` result goes to stdout (the parent asserts on it instead of guessing from the exit code). */
 export const spawnCreateWorktreeProbe = (root: string, taskId = "t-race"): Probe =>
 	startProbe("create-worktree.probe.ts", [root], { PI_WT_TASK_ID: taskId });
 
-/** 两个子进程站到起跑线再放闸的建树探针（`ready-<tag>` → `go` → `out-<tag>`）。 */
+/** Create-worktree probe where two children line up then the gate opens (`ready-<tag>` -> `go` -> `out-<tag>`). */
 export const spawnGatedCreateWorktreeProbe = (root: string, tag: string): Probe =>
 	startProbe("gated-create-worktree.probe.ts", [root, tag], { PI_WT_TASK_ID: "t-seize" });
 
-/** prune 探针：结果 JSON 写进 outFile。 */
+/** Prune probe: the result JSON is written to outFile. */
 export const spawnPruneProbe = (root: string, outFile: string, env: Record<string, string> = {}): Probe =>
 	startProbe("prune.probe.ts", [root, outFile], env);
 
-/** 独占锁持有者：`acquireProjectLock(lock, "exclusive", 0)` → 写 signal → 等 ack → 释放。 */
+/** Exclusive lock holder: `acquireProjectLock(lock, "exclusive", 0)` -> write signal -> wait ack -> release. */
 export const spawnBusyLockProbe = (lock: string, signal: string, ack: string): Probe =>
 	startProbe("busy-lock.probe.ts", [lock, signal, ack]);
 
@@ -259,7 +259,7 @@ export function spawnDeptWorktreeProbe(cwd: string, department = "研发部"): P
 	return startProbe("dept-worktree.probe.ts", [cwd, department]);
 }
 
-/** 跑一个探针并把它写在 stdout 的 JSON 解析出来（失败时带上真实 stderr）。 */
+/** Run a probe and parse the JSON it wrote to stdout (carrying the real stderr on failure). */
 export async function probeJson<T>(probe: Probe): Promise<T> {
 	const result = await probe.done;
 	try {
@@ -269,35 +269,35 @@ export async function probeJson<T>(probe: Probe): Promise<T> {
 	}
 }
 
-/** 部门主分支懒建探针（单进程）：结果即 `ensureDepartmentWorktree` 的回执字段。 */
+/** Department main-branch lazy-create probe (single process): the result is `ensureDepartmentWorktree`'s receipt fields. */
 export const runDeptWorktreeProbe = async (cwd: string, department = "研发部"): Promise<DeptWorktreeResult> =>
 	probeJson<DeptWorktreeResult>(spawnDeptWorktreeProbe(cwd, department));
 
-/** 旧占位时间既超龄、又保证占位里的活 pid 确实是复用的（见源用例注释：整轮跑久后本进程不比占位新）。 */
+/** The old placeholder timestamp is both stale and guaranteed to be older than this process, so the live pid inside really is reused (see the source case's note: after a long run this process is not newer than the placeholder). */
 export const staleClaimTime = (): number =>
 	Math.min(Date.now() - 11 * 60_000, Date.now() - process.uptime() * 1000 - 120_000) / 1000;
 
-/** 占位文件路径（`.<taskId>.claim` 同款后缀）。 */
+/** The placeholder file path (same `.<taskId>.claim` suffix). */
 export const claimPath = (root: string, taskId: string): string => `${wt.worktreePath(root, taskId)}.claim`;
 
 /**
- * 两段测试暂停点（判完→夺权、搬完→还回）的硬上界。子进程等父进程 ack 最多等这么久，
- * 超时即失败——绝不允许无界等待；父进程侧另有自己的 `waitForChildFile` 预算。
+ * Hard upper bound for the two test pause points (judged-then-seize, moved-then-return). A child waits at most this long for the parent's ack,
+ * and timing out is a failure — unbounded waits are never allowed; the parent side has its own `waitForChildFile` budget as well.
  */
 export const SEIZE_GATE_BUDGET_MS = 20_000;
 
 /**
- * 造一个「已判陈旧、正停在夺权窗口里」的子进程现场。
+ * Stage a child process that is "already judged stale and is parked inside the seize window".
  *
- * 父进程一律靠子进程写出的信号文件决定动手时机：固定 sleep 在宿主负载高、node 冷启慢时会错过窗口，
- * `bootDelayMs` 只改测试脚本自己的启动节奏（模拟冷启/负载），不影响被测算代码。
- * `mode: "crash"` 造「读模块前就炸」的现场（校验失败诊断里真带 stderr）。
+ * The parent always decides when to act from a signal file the child writes: a fixed sleep misses the window under host load or a slow node cold start,
+ * `bootDelayMs` only changes the test script's own startup pacing (simulating a cold start/load) and never affects the code under test.
+ * `mode: "crash"` stages "explode before the module is read" (so the validation-failure diagnosis really carries stderr).
  */
 export function spawnSeizeChild(
 	dir: string,
 	options: { bootDelayMs?: number; claimDelayMs?: number; restoreDelayMs?: number; mode?: "create" | "crash"; taskId?: string; outFile: string },
 ): { child: ChildProcess; signalFile: string; ackFile: string; restoreSignalFile: string; restoreAckFile: string } {
-	// 两段暂停点都是握手：子进程先写 signal 报「我已停在窗口里」，父进程摆好现场后写 ack 才继续。
+	// Both pause points are handshakes: the child writes a signal saying "I am parked in the window", and only continues once the parent has staged the site and written ack.
 	const signalFile = join(dir, "seize-signal");
 	const ackFile = join(dir, "seize-ack");
 	const restoreSignalFile = join(dir, "seize-restore-signal");
@@ -321,26 +321,26 @@ export function spawnSeizeChild(
 	return { child: probe.child, signalFile, ackFile, restoreSignalFile, restoreAckFile };
 }
 
-/** 父进程确认：窗口里要放的现场已经摆好，子进程可以继续了。 */
+/** Parent confirmation: the site to stage inside the window is ready, the child may continue. */
 export const ackSeize = (path: string): void => {
 	writeFileSync(path, "1");
 };
 
-/** 子进程侧公共尾巴：抢树的结果无论成败都写进 outFile，父进程按它断言而不是靠退出码猜。 */
+/** The child side's common tail: the worktree-race result goes to outFile whether it succeeded or failed, and the parent asserts on it rather than guessing from the exit code. */
 export const seizeBody = (taskId: string): string => `createWorktree({ root: dir, taskId: ${JSON.stringify(taskId)} })`;
 
 /**
- * 预算只有**一个**绝对截止时间（`deadlineAt`）：ready 与 rackReady 两段共享它，
- * 子进程的放行门也从它算剩余时间。各段各开一份预算，最坏能把一条用例拖成两倍。
+ * There is only **one** absolute deadline (`deadlineAt`) for the budget: the ready and rackReady phases share it,
+ * and the child's release gate derives its remaining time from it too. Giving each phase its own budget can drag a case to twice as long at worst.
  */
 export const RACK_FIXTURE_BUDGET_MS = 45_000;
 /**
- * 单条用例的看门狗必须比整段预算更长，否则预算耗尽时会先被看门狗截成「用例超时」，
- * 把「夹具启动慢」伪装成死循环，还丢掉带 pid/stderr 的精确诊断。
+ * A single case's watchdog must be longer than the whole budget, or an exhausted budget is first cut by the watchdog into "case timed out",
+ * disguising "slow fixture startup" as an infinite loop and losing the precise diagnosis with pid/stderr.
  */
 export const RACK_FIXTURE_WATCHDOG_MS = RACK_FIXTURE_BUDGET_MS * 2;
 
-/** 按 holder 的同一个绝对截止时间等信号文件：剩余预算由 `waitForChildFile` 自己结算。 */
+/** Wait for a signal file on the holder's same absolute deadline: `waitForChildFile` settles the remaining budget itself. */
 export const waitForHolderFile = (holder: CheckoutHolder, path: string, label: string): Promise<string> =>
 	waitForChildFile(path, holder.child, { timeoutMs: Math.max(0, holder.deadlineAt - Date.now()), label });
 
@@ -355,9 +355,9 @@ export interface CheckoutHolder {
 }
 
 /**
- * 起一个前台子进程把 checkout 交给它的 rack：交接由 ready / rackReady / startRack 三个文件推进，
- * 句柄与清理都归调用方（各用例各造一次现场，互不影响）。
- * `budgetMs` 只供负控用例缩短（验证预算耗尽的诊断）；默认 `RACK_FIXTURE_BUDGET_MS`。
+ * Start a front-desk child process that hands the checkout to its rack: the handover advances through the ready / rackReady / startRack files,
+ * and the handle and cleanup belong to the caller (each case stages its own site with no interference).
+ * `budgetMs` is only shortened by negative-control cases (verifying the budget-exhausted diagnosis); it defaults to `RACK_FIXTURE_BUDGET_MS`.
  */
 export function spawnCheckoutHolder(dir: string, budgetMs = RACK_FIXTURE_BUDGET_MS): CheckoutHolder {
 	const paths = stewardPaths(dir);
@@ -370,23 +370,23 @@ export function spawnCheckoutHolder(dir: string, budgetMs = RACK_FIXTURE_BUDGET_
 		rackReady: join(paths.root, "worktree-rack-ready"),
 		startRack: join(paths.root, "worktree-start-rack"),
 	};
-	// 整段等待的同一个截止时间：子进程放行门与父进程两段等待都从它算剩余预算。
+	// The same deadline for the entire wait: the child's release gate and both parent wait phases derive their remaining budget from it.
 	const deadlineAt = Date.now() + budgetMs;
 	const probe = startProbe(
 		"checkout-holder.probe.ts",
 		[dir, files.ready, files.rackReady, files.startRack],
-		// 放行门用父进程算出的那个截止时间：预算换了（含负控缩短）子进程跟着换。
+		// The release gate uses the deadline the parent computed: when the budget changes (negative-control shortening included) the child follows.
 		{ PI_STEWARD_TEST_HOLDER_DEADLINE_AT: String(deadlineAt) },
 		120_000,
 	);
-	// stderr 走 pipe 而不是 inherit：`waitForChildFile` 的失败诊断宣称带 stderr 尾行，
-	// inherit 时诊断只会写「子进程 stderr 为空」；这里 pipe 下来再转发到本进程 stderr。
+	// stderr is piped rather than inherited: `waitForChildFile`'s failure diagnosis claims to carry stderr tail lines, but with
+	// inherit it would only say "child stderr is empty"; piping lets this forward it to this process's own stderr.
 	probe.child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
 	const exited = new Promise<void>((resolve) => probe.child.once("exit", () => resolve()));
 	return { ...files, child: probe.child, exitCode: () => probe.child.exitCode, exited, deadlineAt };
 }
 
-/** 部门主分支夹具：一份落盘的小花名册 + 一个把成员目录装卸打空的 runtime。 */
+/** Department main-branch fixture: a small roster on disk plus a runtime whose member directories are stripped to nothing. */
 export interface DeptFixture {
 	paths: StewardPaths;
 	team: ReturnType<typeof loadTeam>;
@@ -413,18 +413,18 @@ export function deptFixture(dir: string, tag: string): DeptFixture {
 
 
 /**
- * 工具 `execute()` 的上下文入参：被测 execute 只读 `params`（`_id/signal/onUpdate/ctx` 都不参与），
- * 但 pi 的 `ToolDefinition.execute` 签名要求一份 `ExtensionToolContext`，用例里统一给这一份占位。
+ * The context argument of a tool's `execute()`: the execute under test only reads `params` (`_id/signal/onUpdate/ctx` take no part),
+ * but pi's `ToolDefinition.execute` signature demands an `ExtensionToolContext`, so cases uniformly supply this placeholder.
  */
 export const TOOL_CTX = {} as unknown as ExtensionToolContext;
 
 /**
- * 需要按 cwd 调工具的用例：被测 execute 只读 `ctx.cwd`，其余字段按 SDK 类型占位。
+ * For cases that must call a tool per cwd: the execute under test only reads `ctx.cwd`, the rest of the fields are placeholders per the SDK types.
  */
 export const toolCtx = (cwd: string): ExtensionToolContext => ({ cwd }) as unknown as ExtensionToolContext;
 
 /**
- * 工具回执的纯文本：`ImageContent` 没有 `text`，与 `content` 缺失一样按空串拼接。
+ * Plain text of a tool receipt: `ImageContent` has no `text`, so like a missing `content` it concatenates as an empty string.
  */
 export const contentText = (result: { readonly content?: ReadonlyArray<unknown> }): string =>
 	(result.content ?? [])
@@ -432,12 +432,12 @@ export const contentText = (result: { readonly content?: ReadonlyArray<unknown> 
 		.join("");
 
 /**
- * 工具回执的 `details`：被测工具按分支返回多形状联合，用例只读取其中的判据字段。
+ * A tool receipt's `details`: tools under test return a multi-shape union per branch, and cases read only the criterion fields.
  */
 export const detailOf = (result: { readonly details?: unknown }): Record<string, unknown> =>
 	(result.details ?? {}) as Record<string, unknown>;
 
-/** 取 `{ ok }` 结构化结果的成功分支：失败分支按被测给出的 message 抛出。 */
+/** Take the success branch of a `{ ok }` structured result: the failure branch throws the message the code under test supplies. */
 export function okOf<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
 	if (!result.ok) {
 		const message = "message" in result && typeof result.message === "string" ? result.message : "";
@@ -446,19 +446,19 @@ export function okOf<T extends { ok: boolean }>(result: T): Extract<T, { ok: tru
 	return result as Extract<T, { ok: true }>;
 }
 
-/** 取必有记录：缺失即现场异常，直接抛出而不是静默 undefined。 */
+/** Take a record that must exist: a missing one is a broken site, so it throws rather than silently becoming undefined. */
 export function recordOf<T>(record: T | undefined, label: string): T {
 	if (record === undefined) throw new Error(`${label}：worktree 记录缺失`);
 	return record;
 }
 
-/** 取拒绝结果的 reason：缺失即现场异常，直接抛出而不是静默空串。 */
+/** Take the reason of a rejection result: a missing one is a broken site, so it throws rather than silently becoming an empty string. */
 export function reasonOf(result: { readonly reason?: string }, label: string): string {
 	if (!result.reason) throw new Error(`${label}：拒绝结果缺 reason`);
 	return result.reason;
 }
 
-/** 取 `{ isolation }` 结构化结果的隔离分支：未隔离时按被测给出的 reason 抛出。 */
+/** Take the isolation branch of a `{ isolation }` structured result: when not isolated, throw the reason the code under test supplies. */
 export function isolateOf<T extends { isolation: boolean }>(result: T): Extract<T, { isolation: true }> {
 	if (!result.isolation) {
 		const reason = "reason" in result && typeof result.reason === "string" ? result.reason : "";
@@ -468,8 +468,8 @@ export function isolateOf<T extends { isolation: boolean }>(result: T): Extract<
 }
 
 /**
- * 手工放行的 promise：test 侧 lib 没有 `Promise.withResolvers`，且调用点常想「不带值放行」，
- * 这里把 `resolve` 的参数放成可选。
+ * A manually released promise: the test side's lib has no `Promise.withResolvers`, and call sites often want "release without a value",
+ * so `resolve`'s parameter is optional here.
  */
 export function withResolvers<T = void>(): { promise: Promise<T>; resolve: (value?: T) => void; reject: (reason?: unknown) => void } {
 	const deferred: { promise: Promise<T>; resolve: (value?: T) => void; reject: (reason?: unknown) => void } = {
@@ -484,7 +484,7 @@ export function withResolvers<T = void>(): { promise: Promise<T>; resolve: (valu
 	return deferred;
 }
 
-/** 起一个本地 OpenAI 兼容 stub 模型服务，返回 baseUrl 与关闭器（真 rack 用例共用）。 */
+/** Start a local OpenAI-compatible stub model service, returning baseUrl and a closer (shared by real-rack cases). */
 export async function startStubModel(
 	handler: (request: IncomingMessage, response: ServerResponse) => Promise<void> | void,
 ): Promise<{ baseUrl: string; close: () => Promise<void> }> {
@@ -507,7 +507,7 @@ export async function startStubModel(
 	};
 }
 
-/** 读 stub 请求体里最后一条消息的 role 与纯文本（模型据此决定回什么）。 */
+/** Read the role and plain text of the last message in the stub request body (what the model answers from). */
 export async function lastMessage(request: IncomingMessage): Promise<{ role?: string; text: string }> {
 	const chunks: Buffer[] = [];
 	for await (const chunk of request) chunks.push(chunk as Buffer);
@@ -527,19 +527,19 @@ export async function lastMessage(request: IncomingMessage): Promise<{ role?: st
 	return { role: last?.role, text };
 }
 
-/** 一条 OpenAI 兼容的 SSE chunk。 */
+/** One OpenAI-compatible SSE chunk. */
 export const sseFrame = (id: string, delta: Record<string, unknown>, finish: string | null): string =>
 	`data: ${JSON.stringify({ id, object: "chat.completion.chunk", model: id, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
 
-/** 把一段完整回复写回 stub 响应（首帧带 delta，尾帧带 finish_reason）。 */
+/** Write a complete reply back to the stub response (the first frame carries delta, the last carries finish_reason). */
 export const sseReply = (response: ServerResponse, id: string, delta: Record<string, unknown>, finish: string): void => {
 	response.writeHead(200, { "Content-Type": "text/event-stream" });
 	response.end(`${sseFrame(id, { role: "assistant", ...delta }, null)}${sseFrame(id, {}, finish)}data: [DONE]\n\n`);
 };
 
 /**
- * 组一条能真跑 `runStewardCommand` 的最小依赖：`notify` 文案收进 `notes`（用例断言提示用），
- * `confirm` 默认恒 true，`ui`/`reviewPendingHire` 给空实现（成员侧命令面用不到）。
+ * Assemble the minimal dependencies that really run `runStewardCommand`: `notify` text is collected into `notes` (for prompting assertions),
+ * `confirm` defaults to always true, and `ui`/`reviewPendingHire` get empty implementations (unused by the member-side command surface).
  */
 export function stewardCommandDeps(options: {
 	dir: string;
@@ -566,25 +566,25 @@ export function stewardCommandDeps(options: {
 	};
 }
 
-/** worktree 记录的基线提交：建树时必写，缺失即现场损坏，直接报出来而不是静默 undefined。 */
+/** The worktree record's base commit: always written when creating a worktree, so a missing one is a broken site and is reported rather than silently becoming undefined. */
 export function baseCommitOf(record: WorktreeRecord, label: string): string {
 	if (!record.baseCommit) throw new Error(`${label}：worktree 记录缺 baseCommit（${record.taskId}）`);
 	return record.baseCommit;
 }
 
-/** 主目录快照：非 git 仓或读失败时返回 undefined，用例里必须显式挡住而不是当空快照比。 */
+/** Main-directory snapshot: undefined when not a git repository or when the read fails, so cases must block it explicitly instead of comparing an empty snapshot. */
 export function snapshotOf(dir: string): wt.WorkingTreeSnapshot {
 	const snapshot = wt.snapshotWorkingTree(dir);
 	if (!snapshot) throw new Error(`应能对 ${dir} 取主目录快照`);
 	return snapshot;
 }
 
-/** 部门主分支懒建的成功回执（判别联合收窄后）。 */
+/** The success receipt of department main-branch lazy create (after discriminated-union narrowing). */
 export type DeptEnsureOk = Extract<ReturnType<StewardRuntime["ensureDepartmentWorktree"]>, { ok: true }>;
 
 /**
- * 断言部门主分支懒建成功并取出回执：失败时抛出带 message 的错误，
- * 既是类型收窄也是诊断（不靠 `!` 或断言写法把失败藏起来）。
+ * Assert that department main-branch lazy create succeeded and take the receipt: on failure throw an error carrying the message,
+ * which is both a type narrowing and a diagnostic (never hiding the failure behind `!` or an assertion).
  */
 export function deptEnsured(
 	rt: StewardRuntime,
@@ -596,10 +596,10 @@ export function deptEnsured(
 	return result;
 }
 
-/** 隔离建树成功的回执（判别联合收窄后）。 */
+/** The receipt of a successful isolated worktree create (after discriminated-union narrowing). */
 export type IsolateOk = Extract<ReturnType<WorktreeCoordinator["isolateFor"]>, { isolation: true }>;
 
-/** 断言隔离建树生效并取出回执，拒绝理由进诊断。 */
+/** Assert that isolated worktree create took effect and take the receipt, with the rejection reason going into the diagnostic. */
 export function isolated(result: ReturnType<WorktreeCoordinator["isolateFor"]>): IsolateOk {
 	if (!result.isolation) throw new Error(`任务应隔离建树：${result.reason}`);
 	return result;
@@ -608,10 +608,10 @@ export function isolated(result: ReturnType<WorktreeCoordinator["isolateFor"]>):
 export const deptIndexFile = (paths: StewardPaths, taskId: string = wt.departmentWorktreeId("研发部")): string =>
 	join(paths.root, "worktree-index", `${taskId}.json`);
 
-/** 清掉一个临时目录（夹具已登记回收，这里只给用例内提前收现场用）。 */
+/** Remove a temporary directory (the fixture already registers reclamation; this is only for clearing the site early inside a case). */
 export const dropDir = (dir: string): void => {
 	rmSync(dir, { recursive: true, force: true });
 };
 
-/** 登记子进程供 afterEach 回收（用例自己接管句柄时用）。 */
+/** Register a child process for afterEach reclamation (for cases that take over the handle themselves). */
 export const trackProbeChild = (child: ChildProcess): ChildProcess => trackChild(child);

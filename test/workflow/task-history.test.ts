@@ -1,8 +1,8 @@
-// 结单历史（`.pi/steward/task-history.jsonl`）：追加 + 阈值压缩必须在**任务历史自己的短锁**内完成。
-// 缺陷背景：①旧实现把「读全量 → 保留最近 500 条 → 写 <taskHistory>.<pid>.tmp → renameSync」
-// 放在锁外，另一个进程在 rename 窗口里的 appendFileSync 会写进被替换掉的旧 inode，永久丢失；
-// ②上一版把它塞进主 `state.sqlite` 的 withStateLock，虽无丢行窗口却把历史写盘串进主链同步延迟。
-// 现在只抢 `paths.locks/task-history.sqlite`，与主状态锁完全解耦。
+// Close history (`.pi/steward/task-history.jsonl`): appending and threshold compaction must happen inside **task history's own short lock**.
+// Defect background: (1) the old implementation kept "read everything -> keep the last 500 -> write <taskHistory>.<pid>.tmp -> renameSync"
+// outside the lock, so another process's appendFileSync during the rename window wrote into the replaced old inode and was lost forever;
+// (2) the previous version put it inside the main `state.sqlite` withStateLock, which lost no line but dragged history writes into the main chain's sync latency.
+// It now only takes `paths.locks/task-history.sqlite`, fully decoupled from the main state lock.
 import { spawn } from "node:child_process";
 import {
 	chmodSync,
@@ -41,13 +41,13 @@ import { freshProject } from "../helpers/fixture.js";
 const { StewardRuntime } = runtimeModule;
 type StewardRuntimeInstance = InstanceType<typeof StewardRuntime>;
 
-/** 子进程直跑 `.ts` 源码：strip-types + 把 `src/` 内 `.js` 相对导入映射回 `.ts` 的解析钩子。 */
+/** Run `.ts` sources in a child process: strip-types plus a resolve hook mapping relative `.js` imports inside `src/` back to `.ts`. */
 const TS_LOADER = fileURLToPath(
 	new URL("../helpers/ts-loader.mjs", import.meta.url),
 );
 const srcUrl = (rel: string): string =>
 	new URL(`../../src/${rel}`, import.meta.url).href;
-/** 探针子进程统一用同一份源码定位，避免依赖编译产物。 */
+/** Probe children all locate the same sources, never depending on build output. */
 const PROBE_MODULES = {
 	taskHistory: srcUrl("workflow/task-history.ts"),
 	paths: srcUrl("project/paths.ts"),
@@ -94,7 +94,7 @@ const historyLines = (paths: StewardPaths) =>
 const stateDirFiles = (paths: StewardPaths): string[] =>
 	readdirSync(dirname(paths.taskHistory));
 
-// ---------------------------------------------------------------- A：追加 1 条可读回
+// ---------------------------------------------------------------- A: appending 1 entry can be read back
 it("结单历史：追加 1 条即落盘 1 行，readTaskHistory 字段齐全且超长正文被截断", () => {
 	const { paths } = freshProject("task-history-append");
 	appendTaskHistory(
@@ -150,7 +150,7 @@ it("结单历史：追加 1 条即落盘 1 行，readTaskHistory 字段齐全且
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- B：跨 600 → 压缩到最近 500 条
+// ---------------------------------------------------------------- B: crossing 600 -> compact to the latest 500
 it("结单历史：超过 600 行压缩为最近 500 条，旧→新顺序且最新一条在末尾", () => {
 	const { paths } = freshProject("task-history-compact");
 	for (let i = 0; i <= 600; i += 1)
@@ -182,7 +182,7 @@ it("结单历史：超过 600 行压缩为最近 500 条，旧→新顺序且最
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- 跨进程并发
+// ---------------------------------------------------------------- cross-process concurrency
 const CHILD_SOURCE = `
 const { existsSync } = await import("node:fs");
 const { appendTaskHistory } = await import(process.env.HIST_MOD);
@@ -264,7 +264,7 @@ const runChild = (
 		});
 	});
 
-// 预置 600 条合法记录，每条 1900 字正文把「读全量 → 写 tmp → rename」的窗口拉长。
+// Preseed 600 valid records, each with a 1900-character body to stretch the "read all -> write tmp -> rename" window.
 const seedHistory = (paths: StewardPaths, count: number): void => {
 	const seedText = "丙".repeat(1_900);
 	const seed = Array.from({ length: count }, (_, i) =>
@@ -280,7 +280,7 @@ it("结单历史：两进程在同一刻跨 600 行阈值结单，两条记录�
 	seedHistory(paths, 600);
 	expect(rawLines(paths).length, "前置：应当预置 600 行").toBe(600);
 	const gate = join(dir, "start.gate");
-	// 先起两个子进程（它们阻塞在 gate 上），再放闸，保证同一时刻竞争同一把锁。
+	// Start both children first (they block on the gate), then release, guaranteeing they contend for the same lock at the same instant.
 	const a = runChild(dir, "A", 1, gate);
 	const b = runChild(dir, "B", 1, gate);
 	writeFileSync(gate, "go");
@@ -294,8 +294,8 @@ it("结单历史：两进程在同一刻跨 600 行阈值结单，两条记录�
 		`precondition: neither closeout should warn: ${[...aRes.warned, ...bRes.warned].join(" | ")}`,
 	).toBeTruthy();
 	const ids = rawLines(paths).map((line) => JSON.parse(line).taskId);
-	// 600 行 → A 追加成 601 触发压缩到 500 → B 追加成 501。若 B 的 append 落进 A 的 rename
-	// 窗口（旧实现），B 会写进旧 inode 而丢失：文件只剩 500 行且缺 B-0。
+	// 600 lines -> A appends to 601 and triggers compaction to 500 -> B appends to 501. If B's append lands in A's rename
+	// window (the old implementation), B writes into the old inode and is lost: the file holds only 500 lines and B-0 is missing.
 	expect(
 		ids.length,
 		`两条记录都应落盘（预期 501 行），实际 ${ids.length} 行`,
@@ -330,7 +330,7 @@ it("结单历史：3 个子进程并发追加并反复触发压缩时无静默�
 	const children = ["c1", "c2", "c3"].map((prefix) =>
 		runChild(dir, prefix, 100),
 	);
-	// 父进程自己也写 40 条，制造四方争锁。
+	// The parent writes 40 entries itself to create four-way lock contention.
 	const parentDone = [];
 	const parentWarned: string[] = [];
 	const realWarn = console.warn;
@@ -371,7 +371,7 @@ it("结单历史：3 个子进程并发追加并反复触发压缩时无静默�
 			`文件每行都必须是合法 JSON：${line.slice(0, 80)}`,
 		).not.toBe(undefined);
 
-	// 新写入的记录一定在文件末尾：最近 500 条里找不到的，必须已经在告警里点名（方案 A 的明确失败语义）。
+	// A newly written record is always at the end of the file: anything missing from the latest 500 must already be named in a warning (the explicit failure semantics of option A).
 	const recent = new Set(ids.slice(-500));
 	const missing = success.filter((id) => !recent.has(id));
 	const warnedIds = new Set(
@@ -389,17 +389,17 @@ it("结单历史：3 个子进程并发追加并反复触发压缩时无静默�
 			message.includes("task history lock"),
 			`warning must name the cause: ${message}`,
 		).toBeTruthy();
-	// 放弃量不设固定上限：追加等待被 500ms 重试预算截断，放弃多少取决于本机此刻的 CPU/调度负载——
-	// 实测旧构建（锁内整本解码，p50 持锁 9ms）在 16/32 个自旋进程下放弃 49~82 条，修后仍在 62~86 条，
-	// 而两者在无负载时都只剩 0~1 条。任何固定数字（含 40）都是对运行机器的假设而非产品不变式，
-	// 因此硬判据收敛为：每条放弃都必须在告警里点名并带锁忙原因（silent.length === 0 已覆盖）。
-	// console.log 由 check 缓冲：通过时丢弃，失败时按原序随 FAIL 一起吐出。
+	// The number of dropped entries has no fixed upper bound: append waits are cut off by the 500ms retry budget, so how many are dropped depends on this machine's CPU/scheduling load —
+	// measured, the old build (whole-file decode under the lock, p50 hold 9ms) dropped 49~82 with 16/32 spinning processes and still 62~86 after the fix,
+	// while both drop only 0~1 under no load. Any fixed number (including 40) is an assumption about the machine, not a product invariant,
+	// so the hard criterion narrows to: every drop must be named in a warning with the lock-busy reason (silent.length === 0 already covers it).
+	// console.log is buffered by check: discarded on pass, emitted in order with FAIL on failure.
 	console.log(`并发争锁放弃 ${missing.length} 条，已全部在告警中点名`);
 	const firstNew = ids.findIndex((id) => !id.startsWith("seed-"));
 	expect(firstNew, "新写入的记录不应跑到 seed 记录之前").toBeGreaterThan(0);
 });
 
-// ---------------------------------------------------------------- D：锁忙超过重试预算
+// ---------------------------------------------------------------- D: lock busy beyond the retry budget
 it("结单历史：锁忙超过重试预算时明确告警且不静默，释放锁后下一次追加成功", () => {
 	const { paths } = freshProject("task-history-busy");
 	const lockPath = join(paths.locks, HISTORY_LOCK_FILE);
@@ -436,7 +436,7 @@ it("结单历史：锁忙超过重试预算时明确告警且不静默，释放�
 			"锁被别人持有时不应落盘（旧实现会绕过锁直接写）",
 		).toBeTruthy();
 
-		// 不传回调时退回 console.warn：明确失败，绝不静默。
+		// Without a callback it falls back to console.warn: an explicit failure, never silent.
 		const warnings: string[] = [];
 		const realWarn = console.warn;
 		console.warn = (message) => warnings.push(String(message));
@@ -466,7 +466,7 @@ it("结单历史：锁忙超过重试预算时明确告警且不静默，释放�
 		).not.toBe(undefined);
 });
 
-// ---------------------------------------------------------------- F：独立锁路径
+// ---------------------------------------------------------------- F: independent lock path
 it("结单历史：只抢 paths.locks/task-history.sqlite 短锁，不碰主 state.sqlite", () => {
 	const { paths } = freshProject("task-history-own-lock");
 	appendTaskHistory(paths, record("t-own-lock"));
@@ -483,7 +483,7 @@ it("结单历史：只抢 paths.locks/task-history.sqlite 短锁，不碰主 sta
 it("结单历史：另一进程持主 state.sqlite（BEGIN EXCLUSIVE）时，历史追加仍成功落盘", () => {
 	const { paths } = freshProject("task-history-state-lock-free");
 	mkdirSync(paths.locks, { recursive: true });
-	// 父进程直接占住主状态锁（真实 SQLite 独占，不是打桩）。
+	// The parent holds the main state lock directly (a real SQLite exclusive lock, not a stub).
 	const stateHolder = new DatabaseSync(join(paths.locks, STATE_LOCK_FILE), {
 		timeout: 0,
 	});
@@ -533,7 +533,7 @@ it("结单历史：本进程持主状态锁时写入历史不死锁（两把锁�
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- G：非锁 IO 错误先告警后抛
+// ---------------------------------------------------------------- G: non-lock I/O errors warn first, then throw
 it("结单历史：非锁原因（EACCES）先告警再抛，告警含 taskId 与 errcode", () => {
 	const { paths } = freshProject("task-history-eacces");
 	appendTaskHistory(paths, record("t-eacces-seed"));
@@ -572,19 +572,19 @@ it("结单历史：非锁原因（EACCES）先告警再抛，告警含 taskId �
 	} finally {
 		chmodSync(paths.taskHistory, 0o644);
 	}
-	// 恢复可写后仍能正常追加（本轮失败没有留下脏状态）。
+	// Appending still works once writability is restored (this round's failure left no dirty state).
 	appendTaskHistory(paths, record("t-eacces-after"));
 	expect(
 		historyLines(paths).some((row) => row.taskId === "t-eacces-after"),
 		"权限恢复后应能继续追加",
 	).toBeTruthy();
 });
-// ---------------------------------------------------------------- E：死亡/重启残留 tmp 不自伤
+// ---------------------------------------------------------------- E: a stale tmp from death/restart does no harm
 it("结单历史：残留 *.tmp 与 599 行主文件并存时，重跑 append 只追加不误读", () => {
 	const { paths } = freshProject("task-history-stale-tmp");
-	// 残留 tmp 与主文件并存时，重跑 append 只追加、不误读。
+	// With a stale tmp next to the main file, a rerun appends only and never misreads.
 	seedHistory(paths, 599);
-	// 模拟上一个进程在压缩 rename 之前死掉：tmp 里全是别的记录。
+	// Simulate the previous process dying before the compaction rename: the tmp holds entirely different records.
 	const staleTmp = `${paths.taskHistory}.999999.tmp`;
 	writeFileSync(
 		staleTmp,
@@ -612,9 +612,9 @@ it("结单历史：残留 *.tmp 与 599 行主文件并存时，重跑 append �
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- H：告警经 host.onWarning 到 UI
+// ---------------------------------------------------------------- H: warnings reach the UI via host.onWarning
 
-/** 兜底超时：某条用例自己挂死时必须报错退出，不能把整个套件拖到超时。 */
+/** Fallback timeout: a case that hangs itself must fail and exit instead of dragging the whole suite into a timeout. */
 const withTimeout = async <T>(
 	label: string,
 	run: () => Promise<T>,
@@ -635,9 +635,9 @@ const withTimeout = async <T>(
 };
 
 /**
- * 真实 `StewardRuntime` + stub pool 的夹具。`pool.runTask` 用**显式 gate** 卡住回合，
- * 让任务停在「在跑」态：锁忙窗口内 finishTask / stopWork 才能真的去写结单历史。
- * 绝不能轮询 `runtime.pending` —— 它只在 runTask 返回后的结算里才缩小，等于自旋。
+ * Fixture with the real `StewardRuntime` plus a stub pool. `pool.runTask` blocks the turn on an **explicit gate**,
+ * keeping the task in the "running" state: only then can finishTask / stopWork really write the close history inside the lock-busy window.
+ * Never poll `runtime.pending` — it shrinks only during the settlement after runTask returns, which is just spinning.
  */
 interface RuntimeFixture {
 	dir: string;
@@ -693,7 +693,7 @@ const makeRuntime = (
 	return fixture;
 };
 
-/** 等 stub 的 runTask 被调用 `count` 次（任务确实开跑），自带兜底超时。 */
+/** Wait until the stub's runTask was called `count` times (the task really started), with a fallback timeout. */
 const waitForStart = async (
 	fixture: { started: number },
 	count = 1,
@@ -708,7 +708,7 @@ const waitForStart = async (
 	}
 };
 
-/** 占住历史锁（真实 SQLite 独占），让下一次 `appendTaskHistory` 的同步重试预算耗尽。 */
+/** Hold the history lock (a real SQLite exclusive lock) so the next `appendTaskHistory` exhausts its synchronous retry budget. */
 const holdHistoryLock = (paths: StewardPaths): (() => void) => {
 	mkdirSync(paths.locks, { recursive: true });
 	const holder = new DatabaseSync(join(paths.locks, HISTORY_LOCK_FILE), {
@@ -726,7 +726,7 @@ const TEAM: Parameters<typeof hireMembers>[2] = [
 	{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
 ];
 
-// ------------------------------------------------- ① 结单调用点：告警走 host.onWarning
+// ------------------------------------------------- (1) close call site: warnings go through host.onWarning
 it("结单历史告警①：finishTask 落历史时锁忙超预算 → host.onWarning 恰好 1 次且含 taskId", () =>
 	withTimeout("结单历史告警①", async () => {
 		const f = makeRuntime("finish", TEAM);
@@ -771,7 +771,7 @@ it("结单历史告警①：finishTask 落历史时锁忙超预算 → host.onWa
 		}
 	}));
 
-// ------------------------------------------------- ② 停活调用点：告警走 host.onWarning
+// ------------------------------------------------- (2) stop-work call site: warnings go through host.onWarning
 it("结单历史告警②：停活清账本时锁忙超预算 → host.onWarning 恰好 1 次且含 taskId", () =>
 	withTimeout("结单历史告警②", async () => {
 		const f = makeRuntime("stop", TEAM);
@@ -817,7 +817,7 @@ it("结单历史告警②：停活清账本时锁忙超预算 → host.onWarning
 		}
 	}));
 
-// ------------------------------------------------- ③ 两调用点都不再退回 console.warn
+// ------------------------------------------------- (3) neither call site falls back to console.warn any more
 it("结单历史告警③：接到 host 时不再退回 console.warn（避免同一失败两条告警）", () =>
 	withTimeout("结单历史告警③", async () => {
 		const f = makeRuntime("no-fallback", TEAM);
@@ -856,12 +856,12 @@ it("结单历史告警③：接到 host 时不再退回 console.warn（避免同
 		}
 	}));
 
-// ------------------------------------------------- ④ 父目录不可建：也必须先告警再抛
+// ------------------------------------------------- (4) parent directory not creatable: must warn first, then throw
 it("结单历史：历史父目录不可建（ENOTDIR）时先告警再抛，不静默丢弃", () => {
 	const { dir, paths } = freshProject("task-history-enotdir");
-	// 某一级父路径是普通文件 → `mkdirSync(dirname(taskHistory))` 抛 ENOTDIR。
-	// 锁目录另置（历史锁与历史目录无关），确保失败确实发生在锁回调里的 mkdir，
-	// 而不是更早的抢锁阶段：旧实现把这个 mkdir 放在锁外、try 外，会直接抛给静默 catch。
+	// Some parent level is a regular file -> `mkdirSync(dirname(taskHistory))` throws ENOTDIR.
+	// The lock directory is placed elsewhere (the history lock is independent of the history directory), ensuring the failure really happens in the mkdir inside the lock callback
+	// and not earlier while acquiring the lock: the old implementation had this mkdir outside the lock and outside the try, so it went straight to a silent catch.
 	const blocker = join(dir, "not-a-dir");
 	writeFileSync(blocker, "占位", "utf8");
 	const historyPaths = {
@@ -931,7 +931,7 @@ it("结单历史：账本短时不可读时保守延后裁剪，恢复后仍保�
 	};
 	writeFileSync(paths.tasks, JSON.stringify(ledger), "utf8");
 	appendTaskHistory(paths, record("t-m2", { createdAt: 1, finishedAt: 2 }));
-	// 账本短时不可读：这期间无论追加多少都不得裁剪，否则活跃父链引用的中间父单会被永久删掉
+	// The ledger is briefly unreadable: nothing may be trimmed no matter how many appends happen meanwhile, or intermediate parent tasks referenced by an active parent chain would be deleted for good
 	writeFileSync(paths.tasks, "{ 无法读取", "utf8");
 	for (let i = 0; i < 600; i += 1)
 		appendTaskHistory(paths, record(`t-fill-${i}`));
@@ -944,7 +944,7 @@ it("结单历史：账本短时不可读时保守延后裁剪，恢复后仍保�
 		rolled.some((r) => r.taskId === "t-m2"),
 		"不可读期间中间父单必须留在盘上",
 	).toBeTruthy();
-	// 账本恢复后下一轮追加再压缩：仍被活跃父链引用的 M2 必须留下
+	// Compaction resumes on the next append once the ledger is readable again: M2, still referenced by an active parent chain, must survive
 	writeFileSync(paths.tasks, JSON.stringify(ledger), "utf8");
 	appendTaskHistory(paths, record("t-trigger"));
 	const compacted = historyLines(paths);
@@ -969,7 +969,7 @@ it("结单历史：账本短时不可读时保守延后裁剪，恢复后仍保�
 
 it("结单历史：父链跨旧位置文件（团队根目录 task-history.jsonl）时压缩仍保留活跃祖先", () => {
 	const { paths } = freshProject("task-history-legacy-ancestry");
-	// 旧版本把历史写在团队根目录；升级后新记录写 logs/，两条文件由 readTaskHistory 合并读取。
+	// Older versions wrote history in the team root; after the upgrade new records go to logs/ and readTaskHistory merges both files.
 	const legacyFile = join(paths.root, "task-history.jsonl");
 	writeFileSync(
 		legacyFile,
@@ -1049,7 +1049,7 @@ it("结单历史：另一前台持 state 锁提交期间压缩跳过本轮，不
 	appendTaskHistory(
 		paths,
 		record("t-m2", { createdAt: 3, finishedAt: 4, parentTaskId: "t-m1" }),
-	); // 600 行，未压缩
+	); // 600 lines, not compacted
 	writeFileSync(
 		paths.tasks,
 		JSON.stringify({
@@ -1088,7 +1088,7 @@ it("结单历史：另一前台持 state 锁提交期间压缩跳过本轮，不
 		while (!predicate() && Date.now() < end) Atomics.wait(cell, 0, 0, 5);
 		return predicate();
 	};
-	// 前台 A：持 state 锁做一次「读改写」提交，提交期间另一个前台触发压缩。
+	// Front desk A: hold the state lock for one read-modify-write commit while another front desk triggers compaction.
 	withStateLock(paths, () => {
 		writeFileSync(gate, "go");
 		const done = waitFor(() => existsSync(marker), 10_000);
@@ -1129,7 +1129,7 @@ it("结单历史：压缩原子覆写失败时必须清理半成品 *.tmp，成�
 	const { paths } = freshProject("task-history-compact-tmp");
 	const logsDir = dirname(paths.taskHistory);
 	mkdirSync(logsDir, { recursive: true });
-	// 目标被目录占位 → renameSync 失败，必须清理同目录下创建的 *.tmp
+	// The target is occupied by a directory -> renameSync fails, and the *.tmp created in the same directory must be cleaned up
 	mkdirSync(paths.taskHistory, { recursive: true });
 	let failed = false;
 	try {
@@ -1149,7 +1149,7 @@ it("结单历史：压缩原子覆写失败时必须清理半成品 *.tmp，成�
 		`rename 失败后不得残留 *.tmp：${leftoversAfterFail.join(", ")}`,
 	).toBe(0);
 
-	// 正常文件目标 → 成功覆写且无 *.tmp 残留
+	// A normal file target -> overwritten successfully with no *.tmp left behind
 	rmSync(paths.taskHistory, { recursive: true, force: true });
 	replaceTaskHistoryAtomic(paths.taskHistory, '{"taskId":"t-ok"}\n');
 	expect(
@@ -1166,7 +1166,7 @@ it("结单历史：压缩原子覆写失败时必须清理半成品 *.tmp，成�
 });
 
 it("结单历史：首行带 BOM 时该行仍可解析（不改原字节），压缩重写后行序与首行内容不丢", () => {
-	// 只剥解析用的首个 BOM 字符：低于压缩阈值时文件字节一个字都不动，越过阈值后压缩也保留这一行。
+	// Only the leading BOM character used for parsing is stripped: below the compaction threshold the file is byte-identical, and after crossing it the compaction keeps that line too.
 	const below = freshProject("history-bom-below");
 	ensureDirs(below.paths);
 	mkdirSync(dirname(below.paths.taskHistory), { recursive: true });
@@ -1198,7 +1198,7 @@ it("结单历史：首行带 BOM 时该行仍可解析（不改原字节），�
 		3,
 	);
 
-	// 越过 600 行阈值：压缩重写只保留最近 500 条，BOM 首行若被当成坏行就会永久消失。
+	// Crossing the 600-line threshold: the compaction rewrite keeps only the latest 500, so a first-line BOM treated as a bad line would disappear for good.
 	const above = freshProject("history-bom-compact");
 	ensureDirs(above.paths);
 	mkdirSync(dirname(above.paths.taskHistory), { recursive: true });
@@ -1225,7 +1225,7 @@ it("结单历史：首行带 BOM 时该行仍可解析（不改原字节），�
 		after[after.length - 1]!.taskId,
 		`最新一条必须在末尾：${after[after.length - 1]!.taskId}`,
 	).toBe("t-bom-new");
-	// 601 行保留最后 500 条：索引 101 起 → t-bom-h100，顺序逐行保持。
+	// 601 lines keep the last 500: from index 101 on -> t-bom-h100, order preserved line by line.
 	expect(
 		after[0]!.taskId,
 		`压缩后首行应是 t-bom-h100：${after[0]!.taskId}`,
@@ -1240,7 +1240,7 @@ it("结单历史：首行带 BOM 时该行仍可解析（不改原字节），�
 });
 
 it("结单历史：3 个进程同时 appendTaskHistory 各 5 条，一行不丢、不出现半行/坏行、末尾换行齐整", async () => {
-	// 覆盖 (c) 的多进程面：追加与阈值压缩都在 `task-history.sqlite` 短锁内，跨进程也不许互相吃掉。
+	// Covers the multi-process side of (c): appends and threshold compaction both sit under the `task-history.sqlite` short lock, so cross-process runs must not eat each other's rows.
 	const fixture = freshProject("history-cross-process-append");
 	ensureDirs(fixture.paths);
 	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
@@ -1270,7 +1270,7 @@ process.exit(0);
 	writeFileSync(probePath, probe, "utf8");
 	const prefixes = ["h1", "h2", "h3"];
 	const count = 5;
-	// exit 监听必须在 spawn 当场挂上：子进程可能在父进程后续动作里就跑完。
+	// The exit listener must be attached right at spawn: the child may already finish during the parent's later steps.
 	const children = prefixes.map((prefix) => {
 		const child = spawn(
 			process.execPath,
@@ -1348,7 +1348,7 @@ process.exit(0);
 	expect(new Set(ids).size, `不得出现重复行：${JSON.stringify(ids)}`).toBe(
 		ids.length,
 	);
-	// 前台读回同口径：同样的 15 条、顺序与文件一致。
+	// The front desk reads back the same view: the same 15 entries, in the same order as the file.
 	const all = readTaskHistoryAll(fixture.paths);
 	expect(
 		all.length,

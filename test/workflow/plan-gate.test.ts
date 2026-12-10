@@ -30,7 +30,7 @@ import {
 	join,
 } from "node:path";
 
-/** 用例自建的临时目录：断言中途抛错时也能在 afterEach 里收干净，别把 /tmp 留给下一个人。 */
+/** A temp directory created by the case itself: even when an assertion throws midway, afterEach cleans it up instead of leaving /tmp to the next person. */
 const leftoverDirs: string[] = [];
 const trackTemp = (dir: string): string => {
 	leftoverDirs.push(dir);
@@ -40,7 +40,7 @@ afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** 旧 `.mjs` 域用手写假对象驱动扩展与工具；迁移期只放宽结构类型，断言与用例标题一律不放宽。 */
+/** The legacy `.mjs` domain drove the extension and tools with hand-written fake objects; the migration only widens structural types, never assertions or case titles. */
 type Handler = (...args: unknown[]) => unknown;
 type ToolResult = {
 	isError?: boolean;
@@ -54,7 +54,7 @@ type ToolLike = {
 	execute: (...args: unknown[]) => Promise<ToolResult>;
 	renderResult: (...args: unknown[]) => { render(width: number): string[] };
 };
-/** 手搓的 Pi API / ctx / runtime 只放宽结构类型，不改任何断言与用例标题。 */
+/** The hand-built Pi API / ctx / runtime only widen structural types, changing no assertion and no case title. */
 type ExtensionApiStub = Record<string, unknown>;
 type HookCtx = { cwd: string; hasUI: boolean; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
 type Renderable = { renderResult: (...args: unknown[]) => { render(width: number): string[] } };
@@ -70,12 +70,12 @@ const runTool = (tool: unknown, callId: string, input: unknown, ctx: unknown): P
 const hookOf = (handlers: Map<string, Handler>, name: string): Handler => handlers.get(name) ?? (() => undefined);
 const toolOf = (handlers: Map<string, Handler>, name: string): ToolLike => handlers.get(name) as unknown as ToolLike;
 
-// ---------------------------------------------------------------- 空团队只读门禁 + 批准后自干
+// ---------------------------------------------------------------- empty-team read-only gate + self-start after approval
 it("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后放行，后续任务零门禁", async () => {
 	const { dir } = freshProject("gate-edit");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	// 空团队进模式后即使还没建根任务：也必须拦改文件（防 `/steward start` 无参进模式不调 create_task 绕过门禁）；
-	// 零散问答/只读调研走 read/grep/只读 bash 仍不受影响。
+	// After entering the mode with an empty team and no root task yet, file writes must still be blocked (so `/steward start` without arguments cannot enter the mode without create_task and bypass the gate);
+	// scattered Q&A / read-only research via read/grep/read-only bash is still unaffected.
 	const emptyBlocked = runtime.blockedFromEditing() ?? "";
 	expect(/still empty|first batch/.test(emptyBlocked), `空团队无根任务时也应拦改文件：${emptyBlocked}`).toBeTruthy();
 	expect(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false").toBeTruthy();
@@ -85,7 +85,7 @@ it("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后�
 	expect(/write \/ edit/.test(blocked) || /read-only commands/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）").toBeTruthy();
 	expect(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false").toBeTruthy();
 
-	// Boss 自建根任务并调用 plan：允许立项自驱，但在首批成员入册前仍拦改文件。
+	// Boss creates its own root task and calls plan: self-driven task creation is allowed, but file writes are still blocked until the first members are hired.
 	const rootTask = await runtime.createTask("boss", "修 README 的错字");
 	runtime.updatePlan("boss", {
 		steps: [
@@ -101,7 +101,7 @@ it("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后�
 	expect(runtime.blockedFromEditing(), "首批入册后应放行改文件").toBe(undefined);
 	expect(runtime.canEditFiles(), "首批入册后 canEditFiles 必须是 true").toBeTruthy();
 
-	// 团队已组建后开启下一项新任务：全程零弹窗、无草案锁拦截。
+	// Starting the next new task after the team is built: zero dialogs, no draft lock interception along the way.
 	runtime.setTask("再来一次");
 	expect(runtime.blockedFromEditing() === undefined && runtime.canEditFiles(), "已有团队的新任务不应再锁写权限").toBeTruthy();
 	runtime.stop();
@@ -133,14 +133,14 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"npm test",
 		"git log --oneline | head -5",
 		"git status --short && git log -1",
-		// 引号内的连接符/重定向是模式与格式串，不是 shell 语法：切分与重定向判定要看引号外。
+		// A connector/redirect inside quotes is a pattern or format string, not shell syntax: splitting and redirect detection must look outside the quotes.
 		"git grep -e 'a|b'",
 		"git log --format='%s > %h'",
 		"git log --format=\"%s; %&&%h\"",
 		"git grep -e 'a;b' src",
 		"git grep -e 'a> b' src",
 		"rg -n 'a|b' src",
-		// POSIX 单引号内反斜杠是字面量：`'C:\'` 在反斜杠后的 `'` 处就闭合，后面的 `;` 正常切分。
+		// Inside POSIX single quotes a backslash is literal: `'C:\'` closes at the quote after the backslash, and the following `;` splits normally.
 		"ls 'C:\\' ; git status --short",
 		"rg -n 'C:\\Users\\' a.txt ; rg -n 'D:\\Data\\' b.txt",
 	];
@@ -159,7 +159,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"sed -i 's/a/b/' README.md",
 		"find . -name '*.ts' -delete",
 		"node -e \"require('fs').writeFileSync('a','b')\"",
-		// 审计拿这几条打穿过白名单：sed/awk 能写文件与执行命令，git 的 config/remote/branch/tag 能改仓库。
+		// The audit broke through the whitelist with these: sed/awk can write files and run commands, and git's config/remote/branch/tag can change the repo.
 		"awk 'BEGIN{system(\"touch /tmp/pwned\")}'",
 		"sed -n 'w /tmp/out.txt' README.md",
 		"sed '1e touch /tmp/pwned2' README.md",
@@ -179,7 +179,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"tsc",
 		"npx tsc --noEmit",
 		"sort --output=README.md README.md",
-		// 第三轮审计的打穿点：查询工具的「执行 / 写出」开关（粘连写法也要拦）。
+		// Round 3 audit break: the query tools' "execute / write out" switches (glued spellings must be blocked too).
 		"fd . -x rm -rf",
 		"fd --exec rm",
 		"fd . -X rm",
@@ -189,7 +189,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"find . -fprintf out '%p'",
 		"sort -oREADME.md f",
 		"uniq input.txt output.txt",
-		// man 会把内容交给 -P/--pager 指定的外部命令，或 -H 指定的浏览器（R-08）。
+		// man hands its content to an external command given via -P/--pager, or to the browser given via -H (R-08).
 		"man ls",
 		"man -P 'sh -c \"touch /tmp/pwned\"' ls",
 		"man --pager=/tmp/pwned ls",
@@ -197,7 +197,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"sort -o/tmp/x f",
 		"tree -o out .",
 		"file -C -m magic",
-		// 模块 D 加固：引号/转义绕过、粘连短参、git config 伪装选项与包管理器写标志。
+		// Module D hardening: quote/escape bypasses, glued short flags, git config disguise options and package-manager write flags.
 		"find . '-delete'",
 		"find . \\-delete",
 		"find . \"-exec\" rm {} \\;",
@@ -218,18 +218,18 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		"pnpm run run",
 	];
 	for (const command of blocked) expect(!isReadOnlyCommand(command), `该拦：${command}`).toBeTruthy();
-	// 确认合法的 git config 只读与包管理只读命令仍放行。
+	// Confirm that legitimate read-only git config and package-manager commands are still allowed.
 	for (const okCmd of ["git config -l", "git config --list --show-origin", "git config --get-all user.name", "pnpm lint", "pnpm test"]) {
 		expect(isReadOnlyCommand(okCmd), `合法只读命令应放行：${okCmd}`).toBeTruthy();
 	}
-	// 模块 D 加固：tokenizeReadOnlySegment 词法与 isCoveredByTmpfs 软链规范化、bwrap 优先 bash。
+	// Module D hardening: tokenizeReadOnlySegment lexing plus isCoveredByTmpfs symlink normalization and bwrap preferring bash.
 	const { tokenizeReadOnlySegment, isCoveredByTmpfs, sandboxCommand } = __load0;
 	expect(JSON.stringify(tokenizeReadOnlySegment("git config core.pager 'x # -l'")), "引号内含 # -l 的参数应保持为单个字面量 token").toBe(JSON.stringify(["git", "config", "core.pager", "x # -l"]));
 	expect(JSON.stringify(tokenizeReadOnlySegment("find . '-delete'")), "单引号包裹的开关应还原真实参数").toBe(JSON.stringify(["find", ".", "-delete"]));
 	expect(tokenizeReadOnlySegment("echo 'unclosed"), "未闭合引号应返回 undefined 保守拒绝").toBe(undefined);
 	expect(isCoveredByTmpfs("/tmp") && isCoveredByTmpfs("/tmp/sub/dir"), "/tmp 及子目录应判定会被 tmpfs 遮住").toBeTruthy();
 	expect(!isCoveredByTmpfs("/srv/example-project"), "非 /tmp 目录不应误判被遮住").toBeTruthy();
-	// 指向 /tmp 的符号链接 cwd 必须经 realpathSync 识别为被 tmpfs 遮住，避免 bwrap --tmpfs /tmp 把 cwd 盖掉。
+	// A symlinked cwd pointing at /tmp must be recognized as covered by tmpfs through realpathSync, so bwrap --tmpfs /tmp does not shadow the cwd itself.
 	const tmpTarget = trackTemp(mkdtempSync(join(tmpdir(), "steward-sym-target-")));
 	let linkRoot;
 	try {
@@ -257,7 +257,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 		rmSync(tmpTarget, { recursive: true, force: true });
 		if (linkRoot) rmSync(linkRoot, { recursive: true, force: true });
 	}
-	// runtime 上的门（tool_call 钩子用它）：草案期只读放行、写命令仍拦。
+	// The gate on runtime (used by the tool_call hook): read-only passes during the draft phase, write commands are still blocked.
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-ro-")));
 	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.setTask("看看仓库");
@@ -268,7 +268,7 @@ it("门禁：草案期只读命令放行、写命令照拦", async () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-/** 建一个一次性 git 仓库（沙箱用例要真仓库，又不能依赖后面才定义的 freshRepo）。 */
+/** Create a one-off git repository (sandbox cases need a real repo and cannot depend on freshRepo, which is defined later). */
 function makeRepo(tag: string): string {
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
@@ -287,8 +287,8 @@ it("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研�
 	const { sandboxAvailable, sandboxCommand, isReadOnlyCommand } = __load0;
 	const probe = trackTemp(mkdtempSync(join(tmpdir(), "steward-sandbox-probe-")));
 	if (!sandboxAvailable(probe)) {
-		// 没沙箱（非 Linux / 没 bwrap / 容器禁 userns）就该退回严格白名单，这条用例本机跑不了。
-		// R-17：必须显式 skip 并计入 skipped——以前靠 return 早退，runner 照样打 PASS。
+		// Without a sandbox (non-Linux / no bwrap / container without userns) it should fall back to the strict whitelist; this case cannot run on this machine.
+		// R-17: it must be skipped explicitly and counted as skipped — an early return used to let the runner print PASS anyway.
 		rmSync(probe, { recursive: true, force: true });
 		ctx.skip("本机没有可用的只读沙箱（bwrap），只读门禁无法验证");
 	}
@@ -304,26 +304,26 @@ it("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研�
 			return { ok: false, out: `${failure.stdout ?? ""}${failure.stderr ?? ""}` };
 		}
 	};
-	// 1. 白名单漏掉的写命令：进沙箱就写不动（这正是审计反复打穿的那批）。
-	// 只用「本机真的有」的命令：fd/tree 不一定装，缺了就测不出沙箱（会报 not found 而不是只读）。
+	// 1. Write commands missing from the whitelist: the sandbox makes them unwritable (exactly the batch the audit kept breaking through).
+	// Use only commands that really exist here: fd/tree may be missing, and then the sandbox cannot be tested (it reports not found instead of read-only).
 	for (const command of ["sort -oout.txt a.txt", "find . -fls found.txt", "echo hi > a.txt", "printf x > b.txt"]) {
 		const result = run(command);
 		expect(!result.ok, `沙箱里应当写不动：${command}`).toBeTruthy();
 		expect(/Read-only file system|read-only/i.test(result.out), `应当是只读文件系统的错：${command} → ${result.out}`).toBeTruthy();
 	}
-	// cwd 正好是 /tmp 或 TMPDIR 本身时不能挂 --tmpfs /tmp（会把它自己遮住）。
+	// When the cwd is /tmp or TMPDIR itself, --tmpfs /tmp must not be mounted (it would shadow itself).
 	const atRoot = sandboxCommand("ls", "/tmp");
 	expect(atRoot && !atRoot.includes("--tmpfs"), `/tmp 本身不该被 tmpfs 盖住：${atRoot?.join(" ")}`).toBeTruthy();
 	const nested = sandboxCommand("ls", join(tmpdir(), "steward-nested"));
 	expect(nested && !nested.includes("--tmpfs"), "/tmp 下面的 cwd 也不能被盖住").toBeTruthy();
-	// 只拼参数、不执行：确认「不在临时目录下」的 cwd 仍会挂 tmpfs。
+	// Assemble the arguments only, without executing: confirm a cwd outside the temp directory still mounts tmpfs.
 	const outside = sandboxCommand("ls", "/srv/example-project");
 	expect(outside && outside.slice(0, -4).includes("--tmpfs"), `临时目录以外的 cwd 仍要挂 tmpfs：${outside?.join(" ")}`).toBeTruthy();
 	expect(!existsSync(join(dir, "pwned.txt")), "沙箱里的写入不能落到真实目录").toBeTruthy();
 	expect(!existsSync(join(dir, "out.txt")), "sort -o 不能真的写出文件").toBeTruthy();
 	expect(!existsSync(join(dir, "found.txt")), "find -fls 不能真的写出文件").toBeTruthy();
 	expect(readFileSync(join(dir, "a.txt"), "utf8"), "沙箱里不能改到已有文件").toBe("hi\n");
-	// 2. 调研要用的命令在沙箱里照常工作（否则「先调研」就成了空话）。
+	// 2. The commands research needs keep working inside the sandbox (otherwise "research first" is an empty promise).
 	const readCommands = ["cat a.txt", "ls", "grep -R hi .", "find . -name a.txt"];
 	if (run("command -v rg").ok) {
 		readCommands.push("rg --files .");
@@ -333,7 +333,7 @@ it("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研�
 		expect(result.ok, `沙箱里应当能跑：${command} → ${result.out}`).toBeTruthy();
 	}
 	expect(run("cat a.txt").out.trim(), "沙箱里读文件应当拿到真实内容").toBe("hi");
-	// 真仓库里的只读 git 也要在沙箱里跑得动（调研第一条就是 git log）。
+	// Read-only git in a real repo must also run inside the sandbox (the first thing research does is git log).
 	const repo = makeRepo("sandbox-git");
 	const gitProbe = must(sandboxCommand("git log --oneline -1", repo), "沙箱命令应当能拼出来");
 	expect(gitProbe.length, "沙箱命令应当能拼出来").toBeGreaterThan(0);
@@ -354,12 +354,12 @@ it("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研�
 		const failure = error as { stderr?: string };
 		expect(/Read-only|read-only/i.test(`${failure.stderr ?? ""}`), "沙箱里 git commit 应当因只读失败").toBeTruthy();
 	}
-	// 3. 闸门语义：沙箱可用时，**每一条** shell 命令都套 argv（白名单不设快速通道）。
+	// 3. Gate semantics: when the sandbox is available, **every** shell command is wrapped in argv (no fast path in the whitelist).
 	const { dir: projectDir } = freshProject("gate-sandbox");
 	const runtime = new StewardRuntime({ cwd: projectDir, deliverToBoss: () => {} });
 	const plain = runtime.shellGate("git status");
 	expect(plain?.allow && plain.argv, "`git status` 也要进沙箱（白名单不是旁路）").toBeTruthy();
-	// 审计第 5 轮的打穿点：`git grep -O'cmd'` 藏在参数里，白名单判不出来 → 必须进沙箱。
+	// Round 5 audit break: `git grep -O'cmd'` hides in an argument and the whitelist cannot judge it → it must go into the sandbox.
 	const grepO = runtime.shellGate("git grep -O'touch PWNED_draft' hi");
 	expect(grepO.allow && grepO.argv, "`git grep -O` 必须被沙箱化").toBeTruthy();
 	const gated = runtime.shellGate("find . -fls out.txt");
@@ -368,7 +368,7 @@ it("门禁：草案期 shell 全进只读沙箱 —— 内核挡写入，调研�
 	expect(!noSandbox.allow, "没有沙箱时必须退回严格白名单（判不准就拦）").toBeTruthy();
 	expect(runtime.shellGate("git status", false)?.allow, "没有沙箱时白名单命令仍可原样跑").toBeTruthy();
 	expect(isReadOnlyCommand("git status"), "白名单判定本身不该被沙箱改动").toBeTruthy();
-	// 白名单档也要挡 `git grep -O` / `less -o`（降级时不能留洞）。
+	// The whitelist tier must also block `git grep -O` / `less -o` (no hole left when downgraded).
 	expect(!isReadOnlyCommand("git grep -O'touch x' hi"), "`git grep -O` 是执行命令，白名单也不该放行").toBeTruthy();
 	expect(!isReadOnlyCommand("less -o out.txt README.md"), "`less -o` 会写文件，白名单不该放行").toBeTruthy();
 	expect(!isReadOnlyCommand("rg --log-file=out.txt foo"), "`--log-file` 会写文件，白名单不该放行").toBeTruthy();
@@ -380,13 +380,13 @@ it("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦、shell �
 	const { draftToolGate } = mod;
 	expect(typeof draftToolGate, "draftToolGate 应当导出给单测").toBe("function");
 	const blocked = "草案还没确认：先调研、先交计划。";
-	// 1. write / edit：草案期一律拦，原因原样回给模型。
+	// 1. write / edit: always blocked during the draft phase, with the reason passed back to the model unchanged.
 	for (const name of ["write", "edit"]) {
 		const gate = must(draftToolGate({ toolName: name, input: { path: "a.ts", content: "x" } }, { blocked }), `${name} 应当给出判定`);
 		expect(gate.block, `${name} 应当被拦`).toBe(true);
 		expect(gate.reason, "拦的原因要原样告诉模型").toBe(blocked);
 	}
-	// 2. bash：沙箱可用 → 改写 args.command 成沙箱命令并放行（模型写的那句命令不丢）。
+	// 2. bash: sandbox available → rewrite args.command into the sandbox command and allow it (the command the model wrote is not lost).
 	const record = { toolName: "bash", input: { command: "git grep -O'touch PWNED' hi" } };
 	const gate = draftToolGate(record, {
 		blocked,
@@ -395,19 +395,19 @@ it("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦、shell �
 	expect(!gate, "沙箱放行时不该拦").toBeTruthy();
 	expect(typeof record.input.command === "string" && record.input.command.startsWith("bwrap "), `命令应被改写成沙箱版本：${record.input.command}`).toBeTruthy();
 	expect(record.input.command.includes("git grep -O"), "原始命令要留在沙箱参数里").toBeTruthy();
-	// 3. 沙箱不可用 → shell 命令被拦（降级也不能敞开门）。
+	// 3. Sandbox unavailable → shell commands are blocked (downgrading must not open the door).
 	const denied = draftToolGate({ toolName: "bash", input: { command: "rm -rf src" } }, { blocked, shellGate: () => ({ allow: false }) });
 	expect(denied?.block, "沙箱不可用时写命令应当被拦").toBe(true);
-	// 4. 计划确认后（blocked 为空）不拦、也不改写。
+	// 4. After the plan is confirmed (blocked is empty) nothing is blocked or rewritten.
 	const free = { toolName: "write", input: { path: "a.ts", content: "x" } };
 	expect(!draftToolGate(free, { blocked: undefined }), "计划确认后不该拦写文件").toBeTruthy();
-	// 5. 跟改文件无关的工具，草案期也不拦（read / grep / ls 是调研本身）。
+	// 5. Tools unrelated to file writes are not blocked during the draft phase either (read / grep / ls are the research itself).
 	expect(!draftToolGate({ toolName: "read", input: { path: "a.ts" } }, { blocked }), "读文件不该被拦").toBeTruthy();
-	// 6. 空团队首建期同样拦外部 MCP 工具（含经 codemode 延迟调用），入册后放行。
+	// 6. External MCP tools are likewise blocked during the empty-team first build (including deferred calls via codemode) and allowed after members are hired.
 	const mcpBlocked = draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked });
 	expect(mcpBlocked?.block === true && mcpBlocked.reason.includes("mcp__github__create_issue"), `首建期应拦 MCP 工具：${JSON.stringify(mcpBlocked)}`).toBeTruthy();
 	expect(!draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked: undefined }), "入册后应放行 Boss 调用 MCP 工具").toBeTruthy();
-	// 7. 成员侧角色门禁：只读角色（reviewer/planner）禁 MCP 与越权写工具；manager 与 worker 按 Pi 信任风格放行（manager 根主目录防踩踏由 worktree-guard 按目录守卫）。
+	// 7. Member-side role gate: read-only roles (reviewer/planner) may not use MCP or write tools beyond their rights; manager and worker follow Pi's trust style (the manager's root-directory stomp protection is guarded per directory by worktree-guard).
 	const { checkReadOnlyRoleToolCall } = __load2;
 	for (const role of ["reviewer", "planner"]) {
 		const res = checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" });
@@ -423,7 +423,7 @@ it("门禁：tool_call 钩子的判定（draftToolGate）—— 写拦、shell �
 		expect(!checkReadOnlyRoleToolCall(role, { toolName: "write" }), `${role} 应放行 write`).toBeTruthy();
 		expect(!checkReadOnlyRoleToolCall(role, { toolName: "edit" }), `${role} 应放行 edit`).toBeTruthy();
 	}
-	// 老形状 `args` 只作兜底（别把测试桩的口味当协议）。
+	// The legacy shape `args` is only a fallback (do not mistake the test stub's taste for the protocol).
 	const legacy = { toolName: "bash", args: { command: "git log" } };
 	expect(!draftToolGate(legacy, { blocked, shellGate: () => ({ allow: true, argv: ["bwrap", "--", "sh", "-c", "git log"] }) }), "args 兜底也要能放行").toBeTruthy();
 	expect(String(legacy.args.command).startsWith("bwrap "), "args 兜底时也要改写").toBeTruthy();
@@ -461,7 +461,7 @@ it("wait：boss 结束当前轮，真实输入和退出取消定时唤醒", asyn
 	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
 	process.env.PI_STEWARD_WAIT_SECONDS = "0.02";
 	const start = async () => {
-		// 模拟本轮刚发过 talk（存在待等事项），再调用 wait 进入挂起定时。
+		// Simulate a talk just sent this turn (a pending item exists), then call wait to arm the suspend timer.
 		hookOf(handlers, "tool_execution_end")({ type: "tool_execution_end", toolName: "talk", isError: false }, ctx);
 		const result = await wait.execute("test", {}, undefined, undefined, ctx);
 		expect(result.terminate, "wait 必须立即结束当前模型运行").toBe(true);
@@ -469,7 +469,7 @@ it("wait：boss 结束当前轮，真实输入和退出取消定时唤醒", asyn
 		await hookOf(handlers, "agent_settled")({ type: "agent_settled", aborted: false }, ctx);
 	};
 	try {
-		// 无在途任务、无运行中成员且未发协作消息时禁止 wait（不结束本轮，也不设唤醒定时器）。
+		// wait is forbidden with no in-flight task, no running member and no collaboration message sent (it does not end the turn nor arm a wake timer).
 		const emptyWait = await wait.execute("empty", {}, undefined, undefined, ctx);
 		expect(!emptyWait.terminate && emptyWait.details?.skipped === true, `无待等事项时应拒绝 wait：${JSON.stringify(emptyWait)}`).toBeTruthy();
 		await hookOf(handlers, "agent_settled")({ type: "agent_settled", aborted: false }, ctx);
@@ -496,9 +496,9 @@ it("wait：boss 结束当前轮，真实输入和退出取消定时唤醒", asyn
 });
 
 it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令、write 被拦", async () => {
-	// 审计抓到过：单测喂的是手搓 `{ args }`，而 pi 1.6 的 event 字段是 `input`，
-	// 于是钩子永远拿不到命令（草案期所有 bash 都被拦）。这条用例用 pi 的真事件形状
-	// 驱动真扩展里的真钩子（不经手搓对象），字段名再错就会红。
+	// Caught by the audit: the unit test fed a hand-built `{ args }` while pi 1.6's event field is `input`,
+	// so the hook never got the command (every bash was blocked during the draft phase). This case drives the real hook
+	// inside the real extension with pi's real event shape (no hand-built object), so a wrong field name turns it red.
 	const { default: install } = __load1;
 	const handlers = new Map<string, Handler>();
 	const messages: string[] = [];
@@ -552,7 +552,7 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 	expect(await hookOf(handlers, "input")({ ...input, text: "/skill:pony" }, ctx), "Pi 仍应展开原生技能命令").toBe(undefined);
 	expect(branch.at(-1)?.data.task, "接到新任务后应保存任务标题").toBe("看看仓库");
 	const beforePlanBranch = [...branch];
-	// 1. bash：pi 的真形状是 `input` → 沙箱可用时改写成沙箱命令；无沙箱环境退回严格白名单（只读放行、写命令被拦）。
+	// 1. bash: pi's real shape is `input` → rewritten into the sandbox command when a sandbox is available; without one it falls back to the strict whitelist (read-only allowed, write commands blocked).
 	const { sandboxAvailable } = __load0;
 	const hasSandbox = sandboxAvailable(dir);
 	const bash = { type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: "git log --oneline -1" } };
@@ -566,12 +566,12 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 		const writeBash = { type: "tool_call", toolName: "bash", toolCallId: "c1-write", input: { command: "touch PWNED_draft" } };
 		expect((await toolCall(writeBash))?.block, "无沙箱降级白名单时写命令必须被真钩子拦下").toBe(true);
 	}
-	// 2. 写命令也放行（沙箱里写不动），但 `write` 工具本身被拦。
+	// 2. Write commands are allowed too (they cannot write inside the sandbox), but the `write` tool itself is blocked.
 	const write = { type: "tool_call", toolName: "write", toolCallId: "c2", input: { path: "a.ts", content: "x" } };
 	expect((await toolCall(write))?.block, "草案期 write 应当被拦").toBe(true);
 	const edit = { type: "tool_call", toolName: "edit", toolCallId: "c3", input: { file_path: "a.ts", oldText: "x", newText: "y" } };
 	expect((await toolCall(edit))?.block, "草案期 edit 应当被拦（file_path 也要认得）").toBe(true);
-	// 3. Boss 在空团队下调用 create_task(target="boss") 与 plan 零弹窗立项自驱，但未完成首批雇佣前 write 仍被拦。
+	// 3. With an empty team, Boss creating a task via create_task(target="boss") and plan is zero-dialog self-driven, but write stays blocked until the first hires complete.
 	ctx.hasUI = true;
 	const paths = stewardPaths(dir);
 	const createTaskHook = toolOf(handlers, "tool:create_task");
@@ -591,13 +591,13 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 	const gated = await toolCall(beforeHire);
 	expect(gated?.block, "首批还没入册时 write 应当仍然被拦").toBe(true);
 	expect(/组队|首批|hire/.test(gated?.reason ?? ""), `拦截要引导调 hire 组队：${gated?.reason}`).toBeTruthy();
-	// 4. 首批申请获批入册 → 放行，且后续新任务不再触发写拦截。
+	// 4. Once the first batch of applications is approved and hired → allowed, and later new tasks no longer trigger write interception.
 	const hireTool = toolOf(handlers, "tool:hire");
 	expect(hireTool, "扩展应当注册 hire 工具").toBeTruthy();
 	let opened = 0;
 	ctx.ui.select = async (title: string, choices: string[], options?: { timeout?: number }) => {
 		opened++;
-		// 默认 `en`：未接 `config.language` 的线上路径就应是英文标题（或/中口径另有用例覆盖）。
+		// Default `en`: an online path without `config.language` should get English titles (the zh/en phrasing is covered by other cases).
 		expect(title.includes("阿岩") && title.includes("Hire approval"), `弹窗应显示待批成员：${title}`).toBeTruthy();
 		expect(options?.timeout, "雇佣审批不设超时").toBe(undefined);
 		expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "先保存申请再弹窗").toBe("pending");
@@ -658,7 +658,7 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 });
 
 /**
- * 起一个装着真扩展的假 pi，只为了用 `cmd:steward` 驱动 hire 子命令（跟随 plan-gate 既有驱动方式）。
+ * Start a fake pi carrying the real extension, purely to drive the hire subcommand via `cmd:steward` (following plan-gate's existing driving style).
  */
 async function hireHarness(tag: string) {
 	const { default: install } = __load1;
@@ -679,7 +679,7 @@ async function hireHarness(tag: string) {
 	};
 	install(asExtension(fakePi));
 	const { dir, paths } = freshProject(tag);
-	// 预置一个直属部长：团队非空时「招完仍小于 10 人」免审批（第一批空团队必审批，会把用例卡在弹窗上）。
+	// Preseed one direct manager: with a non-empty team, "fewer than 10 members after hiring" needs no approval (a first batch on an empty team always needs approval and would strand the case on the dialog).
 	const baseTeam = loadTeam(paths);
 	const w0 = { name: "w0", codename: "沈括", role: "manager", department: "", persona: "", createdAt: new Date().toISOString() } as unknown as Member;
 	saveTeam(paths, { ...baseTeam, members: { ...baseTeam.members, w0 } });
@@ -700,11 +700,11 @@ async function hireHarness(tag: string) {
 		sessionManager: { getBranch: () => [] },
 	};
 	await hookOf(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-	// 真 runtime 的招人调用必须能被观测：参数层应当拦住，绝不能让 runtime.hire 落地（它会写花名册/建部门）。
-	// 直接打补丁到原型上，install(fakePi) 内部 new 出来的 runtime 与本文件是同一个类对象。
+	// The real runtime's hire call must be observable: the argument layer should stop it and runtime.hire must never land (it writes the roster and creates departments).
+	// Patch the prototype directly: the runtime constructed inside install(fakePi) is the same class object as this file's.
 	const hires: string[] = [];
 	const originalHire = StewardRuntime.prototype.hire;
-	// 必须原样转发全部实参：`hire(inputs, applicant)` 的第二参丢了会绕开主管授权校验。
+	// All arguments must be forwarded as-is: dropping the second argument of `hire(inputs, applicant)` bypasses the supervisor authorization check.
 	StewardRuntime.prototype.hire = function (...args: Parameters<typeof originalHire>) {
 		const inputs = args[0] ?? [];
 		hires.push(inputs.map((i) => `${i.name}@${i.department ?? ""}`).join(","));
@@ -717,7 +717,7 @@ async function hireHarness(tag: string) {
 		return { members, departments };
 	};
 	const baseline = counts();
-	/** 一次被拒的 hire：`runtime.hire` 零调用 + 花名册成员与部门集合零变化（不只看 parse 抛没抛）。 */
+		/** A rejected hire: zero calls to `runtime.hire` + zero change to roster members and the department set (not just whether parse threw). */
 	const assertNoWrite = (where: string, before = baseline) => {
 		expect(hires.length, `${where}：参数层被拒时不得调用 runtime.hire（实际 ${hires.length} 次：${hires.join(" | ")}）`).toBe(0);
 		const now = counts();
@@ -804,7 +804,7 @@ it("hire 参数：三种重复指定（裸写 / 跨别名 / 等号+裸写）报�
 	expect((h.heard.at(-1) ?? "").includes("只能指定一次"), `等号+裸写重复要报错：${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("等号+裸写重复");
 	expect(h.members().length, `重复指定不得招人：${h.members().join(",")}`).toBe(1);
-	// 空部门名不得被误判成「已设置过」：先 `--部门 ""` 报空，再单独指定一次应当正常招人。
+	// An empty department name must not be mistaken for "already set": first `--dept ""` reports empty, then specifying it once should hire normally.
 	await h.hire('w4:阿黎 --部门 "AI Infra"');
 	const w4 = loadTeam(h.paths).members.w4;
 	expect(w4?.department, `只指定一次应招成功：${h.heard.at(-1)}`).toBe("AI Infra");
@@ -834,30 +834,30 @@ it("hire 参数：七种非法写法（缺值/空引号/选项当值/重复）�
 
 it("hire 参数：等号形式（`--部门=docs w1:阿岩`）不得把后面的游离词当成员，裸写同样报歧义", async () => {
 	const h = await hireHarness("hire-dept-bounded");
-	// 合法：成员写在 --部门 之前（等号形式省掉一跳，但语义与裸写一致）。
+	// Valid: the member goes before --dept (the `=` form saves a token, but the semantics equal the bare form).
 	await h.hire("w1:阿岩 --部门=docs");
 	expect(h.members().includes("w1"), `等号形式应当招成功：${h.heard.at(-1)}`).toBeTruthy();
 	expect(loadTeam(h.paths).members.w1?.department, `等号形式部门名应为 docs：${loadTeam(h.paths).members.w1?.department}`).toBe("docs");
-	// 等号形式不是边界凭证：`--部门=docs w2:小满` 里 w2 归属未知，必须报错且零写入（P1 幽灵成员同类）。
+	// The `=` form is not a boundary witness: in `--dept=docs w2:<codename>` the ownership of w2 is unknown, so it must error with zero writes (same class as the P1 ghost member).
 	const beforeInline = h.counts();
 	await h.hire("w2:小满 --部门=docs w3:阿黎");
 	const inlineTrail = h.heard.at(-1) ?? "";
 	expect(inlineTrail.includes("空格") && inlineTrail.includes("引号"), `等号形式后的游离词要报歧义并给写法：${inlineTrail}`).toBeTruthy();
 	h.assertNoWrite("等号形式后跟成员", beforeInline);
 	expect(!h.members().includes("w2") && !h.members().includes("w3"), `等号形式被拒不得招人：${h.members().join(",")}`).toBeTruthy();
-	// 裸写没有边界，同样报歧义并给写法（且账本零新增）。
+	// The bare form has no boundary: it must likewise report ambiguity and suggest a spelling (with zero ledger additions).
 	const before = h.counts();
 	await h.hire("w4:阿澈 --部门 docs w5:阿黎");
 	const bare = h.heard.at(-1) ?? "";
 	expect(bare.includes("空格") && bare.includes('--部门 "'), `裸写多词要报歧义并给写法：${bare}`).toBeTruthy();
 	h.assertNoWrite("裸写多词", before);
 	expect(!h.members().includes("w4") && !h.members().includes("w5"), `裸写被拒不得招人：${h.members().join(",")}`).toBeTruthy();
-	// 引号形式仍是唯一能带空格的合法写法（成员在前）。
+	// The quoted form is still the only valid spelling that carries spaces (member first).
 	await h.hire('w6:阿澜 --部门="AI Infra"');
 	const w6 = loadTeam(h.paths).members.w6;
 	expect(w6?.department, `等号+引号形式应把空格保留在部门名里：${w6?.department}`).toBe("AI Infra");
 	expect(!h.members().includes("Infra"), `等号+引号形式不许拆出 Infra：${h.members().join(",")}`).toBeTruthy();
-	// 别名、无部门两种合法写法不得被这次收窄误伤。
+	// The two valid spellings — alias and no department — must not be hit by this narrowing.
 	await h.hire("w7:阿漠 --dept=docs");
 	expect(loadTeam(h.paths).members.w7?.department, `--dept= 别名应当继续可用：${loadTeam(h.paths).members.w7?.department}`).toBe("docs");
 	await h.hire("w8:阿洞");
@@ -867,7 +867,7 @@ it("hire 参数：等号形式（`--部门=docs w1:阿岩`）不得把后面的�
 
 it("hire 参数：等号形式的游离词（`--部门=AI Infra` / `--部门=docs extra`）不得招成幽灵成员（真扩展零写入）", async () => {
 	const h = await hireHarness("hire-dept-inline-trail");
-	// 宋禾 P1 原案：`--部门=AI Infra` 会把 `Infra` 招成成员并挂上部门 "AI"。
+	// The original P1 case: `--dept=AI Infra` hires `Infra` as a member and attaches it to department "AI".
 	const beforeSpace = h.counts();
 	await h.hire("w1:阿岩 --部门=AI Infra");
 	const space = h.heard.at(-1) ?? "";
@@ -876,7 +876,7 @@ it("hire 参数：等号形式的游离词（`--部门=AI Infra` / `--部门=doc
 	const afterSpace = h.members();
 	expect(!afterSpace.includes("Infra") && !afterSpace.includes("w1"), `不得招出幽灵成员：${afterSpace.join(",")}`).toBeTruthy();
 	expect(afterSpace.length === 1 && afterSpace[0] === "w0", `被拒的参数不招任何人：${afterSpace.join(",") || "(空)"}`).toBeTruthy();
-	// `--部门=docs extra` 同理：`extra` 归属未知。
+	// Same for `--dept=docs extra`: `extra`'s ownership is unknown.
 	const beforeExtra = h.counts();
 	await h.hire("w2:小满 --部门=docs extra");
 	const extra = h.heard.at(-1) ?? "";
@@ -884,7 +884,7 @@ it("hire 参数：等号形式的游离词（`--部门=AI Infra` / `--部门=doc
 	h.assertNoWrite("等号 + extra", beforeExtra);
 	expect(!h.members().includes("extra") && !h.members().includes("w2"), `不得招出 extra：${h.members().join(",")}`).toBeTruthy();
 	expect(!readFileSync(h.paths.team, "utf8").includes("extra"), "team.json 里也不许有 extra").toBeTruthy();
-	// 引号形式必须招成功，部门名逐字节正确。
+	// The quoted form must hire successfully with the department name byte-for-byte correct.
 	await h.hire('w3:阿澈 --部门="AI Infra"');
 	const w3 = loadTeam(h.paths).members.w3;
 	expect(w3?.department, `引号形式部门名必须逐字节是 AI Infra：${JSON.stringify(w3?.department)}`).toBe("AI Infra");
@@ -968,22 +968,22 @@ it("已有团队：boss 自建根任务后零弹窗执行，不再触发空团�
 	expect(!state.includes("首次雇佣审批"), `已有团队无需重复雇佣：${state}`).toBeTruthy();
 	expect(!runtime.shouldWarnSelfEdit(), "已立根任务后自干不该再亮 selfEdit 警示").toBeTruthy();
 	await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
-	// 新任务对已有团队不再弹确认框或锁写权限。
+	// A new task on an existing team no longer pops a confirmation dialog or locks write permission.
 	runtime.setTask("再改一处");
 	expect(runtime.blockedFromEditing(), "已有团队开启新任务全程零草案锁").toBe(undefined);
 	runtime.stop();
 });
 
 /**
- * 部门命令的夹具：真 `runStewardCommand` + 真 runtime + 真花名册。
+ * Fixture for department commands: the real `runStewardCommand` + real runtime + real roster.
  *
- * 与 `hireHarness` 的差别只有一个：「成员命令真的写盘」正是本组用例要断言的东西，
- * 所以这里不打补丁、不假 runtime —— 只看花名册/召回池有没有如实变化。
+ * The only difference from `hireHarness`: "member commands really write to disk" is exactly what this group asserts,
+ * so nothing is patched and no runtime is faked — only whether the roster/recall pool really changed.
  */
 async function deptHarness(tag: string, seed: { department?: string } = {}) {
 	const { runStewardCommand } = __load1;
 	const { dir, paths } = freshProject(tag);
-	// 中文逐字回归：显式写 zh 配置（不写则默认 en，英文口径由其它用例覆盖）。
+	// Byte-exact zh regression: write a zh config explicitly (without it the default is en, and the English phrasing is covered by other cases).
 	writeFileSync(paths.config, JSON.stringify({ language: "zh" }, null, 2), "utf8");
 	const base = loadTeam(paths);
 	const stamp = new Date().toISOString();
@@ -1020,7 +1020,7 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 		await runStewardCommand(args, { runtime, ui, ctx } as unknown as StewardCommandDeps);
 		return heard.at(-1) ?? "";
 	};
-	/** 一次命令留下的现场：部门名、各部门成员、在岗成员、召回池（逐项拼成可比较的字符串）。 */
+		/** State left by one command: department names, members per department, active members, recall pool (joined item by item into comparable strings). */
 	const snap = () => {
 		const team = loadTeam(paths);
 		const depts = (team.departments ?? []).map((d) => `${d.name}:${d.manager}:${(d.members ?? []).join("+")}`);
@@ -1036,7 +1036,7 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 }
 
 it("dept 参数：引号形式的含空格部门名可以暂时解散/解散（真入口，盘上如实变化）", async () => {
-	// 每种写法各起一个项目：解散是不可逆的一步（再跑一次只会报「没有部门」）。
+	// One project per spelling: dissolving is irreversible (running again only reports "no such department").
 	for (const [label, args, tag] of [
 		["双引号 suspend", 'dept suspend "AI Infra"', "quote"],
 		["单引号 dissolve", "dept dissolve 'AI Infra'", "single"],
@@ -1052,8 +1052,8 @@ it("dept 参数：引号形式的含空格部门名可以暂时解散/解散（�
 		h.cleanup();
 	}
 	const h = await deptHarness("dept-bare-suspend", { department: "AI Infra" });
-	// 无引号：部门命令这一路第二词起是「说明」，所以它去找名为 AI 的部门（不存在）——
-	// 关键是**不发起写操作**，不能把正牌部门拆开来。
+	// Unquoted: in department commands everything from the second word on is the description, so this looks for a department named AI (which does not exist) —
+	// the point is that it **issues no write**, not splitting the real department apart.
 	const before = h.snap();
 	const bare = await h.run("dept suspend AI Infra");
 	expect(before, `无引号写法不得改动任何人：${bare} / ${h.snap()}`).toBe(h.snap());
@@ -1071,7 +1071,7 @@ it("dept 参数：`dept new/lead` 的引号部门名真生效，裸写多词报�
 	expect(/「AI Infra」的部长已换成 丁二\(d2\)/.test(lead), `引号形式应当换部长成功：${lead}`).toBeTruthy();
 	expect(loadTeam(listed.paths).departments[0]?.manager, `盘上部长应变成 d2：${JSON.stringify(loadTeam(listed.paths).departments)}`).toBe("d2");
 	listed.cleanup();
-	// 裸写多词对 new/lead 是歧义（`Infra` 归属未知），必须报错并给引号写法，且零写入。
+	// Multi-word bare form is ambiguous for new/lead (`Infra`'s ownership is unknown): it must error and suggest quoting, with zero writes.
 	for (const [label, args] of [
 		["new 裸写多词", "dept new AI Infra w0"],
 		["lead 裸写多词", "dept lead AI Infra d2"],
@@ -1106,8 +1106,8 @@ it("dept 参数：recall --dept 六种写法（分隔/等号 × 单双引号 × 
 		expect(h.snap().includes("members=[d1,d2,w0]"), `${label} 三名成员都应回到在岗：${h.snap()}`).toBeTruthy();
 		h.cleanup();
 	}
-	// 连续多空格：`parseStewardCommand` 已按空白折叠，落盘为 `AI␠␠Infra` 的部门名**无法**用任何裸写寻址。
-	// 这是既有分层（先折叠再解析）留下的限制，如实记录：可召回的是落盘单空格的那种。
+	// Consecutive spaces: `parseStewardCommand` already collapses whitespace, so a department name persisted as `AI  Infra` **cannot** be addressed by any bare form.
+	// This is a limitation left by the existing layering (collapse, then parse); recorded truthfully: only the single-space persisted form is recallable.
 	const spaced = await deptHarness("dept-recall-dblspace", { department: "AI  Infra" });
 	await spaced.runtime.suspendDepartment("AI  Infra");
 	const miss = await spaced.run('recall --dept="AI  Infra"');
@@ -1117,7 +1117,7 @@ it("dept 参数：recall --dept 六种写法（分隔/等号 × 单双引号 × 
 });
 
 it("dept 参数：原有可用写法不回归（裸多词成员召回、单词部门名、suspend 多词说明）", async () => {
-	// ① 裸多词成员召回：整段 restText 仍是 target（历史语义）。
+	// (1) Bare multi-word member recall: the whole restText is still the target (legacy semantics).
 	const member = await deptHarness("dept-recall-bare", { department: "AI Infra" });
 	await member.runtime.suspendDepartment("AI Infra");
 	const beforeMember = member.snap();
@@ -1127,7 +1127,7 @@ it("dept 参数：原有可用写法不回归（裸多词成员召回、单词�
 	expect(member.snap().includes("members=[d1]"), `丁一应单独回到在岗：${member.snap()}`).toBeTruthy();
 	expect(member.resumeRecallable(), `其余两人仍在召回池：${member.snap()}`).toBe(2);
 	member.cleanup();
-	// ② 单词部门名：裸写与引号都照旧可用（各起一个项目，解散不可逆）。
+	// (2) Single-word department name: bare and quoted forms both still work (one project each, dissolving is irreversible).
 	for (const [label, args, tag] of [
 		["裸写", "dept suspend docs", "bare"],
 		["引号", 'dept suspend "docs"', "quoted"],
@@ -1139,7 +1139,7 @@ it("dept 参数：原有可用写法不回归（裸多词成员召回、单词�
 		expect(/已解散「docs」/.test(msg), `单词部门${label}回执应点名 docs：${msg}`).toBeTruthy();
 		h.cleanup();
 	}
-	// ③ suspend 的说明：引号部门名后面剩余的词整段当说明。
+	// (3) The description of suspend: words left after a quoted department name all become the description.
 	const noteH = await deptHarness("dept-suspend-note", { department: "AI Infra" });
 	const noteBefore = noteH.snap();
 	const noteMsg = await noteH.run('dept suspend "AI Infra" 交接给二组 明天继续');
@@ -1170,11 +1170,11 @@ it("dept 参数：引号没闭合/空引号/缺值一律报错且零写入，不
 		expect(before, `${label} 不得改动花名册/召回池：${msg} / ${h.snap()}`).toBe(h.snap());
 		expect(msg.includes(expectText), `${label} 的报错要含「${expectText}」：${msg}`).toBeTruthy();
 		expect(msg.includes("用法：/steward"), `${label} 要给出合法用法：${msg}`).toBeTruthy();
-		// 未闭合的引号绝不能把后半截名字当部门名去查，更不能带着引号发起写操作。
+		// An unclosed quote must never treat the trailing half of the name as a department to look up, let alone issue a write with the quote attached.
 		expect(!msg.includes("已解散") && !msg.includes("已召回"), `${label} 不得报成功：${msg}`).toBeTruthy();
 		h.cleanup();
 	}
-	// 引号后面还有游离词：对 suspend 是说明（合法），对 recall 是歧义（报错）。
+	// Stray words after a quote: a description for suspend (valid), an ambiguity for recall (error).
 	const trail = await deptHarness("dept-recall-trail", { department: "AI Infra" });
 	await trail.runtime.suspendDepartment("AI Infra");
 	const trailBefore = trail.snap();
@@ -1188,7 +1188,7 @@ it("P1 回归：readonly.ts 拦 ANSI-C/花括号/参数展开与粘连短参，�
 	const { isReadOnlyCommand } = __load0;
 	const { draftToolGate } = __load1;
 
-	// 1) 绕过形态必须全部拦截
+	// 1) Every bypass shape must be blocked
 	const mustBlock = [
 		"git remote -v add evil https://example.com/repo.git",
 		"git remote --verbose set-url origin https://example.com/repo.git",
@@ -1214,7 +1214,7 @@ it("P1 回归：readonly.ts 拦 ANSI-C/花括号/参数展开与粘连短参，�
 		expect(!isReadOnlyCommand(cmd), `必须拦截绕过命令：${cmd}`).toBeTruthy();
 	}
 
-	// 2) 合法高频只读调研命令必须放行（消除误拦）
+	// 2) Legitimate high-frequency read-only research commands must pass (no false blocks)
 	const mustAllow = [
 		"git -C /tmp status",
 		"git --no-pager diff HEAD~1",
@@ -1237,7 +1237,7 @@ it("P1 回归：readonly.ts 拦 ANSI-C/花括号/参数展开与粘连短参，�
 		expect(isReadOnlyCommand(cmd), `合法只读命令不应误拦：${cmd}`).toBeTruthy();
 	}
 
-	// 3) Boss 空团队首建期：严格白名单拦截所有非白名单第三方工具（不限于 mcp__*），同时放行白名单只读与 Steward 工具
+	// 3) Empty-team first build for Boss: the strict whitelist blocks every non-whitelisted third-party tool (not just mcp__*), while whitelisted read-only and Steward tools pass
 	const blocked = "空团队首建期：请先组建团队。";
 	for (const thirdParty of ["apply_patch", "github_push", "db_execute", "custom_write_file", "mcp__linear__create_issue"]) {
 		const res = draftToolGate({ toolName: thirdParty, input: {} }, { blocked });

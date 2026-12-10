@@ -40,8 +40,8 @@ import {
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 
 /**
- * 等待屏障实例、屏障缓冲与在途 taskPromises 在生产类里是 `private`；测试按运行时视图只读访问，
- * 不为了可测性放宽 src 的可见性。
+ * The wait-barrier instance, its buffer and the in-flight taskPromises are `private` in the production class; the test only reads them through a runtime view,
+ * never relaxing src visibility just for testability.
  */
 type RuntimeView = {
 	waitBarriers: WaitBarrierManager;
@@ -62,7 +62,7 @@ const MEMBERS: Hires = [
 	{ name: "m1", codename: "阿管", role: "manager", department: "core" },
 ];
 
-/** 真实运行时夹具：回合挂在闸门上，投递与唤醒全部换成记录器。 */
+/** Real-runtime fixture: turns hang on a gate, delivery and wake-ups are all replaced by recorders. */
 const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
 	const dir = mkdtempSync(join(tmpdir(), `steward-f7-${tag}-`));
 	const paths = stewardPaths(dir);
@@ -104,7 +104,7 @@ const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
 		gates.set(member, gate);
 		return gate;
 	};
-	// 屏障体温计：只读，不碰生产 API。
+	// Barrier thermometer: read-only, no production API touched.
 	const barrier = (owner: string) => {
 		const entry = view(runtime).waitBarriers.get(owner);
 		return (
@@ -145,8 +145,8 @@ const done = (taskId: string, text: string): RackEvent => ({
 });
 
 /**
- * 旧域用协议外的 `reportKind`（"reply"/"failed"）模拟「既不收缩屏障也不算完工的普通回执」，
- * 这里按原值灌注裸帧，行为与旧 runner 完全一致。
+ * The legacy domain used an out-of-protocol `reportKind` ("reply"/"failed") to simulate "an ordinary receipt that neither shrinks the barrier nor counts as completions";
+ * here the raw frame is injected with the original value, so behaviour matches the old runner exactly.
  */
 const raw = (frame: Record<string, unknown>): RackEvent =>
 	frame as unknown as RackEvent;
@@ -237,7 +237,7 @@ it("屏障/F7-2：progress 原路投递，不收缩 remaining、不进缓冲", a
 			`progress 应照常投给 boss：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 
-		// 越级 progress 仍是阶段进展：不打断 wait-all、不收缩、不进缓冲（只允许「立即到达」不适用于 progress）。
+		// A cross-level progress is still a stage update: it does not interrupt wait-all, does not shrink the barrier and does not enter the buffer (only "arrives immediately" does not apply to progress).
 		f.emit("w1", {
 			kind: "report",
 			generation: 1,
@@ -413,7 +413,7 @@ it("屏障/F7-6：紧急回执立即打破屏障并带出在途工单，外来�
 			mode: "all",
 		});
 
-		// 先让本批一条完工进缓冲，紧急回执才有合并正文可看。
+		// Let one completion of this batch enter the buffer first, so an urgent receipt has a merged body to show.
 		f.emit("w1", done(a.taskId, "结论：A 已修好"));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(f.barrier("boss")?.collected, "紧急前应已缓冲 1 条").toBe(1);
@@ -441,7 +441,7 @@ it("屏障/F7-6：紧急回执立即打破屏障并带出在途工单，外来�
 			`提前唤醒应列出仍在途工单：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
 
-		// 外来编号的失败同样是真紧急：必须断屏，不能被降级成直投后留门闩。
+		// A failure from a foreign id is genuinely urgent too: it must break the screen and must not be downgraded to a direct delivery that leaves the latch hanging.
 		f.bossMsgs.length = 0;
 		f.runtime.armWaitBarrier("boss", {
 			tasks: [a.taskId, b.taskId],
@@ -486,9 +486,9 @@ it("屏障/F7-7：暂停中的部长收不到 insert 唤醒，结算聚合回执
 			mode: "all",
 		});
 
-		// 盘上给 m1 追加一条「暂停中的当前任务」：`hasPausedTask` 判真（不触发 pause/resume 机制本身）。
-		// 必须「读现有账本 → 追加 → 写回」：整本覆盖会把上面 `talk` 刚建的 a/b 两行抹掉，那样结单
-		// 的 `tasks.delete` 必然不命中，用例就变成靠「删不到也当成功」的兜底路径才绿（掩盖真语义）。
+		// Append a "paused current task" for m1 on disk: `hasPausedTask` then judges true (without triggering the pause/resume mechanism itself).
+		// It must be "read the existing ledger -> append -> write back": overwriting the whole file would wipe the two a/b lines `talk` just created, so the closing
+		// `tasks.delete` would never hit and the case would only go green through the "deleting nothing also counts as success" fallback (hiding the real semantics).
 		{
 			const pausedRow = {
 				taskId: "t-paused-m1",
@@ -518,7 +518,7 @@ it("屏障/F7-7：暂停中的部长收不到 insert 唤醒，结算聚合回执
 			readTasks(f.paths).some((task) => task.taskId === "t-paused-m1"),
 			"夹具暂停任务应可读",
 		).toBeTruthy();
-		// 看原始账本行（`readTasks` 会按报告新旧过滤，判不了「行是否还在」）。
+		// Look at the raw ledger lines (`readTasks` filters by report freshness, so it cannot tell whether a line still exists).
 		expect(
 			readTaskLedger(f.paths).has(a.taskId) &&
 				readTaskLedger(f.paths).has(b.taskId),
@@ -570,7 +570,7 @@ it("屏障/F7-8：同一 taskId 连续 settle 两次只记一条，collected 不
 			mode: "all",
 		});
 
-		// 直接对屏障管理器连结算两次同一 id（重复结单的等价路径）。
+		// Settle the same id twice directly on the barrier manager (the equivalent path of a duplicate close).
 		const first = view(f.runtime).waitBarriers.settle(
 			new Set([a.taskId]),
 			"done",
@@ -598,8 +598,8 @@ it("屏障/F7-8：同一 taskId 连续 settle 两次只记一条，collected 不
 		).toBe(1);
 		expect(entry?.targets.length, "targets 仍为登记时的 2 项").toBe(2);
 
-		// 补齐第二条后才释放，合并条数不得超过 targets 长度。
-		// boss 屏障的释放等价于 deliverBossDirect(false)（releaseBarrierEntry 的 boss 分支）。
+		// Release only after the second entry arrives; the merged count must never exceed the targets length.
+		// Releasing the boss barrier is equivalent to deliverBossDirect(false) (the boss branch of releaseBarrierEntry).
 		for (const item of view(f.runtime).waitBarriers.settle(
 			new Set([b.taskId]),
 			"done",
@@ -692,7 +692,7 @@ it("屏障/F7-11：老调用点 deliverReceipt（不传 settlesTask）仍按默�
 			mode: "all",
 		});
 
-		// 成员回执的老路：`settleTaskOutcome` → `deliverReceipt`，不带 settlesTask（默认 true）。
+		// The member receipt's legacy path: `settleTaskOutcome` -> `deliverReceipt`, without settlesTask (default true).
 		f.runtime.deliverReceipt(
 			"boss",
 			`[reply from 阿一] (task ${a.taskId})\nA 完工`,
@@ -746,7 +746,7 @@ it("屏障/F7-12：已结算工单的迟到 done 不再进缓冲、不收缩 rem
 			tasks: [a.taskId, b.taskId],
 			mode: "all",
 		});
-		// 屏障先按工单号把 a 收口（账本仍在，所以成员侧 done 仍会被判为「确属该工单」）。
+		// The barrier closes a by task id first (the ledger still exists, so the member-side done is still judged as "really belonging to that task").
 		view(f.runtime).waitBarriers.settle(new Set([a.taskId]), "done");
 		const afterSettle = f.barrier("boss");
 		expect(
@@ -754,7 +754,7 @@ it("屏障/F7-12：已结算工单的迟到 done 不再进缓冲、不收缩 rem
 			`结算后 remaining 1 / collected 1，实际 ${JSON.stringify(afterSettle)}`,
 		).toBeTruthy();
 
-		// 迟到 done：targets 里还有 a，但 remaining 已不含 —— 必须 pass 直投，不得再进缓冲。
+		// A late done: a is still in targets but no longer in remaining — it must pass through as a direct delivery and must not enter the buffer again.
 		f.emit("w1", done(a.taskId, "结论：A 又报了一次"));
 		await new Promise((resolve) => setImmediate(resolve));
 		const entry = f.barrier("boss");
@@ -817,8 +817,8 @@ it("屏障/F7-13：越级告警的 done 仍立即打断屏障并 steer，不被 
 			`越级正文应送达：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
 
-		// 子断言：越级告警即使「无归属」（taskMatchesSender === false）也必须立刻 steer，
-		// 不能被 `urgent = !isProgress` 在 done 上算成 false 而降级成 queue。
+		// Sub-assertion: a cross-level warning must steer immediately even when "unowned" (taskMatchesSender === false),
+		// and must not be computed as false by `urgent = !isProgress` on done and downgraded into the queue.
 		f.bossMsgs.length = 0;
 		f.runtime.armWaitBarrier("boss", {
 			tasks: [a.taskId, b.taskId],
@@ -862,12 +862,12 @@ it("屏障/F7-14：已终止任务的失败回执不错列在途，仍活跃的�
 			mode: "all",
 		});
 
-		// 先缓冲一条常规完工，紧急刷出才有聚合头。
+		// Buffer one regular completion first so the urgent flush has an aggregate header.
 		f.emit("w1", done(a.taskId, "结论：A 已修好"));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(f.barrier("boss")?.collected, "紧急前应已缓冲 1 条").toBe(1);
 
-		// 自动失败结算（runtime-tasks.ts:1562 → deliverReceipt, urgent:true, taskId 已终止 → 默认结单）。
+		// Automatic failure settlement (runtime-tasks.ts:1562 -> deliverReceipt, urgent:true, the taskId is already terminated -> closes by default).
 		f.runtime.deliverReceipt(
 			"boss",
 			`[reply from 阿二] (task ${b.taskId})\n失败：命令失败`,
@@ -884,7 +884,7 @@ it("屏障/F7-14：已终止任务的失败回执不错列在途，仍活跃的�
 			`已终止任务不得错列在途：${failed}`,
 		).toBeTruthy();
 
-		// 对照：仍活跃的阻塞（settlesTask=false）必须留在 remaining 并被列为在途。
+		// Contrast: a blocking item that is still active (settlesTask=false) must stay in remaining and be listed as in flight.
 		f.bossMsgs.length = 0;
 		f.runtime.armWaitBarrier("boss", {
 			tasks: [a.taskId, b.taskId],
@@ -930,7 +930,7 @@ it("屏障/F7-15：他成员冒认本批 taskId 报 done 不得收缩屏障，�
 		});
 		expect(f.barrier("boss")?.remaining, "登记后应剩 2").toBe(2);
 
-		// m1 是 manager 但不是 a 的承做者；同代次，避免被代次过滤提前吃掉。
+		// m1 is a manager but not a's owner; same generation, so the generation filter does not eat it first.
 		f.emit("m1", done(a.taskId, "我替 w1 交卷了"));
 		await new Promise((r) => setImmediate(r));
 		const entry = f.barrier("boss");
@@ -973,7 +973,7 @@ it("盲区 A（策略 A1）：mode=any 等待时下属单被 stopWork 或他人 
 	try {
 		f.openGate("w1");
 		f.openGate("w2");
-		// 1) Boss 在 mode="any" 等待两单，w1 被 stopWork 强停：立刻唤醒 boss 并告知剩余 1 项在途。
+		// 1) Boss waits in mode="any" for two tasks and w1 is force-stopped by stopWork: wake boss immediately and report 1 item still in flight.
 		const a = await f.runtime.talk("w1", "子任务 A");
 		const b = await f.runtime.talk("w2", "子任务 B");
 		f.runtime.setBossState("waiting");
@@ -992,7 +992,7 @@ it("盲区 A（策略 A1）：mode=any 等待时下属单被 stopWork 或他人 
 			`策略 A1：mode=any 下任一任务被强停应立刻唤醒一次 boss 并提示剩余在途：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 
-		// 2) 部长 m1 在 mode="any" 等待自己派给 w2 的单，boss 取消该单：立刻唤醒 m1，不空等 1 小时。
+		// 2) Manager m1 waits in mode="any" for the task it gave w2 and boss cancels it: wake m1 immediately instead of idling for an hour.
 		f.runtime.setBossState("running");
 		await f.runtime.finishTask("boss", b.taskId, { outcome: "cancelled" });
 		f.openGate("w2");
@@ -1029,13 +1029,13 @@ it("盲区 B：任务收尾遇到外部删行/归属拒绝早退时，不伪造�
 		f.runtime.setBossState("waiting");
 		expect(f.barrier("boss")?.remaining, "前置：屏障应跟踪 1 项").toBe(1);
 
-		// 模拟另一个前台直接在磁盘账本里删掉该行（本前台内存仍认为任务在跑）。
+		// Simulate another front desk deleting that line directly on disk (this front desk still thinks the task is running).
 		const ledger = readTaskLedger(f.paths);
 		ledger.delete(a.taskId);
 		writeTaskLedger(f.paths, ledger);
 		f.bossMsgs.length = 0;
 
-		// 放行回合结束：settleTaskOutcome 锁内发现 !assigned 早退，仍必须释放屏障唤醒 boss。
+		// Let the turn end: settleTaskOutcome finds !assigned under the lock and returns early, but must still release the barrier and wake boss.
 		gate.resolve({ status: "done", text: "晚到正文" });
 		await view(f.runtime).taskPromises.get(a.taskId);
 		expect(
@@ -1055,7 +1055,7 @@ it("盲区 B：任务收尾遇到外部删行/归属拒绝早退时，不伪造�
 });
 
 it("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、链式空等末端与正常活跃链", async () => {
-	// 1) 二元环 boss <-> m1：选最高优先级 boss 打破。
+	// 1) Two-node cycle boss <-> m1: break it by picking the highest-priority boss.
 	const s1 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(),
@@ -1073,7 +1073,7 @@ it("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、
 		`二元环应选 boss 打破：${JSON.stringify(s1)}`,
 	).toBeTruthy();
 
-	// 2) 三元环 m1 -> w1 -> w2 -> m1：选 manager m1 打破。
+	// 2) Three-node cycle m1 -> w1 -> w2 -> m1: break it by picking manager m1.
 	const s2 = detectWaitStalls({
 		waiters: new Set(["m1", "w1", "w2"]),
 		activeNodes: new Set(),
@@ -1093,7 +1093,7 @@ it("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、
 		`三元环应选 manager m1 打破：${JSON.stringify(s2)}`,
 	).toBeTruthy();
 
-	// 3) 链式空等 boss(waiting) -> m1(waiting) -> w1(idle)：只唤醒末端 m1，不误同时唤醒 boss。
+	// 3) Chain of idle waiting boss(waiting) -> m1(waiting) -> w1(idle): wake only m1 at the tail, not boss at the same time.
 	const s3 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(),
@@ -1111,7 +1111,7 @@ it("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、
 		`链式空等应只唤醒末端 m1：${JSON.stringify(s3)}`,
 	).toBeTruthy();
 
-	// 4) 正常活跃链 boss(waiting) -> m1(waiting) -> w1(running)：零误报。
+	// 4) Normal active chain boss(waiting) -> m1(waiting) -> w1(running): zero false positives.
 	const s4 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(["w1"]),
@@ -1130,7 +1130,7 @@ it("盲区 C（图算法）：detectWaitStalls 准确识别死锁环优先级、
 it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标静默结束变 idle 时立刻唤醒等待者", async () => {
 	const f = makeRuntime("blindspot-c");
 	try {
-		// 1) 循环死锁：boss 派单给 m1，m1 发 talk 给 boss 后进 waiting，boss 也进 waiting → 立刻打破死锁唤醒 boss。
+		// 1) Circular deadlock: boss dispatches to m1, m1 talks to boss then goes waiting and boss goes waiting too -> break the deadlock and wake boss at once.
 		const m1Gate = f.openGate("m1");
 		const m1Task = await f.runtime.talk("m1", "统筹方案");
 		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
@@ -1149,32 +1149,32 @@ it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标
 				f.bossMsgs[0]!.text.includes("阿管"),
 			`双方互等必须立刻向 boss 发死锁告警唤醒：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
-		// 重复调用 checkWaitStalls 不应二次轰炸。
+		// A repeated checkWaitStalls call must not re-bombard.
 		f.runtime.checkWaitStalls();
 		expect(
 			f.bossMsgs.length,
 			`未恢复运行前不得重复发死锁唤醒：${JSON.stringify(f.bossMsgs)}`,
 		).toBe(1);
 
-		// 结束第 1 步的 m1 任务，让 m1 后续可真正回到 idle。
+		// End the m1 task from step 1 so m1 can really return to idle afterwards.
 		f.runtime.setBossState("running");
 		m1Gate.resolve({ status: "done", text: "方案已交" });
 		await view(f.runtime).taskPromises.get(m1Task.taskId);
 
-		// 2) 孤立空等：w1 给 m1 发 talk 后进 waiting，m1 跑完直接 settled 变 idle 未回复 → 立刻唤醒 w1。
+		// 2) Isolated idle waiting: w1 talks to m1 then goes waiting, m1 finishes and settles to idle without replying -> wake w1 at once.
 		f.emit("m1", { kind: "agent_start", generation: 1 });
 		f.emit("w1", { kind: "agent_start", generation: 1 });
 		await f.runtime.sendTalk("w1", "m1", "请问这个字段怎么定义？");
 		f.inserts.length = 0;
 
-		// m1 仍在 running，w1 进入 waiting 时不应误唤醒。
+		// m1 is still running, so w1 entering waiting must not trigger a false wake.
 		f.emit("w1", { kind: "waiting", generation: 1 });
 		expect(
 			f.inserts.filter((item) => item.name === "w1").length,
 			`目标 m1 仍在 running 时不得提前唤醒 w1：${JSON.stringify(f.inserts)}`,
 		).toBe(0);
 
-		// 第 1 次 m1 settled 时，followUpBatcher 会先把 w1 的提问冲给 m1 读（m1 即将起新一轮答复），此时不得误唤醒 w1。
+		// On m1's first settle, followUpBatcher flushes w1's question to m1 first (m1 is about to start a new round of replies), and w1 must not be woken then.
 		f.emit("m1", { kind: "settled", generation: 1 });
 		expect(
 			f.inserts.some(
@@ -1187,7 +1187,7 @@ it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标
 			`提问刚冲给 m1 时不得提前误唤醒 w1：${JSON.stringify(f.inserts)}`,
 		).toBe(0);
 
-		// m1 读完提问起跑但依然没回复 w1 就 settled 回 idle：此刻立刻触发孤立空等唤醒 w1。
+		// m1 starts running after reading the question but settles back to idle without replying to w1: the isolated idle-waiting wake must fire for w1 right now.
 		f.emit("m1", { kind: "agent_start", generation: 1 });
 		f.emit("m1", { kind: "settled", generation: 1 });
 		const w1Wakes = f.inserts.filter((item) => item.name === "w1");
@@ -1204,7 +1204,7 @@ it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标
 it("汇聚屏障范围回归：未选中的在途工单不得制造 boss 假死锁", async () => {
 	const f = makeRuntime("barrier-scope");
 	try {
-		// boss 同时有派给 m1 的在途工单与派给 w2 的独立任务，但只显式 wait(all) w2。
+		// boss has an in-flight task to m1 and an independent task to w2 at the same time, but explicitly waits (all) for w2 only.
 		f.openGate("m1");
 		await f.runtime.talk("m1", "统筹方案");
 		f.openGate("w2");
@@ -1220,7 +1220,7 @@ it("汇聚屏障范围回归：未选中的在途工单不得制造 boss 假死�
 			`屏障只应跟踪 w2：${JSON.stringify(armed)}`,
 		).toBeTruthy();
 
-		// m1 向 boss 发 talk 后进 waiting；boss 也 waiting。m1 工单不在屏障范围内，不得与回话边拼成环。
+		// m1 talks to boss then goes waiting; boss is waiting too. m1's task is outside the barrier scope, so it must not be stitched into a cycle with the reply edge.
 		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
 		f.bossMsgs.length = 0;
 		f.emit("m1", { kind: "waiting", generation: 1 });
@@ -1234,7 +1234,7 @@ it("汇聚屏障范围回归：未选中的在途工单不得制造 boss 假死�
 			`屏障应仍在途等 w2：${JSON.stringify(f.barrier("boss"))}`,
 		).toBe(1);
 
-		// w2 正常完工：仍按屏障范围交付，m1 未结工单不影响本批收口。
+		// w2 finishes normally: it is still delivered within the barrier scope, and m1's unclosed task does not disturb this batch's wrap-up.
 		f.emit("w2", done(w2Task.taskId, "结论：w2 已完工"));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(!f.barrier("boss"), "w2 完工后屏障应释放").toBeTruthy();
@@ -1264,7 +1264,7 @@ it("汇聚屏障范围回归：屏障内真循环等待仍唤醒", async () => {
 			`屏障应跟踪 m1：${JSON.stringify(armed)}`,
 		).toBeTruthy();
 
-		// m1 向 boss 发 talk 后进 waiting；boss wait(all) m1 构成真环，必须立刻打破。
+		// m1 talks to boss then goes waiting; with boss waiting (all) on m1 this is a real cycle and must be broken at once.
 		const talk = await f.runtime.sendTalk("m1", "boss", "需要你确认验收口径");
 		expect(
 			talk.ok,
@@ -1294,7 +1294,7 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 		["m2", 2],
 	]);
 
-	// 1) boss(wait any) <-> m1 成环，但 boss 另有 w2(running) 可推进：不是死锁。
+	// 1) boss(wait any) <-> m1 form a cycle, but boss also has w2(running) to make progress: not a deadlock.
 	const s1 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(["w2"]),
@@ -1313,7 +1313,7 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 		`wait(any) 有独立在跑路径不得误报：${JSON.stringify(s1)}`,
 	).toBe(0);
 
-	// 2) 经另一等待者链可推进：boss(any) -> m1(环) 与 m2(waiting) -> w3(running)。
+	// 2) Progress is possible through another waiter chain: boss(any) -> m1(cycle) and m2(waiting) -> w3(running).
 	const s2 = detectWaitStalls({
 		waiters: new Set(["boss", "m1", "m2"]),
 		activeNodes: new Set(["w3"]),
@@ -1331,7 +1331,7 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 	});
 	expect(s2.length, `经可推进等待者链不得误报：${JSON.stringify(s2)}`).toBe(0);
 
-	// 3) 同一图 boss 改成 wait(all)：仍被必要目标 m1 阻塞，必须报死锁。
+	// 3) The same graph with boss switched to wait(all): still blocked by the necessary target m1, so a deadlock must be reported.
 	const s3 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(["w2"]),
@@ -1350,7 +1350,7 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 		`wait(all) 必要目标成环仍须唤醒 breaker：${JSON.stringify(s3)}`,
 	).toBeTruthy();
 
-	// 4) 没有任何可推进路径：wait(any) 环仍按死锁唤醒。
+	// 4) No progress path at all: the wait(any) cycle still wakes as a deadlock.
 	const s4 = detectWaitStalls({
 		waiters: new Set(["boss", "m1"]),
 		activeNodes: new Set(),
@@ -1369,8 +1369,8 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 		`无可推进路径的 wait(any) 环仍须唤醒 breaker：${JSON.stringify(s4)}`,
 	).toBeTruthy();
 
-	// 5) 可推进节点只在环外仍可漏报：a(all)->[p,b]、p(any)->[b,running]、b(all)->[a]。
-	// p 可经 running 推进，但 a↔b 仍互相阻塞，DFS 必须先剔除 p 再在不可推进子图上找环。
+	// 5) Progressable nodes outside the cycle can still cause a miss: a(all)->[p,b], p(any)->[b,running], b(all)->[a].
+	// p can progress through running, but a and b still block each other; DFS must prune p first and then find the cycle in the non-progressable subgraph.
 	const s5 = detectWaitStalls({
 		waiters: new Set(["a", "b", "p"]),
 		activeNodes: new Set(["running"]),
@@ -1405,7 +1405,7 @@ it("等待语义（图算法）：wait(any) 有可推进路径时环不算死锁
 it("等待语义（Runtime 集成）：默认 wait(any) 有独立在跑任务时不得误报死锁，独立任务完工仍唤醒 boss", async () => {
 	const f = makeRuntime("any-progress");
 	try {
-		// boss 并行派 m1 与 w2；m1 的 talk 已交付并进 waiting，w2 仍在 running。
+		// boss dispatches to m1 and w2 in parallel; m1's talk was delivered and it went waiting, while w2 is still running.
 		f.openGate("m1");
 		await f.runtime.talk("m1", "统筹方案");
 		f.openGate("w2");
@@ -1419,7 +1419,7 @@ it("等待语义（Runtime 集成）：默认 wait(any) 有独立在跑任务时
 			`w2 仍在 running 时不得误报死锁：${JSON.stringify(f.bossMsgs)}`,
 		).toBe(0);
 
-		// w2 独立完工应正常唤醒 boss（任一返回）。
+		// w2 finishing independently must wake boss normally (whichever returns first).
 		f.emit("w2", done(w2Task.taskId, "结论：w2 已完工"));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(
@@ -1457,7 +1457,7 @@ it("汇聚屏障范围回归：范围外 talk 链不得撑大 wait(all) 成三�
 	try {
 		f.openGate("w2");
 		const w2Task = await f.runtime.talk("w2", "独立可完成的任务");
-		// boss → m1 → m2 → boss 三条 talk 边，均不在 wait(all) 声明的屏障范围内。
+		// Three talk edges boss -> m1 -> m2 -> boss, none inside the barrier scope declared by wait(all).
 		expect(
 			(await f.runtime.sendTalk("boss", "m1", "方案先过一遍")).ok,
 			"boss 应能 talk m1",
@@ -1481,7 +1481,7 @@ it("汇聚屏障范围回归：范围外 talk 链不得撑大 wait(all) 成三�
 				armed.tracking[0] === w2Task.taskId,
 			`屏障只应跟踪 w2：${JSON.stringify(armed)}`,
 		).toBeTruthy();
-		// 三条 talk 边两端都进入 waiting，旧实现会把它们并入 boss 的等待边拼成 boss→m1→m2→boss 假环。
+		// Both ends of the three talk edges enter waiting; the old implementation folded them into boss's wait edges and built a fake boss->m1->m2->boss cycle.
 		f.bossMsgs.length = 0;
 		f.inserts.length = 0;
 		f.emit("m1", { kind: "waiting", generation: 1 });
@@ -1578,7 +1578,7 @@ it("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、�
 			return "";
 		};
 		try {
-			// 1) 运行中部长收到 urgent 回执（下属失败/卡死告警）：立即 steer 打断（顺带合并已有缓冲），不再压入普通 followUp
+			// 1) A running manager receives an urgent receipt (subordinate failure/stuck warning): steer and interrupt immediately (merging the existing buffer), no longer queued as an ordinary followUp
 			rt.tracker.begin("m1", "t-m1");
 			rt.deliverReceipt("m1", "常规回执1", {
 				from: "阿一",
@@ -1602,7 +1602,7 @@ it("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、�
 				`urgent 回执必须合并缓冲立即 steer 部长：${JSON.stringify(memberInserts)}`,
 			).toBeTruthy();
 
-			// 2) 显式 bossDelivery: "queue" 时，Boss 运行中累计 6 条也不得强行转 steer
+			// 2) With explicit bossDelivery: "queue", 6 accumulated entries while Boss is running must not be forced into steer
 			view(rt).config.bossDelivery = "queue";
 			rt.setBossState("running");
 			for (let i = 1; i <= 6; i += 1) {
@@ -1627,7 +1627,7 @@ it("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、�
 			rt.stop();
 		}
 
-		// 3) 扩展层状态机：wait 工具执行期不提前置 bossState="waiting"，agent_settled 刷缓冲时清屏障并复位 idle
+		// 3) Extension-layer state machine: while the wait tool executes, bossState="waiting" is not set early; when agent_settled flushes the buffer it clears the barrier and resets idle
 		const handlers = new Map<string, HookHandler[]>();
 		const tools = new Map<string, ToolDef>();
 		const sentMsgs: { msg: unknown; opts?: unknown }[] = [];
@@ -1664,18 +1664,18 @@ it("紧急路由与 Boss 投递/等待状态机：urgent 透传部长 steer、�
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			// 借 create_task 建一条在途成员任务，再在当前轮内调用 wait
+			// Create an in-flight member task via create_task, then call wait within the current turn
 			const createTaskTool = tools.get("create_task");
 			const waitTool = tools.get("wait");
-			// 触发 runtime 惰性初始化并调 wait（模拟 boss 有待回复 talk，用 talk/report 或直接验证 wait 工具后未提前切 waiting）
+			// Trigger runtime lazy initialization and call wait (simulating a boss with a talk awaiting reply; use talk/report or verify directly that wait does not switch to waiting early)
 			expect(
 				waitTool && createTaskTool,
 				"应注册 wait 与 create_task 工具",
 			).toBeTruthy();
-			// 通过 talk 让 bossAwaitingReply = true（不需要真跑 rack，只验证状态机不提前切 waiting）
+			// Make bossAwaitingReply = true via talk (no real rack needed; only verifying the state machine does not switch to waiting early)
 			const getTaskTool = tools.get("get_task")!;
 			await getTaskTool.execute!("gt1", {}, undefined, undefined, ctx);
-			// 直接触发 agent_settled（无 bossWait 时应置 idle，且无报错）
+			// Fire agent_settled directly (without bossWait it should set idle and raise no error)
 			await emitHook("agent_settled", { aborted: false });
 		} finally {
 			await emitHook("session_shutdown", { reason: "exit" });
@@ -1700,14 +1700,14 @@ it("P0 回归：bossDelivery=queue 攒满 >=5 条后 flushFollowUps 失败回填
 	try {
 		view(runtime).config.bossDelivery = "queue";
 		runtime.setBossState("running");
-		// 模拟 bossDelivery="queue" 下运行期连续攒下 6 条回执（超过自动 steer 阈值 5）
+		// Simulate 6 receipts accumulating during a run under bossDelivery="queue" (above the auto-steer threshold of 5)
 		for (let i = 1; i <= 6; i++) {
 			runtime.deliverReceipt("boss", `回执-${i}`, {
 				from: "w1",
 				taskId: `t-${i}`,
 			});
 		}
-		// 前台暂不可达：flushFollowUps 返回 false 并回填，绝不能因第 5 次 enqueue 触发 steer 蒸发前 5 条！
+		// The front desk is temporarily unreachable: flushFollowUps returns false and refills; the 5th enqueue must never trigger steer and vaporize the first 5 entries!
 		expect(runtime.flushFollowUps("boss"), "前台不可达时应返回 false").toBe(
 			false,
 		);
@@ -1777,7 +1777,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			// 触发 runtime 创建并标记 bossAwaitingReply，再调用 wait 挂上 bossWait
+			// Trigger runtime creation, mark bossAwaitingReply, then call wait to attach bossWait
 			await tools.get("get_task").execute("gt", {}, undefined, undefined, ctx);
 			await emitHook("tool_execution_end", {
 				toolName: "talk",
@@ -1795,7 +1795,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 				`wait 应成功挂起：${JSON.stringify(waitRes)}`,
 			).toBeTruthy();
 
-			// 场景 A：aborted=true 结算时，必须取消 wait 且置 bossState="idle"（不得残留 waiting 导致虚假 orphan 唤醒）
+			// Case A: on settlement with aborted=true, the wait must be cancelled and bossState set to "idle" (no leftover waiting that causes a bogus orphan wake)
 			await emitHook("agent_settled", { aborted: true });
 			expect(
 				!sentMsgs.some((m) =>
@@ -1806,7 +1806,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 				`aborted 结算不得触发虚假等待结束告警：${JSON.stringify(sentMsgs)}`,
 			).toBeTruthy();
 
-			// 场景 B：hasPendingMessages()=true 时结算，也必须取消 wait 且不留 waiting 态
+			// Case B: settling while hasPendingMessages()=true must also cancel the wait and leave no waiting state
 			await emitHook("before_agent_start", { systemPrompt: "" });
 			await emitHook("tool_execution_end", {
 				toolName: "talk",
@@ -1838,7 +1838,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 });
 
 it("屏障/F7-16：停机/reload 时 boss 屏障已收回执转待投缓冲，重启只重放一次", async () => {
-	// 再次构造一个 runtime（模拟同会话 reload 重建 / 进程重启），只记录 boss 投递。
+	// Build another runtime (simulating a same-session reload rebuild or a process restart) that only records boss deliveries.
 	const mkNext = (dir: string) => {
 		const delivered: string[] = [];
 		const rt = new StewardRuntime({
@@ -1851,7 +1851,7 @@ it("屏障/F7-16：停机/reload 时 boss 屏障已收回执转待投缓冲，�
 		return { rt, delivered };
 	};
 
-	// A) reload 路径：`session_shutdown` 只 `takeBossBuffer()` 带走、不投递，同会话重建后只重放一次。
+	// A) Reload path: `session_shutdown` only `takeBossBuffer()`s it away without delivering, and a same-session rebuild replays it exactly once.
 	const fA = makeRuntime("16a");
 	try {
 		fA.openGate("w1");
@@ -1907,7 +1907,7 @@ it("屏障/F7-16：停机/reload 时 boss 屏障已收回执转待投缓冲，�
 		rmSync(fA.dir, { recursive: true, force: true });
 	}
 
-	// B) quit/切团队路径：`persistBossBuffer()` 落盘，重启 hydrate 后只重放一次，投递成功后按 persistedId 清盘。
+	// B) Quit/switch-team path: `persistBossBuffer()` writes to disk, a restart hydrates it and replays once, clearing the file by persistedId after a successful delivery.
 	const fB = makeRuntime("16b");
 	try {
 		fB.openGate("w1");
@@ -1981,7 +1981,7 @@ it("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单�
 			mode: "all",
 		});
 
-		// 先缓冲 A 的完工回执，屏障只剩 w2 在途。
+		// Buffer A's completion receipt first so only w2 remains in flight at the barrier.
 		f.emit("w1", done(a.taskId, "结论：A 已修好"));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(
@@ -1990,7 +1990,7 @@ it("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单�
 		).toBe(1);
 		f.runtime.tracker.finish("w1");
 
-		// 真实入口：状态跟踪器判 w2 卡死 → runtime-delivery.notifyStuck → deliverReceipt(urgent)。
+		// Real entry: the state tracker judges w2 stuck -> runtime-delivery.notifyStuck -> deliverReceipt(urgent).
 		f.runtime.tracker.begin("w2", b.taskId);
 		const stuck = f.runtime.tracker.tick(Date.now() + 10_000_000);
 		expect(
@@ -2022,7 +2022,7 @@ it("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单�
 it("屏障/F7-17：旧版中文交接簿仍可读取、正文原样透传（中文锚点双兼容）", async () => {
 	const f = makeRuntime("17");
 	try {
-		// 旧版（中文文案时期）落盘的 handover.json：字段结构不变，正文是中文。
+		// A handover.json persisted by an older version (the Chinese-copy era): the field structure is unchanged, the body is in Chinese.
 		writeFileSync(
 			handoverFile(f.paths),
 			JSON.stringify({

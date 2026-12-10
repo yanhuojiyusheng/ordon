@@ -1,8 +1,8 @@
 /**
- * task-model 域专属夹具：把旧 `scripts/unit/task-model.mjs` 里的本地原语收拢到一处。
+ * task-model domain fixture: gathers the local primitives that used to live in `scripts/unit/task-model.mjs` into one place.
  *
- * 只做本域需要的事，不外溢到 `test/helpers/**`（那四个文件是 Phase 0 的共享面，本域不改）。
- * 共享能力一律复用：`freshProject`/`trackTempDir`/`trackChild`（`helpers/fixture.ts`）、
+ * Only what this domain needs; nothing spills into `test/helpers/**` (those four files are Phase 0's shared surface and this domain leaves them alone).
+ * Shared capabilities are always reused: `freshProject`/`trackTempDir`/`trackChild` (`helpers/fixture.ts`),
  * `buildSampleTeam`/`hireApproved`（`helpers/team-factory.ts`）、`spawnProbe`（`helpers/child-probe.ts`）。
  */
 
@@ -35,16 +35,16 @@ import type { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { buildSampleTeam as buildSampleTeamRows, type SampleMemberInput } from "../helpers/team-factory.ts";
 
-/** 仓库根：源码文本扫描（`:7385–7394` 那条）与 `src/rack/rack.ts` 直跑都以它为基准。 */
+/** Repo root: the source-text scan (`:7385-7394`) and the direct run of `src/rack/rack.ts` both use it as the base. */
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 
-/** 取工具回执里第一段文本：`content` 是 TextContent/ImageContent 联合，测试只关心文本。 */
+/** Take the first text segment of a tool receipt: `content` is a TextContent/ImageContent union and tests only care about text. */
 export function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
 	const first = result.content[0];
 	return first?.type === "text" ? (first.text ?? "") : "";
 }
 
-/** 工具回执（旧 runner 只读 `isError` / `content` / `details` 三个字段）。 */
+/** A tool receipt (the old runner only read `isError` / `content` / `details`). */
 export interface ToolReceipt<D = Record<string, unknown>> {
 	isError?: boolean;
 	content: Array<{ type: string; text?: string }>;
@@ -52,8 +52,8 @@ export interface ToolReceipt<D = Record<string, unknown>> {
 }
 
 /**
- * 以工具真实的 5 参 `execute(id, params, signal, onUpdate, ctx)` 签名调用：
- * 旧 runner 只传前两参，这里统一补 `undefined` 与最小 `ctx`，避免每处手写样板。
+ * Call with the tool's real five-parameter `execute(id, params, signal, onUpdate, ctx)` signature:
+ * the old runner passed only the first two, so this uniformly supplies `undefined` plus a minimal `ctx` instead of hand-writing the boilerplate everywhere.
  */
 export async function callTool<D = Record<string, unknown>>(
 	tool: unknown,
@@ -75,7 +75,7 @@ export async function callTool<D = Record<string, unknown>>(
 	return execute(id, params, options.signal, undefined, { cwd: root });
 }
 
-/** `tasks.json` 账本一行（旧 runner 直接 JSON.parse 后摸字段）。 */
+/** One row of the `tasks.json` ledger (the old runner JSON.parsed it and poked at fields). */
 export interface LedgerTask {
 	taskId: string;
 	text: string;
@@ -86,7 +86,7 @@ export interface LedgerTask {
 	rootTaskId?: string;
 }
 
-/** 旧域的七人花名册（审查部/修复部/两名直属成员），本域 90 余处调用都靠它。 */
+/** The legacy domain's seven-person roster (a review department, a fix department, two direct reports); 90-odd call sites in this domain rely on it. */
 const SEED_MEMBERS: SampleMemberInput[] = [
 	{ name: "m_rev", codename: "老陈", role: "manager", department: "审查部" },
 	{ name: "r1", codename: "林清", role: "reviewer", department: "审查部" },
@@ -97,7 +97,7 @@ const SEED_MEMBERS: SampleMemberInput[] = [
 	{ name: "d2", codename: "苏明", role: "worker", department: "" },
 ];
 
-/** 建目录 + 落七人花名册，返回本目录的 paths/team。 */
+/** Create the directory and persist the seven-person roster; returns this directory's paths/team. */
 export function buildSampleTeam(dir: string): { paths: StewardPaths; team: Team } {
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -111,8 +111,8 @@ export function buildSampleTeam(dir: string): { paths: StewardPaths; team: Team 
 }
 
 /**
- * 排空待办：搭乘单（`insert` 只投一条触发消息的并行工单）现在会续跑成独立回合，
- * 而 `settlePending` 只等调用那一刻在跑的回合，新排上的回合要再等一轮，所以循环到 pending 清空。
+ * Drain the backlog: a piggyback dispatch (an `insert` with just one trigger message for a parallel task) now continues as its own turn,
+ * while `settlePending` only waits for turns running at call time, so newly queued turns need another round; hence the loop until pending is empty.
  */
 export async function drainPending(runtime: TestRuntime, rounds = 6, timeoutMs = 3000): Promise<number> {
 	const queued = runtime as unknown as { readonly pending: Map<string, unknown> };
@@ -120,7 +120,7 @@ export async function drainPending(runtime: TestRuntime, rounds = 6, timeoutMs =
 	return queued.pending.size;
 }
 
-/** 断言某次调用必须抛错，且报错文案命中给定正则（拒绝必须传到调用方，不能被 fire-and-forget 吞掉）。 */
+/** Assert that a call must throw and the error message matches the given regex (a refusal must reach the caller, never be swallowed by fire-and-forget). */
 export async function assertRejects(
 	fn: () => Promise<unknown> | unknown,
 	pattern: RegExp,
@@ -138,7 +138,7 @@ export async function assertRejects(
 	}
 }
 
-/** 建一个临时 git 仓库（已有一笔 init 提交），目录由 `trackTempDir` 兜底回收。 */
+/** Create a temporary git repository (already has one init commit); `trackTempDir` reclaims the directory. */
 export function initGitRepo(prefix: string): string {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
 	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
@@ -151,13 +151,13 @@ export function initGitRepo(prefix: string): string {
 }
 
 /**
- * 判本机 Node 能不能直跑 `.ts`（`--experimental-strip-types` 擦除）。
+ * Decide whether this machine's Node can run `.ts` directly (erased by `--experimental-strip-types`).
  *
- * 返回 `undefined` 表示「没证据判成不支持」（照常跑断言），否则返回给用户看的跳过原因。
- * 构建字段缺失时退回一次最小子进程探针，且必须**两条同时成立**才算证据：探针非零退出 + Node
- * 自己的整行 `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`。
- * 只看 stderr 里有没有 `[ERR_NO_TYPESCRIPT]` 这个片段不行：成功子进程的启动提示、路径、或夹具
- * 自己的 `test harness: [ERR_NO_TYPESCRIPT] ignored` 都能把整条用例静默跳过（假绿）。
+ * `undefined` means "no evidence, treat as supported" (run the assertions as usual); otherwise returns the skip reason shown to the user.
+ * When build fields are missing it falls back to one minimal child probe, and **both** must hold to count as evidence: the probe exits non-zero + Node's own full line
+ * `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`.
+ * Merely looking for the `[ERR_NO_TYPESCRIPT]` fragment in stderr is not enough: a successful child's startup banner, a path, or the fixture's own
+ * `test harness: [ERR_NO_TYPESCRIPT] ignored` can all silently skip a whole case (a fake green).
  */
 export function typeScriptStripUnsupported(): string | undefined {
 	const amaro = (process.config as { variables?: Record<string, unknown> }).variables?.["node_use_amaro"];
@@ -167,22 +167,22 @@ export function typeScriptStripUnsupported(): string | undefined {
 		encoding: "utf8",
 		timeout: 15_000,
 	});
-	// status 为 null（被信号打断/超时）说明不是「缺擦除能力」，不拿它当跳过理由。
+	// A null status (killed by a signal / timed out) means this is not "missing erase support", so it is never a skip reason.
 	if (probe.status === null || probe.status === 0) return undefined;
-	// 认 Node 的**完整报错行**：发行版 v22.22.1 实测为
+	// Match Node's **full error line**: on distro v22.22.1 it measured as
 	// `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`。
 	if (!/^Error \[ERR_NO_TYPESCRIPT\]: Node\.js is not compiled with TypeScript support$/m.test(probe.stderr ?? "")) return undefined;
 	return `构建字段 node_use_amaro 缺失，且子进程以 exit=${probe.status} 报 Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`;
 }
 
 /**
- * 测试替身面：旧 runner 直接摸运行时私有字段/内部控制器（本域 190+ 处），这里集中声明一次真实签名，
- * 让每条用例照常接受 `tsc` 检查。成员类型全部复用 `src/` 导出的公开类型，未放宽成 `unknown`/`any`。
+ * Test-double surface: the old runner poked runtime private fields/internal controllers directly (190+ sites in this domain); the real signatures are declared once here,
+ * so every case keeps passing `tsc`. Member types all reuse `src/`-exported public types, never widened to `unknown`/`any`.
  */
 /**
- * 测试替身面（旧 runner 直接摸私有字段/内部控制器，本域 190+ 处）。`StewardRuntime` 带私有成员，
- * 逐字段声明比交叉类型稳：交叉会让同名私有成员互不相容。需要传给只收 `StewardRuntime` 的工厂时
- * 在调用处 `as unknown as StewardRuntime` 收窄。
+ * Test-double surface (the old runner poked private fields/internal controllers, 190+ sites in this domain). `StewardRuntime` has private members, so
+ * declaring field by field is steadier than an intersection type: an intersection makes same-named private members incompatible. When one must be passed to a factory that only takes `StewardRuntime`,
+ * narrow with `as unknown as StewardRuntime` at the call site.
  */
 export interface TestRuntime extends Omit<StewardRuntime, never> {
 	pending: Map<string, QueuedTask>;
@@ -190,7 +190,7 @@ export interface TestRuntime extends Omit<StewardRuntime, never> {
 	taskPromises: Map<string, Promise<void>>;
 	taskQueues: Map<string, Promise<void>>;
 	pausedTasks: ReloadTask[];
-	/** 旧 runner 在运行时上手挂的「本轮 insert 记录」暂存位（并非 runtime 自身的成员）。 */
+	/** The scratch slot where the old runner hung "this round's insert records" on the runtime at run time (not a member of the runtime itself). */
 	inserts: Array<{ name: string; text: string }>;
 	roster: RosterController;
 	tasks: TestTaskController;
@@ -200,7 +200,7 @@ export interface TestRuntime extends Omit<StewardRuntime, never> {
 	handleDelegate(actor: MemberIdentity, event: DelegateEvent): Promise<void>;
 };
 
-/** `TaskController` 的内部面：本域只碰这几个方法，签名照 `src/workflow/runtime-tasks.ts` 抄录。 */
+/** `TaskController`'s internal surface: this domain touches only these few methods, signatures copied from `src/workflow/runtime-tasks.ts`. */
 export interface TestTaskController {
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
@@ -243,7 +243,7 @@ interface SettleTaskOutcomeInput extends SettleDeliveredReportInput {
 
 type IsolationOutcome = { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string };
 
-/** `reworkTask` 的入队计划（`src/workflow/runtime-tasks.ts` 里私有 `ReworkPlan` 的结构）。 */
+/** The enqueue plan of `reworkTask` (the shape of the private `ReworkPlan` in `src/workflow/runtime-tasks.ts`). */
 interface ReworkPlanLike {
 	pending: QueuedTask;
 	prompt?: string;
@@ -253,14 +253,14 @@ interface ReworkPlanLike {
 	reportPath?: string;
 }
 
-/** `DeliveryController` 的内部面：本域只碰这两个方法。 */
+/** `DeliveryController`'s internal surface: this domain touches only these two methods. */
 export interface TestDelivery {
 	deliverReport(sender: Member, event: ReportEvent): void;
 	handleMemberRpc(member: MemberIdentity, request: MemberRpcPayload): Promise<MemberRpcReply>;
 	deliverReceipt(route: string, text: string, meta?: Record<string, unknown>): void;
 }
 
-/** `WorktreeCoordinator` 的内部面：本域只碰这两个方法。 */
+/** `WorktreeCoordinator`'s internal surface: this domain touches only these two methods. */
 export interface TestWorktreeCoordinator {
 	isolationVerdict(
 		target: string,
@@ -278,12 +278,12 @@ export interface TestWorktreeCoordinator {
 	): IsolationOutcome;
 }
 
-/** 把运行时收窄到测试替身面：私有成员在这里被显式声明，调用点照常类型检查。 */
+/** Narrow the runtime to the test-double surface: private members are declared explicitly here, so call sites type-check as usual. */
 export function rtOf<T extends StewardRuntime>(runtime: T): TestRuntime {
 	return runtime as unknown as TestRuntime;
 }
 
-/** `Promise.withResolvers` 的 ES2023 等价物（测试侧 lib 到 ES2023）。 */
+/** The ES2023 equivalent of `Promise.withResolvers` (the test side's lib stops at ES2023). */
 export interface Deferred<T = void> {
 	promise: Promise<T>;
 	resolve: (value?: T | PromiseLike<T>) => void;
@@ -301,10 +301,10 @@ export function deferred<T = void>(): Deferred<T> {
 }
 
 /**
- * 等某个文件出现并读回内容：只认路径（探针可能已换 pid），不绑定 `ChildProcess`。
+ * Wait for a file to appear and read it back: keyed by path only (the probe may have re-execed with a new pid), never bound to `ChildProcess`.
  *
- * 带 `child` 时顺带收集它的 stderr 尾块（最多 32 块），超时/提前退出时把最后几行拼进报错——
- * 否则断言只能看到「等超时了」，看不到子进程自己吐的错。监听在 `finally` 里卸载。
+ * With `child`, also collect its stderr tail (up to 32 chunks) so a timeout/early exit can splice the last lines into the error —
+ * otherwise an assertion only sees "timed out" and not what the child itself printed. The listener is removed in `finally`.
  */
 export async function waitForFile(
 	path: string,
@@ -339,7 +339,7 @@ export async function waitForFile(
 	}
 }
 
-/** 模型桩的资源失败注入开关（仅测试传，默认什么都不注入）。 */
+/** The model stub's resource-failure injection switch (passed by tests only; by default nothing is injected). */
 export interface StubInject {
 	agentDirParent?: string;
 	listenPort?: number;
@@ -347,9 +347,9 @@ export interface StubInject {
 }
 
 /**
- * 真池覆盖的模型桩：本地 openai-completions 端点 + 隔离的 agentDir（models.json/settings.json）。
- * 不读真实 auth.json、也不看环境里有哪些 *_API_KEY：成员 rack 子进程只认这个临时目录，
- * 因此离线或仅有无关凭据的环境不会再假红，且不引入任何外部服务依赖。
+ * A model stub served by a real pool: a local openai-completions endpoint plus an isolated agentDir (models.json/settings.json).
+ * It never reads the real auth.json nor which *_API_KEY variables the environment has: member rack children only know this temp directory,
+ * so offline environments or ones holding only unrelated credentials no longer go falsely red, and no external service dependency is introduced.
  */
 export async function withStubModelAgentDir<T>(
 	fn: (agentDir: string, requests: string[]) => Promise<T>,
@@ -364,7 +364,7 @@ export async function withStubModelAgentDir<T>(
 		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "steward-stub-agent-"));
 		const dir: string = agentDir;
 		const httpServer = createServer((req, res) => {
-			// 只记次数（不读请求体，更不回显任何凭据），让真 rack 的投递闭环即可。
+			// Count occurrences only (never read the request body, let alone echo any credential), just enough to close the real rack's delivery loop.
 			requests.push(req.url ?? "");
 			const frame = (delta: Record<string, unknown>, finish: string | null) =>
 				`data: ${JSON.stringify({
@@ -378,8 +378,8 @@ export async function withStubModelAgentDir<T>(
 		});
 		server = httpServer;
 		await new Promise<void>((resolve, reject) => {
-			// 监听失败要保留原始错误并让 finally 清理目录；成功后立即摘掉这个一次性监听，
-			// 不把它变成 server 上常驻的 error 处理器。
+			// A failed listen must keep the original error and let finally clean up the directory; on success this one-shot listener is removed at once
+			// instead of becoming a permanent error handler on the server.
 			const onListenError = (error: Error) => {
 				httpServer.off("error", onListenError);
 				reject(error);
@@ -392,7 +392,7 @@ export async function withStubModelAgentDir<T>(
 		});
 		const address = httpServer.address();
 		if (address === null || typeof address === "string") throw new Error("模型桩监听地址缺失");
-		// 可确定的写失败注入（仅测试传入）：在对应写之前抛，验证两处失败都走同一清理路径。
+		// A deterministic write-failure injection (passed by tests only): throw before the corresponding write to verify both failures take the same cleanup path.
 		if (inject.failWrite === "models") throw new Error("injected stub write failure: models");
 		writeFileSync(
 			join(dir, "models.json"),
@@ -419,8 +419,8 @@ export async function withStubModelAgentDir<T>(
 		}
 		if (server) {
 			server.closeAllConnections?.();
-			// listen 失败时 server 还没打开，close 的回调会带 ERR_SERVER_NOT_RUNNING；
-			// 用回调形式等它走完，绝不让清理本身抛出而盖住原始失败。
+			// When listen fails the server is not open yet, so close's callback carries ERR_SERVER_NOT_RUNNING;
+			// wait for it to complete in callback form, so cleanup itself never throws and masks the original failure.
 			await new Promise<void>((resolve) => {
 				server?.close(() => resolve());
 			});
@@ -429,7 +429,7 @@ export async function withStubModelAgentDir<T>(
 	}
 }
 
-/** 轮询等一个 `stop()` 后仍可能残留的进程状态（空闲实例判活等用例用）。 */
+/** Poll until a process state that may linger after `stop()` settles (used by cases judging an idle instance alive). */
 export async function waitFor(check: () => boolean, timeoutMs = 5_000, label = "条件"): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (!check()) {
@@ -438,7 +438,7 @@ export async function waitFor(check: () => boolean, timeoutMs = 5_000, label = "
 	}
 }
 
-/** 造一个已有花名册的目录，供 `beforeEach` 复用（`afterEach` 由 `trackTempDir` 兜底）。 */
+/** Build a directory with an existing roster, reused by `beforeEach` (`afterEach` is covered by `trackTempDir`). */
 export function freshTaskModelDir(tag: string): { dir: string; paths: StewardPaths; team: Team } {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	const paths = stewardPaths(dir);

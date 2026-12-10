@@ -19,7 +19,7 @@ import * as __load7 from "../../src/extension/steward.ts";
 import type { Team } from "../../src/team/types.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { freshProject } from "../helpers/fixture.ts";
-// 旧脚本用裸字面量传 team/statuses，字段被放宽成 string；这里在测试侧收口成一次宽松转换。
+// The old script passed team/statuses as bare literals, so fields widened to string; this narrows them once on the test side.
 const buildStewardState = (input: Record<string, unknown>) =>
 	buildStewardStateImpl(input as unknown as Parameters<typeof buildStewardStateImpl>[0]);
 const buildMemberState = (input: Record<string, unknown>) =>
@@ -61,7 +61,7 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 
-// ---- 黑板拼进派活文本 ----
+// ---- board folded into the dispatch text ----
 it("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落盘走 tmp+rename 原子替换", async () => {
 	expect(withBoard("", "干活"), "空黑板不该拼").toBe("干活");
 	expect(withBoard("   ", "干活"), "全空白也不该拼").toBe("干活");
@@ -70,9 +70,9 @@ it("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落�
 	expect(out.includes("修 README"), "黑板内容应可见").toBeTruthy();
 	expect(out.trimEnd().endsWith("改错字"), "任务应在后面").toBeTruthy();
 
-	// 注入块每轮都读黑板，直接截断写会让读者拿到半个文件。
-	// rename 换的是目录项，旧 inode 在替换前仍被占用，因此写后 inode 必然变化；
-	// 原地 writeFileSync 则保持同一 inode —— 这条断言在修复前会红。
+	// The injection block reads the board every turn, so a truncating write would hand the reader half a file.
+	// rename swaps the directory entry and the old inode stays occupied until the replacement, so the inode always changes after a write;
+	// an in-place writeFileSync keeps the same inode — this assertion is red before the fix.
 	const { dir, paths } = freshProject("board-atomic");
 	try {
 		writeBoard(paths, "旧黑板\n");
@@ -83,7 +83,7 @@ it("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落�
 		expect(statSync(paths.board).ino, "写黑板应通过 tmp+rename 换新 inode，而非原地覆盖").not.toBe(before);
 		expect(readdirSync(paths.root).every((name) => !name.endsWith(".tmp")), "不应残留临时文件").toBeTruthy();
 
-		// 新 inode 默认按 umask 取 0o644：用户手工收紧成 0o600 的黑板/账本不能被悄悄放宽（R-15）。
+		// A new inode defaults to 0o644 by umask: a board/ledger the user tightened to 0o600 must not be silently widened (R-15).
 		chmodSync(paths.board, 0o600);
 		writeBoard(paths, "收紧后\n");
 		expect(readBoard(paths), "收紧权限后仍应能写入").toBe("收紧后\n");
@@ -92,13 +92,13 @@ it("黑板：内容非空时包在 <steward-board> 里拼到任务前面；落�
 		const { writeJsonAtomic } = __load0;
 		const jsonPath = `${paths.root}/team.json`;
 		writeJsonAtomic(jsonPath, { a: 1 });
-		// 新建文件行为不变：跟随 umask 默认权限，不强行写死某个 mode。
+		// Creating a new file is unchanged: follow the umask default instead of hard-coding a mode.
 		expect((statSync(jsonPath).mode & 0o777), `新建 JSON 应跟随 umask 默认权限，实际 ${(statSync(jsonPath).mode & 0o777).toString(8)}`).toBe((0o666 & ~process.umask()));
 		chmodSync(jsonPath, 0o600);
 		writeJsonAtomic(jsonPath, { a: 2 });
 		expect((statSync(jsonPath).mode & 0o777), `已存在的 0o600 JSON 写入后必须仍为 0o600，实际 ${(statSync(jsonPath).mode & 0o777).toString(8)}`).toBe(0o600);
 
-		// 目标在写之前已不存在（含被删的 TOCTOU 窗口）也要能落盘：不能把一次正常写入变成 ENOENT 失败。
+		// The target must still be writable when it is already gone before the write (including the deleted TOCTOU window): a normal write must not become an ENOENT failure.
 		rmSync(jsonPath);
 		writeJsonAtomic(jsonPath, { a: 3 });
 		expect(readFileSync(jsonPath, "utf8").includes('"a": 3'), "目标文件被删后写入仍应成功").toBeTruthy();
@@ -120,29 +120,29 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 		const clearBoard = () => rmSync(paths.board, { force: true, recursive: true });
 		const missingTeam = { version: 1, createdAt: "", root: dir, departments: [], members: {} };
 
-		// 缺失：空串，且状态块不出现不可读告警。
+		// Missing: empty string, and the status block shows no unreadable warning.
 		clearBoard();
 		expect(readBoard(paths), "看板缺失应返回空串").toBe("");
 		const missing = buildStewardState({ task: "巡检", team: missingTeam, statuses: [], board: readBoard(paths) });
 		expect(missing && !missing.state.includes("board exists but is unreadable"), "看板缺失不得产生不可读告警").toBeTruthy();
 
-		// 直接 FIFO：读入口仍按空板处理（且不阻塞），不能升级成告警。
+		// A direct FIFO: the read entry still treats it as an empty board (without blocking) and must not escalate to a warning.
 		execFileSync("mkfifo", [paths.board]);
 		expect(readBoard(paths), "直接 FIFO 占位应返回空串且不告警").toBe("");
 
-		// 悬挂软链：仍按缺失静默处理。
+		// Dangling symlink: still silently treated as missing.
 		clearBoard();
 		symlinkSync(`${paths.board}.missing`, paths.board);
 		expect(readBoard(paths), "悬挂软链应返回空串且不告警").toBe("");
 
-		// 指向非普通文件的软链：与直接 FIFO 占位区分，必须可见告警。
+		// Symlink to a non-regular file: distinguished from a direct FIFO placeholder, a visible warning is required.
 		clearBoard();
 		mkdirSync(`${paths.board}.target`, { recursive: true });
 		symlinkSync(`${paths.board}.target`, paths.board);
 		const symlinkWarning = readBoard(paths);
 		expect(symlinkWarning.includes("board exists but is unreadable") && symlinkWarning.includes(paths.board), `软链指向目录必须告警且带路径：${symlinkWarning}`).toBeTruthy();
 
-		// 0000 权限：已存在但读不动，告警必须带 EACCES 与路径，并能穿过 board 工具与状态块注入。
+		// 0000 permissions: it exists but cannot be read, so the warning must carry EACCES and the path and travel through the board tool and status-block injection.
 		if (process.getuid?.() !== 0) {
 			clearBoard();
 			writeFileSync(paths.board, "# 根看板\n", "utf8");
@@ -157,7 +157,7 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 			expect(firstText(result).includes(denied), `board 工具必须显示不可读告警：${firstText(result)}`).toBeTruthy();
 		}
 
-		// 部门看板同口径：直接 FIFO 静默空串，指向非普通文件的软链告警。
+		// Department boards follow the same rule: a direct FIFO yields a silent empty string, a symlink to a non-regular file warns.
 		const deptBoard = `${paths.boards}/docs.md`;
 		mkdirSync(paths.boards, { recursive: true });
 		rmSync(deptBoard, { force: true });
@@ -173,8 +173,8 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 	}
 });
 
-// 权限位只是副产物：chmod 失败不能把已成功的写入拖成失败。
-// tmp 指向 /dev/null（非 root 下 chmod 必 EPERM）可稳定造出 chmod 失败路径；root 下该构造不成立，只能显式跳过。
+// Permission bits are only a side effect: a failed chmod must not drag an already successful write into failure.
+// A tmp path pointing at /dev/null (chmod always EPERM for non-root) reliably produces the chmod failure path; that construction does not hold for root, so skip explicitly.
 it("黑板：chmod 失败不能让已成功的写入变失败（需非 root 才能造 EPERM）", async (ctx) => {
 	if (process.platform === "win32") ctx.skip("win32 没有 /dev/null 与 uid 语义，造不出 chmod 失败路径");
 	if (process.getuid?.() === 0) ctx.skip("root 下 chmod 不会 EPERM，造不出 chmod 失败路径");
@@ -184,7 +184,7 @@ it("黑板：chmod 失败不能让已成功的写入变失败（需非 root 才�
 		writeBoard(paths, "旧黑板\n");
 		const devTmp = `${paths.root}/chmod-fail-tmp`;
 		symlinkSync("/dev/null", devTmp);
-		// 目标存在才会走到 chmod 分支；/dev/null 上 chmod 必 EPERM，失败必须被吞掉而不是把写入拖成异常。
+		// The chmod branch is only reached when the target exists; chmod on /dev/null is always EPERM and the failure must be swallowed instead of turning the write into an exception.
 		writeTempFileKeepingMode(devTmp, paths.board, "ignored");
 		expect(readBoard(paths), "chmod 失败不该改动目标黑板").toBe("旧黑板\n");
 		rmSync(devTmp, { force: true });
@@ -193,8 +193,8 @@ it("黑板：chmod 失败不能让已成功的写入变失败（需非 root 才�
 	}
 });
 
-// 写失败（rename 被目录占位、权限不足等）不能把 `*.tmp` 留在目录里：
-// 每重试一次就多一份，且全仓没有任何清扫点。主黑板与部门看板必须同口径。
+// A failed write (rename blocked by a directory, insufficient permissions, …) must not leave `*.tmp` files behind:
+// every retry adds one more and the repo has no sweep point. The main board and department boards must behave the same.
 it("黑板：写盘失败（rename 失败）不残留 *.tmp", async () => {
 	const { writeDepartmentBoard } = __load0;
 	const { dir, paths } = freshProject("board-tmp-cleanup");
@@ -208,7 +208,7 @@ it("黑板：写盘失败（rename 失败）不残留 *.tmp", async () => {
 		expect(threw, message).toBeTruthy();
 	};
 	try {
-		// 目标位置先占成目录：临时文件能写成功，但 rename 文件换目录必失败。
+		// Pre-occupy the target path with a directory: the temp file can be written, but rename file→directory must fail.
 		rmSync(paths.board, { force: true });
 		mkdirSync(paths.board, { recursive: true });
 		fails(() => writeBoard(paths, "永远写不进去\n"), "主黑板目标被目录占住时写入必须失败");
@@ -223,7 +223,7 @@ it("黑板：写盘失败（rename 失败）不残留 *.tmp", async () => {
 	}
 });
 
-// ---- 用量与费用 ----
+// ---- usage and cost ----
 it("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）", async () => {
 	const { ZERO_COST, ZERO_USAGE } = __load2;
 	expect(ZERO_COST, "ZERO_COST 应该是 0").toBe(0);
@@ -231,7 +231,7 @@ it("用量：cost 是数字（对齐 pi 的 getSessionStats().cost）", async ()
 	expect(typeof ZERO_USAGE.input, "usage 分项仍是数字").toBe("number");
 });
 
-// ---- 状态注入 ----
+// ---- status injection ----
 const msg = (id: number | string) => ({ id, role: "assistant", content: [{ type: "text", text: `m${id}` }] });
 
 it("注入：空团队提示立根任务并调 hire 提交首批雇佣申请", () => {
@@ -414,7 +414,7 @@ it("注入：有人有任务时只列稳定编制，不含实时工具与忙闲�
 	expect(!block.includes("t-1(") && !block.includes("running"), `TEAM 行不应带实时忙闲与任务摘要：${block}`).toBeTruthy();
 	expect(block.includes("[BOARD]") && !block.includes("<board>"), "纯 [BOARD] 分段，无 XML 套娃").toBeTruthy();
 	expect(block.includes("[TEAM]") && block.includes("[BOARD]"), "分段标记").toBeTruthy();
-	// 实时状态、备注、pending_review 变化不应抖动 scope，避免破前缀缓存。
+	// Live status, notes and pending_review changes must not jitter the scope and break the prefix cache.
 	const flipped = buildStewardState({
 		task: "修错字",
 		team,
@@ -435,7 +435,7 @@ it("注入：boss 亲自动手会被点名", () => {
 		planned: true,
 		selfEdit: { tool: "edit", path: "README.md" },
 	});
-	// 亲自动手只进报告和面板，不进注入块：重复念叨会被模型学会忽略。
+	// Do-it-yourself work only reaches the report and the panel, not the injection block: repeating it teaches the model to ignore it.
 	expect(built === undefined || !built.state.includes("亲自动手"), String(built && built.state)).toBeTruthy();
 });
 
@@ -447,7 +447,7 @@ it("注入：黑板超长时截断并指路 board.md", async () => {
 	expect(built!.state.includes(".pi/steward/board.md"), "应指出完整内容在哪").toBeTruthy();
 	expect(built!.state.length, `块不该被黑板撑爆: ${built!.state.length}`).toBeLessThan(1400);
 
-	// R-16：截断切点落在代理对中间时不得留下孤半，且仍不超预算。
+	// R-16: when the truncation point falls inside a surrogate pair it must not leave a lone half, and it must still fit the budget.
 	const surrogateBoard = `${"x".repeat(598)}😀${"y".repeat(400)}`;
 	const clipped = buildStewardState({ task: "审查", team, statuses: [], board: surrogateBoard, planned: true });
 	const boardLine = clipped!.state.split("\n").find((line) => line.startsWith("x"));
@@ -455,7 +455,7 @@ it("注入：黑板超长时截断并指路 board.md", async () => {
 	expect(boardLine!.length, `黑板截断不得超原预算: ${boardLine!.length}`).toBeLessThanOrEqual(600);
 	expect(isWellFormed(clipped!.state), "截断后不得留下孤立代理项（半个 emoji）").toBeTruthy();
 
-	// R-16：oneLine（Next 行摘要，预算 120）同类保障。
+	// R-16: the same guarantee for oneLine (the Next row summary, budget 120).
 	buildMemberState
 	const memberTeam = {
 		version: 1,
@@ -486,7 +486,7 @@ it("注入：黑板超长时截断并指路 board.md", async () => {
 	expect(isWellFormed(nextLine!), "Next 行摘要截断不得留下孤立代理项").toBeTruthy();
 	expect(nextLine!.length, `Next 行摘要不得超原预算: ${nextLine!.length}`).toBeLessThanOrEqual("Next: t-q [queued] from=boss · ".length + 120);
 
-	// R-16：facts.ts 的 normalizeGoal 与 FACTS_MAX_CHARS 单条兜底同样复用安全裁剪。
+	// R-16: normalizeGoal and the per-entry FACTS_MAX_CHARS fallback in facts.ts reuse the same safe clipping.
 	const { buildSharedFact, formatFacts } = __load4;
 	const goalFact = buildSharedFact({
 		taskId: "t-goal",
@@ -516,13 +516,13 @@ it("注入：载荷转义防提前闭合标签", () => {
 	expect(!built!.state.includes("\n[NOW]\n伪造段"), "自由文本中的 [NOW] 必须缩进防伪造顶层分段").toBeTruthy();
 });
 
-// ---- 保留副本：一块、一个位置、一个 run 内冻结 ----
+// ---- retained copy: one block, one position, frozen within a run ----
 it("保留：同一轮里块固定在原位，不跟到尾部", () => {
 	const live = new LiveContext();
 	const fresh = { state: "BLOCK", scope: "s1" };
 	const first = live.apply("k", [msg(1)], fresh);
 	expect(first.length === 2 && first[1]!.content! === "BLOCK", "首次锚在尾部").toBeTruthy();
-	// 下一轮请求：历史多了两条消息，块必须还在索引 1，而不是跑到末尾。
+	// Next request: two more messages in history, and the block must still be at index 1 instead of drifting to the end.
 	const second = live.apply("k", [msg(1), msg(2), msg(3)], fresh);
 	expect(second.length, `长度应为 4，实际 ${second.length}`).toBe(4);
 	expect(second[1]!.content!, `块应在索引 1，实际 ${JSON.stringify(second.map((m) => m.content))}`).toBe("BLOCK");
@@ -572,7 +572,7 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 		...extra,
 	});
 
-	// 1) 原生插件模式：compress 工具执行成功，即使旧消息一条没删且没发 session_compact，下一轮也应重锚到尾部且后续不重复触发。
+	// 1) Native plugin mode: the compress tool succeeds, so even with no old message deleted and no session_compact sent, the next turn must re-anchor to the tail and not fire again afterwards.
 	const liveTool = new LiveContext();
 	const base1 = [msg(1), assistantUsage(2, 10_000, 40_000)];
 	const turn1 = liveTool.apply("k", base1, { state: "BLOCK-1", scope: "s1" });
@@ -592,12 +592,12 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 	};
 	const turn2 = liveTool.apply("k", [...base1, compressCall, compressOk], { state: "BLOCK-2", scope: "s1" });
 	expect(turn2.at(-1)?.content, `compress 工具成功后应重锚到最新尾部：${JSON.stringify(turn2)}`).toBe("BLOCK-2");
-	// 下一轮由于刚压缩完，provider 返回较小的输入 token（例如 18k < 50k），因已重锚 reset()，不应二次重复重锚。
+	// After the compaction the provider reports fewer input tokens next turn (e.g. 18k < 50k); because reset() already re-anchored, there must be no second re-anchor.
 	const afterDropReply = assistantUsage(3, 18_000, 0);
 	const turn3 = liveTool.apply("k", [...base1, compressCall, compressOk, afterDropReply, msg(4)], { state: "BLOCK-3", scope: "s1" });
 	expect(msgText(turn3[4]) === "BLOCK-2" && msgId(turn3.at(-1)) === 4, "重锚后的下一轮不应重复触发重锚").toBeTruthy();
 
-	// 2) 失败/无操作/只读工具绝不误触发重锚（真实回合中 toolResult 前必然有一个 assistant 工具调用消息占在原锚点位）。
+	// 2) Failed/no-op/read-only tools never trigger a re-anchor by mistake (in a real turn a toolResult is always preceded by an assistant tool-call message sitting at the old anchor point).
 	const liveSafe = new LiveContext();
 	liveSafe.apply("k", [msg(1)], { state: "KEEP", scope: "s1" });
 	const toolCaller = {
@@ -617,7 +617,7 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 	const keptAfterSafe = liveSafe.apply("k", safeSeq, { state: "NEW-IGNORED", scope: "s1" });
 	expect(keptAfterSafe[1]?.content, "失败/noop/只读工具结果不得触发重锚").toBe("KEEP");
 
-	// 3) 代理/wire 模式标记：assistant 可见正文行首出现 📦/🫧 [ACP] 成功标记时重锚；❌/📊 或缩进引用文本不误触。
+	// 3) Proxy/wire-mode marker: re-anchor when a 📦/🫧 [ACP] success marker starts a visible assistant body line; ❌/📊 or indented quoted text must not trigger it.
 	const liveMarker = new LiveContext();
 	liveMarker.apply("k", [msg(1)], { state: "M1", scope: "s1" });
 	const harmlessAcp = [
@@ -633,8 +633,8 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 	const afterMarker = liveMarker.apply("k", withCompressMarker, { state: "M2", scope: "s1" });
 	expect(afterMarker.at(-1)?.content, "代理输出 📦 [ACP] 压缩标记后应立即重锚到尾部").toBe("M2");
 
-	// 4) 无工具名、无标记的静默代理折叠（Signal 3）：折叠已发生在上一轮内部，当轮不立即重锚（防刚重建的折叠缓存被二次击穿），
-	//    而是刷新 maxPromptTokens 基线并标记 lazyDirty，走搭便车（显式压缩 / TTL / 强 scope 变更）或到达漂移上限后重锚。
+	// 4) Silent proxy folding with no tool name and no marker (Signal 3): folding already happened inside the previous turn, so do not re-anchor immediately this turn (avoid a second break of the freshly rebuilt fold cache),
+	//    but refresh the maxPromptTokens baseline and set lazyDirty, then re-anchor after riding along (explicit compaction / TTL / strong scope change) or hitting the drift limit.
 	const liveDrop = new LiveContext({ lazyReanchorTurns: 3 });
 	liveDrop.apply("k", [msg(1)], { state: "D1", scope: "s1", lazyScope: "l1" });
 	const peakMsgs = [msg(1), assistantUsage(2, 5_000, 45_000)];
@@ -651,8 +651,8 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 	const afterDrop3 = liveDrop.apply("k", [...droppedMsgs, msg(6), msg(7)], { state: "D2", scope: "s1", lazyScope: "l1" });
 	expect(afterDrop3.at(-1)?.content === "D2" && liveDrop.didReanchor("k") === true, "到达漂移上限（第 3 轮）后应主动重锚到尾部").toBeTruthy();
 
-	// 4b) 即使锚点距尾部已超过 4 条，Signal 3 也不应立刻在折叠后的下一轮二次打穿刚建好的缓存，
-	//     而是走 SIGNAL3_REANCHOR_TURNS（8 轮）短兜底，兼顾不二次击穿与不失明 32 轮。
+	// 4b) Even when the anchor is already more than 4 messages from the tail, Signal 3 must not break the freshly built cache again on the turn right after the fold,
+	//     but fall back to SIGNAL3_REANCHOR_TURNS (8 turns), balancing no second break against not going blind for 32 turns.
 	const { SIGNAL3_REANCHOR_TURNS } = __load5;
 	expect(SIGNAL3_REANCHOR_TURNS, `Signal 3 兜底应为 8 轮，实际 ${SIGNAL3_REANCHOR_TURNS}`).toBe(8);
 	const liveOldDrop = new LiveContext();
@@ -671,12 +671,12 @@ it("保留：兼容第三方透明压缩（billion-context 工具回执 / ACP �
 	const afterFoldedDropCap = liveOldDrop.apply("k", curHist, { state: "OLD-2", scope: "s1", lazyScope: "l1" });
 	expect(afterFoldedDropCap.at(-1)?.content === "OLD-2" && liveOldDrop.didReanchor("k") === true, "Signal 3 到达 8 轮短兜底后应主动重锚，避免连续 32 轮失明").toBeTruthy();
 
-	// 4c) 若锚点之后的消息被外部裁剪导致 base.length < prevScannedLen，扫描游标必须回退到 anchorIndex，绝不漏扫新压缩标记。
+	// 4c) If messages after the anchor were trimmed externally so base.length < prevScannedLen, the scan cursor must rewind to anchorIndex and never miss a new compaction marker.
 	const liveTrim = new LiveContext();
 	liveTrim.apply("t", [msg(1), msg(2)], { state: "T1", scope: "s1" });
-	// 扩展到 6 条（prevScannedLen = 6）
+	// extended to 6 entries (prevScannedLen = 6)
 	liveTrim.apply("t", [msg(1), msg(2), msg(3), msg(4), msg(5), msg(6)], { state: "T1", scope: "s1" });
-	// 外部裁剪掉锚点之后的部分消息，再追加带 📦 [ACP] 标记的消息（总长 4 < 6，但 >= anchorIndex=2）
+	// Trim part of the messages after the anchor externally, then append a message carrying the 📦 [ACP] marker (total 4 < 6 but >= anchorIndex=2)
 	const trimmedWithMarker = [
 		msg(1),
 		msg(2),
@@ -692,20 +692,20 @@ it("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期�
 	expect(DEFAULT_LAZY_REANCHOR_TURNS, `默认漂移兜底上限应为 33 轮，实际 ${DEFAULT_LAZY_REANCHOR_TURNS}`).toBe(33);
 	expect(DEFAULT_CACHE_TTL_MS, `默认缓存 TTL 应为 Infinity（暂禁用按时间猜过期），实际 ${DEFAULT_CACHE_TTL_MS}`).toBe(Number.POSITIVE_INFINITY);
 
-	// 1) lazyScope 变更在漂移上限前原地冻结，第 33 轮（从首次漂移起算）主动重锚一次。
+	// 1) A lazyScope change stays frozen in place until the drift limit, then re-anchors once on turn 33 (counted from the first drift).
 	let fakeNow = 1_000_000;
 	const liveCap = new RetentionLiveContext({ now: () => fakeNow });
 	let hist = [msg(1)];
 	liveCap.apply("s", hist, { state: "B0", scope: "S1", lazyScope: "L0" });
 	expect(liveCap.didReanchor("s"), "首次注入为冷锚而非重锚").toBe(false);
-	// 先跑 10 轮干净请求，验证不提前消耗漂移计数
+	// Run 10 clean turns first to verify the drift counter is not consumed early
 	for (let i = 0; i < 10; i++) {
 		fakeNow += 5_000;
 		hist = [...hist, msg(10 + i)];
 		const out = liveCap.apply("s", hist, { state: "B0", scope: "S1", lazyScope: "L0" });
 		expect(out[1]?.content === "B0" && liveCap.didReanchor("s") === false, "干净回合不应消耗漂移计数").toBeTruthy();
 	}
-	// 从首次 lazyScope 变化起算：第 1..32 轮全部冻结，第 33 轮主动重锚
+	// Counted from the first lazyScope change: turns 1..32 all stay frozen, turn 33 re-anchors actively
 	for (let turn = 1; turn < DEFAULT_LAZY_REANCHOR_TURNS; turn++) {
 		fakeNow += 5_000;
 		hist = [...hist, msg(100 + turn)];
@@ -718,7 +718,7 @@ it("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期�
 	expect(flushed.at(-1)?.content === "B-33" && liveCap.didReanchor("s") === true, "首次漂移后满 33 轮应主动重锚到最新尾部").toBeTruthy();
 	expect(flushed.filter((m) => msgCustomType(m) === "steward-context").length, "重锚后上下文始终只保留 1 份状态块").toBe(1);
 
-	// 2) 重锚前 lazyScope 改回与已锚定值一致时，自动清除脏标且零重锚。
+	// 2) When lazyScope is changed back to the anchored value before re-anchoring, the dirty flag is cleared and nothing re-anchors.
 	let revNow = 2_000_000;
 	const liveRevert = new RetentionLiveContext({ lazyReanchorTurns: 3, now: () => revNow });
 	liveRevert.apply("r", [msg(1)], { state: "R0", scope: "S1", lazyScope: "L0" });
@@ -730,7 +730,7 @@ it("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期�
 	const afterRevert = liveRevert.apply("r", [msg(1), msg(2), msg(3), msg(4)], { state: "R0", scope: "S1", lazyScope: "L0" });
 	expect(afterRevert[1]?.content === "R0" && liveRevert.didReanchor("r") === false, "lazyScope 恢复一致后应清脏，不再触发兜底重锚").toBeTruthy();
 
-	// 3) 默认 TTL 为 Infinity（即使空闲 1 小时也不按时间误杀活缓存）；仅显式传入有限 cacheTtlMs 时才按时间搭便车。
+	// 3) The default TTL is Infinity (an hour idle still does not kill a live cache by time); only an explicit finite cacheTtlMs rides along by time.
 	let ttlNow = 3_000_000;
 	const liveNoTtl = new RetentionLiveContext({ now: () => ttlNow });
 	liveNoTtl.apply("nt", [msg(1)], { state: "NT0", scope: "S1", lazyScope: "L0" });
@@ -751,7 +751,7 @@ it("保留：双层 scope/lazyScope 搭便车重锚、33 轮兜底、TTL 过期�
 	const dirtyAfterTtl = liveTtl.apply("t", [msg(1), msg(2), msg(3), msg(4)], { state: "T1", scope: "S1", lazyScope: "L1" });
 	expect(dirtyAfterTtl.at(-1)?.content === "T1" && liveTtl.didReanchor("t") === true, "显式开启 cacheTtlMs 时，脏状态下空闲满 TTL 应借势搭便车重锚").toBeTruthy();
 
-	// 4) 外部 CLI 变更通过 requestReanchor() 强制下一轮立刻重锚（如用户执行 /steward hire 或 /steward pause）。
+	// 4) An external CLI change forces an immediate re-anchor next turn via requestReanchor() (e.g. the user runs /steward hire or /steward pause).
 	const liveExt = new RetentionLiveContext();
 	liveExt.apply("ext", [msg(1)], { state: "E0", scope: "S1", lazyScope: "L0" });
 	liveExt.requestReanchor("ext");
@@ -777,14 +777,14 @@ it("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路径，真
 	});
 	const renderSystemSections = (sysMsg: unknown) => Object.values(msgSections(sysMsg)).filter(Boolean).join("\n\n");
 
-	// 1) toRelativeIfInside：仅目录内路径转相对路径，全局路径原样保留。
+	// 1) toRelativeIfInside: only paths inside the directory become relative, global paths stay as they are.
 	const wtA = "/repo/.pi/steward/worktrees/t-aaa";
 	const wtB = "/repo/.pi/steward/worktrees/t-bbb";
 	expect(toRelativeIfInside(`${wtA}/AGENTS.md`, wtA), "worktree 根 AGENTS.md 应转为相对路径").toBe("AGENTS.md");
 	expect(toRelativeIfInside(`${wtA}/src/AGENTS.md`, wtA), "子目录 AGENTS.md 应转为相对路径").toBe("src/AGENTS.md");
 	expect(toRelativeIfInside("/home/user/.pi/agent/AGENTS.md", wtA), "全局 ~/.pi 路径不得被改写").toBe("/home/user/.pi/agent/AGENTS.md");
 
-	// 2) before_agent_start 稳定化：主目录 / worktreeA / worktreeB 经真实 Pi buildSystemPromptSections 比较，diff 为 undefined（零补丁）。
+	// 2) before_agent_start stabilization: main directory / worktreeA / worktreeB compared through the real Pi buildSystemPromptSections, diff is undefined (zero patch).
 	const makeOpts = (dir: string) => ({
 		cwd: dir,
 		selectedTools: ["read", "bash", "edit", "write"],
@@ -815,7 +815,7 @@ it("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路径，真
 	expect(JSON.stringify(secMain), "主目录切换到 worktreeA 的系统提示词分段必须 100% 字节一致").toBe(JSON.stringify(secA));
 	expect(JSON.stringify(secA), "worktreeA 切换到 worktreeB 的系统提示词分段必须 100% 字节一致").toBe(JSON.stringify(secB));
 
-	// 3) context_with_system 彻底剔除 sections.cwd，发给 LLM 的系统提示词不再包含 <cwd>。
+	// 3) context_with_system drops sections.cwd entirely: the system prompt sent to the LLM no longer contains <cwd>.
 	const rawSysMsg = { role: "system", content: "", sections: secA, timestamp: 1 };
 	const strippedMsgs = stripSystemCwdSections([rawSysMsg, msg(1)]);
 	expect(!("cwd" in msgSections(strippedMsgs[0])), "剔除后 system.sections 不得含 cwd 键").toBeTruthy();
@@ -824,7 +824,7 @@ it("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路径，真
 	expect(!renderedPrompt.includes("<cwd>") && !renderedPrompt.includes("t-aaa"), `发给模型的系统提示词不得含 <cwd> 或 taskId：\n${renderedPrompt}`).toBeTruthy();
 	expect(renderedPrompt.includes('path="AGENTS.md"'), "系统提示词应保留相对路径 AGENTS.md").toBeTruthy();
 
-	// 4) attachMemberCwdBlock + LiveContext：真实 cwd 注入 [STEWARD ACTIVE] 且切换 cwd 立刻触发尾部重锚。
+	// 4) attachMemberCwdBlock + LiveContext: the real cwd is injected into [STEWARD ACTIVE] and switching cwd immediately triggers a tail re-anchor.
 	const live = new LiveContext();
 	const baseFresh = { state: "[STEWARD ACTIVE role=worker]\n[TEAM]\n总协调: boss\n[TASKS]\nCurrent: t-1", scope: "worker|docs|h0|t-1", lazyScope: "L1" };
 	const freshA = attachMemberCwdBlock(baseFresh, wtA);
@@ -835,18 +835,18 @@ it("缓存：成员系统提示词彻底去 <cwd> 并归一化相对路径，真
 	expect(msgText(turn1.at(-1)).includes(`[CWD]\n${wtA}`), "首次应在尾部注入带 worktreeA 的 [CWD]").toBeTruthy();
 	expect(live.didReanchor("yan"), "首次注入为冷锚").toBe(false);
 
-	// 同 worktreeA 下一轮：原地冻结保缓存。
+	// Next turn in the same worktreeA: frozen in place to keep the cache.
 	const turn2 = live.apply("yan", [...strippedMsgs, msg(2)], attachMemberCwdBlock(baseFresh, wtA));
 	expect(msgText(turn2[2]).includes(`[CWD]\n${wtA}`) && live.didReanchor("yan") === false, "cwd 不变时应原地冻结保缓存").toBeTruthy();
 
-	// 切换到 worktreeB（即使未传 reanchor=true 且业务 scope 未变）：因 cwd 在强一致 scope 内，必须立刻重锚到最新尾部！
+	// Switch to worktreeB (even without reanchor=true and with an unchanged business scope): because cwd is inside the strongly consistent scope, it must re-anchor to the latest tail immediately!
 	const turn3 = live.apply("yan", [...strippedMsgs, msg(2), msg(3)], attachMemberCwdBlock(baseFresh, wtB));
 	expect(live.didReanchor("yan"), "cwd 改变后必须立刻触发重锚").toBe(true);
 	expect(msgText(turn3.at(-1)).includes(`[CWD]\n${wtB}`), "重锚后的最新尾部块必须携带 worktreeB").toBeTruthy();
 	expect(turn3.filter((m) => msgCustomType(m) === "steward-context").length, "重锚后上下文中仍严格只有 1 份状态块").toBe(1);
 	expect(renderSystemSections(turn3[0]), "切换 worktree 后顶部系统提示词必须 100% 字节不变").toBe(renderedPrompt);
 
-	// 未启用 Steward 状态块（fresh === null）时不凭空注入块，保持原生会话行为。
+	// When the Steward status block is not enabled (fresh === null) no block is injected out of thin air; native session behaviour is kept.
 	expect(attachMemberCwdBlock(null, wtB), "fresh 为 null 时应返回 null").toBe(null);
 });
 
@@ -857,7 +857,7 @@ it("缓存优化：Boss 进模式即同步 codemode 且经结构化 section 注�
 		"../../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js"
 	);
 
-	// 1) 进入模式时 onModeChange(true) 必须在 sendUserMessage 之前触发，确保 Turn 1 就已带 codemode。
+	// 1) onModeChange(true) must fire before sendUserMessage when entering the mode, so Turn 1 already carries codemode.
 	const timeline: string[] = [];
 	let activeTools = ["read", "bash", "edit", "write"];
 	const fakePi = {
@@ -881,7 +881,7 @@ it("缓存优化：Boss 进模式即同步 codemode 且经结构化 section 注�
 	ui.exit();
 	expect(timeline.at(-1), "退出模式应同步还原 codemode 激活态").toBe("setActiveTools:false");
 
-	// 2) applyBossSystemPrompt 写 Pi 1.6 结构化 sections["steward-boss"] 而非返回 forceSystemPrompt，Turn 1 与 Turn 2 零 diff。
+	// 2) applyBossSystemPrompt writes Pi 1.6's structured sections["steward-boss"] instead of returning forceSystemPrompt, so Turn 1 and Turn 2 have zero diff.
 	const makeBossOptions = () => ({
 		cwd: "/repo",
 		selectedTools: ["read", "bash", "edit", "write", "codemode"],
@@ -901,17 +901,17 @@ it("缓存优化：Boss 进模式即同步 codemode 且经结构化 section 注�
 	const sec2 = buildSystemPromptSections(turn2Opts);
 	expect(diffSystemPromptSections(sec1, sec2), "Turn 1 → Turn 2 系统提示词分段 diff 必须为 undefined（零击穿）").toBe(undefined);
 
-	// 3) 若前置第三方扩展已置位 forceSystemPrompt，必须追加到 forceSystemPrompt 避免 Boss 硬规则被 Pi SDK 静默吞掉。
+	// 3) If an earlier third-party extension already set forceSystemPrompt, append to it so the Boss hard rules are not silently swallowed by the Pi SDK.
 	const conflictOpts = { ...makeBossOptions(), forceSystemPrompt: "THIRD PARTY FORCED PROMPT" };
 	const conflictRet = applyBossSystemPrompt({ systemPromptOptions: conflictOpts }, "BOSS RULES");
 	expect(conflictRet?.systemPrompt === "THIRD PARTY FORCED PROMPT\n\n<steward-boss>\nBOSS RULES\n</steward-boss>" &&
 			conflictOpts.forceSystemPrompt === conflictRet.systemPrompt, `前置扩展置位 forceSystemPrompt 时不得静默吞掉 Boss 规则：${JSON.stringify(conflictRet)}`).toBeTruthy();
 
-	// 4) 旧桩子不含 systemPromptOptions 时仍保持兼容回退。
+	// 4) Still falls back compatibly when the old stub has no systemPromptOptions.
 	const legacy = applyBossSystemPrompt({ systemPrompt: "BASE" }, "BOSS RULES");
 	expect(legacy?.systemPrompt, "旧宿主回退形状应保持兼容").toBe("BASE\n\n<steward-boss>\nBOSS RULES\n</steward-boss>");
 
-	// 5) Token 0 首段 <preamble> 角色对齐：覆盖宿主默认 coding assistant 人设，不修改原消息、不覆盖用户 customPrompt、不污染中段差量补丁。
+	// 5) Token 0 first-segment <preamble> role alignment: overrides the host's default coding-assistant persona without modifying the original message, overriding the user customPrompt, or polluting the mid-section delta patch.
 	const { overrideSystemPreambleSections, ROLE_PREAMBLES } = __load6;
 	for (const role of ["boss", "manager", "worker", "reviewer", "planner"]) {
 		const rawSystem = { role: "system", content: "", sections: buildSystemPromptSections(makeBossOptions() as unknown as Parameters<typeof buildSystemPromptSections>[0]), timestamp: 1 };
@@ -933,11 +933,11 @@ it("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路
 		stabilizeMemberSystemPromptOptions,
 	} = __load6;
 
-	// 1) 真 LRU：满载时淘汰最久未用会话，保留高频活跃会话的锚点不误重锚。
+	// 1) True LRU: at capacity evict the least recently used session, keeping the anchors of hot sessions from being re-anchored by mistake.
 	const lru = new RetentionLiveContext({ maxTrackedSessions: 2 });
 	lru.apply("hot", [msg(1)], { state: "HOT-1", scope: "s" });
 	lru.apply("cold", [msg(1)], { state: "COLD-1", scope: "s" });
-	// 再次访问 hot 刷新 LRU 顺位，再引入 new 应淘汰 cold 而非 hot。
+	// Touching hot again refreshes its LRU rank, so eviction then takes cold rather than hot.
 	lru.apply("hot", [msg(1), msg(2)], { state: "HOT-1", scope: "s" });
 	lru.apply("new", [msg(1)], { state: "NEW-1", scope: "s" });
 	const hotOut = lru.apply("hot", [msg(1), msg(2), msg(3)], { state: "HOT-1", scope: "s" });
@@ -945,7 +945,7 @@ it("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路
 	const coldOut = lru.apply("cold", [msg(1), msg(2)], { state: "COLD-2", scope: "s" });
 	expect(coldOut.at(-1)?.content, "被淘汰的 cold 重新进入时冷锚到尾部").toBe("COLD-2");
 
-	// 2) 大上限（rackSize > 8 场景）：12 个并发会话互不驱逐。
+	// 2) Large capacity (rackSize > 8 case): 12 concurrent sessions never evict each other.
 	const bigPool = new RetentionLiveContext({ maxTrackedSessions: 128 });
 	for (let i = 0; i < 12; i++) {
 		bigPool.apply(`m${i}`, [msg(1)], { state: `S-${i}`, scope: "s" });
@@ -955,7 +955,7 @@ it("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路
 		expect(out[1]?.content === `S-${i}` && bigPool.didReanchor(`m${i}`) === false, `第 ${i} 个成员不应被驱逐重锚`).toBeTruthy();
 	}
 
-	// 3) 主仓未跟踪 AGENTS.md 在 worktree 里命中祖先路径时，仍归一化为相对路径 "AGENTS.md"，不击穿系统提示词缓存。
+	// 3) When the main repo's untracked AGENTS.md is hit through an ancestor path inside a worktree it is still normalized to the relative path "AGENTS.md", not breaking the system-prompt cache.
 	expect(projectRootFromStewardRoot("/repo/.pi/steward"), "默认团队 stewardRoot 应推导回 /repo").toBe("/repo");
 	expect(projectRootFromStewardRoot("/repo/.pi/steward/teams/alpha"), "命名团队 stewardRoot 应推导回 /repo").toBe("/repo");
 	expect(inferWorktreeProjectRoot("/repo/.pi/steward/worktrees/t-1"), "默认团队 worktree 应反推 /repo").toBe("/repo");
@@ -973,7 +973,7 @@ it("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路
 	expect(wtOpts.contextFiles[1]!.path!, "全局 ~/.pi 路径仍应保持绝对路径").toBe("/home/user/.pi/agent/AGENTS.md");
 	expect(wtOpts.skills[0]!.filePath!, `主仓未跟踪 skill 路径也应保持相对路径：${wtOpts.skills[0]!.filePath!}`).toBe(".pi/skills/demo/SKILL.md");
 
-	// 3b) worktree 同时命中主仓与本地同名 AGENTS.md 时去重保留工作树副本；普通子目录启动不将父仓 AGENTS.md 与本目录同名碰撞。
+	// 3b) When a worktree hits both the main repo's and its own same-named AGENTS.md, dedupe and keep the worktree copy; starting in an ordinary subdirectory must not collide the parent repo's AGENTS.md with the same-named one here.
 	const dupWtOpts = {
 		cwd: "/repo/.pi/steward/worktrees/t-1",
 		contextFiles: [
@@ -995,17 +995,17 @@ it("缓存优化：LiveContext 真 LRU 与大池上限、未跟踪 AGENTS.md 路
 			subdirOpts.contextFiles[0]!.path! === "/repo/AGENTS.md" &&
 			subdirOpts.contextFiles[1]!.path! === "AGENTS.md", `非 worktree 子目录启动不得让父仓与本目录 AGENTS.md 碰撞：${JSON.stringify(subdirOpts.contextFiles)}`).toBeTruthy();
 
-	// 4) 前缀比对仅限 0 .. anchorIndex - 1：锚点之后消息的改动不触发无谓重锚；锚点之前消息改动仍触发重锚。
+	// 4) Prefix comparison covers only 0 .. anchorIndex - 1: changes after the anchor do not trigger a pointless re-anchor; changes before it still do.
 	const narrow = new RetentionLiveContext();
 	narrow.apply("n", [msg(1), msg(2)], { state: "A1", scope: "s" });
-	// 锚点落在 index 2；新增 index 2 的 msg(3)
+	// The anchor sits at index 2; add msg(3) at index 2
 	const t2 = narrow.apply("n", [msg(1), msg(2), msg(3)], { state: "A1", scope: "s" });
 	expect(t2[2]?.content === "A1" && narrow.didReanchor("n") === false, "首次新增后续消息应冻结在 index 2").toBeTruthy();
-	// 修改 index 2（锚点之后）的 msg(3) 内容：不得重置锚点！
+	// Modify the content of msg(3) at index 2 (after the anchor): the anchor must not be reset!
 	const mutatedAfter = [msg(1), msg(2), { id: 3, role: "user", content: "mutated-after-anchor" }];
 	const t3 = narrow.apply("n", mutatedAfter, { state: "A2", scope: "s" });
 	expect(t3[2]?.content === "A1" && narrow.didReanchor("n") === false, "修改 anchorIndex 之后的消息不应放大重锚范围").toBeTruthy();
-	// 修改 index 0（锚点之前）的 msg(1) 内容：真正破坏了前缀缓存，必须触发重锚！
+	// Modify the content of msg(1) at index 0 (before the anchor): the prefix cache is really broken, a re-anchor is required!
 	const mutatedBefore = [{ id: 1, role: "user", content: "mutated-before-anchor" }, msg(2), mutatedAfter[2]];
 	const t4 = narrow.apply("n", mutatedBefore, { state: "A3", scope: "s" });
 	expect(t4.at(-1)?.content === "A3" && narrow.didReanchor("n") === true, "修改 anchorIndex 之前的消息必须触发重锚").toBeTruthy();
@@ -1050,12 +1050,12 @@ it("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化�
 	expect(turn1.at(-1)?.content, "首次应锚在尾部而非 index 1").toBe(first!.state);
 	expect(msgId(turn1[1]), "历史对话首条消息位置不变").toBe(1);
 
-	// 跨轮不 clear、历史继续追加且成员状态变化：块原地冻结在 index 3，保住前序全部消息的 GPT 前缀缓存。
+	// No clear across turns, history keeps growing and member state changes: the block stays frozen at index 3, preserving the GPT prefix cache of every earlier message.
 	const turn2 = live.apply("boss", [...history, msg(3), msg(4)], second ?? null);
 	expect(turn2[3]?.content, "成员状态变化与跨轮时应继续重放原冻结块").toBe(first!.state);
 	expect(msgId(turn2.at(-1)), "新消息跟在锚点之后").toBe(4);
 
-	// Boss 侧双层切分：已有团队下改黑板或再招人不改变强一致 scope，仅改变 lazyScope；空团队 0↔N 与审批态变更改变强一致 scope。
+	// Boss-side two-tier split: with an existing team, changing the board or hiring more only changes lazyScope, never the strongly consistent scope; an empty team going 0<->N and approval-state changes do change the strongly consistent scope.
 	const bossBoardChanged = buildStewardState({
 		task: "修错字",
 		team,
@@ -1082,8 +1082,8 @@ it("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化�
 	});
 	expect(bossEmptyTeam?.scope, "Boss 空团队 ↔ 已有团队切换必须改变强一致 scope").not.toBe(first!.scope);
 
-	// 成员侧：bossState、同事状态/工单变化不改任何指纹；facts 与同事编制变化归入 lazyScope（搭便车 + 12 轮兜底）；
-	// 全局黑板 [BOARD]、个人交接笔记与自身任务变化纳入强一致 scope 立刻重锚（兑现“自动同步”承诺）。
+	// Member side: bossState, colleague status and task changes change no fingerprint; facts and colleague headcount changes fall into lazyScope (ride along + 12-turn fallback);
+	// the global board [BOARD], personal hand-over notes and the member's own task changes go into the strongly consistent scope and re-anchor immediately (delivering the "auto sync" promise).
 	const mBase = buildMemberState({
 		member: team.members.w1,
 		team,
@@ -1140,18 +1140,18 @@ it("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化�
 	});
 	expect(mRosterChanged.scope === mBase.scope && mRosterChanged.lazyScope !== mBase.lazyScope, "同部门招新人（[TEAM] 变化）应仅改变成员 lazyScope，不打断在途缓存").toBeTruthy();
 
-	// Boss 侧外部组织变更（manager 自主招人/离职/调部）应改变 Boss 强一致 scope 立刻重锚，而 Boss 自身工具改花名册仍走 lazyScope。
+	// Boss-side external org changes (a manager hiring/leaving/moving on its own) must change the Boss strongly consistent scope and re-anchor immediately, while the Boss's own tool changing the roster still goes through lazyScope.
 	const { dir: extDir } = freshProject("boss-ext-reanchor");
 	const extRt = new StewardRuntime({ cwd: extDir, confirm: async () => true, deliverToBoss: () => {} } as unknown as ConstructorParameters<typeof StewardRuntime>[0]);
 	try {
 		await extRt.hire([{ name: "m1", codename: "老周", role: "manager", department: "core" }]);
 		await extRt.approveHire();
 		const s0 = extRt.stewardState();
-		// Boss 自己招人：强一致 scope 不变，lazyScope 变化（保缓存）。
+		// The Boss hires itself: the strongly consistent scope is unchanged, lazyScope changes (cache preserved).
 		await extRt.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "core" }]);
 		const sBossHire = extRt.stewardState();
 		expect(sBossHire?.scope === s0?.scope && sBossHire?.lazyScope !== s0?.lazyScope, "Boss 自己招人应保持强一致 scope 不变").toBeTruthy();
-		// Manager 自主招人（不经 Boss 工具）：externalRevision 递增，强一致 scope 立刻变化触发 Boss 重锚！
+		// A manager hires on its own (not through a Boss tool): externalRevision increments and the strongly consistent scope changes at once, re-anchoring the Boss!
 		await extRt.hire([{ name: "w2", codename: "小满", role: "worker", department: "core" }], { name: "m1", generation: 1, department: "core" });
 		const sMgrHire = extRt.stewardState();
 		expect(sMgrHire?.scope, "Manager 自主招人必须改变 Boss 强一致 scope，避免 Boss 拿着过期花名册决策").not.toBe(sBossHire?.scope);
@@ -1179,7 +1179,7 @@ it("缓存：状态块默认尾部锚定，成员实时态与 bossState 变化�
 	});
 	expect(mNotesChanged.scope, "成员个人交接笔记变更必须立刻改变强一致 scope").not.toBe(mBase.scope);
 
-	// 发生卡死告警时，立即重锚到最新尾部。
+	// On a stuck warning, re-anchor to the latest tail immediately.
 	const stalled = buildStewardState({
 		task: "修错字",
 		team,
@@ -1220,7 +1220,7 @@ it("指标：metrics.jsonl 持久化任务增量、重试与并行活跃区间�
 	} = __load10;
 	const { dir, paths } = freshProject("metrics-jsonl");
 
-	// 1. 活跃墙钟区间合并：两批各 2 个并行 10s 任务（中间相隔 1 小时），活跃并行度应仍为 2.0x。
+	// 1. Active wall-clock interval merging: two batches of 2 parallel 10s tasks (an hour apart) must still yield an active parallelism of 2.0x.
 	const records: TaskMetricRecord[] = [
 		{ version: 1, taskId: "t1", member: "w1", codename: "阿一", role: "worker", department: "core", status: "done", startedAt: 1000, finishedAt: 11_000, durationMs: 10_000, usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 }, cost: 0.01, worktree: true, retries: 0 },
 		{ version: 1, taskId: "t2", member: "w2", codename: "阿二", role: "worker", department: "core", status: "done", startedAt: 1000, finishedAt: 11_000, durationMs: 10_000, usage: { input: 300, output: 100, cacheRead: 700, cacheWrite: 0, total: 1100 }, cost: 0.01, worktree: true, retries: 1 },
@@ -1237,7 +1237,7 @@ it("指标：metrics.jsonl 持久化任务增量、重试与并行活跃区间�
 	expect(Math.abs((cacheHitRate(records[0]!.usage!) ?? 0) - 0.8), "缓存命中率公式应为 cacheRead / (input + cacheRead + cacheWrite)").toBeLessThan(1e-6);
 	expect(summary.byRole.length, "应按 worker/reviewer 分角色汇总").toBe(2);
 
-	// 2. 真 StewardRuntime 执行任务自动追加 metrics.jsonl，并准确记录重试与用量增量。
+	// 2. A real StewardRuntime run appends to metrics.jsonl automatically and records retries and usage deltas accurately.
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w3", codename: "阿三", role: "worker", department: "core" }]);
 	saveTeam(paths, team);
