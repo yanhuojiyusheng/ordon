@@ -179,11 +179,11 @@ it("view/i18n: exact en tab-bar titles (4 tabs + sub-hint + panel title)", () =>
 	expect(textOf(undefined, TASKS_HISTORY, HISTORY_EXTRA).includes(" [4] History (1) "), "en tab 4 should read exactly ` [4] History (n) `").toBeTruthy();
 	expect(
 		textOf(undefined, TASKS_INFLIGHT).includes("  Tab/←→/1-4 switch · ↑↓ move · Enter details"),
-		"en 页签栏子提示应逐字为 `  Tab/←→/1-4 switch · ↑↓ move · Enter details`",
+		"en tab-bar sub-hint must be verbatim `  Tab/←→/1-4 switch · ↑↓ move · Enter details`",
 	).toBeTruthy();
 	expect(
 		textOf(undefined, TASKS_HISTORY, HISTORY_EXTRA).includes(" Tasks & wait tree · in-flight 1 · waiting 1 · plans 0 · history 1 "),
-		"en 任务面板标题应逐字为 ` Tasks & wait tree · in-flight 1 · waiting 1 · plans 0 · history 1 `",
+		"en task-panel title must be verbatim ` Tasks & wait tree · in-flight 1 · waiting 1 · plans 0 · history 1 `",
 	).toBeTruthy();
 });
 
@@ -200,7 +200,7 @@ it("view/i18n: exact en headers (Timeline / Status / Waiting node details)", () 
 	expect(textOf(undefined, { detailId: "boss" }).includes("Status: "), "en BOSS detail page should be exactly `Status: `").toBeTruthy();
 	expect(
 		textOf(undefined, { ...TASKS_WAITING, tasksDetailOpen: true }).includes(" Waiting node details "),
-		"en 等待节点详情页头应逐字为 ` Waiting node details `",
+		"en waiting-node detail header must be verbatim ` Waiting node details `",
 	).toBeTruthy();
 });
 
@@ -267,17 +267,17 @@ it("view/i18n: pin en state words key by key (state.idle/running/stopped · boss
 	expectLineOnce(
 		linesOf(undefined, { tasksOpen: true, tasksTab: "waiting", tasksCursor: 0, tasksDetailOpen: false }, WAITING_RUNNING_EXTRA),
 		WAITING_RUNNING_NOTE,
-		"text.ts:313 tree.running —— 等待树节点注记行须逐字为 `[running · bash]`",
+		"text.ts:313 tree.running — waiting-tree note row must be verbatim `[running · bash]`",
 	);
 	expectLineOnce(
 		linesOf(undefined, { tasksOpen: true, tasksTab: "waiting", tasksCursor: 0, tasksDetailOpen: false }, WAITING_IDLE_EXTRA),
 		WAITING_IDLE_NOTE,
-		"text.ts:316 tree.idleNoReply —— 等待树节点注记行须逐字为 `[idle (no pending receipt)]`",
+		"text.ts:316 tree.idleNoReply — waiting-tree note row must be verbatim `[idle (no pending receipt)]`",
 	);
 	expectLineOnce(
 		linesOf(undefined, { tasksOpen: true, tasksTab: "history", tasksCursor: 0, tasksDetailOpen: true }, HISTORY_TREE_EXTRA),
 		HISTORY_STOPPED_SUBTASK,
-		"text.ts:305 tree.stopped —— 历史子任务摘要行须逐字为 `旧子任务(部长1/stopped)`",
+		"text.ts:305 tree.stopped — history subtask summary row must be verbatim `旧子任务(部长1/stopped)`",
 	);
 });
 
