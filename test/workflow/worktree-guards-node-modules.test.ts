@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { bossBashGuard } from "../../src/extension/steward.ts";
 import * as __load1 from "../../src/rack/worktree-guard.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -583,4 +584,29 @@ it("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pn
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("bossBashGuard: blocks foreground Boss from symlinking whole node_modules/.pnpm into scratch dirs while allowing safe commands", () => {
+	// Whole-directory symlinks into .pi/steward/tmp/boss-verify or /tmp must be blocked
+	for (const cmd of [
+		"ln -s /repo/node_modules .pi/steward/tmp/boss-verify/node_modules",
+		"ln -sfn $(pwd)/node_modules /tmp/verify/node_modules",
+		"ln -s /repo/node_modules/.pnpm .pi/steward/tmp/verify/.pnpm",
+		"ln -s -t .pi/steward/tmp/boss-verify /repo/node_modules",
+	]) {
+		const verdict = bossBashGuard({ toolName: "bash", input: { command: cmd } });
+		expect(verdict?.block, `expected bossBashGuard to block: ${cmd}`).toBe(true);
+		expect(verdict?.reason).toContain("Do not symlink the whole main-repo `node_modules`");
+	}
+
+	// Normal commands, package-level symlinks, and non-shell tools pass cleanly
+	for (const cmd of [
+		"pnpm install --frozen-lockfile",
+		"pnpm check",
+		"ln -s /repo/node_modules/vitest .pi/steward/tmp/verify/node_modules/vitest",
+		"ln -s /repo/README.md /tmp/readme-link.md",
+	]) {
+		expect(bossBashGuard({ toolName: "bash", input: { command: cmd } }), `should allow: ${cmd}`).toBeUndefined();
+	}
+	expect(bossBashGuard({ toolName: "read", input: { path: "node_modules/foo" } })).toBeUndefined();
 });

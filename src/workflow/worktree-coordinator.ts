@@ -198,8 +198,10 @@ export class WorktreeCoordinator {
 			}
 			const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
 			if (brokenPnpm.total > 0) {
-				warnings.push(
-					`Note: the main repo node_modules/.pnpm contains dangling symlinks, so the isolated worktree of task ${taskId} was created without projected dependencies; run pnpm install --frozen-lockfile in the main repo to repair it.`,
+				const sample = brokenPnpm.samples[0];
+				const sampleHint = sample ? ` (e.g. ${sample.path} -> ${sample.target})` : "";
+				warnings.unshift(
+					`[Action Required] Main repo node_modules/.pnpm contains ${brokenPnpm.total} dangling symlink(s)${sampleHint}, so task ${taskId}'s isolated worktree was created WITHOUT projected dependencies. Run \`pnpm install --frozen-lockfile\` in the main repo before dispatching more worktrees.`,
 				);
 			}
 			const warning = warnings.length > 0 ? warnings.join("\n") : undefined;

@@ -18,6 +18,7 @@ import { liveSessionId } from "./session-id.js";
 import { appendCrashLog, clearCrashLog, formatErrorDetail, readCrashLogTail } from "../project/crash-log.js";
 import { loadConfig } from "../project/config.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
+import { containsWorktreeNodeModulesSymlinkCommand, WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON } from "../rack/worktree-guard.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
@@ -215,6 +216,25 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 		block: true,
 		reason: `${deps.blocked}\n\n(Only read-only research and Steward team-control tools are allowed before the first team is hired; calling external tool ${name || "(unknown)"} — directly or via codemode — is blocked. Hire a team first.)`,
 	};
+}
+
+/**
+ * Foreground Boss shell guard active whenever Steward mode is on:
+ * blocks symlinking the whole main-repo `node_modules` (or `.pnpm`) directory into any scratch/verification directory
+ * (e.g. `.pi/steward/tmp/boss-verify/node_modules` or `/tmp/...`), because running `pnpm` inside such a directory follows
+ * the symlink and rewrites the main repo's `.pnpm/node_modules/*` hoisted links to the throwaway path, stranding every
+ * dependency once the temp directory is removed and tripping Steward's worktree dependency-projection circuit breaker.
+ */
+export function bossBashGuard(record: ToolCallRecord): { block: true; reason: string } | undefined {
+	const name = record.toolName ?? "";
+	if (name !== "bash" && name !== "powershell") return undefined;
+	const args = toolCallArgs(record);
+	const command = typeof args?.command === "string" ? args.command : "";
+	if (!command.trim()) return undefined;
+	if (containsWorktreeNodeModulesSymlinkCommand(command)) {
+		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
+	}
+	return undefined;
 }
 
 /**
@@ -1403,6 +1423,8 @@ export default function (pi: ExtensionAPI) {
 		// Leave no loophole with `as`: if pi ever renames `input`, this will simply fail to compile (the audit caught this once).
 		const record: ToolCallRecord = event;
 		const name = record.toolName ?? "";
+		const bashBlocked = bossBashGuard(record);
+		if (bashBlocked) return bashBlocked;
 		// First team build on an empty roster: a strict allowlist hard-blocks file writes and every non-allowlisted third-party/MCP tool, while read-only shell runs inside a sandbox;
 		// the verdict logic lives in `draftToolGate()` (exported for unit tests, so the hook itself is not left untested).
 		const blocked = runtime?.blockedFromEditing();
