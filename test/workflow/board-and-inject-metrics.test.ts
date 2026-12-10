@@ -85,12 +85,12 @@ it("指标：/steward cost 默认展示 boss 与成员缓存命中率并兼容 E
 	const baseOut = notices.at(-1) ?? "";
 	// 保持对 e2e-tui.py 正则 `(\S+)\((\S+)\)\s+(\d+) tok` 的兼容。
 	expect(/阿岩\(w1\)\s+1100 tok/.test(baseOut), `cost 输出必须兼容 E2E 正则：${baseOut}`).toBeTruthy();
-	expect(baseOut.includes("boss(前台)") && baseOut.includes("cache 75%"), `应展示 boss 用量与缓存命中率：${baseOut}`).toBeTruthy();
-	expect(baseOut.includes("cache 80%") && baseOut.includes("合计") && baseOut.includes("任务统计"), `应展示成员缓存命中率、合计与任务统计：${baseOut}`).toBeTruthy();
+	expect(baseOut.includes("boss(front desk)") && baseOut.includes("cache 75%"), `应展示 boss 用量与缓存命中率：${baseOut}`).toBeTruthy();
+	expect(baseOut.includes("cache 80%") && baseOut.includes("Total") && baseOut.includes("Tasks:"), `应展示成员缓存命中率、合计与任务统计：${baseOut}`).toBeTruthy();
 
 	await runStewardCommand("cost detail", deps);
 	const detailOut = notices.at(-1) ?? "";
-	expect(detailOut.includes("按角色汇总") && detailOut.includes("最近任务") && detailOut.includes("t-cost-1") && detailOut.includes("worktree"), `cost detail 应展示角色与任务明细：${detailOut}`).toBeTruthy();
+	expect(detailOut.includes("By role:") && detailOut.includes("Recent tasks (showing ") && detailOut.includes("t-cost-1") && detailOut.includes("worktree"), `cost detail 应展示角色与任务明细：${detailOut}`).toBeTruthy();
 	runtime.stop();
 });
 
@@ -113,11 +113,55 @@ it("指标：纯文本成本视图在只有历史任务指标时仍展示统计�
 		retries: 0,
 	};
 	const base = renderCostReport({ members: [], metrics: [record] });
-	expect(base.length === 1 && base[0]!.includes("任务统计") && base[0]!.includes("共 1 项"), `没有 boss / 成员行但有历史指标时仍应输出任务统计：${JSON.stringify(base)}`).toBeTruthy();
+	expect(base.length === 1 && base[0]!.includes("Tasks:") && base[0]!.includes("1 total"), `没有 boss / 成员行但有历史指标时仍应输出任务统计：${JSON.stringify(base)}`).toBeTruthy();
 	const detail = renderCostReport({ members: [], metrics: [record], detail: true });
 	const detailText = detail.join("\n");
-	expect(detail.length > 1 && detailText.includes("按角色汇总"), `detail 应输出角色汇总：${detailText}`).toBeTruthy();
-	expect(detailText.includes("最近任务") && detailText.includes("t-orphan") && detailText.includes("350 tok"), `detail 应输出任务明细与 token：${detailText}`).toBeTruthy();
+	expect(detail.length > 1 && detailText.includes("By role:"), `detail 应输出角色汇总：${detailText}`).toBeTruthy();
+	expect(detailText.includes("Recent tasks (showing ") && detailText.includes("t-orphan") && detailText.includes("350 tok"), `detail 应输出任务明细与 token：${detailText}`).toBeTruthy();
+});
+
+it("指标：显式 lang=\"zh\" 时成本报表文案与迁移前中文逐字一致（历史兼容面）", async () => {
+	const { renderCostReport } = __load10;
+	const record: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-zh",
+		member: "w1",
+		codename: "阿岩",
+		role: "worker",
+		department: "docs",
+		status: "done",
+		startedAt: 1000,
+		finishedAt: 3000,
+		durationMs: 2000,
+		usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350 },
+		cost: 0.01,
+		worktree: false,
+		retries: 0,
+	};
+	const zhDetail = renderCostReport({
+		boss: { usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, total: 2200 }, cost: 0.03 },
+		members: [],
+		metrics: [record],
+		detail: true,
+		lang: "zh",
+	}).join("\n");
+	expect(
+		zhDetail.includes("boss(前台)") &&
+			zhDetail.includes("合计") &&
+			zhDetail.includes("任务统计") &&
+			zhDetail.includes("共 1 项") &&
+			zhDetail.includes("按角色汇总：") &&
+			zhDetail.includes("最近任务（显示 ") &&
+			zhDetail.includes("项（成功 1/失败 0）"),
+		`lang=zh 时文案应逐字保留旧中文：${zhDetail}`,
+	).toBeTruthy();
+	const zhBase = renderCostReport({
+		boss: { usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, total: 2200 }, cost: 0.03 },
+		members: [],
+		metrics: [record],
+		lang: "zh",
+	}).join("\n");
+	expect(zhBase.includes("（/steward cost detail 看角色分布与任务明细）"), `lang=zh 时非 detail 提示应逐字保留：${zhBase}`).toBeTruthy();
 });
 
 it("指标：合计包含已离队成员的历史任务成本", async () => {
@@ -161,7 +205,7 @@ it("指标：合计包含已离队成员的历史任务成本", async () => {
 		metrics: [{ ...base, taskId: "t-current" }, departed],
 		detail: true,
 	});
-	const total = lines.find((line) => line.includes("合计")) ?? "";
+	const total = lines.find((line) => line.includes("Total")) ?? "";
 	expect(total.includes("3650 tok") && total.includes("$0.0550"), `合计应包含离队成员历史成本：${JSON.stringify(lines)}`).toBeTruthy();
 });
 

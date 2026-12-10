@@ -295,10 +295,22 @@ it("模型分层：config 解析 roleModels/roleThinking，resolveConfiguredMode
 	expect(bareSlashModel.model?.provider === "magpie" && bareSlashModel.model?.id === "group/general" && bareSlashModel.thinkingLevel === "high" && !bareSlashModel.warning, `未写 provider 的斜杠模型 id 也应回退命中并保留后缀：${JSON.stringify(bareSlashModel)}`).toBeTruthy();
 
 	const noAuth = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth);
-	expect(!noAuth.model && noAuth.thinkingLevel === "high" && /缺少 provider 凭证/.test(noAuth.warning ?? ""), `无凭证应回退默认并告警：${JSON.stringify(noAuth)}`).toBeTruthy();
+	expect(!noAuth.model && noAuth.thinkingLevel === "high" && /no provider credentials/.test(noAuth.warning ?? ""), `无凭证应回退默认并告警：${JSON.stringify(noAuth)}`).toBeTruthy();
+	// 历史兼容面：显式 lang="zh" 时告警文案与迁移前中文逐字一致。
+	const noAuthZh = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth, "zh");
+	expect(
+		!noAuthZh.model &&
+			noAuthZh.warning === "模型配置回退：模型「anthropic/claude-opus-4-5」缺少 provider 凭证，已改用 Pi 默认模型。",
+		`lang=zh 时应逐字保留旧中文告警：${JSON.stringify(noAuthZh)}`,
+	).toBeTruthy();
 
 	const missing = resolveConfiguredModel("unknown/foo-bar:minimal", undefined, catalog, auth);
-	expect(!missing.model && missing.thinkingLevel === "minimal" && /未找到模型/.test(missing.warning ?? ""), `未命中应回退默认并告警：${JSON.stringify(missing)}`).toBeTruthy();
+	expect(!missing.model && missing.thinkingLevel === "minimal" && /not found/.test(missing.warning ?? ""), `未命中应回退默认并告警：${JSON.stringify(missing)}`).toBeTruthy();
+	const missingZh = resolveConfiguredModel("unknown/foo-bar:minimal", undefined, catalog, auth, "zh");
+	expect(
+		missingZh.warning === "模型配置回退：未找到模型「unknown/foo-bar:minimal」，已改用 Pi 默认模型。",
+		`lang=zh 时应逐字保留旧中文告警：${JSON.stringify(missingZh)}`,
+	).toBeTruthy();
 });
 
 it("模型分层：hire 支持单人 model/thinkingLevel 持久化并拒绝非法 thinkingLevel", () => {

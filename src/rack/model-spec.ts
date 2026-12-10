@@ -2,6 +2,8 @@
  * 成员级与角色级模型及思考强度解析（纯函数模块，供前台与 rack 共用）。
  */
 
+import { pickLang, type StewardLanguage } from "../i18n/index.ts";
+
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
@@ -64,6 +66,8 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	explicitThinking: ThinkingLevel | undefined,
 	models: readonly T[],
 	hasAuth: (provider: string) => boolean,
+	/** 界面语言：人类可见的降级告警文案，未传时按 en（语种无法取得时默认英文）。 */
+	lang?: StewardLanguage,
 ): ResolvedModelResult<T> {
 	const trimmed = spec?.trim();
 	if (!trimmed) {
@@ -89,13 +93,19 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	if (!candidate) {
 		return {
 			...(thinkingLevel ? { thinkingLevel } : {}),
-			warning: `模型配置回退：未找到模型「${trimmed}」，已改用 Pi 默认模型。`,
+			warning: pickLang(lang, {
+				en: `Model config fallback: model "${trimmed}" not found; using the Pi default model.`,
+				zh: `模型配置回退：未找到模型「${trimmed}」，已改用 Pi 默认模型。`,
+			}),
 		};
 	}
 	if (!hasAuth(candidate.provider)) {
 		return {
 			...(thinkingLevel ? { thinkingLevel } : {}),
-			warning: `模型配置回退：模型「${candidate.provider}/${candidate.id}」缺少 provider 凭证，已改用 Pi 默认模型。`,
+			warning: pickLang(lang, {
+				en: `Model config fallback: model "${candidate.provider}/${candidate.id}" has no provider credentials; using the Pi default model.`,
+				zh: `模型配置回退：模型「${candidate.provider}/${candidate.id}」缺少 provider 凭证，已改用 Pi 默认模型。`,
+			}),
 		};
 	}
 	return {

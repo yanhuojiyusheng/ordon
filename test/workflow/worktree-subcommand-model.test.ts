@@ -174,7 +174,7 @@ it("模型分层：真 rack 按角色和单人覆盖命中不同模型与思考�
 		const rackW2 = await runtime.pool.ensureMember("w2");
 		const statusW2 = await rackW2.send({ type: "status", name: "w2" }, 10_000);
 		expect(statusW2.model, `不存在的模型应回退到 Pi 默认模型：${JSON.stringify(statusW2)}`).toBe("stub/default-model");
-		expect(warnings.some((w) => w.includes("nonexistent-model") && w.includes("回退")), `回退时应发 warning：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(warnings.some((w) => w.includes("nonexistent-model") && w.includes("fallback")), `回退时应发 warning：${JSON.stringify(warnings)}`).toBeTruthy();
 
 		const out1 = await runtime.pool.runTask("w1", "ping", 15_000);
 		const out2 = await runtime.pool.runTask("r1", "ping", 15_000);

@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
+import { pickLang, type StewardLanguage } from "../i18n/index.js";
 
 /** 单条已结算任务的观测指标，按行追加写入 `.pi/steward/logs/metrics.jsonl`。 */
 export interface TaskMetricRecord {
@@ -437,10 +438,13 @@ export function renderCostReport(input: {
 	members: readonly CostReportRow[];
 	metrics: readonly TaskMetricRecord[];
 	detail?: boolean;
+	/** 界面语言：人类可见报表文案，未传时按 en（语种无法取得时默认英文）。 */
+	lang?: StewardLanguage;
 }): string[] {
 	const lines: string[] = [];
 	const totalUsage: MemberUsage = { ...ZERO_USAGE };
 	let totalCost = 0;
+	const t = (en: string, zh: string): string => pickLang(input.lang, { en, zh });
 
 	const addToTotal = (usage: MemberUsage | undefined, tokens: number, cost: number) => {
 		if (usage) {
@@ -458,7 +462,7 @@ export function renderCostReport(input: {
 	if (input.boss) {
 		addToTotal(input.boss.usage, input.boss.usage.total, input.boss.cost);
 		lines.push(
-			`${"boss(前台)".padEnd(18)} ${input.boss.usage.total} tok  $${input.boss.cost.toFixed(4)}  ${formatCacheRate(input.boss.usage)}`,
+			`${t("boss(front desk)", "boss(前台)").padEnd(18)} ${input.boss.usage.total} tok  $${input.boss.cost.toFixed(4)}  ${formatCacheRate(input.boss.usage)}`,
 		);
 	}
 
@@ -490,7 +494,7 @@ export function renderCostReport(input: {
 
 	if (lines.length > 1 || input.boss) {
 		lines.push(
-			`${"合计".padEnd(18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
+			`${t("Total", "合计").padEnd(18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
 		);
 	}
 
@@ -498,28 +502,34 @@ export function renderCostReport(input: {
 		const rate = summary.successRate !== undefined ? `${(summary.successRate * 100).toFixed(0)}%` : "-";
 		const avg = summary.avgDurationMs !== undefined ? formatDuration(summary.avgDurationMs) : "-";
 		const para = summary.parallelism !== undefined ? `${summary.parallelism.toFixed(2)}x` : "-";
-		const retries = summary.totalRetries > 0 ? `，重试 ${summary.totalRetries} 次` : "";
-		const hint = input.detail ? "" : "（/steward cost detail 看角色分布与任务明细）";
+		const retries = summary.totalRetries > 0 ? t(`, retries ${summary.totalRetries}`, `，重试 ${summary.totalRetries} 次`) : "";
+		const hint = input.detail ? "" : t(" (/steward cost detail shows role breakdown and task details)", "（/steward cost detail 看角色分布与任务明细）");
 		lines.push(
-			`任务统计：共 ${summary.totalTasks} 项（成功 ${summary.doneTasks} / 失败 ${summary.failedTasks}，成功率 ${rate}），均耗 ${avg}，活跃并行度 ${para}${retries}${hint}`,
+			t(
+				`Tasks: ${summary.totalTasks} total (done ${summary.doneTasks} / failed ${summary.failedTasks}, success rate ${rate}), avg ${avg}, parallelism ${para}${retries}${hint}`,
+				`任务统计：共 ${summary.totalTasks} 项（成功 ${summary.doneTasks} / 失败 ${summary.failedTasks}，成功率 ${rate}），均耗 ${avg}，活跃并行度 ${para}${retries}${hint}`,
+			),
 		);
 	}
 
 	if (!input.detail) return lines;
 
 	if (summary.byRole.length > 0) {
-		lines.push("", "按角色汇总：");
+		lines.push("", t("By role:", "按角色汇总："));
 		for (const item of summary.byRole) {
 			const avg = item.tasks > 0 ? formatDuration(item.durationMs / item.tasks) : "-";
 			lines.push(
-				`  ${item.role.padEnd(10)} ${item.tasks} 项（成功 ${item.done}/失败 ${item.failed}）  均耗 ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
+				t(
+					`  ${item.role.padEnd(10)} ${item.tasks} tasks (done ${item.done}/failed ${item.failed})  avg ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
+					`  ${item.role.padEnd(10)} ${item.tasks} 项（成功 ${item.done}/失败 ${item.failed}）  均耗 ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
+				),
 			);
 		}
 	}
 
 	if (input.metrics.length > 0) {
 		const recent = input.metrics.slice(-10).reverse();
-		lines.push("", `最近任务（显示 ${recent.length}/${input.metrics.length} 条）：`);
+		lines.push("", t(`Recent tasks (showing ${recent.length}/${input.metrics.length}):`, `最近任务（显示 ${recent.length}/${input.metrics.length} 条）：`));
 		for (const m of recent) {
 			const flags = [
 				m.worktree ? "worktree" : "",
