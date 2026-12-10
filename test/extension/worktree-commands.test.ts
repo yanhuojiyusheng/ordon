@@ -432,7 +432,7 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 	// 1) 嵌套部门目标 + 显式 --squash：必须在确认与任何合并动作之前就清楚拒绝。
 	await runCmd("worktree merge t-sub --squash", deps);
 	expect(confirms.length === 0 && settles.length === 0, `嵌套 squash 不应弹确认或进入合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("未改动"), `嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
+	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("are untouched"), `嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
 	// 2) 嵌套目标默认按三路 no-ff，确认文案不得再写成「默认 squash」。
 	await runCmd("worktree merge t-sub", deps);

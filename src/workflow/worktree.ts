@@ -109,6 +109,28 @@ export interface WorktreeValidity {
 	 * 文案随时可能本地化/改写，字符串匹配会让判据静默失效。
 	 */
 	unknownBaseline?: boolean;
+	/** 该 reason 的迁移前中文原文（`reason` 已英文化；只允许命令路径读取，模型侧取 `reason`）。 */
+	reasonZh?: string;
+}
+
+/** 同一个回执的英/中一对：`en` 给模型，`zh` 是迁移前中文原文逐字（只给命令路径）。 */
+export interface BilingualMessage {
+	en: string;
+	zh: string;
+}
+
+/**
+ * 抛给调用方的错误：`message` 为英文，`messageZh` 保留迁移前中文原文。
+ *
+ * 模型侧只序列化 `message`；`/steward` 命令路径与人工排查可以读 `messageZh` 还原中文原话。
+ */
+export class WorktreeError extends Error {
+	readonly messageZh: string;
+	constructor(en: string, zh: string) {
+		super(en);
+		this.name = "WorktreeError";
+		this.messageZh = zh;
+	}
 }
 
 /**
@@ -207,15 +229,40 @@ export function needsIsolation(input: {
 	root: string;
 	/** 是否有另一个成员的写任务待开工或正在执行。 */
 	hasWriter?: boolean;
-}): { isolation: boolean; reason: string; repo?: string; branch?: string } {
+}): { isolation: boolean; reason: string; reasonZh?: string; repo?: string; branch?: string } {
 	const repo = repoRoot(input.root);
-	if (!repo) return { isolation: false, reason: "不是 git 仓库：写任务照旧在主目录跑（隔离有代价，非 git 仓库没有基线可合）" };
-	const branch = currentBranch(repo);
-	if (!branch) return { isolation: false, reason: "HEAD 处于 detached 状态：没有分支可合并回，写任务照旧在主目录跑", repo };
-	if (!input.hasWriter) {
-		return { isolation: false, reason: "当前只有一个写任务：直接在 main 目录跑，不必多开一份 checkout", repo, branch };
+	if (!repo) {
+		return {
+			isolation: false,
+			reason: "not a git repository: write tasks stay in the main directory (isolation costs a checkout, and a non-git repo has no baseline to merge back)",
+			reasonZh: "不是 git 仓库：写任务照旧在主目录跑（隔离有代价，非 git 仓库没有基线可合）",
+		};
 	}
-	return { isolation: true, reason: `并行写任务：在临时 worktree 里隔离（基线分支 ${branch}）`, repo, branch };
+	const branch = currentBranch(repo);
+	if (!branch) {
+		return {
+			isolation: false,
+			reason: "HEAD is detached: there is no branch to merge back to, so write tasks stay in the main directory",
+			reasonZh: "HEAD 处于 detached 状态：没有分支可合并回，写任务照旧在主目录跑",
+			repo,
+		};
+	}
+	if (!input.hasWriter) {
+		return {
+			isolation: false,
+			reason: "only one write task right now: run it in the main directory instead of opening an extra checkout",
+			reasonZh: "当前只有一个写任务：直接在 main 目录跑，不必多开一份 checkout",
+			repo,
+			branch,
+		};
+	}
+	return {
+		isolation: true,
+		reason: `parallel write tasks: isolated in a temporary worktree (baseline branch ${branch})`,
+		reasonZh: `并行写任务：在临时 worktree 里隔离（基线分支 ${branch}）`,
+		repo,
+		branch,
+	};
 }
 
 /** 分支名与目录名里的任务 id：只留 `[A-Za-z0-9._-]`，防路径穿越。 */
@@ -240,7 +287,12 @@ function isClaimArtifactName(entry: string): boolean {
  */
 export function departmentWorktreeId(department: string): string {
 	const name = department.trim();
-	if (!name) throw new Error("部门名不能为空，无法生成部门主分支标识");
+	if (!name) {
+		throw new WorktreeError(
+			"department name is empty; cannot build a stable id for the department main branch",
+			"部门名不能为空，无法生成部门主分支标识",
+		);
+	}
 	if (
 		ASCII_DEPT_ID_RE.test(name) &&
 		!name.startsWith("u-") &&
@@ -843,7 +895,7 @@ function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: num
 	}
 	signal();
 	while (!existsSync(ackFile) && Date.now() < deadline) sleepSync(20);
-	if (!existsSync(ackFile)) throw new Error(`等测试握手确认超时（${delayMs}ms）：${ackFile}`);
+	if (!existsSync(ackFile)) throw new Error(`test handshake did not confirm within ${delayMs}ms: ${ackFile}`);
 	try {
 		unlinkSync(ackFile);
 	} catch {
@@ -1281,7 +1333,9 @@ export function createWorktree(input: {
 	const anchor = canonicalDir(input.root);
 	const repo = repoRoot(anchor) ?? anchor;
 	const baseTarget = input.baseDir ? canonicalDir(input.baseDir) : repo;
-	if (!existsSync(baseTarget)) throw new Error(`基线工作树目录不存在：${baseTarget}`);
+	if (!existsSync(baseTarget)) {
+		throw new WorktreeError(`baseline worktree directory does not exist: ${baseTarget}`, `基线工作树目录不存在：${baseTarget}`);
+	}
 	const isNestedBase = canonicalDir(baseTarget) !== canonicalDir(repo);
 	const path = worktreePath(anchor, input.taskId, teamName);
 	const branch = worktreeBranch(input.taskId, teamName);
@@ -1290,16 +1344,29 @@ export function createWorktree(input: {
 	// ProjectBusyError，用户看到的就是「无法写入任务账本…请稍后重试」且窗口无上限。
 	// 锁内只保留占用复核与登记落盘，两者都是微秒级的本地读写。
 	const base = currentBranch(baseTarget);
-	if (!base) throw new Error("detached HEAD：没有分支可作基线，无法隔离");
+	if (!base) {
+		throw new WorktreeError(
+			"detached HEAD: no branch to use as a baseline, cannot isolate",
+			"detached HEAD：没有分支可作基线，无法隔离",
+		);
+	}
 	if (!input.allowDirty && isDirty(baseTarget)) {
-		const where = isNestedBase ? "上级部门工作树" : "主目录";
-		throw new Error(`${where}有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）`);
+		const where = isNestedBase ? "the parent department worktree" : "the main directory";
+		const whereZh = isNestedBase ? "上级部门工作树" : "主目录";
+		throw new WorktreeError(
+			`${where} has uncommitted changes: commit or stash them before assigning parallel work (steward will not stash or overwrite for you)`,
+			`${whereZh}有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）`,
+		);
 	}
 	// 明显的重复先快速失败，省掉一次 checkout；抢占并发仍由锁内二次复核兜底。
-	if (existsSync(path) || existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
+	if (existsSync(path) || existsSync(recordFile(path))) {
+		throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
+	}
 	const start = git(baseTarget, ["rev-parse", "--verify", "HEAD"], false).stdout;
 	mkdirSync(dirname(path), { recursive: true });
-	if (!claimWorktree(path)) throw new Error(`已有待验收 worktree：${path}（占位文件：${path}.claim）`);
+	if (!claimWorktree(path)) {
+		throw new WorktreeError(`worktree already awaiting review: ${path} (claim file: ${path}.claim)`, `已有待验收 worktree：${path}（占位文件：${path}.claim）`);
+	}
 	let added: ReturnType<typeof git>;
 	try {
 		added = git(repo, ["worktree", "add", "-b", branch, path, start]);
@@ -1309,12 +1376,14 @@ export function createWorktree(input: {
 	if (!added.ok) {
 		const failure = `${added.stderr}${added.stdout}`;
 		// 失败信息点名了这个路径：说明目录是别人的现场（git 只在成功时才给我们建目录），不能替它回滚。
-		if (failure.includes(path)) throw new Error(`已有待验收 worktree：${path}`);
+		if (failure.includes(path)) throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 		// 撞 ref/index 锁时对方的 checkout 可能已经在落地，败者 stderr 却只提 ref、不含路径：
 		// 回滚前必须核实这份现场是不是别人的，否则会把赢家的 checkout 与分支一起删掉。
-		if (foreignCheckout(repo, path, failure)) throw new Error(`已有待验收 worktree：${path}`);
+		if (foreignCheckout(repo, path, failure)) {
+			throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
+		}
 		rollbackFailedWorktreeAdd(repo, branch, path, start);
-		throw new Error(`建 worktree 失败：${failure || path}`);
+		throw new WorktreeError(`failed to create worktree: ${failure || path}`, `建 worktree 失败：${failure || path}`);
 	}
 	const record: WorktreeRecord = {
 		taskId: input.taskId,
@@ -1337,7 +1406,9 @@ export function createWorktree(input: {
 		saved = withStateLock(stewardPaths(anchor, teamName), () => {
 			// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
 			// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
-			if (existsSync(recordFile(path))) throw new Error(`已有待验收 worktree：${path}`);
+			if (existsSync(recordFile(path))) {
+				throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
+			}
 			writeJsonAtomic(recordFile(path), record);
 			return record;
 		});
@@ -1460,7 +1531,8 @@ export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; file
 export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
 	const state = pendingState(root);
 	if (!state) return undefined;
-	return { kind: state.kind, reason: pendingReason(root, state, false), conflicting: state.conflicting };
+	const reason = pendingReason(root, state, false);
+	return { kind: state.kind, reason: reason.en, conflicting: state.conflicting };
 }
 
 export type WorktreeMergeStrategy = "squash" | "no-ff";
@@ -1482,7 +1554,7 @@ export interface MergeTargetPlan {
 export function resolveMergeTarget(
 	record: WorktreeRecord,
 	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
-): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string } {
+): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string; reasonZh: string } {
 	const targetDir = options.targetDir
 		? canonicalDir(options.targetDir)
 		: record.parentPath
@@ -1494,7 +1566,8 @@ export function resolveMergeTarget(
 	if (isNested && options.strategy === "squash") {
 		return {
 			ok: false,
-			reason: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; squash is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
+			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
 		};
 	}
 	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
@@ -1536,6 +1609,8 @@ export function mergeWorktree(
 	 */
 	unmergedCommits?: number;
 	reason?: string;
+	/** `reason` 的迁移前中文原文（模型侧只取 `reason`）。 */
+	reasonZh?: string;
 	conflicting?: string[];
 	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
 	ignored?: string[];
@@ -1544,7 +1619,13 @@ export function mergeWorktree(
 	/** 交付物检测本身是否成功；false 表示「不知道有没有交付物」，不能当成「没有」。 */
 	ignoredOk?: boolean;
 } {
-	if (!record.base) return { ok: false, reason: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。" };
+	if (!record.base) {
+		return {
+			ok: false,
+			reason: "the legacy worktree has no baseline record from creation; check the branch and merge manually first.",
+			reasonZh: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。",
+		};
+	}
 	const resolved = resolveMergeTarget(record, {
 		...(options.targetDir ? { targetDir: options.targetDir } : {}),
 		...(options.strategy ? { strategy: options.strategy } : {}),
@@ -1552,9 +1633,14 @@ export function mergeWorktree(
 	if (!resolved.ok) return { ok: false, reason: resolved.reason };
 	const targetDir = resolved.plan.targetDir;
 	const isNestedTarget = resolved.plan.isNested;
-	const targetLabel = isNestedTarget ? "上级部门工作树" : "主目录";
+	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
+	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
 	if (!existsSync(targetDir)) {
-		return { ok: false, reason: `${targetLabel}不存在（${targetDir}），无法合并回 ${record.base}。` };
+		return {
+			ok: false,
+			reason: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${record.base}.`,
+			reasonZh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${record.base}。`,
+		};
 	}
 	// 目标目录停在一次没做完的操作上时，任何 git merge 都只会回一句含糊的
 	// "Merging is not possible because you have unmerged files."，用户分不清是自己哪一步做错了。
@@ -1563,63 +1649,108 @@ export function mergeWorktree(
 	// 否则 abort 后第二次调用会撞上「隔离目录已被提交过」之类的连带失败。
 	const pending = pendingState(targetDir);
 	if (pending) {
-		return { ok: false, reason: pendingReason(targetDir, pending, false, undefined, undefined, targetLabel), conflicting: pending.conflicting };
+		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
+		return { ok: false, reason: reason.en, reasonZh: reason.zh, conflicting: pending.conflicting };
 	}
 	const active = currentBranch(targetDir);
 	if (active !== record.base) {
-		return { ok: false, reason: `基线是 ${record.base}，${targetLabel}当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。` };
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} is on ${active ?? "detached HEAD"}; switch back to ${record.base} before merging.`,
+			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。`,
+		};
 	}
 	if (!options.allowDirtyMain) {
 		const dirty = dirtyProjectFiles(targetDir);
 		if (!dirty.ok) {
-			return { ok: false, reason: `读不到${targetLabel}工作区状态，为避免破坏未提交改动已中止合并。` };
+			return {
+				ok: false,
+				reason: `cannot read the working tree status of ${targetLabel}; merge aborted to avoid destroying uncommitted changes.`,
+				reasonZh: `读不到${targetLabelZh}工作区状态，为避免破坏未提交改动已中止合并。`,
+			};
 		}
 		if (dirty.files.length > 0) {
 			const total = dirty.files.length + dirty.more;
 			const listed = dirty.files.map((file) => `- ${file}`).join("\n");
-			const extra = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
+			const extra = dirty.more > 0 ? `\n- ... (${dirty.more} more files not listed)` : "";
+			const extraZh = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
 			return {
 				ok: false,
-				reason: `${targetLabel}存在未提交的改动（共 ${total} 个文件），为避免破坏工作区或污染改动归因，已拒绝合并。请先在${targetLabel}提交、暂存或清理后再重试：\n${listed}${extra}`,
+				reason: `${targetLabel} has uncommitted changes (${total} files); merge refused to avoid destroying the worktree or polluting change attribution. Commit, stash or clean up in ${targetLabel} first, then retry:\n${listed}${extra}`,
+				reasonZh: `${targetLabelZh}存在未提交的改动（共 ${total} 个文件），为避免破坏工作区或污染改动归因，已拒绝合并。请先在${targetLabelZh}提交、暂存或清理后再重试：\n${listed}${extraZh}`,
 			};
 		}
 	}
-	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
+	if (!existsSync(record.path)) {
+		return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+	}
 	// 隔离目录自己也可能停在一次没做完的 Git 操作上（成员在 worktree 里 merge/rebase 时退出）。
 	// 这时 `git add -A` 会把冲突标记当成「已解决」暂存，`commit --only` 再失败，之后每次重试都卡在同一处；
 	// 先认出现场并拒绝，隔离目录与目标目录都不动。这一步要排在分支校验之前：rebase 现场里 HEAD 本来就是 detached。
 	const innerPending = pendingState(record.path);
 	if (innerPending) {
-		return { ok: false, reason: pendingReason(record.path, innerPending, false, undefined, undefined, "隔离目录") };
+		const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
+			en: "the isolation directory",
+			zh: "隔离目录",
+		});
+		return { ok: false, reason: reason.en, reasonZh: reason.zh };
 	}
 	const actualRepo = repoRoot(record.path);
 	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
-		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
+		return {
+			ok: false,
+			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
+		};
 	}
 	// --no-ff 会带入分支的历史，即使状态文件后来被删掉。
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
-	if (!history.ok) return { ok: false, reason: history.stderr || "读不到 worktree 提交历史" };
-	if (history.stdout) return { ok: false, reason: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。" };
+	if (!history.ok) {
+		return { ok: false, reason: history.stderr || "cannot read the worktree commit history", reasonZh: history.stderr || "读不到 worktree 提交历史" };
+	}
+	if (history.stdout) {
+		return {
+			ok: false,
+			reason: "the branch contains commits that touch Steward state; the worktree was kept. Handle those commits before merging.",
+			reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
+		};
+	}
 	// 先记下 ignored 交付物：add/commit 看不见它们，合并完 worktree 一删就永久消失。
 	const ignored = ignoredArtifacts(record.path);
 	// 合并失败时要说清楚隔离分支上的提交到底发没发生，所以得在这里留痕。
 	let committedNow = false;
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
-	if (!status.ok) return { ok: false, reason: status.stderr || "读不到 worktree 状态" };
+	if (!status.ok) {
+		return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
+	}
 	if (status.stdout) {
 		const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
-		if (!added.ok) return { ok: false, reason: `git add 失败：${added.stderr}` };
+		if (!added.ok) {
+			return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
+		}
 		const committed = git(record.path, ["commit", "--only", "-m", `steward: ${record.taskId}`, "--", ...PROJECT_PATHS]);
-		if (!committed.ok) return { ok: false, reason: `提交失败：${committed.stderr || committed.stdout}` };
+		if (!committed.ok) {
+			return {
+				ok: false,
+				reason: `commit failed: ${committed.stderr || committed.stdout}`,
+				reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+			};
+		}
 		committedNow = true;
 	}
-	if (currentBranch(targetDir) !== record.base) return { ok: false, reason: `${targetLabel}已切换分支，请回到 ${record.base} 再合并。` };
+	if (currentBranch(targetDir) !== record.base) {
+		return {
+			ok: false,
+			reason: `${targetLabel} has switched branches; return to ${record.base} before merging.`,
+			reasonZh: `${targetLabelZh}已切换分支，请回到 ${record.base} 再合并。`,
+		};
+	}
 	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
 	const customMsg = options.message?.trim();
 	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
 	const defaultSquashMsg =
 		record.kind === "department" && record.department
-			? `steward(${record.department}): 合入「${record.department}」部门成果 (${record.taskId})`
+			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
 			: `steward: ${record.taskId}`;
 	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
 	// squash 的真假完全由本地可见的状态（暂存差异 / commit 退出码）判定；no-ff 才需要前后对比完整 OID。
@@ -1677,7 +1808,10 @@ export function mergeWorktree(
 			const detail = (squashed.stderr || squashed.stdout || "merge failed").trim();
 			return {
 				ok: false,
-				reason: pendingReason(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, targetLabel),
+				...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, {
+					en: targetLabel,
+					zh: targetLabelZh,
+				}),
 				conflicting: after.conflicting,
 			};
 		}
@@ -1709,7 +1843,10 @@ export function mergeWorktree(
 		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
 		return {
 			ok: false,
-			reason: pendingReason(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, targetLabel),
+			...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, {
+					en: targetLabel,
+					zh: targetLabelZh,
+				}),
 			conflicting: after.conflicting,
 		};
 	}
@@ -1730,40 +1867,66 @@ export function syncWorktree(
 	commit?: string;
 	fromBranch?: string;
 	reason?: string;
+	/** `reason` 的迁移前中文原文（模型侧只取 `reason`）。 */
+	reasonZh?: string;
 	conflicting?: string[];
 } {
 	const fromBranch = (options.fromBranch ?? record.base).trim();
-	if (!fromBranch) return { ok: false, reason: "缺少上级基线分支名，无法执行 sync。" };
-	if (!existsSync(record.path)) return { ok: false, reason: `worktree 不见了：${record.path}` };
+	if (!fromBranch) {
+		return { ok: false, reason: "the upstream baseline branch name is missing; cannot run sync.", reasonZh: "缺少上级基线分支名，无法执行 sync。" };
+	}
+	if (!existsSync(record.path)) {
+		return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+	}
 	const innerPending = pendingState(record.path);
 	if (innerPending) {
 		return {
 			ok: false,
 			fromBranch,
-			reason: pendingReason(record.path, innerPending, false, undefined, undefined, "当前工作树"),
+			...pendingReasonPair(record.path, innerPending, false, undefined, undefined, {
+				en: "the current worktree",
+				zh: "当前工作树",
+			}),
 			conflicting: innerPending.conflicting,
 		};
 	}
 	const actualRepo = repoRoot(record.path);
 	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
-		return { ok: false, fromBranch, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
+		return {
+			ok: false,
+			fromBranch,
+			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
+		};
 	}
 	if (!git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${fromBranch}`]).ok) {
-		return { ok: false, fromBranch, reason: `上级基线分支不存在：${fromBranch}` };
+		return {
+			ok: false,
+			fromBranch,
+			reason: `the upstream baseline branch does not exist: ${fromBranch}`,
+			reasonZh: `上级基线分支不存在：${fromBranch}`,
+		};
 	}
 	if (!options.allowDirty) {
 		const dirty = dirtyProjectFiles(record.path);
 		if (!dirty.ok) {
-			return { ok: false, fromBranch, reason: "读不到当前工作树状态，为避免覆盖未提交改动已中止 sync。" };
+			return {
+				ok: false,
+				fromBranch,
+				reason: "cannot read the current worktree status; sync aborted to avoid overwriting uncommitted changes.",
+				reasonZh: "读不到当前工作树状态，为避免覆盖未提交改动已中止 sync。",
+			};
 		}
 		if (dirty.files.length > 0) {
 			const total = dirty.files.length + dirty.more;
 			const listed = dirty.files.map((file) => `- ${file}`).join("\n");
-			const extra = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
+			const extra = dirty.more > 0 ? `\n- ... (${dirty.more} more files not listed)` : "";
+			const extraZh = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
 			return {
 				ok: false,
 				fromBranch,
-				reason: `当前工作树存在未提交改动（共 ${total} 个文件），请先提交或清理后再执行 sync：\n${listed}${extra}`,
+				reason: `the current worktree has uncommitted changes (${total} files); commit or clean up first, then run sync:\n${listed}${extra}`,
+				reasonZh: `当前工作树存在未提交改动（共 ${total} 个文件），请先提交或清理后再执行 sync：\n${listed}${extraZh}`,
 			};
 		}
 	}
@@ -1788,7 +1951,10 @@ export function syncWorktree(
 		return {
 			ok: false,
 			fromBranch,
-			reason: pendingReason(record.path, after, true, detail, undefined, "当前工作树"),
+			...pendingReasonPair(record.path, after, true, detail, undefined, {
+				en: "the current worktree",
+				zh: "当前工作树",
+			}),
 			conflicting: after.conflicting,
 		};
 	}
@@ -1884,14 +2050,35 @@ function pendingState(root: string): PendingState | undefined {
 	return undefined;
 }
 
-const PENDING_LABEL: Record<PendingState["kind"], string> = {
-	merge: "有未完成的合并（上次合并冲突留下的现场）",
-	squash: "有未完成的压缩合并（上次 squash 合并冲突留下的现场）",
-	rebase: "有未完成的 rebase（上次 rebase 未完成）",
-	am: "有未完成的 git am（上次打补丁冲突留下的现场）",
-	"cherry-pick": "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
-	revert: "有未完成的 revert（上次回退冲突留下的现场）",
-	unmerged: "索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
+const PENDING_LABEL: Record<PendingState["kind"], BilingualMessage> = {
+	merge: {
+		en: "has an unfinished merge (state left behind by a previous merge conflict)",
+		zh: "有未完成的合并（上次合并冲突留下的现场）",
+	},
+	squash: {
+		en: "has an unfinished squash merge (state left behind by a previous squash conflict)",
+		zh: "有未完成的压缩合并（上次 squash 合并冲突留下的现场）",
+	},
+	rebase: {
+		en: "has an unfinished rebase (the previous rebase never finished)",
+		zh: "有未完成的 rebase（上次 rebase 未完成）",
+	},
+	am: {
+		en: "has an unfinished git am (state left behind by a previous patch conflict)",
+		zh: "有未完成的 git am（上次打补丁冲突留下的现场）",
+	},
+	"cherry-pick": {
+		en: "has an unfinished cherry-pick (state left behind by a previous pick conflict)",
+		zh: "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
+	},
+	revert: {
+		en: "has an unfinished revert (state left behind by a previous revert conflict)",
+		zh: "有未完成的 revert（上次回退冲突留下的现场）",
+	},
+	unmerged: {
+		en: "still has unmerged entries in the index (cannot tell whether a merge, rebase or cherry-pick left them)",
+		zh: "索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
+	},
 };
 
 /** 每种现场对应的收尾命令；`unmerged` 认不出来源，故意不给命令。 */
@@ -1908,9 +2095,18 @@ const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> =
  * 带中止动作的提示。路径一律丢给 `shellJoin` 加引号拼，
  * 含空格/引号的目录才不会拼出一条执行即错的命令。
  */
-function abortHint(root: string, kind: PendingState["kind"]): string {
-	if (kind === "unmerged") return "建议先执行 git status 看清这些未合并条目的来源，处理完再重试合并（类型拿不准，这里不替你猜 abort 参数）。";
-	return `建议先执行 ${shellJoin(["cd", root])} && ${ABORT_COMMAND[kind]}（或用 git status 看清后手工解决），再重试合并。`;
+function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
+	if (kind === "unmerged") {
+		return {
+			en: "Run git status first to see what left these unmerged entries, resolve them, then retry the merge (the origin is unclear, so no abort command is suggested here).",
+			zh: "建议先执行 git status 看清这些未合并条目的来源，处理完再重试合并（类型拿不准，这里不替你猜 abort 参数）。",
+		};
+	}
+	const command = `${shellJoin(["cd", root])} && ${ABORT_COMMAND[kind]}`;
+	return {
+		en: `Run ${command} (or resolve it by hand after git status), then retry the merge.`,
+		zh: `建议先执行 ${command}（或用 git status 看清后手工解决），再重试合并。`,
+	};
 }
 
 /** 本次 merge 失败时，隔离目录到底有没有因此多出一条提交 —— 文案必须照实说。 */
@@ -1919,34 +2115,77 @@ interface IsolationCommit {
 	committed: boolean;
 }
 
-/** 把现场状态写成给人看的中文 reason；`producedNow` 区分「本次 merge 刚踩出来的」与「上次留下的」。 */
+const MAIN_DIRECTORY_LABEL: BilingualMessage = { en: "the main directory", zh: "主目录" };
+
+/**
+ * 把现场状态写成给人看的 reason（英文给模型，中文原文给命令路径）；
+ * `producedNow` 区分「本次 merge 刚踩出来的」与「上次留下的」。
+ */
 function pendingReason(
 	root: string,
 	state: PendingState,
 	producedNow: boolean,
 	detail?: string,
 	isolation?: IsolationCommit,
-	where = "主目录",
-): string {
-	const files = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
-	const marked =
+	where: BilingualMessage = MAIN_DIRECTORY_LABEL,
+): BilingualMessage {
+	const filesEn = state.conflicting.length
+		? `\nconflicting files:\n${state.conflicting.map((file) => `- ${file}`).join("\n")}`
+		: "";
+	const filesZh = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
+	const markedEn =
 		state.kind === "merge"
-			? `（${where} ${root} 停在 MERGE_HEAD）`
+			? ` (${where.en} ${root} is stopped at MERGE_HEAD)`
 			: state.kind === "squash"
-				? `（${where} ${root} 停在 SQUASH_MSG）`
-				: `（${where} ${root}）`;
+				? ` (${where.en} ${root} is stopped at SQUASH_MSG)`
+				: ` (${where.en} ${root})`;
+	const markedZh =
+		state.kind === "merge"
+			? `（${where.zh} ${root} 停在 MERGE_HEAD）`
+			: state.kind === "squash"
+				? `（${where.zh} ${root} 停在 SQUASH_MSG）`
+				: `（${where.zh} ${root}）`;
+	const hint = abortHint(root, state.kind);
 	if (producedNow) {
 		// 有现场但没有冲突文件（比如 pre-merge-commit hook 拦下）：还不能断言是内容冲突。
-		const headline = state.conflicting.length ? `本次合并产生冲突，已保留现场${marked}` : `合并未完成，Git 已留下现场${marked}`;
-		const isoNote = isolation
+		const headlineEn = state.conflicting.length
+			? `this merge hit conflicts; the state was kept${markedEn}`
+			: `the merge did not finish; Git left the state behind${markedEn}`;
+		const headlineZh = state.conflicting.length ? `本次合并产生冲突，已保留现场${markedZh}` : `合并未完成，Git 已留下现场${markedZh}`;
+		const isoNoteEn = isolation
+			? isolation.committed
+				? `the changes were committed in the isolation directory as steward: ${isolation.taskId} (not merged)`
+				: "the isolation directory had no uncommitted changes (no new commit)"
+			: "";
+		const isoNoteZh = isolation
 			? isolation.committed
 				? `已在隔离目录把改动提交为 steward: ${isolation.taskId}（未合并）`
 				: "隔离目录本来就没有未提交改动（未产生新提交）"
 			: "";
-		const iso = isoNote ? `${isoNote}。` : "";
-		return `${headline}。${iso}没有替你 abort，也没有改动主目录的冲突内容。${abortHint(root, state.kind)}${files}\n原始信息：${detail ?? "merge failed"}`;
+		const isoEn = isoNoteEn ? `${isoNoteEn}. ` : "";
+		const isoZh = isoNoteZh ? `${isoNoteZh}。` : "";
+		return {
+			en: `${headlineEn}. ${isoEn}Nothing was aborted for you and no conflicting content in the main directory was touched. ${hint.en}${filesEn}\nraw output: ${detail ?? "merge failed"}`,
+			zh: `${headlineZh}。${isoZh}没有替你 abort，也没有改动主目录的冲突内容。${hint.zh}${filesZh}\n原始信息：${detail ?? "merge failed"}`,
+		};
 	}
-	return `${where}${PENDING_LABEL[state.kind]}。本次没有对${where}做任何改动，也没有尝试合并。${files}\n${abortHint(root, state.kind)}`;
+	return {
+		en: `${where.en} ${PENDING_LABEL[state.kind].en}. Nothing was changed in ${where.en} and no merge was attempted. ${filesEn}\n${hint.en}`,
+		zh: `${where.zh}${PENDING_LABEL[state.kind].zh}。本次没有对${where.zh}做任何改动，也没有尝试合并。${filesZh}\n${hint.zh}`,
+	};
+}
+
+/** 结果对象要的一对字段：`reason` 给模型，`reasonZh` 给命令路径。 */
+function pendingReasonPair(
+	root: string,
+	state: PendingState,
+	producedNow: boolean,
+	detail?: string,
+	isolation?: IsolationCommit,
+	where?: BilingualMessage,
+): { reason: string; reasonZh: string } {
+	const pair = pendingReason(root, state, producedNow, detail, isolation, where);
+	return { reason: pair.en, reasonZh: pair.zh };
 }
 
 /**
@@ -1957,18 +2196,27 @@ function pendingReason(
  * 绝不能用 `git worktree prune`：它会把其它无关的失联登记一起清掉；`git worktree remove`
  * 对目录已缺失的路径也能精确移除该登记。仍然失败就如实上报（可能真被别的活 worktree 占用）。
  */
-function deleteWorktreeBranch(root: string, branch: string, checkoutPath: string): { ok: boolean; reason?: string } {
+function deleteWorktreeBranch(
+	root: string,
+	branch: string,
+	checkoutPath: string,
+): { ok: boolean; reason?: string; reasonZh?: string } {
 	if (!git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok) return { ok: true };
 	const deleted = git(root, ["branch", "-D", branch]);
 	if (deleted.ok) return { ok: true };
 	// 只对「确实已缺失」的目标移除登记；目录还在时交给上层报占用，绝不能删活工作树。
 	if (!existsSync(checkoutPath)) git(root, ["worktree", "remove", "--force", checkoutPath]);
 	const retried = git(root, ["branch", "-D", branch]);
-	return retried.ok ? { ok: true } : { ok: false, reason: retried.stderr || deleted.stderr || "分支删除失败" };
+	return retried.ok
+		? { ok: true }
+		: { ok: false, reason: retried.stderr || deleted.stderr || "branch delete failed", reasonZh: retried.stderr || deleted.stderr || "分支删除失败" };
 }
 
 /** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
-export function removeWorktree(record: WorktreeRecord, options: { force?: boolean; teamName?: string } = {}): { ok: boolean; reason?: string } {
+export function removeWorktree(
+	record: WorktreeRecord,
+	options: { force?: boolean; teamName?: string } = {},
+): { ok: boolean; reason?: string; reasonZh?: string } {
 	const force = options.force === true;
 	// 归一化后再比：软链接工作区、macOS 的 /var→/private/var 等情形下 raw 字符串相等并不代表指向不同的仓库，
 	// 裸比会把正常 worktree 误报成「实际分支与记录不符」而拒删。与 mergeWorktree/dropWorktree 同一判据。
@@ -1981,7 +2229,11 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 		existsSync(record.path) &&
 		(!actualRepo || canonicalDir(actualRepo) !== canonicalPath || currentBranch(record.path) !== record.branch)
 	) {
-		return { ok: false, reason: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）` };
+		return {
+			ok: false,
+			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
+		};
 	}
 	if (existsSync(record.path)) {
 		const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
@@ -2003,7 +2255,11 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 					return { ok: false, reason: (error as Error).message };
 				}
 			} else {
-				return { ok: false, reason: removed.stderr || "worktree remove 失败" };
+				return {
+					ok: false,
+					reason: removed.stderr || "git worktree remove failed",
+					reasonZh: removed.stderr || "worktree remove 失败",
+				};
 			}
 		}
 	} else {
@@ -2014,7 +2270,9 @@ export function removeWorktree(record: WorktreeRecord, options: { force?: boolea
 	// 只删隔离临时分支（默认团队 `steward/`、命名团队 `steward-team/<team>/`），绝不误删用户的主干或特性分支。
 	if (record.branch && isWorktreeBranch(record.branch, options.teamName)) {
 		const deleted = deleteWorktreeBranch(record.root, record.branch, record.path);
-		if (!deleted.ok) return { ok: false, reason: deleted.reason ?? "分支删除失败" };
+		if (!deleted.ok) {
+			return { ok: false, reason: deleted.reason ?? "branch delete failed", reasonZh: deleted.reasonZh ?? "分支删除失败" };
+		}
 	}
 	try {
 		// `recordFile` 由记录路径的目录层级推导（`<state>/worktrees/<slug>` → `<state>/worktree-index/<slug>.json`）：
@@ -2158,44 +2416,116 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		if (record.branch && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
 			const ahead = countAheadCommits(record.root, record, `refs/heads/${record.branch}`);
 			if (ahead === undefined) {
-				return { valid: true, reason: "目录已不存在但基线未知，保守保留分支", exists: false, dirty: false, aheadCommits: 0, unknownBaseline: true };
+				return {
+					valid: true,
+					reason: "the directory is gone but the baseline is unknown; keeping the branch conservatively",
+					reasonZh: "目录已不存在但基线未知，保守保留分支",
+					exists: false,
+					dirty: false,
+					aheadCommits: 0,
+					unknownBaseline: true,
+				};
 			}
 			if (ahead > 0) {
-				return { valid: true, reason: `目录已不存在但分支仍有 ${ahead} 个未合入提交`, exists: false, dirty: false, aheadCommits: ahead };
+				return {
+					valid: true,
+					reason: `the directory is gone but the branch still has ${ahead} unmerged commit(s)`,
+					reasonZh: `目录已不存在但分支仍有 ${ahead} 个未合入提交`,
+					exists: false,
+					dirty: false,
+					aheadCommits: ahead,
+				};
 			}
 		}
-		return { valid: false, reason: "隔离目录已不存在且无未合入提交", exists: false, dirty: false, aheadCommits: 0 };
+		return {
+			valid: false,
+			reason: "the isolation directory is gone and has no unmerged commits",
+			reasonZh: "隔离目录已不存在且无未合入提交",
+			exists: false,
+			dirty: false,
+			aheadCommits: 0,
+		};
 	}
 
 	// 同上：repoRoot(record.path) 与 record.path 必须归一化后比较，否则软链/大小写/分隔符差异会被误判为不符，
 	// 进而把仍有交付物的隔离目录当作「永不清理」残留（inspect 判 valid: true）。
 	const actualRepo = repoRoot(record.path);
 	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || (record.branch && currentBranch(record.path) !== record.branch)) {
-		return { valid: true, reason: "目录分支与记录不符，请人工核对后处理", exists: true, dirty: false, aheadCommits: 0 };
+		return {
+			valid: true,
+			reason: "the directory branch does not match the record; check it manually before clean-up",
+			reasonZh: "目录分支与记录不符，请人工核对后处理",
+			exists: true,
+			dirty: false,
+			aheadCommits: 0,
+		};
 	}
 
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
-		return { valid: true, reason: "无法读取 worktree 状态，保守保留", exists: true, dirty: true, aheadCommits: 0 };
+		return {
+			valid: true,
+			reason: "cannot read the worktree status; keeping it conservatively",
+			reasonZh: "无法读取 worktree 状态，保守保留",
+			exists: true,
+			dirty: true,
+			aheadCommits: 0,
+		};
 	}
 	const dirty = status.stdout.length > 0;
 	const ahead = countAheadCommits(record.path, record, "HEAD");
 	if (ahead === undefined) {
-		return { valid: true, reason: "缺少基线记录，保守保留", exists: true, dirty, aheadCommits: 0, unknownBaseline: true };
+		return {
+			valid: true,
+			reason: "the baseline record is missing; keeping it conservatively",
+			reasonZh: "缺少基线记录，保守保留",
+			exists: true,
+			dirty,
+			aheadCommits: 0,
+			unknownBaseline: true,
+		};
 	}
 	if (dirty) {
-		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };
+		return {
+			valid: true,
+			reason: "there are uncommitted changes",
+			reasonZh: "存在未提交改动",
+			exists: true,
+			dirty: true,
+			aheadCommits: ahead,
+		};
 	}
 	if (ahead > 0) {
 		// `countAheadCommits` 已用 `base..HEAD` 证明这段历史不在基线里：直接保留，不再额外查祖先或 diff 树内容。
 		// 空提交、先加后删的净零改动与手工 squash 都可能让树完全一致而提交从未进入基线，越查越容易“证明”错事。
-		return { valid: true, reason: `存在 ${ahead} 个未合入基线的提交`, exists: true, dirty: false, aheadCommits: ahead };
+		return {
+			valid: true,
+			reason: `${ahead} commit(s) are not merged into the baseline`,
+			reasonZh: `存在 ${ahead} 个未合入基线的提交`,
+			exists: true,
+			dirty: false,
+			aheadCommits: ahead,
+		};
 	}
 	const ignored = ignoredArtifacts(record.path);
 	if (shouldKeepWorktree(ignored)) {
-		return { valid: true, reason: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留", exists: true, dirty: false, aheadCommits: 0 };
+		return {
+			valid: true,
+			reason: "there are ignored deliverables that never entered a commit (or the list cannot be confirmed); keeping it conservatively",
+			reasonZh: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留",
+			exists: true,
+			dirty: false,
+			aheadCommits: 0,
+		};
 	}
-	return { valid: false, reason: "无未提交改动且无未合入提交（空或已合并）", exists: true, dirty: false, aheadCommits: 0 };
+	return {
+		valid: false,
+		reason: "no uncommitted changes and no unmerged commits (empty or already merged)",
+		reasonZh: "无未提交改动且无未合入提交（空或已合并）",
+		exists: true,
+		dirty: false,
+		aheadCommits: 0,
+	};
 }
 
 export interface OrphanBranchPruneOptions {
@@ -2388,41 +2718,63 @@ export function worktreeName(path: string): string {
 
 const PREVIEW_LIMIT = 4000;
 
-function clipPreview(value: string): string {
-	return value.length <= PREVIEW_LIMIT ? value : `${clipText(value, PREVIEW_LIMIT, "")}\n… 预览已截断，完整改动见 worktree。`;
+function clipPreview(value: string, lang = "en"): string {
+	return value.length <= PREVIEW_LIMIT
+		? value
+		: `${clipText(value, PREVIEW_LIMIT, "")}${
+			lang === "zh" ? "\n… 预览已截断，完整 diff 见工作树。" : "\n… preview truncated; see the worktree for the full diff."
+		}`;
 }
 
-/** 分别预览已提交、已暂存、未暂存与未跟踪的内容。 */
-export function mergeStat(dir: string, base?: string): { summary: string; diff: string } {
+/** 分别预览已提交、已暂存、未暂存与未跟踪的内容（英文摘要给模型，`summaryZh` 存迁移前中文原文）。 */
+export function mergeStat(dir: string, base?: string): { summary: string; summaryZh: string; diff: string } {
 	const summaries: string[] = [];
+	const summariesZh: string[] = [];
 	const patches: string[] = [];
-	const compare = (title: string, args: string[]) => {
+	const compare = (title: BilingualMessage, args: string[]) => {
 		const stat = git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--stat", ...args, "--", ...PROJECT_PATHS]);
-		if (!stat.ok) summaries.push(`${title}：无法读取（${stat.stderr}）`);
-		if (stat.stdout) summaries.push(`${title}：\n${stat.stdout}`);
+		if (!stat.ok) {
+			summaries.push(`${title.en}: cannot read (${stat.stderr})`);
+			summariesZh.push(`${title.zh}：无法读取（${stat.stderr}）`);
+		}
+		if (stat.stdout) {
+			summaries.push(`${title.en}:\n${stat.stdout}`);
+			summariesZh.push(`${title.zh}：\n${stat.stdout}`);
+		}
 		const patch = git(dir, ["diff", "--no-ext-diff", "--no-textconv", ...args, "--", ...PROJECT_PATHS]);
-		if (patch.stdout) patches.push(`${title}：\n${clipPreview(patch.stdout)}`);
+		if (patch.stdout) patches.push(`${title.en}:\n${clipPreview(patch.stdout)}`);
 	};
-	if (base) compare("已提交", [base, "HEAD"]);
-	else summaries.push("已提交：缺少创建基线，无法计算。");
-	compare("已暂存", ["--cached"]);
-	compare("未暂存", []);
+	if (base) compare({ en: "committed", zh: "已提交" }, [base, "HEAD"]);
+	else {
+		summaries.push("committed: no creation baseline, cannot compute.");
+		summariesZh.push("已提交：缺少创建基线，无法计算。");
+	}
+	compare({ en: "staged", zh: "已暂存" }, ["--cached"]);
+	compare({ en: "unstaged", zh: "未暂存" }, []);
 	const status = git(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS]);
 	const untracked = status.stdout.split("\0").filter((item) => item.startsWith("?? ")).map((item) => item.slice(3));
-	if (!status.ok) summaries.push(`未跟踪：无法读取（${status.stderr}）`);
+	if (!status.ok) {
+		summaries.push(`untracked: cannot read (${status.stderr})`);
+		summariesZh.push(`未跟踪：无法读取（${status.stderr}）`);
+	}
 	if (untracked.length) {
-		summaries.push(`未跟踪：\n${untracked.join("\n")}`);
-		patches.push("未跟踪：");
+		summaries.push(`untracked:\n${untracked.join("\n")}`);
+		summariesZh.push(`未跟踪：\n${untracked.join("\n")}`);
+		patches.push("untracked:");
 		let remaining = PREVIEW_LIMIT;
 		for (const name of untracked) {
 			const patch = git(dir, ["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", name]);
-			const text = patch.stdout || `${name}（没有可显示的文本补丁）`;
+			const text = patch.stdout || `${name} (no text patch to show)`;
 			patches.push(clipPreview(text));
 			remaining -= text.length;
 			if (remaining <= 0) break;
 		}
 	}
-	return { summary: `改动：\n${clipPreview(summaries.join("\n") || "(没有改动)")}`, diff: clipPreview(patches.join("\n")) };
+	return {
+		summary: `changes:\n${clipPreview(summaries.join("\n") || "(no changes)")}`,
+		summaryZh: `改动：\n${clipPreview(summariesZh.join("\n") || "(没有改动)", "zh")}`,
+		diff: clipPreview(patches.join("\n")),
+	};
 }
 
 /** 列出目录下相对 baseRef（默认 HEAD）的所有实际改动及未跟踪文件，自动排除 Steward 状态目录。 */

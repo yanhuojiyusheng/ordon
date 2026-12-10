@@ -173,7 +173,7 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 
 			// 4) 前端组部长 m2 merge w2 到前端组主分支成功；m2 尝试自合前端组主分支被硬拒
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-merge", generation: 1, action: "merge", taskId: "t-w2-ui" });
-			expect(replies.at(-1)?.text.includes("已合并回") && readFileSync(join(l2Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m2 应将 w2 合入前端组主分支：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("merged back into") && readFileSync(join(l2Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m2 应将 w2 合入前端组主分支：${replies.at(-1)?.text}`).toBeTruthy();
 			expect(!existsSync(join(l1Wt.path, "ui.txt")) && !existsSync(join(dir, "ui.txt")), "未逐级上报合并前，上级与根仓不受影响").toBeTruthy();
 
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-self", generation: 1, action: "merge", taskId: l2Wt.taskId });
@@ -181,14 +181,14 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 
 			// 5) 研发部部长 m1 把前端组主分支合入研发部主分支，并拉齐根仓更新
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-merge-l2", generation: 1, action: "merge", taskId: l2Wt.taskId });
-			expect(replies.at(-1)?.text.includes("已合并回") && readFileSync(join(l1Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m1 应将前端组合入研发部主分支：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("merged back into") && readFileSync(join(l1Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m1 应将前端组合入研发部主分支：${replies.at(-1)?.text}`).toBeTruthy();
 			expect(!rt.departmentWorktreeOf("前端组"), "前端组合并进研发部后应自动清理").toBeTruthy();
 
 			writeFileSync(join(dir, "root-base.txt"), "upstream\n", "utf8");
 			execFileSync("git", ["add", "root-base.txt"], { cwd: dir });
 			execFileSync("git", ["commit", "-m", "upstream"], { cwd: dir });
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-sync", generation: 1, action: "sync" });
-			expect(replies.at(-1)?.text.includes("已将上级基线") && readFileSync(join(l1Wt.path, "root-base.txt"), "utf8").trim() === "upstream", `m1 sync 应拉齐根主分支更新：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("synced ") && readFileSync(join(l1Wt.path, "root-base.txt"), "utf8").trim() === "upstream", `m1 sync 应拉齐根主分支更新：${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 6) boss 终验合并研发部主分支进根主分支并自动清理（先释放驻留部长的目录占用）
 			const releaseWarn = await rt.releaseWorktreeHolders(l1Wt.taskId);
@@ -319,14 +319,14 @@ it("嵌套 worktree 下级依赖：父工作树仍是下级合并目标时拒绝
 
 			// 1) 有下级时：merge 与 force drop 都必须拒绝，父子现场原样保留
 			const merged = rt.mergeWorktree(deptWt.taskId);
-			expect(!merged.ok && merged.message.includes("下级工作树") && merged.message.includes("t-child"), `应因下级依赖拒绝合并：${merged.message}`).toBeTruthy();
+			expect(!merged.ok && merged.message.includes("dependent worktree") && merged.message.includes("t-child"), `应因下级依赖拒绝合并：${merged.message}`).toBeTruthy();
 			const dropped = rt.discardWorktree(deptWt.taskId, { force: true });
-			expect(!dropped.ok && dropped.message.includes("下级工作树"), `force drop 也不得留下孤儿下级：${dropped.message}`).toBeTruthy();
+			expect(!dropped.ok && dropped.message.includes("dependent worktree"), `force drop 也不得留下孤儿下级：${dropped.message}`).toBeTruthy();
 			expect(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子工作树都应原样保留").toBeTruthy();
 
 			// 2) prune：空的部门主分支（无提交）也不能因下级依赖被清理
 			const pruned = rt.pruneWorktrees({ pruneOrphanBranches: true });
-			expect(rt.departmentWorktreeOf("研发部") && pruned.kept.some((k) => k.taskId === deptWt.taskId && k.reason.includes("下级")), `有下级依赖的部门主分支应被保留：${pruned.message}`).toBeTruthy();
+			expect(rt.departmentWorktreeOf("研发部") && pruned.kept.some((k) => k.taskId === deptWt.taskId && k.reason.includes("dependent worktrees")), `有下级依赖的部门主分支应被保留：${pruned.message}`).toBeTruthy();
 
 			// 3) 下级合入部门主分支后依赖解除，部门主分支即可逐级合入根主分支
 			const childMerged = rt.mergeWorktree("t-child");
@@ -394,9 +394,9 @@ it("worktree 安全收尾入口：预检先于释放驻留成员、在途任务�
 			updateTasks(paths, () => [{ sessionId: "s", taskId: "t-child", target: "w1", text: "写子功能", sender: "m1", generation: 1, acceptedAt: Date.now() }]);
 			dirOps.length = 0;
 			const inflight = await boss({ action: "merge", taskId: "t-child" });
-			expect(inflight.isError && contentText(inflight).includes("还未完成"), `在途任务应被拒：${contentText(inflight)}`).toBeTruthy();
+			expect(inflight.isError && contentText(inflight).includes("not finished yet"), `在途任务应被拒：${contentText(inflight)}`).toBeTruthy();
 			const inflightDrop = await boss({ action: "drop", taskId: "t-child" });
-			expect(inflightDrop.isError && contentText(inflightDrop).includes("还未完成"), "drop 在途任务应被拒").toBeTruthy();
+			expect(inflightDrop.isError && contentText(inflightDrop).includes("not finished yet"), "drop 在途任务应被拒").toBeTruthy();
 			expect(dirOps.length === 0 && internals(rt).worktrees.isBound("w1"), `被拒前不得释放在途 worker 的目录：${JSON.stringify(dirOps)}`).toBeTruthy();
 			updateTasks(paths, () => []);
 			await internals(rt).worktrees.releaseWorktree("w1");
@@ -404,18 +404,18 @@ it("worktree 安全收尾入口：预检先于释放驻留成员、在途任务�
 			// 2) 下级依赖导致注定失败：在释放部长之前就拒绝
 			dirOps.length = 0;
 			const mergeDept = await boss({ action: "merge", taskId: deptWt.taskId });
-			expect(mergeDept.isError && contentText(mergeDept).includes("下级工作树"), `应因下级依赖拒绝合并：${contentText(mergeDept)}`).toBeTruthy();
+			expect(mergeDept.isError && contentText(mergeDept).includes("dependent worktree"), `应因下级依赖拒绝合并：${contentText(mergeDept)}`).toBeTruthy();
 			expect(!dirOps.some((d) => d.op === "release") && internals(rt).worktrees.isBound("m1"), `预检失败不得释放部长：${JSON.stringify(dirOps)}`).toBeTruthy();
 
 			// 3) 部长把下级合入部门主分支后依赖解除
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-merge-child", generation: 1, action: "merge", taskId: "t-child" });
-			expect(replies.at(-1)?.text.includes("已合并回") && !rt.worktreeOf("t-child"), `部长应把下级合入部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("merged back into") && !rt.worktreeOf("t-child"), `部长应把下级合入部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 4) 合并失败（根主目录有未提交改动）：已释放的部长应自动重绑回部门工作树
 			writeFileSync(join(dir, "README.md"), "dirty\n", "utf8");
 			dirOps.length = 0;
 			const failedMerge = await boss({ action: "merge", taskId: deptWt.taskId });
-			expect(failedMerge.isError && contentText(failedMerge).includes("未提交"), `根目录脏时合并应失败：${contentText(failedMerge)}`).toBeTruthy();
+			expect(failedMerge.isError && contentText(failedMerge).includes("uncommitted changes"), `根目录脏时合并应失败：${contentText(failedMerge)}`).toBeTruthy();
 			expect(dirOps.some((d) => d.op === "release" && d.member === "m1") &&
 					dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === deptWt.path) &&
 					internals(rt).worktrees.isBound("m1"), `合并失败后应把部长重绑回部门工作树：${JSON.stringify(dirOps)}`).toBeTruthy();
@@ -725,7 +725,7 @@ it("部门主分支失联恢复：无未合入提交的残留记录自动清理�
 			rmSync(rebuilt.record.path, { recursive: true, force: true });
 
 			const refusedCommit = rt.ensureDepartmentWorktree("研发部");
-			expect(!refusedCommit.ok && refusedCommit.message.includes("拒绝覆盖重建"), `有未合入提交时应拒绝覆盖：${refusedCommit.message}`).toBeTruthy();
+			expect(!refusedCommit.ok && refusedCommit.message.includes("refusing to overwrite-rebuild"), `有未合入提交时应拒绝覆盖：${refusedCommit.message}`).toBeTruthy();
 			expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${rebuilt.record.branch}`]).ok, "未合入分支不得被删除").toBeTruthy();
 
 			// 强制 drop 清理后应可再次建立
@@ -740,7 +740,7 @@ it("部门主分支失联恢复：无未合入提交的残留记录自动清理�
 			await internals(rt).worktrees.releaseWorktree("w1");
 			rmSync(third.record.path, { recursive: true, force: true });
 			const refusedDep = rt.ensureDepartmentWorktree("研发部");
-			expect(!refusedDep.ok && refusedDep.message.includes("下级工作树") && refusedDep.message.includes("t-dep-child"), `有下级依赖时应拒绝重建：${refusedDep.message}`).toBeTruthy();
+			expect(!refusedDep.ok && refusedDep.message.includes("dependent worktree") && refusedDep.message.includes("t-dep-child"), `有下级依赖时应拒绝重建：${refusedDep.message}`).toBeTruthy();
 		} finally {
 			await rt.stopAndWait();
 		}
@@ -781,7 +781,7 @@ it("嵌套合并目标加锁：目标工作树正被独占使用时拒绝合入�
 			const releaseExclusive = wt.acquireWorktreeLock(deptLock, "exclusive");
 			try {
 				const busy = rt.mergeWorktree("t-lock-child", { targetDir: deptWt.path });
-				expect(!busy.ok && busy.message.includes("合并目标工作树") && busy.message.includes(deptWt.taskId), `目标独占锁应拦住合入：${busy.message}`).toBeTruthy();
+				expect(!busy.ok && busy.message.includes("the merge target worktree") && busy.message.includes(deptWt.taskId), `目标独占锁应拦住合入：${busy.message}`).toBeTruthy();
 				expect(rt.worktreeOf("t-lock-child") && !existsSync(join(deptWt.path, "locked.txt")), "被拒后子任务与部门目录应完好").toBeTruthy();
 			} finally {
 				releaseExclusive();

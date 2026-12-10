@@ -15,7 +15,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 it("worktree：非 git 仓库 / 单人写都回退主目录，并行写才隔离", () => {
 	const plain = freshRepo("wt-plain", false);
 	expect(!wt.needsIsolation({ root: plain }).isolation, "非 git 仓库不该隔离").toBeTruthy();
-	expect(/不是 git 仓库/.test(wt.needsIsolation({ root: plain }).reason), "应说明为什么没隔离").toBeTruthy();
+	expect(/not a git repository/.test(wt.needsIsolation({ root: plain }).reason), "应说明为什么没隔离").toBeTruthy();
 	const dir = freshRepo("wt-solo");
 	expect(wt.needsIsolation({ root: dir }).repo, "git 仓库应识别 toplevel").toBe(dir);
 	expect(!wt.needsIsolation({ root: dir, hasWriter: false }).isolation, "只有一个写任务不隔离").toBeTruthy();
@@ -49,7 +49,7 @@ it("worktree：主目录有未提交改动时拒绝隔离，不 stash 不覆盖"
 	} catch (error) {
 		threw = (error as Error).message;
 	}
-	expect(/未提交的改动/.test(threw), `应拒绝并说明原因：${threw}`).toBeTruthy();
+	expect(/uncommitted changes/.test(threw), `应拒绝并说明原因：${threw}`).toBeTruthy();
 	// 现场没被动过：改动还在，没被 stash。
 	expect(readFileSync(join(dir, "README.md"), "utf8"), "不该动主目录的文件").toBe("改了一半\n");
 	expect(!existsSync(wt.worktreePath(dir, "t-dirty-1")), "失败时不该留下半成品目录").toBeTruthy();
@@ -158,18 +158,18 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		wt.createWorktree({ root: dir, taskId: "t-zero-squash-receipt" });
 		const receipt = runtime.mergeWorktree("t-zero-squash-receipt");
 		expect(receipt.ok, `合并应成功：${receipt.message}`).toBeTruthy();
-		expect(receipt.message.includes("本次没有创建新提交"), `必须说明没有创建新提交：${receipt.message}`).toBeTruthy();
+		expect(receipt.message.includes("no new commit was created this time"), `必须说明没有创建新提交：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes(mainHead), `必须保留当前 HEAD：${receipt.message}`).toBeTruthy();
-		expect(receipt.message.includes("不能证明该分支历史已合入"), `零提交不得暗示历史已合入：${receipt.message}`).toBeTruthy();
-		expect(receipt.message.includes("worktree 与分支已清理"), `必须如实给出清理结果：${receipt.message}`).toBeTruthy();
-		expect(!receipt.message.includes("已合并回"), `零提交不能写成「已合并回（SHA）」：${receipt.message}`).toBeTruthy();
+		expect(receipt.message.includes("does not prove the branch history was merged"), `零提交不得暗示历史已合入：${receipt.message}`).toBeTruthy();
+		expect(receipt.message.includes("the worktree and branch are cleaned up"), `必须如实给出清理结果：${receipt.message}`).toBeTruthy();
+		expect(!receipt.message.includes("merged back into"), `零提交不能写成「已合并回（SHA）」：${receipt.message}`).toBeTruthy();
 		expect(!existsSync(wt.worktreePath(dir, "t-zero-squash-receipt")), "回执说已清理就应真的清掉").toBeTruthy();
 
 		// 5) 已祖先的 no-ff 走同一套中性回执语义。
 		wt.createWorktree({ root: dir, taskId: "t-zero-noff-receipt" });
 		const noFfReceipt = runtime.mergeWorktree("t-zero-noff-receipt", { strategy: "no-ff" });
 		expect(noFfReceipt.ok, `no-ff 合并应成功：${noFfReceipt.message}`).toBeTruthy();
-		expect(noFfReceipt.message.includes("本次没有创建新提交") && noFfReceipt.message.includes(mainHead), `no-ff 零提交回执：${noFfReceipt.message}`).toBeTruthy();
+		expect(noFfReceipt.message.includes("no new commit was created this time") && noFfReceipt.message.includes(mainHead), `no-ff 零提交回执：${noFfReceipt.message}`).toBeTruthy();
 
 		// 6) no-ff 前后 OID 读不到 → 状态未知，但真实合并与清理照常完成。
 		const unknownRecord = wt.createWorktree({ root: dir, taskId: "t-unknown-head" });
@@ -184,8 +184,8 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 			restoreFull();
 		}
 		expect(unknownReceipt.ok, `HEAD 读不到也不能阻断合并：${unknownReceipt.message}`).toBeTruthy();
-		expect(unknownReceipt.message.includes("无法确认本次是否创建新提交"), `未知状态必须明确：${unknownReceipt.message}`).toBeTruthy();
-		expect(unknownReceipt.message.includes("worktree 与分支已清理"), `未知状态也要如实给出清理结果：${unknownReceipt.message}`).toBeTruthy();
+		expect(unknownReceipt.message.includes("cannot confirm whether a new commit was created"), `未知状态必须明确：${unknownReceipt.message}`).toBeTruthy();
+		expect(unknownReceipt.message.includes("the worktree and branch are cleaned up"), `未知状态也要如实给出清理结果：${unknownReceipt.message}`).toBeTruthy();
 		expect(!existsSync(unknownRecord.path), "未知状态不影响清理").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim(), "真实合并已照常发生").not.toBe(mainHead);
 
@@ -199,7 +199,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 			restoreShort();
 		}
 		expect(shortReceipt.ok, `展示用 HEAD 读不到也不能阻断合并：${shortReceipt.message}`).toBeTruthy();
-		expect(shortReceipt.message.includes("本次没有创建新提交") && shortReceipt.message.includes("worktree 与分支已清理"), `展示失败仍应正常收尾：${shortReceipt.message}`).toBeTruthy();
+		expect(shortReceipt.message.includes("no new commit was created this time") && shortReceipt.message.includes("the worktree and branch are cleaned up"), `展示失败仍应正常收尾：${shortReceipt.message}`).toBeTruthy();
 		expect(!existsSync(wt.worktreePath(dir, "t-zero-nohead")), "展示失败也要完成清理").toBeTruthy();
 
 		// 8) 真有新提交时保持原回执语义，不能被这次修正误伤。
@@ -207,8 +207,8 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		writeFileSync(join(realRecord.path, "README.md"), "真交付\n");
 		const real = runtime.mergeWorktree("t-real-commit");
 		expect(real.ok, `真实提交合并应成功：${real.message}`).toBeTruthy();
-		expect(real.message.includes("已合并回 main（"), `真新增提交保留原回执：${real.message}`).toBeTruthy();
-		expect(!real.message.includes("本次没有创建新提交"), `真提交不能再说没创建：${real.message}`).toBeTruthy();
+		expect(real.message.includes("merged back into main ("), `真新增提交保留原回执：${real.message}`).toBeTruthy();
+		expect(!real.message.includes("no new commit was created this time"), `真提交不能再说没创建：${real.message}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim(), "真提交应移动 HEAD").not.toBe(mainHead);
 	} finally {
 		runtime?.stop();
@@ -231,11 +231,11 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		wt.git(empty.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 		const emptyReceipt = runtime.mergeWorktree("t-squash-empty");
 		expect(emptyReceipt.ok, `合并本身应成功：${emptyReceipt.message}`).toBeTruthy();
-		expect(emptyReceipt.message.includes("本次没有创建新提交") && emptyReceipt.message.includes(mainHead), `零提交回执：${emptyReceipt.message}`).toBeTruthy();
-		expect(emptyReceipt.message.includes("1 个提交不在 main 里"), `必须解释保留依据：${emptyReceipt.message}`).toBeTruthy();
+		expect(emptyReceipt.message.includes("no new commit was created this time") && emptyReceipt.message.includes(mainHead), `零提交回执：${emptyReceipt.message}`).toBeTruthy();
+		expect(emptyReceipt.message.includes("1 commits that are not in main"), `必须解释保留依据：${emptyReceipt.message}`).toBeTruthy();
 		expect(emptyReceipt.message.includes('no-ff') && emptyReceipt.message.includes("force: true"), `必须给出 no-ff/force 两条下一步：${emptyReceipt.message}`).toBeTruthy();
-		expect(!emptyReceipt.message.includes("已合并回"), `不得把旧 HEAD 当成新提交：${emptyReceipt.message}`).toBeTruthy();
-		expect(!emptyReceipt.message.includes("worktree 与分支已清理") && existsSync(empty.path), `独有历史必须保留现场：${emptyReceipt.message}`).toBeTruthy();
+		expect(!emptyReceipt.message.includes("merged back into"), `不得把旧 HEAD 当成新提交：${emptyReceipt.message}`).toBeTruthy();
+		expect(!emptyReceipt.message.includes("the worktree and branch are cleaned up") && existsSync(empty.path), `独有历史必须保留现场：${emptyReceipt.message}`).toBeTruthy();
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, "保留现场时分支也必须留着").toBeTruthy();
 		expect(!runtime.discardWorktree("t-squash-empty").ok && existsSync(empty.path), "非 force drop 不得删保留的独有历史").toBeTruthy();
 
@@ -246,9 +246,9 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		writeFileSync(join(both.path, "dist/report.txt"), "交付报告\n");
 		const bothReceipt = runtime.mergeWorktree("t-squash-empty-delivery");
 		expect(bothReceipt.ok, `合并本身应成功：${bothReceipt.message}`).toBeTruthy();
-		expect(bothReceipt.message.includes("1 个提交不在 main 里"), `仍要解释保留依据：${bothReceipt.message}`).toBeTruthy();
+		expect(bothReceipt.message.includes("1 commits that are not in main"), `仍要解释保留依据：${bothReceipt.message}`).toBeTruthy();
 		expect(bothReceipt.message.includes("dist/report.txt"), `保留独有历史的回执必须点名被忽略交付物：${bothReceipt.message}`).toBeTruthy();
-		expect(bothReceipt.message.includes('force: true') && bothReceipt.message.includes("一起删除"), `必须提示 force drop 会删掉未纳入提交的交付物：${bothReceipt.message}`).toBeTruthy();
+		expect(bothReceipt.message.includes('force: true') && bothReceipt.message.includes("deletes them too"), `必须提示 force drop 会删掉未纳入提交的交付物：${bothReceipt.message}`).toBeTruthy();
 		expect(existsSync(both.path) && !existsSync(join(dir, "dist/report.txt")), "独有历史与交付物现场都要保留").toBeTruthy();
 
 		// 2) 净零树从正常入口：保留现场；改用 no-ff 后历史真进基线并正常清理。
@@ -261,25 +261,25 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		wt.git(net.path, ["commit", "-m", "remove temp"], false);
 		expect(wt.git(net.path, ["diff", "--quiet", baseCommitOf(net, "net 基线"), "HEAD"]).ok, "前置：净零树与基线完全一致").toBeTruthy();
 		const netReceipt = runtime.mergeWorktree("t-squash-net");
-		expect(netReceipt.ok && netReceipt.message.includes("2 个提交不在 main 里"), `净零树必须点名 2 个独有提交：${netReceipt.message}`).toBeTruthy();
+		expect(netReceipt.ok && netReceipt.message.includes("the branch still has 2 commits that are not in main"), `净零树必须点名 2 个独有提交：${netReceipt.message}`).toBeTruthy();
 		expect(existsSync(net.path), "净零树的独有历史不得被静默删掉").toBeTruthy();
 		const netNoFf = runtime.mergeWorktree("t-squash-net", { strategy: "no-ff" });
-		expect(netNoFf.ok && netNoFf.message.includes("已合并回 main（"), `no-ff 应真实带入历史：${netNoFf.message}`).toBeTruthy();
-		expect(!existsSync(net.path) && netNoFf.message.includes("worktree 与分支已清理"), "no-ff 合入后正常清理").toBeTruthy();
+		expect(netNoFf.ok && netNoFf.message.includes("merged back into main ("), `no-ff 应真实带入历史：${netNoFf.message}`).toBeTruthy();
+		expect(!existsSync(net.path) && netNoFf.message.includes("the worktree and branch are cleaned up"), "no-ff 合入后正常清理").toBeTruthy();
 		const history = wt.git(dir, ["log", "--format=%s", `${mainHead}..HEAD`]).stdout;
 		expect(history.includes("add temp") && history.includes("remove temp"), `no-ff 后净零历史必须在基线里：${history}`).toBeTruthy();
 
 		// 3) 空分支：没有任何独有提交 → 照常清理，不因新保护一律留存。
 		const clean = wt.createWorktree({ root: dir, taskId: "t-squash-empty-branch" });
 		const cleanReceipt = runtime.mergeWorktree("t-squash-empty-branch");
-		expect(cleanReceipt.ok && cleanReceipt.message.includes("worktree 与分支已清理"), `空分支应正常清理：${cleanReceipt.message}`).toBeTruthy();
+		expect(cleanReceipt.ok && cleanReceipt.message.includes("the worktree and branch are cleaned up"), `空分支应正常清理：${cleanReceipt.message}`).toBeTruthy();
 		expect(!existsSync(clean.path), "空分支清理应真的发生").toBeTruthy();
 
 		// 4) 真实 squash 有新提交 → 按原约定报「已合并回」并清理。
 		const real = wt.createWorktree({ root: dir, taskId: "t-squash-real" });
 		writeFileSync(join(real.path, "README.md"), "真 squash 交付\n");
 		const realReceipt = runtime.mergeWorktree("t-squash-real");
-		expect(realReceipt.ok && realReceipt.message.includes("已合并回 main（"), `真实 squash 保持原回执：${realReceipt.message}`).toBeTruthy();
+		expect(realReceipt.ok && realReceipt.message.includes("merged back into main ("), `真实 squash 保持原回执：${realReceipt.message}`).toBeTruthy();
 		expect(!existsSync(real.path), "真实 squash 后正常清理").toBeTruthy();
 
 		// 5) 已先前 squash 集成过、又留着被忽略交付物：取回后重试不假称历史已合，给出 no-ff/force 收尾。
@@ -290,17 +290,17 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		mkdirSync(join(prior.path, "dist"), { recursive: true });
 		writeFileSync(join(prior.path, "dist/report.txt"), "交付报告\n");
 		const priorReceipt = runtime.mergeWorktree("t-squash-prior");
-		expect(priorReceipt.ok && priorReceipt.message.includes("已合并回 main（"), `真实 squash 仍应成功：${priorReceipt.message}`).toBeTruthy();
-		expect(priorReceipt.message.includes("移走需保留的文件后可重试 merge") && priorReceipt.message.includes('no-ff') && priorReceipt.message.includes("force: true"), `保留交付物回执要精确交代收尾：${priorReceipt.message}`).toBeTruthy();
+		expect(priorReceipt.ok && priorReceipt.message.includes("merged back into main ("), `真实 squash 仍应成功：${priorReceipt.message}`).toBeTruthy();
+		expect(priorReceipt.message.includes("Move the files you need out, then retry merge") && priorReceipt.message.includes('no-ff') && priorReceipt.message.includes("force: true"), `保留交付物回执要精确交代收尾：${priorReceipt.message}`).toBeTruthy();
 		expect(existsSync(prior.path) && !existsSync(join(dir, "dist/report.txt")), "交付物现场应保留").toBeTruthy();
 		rmSync(join(prior.path, "dist"), { recursive: true, force: true });
 		const priorRetry = runtime.mergeWorktree("t-squash-prior");
 		expect(priorRetry.ok, `重试 merge 应成功：${priorRetry.message}`).toBeTruthy();
-		expect(priorRetry.message.includes("本次没有创建新提交") && priorRetry.message.includes("不能证明该分支历史已合入"), `重试不得假称历史已合：${priorRetry.message}`).toBeTruthy();
+		expect(priorRetry.message.includes("no new commit was created this time") && priorRetry.message.includes("does not prove the branch history was merged"), `重试不得假称历史已合：${priorRetry.message}`).toBeTruthy();
 		expect(priorRetry.message.includes('no-ff') && priorRetry.message.includes("force: true"), `重试要给可执行收尾：${priorRetry.message}`).toBeTruthy();
 		expect(existsSync(prior.path), "已先前 squash 的独有历史仍要保留，等显式 no-ff 或 force").toBeTruthy();
 		const priorNoFf = runtime.mergeWorktree("t-squash-prior", { strategy: "no-ff" });
-		expect(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("worktree 与分支已清理"), `no-ff 收尾应成功：${priorNoFf.message}`).toBeTruthy();
+		expect(priorNoFf.ok && !existsSync(prior.path) && priorNoFf.message.includes("the worktree and branch are cleaned up"), `no-ff 收尾应成功：${priorNoFf.message}`).toBeTruthy();
 		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
 		expect(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线").toBeTruthy();
 
@@ -315,7 +315,7 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		wt.git(dir, ["add", ".pi/steward/board.md"], false);
 		const stagedReceipt = runtime.mergeWorktree("t-squash-staged-state");
 		expect(stagedReceipt.ok, `合并本身应成功：${stagedReceipt.message}`).toBeTruthy();
-		expect(stagedReceipt.message.includes("已合并回 main（"), `真实 squash 应报新提交：${stagedReceipt.message}`).toBeTruthy();
+		expect(stagedReceipt.message.includes("merged back into main ("), `真实 squash 应报新提交：${stagedReceipt.message}`).toBeTruthy();
 		const commitFiles = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout;
 		expect(commitFiles.includes("NOTES.md"), `squash 必须收进项目改动：${commitFiles}`).toBeTruthy();
 		expect(!commitFiles.includes(".pi/steward/board.md"), `squash 提交不得混入预暂存的状态文件：${commitFiles}`).toBeTruthy();
@@ -339,7 +339,7 @@ it("worktree：分支有 Steward 状态的历史时拒绝自动合并", () => {
 		wt.git(record.path, ["commit", "-m", "remove local state fixture"], false);
 		writeFileSync(join(record.path, "README.md"), "keep for review\n");
 		const result = wt.mergeWorktree(record);
-		expect(!result.ok && result.reason?.includes("Steward 状态"), "即使后来删除状态文件，合并也不能带入含状态的提交历史").toBeTruthy();
+		expect(!result.ok && result.reason?.includes("touch Steward state"), "即使后来删除状态文件，合并也不能带入含状态的提交历史").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拒绝后主分支保持原样").toBe(baseCommitOf(record, "record 基线"));
 		expect(readFileSync(join(record.path, "README.md"), "utf8"), "保留工作树供处理").toBe("keep for review\n");
 	} finally {

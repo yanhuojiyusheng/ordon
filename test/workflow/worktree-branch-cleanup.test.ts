@@ -148,7 +148,7 @@ it("pruneWorktrees dryRun 预览不删除 worktree、分支与事实记录；Bos
 			{ cwd: dir } as never,
 		);
 		const text = dryRes.content[0]?.type === "text" ? dryRes.content[0].text : "";
-		expect(text).toContain("[演练未执行删除]");
+		expect(text).toContain("[dry run: nothing was deleted]");
 		expect(text).toContain("t-dry-empty");
 		expect(text).toContain("steward/t-dry-merged");
 		expect(existsSync(wtEmpty.path)).toBe(true);

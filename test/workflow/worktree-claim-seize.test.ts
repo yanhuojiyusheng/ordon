@@ -111,7 +111,7 @@ it("worktree：判陈旧后占位被换手时，夺权者必须原样还回并�
 		await done;
 		const result = readJSON<SeizeResult>(outFile);
 		expect(!result.ok, `占位已被别人换手，夺权者必须认输：${JSON.stringify(result)}`).toBeTruthy();
-		expect(/已有待验收/.test(result.message ?? ""), `认输要给出现场路径：${result.message}`).toBeTruthy();
+		expect(/already awaiting review/.test(result.message ?? ""), `认输要给出现场路径：${result.message}`).toBeTruthy();
 		expect(existsSync(claim) && readFileSync(claim, "utf8").trim() === String(process.pid), "被换手后的活占位必须原样还回，不能被夺权者搬走删掉").toBeTruthy();
 		expect(!existsSync(wt.worktreePath(dir, "t-handover")), "认输者不该给自己建出 checkout").toBeTruthy();
 	} finally {
@@ -209,7 +209,7 @@ it("worktree：占位写 pid:starttimeTicks 指纹，读端直接比 ticks 判 P
 		} catch (error) {
 			refused = (error as Error).message;
 		}
-		expect(/已有待验收/.test(refused), `指纹匹配的活占位不该被夺：${refused}`).toBeTruthy();
+		expect(/already awaiting review/.test(refused), `指纹匹配的活占位不该被夺：${refused}`).toBeTruthy();
 		// ② 指纹对不上：pid 已被系统复用给别的进程，没超龄也判陈旧。
 		writeFileSync(claim, `${process.pid}:${mine + 999}`);
 		const rec = wt.createWorktree({ root: dir, taskId: "t-fp" });
@@ -226,7 +226,7 @@ it("worktree：占位写 pid:starttimeTicks 指纹，读端直接比 ticks 判 P
 		} catch (error) {
 			legacyRefused = (error as Error).message;
 		}
-		expect(/已有待验收/.test(legacyRefused), `旧格式纯 pid 的活占位不该被夺：${legacyRefused}`).toBeTruthy();
+		expect(/already awaiting review/.test(legacyRefused), `旧格式纯 pid 的活占位不该被夺：${legacyRefused}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -281,7 +281,7 @@ it("worktree：夺权还回用 linkSync，第三方已重新占位时放弃而�
 			await done;
 			const result = readJSON<SeizeResult>(outFile);
 			expect(!result.ok, `${label}：还回不成时必须认输：${JSON.stringify(result)}`).toBeTruthy();
-			expect(/已有待验收/.test(result.message ?? ""), `${label}：认输要给现场路径：${result.message}`).toBeTruthy();
+			expect(/already awaiting review/.test(result.message ?? ""), `${label}：认输要给现场路径：${result.message}`).toBeTruthy();
 			expect(readFileSync(claim, "utf8").trim(), `${label}：还回只能用 linkSync，第三方刚建的占位绝不能被 rename 覆盖`).toBe(String(sleeper.pid));
 			expect(!existsSync(wt.worktreePath(dir, "t-restore")), `${label}：认输者不该给自己建出 checkout`).toBeTruthy();
 		} finally {

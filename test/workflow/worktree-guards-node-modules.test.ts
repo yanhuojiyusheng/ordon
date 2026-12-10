@@ -201,7 +201,7 @@ it("worktree：主目录有未提交项目改动时默认拒绝 mergeWorktree（
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `主目录脏态应默认拒绝合并：${JSON.stringify(merged)}`).toBeTruthy();
-		expect(merged.reason?.includes("未提交的改动") && merged.reason?.includes("unrelated.txt"), `应点名主目录脏文件：${merged.reason}`).toBeTruthy();
+		expect(merged.reason?.includes("has uncommitted changes") && merged.reason?.includes("unrelated.txt"), `应点名主目录脏文件：${merged.reason}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拒绝后主目录 HEAD 不应移动").toBe(head);
 		expect(wt.git(record.path, ["status", "--porcelain"]).stdout.includes("feature.txt"), "拒绝应在隔离目录自动提交之前发生").toBeTruthy();
 		// 清理主目录后重试应顺利合并。
@@ -267,7 +267,7 @@ it("worktree：活跃 mainWriter 写主目录期间禁止并发 mergeWorktree，
 
 		// 3) w1 仍在主目录写：此时合并 w2 的隔离 worktree 必须被活跃 mainWriter 守卫拦下。
 		const blockedMerge = runtime.mergeWorktree(iso.taskId);
-		expect(!blockedMerge.ok && blockedMerge.message.includes("w1") && blockedMerge.message.includes("主目录"), `活跃 mainWriter 应拦下合并：${blockedMerge.message}`).toBeTruthy();
+		expect(!blockedMerge.ok && blockedMerge.message.includes("w1") && blockedMerge.message.includes("in the main directory"), `活跃 mainWriter 应拦下合并：${blockedMerge.message}`).toBeTruthy();
 
 		// 4) 放行 w1 并清理主目录未提交改动后，再合并应成功。
 		release.resolve();

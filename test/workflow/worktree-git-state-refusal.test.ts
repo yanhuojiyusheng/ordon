@@ -33,7 +33,7 @@ it("worktree：分支里含嵌套 Steward 状态提交时也拒绝自动合并",
 		const result = wt.mergeWorktree(record);
 		expect(!result.ok, `嵌套状态提交也应被历史守卫拦下：${JSON.stringify(result)}`).toBeTruthy();
 		const resultReason = refusedReason(result, "合并应被拒绝");
-		expect(resultReason.includes("Steward 状态"), `拒绝原因要点名状态提交：${resultReason}`).toBeTruthy();
+		expect(resultReason.includes("touch Steward state"), `拒绝原因要点名状态提交：${resultReason}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拒绝后主分支保持原样").toBe(baseCommitOf(record, "任务分支基线"));
 		expect(existsSync(record.path), "保留工作树供处理").toBeTruthy();
 	} finally {
@@ -58,7 +58,7 @@ it("worktree：冲突时保留现场并上报，不静默丢弃", () => {
 	expect(wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "冲突后临时分支不该被删").toBeTruthy();
 	expect(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "主目录应留着冲突现场").toBeTruthy();
 	// 本次冲突与「主目录本来就有未完成合并」必须能区分开。
-	expect(mergedReason.includes("本次合并产生冲突"), `本次冲突要带前缀说明：${mergedReason}`).toBeTruthy();
+	expect(mergedReason.includes("this merge hit conflicts"), `本次冲突要带前缀说明：${mergedReason}`).toBeTruthy();
 	expect(/git reset --merge/.test(mergedReason), `根分支默认 squash 冲突应给出 git reset --merge 建议：${mergedReason}`).toBeTruthy();
 	expect(mergedReason.includes("README.md"), `本次冲突要列出冲突文件：${mergedReason}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
@@ -85,9 +85,9 @@ it("worktree：主目录残留 MERGE_HEAD 时合并前就拦下，不做任何�
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `主目录有未完成合并时不该尝试合并：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的合并"), `reason 应说明主目录有未完成合并：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished merge"), `reason 应说明主目录有未完成合并：${mergedReason}`).toBeTruthy();
 		expect(/git merge --abort/.test(mergedReason), `应给出 abort 建议：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("本次没有对主目录做任何改动"), `应说明没有改动主目录：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("Nothing was changed in the main directory"), `应说明没有改动主目录：${mergedReason}`).toBeTruthy();
 		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
 		// 关键证据：根本没跑 git merge —— 否则会冒出 "Merging is not possible" 这类含糊文案。
 		expect(!mergedReason.includes("Merging is not possible"), `不该把 git 的含糊报错透给用户：${mergedReason}`).toBeTruthy();
@@ -126,7 +126,7 @@ it("worktree：索引仍有 unmerged 但没有 MERGE_HEAD 时，只报现场不�
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `索引 unmerged 也应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("索引里还有未合并的条目"), `应说明索引仍有未合并条目：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("still has unmerged entries in the index"), `应说明索引仍有未合并条目：${mergedReason}`).toBeTruthy();
 		expect(!/git merge --abort|git rebase --abort|git cherry-pick --abort/.test(mergedReason), `类型拿不准时不该猜 abort 参数：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("git status"), `应建议用 git status 看清来源：${mergedReason}`).toBeTruthy();
 		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
@@ -156,7 +156,7 @@ it("worktree：rebase 现场只建议 rebase --abort，不给 merge --abort", ()
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `rebase 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 rebase"), `应说明是 rebase 现场：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished rebase"), `应说明是 rebase 现场：${mergedReason}`).toBeTruthy();
 		expect(/git rebase --abort/.test(mergedReason), `应建议 git rebase --abort：${mergedReason}`).toBeTruthy();
 		expect(!/git merge --abort/.test(mergedReason), `rebase 现场不能建议 merge --abort：${mergedReason}`).toBeTruthy();
 		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
@@ -183,7 +183,7 @@ it("worktree：cherry-pick 现场只建议 cherry-pick --abort", () => {
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `cherry-pick 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 cherry-pick"), `应说明是 cherry-pick 现场：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished cherry-pick"), `应说明是 cherry-pick 现场：${mergedReason}`).toBeTruthy();
 		expect(/git cherry-pick --abort/.test(mergedReason), `应建议 git cherry-pick --abort：${mergedReason}`).toBeTruthy();
 		expect(!/git merge --abort|git rebase --abort/.test(mergedReason), `cherry-pick 现场不该给别的 abort：${mergedReason}`).toBeTruthy();
 		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
@@ -204,7 +204,7 @@ it("worktree：非冲突的 merge 失败原样透传 git 输出，不套「本�
 		const merged = wt.mergeWorktree(record, { allowDirtyMain: true });
 		expect(!merged.ok, `脏工作区应报失败：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(!mergedReason.includes("本次合并产生冲突"), `普通失败不能自造冲突文案：${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("this merge hit conflicts"), `普通失败不能自造冲突文案：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("Your local changes to the following files would be overwritten"), `应原样保留 git 原始错误：${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("git merge --abort"), `普通失败不该附 abort 建议：${mergedReason}`).toBeTruthy();
 		expect((merged.conflicting ?? []).length, `普通失败不该编出冲突文件：${JSON.stringify(merged)}`).toBe(0);
@@ -241,7 +241,7 @@ it("worktree：链接 checkout（.git 是文件）时也按 git 解析的路径�
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `链接 checkout 的 MERGE_HEAD 也应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 		const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的合并"), `链接 checkout 的 MERGE_HEAD 应说明是未完成合并：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished merge"), `链接 checkout 的 MERGE_HEAD 应说明是未完成合并：${mergedReason}`).toBeTruthy();
 		const gitPath = wt.git(linked, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim();
 		// 链接 checkout 下 git 给的是绝对路径，不能再拼一次 root。
 		const resolved = gitPath.startsWith("/") ? gitPath : join(linked, gitPath);
@@ -310,7 +310,7 @@ it("worktree：git rebase --apply 现场仍判 rebase，不被 am 判据误伤",
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `rebase --apply 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 rebase"), `应判成 rebase：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished rebase"), `应判成 rebase：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("git rebase --abort"), `应给 git rebase --abort：${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("git am --abort"), `不该误报成 am：${mergedReason}`).toBeTruthy();
 	} finally {
@@ -336,7 +336,7 @@ it("worktree：revert 现场给 git revert --abort，不落回含糊的 unmerged
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `revert 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("git revert --abort"), `应给 git revert --abort：${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("git merge --abort"), `不该建议 merge --abort：${mergedReason}`).toBeTruthy();
 	} finally {
@@ -373,7 +373,7 @@ it("worktree：批量 cherry-pick --no-commit 清空冲突后仍按 sequencer �
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `只剩 sequencer 的 cherry-pick 现场也必须拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 cherry-pick"), `应判成 cherry-pick：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished cherry-pick"), `应判成 cherry-pick：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("git cherry-pick --abort"), `应给 cherry-pick --abort：${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("git merge --abort"), `不该退化成 merge --abort：${mergedReason}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head && wt.dirtyProjectFiles(dir).files.length === 0, "拦下时主目录不应被改动").toBeTruthy();
@@ -413,7 +413,7 @@ it("worktree：批量 revert 只剩 sequencer 时仍判 revert 并给 revert --a
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `只剩 sequencer 的 revert 现场也必须拦下：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("未完成的 revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("has an unfinished revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
 		expect(mergedReason.includes("git revert --abort"), `应给 git revert --abort：${mergedReason}`).toBeTruthy();
 		wt.git(dir, ["revert", "--abort"], false);
 		expect(!existsSync(todoPath), "提示的 git revert --abort 应能清掉 sequencer").toBeTruthy();
@@ -462,9 +462,9 @@ it("worktree：本次冲突时如实说明隔离目录已提交 steward 提交",
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `冲突应报失败：${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("已在隔离目录把改动提交为 steward: t-iso（未合并）"), `文案要如实说已提交：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("没有动隔离目录"), `不能再写「没有动隔离目录」：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("未产生新提交"), `本次确实产生了新提交：${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("the changes were committed in the isolation directory as steward: t-iso (not merged)"), `文案要如实说已提交：${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("nothing was changed in the isolation directory"), `不能再写「没有动隔离目录」：${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("no new commit was created"), `本次确实产生了新提交：${mergedReason}`).toBeTruthy();
 		const after = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
 		expect(after, "隔离分支应多出一条提交").not.toBe(before);
 		expect(wt.git(record.path, ["rev-list", "--count", `${before}..HEAD`]).stdout, "隔离分支应正好多一条提交").toBe("1");
@@ -574,7 +574,7 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 				const loser = results.find((r): r is { ok: false; message: string } => !r.ok);
 				expect(winners.length, `同 taskId 并发建树只能成功一个：${JSON.stringify(results)}`).toBe(1);
 				if (!loser) throw new Error(`并发建树必须有一方落败：${JSON.stringify(results)}`);
-				expect(loser.message.includes("已有待验收 worktree"), `落败方必须报已有待验收 worktree：${loser.message}`).toBeTruthy();
+				expect(loser.message.includes("already awaiting review"), `落败方必须报已有待验收 worktree：${loser.message}`).toBeTruthy();
 				const winner = winners[0];
 				if (!winner) throw new Error(`并发建树必须有一方成功：${JSON.stringify(results)}`);
 				expect(existsSync(winner.path), "落败方不得删掉赢家刚建好的 checkout").toBeTruthy();
@@ -601,11 +601,11 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 				// 空内容 = 持有者刚 `open(wx)` 还没写 pid：宽限窗口内一律当活占位，既不能抢也不能删。
 				writeFileSync(claimPath, "");
 				const emptyBlocked = blockedBy("t-claim");
-				expect(emptyBlocked.includes("已有待验收 worktree") && emptyBlocked.includes(".claim"), `空内容的活占位必须挡住：${emptyBlocked || "（没报错）"}`).toBeTruthy();
+				expect(emptyBlocked.includes("already awaiting review") && emptyBlocked.includes(".claim"), `空内容的活占位必须挡住：${emptyBlocked || "（没报错）"}`).toBeTruthy();
 				expect(existsSync(claimPath), "输方不得删掉别人的占位文件").toBeTruthy();
 				writeFileSync(claimPath, String(process.pid));
 				const blocked = blockedBy("t-claim");
-				expect(blocked.includes("已有待验收 worktree") && blocked.includes(".claim"), `活着的持有者必须挡住并在报错里点出占位文件：${blocked || "（没报错）"}`).toBeTruthy();
+				expect(blocked.includes("already awaiting review") && blocked.includes(".claim"), `活着的持有者必须挡住并在报错里点出占位文件：${blocked || "（没报错）"}`).toBeTruthy();
 				const dying = spawn(process.execPath, ["-e", ""]);
 				const deadPid = dying.pid;
 				await new Promise((resolve) => dying.on("close", resolve));

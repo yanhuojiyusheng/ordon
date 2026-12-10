@@ -3045,7 +3045,13 @@ export class StewardRuntime {
 				// ignore
 			}
 		}
-		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
+		return {
+			ok: result.ok,
+			dropped: result.dropped,
+			failed: result.failed,
+			message: result.message,
+			...(result.messageZh ? { messageZh: result.messageZh } : {}),
+		};
 	}
 
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined {

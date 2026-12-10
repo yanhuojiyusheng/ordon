@@ -36,7 +36,7 @@ it("worktree：隔离目录停在未完成的 merge/rebase 时拒绝自动合并
 		const mainHead = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(mergeRec);
 		expect(!merged.ok, `隔离目录停在合并现场时必须拒绝：${JSON.stringify(merged)}`).toBeTruthy();
-		expect(merged.reason?.includes("隔离目录") && merged.reason?.includes("git merge --abort"), `应指出隔离目录现场与收尾命令：${merged.reason}`).toBeTruthy();
+		expect(merged.reason?.includes("the isolation directory") && merged.reason?.includes("git merge --abort"), `应指出隔离目录现场与收尾命令：${merged.reason}`).toBeTruthy();
 		expect(wt.git(mergeRec.path, ["diff", "--name-only", "--diff-filter=U"]).stdout.includes("README.md"), "拒绝时不得替成员把冲突条目暂存掉").toBeTruthy();
 		expect(readFileSync(join(mergeRec.path, "README.md"), "utf8").includes("<<<<<<<"), "冲突标记应原样保留").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout === mainHead && readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "主目录不应被触碰").toBeTruthy();
@@ -53,8 +53,8 @@ it("worktree：隔离目录停在未完成的 merge/rebase 时拒绝自动合并
 
 		const rebased = wt.mergeWorktree(rebaseRec);
 		expect(!rebased.ok, `隔离目录停在 rebase 现场时必须拒绝：${JSON.stringify(rebased)}`).toBeTruthy();
-		expect(rebased.reason?.includes("隔离目录") && rebased.reason?.includes("git rebase --abort"), `应给出 rebase 收尾命令：${rebased.reason}`).toBeTruthy();
-		expect(!rebased.reason?.includes("实际分支与记录不符"), "rebase 现场不应退化成「分支不符」").toBeTruthy();
+		expect(rebased.reason?.includes("the isolation directory") && rebased.reason?.includes("git rebase --abort"), `应给出 rebase 收尾命令：${rebased.reason}`).toBeTruthy();
+		expect(!rebased.reason?.includes("does not match the record"), "rebase 现场不应退化成「分支不符」").toBeTruthy();
 		expect(readFileSync(join(rebaseRec.path, "README.md"), "utf8").includes("<<<<<<<"), "rebase 冲突现场应原样保留").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -78,7 +78,7 @@ it("worktree：预览所有改动，重启恢复索引并保护清理现场", as
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		expect(runtime.worktreeOf("t-preview")?.base, "重启后应按任务编号找到原基线").toBe("main");
 		const preview = runtime.inspectWorktree("t-preview");
-		for (const content of ["committed marker", "staged marker", "working marker", "untracked marker", "截断"]) {
+		for (const content of ["committed marker", "staged marker", "working marker", "untracked marker", "preview truncated"]) {
 			expect(preview.diff?.includes(content), `预览应显示 ${content}`).toBeTruthy();
 		}
 		let reset = false;
@@ -120,7 +120,7 @@ it("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回�
 	expect(isolated.isolation, `并行写应建隔离：${JSON.stringify(isolated.reason)}`).toBeTruthy();
 	expect(isolatedRec?.taskId, "隔离记录应挂到任务上").toBe("t-par");
 	expect(runtime.worktreeOf("t-par")?.path, "worktreeOf 应能查到").toBe(isolatedRec?.path);
-	expect(/改动/.test(runtime.inspectWorktree("t-par").message), "验收应能给出改动摘要").toBeTruthy();
+	expect(/changes/.test(runtime.inspectWorktree("t-par").message), "验收应能给出改动摘要").toBeTruthy();
 	await internals(runtime).worktrees.releaseWorktree("w1");
 	const dropped = runtime.discardWorktree("t-par");
 	expect(dropped.ok && runtime.worktreeList().length === 0, `丢弃后应清理干净：${dropped.message}`).toBeTruthy();
@@ -129,7 +129,7 @@ it("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回�
 	const plainRuntime = new StewardRuntime({ cwd: plain, deliverToBoss: () => {}, onChange: () => {} });
 	plainRuntime.writers.set("t-other", "w1");
 	const fallback = internals(plainRuntime).isolateFor("t-plain", "w1");
-	expect(!fallback.isolation && /不是 git 仓库/.test(fallback.reason), `非 git 仓库应回退：${fallback.reason}`).toBeTruthy();
+	expect(!fallback.isolation && /not a git repository/.test(fallback.reason), `非 git 仓库应回退：${fallback.reason}`).toBeTruthy();
 	runtime.stop();
 	plainRuntime.stop();
 	rmSync(dir, { recursive: true, force: true });

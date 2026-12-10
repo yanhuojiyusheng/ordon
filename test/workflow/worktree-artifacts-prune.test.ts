@@ -128,7 +128,7 @@ it("worktree：识别到被忽略的交付物时保留隔离目录与分支，�
 
 		const receipt = runtime.mergeWorktree("t-keep");
 		expect(receipt.ok, `合并本身应成功：${receipt.message}`).toBeTruthy();
-		expect(!receipt.message.includes("worktree 与分支已清理"), `有交付物时不能先清理再提示（boss 驳回点）：${receipt.message}`).toBeTruthy();
+		expect(!receipt.message.includes("the worktree and branch are cleaned up"), `有交付物时不能先清理再提示（boss 驳回点）：${receipt.message}`).toBeTruthy();
 		expect(existsSync(record.path), `隔离目录必须保留，返回时还能操作：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes("dist/report.txt"), `回执要点名交付物：${receipt.message}`).toBeTruthy();
@@ -169,13 +169,13 @@ it("worktree：只有被忽略的交付物、没有 tracked 改动时同样保�
 		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 		const receipt = runtime.mergeWorktree("t-keep-only");
 		expect(receipt.ok, `合并应成功：${receipt.message}`).toBeTruthy();
-		expect(receipt.message.includes("本次没有创建新提交") && receipt.message.includes(mainHead), `零提交的保留现场回执也要说明 HEAD 未变：${receipt.message}`).toBeTruthy();
+		expect(receipt.message.includes("no new commit was created this time") && receipt.message.includes(mainHead), `零提交的保留现场回执也要说明 HEAD 未变：${receipt.message}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim(), "零提交保留现场也不得移动 HEAD").toBe(mainHead);
 		expect(existsSync(record.path), `没有任何 tracked 改动也必须保留交付物现场：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes("dist/report.txt") && receipt.message.includes("run.log"), `回执要点名两份交付物：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`).toBeTruthy();
-		expect(!receipt.message.includes("worktree 与分支已清理"), `此时不能清理：${receipt.message}`).toBeTruthy();
-		expect(receipt.message.includes("移走需保留的文件后可重试 merge") && receipt.message.includes('no-ff') && receipt.message.includes("force: true"), `保留现场回执要给出可执行的收尾：${receipt.message}`).toBeTruthy();
+		expect(!receipt.message.includes("the worktree and branch are cleaned up"), `此时不能清理：${receipt.message}`).toBeTruthy();
+		expect(receipt.message.includes("Move the files you need out, then retry merge") && receipt.message.includes('no-ff') && receipt.message.includes("force: true"), `保留现场回执要给出可执行的收尾：${receipt.message}`).toBeTruthy();
 		expect(readFileSync(join(record.path, "dist/report.txt"), "utf8"), "交付物必须仍可读取").toBe("只交报告\n");
 		expect(!existsSync(join(dir, "dist/report.txt")) && !existsSync(join(dir, "run.log")), "被忽略文件不该出现在主目录").toBeTruthy();
 
@@ -422,14 +422,14 @@ it("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿
 		// squash 集成后分支提交不是基线祖先：没有可证实的提交关系，只能保守保留；旧记录缺 base 时回退 baseCommit。
 		const squashedValidity = wt.inspectWorktreeValidity(wtSquashed);
 		expect(squashedValidity.valid, `squash 集成的分支不得凭树内容相同判无效：${JSON.stringify(squashedValidity)}`).toBe(true);
-		expect(squashedValidity.reason?.includes("未合入"), `保守保留的判据须说明还有未合入提交：${squashedValidity.reason}`).toBeTruthy();
+		expect(squashedValidity.reason?.includes("not merged into the baseline"), `保守保留的判据须说明还有未合入提交：${squashedValidity.reason}`).toBeTruthy();
 		// `base` 是新字段（类型必填），旧索引里没有它：这里按旧记录的现场显式去掉。
 		const legacySquashed = { ...wtSquashed } as Partial<wt.WorktreeRecord>;
 		legacySquashed.base = undefined;
 		expect(wt.inspectWorktreeValidity(legacySquashed as wt.WorktreeRecord).valid, "旧记录缺基线名时应回退 baseCommit 判据并保留").toBe(true);
 		const emptyCommitValidity = wt.inspectWorktreeValidity(wtEmptyCommit);
 		expect(emptyCommitValidity.valid, `空提交也是独有历史：${JSON.stringify(emptyCommitValidity)}`).toBe(true);
-		expect(emptyCommitValidity.reason?.includes("1 个未合入"), `判据须点出 1 个未合入提交：${emptyCommitValidity.reason}`).toBeTruthy();
+		expect(emptyCommitValidity.reason?.includes("1 commit(s) are not merged into the baseline"), `判据须点出 1 个未合入提交：${emptyCommitValidity.reason}`).toBeTruthy();
 		expect(!runtime.discardWorktree("t-squash-merged").ok && existsSync(wtSquashed.path), "非 force drop 不得删 squash 集成的独有历史").toBeTruthy();
 
 		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
@@ -502,7 +502,7 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		expect(pruned.ok, `prune 不该失败：${pruned.message}`).toBeTruthy();
 		expect(!pruned.prunedIds.includes("t-race-rework"), `快照后登记的返工目录不得被清理：${JSON.stringify(pruned)}`).toBeTruthy();
 		expect(existsSync(wtRace.path), "返工目录必须原样保留，否则后续 isolateFor 会报原 worktree 不存在").toBeTruthy();
-		expect(pruned.kept.some((item) => item.taskId === "t-race-rework" && item.reason === "任务仍在执行中"), `独占锁内应重读账本并保留：${JSON.stringify(pruned.kept)}`).toBeTruthy();
+		expect(pruned.kept.some((item) => item.taskId === "t-race-rework" && item.reason === "the task is still running"), `独占锁内应重读账本并保留：${JSON.stringify(pruned.kept)}`).toBeTruthy();
 
 		// 先清理：普通 prune 已把空目录清掉并释放独占锁，晚到的返工登记复查发现索引/目录失联 → 明确拒绝，
 		// 登记回调不得执行（无账本写入、无返工消息）。
@@ -515,7 +515,7 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		});
 		expect(registerAfterClean.ok, `目录已清理后登记必须拒绝：${JSON.stringify(registerAfterClean)}`).toBe(false);
 		if (registerAfterClean.ok) throw new Error(`目录已清理后登记必须拒绝：${JSON.stringify(registerAfterClean)}`);
-		expect(registerAfterClean.reason.includes("已不存在或已被替换"), `拒绝文案须说明目录失联：${registerAfterClean.reason}`).toBeTruthy();
+		expect(registerAfterClean.reason.includes("is gone or was replaced"), `拒绝文案须说明目录失联：${registerAfterClean.reason}`).toBeTruthy();
 		expect(registerSideEffects, "拒绝时登记回调不得执行（无账本/通知副作用）").toBe(1);
 		expect(!store.readTaskLedger(paths).has("t-race-gone"), "拒绝时不得写账本").toBeTruthy();
 
@@ -529,14 +529,14 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		await waitForChildFile(busySignal, holder.child, { label: "worktree 独占锁持有者" });
 		const prunedBusy = runtime.pruneWorktrees();
 		expect(existsSync(wtBusy.path), "持锁中的 worktree 必须保留").toBeTruthy();
-		expect(prunedBusy.kept.some((item) => item.taskId === "t-race-busy" && item.reason === "隔离目录正在使用或验收中"), `持锁目录应报告占用保留：${JSON.stringify(prunedBusy.kept)}`).toBeTruthy();
+		expect(prunedBusy.kept.some((item) => item.taskId === "t-race-busy" && item.reason === "the isolation directory is in use or under review"), `持锁目录应报告占用保留：${JSON.stringify(prunedBusy.kept)}`).toBeTruthy();
 		const registerBusy = runtime.withReusedWorktree("t-race-busy", wtBusy, () => {
 			registerSideEffects += 1000;
 			return "registered";
 		});
 		expect(registerBusy.ok, `独占中的目录登记必须拒绝：${JSON.stringify(registerBusy)}`).toBe(false);
 		if (registerBusy.ok) throw new Error(`独占中的目录登记必须拒绝：${JSON.stringify(registerBusy)}`);
-		expect(registerBusy.reason.includes("正在被合并、丢弃或验收占用"), `拒绝文案须说明占用：${registerBusy.reason}`).toBeTruthy();
+		expect(registerBusy.reason.includes("occupied by a merge, drop or review"), `拒绝文案须说明占用：${registerBusy.reason}`).toBeTruthy();
 		expect(registerSideEffects, "独占拒绝时不得执行登记回调").toBe(1);
 		writeFileSync(busyAck, "release");
 		await holder.done;
@@ -596,13 +596,13 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		seedCommit(wtClaim);
 		writeRows(row("t-claim-nosession", { worktreeClaim: { path: wtClaim.path, createdAt: wtClaim.createdAt } }));
 		const merged = runtime.mergeWorktree("t-claim-nosession");
-		expect(!merged.ok && merged.message.includes("还未完成"), `有认领凭据时 merge 必须拒绝：${merged.message}`).toBeTruthy();
+		expect(!merged.ok && merged.message.includes("not finished yet"), `有认领凭据时 merge 必须拒绝：${merged.message}`).toBeTruthy();
 		expect(merged.message.includes(wtClaim.path), `拒绝文案须指明仍在认领的目录：${merged.message}`).toBeTruthy();
 		const dropped = runtime.discardWorktree("t-claim-nosession");
-		expect(!dropped.ok && dropped.message.includes("还未完成"), `有认领凭据时 drop 必须拒绝：${dropped.message}`).toBeTruthy();
+		expect(!dropped.ok && dropped.message.includes("not finished yet"), `有认领凭据时 drop 必须拒绝：${dropped.message}`).toBeTruthy();
 		const prunedClaim = runtime.pruneWorktrees();
 		expect(!prunedClaim.prunedIds.includes("t-claim-nosession") && existsSync(wtClaim.path), `认领中的目录 prune 必须保留：${JSON.stringify(prunedClaim)}`).toBeTruthy();
-		expect(prunedClaim.kept.some((item) => item.taskId === "t-claim-nosession" && item.reason === "任务仍在执行中"), `认领凭据应报任务仍在执行：${JSON.stringify(prunedClaim.kept)}`).toBeTruthy();
+		expect(prunedClaim.kept.some((item) => item.taskId === "t-claim-nosession" && item.reason === "the task is still running"), `认领凭据应报任务仍在执行：${JSON.stringify(prunedClaim.kept)}`).toBeTruthy();
 
 		// 交卷/停止：凭据与 run 同生命周期（clearTaskRun），清掉后目录可正常验收。
 		const claimRec = readRow("t-claim-nosession");
@@ -642,7 +642,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		expect(realRec?.state === "active" && realRec.run === undefined, `无 sessionId 返工不得留下 run 快照：${JSON.stringify(realRec?.run)}`).toBeTruthy();
 		expect(realRec?.worktreeClaim?.path === wtReal.path && realRec.worktreeClaim.createdAt === wtReal.createdAt, `无 sessionId 返工必须写出目录认领：${JSON.stringify(realRec?.worktreeClaim)}`).toBeTruthy();
 		const mergedReal = runtime.mergeWorktree("t-claim-real");
-		expect(!mergedReal.ok && mergedReal.message.includes("还未完成"), `真入口登记的认领必须挡住 merge：${mergedReal.message}`).toBeTruthy();
+		expect(!mergedReal.ok && mergedReal.message.includes("not finished yet"), `真入口登记的认领必须挡住 merge：${mergedReal.message}`).toBeTruthy();
 		const prunedReal = runtime.pruneWorktrees();
 		expect(!prunedReal.prunedIds.includes("t-claim-real") && existsSync(wtReal.path), `真入口登记的认领必须挡住 prune：${JSON.stringify(prunedReal)}`).toBeTruthy();
 		const realCleared = readRow("t-claim-real");
@@ -663,9 +663,9 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 			}),
 		);
 		const mergedQueued = runtime.mergeWorktree("t-claim-queued");
-		expect(!mergedQueued.ok && mergedQueued.message.includes("还未完成"), `排队返工目录不得被合并：${mergedQueued.message}`).toBeTruthy();
+		expect(!mergedQueued.ok && mergedQueued.message.includes("not finished yet"), `排队返工目录不得被合并：${mergedQueued.message}`).toBeTruthy();
 		const droppedQueued = runtime.discardWorktree("t-claim-queued");
-		expect(!droppedQueued.ok && droppedQueued.message.includes("还未完成"), `排队返工目录不得被丢弃：${droppedQueued.message}`).toBeTruthy();
+		expect(!droppedQueued.ok && droppedQueued.message.includes("not finished yet"), `排队返工目录不得被丢弃：${droppedQueued.message}`).toBeTruthy();
 		const prunedQueued = runtime.pruneWorktrees();
 		expect(!prunedQueued.prunedIds.includes("t-claim-queued") && existsSync(wtQueued.path), `queued 的返工目录 prune 必须保留：${JSON.stringify(prunedQueued)}`).toBeTruthy();
 		const queuedRec = readRow("t-claim-queued");
@@ -674,8 +674,8 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		writeRows(queuedRec);
 		const prunedQueuedAfter = runtime.pruneWorktrees();
 		expect(prunedQueuedAfter.prunedIds.includes("t-claim-queued") ||
-				prunedQueuedAfter.kept.find((item) => item.taskId === "t-claim-queued")?.reason.includes("未合入") === true, `凭据清掉后 queued 不得再报「任务仍在执行中」（否则就是永久僵尸保护）：${JSON.stringify(prunedQueuedAfter)}`).toBeTruthy();
-		expect(!prunedQueuedAfter.kept.some((item) => item.taskId === "t-claim-queued" && item.reason === "任务仍在执行中"), `凭据清掉后不得再用凭据理由保留：${JSON.stringify(prunedQueuedAfter.kept)}`).toBeTruthy();
+				prunedQueuedAfter.kept.find((item) => item.taskId === "t-claim-queued")?.reason.includes("not merged into the baseline") === true, `凭据清掉后 queued 不得再报「任务仍在执行中」（否则就是永久僵尸保护）：${JSON.stringify(prunedQueuedAfter)}`).toBeTruthy();
+		expect(!prunedQueuedAfter.kept.some((item) => item.taskId === "t-claim-queued" && item.reason === "the task is still running"), `凭据清掉后不得再用凭据理由保留：${JSON.stringify(prunedQueuedAfter.kept)}`).toBeTruthy();
 		const droppedQueuedAfter = runtime.discardWorktree("t-claim-queued", { force: true });
 		expect(droppedQueuedAfter.ok && !existsSync(wtQueued.path), `凭据清掉后显式 force 丢弃应放行：${droppedQueuedAfter.message}`).toBeTruthy();
 
@@ -707,9 +707,9 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 			}),
 		);
 		const mergedRunning = runtime.mergeWorktree("t-claim-running");
-		expect(!mergedRunning.ok && mergedRunning.message.includes("还未完成"), `在途目录不得被合并：${mergedRunning.message}`).toBeTruthy();
+		expect(!mergedRunning.ok && mergedRunning.message.includes("not finished yet"), `在途目录不得被合并：${mergedRunning.message}`).toBeTruthy();
 		const droppedRunning = runtime.discardWorktree("t-claim-running");
-		expect(!droppedRunning.ok && droppedRunning.message.includes("还未完成"), `在途目录不得被丢弃：${droppedRunning.message}`).toBeTruthy();
+		expect(!droppedRunning.ok && droppedRunning.message.includes("not finished yet"), `在途目录不得被丢弃：${droppedRunning.message}`).toBeTruthy();
 		const prunedRunning = runtime.pruneWorktrees();
 		expect(!prunedRunning.prunedIds.includes("t-claim-running") && existsSync(wtRunning.path), `在途目录 prune 必须保留：${JSON.stringify(prunedRunning)}`).toBeTruthy();
 		const runningRec = readRow("t-claim-running");
@@ -717,7 +717,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		runningRec.state = "pending_review";
 		writeRows(runningRec);
 		const prunedRunningAfter = runtime.pruneWorktrees();
-		expect(!prunedRunningAfter.kept.some((item) => item.taskId === "t-claim-running" && item.reason === "任务仍在执行中"), `失败/交卷后凭据清掉，不得再以凭据理由永久保留：${JSON.stringify(prunedRunningAfter.kept)}`).toBeTruthy();
+		expect(!prunedRunningAfter.kept.some((item) => item.taskId === "t-claim-running" && item.reason === "the task is still running"), `失败/交卷后凭据清掉，不得再以凭据理由永久保留：${JSON.stringify(prunedRunningAfter.kept)}`).toBeTruthy();
 		const droppedRunningAfter = existsSync(wtRunning.path)
 			? runtime.discardWorktree("t-claim-running", { force: true })
 			: { ok: prunedRunningAfter.prunedIds.includes("t-claim-running"), message: "prune 已收尾" };
@@ -732,9 +732,9 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		child = holder.child;
 		await waitForChildFile(busySignal, holder.child, { label: "验收占用锁持有者" });
 		const mergedBusy = runtime.mergeWorktree("t-claim-busy");
-		expect(!mergedBusy.ok && mergedBusy.message.includes("正在使用或验收"), `占用时 merge 文案须点明占用：${mergedBusy.message}`).toBeTruthy();
+		expect(!mergedBusy.ok && mergedBusy.message.includes("is in use or under review"), `占用时 merge 文案须点明占用：${mergedBusy.message}`).toBeTruthy();
 		const droppedBusy = runtime.discardWorktree("t-claim-busy");
-		expect(!droppedBusy.ok && droppedBusy.message.includes("正在使用或验收"), `占用时 drop 文案须点明占用：${droppedBusy.message}`).toBeTruthy();
+		expect(!droppedBusy.ok && droppedBusy.message.includes("is in use or under review"), `占用时 drop 文案须点明占用：${droppedBusy.message}`).toBeTruthy();
 		writeFileSync(busyAck, "release");
 		await holder.done;
 		child = undefined;
@@ -803,11 +803,11 @@ it("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）�
 		// 凭据闸：这是可重试的短暂窗口，不能回「任务还未完成…请恢复原会话继续任务」让人以为要重跑。
 		const droppedWindow = runtime.discardWorktree(taskId);
 		expect(!droppedWindow.ok, `报告未发布时 drop 仍应拒绝：${droppedWindow.message}`).toBeTruthy();
-		expect(droppedWindow.message.includes("正在发布") && droppedWindow.message.includes("稍后重试"), `已交卷行的残留 run 必须回可重试文案：${droppedWindow.message}`).toBeTruthy();
-		expect(!droppedWindow.message.includes("还未完成"), `可重试窗口不得写成「还未完成」：${droppedWindow.message}`).toBeTruthy();
+		expect(droppedWindow.message.includes("is being published") && droppedWindow.message.includes("Retry the review/clean-up shortly"), `已交卷行的残留 run 必须回可重试文案：${droppedWindow.message}`).toBeTruthy();
+		expect(!droppedWindow.message.includes("not finished yet"), `可重试窗口不得写成「还未完成」：${droppedWindow.message}`).toBeTruthy();
 		const mergedWindow = runtime.mergeWorktree(taskId);
 		expect(!mergedWindow.ok, `报告未发布时 merge 仍应拒绝：${mergedWindow.message}`).toBeTruthy();
-		expect(mergedWindow.message.includes("正在发布") && mergedWindow.message.includes("稍后重试"), `merge 在发布窗口也必须回可重试文案：${mergedWindow.message}`).toBeTruthy();
+		expect(mergedWindow.message.includes("is being published") && mergedWindow.message.includes("Retry the review/clean-up shortly"), `merge 在发布窗口也必须回可重试文案：${mergedWindow.message}`).toBeTruthy();
 		expect(existsSync(wtWindow.path), "窗口拒绝不得先拆目录（重试时现场还在）").toBeTruthy();
 	} finally {
 		runtime.stop();
@@ -942,7 +942,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 			markDirty();
 		});
 		const validMgrRes = await runtime.finishTask("m1", "t-fin-valid");
-		expect(validMgrRes.ok && validMgrRes.message.includes("has unmerged content") && validMgrRes.message.includes("boss"), `有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`).toBeTruthy();
+		expect(validMgrRes.ok && validMgrRes.message.includes("there are uncommitted changes") && validMgrRes.message.includes("boss"), `有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`).toBeTruthy();
 
 		// 3) 取消含有效改动的任务（boss 侧）：提示确认废弃后 drop 清理
 		const cancelWt = wt.createWorktree({ root: dir, taskId: "t-fin-cancel", owner: "w1", department: "core", assigner: "boss" });

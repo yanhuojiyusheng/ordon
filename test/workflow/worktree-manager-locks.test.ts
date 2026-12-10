@@ -111,10 +111,10 @@ it("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/
 
 		// 部长无 force 权限：对仍含未提交改动的本部门 worktree 调 drop 必须硬拦并保留现场；对已无效（干净/无未合入提交）的本部门 worktree 可正常 drop。
 		const deniedDirtyDrop = await sendWt("m_core", { action: "drop", taskId: "t-core-dirty" });
-		expect(deniedDirtyDrop.includes("拒绝丢弃") && existsSync(wtCoreDirty.path), `部长 drop 未提交改动的 worktree 必须硬拦防误删：${deniedDirtyDrop}`).toBeTruthy();
+		expect(deniedDirtyDrop.includes("refusing to drop") && existsSync(wtCoreDirty.path), `部长 drop 未提交改动的 worktree 必须硬拦防误删：${deniedDirtyDrop}`).toBeTruthy();
 		const wtCoreClean = wt.createWorktree({ root: dir, taskId: "t-core-clean", owner: "w_core", department: "core" });
 		const droppedClean = await sendWt("m_core", { action: "drop", taskId: "t-core-clean" });
-		expect(droppedClean.includes("已丢弃") && !existsSync(wtCoreClean.path), `本部门无效 worktree 应允许部长 drop：${droppedClean}`).toBeTruthy();
+		expect(droppedClean.includes("dropped the isolated checkout") && !existsSync(wtCoreClean.path), `本部门无效 worktree 应允许部长 drop：${droppedClean}`).toBeTruthy();
 		// Boss 显式 force 才可强制丢弃含未提交改动的 worktree。
 		const bossForced = runtime.discardWorktree("t-core-dirty", { force: true });
 		expect(bossForced.ok && !existsSync(wtCoreDirty.path), `boss 显式 force drop 应成功：${bossForced.message}`).toBeTruthy();

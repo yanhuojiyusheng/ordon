@@ -96,7 +96,7 @@ it("嵌套合并驻留保护：部长本人 RPC 自合并放行，他人驻留�
 				{ name: "m1", generation: 1 },
 				{ kind: "worktree", requestId: "r-self-merge", generation: 1, action: "merge", taskId: "t-nested-child3" },
 			);
-			expect(replies.at(-1)?.includes("已合并回") && readFileSync(join(deptWt.path, "child3.txt"), "utf8").trim() === "child3.txt", `部长在途经 delivery 自合并应成功：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("merged back into") && readFileSync(join(deptWt.path, "child3.txt"), "utf8").trim() === "child3.txt", `部长在途经 delivery 自合并应成功：${replies.at(-1)}`).toBeTruthy();
 
 			// 2) CLI 前台入口：界面 focus 不得充当发起人身份（旧码把 focus 当 requester 会放过自合并）
 			await makeChild("t-nested-child2", "child2.txt");
@@ -127,7 +127,7 @@ it("嵌套合并驻留保护：部长本人 RPC 自合并放行，他人驻留�
 			for (const focus of ["m1", "w1"]) {
 				cliNotices.length = 0;
 				await handleWorktreeCommand(["merge", "t-nested-child2"], cliDeps(focus) as unknown as Parameters<typeof handleWorktreeCommand>[1]);
-				expect(cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("拒绝合并"), `CLI focus=${focus} 不得绕过驻留保护：${JSON.stringify(cliNotices.at(-1))}`).toBeTruthy();
+				expect(cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("refusing to merge"), `CLI focus=${focus} 不得绕过驻留保护：${JSON.stringify(cliNotices.at(-1))}`).toBeTruthy();
 			}
 			expect(!existsSync(join(deptWt.path, "child2.txt")), "CLI 被拒后目标部门树不得被改写").toBeTruthy();
 			expect(dirOps.length, `CLI 被拒后不得释放任何驻留成员：${JSON.stringify(dirOps)}`).toBe(0);
@@ -138,19 +138,19 @@ it("嵌套合并驻留保护：部长本人 RPC 自合并放行，他人驻留�
 			dirOps.length = 0;
 			const blockedMerge = await rt.settleWorktree("t-nested-child2", "merge", { targetDir: deptWt.path, requester: "m1" });
 			expect(!blockedMerge.ok &&
-					blockedMerge.message.includes("合并目标") &&
+					blockedMerge.message.includes("the merge target") &&
 					blockedMerge.message.includes(deptWt.taskId) &&
 					blockedMerge.message.includes("w1") &&
-					blockedMerge.message.includes("仍在执行或等待中"), `他人驻留时合入应拒绝并点名驻留者：${blockedMerge.message}`).toBeTruthy();
+					blockedMerge.message.includes("still running or waiting"), `他人驻留时合入应拒绝并点名驻留者：${blockedMerge.message}`).toBeTruthy();
 			expect(!existsSync(join(deptWt.path, "child2.txt")), "被拒的嵌套合并不得就地改写他人驻留目录").toBeTruthy();
 			expect(dirOps.length, `被拒合并不得释放任何驻留成员：${JSON.stringify(dirOps)}`).toBe(0);
 
 			// 4) 源记录侧维持原判据：drop 目标部门树（驻留成员在途）仍拒绝，不因 requester 放宽
 			const blockedDrop = await rt.settleWorktree(deptWt.taskId, "drop", { force: true, requester: "m1" });
-			expect(!blockedDrop.ok && blockedDrop.message.includes("驻留成员") && blockedDrop.message.includes("仍在执行或等待中"), `drop 的驻留判据不得被 requester 放宽：${blockedDrop.message}`).toBeTruthy();
+			expect(!blockedDrop.ok && blockedDrop.message.includes("resident member(s)") && blockedDrop.message.includes("still running or waiting"), `drop 的驻留判据不得被 requester 放宽：${blockedDrop.message}`).toBeTruthy();
 			cliNotices.length = 0;
 			await handleWorktreeCommand(["drop", deptWt.taskId, "--force"], cliDeps("m1") as unknown as Parameters<typeof handleWorktreeCommand>[1]);
-			expect(cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("驻留成员"), `CLI 自身 drop 仍受原驻留约束：${JSON.stringify(cliNotices.at(-1))}`).toBeTruthy();
+			expect(cliNotices.at(-1)?.level === "warning" && cliNotices.at(-1)?.msg.includes("resident member(s)"), `CLI 自身 drop 仍受原驻留约束：${JSON.stringify(cliNotices.at(-1))}`).toBeTruthy();
 			expect(rt.worktreeOf("t-nested-child2") && rt.worktreeOf(deptWt.taskId), "被拒后两棵树都应保留").toBeTruthy();
 		} finally {
 			await rt.stopAndWait();
@@ -249,14 +249,14 @@ it("P0 回归：驻留部长在途/等待时 settleWorktree 必须拒放且禁�
 			// running 状态：merge/drop 均应拒绝且 0 次调用 releaseMemberDir
 			rt.tracker.begin("m1", "t-mgr-active");
 			const blockedMerge = await rt.settleWorktree(dept.record.taskId, "merge");
-			expect(!blockedMerge.ok && blockedMerge.message.includes("仍在执行或等待中") && releaseCalls === 0, `running 部长驻留时 merge 应拒绝且不踢人：${blockedMerge.message}`).toBeTruthy();
+			expect(!blockedMerge.ok && blockedMerge.message.includes("still running or waiting") && releaseCalls === 0, `running 部长驻留时 merge 应拒绝且不踢人：${blockedMerge.message}`).toBeTruthy();
 			const blockedDrop = await rt.settleWorktree(dept.record.taskId, "drop", { force: true });
-			expect(!blockedDrop.ok && blockedDrop.message.includes("仍在执行或等待中") && releaseCalls === 0, `running 部长驻留时 drop --force 应拒绝且不踢人：${blockedDrop.message}`).toBeTruthy();
+			expect(!blockedDrop.ok && blockedDrop.message.includes("still running or waiting") && releaseCalls === 0, `running 部长驻留时 drop --force 应拒绝且不踢人：${blockedDrop.message}`).toBeTruthy();
 
 			// waiting 状态：同样应拒绝且不踢人
 			rt.tracker.observe("m1", { kind: "waiting" });
 			const blockedWait = await rt.settleWorktree(dept.record.taskId, "merge");
-			expect(!blockedWait.ok && blockedWait.message.includes("仍在执行或等待中") && releaseCalls === 0, `waiting 部长驻留时 merge 应拒绝且不踢人：${blockedWait.message}`).toBeTruthy();
+			expect(!blockedWait.ok && blockedWait.message.includes("still running or waiting") && releaseCalls === 0, `waiting 部长驻留时 merge 应拒绝且不踢人：${blockedWait.message}`).toBeTruthy();
 
 			// 部长自己发 drop 本部门主分支：拒绝
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-self-drop", generation: 1, action: "drop", taskId: dept.record.taskId });
@@ -382,7 +382,7 @@ it("P1/P2 回归：settleAllWorktrees 释放常驻部长、失联部门目录 in
 			try {
 				internals(rt).worktrees.isolateFor("t-no-fallback", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "boss");
 			} catch (err) {
-				threwMissing = String((err as Error).message).includes("失联");
+				threwMissing = String((err as Error).message).includes("unreachable");
 			}
 			expect(threwMissing, "部门工作树目录失联时 isolateFor 绝不能静默回退根主分支").toBeTruthy();
 
@@ -396,7 +396,7 @@ it("P1/P2 回归：settleAllWorktrees 释放常驻部长、失联部门目录 in
 			const releaseExternalGit = wt.acquireWorktreeLock(gitLock, "exclusive");
 			try {
 				const busySync = rt.syncWorktree(rebuilt.taskId);
-				expect(!busySync.ok && busySync.message.includes("稍后再试"), `并发 git 写锁应拦截同时 sync：${busySync.message}`).toBeTruthy();
+				expect(!busySync.ok && busySync.message.includes("retry later"), `并发 git 写锁应拦截同时 sync：${busySync.message}`).toBeTruthy();
 			} finally {
 				releaseExternalGit();
 			}
@@ -590,7 +590,7 @@ it("分层合并策略：嵌套部门目标显式 squash 必须在任何 Git 变
 
 			const res = await rt.settleWorktree("t-sub-squash", "merge", { targetDir: deptWt.path, strategy: "squash" });
 			expect(!res.ok, `嵌套部门目标不支持 squash，应拒绝而不是静默降级：${res.message}`).toBeTruthy();
-			expect(res.message.includes("no-ff") && res.message.includes("未改动"), `拒绝信息应说明固定走 no-ff 且现场未改动：${res.message}`).toBeTruthy();
+			expect(res.message.includes("no-ff") && res.message.includes("are untouched"), `拒绝信息应说明固定走 no-ff 且现场未改动：${res.message}`).toBeTruthy();
 			const subHeadAfter = wt.git(subWt.path, ["rev-parse", "HEAD"]).stdout.trim();
 			const deptHeadAfter = wt.git(deptWt.path, ["rev-parse", "HEAD"]).stdout.trim();
 			expect(subHeadAfter, `拒绝前不得快照提交隔离目录：${subHeadBefore} -> ${subHeadAfter}`).toBe(subHeadBefore);
@@ -656,7 +656,7 @@ it("分层合并策略：两级部门闲置驻留时显式 squash 在预检即�
 				undefined,
 				toolCtx(dir),
 			);
-			expect(rejected.isError && contentText(rejected).includes("no-ff") && contentText(rejected).includes("未改动"), `嵌套 squash 应在只读预检拒绝：${contentText(rejected)}`).toBeTruthy();
+			expect(rejected.isError && contentText(rejected).includes("no-ff") && contentText(rejected).includes("are untouched"), `嵌套 squash 应在只读预检拒绝：${contentText(rejected)}`).toBeTruthy();
 			expect(released.length === 0 && bound.length === 0, `拒绝时 release-dir 与重绑都必须为 0：${JSON.stringify({ released, bound })}`).toBeTruthy();
 			expect(existsSync(child.record.path) && internals(rt).worktrees.boundDirOf("m2") === child.record.path, "拒绝后子部门目录与闲置驻留必须原样保留").toBeTruthy();
 			expect(wt.git(child.record.path, ["rev-parse", "HEAD"]).stdout.trim(), "拒绝前不得产生快照提交").toBe(childHeadBefore);
@@ -757,7 +757,7 @@ it("分层合并策略：runtime 入口按 canonical 目标判定——root 别�
 			const mutexHeadBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
 			internals(rt).mainWriterMember = "w1";
 			const refused = rt.mergeWorktree("t-alias-mutex");
-			expect(!refused.ok && refused.message.includes("禁止并发合并"), `根别名应受主目录写者互斥约束：${refused.message}`).toBeTruthy();
+			expect(!refused.ok && refused.message.includes("concurrent worktree merges are forbidden"), `根别名应受主目录写者互斥约束：${refused.message}`).toBeTruthy();
 			expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim(), "被拒时根主分支不得前进").toBe(mutexHeadBefore);
 			expect(existsSync(mutexWt.path), "被拒时隔离目录必须保留").toBeTruthy();
 			internals(rt).mainWriterMember = undefined;

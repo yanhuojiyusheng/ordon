@@ -112,7 +112,7 @@ it("dependents-guard：索引丢失的下级（基线未知）存在时，部门
 		const dropped = rt.discardWorktree(deptWt.taskId);
 		expect(dropped.ok, `基线未知的下级仍在时，部门主分支绝不能被丢弃：${dropped.message}`).toBe(false);
 		expect(
-			dropped.message.includes("基线") && dropped.message.includes("t-child"),
+			dropped.message.includes("baseline") && dropped.message.includes("t-child"),
 			`拒绝文案必须点名基线未知的下级：${dropped.message}`,
 		).toBeTruthy();
 		expect(existsSync(deptWt.path) && rt.worktreeOf("t-child") !== undefined, "父子现场都应原样保留").toBeTruthy();
@@ -134,15 +134,15 @@ it("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内�
 		rmSync(deptIndexFile(paths, deptWt.taskId), { force: true });
 		const dropped = rt.discardWorktree(deptWt.taskId);
 		expect(dropped.ok, `缺基线记录时必须拒绝丢弃：${dropped.message}`).toBe(false);
-		expect(dropped.message.includes("缺少基线记录"), `拒绝文案必须点明缺基线：${dropped.message}`).toBeTruthy();
-		expect(dropped.message.includes("恢复基线记录"), `拒绝文案必须给出恢复基线记录的出路：${dropped.message}`).toBeTruthy();
+		expect(dropped.message.includes("the baseline record is missing"), `拒绝文案必须点明缺基线：${dropped.message}`).toBeTruthy();
+		expect(dropped.message.includes("restore the baseline record"), `拒绝文案必须给出恢复基线记录的出路：${dropped.message}`).toBeTruthy();
 		// 目录仍在但缺基线记录时，结构化字段也必须置位（不只是 reason 文案）。
 		const unknownBaselineLive = wt.inspectWorktreeValidity({ ...deptWt, base: "", baseCommit: undefined });
 		expect(
 			unknownBaselineLive.exists === true && unknownBaselineLive.unknownBaseline === true,
 			`目录仍在但缺基线记录应置 unknownBaseline：${JSON.stringify(unknownBaselineLive)}`,
 		).toBeTruthy();
-		expect(!dropped.message.includes("仍有未合入有效内容"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`).toBeTruthy();
+		expect(!dropped.message.includes("still holds valid unmerged content"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`).toBeTruthy();
 		expect(existsSync(deptWt.path), "被拒时现场必须保留").toBeTruthy();
 	} finally {
 		rt.stop();
@@ -167,7 +167,7 @@ it("dept-settle：零提交 squash 保留现场时不得静默释放驻留部长
 		expect(merged.ok, `零提交 squash 应保留现场并返回成功：${merged.message}`).toBeTruthy();
 		expect(existsSync(deptWt.path), `零提交 squash 必须保留工作树目录：${merged.message}`).toBeTruthy();
 		expect(internals(rt).worktrees.isBound("m1"), `现场仍在时部长必须重新驻留，不得被静默挪回主目录：${merged.message}`).toBeTruthy();
-		expect(merged.message.includes("重新绑定"), `回执必须交代驻留成员的归属：${merged.message}`).toBeTruthy();
+		expect(merged.message.includes("were rebound"), `回执必须交代驻留成员的归属：${merged.message}`).toBeTruthy();
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -187,7 +187,7 @@ it("dept-settle：批量丢弃跳过仍有成员驻留的目录并给出可读�
 		const skipped = all.failed[0];
 		if (skipped === undefined) throw new Error(`应当恰好跳过一项：${JSON.stringify(all)}`);
 		expect(
-			skipped.includes("驻留") && skipped.includes("m1"),
+			skipped.includes("resident") && skipped.includes("m1"),
 			`跳过文案必须点明驻留成员而不是忙碌错误：${skipped}`,
 		).toBeTruthy();
 		expect(existsSync(deptWt.path) && internals(rt).worktrees.isBound("m1"), "驻留现场与绑定都必须原样保留").toBeTruthy();

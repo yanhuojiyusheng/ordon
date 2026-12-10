@@ -431,12 +431,12 @@ it("task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/dro
 			rt.tasks.reloadAssignedTasks();
 			const refusedMerge = rt.mergeWorktree(cId);
 			expect(
-				!refusedMerge.ok && refusedMerge.message.includes("还未完成"),
+				!refusedMerge.ok && refusedMerge.message.includes("not finished yet"),
 				`${state} 行仍有执行凭据，merge 必须拒绝：${refusedMerge.message}`,
 			).toBeTruthy();
 			const refusedDrop = rt.discardWorktree(cId);
 			expect(
-				!refusedDrop.ok && refusedDrop.message.includes("还未完成"),
+				!refusedDrop.ok && refusedDrop.message.includes("not finished yet"),
 				`${state} 行仍有执行凭据，drop 必须拒绝：${refusedDrop.message}`,
 			).toBeTruthy();
 		}

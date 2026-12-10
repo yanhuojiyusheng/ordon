@@ -41,7 +41,7 @@ it("worktree：record.path 为软链入口时 inspectWorktreeValidity 仍能正�
 
 	writeFileSync(join(aliased.path, "README.md"), "隔离里改完\n");
 	const dirty = wt.inspectWorktreeValidity(aliased);
-	expect(dirty.reason, "脏 worktree 的原因应是真实脏状态，而不是路径不符").toBe("存在未提交改动");
+	expect(dirty.reason, "脏 worktree 的原因应是真实脏状态，而不是路径不符").toBe("there are uncommitted changes");
 	expect(dirty.valid, "有未提交改动的软链入口 worktree 必须判有效").toBe(true);
 	expect(dirty.exists).toBe(true);
 });
@@ -77,6 +77,6 @@ it("worktree：归一化不削弱 guard——仓库/分支确实不符时仍拒�
 	expect(
 		wt.inspectWorktreeValidity(second).reason,
 		"真不符时仍走保守保留分支",
-).toContain("不符");
+).toContain("does not match");
 	expect(existsSync(second.path), "拒绝时不得动目录").toBe(true);
 });

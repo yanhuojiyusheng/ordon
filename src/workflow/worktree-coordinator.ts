@@ -7,6 +7,8 @@ import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
 import {
+	WorktreeError,
+	type BilingualMessage,
 	acquireWorktreeLock,
 	createWorktree,
 	currentBranch,
@@ -51,6 +53,18 @@ function sleepMs(ms: number): void {
 /**
  * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
  */
+/** 回执的一对文案：`message` 给模型（英文），`messageZh` 是迁移前中文原文逐字（只给命令路径）。 */
+/** 单条回执：`message` 给模型（英文），`messageZh` 是迁移前中文原文逐字（只给命令路径）。 */
+type WorktreeReply = { ok: boolean; message: string; messageZh?: string };
+
+function msg(message: string, messageZh: string): { message: string; messageZh: string } {
+	return { message, messageZh };
+}
+
+/** 合并/丢弃的动词，两套文案各取一条。 */
+const MERGE_VERB: BilingualMessage = { en: "merge", zh: "合并" };
+const DROP_VERB: BilingualMessage = { en: "drop", zh: "丢弃" };
+
 export class WorktreeCoordinator {
 	/** 已经开工的写任务（taskId → member name）。 */
 	readonly writers = new Map<string, string>();
@@ -132,7 +146,7 @@ export class WorktreeCoordinator {
 		verdict: ReturnType<typeof needsIsolation>,
 		existing?: WorktreeRecord,
 		assigner?: string,
-	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; warning?: string } {
+	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; reasonZh: string; warning?: string } {
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
@@ -140,7 +154,12 @@ export class WorktreeCoordinator {
 		const lockFile = worktreeLockFile(lockRoot, taskId, this.paths.teamName);
 		const release = acquireWorktreeLock(lockFile, "shared");
 		try {
-			if (existing && !existsSync(existing.path)) throw new Error(`原任务的 worktree 已不存在：${existing.path}`);
+			if (existing && !existsSync(existing.path)) {
+				throw new WorktreeError(
+					`the previous task's worktree is gone: ${existing.path}`,
+					`原任务的 worktree 已不存在：${existing.path}`,
+				);
+			}
 			if (existing) projectWorktreeNodeModules(repo, existing.path);
 			const ownerDept = team.members[target]?.department ?? "";
 			let deptBase: WorktreeRecord | undefined;
@@ -154,7 +173,8 @@ export class WorktreeCoordinator {
 					}
 					deptBase = ensured.record;
 				} else if (deptBase && !existsSync(deptBase.path)) {
-					throw new Error(
+					throw new WorktreeError(
+						`the "${ownerDept}" department worktree directory is unreachable (${deptBase.path}); refusing to silently fall back to the root branch for task ${taskId}. Restore or clean up the stale department record first.`,
 						`部门「${ownerDept}」主分支工作树目录已失联（${deptBase.path}），拒绝静默回退根主分支切出任务 ${taskId}；请先恢复或清理失联的部门主分支记录。`,
 					);
 				}
@@ -165,17 +185,22 @@ export class WorktreeCoordinator {
 				// 未提交改动要查「实际切出任务 worktree 的那个目录」：以部门主分支为基线时是部门工作树
 				// （部长在里面直接改、尚未提交的内容同样不会进入新任务），否则才是根主目录。
 				const baseDir = useDeptBase && deptBase ? deptBase.path : repo;
-				const where = useDeptBase && deptBase ? `部门主分支工作树（${deptBase.branch}）` : "主目录";
+				const whereZh = useDeptBase && deptBase ? `部门主分支工作树（${deptBase.branch}）` : "主目录";
 				const dirty = dirtyProjectFiles(baseDir, 5);
 				if (dirty.ok && dirty.files.length > 0) {
 					const total = dirty.files.length + dirty.more;
-					const preview = dirty.files.join("、") + (dirty.more > 0 ? ` 等共 ${total} 个文件` : "");
-					warnings.push(`注意：${where}有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从其 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`);
+					const preview =
+						dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
+					warnings.push(
+						`注意：${whereZh}有未提交改动（${preview}），任务 ${taskId} 的隔离 worktree 从其 HEAD 切出，不包含这些未提交改动；如需基于这些改动开发请先提交。`,
+					);
 				}
 			}
 			const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
 			if (brokenPnpm.total > 0) {
-				warnings.push(`注意：主仓 node_modules/.pnpm 存在悬空软链，任务 ${taskId} 的隔离 worktree 未投影依赖目录；建议在主仓执行 pnpm install --frozen-lockfile 修复。`);
+				warnings.push(
+					`注意：主仓 node_modules/.pnpm 存在悬空软链，任务 ${taskId} 的隔离 worktree 未投影依赖目录；建议在主仓执行 pnpm install --frozen-lockfile 修复。`,
+				);
 			}
 			const warning = warnings.length > 0 ? warnings.join("\n") : undefined;
 			const record =
@@ -195,7 +220,8 @@ export class WorktreeCoordinator {
 				isolation: true,
 				record,
 				lockFile,
-				reason: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）`,
+				reason: `isolated in a temporary worktree: ${record.path} (branch ${record.branch})`,
+				reasonZh: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）`,
 				...(warning ? { warning } : {}),
 			};
 		} catch (error) {
@@ -218,14 +244,19 @@ export class WorktreeCoordinator {
 		const current = this.boundWorktrees.get(member);
 		if (!current) return undefined;
 		let confirmed = false;
-		let reason = "成员目录复位未确认";
+		let reason = "reset of the member directory is not confirmed";
+		let reasonZh = "成员目录复位未确认";
 		try {
 			const result = await this.pool.releaseMemberDir(member, current.dir);
 			// 旧式假池/桩返回 void 时按「复位成功」处理（`setMemberDir` 不抛就是确认）。
 			confirmed = result?.confirmed !== false;
-			if (result && result.confirmed === false && result.reason) reason = result.reason;
+			if (result && result.confirmed === false && result.reason) {
+				reason = result.reason;
+				reasonZh = result.reason;
+			}
 		} catch (error) {
 			reason = (error as Error).message;
+			reasonZh = reason;
 		}
 		// 复位期间可能已经换上了新绑定（新任务/新 worktree）：那把锁不属于本次，绝不释放。
 		const replaced = this.boundWorktrees.get(member) !== current;
@@ -240,10 +271,10 @@ export class WorktreeCoordinator {
 		}
 		if (replaced) this.orphanedLocks.add(current.release);
 		// 起跑前必须先确认上一个 checkout 真的放手了：这里抛错等于拒绝在目录不明的状态下开工。
-		if (options.requireConfirmed) throw new Error(reason);
+		if (options.requireConfirmed) throw new WorktreeError(reason, reasonZh);
 		return replaced
-			? `成员目录未能复位：${reason}。该成员已被新任务重新绑定，旧锁不会释放新绑定。`
-			: `成员目录未能复位：${reason}。隔离目录仍受保护，待成员离开后再验收。`;
+			? `the member directory could not be reset: ${reason}. That member has already been rebound to a new task, so the old lock will not release the new binding.`
+			: `the member directory could not be reset: ${reason}. The isolation directory stays protected; review it after the member leaves.`;
 	}
 
 	/** 将成员会话（如部门部长）绑定到指定工作树目录并持有共享锁，切入后即可在部门主分支内自由读写。 */
@@ -265,7 +296,7 @@ export class WorktreeCoordinator {
 			const bound = this.boundWorktrees.get(member);
 			if (bound?.release === release) this.boundWorktrees.delete(member);
 			release?.();
-			return `切换工作树目录失败（${record.path}）：${(error as Error).message}`;
+			return `failed to switch the worktree directory (${record.path}): ${(error as Error).message}`;
 		}
 	}
 
@@ -344,11 +375,20 @@ export class WorktreeCoordinator {
 		);
 	}
 
-	private dependentsRefusal(taskId: string, verb: string, records?: WorktreeRecord[]): string | undefined {
+	private dependentsRefusal(
+		taskId: string,
+		verb: BilingualMessage,
+		records?: WorktreeRecord[],
+	): BilingualMessage | undefined {
 		const list = records ?? this.worktreeList();
 		const dependents = this.dependentWorktrees(taskId, list);
 		if (dependents.length > 0) {
-			return `拒绝${verb} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${dependents.map((entry) => entry.taskId).join("、")}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`;
+			const ids = dependents.map((entry) => entry.taskId).join(", ");
+			const idsZh = dependents.map((entry) => entry.taskId).join("、");
+			return {
+				en: `refusing to ${verb.en} ${taskId}: ${dependents.length} dependent worktree(s) still use it as baseline and merge target (${ids}). Merge or drop those dependents first, otherwise they lose their baseline branch and can never be merged again.`,
+				zh: `拒绝${verb.zh} ${taskId}：仍有 ${dependents.length} 个下级工作树以它为基线与合并目标（${idsZh}）。请先将这些下级合入或丢弃，否则它们会失去基线分支、再也无法合并。`,
+			};
 		}
 		return this.unknownBaselineRefusal(list.find((entry) => entry.taskId === taskId), verb, list);
 	}
@@ -360,16 +400,21 @@ export class WorktreeCoordinator {
 	 */
 	private unknownBaselineRefusal(
 		record: WorktreeRecord | undefined,
-		verb: string,
+		verb: BilingualMessage,
 		records: readonly WorktreeRecord[],
-	): string | undefined {
+	): BilingualMessage | undefined {
 		if (!record || !isDepartmentWorktree(record)) return undefined;
 		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
 		const unknowns = records.filter(
 			(entry) => entry.taskId !== record.taskId && entry.base === "" && stateOf(entry) === stateOf(record),
 		);
 		if (unknowns.length === 0) return undefined;
-		return `拒绝${verb} ${record.taskId}：同一状态目录还有 ${unknowns.length} 项工作树缺少基线记录（${unknowns.map((entry) => entry.taskId).join("、")}），无法确认它们是否以下级身份依赖该部门分支；请先恢复 worktree 索引（或逐项核对后单独处理），否则这些下级会永久失去基线分支与合并目标。`;
+		const ids = unknowns.map((entry) => entry.taskId).join(", ");
+		const idsZh = unknowns.map((entry) => entry.taskId).join("、");
+		return {
+			en: `refusing to ${verb.en} ${record.taskId}: ${unknowns.length} worktree record(s) in the same state directory are missing their baseline (${ids}), so it cannot be confirmed whether they depend on this department branch as dependents. Restore the worktree index first (or review and handle them one by one), otherwise those dependents permanently lose their baseline branch and merge target.`,
+			zh: `拒绝${verb.zh} ${record.taskId}：同一状态目录还有 ${unknowns.length} 项工作树缺少基线记录（${idsZh}），无法确认它们是否以下级身份依赖该部门分支；请先恢复 worktree 索引（或逐项核对后单独处理），否则这些下级会永久失去基线分支与合并目标。`,
+		};
 	}
 
 	/**
@@ -381,7 +426,7 @@ export class WorktreeCoordinator {
 	 * 已交卷待验收（`pending_review` 且 `reportedDone`）的行不算凭据：交付登记与收尾是两步，任一步被
 	 * 跳过都会留下残留 `run`（如返工轮尚未起跑就收到 `report(done)`），它一旦被当凭据就会永久拒绝验收。
 	 */
-	private executionClaimRefusal(taskId: string): string | undefined {
+	private executionClaimRefusal(taskId: string): BilingualMessage | undefined {
 		const row = readTaskLedger(this.paths).get(taskId);
 		if (!row) return undefined;
 		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
@@ -390,27 +435,42 @@ export class WorktreeCoordinator {
 		// 交卷登记已落盘（待验收 / reportedDone）但 run 还在：`settleDeliveredReport` 的收尾（重命名报告、摘 run）
 		// 可能在另一个前台或刚要发生。这不是「仍在执行」，而是随时会结束的发布窗口，文案必须可重试。
 		if (row.reportedDone === true || row.state === "pending_review") {
-			return `任务 ${taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`;
+			return {
+				en: `the delivery report for task ${taskId} is being published${where ? ` (the execution claim still holds ${where})` : ""}; this window usually ends instantly. Retry the review/clean-up shortly; if it persists, check with worktree show and the task state whether the report and the submission actually landed.`,
+				zh: `任务 ${taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`,
+			};
 		}
-		return `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`;
+		return {
+			en: `task ${taskId} is not finished yet${where ? ` (the execution claim still holds ${where})` : ""}. Resume the original session to continue the task, or stop it first.`,
+			zh: `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`,
+		};
 	}
 
-	private discardValidityRefusal(record: WorktreeRecord): string | undefined {
+	private discardValidityRefusal(record: WorktreeRecord): BilingualMessage | undefined {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
 		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
 		const unknownBaseline = record.base === "" || validity.unknownBaseline === true;
-		const why = unknownBaseline
-			? `无法确认该目录是否还有未合入内容（${validity.reason}），恢复基线记录后可重新判定`
-			: `隔离目录仍有未合入有效内容（${validity.reason}）`;
-		return `拒绝丢弃 ${record.taskId}：${why}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`;
+		const whyEn = unknownBaseline
+			? `cannot confirm whether this directory still holds unmerged content (${validity.reason}); restore the baseline record to re-evaluate`
+			: `the isolation directory still holds valid unmerged content (${validity.reason})`;
+		const whyZh = unknownBaseline
+			? `无法确认该目录是否还有未合入内容（${validity.reasonZh ?? validity.reason}），恢复基线记录后可重新判定`
+			: `隔离目录仍有未合入有效内容（${validity.reasonZh ?? validity.reason}）`;
+		return {
+			en: `refusing to drop ${record.taskId}: ${whyEn}. Check it with worktree show first; to really discard it, boss must pass force: true (or run /steward worktree drop ${record.taskId} --force).`,
+			zh: `拒绝丢弃 ${record.taskId}：${whyZh}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`,
+		};
 	}
 
-	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): string | undefined {
+	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): BilingualMessage | undefined {
 		// 是否合入根主分支必须用与实际 merge 同源的 canonical target 判定：
 		// 旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍属根目标，不得误当嵌套部门而跳过主目录写者互斥。
 		if (isNested || !options.mainWriter) return undefined;
-		return `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`;
+		return {
+			en: `member ${options.mainWriter} is running a write task in the main directory; concurrent worktree merges are forbidden (they would destroy that working state or pollute change attribution). Wait for that task to finish before merging.`,
+			zh: `成员 ${options.mainWriter} 正在主目录执行写任务，禁止并发合并 worktree（以免破坏其工作区现场或污染改动归因）；请等该任务完成后再合并。`,
+		};
 	}
 
 	/**
@@ -423,7 +483,11 @@ export class WorktreeCoordinator {
 	 *   （因此没有账本写入、没有返工消息）；
 	 * - 目录被合并/丢弃/验收独占时同样当场拒绝，不排队等待。
 	 */
-	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
+	withReusedWorktree<T>(
+		taskId: string,
+		expected: WorktreeRecord,
+		run: () => T,
+	): { ok: true; value: T } | { ok: false; reason: string; reasonZh: string } {
 		const lockPath = worktreeLockFile(expected.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: () => void;
 		try {
@@ -432,7 +496,8 @@ export class WorktreeCoordinator {
 			if (error instanceof ProjectBusyError) {
 				return {
 					ok: false,
-					reason: `原任务的隔离目录正在被合并、丢弃或验收占用（${expected.path}），本轮返工未登记、未发出。请等该操作结束或稍后重试。`,
+					reason: `the isolation directory of the previous task is occupied by a merge, drop or review (${expected.path}); this rework round was neither registered nor sent. Wait for that operation to finish or retry shortly.`,
+					reasonZh: `原任务的隔离目录正在被合并、丢弃或验收占用（${expected.path}），本轮返工未登记、未发出。请等该操作结束或稍后重试。`,
 				};
 			}
 			throw error;
@@ -442,7 +507,8 @@ export class WorktreeCoordinator {
 			if (!current || current.path !== expected.path || current.createdAt !== expected.createdAt || !existsSync(expected.path)) {
 				return {
 					ok: false,
-					reason: `原任务的 worktree 已不存在或已被替换（${expected.path}），本轮返工未登记、未发出。请重新派活，或先恢复该隔离目录。`,
+					reason: `the worktree of the previous task is gone or was replaced (${expected.path}); this rework round was neither registered nor sent. Assign the task again, or restore that isolation directory first.`,
+					reasonZh: `原任务的 worktree 已不存在或已被替换（${expected.path}），本轮返工未登记、未发出。请重新派活，或先恢复该隔离目录。`,
 				};
 			}
 			return { ok: true, value: run() };
@@ -452,8 +518,11 @@ export class WorktreeCoordinator {
 	}
 
 	/** 驻留成员在途的统一文案：源记录与 targetDir 对应记录共用，保证 merge/drop 判据同源。 */
-	private residentHoldersNote(activeHolders: string[], verb: string): string {
-		return `驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb}，避免中断在途会话。`;
+	private residentHoldersNote(activeHolders: string[], verb: BilingualMessage): BilingualMessage {
+		return {
+			en: `resident member(s) ${activeHolders.join(", ")} are still running or waiting. Wait until they are idle before ${verb.en}, to avoid interrupting live sessions.`,
+			zh: `驻留成员 ${activeHolders.join("、")} 仍在执行或等待中。请等其空闲（idle）后再${verb.zh}，避免中断在途会话。`,
+		};
 	}
 
 	/**
@@ -483,7 +552,7 @@ export class WorktreeCoordinator {
 			 */
 			requester?: string;
 		} = {},
-	): string | undefined {
+	): BilingualMessage | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
 		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
@@ -494,7 +563,7 @@ export class WorktreeCoordinator {
 				...(options.targetDir ? { targetDir: options.targetDir } : {}),
 				...(options.strategy ? { strategy: options.strategy } : {}),
 			});
-			if (!resolved.ok) return resolved.reason;
+			if (!resolved.ok) return { en: resolved.reason, zh: resolved.reasonZh ?? resolved.reason };
 			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
 			// 嵌套合并会就地改写 targetDir 目录；目标若是受管部门工作树，必须与 drop 同一驻留判据：
@@ -512,8 +581,9 @@ export class WorktreeCoordinator {
 			if (isDepartmentWorktree(record)) {
 				const activeHolders = activeHoldersOf(record.path);
 				if (activeHolders.length > 0) {
-					const verb = action === "merge" ? "合并" : "丢弃";
-					return `拒绝${verb} ${taskId}：${this.residentHoldersNote(activeHolders, verb)}`;
+					const verb = action === "merge" ? MERGE_VERB : DROP_VERB;
+					const note = this.residentHoldersNote(activeHolders, verb);
+					return { en: `refusing to ${verb.en} ${taskId}: ${note.en}`, zh: `拒绝${verb.zh} ${taskId}：${note.zh}` };
 				}
 			}
 			if (
@@ -525,11 +595,15 @@ export class WorktreeCoordinator {
 				// 发起人自身不是「他人驻留」：部长自合并由其同步发起且正等待回执，不会与自己并发写目录。
 				const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
 				if (otherHolders.length > 0) {
-					return `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${this.residentHoldersNote(otherHolders, "合并")}`;
+					const note = this.residentHoldersNote(otherHolders, MERGE_VERB);
+					return {
+						en: `refusing to merge ${taskId}: the merge target ${targetRecord.taskId} (${targetRecord.path}) ${note.en}`,
+						zh: `拒绝合并 ${taskId}：合并目标 ${targetRecord.taskId}（${targetRecord.path}）${note.zh}`,
+					};
 				}
 			}
 		}
-		const dependents = this.dependentsRefusal(taskId, action === "merge" ? "合并" : "丢弃");
+		const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
 		if (dependents) return dependents;
 		if (action === "drop" && !options.force) return this.discardValidityRefusal(record);
 		return undefined;
@@ -544,7 +618,7 @@ export class WorktreeCoordinator {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		run: () => { ok: boolean; message: string },
+		run: () => { ok: boolean; message: string; messageZh?: string },
 		options: {
 			force?: boolean;
 			mainWriter?: string;
@@ -555,7 +629,7 @@ export class WorktreeCoordinator {
 			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
-	): Promise<{ ok: boolean; message: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const prev = this.settleChain;
 		let release!: () => void;
 		this.settleChain = new Promise<void>((resolve) => {
@@ -574,7 +648,7 @@ export class WorktreeCoordinator {
 	private async executeSettleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		run: () => { ok: boolean; message: string },
+		run: () => { ok: boolean; message: string; messageZh?: string },
 		options: {
 			force?: boolean;
 			mainWriter?: string;
@@ -584,28 +658,41 @@ export class WorktreeCoordinator {
 			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
-	): Promise<{ ok: boolean; message: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const refusal = this.precheckSettle(taskId, action, options);
-		if (refusal) return { ok: false, message: refusal };
+		if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 		const record = this.worktreeOf(taskId);
 		const holders = record && isDepartmentWorktree(record) ? this.holdersOf(record.path) : [];
 		const released: string[] = [];
 		for (const member of holders) {
 			const warn = await this.releaseWorktree(member);
 			if (warn) {
-				const restoreNote = record ? await this.rebindHolders(released, taskId, options.shouldRebind) : "";
-				return { ok: false, message: `${action === "merge" ? "合并" : "清理"}前释放工作树占用失败：${warn}${restoreNote}` };
+				const restore = record
+					? await this.rebindHolders(released, taskId, options.shouldRebind)
+					: { en: "", zh: "" };
+				const verb = action === "merge" ? MERGE_VERB : DROP_VERB;
+				return {
+					ok: false,
+					message: `failed to release the worktree claim before ${verb.en}: ${warn}${restore.en}`,
+					messageZh: `${verb.zh}前释放工作树占用失败：${warn}${restore.zh}`,
+				};
 			}
 			released.push(member);
 		}
 		const result = run();
 		if (released.length === 0) return result;
-		const restoreNote = await this.rebindHolders(released, taskId, options.shouldRebind);
+		const restore = await this.rebindHolders(released, taskId, options.shouldRebind);
 		// 成功不等于现场已清理：零提交 squash、被忽略的交付物、`strategy: "no-ff"` 保留历史都会留下目录与分支。
 		// 此时把部长静默挪回主目录会让它在根仓直写（manager 守卫生效）时无从下手，回执也必须交代归属。
 		const rebound = released.filter((member) => this.boundWorktrees.has(member));
-		const reboundNote = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
-		return { ...result, message: `${result.message}${reboundNote}${restoreNote}` };
+		const reboundEn = rebound.length > 0 ? `\nThe worktree was kept and the resident members were rebound: ${rebound.join(", ")}` : "";
+		const reboundZh = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
+		const messageZh = `${result.messageZh ?? ""}${reboundZh}${restore.zh}`;
+		return {
+			...result,
+			message: `${result.message}${reboundEn}${restore.en}`,
+			...(messageZh === "" ? {} : { messageZh }),
+		};
 	}
 
 	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
@@ -613,10 +700,10 @@ export class WorktreeCoordinator {
 		members: string[],
 		taskId: string,
 		shouldRebind?: (member: string, record: WorktreeRecord) => boolean,
-	): Promise<string> {
-		if (members.length === 0) return "";
+	): Promise<BilingualMessage> {
+		if (members.length === 0) return { en: "", zh: "" };
 		const record = this.worktreeOf(taskId);
-		if (!record || !existsSync(record.path)) return "";
+		if (!record || !existsSync(record.path)) return { en: "", zh: "" };
 		const warnings: string[] = [];
 		for (const member of members) {
 			if (this.boundWorktrees.has(member)) continue;
@@ -625,8 +712,11 @@ export class WorktreeCoordinator {
 			if (warn) warnings.push(`${member}：${warn}`);
 		}
 		return warnings.length > 0
-			? `\n[提示] 未能把驻留成员恢复到 ${record.path}，需其重新调 worktree({ action: "init" })：\n${warnings.join("\n")}`
-			: "";
+			? {
+					en: `\n[note] could not restore the resident members to ${record.path}; they need to call worktree({ action: "init" }) again:\n${warnings.join("\n")}`,
+					zh: `\n[提示] 未能把驻留成员恢复到 ${record.path}，需其重新调 worktree({ action: "init" })：\n${warnings.join("\n")}`,
+				}
+			: { en: "", zh: "" };
 	}
 
 	worktreeList(): WorktreeRecord[] {
@@ -670,11 +760,17 @@ export class WorktreeCoordinator {
 		department: string,
 		team: Team,
 		options: { owner?: string; assigner?: string } = {},
-	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string } {
+	):
+	| { ok: true; record: WorktreeRecord; created: boolean; message: string; messageZh?: string }
+	| { ok: false; message: string; messageZh?: string } {
 		const name = department.trim();
-		if (!name) return { ok: false, message: "部门名不能为空，无法建立部门主分支。" };
+		if (!name) {
+			return { ok: false, ...msg("the department name is empty; cannot create a department main branch.", "部门名不能为空，无法建立部门主分支。") };
+		}
 		const repo = repoRoot(this.cwd);
-		if (!repo) return { ok: false, message: "当前目录不是 git 仓库，无需建立部门主分支。" };
+		if (!repo) {
+			return { ok: false, ...msg("the current directory is not a git repository; no department main branch is needed.", "当前目录不是 git 仓库，无需建立部门主分支。") };
+		}
 		const existing = this.departmentWorktreeOf(name);
 		if (existing) {
 			if (existsSync(existing.path)) {
@@ -682,7 +778,10 @@ export class WorktreeCoordinator {
 					ok: true,
 					record: existing,
 					created: false,
-					message: `部门「${name}」主分支已就绪：${existing.branch}（基线 ${existing.base || "未知"}，目录 ${existing.path}）`,
+					...msg(
+						`the "${name}" department main branch is ready: ${existing.branch} (baseline ${existing.base || "unknown"}, dir ${existing.path})`,
+						`部门「${name}」主分支已就绪：${existing.branch}（基线 ${existing.base || "未知"}，目录 ${existing.path}）`,
+					),
 				};
 			}
 			// 索引仍在但工作树目录已失联：在独占锁内复核状态——
@@ -698,7 +797,10 @@ export class WorktreeCoordinator {
 						ok: true,
 						record: current,
 						created: false,
-						message: `部门「${name}」主分支已就绪：${current.branch}（基线 ${current.base || "未知"}，目录 ${current.path}）`,
+						...msg(
+							`the "${name}" department main branch is ready: ${current.branch} (baseline ${current.base || "unknown"}, dir ${current.path})`,
+							`部门「${name}」主分支已就绪：${current.branch}（基线 ${current.base || "未知"}，目录 ${current.path}）`,
+						),
 					};
 				}
 				if (current) {
@@ -706,29 +808,44 @@ export class WorktreeCoordinator {
 					if (dependents.length > 0) {
 						return {
 							ok: false,
-							message: `部门「${name}」主分支目录已不存在（${current.path}），但仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），无法直接重建；请先处理这些下级工作树后再重建或清理。`,
+							...msg(
+								`the "${name}" department main branch directory is gone (${current.path}) but ${dependents.length} dependent worktrees still use it as their baseline (${dependents.map((entry) => entry.taskId).join(", ")}); cannot rebuild directly — handle those dependent worktrees first, then rebuild or clean up.`,
+								`部门「${name}」主分支目录已不存在（${current.path}），但仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），无法直接重建；请先处理这些下级工作树后再重建或清理。`,
+							),
 						};
 					}
 					const validity = inspectWorktreeValidity(current);
 					if (validity.valid) {
 						return {
 							ok: false,
-							message: `部门「${name}」主分支目录已不存在（${current.path}），但分支 ${current.branch || "(无分支)"} 仍保留有效状态（${validity.reason}），为防止丢失改动已拒绝覆盖重建；请先核对分支后手动恢复，或确认废弃后执行 worktree drop ${current.taskId} --force。`,
+							...msg(
+								`the "${name}" department main branch directory is gone (${current.path}) but branch ${current.branch || "(no branch)"} still holds valid state (${validity.reason}); refusing to overwrite-rebuild to avoid losing changes — verify the branch and restore manually, or run worktree drop ${current.taskId} --force after confirming it is obsolete.`,
+								`部门「${name}」主分支目录已不存在（${current.path}），但分支 ${current.branch || "(无分支)"} 仍保留有效状态（${validity.reason}），为防止丢失改动已拒绝覆盖重建；请先核对分支后手动恢复，或确认废弃后执行 worktree drop ${current.taskId} --force。`,
+							),
 						};
 					}
 					const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
 					if (!cleaned.ok) {
 						return {
 							ok: false,
-							message: `部门「${name}」主分支目录已不存在（${current.path}），且清理失联记录失败：${cleaned.reason ?? "未知原因"}`,
+							...msg(
+								`the "${name}" department main branch directory is gone (${current.path}) and cleaning up the stale record failed: ${cleaned.reason ?? "unknown reason"}`,
+								`部门「${name}」主分支目录已不存在（${current.path}），且清理失联记录失败：${cleaned.reason ?? "未知原因"}`,
+							),
 						};
 					}
 				}
 			} catch (error) {
-				const reason = error instanceof ProjectBusyError
-					? `部门「${name}」主分支工作树 ${existing.taskId} 正在被使用或清理，稍后再试。`
-					: (error as Error).message;
-				return { ok: false, message: reason };
+				if (error instanceof ProjectBusyError) {
+					return {
+						ok: false,
+						...msg(
+							`the "${name}" department main branch worktree ${existing.taskId} is busy or being cleaned up; retry later.`,
+							`部门「${name}」主分支工作树 ${existing.taskId} 正在被使用或清理，稍后再试。`,
+						),
+					};
+				}
+				return { ok: false, message: (error as Error).message };
 			} finally {
 				release?.();
 			}
@@ -759,7 +876,10 @@ export class WorktreeCoordinator {
 				ok: true,
 				record,
 				created: true,
-				message: `已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
+				...msg(
+					`created the main branch ${record.branch} for department "${name}" (baseline ${record.base}, dir ${record.path})`,
+					`已为部门「${name}」建立主分支 ${record.branch}（基线 ${record.base}，目录 ${record.path}）`,
+				),
 			};
 		} catch (error) {
 			// 走到这里说明调用前还没有就绪记录：此刻重新读到的就绪部门树必然来自并发赢家（另一个前台/进程正在
@@ -770,17 +890,26 @@ export class WorktreeCoordinator {
 					ok: true,
 					record: raced,
 					created: false,
-					message: `部门「${name}」主分支已由并发进程建成就绪：${raced.branch}（目录 ${raced.path}）`,
+					...msg(
+						`the "${name}" department main branch is already ready (created by a concurrent process): ${raced.branch} (dir ${raced.path})`,
+						`部门「${name}」主分支已由并发进程建成就绪：${raced.branch}（目录 ${raced.path}）`,
+					),
 				};
 			}
-			return { ok: false, message: `建立部门「${name}」主分支失败：${(error as Error).message}` };
+			return {
+				ok: false,
+				...msg(`failed to create the "${name}" department main branch: ${(error as Error).message}`, `建立部门「${name}」主分支失败：${(error as Error).message}`),
+			};
 		}
 	}
 
 	/** 拉齐上级基线分支最新提交到目标工作树（常用于部门主分支自解上级前进冲突）。 */
-	syncWorktree(taskId: string, options: { fromBranch?: string } = {}): { ok: boolean; alreadyUpToDate?: boolean; message: string } {
+	syncWorktree(
+		taskId: string,
+		options: { fromBranch?: string } = {},
+	): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `未找到工作树：${taskId}` };
+		if (!record) return { ok: false, ...msg(`worktree not found: ${taskId}`, `未找到工作树：${taskId}`) };
 		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		const gitLockPath = worktreeGitLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
@@ -792,33 +921,50 @@ export class WorktreeCoordinator {
 			releaseGit = acquireWorktreeLock(gitLockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path) {
-				return { ok: false, message: `工作树 ${taskId} 记录已变化，请刷新后重试。` };
+				return { ok: false, ...msg(`worktree ${taskId} record has changed; refresh and retry.`, `工作树 ${taskId} 记录已变化，请刷新后重试。`) };
 			}
 			const synced = syncWorktree(current, options);
 			if (!synced.ok) {
-				const conflicts = synced.conflicting?.length ? `\n冲突文件：\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+				const conflicts = synced.conflicting?.length
+					? `\nconflicting files:\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}`
+					: "";
+				const conflictsZh = synced.conflicting?.length
+					? `\n冲突文件：\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}`
+					: "";
 				return {
 					ok: false,
-					message: `同步上级基线 ${synced.fromBranch ?? current.base} 失败，现场保留在 ${current.path}：\n${synced.reason ?? "未知原因"}${conflicts}`,
+					...msg(
+						`failed to sync the upstream baseline ${synced.fromBranch ?? current.base}; the worktree is kept at ${current.path}:\n${synced.reason ?? "unknown reason"}${conflicts}`,
+						`同步上级基线 ${synced.fromBranch ?? current.base} 失败，现场保留在 ${current.path}：\n${synced.reasonZh ?? synced.reason ?? "未知原因"}${conflictsZh}`,
+					),
 				};
 			}
 			if (synced.alreadyUpToDate) {
 				return {
 					ok: true,
 					alreadyUpToDate: true,
-					message: `${current.branch} 已包含上级基线 ${synced.fromBranch} 的全部最新提交（${synced.commit ?? "HEAD"}），无需同步。`,
+					...msg(
+						`${current.branch} already contains all the latest commits of the upstream baseline ${synced.fromBranch} (${synced.commit ?? "HEAD"}); no sync needed.`,
+						`${current.branch} 已包含上级基线 ${synced.fromBranch} 的全部最新提交（${synced.commit ?? "HEAD"}），无需同步。`,
+					),
 				};
 			}
 			return {
 				ok: true,
 				alreadyUpToDate: false,
-				message: `已将上级基线 ${synced.fromBranch} 最新提交同步至 ${current.branch}（${synced.commit ?? "?"}，目录 ${current.path}）。`,
+				...msg(
+					`synced ${current.branch} to the latest commits of the upstream baseline ${synced.fromBranch} (${synced.commit ?? "?"}, dir ${current.path}).`,
+					`已将上级基线 ${synced.fromBranch} 最新提交同步至 ${current.branch}（${synced.commit ?? "?"}，目录 ${current.path}）。`,
+				),
 			};
 		} catch (error) {
-			const message = error instanceof ProjectBusyError
-				? `工作树 ${taskId} 正在被验收合并、同步或清理，稍后再试。`
-				: (error as Error).message;
-			return { ok: false, message };
+			if (error instanceof ProjectBusyError) {
+				return {
+					ok: false,
+					...msg(`worktree ${taskId} is being reviewed/merged, synced or cleaned up; retry later.`, `工作树 ${taskId} 正在被验收合并、同步或清理，稍后再试。`),
+				};
+			}
+			return { ok: false, message: (error as Error).message };
 		} finally {
 			releaseGit?.();
 			release?.();
@@ -862,13 +1008,34 @@ export class WorktreeCoordinator {
 		return undefined;
 	}
 
-	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
+	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string } {
 		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）` };
-		if (!existsSync(record.path)) return { ok: false, message: `checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。` };
+		if (!record) {
+			return {
+				ok: false,
+				...msg(`task ${taskId} has no isolated checkout (it may be running in the main directory)`, `任务 ${taskId} 没有隔离 checkout（它可能就在主目录跑的）`),
+			};
+		}
+		if (!existsSync(record.path)) {
+			return {
+				ok: false,
+				...msg(
+					`the checkout is gone from ${record.path}; the remaining branch ${record.branch} can be inspected or dropped separately.`,
+					`checkout 已不在 ${record.path}，剩余分支 ${record.branch} 可以单独检查或丢弃。`,
+				),
+			};
+		}
 		const stat = mergeStat(record.path, reviewBaseOf(record));
-		const tag = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
-		return { ok: true, message: `worktree: ${record.path}${tag}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summary}`, diff: stat.diff };
+		const tag = isDepartmentWorktree(record) && record.department ? ` [department main branch: ${record.department}]` : "";
+		const tagZh = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
+		return {
+			ok: true,
+			...msg(
+				`worktree: ${record.path}${tag}\nbranch: ${record.branch} (baseline ${record.base || "unknown"})\n${stat.summary}`,
+				`worktree: ${record.path}${tagZh}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summaryZh}`,
+			),
+			diff: stat.diff,
+		};
 	}
 
 	/** 查找合并目标对应的受管工作树（合入根仓库时返回 undefined）。 */
@@ -891,18 +1058,18 @@ export class WorktreeCoordinator {
 	mergeWorktree(
 		taskId: string,
 		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
-	): { ok: boolean; message: string } {
+	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
 		// 无记录时直接明说没有隔离 checkout，不再用「有无 targetDir/parentPath」的旧分类兜底判目标。
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
 		const resolved = resolveMergeTarget(record, {
 			...(options.targetDir ? { targetDir: options.targetDir } : {}),
 			...(options.strategy ? { strategy: options.strategy } : {}),
 		});
-		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		if (!resolved.ok) return { ok: false, ...msg(resolved.reason, resolved.reasonZh) };
 		const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
-		if (writer) return { ok: false, message: writer };
-		return this.reviewWorktree(taskId, "合并", (record) => {
+		if (writer) return { ok: false, ...msg(writer.en, writer.zh) };
+		return this.reviewWorktree(taskId, MERGE_VERB, (record) => {
 			// 嵌套合并（如子任务/子部门 → 父部门主分支）期间，对目标工作树再加一把 shared 锁：
 			// - 与驻留该目录的部长 shared 锁兼容；
 			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
@@ -920,7 +1087,10 @@ export class WorktreeCoordinator {
 					if (error instanceof ProjectBusyError) {
 						return {
 							ok: false,
-							message: `合并目标工作树 ${targetRecord.taskId} 正在被验收合并、同步或清理，稍后再试。`,
+							...msg(
+								`the merge target worktree ${targetRecord.taskId} is being reviewed/merged, synced or cleaned up; retry later.`,
+								`合并目标工作树 ${targetRecord.taskId} 正在被验收合并、同步或清理，稍后再试。`,
+							),
 						};
 					}
 					throw error;
@@ -931,7 +1101,10 @@ export class WorktreeCoordinator {
 					releaseTarget();
 					return {
 						ok: false,
-						message: `合并目标工作树 ${targetRecord.taskId} 记录已变化或已清理，请刷新后重试。`,
+						...msg(
+							`the merge target worktree ${targetRecord.taskId} record has changed or was cleaned up; refresh and retry.`,
+							`合并目标工作树 ${targetRecord.taskId} 记录已变化或已清理，请刷新后重试。`,
+						),
 					};
 				}
 			}
@@ -943,59 +1116,99 @@ export class WorktreeCoordinator {
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
-					const conflicts = merged.conflicting?.length ? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}` : "";
+					const conflicts = merged.conflicting?.length
+						? `\nconflicting files:\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}`
+						: "";
+					const conflictsZh = merged.conflicting?.length
+						? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}`
+						: "";
 					return {
 						ok: false,
-						message: `合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reason ?? "未知原因"}${conflicts}`,
+						...msg(
+							`merge failed; the worktree is kept at ${mergeDestination} (branch ${record.branch}, worktree ${record.path}):\n${merged.reason ?? "unknown reason"}${conflicts}`,
+							`合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reasonZh ?? merged.reason ?? "未知原因"}${conflictsZh}`,
+						),
 					};
 				}
 				// 零提交/未知都不得写成「已合并回（SHA）」，否则调用方会把旧 HEAD 当成这次新增的提交。
 				// 中性措辞：只说「本次没有创建新提交」；树内容相同或没有新提交都不能证明该分支历史已合入。
-				const mergeOutcome = merged.newCommit === true
-					? `已合并回 ${record.base}（${merged.commit ?? "?"}）`
-					: merged.newCommit === false
-						? `本次没有创建新提交（目标 HEAD ${merged.commit ?? "?"}），不能证明该分支历史已合入 ${record.base}`
-						: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`;
+				const mergeOutcome: BilingualMessage =
+					merged.newCommit === true
+						? {
+								en: `merged back into ${record.base} (${merged.commit ?? "?"})`,
+								zh: `已合并回 ${record.base}（${merged.commit ?? "?"}）`,
+							}
+						: merged.newCommit === false
+							? {
+									en: `no new commit was created this time (target HEAD ${merged.commit ?? "?"}); this does not prove the branch history was merged into ${record.base}`,
+									zh: `本次没有创建新提交（目标 HEAD ${merged.commit ?? "?"}），不能证明该分支历史已合入 ${record.base}`,
+								}
+							: {
+									en: `cannot confirm whether a new commit was created this time (target HEAD ${merged.commit ?? "unknown"})`,
+									zh: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`,
+								};
 				// 零提交合并虽然「成功」，却不代表分支的独有历史进了基线：空提交、净零改动或手工 squash
 				// 都会让 squash 无暂存差异，而 `base..HEAD` 仍留着未合入提交。此时必须保留现场。
 				// no-ff 成功（含已是祖先）独有提交数为 0，会正常清理；OID 读不到的未知态按合入已成功的真实凭据清理。
 				const unmergedCommits = merged.unmergedCommits;
 				const keepsUnmergedHistory = merged.newCommit === false && (unmergedCommits === undefined || unmergedCommits > 0);
 				// 被忽略交付物的统一回执口径：检测失败也要如实声明清单不完整，不能替用户断定「没有」。
-				const ignoredDelivery = (): string => {
+				const ignoredDelivery = (): BilingualMessage => {
 					const files = merged.ignored ?? [];
-					if (merged.ignoredOk === false) return "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。";
+					if (merged.ignoredOk === false) {
+						return {
+							en: "cannot detect ignored deliverables; the worktree is kept — the information below is not a complete delivery list.",
+							zh: "无法检测被忽略的交付物，已保留现场：以下信息不代表完整交付清单。",
+						};
+					}
 					const listed = files.map((file) => `- ${file}`).join("\n");
-					const head = `以下文件在被忽略的路径下，没有进入合并提交（共 ${files.length} 项${merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : ""}）：`;
-					return `${head}${listed ? `\n${listed}` : ""}`;
+					const more = merged.ignoredMore ? ` (${merged.ignoredMore} more not listed)` : "";
+					const moreZh = merged.ignoredMore ? `，另有 ${merged.ignoredMore} 项未列出` : "";
+					return {
+						en: `these files are under ignored paths and did not enter the merge commit (${files.length} in total${more}):${listed ? `\n${listed}` : ""}`,
+						zh: `以下文件在被忽略的路径下，没有进入合并提交（共 ${files.length} 项${moreZh}）：${listed ? `\n${listed}` : ""}`,
+					};
 				};
 				if (keepsUnmergedHistory) {
-					const basis = unmergedCommits === undefined
-						? "无法确认该分支是否仍有未合入提交（缺可信基线或查询失败），已保守保留"
-						: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`;
+					const basis: BilingualMessage =
+						unmergedCommits === undefined
+							? {
+									en: "cannot confirm whether the branch still has unmerged commits (missing trusted baseline or query failed); kept conservatively. ",
+									zh: "无法确认该分支是否仍有未合入提交（缺可信基线或查询失败），已保守保留",
+								}
+							: {
+									en: `the branch still has ${unmergedCommits} commits that are not in ${record.base} (a zero-commit squash does not carry this unique history); kept. `,
+									zh: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`,
+								};
 					// 保留现场同时也会挡住交付物取回：必须点名被忽略文件，否则 force drop 会连成果一起删。
 					const hasIgnored = shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] });
-					const delivery = hasIgnored
-						? `\n${ignoredDelivery()}\n这些交付物没有进入任何提交，drop 传 force: true 会连同它们一起删除；要取回请先从隔离目录移走。`
-						: "";
+					const delivery = hasIgnored ? ignoredDelivery() : undefined;
 					return {
 						ok: true,
-						message: `${mergeOutcome}。\n${basis}工作树与分支：${record.path}（分支 ${record.branch}）。${delivery}\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
+						...msg(
+							`${mergeOutcome.en}.\n${basis.en}worktree and branch: ${record.path} (branch ${record.branch}).${delivery ? `\n${delivery.en}\nthese deliverables entered no commit; dropping with force: true deletes them too — move them out of the isolation directory first.` : ""}\nNext: to keep this history use strategy: "no-ff"; once these commits can be discarded, drop with force: true.`,
+							`${mergeOutcome.zh}。\n${basis.zh}工作树与分支：${record.path}（分支 ${record.branch}）。${delivery ? `\n${delivery.zh}\n这些交付物没有进入任何提交，drop 传 force: true 会连同它们一起删除；要取回请先从隔离目录移走。` : ""}\n下一步：要保留这段历史可改用 strategy: "no-ff" 合入；确认这些提交可废弃后再 drop 并传 force: true。`,
+						),
 					};
 				}
 				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
+					const delivery = ignoredDelivery();
 					return {
 						ok: true,
-						message: `${mergeOutcome}。\n${ignoredDelivery()}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
+						...msg(
+							`${mergeOutcome.en}.\n${delivery.en}\nthe isolation directory is kept: ${record.path} (branch ${record.branch}). Move the files you need out, then retry merge; it cleans up once the retry succeeds and nothing is left to retrieve (not guaranteed after the baseline or branch state changes). If you only squashed before and the branch still carries unmerged commits, the retry keeps the worktree again: use strategy: "no-ff" to keep history, or pass force: true once these commits can be discarded.`,
+							`${mergeOutcome.zh}。\n${delivery.zh}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
+						),
 					};
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 				return {
 					ok: cleaned.ok,
-					message: cleaned.ok
-						? `${mergeOutcome}，worktree 与分支已清理。`
-						: `${mergeOutcome}，但清理没干净：${cleaned.reason ?? "未知"}`,
+					...msg(
+						cleaned.ok ? `${mergeOutcome.en}; the worktree and branch are cleaned up.` : `${mergeOutcome.en}, but cleanup was incomplete: ${cleaned.reason ?? "unknown"}`,
+						cleaned.ok ? `${mergeOutcome.zh}，worktree 与分支已清理。` : `${mergeOutcome.zh}，但清理没干净：${cleaned.reasonZh ?? cleaned.reason ?? "未知"}`,
+					),
 				};
 			} finally {
 				releaseTargetGit?.();
@@ -1004,19 +1217,31 @@ export class WorktreeCoordinator {
 		});
 	}
 
-	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string } {
+	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string; messageZh?: string } {
 		return this.reviewWorktree(
 			taskId,
-			"丢弃",
+			DROP_VERB,
 			(record) => {
 				if (!options.force) {
 					const refusal = this.discardValidityRefusal(record);
-					if (refusal) return { ok: false, message: refusal };
+					if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 				}
 				const cleaned = removeWorktree(record, { ...options, teamName: this.paths.teamName });
 				return cleaned.ok
-					? { ok: true, message: `已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）` }
-					: { ok: false, message: `清理失败（现场仍在 ${record.path}）：${cleaned.reason}` };
+					? {
+							ok: true,
+							...msg(
+								`dropped the isolated checkout of ${taskId} (branch ${record.branch || "none"})`,
+								`已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）`,
+							),
+						}
+					: {
+							ok: false,
+							...msg(
+								`cleanup failed (the worktree is still at ${record.path}): ${cleaned.reason}`,
+								`清理失败（现场仍在 ${record.path}）：${cleaned.reasonZh ?? cleaned.reason}`,
+							),
+						};
 			},
 			options,
 		);
@@ -1028,22 +1253,32 @@ export class WorktreeCoordinator {
 		dropped: number;
 		droppedIds: string[];
 		failed: string[];
+		/** `failed` 的迁移前中文原文（模型侧只取 `failed`）。 */
+		failedZh?: string[];
 		message: string;
+		messageZh?: string;
 	} {
 		// 由深到浅：先丢下级，父工作树才不会被「仍有下级依赖」拦住。
 		const records = deepestFirst(this.worktreeList());
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
+		const failedZh: string[] = [];
 		for (const record of records) {
 			// 仍有成员驻留（持有共享锁）的目录：批量清理要跳过并说清是谁占着，而不是把它报成一句「正在使用」的忙碌错误。
 			const holders = this.holdersOf(record.path);
 			if (holders.length > 0) {
-				failed.push(`${record.taskId}：仍有成员驻留该工作树（${holders.join("、")}），批量清理已跳过；请先让这些成员离开或用单条 drop 处理。`);
+				failed.push(
+					`${record.taskId}: members are still resident in this worktree (${holders.join(", ")}); batch cleanup skipped it — make them leave first or drop it individually.`,
+				);
+				failedZh.push(`${record.taskId}：仍有成员驻留该工作树（${holders.join("、")}），批量清理已跳过；请先让这些成员离开或用单条 drop 处理。`);
 				continue;
 			}
 			const res = this.discardWorktree(record.taskId, options);
 			if (res.ok) droppedIds.push(record.taskId);
-			else failed.push(`${record.taskId}：${res.message}`);
+			else {
+				failed.push(`${record.taskId}: ${res.message}`);
+				failedZh.push(`${record.taskId}：${res.messageZh ?? res.message}`);
+			}
 		}
 		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
 		if (options.force) {
@@ -1059,7 +1294,11 @@ export class WorktreeCoordinator {
 				dropped,
 				droppedIds,
 				failed,
-				message: `已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${failed.join("\n")}`,
+				...(failedZh.length > 0 ? { failedZh } : {}),
+				...msg(
+					`dropped ${dropped} items, but ${failed.length} items still failed to clean up:\n${failed.join("\n")}`,
+					`已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${(failedZh.length > 0 ? failedZh : failed).join("\n")}`,
+				),
 			};
 		}
 		return {
@@ -1067,28 +1306,38 @@ export class WorktreeCoordinator {
 			dropped,
 			droppedIds,
 			failed,
-			message: dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+			...(failedZh.length > 0 ? { failedZh } : {}),
+			...msg(
+				dropped > 0 ? `batch-dropped ${dropped} isolation directories/index entries and temporary branches` : "no isolation directories to clean up",
+				dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+			),
 		};
 	}
 
 	/** 异步批量丢弃全部隔离目录（由深到浅，先释放空闲常驻部长绑定再清理，避免部门主分支撞 ProjectBusyError）。 */
 	async settleAllWorktrees(
-		dropOne: (taskId: string) => Promise<{ ok: boolean; message: string }>,
+		dropOne: (taskId: string) => Promise<{ ok: boolean; message: string; messageZh?: string }>,
 		options: { force?: boolean } = {},
 	): Promise<{
 		ok: boolean;
 		dropped: number;
 		droppedIds: string[];
 		failed: string[];
+		failedZh?: string[];
 		message: string;
+		messageZh?: string;
 	}> {
 		const records = deepestFirst(this.worktreeList());
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
+		const failedZh: string[] = [];
 		for (const record of records) {
 			const res = await dropOne(record.taskId);
 			if (res.ok) droppedIds.push(record.taskId);
-			else failed.push(`${record.taskId}：${res.message}`);
+			else {
+				failed.push(`${record.taskId}: ${res.message}`);
+				failedZh.push(`${record.taskId}：${res.messageZh ?? res.message}`);
+			}
 		}
 		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
 		if (options.force) {
@@ -1104,7 +1353,11 @@ export class WorktreeCoordinator {
 				dropped,
 				droppedIds,
 				failed,
-				message: `已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${failed.join("\n")}`,
+				...(failedZh.length > 0 ? { failedZh } : {}),
+				...msg(
+					`dropped ${dropped} items, but ${failed.length} items still failed to clean up:\n${failed.join("\n")}`,
+					`已丢弃 ${dropped} 项，但仍有 ${failed.length} 项清理失败：\n${(failedZh.length > 0 ? failedZh : failed).join("\n")}`,
+				),
 			};
 		}
 		return {
@@ -1112,7 +1365,11 @@ export class WorktreeCoordinator {
 			dropped,
 			droppedIds,
 			failed,
-			message: dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+			...(failedZh.length > 0 ? { failedZh } : {}),
+			...msg(
+				dropped > 0 ? `batch-dropped ${dropped} isolation directories/index entries and temporary branches` : "no isolation directories to clean up",
+				dropped > 0 ? `已批量丢弃 ${dropped} 项隔离目录/索引及临时分支` : "没有待清理的隔离目录",
+			),
 		};
 	}
 
@@ -1137,8 +1394,10 @@ export class WorktreeCoordinator {
 		kept: Array<{ taskId: string; reason: string }>;
 		keptOrphanBranches: Array<{ branch: string; squashed: boolean }>;
 		failed: string[];
+		failedZh?: string[];
 		dryRun?: boolean;
 		message: string;
+		messageZh?: string;
 	} {
 		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
@@ -1147,13 +1406,14 @@ export class WorktreeCoordinator {
 		const prunedIds: string[] = [];
 		const prunedIdSet = new Set<string>();
 		let prunedLocks: string[] = [];
-		const kept: Array<{ taskId: string; reason: string }> = [];
+		const kept: Array<{ taskId: string; reason: string; reasonZh?: string }> = [];
 		const failed: string[] = [];
+		const failedZh: string[] = [];
 
 		for (const record of records) {
 			if (options.filter && !options.filter(record)) continue;
 			if (inFlightIds.has(record.taskId)) {
-				kept.push({ taskId: record.taskId, reason: "任务仍在执行中" });
+				kept.push({ taskId: record.taskId, reason: "the task is still running", reasonZh: "任务仍在执行中" });
 				continue;
 			}
 			const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
@@ -1168,17 +1428,21 @@ export class WorktreeCoordinator {
 				const claim = this.executionClaimRefusal(current.taskId);
 				if (claim) {
 					inFlightIds.add(current.taskId);
-					kept.push({ taskId: current.taskId, reason: "任务仍在执行中" });
+					kept.push({ taskId: current.taskId, reason: "the task is still running", reasonZh: "任务仍在执行中" });
 					continue;
 				}
 				const dependents = this.dependentWorktrees(current.taskId).filter((entry) => !prunedIdSet.has(entry.taskId));
 				if (dependents.length > 0) {
-					kept.push({ taskId: current.taskId, reason: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）` });
+					kept.push({
+						taskId: current.taskId,
+						reason: `still has dependent worktrees (${dependents.map((entry) => entry.taskId).join(", ")})`,
+						reasonZh: `仍有下级工作树依赖（${dependents.map((entry) => entry.taskId).join("、")}）`,
+					});
 					continue;
 				}
 				const validity = inspectWorktreeValidity(current);
 				if (validity.valid) {
-					kept.push({ taskId: current.taskId, reason: validity.reason });
+					kept.push({ taskId: current.taskId, reason: validity.reason, reasonZh: validity.reasonZh ?? validity.reason });
 					continue;
 				}
 				if (dryRun) {
@@ -1195,13 +1459,15 @@ export class WorktreeCoordinator {
 					}
 					release = undefined;
 				} else {
-					failed.push(`${current.taskId}：${cleaned.reason ?? "清理失败"}`);
+					failed.push(`${current.taskId}: ${cleaned.reason ?? "cleanup failed"}`);
+					failedZh.push(`${current.taskId}：${cleaned.reasonZh ?? cleaned.reason ?? "清理失败"}`);
 				}
 			} catch (error) {
 				if (error instanceof ProjectBusyError) {
-					kept.push({ taskId: record.taskId, reason: "隔离目录正在使用或验收中" });
+					kept.push({ taskId: record.taskId, reason: "the isolation directory is in use or under review", reasonZh: "隔离目录正在使用或验收中" });
 				} else {
-					failed.push(`${record.taskId}：${(error as Error).message}`);
+					failed.push(`${record.taskId}: ${(error as Error).message}`);
+					failedZh.push(`${record.taskId}：${(error as Error).message}`);
 				}
 			} finally {
 				release?.();
@@ -1238,38 +1504,58 @@ export class WorktreeCoordinator {
 			].sort();
 		}
 
-		const verb = dryRun ? "将清理" : "已清理";
+		const verb = dryRun ? "will prune" : "pruned";
+		const verbZh = dryRun ? "将清理" : "已清理";
 		const parts: string[] = [];
+		const partsZh: string[] = [];
 		if (prunedIds.length > 0) {
-			parts.push(`${verb} ${prunedIds.length} 项无效 worktree（${prunedIds.join("、")}）`);
+			parts.push(`${verb} ${prunedIds.length} invalid worktree(s) (${prunedIds.join(", ")})`);
+			partsZh.push(`${verbZh} ${prunedIds.length} 项无效 worktree（${prunedIds.join("、")}）`);
 		} else {
-			parts.push("没有可清理的无效 worktree");
+			parts.push("no invalid worktrees to prune");
+			partsZh.push("没有可清理的无效 worktree");
 		}
 		if (prunedBranches.length > 0) {
-			parts.push(`${verb} ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
+			parts.push(`${verb} ${prunedBranches.length} merged orphan branch(es) (${prunedBranches.join(", ")})`);
+			partsZh.push(`${verbZh} ${prunedBranches.length} 条已合入孤儿分支（${prunedBranches.join("、")}）`);
 		}
 		if (prunedLocks.length > 0) {
-			parts.push(`已回收 ${prunedLocks.length} 个无主陈旧 worktree 锁`);
+			parts.push(`reclaimed ${prunedLocks.length} orphaned stale worktree lock(s)`);
+			partsZh.push(`已回收 ${prunedLocks.length} 个无主陈旧 worktree 锁`);
 		}
 		if (kept.length > 0) {
-			parts.push(`保留 ${kept.length} 项有效/在途 worktree：\n${kept.map((item) => `- ${item.taskId}：${item.reason}`).join("\n")}`);
+			parts.push(`kept ${kept.length} valid/in-flight worktree(s):\n${kept.map((item) => `- ${item.taskId}: ${item.reason}`).join("\n")}`);
+			partsZh.push(
+				`保留 ${kept.length} 项有效/在途 worktree：\n${kept.map((item) => `- ${item.taskId}：${item.reasonZh ?? item.reason}`).join("\n")}`,
+			);
 		}
 		if (keptOrphanBranches.length > 0) {
 			const squashedCount = keptOrphanBranches.filter((item) => item.squashed).length;
 			const sqHint =
+				squashedCount > 0 && !options.includeSquashed
+					? ` (${squashedCount} of them have net changes already squashed into HEAD; pass --include-squashed to prune them after confirming)`
+					: "";
+			const sqHintZh =
 				squashedCount > 0 && !options.includeSquashed
 					? `（其中 ${squashedCount} 条净改动已 squash 合入 HEAD，确认后可用 --include-squashed 清理）`
 					: "";
 			const maxShow = 15;
 			const shown = keptOrphanBranches
 				.slice(0, maxShow)
+				.map((item) => `- ${item.branch}${item.squashed ? " [already squashed]" : " [not merged]"}`)
+				.join("\n");
+			const shownZh = keptOrphanBranches
+				.slice(0, maxShow)
 				.map((item) => `- ${item.branch}${item.squashed ? " [已 squash 合入]" : " [未合入]"}`)
 				.join("\n");
-			const more = keptOrphanBranches.length > maxShow ? `\n- … 另有 ${keptOrphanBranches.length - maxShow} 条未列出` : "";
-			parts.push(`保留 ${keptOrphanBranches.length} 条孤儿临时分支${sqHint}：\n${shown}${more}`);
+			const more = keptOrphanBranches.length > maxShow ? `\n- ... ${keptOrphanBranches.length - maxShow} more not listed` : "";
+			const moreZh = keptOrphanBranches.length > maxShow ? `\n- … 另有 ${keptOrphanBranches.length - maxShow} 条未列出` : "";
+			parts.push(`kept ${keptOrphanBranches.length} orphan temporary branch(es)${sqHint}:\n${shown}${more}`);
+			partsZh.push(`保留 ${keptOrphanBranches.length} 条孤儿临时分支${sqHintZh}：\n${shownZh}${moreZh}`);
 		}
 		if (failed.length > 0) {
-			parts.push(`清理失败 ${failed.length} 项：\n${failed.map((item) => `- ${item}`).join("\n")}`);
+			parts.push(`cleanup failed for ${failed.length} item(s):\n${failed.map((item) => `- ${item}`).join("\n")}`);
+			partsZh.push(`清理失败 ${failed.length} 项：\n${(failedZh.length > 0 ? failedZh : failed).map((item) => `- ${item}`).join("\n")}`);
 		}
 
 		return {
@@ -1280,34 +1566,41 @@ export class WorktreeCoordinator {
 			kept,
 			keptOrphanBranches,
 			failed,
+			...(failedZh.length > 0 ? { failedZh } : {}),
 			...(dryRun ? { dryRun: true } : {}),
-			message: dryRun ? `[演练未执行删除]\n${parts.join("\n")}` : parts.join("\n"),
+			...msg(
+				dryRun ? `[dry run: nothing was deleted]\n${parts.join("\n")}` : parts.join("\n"),
+				dryRun ? `[演练未执行删除]\n${partsZh.join("\n")}` : partsZh.join("\n"),
+			),
 		};
 	}
 
 	private reviewWorktree(
 		taskId: string,
-		verb: string,
-		review: (record: WorktreeRecord) => { ok: boolean; message: string },
+		verb: BilingualMessage,
+		review: (record: WorktreeRecord) => WorktreeReply,
 		options: { force?: boolean } = {},
-	): { ok: boolean; message: string } {
+	): WorktreeReply {
 		const record = this.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
 		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		try {
 			release = acquireWorktreeLock(lockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
-				return { ok: false, message: `任务 ${taskId} 的隔离记录已变化，请刷新后重试。` };
+				return {
+					ok: false,
+					...msg(`task ${taskId}'s isolation record has changed; refresh and retry.`, `任务 ${taskId} 的隔离记录已变化，请刷新后重试。`),
+				};
 			}
 			if (!options.force) {
 				const claim = this.executionClaimRefusal(taskId);
-				if (claim) return { ok: false, message: claim };
+				if (claim) return { ok: false, ...msg(claim.en, claim.zh) };
 			}
 			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
 			const dependents = this.dependentsRefusal(taskId, verb);
-			if (dependents) return { ok: false, message: dependents };
+			if (dependents) return { ok: false, ...msg(dependents.en, dependents.zh) };
 			const result = review(current);
 			if (
 				result.ok &&
@@ -1319,10 +1612,13 @@ export class WorktreeCoordinator {
 			}
 			return result;
 		} catch (error) {
-			const message = error instanceof ProjectBusyError
-				? `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`
-				: (error as Error).message;
-			return { ok: false, message };
+			if (error instanceof ProjectBusyError) {
+				return {
+					ok: false,
+					...msg(`the isolation directory of task ${taskId} is in use or under review; retry later.`, `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`),
+				};
+			}
+			return { ok: false, message: (error as Error).message };
 		} finally {
 			release?.();
 		}
