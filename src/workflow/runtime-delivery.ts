@@ -30,12 +30,12 @@ import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
 
-/** 回执实际去向：`delivered`=已交会话或已入缓冲，`handover`=收件人不可投递、已落部门交接簿，`unroutable`=连交接簿都写不进。 */
+/** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
 
 /**
- * 模型侧回执文案：runtime 组织调整/worktree 收口函数的返回值可能带 `messageZh`（人侧中文原文），
- * 进工具 `execute()` 前必须先剥离，否则模型上下文会出现中英双份回执。
+ * Model-facing receipt text: return values from runtime org changes / worktree closures may carry `messageZh` (the human-side Chinese original).
+ * It must be stripped before entering a tool `execute()`, otherwise the model context gets the receipt twice (English + Chinese).
  */
 function modelText(result: { message: string } & MessageZh): string {
 	return stripMessageZh(result).message;
@@ -50,12 +50,12 @@ interface ReceiptMeta {
 	settlesTask?: boolean;
 }
 
-/** 交付登记的锁内结果：只有 `registered` 才是「锁内确属发件人且已写盘」。 */
-// 登记成功的返回值只带路由需要的字段：锁内那份记录的路由信息（派活人/部门），不搬整行。
+/** In-lock result of the delivery registration: only `registered` means "in-lock, the sender really owned it and it is on disk". */
+	// The success value only carries routing fields: the in-lock record's routing info (assigner/department) is not copied wholesale.
 type DoneRegistration = { registered: false } | { registered: true; record: { assigner: string; assignerDepartment?: string } };
 
 /**
- * 协作通信、等待屏障、回执路由与成员事件处理控制器。
+ * Controller for collaboration messaging, wait barriers, receipt routing and member events.
  */
 export class DeliveryController {
 	private readonly host: RuntimeHost;
@@ -65,17 +65,17 @@ export class DeliveryController {
 	}
 
 	/**
-	 * 投递失败时把整段待投文本按原序塞回缓冲： boss 侧只消费合并后的正文（`flushFollowUps` 里
-	 * `mergeFollowUpTexts`），所以回填一条合成载荷就够了，内容与顺序都不丢。
+	 * On delivery failure, push the whole block of pending text back into the buffer in order: the boss side only consumes merged text (`mergeFollowUpTexts`
+	 * inside `flushFollowUps`), so refilling with one synthetic payload loses neither content nor order.
 	 *
-	 * 为什么不逐条塞回：steer 分支交出来的 `items` 通常已经攒到阈值，逐条回填会让 `count` 立刻
-	 * 再次 ≥ 阈值，下一条消息一到就又触发一次 steer，形成「失败 → 回填 → 又失败」的抖动。
-	 * 合成一条只让 `count` 记成 1（阈值计数失真，steer 触发被推迟），换取不丢件、不抖动。
+	 * Why not refill one by one: the `items` handed out by the steer branch are usually already at the threshold; refilling item by item would push `count`
+	 * back to >= threshold immediately, so the next message triggers another steer — the "fail → refill → fail again" flapping. A single synthetic
+	 * item records `count` as 1 (the threshold count becomes inaccurate and steer firing is delayed), in exchange for losing nothing and not flapping.
 	 */
 	private requeueBossPayload(payload: string): void {
 		const outcome = this.host.followUpBatcher.enqueue("boss", { text: payload });
-		// 极端边界：回填这一条正好把已有缓冲顶到阈值，`enqueue` 会把整队交出来。此时队列已空，
-		// 再把交出的合并文本塞回一条就只是 buffered（阈值 ≥ 2），内容与顺序仍然保真。
+		// Extreme edge: this refill pushes the existing buffer exactly to the threshold, so `enqueue` hands the whole queue out. The queue is empty then,
+		// and pushing the handed-out merged text back as one item is merely buffered (threshold >= 2): content and order still hold.
 		if (outcome.action === "steer") {
 			const again = this.host.followUpBatcher.enqueue("boss", { text: outcome.text });
 			if (again.action === "steer") this.host.options.onWarning?.(`boss 回执缓冲回填失败，已丢失：${clipText(outcome.text, 80, "")}`);
@@ -88,26 +88,26 @@ export class DeliveryController {
 			: this.host.config.bossDelivery;
 		if (mode === "steer") {
 			if (this.host.bossState === "running") {
-				// boss 正在执行当前回合时暂存多路 steer，在 turn_end 边界一次性合并注入，
-				// 避免多条 steer 逐条拆成多轮打断，且不引入额外延迟。
+				// While the boss is running the current turn, stash multi-way steers and inject them merged at the turn_end boundary,
+				// so several steers do not each break into their own turn, without adding latency.
 				this.host.steerBatcher.enqueue("boss", { text });
 				return;
 			}
 			const existing = this.host.steerBatcher.flush("boss");
 			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
-			// 配置成 steer 的这条投不出去也不能吞掉：降级留在缓冲里，等下一次 flush 走 queue。
+			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
 			if (this.host.options.deliverToBoss(payload, "steer") === false) this.requeueBossPayload(payload);
 			return;
 		}
 		if (this.host.bossState === "running") {
-			// 仅在 auto 模式下满 5 条自动升级 steer；用户显式配置 bossDelivery: "queue" 时严守 queue 不强行打断。
+			// Only auto mode upgrades to steer once 5 are batched; an explicit `bossDelivery: "queue"` is held to queue and never force-interrupted.
 			const outcome = this.host.followUpBatcher.enqueue(
 				"boss",
 				{ text },
 				{ allowSteer: this.host.config.bossDelivery === "auto" },
 			);
 			if (outcome.action === "steer") {
-				// 满 5 条升级为 steer 后同样进入 steerBatcher，与本轮其它 steer 合并并在 turn_end 一次性注入。
+				// After upgrading to steer at 5 items it also enters steerBatcher, merging with other steers of this turn and injecting once at turn_end.
 				for (const entry of outcome.items) {
 					this.host.steerBatcher.enqueue("boss", entry);
 				}
@@ -120,17 +120,17 @@ export class DeliveryController {
 		if (existingSteer) parts.push(existingSteer.text);
 		if (existingFollowUp) parts.push(existingFollowUp.text);
 		parts.push(text);
-		// 手写拼接与 `mergeFollowUpTexts` 同一分隔符；`existing*.text` 本身可能已是多次合并的结果。
+		// Manual concatenation uses the same separator as `mergeFollowUpTexts`; `existing*.text` may itself already be a merged result.
 		const payload = parts.join("\n\n---\n\n");
-		// 回填的是合成后的整段，而不是 `existing.items`：boss 侧只消费正文，拆开反而会打乱顺序、
-		// 让本次 `text` 单独的归属丢失。回填后缓冲里只有这一条，再 `flush` 时
-		// `mergeFollowUpTexts([{ text: payload }])` 对单元素就是原文 —— 不会叠出第二个 `---`。
+		// What is refilled is the merged block, not `existing.items`: the boss side only consumes the body; splitting it would shuffle order and
+		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
+		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
 		if (this.host.options.deliverToBoss(payload, "queue") === false) this.requeueBossPayload(payload);
 	}
 
 
-	// 投递闸门统一调 host 上的单一暂停归属判据（实现在 `src/workflow/runtime.ts`）：
-	// 这份判据不许有第二份副本，部长侧交接回放用的是同一个方法。
+	// The delivery gate calls the single paused-ownership predicate on host (implemented in `src/workflow/runtime.ts`):
+	// there must be no second copy of it — manager-side handover replay uses the same method.
 
 	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void {
 		if (owner === "boss") {
@@ -159,7 +159,7 @@ export class DeliveryController {
 			const outcome = this.host.followUpBatcher.enqueue(owner, item);
 			if (outcome.action === "steer") {
 				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => {
-					// `steer` 载荷可能已落地（reject 不保证未送达），再入交接簿就是重启后的重复回放。只留告警。
+					// The `steer` payload may already have landed (a reject does not guarantee non-delivery), and writing it again to the handover book would replay it twice after restart. Warn only.
 					this.noteUndelivered("部长 follow-up", owner, item.taskId);
 				});
 			}
@@ -168,7 +168,7 @@ export class DeliveryController {
 		const existing = this.host.followUpBatcher.flush(owner);
 		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
 		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => {
-			// 同上：只留一条可诊断告警，不写重复交接。
+			// Same as above: leave only one diagnosable warning, do not write a duplicate handover.
 			this.noteUndelivered("部长 follow-up", owner, item.taskId);
 		});
 	}
@@ -178,7 +178,7 @@ export class DeliveryController {
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
 		if (this.host.options.deliverToBoss(flushed.text, "steer") === false) {
-			// 投递失败降级回填到 followUpBatcher（单条合成载荷），确保不丢失且不会反复触发 steer 抖动。
+			// Delivery failure falls back to refilling followUpBatcher (one synthetic payload), guaranteeing nothing is lost and steer flapping never recurs.
 			this.requeueBossPayload(flushed.text);
 			return false;
 		}
@@ -188,9 +188,9 @@ export class DeliveryController {
 
 	flushFollowUps(owner: string): boolean {
 		if (owner === "boss") {
-			// boss 侧有三个来源：reload 带回来的重放队列（先）、未能赶上 turn_end 的 steer 缓冲（中）与常规 follow-up 缓冲（后）。
-			// 三者必须合成**一次**交付：常规队列的合并契约（`\n\n---\n\n` 拼接、一次投递）
-			// 对重放与兜底 steer 条目同样成立，拆成多条投递会把一次合并变成一个消息洪流。
+			// The boss side has three sources: the replay queue brought back by reload (first), steer buffered past turn_end (middle), and the regular follow-up buffer (last).
+			// All three must merge into **one** delivery: the merge contract of the regular queue (`\n\n---\n\n` joining, single delivery)
+			// holds for replay and fallback steer items too; splitting into several deliveries turns one merge into a message flood.
 			const replayed = this.host.takeReplayedBoss();
 			const steers = this.host.steerBatcher.flush("boss");
 			const flushed = this.host.followUpBatcher.flush("boss");
@@ -198,12 +198,12 @@ export class DeliveryController {
 			const deliveredItems = [...replayed, ...(steers?.items ?? []), ...(flushed?.items ?? [])];
 			const payload = mergeFollowUpTexts(deliveredItems);
 			const delivery: BossDelivery = steers ? "steer" : "queue";
-			// `deliverToBoss` 明确返回 false 才说明前台已不可达：此时各来源都要按原序回填，
-			// 否则出队的条目彻底丢失（旧实现无条件 return true 正是这个坑）。
+			// Only an explicit `false` from `deliverToBoss` means the front end is unreachable: all sources must then be refilled in order,
+			// otherwise dequeued items are lost for good (the old implementation always returning true was exactly this pitfall).
 			if (this.host.options.deliverToBoss(payload, delivery) === false) {
 				this.host.restoreReplayedBoss(replayed);
 				if (steers) for (const entry of steers.items) this.host.steerBatcher.enqueue("boss", entry);
-				// 回填时必须关闭自动 steer 阈值，否则 bossDelivery="queue" 攒满 >=5 条后第 5 次回填会把前 5 条直接删空丢弃。
+				// On refill the auto-steer threshold must be disabled, otherwise with bossDelivery="queue" the 5th refill after >=5 items would drop the first 5 for good.
 				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
 				return false;
 			}
@@ -239,7 +239,7 @@ export class DeliveryController {
 		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean } = {},
 	): void {
 		const barriers = this.host.waitBarriers;
-		// 无屏障，或既不紧急也不结单（如分类进不了本批的 rejected 走原路）→ 维持原投递语义。
+		// No barrier, or neither urgent nor settling (e.g. rejected items that cannot be classed into this batch keep the old path) → keep existing delivery semantics.
 		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
 			this.deliverBossDirect(text, urgent);
 			return;
@@ -258,8 +258,8 @@ export class DeliveryController {
 	}
 
 	/**
-	 * 检查 boss 当前是否有值得等待的在途事项（在途任务、运行/等待中的成员，或本轮刚发出的 talk）。
-	 * 无任何待等事项时禁止 wait，避免空挂定时器与无效唤醒循环。
+	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running/waiting members, or a talk sent in this turn).
+	 * Forbids wait when nothing is pending, avoiding an empty timer and useless wake-up loops.
 	 */
 	checkBossWait(
 		request: Pick<WaitRequest, "tasks" | "mode">,
@@ -273,8 +273,8 @@ export class DeliveryController {
 		}
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
 		if (requested?.length) {
-			// 与 armWaitBarrier 同口径：只认归自己所有的在途单，否则他人在途单先被放行、
-			// 再被 arm 剔除成 skipped，回执却称「均已结束」，与事实相反并诱导重复派活。
+			// Same rule as armWaitBarrier: only in-flight tasks owned by the caller count, otherwise someone else's in-flight tasks would be released first
+			// and then pruned by arm into skipped, while the receipt claims "all finished" — contrary to fact and inviting duplicate assignment.
 			const hasOwnActive = requested.some((id) => waitBarrierOwnedBy("boss", this.host.pending.get(id)));
 			if (!hasOwnActive) {
 				const stillInFlight = requested.some((id) => this.host.pending.has(id));
@@ -313,8 +313,8 @@ export class DeliveryController {
 	): { armed: boolean; skipped?: boolean; tracking: string[] } {
 		if (resolveWaitMode(request) !== "all") return { armed: false, tracking: [] };
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
-		// 显式 tasks 与无 tasks 兜底同口径：只汇聚归本人所有的在途单，
-		// 否则混进他人的在途单会让 remaining 永不归零，己方结清后仍空等满 1 小时。
+		// Explicit tasks and the no-tasks fallback use the same rule: only aggregate in-flight tasks owned by the caller,
+		// otherwise someone else's in-flight tasks keep `remaining` from ever reaching zero and the caller idles for the full hour after settling.
 		const ownedByOwner = (id: string) => waitBarrierOwnedBy(owner, this.host.pending.get(id));
 		const activeTaskIds = requested?.length
 			? requested.filter(ownedByOwner)
@@ -409,12 +409,12 @@ export class DeliveryController {
 	}
 
 	/**
-	 * 投递 promise 抛错后的唯一处置：只留一条可诊断告警，**不再往交接簿补一份同文**。
+	 * Sole handling for a rejected delivery promise: leave one diagnosable warning and **do not write a second copy into the handover book**.
 	 *
-	 * `pool.insert` 的 reject 不保证「没落地」（会话可能已收到、只是回执超时/管道断开）。旧实现
-	 * `insert(...).catch(() => queueHandover(...))` 在这种情况下会让同一条回执在交接簿里再躺一份，
-	 * 部长补任/重启回放时就成了同一条消息的第二次投递。落地与否无法从 reject 区分，所以这里既不
-	 * 谎报「已送达」，也不制造重复：只留一条指名收件人与工单的告警，以会话内实际消息与账本为准。
+	 * A reject from `pool.insert` does not guarantee "not delivered" (the session may have received it and only the receipt timed out or the pipe broke). The old
+	 * `insert(...).catch(() => queueHandover(...))` left the same receipt in the handover book as well, so a manager backfill or restart replay delivered it a second
+	 * time. Whether it landed cannot be told from the reject, so this neither claims "delivered" nor creates a duplicate: it leaves one warning naming the recipient
+	 * and the task, with the actual session message and the ledger as the source of truth.
 	 */
 	private noteUndelivered(what: string, route: string, taskId?: string): void {
 		this.host.onWarning(
@@ -431,8 +431,8 @@ export class DeliveryController {
 		const taskLabel = status.taskId ? ` (task ${status.taskId})` : "";
 		const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
 		if (route === "boss") this.host.planState.pushStall(text);
-		// 先投递（或先落交接簿）再 emit：部长的在岗/可投递性就是这次投递的依赖，检查必须发生在宣告
-		// 「回执已出」之前；投递抛错只留一条可诊断告警（`noteUndelivered`），不再补一份同文交接。
+		// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
+		// before announcing "receipt out"; a delivery exception leaves only one diagnosable warning (`noteUndelivered`) and no duplicate handover.
 		const delivered = this.routeReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
@@ -467,8 +467,8 @@ export class DeliveryController {
 	}
 
 	/**
-	 * 回执的实际去向：`delivered`=已交给会话或已进缓冲，`handover`=收件人不可投递、已落部门交接簿，
-	 * `unroutable`=连交接簿都写不进（只留告警）。调用方据此再 emit，回执文案才不谎报「已出」。
+	 * Where the receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book,
+	 * `unroutable`=not even the handover book could be written (warning only). Callers emit afterwards so the receipt text never claims "out" falsely.
 	 */
 	private routeReceipt(route: string, text: string, meta: ReceiptMeta = {}): ReceiptDelivery {
 		const urgent = meta.urgent === true;
@@ -506,9 +506,9 @@ export class DeliveryController {
 				this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
 			}
 		}
-		// 仅当本次投递确为「部门派活工单回执」（taskId 对应工单的 assigner === route 且属该部门）
-		// 且原派活部长已不再担任该部门部长（无论被降职为非部长，还是经 dept lead 跨部调任他部部长）时，
-		// 才重定向到该部门现任部长或交接簿，绝不影响发给普通在岗/暂停成员自身的直投消息。
+		// Only when this delivery really is a "department assignment receipt" (the task's assigner === route and it belongs to that department)
+		// and the original assigning manager no longer heads that department (whether demoted to a non-manager or transferred via dept lead to head another department)
+		// is it redirected to the department's current manager or the handover book; direct messages to ordinary present/paused members are never affected.
 		if (department && meta.taskId && recipient) {
 			const deptRec = departmentBy(team, department);
 			const lostDeptManagerSeat = Boolean(
@@ -550,7 +550,7 @@ export class DeliveryController {
 							]
 						: [{ ...item, department }];
 					void this.host.pool.insert(effectiveRoute, payload, undefined, "steer").catch(() => {
-						// 同一段聚合载荷已经可能落地：再往交接簿排一遍就是重启后的第二次投递。只留一条告警。
+						// The same aggregated payload may already have landed: queueing it again in the handover book means a second delivery after restart. Warn only.
 						this.noteUndelivered(fallbackItems.length > 1 ? "聚合回执" : "回执", effectiveRoute, meta.taskId);
 					});
 					return "delivered";
@@ -595,48 +595,48 @@ export class DeliveryController {
 		const criticalEscalate = workerCriticalEscalate || subManagerCriticalEscalate;
 		const escalate = event.escalate && (roleCanAlwaysEscalate || criticalEscalate);
 
-		// `urgent` 只管「无屏障时是否 steer 打断 boss 回合」，沿用既有口径（失败/阻塞/完工都是 steer）；
-		// 阶段进展恒非紧急 —— 越级的 progress 也不打断 wait-all 屏障。
-		// 完工回执是否进屏障缓冲另由 `settlesTask` / `deferrable` 决定，互不影响：
-		// 越级 done 靠 `deferrable: isDone && !escalate` 变假而落进急分支，即使无人认领也立即 steer。
+		// `urgent` only decides "steer-interrupt the boss turn when no barrier is present", reusing the existing rule (failure/blocked/completion all steer);
+		// stage progress is never urgent — even an escalated progress does not interrupt a wait-all barrier.
+		// Whether a completion receipt enters the barrier buffer is decided separately by `settlesTask` / `deferrable`, independently:
+		// an escalated done gets `deferrable: isDone && !escalate` = false and lands in the urgent branch, steering immediately even if unclaimed.
 		const urgent = !isProgress;
 
-		// reload 前快照：仅当这条任务本来就派给发件人时，才允许在盘上消失后沿用它回退路由。
+		// Pre-reload snapshot: only if this task was originally assigned to the sender may this routing be reused as a fallback once the row is gone from disk.
 		const priorLinkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		this.host.reloadAssignedTasks();
 		const linkedTask = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
-		// stale 回退：盘上已无该行 && 快照确属发件人（target 相同）。
+		// Stale fallback: the row is gone from disk && the snapshot really belonged to the sender (same target).
 		const staleOwnedTask = isDone && event.taskId && !linkedTask && priorLinkedTask?.target === sender.name ? priorLinkedTask : undefined;
 		const routeTask = linkedTask ?? staleOwnedTask;
-		// 锁内登记成功时拿到的那份路由快照：登记成功后的路由/结算只认它，
-		// 既不回查 reload 前的快照，也不再重读共享内存。它非空就等于「已登记 / 已结算」。
+		// The routing snapshot obtained when the in-lock registration succeeded: routing/settlement after registration only trusts it,
+		// never the pre-reload snapshot nor a re-read of shared memory. Non-empty means "registered / settled".
 		let registeredRecord: { assigner: string; assignerDepartment?: string } | undefined;
-		// 未登记的原因：账本没落盘（busy|read|write|callback）或回调什么都没写（no-op）。
+		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
-		// done + taskId 无条件走登记：盘上那行已被结单/改派时也必须进到回调里被识破（no-op），
-		// 不能因为「本地看不到这行」就跳过登记、把回执当成已验收发出去。
+		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
+		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
 			const doneTaskId = event.taskId;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
-				// no-op（盘上已无该行 / target 不符）：什么都没写，绝不能被当成「已登记」。
+				// no-op (row gone from disk / target mismatch): nothing was written, so it must never count as "registered".
 				if (!rec || rec.target !== sender.name) return { registered: false };
 				rec.state = "pending_review";
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
 				markDirty();
-				// 带上锁内快照：另一前台可能在锁内把 assigner 改掉/改派，路由不能再用 reload 前的 `routeTask`。
+				// Pass the in-lock snapshot: another front end may have changed assigner/reassigned the task inside the lock, so the pre-reload `routeTask` cannot be reused.
 				return { registered: true, record: { assigner: rec.assigner, assignerDepartment: rec.assignerDepartment } };
 			});
 			if (!mutation.applied) {
-				// 账本未落盘：正文照常投递（不能因此吞掉交付），但不能假装「已待验收」——
-				// 不删 concurrent/pending、不清理 tasks.json、不收 wait 屏障、不提示 finish_task。
+				// Ledger not persisted: the body is still delivered (delivery must not be swallowed), but "pending review" must not be claimed —
+				// do not clear concurrent/pending, do not clean tasks.json, do not release the wait barrier, do not prompt finish_task.
 				unregisteredReason = mutation.reason;
 				this.host.onWarning(`任务 ${doneTaskId} 的交付登记未落盘（reason=${mutation.reason}），本次 report/done 未登记 / 未结算；正文已照常投递。`);
 			} else if (!mutation.value.registered) {
-				// 账本读得到、但这一行已经不在 / target 已改派 / 已被别台结单：回调什么都没写，
-				// `applied: true` 也不代表登记成功。
+				// The ledger is readable but this row is gone / target reassigned / already closed by another front end: the callback wrote nothing,
+				// and `applied: true` does not mean registration succeeded.
 				unregisteredReason = "no-op";
 				this.host.onWarning(
 					`任务 ${doneTaskId} 的交付未登记：账本上该工单已不存在（已被其他前台结单/取消），或归属已变（target 已改派给别的成员），本次 report/done 未结算；正文仅为交付内容。`,
@@ -674,24 +674,24 @@ export class DeliveryController {
 						try {
 							updateTasks(this.host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));
 						} catch {
-							// 账本清理失败不阻断交卷投递。
+							// A failing ledger cleanup does not block delivering the submission.
 						}
 					}
 				}
-				// 交卷进入 pending_review 属于成员自身发起的纯任务收敛，不强制重锚：
-				// 成员上下文尾部已有本轮 report(done) 工具结果，强重锚会在收尾轮次或紧接的 wait/board 击穿 50k~96k 前缀缓存。
+				// A submission entering pending_review is the member's own pure task convergence and forces no re-anchor:
+				// the member context tail already carries this turn's report(done) tool result; a forced re-anchor would shatter the 50k~96k prefix cache on the closing turn or the immediately following wait/board.
 				void this.host.syncMemberContext(sender.name, false).catch(() => {});
 			}
 		}
-		// done：成功登记只认锁内那份快照（可能来自 reload 之后重建、assigner 已换的行）。
-		// 未登记时只沿用「确属发件人」的路由快照：stale 回退（行被删）或当前行仍是自己的；
-		// 已被改派的那行不借快照错投。非 done 仍沿用既有语义（当前行确属发件人才拿 reload 后的行定路由）。
+		// done: a successful registration only trusts the in-lock snapshot (it may come from a row rebuilt after reload whose assigner changed).
+		// When not registered, only the routing of a snapshot that really belonged to the sender is reused: stale fallback (row deleted) or the current row is still the sender's;
+		// a reassigned row never borrows the snapshot. Non-done keeps existing semantics (only when the current row belongs to the sender is the post-reload row used for routing).
 		const ownedRouteSnapshot = routeTask && routeTask.target === sender.name ? routeTask : undefined;
 		const ledgerTask = isDone && event.taskId ? (registeredRecord ?? ownedRouteSnapshot) : taskMatchesSender ? routeTask : undefined;
-		// 结算态只认「锁内 rec.target===sender 且写盘成功」这一权威结果，
-		// 不用 reload 前的 taskMatchesSender 快照做门（行可能在 reload 之后被重建）。
+		// Settlement state only trusts the authoritative result "in-lock rec.target===sender && persisted":
+		// never gated on the pre-reload taskMatchesSender snapshot (the row may have been rebuilt after reload).
 		const settled = isDone && registeredRecord !== undefined;
-		// 「没关联工单」的既有形态不再有例外：done + taskId 一律要真登记，否则就是未登记。
+		// The old form of "no task attached" has no exceptions any more: done + taskId must really register, otherwise it is unregistered.
 		const unregistered = isDone && Boolean(event.taskId) && registeredRecord === undefined;
 		const unregisteredNote = unregistered
 			? `\n[steward] The delivery of this turn was not registered (reason=${unregisteredReason ?? "unknown"}), so this report/done was not settled; the body is only the delivery content.`
@@ -699,7 +699,7 @@ export class DeliveryController {
 
 		const directToBoss = !dept || (sender.role === "manager" && !parentDept);
 		const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
-		// 二级（及以上）子部门部长向上汇报时默认投给父部门部长；若父部门部长空缺，routeTarget 置空以转入父部门交接簿。
+		// Reports from second-level (and deeper) managers go to the parent department manager by default; if that manager is vacant, routeTarget is emptied to fall into the parent's handover book.
 		const parentLead = parentDept ? departmentBy(this.host.team, parentDept)?.manager : undefined;
 		let routeTarget = shouldGoBoss
 			? "boss"
@@ -708,8 +708,8 @@ export class DeliveryController {
 				: sender.role === "manager" && parentDept
 					? (parentLead || "")
 					: upOf(this.host.team, sender);
-		// 防前部长降职留任（未 fire）误收下属工单汇报：若工单带 assignerDepartment 且原 assigner 已不再担任该部部长，
-		// 改投该部现任部长（若已空缺则置空转交接簿）。
+		// Guard against a demoted-but-retained (not fired) former manager wrongly receiving subordinate task reports: if the task carries assignerDepartment and the original assigner no longer heads that department,
+		// redirect to that department's current manager (or empty the route to the handover book when vacant).
 		if (!shouldGoBoss && ledgerTask?.assignerDepartment && routeTarget && routeTarget !== "boss") {
 			const assignerDeptRec = departmentBy(this.host.team, ledgerTask.assignerDepartment);
 			const assignerMember = this.host.team.members[routeTarget];
@@ -754,10 +754,10 @@ export class DeliveryController {
 			}
 			this.announceToBoss(`${header}\n${event.text}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
-				// 只有「确属该工单」且登记真落盘的完工回执才收口屏障：未登记按原模式直投，门闩保留。
+				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 				settlesTask: settled,
-				// 完工回执属结单类，可等收齐再合并，不必打断调用方当前回合；
-				// 但越级告警（escalate）必须立即到达，不得被 isDone 降级成排队。
+				// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
+				// but an escalated alert (escalate) must arrive immediately and never be demoted to queued by isDone.
 				deferrable: isDone && !escalate,
 			});
 
@@ -810,8 +810,8 @@ export class DeliveryController {
 			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
 		}
 		if (recipient && !this.host.pausedTarget(recipient.name)) {
-			// 只有「非紧急且不结单」的常规进展才走部长的 follow-up 批量器（既有语义）。
-			// 完工回执（done）必须先进 intercept：屏障在场时缓冲/聚合，无屏障时拦截返回 pass，照原路直投。
+			// Only regular progress that is neither urgent nor settling takes the manager's follow-up batcher (existing semantics).
+			// Completion receipts (done) must enter intercept first: buffered/aggregated when the barrier is present; without one, intercept returns pass and the old direct path is used.
 			const batchableFollowUp = !urgent && !isDone && recipient.role === "manager";
 			if (batchableFollowUp) {
 				this.deliverSuperiorFollowUp(recipient.name, {
@@ -830,15 +830,15 @@ export class DeliveryController {
 					department: targetDept,
 					text: fullText,
 					urgent,
-					// 同样只让「确属该工单」且登记落盘的完工回执收口屏障；未登记直投，门闩保留。
+					// Likewise only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones go direct and the latch stays.
 					settlesTask: settled,
-					// 越级告警的完工回执同样必须立即到达。
+					// A completion receipt of an escalated alert must likewise arrive immediately.
 					deferrable: isDone && !escalate,
 				})
 				: undefined;
 			if (intercepted?.action === "buffered") return;
 			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
-			// 紧急 blocker / critical 汇报向运行中部长必须以 steer 立即打断，不能压入普通 followUp 缓冲。
+			// An urgent blocker / critical report to a running manager must steer-interrupt immediately, never be queued into the regular followUp buffer.
 			const deliveryMode = urgent ? "steer" : undefined;
 			void this.host.pool.insert(recipient.name, payload, undefined, deliveryMode).catch(() =>
 				this.host.queueHandover(targetDept, { ...item, text: payload }),
@@ -1133,7 +1133,7 @@ export class DeliveryController {
 				if (wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name)) {
 					return true;
 				}
-				// 建部/调动移交到本部长名下的历史任务 worktree（原基线在根仓或父部门）：允许在 list 中可见并只读 show。
+				// Worktrees of historical tasks handed over to this manager by department creation/transfer (original base in the root repo or a parent department): listed as visible and showable read-only.
 				if (!isDepartmentWorktree(record)) {
 					const taskRec = this.host.assignedTasks.get(record.taskId);
 					if (taskRec && taskRec.assigner === actor.name) return true;
@@ -1186,7 +1186,7 @@ export class DeliveryController {
 		const transferredAssignedTask = Boolean(
 			!isDepartmentWorktree(record) && this.host.assignedTasks.get(record.taskId)?.assigner === actor.name,
 		);
-		// 对移交到本部长验收的历史工单工作树：放行只读 show（便于验收 diff），并让 merge 走下方基线校验给出明确提示；drop 仍严守部门边界。
+		// For worktrees of historical tasks handed over to this manager for acceptance: allow read-only show (to inspect the diff) and let merge run the baseline check below for a clear message; drop still honours department boundaries.
 		if (!targetVerdict.ok && !(transferredAssignedTask && (event.action === "show" || event.action === "merge"))) {
 			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
@@ -1215,7 +1215,7 @@ export class DeliveryController {
 					text: `Refused: the base of ${taskId} is ${record.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so it was refused — hand it to the owner of that base.`,
 				};
 			}
-			// 统一走安全入口：预检（下级依赖等）通过后才释放子部门部长的驻留，失败自动重绑。
+			// Go through the safe entry: release the sub-department manager's residency only after prechecks (subordinate dependencies etc.) pass; rebind automatically on failure.
 			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path, requester: actor.name });
 			return { ok: merged.ok, text: modelText(merged) };
 		}
@@ -1309,8 +1309,8 @@ export class DeliveryController {
 		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
-		// `hire: []` 是显式的空雇佣请求，不是「没传 hire」：旧实现按 length 判空后落到建单分支，
-		// 会把一次空 hire + task 静默建成任务。这里在语义分派前拒绝，RPC 与单向事件两条入口一致。
+		// `hire: []` is an explicit empty hire request, not "no hire passed": the old implementation judged by length and fell into the create-task branch,
+		// silently turning an empty hire + task into a task. Reject before semantic dispatch so the RPC and single-way event entries behave the same.
 		if (event.hire !== undefined && event.hire.length === 0) {
 			return { ok: false, text: "Refused: hire cannot be an empty array; name at least one member, or drop hire and use target + task instead." };
 		}
@@ -1444,8 +1444,8 @@ export class DeliveryController {
 		const member = this.host.reload().members[actor.name];
 		if (!member || this.host.stopped || this.host.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
 		const payload = messageFrom("steward", text);
-		// 暂停中的成员不直投（会把它从暂停态唤醒）；但不能像旧实现那样直接 return 丢掉回执：
-		// 先落部门交接簿，恢复后由 replayHandovers 原样回放。
+		// A paused member is not delivered to directly (that would wake it out of the pause); but the receipt must not be dropped with a bare return as the old
+		// implementation did: write the department handover book first and let replayHandovers replay it as-is after resume.
 		if (this.host.pausedTarget(member.name)) {
 			const saved = this.persistManagerReceipt(member, payload, true);
 			if (!saved) {
@@ -1456,8 +1456,8 @@ export class DeliveryController {
 		try {
 			await this.host.pool.insert(member.name, payload);
 		} catch (error) {
-			// `pool.insert` 失败不能静默吞掉：回执正文与错误原因都留痕，并尝试转交接簿，
-			// 让进程重启后仍能由 replayHandovers 送到收件人。
+			// A failing `pool.insert` must not be swallowed silently: keep both the receipt body and the error reason on record and try the handover book,
+			// so that after a process restart replayHandovers can still deliver it to the recipient.
 			const saved = this.persistManagerReceipt(member, payload, false);
 			this.host.onWarning(
 				`回执投递失败（${member.codename}）：${(error as Error).message}${saved ? "；已保存到部门交接簿，重启后回放" : "；无部门交接簿可兜底，回执未落盘"}`,
@@ -1465,7 +1465,7 @@ export class DeliveryController {
 		}
 	}
 
-	/** 把管理侧回执落到部门交接簿；返回是否真的找到可落盘的部门。 */
+	/** Writes a manager-side receipt into the department handover book; returns whether a writable department was actually found. */
 	private persistManagerReceipt(member: Member, payload: string, silent: boolean): boolean {
 		const department = member.department;
 		if (!department) return false;

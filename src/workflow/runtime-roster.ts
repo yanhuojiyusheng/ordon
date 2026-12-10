@@ -87,23 +87,23 @@ import { readTasks, type PendingTask } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
 import { inspectWorktreeValidity, type WorktreeRecord } from "./worktree.js";
 
-/** 历史别名部门名：它们不是真部门，落地交接簿只会变成没人回放的黑洞。 */
+/** Historical alias department names: they are not real departments; writing to their handover book only creates a black hole nobody replays. */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
-/** hire 入册时被新部长改变绑定的留守成员；publishHireResult 同步返回后再异步重绑。 */
+/** Retained members whose binding is changed by the new manager during hire intake; async rebind happens after publishHireResult returns synchronously. */
 const pendingHireRebinds = new WeakMap<HireResult, string[]>();
 
-/** 本次停活实际解析出的成员身份：`name` + 停活前那一刻的代次。 */
+/** Member identities actually resolved by this stop: `name` + the generation at the moment before the stop. */
 export interface StoppedTargetIdentity {
 	name: string;
 	generation: number;
 }
 
 /**
- * 停活前的「派活账本身份快照」。
+ * "Assignment ledger identity snapshot" taken before the stop.
  *
- * 旧账本里可能只有 assigned 记录、没有 journal（重启后还能结单的那批），`readTasks` 看不到它们，
- * 所以停活前单独抓一份身份；删的时候逐字段比对，停活窗口里被改写过的记录一律不删。
+ * Old ledgers may hold only `assigned` records and no journal (the batch that could still finish after a restart); `readTasks` does not see them,
+ * so the identity is captured separately before stopping; deletion compares field by field and never removes records rewritten inside the stop window.
  */
 interface StoppedAssigned {
 	id: string;
@@ -114,10 +114,10 @@ interface StoppedAssigned {
 }
 
 /**
- * 团队编制、审批、暂离/召回与部门交接控制器。
+ * Controller for team staffing, approvals, pause/recall and department handover.
  */
 export class RosterController {
-	/** `preserveFollowUps` 只允许在停机时落盘一次。 */
+	/** `preserveFollowUps` may persist only once, at shutdown. */
 	private followUpsPreserved = false;
 	private readonly host: RuntimeHost;
 
@@ -137,11 +137,11 @@ export class RosterController {
 	}
 
 	/**
-	 * 组织调整后的统一收尾（不额外唤醒 LLM、不打断在途任务）：
-	 * 1. 对闲置成员立即 `rebind`（刷新角色/工具/系统提示词），在跑成员标记待重绑；
-	 * 2. 强制刷新受影响成员的 `[STEWARD ACTIVE]` 注入块；
-	 * 3. 通过静默 `pool.say`（`spawn: false`）往活跃会话追加组织调整通知；
-	 * 4. 向全员推送最新编制上下文快照。
+	 * Unified wrap-up after an org change (no extra LLM wake-up, no interrupting in-flight tasks):
+	 * 1. Immediately `rebind` idle members (refresh role/tools/system prompt) and mark running ones for rebind;
+	 * 2. Force-refresh the `[STEWARD ACTIVE]` injected block of affected members;
+	 * 3. Append the org-change notice to live sessions via silent `pool.say` (`spawn: false`);
+	 * 4. Push the latest staffing context snapshot to everyone.
 	 */
 	private async syncRestructuredMembers(
 		names: readonly string[],
@@ -195,7 +195,7 @@ export class RosterController {
 		return { warnings, rebindFailed };
 	}
 
-	/** 静默重绑上级发生变化的下属/子部长（刷新静态 `{{up}}` / `parentDepartment` 闭包，不发多余通知打断运行）。 */
+	/** Silently rebind subordinates/sub-managers whose superior changed (refresh the static `{{up}}` / `parentDepartment` closure, without extra notices interrupting them). */
 	private async refreshSubordinateBindings(names: readonly string[]): Promise<void> {
 		const unique = [...new Set(names.filter(Boolean))];
 		for (const name of unique) {
@@ -213,27 +213,27 @@ export class RosterController {
 		}
 	}
 
-	/** 绑定元组：直属上级 + 部门父级；任一变化都意味着静态身份闭包需要刷新。 */
+	/** Binding tuple: direct superior + department parent; any change means the static identity closure must be refreshed. */
 	private bindingSignature(team: Team, member: Member): string {
 		const parent = member.department ? (parentOf(team, member.department) ?? "") : "";
 		return `${upOf(team, member)}\u0000${parent}`;
 	}
 
-	/** 权威花名册变更前角色快照：用于识别跨角色切换并触发克隆式历史蒸馏。 */
+	/** Role snapshot before the authoritative roster change: used to detect cross-role switches and trigger clone-style history distillation. */
 	private teamRoleMap(team: Team): Map<string, string> {
 		const roles = new Map<string, string>();
 		for (const member of Object.values(team.members)) roles.set(member.name, member.role);
 		return roles;
 	}
 
-	/** 权威花名册变更前快照：只用于比较绑定元组，避免为身份闭包没变的会话做多余重连。 */
+	/** Snapshot before the authoritative roster change: only for comparing binding tuples, avoiding pointless reconnects for sessions whose identity closure did not change. */
 	private teamBindingMap(team: Team): Map<string, string> {
 		const bindings = new Map<string, string>();
 		for (const member of Object.values(team.members)) bindings.set(member.name, this.bindingSignature(team, member));
 		return bindings;
 	}
 
-	/** 多个部门子树中，绑定元组相比变更前快照发生变化的成员（含空缺子部门里的普通成员）。 */
+	/** Across several department subtrees, members (including ordinary members under vacant sub-departments) whose binding tuple changed versus the pre-change snapshot. */
 	private changedBindingNames(
 		departments: readonly string[],
 		beforeBindings: ReadonlyMap<string, string>,
@@ -250,7 +250,7 @@ export class RosterController {
 			for (const member of membersOf(this.host.team, current)) {
 				if (!excluded.has(member.name)) names.add(member.name);
 			}
-			// 中间部门空缺时，下面各级普通成员也会直接代管到更上层的部长；不能只看现任 child.manager。
+			// When an intermediate department is vacant, ordinary members at every level below it are directly stewarded by a higher manager; looking at the incumbent child.manager alone is not enough.
 			for (const child of childDepartments(this.host.team, current)) pending.push(child.name);
 		}
 		return [...names].filter((name) => {
@@ -259,7 +259,7 @@ export class RosterController {
 		});
 	}
 
-	/** 解散父部门后，统一按锁内变更前快照刷新上挂子部门里实际绑定变化的成员。 */
+	/** After dissolving a parent department, refresh every member in attached sub-departments whose binding actually changed, using the in-lock pre-change snapshot. */
 	private async refreshDissolvedChildDepartments(
 		children: readonly string[],
 		beforeBindings: ReadonlyMap<string, string>,
@@ -267,7 +267,7 @@ export class RosterController {
 		await this.refreshSubordinateBindings(this.changedBindingNames(children, beforeBindings));
 	}
 
-	/** 抽取卸任/调离部长在 `followUpBatcher` 中尚未投出的本部门缓冲条目转入交接簿，非本部门条目原序放回。 */
+	/** Pull undelivered buffered entries of this department left in the departing/transferring manager's `followUpBatcher` into the handover book; foreign entries go back in their original order. */
 	private drainManagerFollowUpsToHandover(managerName: string, deptName: string): void {
 		const flushed = this.host.followUpBatcher.flush(managerName);
 		if (!flushed) return;
@@ -319,8 +319,8 @@ export class RosterController {
 			}> = [];
 			let beforeBindings = new Map<string, string>();
 			let beforeRoles = new Map<string, string>();
-			// 锁内重读最新花名册再建部：不能把意图写进内存后交给 `save()` 走 `mergeTeam` 的陈旧合并
-			// （盘上更新的那份会把刚建好的部门角色/成员盖回去）。
+			// Re-read the latest roster inside the lock before creating the department: never write the intent into memory and let `save()` take `mergeTeam`'s stale merge
+			// (the newer copy on disk would overwrite the freshly created department roles/members).
 			const transferErr = this.commitRosterChange(
 				(disk) => {
 					beforeBindings = this.teamBindingMap(disk);
@@ -404,11 +404,11 @@ export class RosterController {
 				},
 			);
 			const affected = [deptManager, ...movedNames];
-			// 建部已落盘：把新部长与调入成员仍在跑（或已交卷待结单）的用量桶迁到新部门，避免 metrics.jsonl 记到旧归属。
+			// Department created and persisted: migrate the usage buckets of the new manager and moved members that are still running (or reported and awaiting settlement) to the new department, so metrics.jsonl does not record the old affiliation.
 			for (const affectedName of affected) {
 				this.host.usageTracker.reassignDepartment(affectedName, this.host.team.members[affectedName]?.department ?? "");
 			}
-			// 移交工单对应的旧派活人缓冲回执转入新部门交接簿，并结算旧等待屏障，避免屏障空等已转交工单。
+			// Buffered receipts of the old assigner corresponding to the transferred tasks go into the new department's handover book; old wait barriers are settled so they do not idle forever on handed-over tasks.
 			const drainedTransferred = this.drainTransferredFollowUpsAndBarriers(deptName, transferredToNew, actor);
 			for (const vacated of vacatedDepartments) {
 				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
@@ -416,7 +416,7 @@ export class RosterController {
 				try {
 					vacateDepartment(this.host.paths, vacated.department, vacated.manager);
 				} catch {
-					// 交接簿空缺登记失败不阻断已生效的建部操作。
+					// A failing vacancy registration in the handover book does not block the already effective department creation.
 				}
 			}
 			const transferNoticeForNew = this.formatTransferredNoticeForManager(transferredToNew);
@@ -581,8 +581,8 @@ export class RosterController {
 			if (moved.length === 0) {
 				return { ok: true, message: "Selected members are already in the target affiliation; nothing to do.", messageZh: "所选成员已在目标归属中，无需调整。", moved: [] };
 			}
-			// 调动已落盘：把该成员仍在跑（或已交卷待结单）的用量桶迁到新部门。
-			// 桶的 `meta.department` 是任务激活时的快照，不迁移会让结单写进 metrics.jsonl 的消耗记到旧部门。
+			// Transfer persisted: migrate the member's usage bucket if still running (or reported and awaiting settlement) to the new department.
+			// The bucket's `meta.department` is a snapshot from task activation; without migration, settlement writes consumption to the old department in metrics.jsonl.
 			for (const name of moved) {
 				this.host.usageTracker.reassignDepartment(name, this.host.team.members[name]?.department ?? "");
 			}
@@ -595,7 +595,7 @@ export class RosterController {
 				try {
 					vacateDepartment(this.host.paths, vacated.department, vacated.manager);
 				} catch {
-					// 交接簿空缺登记失败不阻断已生效的人员调动。
+					// A failing vacancy registration in the handover book does not block the already effective transfer.
 				}
 			}
 			const targetMgrCodename = targetManager ? this.host.codenameOf(targetManager) : "";
@@ -670,7 +670,7 @@ export class RosterController {
 			const transferredToSuperior: Array<{ taskId: string; to: string }> = [];
 			let beforeBindings = new Map<string, string>();
 			let beforeRoles = new Map<string, string>();
-			// 同建部：换部长也要在锁内基于最新花名册执行，否则新旧角色会被 stale 合并反向盖回。
+			// Same as department creation: replacing the manager must also run inside the lock against the latest roster, otherwise the old and new roles get overwritten in reverse by a stale merge.
 			const transferErr = this.commitRosterChange(
 				(disk) => {
 					beforeBindings = this.teamBindingMap(disk);
@@ -742,7 +742,7 @@ export class RosterController {
 			if (transferErr) {
 				warnings.push(`(manager transfer task hand-over not fully persisted: ${transferErr.message})`);
 			}
-			// 仅当新部长自身重绑失败时跳过回放；旧部长仍在跑产生的提示不得阻止新部长接收交接簿！
+			// Skip replay only when the new manager's own rebind fails; hints produced while the old manager is still running must never keep the new manager from receiving the handover book!
 			const delivered = rebindFailed.has(deptManager) ? 0 : await this.deliverHandover(deptName);
 			const summary = this.handoverSummary(deptName, delivered);
 			const transferParts: string[] = [];
@@ -772,10 +772,10 @@ export class RosterController {
 	}
 
 	/**
-	 * 换任或补任部长后，把本部门前任（含空缺前离任）部长以职务派出的未结单工单原子过户给新部长：
-	 * - 常规下属工单：过户给新部长（更新 assigner / assignerLabel / assignerGeneration 与内存 pending）；
-	 * - 目标恰好是新部长本人的工单：避免自己验收自己，自动转归最近在岗祖先部长（无则转给 boss）；
-	 * - 被降职前部长若正持 `wait(mode="all")` 屏障缓冲，释放并并入该部门交接簿，随后的 `deliverHandover` 立即回放给新部长。
+	 * After replacing or filling in a department manager, atomically transfer to the new manager the unfinished tasks the former manager (including the one who left before the vacancy) assigned by office:
+	 * - Regular subordinate tasks: transfer to the new manager (update assigner / assignerLabel / assignerGeneration and the in-memory pending);
+	 * - Tasks whose target is exactly the new manager: to avoid self-acceptance, auto-transfer to the nearest incumbent ancestor manager (or to boss if none);
+	 * - A demoted former manager holding a `wait(mode="all")` barrier buffer is released and merged into the department handover book; the following `deliverHandover` replays it to the new manager at once.
 	 */
 	private transferDepartmentTasks(
 		disk: Team,
@@ -795,7 +795,7 @@ export class RosterController {
 		const fallbackGen = fallbackAncestor?.manager?.generation;
 
 		this.host.mutateAssignedTasks((tasks, markDirty) => {
-			// 先收集本部门子工单引用的父任务 ID，供下方识别前部长承接的闲置上级部门容器单。
+			// First collect the parent task IDs referenced by this department's child tasks, for use below to detect idle upper-department container tasks held by the former manager.
 			const deptParentTaskIds = new Set<string>();
 			for (const rec of tasks.values()) {
 				if (rec.assignerDepartment === deptName && rec.parentTaskId) {
@@ -866,7 +866,7 @@ export class RosterController {
 								text: buffered.text,
 							});
 						} catch {
-							// 交接簿写失败不阻断换任提交。
+							// A failing handover-book write does not block the manager-replacement commit.
 						}
 					}
 				}
@@ -876,11 +876,11 @@ export class RosterController {
 	}
 
 	/**
-	 * 建部或调入成员到有在任部长的部门后，把由本次操作发起人（或同批卸任的原部门部长）派给新入部成员的
-	 * 未结单工单直接过户给目标部门部长收口：
-	 * - 新部长本人名下工单绝不过户给自己（保持原上级验收）；
-	 * - 用户直派（`/steward focus`）工单保持原样，不劫持；
-	 * - 原本就由目标部长派出的工单同步更新 `assignerDepartment`，防止汇报路由误判为旧部门前任。
+	 * After creating a department or moving members into one that has an incumbent manager, transfer directly to the target department manager the unfinished tasks
+	 * that the initiator of this operation (or the former department manager departing in the same batch) assigned to the new members:
+	 * - Tasks in the new manager's own name are never transferred to itself (keep acceptance by the original superior);
+	 * - User-direct (`/steward focus`) tasks stay as they are, never hijacked;
+	 * - Tasks originally assigned by the target manager update `assignerDepartment` in sync, so report routing is not misjudged as the old department's predecessor.
 	 */
 	private transferIncomingMemberTasks(
 		disk: Team,
@@ -957,9 +957,9 @@ export class RosterController {
 	}
 
 	/**
-	 * 建部/调动把未结单工单移交给目标部门部长后：
-	 * 1. 将旧派活人 `followUpBatcher` 中尚未投出的、对应已移交工单的缓冲回执转入目标部门交接簿；
-	 * 2. 结算旧派活人 `waitBarriers` 中关注这批已移交工单的条目，避免旧屏障永远空等不再回流给自己的回执。
+	 * After department creation/transfer hands unfinished tasks to the target department manager:
+	 * 1. Move undelivered buffered receipts for the transferred tasks in the old assigner's `followUpBatcher` into the target department's handover book;
+	 * 2. Settle entries in the old assigner's `waitBarriers` that watch this batch of transferred tasks, so the old barrier does not idle forever on receipts that no longer come back to it.
 	 */
 	private drainTransferredFollowUpsAndBarriers(
 		deptName: string,
@@ -1014,7 +1014,7 @@ export class RosterController {
 		return drained;
 	}
 
-	/** 格式化给目标部长的移交工单说明（含待验收标记与建部前已开启隔离工作树的提示）。 */
+	/** Formats the handover description for the target manager (with the pending-acceptance mark and a note for isolated worktrees already opened before the department creation). */
 	private formatTransferredNoticeForManager(
 		transferred: ReadonlyArray<{ taskId: string; state: UnifiedTaskRecord["state"] }>,
 	): string {
@@ -1040,14 +1040,14 @@ export class RosterController {
 	}
 
 	/**
-	 * 停机前把缓冲里尚未投出的 follow-up 落盘，**只入库、不触发任何投递**。
+	 * Before shutdown, persist undelivered buffered follow-ups, **storage only, triggering no delivery**.
 	 *
-	 * 分界线：这段只在「存储」侧工作——不调 `queueHandover`（它开头就 `if (closing || stopped) return`，
-	 * 停机中一定白做）、不调 `announceToBoss` / `emitViz` / `deliverHandover`（关闸后不得再唤醒任何人）。
-	 * 回放留给下次启动时的现任部长侧 `deliverHandover`。
+	 * Boundary: this only works on the "storage" side — it does not call `queueHandover` (which starts with `if (closing || stopped) return`,
+	 * always a no-op during shutdown) or `announceToBoss` / `emitViz` / `deliverHandover` (nobody may be woken once the gate is closed).
+	 * Replay is left to the incumbent manager's `deliverHandover` at the next startup.
 	 */
 	preserveFollowUps(): void {
-		// 重入保护：`stop()` 之后再被调一次不应该二次落盘。
+		// Reentrancy guard: a second call after `stop()` must not persist twice.
 		if (this.followUpsPreserved) return;
 		this.followUpsPreserved = true;
 		const book = (() => {
@@ -1060,7 +1060,7 @@ export class RosterController {
 		for (const owner of this.host.followUpBatcher.owners()) {
 			const items = this.host.followUpBatcher.take(owner);
 			if (items.length === 0) continue;
-			// boss 的缓冲有专用通道（reload handoff 的 cwd+sessionId 精确匹配），不在这里落盘。
+			// Boss buffers have a dedicated channel (cwd + sessionId exact match for reload handoff) and are not persisted here.
 			if (owner === "boss") {
 				for (const item of items) this.host.followUpBatcher.enqueue(owner, item);
 				continue;
@@ -1068,8 +1068,8 @@ export class RosterController {
 			const department = this.host.team.members[owner]?.department
 				|| items[0]?.department
 				|| (book ? departmentOfVacated(book, owner) : undefined);
-			// 只对真部门落盘：直属 boss 的成员 / `general` 这类历史别名没有交接簿可写，
-			// 写进去只会变成永远没人回放的黑洞。
+			// Persist only real departments: members directly under boss / historical aliases like `general` have no handover book to write,
+			// and writing there only creates a black hole nobody ever replays.
 			if (!department || LEGACY_DIRECT_NAMES.has(department)) continue;
 			for (const item of items) {
 				try {
@@ -1174,7 +1174,7 @@ export class RosterController {
 			return;
 		}
 		if (silent) {
-			// 暂停或切团队期间静默入库：绝不唤醒 Boss（防串团队泄漏），也绝不立刻 deliverHandover 唤醒正在暂停的部长。
+			// Silent storage while paused or switching teams: never wake boss (prevents cross-team leakage), and never `deliverHandover` immediately to a manager being paused.
 			if (!saved) {
 				this.host.restoreReplayedBoss([
 					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
@@ -1516,6 +1516,7 @@ export class RosterController {
 			}
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
+		// The model-facing receipt (hire's message) must be English: `departmentLabel` defaults to zh, so "en" is passed explicitly.
 		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
 		const targetSummary = deptLabels.join(" / ");
 		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
@@ -1605,7 +1606,7 @@ export class RosterController {
 		}
 		const rebindNames = pendingHireRebinds.get(result) ?? [];
 		pendingHireRebinds.delete(result);
-		// 入册必须同步返回：先把留守成员的静态绑定写入 pool，再在后台重连会话。
+		// Intake must return synchronously: write the retained members' static bindings into the pool first, then reconnect sessions in the background.
 		for (const name of rebindNames) {
 			const member = this.host.team.members[name];
 			if (member) this.host.wire(member);
@@ -1655,8 +1656,8 @@ export class RosterController {
 	}
 
 	/**
-	 * 当某负责人（boss 或尚未触达层级上限的部长）经 hire 后直属下属达到配置阈值（默认 7 人）且存在未划入部门的直属成员时，
-	 * 以 steward 系统身份直接向该模型投递划分部门提醒（最好全部纳入部门，如非必要才保留部分直属下属）。
+	 * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire (7 by default) and still has direct members not placed in any department,
+	 * deliver a department-splitting reminder to that model as the steward system (prefer placing all in departments and keeping some direct subordinates only when really necessary).
 	 */
 	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number, remindThreshold: number): void {
 		if (this.host.stopped || this.host.closing) return;
@@ -1703,8 +1704,8 @@ export class RosterController {
 	}
 
 	/**
-	 * 只**算**归档内容，不落盘：写文件必须等花名册复核通过之后（见 `flushArchives`）。
-	 * 早写会在复核失败时留下一份谁都召不回来的孤儿归档。
+	 * Only **computes** the archive content, never persists: writing files must wait for roster re-validation (see `flushArchives`).
+	 * Writing early leaves an orphan archive nobody can recall if the re-validation fails.
 	 */
 	private collectArchive(member: Member, reason: "fire" | "suspend", firedAt: number, deadline: number): ArchiveFile {
 		const tasks: ArchiveTask[] = [];
@@ -1750,35 +1751,35 @@ export class RosterController {
 		return file;
 	}
 
-	/** 复核通过后真正落盘：返回带真实 path 的条目（fire 的回执要报路径）。 */
+	/** Strictly persist after re-validation passes: return entries with real paths (fire's receipt must report the path). */
 	private flushArchives(files: ArchiveFile[]): Array<{ file: ArchiveFile; path: string }> {
 		return files.map((file) => ({ file, path: writeArchive(this.host.paths, file) }));
 	}
 
 	/**
-	 * 「按最新花名册执行本次变更」的唯一提交原语（fire / 部门整批暂离用）。
+	 * The single commit primitive for "apply this change to the latest roster" (used by fire / whole-department pause).
 	 *
-	 * 只在这里套**一层** `withStateLock`：锁内重读磁盘上最新的花名册、校验代次、在最新态上执行
-	 * 本次变更、用 `saveTeamNow()` 直接写盘。锁内不靠时间戳推断「哪个删除是本次的」，所以并发
-	 * 期间别人做的召回/重招不会被误重放；代次对不上就整次抛错、一个字都不落盘。
+	 * `withStateLock` is wrapped **exactly once** here: re-read the latest roster on disk inside the lock, verify the generation, apply
+	 * this change on the latest state, and write with `saveTeamNow()` directly. Inside the lock nothing is inferred from timestamps ("which deletion belongs to this call"), so concurrent
+	 * recalls/re-hires by others are not replayed by mistake; a generation mismatch throws for the whole call, persisting not a single byte.
 	 *
-	 * 不依赖 `withStateLock` 的可重入（换成进程外锁就会静默失效），锁外落到内存与 stat 缓存。
-	 * `apply` 抛出的错误原样向上抛（`stopMemberWork(...).catch` 会把 message 交给用户）。
+	 * It does not rely on `withStateLock` being reentrant (that silently breaks with an out-of-process lock); outside the lock only memory and the stat cache are updated.
+	 * Errors thrown by `apply` are rethrown as-is (`stopMemberWork(...).catch` hands the message to the user).
 	 */
 	private commitRosterChange(apply: (disk: Team) => void, afterSave?: (disk: Team) => void): Error | undefined {
 		const paths = this.host.paths;
 		let cleanupError: Error | undefined;
 		const next = withStateLock(paths, () => {
-			// 锁内必读盘，不用 stat 缓存：外面那一刻的 this.host.team 可能已经是旧快照。
+			// Must read from disk inside the lock, not the stat cache: `this.host.team` outside may already be a stale snapshot.
 			const disk = loadTeam(paths);
 			apply(disk);
 			saveTeamNow(paths, disk);
-			// 「花名册已成功提交」之后的动作（不可逆的账本清理）挂在这里：仍在这把锁内，
-			// 但一定晚于 `saveTeamNow`。放锁外就等于在校验与清理之间重新开了一个窗口。
+			// Actions after "roster committed successfully" (irreversible ledger cleanup) hang here: still inside this lock,
+			// but strictly after `saveTeamNow`. Doing it outside the lock would reopen a window between verification and cleanup.
 			//
-			// 清理失败**不能**从锁里抛出去：花名册已经落盘了，抛出去就会跳过下面的内存同步，
-			// 变成「盘上成员已暂离、内存里还在岗」的永久分叉（召回、归档、派活全按内存走）。
-			// 所以这里只记下错误，由调用方作为告警附在回执里，内存同步照旧执行。
+			// Cleanup failure **must not** be thrown out of the lock: the roster is already persisted, throwing would skip the in-memory sync below,
+			// leaving a permanent fork of "members paused on disk but still on duty in memory" (recall, archive and assignment all follow memory).
+			// So only record the error; the caller attaches it to the receipt as a warning and the memory sync still runs.
 			try {
 				afterSave?.(disk);
 			} catch (error) {
@@ -1786,18 +1787,18 @@ export class RosterController {
 			}
 			return disk;
 		});
-		// 保持内存里的同一引用：全仓读者（会话提示词、rack、UI）都直接拿 this.host.team。
+		// Keep the same in-memory reference: every reader (session prompts, rack, UI) takes `this.host.team` directly.
 		Object.assign(this.host.team, next);
 		this.host.markRosterSaved();
 		return cleanupError;
 	}
 
 	/**
-	 * 晚段（复核通过、锁内提交之后）摘掉这批任务的 pending 条目。
+	 * Late phase (after re-validation and the in-lock commit), removes the pending entries of this batch of tasks.
 	 *
-	 * 按 **taskId** 精确删，不用 `cancelTasks(targets)`：后者按 `task.target`（成员名）匹配
-	 * （`runtime-tasks.ts:153-166`），会把停活窗口里同名新代已经登记的 pending 一起摘掉。
-	 * 信号在早段已经 abort 过（`quiesceTasks`），这里只清理内存登记。
+	 * Deletes precisely by **taskId**, not `cancelTasks(targets)`: the latter matches by `task.target` (member name)
+	 * (`runtime-tasks.ts:153-166`) and would also remove pending entries registered by a new generation of the same name inside the stop window.
+	 * The signal was already aborted in the early phase (`quiesceTasks`); this only clears in-memory registrations.
 	 */
 	private dropPendingStopped(stopped: ReadonlySet<string>): void {
 		for (const taskId of stopped) {
@@ -1806,20 +1807,20 @@ export class RosterController {
 	}
 
 	/**
-	 * 账本三步：先掐内存 pending、再删 tasks.json、最后按 taskId 精确删派活账本。
+	 * The three ledger steps: cut in-memory pending first, then delete tasks.json, and finally delete from the assignment ledger precisely by taskId.
 	 *
-	 * **只在 `commitRosterChange` 的锁内、`saveTeamNow` 成功之后调用**（`finish` 回调里）：这是唯一
-	 * 「花名册已定稿」的时刻，此前的任何读盘复核都拦不住两步之间的并发改写，而账本清理不可逆。
+	 * **Only call this inside `commitRosterChange`'s lock, after `saveTeamNow` succeeded** (in the `finish` callback): that is the only moment
+	 * "the roster is final"; no earlier re-read can stop concurrent rewrites between the two steps, and ledger cleanup is irreversible.
 	 *
-	 * 删除只按 `stopped` 精确匹配：它就是「停活前按代次过滤出来的 taskId 集合」（`readTasks` 的
-	 * `ownsTarget` + `pending` 的同一道代次闸），所以不按 target 名字删、也不看记录里的任何代次字段
-	 * （`AssignedTaskRecord` 没有 generation 写入端，写了也永远不生效）。
+	 * Deletion matches precisely by `stopped`: it is exactly "the taskId set filtered by generation before the stop" (the same generation gate as
+	 * `readTasks`' `ownsTarget` + `pending`), so it deletes neither by target name nor by any generation field in the record
+	 * (`AssignedTaskRecord` has no generation writer; writing one would never take effect).
 	 */
 	private clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]): UnifiedTaskRecord[] {
 		if (stopped.size === 0 && assigned.length === 0) return [];
-		// 内存登记留到这一步才摘（早段只 abort 信号，任务身份要活到复核结果出来）；仍按 id 精确。
+		// In-memory registration is only removed here (the early phase just aborts signals; task identity must live until the re-validation result); still precise by id.
 		this.dropPendingStopped(stopped);
-		// 单一真相源（tasks.json v2）：在同一次状态锁内按完整身份清理旧账本记录及 journal/pending 侧记录。
+		// Single source of truth (tasks.json v2): clear the old ledger records plus journal/pending side records by full identity inside the same state lock.
 		const removed: UnifiedTaskRecord[] = [];
 		this.host.mutateAssignedTasks((tasks, markDirty) => {
 			for (const snap of assigned) {
@@ -1842,7 +1843,7 @@ export class RosterController {
 			if (seenCancelledIds.has(rec.taskId)) continue;
 			seenCancelledIds.add(rec.taskId);
 			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
-			// 先按 done 结算已交卷桶，再删桶：账本行马上要没了，这一轮用量只有此刻还能落 metrics。
+			// Settle reported-and-done buckets as done before deleting them: the ledger row disappears right after, so only now can this round's usage reach metrics.
 			this.settleReportedMetricOnStop(rec);
 			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
 		}
@@ -1850,11 +1851,11 @@ export class RosterController {
 	}
 
 	/**
-	 * 停活/解雇清账前把「report(done) 已登记、还没 finish」的那一轮用量按 done 落 metrics。
+	 * Before clearing the ledger on stop/fire, record as done the usage of the round where "report(done) was registered but not yet finished".
 	 *
-	 * 这批工单的账本行在 `clearStoppedLedger` 里被删除后，`finish_task` 与 `settleDeliveredReport`
-	 * 都不可能再结算它（前者无行可结，后者以 `reportedDone` 行存在为门）；只删桶不落指标，
-	 * 这一轮用量和它的 done 语义就一起永久丢失。只结算 `reported` 桶，仍在 `active` 的活不按 done 记账。
+	 * Once this batch's ledger rows are deleted in `clearStoppedLedger`, neither `finish_task` nor `settleDeliveredReport` can settle them
+	 * (the former has no row to settle, the latter gates on a `reportedDone` row existing); deleting the bucket without recording the metrics
+	 * would lose this round's usage and its done semantics forever. Only `reported` buckets are settled; work still `active` is not booked as done.
 	 */
 	private settleReportedMetricOnStop(rec: UnifiedTaskRecord): void {
 		if (rec.reportedDone !== true || rec.target === "boss") return;
@@ -1864,7 +1865,7 @@ export class RosterController {
 		try {
 			settled = this.host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId);
 		} catch {
-			// 记账器内部异常不得阻断停活/解雇，桶已留在内存等待后续清理。
+			// An internal meter exception must not block the stop/fire; the bucket stays in memory for later cleanup.
 			return;
 		}
 		if (!settled || (settled.usage.total <= 0 && settled.cost <= 0)) return;
@@ -1892,11 +1893,11 @@ export class RosterController {
 				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
 			});
 		} catch {
-			// 指标落盘失败不阻断停活/解雇：账本清理与花名册提交还要继续。
+			// A failing metrics write does not block the stop/fire: ledger cleanup and the roster commit must still proceed.
 		}
 	}
 
-	/** 停活/暂离/解散后在主状态锁之外追加任务历史，避免 `task-history.sqlite` 自旋阻塞 `state.sqlite`。 */
+	/** After stop/pause/dissolve, append task history outside the main state lock, so `task-history.sqlite` never spins and blocks `state.sqlite`. */
 	private flushStoppedTaskHistory(removed: readonly UnifiedTaskRecord[], reason = "stopped"): void {
 		if (this.host.closing || removed.length === 0) return;
 		const now = Date.now();
@@ -1935,16 +1936,16 @@ export class RosterController {
 					...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
 					summary: reason,
 				}, {
-					// 停机/解散时的历史同样要能被用户看见，不能只落在进程 stderr。
+					// History from a shutdown/dissolve must also be visible to the user, not only land in process stderr.
 					onUnpersisted: (message) => this.host.onWarning(message),
 				});
 			} catch {
-				// 任务历史落盘失败不阻断停活与清理。
+				// A failing task-history write does not block the stop and cleanup.
 			}
 		}
 	}
 
-	/** `finish` 的第三个参数是本次停活实际解析出的成员身份（`name` + 该代次）：停谁以这份快照为准。 */
+	/** `finish`'s third argument is the member identity actually resolved by this stop (`name` + that generation): who is stopped is judged by this snapshot. */
 	private async stopMemberWork<T>(
 		names: string[],
 		finish: (
@@ -1960,41 +1961,41 @@ export class RosterController {
 			return member;
 		});
 		for (const name of names) this.host.stoppingMembers.add(name);
-		// 本次停活要处理的 taskId：早段（abort）与晚段（锁内删账本）共用，必须跨 await 存活。
+		// taskIds to handle in this stop: shared by the early phase (abort) and the late phase (in-lock ledger deletion), so they must survive across awaits.
 		const stopped = new Set<string>();
 		try {
 			const targets = new Set(names);
 			const targetGeneration = new Map(snapshots.map((snapshot) => [snapshot.name, snapshot.generation]));
-			// 「本代次的任务」= 记账时代次与快照一致的活。同名成员被重招成新代后，新代的活
-			// 虽然在同一个 target 名下，但代次不同，绝不能算进本次停活要删的范围。
+			// "Tasks of this generation" = work whose metering generation matches the snapshot. After a same-name member is re-hired as a new generation, the new generation's work
+			// sits under the same target but has a different generation, and must never be counted into this stop's deletion scope.
 			const ownsTarget = (task: { target: string; generation?: number }) => targets.has(task.target)
 				&& (task.generation === undefined || task.generation === (targetGeneration.get(task.target) ?? 1));
 			const paused = readTasks(this.host.paths).filter((task) => ownsTarget(task) && !this.host.pending.has(task.taskId));
-			// 旧账本里可能只有 assigned 记录、没有 journal（重启后还能结单的那批），`readTasks` 看不到它们，
-			// 这里按同一道代次闸单独抓一份身份快照（`AssignedTaskRecord` 没有 generation 字段，走「缺代次」口径）。
+			// Old ledgers may hold only assigned records and no journal (the batch that could still finish after a restart); `readTasks` does not see them,
+			// so capture an identity snapshot separately through the same generation gate (`AssignedTaskRecord` has no generation field; use the "missing generation" rule).
 			const assignedSnapshot: StoppedAssigned[] = [...this.host.assignedTasks]
 				.filter(([, rec]) => ownsTarget(rec) && (rec.state === "active" || rec.state === "queued"))
 				.map(([id, rec]) => ({ id, target: rec.target, text: rec.text, createdAt: rec.createdAt, assigner: rec.assigner }));
-			// 暂停会话锁覆盖「停活 → 复核 → 删账本 → 落花名册」整段，任何出口都必须释放（早放会漏锁）。
+			// The pause-session lock covers "stop → re-validation → ledger deletion → roster persist" as a whole; every exit must release it (releasing early loses the lock).
 			const release = this.host.lockPausedSessions(paused);
-			// 本次停活要处理的 taskId 必须在停活之前拍快照：`pool.abort` 会让在跑任务的回合收尾，
-			// pending 随之清空，之后再数一遍就漏掉「正在跑的那几条」，/steward stop 就删不干净。
+			// The taskIds to handle must be snapshotted before stopping: `pool.abort` winds down running turns,
+			// clearing pending, so counting afterwards misses "the ones still running" and /steward stop would not clean up fully.
 			for (const { taskId } of paused) stopped.add(taskId);
 			for (const [id, task] of this.host.pending) if (ownsTarget(task)) stopped.add(id);
-			// 停活前把「这次要停的条目」的引用抓一份快照：abort 成功后回合收尾会把条目从 pending 摘掉
-			// （`queueTask` 的 finally），复核失败时必须靠这份快照把它们放回 map —— 只有 taskId 放不回去。
+			// Snapshot references to "the entries to stop" before stopping: once the abort succeeds, turn wind-down removes them from pending
+			// (`queueTask`'s finally), so on re-validation failure this snapshot must put them back into the map — taskIds alone cannot be restored.
 			const quiesced = new Map<string, QueuedTask>();
 			for (const [id, task] of this.host.pending) if (stopped.has(id)) quiesced.set(id, task);
-			// `release()` 的 try/finally 罩住「停活 + 复核 + 锁内提交 + 账本清理」整段：abort 这一步也算停活，
-			// 早放锁会让这期间别人的暂离/召回漏锁。
+			// `release()`'s try/finally wraps "stop + re-validation + in-lock commit + ledger cleanup" as a whole: the abort itself counts as the stop,
+			// and releasing early would let others' pause/recall slip through the lock in the meantime.
 			try {
-				// 早段（停活）：**只掐结果通道**（`cancellation.abort()` + 取消通知），按 taskId 精确，
-				// **不摘 pending** —— 任务身份要留到复核结论出来（复核失败时同代任务得能继续处理）。
-				// 它必须排在 `pool.abort` 之前：被叫停的回合在 `release()` 之后仍会交答复，
-				// 早段没掐掉信号，晚到答复就能结算（写报告 + 给 boss 发回执）。
-				// `executeTaskBody` 的 `active()`（`!stopped && !cancellation.signal.aborted &&
-				// pending.get(taskId) === pending`）随即变假，晚到结果只在 `if (!active()) return;` 处被丢掉。
-				// 账本（tasks.json / assigned）一个字节都不动 —— 那是晚段的事。
+				// Early phase (stop): **only cut the result channel** (`cancellation.abort()` + cancellation notice), precisely by taskId,
+				// and **do not remove pending** — task identity must live until the re-validation verdict (same-generation tasks must keep being handleable on failure).
+				// It must run before `pool.abort`: a cancelled turn still delivers a reply after `release()`,
+				// and with the signal not yet cut, a late reply could settle (write a report + send a receipt to boss).
+				// `executeTaskBody`'s `active()` (`!stopped && !cancellation.signal.aborted &&
+				// pending.get(taskId) === pending`) then turns false, and a late result is dropped at `if (!active()) return;`.
+				// The ledger (tasks.json / assigned) is not touched by a single byte — that is the late phase's job.
 				this.host.quiesceTasks(stopped);
 				const results = await Promise.allSettled(names.map(async (name) => {
 					await this.host.pool.abort(name);
@@ -2015,21 +2016,21 @@ export class RosterController {
 						throw new Error(`Roster changed for ${snapshot.name}; please re-confirm the member list`);
 					}
 				}
-				// 账本清理是**不可逆**的（tasks.json / assigned 账本删了就补不回来），所以它不能在这里做：
-				// 这里的复核只是一次读盘，花名册真正的最终校验在 finish 回调里 `commitRosterChange` 的锁内。
-				// 两步之间的窗口里别人一改花名册，账本就已经被删光了 —— 账本三步全部交给 finish 在锁内提交之后执行
-				// （`clearStoppedLedger`）。这里只把「停活前确属本代次的 taskId」交出去。
-				// 交出去的 `targets` 只认停活前那份花名册快照：请求里写的是代号、调用窗口里代号被改派给别人时，
-				// 这里仍是「本次真正被停的那一位、它当时是哪一代」，调用方不必再靠事后 `locate` 猜。
+				// Ledger cleanup is **irreversible** (a deleted tasks.json / assigned ledger cannot be restored), so it cannot happen here:
+				// this re-validation is only one disk read; the roster's real final verification runs inside `commitRosterChange`'s lock in the finish callback.
+				// If someone changes the roster in the window between the two steps, the ledger would already be wiped — all three ledger steps
+				// are left to finish, after the in-lock commit (`clearStoppedLedger`). Here only the "taskIds that really belonged to this generation before the stop" are handed over.
+				// The handed-over `targets` trust only the pre-stop roster snapshot: the request says a codename, and even if that codename was reassigned to someone else meanwhile,
+				// this remains "the one actually stopped and which generation it was then"; the caller need not guess afterwards via `locate`.
 				return finish(
 					stopped,
 					assignedSnapshot,
 					snapshots.map((snapshot) => ({ name: snapshot.name, generation: snapshot.generation ?? 1 })),
 				);
 			} catch (error) {
-				// 停活/复核失败：成员还在岗、盘上账本一个字没改，必须让同代任务在当前进程可继续，
-				// 新代一律不接管。代次**现读盘**：停活窗口里成员可能已被重招成新代 / 暂离 / 改部门，
-				// 按停活前的快照恢复等于复活别人已经作废的活。读盘失败就退回内存里的团队。
+				// Stop/re-validation failure: the member is still on duty and not a byte of disk ledger changed, so same-generation tasks must be able to continue in this process;
+				// a new generation never takes over. The generation is **read from disk right now**: in the stop window a member may have been re-hired as a new generation / paused / moved department,
+				// and restoring from the pre-stop snapshot would resurrect work others have already invalidated. If the disk read fails, fall back to the in-memory team.
 				let latest: Team;
 				try {
 					latest = this.host.reload();
@@ -2041,8 +2042,8 @@ export class RosterController {
 					const member = latest.members[name];
 					if (member) latestGeneration.set(name, member.generation ?? 1);
 				}
-				// `quiesced` 里可能有「不在快照代次、但等于最新代次」的活（停活窗口里被重招成新代后登记的那批），
-				// 代次断言只看最新花名册：这类新代的活不能留成 aborted（那会让它们永远结算不了）。
+				// `quiesced` may contain work "not of the snapshot generation but equal to the latest generation" (registered after being re-hired as a new generation inside the stop window);
+				// the generation assertion looks only at the latest roster: such new-generation work must not stay aborted (that would make them never settleable).
 				for (const [id, task] of this.host.pending) if (stopped.has(id)) quiesced.set(id, task);
 				this.host.recoverQuiesced(quiesced, latestGeneration);
 				throw error;
@@ -2057,7 +2058,7 @@ export class RosterController {
 	async stopWork(target: string): Promise<{
 		ok: boolean;
 		message: string;
-		/** 成功时带上本次实际被停的成员身份（停活前那份花名册快照，不是事后 `locate`）；失败时没有。 */
+		/** On success carries the identities actually stopped (the pre-stop roster snapshot, not an after-the-fact `locate`); nothing on failure. */
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		this.host.reload();
@@ -2068,7 +2069,7 @@ export class RosterController {
 		if (!names.length) return { ok: true, message: "no member tasks to stop" };
 		const who = selected ? selected.member.codename : "all members";
 		return this.stopMemberWork(names, (stopped, assigned, targets) => {
-			// `/steward stop` 的既有语义：真停机，成员仍在册，所以删完账本后什么都不用再提交。
+			// Existing semantics of `/steward stop`: a real shutdown with the member still on the roster, so nothing more must be committed after the ledger cleanup.
 			const removed = this.clearStoppedLedger(stopped, assigned);
 			this.flushStoppedTaskHistory(removed, "task stopped manually");
 			return { ok: true, message: `Stopped work of ${who} (cancelled ${stopped.size} task(s))`, targets };
@@ -2110,7 +2111,7 @@ export class RosterController {
 	async fire(names: string[], actor = "boss"): Promise<{
 		ok: boolean;
 		message: string;
-		/** 成功时带上**本次实际被摘出花名册**的那几位（`name` + 停活前那一刻的代次）；失败时没有。 */
+		/** On success carries **the ones actually removed from the roster** (`name` + the generation at the moment before the stop); nothing on failure. */
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		this.host.reload();
@@ -2166,13 +2167,13 @@ export class RosterController {
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
-		// 停活是异步的（abort / 收工可能很久），期间花名册可能被人改。先记下这一刻的代次，
-		// 落盘时在锁内从最新花名册复核：代次变了就整次失败，绝不按旧内存态去删人。
+		// Stopping is async (abort / wind-down can take a long time) and the roster may change meanwhile. Record the generation of this moment first,
+		// then re-validate against the latest roster inside the lock when persisting: a generation mismatch fails the whole call, and people are never removed based on stale memory.
 		const generations = unique.map((name) => ({ name, generation: this.host.team.members[name]?.generation ?? 1 }));
 		const archives = unique.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
-			// 只算不写：落盘挪到 finish 回调里（那时花名册已复核通过）。
+			// Compute only, never write: persisting is deferred to the finish callback (roster re-validated by then).
 			return this.collectArchive(member, "fire", firedAt, deadline);
 		});
 		let rebindNames: string[] = [];
@@ -2189,14 +2190,14 @@ export class RosterController {
 						throw new Error(`Roster changed: ${target.name} is now a different generation; temporary leave was not executed`);
 					}
 				}
-				// 不可逆的账本清理不在这里：见下面的 afterSave（锁内、`saveTeamNow` 之后）。
+				// Irreversible ledger cleanup does not happen here: see afterSave below (in-lock, after `saveTeamNow`).
 				vacated = disk.departments
 					.filter((dept) => unique.includes(dept.manager))
 					.map(({ name, manager }) => ({ name, manager }));
 				fired = fireMembers(disk, this.host.paths, unique);
 				for (const member of fired) addRecall(disk, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
 			}, () => {
-				// 锁内、`saveTeamNow` 之后：花名册已定稿才动账本。删账本不可逆，早一步都可能删掉别人的活。
+				// In-lock, after `saveTeamNow`: the ledger is only touched once the roster is final. Ledger deletion is irreversible and one step early may delete others' work.
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
 			this.flushStoppedTaskHistory(removedStopped, "member on temporary leave; task stopped");
@@ -2229,15 +2230,15 @@ export class RosterController {
 				actorLabel,
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 			});
-			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
-			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
+			// Ledger cleanup happens only in `clearStoppedLedger` (in-lock, after the roster commit, precisely by snapshot identity):
+			// rescanning by target name here would unconditionally wipe records rewritten inside the stop window (and wipe others' new work).
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
-			// 回交身份给调用方去摘暂停快照：调用方不能自己 `locate` 猜 —— 这里用的是 `reload()` 之后、
-			// 停活前那份花名册上真正下手的几位，两次定位在代号改派窗口里会分叉。
+			// Hand the identities back so the caller can remove pause snapshots: the caller must not guess via `locate` — these are the ones
+			// actually hit on the post-`reload()`, pre-stop roster, and two lookups diverge inside the codename-reassignment window.
 			return {
 				ok: true,
 				targets,
@@ -2245,7 +2246,7 @@ export class RosterController {
 					`Put ${list} on temporary leave (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
 					`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
 					`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/steward recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
-					// 花名册已落盘、账本清理或交接簿登记失败：必须让 boss 看见「人已暂离但善后有告警」，不能谎报失败或跳过内存清理。
+					// Roster persisted but ledger cleanup or handover registration failed: boss must see "members paused but the wrap-up has warnings"; never report failure falsely or skip the memory cleanup.
 					...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 					...postCommitWarnings.map((w) => `⚠ ${w}`),
 				].join("\n"),
@@ -2267,8 +2268,8 @@ export class RosterController {
 	}
 
 	/**
-	 * 解散部门不会自动合并或删除部门主分支工作树（其中可能有未合入成果）。
-	 * 若该部门仍有部门主分支，返回一句提示：保留现场的位置、以它为基线的下级工作树，以及应由 boss 收尾。
+	 * Dissolving a department does not auto-merge or delete its main-branch worktree (which may hold unmerged results).
+	 * If that department still has a main branch, return a hint: where the scene is kept, the downstream worktrees based on it, and that boss should wrap it up.
 	 */
 	private dissolvedWorktreeNotice(department: string): string | undefined {
 		let record: WorktreeRecord | undefined;
@@ -2290,9 +2291,9 @@ export class RosterController {
 	}
 
 	/**
-	 * 仅解散「空壳部门」（供模型 `dept({ action: "dissolve" })` 安全收拢历史空部门）：
-	 * 必须同时满足 ① 0 名在岗成员、② 0 个子部门、③ handover.json 无积压消息、
-	 * ④ 若存在部门主分支 worktree 则无下级依赖且无未合入改动（空部门工作树自动清理）。
+	 * Dissolves only "empty shell departments" (for the model's `dept({ action: "dissolve" })` to safely retire historical empty departments):
+	 * must satisfy all of ① 0 members on duty, ② 0 sub-departments, ③ no backlog messages in handover.json,
+	 * ④ if a main-branch worktree exists, no downstream dependencies and no unmerged changes (an empty department's worktree is cleaned automatically).
 	 */
 	async dissolveEmptyDepartment(
 		rawDepartment: string,
@@ -2428,10 +2429,10 @@ export class RosterController {
 	async suspendDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
-		/** 迁移前中文回执原文（仅供 CLI 人类可见面；模型侧经 `stripMessageZh` 剥离）。 */
+		/** The original Chinese receipt text before migration (CLI human-visible side only; the model side strips it via `stripMessageZh`). */
 		messageZh?: string;
 		archive?: string;
-		/** 成功时带上**本次实际被摘出花名册**的那几位（`name` + 停活前那一刻的代次）；失败时没有。 */
+		/** On success carries **the ones actually removed from the roster** (`name` + the generation at the moment before the stop); nothing on failure. */
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		this.host.reload();
@@ -2439,9 +2440,9 @@ export class RosterController {
 		if (!dept) return { ok: false, message: `No department "${department}"` };
 		const names = membersOf(this.host.team, department).map((member) => member.name);
 		if (names.length === 0) {
-			// 外面这份「空着」的判断来自 `reload()` 那一刻的快照。并发窗口里别人可能刚把人塞进这个部门、
-			// 刚建/刚解散它 —— 直接 `save()` 会被 `mergeTeam` 判 stale 后拿盘上版本盖回（部门连同
-			// `dissolvedDep` 记号一起回来），回执照样报成功。所以锁内重读最新花名册再确认一次空着。
+			// This outer "is it empty" judgement comes from the snapshot at `reload()`. Concurrently someone may have just put people into this department,
+			// created or dissolved it — a direct `save()` is judged stale by `mergeTeam` and overwritten with the disk version (the department comes back
+			// together with its `dissolvedDep` mark) while the receipt still reports success. So re-read and re-confirm emptiness inside the lock.
 			let beforeBindings = new Map<string, string>();
 			let promotedChildDepartments: string[] = [];
 			try {
@@ -2472,12 +2473,12 @@ export class RosterController {
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
-		// 同 fire：停活期间的并发改动一律靠「锁内重读 + 代次复核」拦住。
+		// Like fire: concurrent changes during the stop are all stopped by "in-lock re-read + generation re-validation".
 		const generations = names.map((name) => ({ name, generation: this.host.team.members[name]?.generation ?? 1 }));
 		const archives = names.map((name) => {
 			const member = this.host.team.members[name];
 			if (!member) throw new Error(`unknown member: ${name}`);
-			// 只算不写：同 fire，落盘在 finish 回调里。
+			// Compute only, never write: as with fire, persisting happens in the finish callback.
 			return this.collectArchive(member, "suspend", firedAt, deadline);
 		});
 		let beforeBindings = new Map<string, string>();
@@ -2498,7 +2499,7 @@ export class RosterController {
 						throw new Error(`Roster changed: ${target.name} is now a different generation; this dissolve did not run`);
 					}
 				}
-				// 同 fire：账本清理在 afterSave 里（锁内、`saveTeamNow` 之后）。
+				// Like fire: ledger cleanup happens in afterSave (in-lock, after `saveTeamNow`).
 				manager = disk.departments.find((entry) => entry.name === department)?.manager;
 				promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 				fired = fireMembers(disk, this.host.paths, names);
@@ -2524,7 +2525,7 @@ export class RosterController {
 			}
 			const postCommitWarnings: string[] = [];
 			if (boardRead.warning) {
-				// 看板不可读（权限拒绝/异常占位）时绝不把告警文本存成召回快照，也不误删原文件以便手工恢复。
+				// When the board is unreadable (permission denied / error placeholder), never store the warning text as the recall snapshot, and never delete the original file and lose manual recovery.
 				postCommitWarnings.push(boardRead.warning);
 			} else {
 				removeDepartmentBoard(this.host.paths, department);
@@ -2554,14 +2555,14 @@ export class RosterController {
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: `dissolve "${department}"`,
 			});
-			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
-			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
+			// Ledger cleanup happens only in `clearStoppedLedger` (in-lock, after the roster commit, precisely by snapshot identity):
+			// rescanning by target name here would unconditionally wipe records rewritten inside the stop window (and wipe others' new work).
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();
 			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
-			// 同 fire：回交身份给调用方去摘暂停快照。三是「停活前那一份花名册上真正下手的几位」，
-			// 调用方若自己按部门名去 `locate`，两次定位在代号改派窗口里会分叉、摘掉别人的条目。
+			// Like fire: hand the identities back so the caller can remove pause snapshots. The third point is "the ones actually hit on the pre-stop roster":
+			// if the caller looked them up by department name via `locate`, the two lookups would diverge in the codename-reassignment window and remove others' entries.
 			return {
 				ok: true,
 				targets,
@@ -2587,14 +2588,14 @@ export class RosterController {
 	}
 
 	/**
-	 * `recall()` 的锁内提交：与 `commitRosterChange` 同构（锁内重读最新花名册、锁外同步内存），
-	 * 但**写盘时机交给 `apply`**。
+	 * `recall()`'s in-lock commit: isomorphic to `commitRosterChange` (re-read the latest roster inside the lock, sync memory outside it),
+	 * but the **persist timing is left to `apply`**.
 	 *
-	 * 召回有两类结局都要与读到的同一份 disk 一起落盘：真的把成员放回去，以及「这次没召回成功、
-	 * 但逾期记录被清理了」。所以不能套用 `commitRosterChange` 的「apply 之后无条件 saveTeamNow」，
-	 * 也不能把逾期清理留在锁外再单独 `save()` —— 那正是被 `mergeTeam` stale 合并反向吞掉的窗口。
+	 * Two kinds of recall outcome must be persisted together with the same disk copy read: really putting members back, and "the recall did not succeed
+	 * but an overdue record was cleaned". So it cannot reuse `commitRosterChange`'s unconditional `saveTeamNow` after `apply`,
+	 * nor can overdue cleanup be left outside the lock for a separate `save()` — that is exactly the window swallowed in reverse by `mergeTeam`'s stale merge.
 	 *
-	 * `apply` 抛错即整次放弃（锁内尚未写盘），锁外不同步内存；锁内**必须**只调同步代码。
+	 * An `apply` error abandons the whole call (nothing written inside the lock); memory is not synced outside it; **only** synchronous code may run inside the lock.
 	 */
 	private commitRecall(apply: (disk: Team) => void): void {
 		const paths = this.host.paths;
@@ -2610,7 +2611,7 @@ export class RosterController {
 	async recall(target: string, options: { department?: boolean } = {}): Promise<{
 		ok: boolean;
 		message: string;
-		/** 迁移前中文回执原文（仅供 CLI 人类可见面；模型侧经 `stripMessageZh` 剥离）。 */
+		/** The original Chinese receipt text before migration (CLI human-visible side only; the model side strips it via `stripMessageZh`). */
 		messageZh?: string;
 	}> {
 		this.host.reload();
@@ -2623,8 +2624,8 @@ export class RosterController {
 		let beforeBindings = new Map<string, string>();
 		try {
 			this.commitRecall((disk) => {
-				// 逾期清理、预算校验、放回成员、会话文件重算、写盘全在同一把锁内对同一份最新花名册完成：
-				// 先改内存再 `save()` 会走 stale 合并，盘上的 tombstone 会把刚召回的人反向删掉。
+				// Overdue cleanup, budget check, putting members back, session-file recompute and persisting are all done inside the same lock against the same latest roster:
+				// changing memory and then `save()` would take the stale merge, and the tombstone on disk would delete just-recalled members in reverse.
 				const expired = expireRecalls(disk);
 				const wanted = options.department
 					? recallsOf(disk).filter((entry) => (entry.member.department ?? "") === target)
@@ -2635,7 +2636,7 @@ export class RosterController {
 							? ` (the ${Math.round(RECALL_WINDOW_MS / 60000)} min recall window has passed for ${expired.map((e) => e.name).join(", ")}; they left automatically)`
 							: "";
 					failure = `No member to recall "${target}"${why}`;
-					// 逾期归档本身是真实变更：这次召回没成功也要落盘（原有行为）。
+					// Overdue archiving is itself a real change: it must be persisted even when this recall failed (existing behavior).
 					if (expired.length > 0) saveTeamNow(paths, disk);
 					return;
 				}
@@ -2660,10 +2661,10 @@ export class RosterController {
 				for (const entry of ordered) {
 					restored.push(restoreMember(disk, entry));
 				}
-				// 恢复当轮与重启后必须经同一个会话文件：`restoreMember()` 原样继承召回条目里 fire 那一刻的
-				// sessionFile（旧扁平布局），而重启走 `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算
-				// 归属。这里不先按同一判定重算一次，恢复当轮写的历史就落在旧扁平文件里，重启后却指向分目录。
-				// 必须对 disk（即将写盘的那份）生效，否则重启后会话文件归属错。
+				// The restore turn and the post-restart load must use the same session file: `restoreMember()` inherits the sessionFile from the recall entry at fire time
+				// as-is (old flat layout), while a restart goes through `loadTeam()` → `normalizeSessionFiles()` and recomputes affiliation from the current roster.
+				// Without recomputing here by the same rule, the history written in the restore turn lands in the old flat file while a restart points to the split directory.
+				// It must apply to disk (the copy about to be written), otherwise session-file affiliation is wrong after a restart.
 				for (const member of restored) {
 					member.sessionFile = memberSessionFile(paths, disk, member.name, member.generation ?? 1, member.sessionFile || undefined);
 				}
@@ -2673,7 +2674,7 @@ export class RosterController {
 			return { ok: false, message: (error as Error).message };
 		}
 		if (failure) return { ok: false, message: failure };
-		// 整部门召回且该部门刚被恢复时，从暂离快照恢复原部门看板（在 wire / broadcastMemberContexts 之前，让成员立刻看到）。
+		// For whole-department recall of a department just restored, restore the original department board from the pause snapshot (before wire / broadcastMemberContexts, so members see it immediately).
 		for (const name of revivedDepartments) {
 			const existingBoard = readDepartmentBoardResult(paths, name);
 			if (existingBoard.warning || existingBoard.text.trim()) continue;

@@ -41,38 +41,38 @@ import {
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
 
-/** 部门主分支懒建的并发等待窗口：`git worktree add` 通常几百毫秒，留足另一个前台把目录与登记落盘。 */
+/** Concurrency window for lazy department main-branch creation: `git worktree add` usually takes a few hundred milliseconds; leave enough time for another front-end to land the directory and registration. */
 const DEPARTMENT_CREATE_WAIT_MS = 4_000;
 const DEPARTMENT_CREATE_POLL_MS = 150;
 
-/** 同步小睡：懒建是同步入口，跨进程等待只能阻塞轮询（窗口短、只在失败路径上，不进热路径）。 */
+/** Sync nap: lazy creation is a synchronous entry point, so a cross-process wait can only be a blocking poll (short window, failure path only, never on the hot path). */
 function sleepMs(ms: number): void {
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 /**
- * 协调并行写任务的隔离 worktree：分配锁、切换目录、预览、合并与丢弃。
+ * Coordinate the isolated worktrees of parallel write tasks: assignment lock, directory switching, preview, merge and drop.
  */
-/** 回执的一对文案：`message` 给模型（英文），`messageZh` 是迁移前中文原文逐字（只给命令路径）。 */
-/** 单条回执：`message` 给模型（英文），`messageZh` 是迁移前中文原文逐字（只给命令路径）。 */
+/** A pair of receipt texts: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
+/** One receipt: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
 type WorktreeReply = { ok: boolean; message: string; messageZh?: string };
 
 function msg(message: string, messageZh: string): { message: string; messageZh: string } {
 	return { message, messageZh };
 }
 
-/** 合并/丢弃的动词，两套文案各取一条。 */
+/** The merge/drop verb, one per text set. */
 const MERGE_VERB: BilingualMessage = { en: "merge", zh: "合并" };
 const DROP_VERB: BilingualMessage = { en: "drop", zh: "丢弃" };
 
 export class WorktreeCoordinator {
-	/** 已经开工的写任务（taskId → member name）。 */
+	/** Write tasks already started (taskId → member name). */
 	readonly writers = new Map<string, string>();
-	/** 成员切入隔离目录前加锁，收到复位确认后才释放。 */
+	/** Members lock before switching into an isolated directory and are released only after a reset confirmation. */
 	private readonly boundWorktrees = new Map<string, { release: () => void; dir: string }>();
-	/** 复位未确认却被新绑定顶替的旧锁：停止时兜底释放，免得永久留在磁盘上。 */
+	/** An old lock replaced by a new binding before reset was confirmed: released as a stop-time fallback so it does not sit on disk forever. */
 	private readonly orphanedLocks = new Set<() => void>();
-	/** 串行化并发 `settleWorktree`（merge/drop），并供 `prepareTaskWorkspace` 等待在途合入完成。 */
+	/** Serializes concurrent `settleWorktree` calls (merge/drop) and lets `prepareTaskWorkspace` wait for in-flight merges to finish. */
 	private settleChain: Promise<void> = Promise.resolve();
 	private activeSettles = 0;
 
@@ -94,12 +94,12 @@ export class WorktreeCoordinator {
 		return this.boundWorktrees.get(member)?.dir;
 	}
 
-	/** 是否有正在执行中的 `settleWorktree`（merge / drop）操作。 */
+	/** Whether a `settleWorktree` (merge / drop) operation is currently executing. */
 	isSettling(): boolean {
 		return this.activeSettles > 0;
 	}
 
-	/** 等待当前在途的 `settleWorktree` 队列全部落定，避免新任务起跑与合并/删树互踩。 */
+	/** Wait for the in-flight `settleWorktree` queue to settle, so a starting task and a merge/tree deletion do not step on each other. */
 	async waitForSettling(): Promise<void> {
 		await this.settleChain;
 	}
@@ -111,7 +111,7 @@ export class WorktreeCoordinator {
 		this.orphanedLocks.clear();
 	}
 
-	/** 判定当前目标是否需要建临时 worktree。 */
+	/** Decide whether the current target needs a temporary worktree. */
 	isolationVerdict(
 		target: string,
 		pendingTasks: Iterable<{ target: string }>,
@@ -138,7 +138,7 @@ export class WorktreeCoordinator {
 		return needsIsolation({ root: this.cwd, hasWriter });
 	}
 
-	/** 按需要申请或复用隔离 checkout，并持共享锁防止其他进程清理。 */
+	/** Create or reuse an isolated checkout as needed, holding the shared lock to keep other processes from cleaning it. */
 	isolateFor(
 		taskId: string,
 		target: string,
@@ -182,8 +182,8 @@ export class WorktreeCoordinator {
 			const useDeptBase = Boolean(deptBase && existsSync(deptBase.path));
 			const warnings: string[] = [];
 			if (!existing) {
-				// 未提交改动要查「实际切出任务 worktree 的那个目录」：以部门主分支为基线时是部门工作树
-				// （部长在里面直接改、尚未提交的内容同样不会进入新任务），否则才是根主目录。
+				// Uncommitted changes must be queried on "the directory the task worktree was actually cut from": with a department main branch as baseline that is the department worktree
+				// (the manager's direct edits there are equally uncommitted and equally absent from the new task); otherwise it is the root main directory.
 				const baseDir = useDeptBase && deptBase ? deptBase.path : repo;
 				const whereZh = useDeptBase && deptBase ? `部门主分支工作树（${deptBase.branch}）` : "主目录";
 				const dirty = dirtyProjectFiles(baseDir, 5);
@@ -231,14 +231,14 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 把成员放回主目录并释放它的共享锁。
+	 * Put the member back in the main directory and release its shared lock.
 	 *
-	 * 返回 `undefined` 表示已确认成员不会再写那个 checkout；否则返回一句可以如实
-	 * 转述给用户的提示，并保留共享锁等下一次起跑/显式复位再重试。
+	 * Returning `undefined` means the member is confirmed to never write that checkout again; otherwise it returns a line that can be
+	 * relayed truthfully to the user, keeping the shared lock for the next start or an explicit reset to retry.
 	 *
-	 * 「已确认」由 `RackPool.releaseMemberDir` 在它自己的 `changeBinding` 内判定：
-	 * 进程已退出（没有会话能继续写）才算退场；`release-dir` RPC 超时/失败一律算
-	 * 未确认 —— 进程可能还活着，只是没回话，绝不能因此放掉仍在用的 checkout。
+	 * "Confirmed" is decided by `RackPool.releaseMemberDir` inside its own `changeBinding`:
+	 * only a process that has exited (no session can keep writing) counts as retired; a `release-dir` RPC timeout/failure always counts as
+	 * unconfirmed — the process may still be alive and merely silent, and a checkout still in use must never be dropped for that.
 	 */
 	async releaseWorktree(member: string, options: { requireConfirmed?: boolean } = {}): Promise<string | undefined> {
 		const current = this.boundWorktrees.get(member);
@@ -248,7 +248,7 @@ export class WorktreeCoordinator {
 		let reasonZh = "成员目录复位未确认";
 		try {
 			const result = await this.pool.releaseMemberDir(member, current.dir);
-			// 旧式假池/桩返回 void 时按「复位成功」处理（`setMemberDir` 不抛就是确认）。
+			// Old fake-pool/stub returning void is treated as a successful reset (`setMemberDir` not throwing means confirmed).
 			confirmed = result?.confirmed !== false;
 			if (result && result.confirmed === false && result.reason) {
 				reason = result.reason;
@@ -258,7 +258,7 @@ export class WorktreeCoordinator {
 			reason = (error as Error).message;
 			reasonZh = reason;
 		}
-		// 复位期间可能已经换上了新绑定（新任务/新 worktree）：那把锁不属于本次，绝不释放。
+		// A new binding (new task/new worktree) may have been installed during the reset: that lock is not ours, never release it.
 		const replaced = this.boundWorktrees.get(member) !== current;
 		if (!replaced && confirmed) {
 			this.boundWorktrees.delete(member);
@@ -270,14 +270,14 @@ export class WorktreeCoordinator {
 			return undefined;
 		}
 		if (replaced) this.orphanedLocks.add(current.release);
-		// 起跑前必须先确认上一个 checkout 真的放手了：这里抛错等于拒绝在目录不明的状态下开工。
+		// Before starting, the previous checkout must be confirmed released: throwing here means refusing to work in a directory of unknown ownership.
 		if (options.requireConfirmed) throw new WorktreeError(reason, reasonZh);
 		return replaced
 			? `the member directory could not be reset: ${reason}. That member has already been rebound to a new task, so the old lock will not release the new binding.`
 			: `the member directory could not be reset: ${reason}. The isolation directory stays protected; review it after the member leaves.`;
 	}
 
-	/** 将成员会话（如部门部长）绑定到指定工作树目录并持有共享锁，切入后即可在部门主分支内自由读写。 */
+	/** Bind a member session (e.g. a department manager) to a given worktree directory and hold the shared lock; once switched in it can read and write freely inside the department main branch. */
 	async bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined> {
 		const current = this.boundWorktrees.get(member);
 		if (current?.dir === record.path) return undefined;
@@ -301,10 +301,10 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 部门 worker 的写任务是否必须以部门主分支为基线隔离（不论有无其他并行写者）：
-	 * - 所属部门已有部门主分支工作树；或
-	 * - 派活人就是该部门现任部长（由 `isolateFor` 懒建部门主分支）。
-	 * 仅 git 仓库生效；boss 直属 worker 不受影响，仍走「单写直接在主目录」的快路径。
+	 * Whether a department worker's write task must be isolated with the department main branch as baseline (regardless of other parallel writers):
+	 * - The department already has a department main-branch worktree; or
+	 * - The assigner is that department's current manager (lazily creating the department main branch via `isolateFor`).
+	 * Git repositories only; boss's directly assigned workers are unaffected and keep the fast path "single writer runs in the main directory".
 	 */
 	requiresDepartmentIsolation(target: string, team: Team, assigner?: string): boolean {
 		const member = team.members[target];
@@ -320,8 +320,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 部门部长的常驻工作目录：成员是某部门的现任部长、且该部门已有部门主分支工作树时返回该记录。
-	 * 部长不跑任务隔离目录，它的「家」就是本部门主分支工作树。
+	 * The department manager's resident working directory: returned when the member is the current manager of a department that already has a department main-branch worktree.
+	 * A manager does not run a task isolation directory; its "home" is the department main-branch worktree.
 	 */
 	homeWorktreeOf(member: string, team: Team): WorktreeRecord | undefined {
 		const current = team.members[member];
@@ -333,8 +333,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 让部长驻留其常驻部门工作树（幂等，已驻留同一目录时不做任何切换）。
-	 * 没有常驻目录时返回 `{ bound: false }` 且不动现有绑定，由调用方按原逻辑处理。
+	 * Keep the manager resident in its department worktree (idempotent; no switch when already resident in the same directory).
+	 * With no resident directory it returns `{ bound: false }` and leaves the existing binding alone, for the caller to handle as before.
 	 */
 	async ensureHomeBinding(member: string, team: Team): Promise<{ bound: boolean; warning?: string }> {
 		const home = this.homeWorktreeOf(member, team);
@@ -343,7 +343,7 @@ export class WorktreeCoordinator {
 		return warning ? { bound: false, warning } : { bound: true };
 	}
 
-	/** 合并或清理工作树前，先释放当前仍驻留在该目录上的成员绑定（如部门部长），避免自锁 ProjectBusyError。 */
+	/** Before merging or cleaning a worktree, first release member bindings (e.g. a department manager) still resident there, avoiding a self-inflicted ProjectBusyError. */
 	async releaseWorktreeHolders(taskId: string): Promise<string | undefined> {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
@@ -354,7 +354,7 @@ export class WorktreeCoordinator {
 		return undefined;
 	}
 
-	/** 当前绑定（驻留）在指定目录上的成员。 */
+	/** Members currently bound (resident) in the given directory. */
 	private holdersOf(dir: string): string[] {
 		const holders: string[] = [];
 		for (const [member, bound] of this.boundWorktrees) {
@@ -364,8 +364,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 以指定工作树为集成目标（`parentTaskId` / `parentPath`）的下级工作树：子部门主分支或下属任务隔离目录。
-	 * 父工作树一旦被合并清理或丢弃，这些下级会同时失去基线分支与合并目标，因此必须先收尾下级。
+	 * Subordinate worktrees targeting the given worktree as integration target (`parentTaskId` / `parentPath`): child department main branches or subordinate task isolation directories.
+	 * Once the parent worktree is merged away or dropped, these subordinates lose both baseline branch and merge target, so the subordinates must be wrapped up first.
 	 */
 	dependentWorktrees(taskId: string, records: WorktreeRecord[] = this.worktreeList()): WorktreeRecord[] {
 		const record = records.find((entry) => entry.taskId === taskId);
@@ -394,9 +394,9 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 索引丢过之后重建的下级记录只剩 taskId 与分支：`base` 与 `parentTaskId` 都没了。它们**可能**仍是该部门分支
-	 * 的下级，只是没有任何字段能证实；而部门分支一旦被删，这些记录就永久失去合并目标（`mergeWorktree` 对缺基线
-	 * 的记录一律拒绝，也不替人猜目标）。所以宁可拒绝，也不拿猜测换一次「看起来成功」的清理。
+	 * Subordinate records rebuilt after an index loss carry only taskId and branch: `base` and `parentTaskId` are gone. They **may** still be
+	 * subordinates of that department branch, but no field proves it; and once the department branch is deleted these records permanently lose
+	 * their merge target (`mergeWorktree` refuses records without a baseline and never guesses a target). Refusing beats trading a guess for a "looks successful" cleanup.
 	 */
 	private unknownBaselineRefusal(
 		record: WorktreeRecord | undefined,
@@ -418,13 +418,13 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 执行凭据：账本行上仍挂着未结算的执行快照 `run`（在途/排队/返工登记），或无 sessionId 返工登记
-	 * 写下的目录认领 `worktreeClaim`。两者是同一凭据的两种落点，由 `clearTaskRun` 在交卷/失败/停止/
-	 * 结单/恢复清理时同时清除。prune / merge / drop 三个入口共用这一个判据：旧 `active` 行若已无凭据
-	 * （如旧版本的失败单），就不得再挡住验收与清理。
+	 * Execution credential: an unsettled run snapshot still attached to the ledger row (`run` — in flight/queued/rework registration), or the directory
+	 * claim `worktreeClaim` written by a rework registration without a sessionId. Both are landing spots of the same credential, cleared together by
+	 * `clearTaskRun` on report/failure/stop/finish/recovery cleanup. prune / merge / drop share this single criterion: an old `active` row without a credential
+	 * (e.g. a failed task from an older version) must no longer block acceptance and cleanup.
 	 *
-	 * 已交卷待验收（`pending_review` 且 `reportedDone`）的行不算凭据：交付登记与收尾是两步，任一步被
-	 * 跳过都会留下残留 `run`（如返工轮尚未起跑就收到 `report(done)`），它一旦被当凭据就会永久拒绝验收。
+	 * A row already reported for review (`pending_review` with `reportedDone`) is not a credential: delivery registration and wrap-up are two steps, and skipping
+	 * either leaves a residual `run` behind (e.g. `report(done)` arriving before the rework round starts); treating it as a credential would refuse acceptance forever.
 	 */
 	private executionClaimRefusal(taskId: string): BilingualMessage | undefined {
 		const row = readTaskLedger(this.paths).get(taskId);
@@ -432,8 +432,8 @@ export class WorktreeCoordinator {
 		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
 		if (!row.run && !row.worktreeClaim) return undefined;
 		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
-		// 交卷登记已落盘（待验收 / reportedDone）但 run 还在：`settleDeliveredReport` 的收尾（重命名报告、摘 run）
-		// 可能在另一个前台或刚要发生。这不是「仍在执行」，而是随时会结束的发布窗口，文案必须可重试。
+		// The delivery registration is on disk (pending review / reportedDone) while the run remains: `settleDeliveredReport`'s wrap-up (renaming the report, detaching the run)
+		// may be under way in another front-end or about to happen. This is not "still executing" but a publication window that ends momentarily, so the wording must be retryable.
 		if (row.reportedDone === true || row.state === "pending_review") {
 			return {
 				en: `the delivery report for task ${taskId} is being published${where ? ` (the execution claim still holds ${where})` : ""}; this window usually ends instantly. Retry the review/clean-up shortly; if it persists, check with worktree show and the task state whether the report and the submission actually landed.`,
@@ -449,7 +449,7 @@ export class WorktreeCoordinator {
 	private discardValidityRefusal(record: WorktreeRecord): BilingualMessage | undefined {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
-		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
+		// "Missing baseline record" means **cannot determine**, not "really has unmerged content": saying the latter implies the only way out is a forced delete.
 		const unknownBaseline = record.base === "" || validity.unknownBaseline === true;
 		const whyEn = unknownBaseline
 			? `cannot confirm whether this directory still holds unmerged content (${validity.reason}); restore the baseline record to re-evaluate`
@@ -464,8 +464,8 @@ export class WorktreeCoordinator {
 	}
 
 	private mainWriterRefusal(isNested: boolean, options: { mainWriter?: string }): BilingualMessage | undefined {
-		// 是否合入根主分支必须用与实际 merge 同源的 canonical target 判定：
-		// 旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍属根目标，不得误当嵌套部门而跳过主目录写者互斥。
+		// Whether something merged into the root main branch must be judged by the canonical target shared with the actual merge:
+		// an old record whose `parentPath` points at a root alias (duplicate separators, symlinks) is still a root target and must not be mistaken for a nested department to skip the main-directory writer mutex.
 		if (isNested || !options.mainWriter) return undefined;
 		return {
 			en: `member ${options.mainWriter} is running a write task in the main directory; concurrent worktree merges are forbidden (they would destroy that working state or pollute change attribution). Wait for that task to finish before merging.`,
@@ -474,14 +474,14 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 返工/恢复复用**既有隔离目录**的登记守卫：短同步区间内先取该目录共享锁，复查索引与目录仍在，
-	 * 再执行 `run`（账本登记）并立即释放；不得跨 `await` 持锁。
+	 * Registration guard when rework/recovery reuses an **existing isolated directory**: inside a short synchronous section take that directory's shared lock, re-check that index and directory still exist,
+	 * then execute `run` (ledger registration) and release immediately; never hold the lock across `await`.
 	 *
-	 * 与 `pruneWorktrees` 的目录独占锁构成真正的互斥：
-	 * - 先登记：登记在共享锁内落盘，prune 拿到独占锁后重读账本 → 保留；
-	 * - 先清理：prune 已删目录并释放独占锁，这里复查发现索引/目录失联 → 明确拒绝，`run` 不执行
-	 *   （因此没有账本写入、没有返工消息）；
-	 * - 目录被合并/丢弃/验收独占时同样当场拒绝，不排队等待。
+	 * It forms genuine mutual exclusion with `pruneWorktrees`' exclusive directory lock:
+	 * - Register first: the registration lands under the shared lock, prune re-reads the ledger after taking the exclusive lock → kept;
+	 * - Clean first: prune already deleted the directory and released the exclusive lock, this re-check finds the index/directory gone → refuse outright and `run` does not execute
+	 *   (hence no ledger write, no rework message);
+	 * - The directory being merged/dropped/under review is likewise refused on the spot, never queued.
 	 */
 	withReusedWorktree<T>(
 		taskId: string,
@@ -517,7 +517,7 @@ export class WorktreeCoordinator {
 		}
 	}
 
-	/** 驻留成员在途的统一文案：源记录与 targetDir 对应记录共用，保证 merge/drop 判据同源。 */
+	/** Unified wording for a resident member in flight: shared between the source record and the record at targetDir, keeping merge/drop criteria single-sourced. */
 	private residentHoldersNote(activeHolders: string[], verb: BilingualMessage): BilingualMessage {
 		return {
 			en: `resident member(s) ${activeHolders.join(", ")} are still running or waiting. Wait until they are idle before ${verb.en}, to avoid interrupting live sessions.`,
@@ -526,8 +526,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * merge / drop 的只读预检：在释放任何成员目录绑定**之前**拦下注定失败的操作，
-	 * 避免「先把在途成员踢出隔离目录、随后又因任务未完成被拒」这类白付代价的副作用。
+	 * Read-only precheck for merge / drop: reject a doomed operation **before** releasing any member directory binding,
+	 * avoiding the pointless side effect "kick an in-flight member out of the isolated directory, then reject because the task is unfinished".
 	 */
 	precheckSettle(
 		taskId: string,
@@ -539,16 +539,16 @@ export class WorktreeCoordinator {
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
 			/**
-			 * 本次操作发起人的**已验证成员身份**，且仅限于「该成员会话同步等待回执」的入口
-			 * （`runtime-delivery` 的 member RPC：已核对花名册代次）。
+			 * The **verified member identity** of this operation's initiator, limited to entries where "that member's session synchronously waits for the receipt"
+			 * (`runtime-delivery`'s member RPC: roster generation already verified).
 			 *
-			 * 目标部门树的驻留判据需要区分「发起人自合并」与「他人驻留」：部长在自己的回合里
-			 * 合入下属分支时 `isMemberActive(部长)` 必为真，若不做区分，部门主流程会被自己的
-			 * 在途态挡住。发起人确实是该目录的驻留者时，本次合并由它同步发起、它自己的会话正
-			 * 阻塞等待回执，不存在与其并发写入该目录的另一个自己，因此放行；其余驻留者仍拒绝。
+			 * The residency criterion of the target department tree must distinguish "initiator merging itself" from "someone else resident": a manager merging a subordinate's
+			 * branch inside its own turn always has `isMemberActive(manager)` true, and without the distinction the department main flow would be blocked by its own
+			 * in-flight state. When the initiator really is the resident of that directory, this merge is issued synchronously by it and its own session is blocked waiting
+			 * for the receipt, so no other copy of itself writes that directory concurrently — allowed; every other resident is still refused.
 			 *
-			 * **CLI / boss 工具不得传**：前台没有可验证的成员身份，`focus` 之类的界面状态不是
-			 * actor，拿它填 requester 会让人借焦点冒充驻留部长；省略即失败关闭。
+			 * **CLI / boss tools must not pass it**: the front-end has no verifiable member identity, `focus` and similar UI state is not an
+			 * actor, and filling requester with it would let anyone impersonate the resident manager by focus; omitting it fails closed.
 			 */
 			requester?: string;
 		} = {},
@@ -558,7 +558,7 @@ export class WorktreeCoordinator {
 		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
 		let targetRecord: WorktreeRecord | undefined;
 		if (action === "merge") {
-			// 策略/目标参数冲突必须在弹确认、release-dir 与其他变更之前就拒绝（与 mergeWorktree 同一判定）。
+			// Strategy/target parameter conflicts must be rejected before the confirmation dialog, release-dir or any other change (same judgement as mergeWorktree).
 			resolved = resolveMergeTarget(record, {
 				...(options.targetDir ? { targetDir: options.targetDir } : {}),
 				...(options.strategy ? { strategy: options.strategy } : {}),
@@ -566,9 +566,9 @@ export class WorktreeCoordinator {
 			if (!resolved.ok) return { en: resolved.reason, zh: resolved.reasonZh ?? resolved.reason };
 			const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 			if (writer) return writer;
-			// 嵌套合并会就地改写 targetDir 目录；目标若是受管部门工作树，必须与 drop 同一驻留判据：
-			// 驻留部长仍在执行/等待时合入会直接踩进其活目录（merge 只持 shared 锁，与驻留兼容），
-			// 所以驻留保护必须同时覆盖「源记录」和「目标记录」，不能只拦删树不拦改写。
+			// A nested merge rewrites targetDir in place; if the target is a managed department worktree, the same residency criterion as drop applies:
+			// merging while its resident manager is still executing/waiting writes straight into its live directory (merge only holds the shared lock, which residency allows),
+			// so residency protection must cover both the source record and the target record, not just block tree deletion without blocking rewrites.
 			targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 		}
 		if (action === "merge" || !options.force) {
@@ -592,7 +592,7 @@ export class WorktreeCoordinator {
 				targetRecord.taskId !== record.taskId &&
 				isDepartmentWorktree(targetRecord)
 			) {
-				// 发起人自身不是「他人驻留」：部长自合并由其同步发起且正等待回执，不会与自己并发写目录。
+				// The initiator itself is not an "other resident": a manager merging itself issues it synchronously and is waiting for the receipt, never writing the directory concurrently.
 				const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
 				if (otherHolders.length > 0) {
 					const note = this.residentHoldersNote(otherHolders, MERGE_VERB);
@@ -610,10 +610,10 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 安全执行 merge / drop：
-	 * 1. 先做只读预检（在途任务、活跃驻留部长、下级依赖、有效内容、主目录写者），不通过则不产生任何副作用；
-	 * 2. 仅对**部门主分支工作树**释放驻留成员（部长）的目录绑定，任务隔离目录绝不在此踢人；
-	 * 3. 操作失败且工作树仍在时，把刚释放的驻留成员重新绑定回去，不让部长白白丢失部门目录。
+	 * Execute merge / drop safely:
+	 * 1. Run the read-only precheck first (in-flight tasks, active resident managers, subordinate dependencies, effective content, main-directory writers); nothing happens if it fails;
+	 * 2. Release resident members (managers) only for **department main-branch worktrees**; task isolation directories never get anyone kicked out here;
+	 * 3. When the operation fails and the worktree still stands, rebind the members just released so the manager does not lose the department directory for nothing.
 	 */
 	async settleWorktree(
 		taskId: string,
@@ -625,7 +625,7 @@ export class WorktreeCoordinator {
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
-			/** 操作发起人（见 `precheckSettle`）：仅用于豁免「发起人本人驻留」的目标树，不放宽他人驻留。 */
+			/** Operation initiator (see `precheckSettle`): used only to exempt the target tree's own resident, never to relax other residents' protection. */
 			requester?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
@@ -682,8 +682,8 @@ export class WorktreeCoordinator {
 		const result = run();
 		if (released.length === 0) return result;
 		const restore = await this.rebindHolders(released, taskId, options.shouldRebind);
-		// 成功不等于现场已清理：零提交 squash、被忽略的交付物、`strategy: "no-ff"` 保留历史都会留下目录与分支。
-		// 此时把部长静默挪回主目录会让它在根仓直写（manager 守卫生效）时无从下手，回执也必须交代归属。
+		// Success does not mean the scene is cleaned: zero-commit squash, ignored deliverables and `strategy: "no-ff"` keeping history all leave directory and branch behind.
+		// Silently moving the manager back to the main directory then leaves it unable to work (manager guard blocks direct writes in the root repo), and the receipt must state ownership.
 		const rebound = released.filter((member) => this.boundWorktrees.has(member));
 		const reboundEn = rebound.length > 0 ? `\nThe worktree was kept and the resident members were rebound: ${rebound.join(", ")}` : "";
 		const reboundZh = rebound.length > 0 ? `\n现场保留，驻留成员已重新绑定：${rebound.join("、")}` : "";
@@ -695,7 +695,7 @@ export class WorktreeCoordinator {
 		};
 	}
 
-	/** 操作失败后把仍具资格的驻留成员重新绑定回仍然存在的工作树；返回需追加给调用方的说明（成功时为空串）。 */
+	/** After a failed operation, rebind still-eligible resident members to the worktree that still exists; returns a note to append for the caller (empty string on success). */
 	private async rebindHolders(
 		members: string[],
 		taskId: string,
@@ -727,7 +727,7 @@ export class WorktreeCoordinator {
 		return this.worktreeList().find((record) => record.taskId === taskId);
 	}
 
-	/** 查找指定部门当前活跃的部门主分支工作树（无则返回 undefined）。 */
+	/** Find the currently active department main-branch worktree of a department (undefined when none). */
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
 		const name = department.trim();
 		if (!name) return undefined;
@@ -736,10 +736,10 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 等并发赢家把部门主分支落到盘上（目录已 checkout、分支与记录一致）。
+	 * Wait for a concurrent winner to land the department main branch on disk (directory checked out, branch and record agreeing).
 	 *
-	 * 只在建树失败后调用：此时记录里还没有就绪的部门树，所以重新读到就绪记录必然是别人的成果，
-	 * 按 `created:false` 幂等返回即可，不必让调用方人工重试。
+	 * Called only after tree creation failed: at that point no ready department tree is in the record, so a ready record read here is necessarily
+	 * someone else's result; return idempotently as `created:false` instead of making the caller retry by hand.
 	 */
 	private awaitRacedDepartmentWorktree(taskId: string): WorktreeRecord | undefined {
 		const deadline = Date.now() + DEPARTMENT_CREATE_WAIT_MS;
@@ -752,9 +752,9 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 按需懒创建部门主分支与部门 worktree（幂等）：
-	 * - 一级部门从根仓当前分支切出；
-	 * - 二级及以上子部门先确保父部门主分支就绪，再从父部门主分支切出，构成严格嵌套分支树。
+	 * Lazily create the department main branch and department worktree on demand (idempotent):
+	 * - A first-level department is cut from the root repo's current branch;
+	 * - A second-level (or deeper) child department first ensures the parent department main branch is ready, then cuts from it, forming a strictly nested branch tree.
 	 */
 	ensureDepartmentWorktree(
 		department: string,
@@ -784,9 +784,9 @@ export class WorktreeCoordinator {
 					),
 				};
 			}
-			// 索引仍在但工作树目录已失联：在独占锁内复核状态——
-			// 1) 若仍有下级依赖或分支仍保留未合入提交，绝不静默删掉现场，明确提示核对或清理；
-			// 2) 若确认已失效（无未合入提交且无下级依赖），自动清理失联登记与空分支后重建，避免永久卡死。
+			// The index exists but the worktree directory is gone: re-verify the state under the exclusive lock —
+			// 1) if subordinate dependencies or unmerged commits on the branch remain, never silently delete the scene; report it clearly for review or cleanup;
+			// 2) if confirmed invalid (no unmerged commits and no subordinate dependencies), auto-clean the stale registration and empty branch, then rebuild, avoiding a permanent block.
 			const lockPath = worktreeLockFile(existing.stateRoot ?? this.cwd, existing.taskId, this.paths.teamName);
 			let release: (() => void) | undefined;
 			try {
@@ -882,8 +882,8 @@ export class WorktreeCoordinator {
 				),
 			};
 		} catch (error) {
-			// 走到这里说明调用前还没有就绪记录：此刻重新读到的就绪部门树必然来自并发赢家（另一个前台/进程正在
-			// `git worktree add`）。部门主分支是幂等资源，落败方不该让派活或 `worktree init` 因一次抢占位失败而整体失败。
+			// Reaching here means no ready record existed before the call: a ready department tree read now necessarily comes from a concurrent winner (another front-end/process
+			// running `git worktree add`). The department main branch is an idempotent resource; the loser must not fail assignment or `worktree init` just because it lost one race.
 			const raced = this.awaitRacedDepartmentWorktree(deptId);
 			if (raced) {
 				return {
@@ -903,7 +903,7 @@ export class WorktreeCoordinator {
 		}
 	}
 
-	/** 拉齐上级基线分支最新提交到目标工作树（常用于部门主分支自解上级前进冲突）。 */
+	/** Bring the superior baseline branch's latest commits into the target worktree (typically a department main branch resolving its own advance conflicts with the superior). */
 	syncWorktree(
 		taskId: string,
 		options: { fromBranch?: string } = {},
@@ -915,8 +915,8 @@ export class WorktreeCoordinator {
 		let release: (() => void) | undefined;
 		let releaseGit: (() => void) | undefined;
 		try {
-			// 用 shared 锁与 boss 的 exclusive merge/drop 互斥，同时允许当前运行在部门工作树内的部长发起自身 sync；
-			// 再加短生命周期 exclusive git 写锁，防止跨进程同时对该部门工作树执行 merge 与 sync。
+			// The shared lock excludes boss's exclusive merge/drop while allowing the manager currently running inside the department worktree to sync itself;
+			// a short-lived exclusive git write lock further prevents cross-process merge and sync on that department worktree at the same time.
 			release = acquireWorktreeLock(lockPath, "shared");
 			releaseGit = acquireWorktreeLock(gitLockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
@@ -972,8 +972,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 推导一条隔离 worktree 所属的部门（空串 `""` 表示直属 boss；`undefined` 表示无法确定归属）。
-	 * 对部长权限做保守拒绝：仅在明确归属本部门时放行，无法确定时一律拒绝误删。
+	 * Derive the department an isolated worktree belongs to (empty string `""` means directly under boss; `undefined` means ownership cannot be determined).
+	 * Fail closed for manager permissions: allowed only when the department is clearly its own; refuse when ownership is unknown.
 	 */
 	resolveWorktreeDepartment(record: WorktreeRecord, team: Team, taskStore?: TaskStore): string | undefined {
 		if (record.department !== undefined) return record.department;
@@ -1002,7 +1002,7 @@ export class WorktreeCoordinator {
 				const dept = lookupMemberDept(match?.[1]);
 				if (dept !== undefined) return dept;
 			} catch {
-				// 读报告失败时继续保守拒绝。
+				// Keep failing closed when the report cannot be read.
 			}
 		}
 		return undefined;
@@ -1038,15 +1038,15 @@ export class WorktreeCoordinator {
 		};
 	}
 
-	/** 查找合并目标对应的受管工作树（合入根仓库时返回 undefined）。 */
+	/** Find the managed worktree corresponding to the merge target (undefined when merging into the root repository). */
 	private targetWorktreeFor(record: WorktreeRecord, plan: MergeTargetPlan, explicitTarget: boolean): WorktreeRecord | undefined {
-		// 只锁实际生效的规范目标：根目标（含 parentPath 指向根别名）没有受管工作树可锁。
+		// Lock only the canonical target actually in effect: a root target (including a parentPath pointing at a root alias) has no managed worktree to lock.
 		if (!plan.isNested) return undefined;
 		const records = this.worktreeList();
-		// 记录 path 建树时已 canonicalDir 规范化，这里直接与规范化目标比较，避免二次 realpath 抖动。
+		// Record paths are already canonicalDir-normalized at creation; compare with the normalized target directly, avoiding a second realpath jitter.
 		const byDir = records.find((entry) => entry.path === plan.targetDir);
 		if (byDir) return byDir;
-		// 显式覆盖了合并目标时，不得回落到原父任务/父目录：那会把不相干的目录锁住（甚至锁在错误的 git 锁上）。
+		// When the merge target was explicitly overridden, never fall back to the original parent task/parent directory: that would lock an unrelated directory (possibly on the wrong git lock).
 		if (explicitTarget) return undefined;
 		if (record.parentTaskId) {
 			const byId = records.find((entry) => entry.taskId === record.parentTaskId);
@@ -1060,7 +1060,7 @@ export class WorktreeCoordinator {
 		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
-		// 无记录时直接明说没有隔离 checkout，不再用「有无 targetDir/parentPath」的旧分类兜底判目标。
+		// With no record, say plainly that there is no isolated checkout instead of falling back to the old "has targetDir/parentPath" classification to judge the target.
 		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
 		const resolved = resolveMergeTarget(record, {
 			...(options.targetDir ? { targetDir: options.targetDir } : {}),
@@ -1070,9 +1070,9 @@ export class WorktreeCoordinator {
 		const writer = this.mainWriterRefusal(resolved.plan.isNested, options);
 		if (writer) return { ok: false, ...msg(writer.en, writer.zh) };
 		return this.reviewWorktree(taskId, MERGE_VERB, (record) => {
-			// 嵌套合并（如子任务/子部门 → 父部门主分支）期间，对目标工作树再加一把 shared 锁：
-			// - 与驻留该目录的部长 shared 锁兼容；
-			// - 与上级/另一进程对目标工作树的 exclusive merge/drop/prune 互斥，防止合到一半目标被删除。
+			// During a nested merge (e.g. sub-task/child department → parent department main branch) add one more shared lock on the target worktree:
+			// - compatible with the shared lock of the manager resident in that directory;
+			// - excludes a superior or another process doing exclusive merge/drop/prune on the target worktree, so the target is not deleted mid-merge.
 			const targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 			let releaseTarget: (() => void) | undefined;
 			let releaseTargetGit: (() => void) | undefined;
@@ -1130,8 +1130,8 @@ export class WorktreeCoordinator {
 						),
 					};
 				}
-				// 零提交/未知都不得写成「已合并回（SHA）」，否则调用方会把旧 HEAD 当成这次新增的提交。
-				// 中性措辞：只说「本次没有创建新提交」；树内容相同或没有新提交都不能证明该分支历史已合入。
+				// Zero commits and unknown must never be written as "merged back (SHA)", or the caller would take the old HEAD as this run's new commit.
+				// Neutral wording: only say "no new commit this time"; identical tree content or no new commit proves nothing about the branch history being merged.
 				const mergeOutcome: BilingualMessage =
 					merged.newCommit === true
 						? {
@@ -1147,12 +1147,12 @@ export class WorktreeCoordinator {
 									en: `cannot confirm whether a new commit was created this time (target HEAD ${merged.commit ?? "unknown"})`,
 									zh: `无法确认本次是否创建新提交（目标 HEAD ${merged.commit ?? "未知"}）`,
 								};
-				// 零提交合并虽然「成功」，却不代表分支的独有历史进了基线：空提交、净零改动或手工 squash
-				// 都会让 squash 无暂存差异，而 `base..HEAD` 仍留着未合入提交。此时必须保留现场。
-				// no-ff 成功（含已是祖先）独有提交数为 0，会正常清理；OID 读不到的未知态按合入已成功的真实凭据清理。
+				// A zero-commit merge "succeeds" but does not mean the branch's unique history entered the baseline: empty commits, net-zero changes or a manual squash
+				// all leave squash with no staged difference while `base..HEAD` still holds unmerged commits. The scene must be kept.
+				// A successful no-ff (an already-ancestor case included) has zero unique commits and is cleaned normally; an unknown state with an unreadable OID is cleaned as a genuine credential of a completed merge.
 				const unmergedCommits = merged.unmergedCommits;
 				const keepsUnmergedHistory = merged.newCommit === false && (unmergedCommits === undefined || unmergedCommits > 0);
-				// 被忽略交付物的统一回执口径：检测失败也要如实声明清单不完整，不能替用户断定「没有」。
+				// Unified wording for ignored deliverables: even a failed detection must state the list is incomplete rather than decide "none" for the user.
 				const ignoredDelivery = (): BilingualMessage => {
 					const files = merged.ignored ?? [];
 					if (merged.ignoredOk === false) {
@@ -1180,7 +1180,7 @@ export class WorktreeCoordinator {
 									en: `the branch still has ${unmergedCommits} commits that are not in ${record.base} (a zero-commit squash does not carry this unique history); kept. `,
 									zh: `该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里（squash 零提交不会带入这些独有历史），已保留`,
 								};
-					// 保留现场同时也会挡住交付物取回：必须点名被忽略文件，否则 force drop 会连成果一起删。
+					// Keeping the scene also blocks retrieving deliverables: the ignored files must be named, or force drop deletes the results along with it.
 					const hasIgnored = shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] });
 					const delivery = hasIgnored ? ignoredDelivery() : undefined;
 					return {
@@ -1191,7 +1191,7 @@ export class WorktreeCoordinator {
 						),
 					};
 				}
-				// 有未合并的交付物或无法确认清单时，留给用户从隔离目录取回。
+				// With unmerged deliverables or an unconfirmed list, leave it for the user to retrieve from the isolated directory.
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
 					const delivery = ignoredDelivery();
 					return {
@@ -1247,24 +1247,24 @@ export class WorktreeCoordinator {
 		);
 	}
 
-	/** 批量丢弃全部隔离目录（含孤儿目录与损坏索引），正在被其他进程占用的目录会跳过并报错。 */
+	/** Drop every isolated directory in a batch (orphan directories and corrupt indexes included); directories occupied by another process are skipped and reported. */
 	discardAllWorktrees(options: { force?: boolean } = {}): {
 		ok: boolean;
 		dropped: number;
 		droppedIds: string[];
 		failed: string[];
-		/** `failed` 的迁移前中文原文（模型侧只取 `failed`）。 */
+		/** The pre-migration Chinese original of `failed` (the model side takes only `failed`). */
 		failedZh?: string[];
 		message: string;
 		messageZh?: string;
 	} {
-		// 由深到浅：先丢下级，父工作树才不会被「仍有下级依赖」拦住。
+		// Deepest first: drop subordinates before the parent worktree so it is not blocked by "still has subordinate dependencies".
 		const records = deepestFirst(this.worktreeList());
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		const failedZh: string[] = [];
 		for (const record of records) {
-			// 仍有成员驻留（持有共享锁）的目录：批量清理要跳过并说清是谁占着，而不是把它报成一句「正在使用」的忙碌错误。
+			// A directory with members still resident (holding the shared lock): the batch cleanup skips it and names who occupies it, instead of reporting a generic "in use" busy error.
 			const holders = this.holdersOf(record.path);
 			if (holders.length > 0) {
 				failed.push(
@@ -1314,7 +1314,7 @@ export class WorktreeCoordinator {
 		};
 	}
 
-	/** 异步批量丢弃全部隔离目录（由深到浅，先释放空闲常驻部长绑定再清理，避免部门主分支撞 ProjectBusyError）。 */
+	/** Asynchronously drop every isolated directory in a batch (deepest first, releasing idle resident manager bindings before cleanup to avoid a ProjectBusyError on the department main branch). */
 	async settleAllWorktrees(
 		dropOne: (taskId: string) => Promise<{ ok: boolean; message: string; messageZh?: string }>,
 		options: { force?: boolean } = {},
@@ -1374,8 +1374,8 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * 安全清理失效 worktree（无未提交改动、无未合入提交或目录已失效），可选清理已合入的孤儿 `steward/*` 分支。
-	 * 正在执行、持锁中、有未提交改动或有未合入提交的 worktree 一律保留。
+	 * Safely clean invalid worktrees (no uncommitted changes, no unmerged commits, or the directory is gone), optionally cleaning merged orphan `steward/*` branches.
+	 * Worktrees that are executing, locked, have uncommitted changes or have unmerged commits are always kept.
 	 */
 	pruneWorktrees(
 		options: {
@@ -1401,7 +1401,7 @@ export class WorktreeCoordinator {
 	} {
 		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
-		// 由深到浅：下级先被清理后，空的父工作树才能在同一轮里被安全回收。
+		// Deepest first: once subordinates are cleaned, an empty parent worktree can be safely reclaimed in the same round.
 		const records = deepestFirst(this.worktreeList());
 		const prunedIds: string[] = [];
 		const prunedIdSet = new Set<string>();
@@ -1422,9 +1422,9 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
-				// 快照是拿锁前读的：另一进程可能在「快照」与「独占锁」之间把这条 worktree 重新登记为
-				// 返工/恢复的必需目录（如 pending_review 打回 active 并挂上原 reworkWorktree）。
-				// 必须在独占锁内重读台账，否则会拿旧快照把刚复用的目录清掉，随后 isolateFor 报「原任务的 worktree 已不存在」。
+				// The snapshot was read before taking the lock: another process may have re-registered this worktree between "snapshot" and "exclusive lock" as the
+				// required directory for rework/recovery (e.g. pending_review pushed back to active with its original reworkWorktree).
+				// The ledger must be re-read inside the exclusive lock, or the stale snapshot deletes a just-reused directory and `isolateFor` reports "the original task's worktree no longer exists".
 				const claim = this.executionClaimRefusal(current.taskId);
 				if (claim) {
 					inFlightIds.add(current.taskId);
@@ -1598,7 +1598,7 @@ export class WorktreeCoordinator {
 				const claim = this.executionClaimRefusal(taskId);
 				if (claim) return { ok: false, ...msg(claim.en, claim.zh) };
 			}
-			// 无论是否 force，都不允许留下失去基线与合并目标的孤儿下级。
+			// Regardless of force, never leave orphan subordinates that lost their baseline and merge target.
 			const dependents = this.dependentsRefusal(taskId, verb);
 			if (dependents) return { ok: false, ...msg(dependents.en, dependents.zh) };
 			const result = review(current);
@@ -1625,7 +1625,7 @@ export class WorktreeCoordinator {
 	}
 }
 
-/** 按嵌套深度由深到浅排序（下级在前），供批量丢弃/清理先收尾下级、再处理父工作树。 */
+/** Sort by nesting depth, deepest first (subordinates before parents), so batch drop/cleanup wraps up subordinates before the parent worktree. */
 function deepestFirst(records: WorktreeRecord[]): WorktreeRecord[] {
 	const byId = new Map(records.map((record) => [record.taskId, record]));
 	const byPath = new Map(records.map((record) => [record.path, record]));

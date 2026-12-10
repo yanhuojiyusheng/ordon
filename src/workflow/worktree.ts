@@ -20,46 +20,46 @@ import { shellJoin } from "./readonly.js";
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
 /**
- * 状态目录的完整匹配规则：顶层保留 literal（语义与历史一致），另加一条**文件级** glob
- * 覆盖任意深度的同名目录（子目录 cwd 下的 `pkg/.pi/steward/`、`pkg/a/.steward/` 等）。
+ * Full matching rule for state directories: keep `literal` at the top level (semantics unchanged) and add one **file-level** glob
+ * covering same-named directories at any depth (e.g. `pkg/.pi/steward/`, `pkg/a/.steward/` under a sub-directory cwd).
  *
- * 匹配规则必须收成**文件级**（glob 末尾再跟一段 `**` 通配文件名）；只写到目录级的写法
- * 挡不住已跟踪文件，`git status` 仍会漏出 `M pkg/a/.pi/steward/team.json`（实测）。
+ * The rule must be **file-level** (the glob ends with a `**` filename segment); a directory-level pattern does not
+ * catch tracked files and `git status` still leaks `M pkg/a/.pi/steward/team.json` (measured).
  */
-// 正向匹配用："分支里是否含 Steward 状态提交" 的历史守卫也会查嵌套路径（mergeWorktree）。
+// For positive matching: the historical guard "does the branch contain Steward state commits" also checks nested paths (mergeWorktree).
 const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`)];
-// 合并时参与提交的项目路径：全部路径 + 排除 Steward 状态目录。
-// 排除项不能用 `:(top,exclude,literal)`：literal 会把顶层状态目录当成「用户显式点名」的路径，
-// 而它通常正被 `.gitignore` 忽略（本仓就忽略了 `.pi/`），于是 `git add -A -- . ...` 直接报
-// `The following paths are ignored by one of your .gitignore files: .pi`，整次 merge 失败。
-// 改用 exclude + glob 的目录级与内容级两条路径：通配前缀同时覆盖顶层与任意深度的同名目录，
-// 且不会触发「显式点名忽略路径」的报错；`.pi/other` 这类非状态内容照旧可提交。
+// Project paths taking part in the merge commit: all paths plus the excluded Steward state directories.
+// The exclusion cannot use `:(top,exclude,literal)`: `literal` treats a top-level state directory as a path the user explicitly named,
+// while it is usually ignored by `.gitignore` (this repo ignores `.pi/`), so `git add -A -- . ...` fails outright with
+// `The following paths are ignored by one of your .gitignore files: .pi` and the whole merge fails.
+// Instead use exclude + glob with a directory-level and a content-level path: the glob prefix covers both the top level and same-named directories at any depth,
+// and never triggers the "explicitly named ignored path" error; non-state content such as `.pi/other` is still committable.
 const PROJECT_PATHS = [
 	".",
 	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
 ];
-/** 依赖目录里的东西每条 worktree 都有，列进回执只会把真正的交付物淹掉。 */
+/** Everything under a dependency directory exists in every worktree; listing it in a receipt only drowns the real deliverables. */
 const DEPENDENCY_PATHSPECS = [":(top,exclude,literal)node_modules", ":(top,exclude,glob)**/node_modules/**"];
-/** 回执里最多点名几个被忽略的交付物，其余只报条数。 */
+/** At most this many ignored deliverables are named in a receipt; the rest are reported as a count only. */
 const IGNORED_DELIVERY_LIMIT = 10;
 
 /**
- * 并行写任务的 git worktree 隔离。
+ * Git worktree isolation for parallel write tasks.
  *
- * 为什么要有它：多个成员同时跑在**同一个工作目录**里（`src/rack/AGENTS.md` 里那条
- * 「只读是约定，不是沙箱」的后果之二），两个写任务互相踩对方的半成品 diff，boss 收了一堆
- * 报告却分不清哪行是谁改的。给每个写任务一份独立的 checkout，各自提交，再按顺序合回当前分支。
+ * Why it exists: several members running in **the same working directory** at once (the second consequence of "read-only is a convention, not a sandbox" in `src/rack/AGENTS.md`)
+ * have two write tasks stepping on each other's half-finished diff; boss collects a pile of reports and cannot tell which line came from whom. Each write task gets its own
+ * checkout, commits on its own, and the branches are merged back in order.
  *
- * 三条硬约束（验收标准的一部分）：
- * 1. **不静默覆盖**：主目录有未提交改动时不动它，也不自动 stash —— 手工建（`allowDirty` 缺省）
- *    直接拒绝并说清原因；并行派活传 `allowDirty: true`，每份 worktree 从 HEAD 切出，
- *    主目录的未提交改动留在原处；
- * 2. **冲突保留现场**：合并失败不 abort，worktree 和小分支都留着，等 boss 处理；
- * 3. **单一写者**：非 git 仓库、或只有一个人干活时不做隔离，照旧用主目录（隔离本身有代价：
- *    多一份 checkout、成员看不到主目录的新提交，别为省事就全开）。
+ * Three hard constraints (part of the acceptance criteria):
+ * 1. **Never overwrite silently**: do not touch the main directory when it has uncommitted changes and never auto-stash — a manual create (`allowDirty` default)
+ *    is rejected outright with a clear reason; parallel assignment passes `allowDirty: true`, each worktree is cut from HEAD,
+ *    and the main directory's uncommitted changes stay where they are;
+ * 2. **Keep the scene on conflict**: a failed merge is not aborted; the worktree and the small branch stay for boss to handle;
+ * 3. **Single writer**: non-git repos or a single worker skip isolation and keep using the main directory (isolation costs something:
+ *    an extra checkout, and members cannot see the main directory's new commits — do not enable it everywhere just to save trouble).
  */
 
-/** 一条 git 命令的结论：命令本身跑不起来（没装 git）也算失败，不抛。 */
+/** Result of one git command: a command that cannot run at all (git not installed) counts as failure, and never throws. */
 export interface GitOutcome {
 	ok: boolean;
 	stdout: string;
@@ -68,61 +68,61 @@ export interface GitOutcome {
 
 export interface WorktreeRecord {
 	taskId: string;
-	/** Git 仓库根目录（所有 git 命令在此执行）。 */
+	/** Git repository root (every git command runs here). */
 	root: string;
-	/** Steward 状态锚定根目录（单仓时等于 root；monorepo 子目录启动时等于 cwd，用于对齐锁与状态目录）。 */
+	/** Steward state anchor root (equal to root in a single repo; equal to cwd when started in a monorepo sub-directory, used to align locks and state directories). */
 	stateRoot?: string;
-	/** 隔离出来的那个 checkout。 */
+	/** The isolated checkout. */
 	path: string;
-	/** 隔离期间的临时分支名。 */
+	/** Temporary branch name during isolation. */
 	branch: string;
-	/** 创建时的主分支；旧 checkout 没有记录时为空。 */
+	/** The main branch at creation; empty when an old checkout has no record. */
 	base: string;
-	/** 创建时的提交，预览不受主分支后续提交影响。 */
+	/** The commit at creation; previews are unaffected by later commits on the main branch. */
 	baseCommit?: string;
 	createdAt: number;
-	/** 执行该隔离任务的成员 name（供归属与权限校验）。 */
+	/** Member name executing this isolated task (for ownership and permission checks). */
 	owner?: string;
-	/** 所属部门名（空串表示直属 boss；旧记录缺省时为 undefined）。 */
+	/** Department name (empty string means directly under boss; undefined when old records lack it). */
 	department?: string;
-	/** 派活人（`boss` 或成员 name）。 */
+	/** Assigner (`boss` or a member name). */
 	assigner?: string;
-	/** 工作树类型：`"department"` 为部门主分支工作树，`"task"`（或缺省）为任务隔离工作树。 */
+	/** Worktree type: `"department"` for a department main-branch worktree, `"task"` (or missing) for a task isolation worktree. */
 	kind?: "task" | "department";
-	/** 嵌套集成目标目录（如父部门工作树路径）；缺省表示直接合入根仓库 `root`。 */
+	/** Nested integration target directory (e.g. a parent department worktree path); missing means merge into the root repository `root` directly. */
 	parentPath?: string;
-	/** 嵌套父工作树标识（如父部门主分支的 `dept-*` id）。 */
+	/** Nested parent worktree identifier (e.g. `dept-*` id of a parent department main branch). */
 	parentTaskId?: string;
 }
 
 export interface WorktreeValidity {
-	/** `true` = 仍有未合入/未提交改动/被忽略交付物（或状态无法确认），必须保留；`false` = 空或已合入或目录已失效，可安全清理。 */
+	/** `true` = still has unmerged/uncommitted changes/ignored deliverables (or state cannot be confirmed) and must be kept; `false` = empty or already merged or directory gone, safe to clean. */
 	valid: boolean;
 	reason: string;
 	exists: boolean;
 	dirty: boolean;
 	aheadCommits: number;
 	/**
-	 * `true` = 基线无法判定（缺基线记录或目录已不存在但基线未知），「无法确认」而非「确有未合入内容」。
+	 * `true` = the baseline cannot be determined (no baseline record, or the directory is gone but the baseline is unknown); "cannot confirm" rather than "really has unmerged content".
 	 *
-	 * 调用方据此选文案时**必须读这个结构化字段**，不得再匹配 `reason` 里的自然语言：
-	 * 文案随时可能本地化/改写，字符串匹配会让判据静默失效。
+	 * Callers choosing wording from it **must read this structured field**, never match the natural language in `reason`:
+	 * wording may be localized/rewritten at any time, and string matching would silently break the criterion.
 	 */
 	unknownBaseline?: boolean;
-	/** 该 reason 的迁移前中文原文（`reason` 已英文化；只允许命令路径读取，模型侧取 `reason`）。 */
+	/** This reason's pre-migration Chinese original (`reason` is now English; only the command path may read it, the model side takes `reason`). */
 	reasonZh?: string;
 }
 
-/** 同一个回执的英/中一对：`en` 给模型，`zh` 是迁移前中文原文逐字（只给命令路径）。 */
+/** An en/zh pair of the same receipt: `en` goes to the model, `zh` is the verbatim pre-migration Chinese original (command path only). */
 export interface BilingualMessage {
 	en: string;
 	zh: string;
 }
 
 /**
- * 抛给调用方的错误：`message` 为英文，`messageZh` 保留迁移前中文原文。
+ * Error thrown to callers: `message` is English, `messageZh` keeps the pre-migration Chinese original.
  *
- * 模型侧只序列化 `message`；`/steward` 命令路径与人工排查可以读 `messageZh` 还原中文原话。
+ * The model side serializes only `message`; the `/steward` command path and manual triage can read `messageZh` to recover the Chinese wording.
  */
 export class WorktreeError extends Error {
 	readonly messageZh: string;
@@ -134,42 +134,42 @@ export class WorktreeError extends Error {
 }
 
 /**
- * 只删掉 Git 输出的末尾换行，不做 `trim()`。
+ * Strip only the trailing newline of git output; never `trim()`.
  *
- * `trim()` 会吃掉 `-z` 输出里**首个**文件名的前导空格：`git ls-files -z` 吐出的
- * ` ignored.txt \0` 被裁成 `ignored.txt`，路径就此失真、`existsSync` 也找不到它。
+ * `trim()` eats the leading space of the **first** filename in `-z` output: ` ignored.txt \0` from `git ls-files -z`
+ * is trimmed to `ignored.txt`, the path is distorted and `existsSync` no longer finds it.
  */
 function stripFinalNewline(text: string): string {
-	// POSIX 路径的末尾可能本来就有回车，只消费 Git 加上的 LF。
+	// POSIX paths may genuinely end with a carriage return; consume only the LF that git adds.
 	return text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
 }
 
 /**
- * 路径自身是否存在（不跟随符号链接）。
+ * Whether the path itself exists (without following symlinks).
  *
- * `existsSync` 会跟随链接：被忽略的交付物若是一条断链（`release-link -> missing`），
- * Git 明明列出来了，`existsSync` 却返回 false，于是判定「没有交付物」、worktree 被清掉。
- * 用 `lstat` 看目录项本身，断链也算存在，交给用户处理。
+ * `existsSync` follows links: a broken link deliverable (`release-link -> missing`) is listed by git,
+ * yet `existsSync` returns false, so "no deliverables" is concluded and the worktree is cleaned away.
+ * `lstat` inspects the directory entry itself: a broken link still counts as existing and is left to the user.
  */
 function listedPathMayExist(path: string): boolean {
 	try {
 		return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 	} catch {
-		// Git 列出了该路径，权限或 I/O 错误时不能确认它已消失。
+		// Git listed this path; on permission or I/O errors its disappearance cannot be confirmed.
 		return true;
 	}
 }
 
-/** 解析 `-z` 输出：按 NUL 切分，保留路径的原始字节形态（前导/尾随空格、中文都不动）。 */
+/** Parse `-z` output: split by NUL, preserving the raw byte form of paths (leading/trailing spaces, Chinese untouched). */
 function splitNul(text: string): string[] {
 	return text.split("\0").filter(Boolean);
 }
 
 /**
- * 在任意目录里跑一条 git 命令。
+ * Run one git command in an arbitrary directory.
  *
- * 不用 shell：分支名与路径都来自调用方拼进来的字符串，走 shell 会有注入面。
- * `allowFail` 时非零退出也按 `ok:false` 返回（校验「是不是 git 仓库」全靠这个）。
+ * No shell: branch names and paths are caller-composed strings, and a shell would open an injection surface.
+ * With `allowFail` a non-zero exit also returns `ok:false` (checking "is this a git repo" relies on exactly that).
  */
 export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 	try {
@@ -177,7 +177,7 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 			cwd,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
-			// 合并/提交都可能要写索引：不要让编辑器或 GIT_DIR 之类的环境把它带偏。
+			// Merge/commit may write the index: do not let the editor or env vars like GIT_DIR drag it off course.
 			env: { ...process.env, GIT_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
@@ -188,23 +188,23 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 	}
 }
 
-/** 这个目录是不是 git 仓库的工作树根（子目录里跑也可以，返回 `--show-toplevel`）。 */
+/** Is this directory the worktree root of a git repo (works from a sub-directory too, returning `--show-toplevel`). */
 export function repoRoot(dir: string): string | undefined {
 	const result = git(dir, ["rev-parse", "--show-toplevel"]);
 	return result.ok ? result.stdout || undefined : undefined;
 }
 
-/** 当前分支名；detached HEAD 或缺仓库时 undefined（没有基线就没法合并回来）。 */
+/** Current branch name; undefined on detached HEAD or outside a repo (no baseline means no merge back). */
 export function currentBranch(dir: string): string | undefined {
 	const result = git(dir, ["symbolic-ref", "HEAD"]);
 	return result.ok && result.stdout.startsWith("refs/heads/") ? result.stdout.slice("refs/heads/".length) : undefined;
 }
 
 /**
- * 主目录里有没有未提交的改动。
+ * Whether the main directory has uncommitted changes.
  *
- * 只看「已跟踪文件的改动」(`--untracked-files=no`)：隔离期间主目录新增的 `.pi/` 之类的
- * 未跟踪文件不该被当成冲突（它们在 `.gitignore` 里，也不参与合并）。
+ * Only tracked-file changes (`--untracked-files=no`): untracked files such as a new `.pi/` created in the main directory during isolation
+ * must not count as conflicts (they are in `.gitignore` and do not take part in merges).
  */
 export function isDirty(dir: string): boolean {
 	const result = git(dir, ["status", "--porcelain", "--untracked-files=no"]);
@@ -212,22 +212,22 @@ export function isDirty(dir: string): boolean {
 	return result.stdout.trim().length > 0;
 }
 
-/** 需要几个写者才值得隔离：两个及以上同时改，一个人才不会踩到自己。 */
+/** How many writers make isolation worthwhile: two or more changing at once, otherwise a single worker never steps on itself. */
 export const MIN_PARALLEL_WRITERS = 2;
 
-/** 写任务的工作目录（隔离前的现状）：主目录。 */
+/** Working directory of write tasks before isolation: the main directory. */
 export const MAIN_DIR = "";
 
 /**
- * 判断会不会有并行写、要不要开隔离。
+ * Decide whether parallel writes are expected and isolation must be opened.
  *
- * - 非 git 仓库（或 detached HEAD）→ 不隔离，回退主目录：
- *   没有基线就没有「合并回来」这回事，硬开只会让成员在一个不能提交的地方改文件。
- * - 同时只有一个写者 → 不隔离：多一份 checkout 只是让成员看不见 boss 刚提交的东西。
+ * - Non-git repo (or detached HEAD) → no isolation, fall back to the main directory:
+ *   without a baseline there is no "merge back", and forcing isolation only makes members edit files where they cannot commit.
+ * - Only one writer at a time → no isolation: an extra checkout only hides what boss just committed.
  */
 export function needsIsolation(input: {
 	root: string;
-	/** 是否有另一个成员的写任务待开工或正在执行。 */
+	/** Whether another member's write task is about to start or is running. */
 	hasWriter?: boolean;
 }): { isolation: boolean; reason: string; reasonZh?: string; repo?: string; branch?: string } {
 	const repo = repoRoot(input.root);
@@ -265,7 +265,7 @@ export function needsIsolation(input: {
 	};
 }
 
-/** 分支名与目录名里的任务 id：只留 `[A-Za-z0-9._-]`，防路径穿越。 */
+/** Task id in branch and directory names: keep only `[A-Za-z0-9._-]` to prevent path traversal. */
 function slug(taskId: string): string {
 	const cleaned = taskId.replace(/[^A-Za-z0-9._-]/g, "-");
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
@@ -274,16 +274,16 @@ function slug(taskId: string): string {
 const ASCII_DEPT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const CLAIM_ARTIFACT_RE = /\.claim(?:\.(?:stale|pruned)\.[^/\\]+)?$/;
 
-/** 严格匹配 `createWorktree` 产生的 `.claim` / `.claim.stale.*` / `.claim.pruned.*` 占位文件，避免误伤含 `.claim` 子串的真实工作树目录。 */
+/** Strictly match the `.claim` / `.claim.stale.*` / `.claim.pruned.*` placeholder files created by `createWorktree`, so real worktree directories containing `.claim` are never touched. */
 function isClaimArtifactName(entry: string): boolean {
 	return CLAIM_ARTIFACT_RE.test(entry);
 }
 
 /**
- * 为部门主分支工作树生成稳定、无碰撞、纯 ASCII 且合法的 git 分支 taskId（同时用作目录名、分支后缀与锁名）。
- * 纯小写 ASCII 短部门名保持可读（如 `dept-eng`）；含大写（防 macOS/Windows 大小写不敏感文件系统碰撞）、
- * 非 ASCII、特殊字符、`.claim` 占位子串或 git 禁用的分支名形态（`..`、末尾 `.`、`.lock` 后缀）统一走 SHA-256 截断哈希（`dept-u-<12hex>`），
- * 杜绝 `slug()` 折叠碰撞、`pruneStaleWorktreeArtifacts` 误伤或 `git worktree add -b` 因非法分支名失败。
+ * Generate a stable, collision-free, pure-ASCII and valid git branch taskId for a department main-branch worktree (also used as directory name, branch suffix and lock name).
+ * Pure lowercase ASCII short department names stay readable (e.g. `dept-eng`); names with uppercase letters (to avoid collisions on case-insensitive macOS/Windows filesystems),
+ * non-ASCII, special characters, the `.claim` placeholder substring or git-invalid branch forms (`..`, trailing `.`, `.lock` suffix) all go through a truncated SHA-256 hash (`dept-u-<12hex>`),
+ * ruling out `slug()` folding collisions, `pruneStaleWorktreeArtifacts` mishits or `git worktree add -b` failing on an invalid branch name.
  */
 export function departmentWorktreeId(department: string): string {
 	const name = department.trim();
@@ -307,46 +307,46 @@ export function departmentWorktreeId(department: string): string {
 	return `dept-u-${hash}`;
 }
 
-/** 判断一条 worktree 记录是否为部门主分支工作树。 */
+/** Whether a worktree record is a department main-branch worktree. */
 export function isDepartmentWorktree(record: Pick<WorktreeRecord, "kind">): boolean {
 	return record.kind === "department";
 }
 
-/** 任务 worktree 放在对应团队的 Steward 状态目录。 */
+/** Task worktrees live in the corresponding team's Steward state directory. */
 export function worktreePath(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return join(stewardRoot(root, teamName), "worktrees", slug(taskId));
 }
 
-/** 隔离临时分支的团队前缀（默认团队 `steward/`，命名团队 `steward-team/<team>/`）。 */
+/** Team prefix of isolated temporary branches (default team `steward/`, named teams `steward-team/<team>/`). */
 export function worktreeBranchPrefix(teamName: string = DEFAULT_TEAM): string {
 	const resolved = normalizeTeamName(teamName);
 	return resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${slug(resolved)}/`;
 }
 
 /**
- * 分支是否属于本团队的隔离临时分支。兜底扫盘、清理与孤儿分支回收共用这一处判断，避免规则在几处漂移：
- * 旧实现只认 `steward/`，命名团队的分支被记成空串、清理时也删不掉，同一 taskId 重建就撞
- * `branch already exists`。
+ * Whether a branch belongs to this team's isolated temporary branches. The fallback scan, cleanup and orphan-branch reclaim share this single judgement so the rule cannot drift:
+ * the old implementation recognized only `steward/`, so named teams' branches were recorded as empty strings and could not be deleted during cleanup, and a rebuild of the same taskId hit
+ * `branch already exists`.
  *
- * 不传 teamName 时按缺省团队（`steward/`）判断，不猜「任意团队」：拿不到团队上下文的调用方
- * 删不动别的团队的分支是可以接受的（保留现场），反过来把 `steward-team/<任意团队>/` 都认成
- * 自己的临时分支，就会在没有归属证据时误删他队的待合并提交。
+ * Without a teamName it judges by the default team (`steward/`) and never guesses "any team": callers without team context
+ * being unable to delete another team's branches is acceptable (the scene is kept); the reverse, treating every `steward-team/<any-team>/` as
+ * its own temporary branch, would delete other teams' pending merges without ownership evidence.
  */
 export function isWorktreeBranch(branch: string, teamName: string = DEFAULT_TEAM): boolean {
 	return branch.startsWith(worktreeBranchPrefix(teamName));
 }
 
-/** 隔离期的临时分支名（默认团队沿用 `steward/<taskId>`，命名团队使用 `steward-team/<team>/<taskId>` 防冲突）。 */
+/** Temporary branch name during isolation (the default team keeps `steward/<taskId>`, named teams use `steward-team/<team>/<taskId>` to avoid collisions). */
 export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return `${worktreeBranchPrefix(teamName)}${slug(taskId)}`;
 }
 
-/** 对应团队的 worktree 锁文件；checkout 与索引均清理后可由上层安全回收。 */
+/** The corresponding team's worktree lock file; reclaimable by the caller once checkout and index are cleaned. */
 export function worktreeLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return join(stewardPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
 }
 
-/** 对应工作树的短生命周期 Git 写入互斥锁（序列化跨进程并发 merge / sync，不与常驻成员的生命周期 shared 锁冲突）。 */
+/** Short-lived git write mutex for the corresponding worktree (serializes cross-process concurrent merge / sync, without conflicting with long-lived members' shared lock). */
 export function worktreeGitLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return join(stewardPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
 }
@@ -354,16 +354,16 @@ export function worktreeGitLockFile(root: string, taskId: string, teamName: stri
 const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
 
 /**
- * 经由固定常驻的 `worktree-locks.sqlite` 序列获取单任务 `worktree-*.sqlite` 锁：
- * 保证打开/加锁与 `removeHeldLockFile` 的 unlink+close 严格互斥，消除 POSIX 双 inode 竞态。
+ * Acquire a single-task `worktree-*.sqlite` lock through the fixed resident `worktree-locks.sqlite` sequencer:
+ * guaranteeing that open/lock and `removeHeldLockFile`'s unlink+close exclude each other strictly, removing the POSIX double-inode race.
  */
 export function acquireWorktreeLock(lockPath: string, mode: "shared" | "exclusive" = "exclusive"): () => void {
 	return withWorktreeLockRegistry(lockPath, () => acquireProjectLock(lockPath, mode, 0));
 }
 
 /**
- * 在固定常驻的 `worktree-locks.sqlite` 序列化保护下，清理已独占持有的无主 `worktree-*.sqlite`（及伴生文件）并关闭句柄：
- * 其他进程打开该路径前必先获 `worktree-locks.sqlite`，因此在 unlink + release 完成前不可能有新进程打开新 inode。
+ * Under the protection of the resident `worktree-locks.sqlite` serializer, clean up an unowned `worktree-*.sqlite` (and companions) already held exclusively and close the handle:
+ * any other process must obtain `worktree-locks.sqlite` before opening that path, so no new process can open the new inode before unlink + release completes.
  */
 export function removeHeldLockFile(lockPath: string, release: () => void): boolean {
 	const tryUnlinkAll = (): boolean => {
@@ -382,7 +382,7 @@ export function removeHeldLockFile(lockPath: string, release: () => void): boole
 		try {
 			release();
 		} catch {
-			// 忽略句柄关闭异常。
+			// Ignore handle-close errors.
 		}
 		if (!unlinked && existsSync(lockPath)) {
 			try {
@@ -396,11 +396,11 @@ export function removeHeldLockFile(lockPath: string, release: () => void): boole
 	try {
 		return withWorktreeLockRegistry(lockPath, unlinkAndClose);
 	} catch {
-		// 注册表锁异常时只释放旧句柄、绝不裸删锁文件，避免破坏 POSIX 不变量。
+		// On registry-lock errors, release the old handle only and never delete the lock file directly, preserving the POSIX invariant.
 		try {
 			release();
 		} catch {
-			// 忽略句柄关闭异常。
+			// Ignore handle-close errors.
 		}
 		return false;
 	}
@@ -424,15 +424,15 @@ function canonicalDir(dir: string): string {
 }
 
 type RootSnapshot = {
-	/** 仓库 toplevel 的 canonical 路径；非 Git 仓库时 undefined。 */
+	/** canonical path of the repository toplevel; undefined outside a git repo. */
 	root?: string;
-	/** cwd canonical 路径，以及与之不同的仓库 toplevel（存在时）。 */
+	/** cwd canonical path, plus the repository toplevel when it differs. */
 	roots: string[];
 };
 
 /**
- * 一次解析出 cwd 与仓库根：`repoRoot` 是子进程，同一次查询链里只应跑一次。
- * 不做跨调用缓存：cwd 随时可能被移动或重建，跨调用记忆会读到过期根。
+ * Resolve cwd and the repository root in one pass: `repoRoot` is the sub-process and must run only once per query chain.
+ * No cross-call caching: cwd may be moved or recreated at any time, and remembering across calls would read a stale root.
  */
 function rootSnapshot(dir: string): RootSnapshot {
 	const anchor = canonicalDir(dir);
@@ -460,8 +460,8 @@ function candidateStateDirs(dir: string, teamName: string): string[] {
 }
 
 /**
- * 安全清理无对应 worktree/索引/在途任务、且未加锁的历史 `worktree-*.sqlite` 文件；
- * 绝不触碰 `state.sqlite`、`task-history.sqlite` 或 `session-*.sqlite`。
+ * Safely clean historical `worktree-*.sqlite` files with no matching worktree/index/in-flight task and no lock;
+ * `state.sqlite`, `task-history.sqlite` and `session-*.sqlite` are never touched.
  */
 export function pruneStaleWorktreeLocks(
 	dir: string,
@@ -513,7 +513,7 @@ export function pruneStaleWorktreeLocks(
 				release = undefined;
 			} catch (error) {
 				if (!(error instanceof ProjectBusyError)) {
-					// 单个锁清理异常不影响其他锁与主清理流程。
+					// A single lock-cleanup exception does not affect other locks or the main cleanup flow.
 				}
 			} finally {
 				release?.();
@@ -524,8 +524,8 @@ export function pruneStaleWorktreeLocks(
 }
 
 /**
- * 部门主分支的 taskId 一律由 `departmentWorktreeId` 生成、以 `dept-` 开头（普通任务恒为 `t-<时间戳>-<哈希>`）。
- * 索引丢失后这是唯一还能确定的身份线索：没有它，部门树会被当成普通任务树，驻留、嵌套目标与下级保护一并失效。
+ * The taskId of a department main branch is always generated by `departmentWorktreeId` and starts with `dept-` (ordinary tasks always use `t-<timestamp>-<hash>`).
+ * After an index loss this is the only remaining identity clue: without it the department tree is treated as an ordinary task tree, and residency, nested target and child protection all fail.
  */
 function looksLikeDepartmentId(taskId: string): boolean {
 	return taskId.startsWith("dept-");
@@ -535,7 +535,7 @@ function recordFile(path: string): string {
 	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
 }
 
-/** 从落盘索引恢复验收入口，兼容没有基线记录的旧 Git worktree。 */
+/** Restore the acceptance entry point from the persisted index, tolerating old git worktrees without a baseline record. */
 export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
 	const snapshot = rootSnapshot(dir);
 	const root = snapshot.root;
@@ -579,7 +579,7 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
 				});
 			} catch {
-				// 旧 checkout 或索引损坏时仍可用 Git 的路径与分支找回现场，不猜合并目标。
+				// Old checkouts or a corrupt index can still be recovered via git's path and branch; never guess the merge target.
 			}
 		}
 	}
@@ -605,14 +605,14 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			...(looksLikeDepartmentId(taskId) ? { kind: "department" as const } : {}),
 		});
 	}
-	// 兜底扫盘：捕获未登记在 git worktree 或索引损坏遗留的孤儿目录，避免 /steward clear 永久卡死且无法处理。
+	// Fallback scan: catch orphan directories not registered in git worktree or left behind by a corrupt index, so /steward clear never hangs forever unhandleable.
 	for (const state of states) {
 		const worktreesDir = join(state, "worktrees");
 		if (!existsSync(worktreesDir)) continue;
 		const stateRoot = stateRootOf(state);
 		for (const entry of readdirSync(worktreesDir)) {
-			// `.claim` 及其夺权残骸（`.claim.stale.<pid>` / `.claim.pruned.<pid>`）是建树期间的临时件，不是目录也不是记录：
-			// 当孤儿目录收录会变成 taskId `t-x.claim` 的幽灵记录。
+			// `.claim` and its contested remains (`.claim.stale.<pid>` / `.claim.pruned.<pid>`) are temporary artifacts of tree creation, neither directories nor records:
+			// collecting them as orphan directories creates ghost records with taskId `t-x.claim`.
 			if (isClaimArtifactName(entry)) continue;
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
@@ -634,38 +634,38 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 }
 
 /**
- * 回滚 `git worktree add -b` 的半成品。
+ * Roll back a half-finished `git worktree add -b`.
  *
- * hook（如 post-checkout）或磁盘在 checkout 阶段失败时，目录、`.git/worktrees` 登记甚至分支都已落地，
- * git 的退出码却是失败；不清理就会让同一 taskId 的重试永远撞 `branch already exists`，该任务再也无法隔离。
- * 分支只在仍停在本次起点（等于没有产出）时才删，绝不丢别人的提交。
+ * When a hook (e.g. post-checkout) or the disk fails at checkout, the directory, the `.git/worktrees` registration and even the branch are already in place
+ * while git's exit code is a failure; without cleanup a retry of the same taskId forever hits `branch already exists` and that task can never be isolated again.
+ * The branch is deleted only when it still sits at this run's starting point (i.e. nothing was produced); never drop someone else's commits.
  */
 function rollbackFailedWorktreeAdd(root: string, branch: string, path: string, start: string): void {
 	if (existsSync(path)) {
 		git(root, ["worktree", "remove", "--force", path]);
-		// remove 被 hook/权限挡住时目录还在；这里只删本次刚建出来的路径。
+		// When remove is blocked by a hook/permission the directory is still there; only remove the path created by this run.
 		if (existsSync(path)) rmSync(path, { recursive: true, force: true });
 	} else {
-		// 目录没落地但登记可能已写：按路径移除登记，避免残留挡住下一次 add。
+		// The directory never landed but the registration may have been written: remove the registration by path so it does not block the next add.
 		git(root, ["worktree", "remove", "--force", path]);
 	}
 	const tip = git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
 	if (tip.ok && tip.stdout === start) git(root, ["branch", "-D", branch]);
 }
 
-/** 占位文件内容暂不可解析（持有者刚 open 还没写）时的宽限：这段窗口内一律视为存活，绝不删。 */
+/** Grace period when the placeholder content is not yet parseable (the holder just opened it, nothing written); treated as alive within this window and never deleted. */
 const CLAIM_PARSE_GRACE_MS = 5_000;
 
 /**
- * 占位的最大存活时间。占位只在 `git worktree add` 期间存在（秒级），超过这个时限的残骸必然是崩溃遗留：
- * 光靠 `kill(pid, 0)` 会被 PID 复用骗过去，那个 taskId 就永远建不出树了。
+ * Maximum lifetime of a placeholder. Placeholders exist only during `git worktree add` (seconds); remains older than this are certainly crash leftovers:
+ * `kill(pid, 0)` alone would be fooled by PID reuse, and that taskId would never get a tree again.
  */
 const CLAIM_MAX_AGE_MS = 10 * 60_000;
 
 /**
- * 占位文件互斥：同 taskId 的并发建树只允许一个进程走到 `git worktree add`。
- * `wx` 创建是原子的，输方当场出局；占位里写持有者指纹 `pid:starttimeTicks`，读端比 ticks 判 PID 复用。
- * 判活要留宽限：`open(wx)` 与写入 pid 之间有一瞬是空文件，此刻读到的「不可解析」不能当成陈旧。
+ * Placeholder mutual exclusion: concurrent tree creation for the same taskId lets only one process reach `git worktree add`.
+ * `wx` creation is atomic and the loser steps aside at once; the placeholder stores the holder fingerprint `pid:starttimeTicks`, and readers compare ticks to detect PID reuse.
+ * Liveness judgement needs a grace window: there is an instant between `open(wx)` and writing the pid when the file is empty, and "unparseable" read then must not count as stale.
  */
 function claimWorktree(path: string): boolean {
 	const claim = `${path}.claim`;
@@ -678,8 +678,8 @@ function claimWorktree(path: string): boolean {
 			const judged = claimIdentity(claim);
 			const verdict = claimVerdict(claim);
 			if (verdict === "live") return false;
-			// 占位名被建成目录（EISDIR）：我们只写文件，这永远是残骸，直接挡着会让那个 taskId 永久建不出树。
-			// 只在 lstat 确认是目录时才递归删掉再重抢；删不动就跳过本轮（EACCES 的文件读不出，走不到这里）。
+			// The placeholder name was created as a directory (EISDIR): we only write files, so this is always a leftover, and blocking on it would make that taskId never get a tree again.
+			// Only after `lstat` confirms a directory is it deleted recursively and reclaimed; if deletion fails, skip this round (EACCES files cannot be read and never reach here).
 			if (verdict === "stale" && claimIsDirectory(claim)) {
 				try {
 					rmSync(claim, { recursive: true, force: true });
@@ -688,15 +688,15 @@ function claimWorktree(path: string): boolean {
 				}
 				continue;
 			}
-			// 判陈旧与回收之间不能直接 `rmSync` + `wx`：两个进程会互删对方刚建的新占位，双双拿到 claim。
-			// 回收必须原子夺权——rename 到以自己 pid 命名的独占名，只有 rename 成功者才有权删残骸并重抢。
+			// Between judging stale and reclaiming there must be no direct `rmSync` + `wx`: two processes would delete each other's fresh placeholder and both claim it.
+			// Reclaim must take over atomically — rename to an exclusive name carrying its own pid; only the successful rename may delete the remains and reclaim.
 			const seized = `${claim}.stale.${process.pid}.${attempt}`;
-			// 单测用它把「判完到动手」的窗口撑开，好让这段竞态可复现（见 worktree.mjs 的延迟用例）。
+			// Unit tests use it to widen the "judged to act" window so this race is reproducible (see the delay cases in worktree.mjs).
 			const delayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_DELAY_MS ?? 0);
 			if (delayMs > 0) {
-				// 测试握手：写「已判陈旧、尚未夺权」信号，然后等父进程确认文件才继续夺权。
-				// 只发信号再睡固定时长的话，父进程被暂停/负载卡住时会错过窗口，用例就会误判。
-				// 无确认文件环境变量时退回原来的「只撑开固定窗口」行为（生产路径完全不受影响）。
+				// Test handshake: write the "judged stale, not yet seized" signal, then wait for the parent process to confirm the file before seizing.
+				// Signalling and then sleeping for a fixed duration makes the parent miss the window when paused or under load, and the case misjudges.
+				// Without a confirmation-file env var it falls back to the old "fixed window" behavior (production paths are unaffected).
 				pauseAtTestGate(
 					"PI_STEWARD_TEST_CLAIM_SIGNAL_FILE",
 					"PI_STEWARD_TEST_CLAIM_ACK_FILE",
@@ -706,30 +706,30 @@ function claimWorktree(path: string): boolean {
 			try {
 				renameSync(claim, seized);
 			} catch {
-				// 别人先夺走了：回环重判，下一轮多半撞上对方的新占位而认输。
+				// Someone seized it first: re-judge in a loop; the next round usually hits their fresh placeholder and gives up.
 				continue;
 			}
-			// rename 只保证搬走的是「此刻叫这个名字的文件」：判完到 rename 之间原持有者可能已释放、
-			// 别人立刻用 `wx` 建了新占位。搬走的若不是判完时那一份（内容/inode 变了），必须原样还回去，
-			// 否则会把别人的活占位删掉，两个进程同时走进 `git worktree add`。
+			// rename only guarantees moving the file called by this name right now: between judgement and rename the original holder may have released it,
+			// and someone else may have created a new placeholder with `wx` immediately. If what was moved is not the one judged (content/inode changed), it must be put back as-is,
+			// otherwise someone's live placeholder would be deleted and both processes enter `git worktree add`.
 			if (!sameClaim(seized, judged)) {
-				// 单测把「rename 完」到「动手还回」的窗口撑开，让第三方有机会重新占位（见 worktree.mjs）。
+				// Unit tests widen the window from "renamed" to "put back" so a third party can re-claim (see worktree.mjs).
 				const restoreDelayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS ?? 0);
 				if (restoreDelayMs > 0) {
-					// 第二段窗口同样走握手：先报「已搬走、尚未还回」，等父进程摆好第三方占位再继续。
+					// The second window also uses the handshake: first report "moved, not yet returned", then wait for the parent to set up the third party's placeholder.
 					pauseAtTestGate(
 						"PI_STEWARD_TEST_CLAIM_RESTORE_SIGNAL_FILE",
 						"PI_STEWARD_TEST_CLAIM_RESTORE_ACK_FILE",
 						restoreDelayMs,
 					);
 				}
-				// 还回用硬链接：目标已存在是 EEXIST（原子失败），不像 rename 会把第三方刚建的活占位覆盖掉。
-				// EEXIST 即放弃——不动第三方的占位，自己搬出来的 seized 留给 prune 按指纹回收。
+				// Put it back with a hard link: an existing target gives EEXIST (an atomic failure), unlike rename which would overwrite the third party's live placeholder.
+				// On EEXIST give up — the third party's placeholder is untouched and the seized one is left for prune to reclaim by fingerprint.
 				try {
 					linkSync(seized, claim);
 					rmSync(seized, { force: true });
 				} catch {
-					// 覆盖风险为零的代价是可能留下一个 seized 残骸，交给 prune 收。
+					// The price of zero overwrite risk is a possible seized leftover, left to prune.
 				}
 				return false;
 			}
@@ -739,7 +739,7 @@ function claimWorktree(path: string): boolean {
 	return false;
 }
 
-/** 判陈旧时看到的那份占位：持有者 pid 与 inode，用来确认夺走的仍是判过的那一份。 */
+/** The placeholder seen when judging stale: holder pid and inode, used to confirm the seized one is still the judged one. */
 function claimIdentity(claim: string): { raw: string; ino: number } | null {
 	try {
 		return { raw: readFileSync(claim, "utf8").trim(), ino: statSync(claim).ino };
@@ -754,13 +754,13 @@ function sameClaim(candidate: string, judged: { raw: string; ino: number } | nul
 	return now !== null && now.raw === judged.raw && now.ino === judged.ino;
 }
 
-/** 写进占位的持有者指纹：`pid:starttimeTicks`。读端直接比同一把 ticks，不需要知道 HZ；`/proc` 不可用（win32）退回纯 pid。 */
+/** Holder fingerprint written into the placeholder: `pid:starttimeTicks`. Readers compare the same ticks directly, no HZ needed; when `/proc` is unavailable (win32) they fall back to a bare pid. */
 function claimFingerprint(): string {
 	const ticks = procStartTicks(process.pid);
 	return ticks === null ? String(process.pid) : `${process.pid}:${ticks}`;
 }
 
-/** `/proc/<pid>/stat` 第 22 个字段：进程启动时刻的时钟滴答（不换算成时间，直接可比）。读不到返回 null。 */
+/** Field 22 of `/proc/<pid>/stat`: clock ticks at process start (not converted to time, directly comparable). Returns null when unreadable. */
 function procStartTicks(pid: number): number | null {
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -771,7 +771,7 @@ function procStartTicks(pid: number): number | null {
 	}
 }
 
-/** 只在 lstat 确认这个路径是目录（占位名被建成目录的残骸）时才允许递归删。 */
+/** Only when `lstat` confirms this path is a directory (the placeholder name created as a directory) may it be deleted recursively. */
 function claimIsDirectory(claim: string): boolean {
 	try {
 		return lstatSync(claim).isDirectory();
@@ -788,37 +788,37 @@ function claimVerdict(claim: string): "live" | "stale" | "gone" {
 		mtimeMs = statSync(claim).mtimeMs;
 	} catch (error) {
 		const code = (error as { code?: string }).code;
-		// 正被持有者回收：不删不猜，直接再抢一次。
+		// Currently being reclaimed by its holder: do not delete and do not guess; just try to claim again.
 		if (code === "ENOENT") return "gone";
-		// 占位名被建成目录（EISDIR）：我们只写文件，这永远是残骸，判陈旧交给上层递归删掉再重抢。
-		// 读权限都没有的（EACCES）维持抛出，由上层跳过。
+		// The placeholder name was created as a directory (EISDIR): we only write files, so this is always a leftover; stale judgement is left to the caller to delete recursively and re-claim.
+		// EACCES (no read permission) keeps throwing, and the caller skips it.
 		if (code === "EISDIR") return "stale";
 		throw error;
 	}
 	const ageMs = Date.now() - mtimeMs;
 	const owner = Number.parseInt(raw, 10);
-	// 先问 pid 死活：活着的持有者即便占位超龄（会话跑十几小时很常见）也一个都不许动。
+	// Ask about the pid's liveness first: a live holder is never touched even if the placeholder is over-age (sessions running for ten-odd hours are common).
 	if (Number.isFinite(owner) && owner > 0) {
 		if (!processAlive(owner)) return "stale";
-		// 新格式带 `starttimeTicks` 指纹：直接比 ticks——对不上就是这个 pid 已被复用给另一个进程，
-		// 与超龄无关，判陈旧；`/proc` 读不到（非 Linux、跨命名空间）时比不了指纹，退回超龄闸门。
+		// The new format carries a `starttimeTicks` fingerprint: compare ticks directly — a mismatch means this pid was reused by another process,
+		// stale regardless of age; when `/proc` is unreadable (non-Linux, across namespaces) the fingerprint cannot be compared and the age gate applies.
 		const ticks = Number(raw.slice(raw.indexOf(":") + 1));
 		if (raw.includes(":") && Number.isFinite(ticks)) {
 			const now = procStartTicks(owner);
 			if (now === null) return ageMs > CLAIM_MAX_AGE_MS ? "stale" : "live";
 			return now === ticks ? "live" : "stale";
 		}
-		// 旧格式只有 pid：没有指纹可比，超龄时再用 /proc 启动时刻复核（PID 复用兜底）。
+		// The old format has only a pid: no fingerprint to compare, so on over-age re-check the /proc start time (PID-reuse fallback).
 		if (ageMs > CLAIM_MAX_AGE_MS) return pidStartedAfter(owner, mtimeMs) ? "stale" : "live";
 		return "live";
 	}
 	return ageMs > CLAIM_PARSE_GRACE_MS ? "stale" : "live";
 }
 
-/** 超龄占位的 pid 是不是「占位写下之后才启动」的无关进程（PID 复用）。读不到 /proc 时保守认活。 */
+/** Whether the pid of an over-age placeholder started only after the placeholder was written, i.e. an unrelated process (PID reuse). Treats it as alive when /proc is unreadable. */
 function pidStartedAfter(pid: number, claimMtimeMs: number): boolean {
 	try {
-		// cmdline 为空 = 僵尸/已终止：没有真持有者，不必再看启动时间。
+		// An empty cmdline = zombie/terminated: no real holder, no need to look at the start time.
 		if (readFileSync(`/proc/${pid}/cmdline`, "utf8").trim() === "") return true;
 	} catch {
 		return false;
@@ -827,30 +827,30 @@ function pidStartedAfter(pid: number, claimMtimeMs: number): boolean {
 	if (ticks === null) return false;
 	const uptimeSec = Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]);
 	if (!Number.isFinite(uptimeSec)) return false;
-	// 留 1s 余量：占位写入与进程启动的先后本就在同一秒内抖动。
+	// Leave 1s of margin: the ordering of placeholder write and process start already jitters within the same second.
 	return Date.now() - (uptimeSec - ticks / 100) * 1000 > claimMtimeMs + 1_000;
 }
 
-/** 只删自己写进去的占位：finally 里绝不能清掉别人刚抢到的 claim。 */
+/** Delete only the placeholder this run wrote: finally must never clear a claim someone else just won. */
 function releaseClaim(path: string): void {
 	const claim = `${path}.claim`;
 	try {
 		const raw = readFileSync(claim, "utf8").trim();
-		// 新指纹（`pid:starttimeTicks`）与旧格式（纯 pid）都要认得是自己写的。
+		// Both the new fingerprint (`pid:starttimeTicks`) and the old format (bare pid) must be recognized as ours.
 		if (raw === String(process.pid) || raw.startsWith(`${process.pid}:`)) rmSync(claim, { force: true });
 	} catch {
-		// 已被回收或已换手：无需清理。
+		// Already reclaimed or handed over: no cleanup needed.
 	}
 }
 
-/** 失败信息像不像「和另一个 git 进程抢同一份仓库」：ref 锁、index 锁、分支名撞车。 */
+/** Whether the failure looks like "fighting another git process over the same repository": ref lock, index lock, branch name collision. */
 const CONTENDED_FAILURE = /cannot lock ref|already exists|index\.lock|error: couldn't|unable to create '.*\.lock'/i;
 
 /**
- * 逐败者视角核实「这份现场是不是别人的」。
+ * Verify from the loser's point of view whether this scene belongs to someone else.
  *
- * 撞锁失败时赢家可能刚建好分支、登记随后才落盘：先等一小会儿再判，避免在窗口里把赢家删掉；
- * 而 hook/磁盘这类自家 checkout 阶段的失败不在此列 —— 那登记的是我们自己的半成品，必须回滚。
+ * On a lock collision the winner may have just created the branch with the registration landing later: wait a moment before judging, so the winner is not deleted inside the window;
+ * hook/disk failures of our own checkout do not fall in this category — that is our own half-finished work and must be rolled back.
  */
 function foreignCheckout(root: string, path: string, failure: string): boolean {
 	if (!CONTENDED_FAILURE.test(failure)) return false;
@@ -868,12 +868,12 @@ function sleepSync(ms: number): void {
 }
 
 /**
- * 单测专用「暂停点」：把「判完/搬完」到「下一步动手」的窗口撑开，直到测试进程确认文件落地为止。
+ * Test-only "pause point": widen the window from "judged/moved" to "act next" until the test process confirms the file landed.
  *
- * 之前这里只 `sleepSync(delayMs)`，父进程必须在固定预算内把占位改完——父进程被暂停或负载卡住
- * 超过预算时窗口就已关闭，测试会以「认输/成功」的产物误判，而不是明确超时。
- * 现在改成双向握手：先写 signalFile 表示「我已停在窗口里」，再等 ackFile 出现才继续；
- * 两侧各有明确上界（delayMs 是硬上限，不会无限等）。生产未设这两个环境变量时行为不变。
+ * It used to be just `sleepSync(delayMs)`, and the parent had to finish the placeholder within a fixed budget — when the parent was paused or the machine loaded
+ * beyond the budget the window had already closed, and the test misjudged by the outcome (give-up/success) instead of failing clearly by timeout.
+ * Now it is a two-way handshake: write signalFile meaning "I am parked in the window", then wait for ackFile to continue;
+ * both sides have explicit bounds (delayMs is a hard cap, never unbounded). Production behavior is unchanged without these two env vars.
  */
 function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: number): void {
 	const signalFile = process.env[signalFileEnv];
@@ -884,11 +884,11 @@ function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: num
 		try {
 			writeFileSync(signalFile, claimFingerprint());
 		} catch {
-			// 纯测试信号：写不进去不影响建树本身。
+			// Pure test signal: a failed write does not affect tree creation itself.
 		}
 	};
 	if (!ackFile) {
-		// 没有握手对端：维持旧行为（只撑开固定窗口）。
+		// No handshake peer: keep the old behavior (only widen a fixed window).
 		signal();
 		sleepSync(delayMs);
 		return;
@@ -899,7 +899,7 @@ function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: num
 	try {
 		unlinkSync(ackFile);
 	} catch {
-		// 确认文件已被对端清理也可以继续。
+		// The confirmation file being cleaned up by the peer also allows continuing.
 	}
 }
 
@@ -927,19 +927,18 @@ function createSafeSymlink(target: string, linkPath: string): boolean {
 }
 
 /**
- * 为隔离 worktree 映射 `node_modules` 共享软链视图：创建真实的 `worktree/node_modules/`（以及
- * 真实的 `.bin/` 与 `@scope/` 目录），仅将各依赖包与可执行入口按条目软链到主仓 `node_modules`。
+ * Map a shared symlink view of `node_modules` into the isolated worktree: create a real `worktree/node_modules/` (and real `.bin/` and `@scope/` directories)
+ * and symlink each dependency package and executable entry to the main repo's `node_modules` item by item.
  *
- * 注意：该映射并非文件系统级只读挂载，写保护由 `rack/worktree-guard.ts` 承担。
+ * Note: that mapping is not a filesystem-level read-only mount; write protection is provided by `rack/worktree-guard.ts`.
  *
- * 为什么不能整目录 `ln -s <主仓>/node_modules node_modules`：
- * pnpm 12 等包管理器在执行 `pnpm check`/`pnpm unit` 等脚本前会校验 `.pnpm-workspace-state-v1.json`，
- * 发现当前 worktree 路径与主仓不一致后会隐式触发安装，顺着目录软链直接改写主仓 `node_modules`
- * 的软链指向 worktree 内的 `.pnpm`；worktree 删除后主仓即全线断链。
+ * Why not symlink the whole directory with `ln -s <main repo>/node_modules node_modules`:
+ * package managers such as pnpm 12 validate `.pnpm-workspace-state-v1.json` before running scripts like `pnpm check`/`pnpm unit`,
+ * and after finding the worktree path differs from the main repo they implicitly trigger an install that follows the directory symlink and rewrites the main repo's `node_modules`
+ * symlink targets to the worktree's `.pnpm`; once the worktree is deleted the main repo is left with broken links everywhere.
  *
- * 这里刻意跳过 `.pnpm`、`.modules.yaml`、`.pnpm-workspace-state-v1.json` 等全部包管理器内部状态
- * 文件（点开头条目仅保留 `.bin`），并要求 Git 已忽略 `node_modules/`，避免给非 JS 或未忽略仓库
- * 制造脏工作区。
+ * This deliberately skips all package-manager internal state — `.pnpm`, `.modules.yaml`, `.pnpm-workspace-state-v1.json` — and keeps only `.bin` among dot-prefixed entries, plus it requires git to already
+ * ignore `node_modules/`, so no dirty workspace is created for non-JS repos or repos that do not ignore it.
  */
 export interface BrokenSymlinkInfo {
 	path: string;
@@ -947,8 +946,8 @@ export interface BrokenSymlinkInfo {
 }
 
 /**
- * 极速抽检 `node_modules` 中的悬空软链：覆盖顶层（含 `@scope/*`）、`.bin/*` 以及
- * `.pnpm/node_modules/*`（含 `@scope/*`），仅做 `lstat` + `existsSync`，不递归依赖内部文件。
+ * Fast spot-check of dangling symlinks in `node_modules`: covering the top level (including `@scope/*`), `.bin/*` and
+ * `.pnpm/node_modules/*` (including `@scope/*`), doing only `lstat` + `existsSync` without descending into dependency internals.
  */
 export function findBrokenNodeModulesSymlinks(
 	nodeModulesDir: string,
@@ -981,7 +980,7 @@ export function findBrokenNodeModulesSymlinks(
 						try {
 							target = readlinkSync(full);
 						} catch {
-							// 忽略无法读取的链接目标。
+							// Ignore unreadable link targets.
 						}
 						samples.push({ path: full, target });
 					}
@@ -1000,12 +999,12 @@ export function findBrokenNodeModulesSymlinks(
 }
 
 /**
- * 判断 `node_modules/` 下的点号条目是否应跳过投影：
- * - 包管理器虚拟存储与元数据（`.pnpm`、`.yarn`、`.npm`、`.bun`、`.modules.yaml` 等）；
- * - 可写构建/工具缓存目录（`.cache`、`.vite`、`.turbo`、`.next`、`.nuxt`、`.parcel-cache` 等）：
- *   绝不能软链回主仓，否则并行 worktree 会互相写坏缓存并污染主仓；让各 worktree 在自身
- *   真实 `node_modules/` 下按需生成隔离缓存即可。
- * - 其余生成客户端目录（如 `.prisma`）保留投影以支持免重新生成直接运行测试。
+ * Decide whether a dot-prefixed entry under `node_modules/` should be skipped by the projection:
+ * - Package-manager virtual store and metadata (`.pnpm`, `.yarn`, `.npm`, `.bun`, `.modules.yaml` etc.);
+ * - Writable build/tool cache directories (`.cache`, `.vite`, `.turbo`, `.next`, `.nuxt`, `.parcel-cache` etc.):
+ *   these must never be symlinked back to the main repo, or parallel worktrees would corrupt each other's caches and pollute the main repo; let each worktree
+ *   generate an isolated cache under its own real `node_modules/` as needed.
+ * - Other generated client directories (e.g. `.prisma`) stay projected so tests run without regenerating.
  */
 function isExcludedNodeModulesDotEntry(name: string): boolean {
 	if (!name.startsWith(".")) return false;
@@ -1015,11 +1014,11 @@ function isExcludedNodeModulesDotEntry(name: string): boolean {
 }
 
 /**
- * 解析投影条目目标：
- * - 若条目在主仓已断链，返回 `undefined`（单条跳过，不连累整仓投影）；
- * - 若条目真实路径落入主仓根或主仓源码树（且不在任何 `node_modules` 下），视为 Monorepo `workspace:*` 内部包
- *   （含子包对根包自身的自依赖 `rel === ""`），重映射到当前 worktree 对应路径，避免隔离测试静默读取主仓旧源码；
- * - 其余外部依赖直接指向主仓条目。
+ * Resolve the projection target of an entry:
+ * - If the entry is already a broken link in the main repo, return `undefined` (skip that entry only, without failing the whole projection);
+ * - If the entry's real path falls under the main repo root or its source tree (and not under any `node_modules`), treat it as a monorepo `workspace:*` internal package
+ *   (including a sub-package self-dependency on the root package, `rel === ""`) and remap it to the corresponding path in the current worktree, so isolated tests never silently read stale main-repo sources;
+ * - Other external dependencies point straight at the main repo entry.
  */
 function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal: string): string | undefined {
 	if (!existsSync(srcEntry)) return undefined;
@@ -1037,16 +1036,16 @@ function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal
 			}
 		}
 	} catch {
-		// realpath 不可解析时退回原条目（前面已通过 existsSync）。
+		// When realpath cannot be resolved, fall back to the original entry (it already passed existsSync).
 	}
 	return srcEntry;
 }
 
 /**
- * 复制 `.bin` shim 到 worktree 时，重映射其中相对指向主仓 `.pnpm` 虚拟存储的路径：
- * worktree `node_modules/` 刻意不投影 `.pnpm` 目录，直接复制 pnpm 生成的 `.cmd`/`.ps1`/sh shim
- * 会导致 `%dp0%\..\.pnpm\...` 或 `$basedir/../.pnpm/...` 指向不存在的 worktree `.pnpm`。
- * 这里将其改写为主仓 `.pnpm` 路径，同时保留指向普通依赖与 workspace 内部包的相对解析。
+ * When copying `.bin` shims into the worktree, remap their relative paths pointing at the main repo's `.pnpm` virtual store:
+ * the worktree `node_modules/` deliberately does not project `.pnpm`, so copying pnpm-generated `.cmd`/`.ps1`/sh shims directly
+ * would make `%dp0%\..\.pnpm\...` or `$basedir/../.pnpm/...` point at a nonexistent worktree `.pnpm`.
+ * They are rewritten to the main repo `.pnpm` path while keeping relative resolution for ordinary dependencies and workspace internal packages.
  */
 export function rewriteCopiedBinShim(content: string, srcBinDir: string): string {
 	const resolvePnpmTarget = (relPart: string): string => {
@@ -1094,7 +1093,7 @@ function copyBinShim(srcBin: string, resolved: string, dstBin: string): boolean 
 	}
 }
 
-/** 投影 `.bin` 条目：Windows `.cmd`/`.ps1` shim 优先复制并重映射 `.pnpm` 路径，其余走软链并支持 workspace 重定向。 */
+/** Project `.bin` entries: Windows `.cmd`/`.ps1` shims are copied with `.pnpm` path remapping first, the rest are symlinked with workspace redirection support. */
 function projectBinEntry(srcBin: string, dstBin: string, binName: string, repoReal: string, checkoutReal: string): boolean {
 	const resolved = resolveProjectedTarget(srcBin, repoReal, checkoutReal);
 	if (!resolved) return false;
@@ -1102,7 +1101,7 @@ function projectBinEntry(srcBin: string, dstBin: string, binName: string, repoRe
 		if (copyBinShim(srcBin, resolved, dstBin)) return true;
 	}
 	if (createSafeSymlink(resolved, dstBin)) return true;
-	// Windows 非开发者模式无法创建文件软链时，对小可执行 shim 退回复制（并重映射 .pnpm 路径）。
+	// When Windows without developer mode cannot create file symlinks, fall back to copying small executable shims (with `.pnpm` path remapping).
 	if (process.platform === "win32") {
 		return copyBinShim(srcBin, resolved, dstBin);
 	}
@@ -1122,17 +1121,17 @@ function projectSingleNodeModulesDir(
 	} catch {
 		return false;
 	}
-	// 主仓 `.pnpm/node_modules` 存在悬空软链时拒绝静默投影破损依赖树；
-	// 顶层与 `.bin` 里的孤立断链由下方逐条跳过，不再一断全弃。
+	// Refuse to silently project a broken dependency tree when the main repo's `.pnpm/node_modules` has dangling symlinks;
+	// orphaned broken links in the top level and `.bin` are skipped item by item below instead of failing everything.
 	if (findBrokenNodeModulesSymlinks(srcNm, 1, { includeTopLevel: false, includeBin: false }).total > 0) return false;
 	try {
 		lstatSync(dstNm);
-		// 目标已存在（真实目录或已有软链）：原样保留，绝不覆写。
+		// Target already exists (real directory or existing symlink): keep as is, never overwrite.
 		return false;
 	} catch (error) {
 		if ((error as { code?: string }).code !== "ENOENT") return false;
 	}
-	// 必须带尾斜杠：目录尚未落盘时，`node_modules/` 同时匹配 `.gitignore` 中的 `node_modules/` 与 `node_modules`。
+	// The trailing slash is required: before the directory lands, `node_modules/` matches both `node_modules/` and `node_modules` in `.gitignore`.
 	if (!git(checkoutPath, ["check-ignore", "-q", gitIgnorePath]).ok) return false;
 
 	let created = false;
@@ -1159,8 +1158,8 @@ function projectSingleNodeModulesDir(
 				continue;
 			}
 			if (name.startsWith(".")) {
-				// 跳过包管理器元数据、虚拟存储与可写构建缓存（.vite/.cache/.turbo/.next/.nuxt 等）；
-				// 其余生成客户端目录（如 `.prisma`）按需投影。
+				// Skip package-manager metadata, virtual stores and writable build caches (.vite/.cache/.turbo/.next/.nuxt etc.);
+				// other generated client directories (e.g. `.prisma`) are projected as needed.
 				if (isExcludedNodeModulesDotEntry(name)) continue;
 				let isDotDir = false;
 				try {
@@ -1173,7 +1172,7 @@ function projectSingleNodeModulesDir(
 				if (target && createSafeSymlink(target, join(dstNm, name))) linked++;
 				continue;
 			}
-			// `@scope` 建为真实目录后逐包软链，防止针对作用域内条目的写入穿透到主仓，同时支持 workspace 内部包重定向。
+			// `@scope` is created as a real directory with each package symlinked inside, preventing writes aimed at scoped entries from penetrating into the main repo while still supporting workspace internal remapping.
 			if (name.startsWith("@")) {
 				let isScopeDir = false;
 				try {
@@ -1198,7 +1197,7 @@ function projectSingleNodeModulesDir(
 						try {
 							rmSync(dstScope, { recursive: true, force: true });
 						} catch {
-							// 清理空 scope 目录失败不影响主流程。
+							// Failing to clean an empty scope directory does not affect the main flow.
 						}
 					}
 					continue;
@@ -1217,7 +1216,7 @@ function projectSingleNodeModulesDir(
 			try {
 				rmSync(dstNm, { recursive: true, force: true });
 			} catch {
-				// 清理失败也不阻断 worktree 创建。
+				// Cleanup failure does not block worktree creation either.
 			}
 		}
 		return false;
@@ -1237,7 +1236,7 @@ const WORKSPACE_SCAN_SKIP = new Set([
 	"temp",
 ]);
 
-/** 发现 Monorepo 中自带 `node_modules` 的子包相对目录（支持最多 4 层嵌套如 `packages/scope/pkg`，上限 64 个）。 */
+/** Find monorepo sub-packages that carry their own `node_modules` by relative directory (up to 4 levels of nesting such as `packages/scope/pkg`, capped at 64). */
 function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
 	const found: string[] = [];
 	const walk = (relDir: string, depth: number): void => {
@@ -1267,8 +1266,8 @@ function discoverWorkspaceNodeModulesRelDirs(repo: string): string[] {
 }
 
 export function projectWorktreeNodeModules(repo: string, checkoutPath: string): boolean {
-	// 根仓 `.pnpm/node_modules` 存在悬空软链时，连同全部 workspace 子包一并中止投影，
-	// 避免根仓失败后仍把指向破损根 `.pnpm` 的子包投影进 worktree。
+	// When the root repo's `.pnpm/node_modules` has dangling symlinks, abort the projection for all workspace sub-packages too,
+	// so sub-packages pointing at a broken root `.pnpm` are not projected into the worktree after the root failed.
 	const rootSrcNm = join(repo, "node_modules");
 	if (
 		existsSync(rootSrcNm) &&
@@ -1309,27 +1308,27 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 	return projected;
 }
 
-/** 建一份隔离 checkout，记录实际起点。已有目录/登记时直接拒绝；add 失败时回滚半成品。 */
+/** Create an isolated checkout and record the actual starting point. Rejects an existing directory/registration outright; rolls back the half-finished `add` on failure. */
 export function createWorktree(input: {
 	root: string;
 	taskId: string;
-	/** 所属团队名（默认 `"default"`，用于隔离 worktree 目录与分支命名）。 */
+	/** Owning team name (default `"default"`, used for isolated worktree directory and branch naming). */
 	teamName?: string;
-	/** 并行派活时允许基线目录保留已有改动，隔离 checkout 从基线 HEAD 建立。 */
+	/** Parallel assignment allows the baseline directory to keep existing changes; the isolated checkout is created from the baseline HEAD. */
 	allowDirty?: boolean;
 	owner?: string;
 	department?: string;
 	assigner?: string;
-	/** 工作树类型（`"department"` 表示部门主分支工作树，默认 `"task"`）。 */
+	/** Worktree type (`"department"` for a department main-branch worktree, `"task"` by default). */
 	kind?: "task" | "department";
-	/** 可选基线工作树目录（如父部门工作树）：从该目录当前分支与 HEAD 切出，并记为 `parentPath`。 */
+	/** Optional baseline worktree directory (e.g. a parent department worktree): cut from that directory's current branch and HEAD and recorded as `parentPath`. */
 	baseDir?: string;
-	/** 可选父工作树标识（如父部门主分支 `dept-*`）。 */
+	/** Optional parent worktree identifier (e.g. a parent department main branch `dept-*`). */
 	parentTaskId?: string;
 }): WorktreeRecord {
 	const teamName = input.teamName ?? DEFAULT_TEAM;
-	// 统一经 realpathSync 规范化（兼容 macOS `/var` -> `/private/var` 等软链目录），
-	// 避免 `repoRoot(record.path) !== record.path` 导致 merge/remove/inspect 报错或重复登记。
+	// Normalize through realpathSync (tolerating symlinked directories such as macOS `/var` -> `/private/var`),
+	// so `repoRoot(record.path) !== record.path` does not make merge/remove/inspect fail or register twice.
 	const anchor = canonicalDir(input.root);
 	const repo = repoRoot(anchor) ?? anchor;
 	const baseTarget = input.baseDir ? canonicalDir(input.baseDir) : repo;
@@ -1339,10 +1338,10 @@ export function createWorktree(input: {
 	const isNestedBase = canonicalDir(baseTarget) !== canonicalDir(repo);
 	const path = worktreePath(anchor, input.taskId, teamName);
 	const branch = worktreeBranch(input.taskId, teamName);
-	// `git worktree add` 要 checkout 整份仓库，慢起来没上限：这些 git 子进程（含建目录）全放在 lock 外。
-	// 持有 state 锁期间跑 git，另一个前台会话的结单会在 acquireProjectLock(timeout:0) 上立刻抛
-	// ProjectBusyError，用户看到的就是「无法写入任务账本…请稍后重试」且窗口无上限。
-	// 锁内只保留占用复核与登记落盘，两者都是微秒级的本地读写。
+	// `git worktree add` checks out the whole repository and can take arbitrarily long: these git sub-processes (including directory creation) all run outside the lock.
+	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
+	// which the user sees as "cannot write the task ledger… please retry later" with an unbounded window.
+	// Only the occupancy re-check and registration persist stay inside the lock, both microsecond-scale local reads/writes.
 	const base = currentBranch(baseTarget);
 	if (!base) {
 		throw new WorktreeError(
@@ -1358,7 +1357,7 @@ export function createWorktree(input: {
 			`${whereZh}有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）`,
 		);
 	}
-	// 明显的重复先快速失败，省掉一次 checkout；抢占并发仍由锁内二次复核兜底。
+	// Obvious duplicates fail fast, saving a checkout; concurrent takeover is still covered by the in-lock re-check.
 	if (existsSync(path) || existsSync(recordFile(path))) {
 		throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 	}
@@ -1375,10 +1374,10 @@ export function createWorktree(input: {
 	}
 	if (!added.ok) {
 		const failure = `${added.stderr}${added.stdout}`;
-		// 失败信息点名了这个路径：说明目录是别人的现场（git 只在成功时才给我们建目录），不能替它回滚。
+		// The failure message names this path: the directory belongs to someone else's scene (git only creates one for us on success), so it must not be rolled back.
 		if (failure.includes(path)) throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
-		// 撞 ref/index 锁时对方的 checkout 可能已经在落地，败者 stderr 却只提 ref、不含路径：
-		// 回滚前必须核实这份现场是不是别人的，否则会把赢家的 checkout 与分支一起删掉。
+		// On a ref/index lock collision the other party's checkout may already be landing while the loser's stderr mentions only refs and no path:
+		// before rolling back, verify whether this scene belongs to someone else, or the winner's checkout and branch get deleted together.
 		if (foreignCheckout(repo, path, failure)) {
 			throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 		}
@@ -1404,8 +1403,8 @@ export function createWorktree(input: {
 	let saved: WorktreeRecord;
 	try {
 		saved = withStateLock(stewardPaths(anchor, teamName), () => {
-			// 锁内二次复核：锁外 checkout 的这段时间里，同一 taskId 的另一次派活可能已经落了登记。
-			// 目录不能当判据（它就是本次刚建出来的那个），只复核登记文件。
+			// In-lock re-check: during the out-of-lock checkout another assignment of the same taskId may have persisted a registration.
+			// The directory cannot serve as the criterion (it is exactly the one just created); only re-check the registration file.
 			if (existsSync(recordFile(path))) {
 				throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 			}
@@ -1413,8 +1412,8 @@ export function createWorktree(input: {
 			return record;
 		});
 	} catch (error) {
-		// 若写索引失败（如锁忙或磁盘错误）且登记文件未落盘，立即回滚刚建出的 checkout 与分支，
-		// 避免残留半成品目录永久污染该 taskId。
+		// If the index write fails (e.g. lock busy or disk error) and the registration file never landed, immediately roll back the checkout and branch just created,
+		// so no half-finished directory permanently pollutes that taskId.
 		if (!existsSync(recordFile(path))) {
 			rollbackFailedWorktreeAdd(repo, branch, path, start);
 		}
@@ -1425,9 +1424,9 @@ export function createWorktree(input: {
 }
 
 /**
- * 审查 diff / 改动清单的起点：取当前基线分支与 HEAD 的 merge-base（等价于 `base...HEAD`）。
- * 部门主分支 `sync` 拉齐上级后，创建时的 `baseCommit..HEAD` 会把上级合进来的改动也算成本工作树的改动；
- * merge-base 只留下本工作树自己的提交（含解冲突结果）。基线分支不存在或算不出时回退 `baseCommit`。
+ * Reviewing the diff/change list starts at: the merge-base of the current baseline branch and HEAD (equivalent to `base...HEAD`).
+ * After a department main branch `sync`s up to its superior, the creation-time `baseCommit..HEAD` would also count the superior's merged-in changes as this worktree's changes;
+ * merge-base leaves only this worktree's own commits (including conflict-resolution results). Falls back to `baseCommit` when the baseline branch is missing or cannot be computed.
  */
 export function reviewBaseOf(record: WorktreeRecord): string | undefined {
 	if (record.base && existsSync(record.path)) {
@@ -1441,7 +1440,7 @@ export function reviewBaseOf(record: WorktreeRecord): string | undefined {
 	return record.baseCommit || undefined;
 }
 
-/** 隔离 checkout 是否有提交或工作区改动。 */
+/** Whether the isolated checkout has commits or working-tree changes. */
 export function hasChanges(record: WorktreeRecord): boolean {
 	const status = git(record.path, ["status", "--porcelain"]);
 	if (!status.ok) return false;
@@ -1451,10 +1450,10 @@ export function hasChanges(record: WorktreeRecord): boolean {
 }
 
 /**
- * 这条任务该不该走隔离 checkout。
+ * Whether this task should go through an isolated checkout.
  *
- * 只有 worker 手里的写任务才算：reviewer 只读、manager 没有 write/edit，
- * 给它们开 worktree 只是多一份要清理的目录。
+ * Only write tasks held by a worker count: reviewers are read-only, managers have no write/edit,
+ * and giving them a worktree only creates a directory to clean up.
  */
 export function shouldIsolateTask(input: {
 	role: string | undefined;
@@ -1467,23 +1466,23 @@ export function shouldIsolateTask(input: {
 }
 
 /**
- * 合并回基线：先把隔离里的改动落成一次提交，再在主目录合进来。
+ * Merge back to the baseline: first commit the isolated changes as one commit, then merge them into the main directory.
  *
- * 冲突时**不 abort**：`git merge` 停下、冲突留在主目录，调用方把现场路径写进回执，
- * 由 boss 决定怎么解。静默 abort 会让「报告说做完了、分支里却有东西」变成常态。
+ * On conflict **do not abort**: `git merge` stops, the conflict stays in the main directory, and the caller writes the scene path into the receipt
+ * for boss to decide how to resolve. A silent abort would make "the report says done, the branch says otherwise" the norm.
  */
 /**
- * 列出被 `.gitignore` 挡住、因而进不了本次合并提交的交付物。
+ * List the deliverables blocked by `.gitignore` and therefore absent from this merge commit.
  *
- * 它们是缺陷的另一半：`git add -A -- PROJECT_PATHS` 与 `commit --only` 天然看不见
- * ignored 文件，`status` 也是空的，于是合并成功、worktree 一删，报告/日志/dist 全没了。
+ * They are the other half of the defect: `git add -A -- PROJECT_PATHS` and `commit --only` simply do not see
+ * ignored files, `status` is empty too, so the merge succeeds, the worktree is deleted, and reports/logs/dist are all gone.
  *
- * **只做回执信息，不做合并阻断**：本仓每个 worktree 都挂着 node_modules 这类被忽略
- * 路径，拿 `--ignored` 当守卫会让所有隔离任务卡在验收后清不掉（`removeWorktree` 保持原样）。
- * 只列 `PROJECT_PATHS` 范围内、路径里不含 node_modules、工作区里确实存在的文件。
+ * **Receipt information only, never a merge blocker**: every worktree in this repo carries ignored paths such as node_modules, and using
+ * `--ignored` as a guard would leave every isolated task uncleanable after acceptance (`removeWorktree` stays as is).
+ * List only files inside `PROJECT_PATHS` whose path contains no node_modules and that really exist in the working tree.
  *
- * `ok` 必须如实上报：`ls-files` 跑不通时把失败静默成「没有交付物」，就等于替用户
- * 决定「可以放心清理」，这正是要补的缺口。
+ * `ok` must be reported truthfully: silently turning a failed `ls-files` into "no deliverables" equals deciding for the user
+ * that "cleanup is safe", which is exactly the gap being fixed.
  */
 export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; more: number } {
 	const listed = git(dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...PROJECT_PATHS, ...DEPENDENCY_PATHSPECS]);
@@ -1496,17 +1495,17 @@ export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; m
 }
 
 /**
- * 有交付物、或压根检测不出交付物时，清理动作必须先停手。
+ * With deliverables, or when deliverables cannot be detected at all, the cleanup action must first stand down.
  *
- * 反过来（`ok && files.length === 0`）才是原来那条「合并成功即清理」的路。
+ * The reverse (`ok && files.length === 0`) is the original "clean up once merged" path.
  */
 export function shouldKeepWorktree(ignored: { ok: boolean; files: readonly string[] }): boolean {
 	return !ignored.ok || ignored.files.length > 0;
 }
 
 /**
- * 列出主目录（或任意 checkout）里属于项目代码的未提交改动（排除 `.pi/steward*` / `.steward*` 状态目录）。
- * 使用 `-z` 输出避免中文/空格路径被 Git 八进制转义；rename 行跳过旧路径仅取目标路径。
+ * List uncommitted changes to project code in the main directory (or any checkout), excluding `.pi/steward*` / `.steward*` state directories.
+ * Use `-z` output so Chinese/space-containing paths are not octal-escaped by git; rename lines skip the old path and keep only the target.
  */
 export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
 	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
@@ -1520,14 +1519,14 @@ export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; file
 		if (!entry || entry.length < 4) continue;
 		const code = entry.slice(0, 2);
 		const file = entry.slice(3);
-		// `-z` 模式下 R/C 记录紧随其后多一条原路径字段，跳过以免把旧路径当成额外文件。
+		// In `-z` mode R/C records are followed by an extra original-path field; skip it so the old path is not treated as an extra file.
 		if (code.includes("R") || code.includes("C")) i += 1;
 		if (file) found.push(file);
 	}
 	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
 }
 
-/** 检测目录是否停留在未完成的 Git 操作现场（MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged）。 */
+/** Detect whether the directory sits in an unfinished git operation (MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged). */
 export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
 	const state = pendingState(root);
 	if (!state) return undefined;
@@ -1538,18 +1537,18 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 export type WorktreeMergeStrategy = "squash" | "no-ff";
 
 export interface MergeTargetPlan {
-	/** 规范化（真实路径）后的合并目标目录 */
+	/** Merge target directory after normalization (real path) */
 	targetDir: string;
-	/** 目标是否与登记根目录不同源（嵌套部门主分支） */
+	/** Whether the target is not the same source as the registered root (nested department main branch) */
 	isNested: boolean;
-	/** 经策略约束后的实际生效策略 */
+	/** The strategy actually in effect after policy constraints */
 	strategy: WorktreeMergeStrategy;
 }
 
 /**
- * merge 目标与策略的唯一同源判定：实际合并、boss 工具/运行时预检、CLI 预检都必须走这里，
- * 避免入口各自读 `parentPath` 或裸比较路径而得出不同结论（尤其是旧记录 parentPath 指向根别名）。
- * 目标目录一律先 canonicalDir（消重复分隔符/软链接）再与 canonical root 比较。
+ * Single-source judgement of merge target and strategy: the actual merge, boss tool/runtime prechecks and CLI prechecks must all go through here,
+ * so entries do not read `parentPath` or compare raw paths and reach different conclusions (especially old records whose parentPath points at a root alias).
+ * The target directory is always canonicalized via canonicalDir (removing duplicate separators/symlinks) before comparing with the canonical root.
  */
 export function resolveMergeTarget(
 	record: WorktreeRecord,
@@ -1561,8 +1560,8 @@ export function resolveMergeTarget(
 			? canonicalDir(record.parentPath)
 			: canonicalDir(record.root);
 	const isNested = canonicalDir(targetDir) !== canonicalDir(record.root);
-	// 嵌套部门目标固定走三路 --no-ff 保基线；显式 squash 无法满足要求，必须在任何 git add/commit/merge
-	// 或目录清理之前就返回，避免「用户以为压平了、实际被静默改成 no-ff」且隔离目录已被快照提交。
+	// Nested department targets always use the three-way --no-ff to keep the baseline; an explicit squash cannot satisfy that and must return
+	// before any git add/commit/merge or directory cleanup, so the user is never told "flattened" while it was silently changed to no-ff and the isolated directory already snapshot-committed.
 	if (isNested && options.strategy === "squash") {
 		return {
 			ok: false,
@@ -1576,47 +1575,47 @@ export function resolveMergeTarget(
 export function mergeWorktree(
 	record: WorktreeRecord,
 	options: {
-		/** 默认 false：目标目录存在未提交项目改动时先拒绝合并，避免破坏工作区或污染改动归因。 */
+		/** Default false: refuse to merge when the target directory has uncommitted project changes, avoiding breaking the working tree or polluting change attribution. */
 		allowDirtyMain?: boolean;
-		/** 可选合并目标目录（缺省优先使用 `record.parentPath`，否则回退根仓库 `record.root`）。 */
+		/** Optional merge target directory (defaults to `record.parentPath`, otherwise falls back to the root repository `record.root`). */
 		targetDir?: string;
 		/**
-		 * 合并策略：
-		 * - 嵌套部门目标（`isNestedTarget === true`）固定使用 `"no-ff"` 三路合并，保护在途下属工作树与 `sync` 的公共祖先基线；
-		 *   显式传 `"squash"` 会在任何 Git/目录变更前被拒绝并保留现场，不会静默降级；
-		 * - 根主分支目标（`isNestedTarget === false`）默认使用 `"squash"` 生成 1 条干净的单亲线性提交（也可显式传 `"no-ff"`）。
-		 * 判定统一由 {@link resolveMergeTarget} 给出，与实际预检同源。
+		 * Merge strategy:
+		 * - Nested department targets (`isNestedTarget === true`) always use `"no-ff"` three-way merge, protecting in-flight child worktrees and the common-ancestor baseline of `sync`;
+		 *   an explicit `"squash"` is rejected before any git/directory change and the scene is kept, never silently downgraded;
+		 * - Root main-branch targets (`isNestedTarget === false`) use `"squash"` by default to produce one clean single-parent linear commit (or an explicit `"no-ff"`).
+		 * The judgement is given solely by {@link resolveMergeTarget}, sharing its source with the actual precheck.
 		 */
 		strategy?: WorktreeMergeStrategy;
-		/** 可选提交信息（未传时按工作树类型与 `taskId` 自动生成）。 */
+		/** Optional commit message (generated from the worktree type and `taskId` when omitted). */
 		message?: string;
 	} = {},
 ): {
 	ok: boolean;
 	commit?: string;
 	/**
-	 * 本次成功合并是否真的产出了新提交：
-	 * - squash 由「有没有暂存差异/有没有真的 commit」本地判定，不依赖任何额外读 HEAD；
-	 * - no-ff 只在合并前后都读到可靠完整 OID 时才比较，否则为 `undefined`（状态未知，不影响合并与清理）；
-	 * - `false` 只说明「这次没产生提交」，不能推断该分支历史已合入目标分支。
+	 * Whether this successful merge really produced a new commit:
+	 * - squash decides locally ("Is there a staged difference / did a commit really happen") without any extra HEAD read;
+	 * - no-ff compares only when a reliable complete OID was read both before and after the merge, otherwise `undefined` (unknown, which affects neither merging nor cleanup);
+	 * - `false` only means "no commit this time"; it never implies the branch history is already merged into the target.
 	 */
 	newCommit?: boolean;
 	/**
-	 * 合并成功后隔离分支相对基线仍独有的提交数（`base..HEAD`）：
-	 * - `0`：该分支历史已在基线里（正常 no-ff、已是祖先、空分支）；
-	 * - `> 0`：还有独有提交——squash 不改变分支祖先关系，所以「零提交 squash」与「真实 squash」都会大于 0；
-	 * - `undefined`：缺可信基线或查询失败（未证实，调用方按保守处理）。
+	 * Number of commits the isolated branch still has uniquely after a successful merge (`base..HEAD`):
+	 * - `0`: that branch history is already in the baseline (normal no-ff, already an ancestor, empty branch);
+	 * - `> 0`: unique commits remain — squash does not change branch ancestry, so both "zero-commit squash" and "real squash" are greater than 0;
+	 * - `undefined`: missing trusted baseline or the query failed (unconfirmed; callers handle conservatively).
 	 */
 	unmergedCommits?: number;
 	reason?: string;
-	/** `reason` 的迁移前中文原文（模型侧只取 `reason`）。 */
+	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
 	reasonZh?: string;
 	conflicting?: string[];
-	/** 被 `.gitignore` 挡住、没进入合并提交的交付物（不阻断合并，只决定是否保留现场）。 */
+	/** Deliverables blocked by `.gitignore` and absent from the merge commit (never block the merge, only decide whether the scene is kept). */
 	ignored?: string[];
-	/** `ignored` 超出台账上限时剩余条数。 */
+	/** How many `ignored` entries exceed the receipt cap. */
 	ignoredMore?: number;
-	/** 交付物检测本身是否成功；false 表示「不知道有没有交付物」，不能当成「没有」。 */
+	/** Whether deliverable detection itself succeeded; false means "deliverables unknown", never "no deliverables". */
 	ignoredOk?: boolean;
 } {
 	if (!record.base) {
@@ -1642,11 +1641,11 @@ export function mergeWorktree(
 			reasonZh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${record.base}。`,
 		};
 	}
-	// 目标目录停在一次没做完的操作上时，任何 git merge 都只会回一句含糊的
-	// "Merging is not possible because you have unmerged files."，用户分不清是自己哪一步做错了。
-	// 这一步必须排在分支校验之前：rebase 现场里目标目录是 detached HEAD，先报「切回 main」
-	// 会把人引去 `git switch main`，把 rebase 现场连根拔掉。也排在下面 `git add`/`commit` 之前，
-	// 否则 abort 后第二次调用会撞上「隔离目录已被提交过」之类的连带失败。
+	// When the target directory sits on an unfinished operation, any git merge only answers vaguely with
+	// "Merging is not possible because you have unmerged files." and the user cannot tell which of their steps went wrong.
+	// This step must run before branch validation: in a rebase scene the target directory is on detached HEAD, and reporting "switch back to main"
+	// first would send the user to `git switch main` and uproot the rebase scene. It also runs before the `git add`/`commit` below,
+	// otherwise a second call after abort fails with follow-on errors such as "the isolated directory has already been committed".
 	const pending = pendingState(targetDir);
 	if (pending) {
 		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
@@ -1684,9 +1683,9 @@ export function mergeWorktree(
 	if (!existsSync(record.path)) {
 		return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
 	}
-	// 隔离目录自己也可能停在一次没做完的 Git 操作上（成员在 worktree 里 merge/rebase 时退出）。
-	// 这时 `git add -A` 会把冲突标记当成「已解决」暂存，`commit --only` 再失败，之后每次重试都卡在同一处；
-	// 先认出现场并拒绝，隔离目录与目标目录都不动。这一步要排在分支校验之前：rebase 现场里 HEAD 本来就是 detached。
+	// The isolated directory itself may sit on an unfinished git operation (a member quit inside the worktree during merge/rebase).
+	// Then `git add -A` would stage conflict markers as "resolved", `commit --only` fails, and every retry gets stuck at the same place;
+	// recognize the scene and refuse first, touching neither the isolated nor the target directory. This step must run before branch validation: in a rebase scene HEAD is detached anyway.
 	const innerPending = pendingState(record.path);
 	if (innerPending) {
 		const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
@@ -1703,7 +1702,7 @@ export function mergeWorktree(
 			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
 		};
 	}
-	// --no-ff 会带入分支的历史，即使状态文件后来被删掉。
+	// --no-ff drags in the branch history even if the state file was deleted later.
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) {
 		return { ok: false, reason: history.stderr || "cannot read the worktree commit history", reasonZh: history.stderr || "读不到 worktree 提交历史" };
@@ -1715,9 +1714,9 @@ export function mergeWorktree(
 			reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
 		};
 	}
-	// 先记下 ignored 交付物：add/commit 看不见它们，合并完 worktree 一删就永久消失。
+	// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
 	const ignored = ignoredArtifacts(record.path);
-	// 合并失败时要说清楚隔离分支上的提交到底发没发生，所以得在这里留痕。
+	// A failed merge must say plainly whether the isolated branch's commit happened, so leave a trace here.
 	let committedNow = false;
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
@@ -1753,23 +1752,23 @@ export function mergeWorktree(
 			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
 			: `steward: ${record.taskId}`;
 	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
-	// squash 的真假完全由本地可见的状态（暂存差异 / commit 退出码）判定；no-ff 才需要前后对比完整 OID。
-	// 读 HEAD 只用于展示与 no-ff 的比较，读不到时绝不阻断合并，也不参与 squash 的真假判断。
+	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
+	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
 	const preOid = effectiveStrategy === "no-ff"
 		? (() => {
 				const headBefore = git(targetDir, ["rev-parse", "HEAD"]);
 				return headBefore.ok ? headBefore.stdout.trim() : undefined;
 			})()
 		: undefined;
-	// 合并后隔离分支相对基线仍独有的提交数：给调用方区分「分支本来就是空的/已合入」与「还有空提交/净零改动这类独有历史」。
-	// squash 不会让分支提交成为基线祖先，因此必须在合并之后重新查，不能复用合并前的值。
+	// Commits the isolated branch still has uniquely after the merge: lets callers distinguish "the branch was empty/already merged" from "unique history remains, such as empty commits or net-zero changes".
+	// squash never makes branch commits ancestors of the baseline, so this must be queried again after the merge and cannot reuse the pre-merge value.
 	const unmergedCommits = (): number | undefined => countAheadCommits(record.path, record, "HEAD");
 
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
 		if (squashed.ok) {
-			// 只看项目路径：主目录里预暂存的 `.pi/steward/*` 被 dirtyProjectFiles 排除在外，
-			// 若这里按全索引判「有没有暂存」，就会把用户没打算提交的状态文件一并卷进 squash 提交。
+			// Look only at project paths: `.pi/steward/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
+			// and judging "anything staged" over the whole index would drag state files the user never meant to commit into the squash commit.
 			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]).ok;
 			if (!hasStaged) {
 				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
@@ -1821,7 +1820,7 @@ export function mergeWorktree(
 	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${record.branch}`]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
-		// 只有前后都读到完整 OID 才敢下结论；任一不可读（如仓库状态损坏）就是「状态未知」。
+		// Only conclude when a complete OID was read both before and after; any unreadable state (e.g. a corrupt repo) means "unknown".
 		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
 		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
 		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
@@ -1835,9 +1834,9 @@ export function mergeWorktree(
 			ignoredOk: ignored.ok,
 		};
 	}
-	// 失败不一定是冲突：脏工作区、hook、权限、Git 配置都会让 merge 退出。
-	// 先按**实际落下的现场**判定，只有真留下 MERGE_HEAD / unmerged 条目才敢说「本次冲突」，
-	// 其余情形原样透传 git 的原始输出（自造文案会把用户引到错误的方向）。
+	// Failure is not necessarily a conflict: a dirty working tree, hooks, permissions and git config all make merge exit.
+	// Judge first by **the scene actually left behind**: only a real MERGE_HEAD / unmerged entries justify "conflict this time",
+	// and everything else passes git's original output through (home-grown wording sends the user the wrong way).
 	const after = pendingState(targetDir);
 	if (after) {
 		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
@@ -1854,9 +1853,9 @@ export function mergeWorktree(
 }
 
 /**
- * 将上级基线分支最新提交合入当前隔离/部门工作树（`worktree sync`）：
- * - 上级分支已是当前分支祖先时直接返回 `alreadyUpToDate: true`；
- * - 发生冲突时不 abort，将冲突现场保留在 `record.path` 供负责人在本部门工作树内自解。
+ * Merge the latest commits of the superior baseline branch into the current isolated/department worktree (`worktree sync`):
+ * - When the superior branch is already an ancestor of the current branch, return `alreadyUpToDate: true` directly;
+ * - On conflict do not abort; the scene is kept in `record.path` for the manager to resolve inside the department worktree.
  */
 export function syncWorktree(
 	record: WorktreeRecord,
@@ -1867,7 +1866,7 @@ export function syncWorktree(
 	commit?: string;
 	fromBranch?: string;
 	reason?: string;
-	/** `reason` 的迁移前中文原文（模型侧只取 `reason`）。 */
+	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
 	reasonZh?: string;
 	conflicting?: string[];
 } {
@@ -1962,9 +1961,8 @@ export function syncWorktree(
 }
 
 /**
- * 主目录的未合并索引（`git diff --diff-filter=U`）：冲突文件的完整清单。
- *
- * 合并停在半路时这里非空；工作区干净时为空数组，命令跑不通也按「没有」返回。
+ * Unmerged index entries of the main directory (`git diff --diff-filter=U`): the full list of conflicting files.
+ * Non-empty when a merge stopped halfway; an empty array when the working tree is clean, and also when the command cannot run.
  */
 function unmergedFiles(root: string): string[] {
 	const listed = git(root, ["diff", "--name-only", "--diff-filter=U", "-z"]);
@@ -1972,10 +1970,10 @@ function unmergedFiles(root: string): string[] {
 }
 
 /**
- * 主目录里「上一次操作没做完」的现场类型。
+ * Type of scene left by the previous unfinished operation in the main directory.
  *
- * merge / rebase / cherry-pick 都会把索引留在 unmerged 状态，但收尾动作完全不同：
- * 一律建议 `git merge --abort` 会在 rebase 现场里给出错的命令，所以必须分开认。
+ * merge / rebase / cherry-pick all leave the index unmerged, but the wrap-up commands differ completely:
+ * always suggesting `git merge --abort` gives a wrong command in a rebase scene, so the kinds must be told apart.
  */
 type PendingState =
 	| { kind: "merge"; conflicting: string[] }
@@ -1986,20 +1984,20 @@ type PendingState =
 	| { kind: "revert"; conflicting: string[] }
 	| { kind: "unmerged"; conflicting: string[] };
 
-/** 主目录里是否存在 Git 的某个标记路径。 */
+/** Whether some git marker path exists in the main directory. */
 function markerExists(root: string, name: string): boolean {
 	const located = git(root, ["rev-parse", "--git-path", name]);
 	const gitPath = located.ok ? located.stdout.trim() : "";
-	// 链接 checkout（`<root>/.git` 是文件、submodule 等）下 git 给的是**绝对路径**，
-	// 不能再拼一次 root；`resolve` 两种形态都对。
+	// Under linked checkouts (`<root>/.git` is a file, submodules etc.) git returns **absolute** paths,
+	// so the root must not be prepended again; `resolve` handles both forms.
 	return Boolean(gitPath) && existsSync(resolve(root, gitPath));
 }
 
 /**
- * 批量 cherry-pick / revert 的 sequencer 队列类型。
+ * Queue type of a batch cherry-pick / revert sequencer.
  *
- * `--no-commit` 批量挑拣冲突时不会写 CHERRY_PICK_HEAD；冲突清空后工作区干净，单条标记和
- * unmerged 索引都看不出现场，只有 sequencer/todo 还在。首条有效动作决定是 pick 还是 revert。
+ * A conflicting `--no-commit` batch pick does not write CHERRY_PICK_HEAD; once conflicts are cleared the working tree is clean and neither the single marker nor
+ * the unmerged index shows the scene — only the sequencer/todo remains. The first effective action decides pick or revert.
  */
 function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
 	const located = git(root, ["rev-parse", "--git-path", "sequencer/todo"]);
@@ -2020,23 +2018,23 @@ function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
 }
 
 /**
- * 主目录是不是停在一次没做完的操作上，以及是哪一种。
+ * Whether the main directory sits on an unfinished operation, and which kind.
  *
- * 标记路径一律交给 `git rev-parse --git-path` 解析：worktree / submodule 场景下
- * `<root>/.git` 是指向别处的**文件**，硬拼 `<root>/.git/MERGE_HEAD` 会永远报「不存在」。
- * 批量 cherry-pick / revert 的单条标记在 `--no-commit` 阶段可能缺失，补查 sequencer/todo。
- * 一个标记都认不出、索引却仍有 unmerged 条目时，只报「拿不准」，不替用户猜 abort 参数。
+ * Marker paths are always resolved through `git rev-parse --git-path`: in worktree / submodule scenarios
+ * `<root>/.git` is a **file** pointing elsewhere, and hardcoding `<root>/.git/MERGE_HEAD` always reports "not found".
+ * The single marker of a batch cherry-pick / revert may be missing during the `--no-commit` phase, so the sequencer/todo is checked too.
+ * When no marker is recognized but the index still has unmerged entries, report only "unclear" and never guess abort arguments for the user.
  */
 function pendingState(root: string): PendingState | undefined {
 	const conflicting = unmergedFiles(root);
 	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
 	if (markerExists(root, "SQUASH_MSG") && conflicting.length > 0) return { kind: "squash", conflicting };
-	// `REBASE_HEAD` 会被 `git rebase --quit`/中断残留，不能单独当现场标记；
-	// 真正的 rebase 全程必有 rebase-merge（merge 后端）或 rebase-apply（am 后端）之一。
+	// `REBASE_HEAD` can be left behind by `git rebase --quit`/interruption and cannot serve as a scene marker on its own;
+	// a real rebase always has either rebase-merge (merge backend) or rebase-apply (am backend) throughout.
 	if (markerExists(root, "rebase-merge")) return { kind: "rebase", conflicting };
 	if (markerExists(root, "rebase-apply")) {
-		// `git am` 也用 `rebase-apply` 目录：有 `applying`、无 `rebasing` 的是 am session。
-		// 这种现场执行 `git rebase --abort` 会直接 fatal（现场还挂着），只能 `git am --abort`。
+		// `git am` also uses the `rebase-apply` directory: one with `applying` and no `rebasing` is an am session.
+		// Running `git rebase --abort` in that scene fails outright (the scene still stands); only `git am --abort` works.
 		if (markerExists(root, "rebase-apply/applying") && !markerExists(root, "rebase-apply/rebasing")) {
 			return { kind: "am", conflicting };
 		}
@@ -2081,7 +2079,7 @@ const PENDING_LABEL: Record<PendingState["kind"], BilingualMessage> = {
 	},
 };
 
-/** 每种现场对应的收尾命令；`unmerged` 认不出来源，故意不给命令。 */
+/** The wrap-up command for each scene type; `unmerged` has an unknown origin and deliberately gets no command. */
 const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> = {
 	merge: "git merge --abort",
 	squash: "git reset --merge",
@@ -2092,8 +2090,8 @@ const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> =
 };
 
 /**
- * 带中止动作的提示。路径一律丢给 `shellJoin` 加引号拼，
- * 含空格/引号的目录才不会拼出一条执行即错的命令。
+ * Hint with an abort action. Paths are always passed through `shellJoin` quoting,
+ * so directories with spaces/quotes never produce a command that fails on execution.
  */
 function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
 	if (kind === "unmerged") {
@@ -2109,7 +2107,7 @@ function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
 	};
 }
 
-/** 本次 merge 失败时，隔离目录到底有没有因此多出一条提交 —— 文案必须照实说。 */
+/** Whether this failed merge actually left the isolated directory with an extra commit — the wording must say it truthfully. */
 interface IsolationCommit {
 	taskId: string;
 	committed: boolean;
@@ -2118,8 +2116,8 @@ interface IsolationCommit {
 const MAIN_DIRECTORY_LABEL: BilingualMessage = { en: "the main directory", zh: "主目录" };
 
 /**
- * 把现场状态写成给人看的 reason（英文给模型，中文原文给命令路径）；
- * `producedNow` 区分「本次 merge 刚踩出来的」与「上次留下的」。
+ * Render the scene state as a human-readable reason (English for the model, Chinese original for the command path);
+ * `producedNow` separates "just caused by this merge" from "left by the previous one".
  */
 function pendingReason(
 	root: string,
@@ -2147,7 +2145,7 @@ function pendingReason(
 				: `（${where.zh} ${root}）`;
 	const hint = abortHint(root, state.kind);
 	if (producedNow) {
-		// 有现场但没有冲突文件（比如 pre-merge-commit hook 拦下）：还不能断言是内容冲突。
+		// A scene with no conflicting files (e.g. stopped by a pre-merge-commit hook) cannot still be asserted as a content conflict.
 		const headlineEn = state.conflicting.length
 			? `this merge hit conflicts; the state was kept${markedEn}`
 			: `the merge did not finish; Git left the state behind${markedEn}`;
@@ -2175,7 +2173,7 @@ function pendingReason(
 	};
 }
 
-/** 结果对象要的一对字段：`reason` 给模型，`reasonZh` 给命令路径。 */
+/** The pair of fields the result object needs: `reason` for the model, `reasonZh` for the command path. */
 function pendingReasonPair(
 	root: string,
 	state: PendingState,
@@ -2189,12 +2187,12 @@ function pendingReasonPair(
 }
 
 /**
- * 删掉隔离期的临时分支。
+ * Delete the isolation-time temporary branch.
  *
- * 隔离目录被异常退出或人工删除、而 `.git/worktrees` 里的登记还在时，`git branch -D` 会一直回
- * "cannot delete branch ... used by worktree"。先只移除「目标」这条已缺失的登记再重试。
- * 绝不能用 `git worktree prune`：它会把其它无关的失联登记一起清掉；`git worktree remove`
- * 对目录已缺失的路径也能精确移除该登记。仍然失败就如实上报（可能真被别的活 worktree 占用）。
+ * When the isolated directory was removed by an abnormal exit or manually while the `.git/worktrees` registration remains, `git branch -D` keeps answering
+ * "cannot delete branch ... used by worktree". Remove only the "target" missing registration first, then retry.
+ * Never use `git worktree prune`: it would clear unrelated missing registrations too; `git worktree remove`
+ * can remove exactly that registration even when the directory is missing. Report truthfully if it still fails (it may really be held by a live worktree).
  */
 function deleteWorktreeBranch(
 	root: string,
@@ -2204,7 +2202,7 @@ function deleteWorktreeBranch(
 	if (!git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok) return { ok: true };
 	const deleted = git(root, ["branch", "-D", branch]);
 	if (deleted.ok) return { ok: true };
-	// 只对「确实已缺失」的目标移除登记；目录还在时交给上层报占用，绝不能删活工作树。
+		// Remove the registration only for a target that is **really missing**; while the directory exists, report the occupancy to the caller and never delete a live worktree.
 	if (!existsSync(checkoutPath)) git(root, ["worktree", "remove", "--force", checkoutPath]);
 	const retried = git(root, ["branch", "-D", branch]);
 	return retried.ok
@@ -2212,15 +2210,15 @@ function deleteWorktreeBranch(
 		: { ok: false, reason: retried.stderr || deleted.stderr || "branch delete failed", reasonZh: retried.stderr || deleted.stderr || "分支删除失败" };
 }
 
-/** 合并成功或明确丢弃后清理，任何失败都保留任务索引供重试。 */
+/** Clean up after a successful merge or an explicit drop; any failure keeps the task index for retry. */
 export function removeWorktree(
 	record: WorktreeRecord,
 	options: { force?: boolean; teamName?: string } = {},
 ): { ok: boolean; reason?: string; reasonZh?: string } {
 	const force = options.force === true;
-	// 归一化后再比：软链接工作区、macOS 的 /var→/private/var 等情形下 raw 字符串相等并不代表指向不同的仓库，
-	// 裸比会把正常 worktree 误报成「实际分支与记录不符」而拒删。与 mergeWorktree/dropWorktree 同一判据。
-	// 先取 realpath（目录还在时才解析得到软链的真实落点），后面删目录后仍要用它推导任务索引文件。
+	// Compare after normalization: raw string equality does not imply different repositories under symlinked worktrees or macOS /var→/private/var,
+	// and a bare comparison would report a normal worktree as "actual branch differs from the record" and refuse deletion. Same criterion as mergeWorktree/dropWorktree.
+	// Take realpath first (resolvable only while the directory still exists); it is still needed afterwards to derive the task index file.
 	const canonicalPath = canonicalDir(record.path);
 	const actualRepo = repoRoot(record.path);
 	if (
@@ -2243,13 +2241,13 @@ export function removeWorktree(
 				.some((entry) => {
 					const line = entry.split("\0")[0] ?? "";
 					if (!line.startsWith("worktree ")) return false;
-					// git 记的登记路径可能是原始写法（软链入口、分节符差异），一律归一化后再比。
+						// git may record the registration path in its raw form (symlink entry point, separator differences); always normalize before comparing.
 					return canonicalDir(line.slice("worktree ".length)) === canonicalDir(record.path);
 				});
 			if (!registered || force) {
 				try {
 					rmSync(record.path, { recursive: true, force: true });
-					// 同样只移除目标登记：`worktree prune` 会连带清掉无关的失联登记。
+						// Likewise remove only the target registration: `worktree prune` would clear unrelated missing registrations too.
 					git(record.root, ["worktree", "remove", "--force", record.path]);
 				} catch (error) {
 					return { ok: false, reason: (error as Error).message };
@@ -2263,11 +2261,11 @@ export function removeWorktree(
 			}
 		}
 	} else {
-		// 目录已被手工删除但 `.git/worktrees/<name>` 登记可能仍在：即使分支已被删也要清掉这条失联登记，
-		// 否则后续同名 rebuild 时 `git worktree add` 会因登记冲突失败。只针对当前 path，不动无关登记。
+		// The directory may have been deleted manually while the `.git/worktrees/<name>` registration remains: clear that missing registration even if the branch is already gone,
+		// otherwise a later same-name rebuild fails in `git worktree add` with a registration conflict. Only the current path is touched, never unrelated registrations.
 		git(record.root, ["worktree", "remove", "--force", record.path]);
 	}
-	// 只删隔离临时分支（默认团队 `steward/`、命名团队 `steward-team/<team>/`），绝不误删用户的主干或特性分支。
+	// Delete only isolation-time temporary branches (default team `steward/`, named teams `steward-team/<team>/`); never delete the user's trunk or feature branches.
 	if (record.branch && isWorktreeBranch(record.branch, options.teamName)) {
 		const deleted = deleteWorktreeBranch(record.root, record.branch, record.path);
 		if (!deleted.ok) {
@@ -2275,8 +2273,8 @@ export function removeWorktree(
 		}
 	}
 	try {
-		// `recordFile` 由记录路径的目录层级推导（`<state>/worktrees/<slug>` → `<state>/worktree-index/<slug>.json`）：
-		// 记录里带软链成分时推导到的是另一处，因此把 realpath 也兜一遍，保证登记一定被清掉。
+		// `recordFile` is derived from the record path's directory depth (`<state>/worktrees/<slug>` → `<state>/worktree-index/<slug>.json`):
+		// a symlink component in the record derives a different place, so run realpath as well to guarantee the registration is cleared.
 		for (const candidate of new Set([record.path, canonicalPath])) {
 			rmSync(recordFile(candidate), { force: true });
 		}
@@ -2286,7 +2284,7 @@ export function removeWorktree(
 	}
 }
 
-/** 清理损坏或失去对应 checkout 的残留 worktree-index 文件（非 git 仓库下同时清理孤儿目录）。 */
+/** Clean up leftover worktree-index files that are corrupt or lost their checkout (also cleans orphan directories outside a git repo). */
 export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFAULT_TEAM): number {
 	const root = repoRoot(dir) ?? dir;
 	const isGit = Boolean(repoRoot(dir));
@@ -2299,15 +2297,15 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 				const stem = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
 				const checkoutPath = join(state, "worktrees", stem);
 				if (existsSync(checkoutPath)) continue;
-				// checkout 没了但临时分支还在：索引是 taskId / 基线与残留分支之间唯一的线索，删掉后未合入
-				// 提交就成了 list/show/drop 都看不见的孤儿分支（再建同名任务还会撞分支）。分支真正删掉
-				// 之后（drop/merge 收尾），下一次清理才会回收索引。
+				// The checkout is gone but the temporary branch remains: the index is the only clue between taskId/baseline and the leftover branch, and deleting it turns
+				// unmerged commits into orphan branches invisible to list/show/drop (and rebuilding the same name hits the branch again). Only once the branch is really deleted
+				// (drop/merge wrap-up) does the next cleanup reclaim the index.
 				if (isGit && git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${worktreeBranch(stem, teamName)}`]).ok) continue;
 				try {
 					rmSync(join(indexDir, entry), { recursive: true, force: true });
 					pruned += 1;
 				} catch {
-					// 留给上层 worktreeArtifacts 复核。
+					// Left to the caller's worktreeArtifacts re-check.
 				}
 			}
 		}
@@ -2315,17 +2313,17 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 		if (existsSync(worktreesDir)) {
 			for (const entry of readdirSync(worktreesDir)) {
 				const claim = isClaimArtifactName(entry);
-				// git 仓库下的 checkout 目录归下面的 worktree 登记逻辑管，这里只回收占位残骸。
+				// In a git repo the checkout directory is handled by the worktree registration logic below; only placeholder leftovers are reclaimed here.
 				if (isGit && !claim) continue;
 				const target = join(worktreesDir, entry);
-				// 活着持有者的占位一个都不碰；stale/gone（崩溃残骸、PID 复用、被建成目录的 EISDIR）才回收。
-				// 判读本身也可能抛（EACCES）：一次读不动不该让整轮清理中断，更不该让 drop --force /
-				// coordinator 的收尾停在半路，跳过它继续回收其余残骸。
+				// Live holders' placeholders are never touched; only stale/gone ones (crash leftovers, PID reuse, an EISDIR created as a directory) are reclaimed.
+				// Judging itself may throw (EACCES): one unreadable entry must not abort the whole cleanup round, let alone leave drop --force /
+				// the coordinator's wrap-up halfway; skip it and keep reclaiming the rest.
 				if (claim) {
-					// 判读与回收必须分两步各自原子：判完到 rm 之间原持有者可能已释放、别人立刻用 `wx`
-					// 建了活占位，直接 rmSync 会把刚建立的活占位删掉（两个进程同时走进 `git worktree add`）。
-					// 这里沿用 claimWorktree 的夺权步骤：先记下判读时那一份的指纹，rename 到独占名，
-					// 确认搬走的仍是它才删；搬走的不是，用硬链接原子还回（EEXIST 即让出）。
+					// Judging and reclaiming must each be atomic: between judgement and rm the original holder may have released it and someone may have
+					// created a live placeholder with `wx` immediately; a direct `rmSync` would delete the fresh live placeholder (both processes entering `git worktree add`).
+					// This reuses claimWorktree's takeover steps: remember the fingerprint of the judged one, rename to an exclusive name,
+					// and delete only if what was moved is still it; otherwise put it back atomically with a hard link (EEXIST yields it).
 					let judged: { raw: string; ino: number } | null;
 					let verdict: "live" | "stale" | "gone";
 					try {
@@ -2336,23 +2334,23 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 					}
 					if (verdict === "live") continue;
 					const seized = `${target}.pruned.${process.pid}`;
-					// 单测用它把「判完到动手」的窗口撑开，好让第三方在这段时间重建活占位（见 worktree.mjs）。
+					// Unit tests use it to widen the "judged to act" window so a third party can rebuild a live placeholder meanwhile (see worktree.mjs).
 					const delayMs = Number(process.env.PI_STEWARD_TEST_PRUNE_DELAY_MS ?? 0);
 					if (delayMs > 0) sleepSync(delayMs);
 					try {
 						renameSync(target, seized);
 					} catch {
-						// 别人先夺走/先删掉：不碰，回合结束。
+						// Someone seized or deleted it first: do not touch, the round is over.
 						continue;
 					}
-					// `judged` 为 null 只可能是 EISDIR（占位名被建成目录，永远算残骸），此时按目录本身认领。
+					// `judged` can only be null for EISDIR (the placeholder name was created as a directory, always a leftover); then claim by the directory itself.
 					const stillOurs = judged === null ? claimIsDirectory(seized) : sameClaim(seized, judged);
 					if (!stillOurs) {
 						try {
 							linkSync(seized, target);
 							rmSync(seized, { force: true });
 						} catch {
-							// 还回失败只留一个 seized 残骸（下次 prune 按指纹回收），绝不动第三方的活占位。
+							// A failed put-back leaves only a seized leftover (reclaimed by fingerprint on the next prune), never touching the third party's live placeholder.
 						}
 						continue;
 					}
@@ -2360,7 +2358,7 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 						rmSync(seized, { recursive: true, force: true });
 						pruned += 1;
 					} catch {
-						// 留给上层复核。
+						// Left to the caller's re-check.
 					}
 					continue;
 				}
@@ -2368,14 +2366,14 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 					rmSync(target, { recursive: true, force: true });
 					pruned += 1;
 				} catch {
-					// 留给上层复核。
+						// Left to the caller's re-check.
 				}
 			}
 		}
 	}
 	if (isGit) {
-		// 只清理 Steward 自己 `worktrees/<stem>` 下、目录已缺失的登记。仓库级 `git worktree prune` 会连带
-		// 清掉用户挪走的普通工作树登记，公开 prune/clear 绝不能造成这种副作用。
+		// Clean only Steward's own `worktrees/<stem>` registrations whose directory is missing. A repository-wide `git worktree prune` would also
+		// clear registrations of ordinary worktrees the user moved away, and a public prune/clear must never cause that side effect.
 		const ownedDirs = states.map((state) => join(state, "worktrees"));
 		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
 		if (listed.ok) {
@@ -2406,9 +2404,9 @@ function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: strin
 }
 
 /**
- * 检查一条隔离 worktree 是否仍然「有效」（存在未提交改动、未合入基线的提交或被忽略交付物）。
+ * Check whether an isolated worktree is still "valid" (uncommitted changes, commits not merged into the baseline, or ignored deliverables).
  *
- * 判定保守：缺基线、分支不匹配或 git 查询失败一律判为 `valid: true` 保留现场，绝不误删未合入成果。
+ * The judgement is conservative: a missing baseline, branch mismatch or failed git query all yield `valid: true` and keep the scene, never deleting unmerged results.
  */
 export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidity {
 	const dirExists = existsSync(record.path);
@@ -2447,8 +2445,8 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		};
 	}
 
-	// 同上：repoRoot(record.path) 与 record.path 必须归一化后比较，否则软链/大小写/分隔符差异会被误判为不符，
-	// 进而把仍有交付物的隔离目录当作「永不清理」残留（inspect 判 valid: true）。
+	// As above: repoRoot(record.path) and record.path must be compared after normalization, otherwise symlink/case/separator differences are misjudged as a mismatch,
+	// and an isolated directory still holding deliverables is treated as a "never cleanable" leftover (inspect yields valid: true).
 	const actualRepo = repoRoot(record.path);
 	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || (record.branch && currentBranch(record.path) !== record.branch)) {
 		return {
@@ -2496,8 +2494,8 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		};
 	}
 	if (ahead > 0) {
-		// `countAheadCommits` 已用 `base..HEAD` 证明这段历史不在基线里：直接保留，不再额外查祖先或 diff 树内容。
-		// 空提交、先加后删的净零改动与手工 squash 都可能让树完全一致而提交从未进入基线，越查越容易“证明”错事。
+		// `countAheadCommits` already proved with `base..HEAD` that this history is not in the baseline: keep it directly, with no extra ancestry or tree-content query.
+		// Empty commits, add-then-delete net-zero changes and manual squashes can all make trees identical while the commit never entered the baseline; the more you query, the easier it is to "prove" the wrong thing.
 		return {
 			valid: true,
 			reason: `${ahead} commit(s) are not merged into the baseline`,
@@ -2529,30 +2527,30 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 }
 
 export interface OrphanBranchPruneOptions {
-	/** 同时回收「对应团队目录已不存在」的命名团队孤儿分支（默认 true）。 */
+	/** Also reclaim orphan branches of named teams whose team directory no longer exists (default true). */
 	includeDeletedTeams?: boolean;
-	/** 扫描全部 steward 团队分支前缀（`steward/*` 与 `steward-team/*`），默认 false。 */
+	/** Scan all steward team branch prefixes (`steward/*` and `steward-team/*`), default false. */
 	allTeams?: boolean;
-	/** 也识别并清理经 `git cherry` 证明非空净改动已 squash 合入 HEAD 的孤儿分支（默认 false，严格保守）。 */
+	/** Also identify and clean orphan branches whose non-empty net changes are proven by `git cherry` to be squashed into HEAD (default false, strictly conservative). */
 	includeSquashed?: boolean;
-	/** 仅预览分类，不实际删分支（默认 false）。 */
+	/** Preview the classification only, delete no branch (default false). */
 	dryRun?: boolean;
-	/** 强制删除全部非活动孤儿分支（仅用于 `/steward team clear --force` / `team delete --force`）。 */
+	/** Force-delete all inactive orphan branches (only for `/steward team clear --force` / `team delete --force`). */
 	force?: boolean;
 }
 
 export interface OrphanBranchPruneResult {
-	/** 已删除（或 dryRun 下计划删除）的祖先已合入孤儿分支。 */
+	/** Orphan branches deleted (or planned under dryRun) whose ancestors were already merged. */
 	prunedMerged: string[];
-	/** 已删除（或 dryRun 下计划删除）的 squash 净改动已合入孤儿分支。 */
+	/** Orphan branches deleted (or planned under dryRun) whose net changes were squashed in. */
 	prunedSquashed: string[];
-	/** 仅 force=true 时强制删除的未合入孤儿分支。 */
+	/** Unmerged orphan branches force-deleted only when force=true. */
 	prunedForced: string[];
-	/** 仍保留的孤儿分支（标注是否检测到净改动已 squash 合入 HEAD）。 */
+	/** Orphan branches kept (marked whether net changes were detected as squashed into HEAD). */
 	kept: Array<{ branch: string; squashed: boolean }>;
 }
 
-/** 收集当前仓库所有已登记 worktree（含主仓）正在检出的本地分支，避免任何孤儿清理误碰活动分支。 */
+/** Collect every local branch currently checked out by a registered worktree (main repo included) in this repository, so orphan cleanup never touches an active branch. */
 function checkedOutBranches(root: string): Set<string> {
 	const out = new Set<string>();
 	const head = currentBranch(root);
@@ -2571,10 +2569,10 @@ function checkedOutBranches(root: string): Set<string> {
 }
 
 /**
- * 判断一条非祖先孤儿分支的非空净改动是否已通过 squash 合并进入 `HEAD`：
- * - 先取 `base = merge-base(HEAD, branch)`，若 `branch^{tree} === base^{tree}`（空提交或净零改动）直接返回 `false`，绝不误判；
- * - 再用 `git commit-tree` 构造临时单亲虚拟 squash 提交并用 `git cherry HEAD <sq>` 比对 patch-id，
- *   仅当 Git 明确返回 `- <sq>` 时才返回 `true`（不改动任何 ref、索引或工作区）。
+ * Whether a non-ancestor orphan branch's non-empty net changes were merged into `HEAD` via squash:
+ * - Take `base = merge-base(HEAD, branch)`; if `branch^{tree} === base^{tree}` (empty commit or net-zero change) return `false` directly, never a false positive;
+ * - Then build a temporary single-parent virtual squash commit with `git commit-tree` and compare patch ids via `git cherry HEAD <sq>`;
+ *   return `true` only when git explicitly answers `- <sq>` (touching no ref, index or working tree).
  */
 function isSquashMergedIntoHead(root: string, branch: string): boolean {
 	const baseRes = git(root, ["merge-base", "HEAD", `refs/heads/${branch}`]);
@@ -2595,11 +2593,11 @@ function isSquashMergedIntoHead(root: string, branch: string): boolean {
 }
 
 /**
- * 扫描并清理不再关联任何活动 worktree 的 Steward 孤儿临时分支。
- * - 默认严格保守：只删 `HEAD` 的真祖先分支（`git branch -d`），不删未合入或仅外部 squash 的分支；
- * - 默认同时回收「对应团队目录已不存在」的已注销命名团队的已合入孤儿分支（`includeDeletedTeams: true`）；
- * - 显式传 `includeSquashed: true` 时，才删经 `git cherry` 确认非空净改动已 squash 合入 `HEAD` 的孤儿分支；
- * - 显式传 `force: true` 时（仅用于 `--force` 清空/删除团队），强删该团队范围下所有未检出孤儿分支。
+ * Scan and clean Steward orphan temporary branches no longer associated with any active worktree.
+ * - Strictly conservative by default: delete only branches that are true ancestors of `HEAD` (`git branch -d`), never unmerged or externally squashed ones;
+ * - By default also reclaim merged orphan branches of deregistered named teams whose team directory no longer exists (`includeDeletedTeams: true`);
+ * - Only with an explicit `includeSquashed: true` are orphan branches deleted whose non-empty net changes `git cherry` confirms as squashed into `HEAD`;
+ * - Only with an explicit `force: true` (used solely by `--force` clear/delete team) are all unchecked-out orphan branches under that team force-deleted.
  */
 export function pruneOrphanStewardBranches(
 	dir: string,
@@ -2679,7 +2677,7 @@ export function pruneOrphanStewardBranches(
 	return { prunedMerged, prunedSquashed, prunedForced, kept };
 }
 
-/** 清理已合入当前 HEAD 且不再关联任何活动 worktree 的孤儿临时分支（兼容旧调用方：仅当前团队前缀）。 */
+/** Clean orphan temporary branches merged into current HEAD and no longer associated with any active worktree (compatible with old callers: current team prefix only). */
 export function pruneMergedOrphanBranches(
 	dir: string,
 	activeBranches: ReadonlySet<string>,
@@ -2693,9 +2691,9 @@ export function pruneMergedOrphanBranches(
 }
 
 /**
- * 清理指定团队名下的孤儿临时分支（供 `/steward team clear` 与 `/steward team delete` 级联回收）：
- * - 默认非 `--force` 模式：回收已合入及净改动已 squash 合入 HEAD 的分支，保留仍有未合入提交的分支；
- * - `--force` 模式：强删该团队前缀下所有未检出的临时分支。
+ * Clean the orphan temporary branches of a given team (cascaded reclaim by `/steward team clear` and `/steward team delete`):
+ * - Default non-`--force` mode: reclaim merged branches and those whose net changes were squashed into HEAD, keeping branches with unmerged commits;
+ * - `--force` mode: force-delete every unchecked-out temporary branch under that team prefix.
  */
 export function pruneTeamOrphanBranches(
 	dir: string,
@@ -2711,7 +2709,7 @@ export function pruneTeamOrphanBranches(
 	});
 }
 
-/** 便利函数：任务名 → worktree 目录（单测与 `/steward worktrees` 都用）。 */
+/** Convenience: task name → worktree directory (used by unit tests and `/steward worktrees`). */
 export function worktreeName(path: string): string {
 	return basename(path);
 }
@@ -2726,7 +2724,7 @@ function clipPreview(value: string, lang = "en"): string {
 		}`;
 }
 
-/** 分别预览已提交、已暂存、未暂存与未跟踪的内容（英文摘要给模型，`summaryZh` 存迁移前中文原文）。 */
+/** Preview committed, staged, unstaged and untracked content separately (English summary for the model, `summaryZh` keeps the pre-migration Chinese original). */
 export function mergeStat(dir: string, base?: string): { summary: string; summaryZh: string; diff: string } {
 	const summaries: string[] = [];
 	const summariesZh: string[] = [];
@@ -2777,11 +2775,11 @@ export function mergeStat(dir: string, base?: string): { summary: string; summar
 	};
 }
 
-/** 列出目录下相对 baseRef（默认 HEAD）的所有实际改动及未跟踪文件，自动排除 Steward 状态目录。 */
+/** List every actual change relative to baseRef (default HEAD) plus untracked files under the directory, automatically excluding Steward state directories. */
 export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	const found = new Set<string>();
-	// 一律 `-z`：不带 NUL 时 Git 会把 `中文.ts` 转义成 `"\\344\\270\\255..."` 并加引号，
-	// 按行切再 trim 还会吞掉 ` leading.js ` 的前后空格。
+	// Always `-z`: without NUL git octal-escapes a non-ASCII name such as `naïve.ts` into `"\\344\\270\\255..."` with quotes,
+	// and splitting by line then trimming also eats the leading/trailing spaces of ` leading.js `.
 	const diff = git(dir, ["diff", "--name-only", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
 	if (diff.ok && diff.stdout) {
 		for (const file of splitNul(diff.stdout)) found.add(file);
@@ -2798,7 +2796,7 @@ export interface WorkingTreeSnapshot {
 	files: Set<string>;
 }
 
-/** 在主目录写任务开始前拍一份轻量 git 快照，用于任务结束后计算本次新增改动文件。 */
+/** Take a lightweight git snapshot of the main directory before a task starts, used to compute the files changed by this task afterwards. */
 export function snapshotWorkingTree(dir: string): WorkingTreeSnapshot | undefined {
 	if (!repoRoot(dir)) return undefined;
 	const headRes = git(dir, ["rev-parse", "HEAD"]);
@@ -2808,7 +2806,7 @@ export function snapshotWorkingTree(dir: string): WorkingTreeSnapshot | undefine
 	};
 }
 
-/** 对比任务前后的主目录 git 快照，返回本轮新提交或新改动/新增的项目文件。 */
+/** Compare the main directory's git snapshots before and after the task, returning project files newly committed or changed/added in this round. */
 export function diffWorkingTreeSnapshot(dir: string, before: WorkingTreeSnapshot): string[] {
 	const changed = new Set<string>();
 	const afterHead = git(dir, ["rev-parse", "HEAD"]);
