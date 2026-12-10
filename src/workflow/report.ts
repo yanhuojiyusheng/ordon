@@ -358,7 +358,7 @@ export function renderReport(input: {
 
 const KEY_HEADING_RE = /^#{1,3}\s+\S/;
 const KEY_ZH_RE = /^(?:结论|总结|摘要|改动|改动文件|修改|变更|验证|测试|结果|未决|未决假设|假设|风险|阻塞|注意事项|下一步)\s*[:：]/;
-const KEY_EN_RE = /^(?:summary|conclusion|results?|verdict|findings?|evidence|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|approach|open\s+questions?|blockers?|next\s+steps?)\s*:/i;
+const KEY_EN_RE = /^(?:summary|conclusion|results?|verdict|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|blockers?|next\s+steps?)\s*:/i;
 
 /**
  * 剥掉「键行」外层的 Markdown 装饰：列表前缀、粗斜体包裹与反引号。

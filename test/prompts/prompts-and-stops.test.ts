@@ -25,7 +25,7 @@ import type { Member, Team } from "../../src/team/types.ts";
 
 // 与 src/workflow/report.ts:361 的 KEY_EN_RE 保持一致，用于校验模板头不越出白名单。
 const KEY_EN_RE =
-	/^(?:summary|conclusion|results?|verdict|findings?|evidence|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|approach|open\s+questions?|blockers?|next\s+steps?)\s*:/i;
+	/^(?:summary|conclusion|results?|verdict|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|blockers?|next\s+steps?)\s*:/i;
 
 // 旧脚本用的 Promise.withResolvers 要 lib es2024，测试侧手写等价物。
 const deferred = <T = void>() => {
@@ -176,6 +176,10 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 			expect(headers.length, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join(", ")}`).toBeGreaterThanOrEqual(3);
 			for (const h of headers) {
 				expect(KEY_EN_RE.test(`${h}:`), `${name} 模板要点头「${h}:」不在 report.ts KEY_EN_RE 白名单内`).toBeTruthy();
+			}
+			// 收窄证据：无任何模板依据的四个键不得重回白名单（否则任意 `Evidence:` 噪声行都能抢占摘要预算）。
+			for (const h of ["Findings", "Evidence", "Approach", "Open questions"]) {
+				expect(KEY_EN_RE.test(`${h}:`), `无模板依据的键「${h}:」不应命中 KEY_EN_RE`).toBe(false);
 			}
 			const sample = [
 				...headers.map((h) => `${h}: 示例内容-${h}`),
