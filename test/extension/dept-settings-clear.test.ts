@@ -436,3 +436,59 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+
+it("/steward dept / recall 回显接线：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
+	const { handleDeptCommand, handleRecallCommand } = __load8;
+	// 后端回执同时带 en `message` 与 zh `messageZh`（口径同 workflow 层），命令层按界面语言取其一。
+	const backend = {
+		move: { en: "Moved w1 to eng.", zh: "已将 w1 调至 eng。" },
+		dissolve: { en: "Disbanded empty department \"ops\"", zh: "已解散空部门「ops」" },
+		create: { en: "Created department \"eng\" under l1", zh: "已建部门「eng」，部长 l1" },
+		lead: { en: "Manager of \"eng\" is now l2", zh: "「eng」的部长已换成 l2" },
+		recallDept: { en: "Recalled department \"eng\"", zh: "已整部门召回「eng」" },
+		recallMember: { en: "Recalled w1", zh: "已召回 w1" },
+	} as const;
+	const makeDeps = (language: "en" | "zh") => {
+		const notes: Array<{ msg: string; level?: string }> = [];
+		const reply = (key: keyof typeof backend) => {
+			const row = backend[key];
+			return { ok: true, message: row.en, messageZh: row.zh };
+		};
+		const deps = {
+			ctx: { ui: { notify: (msg: string, level?: string) => notes.push({ msg, level }), confirm: async () => true } },
+			runtime: {
+				config: { bossDelivery: "auto", language },
+				moveMembers: async () => reply("move"),
+				suspendDepartment: async () => reply("dissolve"),
+				createDepartment: async () => reply("create"),
+				appointManager: async () => reply("lead"),
+				recall: async (_target: string, opts?: { department?: boolean }) => reply(opts?.department ? "recallDept" : "recallMember"),
+				recalls: () => [],
+			},
+		};
+		return { deps: deps as unknown as CommandDeps, notes };
+	};
+	const cases: Array<{ key: keyof typeof backend; run: (deps: CommandDeps) => Promise<void> }> = [
+		{ key: "move", run: (d) => handleDeptCommand(["move", "eng", "w1"], d) },
+		{ key: "dissolve", run: (d) => handleDeptCommand(["dissolve", "ops"], d) },
+		{ key: "create", run: (d) => handleDeptCommand(["new", "eng", "l1"], d) },
+		{ key: "lead", run: (d) => handleDeptCommand(["lead", "eng", "l2"], d) },
+		{ key: "recallDept", run: (d) => handleRecallCommand(["--dept", "eng"], "", d) },
+		{ key: "recallMember", run: (d) => handleRecallCommand([], "w1", d) },
+	];
+	const cjk = /[\u4e00-\u9fff]/;
+	for (const language of ["zh", "en"] as const) {
+		for (const item of cases) {
+			const { deps, notes } = makeDeps(language);
+			await item.run(deps);
+			const out = notes.at(-1)?.msg ?? "";
+			const expected = backend[item.key];
+			if (language === "zh") {
+				expect(out === expected.zh, `${item.key} 的 zh 回显必须是后端 messageZh 原文（不是 en message）：${out}`).toBeTruthy();
+			} else {
+				expect(out === expected.en && !cjk.test(out), `${item.key} 的 en 回显必须取 message 且零 CJK：${out}`).toBeTruthy();
+			}
+		}
+	}
+});

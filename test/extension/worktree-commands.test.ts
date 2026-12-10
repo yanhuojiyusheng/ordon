@@ -509,3 +509,61 @@ it("命令：默认语言（未配置 language）下 worktree 自撰文案为英
 	expect(confirms.at(-1)?.body.includes("isolated worktree") && !cjk.test(confirms.at(-1)?.body ?? ""), `默认 en 的批量确认应为英文：${JSON.stringify(confirms.at(-1))}`).toBeTruthy();
 	expect(notes.at(-1)?.text === "batch drop ok", "转发 runtime 原文不得被改写或加前缀（成功类）").toBeTruthy();
 });
+
+
+it("/steward worktree 五类命令回显：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
+	const { handleWorktreeCommand } = __load8;
+	// 后端回执同时带 en `message` 与 zh `messageZh`；命令层按界面语言取其一，`show` 的 diff 仍拼在后面。
+	const backend = {
+		prune: { en: "Pruned 1 stale worktree (t-1)", zh: "已清理 1 项无效 worktree（t-1）" },
+		dropAll: { en: "Discarded all 1 isolated worktree(s)", zh: "已丢弃全部 1 项隔离目录" },
+		show: { en: "Isolated task t-1 on steward/t-1", zh: "隔离任务 t-1 · 分支 steward/t-1" },
+		merge: { en: "Merged task t-1 into main", zh: "已将任务 t-1 合并回 main" },
+		drop: { en: "Discarded task t-1", zh: "已丢弃任务 t-1 的隔离目录" },
+	} as const;
+	const reply = (key: keyof typeof backend, extra: Record<string, unknown> = {}) => {
+		const row = backend[key];
+		return { ok: true, message: row.en, messageZh: row.zh, ...extra };
+	};
+	const makeDeps = (language: "en" | "zh") => {
+		const notes: Notice[] = [];
+		const runtime = {
+			config: { bossDelivery: "auto", language },
+			paths: stewardPaths(root),
+			worktreeList: () => [{ taskId: "t-1", branch: "steward/t-1", base: "main", path: "/tmp/t-1", root, parentPath: root }],
+			pruneWorktrees: () => reply("prune", { prunedIds: ["t-1"], prunedBranches: [], kept: [], failed: [] }),
+			settleAllWorktrees: async () => reply("dropAll"),
+			inspectWorktree: () => reply("show", { diff: "diff --git a/x b/x" }),
+			settleWorktree: async (_taskId: string, action: string) => reply(action === "merge" ? "merge" : "drop"),
+		};
+		const deps = {
+			runtime,
+			currentTeam: () => "default",
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: root, ui: { notify: (text: string, level?: string) => notes.push({ text, level }), confirm: async () => true } },
+		};
+		return { deps: deps as unknown as CommandDeps, notes };
+	};
+	const cases: Array<{ key: keyof typeof backend; args: string[]; extra?: string }> = [
+		{ key: "prune", args: ["prune"] },
+		{ key: "dropAll", args: ["drop", "--all"] },
+		{ key: "show", args: ["show", "t-1"], extra: "\n\ndiff --git a/x b/x" },
+		{ key: "merge", args: ["merge", "t-1"] },
+		{ key: "drop", args: ["drop", "t-1", "--force"] },
+	];
+	const cjk = /[\u4e00-\u9fff]/;
+	for (const language of ["zh", "en"]) {
+		for (const item of cases) {
+			const { deps, notes } = makeDeps(language as "en" | "zh");
+			await handleWorktreeCommand(item.args, deps);
+			const out = notes.at(-1)?.text ?? "";
+			const expected = backend[item.key];
+			const want = `${language === "zh" ? expected.zh : expected.en}${item.extra ?? ""}`;
+			if (language === "zh") {
+				expect(out === want && !out.includes(expected.en), `${item.key} 的 zh 回显必须逐字取后端 messageZh：${out}`).toBeTruthy();
+			} else {
+				expect(out === want && !cjk.test(out), `${item.key} 的 en 回显必须取 message 且零 CJK：${out}`).toBeTruthy();
+			}
+		}
+	}
+});

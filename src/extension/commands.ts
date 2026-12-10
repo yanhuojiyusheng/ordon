@@ -32,6 +32,7 @@ import {
 	type AvailableModelOption,
 	type StewardSettingsBridge,
 } from "../tui/settings.js";
+import type { MessageZh } from "../workflow/message-zh.js";
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
@@ -40,6 +41,12 @@ import type { StewardCommandDeps } from "./steward.js";
 /** 命令层文案：按当前界面语言取一份（`zh` 侧逐字保留既有中文，en 为默认）。 */
 function tr(lang: StewardLanguage, en: string, zh: string): string {
 	return pickLang(lang, { en, zh });
+}
+
+/** 命令回显文案：后端回执若带 `messageZh`（人侧中文原文），zh 界面逐字回显中文原文，en 或无中文原文时用 `message`。
+ * `messageZh` 只允许命令路径读取：工具 `execute()` 路径已由 `stripMessageZh` 剥离。 */
+function humanText(lang: StewardLanguage, res: { message: string } & MessageZh): string {
+	return pickLang(lang, { en: res.message, zh: res.messageZh ?? res.message });
 }
 
 /** 当前界面语言（未配置即 en）；每次调用现算，热切换即时生效，不缓存。 */
@@ -387,7 +394,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		const result = await runtime.moveMembers(target, members);
-		ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "suspend" || action === "dissolve") {
@@ -426,7 +433,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		const result = await runtime.suspendDepartment(name, note);
-		ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "new" || action === "lead") {
@@ -492,7 +499,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		const result = action === "new"
 			? await runtime.createDepartment(name, who, parent ? { parent } : undefined)
 			: await runtime.appointManager(name, who);
-		ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
 	ctx.ui.notify(
@@ -527,7 +534,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 			return;
 		}
 		const result = await runtime.recall(name, { department: true });
-		ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
 	const target = restText.trim();
@@ -565,7 +572,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 		return;
 	}
 	const result = await runtime.recall(target);
-	ctx.ui.notify(result.message, result.ok ? "info" : "error");
+	ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 }
 
 export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): void {
@@ -1508,7 +1515,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			...(pruneParsed?.includeSquashed ? { includeSquashed: true } : {}),
 			...(pruneParsed?.dryRun ? { dryRun: true } : {}),
 		});
-		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "warning");
 		return;
 	}
 	if (action === "drop" && dropParsed?.all) {
@@ -1535,7 +1542,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const result = runtime.settleAllWorktrees
 			? await runtime.settleAllWorktrees({ force: true })
 			: runtime.discardAllWorktrees({ force: true });
-		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "warning");
 		return;
 	}
 	if (!taskId) {
@@ -1557,7 +1564,8 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	}
 	if (action === "show") {
 		const result = runtime.inspectWorktree(taskId);
-		ctx.ui.notify(result.diff ? `${result.message}\n\n${result.diff}` : result.message, result.ok ? "info" : "error");
+		const m = humanText(lang, result);
+		ctx.ui.notify(result.diff ? `${m}\n\n${result.diff}` : m, result.ok ? "info" : "error");
 		return;
 	}
 	if (action === "merge" || action === "drop") {
@@ -1617,7 +1625,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const result = runtime.settleWorktree
 			? await runtime.settleWorktree(taskId, action, { force, ...(action === "merge" ? mergeOpts : {}) })
 			: action === "merge" ? runtime.mergeWorktree(taskId, mergeOpts) : runtime.discardWorktree(taskId, { force });
-		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "warning");
 		return;
 	}
 	ctx.ui.notify(
