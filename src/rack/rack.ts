@@ -113,7 +113,7 @@ const BILI_TOOLS = [
 	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
 ];
 
-/** 显式工具集优先；其余会话按 codemode 开关与 Bili 扩展放行工具。 */
+/** An explicit tool set wins; other sessions allow tools by the codemode switch and the Bili extension. */
 function toolsForRole(
 	role: string | undefined,
 	explicit: unknown,
@@ -178,15 +178,15 @@ interface SessionEntry {
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	modelRuntime: ModelRuntime;
 	busy: boolean;
-	/** 本轮是否发出了待回复的协作动作（talk / report(blocker) / create_task）；report(done) 或新 run 开始时清空。 */
+	/** Whether this turn emitted a collaboration action awaiting a reply (talk / report(blocker) / create_task); cleared by report(done) or when a new run starts. */
 	awaitingReply?: boolean;
 	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
 	promptGate: ReturnType<typeof createPromptGate>;
-	/** 成员运行中暂存的多路 steer 文本，在 turn_end 边界合并为一条一次性注入。 */
+	/** Multi-way steer texts buffered while the member runs, merged into one one-shot injection at the turn_end boundary. */
 	pendingSteers: ReturnType<typeof createSteerQueue>;
-	/** `agent_settled` 钩子已排入兜底 steer 续跑，阻止本次 `forwardEvent` 提前结单或发 settled。 */
+	/** The `agent_settled` hook already queued the fallback steer continuation, so this `forwardEvent` must not close the task early or emit settled. */
 	drainingSteer?: boolean;
 	/**
 	 * Assignments without a receipt yet: promptId → its original text and the message index at delivery time.
@@ -195,9 +195,9 @@ interface SessionEntry {
 	 * `getLastAssistantText()` only holds the last one, leaving the earlier ones with someone else's reply.
 	 */
 	inflight: Map<string, InflightPrompt>;
-	/** 代次（报告 H3）：同名重招时 spawn 命令带新代次，旧会话必须先丢弃。 */
+	/** Generation (report H3): re-hiring the same name carries a new generation in the spawn command, so the old session must be dropped first. */
 	generation: number;
-	/** 会话当前所在的工作目录（并行写任务的 worktree 会换它）。 */
+	/** Working directory the session currently sits in (swapped by the worktree of a parallel write task). */
 	cwd: string;
 	modelSpec?: string;
 	thinkingSpec?: string;
@@ -221,7 +221,7 @@ function reconciledUsageOf(entry: SessionEntry): {
 	const stats = entry.session.getSessionStats();
 	return { tokens: stats.tokens, cost: stats.cost };
 }
-/** 按 `(name, generation)` 复用回合追踪器，跨 worktree 目录切换保留 idleMs 与前轮基线。 */
+/** Reuse the turn tracker by `(name, generation)`, keeping idleMs and the previous-turn baseline across worktree directory switches. */
 const memberTraces = new Map<string, SessionTraceTracker>();
 
 function traceFor(name: string, generation: number): SessionTraceTracker {
@@ -240,9 +240,9 @@ function clearTracesOf(name: string): void {
 		if (key.startsWith(prefix)) memberTraces.delete(key);
 	}
 }
-/** 成员最新动态 `[STEWARD ACTIVE]` 块（由前台推入，不落盘，同 run 内冻结）。 */
+/** Member's latest `[STEWARD ACTIVE]` block (pushed by the foreground, not persisted, frozen within one run). */
 const memberContexts = new Map<string, FreshBlock | null>();
-/** 成员当前在跑任务是否为只读分析单（`create_task({ readOnly: true })` 动态切换，免重建会话）。 */
+/** Whether the member's current task is a read-only analysis task (`create_task({ readOnly: true })`, toggled live without rebuilding the session). */
 const memberReadOnlyTasks = new Map<string, boolean>();
 // The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
 const memberLive = new LiveContext({ maxTrackedSessions: 128 });
@@ -323,7 +323,7 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	};
 }
 
-/** 为成员会话挂上与 boss 同源的 `LiveContext`：对齐角色首段人设、稳定系统提示词去 `<cwd>`，把真实目录放入尾部动态块（变更即刻重锚）。 */
+/** Attach the same `LiveContext` to a member session as boss uses: align the role's first-paragraph persona, keep `<cwd>` out of the stable system prompt, and put the real directory in the trailing dynamic block (re-anchored the moment it changes). */
 function createMemberContextExtension(
 	name: string,
 	generation: number,
@@ -408,7 +408,7 @@ function createMemberContextExtension(
 	};
 }
 
-/** 为只读/管理角色挂上 tool_call 边界守卫（拦截经 codemode 绕过 ROLE_TOOLS 的 mcp__* 与写工具）。 */
+/** Attach a tool_call boundary guard to read-only/management roles (catching `mcp__*` and write tools that bypass ROLE_TOOLS through codemode). */
 function createRoleToolGateExtension(role: string) {
 	return (pi: ExtensionAPI): void => {
 		pi.on("tool_call", (event) => {
@@ -480,7 +480,7 @@ function createWorktreeGuardExtension(
 	};
 }
 
-/** 按 agentDir 与配置文件时间戳复用 ModelRuntime，减少同 rack 内多次建会话的冷启动开销。 */
+/** Reuse the ModelRuntime by agentDir and config file timestamp, cutting cold-start cost when one rack builds several sessions. */
 let cachedModelRuntime: { key: string; promise: Promise<ModelRuntime> } | undefined;
 
 function fileStamp(path: string): string {
@@ -590,7 +590,7 @@ function armWait(entry: SessionEntry): void {
 	wait.timer.unref();
 }
 
-/** 把 pi 的 session 事件裁成前台需要的最小集合，避免事件洪泛。 */
+/** Trim pi session events down to the minimal set the foreground needs, avoiding event floods. */
 function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const record = event as Record<string, unknown>;
 	const kind = record.type;
@@ -808,7 +808,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	});
 }
 
-/** 调用成员当前模型对超阈值提取知识执行 1 次 Pi 原生摘要压缩（供克隆冷启与角色切换热重绑共用）。 */
+/** Use the member's current model to run one Pi native summary compaction over the over-threshold extracted knowledge (shared by clone cold start and role-switch hot rebind). */
 async function summarizeCloneSeedWithModel(
 	session: SessionEntry["session"],
 	modelRuntime: ModelRuntime,
@@ -921,7 +921,7 @@ async function compactPendingCloneSeed(
 	return false;
 }
 
-/** 活会话原地跨角色切换且蒸馏知识超阈值时，在原 SessionManager 末尾追加压缩后的新根分支（保留全部历史计费）。 */
+/** When a live session switches roles in place and the distilled knowledge exceeds the threshold, append a compacted new root branch at the end of the original SessionManager (keeping all historical billing entries). */
 async function compactRoleSwitchSeedInManager(
 	session: SessionEntry["session"],
 	manager: SessionManager,
@@ -1293,7 +1293,7 @@ async function openMemberSession(
 
 const sessionChanges = new Map<string, Promise<void>>();
 
-/** 同一会话的重建与交接必须依次完成。 */
+/** Rebuilding and handing over the same session must happen strictly in order. */
 async function changeSession(name: string, change: () => Promise<void>): Promise<void> {
 	const previous = sessionChanges.get(name);
 	const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => {
@@ -1461,7 +1461,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	}
 }
 
-/** 交接以已写进会话文件的消息为凭证。重试时复用该凭证。 */
+/** The handover is evidenced by the message already written into the session file. Retries reuse that evidence. */
 async function receiveHandover(entry: SessionEntry, stopVersion: number | undefined, deliveryId: string, text: string): Promise<void> {
 	const { session, name } = entry;
 	const file = session.sessionFile;
@@ -1849,7 +1849,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 	}
 }
 
-/** 按行切 stdin；只处理完整行，尾部残片留到下一块。 */
+/** Split stdin by line; only complete lines are handled and the trailing fragment waits for the next chunk. */
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {

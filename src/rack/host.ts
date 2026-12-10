@@ -18,42 +18,42 @@ import {
 
 export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets };
 
-/** 前台与某一个成员的通信把手。 */
+/** Communication handle between the foreground and one member. */
 export interface Host {
-	/** 让成员开工；返回它这一轮的最终文本。 */
+	/** Start the member's turn; returns the final text of that turn. */
 	prompt(name: string, text: string): Promise<string>;
-	/** 往成员会话追加一条用户消息，不触发新一轮。 */
+	/** Append a user message to the member's session without starting a new turn. */
 	say(name: string, text: string): Promise<void>;
-	/** 插入一条消息：空闲时立刻开跑，正在跑时插进当前回合队列（不排队等）。 */
+	/** Insert a message: starts immediately when idle, otherwise joins the current turn's queue (no waiting in line). */
 	insert(name: string, text: string, deliveryId?: string): Promise<string>;
-	/** 插入并等这一轮结束，返回这一轮的正文（先挂等待，再插，避免抢跑丢事件）。 */
+	/** Insert and wait for this turn to end, returning its text (arm the wait first, then insert, so a fast finish loses no event). */
 	insertAndWait(name: string, text: string, timeoutMs?: number): Promise<string>;
-	/** 同上，但把「成功 / 失败 / 没正文」区分开（报告 H4）。 */
+	/** Same as above, but separates "success / failure / no text" (report H4). */
 	runTask(name: string, text: string, timeoutMs?: number): Promise<TaskOutcome>;
-	/** 等成员这一轮结束，返回它这一轮的正文。 */
+	/** Wait for the member's current turn to end and return its text. */
 	settled(name: string, timeoutMs?: number): Promise<string>;
-	/** 中断成员当前这一轮。 */
+	/** Abort the member's current turn. */
 	abort(name: string): Promise<void>;
-	/** 成员当前是否还活着（session 还在 rack 里）。 */
+	/** Whether the member is still alive right now (its session is still in the rack). */
 	alive(name: string): Promise<boolean>;
-	/** 关掉成员所在 rack 进程（模拟崩溃，用于自愈验证）。 */
+	/** Kill the rack process hosting the member (simulated crash, used to verify self-healing). */
 	killRack(name: string): void;
-	/** 关掉全部 rack 进程；扩展卸载时调用。 */
+	/** Kill every rack process; called when the extension unloads. */
 	shutdown(): void;
 }
 
-/** 超时中止前抓拍到的脱敏执行现场（记录卡在哪个工具/命令，便于派活人定位与成员避免原样重跑）。 */
+/** Redacted execution snapshot captured before a timeout abort (which tool/command it was stuck on, so the assigner can place it and the member avoids re-running it blindly). */
 export interface TimeoutDiagnostic {
 	kind: "idle" | "max" | "overall";
-	/** 触发超时的阈值秒数（idle / max / overall）。 */
+	/** The threshold seconds that triggered the timeout (idle / max / overall). */
 	elapsedSeconds: number;
-	/** 当时正在执行或最后一次调用的工具名（如 `bash`、`edit`）。 */
+	/** Name of the tool running at that moment or called last (e.g. `bash`, `edit`). */
 	toolName?: string;
-	/** 经密钥脱敏与头尾保留裁剪后的工具/命令摘要。 */
+	/** Tool/command summary after secret redaction and head/tail-preserving clipping. */
 	toolSummary?: string;
-	/** 工具仍在运行中时已持续的秒数。 */
+	/** Seconds the tool had already been running while still in flight. */
 	toolRunningSeconds?: number;
-	/** true 表示超时瞬间工具仍未结束（卡在工具本身）；false 表示工具已结束、后续等待模型无活动。 */
+	/** true = the tool was still running at the timeout instant (stuck in the tool itself); false = the tool had finished and the following model wait was silent. */
 	toolActive?: boolean;
 }
 
@@ -64,19 +64,19 @@ export interface TimeoutDiagnostic {
  * all collapsed into an empty string, and reports uniformly said `status: done`. Now the three cases are distinguished.
  */
 export interface TaskOutcome {
-	/** done：拿到真实正文；unknown：跑完了但没有正文；failed：rack 报错或等待超时。 */
+	/** done: real text obtained; unknown: finished but no text; failed: the rack errored or the wait timed out. */
 	status: "done" | "unknown" | "failed";
 	text: string;
 	error?: string;
-	/** true 表示本次失败源于所属 rack 进程意外崩溃退出（非超时/业务错误），上层据此触发一次自愈重跑。 */
+	/** true = this failure came from the hosting rack process crashing unexpectedly (not a timeout/business error); the upper layer uses it to trigger one self-healing re-run. */
 	crash?: boolean;
-	/** 超时失败时在 abort 前捕获的脱敏现场，供回执、报告与下轮续跑提示使用。 */
+	/** Redacted snapshot captured before the abort on a timeout failure, used by the receipt, the report and the next turn's continuation hint. */
 	timeoutContext?: TimeoutDiagnostic;
 }
 
 export interface HostOptions {
 	cwd: string;
-	/** 每个 rack 进程托管多少个成员。 */
+	/** How many members each rack process hosts. */
 	rackSize: number;
 	sessionsDir: string;
 	/**
@@ -84,13 +84,13 @@ export interface HostOptions {
 	 * When omitted, the member side can only infer it from sessionFile, and a split-directory layout infers one level wrong.
 	 */
 	stewardRoot?: string;
-	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
+	/** Whether to register and activate the codemode tool for member sessions (default true). */
 	codemode?: boolean;
-	/** 是否为 reviewer（及 git 仓内尚未驻留部门工作树的 manager）的 bash 启用只读沙箱（默认 true）。 */
+	/** Whether to enable the read-only sandbox for bash of reviewer (and of a manager inside a git repo that has not yet entered its department worktree) (default true). */
 	readonlySandbox?: boolean;
-	/** 员工会话上下文压缩配置（是否引入 billion-context 与 Pi 原生压缩上限）。 */
+	/** Context compaction config for member sessions (whether to load billion-context and the Pi native compaction cap). */
 	memberCompaction?: MemberCompactionSpec;
-	/** 非致命状态异常提示（如成员旧隔离目录已失效并被回落），由宿主转给前台。 */
+	/** Non-fatal state warnings (e.g. a member's old isolation directory became invalid and was fallen back from), forwarded by the host to the foreground. */
 	onWarning?: (message: string) => void;
 }
 
@@ -120,10 +120,10 @@ interface MemberDirectory {
 const RESPAWN_BASE_DELAY_MS = 200;
 const RESPAWN_MAX_DELAY_MS = 5_000;
 const RESPAWN_MAX_ATTEMPTS = 5;
-/** 活过这么久就当作「上一轮重拉成功了」，连续失败计数归零。 */
+/** Living longer than this counts as "the previous relaunch succeeded", resetting the consecutive-failure counter. */
 const RESPAWN_HEALTHY_MS = 10_000;
 
-/** 子进程 stderr 里「这个 Node 根本没编译进 TypeScript 擦除」的错误码。 */
+/** The stderr error code for "this Node was built without TypeScript erasure support". */
 const NO_TYPESCRIPT_ERROR = "ERR_NO_TYPESCRIPT";
 
 /**
@@ -230,7 +230,7 @@ function hintTaskStopped(name: string, lang?: StewardLanguage): string {
 	});
 }
 
-/** 崩溃摘要尾巴上的 cwd 提示：zh 沿用原文的全角括号（en 用半角，避免英文里混全角标点）。 */
+/** cwd hint at the tail of a crash summary: zh keeps the original full-width parentheses (en uses half-width, so English text carries no full-width punctuation). */
 function hintCwdNote(cwd: string, lang?: StewardLanguage): string {
 	return pickLang(lang, {
 		en: ` (cwd: ${cwd})`,
@@ -238,7 +238,7 @@ function hintCwdNote(cwd: string, lang?: StewardLanguage): string {
 	});
 }
 
-/** 拒绝回落到根主目录起会话：`why` 由调用方先按同一语种取好（见 `hintStaleDirWhy`）。 */
+/** Refuse to start a session by falling back to the root main directory: `why` is already picked in the same language by the caller (see `hintStaleDirWhy`). */
 function hintStaleDirRefusal(
 	member: string,
 	stale: string,
@@ -252,19 +252,19 @@ function hintStaleDirRefusal(
 	});
 }
 
-/** `typeScriptEnvironmentHint` 的缺省原因（构建期字段没读到时的说法）。 */
+/** Default reason for `typeScriptEnvironmentHint` (what to say when the build-time field was not read). */
 export const ENV_HINT_DEFAULT: BilingualText = {
 	en: "TypeScript type stripping support is not enabled at compile time",
 	zh: "在编译期没有启用 TypeScript 擦除支持",
 };
 
-/** 构建期字段真读到 `false` 时才敢点名的原因。 */
+/** The reason that may only be named when the build-time field really reads `false`. */
 export const ENV_HINT_BUILD: BilingualText = {
 	en: "TypeScript type stripping support is not enabled at compile time (node_use_amaro=false)",
 	zh: "在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）",
 };
 
-/** 人类可见文案的语种：宿主/子进程都拿不到 runtime 配置，沿用 rack 侧盘上口径（读不到按 en）。 */
+/** Language of human-visible text: neither the host nor the child process can read the runtime config, so follow the rack-side on-disk convention (en when unreadable). */
 function langAt(stewardRoot: string | undefined, cwd: string): StewardLanguage {
 	return memberLanguageOf(stewardRoot ?? join(cwd, ".pi", "steward"));
 }
@@ -328,38 +328,38 @@ export class RackProcess {
 	private buffer = "";
 	private seq = 0;
 	private pending = new Map<string, Pending>();
-	/** 成员 → session 文件（跨进程重拉都要保留）。 */
+	/** Member → session file (must survive a cross-process relaunch). */
 	private sessions = new Map<string, string>();
-	/** 成员 → 角色名（决定工具集，重拉后要照原样重建）。 */
+	/** Member → role name (decides the tool set; rebuilt as-is after a relaunch). */
 	private roles = new Map<string, string>();
-	/** 成员 → 角色 system prompt（若有）。 */
+	/** Member → role system prompt (if any). */
 	private prompts = new Map<string, string>();
-	/** 成员 → 代号 / 直属上级（report 的落款与默认收件人）。 */
+	/** Member → codename / direct superior (the report signature and the default recipient). */
 	private codenames = new Map<string, string>();
 	private ups = new Map<string, string>();
-	/** 成员 → 所属部门（空串 = 直属 boss）；report 帧带出去，供交接落盘。 */
+	/** Member → department (empty string = boss direct); carried out by the report frame so the handover can persist it. */
 	private departments = new Map<string, string>();
 	private parentDepartments = new Map<string, string>();
-	/** 成员 → 模型与思考强度配置（覆盖 Pi 默认）。 */
+	/** Member → model and thinking level config (overrides the Pi default). */
 	private models = new Map<string, string>();
 	private thinkingLevels = new Map<string, ThinkingLevel>();
-	/** 成员 → 代次（报告 H3）：同名重招是新的人，rack 侧据此丢弃旧会话。 */
+	/** Member → generation (report H3): re-hiring the same name makes a new person, and the rack drops the old session accordingly. */
 	private generations = new Map<string, number>();
-	/** 成员 → 工作目录（缺省是池的 cwd）。并行写任务时指到临时 worktree。 */
+	/** Member → working directory (defaults to the pool's cwd). Points at a temporary worktree during parallel write tasks. */
 	private dirs = new Map<string, MemberDirectory>();
-	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块。 */
+	/** Member → latest `[STEWARD ACTIVE]` dynamic status block. */
 	private contexts = new Map<string, MemberContextBlock | null>();
-	/** 成员 → 当前任务级只读分析单开关（随 spawn/rebind 透传，防子进程重拉丢失）。 */
+	/** Member → read-only analysis guard for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
 	private readOnlyTasks = new Map<string, boolean>();
-	/** 当前这个子进程里已经 spawn 过的成员（进程一死就作废）。 */
+	/** Members already spawned in this child process (void once the process dies). */
 	private spawned = new Set<string>();
-	/** 正在 spawn 的成员，避免并发重复 spawn。 */
+	/** Members currently being spawned, so concurrent calls do not spawn twice. */
 	private spawning = new Map<string, Promise<void>>();
-	/** 已分配给本进程的成员（含尚未 spawn 的），用于容量规划。 */
+	/** Members assigned to this process (including those not spawned yet), used for capacity planning. */
 	private assigned = new Set<string>();
-	/** 成员 → 正在被丢弃的旧会话（`spawnMember()` 先等它）。 */
+	/** Member → the old session being dropped (`spawnMember()` waits for it first). */
 	private dropping = new Map<string, Promise<void>>();
-	/** 成员 → 下次冷 spawn 时顺带执行的跨角色历史蒸馏请求。 */
+	/** Member → cross-role history distillation request to run on the next cold spawn. */
 	private pendingDistill = new Map<string, RoleDistillSpec>();
 
 	setPendingRoleDistill(member: string, distill: RoleDistillSpec | undefined): void {
@@ -367,7 +367,7 @@ export class RackProcess {
 		else this.pendingDistill.delete(member);
 	}
 
-	/** 已启动的会话需要确认重建成功，后续重拉才沿用新目录。 */
+	/** A started session must confirm the rebuild before later relaunches reuse the new directory. */
 	async setDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
@@ -379,7 +379,7 @@ export class RackProcess {
 		else this.dirs.delete(member);
 	}
 
-	/** 惰性退出隔离目录：只释放隔离会话与 checkout 锁，不在主目录急切冷启（下次派活再按目标目录创建）。 */
+	/** Lazily leave the isolation directory: release only the isolated session and checkout lock, no eager cold start in the main directory (the next assignment creates by target directory). */
 	async releaseDir(member: string, timeoutMs = RELEASE_DIR_TIMEOUT_MS): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
@@ -400,18 +400,18 @@ export class RackProcess {
 		return true;
 	}
 
-	/** 成员在当前活着的 rack 里是否已有活跃会话（用于非冷启动静默投递）。 */
+	/** Whether the member already has a live session in the currently running rack (used for silent delivery without a cold start). */
 	hasMember(member: string): boolean {
 		return this.isUp && this.spawned.has(member);
 	}
 	private listeners: Array<(session: string, event: RackEvent) => void> = [];
 	private crashListeners: Array<(reason: string, members: string[]) => void> = [];
 	private recoverListeners: Array<(member: string) => void> = [];
-	/** 主动关闭（shutdown）时置位：此时退出不算崩溃，不重拉。 */
+	/** Set on an explicit shutdown: an exit then is not a crash and is not relaunched. */
 	private disposed = false;
-	/** 本代进程已退出、尚未接回会话：此时对外报「不在线」。 */
+	/** This generation of the process has exited and the session is not reattached yet: report "not online" meanwhile. */
 	private dead = false;
-	/** 崩溃前活着、需要在重拉后接回的成员；接回成功时通知上层「活过来了」。 */
+	/** Members alive before the crash that must be reattached after the relaunch; the upper layer is told "back online" once reattachment succeeds. */
 	private pendingRecover = new Set<string>();
 	/**
 	 * The child generation whose crash has already been reported on its behalf (R-02).
@@ -421,13 +421,13 @@ export class RackProcess {
 	 * and never permanently silences a real crash that follows.
 	 */
 	private announced: ChildProcess | undefined;
-	/** 连续重拉失败次数（R-01）：0 表示上一代活得够久、或还没崩过。 */
+	/** Consecutive relaunch failures (R-01): 0 means the previous generation lived long enough, or it never crashed. */
 	private respawnFailures = 0;
-	/** 这一代是什么时候拉起来的，用来判断「上一次重拉到底活下来没有」。 */
+	/** When this generation was launched, used to tell whether the last relaunch actually survived. */
 	private spawnedAt: number | undefined;
-	/** 排队中的重拉定时器；dispose/彻底放弃时必须清掉，否则关了还拉。 */
+	/** Queued relaunch timer; must be cleared on dispose/giving up, or it keeps relaunching after shutdown. */
 	private respawnTimer: NodeJS.Timeout | undefined;
-	/** 最近一次子进程崩溃时捕获到的 stderr 尾部（用于重拉耗尽时附带根因）。 */
+	/** stderr tail captured at the last child-process crash (attached as the root cause when relaunch attempts run out). */
 	private lastStderr = "";
 	/**
 	 * Actionable hint when the environment itself lacks TypeScript stripping (non-empty means "respawning is bound to fail").
@@ -448,26 +448,26 @@ export class RackProcess {
 	private readonly cwd: string;
 	private codemode: boolean;
 	private readonlySandbox: boolean;
-	/** 子进程的 Node 二进制（默认自身；单测可换成发行版 Node 做对照）。 */
+	/** Node binary for the child process (its own by default; tests may swap in a distribution build for comparison). */
 	private readonly execPath: string;
 	/**
 	 * Child entry override (auto-selected as `rack.ts` / `rack.js` by default). For unit-test fixtures only:
 	 * a branch like "the compiled build hits an ordinary error" needs an entry that is an existing process without depending on a real rack run.
 	 */
 	private readonly entryOverride: string | undefined;
-	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
+	/** Real path of `.pi/steward` (issued by the pool; the member side reads its ledger through get_task). */
 	private readonly stewardRoot: string | undefined;
-	/** 人类可见文案的语种（spawn 帧/告警都是人看的）：跟着任务现场配置走，读不到按 en。 */
+	/** Language of human-visible text (spawn frames and warnings are read by humans): follows the task's on-disk config, en when unreadable. */
 	private get lang(): StewardLanguage {
 		return langAt(this.stewardRoot, this.cwd);
 	}
 
-	/** 本 rack 设计的并发成员容量，用于按比例透传 `PI_CODEMODE_MAX_WORKERS`。 */
+	/** Concurrent member capacity this rack is designed for, used to pass `PI_CODEMODE_MAX_WORKERS` proportionally. */
 	private readonly rackSize: number;
-	/** 员工会话上下文压缩配置。 */
+	/** Context compaction config for member sessions. */
 	private memberCompaction: MemberCompactionSpec | undefined;
 
-	/** 热更新运行期会话级配置（下次 spawn/rebind 帧立即下发到 rack 子进程）。 */
+	/** Hot-update runtime session-level config (delivered to the rack child process on the next spawn/rebind frame). */
 	updateRuntimeSettings(next: {
 		codemode?: boolean;
 		readonlySandbox?: boolean;
@@ -508,7 +508,7 @@ export class RackProcess {
 
 	private rpcHandler?: (session: string, request: MemberRpcPayload) => Promise<MemberRpcReply>;
 
-	/** 注册成员侧同步 RPC 处理器（rack → host → rack 双向配对）。 */
+	/** Register the member-side synchronous RPC handlers (rack → host → rack, paired in both directions). */
 	onMemberRpc(handler: (session: string, request: MemberRpcPayload) => Promise<MemberRpcReply>): void {
 		this.rpcHandler = handler;
 	}
@@ -532,12 +532,12 @@ export class RackProcess {
 		}
 	}
 
-	/** 订阅「成员重新上线」（重拉后重放 spawn 成功）。 */
+	/** Subscribe to "member back online" (replay the spawn success after a relaunch). */
 	onRecover(listener: (member: string) => void): void {
 		this.recoverListeners.push(listener);
 	}
 
-	/** 订阅「本进程没了」——重拉之前先让上层把成员标成 dead、把未完成的活重派。 */
+	/** Subscribe to "this process is gone": before relaunching, let the upper layer mark members dead and re-dispatch unfinished work. */
 	onCrash(listener: (reason: string, members: string[]) => void): void {
 		this.crashListeners.push(listener);
 	}
@@ -550,7 +550,7 @@ export class RackProcess {
 		return !this.disposed && this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null;
 	}
 
-	/** 进程在线且会话已接回（可以立刻干活）。 */
+	/** Process online and session reattached (ready to work immediately). */
 	get isReady(): boolean {
 		return this.isUp && !this.dead && this.spawned.size > 0;
 	}
@@ -754,7 +754,7 @@ export class RackProcess {
 		});
 	}
 
-	/** 这个成员在本进程里被 spawn 时用的目录（没 spawn 过就是池的 cwd）。 */
+	/** Directory this member was spawned with in this process (the pool's cwd when never spawned). */
 	dirOf(member: string): string {
 		return this.dirs.get(member)?.cwd ?? this.cwd;
 	}
@@ -790,14 +790,14 @@ export class RackProcess {
 		this.generations.set(name, generation);
 	}
 
-	/** 缓存成员最新动态状态块；若该成员已在本进程 spawn 且进程活着，立刻推送给 rack。 */
+	/** Cache the member's latest dynamic status block; push to the rack immediately when the member is already spawned in this process and the process is alive. */
 	async pushContext(name: string, context: MemberContextBlock | null): Promise<void> {
 		this.contexts.set(name, context);
 		if (!this.isUp || !this.spawned.has(name)) return;
 		await this.send({ type: "context", name, context }, 15_000);
 	}
 
-	/** 同步成员当前任务的只读分析单守卫；进程活着且已 spawn 时立即推送。 */
+	/** Sync the read-only analysis guard of the member's current task; push immediately when the process is alive and the member spawned. */
 	async pushTaskReadOnly(name: string, readOnly: boolean): Promise<void> {
 		if (readOnly) this.readOnlyTasks.set(name, true);
 		else this.readOnlyTasks.delete(name);
@@ -805,7 +805,7 @@ export class RackProcess {
 		await this.send({ type: "task-mode", name, readOnly }, 15_000);
 	}
 
-	/** 在本进程里 spawn 一个成员（幂等：并发调用共享同一个 promise）。 */
+	/** Spawn a member in this process (idempotent: concurrent calls share one promise). */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
 		if (inflight) return inflight;
@@ -860,7 +860,7 @@ export class RackProcess {
 		};
 	}
 
-	/** 真正发 spawn 帧的那一半（与「等旧会话丢弃」解耦，避免 promise 自环）。 */
+	/** The half that actually sends the spawn frame (decoupled from "wait for the old session to be dropped", avoiding a promise self-cycle). */
 	#spawnNow(name: string): Promise<void> {
 		if (this.spawned.has(name)) return Promise.resolve();
 		const distill = this.pendingDistill.get(name);
@@ -901,7 +901,7 @@ export class RackProcess {
 		}
 	}
 
-	/** 重拉之后把已知会话重新 spawn 回来（否则进程是空的，成员没法接活）。 */
+	/** Re-spawn known sessions after a relaunch (otherwise the process is empty and members cannot pick up work). */
 	resumeSessions(names = this.sessionNames): void {
 		for (const name of names) {
 			void this.spawnMember(name).catch(() => {
@@ -951,7 +951,7 @@ export class RackProcess {
 		}, delay);
 	}
 
-	/** 真正拉起进程，并把崩溃前活着的会话重放回去（`ensure()` 失败只报崩溃，不让定时器抛出去）。 */
+	/** Actually launch the process and replay the sessions that were alive before the crash (`ensure()` failures only report a crash so the timer does not throw out). */
 	private spawnNow(): void {
 		try {
 			this.ensure();
@@ -1055,13 +1055,13 @@ export class RackProcess {
 		}
 	}
 
-	/** 不触发重拉：进程不在就直接失败，供健康检查使用。 */
+	/** No relaunch: fail immediately when the process is absent, for health checks. */
 	sendIfUp(cmd: Record<string, unknown>, timeoutMs = 10_000): Promise<Record<string, unknown>> {
 		if (!this.isUp) return Promise.reject(new Error(`rack ${this.name} is down`));
 		return this.dispatch(cmd, timeoutMs);
 	}
 
-	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
+	/** Session management and existing RPC calls keep the default timeout; tracking tasks pass theirs explicitly. */
 	send(cmd: Record<string, unknown>, timeoutMs = 900_000, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		// A startup failure must become a rejected promise: many callers do `send(...).catch()`, and a synchronous throw would bypass them.
 		try {
@@ -1112,7 +1112,7 @@ export class RackProcess {
 		this.sessions.set(name, sessionFile);
 	}
 
-	/** 记下成员的角色与专属 prompt（重拉后要照原样重建会话）。 */
+	/** Remember the member's role and dedicated prompt (the session must be rebuilt as-is after a relaunch). */
 	rememberRole(
 		name: string,
 		role: string,
@@ -1139,13 +1139,13 @@ export class RackProcess {
 		else this.thinkingLevels.delete(name);
 	}
 
-	/** 进程重拉前，把它承载的 session 全部忘掉，好让 spawn 重新走一遍。 */
+	/** Before relaunching the process, forget all sessions it hosted so spawn runs through again. */
 	forgetAllSessions(): void {
 		this.sessions.clear();
 		this.spawned.clear();
 	}
 
-	/** 强杀子进程及其进程组（POSIX 下用负 PID 回收孙子进程，避免 worktree 内孤儿 bash 滞留）。 */
+	/** Force-kill the child process and its process group (on POSIX a negative PID reaps grandchildren, so no orphan bash lingers inside the worktree). */
 	private killChildTree(child: ChildProcess | undefined): void {
 		if (!child) return;
 		if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
@@ -1163,7 +1163,7 @@ export class RackProcess {
 		}
 	}
 
-	/** 主动关闭：之后的退出不再算崩溃，也不会重拉。 */
+	/** Explicit shutdown: later exits are no longer crashes and never relaunch. */
 	kill(): void {
 		const child = this.child;
 		this.disposed = true;
@@ -1230,7 +1230,7 @@ export class RackProcess {
 		return exited;
 	}
 
-	/** 有没有真的拉起过子进程（没拉起就不用发 shutdown）。 */
+	/** Whether a child process was really launched (no shutdown frame is needed if not). */
 	get isSpawned(): boolean {
 		return this.child !== undefined;
 	}
@@ -1261,7 +1261,7 @@ export class RackProcess {
 }
 
 type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
-/** `release-dir` RPC 短超时（ms）：避免卡死工具未响应 `abort` 时按 900s 默认 RPC 超时锁死队列与 worktree 锁。 */
+/** Short timeout (ms) for the `release-dir` RPC: so a stuck tool that ignores `abort` cannot lock the queue and the worktree lock with the 900s default RPC timeout. */
 const RELEASE_DIR_TIMEOUT_MS = 15_000;
 /**
  * Entry deadlines (ms) for session-lifecycle RPCs. The 900s default is reserved for genuinely long waits; the entries below
@@ -1283,7 +1283,7 @@ const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
  */
 const HANDOVER_TIMEOUT_MS = 900_000;
 
-/** 成员还在持续推进工作的事件：每次收到都会刷新无活动超时计时器。 */
+/** Event that the member is still making progress: each receipt refreshes the inactivity timeout timer. */
 const ACTIVITY_EVENTS = new Set([
 	"agent_start",
 	"request_start",
@@ -1364,7 +1364,7 @@ function resolveGitDir(cwd: string): string | undefined {
 	return existsSync(gitDir) ? gitDir : undefined;
 }
 
-/** Git 仓库目录的最小结构（`is_git_directory()` 三件套）：`HEAD` + `objects/` + `refs/`，不解析引用本身。 */
+/** Minimal structure of a git repository directory (the `is_git_directory()` trio): `HEAD` + `objects/` + `refs/`; refs themselves are not resolved. */
 function isRepoLayout(dir: string): boolean {
 	return existsSync(join(dir, "HEAD")) && existsSync(join(dir, "objects")) && existsSync(join(dir, "refs"));
 }
@@ -1380,16 +1380,16 @@ export class RackPool implements Host {
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
-	/** 成员 → 代次（H3）。换代次时先让 rack dispose 旧会话，避免新人继承旧账。 */
+	/** Member → generation (H3). Bumping a generation first makes the rack dispose the old session, so a new person does not inherit the old account. */
 	private generations = new Map<string, number>();
 
-	/** 成员 → 任务级工作目录（并行写任务的 worktree）。 */
+	/** Member → task-level working directory (the worktree of a parallel write task). */
 	private memberDirs = new Map<string, MemberDirectory>();
-	/** 成员 → 最新 `[STEWARD ACTIVE]` 动态状态块（用于惰性 spawn 与热推送）。 */
+	/** Member → latest `[STEWARD ACTIVE]` dynamic status block (used by lazy spawn and hot push). */
 	private memberContexts = new Map<string, MemberContextBlock | null>();
-	/** 成员 → 当前任务级只读分析单标记（`create_task({ readOnly: true })`）。 */
+	/** Member → read-only analysis flag of the current task (`create_task({ readOnly: true })`). */
 	private memberReadOnlyTasks = new Map<string, boolean>();
-	/** 成员 → 当前/最近一次工具执行摘要（仅存内存，用于在超时 abort 清空状态前抓拍现场）。 */
+	/** Member → summary of the current/last tool execution (in memory only, used to snapshot the scene before a timeout abort clears the state). */
 	private memberToolState = new Map<string, { toolName: string; toolSummary: string; startedAt: number; active: boolean }>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private promptPermits = new Map<string, AbortController>();
@@ -1427,7 +1427,7 @@ export class RackPool implements Host {
 		touch: () => void;
 	}>();
 
-	/** 发一条 prompt 的协程 id（跨进程唯一即可）。 */
+	/** Coroutine id of one prompt send (unique across processes is enough). */
 	private promptSeq = 0;
 
 	private nextPromptId(): string {
@@ -1511,7 +1511,7 @@ export class RackPool implements Host {
 		});
 	}
 
-	/** 某个 rack 进程没了：只把它自己的活按崩溃失败结束（H4），别的 rack 不受影响。 */
+	/** A rack process is gone: end only its own work as crash failures (H4); other racks are unaffected. */
 	private failWaiters(reason: string, rackName: string): void {
 		for (const waiter of this.promptWaiters.values()) {
 			if (waiter.rack === rackName) waiter.finish({ error: reason, crash: true });
@@ -1533,24 +1533,24 @@ export class RackPool implements Host {
 		});
 	}
 
-	/** 订阅成员事件（text_delta / tool_start / …），用于刷状态与面板。 */
+	/** Subscribe to member events (text_delta / tool_start / …) to refresh status and the panel. */
 	onMemberEvent(handler: (member: string, event: RackEvent) => void): void {
 		this.eventHandlers.push(handler);
 	}
 
 	private memberRpcHandler?: (member: string, request: MemberRpcPayload) => Promise<MemberRpcReply>;
 
-	/** 注册成员侧同步管理/工作树/看板 RPC 处理器。 */
+	/** Register the member-side synchronous management / worktree / board RPC handlers. */
 	onMemberRpc(handler: (member: string, request: MemberRpcPayload) => Promise<MemberRpcReply>): void {
 		this.memberRpcHandler = handler;
 	}
 
-	/** 订阅成员恢复（重拉后重新 spawn 成功）。 */
+	/** Subscribe to member recovery (re-spawned successfully after a relaunch). */
 	onMemberRecovered(handler: (member: string) => void): void {
 		this.recoverHandlers.push(handler);
 	}
 
-	/** 订阅 rack 崩溃（重拉之前）。上层据此把成员标 dead、重派未完成的活。 */
+	/** Subscribe to rack crashes (before the relaunch). The upper layer marks members dead and re-dispatches unfinished work accordingly. */
 	onRackCrash(handler: (members: string[], reason: string) => void): void {
 		this.crashHandlers.push(handler);
 	}
@@ -1565,7 +1565,7 @@ export class RackPool implements Host {
 		return this.place(member);
 	}
 
-	/** 把成员分配到 rack：优先补满已有进程，否则按 rackSize 轮转新建。 */
+	/** Assign the member to a rack: fill existing processes first, otherwise create a new one by rotating on rackSize. */
 	private place(member: string): RackProcess {
 		for (const rack of this.racks.values()) {
 			if (rack.memberCount < this.options.rackSize) {
@@ -1646,7 +1646,7 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 确保成员已在某个 rack 里 spawn 过；进程刚被重拉时会重放 spawn。 */
+	/** Make sure the member has been spawned in some rack; a just-relaunched process replays the spawn. */
 	ensureMember(member: string, signal?: AbortSignal): Promise<RackProcess> {
 		return this.changeBinding(member, () => {
 			signal?.throwIfAborted();
@@ -1794,12 +1794,12 @@ export class RackPool implements Host {
 		});
 	}
 
-	/** 这个成员当前被指到哪个工作目录（缺省是池的 cwd）。 */
+	/** Working directory the member currently points at (the pool's cwd by default). */
 	memberDirOf(member: string): string {
 		return this.memberDir(member) ?? this.options.cwd;
 	}
 
-	/** 登记目录还能不能拿来起会话：主目录等价于「未登记」直接放行；登记了 worktreeLock 的必须是真实 git worktree。 */
+	/** Whether the registered directory may still host a session: the main directory counts as "not registered" and passes; a registered worktreeLock must be a real git worktree. */
 	private dirUsable(dir: MemberDirectory): boolean {
 		if (!existsSync(dir.cwd)) return false;
 		if (!dir.worktreeLock || dir.cwd === this.options.cwd) return true;
@@ -1807,12 +1807,12 @@ export class RackPool implements Host {
 	}
 
 
-	/** 成员当前被指到哪个工作目录（缺省就是项目主目录）。 */
+	/** Working directory the member currently points at (the project's main directory by default). */
 	memberDir(member: string): string | undefined {
 		return this.memberDirs.get(member)?.cwd;
 	}
 
-	/** 成员的角色、专属 prompt、代号、上级与模型配置随会话一起记住，进程重拉后照原样重建。 */
+	/** The member's role, dedicated prompt, codename, superior and model config are remembered with the session and rebuilt as-is after a process relaunch. */
 	bindRole(
 		member: string,
 		role: string,
@@ -1845,14 +1845,14 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 成员当前在活 rack 里是否已有活跃会话。 */
+	/** Whether the member already has a live session in a running rack. */
 	hasLiveSession(member: string): boolean {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		return Boolean(rack?.hasMember(member));
 	}
 
-	/** 标记成员角色/部门/提示词已变化，下次空闲或派活前平滑重绑（不打断在途回合）；跨角色变更时登记待蒸馏历史。 */
+	/** Mark the member's role/department/prompt as changed, to rebind smoothly on the next idle moment or before assignment (without interrupting an in-flight turn); a cross-role change registers history pending distillation. */
 	markRoleDirty(member: string, roleDistill?: RoleDistillSpec): void {
 		this.rolesToRefresh.add(member);
 		if (roleDistill) {
@@ -1866,7 +1866,7 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 清除成员待蒸馏标记（例如冷会话已在磁盘原地蒸馏完成时）。 */
+	/** Clear the member's pending-distillation mark (e.g. when a cold session was distilled in place on disk). */
 	clearPendingRoleDistill(member: string): void {
 		this.pendingRoleDistill.delete(member);
 		const rackName = this.memberRack.get(member);
@@ -1874,7 +1874,7 @@ export class RackPool implements Host {
 		rack?.setPendingRoleDistill(member, undefined);
 	}
 
-	/** 角色变更后按原会话文件重绑（含活跃/冷启会话内历史蒸馏）；返回 true 表示已由真实 rack 接管完成。 */
+	/** Rebind on the original session file after a role change (including history distillation inside active/cold sessions); true means a real rack already took over and finished it. */
 	async rebindRole(member: string, roleDistill?: RoleDistillSpec): Promise<boolean> {
 		await this.changeBinding(member, async () => {
 			if (roleDistill) {
@@ -1887,7 +1887,7 @@ export class RackPool implements Host {
 		return true;
 	}
 
-	/** 绑定成员的 session 文件（成员被 hire 时就知道自己的文件路径）。 */
+	/** Bind the member's session file (the member knows its own file path when hired). */
 	bindSession(member: string, sessionFile: string): void {
 		if (this.closed) return;
 		this.memberSession.set(member, sessionFile);
@@ -1919,7 +1919,7 @@ export class RackPool implements Host {
 		return this.memberSession.get(member);
 	}
 
-	/** 往成员会话里追加一条用户消息，不会触发新一轮。 */
+	/** Append a user message into the member's session without starting a new turn. */
 	/**
 	 * Update a member's dynamic `[STEWARD ACTIVE]` status block.
 	 *
@@ -1937,7 +1937,7 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 动态开关成员当前任务的只读分析单守卫（不冷启动空闲子进程，已上线则实时热推送）。 */
+	/** Dynamically toggle the read-only analysis guard of the member's current task (no cold start of an idle child process; pushed live once online). */
 	async setMemberTaskReadOnly(member: string, readOnly: boolean): Promise<void> {
 		if (readOnly) this.memberReadOnlyTasks.set(member, true);
 		else this.memberReadOnlyTasks.delete(member);
@@ -2163,7 +2163,7 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 压缩成员会话上下文，释放跨任务积累的过期历史。 */
+	/** Compact the member's session context, releasing history that piled up across tasks. */
 	async compact(name: string, instructions?: string): Promise<{ tokensBefore?: number; summary?: string }> {
 		const rack = await this.ensureMember(name);
 		const data = await rack.send(
@@ -2188,7 +2188,7 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 外部 kill 模拟：走崩溃路径（成员标 dead 并自动重拉）。 */
+	/** Simulated external kill: takes the crash path (member marked dead and relaunched automatically). */
 	killRack(name: string): void {
 		const rackName = this.memberRack.get(name);
 		if (!rackName) return;
@@ -2196,17 +2196,17 @@ export class RackPool implements Host {
 		if (rack) rack.reportCrashBeforeDeath(rackName);
 	}
 
-	/** 成员所在的 rack 进程名（用于面板/日志）。 */
+	/** Name of the rack process hosting the member (for the panel/log). */
 	rackOf(name: string): string | undefined {
 		return this.memberRack.get(name);
 	}
 
-	/** 已创建过的 rack 进程名。 */
+	/** Rack process names already created. */
 	rackNames(): string[] {
 		return [...this.racks.keys()];
 	}
 
-	/** 热更新池与全部在运 rack 的会话级设置（不重启进程、不打断在途回合）。 */
+	/** Hot-update session-level settings of the pool and every running rack (no process restart, no interrupting in-flight turns). */
 	updateRuntimeSettings(next: {
 		rackSize?: number;
 		codemode?: boolean;
@@ -2224,14 +2224,14 @@ export class RackPool implements Host {
 		}
 	}
 
-	/** 成员所在 rack 是否还活着。 */
+	/** Whether the rack hosting the member is still alive. */
 	rackIsUp(name: string): boolean {
 		const rackName = this.memberRack.get(name);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		return rack?.isUp ?? false;
 	}
 
-	/** 清空成员分配（fire 时用），但不动 session 文件。 */
+	/** Clear the member's assignment (used when firing) without touching its session file. */
 	forget(member: string): void {
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
@@ -2258,7 +2258,7 @@ export class RackPool implements Host {
 		void this.shutdownAndWait().catch(() => {});
 	}
 
-	/** 先关闭新投递，等待当前子进程实际退出。失败时保留进程记录以便重试。 */
+	/** Stop accepting new deliveries first, then wait for the current child process to really exit. On failure the process record is kept for a retry. */
 	shutdownAndWait(): Promise<void> {
 		if (this.shutdownPromise) return this.shutdownPromise;
 		this.closed = true;

@@ -78,7 +78,7 @@ function canonicalExistingPath(target: string): string {
 	}
 }
 
-/** 由 `.git` 文件指针优先反推真实主仓库根路径（兼容子目录启动），不可读时再回退路径正则。 */
+/** Prefer deriving the real main repository root from the `.git` file pointer (tolerating a start from a subdirectory), falling back to the path regex when unreadable. */
 export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 	const trimmed = cwd.trim();
 	if (!trimmed) return undefined;
@@ -107,7 +107,7 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 	return undefined;
 }
 
-/** 判断目录是否为隔离 git worktree（持有 worktree 锁、位于 steward worktrees 目录、或非项目根的 `.git` 文件指针）。 */
+/** Whether a directory is an isolated git worktree (holding the worktree lock, sitting under the steward worktrees directory, or a `.git` file pointer that is not the project root's). */
 export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, projectRoot?: string): boolean {
 	if (hasWorktreeLock) return true;
 	const trimmed = cwd.trim();
@@ -125,7 +125,7 @@ export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, proj
 	}
 }
 
-/** `git` 子命令之前、消费下一个独立参数的全局选项。 */
+/** Global options that precede the `git` subcommand and consume the next standalone argument. */
 const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
 	"-C",
 	"-c",
@@ -138,7 +138,7 @@ const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
 	"--list-cmds",
 ]);
 
-/** 常见透传包装命令（不改变后续被执行命令本身）。 */
+/** Common pass-through wrapper commands (they do not change the command that is actually executed). */
 // `exec` is a pure passthrough too: POSIX `exec [-cl] [-a name] [command [arg...]]` merely replaces the current shell process with the command,
 // so `git stash pop`/`pnpm install` after it still really runs; missing it means handing out a one-line bypass like `exec git stash pop`.
 const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice", "nohup", "timeout", "exec"]);
@@ -276,12 +276,12 @@ interface SplitResult {
 	substitutions: string[];
 }
 
-/** 引号感知地切分 shell 命令段，跳过引号外 `#` 注释，并收集 `$()` 与反引号内的嵌套脚本。 */
+/** Split a shell command into segments with quote awareness, skipping `#` comments outside quotes and collecting nested scripts inside `$()` and backticks. */
 function splitShellSegments(command: string): SplitResult {
 	const segments: string[] = [];
 	const substitutions: string[] = [];
 	let current = "";
-	let quote = 0; // 0=外, 1=单引号, 2=双引号
+	let quote = 0; // 0 = outside, 1 = single quote, 2 = double quote
 	let atWordStart = true;
 
 	for (let i = 0; i < command.length; i++) {
@@ -413,7 +413,7 @@ function splitShellSegments(command: string): SplitResult {
 	return { segments, substitutions };
 }
 
-/** 将单个命令段按 shell 引号与转义拆成词列表（剥离外层引号）。 */
+/** Split one command segment into words by shell quoting and escaping (stripping the outer quotes). */
 function tokenizeSegment(segment: string): string[] {
 	const tokens: string[] = [];
 	let cur = "";
@@ -674,7 +674,7 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 	return srcs.some((src) => isNodeModulesPath(src));
 }
 
-/** 检查一条 shell 命令是否包含对 `git stash` 的调用（不误拦注释、引号普通文本与其他 git 子命令）。 */
+/** Check whether a shell command invokes `git stash` (without false positives on comments, plain quoted text or other git subcommands). */
 export function containsGitStashCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
 	// Fast path: pass immediately when the command does not even contain the `stash` token.
@@ -682,21 +682,21 @@ export function containsGitStashCommand(command: string, depth = 0): boolean {
 	return inspectShellCommand(command, depth, tokensInvokeGitStash);
 }
 
-/** 检查一条 shell 命令是否包含包管理器安装/改写依赖动作（放行 `pnpm check`/`unit`/`typecheck`/`lint`/`run` 等）。 */
+/** Check whether a shell command installs or rewrites dependencies through a package manager (allowing `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). */
 export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
 	if (!/\b(?:pnpm|pn|npm|yarn|bun)(?:\.(?:exe|cmd))?\b/i.test(command)) return false;
 	return inspectShellCommand(command, depth, tokensInvokePkgInstall);
 }
 
-/** 检查一条 shell 命令是否试图通过 `ln -s` 把 `node_modules` 整目录软链进工作区（放行指向 `/tmp` 构建目录的软链）。 */
+/** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
 export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
 	if (!/\bln(?:\.exe)?\b/i.test(command) || !/node_modules/i.test(command)) return false;
 	return inspectShellCommand(command, depth, tokensLinkWorktreeNodeModules);
 }
 
-/** 判断 `write`/`edit` 的目标路径是否落入隔离 worktree 的 `node_modules` 目录树内（`/tmp` 临时目录放行）。 */
+/** Whether the target path of `write`/`edit` falls inside the isolated worktree's `node_modules` tree (temporary `/tmp` directories are allowed). */
 export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, isolated = false): boolean {
 	const trimmed = rawPath.trim();
 	if (!trimmed) return false;
@@ -773,7 +773,7 @@ export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false, p
 	return findNearestGitRoot(cwd) !== undefined;
 }
 
-/** 判断未切入隔离 worktree 的 manager 是否正尝试直接改写 git 根仓库内的文件。 */
+/** Whether a manager that has not entered its isolated worktree is trying to rewrite files in the git root repository directly. */
 export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
 	const normalizedRaw = rawPath.trim();
 	if (!normalizedRaw) return false;
@@ -789,7 +789,7 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	return true;
 }
 
-/** 判断只读分析单（`readOnly: true`）下的 `write`/`edit` 目标路径是否落在允许的 `.pi/steward/tmp/**` 临时目录内。 */
+/** Whether the `write`/`edit` target path of a read-only analysis task (`readOnly: true`) falls inside the allowed `.pi/steward/tmp/**` temporary directory. */
 export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
 	const trimmed = rawPath.trim();
 	if (!trimmed) return false;

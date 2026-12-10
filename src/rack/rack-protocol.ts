@@ -182,21 +182,21 @@ export function waitBarrierOwnedBy(owner: string, task: { assigner?: string } | 
 	return owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 }
 
-/** 成员会话上下文压缩下发规格（控制是否加载 billion-context 扩展与 Pi 原生压缩上限）。 */
+/** Spec shipped down for member session context compaction (controls whether the billion-context extension is loaded and the Pi native compaction cap). */
 export interface MemberCompactionSpec {
 	bili?: boolean;
 	triggerRatio?: number;
 	maxTokens?: number;
 }
 
-/** 跨角色切换时的历史蒸馏指令（在原会话上另起无父根分支并完整保留历史计费条目）。 */
+/** History distillation instruction for a cross-role switch (start a parentless root branch on the original session while keeping every historical billing entry). */
 export interface RoleDistillSpec {
 	fromRole: string;
 	toRole: string;
 	inlineTokenLimit?: number;
 }
 
-/** 成员动态 `[STEWARD ACTIVE]` 状态块载荷（与 `LiveContext` 的 `FreshBlock` 对齐）。 */
+/** Payload of the member's dynamic `[STEWARD ACTIVE]` status block (aligned with `LiveContext`'s `FreshBlock`). */
 
 export interface MemberContextBlock {
 	state: string;
@@ -207,7 +207,7 @@ export interface MemberContextBlock {
 	reanchor?: boolean;
 }
 
-/** 前台发给 rack 的命令。 */
+/** Command sent by the foreground to the rack. */
 export type RackCommand =
 	| { id: string; type: "hello" }
 	| {
@@ -233,17 +233,17 @@ export type RackCommand =
 			memberCompaction?: MemberCompactionSpec;
 			initialContext?: MemberContextBlock | null;
 			roleDistill?: RoleDistillSpec;
-			/** 当前在跑任务是否为只读分析单（用于 rack 重拉时恢复任务级只读守卫）。 */
+			/** Whether the current task is a read-only analysis task (used to restore the task-level read-only guard when the rack relaunches). */
 			readOnlyTask?: boolean;
 	  }
-	/** 更新成员的动态 `[STEWARD ACTIVE]` 状态块（不落盘，由 rack 侧 LiveContext 注入）。 */
+	/** Update the member's dynamic `[STEWARD ACTIVE]` status block (not persisted; injected by the rack-side LiveContext). */
 	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }
-	/** 动态切换成员当前任务的只读分析单守卫（无需重建会话，保住前缀缓存）。 */
+	/** Toggle the read-only analysis guard of the member's current task live (no session rebuild, so the prefix cache is kept). */
 	| { id: string; type: "task-mode"; name: string; readOnly: boolean }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
-	/** 交接消息写入成员会话后才回复。 */
+	/** Reply only after the handover message has been written into the member's session. */
 	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
-	/** 追加一条通知（报告 M5）：只写会话历史，不触发模型调用。 */
+	/** Append a notification (report M5): writes session history only, no model call. */
 	| { id: string; type: "say"; name: string; text: string }
 	| { id: string; type: "abort"; name: string }
 	| { id: string; type: "release-dir"; name: string }
@@ -251,10 +251,10 @@ export type RackCommand =
 	| { id: string; type: "status"; name: string }
 	| { id: string; type: "dispose"; name: string }
 	| { id: string; type: "shutdown" }
-	/** 前台对成员同步 RPC 请求的单向响应帧（无外层 command id）。 */
+	/** One-way response frame of the foreground to a member's synchronous RPC request (no outer command id). */
 	| { type: "member_rpc_reply"; rpcId: string; ok: boolean; text: string; details?: Record<string, unknown> };
 
-/** rack 回给前台的应答。 */
+/** Reply the rack sends back to the foreground. */
 export interface RackReply {
 	id?: string;
 	type: "reply";
@@ -263,10 +263,10 @@ export interface RackReply {
 	error?: string;
 }
 
-/** rack 主动推的事件，已裁成前台需要的形状。 */
+/** Events the rack pushes proactively, already trimmed to the shape the foreground needs. */
 export type RackEvent =
 	| { kind: "text_delta"; text: string; generation?: number }
-	/** 模型请求的起止：请求开着时，静默是等网络/等首包，不判卡死。 */
+	/** Start/end of a model request: while a request is open, silence means waiting on the network/first packet and is not judged as a hang. */
 	| { kind: "request_start"; generation?: number }
 	| { kind: "request_end"; generation?: number }
 	| { kind: "tool_start"; tool: string; args?: unknown; generation?: number }
@@ -274,15 +274,15 @@ export type RackEvent =
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
 	| { kind: "waiting"; generation?: number }
-	/** 成员（主管）开启 mode="all" 汇聚等待屏障，前台据此缓冲常规完工回执。 */
+	/** The member (manager) opened a mode="all" gather-wait barrier; the foreground buffers ordinary completion receipts accordingly. */
 	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
-	/** 汇聚等待到期，前台据此刷出已缓冲回执或唤醒成员。 */
+	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
 	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled"; id?: string; text?: string; error?: string; generation?: number }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "turn_trace"; trace: TurnTracePayload; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
-	/** 前台用消息外层的成员名、代次和当前花名册决定汇报去向。 */
+	/** The foreground decides where a report goes from the message's outer member name, generation and current roster. */
 	| {
 			kind: "report";
 			generation: number;
@@ -293,16 +293,16 @@ export type RackEvent =
 			severity?: "normal" | "critical";
 			reason?: string;
 	  }
-	/** 纯对话消息（不建工单、不重激活任务状态、不挂 worktree，全员按授权范围可用）。 */
+	/** Pure conversation message (creates no task, does not reactivate task state, attaches no worktree; available to everyone within their authorization). */
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
-	/** 上级显式打回返工（重激活待验收工单并重挂原 worktree）。 */
+	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
-	/** 上级验收并结单（删除目标 `[TASKS]` 中的该任务并写报告）。 */
+	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report). */
 	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string }
-	/** manager 的派活（create_task）或招裁请求（target 为空表示 hire/fire 请求）。 */
+	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
 	| {
 			kind: "delegate";
-			/** 每次管理请求的编号。 */
+			/** Id of each management request. */
 			requestId: string;
 			generation: number;
 			target: string;
@@ -330,13 +330,13 @@ export type RackEvent =
 			}>;
 			fire?: string[];
 	  }
-	/** manager 给成员留的交接笔记。 */
+	/** Handover note a manager leaves for a member. */
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string }
-	/** manager 管理本部门主分支与直属隔离 worktree（含按需建部门分支、合入本部门主分支、拉齐上级基线及查看/清理）。 */
+	/** A manager managing its own department main branch and direct isolated worktrees (creating a department branch on demand, merging into the department main branch, syncing up to the superior baseline, listing and cleaning up). */
 	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string }
-	/** manager 读写本部门看板，或只读查看直属子部门看板。 */
+	/** A manager reading and writing its own department board, or reading a direct sub-department board read-only. */
 	| { kind: "board"; requestId: string; generation: number; content?: string; department?: string }
-	/** manager 在自身权限范围内调整本部门与直属子部门（建子部门、调动成员、任免子部门部长、解散空壳子部门）。 */
+	/** A manager adjusting its own department and direct sub-departments within its own authority (creating a sub-department, transferring members, appointing/removing a sub-department manager, dissolving an empty shell sub-department). */
 	| {
 			kind: "dept";
 			requestId: string;
@@ -347,9 +347,9 @@ export type RackEvent =
 			manager?: string;
 			members?: string[];
 	  }
-	/** 成员同步当前任务的个人执行计划快照（不重锚状态块）。 */
+	/** A member syncing the personal plan snapshot of the current task (without re-anchoring the status block). */
 	| { kind: "plan"; generation: number; taskId?: string; note?: string; steps: PlanStep[]; updatedAt: number }
-	/** manager 修改自己派出的未结单任务契约。 */
+	/** A manager revising the contract of an open task it assigned. */
 	| {
 			kind: "update_task";
 			requestId: string;
@@ -391,20 +391,20 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"update_task",
 ]);
 
-/** 在 IPC 边界校验入站 JSON 对象是否为已知的 RackEvent。 */
+/** Validate at the IPC boundary whether an inbound JSON object is a known RackEvent. */
 export function isRackEvent(value: unknown): value is RackEvent {
 	if (typeof value !== "object" || value === null) return false;
 	const kind = (value as { kind?: unknown }).kind;
 	return typeof kind === "string" && RACK_EVENT_KINDS.has(kind);
 }
 
-/** 成员侧支持同步请求-响应 RPC 的管理工具载荷联合。 */
+/** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
 	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" }
 >;
 
-/** 前台同步执行成员 RPC 后的返回载荷。
+/** Payload returned after the foreground synchronously runs a member RPC.
  *
  * On `ok:false`, `details.status` distinguishes the failure semantics: `pending` means still awaiting approval (the host accepted it); `unknown` means a wait timeout,
  * where the host may still be running or may already have persisted (result unknown, so it must not be treated as an explicit rejection to retry); absent means an explicit rejection or a pre-send failure.
@@ -415,7 +415,7 @@ export interface MemberRpcReply {
 	details?: Record<string, unknown> & { status?: "pending" | "unknown" };
 }
 
-/** 成员 RPC 等待超时的统一回执：只删本地等待项，宿主仍可能继续执行或已落盘，语义必须是「结果未知」。
+/** Unified receipt for a member RPC wait timeout: only the local wait entry is dropped while the host may still be running or may already have persisted, so the semantics must be "result unknown".
  * The body carries the original request id (so the model-visible `content` can be correlated with the request too), consistent with `details`; the timeout stays 30s.
  */
 export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): MemberRpcReply {
@@ -428,7 +428,7 @@ export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): Me
 	};
 }
 
-/** rack 推送的帧。 */
+/** Frame pushed by the rack. */
 export type RackFrame =
 	| RackReply
 	| { type: "event"; name: string; event: RackEvent }
@@ -452,10 +452,10 @@ export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
 	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 };
 
-/** 兼容旧名字：worker 的工具集就是默认工具集。 */
+/** Backwards-compatible name: worker's tool set is the default tool set. */
 export const WORKER_TOOLS = ROLE_TOOLS.worker;
 
-/** 取某个角色的工具集；未知角色一律按 worker 处理（角色是花名册里的自由字段）。 */
+/** Return the tool set of a role; unknown roles fall back to worker (role is a free-form field on the roster). */
 export function toolsForRole(role: string | undefined): string[] {
 	if (role === "manager" || role === "reviewer" || role === "planner" || role === "worker") {
 		return [...ROLE_TOOLS[role]];
@@ -463,7 +463,7 @@ export function toolsForRole(role: string | undefined): string[] {
 	return [...ROLE_TOOLS.worker];
 }
 
-/** 识别 Pi 延迟加载的外部 MCP 工具名（`mcp__<server>__<tool>`）。 */
+/** Recognize the externally loaded MCP tool name from Pi's lazy loading (`mcp__<server>__<tool>`). */
 export function isMcpToolName(name: string): boolean {
 	return /^mcp__/i.test(name);
 }
@@ -665,7 +665,7 @@ export function createSteerQueue(): {
 	};
 }
 
-/** 角色的人话说明，报错与面板用。`lang` 默认 `zh`，现有调用方输出不变。 */
+/** Human-readable description of a role, for errors and the panel. `lang` defaults to `zh`, so existing callers' output is unchanged. */
 export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
 	if (lang !== "zh") {
 		switch (role) {
@@ -695,7 +695,7 @@ export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
 	}
 }
 
-/** 全屏面板里一个成员的一行摘要。 */
+/** One-line summary of a member in the fullscreen panel. */
 export interface MemberLine {
 	name: string;
 	codename: string;
@@ -706,12 +706,12 @@ export interface MemberLine {
 	lastText?: string;
 }
 
-/** `talk` 单条消息正文最大字符数（按 `trim()` 后计）。 */
+/** Maximum characters of one `talk` message body (counted after `trim()`). */
 export const TALK_MAX_CHARS = 400;
 
 const TALK_INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
 
-/** 校验 `talk` 正文：拒绝空串/纯零宽字符与超长粘贴（代码片段、大段日志）。 */
+/** Validate a `talk` body: reject empty/zero-width-only strings and oversized pastes (code snippets, long logs). */
 export function validateTalkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
 	const text = typeof raw === "string" ? raw : String(raw ?? "");
 	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
@@ -727,10 +727,10 @@ export function validateTalkText(raw: unknown): { ok: true; text: string } | { o
 	return { ok: true, text: clean };
 }
 
-/** `rework_task` 单条打回返工要求最大字符数（按 `trim()` 后计）。 */
+/** Maximum characters of one `rework_task` rework request (counted after `trim()`). */
 export const REWORK_MAX_CHARS = 2400;
 
-/** 校验 `rework_task` 正文：允许写清完整复现条件、file:line 与回归要求，仍拒绝空串/纯零宽字符与超长原始日志粘贴。 */
+/** Validate a `rework_task` body: full reproduction conditions, file:line and regression requirements are allowed, while empty/zero-width-only strings and oversized raw log pastes are still rejected. */
 export function validateReworkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
 	const text = typeof raw === "string" ? raw : String(raw ?? "");
 	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
@@ -748,7 +748,7 @@ export function validateReworkText(raw: unknown): { ok: true; text: string } | {
 
 const BILI_EXTENSION_RE = /(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i;
 
-/** 识别用户已安装的 `billion-context`（bili）扩展（路径匹配或特征工具集匹配，兼容重命名/软链安装）。 */
+/** Recognize the user's installed `billion-context` (bili) extension (path match or signature tool-set match, tolerating renamed/symlinked installs). */
 export function isBiliExtension(ext: { path?: string; resolvedPath?: string; tools?: ReadonlyMap<string, unknown> }): boolean {
 	if (typeof ext.resolvedPath === "string" && BILI_EXTENSION_RE.test(ext.resolvedPath)) return true;
 	if (typeof ext.path === "string" && BILI_EXTENSION_RE.test(ext.path)) return true;
