@@ -48,7 +48,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 		);
 		expect(writeBlocked?.block).toBe(true);
 		expect(writeBlocked?.reason).toBe(READONLY_TASK_WRITE_BLOCK_REASON);
-		expect(writeBlocked?.reason).toContain("只读分析单");
+		expect(writeBlocked?.reason).toContain("read-only analysis ticket");
 
 		const editBlocked = checkWorktreeToolCall(
 			{ toolName: "edit", input: { path: "README.md", oldText: "a", newText: "b" } },
@@ -56,7 +56,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 			{ repoRoot: dir, role: "worker", readOnlyTask: true },
 		);
 		expect(editBlocked?.block).toBe(true);
-		expect(editBlocked?.reason).toContain("只读分析单");
+		expect(editBlocked?.reason).toContain("read-only analysis ticket");
 
 		// 符号链接逃逸：.pi/steward/tmp/escape.ts -> src/app.ts 必须被 realpath 解析后硬拦
 		if (process.platform !== "win32") {
@@ -68,7 +68,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 				{ repoRoot: dir, role: "worker", readOnlyTask: true },
 			);
 			expect(symBlocked?.block).toBe(true);
-			expect(symBlocked?.reason).toContain("只读分析单");
+			expect(symBlocked?.reason).toContain("read-only analysis ticket");
 		}
 
 		// 关闭 readOnlyTask 后（下一条写任务）恢复正常写入放行
@@ -84,7 +84,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 		expect(isReadOnlyCommand("git status && rg readOnly src/")).toBe(true);
 		expect(isReadOnlyCommand("echo bad > src/app.ts")).toBe(false);
 		expect(isReadOnlyCommand("rm -rf src/app.ts")).toBe(false);
-		expect(READONLY_TASK_BASH_BLOCK_REASON).toContain("只读分析单");
+		expect(READONLY_TASK_BASH_BLOCK_REASON).toContain("read-only analysis ticket");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

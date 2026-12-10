@@ -109,10 +109,10 @@ it("rework_task 扩容至 2400 字（去掉 Schema maxLength 走友好中文报�
 
 			const overRework = await callTool(mgrRework, "m-rw-over", { taskId: t1.taskId, text: "超".repeat(2405) });
 			expect(overRework.isError).toBe(true);
-			expect(textOf(overRework)).toContain("2405/2400 字");
+			expect(textOf(overRework)).toContain("2405/2400 chars");
 			const overTalk = await callTool(memberTalk, "m-talk-over", { target: "boss", text: "长".repeat(412) });
 			expect(overTalk.isError).toBe(true);
-			expect(textOf(overTalk)).toContain("412/400 字");
+			expect(textOf(overTalk)).toContain("412/400 chars");
 
 			// 3) Boss / Member 工具均放行 1650+ 字且 <=2400 字返工指令，并将 lastReworkText 持久化进账本；
 			//    [TASKS] Current 内联截断至 1200 字并指向 get_task，双侧 get_task 均展示全文。

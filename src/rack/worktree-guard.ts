@@ -12,39 +12,39 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
 export const WORKTREE_STASH_BLOCK_REASON =
-	"隔离 worktree 内禁止使用 `git stash`：所有并行 worktree 共用同一个仓库级 `.git/refs/stash` 栈，并发 stash/pop 会把他人改动串改到当前目录。" +
-	"安全替代：① 验证旧版 HEAD 红灯请在单条命令内用 `tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && git archive HEAD | tar -x -C \"$tmp\"` 导出到独立临时目录测试；" +
-	"② 跨步骤临时保存/恢复当前改动请写到当前隔离 worktree 内的独占未跟踪补丁文件（测试完删除），避免固定 `/tmp` 路径在多成员并发下撞名或跨沙箱命令丢失。";
+	"Isolated worktrees must not run `git stash`: every parallel worktree shares the same repo-level `.git/refs/stash` stack, so concurrent stash/pop drags other people's changes into the current directory." +
+	"Safe alternatives: (1) to check that an older HEAD fails, export it inside one command — `tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && git archive HEAD | tar -x -C \"$tmp\"` — and test in that throwaway directory; " +
+	"(2) to save/restore your own changes across steps, write them to a private untracked patch file inside the current isolated worktree (delete it after testing), instead of a fixed `/tmp` path that collides across concurrent members or is lost between sandboxed commands.";
 
 export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
-	"隔离 worktree 内禁止执行包管理器安装/改写依赖命令（如 `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install` 等）：" +
-	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`（非只读挂载，严禁修改其内容），直接运行 `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` 或 `./node_modules/.bin/*` 即可；" +
-	"确需增删依赖或重建 `node_modules` 时，请提交报告由 boss 在主仓库统一处理。";
+	"Isolated worktrees must not run package-manager commands that install or rewrite dependencies (e.g. `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install`): " +
+	"steward already maps a shared symlink view `node_modules` when creating the worktree (not a read-only mount, so never write into it); just run `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` or `./node_modules/.bin/*` directly. " +
+	"If dependencies genuinely must be added, removed, or `node_modules` rebuilt, submit a report so boss handles it in the main repository.";
 
 export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
-	"禁止将主仓 `node_modules`（或 `.pnpm`）整目录软链进当前工作树或 `/tmp` 校验目录（如 `ln -s .../node_modules ...`）：" +
-	"包管理器会顺着整目录软链改写主仓 `.pnpm/node_modules` 提升软链，临时目录删除后会导致主仓依赖全线悬空断链。" +
-	"steward 创建 worktree 时已自动映射共享软链视图 `node_modules`，直接使用当前目录即可；若需在 `/tmp` 自建只读校验目录，请按包逐项软链（跳过 `.pnpm` 与 `.pnpm-workspace-state-v1.json`）或通过 `NODE_PATH` 引用。";
+	"Do not symlink the whole main-repo `node_modules` (or `.pnpm`) directory into the current worktree or a `/tmp` verification directory (e.g. `ln -s .../node_modules ...`): " +
+	"the package manager follows such directory symlinks and rewrites the main repo's `.pnpm/node_modules` hoisted links, so removing the temp directory strands every main-repo dependency. " +
+	"steward already maps a shared symlink view `node_modules` when creating the worktree — just use the current directory; if you need a read-only verification directory under `/tmp`, symlink each package individually (skipping `.pnpm` and `.pnpm-workspace-state-v1.json`) or reference it via `NODE_PATH`.";
 
 export const WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON =
-	"隔离 worktree 内禁止直接写入或编辑 `node_modules` 下的文件：worktree 中的 `node_modules` 条目是指向主仓的共享软链（并非内核只读挂载），写入会穿透污染主仓依赖。" +
-	"只读检查与运行 `./node_modules/.bin/*` 照常可用；如需临时测试夹具，请写在当前隔离 worktree 内的临时目录（交卷前清理）或在单条命令内用 `mktemp -d` 创建独立目录。";
+	"Do not write or edit files under `node_modules` inside an isolated worktree: its entries are shared symlinks into the main repository (not a kernel read-only mount), so writes go straight through and pollute main-repo dependencies." +
+	"Read-only inspection and running `./node_modules/.bin/*` still work; for temporary test fixtures use a temp directory inside the current isolated worktree (clean it up before reporting) or create one with `mktemp -d` inside a single command.";
 
 export const WORKTREE_OUTSIDE_WRITE_BLOCK_REASON =
-	"隔离 worktree 内禁止使用 `write`/`edit` 直接改写主仓库根路径或其他任务 worktree 下的文件：当前任务运行在隔离工作树中，越界写入会污染主目录且使隔离目录丢失改动。" +
-	"请改用相对路径或当前隔离 worktree 目录内的绝对路径写入（临时补丁或测试夹具也优先放在当前隔离目录并在交卷前清理，避免多人共享固定 `/tmp` 文件名互踩）。";
+	"Inside an isolated worktree, `write`/`edit` must not target the main repository root or files under another task's worktree: this task runs in an isolated worktree, so writing outside pollutes the main directory and strands the change in an isolated copy." +
+	"Use relative paths, or absolute paths inside the current isolated worktree (also prefer the current isolated directory for temporary patches and test fixtures, cleaning up before reporting, so concurrent members do not trip over shared `/tmp` file names).";
 
 export const MANAGER_ROOT_WRITE_BLOCK_REASON =
-	"部门部长尚未切入本部门主分支隔离 worktree，禁止直接 `write`/`edit` 根仓库主目录（防止多部长并发互踩）：" +
-	"如需动手修改文件，请先调用 `worktree({ action: \"init\" })` 建立本部门主分支并切入部门 worktree，或将修改委派给 `worker`。";
+	"The department manager has not entered this department's main-branch isolated worktree yet, so `write`/`edit` on the repository root is blocked (concurrent managers would overwrite each other):" +
+	"to change files, first call `worktree({ action: \"init\" })` to create the department main branch and enter the department worktree, or delegate the change to a `worker`.";
 
 export const READONLY_TASK_WRITE_BLOCK_REASON =
-	"当前任务为只读分析单（readOnly: true），禁止修改仓库文件（仅允许在 `.pi/steward/tmp/` 下写入临时设计稿或验证产物）。" +
-	"如需改动仓库代码，请向派活人说明并另派普通写任务。";
+	"This task is a read-only analysis ticket (readOnly: true); repository files must not be modified (only temporary design notes or verification artifacts under `.pi/steward/tmp/` are allowed)." +
+	"If repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 export const READONLY_TASK_BASH_BLOCK_REASON =
-	"当前任务为只读分析单（readOnly: true），禁止通过 shell 执行写入/修改仓库文件的命令。" +
-	"请改用只读查询命令（如 `git log`/`git diff`/`rg`/`cat`/`ls`），如需落盘设计稿请用 `write` 写入 `.pi/steward/tmp/`；如需改动仓库代码，请向派活人说明并另派普通写任务。";
+	"This task is a read-only analysis ticket (readOnly: true); shell commands that write or modify repository files are blocked." +
+	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `.pi/steward/tmp/`; if repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";

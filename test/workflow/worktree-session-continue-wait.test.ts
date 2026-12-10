@@ -264,9 +264,9 @@ it("wait：真 rack 拒绝空等，阻塞汇报后收到消息或到期才续跑
 			finish = "tool_calls";
 		} else {
 			delta = {
-				content: text.includes("无需 wait")
+				content: text.includes("no need to wait")
 					? "空等被拒"
-					: text.includes("等待到期")
+					: text.includes("Wait expired")
 						? "到期后完成"
 						: text.includes("补充条件")
 							? "收到后完成"

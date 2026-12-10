@@ -3,9 +3,11 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, st
 import { join, resolve } from "node:path";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
+import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import {
 	isRackEvent,
+	memberLanguageOf,
 	type MemberCompactionSpec,
 	type MemberContextBlock,
 	type MemberRpcPayload,
@@ -158,9 +160,136 @@ export const rackRuntime = {
  * `reason` 由调用方给出**已核实**的原因：只有构建期字段真读到 `false` 才能说
  * `node_use_amaro=false`；靠子进程报错行判出来的情形字段可能根本没读到，不能编造它的值。
  */
-export function typeScriptEnvironmentHint(reason = "在编译期没有启用 TypeScript 擦除支持"): string {
-	return `Node.js ${process.version}（${process.execPath}）${reason}，无法直接运行 rack 源码；请改用官方 Node.js ≥22.19.0 / 24.x（或发行版的完整构建），或改用 tsc 编译后的 rack.js 运行`;
+export function typeScriptEnvironmentHint(reason: BilingualText = ENV_HINT_DEFAULT, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `Node.js ${process.version} (${process.execPath}) ${reason.en}; the rack source cannot be run directly - use the official Node.js >=22.19.0 / 24.x (or a distribution's full build), or run the rack.js produced by tsc`,
+		zh: `Node.js ${process.version}（${process.execPath}）${reason.zh}，无法直接运行 rack 源码；请改用官方 Node.js ≥22.19.0 / 24.x（或发行版的完整构建），或改用 tsc 编译后的 rack.js 运行`,
+	});
 }
+
+function hintCannotStart(name: string, failure: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `rack ${name} cannot start: ${failure}`,
+		zh: `rack ${name} 无法启动：${failure}`,
+	});
+}
+
+function hintCrashLogNote(summary: string, logFile: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `${summary} (crash log: ${logFile})`,
+		zh: `${summary}（崩溃日志：${logFile}）`,
+	});
+}
+
+function hintCrashLogSuffix(logFile: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: ` (crash log: ${logFile})`,
+		zh: `（崩溃日志：${logFile}）`,
+	});
+}
+
+function hintRespawnExhausted(name: string, attempts: number, headline: string | undefined, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `rack ${name}: ${attempts} consecutive respawns failed; automatic retry is disabled${headline ? ` (${headline})` : ""}`,
+		zh: `rack ${name}: 连续 ${attempts} 次重拉失败，不再自动重试${headline ? `（${headline}）` : ""}`,
+	});
+}
+
+function hintProtocolFrameCorrupt(name: string, message: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `rack ${name} received an unparsable protocol frame (${message})`,
+		zh: `rack ${name} 收到无法解析的协议帧（${message}）`,
+	});
+}
+
+function hintExitUnconfirmed(name: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `rack ${name} did not confirm exit`,
+		zh: `rack ${name} 未确认退出`,
+	});
+}
+
+function hintStaleDirReleaseFailed(member: string, stale: string, message: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `member ${member}'s isolated directory ${stale} is unusable, and releasing the old session failed: ${message}`,
+		zh: `成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${message}`,
+	});
+}
+
+function hintStaleDirWhy(staleExists: boolean, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: staleExists ? "exists but its git worktree metadata is stale" : "no longer exists",
+		zh: staleExists ? "存在但 git worktree 元数据已失效" : "已不存在",
+	});
+}
+
+function hintTaskStopped(name: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: `${name}'s task has stopped`,
+		zh: `${name} 的任务已停止`,
+	});
+}
+
+/** 崩溃摘要尾巴上的 cwd 提示：zh 沿用原文的全角括号（en 用半角，避免英文里混全角标点）。 */
+function hintCwdNote(cwd: string, lang?: StewardLanguage): string {
+	return pickLang(lang, {
+		en: ` (cwd: ${cwd})`,
+		zh: `（cwd: ${cwd}）`,
+	});
+}
+
+/** 拒绝回落到根主目录起会话：`why` 由调用方先按同一语种取好（见 `hintStaleDirWhy`）。 */
+function hintStaleDirRefusal(
+	member: string,
+	stale: string,
+	why: string,
+	cwd: string,
+	lang?: StewardLanguage,
+): string {
+	return pickLang(lang, {
+		en: `member ${member}'s isolated directory ${stale} ${why}: refusing to fall back to the project root ${cwd} for a session (to avoid writing the root main branch); rebuild the worktree, call setMemberDir again, then dispatch`,
+		zh: `成员 ${member} 的隔离目录 ${stale} ${why}：拒绝回落到项目主目录 ${cwd} 启动会话（避免误写根主分支），请重建 worktree 后重新 setMemberDir 再派活`,
+	});
+}
+
+/** `typeScriptEnvironmentHint` 的缺省原因（构建期字段没读到时的说法）。 */
+export const ENV_HINT_DEFAULT: BilingualText = {
+	en: "TypeScript type stripping support is not enabled at compile time",
+	zh: "在编译期没有启用 TypeScript 擦除支持",
+};
+
+/** 构建期字段真读到 `false` 时才敢点名的原因。 */
+export const ENV_HINT_BUILD: BilingualText = {
+	en: "TypeScript type stripping support is not enabled at compile time (node_use_amaro=false)",
+	zh: "在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）",
+};
+
+/** 人类可见文案的语种：宿主/子进程都拿不到 runtime 配置，沿用 rack 侧盘上口径（读不到按 en）。 */
+function langAt(stewardRoot: string | undefined, cwd: string): StewardLanguage {
+	return memberLanguageOf(stewardRoot ?? join(cwd, ".pi", "steward"));
+}
+
+/**
+ * host.ts 的人类可见文案清单（en/zh 两版）。
+ *
+ * 口径：zh 一律取迁移前 `e594474:src/rack/host.ts` 的原文逐字，en 是现行英文，`lang` 缺省按 en。
+ * 模型可见的 RPC 回执（`replyMemberRpc` 的 `text`）**不在本表**，仍为英文单语。
+ * 抽成表是为了让测试能逐条覆盖「en 零 CJK + zh 与原文逐字一致」。
+ */
+export const HOST_HUMAN_TEXT = {
+	typeScriptEnvironmentHint,
+	cannotStart: hintCannotStart,
+	crashLogNote: hintCrashLogNote,
+	crashLogSuffix: hintCrashLogSuffix,
+	cwdNote: hintCwdNote,
+	respawnExhausted: hintRespawnExhausted,
+	protocolFrameCorrupt: hintProtocolFrameCorrupt,
+	exitUnconfirmed: hintExitUnconfirmed,
+	staleDirReleaseFailed: hintStaleDirReleaseFailed,
+	staleDirWhy: hintStaleDirWhy,
+	staleDirRefusal: hintStaleDirRefusal,
+	taskStopped: hintTaskStopped,
+} as const;
 
 /**
  * 子进程是否真的因「本机 Node 缺 TypeScript 擦除」而退出（这类失败重拉多少次都一样）。
@@ -328,6 +457,11 @@ export class RackProcess {
 	private readonly entryOverride: string | undefined;
 	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
 	private readonly stewardRoot: string | undefined;
+	/** 人类可见文案的语种（spawn 帧/告警都是人看的）：跟着任务现场配置走，读不到按 en。 */
+	private get lang(): StewardLanguage {
+		return langAt(this.stewardRoot, this.cwd);
+	}
+
 	/** 本 rack 设计的并发成员容量，用于按比例透传 `PI_CODEMODE_MAX_WORKERS`。 */
 	private readonly rackSize: number;
 	/** 员工会话上下文压缩配置。 */
@@ -458,7 +592,7 @@ export class RackProcess {
 		if (this.disposed) throw new Error(`rack ${this.name} is closed`);
 		if (this.isUp) return;
 		// 环境缺能力时只报一次：上一次抛出的提示已经交给上层，再刷也不会变好。
-		if (this.environmentFailure) throw new Error(`rack ${this.name} 无法启动：${this.environmentFailure}`);
+		if (this.environmentFailure) throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
 		// 真有一个进程要拉起来了：之前排队的退避重拉作废（否则起来后又多拉一个）。
 		this.clearRespawnTimer();
 		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
@@ -468,8 +602,8 @@ export class RackProcess {
 		// 环境缺 TypeScript 擦除时，源码入口连 spawn 都不用试：先给出能照做的修法。
 		// 这里能说 `node_use_amaro=false`：`typescriptSupported()` 只在构建期字段真读到 false 时才否定。
 		if (source && !rackRuntime.typescriptSupported()) {
-			this.environmentFailure = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
-			throw new Error(`rack ${this.name} 无法启动：${this.environmentFailure}`);
+			this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_BUILD, this.lang);
+			throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
 		}
 		const entry = this.entryOverride ?? (source ? join(dir, "rack.ts") : join(dir, "rack.js"));
 		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
@@ -533,16 +667,17 @@ export class RackProcess {
 			// 只在源码直跑、且**非零退出 + Node 完整报错行**时成立：编译版的普通错误、成功进程
 			// 启动提示里提到这个错误码，都必须照常重拉。字段值未必读到，提示不编造 `node_use_amaro`。
 			const unsupported = this.sourceEntry && typeScriptUnsupportedEvidence(stderrTail, code);
-			if (unsupported) this.environmentFailure = typeScriptEnvironmentHint();
+			if (unsupported) this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_DEFAULT, this.lang);
+			const cwdNote = hintCwdNote(this.cwd, this.lang);
 			const baseReason = spawnError
-				? `rack ${this.name} spawn failed: ${spawnError.message}（cwd: ${this.cwd}）`
-				: `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})（cwd: ${this.cwd}）`;
+				? `rack ${this.name} spawn failed: ${spawnError.message}${cwdNote}`
+				: `rack ${this.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})${cwdNote}`;
 			const headline = spawnError ? undefined : extractErrorHeadline(stderrTail);
 			const wasSpawned = [...this.spawned];
 			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
 			// 环境不兼容时要让人看到「怎么修」，而不只是退出码与堆栈首行。
 			const summary = unsupported
-				? `rack ${this.name} 无法启动：${this.environmentFailure}`
+				? hintCannotStart(this.name, this.environmentFailure ?? "", this.lang)
 				: headline
 					? `${baseReason}: ${headline}`
 					: baseReason;
@@ -559,7 +694,7 @@ export class RackProcess {
 						summary,
 						detail: stderrTail || undefined,
 					});
-			const reason = logFile ? `${summary}（崩溃日志：${logFile}）` : summary;
+			const reason = logFile ? hintCrashLogNote(summary, logFile, this.lang) : summary;
 			this.failAll(reason);
 			// 新进程对旧会话一无所知：作废本代 spawn 记录，稍后按 session 文件重放。
 			this.spawned.clear();
@@ -614,7 +749,7 @@ export class RackProcess {
 				detail: stderrTail || undefined,
 				error,
 			});
-			const suffix = logFile ? `（崩溃日志：${logFile}）` : "";
+			const suffix = logFile ? hintCrashLogSuffix(logFile, this.lang) : "";
 			this.failAll(`rack ${this.name}: ${error.message}${suffix}`);
 		});
 	}
@@ -792,7 +927,7 @@ export class RackProcess {
 		this.respawnFailures = lived >= RESPAWN_HEALTHY_MS ? 0 : this.respawnFailures + 1;
 		if (this.respawnFailures > RESPAWN_MAX_ATTEMPTS) {
 			const headline = extractErrorHeadline(this.lastStderr);
-			const summary = `rack ${this.name}: 连续 ${RESPAWN_MAX_ATTEMPTS} 次重拉失败，不再自动重试${headline ? `（${headline}）` : ""}`;
+			const summary = hintRespawnExhausted(this.name, RESPAWN_MAX_ATTEMPTS, headline, this.lang);
 			const logFile = appendCrashLog({
 				source: "rack-respawn-exhausted",
 				cwd: this.cwd,
@@ -801,7 +936,7 @@ export class RackProcess {
 				summary,
 				detail: this.lastStderr || undefined,
 			});
-			this.fireCrash(logFile ? `${summary}（崩溃日志：${logFile}）` : summary, [...this.assigned]);
+			this.fireCrash(logFile ? hintCrashLogNote(summary, logFile, this.lang) : summary, [...this.assigned]);
 			return;
 		}
 		if (this.respawnFailures <= 1) {
@@ -865,7 +1000,7 @@ export class RackProcess {
 					cwd: this.cwd,
 					rack: this.name,
 					members: [...this.assigned],
-					summary: `rack ${this.name} 收到无法解析的协议帧（${(error as Error).message}）`,
+					summary: hintProtocolFrameCorrupt(this.name, (error as Error).message, this.lang),
 					detail: line.slice(0, 400),
 				});
 			}
@@ -895,7 +1030,7 @@ export class RackProcess {
 			const request = frame.request as MemberRpcPayload;
 			const handler = this.rpcHandler;
 			if (!handler) {
-				this.replyMemberRpc(rpcId, { ok: false, text: "前台尚未注册成员 RPC 处理器" });
+				this.replyMemberRpc(rpcId, { ok: false, text: "the foreground has not registered a member RPC handler" });
 				return;
 			}
 			void handler(session, request)
@@ -903,7 +1038,7 @@ export class RackProcess {
 					this.replyMemberRpc(rpcId, reply);
 				})
 				.catch((error) => {
-					this.replyMemberRpc(rpcId, { ok: false, text: `请求执行异常：${(error as Error).message}` });
+					this.replyMemberRpc(rpcId, { ok: false, text: `request execution failed: ${(error as Error).message}` });
 				});
 			return;
 		}
@@ -1115,7 +1250,7 @@ export class RackProcess {
 				const force = setTimeout(() => this.killChildTree(child), 2_000);
 				const deadline = setTimeout(() => {
 					child.off("exit", onExit);
-					reject(new Error(`rack ${this.name} 未确认退出`));
+					reject(new Error(hintExitUnconfirmed(this.name, this.lang)));
 				}, 4_000);
 				child.once("exit", onExit);
 				if (child.stdin && !child.stdin.writableEnded) child.stdin.end('{"type":"shutdown"}\n');
@@ -1454,7 +1589,7 @@ export class RackPool implements Host {
 			}
 			return this.memberRpcHandler
 				? this.memberRpcHandler(session, request)
-				: Promise.resolve({ ok: false, text: "前台尚未注册成员 RPC 处理器" });
+				: Promise.resolve({ ok: false, text: "the foreground has not registered a member RPC handler" });
 		});
 		rack.onEvent((session, event) => {
 			if (event.kind === "agent_start") {
@@ -1566,11 +1701,11 @@ export class RackPool implements Host {
 			try {
 				await rack.releaseDir(member);
 			} catch (error) {
-				this.options.onWarning?.(`成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${(error as Error).message}`);
+				this.options.onWarning?.(hintStaleDirReleaseFailed(member, stale, (error as Error).message, langAt(this.options.stewardRoot, this.options.cwd)));
 				throw error;
 			}
-			const why = existsSync(stale) ? "存在但 git worktree 元数据已失效" : "已不存在";
-			const message = `成员 ${member} 的隔离目录 ${stale} ${why}：拒绝回落到项目主目录 ${this.options.cwd} 启动会话（避免误写根主分支），请重建 worktree 后重新 setMemberDir 再派活`;
+			const lang = langAt(this.options.stewardRoot, this.options.cwd);
+			const message = hintStaleDirRefusal(member, stale, hintStaleDirWhy(existsSync(stale), lang), this.options.cwd, lang);
 			this.options.onWarning?.(message);
 			throw new Error(message);
 		}
@@ -2017,7 +2152,7 @@ export class RackPool implements Host {
 
 	async abort(name: string): Promise<void> {
 		// 也撤销尚在等待会话建立的通知和交接，避免停活后立即开新回合。
-		this.promptPermits.get(name)?.abort(new Error(`${name} 的任务已停止`));
+		this.promptPermits.get(name)?.abort(new Error(hintTaskStopped(name, langAt(this.options.stewardRoot, this.options.cwd))));
 		this.promptPermits.delete(name);
 		const rack = this.racks.get(this.memberRack.get(name) ?? "");
 		if (!rack?.isUp) return;

@@ -413,7 +413,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				return "";
 			};
 			const talkRes = await rt.sendTalk("boss", "w1", "\u200b\u200d");
-			expect(!talkRes.ok && talkRes.message.includes("不能为空"), `sendTalk 应拒绝纯零宽输入：${JSON.stringify(talkRes)}`).toBeTruthy();
+			expect(!talkRes.ok && talkRes.message.includes("must not be empty"), `sendTalk 应拒绝纯零宽输入：${JSON.stringify(talkRes)}`).toBeTruthy();
 			rt.focusOn("w1");
 			rt.tracker.begin("w1", task.taskId);
 			rt.tracker.observe("w1", { kind: "waiting" });

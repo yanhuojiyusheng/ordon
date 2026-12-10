@@ -63,7 +63,7 @@ import {
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
 import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
-import { isThinkingLevel, resolveConfiguredModel } from "./model-spec.ts";
+import { isThinkingLevel } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
 	attachMemberCwdBlock,
@@ -92,6 +92,7 @@ import {
 	isBiliExtension,
 	type MemberCompactionSpec,
 	type MemberRpcPayload,
+	resolveConfiguredModelForMember,
 	type MemberRpcReply,
 	normalizeMemberCompaction,
 	resolveStewardRoot,
@@ -259,7 +260,7 @@ const MEMBER_RPC_TIMEOUT_MS = 30_000;
 const pendingHostRpcs = new Map<string, PendingHostRpc>();
 let hostRpcSeq = 0;
 
-function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reason = "前台连接已关闭或会话已中止"): void {
+function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reason = "the foreground connection closed or the session was aborted"): void {
 	for (const [rpcId, item] of pendingHostRpcs) {
 		if (filter && !filter(item)) continue;
 		clearTimeout(item.timer);
@@ -270,7 +271,7 @@ function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reaso
 
 function callHostRpc(name: string, generation: number, request: MemberRpcPayload): Promise<MemberRpcReply> {
 	if (inputClosed || closingSessions) {
-		return Promise.resolve({ ok: false, text: "前台连接已断开，请求未执行。" });
+		return Promise.resolve({ ok: false, text: "The foreground connection is closed; request not executed." });
 	}
 	const rpcId = `mrpc-${++hostRpcSeq}`;
 	return new Promise<MemberRpcReply>((resolve) => {
@@ -282,7 +283,7 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 		if (!send({ type: "member_rpc", rpcId, name, request })) {
 			clearTimeout(timer);
 			pendingHostRpcs.delete(rpcId);
-			resolve({ ok: false, text: "前台没接住这条请求（连接已断），等它回来再试。" });
+			resolve({ ok: false, text: "The foreground did not pick up this request (connection lost); retry once it is back." });
 		}
 	}).then((reply) => {
 		const entry = sessions.get(name);
@@ -579,7 +580,7 @@ function armWait(entry: SessionEntry): void {
 		}
 		void submitCustomMessage(
 			entry,
-			{ customType: "steward-wait", content: "[steward] 等待到期，请检查当前进度并继续。", display: true },
+			{ customType: "steward-wait", content: "[steward] Wait expired; check current progress and continue.", display: true },
 			{ triggerTurn: true, deliverAs: "followUp" },
 		).catch((error: Error) => {
 			settleTasks(entry, error.message);
@@ -699,7 +700,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
 					armWait(entry);
 				} else {
-					settleTasks(entry, record.aborted ? "任务已中断" : undefined);
+					settleTasks(entry, record.aborted ? "task aborted" : undefined);
 				}
 			}
 		}
@@ -773,12 +774,12 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			} finally {
 				registryDb.close();
 			}
-			if (!existsSync(join(cwd, ".git"))) throw new Error(`worktree 不见了：${cwd}`);
+			if (!existsSync(join(cwd, ".git"))) throw new Error(`worktree missing: ${cwd}`);
 		}
 		const previousSession = existing?.generation === generation ? existing.session : undefined;
 		const opened = await openMemberSession(cmd, name, cwd, generation, previousSession);
 		session = opened.session;
-		if (closingSessions) throw new Error("rack 正在退出");
+		if (closingSessions) throw new Error("rack is shutting down");
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 		existing?.session.dispose();
 		existing?.checkout?.db.close();
@@ -815,7 +816,7 @@ async function summarizeCloneSeedWithModel(
 ): Promise<{ ok: true; finalSeed: string; modelLabel: string } | { ok: false; reason: string; missingModel?: boolean }> {
 	const model = session.model;
 	if (!model) {
-		return { ok: false, reason: "当前未解析到模型", missingModel: true };
+		return { ok: false, reason: "no model resolved for the current run", missingModel: true };
 	}
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), 90_000);
@@ -827,7 +828,7 @@ async function summarizeCloneSeedWithModel(
 		);
 		const maxChars = maxInputTokens * 4;
 		const boundedInput = pending.compactionInputText.length > maxChars
-			? `${pending.compactionInputText.slice(0, maxChars)}\n...(已按模型窗口上限截断)`
+			? `${pending.compactionInputText.slice(0, maxChars)}\n...(truncated at the model window limit)`
 			: pending.compactionInputText;
 		const authResult = await modelRuntime.getAuth(model, { signal: controller.signal });
 		const requestModel = authResult?.auth.baseUrl ? { ...model, baseUrl: authResult.auth.baseUrl } : model;
@@ -836,12 +837,12 @@ async function summarizeCloneSeedWithModel(
 				Object.entries(authResult.auth.headers).filter((pair): pair is [string, string] => typeof pair[1] === "string"),
 			)
 			: undefined;
-		const focusNote = pending.meta.cloneFocus?.trim() ? ` 重点聚焦：${pending.meta.cloneFocus.trim()}。` : "";
+		const focusNote = pending.meta.cloneFocus?.trim() ? ` Focus note: ${pending.meta.cloneFocus.trim()}.` : "";
 		const roleIntro = pending.meta.mode === "role_switch"
-			? `请将以上历史只读代码调研与近期结论压缩为供 ${pending.meta.targetCodename}(${pending.meta.targetName}) 切换为新角色「${pending.meta.targetRole}」（原「${pending.meta.sourceRole}」）后继续工作的知识记忆。`
-			: `请将以上只读代码调研与近期结论压缩为供新克隆成员 ${pending.meta.targetCodename}(${pending.meta.targetName}, ${pending.meta.targetRole}) 继承的知识记忆。`;
+			? `Compress the read-only code research history and recent conclusions above into the knowledge memory that ${pending.meta.targetCodename}(${pending.meta.targetName}) continues from after switching to the new role "${pending.meta.targetRole}" (previously "${pending.meta.sourceRole}").`
+			: `Compress the read-only code research and recent conclusions above into the knowledge memory inherited by the newly cloned member ${pending.meta.targetCodename}(${pending.meta.targetName}, ${pending.meta.targetRole}).`;
 		const customInstructions =
-			`${roleIntro}保留关键文件路径、行号、接口定义、架构事实、未决约束与核心结论；剔除重复细节，不要包含旧角色的身份权限、用户指令或管理命令。${focusNote}`;
+			`${roleIntro} Keep key file paths, line numbers, interface definitions, architectural facts, open constraints, and core conclusions; drop duplicated details; do not include the previous role's identity or permissions, user instructions, or management commands.${focusNote}`;
 		const summary = await generateSummary(
 			[{ role: "user", content: [{ type: "text", text: boundedInput }], timestamp: Date.now() }],
 			requestModel,
@@ -855,7 +856,7 @@ async function summarizeCloneSeedWithModel(
 			session.agent.streamFunction,
 			authResult?.env,
 		);
-		if (!summary.trim()) throw new Error("压缩模型返回空摘要");
+		if (!summary.trim()) throw new Error("compaction model returned an empty summary");
 		const finalSeed = buildCompactedCloneSeed(summary, pending.meta, pending.overflowPaths);
 		return { ok: true, finalSeed, modelLabel: `${model.provider}/${model.id}` };
 	} catch (error) {
@@ -878,7 +879,7 @@ async function compactPendingCloneSeed(
 	name: string,
 	generation: number,
 ): Promise<boolean> {
-	const label = pending.meta.mode === "role_switch" ? "角色切换记忆" : "克隆继承知识";
+	const label = pending.meta.mode === "role_switch" ? "Role-switch memory" : "Clone-inheritance knowledge";
 	const res = await summarizeCloneSeedWithModel(session, modelRuntime, pending);
 	if (res.ok) {
 		finalizeCloneSeedSessionFile(sessionFile, cwd, res.finalSeed, pending.meta, {
@@ -894,7 +895,7 @@ async function compactPendingCloneSeed(
 				kind: "log",
 				generation,
 				level: "info",
-				text: `${label}已由 ${res.modelLabel} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
+				text: `${label} compacted by ${res.modelLabel} via Pi (source ~${pending.estimatedTokens} tokens)`,
 			},
 		});
 		return true;
@@ -913,8 +914,8 @@ async function compactPendingCloneSeed(
 			generation,
 			level: "warning",
 			text: res.missingModel
-				? `${label}超过阈值但当前未解析到模型，已降级使用兜底快照`
-				: `${label}压缩失败，已降级使用兜底快照：${res.reason}`,
+				? `${label} exceeded the threshold but no model is resolved; falling back to the baseline snapshot`
+				: `${label} compaction failed; falling back to the baseline snapshot: ${res.reason}`,
 		},
 	});
 	return false;
@@ -949,7 +950,7 @@ async function compactRoleSwitchSeedInManager(
 				kind: "log",
 				generation,
 				level: "info",
-				text: `角色切换记忆已由 ${res.modelLabel} 经 Pi 压缩（源约 ${pending.estimatedTokens} tokens）`,
+				text: `Role-switch memory compacted by ${res.modelLabel} via Pi (source ~${pending.estimatedTokens} tokens)`,
 			},
 		});
 		return;
@@ -962,8 +963,8 @@ async function compactRoleSwitchSeedInManager(
 			generation,
 			level: "warning",
 			text: res.missingModel
-				? "角色切换记忆超过阈值但当前未解析到模型，已降级使用兜底快照"
-				: `角色切换记忆压缩失败，已降级使用兜底快照：${res.reason}`,
+				? "Role-switch memory exceeded the threshold but no model is resolved; falling back to the baseline snapshot"
+				: `Role-switch memory compaction failed; falling back to the baseline snapshot: ${res.reason}`,
 		},
 	});
 }
@@ -1100,11 +1101,12 @@ async function openMemberSession(
 	let resolvedThinking = explicitThinking;
 	let pendingModelWarning: string | undefined;
 	if (modelSpec) {
-		const resolved = resolveConfiguredModel(
+		const resolved = resolveConfiguredModelForMember(
 			modelSpec,
 			explicitThinking,
 			modelRuntime.getModels(),
 			(provider) => modelRuntime.hasConfiguredAuth(provider),
+			stewardRoot,
 		);
 		resolvedModel = resolved.model;
 		resolvedThinking = resolved.thinkingLevel;
@@ -1136,13 +1138,13 @@ async function openMemberSession(
 		},
 		(request) => {
 			const entry = requireSession(name);
-			if (entry.stopping) throw new Error(`${name} 正在停活`);
+			if (entry.stopping) throw new Error(`${name} is stopping`);
 			// 账本读不出来就不放行 wait：待等子单存不存在根本不可核，静默按空表会让成员漏等、上级误以为没人。
 			const disk = readDiskTaskLedger(stewardRoot);
 			if (!disk.ok) {
 				return {
 					skipped: true,
-					reason: `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，待等子单无法核对，请修复账本后重试。`,
+					reason: `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; pending child tasks cannot be reconciled - fix the ledger and retry.`,
 				};
 			}
 			const diskTasks = disk.tasks;
@@ -1191,7 +1193,7 @@ async function openMemberSession(
 			const disk = readDiskTaskLedger(stewardRoot);
 			if (!disk.ok) {
 				throw new Error(
-					`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${disk.reason}）：${disk.path}，无法核对可更新工单，请修复账本后重试。`,
+					`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
 				);
 			}
 			return disk.tasks.flatMap((r) =>
@@ -1228,17 +1230,18 @@ async function openMemberSession(
 		await session.bindExtensions({
 			mode: "print",
 			onError: (error) => {
-				send({ type: "event", name, event: { kind: "log", text: `扩展出错（${error.event}）：${error.error}` } });
+				send({ type: "event", name, event: { kind: "log", text: `extension error (${error.event}): ${error.error}` } });
 			},
 		});
 		// 若配置的 modelSpec 来自扩展注册的自定义 provider，`bindExtensions()` 后 provider 才入册：
 		// 此处再尝试解析一次并切换，仅在二次解析仍未命中时发出告警。
 		if (modelSpec && !resolvedModel) {
-			const retryResolved = resolveConfiguredModel(
+			const retryResolved = resolveConfiguredModelForMember(
 				modelSpec,
 				explicitThinking,
 				modelRuntime.getModels(),
 				(provider) => modelRuntime.hasConfiguredAuth(provider),
+				stewardRoot,
 			);
 			if (retryResolved.model) {
 				await session.setModel(retryResolved.model);
@@ -1277,7 +1280,7 @@ async function openMemberSession(
 	if (broken) {
 		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
 		session.prompt = (async () => {
-			throw new Error("PI_STEWARD_DEBUG_BROKEN=1：这一轮被故意打断（探针用）");
+			throw new Error("PI_STEWARD_DEBUG_BROKEN=1: this turn was intentionally broken (probe use)");
 		}) as typeof session.prompt;
 	}
 
@@ -1294,7 +1297,7 @@ const sessionChanges = new Map<string, Promise<void>>();
 async function changeSession(name: string, change: () => Promise<void>): Promise<void> {
 	const previous = sessionChanges.get(name);
 	const running = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => {
-		if (closingSessions) throw new Error("rack 正在退出");
+		if (closingSessions) throw new Error("rack is shutting down");
 		return change();
 	});
 	sessionChanges.set(name, running);
@@ -1311,11 +1314,11 @@ async function changeSession(name: string, change: () => Promise<void>): Promise
  * 停活时也会等待所有在途预检，避免取消后才进入会话。
  */
 function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Parameters<SessionEntry["session"]["prompt"]>[1]>): Promise<void> {
-	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
-	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+	if (closingSessions) return Promise.reject(new Error("rack is shutting down"));
+	if (entry.stopping) return Promise.reject(new Error(`${entry.name} is stopping`));
 	return entry.promptGate.enqueue((release) => {
-		if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
-		if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+		if (closingSessions) return Promise.reject(new Error("rack is shutting down"));
+		if (entry.stopping) return Promise.reject(new Error(`${entry.name} is stopping`));
 		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
 		return entry.session.prompt(text, {
 			...options,
@@ -1341,11 +1344,11 @@ function submitCustomMessage(
 	options: Parameters<SessionEntry["session"]["sendCustomMessage"]>[1],
 	onDispatched?: (disposition: "queued" | "started") => void,
 ): Promise<void> {
-	if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
-	if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+	if (closingSessions) return Promise.reject(new Error("rack is shutting down"));
+	if (entry.stopping) return Promise.reject(new Error(`${entry.name} is stopping`));
 	return entry.promptGate.enqueue((release) => {
-		if (closingSessions) return Promise.reject(new Error("rack 正在退出"));
-		if (entry.stopping) return Promise.reject(new Error(`${entry.name} 正在停活`));
+		if (closingSessions) return Promise.reject(new Error("rack is shutting down"));
+		if (entry.stopping) return Promise.reject(new Error(`${entry.name} is stopping`));
 		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
 		const streamingNow = entry.session.isStreaming;
 		if (!streamingNow) cancelWait(entry);
@@ -1377,7 +1380,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 			send({
 				type: "event",
 				name: entry.name,
-				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 合并投递失败：${reason}` },
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer merged delivery failed: ${reason}` },
 			});
 		});
 		return true;
@@ -1393,7 +1396,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 			send({
 				type: "event",
 				name: entry.name,
-				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 兜底续跑失败：${reason}` },
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer fallback resume failed: ${reason}` },
 			});
 			if (entry.inflight.size > 0) settleTasks(entry, reason);
 		});
@@ -1406,7 +1409,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 			send({
 				type: "event",
 				name: entry.name,
-				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer 空闲兜底投递失败：${reason}` },
+				event: { kind: "log", generation: entry.generation, level: "warning", text: `steer idle fallback delivery failed: ${reason}` },
 			});
 			if (entry.inflight.size > 0) settleTasks(entry, reason);
 		})
@@ -1419,12 +1422,12 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 }
 
 async function abortMember(entry: SessionEntry): Promise<void> {
-	if (entry.stopping) throw new Error(`${entry.name} 正在停活`);
+	if (entry.stopping) throw new Error(`${entry.name} is stopping`);
 	entry.stopping = true;
 	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
 	const wasWaiting = Boolean(entry.wait);
 	cancelWait(entry);
-	cancelPendingHostRpcs((item) => item.name === entry.name, "会话已中止");
+	cancelPendingHostRpcs((item) => item.name === entry.name, "the session was aborted");
 	entry.pendingSteers.clear();
 	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
@@ -1433,7 +1436,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	try {
 		// 调试钩子：`PI_STEWARD_DEBUG_ABORT_BROKEN=1` 时让 abort 立刻抛错，用来验证
 		// 「abort 失败也必须复位 busy」这条路径（test/rack/rack-routing.test.ts 用）。
-		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`模拟 abort 失败：${entry.name}`);
+		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`simulated abort failure: ${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
 		if (entry.promptGate.pending.size === 0) {
@@ -1452,7 +1455,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 		entry.busy = false;
 		entry.stopping = false;
 		for (const id of cancelledIds) {
-			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "任务已停止" } });
+			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "task stopped" } });
 		}
 		if (wasWaiting) send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation } });
 	}
@@ -1462,7 +1465,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 async function receiveHandover(entry: SessionEntry, stopVersion: number | undefined, deliveryId: string, text: string): Promise<void> {
 	const { session, name } = entry;
 	const file = session.sessionFile;
-	if (!file) throw new Error("交接需要可持久化的成员会话");
+	if (!file) throw new Error("handoff requires a persistable member session");
 	const marker = `[steward-handover ${deliveryId}]\n`;
 	const received = () => existsSync(file) && session.sessionManager.getEntries().some((item) => {
 		const content = item.type === "custom_message" && item.customType === "steward-handover" ? item.content
@@ -1471,9 +1474,9 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 			: content?.some((part) => part.type === "text" && part.text.startsWith(marker));
 	});
 	await session.waitForIdle();
-	if (closingSessions) throw new Error("rack 正在退出");
+	if (closingSessions) throw new Error("rack is shutting down");
 	if (sessions.get(name) !== entry) throw new Error(`session changed: ${name}`);
-	if (entry.stopVersion !== stopVersion || entry.stopping) throw new Error(`${name} 的任务已停止`);
+	if (entry.stopVersion !== stopVersion || entry.stopping) throw new Error(`${name}'s task has stopped`);
 	if (received()) return;
 	let unsubscribe: (() => void) | undefined;
 	try {
@@ -1489,7 +1492,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 				? submitCustomMessage(entry, { customType: "steward-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
 				: submitPrompt(entry, content, { source: "extension", expandPromptTemplates: false });
 			void delivery.then(
-				() => received() ? resolve() : reject(new Error("交接消息未写入成员会话")),
+				() => received() ? resolve() : reject(new Error("handoff message was not written into the member session")),
 				(error: unknown) => received() ? resolve() : reject(error),
 			);
 		});
@@ -1500,7 +1503,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 
 function closeSessions(): Promise<void> {
 	closingSessions ??= Promise.resolve().then(async () => {
-		cancelPendingHostRpcs(undefined, "rack 正在退出");
+		cancelPendingHostRpcs(undefined, "rack is shutting down");
 		await Promise.allSettled([...sessions.values()].map((entry) => entry.stopping ? entry.session.abort() : abortMember(entry)));
 		await Promise.allSettled(sessionChanges.values());
 		for (const entry of sessions.values()) {
@@ -1545,7 +1548,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			return;
 		}
-		if (closingSessions && type !== "shutdown") throw new Error("rack 正在退出");
+		if (closingSessions && type !== "shutdown") throw new Error("rack is shutting down");
 		switch (type) {
 			case "hello":
 				reply(id, true, {
@@ -1565,9 +1568,9 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				if (!deliveryId) throw new Error("missing handover id");
 				const previous = sessions.get(name);
 				const stopVersion = previous?.stopVersion;
-				if (previous?.stopping) throw new Error(`${name} 正在停活`);
+				if (previous?.stopping) throw new Error(`${name} is stopping`);
 				await changeSession(name, () => {
-					if (previous?.stopVersion !== stopVersion) throw new Error(`${name} 的任务已停止`);
+					if (previous?.stopVersion !== stopVersion) throw new Error(`${name}'s task has stopped`);
 					const entry = requireSession(name);
 					return receiveHandover(entry, entry.stopVersion, deliveryId, String(cmd.text ?? ""));
 				});
@@ -1597,12 +1600,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const name = String(cmd.name);
 				const previous = sessions.get(name);
 				const stopVersion = previous?.stopVersion;
-				if (previous?.stopping) throw new Error(`${name} 正在停活`);
+				if (previous?.stopping) throw new Error(`${name} is stopping`);
 				await sessionChanges.get(name);
-				if (closingSessions) throw new Error("rack 正在退出");
-				if (previous?.stopVersion !== stopVersion) throw new Error(`${name} 的任务已停止`);
+				if (closingSessions) throw new Error("rack is shutting down");
+				if (previous?.stopVersion !== stopVersion) throw new Error(`${name}'s task has stopped`);
 				const entry = requireSession(name);
-				if (entry.stopping) throw new Error(`${name} 正在停活`);
+				if (entry.stopping) throw new Error(`${name} is stopping`);
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
@@ -1653,7 +1656,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 								send({
 									type: "event",
 									name: entry.name,
-									event: { kind: "log", generation: entry.generation, level: "warning", text: `custom message 后续回合失败：${reason}` },
+									event: { kind: "log", generation: entry.generation, level: "warning", text: `custom message follow-up turn failed: ${reason}` },
 								});
 								if (entry.inflight.size > 0) {
 									settleTasks(entry, reason);
@@ -1726,13 +1729,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					const entry = sessions.get(name);
 					if (!entry) return;
 					if (entry.busy || entry.wait || entry.inflight.size > 0 || entry.pendingSteers.size > 0) {
-						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
+						busyReason = `member ${name} still has in-flight tasks or a pending wait; refusing to release the directory`;
 						return;
 					}
 					await entry.session.waitForIdle();
 					if (sessions.get(name) !== entry) return;
 					if (entry.busy || entry.wait || entry.inflight.size > 0 || entry.pendingSteers.size > 0) {
-						busyReason = `成员 ${name} 仍有在途任务或等待态，拒绝释放目录`;
+						busyReason = `member ${name} still has in-flight tasks or a pending wait; refusing to release the directory`;
 						return;
 					}
 					cancelWait(entry);
@@ -1896,6 +1899,6 @@ process.on("unhandledRejection", (reason) => {
 
 process.stdin.on("end", () => {
 	inputClosed = true;
-	cancelPendingHostRpcs(undefined, "前台输入管道已关闭");
+	cancelPendingHostRpcs(undefined, "the foreground input pipe is closed");
 	void closeSessions().then(() => process.exit(0), () => process.exit(1));
 });

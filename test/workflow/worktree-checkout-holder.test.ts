@@ -361,11 +361,11 @@ it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目�
 		// 拒绝意味着第二条提示根本没进 rack：同一 sentinel 的写入刺激不会落到根目录。旧回落若回归，这里先是根目录多出 sentinel.txt。
 		expect(!existsSync(join(dir, "sentinel.txt")), `失效目录后不得回落到主目录执行：${toolResults.join("\n---\n")}`).toBeTruthy();
 		if (!(refusal instanceof Error)) throw new Error(`删除目录后派活必须被拒绝：${JSON.stringify(refusal)}`);
-		expect(refusal.message.includes(wt) && refusal.message.includes("拒绝回落"), `拒绝原因必须点名失效目录：${refusal.message}`).toBeTruthy();
+		expect(refusal.message.includes(wt) && refusal.message.includes("refusing to fall back"), `拒绝原因必须点名失效目录：${refusal.message}`).toBeTruthy();
 		expect(toolErrors.length, `失联目录不得先跑起会话再报 cwd 失效：${toolResults.join("\n---\n")}`).toBe(0);
 		// 拒绝发生在派活前：整轮只应有首轮那一次工具执行，不得再跑任何工具。
 		expect(toolResults.length, `失联目录后不得再执行任何工具：${toolResults.join("\n---\n")}`).toBe(1);
-		expect(warnings.some((message) => message.includes(wt) && message.includes("拒绝回落到项目主目录")), `失效目录必须明确告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(warnings.some((message) => message.includes(wt) && message.includes("refusing to fall back to the project root")), `失效目录必须明确告警：${JSON.stringify(warnings)}`).toBeTruthy();
 		// 重建并重新登记同一路径后必须恢复正常派活（不靠回落到主目录）。
 		mkdirSync(wt, { recursive: true });
 		await pool.setMemberDir("w1", wt);

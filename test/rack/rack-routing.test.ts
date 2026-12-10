@@ -9,7 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import registerSteward from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
-import { memberRpcTimeoutReply } from "../../src/rack/rack-protocol.ts";
+import { ENV_HINT_BUILD } from "../../src/rack/host.ts";
+import { memberLanguageOf, memberRpcTimeoutReply, resolveConfiguredModelForMember } from "../../src/rack/rack-protocol.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { dispatchMemberRequest } from "../../src/tools/member/request.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
@@ -394,7 +395,7 @@ it("rack-routing：能力判定只看构建期 node_use_amaro，父进程禁用 
 	// 子进程报错行只能证明「这个 Node 直跑不了」，字段可能压根没读到：提示里不得编造它的值。
 	expect(!hint.includes("node_use_amaro"), `子进程判据的提示不得宣称 node_use_amaro 的取值：${hint}`).toBeTruthy();
 	// 只有构建期字段真读到 false 时才能指名道姓说出字段值。
-	const buildHint = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
+	const buildHint = typeScriptEnvironmentHint(ENV_HINT_BUILD);
 	expect(buildHint.includes("node_use_amaro=false"), `构建期字段为 false 时提示应说清原因：${buildHint}`).toBeTruthy();
 });
 
@@ -428,7 +429,7 @@ it("rack-routing：Node 缺 TypeScript 擦除时源码启动给可操作提示�
 	try {
 		const error = await rack.send({ type: "hello" }, 3000).catch((err) => err);
 		// 预检分支是真读到了 `node_use_amaro === false`，这里可以说出字段值。
-		const hint = typeScriptEnvironmentHint("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）");
+		const hint = typeScriptEnvironmentHint(ENV_HINT_BUILD);
 		expect(error instanceof Error && error.message.includes(hint), `源码起不来时必须同步给出可操作提示：${error?.message ?? error}`).toBeTruthy();
 		expect((error as Error).message.includes("node_use_amaro=false"), `预检分支可说明是因为构建期字段为 false：${(error as Error).message}`).toBeTruthy();
 		expect(rackState(rack).child, "环境不兼容时不该 spawn（否则只会多刷一条 ERR_NO_TYPESCRIPT 崩溃）").toBe(undefined);
@@ -907,9 +908,9 @@ it("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿�
 		} catch (error) {
 			frameError = (error as Error).message;
 		}
-		expect(frameError?.includes("拒绝释放目录") && frameError?.includes("在途任务"), `release-dir 失败帧必须带具体原因：${JSON.stringify(frameError)}`).toBeTruthy();
+		expect(frameError?.includes("refusing to release the directory") && frameError?.includes("in-flight tasks"), `release-dir 失败帧必须带具体原因：${JSON.stringify(frameError)}`).toBeTruthy();
 		const rel = await pool.releaseMemberDir("w1", workdir);
-		expect(rel && rel.confirmed === false && /拒绝释放目录/.test(rel.reason ?? ""), `拒绝原因必须原样到达宿主：${JSON.stringify(rel)}`).toBeTruthy();
+		expect(rel && rel.confirmed === false && /refusing to release the directory/.test(rel.reason ?? ""), `拒绝原因必须原样到达宿主：${JSON.stringify(rel)}`).toBeTruthy();
 		expect(rack.spawnedNames.includes("w1") && rack.dirOf("w1") === workdir, "拒绝后必须保留成员会话与目录登记").toBeTruthy();
 	} finally {
 		await pool.abort("w1").catch(() => undefined);
@@ -1025,7 +1026,7 @@ it("rack-routing：成员 RPC 等待超时必须回 status:unknown + requestId�
 	expect(timeoutReply.ok, `超时回执必须是失败态：${JSON.stringify(timeoutReply)}`).toBe(false);
 	expect(timeoutReply.details?.status, `超时必须带 status:unknown：${JSON.stringify(timeoutReply)}`).toBe("unknown");
 	expect(timeoutReply.details?.timeoutMs, `超时回执必须保留时限：${JSON.stringify(timeoutReply)}`).toBe(30_000);
-	expect(timeoutReply.text.includes("结果未知") && timeoutReply.text.includes("宿主可能") && timeoutReply.text.includes("board-timeout-1"), `超时正文必须讲清结果未知、宿主可能仍在执行，并带上原请求编号：${timeoutReply.text}`).toBeTruthy();
+	expect(timeoutReply.text.includes("result unknown") && timeoutReply.text.includes("may still be running") && timeoutReply.text.includes("board-timeout-1"), `超时正文必须讲清结果未知、宿主可能仍在执行，并带上原请求编号：${timeoutReply.text}`).toBeTruthy();
 	const fallback = {
 		disconnectedText: "前台没接住这条请求（连接已断），等它回来再试。",
 		submittedText: "已提交。",
@@ -1037,8 +1038,8 @@ it("rack-routing：成员 RPC 等待超时必须回 status:unknown + requestId�
 	expect(timedOut.isError, "超时仍是错误回执（不能假装成功）").toBe(true);
 	expect(timedOut.details?.status, `tool result 必须保留结果未知语义：${JSON.stringify(timedOut.details)}`).toBe("unknown");
 	expect(timedOut.details?.requestId, "tool result 必须保留请求编号").toBe("board-timeout-1");
-	expect(timedOut.content[0]?.text.includes("结果未知") &&
-			timedOut.content[0]?.text.includes("重试") &&
+	expect(timedOut.content[0]?.text.includes("result unknown") &&
+			timedOut.content[0]?.text.includes("retrying") &&
 			timedOut.content[0]?.text.includes("board-timeout-1"), `超时正文必须提醒先核对状态、勿盲目重试，且模型可见正文也要带上请求编号：${timedOut.content[0]?.text}`).toBeTruthy();
 
 	// 明确拒绝与发送前失败保持普通 error 回执，避免与超时引起的结果未知混淆。
@@ -1108,7 +1109,7 @@ it("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误�
 		} catch (error) {
 			abortError = (error as Error).message;
 		}
-		expect(abortError?.includes("模拟 abort 失败"), `abort 抛错必须原样回到宿主：${abortError}`).toBeTruthy();
+		expect(abortError?.includes("simulated abort failure"), `abort 抛错必须原样回到宿主：${abortError}`).toBeTruthy();
 
 		// busy 必须已复位：否则 release-dir 会以「成员 w1 仍有在途任务或等待态」拒绝。
 		const rel = await pool.releaseMemberDir("w1", workdir);
@@ -1468,23 +1469,23 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 		// 1. 派活必须失败并点名：不能悄悄落到根主目录。
 		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
 		expect(refused instanceof Error, `目录失联时派活必须失败：${refused}`).toBeTruthy();
-		expect(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
+		expect(refused.message.includes("refusing to fall back to the project root"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
 		expect(refused.message.includes(stale), `拒绝理由要点到失联目录：${refused.message}`).toBeTruthy();
 		expect(refused.message.includes(dir), `拒绝理由要点到项目主目录：${refused.message}`).toBeTruthy();
 		// 告警必须真的走到宿主（RackPool 不注入 onWarning 时才是静默的）。
-		expect(warnings.some((message) => message.includes(stale) && message.includes("拒绝")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
+		expect(warnings.some((message) => message.includes(stale) && message.includes("refusing")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
 		expect(!existsSync(join(dir, "who.txt")), "根主目录里不能出现成员写的文件").toBeTruthy();
 		expect(git("status", "--porcelain", "--untracked-files=no").stdout.trim(), "根主目录必须保持干净（已跟踪文件没有被误写）").toBe("");
 		// 2. 同一条派活在登记未更新前仍拒绝（不是一次性偶发）。
 		const stillRefused = await pool.ensureMember("w1").catch((error) => error);
-		expect(stillRefused instanceof Error && stillRefused.message.includes("拒绝回落到项目主目录"), `登记未更新前必须持续拒绝：${stillRefused}`).toBeTruthy();
+		expect(stillRefused instanceof Error && stillRefused.message.includes("refusing to fall back to the project root"), `登记未更新前必须持续拒绝：${stillRefused}`).toBeTruthy();
 		// 3. 存在但不是 git worktree 的登记目录同样拒绝（否则写进一个游离目录，同样丢改动）。
 		const fakeWt = join(dir, "wt-not-git");
 		mkdirSync(fakeWt, { recursive: true });
 		const fakeLock = makeLock("wt-not-git.lock");
 		await pool.setMemberDir("w1", fakeWt, fakeLock);
 		const notGit = await pool.ensureMember("w1").catch((error) => error);
-		expect(notGit instanceof Error && notGit.message.includes("git worktree 元数据已失效"), `非 git 目录必须拒绝：${notGit}`).toBeTruthy();
+		expect(notGit instanceof Error && notGit.message.includes("git worktree metadata is stale"), `非 git 目录必须拒绝：${notGit}`).toBeTruthy();
 		// 4. 重建 worktree 后重新登记即恢复，痕迹只在隔离目录里。
 		const wt = join(dir, "wt-rebuilt");
 		expect(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status, "重建 worktree 要成功").toBe(0);
@@ -1562,7 +1563,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		rmSync(commonFile, { force: true });
 		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "删 commondir 后 git 自己必须拒绝该目录（实据）").not.toBe(0);
 		const noCommon = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(noCommon instanceof Error && noCommon.message.includes("git worktree 元数据已失效"), `commondir 失效必须拒绝：${noCommon}`).toBeTruthy();
+		expect(noCommon instanceof Error && noCommon.message.includes("git worktree metadata is stale"), `commondir 失效必须拒绝：${noCommon}`).toBeTruthy();
 		expect(!existsSync(join(wt, "who.txt")), "commondir 失效时不得写入").toBeTruthy();
 		// 恢复 commondir 后无需重新登记即可放行（每次派活都重新校验）。
 		writeFileSync(commonFile, commonText);
@@ -1579,7 +1580,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 			const started = Date.now();
 			const fifoRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
 			const elapsed = Date.now() - started;
-			expect(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree 元数据已失效"), `FIFO 占位必须拒绝：${fifoRefused}`).toBeTruthy();
+			expect(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree metadata is stale"), `FIFO 占位必须拒绝：${fifoRefused}`).toBeTruthy();
 			expect(elapsed, `FIFO 占位不得把派活阻塞住（耗时 ${elapsed}ms）`).toBeLessThan(5_000);
 			expect(!existsSync(join(wt, "who.txt")), "FIFO 占位时不得写入").toBeTruthy();
 			rmSync(pointerFile, { force: true });
@@ -1592,13 +1593,13 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		// 3. 派活必须被拒绝，并点名元数据失效。
 		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
 		expect(refused instanceof Error, `元数据失效时派活必须失败：${refused}`).toBeTruthy();
-		expect(refused.message.includes("拒绝回落到项目主目录"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
-		expect(refused.message.includes("git worktree 元数据已失效"), `拒绝理由要点到元数据失效：${refused.message}`).toBeTruthy();
-		expect(warnings.some((message) => message.includes("git worktree 元数据已失效")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
+		expect(refused.message.includes("refusing to fall back to the project root"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
+		expect(refused.message.includes("git worktree metadata is stale"), `拒绝理由要点到元数据失效：${refused.message}`).toBeTruthy();
+		expect(warnings.some((message) => message.includes("git worktree metadata is stale")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
 		expect(!existsSync(join(wt, "who.txt")), "元数据失效的目录里不能再有成员写入").toBeTruthy();
 		// 4. 登记保留：同一条派活继续拒绝（不是一次性偶发），恢复靠重新登记。
 		const again = await pool.ensureMember("w1").catch((error) => error);
-		expect(again instanceof Error && again.message.includes("git worktree 元数据已失效"), `登记未更新前必须持续拒绝：${again}`).toBeTruthy();
+		expect(again instanceof Error && again.message.includes("git worktree metadata is stale"), `登记未更新前必须持续拒绝：${again}`).toBeTruthy();
 		// 5. 重建并重新登记后恢复。
 		git("worktree", "prune");
 		const wt2 = join(dir, "wt-meta-2");
@@ -1631,7 +1632,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		const ceiling = { cwd: soft, encoding: "utf8" as const, env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } };
 		expect(spawnSync("git", ["status", "--porcelain"], ceiling).status, "悬垂软链时 Git 必须拒绝（实据）").not.toBe(0);
 		const dangling = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(dangling instanceof Error && dangling.message.includes("git worktree 元数据已失效"), `悬垂软链必须拒绝：${dangling}`).toBeTruthy();
+		expect(dangling instanceof Error && dangling.message.includes("git worktree metadata is stale"), `悬垂软链必须拒绝：${dangling}`).toBeTruthy();
 		// 7. 未出生分支（HEAD 指向尚不存在的引用）是合法 live 仓库：不能因为「引用不存在」被误拒。
 		const unborn = join(dir, "wt-unborn");
 		expect(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status, "未出生分支 worktree 要能建出来").toBe(0);
@@ -1655,7 +1656,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		new DatabaseSync(halfLock).close();
 		await pool.setMemberDir("w1", half, halfLock);
 		const halfRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(halfRefused instanceof Error && halfRefused.message.includes("git worktree 元数据已失效"), `半截 gitdir 必须拒绝：${halfRefused}`).toBeTruthy();
+		expect(halfRefused instanceof Error && halfRefused.message.includes("git worktree metadata is stale"), `半截 gitdir 必须拒绝：${halfRefused}`).toBeTruthy();
 		expect(!existsSync(join(half, "who.txt")), "半截 gitdir 里不得写入").toBeTruthy();
 		// 9. 无文件污染的 `git init`（指针目录入口）：`.git` 是目录时元数据目录就是它本身，必须照常放行。
 		const fresh = join(dir, "wt-fresh");
@@ -1690,7 +1691,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		const loopSet = await pool.setMemberDir("w1", loopDir, loopLock).then(() => undefined, (error) => error);
 		const loopRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
 		const loopMessage = `${loopSet instanceof Error ? loopSet.message : ""}${loopRefused instanceof Error ? loopRefused.message : ""}`;
-		expect(loopMessage.includes("worktree 不见了") || loopMessage.includes("git worktree 元数据已失效"), `链环必须可见地拒绝：${loopMessage || "没有任何错误"}`).toBeTruthy();
+		expect(loopMessage.includes("worktree missing") || loopMessage.includes("git worktree metadata is stale"), `链环必须可见地拒绝：${loopMessage || "没有任何错误"}`).toBeTruthy();
 		expect(!existsSync(join(loopDir, "who.txt")), "链环目录里不得写入").toBeTruthy();
 	} finally {
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -1700,5 +1701,54 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		server.closeAllConnections();
 		await new Promise((resolve) => server.close(resolve));
 		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
+});
+
+it("成员模型降级告警按盘上 config 语种回显：zh 团队配置回中文，en 不含 CJK", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-lang-"));
+	trackTempDir(dir);
+	const stewardRoot = join(dir, ".pi", "steward", "teams", "default");
+	mkdirSync(stewardRoot, { recursive: true });
+	const cjk = /[\u4e00-\u9fff]/;
+	// 打的正是 rack.ts 真实调用点用的那个包装：语种从成员自己的 steward 根读，读不到按 en。
+	const resolve = () =>
+		resolveConfiguredModelForMember("nope/missing", undefined, [], () => false, stewardRoot);
+
+	// 1) 无配置：默认英文，且不得漏中文。
+	expect(memberLanguageOf(stewardRoot), "没有 config 时语种按 en").toBe("en");
+	expect(cjk.test(resolve().warning ?? ""), `en 告警不得含中文：${resolve().warning}`).toBe(false);
+
+	// 2) 团队 config 写 zh：真实调用点拿到的语种与告警都必须是中文（历史中文形态逐字保留）。
+	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+	expect(memberLanguageOf(stewardRoot), "团队 config 的 language 必须先被读到").toBe("zh");
+	const zh = resolve().warning ?? "";
+	expect(zh.includes("模型配置回退"), `zh 配置下降级告警必须回中文：${zh}`).toBe(true);
+
+	// 3) 项目级 config（团队下没有 language）同样生效；团队显式 en 则压过项目 zh。
+	rmSync(join(stewardRoot, "config.json"), { force: true });
+	writeFileSync(join(dir, ".pi", "steward", "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+	expect(memberLanguageOf(stewardRoot), "项目级 config 的 language 也要被读到").toBe("zh");
+	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
+	const en = resolve().warning ?? "";
+	expect(memberLanguageOf(stewardRoot), "团队 en 应压过项目 zh").toBe("en");
+	expect(cjk.test(en), `en 告警不得含中文：${en}`).toBe(false);
+	expect(en).not.toBe(zh);
+
+	// 4) 全局层兜底：团队/项目都没 language 时读 PI_STEWARD_GLOBAL_CONFIG 指向的全局配置；团队仍最优先。
+	const savedGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	try {
+		const globalConfig = join(dir, "global-config.json");
+		for (const stale of [join(stewardRoot, "config.json"), join(dir, ".pi", "steward", "config.json")]) {
+			rmSync(stale, { force: true });
+		}
+		writeFileSync(globalConfig, JSON.stringify({ language: "zh" }), "utf8");
+		process.env.PI_STEWARD_GLOBAL_CONFIG = globalConfig;
+		expect(memberLanguageOf(stewardRoot), "全局层 config 的 language 也要被读到").toBe("zh");
+		expect((resolve().warning ?? "").includes("模型配置回退"), "全局 zh 配置下降级告警应回中文").toBe(true);
+		writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
+		expect(memberLanguageOf(stewardRoot), "团队 en 应压过全局 zh").toBe("en");
+	} finally {
+		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;
 	}
 });

@@ -290,7 +290,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		expect(selfBlocked.isError && selfBlocked.details?.status === "blocked" && textOf(selfBlocked).includes("to yourself"), `boss 自发自收必须返回 status=blocked：${JSON.stringify(selfBlocked)}`).toBeTruthy();
 
 		const overlongBlocked = await callTool(bossTalk, "bt3", { target: "w1", text: "超".repeat(401) });
-		expect(overlongBlocked.isError && overlongBlocked.details?.status === "blocked" && textOf(overlongBlocked).includes("过长"), `超长 talk 必须返回 status=blocked：${JSON.stringify(overlongBlocked)}`).toBeTruthy();
+		expect(overlongBlocked.isError && overlongBlocked.details?.status === "blocked" && textOf(overlongBlocked).includes("too long"), `超长 talk 必须返回 status=blocked：${JSON.stringify(overlongBlocked)}`).toBeTruthy();
 
 		const crossBlocked = await callTool(bossTalk, "bt-cross", { target: "w1", text: "绕过部长直接问" });
 		expect(crossBlocked.isError && crossBlocked.details?.status === "blocked" && textOf(crossBlocked).includes("老周(m_fix)"), `有在任部长时 Boss 直接 talk 下级成员应被拦截并指路现任部长：${JSON.stringify(crossBlocked)}`).toBeTruthy();

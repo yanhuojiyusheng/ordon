@@ -2,11 +2,14 @@
  * 前台与 rack 共用的 JSONL 协议和角色工具列表。
  */
 
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
+import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
 /**
  * 由 spawn 帧推导成员侧的 `.pi/steward` 路径（`get_task` 读账本的根）。
@@ -16,6 +19,57 @@ import type { StewardLanguage } from "../i18n/index.js";
  * - `sessions/<name>.jsonl`、`sessions/<name>.<代次>.jsonl`（扁平布局）→ 上两层；
  * - `sessions/<name>/<代次>.jsonl`（分目录布局）→ 上三层。
  */
+/**
+ * 成员侧界面语种：子进程拿不到宿主 runtime 配置，只能读盘（与 `loadConfig` 同序：
+ * 团队 `config.json` → 项目 `.pi/steward/config.json` → 用户级全局 `~/.pi/steward/config.json`，
+ * 前者覆盖后者；`PI_STEWARD_GLOBAL_CONFIG` 与环境覆盖一致，设为空串或 `none` 即禁用全局层）。
+ * 只影响人类可见文案（如模型降级告警），读不到就当英文，不当成异常。
+ */
+export function memberLanguageOf(stewardRoot: string): StewardLanguage {
+	const candidates = [
+		join(stewardRoot, "config.json"),
+		join(stewardRoot, "..", "..", "config.json"),
+		globalConfigCandidate(),
+	];
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		try {
+			const raw = JSON.parse(readFileSync(candidate, "utf8")) as { language?: unknown };
+			if (raw.language === "zh" || raw.language === "en") return raw.language;
+		} catch {
+			// 文件不存在或不是合法 JSON：继续看下一层，最后按 en。
+		}
+	}
+	return "en";
+}
+
+/**
+ * 全局配置路径（同 `globalConfigPath`，但不值导入 `paths.ts`：rack 子进程的 strip-types 链不拉 SQLite 锁等重依赖）。
+ */
+function globalConfigCandidate(): string | undefined {
+	const override = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	if (override !== undefined) {
+		const trimmed = override.trim();
+		if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+		return trimmed;
+	}
+	return join(homedir(), ".pi", "steward", "config.json");
+}
+
+/**
+ * 成员侧模型解析（rack 子进程的真实调用点）：语种由成员自己 `.pi/steward` 下读到的配置决定，
+ * 让 zh 用户的降级告警仍是中文；读不到按 en（见 `memberLanguageOf`）。
+ */
+export function resolveConfiguredModelForMember<T extends ModelLike>(
+	spec: string | undefined,
+	explicitThinking: ThinkingLevel | undefined,
+	models: readonly T[],
+	hasAuth: (provider: string) => boolean,
+	stewardRoot: string,
+): ResolvedModelResult<T> {
+	return resolveConfiguredModel(spec, explicitThinking, models, hasAuth, memberLanguageOf(stewardRoot));
+}
+
 export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?: unknown; cwd: string }): string {
 	if (typeof input.stewardRoot === "string" && input.stewardRoot.trim()) return input.stewardRoot.trim();
 	if (typeof input.sessionFile === "string" && input.sessionFile.trim()) {
@@ -62,7 +116,7 @@ export function checkMemberWait(input: {
 		if (!wanted.some((id) => activeIds.has(id))) {
 			return {
 				allowed: false,
-				reason: "指定的下属任务均已结束或不在途，无需 wait。请直接验收结单、继续派活或汇报上级。",
+				reason: "The assigned subtasks have all ended or are no longer in flight; no need to wait. Just finish and close them, assign new work, or report upward.",
 			};
 		}
 		return { allowed: true };
@@ -73,18 +127,18 @@ export function checkMemberWait(input: {
 	if (isManager && outgoingReview.length > 0) {
 		return {
 			allowed: false,
-			reason: `当前没有发出的在途下属任务或待回复消息，无需 wait（仍有 ${outgoingReview.length} 条待验收工单：${outgoingReview.map((t) => t.taskId).join("、")}）。请直接验收结单、继续派活，或通过 report(done) 交卷后结束本轮。`,
+			reason: `Nothing is in flight and no message awaits a reply, so no need to wait (${outgoingReview.length} task(s) still pending acceptance: ${outgoingReview.map((t) => t.taskId).join(", ")}). Just finish and close them, assign new work, or report(done) and end this turn.`,
 		};
 	}
 	if (isManager) {
 		return {
 			allowed: false,
-			reason: "当前没有发出的在途下属任务或待回复消息，无需 wait。请直接推进当前任务，或通过 report(done) 交卷后结束本轮。",
+			reason: "Nothing is in flight and no message awaits a reply; no need to wait. Carry on with the current task, or report(done) and end this turn.",
 		};
 	}
 	return {
 		allowed: false,
-		reason: "当前没有待回复的协作消息，无需 wait。若已通过 report(done) 提交验收，请直接结束本轮（不要调用 wait，否则会占着任务与 worktree 锁）。",
+		reason: "No collaboration message awaits a reply; no need to wait. If you already submitted report(done) for review, end this turn now (calling wait would keep the task and worktree locks held).",
 	};
 }
 
@@ -366,10 +420,10 @@ export interface MemberRpcReply {
  */
 export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): MemberRpcReply {
 	const seconds = Math.round(timeoutMs / 1000);
-	const request = requestId ? `，请求 ${requestId}` : "";
+	const request = requestId ? `, request ${requestId}` : "";
 	return {
 		ok: false,
-		text: `等待前台响应超时（>${seconds}s${request}），宿主可能仍在执行或已落盘（结果未知），请先核对状态，勿直接重试。`,
+		text: `Timed out waiting for the foreground response (>${seconds}s${request}); the host may still be running or may already have persisted (result unknown). Check the state first instead of retrying directly.`,
 		details: { status: "unknown", timeoutMs },
 	};
 }
@@ -431,19 +485,19 @@ export function checkReadOnlyRoleToolCall(
 	if (isMcpToolName(name)) {
 		return {
 			block: true,
-			reason: `角色 ${role} 为只读/管理角色，禁止直接或通过 codemode 调用外部 MCP 工具 ${name}；如需操作外部系统，请委派给 worker 执行。`,
+			reason: `Role ${role} is a read-only/management role: calling external MCP tool ${name} directly or via codemode is forbidden; delegate work on external systems to a worker.`,
 		};
 	}
 	if (name === "write" || name === "edit") {
 		return {
 			block: true,
-			reason: `角色 ${role} 无权直接调用 ${name} 修改文件；如需改代码，请委派给 worker 执行。`,
+			reason: `Role ${role} may not call ${name} to modify files directly; delegate code changes to a worker.`,
 		};
 	}
 	if (role === "planner" && (name === "bash" || name === "powershell")) {
 		return {
 			block: true,
-			reason: `角色 planner 为纯只读规划角色，禁止直接或通过 codemode 调用 ${name}。`,
+			reason: `Role planner is a purely read-only planning role: calling ${name} directly or via codemode is forbidden.`,
 		};
 	}
 	return undefined;
@@ -661,13 +715,13 @@ const TALK_INVISIBLE = /[\u200b\u200c\u200d\u2060]/gu;
 export function validateTalkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
 	const text = typeof raw === "string" ? raw : String(raw ?? "");
 	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
-		return { ok: false, message: "talk 内容不能为空" };
+		return { ok: false, message: "talk text must not be empty" };
 	}
 	const clean = text.trim();
 	if (clean.length > TALK_MAX_CHARS) {
 		return {
 			ok: false,
-			message: `talk 内容过长（${clean.length}/${TALK_MAX_CHARS} 字）：talk 仅限在途纠偏或阻断澄清，严禁粘贴代码片段或原始日志；打回返工请用 rework_task，长背景请写 board / note 或仅传 file:line。`,
+			message: `talk text too long (${clean.length}/${TALK_MAX_CHARS} chars): talk is only for in-flight course-correction or blocking clarification, never paste code snippets or raw logs; use rework_task to send work back, and put long background in board / note or pass just file:line.`,
 		};
 	}
 	return { ok: true, text: clean };
@@ -680,13 +734,13 @@ export const REWORK_MAX_CHARS = 2400;
 export function validateReworkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
 	const text = typeof raw === "string" ? raw : String(raw ?? "");
 	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
-		return { ok: false, message: "rework_task 内容不能为空" };
+		return { ok: false, message: "rework_task text must not be empty" };
 	}
 	const clean = text.trim();
 	if (clean.length > REWORK_MAX_CHARS) {
 		return {
 			ok: false,
-			message: `rework_task 内容过长（${clean.length}/${REWORK_MAX_CHARS} 字）：请聚焦本次验收缺口、file:line 与回归判据，禁贴完整原始日志或大段代码；超长补充请写 note / board。`,
+			message: `rework_task text too long (${clean.length}/${REWORK_MAX_CHARS} chars): focus on this acceptance gap, file:line and regression criteria; do not paste full raw logs or large code blocks; put longer context in note / board.`,
 		};
 	}
 	return { ok: true, text: clean };
