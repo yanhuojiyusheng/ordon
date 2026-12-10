@@ -1,4 +1,5 @@
 import { clipDisplay, flattenPreview } from "../../workflow/status.js";
+import { type StewardLanguage, pickLang, TXT } from "./text.js";
 import type { ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
 
 /** 摘要最大显示列数。 */
@@ -11,45 +12,45 @@ export function summarizeMessage(text: string, maxCols = MESSAGE_SUMMARY_MAX_COL
 	return clipDisplay(cleaned, maxCols);
 }
 
-/** 消息类型的中文短标签。 */
-export function messageKindLabel(kind: ViewMessageKind, ok?: boolean): string {
+/** 消息类型的短标签（`lang` 默认 en，zh 逐字沿用旧中文）。 */
+export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: StewardLanguage = "en"): string {
 	switch (kind) {
 		case "user":
-			return "用户";
+			return pickLang(lang, TXT.kind.user);
 		case "assign":
-			return "派活";
+			return pickLang(lang, TXT.kind.assign);
 		case "talk":
-			return "对话";
+			return pickLang(lang, TXT.kind.talk);
 		case "finish":
-			return ok === false ? "取消" : "结单";
+			return pickLang(lang, ok === false ? TXT.kind.finishCancelled : TXT.kind.finish);
 		case "receipt":
-			return ok === false ? "失败" : "回执";
+			return pickLang(lang, ok === false ? TXT.kind.receiptFailed : TXT.kind.receipt);
 		case "report":
-			return "上报";
+			return pickLang(lang, TXT.kind.report);
 		case "escalate":
-			return "越级";
+			return pickLang(lang, TXT.kind.escalate);
 		case "note":
-			return "笔记";
+			return pickLang(lang, TXT.kind.note);
 		case "handover":
-			return "交接";
+			return pickLang(lang, TXT.kind.handover);
 		case "roster":
-			return ok === false ? "解雇" : "入册";
+			return pickLang(lang, ok === false ? TXT.kind.rosterFired : TXT.kind.roster);
 		case "system":
-			return "系统";
+			return pickLang(lang, TXT.kind.system);
 	}
 }
 
-/** 过滤模式的中文短标签。 */
-export function filterLabel(filter: ViewFilter): string {
+/** 过滤模式的短标签（`lang` 默认 en）。 */
+export function filterLabel(filter: ViewFilter, lang: StewardLanguage = "en"): string {
 	switch (filter) {
 		case "all":
-			return "全部";
+			return pickLang(lang, TXT.filter.all);
 		case "no-system":
-			return "不含系统";
+			return pickLang(lang, TXT.filter.noSystem);
 		case "work":
-			return "派活/回执";
+			return pickLang(lang, TXT.filter.work);
 		case "selected":
-			return "仅选中";
+			return pickLang(lang, TXT.filter.selected);
 	}
 }
 

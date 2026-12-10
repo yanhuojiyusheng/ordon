@@ -4,6 +4,7 @@ import {
 	type TerminalColorMode,
 } from "@earendil-works/pi-tui";
 import type { CellStyle } from "./canvas.js";
+import { type StewardLanguage, pickLang, TXT } from "./text.js";
 import type { ViewMessageKind } from "./types.js";
 
 /** 与 pi Theme 兼容的最小配色接口，方便生产与单测共用。 */
@@ -123,7 +124,12 @@ export function assignDepartmentHueIndices(deptNames: readonly string[]): Map<st
 	return result;
 }
 
-export function createPalette(theme: ViewThemeLike | undefined, ascii = false): ViewPalette {
+export function createPalette(
+	theme: ViewThemeLike | undefined,
+	ascii = false,
+	/** 界面语言：决定成员状态标签等文案（默认 en，zh 逐字沿用旧中文）。 */
+	lang: StewardLanguage = "en",
+): ViewPalette {
 	const appearance: "dark" | "light" = theme?.appearance === "light" ? "light" : "dark";
 	const mode: TerminalColorMode = theme?.getColorMode?.() ?? "truecolor";
 	const icons = ascii ? ASCII_ICONS : UNICODE_ICONS;
@@ -186,26 +192,26 @@ export function createPalette(theme: ViewThemeLike | undefined, ascii = false): 
 				return {
 					icon: ascii ? "*" : "●",
 					altIcon: ascii ? "o" : "◉",
-					label: "运行",
+					label: pickLang(lang, TXT.state.running),
 					style: style("success", { bold: true }),
 				};
 			case "waiting":
 				return {
 					icon: ascii ? "~" : "◌",
-					label: "等待",
+					label: pickLang(lang, TXT.state.waiting),
 					style: style("accent"),
 				};
 			case "stuck":
 				return {
 					icon: ascii ? "!" : "⚠",
-					label: "卡住",
+					label: pickLang(lang, TXT.state.stuck),
 					style: style("warning", { bold: true }),
 					borderOverride: style("warning", { bold: true }),
 				};
 			case "interrupted":
 				return {
 					icon: ascii ? "?" : "◍",
-					label: "中断",
+					label: pickLang(lang, TXT.state.interrupted),
 					style: style("warning"),
 					borderOverride: style("warning"),
 					dashed: true,
@@ -213,21 +219,21 @@ export function createPalette(theme: ViewThemeLike | undefined, ascii = false): 
 			case "dead":
 				return {
 					icon: ascii ? "X" : "✖",
-					label: "失联",
+					label: pickLang(lang, TXT.state.dead),
 					style: style("error", { bold: true }),
 					borderOverride: style("error", { bold: true }),
 				};
 			case "stopped":
 				return {
 					icon: ascii ? "#" : "■",
-					label: "已停",
+					label: pickLang(lang, TXT.state.stopped),
 					style: style("muted", { dim: true }),
 					borderOverride: style("muted", { dim: true }),
 				};
 			default:
 				return {
 					icon: ascii ? "o" : "○",
-					label: "空闲",
+					label: pickLang(lang, TXT.state.idle),
 					style: style("dim"),
 				};
 		}

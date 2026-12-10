@@ -17,6 +17,7 @@ import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows } from "./task-tree.js";
+import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
 import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
 
 const ANIM_FRAME_MS = 50; // ~20fps（有动画或流式输出时）
@@ -298,11 +299,14 @@ export class StewardViewComponent implements Component {
 		const height = Math.max(10, this.tui.terminal?.rows || 24);
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);
+		const lang: StewardLanguage = cfg?.language ?? "en";
+		// 语言只活在本次渲染调用里，用实例方法注入 feed 的下游播报兜底，避免模块级可变量。
+		this.feed.setLanguage(lang);
 		this.animator.setMotion(cfg?.motion === "off" ? "off" : "on");
 
 		const source = this.bridge.getSource();
 		if (!source) {
-			return emptyScreen(width, height, "steward 运行时尚未初始化 · 按 Esc 关闭");
+			return emptyScreen(width, height, pickLang(lang, TXT.screen.notReady));
 		}
 
 		// 团队/交接/用量数据读失败不能冒到 pi-tui 定时渲染（宿主 uncaughtException 会退出），
@@ -317,11 +321,13 @@ export class StewardViewComponent implements Component {
 				bossTokens: bossUsage.tokens,
 				...(bossUsage.usage ? { bossUsage: bossUsage.usage } : {}),
 				now,
+				lang,
 			});
 			layout = computeLayout(snapshot, width, height, {
 				page: this.feed.prefs.page,
 				scrollY: this.feed.prefs.scrollY,
 				timelineMode: this.feed.prefs.timelineMode,
+				lang,
 			});
 		} catch (error) {
 			this.lastLayout = undefined;
@@ -331,8 +337,8 @@ export class StewardViewComponent implements Component {
 			return errorScreenLines(
 				width,
 				height,
-				"steward 视图读取团队数据失败 · 按 Esc 关闭",
-				`原因: ${summarizeTuiError(error, Math.max(20, width - 10))}`,
+				pickLang(lang, TXT.screen.readFailed),
+				fill(lang, TXT.screen.reason, { reason: summarizeTuiError(error, Math.max(20, width - 10)) }),
 			);
 		}
 		// 读盘已恢复：错误重试间隔复位，避免下次偶发失败直接跳到上限。
@@ -344,11 +350,11 @@ export class StewardViewComponent implements Component {
 		this.lastSnapshot = snapshot;
 		// 帮助浮层在当前尺寸下画不出来（w < 28 或 h 太小）时直接收起状态：
 		// 否则「按 h 打开后把窗口缩窄」会留下一个看不见却吞下一次按键的浮层。
-		const helpVisible = helpOverlayGeometry(layout, ascii) !== undefined;
+		const helpVisible = helpOverlayGeometry(layout, ascii, lang) !== undefined;
 		if (this.showHelp && !helpVisible) this.showHelp = false;
 
 		const arrows = this.animator.tick(now);
-		const palette = createPalette(this.theme, ascii);
+		const palette = createPalette(this.theme, ascii, lang);
 		const lines = renderViewLines(snapshot, layout, palette, {
 			now,
 			selectedId: this.feed.prefs.selectedId,
@@ -364,6 +370,7 @@ export class StewardViewComponent implements Component {
 			timelineMode: this.feed.prefs.timelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
 			arrows,
+			lang,
 			scrollLimits: this.scrollLimits,
 		});
 
@@ -672,14 +679,22 @@ export class StewardViewComponent implements Component {
 	/** 帮助浮层在当前布局下是否真能画出（与渲染侧同一判定）。 */
 	private helpOverlayVisible(): boolean {
 		if (!this.lastLayout) return false;
-		return helpOverlayGeometry(this.lastLayout, Boolean(this.bridge.getViewConfig()?.ascii)) !== undefined;
+		return (
+			helpOverlayGeometry(
+				this.lastLayout,
+				Boolean(this.bridge.getViewConfig()?.ascii),
+				this.bridge.getViewConfig()?.language ?? "en",
+			) !== undefined
+		);
 	}
 
 	private currentTasksCount(): number {
 		if (!this.lastSnapshot) return 0;
 		if (this.tasksTab === "inflight") return buildInflightTaskTreeRows(this.lastSnapshot).length;
 		if (this.tasksTab === "waiting") return buildWaitingTreeRows(this.lastSnapshot).length;
-		if (this.tasksTab === "plans") return planItemsOf(this.lastSnapshot).length;
+		if (this.tasksTab === "plans") {
+			return planItemsOf(this.lastSnapshot, this.bridge.getViewConfig()?.language ?? "en").length;
+		}
 		return buildHistoryTaskTreeRows(this.lastSnapshot).length;
 	}
 

@@ -1,3 +1,5 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
 	DepartmentView,
 	MemberView,
@@ -84,6 +86,8 @@ export interface LayoutOptions {
 	page: number;
 	scrollY: number;
 	timelineMode: TimelineMode;
+	/** 界面语言：决定 `(你)` / `收件箱` 等锚点文案与它们占用的列宽（默认 en）。 */
+	lang?: StewardLanguage;
 }
 
 export function computeLayout(
@@ -95,6 +99,7 @@ export function computeLayout(
 	const W = Math.max(20, Math.floor(width));
 	const H = Math.max(10, Math.floor(height));
 	const mode = sizeModeFor(W, H);
+	const lang = options.lang ?? "en";
 
 	const topBar: Rect = { x: 0, y: 0, w: W, h: 1 };
 	const bottomBar: Rect = { x: 0, y: H - 1, w: W, h: 1 };
@@ -111,7 +116,9 @@ export function computeLayout(
 	const bossX = Math.max(1, Math.floor((W - bossW) / 2));
 	const bossCard: Rect = { x: bossX, y: bossY, w: bossW, h: bossH };
 
-	const userW = Math.min(5, Math.max(4, bossX - 3));
+	// 「(你)」/「(you)」占用的列宽按实际文案量出来（zh `(你)` = 4 列 → 5，与旧值一致）。
+	const userLabelW = Math.max(5, visibleWidth(fill(lang, TXT.node.youParen, {})) + 1);
+	const userW = Math.min(userLabelW, Math.max(4, bossX - 3));
 	const userNode: Rect = {
 		x: 2,
 		y: bossY + Math.min(1, bossH - 1),
@@ -157,7 +164,7 @@ export function computeLayout(
 
 	// 建立基础锚点。
 	const anchors = new Map<string, NodeAnchor>();
-	anchors.set("user", { id: "user", label: "你", rect: userNode, visible: mode !== "list" });
+	anchors.set("user", { id: "user", label: pickLang(lang, TXT.node.you), rect: userNode, visible: mode !== "list" });
 	anchors.set("boss", { id: "boss", label: "boss", rect: bossCard, visible: true });
 	anchors.set("system", { id: "system", label: "⚙ steward", rect: systemNode, visible: mode !== "list" });
 	anchors.set("steward", { id: "system", label: "⚙ steward", rect: systemNode, visible: mode !== "list" });
@@ -323,7 +330,8 @@ export function computeLayout(
 		const rect: Rect = { ...raw.rect, y: absY };
 		// 只要卡片与视口 [cardsTop, cardsBottom) 有交集即保留，渲染阶段按视口裁剪实现逐行平滑滚动。
 		const visible = absY + rect.h > cardsTop && absY < cardsBottom;
-		const label = raw.member ? raw.member.codename : `${raw.deptName}收件箱`;
+		const inboxLabel = fill(lang, TXT.node.inbox, { dept: raw.deptName });
+		const label = raw.member ? raw.member.codename : inboxLabel;
 		if (visible) {
 			cards.push({ ...raw, rect });
 		}
@@ -343,7 +351,7 @@ export function computeLayout(
 		if (raw.isManager && raw.deptName) {
 			anchors.set(`dept:${raw.deptName}`, {
 				id: `dept:${raw.deptName}`,
-				label: `${raw.deptName}收件箱`,
+				label: fill(lang, TXT.node.inbox, { dept: raw.deptName }),
 				rect,
 				visible,
 				deptName: raw.deptName,
@@ -366,7 +374,7 @@ export function computeLayout(
 		if (dept.name) {
 			anchors.set(`dept:${dept.name}`, {
 				id: `dept:${dept.name}`,
-				label: `${dept.label}收件箱`,
+				label: fill(lang, TXT.node.inbox, { dept: dept.label }),
 				rect: edgeRect,
 				visible: false,
 				deptName: dept.name,

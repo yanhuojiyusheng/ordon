@@ -6,6 +6,7 @@ import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as dialogMod from "../../src/tui/dialog.js";
 import { Canvas, MessageAnimator, StewardViewComponent, StewardViewController, ViewFeed, assignDepartmentHueIndices, buildViewSnapshot, computeLayout, createPalette, filterMessages, formatCost, formatDuration, formatTokens, nextFilter, pathSegmentChar, renderSparkline, renderViewLines as renderViewLinesImpl, routeMessage, sanitizeCellText, sizeModeFor, summarizeMessage } from "../../src/tui/view/index.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { TXT } from "../../src/tui/view/text.js";
 import * as statusModule from "../../src/workflow/status.js";
 import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
@@ -46,8 +47,8 @@ it("view/palette：8 部门 OKLCH 互不冲突、明暗适配与专用系统配�
 	const unique = new Set(indices.values());
 	expect(unique.size, `8 个以内部门色相必须互不重复，实际 ${unique.size}`).toBe(8);
 
-	const darkPal = createPalette(fakeTheme("dark"), false);
-	const lightPal = createPalette(fakeTheme("light"), false);
+	const darkPal = createPalette(fakeTheme("dark"), false, "zh");
+	const lightPal = createPalette(fakeTheme("light"), false, "zh");
 	const darkAnsi = darkPal.deptAnsi("前端部", depts);
 	const lightAnsi = lightPal.deptAnsi("前端部", depts);
 	expect(darkAnsi.startsWith("\x1b[38;2;") && lightAnsi.startsWith("\x1b[38;2;"), "应生成真彩色 ANSI").toBeTruthy();
@@ -59,7 +60,7 @@ it("view/palette：8 部门 OKLCH 互不冲突、明暗适配与专用系统配�
 	expect(sysVis.style.fg, "系统消息应使用专用 customMessageLabel 系统配色").toBe(darkPal.fg("customMessageLabel"));
 	expect(sysVis.lineChar === "┈" && sysVis.headChar === "⚙", "系统消息使用专用线形与图标").toBeTruthy();
 
-	const asciiPal = createPalette(fakeTheme("dark"), true);
+	const asciiPal = createPalette(fakeTheme("dark"), true, "zh");
 	expect(asciiPal.icons.boss === "B" && asciiPal.messageVisual("assign").headChar === ">", "ASCII 模式应回退纯 ASCII 符号").toBeTruthy();
 });
 
@@ -238,7 +239,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 		anim.enqueue(msg, 10_300, 40);
 	}
 	const arrows = anim.tick(10_550);
-	const palette = createPalette(fakeTheme("dark"), false);
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
 
 	// 飞行期：飞信头朝行进方向，身后有粗线彗星尾；整帧有完整外框，总线标签位显示正在飞的消息。
 	{
@@ -247,7 +248,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 		for (const [from, to, kind] of pairs) midFlight.enqueue(dev<Parameters<typeof midFlight.enqueue>[0]>({ ...first(feed.allMessages()), from, to, kind, ts: 10_300 }), 10_300, 40);
 		const midArrows = midFlight.tick(11_000);
 		expect(midArrows.every((a) => a.phase === "fly" && a.flyProgress > 0.3), "中段应处于飞行期").toBeTruthy();
-		const flyPlain = renderViewLines(snap, flyLayout, palette, {
+		const flyPlain = renderViewLines(snap, flyLayout, palette, { lang: "zh",
 			now: 11_000, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
 			filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: midArrows,
 		}).map((l) => stripTerminalSequences(l));
@@ -271,6 +272,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 			timelineCursor: 0,
 			linkMode: "none",
 			arrows,
+			lang: "zh",
 		});
 		expect(lines.length, `${w}x${h} 行数应严格为 ${h}，实际 ${lines.length}`).toBe(h);
 		for (const line of lines) {
@@ -289,7 +291,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 
 	// 整卡消息覆盖（~3s 内显示消息来源与正文，过期后恢复成员自身输出）。
 	const activeBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 10_550 });
-	const activeBubbleLines = renderViewLines(activeBubbleSnap, wideLayout, palette, {
+	const activeBubbleLines = renderViewLines(activeBubbleSnap, wideLayout, palette, { lang: "zh",
 		now: 10_550,
 		selectedId: undefined,
 		detailId: undefined,
@@ -304,7 +306,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 	// 箭头还在飞（launch/fly）时目标卡先不弹气泡，等抵达再弹，避免「消息还没到卡片就先亮了」。
 	const inFlightLines = renderViewLines(activeBubbleSnap, wideLayout, palette, {
 		now: 10_550, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
-		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows, lang: "zh",
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(arrows.every((a) => a.phase === "fly") && !inFlightLines.includes("来自 "), "飞行途中目标卡不应提前弹出消息气泡").toBeTruthy();
 	expect(activeBubbleLines.includes("来自 ") &&
@@ -313,7 +315,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 			!activeBubbleLines.includes("T-12"), "气泡期内目标卡应整卡展示收到的消息且不显示任务编号").toBeTruthy();
 
 	const expiredBubbleSnap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 15_500 });
-	const expiredBubbleLines = renderViewLines(expiredBubbleSnap, wideLayout, palette, {
+	const expiredBubbleLines = renderViewLines(expiredBubbleSnap, wideLayout, palette, { lang: "zh",
 		now: 15_500,
 		selectedId: undefined,
 		detailId: undefined,
@@ -327,7 +329,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(!expiredBubbleLines.includes("来自 ") && expiredBubbleLines.includes("正在跑登录模块单测"), "气泡（约 4.8 秒）过期后目标卡应恢复原输出内容").toBeTruthy();
 
-	const detailLines = renderViewLines(snap, wideLayout, palette, {
+	const detailLines = renderViewLines(snap, wideLayout, palette, { lang: "zh",
 		now: 10_550,
 		selectedId: "m1",
 		detailId: "m1",
@@ -345,7 +347,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 	// 帮助浮层会盖住详情页中部，模型行在关掉浮层后核对。
 	const detailNoHelp = renderViewLines(snap, wideLayout, palette, {
 		now: 10_550, selectedId: "m1", detailId: "m1", detailScroll: 0, showHelp: false,
-		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows,
+		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows, lang: "zh",
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(!detailNoHelp.includes("跟随 boss") && detailNoHelp.includes("思考强度："), "详情页应显示解析后的具体模型与思考强度").toBeTruthy();
 	expect(renderSparkline([0, 1, 3, 5, 2, 0, 0, 4, 8, 2, 1, 0], palette.icons).length, "火花线固定 12 格").toBe(12);
@@ -365,12 +367,12 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 			now: 10_550,
 		},
 	);
-	const m1Detail = renderViewLines(modelSnap, wideLayout, palette, {
+	const m1Detail = renderViewLines(modelSnap, wideLayout, palette, { lang: "zh",
 		now: 10_550, selectedId: "m1", detailId: "m1", detailScroll: 0, showHelp: false,
 		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
 	expect(m1Detail.includes("openai/gpt-5-pro") && m1Detail.includes("思考强度：xhigh"), `成员详情应显示配置模型与思考强度：${m1Detail}`).toBeTruthy();
-	const bossDetail = renderViewLines(modelSnap, wideLayout, palette, {
+	const bossDetail = renderViewLines(modelSnap, wideLayout, palette, { lang: "zh",
 		now: 10_550, selectedId: "boss", detailId: "boss", detailScroll: 0, showHelp: false,
 		filter: "all", timelineMode: "compact", timelineCursor: 0, linkMode: "none", arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
@@ -395,7 +397,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 	expect(linkSnap.waitingLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "等待依赖应包含 m1 → w1_1").toBeTruthy();
 	expect(linkSnap.assignLinks.some((l) => l.from === "m1" && l.to === "w1_1"), "派活依赖应包含 m1 → w1_1").toBeTruthy();
 	const linkLayout = computeLayout(linkSnap, 130, 38, { page: 0, scrollY: 0, timelineMode: "compact" });
-	const nonePlain = renderViewLines(linkSnap, linkLayout, palette, {
+	const nonePlain = renderViewLines(linkSnap, linkLayout, palette, { lang: "zh",
 		now: 10_500, selectedId: undefined, detailId: undefined, detailScroll: 0, showHelp: false,
 		filter: "all", timelineMode: "compact", timelineCursor: 0, arrows: [],
 	}).map((l) => stripTerminalSequences(l)).join("\n");
@@ -416,6 +418,7 @@ it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出�
 			timelineCursor: 0,
 			linkMode: "none",
 			arrows,
+			lang: "zh",
 		});
 	}
 	const avgMs = (performance.now() - t0) / 20;
@@ -464,7 +467,7 @@ it("view/controller：/steward view 命令入口、快捷键、弹窗自动收�
 		getSource: () => source,
 		isInMode: () => true,
 		getBossUsage: () => ({ cost: 0, tokens: 0 }),
-		getViewConfig: () => ({ motion: "on", ascii: false }),
+		getViewConfig: () => ({ motion: "on", ascii: false , language: "zh" }),
 	}));
 	const unreg = dialogMod.registerDialogGuard({
 		before: () => ctrl.suspend(),
@@ -544,7 +547,7 @@ it("view/controller：团队数据读失败出可读错误行、数据恢复后�
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: true }),
+			getViewConfig: () => ({ motion: "off", ascii: true , language: "zh" }),
 		},
 		[],
 		() => {
@@ -611,7 +614,7 @@ it("view/controller：错误画面按 500/1000/2000ms 限频重试、无输入�
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: true }),
+			getViewConfig: () => ({ motion: "off", ascii: true , language: "zh" }),
 		},
 		[],
 		() => {},
@@ -671,6 +674,7 @@ it("view/runtime：onViz 埋点覆盖入职、笔记、暂离、召回与系统�
 	const { dir } = freshProject("view-runtime-viz");
 	const events: Array<{ kind: string; action?: string; names?: string[]; messageKind?: string; from?: string; to?: string; taskId?: string }> = [];
 	const feed = new ViewFeed();
+	feed.setLanguage("zh");
 	const runtime = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss() {},
@@ -934,3 +938,40 @@ it("view/hydrate-member：重启从成员 session jsonl 恢复最近输出与预
 	expect(diskStatus.recent === undefined && diskStatus.preview === undefined && diskStatus.lastText === undefined && diskStatus.currentTool === undefined, `status json 必须保持 M13 脱敏：${JSON.stringify(diskStatus)}`).toBeTruthy();
 });
 
+
+it("view/tasks-panel：页签副提示按实际列宽整条判定（恰好占满保留、少 1 列丢弃）", () => {
+	const team = makeTeamFixture(2, 2);
+	const feed = new ViewFeed();
+	const source = makeSnapshotSource(team, { pendingTasks: new Map([["T-1", { target: "m1", text: "统筹前端重构" }]]) });
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+	const hint = TXT.tasks.subHint.en;
+	const renderAt = (w: number) =>
+		stripTerminalSequences(
+			renderViewLinesImpl(snap, computeLayout(snap, w, 36, { page: 0, scrollY: 0, timelineMode: "hidden" }), createPalette(fakeTheme("dark"), false), {
+				now: 10_000,
+				selectedId: undefined,
+				detailId: undefined,
+				detailScroll: 0,
+				showHelp: false,
+				tasksOpen: true,
+				tasksTab: "inflight",
+				tasksCursor: 0,
+				tasksDetailOpen: false,
+				tasksDetailScroll: 0,
+				filter: "all",
+				timelineMode: "hidden",
+				timelineCursor: 0,
+				arrow: [],
+				arrows: [],
+				lang: "en",
+			} as unknown as Parameters<typeof renderViewLinesImpl>[3]).join("\n"),
+		);
+	// 找到「副提示恰好整条放得下」的最小宽度：宽度再少 1 列就必须整条丢弃，不得留半行残片。
+	let exact = 0;
+	for (let w = 60; w <= 200 && exact === 0; w += 1) if (renderAt(w).includes(hint)) exact = w;
+	expect(exact, `en 副提示「${hint}」在 60～200 列内应可整条容纳`).toBeGreaterThan(0);
+	expect(renderAt(exact).includes(hint), `恰好占满（${exact} 列）时副提示必须保留：\n${renderAt(exact)}`).toBeTruthy();
+	const short = renderAt(exact - 1);
+	expect(short.includes(hint), `差 1 列（${exact - 1} 列）时副提示必须整条丢弃：\n${short}`).toBeFalsy();
+	expect(short.includes("1-4 switch"), `丢弃时不得留下任何半截残片：\n${short}`).toBeFalsy();
+});

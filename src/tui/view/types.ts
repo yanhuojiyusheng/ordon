@@ -1,6 +1,7 @@
 import type { MemberState, MemberUsage, Role } from "../../team/types.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
+import type { StewardLanguage } from "./text.js";
 
 /** 可视化视图配置（位于 config.json 的 `view` 字段）。 */
 export interface ViewConfig {
@@ -8,6 +9,8 @@ export interface ViewConfig {
 	motion?: "on" | "off";
 	/** 强制使用纯 ASCII 符号，兼容字体不全的终端。 */
 	ascii?: boolean;
+	/** 界面语言（来自 `config.json` 的 `language`）；缺省 en。 */
+	language?: StewardLanguage;
 }
 
 export type ViewMessageKind =

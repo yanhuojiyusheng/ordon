@@ -19,11 +19,12 @@ const panel = (target: unknown) => peek<PanelInternals>(target);
 it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现半截词组", () => {
 	const team = makeTeamFixture(2, 2);
 	const feed = new ViewFeed();
+	feed.setLanguage("zh");
 	const source = makeSnapshotSource(team, {
 		pendingTasks: new Map([["T-1", { target: "m1", text: "统筹前端重构" }]]),
 	});
 	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
-	const palette = createPalette(fakeTheme("dark"), false);
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
 	const states: Record<string, Record<string, unknown>> = {
 		main: {},
 		tasks: { tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: false },
@@ -88,7 +89,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 	};
 	const bottomGroups = (name: string, w: number) => {
 		const layout = computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" });
-		const lines = renderViewLines(snap, layout, palette, dev<RenderState>({ ...base, ...states[name] }));
+		const lines = renderViewLines(snap, layout, palette, dev<RenderState>({ lang: "zh", ...base, ...states[name] }));
 		const bar = stripTerminalSequences(last(lines));
 		expect(visibleWidth(bar), `${name} w=${w} 底栏宽度应为 ${w}，实际 ${visibleWidth(bar)}`).toBe(w);
 		// 掐掉外框与右侧补白，再按分隔符切词组；任何残留（如 `h 帮助-+`）都会原样暴露。
@@ -109,7 +110,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 			const got = bottomGroups(name, w);
 			expect(got[0], `${name} w=${w} 首项必须是当前页退出键，实际「${got[0]}」`).toBe(exitKey[name]);
 			for (const group of got) expect((allowed[name] ?? []).includes(group), `${name} w=${w} 出现半截或未知词组「${group}」：${got.join(" | ")}`).toBeTruthy();
-			const helpVisible = helpOverlayGeometry(computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" }), false) !== undefined;
+			const helpVisible = helpOverlayGeometry(computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" }), false, "zh") !== undefined;
 			expect(got.includes("h 帮助"), `${name} w=${w} 帮助提示应与浮层可见性一致（浮层${helpVisible ? "可画" : "不可画"}）：${got.join(" | ")}`).toBe(helpVisible);
 			const cur = new Set(got);
 			for (const group of prev) expect(cur.has(group), `${name} 宽度增大到 ${w} 时不应丢掉已显示的「${group}」`).toBeTruthy();
@@ -125,6 +126,7 @@ it("view/bottom-bar：窄屏底栏整项让位，退出键恒留，绝不出现�
 it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，收窄后下一键仍生效，q 与 Esc 一致返回上一层", () => {
 	const team = makeTeamFixture(2, 2);
 	const feed = new ViewFeed();
+	feed.setLanguage("zh");
 	const source = makeSnapshotSource(team, {
 		pendingTasks: new Map([["T-1", { target: "m1", text: "统筹前端重构" }]]),
 	});
@@ -138,7 +140,7 @@ it("view/bottom-bar-help：窄于 28 列的隐形帮助不吞键，28+ 可开，
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: false }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 		}),
 		[],
 		() => {
@@ -277,9 +279,8 @@ it("view：流水线主日志缺尾换行时自动补分隔，28 列帮助浮层
 			now: 2000,
 		});
 		const layout = computeLayout(snap, 28, 12, { page: 0, scrollY: 0, timelineMode: "compact" });
-		const palette = createPalette(undefined, false);
-		const lines = renderViewLines(snap, layout, palette, dev<RenderState>({
-			now: 2000,
+		const palette = createPalette(undefined, false, "zh");
+		const lines = renderViewLines(snap, layout, palette, dev<RenderState>({ lang: "zh", now: 2000,
 			selectedId: "boss",
 			detailId: undefined,
 			detailScroll: 0,
@@ -290,7 +291,7 @@ it("view：流水线主日志缺尾换行时自动补分隔，28 列帮助浮层
 			linkMode: "none",
 			arrows: [],
 		}));
-		const geo = dev<NonNullable<ReturnType<typeof helpOverlayGeometry>>>(helpOverlayGeometry(layout, false));
+		const geo = dev<NonNullable<ReturnType<typeof helpOverlayGeometry>>>(helpOverlayGeometry(layout, false, "zh"));
 		expect(geo.boxW === 24, `28 列下帮助浮层应存在且宽 24：${JSON.stringify(geo)}`).toBeTruthy();
 		const plainLines = lines.map((l) => stripTerminalSequences(l));
 		for (let row = geo.y + 1; row < geo.y + geo.boxH - 1; row += 1) {
@@ -317,9 +318,8 @@ it("view：矮终端帮助浮层截断时给出未显示行数，高窗口不误
 	});
 	const renderHelp = (w: number, h: number) => {
 		const layout = computeLayout(snap, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
-		const geo = helpOverlayGeometry(layout, false);
-		const lines = renderViewLines(snap, layout, createPalette(undefined, false), dev<RenderState>({
-			now: 2000,
+		const geo = helpOverlayGeometry(layout, false, "zh");
+		const lines = renderViewLines(snap, layout, createPalette(undefined, false, "zh"), dev<RenderState>({ lang: "zh", now: 2000,
 			selectedId: "boss",
 			detailId: undefined,
 			detailScroll: 0,
@@ -374,7 +374,7 @@ it("view：多级树形部门全量展示（不按两级裁剪）、树序排列
 	expect(cacheDept?.parent === "eng" && cacheDept?.depth === 2 && cacheDept?.pathLabel === "eng/cache", `子部门视图元数据不完整：${JSON.stringify(cacheDept)}`).toBeTruthy();
 	expect(cacheDept.members.some((m) => m.name === "leaf_w"), "视图 UI 必须展示底层叶子成员（不可按两级裁剪）").toBeTruthy();
 
-	const palette = createPalette(undefined, false);
+	const palette = createPalette(undefined, false, "zh");
 	const baseState: Record<string, unknown> = {
 		now: 5000,
 		selectedId: "leaf_w",
@@ -386,6 +386,7 @@ it("view：多级树形部门全量展示（不按两级裁剪）、树序排列
 		timelineCursor: 0,
 		linkMode: "none",
 		arrows: [],
+		lang: "zh",
 	};
 	// 2) 宽屏卡片模式：子部门列头显示树形前缀与父部门标
 	const wideLayout = computeLayout(snap, 140, 38, { page: 0, scrollY: 0, timelineMode: "hidden" });
@@ -398,7 +399,7 @@ it("view：多级树形部门全量展示（不按两级裁剪）、树序排列
 	expect(listPlain.includes("[eng/cache]") && listPlain.includes("阿岩"), `窄屏列表模式应显示完整部门路径：\n${listPlain}`).toBeTruthy();
 
 	// 4) 详情面板：显示完整部门路径与上级部门
-	const detailPlain = renderViewLines(snap, wideLayout, palette, dev<RenderState>({ ...baseState, detailId: "leaf_w" }))
+	const detailPlain = renderViewLines(snap, wideLayout, palette, dev<RenderState>({ lang: "zh", ...baseState, detailId: "leaf_w" }))
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(detailPlain.includes("eng/cache") && detailPlain.includes("上级部门：eng"), `成员详情页应显示父子部门层级：\n${detailPlain}`).toBeTruthy();
@@ -515,10 +516,9 @@ it("view/task-and-wait-trees：k 面板四页签（在途任务树 / 递归等�
 
 	// 4) 渲染四页签与详情页验证
 	const layout = computeLayout(snap, 130, 32, { page: 0, scrollY: 0, timelineMode: "hidden" });
-	const palette = createPalette(undefined, false);
+	const palette = createPalette(undefined, false, "zh");
 	const renderTab = (tasksTab: string, cursor = 0, detailOpen = false) =>
-		renderViewLines(snap, layout, palette, dev<RenderState>({
-			now: 12_000,
+		renderViewLines(snap, layout, palette, dev<RenderState>({ lang: "zh", now: 12_000,
 			selectedId: undefined,
 			detailId: undefined,
 			detailScroll: 0,
@@ -579,7 +579,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 	const feed = new ViewFeed();
 	const source = makeSnapshotSource(team);
 	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.3, bossTokens: 4000, now: 20_000 });
-	const palette = createPalette(fakeTheme("dark"), false);
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
 
 	const baseLayout = computeLayout(snap, 120, 36, { page: 0, scrollY: 0, timelineMode: "compact" });
 	expect(baseLayout.maxScrollY, `两列 7 人在 120x36 下应可纵向滚动，实际 maxScrollY=${baseLayout.maxScrollY}`).toBeGreaterThan(7);
@@ -592,7 +592,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 	expect(m1Anchor1?.visible === true && m1Anchor1.rect.y === cardsTop - 1, `scrollY=1 时部长1 应处于局部可见态：${JSON.stringify(m1Anchor1)}`).toBeTruthy();
 	expect(layout1.cards.some((card) => card.id === "m1"), "scrollY=1 时部长1 必须保留在渲染卡片列表中").toBeTruthy();
 
-	const lines1 = renderViewLines(snap, layout1, palette, {
+	const lines1 = renderViewLines(snap, layout1, palette, { lang: "zh",
 		now: 20_000,
 		selectedId: undefined,
 		detailId: undefined,
@@ -628,7 +628,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 			const inBoss = pt.x > b.x && pt.x < b.x + b.w - 1 && pt.y > b.y && pt.y < b.y + b.h - 1;
 			expect(!inBoss, `scrollY=${sy} 时路由不得穿入 boss 卡内部：${JSON.stringify(pt)}`).toBeTruthy();
 		}
-		const rendered = renderViewLines(snap, lay, palette, {
+		const rendered = renderViewLines(snap, lay, palette, { lang: "zh",
 			now: 20_500,
 			selectedId: undefined,
 			detailId: undefined,
@@ -653,7 +653,7 @@ it("view/scroll-clip：视口裁剪平滑滚动、局部卡片显示、路由与
 		getSource: () => source,
 		getBossUsage: () => ({ cost: 0.3, tokens: 4000 }),
 		isInMode: () => true,
-		getViewConfig: () => ({ motion: "off", ascii: false }),
+		getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 	});
 	feed.prefs.scrollY = 2;
 	feed.prefs.selectedId = undefined;
@@ -727,11 +727,11 @@ it("view/tasks-width：宽屏历史树与在途树按剩余列宽完整展示，
 		],
 	});
 	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000 });
-	const palette = createPalette(fakeTheme("dark"), false);
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
 
 	const wideLayout = computeLayout(snap, 140, 32, { page: 0, scrollY: 0, timelineMode: "hidden" });
 	for (const tab of ["inflight", "history"]) {
-		const rendered = renderViewLines(snap, wideLayout, palette, {
+		const rendered = renderViewLines(snap, wideLayout, palette, { lang: "zh",
 			now: 12_000,
 			selectedId: undefined,
 			detailId: undefined,
@@ -757,7 +757,7 @@ it("view/tasks-width：宽屏历史树与在途树按剩余列宽完整展示，
 
 	// 窄屏下应安全截断并保留主文本与元信息之间的空格，不破宽。
 	const narrowLayout = computeLayout(snap, 64, 20, { page: 0, scrollY: 0, timelineMode: "hidden" });
-	const narrowRendered = renderViewLines(snap, narrowLayout, palette, {
+	const narrowRendered = renderViewLines(snap, narrowLayout, palette, { lang: "zh",
 		now: 12_000,
 		selectedId: undefined,
 		detailId: undefined,
@@ -799,7 +799,7 @@ it("view/tasks-panel：列表实时缩短后 ↑/PageUp 从可见高亮行开始
 		dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} }),
 		fakeTheme("dark"),
 		new ViewFeed(),
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false }) }),
+		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
 		[],
 		() => {},
 	);
@@ -844,7 +844,7 @@ it("view/tasks-panel：详情目标被实时清空后不再拦截导航输入", 
 		dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} }),
 		fakeTheme("dark"),
 		new ViewFeed(),
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false }) }),
+		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
 		[],
 		() => {},
 	);

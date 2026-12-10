@@ -5,6 +5,7 @@ import { tryFileLock, withFileLock } from "../../project/lock.js";
 import { replaceFileAtomic } from "../../project/atomic-file.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
+import { type StewardLanguage, fill, LIST_SEP, pickLang, TXT } from "./text.js";
 import type {
 	BossView,
 	CardBubble,
@@ -84,6 +85,8 @@ export interface ViewPreferences {
  */
 export class ViewFeed {
 	private messages: ViewMessage[] = [];
+	/** 界面语言：视图每次渲染前由 `ViewConfig.language` 注入，缺省回退到英文播报。 */
+	private lang: StewardLanguage = "en";
 	private bubbles = new Map<string, CardBubble>();
 	private activities = new Map<string, ActivitySeries>();
 	private transitions = new Map<string, CardTransition>();
@@ -133,6 +136,11 @@ export class ViewFeed {
 	onUpdate(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
+	}
+
+	/** 由视图层按 `ViewConfig.language` 注入界面语言（只影响本实例的播报兜底文案，不写盘、不做全局可变状态）。 */
+	setLanguage(lang: StewardLanguage): void {
+		this.lang = lang;
 	}
 
 	onMessage(listener: (msg: ViewMessage) => void): () => void {
@@ -198,7 +206,7 @@ export class ViewFeed {
 			const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 			const loaded: ViewMessage[] = [];
 			for (const line of lines) {
-				const parsed = parseTimelineMessage(line);
+				const parsed = parseTimelineMessage(line, this.lang);
 				if (parsed) loaded.push(parsed);
 			}
 			return { messages: loaded, lineCount: lines.length };
@@ -220,7 +228,7 @@ export class ViewFeed {
 						if (lines.length <= MAX_MESSAGES) return true;
 						const kept: string[] = [];
 						for (const line of lines.slice(-MAX_MESSAGES)) {
-							const parsed = parseTimelineMessage(line);
+							const parsed = parseTimelineMessage(line, this.lang);
 							if (parsed) kept.push(JSON.stringify(parsed));
 						}
 						const tmp = `${filePath}.tmp.${process.pid}`;
@@ -491,9 +499,9 @@ export class ViewFeed {
 			id: randomUUID(),
 			ts,
 			from: input.from,
-			fromLabel: input.fromLabel ?? defaultNodeLabel(input.from),
+			fromLabel: input.fromLabel ?? defaultNodeLabel(input.from, this.lang),
 			to: input.to,
-			toLabel: input.toLabel ?? defaultNodeLabel(input.to),
+			toLabel: input.toLabel ?? defaultNodeLabel(input.to, this.lang),
 			kind: input.kind,
 			...(input.ok !== undefined ? { ok: input.ok } : {}),
 			...(input.taskId ? { taskId: input.taskId } : {}),
@@ -559,21 +567,28 @@ export class ViewFeed {
 				this.transitions.set(name, { kind: transKind, startedAt: now });
 			}
 			const from = event.actor ?? "boss";
-			const fromLabel = event.actorLabel ?? labelOf?.(from) ?? defaultNodeLabel(from);
+			const fromLabel = event.actorLabel ?? labelOf?.(from) ?? defaultNodeLabel(from, this.lang);
 			const details: Array<{ name: string; codename: string; role?: string; department?: string }> = event.details?.length
 				? event.details
 				: event.names.map((name) => ({ name, codename: labelOf?.(name) ?? name }));
 			const single = details.length === 1 ? details[0] : undefined;
 			const to = event.action !== "fired" && single ? single.name : "system";
-			const toLabel = single ? single.codename : details.length > 0 ? `${details.length}人` : "团队";
+			const toLabel = single
+				? single.codename
+				: details.length > 0
+					? fill(this.lang, TXT.unit.people, { n: details.length })
+					: pickLang(this.lang, TXT.node.team);
 			const whoList = details
 				.map((item) => {
 					const base = item.codename || item.name;
 					return item.role ? `${base}·${item.role}` : base;
 				})
-				.join("、");
-			const verb = event.action === "hired" ? "雇佣入册" : event.action === "recalled" ? "召回入册" : "解雇暂离";
-			const noteSuffix = event.note ? `（${event.note}）` : "";
+				.join(pickLang(this.lang, LIST_SEP));
+			const verb = pickLang(
+				this.lang,
+				event.action === "hired" ? TXT.feed.hired : event.action === "recalled" ? TXT.feed.recalled : TXT.feed.fired,
+			);
+			const noteSuffix = event.note ? fill(this.lang, TXT.feed.note, { note: event.note }) : "";
 			const department = details.length === 1 ? details[0]?.department || undefined : undefined;
 			this.pushMessage({
 				from,
@@ -582,7 +597,7 @@ export class ViewFeed {
 				toLabel,
 				kind: "roster",
 				ok: event.action !== "fired",
-				summary: `${verb}：${whoList || toLabel}${noteSuffix}`,
+				summary: fill(this.lang, TXT.feed.summary, { verb, who: whoList || toLabel, note: noteSuffix }),
 				...(department ? { department } : {}),
 				ts: now,
 			});
@@ -590,9 +605,9 @@ export class ViewFeed {
 		}
 		this.pushMessage({
 			from: event.from,
-			fromLabel: event.fromLabel ?? labelOf?.(event.from) ?? defaultNodeLabel(event.from),
+			fromLabel: event.fromLabel ?? labelOf?.(event.from) ?? defaultNodeLabel(event.from, this.lang),
 			to: event.to,
-			toLabel: event.toLabel ?? labelOf?.(event.to) ?? defaultNodeLabel(event.to),
+			toLabel: event.toLabel ?? labelOf?.(event.to) ?? defaultNodeLabel(event.to, this.lang),
 			kind: event.messageKind,
 			ok: event.ok,
 			taskId: event.taskId,
@@ -708,7 +723,7 @@ function recordIdentity(msg: ViewMessage): string {
 	]);
 }
 
-function parseTimelineMessage(line: string): ViewMessage | undefined {
+function parseTimelineMessage(line: string, lang: StewardLanguage = "en"): ViewMessage | undefined {
 	try {
 		const raw = JSON.parse(line) as Record<string, unknown>;
 		if (!raw || typeof raw !== "object") return undefined;
@@ -725,9 +740,9 @@ function parseTimelineMessage(line: string): ViewMessage | undefined {
 			id: raw.id,
 			ts: raw.ts,
 			from: raw.from,
-			fromLabel: typeof raw.fromLabel === "string" ? raw.fromLabel : defaultNodeLabel(raw.from),
+			fromLabel: typeof raw.fromLabel === "string" ? raw.fromLabel : defaultNodeLabel(raw.from, lang),
 			to: raw.to,
-			toLabel: typeof raw.toLabel === "string" ? raw.toLabel : defaultNodeLabel(raw.to),
+			toLabel: typeof raw.toLabel === "string" ? raw.toLabel : defaultNodeLabel(raw.to, lang),
 			kind,
 			...(typeof raw.ok === "boolean" ? { ok: raw.ok } : {}),
 			...(typeof raw.taskId === "string" && raw.taskId ? { taskId: raw.taskId } : {}),
@@ -740,11 +755,11 @@ function parseTimelineMessage(line: string): ViewMessage | undefined {
 	}
 }
 
-export function defaultNodeLabel(id: string): string {
-	if (id === "user") return "你";
-	if (id === "boss") return "boss";
+export function defaultNodeLabel(id: string, lang: StewardLanguage = "en"): string {
+	if (id === "user") return pickLang(lang, TXT.node.you);
+	if (id === "boss") return pickLang(lang, TXT.node.boss);
 	if (id === "system" || id === "steward") return "⚙ steward";
-	if (id.startsWith("dept:")) return `${id.slice(5)}收件箱`;
+	if (id.startsWith("dept:")) return fill(lang, TXT.node.inbox, { dept: id.slice(5) });
 	return id;
 }
 

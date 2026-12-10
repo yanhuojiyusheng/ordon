@@ -246,7 +246,7 @@ it("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、�
 	expect(snapshot.tasks.length === 2 && snapshot.taskHistory.length === 1, "快照应携带在途与历史任务").toBeTruthy();
 
 	// 全尺寸渲染不越界（wide / standard / compact / list），涵盖列表态与详情态。
-	const palette = createPalette(fakeTheme("dark"), false);
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
 	for (const [label, w, h] of [["wide", 130, 38], ["standard", 100, 30], ["compact", 70, 22], ["list", 46, 16]] as const) {
 		const layout = computeLayout(snapshot, w, h, { page: 0, scrollY: 0, timelineMode: "compact" });
 		for (const state of [
@@ -280,7 +280,7 @@ it("view/tasks-panel：k 键任务面板展示在途与历史、切换标签、�
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: false }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 		}),
 		[],
 		() => {
@@ -397,7 +397,7 @@ it("view/replay-bubble：按 r 重放与 timeline 重启恢复保留扩展正文
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0.2, tokens: 8000 }),
-			getViewConfig: () => ({ motion: "off", ascii: false }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 		}),
 		[],
 		() => {},
@@ -443,7 +443,7 @@ it("view/detail-scroll：详情日志滚过头后按键立刻有反应，不必�
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: false }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 		}),
 		[],
 		() => {},

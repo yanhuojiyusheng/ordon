@@ -7,6 +7,7 @@
  */
 
 import { deriveTaskTitle, taskDisplayTitle } from "../../workflow/brief.js";
+import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type { MemberView, ViewSnapshot, ViewTaskHistoryItem, ViewTaskItem } from "./types.js";
 
 export interface TaskAncestorRef {
@@ -73,16 +74,16 @@ interface UnifiedTreeNode {
 	history?: ViewTaskHistoryItem;
 }
 
-function stateLabelOf(node: UnifiedTreeNode): string {
+function stateLabelOf(node: UnifiedTreeNode, lang: StewardLanguage = "en"): string {
 	if (node.kind === "inflight" && node.inflight) {
-		if (node.inflight.state === "pending_review") return "待验收";
-		if (node.inflight.state === "queued") return "排队中";
-		return "进行中";
+		if (node.inflight.state === "pending_review") return pickLang(lang, TXT.tree.toVerify);
+		if (node.inflight.state === "queued") return pickLang(lang, TXT.tree.queued);
+		return pickLang(lang, TXT.tree.inProgress);
 	}
 	const outcome = node.history?.outcome ?? "done";
-	if (outcome === "cancelled") return "已取消";
-	if (outcome === "stopped") return "已停止";
-	return "已完成";
+	if (outcome === "cancelled") return pickLang(lang, TXT.tree.cancelled);
+	if (outcome === "stopped") return pickLang(lang, TXT.tree.stopped);
+	return pickLang(lang, TXT.tree.done);
 }
 
 function makeBranchPrefixes(ancestorsHasNext: readonly boolean[], isLast: boolean): { unicode: string; ascii: string } {
@@ -143,6 +144,7 @@ function buildRowsFromSubset(
 	includedIds: ReadonlySet<string>,
 	allNodes: ReadonlyMap<string, UnifiedTreeNode>,
 	mode: "inflight" | "history",
+	lang: StewardLanguage = "en",
 ): TaskTreeRow[] {
 	const childrenMap = new Map<string, UnifiedTreeNode[]>();
 	const roots: UnifiedTreeNode[] = [];
@@ -218,7 +220,7 @@ function buildRowsFromSubset(
 				taskId: c.taskId,
 				title: c.title,
 				targetLabel: c.targetLabel,
-				stateLabel: stateLabelOf(c),
+				stateLabel: stateLabelOf(c, lang),
 			})),
 		});
 		const nextAncestors: TaskAncestorRef[] = [
@@ -244,7 +246,7 @@ function buildRowsFromSubset(
 }
 
 /** 构造「1: 任务树」（在途任务树）：包含全部在途任务及其已结单祖先占位。 */
-export function buildInflightTaskTreeRows(snapshot: ViewSnapshot): TaskTreeRow[] {
+export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.tasks.length === 0) return [];
 	const allNodes = toUnifiedNodes(snapshot);
 	const included = new Set<string>();
@@ -261,7 +263,7 @@ export function buildInflightTaskTreeRows(snapshot: ViewSnapshot): TaskTreeRow[]
 			cur = parent.parentTaskId;
 		}
 	}
-	return buildRowsFromSubset(included, allNodes, "inflight");
+	return buildRowsFromSubset(included, allNodes, "inflight", lang);
 }
 
 /**
@@ -270,7 +272,7 @@ export function buildInflightTaskTreeRows(snapshot: ViewSnapshot): TaskTreeRow[]
  * - 树中仍在途的父任务、兄弟任务或子任务一并纳入并标记为 `live-in-history` 特殊高亮，
  *   让用户一眼看清每个大目标已完成的功能与仍在推进的部分。
  */
-export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot): TaskTreeRow[] {
+export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.taskHistory.length === 0) return [];
 	const allNodes = toUnifiedNodes(snapshot);
 
@@ -307,18 +309,18 @@ export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot): TaskTreeRow[] 
 	for (const id of allNodes.keys()) {
 		if (activeHistoryRoots.has(findRoot(id))) included.add(id);
 	}
-	return buildRowsFromSubset(included, allNodes, "history");
+	return buildRowsFromSubset(included, allNodes, "history", lang);
 }
 
 /** 构造「2: 等待树」：以等待节点为根，递归展开等待阻塞链（谁在等谁 / 哪条任务）。 */
-export function buildWaitingTreeRows(snapshot: ViewSnapshot): WaitingTreeRow[] {
+export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): WaitingTreeRow[] {
 	const memberById = new Map<string, MemberView>();
 	for (const dept of snapshot.departments) {
 		for (const m of dept.members) memberById.set(m.name, m);
 	}
 
 	const labelOf = (id: string): string => {
-		if (id === "boss") return "boss";
+		if (id === "boss") return pickLang(lang, TXT.node.boss);
 		const m = memberById.get(id);
 		return m ? (m.department ? `${m.codename}(${m.department})` : m.codename) : id;
 	};
@@ -384,22 +386,28 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot): WaitingTreeRow[] {
 	const rows: WaitingTreeRow[] = [];
 
 	const describeNode = (id: string, task: ViewTaskItem | undefined, isCycle: boolean): { note: string; warn: boolean } => {
-		if (isCycle) return { note: "↻ 循环等待", warn: true };
+		if (isCycle) return { note: pickLang(lang, TXT.tree.cycle), warn: true };
 		const st = stateOf(id);
 		const m = memberById.get(id);
 		if (st === "waiting") {
 			const n = targetsByOwner.get(id)?.length ?? 0;
-			return { note: n > 0 ? `等待 ${n} 项` : "等待中（无下游目标）", warn: n === 0 };
+			return {
+				note: n > 0 ? fill(lang, TXT.tree.waitingN, { n }) : pickLang(lang, TXT.tree.waitingNoTarget),
+				warn: n === 0,
+			};
 		}
-		if (task?.state === "pending_review") return { note: "待验收（可结单/打回）", warn: true };
-		if (st === "stuck") return { note: "⚠ 卡死", warn: true };
-		if (st === "dead") return { note: "✕ 离线", warn: true };
+		if (task?.state === "pending_review") return { note: pickLang(lang, TXT.tree.reviewPending), warn: true };
+		if (st === "stuck") return { note: pickLang(lang, TXT.tree.stuck), warn: true };
+		if (st === "dead") return { note: pickLang(lang, TXT.tree.offline), warn: true };
 		if (st === "running") {
 			const tool = id === "boss" ? snapshot.boss.currentTool : m?.currentTool;
-			return { note: tool ? `执行中 · ${tool}` : "执行中", warn: false };
+			return {
+				note: tool ? fill(lang, TXT.tree.running, { tool }) : pickLang(lang, TXT.tree.runningNoTool),
+				warn: false,
+			};
 		}
-		if (st === "interrupted") return { note: "已暂停/中断", warn: true };
-		return { note: "空闲（无在途回执）", warn: true };
+		if (st === "interrupted") return { note: pickLang(lang, TXT.tree.paused), warn: true };
+		return { note: pickLang(lang, TXT.tree.idleNoReply), warn: true };
 	};
 
 	const expand = (

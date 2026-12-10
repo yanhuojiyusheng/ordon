@@ -36,7 +36,7 @@ function mountView(count: number): { comp: StewardViewComponent; feed: ViewFeed;
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: false }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
 		}),
 		[],
 		() => {},

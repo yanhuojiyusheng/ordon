@@ -3,6 +3,7 @@ import { departmentTreeOrder } from "../../team/department.js";
 import type { Member, MemberStatus, Team } from "../../team/types.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ViewFeed } from "./feed.js";
+import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
 	DepartmentView,
 	MemberView,
@@ -39,6 +40,8 @@ export interface SnapshotContext {
 	bossTokens: number;
 	bossUsage?: import("../../team/types.js").MemberUsage;
 	now?: number;
+	/** 界面语言：决定派活人/直属部门等待展示文案（默认 en，zh 逐字沿用旧中文）。 */
+	lang?: StewardLanguage;
 }
 
 /** 汇总当前团队、部门、状态、消息与待批信息为不可变视图快照。 */
@@ -48,6 +51,7 @@ export function buildViewSnapshot(
 	ctx: SnapshotContext,
 ): ViewSnapshot {
 	const now = ctx.now ?? Date.now();
+	const lang = ctx.lang ?? "en";
 	source.reload();
 	const team = source.team;
 	const statuses = source.statuses();
@@ -190,7 +194,8 @@ export function buildViewSnapshot(
 	const departments: DepartmentView[] = [];
 	const directMembers = byDept.get("") ?? [];
 	if (directMembers.length > 0) {
-		departments.push(makeDepartmentView("", "直属 boss", undefined, false, 0, directMembers, { depth: 0, pathLabel: "直属 boss" }));
+		const directLabel = pickLang(lang, TXT.dept.directBoss);
+		departments.push(makeDepartmentView("", directLabel, undefined, false, 0, directMembers, { depth: 0, pathLabel: directLabel }));
 	}
 
 	const seen = new Set<string>([""]);
@@ -239,9 +244,9 @@ export function buildViewSnapshot(
 	const pending = source.pendingApproval();
 	let pendingHint: string | undefined;
 	if (pending) {
-		pendingHint = `雇佣待批 ${pending.members.length} 人`;
+		pendingHint = fill(lang, TXT.snapshot.hiresPending, { n: pending.members.length });
 	} else if (source.draftPhase === "drafting") {
-		pendingHint = "待确认计划";
+		pendingHint = pickLang(lang, TXT.snapshot.planPending);
 	}
 
 	const bossPreview = feed.bossSnapshot({
@@ -267,7 +272,7 @@ export function buildViewSnapshot(
 					assigner === "boss"
 						? "boss"
 						: assigner === "user"
-							? "用户"
+							? pickLang(lang, TXT.node.user)
 							: team.members[assigner]?.codename || assigner;
 				const targetMember = team.members[job.target];
 				const worktreeBranch = worktrees.get(taskId);
