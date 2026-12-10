@@ -240,7 +240,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		expect(sideEffects > 0 && notices.length === 0, "start 后跟含 -h 的任务正文不应被误拦截为帮助").toBeTruthy();
 
 		const docsHelp = execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs"), "-h"], { cwd: root, encoding: "utf8" });
-		expect(docsHelp.includes("用法:") && docsHelp.includes("--verbose"), `check-docs.mjs -h 应输出用法：${docsHelp}`).toBeTruthy();
+		expect(docsHelp.includes("Usage:") && docsHelp.includes("--verbose"), `check-docs.mjs -h 应输出用法：${docsHelp}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -12,6 +12,6 @@ Read-only full-screen cost and token-trace analysis window for `/steward cost`: 
 
 ## Development rules and hard constraints
 
-- **Terminology anchors (kept verbatim for `check-docs`)**: `中文代号` = the member's Chinese codename, `6 个页签` = the six tabs of this window.
-- **Identity display and M13 redaction**: the main list and ranking show only the member's Chinese codename (internal English id and `taskId` are hidden, truncated safely by display columns to keep alignment); only the detail dialog opened with Enter keeps the full id and `taskId`, and a per-turn detail must never print unredacted tool arguments or raw shell commands.
+- **Terminology anchors**: the main list always displays the member codename, and this window has 6 tabs.
+- **Identity display and M13 redaction**: the main list and ranking show only the member codename (internal English id and `taskId` are hidden, truncated safely by display columns to keep alignment); only the detail dialog opened with Enter keeps the full id and `taskId`, and a per-turn detail must never print unredacted tool arguments or raw shell commands.
 - **Read-only and self-healing**: data read failures must fall back to `../fault.ts` rendering with the dirty flag kept until the next frame self-heals, and never throw into `pi-tui`.

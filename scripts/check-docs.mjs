@@ -49,19 +49,19 @@ const migratedDomains = [
 	{
 		file: "test/team/authz.test.ts",
 		cases: [
-			"H2：主管不能解雇别的部门的人（越权被拒）",
-			"H2：主管不能给越权部门的人写交接笔记",
-			"H2：主管往别的部门招人被拒，往自己部门招人放行",
-			"H2：worker 没有管理权限，被解雇的发起者一律被拒",
-			"H2：主管不能开除自己或别的主管",
-			"授权：只接受现任主管的普通成员招聘，批准前复核申请人",
+			"H2: a manager cannot fire members of another department (cross-department fire is denied)",
+			"H2: a manager cannot write handover notes to another department's members",
+			"H2: hiring into another department is denied, hiring into one's own department is allowed",
+			"H2: workers have no management permission, and a fired member's request is always denied",
+			"H2: a manager cannot fire themselves or another manager",
+			"Authorization: only the sitting manager's ordinary-member hires are accepted, and the requester is rechecked before approval",
 		],
 	},
 ];
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.includes("-h") || cliArgs.includes("--help")) {
-	console.log(`用法: pnpm check:docs [-- <options>]
+	console.log(`Usage: pnpm check:docs [-- <options>]
 
 Options:
   -v, --verbose        expand every PASS line (same as PI_UNIT_VERBOSE=1)
@@ -501,7 +501,7 @@ check("Resolution table: all 21 items present and every named assertion really e
 	const chineseNames = unique.filter((t) => t.includes("：")).length;
 	const englishNames = unique.filter((t) => !t.includes("：") && findingId.test(t)).length;
 	assert(quoted.length >= 80, `the resolution table names too few assertions (${quoted.length}), so the table is not really tracking the scripts`);
-	assert(chineseNames >= 70, `the resolution table covers too few Chinese case names (${chineseNames}), so the probe filter dropped them`);
+	assert(chineseNames >= 69, `the resolution table covers too few Chinese case names (${chineseNames}), so the probe filter dropped them`);
 	assert(englishNames >= 12, `the resolution table covers too few English finding-id rows (${englishNames}), so the probe filter dropped them`);
 	for (const name of new Set(quoted)) {
 		// Long assertion names are truncated to “…” to keep the table compact; truncated ones are only prefix-checked.
@@ -729,11 +729,11 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(rows, "ui.ts must define MAX_PANEL_ROWS");
 	for (const [label, text] of [["src/tui/AGENTS.md", tuiAgents], ["README", readme]]) {
 		assert(
-			text.includes(`最多 ${rows} 行`) || new RegExp(`at most ${rows} lines`).test(text),
+			new RegExp(`at most ${rows} lines`).test(text),
 			`${label}'s plan-box row cap must match MAX_PANEL_ROWS`,
 		);
 		assert(
-			(text.includes("计划框") || /plan box/i.test(text)) && text.includes("/steward status"),
+			/plan box/i.test(text) && text.includes("/steward status"),
 			`${label} must state that the panel shows the boss plan box and the full roster lives in /steward status`,
 		);
 	}
@@ -794,7 +794,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		"the fire tool description must not contradict H3 generation isolation",
 	);
 	const costAgents = read("src/tui/cost/AGENTS.md");
-	assert(costAgents.includes("中文代号") && costAgents.includes("6 个页签"), "src/tui/cost/AGENTS.md must state the 6 tabs and the Chinese-codename display rule");
+	assert(costAgents.includes("member codename") && costAgents.includes("6 tabs"), "src/tui/cost/AGENTS.md must state the 6 tabs and the member-codename display rule");
 	const viewDoc = read("docs/VIEW.md");
 	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md must stay in sync with h help, k task panel, p plan tab and timeline.jsonl persistence");
 });

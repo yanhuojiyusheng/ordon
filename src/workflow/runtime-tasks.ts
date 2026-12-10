@@ -2369,7 +2369,7 @@ export class TaskController {
 					assigner === "boss"
 						? "boss"
 						: assigner === "user"
-							? "用户"
+							? "user"
 							: this.host.team.members[assigner]
 								? this.host.codenameOf(assigner)
 								: finalRec.assignerLabel || assigner;
