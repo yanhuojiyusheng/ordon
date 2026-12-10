@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync, type Stats } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
@@ -303,22 +305,94 @@ function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null |
 }
 
 /**
+ * Locate the `@earendil-works/pi-coding-agent` ESM entry belonging to the currently running host `pi` process.
+ *
+ * When `pi-steward` runs from a local checkout (`pi -e .`) or carries an older local `node_modules/@earendil-works/pi-coding-agent`
+ * devDependency, Node's default ESM resolution from `src/rack/rack.ts` hits the package-local copy instead of the host `pi` SDK,
+ * causing built-in providers added in newer Pi versions (e.g. `google-ai-ultra`) to exist in Boss but vanish in member racks.
+ */
+export function resolveHostCodingAgentEntry(
+	entryScript: string | undefined = process.argv[1],
+	baseEnv: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+	const explicit = baseEnv.PI_STEWARD_HOST_SDK?.trim();
+	if (explicit) return explicit;
+	if (!entryScript) return undefined;
+	let realEntry: string;
+	try {
+		realEntry = realpathSync(entryScript);
+	} catch {
+		return undefined;
+	}
+	// 1. Walk up from the host CLI script (covers global/monorepo/managed `pi` installs where argv[1] lives inside `@earendil-works/pi-coding-agent`).
+	let dir = dirname(realEntry);
+	for (let depth = 0; depth < 8; depth += 1) {
+		const pkgPath = join(dir, "package.json");
+		if (existsSync(pkgPath)) {
+			try {
+				const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+					name?: unknown;
+					main?: unknown;
+					exports?: Record<string, unknown> | string;
+				};
+				if (pkg.name === "@earendil-works/pi-coding-agent") {
+					const dot = typeof pkg.exports === "string"
+						? pkg.exports
+						: pkg.exports && typeof pkg.exports === "object"
+							? pkg.exports["."]
+							: undefined;
+					const rel = typeof dot === "string"
+						? dot
+						: dot && typeof dot === "object" && typeof (dot as { import?: unknown }).import === "string"
+							? (dot as { import: string }).import
+							: typeof pkg.main === "string"
+								? pkg.main
+								: "./dist/index.js";
+					const candidate = resolve(dir, rel);
+					if (existsSync(candidate)) return pathToFileURL(candidate).href;
+				}
+			} catch {
+				// Ignore unreadable/malformed package.json and continue walking up.
+			}
+		}
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	// 2. Fallback: if the host CLI is a wrapper script importing `@earendil-works/pi-coding-agent`, resolve from that script's location.
+	try {
+		const resolved = createRequire(realEntry).resolve("@earendil-works/pi-coding-agent");
+		if (existsSync(resolved)) return pathToFileURL(resolved).href;
+	} catch {
+		// Not running inside a host that exposes `@earendil-works/pi-coding-agent` (e.g. unit test runner).
+	}
+	return undefined;
+}
+
+/**
  * Build the environment variables for the rack child process:
  * The Pi SDK's codemode module defaults to a global `DEFAULT_MAX_CODEMODE_WORKERS = 2` (queueing times out after 60s),
  * but a single rack process hosts `rackSize` (6 by default) members; when `PI_CODEMODE_MAX_WORKERS` is not explicitly configured,
  * automatically pass through `max(2, rackSize)` so concurrent slow scripts in one rack do not starve each other.
  */
-export function rackSpawnEnv(rackSize: number, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function rackSpawnEnv(
+	rackSize: number,
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	entryScript: string | undefined = process.argv[1],
+): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
 	const parsed = existing !== undefined ? Number(existing) : Number.NaN;
 	const workers = Number.isInteger(parsed) && parsed > 0
 		? parsed
 		: Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
+	const hostSdk = resolveHostCodingAgentEntry(entryScript, baseEnv);
 	return {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
 		// Prevent the rack child from recursively loading pi-steward itself when it loads user global extensions.
 		PI_STEWARD_IN_RACK: "1",
+		// Forward the host `pi` process's SDK entry so member racks stay version-aligned with Boss.
+		...(hostSdk ? { PI_STEWARD_HOST_SDK: hostSdk } : {}),
 	};
 }
 

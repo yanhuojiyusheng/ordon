@@ -15,7 +15,7 @@ import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, depa
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
-import { resolveMemberModelConfig } from "../rack/model-spec.js";
+import { isThinkingLevel, resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
@@ -657,8 +657,26 @@ export class StewardRuntime {
 				this.options.onWarning?.(event.text);
 				return;
 			}
+			if (event.kind === "model_info") {
+				this.tracker.setActualModel(member, {
+					...(event.model ? { model: event.model } : {}),
+					...(event.thinkingLevel ? { thinkingLevel: event.thinkingLevel } : {}),
+					...(event.fallback ? { fallback: true } : {}),
+				});
+				return;
+			}
 			if (event.kind === "turn_trace") {
-				const taskId = this.tracker.get(member)?.taskId;
+				const st = this.tracker.get(member);
+				const taskId = st?.taskId;
+				const traceModel = event.trace.model;
+				if (!st?.actualModel && traceModel?.provider && (traceModel.requestedId || traceModel.id)) {
+					const actual = `${traceModel.provider}/${traceModel.requestedId ?? traceModel.id}`;
+					const thinking = isThinkingLevel(traceModel.thinkingLevel) ? traceModel.thinkingLevel : undefined;
+					this.tracker.setActualModel(member, {
+						model: actual,
+						...(thinking ? { thinkingLevel: thinking } : {}),
+					});
+				}
 				appendTokenTrace(this.paths, {
 					version: 1,
 					agent: {
@@ -1421,7 +1439,12 @@ export class StewardRuntime {
 		this.defaultModel = next;
 		for (const member of Object.values(this.team.members)) {
 			if (member.role === "boss") continue;
-			if (!member.model) this.wire(member);
+			if (!member.model) {
+				this.wire(member);
+				if ((this.tracker.get(member.name)?.state ?? "idle") === "idle") {
+					this.tracker.clearActualModel(member.name);
+				}
+			}
 		}
 	}
 
@@ -1493,6 +1516,9 @@ export class StewardRuntime {
 		if (roleBindingChanged) {
 			for (const member of members) {
 				this.wire(member);
+				if ((this.tracker.get(member.name)?.state ?? "idle") === "idle") {
+					this.tracker.clearActualModel(member.name);
+				}
 			}
 		}
 		if (rackSessionChanged) {

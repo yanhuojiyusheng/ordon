@@ -1052,7 +1052,10 @@ function drawDetailPane(
 	} else if (member) {
 		const stVis = palette.stateVisual(member.state);
 		const placeholder = pickLang(lang, TXT.detail.defaultValue);
-		const effModel = member.model ?? snapshot.boss.model ?? placeholder;
+		const baseModel = member.model ?? snapshot.boss.model ?? placeholder;
+		const effModel = member.modelFallback
+			? `${baseModel} (${pickLang(lang, { en: "fallback", zh: "已回退" })})`
+			: baseModel;
 		const effThinking = member.thinkingLevel ?? snapshot.boss.thinkingLevel ?? placeholder;
 		const memberActiveMs = (member.totalActiveMs ?? 0) + (member.runStartedAt ? Math.max(0, state.now - member.runStartedAt) : 0);
 		const activePart = memberActiveMs > 0 ? fill(lang, TXT.detail.activeTotal, { dur: formatDuration(memberActiveMs) }) : "";

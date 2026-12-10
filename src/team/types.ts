@@ -189,6 +189,12 @@ export interface MemberStatus {
 	planCurrent?: string;
 	/** Set when state is `stuck` or `dead`. */
 	note?: string;
+	/** Actual model active in the member's live session (e.g. `provider/id`), synced from rack after open/fallback. */
+	actualModel?: string;
+	/** Actual thinking level active in the member's live session. */
+	actualThinkingLevel?: ThinkingLevel;
+	/** True when the member's session fell back from the configured model to Pi's default model. */
+	modelFallback?: boolean;
 }
 
 /** Accumulated usage of one member (read from session stats by the rack). */

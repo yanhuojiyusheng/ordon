@@ -148,6 +148,8 @@ export interface MemberView {
 	lastEventAt: number;
 	model?: string;
 	thinkingLevel?: string;
+	/** True when the member's active session fell back from its configured model to Pi's default model. */
+	modelFallback?: boolean;
 	usage?: MemberUsage;
 	cost: number;
 	worktreeBranch?: string;

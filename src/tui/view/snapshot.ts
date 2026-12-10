@@ -144,8 +144,8 @@ export function buildViewSnapshot(
 			? waitTargets.map((id) => team.members[id]?.codename || id)
 			: undefined;
 		const resolved = source.resolveMemberModel?.(member);
-		const effectiveModel = resolved?.model ?? member.model;
-		const effectiveThinking = resolved?.thinkingLevel ?? member.thinkingLevel;
+		const effectiveModel = st?.actualModel ?? resolved?.model ?? member.model;
+		const effectiveThinking = st?.actualThinkingLevel ?? resolved?.thinkingLevel ?? member.thinkingLevel;
 		const totalActiveMs = Math.max(st?.totalActiveMs ?? 0, member.totalActiveMs ?? 0);
 		const memberPlan = planByTarget.get(member.name);
 		const counts = memberPlan ? planCounts(memberPlan) : undefined;
@@ -173,6 +173,7 @@ export function buildViewSnapshot(
 			lastEventAt: st?.lastEventAt ?? now,
 			...(effectiveModel ? { model: effectiveModel } : {}),
 			...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
+			...(st?.modelFallback ? { modelFallback: true } : {}),
 			...(member.usage ? { usage: member.usage } : {}),
 			cost: member.cost ?? 0,
 			...(wt ? { worktreeBranch: wt } : {}),

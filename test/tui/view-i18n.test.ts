@@ -267,3 +267,60 @@ it("view/i18n：en 状态词按 key 逐条钉死（state.idle/running/stopped ·
 function visibleWidthOf(line: string): number {
 	return visibleWidth(stripTerminalSequences(line));
 }
+
+it("view/detail prefers actual live session model over configured model and labels fallbacks in en and zh", () => {
+	const team = makeTeamFixture(1, 1) as Team;
+	const statuses = new Map<string, unknown>([
+		[
+			"m1",
+			{
+				name: "m1",
+				state: "running",
+				lastEventAt: 11_000,
+				actualModel: "magpie/group/general",
+				actualThinkingLevel: "medium",
+				modelFallback: true,
+			},
+		],
+	]);
+	const source = dev<SnapshotSource>({
+		...makeSnapshotSource(team, { statuses }),
+		resolveMemberModel: () => ({ model: "google-ai-ultra/gemini-4-hydrogen", thinkingLevel: "high" }),
+	});
+	const feed = new ViewFeed();
+
+	for (const [lang, expectedTag] of [
+		["en", "magpie/group/general (fallback)"],
+		["zh", "magpie/group/general (已回退)"],
+	] as const) {
+		const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000, lang });
+		const m1 = snap.departments.flatMap((d) => d.members).find((m) => m.name === "m1");
+		expect(m1?.model).toBe("magpie/group/general");
+		expect(m1?.thinkingLevel).toBe("medium");
+		expect(m1?.modelFallback).toBe(true);
+
+		const layout = computeLayout(snap, 130, 32, { page: 0, scrollY: 0, timelineMode: "compact" });
+		const palette = createPalette(fakeTheme("dark"), false, lang);
+		const out = renderViewLines(
+			snap,
+			layout,
+			palette,
+			dev<RenderState>({
+				now: 12_000,
+				selectedId: "m1",
+				detailId: "m1",
+				detailScroll: 0,
+				showHelp: false,
+				filter: "all",
+				timelineMode: "compact",
+				timelineCursor: 0,
+				arrows: [],
+				lang,
+			}),
+		)
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+		expect(out).toContain(expectedTag);
+		expect(out).not.toContain("google-ai-ultra/gemini-4-hydrogen");
+	}
+});

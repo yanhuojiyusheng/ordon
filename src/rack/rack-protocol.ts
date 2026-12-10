@@ -282,6 +282,8 @@ export type RackEvent =
 	| { kind: "settled"; id?: string; text?: string; error?: string; generation?: number }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "turn_trace"; trace: TurnTracePayload; generation?: number }
+	/** Effective model and thinking level actually active in the member's session after opening and fallback resolution. */
+	| { kind: "model_info"; model?: string; thinkingLevel?: ThinkingLevel; fallback?: boolean; generation?: number }
 	| { kind: "log"; text: string; generation?: number; level?: "warning" | "info" }
 	/** The foreground decides where a report goes from the message's outer member name, generation and current roster. */
 	| {
@@ -386,6 +388,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"settled",
 	"usage",
 	"turn_trace",
+	"model_info",
 	"log",
 	"report",
 	"talk",

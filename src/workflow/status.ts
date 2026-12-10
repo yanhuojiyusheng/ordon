@@ -928,6 +928,9 @@ export class StatusTracker {
 			...(priorRunMs > 0 ? { priorRunMs } : {}),
 			...(prevTotal > 0 ? { totalActiveMs: prevTotal } : {}),
 			...(taskId ? { taskId } : {}),
+			...(current?.actualModel ? { actualModel: current.actualModel } : {}),
+			...(current?.actualThinkingLevel ? { actualThinkingLevel: current.actualThinkingLevel } : {}),
+			...(current?.modelFallback ? { modelFallback: true } : {}),
 		};
 		const preview = current?.preview;
 		if (preview) status.preview = preview;
@@ -938,6 +941,36 @@ export class StatusTracker {
 		this.stuckWarned.delete(name);
 		this.flush(status);
 		return status;
+	}
+
+	/** Record the actual model and thinking level reported by the member's live session (without altering run/idle state or timestamps). */
+	setActualModel(
+		name: string,
+		info: { model?: string; thinkingLevel?: MemberStatus["actualThinkingLevel"]; fallback?: boolean },
+	): void {
+		const existing = this.states.get(name) ?? this.remoteStatus(name);
+		const status: MemberStatus = existing
+			? { ...existing }
+			: { name, state: "idle", lastEventAt: Date.now() };
+		if (info.model) status.actualModel = info.model;
+		else delete status.actualModel;
+		if (info.thinkingLevel) status.actualThinkingLevel = info.thinkingLevel;
+		else delete status.actualThinkingLevel;
+		if (info.fallback) status.modelFallback = true;
+		else delete status.modelFallback;
+		this.flush(status);
+	}
+
+	/** Clear cached live-session model info when a member's configured model binding changes while idle. */
+	clearActualModel(name: string): void {
+		const existing = this.states.get(name);
+		if (!existing) return;
+		if (!existing.actualModel && !existing.actualThinkingLevel && !existing.modelFallback) return;
+		const next: MemberStatus = { ...existing };
+		delete next.actualModel;
+		delete next.actualThinkingLevel;
+		delete next.modelFallback;
+		this.flush(next);
 	}
 
  /* Removes a member (clears the in-memory trace on fire). */

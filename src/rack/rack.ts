@@ -19,20 +19,17 @@
  *   { type: "fatal", error }
  */
 
-import {
-	createAgentSession,
-	createCodemodeExtension,
-	DefaultResourceLoader,
-	generateSummary,
-	getAgentDir,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	type ExtensionAPI,
+import type {
+	DefaultResourceLoader as DefaultResourceLoaderType,
+	ExtensionAPI,
+	ModelRuntime as ModelRuntimeType,
+	SessionManager as SessionManagerType,
+	SettingsManager as SettingsManagerType,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
@@ -48,6 +45,31 @@ process.stdout.write = process.stderr.write.bind(process.stderr) as typeof proce
 const rackProcessState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
 rackProcessState.__piStewardInRack = true;
 delete process.env.PI_STEWARD_IN_RACK;
+// Load the host `pi` process's `@earendil-works/pi-coding-agent` SDK when forwarded by `rackSpawnEnv`, falling back to
+// package-local resolution. Delete the env var immediately so member bash subprocesses do not inherit it.
+const hostSdkSpec = process.env.PI_STEWARD_HOST_SDK?.trim();
+delete process.env.PI_STEWARD_HOST_SDK;
+async function loadPiCodingAgent(): Promise<typeof import("@earendil-works/pi-coding-agent")> {
+	if (hostSdkSpec) {
+		try {
+			const target = hostSdkSpec.startsWith("file://") ? hostSdkSpec : pathToFileURL(hostSdkSpec).href;
+			return (await import(target)) as typeof import("@earendil-works/pi-coding-agent");
+		} catch {
+			// Fall back to package-local SDK if the host entry cannot be imported.
+		}
+	}
+	return await import("@earendil-works/pi-coding-agent");
+}
+const {
+	createAgentSession,
+	createCodemodeExtension,
+	DefaultResourceLoader,
+	generateSummary,
+	getAgentDir,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} = await loadPiCodingAgent();
 import { createMemberTools } from "../tools/member/index.ts";
 import {
 	buildCompactedCloneSeed,
@@ -118,7 +140,7 @@ const BILI_TOOLS = [
 function toolsForRole(
 	role: string | undefined,
 	explicit: unknown,
-	loader: DefaultResourceLoader,
+	loader: DefaultResourceLoaderType,
 	enableCodemode: boolean,
 	enableBili: boolean,
 ): string[] {
@@ -139,12 +161,12 @@ function createMemberSettingsManager(
 	cwd: string,
 	agentDir: string,
 	compaction: MemberCompactionSpec,
-): SettingsManager {
+): SettingsManagerType {
 	const base = SettingsManager.create(cwd, agentDir);
 	const hasRatio = typeof compaction.triggerRatio === "number" && compaction.triggerRatio > 0 && compaction.triggerRatio < 1;
 	const hasCap = typeof compaction.maxTokens === "number" && compaction.maxTokens > 0;
 	if (!hasRatio && !hasCap) return base;
-	type CompactionModelArg = Parameters<SettingsManager["getCompactionSettings"]>[0] & { contextWindow?: number };
+	type CompactionModelArg = Parameters<SettingsManagerType["getCompactionSettings"]>[0] & { contextWindow?: number };
 	return new Proxy(base, {
 		get(target, prop) {
 			if (prop === "getCompactionReserveTokens") {
@@ -177,7 +199,7 @@ function createMemberSettingsManager(
 interface SessionEntry {
 	name: string;
 	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
-	modelRuntime: ModelRuntime;
+	modelRuntime: ModelRuntimeType;
 	busy: boolean;
 	/** Whether this turn emitted a collaboration action awaiting a reply (talk / report(blocker) / create_task); cleared by report(done) or when a new run starts. */
 	awaitingReply?: boolean;
@@ -484,7 +506,7 @@ function createWorktreeGuardExtension(
 }
 
 /** Reuse the ModelRuntime by agentDir and config file timestamp, cutting cold-start cost when one rack builds several sessions. */
-let cachedModelRuntime: { key: string; promise: Promise<ModelRuntime> } | undefined;
+let cachedModelRuntime: { key: string; promise: Promise<ModelRuntimeType> } | undefined;
 
 function fileStamp(path: string): string {
 	try {
@@ -495,10 +517,11 @@ function fileStamp(path: string): string {
 	}
 }
 
-function getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
+function getSharedModelRuntime(agentDir: string): Promise<ModelRuntimeType> {
 	const authPath = join(agentDir, "auth.json");
 	const modelsPath = join(agentDir, "models.json");
-	const key = `${agentDir}|${fileStamp(authPath)}|${fileStamp(modelsPath)}`;
+	const modelsStorePath = join(agentDir, "models-store.json");
+	const key = `${agentDir}|${fileStamp(authPath)}|${fileStamp(modelsPath)}|${fileStamp(modelsStorePath)}`;
 	if (cachedModelRuntime?.key === key) return cachedModelRuntime.promise;
 	const promise = ModelRuntime.create({ authPath, modelsPath }).catch((error) => {
 		if (cachedModelRuntime?.promise === promise) cachedModelRuntime = undefined;
@@ -834,7 +857,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 /** Use the member's current model to run one Pi native summary compaction over the over-threshold extracted knowledge (shared by clone cold start and role-switch hot rebind). */
 async function summarizeCloneSeedWithModel(
 	session: SessionEntry["session"],
-	modelRuntime: ModelRuntime,
+	modelRuntime: ModelRuntimeType,
 	pending: PendingCloneCompaction,
 ): Promise<{ ok: true; finalSeed: string; modelLabel: string } | { ok: false; reason: string; missingModel?: boolean }> {
 	const model = session.model;
@@ -895,7 +918,7 @@ async function summarizeCloneSeedWithModel(
  */
 async function compactPendingCloneSeed(
 	session: SessionEntry["session"],
-	modelRuntime: ModelRuntime,
+	modelRuntime: ModelRuntimeType,
 	sessionFile: string,
 	cwd: string,
 	pending: PendingCloneCompaction,
@@ -947,8 +970,8 @@ async function compactPendingCloneSeed(
 /** When a live session switches roles in place and the distilled knowledge exceeds the threshold, append a compacted new root branch at the end of the original SessionManager (keeping all historical billing entries). */
 async function compactRoleSwitchSeedInManager(
 	session: SessionEntry["session"],
-	manager: SessionManager,
-	modelRuntime: ModelRuntime,
+	manager: SessionManagerType,
+	modelRuntime: ModelRuntimeType,
 	pending: PendingCloneCompaction,
 	name: string,
 	generation: number,
@@ -994,7 +1017,7 @@ async function compactRoleSwitchSeedInManager(
 
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
-): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntime }> {
+): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntimeType }> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
@@ -1120,7 +1143,7 @@ async function openMemberSession(
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
 	const modelRuntime = await getSharedModelRuntime(agentDir);
-	let resolvedModel: ReturnType<ModelRuntime["getModels"]>[number] | undefined;
+	let resolvedModel: ReturnType<ModelRuntimeType["getModels"]>[number] | undefined;
 	let resolvedThinking = explicitThinking;
 	let pendingModelWarning: string | undefined;
 	if (modelSpec) {
@@ -1257,9 +1280,17 @@ async function openMemberSession(
 				send({ type: "event", name, event: { kind: "log", text: `extension error (${error.event}): ${error.error}` } });
 			},
 		});
-		// If the configured modelSpec comes from a custom provider registered by an extension, the provider only joins the registry after `bindExtensions()`:
-		// so resolve once more and switch here, warning only if the second resolution still misses.
+		// If the configured modelSpec comes from a custom provider registered by an extension, the provider only joins the registry after `bindExtensions()`
+		// (and dynamic/stored models only populate after `refresh({ allowNetwork: false })`, matching Pi's `createAgentSessionServices`):
+		// refresh and resolve once more here, warning only if the second resolution still misses.
 		if (modelSpec && !resolvedModel) {
+			if (typeof modelRuntime.refresh === "function") {
+				try {
+					await modelRuntime.refresh({ allowNetwork: false });
+				} catch {
+					// Keep existing snapshot on refresh error and still attempt resolution below.
+				}
+			}
 			const retryResolved = resolveConfiguredModelForMember(
 				modelSpec,
 				explicitThinking,
@@ -1280,6 +1311,21 @@ async function openMemberSession(
 				type: "event",
 				name,
 				event: { kind: "log", generation, level: "warning", text: `${codename}(${name}) ${pendingModelWarning}` },
+			});
+		}
+		const activeModelSpec = session.model ? `${session.model.provider}/${session.model.id}` : undefined;
+		const activeThinking = isThinkingLevel(session.thinkingLevel) ? session.thinkingLevel : undefined;
+		if (activeModelSpec || activeThinking || pendingModelWarning) {
+			send({
+				type: "event",
+				name,
+				event: {
+					kind: "model_info",
+					generation,
+					...(activeModelSpec ? { model: activeModelSpec } : {}),
+					...(activeThinking ? { thinkingLevel: activeThinking } : {}),
+					...(pendingModelWarning ? { fallback: true } : {}),
+				},
 			});
 		}
 		// The name goes into session_info so external observers can distinguish generations of same-named members.

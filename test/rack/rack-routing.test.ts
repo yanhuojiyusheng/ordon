@@ -1815,3 +1815,62 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 		await pool.shutdownAndWait().catch(() => undefined);
 	}
 });
+
+it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HOST_SDK and model_info updates StatusTracker", () => {
+	const { resolveHostCodingAgentEntry, rackSpawnEnv } = hostModule;
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-sdk-")));
+	try {
+		const pkgRoot = join(dir, "pi-host", "packages", "coding-agent");
+		const cliPath = join(pkgRoot, "dist", "bundle", "cli.js");
+		const indexPath = join(pkgRoot, "dist", "index.js");
+		const binDir = join(dir, "bin");
+		const symlinkBin = join(binDir, "pi");
+		mkdirSync(join(pkgRoot, "dist", "bundle"), { recursive: true });
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(
+			join(pkgRoot, "package.json"),
+			JSON.stringify({
+				name: "@earendil-works/pi-coding-agent",
+				version: "1.9.0",
+				exports: { ".": { import: "./dist/index.js" } },
+			}),
+			"utf8",
+		);
+		writeFileSync(cliPath, "// cli\n", "utf8");
+		writeFileSync(indexPath, "export {};\n", "utf8");
+		symlinkSync(cliPath, symlinkBin);
+
+		const expectedHref = pathToFileURL(indexPath).href;
+		expect(resolveHostCodingAgentEntry(symlinkBin, {})).toBe(expectedHref);
+		expect(rackSpawnEnv(4, {}, symlinkBin).PI_STEWARD_HOST_SDK).toBe(expectedHref);
+		expect(resolveHostCodingAgentEntry(symlinkBin, { PI_STEWARD_HOST_SDK: "file:///override/index.js" })).toBe(
+			"file:///override/index.js",
+		);
+
+		const unrelatedScript = join(dir, "other.js");
+		writeFileSync(unrelatedScript, "// unrelated\n", "utf8");
+		expect(resolveHostCodingAgentEntry(unrelatedScript, {})).toBeUndefined();
+
+		// model_info is a valid RackEvent and updates StatusTracker without altering idle state or being wiped by begin().
+		expect(isRackEvent({ kind: "model_info", model: "magpie/group/general", thinkingLevel: "high", fallback: true })).toBe(true);
+		const projDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-actual-model-")));
+		const paths = stewardPaths(projDir);
+		ensureDirs(paths);
+		const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+		tracker.ensureIdle("ning");
+		tracker.setActualModel("ning", { model: "magpie/group/general", thinkingLevel: "medium", fallback: true });
+		expect(tracker.get("ning")?.state).toBe("idle");
+		expect(tracker.get("ning")?.actualModel).toBe("magpie/group/general");
+		expect(tracker.get("ning")?.actualThinkingLevel).toBe("medium");
+		expect(tracker.get("ning")?.modelFallback).toBe(true);
+		tracker.begin("ning", "t-1");
+		expect(tracker.get("ning")?.actualModel).toBe("magpie/group/general");
+		expect(tracker.get("ning")?.modelFallback).toBe(true);
+		tracker.clearActualModel("ning");
+		expect(tracker.get("ning")?.actualModel).toBeUndefined();
+		expect(tracker.get("ning")?.modelFallback).toBeUndefined();
+		rmSync(projDir, { recursive: true, force: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
