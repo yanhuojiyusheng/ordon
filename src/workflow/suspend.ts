@@ -7,20 +7,20 @@ import type { Member } from "../team/types.js";
 import { clipText } from "./report.js";
 
 /**
- * 暂离（解雇 / 部门解散）的归档。
+ * Archive of suspensions (dismissal / department dissolution).
  *
- * 产品规则：解雇不是「抹掉」，而是**暂离**。人从花名册上下来、手上的活停下来，
- * 但 30 分钟内 boss 可以把它召回（原部门、原代号、原会话）；逾期才真的离职。
- * 既然是「暂时」，走的时候就有东西要交接：手上在跑的活干到哪、还有哪些排队没开、
- * 已经出了哪些报告。这些按「成员＋消息」写进一个文件，**解散操作把路径返回给 boss**，
- * 召回的人接手时先读它。
+ * Product rule: dismissal is not "erasing" but **suspension**. The person leaves the roster and their work stops, but
+ * within 30 minutes boss can recall them (same department, same codename, same session); only past the deadline is it
+ * a real departure. Since it is "temporary", something must be handed over on the way out: how far the running work got,
+ * what is still queued and unstarted, which reports have been produced. These are written per "member + message" into
+ * one file, **and the dissolution operation returns the path to boss**, so a recalled member reads it first on takeover.
  *
- * 为什么一个成员一个文件、而不是一个部门一个大文件：召回是逐个/逐个部门进行的，
- * 一个成员一个文件才能在「只召回其中三个人」时精确地只交那三份；也方便 boss 直接
- * `read` 某一个人的现场，而不用在几百行里翻。
+ * Why one file per member instead of one big file per department: recall happens member by member / department by
+ * department, so one file per member lets a "recall only three of them" hand over exactly those three; it also lets boss
+ * `read` one person's scene directly instead of digging through hundreds of lines.
  */
 
-/** 归档文件里单条记录的形态（按任务写入，读起来是一条一条的）。 */
+/** Shape of a single record in the archive file (written per task, read one by one). */
 export interface ArchiveTask {
 	taskId?: string;
 	target?: string;
@@ -32,46 +32,46 @@ export interface ArchiveTask {
 
 export interface ArchiveFile {
 	version: 1;
-	/** 成员名（文件名同名，已做安全校验）。 */
+	/** Member name (same as the file name, already safety-validated). */
 	name: string;
 	codename: string;
 	role: string;
 	department: string;
-	/** 为什么离场：个人解雇 / 部门解散。 */
+	/** Why they left: individual dismissal / department dissolution. */
 	reason: "fire" | "suspend";
-	/** 暂离时间与召回截止点（毫秒）。 */
+	/** Suspension time and recall deadline (milliseconds). */
 	firedAt: number;
 	deadline: number;
-	/** 会话文件（召回要恢复的是同一个人，不是同名新人）。 */
+	/** Session file (recall must restore the same person, not a new namesake). */
 	sessionFile: string;
-	/** 手上正在跑 / 排队中的任务（已停）。 */
+	/** Tasks that were running / queued (already stopped). */
 	tasks: ArchiveTask[];
-	/** 已出的报告文件名（只留文件名，内容本来就在 reports/ 里）。 */
+	/** Report file names already produced (names only; the content is in reports/ anyway). */
 	reports: string[];
-	/** 交接给下一位的说明（boss 或新部长读它）。 */
+	/** Explanation handed to the next person (read by boss or the new manager). */
 	summary: string;
 }
 
-/** 归档文件名：`<name>-<时间戳>.md`（md 方便直接 read，机器读也够）。 */
+/** Archive file name: `<name>-<timestamp>.md` (md is directly readable; good enough for machines too). */
 export function archiveFile(paths: StewardPaths, name: string, firedAt: number): string {
 	const safe = assertSafeName(name, "member name");
 	return join(paths.archive, `${safe}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
-/** 部门解散的归档（整部门一个文件，路径要返回给 boss）。 */
+/** Archive of a department dissolution (one file per department; the path is returned to boss). */
 export function departmentArchiveFile(paths: StewardPaths, department: string, firedAt: number): string {
 	const label = department.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
 	const key = createHash("sha256").update(department).digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
-/** 供召回窗口内恢复部门看板用的临时快照文件（位于 archive 目录，不混入活跃 boards/）。 */
+/** Temporary snapshot file for restoring a department board inside the recall window (lives in archive, never mixed into the active boards/). */
 export function departmentBoardSnapshotFile(paths: Pick<StewardPaths, "archive">, department: string): string {
 	const key = createHash("sha256").update(department.trim(), "utf8").digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-board-${key}.json`);
 }
 
-/** 保存解散部门的看板快照（与成员暂离共享同一个召回截止时间 deadline）。 */
+/** Save the board snapshot of a dissolved department (shares the same recall deadline with member suspensions). */
 export function saveDepartmentBoardSnapshot(
 	paths: Pick<StewardPaths, "archive">,
 	department: string,
@@ -88,8 +88,9 @@ export function saveDepartmentBoardSnapshot(
 }
 
 /**
- * 取出并消费召回窗口内的部门看板快照：
- * 无论是否过期都会删除快照文件；仅当未过期且部门名匹配时返回原看板正文。
+ * Take and consume the department board snapshot inside the recall window:
+ * the snapshot file is deleted whether expired or not; the original board body is returned only when it is unexpired and
+ * the department name matches.
  */
 export function takeDepartmentBoardSnapshot(
 	paths: Pick<StewardPaths, "archive">,
@@ -108,7 +109,7 @@ export function takeDepartmentBoardSnapshot(
 	try {
 		rmSync(file, { force: true });
 	} catch {
-		// 忽略并发清理
+		// Ignore concurrent cleanup
 	}
 	try {
 		const parsed = JSON.parse(raw) as { department?: unknown; content?: unknown; deadline?: unknown };
@@ -121,22 +122,22 @@ export function takeDepartmentBoardSnapshot(
 	}
 }
 
-/** 清理已不再需要的部门看板暂离快照（空部门解散或无看板内容时调用）。 */
+/** Remove a suspended department board snapshot that is no longer needed (called when an empty department is dissolved or no board content exists). */
 export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive">, department: string): void {
 	const name = department.trim();
 	if (!name) return;
 	try {
 		rmSync(departmentBoardSnapshotFile(paths, name), { force: true });
 	} catch {
-		// 忽略不存在或并发已清理的场景。
+		// Ignore absent files or concurrently cleaned-up scenes.
 	}
 }
 
 /**
- * 从已有的报告文件里摘出一条交接用的痕迹（暂离的人手上那条活干到哪了）。
+ * Extract a handover trace from an existing report file (how far the suspended person's work got).
  *
- * 只读前几行：报告是给人看的，摘取 summary 用不着整份正文，也避免把一大堆
- * 输出灌进归档（存档是要给人读的）。
+ * Read only the first lines: the report is for humans, and extracting the summary does not need the whole body; it also
+ * avoids pouring a large output into the archive (the archive is meant to be read by people).
  */
 export function readReportDigest(path: string): { status?: string; result?: string } {
 	try {
@@ -149,7 +150,7 @@ export function readReportDigest(path: string): { status?: string; result?: stri
 	}
 }
 
-/** 一条消息渲染成 markdown 小节。 */
+/** Render one message as a markdown section. */
 function renderTask(task: ArchiveTask, index: number): string {
 	const head = `### ${index + 1}. ${task.status === "running" ? "[stopped while running]" : task.status === "queued" ? "[queued, not started]" : task.status === "failed" ? "[failed]" : "[completed]"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
 	const lines = [head, ""];
@@ -159,7 +160,7 @@ function renderTask(task: ArchiveTask, index: number): string {
 	return lines.join("\n");
 }
 
-/** 把一份归档渲染成 markdown。 */
+/** Render an archive as markdown. */
 export function renderArchive(file: ArchiveFile): string {
 	const lines: string[] = [];
 	lines.push(`# Suspension archive: ${file.codename} (${file.name})`);
@@ -187,7 +188,7 @@ export function renderArchive(file: ArchiveFile): string {
 	return lines.join("\n");
 }
 
-/** 写一份归档，返回路径（boss 要能拿到路径）。 */
+/** Write one archive and return its path (boss must be able to get the path). */
 export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
 	mkdirSync(paths.archive, { recursive: true });
 	const path = archiveFile(paths, file.name, file.firedAt);
@@ -195,7 +196,7 @@ export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
 	return path;
 }
 
-/** 部门解散：整部门一个归档，把所有人的现场合在一份里。 */
+/** Department dissolution: one archive per department, combining everyone's scene in one file. */
 export function writeDepartmentArchive(
 	paths: StewardPaths,
 	department: string,
@@ -224,7 +225,7 @@ export function writeDepartmentArchive(
 	return path;
 }
 
-/** 成员是否还能被召回到某个部门（部门还在就必须是成员；部门解散了则回原部门）。 */
+/** Whether a member can still be recalled into a department (if the department still exists the member must be in it; if dissolved, restore the original department). */
 export function recallTargetOf(member: Member): string {
 	return member.department ?? "";
 }

@@ -77,7 +77,7 @@ const JS_CONTROL_KEYWORDS = new Set([
 	"constructor",
 ]);
 
-/** 从源码中按语言提取轻量顶层符号与类/impl 方法行号（不依赖外部解析器）。 */
+/** Extract lightweight top-level symbols and class/impl method line numbers from source by language (no external parser). */
 export function extractSymbols(filePath: string, content: string, maxSymbols = 12): SymbolEntry[] {
 	const ext = extname(filePath).toLowerCase();
 	const lines = content.split(/\r?\n/);
@@ -155,7 +155,7 @@ export function extractSymbols(filePath: string, content: string, maxSymbols = 1
 		return out;
 	}
 
-	// TS / JS / MJS / CJS：提取顶层声明以及类体内方法。
+	// TS / JS / MJS / CJS: extract top-level declarations plus methods inside class bodies.
 	let currentClass: string | undefined;
 	for (let i = 0; i < lines.length && out.length < maxSymbols; i++) {
 		const line = lines[i] ?? "";
@@ -195,7 +195,7 @@ function isIgnoredRelPath(rel: string, maxDepth: number): boolean {
 	return !SOURCE_EXTS.has(extname(file).toLowerCase());
 }
 
-/** 广度优先排序：浅层优先、源码优先于文档、同层按路径字典序。 */
+/** Breadth-first ordering: shallower first, source before docs, same depth sorted lexicographically by path. */
 function sortFilesBreadthFirst(files: string[]): string[] {
 	return [...files].sort((a, b) => {
 		const depthA = a.split("/").length;
@@ -210,8 +210,8 @@ function sortFilesBreadthFirst(files: string[]): string[] {
 
 function collectGitFiles(root: string, maxDepth: number, maxFiles: number): string[] | undefined {
 	try {
-		// -z 用 NUL 分隔并禁用 core.quotepath 的 C 转义，得到原生字节路径；
-		// 因此不能再 trim 或替换反斜杠：前导空格与文件名里的 `\` 都是合法的 POSIX 文件名字符。
+		// -z uses NUL separators and disables core.quotepath's C escaping, giving native byte paths;
+		// so do not trim or replace backslashes: leading spaces and `\` inside file names are both legal POSIX name characters.
 		const stdout = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
 			cwd: root,
 			encoding: "utf8",
@@ -234,7 +234,7 @@ function collectFiles(
 	maxFiles: number,
 	out: string[],
 ): void {
-	// 非 git 目录回退到文件系统 BFS，避免单个深目录提前耗尽 maxFiles 配额。
+	// Non-git directories fall back to filesystem BFS, so a single deep directory cannot exhaust the maxFiles quota early.
 	const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
 	while (queue.length > 0 && out.length < maxFiles) {
 		const current = queue.shift()!;
@@ -272,7 +272,7 @@ function collectFiles(
 }
 
 /**
- * 生成紧凑仓库骨架（目录 + 文件 + 关键导出符号名），零模型 token 消耗。
+ * Build a compact repository skeleton (directories + files + key exported symbol names) at zero model token cost.
  */
 export function buildRepoSkeleton(
 	root: string,
@@ -320,7 +320,7 @@ export function buildRepoSkeleton(
 	return lines.join("\n");
 }
 
-/** 将全局仓库骨架写入状态根 `map.md`（默认团队 `.pi/steward/`，命名团队 `teams/<name>/`），失败静默降级返回 undefined。`root` 供嵌套部门合并后按实际合入目录刷新。 */
+/** Write the global repository skeleton to the state root `map.md` (default team `.pi/steward/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
 export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot): string | undefined {
 	try {
 		const skeleton = buildRepoSkeleton(root);
@@ -345,7 +345,7 @@ export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot)
 			try {
 				unlinkSync(tmp);
 			} catch {
-				// 临时文件可能尚未创建；清理失败不改变降级语义。
+				// The temp file may not exist yet; a cleanup failure does not change the degradation semantics.
 			}
 			throw error;
 		}

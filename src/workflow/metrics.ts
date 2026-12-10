@@ -5,7 +5,7 @@ import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cos
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 
-/** 单条已结算任务的观测指标，按行追加写入 `.pi/steward/logs/metrics.jsonl`。 */
+/** Observability metrics of one settled task, appended line by line to `.pi/steward/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
 	version: 1;
 	taskId: string;
@@ -65,7 +65,7 @@ function num(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-/** 规范化用量对象。 */
+/** Normalize a usage object. */
 export function normalizeUsage(raw: Partial<MemberUsage> | undefined): MemberUsage {
 	const input = num(raw?.input);
 	const output = num(raw?.output);
@@ -75,7 +75,7 @@ export function normalizeUsage(raw: Partial<MemberUsage> | undefined): MemberUsa
 	return { input, output, cacheRead, cacheWrite, total };
 }
 
-/** 计算前后两次累计用量快照的增量（会话重开导致回退时钳制到 0）。 */
+/** Compute the delta between two cumulative usage snapshots (clamped to 0 when a reopened session rolls back). */
 export function usageDelta(before: MemberUsage, after: MemberUsage): MemberUsage {
 	const input = Math.max(0, after.input - before.input);
 	const output = Math.max(0, after.output - before.output);
@@ -85,7 +85,7 @@ export function usageDelta(before: MemberUsage, after: MemberUsage): MemberUsage
 	return { input, output, cacheRead, cacheWrite, total };
 }
 
-/** 计算缓存命中率（0..1）；无输入 token 时返回 undefined。 */
+/** Compute the cache hit rate (0..1); returns undefined with no input tokens. */
 export function cacheHitRate(usage: Pick<MemberUsage, "input" | "cacheRead" | "cacheWrite"> | undefined): number | undefined {
 	if (!usage) return undefined;
 	const denom = num(usage.input) + num(usage.cacheRead) + num(usage.cacheWrite);
@@ -93,14 +93,14 @@ export function cacheHitRate(usage: Pick<MemberUsage, "input" | "cacheRead" | "c
 	return num(usage.cacheRead) / denom;
 }
 
-/** 格式化缓存命中率文案。 */
+/** Format the cache hit rate text. */
 export function formatCacheRate(usage: Pick<MemberUsage, "input" | "cacheRead" | "cacheWrite"> | undefined): string {
 	const rate = cacheHitRate(usage);
 	if (rate === undefined) return "cache -";
 	return `cache ${(rate * 100).toFixed(0)}%`;
 }
 
-/** 格式化耗时（毫秒 → 人类可读秒/分）。 */
+/** Format a duration (milliseconds → human-readable seconds/minutes). */
 export function formatDuration(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return "0.0s";
 	if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
@@ -109,35 +109,35 @@ export function formatDuration(ms: number): string {
 	return `${mins}m${secs}s`;
 }
 
-/** 追加单条任务指标到 `.pi/steward/logs/metrics.jsonl`（单行 JSONL，旁路容错）。 */
+/** Append one task metric to `.pi/steward/logs/metrics.jsonl` (single-line JSONL, best-effort side channel). */
 export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
 	appendFileSync(paths.metrics, `${JSON.stringify(record)}\n`, "utf8");
 }
 
 /**
- * 单份指标文件的解析结果缓存条目：身份+版本指纹 + 已解析记录。
+ * Parse-cache entry for one metrics file: identity+version fingerprint plus the parsed records.
  *
- * 指纹取 `ino:mtimeMs:ctimeMs:size`：同 inode 原地改写会同时改 mtime/ctime，
- * 换文件（rename/重写）改 inode，追加与截断改 size，任何一项变化都让指纹失配，
- * 因而绝不会拿旧解析结果冒充新内容——缓存只在「指纹逐项完全一致」时复用。
+ * The fingerprint is `ino:mtimeMs:ctimeMs:size`: in-place rewrite of the same inode changes mtime/ctime, replacing the file
+ * (rename/rewrite) changes the inode, and append or truncate changes size — any change breaks the fingerprint, so an old
+ * parse result can never masquerade as new content. The cache is reused only when the fingerprint matches item by item.
  */
 interface MetricFileCache {
 	key: string;
-	/** 缓存时该文件的实际字节数（= 读到内容的长度），用于驻留字节上限统计。 */
+	/** The file's actual byte count when cached (= the length of the content read), used for resident-byte accounting. */
 	bytes: number;
 	records: TaskMetricRecord[];
 }
 
-/** 缓存按文件绝对路径索引：不同团队/自定义路径各自独立，不做跨团队共享。 */
+/** The cache is keyed by the file's absolute path: different teams/custom paths stay independent and nothing is shared across teams. */
 const metricFileCache = new Map<string, MetricFileCache>();
-/** 条目数上限：正常只有 legacy 与当前两个路径，多团队也不会无界增长。 */
+/** Entry-count ceiling: normally only the legacy and current paths exist, so even multiple teams cannot grow it unboundedly. */
 const METRIC_FILE_CACHE_MAX_ENTRIES = 32;
-/** 驻留字节上限（按被缓存的源文件字节数计）。 */
+/** Resident-byte ceiling (counted by the cached source files' byte sizes). */
 const METRIC_FILE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 let metricFileCacheBytes = 0;
 
-/** 文件指纹：`ino:mtimeMs:ctimeMs:size`；stat 失败返回 `undefined`（等价旧实现的「读不到」）。 */
+/** File fingerprint: `ino:mtimeMs:ctimeMs:size`; a failing stat returns `undefined` (equivalent to the old implementation's "cannot read"). */
 function metricFingerprint(filePath: string): { key: string; size: number } | undefined {
 	try {
 		const stat = statSync(filePath);
@@ -147,7 +147,7 @@ function metricFingerprint(filePath: string): { key: string; size: number } | un
 	}
 }
 
-/** 丢弃单份文件的缓存条目（释放其驻留字节配额）。 */
+/** Drop a single file's cache entry (releasing its resident-byte quota). */
 function forgetMetricFile(filePath: string): void {
 	const entry = metricFileCache.get(filePath);
 	if (!entry) return;
@@ -155,7 +155,7 @@ function forgetMetricFile(filePath: string): void {
 	metricFileCacheBytes -= entry.bytes;
 }
 
-/** 写入（或重建）缓存条目：先按条目数与驻留字节上限淘汰最早插入的条目。 */
+/** Write (or rebuild) a cache entry, first evicting the earliest-inserted entries by entry-count and resident-byte ceilings. */
 function rememberMetricFile(filePath: string, entry: MetricFileCache): void {
 	forgetMetricFile(filePath);
 	metricFileCache.set(filePath, entry);
@@ -168,15 +168,15 @@ function rememberMetricFile(filePath: string, entry: MetricFileCache): void {
 }
 
 /**
- * 拷贝一条记录给调用方：命中缓存时绝不能把缓存里的同一批对象交出去，否则调用方
- * （或统计/报表渲染）就地改写 `usage` 之类字段会把缓存写脏，下一次命中就返回被改过的值。
- * 记录是纯 JSON 树，逐层新建对象即可，代价远低于整份重读重解。
+ * Copy one record for the caller: on a cache hit the same objects must never be handed out, or the caller (or stats/report
+ * rendering) rewriting a field such as `usage` in place would dirty the cache and the next hit would return mutated values.
+ * Records are plain JSON trees, so rebuilding each layer of objects is far cheaper than re-reading and re-parsing everything.
  */
 function cloneMetricRecord(r: TaskMetricRecord): TaskMetricRecord {
 	return { ...r, usage: { ...r.usage } };
 }
 
-/** 解析一份指标文件的原始文本（坏行/截断半行跳过，保留顺序）。 */
+/** Parse the raw text of one metrics file (bad lines and truncated half-lines are skipped, order preserved). */
 function parseMetricText(content: string): TaskMetricRecord[] {
 	const out: TaskMetricRecord[] = [];
 	for (const line of content.split(/\r?\n/)) {
@@ -188,8 +188,8 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 			const status = parsed.status === "done" || parsed.status === "failed" || parsed.status === "unknown"
 				? parsed.status
 				: "unknown";
-			// role 只接受字符串：写成对象/数组等畸形值时归一为 "worker"，绝不让外部对象引用进记录
-			// （否则调用方就地改 `role.label` 会把缓存写脏，而冷读仍是原值）。
+			// role only accepts strings: malformed values such as objects/arrays are normalized to "worker", and a foreign object reference must never enter the record
+			// (otherwise the caller mutating `role.label` in place would dirty the cache while a cold read still shows the original).
 			const role: Role = typeof parsed.role === "string" ? (parsed.role as Role) : "worker";
 			const startedAt = num(parsed.startedAt);
 			const finishedAt = Math.max(startedAt, num(parsed.finishedAt));
@@ -214,31 +214,36 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 				...(typeof parsed.rootTaskId === "string" && parsed.rootTaskId.trim() ? { rootTaskId: parsed.rootTaskId.trim() } : {}),
 			});
 		} catch {
-			// 忽略半截行或坏 JSON。
+			// Ignore half-written lines and bad JSON.
 		}
 	}
 	return out;
 }
 
 /**
- * 读取单份指标文件：指纹与缓存条目逐项一致才复用上次解析结果，否则整份重读重解析。
+ * Read one metrics file: reuse the previous parse result only when the fingerprint matches the cache entry item by item,
+ * otherwise re-read and re-parse the whole file.
  *
- * 三条硬约束（都是为了让缓存「在观测上等同于没缓存」）：
- * - 只有 `ino:mtimeMs:ctimeMs:size` 完全一致才复用；追加改 size、同 inode 改写改 mtime/ctime、
- *   换文件改 inode，都会失配而重新解析，因此新增与替换记录下一次刷新必然可见；
- * - 不做任何「增量续读/末行锚点」：只要指纹变了就整份重读，绝不可能把新增片段拼到旧记录上；
- * - 挂缓存前后各取一次指纹，要求两次指纹完全一致且 `size` 等于实际读到的字节数，否则丢弃条目
- *   不挂缓存。读失败与坏行容错语义不变：ENOENT 返回空，其它读错误抛出。
+ * Three hard constraints (all so the cache is observationally equivalent to no cache):
+ * - reuse only when `ino:mtimeMs:ctimeMs:size` is exactly equal; an append changes size, an in-place rewrite of the same
+ *   inode changes mtime/ctime, and a replaced file changes the inode, so all mismatch and trigger a re-parse; therefore
+ *   appended and replaced records are guaranteed visible on the next refresh;
+ * - no "incremental tail read/last-line anchor": the whole file is re-read once the fingerprint differs, so newly added
+ *   fragments can never be spliced onto old records;
+ * - the fingerprint is taken once before and once after caching, and both must be exactly equal with `size` matching the
+ *   bytes actually read; otherwise the entry is dropped rather than cached. Read-failure and bad-line tolerance semantics
+ *   are unchanged: ENOENT returns empty, other read errors throw.
  *
- * 命中缓存时直接交回缓存条目内的对象，深拷贝隔离统一在 `readTaskMetrics` 的唯一出口做。
+ * On a cache hit the objects inside the entry are handed back directly; deep-copy isolation happens at the single exit of
+ * `readTaskMetrics`.
  */
 function readMetricFile(filePath: string): TaskMetricRecord[] {
-	// 缓存键取绝对路径：同一文件换 cwd 写法也不会串味。
+	// The cache key is the absolute path: the same file written under a different cwd cannot get crossed.
 	const cacheKey = resolve(filePath);
 	const before = metricFingerprint(filePath);
 	const cached = before ? metricFileCache.get(cacheKey) : undefined;
 	if (before && cached && cached.key === before.key) return cached.records;
-	// 未命中：先清掉旧条目，再整份读入原始字节（错误语义与旧实现一致：ENOENT 返回空，其它读错误抛出）。
+	// Miss: drop the old entry first, then load the whole raw bytes (error semantics as before: ENOENT empty, other read errors throw).
 	forgetMetricFile(cacheKey);
 	let buffer: Buffer;
 	try {
@@ -248,7 +253,7 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 		throw error;
 	}
 	const records = parseMetricText(buffer.toString("utf8"));
-	// 读取后必须与读取前指纹完全一致、且体积等于实际读到的字节数，这份解析结果才配挂缓存。
+	// The fingerprint after reading must exactly equal the one before, and its size must match the bytes actually read, for this parse result to be worth caching.
 	const after = metricFingerprint(filePath);
 	if (before && after && after.key === before.key && after.size === buffer.length) {
 		rememberMetricFile(cacheKey, { key: after.key, bytes: buffer.length, records });
@@ -256,7 +261,7 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	return records;
 }
 
-/** 同一轮指标的完整指纹：旧/现文件各存一份时字段逐项相同，用于去重；返工轮次 start/finish 不同，不会被误合并。 */
+/** Full fingerprint of one metric round: identical field by field when both the legacy and current files hold the same round (used for dedup); rework rounds differ in start/finish, so they are never merged by mistake. */
 function metricRecordKey(r: TaskMetricRecord): string {
 	return [
 		r.taskId, r.member, r.codename, r.role, r.department, r.status,
@@ -267,13 +272,13 @@ function metricRecordKey(r: TaskMetricRecord): string {
 	].join("\0");
 }
 
-/** 读取已记录的任务指标（自动合并旧位置 `.pi/steward/metrics.jsonl`）；文件不存在返回空，单行 JSON 损坏跳过，非 ENOENT 读错误抛出。 */
+/** Read recorded task metrics (merging the legacy location `.pi/steward/metrics.jsonl` automatically); a missing file returns empty, a corrupt JSON line is skipped, and non-ENOENT read errors throw. */
 export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
 	const currentRecords = readMetricFile(paths.metrics);
-	// 唯一隔离出口：逐条深拷贝交付，缓存条目内的对象永远不会被调用方拿到。
-	// 合并口径与顺序不变（legacy 在前，仅当 legacy 有记录时拼接），逐条 push 避开实参上限。
+	// The only isolation exit: everything is delivered as a fresh copy, so objects inside cache entries never reach the caller.
+	// Merge semantics and order are unchanged (legacy first, concatenated only when legacy has records); push one by one avoids the argument limit.
 	const merged = legacyRecords.length > 0 ? [legacyRecords, currentRecords] : [currentRecords];
 	const out: TaskMetricRecord[] = [];
 	const seen = new Set<string>();
@@ -288,7 +293,7 @@ export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): 
 	return out;
 }
 
-/** 计算重叠时间区间的并集总时长（活跃墙钟时间），避免跨任务空闲间隔拉低并行度。 */
+/** Compute the total duration of the union of overlapping intervals (active wall-clock time), so idle gaps between tasks do not drag the parallelism down. */
 export function mergedActiveWallClockMs(records: ReadonlyArray<{ startedAt: number; finishedAt: number; durationMs?: number }>): number {
 	const intervals = records
 		.map((r) => {
@@ -315,7 +320,7 @@ export function mergedActiveWallClockMs(records: ReadonlyArray<{ startedAt: numb
 	return total;
 }
 
-/** 汇总任务级指标（按 `taskId` 聚合同一任务的多次返工轮次，计算成功率、均耗、活跃并行度与角色分布）。 */
+/** Summarize task-level metrics (aggregating multiple rework rounds of the same task by `taskId`, and computing success rate, average duration, active parallelism and role distribution). */
 export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): MetricsSummary {
 	interface AggregatedTask {
 		role: Role;
@@ -328,7 +333,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	const aggregated = new Map<string, AggregatedTask>();
 	const seen = new Set<string>();
 	for (const r of records) {
-		// 直接调用方（测试/未来调用点）也可能把同一轮重复传入；汇总层再做一次精确去重。
+		// Direct callers (tests/future call sites) may also pass the same round twice; the summary layer dedups precisely once more.
 		const key = metricRecordKey(r);
 		if (seen.has(key)) continue;
 		seen.add(key);
@@ -403,7 +408,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		bucket.cost += r.cost;
 	}
 
-	// 并行度按原始各轮活跃区间并集计算，不把同一任务两轮返工之间的等待空档误并进活跃时间。
+	// Parallelism is computed from the union of the raw per-round active intervals, so waiting gaps between two rework rounds of the same task are not folded into active time by mistake.
 	const wallClockMs = mergedActiveWallClockMs(records);
 	return {
 		totalTasks,
@@ -421,9 +426,10 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 }
 
 /**
- * 从前台 Pi 会话的 `sessionManager.getEntries()` 汇总 boss 自身用量与费用。
- * 口径与 pi-coding-agent 的 `AgentSession.getSessionStats()` 保持一致；传入活 `modelRegistry` 时，
- * 对非供应商权威计费条目按真实执行模型（`responseModel ?? model`）的最新单价表对账。
+ * Summarize boss's own usage and cost from the foreground Pi session's `sessionManager.getEntries()`.
+ * The accounting matches pi-coding-agent's `AgentSession.getSessionStats()`; when a live `modelRegistry` is passed in,
+ * non-provider-authoritative billing entries are reconciled against the latest price table of the actually executed model
+ * (`responseModel ?? model`).
  */
 export function extractSessionUsage(
 	entries: readonly unknown[] | undefined,
@@ -432,13 +438,13 @@ export function extractSessionUsage(
 	return summarizeSessionUsage(entries, modelRegistry);
 }
 
-/** 渲染 `/steward cost` 与 `/steward cost detail` 的可读报表（首列保持 `名称 tokens tok` 以兼容 E2E）。 */
+/** Render the readable report for `/steward cost` and `/steward cost detail` (the first column keeps `name tokens tok` for E2E compatibility). */
 export function renderCostReport(input: {
 	boss?: { usage: MemberUsage; cost: number };
 	members: readonly CostReportRow[];
 	metrics: readonly TaskMetricRecord[];
 	detail?: boolean;
-	/** 界面语言：人类可见报表文案，未传时按 en（语种无法取得时默认英文）。 */
+	/** UI language: human-facing report copy, defaulting to en when not passed (English unless the language is known). */
 	lang?: StewardLanguage;
 }): string[] {
 	const lines: string[] = [];
@@ -473,8 +479,8 @@ export function renderCostReport(input: {
 		lines.push(`${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
 	}
 
-	// 已离队成员不在当前花名册行里，但 byRole 仍会按历史任务列出他们的成本；
-	// 把这类成员的任务用量补进合计，避免同一报表里「合计」漏掉已离队成员。
+	// Members who already left the team are not in the current roster lines, but byRole still lists their cost by historical task;
+	// fold those members' task usage into the total so the same report's "total" never misses departed members.
 	const knownMembers = new Set(input.members.map((row) => row.name).filter((name): name is string => Boolean(name)));
 	if (input.boss) knownMembers.add("boss");
 	if (lines.length > 0) {
@@ -488,7 +494,7 @@ export function renderCostReport(input: {
 		}
 	}
 
-	// 即使没有 boss / 成员行，只要历史任务指标可用，也要输出统计而不是直接返回空。
+	// Even without boss/member lines, output the stats whenever historical task metrics are available instead of returning empty.
 	const summary = summarizeTaskMetrics(input.metrics);
 	if (lines.length === 0 && summary.totalTasks === 0) return [];
 

@@ -39,9 +39,9 @@ export {
 	type TurnTracePayload,
 } from "../rack/trace-extract.js";
 
-/** 单份 token-trace 日志上限（默认 10 MiB）；超出后轮转为 `token-trace.jsonl.1`。 */
+/** Per-file token-trace log ceiling (10 MiB by default); beyond it the log is rotated to `token-trace.jsonl.1`. */
 export const DEFAULT_TOKEN_TRACE_MAX_BYTES = 10 * 1024 * 1024;
-/** 隐式 Prompt Cache TTL（Anthropic 默认 5 分钟）。 */
+/** Implicit prompt-cache TTL (Anthropic's 5-minute default). */
 export const TRACE_CACHE_TTL_MS = 300_000;
 
 const DISABLE_VALUES = new Set(["", "0", "false", "off", "none", "no"]);
@@ -65,7 +65,7 @@ export interface TokenTraceAgent {
 	generation?: number;
 }
 
-/** 落盘到 `.pi/steward/logs/token-trace.jsonl` 的单行追踪记录。 */
+/** Single-line trace record persisted to `.pi/steward/logs/token-trace.jsonl`. */
 export interface TokenTraceRecord extends TurnTracePayload {
 	version: 1;
 	agent: TokenTraceAgent;
@@ -267,12 +267,12 @@ function emptyCauseBucket(): CacheCauseBucket {
 }
 
 /**
- * 解析 Token 追踪落盘路径。
+ * Parse the token-trace output path.
  *
- * - 未设置 `PI_STEWARD_TOKEN_TRACE`：默认开启，返回 `paths.tokenTrace`（`.pi/steward/logs/token-trace.jsonl`）
- * - 设为 `0` / `false` / `off` / `none` / `no` / 空串：关闭追踪（返回 `undefined`）
- * - 设为 `1` / `true` / `on` / `yes`：使用默认路径
- * - 设为其他非空字符串：视为自定义落盘路径
+ * - `PI_STEWARD_TOKEN_TRACE` unset: enabled by default, returns `paths.tokenTrace` (`.pi/steward/logs/token-trace.jsonl`)
+ * - set to `0` / `false` / `off` / `none` / `no` / empty: tracing off (returns `undefined`)
+ * - set to `1` / `true` / `on` / `yes`: use the default path
+ * - set to any other non-empty string: treated as a custom output path
  */
 export function tokenTraceFile(
 	paths: Pick<StewardPaths, "tokenTrace">,
@@ -287,7 +287,7 @@ export function tokenTraceFile(
 	return trimmed;
 }
 
-/** 用于读取的追踪路径：即使当前环境暂停写入，也能读回默认位置的历史追踪。 */
+/** Trace path for reading: even when the current environment pauses writing, historical traces at the default location can still be read back. */
 function readableTokenTraceFile(
 	paths: Pick<StewardPaths, "tokenTrace">,
 	env: NodeJS.ProcessEnv = process.env,
@@ -300,7 +300,7 @@ function readableTokenTraceFile(
 	return trimmed;
 }
 
-/** 解析单份 trace 文件轮转字节上限（默认 10 MiB）。 */
+/** Parse the rotation byte ceiling of a single trace file (10 MiB by default). */
 export function tokenTraceMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
 	const raw = env.PI_STEWARD_TOKEN_TRACE_MAX_BYTES;
 	if (!raw) return DEFAULT_TOKEN_TRACE_MAX_BYTES;
@@ -310,33 +310,34 @@ export function tokenTraceMaxBytes(env: NodeJS.ProcessEnv = process.env): number
 }
 
 /**
- * 追踪日志短锁的重试预算：普通竞争必须在毫秒级消解（旁路日志不能因并发常态丢记录），
- * 但持锁方卡死时也不能把主流程一起拖住：这里在宿主主线程用 Atomics.wait 同步轮询，
- * 常态临界区 <1ms，50ms 足够消解正常竞争，超预算即放弃本次操作（I/O 死锁防线）。
+ * Retry budget for the trace log's short lock: ordinary contention must clear within milliseconds (a side-channel log must
+ * not lose records under normal concurrency), but a wedged lock holder must not drag the main flow down either: here the
+ * host main thread polls synchronously with Atomics.wait, the normal critical section is <1ms, 50ms clears normal
+ * contention, and the operation is abandoned once the budget is exceeded (I/O deadlock defense).
  */
 const TRACE_LOCK_RETRY_BUDGET_MS = 50;
 const TRACE_LOCK_RETRY_INTERVAL_MS = 5;
 
-/** 锁预算耗尽被放弃的累计次数（旁路日志丢弃不再静默：供告警与测试断言）。 */
+/** Cumulative count of lock-budget abandonments (dropped side-channel records are no longer silent: available for alerts and test assertions). */
 const traceLockTimeouts = { append: 0, read: 0 };
 
-/** 读取锁预算耗尽的累计计数快照（append 对应写入丢弃，read 对应退化到单代快照）。 */
+/** Snapshot of the cumulative lock-budget-exhaustion counters (append = dropped writes, read = degraded to a single-generation snapshot). */
 export function tokenTraceLockStats(): { appendTimeouts: number; readTimeouts: number } {
 	return { appendTimeouts: traceLockTimeouts.append, readTimeouts: traceLockTimeouts.read };
 }
 
-/** `Atomics.wait` 上的同步睡眠单元（不占 CPU）。 */
+/** Synchronous sleep unit on `Atomics.wait` (no CPU use). */
 const traceLockSleepCell = new Int32Array(new SharedArrayBuffer(4));
 
-/** 抢锁预算用的单调时钟：系统时间被回拨/跳变也不会让预算提前耗尽或无限延长。 */
+/** Monotonic clock for the lock budget: a clock rolled back or jumped cannot exhaust the budget early or extend it indefinitely. */
 const traceClockNow = (): number => performance.now();
 
-/** 追踪文件旁的短锁路径：锁键取被保护文件自身的绝对路径，跨项目共享同一自定义文件也互斥。 */
+/** Short lock path next to the trace file: the lock key is the protected file's own absolute path, so projects sharing the same custom file still exclude each other. */
 function traceLockFile(file: string): string {
 	return `${resolve(file)}.lock`;
 }
 
-/** 在预算内抢追踪文件短锁执行；`undefined` 表示超预算仍被占用。 */
+/** Acquire the trace file's short lock within budget to run; `undefined` means still held past the budget. */
 function tryTraceLock<T>(
 	file: string,
 	opts: TraceLockOptions,
@@ -354,18 +355,18 @@ function tryTraceLock<T>(
 			onTimeout?.();
 			return undefined;
 		}
-		// 最后一次睡眠钳到剩余预算：不在 deadline 之后再睡满一个间隔。
+		// Clamp the last sleep to the remaining budget: never sleep a full interval past the deadline.
 		Atomics.wait(traceLockSleepCell, 0, 0, Math.min(intervalMs, remaining));
 	}
 }
 
-/** 追踪日志读写的锁预算选项（测试可注入更小预算验证死锁防线）。 */
+/** Lock-budget options for trace log reads/writes (tests may inject a smaller budget to verify the deadlock defense). */
 interface TraceLockOptions {
 	lockBudgetMs?: number;
 	lockIntervalMs?: number;
 }
 
-/** 追加一条回合级追踪记录（旁路容错：写入或轮转失败绝不抛出影响主流程）。 */
+/** Append one turn-level trace record (side-channel tolerance: write or rotation failures never throw into the main flow). */
 export function appendTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
 	record: TokenTraceRecord,
@@ -375,11 +376,12 @@ export function appendTokenTrace(
 	if (!file) return false;
 	const maxBytes = opts.maxBytes !== undefined && opts.maxBytes >= 1024 ? opts.maxBytes : tokenTraceMaxBytes(opts.env);
 	try {
-		// 序列化也放在 try 内：环形结构等序列化异常同样只是旁路失败，不能抛给主流程。
+		// Keep serialization inside the try too: serialization failures such as cyclic structures are likewise only side-channel failures and must not reach the main flow.
 		const line = `${JSON.stringify(record)}\n`;
 		mkdirSync(dirname(file), { recursive: true });
-		// 体积检查、轮转与追加必须在同一把短锁内：否则两个进程会各自拿旧 stat 去轮转，
-		// 后到者用刚写入的新文件覆盖先到者轮转出的 `.1`，成片历史记录被静默丢弃。
+		// Size check, rotation and append must happen under the same short lock: otherwise two processes each rotate based on an
+		// old stat, and the later one overwrites the `.1` rotated by the earlier one with the just-written new file, silently
+		// dropping a whole stretch of history.
 		const written = tryTraceLock(
 			file,
 			opts,
@@ -389,7 +391,7 @@ export function appendTokenTrace(
 						renameSync(file, `${file}.1`);
 					}
 				} catch {
-					// 轮转失败不阻断本次追加。
+					// A rotation failure must not block this append.
 				}
 				appendFileSync(file, line, "utf8");
 				return true;
@@ -525,7 +527,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 	};
 }
 
-/** 解析一份追踪文件的原始文本（坏行/截断半行跳过，保留顺序）。 */
+/** Parse the raw text of one trace file (bad lines and truncated half-lines are skipped, order preserved). */
 function parseTraceText(raw: string): TokenTraceRecord[] {
 	const out: TokenTraceRecord[] = [];
 	for (const line of raw.split(/\r?\n/)) {
@@ -535,35 +537,35 @@ function parseTraceText(raw: string): TokenTraceRecord[] {
 			const parsed = normalizeRecord(JSON.parse(trimmed));
 			if (parsed) out.push(parsed);
 		} catch {
-			// 跳过损坏或截断的半行 JSON。
+			// Skip corrupt or truncated half-line JSON.
 		}
 	}
 	return out;
 }
 
 /**
- * 单份追踪文件的解析结果缓存条目：身份+版本指纹 + 已解析记录。
+ * Parse-cache entry for one trace file: identity+version fingerprint plus the parsed records.
  *
- * 指纹取 `ino + mtimeMs + ctimeMs + size`：同 inode 原地改写会同时改 mtime/ctime，
- * 轮转（rename）换 inode，追加改 size，任何一项变化都让指纹失配，因而绝不会拿旧解析结果
- * 冒充新内容——缓存只在「指纹逐项完全一致」时复用。
+ * The fingerprint is `ino + mtimeMs + ctimeMs + size`: in-place rewrite of the same inode changes mtime/ctime, rotation
+ * (rename) changes the inode, and append changes size — any change breaks the fingerprint, so an old parse result can never
+ * masquerade as new content. The cache is reused only when the fingerprint matches item by item.
  */
 interface TraceFileCache {
 	key: string;
-	/** 缓存时该文件的实际字节数（= 读到内容的长度），用于驻留字节上限统计。 */
+	/** The file's actual byte count when cached (= the length of the content read), used for resident-byte accounting. */
 	bytes: number;
 	records: TokenTraceRecord[];
 }
 
-/** 缓存按文件绝对路径索引：不同团队/自定义追踪路径各自独立，切路径不会串味。 */
+/** The cache is keyed by the file's absolute path: different teams/custom trace paths stay independent, and switching paths cannot get crossed. */
 const traceFileCache = new Map<string, TraceFileCache>();
-/** 条目数上限：正常只有主文件与 `.1` 两个路径，多团队/自定义路径也不会无界增长。 */
+/** Entry-count ceiling: normally only the main file and `.1` exist, so multiple teams/custom paths cannot grow it unboundedly. */
 const TRACE_FILE_CACHE_MAX_ENTRIES = 32;
-/** 驻留字节上限（按被缓存的源文件字节数计）：4.4MB~22MB 量级的两代夹具也稳稳装得下。 */
+/** Resident-byte ceiling (counted by the cached source files' byte sizes): even the 4.4MB~22MB two-generation fixtures fit comfortably. */
 const TRACE_FILE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 let traceFileCacheBytes = 0;
 
-/** 文件指纹：`ino:mtimeMs:ctimeMs:size`；stat 失败返回 `undefined`（等价旧实现的「读不到」）。 */
+/** File fingerprint: `ino:mtimeMs:ctimeMs:size`; a failing stat returns `undefined` (equivalent to the old implementation's "cannot read"). */
 function traceFingerprint(filePath: string): { key: string; size: number } | undefined {
 	try {
 		const stat = statSync(filePath);
@@ -573,7 +575,7 @@ function traceFingerprint(filePath: string): { key: string; size: number } | und
 	}
 }
 
-/** 丢弃单份文件的缓存条目（释放其驻留字节配额）。 */
+/** Drop a single file's cache entry (releasing its resident-byte quota). */
 function forgetTraceFile(filePath: string): void {
 	const entry = traceFileCache.get(filePath);
 	if (!entry) return;
@@ -581,7 +583,7 @@ function forgetTraceFile(filePath: string): void {
 	traceFileCacheBytes -= entry.bytes;
 }
 
-/** 写入（或重建）缓存条目：先按条目数与驻留字节上限淘汰最早插入的条目。 */
+/** Write (or rebuild) a cache entry, first evicting the earliest-inserted entries by entry-count and resident-byte ceilings. */
 function rememberTraceFile(filePath: string, entry: TraceFileCache): void {
 	forgetTraceFile(filePath);
 	traceFileCache.set(filePath, entry);
@@ -594,9 +596,10 @@ function rememberTraceFile(filePath: string, entry: TraceFileCache): void {
 }
 
 /**
- * 深拷贝一条记录给调用方：命中缓存时绝不能把缓存里的同一批对象交出去，否则调用方
- * （或报表渲染）就地改写 `agent.name`、`usage` 之类字段会把缓存写脏，下一次命中就返回被改过的值。
- * 记录是纯 JSON 树，逐层新建对象/数组即可，代价远低于整份重读重解。
+ * Deep-copy one record for the caller: on a cache hit the same objects must never be handed out, or the caller (or report
+ * rendering) rewriting fields such as `agent.name`/`usage` in place would dirty the cache and the next hit would return
+ * mutated values. Records are plain JSON trees, so rebuilding each layer of objects/arrays is far cheaper than re-reading
+ * and re-parsing everything.
  */
 function cloneTraceRecord(r: TokenTraceRecord): TokenTraceRecord {
 	return {
@@ -621,19 +624,24 @@ function cloneTraceRecord(r: TokenTraceRecord): TokenTraceRecord {
 }
 
 /**
- * 读取单份追踪文件：指纹与缓存条目逐项一致才复用上次解析结果，否则整份重读重解析。
+ * Read one trace file: reuse the previous parse result only when the fingerprint matches the cache entry item by item,
+ * otherwise re-read and re-parse the whole file.
  *
- * 三条硬约束（都是为了让缓存「在观测上等同于没缓存」）：
- * - 只有 `ino + mtime + ctime + size` 完全一致才复用；追加改 size、同 inode 改写改 mtime/ctime、
- *   轮转 rename 换 inode，都会失配而重新解析，因此新记录下一次刷新必然可见；
- * - 不做任何「增量续读/末行锚点」：只要指纹变了就整份重读，绝不可能把新增片段拼到旧记录上；
- * - 挂缓存前后各取一次指纹，要求两次指纹完全一致且 `size` 等于实际读到的字节数，否则丢弃条目
- *   不挂缓存（防止读取窗口内被轮转/改写时把旧数据挂到新签名）。读失败与坏行容错语义不变。
+ * Three hard constraints (all so the cache is observationally equivalent to no cache):
+ * - reuse only when `ino + mtime + ctime + size` is exactly equal; an append changes size, an in-place rewrite of the same
+ *   inode changes mtime/ctime, and a rotation rename changes the inode, so all mismatch and trigger a re-parse; therefore
+ *   new records are guaranteed visible on the next refresh;
+ * - no "incremental tail read/last-line anchor": the whole file is re-read once the fingerprint differs, so newly added
+ *   fragments can never be spliced onto old records;
+ * - the fingerprint is taken once before and once after caching, and both must be exactly equal with `size` matching the
+ *   bytes actually read; otherwise the entry is dropped rather than cached (so data from a window in which the file was
+ *   rotated/rewritten cannot be attached to a new signature). Read-failure and bad-line tolerance semantics are unchanged.
  *
- * 命中缓存时直接交回缓存条目内的对象，深拷贝隔离统一在 `readTokenTrace` 的唯一出口做。
+ * On a cache hit the objects inside the entry are handed back directly; deep-copy isolation happens at the single exit of
+ * `readTokenTrace`.
  */
 function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
-	// 缓存键取绝对路径：自定义 `PI_STEWARD_TOKEN_TRACE` 可能是相对路径，同一文件换个 cwd 写法也不串味。
+	// The cache key is the absolute path: a custom `PI_STEWARD_TOKEN_TRACE` may be relative, and the same file under a different cwd cannot get crossed.
 	const cacheKey = resolve(filePath);
 	if (!existsSync(filePath)) {
 		forgetTraceFile(cacheKey);
@@ -646,8 +654,8 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 	}
 	const cached = traceFileCache.get(cacheKey);
 	if (cached && cached.key === before.key) {
-		// 逐条 push（不用 `out.push(...cached.records)`）：十几万条时展开参数会撞 V8 的实参上限而抛 RangeError。
-		// 这里交出的仍是缓存条目内的同一批对象，深拷贝隔离统一在 `readTokenTrace` 唯一出口做。
+		// Push one by one (not `out.push(...cached.records)`): with hundreds of thousands of records the spread hits V8's argument limit and throws RangeError.
+		// This still hands out the same objects inside the cache entry; deep-copy isolation happens at the single exit of `readTokenTrace`.
 		for (const r of cached.records) out.push(r);
 		return;
 	}
@@ -660,20 +668,22 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 		return;
 	}
 	const records = parseTraceText(buffer.toString("utf8"));
-	// 读取后必须与读取前指纹完全一致、且体积等于实际读到的字节数，这份解析结果才配挂缓存。
+	// The fingerprint after reading must exactly equal the one before, and its size must match the bytes actually read, for this parse result to be worth caching.
 	const after = traceFingerprint(filePath);
 	if (after && after.key === before.key && after.size === buffer.length) {
 		rememberTraceFile(cacheKey, { key: after.key, bytes: buffer.length, records });
 	}
-	// 逐条 push 避开实参上限；深拷贝隔离在 `readTokenTrace` 出口统一做。
+	// Push one by one to avoid the argument limit; deep-copy isolation happens at the single `readTokenTrace` exit.
 	for (const r of records) out.push(r);
 }
 
 /**
- * 锁忙时的退化读取：只读最近一代文件（优先主文件；主文件正处在 rename 窗口内缺失时退回 `.1`）。
+ * Degraded read while the lock is busy: read only the most recent generation (the main file first; fall back to `.1` when
+ * the main file is missing inside a rename window).
  *
- * 返回的始终是某一代文件的快照，绝不会把 `.1` 与主文件拼成缺记录的混合流水；代价是可能漏掉
- * 轮转前的旧记录，这是锁忙时明确且一致的退化语义（锁不可用 ≠ 可以无锁拼读）。
+ * What is returned is always a snapshot of one generation — `.1` and the main file are never spliced into a mixed stream
+ * with missing records. The cost is possibly missing pre-rotation records, which is the explicit, consistent degraded
+ * semantics for a busy lock (an unavailable lock does not mean you may read without one).
  */
 function readTraceGeneration(filePath: string, rotatedPath: string, includeRotated: boolean): TokenTraceRecord[] {
 	const out: TokenTraceRecord[] = [];
@@ -683,12 +693,14 @@ function readTraceGeneration(filePath: string, rotatedPath: string, includeRotat
 }
 
 /**
- * 读取已落盘的回合级追踪记录（默认合并 `.1` 轮转备份并按时间顺序返回）。
+ * Read persisted turn-level trace records (by default merging the `.1` rotation backup and returning them in time order).
  *
- * 性能：`/steward cost` 每帧刷新都会调到这里，原实现每次都把整份历史（可能 4~22MB）读进来重新解析。
- * 现在单份文件经 `readTraceFile` 按身份+版本指纹缓存解析结果，指纹未变时只做一次 stat；
- * 指纹有任何变化（追改、同 inode 改写、轮转换 inode）一律整份重读重解析，绝不增量拼接。
- * 对外语义不变：返回值、顺序、`limit` 截取口径与锁/退化路径都与旧实现一致。
+ * Performance: `/steward cost` calls this on every frame refresh, and the original implementation re-read and re-parsed
+ * the whole history (possibly 4~22MB) each time. Now each file caches its parse result keyed by identity+version
+ * fingerprint via `readTraceFile`, doing a single stat while the fingerprint is unchanged; any change (append, in-place
+ * rewrite of the same inode, rotation changing the inode) triggers a full re-read and re-parse, never incremental splicing.
+ * External semantics are unchanged: return value, order, `limit` cutting, and the lock/degraded paths all match the old
+ * implementation.
  */
 export function readTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
@@ -697,7 +709,7 @@ export function readTokenTrace(
 	const file = readableTokenTraceFile(paths, opts.env);
 	const includeRotated = opts.includeRotated !== false;
 	const rotated = `${file}.1`;
-	// 两份文件都不存在时无需抢锁，也避免只读场景为抢锁创建目录。
+	// With neither file present there is no need to take the lock, and a read-only scenario avoids creating directories just to acquire it.
 	if (!existsSync(file) && !(includeRotated && existsSync(rotated))) return [];
 	const collect = (): TokenTraceRecord[] => {
 		const out: TokenTraceRecord[] = [];
@@ -705,10 +717,13 @@ export function readTokenTrace(
 		readTraceFile(file, out);
 		return out;
 	};
-	// 与轮转/追加同锁读取：`.1` 与主文件必须来自同一时刻的快照，否则会把轮转前后的
-	// 两截流水拼成一个缺记录的混合结果。锁不可用分两类，退化语义不同：
-	// - 锁文件不可建/不可写（只读历史、权限不足）：这类目录没有并发写方，退化无锁整段读取；
-	// - 锁忙超预算（有进程正在轮转/追加）：只读最近一代文件，绝不无锁拼接两代。
+	// Read under the same lock as rotation/append: `.1` and the main file must come from the same instant snapshot, or
+	// pre- and post-rotation streams would be spliced into a mixed result with missing records. Lock unavailability falls
+	// into two kinds with different degraded semantics:
+	// - the lock file cannot be created/written (read-only history, insufficient permissions): such a directory has no
+	//   concurrent writer, so reading the whole range without a lock is safe;
+	// - the lock is busy past budget (a process is rotating/appending): read only the most recent generation, never splice
+	//   two generations without a lock.
 	let out: TokenTraceRecord[] | undefined;
 	try {
 		out = tryTraceLock(file, opts, collect, () => {
@@ -718,8 +733,9 @@ export function readTokenTrace(
 		out = collect();
 	}
 	out ??= readTraceGeneration(file, rotated, includeRotated);
-	// 唯一隔离出口：先把选定代与 `limit` 算定，再把交付的每一条深拷贝出去（逐条循环，不展开）。
-	// 缓存条目内的对象永远不会被调用方拿到，任意改写（含跨代、带 limit 的重复读取）都不会回写缓存。
+	// The only isolation exit: fix the selected generation and `limit` first, then deep-copy every delivered record (loop one
+	// by one, never spread). Objects inside cache entries never reach the caller, and any rewrite (including repeat reads
+	// across generations with a limit) never writes back into the cache.
 	const selected =
 		opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit ? out.slice(-opts.limit) : out;
 	const delivered: TokenTraceRecord[] = [];
@@ -738,7 +754,7 @@ function triggerKeyOf(trigger: TokenTraceTrigger): string {
 	return trigger.from ? `${trigger.kind}:${trigger.from}` : trigger.kind;
 }
 
-/** 多维度聚合回合级 Token 消耗、工具耗散、沟通边、缓存失效率与 Bili 压缩税。 */
+/** Aggregate turn-level token consumption, tool dissipation, communication edges, cache-miss health and Bili compression tax across dimensions. */
 export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): TokenTraceSummary {
 	const totalUsage = emptyUsageTotals();
 	const costBreakdown = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -838,7 +854,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 		const isErr = r.action.stopReason === "error" || r.action.stopReason === "aborted";
 		if (isTurn && isErr) errors += 1;
 
-		// 1) 互斥成本拆解（严格加和等于 totalCost）
+		// 1) Mutually exclusive cost split (sums exactly to totalCost)
 		const addSplit = (bucket: CostSplitBucket) => {
 			bucket.count += 1;
 			bucket.cost += num(r.usage.cost);
@@ -864,7 +880,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 			addSplit(costSplit.business);
 		}
 
-		// 2) Bili 专项统计
+		// 2) Bili-specific stats
 		if (isTurn) {
 			if (r.compression.kind === "bili_tool_only") {
 				biliStats.toolOnlyTurns += 1;
@@ -895,7 +911,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 			}
 		}
 
-		// 3) 按成员与角色聚合
+		// 3) Aggregate by member and role
 		let agentAcc = agentMap.get(r.agent.name);
 		if (!agentAcc) {
 			agentAcc = {
@@ -957,7 +973,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 		if (r.isRetry) roleAcc.retries += 1;
 		if (isTurn && isErr) roleAcc.errors += 1;
 
-		// 4) 按模型聚合
+		// 4) Aggregate by model
 		const modelKey = modelLabel ?? "(unknown)";
 		let modelAcc = modelMap.get(modelKey);
 		if (!modelAcc) {
@@ -981,7 +997,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 
 		if (!isTurn) continue;
 
-		// 5) 按唤醒源聚合
+		// 5) Aggregate by wake source
 		const tKey = triggerKeyOf(r.trigger);
 		let trigAcc = triggerMap.get(tKey);
 		if (!trigAcc) {
@@ -1008,7 +1024,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 		addUsageTotals(trigAcc.usage, r.usage);
 		trigAcc.cost += num(r.usage.cost);
 
-		// 6) 按工具与沟通边聚合
+		// 6) Aggregate by tool and communication edge
 		if (r.trigger.kind === "tool_result" && r.trigger.from && r.trigger.prevToolResultChars !== undefined) {
 			const producerAcc = ensureToolAcc(r.trigger.from);
 			producerAcc.prevResultSum += r.trigger.prevToolResultChars;
@@ -1031,7 +1047,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 					if (isErr) toolAcc.errorTurns += 1;
 				}
 
-				// 协作沟通边（talk / create_task / note / report）
+				// Collaboration edges (talk / create_task / note / report)
 				let edgeTarget: string | undefined;
 				let edgeKind = tc.name;
 				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
@@ -1065,7 +1081,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 			}
 		}
 
-		// 7) Cache Miss 根因归类
+		// 7) Classify cache-miss root causes
 		const prevPrompt = r.cache?.prevPromptTokens;
 		if (prevPrompt === undefined) {
 			if (r.usage.input > 0 || r.usage.cacheWrite > 0) {

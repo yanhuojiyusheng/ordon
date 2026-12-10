@@ -5,11 +5,11 @@ import { resolveWaitMode, resolveWaitSeconds, type WaitMode, type WaitRequest } 
 export type { WaitMode, WaitRequest };
 
 export interface WaitStartOutcome {
-	/** 为 true 时表示没有在途任务或待等事项，直接返回而不结束本轮。 */
+	/** When true, there are no in-flight tasks or pending items to wait for, so return directly without ending the turn. */
 	skipped?: boolean;
-	/** skipped 时返回给模型的具体拒绝/跳过原因。 */
+	/** The concrete rejection/skip reason returned to the model when skipped. */
 	reason?: string;
-	/** 正在汇聚等待的任务编号。 */
+	/** Task ids being aggregated for the wait. */
 	tracking?: string[];
 }
 

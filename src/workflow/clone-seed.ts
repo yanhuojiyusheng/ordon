@@ -1,33 +1,36 @@
 /**
- * 克隆雇佣（`hire(..., { cloneFrom })`）的严格知识蒸馏与种子会话生成（纯本地、零第三方压缩插件耦合）。
+ * Strict knowledge distillation and seed-session generation for clone hiring (`hire(..., { cloneFrom })`) — fully local, with
+ * zero coupling to third-party compaction plugins.
  *
- * 注意：本模块会被 `src/rack/rack.ts` 在 Node `--experimental-strip-types` 下直接值导入，
- * 严禁引入任何非 `node:*` 运行时依赖或 `.js` 相对值导入。
+ * Note: `src/rack/rack.ts` value-imports this module directly under Node `--experimental-strip-types`, so no non-`node:*`
+ * runtime dependency and no relative `.js` value import may be introduced.
  *
- * 清洗红线：
- * - 彻底剔除全部 `role === "user"` 消息、`thinking` 块、全部注入块（`steward-context` /
+ * Scrubbing red lines:
+ * - strip every `role === "user"` message, `thinking` block, all injection blocks (`steward-context` /
  *   `steward-staffing` / `steward-plan` / `steward-receipt` / `steward-handover` / `steward-wait` /
- *   `<system-reminder>` / `bili [ACP]`）以及非只读/管理/外部工具历史（`hire`/`fire`/`dept`/`talk`/
- *   `report`/`bash`/`write`/`edit`/`bili`/`mcp__*` 等）；
- * - 严格只提取成功的只读工具结果（`read`/`grep`/`find`/`ls`，按目标去重且被后续写入覆盖的旧读自动作废）
- *   与源会话最近 1～2 条精炼助手结论文本（以及链式克隆既有的 `steward-clone-seed` 与原生 `compaction` 摘要）；
- * - 估算 ≤ 50k token 时直接写入新员工会话 JSONL；超过 50k token 时先写入 50k 兜底种子并附
- *   `steward-clone-pending` 标记，由 `rack.ts` 首次启动时用新员工自身模型调 Pi 原生压缩替换。
+ *   `<system-reminder>` / `bili [ACP]`) as well as non-read-only/management/external tool history (`hire`/`fire`/`dept`/`talk`/
+ *   `report`/`bash`/`write`/`edit`/`bili`/`mcp__*` etc.);
+ * - extract strictly successful read-only tool results (`read`/`grep`/`find`/`ls`, deduped by target, with old reads superseded
+ *   by later writes invalidated) plus the most recent 1–2 refined assistant conclusions of the source session (and, for
+ *   chained clones, the existing `steward-clone-seed` and native `compaction` summaries);
+ * - when the estimate is ≤ 50k tokens, write straight into the new member's session JSONL; above 50k, first write the 50k
+ *   fallback seed with a `steward-clone-pending` marker, which `rack.ts` replaces on first start with a native Pi compaction run
+ *   on the new member's own model.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 
-/** 写入新员工 JSONL 的继承知识种子消息类型。 */
+/** Message type of the inherited-knowledge seed written into a new member's JSONL. */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
-/** 角色切换时无提取知识可继承时，在原 JSONL 末尾另起干净根分支的空重置标记（保留全部旧计费条目）。 */
+/** Empty reset marker appended at the end of the original JSONL as a fresh root branch when a role switch has no extracted knowledge to inherit (keeping all old billing entries). */
 export const ROLE_RESET_TYPE = "steward-role-reset";
-/** 超阈值 token 时附在种子后的待压缩标记（`rack.ts` 首次 spawn 消费后清除）。 */
+/** Pending-compaction marker attached after the seed when tokens exceed the threshold (`rack.ts` clears it after the first spawn consumes it). */
 export const CLONE_PENDING_COMPACT_TYPE = "steward-clone-pending";
-/** 无需模型压缩、直接内联继承的默认 token 上限（与 Pi `chars / 4` 口径对齐，可通过 config.cloneInlineTokenLimit 覆盖）。 */
+/** Default token ceiling for direct in-line inheritance without model compaction (aligned with Pi's `chars / 4` accounting; overridable via config.cloneInlineTokenLimit). */
 export const CLONE_INLINE_TOKEN_LIMIT = 50_000;
-/** 触发 Pi 压缩前对超长历史（如长 bili 会话）的入参封顶 token 数（按最新优先截取）。 */
+/** Input token cap for oversized history (such as long bili sessions) before triggering Pi compaction (cut newest-first). */
 export const CLONE_SUMMARY_INPUT_TOKEN_CAP = 120_000;
 
 const READ_ONLY_CLONE_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -45,7 +48,7 @@ export interface CloneSeedMeta {
 	targetCodename: string;
 	targetRole: string;
 	cloneFocus?: string;
-	/** `"clone"`（默认，新雇克隆）或 `"role_switch"`（在岗成员跨角色切换）。 */
+	/** `"clone"` (default, new hire clone) or `"role_switch"` (in-service member switching role). */
 	mode?: "clone" | "role_switch";
 }
 
@@ -66,11 +69,11 @@ export interface ExtractedCloneKnowledge {
 	conclusionCount: number;
 	mutatedPaths: string[];
 	overflowPaths: string[];
-	/** 若 `<= 50k` 为最终种子正文；若 `> 50k` 为按最新优先截断至 50k 的安全兜底正文。 */
+	/** When `<= 50k`, the final seed body; when `> 50k`, the safe fallback body cut newest-first down to 50k. */
 	seedText: string;
-	/** 仅在 `needsCompaction === true` 时提供，供 `rack.ts` 交给新员工模型执行 Pi 压缩。 */
+	/** Present only when `needsCompaction === true`, for `rack.ts` to hand to the new member's model for Pi compaction. */
 	compactionInputText?: string;
-	/** 若超出 `CLONE_SUMMARY_INPUT_TOKEN_CAP` 而未送入压缩的更早查阅路径。 */
+	/** Earlier consulted paths that exceeded `CLONE_SUMMARY_INPUT_TOKEN_CAP` and were not fed to compaction. */
 	compactionOverflowPaths: string[];
 }
 
@@ -80,11 +83,11 @@ export interface PendingCloneCompaction {
 	estimatedTokens: number;
 	compactionInputText: string;
 	overflowPaths: string[];
-	/** 角色切换原地蒸馏时为 true：完成压缩后采用仅追加新根分支，完整保留历史计费条目不覆写文件。 */
+	/** True for in-place role-switch distillation: after compaction only append a new root branch, fully preserving historical billing entries without rewriting the file. */
 	preserveHistory?: boolean;
 }
 
-/** 与 Pi `estimateTokens` 一致的保守估算（`Math.ceil(chars / 4)`）。 */
+/** Conservative estimate consistent with Pi's `estimateTokens` (`Math.ceil(chars / 4)`). */
 export function estimateTextTokens(text: string): number {
 	return text ? Math.ceil(text.length / 4) : 0;
 }
@@ -99,7 +102,7 @@ function shortEntryId(): string {
 	return randomBytes(4).toString("hex");
 }
 
-/** 剥离文本中残留的 Steward 注入块、`<system-reminder>` 与 `bili [ACP]` 标记行。 */
+/** Strip residual Steward injection blocks, `<system-reminder>` and `bili [ACP]` marker lines from the text. */
 export function scrubInjectedText(raw: string): string {
 	let text = raw;
 	text = text.replace(/\[STEWARD ACTIVE[^\]]*\][\s\S]*?\[\/STEWARD ACTIVE\]/gi, "");
@@ -111,7 +114,7 @@ export function scrubInjectedText(raw: string): string {
 	return text;
 }
 
-/** 从磁盘 JSONL 读取全部可解析条目；缺失或坏行容错跳过。 */
+/** Read all parseable entries from an on-disk JSONL; missing files and bad lines are tolerated and skipped. */
 export function parseSessionJsonlEntries(filePath: string): unknown[] {
 	if (!filePath || !existsSync(filePath)) return [];
 	let raw: string;
@@ -127,15 +130,15 @@ export function parseSessionJsonlEntries(filePath: string): unknown[] {
 		try {
 			entries.push(JSON.parse(trimmed));
 		} catch {
-			// 忽略尾部半截行或坏行。
+			// Ignore a trailing half-line or bad line.
 		}
 	}
 	return entries;
 }
 
 /**
- * 按 Pi v2/v3 的 `id` / `parentId` 树回溯当前活跃分支（自动跳过 `/tree` 切走的死分支），
- * 若分支中含 Pi 原生 `compaction` 节点则从最近一次 `compaction` 起截取。
+ * Walk the currently active branch through Pi v2/v3's `id` / `parentId` tree (automatically skipping dead branches switched away
+ * via `/tree`); when the branch contains a native Pi `compaction` node, cut from the most recent `compaction`.
  */
 export function resolveActiveBranchEntries(entries: readonly unknown[]): unknown[] {
 	const nonHeaders = entries.filter((entry) => {
@@ -349,7 +352,7 @@ function renderBoundedSnapshot(
 		prefixText = `${prefixText.slice(0, Math.floor(maxChars * 0.5))}\n...(truncated)`;
 	}
 
-	// 按最新优先（从后往前）挑选可放进预算的读取条目，保证最新调研优先保留完整正文。
+	// Pick reads that fit the budget newest-first (back to front), so the most recent research keeps its full body.
 	const keptReads: CloneReadRecord[] = [];
 	const overflowLabels: string[] = [];
 	let usedChars = prefixText.length + 128;
@@ -382,7 +385,8 @@ function renderBoundedSnapshot(
 }
 
 /**
- * 从源会话条目严格蒸馏只读调研知识与近期结论，返回可直接写入 JSONL 的种子与压缩判定结果。
+ * Strictly distill read-only research knowledge and recent conclusions from source session entries, returning the seed and
+ * compaction decision ready to write into JSONL.
  */
 export function extractCloneKnowledge(
 	rawEntries: readonly unknown[],
@@ -408,7 +412,7 @@ export function extractCloneKnowledge(
 				reads.splice(i, 1);
 				continue;
 			}
-			// 整文件重读覆盖该文件此前的分段读。
+			// A whole-file re-read supersedes this file's earlier chunked reads.
 			if (record.tool === "read" && record.isFullFile && record.filePath && existing.tool === "read" && existing.filePath === record.filePath) {
 				reads.splice(i, 1);
 			}
@@ -446,7 +450,7 @@ export function extractCloneKnowledge(
 		}
 
 		if (entry.type === "custom") {
-			// 忽略 steward-plan、bili 私有条目等一切自定义运行时条目。
+			// Ignore all custom runtime entries such as steward-plan and bili-private entries.
 			continue;
 		}
 
@@ -455,7 +459,7 @@ export function extractCloneKnowledge(
 		const role = message.role;
 
 		if (role === "user") {
-			// 严格剔除所有用户消息与内部 `[from ...]` 投递。
+			// Strictly strip all user messages and internal `[from ...]` deliveries.
 			continue;
 		}
 
@@ -531,7 +535,7 @@ export function extractCloneKnowledge(
 		}
 	}
 
-	// 取最近 1～2 条精炼结论，控制总字符数。
+	// Take the most recent 1–2 refined conclusions, capped in total characters.
 	const conclusions: string[] = [];
 	let conclusionChars = 0;
 	for (let i = rawConclusions.length - 1; i >= 0 && conclusions.length < MAX_RECENT_CONCLUSIONS; i -= 1) {
@@ -560,7 +564,7 @@ export function extractCloneKnowledge(
 	}
 
 	const snapshotParts = { priorSummary, inheritedSeed, conclusions, mutatedPaths: mutatedList, reads };
-	// 先不设上限计算真实总 token，判断是否超过 50k 阈值。
+	// First compute the real total tokens with no cap, to decide whether the 50k threshold is exceeded.
 	const full = renderBoundedSnapshot(meta, snapshotParts, Number.MAX_SAFE_INTEGER / 8);
 	const estimatedTokens = estimateTextTokens(full.text);
 
@@ -578,7 +582,7 @@ export function extractCloneKnowledge(
 		};
 	}
 
-	// 超过 50k：同时生成 50k 兜底种子（压缩失败立即可用）与封顶 120k 的压缩输入。
+	// Above 50k: produce both the 50k fallback seed (immediately usable if compaction fails) and the capped 120k compaction input.
 	const fallback = renderBoundedSnapshot(meta, snapshotParts, inlineLimit);
 	const compactionInput = renderBoundedSnapshot(meta, snapshotParts, summaryCap);
 	return {
@@ -595,7 +599,7 @@ export function extractCloneKnowledge(
 	};
 }
 
-/** 构造 Pi 原生 `generateSummary()` 压缩后的最终继承种子正文。 */
+/** Build the final inherited seed body after Pi's native `generateSummary()` compaction. */
 export function buildCompactedCloneSeed(
 	summary: string,
 	meta: CloneSeedMeta,
@@ -621,7 +625,7 @@ function atomicWriteLines(filePath: string, lines: readonly string[]): void {
 	});
 }
 
-/** 将提取好的继承知识写入全新的 Pi v3 JSONL 会话文件（零 assistant usage，绝不双算费用）。 */
+/** Write the extracted inherited knowledge into a brand-new Pi v3 JSONL session file (zero assistant usage, so cost is never double-counted). */
 export function writeCloneSeedSessionFile(
 	targetSessionFile: string,
 	cwd: string,
@@ -680,9 +684,12 @@ export function writeCloneSeedSessionFile(
 }
 
 /**
- * 在已有会话 JSONL 末尾以「新根分支（`parentId: null`）」追加角色切换蒸馏结果（严格只追加、不删旧行）：
- * - 模型活跃上下文切换到新根分支，彻底剔除旧角色全部对话、思考、注入块与执行类工具历史；
- * - 历史 `usage` / `assistant` 条目 100% 保留在旧分支里，`getSessionStats()` 与计费水位线保持单调递增零断层。
+ * Append role-switch distillation results at the end of an existing session JSONL as a "new root branch (`parentId: null`)"
+ * (strictly append-only, never deleting old lines):
+ * - the model's active context switches to the new root branch, fully excluding the old role's conversations, thinking,
+ *   injection blocks and execution tool history;
+ * - historical `usage` / `assistant` entries are 100% kept on the old branch, so `getSessionStats()` and the billing
+ *   watermark stay monotonically increasing with no gap.
  */
 export function distillRoleSwitchSessionFile(
 	sessionFile: string,
@@ -759,14 +766,14 @@ export function distillRoleSwitchSessionFile(
 	return knowledge;
 }
 
-/** 读取新克隆或角色切换会话中尚未执行的超阈值压缩标记（仅在当前活跃分支尚未开始真实对话前有效）。 */
+/** Read the not-yet-executed threshold-compaction marker of a new clone or role-switch session (valid only before the current active branch has started a real conversation). */
 export function readPendingCloneCompaction(sessionFile: string | undefined): PendingCloneCompaction | undefined {
 	if (!sessionFile || !existsSync(sessionFile)) return undefined;
 	const entries = parseSessionJsonlEntries(sessionFile);
 	if (entries.length === 0) return undefined;
 	const activeBranch = resolveActiveBranchEntries(entries);
 	if (activeBranch.length === 0) return undefined;
-	// 仅检查当前活跃分支：角色切换后的旧分支必然含历史 message，不影响新根分支上的待压缩标记。
+	// Check the active branch only: the old branch after a role switch necessarily holds historical messages and does not affect the pending marker on the new root branch.
 	for (const raw of activeBranch) {
 		const rec = asRecord(raw);
 		if (rec?.type === "message") return undefined;
@@ -800,10 +807,11 @@ export function readPendingCloneCompaction(sessionFile: string | undefined): Pen
 }
 
 /**
- * 完成（或降级取消）超阈值克隆/角色切换压缩：
- * - 普通克隆（`preserveHistory !== true`）：重写为干净的 2 行 Pi v3 JSONL（去除 pending 标记），保留原 session UUID 与 `parentSession`；
- * - 角色切换（`preserveHistory === true`）：在原文件末尾追加新的无父节点（`parentId: null`）最终种子根，
- *   使活跃分支跳过 pending 标记且 100% 保留全部历史计费条目。
+ * Finish (or gracefully cancel) an oversized clone/role-switch compaction:
+ * - ordinary clone (`preserveHistory !== true`): rewrite as a clean 2-line Pi v3 JSONL (removing the pending marker), keeping
+ *   the original session UUID and `parentSession`;
+ * - role switch (`preserveHistory === true`): append a new parentless (`parentId: null`) final seed root at the end of the
+ *   original file, so the active branch skips the pending marker while 100% of historical billing entries are kept.
  */
 export function finalizeCloneSeedSessionFile(
 	sessionFile: string,

@@ -4,10 +4,10 @@ import type { MemberStatus, Team } from "../team/types.js";
 import { buildStewardState, type MemberTaskEntry, type StewardState, type StatePaths } from "./inject.js";
 
 /**
- * 前台 Boss 的任务标题、自改统计、卡死提醒与 `[STEWARD ACTIVE]` 状态块组装器。
+ * Assembles the front-desk Boss's task title, self-edit counters, stall reminders and the `[STEWARD ACTIVE]` state block.
  *
- * 立项弹窗与 `propose_plan` 草案锁已移除：Boss 通过 `create_task({ target: "boss", ... })`
- * 自主建根任务、用 `plan` 维护个人步骤、用 `finish_task` 结单。
+ * The kickoff dialog and the `propose_plan` draft lock have been removed: the Boss builds root tasks itself via
+ * `create_task({ target: "boss", ... })`, maintains personal steps with `plan`, and closes tasks with `finish_task`.
  */
 export class PlanState {
 	task: string | undefined;
@@ -23,14 +23,14 @@ export class PlanState {
 		this.onChange = onChange;
 	}
 
-	/** 记录无团队委派时的前台直接改动。 */
+	/** Record a front-desk direct edit made without a team delegation. */
 	noteSelfEdit(tool: string, path?: string): void {
 		this.selfEdit = { tool, path, at: Date.now() };
 		this.selfEditCount += 1;
 		this.onChange?.();
 	}
 
-	/** 最近一次 boss 亲自动手的痕迹（超过一分钟不再提醒）。 */
+	/** Trace of the most recent hands-on boss edit (no reminder more than a minute later). */
 	recentSelfEdit(): { tool: string; path?: string } | undefined {
 		if (!this.selfEdit) return undefined;
 		if (Date.now() - this.selfEdit.at > 60_000) return undefined;
@@ -41,17 +41,17 @@ export class PlanState {
 		this.stallNotes.push(text);
 	}
 
-	/** 拼装本轮的 boss 注入状态块，并在真正注入时消费一次卡死提醒。 */
+	/** Assemble this round's boss-injected state block, consuming a stall reminder once it is actually injected. */
 	buildState(input: {
 		team: Team;
 		statuses: MemberStatus[];
-		/** 当前团队状态目录布局：截断指路按它派生（命名团队在 `teams/<name>/` 下）。 */
+		/** Layout of the current team's state directory: truncation pointers derive from it (named teams live under `teams/<name>/`). */
 		paths?: StatePaths;
 		board: string;
 		bossTasks: MemberTaskEntry[];
-		/** 账本当前读不出来：任务区显式标注，不得当成空闲/零任务。 */
+		/** The ledger cannot be read right now: mark the task section explicitly; never treat it as idle/zero tasks. */
 		tasksReadFault?: boolean;
-		/** 此前成功读过账本：读坏时区分「曾读到空」与冷启动。 */
+		/** The ledger was read successfully before: on a bad read, distinguish "once read empty" from a cold start. */
 		ledgerLoadedOnce?: boolean;
 		tasks: Map<string, string>;
 		pendingReview?: ReadonlyMap<string, readonly string[]>;

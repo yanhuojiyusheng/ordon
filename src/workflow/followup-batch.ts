@@ -1,18 +1,22 @@
 /**
- * 运行中会话的消息合并缓冲器：
+ * Message merge buffer for running sessions:
  *
- * - `FollowUpBatcher`（上级 `boss` 与现任 `manager`）：
- *   - 当上级正在执行回合（`running`）时，将非紧急 follow-up 消息按到达顺序暂存；
- *   - 多条消息合并时保留各自原始展示格式（不改写前缀或正文），以 `\n\n---\n\n` 拼接为一条；
- *   - 缓冲数量达到阈值（默认 5 条，含 5 条）时立刻合并并转为 `steer`；
- *   - 未达阈值时，待上级当前回合结束（boss `agent_settled` / 部长 `settled` 或 `waiting`）一次性合并投递。
- * - `SteerBatcher`（`boss` 运行中合并多路 `steer`）：
- *   - 当 `boss` 正在执行当前 LLM 回合（`running`）时，将多路并发到达的 `steer`（以及满 5 条升级为 `steer` 的批次）暂存；
- *   - 在当前回合的 `turn_end` 边界（或兜底 `agent_settled`）以 `\n\n---\n\n` 合并为一条 `steer` 一次性注入，
- *     避免多条 `steer` 逐条拆成多轮打断，且不引入任何额外延迟。
+ * - `FollowUpBatcher` (superiors `boss` and the sitting `manager`):
+ *   - while the superior is mid-turn (`running`), non-urgent follow-up messages are held in arrival order;
+ *   - merged messages keep their own original display format (prefixes and bodies are not rewritten), joined into one
+ *     with `\n\n---\n\n`;
+ *   - once the buffered count reaches the threshold (default 5, inclusive), merge immediately and turn it into a `steer`;
+ *   - below threshold, deliver as one merged batch when the superior's current turn ends (boss `agent_settled` /
+ *     manager `settled` or `waiting`).
+ * - `SteerBatcher` (merging several `steer` paths while `boss` is running):
+ *   - while `boss` is executing the current LLM turn (`running`), concurrent arriving `steer`s (plus batches escalated to
+ *     `steer` at 5 items) are held;
+ *   - at the current turn's `turn_end` boundary (or the `agent_settled` fallback) they are joined with `\n\n---\n\n` into a
+ *     single `steer` injected in one shot, so multiple `steer`s do not interrupt as several separate turns, with no extra
+ *     latency introduced.
  */
 
-/** 触发立即合并注入（steer）的 follow-up 数量阈值（含该值）。 */
+/** Follow-up count threshold (inclusive) that triggers immediate merged injection (steer). */
 export const FOLLOWUP_STEER_THRESHOLD = 5;
 
 export interface QueuedFollowUp {
@@ -21,7 +25,7 @@ export interface QueuedFollowUp {
 	from?: string;
 	taskId?: string;
 	department?: string;
-	/** 已落盘至 `boss-buffer.json` 时的去重与确认 ID，仅在成功投递后从磁盘摘除。 */
+	/** Dedup/confirm ID once persisted to `boss-buffer.json`; removed from disk only after a successful delivery. */
 	persistedId?: string;
 }
 
@@ -46,8 +50,9 @@ export class FollowUpBatcher {
 	}
 
 	/**
-	 * 压入一条 follow-up；`allowSteer` 为真（默认）且达到阈值（≥ 5 条）时立即清空并返回合并后的注入载荷；
-	 * 显式配置 `bossDelivery: "queue"` 时传 `allowSteer: false`，始终留在队列等回合结算统一投递。
+	 * Push a follow-up; when `allowSteer` is true (default) and the threshold is reached (≥ 5 items), clear and return the
+	 * merged injection payload immediately. With `bossDelivery: "queue"` configured, pass `allowSteer: false` to stay
+	 * queued until the turn settles and deliver as one batch.
 	 */
 	enqueue(
 		owner: string,
@@ -64,7 +69,7 @@ export class FollowUpBatcher {
 		return { action: "buffered", count: list.length };
 	}
 
-	/** 取出并清空某上级的全部缓冲 follow-up（回合结束合并投递或交接时使用）。 */
+	/** Take and clear all buffered follow-ups of a superior (used when the turn ends and delivers merged, or on handover). */
 	flush(owner: string): { text: string; items: QueuedFollowUp[] } | undefined {
 		const list = this.queues.get(owner);
 		if (!list || list.length === 0) return undefined;
@@ -72,7 +77,7 @@ export class FollowUpBatcher {
 		return { text: mergeFollowUpTexts(list), items: list };
 	}
 
-	/** 仅取出原始条目列表并清空（供部长离任转交接簿使用）。 */
+	/** Take only the raw item list and clear it (used when a manager leaves and hands over to the handover book). */
 	take(owner: string): QueuedFollowUp[] {
 		const list = this.queues.get(owner);
 		if (!list || list.length === 0) return [];
@@ -80,16 +85,16 @@ export class FollowUpBatcher {
 		return list;
 	}
 
-	/** 停机时清空全部缓冲。 */
+	/** Clear all buffers at shutdown. */
 	clear(): void {
 		this.queues.clear();
 	}
 
 	/**
-	 * 当前有缓冲的上级名（boss 与现任部长混在同一张表里）。
+	 * Names of superiors currently having buffers (boss and the sitting manager share one table).
 	 *
-	 * 停机保存缓冲时需要逐个 owner 取原文落盘，`flush` 会把多条拼成一段文本、丢掉
-	 * `kind/from/taskId` 结构，所以这里只暴露名字，内容仍由调用方用 `take` 原样取走。
+	 * At shutdown, saving buffers needs the original text per owner, while `flush` joins several into one text and drops the
+	 * `kind/from/taskId` structure; so this only exposes the names, and the caller still takes the content verbatim with `take`.
 	 */
 	owners(): string[] {
 		return [...this.queues.keys()];
@@ -97,8 +102,9 @@ export class FollowUpBatcher {
 }
 
 /**
- * `steer` 消息合并缓冲器：与 `FollowUpBatcher` 共用条目格式与 `\n\n---\n\n` 分隔符，
- * 在回合进行中收集来自多人的 `steer` 消息，由调用方在 `turn_end`（或兜底 `agent_settled`）一次性合并注入。
+ * `steer` message merge buffer: shares the item format and the `\n\n---\n\n` separator with `FollowUpBatcher`, collects
+ * `steer` messages from multiple people while a turn is in progress, and the caller injects them merged in one shot at
+ * `turn_end` (or the `agent_settled` fallback).
  */
 export class SteerBatcher {
 	private readonly queues = new Map<string, QueuedFollowUp[]>();

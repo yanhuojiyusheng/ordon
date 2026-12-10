@@ -1,7 +1,7 @@
-/** 任务简短标题最大字数（用于任务树、等待树、统计与成员上级提示）。 */
+/** Maximum characters of a short task title (used by task trees, waiting trees, stats and member/superior hints). */
 export const TASK_TITLE_MAX_CHARS = 20;
 
-/** 规范化 ≤20 字的任务简短标题：压平空白并按码点安全截断；超长时保留省略号标记，避免调用方与看板读者以为自己传的就是完整标题。空白返回 undefined。 */
+/** Normalize a short task title of ≤20 characters: flatten whitespace and truncate safely by code point; keep an ellipsis on overflow so callers and board readers do not mistake it for the full title. Blank input returns undefined. */
 export function normalizeTaskTitle(raw: unknown): string | undefined {
 	if (typeof raw !== "string") return undefined;
 	const clean = raw.replace(/\s+/g, " ").trim();
@@ -11,39 +11,41 @@ export function normalizeTaskTitle(raw: unknown): string | undefined {
 	return `${chars.slice(0, TASK_TITLE_MAX_CHARS - 1).join("")}…`;
 }
 
-/** 派活时的结构化契约：按需选填、缺省留空，减少跨字段复读与上下文膨胀。 */
+/** Structured contract at dispatch time: all fields optional and blank by default, cutting cross-field repetition and context bloat. */
 export interface TaskBrief {
-	/** ≤20 字简短标题（用于任务树、等待树、统计与成员上级摘要）。 */
+	/** Short title of ≤20 characters (used by task trees, waiting trees, stats and member/superior summaries). */
 	title?: string;
-	/** 上级任务 taskId（默认自动挂在派活人当前活跃任务下，多单并行可显式指定）。 */
+	/** Superior task's taskId (defaults to hanging under the dispatcher's currently active task; pass explicitly for parallel tickets). */
 	parentTaskId?: string;
-	/** 入口文件、file:line 或 worktree 路径。 */
+	/** Entry files, file:line or worktree paths. */
 	files?: string[];
-	/** 仅补充接收人尚不知道的前置事实。 */
+	/** Only prerequisite facts the recipient does not already know. */
 	context?: string;
-	/** 禁改范围与必须守住的边界条件（短词条列表；兼容旧版单字符串）。 */
+	/** Off-limits ranges and boundary conditions that must hold (short item list; also accepts the legacy single string). */
 	boundaries?: readonly string[] | string;
-	/** 验收命令或判据。 */
+	/** Acceptance commands or criteria. */
 	verify?: string;
-	/** 设为 true 时为写任务强制分配独立 git worktree，避免交错派活时等待主目录写者。 */
+	/** When true, a write task is force-assigned an isolated git worktree so interleaved dispatch does not wait for the main-dir writer. */
 	isolate?: boolean;
-	/** 设为 true 时声明为只读分析单：跳过 worktree 隔离与主写锁，运行期套用只读守卫（仅允许写 `.pi/steward/tmp/`）。与 `isolate: true` 互斥。 */
+	/** When true, declare a read-only analysis task: skip worktree isolation and the main write lock, and apply the read-only guard at runtime (only `.pi/steward/tmp/` may be written). Mutually exclusive with `isolate: true`. */
 	readOnly?: boolean;
 }
 
 /**
- * 落盘的结构化契约（`TaskBrief` 去掉派活时的 `isolate`/`readOnly` 语义）：新工单在账本里同时保存两份——
- * 展示用的紧凑正文 `text` + 这份结构化字段。
+ * Structured contract as persisted (`TaskBrief` minus the dispatch-time `isolate`/`readOnly` semantics): a new ticket keeps
+ * both copies in the ledger — the compact display body `text` plus these structured fields.
  *
- * 为什么要单独存：正文是给人看的扁平格式，靠分隔符（`, `、` | `）和行首字段名还原，天然不可逆——
- * `src/part, draft.ts` 会被当两个文件，context 里 `- verify: literal example` 这种行会被当新字段。
- * 局部更新（update_task）改从结构化字段合并，只在展示时 `formatTaskBrief` 拼一次，所以再怎么写都无损；
- * 只有旧账本（无此字段）才回落到解析正文。
+ * Why store it separately: the body is a flat human-facing format rehydrated from separators (`, `/` | `) and leading
+ * field names, which is inherently lossy — `src/part, draft.ts` would be read as two files, and a line like
+ * `- verify: literal example` in context would be taken as a new field. Local updates (`update_task`) merge from the
+ * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
+ * (without these fields) fall back to parsing the body.
  */
 export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId"> {
 	/**
-	 * 立项时的 goal 原文。必须单独存：goal 允许自带换行，甚至自带 `- verify:` 这种字段样式的行，
-	 * `parseTaskBrief` 只靠正文切分无法把它们和契约段区分开，局部更新时会把 goal 悄悄截断。
+	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
+	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract
+	 * section, so a local update would silently truncate the goal.
 	 */
 	goal?: string;
 }
@@ -63,10 +65,10 @@ export interface FileOverlap {
 }
 
 /**
- * 规范化路径以便做冲突交集检测：
- * - 统一正斜杠；
- * - 剥离尾部 `#L10-L20` 或 `:120` / `:120-150` / `:120:4` 行号定位（保留 Windows 盘符 `C:/`）；
- * - 去除前导 `./` 与尾部 `/`。
+ * Normalize paths for conflict-intersection checks:
+ * - unify forward slashes;
+ * - strip trailing `#L10-L20` or `:120` / `:120-150` / `:120:4` line locators (keeping Windows drive prefixes `C:/`);
+ * - remove leading `./` and a trailing `/`.
  */
 export function normalizeScopePath(raw: string): string {
 	return raw
@@ -84,7 +86,7 @@ function pathsOverlap(a: string, b: string): boolean {
 	return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
-/** 检测新派写任务的入口路径是否与其它成员在途写任务存在文件或目录重叠。 */
+/** Detect whether the entry paths of a newly dispatched write task overlap files or directories of another member's in-flight write task. */
 export function findFileOverlaps(
 	incomingFiles: readonly string[] | undefined,
 	activeScopes: Iterable<ActiveFileScope>,
@@ -114,8 +116,9 @@ export function findFileOverlaps(
 }
 
 /**
- * 边界条目归一：兼容旧版单字符串，也挡住手改过的落盘值（`boundaries: {}` / `[1]` 都见过 ——
- * 直接 `.map`/`.trim` 会在读取账本这一步抛错，把整条 update_task 打成 error）。
+ * Boundary item normalization: accepts the legacy single string and guards hand-edited persisted values (`boundaries: {}` /
+ * `[1]` have both been seen — a plain `.map`/`.trim` would throw right at ledger reading and turn the whole update_task
+ * into an error).
  */
 function normalizeBoundaries(raw: unknown): string[] {
 	if (typeof raw === "string") {
@@ -127,8 +130,9 @@ function normalizeBoundaries(raw: unknown): string[] {
 }
 
 /**
- * 将 `goal` 与非空选填契约拼装成紧凑工单正文（不再附加 `<steward-map>` 符号表）。
- * 无任何有效选填字段时原样返回 `goal`，保留首尾字节兼容既有行为。
+ * Assemble `goal` plus non-empty optional contract fields into a compact ticket body (no `<steward-map>` symbol table
+ * appended anymore). With no effective optional field it returns `goal` verbatim, keeping the first/last bytes
+ * compatible with existing behavior.
  */
 export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _root?: string): string {
 	if (!brief) return goal;
@@ -148,24 +152,25 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 }
 
 /**
- * 契约段起始标记：新格式字段行与旧格式段标记（`[派活契约]`/`[Task brief]`/`<steward-map>`）。要求前置换行，
- * 所以第 0 行永远算正文 —— goal 至少留一行，否则 `update_task` 会把整段正文当契约吃掉。
+ * Contract-section start markers: new-format field lines and old-format section markers (the Chinese contract marker /
+ * `[Task brief]` / `<steward-map>`). A leading newline is required, so line 0 always counts as body — the goal always
+ * keeps at least one line; otherwise `update_task` would eat the whole body as contract.
  */
 const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
 
 /**
- * 返工段标记：注入块（`inject.ts`）、`getTaskText` 详情（`runtime-tasks.ts`）与成员读盘
- * （`rack/member-tasks.ts`）三处共用同一字面量，改一处即三处同步。
+ * Rework-section marker: the injection block (`inject.ts`), `getTaskText` details (`runtime-tasks.ts`) and member-on-disk
+ * reads (`rack/member-tasks.ts`) all share this literal, so changing one changes all three.
  */
 export const REWORK_SECTION_MARKER = "LATEST REWORK";
 
-/** 字段行开头（`- files:` 等）。 */
+/** Field-line start (such as `- files:`). */
 const BRIEF_FIELD_HEAD_RE = /^- (files|context|boundaries|verify):/;
 
 /**
- * 把工单正文切一次：`goal` + 从标记行开头直到结尾的契约段。
+ * Split the ticket body once: `goal` plus the contract section from the marker line to the end.
  *
- * 只负责定位切点，不管字段怎么归并 —— 字段值可以跨行，那是 `parseTaskBrief` 的事。
+ * It only locates the cut; field merging is `parseTaskBrief`'s job — field values may span lines.
  */
 function splitBriefTail(taskText: string): { goal: string; tail: string } {
 	const match = BRIEF_TAIL_START_RE.exec(taskText);
@@ -174,12 +179,12 @@ function splitBriefTail(taskText: string): { goal: string; tail: string } {
 	return { goal: head || taskText.trim(), tail: taskText.slice(match.index + 1) };
 }
 
-/** 提取工单正文中的纯 `goal` 段（剥离尾随契约字段与旧版契约块），用于列表单行摘要。 */
+/** Extract the pure `goal` section from the ticket body (stripping trailing contract fields and legacy contract blocks), for one-line list summaries. */
 export function extractTaskGoal(taskText: string): string {
 	return splitBriefTail(taskText).goal;
 }
 
-/** 为无显式 `title` 的工单自动派生 ≤20 字标题（优先使用显式 `title`，其超长截断已带省略号）。 */
+/** Auto-derive a ≤20-character title for a ticket without an explicit `title` (an explicit `title` wins, its overflow already carries an ellipsis). */
 export function deriveTaskTitle(title: string | undefined, taskText: string): string {
 	const explicit = normalizeTaskTitle(title);
 	if (explicit) return explicit;
@@ -194,9 +199,10 @@ export function deriveTaskTitle(title: string | undefined, taskText: string): st
 }
 
 /**
- * UI 列表/详情用的展示标题：
- * - 若工单带显式 `title`（≤20 字），直接展示显式标题；
- * - 若未传 `title`（如历史旧工单），保留完整 `goal` 首行交由 TUI 按实际可用列宽动态截断，避免宽屏下 20 字硬砍留白。
+ * Display title for UI lists/details:
+ * - when the ticket has an explicit `title` (≤20 characters), show it directly;
+ * - when no `title` was passed (e.g. legacy tickets), keep the whole first line of `goal` and let the TUI truncate it
+ *   dynamically to the actual column width, avoiding a hard 20-character cut that leaves padding on wide screens.
  */
 export function taskDisplayTitle(title: string | undefined, taskText: string): string {
 	const explicit = normalizeTaskTitle(title);
@@ -217,14 +223,15 @@ export interface TaskPatchInput {
 	verify?: string;
 }
 
-/** 从已拼装的工单正文中拆回 `goal` 与选填契约字段，供 `update_task` 做局部覆盖合并。 */
+/** Split an assembled ticket body back into `goal` and optional contract fields, for `update_task`'s partial-override merge. */
 export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId"> } {
 	const { goal, tail } = splitBriefTail(taskText);
 	if (!tail) return { goal, brief: {} };
 	const brief: Omit<TaskBrief, "isolate" | "title" | "parentTaskId"> = {};
-	// 字段值可以跨行（context/verify 自己就带换行、旧账本也可能被手工折行）：字段行之后、下一条字段行
-	// 之前的行整体算同一字段的续行。续行里可能什么都有——空行、缩进、以 `[`/`<` 开头的正文——
-	// 原样保留，只去掉行尾 `\r`；否则 update_task 只改 goal 时这些行会被静默丢掉。
+	// Field values may span lines (context/verify carry newlines themselves, and legacy ledgers may be hand-wrapped): lines
+	// after a field line and before the next field line all continue that field. Continuation lines may contain anything —
+	// blank lines, indentation, bodies starting with `[`/`<` — kept verbatim, only stripping trailing `\r`; otherwise an
+	// update_task that only changes the goal would silently drop these lines.
 	let field: "files" | "context" | "boundaries" | "verify" | undefined;
 	let lines: string[] = [];
 	const flush = (): void => {
@@ -245,12 +252,13 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 		if (head) {
 			flush();
 			field = head[1] as typeof field;
-			// 只吃掉 `- label:` 后那一个空格（`formatTaskBrief` 拼的那个），后续缩进属于内容。
+			// Eat only that one space after `- label:` (the one `formatTaskBrief` joins); further indentation belongs to the content.
 			lines.push(line.slice(head[0].length).replace(/^ /, ""));
 			continue;
 		}
 		if (line.startsWith("[派活契约]") || line.startsWith("[Task brief]") || line.startsWith("<steward-map>")) {
-			// 旧版段标记：它不是任何字段的续行，后续旧式中文字段名也不在解析范围（兼容旧账本只需不损坏正文）。
+			// Legacy section marker: it continues no field, and the following old-style Chinese field names are out of parsing
+			// scope too (legacy-ledger compatibility only needs to not damage the body).
 			flush();
 			field = undefined;
 			continue;
@@ -262,10 +270,11 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 }
 
 /**
- * 列表字段拆条目。分隔符口径是「尽力而为」：一边要能拆开 `formatTaskBrief` 拼出的多个条目，
- * 一边又要让带分隔符的单个条目尽量完整 ——
- * - `files` 只按「逗号 + 空白」切，`src/a,b.ts` 这种无空格逗号保持完整（代价：手写 `a,b` 不会拆开）；
- * - `boundaries` 按竖线切，条目自带的 `|`（如 `grep a | b`）会被拆开，这是已知歧义，不可无损往返。
+ * Split list fields into items. The separator rule is best-effort: it must split the multiple items `formatTaskBrief`
+ * joined, while keeping single items containing separators as intact as possible —
+ * - `files` splits only on "comma + whitespace", so `src/a,b.ts` stays intact (cost: a hand-written `a,b` is not split);
+ * - `boundaries` splits on the pipe, so a `|` inside an item (e.g. `grep a | b`) is split — a known ambiguity with no
+ *   lossless round trip.
  */
 function splitListLine(field: "files" | "boundaries", line: string): string[] {
 	return line
@@ -275,10 +284,11 @@ function splitListLine(field: "files" | "boundaries", line: string): string[] {
 }
 
 /**
- * 把一份「可能来自落盘 JSON」的契约归一成结构化契约（去 isolate、去空项、去首尾空白）。
+ * Normalize a contract "possibly from persisted JSON" into a structured contract (drop isolate, empty items and leading/
+ * trailing whitespace).
  *
- * 入参按**未知值**处理：这里同时是账本读取边界，手改过的 `tasks.json` 里什么都可能出现
- * （`boundaries: {}`、`files: [1]`、`goal: 42`），任何一个字段抛错都会让读取/更新整条失败。
+ * The input is treated as **unknown**: this is also the ledger read boundary, where a hand-edited `tasks.json` can contain
+ * anything (`boundaries: {}`, `files: [1]`, `goal: 42`), and one throwing field would fail the entire read/update.
  */
 export function toStoredBrief(brief: unknown): StoredBrief | undefined {
 	if (!brief || typeof brief !== "object" || Array.isArray(brief)) return undefined;
@@ -301,8 +311,9 @@ export function toStoredBrief(brief: unknown): StoredBrief | undefined {
 }
 
 /**
- * 立项时构造落盘契约：**含 goal**，所以即使一条选填项都没有的工单也带结构化快照
- * （否则 goal 里的换行/字段样式行只能靠正文反解，局部更新时会被截断）。
+ * Build the on-disk contract at project creation: **including goal**, so even a ticket with no optional item still carries
+ * a structured snapshot (otherwise newlines/field-shaped lines in the goal could only be reverse-parsed from the body and
+ * would be truncated by local updates).
  */
 export function makeStoredBrief(goal: string, brief: unknown): StoredBrief {
 	const { goal: _ignored, ...optional } = toStoredBrief(brief) ?? {};
@@ -310,15 +321,15 @@ export function makeStoredBrief(goal: string, brief: unknown): StoredBrief {
 	return { ...optional, ...(trimmed ? { goal: trimmed } : {}) };
 }
 
-/** 将 `update_task` 的局部字段合并到既有工单正文上，返回新拼装正文与最新 `files` 列表。 */
+/** Merge `update_task`'s partial fields into an existing ticket body, returning the newly assembled body and the latest `files` list. */
 export function mergeTaskBrief(
 	currentText: string,
 	patch: TaskPatchInput,
-	/** 账本里的结构化契约；缺省（旧账本）才从正文解析。 */
+	/** Structured contract from the ledger; only when absent (legacy ledger) is it parsed from the body. */
 	stored?: unknown,
 ): { text: string; files: string[]; brief: StoredBrief } {
 	const parsed = parseTaskBrief(currentText);
-	// 结构化字段优先：`files: ['src/part, draft.ts']` 经正文解析会变成两个条目，只有存下来才无损。
+	// Structured fields win: `files: ['src/part, draft.ts']` would become two items when parsed from the body, and is lossless only when stored.
 	const base: StoredBrief = toStoredBrief(stored) ?? toStoredBrief(parsed.brief) ?? {};
 	const nextGoal = patch.goal !== undefined ? patch.goal.trim() : (base.goal ?? parsed.goal);
 	const nextFiles =
