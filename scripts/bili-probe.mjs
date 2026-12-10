@@ -41,7 +41,7 @@ async function probe(label, extension, verify) {
 	async function send(command) {
 		const id = `probe-${++next}`;
 		const { promise, resolve, reject } = Promise.withResolvers();
-		const timer = setTimeout(() => reject(new Error(`rack 无响应：${command.type}`)), 10_000);
+		const timer = setTimeout(() => reject(new Error(`rack did not respond: ${command.type}`)), 10_000);
 		pending.set(id, resolve);
 		try {
 			rack.stdin.write(`${JSON.stringify({ ...command, id })}\n`);
@@ -74,11 +74,11 @@ try {
 			const tools = await listTools(role);
 			assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
 			assert(tools.includes("wait"), role);
-			assert(tools.includes("talk"), `${role} 应保留受范围约束的 talk`);
+			assert(tools.includes("talk"), `${role} must keep the scope-limited talk`);
 			assert(!tools.includes("unrelated_tool"), role);
 			const management = MANAGEMENT_TOOLS.filter((name) => tools.includes(name));
 			if (role === "manager") assert.deepEqual(management, MANAGEMENT_TOOLS, role);
-			else assert.deepEqual(management, [], `${role} 不应拿到管理工具：${management.join(",")}`);
+			else assert.deepEqual(management, [], `${role} must not receive management tools: ${management.join(",")}`);
 			if (role === "reviewer" || role === "planner") assert(!tools.includes("write") && !tools.includes("edit"), role);
 		}
 		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);

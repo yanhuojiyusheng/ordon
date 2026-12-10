@@ -39,16 +39,16 @@ const PROMPT_DROP_MIN_DELTA = 4_000;
 const PROMPT_DROP_RATIO = 0.8;
 
 function usageHelp() {
-	console.log(`用法: node scripts/analyze-tokens.mjs [选项]
+	console.log(`Usage: node scripts/analyze-tokens.mjs [options]
 
-选项:
-  --cwd <dir>          指定项目根目录（默认当前目录）
-  --team <name>        指定团队名（默认读 PI_STEWARD_TEAM / active-team / default）
-  --file <path>        分析指定 token-trace.jsonl（自动拼接同目录 .1 备份）
-  --sessions [path]    离线扫描 Pi session JSONL 目录或单文件（默认当前团队 sessions 目录）
-  --top <N>            每个榜单显示前 N 项（默认 10）
-  --json               以 JSON 格式输出结果
-  -h, --help           显示帮助信息`);
+Options:
+  --cwd <dir>          project root directory (defaults to the current directory)
+  --team <name>        team name (defaults to PI_STEWARD_TEAM / active-team / default)
+  --file <path>        analyze a specific token-trace.jsonl (picks up the sibling .1 backup automatically)
+  --sessions [path]    offline scan of a Pi session JSONL directory or single file (defaults to the current team sessions dir)
+  --top <N>            rows per ranking table (default 10)
+  --json               emit the result as JSON
+  -h, --help           show this help`);
 }
 
 function parseCliArgs(argv) {
@@ -238,11 +238,19 @@ function extractAction(message) {
 function classifyInboundText(text) {
 	const trimmed = text.trimStart();
 	if (!trimmed) return { kind: "unknown" };
-	if (trimmed.startsWith("[steward 批量回执")) return { kind: "receipt", from: "system" };
-	if (trimmed.startsWith("[steward 等待到期") || trimmed.startsWith("[steward] 等待到期")) {
+	// English heads are matched first; the legacy Chinese heads below stay so historical traces still classify.
+	if (trimmed.startsWith("[steward batch receipt") || trimmed.startsWith("[steward 批量回执")) {
+		return { kind: "receipt", from: "system" };
+	}
+	if (
+		trimmed.startsWith("[steward wait timeout") ||
+		trimmed.startsWith("[steward] Wait timeout") ||
+		trimmed.startsWith("[steward 等待到期") ||
+		trimmed.startsWith("[steward] 等待到期")
+	) {
 		return { kind: "wait_timeout", from: "system" };
 	}
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接")) {
+	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[Handover") || trimmed.startsWith("[补任交接")) {
 		return { kind: "handover", from: "system" };
 	}
 	const talkMatch = /^\[talk from ([^\]\n]+)\]/.exec(trimmed);
@@ -253,7 +261,14 @@ function classifyInboundText(text) {
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
 		const body = (fromMatch[2] ?? "").trimStart();
-		if (body.startsWith("新增任务 ") || body.startsWith("继续原任务 ")) return { kind: "task_assign", from: sender };
+		if (
+			body.startsWith("New task ") ||
+			body.startsWith("Resume task ") ||
+			body.startsWith("新增任务 ") ||
+			body.startsWith("继续原任务 ")
+		) {
+			return { kind: "task_assign", from: sender };
+		}
 		if (body.startsWith("[talk from ")) {
 			const nested = /^\[talk from ([^\]\n]+)\]/.exec(body);
 			return { kind: "talk", from: nested?.[1]?.trim() || sender };
@@ -265,7 +280,13 @@ function classifyInboundText(text) {
 		if (sender === "steward" || sender === "system") return { kind: "receipt", from: sender };
 		return { kind: "user", from: sender };
 	}
-	if (trimmed.startsWith("[TASK ") || trimmed.startsWith("新增任务 ") || trimmed.startsWith("继续原任务 ")) {
+	if (
+		trimmed.startsWith("[TASK ") ||
+		trimmed.startsWith("New task ") ||
+		trimmed.startsWith("Resume task ") ||
+		trimmed.startsWith("新增任务 ") ||
+		trimmed.startsWith("继续原任务 ")
+	) {
 		return { kind: "task_assign" };
 	}
 	return { kind: "user", from: "user" };
@@ -962,80 +983,80 @@ function fmtPct(part, total) {
 function printHumanReport(sourceLabel, summary, topN) {
 	const { totals, costSplit, bili, byAgent, byRole, byTool, byEdge, byTrigger, cacheHealth, topTurns } = summary;
 	if (totals.records === 0) {
-		console.log(`未发现 Token 消耗记录（数据源: ${sourceLabel}）`);
+		console.log(`No token usage records found (source: ${sourceLabel})`);
 		return;
 	}
 
-	console.log(`=== pi-steward Token 消耗分析 (${sourceLabel}) ===`);
+	console.log(`=== pi-steward token usage analysis (${sourceLabel}) ===`);
 	console.log(
-		`记录: ${totals.records} 条 (turn=${totals.turns}, tool_usage=${totals.toolUsages}, compact=${totals.compactions}, side=${totals.sideUsages}) | 重试 ${totals.retries} | 错误 ${totals.errors}`,
+		`records: ${totals.records} (turn=${totals.turns}, tool_usage=${totals.toolUsages}, compact=${totals.compactions}, side=${totals.sideUsages}) | retries ${totals.retries} | errors ${totals.errors}`,
 	);
 	console.log(
-		`总费用: ${fmtUsd(totals.cost)} | 总 Token: ${fmtTok(totals.usage.total)} (out=${fmtTok(totals.usage.output)} ${fmtPct(totals.usage.output, totals.usage.total)}, miss=${fmtTok(totals.usage.input)} ${fmtPct(totals.usage.input, totals.usage.total)}, cWrite=${fmtTok(totals.usage.cacheWrite)}, cRead=${fmtTok(totals.usage.cacheRead)}) | 缓存命中: ${totals.cacheHitRate !== undefined ? `${(totals.cacheHitRate * 100).toFixed(1)}%` : "-"}`,
+		`total cost: ${fmtUsd(totals.cost)} | total tokens: ${fmtTok(totals.usage.total)} (out=${fmtTok(totals.usage.output)} ${fmtPct(totals.usage.output, totals.usage.total)}, miss=${fmtTok(totals.usage.input)} ${fmtPct(totals.usage.input, totals.usage.total)}, cWrite=${fmtTok(totals.usage.cacheWrite)}, cRead=${fmtTok(totals.usage.cacheRead)}) | cache hit: ${totals.cacheHitRate !== undefined ? `${(totals.cacheHitRate * 100).toFixed(1)}%` : "-"}`,
 	);
 
-	console.log("\n[1] 成本归因拆解（业务 vs 压缩 vs 旁路）");
+	console.log("\n[1] Cost attribution breakdown (business vs compaction vs side channel)");
 	for (const [label, b] of [
-		["业务推理", costSplit.business],
-		["Bili 工具独立调用", costSplit.biliToolOnly],
-		["Bili 工具混合回合", costSplit.biliToolMixed],
-		["Bili 自动折叠/fold后重写", costSplit.biliAutoAndPostFold],
-		["Pi 原生压缩/分支摘要", costSplit.piCompact],
-		["工具/旁路消耗", costSplit.toolAndSideUsage],
+		["business reasoning", costSplit.business],
+		["Bili tool-only calls", costSplit.biliToolOnly],
+		["Bili mixed tool turns", costSplit.biliToolMixed],
+		["Bili auto-fold / post-fold rewrite", costSplit.biliAutoAndPostFold],
+		["Pi native compaction / branch summary", costSplit.piCompact],
+		["tool / side-channel usage", costSplit.toolAndSideUsage],
 	]) {
-		console.log(`  ${label.padEnd(22)} ${String(b.count).padStart(4)} 次  ${fmtUsd(b.cost).padStart(9)} (${fmtPct(b.cost, totals.cost).padStart(5)})  ${fmtTok(b.tokens).padStart(7)} tok  out ${fmtTok(b.output)}`);
+		console.log(`  ${label.padEnd(22)} ${String(b.count).padStart(4)} calls  ${fmtUsd(b.cost).padStart(9)} (${fmtPct(b.cost, totals.cost).padStart(5)})  ${fmtTok(b.tokens).padStart(7)} tok  out ${fmtTok(b.output)}`);
 	}
 	console.log(
-		`  Bili 明细: toolOnly=${bili.toolOnlyTurns} toolMixed=${bili.toolMixedTurns} autoFold=${bili.autoFoldTurns} acpMarker=${bili.acpMarkerTurns} postFold=${bili.postFoldTurns} blocks=${bili.blocksCreated} foldWrite=${fmtTok(bili.totalPostFoldCacheWrite)} (${fmtUsd(bili.totalPostFoldCost)})`,
+		`  Bili detail: toolOnly=${bili.toolOnlyTurns} toolMixed=${bili.toolMixedTurns} autoFold=${bili.autoFoldTurns} acpMarker=${bili.acpMarkerTurns} postFold=${bili.postFoldTurns} blocks=${bili.blocksCreated} foldWrite=${fmtTok(bili.totalPostFoldCacheWrite)} (${fmtUsd(bili.totalPostFoldCost)})`,
 	);
 
-	console.log(`\n[2] 成员耗散榜 Top ${topN}`);
+	console.log(`\n[2] Top member spend ${topN}`);
 	for (const a of byAgent.slice(0, topN)) {
 		const hit = a.cacheHitRate !== undefined ? `${(a.cacheHitRate * 100).toFixed(0)}%` : "-";
 		console.log(
-			`  ${`${a.codename}(${a.name})`.padEnd(18)} ${a.role.padEnd(8)} ${String(a.turns).padStart(4)}轮  in ${fmtTok(a.usage.input).padStart(6)}  out ${fmtTok(a.usage.output).padStart(6)}  cw ${fmtTok(a.usage.cacheWrite).padStart(6)}  hit ${hit.padStart(4)}  ${fmtUsd(a.cost)}`,
+			`  ${`${a.codename}(${a.name})`.padEnd(18)} ${a.role.padEnd(8)} ${String(a.turns).padStart(4)} turns  in ${fmtTok(a.usage.input).padStart(6)}  out ${fmtTok(a.usage.output).padStart(6)}  cw ${fmtTok(a.usage.cacheWrite).padStart(6)}  hit ${hit.padStart(4)}  ${fmtUsd(a.cost)}`,
 		);
 	}
 
-	console.log("\n[3] 角色汇总");
+	console.log("\n[3] Role summary");
 	for (const r of byRole) {
 		const hit = r.cacheHitRate !== undefined ? `${(r.cacheHitRate * 100).toFixed(0)}%` : "-";
-		console.log(`  ${r.role.padEnd(10)} ${String(r.turns).padStart(4)}轮  out ${fmtTok(r.usage.output).padStart(6)}  hit ${hit.padStart(4)}  ${fmtUsd(r.cost)}`);
+		console.log(`  ${r.role.padEnd(10)} ${String(r.turns).padStart(4)} turns  out ${fmtTok(r.usage.output).padStart(6)}  hit ${hit.padStart(4)}  ${fmtUsd(r.cost)}`);
 	}
 
-	console.log(`\n[4] 工具输出 & 注入体积 Top ${topN}`);
+	console.log(`\n[4] Tool output & injection volume ${topN}`);
 	for (const t of byTool.slice(0, topN)) {
 		console.log(
-			`  ${t.tool.padEnd(16)} ${String(t.calls).padStart(4)}次  均out ${fmtTok(t.avgOutputTokens).padStart(6)}  均参 ${fmtTok(t.avgArgsChars).padStart(5)}ch  均上轮返回 ${fmtTok(t.avgPrevResultChars).padStart(5)}ch  ${fmtUsd(t.cost)}`,
+			`  ${t.tool.padEnd(16)} ${String(t.calls).padStart(4)} calls  avg out ${fmtTok(t.avgOutputTokens).padStart(6)}  avg args ${fmtTok(t.avgArgsChars).padStart(5)}ch  avg prev result ${fmtTok(t.avgPrevResultChars).padStart(5)}ch  ${fmtUsd(t.cost)}`,
 		);
 	}
 
 	if (byEdge.length > 0) {
-		console.log(`\n[5] 团队沟通拓扑边 Top ${topN}`);
+		console.log(`\n[5] Team communication edges ${topN}`);
 		for (const e of byEdge.slice(0, topN)) {
-			console.log(`  ${`${e.fromLabel}(${e.from}) -> ${e.to}`.padEnd(26)} [${e.kind}]  ${e.count}次  均${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`);
+			console.log(`  ${`${e.fromLabel}(${e.from}) -> ${e.to}`.padEnd(26)} [${e.kind}]  ${e.count} calls  avg ${Math.round(e.avgChars)} chars  ${fmtUsd(e.cost)}`);
 		}
 	}
 
-	console.log(`\n[6] 唤醒来源归因 Trigger Top ${topN}`);
+	console.log(`\n[6] Wake-up source attribution ${topN}`);
 	for (const g of byTrigger.slice(0, topN)) {
-		console.log(`  ${g.triggerKey.padEnd(24)} ${String(g.turns).padStart(4)}轮  错误 ${String(g.errors).padStart(2)}  miss ${fmtTok(g.usage.input).padStart(6)}  out ${fmtTok(g.usage.output).padStart(6)}  ${fmtUsd(g.cost)}`);
+		console.log(`  ${g.triggerKey.padEnd(24)} ${String(g.turns).padStart(4)} turns  errors ${String(g.errors).padStart(2)}  miss ${fmtTok(g.usage.input).padStart(6)}  out ${fmtTok(g.usage.output).padStart(6)}  ${fmtUsd(g.cost)}`);
 	}
 
-	console.log("\n[7] Cache Miss 根因统计");
+	console.log("\n[7] Cache miss root causes");
 	for (const [k, label] of [
-		["ttlExpired", "TTL 过期 (>5m)"],
-		["stewardReanchor", "Steward 上下文重锚"],
-		["postCompression", "Bili/Pi 压缩后重写"],
-		["coldStart", "冷启动首次请求"],
-		["other", "其它未命中"],
+		["ttlExpired", "TTL expired (>5m)"],
+		["stewardReanchor", "Steward context re-anchor"],
+		["postCompression", "rewrite after Bili/Pi compaction"],
+		["coldStart", "cold start first request"],
+		["other", "other misses"],
 	]) {
 		const b = cacheHealth.causes[k];
-		console.log(`  ${label.padEnd(20)} ${String(b.count).padStart(4)} 次  miss ${fmtTok(b.missedTokens).padStart(7)}  cw ${fmtTok(b.cacheWriteTokens).padStart(7)}  ${fmtUsd(b.cost)}`);
+		console.log(`  ${label.padEnd(20)} ${String(b.count).padStart(4)} calls  miss ${fmtTok(b.missedTokens).padStart(7)}  cw ${fmtTok(b.cacheWriteTokens).padStart(7)}  ${fmtUsd(b.cost)}`);
 	}
 
 	if (topTurns.length > 0) {
-		console.log(`\n[8] 单轮最贵 Top ${topN}`);
+		console.log(`\n[8] Most expensive turns ${topN}`);
 		for (const t of topTurns) {
 			const tools = t.action?.toolCalls?.map((c) => c.name).join(",") || `text:${t.action?.textChars ?? 0}`;
 			console.log(

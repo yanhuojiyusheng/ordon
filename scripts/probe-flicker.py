@@ -25,6 +25,8 @@ import uuid
 
 from probe_screen import (
     APPROVAL_FRAME,
+    LEGACY_ZH_APPROVAL_FRAME,
+    LEGACY_ZH_FRAME,
     FOCUS_HEAD,
     REAL_FRAME,
     approval_prompt_visible,
@@ -43,8 +45,8 @@ from probe_screen import (
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSION = f"steward-flicker-{uuid.uuid4().hex[:10]}"
-TASK = "修复 README 里的错字"
-LONG_PROMPT = "用一大段连续的话说明你刚才对 README 做了什么，至少 200 字，中间不要用句号问号感叹号，也不要换行，一口气说完。"
+TASK = "fix the typo in the README"
+LONG_PROMPT = "In one long unbroken stretch of prose describe what you just did to the README, at least 200 characters, no periods question marks or exclamation marks, and no line breaks: say it all in one go."
 
 
 def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -61,46 +63,48 @@ def self_test() -> int:
 
     def check(name: str, ok: bool, detail: str = "") -> None:
         nonlocal failed
-        print(f"{'PASS' if ok else 'FAIL'}  {name}{f'：{detail}' if detail else ''}")
+        print(f"{'PASS' if ok else 'FAIL'}  {name}{f': {detail}' if detail else ''}")
         if not ok:
             failed += 1
 
-    check("审批弹窗可见", approval_prompt_visible(APPROVAL_FRAME, "req-1"))
-    approval = {"id": "req-1", "status": "approved", "members": [{"name": "阿岩"}]}
-    check("审批终态与名册批次一致", approved_batch("req-1", approval, {"阿岩": {"hireRequestId": "req-1"}}))
+    check("approval dialog is visible", approval_prompt_visible(APPROVAL_FRAME, "req-1"))
+    check("legacy Chinese approval frame still parses", approval_prompt_visible(LEGACY_ZH_APPROVAL_FRAME, "req-1"))
+    approval = {"id": "req-1", "status": "approved", "members": [{"name": "m1"}]}
+    check("approval final state matches the roster batch", approved_batch("req-1", approval, {"m1": {"hireRequestId": "req-1"}}))
 
-    rows_a = panel_window(focus_frame("running", "第一句"))
-    rows_b = panel_window(focus_frame("running", "第二句"))
-    rows_plan = panel_window(focus_frame("running", "还在写", ("✓ 看 README", "● 改错字")))
-    check("行数恒定且 ▸ 在变 = PASS", flicker_verdict([rows_a, rows_b], ["▸ 第一句", "▸ 第二句"])[0])
-    rows_plan2 = panel_window(focus_frame("running", "还在写下一句", ("✓ 看 README", "● 改错字")))
-    check("计划行不破坏窗口行数", flicker_verdict([rows_plan, rows_plan2], ["▸ 还在写", "▸ 还在写下一句"])[0])
-    check("单帧不算证据", not flicker_verdict([rows_a], ["▸ 第一句"])[0])
-    check("全静态不算证据", not flicker_verdict([rows_a, rows_a], ["▸ 第一句", "▸ 第一句"])[0])
-    check("丢帧即失败", not flicker_verdict([rows_a, None], ["▸ 第一句", "▸ 第二句"])[0])
-    check("行数变化即失败", not flicker_verdict([rows_a, panel_window(focus_frame("running", "第二句", ("✓ 一步",)))], ["▸ 一", "▸ 二"])[0])
-    check("旧 `┃` 面板不再误判", panel_window("┃● 阿岩(rk) · running\n┃ ▸ 旧格式\n┃────") is None)
-    check("解出聚焦状态", focus_state(focus_frame("idle")) == "idle")
+    rows_a = panel_window(focus_frame("running", "first sentence"))
+    rows_b = panel_window(focus_frame("running", "second sentence"))
+    rows_plan = panel_window(focus_frame("running", "still writing", ("✓ read README", "● fix typo")))
+    check("constant row count with a changing ▸ = PASS", flicker_verdict([rows_a, rows_b], ["▸ first sentence", "▸ second sentence"])[0])
+    check("legacy Chinese focus frame still parses", panel_window(LEGACY_ZH_FRAME) is not None and sees_running(LEGACY_ZH_FRAME))
+    rows_plan2 = panel_window(focus_frame("running", "still writing the next sentence", ("✓ read README", "● fix typo")))
+    check("plan rows do not break the window row count", flicker_verdict([rows_plan, rows_plan2], ["▸ still writing", "▸ still writing the next sentence"])[0])
+    check("a single frame is not evidence", not flicker_verdict([rows_a], ["▸ first sentence"])[0])
+    check("an all-static run is not evidence", not flicker_verdict([rows_a, rows_a], ["▸ first sentence", "▸ first sentence"])[0])
+    check("a dropped frame fails", not flicker_verdict([rows_a, None], ["▸ first sentence", "▸ second sentence"])[0])
+    check("a row-count change fails", not flicker_verdict([rows_a, panel_window(focus_frame("running", "second sentence", ("✓ one step",)))], ["▸ one", "▸ two"])[0])
+    check("the legacy `┃` panel is no longer misread", panel_window("┃● Aria(rk) · running\n┃ ▸ legacy shape\n┃────") is None)
+    check("resolves the focus state", focus_state(focus_frame("idle")) == "idle")
     real = panel_window(REAL_FRAME)
-    check("产品实际渲染形状可解析", flicker_verdict([real, real], ["▸   run();", "▸   run(); 后面"])[0])
+    check("the real product render shape parses", flicker_verdict([real, real], ["▸   run();", "▸   run(); afterwards"])[0])
 
     zero = time.time()
     nap(time.time() - 1, 5)
-    check(f"固定等待不越过预算：elapsed={time.time() - zero:.2f}s", time.time() - zero < 0.3)
+    check(f"a fixed wait never exceeds the budget: elapsed={time.time() - zero:.2f}s", time.time() - zero < 0.3)
     started = time.time()
     ok, _ = wait_for(lambda: "", lambda _: False, 0.2, 0.05)
-    check("超时按预算返回", not ok and time.time() - started < 1.0, f"elapsed={time.time() - started:.2f}s")
+    check("a timeout returns within the budget", not ok and time.time() - started < 1.0, f"elapsed={time.time() - started:.2f}s")
 
-    print("\n全部通过" if not failed else f"\n{failed} 项失败")
+    print("\nall checks passed" if not failed else f"\n{failed} check(s) failed")
     return 1 if failed else 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", type=int, default=40)
-    ap.add_argument("--budget", type=int, default=420, help="整轮等待上限（秒）")
-    ap.add_argument("--keep", help="保留产物到此父目录（每次新建独立夹具子目录）")
-    ap.add_argument("--self-test", action="store_true", help="离线夹具自检，不启动 pi")
+    ap.add_argument("--budget", type=int, default=420, help="cap on the whole round wait (seconds)")
+    ap.add_argument("--keep", help="keep artifacts under this parent directory (each run gets its own fixture subdirectory)")
+    ap.add_argument("--self-test", action="store_true", help="offline fixture self-test; starts no pi")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
@@ -114,8 +118,8 @@ def main() -> int:
     cwd = tempfile.mkdtemp(prefix="steward-flicker-", dir=parent)
     with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# demo\n\nrecieve the message\n")
-    print(f"工作目录：{cwd}")
-    print(f"tmux 会话：{SESSION}")
+    print(f"working directory: {cwd}")
+    print(f"tmux session: {SESSION}")
 
     tm("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "45", "-c", cwd, f"pi -ne -e {REPO}")
     screen_text = lambda: screen(check=False)  # noqa: E731 - polling only; returns an empty frame once the session exits
@@ -123,7 +127,7 @@ def main() -> int:
     def wait_stage(label: str, pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
         left = min(budget, max(0.0, deadline - time.time()))
         ok, text = wait_for(screen_text, pred, left, interval)
-        print(f"{label}：{'OK' if ok else 'MISS'}")
+        print(f"{label}: {'OK' if ok else 'MISS'}")
         return ok, text
 
     try:
@@ -142,12 +146,12 @@ def main() -> int:
                 break
             nap(deadline, 0.5)
         if not request_id:
-            print("审批框：MISS")
+            print("approval dialog: MISS")
             return 2
-        print(f"审批框：OK（{request_id}）")
+        print(f"approval dialog: OK ({request_id})")
 
         ok, _ = wait_stage(
-            "审批入册",
+            "approval enters the roster",
             lambda _: approved_batch(request_id, read_approval(cwd), read_members(cwd)),
             30,
             0.25,
@@ -155,22 +159,22 @@ def main() -> int:
         if not ok:
             return 2
 
-        ok, _ = wait_stage("进入模式", lambda t: "对话对象" in t, 20, 1.0)
+        ok, _ = wait_stage("enter steward mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
         if not ok:
             return 2
 
-        ok, text = wait_stage("有人开工", sees_running, 120, 1.5)
+        ok, text = wait_stage("a member started working", sees_running, 120, 1.5)
         if not ok:
             return 2
 
         names = list(read_members(cwd).keys())
-        print(f"成员：{names}")
+        print(f"members: {names}")
         if not names:
             return 2
 
         tm("send-keys", "-t", SESSION, f"/steward switch {names[0]}", "C-m")
         nap(deadline, 2)
-        ok, _ = wait_stage("切到该成员", lambda t: panel_window(t) is not None, 20, 0.5)
+        ok, _ = wait_stage("switch to that member", lambda t: panel_window(t) is not None, 20, 0.5)
         if not ok:
             return 2
         # Send one long reply directly (same as e2e's normal flow) so the text keeps streaming for a few seconds;
@@ -178,9 +182,9 @@ def main() -> int:
         tm("send-keys", "-t", SESSION, LONG_PROMPT, "C-m")
 
         # See the streaming line (▸) first, then sample while streaming; no ▸ means no evidence.
-        ok, _ = wait_stage("出现 ▸ 流式行", lambda t: bool(live_row(panel_window(t))), 120, 0.3)
+        ok, _ = wait_stage("a ▸ streaming row shows up", lambda t: bool(live_row(panel_window(t))), 120, 0.3)
         if not ok:
-            print("实见流式：FAIL（预算内没看到 ▸）")
+            print("streaming actually seen: FAIL (no ▸ within the budget)")
             return 1
 
         frames: list[list[str] | None] = []
@@ -198,11 +202,11 @@ def main() -> int:
             nap(deadline, 0.25)
         ok, detail = flicker_verdict(frames, lives)
         if len(frames) < args.samples:
-            ok, detail = False, f"采样未跑满（{len(frames)}/{args.samples}，预算耗尽）"
-        print(f"采样 {len(frames)} 帧；判定：{detail}")
-        print(f"行数恒定且实见流式：{'PASS' if ok else 'FAIL'}")
+            ok, detail = False, f"sampling did not complete ({len(frames)}/{args.samples}, budget exhausted)"
+        print(f"sampled {len(frames)} frames; verdict: {detail}")
+        print(f"constant row count with streaming actually seen: {'PASS' if ok else 'FAIL'}")
         for head in sorted(heads)[:3]:
-            print("  头部样例：", head[:100])
+            print("  header sample:", head[:100])
         return 0 if ok else 1
     finally:
         tm("kill-session", "-t", SESSION, check=False)

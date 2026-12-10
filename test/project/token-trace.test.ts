@@ -1151,8 +1151,8 @@ it("token-trace: analyze-tokens --file merges rotation files and outputs structu
 		{ encoding: "utf8" },
 	);
 	expect(
-		textOut.includes("成员耗散榜") &&
-			textOut.includes("成本归因拆解") &&
+		textOut.includes("[2] Top member spend") &&
+			textOut.includes("[1] Cost attribution breakdown") &&
 			textOut.includes("Alex(w1)"),
 		`the text report is missing key sections: ${textOut}`,
 	).toBeTruthy();

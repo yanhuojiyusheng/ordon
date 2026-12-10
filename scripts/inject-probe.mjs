@@ -66,7 +66,7 @@ export default function (pi: any) {
 `,
 		"utf8",
 	);
-	run(["-ne", "-e", wrapper, "-p", "/steward 用 bash 读一下 README.md 前两行，然后调 finish 收尾，别的都不要做"]);
+	run(["-ne", "-e", wrapper, "-p", "/steward use bash to read the first two lines of README.md, then call finish to wrap up; do nothing else"]);
 	const lines = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
 	const stats = lines.map((line) => ({
 		blocks: Number(/blocks=(\d+)/.exec(line)?.[1] ?? 0),
@@ -74,22 +74,22 @@ export default function (pi: any) {
 	}));
 	const maxBlocks = Math.max(0, ...stats.map((s) => s.blocks));
 	const total = stats.reduce((n, s) => n + s.blocks, 0);
-	check("至少发出了几次请求", stats.length >= 2, `${stats.length} 次：${stats.slice(0, 8).map((s) => s.blocks).join(",")}`);
-	check("单次请求里最多只有一份块", maxBlocks <= 1, `blocks≤${maxBlocks}`);
+	check("at least a few requests were sent", stats.length >= 2, `${stats.length} requests: ${stats.slice(0, 8).map((s) => s.blocks).join(",")}`);
+	check("at most one block per request", maxBlocks <= 1, `blocks<=${maxBlocks}`);
 	check(
-		"块不是每次请求都新增（总量远小于请求数）",
+		"blocks are not added on every request (total far below the request count)",
 		total <= stats.length * 2 + 2,
-		`${total} 份 / ${stats.length} 次请求`,
+		`${total} blocks / ${stats.length} requests`,
 	);
 } catch (error) {
-	check("探测不报错", false, String(error.message).slice(0, 200));
+	check("probe did not throw", false, String(error.message).slice(0, 200));
 } finally {
 	rmSync(work, { recursive: true, force: true });
 }
 
 console.log();
 if (failed > 0) {
-	console.log(`${failed} 项失败`);
+	console.log(`${failed} check(s) failed`);
 	process.exit(1);
 }
-console.log("全部通过");
+console.log("all checks passed");
