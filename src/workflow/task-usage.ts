@@ -2,13 +2,13 @@ import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { usageDelta } from "./metrics.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 
-/** 单次成员会话累计用量与费用快照。 */
+/* Cumulative usage and cost snapshot of a single member session. */
 export interface UsageSnapshot {
 	usage: MemberUsage;
 	cost: number;
 }
 
-/** 任务写入 `metrics.jsonl` 所需的上下文元数据。 */
+/* Context metadata a task needs in order to write `metrics.jsonl`. */
 export interface TaskMetricMeta {
 	member: string;
 	generation: number;
@@ -19,13 +19,13 @@ export interface TaskMetricMeta {
 	startedAt: number;
 }
 
-/** 单任务最终可结算的精确用量与费用。 */
+/* Exact usage and cost finally settleable for one task. */
 export interface TaskUsageSettlement {
 	taskId: string;
 	meta: TaskMetricMeta;
 	usage: MemberUsage;
 	cost: number;
-	/** 跨崩溃/暂停分段累计的真实活跃耗时（ms，剔除停机空窗）；单段连续执行时为 undefined。 */
+ /* Real active time accumulated across crash/pause segments (ms, downtime windows excluded); undefined while running as one continuous segment. */
 	durationMs?: number;
 }
 
@@ -33,9 +33,9 @@ interface TaskBucket {
 	taskId: string;
 	meta: TaskMetricMeta;
 	accumulated: UsageSnapshot;
-	/** 先前已完成或中断执行段累计的真实活跃耗时（ms）；存在时表示需按分段计时剔除停机空窗。 */
+ /* Real active time (ms) accumulated by earlier completed or interrupted segments; when present, timing must be split per segment to exclude downtime windows. */
 	priorDurationMs?: number;
-	/** 当前活跃执行段的 wall-clock 起算时间戳（ms）；挂起/已交卷（suspended/reported）时为 undefined。 */
+ /* Wall-clock start timestamp (ms) of the currently active segment; undefined while suspended or already reported (suspended/reported). */
 	segmentStartedAt?: number;
 }
 
@@ -45,13 +45,13 @@ interface MemberUsageState {
 	watermark: UsageSnapshot;
 	watermarkAt: number;
 	active: Map<string, TaskBucket>;
-	/** 崩溃重启后从 `token-trace.jsonl` 回填、尚未重新起跑的挂起桶（不参与其他任务的分摊，待续跑或结单时激活/消费）。 */
+ /* Suspended bucket refilled from `token-trace.jsonl` after a crash restart and not yet restarted (takes no share from other tasks; activated or consumed on continuation or closeout). */
 	suspended: Map<string, TaskBucket>;
 	reported: Map<string, TaskBucket>;
 	lastReportedTaskId?: string;
 }
 
-/** `TaskUsageTracker` 跨 pause / `/reload` 持久化的最小快照（存入 `pause.json`）。 */
+/* Minimal snapshot of `TaskUsageTracker` persisted across pause / `/reload` (stored in `pause.json`). */
 export interface TaskUsageTrackerSnapshot {
 	version: 1;
 	members: Array<{
@@ -66,25 +66,25 @@ export interface TaskUsageTrackerSnapshot {
 	}>;
 }
 
-/** 从 `token-trace.jsonl` 聚合出的单任务崩溃前消耗与真实活跃时长。 */
+/* Pre-crash consumption and real active duration of one task, aggregated from `token-trace.jsonl`. */
 export interface RehydratedTraceTask {
 	taskId: string;
 	usage: MemberUsage;
 	cost: number;
-	/** 崩溃前各连续执行段的真实活跃耗时总和（ms，自动跳过进程重启引起的停机空窗）。 */
+ /* Sum of real active time over the continuous execution segments before the crash (ms, downtime caused by process restarts is skipped automatically). */
 	activeDurationMs: number;
-	/** 最早一条有效 trace 的起算时间（ms）。 */
+ /* Start time (ms) of the earliest valid trace. */
 	startedAt: number;
-	/** 最近一条有效 trace 的时间戳（ms）。 */
+ /* Timestamp (ms) of the most recent valid trace. */
 	lastTs: number;
 	turns: number;
 }
 
 /**
- * 从落盘的 `token-trace.jsonl` 记录中按 `(member, generation, taskId)` 聚合崩溃前未结算消耗与活跃时长：
- * - 仅纳入 `ts > minTs` 的记录（用于排除 `metrics.jsonl` 中已结清的早期返工轮次，防双计）；
- * - 遇到 `sessionId` 变化或 `kind === "turn"` 的 `turnIndex` 回绕/不增（rack 重启标志）即切分执行段，
- *   逐段累加真实活跃耗时，从而彻底剔除跨崩溃/停机空窗。
+ * Aggregates pre-crash unsettled consumption and active duration per `(member, generation, taskId)` from persisted `token-trace.jsonl` records:
+ * - only records with `ts > minTs` count (this excludes earlier rework rounds already settled in `metrics.jsonl`, preventing double counting);
+ * - a `sessionId` change or a `kind === "turn"` record whose `turnIndex` wraps / does not increase marks a rack restart, which splits the segments, so
+ * each segment's real active time is summed and the crash/downtime window is removed completely.
  */
 export function aggregatePreCrashTraceUsage(
 	traces: readonly TokenTraceRecord[],
@@ -92,9 +92,9 @@ export function aggregatePreCrashTraceUsage(
 		member: string;
 		generation: number;
 		taskId: string;
-		/** 严格大于该时间戳才计入（通常是 `metrics.jsonl` 里该任务最后一次落盘的 `finishedAt`）。 */
+  /* Only records strictly newer than this timestamp count (usually the task's last `finishedAt` written to `metrics.jsonl`). */
 		afterTs?: number;
-		/** 任务创建时间下界（容忍少量时钟抖动，过滤无关历史记录）。 */
+  /* Lower bound for the task creation time (tolerates a little clock jitter and filters out unrelated historic records). */
 		createdAt?: number;
 	},
 ): RehydratedTraceTask | undefined {
@@ -282,14 +282,14 @@ function memberKey(member: string, generation: number): string {
 }
 
 /**
- * 成员会话级的任务指标记账器（保证并行/排队/提前交卷场景下的 Token 守恒与防归零）。
+ * Per-member-session task metrics accountant (keeps tokens conserved and prevents zeroing in parallel, queued and early-report scenarios).
  *
- * 解决三类失真：
- * 1. 非写角色（manager/reviewer/planner）并行挂载多个 `concurrentTasks` 时，
- *    旧实现只有队首任务采样基线，导致并发任务结单记 0、主单吸走全部或后续丢账；
- * 2. 并发任务在 `deliverReport(done)` 提前删除内存 `pending` 后，`finishTask` 取不到基线而写 `0`；
- * 3. `worker` 提前偷跑 `queued` 工单或前单提前结单后产生无主增量，不再无声蒸发，
- *    在后续 `report(done)` / `settleDeliveredReport` 结算时精确归集。
+ * Fixes three kinds of distortion:
+ * 1. when a non-writing role (manager/reviewer/planner) mounts several `concurrentTasks` at once,
+ * the old implementation sampled only the head task's baseline, so concurrent tasks closed out with 0, the main task absorbed everything, or later tasks lost their accounting;
+ * 2. when a concurrent task removed the in-memory `pending` entry early via `deliverReport(done)`, `finishTask` found no baseline and wrote `0`;
+ * 3. increments left ownerless when a `worker` ran a `queued` task early or an earlier task closed out early no longer evaporate silently but are
+ * collected exactly at the later `report(done)` / `settleDeliveredReport` settlement.
  */
 export class TaskUsageTracker {
 	private readonly members = new Map<string, MemberUsageState>();
@@ -313,14 +313,14 @@ export class TaskUsageTracker {
 		return state;
 	}
 
-	/** 结算桶当前的分段活跃耗时（仅当桶具备跨崩溃/暂停分段基准时返回数值，单段执行返回 undefined）。 */
+ /* Segment active time of the current bucket (numeric only when the bucket carries a cross-crash/pause segment baseline; a single continuous segment returns undefined). */
 	private resolveBucketDurationMs(bucket: TaskBucket, now: number): number | undefined {
 		if (bucket.priorDurationMs === undefined) return undefined;
 		const currentSeg = bucket.segmentStartedAt !== undefined ? Math.max(0, now - bucket.segmentStartedAt) : 0;
 		return bucket.priorDurationMs + currentSeg;
 	}
 
-	/** 冻结桶当前活跃段耗时进 `priorDurationMs` 并清空 `segmentStartedAt`（用于交卷、挂起或持久化快照）。 */
+ /* Freezes the current active segment into `priorDurationMs` and clears `segmentStartedAt` (used for reporting, suspending or taking a persisted snapshot). */
 	private freezeBucketDuration(bucket: TaskBucket, now: number): void {
 		if (bucket.priorDurationMs === undefined) return;
 		if (bucket.segmentStartedAt !== undefined) {
@@ -330,9 +330,9 @@ export class TaskUsageTracker {
 	}
 
 	/**
-	 * 进程崩溃重启后从落盘 `token-trace.jsonl` 回填未结算工单的历史消耗与活跃耗时：
-	 * - 已存在同任务桶（如经 `pause.json` 恢复）时不覆盖，绝不双计；
-	 * - `reportedDone === true` 落入 `reported`（等待 `finish_task` 结单），其余落入 `suspended`（不抢占其他任务的分摊，待续跑时并入 `active` 或结单时直接结算）。
+  * Refills the historic consumption and active duration of unsettled tasks from persisted `token-trace.jsonl` after a process crash restart:
+  * - an existing bucket for the same task (e.g. restored from `pause.json`) is never overwritten, so nothing is double counted;
+  * - `reportedDone === true` lands in `reported` (waiting for `finish_task` closeout), the rest lands in `suspended` (taking no share from other tasks until it joins `active` on continuation or settles at closeout).
 	 */
 	seedRehydratedTask(
 		taskId: string,
@@ -382,20 +382,20 @@ export class TaskUsageTracker {
 		}
 	}
 
-	/** `absorbUsage` 每次收到成员回合用量时推进分摊，保证重叠窗口起止切分精准到单轮。 */
+ /* Every member-turn usage absorbed by `absorbUsage` advances the split, so overlapping windows are divided precisely per round. */
 	observeUsage(member: string, generation: number, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.members.get(memberKey(member, generation));
 		if (!state) return;
 		this.syncState(state, current, now);
 	}
 
-	/** 成员当前是否存在至少一个仍在分摊中的活跃桶。 */
+ /* Whether the member currently has at least one active bucket still sharing the split. */
 	hasActiveBuckets(member: string, generation: number): boolean {
 		const state = this.members.get(memberKey(member, generation));
 		return Boolean(state && state.active.size > 0);
 	}
 
-	/** 在暂停/切换等边界立即把成员当前累计用量刷入所有活跃桶，避免挂起前已产生的消耗滞留水位线外。 */
+ /* Flushes the member's current cumulative usage into every active bucket right at a pause/switch boundary, so usage produced before suspension does not stay beyond the watermark. */
 	syncMember(member: string, generation: number, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.members.get(memberKey(member, generation));
 		if (!state) return;
@@ -403,9 +403,9 @@ export class TaskUsageTracker {
 	}
 
 	/**
-	 * 确保成员的一组活跃工单同时处于分摊集 `active` 中（保留已有桶的累计用量与 `startedAt`）：
-	 * - 已有其他活跃桶时先结清截至此刻的增量，再把缺失的并行活跃工单并入分摊集；
-	 * - 当前无活跃桶且无自身 `reported` 缓存时以 `current` 对齐水位线，防止吞入历史空闲噪声。
+  * Ensures a set of active tasks of the member sits in the sharing set `active` (preserving accumulated usage and `startedAt` of existing buckets):
+  * - with other active buckets present, settle the increment up to now first, then join the missing parallel active tasks into the sharing set;
+  * - with no active bucket and no own `reported` cache, align the watermark with `current` so historic idle noise is not swallowed.
 	 */
 	ensureConcurrentActive(
 		member: string,
@@ -430,7 +430,7 @@ export class TaskUsageTracker {
 		}
 	}
 
-	/** 导出待结算成员的桶与水位线快照，供暂停态持久化跨 `/reload` 或重启无损恢复。 */
+ /* Exports the buckets and watermark snapshot of members awaiting settlement, so paused state survives `/reload` or a restart losslessly. */
 	exportSnapshot(now = Date.now()): TaskUsageTrackerSnapshot {
 		const members: TaskUsageTrackerSnapshot["members"] = [];
 		const serializeBucket = (bucket: TaskBucket) => {
@@ -458,7 +458,7 @@ export class TaskUsageTracker {
 		return { version: 1, members };
 	}
 
-	/** 从暂停态快照恢复未结算分摊桶；已存在同成员状态时不覆盖，且支持按当前账本过滤已结单残留。 */
+ /* Restores unsettled sharing buckets from a paused snapshot; existing state of the same member is never overwritten, and settled leftovers can be filtered against the current ledger. */
 	importSnapshot(raw: unknown, keepTask?: (taskId: string) => boolean): void {
 		if (!raw || typeof raw !== "object") return;
 		const snap = raw as { version?: unknown; members?: unknown };
@@ -522,15 +522,15 @@ export class TaskUsageTracker {
 	}
 
 	/**
-	 * 主队列任务进入 `executeTaskBody` 执行期时激活记账。
-	 * 若该任务先前通过并行 `concurrentTasks` 或崩溃回填已累计了一部分用量，原样保留并更新元数据（如 worktree）。
+  * Activates accounting when a main-queue task enters its `executeTaskBody` execution phase.
+  * If the task already accumulated usage via parallel `concurrentTasks` or the crash refill, that usage is kept as-is and its metadata (e.g. worktree) is updated.
 	 */
 	activatePrimary(taskId: string, meta: TaskMetricMeta, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.ensureMember(meta.member, meta.generation, current, now);
 		if (state.active.size > 0) {
 			this.syncState(state, current, now);
 		} else if (!state.reported.has(taskId)) {
-			// 新单独占开跑前若无活跃任务且无自身提前交卷缓存，对齐起点水位线，避免误吃停活/空闲残留噪声。
+   // Before a new task starts alone, with no active task and no own early-report cache, align the watermark so stop/idle leftovers are not absorbed.
 			state.watermark = cloneSnapshot(current);
 			state.watermarkAt = now;
 			state.lastReportedTaskId = undefined;
@@ -538,7 +538,7 @@ export class TaskUsageTracker {
 		this.bindTask(state, taskId, meta, false, now);
 	}
 
-	/** 非写角色挂载 `concurrentTasks` 时激活并发分摊：先结清现有任务截至此刻的独占增量，再并入活跃集合。 */
+ /* Activates the parallel split when a non-writing role mounts `concurrentTasks`: settle the exclusive increment of existing tasks up to now first, then join the active set. */
 	activateConcurrent(taskId: string, meta: TaskMetricMeta, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.ensureMember(meta.member, meta.generation, current, now);
 		this.syncState(state, current, now);
@@ -550,7 +550,7 @@ export class TaskUsageTracker {
 		this.bindTask(state, taskId, meta, false, now);
 	}
 
-	/** `sendTalk` 重新激活待验收或新返工工单时恢复或新建累计桶。 */
+ /* Restores or creates a bucket when `sendTalk` reactivates a task awaiting review or a new rework. */
 	reopenTask(taskId: string, meta: TaskMetricMeta, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.ensureMember(meta.member, meta.generation, current, now);
 		if (state.active.size > 0) {
@@ -621,9 +621,9 @@ export class TaskUsageTracker {
 	}
 
 	/**
-	 * 成员调 `report(kind="done")` 交卷时调用：
-	 * - 若任务在 `active`：先把增量记入当前活跃集，再把该任务挪进 `reported`，停止分担其余仍在跑任务的后续消耗；
-	 * - 若任务此前在 `queued` 排队（不在 `active`）：若水位线之上存在未归账消耗，立即捕获归入该任务，防止后续早退写入 0。
+  * Called when a member reports via `report(kind="done")`:
+  * - if the task is in `active`, record the increment into the current active set first, then move the task into `reported` so it stops sharing later consumption of still-running tasks;
+  * - if the task was queued in `queued` (not in `active`), capture any unaccounted usage above the watermark immediately, avoiding a later early exit that would write 0.
 	 */
 	markReportedDone(
 		member: string,
@@ -675,7 +675,7 @@ export class TaskUsageTracker {
 			}
 			return;
 		}
-		// 排队新单尚未进入 executeTaskBody 就被成员提前执行并 report(done)。
+  // A queued task was executed and reported by the member before it ever entered executeTaskBody.
 		const delta = this.deltaAboveWatermark(state, current);
 		if (delta.usage.total <= 0 && delta.cost <= 0) return;
 
@@ -707,7 +707,7 @@ export class TaskUsageTracker {
 		}
 	}
 
-	/** 成员调部门后原地改挂未结算用量桶的归属部门：meta 是激活时快照，不迁移会在结单时把消耗记到旧部门。 */
+ /* Reassign the owning department of unsettled usage buckets in place after a member moves department: meta is a snapshot taken at activation, so without migration the consumption lands on the old department at closeout. */
 	reassignDepartment(member: string, department: string): void {
 		for (const state of this.members.values()) {
 			if (state.member !== member) continue;
@@ -717,14 +717,14 @@ export class TaskUsageTracker {
 		}
 	}
 
-	/** 判断工单是否仍持有待结算（或已提前交卷/崩溃回填待记账）的用量桶。 */
+ /* Whether a task still holds a usage bucket awaiting settlement (or reported early / refilled after a crash and pending accounting). */
 	hasUnsettledBucket(member: string, generation: number, taskId: string): boolean {
 		const state = this.members.get(memberKey(member, generation));
 		if (!state) return false;
 		return state.active.has(taskId) || state.suspended.has(taskId) || state.reported.has(taskId);
 	}
 
-	/** 在不摘除桶的前提下计算该任务此刻对应的待结算用量（含尾段独占增量），用于锁内原子落盘判定。 */
+ /* Computes the usage awaiting settlement for that task right now (including the exclusive tail increment) without detaching the bucket, for the atomic in-lock persist decision. */
 	peekTask(member: string, generation: number, taskId: string, current: UsageSnapshot, now = Date.now()): TaskUsageSettlement | undefined {
 		const state = this.members.get(memberKey(member, generation));
 		if (!state) return undefined;
@@ -770,7 +770,7 @@ export class TaskUsageTracker {
 		};
 	}
 
-	/** 结算并摘除工单桶，返回本次应写入 `metrics.jsonl` 的精确增量；找不到桶返回 undefined。 */
+ /* Settles and detaches the task bucket, returning the exact increment to write to `metrics.jsonl`; undefined when no bucket exists. */
 	consumeTask(
 		member: string,
 		generation: number,
@@ -838,11 +838,11 @@ export class TaskUsageTracker {
 	}
 
 	/**
-	 * 停活/解雇清理前只结算**已交卷**（`reported`）的桶，返回该任务应写 `done` 指标的用量。
+  * Before stop/fire cleanup, settles only **reported** (`reported`) buckets and returns the usage to write as the task's `done` metric.
 	 *
-	 * 这类工单已经删除了账本行，永远不会再进 `finish_task`，而 `settleDeliveredReport` 又以「账本行仍是
-	 * `reportedDone`」为门，行没了只能早退 —— 不先消费掉这个桶，这一轮用量就随 `cancelTask` 一起蒸发。
-	 * 只认 `reported`：仍在 `active` 的活还没交卷，不能被这里按 done 记账。
+  * Such tasks already lost their ledger row and will never reach `finish_task`, while `settleDeliveredReport` gates on "the row is still
+  * `reportedDone`", so without a row it can only exit early - unless this bucket is consumed first, this round of usage evaporates together with `cancelTask`.
+  * Only `reported` counts: work still in `active` has not reported and must not be booked as done here.
 	 */
 	consumeReportedTask(member: string, generation: number, taskId: string, now = Date.now()): TaskUsageSettlement | undefined {
 		const state = this.findStateForTask(member, generation, taskId);
@@ -864,7 +864,7 @@ export class TaskUsageTracker {
 		};
 	}
 
-	/** 仅当存在非零待结算增量时消费（用于 `settleDeliveredReport` 补记真实执行消耗、但不制造 0-token 假指标）。 */
+ /* Consume only when a non-zero unsettled increment exists (used by `settleDeliveredReport` to book real execution usage without inventing 0-token phantom metrics). */
 	consumeIfNonZero(
 		member: string,
 		generation: number,
@@ -877,7 +877,7 @@ export class TaskUsageTracker {
 		return this.consumeTask(member, generation, taskId, current, now);
 	}
 
-	/** 取消 / `/steward stop` / 暂离清理工单时结清水位线并摘除桶，防止后续幸存工单继承其份额。 */
+ /* Settles the watermark and detaches the bucket when a task is cancelled / stopped via `/steward stop` / cleaned up on leave, so surviving tasks do not inherit its share. */
 	cancelTask(member: string, generation: number, taskId: string, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.findStateForTask(member, generation, taskId);
 		if (!state) return;

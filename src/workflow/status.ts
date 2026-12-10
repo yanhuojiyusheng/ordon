@@ -8,27 +8,27 @@ import { clipText } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
- * 双时钟状态跟踪。
+ * Dual-clock status tracking.
  *
- * 两个独立的时钟，缺一不可：
- * - **token 时钟**：多久没看到任何 token / 事件；
- * - **工具时钟**：当前有几个工具正在执行。
+ * Two independent clocks, both required:
+ * - **token clock**: how long since any token / event was seen;
+ * - **tool clock**: how many tools are currently executing.
  *
- * 只有「工具时钟为 0」且「token 时钟超时」才算卡死。工具在跑的时候再久也不算——
- * 那可能只是一条很慢的 `pnpm test`。这一条就是整个判定的核心，别把两个时钟合并。
+ * A member counts as stuck only when "the tool clock is 0" and "the token clock has timed out". A running tool never counts, no matter how long -
+ * it may just be a slow `pnpm test`. This rule is the heart of the whole judgement; never merge the two clocks.
  */
-/** 连续预览最多保留的 UTF-16 单元数。 */
+/* Maximum UTF-16 units kept for the streaming preview. */
 export const GHOST_TEXT_MAX = 200;
 const previewGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-/** 聚焦日志按原始行保留，超长行也有内存上限。 */
+/* Focus logs keep raw lines, but even very long lines have a memory ceiling. */
 const FOCUS_LOG_MAX = 400;
 const FOCUS_LINE_MAX = 2_000;
 
 /**
- * 把工具调用压成一行人话：`edit README.md` / `bash git status --short`。
+ * Compresses a tool call into one human-readable line: `edit README.md` / `bash git status --short`.
  *
- * 面板只显示工具名的话，用户切过去看到 `running · bash` 等于没信息——
- * 真正想知道的是它到底在跑什么。
+ * If the panel showed only the tool name, a user switching over would see `running · bash` and learn nothing -
+ * what they really want to know is what it is actually running.
  */
 export function describeTool(tool: string, args: unknown): string {
 	const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
@@ -241,22 +241,22 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 	}
 	if (!detail) return tool;
-	// 面板一行放不下太多：换 clipText 是为了不切断代理对（裸 slice 会留下半个 emoji）。
+ // A panel line cannot hold much: clipText is used so surrogate pairs are not cut (a bare slice leaves half an emoji).
 	return `${tool} ${clipText(collapseWhitespace(detail), TOOL_DETAIL_MAX, "")}`;
 }
 
-/** 工具详情最多多少个字（面板一行放不下太多）。 */
+/* Maximum characters of tool detail (a panel line cannot hold much). */
 export const TOOL_DETAIL_MAX = 60;
 
 /**
- * 落盘/注入用的工具名（报告 M13）。
+ * Tool name used for persisting/injection (report M13).
  *
- * 为什么要把「显示用的人话」和「落盘的字段」分开：
- * 报告里点出 `bash` 的参数会原样写进 `.pi/steward/status/*.json`，
- * 也会被注入块带给模型 —— 一条 `bash: export TOKEN=...` 就顺手把密钥
- * 写进了明文文件，还多进了一次模型上下文。所以：
- *   - 落盘/注入：只留工具名（`bash`、`edit` …）；
- *   - 内存显示：`describeTool()` 压过的短串（≤ TOOL_DETAIL_MAX），进程退出即消失。
+ * Why the "human-readable display" and the "persisted field" are separated:
+ * arguments pointed out in a report would be written verbatim into `.pi/steward/status/*.json`,
+ * and also carried to the model by the injected block - a single `bash: export TOKEN=...` would quietly put the secret
+ * into a plaintext file and take one more trip through the model context. Therefore:
+ * - persist/inject: keep only the tool name (`bash`, `edit` ...);
+ * - in-memory display: the short string compressed by `describeTool()` (<= TOOL_DETAIL_MAX), gone when the process exits.
  */
 export function toolNameOnly(tool: string | undefined): string | undefined {
 	return tool ? tool.replace(/[^A-Za-z0-9_.-].*$/s, "").slice(0, 32) || undefined : undefined;
@@ -267,11 +267,11 @@ function collapseWhitespace(text: string): string {
 }
 
 /**
- * 渲染时裁到可见宽度（M9 共用这一条：面板/编辑器提示行都走它）。
+ * Truncates to the visible width when rendering (M9 shares this rule: panel and editor hint lines both use it).
  *
- * 宽度按 pi-tui 的字符宽度表算（emoji、组合符、东亚宽字符都跟终端一致），
- * 不再自己维护一张猜出来的表——猜错的直接后果就是中文行多占两列、
- * 把右侧预览挤出屏幕。
+ * Width comes from pi-tui's character width table (emoji, combining marks and East Asian wide characters match the terminal),
+ * so no hand-made guessed table is maintained - a wrong guess makes a Chinese line take two extra columns and
+ * push the right-hand preview off screen.
  */
 export function clipDisplay(text: string, width: number): string {
 	const limit = Math.max(1, Math.floor(width));
@@ -279,22 +279,22 @@ export function clipDisplay(text: string, width: number): string {
 	return `${sliceByColumn(text, 0, Math.max(1, limit - 1), true)}…`;
 }
 
-/** 一段文本的显示宽度（不算换行）。 */
+/* Display width of a piece of text (newlines excluded). */
 export function displayWidth(text: string): number {
 	return visibleWidth(text);
 }
 
 /**
- * 状态备注白名单常量（模型侧英文）。
+ * Status note allowlist constants (English, model side).
  *
- * 红线：白名单**只加不删**。下面四个 `LEGACY_NOTE_*` 是 Phase5 之前落盘的旧中文备注，
- * 旧 status.json 里仍然会出现；删掉它们会让 `redactStatus` 静默丢 note。
+ * Red line: the allowlist **only grows, never shrinks**. The four `LEGACY_NOTE_*` below are old Chinese notes persisted before Phase5
+ * and still show up in old status.json files; removing them would make `redactStatus` silently drop the note.
  */
 export const NOTE_STOPPED = "stopped";
 export const NOTE_PAUSED = "paused（waiting for resume）";
 export const NOTE_INTERRUPTED = "interrupted（process restarted, unreconciled）";
 export const NOTE_DEAD = "member process interrupted";
-/** `runtime-tasks.ts:2149/:4776` 在被取消的工单结算时写入的终局备注。 */
+/* Final-state note that `runtime-tasks.ts:2149/:4776` writes when settling a cancelled task. */
 export const NOTE_CANCELLED = "cancelled";
 export const LEGACY_NOTE_STOPPED = "已停止";
 export const LEGACY_NOTE_PAUSED = "已暂停（等待 resume 恢复）";
@@ -302,7 +302,7 @@ export const LEGACY_NOTE_INTERRUPTED = "上一轮中断（进程重启，无法�
 export const LEGACY_NOTE_DEAD = "成员进程已中断";
 
 /**
- * 其它批可能写入的等价英文写法（ASCII 括号等）。只为「不静默丢 note」而放行，本文件不产出。
+ * Equivalent English spellings other batches may write (ASCII brackets and the like). They are allowed only so notes are never silently dropped; this file emits none of them.
  */
 export const NOTE_EN_ALIASES = [
 	"paused (waiting for resume)",
@@ -311,7 +311,7 @@ export const NOTE_EN_ALIASES = [
 	"member process lost",
 ];
 
-/** 「interrupted 残留」类备注（finish 的 sessionStopped 分支看到它们就清掉，不分中英新旧）。 */
+/* "interrupted leftover" style notes (finish's sessionStopped branch clears them on sight, regardless of language or age). */
 const INTERRUPTED_RESIDUE_NOTES = new Set<string>([
 	NOTE_PAUSED,
 	NOTE_INTERRUPTED,
@@ -323,10 +323,10 @@ const INTERRUPTED_RESIDUE_NOTES = new Set<string>([
 	...NOTE_EN_ALIASES,
 ]);
 
-/** 白名单全集：新英文常量 + 等价英文别名 + Phase5 前的旧中文条目（只加不删）。 */
+/* Full allowlist: new English constants + equivalent English aliases + pre-Phase5 Chinese entries (only grows, never shrinks). */
 const SAFE_STATUS_NOTES: readonly string[] = [NOTE_STOPPED, ...INTERRUPTED_RESIDUE_NOTES, LEGACY_NOTE_STOPPED, "last task failed"];
 
-/** 状态摘要只接受本地生成的短消息（新英文常量 + Phase5 前的旧中文条目，后者仅作兼容读取）。 */
+/* A status summary only accepts locally generated short messages (new English constants + pre-Phase5 Chinese entries, the latter for compatible reads only). */
 export function safeStatusNote(note?: string): string | undefined {
 	if (typeof note !== "string") return undefined;
 	if (SAFE_STATUS_NOTES.includes(note)) return note;
@@ -336,14 +336,14 @@ export function safeStatusNote(note?: string): string | undefined {
 }
 
 /**
- * 落盘前的脱敏（报告 M13）。
+ * Redaction before persisting (report M13).
  *
- * 留在磁盘上的只有「谁、什么状态、跑的是哪个工具、taskId、时间」：
- *   - `currentTool`（含参数的完整命令）→ 只留 `currentToolName`；
- *   - `lastText` / `recent` / `preview`（模型原文）→ 全部丢掉。
+ * Only "who, what state, which tool, taskId, time" stays on disk:
+ * - `currentTool` (full command including arguments) -> keep only `currentToolName`;
+ * - `lastText` / `recent` / `preview` (raw model text) -> all dropped.
  *
- * 为什么这不是「少存一点」而是必须：status json 是明文，`bash: export TOKEN=…`
- * 会把密钥写进文件；模型原文也可能带用户内容。内存里那份不动，面板照样看得到。
+ * Why this is mandatory rather than "storing a bit less": status json is plaintext, so `bash: export TOKEN=...`
+ * would put the secret into the file, and raw model text may contain user content. The in-memory copy is untouched, so the panel still shows it.
  */
 export function redactStatus(status: MemberStatus): MemberStatus {
 	const {
@@ -374,9 +374,9 @@ const MARKDOWN_ITALIC_STAR_RE = /(?<![A-Za-z0-9_./\\-])\*([^\s*/](?:[^*\n]*?[^\s
 const MARKDOWN_ITALIC_UNDER_RE = /(?<![A-Za-z0-9_])_([^\s_](?:[^_\n]*?[^\s_])?)_(?![A-Za-z0-9_])/g;
 const CODE_SPAN_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
 
-/** 预览只保留单行文本：按 Markdown 语法边界剥离装饰符号，避免误伤技术标识符里的 `_`、`*`、`>`、`|`、`#`。 */
+/* Keeps only single-line text for the preview: strips decoration at Markdown syntax boundaries so `_`, `*`, `>`, `|`, `#` inside technical identifiers are not damaged. */
 export function flattenPreview(text: string): string {
-	// 先保留换行以识别行首 Markdown 语法（标题、引用、围栏、表格），同时清掉 NUL 避免与占位符冲突。
+ // Keep newlines first so line-start Markdown syntax (headings, quotes, fences, tables) is recognized, and clear NUL so it does not clash with placeholders.
 	const normalized = stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/\u0000/g, " ");
 	const codeSpans: string[] = [];
 	const withPlaceholders = normalized
@@ -407,7 +407,7 @@ function appendPreview(status: MemberStatus, delta: string): void {
 	const next = !previous || previous.endsWith(" ") ? part.trimStart() : part;
 	if (!next) return;
 	const combined = previous + next;
-	// 尾部空格等后续文字到达才显示，也不占用已有内容的缓冲额度。
+ // Trailing spaces are shown only once following text arrives and never claim buffer budget from existing content.
 	const keep = GHOST_TEXT_MAX + (combined.endsWith(" ") ? 1 : 0);
 	let first = Math.max(0, combined.length - keep);
 	if (first > 0) {
@@ -433,7 +433,7 @@ function appendFocusText(status: MemberStatus, delta: string): void {
 	}
 }
 
-/** 重启时从成员 session JSONL 尾部最多读取的字节数（避免超大历史拖慢启动）。 */
+/* Maximum bytes read from the tail of a member session JSONL on restart (keeps a huge history from slowing startup). */
 const SESSION_HYDRATE_MAX_BYTES = 128 * 1024;
 
 function readFileTailUtf8(path: string, maxBytes: number): string {
@@ -464,10 +464,10 @@ function readFileTailUtf8(path: string, maxBytes: number): string {
 }
 
 /**
- * 从成员的 session 文件（`.pi/steward/sessions/<name>.jsonl`，名字与代次同形时是
- * `sessions/<name>/<代次>.jsonl`）尾部恢复最近输出行与单行预览（仅留内存展示）。
+ * Restores the most recent output lines and the single-line preview from the tail of the member's session file
+ * (`.pi/steward/sessions/<name>.jsonl`, or `sessions/<name>/<generation>.jsonl` when the name and generation share a shape) into memory for display only.
  *
- * 严格遵守 M13：不修改磁盘上的 `status/<name>.json`，工具调用仅还原工具名（`▸ <tool>`），不还原历史参数。
+ * Strictly follows M13: never modifies the on-disk `status/<name>.json`, and tool calls restore only the tool name (`▸ <tool>`), never historic arguments.
  */
 export function hydrateMemberOutputFromSession(sessionPath: string): {
 	recent?: string[];
@@ -548,14 +548,14 @@ function finishFocusLine(status: MemberStatus): void {
 }
 
 /**
- * 状态文件的签名：`present` 与 `key` 一起比。
+ * Signature of a status file: `present` and `key` are compared together.
  *
- * `mode` 必须带上：`chmod` 只改权限位，不动 inode/mtime/size。文件被临时改成不可读再改回
- * 可读，只凭 ino/mtime/size 会认为「没变化」，一直复用那次读失败。
+ * `mode` must be part of it: `chmod` changes only permission bits, leaving inode/mtime/size untouched. A file temporarily made unreadable and then
+ * restored would look "unchanged" by ino/mtime/size alone, so that failed read would be reused forever.
  *
- * 真 ENOENT / ENOTDIR（`key === "missing"`）是**唯一**允许做负缓存的签名；其它 stat 错误
- * （EACCES、EMFILE 等）带上各自 code，自然对不上任何已存签名，于是**不参与缓存判定**，
- * 避免一次瞬时 stat 故障把成员永久钉成「看不见」。
+ * Real ENOENT / ENOTDIR (`key === "missing"`) is the **only** signature eligible for negative caching; other stat errors
+ * (EACCES, EMFILE, ...) carry their own codes, naturally match no stored signature, and therefore **take no part in cache decisions**,
+ * so one transient stat failure cannot pin a member as "invisible" forever.
  */
 type StatusFileSignature = { present: boolean; key: string };
 
@@ -579,25 +579,25 @@ function sameSignature(a: StatusFileSignature, b: StatusFileSignature): boolean 
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
 	/**
-	 * 远端展示缓存：另一个前台正在带的成员，读 `status/<name>.json` 换来的**只读快照**。
+  * Remote display cache: a **read-only snapshot** obtained by reading `status/<name>.json` for a member another foreground is driving.
 	 *
-	 * 与 `states` 严格分开：快照不属于本进程的生命周期，进了 `states` 就会被 `tick()` 当作
-	 * 本地在跑的活判卡死、还会把 `stuck` 写回共享状态文件（另一个前台其实早就在续跑）。
-	 * 所以这里只服务于 `get()`/面板展示，**不参与 tick、不落盘、不动 revision**；
-	 * 失效条件是状态文件本身变了（inode/mtime/size/mode 签名）。
+  * Strictly separate from `states`: a snapshot does not belong to this process's lifetime, and putting it into `states` would make `tick()`
+  * judge the locally running member stuck and write `stuck` back to the shared status file (while the other foreground is actually continuing it).
+  * So it serves only `get()`/panel display here, **takes no part in tick, writes nothing to disk and never touches revision**;
+  * Invalidation happens when the status file itself changes (inode/mtime/size/mode signature).
 	 *
-	 * 为什么需要缓存：原先 `get()` 每次缺条目都 `readFileSync` + `JSON.parse`，而常驻面板
-	 * 每帧对每个成员都调一次，等于每帧一次盘读（实测招人后 100 帧 100 次）。改成先 stat
-	 * （metadata 缓存下极廉价），仅当文件真变了才重读。
+  * Why the cache exists: `get()` used to `readFileSync` + `JSON.parse` on every missing entry, and a resident panel
+  * called it once per member per frame, i.e. one disk read per frame (measured: 100 reads over 100 frames after hiring). It now stats first
+  * (very cheap with the metadata cache) and re-reads only when the file really changed.
 	 */
 	private remote = new Map<string, { sig: StatusFileSignature; status: MemberStatus | undefined }>();
 	private activeTools = new Map<string, number>();
 	private activeSessions = new Set<string>();
 	private stuckWarned = new Set<string>();
-	/** 正在流式联网的成员：以 SDK 的流生命周期为准，不按静默秒数判卡死。 */
+ /* A member streaming over the network live: judged by the SDK stream lifecycle, not by silent seconds. */
 	private streaming = new Set<string>();
 	private timer: NodeJS.Timeout | undefined;
-	/** 自上次被注入块消费以来发生过的事件数（注入层据此判断要不要重锚）。 */
+ /* Number of events since the injected block last consumed one (the injection layer uses it to decide whether to re-anchor). */
 	private revision = 0;
 
 	private readonly paths: StewardPaths;
@@ -631,7 +631,7 @@ export class StatusTracker {
 		this.timer = undefined;
 	}
 
-	/** 状态版本号：每发生一次事件就 +1。 */
+ /* Status version: incremented on every event. */
 	get revisionCount(): number {
 		return this.revision;
 	}
@@ -640,26 +640,26 @@ export class StatusTracker {
 		const current = this.states.get(name);
 		if (current) return current;
 		const remote = this.remoteStatus(name);
-		// 展示快照是共享缓存：调用方拿到的是拷贝，别让它误改缓存里的那份（改了什么也不会生效）。
+  // The display snapshot is a shared cache: callers get a copy, so they cannot accidentally mutate the cached one (and nothing they change would take effect anyway).
 		return remote ? { ...remote } : undefined;
 	}
 
 	/**
-	 * 读别人的实时状态，只为展示：按状态文件签名失效，返回**共享的只读对象**（调用方只读不写）。
+  * Reads another member's live status purely for display: invalidated by the status file signature, returning a **shared read-only object** (callers read only).
 	 *
-	 * 与原先「缺条目就回落 `getStatus()`」可见字段一致（同样过 `redactStatus`），只是不再每次重读。
+  * Its visible fields match the old "fall back to `getStatus()` when the entry is missing" behaviour (also through `redactStatus`), except it no longer re-reads every time.
 	 *
-	 * 缓存**只在读前/读后签名完全一致、且签名能解释读取结果时才写**：
-	 * - 读到了内容且前后签名相同且文件在 → 记在该签名上；
-	 * - 没读到内容且前后签名相同且是真 ENOENT → 才是负缓存热命中（会话内新招的人此刻
-	 *   还没有状态文件）；
-	 * - 前后签名不一致（stat 先看 A、读到旧 inode 的内容、读后 stat 已是新 inode B；或 stat
-	 *   先看到 ENOENT、随后别的前台发布了内容）→ **一律不缓存**，仅本次返回读取结果；
-	 * - 前后一致但解释不通（文件在却读不出来、stat 报 EACCES）→ 同样不缓存，下一帧重试。
+  * The cache is written **only when the signatures before and after the read are identical and the signature explains the read result**:
+  * - content read, identical signatures and the file exists -> stored against that signature;
+  * - no content read, identical signatures and a real ENOENT -> a negative-cache hit (a newly hired member inside this session
+  * has no status file yet);
+  * - signatures differ (stat saw A, the read returned the old inode's content, and the post-stat already shows new inode B; or stat
+  * saw ENOENT and another foreground published content right after) -> **never cached**, the read result is returned for this call only;
+  * - signatures identical but inexplicable (the file exists but cannot be read, stat reports EACCES) -> also not cached, retried next frame.
 	 *
-	 * 为什么连正向也要同签名：若只校 `after.present`，把旧 inode A 的内容记到新 inode B 的键上，
-	 * 此后 B 再不变就一直展示 A 的陈旧内容。另：若让「成功读到的 running」落进 `missing` 键，
-	 * 等文件真被删掉后签名仍是 `missing`，面板就会永远显示一个已经不存在的 running。
+  * Why even positive results need matching signatures: checking only `after.present` would record old inode A's content under new inode B's key,
+  * and B would keep showing A's stale content until it changes again. Also, letting a successfully read `running` land under a `missing` key
+  * would keep the signature at `missing` after the file is really deleted and the panel would show a nonexistent running forever.
 	 */
 	private rememberRemoteStatus(name: string, entry: { sig: StatusFileSignature; status: MemberStatus | undefined }): void {
 		if (this.remote.has(name)) {
@@ -679,13 +679,13 @@ export class StatusTracker {
 		if (cached && sameSignature(cached.sig, before)) return cached.status;
 		const saved = getStatus(this.paths, safeName);
 		const status = saved ? redactStatus(saved) : undefined;
-		// 读后再取一次签名：stat 与 read 之间文件可能刚好被别的前台原子替换或删掉。
+  // Take the signature again after the read: the file may be atomically replaced or deleted by another foreground between stat and read.
 		const after = statusSignature(file);
-		// 只有「读前/读后签名一致」且「签名能解释读取结果」时才缓存：
-		// - 读到内容 = 文件必须在（present）；
-		// - 没读到内容 = 文件必须真的不在（真 ENOENT 的 `missing`）。
-		// 文件在却读不出（权限不足/写一半）或 stat 报非 ENOENT → 不缓存，否则一次瞬时故障
-		// 会把这个成员永久钉成「看不见」。
+  // Cache only when "signatures before and after the read match" and "the signature explains the read result":
+  // - content read = the file must exist (present);
+  // - no content read = the file must really be absent (a real ENOENT `missing`).
+  // The file exists but cannot be read (permissions, half-written) or stat reported something other than ENOENT -> do not cache, otherwise one transient failure
+  // would pin this member as "invisible" forever.
 		if (sameSignature(before, after)) {
 			if (saved && after.present) {
 				this.rememberRemoteStatus(safeName, { sig: after, status });
@@ -696,7 +696,7 @@ export class StatusTracker {
 				return undefined;
 			}
 		}
-		// 读取期间文件换了/读不出来：仅返回本次读取结果，不污染缓存。
+  // The file was swapped or unreadable during the read: return only this read's result and leave the cache untouched.
 		this.remote.delete(safeName);
 		return status;
 	}
@@ -705,19 +705,19 @@ export class StatusTracker {
 		return [...this.states.values()];
 	}
 
-	/** 从花名册里补齐还没有内存状态的成员（进程刚起时用）。 */
+ /* Fills in members that have no in-memory state yet from the roster (used right after process start). */
 	/**
-	 * 启动时接续磁盘上的状态。
+  * Continues from the on-disk status at startup.
 	 *
-	 * 报告 M3：上一轮进程被杀时 `status/<name>.json` 里可能还写着 `running`，
-	 * 而这一轮根本没有任何活在对账，于是双时钟会把它判成 `stuck` 并在 boss 侧
-	 * 告警——一个早就没了的人在「卡死」。
+  * Report M3: when the previous process was killed, `status/<name>.json` may still say `running`,
+  * while this round has no work to reconcile at all, so the dual clock would mark it `stuck` and raise a warning on the boss side -
+  * a long-gone member reported as "stuck".
 	 *
-	 * 现在凡是「重启后无法对账」的 `running` / `stuck` / `waiting` 一律标成
-	 * `interrupted` 并写清原因：它没在跑，也没卡死，只是上一轮被中断了。
+  * Any `running` / `stuck` / `waiting` that "cannot be reconciled after a restart" is now marked
+  * `interrupted` with a clear reason: it is not running, not stuck, it was simply interrupted last round.
 	 */
 	hydrate(): void {
-		// 进程重启：上一轮的远端快照一律作废，重新按盘上现状读。
+  // Process restart: all remote snapshots from the previous round are void and everything is re-read from what is on disk now.
 		this.remote.clear();
 		const team = loadTeam(this.paths);
 		const now = Date.now();
@@ -735,9 +735,9 @@ export class StatusTracker {
 				};
 			} else {
 				let dirty = false;
-				// 重启后没有活可对账：这些状态都不是「现在正在发生的事」。
-				// dead 也算：上一代进程死时留下的 × 没有可重连的对象，重启后不该继续挂着
-				// （否则 canTakeUserInput 会一直拒绝派活，面板也一直红着）。
+    // No work to reconcile after a restart: none of these states is "happening right now".
+    // dead counts too: the × left by the previous process generation has nothing to reconnect to, so it must not linger after the restart
+    // (otherwise canTakeUserInput would keep refusing assignments and the panel would stay red).
 				if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
 					const endAt = existing.lastEventAt && existing.lastEventAt >= (existing.runStartedAt ?? 0)
 						? existing.lastEventAt
@@ -769,8 +769,8 @@ export class StatusTracker {
 				}
 				status = safe;
 			}
-			// 仅在内存态补回该成员上一轮输出与单行预览（不回写 status/<name>.json，守住 M13）。
-			// 成员记下的路径可能已经过归属判定让位（分目录布局），这里再按花名册复核一次。
+   // Restores only the member's previous output and single-line preview into memory (writes nothing back to status/<name>.json, honouring M13).
+   // The path a member recorded may have been yielded by the ownership decision (per-directory layout), so it is re-checked against the roster here.
 			const recovered = hydrateMemberOutputFromSession(
 				memberSessionFile(this.paths, team, member.name, member.generation, member.sessionFile || undefined),
 			);
@@ -781,7 +781,7 @@ export class StatusTracker {
 		}
 	}
 
-	/** 进程优雅退出 / reload 前把仍在跑的运行段结算进 priorRunMs 与 totalActiveMs，保证重启后无缝续计。 */
+ /* Settles a still-running execution segment into priorRunMs and totalActiveMs before a graceful exit / reload, so timing continues seamlessly after the restart. */
 	flushActiveDurations(now = Date.now()): void {
 		for (const status of this.states.values()) {
 			if (status.runStartedAt === undefined) continue;
@@ -814,7 +814,7 @@ export class StatusTracker {
 		}
 	}
 
-	/** 召回或补载单个成员的历史输出到内存（仅在尚无 recent/preview 时填充，不回写 status json）。 */
+ /* Reloads the historic output of a single member into memory (recall or refill; fills only when recent/preview is still empty and never writes status json). */
 	hydrateMember(member: { name: string; sessionFile?: string; generation?: number }): void {
 		const status = this.states.get(member.name);
 		if (!status || status.recent?.length || status.preview) return;
@@ -826,8 +826,8 @@ export class StatusTracker {
 	}
 
 	/**
-	 * 同步成员的个人执行计划进度到状态跟踪器与聚焦日志（不递增 `revision`，绝不触发状态块重锚）。
-	 * 落盘到 `status/<name>.json` 时仅保留 `{ planDone, planTotal }` 计数（遵守 M13 脱敏）。
+  * Syncs the member's personal plan progress to the status tracker and focus log (does not bump `revision`, so the status block is never re-anchored).
+  * Persisting to `status/<name>.json` keeps only the `{ planDone, planTotal }` counters (M13 redaction respected).
 	 */
 	setPlan(
 		name: string,
@@ -867,16 +867,16 @@ export class StatusTracker {
 	}
 
 	/**
-	 * 状态落盘是旁路：面板和内存里的状态已经更新完，写不进去只丢这一次。
+  * Persisting status is a side channel: the panel and in-memory state are already updated, so a failed write only loses this one write.
 	 *
-	 * 调用链在 rack 的 `stdout.on("data")` 同步段里（`src/rack/host.ts:186` → `:369`
-	 * 循环调 listener，没有 Promise 边界），也可能在 `setInterval` 的 tick 里
-	 * （`StatusTracker.start()`，每 5 秒；`paths.status` 变成普通文件或权限不足时
-	 * `writeJsonAtomic` 的 `mkdirSync` 会抛，抛出去就是前台 uncaughtException）。
-	 * 只包住 IO 这一步，事件解析与状态机的错误照旧暴露。
+  * The call chain sits in rack's synchronous `stdout.on("data")` section (`src/rack/host.ts:186` -> `:369`
+  * loops over the listeners, with no Promise boundary) and may also run in the `setInterval` tick
+  * (`StatusTracker.start()`, every 5 seconds; when `paths.status` becomes a plain file or permissions are insufficient
+  * `writeJsonAtomic`'s `mkdirSync` throws, and an escaping throw becomes a foreground uncaughtException).
+  * Only the IO step is wrapped; event parsing and state machine errors stay exposed as before.
 	 *
-	 * 传进来的必须是已经 `redactStatus` 过的对象：这里不再转手一次，免得多层调用
-	 * 对同一份状态重复脱敏。
+  * The object passed in must already be `redactStatus`-processed: it is not processed again here, avoiding repeated redaction
+  * of the same state across multiple call layers.
 	 */
 	private persist(status: MemberStatus): void {
 		try {
@@ -893,7 +893,7 @@ export class StatusTracker {
 		}
 	}
 
-	/** 一轮开始（恢复中断/暂停任务时续接 priorRunMs 与累计 totalActiveMs）。 */
+ /* The start of a round (continues priorRunMs and cumulative totalActiveMs when resuming an interrupted/paused task). */
 	begin(name: string, taskId?: string, options?: { resuming?: boolean; startedAt?: number }): MemberStatus {
 		const now = Date.now();
 		const current = this.states.get(name);
@@ -906,9 +906,9 @@ export class StatusTracker {
 				if (seg > 0) current.totalActiveMs = (current.totalActiveMs ?? 0) + seg;
 			}
 			current.taskId = taskId;
-			// 上一轮的失败备注属于上一轮：会话说还活着、新一轮已开工，
-			// 面板却会在同一行写出「running · last task failed: …」，
-			// 用户看到的是「一边在跑一边挂了」。新一轮开始就清掉它。
+   // The previous round's failure note belongs to the previous round: the session is alive and a new round has started,
+   // yet the panel would print "running · last task failed: ..." on the same line,
+   // which reads as "running and crashed at the same time". It is cleared when the new round starts.
 			delete current.note;
 			if (!carryPrior) delete current.priorRunMs;
 			current.runStartedAt = now;
@@ -940,7 +940,7 @@ export class StatusTracker {
 		return status;
 	}
 
-	/** 减少成员（fire 时清掉内存痕迹）。 */
+ /* Removes a member (clears the in-memory trace on fire). */
 	drop(name: string): void {
 		this.states.delete(name);
 		this.remote.delete(name);
@@ -962,9 +962,9 @@ export class StatusTracker {
 		this.stuckWarned.delete(status.name);
 	}
 
-	/** 消费一条 rack 事件。 */
+ /* Consumes one rack event. */
 	observe(name: string, event: RackEvent): void {
-		// 带 id 的结算只回应一条 prompt。会话可能还在处理其它任务或后台回执。
+  // A settlement carrying an id answers exactly one prompt. The session may still be handling other tasks or background receipts.
 		if (event.kind === "settled" && typeof event.id === "string") return;
 		const now = Date.now();
 		const status = this.states.get(name) ?? { name, state: "idle" as MemberState, lastEventAt: now };
@@ -996,13 +996,13 @@ export class StatusTracker {
 				const running = (this.activeTools.get(name) ?? 0) + 1;
 				this.activeTools.set(name, running);
 				finishFocusLine(status);
-				// 内存里存人话（面板/聚焦窗口要看「在跑什么」）；
-				// 落盘与注入只留工具名（见 toolNameOnly 的注释：参数可能是密钥）。
+    // Memory keeps the human-readable line (the panel and focus window need to know what is running);
+    // persisting and injection keep only the tool name (see the toolNameOnly comment: arguments may hold secrets).
 				const tool = String(event.tool ?? "?");
 				status.currentTool = describeTool(tool, event.args);
 				status.currentToolName = toolNameOnly(tool);
 				appendFocusText(status, `$ ${status.currentTool}\n`);
-				// 工具执行时保留预览，下一段输出与上一段留一个空格。
+    // Keep the preview while a tool runs; the next output segment is separated from the previous by one space.
 				if (status.preview) appendPreview(status, " ");
 				this.recordActivity(status, now);
 				break;
@@ -1015,7 +1015,7 @@ export class StatusTracker {
 					delete status.currentToolName;
 				}
 				status.lastEventAt = now;
-				// 瞬态工具结束只在面板和磁盘状态反映，不递增 revision，避免打断 boss 的 prompt cache。
+    // A transient tool finishing is reflected only in the panel and the on-disk status, without bumping revision, to avoid breaking boss's prompt cache.
 				break;
 			}
 			case "waiting":
@@ -1050,14 +1050,14 @@ export class StatusTracker {
 
 		this.remote.delete(name);
 		this.states.set(name, status);
-		// 吐字时**不落盘**：一个 token 一次 writeFileSync 会卡住整个前台。
-		// 工具起落等状态事件才写，面板读内存里的最新内容。
-		// 落盘走 redactStatus：只留工具名、去掉模型原文（报告 M13）。
+  // Token streaming is **not persisted**: one writeFileSync per token would stall the whole foreground.
+  // Only state events such as tool start/finish are written; the panel reads the latest in-memory content.
+  // Persisting goes through redactStatus: tool name only, raw model text dropped (report M13).
 		if (event.kind !== "text_delta") this.persist(redactStatus(status));
 		this.onChange();
 	}
 
-	/** 一条任务完成。后台回执仍在运行时，保留会话的活动状态。 */
+ /* One task completed. While a background receipt is still running, the session's active state is kept. */
 	finish(name: string, note?: string, sessionStopped = false): void {
 		const status = this.states.get(name);
 		if (!status) return;
@@ -1081,7 +1081,7 @@ export class StatusTracker {
 		this.flush(status);
 	}
 
-	/** 标记死亡（rack 崩了、进程没了）。 */
+ /* Marks death (rack crashed, process gone). */
 	markDead(name: string): void {
 		const now = Date.now();
 		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: now };
@@ -1096,7 +1096,7 @@ export class StatusTracker {
 		this.flush(status);
 	}
 
-	/** 标记成员已暂停（保留 taskId 与已跑时长供恢复续计，不触发卡死告警；空闲成员不调用此方法）。 */
+ /* Marks a member as paused (keeps taskId and elapsed run time for resumption, raises no stuck warning; idle members never call this). */
 	markPaused(name: string, taskId?: string): MemberStatus {
 		const existing = this.states.get(name);
 		const now = Date.now();
@@ -1121,15 +1121,15 @@ export class StatusTracker {
 	}
 
 	/**
-	 * 确保这个人有条目，没有就补一条 `idle`；已经有就原样返回，一个字段都不改。
+  * Ensures this member has an entry, filling in `idle` when missing; an existing entry is returned untouched, not a single field changed.
 	 *
-	 * 为什么需要它：`fire()` 走 `drop()` 把条目删干净，而 `loadExisting()` 只在
-	 * `start()` 跑。于是「开除再招回来」的人、以及
-	 * `recall()` 召回的人，`markAlive()` 里 `if (!status) return;` 会静默空转，
-	 * 面板上永远没有他（`lines()` 又用 `status?.state ?? "idle"` 兜底，看着像没事）。
+  * Why it is needed: `fire()` goes through `drop()` and removes the entry entirely, while `loadExisting()` only runs in
+  * `start()`. So for a member fired and hired again, or one brought back by
+  * `recall()`, the `if (!status) return;` in `markAlive()` silently no-ops,
+  * the panel never shows them (`lines()` falls back to `status?.state ?? "idle"`, so it looks fine).
 	 *
-	 * 不能用 `begin()` 代替：它硬编码 `state: "running"` + `runStartedAt`，刚入册的人会
-	 * 显示成「正在干活」，120s 后还被 `tick()` 判成卡死、重启后变 interrupted。
+  * `begin()` cannot replace it: it hardcodes `state: "running"` + `runStartedAt`, so a freshly enrolled member would
+  * show as "working", then be judged stuck by `tick()` after 120s and become interrupted after a restart.
 	 */
 	ensureIdle(name: string): MemberStatus {
 		const current = this.states.get(name);
@@ -1139,7 +1139,7 @@ export class StatusTracker {
 		return status;
 	}
 
-	/** 恢复（重拉成功）。 */
+ /* Recovered (respawn succeeded). */
 	markAlive(name: string): void {
 		const status = this.states.get(name);
 		if (!status) return;
@@ -1150,15 +1150,15 @@ export class StatusTracker {
 	}
 
 	/**
-	 * 判定卡死。每 5s 一次；同一轮里只告警一次。
-	 * 返回本次新判定为 stuck 的成员，便于调用方立刻推给 boss。
+  * Stuck detection. Runs every 5s; at most one warning per round.
+  * Returns the members newly judged stuck this round, so the caller can push them to boss immediately.
 	 */
 	tick(now = Date.now()): MemberStatus[] {
 		const freshlyStuck: MemberStatus[] = [];
 		for (const status of this.states.values()) {
 			if (status.state !== "running") continue;
-			if ((this.activeTools.get(status.name) ?? 0) > 0) continue; // 工具在跑，不判
-			if (this.streaming.has(status.name)) continue; // 模型请求还开着：慢流不是卡死
+			if ((this.activeTools.get(status.name) ?? 0) > 0) continue; // A tool is still running, do not judge it stuck.
+			if (this.streaming.has(status.name)) continue; // A model request is still open: a slow stream is not being stuck.
 			if (now - status.lastEventAt <= this.config.stallTimeoutMs) continue;
 			if (this.stuckWarned.has(status.name)) continue;
 
@@ -1166,7 +1166,7 @@ export class StatusTracker {
 			status.state = "stuck";
 			status.note = `no tokens or tools for ${silentSeconds}s`;
 			this.stuckWarned.add(status.name);
-			// 这一步在 5 秒定时器里跑：写不进去只能丢，抛出就是无人接的未知异常。
+   // Runs inside the 5-second timer: a failed write can only be dropped, and a throw would be an unhandled unknown exception.
 			this.persist(redactStatus(status));
 			this.remote.delete(status.name);
 			this.states.set(status.name, status);
@@ -1178,7 +1178,7 @@ export class StatusTracker {
 		return freshlyStuck;
 	}
 
-	/** 当前活跃工具数（测试用）。 */
+ /* Current number of active tools (for tests). */
 	activeToolCount(name: string): number {
 		return this.activeTools.get(name) ?? 0;
 	}
