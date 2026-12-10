@@ -21,8 +21,8 @@ export function createFireTool(generation: number, emit: EmitMemberEvent, callHo
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条开除请求（连接已断），等它回来再试。",
-					submittedText: `开除请求已上交给前台：${params.names.join("、")}（请求 ${requestId}）。处理结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this fire request (connection closed); try again when it is back.",
+					submittedText: `Fire request handed to the front-end: ${params.names.join(", ")} (request ${requestId}). The result will be sent back to your session.`,
 					submittedDetails: { names: params.names },
 				},
 			);

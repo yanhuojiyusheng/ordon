@@ -80,11 +80,11 @@ function flattenMemberHireParams(
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
-			return { ok: false, message: "departments 中每项都必须指定非空子部门名 name" };
+			return { ok: false, message: "each departments entry must carry a non-empty sub-department name" };
 		}
 		const staff = dept.members ?? [];
 		if (!dept.manager && staff.length === 0) {
-			return { ok: false, message: `子部门「${deptName}」至少需要提供 manager 或 members 中的一项` };
+			return { ok: false, message: `sub-department "${deptName}" needs at least one of manager or members` };
 		}
 		if (dept.manager) {
 			hire.push({
@@ -95,7 +95,7 @@ function flattenMemberHireParams(
 		}
 		for (const m of staff) {
 			if ((m as { role?: string }).role === "manager") {
-				return { ok: false, message: `子部门「${deptName}」的部长请填在 manager 字段，不要放在 members 数组中` };
+				return { ok: false, message: `sub-department "${deptName}": put the manager in the manager field, not inside members` };
 			}
 			hire.push({
 				...m,
@@ -111,7 +111,7 @@ function flattenMemberHireParams(
 		});
 	}
 	if (hire.length === 0) {
-		return { ok: false, message: "hire 需要至少在 departments 或 members 中指定一名成员" };
+		return { ok: false, message: "hire requires at least one member in departments or members" };
 	}
 	return { ok: true, hire };
 }
@@ -135,8 +135,8 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条招聘请求（连接已断），等它回来再试。",
-					submittedText: `招聘请求已上交给前台（${flattened.hire.length} 人，请求 ${requestId}）；审批与落盘由前台完成，处理结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this hire request (connection closed); try again when it is back.",
+					submittedText: `Hire request handed to the front-end (${flattened.hire.length} member(s), request ${requestId}); the front-end handles approval and persistence, and the result will be sent back to your session.`,
 					submittedDetails: { count: flattened.hire.length },
 				},
 			);

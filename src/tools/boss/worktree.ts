@@ -61,11 +61,11 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				const records = runtime.worktreeList();
 				const text =
 					records.length === 0
-						? "没有隔离中的 worktree 任务。"
+						? "No task has an isolated worktree."
 						: records
 								.map((r) => {
-									const tag = r.kind === "department" && r.department ? ` [部门主分支:${r.department}]` : "";
-									return `${r.taskId}${tag}  ${r.branch}  基线 ${r.base || "未知"}  ${r.path}`;
+									const tag = r.kind === "department" && r.department ? ` [department branch:${r.department}]` : "";
+									return `${r.taskId}${tag}  ${r.branch}  base ${r.base || "unknown"}  ${r.path}`;
 								})
 								.join("\n");
 				return { content: [{ type: "text", text }], details: { ok: true, action: "list", records } };
@@ -103,7 +103,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			const taskId = params.taskId?.trim();
 			if (!taskId) {
 				return {
-					content: [{ type: "text", text: `worktree ${params.action} 需要传入 taskId（可先用 action: "list" 查看）` }],
+					content: [{ type: "text", text: `worktree ${params.action} requires taskId (use action: "list" to see them first)` }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};

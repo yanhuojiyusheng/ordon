@@ -64,7 +64,7 @@ export function createFinishTaskTool(
 				const ids = collectFinishTaskIds(params.taskId, params.taskIds);
 				if (ids.length === 0) {
 					return {
-						content: [{ type: "text", text: "finish_task 需要提供 taskId 或非空的 taskIds 列表。" }],
+						content: [{ type: "text", text: "finish_task requires taskId or a non-empty taskIds list." }],
 						details: { ok: false, status: "error" },
 						isError: true,
 					};
@@ -128,7 +128,7 @@ export function createFinishTaskTool(
 				};
 			} catch (error) {
 				return {
-					content: [{ type: "text", text: `finish_task 失败：${(error as Error).message}` }],
+					content: [{ type: "text", text: `finish_task failed: ${(error as Error).message}` }],
 					details: { ok: false, status: "error" },
 					isError: true,
 				};

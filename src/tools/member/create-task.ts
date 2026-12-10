@@ -71,8 +71,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 create_task（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：为 ${params.target} 创建任务。受理结果与 taskId 会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this create_task (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): create a task for ${params.target}. The acceptance result and taskId will be sent back to your session.`,
 					submittedDetails: { target: params.target },
 				},
 			);

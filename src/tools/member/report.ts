@@ -101,11 +101,11 @@ export function createReportTool(
 		parameters,
 		async execute(_id, params) {
 			const text = String(params.text ?? "").trim();
-			if (!text) return refused("report 的 text 不能为空");
+			if (!text) return refused("report text cannot be empty");
 			let taskId = params.taskId?.trim() || undefined;
 			const rawKind = params.kind;
 			if (rawKind !== "progress" && rawKind !== "blocker" && rawKind !== "done") {
-				return refused('report 必须显式指定 kind（"done" 交卷验收 / "progress" 阶段进展 / "blocker" 问题阻断），不再默认 blocker。');
+				return refused('report must set kind explicitly ("done" submit for review / "progress" milestone / "blocker" blocking issue); it no longer defaults to blocker.');
 			}
 			const reportKind = rawKind;
 			if (reportKind === "done" && !taskId && listOwnOpenTasks) {
@@ -117,11 +117,11 @@ export function createReportTool(
 					taskId = candidates[0]!.taskId.trim();
 				} else if (candidates.length === 0) {
 					return refused(
-						'你当前没有待交卷的未结单工单，不能省略 taskId 调 report(kind="done")；若仅是回复上级 talk 询问请直接回复或改用 kind="progress"/"blocker"，若是正式工单交卷请显式传 taskId。',
+						'You have no unfinished ticket awaiting submission, so you cannot omit taskId in report(kind="done"); if you are only answering a superior talk question, reply directly or use kind="progress"/"blocker"; to formally submit a ticket, pass taskId explicitly.',
 					);
 				} else {
 					return refused(
-						`你当前有 ${candidates.length} 条未结单任务（${candidates.map((t) => t.taskId).join("、")}），交卷 kind="done" 时必须显式传入 taskId。`,
+						`You have ${candidates.length} unfinished tasks (${candidates.map((t) => t.taskId).join(", ")}); when submitting kind="done" you must pass taskId explicitly.`,
 					);
 				}
 			}
@@ -131,7 +131,7 @@ export function createReportTool(
 				const ownIds = listOwnOpenTasks().map((t) => t.taskId.trim()).filter(Boolean);
 				if (!ownIds.includes(taskId)) {
 					return refused(
-						`拒绝汇报：任务 ${taskId} 不在你名下的未结单任务里（编号不存在、已结单或属于他人）。你当前可汇报的工单：${ownIds.length > 0 ? ownIds.join("、") : "无"}；请核对 [TASKS] 后传正确 taskId${ownIds.length === 1 ? "（仅此一条活跃工单时也可省略 taskId 自动绑定）" : ""}。`,
+						`Refused: task ${taskId} is not among your unfinished tasks (unknown id, already closed, or belonging to someone else). Tasks you may report on: ${ownIds.length > 0 ? ownIds.join(", ") : "none"}; check [TASKS] and pass the right taskId${ownIds.length === 1 ? " (with exactly one active ticket you may omit taskId and it binds automatically)" : ""}.`,
 					);
 				}
 			}
@@ -146,7 +146,7 @@ export function createReportTool(
 					// 再传 to="boss" 只会被静默受理却不标越级（R-11）。这里不能提 severity/reason，
 					// 本分支先 return，写了也会被同一分支拦，只会让部长反复重试。
 					return refused(
-						`部长无需传 to="boss"：不带 taskId 的 report 会自动直达 boss，带 taskId 的 report 路由给派活人；直接调 report（不带 to）即可。`,
+						`A manager need not pass to="boss": report without taskId goes straight to boss and report with taskId routes to the assigner; just call report without to.`,
 					);
 				}
 				if (role === "manager" && dept && parentDept) {
@@ -154,7 +154,7 @@ export function createReportTool(
 						escalate = true;
 					} else {
 						return refused(
-							`拒绝越级：子部门部长平时请去掉 to="boss" 汇报给「${parentDept}」部长；仅在父部长失联或遇到极端严重情况时，才允许同时传 to="boss"、severity="critical" 与非空 reason 越级上报 boss。`,
+							`Escalation refused: a sub-department manager should normally drop to="boss" and report to the "${parentDept}" manager; only when the parent manager is unreachable or the situation is extremely serious may you pass to="boss", severity="critical" and a non-empty reason to escalate to boss.`,
 						);
 					}
 				} else if (canAlwaysEscalate) {
@@ -163,7 +163,7 @@ export function createReportTool(
 					escalate = true;
 				} else {
 					return refused(
-						`拒绝越级：部门内普通成员只有遇到极端严重情况时才可 report 给 boss，必须同时提供 severity="critical" 与非空 reason；普通汇报请去掉 to="boss" 发给本部门部长。`,
+						`Escalation refused: ordinary department members may report to boss only in extremely serious situations, passing severity="critical" and a non-empty reason; for normal reporting drop to="boss" and send to your own department manager.`,
 					);
 				}
 			}
@@ -178,7 +178,7 @@ export function createReportTool(
 				...(severity === "critical" ? { severity } : {}),
 				...(reason ? { reason } : {}),
 			})) {
-				return refused("前台没接住这条汇报（连接已断），等它回来再试。");
+				return refused("The front-end did not pick up this report (connection closed); try again when it is back.");
 			}
 
 			if (reportKind === "done" && taskId) {
@@ -187,10 +187,10 @@ export function createReportTool(
 
 			const replyText =
 				reportKind === "done"
-					? `已提交任务${taskId ? ` ${taskId}` : ""} 验收报告，等待上级确认后调用 finish_task 结单（关联计划已自动归档，无需再调 plan；若无其他在途任务请直接结束本轮）。`
+					? `Submitted the acceptance report${taskId ? ` ${taskId}` : ""}; awaiting superior confirmation, after which finish_task closes it (the related plan is archived automatically, so there is no need to call plan again; if no other task is in flight, just end this turn).`
 					: reportKind === "progress"
-						? (escalate ? "已同步越级阶段进展，可继续推进剩余工作。" : "已向上级同步阶段进展，可继续推进剩余工作。")
-						: (escalate ? "已提交越级上报给 boss。" : "已提交上报。");
+						? (escalate ? "Milestone escalated to boss; continue with the remaining work." : "Milestone synced to your superior; continue with the remaining work.")
+						: (escalate ? "Escalated to boss." : "Report submitted.");
 			return {
 				content: [{ type: "text", text: replyText }],
 				details: { status: "submitted", escalate, reportKind, ...(taskId ? { taskId } : {}) },

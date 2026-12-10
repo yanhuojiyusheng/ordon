@@ -21,8 +21,8 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent, callHo
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条笔记（连接已断），等它回来再试。",
-					submittedText: `笔记请求已提交（请求 ${requestId}）。前台会把处理结果发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this note (connection closed); try again when it is back.",
+					submittedText: `Note request submitted (request ${requestId}). The front-end will send the result back to your session.`,
 					submittedDetails: { target: params.target },
 				},
 			);

@@ -61,7 +61,7 @@ it("M11：被拒的派活只回「已提交」，管理请求有编号", async (
 		}
 		if (tool.name === "create_task") {
 			const text = toolText(result, tool.name);
-			expect(text.includes("已提交给前台") && !text.includes("已派给"), "create_task 只能确认请求已提交").toBeTruthy();
+			expect(text.includes("Submitted to the front-end") && !text.includes("已派给"), "create_task 只能确认请求已提交").toBeTruthy();
 		}
 	}
 	const { createReportTool } = __load1;

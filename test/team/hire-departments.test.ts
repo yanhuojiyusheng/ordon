@@ -157,7 +157,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			// 空批次被拒
 			const emptyRes = await bossHire.execute("c-empty", {}, undefined, undefined, dummyCtx);
 			expect(emptyRes.isError).toBe(true);
-			expect(textOf(emptyRes)).toContain("至少");
+			expect(textOf(emptyRes)).toContain("at least");
 
 			// 空部门项被拒
 			const emptyDept = await bossHire.execute(
@@ -168,7 +168,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(emptyDept.isError).toBe(true);
-			expect(textOf(emptyDept)).toContain("manager 或 members");
+			expect(textOf(emptyDept)).toContain("manager or members");
 
 			// 超过默认 maxDepartmentDepth=2（3 级部门）被拒
 			const deepRes = await bossHire.execute(
@@ -243,7 +243,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 第 6 名直属成员：不触发组织跨度提醒
+			// 第 6 名直属成员：不触发org span warning
 			const res6 = await bossHire.execute(
 				"c-6",
 				{ members: [{ name: "w6", codename: "甲六", role: "worker" }] },
@@ -253,10 +253,10 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(res6.isError).toBeFalsy();
 			expect(res6.details?.status).toBe("admitted");
-			expect(textOf(res6)).not.toContain("组织跨度提醒");
+			expect(textOf(res6)).not.toContain("org span warning");
 			expect(textOf(res6)).not.toContain("组织建议");
 
-			// 第 7 名直属成员：仍正常入册（软提醒），并附带组织跨度提醒
+			// 第 7 名直属成员：仍正常入册（软提醒），并附带org span warning
 			const res7 = await bossHire.execute(
 				"c-7",
 				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
@@ -266,8 +266,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(res7.isError).toBeFalsy();
 			expect(res7.details?.status).toBe("admitted");
-			expect(textOf(res7)).toContain("组织跨度提醒");
-			expect(textOf(res7)).toContain("7 人");
+			expect(textOf(res7)).toContain("org span warning");
+			expect(textOf(res7)).toContain("have 7 direct members");
 
 			// 按 departments 建部招人：没有招无部门直属成员，不追加工具侧直属跨度提醒
 			const deptRes = await bossHire.execute(
@@ -287,7 +287,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(deptRes.isError).toBeFalsy();
 			expect(deptRes.details?.status).toBe("admitted");
-			expect(textOf(deptRes)).not.toContain("组织跨度提醒");
+			expect(textOf(deptRes)).not.toContain("org span warning");
 		} finally {
 			rt.stop();
 		}
@@ -445,7 +445,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res3.isError).toBeFalsy();
-			expect(textOf(res3)).not.toContain("组织跨度提醒");
+			expect(textOf(res3)).not.toContain("org span warning");
 			expect(textOf(res3)).not.toContain("组织建议");
 
 			const res4 = await bossHire.execute(
@@ -456,8 +456,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res4.isError).toBeFalsy();
-			expect(textOf(res4)).toContain("组织跨度提醒");
-			expect(textOf(res4)).toContain("4 人");
+			expect(textOf(res4)).toContain("org span warning");
+			expect(textOf(res4)).toContain("have 4 direct members");
 
 			// 2) 热更新阈值为 0（关闭提醒）：继续招到第 5 人不再出现任何组织提醒
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
@@ -472,7 +472,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res5.isError).toBeFalsy();
-			expect(textOf(res5)).not.toContain("组织跨度提醒");
+			expect(textOf(res5)).not.toContain("org span warning");
 			expect(textOf(res5)).not.toContain("组织建议");
 		} finally {
 			rt.stop();

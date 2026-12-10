@@ -114,7 +114,7 @@ export function createMemberPlanTool(
 							details: { status: "archived", taskId: targetTaskId, steps: checked.steps },
 						};
 					}
-					return refused(`找不到属于你的未结单任务 ${targetTaskId}`);
+					return refused(`No unfinished task of yours matches ${targetTaskId}`);
 				}
 			} else {
 				const active = ownOpen.filter((t) => (t.state ?? "active") === "active");
@@ -129,11 +129,11 @@ export function createMemberPlanTool(
 							details: { status: "archived", steps: checked.steps },
 						};
 					}
-					return refused("你当前没有激活的任务，无需调用 plan。");
+					return refused("You have no active task, so there is no need to call plan.");
 				}
 				if (candidates.length > 1) {
 					return refused(
-						`你当前有 ${candidates.length} 条并行任务（${candidates.map((t) => t.taskId).join("、")}），请在 plan 中显式传 taskId。`,
+						`You have ${candidates.length} parallel tasks (${candidates.map((t) => t.taskId).join(", ")}); pass taskId explicitly in plan.`,
 					);
 				}
 				targetTaskId = candidates[0]!.taskId;
@@ -148,7 +148,7 @@ export function createMemberPlanTool(
 				steps: checked.steps,
 				updatedAt,
 			})) {
-				return refused("前台没接住这条 plan 更新（连接已断），请稍后重试。");
+				return refused("The front-end did not pick up this plan update (connection closed); retry later.");
 			}
 
 			const receipt = formatPlanReceipt({ steps: checked.steps }, targetTaskId);

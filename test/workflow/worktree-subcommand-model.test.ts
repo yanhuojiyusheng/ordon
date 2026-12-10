@@ -101,7 +101,7 @@ it("worktree：boss worktree 工具支持 list/show/merge/drop 与草案门禁�
 		expect(!factsAfter.some((f) => f.taskId === "t-wt-drop"), "drop 后应移出废弃的共享事实").toBeTruthy();
 
 		const listAfter = await tool.execute("7", { action: "list" }, undefined, undefined, ctx);
-		expect(contentText(listAfter).includes("没有隔离中的 worktree"), "全部处理后 list 应为空").toBeTruthy();
+		expect(contentText(listAfter).includes("No task has an isolated worktree"), "全部处理后 list 应为空").toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -396,7 +396,7 @@ it("派活预警：并行写任务声明重叠文件或父子目录时返回非�
 		}, undefined, undefined, toolCtx(dir));
 		expect(!toolRes.isError && detailOf(toolRes).status === "accepted", `重叠预警应为非阻断受理：${JSON.stringify(toolRes)}`).toBeTruthy();
 		expect((detailOf(toolRes).warnings as string[] | undefined)?.length === 2
-			&& contentText(toolRes).includes("文件边界重叠")
+			&& contentText(toolRes).includes("file boundaries overlap")
 			&& contentText(toolRes).includes("src/workflow")
 			&& contentText(toolRes).includes(first.taskId), `工具返回应包含重叠路径与在途成员提示：${contentText(toolRes)}`).toBeTruthy();
 

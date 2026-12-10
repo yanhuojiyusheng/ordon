@@ -870,7 +870,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 
 			const bossWriteL1 = await runTool(bossBoardTool, "boss-w1", { department: "研发部", content: "越权覆盖" }, undefined, undefined, {});
 			expect(bossWriteL1.isError, "boss 不应直接改写部门看板").toBeTruthy();
-			expect(textOf(bossWriteL1).includes("不能同时传 content"), `同时传 department 与 content 应直接报参数互斥，而不是「看板应由该部门部长维护」这种权限文案：${textOf(bossWriteL1)}`).toBeTruthy();
+			expect(textOf(bossWriteL1).includes("cannot be combined with content"), `同时传 department 与 content 应直接报参数互斥，而不是「看板应由该部门部长维护」这种权限文案：${textOf(bossWriteL1)}`).toBeTruthy();
 
 			const bossReadL2 = await runTool(bossBoardTool, "boss-r2", { department: "前端组" }, undefined, undefined, {});
 			expect(bossReadL2.isError && textOf(bossReadL2).includes("sub-department"), `boss 不应越级查看在任二级子部门看板：${textOf(bossReadL2)}`).toBeTruthy();

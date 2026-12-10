@@ -38,13 +38,13 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 			const action = params.action;
 			const taskId = params.taskId?.trim();
 			if ((action === "show" || action === "merge" || action === "drop") && !taskId) {
-				return refused(`worktree ${action} 需要传入 taskId（可先用 action: "list" 查看本部门列表）`);
+				return refused(`worktree ${action} requires taskId (use action: "list" to see the list of this department first)`);
 			}
 			const requestId = nextRequestId("worktree");
 			const targetLabel = taskId ?? action;
 			const initNote = action === "init"
-				? "目录切换要等你结束本轮后才生效：请先结束本轮，收到「已切入部门工作树」回执后再改文件；之后每次接活都会自动驻留部门工作树，无需再 init。"
-				: "结果会发回你的会话。";
+				? "The directory switch takes effect only after you end this turn: end the turn first and edit files only after you receive the \"switched into the department worktree\" receipt; after that every task you take keeps you in the department worktree, so no init is needed again."
+				: "The result will be sent back to your session.";
 			return dispatchMemberRequest(
 				{
 					kind: "worktree",
@@ -56,8 +56,8 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 worktree 请求（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：worktree ${action}${taskId ? ` (${taskId})` : ""}。${initNote}`,
+					disconnectedText: "The front-end did not pick up this worktree request (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): worktree ${action}${taskId ? ` (${taskId})` : ""}. ${initNote}`,
 					submittedDetails: { target: targetLabel },
 				},
 			);

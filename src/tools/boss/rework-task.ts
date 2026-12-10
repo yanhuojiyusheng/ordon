@@ -34,7 +34,7 @@ export function createReworkTaskTool(
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {
 				return {
-					content: [{ type: "text", text: "rework_task 已取消。" }],
+					content: [{ type: "text", text: "rework_task cancelled." }],
 					details: { ok: false, status: "blocked" },
 					isError: true,
 				};
@@ -79,7 +79,7 @@ export function createReworkTaskTool(
 			} catch (error) {
 				const aborted = Boolean(signal?.aborted) || (error as Error)?.name === "AbortError";
 				return {
-					content: [{ type: "text", text: aborted ? "rework_task 已取消。" : `rework_task 失败：${(error as Error).message}` }],
+					content: [{ type: "text", text: aborted ? "rework_task cancelled." : `rework_task failed: ${(error as Error).message}` }],
 					details: { ok: false, status: aborted ? "blocked" : "error" },
 					isError: true,
 				};

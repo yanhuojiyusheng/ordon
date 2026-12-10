@@ -23,7 +23,7 @@ export function createMemberReworkTaskTool(generation: number, emit: EmitMemberE
 		parameters,
 		async execute(_id, params) {
 			const taskId = String(params.taskId ?? "").trim();
-			if (!taskId) return refused("rework_task 的 taskId 不能为空");
+			if (!taskId) return refused("rework_task taskId cannot be empty");
 			const checked = validateReworkText(params.text);
 			if (!checked.ok) return refused(checked.message);
 			const requestId = nextRequestId("rework_task");
@@ -32,8 +32,8 @@ export function createMemberReworkTaskTool(generation: number, emit: EmitMemberE
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 rework_task（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：打回任务 ${taskId} 返工。结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this rework_task (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): send task ${taskId} back for rework. The result will be sent back to your session.`,
 					submittedDetails: { target: taskId },
 				},
 			);

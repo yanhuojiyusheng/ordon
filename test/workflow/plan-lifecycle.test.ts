@@ -588,7 +588,7 @@ it("worker 多活跃 plan：非 git 重激活可达，显式 taskId 提示可执
 		const chosen = await tool.execute("p1", { taskId: b.taskId, steps });
 		expect(!chosen.isError && emitted.at(-1)?.taskId === b.taskId, `显式 taskId 应写到指定工单：${JSON.stringify(chosen)}`).toBeTruthy();
 		const foreign = await tool.execute("p2", { taskId: "t-foreign", steps });
-		expect(foreign.isError && foreign.content[0]?.text?.includes("找不到属于你的未结单任务"), `跨归属 taskId 应拒绝：${JSON.stringify(foreign)}`).toBeTruthy();
+		expect(foreign.isError && foreign.content[0]?.text?.includes("No unfinished task of yours matches"), `跨归属 taskId 应拒绝：${JSON.stringify(foreign)}`).toBeTruthy();
 		const foreignRuntime = rt.updatePlan("w1", { taskId: "t-foreign", steps });
 		expect(!foreignRuntime.ok, "运行时入口同样不得为他人任务写 plan").toBeTruthy();
 		const planB = rt.updatePlan("w1", { taskId: b.taskId, steps });
@@ -608,7 +608,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	hireMembers(team, paths, [{ name: "r1", codename: "小满", role: "reviewer", department: "" }]);
 	saveTeam(paths, team);
 
-	// 1) 工具层：report(done) 回执明确提示无需再调 plan；即使惯性补调全 done plan（无论 pending_review 还是已被 finish_task 结单）
+	// 1) 工具层：report(done) 回执明确提示no need to call plan again；即使惯性补调全 done plan（无论 pending_review 还是已被 finish_task 结单）
 	//    也返回温和无错幂等回执，而外部/未知 taskId 仍严格拒绝。
 	let openTasks: Array<{ taskId: string; state: string }> = [{ taskId: "t-rev-1", state: "active" }];
 	const emitted: unknown[] = [];
@@ -630,7 +630,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	expect(reportTool && planTool, "reviewer 应同时拥有 report 与 plan 工具").toBeTruthy();
 
 	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "结论：可验收" });
-	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("无需再调 plan"), `report(done) 回执应提醒无需再调 plan：${rptRes.content[0]?.text}`).toBeTruthy();
+	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("no need to call plan again"), `report(done) 回执应提醒no need to call plan again：${rptRes.content[0]?.text}`).toBeTruthy();
 
 	// 场景 A：刚交卷进入 pending_review，模型补调全 done plan → 温和无错
 	openTasks = [{ taskId: "t-rev-1", state: "pending_review" }];

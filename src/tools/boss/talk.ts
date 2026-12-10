@@ -41,7 +41,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {
 				return {
-					content: [{ type: "text", text: "talk 已取消。" }],
+					content: [{ type: "text", text: "talk cancelled." }],
 					details: { ok: false, status: "blocked" },
 					isError: true,
 				};
@@ -91,7 +91,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			} catch (error) {
 				const aborted = Boolean(signal?.aborted) || (error as Error)?.name === "AbortError";
 				return {
-					content: [{ type: "text", text: aborted ? "talk 已取消。" : `talk 失败：${(error as Error).message}` }],
+					content: [{ type: "text", text: aborted ? "talk cancelled." : `talk failed: ${(error as Error).message}` }],
 					details: { ok: false, status: aborted ? "blocked" : "error" },
 					isError: true,
 				};

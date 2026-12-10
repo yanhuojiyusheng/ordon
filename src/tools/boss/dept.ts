@@ -53,7 +53,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				const manager = (params.manager ?? "").trim();
 				if (!deptName || !manager) {
 					return {
-						content: [{ type: "text", text: "dept create 需要提供职能部门名 name 和已在岗部长 manager。" }],
+						content: [{ type: "text", text: "dept create requires a department name and an existing manager." }],
 						details: { ok: false, action: "create" },
 						isError: true,
 					};
@@ -74,13 +74,13 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				const createdDept = result.department ?? deptName;
 				const parentDept = params.parent?.trim() || (runtime.team ? parentOf(runtime.team, createdDept) : undefined);
 				const followUps = parentDept
-					? [`「${createdDept}」隶属「${parentDept}」，后续需求仍请统一派给上级部长统筹，不要越级直派子部门部长或成员。`]
-					: [`后续「${createdDept}」相关需求请直接派给部长 ${manager} 统筹，不要跨级向部门成员派单或打回。`];
+					? [`"${createdDept}" sits under "${parentDept}"; keep routing later requests to the superior manager and do not dispatch directly to a sub-department manager or its members.`]
+					: [`From now on route requests about "${createdDept}" to manager ${manager}; do not dispatch tasks across levels to department members or send reworks directly.`];
 				if (!parentDept && !members) {
-					followUps.push("若当前仍有同职能的无部门直属成员，请顺手用 dept move 一并划入，避免既管部长又直管同类执行员。");
+					followUps.push("If you still have direct members in the same function without a department, move them in with dept move, so you do not manage a manager and the same kind of executors at once.");
 				}
 				return {
-					content: [{ type: "text", text: `${result.message}\n[组织纪律] ${followUps.join("")}` }],
+					content: [{ type: "text", text: `${result.message}\n[org discipline] ${followUps.join("")}` }],
 					details: { ok: true, action: "create", department: result.department },
 				};
 			}
@@ -90,7 +90,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				const members = params.members ?? [];
 				if (members.length === 0) {
 					return {
-						content: [{ type: "text", text: "dept move 需要提供要调动的成员列表 members。" }],
+						content: [{ type: "text", text: "dept move requires the members list to move." }],
 						details: { ok: false, action: "move" },
 						isError: true,
 					};
@@ -107,7 +107,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				const targetDept = (params.department ?? params.name ?? "").trim();
 				if (!targetDept) {
 					return {
-						content: [{ type: "text", text: "dept dissolve 需要提供要解散的空壳部门名 department。" }],
+						content: [{ type: "text", text: "dept dissolve requires the empty department name to dissolve." }],
 						details: { ok: false, action: "dissolve" },
 						isError: true,
 					};
@@ -124,7 +124,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			const manager = (params.manager ?? "").trim();
 			if (!targetDept || !manager) {
 				return {
-					content: [{ type: "text", text: "dept lead 需要提供部门名 department 和新部长 manager。" }],
+					content: [{ type: "text", text: "dept lead requires the department name and the new manager." }],
 					details: { ok: false, action: "lead" },
 					isError: true,
 				};
@@ -132,9 +132,9 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			const result = await runtime.appointManager(targetDept, manager);
 			const parentDept = runtime.team ? parentOf(runtime.team, targetDept) : undefined;
 			const discipline = parentDept
-				? `「${targetDept}」隶属「${parentDept}」，后续需求仍请统一派给上级部长统筹，不要越级直派子部门部长。`
-				: `后续「${targetDept}」相关需求请统一派给新任部长 ${manager}。`;
-			const text = result.ok ? `${result.message}\n[组织纪律] ${discipline}` : result.message;
+				? `"${targetDept}" sits under "${parentDept}"; keep routing later requests to the superior manager and do not dispatch directly to a sub-department manager.`
+				: `From now on route requests about "${targetDept}" to the new manager ${manager}.`;
+			const text = result.ok ? `${result.message}\n[org discipline] ${discipline}` : result.message;
 			return {
 				content: [{ type: "text", text }],
 				details: { ok: result.ok, action: "lead", department: targetDept },

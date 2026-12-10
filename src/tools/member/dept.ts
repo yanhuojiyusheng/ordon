@@ -37,16 +37,16 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 			const manager = params.manager?.trim();
 			const members = params.members?.map((m) => m.trim()).filter(Boolean);
 			if (action === "create" && (!(name || department) || !manager)) {
-				return refused("dept create 需要传入子部门名 name 和部长 manager");
+				return refused("dept create requires a sub-department name and a manager");
 			}
 			if (action === "move" && (!(department || name) || !members?.length)) {
-				return refused("dept move 需要传入目标部门 department 和成员列表 members");
+				return refused("dept move requires the target department and the members list");
 			}
 			if (action === "lead" && (!(department || name) || !manager)) {
-				return refused("dept lead 需要传入直属子部门 department 和新部长 manager");
+				return refused("dept lead requires a direct sub-department and the new manager");
 			}
 			if (action === "dissolve" && !(department || name)) {
-				return refused("dept dissolve 需要传入要解散的直属空子部门名 department");
+				return refused("dept dissolve requires the name of the empty direct sub-department to dissolve");
 			}
 			const requestId = nextRequestId("dept");
 			const targetLabel = name || department || action;
@@ -64,8 +64,8 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 dept 请求（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：dept ${action} (${targetLabel})。结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this dept request (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): dept ${action} (${targetLabel}). The result will be sent back to your session.`,
 					submittedDetails: { target: targetLabel },
 				},
 			);

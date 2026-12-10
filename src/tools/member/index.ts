@@ -22,7 +22,7 @@ export function createMemberTools(
 	department: string | undefined,
 	emit: EmitMemberEvent,
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
-	readTasks: (taskId?: string) => string = () => "暂时无未结单任务。",
+	readTasks: (taskId?: string) => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 	callHost?: CallHostRpc,

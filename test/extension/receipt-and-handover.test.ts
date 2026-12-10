@@ -250,7 +250,7 @@ it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"bo
 	const managerRes = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss" });
 	expect(managerEvents.length, `部长带 to:"boss" 不应落事件，实际 ${JSON.stringify(managerEvents)}`).toBe(0);
 	expect(managerRes.isError, `部长带 to:"boss" 应拒绝，实际 ${JSON.stringify(managerRes)}`).toBe(true);
-	expect(/无需传/.test(managerRes.content?.[0]?.text ?? ""), `拒绝文案应指明怎么发，实际 ${JSON.stringify(managerRes.content)}`).toBeTruthy();
+	expect(/need not pass/.test(managerRes.content?.[0]?.text ?? ""), `拒绝文案应指明怎么发，实际 ${JSON.stringify(managerRes.content)}`).toBeTruthy();
 	const managerText = managerRes.content?.[0]?.text ?? "";
 	// 本分支先 return：文案不能再承诺 severity/reason 路径，否则部长会带 critical 重试还是被拒。
 	expect(!/severity|reason/.test(managerText), `部长拒绝文案不得承诺 severity/reason 路径，实际 ${JSON.stringify(managerText)}`).toBeTruthy();

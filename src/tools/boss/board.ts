@@ -33,7 +33,7 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 					content: [
 						{
 							type: "text",
-							text: "拒绝：department 只用于只读查看部门看板，不能同时传 content；写根看板请去掉 department",
+							text: "Refused: department is only for read-only viewing of a department board and cannot be combined with content; to write the root board, drop department",
 						},
 					],
 					details: { ok: false, department: targetDept },
@@ -56,21 +56,21 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 				}
 				const text = runtime.readDepartmentBoard(targetDept);
 				return {
-					content: [{ type: "text", text: text.trim() ? text : `(「${targetDept}」部门看板为空)` }],
+					content: [{ type: "text", text: text.trim() ? text : `(the "${targetDept}" department board is empty)` }],
 					details: { ok: true, department: targetDept, length: text.length },
 				};
 			}
 			if (params.content === undefined) {
 				const text = runtime.readBoard();
 				return {
-					content: [{ type: "text", text: text.trim() ? text : "(黑板是空的)" }],
+					content: [{ type: "text", text: text.trim() ? text : "(the root board is empty)" }],
 					details: { length: text.length },
 				};
 			}
 			const blocked = runtime.blockedFromEditing();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
 			const path = runtime.writeBoard(params.content);
-			return { content: [{ type: "text", text: `已写入 ${path}` }], details: { path } };
+			return { content: [{ type: "text", text: `Wrote ${path}` }], details: { path } };
 		},
 	};
 }

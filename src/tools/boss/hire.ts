@@ -112,12 +112,12 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
-			return { ok: false, message: "departments 中每项都必须指定非空部门名 name" };
+			return { ok: false, message: "each departments entry must carry a non-empty department name" };
 		}
 		const parentDept = dept.parent?.trim() || undefined;
 		const staff = dept.members ?? [];
 		if (!dept.manager && staff.length === 0) {
-			return { ok: false, message: `部门「${deptName}」至少需要提供 manager 或 members 中的一项` };
+			return { ok: false, message: `department "${deptName}" needs at least one of manager or members` };
 		}
 		if (dept.manager) {
 			inputs.push({
@@ -135,7 +135,7 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 		}
 		for (const m of staff) {
 			if ((m as { role?: string }).role === "manager") {
-				return { ok: false, message: `部门「${deptName}」的部长请填在 manager 字段，不要放在 members 数组中` };
+				return { ok: false, message: `department "${deptName}": put the manager in the manager field, not inside members` };
 			}
 			inputs.push({
 				name: m.name,
@@ -167,7 +167,7 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 		});
 	}
 	if (inputs.length === 0) {
-		return { ok: false, message: "hire 需要至少在 departments 或 members 中指定一名成员" };
+		return { ok: false, message: "hire requires at least one member in departments or members" };
 	}
 	return { ok: true, inputs };
 }
@@ -216,10 +216,12 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			if (result.ok && result.status === "admitted" && canCreateDept && hiredDirect && remindThreshold > 0) {
 				const directMembers = runtime.directMembers?.() ?? [];
 				if (directMembers.length >= remindThreshold) {
-					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join("、");
-					const reminder = `[组织跨度提醒] 当前无部门直属成员已达 ${directMembers.length} 人（${list}）。建议调 dept({ action: "create", name, manager, members }) 按职能（如研发部/质量部，禁用代码模块名）建部并任命部长，将同职能直属成员一并划入，或后续直接用 hire({ departments: [...] }) 按部门建制。`;
-					text = text.includes("\n[组织建议] ")
-						? text.replace(/\n\[组织建议\] [^\n]*/, `\n${reminder}`)
+					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ");
+					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of
+					// appending a second reminder: the model must see exactly one span reminder (same prefix on both sides).
+					const reminder = `[org span warning] You now have ${directMembers.length} direct members without a department (${list}). Consider dept({ action: "create", name, manager, members }) to build a department by function (e.g. development / quality; never name it after a code module), appoint a manager, and move these same-function direct members in; or hire by department directly with hire({ departments: [...] }).`;
+					text = text.includes("\n[org suggestion] ")
+						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
 						: `${text}\n${reminder}`;
 				}
 			}

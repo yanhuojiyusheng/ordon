@@ -21,7 +21,7 @@ export function createMemberBoardTool(
 	emit: EmitMemberEvent,
 	callHost?: CallHostRpc,
 ) {
-	const deptLabel = department ? `「${department}」部门` : "本部门";
+	const deptLabel = department ? `the "${department}" department` : "this department";
 	const deptLabelEn = department ? `the "${department}" department` : "this department";
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "board",
@@ -34,11 +34,11 @@ export function createMemberBoardTool(
 		async execute(_id, params) {
 			const targetDept = params.department?.trim();
 			if (targetDept && params.content !== undefined && targetDept !== (department ?? "").trim()) {
-				return refused(`只能修改${deptLabel}看板，不能改写「${targetDept}」的看板；传 department 仅用于只读查看直属子部门看板。`);
+				return refused(`You may only edit the ${deptLabel} board and cannot rewrite the "${targetDept}" board; pass department only to read a direct sub-department board.`);
 			}
 			const requestId = nextRequestId("board");
-			const actionLabel = params.content !== undefined ? "写入" : "读取";
-			const scopeLabel = targetDept || department || "本部门";
+			const actionLabel = params.content !== undefined ? "write" : "read";
+			const scopeLabel = targetDept || department || "this department";
 			return dispatchMemberRequest(
 				{
 					kind: "board",
@@ -50,8 +50,8 @@ export function createMemberBoardTool(
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 board 请求（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：${actionLabel}「${scopeLabel}」看板。结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this board request (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): ${actionLabel} the "${scopeLabel}" board. The result will be sent back to your session.`,
 					submittedDetails: { target: scopeLabel },
 				},
 			);

@@ -62,7 +62,7 @@ export function createWaitTool(
 			const outcome = startWait(request, ctx);
 			if (outcome?.skipped) {
 				return {
-					content: [{ type: "text", text: outcome.reason || "指定的任务均已结束或当前没有在途任务，无需等待。" }],
+					content: [{ type: "text", text: outcome.reason || "The specified tasks have all ended or none are in flight; no need to wait." }],
 					details: { mode, skipped: true },
 				};
 			}
@@ -71,7 +71,7 @@ export function createWaitTool(
 					content: [
 						{
 							type: "text",
-							text: `已开启汇聚等待（${outcome.tracking.length} 项任务：${outcome.tracking.join("、")}）；常规完工将合并交付，失败或阻塞会立即唤醒（内置 1 小时兜底唤醒）。`,
+							text: `Barrier wait started (${outcome.tracking.length} task(s): ${outcome.tracking.join(", ")}); routine completions are batched, failures or blockers wake you immediately (built-in 1-hour fallback wake).`,
 						},
 					],
 					details: { mode: "all", tracking: outcome.tracking },
@@ -83,8 +83,8 @@ export function createWaitTool(
 					{
 						type: "text",
 						text: mode === "all"
-							? "已开启汇聚等待；目标任务全部完工、出现紧急告警或 1 小时兜底到期时继续。"
-							: "等待消息中；任一任务返回、上报进展或收到消息会立即唤醒（内置 1 小时兜底唤醒）。",
+							? "Barrier wait started; you continue after all target tasks finish, a critical alert arrives, or the 1-hour fallback expires."
+							: "Waiting for messages; any task return, progress report or incoming message wakes you immediately (built-in 1-hour fallback wake).",
 					},
 				],
 				details: { mode, ...(tasks?.length ? { tasks } : {}) },

@@ -49,7 +49,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 		parameters,
 		async execute(_id, params) {
 			const cleanId = params.taskId.trim();
-			if (!cleanId) return refused("update_task 的 taskId 不能为空");
+			if (!cleanId) return refused("update_task taskId cannot be empty");
 			const hasAny =
 				params.title !== undefined ||
 				params.goal !== undefined ||
@@ -58,7 +58,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 				params.boundaries !== undefined ||
 				params.verify !== undefined;
 			if (!hasAny) {
-				return refused("update_task 至少需要提供一项要修改的字段");
+				return refused("update_task needs at least one field to change");
 			}
 			const requestId = nextRequestId("update_task");
 			return dispatchMemberRequest(
@@ -77,8 +77,8 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 update_task（连接已断），等它回来再试。",
-					submittedText: `已提交任务修改（请求 ${requestId}，taskId=${cleanId}），处理结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this update_task (connection closed); try again when it is back.",
+					submittedText: `Task update submitted (request ${requestId}, taskId=${cleanId}); the result will be sent back to your session.`,
 					submittedDetails: { target: cleanId },
 				},
 			);

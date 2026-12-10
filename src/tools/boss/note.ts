@@ -31,12 +31,12 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 						? runtime.writeNotes(params.target, params.text)
 						: runtime.appendNotes(params.target, params.text, "boss");
 				return {
-					content: [{ type: "text", text: `${mode === "replace" ? "已覆写" : "已追加"} ${path}` }],
+					content: [{ type: "text", text: `${mode === "replace" ? "overwrote" : "appended"} ${path}` }],
 					details: { path, mode },
 				};
 			} catch (error) {
 				return {
-					content: [{ type: "text", text: `note 失败：${(error as Error).message}` }],
+					content: [{ type: "text", text: `note failed: ${(error as Error).message}` }],
 					details: { ok: false },
 					isError: true,
 				};

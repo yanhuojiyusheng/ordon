@@ -1054,7 +1054,7 @@ it("hire 超 6 名直属下属：以 [from steward] 系统身份向 boss 与未�
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);
-			expect(l2Hire.ok && !memberInserts.some((m) => m.target === "d2" && m.text.includes("组织跨度提醒")), `触达最大深度的二级部长不应收到划分子部门提醒：${JSON.stringify(memberInserts)}`).toBeTruthy();
+			expect(l2Hire.ok && !memberInserts.some((m) => m.target === "d2" && m.text.includes("org span warning")), `触达最大深度的二级部长不应收到划分子部门提醒：${JSON.stringify(memberInserts)}`).toBeTruthy();
 
 			// 6) 若 boss 全部成员均已划入部门（无未归属直属成员），即使一级部长数 > 6 也不误发提醒。
 			bossDeliveries.length = 0;
@@ -1079,7 +1079,7 @@ it("子部门部长越级 report：要求 critical+reason 才可直达 boss 并�
 
 	// 一级部长本来直报 boss，传 to="boss" 依然拒绝
 	const l1Res = await runTool(l1Report, "r1", { text: "进展", kind: "blocker", to: "boss", severity: "critical", reason: "无需" });
-	expect(l1Res.isError && textOf(l1Res).includes("无需传"), `一级部长传 to=boss 应继续拦截：${textOf(l1Res)}`).toBeTruthy();
+	expect(l1Res.isError && textOf(l1Res).includes("need not pass"), `一级部长传 to=boss 应继续拦截：${textOf(l1Res)}`).toBeTruthy();
 
 	// 子部门部长仅传 to="boss" 缺 critical+reason 必须拒绝
 	const l2NoReason = await runTool(l2Report, "r2", { text: "异常", kind: "blocker", to: "boss" });

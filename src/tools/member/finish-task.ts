@@ -42,10 +42,10 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 				seen.add(clean);
 				ids.push(clean);
 			}
-			if (ids.length === 0) return refused("finish_task 需要提供 taskId 或非空的 taskIds 列表");
+			if (ids.length === 0) return refused("finish_task requires taskId or a non-empty taskIds list");
 			const requestId = nextRequestId("finish_task");
 			const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
-			const label = ids.join("、");
+			const label = ids.join(", ");
 			return dispatchMemberRequest(
 				{
 					kind: "finish_task",
@@ -58,8 +58,8 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 finish_task（连接已断），等它回来再试。",
-					submittedText: `已提交给前台（请求 ${requestId}）：结单任务 ${label}（${outcome}）。结果会发回你的会话。`,
+					disconnectedText: "The front-end did not pick up this finish_task (connection closed); try again when it is back.",
+					submittedText: `Submitted to the front-end (request ${requestId}): close task(s) ${label} (${outcome}). The result will be sent back to your session.`,
 					submittedDetails: { target: label },
 				},
 			);

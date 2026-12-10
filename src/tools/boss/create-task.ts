@@ -100,12 +100,12 @@ export function createCreateTaskTool(
 				});
 				const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
 				const warnBlock = result.warnings?.length
-					? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+					? `\n[WARNING · file boundaries overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 					: "";
 				const textMsg =
 					result.target === "boss"
-						? `已建立根任务 taskId=${result.taskId}（预计 ≥3 步可调 plan 维护步骤；全部子工单与交付完成后调 finish_task 结单）。`
-						: `已为 ${codename} 创建任务，taskId=${result.taskId}（已同步到其状态块 [TASKS]，报告将落盘至 ${result.reportPath}）。对方提交验收后请核对并调 finish_task 结单。${warnBlock}`;
+						? `Created root task taskId=${result.taskId} (when it takes ≥3 steps you may call plan to track steps; call finish_task to close it once all sub-tasks and deliveries are done).`
+						: `Created a task for ${codename}, taskId=${result.taskId} (synced to their [TASKS] block; the report will be written to ${result.reportPath}). After they submit for review, verify it and call finish_task to close.${warnBlock}`;
 				return {
 					content: [
 						{
@@ -117,7 +117,7 @@ export function createCreateTaskTool(
 				};
 			} catch (error) {
 				return {
-					content: [{ type: "text", text: `create_task 失败：${(error as Error).message}` }],
+					content: [{ type: "text", text: `create_task failed: ${(error as Error).message}` }],
 					details: { ok: false, status: "error" },
 					isError: true,
 				};

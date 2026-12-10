@@ -75,7 +75,7 @@ export function createUpdateTaskTool(
 				};
 			}
 			const warnBlock = result.warnings?.length
-				? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+				? `\n[WARNING · file boundaries overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 				: "";
 			return {
 				content: [{ type: "text", text: `${result.message}${warnBlock}` }],

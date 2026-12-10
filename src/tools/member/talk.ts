@@ -62,7 +62,7 @@ export function createTalkTool(
 		parameters,
 		async execute(_id, params) {
 			const target = String(params.target ?? "").trim();
-			if (!target) return refused("talk 的 target 不能为空");
+			if (!target) return refused("talk target cannot be empty");
 			const checked = validateTalkText(params.text);
 			if (!checked.ok) return refused(checked.message);
 			const text = checked.text;
@@ -80,8 +80,8 @@ export function createTalkTool(
 				emit,
 				callHost,
 				{
-					disconnectedText: "前台没接住这条 talk（连接已断），等它回来再试。",
-					submittedText: `已提交消息给 ${target}（请求 ${requestId}）。`,
+					disconnectedText: "The front-end did not pick up this talk (connection closed); try again when it is back.",
+					submittedText: `Message submitted to ${target} (request ${requestId}).`,
 					submittedDetails: { target },
 				},
 			);
