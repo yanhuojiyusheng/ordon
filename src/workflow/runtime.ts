@@ -1184,7 +1184,7 @@ export class StewardRuntime {
 				}
 				this.retryMembers.set(name, gen);
 				this.tracker.markPaused(name);
-				this.options.onWarning?.(`恢复成员 ${name} 失败，已保留待重试：${(error as Error).message}`);
+				this.options.onWarning?.(`Restoring member ${name} failed; kept for retry: ${(error as Error).message}`);
 			}
 		}
 
@@ -2810,7 +2810,7 @@ export class StewardRuntime {
 				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
 			);
 		} catch (error) {
-			this.options.onWarning?.(`任务账本不可读，暂按无待恢复任务处理：${(error as Error).message}`);
+			this.options.onWarning?.(`Task ledger unreadable; treating it as no tasks awaiting recovery: ${(error as Error).message}`);
 			return [];
 		}
 	}
@@ -3503,7 +3503,7 @@ export class StewardRuntime {
 			this.emitViz({
 				kind: "message",
 				from: "user",
-				fromLabel: "你",
+				fromLabel: "you",
 				to: target,
 				toLabel: this.codenameOf(target),
 				messageKind: "user",
@@ -3754,7 +3754,7 @@ export class StewardRuntime {
 		const worktreeMap = worktreeBranches ?? new Map(this.worktreeList().map((rec) => [rec.taskId, rec.branch]));
 		const resolveAssignerLabel = (assigner: string, fallback?: string): string => {
 			if (assigner === "boss") return "boss";
-			if (assigner === "user") return "用户";
+			if (assigner === "user") return "user";
 			if (this.team.members[assigner]) return this.codenameOf(assigner);
 			return fallback || assigner;
 		};

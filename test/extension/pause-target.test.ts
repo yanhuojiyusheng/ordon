@@ -160,7 +160,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 				"唤醒失败的成员必须留下待重试记录",
 			).toBe(true);
 			expect(
-				f.warnings.some((message) => message.includes("恢复成员 w2 失败")),
+				f.warnings.some((message) => message.includes("Restoring member w2 failed")),
 				`应有唤醒失败告警：${f.warnings.join(" | ")}`,
 			).toBeTruthy();
 			console.log(

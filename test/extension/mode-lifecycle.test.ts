@@ -349,7 +349,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			expect(retryRt.hasPausedTasks(), "⑤ 失败待重试时 hasPausedTasks 必须仍为 true").toBe(true);
 			expect(firstResume.resumedMembers.length, `⑤ 首次失败不应计入 resumedMembers：${JSON.stringify(firstResume)}`).toBe(0);
 			expect(firstResume.message.includes("awaiting retry"), `⑤ message 必须如实报出待重试：${firstResume.message}`).toBeTruthy();
-			expect(retryWarnings.some((msg) => msg.includes("已保留待重试")), `⑤ 应发出保留待重试的告警：${JSON.stringify(retryWarnings)}`).toBeTruthy();
+			expect(retryWarnings.some((msg) => msg.includes("kept for retry")), `⑤ 应发出保留待重试的告警：${JSON.stringify(retryWarnings)}`).toBeTruthy();
 
 			// ⑥ 第二次 resume 不得回早退文案，且必须真的再插一次。
 			const secondResume = await retryRt.resumeWork();
@@ -420,7 +420,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			expect(internals(noSessRt).pausedTasks.length === 1 && internals(noSessRt).pausedTasks[0]?.taskId === noSessTask.taskId, `⑧ 无会话恢复失败必须把任务写回暂停快照等重试，实际 ${JSON.stringify(internals(noSessRt).pausedTasks)}`).toBeTruthy();
 			expect(noSessRt.hasPausedTasks(), "⑧ 有待重试任务时 hasPausedTasks 必须仍为 true").toBe(true);
 			expect(noSessFirst.message.includes("awaiting retry"), `⑧ 首轮 message 必须如实报出待重试：${noSessFirst.message}`).toBeTruthy();
-			expect(noSessWarnings.some((msg) => msg.includes("已保留任务快照供重试")), `⑧ 应发出保留快照的告警：${JSON.stringify(noSessWarnings)}`).toBeTruthy();
+			expect(noSessWarnings.some((msg) => msg.includes("the task snapshot is preserved for a retry")), `⑧ 应发出保留快照的告警：${JSON.stringify(noSessWarnings)}`).toBeTruthy();
 			taskInternals(internals(noSessRt).tasks).registerTask = originalRegister;
 			const noSessSecond = await noSessRt.resumeWork();
 			expect(noSessSecond.resumedTasks, `⑧ 第二次 resume 应真正续跑 1 条，实际 ${JSON.stringify(noSessSecond)}`).toBe(1);

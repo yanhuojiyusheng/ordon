@@ -1003,9 +1003,9 @@ it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算�
 			// 锁忙窗口里账本各步都可能在重试耗尽后降级：通用忙提示（task-store）与「未结算」
 			// 收尾提示（runtime-tasks）属于两个类别。这里按类别+上界断言，别把「本单恰一条」
 			// 写成「全局只一条」——后者随锁忙时序抖动。
-			const settleWarnings = warnings.filter((text) => text.includes("未结算"));
+			const settleWarnings = warnings.filter((text) => text.includes("not settled"));
 			const busyWarnings = warnings.filter(
-				(text) => text.startsWith("任务账本") && !text.includes("未结算"),
+				(text) => text.startsWith("task ledger") && !text.includes("not settled"),
 			);
 			expect(
 				busyWarnings.length,
@@ -1023,7 +1023,7 @@ it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算�
 				expectDefined(
 					settleWarnings[0],
 					"前置：settleWarnings[0] 必须存在",
-				).includes("任务 " + id),
+				).includes("Task " + id),
 				`告警要指名工单：${settleWarnings[0]}`,
 			).toBeTruthy();
 			expect(

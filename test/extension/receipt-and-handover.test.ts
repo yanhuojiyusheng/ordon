@@ -812,7 +812,7 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 		await microtaskBoundary();
 		expect(sent.length, `坏账本不得阻断 boss 缓冲回放，实际收到 ${sent.length} 条：${JSON.stringify(sent)}`).toBe(1);
 		expect(idx(sent, 0), `回放正文必须原样：${JSON.stringify(idx(sent, 0))}`).toBe(mergeFollowUpTexts([{ text: "待投回执：账本坏了也要到达" }]));
-		expect(notices.some((notice) => notice.level === "warning" && notice.text.includes("账本") && notice.text.includes("不可读")), `坏账本必须向用户告警恢复已降级：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((notice) => notice.level === "warning" && notice.text.includes("ledger") && (notice.text.includes("unreadable") || notice.text.includes("corrupt"))), `坏账本必须向用户告警恢复已降级：${JSON.stringify(notices)}`).toBeTruthy();
 	} finally {
 		for (const rt of started) {
 			try {
@@ -918,12 +918,12 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		await H(h2, "session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		await microtaskBoundary();
 		expect(sent.length, `坏账本不得阻断回放，实际投出 ${sent.length} 条`).toBe(1);
-		const uiLedger = uiNotices.filter((notice) => notice.text.includes("任务账本"));
-		const loggedLedger = warningBlocks().filter((block) => block.summary.includes("任务账本"));
+		const uiLedger = uiNotices.filter((notice) => notice.text.includes("Task ledger"));
+		const loggedLedger = warningBlocks().filter((block) => block.summary.includes("Task ledger"));
 		expect(uiLedger.length, `坏账本必须先向 UI 告警：${JSON.stringify(uiNotices)}`).toBeGreaterThan(0);
 		expect(loggedLedger.length, `每条 UI 告警恰好落盘一次、日志不得反过来增加 toast：ui=${uiLedger.length}, log=${loggedLedger.length}`).toBe(uiLedger.length);
 		expect(uiLedger.length, `UI 不得重复弹同一告警：${JSON.stringify(uiNotices)}`).toBe(new Set(uiLedger.map((notice) => notice.text)).size);
-		expect(loggedLedger.some((block) => block.summary.includes("中断恢复已跳过") || block.summary.includes("暂按无待恢复任务处理")), `恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(loggedLedger.some((block) => block.summary.includes("skipping orphaned worktree claim cleanup") || block.summary.includes("skipping published-report reconciliation") || block.summary.includes("treating it as no tasks awaiting recovery")), `恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 		expect(loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `告警必须带项目和团队上下文：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 
 		// ---- 阶段 2：同一恢复入口换成 headless 前台，只靠落盘可定位 ----
@@ -939,7 +939,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		expect(sent.length, `headless 下缓冲仍必须恰好回放一次，实际 ${sent.length} 条`).toBe(1);
 		expect(headlessNotices.length, `headless 不得尝试 toast：${JSON.stringify(headlessNotices)}`).toBe(0);
 		const headlessBlocks = warningBlocks().slice(beforeHeadless);
-		expect(headlessBlocks.some((block) => block.summary.includes("任务账本")), `headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`).toBeTruthy();
+		expect(headlessBlocks.some((block) => block.summary.includes("Task ledger")), `headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 		expect(headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `headless 告警也必须可定位到项目与团队：${JSON.stringify(headlessBlocks)}`).toBeTruthy();
 
 		// ---- 阶段 3：扭转到崩溃日志的既有轮转/清理，并验证脱敏与失败隔离 ----

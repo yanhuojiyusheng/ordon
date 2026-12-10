@@ -687,7 +687,7 @@ export class TaskController {
 				void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
 				resumed += 1;
 			} catch (error) {
-				this.host.onWarning(`恢复任务 ${taskId} 失败：${(error as Error).message}`);
+				this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
 			}
 		}
 		return resumed;
@@ -2617,7 +2617,7 @@ export class TaskController {
 				if (bodyRollback.previous === undefined) rmSync(bodyRollback.path, { force: true });
 				else writeTextAtomic(bodyRollback.path, bodyRollback.previous);
 			} catch (error) {
-				this.host.onWarning(`更新任务正文失败，且回滚旧正文失败：${(error as Error).message}`);
+				this.host.onWarning(`Updating the task body failed, and rolling back the old body also failed: ${(error as Error).message}`);
 			}
 		};
 		try {
@@ -2669,7 +2669,7 @@ export class TaskController {
 						unlinkSync(oldBodyPath);
 					} catch (error) {
 						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-							this.host.onWarning(`任务正文已改短，但旧正文清理失败：${(error as Error).message}`);
+							this.host.onWarning(`Task body was shortened, but cleaning up the old body failed: ${(error as Error).message}`);
 						}
 					}
 				},
@@ -3366,7 +3366,7 @@ export class TaskController {
 		try {
 			return this.resumeTasksInner(interrupted);
 		} catch (error) {
-			this.host.onWarning(`任务账本不可读，本轮中断恢复已暂停并保留现场：${(error as Error).message}`);
+			this.host.onWarning(`Task ledger unreadable; interrupted-task recovery is paused for this round with the scene preserved: ${(error as Error).message}`);
 			return 0;
 		}
 	}
@@ -3479,7 +3479,7 @@ export class TaskController {
 		try {
 			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(orphaned);
 		} catch (error) {
-			this.host.onWarning(`任务账本不可读，跳过无主 worktree 认领清理：${(error as Error).message}`);
+			this.host.onWarning(`Task ledger unreadable; skipping orphaned worktree claim cleanup: ${(error as Error).message}`);
 			return;
 		}
 		if (!hasCandidate) return;
@@ -3495,7 +3495,7 @@ export class TaskController {
 				return changed;
 			});
 		} catch (error) {
-			this.host.onWarning(`清理无主 worktree 认领失败，保留现场供下次恢复：${(error as Error).message}`);
+			this.host.onWarning(`Cleanup of orphaned worktree claims failed; the scene is preserved for the next recovery: ${(error as Error).message}`);
 		}
 	}
 
@@ -3521,7 +3521,7 @@ export class TaskController {
 		try {
 			hasPublished = [...readTaskLedger(this.host.paths).values()].some(isReconcilable);
 		} catch (error) {
-			this.host.onWarning(`任务账本不可读，跳过已发布报告对齐：${(error as Error).message}`);
+			this.host.onWarning(`Task ledger unreadable; skipping published-report reconciliation: ${(error as Error).message}`);
 			return;
 		}
 		if (!hasPublished) return;
@@ -3549,7 +3549,7 @@ export class TaskController {
 				return changed;
 			});
 		} catch (error) {
-			this.host.onWarning(`对齐已发布报告失败，保留现场供下次恢复：${(error as Error).message}`);
+			this.host.onWarning(`Reconciling published reports failed; the scene is preserved for the next recovery: ${(error as Error).message}`);
 		}
 	}
 
@@ -3559,7 +3559,7 @@ export class TaskController {
 			// The snapshot is already on disk (it is what woke us up), so here only re-validate and placehold.
 			this.registerTask(taskId, pending, { resume: true });
 		} catch (error) {
-			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
+			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
 			return 0;
 		}
 		try {
@@ -3567,7 +3567,7 @@ export class TaskController {
 		} catch (error) {
 			// No ledger write means no start: drop this registration's in-memory placeholder and leave the snapshot as it is for the next recovery.
 			this.releaseQueueSlot(taskId, pending);
-			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
+			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
 			return 0;
 		}
 		return 1;
@@ -3881,7 +3881,7 @@ export class TaskController {
 						})()
 					: undefined);
 		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
-		if (homeWarning) this.host.onWarning(`${target} 未能驻留部门工作树：${homeWarning}`);
+		if (homeWarning) this.host.onWarning(`${target} could not settle into the department worktree: ${homeWarning}`);
 		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
 		// Read-only analysis ticket (`readOnly: true`): skip sub-department/parallel worktree isolation and the main write lock, allowing several workers of the same department to research read-only in parallel,
 		// with the rack-side read-only guard hard-blocking repository file rewrites (only `.pi/steward/tmp/` design drafts are let through).
@@ -3929,7 +3929,7 @@ export class TaskController {
 		const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
 		if (earlyRefusal !== undefined) {
 			if (!active()) return undefined;
-			this.host.onWarning(`任务 ${taskId} 本轮未执行：${earlyRefusal}`);
+			this.host.onWarning(`Task ${taskId} did not run in this round: ${earlyRefusal}`);
 			return undefined;
 		}
 		this.host.tracker.begin(target, taskId, { resuming: Boolean(prior), startedAt });
@@ -4219,12 +4219,12 @@ export class TaskController {
 				// A failed cleanup of unpublished staged files does not affect recovery semantics.
 			}
 			this.host.onWarning(
-				`任务 ${taskId} 的交付未结算（账本未落盘，reason=${mutation.reason}）${published ? "，报告已发布，待下次恢复重结算" : "，报告未发布"}`,
+				`Task ${taskId} delivery not settled (ledger not persisted, reason=${mutation.reason})${published ? "; report published, to be re-settled on the next recovery" : "; report not published"}`,
 			);
 		} else if (refused !== undefined) {
-			this.host.onWarning(`任务 ${taskId} 的交付未结算：${refused}`);
+			this.host.onWarning(`Task ${taskId} delivery not settled: ${refused}`);
 		} else if (mutation.value && !published) {
-			this.host.onWarning(`任务 ${taskId} 账本已推至待验收，但报告文件发布失败：${reportPath}`);
+			this.host.onWarning(`Task ${taskId} ledger advanced to pending review, but publishing the report file failed: ${reportPath}`);
 		}
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		// The paused record is **not** dropped here: it is the only credential for "this ticket is waiting during the pause", and dropping it would make the summary falsely report
@@ -4402,7 +4402,7 @@ export class TaskController {
 			// only one explicit warning is left, awaiting the dispatcher's retry. Never fall back to the row in this process's memory: that would conjure up a fake
 			// "report received / awaiting review" while nothing at all changed on disk (data from a stale process never counts).
 			this.host.onWarning(
-				`任务 ${taskId} 账本未落盘（reason=${mutation.reason}），本次交付未结算；正式报告未写入，成员会话输出保留在原 session 文件（${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}）。`,
+				`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}).`,
 			);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
@@ -4417,7 +4417,7 @@ export class TaskController {
 			// In-lock verdict: this row no longer belongs to this round (finished/reassigned by another foreground, or the member's generation changed). The wrap-up writes nothing,
 			// only drops this entry's own pending and emits one warning — no report written, no receipt sent, no state pushed; the waiter is still released so it does not idle for an hour in vain.
 			if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
-			this.host.onWarning(`任务 ${taskId} 本轮产出未结算：${refused}`);
+			this.host.onWarning(`Task ${taskId} output for this round was not settled: ${refused}`);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
 				reason: refused,
@@ -4524,7 +4524,7 @@ export class TaskController {
 	/** Before the run starts, the ledger ownership is found changed: warn, drop this entry's placeholder and notify the waiters; never write a result. */
 	private abandonScheduledRun(taskId: string, pending: QueuedTask, reason: string): void {
 		const target = pending.target;
-		this.host.onWarning(`任务 ${taskId} 本轮未执行：${reason}`);
+		this.host.onWarning(`Task ${taskId} did not run in this round: ${reason}`);
 		this.releaseQueueSlot(taskId, pending);
 		this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 			kind: "cancelled",
@@ -4575,7 +4575,7 @@ export class TaskController {
 			if (prepared instanceof OwnershipRefused) {
 				// Ownership was changed by another instance before the run started: wrap up silently (a normal cancellation is caught earlier by `active()`, and that case does not warn).
 				if (!active()) return;
-				this.host.onWarning(`任务 ${taskId} 本轮未执行：${prepared.reason}`);
+				this.host.onWarning(`Task ${taskId} did not run in this round: ${prepared.reason}`);
 				this.releaseQueueSlot(taskId, pending);
 				this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 					kind: "cancelled",
@@ -4724,7 +4724,7 @@ export class TaskController {
 				// A retry is the second real delivery: during the first round's crash another foreground may well have finished/reassigned this ticket, so read once more.
 				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 				if (beforeRetry) {
-					this.host.onWarning(`任务 ${taskId} 本轮未重跑：${beforeRetry}`);
+					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${beforeRetry}`);
 					this.releaseQueueSlot(taskId, pending);
 					this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 						kind: "cancelled",

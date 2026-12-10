@@ -299,7 +299,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 				taskId,
 			) &&
 				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"未结算",
+					"not settled",
 				),
 			`告警必须写清任务 id 与未结算：${warnings[0]}`,
 		).toBeTruthy();

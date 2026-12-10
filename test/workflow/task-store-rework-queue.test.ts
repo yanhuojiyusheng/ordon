@@ -108,7 +108,7 @@ it("task-ledger-persist/I5-成功路径回归：登记落盘时 header 仍是「
 			`成功路径必须有 doneHint：${text}`,
 		).toBeTruthy();
 		expect(
-			!text.includes("未结算") && !text.includes("正文仅为交付内容"),
+			!text.includes("not settled") && !text.includes("正文仅为交付内容"),
 			`成功路径一个字都不许加：${text}`,
 		).toBeTruthy();
 		expect(
@@ -120,7 +120,7 @@ it("task-ledger-persist/I5-成功路径回归：登记落盘时 header 仍是「
 			"登记必须真落盘",
 		).toBe("pending_review");
 		expect(
-			!warnings.some((w) => w.includes("未登记") || w.includes("未结算")),
+			!warnings.some((w) => w.includes("未登记") || w.includes("not settled")),
 			`成功路径不得告警：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 	} finally {

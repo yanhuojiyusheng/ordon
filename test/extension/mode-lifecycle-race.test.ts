@@ -200,7 +200,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		// 失败发生在换代之后：不许把新代染成 interrupted，也不许记旧代重试、发噪音告警。
 		assertNoPauseTrace("恢复失败换代");
 		expect(!resumed2.resumedMembers.includes("w1"), `失败且换代时不得谎报唤醒了 w1：${JSON.stringify(resumed2.resumedMembers)}`).toBeTruthy();
-		expect(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `换代导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
 		// 侧证「无旧代残条」：下一次 resume 不再报待重试，且没有悬空的待恢复项。
 		const again = await runtime.resumeWork();
 		expect(!again.message.includes("awaiting retry") && !again.message.includes("failed to wake"), `换代后不得凭空报待重试：${again.message}`).toBeTruthy();
@@ -232,7 +232,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		expect(gone === null || gone === undefined, `离册后不得给 w1 留状态条目（尤其不得是 interrupted），实际 ${JSON.stringify(gone)}`).toBeTruthy();
 		expect(internals(runtime).retryMembers.size, `离册后不得留重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
 		expect(!resumed3.resumedMembers.includes("w1"), `离册时不得谎报唤醒了 w1：${JSON.stringify(resumed3.resumedMembers)}`).toBeTruthy();
-		expect(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `离册导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `离册导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
 		expect(runtime.hasPausedTasks(), `第三段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
 		runtime.stop();
 	} finally {
@@ -322,7 +322,7 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 		expect(!contexts.some((one) => one.name === "w1" && !one.reanchor && (one.state ?? "").includes("阿一")), `不得把旧代状态块推给新代：${JSON.stringify(contexts)}`).toBeTruthy();
 		// 收尾不留悬空待恢复项，也不误发告警。
 		expect(runtime.hasPausedTasks(), `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
-		expect(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `换代不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		for (const gate of gates) gate.resolve();
@@ -405,7 +405,7 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 		const status = runtime.tracker.get("w1");
 		expect(status === null || status === undefined || (status.state !== "running" && status.state !== "interrupted"), `新代不得被写成 running/interrupted，实际 ${JSON.stringify(status)}`).toBeTruthy();
 		expect(internals(runtime).retryMembers.size, `不得留待重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
-		expect(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `换代窗口不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(!warnings.some((message) => message.includes("Restoring member w1 failed")), `换代窗口不是失败，不该告警：${JSON.stringify(warnings)}`).toBeTruthy();
 		expect(runtime.hasPausedTasks(), `收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
 		runtime.stop();
 	} finally {

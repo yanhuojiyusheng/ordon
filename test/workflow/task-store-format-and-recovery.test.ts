@@ -578,7 +578,7 @@ it("task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返�
 			expect(
 				warnings.some(
 					(message) =>
-						message.includes("本轮中断恢复已暂停") && message.includes("Task ledger is corrupt"),
+						message.includes("interrupted-task recovery is paused") && message.includes("Task ledger is corrupt"),
 				),
 				`${label} 账本必须告警「中断恢复已暂停」且写明损坏：${JSON.stringify(warnings)}`,
 			).toBeTruthy();

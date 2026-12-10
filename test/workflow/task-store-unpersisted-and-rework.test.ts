@@ -129,7 +129,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 			warnings.length,
 			`必须恰一条告警（不刷屏也不双报）：${JSON.stringify(warnings)}`,
 		).toBe(1);
-		const settleWarnings = warnings.filter((text) => text.includes("未结算"));
+		const settleWarnings = warnings.filter((text) => text.includes("not settled"));
 		expect(
 			settleWarnings.length,
 			`必须恰一条「未结算」告警：${JSON.stringify(warnings)}`,
@@ -145,7 +145,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 			expectDefined(
 				settleWarnings[0],
 				"前置：settleWarnings[0] 必须存在",
-			).includes("未落盘"),
+			).includes("not persisted"),
 			`告警必须写明未落盘：${settleWarnings[0]}`,
 		).toBeTruthy();
 		const disk = readTaskLedger(fixture.paths).get(id);
@@ -265,7 +265,7 @@ it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推�
 			).toBe(1);
 			expect(
 				warnings.some(
-					(text) => text.includes("未结算") && text.includes("reason=busy"),
+					(text) => text.includes("not settled") && text.includes("reason=busy"),
 				),
 				`必须告警未结算且带 reason=busy：${JSON.stringify(warnings)}`,
 			).toBeTruthy();

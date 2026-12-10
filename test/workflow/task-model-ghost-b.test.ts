@@ -485,7 +485,7 @@ it("task-model/resume-ledger-fails：真写盘失败时恢复不得执行、不�
 			// 契约 5：写盘失败不许计入成功。
 			expect(resumed, `账本写不进盘时恢复计数必须为 0，实际 ${resumed}（${JSON.stringify(warnings)}）`).toBe(0);
 			expect(warnings.length, `两条失败都应各报一次，实际 ${JSON.stringify(warnings)}`).toBe(2);
-			expect(warnings.every((text) => text.includes("已保留任务快照供重试")), `告警文案要点明可重试：${JSON.stringify(warnings)}`).toBeTruthy();
+			expect(warnings.every((text) => text.includes("the task snapshot is preserved for a retry")), `告警文案要点明可重试：${JSON.stringify(warnings)}`).toBeTruthy();
 			// 契约 1：一条都不许真的跑起来。
 			expect(runs, `账本写不进盘时不得执行任何一条，实际 runTask ${runs} 次`).toBe(0);
 			// 契约 2：无回执、无报告。
