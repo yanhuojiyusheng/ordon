@@ -11,7 +11,7 @@ const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
 		description:
-			"Content to report (markdown; keep a done submission within 300 characters and write only, by the role template, the conclusion, changed files/risks, verification commands and results and open assumptions — never paste raw logs, full diffs or irrelevant statistics; for progress use 1-2 sentences on the milestone)",
+			"Content to report (markdown; keep a done submission within the length limit your role template states — ≤600 characters, ≤200 for reviewer — and write only, by the role template, the conclusion, changed files/risks, verification commands and results and open assumptions; never paste raw logs, full diffs or irrelevant statistics; for progress use 1-2 sentences on the milestone)",
 	}),
 	taskId: Type.Optional(Type.String({ description: "Related task number (from your [TASKS] status block; a done submission binds automatically when you have exactly 1 active ticket, and must be passed explicitly when you hold several parallel tickets)" })),
 	kind: Type.Enum(["progress", "blocker", "done"], {

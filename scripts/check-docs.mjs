@@ -255,7 +255,7 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
 	}
 	assert(
-		/默认委派|交给下属完成|delegate\s+by\s+default/i.test(read("src/prompts/boss.md")),
+		/delegate\s+by\s+default/i.test(read("src/prompts/boss.md")),
 		"src/prompts/boss.md 要写清把执行工作交给下属/默认委派原则",
 	);
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
@@ -582,7 +582,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const bossRules = read("src/prompts/boss.md");
 	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	const managerRules = read("src/prompts/manager.md");
-	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
+	assert(!/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(
 		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
 		"boss 提示词或建制指引要写部门是常驻部门",
@@ -596,12 +596,42 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "boss 与 member 的 talk 工具应标为 model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "talk 工具应具备草案门禁与长度护栏");
 	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task 应默认聚焦 assigned");
-	assert(/within 300 characters|300 字内/.test(read("src/tools/member/report.ts")), "member report 应约束 done 交卷精炼长度");
-	const hireTool = read("src/tools/boss/hire.ts");
-	assert(!/分组名，按任务内容起/.test(hireTool) && !/batch group name/i.test(hireTool), "hire 工具描述不该再把部门说成分组名");
-	assert(/standing (?:functional )?department name|常驻(?:职能)?部门名/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
+	// per-role 长度口径的唯一事实源是 src/prompts/*.md（worker/manager/member ≤600、reviewer ≤200）；
+	// 工具描述必须对齐该口径，不得再写早已作废的 300。
+	const memberReport = read("src/tools/member/report.ts");
 	assert(
-		!read("src/tools/boss/fire.ts").includes("同名再招可以续上") && !read("src/tools/boss/fire.ts").includes("same generation continues"),
+		memberReport.includes("≤600 characters") && memberReport.includes("≤200 for reviewer") && !/within 300 characters/.test(memberReport),
+		"member report 的 done 交卷长度口径要与提示词模板一致（≤600，reviewer ≤200）",
+	);
+	// 文档侧同一口径：README / docs/*.md / src/**/AGENTS.md 都不得再留作废的「300 字」
+	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
+		.trim()
+		.split("\n")
+		.filter((file) => file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md")));
+	const docScopeText = docScope.map(read).join("\n");
+	assert(
+		!/300 字内|300 字|within 300 characters/.test(docScopeText),
+		"README / docs/*.md / src/**/AGENTS.md 不得再把 done 交卷长度写成作废的 300 字（应为 600 字内、reviewer 200 字内）",
+	);
+	const doneBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
+	assert(
+		doneBudgetDocs.filter((doc) => doc.includes("600 字内")).length === doneBudgetDocs.length,
+		"README、docs/TASK-MODEL.md 与 src/tools/member/AGENTS.md 都要写出 600 字内口径",
+	);
+	// rework 上限口径：代码是 REWORK_MAX_CHARS=2400（rack-protocol.ts），文档不得再写成作废的 1200
+	const reworkDocs = [
+		"README.md",
+		...readdirSync(join(root, "docs")).map((name) => `docs/${name}`),
+	].map(read).join("\n");
+	assert(
+		!/限 1200 字内|within 1200 characters/.test(reworkDocs),
+		"文档的 rework_task 正文上限要写 2400 字（不得再留作废的 1200）",
+	);
+	const hireTool = read("src/tools/boss/hire.ts");
+	assert(!/batch group name/i.test(hireTool), "hire 工具描述不该再把部门说成分组名");
+	assert(/standing (?:functional )?department name/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
+	assert(
+		!read("src/tools/boss/fire.ts").includes("same generation continues"),
 		"fire 工具描述不能违背 H3 代次隔离",
 	);
 	const costAgents = read("src/tui/cost/AGENTS.md");
@@ -816,7 +846,10 @@ check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解
 	}
 	assert(readme.includes("squash") && design.includes("squash"), "README 与 DESIGN 应写明根主分支默认 squash 线性单提交策略");
 	assert(readme.includes("dissolve") && design.includes("dissolve"), "README 与 DESIGN 应写明 dept(dissolve) 空壳部门解散能力");
-	assert(!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放"), "src/tools/AGENTS.md 不得再写 create_task/board/note 对 codemode 脚本开放");
+	assert(
+		!/create_task[^.\n]*open[^.\n]*codemode/i.test(toolsAgents),
+		"src/tools/AGENTS.md 不得再写 create_task/board/note 对 codemode 脚本开放",
+	);
 
 	assert(protocol.includes("REWORK_MAX_CHARS = 2400"), "rack-protocol.ts 应保持 REWORK_MAX_CHARS = 2400");
 	assert(protocol.includes('type: "member_rpc"') && protocol.includes('type: "member_rpc_reply"'), "rack-protocol.ts 应定义 member_rpc / member_rpc_reply 同步协议帧");

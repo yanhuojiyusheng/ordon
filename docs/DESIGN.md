@@ -94,8 +94,8 @@
 ```
 [STEWARD ACTIVE team=2 tasks=1]
 [TEAM]
-一级部门（优先派活）: 老周(manager)/docs
-docs下级（由老周统筹）: worker×1
+Departments (assign first): 老周(manager)/docs
+docs reports (coordinated by 老周): worker×1
 [TASKS active=1]
 Current: t-abc1 [active] from=user
   修复 README 里的错字
@@ -136,7 +136,7 @@ Current: t-abc1 [active] from=user
 
 - 暂离时先用 `collectArchive()` 采集运行与排队任务、报告摘要。`stopMemberWork()` 先取消在途登记，再请 rack 停活并确认目录恢复，最后提交名册变化。已取消任务的迟到结果不会再写报告或回执。
 - **归档**：`src/workflow/suspend.ts` 写到 `.pi/steward/archive/<name>-<ISO>.md`，写出人、部门、代号、
-  召回截止、会话文件、停下时手上的活、已出报告；整部门解散多写一份 `dept-<name>-<ISO>.md`。
+  `Recall deadline`、`Session file`、`Work in hand at suspension`、`Reports produced`；整部门解散多写一份 `dept-<name>-<ISO>.md`。
 - **召回窗口**：`Team.recalls: RecallEntry[]` 存整份 `Member` 快照 + `firedAt` / `deadline`。
   存快照而不是只存名字，是因为召回要恢复的是**同一个人**（原代号、原角色、原部门、同一份会话文件）；
   只留名字等于重招一个新人。截止点按实际时间算，随项目保存，重启后 `start()` 里 `expireRecalls()` 再判一次。
