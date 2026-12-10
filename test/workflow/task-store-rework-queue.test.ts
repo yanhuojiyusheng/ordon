@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：返工入队、队尾合并与隔离目录切换。
+ * Domain B (`task-ledger-persist`): rework enqueueing, queue-tail merging and isolated dir switching.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync } from "node:fs";
@@ -131,7 +131,7 @@ it("task-ledger-persist/I5-成功路径回归：登记落盘时 header 仍是「
 it("task-ledger-persist/F1-自检：TaskStore 直连的锁忙降级不重放回调（回调只可能在成功那次执行一次）", async () => {
 	const fixture = freshProject("ledger-store-once");
 	const paths = stewardPaths(fixture.dir);
-	// 先写一条真实工单，确保 store 的初始内存态非空。
+	// Write one real order first so the store's initial in-memory state is not empty.
 	seedLedger(paths, [
 		{
 			taskId: "t-seed",
@@ -173,7 +173,7 @@ it("task-ledger-persist/F1-自检：TaskStore 直连的锁忙降级不重放回�
 	} finally {
 		await lock.release();
 	}
-	// 锁释放后下一次 mutate 执行一次并落盘；内存与磁盘收敛一致。
+	// After releasing the lock the next mutate runs once and persists; memory and disk converge.
 	store.mutate((tasks, markDirty) => {
 		calls += 1;
 		tasks.delete("t-seed");
@@ -185,14 +185,14 @@ it("task-ledger-persist/F1-自检：TaskStore 直连的锁忙降级不重放回�
 		"锁释放后删除必须落盘",
 	).toBeTruthy();
 	expect(!store.records.has("t-seed"), "内存必须与盘一致").toBeTruthy();
-	// 立刻 reload：读到的仍是磁盘态（没有幽灵任务，也没有回滚不掉的抹除）。
+	// Reload immediately: it still reads the disk state (no ghost task, and no erasure that cannot be rolled back).
 	store.reload(true);
 	expect(
 		!store.records.has("t-seed") && readTaskLedger(paths).size === 0,
 		"reload 后内存与磁盘一致",
 	).toBeTruthy();
 });
-// ---------------------------------------------------------------- D4/D5. 真写失败下的返工（隔离 / 非隔离）
+// ---------------------------------------------------------------- D4/D5. rework under a real write failure (isolated / non-isolated)
 
 it("task-ledger-persist/D4-隔离返工真写失败：talk 显式失败、不切 worktree 也不起回合，恢复后同 taskId 重试才落盘并投递", async () => {
 	const fixture = freshGitProject("ledger-rework-writefail-wt");
@@ -274,7 +274,7 @@ it("task-ledger-persist/D4-隔离返工真写失败：talk 显式失败、不切
 		} finally {
 			cleanup();
 		}
-		// 恢复后同一个 taskId 重试才允许返工。
+		// Only a retry of the same taskId after recovery may rework.
 		const again = await rt.reworkTask(
 			"boss",
 			taskId,
@@ -398,7 +398,7 @@ it("task-ledger-persist/D5-非隔离返工真写失败：talk 显式失败、不
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- A3. 激活与入队之间的竞态
+// ---------------------------------------------------------------- A3. race between activation and enqueue
 
 it("task-ledger-persist/A3-竞态：insert 等待期间该行被他台结单 → talk 显式失败、绝不重建行、已投出的那条不再说「未发出」", async () => {
 	const fixture = freshProject("ledger-queue-race");
@@ -412,8 +412,8 @@ it("task-ledger-persist/A3-竞态：insert 等待期间该行被他台结单 →
 	);
 	stubPool(rt);
 	const observations = observeDelivery(rt);
-	// 隔离返工的入队已经同步到锁内提交那一刻（第一个 `await` 之前），这一窗口只剩「insert 驱动」那条路：
-	// 非写成员的排队返工先 insert 一条、插入期间他台结单 —— 复核必须显式失败，且不得把行重建回来。
+	// The enqueue of isolated rework is already synced to the in-lock commit instant (before the first `await`), so that window only leaves the "insert to drive it" path:
+	// a non-write member's queued rework inserts a row first and another foreground settles during the insert — the re-check must fail explicitly and must not rebuild the row.
 	const headGate = Promise.withResolvers();
 	rt.pool.runTask = async () => {
 		await headGate.promise;
@@ -453,7 +453,7 @@ it("task-ledger-persist/A3-竞态：insert 等待期间该行被他台结单 →
 		rt.tasks.reloadAssignedTasks();
 		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 		await insertEntered.promise;
-		// 他台结单：把整份账本换空（这就是另一个前台删掉这一行的效果）。
+		// Another foreground settles: swap the whole ledger empty (that is what deleting this row from another foreground looks like).
 		writeTaskLedger(fixture.paths, new Map());
 		insertRelease.resolve();
 		const result = await talk;
@@ -496,7 +496,7 @@ it("task-ledger-persist/I6b-锁内改派：reload 看到的旧派活人不作数
 	]);
 	saveTeam(fixture.paths, fixture.team);
 	const taskId = "t-20261203160000-assigner-swap";
-	// reload 那一刻盘上是旧派活人 m_fix（= upOf(w1)），差别只可能来自锁内那次改写。
+	// At reload time the disk holds the old dispatcher m_fix (= upOf(w1)); the difference can only come from that in-lock rewrite.
 	seedLedger(fixture.paths, [
 		noopRow(fixture.paths, {
 			taskId,
@@ -525,7 +525,7 @@ it("task-ledger-persist/I6b-锁内改派：reload 看到的旧派活人不作数
 	rt.tasks.reloadAssignedTasks = (force) => {
 		realReload(force);
 		if (reloads++ === 0) {
-			// 另一前台在锁内把这一单改派给审查部：之后 reload 出来的就是新派活人。
+			// Another foreground reassigns this order to the review department inside the lock: the reload afterwards therefore shows the new dispatcher.
 			seedLedger(fixture.paths, [
 				noopRow(fixture.paths, {
 					taskId,
@@ -729,7 +729,7 @@ it("task-ledger-persist/D7-原轮仍在跑时打回：只改 state/reportedDone�
 			rt.pending.has(taskId),
 			"前置：原回合必须还在本进程 pending 里",
 		).toBeTruthy();
-		// 成员先 report(done) 而回合还没结束：账本进 pending_review，pending 仍在且已 started。
+		// The member calls report(done) while the round has not ended: the ledger goes to pending_review, pending still exists and is already started.
 		const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -853,7 +853,7 @@ it("task-ledger-persist/D8-真 active 的隔离工单追加指令：仍进该任
 		expect(rt.pool.memberDir("w1"), "前置：首轮结束后成员应已复位主目录").toBe(
 			undefined,
 		);
-		// 造「另一前台还在跑这条真 active 隔离单」：账本回 active（带一份别台的 run 快照）、本进程没有它的 pending。
+		// Fake "another foreground is still running this real active isolated order": the ledger returns to active (carrying that side's run snapshot) while this process has no pending for it.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		expect(row, "前置：账本里应有这条").not.toBe(undefined);
@@ -872,8 +872,8 @@ it("task-ledger-persist/D8-真 active 的隔离工单追加指令：仍进该任
 			!rt.pending.has(taskId),
 			"前置：本进程不能有它的 pending（等价另一前台在跑）",
 		).toBeTruthy();
-		// 这一轮 talk 自己那次 mutate 之后立刻抓一帧：新回合接手时会合法地重写 run，
-		// 所以「talk 不许改 run/generation/state」只能在它自己那次 mutation 上验证。
+		// Capture one frame right after this talk's own mutate: a new round may legitimately rewrite run when taking over,
+		// so "talk may not change run/generation/state" can only be verified on its own mutation.
 		const talkSnapshots: LedgerRow[] = [];
 		const realMutate = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
 		rt.tasks.mutateAssignedTasks = (fn, opts) => {
@@ -906,7 +906,7 @@ it("task-ledger-persist/D8-真 active 的隔离工单追加指令：仍进该任
 			ownMutation,
 			`talk 必须至少落一次账本 mutate：${JSON.stringify(talkSnapshots)}`,
 		).not.toBe(undefined);
-		// R4：切回 worktree 之前必须把 run 对齐到这次要跑的那一轮（否则会留下「账本说 active 但没有 run」）。
+		// R4: align run to the round about to run before switching back to the worktree (otherwise it leaves "ledger says active but no run").
 		expect(
 			expectDefined(ownMutation, "前置：ownMutation 必须存在").state,
 			`切目录返工后账本必须仍是 active：${JSON.stringify(ownMutation)}`,
@@ -925,7 +925,7 @@ it("task-ledger-persist/D8-真 active 的隔离工单追加指令：仍进该任
 				).includes("把日志也补上"),
 			`run.reworkPrompt 必须带上这次追加的正文：${JSON.stringify(expectDefined(ownMutation, "前置：ownMutation 必须存在").run?.reworkPrompt)}`,
 		).toBeTruthy();
-		// E4：R4 非 merge（新建 pending 切目录）必须走 `schedule`，run 正文就是这次 talk，不许退化成 defer。
+		// E4: R4 non-merge (new pending switching directory) must take `schedule`, with this talk as the run body, never degrading to defer.
 		expect(
 			expectDefined(ownMutation, "前置：ownMutation 必须存在").run
 				?.reworkPrompt,

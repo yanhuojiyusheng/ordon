@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：v1 旧快照 state 口径与结单结算。
+ * Domain B (`task-ledger-persist`): the v1 legacy snapshot's state semantics and finish settlement.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -41,8 +41,8 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	const rackView = () =>
 		readMemberTasksFromDisk(fixture.paths.root, "w1", "worker");
 
-	// 同一磁盘快照的起点：v2 主表只剩 t-live，v2 头已记账 {t-del,t-live}（= 前台 finish 删掉 t-del 后的状态），
-	// 旧包里 t-del 与 t-live 都还在（= 没被清掉的保留旧包）。
+	// Start of the same disk snapshot: the v2 main table holds only t-live, and the v2 header already records {t-del,t-live} (= the state after the foreground's finish removed t-del),
+	// both t-del and t-live are still in the legacy package (= a retained legacy package that was never cleared).
 	const deletedId = "t-del";
 	const liveId = "t-live";
 	const newId = "t-new";
@@ -69,7 +69,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		"utf8",
 	);
 
-	// ---- 态①：A(t-del) 已删除、旧包仍保留 → 前台不列、rack 不得复活。
+	// ---- State 1: A(t-del) is deleted while the legacy package is still retained → the foreground must not list it and the rack must not resurrect it.
 	const front1 = await openSnapshotFront(fixture.dir, "sess-auth-1");
 	expect(
 		!front1.text.includes(deletedId),
@@ -90,7 +90,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	).toBeTruthy();
 	await stopSnapshotFront(front1);
 
-	// ---- 态②：旧包读到一半坏掉（用户修好后）再读 → 只报一次读不出来，修好后两侧仍不复活 t-del。
+	// ---- State (2): the legacy package breaks halfway through a read and is read again after the user fixed it => "cannot read" is reported once, and once fixed neither side revives t-del.
 	writeFileSync(
 		fixture.paths.assignedTasks,
 		'{ "version": 1, "tasks": [ { "taskId": "t-del", "tar',
@@ -144,7 +144,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	).toBeTruthy();
 	await stopSnapshotFront(front2b);
 
-	// ---- 态③：旧包新增一条「从未迁入」的 t-new → 两侧都必须迁入（旧包只补名单之外的行）。
+	// ---- State (3): the legacy package gains one row never migrated, t-new => both sides must migrate it (the package only fills rows outside the known list).
 	writeFileSync(
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
@@ -173,7 +173,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	).toBeTruthy();
 	await stopSnapshotFront(front3);
 
-	// ---- 态④：主格式与旧包同存且旧包有非法行 → 有效行两侧可见 + 各一次诊断，t-del 仍不复活。
+	// ---- State (4): main format and legacy package coexist with illegal package rows => valid rows visible on both sides plus one diagnostic each, and t-del still does not revive.
 	writeFileSync(
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
@@ -216,8 +216,8 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		`态④ rack 侧仍须给旧包非法行诊断：${rack4}`,
 	).toBeTruthy();
 
-	// ---- 写侧之后再读（模拟重启）：前台写盘（含已迁移名单）后再被手工放回同一份旧包，
-	// 重启后的前台与 rack 都必须「不复活 t-del、不丢刚迁入的 t-new」。
+	// ---- Read after the write side (simulating a restart): after the foreground persists (including the migrated list) the same legacy package is put back by hand,
+	// and both the restarted foreground and the rack must "not revive t-del, not lose the just-migrated t-new".
 	const mutation = front4.rt.taskStore.mutate((tasks, markDirty) => {
 		const live = tasks.get(liveId);
 		if (live) live.title = "写侧改动";
@@ -244,7 +244,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	).toBeTruthy();
 	await stopSnapshotFront(front4);
 
-	// 手工把旧包放回（模拟「旧包没清掉/被恢复」）：已迁移名单里的 t-del 仍不得复活。
+	// Put the legacy package back by hand (simulating "the package was not cleaned up / was restored"): t-del on the migrated list still must not revive.
 	writeFileSync(
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
@@ -306,7 +306,7 @@ it("task-ledger-persist/G1-v1 主快照带合法 state（active/queued/pending_r
 		side.warnings.length,
 		`G1 合法 v1 快照不得有告警：${JSON.stringify(side.warnings)}`,
 	).toBe(0);
-	// 前台：v1 快照的 queued / pending_review 必须与 rack 同口径出现（不得被 lift 成 active）。
+	// Foreground: a v1 snapshot's queued / pending_review must appear exactly as the rack sees it (never lifted to active).
 	expect(
 		firstText(side.bossRes.content).includes("t-v1-queued") &&
 			firstText(side.bossRes.content).includes("[queued]"),
@@ -404,16 +404,16 @@ it("task-ledger-persist/G3-v1 主快照缺省 state：两侧都归一为 active 
 		`G3 缺省 state 属兼容，不得告警：${JSON.stringify(side.warnings)}`,
 	).toBe(0);
 });
-// ---------------------------------------------------------------- F9/F9b：复核 P2（前台 `settledTaskIds` + rack 镜像）的两侧断言
+// ---------------------------------------------------------------- F9/F9b: assertions on both sides for review P2 (foreground `settledTaskIds` + rack mirror)
 
-// 复核 P2（归属小奚 `settledTaskIds` 读侧防复活，本用例另加 rack 镜像与写后复读）：与实现方 M9 用例相互独立的断言。
-// 基线 3933738 上本用例红（两侧都把 `t-closed` 列回来）；P2（1ab6111 + rack 镜像）上全绿。
+// Review P2 (owned by Xiao Xi: `settledTaskIds` prevents resurrection on the read side; this case adds the rack mirror and a post-write re-read): assertions independent of the implementer's M9 cases.
+// This case is red at baseline 3933738 (both sides list `t-closed` again) and green on P2 (1ab6111 + rack mirror).
 it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时，结单/停活历史里的旧包残留首读不得复活，合法行照常迁入、主账本权威，写盘后再读两侧口径一致（前台+rack）", async () => {
 	const fixture = freshProject("legacy-headless");
 	buildTeam(fixture);
 	const rackView = () =>
 		readMemberTasksFromDisk(fixture.paths.root, "w1", "worker");
-	// 旧版正常路径的合成现场：主账本 v2 写成功、旧包清理失败被吞、历史已记结单/停活，且 v2 头**没有** legacyMigrated。
+	// Synthesized scene of the old normal path: main ledger v2 written successfully, the legacy cleanup failure swallowed, history recorded settle/fire, and the v2 header does **not** carry legacyMigrated.
 	const closedId = "t-closed";
 	const stoppedId = "t-stopped";
 	const liveId = "t-live";
@@ -477,8 +477,8 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 		]),
 		"utf8",
 	);
-	// 历史：`t-closed`（done）、`t-stopped`（stopped）、`t-live` 的旧 done（主账本仍权威），
-	// 外加 `t-legit` 的 `outcome:"active"` 与 `t-nocreated` 的缺 outcome 行（非终结/畸形，不算证据）。
+	// History: `t-closed` (done), `t-stopped` (stopped), the old done of `t-live` (the main ledger is still authoritative),
+	// plus `t-legit`'s `outcome:"active"` and `t-nocreated`'s row missing outcome (non-terminal/malformed, no evidence).
 	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
 	const historyLine = (rec: Record<string, unknown>) =>
 		`${JSON.stringify({ version: 1, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "阿岩", department: "修复部", text: "", durationMs: 1, closedBy: "boss", closedByLabel: "boss", ...rec })}\n`;
@@ -502,7 +502,7 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 				createdAt: liveAt,
 				finishedAt: liveAt + 60_000,
 			}) +
-			// 非终结/畸形历史行（`t-legit` outcome:"active"、`t-nocreated` 缺 outcome）不得把有效旧单隐去。
+			// Non-terminal/malformed history rows (`t-legit` outcome:"active", `t-nocreated` missing outcome) must not hide a valid legacy order.
 			historyLine({
 				taskId: legitId,
 				outcome: "active",
@@ -541,14 +541,14 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 		}
 	};
 
-	// (c) 首次读取、尚未发生任何前台写盘：两侧都不得复活。
+	// (c) First read, no foreground write has happened yet: neither side may revive.
 	await assertBothSides("sess-headless-1", "首读");
-	// 读侧只解释不删包：旧包字节必须原样留着，留给写侧一次性清理。
+	// The read side only interprets, never deletes the package: the legacy bytes must stay verbatim for the write side to clean up in one go.
 	expect(
 		existsSync(fixture.paths.assignedTasks),
 		"首读不得删除保留的旧包",
 	).toBeTruthy();
-	// (c) 同一快照做一次前台写盘（带读凭据）后再读：两侧仍不复活、未迁入新行仍照常迁入并被记为已迁移。
+	// (c) One foreground write (carrying read credentials) on the same snapshot, then read again: neither side revives, unmigrated rows still migrate and are recorded as migrated.
 	const store = new TaskStore(fixture.paths);
 	store.load();
 	store.mutate((tasks, markDirty) => {
@@ -570,8 +570,8 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 	).toBeTruthy();
 	await assertBothSides("sess-headless-2", "写后");
 });
-// 500 行压缩盲区：结单记录已被历史压缩裁掉时，读侧再无可识别证据 —— 行为只能是「退回从未迁入、可见」，
-// 既不隐去也不删旧包（丢活比多列一条严重）。P2 的注释与实现都按这一口径，本用例把它锁成契约。
+	// The 500-line compaction blind spot: once the settle record has been trimmed from history the read side has no recognizable evidence left — the only behaviour is "fall back to never-migrated, visible",
+	// neither hiding it nor deleting the package (losing work is worse than listing one extra row). P2's comment and implementation follow that rule, and this case locks it as the contract.
 it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压缩裁掉后两侧都退回可见，不隐去也不删旧包", async () => {
 	const fixture = freshProject("legacy-trimmed");
 	buildTeam(fixture);
@@ -590,7 +590,7 @@ it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压�
 		]),
 		"utf8",
 	);
-	// 历史只剩 600 条无关行：`t-trimmed` 的结单记录早被 `MAX_TASK_HISTORY` 压缩裁掉。
+	// History holds only 600 unrelated rows: `t-trimmed`'s settle record was trimmed by `MAX_TASK_HISTORY` long ago.
 	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
 	const fillers = [];
 	for (let i = 0; i < 600; i += 1) {
@@ -644,7 +644,7 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 	const doneFiles = prefixes.map((prefix) =>
 		join(fixture.dir, `done-${prefix}`),
 	);
-	// 探针用 spawnProbe（strip-types 直跑 src 源码）起，子进程登记到 fixture 的 afterEach 回收。
+	// The probe is started via spawnProbe (running src sources under strip-types); the child is registered with the fixture's afterEach cleanup.
 	const children = prefixes.map((prefix, index) => {
 		const probe = spawnProbe(probeScript("mutate-rows.probe.ts"), {
 			args: [
@@ -660,7 +660,7 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 		);
 		return { child: probe.child, exit };
 	});
-	// 父进程在同窗口里反复读改写自己那一行：每次都必须基于锁内最新盘面，不能覆盖子进程刚插入的行。
+	// The parent repeatedly reads and rewrites its own row in the same window: every write must rest on the latest state inside the lock and never overwrite a row the child just inserted.
 	for (let round = 0; round < 12; round += 1) {
 		store.mutate((tasks, markDirty) => {
 			const rec = tasks.get(baseId);
@@ -669,7 +669,7 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 		});
 		await new Promise((resolve) => setTimeout(resolve, 3));
 	}
-	// 子进程必须在上限内退出：拿不到锁就重试，卡死会把整个域拖到用例超时。
+	// The child must exit within the time limit: it retries when the lock is unavailable, and hanging would drag the whole domain to the case timeout.
 	const exits = (await Promise.race([
 		Promise.all(children.map((entry) => entry.exit)),
 		new Promise((resolve) => setTimeout(() => resolve("timeout"), 40_000)),
@@ -766,7 +766,7 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 			`旧未起跑轮结算不得清掉同名工单新排队轮的 run：${JSON.stringify(afterQueued?.run)}`,
 		).toBe(200);
 
-		// 若新一轮已起跑（run.started 已写），旧未起跑轮更不得清掉它。
+		// If the new round has already started (run.started written), an old unstarted round certainly must not clear it.
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(taskId);
 			if (rec?.run) rec.run.started = { at: 300 };
@@ -894,7 +894,7 @@ it("task-ledger-persist/L3-update_task 返工落地后账本读坏：识别 Task
 		}),
 	);
 	stubPool(rt);
-	// 在 reworkTask 刚结算完立刻破坏 tasks.json，验证 updateTask 不再被吞错的 reloadAssignedTasks 骗过。
+	// Break tasks.json right after reworkTask has just settled, verifying updateTask is no longer fooled by the swallowing reloadAssignedTasks.
 	const origRework = rt.tasks.reworkTask.bind(rt.tasks);
 	rt.tasks.reworkTask = async (...args) => {
 		const res = await origRework(...args);

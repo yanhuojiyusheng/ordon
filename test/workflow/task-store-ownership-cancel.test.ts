@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：归属校验、取消与越级回执。
+ * Domain B (`task-ledger-persist`): ownership checks, cancellation and cross-level receipts.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -78,13 +78,13 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 			},
 		]);
 		rt.tasks.reloadAssignedTasks();
-		// 返工那一轮：先让成员「交卷」，再卡住等外部 abort（正是 `settleDeliveredReport` 的入口条件）。
+		// The rework turn: let the member "hand in" first, then block waiting for an external abort (exactly the entry condition of `settleDeliveredReport`).
 		const roundEntered = Promise.withResolvers();
 		const holdRound = Promise.withResolvers();
 		releaseRound = () => holdRound.resolve();
 		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
 			roundEntered.resolve();
-			// 交卷：走真实事件通道，账本写下 `reportedDone` + `lastReportText`。
+			// Hand-in: goes through the real event channel, and the ledger records `reportedDone` + `lastReportText`.
 			expectDefined(
 				poolInternals(rt.pool).eventHandlers?.[0],
 				"前置：pool 必须先 start",
@@ -105,7 +105,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 			});
 			return failedOutcome("cancelled");
 		};
-		// 起跑（不 await 整轮）：这一轮要等我们在外部 abort 之后才收尾。
+		// Kick off (without awaiting the whole turn): this turn only winds down after we abort it from outside.
 		void rt.tasks.queueTask(
 			taskId,
 			looseQueuedTask<QueuedTask>({
@@ -120,7 +120,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 			reportFile(fixture.paths, taskId),
 		);
 		await roundEntered.promise;
-		// 报告此刻还不存在（`report(done)` 只记账本，写盘在收尾里）。
+		// The report does not exist yet at this point (`report(done)` only records in the ledger; the write happens during teardown).
 		const reportPath = reportFile(fixture.paths, taskId);
 		expect(
 			!existsSync(reportPath),
@@ -129,7 +129,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 		const placeHolder = "别台结算写入的报告正文";
 		writeFileSync(reportPath, placeHolder, "utf8");
 		const bytesBefore = readFileSync(reportPath);
-		// 另一个前台锁内改派（target/assigner/run 全换），随后本进程才因 abort 进入 `settleDeliveredReport`。
+		// The other foreground reassigns under the lock (target/assigner/run all swapped), and only then does this process enter `settleDeliveredReport` because of the abort.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		row.target = "w2";
@@ -224,7 +224,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		const holdRound = Promise.withResolvers();
 		releaseRound = () => holdRound.resolve();
 		const cancel = new AbortController();
-		// pauseWork 会先同步 abort 当前任务再等运行中 Promise 落地；接到 abort 即放行，避免把 10s 兜底超时耗满。
+		// pauseWork aborts the current task synchronously first and then waits for the running promise to land; release as soon as abort arrives so the 10s fallback timeout is not exhausted.
 		cancel.signal.addEventListener(
 			"abort",
 			() => expectDefined(releaseRound, "前置：releaseRound 必须已赋值")(),
@@ -234,7 +234,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		);
 		rt.pool.runTask = async (_name, _text, _timeout, signal) => {
 			roundEntered.resolve();
-			// 交卷走真实入口 `delivery.deliverReport`（`pool.eventHandlers` 只有 `start()` 之后才有）。
+			// Delivery goes through the real entry point `delivery.deliverReport` (`pool.eventHandlers` only exists after `start()`).
 			rt.delivery.deliverReport(memberOf(rt.team, "w1"), {
 				kind: "report",
 				generation: 1,
@@ -252,7 +252,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 			});
 			return failedOutcome("cancelled");
 		};
-		// 起跑（不 await 整轮）：这一轮要等我们把项目锁占住之后才收尾。
+		// Start (without awaiting the whole round): this round wraps up only after we hold the project lock.
 		void rt.tasks.queueTask(
 			taskId,
 			looseQueuedTask<QueuedTask>({
@@ -273,13 +273,13 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		).toBeTruthy();
 		writeFileSync(reportPath, "别台结算写入的报告正文", "utf8");
 		const bytesBefore = readFileSync(reportPath);
-		// 另一个前台真持 `state.sqlite` 的 EXCLUSIVE 锁：本进程的结账 mutate 会重试到预算耗尽。
+		// Another foreground really holds `state.sqlite`'s EXCLUSIVE lock: this process's settle mutate retries until the budget is spent.
 		holder = await holdLockElsewhere(fixture.paths);
 		expect(holder.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
 		const rowBefore = JSON.stringify(readTaskLedger(fixture.paths).get(taskId));
 		warnings.length = 0;
 		inserts.length = 0;
-		// 走 `pauseWork` 暂停这一轮（与 E30 同一入口）：abort 之后收尾才会进 `settleDeliveredReport`。
+		// Pause this round through `pauseWork` (the same entry as E30): only after the abort does wrapping up reach `settleDeliveredReport`.
 		await rt.pauseWork("E31 暂停");
 		releaseRound();
 		await rt.settlePending(12000);
@@ -365,8 +365,8 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 				reportKind: "done",
 				text: "结论：交付正文 v1",
 			});
-			// 等外部 abort（或测试收尾）：`pauseWork` 会 abort 这一轮，这里必须能被 abort 唤醒，
-			// 否则 `pauseWork` 等回合收尾、回合等测试放闸 —— 互锁。
+			// Wait for an external abort (or test teardown): `pauseWork` aborts this round, and it must be woken by that abort,
+			// otherwise `pauseWork` waits for the round to wrap up while the round waits for the test to open the gate — a deadlock.
 			await Promise.race([
 				holdRound.promise,
 				new Promise((resolve) => {
@@ -376,8 +376,8 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 					});
 				}),
 			]);
-			// 窗口就在这里：回合已经 abort、还没回到收尾里的那次 mutate —— 另一个前台此刻锁内改派。
-			// `writeTaskLedger` 是同步的，正好可以在同一个 tick 里把「取锁前」这个瞬间钉死。
+			// The window is right here: the round is aborted but the wrapping-up mutate has not run yet — another foreground reassigns inside the lock now.
+			// `writeTaskLedger` is synchronous, so the "before taking the lock" instant can be pinned inside the same tick.
 			const ledger = readTaskLedger(fixture.paths);
 			const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 			expectDefined(row, "前置：row 必须存在").target = "w2";
@@ -470,7 +470,7 @@ it("task-ledger-persist/E24-执行期改派：开跑前发现盘上已改派 →
 		const fence = fenceSyncMemberContext(rt);
 		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
 		await fence.entered;
-		// 执行期窗口：另一个前台在锁内把这一单改派给 w2（并把状态翻回待验收）。
+		// Execution-time window: another foreground reassigns this order to w2 inside the lock (and flips the state back to awaiting review).
 		const beforeText = readTaskLedger(fixture.paths).get(
 			taskId,
 		)?.lastReportText;
@@ -548,7 +548,7 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 	rt.options.onWarning = (message) => warnings.push(message);
 	const observations = observeDirs(rt);
 	try {
-		// 早处：`syncMemberContext` 栅栏（`prepareTaskWorkspace` 还没做完副作用）时取消。
+		// Early stage: cancel while the `syncMemberContext` barrier is still active (`prepareTaskWorkspace` has not finished its side effects).
 		const earlyId = "t-20261203180000-cancel-early";
 		appendLedger(fixture.paths, [
 			{
@@ -573,11 +573,11 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 		warnings.length = 0;
 		const fence = fenceSyncMemberContext(rt);
 		const earlyCancel = new AbortController();
-		// finishTask(cancelled) 先改写账本并同步 abort，再等在途 Promise 收尾；接到 abort 后立即放行栅栏，免耗 5s 兜底等待。
+		// finishTask(cancelled) rewrites the ledger and aborts synchronously first, then waits for the in-flight promise; release the barrier on abort to avoid the 5s fallback wait.
 		earlyCancel.signal.addEventListener("abort", () => fence.release(), {
 			once: true,
 		});
-		// 不 await：`queueTask` 返回的是整轮收尾的链，而这一轮正被下面的栅栏卡住 —— await 会自锁。
+		// No await: `queueTask` returns the chain that wraps up the whole round, and this round is currently stuck at the barrier below — awaiting would self-lock.
 		void rt.tasks.queueTask(
 			earlyId,
 			looseQueuedTask<QueuedTask>({
@@ -607,7 +607,7 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 			`正常取消不得冒归属告警：${JSON.stringify(warnings)}`,
 		).toBe(0);
 
-		// 晚处：先起跑（`setMemberDir` 之后的窗口），再取消。
+		// Late stage: start first (the window after `setMemberDir`), cancel afterwards.
 		const lateId = "t-20261203180000-cancel-late";
 		const runGate = Promise.withResolvers();
 		const lateCancel = new AbortController();
@@ -709,7 +709,7 @@ it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复�
 			readTaskLedger(fixture.paths).get(created.taskId)?.state,
 			"普通首跑必须正常结算",
 		).toBe("pending_review");
-		// resume 路径：pending 不带 `reworkPrompt`（恢复不是返工），一律放行。
+		// Resume path: pending without `reworkPrompt` (a resume is not rework) is always delivered.
 		const resumeId = "t-20261203130000-resume-compat";
 		seedLedger(fixture.paths, [
 			{
@@ -781,7 +781,7 @@ it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail close
 			},
 		]);
 		rt.tasks.reloadAssignedTasks();
-		// 把账本截断成坏 JSON：`reloadAssignedTasks()` 会沿用内存快照，只有权威读才会发现。
+		// Truncate the ledger into broken JSON: `reloadAssignedTasks()` reuses the in-memory snapshot, so only an authoritative read notices.
 		const good = readFileSync(fixture.paths.tasks);
 		writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
 		const broken = ledgerBytes(fixture.paths);
@@ -812,4 +812,4 @@ it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail close
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- E33/E34. 跨 `await syncMemberContext` 的误投递（投前必须重读权威账本）
+// ---------------------------------------------------------------- E33/E34. misdelivery across `await syncMemberContext` (the authoritative ledger must be re-read before delivery)

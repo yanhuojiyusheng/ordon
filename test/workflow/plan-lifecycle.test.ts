@@ -27,7 +27,7 @@ import {
 	join,
 } from "node:path";
 
-/** 旧 `.mjs` 域用手写假对象驱动扩展与工具；迁移期只放宽结构类型，断言与用例标题一律不放宽。 */
+/** The old `.mjs` domain drove the extension and tools with hand-written fake objects; only the structural types were relaxed during migration — assertions and case titles never are. */
 type Handler = (...args: unknown[]) => unknown;
 type ToolResult = { isError?: boolean; content: Array<{ text?: string }>; details?: { taskId?: string; target?: string } };
 type ToolLike = { name: string; parameters: { properties: Record<string, unknown> }; execute: (...args: unknown[]) => Promise<ToolResult> };
@@ -52,7 +52,7 @@ it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 pl
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		// 未建根任务前调 plan 直接报错，不产生脏记录
+		// Calling plan before any root task exists errors out immediately and leaves no dirty record
 		const noRoot = runtime.updatePlan("boss", {
 			steps: [
 				{ title: "步骤一", status: "pending" },
@@ -66,7 +66,7 @@ it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 pl
 			verify: "pnpm unit",
 		});
 
-		// 非法 plan（双 in_progress）不污染原快照
+		// An illegal plan (two in_progress) does not pollute the original snapshot
 		const bad = runtime.updatePlan("boss", {
 			steps: [
 				{ title: "步骤一", status: "in_progress" },
@@ -75,7 +75,7 @@ it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 pl
 		});
 		expect(!bad.ok && runtime.bossActivePlan() === undefined, "非法 plan 不得污染账本").toBeTruthy();
 
-		// 合法 plan 写入账本且不因漏打勾阻断结单，结单时自动将 ## Plan 写入报告
+		// A valid plan is written to the ledger, does not block settling when checkmarks are missing, and block ## Plan is written into the report at settle time
 		const good = runtime.updatePlan("boss", {
 			note: "核心改造完成",
 			steps: [
@@ -131,7 +131,7 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 		});
 		const leafV1 = sm.getLeafId();
 
-		// 推进到第二步并记入新分支节点
+		// Advance to step two and record into a new branch node
 		runtime.updatePlan("boss", {
 			note: "二版",
 			steps: [
@@ -146,7 +146,7 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 		});
 		expect(runtime.bossActivePlan()?.plan.steps[0]?.status, "新分支首步已 done").toBe("done");
 
-		// /tree 切回旧叶子节点：Boss 的 Plan 快照随之回滚到初版
+		// /tree switches back to an old leaf: boss's Plan snapshot rolls back with it to the initial version
 		if (leafV1 === null) throw new Error("会话已有叶子节点");
 		sm.branch(leafV1);
 		const restored = readPlanEntry(asCtx(fakeCtx));
@@ -154,7 +154,7 @@ it("M4：切树回退与 reload 恢复 Boss PlanEntry（兼容旧版 version:1 �
 		const afterRollback = runtime.bossActivePlan()?.plan;
 		expect(afterRollback?.note === "初版" && afterRollback.steps[0]?.status === "in_progress", `切树回滚后应恢复旧分支的 Plan 快照：${JSON.stringify(afterRollback)}`).toBeTruthy();
 
-		// 兼容旧版 version:1 entry：只读提取 task，不抛错
+		// Compatible with a legacy version:1 entry: task is extracted read-only and nothing throws
 		const smLegacy = SessionManager.inMemory(dir);
 		smLegacy.appendCustomEntry("steward-plan", { version: 1, phase: "confirmed", draft: { task: "旧会话遗留任务" } });
 		const legacyRestored = readPlanEntry(asCtx({ sessionManager: smLegacy }));
@@ -197,7 +197,7 @@ it("M10：/steward plan 优先打开视图「执行计划」页签，非交互�
 		});
 		expect(openedTabs.length === 1 && openedTabs[0] === "plans" && notes.length === 0, `/steward plan 交互环境应直达视图 plans 页签：${JSON.stringify({ openedTabs, notes })}`).toBeTruthy();
 
-		// 显式传 --plain 或非交互环境（openView 返回 false）输出完整步骤树文本
+		// Explicit --plain or a non-interactive environment (openView returns false) prints the full step-tree text
 		await runStewardCommand("plan --plain", {
 			runtime,
 			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
@@ -284,7 +284,7 @@ it("真实扩展钩子：Boss create_task + plan + update_task + reload 后完�
 		const patched = await updateTaskTool.execute("u1", { taskId: rootId, goal: "完成登录改造 v2（支持 SSO）" }, undefined, undefined, ctx);
 		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_task 应成功修订根任务：${JSON.stringify(patched)}`).toBeTruthy();
 
-		// 触发 session reload：根任务与步骤树均不丢失
+		// Trigger a session reload: neither the root task nor the step tree is lost
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		notes.length = 0;
@@ -310,7 +310,7 @@ it("M6：多条根任务时主计划只读 Current 的步骤，省略 taskId 的
 		const a = await runtime.createTask("boss", "根任务 A：登录改造");
 		const b = await runtime.createTask("boss", "根任务 B：导出重构");
 
-		// 只有 B 有计划：Current 是 A，主计划必须留空，不能拿 B 的步骤树去配 A 的标题。
+		// Only B has a plan: Current is A, so the main plan must stay empty and B's step tree must not be paired with A's title.
 		const planB = runtime.updatePlan("boss", {
 			taskId: b.taskId,
 			steps: [
@@ -321,7 +321,7 @@ it("M6：多条根任务时主计划只读 Current 的步骤，省略 taskId 的
 		expect(planB.ok && planB.taskId === b.taskId, `显式 taskId 仍须能写非 Current 的根单：${JSON.stringify(planB)}`).toBeTruthy();
 		expect(runtime.bossActivePlan(), `Current(A) 没有计划时不得借用 B 的步骤：${JSON.stringify(runtime.bossActivePlan())}`).toBe(undefined);
 
-		// 省略 taskId：落点必须跟着界面 `[TASKS] Current`（先建的 A），而不是后建的 B。
+		// taskId omitted: the target must follow the view's `[TASKS] Current` (A, created first), not the later B.
 		const planA = runtime.updatePlan("boss", {
 			steps: [
 				{ title: "A-定位旧回调", status: "in_progress" },
@@ -332,7 +332,7 @@ it("M6：多条根任务时主计划只读 Current 的步骤，省略 taskId 的
 		const main = runtime.bossActivePlan();
 		expect(main?.taskId === a.taskId && main?.plan.steps[0]?.title === "A-定位旧回调", `主计划应与 Current 同一条根单：${JSON.stringify(main)}`).toBeTruthy();
 
-		// 结掉 A：Current 与主计划一起切到 B，省略 taskId 的 plan 也跟着切。
+		// Settle A: Current and the main plan switch to B together, and a plan omitting taskId follows that switch too.
 		const closed = await runtime.finishTask("boss", a.taskId, { outcome: "done" });
 		expect(closed.ok, `结掉 A 应成功：${JSON.stringify(closed)}`).toBeTruthy();
 		const switched = runtime.bossActivePlan();
@@ -384,7 +384,7 @@ it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Cu
 		},
 		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-ext-multiroot", getEntries: () => branch },
 	};
-	// 真实注入入口：`context_with_system` 返回的就是 boss 下一轮看到的动态状态块。
+	// Real injection point: what `context_with_system` returns is exactly the dynamic state block boss sees next round.
 	const liveBlock = async (): Promise<string> => {
 		const applied = (await hook(handlers, "context_with_system")({ messages: [{ role: "user", content: "继续" }] }, ctx)) as
 			| { messages?: Array<{ content?: unknown }> }
@@ -418,7 +418,7 @@ it("真实扩展钩子：两条根任务时 plan 省略 taskId 跟着 [TASKS] Cu
 		expect(!closed.isError, `结掉 A 应成功：${JSON.stringify(closed)}`).toBeTruthy();
 		const p2 = await plan.execute("p2", { steps: steps("B") }, undefined, undefined, ctx);
 		expect(!p2.isError && p2.details?.taskId === idB, `结掉 A 后省略 taskId 的 plan 应切到 B：${JSON.stringify(p2.details)}`).toBeTruthy();
-		// Boss 自身根单变更落入 lazyScope：当轮未搭上压缩/TTL 便车时继续原地冻结保缓存；触发压缩便车后重锚出最新 B。
+		// Boss's own root-task changes land in lazyScope: while this round does not catch the compaction/TTL ride it stays frozen in place to preserve the cache; after triggering the compaction ride it re-anchors to the latest B.
 		const frozen = await liveBlock();
 		expect(frozen.includes(`Current: ${idA}`), `未到便车窗口时应继续原地冻结旧块保缓存：\n${frozen}`).toBeTruthy();
 		await hook(handlers, "session_compact")({}, ctx);
@@ -464,7 +464,7 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 		const raw = JSON.parse(readFileSync(paths.tasks, "utf8"));
 		return raw.tasks.find((task: { taskId?: string }) => task.taskId === taskId);
 	};
-	// 正文不可逆解析的两处硬伤：文件名自带「逗号+空格」会被当两个条目；context 里的 `- verify:` 行会被当新字段。
+	// Two hard defects of irreversible body parsing: a filename carrying "comma + space" is split into two entries; a `- verify:` line in context is read as a new field.
 	const context = "Read this note\n- verify: literal example\nEnd of note";
 	const files = ["src/part, draft.ts", "src/a.ts"];
 	try {
@@ -482,7 +482,7 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 		const createdRec = ledgerRecord(rootId);
 		expect(JSON.stringify(createdRec?.brief), `新工单必须落盘结构化契约（含 goal 原文）：${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "迁移导出流水线", files, context, boundaries: ["不改 src/tui"], verify: "pnpm unit" }));
 
-		// 真重载：重启会话后从 tasks.json 重新读回账本。
+		// A real reload: after restarting the session the ledger is read back from tasks.json.
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		expect(JSON.stringify(ledgerRecord(rootId)?.brief?.files), "重载不得丢掉结构化契约").toBe(JSON.stringify(files));
@@ -502,8 +502,8 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 		expect(merged.text.includes(`- context: ${context}`), `展示正文必须紧凑原样带着完整 context（含字段前缀行）：\n${merged.text}`).toBeTruthy();
 		expect(JSON.stringify(merged.brief?.boundaries), "未改字段不得丢失").toBe(JSON.stringify(["不改 src/tui"]));
 
-		// goal 自带换行 + `- verify:` 字段样式行、且没有任何选填项：正文解析只能截到第一行，
-		// 局部改 context 时 goal 必须整段保留（这就是把 goal 也放进结构化契约的原因）。
+		// goal carries its own newlines + a `- verify:`-style line and no optional entry at all: body parsing stops at the first line,
+		// so when context is changed locally the goal must be preserved wholesale (which is why goal is part of the structured contract).
 		const trickyGoal = "迁移导出流水线（分两步）\n- verify: 手工核对导出样例";
 		const tricky = await asTool(hook(handlers, "tool:create_task")).execute(
 			"c2",
@@ -608,8 +608,8 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	hireMembers(team, paths, [{ name: "r1", codename: "小满", role: "reviewer", department: "" }]);
 	saveTeam(paths, team);
 
-	// 1) 工具层：report(done) 回执明确提示no need to call plan again；即使惯性补调全 done plan（无论 pending_review 还是已被 finish_task 结单）
-	//    也返回温和无错幂等回执，而外部/未知 taskId 仍严格拒绝。
+	// 1) Tool layer: the report(done) receipt says plainly no need to call plan again; even if the model habitually calls an all-done plan (whether pending_review or already settled by finish_task)
+	//     it returns a gentle, error-free idempotent receipt, while foreign/unknown taskIds are still rejected strictly.
 	let openTasks: Array<{ taskId: string; state: string }> = [{ taskId: "t-rev-1", state: "active" }];
 	const emitted: unknown[] = [];
 	const tools = createMemberTools(
@@ -632,7 +632,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "结论：可验收" });
 	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("no need to call plan again"), `report(done) 回执应提醒no need to call plan again：${rptRes.content[0]?.text}`).toBeTruthy();
 
-	// 场景 A：刚交卷进入 pending_review，模型补调全 done plan → 温和无错
+	// Scene A: just delivered into pending_review, the model calls an all-done plan => gentle and error-free
 	openTasks = [{ taskId: "t-rev-1", state: "pending_review" }];
 	const planPending = await planTool.execute("p-1", {
 		taskId: "t-rev-1",
@@ -643,7 +643,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	});
 	expect(!planPending.isError && planPending.content[0]?.text === "Plan already archived on report(done)", `pending_review 后补勾全 done 应温和无错：${JSON.stringify(planPending)}`).toBeTruthy();
 
-	// 场景 B：主管已秒调 finish_task(done) 移出账本，模型省略 taskId 补调全 done plan → 温和无错
+	// Scene B: the manager already settled it with finish_task(done), removing it from the ledger, and the model omits taskId when calling an all-done plan => gentle and error-free
 	openTasks = [];
 	const planClosed = await planTool.execute("p-2", {
 		steps: [
@@ -653,7 +653,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	});
 	expect(!planClosed.isError && planClosed.content[0]?.text === "Plan already archived on report(done)", `已结单后省略 taskId 补勾全 done 应温和无错：${JSON.stringify(planClosed)}`).toBeTruthy();
 
-	// 场景 C：未知/他人工单 taskId 仍严格拒绝（不破坏跨归属安全边界）
+	// Scene C: an unknown/foreign taskId is still rejected strictly (the cross-ownership safety boundary stays intact)
 	const planForeign = await planTool.execute("p-3", {
 		taskId: "t-other-999",
 		steps: [
@@ -663,7 +663,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 	});
 	expect(planForeign.isError, `非本人刚交卷的未知 taskId 仍必须拒绝：${JSON.stringify(planForeign)}`).toBe(true);
 
-	// 2) 运行时层：report(done) 与 finish_task(done) 同步上下文时 reanchor=false，且 finish_task(done) 走静默 pool.say 不再用 pool.insert 唤醒成员
+	// 2) Runtime layer: syncing context for report(done) and finish_task(done) uses reanchor=false, and finish_task(done) goes through the silent pool.say instead of waking the member with pool.insert
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.start();
 	const contextCalls: Array<{ name: string; reanchor: boolean; scope?: unknown }> = [];
@@ -712,14 +712,14 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 		}, { strict: true });
 		rt.tracker.begin("r1", "t-done-1");
 
-		// 交卷 t-done-1：syncMemberContext 不应带 reanchor=true
+		// Delivering t-done-1: syncMemberContext must not carry reanchor=true
 		contextCalls.length = 0;
 		rtInternals.delivery.deliverReport(rt.team.members.r1, { kind: "report", reportKind: "done", escalate: false, taskId: "t-done-1", text: "结论：可验收" });
 		await new Promise((r) => setTimeout(r, 20));
 		const reportCtx = contextCalls.filter((c) => c.name === "r1");
 		expect(reportCtx.length > 0 && reportCtx.every((c) => !c.reanchor), `report(done) 不得强制 reanchor：${JSON.stringify(reportCtx)}`).toBeTruthy();
 
-		// 主管秒调 finish_task(done)（此时 r1 仍在 running）：不强重锚，且走 pool.say 不走 pool.insert
+		// The manager settles instantly with finish_task(done) (r1 is still running): no forced re-anchor, and it uses pool.say rather than pool.insert
 		contextCalls.length = 0;
 		insertCalls.length = 0;
 		sayCalls.length = 0;
@@ -729,7 +729,7 @@ it("收尾防炸缓存：report(done) 后补调全 done plan 返回温和无错�
 		expect(insertCalls.length, `finish_task(done) 不得用 pool.insert 唤醒成员多跑一轮：${JSON.stringify(insertCalls)}`).toBe(0);
 		expect(sayCalls.some((c) => c.name === "r1" && c.text.includes("t-done-1")), `finish_task(done) 应走静默 pool.say：${JSON.stringify(sayCalls)}`).toBeTruthy();
 
-		// 对照：finish_task(cancelled) 仍需强重锚 + 通知运行中成员停活
+		// Control: finish_task(cancelled) still needs a forced re-anchor plus a notice to stop the running member
 		contextCalls.length = 0;
 		insertCalls.length = 0;
 		const finCancel = await rt.finishTask("boss", "t-cancel-1", { outcome: "cancelled", summary: "需求作废" });

@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：旧包 assigned-tasks.json 的读写边界。
+ * Domain B (`task-ledger-persist`): read/write boundaries of the legacy package assigned-tasks.json.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -27,7 +27,7 @@ import {
 	stubPool,
 } from "./_ledger-fixture.ts";
 
-/** 旧包「解析不出结构」三类：0 字节 / 坏 JSON / version 错（记录级非法见 L2）。 */
+/** The three "cannot parse a structure" classes for the legacy package: 0 bytes / broken JSON / wrong version (record-level invalidity is covered by L2). */
 it("task-ledger-persist/L1-旧包0 字节：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径", async () => {
 	const fixture = freshProject("legacy-zero");
 	const paths = fixture.paths;
@@ -311,7 +311,7 @@ it("task-ledger-persist/L8-读后有意移除（停活/结单）：map 里不再
 		store.records.has("t-old"),
 		`前置：旧包记录必须已合并进内存：${JSON.stringify([...store.records.keys()])}`,
 	).toBeTruthy();
-	// 同一次读里拿到的记录被回调有意删除（等价于停活/结单后的整表写回）。
+	// The record obtained in this same read is deliberately deleted by the callback (equivalent to a whole-table write-back after a fire or settle).
 	store.mutate((tasks, markDirty) => {
 		tasks.delete("t-old");
 		markDirty();
@@ -360,7 +360,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 	stubPool(rt);
 	let cold;
 	try {
-		// 热态基线：正常读取分支不变。
+		// Hot-state baseline: the normal read branch is unchanged.
 		const before = expectDefined(rt.stewardState(), "前置：before 必须存在");
 		expect(before?.state.includes(`[TASKS`), "正常态应带任务区").toBeTruthy();
 		expect(
@@ -373,7 +373,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			rt.memberContextOf("w1")?.state.includes("成员工单：核对账本"),
 			"正常态成员块应带工单",
 		).toBeTruthy();
-		// 热态损坏：内存里还留上一次成功快照 → 标旧快照，不得宣称空闲/零任务。
+		// Hot-state corruption: the last successful snapshot is still in memory => mark it stale, and never claim idle/zero tasks.
 		writeFileSync(fixture.paths.tasks, "");
 		const hot = expectDefined(rt.stewardState(), "前置：hot 必须存在");
 		expect(
@@ -402,7 +402,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
 			"get_task 仍须明确区分损坏",
 		).toBeTruthy();
-		// 修复账本：提示立刻清掉，退回正常块（缓存锚定随 scope 变化自然重锚）。
+		// Repairing the ledger: the notice clears immediately and the normal block returns (the cache anchor re-anchors naturally as the scope changes).
 		seedLedger(fixture.paths, [
 			{
 				taskId: bossId,
@@ -446,7 +446,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 		await rt.stopAndWait();
 		rt.stop();
 	}
-	// 冷态（另一进程、无任何成功快照）：不得宣称空闲或零任务。
+	// Cold state (another process, no successful snapshot at all): must not claim idle or zero tasks.
 	writeFileSync(fixture.paths.tasks, "");
 	cold = new StewardRuntime({
 		cwd: fixture.dir,
@@ -488,7 +488,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 	}
 });
 it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（有效+非法）/ 两者同存 —— 有效单两侧可见、旧包非法行两侧各告警一次", async () => {
-	// ① 只主格式 `tasks.json`：正常账本，两侧都列出，且不得冒出任何旧包诊断。
+	// (1) Main format `tasks.json` only: a normal ledger, both sides list it, and no legacy-package diagnostic appears.
 	const mainOnly = await readLedgerOnBothSides("roles-main-only", {
 		tasksText: `${JSON.stringify(
 			{
@@ -525,7 +525,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 		`只主格式不得出现旧包诊断：${JSON.stringify(mainOnly.warnings)}`,
 	).toBeTruthy();
 
-	// ② 只旧包：一行有效 + 两行非法。旧包角色 = 容错：有效行可见、非法行入诊断，绝不整包报坏。
+	// (2) Legacy package only: one valid row + two illegal rows. The legacy package is fault-tolerant: valid rows are visible, illegal rows go to diagnostics, the whole package is never reported broken.
 	const legacyOnly = await readLedgerOnBothSides("roles-legacy-only", {
 		assignedText: `${JSON.stringify(
 			{
@@ -566,7 +566,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 			legacyOnly.rackText.includes("t-bad-state"),
 		`rack 侧旧包诊断必须一条点名两条非法行：${legacyOnly.rackText}`,
 	).toBeTruthy();
-	// 诊断只追加在末尾：有效工单必须排在诊断之前，不被遮住。
+	// Diagnostics are appended at the end only: valid orders must precede them and never be hidden.
 	expect(
 		legacyOnly.rackText.indexOf("- t-legacy-ok"),
 		`旧包诊断不得遮住有效工单：${legacyOnly.rackText}`,
@@ -596,7 +596,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 		`前台对旧包非法行必须点名且只告警一次（去重）：${JSON.stringify(legacyOnly.warnings)}`,
 	).toBeTruthy();
 
-	// ③ 两者同存：主账本 v2 是真相源（不被旧包覆盖），旧包独有的有效行仍补位可见，非法行仍只进诊断。
+	// (3) Both present: main ledger v2 is the source of truth (not overridden by the legacy package), valid package-only rows still fill in visibly, and illegal rows stay in diagnostics.
 	const both = await readLedgerOnBothSides("roles-both", {
 		tasksText: `${JSON.stringify(
 			{
@@ -672,7 +672,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 			),
 		`两者同存前台仍须对旧包非法行告警一次：${JSON.stringify(both.warnings)}`,
 	).toBeTruthy();
-	// 旧包独有行必须在两侧回执内（v2 真相源的覆盖优先级由 E7/E8 的写盘用例保证，这里只锁读取可见性）。
+	// Package-only rows must appear in both sides' receipts (v2's override precedence is covered by the write cases in E7/E8; this only locks read visibility).
 	expect(
 		both.rackText.includes("t-legacy-only"),
 		`旧包独有行必须在 rack 回执内：${both.rackText}`,
@@ -789,7 +789,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			readFileSync(fixture.paths.tasks).length,
 			"展示损坏不得改动账本原文件",
 		).toBe(0);
-		// 正常 finish 后：根单已结清、账本只剩成员工单 → 收尾块；随后读坏不得被收尾早退遮蔽。
+		// After a normal finish: the root order is settled and the ledger only holds member orders => the closing block; a later bad read must not be hidden by the closing early exit.
 		seedLedger(fixture.paths, [
 			{
 				taskId: memberId,
@@ -971,7 +971,7 @@ it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准�
 			2,
 		)}\n`,
 	});
-	// 主账本坏 JSON → 两侧都必须整份报坏并点名原因；旧包有效行不得把损坏盖成「可用」。
+	// Main ledger is broken JSON => both sides must report the whole thing broken and name the reason; valid package rows must not mask the corruption as "usable".
 	expect(
 		side.warnings.some(
 			(message) =>

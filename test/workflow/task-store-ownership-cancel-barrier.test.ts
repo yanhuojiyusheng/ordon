@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：归属校验、取消与越级回执。
+ * Domain B (`task-ledger-persist`): ownership checks, cancellation and cross-level receipts.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,10 +47,10 @@ it("task-ledger-persist/E33-跨 await 误投递(原回合在跑+真取消)：屏
 	stubPool(rt);
 	const observations = observeDelivery(rt);
 	const taskId = "t-20261204010000-cancel-live-round";
-	// 原回合仍在跑：账本 `pending_review` + 已 started 的活 run，内存那条 pending 已 `dirReady`。
-	// 打回走 R3 → `decideDelivery` 判 `join`（正文本该 steer 进那一轮），投递点在 `await syncMemberContext` 之后。
-	// 原回合跑在**另一个前台**的会话里（这正是「本前台没法 abort 它」的真实形态），
-	// 所以 `run.sessionId` 必须写成那个前台的 session，别台的 `finishTask(cancelled)` 才走得通。
+	// The original turn is still running: the ledger says `pending_review` plus a started live run, and the in-memory pending entry is already `dirReady`.
+	// A rework goes through R3 → `decideDelivery` decides `join` (the body should have been steered into that turn); the delivery point sits after `await syncMemberContext`.
+	// The original turn runs in **another foreground** session (the real shape of "this foreground cannot abort it"),
+	// so `run.sessionId` must be that foreground's session for the other foreground's `finishTask(cancelled)` to go through.
 	const seededRun = {
 		sessionId: "sess-other-frontend-e33",
 		sender: "boss",
@@ -94,8 +94,8 @@ it("task-ledger-persist/E33-跨 await 误投递(原回合在跑+真取消)：屏
 		const text = `打回：${taskId} 原回合还在跑，补一条约束`;
 		const talk = rt.reworkTask("boss", taskId, text);
 		await fence.entered;
-		// 真实结单入口（另一个前台）：取消会先删账本行，而 `plan.pending` 是这次 talk 新造的对象，
-		// 拿不到那条 `cancellation` —— 只有投前重读盘才看得出来。
+		// A real settle entry point (another foreground): cancellation deletes the ledger row first, while `plan.pending` is a fresh object built by this talk,
+		// so that `cancellation` is unreachable — only an authoritative re-read before delivery can see it.
 		const cancelled = await other.finishTask("boss", taskId, {
 			outcome: "cancelled",
 		});
@@ -166,7 +166,7 @@ it("task-ledger-persist/E34-跨 await 误投递(忙碌主管+真结单)：屏障
 	);
 	stubPool(rt);
 	const observations = observeDelivery(rt);
-	// 主管手里有在途队列 → 非隔离返工走「先 insert 一条驱动那一轮」的分支（insert 之后才挂 concurrentTasks）。
+	// The manager holds an in-flight queue => non-isolated rework takes the "insert one to drive that round" branch (concurrentTasks is attached only after the insert).
 	const headGate = Promise.withResolvers();
 	let runs = 0;
 	rt.pool.runTask = async () => {
@@ -211,7 +211,7 @@ it("task-ledger-persist/E34-跨 await 误投递(忙碌主管+真结单)：屏障
 		const text = `打回：${taskId} 补断言`;
 		const talk = rt.reworkTask("boss", taskId, text);
 		await fence.entered;
-		// 别台直接验收结单：`done` 不 abort 回合，取消信号在这条路上靠不住，只能靠投前重读。
+		// Another foreground settles directly: `done` does not abort the round, so the cancellation signal is unreliable on this path — only the pre-delivery re-read can catch it.
 		const finished = await other.finishTask("boss", taskId, {
 			outcome: "done",
 		});
@@ -307,7 +307,7 @@ it("task-ledger-persist/E35-投前权威读失败：屏障期间账本被写坏 
 		observations.inserts.length = 0;
 		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 补断言`);
 		await fence.entered;
-		// 屏障期间账本被写坏：激活时那份快照已经过期，投前这一次重读必须拿到「读不出来」并 fail closed。
+		// The ledger is corrupted during the barrier: the snapshot taken at activation is stale, so this pre-delivery re-read must observe "cannot read" and fail closed.
 		const good = readFileSync(fixture.paths.tasks);
 		writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
 		const broken = ledgerBytes(fixture.paths);
@@ -353,10 +353,10 @@ it("task-ledger-persist/E35-投前权威读失败：屏障期间账本被写坏 
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- E. 契约字段合并与账本正文边界
+// ---------------------------------------------------------------- E. contract-field merging and the brief boundary
 
 it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未改字段（多行 context 的空行/缩进/[起始续行、含逗号路径、boundaries、verify）", async () => {
-	// 输入只走真实入口 `formatTaskBrief`，不手写契约行：手写文本会和拼装输出悄悄分叉。
+	// Input only goes through the real entry point `formatTaskBrief`; contract lines are never hand-written, since hand-made text silently diverges from the assembled output.
 	const brief = {
 		files: ["src/a,b.ts", "src/login.ts:12"],
 		context:
@@ -386,7 +386,7 @@ it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未�
 		`boundaries 必须逐条还原：${JSON.stringify(parsed.brief.boundaries)}`,
 	).toBe(JSON.stringify(brief.boundaries));
 
-	// 真入口语义：只改 goal，其余字段一字不动。
+	// Real-entry semantics: only goal changes, every other field stays byte-identical.
 	const merged = mergeTaskBrief(original, {
 		goal: "修掉登录回调的死循环（含 SSO 分支）",
 	});
@@ -403,14 +403,14 @@ it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未�
 				JSON.stringify(brief.boundaries),
 		`只改 goal 时未修改的契约字段必须完整保留：\n${merged.text}`,
 	).toBeTruthy();
-	// 幂等：合并结果再解析再拼装必须回到同一份字节，否则下一次 update_task 会二次丢失。
+	// Idempotent: parsing the merged result and re-assembling must return the same bytes, or the next update_task loses data a second time.
 	expect(
 		formatTaskBrief(reparsed.goal, reparsed.brief),
 		`合并后再解析必须稳定：\n${merged.text}\n---\n${formatTaskBrief(reparsed.goal, reparsed.brief)}`,
 	).toBe(merged.text);
 
-	// 落盘契约按未知值验证：手改过的 tasks.json 里 `boundaries: {}` / `[1]` 都出现过，
-	// 读取/更新边界抛错会把整条 update_task 打成 error，不能靠 `.map`/`.trim` 直接信任类型。
+	// The persisted contract is validated as unknown input: hand-edited tasks.json has contained `boundaries: {}` / `[1]`,
+	// and throwing while reading/updating boundaries would turn a whole update_task into an error, so types must not be trusted via `.map`/`.trim`.
 	expect(
 		toStoredBrief({ boundaries: {} }),
 		`boundaries 非数组不得抛错：${JSON.stringify(toStoredBrief({ boundaries: {} }))}`,
@@ -431,8 +431,8 @@ it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未�
 		"非对象入参不得抛错",
 	).toBeTruthy();
 
-	// goal 原文进结构化契约：goal 自带换行与 `- verify:` 样式的行，正文解析只能截到第一行，
-	// 局部改别的字段时必须靠 `brief.goal` 原样带回（含一条选填项都没有的工单）。
+	// Raw goal text goes into the structured contract: goals may carry their own newlines and `- verify:`-style lines, body parsing stops at the first line,
+	// and changing another field locally must carry `brief.goal` back verbatim (including orders with no optional entry at all).
 	const trickyGoal =
 		"迁移导出流水线\n- verify: 手工核对导出样例\n并保留这段说明";
 	const noOptional = makeStoredBrief(trickyGoal, undefined);
@@ -456,7 +456,7 @@ it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未�
 	).toBe(trickyGoal);
 	expect(trickyMerged.brief.context, "新字段应写入契约").toBe("补一条背景");
 
-	// 旧版 `[派活契约]` / `<steward-map>` 段：整段归契约、不当 goal，旧式中文字段名也不当新字段读。
+	// Legacy `[dispatch contract]` / `<steward-map>` sections: the whole section belongs to the contract, never to goal, and legacy Chinese field names are not read as new fields.
 	const oldStyle =
 		"旧正文\n[派活契约]\n- 入口路径：src/x.ts\n\n<steward-map>\nsrc/x.ts\n\tts\n</steward-map>";
 	const oldParsed = parseTaskBrief(oldStyle);
@@ -495,7 +495,7 @@ it("task-ledger-persist/E2-真入口：boss 修订部长派出的 pending_review
 				"前置：部长派出的单先进入 pending_review",
 			).toBe("pending_review");
 		}
-		// boss 不点名工单的普通 talk 只是对话：不许顺手把部长派的单翻成 active。
+		// A plain talk where boss names no order is just conversation: it must not flip a manager-dispatched order to active as a side effect.
 		const chatted = await rt.sendTalk("boss", "w1", "顺带问一句进度");
 		expect(
 			chatted.ok,
@@ -507,8 +507,8 @@ it("task-ledger-persist/E2-真入口：boss 修订部长派出的 pending_review
 				`普通 talk 不得悄悄重激活他人工单：${JSON.stringify(readTaskLedger(fixture.paths).get(id))}`,
 			).toBe("pending_review");
 		}
-		// 旧实现只认「派活人本人是本条 talk 的发送者」：boss 显式点名修订部长单时目标单账本停在
-		// pending_review，兜底分支反而把列表里另一条待验收单翻成 active（正文送到错误工单）。
+		// The old implementation only accepted "the dispatcher itself is the sender of this talk", so when boss explicitly names a manager's order for revision, that order's ledger stayed pending_review,
+		// while the fallback branch flipped another awaiting-review order in the list to active (delivering the body to the wrong order).
 		const updated = await rt.updateTask("boss", managerTask.taskId, {
 			goal: "修订后目标",
 		});
@@ -555,7 +555,7 @@ it("task-ledger-persist/F1-账本正文边界：text 缺失/非字符串的记�
 	};
 	const brokenId = "t-20261203120000-bad-text";
 	const numericId = "t-20261203120000-numeric-text";
-	// 直接落盘一份「外部写坏」的账本：一条没有 text，一条 text 是数字。
+	// Persist an "externally corrupted" ledger directly: one row without text, one whose text is a number.
 	writeFileSync(
 		fixture.paths.tasks,
 		JSON.stringify({
@@ -589,7 +589,7 @@ it("task-ledger-persist/F1-账本正文边界：text 缺失/非字符串的记�
 			ledger.get(numericId)?.text,
 			`非字符串 text 必须在读取边界转成字符串：${JSON.stringify(ledger.get(numericId)?.text)}`,
 		).toBe("42");
-		// 真入口：这两个都是 `extractTaskGoal` 的调用方，旧实现直接 TypeError。
+		// Real entries: both are callers of `extractTaskGoal`, which the old implementation hit with a TypeError.
 		expect(
 			typeof rt.currentTask,
 			`currentTask 不得抛错：${rt.currentTask}`,
@@ -628,7 +628,7 @@ it("task-ledger-persist/I7-读盘暂失败后同 stat 的普通 reload 必须重
 		"前置：首次普通 reload 应读到旧账本",
 	).toBeTruthy();
 
-	// 盘上换成新账本（新 inode/mtime/size），但先撤读权限：stat 仍成功、读取失败。
+	// Swap in a new ledger on disk (new inode/mtime/size) but revoke read permission first: stat still succeeds, the read fails.
 	seedLedger(fixture.paths, [makeRecord("t-new", "恢复后新账本")]);
 	chmodSync(fixture.paths.tasks, 0o000);
 	try {
@@ -640,7 +640,7 @@ it("task-ledger-persist/I7-读盘暂失败后同 stat 的普通 reload 必须重
 	} finally {
 		chmodSync(fixture.paths.tasks, 0o644);
 	}
-	// 权限恢复不改变 statKey；此时普通 reload 必须重试，而不是命中失败时留下的缓存键。
+	// Restoring permission does not change statKey; a normal reload must retry instead of hitting the key left behind by the failure.
 	store.reload();
 	expect(
 		store.records.has("t-new") && !store.records.has("t-old"),

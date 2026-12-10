@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：重启恢复、排队与目录认领。
+ * Domain B (`task-ledger-persist`): restart recovery, queueing and dir claiming.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync } from "node:fs";
@@ -46,7 +46,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 	let wtA: WorktreeRecord | undefined;
 	const dirChecks: Array<{ state: string | undefined; dirReady: boolean }> = [];
 	const realSetMemberDir = rt.pool.setMemberDir.bind(rt.pool);
-	// 卡在真正切目录这一格：旧码会把账本先写 active，修复后必须仍是 queued。
+	// Stuck exactly at the dir-switch step: the old code wrote the ledger to active first, whereas the fixed version must still be queued.
 	rt.pool.setMemberDir = async (...args) => {
 		if (wtA && args[1] === wtA.path) {
 			const row = expectDefined(
@@ -64,7 +64,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 		const parked = await parkCompletedAAndBusyB(fixture, rt, aId, bId);
 		bGate = parked.bGate;
 		wtA = parked.wtA;
-		// 真入口 1：待验收单的契约修订会走 rework，成员正忙时只能排队。
+		// Real entry 1: a contract amendment on a task awaiting review goes through rework, and it can only queue while the member is busy.
 		const updated = await rt.updateTask("boss", aId, {
 			goal: "任务 A：修订后的目标",
 		});
@@ -115,7 +115,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 			snapshot.state.includes("修订后的目标"),
 			"成员快照必须带最新契约正文",
 		).toBeTruthy();
-		// 排队期间再改一次契约：回执仍必须说 queued。
+		// Change the contract once more while queued: the receipt must still say queued.
 		const refined = await rt.updateTask("boss", aId, {
 			context: "补一条排队期的上下文",
 		});
@@ -138,7 +138,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 			"排队期的契约修订必须落到账本正文（重启恢复不丢）：" +
 				JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.text),
 		).toBe(true);
-		// B 收尾后 A 才轮到：目录必须是 A 的 worktree，运行起点账本已 active。
+		// A only gets its turn after B wraps up: the directory must be A's worktree, and the ledger was already active at the run start.
 		bGate.resolve();
 		await parked.aEntered.promise;
 		expect(
@@ -162,7 +162,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 			aRun.state,
 			`轮到 A 运行时账本才可为 active：${JSON.stringify(aRun.state)}`,
 		).toBe("active");
-		// 起跑提示只指向最新契约（[TASKS] / get_task），不再重贴排队时保存的旧返工正文。
+		// The start prompt points at the latest contract only ([TASKS] / get_task) and no longer re-pastes the stale rework body saved at enqueue time.
 		expect(
 			aRun.prompt.includes("[TASKS]") &&
 				aRun.prompt.includes(aId) &&
@@ -230,7 +230,7 @@ it("task-ledger-persist/D12-rework_task 排队 + 重启恢复：有 sessionId �
 			`排队行必须落 queued 与返工正文：${JSON.stringify(rowA)}`,
 		).toBeTruthy();
 		expect(parked.runs.length, "排队期间不得起 A 的回合").toBe(2);
-		// 模拟崩溃：A 还在队尾时中断，B 正常收尾后停机；账本保留 queued 行作为恢复凭据。
+		// Simulate a crash: interrupted while A is still at the queue tail; B wraps up normally and the process stops; the ledger keeps the queued row as recovery evidence.
 		rt.pending.get(aId)?.cancellation.abort();
 		bGate.resolve();
 		await rt.settlePending(5000);
@@ -250,7 +250,7 @@ it("task-ledger-persist/D12-rework_task 排队 + 重启恢复：有 sessionId �
 	const resumedRuns: RunRecord[] = [];
 	const dirChecks: Array<{ state: string | undefined; dirReady: boolean }> = [];
 	const realSetMemberDir = rt2.pool.setMemberDir.bind(rt2.pool);
-	// 恢复入口也必须在真正切目录前保持 queued；旧码会在 queueTask 里提前写 active。
+	// The recovery entry must also stay queued until it really switches directory; the old code wrote active early inside queueTask.
 	rt2.pool.setMemberDir = async (...args) => {
 		if (args[1] === wtA.path) {
 			const row = readTaskLedger(fixture.paths).get(aId);
@@ -413,7 +413,7 @@ it("task-ledger-persist/D14-自己的队尾：连发第二次返工只并入本�
 			wtA && readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
 			"前置：A 必须已交卷待验收并保留原 worktree",
 		).toBeTruthy();
-		// 卡在真正 executeTaskBody 之前：此时 queueTask 已把 A 挂成该成员自己的队尾，但 started 还是 undefined。
+		// Wedged before the real executeTaskBody: queueTask has attached A to the tail of that member's own queue, but started is still undefined.
 		const entered = Promise.withResolvers();
 		const release = Promise.withResolvers();
 		releaseGate = release;
@@ -494,8 +494,8 @@ it("task-ledger-persist/D14-自己的队尾：连发第二次返工只并入本�
 	}
 });
 it("task-ledger-persist/update-task-cross-process：锁外合并不得覆盖另一进程已写入的契约字段", async () => {
-	// 真子进程 + 真 SQLite 锁：子进程先拿到 state.sqlite 独占锁并阻塞，父进程在锁外读快照、合并、
-	// 再抢锁；若合并结果来自陈旧快照且锁内盲写，子进程已写的 context/files 会被回写抹掉。
+	// Real child process + real SQLite lock: the child takes the state.sqlite exclusive lock and blocks; the parent reads the snapshot outside the lock, merges,
+	// then grabs the lock; if the merge came from a stale snapshot and writes blindly inside the lock, the child's already-written context/files get wiped.
 	const untilFile = async (path: string, timeoutMs = 3000) => {
 		const start = Date.now();
 		while (Date.now() - start < timeoutMs) {
@@ -593,7 +593,7 @@ it("task-ledger-persist/update-task-cross-process：锁外合并不得覆盖另�
 		} catch (error) {
 			failure = error;
 		} finally {
-			// 子进程可能早就退出了：先看 exitCode/signalCode，否则事后挂的 exit 监听永远等不到（用例超时）。
+			// The child may have exited long ago: check exitCode/signalCode first, or the exit listener attached afterwards waits forever (case timeout).
 			if (child.exitCode === null && child.signalCode === null) {
 				await new Promise((resolve) => {
 					child.once("exit", resolve);
@@ -606,6 +606,6 @@ it("task-ledger-persist/update-task-cross-process：锁外合并不得覆盖另�
 		}
 		if (failure) failures.push(`${mode}: ${asError(failure).message}`);
 	}
-	// 两种模式都跑完再汇总失败，旧码回归能一次看到 goal-only 与 title-only 是否都丢失了对方写入。
+	// Run both modes and then aggregate failures, so an old-code regression shows at once whether goal-only and title-only each dropped the other's write.
 	expect(failures.length, failures.join("\n")).toBe(0);
 });

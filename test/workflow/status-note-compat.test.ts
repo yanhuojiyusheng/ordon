@@ -69,7 +69,7 @@ it("状态备注白名单双向保留：新英文常量与 Phase5 前旧中文�
 	}
 	expect(safeStatusNote("cancelled by user"), "未知文案仍要拒绝").toBeUndefined();
 	expect(safeStatusNote("last task failed"), "既有英文摘要继续放行").toBe("last task failed");
-	// 生产者 `runtime-tasks.ts:2149/:4776` 写的是字面量 "cancelled"，这里按字面量钉一次，防常量与生产者漂移。
+	// The producer `runtime-tasks.ts:2149/:4776` writes the literal "cancelled"; this pins the literal once so the constant cannot drift from the producer.
 	const cancelled = "cancelled";
 	expect(safeStatusNote(cancelled), "生产者的 cancelled 字面量必须放行（否则 finish 会兜底 last task failed 并丢 note）").toBe(cancelled);
 	expect(redactStatus({ name: "w1", state: "idle", lastEventAt: 1, note: cancelled }).note, "cancelled 经 redactStatus 必须原样保留").toBe(cancelled);
@@ -90,7 +90,7 @@ it("状态备注生产者切英文：markPaused/markDead/中断折价/停止 都
 		rmSync(live.dir, { recursive: true, force: true });
 	}
 
-	// 中断折价：遗留 running 经 hydrate 变 interrupted，写英文诊断文案。
+	// Interrupted discount: a legacy running entry becomes interrupted through hydrate, writing the English diagnostic copy.
 	const legacyRunning = freshTracker("hydrate", {
 		name: "w1",
 		state: "running",
@@ -109,7 +109,7 @@ it("状态备注生产者切英文：markPaused/markDead/中断折价/停止 都
 		rmSync(legacyRunning.dir, { recursive: true, force: true });
 	}
 
-	// finish：显式 note 走白名单；sessionStopped 分支把暂停/中断/死亡三类残留一起清掉（新旧文案都认）。
+	// finish: an explicit note goes through the allowlist; the sessionStopped branch clears paused/interrupted/dead leftovers together (recognizing both old and new copy).
 	const stops = freshTracker("stop");
 	try {
 		const tracker = stops.tracker;
