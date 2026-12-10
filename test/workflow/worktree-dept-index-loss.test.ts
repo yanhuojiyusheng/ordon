@@ -215,7 +215,7 @@ it("fallback-scan: stray regular files inside worktrees/ are ignored and never b
 		const settled = await rt.settleAllWorktrees({ force: true });
 		expect(settled.ok, `department worktree force cleanup must not be blocked by stray regular files: ${settled.message}`).toBe(true);
 		expect(existsSync(deptWt.path), "department worktree directory must be removed").toBe(false);
-		expect(existsSync(strayFile), "stray regular file outside git worktrees is left untouched rather than misidentified").toBe(true);
+		expect(existsSync(strayFile), "stray regular file inside worktrees/ must be reclaimed during --force cleanup so deleteTeamState/wipeStewardState cannot deadlock").toBe(false);
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });

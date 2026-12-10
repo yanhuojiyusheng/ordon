@@ -1218,10 +1218,21 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		try {
 			if (target === current) {
+				// Stop running members and release checkout locks before dropping isolated worktrees,
+				// otherwise in-flight task/department locks fail with ProjectBusyError or resident refusal even with --force.
+				if (deps.switchTeam) {
+					const switched = await deps.switchTeam(DEFAULT_TEAM, { skipPause: true });
+					if (!switched.ok) {
+						ctx.ui.notify(switched.message, "error");
+						return;
+					}
+					await runtime.stopAndWait?.();
+				} else {
+					await runtime.stopAndWait();
+					deps.resetAll();
+				}
 				if (force && artifacts.length > 0) {
-					const dropped = runtime.settleAllWorktrees
-						? await runtime.settleAllWorktrees({ force: true })
-						: runtime.discardAllWorktrees({ force: true });
+					const dropped = runtime.discardAllWorktrees({ force: true });
 					if (!dropped.ok) {
 						ctx.ui.notify(
 							tr(lang, `Failed to force-clean isolated worktrees: ${dropped.message}`, `强制清理隔离目录失败：${dropped.message}`),
@@ -1229,12 +1240,6 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 						);
 						return;
 					}
-				}
-				if (deps.switchTeam) {
-					await deps.switchTeam(DEFAULT_TEAM, { skipPause: true });
-				} else {
-					await runtime.stopAndWait();
-					deps.resetAll();
 				}
 			} else if (force && artifacts.length > 0) {
 				const records = loadWorktrees(ctx.cwd, target);
@@ -1381,7 +1386,7 @@ export function parseWorktreeDropArgs(args: readonly string[], lang: StewardLang
 	let all = false;
 	let force = false;
 	for (const token of args) {
-		if (token === "--force") {
+		if (token === "--force" || token === "-f") {
 			force = true;
 			continue;
 		}

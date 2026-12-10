@@ -2318,9 +2318,21 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 		if (existsSync(worktreesDir)) {
 			for (const entry of readdirSync(worktreesDir)) {
 				const claim = isClaimArtifactName(entry);
-				// In a git repo the checkout directory is handled by the worktree registration logic below; only placeholder leftovers are reclaimed here.
-				if (isGit && !claim) continue;
 				const target = join(worktreesDir, entry);
+				// In a git repo, checkout directories are handled by the worktree registration logic;
+				// reclaim placeholder leftovers and stray non-directory files (which loadWorktrees skips)
+				// so they cannot deadlock worktreeArtifacts() during --force cleanup.
+				if (isGit && !claim) {
+					const stat = lstatSync(target, { throwIfNoEntry: false });
+					if (!stat || stat.isDirectory()) continue;
+					try {
+						rmSync(target, { force: true });
+						pruned += 1;
+					} catch {
+						// Left to the caller's worktreeArtifacts re-check.
+					}
+					continue;
+				}
 				// Live holders' placeholders are never touched; only stale/gone ones (crash leftovers, PID reuse, an EISDIR created as a directory) are reclaimed.
 				// Judging itself may throw (EACCES): one unreadable entry must not abort the whole cleanup round, let alone leave drop --force /
 				// the coordinator's wrap-up halfway; skip it and keep reclaiming the rest.

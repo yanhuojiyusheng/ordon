@@ -1,17 +1,19 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { parseWorktreePruneArgs } from "../../src/extension/commands.js";
+import { parseWorktreeDropArgs, parseWorktreePruneArgs } from "../../src/extension/commands.js";
 import type { StewardCommandDeps } from "../../src/extension/steward.js";
 import { runStewardCommand } from "../../src/index.js";
-import { createTeamDir, stewardPaths } from "../../src/project/paths.js";
+import { createTeamDir, stewardPaths, writeActiveTeam } from "../../src/project/paths.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import {
+	acquireWorktreeLock,
 	createWorktree,
 	git,
 	pruneOrphanStewardBranches,
 	pruneTeamOrphanBranches,
+	worktreeLockFile,
 } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo } from "./_worktree-fixture.js";
@@ -267,6 +269,68 @@ it("/steward team clear 与 team delete 级联清理团队孤儿分支（非 for
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(false);
 		expect(notes.some((n) => n.text.includes("已删除团队「alpha」") && n.text.includes("已清 1 条临时分支"))).toBe(true);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("/steward team delete <current> --force stops running runtime and releases held worktree locks before dropping worktrees", async () => {
+	const dir = freshRepo("wt-team-delete-current-busy");
+	let releaseBusyLock: (() => void) | undefined;
+	let rt: StewardRuntime | undefined;
+	try {
+		const pathsLive = createTeamDir(dir, "live");
+		writeActiveTeam(dir, "live");
+		const wtBusy = createWorktree({ root: dir, taskId: "t-busy-1", teamName: "live" });
+		writeFileSync(join(wtBusy.path, "wip.txt"), "in flight\n");
+		// Simulate an in-flight member holding the shared worktree lock until stopAndWait() releases it.
+		releaseBusyLock = acquireWorktreeLock(worktreeLockFile(dir, "t-busy-1", "live"), "shared");
+
+		rt = new StewardRuntime({
+			cwd: dir,
+			teamName: "live",
+			deliverToBoss: () => {},
+		});
+		const events: string[] = [];
+		const origStopAndWait = rt.stopAndWait.bind(rt);
+		rt.stopAndWait = async () => {
+			events.push("stop");
+			releaseBusyLock?.();
+			releaseBusyLock = undefined;
+			await origStopAndWait();
+		};
+		const origDiscardAll = rt.discardAllWorktrees.bind(rt);
+		rt.discardAllWorktrees = (opts) => {
+			events.push("discard");
+			return origDiscardAll(opts);
+		};
+
+		const notes: Array<{ text: string; level?: string }> = [];
+		await runCmd("team delete live --force", {
+			runtime: rt,
+			currentTeam: () => "live",
+			switchTeam: async () => {
+				events.push("switch");
+				await rt!.stopAndWait();
+				writeActiveTeam(dir, "default");
+				return { ok: true, message: "switched" };
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (msg: string, level?: string) => notes.push({ text: msg, level }), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		});
+
+		expect(events.indexOf("switch")).toBe(0);
+		expect(events.indexOf("stop")).toBeGreaterThan(-1);
+		expect(events.indexOf("discard")).toBeGreaterThan(events.indexOf("stop"));
+		expect(existsSync(wtBusy.path), `busy worktree should be removed after stop: ${JSON.stringify(notes)}`).toBe(false);
+		expect(existsSync(pathsLive.root), `live team dir should be deleted: ${JSON.stringify(notes)}`).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtBusy.branch}`]).ok).toBe(false);
+		expect(notes.some((n) => n.level === "error")).toBe(false);
+		expect(parseWorktreeDropArgs(["-f", "t-1"])).toEqual({ taskId: "t-1", all: false, force: true });
+	} finally {
+		releaseBusyLock?.();
+		rt?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
