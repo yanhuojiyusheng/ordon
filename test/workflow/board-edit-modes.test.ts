@@ -1,0 +1,173 @@
+import { rmSync } from "node:fs";
+import { expect, it } from "vitest";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createBoardTool } from "../../src/tools/boss/board.ts";
+import { createMemberBoardTool } from "../../src/tools/member/board.ts";
+import {
+	applyBoardMutation,
+	BOARD_PREVIEW_CHARS,
+	BOARD_WRITE_MAX_CHARS,
+	formatBoardWriteNote,
+} from "../../src/workflow/board-edit.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { freshProject } from "../helpers/fixture.ts";
+
+function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map((item) => item.text ?? "").join("\n");
+}
+
+it("board-edit: supports overwrite, prepend-at-top, targeted edit/delete, and enforces the 2000-char cap", () => {
+	expect(BOARD_WRITE_MAX_CHARS).toBe(2000);
+	expect(BOARD_PREVIEW_CHARS).toBe(800);
+
+	// 1) Full overwrite + clear
+	const replaced = applyBoardMutation("old", { content: "# Goal\nKeep it small" });
+	expect(replaced.ok && replaced.mode === "replace" && replaced.next === "# Goal\nKeep it small").toBe(true);
+	const cleared = applyBoardMutation("old", { content: "" });
+	expect(cleared.ok && cleared.next === "").toBe(true);
+
+	// 2) Prepend inserts newest entry at the top so it always appears inside the 800-char [BOARD] slice
+	const prependedEmpty = applyBoardMutation("", { prepend: "- First rule" });
+	expect(prependedEmpty.ok && prependedEmpty.mode === "prepend" && prependedEmpty.next === "- First rule").toBe(true);
+	const prepended = applyBoardMutation("# Goal\nOld baseline", { prepend: "## Alert\nDo not touch vitest.config.ts" });
+	expect(prepended.ok && prepended.mode === "prepend").toBe(true);
+	if (prepended.ok) {
+		expect(prepended.next).toBe("## Alert\nDo not touch vitest.config.ts\n\n# Goal\nOld baseline");
+	}
+
+	// 3) Targeted edit: unique replacement preserves `$&` literally, and empty newText deletes cleanly
+	const edited = applyBoardMutation("# Goal\nBase: old-sha\n\n# Rules\nNo push", {
+		oldText: "Base: old-sha",
+		newText: "Base: $&-new-sha",
+	});
+	expect(edited.ok && edited.mode === "edit" && edited.next.includes("Base: $&-new-sha")).toBe(true);
+
+	const deleted = applyBoardMutation("# Top\n\n- Obsolete rule\n\n# Bottom", {
+		oldText: "- Obsolete rule",
+		newText: "",
+	});
+	expect(deleted.ok && deleted.next === "# Top\n\n# Bottom").toBe(true);
+
+	// 4) Validation failures: missing match, ambiguous match, half-edit, conflicting modes, empty prepend
+	const missing = applyBoardMutation("# Goal", { oldText: "absent", newText: "x" });
+	expect(missing.ok).toBe(false);
+	const ambiguous = applyBoardMutation("dup\ndup", { oldText: "dup", newText: "one" });
+	expect(!ambiguous.ok && ambiguous.message.includes("matched 2 places")).toBe(true);
+	const halfEdit = applyBoardMutation("# Goal", { oldText: "# Goal" });
+	expect(!halfEdit.ok && halfEdit.message.includes("both oldText and newText")).toBe(true);
+	const conflicting = applyBoardMutation("# Goal", { content: "a", prepend: "b" });
+	expect(!conflicting.ok && conflicting.message.includes("only one board write mode")).toBe(true);
+	const emptyPrepend = applyBoardMutation("# Goal", { prepend: "   \n  " });
+	expect(!emptyPrepend.ok && emptyPrepend.message.includes("non-empty")).toBe(true);
+
+	// 5) Hard 2000-character limit across all 3 write modes
+	const exactLimit = applyBoardMutation("", { content: "a".repeat(2000) });
+	expect(exactLimit.ok && exactLimit.next.length === 2000).toBe(true);
+
+	const overReplace = applyBoardMutation("", { content: "a".repeat(2001) });
+	expect(!overReplace.ok && overReplace.message.includes("2000-character limit") && overReplace.message.includes("condense the board")).toBe(true);
+
+	const overPrepend = applyBoardMutation("a".repeat(1995), { prepend: "123456" });
+	expect(!overPrepend.ok && overPrepend.message.includes("condense the board")).toBe(true);
+
+	const overEdit = applyBoardMutation(`head ${"a".repeat(1990)}`, { oldText: "head", newText: "header-too-long" });
+	expect(!overEdit.ok && overEdit.message.includes("condense the board")).toBe(true);
+
+	// 6) Receipt notes
+	expect(formatBoardWriteNote(0)).toContain("cleared");
+	expect(formatBoardWriteNote(500)).toBe("(500/2000 chars)");
+	expect(formatBoardWriteNote(1200)).toContain("first 800 chars");
+});
+
+it("boss board tool: supports prepend, partial edit, 2000-char refusal, and department read-only guard", async () => {
+	const { dir, paths } = freshProject("boss-board-modes");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "Alex", role: "manager", department: "eng" }]);
+	team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	rt.pool.setContext = async () => {};
+	const tool = createBoardTool(() => rt);
+	const call = (params: Record<string, unknown>) =>
+		tool.execute("call-1", params as never, undefined as never, undefined as never, undefined as never);
+	try {
+		const w1 = await call({ content: "# Goal\nShip board v2" });
+		expect(w1.isError).not.toBe(true);
+		expect(textOf(w1)).toContain("(20/2000 chars)");
+
+		const w2 = await call({ prepend: "## New rule\nKeep under 800 chars" });
+		expect(w2.isError).not.toBe(true);
+		expect(rt.readBoard()).toBe("## New rule\nKeep under 800 chars\n\n# Goal\nShip board v2");
+
+		const w3 = await call({ oldText: "Ship board v2", newText: "Ship board v3" });
+		expect(w3.isError).not.toBe(true);
+		expect(rt.readBoard()).toContain("Ship board v3");
+
+		// Over 2000 chars is refused without mutating disk
+		const beforeOver = rt.readBoard();
+		const over = await call({ prepend: "x".repeat(2000) });
+		expect(over.isError).toBe(true);
+		expect(textOf(over)).toContain("condense the board");
+		expect(rt.readBoard()).toBe(beforeOver);
+
+		// Combining department with prepend or oldText/newText is refused
+		const badDeptPrepend = await call({ department: "eng", prepend: "nope" });
+		expect(badDeptPrepend.isError).toBe(true);
+		const badDeptEdit = await call({ department: "eng", oldText: "a", newText: "b" });
+		expect(badDeptEdit.isError).toBe(true);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-char cap cleanly", async () => {
+	const { dir, paths } = freshProject("member-board-modes");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Alex", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Sam", role: "worker", department: "eng" },
+	]);
+	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	rt.pool.setContext = async () => {};
+	const memberTool = createMemberBoardTool(
+		1,
+		"eng",
+		() => true,
+		async (payload) => rt.handleMemberRpc("m1", payload),
+	);
+	const call = (params: Record<string, unknown>) =>
+		memberTool.execute("call-m", params as never, undefined as never, undefined as never, undefined as never);
+	try {
+		const init = await call({ content: "# Eng baseline\nKeep API stable" });
+		expect(init.isError).not.toBe(true);
+		expect(textOf(init)).toContain("direct sub-department managers were notified");
+
+		const prep = await call({ prepend: "## Urgent\nFreeze schema" });
+		expect(prep.isError).not.toBe(true);
+		expect(rt.readDepartmentBoard("eng")).toBe("## Urgent\nFreeze schema\n\n# Eng baseline\nKeep API stable");
+
+		const patch = await call({ oldText: "Keep API stable", newText: "Keep RPC stable" });
+		expect(patch.isError).not.toBe(true);
+		expect(rt.readDepartmentBoard("eng")).toContain("Keep RPC stable");
+
+		const del = await call({ oldText: "## Urgent\nFreeze schema", newText: "" });
+		expect(del.isError).not.toBe(true);
+		expect(rt.readDepartmentBoard("eng")).toBe("# Eng baseline\nKeep RPC stable");
+
+		const over = await call({ content: "z".repeat(2005) });
+		expect(over.isError).toBe(true);
+		expect(textOf(over)).toContain("condense the board");
+		expect(rt.readDepartmentBoard("eng")).toBe("# Eng baseline\nKeep RPC stable");
+
+		const crossDept = await call({ department: "qa", prepend: "nope" });
+		expect(crossDept.isError).toBe(true);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

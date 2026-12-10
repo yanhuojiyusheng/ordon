@@ -1,16 +1,37 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	BOARD_PREVIEW_CHARS,
+	BOARD_WRITE_MAX_CHARS,
+	hasBoardWriteArgs,
+	validateBoardMutationShape,
+} from "../../workflow/board-edit.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
 	content: Type.Optional(
 		Type.String({
-			description: "Markdown to write into your department board (an empty string clears the board); omit it to only read the board content",
+			description: `Full Markdown overwrite of your department board (≤ ${BOARD_WRITE_MAX_CHARS} chars; pass "" to clear). Mutually exclusive with prepend and oldText/newText.`,
+		}),
+	),
+	prepend: Type.Optional(
+		Type.String({
+			description: `Insert a short new entry at the top of your department board so the latest item is always visible first (total ≤ ${BOARD_WRITE_MAX_CHARS} chars). Mutually exclusive with content and oldText/newText.`,
+		}),
+	),
+	oldText: Type.Optional(
+		Type.String({
+			description: "Exact unique text in your current department board to replace or delete (must be paired with newText).",
+		}),
+	),
+	newText: Type.Optional(
+		Type.String({
+			description: 'Replacement text for oldText (pass "" to delete oldText; must be paired with oldText).',
 		}),
 	),
 	department: Type.Optional(
 		Type.String({
-			description: "Optional: read-only view of a direct sub-department board (leave empty for your own board); when department is passed you must not also pass content",
+			description: "Optional: read-only view of a direct sub-department board (leave empty for your own board); cannot be combined with any write argument",
 		}),
 	),
 });
@@ -28,16 +49,22 @@ export function createMemberBoardTool(
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`${deptLabelEn} board tool: maintain this department's breakdown goals, interface contracts and boundaries (no running history log). Writes sync immediately to this department's members and direct sub-department managers (truncated past 800 chars in their [BOARD]). Omit content to read the current board; pass department for a read-only view of a direct sub-department board.`,
-		promptSnippet: "Read or write your department board, or read a direct sub-department board (read-only).",
+			`${deptLabelEn} board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; department members and direct sub-department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, interface contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries (use report(done)). With no write args, reads your department board (or pass department for a read-only direct sub-department board). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
+		promptSnippet:
+			`Read/write your concise department board (≤${BOARD_WRITE_MAX_CHARS} chars; content overwrite, prepend at top, or oldText/newText edit), or pass department to read a direct sub-department board.`,
 		parameters,
 		async execute(_id, params) {
 			const targetDept = params.department?.trim();
-			if (targetDept && params.content !== undefined && targetDept !== (department ?? "").trim()) {
-				return refused(`You may only edit the ${deptLabel} board and cannot rewrite the "${targetDept}" board; pass department only to read a direct sub-department board.`);
+			const isWrite = hasBoardWriteArgs(params);
+			if (targetDept && isWrite && targetDept !== (department ?? "").trim()) {
+				return refused(
+					`You may only edit the ${deptLabel} board and cannot rewrite the "${targetDept}" board; pass department only to read a direct sub-department board.`,
+				);
 			}
+			const shape = validateBoardMutationShape(params);
+			if (!shape.ok) return refused(shape.message);
 			const requestId = nextRequestId("board");
-			const actionLabel = params.content !== undefined ? "write" : "read";
+			const actionLabel = isWrite ? "write" : "read";
 			const scopeLabel = targetDept || department || "this department";
 			return dispatchMemberRequest(
 				{
@@ -45,6 +72,9 @@ export function createMemberBoardTool(
 					requestId,
 					generation,
 					...(params.content !== undefined ? { content: params.content } : {}),
+					...(params.prepend !== undefined ? { prepend: params.prepend } : {}),
+					...(params.oldText !== undefined ? { oldText: params.oldText } : {}),
+					...(params.newText !== undefined ? { newText: params.newText } : {}),
 					...(targetDept ? { department: targetDept } : {}),
 				},
 				emit,

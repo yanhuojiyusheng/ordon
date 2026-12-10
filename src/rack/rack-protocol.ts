@@ -336,7 +336,16 @@ export type RackEvent =
 	/** A manager managing its own department main branch and direct isolated worktrees (creating a department branch on demand, merging into the department main branch, syncing up to the superior baseline, listing and cleaning up). */
 	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string }
 	/** A manager reading and writing its own department board, or reading a direct sub-department board read-only. */
-	| { kind: "board"; requestId: string; generation: number; content?: string; department?: string }
+	| {
+			kind: "board";
+			requestId: string;
+			generation: number;
+			content?: string;
+			prepend?: string;
+			oldText?: string;
+			newText?: string;
+			department?: string;
+	  }
 	/** A manager adjusting its own department and direct sub-departments within its own authority (creating a sub-department, transferring members, appointing/removing a sub-department manager, dissolving an empty shell sub-department). */
 	| {
 			kind: "dept";

@@ -5,6 +5,7 @@ import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
+import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
@@ -1018,7 +1019,7 @@ export class DeliveryController {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const targetDept = event.department?.trim() || departmentOf(sender);
-		const isWrite = event.content !== undefined;
+		const isWrite = hasBoardWriteArgs(event);
 		const verdict = authorize(team, {
 			from: actor.name,
 			action: "board",
@@ -1029,11 +1030,15 @@ export class DeliveryController {
 			return { ok: false, text: verdict.reason ?? "board refused" };
 		}
 		if (isWrite) {
-			const path = this.host.writeDepartmentBoard(targetDept, event.content ?? "");
+			const applied = applyBoardMutation(this.host.readDepartmentBoard(targetDept), event);
+			if (!applied.ok) {
+				return { ok: false, text: applied.message };
+			}
+			const path = this.host.writeDepartmentBoard(targetDept, applied.next);
 			return {
 				ok: true,
-				text: `Updated the "${targetDept}" department board (${path}); members of this department and its direct child departments were notified.`,
-				details: { department: targetDept, path },
+				text: `Updated the "${targetDept}" department board (${path}) ${formatBoardWriteNote(applied.next.length)}; members of this department and direct sub-department managers were notified.`,
+				details: { department: targetDept, path, mode: applied.mode, length: applied.next.length },
 			};
 		}
 		const text = this.host.readDepartmentBoard(targetDept);

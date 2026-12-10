@@ -1,14 +1,40 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { authorize } from "../../team/authz.js";
+import {
+	applyBoardMutation,
+	BOARD_PREVIEW_CHARS,
+	BOARD_WRITE_MAX_CHARS,
+	formatBoardWriteNote,
+	hasBoardWriteArgs,
+} from "../../workflow/board-edit.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	content: Type.Optional(Type.String({ description: "Markdown to write into the root board; omit to return the current board" })),
+	content: Type.Optional(
+		Type.String({
+			description: `Full Markdown overwrite of the root board (≤ ${BOARD_WRITE_MAX_CHARS} chars; pass "" to clear). Mutually exclusive with prepend and oldText/newText.`,
+		}),
+	),
+	prepend: Type.Optional(
+		Type.String({
+			description: `Insert a short new entry at the top of the root board so the latest item is always visible first (total ≤ ${BOARD_WRITE_MAX_CHARS} chars). Mutually exclusive with content and oldText/newText.`,
+		}),
+	),
+	oldText: Type.Optional(
+		Type.String({
+			description: "Exact unique text in the current root board to replace or delete (must be paired with newText).",
+		}),
+	),
+	newText: Type.Optional(
+		Type.String({
+			description: 'Replacement text for oldText (pass "" to delete oldText; must be paired with oldText).',
+		}),
+	),
 	department: Type.Optional(
 		Type.String({
 			description:
-				"Optional: read-only view of a direct top-level department board (or of a vacant sub-department under acting management); department cannot be combined with content",
+				"Optional: read-only view of a direct top-level department board (or of a vacant sub-department under acting management); cannot be combined with any write argument",
 		}),
 	),
 });
@@ -19,21 +45,21 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		label: "Board",
 		exposure: "model-only",
 		description:
-			"Layered shared board tool: with department left empty, read/write the root board .pi/steward/board.md (direct reports and top-level department managers see it in [BOARD], truncated past 800 chars). Passing department switches to a read-only view of a direct top-level department board. Omit content to return the current board; pass content to write the root board (an empty string clears it).",
+			`Layered shared board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; direct reports and top-level department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries. With no write args, reads the root board (or pass department for a read-only direct department board). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
 		promptSnippet:
-			"Read/write the root board (synced to direct reports and top-level managers), or pass department for a read-only direct-department board.",
+			`Read/write the concise root board (≤${BOARD_WRITE_MAX_CHARS} chars; content overwrite, prepend at top, or oldText/newText edit), or pass department to read a direct department board.`,
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const targetDept = params.department?.trim();
-			if (targetDept && params.content !== undefined) {
-				// The two parameters are mutually exclusive: department is for read-only viewing only. Without this guard the call
-				// falls into the authorization layer's write-department branch and reports "the board should be maintained by that department's manager" — a param misuse misread as insufficient permission.
+			const isWrite = hasBoardWriteArgs(params);
+			if (targetDept && isWrite) {
+				// The read-only department selector and write arguments are mutually exclusive.
 				return {
 					content: [
 						{
 							type: "text",
-							text: "Refused: department is only for read-only viewing of a department board and cannot be combined with content; to write the root board, drop department",
+							text: "Refused: department is only for read-only viewing of a department board and cannot be combined with content/prepend/oldText/newText; to edit the root board, drop department",
 						},
 					],
 					details: { ok: false, department: targetDept },
@@ -60,7 +86,7 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 					details: { ok: true, department: targetDept, length: text.length },
 				};
 			}
-			if (params.content === undefined) {
+			if (!isWrite) {
 				const text = runtime.readBoard();
 				return {
 					content: [{ type: "text", text: text.trim() ? text : "(the root board is empty)" }],
@@ -69,8 +95,19 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 			}
 			const blocked = runtime.blockedFromEditing();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
-			const path = runtime.writeBoard(params.content);
-			return { content: [{ type: "text", text: `Wrote ${path}` }], details: { path } };
+			const applied = applyBoardMutation(runtime.readBoard(), params);
+			if (!applied.ok) {
+				return {
+					content: [{ type: "text", text: applied.message }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+			const path = runtime.writeBoard(applied.next);
+			return {
+				content: [{ type: "text", text: `Wrote ${path} ${formatBoardWriteNote(applied.next.length)}` }],
+				details: { path, mode: applied.mode, length: applied.next.length },
+			};
 		},
 	};
 }
