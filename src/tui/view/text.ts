@@ -50,9 +50,6 @@ export function labelPrefix(lang: StewardLanguage | undefined, key: ViewLabelKey
 export const LIST_SEP: BilingualText = { en: ", ", zh: "、" };
 
 export const TXT = {
-	sep: {
-		dot: { en: " · ", zh: " · " },
-	},
 	node: {
 		you: { en: "you", zh: "你" },
 		youParen: { en: "(you)", zh: "(你)" },
@@ -164,20 +161,17 @@ export const TXT = {
 		},
 		backToList: { en: " Esc back to list ", zh: " Esc 返回列表 " },
 		closePane: { en: " k/p/Esc close ", zh: " k/p/Esc 关闭 " },
-		nodeLine: { en: "Node: {label}{role}", zh: "节点：{label}{role}" },
 		nodeStatus: { en: "{head} · status: {note}", zh: "{head} · 状态：{note}" },
 		relatedTask: { en: "Related task: {id}{title} ({from} {arrow} {to})", zh: "关联工单：{id}{title}（{from} {arrow} {to}）" },
 		noLinkedTask: {
 			en: "No open task linked to this node (it may be waiting for a reply or a summary).",
 			zh: "当前节点暂无关联的未结单工单（可能在等待对话回复或阶段汇总）。",
 		},
-		title: { en: "Title: {title} ({id})", zh: "标题：{title} ({id})" },
 		flow: {
 			en: "Flow: {fromLabel} ({from}) {arrow} {toLabel} ({to}) · Dept: {dept}",
 			zh: "派活流向：{fromLabel} ({from}) {arrow} {toLabel} ({to}) · 部门：{dept}",
 		},
 		crumbCurrent: { en: "{title} (current)", zh: "{title}(当前)" },
-		source: { en: "Source: {crumb}", zh: "任务来源：{crumb}" },
 		status: {
 			en: "Status: {vis} · elapsed {elapsed} · created {created}{reported}",
 			zh: "状态：{vis} · 耗时：{elapsed} · 创建：{created}{reported}",
@@ -214,7 +208,6 @@ export const TXT = {
 		},
 		liveTag: { en: "[In-flight] ", zh: "[在途] " },
 		closedTag: { en: "[Closed] ", zh: "[已结] " },
-		reportedTag: { en: " · reported", zh: " · 已正式交卷" },
 	},
 	plan: {
 		rootTask: { en: "current root task", zh: "当前根任务" },
