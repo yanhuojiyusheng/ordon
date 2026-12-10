@@ -146,8 +146,19 @@ interface Row {
 	[key: string]: unknown;
 }
 const themeOfTest: PanelTheme = { fg: (_c: string, t: string) => t } as unknown as PanelTheme;
+/**
+ * 面板语言必须由用例显式钉死：默认 `zh` 只是保旧行为，真实链路 `StewardUI` 传的是
+ * `langOf(runtime)`（即 `config.language`，默认 `en`）。逐字断言中文的夹具一律写 `"zh"`，
+ * en 用例写 `"en"`，两边都不吃默认值。
+ */
+const panelWith = (
+	deps: Record<string, unknown>,
+	lang: "zh" | "en",
+	bossBusy: () => boolean = () => false,
+): InstanceType<typeof PanelForTest> =>
+	new PanelForTest(deps as unknown as PanelDeps, themeOfTest, bossBusy, () => lang);
 const panelOf = (rows: Row[], focus: string | undefined): InstanceType<typeof PanelForTest> =>
-	new PanelForTest({ lines: () => rows, focus } as unknown as PanelDeps, themeOfTest);
+	panelWith({ lines: () => rows, focus }, "zh");
 const runRow = (name: string, codename: string, extra: Partial<Row> = {}): Row => ({
 	codename,
 	name,
@@ -184,7 +195,7 @@ it("面板：不再常驻成员名单，异常成员在状态条右侧计数；/
 		runRow("w4", "小雨", { department: "", role: "planner", state: "dead" }),
 	];
 	const colors: Array<[string, string]> = [];
-	const panel = new PanelForTest({ lines: () => rows } as unknown as PanelDeps, { fg(color: string, text: string) { colors.push([color, text]); return text; } } as unknown as PanelTheme, () => true);
+	const panel = new PanelForTest({ lines: () => rows } as unknown as PanelDeps, { fg(color: string, text: string) { colors.push([color, text]); return text; } } as unknown as PanelTheme, () => true, () => "zh");
 	const lines = panel.render(100);
 	expect(lines.length, `名单不再画进面板：${JSON.stringify(lines)}`).toBe(1);
 	expect(!rows.some((row) => first(lines).includes(row.codename)), `状态条里不应出现成员名：${first(lines)}`).toBeTruthy();
@@ -207,6 +218,8 @@ it("计划框：boss 有计划时挂在状态条上方，标题 + 三态步骤�
 	const panel = new PanelForTest(
 		{ lines: () => [], bossActivePlan: () => ({ taskId: "t-root", plan: { note: "全局联调", steps, updatedAt: 1 } }) } as unknown as PanelDeps,
 		themeOfTest,
+		() => false,
+		() => "zh",
 	);
 	const lines = panel.render(80);
 	expect(lines.length, `计划框最多 9 行（标题 + 8 步）+ 状态条 1 行，实际 ${lines.length}`).toBe(10);
@@ -396,6 +409,8 @@ it("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲步骤名�
 			bossActivePlan: () => ({ taskId: "t-root", plan: bossPlan }),
 		} as unknown as PanelDeps,
 		themeOfTest,
+		() => false,
+		() => "zh",
 	);
 	const bossLines = panel.render(100);
 	expect(last(bossLines).includes("对话对象 boss [1/2]"), `Boss 状态条应显示 [k/N]：${last(bossLines)}`).toBeTruthy();
@@ -409,6 +424,8 @@ it("状态条与聚焦视图：展示 boss [k/N]、成员 k/N、空闲步骤名�
 			focus: "w1",
 		} as unknown as PanelDeps,
 		themeOfTest,
+		() => false,
+		() => "zh",
 	);
 	const focusLines = focusedPanel.render(100);
 	expect(focusLines[0], `聚焦头：${focusLines[0]}`).toBe("╭─ ○ 顾远 · worker/core · idle · 1/3");
@@ -424,7 +441,7 @@ it("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输
 	hireMembers(team, paths, [{ name: "lin", codename: "小林", role: "worker", department: "core" }]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss() {} });
-	const panel = new PanelForTest(runtime as unknown as PanelDeps, themeOfTest);
+	const panel = new PanelForTest(runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 	await runStewardCommand("switch lin", {
 		runtime,
 		ui: { attach() {}, refresh() {} },
@@ -500,9 +517,9 @@ const brokenTeamFixture = async (tag: string, { focus }: { focus?: string } = {}
 
 it("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态条仍是完整一行", async () => {
 	const fx = await brokenTeamFixture("panel-broken-team");
-	const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest);
+	const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 	const colors: Array<[string, string]> = [];
-	const painted = new PanelForTest(fx.runtime as unknown as PanelDeps, { fg: (color: string, text: string) => (colors.push([color, text]), text) } as unknown as PanelTheme);
+	const painted = new PanelForTest(fx.runtime as unknown as PanelDeps, { fg: (color: string, text: string) => (colors.push([color, text]), text) } as unknown as PanelTheme, () => false, () => "zh");
 	try {
 		// 冷启动即坏：旧实现直接抛 TeamError（pi-tui 定时渲染会因此把宿主带走）。
 		for (const width of [140, 100, 40, 30]) {
@@ -556,7 +573,7 @@ it("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态�
 it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染都不抛、键入仍可用", async () => {
 	const fx = await brokenTeamFixture("panel-broken-team-focus", { focus: "w1" });
 	try {
-		const hinted = focusPrompt(fx.runtime);
+		const hinted = focusPrompt(fx.runtime, "zh");
 		// 读盘已失败，中文代号取不到，但「说给谁」必须照旧写出来（退化成内部 name）。
 		expect((hinted ?? "").startsWith("▸ 正在和 w1 说话"), `聚焦提示应照旧说出说给谁：${hinted}`).toBeTruthy();
 		expect((hinted ?? "").includes("团队数据读取失败"), `聚焦提示应补一句数据读取失败：${hinted}`).toBeTruthy();
@@ -579,7 +596,7 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 		const editor = new EditorForTest(tui, editorTheme as unknown as ConstructorParameters<typeof EditorForTest>[1], keybindings as unknown as ConstructorParameters<typeof EditorForTest>[2], {
 			escape: () => false,
 			themeOf: () => ({ fg: (_c: string, t: string) => t }),
-			prompt: () => focusPrompt(fx.runtime),
+			prompt: () => focusPrompt(fx.runtime, "zh"),
 		} as unknown as ConstructorParameters<typeof EditorForTest>[3]);
 		// 旧实现：prompt 回调里 `lines()` 抛 TeamError，render 直接炸。
 		for (const width of [80, 40]) {
@@ -594,12 +611,12 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 		editor.handleInput("b");
 		expect(editor.getText(), `连续键入应可用，实际 ${JSON.stringify(editor.getText())}`).toBe("ab");
 		// 面板与编辑器共用同一份运行时：坏数据下面板也必须能画（聚焦成员是窄窗口空 body 分支）。
-		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest);
+		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 		expect(panel.render(40).length, "聚焦失败态下面板仍只画状态条").toBe(1);
 
 		// 修好文件后下一帧自动回到正常提示。
 		fx.repair();
-		const fixed = focusPrompt(fx.runtime);
+		const fixed = focusPrompt(fx.runtime, "zh");
 		expect(!(fixed ?? "").includes("团队数据读取失败") && (fixed ?? "").includes("/steward switch boss"), `修复后提示应恢复常规文案：${fixed}`).toBeTruthy();
 	} finally {
 		fx.stop();
@@ -663,7 +680,7 @@ it("M9：编辑器提示行在 themeOf 缺失/抛错、fg 抛错时都只画已�
 it("优先级：成员焦点下 60–92 列仍完整保留切回指引与 esc，先省装饰再省会话说明", async () => {
 	const fx = await brokenTeamFixture("panel-degrade-order", { focus: "w1" });
 	try {
-		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest);
+		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 		for (const width of [60, 70, 80, 90, 92]) {
 			const text = stripAnsi(first(panel.render(width)));
 			expect(text.includes("/steward switch boss 回到 boss"), `${width} 列下必须保留切回指引：${text}`).toBeTruthy();
@@ -717,8 +734,165 @@ it("兜底：坏 team.json 下真实 `/steward switch boss` 仍能切回 boss �
 		expect(fx.runtime.focus, `焦点应回到 boss，实际 ${JSON.stringify(fx.runtime.focus)}`).toBe(undefined);
 		expect(refreshed, `应刷新界面一次，实际 ${refreshed} 次`).toBe(1);
 		// 切回后提示行回到 boss 口径（不再是成员提示）。
-		expect(focusPrompt(fx.runtime), "回到 boss 后不应再有成员聚焦提示").toBe(undefined);
+		expect(focusPrompt(fx.runtime, "zh"), "回到 boss 后不应再有成员聚焦提示").toBe(undefined);
 	} finally {
 		fx.stop();
 	}
+});
+
+// ---------------------------------------------------------------- en：默认英文界面（`config.language` 默认 `en`）
+it("en：状态条写 talking to / N members / N running，异常数与 esc 提示同步换语言", () => {
+	const rows = [
+		runRow("w1", "阿岩", { currentTool: "bash", lastText: "正在跑 pnpm test" }),
+		runRow("w2", "小满", { state: "stuck" }),
+		runRow("w3", "老周", { role: "reviewer", department: "", state: "dead" }),
+		runRow("w4", "小雨", { state: "idle" }),
+	];
+	const colors: Array<[string, string]> = [];
+	const painted = new PanelForTest(
+		{ lines: () => rows, focus: undefined } as unknown as PanelDeps,
+		{ fg(color: string, text: string) { colors.push([color, text]); return text; } } as unknown as PanelTheme,
+		() => true,
+		() => "en",
+	);
+	const boss = panelWith({ lines: () => rows, focus: undefined }, "en", () => true).render(100);
+	expect(boss.length, `en 无内容挂载时也只剩状态条：${JSON.stringify(boss)}`).toBe(1);
+	const head = first(boss);
+	expect(head.startsWith("── steward") && visibleWidth(head) === 100, `en 状态条以横线起头并铺满整行：${head}`).toBeTruthy();
+	for (const part of ["talking to boss", "4 members", "1 running", "⚠ 2 alerts · esc interrupt"]) {
+		expect(head.includes(part), `en 状态条缺「${part}」：${head}`).toBeTruthy();
+	}
+	expect(painted.render(100).length, "en 配色注入不得改变行数").toBe(1);
+	expect(colors.some(([color, text]) => color === "warning" && text.includes("2 alerts")), `en 异常数仍走 warning：${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
+	expect(colors.some(([color, text]) => color === "accent" && text === "steward"), "en steward 标识仍走 accent").toBeTruthy();
+
+	const member = panelWith({ lines: () => rows, focus: "w1" }, "en").render(100);
+	expect(member.length, `en 聚焦视图行数恒定：${member.length}`).toBe(2 + FOCUS_WINDOW_ROWS);
+	expect(first(member), `en 聚焦头：${first(member)}`).toBe("╭─ ● 阿岩 · worker/core · running");
+	expect(at(member, member.length - 2), `en 聚焦日志贴着状态条：${at(member, member.length - 2)}`).toBe("│ ▸ 正在跑 pnpm test");
+	expect(last(member).includes("talking to 阿岩"), `en 状态条要说给谁：${last(member)}`).toBeTruthy();
+	for (const width of [150, 100, 60]) {
+		expect(panelWith({ lines: () => rows, focus: undefined }, "en", () => true).render(width).every((line) => visibleWidth(line) <= width), `${width} 列 en 状态条超宽`).toBeTruthy();
+	}
+});
+
+it("en：计划框标题写 boss plan · k/N · 备注，三态步骤与状态条 [k/N] 同步换语言", () => {
+	const steps = Array.from({ length: 10 }, (_, i) => ({ title: `第${i + 1}步`, status: i < 2 ? "done" : i === 2 ? "in_progress" : "pending" }));
+	const panel = panelWith(
+		{ lines: () => [], bossActivePlan: () => ({ taskId: "t-root", plan: { note: "全局联调", steps, updatedAt: 1 } }) },
+		"en",
+	);
+	const lines = panel.render(80);
+	expect(lines.length, `en 计划框最多 9 行 + 状态条 1 行，实际 ${lines.length}`).toBe(10);
+	expect(first(lines), `en 计划框标题：${first(lines)}`).toBe("╭─ boss plan · 2/10 · 全局联调");
+	expect(at(lines, 1) === "│ ✓ 第1步" && lines[3] === "│ ● 第3步" && lines[4] === "│ ○ 第4步", `en 三态步骤：${JSON.stringify(lines.slice(1, 5))}`).toBeTruthy();
+	expect(last(lines).startsWith("├─ steward") && last(lines).includes("talking to boss [2/10]"), `en 状态条在最下方：${last(lines)}`).toBeTruthy();
+	for (const width of [30, 56]) {
+		expect(panel.render(width).every((line) => visibleWidth(line) <= width), `${width} 列 en 计划框不超宽`).toBeTruthy();
+	}
+});
+
+it("en：聚焦头写 Boss direct，聚焦提示行说给谁并保留切回指引", async () => {
+	const rows = [
+		runRow("w1", "阿岩", { currentTool: "bash", lastText: "正在跑 pnpm test", recent: ["先看一眼 README", "再跑测试"], ghostFresh: true }),
+		runRow("w3", "老周", { role: "reviewer", department: "", state: "dead" }),
+	];
+	const focused = panelWith({ lines: () => rows, focus: "w1" }, "en").render(100);
+	expect(focused.length, `en 聚焦视图行数恒定：${focused.length}`).toBe(2 + FOCUS_WINDOW_ROWS);
+	expect(first(focused), `en 聚焦头：${first(focused)}`).toBe("╭─ ● 阿岩 · worker/core · running");
+	expect(at(focused, focused.length - 2), `en 聚焦日志：${at(focused, focused.length - 2)}`).toBe("│ ▸ 正在跑 pnpm test");
+	// 部门为空的成员在中文里写「boss 直属」，en 必须同样给出目的地而不是留空。
+	const bossDirect = panelWith({ lines: () => rows, focus: "w3" }, "en").render(100);
+	expect(first(bossDirect).includes("reviewer/Boss direct · dead"), `en 空部门应写 Boss direct：${first(bossDirect)}`).toBeTruthy();
+
+	const { dir } = freshProject("panel-prompt-en");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtime.start();
+	try {
+		const hired = await hireApproved(runtime, [{ name: "w1", codename: "阿岩", role: "worker" }]);
+		expect(hired.ok, `hire 失败：${hired.message}`).toBeTruthy();
+		runtime.focusOn("w1");
+		expect(focusPrompt(runtime, "en"), "en 聚焦提示行").toBe("▸ Talking to 阿岩 · /steward switch boss back to boss");
+		runtime.focusOn("boss");
+		expect(focusPrompt(runtime, "en"), "回 boss 后不再有成员提示").toBe(undefined);
+	} finally {
+		runtime.stop();
+	}
+});
+
+it("en：坏 team.json 兜底行写 team data read failed + reason + 切回指引 + esc", async () => {
+	const fx = await brokenTeamFixture("panel-broken-team-en");
+	const colors: Array<[string, string]> = [];
+	const painted = new PanelForTest(
+		fx.runtime as unknown as PanelDeps,
+		{ fg: (color: string, text: string) => (colors.push([color, text]), text) } as unknown as PanelTheme,
+		() => false,
+		() => "en",
+	);
+	try {
+		const panel = panelWith(fx.runtime as unknown as Record<string, unknown>, "en");
+		for (const width of [160, 140, 120]) {
+			const text = stripAnsi(first(panel.render(width)));
+			for (const part of ["team data read failed", "reason: ", "TeamError", "/steward switch boss back to boss", "esc exit"]) {
+				expect(text.includes(part), `${width} 列 en 兜底行缺「${part}」：${text}`).toBeTruthy();
+			}
+			expect(visibleWidth(text), `${width} 列 en 兜底行不得超宽（${visibleWidth(text)}）：${text}`).toBeLessThanOrEqual(width);
+		}
+		// 100 列：先舍装饰，错误、原因、指引、esc 仍在。
+		const mid = stripAnsi(first(panel.render(100)));
+		expect(mid.includes("team data read failed") && mid.includes("reason: ") && mid.includes("/steward switch boss back to boss") && mid.includes("esc exit"), `100 列 en 兜底行丢掉恒留信息：${mid}`).toBeTruthy();
+		expect(visibleWidth(mid), `100 列 en 兜底行不得超宽：${mid}`).toBeLessThanOrEqual(100);
+		// 80 列：原因像中文那档一样先让位，但错误 + 指引 + esc 一个都不能少。
+		const tight = stripAnsi(first(panel.render(80)));
+		expect(tight.includes("team data read failed") && tight.includes("/steward switch boss back to boss") && tight.includes("esc exit"), `80 列 en 兜底行丢掉恒留信息：${tight}`).toBeTruthy();
+		expect(visibleWidth(tight), `80 列 en 兜底行不得超宽：${tight}`).toBeLessThanOrEqual(80);
+		// 60 列（boss 焦点）：恒留段放不下时先舍「切回指引」（已在 boss），错误与 esc 必须留着。
+		const narrow = stripAnsi(first(panel.render(60)));
+		expect(narrow.includes("team data read failed") && narrow.includes("esc exit"), `60 列 en 兜底行丢了错误或 esc：${narrow}`).toBeTruthy();
+		expect(visibleWidth(narrow), `60 列 en 兜底行不得超宽：${narrow}`).toBeLessThanOrEqual(60);
+		// 无残留、无堆栈。
+		const wide = stripAnsi(first(panel.render(140)));
+		expect(!wide.includes("undefined") && !wide.includes("[object") && !wide.includes("at parseTeam"), `en 兜底行不得夹残留或堆栈：${wide}`).toBeTruthy();
+		expect(painted.render(140).length, "en 配色注入不得改变行数").toBe(1);
+		expect(colors.some(([color, text]) => color === "warning" && text.includes("team data read failed")), `en 错误提示走 warning：${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
+		expect(colors.some(([color]) => color === "accent"), "en steward 标识走 accent").toBeTruthy();
+
+		// 修好文件：下一帧自动回到英文常规状态条。
+		fx.repair();
+		const recovered = stripAnsi(first(panel.render(100)));
+		expect(!recovered.includes("team data read failed"), `en 修复后不应粘住错误：${recovered}`).toBeTruthy();
+		expect(recovered.includes("talking to boss") && recovered.includes("members"), `en 修复后应恢复常规状态条：${recovered}`).toBeTruthy();
+	} finally {
+		fx.stop();
+	}
+});
+
+it("en：聚焦成员时坏 team.json 仍保住切回指引，44 列退到最短命令", async () => {
+	const fx = await brokenTeamFixture("panel-broken-team-en-focus", { focus: "w1" });
+	try {
+		const panel = panelWith(fx.runtime as unknown as Record<string, unknown>, "en");
+		for (const width of [140, 100, 80, 60]) {
+			const text = stripAnsi(first(panel.render(width)));
+			expect(text.includes("/steward switch boss back to boss") && text.includes("esc exit"), `${width} 列 en 聚焦兜底行丢掉恒留段：${text}`).toBeTruthy();
+			expect(visibleWidth(text), `${width} 列 en 聚焦兜底行不得超宽（${visibleWidth(text)}）`).toBeLessThanOrEqual(width);
+		}
+		// 读盘失败取不到中文代号，但「说给谁」照旧写成内部 name（en 文案更长，140 列才排得下会话说明）。
+		expect(stripAnsi(first(panel.render(140))).includes("talking to w1"), "en 聚焦兜底行应写读不到代号时的 name").toBeTruthy();
+		// 极端窄：整段恒留段放不下，但最短切回命令必须在。
+		for (const width of [44, 40, 30]) {
+			const text = stripAnsi(first(panel.render(width)));
+			expect(text.includes("/steward switch boss"), `${width} 列应保留最短切回命令：${text}`).toBeTruthy();
+			for (const line of panel.render(width)) expect(visibleWidth(line), `${width} 列 en 兜底行超宽`).toBeLessThanOrEqual(width);
+		}
+		// 坏数据下的 en 提示行也照旧说给谁。
+		expect(focusPrompt(fx.runtime, "en"), "en 读盘失败时的提示行").toBe("▸ Talking to w1 · team data read failed · /steward switch boss back to boss");
+	} finally {
+		fx.stop();
+	}
+});
+
+it("面板：不显式传语言时仍是 zh（合成桩无 config，真实链路 StewardUI 才传 config.language）", () => {
+	const rows = [runRow("w1", "阿岩")];
+	const implicit = new PanelForTest({ lines: () => rows, focus: undefined } as unknown as PanelDeps, themeOfTest).render(100);
+	expect(last(implicit).includes("对话对象 boss") && last(implicit).includes("1 人"), `未接线时不得偷偷输出 en：${last(implicit)}`).toBeTruthy();
 });
