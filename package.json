@@ -12,7 +12,8 @@
 	"license": "MIT",
 	"files": [
 		"src",
-		"README.md"
+		"README.md",
+		"README.zh-CN.md"
 	],
 	"pi": {
 		"extensions": [
@@ -37,7 +38,7 @@
 		"probe:terminal": "node scripts/terminal-probe.mjs",
 		"test": "vitest run --configLoader native",
 		"test:watch": "vitest",
-		"check:strip-types": "node --experimental-strip-types -e \"import('./src/rack/rack-protocol.ts').then(() => import('./src/rack/member-tasks.ts')).then(() => import('./src/rack/model-cost.ts')).then(() => import('./src/rack/model-spec.ts')).then(() => import('./src/rack/trace-extract.ts')).then(() => import('./src/workflow/readonly.ts')).then(() => import('./src/workflow/clone-seed.ts')).then(() => import('./src/rack/worktree-guard.ts')).then(() => import('./src/rack/rack.ts'))\""
+		"check:strip-types": "node --experimental-strip-types -e \"import('./src/rack/rack-protocol.ts').then(() => import('./src/rack/member-tasks.ts')).then(() => import('./src/rack/model-cost.ts')).then(() => import('./src/rack/model-spec.ts')).then(() => import('./src/rack/trace-extract.ts')).then(() => import('./src/workflow/readonly.ts')).then(() => import('./src/workflow/clone-seed.ts')).then(() => import('./src/rack/worktree-guard.ts')).then(() => import('./src/rack/rack.ts')).then(() => process.exit(0))\""
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",
