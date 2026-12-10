@@ -85,7 +85,7 @@ def file_sha(path: str | None) -> str | None:
         return None
 
 
-def pin_language(cwd: str, lang: str = "zh") -> str:
+def pin_language(cwd: str, lang: str = "en") -> str:
     """把运行目录的项目级配置钉成 `lang`（`.pi/steward/config.json`）。
 
     真实默认是 en（配置不写 `language` ⇒ `DEFAULT_CONFIG.language = "en"`）；
@@ -117,10 +117,10 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 # ── 界面语言（本脚本唯一语言开关）────────────────────────────────────────
 # `config.json` 不写 language 时真实默认是 **en**（`DEFAULT_CONFIG.language = "en"`）。
-# 脚本在运行目录写项目级 `.pi/steward/config.json` 把语言钉成 `E2E_LANG`（默认 `zh`，
-# `--lang en` 可整轮切英文），判据语言因此确定、不受机器全局配置影响；
+# 脚本在运行目录写项目级 `.pi/steward/config.json` 把语言钉成 `E2E_LANG`（默认 `en`，
+# 与真实默认一致；`--lang zh` 可整轮切回中文判据），判据语言因此确定、不受机器全局配置影响；
 # 同时所有「TUI 人类可见文案」判据都写成 en/zh 双语枚举 —— 两个方向都能判。
-E2E_LANG = "zh"
+E2E_LANG = "en"
 TALKING_TO_LABELS = ("对话对象", "talking to")
 MEMBERS_UNIT = ("人", "members")
 RUNNING_UNIT = ("运行", "running")
