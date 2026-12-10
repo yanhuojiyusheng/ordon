@@ -59,7 +59,7 @@ export function isDirect(member: Pick<Member, "department">): boolean {
 /** 给人看的归属描述（提示词首行、面板、状态行共用）。`lang` 默认 `zh`，现有调用方输出不变。 */
 export function departmentLabel(member: Pick<Member, "department">, lang: StewardLanguage = "zh"): string {
 	const dept = departmentOf(member);
-	if (lang !== "zh") return dept ? `Member of "${dept}"` : "Direct to boss";
+	if (lang !== "zh") return dept ? `Member of "${dept}"` : "Boss direct";
 	return dept ? `「${dept}」部门` : "boss 直属";
 }
 

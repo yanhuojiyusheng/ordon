@@ -1282,5 +1282,5 @@ it("departmentLabel：lang 缺省与 zh 保持旧字面", () => {
 
 it("departmentLabel：lang=en 输出英文归属", () => {
 	expect(departmentLabel({ department: "docs" }, "en")).toBe('Member of "docs"');
-	expect(departmentLabel({ department: "" }, "en")).toBe("Direct to boss");
+	expect(departmentLabel({ department: "" }, "en")).toBe("Boss direct");
 });
