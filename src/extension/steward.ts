@@ -635,10 +635,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				);
 				return;
 			}
-			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail });
+			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail, lang });
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
-				const goalLines = renderGoalTreePlainWithLang(goalRows, runtime.config.language ?? "en");
+				const goalLines = renderGoalTreePlainWithLang(goalRows, lang);
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {

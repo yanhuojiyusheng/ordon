@@ -376,3 +376,29 @@ it("i18n 门禁：命令总览与 help 详情两语言不同、en 零中文残�
 	expect(enHelp === zhHelp, "/steward help 详情两语言不得相同").toBe(false);
 	expect(cjk.test(enHelp), `/steward help en 详情残留中文：\n${enHelp}`).toBe(false);
 });
+
+// cost 报表的人类可见文案走 `renderCostReport({ lang })`：脏配置下曾经恒为 en，
+// zh 用户看不到中文合计行。这条盯住「真实入口把语种透传下去」。
+it("cost：报表语种跟随配置（zh 出「合计」、en 出 Total，两路不同）", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-cost-lang-"));
+	const report = async (language: "en" | "zh") => {
+		const { deps } = makeCmdDeps(dir);
+		deps.runtime.config = { bossDelivery: "auto", language };
+		// 两行成员才触发「合计」行（metrics.ts：`lines.length > 1 || input.boss`），单行时只有成员行。
+		const usage = { input: 600, output: 600, cacheRead: 0, cacheWrite: 0, total: 1200 };
+		deps.runtime.costReport = () => [
+			{ who: "yan", name: "yan", tokens: 1200, cost: 0.25, usage },
+			{ who: "shen", name: "shen", tokens: 800, cost: 0.1, usage: { ...usage, total: 800 } },
+		];
+		const notes: string[] = [];
+		deps.ctx.hasUI = true;
+		deps.ctx.ui.notify = (text: string) => notes.push(text);
+		await runStewardCommand("cost", deps);
+		return notes.join("\n");
+	};
+	const zh = await report("zh");
+	const en = await report("en");
+	expect(zh.includes("合计"), `zh 配置下成本报表要出中文合计行（说明 lang 没透传）：${zh}`).toBeTruthy();
+	expect(en.includes("Total") && !en.includes("合计"), `en 配置下成本报表不得出中文：${en}`).toBeTruthy();
+	expect(zh === en, "成本报表两语言不得是同一份文案").toBe(false);
+});
