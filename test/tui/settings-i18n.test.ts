@@ -10,9 +10,10 @@ import {
 } from "../../src/tui/settings.ts";
 
 /**
- * settings 迁共享 `pickLang` 后的双语一致性门禁：
- * 同一 `BilingualText` 键在 en / zh 下取值必须不同，且 zh 侧与迁移前（commit 04da1b4 之前）
- * 的字面量逐字一致 —— 防止后续改文案时把中文顺手译成英文或反过来。
+ * Bilingual-consistency gate after settings moved to the shared `pickLang`:
+ * the same `BilingualText` key must resolve differently under en and zh, and the zh side must match, verbatim, the
+ * literal used before the migration (before commit 04da1b4) — so that later copy edits cannot quietly turn Chinese
+ * into English or the other way round.
  */
 it("settings/i18n：角色标签 en/zh 取值不同且 zh 逐字保留", () => {
 	const expectedZh: Record<string, string> = {
@@ -51,7 +52,7 @@ it("settings/i18n：语言项与跟随/继承标签 en/zh 取值不同且 zh 逐
 	expect(followLeaderLabel(2, "zh")).toBe("继承 L1 部长");
 	expect(followLeaderLabel(2, "en")).not.toBe(followLeaderLabel(2, "zh"));
 
-	// L1 无部长可继承：两种语言都回落到「跟随 boss / Follow Boss」。
+	// No manager to inherit from at L1: both languages fall back to "follow boss".
 	expect(followLeaderLabel(1, "en")).toBe(followBossLabel("en"));
 	expect(followLeaderLabel(1, "zh")).toBe(followBossLabel("zh"));
 });

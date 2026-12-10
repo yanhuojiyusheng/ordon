@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { errorScreenLines, summarizeTuiError } from "../../src/tui/fault.ts";
 import { clipDisplay, displayWidth } from "../../src/workflow/status.ts";
 
-/** 造一个带多行堆栈的 Error，模拟真实读取失败的 `error.stack`。 */
+/** Build an Error with a multi-line stack, mimicking a real read failure's `error.stack`. */
 const stackedError = () => {
 	const err = new Error("loadHandover failed: /repo/.pi/steward/teams/1205/handover.json 解析失败");
 	err.stack = [
@@ -15,16 +15,16 @@ const stackedError = () => {
 };
 
 /**
- * 语言口径：`summarizeTuiError` 的 `lang` 入参默认 `zh`，只为兼容尚未迁移的调用点
- * （`view/**`、`cost/**` 将在各自批次显式传 `config.language`）；
- * 测试一律显式传语言，避免默认值一改就把断言变成假绿。
+ * Language contract: `summarizeTuiError`'s `lang` parameter defaults to `zh`, only for compatibility with call sites
+ * that have not migrated yet (`view/**` and `cost/**` will pass `config.language` explicitly in their own batches);
+ * tests always pass a language explicitly, so a change to the default cannot turn assertions falsely green.
  */
 const inZh = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "zh");
 const inEn = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "en");
 
 describe("fault：错误摘要与错误屏", () => {
 	it("fault：不传 lang 时默认英文（未配置语言的线上路径）", () => {
-		// 默认值必须与 `DEFAULT_CONFIG.language` 同口径：`undefined` 落固定兜底文案时写英文。
+		// The default must match `DEFAULT_CONFIG.language`: when the language is `undefined`, the fixed fallback copy is English.
 		expect(summarizeTuiError(undefined), "默认应出英文兜底").toBe("unknown error");
 		expect(summarizeTuiError({ code: "EACCES" }), "对象同样走英文兜底").toBe("unknown error");
 	});
@@ -33,9 +33,9 @@ describe("fault：错误摘要与错误屏", () => {
 		const text = inZh(stackedError());
 		expect(text, `应为 name: message 单行，实际 ${text}`).toBe(`Error: ${stackedError().message}`);
 		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `堆栈不得混进摘要：${text}`).toBeTruthy();
-		// 保留原始 message（含绝对路径）供排障，不做脱敏。
+		// Keep the original message (including absolute paths) for troubleshooting; no redaction here.
 		expect(text.includes("/repo/.pi/steward/teams/1205/handover.json"), `应保留原始 message：${text}`).toBeTruthy();
-		// 摘要本身必须是可直接写进单元格的安全文本。
+		// The summary itself must be text that is safe to write straight into a cell.
 		expect(!text.includes("\u001b") && !text.includes("\t"), `摘要不得含控制字符：${text}`).toBeTruthy();
 	});
 
@@ -50,7 +50,7 @@ describe("fault：错误摘要与错误屏", () => {
 			const text = inZh(value);
 			expect(text, `${String(value)} 应落到固定兜底文案，实际 ${text}`).toBe("未知错误");
 		}
-		// 空字符串 / 只有堆栈帧的字符串同样走兜底，不能返回空串（否则错误屏只剩标题）。
+		// An empty string, or a string of stack frames only, goes through the same fallback — never return an empty string (the error screen would be left with just the title).
 		expect(inZh(""), "空字符串应落到兜底文案").toBe("未知错误");
 		expect(inZh("   \n\t  "), "纯空白应落到兜底文案").toBe("未知错误");
 		expect(inZh(new Error("")), "Error 保留 name: message 形态").toBe("Error:");
@@ -62,7 +62,7 @@ describe("fault：错误摘要与错误屏", () => {
 			expect(text, `${String(value)} 的英文兜底文案，实际 ${text}`).toBe("unknown error");
 		}
 		expect(inEn(""), "空字符串同样走英文兜底").toBe("unknown error");
-		// message 是用户数据原文（含路径/中文错误），只挑文案、不翻译。
+		// The message is the user's own data (paths and Chinese errors included): pick copy, never translate it.
 		expect(inEn("磁盘已满"), "message 原样透传").toBe("磁盘已满");
 		expect(inEn(new Error("")), "Error 形态与语言无关").toBe("Error:");
 	});
@@ -73,11 +73,11 @@ describe("fault：错误摘要与错误屏", () => {
 		expect(clipped.endsWith("…"), `超宽摘要应以省略号结尾：${clipped.slice(-8)}`).toBe(true);
 		expect(displayWidth(clipped), `裁剪后不得超过 40 列，实际 ${displayWidth(clipped)}`).toBeLessThanOrEqual(40);
 		expect(clipDisplay(long, 40), "应与 clipDisplay 结果一致（复用既有宽感知裁剪）").toBe(clipped);
-		// 窄终端下不补 ANSI reset 之类的转义，保证可直接写单元格。
+		// Do not append escapes such as an ANSI reset on narrow terminals, so the text stays safe to write into a cell.
 		expect(clipped.includes("\u001b"), "裁剪结果不得含 ANSI 序列").toBe(false);
-		// 未超宽时原样保留，不无脑加省略号。
+		// When it does not overflow, keep it as-is instead of blindly appending an ellipsis.
 		expect(inZh("boom", 40), "未超宽不应被裁剪").toBe("boom");
-		// 宽字符（CJK）也要按显示列裁，不能按码点裁。
+		// Wide characters (CJK) must be clipped by display column too, not by code point.
 		const cjk = "错".repeat(60);
 		const cjkClipped = inZh(cjk, 20);
 		expect(displayWidth(cjkClipped) <= 20 && cjkClipped.endsWith("…"), `宽字符裁剪应按显示列：${displayWidth(cjkClipped)}`).toBe(true);
@@ -89,7 +89,7 @@ describe("fault：错误摘要与错误屏", () => {
 		expect(lines.every((line) => displayWidth(line) <= 80), "每行不得超过终端宽度").toBe(true);
 		const text = lines.join("\n");
 		expect(text.includes("steward 视图读取团队数据失败") && text.includes("原因: boom"), "标题与原因都应可见").toBe(true);
-		// 退化输入不抛：0/负宽高、超宽标题、带控制字符的原因。
+		// Degenerate input must not throw: 0/negative width and height, an over-wide title, a reason containing control characters.
 		const degenerate = errorScreenLines(0, 0, "标题", "原\t因\u0007");
 		expect(degenerate.length, "宽高为 0 时至少保留 1 行").toBe(1);
 		const wide = errorScreenLines(10, 3, "很长的标题很长的标题很长的标题", undefined);

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
-// ---------------------------------------------------------------- M13：参数不落盘 / 不进注入块
+// ---------------------------------------------------------------- M13: arguments never hit disk / never enter the injected block
 it("M13：status json 里不留命令原文，只留工具名", () => {
 	const { StatusTracker } = statusModule;
 	const { paths } = freshProject("m13");
@@ -29,10 +29,10 @@ it("M13：status json 里不留命令原文，只留工具名", () => {
 	expect(!text.includes("curl"), `落盘的 status 里不该出现命令原文：${text}`).toBeTruthy();
 	expect(stored.currentToolName, `应当只留工具名，实际 ${stored.currentToolName}`).toBe("bash");
 	expect(stored.currentTool, "内存态才有的 currentTool 不该被写盘").toBe(undefined);
-	// 内存里仍然是人话（面板要显示），只是不落盘。
+	// Still human-readable in memory (the panel shows it), just never written to disk.
 	expect((tracker.get("w1")?.currentTool ?? "").includes("curl"), "内存里应当保留可读命令（面板显示用）").toBeTruthy();
 
-	// Plan 进度落盘脱敏：仅保留 planDone / planTotal 纯数字计数，剥离当前步骤标题与 note。
+	// Plan progress is redacted on disk: keep only the numeric planDone / planTotal counters, stripping the current step title and note.
 	tracker.setPlan("w1", { done: 1, total: 3, current: "注入敏感口令 sk-plan-secret" });
 	const storedPlan = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
 	const planRaw = JSON.stringify(storedPlan);
@@ -44,7 +44,7 @@ it("M13：status json 里不留命令原文，只留工具名", () => {
 it("M13：注入块不泄漏工具参数与实时工具态", () => {
 	const { buildStewardState } = injectModule;
 	const team = fixtureTeam();
-	// fixtureTeam 里没有 w1，先补一个，否则这一行根本不会被渲染（断言就成了空转）。
+	// fixtureTeam has no w1, so add one first; otherwise this row would never be rendered and the assertion would be vacuous.
 	team.members["w1"] = {
 		name: "w1",
 		codename: "阿岩",
@@ -68,7 +68,7 @@ it("M13：注入块不泄漏工具参数与实时工具态", () => {
 	expect(built.state.includes("阿岩(worker)"), `注入块仍应展示稳定花名册：${built.state}`).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- M9：窄终端不超宽
+// ---------------------------------------------------------------- M9: no overflow on narrow terminals
 it("M9：40 列下面板每一行都不超宽", () => {
 	const { StewardPanel } = uiModule;
 	const rows = [
@@ -85,10 +85,10 @@ it("M9：40 列下面板每一行都不超宽", () => {
 		{ codename: "小满", name: "man", role: "worker", department: "docs", state: "idle" },
 	];
 	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
-	// 两条渲染路径都要测：聚焦某人（实时窗口）和没聚焦（成员行 + 右侧虚影）。
+	// Test both render paths: focused on someone (live window) and not focused (member rows + right-hand ghost).
 	for (const focus of ["project-survey-with-a-very-long-name", undefined]) {
 		const runtime = { lines: () => rows, focus } as unknown as ConstructorParameters<typeof StewardPanel>[0];
-		// 语言显式钉死，别让默认值一改就把布局断言变成假绿。
+		// Pin the language explicitly, so a change to the default cannot turn the layout assertions falsely green.
 		const panel = new StewardPanel(runtime, theme, () => false, () => "zh");
 		for (const width of [40, 60, 120]) {
 			for (const line of panel.render(width)) {
@@ -98,7 +98,7 @@ it("M9：40 列下面板每一行都不超宽", () => {
 	}
 });
 
-// ---------------------------------------------------------------- 双语：面板两种语言的布局约束
+// ---------------------------------------------------------------- bilingual: layout constraints in both panel languages
 it("6A：面板 zh 文案逐字不变，en 文案同样不超宽", () => {
 	const { StewardPanel } = uiModule;
 	const rows = [{ codename: "阿岩", name: "w1", role: "worker", department: "", state: "running" }];
@@ -111,7 +111,7 @@ it("6A：面板 zh 文案逐字不变，en 文案同样不超宽", () => {
 	expect(zh.includes("对话对象 boss") && zh.includes("1 人") && zh.includes("1 运行"), `zh 状态条应逐字保留旧文案：${zh}`).toBeTruthy();
 	const en = enPanel.render(100).join("\n");
 	expect(en.includes("talking to ") && en.includes("1 member") && en.includes("1 running"), `en 状态条应换成英文文案（成员单数）：${en}`).toBeTruthy();
-	// 英文比中文长：窄窗口中只能靠既有的逐级让位，不得把行撑爆。
+	// English is longer than Chinese: a narrow window may only use the existing step-by-step yielding, never blow the row out.
 	for (const width of [40, 60, 100]) {
 		for (const line of enPanel.render(width)) {
 			expect(visibleWidth(line), `${width} 列 en 状态条超宽（${visibleWidth(line)}）：${line}`).toBeLessThanOrEqual(width);
@@ -127,14 +127,14 @@ it("M9：编辑器提示行也按宽度裁（窄终端下不再撑出屏幕）",
 		expect(displayWidth(clipped), `${width} 列下提示行超宽：${displayWidth(clipped)}`).toBeLessThanOrEqual(width);
 		expect(clipped.endsWith("…"), "裁了就要有省略号，别让人以为话说完了").toBeTruthy();
 	}
-	// 中文也是两列：20 个汉字在 40 列里正好放满，21 个就得裁。
+	// Chinese is also two columns: 20 hanzi exactly fill 40 columns, so 21 have to be clipped.
 	const cn = "字".repeat(21);
 	expect(displayWidth(clipDisplay(cn, 40)), "中文按两列算").toBeLessThanOrEqual(40);
-	// 光有工具函数不算修好：要断言生产代码真的走了它（编辑器那行渲染要构造
-	// 整个 TUI 上下文才能跑，这里按本仓库既有做法断言源码调用点）。
+	// A working helper alone is not a fix: assert that the production code really calls it (the editor row render
+	// would need a whole TUI context to run, so follow the repo's existing practice of asserting the call site in source).
 	const source = readFileSync(join(root, "src/tui/ui.ts"), "utf8");
 	expect(source.includes("clipDisplay(` ${hint}`, width)"), "编辑器提示行没有走 clipDisplay").toBeTruthy();
-	// 提示行在 width <= 1 时直接不画（clipDisplay 保底要 2 列，硬凑会超宽）。
+	// No hint row at all when width <= 1 (clipDisplay needs at least 2 columns, and forcing it would overflow).
 	expect(/width >= 2 \? clipDisplay/.test(source), "编辑器提示行缺少极窄宽度的兜底").toBeTruthy();
 	expect(!/truncateToWidth\(body, room/.test(source), "窗口正文仍在用 truncateToWidth（不走显示宽度算法）").toBeTruthy();
 });

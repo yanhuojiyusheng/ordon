@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { parseSettingCliAssignment } from "../../src/tui/settings.ts";
 
-/** 只取 patch 里的时长字段值（`ok:false` 时没有 patch）。 */
+/** Read only the duration field from the patch value (there is no patch when `ok:false`). */
 function durationPatch(key: string, value: string): number | undefined {
 	const res = parseSettingCliAssignment(key, value);
 	if (!res.ok) return undefined;
@@ -19,11 +19,11 @@ it("settings/cli-duration：非法时长在 taskTimeoutMs/maxTaskDurationMs 下�
 				expect(res.message.length, `${key}=${bad} 应给出可读报错`).toBeGreaterThan(0);
 			}
 		}
-		// 空值走用法提示，同样不得写入。
+		// An empty value goes to the usage hint and likewise must never be written.
 		const empty = parseSettingCliAssignment(key, "");
 		expect(empty.ok, `${key} 空值必须拒绝`).toBe(false);
 
-		// 合法写法仍要能写进去，且永远不出现 NaN。
+		// A legal spelling must still be writable, and NaN must never appear.
 		const cases: Array<[string, number]> = [
 			["15m", 900_000],
 			["900s", 900_000],
@@ -50,7 +50,7 @@ it("settings/cli-duration：stallTimeoutMs 对非法输入（含 NaN 逃逸）�
 		const res = parseSettingCliAssignment("stallTimeoutMs", bad);
 		expect(res.ok, `stallTimeoutMs=${bad} 必须拒绝`).toBe(false);
 	}
-	// 旧实现只判 `ms < 1`，parseDurationLabel 返回 NaN 时 `NaN < 1 === false` 会放行 NaN 进配置。
+	// The old code only checked `ms < 1`; when parseDurationLabel returned NaN, `NaN < 1 === false` let NaN into the config.
 	const nanEscape = parseSettingCliAssignment("stallTimeoutMs", "abc");
 	expect(nanEscape.ok, "NaN 绝不能逃逸为合法配置").toBe(false);
 

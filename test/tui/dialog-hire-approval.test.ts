@@ -1,9 +1,9 @@
 /**
- * 雇佣审批弹窗的语言口径：默认 `en`（与 `DEFAULT_CONFIG.language` 一致），
- * 显式传 `"zh"` 时与迁移前逐字一致。
+ * Language contract for the hire-approval dialog: default `en` (matching `DEFAULT_CONFIG.language`), and verbatim
+ * identical to the pre-migration copy when `"zh"` is passed explicitly.
  *
- * 唯一生产调用点（`src/extension/steward.ts`）尚未把 `config.language` 接进来，
- * 所以这里的「不传第 4 参」正是线上未配置语言时的真实输出，必须整体英文。
+ * The only production call site (`src/extension/steward.ts`) does not wire `config.language` in yet, so "omitting the
+ * 4th argument" here is the real output on a line without a configured language, and it must be entirely English.
  */
 import { expect, it } from "vitest";
 import type { HireRequest } from "../../src/team/approval.js";
@@ -23,7 +23,7 @@ const request = (): HireRequest => ({
 	],
 });
 
-/** 假宿主界面：记下标题与按钮，返回指定选项（不传就不选＝Esc 暂缓）。 */
+/** Fake host UI: captures the title and buttons and returns the given option (omitting it means no choice = Esc defers). */
 const fakeCtx = (pick?: string) => {
 	const seen: { title: string; options: string[] } = { title: "", options: [] };
 	const ctx = {

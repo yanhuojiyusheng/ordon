@@ -25,16 +25,16 @@ import {
 import { fileURLToPath } from "node:url";
 
 
-/** 仓库根目录（旧 `scripts/unit/helpers.mjs` 的 `root`）。 */
+/** Repo root (the old `root` from `scripts/unit/helpers.mjs`). */
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
-/** 这些用例大量直接取数组末项/首项；越界即用例自身前置失效，统一在这里抛错而不是靠 `!`。 */
+/** These cases take first/last array items directly; an out-of-range access means the case's own precondition broke, so fail here uniformly instead of relying on `!`. */
 const at = <T>(list: readonly T[] | undefined, index: number): T => {
 	const one = list?.[index];
 	if (one === undefined) throw new Error(`列表缺少第 ${index} 项`);
 	return one;
 };
 const first = <T>(list: readonly T[] | undefined): T => at(list, 0);
-/** `String.prototype.isWellFormed` 属 ES2024，本仓 lib 未含；按规范语义自己判孤立代理对。 */
+/** `String.prototype.isWellFormed` is ES2024 and this repo's lib does not include it; detect lone surrogates by the spec semantics instead. */
 const wellFormed = (text: string): boolean => {
 	for (let i = 0; i < text.length; i += 1) {
 		const code = text.charCodeAt(i);
@@ -83,7 +83,7 @@ it("保留：块钉在头部（而不是每次追尾），对话里只有一条"
 	const once = live.apply("k", base, fresh);
 	expect(once.length, "应插进一条块").toBe(base.length + 1);
 	expect(once[0]?.role, `块应在最前面：${JSON.stringify(once[0])?.slice(0, 60)}`).toBe("custom");
-	// 历史变长（assistant 回复进来）后仍然只有一条、而且还在最前面。
+	// After the history grows (assistant replies arrive) there is still exactly one entry, and it is still first.
 	const grown = [...base, { role: "assistant", content: "ok" }, { role: "user", content: "next" }];
 	const twice = live.apply("k", grown, fresh);
 	const blocks = twice.filter((m) => m.role === "custom");
@@ -124,8 +124,9 @@ it("虚影：模型输出压成一行、去掉 markdown 标记", () => {
 
 const { StewardPanel: PanelForTest, StewardEditor: EditorForTest, focusPrompt: focusPromptOfModule } = uiModule;
 /**
- * 聚焦提示的取值入口。本文件同时扮演「补丁前读到红灯」的基线：老实现没有导出 `focusPrompt`，
- * 就按老写法内联复刻（prompt 回调里直接 `lines()`），好让覆盖回原版时这里确实抛 TeamError。
+ * The focus hint accessor. This file also serves as the "before the patch" baseline: the old implementation did not
+ * export `focusPrompt`, so it is inlined here the old way (calling `lines()` straight from the prompt callback) so
+ * that running against the original version really throws TeamError.
  */
 const focusPrompt =
 	focusPromptOfModule ??
@@ -147,9 +148,9 @@ interface Row {
 }
 const themeOfTest: PanelTheme = { fg: (_c: string, t: string) => t } as unknown as PanelTheme;
 /**
- * 面板语言必须由用例显式钉死：默认 `zh` 只是保旧行为，真实链路 `StewardUI` 传的是
- * `langOf(runtime)`（即 `config.language`，默认 `en`）。逐字断言中文的夹具一律写 `"zh"`，
- * en 用例写 `"en"`，两边都不吃默认值。
+ * A panel's language must be pinned explicitly by each case: the default `zh` only preserves old behavior, while the
+ * real path (`StewardUI`) passes `langOf(runtime)` (that is, `config.language`, default `en`). Fixtures that assert
+ * Chinese verbatim always pass `"zh"`, en cases pass `"en"`, and neither side relies on the default.
  */
 const panelWith = (
 	deps: Record<string, unknown>,
@@ -180,7 +181,7 @@ it("状态条：恒为面板最后一行，写清对话对象、团队人数、�
 	expect(head.includes("2 人"), `状态条没写团队人数：${head}`).toBeTruthy();
 	expect(head.includes("1 运行"), `状态条没写运行数：${head}`).toBeTruthy();
 	expect(head.startsWith("── steward") && visibleWidth(head) === 100, `无内容挂载时状态条以横线起头并铺满整行：${head}`).toBeTruthy();
-	// 成员视图下对话对象要换成那个成员（只显示中文代号，不带英文 id）。
+	// In a member view the conversation target must switch to that member (showing the Chinese codename only, without the English id).
 	const member = panelOf(rows, "w1").render(100);
 	expect(last(member).includes("对话对象 阿岩") && !last(member).includes("(w1)"), `成员视图没突出当前对象：${last(member)}`).toBeTruthy();
 	expect(last(member).startsWith("├─ steward"), `聚焦日志挂在状态条上方时用 ├ 接口：${last(member)}`).toBeTruthy();
@@ -252,7 +253,7 @@ it("状态条：成员视图给几行实时日志，状态条压在最下方", (
 		runRow("w2", "小满", { state: "idle" }),
 	];
 	const lines = panelOf(rows, "w1").render(100);
-	// 聚焦头 + FOCUS_WINDOW_ROWS 行日志 + 状态条
+	// Focus header + FOCUS_WINDOW_ROWS log rows + status row
 	expect(lines.length, `成员视图行数应恒定，实际 ${lines.length}`).toBe(2 + FOCUS_WINDOW_ROWS);
 	expect(lines.at(-2), `正在写的一行贴着状态条：${lines.at(-2)}`).toBe("│ ▸ 正在跑 pnpm test");
 	expect(last(lines).includes("对话对象 阿岩") && !lines.join("\n").includes("小满"), `其他成员不再出现在面板：${lines.join("\n")}`).toBeTruthy();
@@ -281,8 +282,8 @@ it("状态条：窄窗口只留一行状态条，计数不丢、不撑出屏幕"
 });
 
 it("编辑器：paddingX 至少 1，避免第一个字符被左侧竖线盖住", () => {
-	// 只验约定：工厂里传的是 paddingX:1，且 setPaddingX 不会把 1 降回去。
-	// 真起 CustomEditor 需要完整 TUI 环境，这一条留给 e2e 的真屏断言。
+	// Assert only the contract: the factory passes paddingX:1 and setPaddingX never lowers it back.
+	// A real CustomEditor needs a full TUI environment, so that check is left to the true-screen assertions in e2e.
 	const source = readFileSync(join(repoRoot, "src/tui/ui.ts"), "utf8");
 	expect(source.includes("{ paddingX: 1 }"), "工厂没有用 paddingX: 1").toBeTruthy();
 	expect(source.includes("super.setPaddingX(Math.max(1, padding))"), "setPaddingX 没有把 0 抬到 1").toBeTruthy();
@@ -369,7 +370,7 @@ it("工具详情：压成一行人话（否则面板只有 `bash` 两个字）",
 			],
 		})).toBe("plan 1/3 · 改逻辑");
 	expect(describeTool("update_task", { taskId: "t-12", goal: "补充单测" }), describeTool("update_task", { taskId: "t-12", goal: "补充单测" })).toBe("update_task t-12: 补充单测");
-	// 详情截断不能切出半个代理对（裸 slice 会留下孤立 high surrogate）：R-23。
+	// Detail truncation must not cut a surrogate pair in half (a bare slice would leave a lone high surrogate): R-23.
 	const cut = describeTool("bash", { command: `${"x".repeat(59)}😀尾巴` });
 	expect(wellFormed(cut), `工具详情不得切出孤立代理对：${JSON.stringify(cut)}`).toBeTruthy();
 	expect(cut.length, `工具详情预算不变：${cut.length}`).toBeLessThanOrEqual("bash ".length + 60);
@@ -459,8 +460,8 @@ it("聚焦：switch 后保留段落和代码缩进，工具开始后不重复输
 });
 
 it("M14：异步用例里的断言失败会被计入失败，而不是被吞掉", async () => {
-	// 用一个「一定会抛」的异步用例，确认 check 真的 await 了它。
-	// 这里不能调 check（会污染汇总），而是复刻它的形状验证行为。
+	// Use a deliberately-throwing async case to verify that check really awaited it.
+	// check cannot be called here (it would pollute the summary), so replicate its shape to verify the behavior.
 	let caught = "";
 	const checkLike = async (fn: () => unknown | Promise<unknown>) => {
 		try {
@@ -490,10 +491,11 @@ it("虚影：重启/reload 从会话回填时标定 settledEnd（view 卡片直�
 	expect(recovered.preview && recovered.preview.settledEnd === recovered.preview.start + recovered.preview.text.trimEnd().length, `hydrate 应设置 settledEnd：${JSON.stringify(recovered.preview)}`).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- 常驻状态栏 / 聚焦提示读盘失败兜底
+// ---------------------------------------------------------------- degraded panels / focus hint when the data read fails
 /**
- * 造一份「真实运行时 + 真实坏 team.json」的夹具：先正常组队，再把花名册写成坏 JSON。
- * 返回 `repair()` 修好文件（模拟用户/宿主把数据补回来），用于断言下一帧自动恢复。
+ * Fixture with a real runtime plus a real corrupt team.json: form a team normally, then overwrite the roster with bad
+ * JSON. Returns `repair()` to fix the file (simulating the user/host restoring the data), used to assert the next
+ * frame recovers automatically.
  */
 const brokenTeamFixture = async (tag: string, { focus }: { focus?: string } = {}) => {
 	const { dir } = freshProject(tag);
@@ -521,7 +523,7 @@ it("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态�
 	const colors: Array<[string, string]> = [];
 	const painted = new PanelForTest(fx.runtime as unknown as PanelDeps, { fg: (color: string, text: string) => (colors.push([color, text]), text) } as unknown as PanelTheme, () => false, () => "zh");
 	try {
-		// 冷启动即坏：旧实现直接抛 TeamError（pi-tui 定时渲染会因此把宿主带走）。
+		// Corrupt at cold start: the old implementation threw TeamError straight away (pi-tui's timed render would take the host down with it).
 		for (const width of [140, 100, 40, 30]) {
 			const lines = panel.render(width);
 			expect(lines.length, `${width} 列下失败态也应只画一行状态条，实际 ${lines.length}`).toBe(1);
@@ -530,15 +532,15 @@ it("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态�
 			expect(text.includes("steward") && text.includes("团队数据读取失败"), `兜底行应保留 steward 标识与原因：${text}`).toBeTruthy();
 			expect(!/\n/.test(text) && !text.includes("at parseTeam"), `兜底行不得夹堆栈：${text}`).toBeTruthy();
 			expect(!text.includes("undefined") && !text.includes("[object"), `兜底行不得出现序列化残留：${text}`).toBeTruthy();
-			// 窄窗口靠 segLine 按显示列截断，不能整行丢掉：内容必须非空且仍以 steward 起头。
+			// In a narrow window segLine clips by display columns instead of dropping the whole row: the content must be non-empty and still start with steward.
 			expect(text.trim().length > 4 && text.startsWith("── steward"), `${width} 列下兜底行不得被裁空：${JSON.stringify(text)}`).toBeTruthy();
-			// 切回 boss 的指引是固定段：只要这一行画得下固定段，就不得丢掉它。
+			// The switch-back-to-boss guidance is a fixed segment: as long as this row has room for the fixed segment, it must not be dropped.
 			if (width >= 100) {
 				expect(text.includes("/steward switch boss 回到 boss"), `${width} 列下必须保留切回 boss 的指引：${text}`).toBeTruthy();
 				expect(text.includes("esc 退出"), `${width} 列下必须保留 esc 提示：${text}`).toBeTruthy();
 			}
 			if (width >= 140) {
-				// 够宽时把原因摘要接在后面排障（复用 fault.ts 的 summarizeTuiError）。
+				// When wide enough, append the reason summary for troubleshooting (reusing summarizeTuiError from fault.ts).
 				expect(text.includes("TeamError") && text.includes("invalid JSON in team"), `宽窗口应保留原因摘要：${text}`).toBeTruthy();
 			}
 		}
@@ -547,20 +549,20 @@ it("兜底：坏 team.json 时状态条不抛，降级为可读提示且状态�
 		expect(colors.some(([c]) => c === "accent"), "steward 标识走 accent 色").toBeTruthy();
 		expect(lines.length, "配色失败也不得少画行").toBe(1);
 
-		// 宽窄两种状态栏都要能画：≥60 与 <60 都只一行且给出 esc 提示（宽时）。
+		// Both wide and narrow status rows must render: ≥60 and <60 each stay a single row and show the esc hint (when wide).
 		const wide = stripAnsi(first(panel.render(80)));
 		expect(wide.includes("esc 退出") || wide.includes("esc 中断"), `宽状态栏应保留 esc 提示：${wide}`).toBeTruthy();
 		const narrow = stripAnsi(first(panel.render(40)));
 		expect(narrow.startsWith("── steward"), `窄状态栏仍以 steward 起头：${narrow}`).toBeTruthy();
 
-		// 窄窗口 44–59 列在 boss 焦点下也必须保住「团队数据读取失败」与 esc，不能为了重复提示 switch boss 把错误藏掉。
+		// Narrow 44–59 columns with boss focus must still keep the "team data read failed" note and esc — never hide the error just to repeat the switch-boss hint.
 		for (const width of [44, 50, 59]) {
 			const bossNarrow = stripAnsi(first(panel.render(width)));
 			expect(bossNarrow.includes("团队数据读取失败") && bossNarrow.includes("esc 退出"), `boss 焦点 ${width} 列应保留错误与 esc：${bossNarrow}`).toBeTruthy();
 			expect(visibleWidth(bossNarrow), `boss 焦点 ${width} 列不得超宽`).toBeLessThanOrEqual(width);
 		}
 
-		// 修好文件：下一帧自动恢复正常内容，不需要重启或按键。
+		// Fix the file: the next frame returns to normal content automatically, with no restart or keypress needed.
 		fx.repair();
 		const recovered = stripAnsi(first(panel.render(100)));
 		expect(!recovered.includes("团队数据读取失败"), `修复后不应粘住错误提示：${recovered}`).toBeTruthy();
@@ -574,12 +576,12 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 	const fx = await brokenTeamFixture("panel-broken-team-focus", { focus: "w1" });
 	try {
 		const hinted = focusPrompt(fx.runtime, "zh");
-		// 读盘已失败，中文代号取不到，但「说给谁」必须照旧写出来（退化成内部 name）。
+		// The data read already failed so the Chinese codename is unavailable, yet "who this is addressed to" must still be printed (degraded to the internal name).
 		expect((hinted ?? "").startsWith("▸ 正在和 w1 说话"), `聚焦提示应照旧说出说给谁：${hinted}`).toBeTruthy();
 		expect((hinted ?? "").includes("团队数据读取失败"), `聚焦提示应补一句数据读取失败：${hinted}`).toBeTruthy();
 		expect(!(hinted ?? "").includes("invalid JSON in team.json"), `提示行不放堆栈/长原因（留给状态条）：${hinted}`).toBeTruthy();
 
-		// 真实编辑器：render 不得抛，键入后仍可继续输入（输入框没被兜底拖死）。
+		// A real editor: render must not throw, and typing still works afterwards (the fallback path did not wedge the input box).
 		const tui = { terminal: { rows: 24, columns: 80 }, requestRender: () => {} } as unknown as ConstructorParameters<typeof EditorForTest>[0];
 		const keys = { matches: (_data: string, action: string) => action === "app.interrupt" && _data === "\x1b" };
 		const keybindings = {
@@ -598,7 +600,7 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 			themeOf: () => ({ fg: (_c: string, t: string) => t }),
 			prompt: () => focusPrompt(fx.runtime, "zh"),
 		} as unknown as ConstructorParameters<typeof EditorForTest>[3]);
-		// 旧实现：prompt 回调里 `lines()` 抛 TeamError，render 直接炸。
+		// Old implementation: `lines()` threw TeamError inside the prompt callback, so render blew up.
 		for (const width of [80, 40]) {
 			const lines = editor.render(width);
 			expect(lines.length, `${width} 列下编辑器必须画出行`).toBeGreaterThan(0);
@@ -610,11 +612,11 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 		expect(editor.getText(), `错误态下键入仍应进入输入框，实际 ${JSON.stringify(editor.getText())}`).toBe("a");
 		editor.handleInput("b");
 		expect(editor.getText(), `连续键入应可用，实际 ${JSON.stringify(editor.getText())}`).toBe("ab");
-		// 面板与编辑器共用同一份运行时：坏数据下面板也必须能画（聚焦成员是窄窗口空 body 分支）。
+		// Panel and editor share the same runtime: the panel must still render with broken data (a focused member takes the narrow-window empty-body branch).
 		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 		expect(panel.render(40).length, "聚焦失败态下面板仍只画状态条").toBe(1);
 
-		// 修好文件后下一帧自动回到正常提示。
+		// After the file is fixed the next frame returns to the normal hint automatically.
 		fx.repair();
 		const fixed = focusPrompt(fx.runtime, "zh");
 		expect(!(fixed ?? "").includes("团队数据读取失败") && (fixed ?? "").includes("/steward switch boss"), `修复后提示应恢复常规文案：${fixed}`).toBeTruthy();
@@ -623,8 +625,8 @@ it("兜底：坏 team.json 且聚焦成员时，聚焦提示与编辑器渲染�
 	}
 });
 
-// ---------------------------------------------------------------- 编辑器提示行：配色失败也不得超宽
-/** 提示行够长，任何一条未裁剪分支都会在 40 列下超宽。 */
+// ---------------------------------------------------------------- editor hint row: coloring failures must not make it too wide
+/** The hint is long enough that any unclipped branch would overflow 40 columns. */
 const LONG_HINT = "▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
 
 const makeEditor = (options: Record<string, unknown> = {}): InstanceType<typeof EditorForTest> => {
@@ -644,7 +646,7 @@ const makeEditor = (options: Record<string, unknown> = {}): InstanceType<typeof 
 };
 
 it("M9：编辑器提示行在 themeOf 缺失/抛错、fg 抛错时都只画已裁剪的同一行，且不超宽", () => {
-	// 三种配色失败情形 × 宽度 1/30/40：两条返回分支（上色分支与纯文本分支）都必须 ≤ width。
+	// Three coloring-failure scenarios × widths 1/30/40: both return branches (colored and plain text) must stay ≤ width.
 	const variants = {
 		"themeOf 缺失": {},
 		"themeOf 抛错": { themeOf: () => { throw new Error("theme boom"); } },
@@ -659,19 +661,19 @@ it("M9：编辑器提示行在 themeOf 缺失/抛错、fg 抛错时都只画已�
 			for (const line of lines) {
 				expect(visibleWidth(line), `${name} / ${width} 列下超宽（${visibleWidth(line)}）：${stripAnsi(line)}`).toBeLessThanOrEqual(width);
 			}
-			// 宽度 ≥ 30 时提示行必须还在并带省略号（窄到 1 列连省略号都放不下，允许整行省略）。
+			// At width ≥ 30 the hint row must still be there with the ellipsis (at 1 column not even the ellipsis fits, so the whole row may be omitted).
 			const hintLine = stripAnsi(first(lines));
 			if (width >= 30) expect(hintLine.includes("正在和") && hintLine.endsWith("…"), `${name} / ${width} 列：提示行应裁剪后仍可见：${hintLine}`).toBeTruthy();
-			// 键入仍可用：兜底分支不得碰输入状态。
+			// Typing still works: the fallback branch must not touch input state.
 			editor.handleInput("x");
 			expect(editor.getText().includes("x"), `${name} / ${width} 列：键入应仍进入输入框`).toBeTruthy();
 			editor.setText("");
-			// 三条兜底路径必须落到同一条已裁剪纯文本（不能一条裁剪、一条原样）。
+			// All three fallback paths must land on the same already-clipped plain text (not one clipped and one raw).
 			seen[width] ??= hintLine;
 			expect(seen[width], `${name} / ${width} 列：兜底分支应与其它配色失败分支返回同一条文本（${JSON.stringify(seen[width])} vs ${JSON.stringify(hintLine)}）`).toBe(hintLine);
 		}
 	}
-	// 光跑用例不算修好：生产代码那行必须真的走裁剪并只回已裁剪文本。
+	// Passing tests alone is not a fix: the production line must really go through the clip and return only the clipped text.
 	const source = readFileSync(join(repoRoot, "src/tui/ui.ts"), "utf8");
 	expect(source.includes("clipDisplay(` ${hint}`, width)"), "编辑器提示行没有走 clipDisplay").toBeTruthy();
 	expect(/return \[clipped, ...lines\];/.test(source), "纯文本分支必须返回已裁剪文本").toBeTruthy();
@@ -687,27 +689,27 @@ it("优先级：成员焦点下 60–92 列仍完整保留切回指引与 esc，
 			expect(text.includes("esc 退出"), `${width} 列下必须保留 esc：${text}`).toBeTruthy();
 			expect(visibleWidth(text), `${width} 列下不得超宽（${visibleWidth(text)}）：${text}`).toBeLessThanOrEqual(width);
 		}
-		// 20–43：恒留段整段放不下，但聚焦成员时至少保住最短命令 `/steward switch boss`。
+		// 20–43: the whole always-kept block does not fit, but a focused member at least keeps the shortest command `/steward switch boss`.
 		for (const width of [20, 25, 30, 40, 43]) {
 			const text = stripAnsi(first(panel.render(width)));
 			expect(text.includes("/steward switch boss"), `${width} 列下应保留最短切回命令：${text}`).toBeTruthy();
 			for (const line of panel.render(width)) expect(visibleWidth(line), `${width} 列下超宽：${stripAnsi(line)}`).toBeLessThanOrEqual(width);
 		}
-		// 44–59：整段恒留段刚好放得下，此时必须带上「回到 boss」与 esc，而不是退成裸命令。
+		// 44–59: the whole always-kept block just fits, so it must include "back to boss" and esc rather than degrade to a bare command.
 		for (const width of [44, 50, 52, 59]) {
 			const text = stripAnsi(first(panel.render(width)));
 			expect(text.includes("/steward switch boss 回到 boss"), `${width} 列下应保留完整切回指引：${text}`).toBeTruthy();
 			expect(text.includes("esc 退出"), `${width} 列下应保留 esc：${text}`).toBeTruthy();
 			expect(visibleWidth(text), `${width} 列下超宽（${visibleWidth(text)}）：${text}`).toBeLessThanOrEqual(width);
 		}
-		// 60：装饰与会话说明都先让位——只剩「错误 + 恒留段」，错误仍顶到行首。
+		// 60: decorations and the conversation note step aside first — only "error + always-kept block" remains, and the error still leads the row.
 		const narrow = stripAnsi(first(panel.render(60)));
 		expect(!narrow.startsWith("── steward") && !narrow.includes("正在和 w1 说话"), `60 列应已让出装饰与会话说明：${narrow}`).toBeTruthy();
 		expect(narrow.startsWith("团队数据读取失败"), `60 列下错误信息仍要顶到行首：${narrow}`).toBeTruthy();
-		// 80：装饰仍让位，会话说明保住了（舍弃顺序固定，不按宽度随机丢）。
+		// 80: decorations still step aside and the conversation note survives (the drop order is fixed, not random by width).
 		const mid = stripAnsi(first(panel.render(80)));
 		expect(!mid.startsWith("── steward") && mid.includes("正在和 w1 说话"), `80 列应保留会话说明、仍让出装饰：${mid}`).toBeTruthy();
-		// 90 列：按「先让装饰 → 会话说明 → 最后才省原因」的顺序，原因先于装饰与会话说明保住。
+		// 90 columns: following "decorations → conversation note → reason last", the reason is preserved before decorations and the conversation note.
 		const richer = stripAnsi(first(panel.render(90)));
 		expect(richer.includes("团队数据读取失败") && richer.includes("原因:"), `90 列应优先保住原因摘要：${richer}`).toBeTruthy();
 		expect(richer.includes("/steward switch boss 回到 boss") && richer.includes("esc 退出"), `90 列应保留恒留段：${richer}`).toBeTruthy();
@@ -720,7 +722,7 @@ it("兜底：坏 team.json 下真实 `/steward switch boss` 仍能切回 boss �
 	const fx = await brokenTeamFixture("panel-switch-back", { focus: "w1" });
 	try {
 		expect(fx.runtime.focus, "夹具应已聚焦成员").toBe("w1");
-		// 中文逐字回归：本例断言的「回到 boss」是 zh 文案，夹具显式切到 zh（默认 en 另有覆盖）。
+		// Chinese verbatim regression: this case asserts the zh copy, so pin the fixture to zh (the default en has its own coverage).
 		(fx.runtime.config as { language?: string }).language = "zh";
 		const notices: Array<[string | undefined, string]> = [];
 		let refreshed = 0;
@@ -735,14 +737,14 @@ it("兜底：坏 team.json 下真实 `/steward switch boss` 仍能切回 boss �
 		expect(String(text).includes("回到 boss"), `应提示已回到 boss：${text}`).toBeTruthy();
 		expect(fx.runtime.focus, `焦点应回到 boss，实际 ${JSON.stringify(fx.runtime.focus)}`).toBe(undefined);
 		expect(refreshed, `应刷新界面一次，实际 ${refreshed} 次`).toBe(1);
-		// 切回后提示行回到 boss 口径（不再是成员提示）。
+		// After switching back the hint row returns to the boss wording (no longer the member hint).
 		expect(focusPrompt(fx.runtime, "zh"), "回到 boss 后不应再有成员聚焦提示").toBe(undefined);
 	} finally {
 		fx.stop();
 	}
 });
 
-// ---------------------------------------------------------------- en：默认英文界面（`config.language` 默认 `en`）
+// ---------------------------------------------------------------- en: English is the default UI (`config.language` defaults to `en`)
 it("en：状态条写 talking to / N members / N running，异常数与 esc 提示同步换语言", () => {
 	const rows = [
 		runRow("w1", "阿岩", { currentTool: "bash", lastText: "正在跑 pnpm test" }),
@@ -773,7 +775,7 @@ it("en：状态条写 talking to / N members / N running，异常数与 esc 提�
 	expect(first(member), `en 聚焦头：${first(member)}`).toBe("╭─ ● 阿岩 · worker/core · running");
 	expect(at(member, member.length - 2), `en 聚焦日志贴着状态条：${at(member, member.length - 2)}`).toBe("│ ▸ 正在跑 pnpm test");
 	expect(last(member).includes("talking to 阿岩"), `en 状态条要说给谁：${last(member)}`).toBeTruthy();
-	// 单复数：0 / 1 / N 三态（中文侧保持逐字 `${n} 人`）。
+	// Pluralization: the 0 / 1 / N forms (the Chinese side keeps one verbatim counter form).
 	const zero = stripAnsi(first(panelWith({ lines: () => [], focus: undefined }, "en").render(100)));
 	expect(zero.includes("no members") && !zero.includes("0 members"), `0 名成员应写 no members：${zero}`).toBeTruthy();
 	const single = stripAnsi(first(panelWith({ lines: () => [runRow("w1", "阿岩")], focus: undefined }, "en").render(100)));
@@ -811,7 +813,7 @@ it("en：聚焦头写 Boss direct，聚焦提示行说给谁并保留切回指�
 	expect(focused.length, `en 聚焦视图行数恒定：${focused.length}`).toBe(2 + FOCUS_WINDOW_ROWS);
 	expect(first(focused), `en 聚焦头：${first(focused)}`).toBe("╭─ ● 阿岩 · worker/core · running");
 	expect(at(focused, focused.length - 2), `en 聚焦日志：${at(focused, focused.length - 2)}`).toBe("│ ▸ 正在跑 pnpm test");
-	// 部门为空的成员在中文里写「boss 直属」，en 必须同样给出目的地而不是留空。
+	// A member with no department reads as boss-direct in Chinese; en must likewise render a destination instead of leaving it blank.
 	const bossDirect = panelWith({ lines: () => rows, focus: "w3" }, "en").render(100);
 	expect(first(bossDirect).includes("reviewer/Boss direct · dead"), `en 空部门应写 Boss direct：${first(bossDirect)}`).toBeTruthy();
 
@@ -848,26 +850,26 @@ it("en：坏 team.json 兜底行写 team data read failed + reason + 切回指�
 			}
 			expect(visibleWidth(text), `${width} 列 en 兜底行不得超宽（${visibleWidth(text)}）：${text}`).toBeLessThanOrEqual(width);
 		}
-		// 100 列：先舍装饰，错误、原因、指引、esc 仍在。
+		// 100 columns: decorations dropped first; error, reason, guidance and esc all remain.
 		const mid = stripAnsi(first(panel.render(100)));
 		expect(mid.includes("team data read failed") && mid.includes("reason: ") && mid.includes("/steward switch boss back to boss") && mid.includes("esc exit"), `100 列 en 兜底行丢掉恒留信息：${mid}`).toBeTruthy();
 		expect(visibleWidth(mid), `100 列 en 兜底行不得超宽：${mid}`).toBeLessThanOrEqual(100);
-		// 80 列：原因像中文那档一样先让位，但错误 + 指引 + esc 一个都不能少。
+		// 80 columns: the reason yields first just like the Chinese tier, but error + guidance + esc must all survive.
 		const tight = stripAnsi(first(panel.render(80)));
 		expect(tight.includes("team data read failed") && tight.includes("/steward switch boss back to boss") && tight.includes("esc exit"), `80 列 en 兜底行丢掉恒留信息：${tight}`).toBeTruthy();
 		expect(visibleWidth(tight), `80 列 en 兜底行不得超宽：${tight}`).toBeLessThanOrEqual(80);
-		// 60 列（boss 焦点）：恒留段放不下时先舍「切回指引」（已在 boss），错误与 esc 必须留着。
+		// 60 columns (boss focus): when the always-kept block does not fit, drop the switch-back guidance first (we are already on boss), keeping error and esc.
 		const narrow = stripAnsi(first(panel.render(60)));
 		expect(narrow.includes("team data read failed") && narrow.includes("esc exit"), `60 列 en 兜底行丢了错误或 esc：${narrow}`).toBeTruthy();
 		expect(visibleWidth(narrow), `60 列 en 兜底行不得超宽：${narrow}`).toBeLessThanOrEqual(60);
-		// 无残留、无堆栈。
+		// No leftovers, no stack trace.
 		const wide = stripAnsi(first(panel.render(140)));
 		expect(!wide.includes("undefined") && !wide.includes("[object") && !wide.includes("at parseTeam"), `en 兜底行不得夹残留或堆栈：${wide}`).toBeTruthy();
 		expect(painted.render(140).length, "en 配色注入不得改变行数").toBe(1);
 		expect(colors.some(([color, text]) => color === "warning" && text.includes("team data read failed")), `en 错误提示走 warning：${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
 		expect(colors.some(([color]) => color === "accent"), "en steward 标识走 accent").toBeTruthy();
 
-		// 修好文件：下一帧自动回到英文常规状态条。
+		// Fix the file: the next frame returns to the regular English status row automatically.
 		fx.repair();
 		const recovered = stripAnsi(first(panel.render(100)));
 		expect(!recovered.includes("team data read failed"), `en 修复后不应粘住错误：${recovered}`).toBeTruthy();
@@ -886,15 +888,15 @@ it("en：聚焦成员时坏 team.json 仍保住切回指引，44 列退到最短
 			expect(text.includes("/steward switch boss back to boss") && text.includes("esc exit"), `${width} 列 en 聚焦兜底行丢掉恒留段：${text}`).toBeTruthy();
 			expect(visibleWidth(text), `${width} 列 en 聚焦兜底行不得超宽（${visibleWidth(text)}）`).toBeLessThanOrEqual(width);
 		}
-		// 读盘失败取不到中文代号，但「说给谁」照旧写成内部 name（en 文案更长，140 列才排得下会话说明）。
+		// The data read failed so the Chinese codename is unavailable, but "who this is addressed to" still renders as the internal name (en copy is longer, so the conversation note only fits at 140 columns).
 		expect(stripAnsi(first(panel.render(140))).includes("talking to w1"), "en 聚焦兜底行应写读不到代号时的 name").toBeTruthy();
-		// 极端窄：整段恒留段放不下，但最短切回命令必须在。
+		// Extremely narrow: the whole always-kept block does not fit, but the shortest switch-back command must be there.
 		for (const width of [44, 40, 30]) {
 			const text = stripAnsi(first(panel.render(width)));
 			expect(text.includes("/steward switch boss"), `${width} 列应保留最短切回命令：${text}`).toBeTruthy();
 			for (const line of panel.render(width)) expect(visibleWidth(line), `${width} 列 en 兜底行超宽`).toBeLessThanOrEqual(width);
 		}
-		// 坏数据下的 en 提示行也照旧说给谁。
+		// The en hint row under broken data likewise still says who it is addressed to.
 		expect(focusPrompt(fx.runtime, "en"), "en 读盘失败时的提示行").toBe("▸ Talking to w1 · team data read failed · /steward switch boss back to boss");
 	} finally {
 		fx.stop();
