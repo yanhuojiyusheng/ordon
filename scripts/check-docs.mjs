@@ -252,7 +252,10 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate 不能把白名单当快速通道（白名单只在无沙箱时降级）");
 	// 注入块示例与默认委派口径：README 与 DESIGN 都不能再写成 <team>/<next> 或旧 XML/talk 门禁。
 	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md"]) {
-		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
+		assert(
+			/默认委派|delegate\s+by\s+default/i.test(read(file)),
+			`${file} must state the "delegate by default" principle consistently`,
+		);
 	}
 	assert(
 		/delegate\s+by\s+default/i.test(read("src/prompts/boss.md")),

@@ -1,32 +1,32 @@
 # pi-steward
 
-pi-steward 是一个面向多角色、层级化 AI 团队协作的 pi 扩展。用户在前台会话与 boss 交流，也可通过 `/steward` 手动管理团队或直连成员会话。
+pi-steward is a pi extension for multi-role, hierarchical AI team collaboration. The user talks to the boss in the foreground session, and can also manage the team by hand or connect straight to a member session via `/steward`.
 
-## 核心产品约束
+## Core product constraints
 
-- **`Task` 契约与 `Plan` 自驱解耦**：日常闲聊由 boss 直接回复；实质性需求由 boss 先做只读调研（空团队首建期 shell 套只读沙箱或走严格白名单），调 `create_task({ target: "boss", goal, ... })` 自建根任务（需求演进调 `update_task` 修订）；预计 ≥ 3 步时全员共用 `plan` 维护 2～8 步三态清单（单步禁调、零弹窗、零 Token 回执、不重锚状态块保缓存）。
-- **必须组建团队与按阈值审批**：仅在花名册为空的首批组队（0→N），以及团队满 10 人后单批增员达现有规模 30%（向上取整）时弹出无时限雇佣审批；其余扩编与复用现有团队直接免审入册。
-- **把控全局与默认委派**：boss 聚焦架构判断、拆活划界、验收把关与合并交付；实质性开发、深度调研和独立审查**默认委派**给团队成员，boss 仅亲自动手极简零碎改动或全局只读调研与验证。
-- **同构逐级权责与分层看板**：boss 与部长共享同构的负责人控制模型（boss 额外保留对接用户/审批、全局 `pause`/`resume` 与根主分支最终 `merge`；部门有在任部长时，Boss 模型工具默认拦截越级直派/直聊该部门下属并折叠 `[TEAM]` 二级普通员工明细，`dept` 支持 `dissolve` 解散空壳部门；成员侧管理/看板/工作树工具经 `member_rpc` 同步返回结果）。每级维护本级 `board`（`board.md` / `boards/<dept>.md`，上级可只读查看直属下级看板），成员仅见「上一级标题大纲（`lazyScope`）+ 本级正文（`scope`）」。正式派活用 `create_task`、修订契约用 `update_task`、个人步骤用 `plan`、验收结单用 `finish_task`（结清全部下属单后再结 boss 根单）、打回返工用 `rework_task`（持久化至对方 `[TASKS]`）、纯沟通纠偏用 `talk`（不动工单状态）、进展与交卷用 `report`（`kind` 必填，单活跃工单 `done` 自动绑单）。回执先回派活人再逐级汇总；审查与规划可随时越级，`worker` 与子部门部长仅 `severity: "critical"` 且附理由时可越级并抄送直属上级。
-- **嵌套部门主分支与两层合并策略**：部门按需懒建本部门主分支与 `worktree`（`worktree init` 或首次隔离写自动切自上级分支），部长切入部门工作树后才可执行文件改写与本部门 `worktree merge` / `sync`（git 仓内未切入时硬拦直写根主目录）；下属并行写任务以所属部门主分支为基线建隔离 `worktree`（改完验通无需手敲 `git commit`），经部长验收以三路 `--no-ff` 合入部门主分支保住兄弟分支基线，最终由 boss 默认以 `squash` 压成单条干净线性提交合回根主分支并清理（支持显式 `--no-ff`）。非 git 仓或单人写回退主目录。
-- **提示词合一、首段人设对齐与尾部单块保缓存**：全角色在 `context_with_system` Token 0 对齐专属 `<preamble>` 首段人设；`boss` / `manager` / `worker` / `reviewer` / `planner` 各自唯一内置模板，`.pi/steward/agents/<boss|role|name>.md` 仅作可选补充追加；全员共享尾部锚定、跨轮原地冻结的 `[STEWARD ACTIVE]` 动态状态块（`[NOW]` 仅在异常或阶段跃迁事件时按需注入）。
+- **The `Task` contract is decoupled from `Plan` self-drive**: casual chat is answered by the boss directly; substantive requests start with a read-only investigation by the boss (during zero-team bootstrap every `shell` runs inside a read-only sandbox or a strict allowlist), then `create_task({ target: "boss", goal, ... })` creates the root task (requirement changes are amended with `update_task`). When the work is expected to take ≥ 3 steps, everyone shares `plan` to keep a 2–8 step three-state checklist (single-step work must not call it; no popup, no token-costing receipt, no state-block re-anchor, so the prefix cache survives).
+- **A team must be formed, and growth is approval-gated by threshold**: the hire approval prompt (no time limit) appears only for the first team build on an empty roster (0→N) and for a single batch that grows the team past 30% of its current size (rounded up) once the team has 10+ members; any other growth and reuse of the existing team joins the roster without approval.
+- **Own the whole board, delegate by default**: the boss focuses on architecture calls, work decomposition and boundaries, acceptance judgement, and merge delivery; substantive development, deep investigation, and independent review are **delegated by default** to team members — the boss personally handles only tiny edits, or global read-only investigation and verification.
+- **Isomorphic authority at every level with layered boards**: boss and managers share the same isomorphic owner control model (the boss additionally keeps user-facing interaction/approvals, global `pause`/`resume`, and the final `merge` into the root main branch; when a department has a sitting manager, the boss-side model tools block skipping levels to dispatch or chat with that department's reports by default and collapse the `[TEAM]` second-level ordinary members, and `dept` supports `dissolve` for empty-shell departments; member-side management, board, and worktree tools return results synchronously through `member_rpc`). Each level maintains its own `board` (`board.md` / `boards/<dept>.md`; an upper level can read its direct children's boards). Members only see "the parent board's heading outline (`lazyScope`) + this level's body (`scope`)". Formal dispatch uses `create_task`, contract amendment uses `update_task`, personal steps use `plan`, acceptance and closure use `finish_task` (close all staff tasks before closing the boss root task), rework uses `rework_task` (persisted into the target's `[TASKS]`), pure communication and course-correction use `talk` (never moves task state), and progress/delivery use `report` (`kind` required; with a single active task, `done` binds it automatically). Receipts go back to the dispatcher first and are summarized level by level; review and planning may skip levels at any time, while `worker` and sub-department managers may skip levels only with `severity: "critical"` and a reason, cc'ing their direct superior.
+- **Nested department main branches and the two-layer merge strategy**: a department lazily creates its own main branch and `worktree` on demand (`worktree init`, or the first isolated write branches off the parent branch automatically). Only after the manager checks into the department worktree may files be edited, or the department's `worktree merge` / `sync` run (inside a git repo, writing straight to the root main directory is hard-blocked otherwise). Parallel write tasks of reports branch isolated `worktree`s off their department main branch (no manual `git commit` needed once verified); after manager acceptance they merge back with a three-way `--no-ff` merge that keeps sibling branches' base intact, and finally the boss squashes them by default into a single clean linear commit onto the root main branch and cleans up (an explicit `--no-ff` is supported). Outside a git repo, or for a single writer, work falls back to the main directory.
+- **Unified prompts, preamble-aligned first section, and a single trailing block that preserves the cache**: every role aligns its role-specific `<preamble>` first section at `context_with_system` token 0; `boss` / `manager` / `worker` / `reviewer` / `planner` each have exactly one built-in template, and `.pi/steward/agents/<boss|role|name>.md` is an optional supplementary append; everyone shares a tail-anchored `[STEWARD ACTIVE]` dynamic state block that freezes in place across turns (`[NOW]` is injected on demand only for anomalies or phase transitions).
 
-## 全局开发规范与门禁
+## Global development rules and gates
 
-- **语言与静态规范**：TypeScript 使用 `NodeNext` + `erasableSyntaxOnly`；`biome.json` 强制禁止显式 `any`。
-- **提示词一律英文**：`src/prompts/*.md` 是模型侧提示词 SSOT，只写英文；人类可见中文走 `src/i18n` 与 `renderResult` 卡片，`check:docs` 有防回退门禁。
-- **源码直跑红线（Strip-Types）**：`src/rack/rack.ts` 及其直接值导入链会被 Node `--experimental-strip-types` 直跑加载，值导入必须保留 `.ts` 后缀，禁止引入重依赖或非 `.ts` 相对值导入。
-- **锁与脱敏红线**：`withStateLock` 等 SQLite 同步锁**严禁传入 `async` 回调或跨 `await` 持锁**；所有状态文件、日志与时间线落盘必须经 M13 脱敏（严禁写入未脱敏命令或工具参数）。
-- **提交前校验**：改动代码、提示词、工具描述或命令后，必须同步更新相关单测与文档并运行 `pnpm check`（涵盖 `tsc --noEmit`、`tsc -p tsconfig.test.json --noEmit`、`biome lint src test scripts`、`pnpm unit`（即 `vitest run`）、`pnpm check:docs`、`pnpm check:strip-types`）。
-- **测试单轨（Vitest）**：新旧用例**一律写在 `test/**/*.test.ts`**（真正的 `it`/`expect`，静态 `import` `src/` 源码，共享夹具放 `test/helpers/`）；旧 `scripts/unit.mjs` runner 与 `scripts/unit/` 目录已在 Phase 4 退役，禁止复活或在其路径下新增用例（`check:docs` 断言二者不存在）。
+- **Language and static rules**: TypeScript uses `NodeNext` + `erasableSyntaxOnly`; `biome.json` forbids explicit `any`.
+- **Prompts are English only**: `src/prompts/*.md` is the model-side SSOT and must be English. Human-visible Chinese goes through `src/i18n` and `renderResult` cards, with a no-regression gate in `check:docs`.
+- **Source direct-run red line (strip-types)**: `src/rack/rack.ts` and its direct value-import chain are loaded directly by Node `--experimental-strip-types`; value imports must keep the `.ts` suffix, and neither heavy dependencies nor non-`.ts` relative value imports are allowed.
+- **Lock and redaction red line**: SQLite sync locks such as `withStateLock` **must never take an `async` callback or hold the lock across `await`**; every state file, log, and timeline write must go through M13 redaction (never persist unredacted commands or tool arguments).
+- **Pre-commit verification**: after changing code, prompts, tool descriptions, or commands, update the related unit tests and docs and run `pnpm check` (covering `tsc --noEmit`, `tsc -p tsconfig.test.json --noEmit`, `biome lint src test scripts`, `pnpm unit` (i.e. `vitest run`), `pnpm check:docs`, and `pnpm check:strip-types`).
+- **Single test track (Vitest)**: every new or old case **lives in `test/**/*.test.ts`** (real `it`/`expect`, statically importing `src/` sources, shared fixtures in `test/helpers/`). The legacy `scripts/unit.mjs` runner and the `scripts/unit/` directory were retired in Phase 4: never resurrect them or add cases under those paths (`check:docs` asserts both are absent).
 
-## 仓库索引
+## Repository index
 
-- [src/](src/AGENTS.md)：扩展源码（`src/index.ts` 为 Pi 加载入口）。
-- [scripts/](scripts/AGENTS.md)：并行单测引擎、文档契约校验、Token 分析脚本、真子进程探针与 tmux 端到端测试。
-- `README.md` 与 `docs/`：安装使用说明、架构设计（`DESIGN.md`）、原语与保缓存模型（`TASK-MODEL.md`）、视图设计（`VIEW.md`）与审结门禁表（`REVIEW-RESOLUTION.md`）。
-- `.pi/steward/`：用户项目运行时目录（项目共享 `config.json` 与 `active-team` 在根下，各团队状态统一隔离在 `teams/<name>/`，默认团队在 `teams/default/`；跨进程锁统一位于 `.pi/steward-locks/teams/<name>/`）。
+- [src/](src/AGENTS.md): extension source (`src/index.ts` is the Pi loading entry).
+- [scripts/](scripts/AGENTS.md): parallel unit-test engine, doc-contract checks, token analysis scripts, real-subprocess probes, and tmux end-to-end tests.
+- `README.md` and `docs/`: install and usage docs, architecture (`DESIGN.md`), primitives and the cache-preserving model (`TASK-MODEL.md`), view design (`VIEW.md`), and the review/closure gate table (`REVIEW-RESOLUTION.md`).
+- `.pi/steward/`: the user project's runtime directory (the project-shared `config.json` and `active-team` live at its root, each team's state is isolated under `teams/<name>/`, the default team is `teams/default/`, and cross-process locks live under `.pi/steward-locks/teams/<name>/`).
 
-## AGENTS.md 编写约定
+## AGENTS.md writing conventions
 
-`AGENTS.md` 面向 AI 开发者，只写**目录导航、开发规范与容易踩坑的硬约束**；不抄源码实现细节或易变常量，不重复上层内容，不写历史演进过程。
+`AGENTS.md` targets AI developers and only records **directory navigation, development rules, and hard constraints that are easy to trip over**; it never copies source implementation details or volatile constants, never repeats upper-level content, and never narrates history.
