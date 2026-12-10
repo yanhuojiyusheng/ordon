@@ -109,7 +109,7 @@ export interface TurnTracePayload {
 	isRetry?: boolean;
 }
 
-/** `billion-context` 注册或拦截的上下文管理/检索工具。 */
+/** Context management/retrieval tools registered or intercepted by `billion-context`. */
 export const BILI_TOOL_NAMES = new Set([
 	"compress",
 	"absorb",
@@ -123,13 +123,13 @@ export const BILI_TOOL_NAMES = new Set([
 	"acp_rewrite",
 ]);
 
-/** 会实际触发上下文折叠/前缀改写的 Bili 写操作工具。 */
+/** Bili write tools that really trigger context folding/prefix rewriting. */
 export const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp_rewrite"]);
 
-/** 与 `retention.ts` / `billion-context` 一致的成功压缩可见标记。 */
+/** The visible success marker of a compaction, consistent with `retention.ts` / `billion-context`. */
 export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
 
-/** 仅允许提取安全协作元数据的工具白名单（M13 脱敏）。 */
+/** Whitelist of tools from which only safe collaboration metadata may be extracted (M13 redaction). */
 const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "report", "finish_task"]);
 
 const PROMPT_DROP_MIN_PEAK = 8_000;
@@ -188,7 +188,7 @@ function shortMetaString(value: unknown, maxLen = 64): string | undefined {
 	return clipText(trimmed, maxLen);
 }
 
-/** 从 pi-ai `Usage` 或兼容结构中提取精确用量与分项费用；传入活注册表时按真实执行模型单价对账。 */
+/** Extract exact usage and per-item cost from pi-ai `Usage` or a compatible structure; when a live registry is passed, reconcile against the real executing model's prices. */
 export function extractRawUsage(
 	raw: unknown,
 	pricing?: {
@@ -201,7 +201,7 @@ export function extractRawUsage(
 	return reconcileUsageCost(raw, pricing);
 }
 
-/** 提取单次 assistant 响应的脱敏动作结构（正文/思考字数 + 工具调用元数据）。 */
+/** Extract the redacted action structure of one assistant response (text/thinking character counts + tool call metadata). */
 export function extractAssistantAction(message: unknown): TokenTraceAction {
 	const rec = asRecord(message);
 	if (!rec) return { textChars: 0, thinkingChars: 0, toolCalls: [] };
@@ -260,7 +260,7 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 	};
 }
 
-/** 任务派发正文前缀：旧中文 + 新英文双侧兼容。 */
+/** Task dispatch body prefix: compatible with both the old Chinese and the new English side. */
 const TASK_ASSIGN_PREFIXES = ["新增任务 ", "继续原任务 ", "New task ", "Resume task "];
 
 function startsWithTaskAssignPrefix(text: string): boolean {
@@ -325,7 +325,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	return { kind: "user", from: "user" };
 }
 
-/** 根据发送给模型的消息尾部推断本轮唤醒源与上轮工具返回体积。 */
+/** Infer this turn's wake-up source and the previous turn's tool-return size from the tail of the messages sent to the model. */
 export function classifyTriggerFromMessages(messages: readonly unknown[]): TokenTraceTrigger {
 	if (!Array.isArray(messages) || messages.length === 0) return { kind: "unknown" };
 
@@ -399,7 +399,7 @@ function assistantTextOf(message: unknown): string {
 	return textStringOfContent(rec.content);
 }
 
-/** 识别本轮响应涉及的 Bili 工具调用、ACP 代理标记与自动透明折叠。 */
+/** Recognize the Bili tool calls, ACP proxy markers and automatic transparent folding involved in this turn's response. */
 export function classifyTurnCompression(input: {
 	message: unknown;
 	action: TokenTraceAction;
@@ -459,7 +459,7 @@ export function classifyTurnCompression(input: {
 	};
 }
 
-/** 只有「带摘要正文或带 usage 记录」的 entry 才算真的发生了压缩；空对象/残缺回调一律丢弃。 */
+/** Only an entry with summary text or a usage record counts as a real compaction; empty objects and truncated callbacks are dropped. */
 function isCompactionPayload(rec: Record<string, unknown> | undefined): rec is Record<string, unknown> {
 	if (!rec) return false;
 	if (typeof rec.summary === "string" && rec.summary.length > 0) return true;
@@ -698,7 +698,7 @@ export class SessionTraceTracker {
 		};
 	}
 
-	/** 预标记历史上已落盘的 UsageEntry，避免恢复/重载旧会话时把历史记录当成新消耗再写一遍。 */
+	/** Pre-mark UsageEntries already persisted in history, so restoring/reloading an old session does not write the historical records again as new consumption. */
 	seedSeenUsageEntries(entries: readonly unknown[] | undefined): void {
 		if (!Array.isArray(entries)) return;
 		for (let i = 0; i < entries.length; i += 1) {

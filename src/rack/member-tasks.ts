@@ -73,7 +73,7 @@ type LegacyDiskRead =
 	| { status: "parsed"; records: DiskTaskRecord[]; invalid: string[] }
 	| { status: "broken"; reason: string };
 
-/** 主账本读。`version: 1` 旧运行快照的记录级非法 state 进 `diagnostics`；`version: 2` 一条非法就整份报坏。 */
+/** Main ledger read. With `version: 1`, a record-level invalid state in an old runtime snapshot goes into `diagnostics`; with `version: 2`, one invalid record marks the whole file bad. */
 function readStrictTaskLedger(path: string):
 	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[]; diagnostics: string[] }
 	| { ok: false; reason: string; path: string } {
@@ -136,7 +136,7 @@ function readStrictTaskLedger(path: string):
 	return { ok: true, version, tasks, migrated, diagnostics };
 }
 
-/** 旧包容错读：结构坏（0 字节/坏 JSON/顶层不对/version 不是 1/tasks 非数组）与记录级非法分开记。 */
+/** Tolerant read of the old format: structural damage (0 bytes / bad JSON / wrong top level / version not 1 / tasks not an array) is reported separately from record-level invalidity. */
 function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	if (!existsSync(path)) return { status: "absent" };
 	let rawText: string;
@@ -230,7 +230,7 @@ function legacyUnmergedMessage(path: string, invalid: readonly string[]): string
 	return `The legacy task ledger assigned-tasks.json could not be fully merged (${invalid.length} invalid record(s): ${invalid.join("; ")}; valid records were merged into the main ledger); the original file is kept for manual review: ${path}`;
 }
 
-/** v1 旧快照被迁移兼容跳过的行（与前台 `task-store.ts` 的 `snapshotUnmergedMessage` 同句）。 */
+/** Rows skipped by the v1 snapshot migration for compatibility (the same sentence as `snapshotUnmergedMessage` in the foreground `task-store.ts`). */
 function snapshotUnmergedMessage(path: string, invalid: readonly string[]): string {
 	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
 }

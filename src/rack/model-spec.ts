@@ -13,7 +13,7 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && THINKING_SET.has(value);
 }
 
-/** `models` 条目的最小结构（与 pi-ai 的 Model 对齐，不强绑定重类型）。 */
+/** Minimal structure of a `models` entry (aligned with pi-ai's Model without binding to its heavyweight types). */
 export interface ModelLike {
 	provider: string;
 	id: string;
@@ -25,7 +25,7 @@ export interface ResolvedModelResult<T extends ModelLike = ModelLike> {
 	warning?: string;
 }
 
-/** 拆出 `provider/id` 或裸 `id`，在已知模型列表中做精确匹配（有凭证的 provider 优先）。 */
+/** Split `provider/id` or a bare `id` and match it exactly against the known model list (providers with credentials first). */
 function findMatchingModel<T extends ModelLike>(
 	text: string,
 	models: readonly T[],
@@ -66,7 +66,7 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	explicitThinking: ThinkingLevel | undefined,
 	models: readonly T[],
 	hasAuth: (provider: string) => boolean,
-	/** 界面语言：人类可见的降级告警文案，未传时按 en（语种无法取得时默认英文）。 */
+	/** UI language: human-visible fallback warning text; defaults to en when not passed (English when the language cannot be obtained). */
 	lang?: StewardLanguage,
 ): ResolvedModelResult<T> {
 	const trimmed = spec?.trim();
@@ -114,7 +114,7 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	};
 }
 
-/** 模型层级继承所需的最小团队结构（不依赖 `team/types`，保持 `rack` 直跑链纯函数化）。 */
+/** Minimal team structure needed for model level inheritance (no dependency on `team/types`, keeping the direct-run `rack` chain functional). */
 export interface ModelResolutionTeamLike {
 	departments: readonly { name: string; manager: string; parent?: string }[];
 	members: Readonly<
@@ -125,7 +125,7 @@ export interface ModelResolutionTeamLike {
 	>;
 }
 
-/** 从指定部门沿 `parent` 向上构建 `[L1, L2, ..., current]` 链（含环保护）。 */
+/** Build the `[L1, L2, ..., current]` chain upwards along `parent` from the given department (with cycle protection). */
 function departmentChainOf(
 	department: string | undefined,
 	team: ModelResolutionTeamLike | undefined,

@@ -42,7 +42,7 @@ export interface ModelLikeForCost {
 	compat?: unknown;
 }
 
-/** 兼容 Pi 前台 `ModelRegistry`（`find`/`getAll`）与 Rack `ModelRuntime`（`getModel`/`getModels`）。 */
+/** Compatible with both Pi's foreground `ModelRegistry` (`find`/`getAll`) and the rack's `ModelRuntime` (`getModel`/`getModels`). */
 export interface ModelCostRegistry {
 	find?(provider: string, modelId: string): ModelLikeForCost | undefined;
 	getModel?(provider: string, modelId: string): ModelLikeForCost | undefined;
@@ -202,7 +202,7 @@ export function resolveModelCostRates(
 	return pool.every((m) => m.cost && ratesSignature(m.cost) === sig) ? firstCost : undefined;
 }
 
-/** 与 Pi `calculateCost` 同源的分层计费公式（支持 `tiers` 与 1h 长缓存写入 2x 倍率）。 */
+/** The same tiered billing formula as Pi's `calculateCost` (supports `tiers` and the 2x multiplier for 1h long cache writes). */
 export function calculateCostFromRates(
 	ratesSpec: ModelCostRates,
 	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number },

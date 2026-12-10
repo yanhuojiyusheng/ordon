@@ -31,7 +31,7 @@ export interface MutableMemberSystemPromptOptions {
 	skills?: Array<{ filePath?: string }>;
 }
 
-/** 仅当 `filePath` 严格位于 `baseDir` 内部时转为 POSIX 相对路径；全局路径（如 `~/.pi/...`）原样保留。 */
+/** Turn into a POSIX relative path only when `filePath` lies strictly inside `baseDir`; global paths (such as `~/.pi/...`) are kept as they are. */
 export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	const rawFile = filePath.trim();
 	const rawBase = baseDir.trim();
@@ -41,7 +41,7 @@ export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	return rel.replace(/\\/g, "/");
 }
 
-/** 从 steward 状态目录（`.pi/steward[/teams/<name>]` 或 `.steward`）推导主项目根目录。 */
+/** Derive the main project root from the steward state directory (`.pi/steward[/teams/<name>]` or `.steward`). */
 export function projectRootFromStewardRoot(stewardRoot: string | undefined): string | undefined {
 	const raw = stewardRoot?.trim();
 	if (!raw) return undefined;
@@ -51,7 +51,7 @@ export function projectRootFromStewardRoot(stewardRoot: string | undefined): str
 	return match[1] || "/";
 }
 
-/** 从 worktree 工作目录（`<root>/.pi/steward/.../worktrees/<id>`）反推主项目根目录。 */
+/** Derive the main project root from a worktree working directory (`<root>/.pi/steward/.../worktrees/<id>`). */
 export function inferWorktreeProjectRoot(cwd: string | undefined): string | undefined {
 	const raw = cwd?.trim();
 	if (!raw) return undefined;
@@ -145,10 +145,10 @@ export function stripSystemCwdSections<T extends Record<string, unknown>>(messag
 	return changed ? out : messages;
 }
 
-/** Pi 默认首段人设前缀：仅当 `sections.preamble` 为宿主默认编码助手人设时才替换为角色专属人设（不覆盖用户显式 customPrompt）。 */
+/** Pi's default first-paragraph persona prefix: replace it with the role-specific persona only when `sections.preamble` is the host's default coding-assistant persona (never overriding an explicit user customPrompt). */
 export const DEFAULT_PI_PREAMBLE_PREFIX = "You are a coding assistant running inside pi";
 
-/** 各角色在 Token 0 处的专属 `<preamble>` 首段身份定位（消除默认「动手改代码助手」与管理/只读角色的顶层冲突）。 */
+/** Role-specific `<preamble>` identity at Token 0 for each role (removing the top-level conflict between the default "hands-on coding assistant" and management/read-only roles). */
 export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" | "planner", string> = {
 	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Coordinate architecture, delegate execution and verification through your direct team, and guard final delivery quality.",
 	manager:
