@@ -1,15 +1,15 @@
 # src/tools/member
 
-[index.ts](index.ts) 在 `rack` 启动及重绑时按 `ROLE_TOOLS`、角色与部门层级动态装配员工工具（含共用 `../wait.ts`）。
+[index.ts](index.ts) dynamically assembles employee tools per `ROLE_TOOLS`, role and department level at `rack` startup and rebind (including the shared `../wait.ts`).
 
-## 职责与入口
+## Responsibilities and entry points
 
-- **全员工具**：[plan.ts](plan.ts)（2～8 步三态个人清单；成员统一开放可选 `taskId`，`worker` 单活跃时可省略、多活跃/恢复时显式指定，零重锚常量回执）、[get-task.ts](get-task.ts)（经 `rack.ts` 注入回调只读查看本人及部长派出未结工单）、[talk.ts](talk.ts)（纯沟通/询问，不触发返工）、[report.ts](report.ts)（`kind` 必填 `"done" | "progress" | "blocker"`，单活跃工单 `done` 自动绑单，按角色/层级动态生成描述与越级校验，`done` 约束 600 字内、reviewer 200 字内）。
-- **部长专属工具**：[board.ts](board.ts)（读写本部门看板，传 `department` 只读查看直属子部门看板）、[create-task.ts](create-task.ts)（限本部门直属、直属子部长与同父级兄弟部长）、[update-task.ts](update-task.ts)、[finish-task.ts](finish-task.ts)、[rework-task.ts](rework-task.ts)、[worktree.ts](worktree.ts)（含本部门 `init` / `merge` / `sync` 及 `list`/`show`/`drop`/`prune`）、[dept.ts](dept.ts)（本部门下建子部门、调动非部长、换任子部长与 `dissolve` 解散空壳直属子部）、[hire.ts](hire.ts)（支持 `members` 招本部门直属及 `departments` 一次新建/扩编直属子部门，支持 `cloneFrom`/`cloneFocus` 克隆自己或管辖部门内成员）、[fire.ts](fire.ts)、[note.ts](note.ts)（仅追加，带署名）。
-- **请求封装**：[request.ts](request.ts) 封装 `dispatchMemberRequest`（优先走 `callHost` 同步 `member_rpc`，单测无宿主时回退单向 `emit`）与请求失败返回值。
+- **Tools for every member**: [plan.ts](plan.ts) (2-8 step three-state personal checklist; all members get the optional `taskId`, omittable when a `worker` has a single active task and required when several tasks are active or on resume; zero-reanchor constant receipts), [get-task.ts](get-task.ts) (read-only view of their own tasks and unfinished tasks dispatched by managers, through callbacks injected by `rack.ts`), [talk.ts](talk.ts) (pure communication/query that never triggers rework), [report.ts](report.ts) (`kind` required, one of `"done" | "progress" | "blocker"`; a single active task auto-binds `done`; the description is generated dynamically per role/level with escalation checks; the `done` budget is `600 字内`, reviewer `200 字内` — kept verbatim for `check-docs`).
+- **Manager-only tools**: [board.ts](board.ts) (read/write this department's board; passing `department` reads a direct sub-department's board read-only), [create-task.ts](create-task.ts) (limited to this department's direct members, direct sub-managers and sibling managers under the same parent), [update-task.ts](update-task.ts), [finish-task.ts](finish-task.ts), [rework-task.ts](rework-task.ts), [worktree.ts](worktree.ts) (this department's `init` / `merge` / `sync` plus `list`/`show`/`drop`/`prune`), [dept.ts](dept.ts) (create sub-departments under this department, move non-managers, replace sub-managers and `dissolve` empty direct sub-departments), [hire.ts](hire.ts) (supports `members` to hire direct members of this department and `departments` to create/expand direct sub-departments in one call; supports `cloneFrom`/`cloneFocus` to clone themselves or members inside their departments), [fire.ts](fire.ts), [note.ts](note.ts) (append-only, signed).
+- **Request wrapper**: [request.ts](request.ts) wraps `dispatchMemberRequest` (prefers the synchronous `member_rpc` `callHost`, falls back to one-way `emit` in unit tests without a host) and the request failure return values.
 
-## 开发规范与硬约束
+## Development rules and hard constraints
 
-- **源码直跑红线**：本目录所有文件会被 Node `--experimental-strip-types` 下的 `rack.ts` 直接加载，**所有相对值导入必须保留 `.ts` 扩展名**，严禁引入前台运行时或 `TaskStore` 等重依赖。
-- **同步鉴权落盘，严禁私自写盘**：`rack` 进程无直接改动花名册、公共账本或他人工作树的权限；所有写/管理工具必须经 `request.ts` 通过 `member_rpc` 交前台校验 `generation` 与 `authorize()` 落盘后在当轮 `tool_result` 同步回传真实结果。
-- **角色/层级描述一致**：修改 `talk`、`report`、`plan` 等动态描述时，须覆盖根目录、一级部门与多级子部门三类位置，并保持与 `scripts/check-docs.mjs` 断言一致。
+- **Source direct-run red line**: every file in this directory is loaded directly by `rack.ts` under Node `--experimental-strip-types`, so **all relative value imports must keep the `.ts` extension**, and foreground-runtime or heavy `TaskStore`-class dependencies are forbidden.
+- **Synchronous authorized persistence, never write disk on your own**: the `rack` process has no permission to change the roster, the shared ledger or other members' worktrees; all write/management tools must go through `request.ts` over `member_rpc`, so the foreground validates `generation` and `authorize()` and then returns the real result synchronously in the same turn's `tool_result`.
+- **Consistent role/level descriptions**: when changing dynamic descriptions of `talk`, `report`, `plan` etc., cover all three positions (root, first-level department and multi-level sub-department) and keep them consistent with the `scripts/check-docs.mjs` assertions.

@@ -610,7 +610,11 @@ check("召回：单独召回时原部门未恢复即直属 boss", () => {
 	const design = read("docs/DESIGN.md");
 	assert(design.includes("部长先") || design.includes("部长先、"), "DESIGN 要写整部门召回按部长优先恢复");
 	assert(design.includes("召回即复任"), "DESIGN 要写召回部长时当场交接积压");
-	assert(/补任、召回/.test(read("src/workflow/AGENTS.md")), "workflow AGENTS.md 要写召回部长也会交接");
+	// 文档已英文化：召回部长也会交接（appointment/recall/restore 三个入口都重试 handover），语义等价且更严。
+	assert(
+		/on appointment, recall and restore[^.]*retries the handover/.test(read("src/workflow/AGENTS.md")),
+		"workflow AGENTS.md 要写召回部长也会交接",
+	);
 	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md 要写部长索引从成员表推回来");
 	assert(runtime.includes("const delivered = await this.deliverHandover(dept.name)"), "召回复任时要重试交接");
 });

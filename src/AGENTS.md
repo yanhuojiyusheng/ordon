@@ -1,22 +1,22 @@
 # src
 
-[index.ts](index.ts) 是 Pi 加载入口（仅重导出扩展注册函数与命令工具），扩展主注册位于 [extension/steward.ts](extension/steward.ts)。
+[index.ts](index.ts) is the Pi load entry (it only re-exports the extension registration function and command tools); the main extension registration lives in [extension/steward.ts](extension/steward.ts).
 
-## 目录索引
+## Directory index
 
-| 目录 | 职责 |
+| Directory | Responsibility |
 | --- | --- |
-| [extension/](extension/AGENTS.md) | 接入 Pi：`/steward` 子命令、会话钩子、空团队首建只读门禁、`LiveContext` 尾部保缓存与 `/reload` 交接。 |
-| [tools/](tools/AGENTS.md) | 定义 Boss 与成员双侧模型工具参数、描述、校验与 `model-only` 隔离边界。 |
-| [prompts/](prompts/AGENTS.md) | 存放 5 角色统一内置模板与按需建制指引，拼装静态角色提示词。 |
-| [workflow/](workflow/AGENTS.md) | 编排 `StewardRuntime`、统一任务账本、分层看板、雇佣/派活/返工/结单、回执合并与嵌套 worktree。 |
-| [team/](team/AGENTS.md) | 管理花名册并发合并、多级树形常驻部门、雇佣审批额度、统一鉴权 `authorize()` 与 30 分钟召回。 |
-| [rack/](rack/AGENTS.md) | 池化运行成员 `AgentSession` 子进程、JSONL 协议、模型解析、目录剥离与 worktree/只读护栏。 |
-| [tui/](tui/AGENTS.md) | 终端编辑面板、雇佣审批弹窗，以及 `/steward view` 与 `/steward cost` 全屏只读视图。 |
-| [project/](project/AGENTS.md) | 管理多团队文件布局、SQLite 跨进程锁、三层配置合并、崩溃日志与托管临时目录清理。 |
+| [extension/](extension/AGENTS.md) | Pi integration: `/steward` subcommands, session hooks, the read-only gate for first-time empty-team setup, `LiveContext` tail cache retention and `/reload` handover. |
+| [tools/](tools/AGENTS.md) | Declares the Boss and member tool parameters, descriptions, validation and the `model-only` isolation boundary on both sides. |
+| [prompts/](prompts/AGENTS.md) | Holds the five-role shared built-in templates and the on-demand staffing guides, and assembles the static role prompts. |
+| [workflow/](workflow/AGENTS.md) | Orchestrates `StewardRuntime`, the unified task ledger, layered boards, hire/dispatch/rework/finish, receipt merging and nested worktrees. |
+| [team/](team/AGENTS.md) | Manages roster concurrent merge, the multi-level standing department tree, the hire approval quota, unified `authorize()` and the 30-minute recall. |
+| [rack/](rack/AGENTS.md) | Pools member `AgentSession` subprocesses, the JSONL protocol, model resolution, directory stripping and the worktree/read-only guards. |
+| [tui/](tui/AGENTS.md) | Terminal editor panel, hire approval dialog, and the `/steward view` / `/steward cost` full-screen read-only views. |
+| [project/](project/AGENTS.md) | Manages the multi-team file layout, SQLite cross-process locks, three-layer config merge, crash logs and managed temp-directory cleanup. |
 
-## 开发规范与硬约束
+## Development rules and hard constraints
 
-- **单向分层依赖**：按 `extension/` → `tools/` → `workflow/` → `team/` + `rack/` + `tui/` → `project/` 向下依赖，禁止反向引用或绕过领域控制器直改磁盘状态。
-- **源码直跑链规范**：`rack.ts` 直接导入的模块（`tools/member/*.ts`、`rack/*.ts`、`project/crash-log.ts`、`project/lock.ts`、`workflow/{report,task-plan,readonly}.ts`）在 `--experimental-strip-types` 下直跑，相对值导入必须保留 `.ts` 扩展名（`tsc` 编译时自动改写为 `.js`）。
-- **鉴权与同步锁边界**：所有组织、任务、看板与 worktree 变更必须经 `team/authz.ts:authorize()` 校验；写入 `team.json` / `tasks.json` / `approval.json` / `handover.json` 必须在同步 `withStateLock` 内完成，禁止传异步回调。
+- **One-way layered dependencies**: dependencies flow `extension/` → `tools/` → `workflow/` → `team/` + `rack/` + `tui/` → `project/`; reverse references, or editing on-disk state while bypassing the domain controllers, are forbidden.
+- **Source direct-run chain**: modules imported directly by `rack.ts` (`tools/member/*.ts`, `rack/*.ts`, `project/crash-log.ts`, `project/lock.ts`, `workflow/{report,task-plan,readonly}.ts`) run under `--experimental-strip-types`, so relative value imports must keep the `.ts` extension (`tsc` rewrites it to `.js` at compile time).
+- **Authorization and lock boundaries**: every organization, task, board and worktree change must pass `team/authz.ts:authorize()`; writes to `team.json` / `tasks.json` / `approval.json` / `handover.json` must complete inside the synchronous `withStateLock`, and async callbacks are forbidden.
