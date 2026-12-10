@@ -4,338 +4,577 @@
  * 约定：
  * - 所有注册在 `SUBCOMMANDS` 里的子命令都必须在此登记帮助，TypeScript 编译期强制齐全；
  * - `/steward -h`、`/steward --help`、`/steward help` 输出总览；
- * - `/steward <子命令> -h`、`/steward <子命令> --help`、`/steward help <子命令>` 输出对应命令的详细用法与示例。
+ * - `/steward <子命令> -h`、`/steward <子命令> --help`、`/steward help <子命令>` 输出对应命令的详细用法与示例；
+ * - 帮助文案全量双语（`en` 默认、`zh` 逐字保留），条目文案统一走本地 `h(en, zh)`，不另建 i18n 语义。
  */
 
+import { pickLang, type BilingualText, type StewardLanguage } from "../i18n/index.js";
+
+/** `en` 在前、`zh` 在后的双语构造器（参数顺序与 `pickLang(lang, text)` 一致）。 */
+const h = (en: string, zh: string): BilingualText => ({ en, zh });
+
+/** `/steward -h` 总览的分组键：ASCII 稳定标识，显示名见 `GROUP_LABELS`。 */
+export type HelpGroup = "modes" | "team" | "tasks" | "insights" | "cleanup";
+
 export interface CommandHelpEntry {
-	/** 分类，用于 `/steward -h` 总览分组。 */
-	group: "模式与会话" | "团队与部门" | "任务与控制" | "观测与隔离" | "多团队与清理";
+	/** 分类键，用于 `/steward -h` 总览分组。 */
+	group: HelpGroup;
 	/** 总览里的一行简介。 */
-	summary: string;
+	summary: BilingualText;
 	/** 用法行（可多行）。 */
-	usage: readonly string[];
+	usage: readonly BilingualText[];
 	/** 详细说明与注意事项。 */
-	details: readonly string[];
+	details: readonly BilingualText[];
 	/** 典型示例。 */
-	examples?: readonly string[];
+	examples?: readonly BilingualText[];
 	/** 若为兼容别名，指向主命令名（总览中不重复占行，查它时照常展示）。 */
 	aliasOf?: string;
 }
 
+const GROUP_LABELS: Record<HelpGroup, BilingualText> = {
+	modes: h("Session & modes", "模式与会话"),
+	team: h("Team & departments", "团队与部门"),
+	tasks: h("Tasks & control", "任务与控制"),
+	insights: h("Insights & isolation", "观测与隔离"),
+	cleanup: h("Teams & cleanup", "多团队与清理"),
+};
+
+/** 总览与详情段的框架文案（条目文案在 `HELP_ENTRIES` 里）。 */
+const SHELL_TEXT = {
+	overviewTitle: h(
+		"pi-steward command overview (/steward <task> enters the mode and hands the task to boss)",
+		"pi-steward 专属命令总览（/steward <任务> 直接进入模式并派给 boss）",
+	),
+	overviewHint: h(
+		"Hint: append -h / --help to any subcommand for full usage and examples (e.g. /steward team -h, /steward worktree -h).",
+		"提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /steward team -h、/steward worktree -h）。",
+	),
+	usage: h("Usage:", "用法："),
+	details: h("Details:", "说明："),
+	examples: h("Examples:", "示例："),
+} as const satisfies Record<string, BilingualText>;
+
+/**
+ * 帮助表（单一事实源）。`zh` 一律逐字取自迁移前的中文字面；
+ * `en` 是对照新写的英文，**不删中文别名**（`--部门` 等）并注明等价英文别名。
+ */
 const HELP_ENTRIES = {
 	start: {
-		group: "模式与会话",
-		summary: "进入 steward 模式，可选同时给 boss 下达任务",
-		usage: ["/steward start [任务内容]", "/steward <任务内容>"],
+		group: "modes",
+		summary: h("Enter steward mode, optionally handing a task to boss right away", "进入 steward 模式，可选同时给 boss 下达任务"),
+		usage: [h("/steward start [task text]", "/steward start [任务内容]"), h("/steward <task text>", "/steward <任务内容>")],
 		details: [
-			"进入交互面板并激活 boss 规则；焦点自动切回 boss。",
-			"不带参数仅进入模式，带参数会立即把整段文字作为任务交给 boss。",
+			h(
+				"Enter the interactive panel and activate the boss rules; focus switches back to boss.",
+				"进入交互面板并激活 boss 规则；焦点自动切回 boss。",
+			),
+			h(
+				"Without arguments it only enters the mode; with arguments the whole text is handed to boss as a task immediately.",
+				"不带参数仅进入模式，带参数会立即把整段文字作为任务交给 boss。",
+			),
 		],
-		examples: ["/steward start", "/steward start 排查登录超时问题"],
+		examples: [h("/steward start", "/steward start"), h("/steward start investigate login timeouts", "/steward start 排查登录超时问题")],
 	},
 	attach: {
-		group: "模式与会话",
-		summary: "挂上 steward 面板并保留当前任务标题",
-		usage: ["/steward attach"],
+		group: "modes",
+		summary: h("Re-attach the steward panel while keeping the current task title", "挂上 steward 面板并保留当前任务标题"),
+		usage: [h("/steward attach", "/steward attach")],
 		details: [
-			"仅重新挂载状态条与输入框外壳，不会清空当前正在进行的任务标题。",
-			"与不带参数的 `/steward` 不同：裸 `/steward` 会清掉当前任务标题，而 `attach` 原样保留。",
+			h(
+				"Only re-mounts the status bar and the input shell; the running task title is left untouched.",
+				"仅重新挂载状态条与输入框外壳，不会清空当前正在进行的任务标题。",
+			),
+			h(
+				"Unlike a bare `/steward`: bare `/steward` clears the current task title, while `attach` keeps it as-is.",
+				"与不带参数的 `/steward` 不同：裸 `/steward` 会清掉当前任务标题，而 `attach` 原样保留。",
+			),
 		],
 	},
 	exit: {
-		group: "模式与会话",
-		summary: "退出 steward 面板（后台任务继续运行）",
-		usage: ["/steward exit"],
+		group: "modes",
+		summary: h("Leave the steward panel (background tasks keep running)", "退出 steward 面板（后台任务继续运行）"),
+		usage: [h("/steward exit", "/steward exit")],
 		details: [
-			"撤掉状态条并还原 pi 默认输入框；boss 仍在线，后台成员正在执行的任务会继续跑完并落盘报告。",
-			"boss 空闲时直接按 Esc 也可退出；boss 忙时第一下 Esc 中断本轮，第二下退出。",
+			h(
+				"Removes the status bar and restores pi's default input box; boss stays online and member tasks that are running finish and report to disk.",
+				"撤掉状态条并还原 pi 默认输入框；boss 仍在线，后台成员正在执行的任务会继续跑完并落盘报告。",
+			),
+			h(
+				"When boss is idle, Esc alone also exits; when boss is busy the first Esc interrupts the current round and the second one exits.",
+				"boss 空闲时直接按 Esc 也可退出；boss 忙时第一下 Esc 中断本轮，第二下退出。",
+			),
 		],
 	},
 	init: {
-		group: "模式与会话",
-		summary: "在当前团队生成可自定义的 boss 人设模板",
-		usage: ["/steward init"],
+		group: "modes",
+		summary: h("Generate a customizable boss persona template for the current team", "在当前团队生成可自定义的 boss 人设模板"),
+		usage: [h("/steward init", "/steward init")],
 		details: [
-			"在当前团队目录写入 `agents/boss.md`（若已存在不会覆盖）。",
-			"编辑该文件可定制 boss 的沟通风格；系统硬规则由代码拼装，不会被覆盖。",
+			h(
+				"Writes `agents/boss.md` into the current team directory (an existing file is never overwritten).",
+				"在当前团队目录写入 `agents/boss.md`（若已存在不会覆盖）。",
+			),
+			h(
+				"Edit that file to tune boss's communication style; hard system rules are assembled by code and cannot be overridden.",
+				"编辑该文件可定制 boss 的沟通风格；系统硬规则由代码拼装，不会被覆盖。",
+			),
 		],
 	},
 	switch: {
-		group: "模式与会话",
-		summary: "切换当前直接对话对象（boss 或指定成员）",
+		group: "modes",
+		summary: h("Switch who you talk to directly (boss or a given member)", "切换当前直接对话对象（boss 或指定成员）"),
 		usage: [
-			"/steward switch                     查看当前对话对象与编号名单",
-			"/steward switch <编号|代号|name>     直接向该成员发消息",
-			"/steward switch name:<内部名>        按精确内部名切换（适用于纯数字名或代号重名）",
-			"/steward switch boss                切回与 boss 对话",
+			h("/steward switch                      show the current target and the numbered roster", "/steward switch                     查看当前对话对象与编号名单"),
+			h("/steward switch <no.|codename|name>     message that member directly", "/steward switch <编号|代号|name>     直接向该成员发消息"),
+			h(
+				"/steward switch name:<internal>        switch by exact internal name (for numeric names or duplicate codenames)",
+				"/steward switch name:<内部名>        按精确内部名切换（适用于纯数字名或代号重名）",
+			),
+			h("/steward switch boss                 switch back to talking with boss", "/steward switch boss                切回与 boss 对话"),
 		],
 		details: [
-			"切到成员后，输入框边框变绿，后续输入直接送给该成员而不经 boss（若对方在 wait 会作为补充信息，否则建单执行）。",
+			h(
+				"After switching to a member the input border turns green and your input goes straight to that member, bypassing boss (if they are waiting it becomes extra information, otherwise a task is created).",
+				"切到成员后，输入框边框变绿，后续输入直接送给该成员而不经 boss（若对方在 wait 会作为补充信息，否则建单执行）。",
+			),
 		],
-		examples: ["/steward switch 1", "/steward switch 小满", "/steward switch boss"],
+		examples: [h("/steward switch 1", "/steward switch 1"), h("/steward switch nova", "/steward switch 小满"), h("/steward switch boss", "/steward switch boss")],
 	},
 	status: {
-		group: "团队与部门",
-		summary: "查看当前团队花名册、状态与待处理雇佣审批",
-		usage: ["/steward status"],
+		group: "team",
+		summary: h("Show the current roster, states and pending hire approvals", "查看当前团队花名册、状态与待处理雇佣审批"),
+		usage: [h("/steward status", "/steward status")],
 		details: [
-			"列出当前团队各部门与直属成员的编号、代号、内部名、角色、运行状态与当前工具。",
-			"若存在待处理的雇佣审批，会自动先拉起审批确认。",
+			h(
+				"Lists the numbers, codenames, internal names, roles, states and current tools of every department and boss-direct member.",
+				"列出当前团队各部门与直属成员的编号、代号、内部名、角色、运行状态与当前工具。",
+			),
+			h(
+				"If a hire approval is pending it is opened for confirmation first.",
+				"若存在待处理的雇佣审批，会自动先拉起审批确认。",
+			),
 		],
 	},
 	hire: {
-		group: "团队与部门",
-		summary: "手动批量雇佣成员入册",
+		group: "team",
+		summary: h("Hire members into the roster in batch", "手动批量雇佣成员入册"),
 		usage: [
-			"/steward hire <name>[:codename] ... [--部门 <部门名>]",
-			'/steward hire <name>[:codename] ... [--部门 "带空格的名称"]',
+			h("/steward hire <name>[:codename] ... [--部门 <department>] (alias --dept)", "/steward hire <name>[:codename] ... [--部门 <部门名>]"),
+			h('/steward hire <name>[:codename] ... [--部门 "<dept with spaces>"] (alias --dept)', '/steward hire <name>[:codename] ... [--部门 "带空格的名称"]'),
 		],
 		details: [
-			"`name` 为稳定 ASCII 标识（用于文件与会话名），`codename` 为展示称呼（可选，不得用岗位词）。",
-			"`--部门` 必须写在所有成员参数之后（也支持 `--dept`）；省略时成员直属 boss。",
-			"空团队首次组队，或满 10 人后单批达现有规模 30% 时触发无时限雇佣审批；其余扩编直接入册。",
-		],
-		examples: ["/steward hire w1:阿岩 w2:小满 --部门 研发部", '/steward hire r1:老陈 --部门 "AI 平台部"'],
-	},
-	fire: {
-		group: "团队与部门",
-		summary: "暂离/解雇指定成员（30 分钟内可召回）",
-		usage: ["/steward fire <name> [name ...]"],
-		details: [
-			"停止目标成员当前工作并将其现场归档，移出在岗花名册。",
-			"30 分钟内可用 `/steward recall <name>` 原样召回；超时自动归档离职。",
-			"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
-		],
-		examples: ["/steward fire w1", "/steward fire w1 w2"],
-	},
-	dept: {
-		group: "团队与部门",
-		summary: "管理多级树形部门（列表、建部/子部门、调人、补任部长、解散）",
-		usage: [
-			"/steward dept                                          按树形层级列出全部部门与 boss 直属成员",
-			"/steward dept new <部门名> <成员名> [--parent <父部门>] 新建部门或子部门并任命该在岗成员为部长",
-			"/steward dept move <部门名|direct> <成员名...>          将已有成员调入目标部门或调回直属 boss",
-			"/steward dept lead <部门名> <成员名>                    部长空缺时补任或更换部门部长",
-			"/steward dept suspend <部门名> [说明]                   解散部门并整批暂离（别名 dissolve）",
-		],
-		details: [
-			"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
-			"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
-			"调整部门后会自动刷新受影响成员的身份与编制块并静默通知；部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
+			h(
+				"`name` is a stable ASCII id (used for files and session names); `codename` is the display name (optional, must not reuse a role word).",
+				"`name` 为稳定 ASCII 标识（用于文件与会话名），`codename` 为展示称呼（可选，不得用岗位词）。",
+			),
+			h(
+				"`--部门` must follow all member arguments (the English alias is `--dept`); when omitted the members report directly to boss.",
+				"`--部门` 必须写在所有成员参数之后（也支持 `--dept`）；省略时成员直属 boss。",
+			),
+			h(
+				"The first hire on an empty team, or one batch reaching 30% of the current headcount after 10 members, triggers an untimed approval; other expansion joins directly.",
+				"空团队首次组队，或满 10 人后单批达现有规模 30% 时触发无时限雇佣审批；其余扩编直接入册。",
+			),
 		],
 		examples: [
-			"/steward dept new 研发部 w1",
-			"/steward dept new 平台组 w2 --parent 研发部",
-			"/steward dept move 平台组 w3 w4",
-			'/steward dept suspend "AI 平台部" 阶段任务已结案',
+			h("/steward hire w1:nova w2:atlas --部门 研发部", "/steward hire w1:阿岩 w2:小满 --部门 研发部"),
+			h('/steward hire r1:chen --部门 "AI 平台部"', '/steward hire r1:老陈 --部门 "AI 平台部"'),
+		],
+	},
+	fire: {
+		group: "team",
+		summary: h("Suspend or fire the given members (recallable within 30 minutes)", "暂离/解雇指定成员（30 分钟内可召回）"),
+		usage: [h("/steward fire <name> [name ...]", "/steward fire <name> [name ...]")],
+		details: [
+			h(
+				"Stops the target members' current work, archives their scene and removes them from the active roster.",
+				"停止目标成员当前工作并将其现场归档，移出在岗花名册。",
+			),
+			h(
+				"Within 30 minutes `/steward recall <name>` restores them as-is; after that they are archived as departed.",
+				"30 分钟内可用 `/steward recall <name>` 原样召回；超时自动归档离职。",
+			),
+			h(
+				"Unknown switches (e.g. `--force`) are rejected on the spot with zero side effects instead of being silently treated as a plain suspend.",
+				"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
+			),
+		],
+		examples: [h("/steward fire w1", "/steward fire w1"), h("/steward fire w1 w2", "/steward fire w1 w2")],
+	},
+	dept: {
+		group: "team",
+		summary: h("Manage multi-level department trees (list, create, move members, appoint leads, dissolve)", "管理多级树形部门（列表、建部/子部门、调人、补任部长、解散）"),
+		usage: [
+			h(
+				"/steward dept                                          list every department and boss-direct member as a tree",
+				"/steward dept                                          按树形层级列出全部部门与 boss 直属成员",
+			),
+			h(
+				"/steward dept new <department> <member> [--parent <parent department>]  create a department or sub-department and appoint that active member as its lead",
+				"/steward dept new <部门名> <成员名> [--parent <父部门>] 新建部门或子部门并任命该在岗成员为部长",
+			),
+			h(
+				"/steward dept move <department|direct> <member...>          move existing members into the target department or back to boss",
+				"/steward dept move <部门名|direct> <成员名...>          将已有成员调入目标部门或调回直属 boss",
+			),
+			h(
+				"/steward dept lead <department> <member>                    appoint or replace a department lead while the seat is vacant",
+				"/steward dept lead <部门名> <成员名>                    部长空缺时补任或更换部门部长",
+			),
+			h(
+				"/steward dept suspend <department> [note]                   dissolve a department and suspend all its members (alias dissolve)",
+				"/steward dept suspend <部门名> [说明]                   解散部门并整批暂离（别名 dissolve）",
+			),
+		],
+		details: [
+			h(
+				"Nested departments are supported (2 department levels by default, i.e. 3 management levels including boss; tune it with maxDepartmentDepth in config.json).",
+				"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
+			),
+			h(
+				'Department names with spaces must be wrapped in double quotes, e.g. `"AI 平台部"`.',
+				"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
+			),
+			h(
+				"After department changes the affected members' identity and staffing blocks are refreshed with silent notifications; while a lead seat is vacant receipts and reports go to the handover ledger and are delivered in order once a lead is appointed.",
+				"调整部门后会自动刷新受影响成员的身份与编制块并静默通知；部长空缺期间的回执与汇报会自动写入交接簿，补任后按序交付。",
+			),
+		],
+		examples: [
+			h("/steward dept new 研发部 w1", "/steward dept new 研发部 w1"),
+			h("/steward dept new 平台组 w2 --parent 研发部", "/steward dept new 平台组 w2 --parent 研发部"),
+			h("/steward dept move 平台组 w3 w4", "/steward dept move 平台组 w3 w4"),
+			h('/steward dept suspend "AI 平台部" phase closed', '/steward dept suspend "AI 平台部" 阶段任务已结案'),
 		],
 	},
 	recall: {
-		group: "团队与部门",
-		summary: "查看待召回名单，或召回暂离成员/整部门",
+		group: "team",
+		summary: h("Show the recall list, or recall suspended members / a whole department", "查看待召回名单，或召回暂离成员/整部门"),
 		usage: [
-			"/steward recall                          查看 30 分钟窗口内可召回名单",
-			"/steward recall <name|代号>               召回单个暂离成员",
-			"/steward recall --dept <部门名>           整部门召回（支持 --dept=\"带空格名\"）",
+			h("/steward recall                          list recallable members within the 30-minute window", "/steward recall                          查看 30 分钟窗口内可召回名单"),
+			h("/steward recall <name|codename>           recall a single suspended member", "/steward recall <name|代号>               召回单个暂离成员"),
+			h('/steward recall --dept <department>          recall a whole department (also --dept="<name with spaces>")', "/steward recall --dept <部门名>           整部门召回（支持 --dept=\"带空格名\"）"),
 		],
 		details: [
-			"召回仅受在岗硬上限约束，免重新审批；单独召回时若原部门未恢复则暂归直属 boss。",
+			h(
+				"Recall is only bounded by the active headcount cap and needs no new approval; a member recalled on its own temporarily reports to boss while its department is still gone.",
+				"召回仅受在岗硬上限约束，免重新审批；单独召回时若原部门未恢复则暂归直属 boss。",
+			),
 		],
-		examples: ["/steward recall", "/steward recall w1", '/steward recall --dept "AI 平台部"'],
+		examples: [h("/steward recall", "/steward recall"), h("/steward recall w1", "/steward recall w1"), h('/steward recall --dept "AI 平台部"', '/steward recall --dept "AI 平台部"')],
 	},
 	pause: {
-		group: "任务与控制",
-		summary: "暂停全部工作中的成员并保存断点（空闲成员不动）",
-		usage: ["/steward pause [暂停原因]"],
+		group: "tasks",
+		summary: h("Pause all working members and persist their breakpoints (idle members stay put)", "暂停全部工作中的成员并保存断点（空闲成员不动）"),
+		usage: [h("/steward pause [reason]", "/steward pause [暂停原因]")],
 		details: [
-			"中止正在运行或等待中的成员回合，并将未完成任务与隔离目录现场持久化保存。",
-			"空闲（idle）成员保持 idle；恢复时用 `/steward resume` 或直接对 boss 说「继续」。",
+			h(
+				"Aborts running or waiting member rounds and persists unfinished tasks together with their isolated working directories.",
+				"中止正在运行或等待中的成员回合，并将未完成任务与隔离目录现场持久化保存。",
+			),
+			h(
+				'Idle members stay idle; resume with `/steward resume` or just say "continue" to boss.',
+				"空闲（idle）成员保持 idle；恢复时用 `/steward resume` 或直接对 boss 说「继续」。",
+			),
 		],
-		examples: ["/steward pause", "/steward pause 先切分支处理紧急线上问题"],
+		examples: [h("/steward pause", "/steward pause"), h("/steward pause switch branches to handle a live incident", "/steward pause 先切分支处理紧急线上问题")],
 	},
 	resume: {
-		group: "任务与控制",
-		summary: "恢复已暂停的成员与在途任务",
-		usage: ["/steward resume"],
+		group: "tasks",
+		summary: h("Resume paused members and their in-flight tasks", "恢复已暂停的成员与在途任务"),
+		usage: [h("/steward resume", "/steward resume")],
 		details: [
-			"按保存的断点唤醒原工作成员并续跑未完成任务，空闲成员保持 idle。",
-			"也支持在聊天框直接输入「继续」触发恢复。",
+			h(
+				"Wakes the original workers at their saved breakpoints and continues unfinished tasks; idle members stay idle.",
+				"按保存的断点唤醒原工作成员并续跑未完成任务，空闲成员保持 idle。",
+			),
+			h('Typing "continue" directly in the chat box also triggers resume.', "也支持在聊天框直接输入「继续」触发恢复。"),
 		],
 	},
 	stop: {
-		group: "任务与控制",
-		summary: "强制停止指定成员或全员当前任务",
-		usage: ["/steward stop <成员名|代号|all>"],
+		group: "tasks",
+		summary: h("Force-stop the current task of the given members or everyone", "强制停止指定成员或全员当前任务"),
+		usage: [h("/steward stop <member|codename|all>", "/steward stop <成员名|代号|all>")],
 		details: [
-			"立即中止目标正在执行的任务并将状态置为 `stopped`（与 `pause` 不同，不会保留续跑断点）。",
+			h(
+				"Immediately aborts the target's running task and marks it `stopped` (unlike `pause`, no resumable breakpoint is kept).",
+				"立即中止目标正在执行的任务并将状态置为 `stopped`（与 `pause` 不同，不会保留续跑断点）。",
+			),
 		],
-		examples: ["/steward stop 小满", "/steward stop all"],
+		examples: [h("/steward stop nova", "/steward stop 小满"), h("/steward stop all", "/steward stop all")],
 	},
 	compact: {
-		group: "任务与控制",
-		summary: "手动压缩指定成员或全员的会话上下文",
-		usage: ["/steward compact <成员名|代号|all> [压缩说明]"],
+		group: "tasks",
+		summary: h("Manually compact the session context of the given members or everyone", "手动压缩指定成员或全员的会话上下文"),
+		usage: [h("/steward compact <member|codename|all> [compaction note]", "/steward compact <成员名|代号|all> [压缩说明]")],
 		details: [
-			"当成员跨任务复用导致上下文过长时，可手动触发压缩并附带需要保留的重点说明。",
+			h(
+				"When a member's context grows too long from reuse across tasks, trigger compaction manually and include the highlights that must be kept.",
+				"当成员跨任务复用导致上下文过长时，可手动触发压缩并附带需要保留的重点说明。",
+			),
 		],
-		examples: ["/steward compact 小满", "/steward compact all 保留接口变更与待办清单"],
+		examples: [
+			h("/steward compact nova", "/steward compact 小满"),
+			h("/steward compact all keep interface changes and the todo list", "/steward compact all 保留接口变更与待办清单"),
+		],
 	},
 	delivery: {
-		group: "任务与控制",
-		summary: "查看或切换下级回执送达 boss 的策略",
+		group: "tasks",
+		summary: h("Show or switch how member receipts are delivered to boss", "查看或切换下级回执送达 boss 的策略"),
 		usage: [
-			"/steward delivery                 查看当前回执策略",
-			"/steward delivery auto            默认：正常完工排队合并，失败/卡死/阻塞立刻插入",
-			"/steward delivery steer           所有回执立即插入 boss 当前回合",
-			"/steward delivery queue           所有回执排队等 boss 本轮结束后再送达",
+			h("/steward delivery                 show the current receipt policy", "/steward delivery                 查看当前回执策略"),
+			h(
+				"/steward delivery auto            default: normal completions queue and merge, failures/stalls/blocks cut in immediately",
+				"/steward delivery auto            默认：正常完工排队合并，失败/卡死/阻塞立刻插入",
+			),
+			h("/steward delivery steer           every receipt cuts into boss's current turn immediately", "/steward delivery steer           所有回执立即插入 boss 当前回合"),
+			h("/steward delivery queue           every receipt queues until boss's current turn ends", "/steward delivery queue           所有回执排队等 boss 本轮结束后再送达"),
 		],
-		details: [
-			"修改会持久化写入当前团队的 `config.json`，重启后依然生效。",
-		],
+		details: [h("Changes are persisted into the current team's `config.json` and survive restarts.", "修改会持久化写入当前团队的 `config.json`，重启后依然生效。")],
 	},
 	view: {
-		group: "观测与隔离",
-		summary: "打开终端全屏团队全景视图",
-		usage: ["/steward view"],
+		group: "insights",
+		summary: h("Open the full-screen team overview in the terminal", "打开终端全屏团队全景视图"),
+		usage: [h("/steward view", "/steward view")],
 		details: [
-			"展示完整多级部门树、实时消息流水，以及 `k` 四页签树形面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树）。",
-			"视图内常用快捷键：`h` 帮助、`k` 任务与等待树、`p` 执行计划、`q`/`Esc` 关闭。",
+			h(
+				"Shows the full multi-level department tree, the live message flow and the `k` four-tab tree panel (1 task tree / 2 wait tree / 3 plan / 4 history tree).",
+				"展示完整多级部门树、实时消息流水，以及 `k` 四页签树形面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树）。",
+			),
+			h(
+				"Common shortcuts inside the view: `h` help, `k` task and wait trees, `p` execution plan, `q`/`Esc` close.",
+				"视图内常用快捷键：`h` 帮助、`k` 任务与等待树、`p` 执行计划、`q`/`Esc` 关闭。",
+			),
 		],
 	},
 	plan: {
-		group: "观测与隔离",
-		summary: "查看 boss 与各成员的三态执行计划",
+		group: "insights",
+		summary: h("Show the three-state execution plans of boss and each member", "查看 boss 与各成员的三态执行计划"),
 		usage: [
-			"/steward plan           在交互终端打开视图「执行计划」页签",
-			"/steward plan --plain   以纯文本形式输出当前执行计划",
+			h('/steward plan           open the "Execution plan" tab in the interactive terminal', "/steward plan           在交互终端打开视图「执行计划」页签"),
+			h("/steward plan --plain   print the current execution plan as plain text", "/steward plan --plain   以纯文本形式输出当前执行计划"),
 		],
 		details: [
-			"汇总展示 boss 根任务与各成员通过 `plan` 工具维护的步骤进度（pending / in_progress / done）。",
+			h(
+				"Aggregates the boss root task and the step progress every member maintains through the `plan` tool (pending / in_progress / done).",
+				"汇总展示 boss 根任务与各成员通过 `plan` 工具维护的步骤进度（pending / in_progress / done）。",
+			),
 		],
 	},
 	cost: {
-		group: "观测与隔离",
-		summary: "打开 Token / 费用分析窗口或输出纯文本报表",
+		group: "insights",
+		summary: h("Open the Token / cost analysis window or print a plain-text report", "打开 Token / 费用分析窗口或输出纯文本报表"),
 		usage: [
-			"/steward cost [页签] [--detail|-d]            打开全屏分析窗口",
-			"/steward cost --plain [-d]                    输出纯文本费用汇总（别名 -p / plain）",
+			h("/steward cost [tab] [--detail|-d]            open the full-screen analysis window", "/steward cost [页签] [--detail|-d]            打开全屏分析窗口"),
+			h("/steward cost --plain [-d]                   print a plain-text cost summary (aliases -p / plain)", "/steward cost --plain [-d]                    输出纯文本费用汇总（别名 -p / plain）"),
 		],
 		details: [
-			"可选初始页签：`overview`(1) 总览、`agents`(2) 成员、`tools`(3) 工具、`cache`(4) 缓存、`turns`(5) 回合流水、`goals`(6) 目标树归因。",
-			"离线分析日志另可使用终端脚本：`pnpm analyze:tokens -- --team <团队名>`。",
+			h(
+				"Optional initial tab: `overview`(1) summary, `agents`(2) members, `tools`(3) tools, `cache`(4) cache, `turns`(5) turn stream, `goals`(6) goal-tree attribution.",
+				"可选初始页签：`overview`(1) 总览、`agents`(2) 成员、`tools`(3) 工具、`cache`(4) 缓存、`turns`(5) 回合流水、`goals`(6) 目标树归因。",
+			),
+			h(
+				"Offline logs can also be analyzed with the terminal script: `pnpm analyze:tokens -- --team <team>`.",
+				"离线分析日志另可使用终端脚本：`pnpm analyze:tokens -- --team <团队名>`。",
+			),
 		],
-		examples: ["/steward cost", "/steward cost goals", "/steward cost goals --plain", "/steward cost --plain --detail"],
+		examples: [
+			h("/steward cost", "/steward cost"),
+			h("/steward cost goals", "/steward cost goals"),
+			h("/steward cost goals --plain", "/steward cost goals --plain"),
+			h("/steward cost --plain --detail", "/steward cost --plain --detail"),
+		],
 	},
 	worktree: {
-		group: "观测与隔离",
-		summary: "查看、验收合并或清理并行写任务的隔离 worktree",
+		group: "insights",
+		summary: h("Inspect, merge or clean up isolated worktrees of parallel writing tasks", "查看、验收合并或清理并行写任务的隔离 worktree"),
 		usage: [
-			"/steward worktree [list]                列出当前团队全部隔离目录与分支",
-			"/steward worktree show <taskId>         预览该任务的提交、暂存、未暂存与未跟踪 diff",
-			"/steward worktree merge <taskId> [--squash|--no-ff] [-m \"<说明>\"]  合回基线分支（根分支默认 squash 线性单提交；嵌套部门分支默认 --no-ff 保基线且不支持 --squash）并清理",
-			"/steward worktree drop [--force] <taskId>  丢弃改动并删除隔离目录与分支（一次仅一个编号，--force 可前置或后置）",
-			"/steward worktree drop --all            批量强制丢弃当前团队全部隔离目录",
-			"/steward worktree prune                 安全清理无效/已合并 worktree 与孤儿分支",
+			h("/steward worktree [list]                list every isolated directory and branch of the current team", "/steward worktree [list]                列出当前团队全部隔离目录与分支"),
+			h("/steward worktree show <taskId>         preview that task's commits, staged, unstaged and untracked diff", "/steward worktree show <taskId>         预览该任务的提交、暂存、未暂存与未跟踪 diff"),
+			h(
+				'/steward worktree merge <taskId> [--squash|--no-ff] [-m "<note>"]  merge back into the baseline branch (root branches squash into one linear commit by default; nested department branches default to --no-ff to keep the baseline and reject --squash) and clean up',
+				"/steward worktree merge <taskId> [--squash|--no-ff] [-m \"<说明>\"]  合回基线分支（根分支默认 squash 线性单提交；嵌套部门分支默认 --no-ff 保基线且不支持 --squash）并清理",
+			),
+			h(
+				"/steward worktree drop [--force] <taskId>  discard changes and delete the isolated directory and branch (one id at a time; --force may come before or after)",
+				"/steward worktree drop [--force] <taskId>  丢弃改动并删除隔离目录与分支（一次仅一个编号，--force 可前置或后置）",
+			),
+			h("/steward worktree drop --all            force-drop every isolated directory of the current team", "/steward worktree drop --all            批量强制丢弃当前团队全部隔离目录"),
+			h("/steward worktree prune                 safely clean up stale/merged worktrees and orphan branches", "/steward worktree prune                 安全清理无效/已合并 worktree 与孤儿分支"),
 		],
 		details: [
-			"合并冲突时不会静默 abort，会保留现场与冲突文件供人工处理。",
-			"`-m` 只吃紧跟的一个参数，多词说明请用引号括起来；`--squash` 与 `--no-ff` 互斥，同时给出会被拒绝而不是静默取后者。",
-			"嵌套部门目标固定走 `--no-ff` 三路合并；显式 `--squash` 会在任何 Git 变更前拒绝并保留现场。",
-			"多团队模式下仅操作当前激活团队自己的 worktree 与分支，互不干扰。",
+			h(
+				"Merge conflicts are never silently aborted: the scene and the conflicting files are preserved for manual handling.",
+				"合并冲突时不会静默 abort，会保留现场与冲突文件供人工处理。",
+			),
+			h(
+				"`-m` takes exactly one following argument; quote multi-word notes. `--squash` and `--no-ff` are mutually exclusive, and passing both is rejected instead of silently taking the latter.",
+				"`-m` 只吃紧跟的一个参数，多词说明请用引号括起来；`--squash` 与 `--no-ff` 互斥，同时给出会被拒绝而不是静默取后者。",
+			),
+			h(
+				"Nested department targets always take the three-way `--no-ff` merge; an explicit `--squash` is rejected before any Git change and leaves the scene intact.",
+				"嵌套部门目标固定走 `--no-ff` 三路合并；显式 `--squash` 会在任何 Git 变更前拒绝并保留现场。",
+			),
+			h("In multi-team mode only the active team's own worktrees and branches are touched.", "多团队模式下仅操作当前激活团队自己的 worktree 与分支，互不干扰。"),
 		],
 	},
 	logs: {
-		group: "观测与隔离",
-		summary: "查看或清空用户级全局崩溃日志",
+		group: "insights",
+		summary: h("Show or clear the user-level global crash log", "查看或清空用户级全局崩溃日志"),
 		usage: [
-			"/steward logs [行数]      查看最近 N 行崩溃日志（默认 60，上限 500）",
-			"/steward logs clear      清空 ~/.pi/steward/logs/crash.log",
+			h("/steward logs [lines]      show the last N crash-log lines (60 by default, 500 max)", "/steward logs [行数]      查看最近 N 行崩溃日志（默认 60，上限 500）"),
+			h("/steward logs clear       clear ~/.pi/steward/logs/crash.log", "/steward logs clear      清空 ~/.pi/steward/logs/crash.log"),
 		],
 		details: [
-			"崩溃日志位于用户主目录 `~/.pi/steward/logs/crash.log`，不受项目内 `/steward clear` 影响。",
-			"运行期告警（headless 无 UI 时的启动/恢复/关闭降级）写在同文件 `[runtime-warning]` 块：块内 `cwd:` 是项目目录、`summary:` 以 `[team:<名称>]` 开头，可跨团队直接定位。",
-			"`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭；超过 2 MiB 自动轮转 `.1`，`/steward logs clear` 一并清空。",
-			"各团队运行指标与 Token 日志独立保存在 `.pi/steward/teams/<名称>/logs/`（默认团队在 `teams/default/logs/`）。",
+			h(
+				"The crash log lives in your home directory at `~/.pi/steward/logs/crash.log` and is not affected by the in-project `/steward clear`.",
+				"崩溃日志位于用户主目录 `~/.pi/steward/logs/crash.log`，不受项目内 `/steward clear` 影响。",
+			),
+			h(
+				"Runtime warnings (startup/resume/shutdown degradation when headless) go to `[runtime-warning]` blocks in the same file: `cwd:` is the project directory and `summary:` starts with `[team:<name>]`, so a warning can be located across teams.",
+				"运行期告警（headless 无 UI 时的启动/恢复/关闭降级）写在同文件 `[runtime-warning]` 块：块内 `cwd:` 是项目目录、`summary:` 以 `[team:<名称>]` 开头，可跨团队直接定位。",
+			),
+			h(
+				"`PI_STEWARD_CRASH_LOG` changes the path or disables it with `none`; above 2 MiB the file rotates to `.1`, and `/steward logs clear` clears that too.",
+				"`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭；超过 2 MiB 自动轮转 `.1`，`/steward logs clear` 一并清空。",
+			),
+			h(
+				"Per-team metrics and token logs are stored separately under `.pi/steward/teams/<name>/logs/` (the default team is `teams/default/logs/`).",
+				"各团队运行指标与 Token 日志独立保存在 `.pi/steward/teams/<名称>/logs/`（默认团队在 `teams/default/logs/`）。",
+			),
 		],
 	},
 	team: {
-		group: "多团队与清理",
-		summary: "管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）",
+		group: "cleanup",
+		summary: h("Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss)", "管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）"),
 		usage: [
-			"/steward team                              列出全部团队（* 表示当前激活）与独立日志路径",
-			"/steward team create <名称> [--stay]       新建独立团队并立即切换（加 --stay 仅创建不切换）",
-			"/steward team use <名称>                   切换到指定团队（别名 switch；运行中任务自动 pause）",
-			"/steward team clear [名称] [--force]       清空指定团队（默认当前团队）状态与日志（--force 强删隔离目录）",
-			"/steward team delete <名称> [--force]      删除命名团队（别名 rm；不可删 default）",
+			h("/steward team                              list every team (* marks the active one) and its own log paths", "/steward team                              列出全部团队（* 表示当前激活）与独立日志路径"),
+			h("/steward team create <name> [--stay]       create an independent team and switch to it at once (--stay only creates)", "/steward team create <名称> [--stay]       新建独立团队并立即切换（加 --stay 仅创建不切换）"),
+			h("/steward team use <name>                   switch to the given team (alias switch; running tasks are paused automatically)", "/steward team use <名称>                   切换到指定团队（别名 switch；运行中任务自动 pause）"),
+			h(
+				"/steward team clear [name] [--force]       clear the given team's state and logs (defaults to the current team; --force force-removes isolated worktrees)",
+				"/steward team clear [名称] [--force]       清空指定团队（默认当前团队）状态与日志（--force 强删隔离目录）",
+			),
+			h("/steward team delete <name> [--force]      delete a named team (alias rm; `default` cannot be deleted)", "/steward team delete <名称> [--force]      删除命名团队（别名 rm；不可删 default）"),
 		],
 		details: [
-			"所有团队统一保存在 `.pi/steward/teams/<名称>/`（未取名的默认团队在 `.pi/steward/teams/default/`），各自独立记录 `logs/`。",
-			"配置按「全局 → 项目 → 团队」三层继承；多终端可用 `PI_STEWARD_TEAM=<名称>` 各自绑定不同团队。",
-			"`/steward team clear` 仅清空目标团队状态与日志，不误删项目级 `config.json` 或其他团队；有待验收隔离目录时默认拦截。",
-			"仅用户可操作切换与清理，不暴露给 boss 工具与提示词。",
+			h(
+				"All teams live under `.pi/steward/teams/<name>/` (an unnamed default team is `.pi/steward/teams/default/`), each keeping its own `logs/`.",
+				"所有团队统一保存在 `.pi/steward/teams/<名称>/`（未取名的默认团队在 `.pi/steward/teams/default/`），各自独立记录 `logs/`。",
+			),
+			h(
+				"Config inherits in three layers (global → project → team); several terminals can bind different teams with `PI_STEWARD_TEAM=<name>`.",
+				"配置按「全局 → 项目 → 团队」三层继承；多终端可用 `PI_STEWARD_TEAM=<名称>` 各自绑定不同团队。",
+			),
+			h(
+				"`/steward team clear` only wipes the target team's state and logs and never the project-level `config.json` or other teams; it is blocked by default while isolated worktrees await review.",
+				"`/steward team clear` 仅清空目标团队状态与日志，不误删项目级 `config.json` 或其他团队；有待验收隔离目录时默认拦截。",
+			),
+			h(
+				"Only the user may switch or clear teams; boss tools and prompts never see these commands.",
+				"仅用户可操作切换与清理，不暴露给 boss 工具与提示词。",
+			),
 		],
-		examples: ["/steward team", "/steward team create perf", "/steward team use default", "/steward team clear", "/steward team delete perf"],
+		examples: [
+			h("/steward team", "/steward team"),
+			h("/steward team create perf", "/steward team create perf"),
+			h("/steward team use default", "/steward team use default"),
+			h("/steward team clear", "/steward team clear"),
+			h("/steward team delete perf", "/steward team delete perf"),
+		],
 	},
 	clear: {
-		group: "多团队与清理",
-		summary: "清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据）",
-		usage: ["/steward clear"],
+		group: "cleanup",
+		summary: h("Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched)", "清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据）"),
+		usage: [h("/steward clear", "/steward clear")],
 		details: [
-			"立刻删除 `.pi/steward/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）。",
-			"后台也会定期自动清扫超过 24 小时未改动的临时条目（总占用超 200 MiB 时按最旧淘汰，保留最近 1 小时活跃条目）。",
-			"不停止任何运行中的任务，也不触碰任何团队花名册、会话或 worktree；清空团队请使用 `/steward team clear [名称] [--force]`。",
+			h(
+				"Immediately deletes every temp log, verification script and intermediate artifact under `.pi/steward/tmp/` (the empty `tmp/` directory itself is kept).",
+				"立刻删除 `.pi/steward/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）。",
+			),
+			h(
+				"Background sweeps also clear entries untouched for over 24 hours periodically (oldest first once total size passes 200 MiB; entries active within the last hour are kept).",
+				"后台也会定期自动清扫超过 24 小时未改动的临时条目（总占用超 200 MiB 时按最旧淘汰，保留最近 1 小时活跃条目）。",
+			),
+			h(
+				"No running task is stopped and no roster, session or worktree is touched; to clear a team use `/steward team clear [name] [--force]`.",
+				"不停止任何运行中的任务，也不触碰任何团队花名册、会话或 worktree；清空团队请使用 `/steward team clear [名称] [--force]`。",
+			),
 		],
 	},
 	wipe: {
-		group: "多团队与清理",
-		summary: "同 /steward team clear（兼容旧名）",
-		usage: ["/steward wipe [团队名] [--force]"],
-		details: ["`/steward team clear` 的兼容旧名：清空当前或指定团队的状态与日志。"],
+		group: "cleanup",
+		summary: h("Same as /steward team clear (legacy name)", "同 /steward team clear（兼容旧名）"),
+		usage: [h("/steward wipe [team] [--force]", "/steward wipe [团队名] [--force]")],
+		details: [h("Legacy alias of `/steward team clear`: clears the state and logs of the current or given team.", "`/steward team clear` 的兼容旧名：清空当前或指定团队的状态与日志。")],
 		aliasOf: "team",
 	},
 	reset: {
-		group: "多团队与清理",
-		summary: "同 /steward team clear（兼容旧名）",
-		usage: ["/steward reset [团队名] [--force]"],
-		details: ["`/steward team clear` 的兼容旧名：清空当前或指定团队的状态与日志。"],
+		group: "cleanup",
+		summary: h("Same as /steward team clear (legacy name)", "同 /steward team clear（兼容旧名）"),
+		usage: [h("/steward reset [team] [--force]", "/steward reset [团队名] [--force]")],
+		details: [h("Legacy alias of `/steward team clear`: clears the state and logs of the current or given team.", "`/steward team clear` 的兼容旧名：清空当前或指定团队的状态与日志。")],
 		aliasOf: "team",
 	},
 	settings: {
-		group: "模式与会话",
-		summary: "在会话窗口交互式修改 steward 配置并立即热生效（别名 setting）",
+		group: "modes",
+		summary: h("Interactively edit steward config in the session window with instant hot reload (alias setting)", "在会话窗口交互式修改 steward 配置并立即热生效（别名 setting）"),
 		usage: [
-			"/steward settings                                            打开交互式配置面板（支持搜索、子菜单与热生效）",
-			"/steward settings --plain                                    纯文本打印当前全部生效配置",
-			"/steward settings set <key> <value> [--global|--project|--team]  命令行直接修改并热生效",
+			h(
+				"/steward settings                                            open the interactive config panel (search, sub-menus, hot reload)",
+				"/steward settings                                            打开交互式配置面板（支持搜索、子菜单与热生效）",
+			),
+			h("/steward settings --plain                                    print every effective config value as plain text", "/steward settings --plain                                    纯文本打印当前全部生效配置"),
+			h(
+				"/steward settings set <key> <value> [--global|--project|--team]  change a value from the CLI with instant hot reload",
+				"/steward settings set <key> <value> [--global|--project|--team]  命令行直接修改并热生效",
+			),
 		],
 		details: [
-			"交互界面沿用 Pi 原生 `/settings` 风格（默认英文界面、支持 `language` 切换 `en`/`zh`；直接输入搜索、↑↓ 选择、`←`/`→` 调数值或双向切换、Enter 弹出纯数字输入框或子菜单、Esc 返回）。",
-			"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型与思考强度（`managerModels.<level>` / `managerThinking.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking`、扩编审批起始人数（`hireApprovalMinSize`，默认 10）与增幅比例、划分部门直属提醒人数（`directSpanRemindThreshold`，默认 7，0 关闭）、团队人数/层级、超时项与视图动效。",
-			"所有改动实时原子写入所选层级（全局/项目/团队）的 `config.json` 并原地热生效：Boss `codemode` 与全局策略立刻生效，受影响的成员会话不打断在途回合、在下次派活或重连时自动按新配置重建。",
+			h(
+				"The interactive panel follows Pi's native `/settings` look (English UI by default, `language` switches between `en`/`zh`; type to search, ↑↓ to select, `←`/`→` to adjust numbers or toggle, Enter for a numeric input box or sub-menu, Esc to go back).",
+				"交互界面沿用 Pi 原生 `/settings` 风格（默认英文界面、支持 `language` 切换 `en`/`zh`；直接输入搜索、↑↓ 选择、`←`/`→` 调数值或双向切换、Enter 弹出纯数字输入框或子菜单、Esc 返回）。",
+			),
+			h(
+				"Editable items include the project language (`language`), member compaction (`memberCompaction.bili` / `triggerRatio` / `maxTokens`), clone/role-swap distillation limits (`cloneInlineTokenLimit`), `bossDelivery`, `codemode`, `readonlySandbox`, per-level manager models and thinking levels (`managerModels.<level>` / `managerThinking.<level>`, unset levels inherit their manager) plus `roleModels` / `roleThinking`, the expansion-approval headcount (`hireApprovalMinSize`, 10 by default) and ratio, the direct-span reminder threshold (`directSpanRemindThreshold`, 7 by default, 0 disables), team size/levels, timeouts and view effects.",
+				"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型与思考强度（`managerModels.<level>` / `managerThinking.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking`、扩编审批起始人数（`hireApprovalMinSize`，默认 10）与增幅比例、划分部门直属提醒人数（`directSpanRemindThreshold`，默认 7，0 关闭）、团队人数/层级、超时项与视图动效。",
+			),
+			h(
+				"Every change is written atomically into the selected layer's (global/project/team) `config.json` and applied in place: boss `codemode` and global policies take effect immediately, and affected member sessions finish their in-flight turn before rebuilding with the new config on the next dispatch or reconnect.",
+				"所有改动实时原子写入所选层级（全局/项目/团队）的 `config.json` 并原地热生效：Boss `codemode` 与全局策略立刻生效，受影响的成员会话不打断在途回合、在下次派活或重连时自动按新配置重建。",
+			),
 		],
 		examples: [
-			"/steward settings",
-			"/steward settings set language zh",
-			"/steward settings set hireApprovalMinSize 12",
-			"/steward settings set managerModels.2 openai/gpt-5.3-codex",
-			"/steward settings set roleModels.worker openai/gpt-5-mini --global",
+			h("/steward settings", "/steward settings"),
+			h("/steward settings set language zh", "/steward settings set language zh"),
+			h("/steward settings set hireApprovalMinSize 12", "/steward settings set hireApprovalMinSize 12"),
+			h("/steward settings set managerModels.2 openai/gpt-5.3-codex", "/steward settings set managerModels.2 openai/gpt-5.3-codex"),
+			h("/steward settings set roleModels.worker openai/gpt-5-mini --global", "/steward settings set roleModels.worker openai/gpt-5-mini --global"),
 		],
 	},
 	setting: {
-		group: "模式与会话",
-		summary: "同 /steward settings（便捷别名）",
-		usage: ["/steward setting [set <key> <value> | --plain]"],
-		details: ["`/steward settings` 的便捷别名，行为完全一致。"],
+		group: "modes",
+		summary: h("Same as /steward settings (short alias)", "同 /steward settings（便捷别名）"),
+		usage: [h("/steward setting [set <key> <value> | --plain]", "/steward setting [set <key> <value> | --plain]")],
+		details: [h("Short alias of `/steward settings` with identical behavior.", "`/steward settings` 的便捷别名，行为完全一致。")],
 		aliasOf: "settings",
 	},
 	help: {
-		group: "模式与会话",
-		summary: "查看全部 /steward 命令总览或指定子命令帮助",
-		usage: ["/steward -h", "/steward --help", "/steward help [子命令]", "/steward <子命令> -h"],
-		details: [
-			"不带参数展示全部专属命令分组总览；传入子命令名展示该命令的完整用法与示例。",
+		group: "modes",
+		summary: h("Show the full /steward command overview or the help of a given subcommand", "查看全部 /steward 命令总览或指定子命令帮助"),
+		usage: [
+			h("/steward -h", "/steward -h"),
+			h("/steward --help", "/steward --help"),
+			h("/steward help [subcommand]", "/steward help [子命令]"),
+			h("/steward <subcommand> -h", "/steward <子命令> -h"),
 		],
-		examples: ["/steward -h", "/steward help team", "/steward worktree -h"],
+		details: [
+			h(
+				"Without arguments it shows the grouped overview of every dedicated command; given a subcommand name it shows that command's full usage and examples.",
+				"不带参数展示全部专属命令分组总览；传入子命令名展示该命令的完整用法与示例。",
+			),
+		],
+		examples: [h("/steward -h", "/steward -h"), h("/steward help team", "/steward help team"), h("/steward worktree -h", "/steward worktree -h")],
 	},
 } as const satisfies Record<string, CommandHelpEntry>;
 
@@ -344,13 +583,7 @@ export type StewardSubcommand = keyof typeof HELP_ENTRIES;
 /** `/steward` 全部子命令清单（与帮助表单一事实源绑定，防止漏写帮助）。 */
 export const SUBCOMMAND_LIST = Object.keys(HELP_ENTRIES) as StewardSubcommand[];
 
-const GROUP_ORDER: readonly CommandHelpEntry["group"][] = [
-	"模式与会话",
-	"团队与部门",
-	"任务与控制",
-	"观测与隔离",
-	"多团队与清理",
-];
+const GROUP_ORDER: readonly HelpGroup[] = ["modes", "team", "tasks", "insights", "cleanup"];
 
 /** 含自由正文的子命令：仅当唯一参数就是 `-h`/`--help` 时视作查帮助，避免误拦含 `-h` 的自然语言正文。 */
 const FREE_TEXT_SUBCOMMANDS = new Set<string>(["start", "pause"]);
@@ -368,41 +601,38 @@ export function isSubcommandHelpRequest(sub: string, rest: readonly string[]): b
 	return rest.some(isFlag);
 }
 
-/** 渲染 `/steward -h` 全部命令总览。 */
-export function formatAllCommandsHelp(): string {
-	const lines: string[] = [
-		"pi-steward 专属命令总览（/steward <任务> 直接进入模式并派给 boss）",
-		"",
-	];
+/** 渲染 `/steward -h` 全部命令总览（`lang` 默认 `en`，与 `DEFAULT_CONFIG.language` 同口径）。 */
+export function formatAllCommandsHelp(lang: StewardLanguage = "en"): string {
+	const lines: string[] = [pickLang(lang, SHELL_TEXT.overviewTitle), ""];
 	for (const group of GROUP_ORDER) {
-		lines.push(`[${group}]`);
+		lines.push(`[${pickLang(lang, GROUP_LABELS[group])}]`);
 		for (const name of SUBCOMMAND_LIST) {
 			const entry: CommandHelpEntry = HELP_ENTRIES[name];
 			if (entry.group !== group || entry.aliasOf) continue;
-			lines.push(`  /steward ${name.padEnd(10)} ${entry.summary}`);
+			lines.push(`  /steward ${name.padEnd(10)} ${pickLang(lang, entry.summary)}`);
 		}
 		lines.push("");
 	}
-	lines.push("提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /steward team -h、/steward worktree -h）。");
+	lines.push(pickLang(lang, SHELL_TEXT.overviewHint));
 	return lines.join("\n");
 }
 
-/** 渲染单个子命令的 `-h` 详细帮助；未知命令返回 undefined。 */
-export function formatSubcommandHelp(rawName: string): string | undefined {
+/** 渲染单个子命令的 `-h` 详细帮助；未知命令返回 undefined。`lang` 默认 `en`。 */
+export function formatSubcommandHelp(rawName: string, lang: StewardLanguage = "en"): string | undefined {
 	const key = rawName.trim().toLowerCase().replace(/^\/steward\s+/, "");
 	if (!Object.hasOwn(HELP_ENTRIES, key)) return undefined;
 	const entry: CommandHelpEntry = HELP_ENTRIES[key as StewardSubcommand];
 	const lines: string[] = [
-		`/steward ${key} —— ${entry.summary}`,
+		`/steward ${key} —— ${pickLang(lang, entry.summary)}`,
 		"",
-		"用法：",
-		...entry.usage.map((u) => `  ${u}`),
+		pickLang(lang, SHELL_TEXT.usage),
+		...entry.usage.map((u) => `  ${pickLang(lang, u)}`),
 	];
 	if (entry.details.length > 0) {
-		lines.push("", "说明：", ...entry.details.map((d) => `  - ${d}`));
+		lines.push("", pickLang(lang, SHELL_TEXT.details), ...entry.details.map((d) => `  - ${pickLang(lang, d)}`));
 	}
 	if (entry.examples && entry.examples.length > 0) {
-		lines.push("", "示例：", ...entry.examples.map((e) => `  ${e}`));
+		lines.push("", pickLang(lang, SHELL_TEXT.examples), ...entry.examples.map((e) => `  ${pickLang(lang, e)}`));
 	}
 	return lines.join("\n");
 }

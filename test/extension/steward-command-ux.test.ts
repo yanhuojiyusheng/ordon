@@ -207,7 +207,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		for (const input of ["-h", "--help", "help"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward 专属命令总览") && notices[0]?.text.includes("/steward team"), `/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`).toBeTruthy();
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward command overview") && notices[0]?.text.includes("/steward team"), `/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`).toBeTruthy();
 		}
 
 		// 每个注册子命令都支持 -h 与 --help，且不产生任何副作用。
@@ -215,7 +215,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 			for (const flag of ["-h", "--help"]) {
 				notices.length = 0;
 				await runStewardCommand(`${sub} ${flag}`, deps as unknown as CommandDeps);
-				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/steward ${sub}`) && notices[0]?.text.includes("用法："), `/steward ${sub} ${flag} 应输出该命令详细用法：${JSON.stringify(notices)}`).toBeTruthy();
+				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/steward ${sub}`) && notices[0]?.text.includes("Usage:"), `/steward ${sub} ${flag} 应输出该命令详细用法：${JSON.stringify(notices)}`).toBeTruthy();
 			}
 		}
 
@@ -223,7 +223,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		for (const input of ["team create -h", "worktree drop --help", "help hire", "-h clear"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("用法："), `/steward ${input} 应展示对应帮助`).toBeTruthy();
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("Usage:"), `/steward ${input} 应展示对应帮助`).toBeTruthy();
 		}
 		expect(sideEffects, `所有 -h / --help / help 调用都不应触发任何副作用，实际触发 ${sideEffects} 次`).toBe(0);
 
