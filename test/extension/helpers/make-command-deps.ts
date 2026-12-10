@@ -39,7 +39,8 @@ export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCal
 				return { ok: true, who: name ?? "boss" };
 			},
 			_focusSet: undefined,
-			config: { bossDelivery: "steer" },
+			// 夹具显式 zh：本文件断言的中文命令文案与 mock 报错一律走中文回归（默认 en 另有覆盖）。
+			config: { bossDelivery: "steer", language: "zh" },
 			paths: stewardPaths(dir),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "当前没有活跃的执行计划。",

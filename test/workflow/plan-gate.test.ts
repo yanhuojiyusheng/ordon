@@ -980,6 +980,8 @@ it("已有团队：boss 自建根任务后零弹窗执行，不再触发空团�
 async function deptHarness(tag: string, seed: { department?: string } = {}) {
 	const { runStewardCommand } = __load1;
 	const { dir, paths } = freshProject(tag);
+	// 中文逐字回归：显式写 zh 配置（不写则默认 en，英文口径由其它用例覆盖）。
+	writeFileSync(paths.config, JSON.stringify({ language: "zh" }, null, 2), "utf8");
 	const base = loadTeam(paths);
 	const stamp = new Date().toISOString();
 	const mk = (name: string, codename: string, role: string, department: string): Member =>

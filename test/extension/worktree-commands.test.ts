@@ -34,7 +34,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 			costReport: () => [],
 			focus: undefined,
 			focusOn: () => ({ ok: true, who: "boss" }),
-			config: { bossDelivery: "auto" },
+			config: { bossDelivery: "auto", language: "zh" },
 			paths: stewardPaths(root),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "当前没有活跃的执行计划。",
@@ -75,7 +75,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 				costReport: () => [],
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
-				config: { bossDelivery: "auto" },
+				config: { bossDelivery: "auto", language: "zh" },
 				paths: clearPaths,
 				blockedByDraft: () => undefined,
 				getTaskText: () => "当前没有活跃的执行计划。",
@@ -200,7 +200,7 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 				costReport: () => [],
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
-				config: { bossDelivery: "auto" },
+				config: { bossDelivery: "auto", language: "zh" },
 				paths: stewardPaths(root),
 				blockedByDraft: () => undefined,
 				getTaskText: () => "当前没有活跃的执行计划。",
@@ -313,6 +313,7 @@ it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () =>
 			},
 		},
 		runtime: {
+			config: { bossDelivery: "auto", language: "zh" },
 			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 			settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 				settles.push({ taskId, action, options });
@@ -348,6 +349,7 @@ it("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静�
 			},
 		},
 		runtime: {
+			config: { bossDelivery: "auto", language: "zh" },
 			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 			settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 				settles.push({ taskId, action, options });
@@ -374,6 +376,7 @@ it("命令：worktree merge 不把界面 focus 当发起人身份（CLI 无自�
 				},
 			},
 			runtime: {
+			config: { bossDelivery: "auto", language: "zh" },
 				focus,
 				worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 				settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
@@ -416,6 +419,7 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 			},
 		},
 		runtime: {
+			config: { bossDelivery: "auto", language: "zh" },
 			worktreeList: () => records,
 			settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 				settles.push({ taskId, action, options });
@@ -458,4 +462,50 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 	expect(confirms.length === 5 && settles.length === 5, `软链接根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
 	expect(settles[4]?.options?.strategy, `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4]?.options)}`).toBe("squash");
 	rmSync(aliasDir, { recursive: true, force: true });
+});
+
+it("命令：默认语言（未配置 language）下 worktree 自撰文案为英文且无中文残留", async () => {
+	const notes: Notice[] = [];
+	const confirms: Confirm[] = [];
+	let discardedAll = 0;
+	const deps = {
+		runtime: {
+			config: { bossDelivery: "auto" },
+			paths: stewardPaths(root),
+			worktreeList: () => [{ taskId: "t-en", branch: "steward/t-en", base: "main", path: "/tmp/t-en" }],
+			inspectWorktree: () => ({ ok: false, message: "" }),
+			mergeWorktree: () => ({ ok: false, message: "" }),
+			discardWorktree: () => ({ ok: false, message: "" }),
+			discardAllWorktrees: () => {
+				discardedAll += 1;
+				return { ok: true, dropped: 1, failed: [], message: "batch drop ok" };
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: {
+			cwd: root,
+			ui: {
+				notify: (text: string, level?: string) => notes.push({ text, level }),
+				confirm: async (title: string, body: string) => {
+					confirms.push({ title, body });
+					return true;
+				},
+			},
+		},
+		currentTeam: () => "default",
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+	const cjk = /[\u4e00-\u9fff]/;
+
+	// 参数报错与 usage：默认 en（未配置 language 即英文）。
+	await runCmd("worktree drop --bogus t-en", deps);
+	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("Usage:"), `默认 en 的 drop 用法应为英文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+	expect(!cjk.test(notes.at(-1)?.text ?? ""), `默认 en 的用法文案不得残留中文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+
+	// 批量丢弃确认与结果：确认文案英文、无中文残留。
+	await runCmd("worktree drop --all", deps);
+	expect(discardedAll === 1, "drop --all 应走批量丢弃").toBeTruthy();
+	expect(confirms.at(-1)?.body.includes("isolated worktree") && !cjk.test(confirms.at(-1)?.body ?? ""), `默认 en 的批量确认应为英文：${JSON.stringify(confirms.at(-1))}`).toBeTruthy();
+	expect(notes.at(-1)?.text === "batch drop ok", "转发 runtime 原文不得被改写或加前缀（成功类）").toBeTruthy();
 });

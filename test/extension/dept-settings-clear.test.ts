@@ -24,6 +24,8 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 			},
 		},
 		runtime: {
+			// 夹具显式 zh：本例断言的中文树形展示逐字回归（默认 en 另有覆盖）。
+			config: { bossDelivery: "auto", language: "zh" },
 			createDepartment: async (name: string, manager: string, opts?: { parent?: string }) => {
 				calls.push({ op: "create", name, manager, opts });
 				return { ok: true, message: `created ${name} parent=${opts?.parent ?? ""}` };
@@ -64,7 +66,7 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 		{ name: "l1a", codename: "林舟", role: "manager", department: "eng", state: "running" },
 		{ name: "d0", codename: "小直", role: "worker", department: "", state: "idle" },
 	];
-	const rendered = renderRoster(rows, "w1", deps.runtime.departmentLines()).join("\n");
+	const rendered = renderRoster(rows, "w1", deps.runtime.departmentLines(), "zh").join("\n");
 	expect(rendered.indexOf("boss 直属") < rendered.indexOf("「eng」部门") &&
 		rendered.indexOf("「eng」部门") < rendered.indexOf("  └─ 「cache」部门（隶属 eng）") &&
 		rendered.includes("  ▸ 3. 阿岩(w1)"), `renderRoster 应按完整树序缩进并保留连续编号：\n${rendered}`).toBeTruthy();
@@ -370,7 +372,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 				costReport: () => [],
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
-				config: { bossDelivery: "auto" },
+				config: { bossDelivery: "auto", language: "zh" },
 				paths: defPaths,
 				blockedByDraft: () => undefined,
 				hireBlock: () => undefined,

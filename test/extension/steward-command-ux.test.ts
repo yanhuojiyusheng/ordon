@@ -7,7 +7,7 @@ import { stewardPaths } from "../../src/project/paths.js";
 import { evaluateHire } from "../../src/team/hire.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -56,6 +56,9 @@ it("M12：/steward switch 认代号；代号重名时报错而不是猜人", asy
 	// 用假 runtime 只能测到「参数有没有传下去」，测不到「有没有认出来/猜错人」。
 	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
 	const paths = stewardPaths(dir);
+	// 中文逐字回归：真 runtime 的 config 来自盘上，先写 zh（不写则默认 en）。
+	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
+	writeFileSync(paths.config, JSON.stringify({ language: "zh" }), "utf8");
 	const team = loadTeam(paths);
 	// 正常招聘会拦代号重复（这才是对的），所以这里直接写花名册，
 	// 模拟「历史遗留 / 手工编辑」造成的重名 —— 命令层仍然不能猜人。
@@ -156,7 +159,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 			costReport: () => [],
 			focus: undefined,
 			focusOn: () => { sideEffects++; return { ok: true, who: "boss" }; },
-			config: { bossDelivery: "auto" },
+			config: { bossDelivery: "auto", language: "zh" },
 			paths: { config: join(dir, "config.json"), plan: join(dir, "plan.md"), planDraft: join(dir, "plan.draft.md"), root: dir, teamName: "default" },
 			blockedByDraft: () => undefined,
 			hireBlock: () => undefined,

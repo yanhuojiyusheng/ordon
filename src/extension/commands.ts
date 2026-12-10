@@ -19,6 +19,7 @@ import {
 	writeActiveTeam,
 } from "../project/paths.js";
 import { clearProjectTmpDir } from "../project/tmp-cleanup.js";
+import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
 import { DEFAULT_CONFIG, type Role, type StewardConfig } from "../team/types.js";
@@ -36,9 +37,32 @@ import { readTasks } from "../workflow/task-journal.js";
 import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
+/** 命令层文案：按当前界面语言取一份（`zh` 侧逐字保留既有中文，en 为默认）。 */
+function tr(lang: StewardLanguage, en: string, zh: string): string {
+	return pickLang(lang, { en, zh });
+}
+
+/** 当前界面语言（未配置即 en）；每次调用现算，热切换即时生效，不缓存。 */
+function langOf(deps: StewardCommandDeps): StewardLanguage {
+	// 夹具可能整个没有 config 字段（只测命令路径），因此不能直接喂 fullConfigOf。
+	const cfg: { language?: StewardLanguage } | undefined = deps.runtime.config;
+	return cfg?.language === "zh" ? "zh" : "en";
+}
+
 /** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
-export const HIRE_USAGE =
+const HIRE_USAGE_ZH =
 	'用法：/steward hire <name>[:codename] ... [--部门 d | --部门 "带空格的名称"]（成员参数一律写在 --部门 之前：裸写与等号形式都不认后面的游离词；带空格的部门名请用引号）';
+
+/** hire 用法（双语）。CLI 路径一律显式传当前语言。 */
+export function hireUsage(lang: StewardLanguage = "en"): string {
+	return pickLang(lang, {
+		en: 'Usage: /steward hire <name>[:codename] ... [--dept d | --dept "name with spaces"] (member args go before --dept: bare and `=` forms reject any trailing word; quote department names that contain spaces)',
+		zh: HIRE_USAGE_ZH,
+	});
+}
+
+/** 兼容 `steward.ts` 的旧无参引用（该文件的接线留给串行批），保持既有中文用法。 */
+export const HIRE_USAGE = HIRE_USAGE_ZH;
 
 /** 命令行参数写错时的可读错误：调用方包成 notify，而不是当成招人失败。 */
 export class HireArgsError extends Error {
@@ -71,12 +95,13 @@ export function readQuotedDeptName(
 	flag: string,
 	args: readonly string[],
 	start: number,
+	lang: StewardLanguage = "zh",
 ): { value: string; next: number; quoted: boolean } {
 	const head = args[start] ?? "";
 	const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
 	const done = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
 		const trimmed = value.trim();
-		if (!trimmed) throw new DeptArgsError(`${flag} 的引号里只有空白，部门名不能是空的`);
+		if (!trimmed) throw new DeptArgsError(tr(lang, `${flag}: the quoted name is blank; a department name cannot be empty`, `${flag} 的引号里只有空白，部门名不能是空的`));
 		return { value: trimmed, next, quoted: true };
 	};
 	if (!quote) return { value: head.trim(), next: start + 1, quoted: false };
@@ -89,7 +114,7 @@ export function readQuotedDeptName(
 		if (raw.endsWith(quote)) return done([...parts, raw.slice(0, -1)].join(" "), j + 1);
 		parts.push(raw);
 	}
-	throw new DeptArgsError(`${flag} 的引号没有闭合`);
+	throw new DeptArgsError(tr(lang, `${flag}: unclosed quote`, `${flag} 的引号没有闭合`));
 }
 
 /** `--dept` / `--部门` 的两种写法：裸写一个 token，或 `--dept=…` 等号形式。 */
@@ -104,7 +129,7 @@ const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
  * `--dept=AI Infra` / `--dept="AI Infra"`（等号形式，值部分与裸写同一套规则）。
  * 返回 `undefined` 表示没写 `--dept`（不是整部门召回）。
  */
-export function parseRecallDepartment(rest: readonly string[]): string | undefined {
+export function parseRecallDepartment(rest: readonly string[], lang: StewardLanguage = "zh"): string | undefined {
 	let index = -1;
 	let inline: string | undefined;
 	for (let i = 0; i < rest.length; i++) {
@@ -126,14 +151,22 @@ export function parseRecallDepartment(rest: readonly string[]): string | undefin
 	const tokens = inline === undefined ? rest.slice(index + 1) : [inline, ...rest.slice(index + 1)];
 	const head = tokens[0] ?? "";
 	if (head[0] === '"' || head[0] === "'") {
-		const read = readQuotedDeptName(flag, tokens, 0);
+		const read = readQuotedDeptName(flag, tokens, 0, lang);
 		const tail = tokens.slice(read.next).filter(Boolean);
-		if (tail.length > 0) throw new DeptArgsError(`部门名「${read.value}」的引号后面还有「${tail.join(" ")}」，请去掉或把引号括到名字结尾`);
+		if (tail.length > 0) {
+			throw new DeptArgsError(
+				tr(
+					lang,
+					`Department name "${read.value}" is followed by "${tail.join(" ")}"; remove it or move the closing quote to the end of the name`,
+					`部门名「${read.value}」的引号后面还有「${tail.join(" ")}」，请去掉或把引号括到名字结尾`,
+				),
+			);
+		}
 		return read.value;
 	}
 	// 裸写/等号裸值：历史语义是后续所有 token 都算部门名（`--dept AI Infra`）。
 	const name = tokens.join(" ").trim();
-	if (!name) throw new DeptArgsError("recall --dept 后面要写部门名");
+	if (!name) throw new DeptArgsError(tr(lang, "recall --dept needs a department name", "recall --dept 后面要写部门名"));
 	return name;
 }
 
@@ -157,6 +190,7 @@ export function parseRecallDepartment(rest: readonly string[]): string | undefin
  */
 export function parseHireArgs(
 	args: string[],
+	lang: StewardLanguage = "zh",
 ): Array<{ name: string; codename?: string; role: Role; department?: string }> {
 	const DASH = /^(?:--部门|--dept)$/;
 	const INLINE = /^(?:--部门|--dept)=(.*)$/;
@@ -167,7 +201,13 @@ export function parseHireArgs(
 	let departmentSet = false;
 	const assertSingleDepartment = (flag: string): void => {
 		if (departmentSet) {
-			throw new HireArgsError(`部门名只能指定一次：已经写了「${department}」，不能再写 ${flag}（重复指定会静默丢掉前一个）`);
+			throw new HireArgsError(
+				tr(
+					lang,
+					`Department name given twice: already "${department}", cannot repeat ${flag} (a repeat silently drops the first one)`,
+					`部门名只能指定一次：已经写了「${department}」，不能再写 ${flag}（重复指定会静默丢掉前一个）`,
+				),
+			);
 		}
 	};
 	/**
@@ -178,7 +218,7 @@ export function parseHireArgs(
 	const readDepartment = (flag: string, start: number, head: string): { value: string; next: number; quoted: boolean } => {
 		// 后面直接跟另一个选项（`--部门 --dept` / `--部门=--dept`）时绝不能把选项当部门名。
 		if (head.startsWith("-") && !(head[0] === '"' || head[0] === "'")) {
-			throw new HireArgsError(`${flag} 后面要写部门名（不是另一个选项）`);
+			throw new HireArgsError(tr(lang, `${flag} needs a department name (not another option)`, `${flag} 后面要写部门名（不是另一个选项）`));
 		}
 		// 引号形式：parseStewardCommand 不替用户去引号，`"` 会原样留在 token 里，
 		// 这里按引号把跨 token 的整段名字拼回来——这是命令行里唯一能带空格的写法。
@@ -186,7 +226,7 @@ export function parseHireArgs(
 		if (quote) {
 			const quoted = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
 				const trimmed = value.trim();
-				if (!trimmed) throw new HireArgsError(`${flag} 的引号里只有空白，部门名不能是空的`);
+				if (!trimmed) throw new HireArgsError(tr(lang, `${flag}: the quoted name is blank; a department name cannot be empty`, `${flag} 的引号里只有空白，部门名不能是空的`));
 				return { value: trimmed, next, quoted: true };
 			};
 			// 整段名字都在这一个 token 里（`--部门 "AI"` 这种）。
@@ -197,7 +237,7 @@ export function parseHireArgs(
 				if (raw.endsWith(quote)) return quoted([...parts, raw.slice(0, -1)].join(" "), j + 1);
 				parts.push(raw);
 			}
-			throw new HireArgsError(`${flag} 的引号没有闭合`);
+			throw new HireArgsError(tr(lang, `${flag}: unclosed quote`, `${flag} 的引号没有闭合`));
 		}
 		return { value: head.trim(), next: start + 1, quoted: false };
 	};
@@ -210,11 +250,19 @@ export function parseHireArgs(
 		if (extra === undefined || extra.startsWith("-")) return;
 		if (read.quoted) {
 			throw new HireArgsError(
-				`部门名「${read.value}」的引号后面还有「${extra}」，会被当成新成员。请把成员参数写在 ${flag} 之前：${flag} "${read.value}"`,
+				tr(
+					lang,
+					`Department name "${read.value}" is followed by "${extra}", which would be taken as a new member. Put member args before ${flag}: ${flag} "${read.value}"`,
+					`部门名「${read.value}」的引号后面还有「${extra}」，会被当成新成员。请把成员参数写在 ${flag} 之前：${flag} "${read.value}"`,
+				),
 			);
 		}
 		throw new HireArgsError(
-			`部门名「${[head, extra].join(" ")}…」带空格，后面的词会被当成新成员。请把成员参数写在 ${flag} 之前，或把名字用引号括起来：${flag} "…"`,
+			tr(
+				lang,
+				`Department name "${[head, extra].join(" ")}…" contains a space, so the next word would be taken as a new member. Put member args before ${flag}, or quote the whole name: ${flag} "…"`,
+				`部门名「${[head, extra].join(" ")}…」带空格，后面的词会被当成新成员。请把成员参数写在 ${flag} 之前，或把名字用引号括起来：${flag} "…"`,
+			),
 		);
 	};
 	for (let i = 0; i < args.length; i++) {
@@ -226,9 +274,9 @@ export function parseHireArgs(
 			const flag = arg.slice(0, arg.indexOf("="));
 			assertSingleDepartment(flag);
 			const head = inline[1] ?? "";
-			if (!head.trim()) throw new HireArgsError(`${flag} 等号后面要写部门名`);
+			if (!head.trim()) throw new HireArgsError(tr(lang, `${flag}= needs a department name`, `${flag} 等号后面要写部门名`));
 			const read = readDepartment(flag, i, head);
-			if (!read.value) throw new HireArgsError(`${flag} 后面的部门名不能是空的`);
+			if (!read.value) throw new HireArgsError(tr(lang, `Department name after ${flag} cannot be empty`, `${flag} 后面的部门名不能是空的`));
 			assertBareBoundary(flag, read, head);
 			department = read.value;
 			departmentSet = true;
@@ -238,9 +286,9 @@ export function parseHireArgs(
 		if (DASH.test(arg)) {
 			assertSingleDepartment(arg);
 			const head = args[i + 1];
-			if (head === undefined) throw new HireArgsError(`${arg} 后面要写部门名`);
+			if (head === undefined) throw new HireArgsError(tr(lang, `${arg} needs a department name`, `${arg} 后面要写部门名`));
 			const rid = readDepartment(arg, i + 1, head);
-			if (!rid.value) throw new HireArgsError(`${arg} 后面的部门名不能是空的`);
+			if (!rid.value) throw new HireArgsError(tr(lang, `Department name after ${arg} cannot be empty`, `${arg} 后面的部门名不能是空的`));
 			assertBareBoundary(arg, rid, head);
 			department = rid.value;
 			departmentSet = true;
@@ -258,6 +306,7 @@ export function renderRoster(
 	rows: ReturnType<StewardRuntime["lines"]>,
 	focus?: string,
 	departments?: ReadonlyArray<{ name: string; parent?: string; depth?: number }>,
+	lang: StewardLanguage = "en",
 ): string[] {
 	const metaByDept = new Map((departments ?? []).map((d) => [d.name, d]));
 	const hasHierarchy = Boolean(departments?.some((d) => (d.depth ?? 1) > 1 || Boolean(d.parent)));
@@ -267,8 +316,8 @@ export function renderRoster(
 		const depth = department ? Math.max(1, meta?.depth ?? 1) : 0;
 		const indent = depth > 1 ? "  ".repeat(depth - 1) : "";
 		const heading = depth > 1 && meta?.parent
-			? `${indent}└─ 「${department}」部门（隶属 ${meta.parent}）`
-			: `${indent}${departmentLabel({ department })}`;
+			? tr(lang, `${indent}└─ "${department}" department (under ${meta.parent})`, `${indent}└─ 「${department}」部门（隶属 ${meta.parent}）`)
+			: `${indent}${departmentLabel({ department }, lang)}`;
 		return [
 			heading,
 			...group.map(({ member, number }) => {
@@ -285,6 +334,7 @@ const PARENT_INLINE = /^(?:--parent|--父部门)=([\s\S]*)$/;
 
 export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
+	const lang = langOf(deps);
 	const action = rest[0] ?? "";
 	if (!action) {
 		const depts = runtime.departmentLines();
@@ -292,22 +342,39 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		const lines = depts.map((d) => {
 			const depth = Math.max(1, d.depth ?? 1);
 			const prefix = depth > 1 ? `${"  ".repeat(depth - 1)}└─ ` : "";
-			const parentTag = d.parent ? `（隶属 ${d.parent}）` : "";
+			const parentTag = d.parent ? tr(lang, ` (under ${d.parent})`, `（隶属 ${d.parent}）`) : "";
 			const leadText = d.vacancy
-				? `（部长空缺，用 /steward dept lead ${d.name} <成员> 补任）`
-				: `部长 ${d.manager}`;
-			return `${prefix}「${d.name}」${parentTag}· ${leadText} · ${d.members.join("、") || "（无成员）"}`;
+				? tr(
+					lang,
+					`(manager vacancy; fill it with /steward dept lead ${d.name} <member>)`,
+					`（部长空缺，用 /steward dept lead ${d.name} <成员> 补任）`,
+				)
+				: tr(lang, `manager ${d.manager}`, `部长 ${d.manager}`);
+			const sep = pickLang(lang, { en: ", ", zh: "、" });
+			const list = d.members.join(sep) || tr(lang, "(no members)", "（无成员）");
+			return tr(
+				lang,
+				`${prefix}"${d.name}"${parentTag}· ${leadText} · ${list}`,
+				`${prefix}「${d.name}」${parentTag}· ${leadText} · ${list}`,
+			);
 		});
-		lines.push(`boss 直属 · ${direct.length ? direct.map((n) => `${runtime.codenameOf(n)}(${n})`).join("、") : "（无）"}`);
+		const directList = direct.length
+			? direct.map((n) => `${runtime.codenameOf(n)}(${n})`).join(pickLang(lang, { en: ", ", zh: "、" }))
+			: tr(lang, "(none)", "（无）");
+		lines.push(tr(lang, `Boss direct · ${directList}`, `boss 直属 · ${directList}`));
 		ctx.ui.notify(lines.join("\n"), "info");
 		return;
 	}
 	if (action === "move") {
-		const usage = '用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名请用引号：/steward dept move "AI Infra" w1 w2）';
+		const usage = tr(
+			lang,
+			'Usage: /steward dept move <dept|direct> <member...> (quote department names that contain spaces: /steward dept move "AI Infra" w1 w2)',
+			'用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名请用引号：/steward dept move "AI Infra" w1 w2）',
+		);
 		let target: string;
 		let members: string[];
 		try {
-			const read = readQuotedDeptName("move", rest, 1);
+			const read = readQuotedDeptName("move", rest, 1, lang);
 			target = read.value;
 			members = rest.slice(read.next).map((token) => token.trim()).filter(Boolean);
 		} catch (error) {
@@ -319,7 +386,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		if (typeof runtime.moveMembers !== "function") {
-			ctx.ui.notify("当前运行时不支持部门成员调动", "error");
+			ctx.ui.notify(tr(lang, "This runtime does not support moving department members", "当前运行时不支持部门成员调动"), "error");
 			return;
 		}
 		const result = await runtime.moveMembers(target, members);
@@ -327,14 +394,18 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		return;
 	}
 	if (action === "suspend" || action === "dissolve") {
-		const usage = `用法：/steward dept ${action} <部门名> [说明]（带空格的部门名请用引号：/steward dept ${action} "AI Infra" [说明]）`;
+		const usage = tr(
+			lang,
+			`Usage: /steward dept ${action} <dept> [note] (quote department names that contain spaces: /steward dept ${action} "AI Infra" [note])`,
+			`用法：/steward dept ${action} <部门名> [说明]（带空格的部门名请用引号：/steward dept ${action} "AI Infra" [说明]）`,
+		);
 		// 部门名带空格时必须用引号：裸写的第二个词是「说明」还是名字后半截分不出来，
 		// 旧实现只取首个 token，`dept suspend AI Infra` 会去找名为 `AI` 的部门、
 		// `dept suspend "AI Infra"` 会去找名为 `"AI` 的部门 —— 两种都只会得到「没有部门」。
 		let name: string;
 		let note: string;
 		try {
-			const read = readQuotedDeptName(action, rest, 1);
+			const read = readQuotedDeptName(action, rest, 1, lang);
 			name = read.value;
 			note = rest.slice(read.next).join(" ").trim();
 		} catch (error) {
@@ -346,11 +417,15 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		const ok = await ctx.ui.confirm(
-			`解散「${name}」`,
-			"整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。继续？",
+			tr(lang, `Dissolve "${name}"`, `解散「${name}」`),
+			tr(
+				lang,
+				"Every member of this department steps away together (their current work pauses and their workspaces are archived); the whole department can be recalled within 30 minutes. Continue?",
+				"整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。继续？",
+			),
 		);
 		if (!ok) {
-			ctx.ui.notify("已取消", "info");
+			ctx.ui.notify(tr(lang, "Cancelled", "已取消"), "info");
 			return;
 		}
 		const result = await runtime.suspendDepartment(name, note);
@@ -359,21 +434,29 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	}
 	if (action === "new" || action === "lead") {
 		const usage = action === "new"
-			? '用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名请用引号：/steward dept new "AI Infra" <成员名>）'
-			: '用法：/steward dept lead <部门名> <成员名>（带空格的部门名请用引号：/steward dept lead "AI Infra" <成员名>）';
+			? tr(
+				lang,
+				'Usage: /steward dept new <dept> <member> [--parent <parent dept>] (quote department names that contain spaces: /steward dept new "AI Infra" <member>)',
+				'用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名请用引号：/steward dept new "AI Infra" <成员名>）',
+			)
+			: tr(
+				lang,
+				'Usage: /steward dept lead <dept> <member> (quote department names that contain spaces: /steward dept lead "AI Infra" <member>)',
+				'用法：/steward dept lead <部门名> <成员名>（带空格的部门名请用引号：/steward dept lead "AI Infra" <成员名>）',
+			);
 		let name: string;
 		let who: string | undefined;
 		let parent: string | undefined;
 		try {
-			const read = readQuotedDeptName(action, rest, 1);
+			const read = readQuotedDeptName(action, rest, 1, lang);
 			name = read.value;
 			const tail = rest.slice(read.next).filter((token) => token !== "");
 			const positional: string[] = [];
 			for (let i = 0; i < tail.length; i += 1) {
 				const token = tail[i]!;
 				if (action === "new" && PARENT_FLAG.test(token)) {
-					if (i + 1 >= tail.length) throw new DeptArgsError("--parent 后面要写父部门名");
-					const parsed = readQuotedDeptName("--parent", tail, i + 1);
+					if (i + 1 >= tail.length) throw new DeptArgsError(tr(lang, "--parent needs a parent department name", "--parent 后面要写父部门名"));
+					const parsed = readQuotedDeptName("--parent", tail, i + 1, lang);
 					parent = parsed.value;
 					i = parsed.next - 1;
 					continue;
@@ -381,8 +464,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 				const inlineMatch = action === "new" ? PARENT_INLINE.exec(token) : null;
 				if (inlineMatch) {
 					const first = inlineMatch[1] ?? "";
-					if (!first) throw new DeptArgsError("--parent= 后面要写父部门名");
-					const parsed = readQuotedDeptName("--parent", [first, ...tail.slice(i + 1)], 0);
+					if (!first) throw new DeptArgsError(tr(lang, "--parent= needs a parent department name", "--parent= 后面要写父部门名"));
+					const parsed = readQuotedDeptName("--parent", [first, ...tail.slice(i + 1)], 0, lang);
 					parent = parsed.value;
 					i += parsed.next - 1;
 					continue;
@@ -391,7 +474,15 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			}
 			// 成员名只认一个 token：多出来的词归属未知（可能是部门名后半截、也可能是笔误的第二个成员），
 			// 旧实现只取 `rest[2]`，`dept new AI Infra d2` 会拿 `Infra` 当部长去查花名册。
-			if (positional.length > 1) throw new DeptArgsError(`成员名只写一个：「${positional.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`);
+			if (positional.length > 1) {
+				throw new DeptArgsError(
+					tr(
+						lang,
+						`Only one member name: the extra words in "${positional.join(" ")}" are ambiguous; quote department names that contain spaces`,
+						`成员名只写一个：「${positional.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`,
+					),
+				);
+			}
 			who = positional[0];
 		} catch (error) {
 			ctx.ui.notify(`${(error as Error).message}\n${usage}`, "warning");
@@ -407,15 +498,27 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		ctx.ui.notify(result.message, result.ok ? "info" : "error");
 		return;
 	}
-	ctx.ui.notify(`不认识的子命令：dept ${action}（用 new / move / lead / suspend，或不带参数看列表）`, "warning");
+	ctx.ui.notify(
+		tr(
+			lang,
+			`Unknown subcommand: dept ${action} (use new / move / lead / suspend, or no argument for the list)`,
+			`不认识的子命令：dept ${action}（用 new / move / lead / suspend，或不带参数看列表）`,
+		),
+		"warning",
+	);
 }
 
 export async function handleRecallCommand(rest: string[], restText: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
-	const deptUsage = "用法：/steward recall --dept <部门名>（带空格的部门名请用引号：/steward recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）";
+	const lang = langOf(deps);
+	const deptUsage = tr(
+		lang,
+		'Usage: /steward recall --dept <dept> (quote department names that contain spaces: /steward recall --dept "AI Infra"; --dept="AI Infra" also works)',
+		"用法：/steward recall --dept <部门名>（带空格的部门名请用引号：/steward recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）",
+	);
 	let deptName: string | undefined;
 	try {
-		deptName = parseRecallDepartment(rest);
+		deptName = parseRecallDepartment(rest, lang);
 	} catch (error) {
 		ctx.ui.notify(`${(error as Error).message}\n${deptUsage}`, "warning");
 		return;
@@ -434,7 +537,14 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 	if (!target) {
 		const list = runtime.recalls();
 		if (list.length === 0) {
-			ctx.ui.notify("没有待召回的成员（暂离窗口 30 分钟，过期的已自动离职）", "info");
+			ctx.ui.notify(
+				tr(
+					lang,
+					"No members to recall (the away window is 30 minutes; expired ones have already left)",
+					"没有待召回的成员（暂离窗口 30 分钟，过期的已自动离职）",
+				),
+				"info",
+			);
 			return;
 		}
 		const now = Date.now();
@@ -442,8 +552,15 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 			list
 				.map((entry) => {
 					const left = Math.max(0, Math.round((entry.deadline - now) / 60000));
-					const where = entry.department || "boss 直属";
-					return `${entry.codename}(${entry.name}) · ${where} · ${entry.reason === "suspend" ? "部门解散" : "个人解雇"} · 还剩 ${left} 分钟`;
+					const where = entry.department || tr(lang, "Boss direct", "boss 直属");
+					const why = entry.reason === "suspend"
+						? tr(lang, "department dissolved", "部门解散")
+						: tr(lang, "individual dismissal", "个人解雇");
+					return tr(
+						lang,
+						`${entry.codename}(${entry.name}) · ${where} · ${why} · ${left} min left`,
+						`${entry.codename}(${entry.name}) · ${where} · ${why} · 还剩 ${left} 分钟`,
+					);
 				})
 				.join("\n"),
 			"info",
@@ -456,36 +573,50 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 
 export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): void {
 	const { runtime, ctx } = deps;
+	const lang = langOf(deps);
 	if (want !== "auto" && want !== "steer" && want !== "queue") {
-		const bad = want ? `「${want}」不是合法模式；` : "";
-		ctx.ui.notify(`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/steward delivery auto|steer|queue）`, "info");
+		const bad = want ? tr(lang, `"${want}" is not a valid mode; `, `「${want}」不是合法模式；`) : "";
+		ctx.ui.notify(
+			tr(
+				lang,
+				`${bad}current delivery mode: ${runtime.config.bossDelivery} (usage: /steward delivery auto|steer|queue)`,
+				`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/steward delivery auto|steer|queue）`,
+			),
+			"info",
+		);
 		return;
 	}
 	const path = runtime.paths.config;
 	let raw: Record<string, unknown> = {};
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("配置必须是 JSON 对象");
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(tr(lang, "the config must be a JSON object", "配置必须是 JSON 对象"));
 		raw = parsed as Record<string, unknown>;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			ctx.ui.notify(`无法读取 ${path}：${(error as Error).message}`, "error");
+			ctx.ui.notify(
+				tr(lang, `Cannot read ${path}: ${(error as Error).message}`, `无法读取 ${path}：${(error as Error).message}`),
+				"error",
+			);
 			return;
 		}
 	}
 	try {
 		writeJsonAtomic(path, { ...raw, bossDelivery: want });
 	} catch (error) {
-		ctx.ui.notify(`回执方式写入失败：${(error as Error).message}`, "error");
+		ctx.ui.notify(
+			tr(lang, `Failed to write the delivery mode: ${(error as Error).message}`, `回执方式写入失败：${(error as Error).message}`),
+			"error",
+		);
 		return;
 	}
 	(runtime.config as { bossDelivery: string }).bossDelivery = want;
 	ctx.ui.notify(
 		want === "auto"
-			? "回执改成 auto：正常完工排队汇总，失败与阻塞告警立刻插入"
+			? tr(lang, "Delivery set to auto: normal completions queue into a summary; failures and blockers are injected immediately", "回执改成 auto：正常完工排队汇总，失败与阻塞告警立刻插入")
 			: want === "steer"
-				? "回执改成 steer：boss 干活时也会立刻插入（当场看到）"
-				: "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）",
+				? tr(lang, "Delivery set to steer: injected immediately even while boss is working (seen on the spot)", "回执改成 steer：boss 干活时也会立刻插入（当场看到）")
+				: tr(lang, "Delivery set to queue: delivered after boss's current turn (no longer a follow-up prompt)", "回执改成 queue：等 boss 这一轮结束再给（不再是 Follow-up 提示）"),
 		"info",
 	);
 }
@@ -657,10 +788,15 @@ function formatBytesCompact(bytes: number): string {
  */
 export function handleClearCommand(rest: string[], deps: StewardCommandDeps): void {
 	const { ctx } = deps;
+	const lang = langOf(deps);
 	const extra = rest.filter((arg) => arg !== "tmp" && arg !== "--tmp");
 	if (extra.length > 0) {
 		ctx.ui.notify(
-			"/steward clear 仅用于清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据）；如需清空团队请用 /steward team clear [名称] [--force]",
+			tr(
+				lang,
+				"/steward clear only cleans the project temp directory .pi/steward/tmp/ (no team data is touched); to wipe a team use /steward team clear [name] [--force]",
+				"/steward clear 仅用于清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据）；如需清空团队请用 /steward team clear [名称] [--force]",
+			),
 			"warning",
 		);
 		return;
@@ -668,12 +804,18 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 	const tmpDir = projectTmpDir(ctx.cwd);
 	const result = clearProjectTmpDir(tmpDir);
 	if (result.removed.length === 0 && result.errors === 0) {
-		ctx.ui.notify(`临时目录 ${tmpDir} 已是空的，无需清理`, "info");
+		ctx.ui.notify(tr(lang, `Temp directory ${tmpDir} is already empty; nothing to clean`, `临时目录 ${tmpDir} 已是空的，无需清理`), "info");
 		return;
 	}
-	const errNote = result.errors > 0 ? `（另有 ${result.errors} 项清理失败）` : "";
+	const errNote = result.errors > 0
+		? tr(lang, ` (${result.errors} item(s) failed to clean)`, `（另有 ${result.errors} 项清理失败）`)
+		: "";
 	ctx.ui.notify(
-		`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+		tr(
+			lang,
+			`Cleaned temp directory ${tmpDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
+			`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+		),
 		result.errors > 0 ? "warning" : "info",
 	);
 }
@@ -681,6 +823,7 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 /** 清空指定团队（默认当前激活团队）的全部状态与日志，绝不误删项目级配置或其他团队。 */
 export async function handleTeamClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
+	const lang = langOf(deps);
 	const force = rest.some((arg) => arg === "--force" || arg === "-f" || arg === "force");
 	const explicitRaw = rest.find((arg) => !arg.startsWith("-") && arg !== "force");
 	const currentTeam = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
@@ -693,7 +836,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			return;
 		}
 		if (!teamExists(ctx.cwd, teamName)) {
-			ctx.ui.notify(`团队「${teamName}」不存在`, "warning");
+			ctx.ui.notify(tr(lang, `Team "${teamName}" does not exist`, `团队「${teamName}」不存在`), "warning");
 			return;
 		}
 	}
@@ -701,12 +844,14 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 	const root = stewardPaths(ctx.cwd, teamName).root;
 	const hasOtherTeams = listTeamNames(ctx.cwd).some((name) => name !== teamName);
 	if (!existsSync(root)) {
-		ctx.ui.notify(`没有可清的状态（${root} 不存在）`, "info");
+		ctx.ui.notify(tr(lang, `Nothing to clear (${root} does not exist)`, `没有可清的状态（${root} 不存在）`), "info");
 		return;
 	}
 	const previewArtifacts = (artifacts: string[]) => {
 		const head = artifacts.slice(0, 10);
-		const more = artifacts.length > head.length ? `\n… 另有 ${artifacts.length - head.length} 项（共 ${artifacts.length} 项）` : "";
+		const more = artifacts.length > head.length
+			? tr(lang, `\n… ${artifacts.length - head.length} more (${artifacts.length} total)`, `\n… 另有 ${artifacts.length - head.length} 项（共 ${artifacts.length} 项）`)
+			: "";
 		return `${head.join("\n")}${more}`;
 	};
 	const clearCmdHint = teamName === currentTeam ? "/steward team clear --force" : `/steward team clear ${teamName} --force`;
@@ -715,7 +860,11 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
 		if (!artifacts.length) return false;
 		ctx.ui.notify(
-			`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 ${clearCmdHint} 连同隔离目录一并强制清理。`,
+			tr(
+				lang,
+				`Isolated worktrees awaiting review (${artifacts.length} total):\n${previewArtifacts(artifacts)}\n\nInspect them with /steward worktree list, drop them in bulk with /steward worktree drop --all, or force-clean them together with ${clearCmdHint}.`,
+				`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 ${clearCmdHint} 连同隔离目录一并强制清理。`,
+			),
 			"warning",
 		);
 		return true;
@@ -724,21 +873,37 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 	const pendingArtifacts = force ? worktreeArtifacts(ctx.cwd, teamName) : [];
 	const scopeHint =
 		teamName !== DEFAULT_TEAM
-			? `团队「${teamName}」（不影响其他团队）`
+			? tr(lang, `team "${teamName}" (other teams are untouched)`, `团队「${teamName}」（不影响其他团队）`)
 			: hasOtherTeams
-				? "默认团队（保留其他命名团队与项目配置）"
-				: "当前团队";
+				? tr(lang, "the default team (named teams and project config are kept)", "默认团队（保留其他命名团队与项目配置）")
+				: tr(lang, "the current team", "当前团队");
+	const stopNote = isCurrent ? tr(lang, "stop all member tasks and ", "停止所有成员任务并") : "";
+	const wipeList = tr(
+		lang,
+		"team members, session records, logs, reports, notes, the board, the task ledger and plans",
+		"团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划",
+	);
 	const confirmBody = force && pendingArtifacts.length > 0
-		? `将${isCurrent ? "停止所有成员任务并" : ""}强制丢弃${scopeHint}的 ${pendingArtifacts.length} 项隔离目录/索引及临时分支（未合并改动会丢失），然后清空 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`
-		: `将${isCurrent ? "停止所有成员任务并" : ""}清空${scopeHint}的 ${root}：团队成员、会话记录、日志、报告、笔记、黑板、任务账本与计划。`;
+		? tr(
+			lang,
+			`Will ${stopNote}force-discard ${pendingArtifacts.length} isolated worktree/index item(s) and temp branches of ${scopeHint} (unmerged changes will be lost), then wipe ${root}: ${wipeList}.`,
+			`将${stopNote}强制丢弃${scopeHint}的 ${pendingArtifacts.length} 项隔离目录/索引及临时分支（未合并改动会丢失），然后清空 ${root}：${wipeList}。`,
+		)
+		: tr(
+			lang,
+			`Will ${stopNote}wipe ${root} of ${scopeHint}: ${wipeList}.`,
+			`将${stopNote}清空${scopeHint}的 ${root}：${wipeList}。`,
+		);
 	const ok = await withDialogGuard(() =>
 		ctx.ui.confirm(
-			force && pendingArtifacts.length > 0 ? `强制清空团队「${teamName}」与隔离目录？` : `清空团队「${teamName}」设定？`,
+			force && pendingArtifacts.length > 0
+				? tr(lang, `Force-wipe team "${teamName}" and its isolated worktrees?`, `强制清空团队「${teamName}」与隔离目录？`)
+				: tr(lang, `Wipe the settings of team "${teamName}"?`, `清空团队「${teamName}」设定？`),
 			confirmBody,
 		),
 	);
 	if (!ok) {
-		ctx.ui.notify("已取消，什么都没删", "info");
+		ctx.ui.notify(tr(lang, "Cancelled; nothing was deleted", "已取消，什么都没删"), "info");
 		return;
 	}
 	if (retainWorktrees()) return;
@@ -749,23 +914,29 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
 				const dropped = runtime.discardAllWorktrees({ force: true });
 				if (!dropped.ok) {
-					ctx.ui.notify(`清理失败：${dropped.message}`, "error");
+					ctx.ui.notify(tr(lang, `Cleanup failed: ${dropped.message}`, `清理失败：${dropped.message}`), "error");
 					return;
 				}
-				if (dropped.dropped > 0) droppedNote = `（含 ${dropped.dropped} 项隔离目录/索引）`;
+				if (dropped.dropped > 0) {
+					droppedNote = tr(lang, ` (including ${dropped.dropped} isolated worktree/index item(s))`, `（含 ${dropped.dropped} 项隔离目录/索引）`);
+				}
 			}
 			const { removed } = wipeStewardState(ctx.cwd, teamName);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
-			const branchNote = formatTeamBranchCleanupNote(branchClean);
+			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 			deps.writePlanEntry?.({ task: undefined, bossPlan: null });
 			ctx.ui.notify(
 				removed.length > 0 || branchNote
-					? `已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`
-					: "没有可清的状态",
+					? tr(
+						lang,
+						`Wiped team "${teamName}"${removed.length > 0 ? `: ${removed.join(", ")}` : ""}${droppedNote}${branchNote}`,
+						`已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`,
+					)
+					: tr(lang, "Nothing to clear", "没有可清的状态"),
 				"info",
 			);
 		} catch (error) {
-			ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
+			ctx.ui.notify(tr(lang, `Cleanup failed: ${(error as Error).message}`, `清理失败：${(error as Error).message}`), "error");
 		} finally {
 			// `stopAndWait()` 已经把 RackPool 标成 closed，此时再 discard 失败或抛错若直接 return，
 			// runtime 会挂在已关闭的池上（之后任何 /steward 命令都抛 rack pool is closed）。
@@ -781,37 +952,53 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			for (const record of records) {
 				const rm = removeWorktree(record, { force: true, teamName });
 				if (!rm.ok) {
-					ctx.ui.notify(`清理失败：移除隔离目录 ${record.taskId} 失败（${rm.reason ?? "未知错误"}）`, "error");
+					ctx.ui.notify(
+						tr(
+							lang,
+							`Cleanup failed: could not remove isolated worktree ${record.taskId} (${rm.reason ?? "unknown error"})`,
+							`清理失败：移除隔离目录 ${record.taskId} 失败（${rm.reason ?? "未知错误"}）`,
+						),
+						"error",
+					);
 					return;
 				}
 			}
 			pruneStaleWorktreeArtifacts(ctx.cwd, teamName);
 			pruneStaleWorktreeLocks(ctx.cwd, { teamName });
-			if (records.length > 0) droppedNote = `（含 ${records.length} 项隔离目录）`;
+			if (records.length > 0) {
+				droppedNote = tr(lang, ` (including ${records.length} isolated worktree(s))`, `（含 ${records.length} 项隔离目录）`);
+			}
 		}
 		const { removed } = wipeStewardState(ctx.cwd, teamName);
 		const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
-		const branchNote = formatTeamBranchCleanupNote(branchClean);
+		const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 		ctx.ui.notify(
 			removed.length > 0 || branchNote
-				? `已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`
-				: "没有可清的状态",
+				? tr(
+					lang,
+					`Wiped team "${teamName}"${removed.length > 0 ? `: ${removed.join(", ")}` : ""}${droppedNote}${branchNote}`,
+					`已清空团队「${teamName}」${removed.length > 0 ? `：${removed.join("、")}` : ""}${droppedNote}${branchNote}`,
+				)
+				: tr(lang, "Nothing to clear", "没有可清的状态"),
 			"info",
 		);
 	} catch (error) {
-		ctx.ui.notify(`清理失败：${(error as Error).message}`, "error");
+		ctx.ui.notify(tr(lang, `Cleanup failed: ${(error as Error).message}`, `清理失败：${(error as Error).message}`), "error");
 	}
 }
 
-function formatTeamBranchCleanupNote(res: ReturnType<typeof pruneTeamOrphanBranches>): string {
+function formatTeamBranchCleanupNote(
+	res: ReturnType<typeof pruneTeamOrphanBranches>,
+	lang: StewardLanguage = "en",
+): string {
 	const prunedCount = res.prunedMerged.length + res.prunedSquashed.length + res.prunedForced.length;
 	const parts: string[] = [];
-	if (prunedCount > 0) parts.push(`已清 ${prunedCount} 条临时分支`);
-	if (res.kept.length > 0) parts.push(`保留 ${res.kept.length} 条未合入临时分支`);
-	return parts.length > 0 ? `（${parts.join("，")}）` : "";
+	if (prunedCount > 0) parts.push(tr(lang, `pruned ${prunedCount} temp branch(es)`, `已清 ${prunedCount} 条临时分支`));
+	if (res.kept.length > 0) parts.push(tr(lang, `kept ${res.kept.length} unmerged temp branch(es)`, `保留 ${res.kept.length} 条未合入临时分支`));
+	return parts.length > 0 ? ` (${parts.join(pickLang(lang, { en: ", ", zh: "，" }))})` : "";
 }
 
-export const TEAM_USAGE = [
+const TEAM_USAGE_ZH = [
 	"用法：",
 	"  /steward team                             列出全部团队（* 表示当前激活）",
 	"  /steward team create <名称> [--stay]      新建独立团队并立即切换（加 --stay 仅创建不切换）",
@@ -820,7 +1007,24 @@ export const TEAM_USAGE = [
 	"  /steward team delete <名称> [--force]     删除命名团队（不可删 default；--force 强删隔离目录）",
 ].join("\n");
 
-function teamLogSummary(paths: ReturnType<typeof stewardPaths>): string {
+const TEAM_USAGE_EN = [
+	"Usage:",
+	"  /steward team                             list all teams (* marks the active one)",
+	"  /steward team create <name> [--stay]      create a separate team and switch to it (--stay only creates)",
+	"  /steward team use <name>                  switch to a team (pauses the previous team's running tasks)",
+	"  /steward team clear [name] [--force]      wipe a team (default: current) state and logs (--force drops isolated worktrees)",
+	"  /steward team delete <name> [--force]     delete a named team (default is undeletable; --force drops isolated worktrees)",
+].join("\n");
+
+/** team 用法（双语）；`zh` 侧逐字保留既有中文。 */
+function teamUsage(lang: StewardLanguage): string {
+	return pickLang(lang, { en: TEAM_USAGE_EN, zh: TEAM_USAGE_ZH });
+}
+
+/** 兼容旧的无参引用（中文用法，供其它模块串行批接线前使用）。 */
+export const TEAM_USAGE = TEAM_USAGE_ZH;
+
+function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLanguage = "en"): string {
 	let bytes = 0;
 	let files = 0;
 	for (const file of [paths.metrics, paths.taskHistory, paths.timeline, paths.tokenTrace]) {
@@ -832,13 +1036,14 @@ function teamLogSummary(paths: ReturnType<typeof stewardPaths>): string {
 			// 忽略并发轮转
 		}
 	}
-	if (files === 0) return "暂无日志";
+	if (files === 0) return tr(lang, "no logs yet", "暂无日志");
 	const kb = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
-	return `${files} 份日志 (${kb})`;
+	return tr(lang, `${files} log file(s) (${kb})`, `${files} 份日志 (${kb})`);
 }
 
 export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
+	const lang = langOf(deps);
 	const action = (rest[0] ?? "list").trim().toLowerCase();
 	const current = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
 
@@ -849,10 +1054,23 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			const memberCount = existsSync(paths.team) ? Object.keys(loadTeam(paths).members).length : 0;
 			const paused = readTasks(paths).length;
 			const mark = name === current ? "*" : " ";
-			const pausedTag = paused > 0 ? ` · ${paused} 待恢复` : "";
-			return `${mark} ${name}  (${memberCount} 人${pausedTag} · ${teamLogSummary(paths)})  logs: ${paths.logs}`;
+			const pausedTag = paused > 0
+				? tr(lang, ` · ${paused} resumable`, ` · ${paused} 待恢复`)
+				: "";
+			return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
 		});
-		ctx.ui.notify([...lines, "", "提示：/steward team create <名称> | use <名称> | clear [名称] | delete <名称>"].join("\n"), "info");
+		ctx.ui.notify(
+			[
+				...lines,
+				"",
+				tr(
+					lang,
+					"Tip: /steward team create <name> | use <name> | clear [name] | delete <name>",
+					"提示：/steward team create <名称> | use <名称> | clear [名称] | delete <名称>",
+				),
+			].join("\n"),
+			"info",
+		);
 		return;
 	}
 
@@ -867,7 +1085,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		const stay = args.includes("--stay");
 		const rawName = args.find((arg) => !arg.startsWith("-"));
 		if (!rawName) {
-			ctx.ui.notify(TEAM_USAGE, "warning");
+			ctx.ui.notify(teamUsage(lang), "warning");
 			return;
 		}
 		let createdName: string;
@@ -876,27 +1094,42 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			createdPaths = createTeamDir(ctx.cwd, rawName);
 			createdName = createdPaths.teamName;
 		} catch (error) {
-			ctx.ui.notify(`创建团队失败：${(error as Error).message}`, "error");
+			ctx.ui.notify(tr(lang, `Failed to create the team: ${(error as Error).message}`, `创建团队失败：${(error as Error).message}`), "error");
 			return;
 		}
 		if (stay) {
-			ctx.ui.notify(`已创建团队「${createdName}」（日志目录：${createdPaths.logs}），当前仍留在「${current}」`, "info");
+			ctx.ui.notify(
+				tr(
+					lang,
+					`Created team "${createdName}" (logs: ${createdPaths.logs}); still on "${current}"`,
+					`已创建团队「${createdName}」（日志目录：${createdPaths.logs}），当前仍留在「${current}」`,
+				),
+				"info",
+			);
 			return;
 		}
 		if (deps.switchTeam) {
 			const res = await deps.switchTeam(createdName);
-			ctx.ui.notify(res.ok ? `已创建团队「${createdName}」；${res.message}` : `已创建团队「${createdName}」，但切换失败：${res.message}`, res.ok ? "info" : "error");
+			ctx.ui.notify(
+				res.ok
+					? tr(lang, `Created team "${createdName}"; ${res.message}`, `已创建团队「${createdName}」；${res.message}`)
+					: tr(lang, `Created team "${createdName}" but the switch failed: ${res.message}`, `已创建团队「${createdName}」，但切换失败：${res.message}`),
+				res.ok ? "info" : "error",
+			);
 			return;
 		}
 		writeActiveTeam(ctx.cwd, createdName);
-		ctx.ui.notify(`已创建并切换到团队「${createdName}」（日志目录：${createdPaths.logs}）`, "info");
+		ctx.ui.notify(
+			tr(lang, `Created and switched to team "${createdName}" (logs: ${createdPaths.logs})`, `已创建并切换到团队「${createdName}」（日志目录：${createdPaths.logs}）`),
+			"info",
+		);
 		return;
 	}
 
 	if (action === "use" || action === "switch") {
 		const rawName = rest[1];
 		if (!rawName) {
-			ctx.ui.notify(TEAM_USAGE, "warning");
+			ctx.ui.notify(teamUsage(lang), "warning");
 			return;
 		}
 		let target: string;
@@ -907,7 +1140,10 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		if (!teamExists(ctx.cwd, target)) {
-			ctx.ui.notify(`团队「${target}」不存在，可先用 /steward team create ${target} 创建`, "warning");
+			ctx.ui.notify(
+			tr(lang, `Team "${target}" does not exist; create it with /steward team create ${target}`, `团队「${target}」不存在，可先用 /steward team create ${target} 创建`),
+			"warning",
+		);
 			return;
 		}
 		if (deps.switchTeam) {
@@ -916,7 +1152,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		writeActiveTeam(ctx.cwd, target);
-		ctx.ui.notify(`已切换到团队「${target}」`, "info");
+		ctx.ui.notify(tr(lang, `Switched to team "${target}"`, `已切换到团队「${target}」`), "info");
 		return;
 	}
 
@@ -925,24 +1161,35 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		const force = args.some((arg) => arg === "--force" || arg === "-f");
 		const rawName = args.find((arg) => !arg.startsWith("-"));
 		if (!rawName) {
-			ctx.ui.notify(TEAM_USAGE, "warning");
+			ctx.ui.notify(teamUsage(lang), "warning");
 			return;
 		}
 		let target: string;
 		try {
 			target = assertNamedTeam(rawName);
 		} catch (error) {
-			ctx.ui.notify(`${(error as Error).message}（如需清空 default 请用 /steward team clear default）`, "error");
+			ctx.ui.notify(
+				tr(
+					lang,
+					`${(error as Error).message} (to wipe default use /steward team clear default)`,
+					`${(error as Error).message}（如需清空 default 请用 /steward team clear default）`,
+				),
+				"error",
+			);
 			return;
 		}
 		if (!teamExists(ctx.cwd, target)) {
-			ctx.ui.notify(`团队「${target}」不存在`, "warning");
+			ctx.ui.notify(tr(lang, `Team "${target}" does not exist`, `团队「${target}」不存在`), "warning");
 			return;
 		}
 		const artifacts = worktreeArtifacts(ctx.cwd, target);
 		if (!force && artifacts.length > 0) {
 			ctx.ui.notify(
-				`团队「${target}」存在 ${artifacts.length} 项待处理隔离目录，请先切换到该团队验收/清理，或加 --force 强制删除。`,
+				tr(
+					lang,
+					`Team "${target}" has ${artifacts.length} isolated worktree item(s) awaiting review; switch to that team to settle them first, or add --force.`,
+					`团队「${target}」存在 ${artifacts.length} 项待处理隔离目录，请先切换到该团队验收/清理，或加 --force 强制删除。`,
+				),
 				"warning",
 			);
 			return;
@@ -950,12 +1197,18 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		const paths = stewardPaths(ctx.cwd, target);
 		const ok = await withDialogGuard(() =>
 			ctx.ui.confirm(
-				force && artifacts.length > 0 ? `强制删除团队「${target}」及隔离目录？` : `删除团队「${target}」？`,
-				`将永久删除 ${paths.root}（包含该团队的成员、会话、独立日志与任务记录${target === current ? "；删除后自动切回 default" : ""}）。`,
+				force && artifacts.length > 0
+					? tr(lang, `Force-delete team "${target}" and its isolated worktrees?`, `强制删除团队「${target}」及隔离目录？`)
+					: tr(lang, `Delete team "${target}"?`, `删除团队「${target}」？`),
+				tr(
+					lang,
+					`This permanently deletes ${paths.root} (that team's members, sessions, separate logs and task records${target === current ? "; you will be switched back to default" : ""}).`,
+					`将永久删除 ${paths.root}（包含该团队的成员、会话、独立日志与任务记录${target === current ? "；删除后自动切回 default" : ""}）。`,
+				),
 			),
 		);
 		if (!ok) {
-			ctx.ui.notify("已取消，未删除任何团队", "info");
+			ctx.ui.notify(tr(lang, "Cancelled; no team was deleted", "已取消，未删除任何团队"), "info");
 			return;
 		}
 		try {
@@ -965,7 +1218,10 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 						? await runtime.settleAllWorktrees({ force: true })
 						: runtime.discardAllWorktrees({ force: true });
 					if (!dropped.ok) {
-						ctx.ui.notify(`强制清理隔离目录失败：${dropped.message}`, "error");
+						ctx.ui.notify(
+							tr(lang, `Failed to force-clean isolated worktrees: ${dropped.message}`, `强制清理隔离目录失败：${dropped.message}`),
+							"error",
+						);
 						return;
 					}
 				}
@@ -980,7 +1236,14 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				for (const record of records) {
 					const removed = removeWorktree(record, { force: true, teamName: target });
 					if (!removed.ok) {
-						ctx.ui.notify(`强制清理隔离目录 ${record.taskId} 失败：${removed.reason ?? "未知错误"}`, "error");
+						ctx.ui.notify(
+							tr(
+								lang,
+								`Failed to force-clean isolated worktree ${record.taskId}: ${removed.reason ?? "unknown error"}`,
+								`强制清理隔离目录 ${record.taskId} 失败：${removed.reason ?? "未知错误"}`,
+							),
+							"error",
+						);
 						return;
 					}
 				}
@@ -989,20 +1252,20 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			}
 			deleteTeamState(ctx.cwd, target);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, target, { force });
-			const branchNote = formatTeamBranchCleanupNote(branchClean);
+			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 			ctx.ui.notify(
 				target === current
-					? `已删除团队「${target}」${branchNote}，当前已切回「${DEFAULT_TEAM}」`
-					: `已删除团队「${target}」${branchNote}`,
+					? tr(lang, `Deleted team "${target}"${branchNote}; switched back to "${DEFAULT_TEAM}"`, `已删除团队「${target}」${branchNote}，当前已切回「${DEFAULT_TEAM}」`)
+					: tr(lang, `Deleted team "${target}"${branchNote}`, `已删除团队「${target}」${branchNote}`),
 				"info",
 			);
 		} catch (error) {
-			ctx.ui.notify(`删除团队失败：${(error as Error).message}`, "error");
+			ctx.ui.notify(tr(lang, `Failed to delete the team: ${(error as Error).message}`, `删除团队失败：${(error as Error).message}`), "error");
 		}
 		return;
 	}
 
-	ctx.ui.notify(TEAM_USAGE, "warning");
+	ctx.ui.notify(teamUsage(lang), "warning");
 }
 
 function stripMatchingQuotes(value: string): string {
@@ -1015,7 +1278,7 @@ function stripMatchingQuotes(value: string): string {
 	return value.trim();
 }
 
-export function parseWorktreeMergeArgs(args: readonly string[]): {
+export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
 	taskId?: string;
 	strategy?: "squash" | "no-ff";
 	message?: string;
@@ -1026,7 +1289,9 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 	let message: string | undefined;
 	const setStrategy = (next: "squash" | "no-ff"): string | undefined => {
 		// 两个旗标同时出现时以前是「后写的静默胜出」：用户以为拿到了三路合并，实际可能被压成单条。
-		if (strategy && strategy !== next) return "--squash 与 --no-ff 只能二选一，不能同时指定（请去掉一个）";
+		if (strategy && strategy !== next) {
+		return tr(lang, "--squash and --no-ff are mutually exclusive; drop one of them", "--squash 与 --no-ff 只能二选一，不能同时指定（请去掉一个）");
+	}
 		strategy = next;
 		return undefined;
 	};
@@ -1050,33 +1315,47 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 			// 把 `-m msg t-xxx` 的 taskId 也吞成了提交说明，任务编号随之丢失。
 			const first = args[i + 1];
 			if (first === undefined || isOptionToken(first)) {
-				return { error: "-m / --message 需要提供提交说明（多词消息请用引号括起来）" };
+				return { error: tr(lang, "-m / --message needs a commit message (quote multi-word messages)", "-m / --message 需要提供提交说明（多词消息请用引号括起来）") };
 			}
 			let raw = args[++i]!;
 			const quote = raw.startsWith('"') ? '"' : raw.startsWith("'") ? "'" : undefined;
 			if (quote) {
 				while (!(raw.length >= 2 && raw.endsWith(quote))) {
 					const piece = args[i + 1];
-					if (piece === undefined || isOptionToken(piece)) return { error: `-m / --message 的引号未闭合：${raw}` };
+					if (piece === undefined || isOptionToken(piece)) {
+					return { error: tr(lang, `unclosed quote in -m / --message: ${raw}`, `-m / --message 的引号未闭合：${raw}`) };
+				}
 					raw += ` ${args[++i]!}`;
 				}
 			}
 			const joined = stripMatchingQuotes(raw);
-			if (!joined) return { error: "-m / --message 需要提供非空提交说明" };
+			if (!joined) return { error: tr(lang, "-m / --message needs a non-empty commit message", "-m / --message 需要提供非空提交说明") };
 			message = joined;
 			continue;
 		}
 		if (token.startsWith("--message=")) {
 			const val = stripMatchingQuotes(token.slice("--message=".length));
-			if (!val) return { error: "--message= 需要提供非空提交说明" };
+			if (!val) return { error: tr(lang, "--message= needs a non-empty commit message", "--message= 需要提供非空提交说明") };
 			message = val;
 			continue;
 		}
 		if (token.startsWith("-")) {
-			return { error: `不认识的合并选项：${token}（支持 --squash、--no-ff、-m <提交说明>）` };
+			return {
+				error: tr(
+					lang,
+					`Unknown merge option: ${token} (supported: --squash, --no-ff, -m <message>)`,
+					`不认识的合并选项：${token}（支持 --squash、--no-ff、-m <提交说明>）`,
+				),
+			};
 		}
 		if (taskId) {
-			return { error: `merge 一次只能处理一个任务编号（收到 ${taskId} 与 ${token}）：多词提交说明请用引号括起来（-m "..."）` };
+			return {
+				error: tr(
+					lang,
+					`merge handles one task id at a time (got ${taskId} and ${token}); quote multi-word messages (-m "...")`,
+					`merge 一次只能处理一个任务编号（收到 ${taskId} 与 ${token}）：多词提交说明请用引号括起来（-m "..."）`,
+				),
+			};
 		}
 		taskId = token;
 	}
@@ -1087,7 +1366,7 @@ export function parseWorktreeMergeArgs(args: readonly string[]): {
 	};
 }
 
-export function parseWorktreeDropArgs(args: readonly string[]): {
+export function parseWorktreeDropArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
 	taskId?: string;
 	all?: boolean;
 	force: boolean;
@@ -1106,18 +1385,40 @@ export function parseWorktreeDropArgs(args: readonly string[]): {
 			continue;
 		}
 		if (token.startsWith("-")) {
-			return { force, all, error: `用法：drop [--force] <taskId> 或 drop --all；不认识的丢弃选项：${token}` };
+			return {
+				force,
+				all,
+				error: tr(
+					lang,
+					`Usage: drop [--force] <taskId> or drop --all; unknown drop option: ${token}`,
+					`用法：drop [--force] <taskId> 或 drop --all；不认识的丢弃选项：${token}`,
+				),
+			};
 		}
 		if (taskId) {
-			return { force, all, error: `用法：drop 一次只能丢弃一个任务编号（收到 ${taskId} 与 ${token}）；批量请用 drop --all` };
+			return {
+				force,
+				all,
+				error: tr(
+					lang,
+					`Usage: drop handles one task id at a time (got ${taskId} and ${token}); use drop --all for batches`,
+					`用法：drop 一次只能丢弃一个任务编号（收到 ${taskId} 与 ${token}）；批量请用 drop --all`,
+				),
+			};
 		}
 		taskId = token;
 	}
-	if (all && taskId) return { force, all, error: `用法：--all 不能与任务编号 ${taskId} 同时使用` };
+	if (all && taskId) {
+		return {
+			force,
+			all,
+			error: tr(lang, `Usage: --all cannot be combined with task id ${taskId}`, `用法：--all 不能与任务编号 ${taskId} 同时使用`),
+		};
+	}
 	return { taskId, all, force };
 }
 
-export function parseWorktreePruneArgs(args: readonly string[]): {
+export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
 	allTeams: boolean;
 	includeSquashed: boolean;
 	dryRun: boolean;
@@ -1143,7 +1444,11 @@ export function parseWorktreePruneArgs(args: readonly string[]): {
 			allTeams,
 			includeSquashed,
 			dryRun,
-			error: `用法：/steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；不认识的选项：${token}`,
+			error: tr(
+				lang,
+				`Usage: /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]; unknown option: ${token}`,
+				`用法：/steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；不认识的选项：${token}`,
+			),
 		};
 	}
 	return { allTeams, includeSquashed, dryRun };
@@ -1151,18 +1456,19 @@ export function parseWorktreePruneArgs(args: readonly string[]): {
 
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
+	const lang = langOf(deps);
 	const action = rest[0];
-	const mergeParsed = action === "merge" ? parseWorktreeMergeArgs(rest.slice(1)) : undefined;
+	const mergeParsed = action === "merge" ? parseWorktreeMergeArgs(rest.slice(1), lang) : undefined;
 	if (mergeParsed?.error) {
 		ctx.ui.notify(mergeParsed.error, "warning");
 		return;
 	}
-	const dropParsed = action === "drop" ? parseWorktreeDropArgs(rest.slice(1)) : undefined;
+	const dropParsed = action === "drop" ? parseWorktreeDropArgs(rest.slice(1), lang) : undefined;
 	if (dropParsed?.error) {
 		ctx.ui.notify(dropParsed.error, "warning");
 		return;
 	}
-	const pruneParsed = action === "prune" ? parseWorktreePruneArgs(rest.slice(1)) : undefined;
+	const pruneParsed = action === "prune" ? parseWorktreePruneArgs(rest.slice(1), lang) : undefined;
 	if (pruneParsed?.error) {
 		ctx.ui.notify(pruneParsed.error, "warning");
 		return;
@@ -1172,11 +1478,23 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const records = runtime.worktreeList();
 		ctx.ui.notify(
 			records.length === 0
-				? "没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑"
+				? tr(
+					lang,
+					"No isolated tasks: temp worktrees are only created for parallel writes; serial runs and non-git repos stay in the main directory",
+					"没有隔离中的任务：并行写才会建临时 worktree，串行/非 git 仓库一直在主目录跑",
+				)
 				: [
-					`共 ${records.length} 个隔离目录：`,
-					...records.map((r) => `${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`),
-					"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；批量丢弃用 /steward worktree drop --all",
+					tr(lang, `${records.length} isolated worktree(s):`, `共 ${records.length} 个隔离目录：`),
+					...records.map((r) => tr(
+						lang,
+						`${r.taskId}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${r.path}`,
+						`${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`,
+					)),
+					tr(
+						lang,
+						"Tip: handle one with /steward worktree show|merge|drop <taskId>; safely clean stale entries with /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]; discard in bulk with /steward worktree drop --all",
+						"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；批量丢弃用 /steward worktree drop --all",
+					),
 				].join("\n"),
 			"info",
 		);
@@ -1184,7 +1502,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	}
 	if (action === "prune") {
 		if (!runtime.pruneWorktrees) {
-			ctx.ui.notify("当前运行时不支持 worktree prune", "warning");
+			ctx.ui.notify(tr(lang, "This runtime does not support worktree prune", "当前运行时不支持 worktree prune"), "warning");
 			return;
 		}
 		const result = runtime.pruneWorktrees({
@@ -1201,13 +1519,20 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const records = runtime.worktreeList();
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
 		if (records.length === 0 && artifacts.length === 0) {
-			ctx.ui.notify("没有待清理的隔离目录", "info");
+			ctx.ui.notify(tr(lang, "No isolated worktrees to clean up", "没有待清理的隔离目录"), "info");
 			return;
 		}
 		const count = Math.max(records.length, artifacts.length);
-		const ok = await ctx.ui.confirm("批量丢弃隔离目录", `将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`);
+		const ok = await ctx.ui.confirm(
+			tr(lang, "Discard all isolated worktrees", "批量丢弃隔离目录"),
+			tr(
+				lang,
+				`This force-discards all ${count} isolated worktree/index item(s) and steward/* temp branches; unmerged changes will be lost. Continue?`,
+				`将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`,
+			),
+		);
 		if (!ok) {
-			ctx.ui.notify("已取消", "info");
+			ctx.ui.notify(tr(lang, "Cancelled", "已取消"), "info");
 			return;
 		}
 		const result = runtime.settleAllWorktrees
@@ -1219,8 +1544,16 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	if (!taskId) {
 		ctx.ui.notify(
 			action === "merge"
-				? '用法：/steward worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）'
-				: "用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+				? tr(
+					lang,
+					'Usage: /steward worktree merge <taskId> [--squash|--no-ff] [-m "message"] (a task id is still required when only -m is given)',
+					'用法：/steward worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）',
+				)
+				: tr(
+					lang,
+					"Usage: /steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+					"用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+				),
 			"warning",
 		);
 		return;
@@ -1245,19 +1578,34 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const nestedTarget = targetPlan?.ok === true && targetPlan.plan.isNested;
 		const verb =
 			action === "merge"
-				? `合并回登记的基线分支${
-					strategy === "no-ff"
-						? "（--no-ff 保留分支合并提交）"
-						: strategy === "squash"
-							? "（--squash 压缩为单条线性提交）"
-							: nestedTarget
-								? "（嵌套部门目标默认 --no-ff 三路合并保基线）"
-								: "（根主分支默认 squash 线性单提交）"
-				}`
-				: "丢弃（改动不要了）";
-		const ok = await ctx.ui.confirm("处理隔离任务", `任务 ${taskId}：${verb}？`);
+				? tr(
+					lang,
+					`merge back into the registered base branch${
+						strategy === "no-ff"
+							? " (--no-ff keeps the branch merge commit)"
+							: strategy === "squash"
+								? " (--squash compacts into a single linear commit)"
+								: nestedTarget
+									? " (nested department targets default to a --no-ff three-way merge that preserves the base)"
+									: " (root main branch defaults to squash — a single linear commit)"
+					}`,
+					`合并回登记的基线分支${
+						strategy === "no-ff"
+							? "（--no-ff 保留分支合并提交）"
+							: strategy === "squash"
+								? "（--squash 压缩为单条线性提交）"
+								: nestedTarget
+									? "（嵌套部门目标默认 --no-ff 三路合并保基线）"
+									: "（根主分支默认 squash 线性单提交）"
+					}`,
+				)
+				: tr(lang, "discard (the changes are no longer wanted)", "丢弃（改动不要了）");
+		const ok = await ctx.ui.confirm(
+			tr(lang, "Handle isolated task", "处理隔离任务"),
+			tr(lang, `Task ${taskId}: ${verb}?`, `任务 ${taskId}：${verb}？`),
+		);
 		if (!ok) {
-			ctx.ui.notify("已取消", "info");
+			ctx.ui.notify(tr(lang, "Cancelled", "已取消"), "info");
 			return;
 		}
 		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
@@ -1275,19 +1623,30 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		return;
 	}
-	ctx.ui.notify(`不认识的子命令：worktree ${action}`, "warning");
+	ctx.ui.notify(
+		tr(lang, `Unknown subcommand: worktree ${action}`, `不认识的子命令：worktree ${action}`),
+		"warning",
+	);
 }
 
 export function handleSwitchCommand(restText: string, deps: StewardCommandDeps): void {
 	const { runtime, ui, ctx } = deps;
+	const lang = langOf(deps);
 	const want = restText.trim();
 	let target = want;
 	if (!want) {
 		const rows = runtime.lines();
 		const current = runtime.focus;
 		const who = rows.find((row) => row.name === current)?.codename ?? current ?? "boss";
-		const body = renderRoster(rows, current, runtime.departmentLines?.());
-		ctx.ui.notify([`对话对象：${who}`, ...body, "用法：/steward switch <编号|代号|name|boss>"].join("\n"), "info");
+		const body = renderRoster(rows, current, runtime.departmentLines?.(), lang);
+		ctx.ui.notify(
+			[
+				tr(lang, `Talking to: ${who}`, `对话对象：${who}`),
+				...body,
+				tr(lang, "Usage: /steward switch <number|codename|name|boss>", "用法：/steward switch <编号|代号|name|boss>"),
+			].join("\n"),
+			"info",
+		);
 		return;
 	}
 	if (/^\d+$/.test(want) || want.startsWith("name:")) {
@@ -1299,7 +1658,12 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		const exact = want.startsWith("name:");
 		const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
 		if (!selected) {
-			ctx.ui.notify(exact ? `没有这个成员：${want.slice(5)}` : `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`, "error");
+			ctx.ui.notify(
+				exact
+					? tr(lang, `No such member: ${want.slice(5)}`, `没有这个成员：${want.slice(5)}`)
+					: tr(lang, `No member with number ${want}; run /steward status to see the current numbers.`, `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`),
+				"error",
+			);
 			return;
 		}
 		target = selected.member.name;
@@ -1312,8 +1676,12 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 	ui.refresh();
 	ctx.ui.notify(
 		result.who === "boss"
-			? "回到 boss：之后输入直接给老板"
-			: `现在直接和 ${result.who} 说话；boss 仍在后台收报告。/steward switch boss 回到老板`,
+			? tr(lang, "Back to boss: your input now goes straight to the boss", "回到 boss：之后输入直接给老板")
+			: tr(
+				lang,
+				`You are now talking directly to ${result.who}; boss keeps collecting reports in the background. /steward switch boss goes back to the boss`,
+				`现在直接和 ${result.who} 说话；boss 仍在后台收报告。/steward switch boss 回到老板`,
+			),
 		"info",
 	);
 }

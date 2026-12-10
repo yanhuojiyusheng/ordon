@@ -720,6 +720,8 @@ it("兜底：坏 team.json 下真实 `/steward switch boss` 仍能切回 boss �
 	const fx = await brokenTeamFixture("panel-switch-back", { focus: "w1" });
 	try {
 		expect(fx.runtime.focus, "夹具应已聚焦成员").toBe("w1");
+		// 中文逐字回归：本例断言的「回到 boss」是 zh 文案，夹具显式切到 zh（默认 en 另有覆盖）。
+		(fx.runtime.config as { language?: string }).language = "zh";
 		const notices: Array<[string | undefined, string]> = [];
 		let refreshed = 0;
 		const deps = {

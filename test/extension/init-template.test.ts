@@ -41,7 +41,7 @@ vi.mock("node:fs", async (importOriginal) => {
 
 /** 仅 `init` 子命令用到的依赖子集；其余字段本用例不触达，故整体断言成 `StewardCommandDeps`。 */
 interface InitDepsDouble {
-	runtime: { paths: { teamName: string } };
+	runtime: { paths: { teamName: string }; config: { language: "zh" | "en" } };
 	ui: { enter(): void; attach(): void; exit(): void; refresh(): void };
 	ctx: { cwd: string; ui: { notify(text: string, level: string): void; confirm(): Promise<boolean> } };
 	resetAll(): void;
@@ -49,9 +49,9 @@ interface InitDepsDouble {
 }
 
 /** 造一份 init 用的最小依赖：通知收进 `notices`，UI 全为无副作用桩。 */
-function initDeps(dir: string, notices: Array<{ text: string; level: string }>): StewardCommandDeps {
+function initDeps(dir: string, notices: Array<{ text: string; level: string }>, language: "zh" | "en" = "zh"): StewardCommandDeps {
 	const double: InitDepsDouble = {
-		runtime: { paths: { teamName: "default" } },
+		runtime: { paths: { teamName: "default" }, config: { language } },
 		ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
 		ctx: {
 			cwd: dir,
@@ -215,3 +215,29 @@ async function runRaceProbes(env: Record<string, string>): Promise<{ results: st
 	const [one, two] = await Promise.all([first.done, second.done]);
 	return { results: [one.stdout.trim(), two.stdout.trim()], exits: [one.code, two.code] };
 }
+
+it("命令：默认语言（未配置 language）下 init 的中文夹具行为等价且未新增文案", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-init-en-"));
+	try {
+		const paths = stewardPaths(dir);
+		const file = join(paths.agents, "boss.md");
+		const notices: Array<{ text: string; level: string }> = [];
+		// 夹具不传 language → 走默认 en；init 的告警文案由 steward.ts:485 提供（本批不改），故只验行为等价。
+		const deps = initDeps(dir, notices, "en");
+
+		await runStewardCommand("init", deps);
+		expect(existsSync(file), `en 默认下 init 应创建 ${file}`).toBeTruthy();
+
+		writeFileSync(file, "自定义模板\n", "utf8");
+		await runStewardCommand("init", deps);
+		expect(readFileSync(file, "utf8"), "en 默认下 init 仍必须保留已有自定义模板").toBe("自定义模板\n");
+		expect(notices.at(-1)?.level, `en 默认下已存在仍应告警：${JSON.stringify(notices.at(-1))}`).toBe("warning");
+		// 未新增英文/混合文案：通知正文与 zh 夹具逐字相同（同一来源字符串）。
+		const zhNotices: Array<{ text: string; level: string }> = [];
+		const zhDeps = initDeps(dir, zhNotices, "zh");
+		await runStewardCommand("init", zhDeps);
+		expect(zhNotices.at(-1)?.text, "en 与 zh 的 init 告警正文应同源逐字一致").toBe(notices.at(-1)?.text);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
