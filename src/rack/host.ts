@@ -58,10 +58,10 @@ export interface TimeoutDiagnostic {
 }
 
 /**
- * 一条活的真实结局（报告 H4）。
+ * A live assignment's real outcome (report H4).
  *
- * 以前 `insertAndWait` 只返回一个 string，于是「rack 报失败」「超时」「模型没说话」
- * 全都被折叠成空串，报告里一律写 `status: done`。现在把三种情况分开。
+ * `insertAndWait` used to return just one string, so "rack reported failure", "timeout" and "the model said nothing"
+ * all collapsed into an empty string, and reports uniformly said `status: done`. Now the three cases are distinguished.
  */
 export interface TaskOutcome {
 	/** done：拿到真实正文；unknown：跑完了但没有正文；failed：rack 报错或等待超时。 */
@@ -80,8 +80,8 @@ export interface HostOptions {
 	rackSize: number;
 	sessionsDir: string;
 	/**
-	 * `.pi/steward` 的真实路径。下发到成员侧用于直接定位任务账本；
-	 * 不传时成员侧只能从 sessionFile 反推，分目录布局会反推错一层。
+	 * The real path of `.pi/steward`; passed down to the member side so it can locate the task ledger directly.
+	 * When omitted, the member side can only infer it from sessionFile, and a split-directory layout infers one level wrong.
 	 */
 	stewardRoot?: string;
 	/** 是否为成员会话注册并激活 codemode 工具（默认 true）。 */
@@ -106,16 +106,16 @@ interface MemberDirectory {
 }
 
 /**
- * 重拉的退避参数。
+ * Respawn backoff parameters.
  *
- * 为什么是这几个数：
- * - 首次退出**不延迟**（见 `respawn()`）：崩溃自愈是常态，成员第一次摔倒必须立刻拉起来，
- *   否则 900s 的任务会因为这个退避慢上半拍。
- * - 连续失败才等：200ms → 400ms → 800ms → 1.6s → 3.2s（封顶 5s）。5 次连续失败合计约 6 秒，
- *   比原来的「3 秒 106 次」低两个数量级，足够让「入口坏了 / cwd 不可用」这种必然失败不再
- *   打满 CPU，又不至于让偶发的两次连崩等到肉眼可见。
- * - 上限 5 次：再多就是在对着一台必然起不来的环境刷日志；到顶后交给上层（`fireCrash`
- *   把成员标 dead），下一次真实的 `prompt`/`ensureMember` 会重新开一轮。
+ * Why these numbers:
+ * - The first exit is **not delayed** (see `respawn()`): crash self-healing is the norm, and a member's first fall must be lifted at once,
+ *   otherwise a 900s task would be half a beat slower just because of this backoff.
+ * - Only consecutive failures wait: 200ms → 400ms → 800ms → 1.6s → 3.2s (capped at 5s). Five consecutive failures add up to about 6 seconds,
+ *   two orders of magnitude below the old "106 times in 3 seconds", enough that an inevitable failure ("entry broken / cwd unusable") no longer
+ *   maxes out the CPU, without making two occasional consecutive crashes wait visibly long.
+ * - Cap at 5 attempts: more than that is just logging against an environment that can never come up; once the cap is hit it is handed to the upper layer (`fireCrash`
+ *   marks the member dead), and the next real `prompt`/`ensureMember` opens a fresh round.
  */
 const RESPAWN_BASE_DELAY_MS = 200;
 const RESPAWN_MAX_DELAY_MS = 5_000;
@@ -127,38 +127,38 @@ const RESPAWN_HEALTHY_MS = 10_000;
 const NO_TYPESCRIPT_ERROR = "ERR_NO_TYPESCRIPT";
 
 /**
- * Node 自己报「没编译 TS 擦除」时的**完整一行**，必须逐字相等才算证据。
+ * The **complete line** Node itself prints when it reports "no compiled TS stripping"; only a byte-for-byte match counts as evidence.
  *
- * 只认片段（`[ERR_NO_TYPESCRIPT]` 或 `new ERR_NO_TYPESCRIPT()`）不行：普通运行错误的 stderr
- * 里随手提一句（`open '/tmp/.../ERR_NO_TYPESCRIPT'`、`test harness: [ERR_NO_TYPESCRIPT] ignored`）
- * 就会被当成「本机没编译 TS 擦除」而永久停掉重拉 —— 明明重启一次就好的偶发失败，变成再也起不来。
- * 发行版 Node v22.22.1 实测原文即这一行（前一行是 `throw tsError;`，后接堆栈）。
+ * Matching a fragment (`[ERR_NO_TYPESCRIPT]` or `new ERR_NO_TYPESCRIPT()`) is not enough: an ordinary runtime error's stderr
+ * that merely mentions it (`open '/tmp/.../ERR_NO_TYPESCRIPT'`, `test harness: [ERR_NO_TYPESCRIPT] ignored`)
+ * would be taken as "this machine lacks compiled TS stripping" and permanently stop respawning — turning an occasional failure a restart would fix into one that never comes back.
+ * The exact text below is what distro Node v22.22.1 actually prints (the preceding line is `throw tsError;`, followed by the stack).
  */
 const NO_TYPESCRIPT_LINE = `Error [${NO_TYPESCRIPT_ERROR}]: Node.js is not compiled with TypeScript support`;
 
 /**
- * 启动源码 rack 所需的能力，导出给单测构造夹具（`node_use_amaro` 是编译期常量，本机改不了）。
+ * Capabilities needed to start a source rack, exported so unit tests can build fixtures (`node_use_amaro` is a compile-time constant that cannot be changed on this machine).
  *
- * - `isSourceEntry`：同目录有 `rack.ts` 就是源码直跑，只有编译产物才需要额外能力；
- * - `typescriptSupported`：只看构建期的 `node_use_amaro`。**不能**用
- *   `process.features.typescript`：官方 Node 父进程带 `--no-experimental-strip-types` 时它是
- *   `false`，但子进程显式加 `--experimental-strip-types` 仍能跑，按它判会误伤正常环境。
+ * - `isSourceEntry`: a sibling `rack.ts` means a source run; only compiled output needs extra capabilities.
+ * - `typescriptSupported`: looks only at build-time `node_use_amaro`. It **must not** use
+ *   `process.features.typescript`: it is `false` when the official Node parent carries `--no-experimental-strip-types`,
+ *   yet a child explicitly adding `--experimental-strip-types` still runs; judging by it would break healthy environments.
  */
 export const rackRuntime = {
 	isSourceEntry(dir: string = import.meta.dirname): boolean {
 		return existsSync(join(dir, "rack.ts"));
 	},
 	typescriptSupported(config: { variables?: Record<string, unknown> } = process.config): boolean {
-		// 只有构建期明确关掉才算不支持；字段缺失时交给子进程自己报错，不预先拒绝新版本 Node。
+		// Only an explicit build-time "off" counts as unsupported; a missing field is left to the child to report, never pre-rejecting a newer Node.
 		return config?.variables?.["node_use_amaro"] !== false;
 	},
 };
 
 /**
- * 环境缺 TypeScript 擦除时给用户的可操作提示（不贴堆栈，只讲怎么修）。
+ * Actionable hint for the user when the environment lacks TypeScript stripping (no stack, only how to fix it).
  *
- * `reason` 由调用方给出**已核实**的原因：只有构建期字段真读到 `false` 才能说
- * `node_use_amaro=false`；靠子进程报错行判出来的情形字段可能根本没读到，不能编造它的值。
+ * `reason` is a **verified** cause supplied by the caller: only when the build-time field really read `false` may it say
+ * `node_use_amaro=false`; when the cause is inferred from a child's error line the field may never have been read, so its value must not be invented.
  */
 export function typeScriptEnvironmentHint(reason: BilingualText = ENV_HINT_DEFAULT, lang?: StewardLanguage): string {
 	return pickLang(lang, {
@@ -270,11 +270,11 @@ function langAt(stewardRoot: string | undefined, cwd: string): StewardLanguage {
 }
 
 /**
- * host.ts 的人类可见文案清单（en/zh 两版）。
+ * The list of host.ts human-visible texts (en/zh versions).
  *
- * 口径：zh 一律取迁移前 `e594474:src/rack/host.ts` 的原文逐字，en 是现行英文，`lang` 缺省按 en。
- * 模型可见的 RPC 回执（`replyMemberRpc` 的 `text`）**不在本表**，仍为英文单语。
- * 抽成表是为了让测试能逐条覆盖「en 零 CJK + zh 与原文逐字一致」。
+ * Convention: zh is always verbatim from `e594474:src/rack/host.ts` before the migration, en is the current English, and a missing `lang` means en.
+ * Model-visible RPC receipts (`replyMemberRpc`'s `text`) are **not** in this table and stay English-only.
+ * The table exists so tests can cover "en has zero CJK + zh matches the original verbatim" entry by entry.
  */
 export const HOST_HUMAN_TEXT = {
 	typeScriptEnvironmentHint,
@@ -292,10 +292,10 @@ export const HOST_HUMAN_TEXT = {
 } as const;
 
 /**
- * 子进程是否真的因「本机 Node 缺 TypeScript 擦除」而退出（这类失败重拉多少次都一样）。
+ * Whether the child really exited because "this machine's Node lacks TypeScript stripping" (this kind of failure is identical no matter how often it is respawned).
  *
- * 两条同时成立才算：**非零退出** + stderr 里有一行与 `NO_TYPESCRIPT_LINE` 逐字相等。
- * 成功进程的启动提示、路径、夹具日志里提一句同样的话都不算证据。
+ * Both must hold: **non-zero exit** + one stderr line byte-for-byte equal to `NO_TYPESCRIPT_LINE`.
+ * A successful process's startup hint, a path, or a fixture log merely mentioning the same line does not count as evidence.
  */
 function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null | undefined): boolean {
 	if (exitCode === 0 || exitCode === null || exitCode === undefined) return false;
@@ -303,10 +303,10 @@ function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null |
 }
 
 /**
- * 为 rack 子进程构造环境变量：
- * Pi SDK 的 codemode 模块默认全局 `DEFAULT_MAX_CODEMODE_WORKERS = 2`（排队 60s 超时），
- * 但单个 rack 进程承载 `rackSize`（默认 6）名成员；未显式配置 `PI_CODEMODE_MAX_WORKERS` 时
- * 自动按 `max(2, rackSize)` 透传，避免同 rack 并发跑慢脚本互相饿死。
+ * Build the environment variables for the rack child process:
+ * The Pi SDK's codemode module defaults to a global `DEFAULT_MAX_CODEMODE_WORKERS = 2` (queueing times out after 60s),
+ * but a single rack process hosts `rackSize` (6 by default) members; when `PI_CODEMODE_MAX_WORKERS` is not explicitly configured,
+ * automatically pass through `max(2, rackSize)` so concurrent slow scripts in one rack do not starve each other.
  */
 export function rackSpawnEnv(rackSize: number, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
@@ -317,7 +317,7 @@ export function rackSpawnEnv(rackSize: number, baseEnv: NodeJS.ProcessEnv = proc
 	return {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
-		// 防止 rack 子进程加载用户全局扩展时递归再次加载 pi-steward 自身。
+		// Prevent the rack child from recursively loading pi-steward itself when it loads user global extensions.
 		PI_STEWARD_IN_RACK: "1",
 	};
 }
@@ -414,11 +414,11 @@ export class RackProcess {
 	/** 崩溃前活着、需要在重拉后接回的成员；接回成功时通知上层「活过来了」。 */
 	private pendingRecover = new Set<string>();
 	/**
-	 * 已经代它报过崩溃的那一代 child（R-02）。
+	 * The child generation whose crash has already been reported on its behalf (R-02).
 	 *
-	 * 内部自杀（`reportCrashBeforeDeath`）在 SIGKILL 之前先报一次，等 node 派发 exit 时
-	 * 退出处理器不能再报一遍。报完即清，所以它只挡「同一代进程的同一次崩溃」，
-	 * 不会把后面真正的崩溃永久静音。
+	 * Internal suicide (`reportCrashBeforeDeath`) reports once before SIGKILL, and when node dispatches exit the handler
+	 * must not report again. It is cleared right after reporting, so it only blocks "the same crash of the same process generation"
+	 * and never permanently silences a real crash that follows.
 	 */
 	private announced: ChildProcess | undefined;
 	/** 连续重拉失败次数（R-01）：0 表示上一代活得够久、或还没崩过。 */
@@ -430,18 +430,18 @@ export class RackProcess {
 	/** 最近一次子进程崩溃时捕获到的 stderr 尾部（用于重拉耗尽时附带根因）。 */
 	private lastStderr = "";
 	/**
-	 * 环境本身缺 TypeScript 擦除时的可操作提示（非空即表示「重拉必然失败」）。
+	 * Actionable hint when the environment itself lacks TypeScript stripping (non-empty means "respawning is bound to fail").
 	 *
-	 * 发行版 Node（如 Debian/Ubuntu 的 /usr/bin/node）常在编译期关掉 Amaro，源码 rack 一起来就
-	 * `ERR_NO_TYPESCRIPT`。这不是偶发崩溃，退避重拉再多次也是同样的错误，只会刷满崩溃日志，
-	 * 所以记下原因后直接停手，让上层把成员标 dead、把提示原样交给用户。
+	 * Distro Node (e.g. Debian/Ubuntu's /usr/bin/node) often has Amaro off at build time, and a source rack hits
+	 * `ERR_NO_TYPESCRIPT` as soon as it starts. That is not an occasional crash: respawning with backoff yields the same error however many times, only filling the crash log,
+	 * so record the cause and stop, letting the upper layer mark the member dead and hand the hint to the user verbatim.
 	 */
 	private environmentFailure: string | undefined;
 	/**
-	 * 本代进程跑的是源码入口（`rack.ts`）还是编译产物（`rack.js`）。
+	 * Whether this process generation runs the source entry (`rack.ts`) or compiled output (`rack.js`).
 	 *
-	 * 只有源码直跑才可能撞上「本机 Node 没编译 TS 擦除」：编译产物压根不擦除类型，
-	 * 它的普通运行错误不该被当成环境不兼容而永久停掉重拉。
+	 * Only a source run can hit "this machine's Node lacks compiled TS stripping": compiled output never strips types,
+	 * so its ordinary runtime errors must not be treated as environment incompatibility and permanently stop respawning.
 	 */
 	private sourceEntry = false;
 
@@ -451,8 +451,8 @@ export class RackProcess {
 	/** 子进程的 Node 二进制（默认自身；单测可换成发行版 Node 做对照）。 */
 	private readonly execPath: string;
 	/**
-	 * 子进程入口覆盖（默认按 `rack.ts` / `rack.js` 自动选）。只给单测造夹具用：
-	 * 「编译版撞上普通错误」这类分支需要一个既有进程、又不依赖真实 rack 运行的入口。
+	 * Child entry override (auto-selected as `rack.ts` / `rack.js` by default). For unit-test fixtures only:
+	 * a branch like "the compiled build hits an ordinary error" needs an entry that is an existing process without depending on a real rack run.
 	 */
 	private readonly entryOverride: string | undefined;
 	/** `.pi/steward` 的真实路径（由池下发，成员侧 get_task 据此读账本）。 */
@@ -479,9 +479,9 @@ export class RackProcess {
 	}
 
 	/**
-	 * `options.execPath` 覆盖子进程用的 Node 二进制，只给单测对照用（真实运行永远是 process.execPath）：
-	 * 「编译版 rack 在发行版 Node 上照样能起」这条回归必须真用那个二进制，而不是 trust 能力判定。
-	 * `options.entry` 同理覆盖入口脚本，用来构造「编译版子进程报普通错误」的确定性夹具。
+	 * `options.execPath` overrides the Node binary used by the child, for unit-test comparison only (a real run always uses process.execPath):
+	 * the regression "a compiled rack still starts on distro Node" must really use that binary rather than trusting the capability check.
+	 * `options.entry` likewise overrides the entry script, to build a deterministic fixture for "a compiled child reports an ordinary error".
 	 */
 	constructor(
 		name: string,
@@ -576,31 +576,31 @@ export class RackProcess {
 		this.sessions.delete(member);
 		this.spawned.delete(member);
 		this.contexts.delete(member);
-		// 人已经不在这个 rack 了，别在重拉后还去接回它的会话。
+		// The person is no longer in this rack; do not reconnect their session after a respawn.
 		this.pendingRecover.delete(member);
 	}
 
 	/**
-	 * 拉起进程（惰性入口：`send()` 发现进程不在时走这里）。
+	 * Start the process (lazy entry: `send()` lands here when the process is gone).
 	 *
-	 * 调用方可能是前台的真实派活，也可能是重拉后的会话重放，两者都无法区分，
-	 * 所以**这里不动 `respawnFailures`**：连续失败的判据只看「上一代活了多少」
-	 * （`respawn()` 里按 `spawnedAt` 算），否则一次重拉就把计数清零，退避永远生效不了。
-	 * 「到上限后不再自动重试」也不会死锁：真实派活仍会走到这里立刻拉起一次。
+	 * The caller may be a real assignment from the foreground or a session replay after a respawn, and the two cannot be told apart,
+	 * so **`respawnFailures` is left untouched here**: consecutive failures are judged only by "how long the previous generation lived"
+	 * (computed from `spawnedAt` in `respawn()`), otherwise one respawn would reset the counter and the backoff would never take effect.
+	 * "No automatic retry once capped" also cannot deadlock: a real assignment still lands here and starts one immediately.
 	 */
 	private ensure(): void {
 		if (this.disposed) throw new Error(`rack ${this.name} is closed`);
 		if (this.isUp) return;
-		// 环境缺能力时只报一次：上一次抛出的提示已经交给上层，再刷也不会变好。
+		// Report only once when the environment lacks the capability: the previous hint was already handed up, and repeating it changes nothing.
 		if (this.environmentFailure) throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
-		// 真有一个进程要拉起来了：之前排队的退避重拉作废（否则起来后又多拉一个）。
+		// A process really is about to start: void the previously queued backoff respawn (otherwise one more would be started afterwards).
 		this.clearRespawnTimer();
-		// 源码运行时是 rack.ts；被 tsc 编过（单测/手工验证）时是 rack.js。
+		// A source run uses rack.ts; after being compiled by tsc (unit tests / manual checks) it is rack.js.
 		const dir = import.meta.dirname;
 		const source = rackRuntime.isSourceEntry(dir);
 		this.sourceEntry = source;
-		// 环境缺 TypeScript 擦除时，源码入口连 spawn 都不用试：先给出能照做的修法。
-		// 这里能说 `node_use_amaro=false`：`typescriptSupported()` 只在构建期字段真读到 false 时才否定。
+		// When the environment lacks TypeScript stripping, do not even try to spawn the source entry: give the fix that can actually be followed first.
+		// Here `node_use_amaro=false` may be said: `typescriptSupported()` only negates when the build-time field really read false.
 		if (source && !rackRuntime.typescriptSupported()) {
 			this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_BUILD, this.lang);
 			throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
@@ -610,8 +610,8 @@ export class RackProcess {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			env: rackSpawnEnv(this.rackSize),
-			// POSIX 下让每个 rack 成为独立进程组组长，强杀僵死 rack 时可按负 PID 回收整个进程树，
-			// 避免 worktree 内卡死的孙子 bash 成为孤儿进程继续占用目录或锁。
+			// On POSIX make each rack its own process-group leader, so a stuck rack can be reaped as a whole tree by negative PID,
+			// preventing a wedged grandchild bash inside a worktree from becoming an orphan that keeps occupying the directory or a lock.
 			...(process.platform !== "win32" ? { detached: true } : {}),
 		});
 		this.child = child;
@@ -642,30 +642,30 @@ export class RackProcess {
 				this.failAll(`rack ${this.name}: ${error.message}`);
 			}
 		});
-		// spawn 失败（cwd 不存在、node 起不来）时 node 只发 error + close，从不发 exit，
-		// 以前只在 exit 上做下线与重拉，这一代进程就成为「永不退出」的僵尸：不报崩溃、
-		// 不标 dead、退避也永远不生效（每次 send 都重新 spawn 一次，3 秒能刷上百次）。
-		// 所以 exit / close 统一收敛到同一个「这一代结束」处理器，且只结算一次。
+		// When spawn fails (cwd missing, node cannot start) node emits only error + close, never exit;
+		// since teardown and respawn were only done on exit, that generation became a zombie that "never exits": no crash reported,
+		// not marked dead, backoff never taking effect (it re-spawned on every send, hundreds of times in 3 seconds).
+		// So exit / close converge on the same "this generation is over" handler, and settle exactly once.
 		let settled = false;
 		let spawnError: Error | undefined;
 		let spawnLogFile: string | undefined;
 		const settle = (code: number | null, signal: NodeJS.Signals | null) => {
 			if (settled) return;
 			settled = true;
-			// 只有「当前这个」进程退出才清理；否则会误伤刚重拉起来的新进程。
+			// Only the exit of "the current" process triggers cleanup; otherwise a freshly respawned process would be hit by mistake.
 			if (this.child !== child) return;
 			if (this.disposed) return;
-			// 这一代已死，但组内孙进程（rack 拉起的 bash）可能还活着继续写同一 worktree：
-			// 结算时补一次组杀（负 PID），把孤儿一并回收；进程组已空时该调用无副作用。
+			// This generation is dead, but grandchildren in the group (bash started by the rack) may still be alive and writing the same worktree:
+			// settle with one extra group kill (negative PID) to reap the orphans too; the call is a no-op when the group is already empty.
 			this.killChildTree(child);
 			this.child = undefined;
-			// 上一代可能被 SIGKILL 截断在半行 JSON 上：不清缓冲的话，它在新进程首帧到达时
-			// 会拼成 `{...半行}{...first frame}`，JSON.parse 失败被静默丢弃，新代首帧凭空消失。
+			// The previous generation may have been cut off mid-JSON by SIGKILL: without clearing the buffer, it would be glued to
+			// `{...half line}{...first frame}` when the new process's first frame arrives, JSON.parse fails and it is silently dropped, making the new generation's first frame vanish.
 			this.buffer = "";
 			this.lastStderr = stderrTail;
-			// 子进程自己报「本机 Node 没编译 TypeScript 擦除」：记下原因并停止无谓重拉。
-			// 只在源码直跑、且**非零退出 + Node 完整报错行**时成立：编译版的普通错误、成功进程
-			// 启动提示里提到这个错误码，都必须照常重拉。字段值未必读到，提示不编造 `node_use_amaro`。
+			// The child itself reports "this machine's Node lacks compiled TypeScript stripping": record the cause and stop pointless respawning.
+			// It holds only for a source run with a **non-zero exit + Node's complete error line**: ordinary errors of the compiled build, or a startup hint of a successful process
+			// mentioning this error code, must all still respawn normally. The field value may not have been read, so the hint never invents `node_use_amaro`.
 			const unsupported = this.sourceEntry && typeScriptUnsupportedEvidence(stderrTail, code);
 			if (unsupported) this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_DEFAULT, this.lang);
 			const cwdNote = hintCwdNote(this.cwd, this.lang);
@@ -675,13 +675,13 @@ export class RackProcess {
 			const headline = spawnError ? undefined : extractErrorHeadline(stderrTail);
 			const wasSpawned = [...this.spawned];
 			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
-			// 环境不兼容时要让人看到「怎么修」，而不只是退出码与堆栈首行。
+			// When the environment is incompatible, users must see "how to fix it", not just the exit code and the first stack line.
 			const summary = unsupported
 				? hintCannotStart(this.name, this.environmentFailure ?? "", this.lang)
 				: headline
 					? `${baseReason}: ${headline}`
 					: baseReason;
-			// spawn 失败的崩溃日志 error 处理器已经写过一份，这里只引用同一个文件，别重复落盘。
+			// The spawn-failure crash log's error handler already wrote one; reference the same file here instead of writing another.
 			const logFile = spawnError
 				? spawnLogFile
 				: appendCrashLog({
@@ -696,37 +696,37 @@ export class RackProcess {
 					});
 			const reason = logFile ? hintCrashLogNote(summary, logFile, this.lang) : summary;
 			this.failAll(reason);
-			// 新进程对旧会话一无所知：作废本代 spawn 记录，稍后按 session 文件重放。
+			// The new process knows nothing about the old sessions: void this generation's spawn record and replay by session file later.
 			this.spawned.clear();
 			this.spawning.clear();
 			this.dead = true;
-			// 上一代崩溃时已经把「还活着、等着接回」的成员登在 pendingRecover 里。
-			// 紧接着的一代可能是 spawn 失败（cwd 不可用）而没 spawn 出任何人，
-			// 这时候**不能**用空的 wasSpawned 覆盖它：那些人还没恢复，重拉成功后
-			// 既不会重放会话，也不会发 recover 通知（成员永远停在“活过来但没回线”）。
+			// The previous generation's crash already registered members that are still alive and awaiting reconnection in pendingRecover.
+			// The immediately following generation may have failed to spawn (cwd unusable) and spawned nobody,
+			// in which case it **must not** be overwritten with an empty wasSpawned: those members are not recovered yet, and after a successful respawn
+			// their sessions would be neither replayed nor sent a recover notice (the member stays "alive but never back online" forever).
 			this.pendingRecover = new Set([...this.pendingRecover, ...wasSpawned]);
-			// 先报死（上层标记 dead、重派未完成的活），再立刻重拉并把会话接回来。
-			// 内部自杀（`reportCrashBeforeDeath`）已经代这一代报过一次，别重复报（R-02）。
+			// Report the death first (the upper layer marks dead and reassigns unfinished work), then respawn immediately and reconnect the sessions.
+			// Internal suicide (`reportCrashBeforeDeath`) already reported on behalf of this generation; do not report twice (R-02).
 			const announced = this.announced === child;
 			this.announced = undefined;
 			if (!announced) this.fireCrash(reason, wasSpawned);
-			// 环境缺能力不是偶发崩溃：重拉只会重复同一个错误，停手等上层把提示交给用户。
+			// A missing environment capability is not an occasional crash: respawning only repeats the same error, so stop and let the upper layer hand the hint to the user.
 			if (this.environmentFailure) return;
 			this.respawn();
 		};
 		child.on("exit", (code, signal) => settle(code, signal));
-		// 正常退出会先 exit 后 close，settled 保证不会结算两遍；spawn 失败只有 close。
+		// A normal exit emits exit before close, and settled guarantees one settlement; a spawn failure emits only close.
 		child.on("close", (code, signal) => settle(code, signal));
 		child.on("error", (error) => {
 			if (this.child !== child) return;
 			if (child.pid === undefined) {
-				// 没分到 pid 说明这一代根本没起来：不会有 exit，而 close 可能排到「调用者
-				// await 到拒绝、立刻重试换了 this.child」之后才送达，那条 close 会被引用守卫
-				// 判成「旧进程」而跳过，下线通知就丢了。所以在这里就结算，
-				// close 时由 `settled` + 引用守卫去重（一次失败仍只报一次）。
-				// 只有这种「压根没起来」的 error 才算 spawn 失败：进程已经在跑时收到的
-				// error（如 kill 失败）必须保持原样，别把随后的 exit 结算写成 spawn failed、
-				// 也别让它顶替掉 exit 自己的崩溃日志。
+				// No pid means this generation never started: there will be no exit, and close may arrive only after the caller
+				// caught the rejection and retried, replacing this.child — that close would then be judged "the old process" by the reference guard
+				// and skipped, losing the offline notice. So settle here instead,
+				// with `settled` + the reference guard deduplicating on close (one failure is still reported only once).
+				// Only this "never started" error counts as a spawn failure: an error received while the process is already running
+				// (e.g. a failed kill) must stay as-is, and the following exit must not be settled as spawn failed nor have its crash log replaced.
+				//   nor let it replace the exit's own crash log.
 				spawnError ??= error;
 				spawnLogFile ??= appendCrashLog({
 					source: "rack-spawn-error",
@@ -760,31 +760,31 @@ export class RackProcess {
 	}
 
 	/**
-	 * 丢掉某个成员的目录登记（只改本进程的账，不发 RPC）。
+	 * Drop a member's directory registration (local bookkeeping only, no RPC).
 	 *
-	 * 只在 `release-dir` 根本发不出去（进程已失效）时用：没有会话可迁，
-	 * 留着登记会让下一次 spawn 又落回马上要被清理的 checkout。
+	 * Used only when `release-dir` cannot be sent at all (the process is gone): there is no session to migrate, and
+	 * keeping the registration would make the next spawn land back on a checkout that is about to be cleaned up.
 	 */
 	forgetDir(member: string): void {
 		this.dirs.delete(member);
 	}
 
 	/**
-	 * 登记「这个成员的旧会话正在被丢弃」。
+	 * Register "this member's old session is being discarded".
 	 *
-	 * `spawnMember()` 会先等它：dispose 与 spawn 争同一个名字时，新会话会拿不到自己的
-	 * session 文件，或者旧会话的名字被写进新文件（探针实测）。
+	 * `spawnMember()` waits for it first: when dispose and spawn contend for the same name, the new session would not get its own
+	 * session file, or the old session's name would be written into the new file (observed by the probe).
 	 */
 	waitDropping(name: string, pending: Promise<void>): void {
 		this.dropping.set(name, pending);
 	}
 
 	/**
-	 * 记下这一代是第几代（spawn 与 cwd 帧都带上它）。
+	 * Record which generation this is (both spawn and cwd frames carry it).
 	 *
-	 * 池里那份 `generations` 只是池自己的账；rack 侧要发帧就得有自己的一份，
-	 * 以前这份从来没被写过，于是**每一代都自称第 1 代**：`session_info` 永远写
-	 * `<代号>#1`，同名重招的两代在外部观测里混成一个人。
+	 * The `generations` entry in the pool is only the pool's bookkeeping; to emit frames the rack side needs its own copy,
+	 * which was never written before, so **every generation called itself generation 1**: `session_info` always wrote
+	 * `<codename>#1`, and two generations rehired under the same name merged into one person for outside observers.
 	 */
 	rememberGeneration(name: string, generation: number): void {
 		this.generations.set(name, generation);
@@ -809,14 +809,14 @@ export class RackProcess {
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
 		if (inflight) return inflight;
-		// 旧会话的 dispose 还没落地时先等它：否则 spawn 与 dispose 抢同一个名字，
-		// 会出现「新会话没有 session 文件」或「旧名字写进新文件」。
+		// Wait for the old session's dispose to land: otherwise spawn and dispose contend for the same name,
+		// producing "the new session has no session file" or "the old name written into the new file".
 		const dropping = this.dropping.get(name);
 		if (dropping) {
-			// 先删登记再递归：递归里会重新查 `spawning`，留着会让两条 promise 互相等待。
+			// Remove the registration before recursing: the recursion looks up `spawning` again, and leaving it would make two promises await each other.
 			this.dropping.delete(name);
 			const next = dropping.catch(() => undefined).then(() => {
-				// 递归调用前把自己从 `spawning` 里摘掉，否则它拿到的是正在等的这条 promise。
+				// Detach itself from `spawning` before the recursive call, or it would receive the very promise it is waiting on.
 				this.spawning.delete(name);
 				return this.#spawnNow(name);
 			});
@@ -880,21 +880,21 @@ export class RackProcess {
 	}
 
 	/**
-	 * 让 rack 丢弃某个成员的会话（同名重招时用，报告 H3）。
+	 * Ask the rack to discard a member's session (used on rehiring under the same name, report H3).
 	 *
-	 * 只发 dispose，不发 shutdown：同一个 rack 里别的成员还在跑。
-	 * 本进程的 spawn/会话记录也一起清掉，下次 ensureMember 按新 session 文件重放。
+	 * Send dispose only, not shutdown: other members in the same rack keep running.
+	 * Clear this process's spawn/session records as well, so the next ensureMember replays on the new session file.
 	 */
 	async dropSession(name: string): Promise<void> {
 		if (!this.isUp) return;
-		// 记住「丢弃时这一代挂的是哪个 session 文件」：dispose 是异步的，期间池可能已经
-		// 给同名的人绑好下一代（`bindSession()`），无脑 delete 会把**新**登记一起抹掉，
-		// 下一代于是拿不到 session 文件、写进内存（探针实测：lin.2.jsonl 根本没生成）。
+		// Remember "which session file this generation hung on when discarded": dispose is asynchronous, and meanwhile the pool may
+		// already have bound the next generation for the same name (`bindSession()`), so a blind delete would wipe the **new** registration too,
+		// leaving the next generation without a session file and writing into memory (probe-observed: lin.2.jsonl was never created).
 		const dropped = this.sessions.get(name);
 		try {
 			await this.send({ type: "dispose", name }, 10_000);
 		} catch {
-			// 丢弃失败不阻塞：spawn 时 rack 侧还会按代次再拦一次。
+			// A failed discard does not block: the rack side blocks once more by generation on spawn.
 		} finally {
 			this.spawned.delete(name);
 			if (this.sessions.get(name) === dropped) this.sessions.delete(name);
@@ -905,23 +905,23 @@ export class RackProcess {
 	resumeSessions(names = this.sessionNames): void {
 		for (const name of names) {
 			void this.spawnMember(name).catch(() => {
-				// 单个成员失败不影响其它成员；下一次 prompt 还会再补。
+				// One member failing does not affect the others; the next prompt patches it up.
 			});
 		}
 	}
 
 	/**
-	 * 崩溃后在后台把进程拉回来（R-01：带指数退避与次数上限）。
+	 * Bring the process back in the background after a crash (R-01: exponential backoff with an attempt cap).
 	 *
-	 * 首次退出立刻重拉：成员单次摔倒、被 `killRack()` 模拟崩溃、宿主重启后重新拉起——
-	 * 这些都不能等，否则一次崩溃就把 10 分钟的任务干成「重拉慢半拍」。
-	 * 只有当「上一次重拉没活过 `RESPAWN_HEALTHY_MS` 就又退了」时才算连续失败，
-	 * 才按 200ms → 400ms → …封顶 5s 排队；超过 `RESPAWN_MAX_ATTEMPTS` 次不再无限制重拉，
-	 * 交给 `fireCrash()` 让上层把成员标 dead（下一次 `prompt`/`ensureMember` 会重新开一轮）。
+	 * The first exit respawns immediately: a single fall, a simulated crash via `killRack()`, a relaunch after a host reboot —
+	 * none of these can wait, or one crash would turn a 10-minute task into "respawn half a beat late".
+	 * Only when "the last respawn did not live past `RESPAWN_HEALTHY_MS` before exiting" does it count as a consecutive failure,
+	 * queueing at 200ms → 400ms → … capped at 5s; beyond `RESPAWN_MAX_ATTEMPTS` it stops respawning endlessly
+	 * and hands over to `fireCrash()` so the upper layer marks the member dead (the next `prompt`/`ensureMember` opens a fresh round).
 	 */
 	private respawn(): void {
 		this.clearRespawnTimer();
-		// 环境本身不满足（缺 TypeScript 擦除）：任何一次重拉都必然失败，直接不排。
+		// The environment itself does not qualify (no TypeScript stripping): any respawn is bound to fail, so queue none.
 		if (this.environmentFailure) return;
 		const lived = this.spawnedAt === undefined ? Number.POSITIVE_INFINITY : Date.now() - this.spawnedAt;
 		this.respawnFailures = lived >= RESPAWN_HEALTHY_MS ? 0 : this.respawnFailures + 1;
@@ -960,11 +960,11 @@ export class RackProcess {
 			return;
 		}
 		if (!this.isUp) return;
-		// 重放也得跟着退避走：以前放在 exit 处理器里直接调 `spawnMember()`，它会经 `send()`
-		// 落到 `ensure()` 立刻拉起进程，把退避整个绕过去。
+		// Replay must follow the backoff too: it used to sit in the exit handler calling `spawnMember()` directly, which went through `send()`
+		// into `ensure()` and started a process at once, bypassing the whole backoff.
 		for (const name of [...this.pendingRecover]) {
 			void this.spawnMember(name).catch(() => {
-				// 重拉失败留给下一次 prompt 的 ensureMember 再补。
+				// A failed respawn is left to the next prompt's ensureMember.
 			});
 		}
 	}
@@ -1063,7 +1063,7 @@ export class RackProcess {
 
 	/** 会话管理和既有 RPC 调用沿用默认时限，跟踪式任务显式传入其时限。 */
 	send(cmd: Record<string, unknown>, timeoutMs = 900_000, timeoutLabel?: string): Promise<Record<string, unknown>> {
-		// 启动失败要变成 rejected promise：`send(...).catch()` 的调用方不少，同步抛出会绕过它们。
+		// A startup failure must become a rejected promise: many callers do `send(...).catch()`, and a synchronous throw would bypass them.
 		try {
 			this.ensure();
 		} catch (error) {
@@ -1078,21 +1078,21 @@ export class RackProcess {
 		if (!child || !stdin) return Promise.reject(new Error(`rack ${this.name} is not running`));
 		const id = `c${++this.seq}`;
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
-		// label 优先用调用方给的入口名（超时回执要能看出是哪一步超的），否则按 cmd.type 兜底。
+		// label prefers the caller-provided entry name (a timeout receipt must show which step timed out), falling back to cmd.type.
 		const label = timeoutLabel ?? (cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
 			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type));
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				// 回执写明入口与当前上限：只看「after 15s」分不清是哪个入口被拖住。
+				// The receipt names the entry and the current limit: "after 15s" alone cannot tell which entry is stuck.
 				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s (limit ${timeoutMs}ms)`));
 			}, timeoutMs);
-			// 长时限的定时器不能自己撑着进程不退出：派活停在没人回帧的 RPC 上时，前台退出要能立刻退。
+			// A long timer must not keep the process alive on its own: when an assignment sits on an RPC nobody answers, the foreground must be able to exit immediately.
 			timer.unref?.();
-			// 写入失败要当场结算：以前只在 Promise executor 里裸调 write，同步抛错留下的
-			// pending 与长计时器要等超时才被回收，异步回调错误则完全丢失，调用方白等到时限。
+			// A write failure must settle on the spot: previously write was called bare inside the Promise executor, and a synchronous throw left the
+			// pending entry and the long timer to be reclaimed only on timeout, while asynchronous callback errors were lost entirely and the caller waited in vain until the limit.
 			const failWrite = (error: Error) => {
-				// 正常答复先到已删掉 pending 时这里让位：同一 id 只结算一次，不能把已完成的请求再拒一次。
+				// Yields when the normal reply arrived first and pending was already deleted: the same id settles only once and a completed request must not be rejected again.
 				if (!this.pending.delete(id)) return;
 				clearTimeout(timer);
 				reject(error);
@@ -1153,13 +1153,13 @@ export class RackProcess {
 				process.kill(-child.pid, "SIGKILL");
 				return;
 			} catch {
-				// 进程组已退出或平台不支持时回退单进程 SIGKILL。
+				// Fall back to a single-process SIGKILL when the process group is gone or unsupported on this platform.
 			}
 		}
 		try {
 			child.kill("SIGKILL");
 		} catch {
-			// 忽略已退出进程的 kill 异常。
+			// Ignore kill errors on an already exited process.
 		}
 	}
 
@@ -1175,15 +1175,15 @@ export class RackProcess {
 	}
 
 	/**
-	 * 记下「这个进程用来以谁的名义报死」，并立即剥离垂死旧进程状态后强杀进程树。
+	 * Record "in whose name this process reports death", then strip the dying old process's state and hard-kill the process tree immediately.
 	 *
-	 * 关键时序不变量：
-	 * - 必须在 `fireCrash(...)` **之前** 同步清空 `this.child`、`this.spawned`、`this.spawning`
-	 *   并拒绝全部在途 RPC（使 `this.isUp === false`）；否则下一 microtask 里同 rack 其余无辜成员
-	 *   触发 `crash: true` 唯一重试时仍看到 `isUp === true && spawned.has(name)`，会把重跑 prompt
-	 *   写进垂死旧进程 stdin 并在几毫秒后全军覆没。
-	 * - 返回的 Promise 在 OS 真正回收旧进程（`exit`/`close` 到达或 2s 安全上限）后 resolve，
-	 *   供 `release-dir` 超时路径等待 SQLite checkout 锁彻底由内核释放后再返回 `{ confirmed: true }`。
+	 * Critical ordering invariant:
+	 * - `this.child`, `this.spawned` and `this.spawning` must be cleared synchronously **before** `fireCrash(...)`
+	 *   and every in-flight RPC rejected (making `this.isUp === false`); otherwise in the next microtask the other innocent members of the same rack,
+	 *   on the single `crash: true` retry, would still see `isUp === true && spawned.has(name)` and write the rerun prompt
+	 *   into the dying old process's stdin, where everything dies within milliseconds.
+	 * - The returned Promise resolves after the OS has really reclaimed the old process (`exit`/`close` arrived, or the 2s safety cap),
+	 *   so the `release-dir` timeout path can wait until the SQLite checkout lock is truly released by the kernel before returning `{ confirmed: true }`.
 	 */
 	reportCrashBeforeDeath(rackName: string): Promise<void> {
 		const child = this.child;
@@ -1264,22 +1264,22 @@ type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedO
 /** `release-dir` RPC 短超时（ms）：避免卡死工具未响应 `abort` 时按 900s 默认 RPC 超时锁死队列与 worktree 锁。 */
 const RELEASE_DIR_TIMEOUT_MS = 15_000;
 /**
- * 会话生命周期 RPC 的入口时限（ms）。900s 默认值只留给真正要长等的活；下面几个入口
- * 只等「投递/重建/重绑」确认，快慢差的是会话冷启，不该让一个死子进程把前台挂 15 分钟。
+ * Entry deadlines (ms) for session-lifecycle RPCs. The 900s default is reserved for genuinely long waits; the entries below
+ * only wait for delivery/rebuild/rebind confirmation, where the difference is session cold start, and a dead child must not hang the foreground for 15 minutes.
  */
 const SPAWN_TIMEOUT_MS = 60_000;
 const SET_DIR_TIMEOUT_MS = 30_000;
 const UPDATE_BINDING_TIMEOUT_MS = 15_000;
 /**
- * `prompt()` 等的是整轮结果（普通 prompt 不带 streaming/promptId，rack 要等 submitPrompt 跑完才回正文），
- * 因此沿用 900s 的模型结果预算；只有插入这类「投递确认」才收短。混用时长回合会被 60s 误杀（generation-probe 就走这个入口）。
+ * `prompt()` waits for the whole turn (an ordinary prompt has no streaming/promptId, and the rack replies with the body only after submitPrompt finishes),
+ * so it keeps the 900s model-result budget; only delivery-confirmation entries like insert are shortened. Mixing the long duration into short turns would kill them at 60s (the generation probe takes this entry).
  */
 const PROMPT_RESULT_TIMEOUT_MS = 900_000;
 const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
 /**
- * 交接 ack 不是纯投递确认：`receiveHandover` 要等成员空闲、把交接消息真正写进会话 JSONL 才回执
- * （交接簿靠这条凭证去重，提前 ack 会在进程崩溃时丢消息）。所以交接的单列预算与 `insertAndWait`/`settled`
- * 的 15 分钟默认等待同量级；忙且剩的回合超过这个上限本身已被别处的 900s 收口。
+ * The handover ack is not pure delivery confirmation: `receiveHandover` waits for the member to be idle and only acks after the handover message is really written into the session JSONL
+ * (the handover book uses this receipt for deduplication, and acking early loses the message if the process crashes). So the handover gets its own budget of the same order as
+ * the 15-minute default wait of `insertAndWait`/`settled`; a busy turn exceeding that limit is already clamped by the 900s elsewhere.
  */
 const HANDOVER_TIMEOUT_MS = 900_000;
 
@@ -1295,11 +1295,11 @@ const ACTIVITY_EVENTS = new Set([
 ]);
 
 /**
- * 读一个小型元数据文件；只接受普通文件，且判型与读取共用同一个非阻塞 fd。
+ * Read a small metadata file; only regular files are accepted, and type checking and reading share the same non-blocking fd.
  *
- * 不能直接 `readFileSync(path)`：`<worktree>/.git` 被 FIFO 占位时读起来会阻塞到有写端为止（前台整轮卡死），
- * 而「先 `existsSync` 再读」又给并发删除/替换留了窗口（如 team.ts 看板读取算法一致）。
- * 返回 `undefined` 一律表示「不可当普通文件读」，由调用方按失效处理。
+ * `readFileSync(path)` cannot be used directly: when `<worktree>/.git` is occupied by a FIFO, reading blocks until a writer appears (hanging the whole foreground turn),
+ * while "`existsSync` first, then read" leaves a window for concurrent deletion/replacement (team.ts's board-reading algorithm follows the same rule).
+ * Returning `undefined` always means "cannot be read as a regular file", and the caller treats it as invalid.
  */
 function readRegularFile(path: string): string | undefined {
 	let fd: number | undefined;
@@ -1315,36 +1315,36 @@ function readRegularFile(path: string): string | undefined {
 }
 
 /**
- * 目录里的 git 元数据是否真的可用（只看文件系统，不拉 git 子进程）：
- * - `.git` 是目录（含合法软链到目录）：元数据目录就是 `join(cwd, ".git")` 本身；
- * - `.git` 是 gitfile（含软链到 gitfile）：`gitdir:` 目标必须是存在的目录；
- * - 链接工作树（gitfile 的 gitdir 带 `commondir`）：私有 `HEAD` 在 gitdir 里，`objects/`、`refs/` 在公共目录里，
- *   两处合起来判活，但不额外要求公共目录带 `HEAD`（否则会误拒少见的合法布局）；
- * - 没有 `commondir` 的 gitdir 按 Git 语义当独立仓库：必须自带 `HEAD` + `objects/` + `refs/`。
+ * Whether the git metadata in the directory really works (filesystem only, no git subprocess):
+ * - `.git` is a directory (including a valid symlink to a directory): the metadata directory is `join(cwd, ".git")` itself;
+ * - `.git` is a gitfile (including a symlink to a gitfile): the `gitdir:` target must be an existing directory;
+ * - linked worktree (gitfile's gitdir has `commondir`): the private `HEAD` lives in gitdir, `objects/` and `refs/` live in the common directory,
+ *   liveness is judged across both, but the common directory is not additionally required to carry `HEAD` (that would wrongly reject rare legal layouts);
+ * - a gitdir without `commondir` is an independent repo per Git semantics: it must carry its own `HEAD` + `objects/` + `refs/`.
  *
- * 为什么不能只 `existsSync(.git)`：worktree 被 `git worktree prune`/父仓被删后，目录与指针文件都还在，
- * 但 git 已拒绝一切操作——这种现场再派活，成员会写进一封永远合不进去的目录，验收时才暴露。
+ * Why `existsSync(.git)` alone is not enough: after a worktree is pruned by `git worktree prune`/the parent repo is deleted, both the directory and the pointer file remain,
+ * but git refuses every operation — assigning work there makes the member write into a directory that can never be merged, exposed only at acceptance.
  */
 function gitWorktreeIntact(cwd: string): boolean {
 	const gitDir = resolveGitDir(cwd);
 	if (!gitDir) return false;
 	if (!existsSync(join(gitDir, "HEAD"))) return false;
 	const common = readRegularFile(join(gitDir, "commondir"));
-	// 独立的 gitdir（无 `commondir`）按 Git 语义就是仓库根，必须自带三件套；linked worktree 删掉
-	// `commondir` 后 gitdir 里没有 `objects/`，自然失效——不看「读不到当正常」。
+	// An independent gitdir (no `commondir`) is the repo root per Git semantics and must carry all three; a linked worktree that lost
+	// `commondir` has no `objects/` in its gitdir and naturally fails — "unreadable is not treated as normal".
 	if (common === undefined) return isRepoLayout(gitDir);
 	const target = common.trim();
-	// 空 `commondir` 是损坏的元数据（Git 也读不出根），不是「无此项」。
+	// An empty `commondir` is corrupt metadata (Git cannot read the root either), not "absent".
 	if (!target) return false;
 	const commonDir = resolve(gitDir, target);
 	return existsSync(join(commonDir, "objects")) && existsSync(join(commonDir, "refs"));
 }
 
 /**
- * 解析 `.git` 指向的元数据目录；`undefined` = 不可用（缺失、坏链、FIFO/设备、链环、指针内容不合法）。
+ * Resolve the metadata directory `.git` points to; `undefined` = unusable (missing, broken link, FIFO/device, link loop, illegal pointer content).
  *
- * 只做一次 `statSync` 让内核跟链（`statSync` 跟链、`lstatSync` 不跟），并 catch 一切错误：
- * 软链成环抛 `ELOOP`、悬挂链抛 `ENOENT`，都按失效处理，不把异常漏给派活路径。
+ * Do a single `statSync` so the kernel follows links (`statSync` follows, `lstatSync` does not), and catch every error:
+ * a link loop throws `ELOOP` and a dangling link `ENOENT`; both are treated as invalid, and no exception leaks into the assignment path.
  */
 function resolveGitDir(cwd: string): string | undefined {
 	const entry = join(cwd, ".git");
@@ -1370,10 +1370,10 @@ function isRepoLayout(dir: string): boolean {
 }
 
 /**
- * rack 池：成员一律按名寻址，池负责决定它落在哪个进程、进程挂了怎么重拉。
+ * The rack pool: members are addressed by name, and the pool decides which process hosts them and how to respawn after a crash.
  *
- * 重拉是惰性的——下一次 `prompt()` 发现进程不在就重新 spawn，并重放 spawn 命令。
- * session 文件是持久化的，所以重拉后上下文自动接上，这正是「不丢活」的关键。
+ * Respawn is lazy — the next `prompt()` finds the process gone, spawns again and replays the spawn commands.
+ * The session file is persisted, so context reconnects automatically after a respawn, which is the key to "never losing work".
  */
 export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
@@ -1398,10 +1398,10 @@ export class RackPool implements Host {
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
 	/**
-	 * 成员事件订阅者（runtime 在 start() 里注册的那批）。
+	 * Member event subscribers (the ones the runtime registers in start()).
 	 *
-	 * 特意不是 private：单测要能「真的投一条事件进去」，而不是在测试里重写一遍判据。
-	 * 报告 H3 上一版的断言就是这样自证自话、删掉生产代码也不红（审计驳回）。
+	 * Deliberately not private: unit tests must be able to "really inject one event" instead of re-writing the predicate in the test.
+	 * That is exactly how report H3's previous assertion proved itself while deleting production code still stayed green (audit rejection).
 	 */
 	readonly eventHandlers: Array<(member: string, event: RackEvent) => void> = [];
 	private seq = 0;
@@ -1413,11 +1413,11 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 派活 id → 等它 settled 的回调。
+	 * Assignment id → callback waiting for it to settle.
 	 *
-	 * 按 id 而不是按「下一次 settled」等：成员正在跑上一轮时，插入的活要等那一轮跑完才轮到它，
-	 * 而那一轮结束时也会发一次 settled。只等一次的话前台会在上一轮结束时就去读答复，
-	 * 拿到的还是上一轮的文本（实测 insert-probe 里两条活都回了同一段话）。
+	 * Wait by id rather than by "the next settled": when the member is running a previous turn, an inserted assignment waits for that turn,
+	 * and that turn's end also emits a settled. Waiting once would make the foreground read the reply at the previous turn's end,
+	 * still getting the previous turn's text (measured: both assignments in insert-probe replied with the same paragraph).
 	 */
 	private promptWaiters = new Map<string, {
 		rack: string;
@@ -1435,12 +1435,12 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 等某条 prompt 真正跑完。
+	 * Wait for a prompt to really finish.
 	 *
-	 * - `idleTimeoutMs`（>0）采用**活跃续期**：只要成员还在吐字、跑工具或发起新回合，
-	 *   就自动刷新计时器，避免正常干活的长任务被误杀；`0` 表示关闭空闲超时。
-	 * - `maxDurationMs`（>0）为可选的总活跃时长硬上限（`waiting` 期间同样暂停），`0` 表示不限。
-	 * - 超时不再「放行返回 undefined」，而是带 `timedOut` 结束（报告 H4）。
+	 * - `idleTimeoutMs` (>0) uses **activity renewal**: as long as the member keeps streaming, running tools or starting a new turn,
+	 *   the timer refreshes automatically so a long healthy task is not killed by mistake; `0` disables the idle timeout.
+	 * - `maxDurationMs` (>0) is an optional hard cap on total active duration (also paused during `waiting`); `0` means unlimited.
+	 * - Timeouts no longer "release and return undefined" but end with `timedOut` (report H4).
 	 */
 	private waitPrompt(
 		id: string,
@@ -1519,10 +1519,10 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * rack 报「某条 prompt 跑完了」。
+	 * The rack reports "a prompt finished".
 	 *
-	 * 带 `error` 的终态帧表示这一轮失败了（模型报错、会话崩了）——不能当成
-	 * 「跑完了但没说话」，否则报告里是新成功（报告 H4）。
+	 * A terminal frame carrying `error` means this turn failed (model error, session crash) — it must not be treated as
+	 * "finished but said nothing", or the report would record a fresh success (report H4).
 	 */
 	private releasePrompt(id: unknown, text: unknown, error?: unknown, crash = false): void {
 		if (typeof id !== "string") return;
@@ -1619,7 +1619,7 @@ export class RackPool implements Host {
 		});
 		rack.onCrash((reason, members) => {
 			for (const m of members) this.memberToolState.delete(m);
-			// 本进程上的活先按失败结束，不要等到超时（H4）；别的 rack 不受影响。
+			// Assignments on this process are finished as failures rather than waiting for the timeout (H4); other racks are unaffected.
 			this.failWaiters(reason, name);
 			for (const handler of this.crashHandlers) handler(members, reason);
 		});
@@ -1656,8 +1656,8 @@ export class RackPool implements Host {
 
 	private async ensureBoundMember(member: string): Promise<RackProcess> {
 		const rack = this.rackFor(member);
-		// 每次 ensure 都把「最新的」登记重放一遍：`forget()`/`unassign()` 会把 rack 侧
-		// 的旧登记清掉，而池里才是真相（重招后 session 文件与代次都换了）。
+		// Every ensure replays the "latest" registration: `forget()`/`unassign()` wipe the rack side's
+		// old registration, yet the pool is the truth (both session file and generation change after a rehire).
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
 		const role = this.memberRole.get(member);
@@ -1692,10 +1692,10 @@ export class RackPool implements Host {
 			rack.setPendingRoleDistill(member, this.pendingRoleDistill.get(member));
 		}
 		const dir = this.memberDirs.get(member);
-		// 登记目录失联（被删 / 被换成非 git 仓库）时必须 fail-closed：旧行为是把它从登记里删掉、让 `memberDirOf`
-		// 回落 `options.cwd`，成员于是在**根主目录（root 主分支）**里起会话，下一次 bash/write 就直接改到根主分支
-		// 而不报错；调用方（worktree-coordinator / runtime-tasks）只会在下次派活前重新 `setMemberDir`，所以这里
-		// 保留登记、显式告警并拒绝兜底启动，等新目录登记进来后自然恢复。
+		// When the registered directory is gone (deleted / replaced by a non-git repo) it must fail closed: the old behavior deleted it from the registry and let `memberDirOf`
+		// fall back to `options.cwd`, so the member started its session in the **root main directory (root main branch)** and its next bash/write landed straight there
+		// without error; the caller (worktree-coordinator / runtime-tasks) only calls `setMemberDir` again before the next assignment, so here
+		// the registration is kept, a warning is emitted explicitly, and the fallback start is refused; it recovers naturally once a new directory registration arrives.
 		if (dir && !this.dirUsable(dir)) {
 			const stale = dir.cwd;
 			try {
@@ -1720,10 +1720,10 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 把成员放到另一个目录（`undefined` 恢复成项目主目录）；只影响这个成员。
+	 * Put a member into another directory (`undefined` restores the project main directory); affects only this member.
 	 *
-	 * 返回的 promise 在 rack 真正换完 cwd 后 resolve —— 并行写任务必须等它，
-	 * 否则成员可能在旧目录里跑完这条活（审计抓到的那处洞穿）。
+	 * The returned promise resolves after the rack really switched cwd — parallel write tasks must wait for it,
+	 * or the member may finish this assignment inside the old directory (the leak the audit caught).
 	 */
 	setMemberDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
 		return this.changeBinding(member, async () => {
@@ -1738,14 +1738,14 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 尽力把成员放回主目录，并报告能否确认它不会再写旧 checkout。
+	 * Best-effort return of a member to the main directory, reporting whether it is confirmed that it will no longer write the old checkout.
 	 *
-	 * 判定必须在 `changeBinding` 里做：换目录、重拉、释放都排在同一条队列上，
-	 * 否则「确认退场」与「新绑定」交错时会清掉刚换上的目录登记。
-	 * - 进程已退出（`!rack.isUp`）：没有会话能继续写 → 清掉仍指向 `expectedDir`
-	 *   的登记并算确认；登记已被新绑定改到别处就只算确认，绝不动新绑定。
-	 * - `release-dir` RPC 超时/失败：进程可能还活着（只是没回话）→ 未确认，
-	 *   登记原样保留，调用方据此保留共享锁并重试。
+	 * The decision must be made inside `changeBinding`: directory switches, respawns and releases are queued on the same chain,
+	 * otherwise "confirm exit" interleaving with "new binding" would wipe the directory registration just installed.
+	 * - The process exited already (`!rack.isUp`): no session can keep writing → clear a registration still pointing at `expectedDir`
+	 *   and count it as confirmed; if the registration was already moved elsewhere by a new binding, only confirm and never touch the new binding.
+	 * - The `release-dir` RPC timed out/failed: the process may still be alive (just not answering) → not confirmed,
+	 *   the registration is kept as-is, and the caller keeps the shared lock and retries accordingly.
 	 */
 	releaseMemberDir(
 		member: string,
@@ -1755,7 +1755,7 @@ export class RackPool implements Host {
 			const rackName = this.memberRack.get(member);
 			const rack = rackName ? this.racks.get(rackName) : undefined;
 			const registered = this.memberDirs.get(member);
-			// 登记已被新绑定改走：这次复位只针对旧 checkout，确认即可，绝不碰新登记。
+			// The registration was taken over by a new binding: this reset targets only the old checkout, so confirming is enough and the new registration must never be touched.
 			if (expectedDir !== undefined && registered && registered.cwd !== expectedDir) {
 				return { confirmed: true };
 			}
@@ -1774,14 +1774,14 @@ export class RackPool implements Host {
 			try {
 				await rack.releaseDir(member);
 			} catch (error) {
-				// RPC 途中进程刚死：这次失败没有会话能继续写，按确认处理。
+				// The process died right in the middle of the RPC: this failure leaves no session able to keep writing, so treat it as confirmed.
 				if (!rack.isUp) {
 					forget();
 					return { confirmed: true };
 				}
 				const msg = (error as Error).message;
-				// `release-dir` 15s 超时说明该 rack 里的后台工具已彻底僵死不响应 abort：
-				// 强杀僵死 rack 以立刻释放 OS checkout 锁，同 rack 其余在跑成员借 crash:true 自动重跑自愈。
+				// A `release-dir` 15s timeout means background tools in that rack are completely wedged and ignore abort:
+				// hard-kill the wedged rack to release the OS checkout lock at once, and the other running members in it self-heal by rerunning with crash:true.
 				if (/\btimeout on release-dir\b/i.test(msg)) {
 					await rack.reportCrashBeforeDeath(rack.name);
 					forget();
@@ -1832,14 +1832,14 @@ export class RackPool implements Host {
 			...(systemPrompt ? { systemPrompt } : {}),
 			...(identity?.codename ? { codename: identity.codename } : {}),
 			...(identity?.up ? { up: identity.up } : {}),
-			// 部门也随身份走：report 帧带上它，部长离任后前台才能把汇报落到该部门的交接档。
+			// The department travels with the identity too: report frames carry it, so after a manager leaves the foreground can file the report into that department's handover book.
 			...(identity?.department !== undefined ? { department: identity.department } : {}),
 			...(identity?.parentDepartment !== undefined ? { parentDepartment: identity.parentDepartment } : {}),
 			...(identity?.model ? { model: identity.model } : {}),
 			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
 		};
 		this.memberRole.set(member, next);
-		// 模型或思考强度变化时标记待重绑：下次派活前在空闲时平滑切换，不打断正在跑的活。
+		// Mark a rebind as pending when the model or thinking effort changes: switch smoothly while idle before the next assignment, without interrupting running work.
 		if (previous && (previous.model !== next.model || previous.thinkingLevel !== next.thinkingLevel)) {
 			this.rolesToRefresh.add(member);
 		}
@@ -1895,11 +1895,11 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 记下成员的代次（报告 H3）。
+	 * Record a member's generation (report H3).
 	 *
-	 * 代次换了就意味着「同名的新人」：必须让 rack 先把旧会话 dispose 掉，
-	 * 否则 `spawnSession` 看到 sessions 里已有同名条目会直接 `resumed: true`，
-	 * 新人继承了旧人的上下文与权限。
+	 * A different generation means "a new person under the same name": the rack must dispose the old session first,
+	 * otherwise `spawnSession` sees an entry with that name already in sessions and returns `resumed: true` directly,
+	 * so the newcomer inherits the predecessor's context and permissions.
 	 */
 	bindGeneration(member: string, generation: number): void {
 		const known = this.generations.get(member);
@@ -1909,7 +1909,7 @@ export class RackPool implements Host {
 			const rack = rackName ? this.racks.get(rackName) : undefined;
 			rack?.rememberGeneration(member, generation);
 			if (rack) {
-				// 让 rack 侧 spawn 先等 dispose 落地（同名字的 spawn 在 rack 里发生）。
+				// Let the rack-side spawn wait for dispose to land (spawn of the same name happens inside the rack).
 				rack.waitDropping(member, rack.dropSession(member));
 			}
 		}
@@ -1921,9 +1921,9 @@ export class RackPool implements Host {
 
 	/** 往成员会话里追加一条用户消息，不会触发新一轮。 */
 	/**
-	 * 更新成员的动态 `[STEWARD ACTIVE]` 状态块。
+	 * Update a member's dynamic `[STEWARD ACTIVE]` status block.
 	 *
-	 * 只记入池并在成员会话已上线时热推送，不为了刷状态而冷启动空闲子进程。
+	 * Only record it in the pool and hot-push it when the member session is online, never cold-starting an idle child process just to refresh status.
 	 */
 	async setContext(member: string, context: MemberContextBlock | null): Promise<void> {
 		this.memberContexts.set(member, context);
@@ -1933,7 +1933,7 @@ export class RackPool implements Host {
 		try {
 			await rack.pushContext(member, context);
 		} catch {
-			// 子进程重拉或退出途中丢弃本次推送，下次 ensureMember/spawn 会带最新块。
+			// Discard this push while the child is respawning or exiting; the next ensureMember/spawn carries the latest block.
 		}
 	}
 
@@ -1947,7 +1947,7 @@ export class RackPool implements Host {
 		try {
 			await rack.pushTaskReadOnly(member, readOnly);
 		} catch {
-			// 子进程重拉或退出途中丢弃本次推送，下次 ensureMember/spawn 会按 memberReadOnlyTasks 补发。
+			// Discard this push while the child is respawning or exiting; the next ensureMember/spawn resends it according to memberReadOnlyTasks.
 		}
 	}
 
@@ -1976,8 +1976,8 @@ export class RackPool implements Host {
 		}
 		const rack = await this.ensureMember(name, permit.signal);
 		permit.signal.throwIfAborted();
-		// 三类契约不能混用：交接要等写盘凭证（长等待，900s 与 insertAndWait/settled 默认同量级）；
-		// insert 只等投递确认（60s 短预算）；普通 prompt 只有整轮跑完才回正文，必须保留模型结果预算。
+		// The three contracts must not be mixed up: handover waits for the write-to-disk receipt (long wait, 900s, the same order as the insertAndWait/settled default);
+		// insert waits only for delivery confirmation (a short 60s budget); an ordinary prompt replies with the body only after the whole turn, so it must keep the model-result budget.
 		const delivery = Boolean(streaming);
 		const timeoutMs = deliveryId ? HANDOVER_TIMEOUT_MS : delivery ? PROMPT_DELIVERY_TIMEOUT_MS : PROMPT_RESULT_TIMEOUT_MS;
 		const label = deliveryId ? "sendPrompt(handover)" : streaming ? "sendPrompt(insert)" : "sendPrompt(prompt result)";
@@ -1992,10 +1992,10 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 插入一条消息：空闲时立刻开跑，正在跑时按 `streaming` 决定是 `steer`（立即插队，上级对下级默认）还是 `followUp`（回合结束后排队）。
+	 * Insert a message: it starts at once when idle, and while running `streaming` decides between `steer` (cut in immediately, the default for superior → subordinate) and `followUp` (queue after the turn).
 	 *
-	 * 与 `prompt()` 的差别在于携带 `streaming`：不带这个参数时，
-	 * 会话在流式期间会直接抛 `Agent is already processing…`。
+	 * The difference from `prompt()` is carrying `streaming`: without that parameter the
+	 * session throws `Agent is already processing…` outright while streaming.
 	 */
 	insert(
 		name: string,
@@ -2007,27 +2007,27 @@ export class RackPool implements Host {
 	}
 
 	/**
-	 * 插入消息并等它所在的那一轮结束。
+	 * Insert a message and wait for the turn it lands in to finish.
 	 *
-	 * 顺序很关键：**先把 settled 的等待挂上，再发 prompt**。反过来的话，很快就能答完的
-	 * 小任务会在 `settled()` 挂上之前就结束，前台只能干等到 15 分钟超时。
+	 * Order matters: **attach the settled wait first, then send the prompt**. Reversed, a small task that answers quickly
+	 * would finish before `settled()` is attached, and the foreground could only wait out the 15-minute timeout.
 	 */
 	async insertAndWait(name: string, text: string, timeoutMs = 15 * 60_000): Promise<string> {
 		const outcome = await this.runTask(name, text, timeoutMs);
-		// 保留旧签名给不关心结局的调用方（内容探针、insert-probe）：失败时抛出，
-		// 别再像以前那样把失败折叠成空串让报告写成 done（报告 H4）。
+		// Keep the old signature for callers that do not care about the outcome (content probe, insert-probe): it throws on failure,
+		// instead of collapsing failure into an empty string and letting the report say done as before (report H4).
 		if (outcome.status === "failed") throw new Error(outcome.error ?? "failed");
 		return outcome.text;
 	}
 
 	/**
-	 * 派一条活并等它的真实结局（报告 H4）。
+	 * Assign one task and wait for its real outcome (report H4).
 	 *
-	 * 三种结局分开，不再统一折叠成 string：
-	 * - `done`：拿到非空正文；
-	 * - `unknown`：这一轮跑完了（settled）但一句话都没说 —— 以前会去捞「会话最后一条
-	 *   助手消息」兜底，那条往往是上一轮的旧话，报告里就变成了别人的成功；
-	 * - `failed`：rack 报错、进程没了、或等到超时。
+	 * The three outcomes are separated instead of being collapsed into one string:
+	 * - `done`: a non-empty body was obtained;
+	 * - `unknown`: the turn finished (settled) without saying a word — it used to fall back to fetching the session's last
+	 *   assistant message, which was often the previous turn's old text, turning the report into someone else's success;
+	 * - `failed`: the rack reported an error, the process is gone, or the wait timed out.
 	 */
 	private captureTimeoutDiagnostic(
 		member: string,
@@ -2061,7 +2061,7 @@ export class RackPool implements Host {
 		const rack = await this.ensureMember(name, signal);
 		signal?.throwIfAborted();
 		const promptId = this.nextPromptId();
-		// **先挂等待再发 prompt**：秒回的小任务可能在 send 返回之前就跑完了。
+		// **Attach the wait before sending the prompt**: an instant small task may finish before send returns.
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name, maxDurationMs);
 		let aborted = false;
 		const onAbort = () => {
@@ -2081,7 +2081,7 @@ export class RackPool implements Host {
 			try {
 				await rack.send({ type: "prompt", name, text, streaming, promptId }, ackTimeoutMs);
 			} catch (error) {
-				// 连投递都没成功：把等待摘掉，直接判失败，别让它挂到超时。
+				// Even delivery failed: detach the wait and fail immediately instead of letting it hang until the timeout.
 				this.releasePrompt(promptId, undefined, (error as Error).message, !rack.isUp);
 			}
 		}
@@ -2098,10 +2098,10 @@ export class RackPool implements Host {
 			return { status: "failed", text: "", error: "cancelled" };
 		}
 		if (settled.timedOut) {
-			// 必须在 abort() 之前抓拍现场：abort() 会触发 tool_end / settled 清空正在运行的工具态。
+			// Snapshot the scene before abort(): abort() triggers tool_end / settled, clearing the running tool state.
 			const timeoutContext = this.captureTimeoutDiagnostic(name, settled.timeoutKind, timeoutMs, maxDurationMs);
 			this.memberToolState?.delete(name);
-			// 超时后主动中止后台会话，避免前台已判失败/释放 worktree 而后台仍在运行。
+			// After a timeout, actively abort the background session so the foreground is not left having failed/released the worktree while the background keeps running.
 			if (this.racks) {
 				await this.abort(name).catch(() => {});
 			}
@@ -2120,22 +2120,22 @@ export class RackPool implements Host {
 				...(settled.crash ? { crash: true } : {}),
 			};
 		}
-		// 答复由 rack 按「这条活投递之后」的消息区间切出来，不共用 getLastAssistantText()。
+		// The rack slices the reply from the message range "after this assignment was delivered" rather than sharing getLastAssistantText().
 		const answer = typeof settled.text === "string" ? settled.text : "";
 		if (answer.trim().length > 0) return { status: "done", text: answer };
-		// 成功但没正文：如实记 unknown，不去捞会话末条消息当成功（H4）。
+		// Success without a body: record `unknown` truthfully rather than fetching the session's last message as success (H4).
 		return { status: "unknown", text: "" };
 	}
 
 	/**
-	 * 等某个成员这一轮真正结束（`agent_settled`）。
+	 * Wait for a member's turn to really end (`agent_settled`).
 	 *
-	 * `insert()` 只是把消息插进队列就返回，报告要写「这条活的答复」，
-	 * 所以必须等 settled 之后再去读 `session.getLastAssistantText()`。
+	 * `insert()` only pushes the message into the queue and returns, and a report must state "this assignment's reply",
+	 * so `session.getLastAssistantText()` may only be read after settled.
 	 */
 	async settled(name: string, timeoutMs = 15 * 60_000): Promise<string> {
 		const rack = await this.ensureMember(name);
-		// 不投递任何东西，只登记一个 id；如果此刻正忙，等这一轮跑完。
+		// Delivers nothing, only registers an id; if the member is busy right now, wait for the turn to finish.
 		const promptId = this.nextPromptId();
 		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
 		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
@@ -2151,7 +2151,7 @@ export class RackPool implements Host {
 	}
 
 	async abort(name: string): Promise<void> {
-		// 也撤销尚在等待会话建立的通知和交接，避免停活后立即开新回合。
+		// Also revoke notifications and handovers still waiting for the session, so no new turn starts right after the stop.
 		this.promptPermits.get(name)?.abort(new Error(hintTaskStopped(name, langAt(this.options.stewardRoot, this.options.cwd))));
 		this.promptPermits.delete(name);
 		const rack = this.racks.get(this.memberRack.get(name) ?? "");
@@ -2247,11 +2247,11 @@ export class RackPool implements Host {
 		this.memberReadOnlyTasks.delete(member);
 		this.memberToolState.delete(member);
 		this.memberRack.delete(member);
-		// **代次不能在这里删**：`bindGeneration()` 判「代次变了」时才会给 rack 发
-		// `dropSession`（真正 dispose 旧会话）。删掉之后池里认为「从来没这个人」，
-		// 于是不发 dispose，rack 侧 `spawnSession` 看到同名旧会话仍然在跑、代次又对不上，
-		// 就…… 继续复用旧会话 —— 新人不认识暗号却继承了旧人的记忆（探针实测）。
-		// 只清「这个人相关的登记」，代次留给 `bindGeneration()` 去比。
+		// **The generation must not be deleted here**: only when `bindGeneration()` decides "the generation changed" does it send the rack
+		// `dropSession` (really disposing the old session). Once deleted, the pool believes "this person never existed",
+		// sends no dispose, and the rack-side `spawnSession` sees the same-named old session still running with a mismatched generation
+		// and just … keeps reusing the old session — the newcomer knows no code phrase but inherits the predecessor's memory (probe-observed).
+		// Only clear "this person's related registrations"; leave the generation for `bindGeneration()` to compare.
 	}
 
 	shutdown(): void {

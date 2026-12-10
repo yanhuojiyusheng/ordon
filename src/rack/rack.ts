@@ -1,21 +1,21 @@
 /**
- * rack —— 子进程侧的 session 宿主。
+ * rack — the subprocess-side session host.
  *
- * 一个 rack 进程里跑 N 个 `AgentSession`（in-process，不是 N 个 pi CLI 进程）。
- * 前台用 JSONL 跟它说话：每行一条 JSON 对象，字段 `id` 用于配对响应。
+ * One rack process runs N `AgentSession`s (in-process, not N pi CLI processes).
+ * The foreground talks to it over JSONL: one JSON object per line, and the `id` field pairs responses.
  *
- * 协议（前台 → rack）
+ * Protocol (foreground → rack)
  *   { id, type: "hello" }
  *   { id, type: "spawn",  name, cwd, sessionFile, role, tools?, systemPrompt? }
  *   { id, type: "prompt", name, text, streaming?: "steer" | "followUp" }
  *   { id, type: "abort",  name }
- *   { id, type: "say",    name, text }       —— 追加一条用户消息，不触发新一轮
+ *   { id, type: "say",    name, text }       —- append a user message without triggering a new turn
  *   { id, type: "status", name }
  *   { id, type: "dispose", name }
  *
- * 协议（rack → 前台）
+ * Protocol (rack → foreground)
  *   { id, type: "reply",   ok, data?, error? }
- *   { type: "event", name, event }          —— session 事件流
+ *   { type: "event", name, event }          —- session event stream
  *   { type: "fatal", error }
  */
 
@@ -37,14 +37,14 @@ import { DatabaseSync } from "node:sqlite";
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 
-// 在任何用户全局扩展加载之前接管 `process.stdout.write`：
-// 私有 `writeProtocolLine` 独占 JSONL 协议通道，其余第三方扩展的 `console.log` / `stdout.write`
-// 统一重定向至 `stderr`，从根源杜绝杂音输出损毁协议帧。
+// Take over `process.stdout.write` before any user-level global extension loads:
+// the private `writeProtocolLine` owns the JSONL protocol channel exclusively, and every other third-party extension's `console.log` / `stdout.write`
+// is redirected to `stderr`, so noise can never corrupt protocol frames at the root.
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
-// 将父进程传入的防递归环境变量转为进程内全局标记后立即从 process.env 删除：
-// 既保证 rack 进程内 DefaultResourceLoader 扫描全局扩展时跳过 pi-steward 自身，
-// 又避免员工通过 bash 派生的测试/构建子进程继承 PI_STEWARD_IN_RACK=1 而静默跳过扩展入口。
+// Convert the anti-recursion environment variable passed in by the parent into an in-process global flag, then delete it from process.env at once:
+// this keeps the in-process DefaultResourceLoader from loading pi-steward itself while scanning global extensions,
+// and prevents members' bash-spawned test/build subprocesses from inheriting PI_STEWARD_IN_RACK=1 and silently skipping the extension entry.
 const rackProcessState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
 rackProcessState.__piStewardInRack = true;
 delete process.env.PI_STEWARD_IN_RACK;
@@ -129,10 +129,10 @@ function toolsForRole(
 }
 
 /**
- * 为成员会话构造带上下文压缩上限的 `SettingsManager` 代理：
- * - 不修改用户磁盘上的 `~/.pi/agent/settings.json`；
- * - 按当前活跃模型的 `contextWindow` 动态换算 `reserveTokens`，切模型时自动跟随新窗口；
- * - 其余全部方法原样委托给原始 `SettingsManager`。
+ * Build a `SettingsManager` proxy with a context-compaction ceiling for member sessions:
+ * - never modifies the user's on-disk `~/.pi/agent/settings.json`;
+ * - derives `reserveTokens` dynamically from the active model's `contextWindow`, following the new window when the model switches;
+ * - delegates every other method verbatim to the original `SettingsManager`.
  */
 function createMemberSettingsManager(
 	cwd: string,
@@ -189,10 +189,10 @@ interface SessionEntry {
 	/** `agent_settled` 钩子已排入兜底 steer 续跑，阻止本次 `forwardEvent` 提前结单或发 settled。 */
 	drainingSteer?: boolean;
 	/**
-	 * 还没回执的派活：promptId → 它的原文与投递时的消息下标。
+	 * Assignments without a receipt yet: promptId → its original text and the message index at delivery time.
 	 *
-	 * 留着原文与下标是为了**按活取答复**：同一轮里可能插了好几条，
-	 * 都结束时 `getLastAssistantText()` 只剩最后一条，前一条会拿到别人的答复。
+	 * The original text and index are kept so replies can be **taken per assignment**: several may be inserted in one turn, and once they all settle
+	 * `getLastAssistantText()` only holds the last one, leaving the earlier ones with someone else's reply.
 	 */
 	inflight: Map<string, InflightPrompt>;
 	/** 代次（报告 H3）：同名重招时 spawn 命令带新代次，旧会话必须先丢弃。 */
@@ -244,7 +244,7 @@ function clearTracesOf(name: string): void {
 const memberContexts = new Map<string, FreshBlock | null>();
 /** 成员当前在跑任务是否为只读分析单（`create_task({ readOnly: true })` 动态切换，免重建会话）。 */
 const memberReadOnlyTasks = new Map<string, boolean>();
-// 成员池可能配置较大 rackSize（>8）：提高 LRU 上限防止活跃成员互相驱逐导致每轮重锚，停活时由 memberLive.clear(name) 释放。
+// The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
 const memberLive = new LiveContext({ maxTrackedSessions: 128 });
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
@@ -352,7 +352,7 @@ function createMemberContextExtension(
 			const fresh = attachMemberCwdBlock(rawFresh, ctx?.cwd || sessionCwd);
 			const messages = memberLive.apply(name, baseMessages, fresh);
 			trace.onContext(baseMessages, memberLive.didReanchor(name));
-			// reanchor 是一次性信号：首次消费后立刻复位，同时保留 lazyScope 与任务纯收敛元数据避免下轮误判变脏。
+			// reanchor is a one-shot signal: reset right after the first consumption, while lazyScope and the pure task-convergence metadata are kept so the next turn is not misjudged as dirty.
 			if (rawFresh?.reanchor) {
 				memberContexts.set(name, {
 					state: rawFresh.state,
@@ -389,8 +389,8 @@ function createMemberContextExtension(
 			}
 			flushPendingSteers(entry, "settled");
 		});
-		// 不在 agent_settled 无条件 clear：状态块只含慢变结构与本成员任务，跨轮原地冻结保住前缀缓存；
-		// 接新单/结单/写笔记/改黑板通过 reanchor 或 scope 变化触发重锚，压缩或切分支仍清理。
+		// Do not clear unconditionally on agent_settled: the status block holds only slow-changing structure and this member's tasks, staying frozen in place across turns to keep the prefix cache;
+		// new assignments/settlements/notes/board edits re-anchor via reanchor or a scope change, while compaction or branch switches still clear it.
 		pi.on("session_compact", (event, ctx) => {
 			memberLive.clear(name);
 			const payload = trace.onCompaction(event?.compactionEntry, {
@@ -418,8 +418,8 @@ function createRoleToolGateExtension(role: string) {
 }
 
 /**
- * 为只读成员角色（reviewer），以及 git 仓库内尚未驻留部门工作树的 manager，挂上内核级 bash 只读沙箱
- * （bwrap 不可用或配置关闭时保持原样降级）。manager 驻留部门工作树后会话按新目录重建，沙箱自动解除。
+ * Attach a kernel-level read-only bash sandbox for read-only member roles (reviewer) and for managers in a git repo who have not yet settled in the department worktree
+ * (degrading when bwrap is unavailable or the setting disables it). Once the manager settles in the department worktree the session is rebuilt on the new directory and the sandbox lifts itself.
  */
 function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean, projectRoot?: string): boolean {
 	if (role === "reviewer") return true;
@@ -441,12 +441,12 @@ function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
 }
 
 /**
- * 隔离 worktree 内的工具守卫：
- * - 硬拦 `git stash`、包管理器安装/改写依赖命令、将 `node_modules` 整目录软链进当前工作树，
- *   以及 `write`/`edit` 直写隔离 worktree 的 `node_modules/**`（条目为指向主仓的共享软链，写入会穿透污染主仓）
- *   和未切入部门工作树的 `manager` 直接改写 git 根仓主目录；
- * - 为隔离 worktree（或显式切入 worktree 目录的命令）注入 `pnpm_config_verify_deps_before_run=false`，
- *   避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等脚本前触发隐式安装。
+ * Tool guard inside isolation worktrees:
+ * - hard-block `git stash`, package-manager install/dependency-rewriting commands, and symlinking the whole `node_modules` directory into the current worktree,
+ *   as well as `write`/`edit` writing straight into an isolation worktree's `node_modules/**` (the entries are shared links back to the main repo, so writes leak through and pollute it)
+ *   and a `manager` who has not entered the department worktree rewriting the git root main directory directly;
+ * - inject `pnpm_config_verify_deps_before_run=false` for isolation worktrees (or commands explicitly entering the worktree directory),
+ *   so pnpm 12+ does not trigger an implicit install before scripts such as `pnpm check`/`pnpm unit`.
  */
 function createWorktreeGuardExtension(
 	name: string,
@@ -470,8 +470,8 @@ function createWorktreeGuardExtension(
 			);
 			if (blocked) return blocked;
 			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
-				// 沙箱改写/白名单校验基于原始命令，之后仍要注入隔离 worktree 的 pnpm 环境变量；
-				// 顺序不能颠倒：先注入前缀会让降级路径把 export 自身当成非白名单命令拦下。
+				// Sandbox rewriting / whitelist checks work on the original command, and the isolation worktree's pnpm env vars must still be injected afterwards;
+				// the order must not be reversed: injecting the prefix first makes the degraded path treat the export itself as a non-whitelisted command and block it.
 				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox });
 			}
 			rewriteWorktreeBashEnv(record, cwd, { isolated });
@@ -506,10 +506,10 @@ function getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
 }
 
 /**
- * 往 stdout 写一帧。
+ * Write one frame to stdout.
  *
- * 返回 false 表示没写出去（连接已断）：管理工具据此返回 isError，
- * 而不是对着一根断掉的管子说「已提交」（报告 M11 的一半就是这种假成功）。
+ * Returning false means nothing was written (the connection is gone): management tools report isError based on this,
+ * instead of claiming "submitted" to a broken pipe (half of the M11 report is exactly this kind of fake success).
  */
 function send(message: unknown): boolean {
 	if (inputClosed) return false;
@@ -532,18 +532,18 @@ function requireSession(name: string): SessionEntry {
 }
 
 /**
- * 一次 settled 里把所有在飞派活的答复切出来。
+ * Slice out the replies of all in-flight assignments during one settled.
  *
- * 为什么不能各取各的：同一轮里可能插了好几条活，它们一起 settled，
- * 每条活的「用户消息」在 session 里按投递顺序排列，答复紧跟在各自那条之后。
- * 所以按顺序找「第 k 条活的用户消息」，答案就是它到下一条用户消息之间的正文。
- * 直接用 `getLastAssistantText()` 的话，几条活会拿到同一段（最后那条）文本 —— insert-probe 就是这么抓到的。
+ * Why not take each one separately: several assignments may be inserted in one turn and settle together,
+ * each assignment's user message sits in the session in delivery order, and its reply immediately follows its own message.
+ * So find "the k-th assignment's user message" in order, and the answer is the text between it and the next user message.
+ * Using `getLastAssistantText()` directly would hand the same (last) text to every assignment — which is exactly how the insert-probe caught it.
  */
 function drainAnswers(entry: SessionEntry): SlicedPromptAnswer[] {
 	const messages = entry.session.messages as Array<Record<string, unknown>>;
 	const jobs = [...entry.inflight.entries()];
 	entry.inflight.clear();
-	// 不兜底（报告 H4）：切不到就是「这一轮没说话」，如实回空串；末条助手为 error 时透传真实错误。
+	// No fallback (report H4): failing to slice means "this turn said nothing", so return an empty string truthfully; when the last assistant message is an error, pass the real error through.
 	return sliceInflightAnswers(messages, jobs);
 }
 
@@ -573,7 +573,7 @@ function armWait(entry: SessionEntry): void {
 		const notifyHost = wait.notifyHost === true;
 		cancelWait(entry);
 		if (notifyHost) {
-			// 汇聚等待或主管等待到期交由前台统一刷出缓冲回执或附带在途进度快照唤醒。
+			// Convergence waits or manager waits that time out are flushed uniformly by the foreground as buffered receipts or in-flight progress snapshots.
 			if (send({ type: "event", name: entry.name, event: { kind: "wait_timeout", generation: entry.generation } })) {
 				return;
 			}
@@ -594,7 +594,7 @@ function armWait(entry: SessionEntry): void {
 function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const record = event as Record<string, unknown>;
 	const kind = record.type;
-	// 每条事件都带代次，前台才能判断它属于「现在这个名字」还是上一代（H3）。
+	// Every event carries a generation so the foreground can tell "the current name" from a previous generation (H3).
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
 	if (kind === "agent_start") {
 		const entry = sessions.get(name);
@@ -606,13 +606,13 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "turn_start" || kind === "auto_retry_start") {
-		// 下一轮开始意味着真实消息已经唤醒，或模型把 wait 和其他工具一起调用了。
+		// The next turn starting means a real message already woke the session, or the model called wait together with other tools.
 		const entry = sessions.get(name);
 		if (entry) {
 			cancelWait(entry);
 			entry.trace.onTurnStart(kind === "auto_retry_start");
 		}
-		// turn_start 早于供应商首包，自动重试等待也属于请求期。
+		// turn_start precedes the provider's first chunk, so automatic-retry waits also count as request time.
 		send({ type: "event", name, event: stamp({ kind: "request_start" }) });
 		return;
 	}
@@ -638,21 +638,21 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 					send({ type: "event", name, event: stamp({ kind: "turn_trace", trace: side }) });
 				}
 			} catch {
-				// 旁路条目提取失败不影响主流程。
+				// A failed side-channel entry extraction does not affect the main flow.
 			}
 			try {
 				const stats = reconciledUsageOf(entry);
 				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
 			} catch {
-				// 拿不到统计不影响主流程。
+				// Missing stats do not affect the main flow.
 			}
 		}
 		return;
 	}
 	if (kind === "message_update") {
 		const delta = record.assistantMessageEvent as Record<string, unknown> | undefined;
-		// 只转正文会把「正在思考」的成员显示成一片空白（实测：boss 往往在工具之间
-		// 说一大段话，而成员先吐 thinking）。thinking 与正文一起当虚影，用户至少能看到动静。
+		// Forwarding only the body would render a thinking member as a blank line (observed: the boss often talks between tool calls
+		// while members emit thinking first). Thinking travels with the body as a ghost, so the user at least sees activity.
 		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
 		sessions.get(name)?.trace.onDelta();
 		send({ type: "event", name, event: stamp({ kind: "text_delta", text: String(delta.delta ?? "") }) });
@@ -675,22 +675,22 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
-		// 异常/中断收场时可能没有 turn_end，不能把成员永远标成“正在联网”。
+		// An exceptional/interrupted ending may come without turn_end, so a member must never be stuck as "online" forever.
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
-			// 先上报累计用量，再发 settled 终态：确保前台计算本次任务增量时已吸收本轮用量。
+			// Report cumulative usage first, then the settled terminal state, so the foreground already absorbed this turn's usage when computing the task delta.
 			try {
 				const stats = reconciledUsageOf(entry);
 				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
 			} catch {
-				// 拿不到统计不影响主流程。
+				// Missing stats do not affect the main flow.
 			}
-			// agent_end 可能还有排队消息；只有最终 settled 才决定挂起还是交付。
+			// agent_end may still have queued messages; only the final settled decides whether to park or deliver.
 			if (kind === "agent_settled") {
 				if (entry.drainingSteer) {
-					// `agent_settled` 扩展钩子已将兜底 steer 排入 Pi `_deferredSettledActions`，
-					// 紧接着会自动续跑下一轮，此处跳过结单与 idle 切换。
+					// The `agent_settled` extension hook already queued the fallback steer into Pi's `_deferredSettledActions`,
+					// which continues the next turn automatically right after, so settle and idle switching are skipped here.
 					entry.drainingSteer = false;
 					return;
 				}
@@ -746,8 +746,8 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		await existing.session.waitForIdle();
 		if (sessions.get(name) !== existing) throw new Error(`session changed: ${name}`);
 	}
-	// rack 独立持锁，前台退出后也不会让其他进程清除尚在使用的目录。
-	// 打开共享锁前先经由同目录永不删除的 `worktree-locks.sqlite` 序列化，避免与前台回收旧锁文件产生 POSIX 双 inode 竞态。
+	// rack holds its own lock so a departed foreground cannot let other processes clear a directory still in use.
+	// Before opening the shared lock, serialize through the never-deleted `worktree-locks.sqlite` in the same directory, avoiding POSIX double-inode races with the foreground reclaiming stale lock files.
 	let checkout: { lockFile: string; db: DatabaseSync } | undefined;
 	let session: SessionEntry["session"] | undefined;
 	if (existing?.wait) {
@@ -867,8 +867,8 @@ async function summarizeCloneSeedWithModel(
 }
 
 /**
- * 当克隆或冷启角色切换提取出的知识超过阈值 token 时，在成员首次起会话前用其自身模型执行 1 次 Pi 原生压缩
- * （`generateSummary` 复用 Pi 内置 `SUMMARIZATION_PROMPT`）；失败时降级保留既有的兜底种子并告警。
+ * When knowledge extracted by a clone or cold-start role switch exceeds the token threshold, run one round of Pi native compaction with the member's own model before its first session starts
+ * (`generateSummary` reusing Pi's built-in `SUMMARIZATION_PROMPT`); on failure, degrade to keeping the existing fallback seed and warn.
  */
 async function compactPendingCloneSeed(
 	session: SessionEntry["session"],
@@ -975,21 +975,21 @@ async function openMemberSession(
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
-	// 调试钩子：`PI_STEWARD_DEBUG_BROKEN=1` 时让这一轮的 prompt 立刻抛错，
-	// 用来验证「失败 → 报告 failed」这条路径（scripts/terminal-probe.mjs 用）。
+	// Debug hook: with `PI_STEWARD_DEBUG_BROKEN=1` this turn's prompt throws immediately,
+	// to exercise the "failure → report failed" path (used by scripts/terminal-probe.mjs).
 	const broken = process.env.PI_STEWARD_DEBUG_BROKEN === "1";
 
-	// 复用已存在的 session 文件（角色连续性），否则新建。
-	// 路径由前台指定：直接用 `SessionManager.open` 打开，文件不存在时它会把
-	// 首次写入落到同一路径，这样成员与 session 文件是一对一绑死的。
+	// Reuse an existing session file (role continuity), otherwise create a new one.
+	// The path is supplied by the foreground: open it directly with `SessionManager.open`, and if the file is missing it lands
+	// the first write on the same path, binding each member to its session file one-to-one.
 	const sessionDir = sessionFile ? dirname(sessionFile) : undefined;
 	if (sessionDir) mkdirSync(sessionDir, { recursive: true });
 	const manager = previousSession && previousSession.sessionFile === sessionFile
 		? previousSession.sessionManager
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
 
-	// 跨角色切换历史蒸馏：在原 SessionManager 上另起无父节点（parentId: null）的干净根分支，
-	// 剔除全部旧对话与执行类工具历史，同时完整保留历史 usage/cost 条目不破坏计费水位线。
+	// Cross-role-switch history distillation: start a clean root branch (parentId: null) on the same SessionManager,
+	// dropping all old conversation and execution-tool history while keeping every historical usage/cost entry so billing watermarks stay intact.
 	let inlineRoleCompaction: PendingCloneCompaction | undefined;
 	const rawDistill = cmd.roleDistill && typeof cmd.roleDistill === "object"
 		? (cmd.roleDistill as { fromRole?: unknown; toRole?: unknown; inlineTokenLimit?: unknown })
@@ -1069,10 +1069,10 @@ async function openMemberSession(
 		cwd,
 		agentDir,
 		settingsManager,
-		// 员工侧开启 codemode 时关闭 models API（防止绕过角色模型分层并节省工具描述 token）。
+		// Disable the models API when codemode is enabled on the member side (prevents bypassing the role model layering and saves tool-description tokens).
 		extensionFactories,
-		// 将 Steward 内联扩展排在全部用户全局扩展之前，确保 `before_agent_start` 路径稳定化与
-		// `tool_call` 角色/worktree 门禁先于任何第三方全局扩展生效；若配置禁用员工侧 bili，则彻底过滤该扩展。
+		// Order the Steward inline extension before all user global extensions so that `before_agent_start` path stabilization and
+		// `tool_call` role/worktree gates take effect before any third-party global extension; if member-side bili is disabled by config, the extension is filtered out entirely.
 		extensionsOverride: (result) => {
 			const allowed = memberCompaction.bili
 				? result.extensions
@@ -1085,8 +1085,8 @@ async function openMemberSession(
 				],
 			};
 		},
-		// 角色的规矩走 append system prompt（不是覆盖）：宿主那套工具说明书还留着，
-		// 我们的角色约束追加在后面。
+		// Role rules go through an appended system prompt (not an override): the host's tool manual stays,
+		// and our role constraints are appended after it.
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
 			? { appendSystemPrompt: [cmd.systemPrompt] }
 			: {}),
@@ -1139,7 +1139,7 @@ async function openMemberSession(
 		(request) => {
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} is stopping`);
-			// 账本读不出来就不放行 wait：待等子单存不存在根本不可核，静默按空表会让成员漏等、上级误以为没人。
+			// An unreadable ledger does not grant wait: whether the awaited child task exists cannot be verified, and silently assuming an empty table makes members miss waits and superiors think nobody is there.
 			const disk = readDiskTaskLedger(stewardRoot);
 			if (!disk.ok) {
 				return {
@@ -1188,8 +1188,8 @@ async function openMemberSession(
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
 		() => {
-			// `plan` 绑单与 `report(done)` 自动绑单都靠这份清单：账本读不出来就不静默回空表，
-			// 直接抛可辨认错误，避免「绑到了错单」或「以为没活可干」。
+			// Both `plan` task binding and `report(done)` auto-binding rely on this list: an unreadable ledger must not silently return an empty table,
+			// but throw a recognizable error instead, preventing "bound to the wrong task" or "thought there was nothing to do".
 			const disk = readDiskTaskLedger(stewardRoot);
 			if (!disk.ok) {
 				throw new Error(
@@ -1218,14 +1218,14 @@ async function openMemberSession(
 		tools,
 		customTools,
 	});
-	// 扩展必须先 bind 才会触发 `session_start`。
+	// Extensions must be bound before `session_start` fires.
 	//
-	// `createAgentSession()` 只把扩展加载进来，不 bind 的话宿主那套生命周期事件一个都不发：
-	// 于是任何挂在 `session_start` 上的扩展（比如 Loom 把 provider 指到它的代理）
-	// **对成员从来不生效** —— 成员的请求直连上游，Loom 一个字节都看不到（实测：成员会话
-	// 在 Loom 里 records=0，boss 的 TUI 会话却有几十上百条）。
-	// `mode: "print"` 是因为成员没有 UI；`onError` 把扩展异常转成事件，别让一个扩展报错
-	// 就让成员静默死掉。
+	// `createAgentSession()` only loads extensions; without binding, the host's lifecycle events are never emitted:
+	// so any extension hooked on `session_start` (e.g. Loom pointing the provider at its proxy)
+	// **never takes effect for members** — their requests go straight upstream and Loom sees not one byte (observed: member sessions
+	// show records=0 in Loom while the boss's TUI session has dozens or hundreds).
+	// `mode: "print"` is used because members have no UI; `onError` turns extension exceptions into events, so one failing extension
+	// cannot silently kill a member.
 	try {
 		await session.bindExtensions({
 			mode: "print",
@@ -1233,8 +1233,8 @@ async function openMemberSession(
 				send({ type: "event", name, event: { kind: "log", text: `extension error (${error.event}): ${error.error}` } });
 			},
 		});
-		// 若配置的 modelSpec 来自扩展注册的自定义 provider，`bindExtensions()` 后 provider 才入册：
-		// 此处再尝试解析一次并切换，仅在二次解析仍未命中时发出告警。
+		// If the configured modelSpec comes from a custom provider registered by an extension, the provider only joins the registry after `bindExtensions()`:
+		// so resolve once more and switch here, warning only if the second resolution still misses.
 		if (modelSpec && !resolvedModel) {
 			const retryResolved = resolveConfiguredModelForMember(
 				modelSpec,
@@ -1258,7 +1258,7 @@ async function openMemberSession(
 				event: { kind: "log", generation, level: "warning", text: `${codename}(${name}) ${pendingModelWarning}` },
 			});
 		}
-		// 名字进 session_info，供外部观测区分同名成员的代次。
+		// The name goes into session_info so external observers can distinguish generations of same-named members.
 		session.setSessionName(`${codename}#${generation}`);
 	} catch (error) {
 		session.dispose();
@@ -1271,21 +1271,21 @@ async function openMemberSession(
 		if (pendingClone) {
 			const compacted = await compactPendingCloneSeed(session, modelRuntime, sessionFile, cwd, pendingClone, name, generation);
 			if (compacted) {
-				// 压缩后写入了干净的最终种子，重新打开一次确保内存与磁盘会话完全一致（仅首次触发一次）。
+				// After compaction wrote a clean final seed, reopen once to make memory and on-disk session fully consistent (triggered once, only the first time).
 				session.dispose();
 				return await openMemberSession({ ...cmd, roleDistill: undefined }, name, cwd, generation, undefined);
 			}
 		}
 	}
 	if (broken) {
-		// 只改 prompt：别的命令（status / say / abort / dispose）照常工作。
+		// Only the prompt changes: other commands (status / say / abort / dispose) keep working.
 		session.prompt = (async () => {
 			throw new Error("PI_STEWARD_DEBUG_BROKEN=1: this turn was intentionally broken (probe use)");
 		}) as typeof session.prompt;
 	}
 
 	session.subscribe((event) => {
-		// 事件带代次：前台据此把旧会话的尾部事件挡在新成员之外（报告 H3）。
+		// Events carry a generation: the foreground uses it to block a previous session's trailing events from a new member (report H3).
 		forwardEvent(name, event, generation);
 	});
 	return { session, modelRuntime };
@@ -1309,9 +1309,9 @@ async function changeSession(name: string, change: () => Promise<void>): Promise
 }
 
 /**
- * 串行化提交 `prompt`：等前一条预检落地后再调用底层 `session.prompt`，
- * 防止两路并发输入同时穿过 `_preparePrompt` 撞进 `_startRun` 并破坏 `_isAgentRunActive`；
- * 停活时也会等待所有在途预检，避免取消后才进入会话。
+ * Serialize `prompt` submission: call the underlying `session.prompt` only after the previous pre-check landed,
+ * preventing two concurrent inputs from passing `_preparePrompt` together into `_startRun` and corrupting `_isAgentRunActive`;
+ * stopping also awaits every in-flight pre-check, so nothing enters the session after cancellation.
  */
 function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Parameters<SessionEntry["session"]["prompt"]>[1]>): Promise<void> {
 	if (closingSessions) return Promise.reject(new Error("rack is shutting down"));
@@ -1331,12 +1331,12 @@ function submitPrompt(entry: SessionEntry, text: string, options: NonNullable<Pa
 }
 
 /**
- * 经同一预检门控投递 custom message，避免与正在 `_preparePrompt` 的 `prompt` 并发起跑。
+ * Deliver a custom message through the same pre-check gate, avoiding a concurrent start with a `prompt` still in `_preparePrompt`.
  *
- * 注意：Pi SDK 的 `sendCustomMessage(..., { triggerTurn: true })` 仅在 `isStreaming === true` 时
- * 同步入队即返回；若成员当前处于空闲/waiting 态（`isStreaming === false`），它会 `await _startRun(...)`
- * 一直阻塞到整轮多步 LLM + 工具调用彻底 `agent_settled`。因此通过 `onDispatched` 回调在
- * `sendCustomMessage` 同步接手后立刻确认投递，避免外层 RPC 被 900s 卡死或误触发重复交接。
+ * Note: Pi SDK's `sendCustomMessage(..., { triggerTurn: true })` enqueues and returns synchronously only when `isStreaming === true`; if the member is currently idle/waiting (`isStreaming === false`), it `await`s `_startRun(...)`
+ *   it enqueues synchronously and returns; if the member is currently idle/waiting (`isStreaming === false`), it `await`s `_startRun(...)`
+ * blocking until the whole multi-step LLM + tool turn finally reaches `agent_settled`. Hence the `onDispatched` callback confirms delivery right after
+ * `sendCustomMessage` takes over synchronously, so the outer RPC is never stuck for 900s or wrongly triggers a duplicate hand-over.
  */
 function submitCustomMessage(
 	entry: SessionEntry,
@@ -1352,7 +1352,7 @@ function submitCustomMessage(
 		if (sessions.get(entry.name) !== entry) return Promise.reject(new Error(`session changed: ${entry.name}`));
 		const streamingNow = entry.session.isStreaming;
 		if (!streamingNow) cancelWait(entry);
-		// `sendCustomMessage` 在同步段内已置 `_isAgentRunActive = true` 或入队，立即释放门控避免阻塞后续 steer/followUp。
+		// `sendCustomMessage` already set `_isAgentRunActive = true` or enqueued within the synchronous segment, so release the gate immediately to avoid blocking later steer/followUp.
 		const delivery = entry.session.sendCustomMessage(message, options);
 		release();
 		onDispatched?.(streamingNow ? "queued" : "started");
@@ -1361,12 +1361,12 @@ function submitCustomMessage(
 }
 
 /**
- * 冲刷成员暂存的多路 steer：
- * - `turn_end`：成员仍在流式态，`sendCustomMessage(..., { deliverAs: "steer" })` 同步写入 `agent.steeringQueue`，
- *   紧随其后的 Pi `getSteeringMessages()` 立刻消费这一条合并消息；
- * - `settled`：steer 恰好落在 `turn_end` 到 `agent_settled` 的极窄异步窗口里，借助 Pi `_deferredSettledActions`
- *   续跑下一轮，并通过 `drainingSteer` 阻止本轮 `forwardEvent` 提前结单；
- * - `idle`：前序 `prompt` 在预检阶段失败未进入 `agent_start` 时兜底接力，避免已入队的 steer 滞留。
+ * Flush the member's buffered multi-path steers:
+ * - `turn_end`: the member is still streaming, and `sendCustomMessage(..., { deliverAs: "steer" })` synchronously writes into `agent.steeringQueue`,
+ *   which Pi's `getSteeringMessages()` consumes immediately as this merged message;
+ * - `settled`: the steer landed in the very narrow async window between `turn_end` and `agent_settled`; Pi's `_deferredSettledActions`
+ *   continues the next turn, and `drainingSteer` keeps this turn's `forwardEvent` from settling early;
+ * - `idle`: fallback relay for an earlier `prompt` that failed during pre-check and never entered `agent_start`, so queued steers do not linger.
  */
 function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" | "idle"): boolean {
 	if (closingSessions || entry.stopping || sessions.get(entry.name) !== entry) return false;
@@ -1434,15 +1434,15 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.inflight.clear();
 	const { session } = entry;
 	try {
-		// 调试钩子：`PI_STEWARD_DEBUG_ABORT_BROKEN=1` 时让 abort 立刻抛错，用来验证
-		// 「abort 失败也必须复位 busy」这条路径（test/rack/rack-routing.test.ts 用）。
+		// Debug hook: with `PI_STEWARD_DEBUG_ABORT_BROKEN=1` abort throws immediately, to exercise the
+		// "abort failure must still reset busy" path (used by test/rack/rack-routing.test.ts).
 		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`simulated abort failure: ${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
 		if (entry.promptGate.pending.size === 0) {
 			await aborting;
 		} else {
-			// Pi 的输入钩子和鉴权可能仍在异步准备这条消息。准备结束后再取消一次。
+			// Pi's input hooks and auth may still be preparing this message asynchronously. Cancel once more after preparation completes.
 			const abortPreflights = Promise.all([...entry.promptGate.pending]).then(async () => {
 				session.clearQueue();
 				await session.abort();
@@ -1450,8 +1450,8 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 			await Promise.all([aborting, abortPreflights]);
 		}
 	} finally {
-		// abort 抛错（管道断开、会话已释放）时也必须复位在途标记：此时本轮已不可能再结束，
-		// 留着 busy 会让重连后的每一次投递都被当成「仍在途」而排队，永远等不到结单。
+		// When abort throws (broken pipe, released session) the in-flight flag must still be reset: this turn can no longer end,
+		// and a lingering busy would make every delivery after reconnect queue as "still in flight", never reaching settlement.
 		entry.busy = false;
 		entry.stopping = false;
 		for (const id of cancelledIds) {
@@ -1483,7 +1483,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 		await new Promise<void>((resolve, reject) => {
 			unsubscribe = session.subscribe((event) => {
 				if (event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
-					// Pi 先发事件，在同一调用栈内追加 JSONL，再核对凭证。
+					// Pi emits the event first, appends JSONL in the same call stack, and verifies credentials afterwards.
 					queueMicrotask(() => { if (received()) resolve(); });
 				}
 			});
@@ -1521,7 +1521,7 @@ function closeSessions(): Promise<void> {
 					]);
 				}
 			} catch {
-				// 凭证刷盘异常不阻断子进程退出。
+				// A credential flush error does not block subprocess exit.
 			}
 		}
 	});
@@ -1581,7 +1581,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const name = String(cmd.name);
 				const prev = memberContexts.get(name);
 				const next = normalizeContextBlock(cmd.context);
-				// 尚未消费的一次性 reanchor 信号不得被随后到达的广播（reanchor: false）静默冲掉。
+				// An unconsumed one-shot reanchor signal must not be silently wiped by a broadcast that arrives later (reanchor: false).
 				if (prev?.reanchor && next && !next.reanchor) {
 					next.reanchor = true;
 				}
@@ -1611,8 +1611,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {
-					// 成员正在执行当前回合时暂存多路 steer，在 turn_end 边界一次性合并注入，
-					// 避免多条 steer 逐条拆成多轮打断，且不引入额外延迟。
+					// While the member is executing the current turn, buffer multi-path steers and merge-inject them once at the turn_end boundary,
+					// avoiding splitting several steers into separate interrupting turns and adding no extra latency.
 					entry.pendingSteers.push(String(cmd.text ?? ""));
 					reply(id, true, { disposition: "queued" });
 					return;
@@ -1623,12 +1623,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					if (prior) text = `${prior}\n\n---\n\n${text}`;
 				}
 				if (!promptId && (entry.wait || (streaming && entry.inflight.size))) {
-					// 回执和追问留在同一任务内，不占新的用户消息区间：
-					// - 若对方正在流式输出（`isStreaming === true`），`sendCustomMessage` 同步入队即刻返回；
-					// - 若对方处于 `entry.wait` 空闲态（`isStreaming === false`），`sendCustomMessage` 会
-					//   `await _startRun()` 阻塞整轮多步 LLM 执行，因此必须在同步接手入队（`onDispatched`）后立刻
-					//   回复 RPC ack，绝不把外层 RPC 阻塞 900s 或在后续轮次失败时误将已消费消息重复写入交接簿；
-					// - 同时用 try/finally 保证任何同步或异步失败在空闲时复位 `entry.busy = false`，绝不永久卡死。
+					// Receipts and follow-ups stay inside the same task and occupy no new user-message range:
+					// - if the peer is streaming (`isStreaming === true`), `sendCustomMessage` enqueues synchronously and returns at once;
+					// - if the peer is idle in `entry.wait` (`isStreaming === false`), `sendCustomMessage`
+					//   `await`s `_startRun()` and blocks the whole multi-step LLM turn, so the RPC ack must be replied immediately after the synchronous takeover enqueue (`onDispatched`);
+					//   never block the outer RPC for 900s nor rewrite already-consumed messages into the hand-over book when later turns fail;
+					// - and use try/finally so any sync or async failure resets `entry.busy = false` while idle, never deadlocking for good.
 					let replied = false;
 					const delivery = submitCustomMessage(
 						entry,
@@ -1670,18 +1670,18 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						});
 					return;
 				}
-				// 这条 prompt 什么时候算「跑完」：settled 时统一通知，并带上它自己那段答复。
-				// 不能只按「下一次 settled」等 —— 上一轮结束时也会 settled，
-				// 前台会提前醒来读到上一轮的文本（insert-probe 就是这么暴露出来的）。
+				// When does this prompt count as "finished": notify uniformly at settled, carrying its own reply text.
+				// Do not wait for "the next settled" only — the previous turn's end also settles,
+				// and the foreground would wake early and read the previous turn's text (exactly how the insert-probe exposed it).
 				if (promptId) {
 					entry.inflight.set(promptId, {
 						text,
 						from: entry.session.messages.length,
 					});
-					// 立刻回执：跟踪式派活由 settled 收口，不能等 prompt() 返回再回。
+					// Reply immediately: tracked assignments are closed by settled, so the reply cannot wait for prompt() to return.
 					reply(id, true, { queued: true, busy: wasBusy });
 				}
-				// 不 await：提示词可能在跑很久，前台不阻塞在一条命令上。
+				// No await: the prompt may run for a long time, and the foreground must not block on one command.
 				void (async () => {
 					let accepted = false;
 					try {
@@ -1698,8 +1698,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						if (handled && (promptId || Boolean(streaming))) throw new Error("prompt was handled without delivery");
 						if (!promptId && !accepted) reply(id, true, { text: entry.session.getLastAssistantText() });
 					} catch (error) {
-						// 跟踪式派活已经回过 ack 了，这里只能把失败通知出去。
-						// 必须带 error：不带就等于「跑完了但没说话」，前台会记成 unknown/成功（H4）。
+						// The tracked assignment has already been acked, so only the failure can be reported here.
+						// The error must be carried: without it, it reads as "finished but said nothing" and the foreground records unknown/success (H4).
 						if (promptId) {
 							if (!entry.inflight.delete(promptId)) return;
 							send({
@@ -1747,8 +1747,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					memberLive.clear(name);
 				});
 				if (busyReason) {
-					// 失败原因必须走 reply 的 `error` 字段：宿主按 `frame.error` 还原拒绝原因，
-					// 塞进 `data.error` 只会被统一折叠成「rack error」，上层就丢了具体原因。
+					// The failure reason must go through reply's `error` field: the host restores the rejection reason from `frame.error`,
+					// and stuffing it into `data.error` merely collapses to "rack error", losing the specific reason upstream.
 					reply(id, false, undefined, busyReason);
 					return;
 				}
@@ -1764,13 +1764,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "say": {
-				// 追加一条通知（报告 M5）。
+				// Append a notification (report M5).
 				//
-				// 以前用 `session.sendUserMessage()`：它是「用户输入」，会进 agent 循环，
-				// 于是主管收到一条回执就等于多跑一轮模型（花钱、还可能顺手再派活），
-				// 而且回执混进用户消息区间，按区间切答复时会和张冠李戴。
-				// 现在只落一条 custom message：留在会话历史里（下一轮模型看得到），
-				// 但绝不触发新一轮，也不占用「用户消息区间」。
+				// It used to be `session.sendUserMessage()`: that is "user input" and joins the agent loop,
+				// so a manager receiving one receipt meant an extra model round (costing money and possibly assigning more work),
+				// and the receipt mixed into the user-message ranges, causing wrong attribution when slicing replies by range.
+				// Now only a custom message is stored: it stays in session history (visible to the model next turn)
+				// but never triggers a new turn and never occupies a user-message range.
 				const entry = requireSession(String(cmd.name));
 				const text = String(cmd.text ?? "");
 				entry.session.sessionManager.appendCustomMessageEntry(
@@ -1783,11 +1783,11 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "wait-settled": {
-				// 只登记，不投递：前台用它等「当前这一轮跑完」。
+				// Register only, do not deliver: the foreground uses it to await "this turn finishing".
 				const entry = requireSession(String(cmd.name));
 				const promptId = String(cmd.promptId ?? "");
 				if (!entry.busy && !entry.wait && entry.pendingSteers.size === 0) {
-					// 已经空了：立刻认账。
+					// Already empty: acknowledge at once.
 					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
 					reply(id, true, { settled: true });
 					return;
@@ -1813,7 +1813,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					thinkingLevel: entry.session.thinkingLevel,
 					usage: stats.tokens,
 					cost: stats.cost,
-					// 插入模式下前台靠它拿「这一轮说完的话」。
+					// In insert mode the foreground uses it to get "what this turn said".
 					text: entry.session.getLastAssistantText(),
 				});
 				return;
