@@ -8,7 +8,8 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
 
 /**
- * 生产类把暂停快照与待重试名单声明成 `private`；这里按运行时视图读，避免为准入测试放宽可见性（不改 src）。
+ * The production class declares the pause snapshot and retry list as `private`; this reads them through a runtime view
+ * instead of widening visibility for the test (src stays untouched).
  */
 type RuntimeView = {
 	hasPausedTask(name: string): boolean;
@@ -24,10 +25,11 @@ const view = (runtime: StewardRuntime): RuntimeView =>
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * 建一个真实运行时，但把子进程通道换成记录器。
+ * Builds a real runtime but swaps the child-process channel for a recorder.
  *
- * `runTask` 默认阻塞到「本任务的 pending 身份被摘掉」再收尾 —— 这是真实回合被 abort 打断的形状：
- * `pauseWork()` 先摘 pending 再 abort，回合不会自己写报告，任务只能靠暂停快照找回来。
+ * `runTask` blocks by default until this task's pending identity is removed, which is the shape of a real turn cut short by
+ * an abort: `pauseWork()` removes the pending identity first and aborts afterwards, so the turn never writes its own report
+ * and the task can only be recovered from the pause snapshot.
  */
 const makeRuntime = (
 	tag: string,
@@ -68,7 +70,7 @@ const makeRuntime = (
 	return { dir, paths, team, runtime, inserts, warnings };
 };
 
-/** 目录与子进程由 `test/helpers/fixture.ts` 的 afterEach 兜底回收，这里只先停 runtime。 */
+/** The fixture.ts afterEach reclaims directories and child processes; this only stops the runtime first. */
 const dispose = (fixture: { runtime: StewardRuntime }) => {
 	fixture.runtime.stop();
 };
@@ -77,9 +79,9 @@ const writeJournal = (paths: StewardPaths, tasks: unknown[]) => {
 	writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks }, null, "\t"));
 };
 
-// ---------------------------------------------------------------- F6：暂停判据必须逐 target 生效
+// ---------------------------------------------------------------- F6: the pause predicate must take effect per target
 it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-only 成员（他会话 journal 仍受保护）", async () => {
-	// ① talk-only：暂停的成员没有任何工单，journal 里永远查不到，只能看内存名单。
+	// (1) talk-only: the paused member owns no task and is never found in the journal, so only the in-memory list can tell.
 	{
 		const f = makeRuntime("talk-only", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -107,7 +109,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 		}
 	}
 
-	// ② 无 sessionId 的正式任务：暂停时任务被从 pending 摘掉，也不写 journal —— 只有暂停快照知道它。
+	// (2) A real task without sessionId: pausing removes it from pending and writes no journal entry — only the pause snapshot knows it.
 	{
 		const f = makeRuntime("no-session", [
 			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
@@ -143,7 +145,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 		}
 	}
 
-	// ③ retry-only：恢复失败的成员只剩内存里的待重试记录，缺席于 journal 与暂停快照（resume 已清空）。
+	// (3) retry-only: a member whose recovery failed keeps only the in-memory retry record, absent from both the journal and the pause snapshot (resume already cleared it).
 	{
 		const f = makeRuntime(
 			"retry-only",
@@ -175,7 +177,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 					readTasks(f.paths).length === 0,
 				"retry 场景下暂停快照与 journal 都是空的，只能靠 retry 记录命中",
 			).toBeTruthy();
-			// 旧代残留：记录代次与新代不符就作废，不许挡住新代成员。
+			// Stale-generation leftovers: a record whose generation does not match the new one is voided and must not block the new generation.
 			view(f.runtime).retryMembers.set(
 				"w2",
 				(f.team.members.w2!.generation ?? 1) + 1,
@@ -192,7 +194,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 		}
 	}
 
-	// ④ 落盘兜底：他会话的暂停任务不在本进程 pending 里，仍要保留保护（不许加 session 过滤）。
+	// (4) Disk fallback: a paused task from another session is not in this process's pending list and must still be protected (no session filter allowed).
 	{
 		const f = makeRuntime("foreign-journal", [
 			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
@@ -228,7 +230,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 	}
 });
 
-// ---------------------------------------------------------------- F6：投递闸门真的挡住又被放开
+// ---------------------------------------------------------------- F6: the delivery gate really blocks and is then released
 it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收到回执", async () => {
 	const f = makeRuntime("gate", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -236,7 +238,7 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 	]);
 	try {
 		const { runtime, paths, inserts } = f;
-		// 收件人本人就是暂停中的部长：退路只有交接簿，不存在「转给现任部长」的兜底。
+		// The recipient is the paused manager: the only fallback is the handover ledger; there is no "forward to the acting manager" path.
 		runtime.tracker.begin("m1");
 		await runtime.pauseWork();
 		expect(
@@ -244,12 +246,12 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 			`暂停后成员应为 interrupted，实际 ${runtime.tracker.get("m1")?.state}`,
 		).toBe("interrupted");
 
-		// 暂停期间的回执：必须进交接簿，不能 pool.insert 唤醒被暂停的成员。
+		// A receipt during the pause must go to the handover ledger, never pool.insert that would wake the paused member.
 		runtime.deliverReceipt("m1", "回执：暂停期间的进展", {
 			from: "w1",
 			department: "core",
 		});
-		// 交接投递是 fire-and-forget 的 Promise 链，必须让微任务跑完再断言，否则会读到「还没来得及投递」。
+		// Handover delivery is a fire-and-forget promise chain, so microtasks must drain before asserting, or the code reads as "not delivered yet".
 		await tick(50);
 		console.log(
 			`  暂停期间回执投递 insert = ${inserts.length} 次，交接簿 ${readHandover(paths, "core").length} 条`,
@@ -275,7 +277,7 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 			`恢复唤醒应恰好 1 次，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
 		).toBe(1);
 
-		// 回到 idle：闸门真的放开，同一个成员能直接收到回执。
+		// Back to idle: the gate really opens and the same member receives the receipt directly.
 		runtime.tracker.finish("m1", undefined, true);
 		expect(view(runtime).hasPausedTask("m1"), "恢复后成员不再是被暂停的").toBe(
 			false,
@@ -303,7 +305,7 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 	}
 });
 
-// ---------------------------------------------------------------- F9：零任务续跑也要 replay 交接簿
+// ---------------------------------------------------------------- F9: a zero-task resume must replay the handover ledger too
 it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的部长恢复 idle 后积压要送出且只送一次）", async () => {
 	const f = makeRuntime("f9", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -311,7 +313,7 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 	]);
 	try {
 		const { runtime, paths, inserts } = f;
-		// 部长手上唯一一条工单：暂停期间被 boss 结单，于是恢复时「零任务续跑」。
+		// The manager's only task is closed by boss during the pause, so the resume is a "zero-task continuation".
 		const task = await runtime.talk("m1", "改文件 A");
 		await runtime.pauseWork();
 		expect(
@@ -319,13 +321,13 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 			`暂停后部长应为 interrupted，实际 ${runtime.tracker.get("m1")?.state}`,
 		).toBe("interrupted");
 
-		// 暂停期间一条回执进交接簿（被暂停的部长不该被 insert 唤醒）。
+		// One receipt lands in the handover ledger during the pause (the paused manager must not be woken by insert).
 		runtime.deliverReceipt("m1", "回执：暂停期间的进展", {
 			from: "w1",
 			department: "core",
 		});
-		// 必须让 queueHandover 的 fire-and-forget 投递先失败落定，否则它会躺在微任务队列里、
-		// 等结单后暂停任务被报告结算、闸门自己松开时偷偷送出去，看起来就像 F9 的 replay 生效了。
+		// Plan the queueHandover fire-and-forget delivery to fail and settle first, otherwise it sits in the microtask queue and
+		// sneaks out once the task report settles the pause and the gate opens by itself, looking like F9's replay worked.
 		await tick(50);
 		expect(
 			inserts.length,
@@ -343,7 +345,7 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 		expect(finished.ok, `暂停期间应能结单：${finished.message}`).toBe(true);
 
 		const resumed = await runtime.resumeWork();
-		// replay 同样是 fire-and-forget（`void deliverHandover`），等它落地再断言。
+		// The replay is fire-and-forget too (`void deliverHandover`), so assert only once it settles.
 		await tick(50);
 		expect(resumed.ok, `恢复应成功：${resumed.message}`).toBe(true);
 		expect(
@@ -370,7 +372,7 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 			`送出的是那条积压回执：${inserts[0]?.text}`,
 		).toBeTruthy();
 
-		// 只送一次：再次 resume 会早退，交接簿已空，不得重复投递。
+		// Delivered once only: a second resume returns early with an empty ledger and must not deliver again.
 		const again = await runtime.resumeWork();
 		await tick(30);
 		expect(
@@ -386,9 +388,9 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 	}
 });
 
-// ---------------------------------------------------------------- 暂停期结单：闸门必须按「当前暂停归属」收口
+// ---------------------------------------------------------------- Closing a task while paused: the gate must follow the current pause ownership
 it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 journal、不只看 interrupted）", async () => {
-	// ① 主缺陷：暂停期把唯一工单 finish_task(done) 结单 —— journal/账本口径立刻放开，成员却仍是 interrupted。
+	// (1) Main defect: closing the only task via finish_task(done) during the pause immediately opens the journal/ledger view while the member stays interrupted.
 	{
 		const f = makeRuntime("closed-done", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -411,7 +413,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			console.log(
 				`  结单后 hasPausedTask("w1")=${view(runtime).hasPausedTask("w1")}（journal ${readTasks(paths).length} 条，暂停快照 ${view(runtime).pausedTasks.length} 条，state=${runtime.tracker.get("w1")?.state}）`,
 			);
-			// 缺陷前提：journal/tasks.json 口径必然放开，不能拿它当投递闸门。
+			// Defect premise: the journal/tasks.json view inevitably opens, so it cannot serve as the delivery gate.
 			expect(
 				view(runtime).hasPausedTask("w1"),
 				"工单结单后 hasPausedTask 应转 false（这正是提前投递的入口）",
@@ -435,13 +437,13 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 				woke.length,
 				`暂停中的成员不该被投递唤醒，实际 insert ${JSON.stringify(woke.map((item) => item.name))}`,
 			).toBe(0);
-			// 回执不能丢：转交部门交接簿后由部长收下。
+			// The receipt must not be lost: it is handed to the department handover ledger and collected by the manager.
 			expect(
 				inserts.some((item) => item.text.includes("结单后的进展")),
 				`回执必须转投部门部长而不是消失，实际 ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 14)}`))}，交接簿 ${readHandover(paths, "core").length} 条`,
 			).toBeTruthy();
 
-			// 恢复收尾（零任务续跑）后成员复位 idle，且不会再补投给已收下的那条回执。
+			// After the resume close-out (zero-task continuation) the member is idle again and never re-delivers the receipt already collected.
 			const resumed = await runtime.resumeWork();
 			await tick(50);
 			expect(
@@ -465,7 +467,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ② 取消结单：工单没了，但成员仍在暂停快照里 ⇒ 仍挡（不得因为「已经取消」就放行）。
+	// (2) Cancellation close-out: the task is gone but the member is still in the pause snapshot, so it still blocks (a cancellation must not open the gate).
 	{
 		const f = makeRuntime("closed-cancel", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -506,7 +508,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ⑤ 部长侧（a 交接入簿不唤醒 / b 恢复只投一次）：暂停中的部长被结单后，交接回放不得把它叫醒。
+	// (5) Manager side (a: handover ledger without waking, b: resume delivers once): after the paused manager's task is closed, the handover replay must not wake it.
 	{
 		const f = makeRuntime("mgr-settled", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -566,7 +568,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 				readHandover(paths, "core").length,
 				`投出后交接簿应清空，实际 ${readHandover(paths, "core").length} 条`,
 			).toBe(0);
-			// 幂等：再恢复一次不得重复投递。
+			// Idempotent: another resume must not deliver again.
 			await runtime.resumeWork();
 			await tick(50);
 			expect(
@@ -578,7 +580,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ⑥ 正常路径不许被挡（c）：未暂停的成员照旧直投，不进交接簿。
+	// (6) The normal path must not be blocked (c): a member that is not paused still gets direct delivery and never enters the ledger.
 	{
 		const f = makeRuntime("live-direct", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -610,7 +612,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ⑦ 旧代记录不得挡新代（d）：retry 记录写下的是别的代次时，部长侧投递照常可达。
+	// (7) Stale records must not block a new generation (d): when the retry record names another generation, manager-side delivery still arrives.
 	{
 		const f = makeRuntime("mgr-new-gen", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -620,7 +622,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			const { runtime, team, paths, inserts } = f;
 			const generation = team.members.m1!.generation ?? 1;
 			runtime.tracker.markPaused("m1");
-			// 同代记录：属于本次暂停 ⇒ 挡（回执转交接簿）。
+			// Same-generation record: it belongs to this pause, so it blocks (the receipt moves to the ledger).
 			view(runtime).retryMembers.set("m1", generation);
 			inserts.length = 0;
 			runtime.deliverReceipt("m1", "回执：同代先挡一次", {
@@ -632,7 +634,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 				inserts.filter((item) => item.name === "m1").length,
 				`同代记录必须挡住部长投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBe(0);
-			// 旧代记录（成员第 N 代、记录写下 N+1 代）：是残影 ⇒ 不挡。
+			// Stale record (member is generation N while the record names N+1): a leftover, so it does not block.
 			view(runtime).retryMembers.set("m1", generation + 1);
 			inserts.length = 0;
 			runtime.deliverReceipt("m1", "回执：新代可回放", {
@@ -654,7 +656,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ③ 无关的历史 interrupted：从没被本进程暂停过（C10 那一族），不在归属之内 ⇒ 不挡。
+	// (3) Unrelated historical interrupted state: never paused by this process (the C10 family), so it is not owned here and does not block.
 	{
 		const f = makeRuntime("stale-state", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -689,7 +691,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 		}
 	}
 
-	// ④ 换代不误挡：旧代残留（retry 记录写的不是本代）不得挡住新代成员的投递。
+	// (4) Generation change does not block wrongly: a stale leftover (retry record naming another generation) must not block the new generation's delivery.
 	{
 		const f = makeRuntime("stale-record", [
 			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -699,7 +701,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			const { runtime, team, inserts } = f;
 			const generation = team.members.w1!.generation ?? 1;
 			runtime.tracker.markPaused("w1");
-			// 同代记录：仍属于这次暂停 ⇒ 挡。
+			// Same-generation record: it still belongs to this pause, so it blocks.
 			view(runtime).retryMembers.set("w1", generation);
 			inserts.length = 0;
 			runtime.deliverReceipt("w1", "回执：同代仍挡", {
@@ -715,7 +717,7 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 				`同代暂停记录必须继续挡住投递，实际 insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
 			).toBe(0);
 
-			// 异代记录（成员第 N 代、记录写下 N+1 代）：是旧代残影 ⇒ 不挡。
+			// Cross-generation record (member is generation N, record names N+1): a stale leftover, so it does not block.
 			view(runtime).retryMembers.set("w1", generation + 1);
 			inserts.length = 0;
 			runtime.deliverReceipt("w1", "回执：新代可达", {

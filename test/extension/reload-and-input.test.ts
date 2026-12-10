@@ -18,7 +18,7 @@ import * as __load1 from "../../src/workflow/handover.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import * as __load2 from "../../src/workflow/task-history.js";
 
-/** 用例自建的临时目录：断言中途抛错时也能在 afterEach 里收干净，别把 /tmp 留给下一个人。 */
+/** Temp dir created by the case: even a mid-assertion throw must clean it up in afterEach, leaving no debris in /tmp. */
 const leftoverDirs: string[] = [];
 const trackTemp = (dir: string): string => {
 	leftoverDirs.push(dir);
@@ -28,9 +28,9 @@ afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** 仓库根：断言要读 `src/extension/steward.ts` 源码本身。 */
+/** Repo root: assertions read the `src/extension/steward.ts` source itself. */
 const root = fileURLToPath(new URL("../../", import.meta.url));
-/** 手搓的 Pi API / ctx / runtime 内部件只放宽结构类型，不改任何断言与用例标题。 */
+/** Hand-rolled Pi API / ctx / runtime internals only loosen structural types; no assertion or case title changes. */
 type Handler = (...args: unknown[]) => unknown;
 type ExtensionApiStub = Record<string, unknown>;
 type HookCtx = { cwd: string; hasUI: boolean; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
@@ -55,7 +55,7 @@ const waitBarriersOf = (runtime: unknown): {
 	intercept(who: string, item: { taskId: string; from: string; text: string; department?: string }): void;
 } => (runtime as { waitBarriers: { arm(who: string, ids: string[]): void; intercept(who: string, item: { taskId: string; from: string; text: string; department?: string }): void } }).waitBarriers;
 
-/** 去掉注释后再断言：注释里会出现「sendUserMessage」「已派给」这类字样，不该算进实现。 */
+/** Assert on comment-stripped source: comments mention strings like sendUserMessage or "already dispatched" that must not count as implementation. */
 function stripComments(source: string): string {
 	return source
 		.replace(/\/\*[\s\S]*?\*\//g, "")
@@ -64,12 +64,12 @@ function stripComments(source: string): string {
 		.join("\n");
 }
 
-// ---------------------------------------------------------------- H5：回执不是用户输入
+// ---------------------------------------------------------------- H5: a receipt is not user input
 it("H5：/steward 聚焦时，扩展投递的回执不会被当成用户输入", async () => {
 	const indexSource = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
-	// 断言的是「按来源放行」这一行本身：删掉它，回执就会重新走进 sayFocused。
+	// The assertion targets the "release by source" line itself: drop it and receipts walk back into sayFocused.
 	expect(/pi\.on\("input"[\s\S]{0,900}?event\.source !== "interactive"/.test(stripComments(indexSource)), "src/extension/steward.ts 的 input 钩子没有按 event.source 过滤（H5 会复发）").toBeTruthy();
-	// 而且必须在「看焦点」之前就放行，否则聚焦成员时回执照样被派活。
+	// And it must release before the focus check, otherwise a receipt still dispatches work while a member is focused.
 	const filterAt = indexSource.indexOf('event.source !== "interactive"');
 	const focusAt = indexSource.indexOf("const focus = runtime?.focus");
 	expect(filterAt > 0 && focusAt > filterAt, "来源过滤要写在读取焦点之前").toBeTruthy();
@@ -90,11 +90,11 @@ it("H5：没有可接活的成员时，用户的话退回 boss（不扔进死口
 		},
 		onChange: () => {},
 	});
-	// 没聚焦任何人：用户这句话要转给 boss，而不是静默排队。
+	// With nobody focused, this user line must go to boss instead of being queued silently.
 	expect(runtime.canTakeUserInput(), "没有聚焦对象时不该接活").toBe(false);
 	await runtime.forwardToBoss("帮我看一下 README");
 	expect(delivered.includes("[from user]\n帮我看一下 README"), `boss 没收到带来源的这条消息：${JSON.stringify(delivered)}`).toBeTruthy();
-	// 聚焦一个活着的成员之后才允许接活。
+	// Work is only accepted after focusing a live member.
 	runtime.focusOn("w1");
 	expect(runtime.canTakeUserInput(), "聚焦活成员后应当可以接活").toBe(true);
 	const prompts: string[] = [];
@@ -135,7 +135,7 @@ it("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不
 		]);
 		saveTeam(paths, team);
 
-		// 1) persistBossBuffer 落盘后，构造新 runtime 不得提前删盘；投递失败留盘；reload 合并不重投；成功投递后清盘
+		// 1) After persistBossBuffer writes to disk, constructing a new runtime must not drop the file early; a failed delivery keeps it; reload merges without re-delivering; a successful delivery clears it
 		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
 		rt1.restoreBossBuffer([{ text: "回执 A", kind: "receipt", from: "w1", taskId: "t-a" }]);
 		expect(rt1.persistBossBuffer(), "应落盘 1 条 boss 缓冲").toBe(1);
@@ -158,7 +158,7 @@ it("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不
 				return true;
 			},
 		});
-		// 模拟 reload：rt3 已从盘加载 + restoreBossBuffer 收到 handoff 同批条目，按 persistedId 去重只投一次
+		// Simulated reload: rt3 loaded from disk and restoreBossBuffer received the same handoff batch, so persistedId dedupe delivers exactly once
 		rt3.restoreBossBuffer([...handoffBuf, { text: "回执 B", kind: "receipt", from: "w1", taskId: "t-b" }]);
 		expect(rt3.flushReplayedBoss(), "投递应成功").toBe(true);
 		expect(delivered.length === 1 && must(delivered[0], "delivered 为空").includes("回执 A") && must(delivered[0], "delivered 为空").includes("回执 B"), `应合并投递一次：${JSON.stringify(delivered)}`).toBeTruthy();
@@ -166,7 +166,7 @@ it("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不
 		expect(!existsSync(bufPath), "成功投递后应清除已确认的 boss-buffer.json").toBeTruthy();
 		rt3.stop();
 
-		// 2) pauseWork：boss 屏障缓冲同步落盘至 boss-buffer.json；成员屏障静默入库交接簿，绝不调用 deliverToBoss 或唤醒部长
+		// 2) pauseWork: the boss barrier buffer is written synchronously to boss-buffer.json; member barriers go quietly into the handover ledger, never calling deliverToBoss or waking a manager
 		const bossCalls: string[] = [];
 		const memberInserts: Array<{ who: string; text: string }> = [];
 		const rt4 = new StewardRuntime({
@@ -193,7 +193,7 @@ it("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不
 		expect(readHandover(paths, "core").some((h) => h.text.includes("部长屏障回执")), "成员屏障回执应静默存入交接簿").toBeTruthy();
 		rt4.stop();
 
-		// 3) task-history.ts：外部持锁时 appendTaskHistory 不受默认 500ms 锁超时叠加影响
+		// 3) task-history.ts: while the lock is held externally, appendTaskHistory is not hit on top by the default 500ms lock timeout
 		let elapsed = 0;
 		withPathLock(paths, "task-history.lock", () => {
 			const t0 = Date.now();
@@ -219,7 +219,7 @@ it("P1 回归：boss-buffer 仅投递成功后清盘防崩溃丢件、reload 不
 					{ retryBudgetMs: 30, retryIntervalMs: 10 },
 				);
 			} catch {
-				// 预期超时抛 ProjectBusyError
+				// Expect a timeout throwing ProjectBusyError
 			}
 			elapsed = Date.now() - t0;
 		});
@@ -244,7 +244,7 @@ it("P1 回归：冷重启无 PlanEntry 时仍加载 pause-state/boss-buffer 并�
 		hireMembers(alphaTeam, alphaPaths, [{ name: "a1", codename: "甲一", role: "worker", department: "ops" }]);
 		saveTeam(alphaPaths, alphaTeam);
 
-		// 写入暂停态与未投出的 boss-buffer（磁盘无 PlanEntry、无 tasks.json）
+		// Write the paused state plus an undelivered boss-buffer (no PlanEntry and no tasks.json on disk)
 		writeFileSync(
 			pauseStateFile(paths),
 			JSON.stringify({ version: 1, paused: true, reason: "重启前暂停", tasks: [], talkMembers: [], updatedAt: Date.now() }),
@@ -302,19 +302,19 @@ it("P1 回归：冷重启无 PlanEntry 时仍加载 pause-state/boss-buffer 并�
 			},
 		};
 
-		// 1) 无 PlanEntry 冷重启 session_start：应初始化 runtime、提示有暂停任务，并在微任务刷出 boss-buffer.json
+		// 1) Cold-restart session_start without a PlanEntry: initialise the runtime, warn about paused tasks and flush boss-buffer.json in a microtask
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxCold);
 		await new Promise((r) => setTimeout(r, 20));
 		expect(notifies.some((n) => n.msg.includes("paused work")), `无 PlanEntry 冷重启也应提示暂停状态：${JSON.stringify(notifies)}`).toBeTruthy();
 		expect(sentUser.some((s) => s.includes("冷重启待投回执")), `无 PlanEntry 冷重启也应重放 boss-buffer.json：${JSON.stringify(sentUser)}`).toBeTruthy();
 
-		// 2) 输入裸「继续」应识别纯 talk 暂停态并走恢复分支（返回 transform）
+		// 2) A bare "continue" input must recognise the talk-only paused state and take the resume branch (returning a transform)
 		const resumed = (await hookOf(handlers, "input")({ source: "interactive", text: "继续" }, ctxCold)) as
 		| { action?: string }
 		| undefined;
 		expect(resumed?.action, `无 PlanEntry/tasks.json 的纯 talk 暂停态输入「继续」应恢复：${JSON.stringify(resumed)}`).toBe("transform");
 
-		// 3) switchTeam 切到 alpha 后应自动恢复 alpha 的 PlanEntry（通过 get_task 验证当前目标已恢复）
+		// 3) After switchTeam to alpha, alpha's PlanEntry must be restored automatically (verified through get_task)
 		const ctxBranch = {
 			...ctxCold,
 			sessionManager: {
@@ -393,7 +393,7 @@ it("P1 回归：shutdown(new)→start 真实序列下旧会话未投回执只回
 		const ctxOld = makeCtx("sess-old", planEntries);
 		const ctxNew = makeCtx("sess-new");
 
-		// 1) 旧会话启动，并缓冲一条尚未投出的 boss 回执（关闸后的常规状态）
+		// 1) An old session starts and buffers one undelivered boss receipt (the normal state after the gate closes)
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxOld);
 		await new Promise((r) => setTimeout(r, 20));
 		const oldSession = captured.at(-1);
@@ -402,14 +402,14 @@ it("P1 回归：shutdown(new)→start 真实序列下旧会话未投回执只回
 		followUpBatcherOf(rtOld).enqueue("boss", { text: "旧会话未投回执", kind: "receipt", from: "w1", taskId: "t-old-1" });
 		expect(followUpBatcherOf(rtOld).count("boss"), "回执应进入旧会话缓冲").toBe(1);
 
-		// 2) 真实切换序列：先 shutdown(reason=new)，再 start(新会话)
+		// 2) The real switch sequence: shutdown(reason=new) first, then start (new session)
 		await hookOf(handlers, "session_shutdown")({ reason: "new" }, ctxOld);
 		await hookOf(handlers, "session_start")({ reason: "new" }, ctxNew);
 		await new Promise((r) => setTimeout(r, 20));
 		expect(!sentUser.some((s) => s.includes("旧会话未投回执")), `新会话不得收到旧会话的回执：${JSON.stringify(sentUser)}`).toBeTruthy();
 		expect(!existsSync(bossBufferFile(paths)), "非 reload 停机不得把回执写进团队公共 boss-buffer.json（会被新会话冷启动投递）").toBeTruthy();
 
-		// 3) 原会话回来（resume 同一 sessionId）：正好投一次
+		// 3) The original session returns (resume with the same sessionId): delivered exactly once
 		await hookOf(handlers, "session_start")({ reason: "resume" }, ctxOld);
 		await new Promise((r) => setTimeout(r, 30));
 		const hits = sentUser.filter((s) => s.includes("旧会话未投回执")).length;
@@ -482,7 +482,7 @@ it("P1 回归：pause 屏障回执按会话归属落盘，同团队新会话不�
 		const ctxOld = makeCtx("sess-pause-old", planEntries);
 		const ctxNew = makeCtx("sess-pause-new", planEntries);
 
-		// 1) 原会话 pauseWork：boss 屏障回执按归属文件落盘，公共文件不产生
+		// 1) The original session calls pauseWork: the boss barrier receipt lands in the owner-specific file, the shared file stays untouched
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxOld);
 		await new Promise((r) => setTimeout(r, 20));
 		const originalSession = captured.at(-1);
@@ -498,14 +498,14 @@ it("P1 回归：pause 屏障回执按会话归属落盘，同团队新会话不�
 		expect(existsSync(ownerPath) && readFileSync(ownerPath, "utf8").includes("暂停屏障回执"), "pause 的 boss 屏障回执应落进原会话归属文件").toBeTruthy();
 		expect(!existsSync(bossBufferFile(paths)), "pause 不得把屏障回执写进团队公共 boss-buffer.json（会被同团队新会话投递）").toBeTruthy();
 
-		// 2) 同团队 B 启动（有同团队 PlanEntry）：收不到原会话的屏障回执
+		// 2) Team-mate B starts (a same-team PlanEntry exists): it must not receive the original session's barrier receipt
 		await hookOf(handlers, "session_shutdown")({ reason: "new" }, ctxOld);
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxNew);
 		await new Promise((r) => setTimeout(r, 20));
 		expect(!sentUser.some((s) => s.includes("暂停屏障回执")), `同团队新会话不得收到原会话的屏障回执：${JSON.stringify(sentUser)}`).toBeTruthy();
 		await hookOf(handlers, "session_shutdown")({ reason: "new" }, ctxNew);
 
-		// 3) 原会话重启且磁盘无 PlanEntry：走冷启动分支，恰好投一次且不重投
+		// 3) The original session restarts with no PlanEntry on disk: it takes the cold-start branch and delivers exactly once, never twice
 		const ctxOldNoPlan = makeCtx("sess-pause-old", []);
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxOldNoPlan);
 		await new Promise((r) => setTimeout(r, 30));
@@ -564,7 +564,7 @@ it("过期清扫：sweepStaleBossOwnerBuffers 仅清理超期废弃会话归属�
 		writeFileSync(linkTarget, "keep");
 		symlinkSync(linkTarget, linkFile);
 
-		// 1) state 锁被独立连接占用时非阻塞跳过，不阻塞也不删除
+		// 1) When an independent connection holds the state lock, skip without blocking and delete nothing
 		const holder = new DatabaseSync(join(paths.locks, "state.sqlite"), { timeout: 0 });
 		holder.exec("BEGIN EXCLUSIVE");
 		let skippedLocked = [];
@@ -576,7 +576,7 @@ it("过期清扫：sweepStaleBossOwnerBuffers 仅清理超期废弃会话归属�
 		}
 		expect(skippedLocked.length === 0 && existsSync(staleFile), "state 锁忙时应保守跳过清扫").toBeTruthy();
 
-		// 2) 锁释放后仅清掉超期废弃文件，其余全部保留
+		// 2) Once the lock is released only expired abandoned files are removed; everything else stays
 		const removed = sweepStaleBossOwnerBuffers(paths, { keepSessionId: "sess-current", now });
 		expect(removed.length === 1 && removed[0] === staleFile, `应仅清扫废弃会话缓冲：${JSON.stringify(removed)}`).toBeTruthy();
 		expect(!existsSync(staleFile), "超期废弃归属缓冲应已删除").toBeTruthy();
@@ -617,7 +617,7 @@ it("reload：handoff 恢复视图被宿主拒绝时保留旧提醒且只一条 w
 		const ctx = {
 			cwd: dir,
 			hasUI: true,
-			mode: "rpc", // 有通知能力但无全屏 custom：open() 必须返回 false
+			mode: "rpc", // Notifications available but no full-screen custom component: open() must return false
 			ui: {
 				notify: (msg: string, level?: string) => {
 				notifies.push({ msg, level });

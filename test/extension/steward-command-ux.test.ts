@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { makeCmdDeps, type CommandDeps } from "./helpers/make-command-deps.js";
 
-/** pi-steward 仓库根（用例要读写 README/脚本等仓内文件）。 */
+/** pi-steward repo root (tests read and write in-repo files such as README and scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 
@@ -25,7 +25,7 @@ it("M12：/steward attach 不动任务标题（也不再顺手清任务）", asy
 	await runStewardCommand("attach", deps);
 	expect(calls.attached, `attach 应当挂上面板一次，实际 ${calls.attached}`).toBe(1);
 	expect(calls.title.length, `attach 不该改标题，实际写了 ${JSON.stringify(calls.title)}`).toBe(0);
-	// 空的 /steward 仍然保留「清标题 + 挂面板」的老语义，这条不该被一起改掉。
+	// A bare /steward keeps the old "clear the title + attach the panel" semantics; this case must not be changed along with it.
 	await runStewardCommand("", deps);
 	expect(calls.title.length === 1 && calls.title[0] === undefined, `空的 /steward 应当清掉标题，实际 ${JSON.stringify(calls.title)}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
@@ -39,7 +39,7 @@ it("M12：/steward delivery 用解析后的模式（不是原串第 2 个字符�
 	expect(deps.runtime.config.bossDelivery, `应当切成 queue，实际 ${deps.runtime.config.bossDelivery}`).toBe("queue");
 	const saved = JSON.parse(readFileSync(deps.runtime.paths.config, "utf8"));
 	expect(saved.bossDelivery, `配置也该落盘成 queue，实际 ${JSON.stringify(saved)}`).toBe("queue");
-	// 非法参数：不写盘、只提示用法。
+	// Invalid arguments: nothing is written, only the usage hint is emitted.
 	await runStewardCommand("delivery 瞎写", deps);
 	expect(deps.runtime.config.bossDelivery, `非法参数不该改配置，实际 ${deps.runtime.config.bossDelivery}`).toBe("queue");
 	expect(JSON.parse(readFileSync(deps.runtime.paths.config, "utf8")).bossDelivery, "非法参数也不该写盘").toBe("queue");
@@ -53,16 +53,16 @@ it("M12：/steward delivery 用解析后的模式（不是原串第 2 个字符�
 
 
 it("M12：/steward switch 认代号；代号重名时报错而不是猜人", async () => {
-	// 这条必须用真 runtime：代号解析发生在 runtime.focusOn 里，
-	// 用假 runtime 只能测到「参数有没有传下去」，测不到「有没有认出来/猜错人」。
+	// This case needs a real runtime: codename resolution happens inside runtime.focusOn, so a fake runtime could only prove
+	// that the argument is forwarded, not whether it is recognised or resolves to the wrong member.
 	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
 	const paths = stewardPaths(dir);
-	// 中文逐字回归：真 runtime 的 config 来自盘上，先写 zh（不写则默认 en）。
+	// Verbatim Chinese regression: the real runtime reads config from disk, so write zh first (the default is en).
 	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({ language: "zh" }), "utf8");
 	const team = loadTeam(paths);
-	// 正常招聘会拦代号重复（这才是对的），所以这里直接写花名册，
-	// 模拟「历史遗留 / 手工编辑」造成的重名 —— 命令层仍然不能猜人。
+	// Regular hiring rejects duplicate codenames (correctly), so the roster is written directly here to
+	// simulate a duplicate left by legacy data or manual editing — the command layer still must not guess a member.
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	const twin = { name: "w2", codename: "重名", role: "worker", department: "docs", hiredAt: "", sessionFile: "" };
 	team.members["w2"] = { ...twin, department: "" } as unknown as (typeof team)["members"][string];
@@ -77,7 +77,7 @@ it("M12：/steward switch 认代号；代号重名时报错而不是猜人", asy
 	await runStewardCommand("switch 重名", deps);
 	expect(runtime.focus, `重名时不该换人（更不该猜），实际 ${runtime.focus}`).toBe("w1");
 	expect(calls.notify.some((t) => t.includes("is used by 2 member(s)") && t.includes("switch w2")), `重名应当报错并指路，实际：${calls.notify.join(" | ")}`).toBeTruthy();
-	// 内部 name 仍然可用。
+	// The internal name still works.
 	await runStewardCommand("switch w3", deps);
 	expect(runtime.focus, `内部 name 应当仍可用，实际 ${runtime.focus}`).toBe("w3");
 	await runStewardCommand("switch", deps);
@@ -96,7 +96,7 @@ it("M12：/steward switch 认代号；代号重名时报错而不是猜人", asy
 	rmSync(dir, { recursive: true, force: true });
 });
 
-// ───────────────────── 审批：首批、扩编与硬上限 ─────────────────────
+// ================ Approval: first batch, expansion and hard cap ================
 it("文档口径：审批阈值的三要素与 README 描述一致", async () => {
 	const { DEFAULT_CONFIG: config } = __load5;
 	const mk = (n: number) => {
@@ -143,13 +143,13 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 	const { SUBCOMMAND_LIST } = __load7;
 	const { parseStewardCommand, runStewardCommand } = __load6;
 
-	// 1) SUBCOMMANDS 与帮助清单完全一致，杜绝漏写帮助。
+	// 1) SUBCOMMANDS and the help list match exactly, so no help entry can be missing.
 	const stewardSrc = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
 	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(stewardSrc)?.[1] ?? "";
 	const registeredSubs = [...block.matchAll(/"([a-z]+)"/g)].map((m) => m[1] ?? "");
 	expect(registeredSubs.length === SUBCOMMAND_LIST.length && registeredSubs.every((s) => (SUBCOMMAND_LIST as readonly string[]).includes(s)), `SUBCOMMANDS 与 command-help.ts 清单必须一致：registered=${registeredSubs.join(",")} help=${SUBCOMMAND_LIST.join(",")}`).toBeTruthy();
 
-	// 2) 构造带副作用探针的 deps：所有 -h/--help 调用都绝不能触发真实执行。
+	// 2) Build deps with side-effect probes: no -h/--help call may trigger real execution.
 	const dir = mkdtempSync(join(tmpdir(), "steward-help-test-"));
 	let sideEffects = 0;
 	const notices: Array<{ text: string; level?: string }> = [];
@@ -207,15 +207,15 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 	};
 
 	try {
-		// 根命令总览：-h / --help / help
+		// Root-command overview: -h / --help / help
 		for (const input of ["-h", "--help", "help"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
-			// 夹具 config.language = "zh"：帮助入口按 `currentLang` 出中文，逐字保留迁移前文案。
+			// Fixture config.language = "zh": the help entry emits Chinese via `currentLang`, keeping the pre-migration copy verbatim.
 			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward 专属命令总览") && notices[0]?.text.includes("/steward team"), `/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`).toBeTruthy();
 		}
 
-		// 每个注册子命令都支持 -h 与 --help，且不产生任何副作用。
+		// Every registered subcommand supports -h and --help and produces no side effects.
 		for (const sub of registeredSubs) {
 			for (const flag of ["-h", "--help"]) {
 				notices.length = 0;
@@ -224,7 +224,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 			}
 		}
 
-		// 多级子命令后跟 -h（如 team create -h、worktree drop -h）与 help <subcommand>
+		// Multi-level subcommands followed by -h (such as team create -h, worktree drop -h) and help [subcommand]
 		for (const input of ["team create -h", "worktree drop --help", "help hire", "-h clear"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
@@ -232,7 +232,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		}
 		expect(sideEffects, `所有 -h / --help / help 调用都不应触发任何副作用，实际触发 ${sideEffects} 次`).toBe(0);
 
-		// 自然语言任务里包含 -h 时不得误判为查帮助。
+		// Natural-language tasks containing -h must not be misread as help requests.
 		const bareTask = parseStewardCommand("给脚本加上 -h 参数");
 		expect(bareTask.sub === "" && bareTask.task === "给脚本加上 -h 参数", "自然语言任务含 -h 仍应作为任务交给 boss").toBeTruthy();
 		notices.length = 0;
@@ -275,7 +275,7 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 
 	const rpcNotes = await runView(true, () => false);
 	expect(rpcNotes.length === 1 && rpcNotes[0]?.level === "warning" && rpcNotes[0]?.text.includes("The visual view needs an interactive terminal"), `有通知能力但宿主拒绝打开时，命令必须给出 warning 回执：${JSON.stringify(rpcNotes)}`).toBeTruthy();
-	// 两路：同一入口切 zh 必须逐字回到迁移前的中文，不得与 en 同源。
+	// Two paths: switching the same entry to zh must return the pre-migration Chinese verbatim, never the en source.
 	const zhNotes = await runView(true, () => false, "zh");
 	expect(zhNotes.length === 1 && zhNotes[0]?.text === "可视化视图需要交互终端（去掉 -p）", `zh 夹具下 view 失败回执必须逐字保留中文：${JSON.stringify(zhNotes)}`).toBeTruthy();
 
@@ -293,7 +293,7 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 	}
 	expect(stderr.join("").includes("The visual view needs an interactive terminal"), `print/无 UI 模式下必须把失败写到 stderr：${JSON.stringify(stderr)}`).toBeTruthy();
 
-	// plan 的原有提示边界：视图拒绝时保留一条 warning + 文本回退（共 2 条，不重复）。
+	// plan's existing notice boundary: when the view refuses, keep one warning plus the text fallback (2 notices total, no duplicates).
 	notes.length = 0;
 	await runStewardCommand("plan", {
 		...base,
@@ -308,9 +308,9 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 	expect(notes.length === 2 && notes[0]?.level === "warning" && notes[0]?.text.includes("The visual view needs an interactive terminal") && notes[1]?.level === "info" && notes[1]?.text.includes("任务计划正文"), `plan 打开失败应保留一条 warning 并回退计划正文：${JSON.stringify(notes)}`).toBeTruthy();
 });
 
-// ───────── M13：非交互（print/JSON）纯文本报表输出 ─────────
-// Pi 在 print（`-p`）与 JSON 模式下 `hasUI === false`，`ui.notify` 是 no-op（真实宿主的 noOpUIContext），
-// 报表正文必须走 stderr；stdout 只归宿主事件流。TUI/RPC 仍只走 notify，不写 stderr。
+// --------- M13: non-interactive (print/JSON) plain-text report output ---------
+// In print (`-p`) and JSON modes Pi has `hasUI === false` and `ui.notify` is a no-op (the real host uses noOpUIContext),
+// so the report body must go to stderr while stdout belongs to the host event stream. TUI/RPC still use notify only, never stderr.
 it("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零污染", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-m13-"));
 	const { deps } = makeCmdDeps(dir);
@@ -326,7 +326,7 @@ it("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零
 	process.stdout.write = ((chunk: unknown) => { stdout.push(String(chunk)); return true; }) as typeof process.stdout.write;
 	process.exit = ((code?: number) => { exits.push(code); throw new Error(`报表命令不应直接退出进程（code=${code}）`); }) as unknown as typeof process.exit;
 	try {
-		// print / JSON：真宿主 noOpUI + hasUI=false，notify 收不到东西
+		// print / JSON: real-host noOpUI with hasUI=false, so notify receives nothing
 		deps.ctx.hasUI = false;
 		deps.ctx.ui.notify = () => {};
 		await runStewardCommand("plan", deps);
@@ -339,7 +339,7 @@ it("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零
 		expect(stderr.join("").includes("暂无可按目标树统计的任务记录"), `cost goals 也要写 stderr：${stderr.join("")}`).toBeTruthy();
 		expect(stdout.length, `print/JSON 下扩展不得写 stdout（会污染事件流）：${stdout.join("")}`).toBe(0);
 
-		// TUI / RPC：hasUI=true，只走 notify，碰都不碰 stderr
+		// TUI / RPC: hasUI=true, notify only, stderr untouched
 		const stderrBefore = stderr.length;
 		deps.ctx.hasUI = true;
 		deps.ctx.ui.notify = (text: string) => notify.push(text);
@@ -359,7 +359,7 @@ it("M13：plan/cost 在无 UI 环境写 stderr，TUI/RPC 只 notify，stdout 零
 
 it("i18n 门禁：命令总览与 help 详情两语言不同、en 零中文残留（细粒度逐行断言见 command-help-i18n.test.ts）", () => {
 	const cjk = /[\u4e00-\u9fff]/;
-	// 总览：en 默认、zh 传参，两者必须真的不同且只换文案不换行数。
+	// Overview: en by default vs an explicit zh call — the two must really differ and only swap copy, not line counts.
 	const en = formatAllCommandsHelp();
 	const zh = formatAllCommandsHelp("zh");
 	expect(en.includes("pi-steward command overview"), `en 总览标题：${en.split("\n")[0]}`).toBe(true);
@@ -368,7 +368,7 @@ it("i18n 门禁：命令总览与 help 详情两语言不同、en 零中文残�
 	expect(en.split("\n").length, "总览两语言行数必须一致").toBe(zh.split("\n").length);
 	expect(cjk.test(en), `en 总览残留中文：\n${en}`).toBe(false);
 
-	// `help` 子命令详情：同样双语自洽（不传 lang 即 en）。
+	// The `help` subcommand detail: equally self-consistent bilingual (no lang means en).
 	const enHelp = formatSubcommandHelp("help") ?? "";
 	const zhHelp = formatSubcommandHelp("help", "zh") ?? "";
 	expect(enHelp.startsWith("/steward help —— ") && zhHelp.startsWith("/steward help —— "), `/steward help 详情标题：en=${enHelp.split("\n")[0]} / zh=${zhHelp.split("\n")[0]}`).toBe(true);
@@ -377,14 +377,14 @@ it("i18n 门禁：命令总览与 help 详情两语言不同、en 零中文残�
 	expect(cjk.test(enHelp), `/steward help en 详情残留中文：\n${enHelp}`).toBe(false);
 });
 
-// cost 报表的人类可见文案走 `renderCostReport({ lang })`：脏配置下曾经恒为 en，
-// zh 用户看不到中文合计行。这条盯住「真实入口把语种透传下去」。
+// Human-facing cost-report copy goes through `renderCostReport({ lang })`: it used to be en under a dirty config,
+// so zh users never saw the Chinese total line. This case guards that the real entry forwards the language.
 it("cost：报表语种跟随配置（zh 出「合计」、en 出 Total，两路不同）", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-cost-lang-"));
 	const report = async (language: "en" | "zh") => {
 		const { deps } = makeCmdDeps(dir);
 		deps.runtime.config = { bossDelivery: "auto", language };
-		// 两行成员才触发「合计」行（metrics.ts：`lines.length > 1 || input.boss`），单行时只有成员行。
+		// The total line appears only with two or more member rows (metrics.ts: `lines.length > 1 || input.boss`); a single row prints just the member line.
 		const usage = { input: 600, output: 600, cacheRead: 0, cacheWrite: 0, total: 1200 };
 		deps.runtime.costReport = () => [
 			{ who: "yan", name: "yan", tokens: 1200, cost: 0.25, usage },

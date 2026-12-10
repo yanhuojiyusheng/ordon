@@ -28,7 +28,7 @@ import {
 } from "node:path";
 
 
-// 旧脚本用的 Promise.withResolvers 要 lib es2024，测试侧手写等价物（同 roster-concurrency/prompts-and-stops）。
+// The legacy script used Promise.withResolvers, which needs lib es2024; tests hand-write the equivalent (same as roster-concurrency/prompts-and-stops).
 const deferred = <T = void>() => {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((r) => {
@@ -37,7 +37,7 @@ const deferred = <T = void>() => {
 	return { promise, resolve };
 };
 
-// 旧 .mjs 是动态 JS：迁移期用结构化 loose 类型替代 any（biome 禁显式 any）。
+// The legacy .mjs was dynamic JS: during the migration structured loose types replace any (biome forbids explicit any).
 function dev<T>(value: unknown): T {
 	return value as unknown as T;
 }
@@ -86,28 +86,28 @@ interface LooseRuntime {
 	deliverReceipt(route: string, text: string, meta?: { from?: string; taskId?: string; department?: string }): void;
 	executeTask(taskId: string, target: string, text: string, reportFile: string): Promise<unknown>;
 }
-// 扩展 reload handoff 挂在 globalThis 上；补一处局部类型声明，消掉无索引签名告警。
+// The extension's reload handoff hangs off globalThis; add a local type declaration to silence the missing-index-signature warning.
 const reloadHandoff = globalThis as unknown as { __piStewardReload?: { sessionId?: string; bossBuffer?: ReloadItem[] } };
-// 旧脚本是动态 JS：数组下标与 at(-1) 在 noUncheckedIndexedAccess 下收紧，这里统一取回。
+// The legacy script was dynamic JS: array indexing and at(-1) tighten under noUncheckedIndexedAccess, so these helpers take the values back.
 const idx = <T,>(list: T[], i: number): T => dev<T>(list[i]);
 const last = <T,>(list: T[]): T => dev<T>(list.at(-1));
 const lastStarted = (list: LooseRuntime[]): LooseRuntime => last(list);
 type HandoverBook = { departments: Record<string, { items: ReloadItem[]; vacated?: Record<string, unknown> }> };
 const handoverOf = (paths: Parameters<typeof handoverModule.loadHandover>[0]): HandoverBook =>
 	dev<HandoverBook>(handoverModule.loadHandover(paths));
-// noUncheckedIndexedAccess 下 departments[...] 会带上 undefined；测试一律取已存在的部门。
+// Under noUncheckedIndexedAccess, departments[...] carries undefined; the tests always take an existing department.
 const deptOf = (book: HandoverBook, name: string): { items: ReloadItem[]; vacated?: Record<string, unknown> } =>
 	dev<{ items: ReloadItem[]; vacated?: Record<string, unknown> }>(book.departments[name]);
 const reloadSnapshot = (): { sessionId?: string; bossBuffer?: ReloadItem[] } | undefined =>
 	dev<{ sessionId?: string; bossBuffer?: ReloadItem[] } | undefined>(reloadHandoff.__piStewardReload);
-// 假 pi 的钩子表：键为钩子名，值为可调用的 handler。
+// Hook table of the fake pi: keys are hook names, values are callable handlers.
 const H = (handlers: Map<string, Handler>, key: string): Handler => {
 	const fn = handlers.get(key);
 	if (!fn) throw new Error(`未注册的扩展钩子：${key}`);
 	return fn;
 };
 
-// ---------------------------------------------------------------- 逐级回执：谁派的活先回给谁
+// ---------------------------------------------------------------- Level-by-level receipts: whoever dispatched the work gets the receipt first
 it("回执路由：manager 派的回 manager，boss 派的回 boss，派活人没了退回 boss", () => {
 	const { replyRoute } = runtimeModule;
 	const team = dev<Team>({
@@ -120,12 +120,12 @@ it("回执路由：manager 派的回 manager，boss 派的回 boss，派活人�
 			w1: { name: "w1", codename: "阿一", role: "worker", department: "docs" },
 		},
 	});
-	// boss 直接派的：没记派活人 / 明确记 boss。
+	// Dispatched by boss directly: dispatcher unset / explicitly boss.
 	expect(replyRoute({ target: "w1", text: "a" }, team), "没记派活人时应回 boss").toBe("boss");
 	expect(replyRoute({ target: "w1", text: "a", assigner: "boss" }, team), "boss 派的应回 boss").toBe("boss");
-	// manager 派的：回 manager（name，不是代号）。
+	// Dispatched by a manager: returns to the manager (name, not codename).
 	expect(replyRoute({ target: "w1", text: "a", assigner: "m1" }, team), "manager 派的应回给该 manager").toBe("m1");
-	// 派活人中途被开除：不留悬空回执。
+	// The dispatcher was fired mid-flight: no dangling receipt is left behind.
 	expect(replyRoute({ target: "w1", text: "a", assigner: "gone" }, team), "派活人不在花名册时应退回 boss").toBe("boss");
 });
 
@@ -154,12 +154,12 @@ it("回执路由：manager 派出的活完工后回执进主管会话，不进 b
 		underway.resolve(text);
 		return completion.promise;
 	};
-	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
+	// The receipt goes through insert (a followUp that wakes an idle manager to summarise), not through a write-only say.
 	runtime.pool.insert = async (name: string, text: string) => {
 		toMember.push({ name, text });
 		return "";
 	};
-	// manager 派活（handleDelegate 会给 createTask 带上派活人）。
+	// A manager dispatches work (handleDelegate attaches the dispatcher to createTask).
 	const sent: Array<{ target: string; assigner?: string }> = [];
 	const originalCreateTask = runtime.createTask.bind(runtime);
 	runtime.createTask = async (target: string, text: string, assigner: string, source: unknown, brief: unknown) => {
@@ -208,7 +208,7 @@ it("回执路由：boss 派的活走 boss 对话；收件人没了退回 boss", 
 		onChange: () => {},
 	}));
 	runtime.pool.runTask = async () => ({ status: "done", text: "做完了" });
-	// 回执走 insert（followUp，会让空闲主管醒来汇总），不是只写不醒的 say。
+	// The receipt goes through insert (a followUp that wakes an idle manager to summarise), not through a write-only say.
 	runtime.pool.insert = async (name: string, text: string) => {
 		toMember.push({ name, text });
 		return "";
@@ -220,7 +220,7 @@ it("回执路由：boss 派的活走 boss 对话；收件人没了退回 boss", 
 	const { lastEventAt } = runtime.tracker.begin("w1", "t-stuck-boss");
 	runtime.tracker.tick(lastEventAt + runtime.config.stallTimeoutMs + 1);
 	expect(toBoss.length === 1 && idx(toBoss, 0).includes("阿一") && idx(toBoss, 0).includes("t-stuck-boss"), "告警应作为消息推到 boss 对话").toBeTruthy();
-	// 收件人（派活的主管）已经被开除：deliverReceipt 退回 boss，不静默丢掉。
+	// The recipient (the dispatching manager) was already fired: deliverReceipt falls back to boss instead of dropping it silently.
 	toBoss.length = 0;
 	runtime.deliverReceipt("gone", "[reply from 阿一]\n做完了");
 	expect(toBoss.length, `收件人不在且没有部门可交接时应退回 boss：${JSON.stringify(toBoss)}`).toBe(1);
@@ -241,7 +241,7 @@ it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"bo
 		expect(idx(events, 0)?.escalate, `${role} 越级权限不符`).toBe((role === "reviewer" || role === "planner"));
 		expect(idx(events, 1)?.escalate, `${role} 默认应逐级上报`).toBe(false);
 	}
-	// 带部门的部长传 to:"boss"：不经 serving 静默受理（既没有越级标，也没直投），必须显式拒绝并说清怎么发（R-11）。
+	// A department manager passing to:"boss": it must not be quietly accepted through serving (neither a cross-level marker nor a direct delivery), so it is refused explicitly with instructions on how to send it (R-11).
 	const managerEvents: Array<{ escalate?: boolean }> = [];
 	const managerReport = dev<LooseReport>(createReportTool(1, "manager", "docs", (event) => {
 		managerEvents.push(dev<{ escalate?: boolean }>(event));
@@ -252,7 +252,7 @@ it("越级上报：只有 reviewer / planner 能直达 boss，worker 填 to:\"bo
 	expect(managerRes.isError, `部长带 to:"boss" 应拒绝，实际 ${JSON.stringify(managerRes)}`).toBe(true);
 	expect(/need not pass/.test(managerRes.content?.[0]?.text ?? ""), `拒绝文案应指明怎么发，实际 ${JSON.stringify(managerRes.content)}`).toBeTruthy();
 	const managerText = managerRes.content?.[0]?.text ?? "";
-	// 本分支先 return：文案不能再承诺 severity/reason 路径，否则部长会带 critical 重试还是被拒。
+	// This branch returns first: the copy must not promise the severity/reason path any more, or the manager retries with critical and is refused again.
 	expect(!/severity|reason/.test(managerText), `部长拒绝文案不得承诺 severity/reason 路径，实际 ${JSON.stringify(managerText)}`).toBeTruthy();
 	const managerRetry = await managerReport.execute("call", { text: "结果", kind: "blocker", to: "boss", severity: "critical", reason: "部长失联" });
 	expect(managerRetry.isError === true && managerEvents.length === 0, "带 critical+reason 重试仍应被同一分支拒掉（文案不得误导）").toBeTruthy();
@@ -290,18 +290,18 @@ it("交接：部长离任后，发给它部门的回执与汇报先落盘，不�
 		toMember.push({ name, text });
 		return "";
 	};
-	// 部长离任：交接本上记下 docs 部门的部长是 m1。
+	// Manager leaves office: the handover book records m1 as the manager of the docs department.
 	await runtime.fire(["m1"]);
 	expect(runtime.members().join(","), "部长应已离任").toBe("w1");
 	const vacated = deptOf(handoverOf(paths), "docs");
 	expect(vacated && Object.hasOwn(dev<Record<string, unknown>>(vacated.vacated), "m1"), `docs 应记下 m1 离任：${JSON.stringify(vacated)}`).toBeTruthy();
-	// 发给原部长的回执：不丢，落进 docs 的交接档。
+	// A receipt addressed to the former manager is not lost: it lands in the docs handover file.
 	runtime.deliverReceipt("m1", "[reply from 阿一] (task t-1, report t-1.md)\n改完了", { from: "阿一", taskId: "t-1", department: "docs" });
 	const items = deptOf(handoverOf(paths), "docs").items;
 	expect(items.length, `回执应落进交接档，实际 ${items.length} 条`).toBe(1);
 	expect(idx(items, 0).kind === "receipt" && idx(items, 0).taskId === "t-1", "落盘内容应带 kind 与 taskId").toBeTruthy();
 	expect(toBoss.some((t) => /handover/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息").toBeTruthy();
-	// 成员主动汇报也一样。
+	// The same holds for a member's own report.
 	runtime.pool.onMemberEvent(() => {});
 	expect(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "积压统计应看到 1 条").toBeTruthy();
 	runtime.stop();
@@ -325,20 +325,20 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 	);
 	alignDepartments(team);
 	saveTeam(paths, team);
-	// 第一条：模拟上一个进程里部长离任 + 攒下两条消息（时间戳手动错开，验证顺序）。
+	// Part one: simulate the previous process where the manager left office and two messages piled up (timestamps staggered by hand to verify ordering).
 	handoverModule.vacate(paths, "docs", "m1");
 	const first = handoverModule.push(paths, "docs", { kind: "report", from: "阿一", to: "m1", text: "第一件事做完了" });
 	await new Promise((r) => setTimeout(r, 5));
 	const second = handoverModule.push(paths, "docs", { kind: "receipt", from: "阿一", to: "m1", taskId: "t-2", text: "第二件事的回执" });
 	expect(first && second && first.at <= second.at, "两条消息应有先后").toBeTruthy();
-	// 「重启」：全新 runtime 读同一份状态。
+	// "Restart": a brand-new runtime reads the same state.
 	const toMember: Array<{ name: string; text: string }> = [];
 	const runtime = dev<LooseRuntime>(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 	runtime.pool.insert = async (name: string, text: string) => {
 		toMember.push({ name, text });
 		return "";
 	};
-	// 补任：m2 接手，攒下的消息按序进它的会话。
+	// Re-appointment: m2 takes over and the piled-up messages enter its session in order.
 	runtime.pool.rebindRole = async () => {};
 	const deliver = runtime.pool.insert;
 	runtime.pool.insert = async () => { throw new Error("rack 暂不可用"); };
@@ -354,7 +354,7 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 	expect(idx(toMember, 0).text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`).toBeTruthy();
 	expect(idx(toMember, 1).text.includes("第二件事的回执"), "第二条顺序不对").toBeTruthy();
 	expect(/\[Handover · previous manager departed/.test(idx(toMember, 0).text), "交接消息要说明它是补任交接来的").toBeTruthy();
-	// 交完即清，不重复投递。
+	// Cleared once handed over: no double delivery.
 	expect(deptOf(handoverOf(paths), "docs").items.length, "交付后应清空").toBe(0);
 	expect(runtime.handoverBacklog().length, "交付完不该还有积压").toBe(0);
 	expect(runtime.departmentLines().find((d) => d.name === "docs")?.vacancy, "补任后不应再是空缺").toBe(false);
@@ -389,7 +389,7 @@ it("交接：部长离任后成员汇报进交接档，不是掉进空洞", asyn
 	runtime.pool.insert = async () => "";
 	await runtime.fire(["m1"]);
 	runtime.start();
-	// 走真事件通道：start() 里订阅了 pool 的事件（事件 → deliverReport）。
+	// Uses the real event channel: start() subscribes to pool events (event -> deliverReport).
 	const handler = dev<Handler>(runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2));
 	expect(handler, "runtime 应已订阅成员事件").toBeTruthy();
 	handler("w1", { kind: "report", generation: 1, from: "阿一", to: "m1", text: "我这边卡住了", escalate: false, department: "docs" });
@@ -410,11 +410,11 @@ it("交接：部长离任后成员汇报进交接档，不是掉进空洞", asyn
 	rmSync(dir, { recursive: true, force: true });
 });
 
-// ---------------------------------------------------------------- 关机期 follow-up 缓冲：存储与回放分离（F 单）
+// ---------------------------------------------------------------- Shutdown-time follow-up buffering: storage and replay are separate (F ticket)
 it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会话 reload 回放且不丢不重", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const install = (__load1).default;
-	// 重放与常规条目共用同一次合并交付，断言直接复用产品的合并函数（而不是手写拼接串）。
+	// Replayed entries share the same merged delivery as regular ones; assertions reuse the product's merge function instead of hand-written joined strings.
 	const { mergeFollowUpTexts } = __load2;
 	const dir = mkdtempSync(join(tmpdir(), "steward-f-buffer-"));
 	try {
@@ -432,7 +432,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 		alignDepartments(team);
 		saveTeam(paths, team);
 
-		// 抓扩展内部造出来的运行时实例：ensureRuntime 只在命令/工具路径触发，光 session_start 拿不到。
+		// Capture the runtime instance the extension builds internally: ensureRuntime only fires on command/tool paths, so session_start alone never yields it.
 		const started: LooseRuntime[] = [];
 		const originalStart = StewardRuntime.prototype.start;
 		StewardRuntime.prototype.start = function patched(...args) {
@@ -446,8 +446,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c: unknown, t: string) => t } },
 			sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
 		});
-		// 造一个只注册钩子的假 pi；`dead` 时 sendUserMessage 抛错 = 前台不可达。
-		// 等待扩展自己排的两级 microtask 结算（`queueMicrotask` 里还会 await 投递）。
+		// Build a fake pi that only registers hooks; with `dead` set, sendUserMessage throws = the foreground is unreachable.
+		// Wait for the two-level microtask settlement the extension schedules itself (the `queueMicrotask` callback awaits delivery inside).
 		const microtaskBoundary = async () => {
 			for (let round = 0; round < 3; round += 1) await new Promise((r) => setImmediate(r));
 		};
@@ -474,7 +474,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 		};
 
 		try {
-			// ---- 1) 部长缓冲：停机时原样落进 docs 交接簿，且不得趁机投递 ----
+			// ---- 1) Manager buffering: on shutdown the entries land verbatim in the docs handover ledger and must not be delivered opportunistically ----
 			// @segment-1
 			const sent1: string[] = [];
 			const { handlers: h1, pi: pi1 } = makePi(sent1, { value: false });
@@ -491,7 +491,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(idx(docsItems, 0).to === "m1" && idx(docsItems, 0).from === "阿一", `落盘要保留收发双方：${JSON.stringify(idx(docsItems, 0))}`).toBeTruthy();
 			expect(sent1.length, `落盘期间不得投递任何消息：${JSON.stringify(sent1)}`).toBe(0);
 
-			// ---- 2) boss 缓冲：只随同会话 reload 走 handoff，不落交接簿 ----
+			// ---- 2) Boss buffering: leaves only through the same-session reload handoff, never into the handover ledger ----
 			// @segment-2
 			const sent2: string[] = [];
 			const { handlers: h2, pi: pi2 } = makePi(sent2, { value: false });
@@ -508,27 +508,27 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer.map((item) => item.text).join("|"), "handoff 里的正文必须原样且保序").toBe("待投回执：w1 已完成|待投回执：w2 已完成");
 			expect(!(dev<{ items: ReloadItem[] } | undefined>(handoverOf(paths).departments["@boss"])?.items.length ?? 0), "boss 缓冲不得落进交接簿").toBeTruthy();
 
-			// ---- 3) 同会话重建：只靠真实 reload，无任何后续事件也投出一次（B）----
+			// ---- 3) Rebuilding the same session: the real reload alone delivers once, even with no follow-up event (B) ----
 			// @segment-3
 			const sent3: string[] = [];
 			const { handlers: h3, pi: pi3 } = makePi(sent3, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi3));
 			await H(h3, "session_start")({ reason: "reload" }, ctxFor("sess-f"));
-			// 只等扩展自己排的那次 microtask 结算；**不**调 agent_settled、不喂任何 input。
+			// Only wait for the one microtask the extension scheduled; do **not** call agent_settled and feed no input.
 			await microtaskBoundary();
 			const rt3 = lastStarted(started);
 			expect(sent3.length, `reload 后无后续事件也必须投出恰好一次，实际 ${sent3.length}：${JSON.stringify(sent3)}`).toBe(1);
-			// 重放条目与常规条目走同一次合并交付（`followup-batch.ts` 的既有合并契约）。
+			// Replayed entries go through the same merged delivery as regular ones (`followup-batch.ts` keeps that merge contract).
 			expect(idx(sent3, 0), `重放必须按合并契约投原文：${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "待投回执：w1 已完成" }, { text: "待投回执：w2 已完成" }]));
 			expect(!/\[Handover|previous manager departed/.test(idx(sent3, 0)), "boss 回放不得套用交接渲染头行").toBeTruthy();
 			expect(rt3.followUpBatcher.count("boss"), "投出后常规缓冲应清空").toBe(0);
 			expect(rt3.takeReplayedBoss().length, "投出后重放队列应清空").toBe(0);
-			// 再补一次真实结算：两支队列都空就必须返回 false，不得重复投第二遍。
+			// Settle for real one more time: with both queues empty it must return false and must not deliver a second time.
 			await H(h3, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
 			await microtaskBoundary();
 			expect(sent3.length, `结算时两支队列皆空，不得重复投递，实际 ${sent3.length}`).toBe(1);
 
-			// ---- 2b) 重放队列必须活到 `session_shutdown` 的 takeBossBuffer：不能被 stopScheduling 清掉 ----
+			// ---- 2b) The replay queue must survive until `session_shutdown` calls takeBossBuffer: stopScheduling must not clear it ----
 			// @segment-2b
 			const sent2b: string[] = [];
 			const { handlers: h2b, pi: pi2b } = makePi(sent2b, { value: false });
@@ -539,18 +539,18 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投甲" });
 			rt2b.followUpBatcher.enqueue("boss", { text: "常规待投乙" });
 			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
-			// 模拟「重放那次 queueMicrotask 还没跑 / 投递失败」：条目仍在重放队列里。
+			// Simulate "the replay microtask has not run yet / delivery failed": entries are still sitting in the replay queue.
 			expect(rt2b.takeReplayedBoss().length, "前置：重放队列应有 1 条").toBe(1);
 			rt2b.restoreBossBuffer([{ text: "重放待投" }]);
 			await H(h2b, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f-2b"));
 			const handoff2b = reloadSnapshot();
 			expect(handoff2b && Array.isArray(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer), `2b reload handoff 应带 bossBuffer：${JSON.stringify(handoff2b?.bossBuffer)}`).toBeTruthy();
-			// 顺序：重放队列在时间上更早，`takeBossBuffer()` 把它排在常规缓冲之前。
+			// Order: the replay queue is earlier in time, so `takeBossBuffer()` puts it ahead of the regular buffer.
 			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text).join("|"), `2b stopScheduling 不得清掉重放队列，实际 ${JSON.stringify(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text))}`).toBe("重放待投|常规待投甲|常规待投乙");
 			expect(sent2b.length, `2b 停机期间不得投递：${JSON.stringify(sent2b)}`).toBe(0);
 			delete reloadHandoff.__piStewardReload;
 
-			// ---- 4) 前台不可达：条目必须退回缓冲等下次，不许静默丢弃 ----
+			// ---- 4) Foreground unreachable: entries must go back to the buffer and wait, never be dropped silently ----
 			// @segment-4
 			const dead = { value: true };
 			const wait = () => new Promise((r) => setTimeout(r, 30));
@@ -566,10 +566,10 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			dead.value = false;
 			await H(h5, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
 			await wait();
-			// 第 3 段已投出 1 条（合并后），这里补投的那条是第 2 条。
+			// Stage 3 already delivered one (merged); the extra delivery here is entry number two.
 			expect(rt5.followUpBatcher.count("boss") === 0 && sent3.length === 2, `恢复可达后应补投成功：缓冲 ${rt5.followUpBatcher.count("boss")} / 已收 ${sent3.length}`).toBeTruthy();
 
-			// ---- 5) 异 session 的同 cwd reload 不得消费别人的缓冲 ----
+			// ---- 5) A same-cwd reload of a different session must not consume someone else's buffer ----
 			// @segment-5
 			rt5.followUpBatcher.enqueue("boss", { text: "不该被别的会话吃掉" });
 			await H(h5, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
@@ -585,7 +585,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(rt6.followUpBatcher.count("boss"), `异会话不得消费别人的缓冲，实际 ${rt6.followUpBatcher.count("boss")}`).toBe(0);
 			expect(sent4.length, `异会话不该收到任何回放，实际 ${JSON.stringify(sent4)}`).toBe(0);
 
-			// ---- 5b) 错配先 delete 的回归：别的会话先 start 不得吃掉 handoff，原会话回来仍要拿到 ----
+			// ---- 5b) Regression for the earlier delete-first bug: another session starting first must not eat the handoff, and the original session still gets it ----
 			// @segment-5b
 			const sentOwnerBefore: string[] = [];
 			const { handlers: hA1, pi: piA1 } = makePi(sentOwnerBefore, { value: false });
@@ -598,7 +598,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await H(hA1, "session_shutdown")({ reason: "reload" }, ctxFor("sess-owner"));
 			expect(reloadSnapshot()?.sessionId, `前置：reload 必须写出本会话的 handoff，实际 ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
 
-			// 同 cwd、异 sessionId 的前台先 start：不得消费（修前这里会把整包删掉）。
+			// A foreground with the same cwd but another sessionId starts first: it must not consume (before the fix this deleted the whole batch).
 			const sentIntruder: string[] = [];
 			const { handlers: hB1, pi: piB1 } = makePi(sentIntruder, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piB1));
@@ -608,7 +608,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(reloadSnapshot()?.sessionId, `异会话 start 不得吃掉别人的 handoff（错配必须原样保留），实际 ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
 			expect(sentIntruder.length, `异会话不得收到回放，实际 ${JSON.stringify(sentIntruder)}`).toBe(0);
 
-			// 原会话回来：恰好投一次，按合并契约且保序。
+			// The original session returns: delivered exactly once, per the merge contract and in order.
 			const sentOwner: string[] = [];
 			const { handlers: hA2, pi: piA2 } = makePi(sentOwner, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piA2));
@@ -618,7 +618,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(idx(sentOwner, 0), `回放必须按合并契约保序：${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "保序甲" }, { text: "保序乙" }]));
 			expect(reloadHandoff.__piStewardReload, "命中并投出后 handoff 必须被消费掉").toBe(undefined);
 
-			// 再 start 一次（同会话）：不得双投。
+			// Start once more (same session): no double delivery.
 			const sentOwnerAgain: string[] = [];
 			const { handlers: hA3, pi: piA3 } = makePi(sentOwnerAgain, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piA3));
@@ -626,7 +626,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await microtaskBoundary();
 			expect(sentOwnerAgain.length, `handoff 已消费，重复 start 不得再投，实际 ${JSON.stringify(sentOwnerAgain)}`).toBe(0);
 
-			// ---- 5c) 并发 start：两个实例同时收到同一会话的 reload ⇒ 合计只投一次 ----
+			// ---- 5c) Concurrent start: two instances receive the same session's reload => exactly one delivery in total ----
 			// @segment-5c
 			const { handlers: hR0, pi: piR0 } = makePi([], { value: false });
 			install(dev<Parameters<typeof install>[0]>(piR0));
@@ -641,7 +641,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			const { handlers: hRY, pi: piRY } = makePi(sentRaceY, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piRX));
 			install(dev<Parameters<typeof install>[0]>(piRY));
-			// 两个实例同时收到同一会话的 reload：不 await 第一个，让它们真正交错。
+			// Two instances receive the same session's reload at once: do not await the first, so they really interleave.
 			await Promise.all([
 				H(hRX, "session_start")({ reason: "reload" }, ctxFor("sess-race")),
 				H(hRY, "session_start")({ reason: "reload" }, ctxFor("sess-race")),
@@ -649,7 +649,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await microtaskBoundary();
 			expect(sentRaceX.length + sentRaceY.length, `并发 start 合计只许投一次，实际 ${sentRaceX.length + sentRaceY.length}：${JSON.stringify([...sentRaceX, ...sentRaceY])}`).toBe(1);
 			delete reloadHandoff.__piStewardReload;
-			// ---- 6) 重放条目必须并进常规队列的**同一次**合并交付，不得按条拆投 ----
+			// ---- 6) Replayed entries must join the regular queue's **same** merged delivery, never be delivered one by one ----
 			// @segment-6
 			const sent6: string[] = [];
 			const { handlers: h7, pi: pi7 } = makePi(sent6, { value: false });
@@ -665,7 +665,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(idx(sent6, 0), `必须按原序合并：${JSON.stringify(idx(sent6, 0))}`).toBe(mergeFollowUpTexts([{ text: "重放一" }, { text: "重放二" }, { text: "常规三" }]));
 			expect(rt7.followUpBatcher.count("boss") === 0 && rt7.takeReplayedBoss().length === 0, "投出后两支队列都要清空").toBeTruthy();
 
-			// 6b) 前台不可达时两支队列必须各自按原序回填，恢复后仍是一次合并交付。
+			// 6b) When the foreground is unreachable both queues must be refilled in their original order, and recovery still yields one merged delivery.
 			const deadMerge = { value: true };
 			const { handlers: h8, pi: pi8 } = makePi(sent6, deadMerge);
 			install(dev<Parameters<typeof install>[0]>(pi8));
@@ -683,8 +683,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			await wait();
 			expect(sent6.length, `恢复可达后应只补投一次，实际 +${sent6.length - sent6Before}`).toBe(sent6Before + 1);
 			expect(last(sent6), `回填后必须保序合并：${JSON.stringify(last(sent6))}`).toBe(mergeFollowUpTexts([{ text: "重放甲" }, { text: "重放乙" }, { text: "常规丙" }]));
-			// ---- 7) 合并投递：常规 3 条 + 重放 2 条只投一次；失败重填不互相污染 ----
-			// 用 `deliverToBoss` 桩计数真实调用，断言「只调一次」而不是只看正文。
+			// ---- 7) Merged delivery: 3 regular + 2 replayed entries are delivered once; a failed refill does not cross-contaminate ----
+			// Count real calls with a `deliverToBoss` stub, asserting "called once" rather than only inspecting the body.
 			const delivered7: string[] = [];
 			const sent7: string[] = [];
 			const dead7 = { value: true };
@@ -713,8 +713,8 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(readCalls(), `两条来源必须只调一次 deliverToBoss，实际 ${readCalls()}`).toBe(1);
 			expect(idx(delivered7, 0), `payload 必须重放在前、常规在后并按 --- 连接：${JSON.stringify(idx(delivered7, 0))}`).toBe(payload7);
 			expect(idx(delivered7, 0).split("\n\n---\n\n").length, "payload 应是 5 条正文").toBe(5);
-			// 失败重填：重放条回重放队列、常规条回常规队列，各自保序。
-			// （`takeReplayedBoss` 会清空，所以只取一次存下来再断言。）
+			// Failed refill: replayed entries return to the replay queue and regular ones to the regular queue, each keeping its order.
+			// (`takeReplayedBoss` empties it, so store the value once and assert on that.)
 			const keptReplayed7 = rt9.takeReplayedBoss();
 			expect(keptReplayed7.length === 2 && rt9.followUpBatcher.count("boss") === 3, `失败后两支队列必须各自回填：重放 ${keptReplayed7.length} / 常规 ${rt9.followUpBatcher.count("boss")}`).toBeTruthy();
 			expect(keptReplayed7.map((item) => item.text).join("|"), `重放条必须原序回填：${JSON.stringify(keptReplayed7.map((item) => item.text))}`).toBe("重放一|重放二");
@@ -725,9 +725,9 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(idx(delivered7, 1), `重填后 payload 必须与失败那次逐字相同：${JSON.stringify(idx(delivered7, 1))}`).toBe(idx(delivered7, 0));
 			expect(rt9.followUpBatcher.count("boss") === 0 && rt9.takeReplayedBoss().length === 0, "投出后两支队列都要清空").toBeTruthy();
 		} finally {
-			// 每个装出来的运行时都带定时器（状态心跳/poll），一个不停就会吊住整条单测进程不退。
+			// Every constructed runtime carries timers (status heartbeat/poll), and one left running keeps the whole test process alive.
 			for (const rt of started) {
-				try { rt.stop(); } catch { /* 已停过就算了 */ }
+				try { rt.stop(); } catch { /* stopping again is a no-op */ }
 			}
 			StewardRuntime.prototype.start = originalStart;
 		}
@@ -736,7 +736,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 	}
 });
 
-// ---------------------------------------------------------------- 损坏账本：reload 恢复只降级，不阻断缓冲回放
+// ---------------------------------------------------------------- Corrupt ledger: reload recovery only degrades, it does not block buffered replay
 it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完成", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const registerSteward = (__load1).default;
@@ -803,7 +803,7 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 		await H(h1, "session_shutdown")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
 		const handoff = reloadSnapshot();
 		expect(handoff && handoff.sessionId === "sess-corrupt-reload" && dev<{ bossBuffer: ReloadItem[] }>(handoff).bossBuffer?.length === 1, `reload handoff 应带本会话与 1 条 boss 缓冲：${JSON.stringify(handoff)}`).toBeTruthy();
-		// 崩溃窗口：账本被写坏成 0 字节，旧码在 resumeTasks 里抛错 → 后面的缓冲回放整段断掉。
+		// Crash window: the ledger was truncated to 0 bytes and the old code threw inside resumeTasks, cutting the whole buffered replay.
 		writeFileSync(paths.tasks, "", "utf8");
 		notices.length = 0;
 		const { handlers: h2, pi: pi2 } = makePi(sent);
@@ -818,7 +818,7 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 			try {
 				rt.stop();
 			} catch {
-				// 已停过就算了。
+				// Stopping again is a no-op.
 			}
 		}
 		StewardRuntime.prototype.start = originalStart;
@@ -827,7 +827,7 @@ it("reload：账本损坏时中断恢复只告警，boss 缓冲回放照常完�
 	}
 });
 
-// ---------------------------------------------------------------- headless：坏账本告警不依赖 UI
+// ---------------------------------------------------------------- headless: a corrupt-ledger warning does not depend on the UI
 it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示一次，缓冲仍回放一次", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const extension = __load1;
@@ -837,7 +837,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 	const dir = mkdtempSync(join(tmpdir(), "steward-headless-warn-"));
 	const paths = stewardPaths(dir);
 	const crashFile = join(dir, "crash", "crash.log");
-	// 单测默认把全局崩溃日志设为 none（见 lib/context.mjs）：这里显式指到临时目录，走生产同一条环境配置。
+	// Tests default the global crash log to none (see lib/context.mjs); this points it at a temp dir so the production env config is exercised.
 	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
 	process.env.PI_STEWARD_CRASH_LOG = crashFile;
 	const team = loadTeam(paths);
@@ -884,7 +884,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		},
 		sessionManager: { getEntries: () => [], getSessionId: () => sessionId, getSessionFile: () => join(dir, "s.jsonl") },
 	});
-	// 崩溃日志按 `===== <ts> [source]` 分块：只取本任务写的 runtime-warning 块，并解析出团队上下文。
+	// Crash logs are chunked per `===== <ts> [source]`: only the runtime-warning block written by this task is taken, and the team context is parsed out of it.
 	const warningBlocks = (file = crashFile) => {
 		if (!existsSync(file)) return [];
 		return readFileSync(file, "utf8")
@@ -900,7 +900,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve));
 	};
 	try {
-		// ---- 阶段 1：有 UI 的前台只 toast 一次，正文必须同时已经落盘 ----
+		// ---- Phase 1: a foreground with a UI toasts only once, and the body must already be on disk ----
 		const uiNotices: Array<{ text: string; level?: string }> = [];
 		const sent: string[] = [];
 		const { handlers: h1, pi: pi1 } = makePi(sent);
@@ -926,7 +926,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		expect(loggedLedger.some((block) => block.summary.includes("skipping orphaned worktree claim cleanup") || block.summary.includes("skipping published-report reconciliation") || block.summary.includes("treating it as no tasks awaiting recovery")), `恢复入口的降级必须可在 logs 定位：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 		expect(loggedLedger.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `告警必须带项目和团队上下文：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 
-		// ---- 阶段 2：同一恢复入口换成 headless 前台，只靠落盘可定位 ----
+		// ---- Phase 2: the same recovery entry with a headless foreground locates it purely from disk ----
 		lastStarted(started).followUpBatcher.enqueue("boss", { text: "headless 回放恰好一次" });
 		await H(h2, "session_shutdown")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		sent.length = 0;
@@ -942,12 +942,12 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 		expect(headlessBlocks.some((block) => block.summary.includes("Task ledger")), `headless 的恢复告警必须能从 logs 读到：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 		expect(headlessBlocks.every((block) => block.cwd === dir && block.summary.startsWith("[team:default] ")), `headless 告警也必须可定位到项目与团队：${JSON.stringify(headlessBlocks)}`).toBeTruthy();
 
-		// ---- 阶段 3：扭转到崩溃日志的既有轮转/清理，并验证脱敏与失败隔离 ----
-		// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+		// ---- Phase 3: rotate/cleanup on the crash log, verifying redaction and failure isolation ----
+		// The token is concatenated at runtime: the source never stores the full form, so the test stub itself is not a leak point.
 		const secret = ["sk", "abcdefgh", "12345678"].join("-");
 		const rotating = join(dir, "rotating", "crash.log");
 		const padding = "x".repeat(400);
-		// 小阈值合成环境：第二条必须把第一条轮转到 `.1`（appendCrashLog 自带 2 MiB 轮转同一实现）。
+		// A small threshold synthesises the environment: the second entry must rotate the first to `.1` (appendCrashLog has the same 2 MiB rotation).
 		logRuntimeWarning(paths, `轮转甲 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
 		logRuntimeWarning(paths, `轮转乙 ${secret}`, { path: rotating, maxBytes: 300, detail: padding });
 		expect(existsSync(`${rotating}.1`), "超过 maxBytes 必须轮转出 .1，避免日志无界增长").toBeTruthy();
@@ -956,33 +956,33 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 			expect(!text.includes(secret), `${file} 不得落盘原始令牌`).toBeTruthy();
 			expect(text.includes("[REDACTED]"), `${file} 必须保留脱敏标记`).toBeTruthy();
 		}
-		// ---- 边界回归：脱敏必须先于限长，截断点落在凭据中间也不能漏前缀 ----
+		// ---- Boundary regression: redaction must precede truncation, so a cut through the middle of a credential leaks no prefix ----
 		const boundary = join(dir, "boundary", "crash.log");
-		// summary 900：让截断边正好落在 URL 密码中段（clip-first 会留下 `https://user:s3`）。
+		// summary 900: place the cut exactly inside a URL password (clip-first would leave `https://user:s3`).
 		logRuntimeWarning(paths, `${"A".repeat(860)} https://user:s3cr3tpass@host/x`, {
 			path: boundary,
 			maxBytes: 64 * 1024 * 1024,
 		});
-		// detail 8000：让截断边落在 `token=` 赋值的中段（clip-first 会留下裸值片段）。
+		// detail 8000: place the cut inside a `token=` assignment (clip-first would leave a bare value fragment).
 		logRuntimeWarning(paths, "边界 detail 脱敏", {
 			path: boundary,
 			maxBytes: 64 * 1024 * 1024,
 			detail: `${"B".repeat(7980)} token=s3cr3tvalue1234567890 and more padding here`,
 		});
 		const boundaryText = readFileSync(boundary, "utf8");
-		// 截断点落在凭据中段：只有「先脱敏」时，截出来的才是 [REDACTED] 的前缀而不是裸凭据。
+		// Cut inside a credential: only "redact first" yields a prefix of [REDACTED] instead of the raw credential.
 		expect(boundaryText.includes("https://[REDACTED]@hos") && !boundaryText.includes("https://user:"), `URL 凭据截断处必须已替换成 [REDACTED]：${boundaryText.match(/https:\/\/[^…]*/) ?? "(无)"}`).toBeTruthy();
 		expect(boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"), `token= 赋值截断处必须已替换成 [REDACTED]：${boundaryText.match(/token=[^ ]*/) ?? "(无)"}`).toBeTruthy();
 
-		// 失败隔离：禁用（none）与路径不可写都只返回 undefined，绝不抛错。
+		// Failure isolation: disabled (none) and an unwritable path both return undefined and never throw.
 		process.env.PI_STEWARD_CRASH_LOG = "none";
 		expect(logRuntimeWarning(paths, `禁用配置 ${secret}`), "PI_STEWARD_CRASH_LOG=none 时必须静默跳过").toBe(undefined);
 		process.env.PI_STEWARD_CRASH_LOG = crashFile;
 		const blocked = join(dir, "blocked");
 		mkdirSync(blocked, { recursive: true });
-		// 把 path 指向目录：appendFileSync 必败（EISDIR），走既有异常隔离返回 undefined。
+		// Point path at a directory: appendFileSync must fail (EISDIR) and the existing exception isolation returns undefined.
 		expect(logRuntimeWarning(paths, "不可写路径", { path: blocked }), "日志落盘失败必须静默隔离").toBe(undefined);
-		// 既有清理：/steward logs clear 同款 clearCrashLog 能清掉主文件与轮转备份。
+		// Existing cleanup: the same clearCrashLog used by /steward logs clear removes the main file and the rotated backup.
 		expect(clearCrashLog(crashFile), "既有清理入口应能清空崩溃日志").not.toBe(undefined);
 		expect(!existsSync(crashFile), "清理后主日志必须消失").toBeTruthy();
 	} finally {
@@ -990,7 +990,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 			try {
 				rt.stop();
 			} catch {
-				// 已停过就算了。
+				// Stopping again is a no-op.
 			}
 		}
 		StewardRuntime.prototype.start = originalStart;
@@ -1001,7 +1001,7 @@ it("headless：坏账本 reload 告警必须落盘可查且脱敏，UI 只提示
 	}
 });
 
-// ---------------------------------------------------------------- stopAndWait：停机失败的告警缺口
+// ---------------------------------------------------------------- stopAndWait: the warning gap when shutdown fails
 it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告警并继续收尾，正常启停不刷日志", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { createTeamDir, teamExists } = __load4;
@@ -1014,7 +1014,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 	const crashFile = join(dir, "crash", "crash.log");
 	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
 	process.env.PI_STEWARD_CRASH_LOG = crashFile;
-	// 令牌在运行时拼接：源码里不存完整形态，避免测试桩自身成为泄漏点。
+	// The token is concatenated at runtime: the source never stores the full form, so the test stub itself is not a leak point.
 	const leak = ["sk", "deadbeef", "cafe"].join("-");
 	const originalStart = StewardRuntime.prototype.start;
 	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
@@ -1077,7 +1077,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-a"));
 		expect(lastStarted(started), "前置：应先启动实例").toBeTruthy();
 
-		// ---- 1) session_start 摘旧实例（同 cwd 换 session）停机失败：继续恢复链路 ----
+		// ---- 1) session_start detaches the old instance (same cwd, new session) and its shutdown fails: the recovery chain continues ----
 		rejectStop = true;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-b"));
 		const afterDetach = warningBlocks();
@@ -1086,7 +1086,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		expect(detachBlock?.includes("Old session: sess-stop-a") && detachBlock?.includes("new session: sess-stop-b"), `告警必须带会话上下文：${detachBlock}`).toBeTruthy();
 		expect(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak), `停机失败告警必须走 M13 脱敏：${detachBlock}`).toBeTruthy();
 
-		// ---- 2) 切团队停机失败：切队照常完成 ----
+		// ---- 2) A team switch whose shutdown fails: the switch still completes ----
 		createTeamDir(dir, "beta");
 		expect(teamExists(dir, "beta"), "前置：命名团队必须已建好").toBeTruthy();
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-b"));
@@ -1097,7 +1097,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		expect(switchBlock, `切团队停机失败必须留告警：${JSON.stringify(warningBlocks())}`).toBeTruthy();
 		expect(dev<string>(switchBlock).includes("Team before switch: default") && dev<string>(switchBlock).includes("target team: beta"), `切团队告警必须带前后团队：${switchBlock}`).toBeTruthy();
 
-		// ---- 3) 会话关闭停机失败：关闭与 reload 快照照常完成 ----
+		// ---- 3) A session close whose shutdown fails: closing and the reload snapshot still complete ----
 		rejectStop = true;
 		const beforeClose = warningBlocks().length;
 		await H(h, "session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-b"));
@@ -1105,8 +1105,8 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		expect(closeBlock, `关闭期停机失败必须留告警：${JSON.stringify(warningBlocks().slice(beforeClose))}`).toBeTruthy();
 		expect(dev<string>(closeBlock).includes("Close reason: shutdown") && dev<string>(closeBlock).includes("session: sess-stop-b"), `关闭告警必须带原因与会话：${closeBlock}`).toBeTruthy();
 
-		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，且旧实例仍要停机、后续恢复不被截断 ----
-		// 测试桩的 ctx.ui 没有 setEditorComponent：attach 后 detachRuntime 的 ui.exit 必抛。
+		// ---- 3b) detach itself throws (a UI cleanup exception): it must stay inside the guard, the old instance must still stop, and the recovery must not be cut ----
+		// The test stub's ctx.ui has no setEditorComponent: after attach, detachRuntime's ui.exit always throws.
 		rejectStop = false;
 		await H(h, "cmd:steward")("attach", ctxFor("sess-stop-b"));
 		const beforeDetachThrow = warningBlocks().length;
@@ -1121,7 +1121,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-e"));
 		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("steward")), `detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`).toBeTruthy();
 
-		// ---- 4) 正常重复启停：不得平白刷告警（只有真实失败才落盘）----
+		// ---- 4) Normal repeated start/stop: no gratuitous warnings (only real failures are written to disk) ----
 		rejectStop = false;
 		const beforeNormal = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-c"));
@@ -1133,7 +1133,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 			try {
 				rt.stop();
 			} catch {
-				// 已停过就算了。
+				// Stopping again is a no-op.
 			}
 		}
 		StewardRuntime.prototype.start = originalStart;
@@ -1145,7 +1145,7 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 	}
 });
 
-// ---------------------------------------------------------------- detach 异常：界面清理抛错不能留下旧实例
+// ---------------------------------------------------------------- detach exceptions: a UI cleanup throw must not leave the old instance behind
 it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，交接后绑定新会话身份", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const extension = __load1;
@@ -1194,7 +1194,7 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		return { handlers, pi };
 	};
 	const notices: Array<{ text: string; level?: string }> = [];
-	// 测试桩故意不带 setEditorComponent：attach 能进模式，ui.exit 还原编辑器时必抛。
+	// The stub deliberately lacks setEditorComponent: attach enters the mode and ui.exit throws while restoring the editor.
 	const ctxFor = (sessionId: string) => ({
 		reason: "startup",
 		cwd: dir,
@@ -1232,13 +1232,13 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		expect(uiBlock, `界面清理异常必须单独留诊断：${JSON.stringify(blocks)}`).toBeTruthy();
 		expect(dev<string>(uiBlock).includes("setEditorComponent") || dev<string>(uiBlock).includes("is not a function"), `界面诊断必须带真实错误：${uiBlock}`).toBeTruthy();
 		expect(!blocks.some((block) => block.includes("the old runtime on session/cwd switch")), `停机成功时不得报停机失败：${JSON.stringify(blocks)}`).toBeTruthy();
-		// 交接后必须绑新身份：旧实例不得被 ensureRuntime 复用。
+		// After the handover the new identity must be bound: ensureRuntime must not reuse the old instance.
 		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new"));
 		expect(lastStarted(started), "旧实例被复用：交接后仍命中旧 runtime").not.toBe(old);
 		expect(lastStarted(started).options.sessionId, `新实例必须绑新会话：${lastStarted(started).options.sessionId}`).toBe("sess-ui-new");
 		expect(stopped.length, `交接后不得再停旧实例：${stopped.length} 次`).toBe(1);
 
-		// 双失败：界面清理抛错 + stopAndWait 拒绝。两类诊断必须各一条，界面日志不得预告停机结果。
+		// Double failure: the UI cleanup throws and stopAndWait rejects. There must be one diagnosis each, and the UI log must not predict the shutdown outcome.
 		await H(h, "cmd:steward")("attach", ctxFor("sess-ui-new"));
 		const old2 = lastStarted(started);
 		stopStub = "reject";
@@ -1259,7 +1259,7 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 			try {
 				rt.stop();
 			} catch {
-				// 已停过就算了。
+				// Stopping again is a no-op.
 			}
 		}
 		StewardRuntime.prototype.start = originalStart;
@@ -1271,7 +1271,7 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 	}
 });
 
-// ---------------------------------------------------------------- boss 直投失败：三处都不能吞掉回执
+// ---------------------------------------------------------------- Boss direct delivery fails: none of the three paths may swallow the receipt
 it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓冲里，恢复后按原序合成一次投出", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { mergeFollowUpTexts } = __load2;
@@ -1292,7 +1292,7 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 	try {
 		const segments = (text: string) => text.split("\n\n---\n\n");
 
-		// A) boss 空闲 + 缓冲已有 2 条 + 投递失败：整段（含本次）留在缓冲里，顺序不变。
+		// A) Boss idle with 2 buffered entries and a failing delivery: the whole segment (this one included) stays buffered, order unchanged.
 		runtime.config.bossDelivery = "queue";
 		runtime.followUpBatcher.enqueue("boss", { text: "甲" });
 		runtime.followUpBatcher.enqueue("boss", { text: "乙" });
@@ -1302,7 +1302,7 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 		expect(sent.length === 1 && last(sent).text === mergedABC, `失败那次应按「已有 + 本次」合并投一次：${JSON.stringify(sent)}`).toBeTruthy();
 		expect(runtime.followUpBatcher.count("boss"), `失败后缓冲里应剩一条合成载荷，实际 ${runtime.followUpBatcher.count("boss")}`).toBe(1);
 
-		// B) 恢复可达后 flush：一条合成载荷原样投出，且不会叠出双 `---`。
+		// B) Flush once the boss is reachable again: one synthesised payload goes out verbatim and never stacks a second `---`.
 		dead.value = false;
 		expect(runtime.flushFollowUps("boss"), "恢复可达后应投出并返回 true").toBe(true);
 		expect(sent.length, `恢复后应只补投一次，实际 ${sent.length}：${JSON.stringify(sent)}`).toBe(2);
@@ -1310,7 +1310,7 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 		expect(segments(last(sent).text).length, `回填不得叠出多余分隔符：${JSON.stringify(last(sent).text)}`).toBe(3);
 		expect(runtime.followUpBatcher.count("boss"), "投出后缓冲应清空").toBe(0);
 
-		// C-1) 配置成 steer 时投不出去：降级留在缓冲，不丢（宁可下轮走 queue）。
+		// C-1) Configured as steer it cannot deliver: degrade by keeping it buffered rather than losing it (better to go through queue next round).
 		runtime.config.bossDelivery = "steer";
 		dead.value = true;
 		runtime.delivery.deliverBossDirect("急件一", false);
@@ -1321,7 +1321,7 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 		expect(last(sent).text === "急件一" && last(sent).delivery === "queue", `降级条目应走 queue 投原文：${JSON.stringify(last(sent))}`).toBeTruthy();
 		expect(runtime.followUpBatcher.count("boss"), "降级条目投出后缓冲应清空").toBe(0);
 
-		// C-2) boss 在跑 + 连发到阈值：`enqueue` 交出的整段转入 steerBatcher，turn_end 刷出时投不出去必须整段回填。
+		// C-2) Boss running plus sends up to the threshold: the segment `enqueue` hands over moves into steerBatcher, and a turn_end flush that cannot deliver must refill it whole.
 		runtime.config.bossDelivery = "auto";
 		runtime.setBossState("running");
 		dead.value = true;
@@ -1346,4 +1346,4 @@ it("deliverBossDirect：前台投递失败时三处都必须把回执留在缓�
 	}
 });
 
-// ---- 暂离与召回：解雇 = 暂离，30 分钟窗口，整部门解散 ----
+// ---- Leave and recall: firing means leaving, a 30-minute window, whole-department dissolution ----

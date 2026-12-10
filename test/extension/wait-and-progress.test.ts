@@ -43,7 +43,7 @@ it("汇聚等待：boss mode=all 合并多个并行常规回执，全部完工�
 			return { status: "done", text: `${member} 完工` };
 		};
 
-		// 无在途任务时 mode=all 跳过休眠（不 terminate），且默认兜底时长为 1 小时（3600s）。
+		// With no in-flight task, mode=all skips the sleep (no terminate) and the default fallback window is one hour (3600s).
 		const seenRequests: WaitRequest[] = [];
 		const waitTool = createWaitTool("boss", (req) => {
 			seenRequests.push(req);
@@ -54,7 +54,7 @@ it("汇聚等待：boss mode=all 合并多个并行常规回执，全部完工�
 		expect(!("terminate" in skipped) && toolDetails(skipped).skipped === true, "无在途任务时应跳过等待而不结束本轮").toBeTruthy();
 		expect(seenRequests[0]?.seconds, `默认内置唤醒时长应为 3600 秒（1 小时），实际 ${seenRequests[0]?.seconds}`).toBe(3600);
 
-		// 派出两个并行任务，然后开启 mode=all 汇聚屏障（不传 tasks 自动追踪全部 boss 在途任务）。
+		// Dispatch two parallel tasks, then arm a mode=all aggregation barrier (no tasks argument tracks every boss in-flight task automatically).
 		gates.set("w1", deferred());
 		gates.set("w2", deferred());
 		const r1 = await runtime.talk("w1", "改文件 A");
@@ -62,12 +62,12 @@ it("汇聚等待：boss mode=all 合并多个并行常规回执，全部完工�
 		const waitRes = await waitTool.execute("w1", { mode: "all" }, undefined, undefined, TOOL_CTX);
 		expect(waitRes.terminate === true && (toolDetails(waitRes).tracking as readonly string[] | undefined)?.length === 2, `应追踪两条在途任务：${JSON.stringify(waitRes)}`).toBeTruthy();
 
-		// 第一个任务完工：被缓冲，不唤醒 boss。
+		// The first task finishes: buffered, boss not woken.
 		gates.get("w1").resolve();
 		await new Promise((resolve) => setTimeout(resolve, 40));
 		expect(delivered.length, `首个常规完工应被缓冲，实际投递：${JSON.stringify(delivered)}`).toBe(0);
 
-		// 第二个任务完工：合并成一条批量回执，唤醒一次。
+		// The second task finishes: the two merge into one batch receipt and boss wakes once.
 		gates.get("w2").resolve();
 		await runtime.settlePending(2000);
 		expect(delivered.length, `全部完工应合并为 1 条投递，实际 ${delivered.length}`).toBe(1);
@@ -104,7 +104,7 @@ it("汇聚等待：失败告警与到期立即刷出已缓冲回执，不丢消�
 			return member === "w1" ? { status: "done", text: "w1 正常完成" } : w2Outcome;
 		};
 
-		// 场景 1：w1 先完工被缓冲，w2 失败立刻打破屏障并走 steer 合并交付。
+		// Scenario 1: w1 finishes first and is buffered; w2 failing breaks the barrier immediately and delivers the merged receipt via steer.
 		gates.set("w1", deferred());
 		gates.set("w2", deferred());
 		const t1 = await runtime.talk("w1", "步骤一");
@@ -118,7 +118,7 @@ it("汇聚等待：失败告警与到期立即刷出已缓冲回执，不丢消�
 		expect(delivered.length === 1 && delivered[0]?.delivery === "steer", `失败应立即以 steer 打破屏障：${JSON.stringify(delivered)}`).toBeTruthy();
 		expect(delivered[0]?.text.includes("w1 正常完成") && delivered[0]?.text.includes("test failed"), `应一并带出已缓冲回执与失败详情：${delivered[0]?.text}`).toBeTruthy();
 
-		// 场景 2：超时释放刷出已收集回执并标注仍在途任务。
+		// Scenario 2: a timeout release flushes the collected receipts and marks the tasks still in flight.
 		delivered.length = 0;
 		w2Outcome = { status: "done", text: "w2 晚到完工" };
 		gates.set("w1", deferred());
@@ -169,7 +169,7 @@ it("汇聚等待：manager 通过 wait_barrier 汇聚下属回执，暂离时缓
 		runtime.pool.abort = async () => {};
 		runtime.start();
 
-		// 主管派两个活，随后通过 rack 事件 wait_barrier 开启 mode=all。
+		// The manager dispatches two jobs and then arms mode=all through the rack wait_barrier event.
 		gates.set("w1", deferred());
 		gates.set("w2", deferred());
 		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
@@ -186,7 +186,7 @@ it("汇聚等待：manager 通过 wait_barrier 汇聚下属回执，暂离时缓
 		expect(toManager.length === 1 && toManager[0]?.name === "m1", `主管应只被合并唤醒一次：${JSON.stringify(toManager)}`).toBeTruthy();
 		expect(toManager[0]?.text.includes(r1.taskId) && toManager[0]?.text.includes(r2.taskId), `主管批量回执应含两项任务：${toManager[0]?.text}`).toBeTruthy();
 
-		// 场景 2：主管屏障内已缓冲一条回执时被暂离，缓冲回执转入部门交接簿不丢失。
+		// Scenario 2: the manager is paused while one receipt is buffered inside the barrier; the buffered receipt moves to the department handover ledger instead of being lost.
 		toManager.length = 0;
 		gates.set("w1", deferred());
 		gates.set("w2", deferred());
@@ -253,14 +253,14 @@ it("流水线等待与阶段进展：wait 默认 mode=any 不隐式汇聚，repo
 		runtime.start();
 
 		const emit = mustIndex(runtime.pool.eventHandlers, 0, "事件处理器");
-		// 直属 boss 的成员发 progress -> queue（非打断，空闲即唤醒）；发 blocker -> steer。
+		// A member directly under boss sends progress -> queue (non-interrupting, woken as soon as idle); a blocker -> steer.
 		emit("w2", { kind: "report", generation: 1, text: "已改完核心逻辑，开始跑单测", escalate: false, reportKind: "progress" });
 		emit("w2", { kind: "report", generation: 1, text: "需要确认接口兼容策略", escalate: false, reportKind: "blocker" });
 		expect(toBoss.length, `应投递两条给 boss，实际 ${toBoss.length}`).toBe(2);
 		expect(toBoss[0]?.delivery === "queue" && toBoss[0]?.text.includes("[progress from 阿二]") && toBoss[0]?.text.includes("still running"), `阶段进展应走 queue 并带 progress 头：${JSON.stringify(toBoss[0])}`).toBeTruthy();
 		expect(toBoss[1]?.delivery === "steer" && toBoss[1]?.text.includes("[reply from 阿二]"), `阻塞汇报应走 steer：${JSON.stringify(toBoss[1])}`).toBeTruthy();
 
-		// 部门成员发 progress -> 直接送给主管，且不打破主管已开启的汇聚屏障。
+		// A department member's progress -> delivered straight to the manager and does not break the aggregation barrier the manager already armed.
 		emit("w1", { kind: "report", generation: 1, text: "调研完成，准备改 auth.ts", escalate: false, reportKind: "progress" });
 		expect(toManager.length === 1 && toManager[0]?.name === "m1" && toManager[0]?.text.includes("[progress from 阿一]") && toManager[0]?.text.includes("still running"), `部门成员阶段进展应送达主管：${JSON.stringify(toManager)}`).toBeTruthy();
 		runtime.stop();
@@ -299,7 +299,7 @@ it("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在�
 		const r1 = await runtime.talk("w1", "修 core 模块", false, "m1");
 		const r2 = await runtime.talk("w2", "修 cli 入口");
 
-		// 模拟 rack 上报成员当前工具与预览。
+		// Simulate the rack reporting a member's current tool and preview.
 		const emit = mustIndex(runtime.pool.eventHandlers, 0, "事件处理器");
 		emit("w1", { kind: "tool_start", tool: "edit", generation: 1 });
 		emit("w1", { kind: "text_delta", text: "正在更新 runtime.ts 并准备跑单测", generation: 1 });
@@ -308,19 +308,19 @@ it("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在�
 		const bossSnapshot = runtime.formatActiveProgress("boss");
 		expect(bossSnapshot.includes(r2.taskId) && bossSnapshot.includes("阿二(w2)") && bossSnapshot.includes("tool bash") && !bossSnapshot.includes(r1.taskId), `boss 快照应只列直属在途任务与工具：${bossSnapshot}`).toBeTruthy();
 
-		// 成员预览同样要截在预算内且不切出半个 emoji（裸 slice 会留下孤立代理对）：R-23。
+		// Member previews are clipped within the budget too and never cut half an emoji (a bare slice leaves a lone surrogate): R-23.
 		emit("w2", { kind: "text_delta", text: `${"y".repeat(59)}👩‍💻尾巴`, generation: 1 });
 		const longPreview = runtime.formatActiveProgress("boss").split("\n").find((line) => line.includes("最近：")) ?? "";
 		const previewText = longPreview.split("最近：")[1] ?? "";
 		expect(isWellFormed(previewText), `成员预览不得切出孤立代理对：${JSON.stringify(previewText)}`).toBeTruthy();
 		expect(previewText.length, `成员预览预算不变：${previewText.length}`).toBeLessThanOrEqual(60);
 
-		// suffix 为空时预算不该白丢一格：clipText 按 suffix 实际长度预留（R-23 复审补洞）。
+		// An empty suffix must not waste a cell of budget: clipText reserves room for the suffix's real length (R-23 follow-up fix).
 		const { clipText } = __load4;
 		expect(clipText("x".repeat(50), 10, "").length, `suffix 为空仍须按预算计长：${clipText("x".repeat(50), 10, "").length}`).toBe(10);
 		expect(clipText("x".repeat(50), 10).length, `省略号仍占 1 格：${clipText("x".repeat(50), 10).length}`).toBe(10);
 
-		// 主管普通 wait（无 mode=all 屏障）到期时，也应收到下属的实时进度快照。
+		// A plain manager wait (no mode=all barrier) must also receive the subordinates' live progress snapshot before it expires.
 		emit("m1", { kind: "wait_timeout", generation: 1 });
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		expect(toManager.length === 1 && toManager[0]?.name === "m1", `主管到期应收到唤醒：${JSON.stringify(toManager)}`).toBeTruthy();
@@ -359,31 +359,31 @@ it("wait 门禁：无发出的在途任务或待回复事项时禁止 boss、man
 			return { status: "done", text: "完工" };
 		};
 
-		// 1) Boss：无在途任务且无运行成员 → 禁止 wait。
+		// 1) Boss: no in-flight task and no running member -> wait is refused.
 		const emptyBoss = runtime.checkBossWait({ mode: "any" }, false);
 		expect(!emptyBoss.allowed && emptyBoss.reason.includes("nothing to wait for"), `无在途事项时应拒绝 boss wait：${JSON.stringify(emptyBoss)}`).toBeTruthy();
-		// 本轮刚发过 talk → 放行。
+		// A talk sent this round -> allowed.
 		expect(runtime.checkBossWait({ mode: "any" }, true).allowed, "boss 本轮发过 talk 应允许 wait").toBe(true);
 
-		// 2) Boss：有在途任务 → 放行；显式指定不存在的任务 → 拒绝。
+		// 2) Boss: an in-flight task -> allowed; explicitly naming a task that does not exist -> refused.
 		const task = await runtime.createTask("w1", "修复问题");
 		expect(runtime.checkBossWait({ mode: "any" }, false).allowed, "有在途任务时应允许 boss wait").toBe(true);
 		const wrongTarget = runtime.checkBossWait({ mode: "any", tasks: ["t-nonexistent"] }, false);
 		expect(!wrongTarget.allowed, `指定不在途任务时应拒绝 boss wait：${JSON.stringify(wrongTarget)}`).toBeTruthy();
 
-		// 3) 任务完工进入 pending_review 且成员回 idle → 禁止 wait，并提示待验收工单。
+		// 3) A task finishes into pending_review and its member returns to idle -> wait is refused, pointing at the task awaiting review.
 		gate.resolve();
 		await runtime.settlePending(2000);
 		const onlyReview = runtime.checkBossWait({ mode: "any" }, false);
 		expect(!onlyReview.allowed && onlyReview.reason.includes(task.taskId), `仅剩待验收工单时应拒绝 wait 并点名 taskId：${JSON.stringify(onlyReview)}`).toBeTruthy();
 		runtime.stop();
 
-		// 4) 成员侧（worker/reviewer/planner）：未发 talk/blocker（或刚 report(done) 清空）→ 拒绝；发过 talk/blocker → 放行。
+		// 4) Member side (worker/reviewer/planner): no talk/blocker sent (or cleared by a fresh report(done)) -> refused; after talk/blocker -> allowed.
 		const workerIdle = checkMemberWait({ role: "worker", awaitingReply: false, delegatedTasks: [] });
 		expect(!workerIdle.allowed && workerIdle.reason.includes("report(done)"), `worker 无待回复消息应拒绝 wait：${JSON.stringify(workerIdle)}`).toBeTruthy();
 		expect(checkMemberWait({ role: "worker", awaitingReply: true, delegatedTasks: [] }).allowed, "worker 发过 talk/blocker 应允许 wait").toBe(true);
 
-		// 5) 主管（manager）：无在途下属任务且无待回复 → 拒绝（有待验收时提示 taskId）；有 active/queued 下属任务 → 放行。
+		// 5) Manager: no in-flight subordinate task and nothing awaiting a reply -> refused (naming the taskId when something awaits review); with an active/queued subordinate task -> allowed.
 		const mgrReview = checkMemberWait({
 			role: "manager",
 			awaitingReply: false,
@@ -412,7 +412,7 @@ it("wait 门禁：无发出的在途任务或待回复事项时禁止 boss、man
 				delegatedTasks: [{ taskId: "t-sub-2", state: "queued" }],
 			}).allowed, "manager 显式指定的下属任务在途时应允许 wait").toBe(true);
 
-		// 6) 非 manager（worker/reviewer/planner）：tasks 参数一律忽略，不让「下属任务是否在途」的过滤误拒。
+		// 6) Non-manager (worker/reviewer/planner): the tasks argument is always ignored, so the "is a subordinate task in flight" filter cannot refuse wrongly.
 		for (const role of ["worker", "reviewer", "planner"]) {
 			const withReply = checkMemberWait({
 				role,
@@ -438,7 +438,7 @@ it("wait 门禁：无发出的在途任务或待回复事项时禁止 boss、man
 
 it("mode=all 汇聚目标：非 manager 传入的 tasks 被忽略，不会借用他人 taskId 被唤醒；manager 仍按 tasks 过滤", async () => {
 	const { waitBarrierTasks } = __load5;
-	// 1) rack 下发 wait_barrier 前按角色裁剪：非 manager 一律不带 tasks，manager 原样透传。
+	// 1) The rack trims the wait_barrier payload by role before dispatch: non-managers never carry tasks, managers pass it through untouched.
 	expect(waitBarrierTasks("worker", ["t-other"]), "worker 传入 tasks 应被丢弃").toBe(undefined);
 	expect(waitBarrierTasks("reviewer", ["t-other"]), "reviewer 传入 tasks 应被丢弃").toBe(undefined);
 	expect(waitBarrierTasks("planner", ["t-other"]), "planner 传入 tasks 应被丢弃").toBe(undefined);
@@ -470,11 +470,11 @@ it("mode=all 汇聚目标：非 manager 传入的 tasks 被忽略，不会借用
 		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
 		const r2 = await runtime.talk("w2", "实现 B", false, "m1");
 
-		// 2) 非 manager 带 tasks 的 mode=all：裁剪后与不传 tasks 等价，不会把他人任务登记成汇聚目标。
+		// 2) A non-manager mode=all call with tasks: after trimming it matches the no-tasks form and never registers someone else's tasks as aggregation targets.
 		const workerArmed = runtime.armWaitBarrier("w1", { tasks: waitBarrierTasks("worker", [r1.taskId, r2.taskId]), mode: "all" });
 		expect(!workerArmed.armed && !internals(runtime).waitBarriers.get("w1"), `worker 不应把他人任务登记为汇聚目标：${JSON.stringify(workerArmed)}`).toBeTruthy();
 
-		// 3) manager 仍按 tasks 过滤：只登记显式关注的那条。
+		// 3) The manager still filters by tasks: only the explicitly watched one is registered.
 		const mgrArmed = runtime.armWaitBarrier("m1", { tasks: waitBarrierTasks("manager", [r2.taskId]), mode: "all" });
 		expect(mgrArmed.armed && mgrArmed.tracking.length === 1 && mgrArmed.tracking[0] === r2.taskId, `manager 应只按 tasks 登记汇聚目标：${JSON.stringify(mgrArmed)}`).toBeTruthy();
 		for (const gate of gates.values()) gate.resolve();
@@ -487,12 +487,12 @@ it("mode=all 汇聚目标：非 manager 传入的 tasks 被忽略，不会借用
 
 it("armed.skipped 回执只发 manager：非 manager 的 mode=all 空汇聚静默保持等待，manager 文案逐字不变", async () => {
 	const { waitSkippedNotice } = __load5;
-	// 1) 角色矩阵：只有 manager 需要 skipped 回执；worker/reviewer/planner 静默保持等待。
+	// 1) Role matrix: only the manager gets a skipped receipt; worker/reviewer/planner keep waiting silently.
 	expect(waitSkippedNotice("manager"), "manager 的 skipped 回执应保留").toBe(true);
 	for (const role of ["worker", "reviewer", "planner", undefined]) {
 		expect(waitSkippedNotice(role), `非 manager（${role ?? "角色缺失"}）不应收到 skipped 回执`).toBe(false);
 	}
-	// boss 的 skipped 走 extension 自己的出口（steward.ts 直接 return { skipped: true }），不经成员事件分支。
+	// Boss's skipped path leaves through the extension's own exit (steward.ts returns { skipped: true } directly) and never the member-event branch.
 	expect(waitSkippedNotice("boss"), "boss 不在成员事件分支内，不应由这里回插 followUp").toBe(false);
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-skipped-notice-"));
@@ -515,13 +515,13 @@ it("armed.skipped 回执只发 manager：非 manager 的 mode=all 空汇聚静�
 		runtime.start();
 		const emit = mustIndex(runtime.pool.eventHandlers, 0, "事件处理器");
 
-		// 2) 非 manager + mode=all + 空汇聚：armed.skipped 但不插 followUp，等待不被这条文案打断。
+		// 2) Non-manager + mode=all + empty aggregation set: armed.skipped without inserting a followUp, so this copy does not interrupt the wait.
 		emit("w1", { kind: "wait_barrier", generation: 1, mode: "all" });
 		await runtime.settlePending(200);
 		expect(inserted.length, `worker 空汇聚不应被 skipped 回执打断：${JSON.stringify(inserted)}`).toBe(0);
 		expect(!internals(runtime).waitBarriers.get("w1"), "worker 空汇聚不应登记屏障").toBeTruthy();
 
-		// 3) manager 同场景：仍插一条原样回执，文案逐字不变。
+		// 3) Manager in the same scenario: it still inserts the verbatim receipt and the copy stays word-for-word identical.
 		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all" });
 		await runtime.settlePending(200);
 		expect(inserted.length === 1 && inserted[0]?.name === "m1", `manager 应收到一条 skipped 回执：${JSON.stringify(inserted)}`).toBeTruthy();
@@ -534,7 +534,7 @@ it("armed.skipped 回执只发 manager：非 manager 的 mode=all 空汇聚静�
 
 it("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归零，全他人在途单 skipped 且文案不变", async () => {
 	const { waitBarrierOwnedBy } = __load5;
-	// 1) 口径：manager 只认自己派出的在途单；boss 例外（派活人缺省或就是 boss 都算自己的）。
+	// 1) Rule: a manager only counts in-flight tasks it dispatched itself; boss is the exception (a missing dispatcher or boss itself both count as its own).
 	expect(waitBarrierOwnedBy("m1", { assigner: "m1" }), "manager 应认自己派出的任务").toBe(true);
 	expect(waitBarrierOwnedBy("m1", { assigner: "m2" }), "manager 不应认其他 manager 派出的任务").toBe(false);
 	expect(waitBarrierOwnedBy("m1", undefined), "账本里没有的任务不算自己的").toBe(false);
@@ -571,8 +571,8 @@ it("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归
 		const r1 = await runtime.talk("w1", "实现 A", false, "m1");
 		const r3 = await runtime.talk("w3", "实现 B", false, "m2");
 		const emit = mustIndex(runtime.pool.eventHandlers, 0, "事件处理器");
-		// w3 一直挂在自己的 gate 上，`settlePending` 的兜底定时器是 unref 的、撑不住事件循环，
-		// 这里按「等到达成条件」轮询，既不死等也不误判时序。
+		// w3 hangs on its own gate forever and settlePending's fallback timer is unref'd, so it cannot keep the event loop alive;
+		// this polls until the conditions are met instead of waiting forever or guessing the timing.
 		const waitFor = async (predicate: () => boolean, timeout = 2000) => {
 			const deadline = Date.now() + timeout;
 			while (Date.now() < deadline) {
@@ -582,16 +582,16 @@ it("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归
 			return predicate();
 		};
 
-		// 2) 混合列表：他人在途单被剔除，只登记己方 r1。
+		// 2) Mixed list: tasks in flight elsewhere are filtered out and only its own r1 is registered.
 		const mixed = runtime.armWaitBarrier("m1", { tasks: [r1.taskId, r3.taskId], mode: "all" });
 		expect(mixed.armed && JSON.stringify(mixed.tracking) === JSON.stringify([r1.taskId]), `混合列表应只登记己方任务：${JSON.stringify(mixed)}`).toBeTruthy();
 
-		// 3) 己方单结清后立即归零唤醒，不被 r3 拖到 1 小时兜底。
+		// 3) Once its own task settles the count drops to zero and wakes immediately, never dragged to the one-hour fallback by r3.
 		gates.get("w1").resolve();
 		expect((await waitFor(() => inserted.length >= 1)) && inserted[0]?.name === "m1" && inserted[0]?.text.includes(r1.taskId), `己方单结清应立刻唤醒主管：${JSON.stringify(inserted)}`).toBeTruthy();
 		expect(!inserted[0]?.text.includes(r3.taskId), `唤醒回执不应混入他人任务：${inserted[0]?.text}`).toBeTruthy();
 
-		// 4) 全他人在途单：skipped，且 manager 回执文案与 R-28 既定逐字一致。
+		// 4) Only tasks in flight elsewhere: skipped, and the manager receipt copy matches the R-28 agreement word for word.
 		const others = runtime.armWaitBarrier("m1", { tasks: [r3.taskId], mode: "all" });
 		expect(!others.armed && others.skipped === true && others.tracking.length === 0, `全他人在途单应 skipped：${JSON.stringify(others)}`).toBeTruthy();
 		inserted.length = 0;
@@ -600,7 +600,7 @@ it("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归
 		expect(inserted.length === 1 &&
 				inserted[0]?.text === "[from steward]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.", `manager 的 skipped 文案必须逐字不变：${JSON.stringify(inserted)}`).toBeTruthy();
 
-		// 5) 非 manager 仍静默保持（R-28 既定语义不被本次改动带回退）。
+		// 5) Non-managers still wait silently (this change must not regress the R-28 semantics).
 		emit("w3", { kind: "wait_barrier", generation: 1, mode: "all" });
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		expect(inserted.length, `非 manager 不应被 skipped 回执打断：${JSON.stringify(inserted)}`).toBe(1);
@@ -652,24 +652,24 @@ it("checkBossWait 显式 tasks 与 armWaitBarrier 同口径：跨部门混跑时
 			return predicate();
 		};
 
-		// 1) 混合列表（己方直派 + 他部门主管在途）：门禁放行，屏障只汇聚己方。
+		// 1) Mixed list (direct dispatch of its own plus another department's manager in flight): the gate allows it and the barrier aggregates only its own.
 		expect(runtime.checkBossWait({ mode: "all", tasks: [own.taskId, foreign.taskId] }).allowed, "混入他人在途单的列表应放行 boss wait").toBe(true);
 		const mixed = runtime.armWaitBarrier("boss", { mode: "all", tasks: [own.taskId, foreign.taskId] });
 		expect(mixed.armed && JSON.stringify(mixed.tracking) === JSON.stringify([own.taskId]), `boss 屏障应只登记己方任务：${JSON.stringify(mixed)}`).toBeTruthy();
 
-		// 2) 己方结清即醒，回执只汇聚己方，且不出现「均已结束」这类与事实相反的文案。
+		// 2) It wakes as soon as its own task settles, the receipt aggregates only its own side, and no copy contradicts the facts (no "all finished").
 		gates.get("w1").resolve();
 		expect(await waitFor(() => bossInbox.length >= 1), "己方单结清应立刻唤醒 boss").toBeTruthy();
 		expect(bossInbox[0]?.includes(own.taskId) && !bossInbox[0]?.includes(foreign.taskId), `唤醒回执只应汇聚己方任务：${bossInbox[0]}`).toBeTruthy();
 		expect(!bossInbox[0]?.includes("均已结束"), `回执不应声称目标已结束：${bossInbox[0]}`).toBeTruthy();
 
-		// 3) 全他人在途单：门禁直接拒绝，理由如实说明「并非由你派出」。
+		// 3) Only tasks in flight elsewhere: the gate refuses and the reason states truthfully that these were not dispatched by the caller.
 		const foreignOnly = runtime.checkBossWait({ mode: "all", tasks: [foreign.taskId] });
 		expect(foreignOnly.allowed, "全他人在途单不应被放行").toBe(false);
 		const foreignReason = "reason" in foreignOnly ? foreignOnly.reason : "";
 		expect(foreignReason.includes("not dispatched by you") && !foreignReason.includes("均已结束"), `理由应如实覆盖「非己方派出」：${foreignReason}`).toBeTruthy();
 
-		// 4) 全己方已结束：仍拒绝，且沿用既有「已结束/不在途」文案。
+		// 4) All of its own already finished: still refused, reusing the existing "finished / not in flight" copy.
 		expect(await waitFor(() => runtime.checkBossWait({ mode: "any", tasks: [own.taskId] }).allowed === false), "己方单结清后不应再放行").toBeTruthy();
 		const ended = runtime.checkBossWait({ mode: "any", tasks: [own.taskId] });
 		const endedReason = "reason" in ended ? ended.reason : "";

@@ -26,8 +26,8 @@ it("笔记限长：appendBoundedNote 超出字符上限时自动裁切最早条�
 		expect(content.includes("#10") && content.includes("第 10 条笔记"), `应保留最新条目：${content}`).toBeTruthy();
 		expect(!content.includes("#1\n") && !content.includes("第 1 条笔记"), `最早条目应被裁切：${content}`).toBeTruthy();
 		expect(content.includes("(earlier handover notes were trimmed to the cap)"), `裁切后应保留省略提示头：${content}`).toBeTruthy();
-		// R-19：预算连中间标记都放不下时的「从头硬切」兜底同样不得劈开代理对
-		// （utf8 落盘会把孤立代理写成 U+FFFD，因此用替换符缺席来探真）。
+		// R-19: the "hard cut from the start" fallback must not split a surrogate pair either, even when the budget cannot fit the middle marker
+		// (writing UTF-8 turns a lone surrogate into U+FFFD, so the absence of replacement chars proves the pair stayed intact).
 		const tight = join(dir, "w2.md");
 		appendBoundedNote(tight, `${"x".repeat(17)}😀`, 19);
 		const tightContent = readFileSync(tight, "utf8");
@@ -42,15 +42,15 @@ it("笔记限长：单条超长笔记与旧条目并存时，带裁剪提示的�
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-long-"));
 	try {
 		const file = join(dir, "w1.md");
-		// 旧的普通条目 + 8080 字符的新条目：旧实现按 maxChars-1 截取新条目，再加提示头后实测 8021 字符。
+		// Old plain entry plus a new 8080-char entry: the old implementation truncated the new entry at maxChars-1 and still measured 8021 chars once the hint header was added.
 		appendBoundedNote(file, "2026-11-30 旧条目：别动导出名", 8000);
 		appendBoundedNote(file, `2026-12-01 新条目\n${"B".repeat(8080)}`, 8000);
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `带提示头的笔记也必须控制在上限内，实际 ${content.length}`).toBeLessThanOrEqual(8000);
 		expect(content.includes("B".repeat(100)) && !content.includes("旧条目：别动导出名"), `应保留最新条目内容并裁掉旧条目`).toBeTruthy();
-		// 单条自身就放不下时只能截掉它的头部，没有任何旧条目留存，不应谎写「早期笔记已裁剪」。
+		// When a single entry cannot fit at all only its head is trimmed and no older entry survives, so the output must not claim that early notes were trimmed.
 		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `只截了单条尾部时不得写提示头`).toBeTruthy();
-		// R-19：head+tail 两段切点都可能劈代理对——前段末位是 😀 高位、尾段首位是另一对 😀 的低位。
+		// R-19: both cut points of the head+tail split can break surrogate pairs — the head ends on the high half of one emoji and the tail starts on the low half of another.
 		const wide = join(dir, "w2.md");
 		const entry = `${"x".repeat(3990)}😀${"y".repeat(100)}😀${"z".repeat(3990)}`;
 		appendBoundedNote(wide, entry, 8000);
@@ -67,7 +67,7 @@ it("笔记限长：全部条目本来就放得下时不得为提示头预留空�
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-fit-"));
 	try {
 		const file = join(dir, "w1.md");
-		// 两条例目约 87 字符，渲染共 182 字符；旧实现把 22 字符提示头算进去后 203 > 200 而误裁。
+		// Two entries of about 87 chars render to 182 chars; the old implementation added the 22-char hint header, hit 203 > 200 and trimmed wrongly.
 		const first = "A".repeat(87);
 		const second = "B".repeat(87);
 		appendBoundedNote(file, first, 200);
@@ -86,7 +86,7 @@ it("笔记限长：maxChars 小于提示头长度时宁可不写提示头也不�
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-tiny-"));
 	try {
 		const file = join(dir, "w1.md");
-		// 提示头 + 分隔符 + 换行已超过 20 字符，旧逻辑仍会拼提示头后导致超限。
+		// The hint header plus separator plus newline already exceeds 20 chars, yet the old logic still appended it and overflowed.
 		appendBoundedNote(file, "2026-11-30 旧条目", 20);
 		appendBoundedNote(file, "ABCDEFGHIJK", 20);
 		const content = readFileSync(file, "utf8");
@@ -116,7 +116,7 @@ it("笔记限长：真裁掉旧条目时以提示头开头，且提示头计入�
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-notice-"));
 	try {
 		const file = join(dir, "w1.md");
-		// 每条 60 字符：3 条共 192 字符（无提示头）刚好放得下，第 4 条触发裁剪。
+		// 60 chars per entry: three entries (192 chars, no hint header) just fit; a fourth one triggers trimming.
 		const body = (tag: string) => `${tag}${"C".repeat(56)}`;
 		for (let i = 1; i <= 4; i++) appendBoundedNote(file, body(`#${i} `), 200);
 		const content = readFileSync(file, "utf8");
@@ -124,7 +124,7 @@ it("笔记限长：真裁掉旧条目时以提示头开头，且提示头计入�
 		expect(content.startsWith("(earlier handover notes were trimmed to the cap)"), `丢了旧条目就应以提示头开头：${content.slice(0, 40)}`).toBeTruthy();
 		expect(content.includes("#4 "), `最新条目必须保留`).toBeTruthy();
 		expect(!content.includes("#1 "), `最早的条目应被裁掉`).toBeTruthy();
-		// 提示头真的吃掉了预算：192（3 条无提示头）放得下，但 192+21 超限，所以只能保留 2 条。
+		// The hint header really eats the budget: 192 (three entries, no header) fits, but 192+21 overflows, so only two entries survive.
 		expect(!content.includes("#2 "), `提示头预算未计入时会错误多留一条：${content}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -153,17 +153,17 @@ it("会话压缩：/steward compact 拒绝运行中成员，空闲成员压缩�
 			return { tokensBefore: 12345, summary: "compacted" };
 		};
 
-		// 先跑一轮写入状态块。
+		// Run one round so the status block gets written.
 		await runtime.executeTask("t-c1", "w1", "首轮", join(paths.reports, "t-c1.md"));
 		expect((runtime.memberContextOf("w1")?.state ?? "").includes("共享黑板内容"), "首轮状态块应注入黑板").toBeTruthy();
 
-		// 运行中拒绝 compact。
+		// compact is refused while running.
 		runtime.tracker.begin("w1", "t-busy");
 		const busy = await runtime.compactWork("阿一", "保留接口变更");
 		expect(!busy.ok && (busy.message ?? "").includes("running"), `运行中成员应拒绝 compact：${busy.message ?? ""}`).toBeTruthy();
 		expect(compacted.length, "拒绝时不应调用 pool.compact").toBe(0);
 
-		// 空闲后通过 /steward compact 触发压缩并清零快照缓存。
+		// Once idle, `/steward compact` triggers compaction and clears the snapshot cache.
 		runtime.tracker.finish("w1", "done", false);
 		const notices: NoticeRecord[] = [];
 		await runStewardCommand("compact 阿一 仅保留未完成项", {
@@ -176,7 +176,7 @@ it("会话压缩：/steward compact 拒绝运行中成员，空闲成员压缩�
 		expect(compacted.length === 1 && compacted[0]?.name === "w1" && compacted[0]?.instructions === "仅保留未完成项", `应透传目标名与压缩说明：${JSON.stringify(compacted)}`).toBeTruthy();
 		expect(notices.at(-1)?.level === "info" && notices.at(-1)?.text.includes("12345"), `命令应回报压缩结果：${JSON.stringify(notices)}`).toBeTruthy();
 
-		// 压缩后下一次派活状态块依然保持完整最新黑板。
+		// After compaction the next dispatch status block still carries the full up-to-date board.
 		await runtime.executeTask("t-c2", "w1", "压缩后任务", join(paths.reports, "t-c2.md"));
 		expect((sent[1] ?? "").includes("New task t-c2"), "压缩后派活应走精简触发消息").toBeTruthy();
 		expect((runtime.memberContextOf("w1")?.state ?? "").includes("共享黑板内容"), "compact 后状态块仍应包含完整黑板").toBeTruthy();
@@ -214,7 +214,7 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 		};
 		runtime.start();
 		try {
-			// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来（同 department.mjs 的 deliver）。
+			// In production events arrive through the RackPool.onMemberEvent registry (same as deliver in department.mjs).
 			const note = async (text: string | null | undefined | number | object) => {
 				viz.length = 0;
 				replies.length = 0;
@@ -226,7 +226,7 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 			};
 			const file = notesFile(paths, "w2");
 
-			// a) 纯空白：一条笔记都不许落盘，也不许产生 note 事件。
+			// a) Whitespace only: no note may be persisted and no note event may be emitted.
 			for (const blank of ["   ", "\n\t"]) {
 				const sent = await note(blank);
 				expect(!existsSync(file), `纯空白笔记不该创建 ${file}（内容 ${JSON.stringify(blank)}）`).toBeTruthy();
@@ -242,11 +242,11 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 				expect(sent.reply.includes("note content must be a string"), `实际回执：${sent.reply}`).toBeTruthy();
 			}
 
-			// schema 层也挡一层（与 boss create_task 的 minLength 口径一致）。
+			// The schema layer blocks it too (same minLength rule as boss create_task).
 			const [noteTool] = createMemberTools(["note"], 1, "manager", "docs", () => true, () => {});
 			expect(noteTool?.parameters.properties.text.minLength, "成员 note 工具的 text 应带 minLength: 1").toBe(1);
 
-			// b) 合法内容（含内部空行与保留空格）＋署名行：逐字节原样，只多署名行与收尾换行。
+			// b) Valid content (inner blank lines and preserved spaces included) plus a signature line: byte-for-byte identical, with only the signature and a trailing newline added.
 			const legal = "第一行：别动导出名\n\n  缩进行保留两个空格\n尾部保留空格  ";
 			const sentLegal = await note(legal);
 			expect(existsSync(file), "合法笔记应落盘").toBeTruthy();
@@ -257,7 +257,7 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 			expect(sentLegal.viz.length === 1 && sentLegal.viz[0]?.kind === "message" && sentLegal.viz[0].to === "w2", "合法笔记应产生一条 note 事件").toBeTruthy();
 			expect(sentLegal.reply.includes("Note recorded"), `合法笔记的回执应说清已记下，实际：${sentLegal.reply}`).toBeTruthy();
 
-			// c) 先合法再纯空白：不得追加任何署名行，内容一字不增。
+			// c) Valid first, whitespace-only later: no signature line may be appended and the content must not grow by a single character.
 			const before = readFileSync(file, "utf8");
 			const sentBlank = await note("  \n ");
 			expect(readFileSync(file, "utf8"), `纯空白笔记不得改动已有文件，实际：${JSON.stringify(readFileSync(file, "utf8"))}`).toBe(before);
@@ -309,7 +309,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			return readdirSync(tasksDir).filter((name) => name.endsWith(".md"));
 		};
 		const notePath = notesFile(paths, "w2");
-		// 生产里的事件都从 RackPool.onMemberEvent 的注册表进来（同 M11 的 deliver）。
+		// In production events arrive through the RackPool.onMemberEvent registry (same as M11's deliver).
 		const note = async (text: string | null | undefined | number | object) => {
 			viz.length = 0;
 			replies.length = 0;
@@ -326,7 +326,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			verify: "pnpm unit",
 		};
 		try {
-			// a) 三种「视觉全空」的正文 + 完整契约：契约不许把它们救活成工单，账本零变动、无正文文件。
+			// a) Three visually empty bodies plus a complete contract: the contract must not revive them into tasks — zero ledger change, no body file.
 			const before = ledgerCount();
 			expect(diskTaskIds().length, "前置条件：账本应为空").toBe(0);
 			for (const invisible of ["\u200b", "\u200d\u200c", " \u200b "]) {
@@ -343,7 +343,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				expect(!existsSync(paths.tasks), `零宽正文不得产生 tasks.json，实际存在 ${paths.tasks}`).toBeTruthy();
 			}
 
-			// b) 笔记侧：`writeNotes()` 同一判据，零宽不落盘、也不覆盖已有合法笔记。
+			// b) Notes side: `writeNotes()` applies the same rule — zero-width text is not persisted and does not overwrite an existing valid note.
 			for (const invisible of ["\u200b", "\u2060", " \u200b\u200c "]) {
 				let rejected = "";
 				try {
@@ -360,11 +360,11 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			try {
 				rt.writeNotes("w1", "\u200b");
 			} catch {
-				// 只验证不覆盖
+				// Verified, not overwritten
 			}
 			expect(readFileSync(join(paths.notes, "w1.md"), "utf8"), `零宽笔记不得覆盖已有内容，实际 ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`).toBe(legalNote);
 
-			// c) delegate 笔记路径（成员走 note 事件）：同判据同文案，且不落盘。
+			// c) The delegate note path (members go through note events): same rule, same copy, and nothing is persisted.
 			for (const invisible of ["\u200b", " \u200b "]) {
 				const sent = await note(invisible);
 				expect(!existsSync(notePath), `零宽笔记不该创建 ${notePath}（内容 ${JSON.stringify(invisible)}）`).toBeTruthy();
@@ -372,7 +372,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				expect(sent.reply.includes("note content cannot be empty"), `零宽笔记的回执应说清不能为空，实际：${sent.reply}`).toBeTruthy();
 			}
 
-			// d) 纯空白沿用原文案（不回归）。
+			// d) Whitespace-only input keeps the original copy (no regression).
 			for (const blank of ["   ", "\t\n"]) {
 				let rejected = "";
 				try {
@@ -391,7 +391,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			}
 			expect(ledgerCount() === before && diskTaskIds().length === 0, "纯空白对照组也不得动账本").toBeTruthy();
 
-			// e) 反向保护：零宽只是夹杂、确有可见字符时照常受理，且落盘正文逐字节保留零宽（不做清洗）。
+			// e) Inverse guard: when zero-width chars are merely interspersed and visible characters exist the text is accepted, and the persisted body keeps the zero-width bytes untouched (no sanitising).
 			const mixedBody = "补上\u200b校验逻辑";
 			const task = await rt.createTask("w1", mixedBody);
 			const stored = rt.assignedTasksOf("w1").find((t) => t.taskId === task.taskId);
@@ -406,7 +406,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			expect(sentMixed.viz.length === 1 && sentMixed.viz[0]?.kind === "message" && sentMixed.viz[0].to === "w2", "夹杂零宽的笔记应产生一条 note 事件").toBeTruthy();
 			expect(readFileSync(notePath, "utf8").startsWith(mixedNote), `delegate 笔记的正文也必须逐字节保留零宽，实际 ${JSON.stringify(readFileSync(notePath, "utf8"))}`).toBeTruthy();
 
-			// f) sendTalk 与 sayFocused（含 waiting 状态）同样按可见字符判空，不向成员推送纯零宽消息。
+			// f) sendTalk and sayFocused (waiting state included) also judge emptiness by visible characters, so no zero-width-only message reaches a member.
 			let inserted = 0;
 			rt.pool.insert = async () => {
 				inserted += 1;
