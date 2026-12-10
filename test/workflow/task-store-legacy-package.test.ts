@@ -52,7 +52,7 @@ it("task-ledger-persist/L1-旧包0 字节：主账本照常加载、旧包字节
 	expect(sha256(paths.assignedTasks), "坏旧包字节不得被改写").toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("0 字节") &&
+			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("0 bytes") &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
 				paths.assignedTasks,
 			),
@@ -81,7 +81,7 @@ it("task-ledger-persist/L1-旧包JSON 解析失败：主账本照常加载、旧
 	expect(
 		faults.length === 1 &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"JSON 解析失败",
+				"JSON parse failed",
 			) &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
 				paths.assignedTasks,
@@ -111,7 +111,7 @@ it("task-ledger-persist/L1-旧包version 不是 1：主账本照常加载、旧�
 	expect(
 		faults.length === 1 &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"version 不是 1",
+				"version is not 1",
 			) &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
 				paths.assignedTasks,
@@ -151,10 +151,10 @@ it("task-ledger-persist/L2-旧包记录非法（缺 taskId/target）：合法记
 	expect(
 		faults.length === 1 &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"第 2 条记录缺少 taskId",
+				"record #2 is missing taskId",
 			) &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"第 3 条记录（taskId=t-no-target）缺少 target",
+				"record #3 (taskId=t-no-target) is missing target",
 			),
 		`诊断必须点名第几条缺什么：${JSON.stringify(faults)}`,
 	).toBeTruthy();
@@ -176,7 +176,7 @@ it("task-ledger-persist/L3-写侧：坏旧包不得被 rmSync 删掉（字节保
 	expect(
 		faults.length === 1 &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"JSON 解析失败",
+				"JSON parse failed",
 			),
 		`写侧也必须给诊断：${JSON.stringify(faults)}`,
 	).toBeTruthy();
@@ -210,7 +210,7 @@ it("task-ledger-persist/L4-写侧：合法旧包但有记录没进本次主表�
 	expect(
 		faults.length === 1 &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
-				"未进入主账本",
+				"did not make it into the main ledger",
 			) &&
 			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("t-legacy"),
 		`诊断必须点名没合并进去的记录：${JSON.stringify(faults)}`,
@@ -399,7 +399,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			"成员块热态必须标旧快照",
 		).toBeTruthy();
 		expect(
-			rt.getTaskText({ taskId: bossId }).includes("任务账本损坏"),
+			rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
 			"get_task 仍须明确区分损坏",
 		).toBeTruthy();
 		// 修复账本：提示立刻清掉，退回正常块（缓存锚定随 scope 变化自然重锚）。
@@ -439,7 +439,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			"修复后成员块必须清提示",
 		).toBeTruthy();
 		expect(
-			!rt.getTaskText({ taskId: bossId }).includes("任务账本损坏"),
+			!rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
 			"修复后 get_task 回到正常正文",
 		).toBeTruthy();
 	} finally {
@@ -560,8 +560,8 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 	).toBeTruthy();
 	expect(
 		legacyOnly.rackText.includes("[LEDGER DIAGNOSTICS]") &&
-			legacyOnly.rackText.includes("未能完整合并") &&
-			legacyOnly.rackText.includes("2 条记录非法") &&
+			legacyOnly.rackText.includes("could not be fully merged") &&
+			legacyOnly.rackText.includes("2 invalid record(s)") &&
 			legacyOnly.rackText.includes("t-bad-target") &&
 			legacyOnly.rackText.includes("t-bad-state"),
 		`rack 侧旧包诊断必须一条点名两条非法行：${legacyOnly.rackText}`,
@@ -585,7 +585,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 	expect(
 		legacyFaults.length === 1 &&
 			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
-				"未能完整合并",
+				"could not be fully merged",
 			) &&
 			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
 				"t-bad-target",
@@ -649,7 +649,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 		`两者同存 rack 侧必须列出旧包独有工单：${both.rackText}`,
 	).toBeTruthy();
 	expect(
-		both.rackText.includes("未能完整合并") &&
+		both.rackText.includes("could not be fully merged") &&
 			both.rackText.includes("t-bad-target"),
 		`两者同存 rack 侧仍须给旧包非法行诊断：${both.rackText}`,
 	).toBeTruthy();
@@ -777,7 +777,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"rack setContext 必须拿到标注块",
 		).toBeTruthy();
 		expect(
-			rb.getTaskText({ taskId: bossId }).includes("任务账本损坏"),
+			rb.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
 			"get_task 仍须明确区分损坏",
 		).toBeTruthy();
 		const again = expectDefined(rb.stewardState(), "前置：again 必须存在");
@@ -841,7 +841,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"修复后成员块必须清提示",
 		).toBeTruthy();
 		expect(
-			!rb.getTaskText({ taskId: bossId }).includes("任务账本损坏"),
+			!rb.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
 			"修复后 get_task 回到正常正文",
 		).toBeTruthy();
 	} finally {
@@ -975,7 +975,7 @@ it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准�
 	expect(
 		side.warnings.some(
 			(message) =>
-				message.includes("任务账本损坏") && message.includes("JSON 解析失败"),
+				message.includes("Task ledger is corrupt") && message.includes("JSON parse failed"),
 		),
 		`前台必须报主账本坏 JSON：${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
@@ -985,7 +985,7 @@ it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准�
 	).toBe(true);
 	expect(
 		side.rackText.startsWith(side.prefix) &&
-			side.rackText.includes("JSON 解析失败"),
+			side.rackText.includes("JSON parse failed"),
 		`rack 侧必须对主账本坏 JSON 整份报坏：${side.rackText}`,
 	).toBeTruthy();
 });

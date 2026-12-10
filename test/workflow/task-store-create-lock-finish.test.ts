@@ -142,7 +142,7 @@ it("task-ledger-persist/A2-正常：锁释放后下一次调用自然成功，�
 			"锁忙时盘上也不得有这条",
 		).toBeTruthy();
 		expect(
-			warnings.some((text) => text.includes("未落盘")),
+			warnings.some((text) => text.includes("nothing was persisted this time")),
 			`锁忙必须告警「未落盘」：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 		// 他人工单逐字段仍在（写盘失败/锁忙都不得整份覆盖别人的账本）。
@@ -225,7 +225,7 @@ it("task-ledger-persist/B1-锁忙建单：createTask 抛可重试错误，盘上
 			`原因应为锁忙：${unpersistedReason(error)}`,
 		).toBe("busy");
 		expect(
-			error.message.includes("未落盘") && error.message.includes("稍后重试"),
+			error.message.includes("nothing was persisted this time") && error.message.includes("please retry later"),
 			`文案要写清未落盘与可重试：${error.message}`,
 		).toBeTruthy();
 		expect(
@@ -292,11 +292,11 @@ it("task-ledger-persist/C1-锁忙结单：finishTask 不谎报 done，盘上行�
 				`不得返回 done 成功语义：${JSON.stringify(res)}`,
 			).toBe(false);
 			expect(
-				res.message.includes("未落盘"),
+				res.message.includes("nothing was persisted this time"),
 				`失败文案要写清未落盘：${res.message}`,
 			).toBeTruthy();
 			expect(
-				warnings.some((text) => text.includes("未落盘")),
+				warnings.some((text) => text.includes("nothing was persisted this time")),
 				`结单失败必须同时告警：${JSON.stringify(warnings)}`,
 			).toBeTruthy();
 			expect(
@@ -596,7 +596,7 @@ it("task-ledger-persist/D2-锁忙回执：deliverReport 落库不抛错、告警
 			// 真入口：成员交卷回执（runtime-delivery.ts:423 的 non-strict mutate）。
 			report("锁忙时的交卷正文");
 			expect(
-				warnings.some((text) => text.includes("未落盘")),
+				warnings.some((text) => text.includes("nothing was persisted this time")),
 				`回执落库失败必须告警未落盘：${JSON.stringify(warnings)}`,
 			).toBeTruthy();
 			const disk = readTaskLedger(fixture.paths).get(taskId);
@@ -776,8 +776,8 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 			"坏账本必须逐字节不变（不得由内存重写整份文件）",
 		).toBeTruthy();
 		expect(
-			warnings.some((text) => text.includes("损坏") && text.includes("未落盘")),
-			`必须告警「任务账本损坏，本次未落盘」：${JSON.stringify(warnings)}`,
+			warnings.some((text) => text.includes("Task ledger is corrupt") && text.includes("nothing was persisted this time")),
+			`必须告警「Task ledger is corrupt；本次未落盘」：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 		expect(
 			rt.assignedTasks.get(keep.taskId)?.lastReportText,
@@ -799,7 +799,7 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 		expect(
 			error instanceof TaskLedgerUnpersistedError
 				? error.reason === "read"
-				: error.message.includes("无法读取任务记录"),
+				: error.message.includes("Task ledger is corrupt and cannot be read"),
 			`坏账本时建单必须抛出读盘失败：${error?.name}: ${error?.message}`,
 		).toBeTruthy();
 		// 直连 store：strict 读坏必须抛 `TaskLedgerUnpersistedError("read")` —— 可辨认、可重试。
@@ -818,8 +818,8 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 			`原因应为 read：${unpersistedReason(readError)}`,
 		).toBe("read");
 		expect(
-			readError.message.includes("损坏") &&
-				readError.message.includes("未落盘"),
+			readError.message.includes("Task ledger is corrupt") &&
+				readError.message.includes("nothing was persisted this time"),
 			`文案要写清损坏与未落盘：${readError.message}`,
 		).toBeTruthy();
 		expect(
@@ -899,7 +899,7 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 			text: "写盘失败时的交卷",
 		});
 		expect(
-			warnings.some((text) => text.includes("未落盘")),
+			warnings.some((text) => text.includes("nothing was persisted this time")),
 			`写盘失败必须告警未落盘：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 		expect(

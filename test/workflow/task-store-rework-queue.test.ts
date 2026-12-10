@@ -167,7 +167,7 @@ it("task-ledger-persist/F1-自检：TaskStore 直连的锁忙降级不重放回�
 			"锁忙降级时盘不得前进",
 		).toBeTruthy();
 		expect(
-			warnings.some((text) => text.includes("未落盘")),
+			warnings.some((text) => text.includes("nothing was persisted this time")),
 			`必须告警未落盘：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 	} finally {

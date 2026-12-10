@@ -994,7 +994,7 @@ export async function readLedgerOnBothSides(
 	};
 }
 
-/** 两侧对同一坏账本的共同判据：都点名「任务账本损坏」、都复述同一原因片段，且都没改动原文件。 */
+/** 两侧对同一坏账本的共同判据：都点名「Task ledger is corrupt」、都复述同一原因片段，且都没改动原文件。 */
 export function assertBothDiagnose(
 	side: LedgerSide,
 	reasonFragment: string,
@@ -1004,7 +1004,7 @@ export function assertBothDiagnose(
 	expect(
 		side.warnings.some(
 			(message) =>
-				message.includes("任务账本损坏") && message.includes(reasonFragment),
+				message.includes("Task ledger is corrupt") && message.includes(reasonFragment),
 		),
 		`${label}：前台启动告警必须点名损坏与原因（${reasonFragment}）：${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
@@ -1025,8 +1025,13 @@ export function assertBothDiagnose(
 		`${label}：rack 侧必须复述与前台同一原因（${reasonFragment}）：${side.rackText}`,
 	).toBeTruthy();
 	expect(
-		!side.rackText.includes("暂时无未结单任务"),
+		!side.rackText.includes("No unclosed tasks."),
 		`${label}：rack 侧不得把损坏读成「暂无任务」：${side.rackText}`,
+	).toBeTruthy();
+	// 第二条独立判据：诊断必须点名坏账本文件路径（不依赖任何固定句式，文案改写也不会恒真）。
+	expect(
+		side.rackText.includes(side.fixture.paths.tasks),
+		`${label}：rack 侧诊断必须点名坏账本路径 ${side.fixture.paths.tasks}：${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackRecords,

@@ -100,7 +100,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	expect(
 		front2a.warnings.some(
 			(message) =>
-				message.includes("assigned-tasks.json") && message.includes("读不出来"),
+				message.includes("assigned-tasks.json") && message.includes("cannot be read"),
 		),
 		`态② 旧包坏掉必须报「读不出来」诊断：${JSON.stringify(front2a.warnings)}`,
 	).toBeTruthy();
@@ -114,7 +114,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		`态② 旧包坏掉时 rack 也不得列出 t-del：${rack2a}`,
 	).toBeTruthy();
 	expect(
-		rack2a.includes("[LEDGER DIAGNOSTICS]") && rack2a.includes("读不出来"),
+		rack2a.includes("[LEDGER DIAGNOSTICS]") && rack2a.includes("cannot be read"),
 		`态② rack 侧仍须给旧包坏掉诊断：${rack2a}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front2a);
@@ -126,7 +126,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	);
 	const front2b = await openSnapshotFront(fixture.dir, "sess-auth-2b");
 	expect(
-		front2b.warnings.every((message) => !message.includes("读不出来")),
+		front2b.warnings.every((message) => !message.includes("cannot be read")),
 		`态② 旧包修好后不得再报读不出来：${JSON.stringify(front2b.warnings)}`,
 	).toBeTruthy();
 	expect(
@@ -212,7 +212,7 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		`态④ rack 仍不得复活 t-del：${rack4}`,
 	).toBeTruthy();
 	expect(
-		rack4.includes("未能完整合并") && rack4.includes("t-bad"),
+		rack4.includes("could not be fully merged") && rack4.includes("t-bad"),
 		`态④ rack 侧仍须给旧包非法行诊断：${rack4}`,
 	).toBeTruthy();
 
@@ -347,7 +347,7 @@ it("task-ledger-persist/G2-v1 主快照单条 state 非法：按迁移兼容逐�
 		`G2 rack 不得把非字符串 state 行列出：${side.rackText}`,
 	).toBeTruthy();
 	expect(
-		side.rackText.includes("2 条记录") &&
+		side.rackText.includes("2 record(s)") &&
 			side.rackText.includes("t-v1-bad") &&
 			side.rackText.includes("t-v1-num"),
 		`G2 rack 诊断必须一条点名两条非法行：${side.rackText}`,

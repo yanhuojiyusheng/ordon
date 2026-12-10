@@ -468,7 +468,7 @@ it("task-ledger-persist/E14-0 字节账本：启动告警 + 两侧 get_task 回�
 		expect(
 			warnings.some(
 				(message) =>
-					message.includes("任务账本损坏") && message.includes("0 字节"),
+					message.includes("Task ledger is corrupt") && message.includes("0 bytes"),
 			),
 			`0 字节账本必须在启动时告警，且写明 0 字节：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
@@ -537,7 +537,7 @@ it("task-ledger-persist/E14-0 字节账本：启动告警 + 两侧 get_task 回�
 });
 it("task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返回 0，绝不把整轮恢复抛断", async () => {
 	for (const [label, corrupt] of [
-		["0 字节", ""],
+		["0 bytes", ""],
 		["坏 JSON", "{broken json"],
 	] as const) {
 		const fixture = freshProject(`ledger-resume-corrupt-${label}`);
@@ -578,7 +578,7 @@ it("task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返�
 			expect(
 				warnings.some(
 					(message) =>
-						message.includes("本轮中断恢复已暂停") && message.includes("损坏"),
+						message.includes("本轮中断恢复已暂停") && message.includes("Task ledger is corrupt"),
 				),
 				`${label} 账本必须告警「中断恢复已暂停」且写明损坏：${JSON.stringify(warnings)}`,
 			).toBeTruthy();
@@ -985,7 +985,7 @@ it("task-ledger-persist/F5-合法兼容：v1 旧快照与旧 assigned-tasks.json
 	stubPool(rt);
 	try {
 		expect(
-			!warnings.some((message) => message.includes("任务账本损坏")),
+			!warnings.some((message) => message.includes("Task ledger is corrupt")),
 			`旧包合法、不得报损坏：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
 		const boss = createGetTaskTool(() => rt as unknown as StewardRuntime);

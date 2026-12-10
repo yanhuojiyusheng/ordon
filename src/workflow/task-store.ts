@@ -112,7 +112,7 @@ export class TaskLedgerCorruptError extends Error {
 	readonly path: string;
 
 	constructor(path: string, reason: string) {
-		super(`任务账本损坏，无法读取任务记录（${reason}）：${path}`);
+		super(`Task ledger is corrupt and cannot be read (${reason}): ${path}`);
 		this.name = "TaskLedgerCorruptError";
 		this.path = path;
 	}
@@ -209,41 +209,41 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	try {
 		bytes = readFileSync(paths.assignedTasks);
 	} catch (error) {
-		return { status: "broken", reason: `文件读取失败：${(error as Error).message}`, fingerprint: "" };
+		return { status: "broken", reason: `file read failed: ${(error as Error).message}`, fingerprint: "" };
 	}
 	const raw = bytes.toString("utf8");
 	// 指纹一律取「本次真读到的字节」：写侧删旧包前要靠它确认盘上还是同一份文件。
 	// 必须是字节级（不是解码后的字符串）：换个非法 UTF-8 字节序列可能解出同一个字符串，字符串指纹会让门禁失效。
 	const fingerprint = createHash("sha256").update(bytes).digest("hex");
-	if (raw.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容", fingerprint };
+	if (raw.trim().length === 0) return { status: "broken", reason: "file exists but is 0 bytes; nothing to parse", fingerprint };
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
 	} catch (error) {
-		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}`, fingerprint };
+		return { status: "broken", reason: `JSON parse failed: ${(error as Error).message}`, fingerprint };
 	}
-	if (!isRecord(parsed)) return { status: "broken", reason: "顶层不是对象", fingerprint };
-	if (parsed.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(parsed.version)}）`, fingerprint };
-	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks 不是数组", fingerprint };
+	if (!isRecord(parsed)) return { status: "broken", reason: "top level is not an object", fingerprint };
+	if (parsed.version !== 1) return { status: "broken", reason: `version is not 1 (read ${String(parsed.version)})`, fingerprint };
+	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks is not an array", fingerprint };
 	const records: LegacyAssignedRecord[] = [];
 	const invalid: string[] = [];
 	for (const [index, entry] of parsed.tasks.entries()) {
 		if (!isRecord(entry)) {
-			invalid.push(`第 ${index + 1} 条记录不是对象`);
+			invalid.push(`record #${index + 1} is not an object`);
 			continue;
 		}
 		const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
 		if (!taskId) {
-			invalid.push(`第 ${index + 1} 条记录缺少 taskId`);
+			invalid.push(`record #${index + 1} is missing taskId`);
 			continue;
 		}
 		if (typeof entry.target !== "string" || !entry.target.trim()) {
-			invalid.push(`第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+			invalid.push(`record #${index + 1} (taskId=${taskId}) is missing target`);
 			continue;
 		}
 		// 旧包天然允许缺 `state`（迁移时归一 active）；显式写坏了属于该条非法，记进 invalid 而非整包报错。
 		if (entry.state !== undefined && !TASK_LEDGER_STATES.includes(entry.state as TaskLifecycleState)) {
-			invalid.push(`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${String(entry.state)}`);
+			invalid.push(`record #${index + 1} (taskId=${taskId}) has invalid state: ${String(entry.state)}`);
 			continue;
 		}
 		records.push({ ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() });
@@ -252,7 +252,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 }
 
 function legacyChangedMessage(paths: StewardPaths): string {
-	return `旧任务账本 assigned-tasks.json 在本次读取后被改动，已保留原文件、本次不清理（旧包只在字节指纹仍与读取时一致时删除）：${paths.assignedTasks}`;
+	return `legacy task ledger assigned-tasks.json changed after this read; the original file is kept and not cleaned up this time (the legacy package is only removed when its byte fingerprint still matches the one taken at read time): ${paths.assignedTasks}`;
 }
 
 /**
@@ -323,7 +323,7 @@ function readUnverifiedHeader(paths: StewardPaths): string[] {
 }
 
 function legacyBrokenMessage(paths: StewardPaths, reason: string): string {
-	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；主账本 tasks.json 照常加载：${paths.assignedTasks}`;
+	return `legacy task ledger assigned-tasks.json cannot be read (${reason}); the original file is kept and excluded from the merge; the main ledger tasks.json loads as usual: ${paths.assignedTasks}`;
 }
 
 function legacyUnmergedMessage(
@@ -333,19 +333,19 @@ function legacyUnmergedMessage(
 	unproven: readonly string[] = [],
 ): string {
 	const parts: string[] = [];
-	if (invalid.length > 0) parts.push(`${invalid.length} 条记录非法（${invalid.join("；")}）`);
-	if (unmerged.length > 0) parts.push(`${unmerged.length} 条记录未进入主账本（${unmerged.join("、")}）`);
+	if (invalid.length > 0) parts.push(`${invalid.length} invalid record(s) (${invalid.join("; ")})`);
+	if (unmerged.length > 0) parts.push(`${unmerged.length} record(s) did not make it into the main ledger (${unmerged.join(", ")})`);
 	// 非法行与无凭据孤儿经常同存于同一份旧包：两类问题必须并进同一条诊断，别让「没有迁移证据」被非法行分支吞掉。
-	if (unproven.length > 0) parts.push(`${unproven.length} 条记录没有迁移证据（${unproven.join("、")}）：已补回可见但未记入已迁移名单`);
-	return `旧任务账本 assigned-tasks.json 未能完整合并（${parts.join("；")}），已保留原文件待人工确认：${paths.assignedTasks}`;
+	if (unproven.length > 0) parts.push(`${unproven.length} record(s) have no migration evidence (${unproven.join(", ")}): re-added as visible but not recorded in the migrated list`);
+	return `legacy task ledger assigned-tasks.json could not be fully merged (${parts.join("; ")}); the original file is kept for manual confirmation: ${paths.assignedTasks}`;
 }
 
 function legacyUnverifiedMessage(paths: StewardPaths, unproven: readonly string[]): string {
-	return `旧任务账本 assigned-tasks.json 中 ${unproven.length} 条记录没有迁移证据（${unproven.join("、")}）：已补回可见但未记入已迁移名单，旧包保留待人工确认：${paths.assignedTasks}`;
+	return `legacy task ledger assigned-tasks.json has ${unproven.length} record(s) without migration evidence (${unproven.join(", ")}): re-added as visible but not recorded in the migrated list; the legacy package is kept for manual confirmation: ${paths.assignedTasks}`;
 }
 
 function snapshotUnmergedMessage(paths: StewardPaths, invalid: readonly string[]): string {
-	return `旧快照 tasks.json（v1）有 ${invalid.length} 条记录的 state 非法（${invalid.join("；")}），按迁移兼容跳过这些行、其余照常加载；按 v2 落盘时不再包含它们：${paths.tasks}`;
+	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${paths.tasks}`;
 }
 
 function mergeLegacyAssigned(
@@ -359,7 +359,7 @@ function mergeLegacyAssigned(
 		// 状态块与列表当成非法状态而整条隐去。已带 state 但值不在合法集合里属于真损坏，显式报错。
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (!TASK_LEDGER_STATES.includes(state)) {
-			throw new TaskLedgerCorruptError(path, `旧账本记录（taskId=${rec.taskId}）state 非法：${String(state)}`);
+			throw new TaskLedgerCorruptError(path, `legacy ledger record (taskId=${rec.taskId}) has invalid state: ${String(state)}`);
 		}
 		const existing = tasks.get(rec.taskId);
 		if (!existing) {
@@ -411,23 +411,23 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	} catch (error) {
 		// 只有「文件不存在」才是合法的空账本；其余读失败（权限、EISDIR…）都是用户数据坏掉。
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			throw new TaskLedgerCorruptError(paths.tasks, `文件读取失败：${(error as Error).message}`);
+			throw new TaskLedgerCorruptError(paths.tasks, `file read failed: ${(error as Error).message}`);
 		}
 	}
 	if (rawText !== undefined) {
 		if (rawText.trim().length === 0) {
-			throw new TaskLedgerCorruptError(paths.tasks, "文件存在但是 0 字节，没有可解析的内容");
+			throw new TaskLedgerCorruptError(paths.tasks, "file exists but is 0 bytes; nothing to parse");
 		}
 		try {
 			rawTasks = JSON.parse(rawText) as { version?: number; tasks?: unknown[]; legacyMigrated?: unknown[] };
 		} catch (error) {
-			throw new TaskLedgerCorruptError(paths.tasks, `JSON 解析失败：${(error as Error).message}`);
+			throw new TaskLedgerCorruptError(paths.tasks, `JSON parse failed: ${(error as Error).message}`);
 		}
 	}
 
 	if (rawTasks !== undefined) {
 		if (!isRecord(rawTasks) || (rawTasks.version !== 1 && rawTasks.version !== 2) || !Array.isArray(rawTasks.tasks)) {
-			throw new TaskLedgerCorruptError(paths.tasks, "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）");
+			throw new TaskLedgerCorruptError(paths.tasks, "invalid top-level structure (version must be 1/2 and tasks must be an array)");
 		}
 		tasksVersion = rawTasks.version;
 		if (rawTasks.version === 2 && Array.isArray(rawTasks.legacyMigrated)) {
@@ -445,14 +445,14 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				// 缺字段不能 `continue`：内存少一条，下次写盘就把它从盘上永久抹掉。宁可整份读失败，
 				// 也要让用户看到「第几条坏了、原文件没动」，由人手工修复后再继续。
 				if (!isRecord(entry)) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录不是对象`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is not an object`);
 				}
 				const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
 				if (!taskId) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录缺少 taskId`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is missing taskId`);
 				}
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
 				// state 是调度/列表/结单的硬依据：显式写了非法值（手改、旧版本残留）会让这条任务在所有视图里同时
 				// 「消失」却又不能被 finish_task 结束，变成永久僵尸 —— 与缺 taskId/target 同口径整份报错。
@@ -461,7 +461,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
 					throw new TaskLedgerCorruptError(
 						paths.tasks,
-						`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}（合法值：${TASK_LEDGER_STATES.join("/")}）`,
+						`record #${index + 1} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)} (allowed: ${TASK_LEDGER_STATES.join("/")})`,
 					);
 				}
 				const rec = { ...(entry as unknown as UnifiedTaskRecord), state: state as TaskLifecycleState };
@@ -503,19 +503,19 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 			const snapshotInvalid: string[] = [];
 			for (const [index, entry] of rawTasks.tasks.entries()) {
 				if (!isRecord(entry)) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录不是对象`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is not an object`);
 				}
 				const taskId = typeof entry.taskId === "string" ? entry.taskId.trim() : "";
 				if (!taskId) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录缺少 taskId`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is missing taskId`);
 				}
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
-					throw new TaskLedgerCorruptError(paths.tasks, `第 ${index + 1} 条记录（taskId=${taskId}）缺少 target`);
+					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
 				const state = entry.state === undefined ? "active" : entry.state;
 				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
 					snapshotInvalid.push(
-						`第 ${index + 1} 条记录（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`,
+						`record #${index + 1} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`,
 					);
 					continue;
 				}
@@ -841,7 +841,7 @@ export class TaskStore {
 		if (this.readFaultKey === statKey) return;
 		this.readFaultKey = statKey;
 		this.deps.onReadFault?.(
-			`任务账本读取失败，当前展示的是上一次成功读到的内存快照（原文件未被改动）：${error.message}`,
+			`Task ledger is corrupt; showing the last successfully read in-memory snapshot (possibly stale); the file on disk was left untouched: ${error.message}`,
 		);
 	}
 
@@ -920,7 +920,7 @@ export class TaskStore {
 				busy = error;
 			}
 		}
-		const message = `任务账本忙（另一 Steward 进程持锁），本次未落盘，请稍后重试：${busy?.message ?? ""}`;
+		const message = `task ledger is busy (another Steward process holds the lock); nothing was persisted this time, please retry later: ${busy?.message ?? ""}`;
 		// strict 也要告警：调用方拿到的是一条可重试错误，用户/前台还需一条「这次真没落盘」的提示；
 		// 只有 `closing` 是有意不落盘，永不告警。
 		this.warn(options, message);
@@ -959,7 +959,7 @@ export class TaskStore {
 				// （含 pending_review 与 lastReportText）连同回滚路线一起静默抹掉。
 				throw new TaskLedgerUnpersistedError(
 					"read",
-					`任务账本损坏，本次未落盘：${(error as Error).message}`,
+					`Task ledger is corrupt; nothing was persisted this time: ${(error as Error).message}`,
 					error,
 				);
 			}
@@ -985,7 +985,7 @@ export class TaskStore {
 				if (error instanceof ProjectBusyError) {
 					throw new TaskLedgerUnpersistedError(
 						"callback",
-						`任务账本回调内抢锁失败，本次未落盘，请稍后重试：${error.message}`,
+						`task ledger callback failed to acquire the lock; nothing was persisted this time, please retry later: ${error.message}`,
 						error,
 					);
 				}
@@ -1011,13 +1011,13 @@ export class TaskStore {
 					if (options?.strict) {
 						throw new TaskLedgerUnpersistedError(
 							"write",
-							`任务账本写盘失败，本次未落盘，请稍后重试：${(error as Error).message}`,
+							`task ledger write failed; nothing was persisted this time, please retry later: ${(error as Error).message}`,
 							error,
 						);
 					}
 					// 非 strict：一个字节都不改内存（内存与磁盘仍然一致），并明确返回「未应用」——
 					// 回调确实执行过一次，但结果没落盘，调用方绝不能把它当成功。
-					this.warn(options, `任务账本写盘失败，本次未落盘，请稍后重试：${(error as Error).message}`);
+					this.warn(options, `task ledger write failed; nothing was persisted this time, please retry later: ${(error as Error).message}`);
 					return { applied: false, reason: "write" };
 				}
 			}

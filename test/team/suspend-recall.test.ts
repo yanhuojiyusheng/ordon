@@ -241,7 +241,7 @@ it("暂离：部长召回后自动收下空缺期间的交接，不用再点补�
 	// 召回原部长：恢复岗位，同时把积压交给他 —— 不必再等 boss 补任一次。
 	const recalled = await runtime.recall("m1");
 	expect(recalled.ok, recalled.message).toBeTruthy();
-	expect(recalled.message.includes("已交接 1 条"), `消息里要说已交接：${recalled.message}`).toBeTruthy();
+	expect(recalled.message.includes("Handed over 1 item(s)."), `消息里要说已交接：${recalled.message}`).toBeTruthy();
 	expect(inserted.some((m) => m.name === "m1" && /改完了/.test(m.text)), `交接要投给部长：${JSON.stringify(inserted)}`).toBeTruthy();
 	expect(!readFileSync(handoverFile, "utf8").includes("改完了"), "交完即清，不能重复投递").toBeTruthy();
 	runtime.stop();

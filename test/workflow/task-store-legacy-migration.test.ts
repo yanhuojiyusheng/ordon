@@ -199,7 +199,7 @@ it("task-ledger-persist/M4-写侧指纹门禁：读后被改动的旧包不清�
 		changedBytes,
 	);
 	expect(
-		faults.some((m) => m.includes("在本次读取后被改动")),
+		faults.some((m) => m.includes("changed after this read")),
 		`必须给出「旧包被改动」诊断：${JSON.stringify(faults)}`,
 	).toBeTruthy();
 	expect(
@@ -303,7 +303,7 @@ it("task-ledger-persist/M6-伪造标记：调用方自备 map 首写不得把未
 	).toBeTruthy();
 	expect(sha256(paths.assignedTasks), "保留的旧包字节不得改动").toBe(packBytes);
 	expect(
-		faults.some((m) => m.includes("未进入主账本") && m.includes("t-a")),
+		faults.some((m) => m.includes("did not make it into the main ledger") && m.includes("t-a")),
 		`首写必须点名 t-a 未合并：${JSON.stringify(faults)}`,
 	).toBeTruthy();
 	const header = ledgerHeader(paths);
@@ -565,7 +565,7 @@ it("task-ledger-persist/M8-指纹字节级：解码字符串相同但字节不�
 		createHash("sha256").update(packB).digest("hex"),
 	);
 	expect(
-		faults.some((m) => m.includes("在本次读取后被改动")),
+		faults.some((m) => m.includes("changed after this read")),
 		`必须给「旧包被改动」诊断：${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
@@ -697,7 +697,7 @@ it("task-ledger-persist/M10-无凭据孤儿不写 migrated、不删包：v2 头�
 	expect(
 		faults.some(
 			(message) =>
-				message.includes("没有迁移证据") && message.includes(prunedId),
+				message.includes("migration evidence") && message.includes(prunedId),
 		),
 		`必须给出「没有迁移证据」诊断：${JSON.stringify(faults)}`,
 	).toBeTruthy();
@@ -790,10 +790,10 @@ it("task-ledger-persist/M12-混合旧包诊断不丢类别：非法行 + 无凭�
 		`混合旧包只该给一条诊断（两类问题并进同一条）：${JSON.stringify(faults)}`,
 	).toBe(1);
 	for (const fragment of [
-		"未能完整合并",
-		"记录非法",
+		"could not be fully merged",
+		"invalid record(s)",
 		badId,
-		"没有迁移证据",
+		"no migration evidence",
 		orphanId,
 		paths.assignedTasks,
 	]) {

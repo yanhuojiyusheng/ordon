@@ -343,12 +343,12 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 	const deliver = runtime.pool.insert;
 	runtime.pool.insert = async () => { throw new Error("rack 暂不可用"); };
 	const firstAttempt = await runtime.appointManager("docs", "m2");
-	expect(firstAttempt.ok && /待交接/.test(firstAttempt.message), `应保留补任并报告仍待交接：${firstAttempt.message}`).toBeTruthy();
+	expect(firstAttempt.ok && /pending handover/.test(firstAttempt.message), `应保留补任并报告仍待交接：${firstAttempt.message}`).toBeTruthy();
 	expect(runtime.handoverBacklog()[0]?.count, "失败的投递必须留在交接簿").toBe(2);
 	runtime.pool.insert = deliver;
 	const result = await runtime.appointManager("docs", "m2");
 	expect(result.ok, `补任应成功：${result.message}`).toBeTruthy();
-	expect(/已交接 2 条/.test(result.message), `回话要报数量：${result.message}`).toBeTruthy();
+	expect(/Handed over 2 item/.test(result.message), `回话要报数量：${result.message}`).toBeTruthy();
 	expect(toMember.length, `两条都应交出去，实际 ${toMember.length}`).toBe(2);
 	expect(toMember.every((m) => m.name === "m2"), "交给人应是新部长").toBeTruthy();
 	expect(idx(toMember, 0).text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`).toBeTruthy();

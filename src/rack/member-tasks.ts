@@ -81,21 +81,21 @@ function readStrictTaskLedger(path: string):
 	try {
 		rawText = readFileSync(path, "utf8");
 	} catch (error) {
-		return { ok: false, path, reason: `文件读取失败：${(error as Error).message}` };
+		return { ok: false, path, reason: `File read failed: ${(error as Error).message}` };
 	}
-	if (rawText.trim().length === 0) return { ok: false, path, reason: "文件存在但是 0 字节，没有可解析的内容" };
+	if (rawText.trim().length === 0) return { ok: false, path, reason: "File exists but is 0 bytes, leaving nothing to parse" };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(rawText);
 	} catch (error) {
-		return { ok: false, path, reason: `JSON 解析失败：${(error as Error).message}` };
+		return { ok: false, path, reason: `JSON parse failed: ${(error as Error).message}` };
 	}
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		return { ok: false, path, reason: "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）" };
+		return { ok: false, path, reason: "Invalid top-level structure (version must be 1/2 and tasks must be an array)" };
 	}
 	const envelope = raw as { version?: unknown; tasks?: unknown };
 	if ((envelope.version !== 1 && envelope.version !== 2) || !Array.isArray(envelope.tasks)) {
-		return { ok: false, path, reason: "顶层结构不合法（version 必须为 1/2 且 tasks 必须是数组）" };
+		return { ok: false, path, reason: "Invalid top-level structure (version must be 1/2 and tasks must be an array)" };
 	}
 	const version = envelope.version as 1 | 2;
 	// v2 头 `legacyMigrated` = 「这些旧包编号迁入过」的持久证据：主表里没有它们只可能是结单/停活删掉的，
@@ -110,23 +110,23 @@ function readStrictTaskLedger(path: string):
 	const tasks: DiskTaskRecord[] = [];
 	const snapshotInvalid: string[] = [];
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
-		const where = `第 ${index + 1} 条记录`;
+		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-			return { ok: false, path, reason: `${where}不是对象` };
+			return { ok: false, path, reason: `${where} is not an object` };
 		}
 		const rec = entry as DiskTaskRecord;
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
-		if (!taskId) return { ok: false, path, reason: `${where}缺少 taskId` };
+		if (!taskId) return { ok: false, path, reason: `${where} is missing taskId` };
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
-			return { ok: false, path, reason: `${where}（taskId=${taskId}）缺少 target` };
+			return { ok: false, path, reason: `${where} (taskId=${taskId}) is missing target` };
 		}
 		// 旧快照与旧包迁移残留行天然没有 state：归一成 `active`，否则状态块与列表会把它整条隐去。
 		// v1 写了非法值属手改/迁移残留：按迁移兼容只跳该行 + 一条诊断（与前台 v1 分支同口径）；
 		// v2 是唯一真相源，一条非法就整份报坏 —— 丢一行会让下一次写盘把它永久抹掉。
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
-			const detail = `${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`;
-			if (version === 2) return { ok: false, path, reason: `${detail}（合法值：${DISK_LEDGER_STATES.join("/")}）` };
+			const detail = `${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`;
+			if (version === 2) return { ok: false, path, reason: `${detail} (valid values: ${DISK_LEDGER_STATES.join("/")})` };
 			snapshotInvalid.push(detail);
 			continue;
 		}
@@ -143,41 +143,41 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	try {
 		rawText = readFileSync(path, "utf8");
 	} catch (error) {
-		return { status: "broken", reason: `文件读取失败：${(error as Error).message}` };
+		return { status: "broken", reason: `File read failed: ${(error as Error).message}` };
 	}
-	if (rawText.trim().length === 0) return { status: "broken", reason: "文件存在但是 0 字节，没有可解析的内容" };
+	if (rawText.trim().length === 0) return { status: "broken", reason: "File exists but is 0 bytes, leaving nothing to parse" };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(rawText);
 	} catch (error) {
-		return { status: "broken", reason: `JSON 解析失败：${(error as Error).message}` };
+		return { status: "broken", reason: `JSON parse failed: ${(error as Error).message}` };
 	}
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { status: "broken", reason: "顶层不是对象" };
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { status: "broken", reason: "Top level is not an object" };
 	const envelope = raw as { version?: unknown; tasks?: unknown };
-	if (envelope.version !== 1) return { status: "broken", reason: `version 不是 1（读到 ${String(envelope.version)}）` };
-	if (!Array.isArray(envelope.tasks)) return { status: "broken", reason: "tasks 不是数组" };
+	if (envelope.version !== 1) return { status: "broken", reason: `version is not 1 (read ${String(envelope.version)})` };
+	if (!Array.isArray(envelope.tasks)) return { status: "broken", reason: "tasks is not an array" };
 	const records: DiskTaskRecord[] = [];
 	const invalid: string[] = [];
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
-		const where = `第 ${index + 1} 条记录`;
+		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-			invalid.push(`${where}不是对象`);
+			invalid.push(`${where} is not an object`);
 			continue;
 		}
 		const rec = entry as DiskTaskRecord;
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
 		if (!taskId) {
-			invalid.push(`${where}缺少 taskId`);
+			invalid.push(`${where} is missing taskId`);
 			continue;
 		}
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
-			invalid.push(`${where}（taskId=${taskId}）缺少 target`);
+			invalid.push(`${where} (taskId=${taskId}) is missing target`);
 			continue;
 		}
 		// 旧包行天然没有 state：归一 active；显式写坏了只让这一条非法，不连累整包。
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
-			invalid.push(`${where}（taskId=${taskId}）state 非法：${typeof state === "string" ? state : JSON.stringify(state)}`);
+			invalid.push(`${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`);
 			continue;
 		}
 		records.push({ ...rec, taskId, state });
@@ -223,16 +223,16 @@ function settledHistoryTaskIds(stewardRoot: string): Set<string> {
 }
 
 function legacyBrokenMessage(path: string, reason: string): string {
-	return `旧任务账本 assigned-tasks.json 读不出来（${reason}），已保留原文件、不参与合并；有效工单仍按主账本照常列出：${path}`;
+	return `The legacy task ledger assigned-tasks.json cannot be read (${reason}); the original file is kept and excluded from merging, while valid tasks are still listed from the main ledger: ${path}`;
 }
 
 function legacyUnmergedMessage(path: string, invalid: readonly string[]): string {
-	return `旧任务账本 assigned-tasks.json 未能完整合并（${invalid.length} 条记录非法（${invalid.join("；")}），有效记录已并入主账本），已保留原文件待人工确认：${path}`;
+	return `The legacy task ledger assigned-tasks.json could not be fully merged (${invalid.length} invalid record(s): ${invalid.join("; ")}; valid records were merged into the main ledger); the original file is kept for manual review: ${path}`;
 }
 
 /** v1 旧快照被迁移兼容跳过的行（与前台 `task-store.ts` 的 `snapshotUnmergedMessage` 同句）。 */
 function snapshotUnmergedMessage(path: string, invalid: readonly string[]): string {
-	return `旧快照 tasks.json（v1）有 ${invalid.length} 条记录的 state 非法（${invalid.join("；")}），按迁移兼容跳过这些行、其余照常加载；按 v2 落盘时不再包含它们：${path}`;
+	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
 }
 
 export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
@@ -401,14 +401,14 @@ export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
  * 工具入口（`src/tools/member/get-task.ts`）据此标 `isError`：读坏不能当成「暂无任务」，
  * 否则成员会把账本损坏误认为上游没给自己派活。
  */
-export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
+export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
 		// 与前台 `TaskLedgerCorruptError` 同一判定与同一原因文案：坏 JSON / 未知版本 / tasks 非数组 /
 		// 缺 taskId·target / state 非法都不能读成「暂无任务」，否则成员会把账本损坏当成上游没派活。
-		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX}（${read.reason}）：${read.path}，原文件未被改动，请修复后重试。`;
+		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${read.reason}): ${read.path}. The original file was left untouched; fix it and retry.`;
 	}
 	const all = read.tasks;
 	// 旧包诊断（解析不出结构 / 有非法行）随回执一起给出：**有效工单照常列出，诊断只追加在末尾**，

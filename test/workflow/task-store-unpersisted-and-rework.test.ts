@@ -477,7 +477,7 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 		"回调抛错时盘上不得前进",
 	).toBeTruthy();
 	expect(
-		warnings.some((text) => text.includes("未落盘")),
+		warnings.some((text) => text.includes("nothing was persisted this time")),
 		`必须告警未落盘：${JSON.stringify(warnings)}`,
 	).toBeTruthy();
 
@@ -510,7 +510,7 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 	).toBeTruthy();
 	expect(
 		expectDefined(strictError, "前置：strict 回调必须抛错").message.includes(
-			"未落盘",
+			"nothing was persisted this time",
 		),
 		`文案要写清未落盘：${expectDefined(strictError, "前置：strict 回调必须抛错").message}`,
 	).toBeTruthy();
@@ -579,7 +579,7 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 		"写盘失败时内存不得前进（内存与盘仍一致）",
 	).toBeTruthy();
 	expect(
-		warnings.some((text) => text.includes("未落盘")),
+		warnings.some((text) => text.includes("nothing was persisted this time")),
 		`必须告警未落盘：${JSON.stringify(warnings)}`,
 	).toBeTruthy();
 	// 恢复写盘能力后同一变更重试：返回 applied:true 并真的落盘。
@@ -645,7 +645,7 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 			`严格写坏时结单必须返回 ok:false：${JSON.stringify(res)}`,
 		).toBe(false);
 		expect(
-			res.message.includes("结单失败") && res.message.includes("未落盘"),
+			res.message.includes("结单失败") && res.message.includes("nothing was persisted this time"),
 			`文案要写清结单失败与未落盘：${res.message}`,
 		).toBeTruthy();
 		expect(

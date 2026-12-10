@@ -1008,7 +1008,7 @@ export class RosterController {
 
 	private handoverSummary(department: string, delivered: number): string {
 		const remaining = readHandover(this.host.paths, department).length;
-		return `${delivered ? `已交接 ${delivered} 条。` : ""}${remaining ? `仍有 ${remaining} 条待交接。` : ""}`;
+		return `${delivered ? `Handed over ${delivered} item(s). ` : ""}${remaining ? `${remaining} item(s) still pending handover.` : ""}`;
 	}
 
 	private handoverManager(department: string): Member | undefined {
