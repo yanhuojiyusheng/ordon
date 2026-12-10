@@ -531,3 +531,73 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		}
 	});
 });
+
+it("model-side hire tools omit model and thinkingLevel from schemas and ignore raw overrides", async () => {
+	const dir = makeTempDir("steward-hire-no-model-thinking-");
+	const paths = stewardPaths(dir);
+	const rt = makeRuntime(dir, { approve: true });
+	try {
+		const bossTool = createBossHireTool(() => rt);
+		const bossSchemaJson = JSON.stringify(bossTool.parameters);
+		expect(bossSchemaJson.includes('"model"') || bossSchemaJson.includes('"thinkingLevel"')).toBe(false);
+
+		const memberTool = createMemberHireTool(
+			1,
+			() => true,
+			async (req) => {
+				if (req.kind !== "delegate") return { ok: false, text: "unexpected rpc" };
+				const outcome = await (
+					rt as unknown as {
+						delivery: {
+							executeDelegate: (
+								who: { name: string; generation: number },
+								event: DelegateEvent,
+								opts?: { fromRpc?: boolean },
+							) => Promise<{ ok: boolean; text: string; details?: Record<string, unknown> }>;
+						};
+					}
+				).delivery.executeDelegate({ name: "m1", generation: 1 }, req, { fromRpc: true });
+				return { ok: outcome.ok, text: outcome.text, details: outcome.details };
+			},
+		);
+		const memberSchemaJson = JSON.stringify(memberTool.parameters);
+		expect(memberSchemaJson.includes('"model"') || memberSchemaJson.includes('"thinkingLevel"')).toBe(false);
+
+		// Even if a model injects raw `model` / `thinkingLevel` keys, both Boss and Member hire drop them so user settings remain authoritative.
+		const bossRes = await bossTool.execute(
+			"no-mt-boss",
+			{
+				departments: [
+					{
+						name: "eng",
+						manager: { name: "m1", codename: "Alex", model: "openai/gpt-5", thinkingLevel: "high" } as never,
+						members: [{ name: "w1", codename: "Sam", role: "worker", model: "openai/gpt-5", thinkingLevel: "xhigh" } as never],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(bossRes.isError, textOf(bossRes)).toBeFalsy();
+
+		const memberRes = await memberTool.execute(
+			"no-mt-member",
+			{
+				members: [{ name: "w2", codename: "Lee", role: "worker", model: "openai/gpt-5", thinkingLevel: "max" } as never],
+			},
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(memberRes.isError, textOf(memberRes)).toBeFalsy();
+
+		const team = loadTeam(paths);
+		for (const name of ["m1", "w1", "w2"]) {
+			expect(team.members[name]?.model, `${name} must not receive a model override from model-side hire`).toBeUndefined();
+			expect(team.members[name]?.thinkingLevel, `${name} must not receive a thinkingLevel override from model-side hire`).toBeUndefined();
+		}
+	} finally {
+		rt.stop();
+	}
+});

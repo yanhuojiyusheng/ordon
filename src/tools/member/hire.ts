@@ -1,6 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { THINKING_LEVELS } from "../../rack/model-spec.ts";
 import type { RackEvent } from "../../rack/rack-protocol.ts";
 import {
 	dispatchMemberRequest,
@@ -15,8 +14,6 @@ const basePersonFields = {
 	name: Type.String({ description: "Stable id" }),
 	codename: Type.Optional(Type.String({ description: "Person name; cannot be a job title" })),
 	persona: Type.Optional(Type.String({ description: "Optional: personality, style or expertise specific to this member" })),
-	model: Type.Optional(Type.String({ description: "Optional: member-specific model (e.g. provider/modelId) overriding the role default" })),
-	thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "Optional: member-specific thinking level" })),
 	cloneFrom: Type.Optional(
 		Type.String({
 			description:
@@ -88,7 +85,11 @@ function flattenMemberHireParams(
 		}
 		if (dept.manager) {
 			hire.push({
-				...dept.manager,
+				name: dept.manager.name,
+				...(dept.manager.codename !== undefined ? { codename: dept.manager.codename } : {}),
+				...(dept.manager.persona !== undefined ? { persona: dept.manager.persona } : {}),
+				...(dept.manager.cloneFrom !== undefined ? { cloneFrom: dept.manager.cloneFrom } : {}),
+				...(dept.manager.cloneFocus !== undefined ? { cloneFocus: dept.manager.cloneFocus } : {}),
 				role: "manager",
 				department: deptName,
 			});
@@ -98,7 +99,11 @@ function flattenMemberHireParams(
 				return { ok: false, message: `sub-department "${deptName}": put the manager in the manager field, not inside members` };
 			}
 			hire.push({
-				...m,
+				name: m.name,
+				...(m.codename !== undefined ? { codename: m.codename } : {}),
+				...(m.persona !== undefined ? { persona: m.persona } : {}),
+				...(m.cloneFrom !== undefined ? { cloneFrom: m.cloneFrom } : {}),
+				...(m.cloneFocus !== undefined ? { cloneFocus: m.cloneFocus } : {}),
 				role: m.role ?? "worker",
 				department: deptName,
 			});
@@ -106,7 +111,11 @@ function flattenMemberHireParams(
 	}
 	for (const m of params.members ?? []) {
 		hire.push({
-			...m,
+			name: m.name,
+			...(m.codename !== undefined ? { codename: m.codename } : {}),
+			...(m.persona !== undefined ? { persona: m.persona } : {}),
+			...(m.cloneFrom !== undefined ? { cloneFrom: m.cloneFrom } : {}),
+			...(m.cloneFocus !== undefined ? { cloneFocus: m.cloneFocus } : {}),
 			role: m.role ?? "worker",
 		});
 	}

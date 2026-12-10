@@ -324,8 +324,6 @@ export type RackEvent =
 				department?: string;
 				parentDepartment?: string;
 				persona?: string;
-				model?: string;
-				thinkingLevel?: ThinkingLevel;
 				cloneFrom?: string;
 				cloneFocus?: string;
 			}>;

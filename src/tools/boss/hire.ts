@@ -1,7 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { DEFAULT_CONFIG, THINKING_LEVELS } from "../../team/types.js";
+import { DEFAULT_CONFIG } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
@@ -13,16 +13,6 @@ const basePersonFields = {
 	persona: Type.Optional(
 		Type.String({
 			description: "Optional: short personality, style, or expertise description for this member, written to .pi/steward/agents/<name>.md",
-		}),
-	),
-	model: Type.Optional(
-		Type.String({
-			description: "Optional: member-specific model (e.g. openai/gpt-5-mini or id:low) overriding config.json roleModels and the Pi default",
-		}),
-	),
-	thinkingLevel: Type.Optional(
-		Type.Enum([...THINKING_LEVELS], {
-			description: "Optional: member-specific thinking effort (off/minimal/low/medium/high/xhigh/max) overriding config.json roleThinking",
 		}),
 	),
 	cloneFrom: Type.Optional(
@@ -127,8 +117,6 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 				department: deptName,
 				...(parentDept ? { parentDepartment: parentDept } : {}),
 				persona: dept.manager.persona,
-				model: dept.manager.model,
-				thinkingLevel: dept.manager.thinkingLevel,
 				cloneFrom: dept.manager.cloneFrom,
 				cloneFocus: dept.manager.cloneFocus,
 			});
@@ -144,8 +132,6 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 				department: deptName,
 				...(parentDept ? { parentDepartment: parentDept } : {}),
 				persona: m.persona,
-				model: m.model,
-				thinkingLevel: m.thinkingLevel,
 				cloneFrom: m.cloneFrom,
 				cloneFocus: m.cloneFocus,
 			});
@@ -160,8 +146,6 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 			department: m.department,
 			...(parentDept ? { parentDepartment: parentDept } : {}),
 			persona: m.persona,
-			model: m.model,
-			thinkingLevel: m.thinkingLevel,
 			cloneFrom: m.cloneFrom,
 			cloneFocus: m.cloneFocus,
 		});

@@ -1327,7 +1327,11 @@ export class DeliveryController {
 					const explicitParent = member.parentDepartment?.trim();
 					const parentDepartment = explicitParent || (targetDept !== department ? department : undefined);
 					return {
-						...member,
+						name: member.name,
+						...(member.codename !== undefined ? { codename: member.codename } : {}),
+						...(member.persona !== undefined ? { persona: member.persona } : {}),
+						...(member.cloneFrom !== undefined ? { cloneFrom: member.cloneFrom } : {}),
+						...(member.cloneFocus !== undefined ? { cloneFocus: member.cloneFocus } : {}),
 						role: (member.role as Role | undefined) ?? "worker",
 						department: targetDept,
 						...(parentDepartment ? { parentDepartment } : {}),
