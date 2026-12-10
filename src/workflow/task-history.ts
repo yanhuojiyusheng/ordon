@@ -239,7 +239,7 @@ export function appendTaskHistory(
     // Disk/permission and other non-lock errors: callers silently catch them, so the warning must be handed out before keeping the original throw.
 				warnUnpersisted(
 					options,
-					`任务 ${record.taskId} 的结单历史写入 ${paths.taskHistory} 失败（非锁原因：${describeError(error)}）`,
+					`closeout history of task ${record.taskId} failed to write to ${paths.taskHistory} (non-lock cause: ${describeError(error)})`,
 				);
 				throw error;
 			}
@@ -251,7 +251,7 @@ export function appendTaskHistory(
 
 	warnUnpersisted(
 		options,
-		`任务 ${record.taskId} 的结单历史未能写入 ${paths.taskHistory}（重试 ${budgetMs}ms 仍无法获取任务历史锁，已放弃本次写入）：${busy?.message ?? "锁被占用"}`,
+		`closeout history of task ${record.taskId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
 }
 

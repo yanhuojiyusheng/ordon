@@ -291,7 +291,7 @@ it("结单历史：两进程在同一刻跨 600 行阈值结单，两条记录�
 	).toBeTruthy();
 	expect(
 		aRes.warned.length === 0 && bRes.warned.length === 0,
-		`前置：两条结单都不应告警：${[...aRes.warned, ...bRes.warned].join(" | ")}`,
+		`precondition: neither closeout should warn: ${[...aRes.warned, ...bRes.warned].join(" | ")}`,
 	).toBeTruthy();
 	const ids = rawLines(paths).map((line) => JSON.parse(line).taskId);
 	// 600 行 → A 追加成 601 触发压缩到 500 → B 追加成 501。若 B 的 append 落进 A 的 rename
@@ -376,7 +376,7 @@ it("结单历史：3 个子进程并发追加并反复触发压缩时无静默�
 	const missing = success.filter((id) => !recent.has(id));
 	const warnedIds = new Set(
 		warned
-			.map((message) => (message.match(/任务 (\S+) 的结单历史/) ?? [])[1])
+			.map((message) => (message.match(/closeout history of task (\S+)/) ?? [])[1])
 			.filter(Boolean),
 	);
 	const silent = missing.filter((id) => !warnedIds.has(id));
@@ -386,8 +386,8 @@ it("结单历史：3 个子进程并发追加并反复触发压缩时无静默�
 	).toBe(0);
 	for (const message of warned)
 		expect(
-			message.includes("任务历史锁"),
-			`告警文案必须含原因：${message}`,
+			message.includes("task history lock"),
+			`warning must name the cause: ${message}`,
 		).toBeTruthy();
 	// 放弃量不设固定上限：追加等待被 500ms 重试预算截断，放弃多少取决于本机此刻的 CPU/调度负载——
 	// 实测旧构建（锁内整本解码，p50 持锁 9ms）在 16/32 个自旋进程下放弃 49~82 条，修后仍在 62~86 条，
@@ -558,8 +558,8 @@ it("结单历史：非锁原因（EACCES）先告警再抛，告警含 taskId �
 			`告警文案必须含 taskId：${messages[0]!}`,
 		).toBeTruthy();
 		expect(
-			/非锁/.test(messages[0]!),
-			`告警文案必须注明非锁原因：${messages[0]!}`,
+			/\bnon-lock\b/.test(messages[0]!),
+			`warning must name a non-lock cause: ${messages[0]!}`,
 		).toBeTruthy();
 		expect(
 			/code=EACCES|errcode=/.test(messages[0]!),
@@ -845,8 +845,8 @@ it("结单历史告警③：接到 host 时不再退回 console.warn（避免同
 			console.warn = realWarn;
 			f.release();
 			await f.runtime.stopAndWait();
-			const stderr = consoleHits.filter((m) => m.includes("结单历史"));
-			const ui = f.warnings.filter((m) => m.includes("结单历史"));
+			const stderr = consoleHits.filter((m) => m.includes("closeout history"));
+			const ui = f.warnings.filter((m) => m.includes("closeout history"));
 			rmSync(f.dir, { recursive: true, force: true });
 			expect(
 				stderr.length,
@@ -895,8 +895,8 @@ it("结单历史：历史父目录不可建（ENOTDIR）时先告警再抛，不
 		`告警必须含 taskId：${messages[0]!}`,
 	).toBeTruthy();
 	expect(
-		messages[0]!.includes("非锁原因"),
-		`告警必须点明非锁原因：${messages[0]!}`,
+		messages[0]!.includes("non-lock cause"),
+		`warning must name a non-lock cause: ${messages[0]!}`,
 	).toBeTruthy();
 	expect(
 		messages[0]!.includes("ENOTDIR"),
