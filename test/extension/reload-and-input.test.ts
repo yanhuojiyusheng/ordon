@@ -305,7 +305,7 @@ it("P1 回归：冷重启无 PlanEntry 时仍加载 pause-state/boss-buffer 并�
 		// 1) 无 PlanEntry 冷重启 session_start：应初始化 runtime、提示有暂停任务，并在微任务刷出 boss-buffer.json
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxCold);
 		await new Promise((r) => setTimeout(r, 20));
-		expect(notifies.some((n) => n.msg.includes("暂停的任务")), `无 PlanEntry 冷重启也应提示暂停状态：${JSON.stringify(notifies)}`).toBeTruthy();
+		expect(notifies.some((n) => n.msg.includes("paused work")), `无 PlanEntry 冷重启也应提示暂停状态：${JSON.stringify(notifies)}`).toBeTruthy();
 		expect(sentUser.some((s) => s.includes("冷重启待投回执")), `无 PlanEntry 冷重启也应重放 boss-buffer.json：${JSON.stringify(sentUser)}`).toBeTruthy();
 
 		// 2) 输入裸「继续」应识别纯 talk 暂停态并走恢复分支（返回 transform）
@@ -647,7 +647,7 @@ it("reload：handoff 恢复视图被宿主拒绝时保留旧提醒且只一条 w
 		} finally {
 			delete (globalThis as { __piStewardReload?: Record<string, unknown> }).__piStewardReload;
 		}
-		const warns = notifies.filter((n) => n.level === "warning" && n.msg.includes("可视化视图需要交互终端"));
+		const warns = notifies.filter((n) => n.level === "warning" && n.msg.includes("The visual view needs an interactive terminal"));
 		expect(warns.length, `reload 恢复视图被拒必须恰好提醒一次：${JSON.stringify(notifies)}`).toBe(1);
 		await hookOf(handlers, "session_shutdown")?.({ reason: "exit" }, ctx);
 	} finally {

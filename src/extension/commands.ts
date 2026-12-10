@@ -61,9 +61,6 @@ export function hireUsage(lang: StewardLanguage = "en"): string {
 	});
 }
 
-/** 兼容 `steward.ts` 的旧无参引用（该文件的接线留给串行批），保持既有中文用法。 */
-export const HIRE_USAGE = HIRE_USAGE_ZH;
-
 /** 命令行参数写错时的可读错误：调用方包成 notify，而不是当成招人失败。 */
 export class HireArgsError extends Error {
 	constructor(message: string) {

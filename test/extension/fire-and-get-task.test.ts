@@ -87,7 +87,7 @@ it("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
 	await runStewardCommand("fire --force w1", deps as unknown as CommandDeps);
 	expect(fired.length, `未知开关必须在调 runtime.fire 之前拦下，实际调用了 ${JSON.stringify(fired)}`).toBe(0);
 	expect(
-		notes.length === 1 && notes[0]?.level === "warning" && notes[0]?.text.includes("--force") && notes[0]?.text.includes("用法"),
+		notes.length === 1 && notes[0]?.level === "warning" && notes[0]?.text.includes("fire does not accept flags") && notes[0]?.text.includes("Usage:") && notes[0]?.text.includes("--force"),
 		`应提示不支持该开关并给出用法：${JSON.stringify(notes)}`,
 	).toBeTruthy();
 	// 正常路径不受影响：多目标照旧整批交给 runtime。

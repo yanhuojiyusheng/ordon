@@ -1081,9 +1081,9 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		rejectStop = true;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-b"));
 		const afterDetach = warningBlocks();
-		expect(afterDetach.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")), `会话切换停机失败必须留告警：${JSON.stringify(afterDetach)}`).toBeTruthy();
-		const detachBlock = afterDetach.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
-		expect(detachBlock?.includes("旧会话：sess-stop-a") && detachBlock?.includes("新会话：sess-stop-b"), `告警必须带会话上下文：${detachBlock}`).toBeTruthy();
+		expect(afterDetach.some((block) => block.includes("the old runtime on session/cwd switch")), `会话切换停机失败必须留告警：${JSON.stringify(afterDetach)}`).toBeTruthy();
+		const detachBlock = afterDetach.find((block) => block.includes("the old runtime on session/cwd switch"));
+		expect(detachBlock?.includes("Old session: sess-stop-a") && detachBlock?.includes("new session: sess-stop-b"), `告警必须带会话上下文：${detachBlock}`).toBeTruthy();
 		expect(detachBlock?.includes("[REDACTED]") && !detachBlock?.includes(leak), `停机失败告警必须走 M13 脱敏：${detachBlock}`).toBeTruthy();
 
 		// ---- 2) 切团队停机失败：切队照常完成 ----
@@ -1092,18 +1092,18 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-b"));
 		notices.length = 0;
 		await H(h, "cmd:steward")("team use beta", ctxFor("sess-stop-b"));
-		expect(notices.some((notice) => notice.text.includes("已切换到团队「beta」")), `停机失败不得阻断切团队：${JSON.stringify(notices)}`).toBeTruthy();
-		const switchBlock = warningBlocks().find((block) => block.includes("已继续切换团队「beta」"));
+		expect(notices.some((notice) => notice.text.includes(`Switched to team "beta"`)), `停机失败不得阻断切团队：${JSON.stringify(notices)}`).toBeTruthy();
+		const switchBlock = warningBlocks().find((block) => block.includes(`switching to team "beta" continues`));
 		expect(switchBlock, `切团队停机失败必须留告警：${JSON.stringify(warningBlocks())}`).toBeTruthy();
-		expect(dev<string>(switchBlock).includes("切换前团队：default") && dev<string>(switchBlock).includes("目标团队：beta"), `切团队告警必须带前后团队：${switchBlock}`).toBeTruthy();
+		expect(dev<string>(switchBlock).includes("Team before switch: default") && dev<string>(switchBlock).includes("target team: beta"), `切团队告警必须带前后团队：${switchBlock}`).toBeTruthy();
 
 		// ---- 3) 会话关闭停机失败：关闭与 reload 快照照常完成 ----
 		rejectStop = true;
 		const beforeClose = warningBlocks().length;
 		await H(h, "session_shutdown")({ reason: "shutdown" }, ctxFor("sess-stop-b"));
-		const closeBlock = warningBlocks().slice(beforeClose).find((block) => block.includes("会话关闭与 reload 继续"));
+		const closeBlock = warningBlocks().slice(beforeClose).find((block) => block.includes("session close and reload continue"));
 		expect(closeBlock, `关闭期停机失败必须留告警：${JSON.stringify(warningBlocks().slice(beforeClose))}`).toBeTruthy();
-		expect(dev<string>(closeBlock).includes("关闭原因：shutdown") && dev<string>(closeBlock).includes("会话：sess-stop-b"), `关闭告警必须带原因与会话：${closeBlock}`).toBeTruthy();
+		expect(dev<string>(closeBlock).includes("Close reason: shutdown") && dev<string>(closeBlock).includes("session: sess-stop-b"), `关闭告警必须带原因与会话：${closeBlock}`).toBeTruthy();
 
 		// ---- 3b) detach 本身抛错（UI 清理异常）：必须留在保护域内，且旧实例仍要停机、后续恢复不被截断 ----
 		// 测试桩的 ctx.ui 没有 setEditorComponent：attach 后 detachRuntime 的 ui.exit 必抛。
@@ -1112,14 +1112,14 @@ it("stopAndWait：会话切换/切团队/关闭的停机失败必须留脱敏告
 		const beforeDetachThrow = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
 		const detachBlocks = warningBlocks().slice(beforeDetachThrow);
-		const detachThrowBlock = detachBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
+		const detachThrowBlock = detachBlocks.find((block) => block.includes("the old runtime's UI"));
 		expect(detachThrowBlock, `detach 清理异常必须留告警：${JSON.stringify(detachBlocks)}`).toBeTruthy();
 		expect(dev<string>(detachThrowBlock).includes("setEditorComponent") || dev<string>(detachThrowBlock).includes("is not a function"), `detach 异常必须带真实错误：${detachThrowBlock}`).toBeTruthy();
-		expect(dev<string>(detachThrowBlock).includes("旧会话：sess-stop-b") && dev<string>(detachThrowBlock).includes("旧目录："), `界面清理告警必须带旧会话/旧目录：${detachThrowBlock}`).toBeTruthy();
-		expect(!detachBlocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")), `停机本身成功时不得误报停机失败：${JSON.stringify(detachBlocks)}`).toBeTruthy();
+		expect(dev<string>(detachThrowBlock).includes("Old session: sess-stop-b") && dev<string>(detachThrowBlock).includes("old cwd:"), `界面清理告警必须带旧会话/旧目录：${detachThrowBlock}`).toBeTruthy();
+		expect(!detachBlocks.some((block) => block.includes("the old runtime on session/cwd switch")), `停机本身成功时不得误报停机失败：${JSON.stringify(detachBlocks)}`).toBeTruthy();
 		notices.length = 0;
 		await H(h, "cmd:steward")("status", ctxFor("sess-stop-e"));
-		expect(notices.some((notice) => notice.text.includes("团队为空") || notice.text.includes("成员在线") || notice.text.includes("steward")), `detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("steward")), `detach 抛错后恢复链路必须还能继续：${JSON.stringify(notices)}`).toBeTruthy();
 
 		// ---- 4) 正常重复启停：不得平白刷告警（只有真实失败才落盘）----
 		rejectStop = false;
@@ -1228,10 +1228,10 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-ui-new"));
 		const blocks = warningBlocks().slice(before);
 		expect(stopped.length === 1 && idx(stopped, 0) === old, `界面清理抛错后旧实例必须恰停一次：${stopped.length} 次`).toBeTruthy();
-		const uiBlock = blocks.find((block) => block.includes("界面清理失败"));
+		const uiBlock = blocks.find((block) => block.includes("clean up the old runtime's UI"));
 		expect(uiBlock, `界面清理异常必须单独留诊断：${JSON.stringify(blocks)}`).toBeTruthy();
 		expect(dev<string>(uiBlock).includes("setEditorComponent") || dev<string>(uiBlock).includes("is not a function"), `界面诊断必须带真实错误：${uiBlock}`).toBeTruthy();
-		expect(!blocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")), `停机成功时不得报停机失败：${JSON.stringify(blocks)}`).toBeTruthy();
+		expect(!blocks.some((block) => block.includes("the old runtime on session/cwd switch")), `停机成功时不得报停机失败：${JSON.stringify(blocks)}`).toBeTruthy();
 		// 交接后必须绑新身份：旧实例不得被 ensureRuntime 复用。
 		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new"));
 		expect(lastStarted(started), "旧实例被复用：交接后仍命中旧 runtime").not.toBe(old);
@@ -1245,11 +1245,11 @@ it("detach 异常：界面清理抛错仍须释放旧实例、恰停机一次，
 		const beforeDouble = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-ui-new2"));
 		const doubleBlocks = warningBlocks().slice(beforeDouble);
-		const uiOnly = doubleBlocks.find((block) => block.includes("旧运行实例界面清理失败"));
-		const stopOnly = doubleBlocks.find((block) => block.includes("切换会话或目录时清理旧运行实例失败"));
+		const uiOnly = doubleBlocks.find((block) => block.includes("the old runtime's UI"));
+		const stopOnly = doubleBlocks.find((block) => block.includes("the old runtime on session/cwd switch"));
 		expect(uiOnly && stopOnly, `双失败必须两类诊断各一条：${JSON.stringify(doubleBlocks)}`).toBeTruthy();
-		expect(!dev<string>(uiOnly).includes("停机"), `界面日志不得预告停机结果：${uiOnly}`).toBeTruthy();
-		expect(dev<string>(stopOnly).includes("旧会话：sess-ui-new") && dev<string>(stopOnly).includes("新会话：sess-ui-new2"), `停机失败诊断必须带新旧会话：${stopOnly}`).toBeTruthy();
+		expect(!dev<string>(uiOnly).includes("stop") && !dev<string>(uiOnly).includes("停机"), `界面日志不得预告停机结果：${uiOnly}`).toBeTruthy();
+		expect(dev<string>(stopOnly).includes("Old session: sess-ui-new") && dev<string>(stopOnly).includes("new session: sess-ui-new2"), `停机失败诊断必须带新旧会话：${stopOnly}`).toBeTruthy();
 		expect(stopped.length === 2 && last(stopped) === old2, `双失败下旧实例仍须恰停一次：${stopped.length} 次`).toBeTruthy();
 		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new2"));
 		expect(lastStarted(started).options.sessionId, `双失败后交接仍须绑新会话：${lastStarted(started)?.options.sessionId}`).toBe("sess-ui-new2");

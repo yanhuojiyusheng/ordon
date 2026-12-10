@@ -16,6 +16,7 @@ import {
 } from "../project/paths.js";
 import { liveSessionId } from "./session-id.js";
 import { appendCrashLog, clearCrashLog, formatErrorDetail, readCrashLogTail } from "../project/crash-log.js";
+import { loadConfig } from "../project/config.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
@@ -42,7 +43,7 @@ import {
 	handleTeamClearCommand,
 	handleTeamCommand,
 	handleWorktreeCommand,
-	HIRE_USAGE,
+	hireUsage,
 	parseHireArgs,
 	renderRoster,
 } from "./commands.js";
@@ -52,6 +53,7 @@ import {
 	isSubcommandHelpRequest,
 	type StewardSubcommand,
 } from "./command-help.js";
+import { pickLang, type BilingualText } from "../i18n/index.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
@@ -211,7 +213,7 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 	}
 	return {
 		block: true,
-		reason: `${deps.blocked}\n\n（空团队首建期仅放行只读调研与 Steward 团队控制工具，禁止直接或通过 codemode 调用外部工具 ${name || "(unknown)"}，请先组建团队。）`,
+		reason: `${deps.blocked}\n\n(Only read-only research and Steward team-control tools are allowed before the first team is hired; calling external tool ${name || "(unknown)"} — directly or via codemode — is blocked. Hire a team first.)`,
 	};
 }
 
@@ -393,28 +395,40 @@ export function parseStewardCommand(raw: string): { sub: string; rest: string[];
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
 }
 
+/** 当前语种：与 `commands.ts` 的 `langOf` 同口径，未配置即英文（`language ?? "en"`）。 */
+export function currentLang(config: { language?: StewardLanguage } | undefined): StewardLanguage {
+	return config?.language === "zh" ? "zh" : "en";
+}
+
 /** 若整条 `/steward` 输入是在请求 `-h` / `--help` / `help`，返回应展示的帮助文本与级别。 */
-export function resolveCommandHelp(raw: string): { text: string; level: "info" | "warning" } | undefined {
+export function resolveCommandHelp(
+	raw: string,
+	lang: StewardLanguage = "en",
+): { text: string; level: "info" | "warning" } | undefined {
 	const [first = ""] = raw.trim().split(/\s+/);
 	const { sub, rest } = parseStewardCommand(raw);
 	if (sub === "help") {
 		if (first === "help" && rest.length > 0 && rest.every((tok) => tok === "-h" || tok === "--help")) {
-			return { text: formatSubcommandHelp("help") ?? formatAllCommandsHelp(), level: "info" };
+			return { text: formatSubcommandHelp("help", lang) ?? formatAllCommandsHelp(lang), level: "info" };
 		}
 		const target = rest.find((tok) => tok !== "-h" && tok !== "--help");
-		if (!target) return { text: formatAllCommandsHelp(), level: "info" };
-		const detail = formatSubcommandHelp(target);
+		if (!target) return { text: formatAllCommandsHelp(lang), level: "info" };
+		const detail = formatSubcommandHelp(target, lang);
 		if (detail) return { text: detail, level: "info" };
-		return { text: `未知子命令：${target}\n\n${formatAllCommandsHelp()}`, level: "warning" };
+		const prefix = pickLang(lang, { en: "Unknown subcommand: ", zh: "未知子命令：" });
+		return { text: `${prefix}${target}\n\n${formatAllCommandsHelp(lang)}`, level: "warning" };
 	}
 	if (sub && isSubcommandHelpRequest(sub, rest)) {
-		return { text: formatSubcommandHelp(sub) ?? formatAllCommandsHelp(), level: "info" };
+		return { text: formatSubcommandHelp(sub, lang) ?? formatAllCommandsHelp(lang), level: "info" };
 	}
 	return undefined;
 }
 
-/** 视图无法打开时的统一旧文案：由三个真实调用口按各自边界决定是否/如何提示。 */
-const VIEW_UNAVAILABLE_MESSAGE = "可视化视图需要交互终端（去掉 -p）";
+/** 视图无法打开时的统一文案：由三个真实调用口按各自边界决定是否/如何提示。 */
+const VIEW_UNAVAILABLE_MESSAGE: BilingualText = {
+	en: "The visual view needs an interactive terminal (drop -p)",
+	zh: "可视化视图需要交互终端（去掉 -p）",
+};
 
 /**
  * 报表类命令（`plan` / `cost`）的统一出口：TUI/RPC 走 `ui.notify`（RPC 会转成 JSON 协议通知）；
@@ -448,7 +462,9 @@ const hireApprovalDialogWithLang = hireApprovalDialog as unknown as (
 
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
-	const help = resolveCommandHelp(args);
+	const lang = currentLang(runtime.config);
+	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
+	const help = resolveCommandHelp(args, lang);
 	if (help) {
 		ctx.ui.notify(help.text, help.level);
 		return;
@@ -459,7 +475,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// 报告 M12：attach 是「挂上已有的界面」，不该顺手把任务标题清掉
 			// （以前它先 setTask(undefined)，attach 一下标题就没了）。
 			ui.attach();
-			ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；输入直接给 boss`, "info");
+			ctx.ui.notify(
+				t(
+					`steward: ${runtime.members().length} member(s) online; your input goes straight to boss`,
+					`steward: ${runtime.members().length} 名成员在线；输入直接给 boss`,
+				),
+				"info",
+			);
 			return;
 		}
 		case "": {
@@ -468,7 +490,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
 				ui.attach();
-				ctx.ui.notify(`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`, "info");
+				ctx.ui.notify(
+					t(
+						`steward: ${runtime.members().length} member(s) online; usage /steward <task>`,
+						`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`,
+					),
+					"info",
+				);
 				return;
 			}
 			// 整串当任务：进入模式并把这句话交给 boss（焦点先回到 boss，
@@ -497,10 +525,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
 			if (!writeTextAtomicIfAbsent(file, `${BOSS_CUSTOM_TEMPLATE}\n`)) {
-				ctx.ui.notify(`已存在 ${file}，没有覆盖`, "warning");
+				ctx.ui.notify(t(`Already exists: ${file} — not overwritten`, `已存在 ${file}，没有覆盖`), "warning");
 				return;
 			}
-			ctx.ui.notify(`写入 ${file}`, "info");
+			ctx.ui.notify(t(`Wrote ${file}`, `写入 ${file}`), "info");
 			return;
 		}
 		case "exit": {
@@ -510,10 +538,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "status": {
 			await deps.reviewPendingHire();
 			const pending = runtime.pendingApproval();
-			if (pending) ctx.ui.notify(`待审批：${describeRequest(pending)}`, "warning");
+			if (pending) ctx.ui.notify(t(`Pending approval: ${describeRequest(pending)}`, `待审批：${describeRequest(pending)}`), "warning");
 			const rows = runtime.lines();
 			if (rows.length === 0) {
-				if (!pending) ctx.ui.notify("团队为空", "info");
+				if (!pending) ctx.ui.notify(t("Team is empty", "团队为空"), "info");
 				return;
 			}
 			ctx.ui.notify(renderRoster(rows, undefined, runtime.departmentLines?.()).join("\n"), "info");
@@ -529,7 +557,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "hire": {
 			if (!rest[0]) {
-				ctx.ui.notify(HIRE_USAGE, "warning");
+				ctx.ui.notify(hireUsage(lang), "warning");
 				return;
 			}
 			// 参数写错（例如部门名带空格被拆成别人的名字）要在招人之前就拦住：
@@ -539,7 +567,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			try {
 				inputs = parseHireArgs(rest);
 			} catch (error) {
-				ctx.ui.notify(`${(error as Error).message}\n${HIRE_USAGE}`, "warning");
+				ctx.ui.notify(`${(error as Error).message}\n${hireUsage(lang)}`, "warning");
 				return;
 			}
 			const result = await runtime.hire(inputs, undefined, { notifyDirectSpan: false });
@@ -575,8 +603,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			// 保留原有提示边界：视图拒绝时只在有通知能力处补一条 warning，print 仍只落计划正文。
-			if (opened === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
-			const text = runtime.getTaskText?.({ section: "plan" }) ?? "当前没有活跃的执行计划。";
+			if (opened === false) ctx.ui.notify(pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
+			const text = runtime.getTaskText?.({ section: "plan" }) ?? t("No active execution plan.", "当前没有活跃的执行计划。");
 			notifyReport(ctx, text, "info");
 			return;
 		}
@@ -600,7 +628,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				const goalLines = renderGoalTreePlainWithLang(goalRows, runtime.config.language ?? "en");
 				notifyReport(
 					ctx,
-					goalLines.length > 0 ? goalLines.join("\n") : "暂无可按目标树统计的任务记录",
+					goalLines.length > 0
+						? goalLines.join("\n")
+						: t("No task records to aggregate under goals yet.", "暂无可按目标树统计的任务记录"),
 					"info",
 				);
 				return;
@@ -612,7 +642,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {
-				notifyReport(ctx, "还没有人干过活：团队为空或成员没有跑过任务", "info");
+				notifyReport(ctx, t("Nobody has worked yet: the team is empty or no member has run a task.", "还没有人干过活：团队为空或成员没有跑过任务"), "info");
 				return;
 			}
 			notifyReport(ctx, lines.join("\n"), "info");
@@ -621,26 +651,38 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "logs": {
 			if (rest[0] === "clear") {
 				const cleared = clearCrashLog();
-				ctx.ui.notify(cleared ? `已清空崩溃日志：${cleared}` : "当前没有崩溃日志可清空", "info");
+				ctx.ui.notify(
+					cleared ? t(`Crash log cleared: ${cleared}`, `已清空崩溃日志：${cleared}`) : t("No crash log to clear", "当前没有崩溃日志可清空"),
+					"info",
+				);
 				return;
 			}
 			const parsedLines = rest[0] ? Number.parseInt(rest[0], 10) : 60;
 			const maxLines = Number.isFinite(parsedLines) && parsedLines > 0 ? Math.min(parsedLines, 500) : 60;
 			const tail = readCrashLogTail(maxLines);
 			if (!tail.path) {
-				ctx.ui.notify("全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）", "warning");
+				ctx.ui.notify(
+					t("Global crash log disabled (PI_STEWARD_CRASH_LOG=none)", "全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）"),
+					"warning",
+				);
 				return;
 			}
 			if (!tail.text) {
-				ctx.ui.notify(`暂无崩溃日志（路径：${tail.path}）`, "info");
+				ctx.ui.notify(t(`No crash log yet (path: ${tail.path})`, `暂无崩溃日志（路径：${tail.path}）`), "info");
 				return;
 			}
-			ctx.ui.notify(`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`, "info");
+			ctx.ui.notify(
+				t(
+					`Crash log (${tail.path}, last ${maxLines} line(s)):\n${tail.text}`,
+					`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`,
+				),
+				"info",
+			);
 			return;
 		}
 		case "pause": {
 			if (!runtime.pauseWork) {
-				ctx.ui.notify("当前运行时不支持 pause", "error");
+				ctx.ui.notify(t("Current runtime does not support pause", "当前运行时不支持 pause"), "error");
 				return;
 			}
 			deps.onPause?.();
@@ -651,7 +693,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "resume": {
 			if (!runtime.resumeWork) {
-				ctx.ui.notify("当前运行时不支持 resume", "error");
+				ctx.ui.notify(t("Current runtime does not support resume", "当前运行时不支持 resume"), "error");
 				return;
 			}
 			const result = await runtime.resumeWork();
@@ -661,7 +703,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "stop": {
 			if (!restText) {
-				ctx.ui.notify("用法：/steward stop <成员名|代号|all>", "warning");
+				ctx.ui.notify(t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
 				return;
 			}
 			const result = await runtime.stopWork(restText);
@@ -671,11 +713,17 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "compact": {
 			const target = rest[0]?.trim();
 			if (!target) {
-				ctx.ui.notify("用法：/steward compact <成员名|代号|all> [压缩说明]", "warning");
+				ctx.ui.notify(
+					t(
+						"Usage: /steward compact <name|codename|all> [compaction instructions]",
+						"用法：/steward compact <成员名|代号|all> [压缩说明]",
+					),
+					"warning",
+				);
 				return;
 			}
 			if (!runtime.compactWork) {
-				ctx.ui.notify("当前运行时不支持 compact", "error");
+				ctx.ui.notify(t("Current runtime does not support compact", "当前运行时不支持 compact"), "error");
 				return;
 			}
 			const instructions = rest.slice(1).join(" ").trim() || undefined;
@@ -688,13 +736,16 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const flags = rest.filter((tok) => tok.startsWith("--"));
 			if (flags.length > 0) {
 				ctx.ui.notify(
-					`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+					t(
+						`fire does not accept flags ${flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
+						`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+					),
 					"warning",
 				);
 				return;
 			}
 			if (!rest[0]) {
-				ctx.ui.notify("用法：/steward fire <name> [name ...]", "warning");
+				ctx.ui.notify(t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
 				return;
 			}
 			const result = await runtime.fire(rest);
@@ -704,12 +755,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "view": {
 			if (!deps.openView) {
-				notifyReport(ctx, "当前环境不支持可视化视图", "warning");
+				notifyReport(ctx, t("The current environment does not support the visual view", "当前环境不支持可视化视图"), "warning");
 				return;
 			}
 			// print/无 UI 宿主的 notify 是 no-op，失败回执必须走 notifyReport 落 stderr；成功则不多提示。
 			if (deps.openView() === false) {
-				notifyReport(ctx, VIEW_UNAVAILABLE_MESSAGE, "warning");
+				notifyReport(ctx, pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
 			return;
 		}
@@ -748,6 +799,25 @@ export default function (pi: ExtensionAPI) {
 	let activeTeamCwd: string | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
+
+	/**
+	 * 当前语种：跟随 `runtime.config.language`（未配置/未初始化时按 `"en"`）。
+	 * A 类（模型可见文案）一律英文单语、不走这里；B 类（人类可见）经 `t()` 取 `{en, zh}`。
+	 */
+	const lang = (): StewardLanguage => currentLang(runtime?.config);
+	const t = (en: string, zh: string): string => pickLang(lang(), { en, zh });
+	/**
+	 * 命令 handler 的语种：`/steward -h` 在 runtime 建立前就要回帮助，
+	 * 故有 runtime 时直取 `runtime.config`，否则读盘取语种，读不到按 `en` 兜底。
+	 */
+	const langForHelp = (helpCtx: ExtensionContext): StewardLanguage => {
+		if (runtime) return currentLang(runtime.config);
+		try {
+			return currentLang(loadConfig(stewardPaths(helpCtx.cwd, resolveSessionTeam(helpCtx.cwd))));
+		} catch {
+			return "en";
+		}
+	};
 
 	const resolveSessionTeam = (cwd: string): string => {
 		if (activeTeamName && activeTeamCwd === cwd) {
@@ -799,7 +869,13 @@ export default function (pi: ExtensionAPI) {
 		const now = Date.now();
 		if (now - lastTraceTimeoutNoticeAt < 30_000) return;
 		lastTraceTimeoutNoticeAt = now;
-		(lastCtx ?? ctx)?.ui?.notify(`token-trace：追踪锁占用超预算，本次记录已丢弃（累计 ${appendTimeouts} 次）`, "warning");
+		(lastCtx ?? ctx)?.ui?.notify(
+			t(
+				`token-trace: trace lock held past budget; this record was dropped (${appendTimeouts} times so far)`,
+				`token-trace：追踪锁占用超预算，本次记录已丢弃（累计 ${appendTimeouts} 次）`,
+			),
+			"warning",
+		);
 	};
 
 	const cancelBossWait = (): void => {
@@ -963,10 +1039,20 @@ export default function (pi: ExtensionAPI) {
 			uiFailures.push(error);
 		}
 		if (uiFailures.length > 0 && previous) {
-			logRuntimeWarning(previous.paths, "旧运行实例界面清理失败，已释放旧实例引用。", {
-				detail: `旧会话：${previousSessionId ?? "(未记录)"}；旧目录：${previousCwd ?? "(未记录)"}`,
-				error: uiFailures[0],
-			});
+			logRuntimeWarning(
+				previous.paths,
+				t(
+					"Failed to clean up the old runtime's UI; the old instance reference is released.",
+					"旧运行实例界面清理失败，已释放旧实例引用。",
+				),
+				{
+					detail: t(
+						`Old session: ${previousSessionId ?? "(not recorded)"}; old cwd: ${previousCwd ?? "(not recorded)"}`,
+						`旧会话：${previousSessionId ?? "(未记录)"}；旧目录：${previousCwd ?? "(未记录)"}`,
+					),
+					error: uiFailures[0],
+				},
+			);
 		}
 		return previous;
 	};
@@ -1040,8 +1126,10 @@ export default function (pi: ExtensionAPI) {
 			// 全局配置读失败时继续启动，记录一次降级告警。
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
-				const notice =
-					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`;
+				const notice = t(
+					`Failed to read global config ${configNotice.path} (${configNotice.message}); global config ignored, started with project config. Fix the file or set PI_STEWARD_GLOBAL_CONFIG=none to silence this notice.`,
+					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
+				);
 				logRuntimeWarning(runtime.paths, notice);
 				if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 			}
@@ -1061,20 +1149,35 @@ export default function (pi: ExtensionAPI) {
 			return { ok: false, message: (error as Error).message };
 		}
 		if (!teamExists(ctx.cwd, normalized)) {
-			return { ok: false, message: `团队「${normalized}」不存在，可先用 /steward team create ${normalized} 创建` };
+			return {
+				ok: false,
+				message: t(
+					`Team "${normalized}" does not exist; create it first with /steward team create ${normalized}`,
+					`团队「${normalized}」不存在，可先用 /steward team create ${normalized} 创建`,
+				),
+			};
 		}
 		const prevTeam = resolveSessionTeam(ctx.cwd);
 		if (prevTeam === normalized) {
-			return { ok: true, message: `当前已在团队「${normalized}」（日志目录：${stewardPaths(ctx.cwd, normalized).logs}）` };
+			return {
+				ok: true,
+				message: t(
+					`Already on team "${normalized}" (log dir: ${stewardPaths(ctx.cwd, normalized).logs})`,
+					`当前已在团队「${normalized}」（日志目录：${stewardPaths(ctx.cwd, normalized).logs}）`,
+				),
+			};
 		}
 		const wasInMode = Boolean(ui?.inMode);
 		let pausedNote = "";
 		if (!options?.skipPause && runtime) {
 			cancelBossWait();
 			try {
-				const paused = await runtime.pauseWork(`切换团队（${prevTeam} -> ${normalized}）自动暂停`);
+				const paused = await runtime.pauseWork(t(`Auto-paused by team switch (${prevTeam} -> ${normalized})`, `切换团队（${prevTeam} -> ${normalized}）自动暂停`));
 				if (paused.ok && (paused.pausedTasks > 0 || paused.pausedMembers.length > 0)) {
-					pausedNote = `；已自动暂停原团队「${prevTeam}」的 ${paused.pausedTasks} 项任务（${paused.pausedMembers.length} 名工作成员），切回后可 /steward resume 恢复`;
+					pausedNote = t(
+						`; auto-paused ${paused.pausedTasks} task(s) of previous team "${prevTeam}" (${paused.pausedMembers.length} working member(s)); /steward resume restores them after switching back`,
+						`；已自动暂停原团队「${prevTeam}」的 ${paused.pausedTasks} 项任务（${paused.pausedMembers.length} 名工作成员），切回后可 /steward resume 恢复`,
+					);
 				}
 			} catch {
 				// 暂停异常不阻断切团队，下面停机兜底收尾。
@@ -1090,10 +1193,17 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			// 停机超时不阻断切团队，但要留一条带上下文的告警，便于事后定位卡在哪个旧实例。
 			if (previous) {
-				logRuntimeWarning(previous.paths, `旧运行实例停机失败，已继续切换团队「${normalized}」。`, {
-					detail: `切换前团队：${prevTeam}；目标团队：${normalized}`,
-					error,
-				});
+				logRuntimeWarning(
+					previous.paths,
+					t(`Old runtime failed to stop; switching to team "${normalized}" continues.`, `旧运行实例停机失败，已继续切换团队「${normalized}」。`),
+					{
+						detail: t(
+							`Team before switch: ${prevTeam}; target team: ${normalized}`,
+							`切换前团队：${prevTeam}；目标团队：${normalized}`,
+						),
+						error,
+					},
+				);
 			}
 		}
 		viewFeed.clearHistory();
@@ -1116,10 +1226,18 @@ export default function (pi: ExtensionAPI) {
 				// 切队后投递失败留在重放队列等待下次机会。
 			}
 		});
-		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks() ? "；该团队有待恢复任务，可 /steward resume 继续" : "";
+		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks()
+			? t("; this team has paused work; run /steward resume to continue", "；该团队有待恢复任务，可 /steward resume 继续")
+			: "";
 		return {
 			ok: true,
-			message: `已切换到团队「${normalized}」（${nextRuntime.members().length} 名成员，日志目录：${nextRuntime.paths.logs}）${pausedNote}${resumeHint}`,
+			message:
+			t(
+				`Switched to team "${normalized}" (${nextRuntime.members().length} member(s), log dir: ${nextRuntime.paths.logs})`,
+				`已切换到团队「${normalized}」（${nextRuntime.members().length} 名成员，日志目录：${nextRuntime.paths.logs}）`,
+			) +
+			pausedNote +
+			resumeHint,
 		};
 	};
 
@@ -1128,7 +1246,7 @@ export default function (pi: ExtensionAPI) {
 		if (!result) return;
 		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 		if (activeRuntime === runtime && ui?.inMode && Object.keys(activeRuntime.team.members).length > 0) {
-			activeRuntime.announceToBoss(messageFrom("steward", `[雇佣审批] ${result.message}`));
+			activeRuntime.announceToBoss(messageFrom("steward", `[Hire approval] ${result.message}`));
 		}
 	};
 
@@ -1161,8 +1279,8 @@ export default function (pi: ExtensionAPI) {
 			} catch (error) {
 				// 摘离界面已由 detachRuntime 单独收口；这里只剩停机未确认退出。
 				if (stale) {
-					logRuntimeWarning(stale.paths, "切换会话或目录时清理旧运行实例失败，已继续会话交接。", {
-						detail: `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`,
+					logRuntimeWarning(stale.paths, t("Failed to clean up the old runtime on session/cwd switch; handoff continues.", "切换会话或目录时清理旧运行实例失败，已继续会话交接。"), {
+						detail: t(`Old session: ${staleSessionId ?? "(not recorded)"}; new session: ${sessionId ?? "(not recorded)"}; old cwd: ${staleCwd ?? "(not recorded)"}`, `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`),
 						error,
 					});
 				}
@@ -1206,7 +1324,7 @@ export default function (pi: ExtensionAPI) {
 				try {
 					active.resumeTasks(handoff.tasks);
 				} catch (error) {
-					const notice = `任务账本不可读，中断恢复已跳过：${(error as Error).message}`;
+					const notice = t(`Task ledger unreadable; interrupted-work recovery skipped: ${(error as Error).message}`, `任务账本不可读，中断恢复已跳过：${(error as Error).message}`);
 					logRuntimeWarning(active.paths, notice);
 					if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 				}
@@ -1228,7 +1346,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (handoff.viewOpen && ctx.hasUI) {
 				// reload 恢复旧提醒：仍用 notify（不在 print 落 stderr），失败时每次仅一条 warning。
-				if (ensureView().open(ctx) === false) ctx.ui.notify(VIEW_UNAVAILABLE_MESSAGE, "warning");
+				if (ensureView().open(ctx) === false) ctx.ui.notify(pickLang(lang(), VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
 		} else {
 			restoreSessionPlan(ctx);
@@ -1256,7 +1374,7 @@ export default function (pi: ExtensionAPI) {
 				(existsSync(pauseStateFile(teamPaths)) ||
 					Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
 		if (ctx.hasUI && hasPaused) {
-			ctx.ui.notify("本会话还有暂停的任务。对 boss 说「继续」即可恢复。", "info");
+			ctx.ui.notify(t("This session still has paused work. Say \"continue\" to boss to resume.", "本会话还有暂停的任务。对 boss 说「继续」即可恢复。"), "info");
 		}
 		if (runtime) {
 			const active = runtime;
@@ -1270,7 +1388,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (ctx.hasUI && loadApproval(teamPaths)?.status === "pending") {
 			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
-				ctx.ui.notify(`打开雇佣审批失败：${(error as Error).message}`, "error");
+				ctx.ui.notify(t(`Failed to open hire approval: ${(error as Error).message}`, `打开雇佣审批失败：${(error as Error).message}`), "error");
 			});
 		}
 	});
@@ -1344,8 +1462,8 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload；但不能静默失声。
 			if (previous) {
-				logRuntimeWarning(previous.paths, "运行实例停机失败，会话关闭与 reload 继续。", {
-					detail: `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`,
+				logRuntimeWarning(previous.paths, t("Runtime failed to stop; session close and reload continue.", "运行实例停机失败，会话关闭与 reload 继续。"), {
+					detail: t(`Close reason: ${event?.reason ?? "unknown"}; session: ${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(not recorded)"}`, `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`),
 					error,
 				});
 			}
@@ -1354,10 +1472,12 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			"进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
+			// 注册期没有 runtime 可读语种（命令描述是静态字符串）：英中并列，zh 逐字保留，明细语种以 `/steward -h` 为准。
+			"Enter steward mode / manage teams (-h for full usage): start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help; any other text is taken as the task" +
+			" · 进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
-			const help = resolveCommandHelp(args);
+			const help = resolveCommandHelp(args, langForHelp(ctx));
 			if (help) {
 				ctx.ui.notify(help.text, help.level);
 				return;
@@ -1531,10 +1651,10 @@ export default function (pi: ExtensionAPI) {
 					ui.attach();
 					active.focusOn(undefined);
 					live.requestReanchor(sessionKey(ctx));
-					const note = resumedCount ? `\n\n[steward] 已恢复 ${resumedCount} 项暂停的工作。` : "";
+					const note = resumedCount ? `\n\n[steward] Resumed ${resumedCount} paused work item(s).` : "";
 					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
 				} catch (error) {
-					ctx.ui.notify(`恢复任务失败：${(error as Error).message}`, "error");
+					ctx.ui.notify(t(`Failed to resume work: ${(error as Error).message}`, `恢复任务失败：${(error as Error).message}`), "error");
 					return { action: "handled" };
 				}
 			}
@@ -1547,7 +1667,7 @@ export default function (pi: ExtensionAPI) {
 			if (event.text.startsWith("/")) return;
 			viewFeed.pushMessage({
 				from: "user",
-				fromLabel: "你",
+				fromLabel: t("you", "你"),
 				to: "boss",
 				toLabel: "boss",
 				kind: "user",
@@ -1560,9 +1680,9 @@ export default function (pi: ExtensionAPI) {
 			void (async () => {
 				try {
 					await runtime.forwardToBoss(event.text);
-					ctx.ui.notify("当前没有可接活的成员（在收尾或没在跑），这条已转给 boss", "warning");
+					ctx.ui.notify(t("No member can take work right now (wrapping up or not running); this line was forwarded to boss", "当前没有可接活的成员（在收尾或没在跑），这条已转给 boss"), "warning");
 				} catch (error) {
-					ctx.ui.notify(`转给 boss 失败：${(error as Error).message}`, "error");
+					ctx.ui.notify(t(`Failed to forward to boss: ${(error as Error).message}`, `转给 boss 失败：${(error as Error).message}`), "error");
 				}
 			})();
 			return { action: "handled" as const };
@@ -1570,9 +1690,9 @@ export default function (pi: ExtensionAPI) {
 		void (async () => {
 			try {
 				const result = await runtime!.sayFocused(event.text);
-				ctx.ui.notify(`已送给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`, "info");
+				ctx.ui.notify(t(`Delivered to ${runtime!.codenameOf(focus)} (taskId=${result.taskId}); the report will come back when done`, `已送给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`), "info");
 			} catch (error) {
-				ctx.ui.notify(`派给 ${focus} 失败：${(error as Error).message}`, "error");
+				ctx.ui.notify(t(`Failed to assign to ${focus}: ${(error as Error).message}`, `派给 ${focus} 失败：${(error as Error).message}`), "error");
 			}
 		})();
 		return { action: "handled" as const };
@@ -1647,16 +1767,22 @@ export default function (pi: ExtensionAPI) {
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
 			const flushed = runtime?.releaseWaitBarrier("boss", "timeout", true);
 			if (flushed?.delivered) return;
-			const suffix = flushed?.remaining.length ? `（仍在途：${flushed.remaining.join("、")}）` : "";
+			const suffix = flushed?.remaining.length
+				? t(
+						` (still in flight: ${flushed.remaining.join(", ")})`,
+						`（仍在途：${flushed.remaining.join("、")}）`,
+					)
+				: "";
 			const progress = runtime?.formatActiveProgress("boss") ?? "";
+			// 唤醒正文进 boss 上下文：A 类英文单语。
 			const wakeMsg = progress
-				? `[steward] 等待到期${suffix}，当前在途进度：\n${progress}\n请按需向用户同步进度、调整分工或继续等待。`
-				: `[steward] 等待到期${suffix}，请检查当前进度并继续。`;
+				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.`
+				: `[steward] Wait timeout${suffix}. Check current progress and continue.`;
 			viewFeed.pushMessage({
 				from: "system",
 				to: "boss",
 				kind: "system",
-				summary: `等待到期${suffix}`,
+				summary: `${t("Wait timeout", "等待到期")}${suffix}`,
 			});
 			pi.sendMessage(
 				{ customType: "steward-wait", content: wakeMsg, display: true },

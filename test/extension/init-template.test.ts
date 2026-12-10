@@ -216,13 +216,13 @@ async function runRaceProbes(env: Record<string, string>): Promise<{ results: st
 	return { results: [one.stdout.trim(), two.stdout.trim()], exits: [one.code, two.code] };
 }
 
-it("命令：默认语言（未配置 language）下 init 的中文夹具行为等价且未新增文案", async () => {
+it("命令：默认语言（未配置 language）下 init 行为等价，且 en/zh 告警回显各走本语种", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-init-en-"));
 	try {
 		const paths = stewardPaths(dir);
 		const file = join(paths.agents, "boss.md");
 		const notices: Array<{ text: string; level: string }> = [];
-		// 夹具不传 language → 走默认 en；init 的告警文案由 steward.ts:485 提供（本批不改），故只验行为等价。
+		// 未配置 language → 默认 en：提示词正文同源，回显走英文。
 		const deps = initDeps(dir, notices, "en");
 
 		await runStewardCommand("init", deps);
@@ -232,11 +232,12 @@ it("命令：默认语言（未配置 language）下 init 的中文夹具行为�
 		await runStewardCommand("init", deps);
 		expect(readFileSync(file, "utf8"), "en 默认下 init 仍必须保留已有自定义模板").toBe("自定义模板\n");
 		expect(notices.at(-1)?.level, `en 默认下已存在仍应告警：${JSON.stringify(notices.at(-1))}`).toBe("warning");
-		// 未新增英文/混合文案：通知正文与 zh 夹具逐字相同（同一来源字符串）。
+		// 两路：zh 夹具必须逐字回显迁移前的中文，en 默认不得再输出中文。
+		expect(notices.at(-1)?.text, `en 默认下 init 告警应走英文：${notices.at(-1)?.text}`).toBe(`Already exists: ${file} — not overwritten`);
 		const zhNotices: Array<{ text: string; level: string }> = [];
 		const zhDeps = initDeps(dir, zhNotices, "zh");
 		await runStewardCommand("init", zhDeps);
-		expect(zhNotices.at(-1)?.text, "en 与 zh 的 init 告警正文应同源逐字一致").toBe(notices.at(-1)?.text);
+		expect(zhNotices.at(-1)?.text, `zh 夹具下 init 告警必须逐字保留中文：${zhNotices.at(-1)?.text}`).toBe(`已存在 ${file}，没有覆盖`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

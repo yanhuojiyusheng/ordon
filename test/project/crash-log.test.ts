@@ -261,7 +261,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 		} as unknown as StewardCommandDeps;
 		await runStewardCommand("logs", deps);
 		expect(
-			notices.at(-1)?.text.includes("暂无崩溃日志") &&
+			notices.at(-1)?.text.includes("No crash log yet") &&
 				notices.at(-1)?.text.includes(logPath),
 			`无日志时应提示路径：${notices.at(-1)?.text}`,
 		).toBeTruthy();
@@ -285,7 +285,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 
 		await runStewardCommand("logs clear", deps);
 		expect(
-			!existsSync(logPath) && notices.at(-1)?.text.includes("已清空崩溃日志"),
+			!existsSync(logPath) && notices.at(-1)?.text.includes("Crash log cleared"),
 			`/steward logs clear 应清空日志：${notices.at(-1)?.text}`,
 		).toBeTruthy();
 		expect(clearCrashLog(logPath), "重复清空应返回 undefined").toBe(undefined);

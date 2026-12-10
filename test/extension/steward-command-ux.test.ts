@@ -211,7 +211,8 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		for (const input of ["-h", "--help", "help"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward command overview") && notices[0]?.text.includes("/steward team"), `/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`).toBeTruthy();
+			// 夹具 config.language = "zh"：帮助入口按 `currentLang` 出中文，逐字保留迁移前文案。
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward 专属命令总览") && notices[0]?.text.includes("/steward team"), `/steward ${input} 应输出完整总览帮助：${JSON.stringify(notices)}`).toBeTruthy();
 		}
 
 		// 每个注册子命令都支持 -h 与 --help，且不产生任何副作用。
@@ -219,7 +220,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 			for (const flag of ["-h", "--help"]) {
 				notices.length = 0;
 				await runStewardCommand(`${sub} ${flag}`, deps as unknown as CommandDeps);
-				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/steward ${sub}`) && notices[0]?.text.includes("Usage:"), `/steward ${sub} ${flag} 应输出该命令详细用法：${JSON.stringify(notices)}`).toBeTruthy();
+				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/steward ${sub}`) && notices[0]?.text.includes("用法："), `/steward ${sub} ${flag} 应输出该命令详细用法：${JSON.stringify(notices)}`).toBeTruthy();
 			}
 		}
 
@@ -227,7 +228,7 @@ it("专属命令帮助：/steward -h 与全部子命令 -h/--help 输出用法�
 		for (const input of ["team create -h", "worktree drop --help", "help hire", "-h clear"]) {
 			notices.length = 0;
 			await runStewardCommand(input, deps as unknown as CommandDeps);
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("Usage:"), `/steward ${input} 应展示对应帮助`).toBeTruthy();
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("用法："), `/steward ${input} 应展示对应帮助`).toBeTruthy();
 		}
 		expect(sideEffects, `所有 -h / --help / help 调用都不应触发任何副作用，实际触发 ${sideEffects} 次`).toBe(0);
 
@@ -254,10 +255,11 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 		resetAll() {},
 		reviewPendingHire: async () => {},
 	};
-	const runView = async (hasUI: boolean, openView: () => boolean) => {
+	const runView = async (hasUI: boolean, openView: () => boolean, lang?: "en" | "zh") => {
 		notes.length = 0;
 		await runStewardCommand("view", {
 			...base,
+			runtime: lang ? { members: () => [], config: { language: lang } } : base.runtime,
 			ctx: {
 				cwd: tmpdir(),
 				hasUI,
@@ -272,7 +274,10 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 	expect(okNotes.length, `成功打开视图不应有任何额外提示：${JSON.stringify(okNotes)}`).toBe(0);
 
 	const rpcNotes = await runView(true, () => false);
-	expect(rpcNotes.length === 1 && rpcNotes[0]?.level === "warning" && rpcNotes[0]?.text.includes("可视化视图需要交互终端"), `有通知能力但宿主拒绝打开时，命令必须给出 warning 回执：${JSON.stringify(rpcNotes)}`).toBeTruthy();
+	expect(rpcNotes.length === 1 && rpcNotes[0]?.level === "warning" && rpcNotes[0]?.text.includes("The visual view needs an interactive terminal"), `有通知能力但宿主拒绝打开时，命令必须给出 warning 回执：${JSON.stringify(rpcNotes)}`).toBeTruthy();
+	// 两路：同一入口切 zh 必须逐字回到迁移前的中文，不得与 en 同源。
+	const zhNotes = await runView(true, () => false, "zh");
+	expect(zhNotes.length === 1 && zhNotes[0]?.text === "可视化视图需要交互终端（去掉 -p）", `zh 夹具下 view 失败回执必须逐字保留中文：${JSON.stringify(zhNotes)}`).toBeTruthy();
 
 	const stderr: string[] = [];
 	const originalWrite = process.stderr.write;
@@ -286,7 +291,7 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 	} finally {
 		process.stderr.write = originalWrite;
 	}
-	expect(stderr.join("").includes("可视化视图需要交互终端"), `print/无 UI 模式下必须把失败写到 stderr：${JSON.stringify(stderr)}`).toBeTruthy();
+	expect(stderr.join("").includes("The visual view needs an interactive terminal"), `print/无 UI 模式下必须把失败写到 stderr：${JSON.stringify(stderr)}`).toBeTruthy();
 
 	// plan 的原有提示边界：视图拒绝时保留一条 warning + 文本回退（共 2 条，不重复）。
 	notes.length = 0;
@@ -300,7 +305,7 @@ it("view：打开失败必须有可见回执（有通知能力走 notify、无 U
 		},
 		openView: () => false,
 	} as unknown as CommandDeps);
-	expect(notes.length === 2 && notes[0]?.level === "warning" && notes[0]?.text.includes("可视化视图需要交互终端") && notes[1]?.level === "info" && notes[1]?.text.includes("任务计划正文"), `plan 打开失败应保留一条 warning 并回退计划正文：${JSON.stringify(notes)}`).toBeTruthy();
+	expect(notes.length === 2 && notes[0]?.level === "warning" && notes[0]?.text.includes("The visual view needs an interactive terminal") && notes[1]?.level === "info" && notes[1]?.text.includes("任务计划正文"), `plan 打开失败应保留一条 warning 并回退计划正文：${JSON.stringify(notes)}`).toBeTruthy();
 });
 
 // ───────── M13：非交互（print/JSON）纯文本报表输出 ─────────
