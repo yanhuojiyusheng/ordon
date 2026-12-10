@@ -109,7 +109,7 @@ export type {
 export type { PendingTask } from "./task-journal.js";
 export { isRuntimeInstanceActive, messageFrom, replyRoute };
 
-/** 取文件的轻量元数据签名（inode + mtime + size）；writeJsonAtomic 每次换新 inode，跨进程即时感知变更。 */
+/** /** Lightweight metadata signature of a file (inode + mtime + size); writeJsonAtomic swaps in a new inode each time, so cross-process changes are seen instantly. */
 function fileStatKey(path: string): string {
 	try {
 		const stat = statSync(path);
@@ -119,19 +119,21 @@ function fileStatKey(path: string): string {
 	}
 }
 
-/** 会话专属 Boss 缓冲文件（`boss-buffer.owner-*.json`）的过期清扫阈值：7 天无更新视为废弃会话残留。 */
+/** /** Expiry threshold for the session-owned Boss buffer files (`boss-buffer.owner-*.json`): 7 days without an update counts as leftover from an abandoned session. */
 export const DEFAULT_STALE_OWNER_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
 const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
 
-/** 成员 RPC 已完成回执缓存上限：只够覆盖重投窗口，超出按插入顺序淘汰，不落盘。 */
+/** /** Cap of the completed member RPC reply cache: only enough to cover the redelivery window; overflow evicts in insertion order, never persisted. */
 const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
 
 /**
- * 成员 RPC 的「同形请求」键：成员 + 除 `requestId` 外的完整载荷（键序归一）。
+ *  * "Same-shape request" key for member RPC: member + the full payload minus `requestId` (key order normalized).
  *
- * `requestId` 每次工具调用都会换新（tools/member/request.ts 的 `nextRequestId`），模型超时后重发同样
- * 参数时编号不复用，所以只按 requestId 去重挡不住重试；同形键让仍在执行的第一次请求直接吸收第二次。
- * 只做在途合并、不缓存完成后的同形请求，完成之后再来的同形调用仍按真正的新请求执行。
+ *
+ *  * `requestId` is regenerated on every tool call (tools/member/request.ts's `nextRequestId`), and when a model resends identical
+ *  * arguments after a timeout the number is not reused, so deduplicating by requestId alone cannot stop retries; the shape key lets the
+ *  * first request, still executing, absorb the second. It only merges in-flight calls and never caches a completed same-shape request: a
+ *  * same-shape call arriving after completion still runs as a genuinely new request.
  */
 function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
 	const canonical = (value: unknown, depth: number): unknown => {
@@ -149,10 +151,10 @@ function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
 }
 
 /**
- * 清扫长期废弃会话遗留的 `boss-buffer.owner-*.json`：
- * - 跳过当前活跃会话自身的归属文件（`keepSessionId`）、公共 `boss-buffer.json` 及非普通文件（目录/软链）；
- * - 仅当文件 `mtimeMs` 与（若可读）JSON 内 `updatedAt` 均超过 `maxAgeMs` 时，在非阻塞 `state` 锁内二次复核后删除；
- * - 锁忙或文件系统异常时保守跳过，不影响正常前台运行。
+ *  * Sweep `boss-buffer.owner-*.json` left behind by long-abandoned sessions:
+ *  * - skip this active session's own owner file (`keepSessionId`), the shared `boss-buffer.json`, and non-regular files (directories/symlinks);
+ *  * - delete only when both the file's `mtimeMs` and (if readable) the JSON's `updatedAt` exceed `maxAgeMs`, after a second check inside the non-blocking `state` lock;
+ *  * - when the lock is busy or the filesystem throws, skip conservatively: normal foreground operation is unaffected.
  */
 export function sweepStaleBossOwnerBuffers(
 	paths: Pick<StewardPaths, "root" | "locks">,
@@ -183,7 +185,7 @@ export function sweepStaleBossOwnerBuffers(
 				return false;
 			}
 		} catch {
-			// 已损坏且 mtime 超过阈值，允许按 mtime 清理。
+			// // Corrupted and mtime past the threshold: cleanup by mtime is allowed.
 		}
 		return true;
 	};
@@ -206,50 +208,51 @@ export function sweepStaleBossOwnerBuffers(
 						rmSync(file, { force: true });
 						removed.push(file);
 					} catch {
-						// 单条删除失败跳过。
+						// // A single failed deletion is skipped.
 					}
 				}
 			},
 			{ timeoutMs: 0 },
 		);
 	} catch {
-		// state 锁忙时本轮跳过，留待下轮清扫。
+		// // State lock is busy: skip this round and leave it to the next sweep.
 	}
 	return removed;
 }
 
 /**
- * steward 的运行时总控：把配置、花名册、rack 池、状态跟踪与三大领域控制器串起来。
+ *  * Steward's runtime orchestrator: ties config, roster, the rack pool, state tracking and the three domain controllers together.
  *
- * - `roster`（[runtime-roster.ts](runtime-roster.ts)）：编制、审批、暂离/召回、部门与交接
- * - `delivery`（[runtime-delivery.ts](runtime-delivery.ts)）：回执路由、等待屏障、汇报与主管委派
- * - `tasks`（[runtime-tasks.ts](runtime-tasks.ts)）：任务账本、派活、隔离返工、取消、结单与执行管道
+ *
+ *  * - `roster` ([runtime-roster.ts](runtime-roster.ts)): headcount, approvals, pause/recall, departments and handover
+ *  * - `delivery` ([runtime-delivery.ts](runtime-delivery.ts)): receipt routing, wait barriers, reports and manager delegation
+ *  * - `tasks` ([runtime-tasks.ts](runtime-tasks.ts)): task ledger, dispatch, isolated rework, cancellation, finish and the execution pipeline
  */
 export class StewardRuntime {
 	readonly paths: StewardPaths;
-	/** 这个运行时绑定的项目根：换目录要重建，否则会写进上一个项目的团队。 */
+	/** /** The project root this runtime is bound to: switching directories requires a rebuild, otherwise writes land in the previous project's team. */
 	readonly instanceId = randomUUID();
 	readonly cwd: string;
 	readonly config: StewardConfig;
-	/** 全局配置读取失败的记录；只在启动时算一次，不进回合循环。 */
+	/** /** Record of a global-config read failure; computed once at startup and never inside the turn loop. */
 	readonly configNotice: GlobalConfigNotice | undefined;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
 	team: Team;
-	/** 最近一次审批记录，面板和日志用。 */
+	/** /** Most recent approval record, used by the panel and logs. */
 	lastApproval: ApprovalRecord | undefined;
-	/** 待用户处理的雇佣申请（重启/切会话后从 `approval.json` 读回）。 */
+	/** /** Hire requests awaiting the user (read back from `approval.json` after a restart or a session switch). */
 	approval: HireRequest | undefined;
 	private approvalDialog: AbortController | undefined;
 	private pending = new Map<string, QueuedTask>();
-	/** 非写角色在已有活跃回合上并行激活的任务集合（随当前回合或 report(done) 一起结算）。 */
+	/** /** Tasks a non-writing role activated in parallel on an existing active turn (settled together with that turn or with report(done)). */
 	private concurrentTasks = new Set<string>();
-	/** 每个已排入执行队列的任务对应的收尾 Promise（供 cancel 等待释放写锁与 worktree）。 */
+	/** /** Wrap-up promise for each task already queued for execution (so cancel can wait for the write lock and worktree to be released). */
 	private taskPromises = new Map<string, Promise<void>>();
-	/** 所有尚未被上级 `finish_task` 结单的统一任务账本（`tasks.json` v2，驱动恢复与成员 `[TASKS]` 块）。 */
+	/** /** Unified ledger of every task not yet closed by a superior's `finish_task` (`tasks.json` v2; drives recovery and the member `[TASKS]` block). */
 	private readonly taskStore: TaskStore;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
-	/** 前台 boss 当前状态（供成员 `[TEAM]` 首行展示）。 */
+	/** /** Current state of the foreground boss (shown on the first line of a member's `[TEAM]` block). */
 	private bossLiveState = "idle";
 	private releaseTaskSession: (() => void) | undefined;
 	private stoppingMembers = new Set<string>();
@@ -260,19 +263,20 @@ export class StewardRuntime {
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
-	/** 已完成成员 RPC 回执（`member\u0000requestId` → 同形键位与回执），同编号重投直接回放。 */
+	/** /** Completed member RPC replies (`member\u0000requestId` → shape key and reply); a redelivery with the same id is replayed directly. */
 	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
-	/** 在途成员 RPC（同形键 → 首轮 Promise），换号重试合并到这一轮，不再重复落盘/投递。 */
+	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
 	private readonly usageTracker = new TaskUsageTracker();
 	/**
-	 * reload 带回来、还没投出的 boss follow-up。
+	 *  * Boss follow-ups carried back by reload and not yet delivered.
 	 *
-	 * 刻意**不**和常规缓冲共用队列：常规队列靠 `flush` 合并交付是既有契约，而重放条目
-	 * 在会话刚重建时就要出队，两者混在一起会让常规条目被按条拆投、失败回填后又被重复 flush。
+ *
+	 *  * Deliberately **not** sharing the queue with the regular buffer: the regular queue's existing contract is that `flush` merges deliveries, whereas replay
+	 *  * entries must leave the queue right when the session is rebuilt; mixing them would make regular entries delivered one by one, and re-flushed after a failed backfill.
 	 */
 	private replayedBoss: QueuedFollowUp[] = [];
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
@@ -280,33 +284,33 @@ export class StewardRuntime {
 	private approvalStatKey: string | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
-	/** 单独在 Git 主目录开工的写者收工后，才能启动其他写者。 */
+	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
 	private mainWriter: Promise<void> | undefined;
 	private mainWriterMember: string | undefined;
-	/** 非 Boss 主体触发的花名册/部门变更计数，纳入 Boss 强一致 scope 防止过期花名册滞后。 */
+	/** /** Counter of roster/department changes triggered by a non-Boss principal; folded into Boss's strong-consistency scope so a stale roster cannot lag behind. */
 	private bossExternalRevision = 0;
-	/** 包含排队及正在收尾的任务，用于等待清理。 */
+	/** /** Tasks that are queued or wrapping up, used when waiting for cleanup. */
 	private draining = new Set<Promise<void>>();
 	private taskQueues = new Map<string, Promise<void>>();
-	/** 已关闸：clear 点了确认之后不再接新派活（M2）。 */
+	/** /** Gate closed: once clear is confirmed no new dispatch is accepted (M2). */
 	private closing = false;
-	/** 团队是否已暂停工作（pause 保存当前状态，resume 仅唤醒原工作成员并重锚状态块，idle 成员保持 idle）。 */
+	/** /** Whether the team has paused work (pause saves the current state; resume only wakes the members that were working and re-anchors their status blocks, idle members stay idle). */
 	private paused = false;
 	private pausedReason: string | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
 	/**
-	 * 唤醒失败、等待下一次 `resume` 重试的 talk 成员（name → 失败当时的成员代次）。
-	 * 失败不能落成「已停止」语义：状态保持在 interrupted + 暂停文案，只把「这个人还没唤醒成功」记下来。
-	 * 代次必须记失败那一刻的，靠它挡「同名允许了换代」后旧名字残留。
+	 *  * talk members whose wake-up failed and are waiting for the next `resume` to retry (name → member generation at the moment of failure).
+	 *  * A failure must not collapse into "stopped" semantics: the state stays interrupted with the paused wording, and only "this person has not been woken yet" is recorded.
+	 *  * The generation must be the one at the moment of failure; it guards against leftovers of the old name after "same name allowed a new generation".
 	 */
 	private retryMembers = new Map<string, number>();
-	/** pause/resume 的 FIFO 串行队列：同一时刻只允许一次在跑，后到者排队等前一个落定。 */
+	/** /** FIFO serial queue for pause/resume: only one may run at a time, later callers queue behind the previous one until it settles. */
 	private lifecycle: Promise<void> = Promise.resolve();
-	/** 后台延迟清扫闲置临时目录的定时器（启动 15 秒后首次、之后每 30 分钟一次）。 */
+	/** /** Timer for the background sweep of idle temp directories (first run 15 seconds after startup, then every 30 minutes). */
 	private tmpSweepTimer: NodeJS.Timeout | undefined;
 	private tmpSweepInterval: NodeJS.Timeout | undefined;
-	/** 当前对话对象：undefined = boss（默认），成员 name = 直接跟这个人说。 */
+	/** /** Current conversation target: undefined = boss (default), a member name = talk to that person directly. */
 	private target: string | undefined;
 
 	private readonly options: StewardRuntimeOptions;
@@ -322,13 +326,13 @@ export class StewardRuntime {
 		this.config = loaded.config;
 		this.configNotice = loaded.globalError;
 		this.defaultModel = options.defaultModel;
-		// 目录降级（status/reports 被占成普通文件等）不是致命错误：按条交给前台告警，
-		// 否则启动看起来正常、功能却静默缺席。回调自己抛错也要逐条隔离，绝不能挡住构造。
+		// // A degraded directory layout (status/reports taken over by a regular file, etc.) is not fatal: each problem is handed to the foreground as a
+		// // warning, otherwise startup looks fine while features silently go missing. A callback that throws must also be isolated per item; it must never block construction.
 		for (const warning of ensureDirs(this.paths)) {
 			try {
 				this.options.onWarning?.(warning);
 			} catch {
-				// 告警回调坏了只丢这条提示，启动继续。
+				// // A broken warning callback only drops this one notice; startup continues.
 			}
 		}
 		this.team = loadTeam(this.paths);
@@ -373,8 +377,8 @@ export class StewardRuntime {
 
 		const host = this.createHostBridge();
 		this.taskStore = new TaskStore(this.paths, {
-			// 启动时账本已存在但读不出来（0 字节/坏 JSON/缺字段）必须立刻告警，
-			// 不能静默当成空账本等第一次写盘才暴露。
+			// // The ledger exists at startup but cannot be read (0 bytes / bad JSON / missing field): warn immediately,
+			// // never silently treat it as an empty ledger and let the first write be the thing that reveals it.
 			onReadFault: (message) => this.options.onWarning?.(message),
 		});
 		this.assignedTasks = this.taskStore.records;
@@ -541,7 +545,7 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 已经开工的写任务。排队的写任务从 pending 查。 */
+	/** /** Write tasks that have already started. Queued write tasks are looked up from pending. */
 	get writers(): Map<string, string> {
 		return this.worktrees.writers;
 	}
@@ -554,7 +558,7 @@ export class StewardRuntime {
 			this.wire(member);
 			this.refreshMemberPlanStatus(member.name);
 		}
-		// 重启后绑定只在内存里会丢：已有部门主分支的现任部长自动驻留回去（未拉起的会话只登记目录，启动时生效）。
+		// // After a restart a binding kept only in memory is lost: incumbent managers of an existing department main branch become resident again automatically (unstarted sessions only register the directory, effective at startup).
 		for (const member of Object.values(this.team.members)) {
 			if (member.role !== "manager") continue;
 			void this.ensureHomeWorktree(member.name).catch(() => {});
@@ -745,17 +749,17 @@ export class StewardRuntime {
 					exclude: [this.cwd],
 				});
 			} catch {
-				// 后台清扫绝不影响正常工作。
+				// // A background sweep never interferes with normal work.
 			}
 			try {
 				sweepProjectTmpDir(this.paths.tmp);
 			} catch {
-				// 项目临时目录清扫失败不影响正常工作。
+				// // Failure to sweep the project temp directory does not affect normal work.
 			}
 			try {
 				sweepStaleBossOwnerBuffers(this.paths, { keepSessionId: this.options.sessionId });
 			} catch {
-				// 废弃会话缓冲清扫失败不影响正常工作。
+				// // Failure to sweep abandoned session buffers does not affect normal work.
 			}
 		};
 		this.tmpSweepTimer = setTimeout(() => {
@@ -772,9 +776,9 @@ export class StewardRuntime {
 	}
 
 	private stopScheduling(): void {
-		// 第一行、早于 `stopped/closing` 置位：落盘路径绕过 `queueHandover`（它两个标志都挡），
-		// 且 `flushActiveDurations()` 依赖 `persistMemberActiveMs()`（`closing=true` 后会早退）；
-		// 同时先释放本实例未暂停的 worktreeClaim，避免同进程切会话/停机后长期锁死隔离目录。
+		// // First line, set before `stopped/closing`: the persistence path bypasses `queueHandover` (which both flags gate),
+		// // and `flushActiveDurations()` depends on `persistMemberActiveMs()` (it returns early once `closing=true`);
+		// // releasing this instance's non-paused worktreeClaim first also stops the isolated directory from staying locked long after a same-process session switch or shutdown.
 		unregisterRuntimeInstance(this.instanceId);
 		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
@@ -793,9 +797,9 @@ export class StewardRuntime {
 		this.wakingWaiters.clear();
 		this.followUpBatcher.clear();
 		this.steerBatcher.clear();
-		// 重放队列**不清**：常规队列有 `preserveFollowUps()` 转交接簿，它没有等价物，
-		// 必须在清空之前先由 `session_shutdown` 的 `takeBossBuffer()` 带走（reload 分支）。
-		// quit 分支当下仍会丢掉它，属后续单范围。
+		// // The replay queue is **not** cleared: the regular queue has `preserveFollowUps()` to move entries into the handover ledger, this one has no equivalent,
+		// // so `session_shutdown`'s `takeBossBuffer()` must take it away before the reset (reload branch).
+		// // The quit branch still drops it for now; that is left to a later scope.
 		this.cancelTasks();
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -813,7 +817,7 @@ export class StewardRuntime {
 		this.releaseTaskSession = undefined;
 	}
 
-	/** 关闸、取消任务并等所有 rack 进程真正退出（`/steward clear` 用，报告 M2）。 */
+	/** /** Close the gate, cancel tasks and wait until every rack process has really exited (used by `/steward clear`, report M2). */
 	async stopAndWait(): Promise<void> {
 		this.stopScheduling();
 		try {
@@ -834,10 +838,11 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 让一次 pause/resume 独占生命周期队列：先把前一个的锁接过来，等它落定再跑自己，跑完才放行后到者。
+	 *  * Let one pause/resume own the lifecycle queue: first take over the previous one's lock, wait for it to settle, run itself, and only then let later callers through.
 	 *
-	 * 用队列而不是「忙就拒绝」的守卫：`pause → resume → pause → resume` 会把布尔 `paused` 来回翻
-	 * （ABA），提前返回等于丢掉请求；排队则两个方向都不会被吞。
+ *
+	 *  * A queue instead of a "reject while busy" guard: `pause → resume → pause → resume` flips the boolean `paused` back and forth
+	 *  * (ABA), so returning early would drop a request; with queueing neither direction gets swallowed.
 	 */
 	private async withLifecycle<T>(run: () => Promise<T>): Promise<T> {
 		const previous = this.lifecycle;
@@ -853,7 +858,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 暂停全部正在工作的成员并保留其任务、账本与 worktree 状态；空闲（idle）成员保持 idle。 */
+	/** /** Pause every working member while keeping their tasks, ledger and worktree state; idle members stay idle. */
 	async pauseWork(reason?: string): Promise<PauseResult> {
 		return this.withLifecycle(() => this.pauseWorkInner(reason));
 	}
@@ -877,8 +882,8 @@ export class StewardRuntime {
 		const taskTargets = new Set<string>();
 		const primaryTaskByMember = new Map<string, string>();
 		const workingMembers = new Set<string>();
-		// 代次快照：与 `workingMembers` 在同一处循环采集，保证「谁该被暂停」与「暂停哪一代」是同一集合。
-		// 下面几个 await 期间成员可能被 fire + 同名重招，事后不能再去扫花名册补齐（集合会漂移）。
+		// // Generation snapshot: collected in the same loop as `workingMembers`, so "who should be paused" and "which generation gets paused" are the same set.
+		// // During the awaits below a member can be fired and re-hired under the same name, so afterwards we must not re-scan the roster to fill gaps (the set would drift).
 		const workingGenerations = new Map<string, number>();
 
 		for (const task of taskSnapshot) {
@@ -898,13 +903,13 @@ export class StewardRuntime {
 			}
 		}
 
-		// 上一轮遗留的待重试快照不能在本轮被整体覆盖：`taskSnapshot` 只含当前在途（`pending`），
-		// 而等待重试的任务恰恰已不在 `pending` 里（登记失败/被 pause 摘空）。只算一次，下面合并与早退都用它。
+		// // The retry snapshot left over from a previous round must not be overwritten wholesale this round: `taskSnapshot` only holds what is currently in flight (`pending`),
+		// // while the tasks awaiting retry are precisely no longer in `pending` (their registration failed or pause emptied them). Compute it once: the merge below and the early return both use it.
 		const carried = this.carriedRetryTasks();
-		// 早退判据必须把「只剩遗留待重试项」算进来：那说明还有人等着下一次 resume 被拾起，
-		// 不能回「无需暂停」把快照丢掉。
-		// 只有待重试成员（`retryMembers`）时也不能早退：`hasPausedTasks()` 已为 true，回「无需暂停」会
-		// 造出「isPaused=false 却仍待恢复」的矛盾态。候选先按代次/离册筛一遍，旧代残留不算「有活可恢复」。
+		// // The early-return test must include "only leftover retry items remain": that means somebody still waits to be picked up by the next resume,
+		// // so we must not answer "nothing to pause" and discard the snapshot.
+		// // With only retry members (`retryMembers`) we also cannot return early: `hasPausedTasks()` is already true, and answering "nothing to pause" would
+		// // create a contradictory "isPaused=false yet something still waits to resume" state. Filter candidates by generation/roster first; old-generation leftovers do not count as "work to recover".
 		this.pruneRetryMembers();
 		if (taskSnapshot.length === 0 && workingMembers.size === 0 && carried.length === 0 && this.retryMembers.size === 0) {
 			return {
@@ -919,29 +924,29 @@ export class StewardRuntime {
 		const cleanReason = reason?.trim() || undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
-		// 并集只影响「恢复时该起哪些任务」，不参与 `workingMembers`/`taskTargets` —— 遗留快照的成员不一定在跑，
-		// 不能因此多调一次 `pool.abort`。按 taskId 一次去重，同一 id 以本轮快照为准（它带本轮最新的 started/assigner）。
-		// 不合并就等于丢任务：下一次 `resumeWorkInner` 在 `savedTasks` 非空时只把这份名单交给 `resumeTasks(ids)`。
+		// // The union only affects "which tasks to start on resume"; it does not feed `workingMembers`/`taskTargets` — leftover-snapshot members are not necessarily running,
+		// // so we must not call `pool.abort` for them. Deduplicate by taskId once; for the same id the current round's snapshot wins (it carries this round's latest started/assigner).
+		// // Skipping the merge simply loses tasks: `resumeWorkInner` next time only hands this list to `resumeTasks(ids)` when `savedTasks` is non-empty.
 		const merged = new Map<string, ReloadTask>();
 		for (const task of taskSnapshot) merged.set(task.taskId, task);
 		for (const task of carried) if (!merged.has(task.taskId)) merged.set(task.taskId, task);
-		// 摘要报「本次暂停保存的条数」，在 await 之前定死：期间若有成员被 fire，`prunePausedMembers`
-		// 会把它的条目从 `pausedTasks` 摘掉，事后读 `pausedTasks.length` 会少报（C10 的换代现场）。
+		// // The summary reports "how many entries this pause saved", fixed before the await: if a member is fired meanwhile, `prunePausedMembers`
+		// // removes its entry from `pausedTasks`, and reading `pausedTasks.length` afterwards would under-report (the C10 re-hire scene).
 		const savedCount = merged.size;
 		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
 
-		// 释放活跃的 waitBarriers，避免暂停期间屏障滞留或吞掉缓冲回执：
-		// - Boss 侧屏障回执同步持久化至 `boss-buffer.json`（保留在内存重放队列中，投递成功后再清盘），防止暂停期间崩溃丢失；
-		// - 成员侧屏障与 follow-up 以 silent 模式静默入库交接簿，绝不在暂停/切团队时唤醒 Boss 或正在暂停的部长。
+		// // Release active waitBarriers so barriers neither linger during the pause nor swallow buffered receipts:
+		// // - Boss-side barrier receipts are persisted synchronously to `boss-buffer.json` (kept in the in-memory replay queue and only cleared from disk after successful delivery), so a crash during the pause cannot lose them;
+		// // - member-side barriers and follow-ups enter the handover ledger silently in silent mode, and must never wake Boss or a pausing manager on pause or team switch.
 		const releasedItems = this.drainBossBarrierBuffer();
 		if (releasedItems.length > 0) {
 			this.restoreBossBuffer(releasedItems);
 			try {
-				// 暂停/切团队时统一按归属落盘：同团队的新会话启动不投递，只有原会话回来才重放。
+				// // On pause or team switch everything is persisted per owner: a new session of the same team does not deliver it, only the original session replays it.
 				this.writeBossBufferLocked(this.bossBufferStoreFile(), releasedItems);
 			} catch {
-				// 落盘失败时条目仍在 replayedBoss 内存队列中。
+				// // When persistence fails the entry still sits in the in-memory replayedBoss queue.
 			}
 		}
 		for (const owner of Object.keys(this.team.members)) {
@@ -950,7 +955,7 @@ export class StewardRuntime {
 				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
 			}
 		}
-		// 暂停前先把各工作成员截至此刻的累计用量刷入活跃分摊桶，随 pause.json 持久化以跨越 /reload 或重启。
+		// // Before pausing, flush each working member's usage so far into the active apportionment bucket, persisted with pause.json so it survives /reload or a restart.
 		for (const name of workingMembers) {
 			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
@@ -974,7 +979,7 @@ export class StewardRuntime {
 			...talkOnlyMembers.map((name) => this.pool.abort(name)),
 		]);
 		await Promise.allSettled([...taskTargets].map((name) => this.pool.abort(name)));
-		// abort 过程可能产生最后一笔尾段用量或触发已交卷单的 settleDeliveredReport；同步后再更新 pause.json 快照。
+		// // The abort may produce a final trailing usage or trigger settleDeliveredReport for a submitted ticket; after this sync, refresh the pause.json snapshot.
 		for (const name of workingMembers) {
 			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
@@ -988,28 +993,28 @@ export class StewardRuntime {
 				.map((name) => this.releaseWorktree(name)),
 		);
 
-		// 上面的 await 之后必须重新读一次花名册：开头那次 `this.reload()` 拍在所有 await 之前，
-		// 期间 fire + 同名重招落盘的新代它看不见，照着旧 team 写暂停态会写进新代身上。
+		// // The roster must be re-read after the awaits above: the `this.reload()` at the top was placed before every await,
+		// // so a new generation persisted by fire + same-name re-hire during that window is invisible to it, and writing the pause state from the stale team would land on the new generation.
 		this.reload();
 		const pausedNow: string[] = [];
 		for (const name of workingMembers) {
 			const member = this.team.members[name];
 			if (!member) continue;
 			if (this.stopped || this.closing) continue;
-			// 代次变了就是另一代的人：它不承接上一代的中断态（新代状态由 fire 正常清过）。
+			// // A different generation is a different person: it does not inherit the previous generation's interrupted state (fire has already cleared the new generation's state normally).
 			if ((member.generation ?? 1) !== workingGenerations.get(name)) continue;
 			this.tracker.markPaused(name, primaryTaskByMember.get(name));
 			pausedNow.push(name);
 		}
 
-		// 摘要只报真正写了暂停态的名字，否则会「已暂停 2 名」而 tracker 里只有 1 个 interrupted。
+		// // The summary only reports names whose pause state was really written, otherwise it would say "2 paused" while the tracker holds one interrupted.
 		const pausedList = pausedNow;
 		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
 		const whoText = pausedList.length > 0 ? ` (${who})` : "";
 		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
-		// 计数报合并后的全集（本轮在途 + 上一轮遗留待重试）：它们都会在 resume 时被拾起，
-		// 只报 `taskSnapshot.length` 会让「还有 1 条在等重试」在摘要里隐形。
-		// 只有待重试、没有正在工作的成员时，摘要不能说成「全员空闲」：还有活等下一次「继续」重试。
+		// // The count reports the merged full set (this round's in-flight plus last round's retry leftovers): all of them will be picked up on resume,
+		// // and reporting only `taskSnapshot.length` would hide "1 item still waiting for retry" from the summary.
+		// // With only retry members and nobody working, the summary must not say "everyone idle": work still waits for the next "continue" retry.
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
@@ -1030,7 +1035,7 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 恢复暂停的工作：只唤醒暂停前在工作的成员（清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 块），空闲成员保持 idle。 */
+	/** /** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
 	async resumeWork(): Promise<ResumeResult> {
 		return this.withLifecycle(() => this.resumeWorkInner());
 	}
@@ -1078,22 +1083,22 @@ export class StewardRuntime {
 		for (const [taskId, task] of this.pending) {
 			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
 		}
-		// `resumeTasks` 只回一个计数：没排上回合的任务要自己算，把失败项写回暂停快照等下一次 `resume`。
-		// 判据必须按 taskId 精确匹配账本：用「该成员还有 active」代替会连坐同成员另一条在跑的任务、
-		// 还会把 `queued` 的失败当成已恢复丢掉。
-		// 只有无 sessionId 才需要内存兜底：有 sessionId 时 `resumeOne` 的失败分支已经把快照留在 tasks.json，
-		// 再写回一份会让下一次 `resumeWork` 对同一条任务发两次恢复。
-		// `attempted` 是本轮真正动过恢复的任务全集（快照 + 落盘兜底），两者是不同来源，不能相加：
-		// 无 session 时 `savedTasks` 就是全部，有 session 时 `savedTasks` 已空、只剩 `diskTasks`。
+		// // `resumeTasks` only returns a count: tasks that never got a turn must be counted here, and failures written back into the pause snapshot for the next `resume`.
+		// // The test must match the ledger precisely by taskId: using "this member still has an active task" would implicate another running task of the same member,
+		// // and would also treat a `queued` failure as already resumed and drop it.
+		// // The in-memory fallback is only needed without a sessionId: with a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json,
+		// // and writing another copy back would make the next `resumeWork` resume the same task twice.
+		// // `attempted` is the full set of tasks this round actually attempted to resume (snapshot + on-disk fallback); the two have different sources and must not be added up:
+		// // without a session `savedTasks` is everything, with a session `savedTasks` is already empty and only `diskTasks` remains.
 		const attempted = savedTasks.length > 0 ? savedTasks : diskTasks;
 		const retryTasks = attempted.filter((task) => !this.pending.has(task.taskId) && this.isCurrentTask(task) && this.ledgerLive(task));
-		// 有 sessionId 时 `resumeOne` 的失败分支已把快照留在 tasks.json，再写回内存会让下一次 `resumeWork`
-		// 对同一条任务发两次恢复。
+		// // With a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json; writing it back into memory would make the next `resumeWork`
+		// // resume the same task twice.
 		if (!this.options.sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
 
 		const wakePrompt = messageFrom("steward", "Work resumed; continue what was in progress before the pause (see the latest [STEWARD ACTIVE] block below for current state).");
-		// 代次在拿到名单的这一刻就定死：循环里前面的成员要 await 唤醒，期间后面的成员可能已被 fire + 重招，
-		// 那时再「现取 generation」就会把新代当成这次要唤醒的目标。
+		// // The generation is fixed the moment the list is obtained: earlier members in the loop need to await their wake-up, and later members may have been fired and re-hired
+		// // meanwhile, so reading the generation "live" at that point would target the new generation instead.
 		const savedGenerations = new Map<string, number>();
 		for (const name of new Set([...savedTalkMembers, ...retryNames])) {
 			const member = this.team.members[name];
@@ -1105,11 +1110,11 @@ export class StewardRuntime {
 				continue;
 			}
 			if ((this.team.members[name].generation ?? 1) !== savedGenerations.get(name)) {
-				// 已经换代：这次唤醒请求不属于新代，既不成功也不留待重试。
+				// // Already re-hired: this wake-up request does not belong to the new generation; it neither succeeds nor stays for retry.
 				this.retryMembers.delete(name);
 				continue;
 			}
-			// 旧代名的残留就地 prune（同口径，见 `pruneRetryMembers`）。
+			// // Leftovers of the old generation's name are pruned in place (same rule as `pruneRetryMembers`).
 			if (this.retryMembers.has(name) && this.retryMembers.get(name) !== (this.team.members[name].generation ?? 1)) {
 				this.retryMembers.delete(name);
 				continue;
@@ -1118,21 +1123,21 @@ export class StewardRuntime {
 				this.retryMembers.delete(name);
 				continue;
 			}
-			// `begin` 排在状态同步 await 之后、真正唤醒之前：状态采集依赖条目存在，而它之前的唯一 await
-			// 就是换代窗口（`fire` + 同名重招，C10-b 路 A）—— 过了那道闸，写下的 running 才属于当前这代。
+			// // `begin` is placed after the state-sync await and before the real wake-up: state collection needs the entry to exist, and the only await before it
+			// // is the re-hire window (`fire` + same-name re-hire, C10-b path A) — past that gate, the running state written belongs to the current generation.
 			try {
 				await this.syncMemberContext(name, true);
-				// 唤醒请求只对拿到名单那一刻的那一代有效：上一处 await 里换代（fire + 同名重招）了就整条作废。
-				// 换代分支的契约只有「不留痕」：`fire` 的 `drop()` 已删条目，这里既不写终局、也不替他补
-				// idle（是否可见归入册流程的 `markAlive`/`hydrateMember`），更不能 `begin` 写成假活。
+				// // The wake-up request is only valid for the generation captured when the list was obtained: if a re-hire (fire + same-name re-hire) happened during the previous await, the whole request is void.
+				// // The contract of the re-hire branch is only "leave no trace": `fire`'s `drop()` has already removed the entry, so nothing writes a final state here, nothing fills in idle on its behalf
+				// // (visibility belongs to the join flow's `markAlive`/`hydrateMember`), and above all `begin` must not write a fake running state.
 				const gen = savedGenerations.get(name) ?? 1;
-				// 上一处 await 期间花名册可能已被改，比较代次前必须重读一次；同代才算这次要唤醒的目标。
-				// 已离册必须单独判：成员缺失时 `undefined ?? 1` 与旧代 1 会判成同代，进而给一个不在册的人
-				// 落 interrupted 条目。重读本身可能抛（读盘失败），兜住后沿用当前快照继续判定。
+				// // The roster may have changed during the previous await, so it must be re-read before comparing generations; only the same generation is the target of this wake-up.
+				// // "Off the roster" must be checked separately: when the member is missing, `undefined ?? 1` compares equal to the old generation 1 and would write an interrupted
+				// // entry for someone who is not on the roster. The re-read itself can throw (disk read failure); catch it and keep deciding with the current snapshot.
 				try {
 					this.reload();
 				} catch {
-					// 重读失败不影响判定：拿不到新快照就沿用当前这份。
+					// // A failed re-read does not change the decision: without a fresh snapshot we keep the current one.
 				}
 				const fresh = this.team.members[name];
 				if (!fresh || (fresh.generation ?? 1) !== gen) {
@@ -1143,36 +1148,36 @@ export class StewardRuntime {
 				this.tasks.ensureActiveUsageBuckets(name, gen, this.usageOf(name));
 				this.tracker.begin(name, undefined, { resuming: true });
 				await this.pool.insert(name, wakePrompt);
-				// 唤醒本身也可能发生在换代窗口里：旧 `insert` 成功返回不代表当前这代被唤醒过。
-				// 拿不到新快照就沿用当前这份，判定必须执行（理由同 catch 里那段）。
+				// // The wake-up itself may also land in a re-hire window: a successful return from the old `insert` does not mean the current generation was woken.
+				// // Without a fresh snapshot we keep the current one; the check must still run (same reason as the catch block above).
 				try {
 					this.reload();
 				} catch {
-					// 沿用当前快照。
+					// // Keep using the current snapshot.
 				}
 				const after = this.team.members[name];
 				if (!after || (after.generation ?? 1) !== gen) {
-					// 这次唤醒送给的是已经不存在的旧代：既不计「恢复成功」，也不留待重试记录。
+					// // This wake-up went to an old generation that no longer exists: it counts neither as "resumed" nor as a record for retry.
 					this.retryMembers.delete(name);
 					continue;
 				}
 				resumedMemberSet.add(name);
 				this.retryMembers.delete(name);
 			} catch (error) {
-				// 失败只留待重试记录：`finish(name, ...)` 会写「已停止/last task failed」语义，这里不能吞掉重试机会。
-				// 代次记失败那一刻的（`savedGenerations` 已定死），不用新代现取读数充当原代。
+				// // A failure only leaves a retry record: `finish(name, ...)` would write "stopped/last task failed" semantics, so the retry chance must not be swallowed here.
+				// // The generation is the one at the moment of failure (`savedGenerations` is already fixed); never use a live read of the new generation in place of the original one.
 				const gen = savedGenerations.get(name) ?? 1;
-				// 重读只是为了比代次：这里再抛一次异常就会冲出整个 `for` 循环，`retryMembers`/`markPaused`/
-				// 告警三段全不执行 —— 正是本次要修的「新代被染 interrupted 且永久钉死」会原样复现。
+				// // The re-read only compares generations: one more throw here would escape the whole `for` loop, leaving `retryMembers`/`markPaused`/
+				// // the warning section all unexecuted — exactly reproducing the "new generation stained interrupted and pinned forever" bug this change fixes.
 				try {
 					this.reload();
 				} catch {
-					// 兜住：判定必须永远执行。
+					// // Caught: the check must always run.
 				}
 				const current = this.team.members[name];
-				// 换代或已离册：这条重试记录属于不存在的旧代，写上只会把当前名字下的新代
-				// （`markPaused` 按名字写条目）染成「已暂停」，下一次 resume 又当 stale 抹掉。
-				// 同理不补 idle，也不告警：换代本身不是 boss 的问题，为此发「恢复失败」只是噪音。
+				// // Re-hired or off the roster: this retry record belongs to an old generation that no longer exists; writing it would stain the current generation
+				// // under the same name (`markPaused` writes entries by name) as "paused", and the next resume would wipe it as stale again.
+				// // Likewise nothing fills in idle and no warning is raised: a re-hire is not the boss's problem, and a "resume failed" notice would be pure noise.
 				if (!current || (current.generation ?? 1) !== gen) {
 					this.retryMembers.delete(name);
 					continue;
@@ -1183,23 +1188,23 @@ export class StewardRuntime {
 			}
 		}
 
-		// 恢复收口：凡当前处于 `interrupted`（不论来自 pause 快照还是上轮崩溃重启）且已无在途工单、
-		// 无 pending、不在唤醒重试名单的空闲成员，一律复位为 `idle` 并清掉中断文案，避免与「空闲成员保持 idle」语义冲突。
-		// `pending_review` 是「已交卷待验收」，不算在途 —— 此时成员手上没有活，不能继续挂着中断态。
+		// // Resume wrap-up: any idle member currently `interrupted` (whether from a pause snapshot or from an unreconciled crash restart) with no in-flight tickets,
+		// // no pending entry and not on the wake-up retry list is reset to `idle` with the interrupted wording cleared, so it cannot conflict with "idle members stay idle".
+		// // `pending_review` means "submitted, awaiting review" and does not count as in flight — the member holds no work, so the interrupted state must not linger.
 		this.clearIdleInterruptedMembers(resumedMemberSet);
 
 
-		// `resumeTasks` 只在真的续跑了任务时才 replay 交接簿；零任务续跑（暂停期间任务被结单、只有 talk）
-		// 时不会，导致暂停中的部长恢复 idle 后没人把积压交接送出去。这里补一次成功收尾的 replay。
-		// 判据必须是 `resumedTasks === 0`：`resumedMemberSet` 非空不代表交接已有人送（被唤醒的成员 ≠ 部长）。
+		// // `resumeTasks` replays the handover ledger only when it really resumed tasks; a zero-task resume (tasks closed while paused, only talk)
+		// // does not, so a paused manager returning to idle leaves the backlogged handovers undelivered. Replay here once on a successful wrap-up.
+		// // The test must be `resumedTasks === 0`: a non-empty `resumedMemberSet` does not prove the ledger was delivered (a woken member is not a manager).
 		if (resumedTasks === 0) this.roster.replayHandovers();
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
 		const pendingRetry = [...this.retryMembers.keys()];
-		// 待重试任务数按本轮实际尝试过的集合算（不是 `pausedTasks.length`：有 sessionId 时它恒为 0）。
+		// // The retry task count uses the set actually attempted this round (not `pausedTasks.length`, which is always 0 with a sessionId).
 		const retryTaskCount = retryTasks.length;
-		// A 恢复成功、B 仍待重试时，两条都要报：只报成员数会让「还有任务没起起来」在摘要里隐形。
+		// // When A resumed and B still awaits retry both must be reported: reporting only the member count would hide "some tasks never started" from the summary.
 		const retryNote = [
 			pendingRetry.length > 0 ? `${pendingRetry.length} member(s) failed to wake` : "",
 			retryTaskCount > 0 ? `${retryTaskCount} in-flight task(s) awaiting retry` : "",
@@ -1246,11 +1251,12 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 按「`name` + 代次」摘暂停条目：只摘 `identities` 里那一位、且代次对得上的那一份。
+	 *  * Drop paused entries by "`name` + generation": only the one in `identities`, and only the copy whose generation matches.
 	 *
-	 * 为什么区分代次：同名重招后是另一个人，新代的重试记录不属于被摘掉的旧代（`pausedTasks` 自带
-	 * `generation`，`retryMembers` 的值就是代次）。`pausedTalkMembers` 是全局单份暂停名单，一次暂停只有
-	 * 一份，按名字摘即可。`generation` 缺省时退回名字级口径。
+ *
+	 *  * Why generations matter: after a same-name re-hire it is another person, and the new generation's retry record does not belong to the old generation being dropped
+	 *  * (`pausedTasks` carries its own `generation`, and the value of `retryMembers` is the generation). `pausedTalkMembers` is a single global pause list, one pause has
+	 *  * only one copy, so dropping by name is enough. When `generation` is omitted the name-level rule applies.
 	 */
 	private prunePausedIdentities(identities: readonly { name: string; generation?: number }[]): void {
 		if (identities.length === 0) return;
@@ -1271,8 +1277,8 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 丢掉已离册、或已换代的待重试记录：那属于「旧代的人」，不该再算作「有活可恢复」。
-	 * `pauseWorkInner` 的早退判据与 `resumeWorkInner` 的唤醒循环共用这一份口径。
+	 *  * Drop retry records of members who left the roster or were re-hired: they belong to "the old generation's person" and must not count as "work to recover".
+	 *  * `pauseWorkInner`'s early-return test and `resumeWorkInner`'s wake-up loop share this single rule.
 	 */
 	private pruneRetryMembers(): void {
 		for (const [name, generation] of this.retryMembers) {
@@ -1282,18 +1288,21 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 本次暂停/待重试快照里的成员身份，**带暂停那一刻的代次**：旧代的残留条目不算「这个人被暂停了」。
+	 *  * Member identities in this pause/retry snapshot, **with the generation at the moment of the pause**: leftovers of an old generation do not count as "this person was paused".
 	 *
-	 * 为什么要快照：`/steward stop` 成功后账本已按 taskId 精确清完，事后再问「他有没有活」永远是
-	 * 「没有」；而暂停快照本身也会在收尾时被摘掉。两件事都必须先拍下来，才能在摘快照之前做完判定。
+ *
+	 *  * Why snapshot: after `/steward stop` succeeds the ledger has already been cleared precisely by taskId, so asking "does he have work" afterwards always answers
+	 *  * "no"; and the pause snapshot itself is dropped during wrap-up. Both must be captured first, so the decision can be made before dropping the snapshot.
 	 *
-	 * 为什么要带代次、而不是回一个名字集合：`await roster.stopWork` 期间成员可能被 `fire` + 同名重招。
-	 * 只留名字的话，收尾时只能读 `await` 之后的花名册（新代），于是「快照时是第 1 代、现在已是第 2 代」
-	 * 会被当成同一人，把毫不相干的新代写成「已停止」（C10 那一族的同源问题）。
+ *
+	 *  * Why generations instead of a name set: during `await roster.stopWork` a member may be `fire`d and re-hired under the same name.
+	 *  * With names only, wrap-up could only read the roster after the `await` (the new generation), so "generation 1 at snapshot time, generation 2 now"
+	 *  * would be treated as one person and an unrelated new generation would be written as "stopped" (the same root cause as the C10 family).
 	 *
-	 * 这里**不收窄名单**：请求里写的是代号，真正停谁由 `roster.stopWork` 在它自己的 reload 之后解析，
-	 * 与请求这一刻 `locate()` 的结果可能不同（代号在等待中被改派给别人）。名单交给调用方与
-	 * `roster.stopWork` 成功返回的实停身份取交集，配对用的永远是这里拍下的代次，不会拿新花名册的代次去认旧人。
+ *
+	 *  * This does **not** narrow the list: the request names codenames, and who is really stopped is resolved by `roster.stopWork` after its own reload,
+	 *  * which may differ from what `locate()` saw at request time (a codename can be reassigned to someone else while waiting). The list is handed to the caller and
+	 *  * intersected with the identities `roster.stopWork` really stopped; pairing always uses the generation captured here and never the new roster's generation to recognize an old person.
 	 */
 	private pausedSnapshotIdentities(): Map<string, number> {
 		const found = new Map<string, number>();
@@ -1301,7 +1310,7 @@ export class StewardRuntime {
 			const member = this.team.members[name];
 			if (!member) return;
 			const current = member.generation ?? 1;
-			// 快照带的是「暂停那一刻那一代」：与队列/账本里记的代次对不上的人，不属于本条快照。
+			// // The snapshot carries "the generation at the pause moment": anyone whose generation does not match the queue/ledger record is not part of this snapshot.
 			if ((generation ?? 1) !== current) return;
 			found.set(name, current);
 		};
@@ -1312,42 +1321,43 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 刚被 stop 停完活的成员：**确实在本次暂停快照里**、且已无任何可恢复的在途工作，才把
-	 * `markPaused` 写下的 interrupted 复位成 idle + 「已停止」。
+	 *  * Members whose work was just stopped by stop: reset the interrupted written by `markPaused` to idle + "stopped" only when they are
+	 *  * **really in this pause snapshot** and have no recoverable in-flight work left.
 	 *
-	 * 为什么只认快照：`interrupted` 还有另一个来源 —— 上一轮进程重启时无法对账的遗留态。
-	 * 那种成员从来没被本次暂停过，stop 顺带清掉它等于伪造「它被正常停止」。
-	 * 为什么还要查账本：同一批里可能有成员手上还有别的在途活（停活只清本次抓到的 taskId），
-	 * 把他复位成 idle 会让面板说「闲着」而实际还在跑。
-	 * 不用 `|| state === "interrupted"`：那会把上面两类不该清的都清掉。
+ *
+	 *  * Why only the snapshot: `interrupted` has another source — leftovers from a previous process restart that cannot be reconciled.
+	 *  * Such members were never paused by this round, and clearing them on stop would fake "they were stopped normally".
+	 *  * Why still check the ledger: members of the same batch may hold other in-flight work (stopping clears only the taskIds caught this time),
+	 *  * and resetting them to idle would make the panel say "idle" while they are actually running.
+	 *  * Not using `|| state === "interrupted"`: that would also clear the two classes that must not be cleared.
 	 */
 	private settlePausedAfterStop(candidates: ReadonlyMap<string, number>): Set<string> {
 		const settled = new Set<string>();
 		if (candidates.size === 0) return settled;
-		// 账本代次只能从同一 taskId 的 `tasks.json` 快照里对：`AssignedTaskRecord` 本身不带成员代次
-		// （`assignerGeneration` 是派活人的，拿来比会把两家搞反）。
+		// // The ledger generation can only be matched from the `tasks.json` snapshot of the same taskId: `AssignedTaskRecord` itself carries no member generation
+		// // (`assignerGeneration` is the dispatcher's; comparing it would swap the two sides).
 		const generations = new Map(readTasks(this.paths).map((task) => [task.taskId, task.generation]));
 		for (const [name, snapshotGeneration] of candidates) {
-			// 逐条跳过而不是 return：停活途中被别人 stop all 打断时，前一条已算好的照旧生效。
-			// 挡的是**整机**停机（`stopped`/`closing`，此时不再写任何状态）；「本次停活目标」不靠这个字段，
-			// 靠的是下面三道身份闸：快照代次 + 同代在途登记 + 同代账本。
+			// // Skip one by one rather than returning: when another stop all interrupts this stop, entries already computed stay effective.
+			// // What this gates is a **whole-process** shutdown (`stopped`/`closing`, when no state is written any more); "the target of this stop" does not rely on this field,
+			// // it relies on the three identity gates below: snapshot generation + same-generation in-flight registration + same-generation ledger.
 			if (this.stopped || this.closing) continue;
-			// 身份闸（一）：快照里的那个人现在还在册。停活窗口中他被解雇、同名重招成新代时，这里会拦下来。
+			// // Identity gate (one): the person from the snapshot is still on the roster. If he is fired and re-hired as a new generation during the stop window, this stops him.
 			const member = this.team.members[name];
 			if (!member) continue;
 			const generation = member.generation ?? 1;
-			// 身份闸（二）：代次必须与暂停那一刻相等。隔代不是同一个人，不能拿新代继承旧代的暂停态。
+			// // Identity gate (two): the generation must equal the one at the pause moment. A different generation is not the same person and must not inherit the old generation's paused state.
 			if (generation !== snapshotGeneration) continue;
 			if (this.tracker.get(name)?.state !== "interrupted") continue;
-			// 只认当前代的在途登记：旧代残留下来的 pending 不属于这个人，不该拦住复位。
+			// // Only the current generation's in-flight registrations count: a pending entry left by an old generation is not this person and must not block the reset.
 			if ([...this.pending.values()].some((task) => task.target === name && (task.generation ?? 1) === generation)) continue;
-			// 账本侧同样带代次闸；优先用统一账本记录的 generation，缺省时按 journal 兜底。
+			// // The ledger side carries a generation gate too; prefer the unified ledger's `generation` and fall back to the journal when absent.
 			if (this.assignedTasksOf(name).some((rec) => {
 				if (rec.state !== "active" && rec.state !== "queued") return false;
 				const recorded = rec.generation ?? generations.get(rec.taskId);
 				return recorded === undefined ? true : recorded === generation;
 			})) continue;
-			// `finish` 的 `sessionStopped` 分支会连 interrupted 的「已暂停」note 一起清掉，这里紧跟一句「已停止」。
+			// // `finish`'s `sessionStopped` branch clears the interrupted "paused" note along with it, so a "stopped" note follows right here.
 			this.tracker.finish(name, NOTE_STOPPED, true);
 			settled.add(name);
 		}
@@ -1355,12 +1365,13 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 仍有效、值得下一次 `resume` 再拾起的遗留暂停快照：成员还在、代次仍是当前代、账本还没结算。
-	 * 「过期代次」与「已结单」的条目一律丢掉 —— 它们不该再被当成本次暂停要保存的工作。
+	 *  * Leftover pause snapshots that are still valid and worth picking up by the next `resume`: the member still exists, the generation is still current, the ledger is not settled.
+	 *  * Entries with a "stale generation" or "already closed" are dropped — they must not count as work to save in this pause.
 	 *
-	 * 有 sessionId 时首次恢复失败只把快照留在 `tasks.json`（内存的 `pausedTasks` 在那次 resume 里已清空），
-	 * 所以盘上的有效未决项也是遗留来源：只看内存会让下一次 `pauseWork` 缺那一条，
-	 * 随后 `resumeTasks(savedTasks)` 按名单里的 id 过滤磁盘就把它漏掉（B 永久 queued）。
+ *
+	 *  * With a sessionId, a first resume failure only leaves the snapshot in `tasks.json` (the in-memory `pausedTasks` was emptied by that resume),
+	 *  * so valid unresolved items on disk are a leftover source too: looking at memory alone would make the next `pauseWork` miss that entry,
+	 *  * and the following `resumeTasks(savedTasks)` would filter the disk by the ids in the list and miss it (B permanently queued).
 	 */
 	private carriedRetryTasks(): ReloadTask[] {
 		const valid = (task: ReloadTask) =>
@@ -1374,19 +1385,19 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 这条任务在账本里是否仍是在途（`active` 或 `queued`）。
-	 * 必须按 taskId 精确匹配：只按成员匹配会让同成员另一条在跑的任务把这条已失败的当成已恢复，
-	 * 而 `queued` 整类会被错丢。
+	 *  * Whether this task is still in flight in the ledger (`active` or `queued`).
+	 *  * It must match precisely by taskId: matching only by member would let another running task of the same member make this failed one look resumed,
+	 *  * and the whole `queued` class would be dropped by mistake.
 	 */
 	private ledgerLive(task: ReloadTask): boolean {
-		// 成员已离册（fire 掉了）时账本可能还没落盘清干净：此时不能把遗留快照当「有人还等着恢复」。
+		// // When the member has left the roster (was fired) the ledger may not be cleaned on disk yet: a leftover snapshot must not count as "somebody still waits to resume".
 		if (!this.team.members[task.target]) return false;
 		return this.assignedTasksOf(task.target).some(
 			(rec) => rec.taskId === task.taskId && (rec.state === "active" || rec.state === "queued"),
 		);
 	}
 
-	/** 等当前在途任务收尾，供运行时探针和测试使用。 */
+	/** /** Wait for the current in-flight tasks to wrap up, used by the runtime probes and tests. */
 	async settlePending(timeoutMs = 30_000): Promise<{ settled: number; abandoned: string[] }> {
 		const total = this.pending.size;
 		if (this.draining.size > 0) {
@@ -1404,7 +1415,7 @@ export class StewardRuntime {
 		return { settled: total - this.pending.size, abandoned: [...this.pending.keys()] };
 	}
 
-	/** 更新前台 boss 当前模型与思考强度：未单独配置模型的成员下次派活或重拉时平滑同步。 */
+	/** /** Update the foreground boss's current model and thinking level: members without their own model config pick it up smoothly on the next dispatch or re-pull. */
 	setDefaultModel(next: { model?: string; thinkingLevel?: ThinkingLevel } | undefined): void {
 		if (this.defaultModel?.model === next?.model && this.defaultModel?.thinkingLevel === next?.thinkingLevel) return;
 		this.defaultModel = next;
@@ -1415,12 +1426,12 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 写入配置并原地热生效：
-	 * - 原子更新指定层级（项目 / 全局 / 命名团队）的 `config.json`；
-	 * - 重新按三层继承合并后原地刷新 `this.config`（保持 `StatusTracker` 与全部子控制器引用一致）；
-	 * - 将 `rackSize` / `codemode` / `readonlySandbox` / `memberCompaction` 热同步到 `RackPool` 与全部在运 rack，
-	 *   并将受影响在岗成员标记为待平滑重绑（绝不打断正在运行的回合，下次派活或重连立即按新配置生效）；
-	 * - 若 `roleModels` / `roleThinking` 变化，重新对全员 `wire()` 刷新模型/思考强度绑定。
+	 *  * Write config and hot-apply in place:
+	 *  * - atomically update `config.json` at the given level (project / global / named team);
+	 *  * - re-merge the three-level inheritance and refresh `this.config` in place (keeping `StatusTracker` and every sub-controller on the same reference);
+	 *  * - hot-sync `rackSize` / `codemode` / `readonlySandbox` / `memberCompaction` into `RackPool` and every running rack,
+	 *  *   and mark the affected on-duty members for a smooth rebind (never interrupt a running turn; the new config takes effect on the next dispatch or reconnect);
+	 *  * - if `roleModels` / `roleThinking` changed, re-run `wire()` over everyone to refresh the model/thinking binding.
 	 */
 	updateConfig(
 		patch: ConfigPatch,
@@ -1446,7 +1457,7 @@ export class StewardRuntime {
 		const loaded = loadConfigForHost(this.paths, options?.globalConfigPath);
 		const next = loaded.config;
 
-		// 原地更新 config 对象，确保 StatusTracker 等持有同一引用的子模块立即可见。
+		// // Update the config object in place so sub-modules such as StatusTracker that hold the same reference see it immediately.
 		Object.assign(this.config, next);
 		if (next.roleModels) this.config.roleModels = { ...next.roleModels };
 		else delete this.config.roleModels;
@@ -1502,7 +1513,7 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 把成员的角色、提示词、代次与 session 文件一起绑到 pool。 */
+	/** /** Bind a member's role, prompt, generation and session file to the pool together. */
 	private wire(member: Member): void {
 		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
@@ -1519,7 +1530,7 @@ export class StewardRuntime {
 		if (ctx) void this.pool.setContext(member.name, ctx).catch(() => {});
 	}
 
-	/** 职务变更后重建成员会话、执行跨角色历史蒸馏（保留全量计费）、对账部门常驻目录并刷新其动态状态块。 */
+	/** /** After a role change, rebuild the member session, run cross-role history distillation (keeping full billing), reconcile the department's resident directory and refresh its dynamic status block. */
 	private async rebind(name: string, roleDistill?: RoleDistillSpec): Promise<string> {
 		const member = this.team.members[name];
 		if (!member) return "";
@@ -1550,7 +1561,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 重新从磁盘读花名册与审批（仅在文件 stat 变化时解析 JSON）。 */
+	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */
 	reload(): Team {
 		const nextTeamKey = fileStatKey(this.paths.team);
 		if (nextTeamKey !== this.teamStatKey) {
@@ -1568,14 +1579,16 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 落盘花名册。
+	 *  * Persist the roster.
 	 *
-	 * 这是**通用**落盘点（部门变更、雇佣、召回、逾期归档）：改动在 `this.team` 上已经做完了，
-	 * 交给 `saveTeam()` 走「已知身份磁盘胜 + 旧快照补新增成员」的合并。这里**不能**传
-	 * `{ requireCurrent: true }`：revision 对不上只会抛「花名册刚刚更新」把整次改动静默丢掉。
+ *
+	 *  * This is the **generic** persistence point (department changes, hire, recall, overdue archival): the change is already applied on `this.team`,
+	 *  * and `saveTeam()` merges it as "disk wins for known identities + the old snapshot fills in new members". `{ requireCurrent: true }`
+	 *  * must **not** be passed here: a revision mismatch would only throw "roster was just updated" and silently drop the whole change.
 	 *
-	 * 需要「本次删除只按最新花名册执行一次」的入口（fire / 部门整批暂离）不走这里，走
-	 * `RosterController.commitRosterChange()`：锁内重读最新花名册再执行本次变更，不靠时间戳推断。
+ *
+	 *  * Entries that need "this deletion runs once against the latest roster" (fire / a department's bulk pause) do not come through here; they go through
+	 *  * `RosterController.commitRosterChange()`: re-read the latest roster inside the lock and then apply this change, instead of inferring from timestamps.
 	 */
 	save(): void {
 		try {
@@ -1587,16 +1600,17 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 花名册刚由别处（`saveTeamNow`）写定：刷新 stat 缓存，下一次 `reload()` 不重复解析。
+	 *  * The roster was just written elsewhere (`saveTeamNow`): refresh the stat cache so the next `reload()` does not parse it again.
 	 *
-	 * 只改缓存：调用方负责把最新的那份 `Object.assign` 回 `this.team`，否则缓存会对齐到
-	 * 一个内存里没读过的版本。
+ *
+	 *  * Cache only: the caller is responsible for `Object.assign`ing the latest copy back onto `this.team`, otherwise the cache would align with
+	 *  * a version that was never read into memory.
 	 */
 	markRosterSaved(): void {
 		this.teamStatKey = fileStatKey(this.paths.team);
 	}
 
-	// ---- 团队编制、审批、暂离/召回与交接（委派给 RosterController） ----
+	// // ---- Team headcount, approvals, pause/recall and handover (delegated to RosterController) ----
 
 	createDepartment(
 		name: string,
@@ -1694,36 +1708,36 @@ export class StewardRuntime {
 	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
 		const trimmed = target.trim();
 		const all = trimmed === "all";
-		// 谁在本次暂停快照里、各自是哪一代，必须在停活**之前**拍下来：`roster.stopWork` 成功返回时
-		// 账本已按 taskId 精确清完，事后再问「他还有没有活」永远是「没有」，分不清「本来就清完了」与「刚被停掉」。
+		// // Who is in this pause snapshot, and with which generation, must be captured **before** stopping work: when `roster.stopWork` returns success the
+		// // ledger has already been cleared precisely by taskId, and asking "does he still have work" afterwards always answers "no", unable to tell "already finished" from "just stopped".
 		const snapshot = this.pausedSnapshotIdentities();
 		const result = await this.roster.stopWork(target);
 		if (result.ok) {
-			// 停活窗口里花名册可能被改过（重招/暂离）：代次校验要靠重新读进来的这一份。
+			// // The roster may have been changed during the stop window (re-hire/pause): the generation check depends on this freshly re-read copy.
 			this.reload();
-			// 「这次到底停了谁」只认 `roster.stopWork` 自己交出来的那份身份快照（它用的花名册与这里不同，
-			// 事后 `locate` 猜不准：请求写代号时等待窗口里代号可能已被改派给别人）。候选 = 暂停快照 ∩ 实停身份，
-			// 且**代次必须相等** —— 隔代不是同一个人，交集为空就一笔都不动。
+			// // "Who was really stopped this time" only trusts the identity snapshot `roster.stopWork` hands back itself (it uses a different roster than this one, so a
+			// // later `locate` would guess wrong: when the request names a codename, the codename may have been reassigned during the wait). Candidates = pause snapshot ∩ really stopped identities,
+			// // and **generations must be equal** — a different generation is not the same person; an empty intersection changes nothing at all.
 			const acted = result.targets;
 			const candidates = [...snapshot].reduce((found, [name, generation]) => {
 				if (!acted?.some((target) => target.name === name && target.generation === generation)) return found;
 				found.set(name, generation);
 				return found;
 			}, new Map<string, number>());
-			// 顺序是硬要求：`clearStoppedLedger` 已在 `roster.stopWork` 的锁内跑过，此时才判「还有没有
-			// 可恢复的活」；而暂停快照要到下面才摘，所以这一步仍能看见谁在快照里。两者都成立才复位。
+			// // The order is a hard requirement: `clearStoppedLedger` has already run inside `roster.stopWork`'s lock, so only now can we decide "is any
+			// // recoverable work left"; the pause snapshot is dropped only further below, so this step can still see who is in it. Only reset when both hold.
 			const settled = this.settlePausedAfterStop(candidates);
 			if (all) {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
 				this.retryMembers.clear();
 			} else {
-				// 只摘「这次真被复位成 idle 的那位」的暂停快照：仍有在途活（没改善的可能还要 resume）、
-				// 或期间换代/被改派给别人，一笔都不动 —— 快照是下一次 resume 唯一的唤醒名单。
+				// // Drop the pause snapshot only for "the one really reset to idle": entries that still have in-flight work (and may still need resume),
+				// // or that were re-hired/reassigned meanwhile, are left untouched — the snapshot is the only wake-up list for the next resume.
 				this.prunePausedMembers(settled);
 			}
 		}
-		// 对外仍只有 `{ ok, message }`：`targets` 是内部收尾用的实停身份，不外泄到命令层/视图层。
+		// // Externally still only `{ ok, message }`: `targets` holds the really stopped identities for internal wrap-up and never leaks to the command or view layer.
 		return { ok: result.ok, message: result.message };
 	}
 
@@ -1732,10 +1746,10 @@ export class StewardRuntime {
 	}
 
 	async fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }> {
-		// 摘暂停条目要用「真正被摘出花名册的那一位」的身份，不能在这里先 `locate`：
-		// `roster.fire` 自己会先 `reload()` 再重新解析代号，等待窗口里代号可能已被改派给别人，
-		// 两次定位分叉时这里算出来的就是**另一个人的**名字 —— 摘掉的会是还在册、仍在暂停的人的条目，
-		// 他此后永远唤不起来（`prunePausedMembers` 纯内存，误摘即时生效）。
+		// // Dropping the paused entry must use the identity of "the one really removed from the roster"; `locate` must not be called here first:
+		// // `roster.fire` reloads and re-resolves the codename itself, and the codename may have been reassigned during the wait; when the two lookups diverge
+		// // the name computed here is **somebody else's** — the dropped entry would belong to a member still on the roster and still paused,
+		// // who could then never be woken again (`prunePausedMembers` is purely in memory, so a wrong drop takes effect immediately).
 		const result = await this.roster.fire(names, actor);
 		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
@@ -1752,9 +1766,9 @@ export class StewardRuntime {
 		archive?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
-		// 同 `fire`：部门解散会把成员整批摘出花名册，他们名下的暂停条目（`pausedTasks`/`pausedTalkMembers`/
-		// `retryMembers`）必须按「人 + 代次」一起摘掉，否则 `hasPausedTasks()` 会一直为真、
-		// 面板上永远挂着「有暂停的工作待恢复」，`resume` 也永远在等这些已经不在册的人。
+		// // Same as `fire`: dissolving a department removes members from the roster in bulk, so their paused entries (`pausedTasks`/`pausedTalkMembers`/
+		// // `retryMembers`) must be dropped together by "person + generation", otherwise `hasPausedTasks()` stays true forever,
+		// // the panel keeps showing "paused work waiting to resume", and `resume` keeps waiting for people no longer on the roster.
 		const result = await this.roster.suspendDepartment(department, note);
 		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
@@ -1764,7 +1778,7 @@ export class StewardRuntime {
 		return this.roster.recall(target, options);
 	}
 
-	// ---- 通信、等待屏障与回执路由（委派给 DeliveryController） ----
+	// // ---- Messaging, wait barriers and receipt routing (delegated to DeliveryController) ----
 
 	canTakeUserInput(): boolean {
 		if (this.closing) return false;
@@ -1792,7 +1806,7 @@ export class StewardRuntime {
 		return this.delivery.flushSteers(owner);
 	}
 
-	/** 原子持久化当前团队的暂停态（跨 /reload 与重启保持暂停与 talk-only 成员名单），全程持状态锁防并发覆盖。 */
+	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
 	private persistPauseState(): void {
 		const file = pauseStateFile(this.paths);
 		try {
@@ -1813,11 +1827,11 @@ export class StewardRuntime {
 				});
 			});
 		} catch {
-			// 暂停态落盘失败不阻断内存暂停/恢复流程。
+			// // Failure to persist the pause state does not block the in-memory pause/resume flow.
 		}
 	}
 
-	/** 启动/重载时恢复本团队未解除的暂停态。 */
+	/** /** Restore this team's unresolved pause state at startup or reload. */
 	private loadPauseState(): void {
 		const file = pauseStateFile(this.paths);
 		if (!existsSync(file)) return;
@@ -1857,17 +1871,19 @@ export class StewardRuntime {
 				this.pausedTalkMembers = talkMembers;
 			}
 		} catch {
-			// 损坏的暂停态文件不影响正常启动。
+			// // A corrupted pause-state file does not affect normal startup.
 		}
 	}
 
 	/**
-	 * 非优雅崩溃重启（SIGKILL / OOM / WSL 重启，无 `pause.json` 快照）后，从落盘的 `token-trace.jsonl`
-	 * 回填仍未结单工单的崩溃前 Token/Cost 消耗与真实活跃耗时，避免重启后续跑只记重拉后增量、同时剔除停机空窗。
+	 *  * After an ungraceful crash and restart (SIGKILL / OOM / WSL restart, no `pause.json` snapshot), backfill from the persisted `token-trace.jsonl`
+	 *  * the pre-crash Token/Cost usage and real active time of tickets that are still open, so a resumed run does not record only the post-restart increment,
 	 *
-	 * - 已有桶（如刚从 `pause.json` 恢复）跳过，绝不双计；
-	 * - 按 `metrics.jsonl` 中同 `(member, taskId)` 最近一次落盘的 `finishedAt` 截断，返工新轮不会重复回填旧轮；
-	 * - 未交卷工单落入 `suspended` 桶（待续跑并入 `active` 或直接结单时结算），已交卷工单落入 `reported` 桶。
+ * while the downtime gap is excluded at the same time.
+	 *  *
+	 *  * - Existing buckets (e.g. just restored from `pause.json`) are skipped and never double-counted;
+	 *  * - truncated by the last `finishedAt` persisted in `metrics.jsonl` for the same `(member, taskId)`, so a rework round never backfills an old round twice;
+	 *  * - tickets not yet submitted fall into the `suspended` bucket (settled when they resume into `active` or are closed directly), submitted tickets into the `reported` bucket.
 	 */
 	private rehydrateUsageFromTokenTrace(): void {
 		if (this.assignedTasks.size === 0) return;
@@ -1905,12 +1921,12 @@ export class StewardRuntime {
 				}
 			}
 		} catch {
-			// 读旧指标失败时保守继续，仅靠 createdAt 下界过滤。
+			// // Conserve when old metrics cannot be read: only the createdAt lower bound is used for filtering.
 		}
 
 		for (const { rec, member, generation } of candidates) {
 			const lastSettled = lastSettledByTask.get(`${rec.target}\0${rec.taskId}`);
-			// 若 metrics.jsonl 已有同任务早期轮次落盘（含返工前或已写 done），只回填严格晚于 lastSettled 的增量 trace。
+			// // If metrics.jsonl already holds an earlier round of the same task (before rework, or with done already written), only backfill increments strictly later than lastSettled.
 			const rehydrated = aggregatePreCrashTraceUsage(traces, {
 				member: rec.target,
 				generation,
@@ -1942,7 +1958,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 在状态锁保护下将 Boss 待投条目去重追加至指定缓冲文件（每条分配稳定 `persistedId`）。 */
+	/** /** Under the state lock, deduplicate and append Boss's undelivered entries to the given buffer file (each entry gets a stable `persistedId`). */
 	private writeBossBufferLocked(file: string, items: QueuedFollowUp[]): number {
 		if (items.length === 0) return 0;
 		return withStateLock(this.paths, () => {
@@ -1975,7 +1991,7 @@ export class StewardRuntime {
 		});
 	}
 
-	/** 非 reload 停机/切团队时：有稳定 sessionId 就按原会话落盘（同协议，仅归属文件不同），只有原会话命中才重放；临时前台才退回团队公共文件。 */
+	/** /** On a non-reload shutdown or team switch: with a stable sessionId persist to the original session's file (same protocol, only the owning file differs), replayed only when the original session matches; an ad-hoc foreground falls back to the team-wide file. */
 	persistBossBuffer(): number {
 		const items = this.takeBossBuffer();
 		if (items.length === 0) return 0;
@@ -1983,25 +1999,26 @@ export class StewardRuntime {
 			this.writeBossBufferLocked(this.bossBufferStoreFile(), items);
 			return items.length;
 		} catch {
-			// 落盘失败时回填内存，不吞掉消息。
+			// // When persistence fails, put it back into memory instead of swallowing the message.
 			this.restoreBossBuffer(items);
 			return 0;
 		}
 	}
 
-	/** Boss 待投缓冲的落盘目标：有稳定 sessionId 走会话归属文件（只有原会话能重放），无会话才回退团队公共文件（兼容临时前台与历史记录）。 */
+	/** /** Persistence target for the Boss undelivered buffer: with a stable sessionId use the session-owned file (only the original session can replay it), otherwise fall back to the team-wide file (compatible with ad-hoc foreground and historical records). */
 	bossBufferStoreFile(): string {
 		const sessionId = this.options.sessionId;
 		return sessionId ? bossBufferOwnerFile(this.paths, sessionId) : bossBufferFile(this.paths);
 	}
 
 	/**
-	 * 启动/切回团队时加载先前持久化的 boss 待投缓冲。
+	 *  * Load the previously persisted boss undelivered buffer at startup or when switching back to a team.
 	 *
-	 * 公共 `boss-buffer.json` 保持旧语义（任何会话冷启动都可能载入，兼容历史记录）；
-	 * 会话归属 `boss-buffer.owner-<sessionId>.json` 只有原会话构造时才会被读到，错会话读不到。
-	 * 刻意不在构造期删除任何文件：若尚未投递即崩溃退出，磁盘缓冲依然完好；
-	 * 仅在 `flushFollowUps("boss")` 真实投递成功后通过 `acknowledgePersistedBossBuffer` 按 `persistedId` 原子摘除。
+ *
+	 *  * The shared `boss-buffer.json` keeps its old semantics (any session's cold start may load it, for historical compatibility);
+	 *  * the session-owned `boss-buffer.owner-<sessionId>.json` is only read when the original session constructs, a wrong session cannot see it.
+	 *  * Deliberately nothing is deleted during construction: if the process crashes before delivery the on-disk buffer stays intact;
+	 *  * entries are removed atomically by `persistedId` through `acknowledgePersistedBossBuffer` only after `flushFollowUps("boss")` really delivered them.
 	 */
 	private hydratePersistedBossBuffer(): void {
 		const files = [bossBufferFile(this.paths)];
@@ -2013,7 +2030,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 读取一份 boss 缓冲文件（缺失/损坏返回空），并把缺 `persistedId` 的旧条目补上后回写。 */
+	/** /** Read one boss buffer file (missing/corrupted returns empty), fill in old entries that lack `persistedId` and write it back. */
 	private readBossBufferFile(file: string): QueuedFollowUp[] {
 		if (!existsSync(file)) return [];
 		try {
@@ -2037,12 +2054,12 @@ export class StewardRuntime {
 				return valid;
 			});
 		} catch {
-			// 缓冲文件损坏不阻断启动。
+			// // A corrupted buffer file does not block startup.
 			return [];
 		}
 	}
 
-	/** 投递给 Boss 成功后，在状态锁内按 `persistedId` 精准清理公共文件与本会话归属文件（保留并发追加的未投条目）。 */
+	/** /** After successful delivery to Boss, remove exactly the delivered entries by `persistedId` from the shared file and this session's owned file inside the state lock (concurrently appended undelivered entries are kept). */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void {
 		const ackIds = new Set<string>();
 		for (const item of items) {
@@ -2055,7 +2072,7 @@ export class StewardRuntime {
 		for (const file of files) this.prunePersistedBossBuffer(file, ackIds);
 	}
 
-	/** 从一份缓冲文件里按 `persistedId` 摘除已投条目；清空则删文件，并发追加的未投条目保留。 */
+	/** /** Remove delivered entries by `persistedId` from one buffer file; an emptied file is deleted, concurrently appended undelivered entries are kept. */
 	private prunePersistedBossBuffer(file: string, ackIds: ReadonlySet<string>): void {
 		if (!existsSync(file)) return;
 		try {
@@ -2068,18 +2085,18 @@ export class StewardRuntime {
 				}
 				const remaining = parsed.items.filter((i) => !(i?.persistedId && ackIds.has(i.persistedId)));
 				if (remaining.length === 0) {
-					// 摘空即删文件：公共文件与归属文件同语义，原会话下次启动不再载入。
+					// // Emptied means deleted: the shared file and the owned file share the same semantics, so the original session does not load it next time.
 					rmSync(file, { force: true });
 				} else {
 					writeJsonAtomic(file, { version: 1, items: remaining, updatedAt: Date.now() });
 				}
 			});
 		} catch {
-			// 清理失败不影响已送达的消息。
+			// // Cleanup failure does not affect messages already delivered.
 		}
 	}
 
-	/** 暂停或停机前取出屏障已收回执，沿用 Boss 重放队列的标识和确认机制。 */
+	/** /** Take the barriers' collected receipts before pausing or shutting down, reusing the Boss replay queue's identity and acknowledgement mechanism. */
 	private drainBossBarrierBuffer(): QueuedFollowUp[] {
 		const released = this.waitBarriers.release("boss", "interrupted");
 		return (released?.collected ?? []).map((item) => ({
@@ -2092,7 +2109,7 @@ export class StewardRuntime {
 		}));
 	}
 
-	/** 取走 Boss 尚未投出的原始条目，供 reload 交接或停机落盘。既有重放队列优先。 */
+	/** /** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
 	takeBossBuffer(): QueuedFollowUp[] {
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
@@ -2104,7 +2121,7 @@ export class StewardRuntime {
 		];
 	}
 
-	/** 把 reload handoff 或持久化缓冲带回的条目放进重放队列（按 `persistedId` 去重、顺序不变），等会话重建后的那一次投递。 */
+	/** /** Put entries brought back by reload handoff or a persisted buffer into the replay queue (deduplicated by `persistedId`, order preserved), waiting for the single delivery after the session is rebuilt. */
 	restoreBossBuffer(items: readonly QueuedFollowUp[]): void {
 		const seenIds = new Set<string>();
 		for (const existing of this.replayedBoss) {
@@ -2117,7 +2134,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 重放队列的取出与回填；投递语义在 `DeliveryController.flushFollowUps` 里统一处理。 */
+	/** /** Take and refill of the replay queue; delivery semantics are handled uniformly in `DeliveryController.flushFollowUps`. */
 	takeReplayedBoss(): QueuedFollowUp[] {
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
@@ -2128,7 +2145,7 @@ export class StewardRuntime {
 		this.restoreBossBuffer(items);
 	}
 
-	/** 会话重建后的一次重放投递：与常规 flush 同一套语义（合并、失败回填、成功清队）。 */
+	/** /** One replay delivery after the session is rebuilt: the same semantics as a regular flush (merge, backfill on failure, clear on success). */
 	flushReplayedBoss(): boolean {
 		return this.flushFollowUps("boss");
 	}
@@ -2174,12 +2191,12 @@ export class StewardRuntime {
 			return { ok: false, text: "note content must be a string" };
 		}
 		if (!hasVisibleText(event.text)) {
-			// 纯空白或只剩零宽字符的笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；
-			// 判据与文案同 writeNotes()。
+			// // A note that is pure whitespace or only zero-width characters would persist as a single signature line, recording nothing yet replying "noted";
+			// // the test and wording are the same as writeNotes().
 			return { ok: false, text: "note content cannot be empty" };
 		}
 		try {
-			// 与 writeNotes 共用 notesLockName 那把路径锁：成员 note 事件和 boss 整份覆盖不会互相吃掉。
+			// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
 			const path = notesFile(this.paths, target.name);
 			appendBoundedNote(
 				path,
@@ -2215,8 +2232,8 @@ export class StewardRuntime {
 			return { ok: false, text: "Member session has expired or its generation is stale" };
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
-		// 重投去重只做两件事：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次。
-		// 迟到回帧仍交给调用方正常写回，这里不吞回帧、不改代次/权限校验顺序。
+		// // Redelivery dedup does exactly two things: replay a completed reply for the same requestId; merge a retry with a new id but the same shape into the still-running first call.
+		// // A late reply frame is still handed back to the caller normally: nothing is swallowed here, and the generation/permission check order is unchanged.
 		const requestId = typeof request.requestId === "string" ? request.requestId : "";
 		const shape = memberRpcShapeKey(member, request);
 		const replyKey = `${member}\u0000${requestId}`;
@@ -2263,7 +2280,7 @@ export class StewardRuntime {
 		return this.delivery.handleDelegate(actor, event);
 	}
 
-	// ---- 任务生命周期与执行引擎（委派给 TaskController） ----
+	// // ---- Task lifecycle and the execution engine (delegated to TaskController) ----
 
 	async createTask(
 		target: string,
@@ -2272,10 +2289,10 @@ export class StewardRuntime {
 		source?: "user",
 		brief?: TaskBrief,
 	): Promise<TalkResult> {
-		// 先按原正文判空，再拼契约：`formatTaskBrief()` 只要有一项契约字段就会产出非空文本，
-		// 空白正文若拖到 `insert()` 那里才被判空，等于被契约「救活」成工单。判空按**可见字符**：
-		// 零宽字符不在 `trim()` 的空白集合里，只 trim 会漏过「视觉全空」的正文。
-		// （`insert()` 的兜底仍是 `trim()`，只用来挡住拼完契约后仍为空的内部调用，不外露给用户。）
+		// // Check emptiness on the original body first, then compose the contract: `formatTaskBrief()` already produces non-empty text as soon as one contract field exists,
+		// // so a blank body would only be judged at `insert()` and effectively be "revived" by the contract into a ticket. Emptiness is judged by **visible characters**:
+		// // zero-width characters are not in `trim()`'s whitespace set, so trimming alone would let a "visually blank" body through.
+		// // (`insert()`'s fallback is still `trim()`, only to catch internal calls that are still empty after composing the contract; it is never exposed to users.)
 		if (!hasVisibleText(text)) throw new Error("task text cannot be empty");
 		if (brief?.readOnly && brief?.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
@@ -2286,7 +2303,7 @@ export class StewardRuntime {
 		return this.insert(resolved, payload, {
 			assigner,
 			sender,
-			// 落盘契约含 goal 原文：即使没有选填项也存，否则 goal 自带换行/字段样式行时只能靠正文反解。
+			// // The persisted contract contains the goal's original text: store it even without optional fields, otherwise a goal with its own line breaks/field-style lines could only be reverse-parsed from the body.
 			brief: makeStoredBrief(text, brief),
 			...(brief?.title !== undefined ? { title: brief.title } : {}),
 			...(brief?.parentTaskId?.trim() ? { parentTaskId: brief.parentTaskId.trim() } : {}),
@@ -2296,7 +2313,7 @@ export class StewardRuntime {
 		});
 	}
 
-	/** 兼容旧调用点：等价于 `createTask`；纯对话请使用 `sendTalk`。 */
+	/** /** Kept for old call sites: equivalent to `createTask`; for pure conversation please use `sendTalk`. */
 	async talk(
 		target: string,
 		text: string,
@@ -2338,7 +2355,7 @@ export class StewardRuntime {
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
 		return this.tasks.updateTask(actor, taskId, patch).then((result) => {
-			// boss 契约变更可能夹带直接写盘：成功后按最新工作树刷新骨架。
+			// // A boss contract change may carry a direct write to disk: refresh the skeleton from the latest worktree once it succeeds.
 			if (result.ok && actor === "boss") {
 				try {
 					writeRepoSkeleton(this.paths);
@@ -2393,7 +2410,7 @@ export class StewardRuntime {
 		return this.tasks.executeTask(taskId, target, text, reportPath, assigner, sender);
 	}
 
-	/** 将已无在途/排队工单且未挂重试的 `interrupted` 空闲成员复位为 `idle`（不唤醒会话，不改账本）。 */
+	/** /** Reset `interrupted` idle members that have no in-flight/queued ticket and no retry registration back to `idle` (no session wake-up, no ledger change). */
 	private clearIdleInterruptedMembers(skip?: ReadonlySet<string>): number {
 		let cleared = 0;
 		for (const name of Object.keys(this.team.members)) {
@@ -2430,7 +2447,7 @@ export class StewardRuntime {
 		return this.tasks.getTaskText(options);
 	}
 
-	// ---- 成员动态 `[STEWARD ACTIVE]` 状态块与 rack 生命周期 ----
+	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----
 
 	setBossState(state: string): void {
 		if (this.bossLiveState === state) return;
@@ -2443,7 +2460,7 @@ export class StewardRuntime {
 		if (state === "waiting" || state === "idle") {
 			this.checkWaitStalls();
 		}
-		// boss 实时态不再写入成员 `[TEAM]` 与 scope，避免 boss 每轮开停都向全员广播并击穿成员缓存。
+		// // Boss's live state is no longer written into the member `[TEAM]` or the scope, so boss starting and stopping every turn does not broadcast to everyone and break the member cache.
 	}
 
 	noteAwaitingReply(from: string, target: string): void {
@@ -2454,7 +2471,7 @@ export class StewardRuntime {
 			this.awaitingReplyTargets.set(from, set);
 		}
 		set.add(target);
-		// `from` 刚向 `target` 说话/回报：若 `target` 原本在等 `from` 回复，解除那条旧边。
+		// // `from` has just talked to / reported to `target`: if `target` was waiting for `from`'s reply, drop that old edge.
 		const reverse = this.awaitingReplyTargets.get(target);
 		if (reverse) {
 			reverse.delete(from);
@@ -2475,9 +2492,9 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 事件驱动检查当前等待图中的两类停滞：
-	 * 1. 循环等待死锁（如 `A -> B -> A`）：立刻唤醒环中层级最高的一方；
-	 * 2. 孤立空等（等待的所有目标均已回 `idle`/离职且无待跑任务）：立刻唤醒空等方，避免挂满 1 小时兜底。
+	 *  * Event-driven check for the two kinds of stall in the current wait graph:
+	 *  * 1. Circular-wait deadlock (e.g. `A -> B -> A`): immediately wake the highest-ranked party in the cycle;
+	 *  * 2. Isolated idle wait (every target being waited on is back to `idle`/gone and has no task to run): immediately wake the idle waiter instead of letting it sit up to the 1-hour fallback.
 	 */
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void {
 		if (justWoken) {
@@ -2485,7 +2502,7 @@ export class StewardRuntime {
 		}
 		if (this.stopped || this.closing || this.paused) return;
 		const waiters = new Set<string>();
-		// boss 自身尚有待刷出的缓冲/重放回执时，不属于孤立空等（马上就会被结算唤醒）。
+		// // When boss itself still has buffered/replay receipts waiting to be flushed, this is not an isolated idle wait (it will be woken by settlement shortly).
 		if (
 			this.bossLiveState === "waiting" &&
 			!this.steerBatcher.has("boss") &&
@@ -2527,8 +2544,8 @@ export class StewardRuntime {
 		for (const owner of waiters) {
 			priority.set(owner, owner === "boss" ? 3 : this.team.members[owner]?.role === "manager" ? 2 : 1);
 			const barrier = this.waitBarriers.get(owner);
-			// 有活跃屏障即 wait(all)（必须等齐全部目标）；无屏障的 waiting 一律按默认 wait(any) 语义，
-			// 任一目标回执即可唤醒，环上只要还有别的可推进路径就不算死锁。
+			// // An active barrier means wait(all) (it must wait for every target); a waiting without a barrier always follows the default wait(any) semantics,
+			// // where one target's receipt wakes it, so as long as another advancing path exists on the cycle it is not a deadlock.
 			modes.set(owner, barrier && barrier.remaining.size > 0 ? "all" : "any");
 			edges.set(owner, this.waitTargetsOf(owner));
 		}
@@ -2563,7 +2580,7 @@ export class StewardRuntime {
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
-		// 账本读坏状态必须每轮从盘上刷新：成员块的任务区也要显式标注「读不到」，修复后立刻退回正常块。
+		// // The ledger's unreadable state must be refreshed from disk every turn: the member block's task area must also say "unreadable" explicitly, and revert to the normal block as soon as it is repaired.
 		this.tasks.reloadAssignedTasks();
 		const dept = departmentOf(member);
 		let board: string;
@@ -2656,7 +2673,7 @@ export class StewardRuntime {
 			state: built.state,
 			scope: built.scope,
 			...(built.lazyScope !== undefined ? { lazyScope: built.lazyScope } : {}),
-			// 纯任务收敛指纹必须原样透传：下游 `attachMemberCwdBlock` / `isPureTaskDrain` 靠这两个字段判定原地保缓存。
+			// // A pure task-drain fingerprint must be passed through verbatim: downstream `attachMemberCwdBlock` / `isPureTaskDrain` rely on these two fields to decide in-place cache preservation.
 			...(built.taskScopeBase !== undefined ? { taskScopeBase: built.taskScopeBase } : {}),
 			...(built.taskScopeEntries !== undefined ? { taskScopeEntries: built.taskScopeEntries } : {}),
 			...(built.reanchor ? { reanchor: true } : {}),
@@ -2686,7 +2703,7 @@ export class StewardRuntime {
 				Boolean(cur?.taskId) ||
 				[...this.pending.values()].some((task) => task.target === member) ||
 				this.assignedTasksOf(member).some((rec) => rec.state === "active" || rec.state === "queued");
-			// 原本已空闲（无在途/排队工单）的成员后台子进程退出不标 dead，避免重启后被误折成 interrupted 产生歧义。
+			// // The background child process of a member that was already idle (no in-flight/queued ticket) exiting is not marked dead, so a restart cannot fold it into interrupted and create ambiguity.
 			if (!wasBusy) continue;
 			this.tracker.markDead(member);
 			affected.push(this.codenameOf(member));
@@ -2703,7 +2720,7 @@ export class StewardRuntime {
 		this.options.onChange?.();
 	}
 
-	// ---- 任务会话与 worktree 辅助 ----
+	// // ---- Task sessions and worktree helpers ----
 
 	private isCurrentTask(task: Pick<StoredTask, "target" | "generation">): boolean {
 		const member = this.team.members[task.target];
@@ -2711,38 +2728,41 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 该成员此刻是否处于「已证实被暂停」状态（投递闸门用：暂停中的目标不该被 `pool.insert` 唤醒）。
+	 *  * Whether this member is currently "confirmed paused" (the delivery gate: a paused target must not be woken by `pool.insert`).
 	 *
-	 * 旧口径只看 `tasks.json`，于是三类暂停必然漏判：talk-only 成员根本没有工单、
-	 * 无 sessionId 的正式任务不落 journal、唤醒失败的 retry 记录只在内存里。
-	 * 必须逐 `target` 判定，不能退化成全局 `isPaused` 闸门（那会把没被暂停的成员也挡住）。
+ *
+	 *  * The old rule only looked at `tasks.json`, so three kinds of pause were inevitably missed: talk-only members hold no ticket at all,
+	 *  * formal tasks without a sessionId never reach the journal, and failed wake-ups are recorded only in memory.
+	 *  * The decision must be made per `target`; it must not degrade into a global `isPaused` gate (which would also block members that were never paused).
 	 */
 	private hasPausedTask(target: string, tasks: readonly StoredTask[] = readTasks(this.paths)): boolean {
-		// ① talk-only 暂停成员：没有工单，journal 里永远查不到，只能看内存名单。
+		// // ① talk-only paused members: no ticket, never findable in the journal, only the in-memory list can tell.
 		if (this.pausedTalkMembers.includes(target)) return true;
-		// ② retry-only 成员：只有同代才算（换代后旧记录已作废，不该再挡新代）。
+		// // ② retry-only members: only the same generation counts (a re-hire voids the old record, which must not block the new generation).
 		if (this.retryMembers.get(target) === (this.team.members[target]?.generation ?? 1)) return true;
-		// ③ 暂停快照里的正式任务：排除已在 pending 跑的（那是本进程在途，不挡投递），排除已结单/已交卷的。
+		// // ③ formal tasks in the pause snapshot: exclude those already running in pending (in flight in this process, no delivery block) and those already closed/submitted.
 		const live = (task: { target: string; taskId: string; generation: number }) =>
 			task.target === target && !this.pending.has(task.taskId) && this.isCurrentTask(task);
 		if (this.pausedTasks.some((task) => live(task) && !isTaskReportSettled(this.paths, task))) return true;
-		// ④ 落盘兜底（跨进程/跨会话场景）：`tasks` 默认取全量 journal、不加 session 过滤；
-		//    他会话的暂停任务其 taskId 不在本进程 `pending` 里，自然会被保留保护。
+		// // ④ On-disk fallback (cross-process/cross-session cases): `tasks` defaults to the full journal without a session filter;
+		// //    paused tasks persisted by another session have taskIds outside this process's `pending`, so they are naturally preserved and protected.
 		return tasks.some(live);
 	}
 
 	/**
-	 * 该成员此刻是否「被本次暂停挂起来」（投递与交接回放的唯一判据，别处不许再写副本）。
+	 *  * Whether this member is currently "held by this pause" (the single test for delivery and handover replay; no copies may be written elsewhere).
 	 *
-	 * 两层并集，缺一不可：
-	 * - 第一层复用 `hasPausedTask`（journal / tasks.json 口径）：管「还有暂停中的任务」，他会话落盘的
-	 *   暂停任务也在这层被挡住；
-	 * - 第二层是成员级归属：状态仍是 `interrupted`，且本次暂停的三份来源里有一份**同代**命中。工单在
-	 *   暂停期被 `finish_task` 结单后第一层会松掉（报告已落盘即不再算「暂停中的任务」），但成员仍在等
-	 *    resume，这一层必须继续挡住投递。
+ *
+	 *  * Two unioned layers, both required:
+	 *  * - The first reuses `hasPausedTask` (journal / tasks.json rule): it covers "there are still paused tasks", and paused tasks persisted
+	 *  *   by another session are blocked here too;
+	 *  * - The second is member-level ownership: the state is still `interrupted`, and one of this pause's three sources matches **on the same generation**.
+	 *  *   Once a ticket is closed by `finish_task` during the pause the first layer loosens (a persisted report no longer counts as "a paused task"), but the
+	 *  *   member still awaits resume, so this layer must keep blocking delivery.
 	 *
-	 * 只按 `interrupted` 判会把换代后的旧代残影（C10 / F1 的旧代账目）一起挡住，所以三源都要比对代次；
-	 * 成员已不在花名册时按「不挡」处理（`?.generation ?? 1` 会把人不在当成第 1 代，反而不安全）。
+ *
+	 *  * Judging by `interrupted` alone would also block old-generation remnants after a re-hire (the old-generation accounting of C10 / F1), so all three sources compare generations;
+	 *  * when the member is no longer on the roster treat it as "no block" (`?.generation ?? 1` would take a missing person as generation 1, which is the unsafe direction).
 	 */
 	pausedTarget(name: string): boolean {
 		if (this.hasPausedTask(name)) return true;
@@ -2776,15 +2796,15 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 本会话尚未完成的落盘任务：`hasPausedTasks()` 与 `resumeWorkInner` 共用这一份判据，
-	 * 两处各写一节等价 filter 时只要漏掉一个分类（例如「成员还在、代次没变」），
-	 * 就会出现「说有待恢复、恢复时又一条都不拾」的撕裂。`readTasks()` 已滤掉已结单的条目。
+	 *  * On-disk tasks this session has not finished yet: `hasPausedTasks()` and `resumeWorkInner` share this single test,
+	 *  * because two separately written equivalent filters tear apart as soon as one category is missed (for example "member still there, generation unchanged"):
+	 *  * the state would say "work awaits resume" while resume picks up nothing. `readTasks()` has already filtered out closed entries.
 	 */
 	private resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.options;
 		if (!sessionId) return [];
-		// 账本损坏时按「没有待恢复任务」降级：状态提示与 `/steward resume` 都不该被一条
-		// 坏 JSON 抛断，账本本身仍原样不动，读坏继续由 get_task/状态块显式报错。
+		// // A corrupted ledger degrades to "no tasks awaiting resume": status hints and `/steward resume` must not be thrown off by one
+		// // bad JSON, the ledger itself stays untouched, and the unreadable state keeps being reported explicitly by get_task/the status block.
 		try {
 			return readTasks(this.paths).filter(
 				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
@@ -2852,17 +2872,17 @@ export class StewardRuntime {
 		return this.worktrees.bindMemberWorktree(member, record);
 	}
 
-	/** 让部长驻留其常驻部门工作树（幂等）；非部长或部门尚无部门主分支时返回 `{ bound: false }`。 */
+	/** /** Make a manager resident in their permanent department worktree (idempotent); returns `{ bound: false }` for non-managers or when the department has no main branch yet. */
 	async ensureHomeWorktree(member: string): Promise<{ bound: boolean; warning?: string }> {
 		return this.worktrees.ensureHomeBinding(member, this.team);
 	}
 
-	/** 按当前最新花名册对账成员的部门常驻工作树绑定：应驻留则绑定，卸任/调离则释放旧部门锁与目录。 */
+	/** /** Reconcile a member's permanent department worktree binding against the latest roster: bind when residency is due, release the old department lock and directory on resignation or transfer. */
 	async reconcileHomeBinding(member: string): Promise<string | undefined> {
 		try {
 			this.reload();
 		} catch {
-			// 读盘失败沿用内存快照
+			// // Disk read failure keeps the in-memory snapshot
 		}
 		const isActiveTaskWriter = [...this.worktrees.writers.values()].includes(member);
 		const home = this.worktrees.homeWorktreeOf(member, this.team);
@@ -2883,8 +2903,8 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * merge / drop 的统一安全入口（boss 工具、`/steward worktree` 与部长工具共用）：
-	 * 先做只读预检，再仅对部门主分支工作树释放驻留部长，失败时自动重绑。
+	 *  * The unified safe entry for merge / drop (shared by boss tools, `/steward worktree` and manager tools):
+	 *  * run a read-only pre-check first, then release resident managers only for department main-branch worktrees, and rebind automatically on failure.
 	 */
 	async settleWorktree(
 		taskId: string,
@@ -2962,7 +2982,7 @@ export class StewardRuntime {
 				}
 			}
 		} catch {
-			// 历史读取失败时回退底层默认提交信息。
+			// // On failure to read history, fall back to the underlying default commit subject.
 		}
 		return undefined;
 	}
@@ -2973,8 +2993,8 @@ export class StewardRuntime {
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout` };
-		// 目标判定必须与实际合并同源：旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍是根目标，
-		// 默认提交名与 map.md 刷新不得被跳过；嵌套 squash 也在任何 git/目录变更前就拒绝。
+		// // Target detection must come from the same source as the actual merge: when an old record's `parentPath` points at a root alias (duplicate separators, symlink) it is still a root target,
+		// // so neither the default commit subject nor the map.md refresh may be skipped; nested squash is also rejected before any git/directory change.
 		const resolved = resolveMergeTarget(record, {
 			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
 			...(options?.strategy ? { strategy: options.strategy } : {}),
@@ -2995,8 +3015,8 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
-			// 合并目标可能是根仓，也可能是嵌套部门工作树：按实际合入目录刷新地图，
-			// 避免只刷根仓时部门主分支的新文件永远进不了规划师骨架。
+			// // The merge target may be the root repo or a nested department worktree: refresh the map by the directory actually merged into,
+			// // so new files on department main branches do not stay out of the planner skeleton forever because only the root repo is refreshed.
 			try {
 				writeRepoSkeleton(this.paths, resolved.plan.targetDir);
 			} catch {
@@ -3091,7 +3111,7 @@ export class StewardRuntime {
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
-		// 原子写 + 路径锁：与 appendBoundedNote 共用同一把锁，避免读改写路径把这份整份覆盖冲掉。
+		// // Atomic write + path lock: shares the same lock as appendBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
 		withPathLock({ locks: this.paths.locks }, notesLockName(path), () => writeNoteFile(path, content));
 		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
@@ -3106,7 +3126,7 @@ export class StewardRuntime {
 		return path;
 	}
 
-	/** 追加交接笔记（带署名与时间戳），与 `writeNotes` 共用同一把路径锁，避免并发覆盖。 */
+	/** /** Append a handover note (with signature and timestamp) sharing the same path lock as `writeNotes`, so concurrent writes cannot overwrite each other. */
 	appendNotes(name: string, text: string, authorLabel = "boss"): string {
 		this.reload();
 		if (!hasVisibleText(text)) throw new Error("note content cannot be empty");
@@ -3133,8 +3153,8 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 读取交接笔记（可选上下文）。文件缺失或读盘失败（权限、损坏、被目录占位）都返回 `undefined`：
-	 * 笔记只是可选提示，绝不能因为一次读失败就拖垮状态块生成与派活；下一次刷新重新读，文件修好后自然恢复。
+	 *  * Read handover notes (optional context). A missing file or a read failure (permissions, corruption, a directory in its place) all return `undefined`:
+	 *  * notes are only optional hints and must never bring down status-block generation or dispatch because of one failed read; the next refresh reads again, so recovery is automatic once the file is repaired.
 	 */
 	readNotes(name: string): string | undefined {
 		const path = notesFile(this.paths, name);
@@ -3146,14 +3166,14 @@ export class StewardRuntime {
 		}
 	}
 
-	// ---- 用量与指标 ----
+	// // ---- Usage and metrics ----
 
-	/** 解析成员当前实际生效的模型与思考强度（成员专属 → 角色/部长层级 → boss 当前默认）。 */
+	/** /** Resolve the model and thinking level a member actually uses (member-specific → role/manager level → boss's current default). */
 	resolvedModelOf(member: Member): { model?: string; thinkingLevel?: ThinkingLevel } {
 		return resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 	}
 
-	/** 累加两份 token 用量。 */
+	/** /** Accumulate two token usage records. */
 	private static sumUsage(a: MemberUsage, b: MemberUsage): MemberUsage {
 		return {
 			input: a.input + b.input,
@@ -3179,7 +3199,7 @@ export class StewardRuntime {
 			const prevTotal = normalizeUsage(entry.usage);
 			const prevCost = entry.cost ?? 0;
 			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
-			// 同一成员会话文件是追加式 JSONL，getSessionStats() 单调递增；收到更小的乱序旧事件直接忽略。
+			// // A member's session file is append-only JSONL and getSessionStats() increases monotonically; an out-of-order older event with a smaller value is ignored outright.
 			if (incoming.total < watermark.usage.total) return undefined;
 			const delta = usageDelta(watermark.usage, incoming);
 			const costDelta = Math.max(0, incomingCost - watermark.cost);
@@ -3204,7 +3224,7 @@ export class StewardRuntime {
 					usage: normalizeUsage(activeEntry.usage),
 					cost: activeEntry.cost ?? ZERO_COST,
 				};
-				// 兜底：经崩溃恢复/直聊/非标准唤醒产生首笔用量时，若记账器尚无活跃桶但账本存在活跃工单，先按本轮前水位线补建分摊桶。
+				// // Fallback: when the first usage arrives via crash recovery / direct chat / a non-standard wake-up, and the accountant has no active bucket but the ledger has an active ticket, first rebuild the apportionment bucket from this round's prior watermark.
 				if (prevSnapshot) {
 					this.tasks.ensureActiveUsageBuckets(member, activeGen, prevSnapshot, { onlyIfEmpty: true });
 				}
@@ -3214,7 +3234,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** 读取已持久化的前台 boss 累计活跃时长与最近时间戳。 */
+	/** /** Read the persisted cumulative active time and latest timestamp of the foreground boss. */
 	bossTiming(): { totalActiveMs: number; lastEventAt?: number } {
 		this.reload();
 		return {
@@ -3223,7 +3243,7 @@ export class StewardRuntime {
 		};
 	}
 
-	/** 持久化成员累计活跃时长到 team.json（单调不减 + 校验 generation 防旧代污染同名新代）。 */
+	/** /** Persist a member's cumulative active time to team.json (monotonic, plus a generation check so an old generation cannot pollute a same-name new one). */
 	private persistMemberActiveMs(name: string, totalActiveMs: number): void {
 		if (this.closing || !name || name === "boss") return;
 		if (!Number.isFinite(totalActiveMs) || totalActiveMs <= 0) return;
@@ -3246,11 +3266,11 @@ export class StewardRuntime {
 				this.markRosterSaved();
 			}
 		} catch {
-			// 旁路统计落盘失败（含短锁忙）不影响主流程，下一次片段结算会自动追平单调最大值。
+			// // A failed side-channel stat write (including a briefly busy lock) does not affect the main flow; the next fragment settlement catches up to the monotonic maximum.
 		}
 	}
 
-	/** 持久化前台 boss 累计活跃时长与最近时间戳到 team.json。 */
+	/** /** Persist the foreground boss's cumulative active time and latest timestamp to team.json. */
 	persistBossTiming(input: { totalActiveMs?: number; lastEventAt?: number }): void {
 		const nextActive = typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > 0
 			? input.totalActiveMs
@@ -3277,16 +3297,17 @@ export class StewardRuntime {
 				this.markRosterSaved();
 			}
 		} catch {
-			// 旁路统计落盘失败不影响主流程。
+			// // A failed side-channel stat write does not affect the main flow.
 		}
 	}
 
 	/**
-	 * 同步并持久化前台 boss 累计用量与费用（跨 reload / pause / 新会话持续累计，不重复计数）。
-	 * 无变化时直接返回内存快照，避免渲染循环触发多余磁盘写。
+	 *  * Sync and persist the foreground boss's cumulative usage and cost (accumulated across reload / pause / new sessions, never double-counted).
+	 *  * When nothing changed, return the in-memory snapshot directly, so the render loop does not trigger needless disk writes.
 	 *
-	 * 身份缺失（`sessionId` 不可用）时不落持久水位线，只回退展示；
-	 * 短暂争用状态锁也不算记账失败，下一轮同步会补上这段增量。
+ *
+	 *  * When identity is missing (`sessionId` unavailable) no persistent watermark is written, only a display fallback;
+	 *  * a brief state-lock contention also does not count as accounting failure, and the next sync makes up that increment.
 	 */
 	syncBossUsage(
 		sessionId: string | undefined,
@@ -3294,8 +3315,8 @@ export class StewardRuntime {
 	): { usage: MemberUsage; cost: number } | undefined {
 		this.reload();
 		if (!sessionId) {
-			// 缺 ID 的快照不能记到身份不明的水位线上：同一段用量会先在未识别水位线上计一次，
-			// 真实 ID 出现后再按整段计入。这里只回退展示：已有累计就沿用，没有才展示当前快照（不写盘）。
+			// // A snapshot without an ID must not be booked onto an unidentified watermark: the same usage would be counted once on the unidentified watermark
+			// // and again in full once the real ID appears. Here we only fall back for display: keep the existing totals, show the current snapshot only when there are none (no disk write).
 			const persisted = normalizeUsage(this.team.bossUsage);
 			const persistedCost = this.team.bossCost ?? 0;
 			if (persisted.total > 0 || persistedCost > 0) return { usage: persisted, cost: persistedCost };
@@ -3336,17 +3357,17 @@ export class StewardRuntime {
 				const prevTotal = normalizeUsage(team.bossUsage);
 				const prevCost = team.bossCost ?? 0;
 				const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
-				// 兼容旧 team.json：旧版只保留最近一个会话的水位线，先并进会话表。
+				// // Compatible with older team.json: the old version kept the watermark of only the most recent session, so merge it into the session table first.
 				const legacy = team.bossSession;
 				if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
 				const wm = sessions[sessionKey];
 
-				// 已有水位线（含回访的旧会话）只补增量；新会话才整段计入。
+				// // An existing watermark (including a returning old session) only takes the increment; only a new session is counted in full.
 				const delta = wm ? usageDelta(wm.usage, incoming) : incoming;
 				const costDelta = wm ? Math.max(0, incomingCost - wm.cost) : incomingCost;
 				const nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
 				const nextCost = prevCost + costDelta;
-				// 水位线逐项取最大值：会话统计回退或重载时不会重复累计，也不会因回退后再增长而重复补。
+				// // Watermarks take the max per item: session stats that roll back or reload are never double-counted, and growth after a rollback is not re-added.
 				const watermark = {
 					id: sessionKey,
 					usage: maxUsage(wm?.usage, incoming),
@@ -3363,8 +3384,8 @@ export class StewardRuntime {
 			});
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) throw error;
-			// 另一个 Steward 进程正占着状态锁：这一轮不落盘也不当成功，水位线不动；
-			// 下一轮拿到锁时会按旧水位线把这段增量补上，视图先沿用已提交的总量。
+			// // Another Steward process holds the state lock: this round neither persists nor counts as success, and the watermark stays put;
+			// // the next round that gets the lock makes up this increment from the old watermark, and the view keeps using the committed total for now.
 			const committed = normalizeUsage(this.team.bossUsage);
 			const committedCost = this.team.bossCost ?? 0;
 			return committed.total > 0 || committedCost > 0 ? { usage: committed, cost: committedCost } : undefined;
@@ -3409,7 +3430,7 @@ export class StewardRuntime {
 		};
 	}
 
-	// ---- 草案门禁、焦点切换、黑板与 UI 快照 ----
+	// // ---- Draft gates, focus switching, blackboard and UI snapshots ----
 
 	allowsReadOnlyCommand(command: string): boolean {
 		return isReadOnlyCommand(command);
@@ -3439,11 +3460,11 @@ export class StewardRuntime {
 
 	noteSelfEdit(tool: string, path?: string): void {
 		this.planState.noteSelfEdit(tool, path);
-		// boss 直接写盘不经过任务契约变更；立刻重刷骨架，避免 map 停在上一份快照。
+		// // Boss writing to disk directly does not go through a task contract change; refresh the skeleton immediately so the map does not stop at the previous snapshot.
 		this.refreshRepoMap();
 	}
 
-	/** 按当前项目根重刷仓库骨架；供 boss 直写后的 tool_result 钩子与测试调用。 */
+	/** /** Refresh the repository skeleton against the current project root; called by the tool_result hook after a boss direct write and by tests. */
 	refreshRepoMap(): void {
 		try {
 			writeRepoSkeleton(this.paths);
@@ -3559,7 +3580,7 @@ export class StewardRuntime {
 		return `${reason}\n\nAlso **do not edit files** this turn. ${READ_ONLY_HINT}`;
 	}
 
-	/** 从会话分支条目恢复 Boss 根任务的个人执行计划快照（支持 `/tree` 回滚）。 */
+	/** /** Restore the Boss root task's personal execution-plan snapshot from a session branch entry (supports `/tree` rollback). */
 	restoreBossBranchPlan(entry: { taskId?: string; task?: string; bossPlan?: TaskPlanSnapshot | null } | undefined): void {
 		if (!entry) return;
 		if (entry.task !== undefined) {
@@ -3588,10 +3609,11 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * `[TASKS] Current` 指向的那条根任务：账本顺序里第一条 active，没有 active 时退到第一条未结单。
+	 *  * The root task `[TASKS] Current` points at: the first active one in ledger order, falling back to the first unclosed one when there is no active.
 	 *
-	 * 界面游标、`currentTask` 标题、TUI 主计划、`plan` 省略 taskId 时的落点都从这里取 —— 各自另行挑选
-	 * 就会出现「Current 是 A，步骤树却是 B 的」这种同屏各说各话。
+ *
+	 *  * The UI cursor, the `currentTask` title, the TUI main plan and where `plan` lands when taskId is omitted all read from here — picking
+	 *  * separately would reproduce the on-screen disagreement "Current is A while the step tree is B's".
 	 */
 	private bossCurrentRecord(): AssignedTaskRecord | undefined {
 		this.tasks.reloadAssignedTasks();
@@ -3604,7 +3626,7 @@ export class StewardRuntime {
 		return (bossActive ? extractTaskGoal(bossActive.text) : undefined) ?? this.planState.task;
 	}
 
-	/** 返回 Boss 当前主根任务的执行计划快照（供状态条与视图读取）；只认 Current，不借用其他根单的步骤。 */
+	/** /** Return the execution-plan snapshot of Boss's current main root task (read by the status bar and views); only Current counts, steps of other root tickets are never borrowed. */
 	bossActivePlan(): { taskId: string; plan: TaskPlanSnapshot } | undefined {
 		const bossTask = this.bossCurrentRecord();
 		return bossTask?.plan ? { taskId: bossTask.taskId, plan: bossTask.plan } : undefined;
@@ -3673,7 +3695,7 @@ export class StewardRuntime {
 
 	writeBoard(content: string): string {
 		const path = writeBoard(this.paths, content);
-		// 仅同步受根看板影响的成员（boss 直属成员 + 一级部门成员）；二级及以上子部门不直看根看板。
+		// // Sync only the members affected by the root board (boss's direct members + first-level department members); second-level and deeper sub-departments do not read the root board directly.
 		for (const member of Object.values(this.team.members)) {
 			const dept = departmentOf(member);
 			if (!dept || !parentOf(this.team, dept)) {
@@ -3690,7 +3712,7 @@ export class StewardRuntime {
 
 	writeDepartmentBoard(department: string, content: string): string {
 		const path = writeDepartmentBoard(this.paths, department, content);
-		// 仅同步本部门成员（本级正文，scope 生效）与直属子部门成员（上级大纲，lazyScope 搭便车）。
+		// // Sync only this department's members (the department body, scope in effect) and direct sub-department members (the superior outline, lazyScope piggybacked).
 		for (const member of Object.values(this.team.members)) {
 			const dept = departmentOf(member);
 			if (dept === department || (dept && parentOf(this.team, dept) === department)) {
@@ -3723,9 +3745,9 @@ export class StewardRuntime {
 	}
 
 	/**
-	 * 返回当前全部未结单的在途/待验收任务明细（持久化于 `tasks.json`，支持跨重启查看）。
-	 * 视图构建可传入本帧已读出的工作树分支映射，避免同一帧再次扫描工作树索引；
-	 * 不传时仍自行读取，保留其它调用方的现行为。
+	 *  * Return the details of all unclosed in-flight/awaiting-review tasks (persisted in `tasks.json`, viewable across restarts).
+	 *  * View construction may pass the worktree branch mapping already read in this frame, avoiding a second worktree index scan in the same frame;
+	 *  * when not passed it still reads on its own, preserving the current behaviour of other callers.
 	 */
 	inFlightTasks(worktreeBranches?: ReadonlyMap<string, string>): InFlightTaskRecord[] {
 		this.tasks.reloadAssignedTasks();
@@ -3796,17 +3818,17 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** 返回已持久化到本地的回合级 Token 追踪记录（默认合并轮转备份，旧 → 新顺序）。 */
+	/** /** Return the turn-level Token trace records persisted locally (rotation backups merged by default, oldest → newest). */
 	tokenTraces(limit?: number): TokenTraceRecord[] {
 		return readTokenTrace(this.paths, limit !== undefined ? { limit } : {});
 	}
 
-	/** 返回已持久化到本地的已结单/停止任务历史（最新在前）。 */
+	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */
 	taskHistory(limit = 200): TaskHistoryRecord[] {
 		return readTaskHistory(this.paths, limit).reverse();
 	}
 
-	/** 计算每个处于 waiting 状态的角色正在等待的目标成员名列表（供可视化视图弱提示与等待连线使用）。 */
+	/** /** Compute which target member names each role in `waiting` state is waiting on (for weak hints and wait edges in the visualization view). */
 	waitingTargetsMap(): Map<string, string[]> {
 		const out = new Map<string, string[]>();
 		if (this.bossLiveState === "waiting") {
@@ -3821,7 +3843,7 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** 等待检测和视图共用等待目标。显式 wait(all) 有余项时，范围外的工单和对话对象都不参与。 */
+	/** /** Wait targets shared by stall detection and the views. When an explicit wait(all) still has pending items, tickets and chat targets outside the scope do not participate. */
 	private waitTargetsOf(owner: string): string[] {
 		const targets = new Set<string>();
 		const barrier = this.waitBarriers.get(owner);
@@ -3853,7 +3875,7 @@ export class StewardRuntime {
 		try {
 			this.options.onViz?.(event);
 		} catch {
-			// 可视化回调异常不得干扰主任务流程。
+			// // An exception from the visualization callback must not disturb the main task flow.
 		}
 	}
 

@@ -83,7 +83,7 @@ import {
 	type WorktreeRecord,
 } from "./worktree.js";
 
-/** 检查正文中是否明确提到了某个编号/分支名（避免 t1 误命中 t10）。 */
+/** Whether the body explicitly mentions a given id/branch name (so t1 does not wrongly match t10). */
 function mentionsIdentifier(text: string, id: string): boolean {
 	if (!id) return false;
 	const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -91,67 +91,67 @@ function mentionsIdentifier(text: string, id: string): boolean {
 }
 
 /**
- * 这一轮的 pending 是否已经**真正就绪**：本轮的会话上下文已注入、隔离目录已切好。
+ * Whether this round's pending is **really ready**: this round's session context is injected and the isolated directory already switched.
  *
- * `started` 只代表「准备阶段开始跑」，它在切目录之前就置位；这一段窗口里往成员会话 insert 正文，
- * 会打进**还没切过去**的那一轮（主目录里跑到一半的回合）。所以正文只能在 `dirReady` 之后投递。
- * 字段只存内存、不落账本（`runtime-types.ts` 不在本轮改动范围，故用局部类型拓宽）。
+ * `started` only means "the preparation phase started running"; it is set before the directory switch, and inserting the body into the member session
+ * during that window lands in **the round that has not switched yet** (a turn running halfway in the main directory). So the body may only be delivered after `dirReady`.
+ * The field lives in memory only and is never persisted to the ledger (`runtime-types.ts` is outside this round's scope, hence a local widening type).
  */
 type PendingWithDir = QueuedTask & { dirReady?: boolean };
 
-/** 一次返工激活的计划：要么把正文并进已存在的未启动 pending，要么新建可恢复的返工 pending。 */
+/** Plan activated by one rework: either merge the body into an already existing unstarted pending, or create a new resumable rework pending. */
 type ReworkPlan = {
 	pending: QueuedTask;
-	/** 要交给成员的那份正文（`merge` 时是并进旧 pending 的合并正文，并进了活回合则是累加后的正文）。 */
+	/** The body to hand to the member (`merge` uses the merged body of the old pending; a merged live turn uses the accumulated body). */
 	prompt: string;
-	/** 隔离返工要切回的 worktree。 */
+	/** The worktree isolated rework must switch back to. */
 	wt?: WorktreeRecord;
-	/** 正文已经并进某条 pending（新建的那条或锁内重取的活 pending）：不再新建入队，只回写正文。 */
+	/** The body has been merged into some pending (the newly created one, or a live pending re-read inside the lock): nothing is enqueued anew, only the body is written back. */
 	merge: boolean;
-	/** 本轮只追加正文、置为 defer：账本不动，开跑的那一轮会从 `pending.reworkPrompt` 读到正文。 */
+	/** This round only appends the body and sets defer: the ledger is untouched, and the round that starts reads the body from `pending.reworkPrompt`. */
 	appendOnly: boolean;
-	/** 这条工单的报告路径（`queueTask` 失败时要用它回报）。 */
+	/** This ticket's report path (used to report back when `queueTask` fails). */
 	reportPath: string;
 };
 
 /**
- * 返工动作的判定结果：**锁内按当前行**决定到底是哪一种，锁外只执行内存/投递。
+ * Verdict of a rework action: **inside the lock** the current row decides which one it is; outside the lock only memory/delivery is executed.
  *
- * | 情形 | 判定 | 锁内动作 |
+ * | Situation | Verdict | Action inside the lock |
  * | --- | --- | --- |
- * | R1 全新返工 | `pending_review`（或可重派孤儿）且本进程没有它的 pending | state/reportedDone/generation/run 全写 |
- * | R2 待启动追加 | `pending_review`、pending 存在未启动、行有 run | 只 `run.reworkPrompt = 合并正文` |
- * | R2b 待启动但无 run | 同上但行没有 run | 只 `state=active`/`reportedDone=false`，不造 run |
- * | R3 原轮仍在跑（目录已就绪） | `pending_review`、pending 已启动且 `dirReady` | 只 state/reportedDone，generation/run 不动 |
- * | R4 隔离切目录 | `active` 且成员不在该 worktree | 无论本轮是否已开跑都写 `lastReworkText`；未启动的 pending 才对齐 generation/run，活回合的 run 一律不动 |
- * | 窗口（任意 kind） | pending 已 `started` 但还没 `dirReady`（见 `PendingWithDir`） | 正文累加进 `pending.reworkPrompt`，并落进 `run.reworkPrompt`（崩溃边界）；判 `defer`，不投递 |
- * | R5 原地追加 | `active` 且已在该跑的位置（或非隔离） | 锁内什么都不写，根本不进 mutate；投递成功后另起单事务以投递前快照为 CAS 基准补写 `lastReworkText`（锁忙/先登记冲突/换轮都不覆盖、不回滚投递，只写进回执附注） |
- * | R6 行没了/归属不符 | 锁内读不到行或 target/assigner 不符 | 不计入成功；全部落这里就 `ok:false` |
+ * | R1 Brand-new rework | `pending_review` (or a re-dispatchable orphan) and no pending for it in this process | write state/reportedDone/generation/run all |
+ * | R2 Pending-to-start append | `pending_review`, an unstarted pending exists, the row has a run | only `run.reworkPrompt = merged body` |
+ * | R2b Pending-to-start without run | same as above but the row has no run | only `state=active`/`reportedDone=false`, no run is created |
+ * | R3 Original round still running (directory ready) | `pending_review`, pending started and `dirReady` | only state/reportedDone, generation/run untouched |
+ * | R4 Isolated directory switch | `active` and the member is not in that worktree | write `lastReworkText` whether or not this round has started; only an unstarted pending aligns generation/run, a live turn's run is never touched |
+ * | Window (any kind) | pending is `started` but not yet `dirReady` (see `PendingWithDir`) | body accumulated into `pending.reworkPrompt`, and into `run.reworkPrompt` (crash boundary); verdict `defer`, no delivery |
+ * | R5 Append in place | `active` and already at the place that runs it (or not isolated) | nothing is written inside the lock, mutate is not even entered; after successful delivery a separate single transaction backfills `lastReworkText` with the pre-delivery snapshot as CAS base (lock busy / earlier registration conflict / turn switch never overwrites, never rolls back the delivery, only recorded as a receipt note) |
+ * | R6 Row gone / ownership mismatch | the row cannot be read inside the lock, or target/assigner mismatch | not counted as success; if everything lands here `ok:false` |
  */
 type ReworkKind = "R1" | "R2" | "R2b" | "R3" | "R4" | "R5" | "R6";
 /**
- * 锁外怎么把正文送到成员手里 —— 由锁内按「行状态 + pending 绑的目录 + 成员当前目录 + 就绪位」判定，不靠 kind 反推：
- * 判据只看「这条 pending 有没有驱动者、目录是否就绪」，与成员此刻在哪个目录无关（目录由 `reworkWorktree` 在开跑时自己切）：
- * `started` 但未 `dirReady` → `defer`（那一轮还在切目录/注入上下文，正文并进 `reworkPrompt` 由它开跑时读）；
- * `started` 且 `dirReady` → `join`（原轮已经在正确的目录里跑，正文只能 steer 进那个回合）；
- * `taskPromises.has(id)` → `defer`（已排了独立回合，开跑时会读 `pending.reworkPrompt`）；
- * `concurrentTasks.has(id)` 且有 pending → `join`（正文当初是靠 insert 进别人那一轮的，没人再读 `pending.reworkPrompt`，
- * 既不能 `defer` 也不能 `schedule`，否则丢正文或双执行）；
- * 其余（没有 pending，或 pending 没有任何驱动者）→ `schedule`（新建的 pending 必须靠 `startRework` 真入队）。
+ * How the body reaches the member outside the lock — decided inside the lock by "row state + directory the pending is bound to + the member's current directory + ready flag", never inferred from kind:
+ * the test only looks at "does this pending have a driver, is the directory ready", independent of which directory the member is in right now (the directory is switched by `reworkWorktree` when the round starts):
+ * `started` but not `dirReady` → `defer` (that round is still switching directories/injecting context, so the body is merged into `reworkPrompt` and read when it starts);
+ * `started` and `dirReady` → `join` (the original round is already running in the right directory, the body can only be steered into that turn);
+ * `taskPromises.has(id)` → `defer` (an independent turn is already queued and reads `pending.reworkPrompt` when it starts);
+ * `concurrentTasks.has(id)` with a pending → `join` (the body originally went into someone else's turn by insert, nobody reads `pending.reworkPrompt` again,
+ * so neither `defer` nor `schedule` is allowed, otherwise the body is lost or executed twice);
+ * everything else (no pending, or a pending without any driver) → `schedule` (a newly created pending must really be enqueued through `startRework`).
  */
 type ReworkDelivery = "schedule" | "join" | "defer";
 
-/** 判投递方式只需要的几件事实：都是「此刻内存里能看到的状态」，锁内锁外取法相同。 */
-/** `sendTalk` 一次投递里「没送到」的汇总：理由文案 + 涉及的 taskId。 */
+/** The few facts needed to decide the delivery mode: all "state visible in memory right now", read the same way inside the lock and outside it. */
+/** Summary of "not delivered" items within one `sendTalk` delivery: reason wording + the taskIds involved. */
 type DeliveryMisses = { reasons: string[]; ids: Set<string>; ledger: Map<string, AssignedTaskRecord> };
 
 const REWORK_OBSERVE_TIMEOUT_MS = 1_000;
 
 /**
- * update_task 对待验收工单的返工只做**边界观察**：返工正文/状态已落账本后，reworkTask 还可能卡在 [TASKS]
- * 推送或活动回合 insert（无确认回执，甚至永不返回）。这里只短期等它给出正常结论：
- * - 超时/拒绝只结束等待，不取消、不二次触发，也不会留下未处理的 rejection；
- * - 调用方按「契约已保存、返工结果未确认」回报，绝不把已落盘的契约判成整体失败。
+ * update_task only makes a **boundary observation** of the rework of a ticket awaiting review: after the rework body/state are persisted, reworkTask may still be stuck in the [TASKS]
+ * push or the live-turn insert (no acknowledgement receipt, possibly never returning). Here we only wait briefly for a normal verdict:
+ * - a timeout/refusal only ends the wait: nothing is cancelled, nothing is triggered twice, and no unhandled rejection is left behind;
+ * - the caller reports "contract saved, rework result unconfirmed", and never judges the already persisted contract as an overall failure.
  */
 type ReworkObservation =
 	| { status: "settled"; result: ReworkTaskResult }
@@ -203,27 +203,27 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 
 type DeliveryInput = {
 	pending?: PendingWithDir;
-	/** 这条 pending 已挂在独立回合上（`taskPromises` 有链）：它开跑时会读 `reworkPrompt`。 */
+	/** This pending is attached to an independent turn (`taskPromises` has a chain): it reads `reworkPrompt` when it starts. */
 	hasTaskPromise: boolean;
-	/** 这条 pending 的正文当初是 insert 进别人那一轮（`concurrentTasks` 有它）：没人会再读 `reworkPrompt`。 */
+	/** This pending's body originally went into someone else's turn by insert (`concurrentTasks` has it): nobody reads `reworkPrompt` again. */
 	hasConcurrent: boolean;
-	/** 隔离返工要切回的 worktree。 */
+	/** The worktree isolated rework must switch back to. */
 	wtPath?: string;
-	/** 成员此刻所在的目录（锁内必须重取）。 */
+	/** The directory the member is in right now (must be re-read inside the lock). */
 	memberDir?: string;
-	/** 这一轮（`pending`）的目录/上下文是否已经就绪。 */
+	/** Whether this round's (`pending`) directory/context is ready. */
 	dirReady: boolean;
 };
 
 /**
- * 正文该投到哪儿 —— **唯一判定入口**，锁内与锁外都调它，避免两处各写一份然后慢慢漂移。
+ * Where the body should be delivered — the **single decision entry**, called both inside and outside the lock, so the two cannot drift apart over time.
  *
- * - `pending` 已 `started`：那一轮正在跑。目录就绪 → 直接 `join` 进去；还没就绪（窗口，见 `PendingWithDir`）
- *   → `defer`：正文并进 `pending.reworkPrompt`，由它开跑时读进提示词，此刻投递会打进还没切过去的会话；
- * - 已排独立回合（`taskPromises`）→ `defer`，等它自己开跑；
- * - 正文当初靠 insert 驱动（`concurrentTasks`）→ 只能再 `join` 一条，既不能 `defer`（没人读正文）也不能 `schedule`（双执行）；
- * - 没有 pending 但成员不在该 worktree → `schedule`：要新起一轮来切目录；
- * - 其余有 pending → `schedule`（真入队），完全没有 pending → `join`（纯对话，正文直接送一条）。
+ * - `pending` already `started`: that round is running. Directory ready → `join` it directly; not ready yet (window, see `PendingWithDir`)
+ *   → `defer`: the body is merged into `pending.reworkPrompt` and read into the prompt when it starts; delivering now would land in a session that has not switched yet;
+ * - an independent turn is already queued (`taskPromises`) → `defer`, wait for it to start;
+ * - the body was originally driven by insert (`concurrentTasks`) → only one more `join` is possible, neither `defer` (nobody reads the body) nor `schedule` (double execution);
+ * - no pending but the member is not in that worktree → `schedule`: a new turn must be started to switch directories;
+ * - other cases with a pending → `schedule` (really enqueue); no pending at all → `join` (pure conversation, just send the body).
  */
 function decideDelivery(input: DeliveryInput): ReworkDelivery {
 	if (input.pending?.started !== undefined) return input.dirReady ? "join" : "defer";
@@ -233,22 +233,22 @@ function decideDelivery(input: DeliveryInput): ReworkDelivery {
 	return input.pending ? "schedule" : "join";
 }
 
-/** 窗口：这一轮已经 `started`，但目录/上下文还没就绪（正文只能并进 `reworkPrompt`）。 */
+/** Window: this round is already `started` but the directory/context is not ready (the body can only be merged into `reworkPrompt`). */
 function inStartupWindow(pending: PendingWithDir | undefined): boolean {
 	return pending?.started !== undefined && pending.dirReady !== true;
 }
 
 /**
- * 追加返工正文到 `reworkPrompt`：同一段要求在启动窗口内被换号/重试再次提交时保持幂等。
- * `reworkMessage` 是「[rework from x] (task id)\n正文」，重复提交的整段完全相同；
- * 已含本段就不再追加，否则那一轮开跑时会读到同一段要求两遍。
+ * Append rework body to `reworkPrompt`: idempotent when the same requirement is submitted again with a new id/retry inside the start window.
+ * `reworkMessage` is "[rework from x] (task id)\nbody"; a repeated submission is completely identical,
+ * so if this segment is already present it is not appended again, otherwise that round would read the same requirement twice when it starts.
  */
 function appendReworkPrompt(existing: string | undefined, message: string): string {
 	if (!existing) return message;
 	return existing.includes(message) ? existing : `${existing}\n\n${message}`;
 }
 
-/** 起跑/收尾时锁内发现这一行已不属于本次调度：抛给上层做统一静默收尾（不写报告、不投递、不推状态）。 */
+/** Raised when start/wrap-up finds inside the lock that this row no longer belongs to this dispatch: thrown to the caller for uniform silent wrap-up (no report, no delivery, no status push). */
 class OwnershipRefused extends Error {
 	readonly reason: string;
 
@@ -259,23 +259,23 @@ class OwnershipRefused extends Error {
 	}
 }
 
-/** 调度起跑窗口允许的行状态：write 任务排队时是 `queued`，其余是 `active`。 */
+/** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
 const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
 /**
- * `getTaskText` 显式 taskId 未命中时回执的唯一前缀。
+ * Sole prefix of a `getTaskText` receipt when an explicit taskId does not match.
  *
- * 工具入口（`src/tools/boss/get-task.ts`）据此把回执标为失败态（`isError`）：
- * 只有纯文本「找不到任务」而没有错误标记时，模型会把查不到当成成功返回。
+ * The tool entry (`src/tools/boss/get-task.ts`) marks the receipt as failed (`isError`) based on it:
+ * with plain text "task not found" and no error flag, the model treats a miss as a successful return.
  */
 export const TASK_NOT_FOUND_PREFIX = "Task not found: ";
 /**
- * 账本文件存在但读不出来时 `getTaskText` 回执的前缀。
+ * Prefix of the `getTaskText` receipt when the ledger file exists but cannot be read.
  *
- * 工具入口（`src/tools/boss/get-task.ts`）据此标 `isError`：读坏绝不能伪装成
- * 「没有任务」或「找不到任务」，否则模型会以为账本是空的。
+ * The tool entry (`src/tools/boss/get-task.ts`) marks `isError` based on it: an unreadable ledger must never masquerade as
+ * "no tasks" or "task not found", otherwise the model believes the ledger is empty.
  */
 export const TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
-/** 收尾窗口允许的行状态：成员已 `report(done)` 会把行翻成 `pending_review`，那也是本次回合的合法终态。 */
+/** Row states allowed in a wrap-up window: a member calling `report(done)` flips the row to `pending_review`, which is also a legal end state for this turn. */
 const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
 type ReworkOutcome = {
@@ -286,7 +286,7 @@ type ReworkOutcome = {
 	why?: string;
 };
 
-/** 把未落盘的英文 reason 翻成人话：调用方看到的必须是能行动的结论，不是裸码。 */
+/** Translate an unpersisted English reason into human wording: the caller must see an actionable conclusion, not a bare code. */
 function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string {
 	switch (reason) {
 		case "busy":
@@ -301,11 +301,11 @@ function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string 
 }
 
 /**
- * R5 投递后账本补写的结局。
+ * Outcome of the R5 post-delivery ledger backfill.
  *
- * `registered`/`unchanged` 是已登记；`conflict` 表示同一工单另一条已接受投递先登记（本条不覆盖）；
- * `stale` 表示工单已换轮/状态或归属已变；`unpersisted` 表示事务没落盘（锁忙/读坏/写坏）。
- * 无论哪种，成员都已经收到了正文——调用者必须知道「已送达但哪类补写没登记」。
+ * `registered`/`unchanged` are registered; `conflict` means another accepted delivery for the same ticket registered first (this one does not overwrite);
+ * `stale` means the ticket switched turn/state or its ownership changed; `unpersisted` means the transaction was not persisted (lock busy / read failure / write failure).
+ * In every case the member already received the body — the caller must know "delivered, but which kind of backfill was not registered".
  */
 type AcceptedReworkPersist =
 	| { status: "registered" }
@@ -314,12 +314,12 @@ type AcceptedReworkPersist =
 	| { status: "stale" }
 	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
 
-/** 这一轮在途回合的稳定身份：复用账本里已有的 run 快照（无 run 时只能靠旧正文 CAS 防陈旧覆盖）。 */
+/** Stable identity of this round's in-flight turn: reuse the run snapshot already in the ledger (without a run only an old-body CAS prevents stale overwrites). */
 type ReworkRoundIdentity = string;
 
 /**
- * 工单的可变归属指纹（投递前快照 → 补写时比对）：换派活人、换部门、换目标或 run 发送人都算归属已变。
- * 只收账本里实际会变的字段，不引入新字段；JSON 数组只作等值比对，不落盘。
+ * The ticket's mutable ownership fingerprint (pre-delivery snapshot → compared at backfill time): a changed assigner, department, target or run sender all count as changed ownership.
+ * Only fields that actually change in the ledger are collected, no new fields are introduced; JSON arrays are only compared for equality and never persisted.
  */
 function reworkOwnerOf(rec: AssignedTaskRecord): string {
 	return JSON.stringify([
@@ -338,9 +338,9 @@ function reworkRoundIdentityOf(rec: AssignedTaskRecord): ReworkRoundIdentity {
 }
 
 /**
- * 结单阶段 1 快照 → 阶段 2 锁内复核用的行指纹（只收会随另一前台动作变化的字段）：
- * 另一前台 `rework_task` 刚把这行重激活（state/run/返工正文变）或成员在该窗口又交了一版报告时，
- * 本前台的删除依据已过期；指纹不等即放弃结单，绝不用旧快照删掉别人刚重激活的行。
+ * Row fingerprint from the finish stage 1 snapshot → in-lock recheck in stage 2 (only fields another foreground action can change):
+ * when another foreground's `rework_task` just reactivated this row (state/run/rework body changed) or the member submitted another report in that window,
+ * this foreground's deletion basis is stale; when the fingerprints differ, finish is abandoned, and an old snapshot never deletes a row someone just reactivated.
  */
 function finishRowFingerprint(rec: AssignedTaskRecord): string {
 	return JSON.stringify([
@@ -352,7 +352,7 @@ function finishRowFingerprint(rec: AssignedTaskRecord): string {
 	]);
 }
 
-/** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
+/** R5 backfill outcome → receipt note: delivery succeeded, but the caller must see which kind of ledger backfill was not registered. */
 function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred = false): string {
 	const deliveredLabel = deferred ? "body merged into the pending run" : "body delivered";
 	switch (result.status) {
@@ -371,7 +371,7 @@ function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred =
 	}
 }
 
-/** Linux 下僵尸进程（Z/X）已结束运行但 `kill(pid, 0)` 仍返回 0，按已退出判定。 */
+/** A Linux zombie process (Z/X) has finished running yet `kill(pid, 0)` still returns 0, so it is judged as exited. */
 function isLinuxZombieProcess(pid: number): boolean {
 	if (process.platform !== "linux") return false;
 	try {
@@ -386,13 +386,13 @@ function isLinuxZombieProcess(pid: number): boolean {
 }
 
 /**
- * claim 认领者的存活判定。
+ * Liveness check of a claim's owner.
  *
- * - 同进程且带 `ownerInstanceId`：本实例自身不在 `keep` 里的残留（`selfInstanceId` 命中）或已停机实例 → 按已结束清理；
- *   同进程另一仍在运行的实例 → 视为活着，严禁误清。
- * - 同进程但不带 `ownerInstanceId`（旧账本或手工固件）：保守按活着保留。
- * - 跨进程：`kill(pid, 0)` 仍能命中（含 `EPERM`）且非 Linux 僵尸态 → 视为活着；`ESRCH` 或僵尸态视为已退出。
- * - 缺少合法 `ownerPid` 的旧记录按旧语义当孤儿清理。
+ * - Same process with `ownerInstanceId`: leftovers of this instance itself that are not in `keep` (`selfInstanceId` match), or stopped instances → cleaned up as finished;
+ *   another instance in the same process that is still alive → treated as alive, never cleaned up by mistake.
+ * - Same process without `ownerInstanceId` (old ledger or a hand-made fixture): conservatively kept as alive.
+ * - Cross-process: `kill(pid, 0)` still hits (including `EPERM`) and it is not a Linux zombie → treated as alive; `ESRCH` or a zombie state counts as exited.
+ * - Old records lacking a valid `ownerPid` are cleaned up as orphans under the old semantics.
  */
 function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: string): boolean {
 	const pid = claim?.ownerPid;
@@ -411,19 +411,19 @@ function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: stri
 }
 
 /**
- * 任务生命周期与执行引擎控制器：
- * - 持久化统一未结单任务账本（`tasks.json` v2，跨前台按锁读改写）
- * - 建单（含非写并行防死锁）、返工重绑 worktree、取消中止、结单
- * - 三阶段执行管道（工作区准备 → 触发拼装 → 结算落盘与兜底回执）
+ * Task lifecycle and execution-engine controller:
+ * - persists the unified open-tasks ledger (`tasks.json` v2, read-modify-write per lock across foregrounds)
+ * - ticket creation (including non-write parallelism that avoids deadlock), rework worktree rebinding, cancel/abort, finish
+ * - the three-stage execution pipeline (workspace preparation → trigger assembly → settlement persistence and fallback receipt)
  */
 export class TaskController {
 	private readonly host: RuntimeHost;
 	/**
-	 * 成员最近一次因超时被中止的脱敏现场（仅驻留内存，按 generation 隔离）。
-	 * 下一次给同一成员派新单或打回返工时自动附带一次，避免成员只见到 `Command aborted` 而原样重跑死锁命令。
+	 * The sanitized scene of a member's most recent timeout abort (memory only, isolated by generation).
+	 * It is attached automatically once on the next new dispatch or rework to the same member, so the member does not see only `Command aborted` and re-run the deadlocking command verbatim.
 	 */
 	private lastTimeoutByMember = new Map<string, { taskId: string; generation: number; error: string; detail: string }>();
-	/** 同进程防重入结单集合：两阶段结单（先停回合再删活账本）期间拦住同任务并发二次 finish_task。 */
+	/** Same-process finish re-entry set: blocks a concurrent second finish_task for the same task during two-phase finish (stop the turn first, then delete the live ledger row). */
 	private readonly finishingTasks = new Set<string>();
 
 	constructor(host: RuntimeHost) {
@@ -435,11 +435,11 @@ export class TaskController {
 	}
 
 	/**
-	 * 把成员当前账本里仍处于活跃执行态（`state === "active"` 且未 `reportedDone`）的同代工单补齐到
-	 * `usageTracker.active` 分摊集，防止 pause/resume、重载或单条返工重激活后，其余并行活跃单被漏记成 0。
+	 * Backfill this member's same-generation tickets still in an active execution state (`state === "active"` and not `reportedDone`)
+	 * into the `usageTracker.active` apportionment set, so that after pause/resume, a reload or a single rework reactivation the other parallel active tickets are not recorded as 0.
 	 *
-	 * - 非写角色（manager/reviewer/planner）：同回合并行可见所有活跃单，始终补齐全部缺失的活跃兄弟单；
-	 * - 写角色（worker）：串行执行，仅在当前尚无任何活跃桶（如崩溃/暂停后经 talkOnly 或首条用量唤醒）时补齐。
+	 * - Non-writing roles (manager/reviewer/planner): all active tickets are visible in parallel in the same turn, so always backfill every missing active sibling ticket;
+	 * - Writing roles (worker): serial execution, so backfill only when there is still no active bucket (e.g. woken by talkOnly or the first usage after a crash/pause).
 	 */
 	ensureActiveUsageBuckets(
 		memberName: string,
@@ -480,14 +480,14 @@ export class TaskController {
 	}
 
 	/**
-	 * 跨前台安全变更统一任务账本（`tasks.json` v2）：拿项目锁后读盘→局部变更→原子写盘→同步本进程内存。
+	 * Safe cross-foreground change of the unified task ledger (`tasks.json` v2): take the project lock, read from disk → local change → atomic write → sync this process's memory.
 	 *
-	 * 账本没落盘时的两种语义（见 `TaskStore.mutate`）：
-	 * - `strict: true`：抛 `TaskLedgerUnpersistedError`（调用方必须处理，如建单/结单/回滚删除）；
-	 * - 非 strict：不抛，打一条 `onWarning` 并返回 `{ applied: false, reason }` —— 这些调用点几乎都在
-	 *   成员进程与回执的 async 主流程里，抛出去会打断派活/交卷主链。
+	 * Two semantics when the ledger is not persisted (see `TaskStore.mutate`):
+	 * - `strict: true`: throw `TaskLedgerUnpersistedError` (the caller must handle it, e.g. create/finish/rollback delete);
+	 * - non-strict: do not throw, emit an `onWarning` and return `{ applied: false, reason }` — these call sites are almost all in the
+	 *   async main flow of member processes and receipts, where throwing would break the dispatch/submission main chain.
 	 *
-	 * 返回 `TaskStoreMutation<T>`：`applied: false` 表示这次变更**没有落盘**，调用方不得当成功用。
+	 * Returns `TaskStoreMutation<T>`: `applied: false` means this change was **not persisted**, and the caller must not treat it as success.
 	 */
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
@@ -505,10 +505,10 @@ export class TaskController {
 	}
 
 	/**
-	 * 任务被强停、取消或异常早退时的统一等待收口：
-	 * - `mode="all"`（有 `waitBarrier`）：从屏障 `remaining` 摘除对应 `taskId`，全部收口时立刻释放；
-	 * - `mode="any"`（无屏障，策略 A1）：只要派活人当前处于 `waiting`（且非暂停/停活/本人主动取消），
-	 *   立刻发系统通知唤醒，避免空等满 1 小时兜底。
+	 * Unified wait wrap-up when a task is force-stopped, cancelled or exits early with an error:
+	 * - `mode="all"` (with a `waitBarrier`): remove the matching `taskId` from the barrier's `remaining`, and release immediately once everything is wrapped up;
+	 * - `mode="any"` (no barrier, strategy A1): as long as the dispatcher is currently `waiting` (and not paused/stopped, and not cancelled by the person themselves),
+	 *   send a system notification wake-up at once, instead of idling up to the 1-hour fallback.
 	 */
 	private notifyWaitersTaskEnded(
 		items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>,
@@ -523,7 +523,7 @@ export class TaskController {
 		const ids = new Set(items.map((item) => item.taskId));
 		const wokenOwners = new Set<string>();
 		const barrierOwners = new Set<string>();
-		// 1) mode="all" 屏障必须照既有语义结算（含 paused 成员经 releaseBarrierEntry → deliverMemberDirect 转交接簿）。
+		// 1) The mode="all" barrier must settle under the existing semantics (including paused members going through releaseBarrierEntry → deliverMemberDirect into the handover ledger).
 		for (const entry of this.host.waitBarriers.settle(ids, options.kind)) {
 			barrierOwners.add(entry.owner);
 			if (options.skipBarrierOwners?.has(entry.owner)) continue;
@@ -531,7 +531,7 @@ export class TaskController {
 			wokenOwners.add(entry.owner);
 		}
 		if (this.host.isPaused) return;
-		// 2) mode="any"（策略 A1）：对当前正处于 waiting 且无活跃屏障的派活人，按派活人合并后立刻唤醒。
+		// 2) mode="any" (strategy A1): for dispatchers currently in waiting without an active barrier, merge per dispatcher and wake immediately.
 		const byAssigner = new Map<string, Array<{ taskId: string; target: string }>>();
 		for (const item of items) {
 			const owner = item.assigner ?? "boss";
@@ -592,8 +592,8 @@ export class TaskController {
 	}
 
 	/**
-	 * 暂停用停活：摘掉 pending / concurrentTasks 身份并 abort 信号，但**不动** `tasks.json`、
-	 * `assigned-tasks.json` 与 `waitBarriers`（不发「任务已取消」通知，保留状态供 `resumeWork` 恢复）。
+	 * Pause via stop-work: drop the pending / concurrentTasks identity and abort the signal, but **do not touch** `tasks.json`,
+	 * `assigned-tasks.json` or `waitBarriers` (no "task cancelled" notice; keep the state so `resumeWork` can restore it).
 	 */
 	pausePendingTasks(taskIds: ReadonlySet<string>): Promise<void>[] {
 		const promises: Promise<void>[] = [];
@@ -611,17 +611,17 @@ export class TaskController {
 	}
 
 	/**
-	 * 只掐「结果通道」：**摘掉 pending 身份 + abort 信号 + 取消通知**，账本一个字不动。
+	 * Cut only the "result channel": **drop the pending identity + abort the signal + cancellation notice**, not a single word of the ledger changes.
 	 *
-	 * 与 `cancelTasks` 的区别在匹配键：这里按 **taskId** 精确，而不是按 `task.target` 名字匹配 ——
-	 * 停活窗口里同名新代已经登记的 pending 绝不能被按名字波及。
-	 * 为什么要连同 `pending` 身份一起摘：`queueTask` 里 `pending.set(taskId, pending)` 与
-	 * `.then(() => this.executeTaskBody(taskId, pending, reportPath))` 捕获的是**同一个引用**，
-	 * 而 `executeTaskBody` 开头 `const { target, cancellation } = pending;` 是惰性解构 ——
-	 * 只 abort 信号、把旧对象留在 `pending` 里，复核失败后再在旧对象上换新 `AbortController`，
-	 * 尚未开跑的已排队回合会在恢复后读到新 controller、`active()` 变真，**旧回合复活**。
-	 * 所以这里就把旧身份摘干净（旧回合下次 checkpoint 必因 `pending.get(taskId) !== pending` 退出），
-	 * 复核失败时由 `recoverQuiesced` 用**新对象**重新排队。
+	 * The difference from `cancelTasks` is the match key: here it is precise by **taskId** rather than `task.target`'s name —
+	 * a same-name new generation already registered in pending during the stop window must never be hit by name.
+	 * Why the `pending` identity is dropped too: in `queueTask`, `pending.set(taskId, pending)` and
+	 * `.then(() => this.executeTaskBody(taskId, pending, reportPath))` capture **the same reference**, and
+	 * `executeTaskBody`'s opening `const { target, cancellation } = pending;` destructures lazily —
+	 * if only the signal is aborted and the old object is left in `pending`, a later recovery puts a new `AbortController` on the old object,
+	 * the queued turn that has not started yet reads the new controller after resume, `active()` becomes true, and **the old turn revives**.
+	 * So the old identity is cleaned out here (the old turn's next checkpoint necessarily exits on `pending.get(taskId) !== pending`),
+	 * and on recovery failure `recoverQuiesced` re-queues with a **new object**.
 	 */
 	quiesceTasks(taskIds: ReadonlySet<string>): number {
 		let cancelled = 0;
@@ -649,36 +649,36 @@ export class TaskController {
 	}
 
 	/**
-	 * 复核失败：把早段掐灭的**同代**任务恢复成可继续处理的样子（新代一律不接管）。
+	 * Recovery failure: restore the same-generation tasks extinguished in the early phase to a resumable shape (a new generation never takes over).
 	 *
-	 * 入参两个都是**最新**口径，不是停活前的快照：
-	 * - `quiesced` 是停活前抓的条目引用快照。abort 成功后回合收尾会把条目从 `pending` 摘掉
-	 *   （`queueTask` 的 finally），光有 taskId 放不回去，必须靠这份引用 `set` 回 map。
-	 * - `generations` 是**当前磁盘花名册**的代次（调用方 reload 后传入），不是停活前拍的：
-	 *   停活窗口里成员可能已被重招成新代、被暂离或改部门，按旧快照恢复等于复活别人已经作废的活。
-	 *   成员已不在最新花名册（`get` 拿不到）一律不恢复。
-	 * 信号复位与重新排队只发生在「同代」分支，且**必须走 `queueTask`**：
-	 * - 原地换 `cancellation`（`task.cancellation = new AbortController()`）是**假复活**——
-	 *   `executeTaskBody` 在入口就把 `const { cancellation } = pending` 解构走了，换控制器改不到它手里那份，
-	 *   旧回合下次 checkpoint 仍按「已 abort」退出；而 `pending` 里换成新信号的对象又没有任何 promise 驱动，
-	 *   账本永远是 `active`、进程里永远不跑，就是僵尸。
-	 * - 所以先把旧身份从 `pending`/`concurrentTasks` 摘掉（让仍在跑的旧回合立刻失去凭证、安静退出），
-	 *   再用**新任务身份**（新对象 + 新 `AbortController` + `resuming: true`）真调 `queueTask`，
-	 *   由它重新 `pending.set`、接在该成员既有队尾之后真的再跑一遍。
-	 *   `resuming: true` 让 `prepareTaskWorkspace` 走「恢复已有 worktree」那条路径，与 `resumeTasks` 同一形状。
+	 * Both inputs are **latest** values, not the pre-stop snapshot:
+	 * - `quiesced` is the entry-reference snapshot taken before stopping. After a successful abort the turn wrap-up removes the entry from `pending`
+	 *   (`queueTask`'s finally), so a taskId alone cannot put it back; this reference must be `set` back into the map.
+	 * - `generations` are the generations of the **current on-disk roster** (passed in by the caller after reload), not captured before stopping:
+	 *   during the stop window a member may have been re-hired as a new generation, paused or moved to another department, and restoring from an old snapshot would revive work someone already voided.
+	 *   A member no longer in the latest roster (`get` misses) is never restored.
+	 * Signal reset and re-queueing only happen on the "same generation" branch, and **must go through `queueTask`**:
+	 * - swapping `cancellation` in place (`task.cancellation = new AbortController()`) is a **fake revival** —
+	 *   `executeTaskBody` destructures `const { cancellation } = pending` at its entry, so swapping the controller does not reach that copy,
+	 *   the old turn still exits as "aborted" at its next checkpoint; and the object in `pending` with the new signal has no promise driving it,
+	 *   so the ledger stays `active` forever while nothing runs in the process — a zombie.
+	 * - So the old identity is first removed from `pending`/`concurrentTasks` (so the still-running old turn loses its credential immediately and exits quietly),
+	 *   then `queueTask` is really called with a **new task identity** (new object + new `AbortController` + `resuming: true`),
+	 *   which re-`set`s `pending` and really runs it once more behind the member's existing queue tail.
+	 *   `resuming: true` makes `prepareTaskWorkspace` take the "restore an existing worktree" path, the same shape as `resumeTasks`.
 	 */
 	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number {
 		let resumed = 0;
 		for (const [taskId, task] of quiesced) {
 			const current = this.host.pending.get(taskId);
-			// 已被别的对象顶替：不抢（那可能是停活窗口里的新代或别人重新排的队）。
+			// Already replaced by another object: do not grab it (it may be a new generation from the stop window or someone else's re-queue).
 			if (current && current !== task) continue;
 			const generation = generations.get(task.target);
 			const sameGeneration = generation !== undefined && (task.generation === undefined || task.generation === generation);
 			const ours = current === task;
 			if (ours) {
-				// 旧身份一律摘掉：异代是不接管（这批活属于已被替换/暂离的那一代），
-				// 同代是为了让 `queueTask` 用新身份重新挂上，别留下「无 promise 驱动」的僵尸。
+				// The old identity is always removed: a different generation is not taken over (these tasks belong to the generation that was replaced/paused),
+				// and for the same generation it is so that `queueTask` can attach a new identity, leaving no "no promise driving it" zombie.
 				this.host.pending.delete(taskId);
 				this.host.concurrentTasks.delete(taskId);
 			}
@@ -694,8 +694,8 @@ export class TaskController {
 	}
 
 	/**
-	 * 纯对话消息原语（不改工单状态、不重激活 pending_review、不挂 worktree、不入返工队列）。
-	 * 打回返工请显式调用 `reworkTask(from, taskId, text)`。
+	 * Pure conversation message primitive (does not change ticket state, does not reactivate pending_review, does not attach a worktree, does not enter the rework queue).
+	 * To send work back for rework call `reworkTask(from, taskId, text)` explicitly.
 	 */
 	async sendTalk(
 		from: string,
@@ -827,15 +827,15 @@ export class TaskController {
 	}
 
 	/**
-	 * merge/窗口分支只追加正文、不新建 run 快照时，在事务内补一份「这次返工开始前的报告基线」。
+	 * When the merge/window branch only appends the body and creates no run snapshot, backfill inside the transaction a "report baseline from before this rework started".
 	 *
-	 * `isTaskReportSettled` 对带 `reworkPrompt` 的行要求 `priorReportKey` 才能判结算；缺基线时只要报告文件
-	 * 存在就会被永远判成「未结算」→ `readTasks` 保留它、`resumeTasks` 每次重启重跑（误恢复）。
-	 * 只在字段为空时补，已有基线（含部分追加前的原有凭据）一字不动；本次返工还没写过报告时补 `"missing"`，
-	 * 等它真正写出新报告后 stat 必然不同，恰好结算一次。
+	 * `isTaskReportSettled` requires `priorReportKey` on rows carrying a `reworkPrompt` in order to judge settlement; without a baseline, as soon as the report file
+	 * exists it would forever be judged "unsettled" → `readTasks` keeps it and `resumeTasks` re-runs it on every restart (a false recovery).
+	 * It is filled only when the field is empty; an existing baseline (including the original credential from before a partial append) is left untouched; when this rework has not written a report yet it is set to `"missing"`,
+	 * and once the new report is really written its stat is necessarily different, so it settles exactly once.
 	 *
-	 * 只动事务内的账本副本；内存里活 `pending` 的基线由调用方在账本确认落盘后再继承（见 reworkTask），
-	 * 避免写盘失败/重试时提前污染这一轮的凭据。
+	 * Only the ledger copy inside the transaction is touched; the baseline of the live in-memory `pending` is inherited by the caller only after the ledger is confirmed persisted (see reworkTask),
+	 * so a failed write or retry cannot pollute this round's credential early.
 	 */
 	private backfillPriorReportKey(rec: AssignedTaskRecord): void {
 		const key = reportStatKey(rec.reportPath ?? reportFile(this.host.paths, rec.taskId));
@@ -843,12 +843,12 @@ export class TaskController {
 	}
 
 	/**
-	 * R5 原地追加投递成功后补持久化最新返工正文（独立单事务，不参与投递闸门）。
+	 * After a successful R5 in-place delivery, persist the latest rework body (an independent single transaction, not part of the delivery gate).
 	 *
-	 * 投递已经成功，所以任何一类补写失败都不能回滚、不能重发；返回值必须把「哪类没登记」带回回执。
-	 * CAS 同时校验工单行、同一轮 run 身份与旧正文：并发打回/换轮/结单时放弃写入，并以已登记文本报告冲突，
-	 * 绝不用陈旧正文覆盖别人刚登记的新要求。不引入全局序号，也不跨 await 持锁：没有可靠全序时
-	 * 以「先成功登记」的那条为准。
+	 * Delivery has already succeeded, so any kind of backfill failure must neither roll back nor resend; the return value must bring "which kind was not registered" back into the receipt.
+	 * The CAS checks the ticket row, the same-round run identity and the old body at once: on concurrent rework / turn switch / finish it abandons the write and reports the conflict with the registered text,
+	 * never overwriting someone's freshly registered requirement with a stale body. No global sequence number is introduced and the lock is never held across an await: without a reliable total order,
+	 * the one that registered first wins.
 	 */
 	private persistAcceptedReworkText(
 		taskId: string,
@@ -862,11 +862,11 @@ export class TaskController {
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
 				if (!rec || rec.target !== target || rec.state !== "active") return { status: "stale" };
-				// 归属必须按「投递前」快照比对：投递等待期部长迁移会改派活人/部门/run 发送人，
-				// 此时仍声称 registered 等于把新归属的登记算到旧派活人头上。
+				// Ownership must be compared against the "pre-delivery" snapshot: during the delivery wait a manager migration can change the assigner/department/run sender,
+				// and still claiming registered would book the new ownership's registration onto the old dispatcher.
 				if (owner !== undefined && reworkOwnerOf(rec) !== owner) return { status: "stale" };
 				if (reworkRoundIdentityOf(rec) !== round) return { status: "stale" };
-				// 同文也不得事务外早退：等待期别人可能已写进不同正文，必须进事务按旧值 CAS 再判一次。
+				// Identical text must not short-circuit outside the transaction either: during the wait someone may have written different text, so the transaction must re-check with the CAS on the old value.
 				if (rec.lastReworkText === text) return { status: "unchanged" };
 				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
 				rec.lastReworkText = text;
@@ -879,9 +879,9 @@ export class TaskController {
 	}
 
 	/**
-	 * 显式工单打回返工原语：
-	 * 按指定 `taskId` 执行事务性账本激活（R1～R6）、隔离 worktree 重挂与投递调度；
-	 * 彻底与 `sendTalk` 解耦，避免纯对话误触发重跑或靠正文猜测意图。
+	 * Explicit ticket rework primitive:
+	 * performs the transactional ledger activation (R1–R6), the isolated worktree rebinding and the delivery scheduling for the given `taskId`;
+	 * fully decoupled from `sendTalk`, so pure conversation cannot accidentally trigger a re-run or guess intent from the body.
 	 */
 	async reworkTask(
 		from: string,
@@ -943,8 +943,8 @@ export class TaskController {
 		const wtRecord = this.host.worktreeOf(taskId);
 		const wt = wtRecord && existsSync(wtRecord.path) ? wtRecord : undefined;
 
-		// 存量孤儿：账本 `state` 停在 active，但它背后那一个回合其实已经失败收尾了。
-		// 三段同时成立才算孤儿：报告是 `failed`、本进程没有它的在途登记、tasks.json 里没有它的未结条目。
+		// Legacy orphan: the ledger `state` sits at active, but the turn behind it has actually already failed and wrapped up.
+		// It is an orphan only when all three hold: the report is `failed`, this process has no in-flight registration for it, and tasks.json has no open entry for it.
 		let isFailedOrphan = false;
 		if (initialRec.state === "active" && !this.host.pending.has(taskId)) {
 			try {
@@ -954,7 +954,7 @@ export class TaskController {
 					if (digest.status === "failed") isFailedOrphan = true;
 				}
 			} catch {
-				// 读不到账本/报告时一律不判孤儿：宁可稍后重试，也不把可能仍在跑的活重新排队。
+				// When the ledger/report cannot be read it is never judged an orphan: better to retry later than to re-queue work that may still be running.
 			}
 		}
 
@@ -987,7 +987,7 @@ export class TaskController {
 				undefined,
 				rec.readOnly === true,
 			);
-			// 保留原工单登记的派活部门，防止前部长降职或跨部调任后 newPendingTask 按当前花名册丢掉 assignerDepartment。
+			// Keep the dispatching department recorded on the original ticket, so that after a former manager is demoted or transferred across departments newPendingTask does not drop assignerDepartment based on the current roster.
 			if (rec.assignerDepartment) reworkPending.assignerDepartment = rec.assignerDepartment;
 			reworkPending.reworkPrompt = reworkMessage;
 			if (wt) reworkPending.reworkWorktree = wt;
@@ -1023,10 +1023,10 @@ export class TaskController {
 			this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
 		}
 
-		// 一次锁内判定 + 持久化：激活返工所需的 `active`/`reportedDone`/`generation`/`run`（含 `priorReportKey`）
-		// 必须与「这条返工要跑什么」写在同一个账本事务里，落盘成功之后才发消息、才挂内存队列。
-		// 复用既有隔离目录的登记必须在目录共享锁内完成（见 `withReusedWorktree`）：否则 prune 的独占锁
-		// 清理能落在「账本快照之后、本次登记落盘之前」，用旧快照把刚复用的目录删掉。
+		// One decision plus persistence inside the lock: the `active`/`reportedDone`/`generation`/`run` (including `priorReportKey`) needed to activate the rework
+		// must be written in the same ledger transaction as "what this rework is going to run"; messages are only sent and the in-memory queue only attached after the write succeeds.
+		// Registering reuse of an existing isolated directory must happen inside the directory share lock (see `withReusedWorktree`): otherwise prune's exclusive lock
+		// cleanup can land between "ledger snapshot" and "this registration persisted" and delete the freshly reused directory based on an old snapshot.
 		let persistedReworkText = false;
 		const writeMutation = () =>
 			this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
@@ -1038,12 +1038,12 @@ export class TaskController {
 					if (rec.target !== target.name || !this.canReworkRow(from, rec, true)) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "mismatch" };
 					}
-					// 执行凭据：无 sessionId 的返工登记写不出 `run`（`toStoredTask` 只读 sessionId 行），
-					// 用账本上的目录认领代替，让 prune / merge / drop 看见这份活仍占着原隔离目录。
-					// 清理条件与 `run` 完全一致：交卷/失败/停止/结单/恢复清理时由 `clearTaskRun` 删除；
-					// 有 sessionId 的登记仍以 `run` 为凭据，不写认领。
+					// Execution credential: a rework registration without a sessionId cannot write `run` (`toStoredTask` only reads rows with sessionId),
+					// so the ledger's directory claim is used instead, letting prune / merge / drop see that this work still holds the original isolated directory.
+					// Cleanup conditions are exactly the same as `run`: cleared by `clearTaskRun` on submit/failure/stop/finish/recovery cleanup;
+					// registrations with a sessionId still use `run` as the credential and write no claim.
 					if (sessionId) delete rec.worktreeClaim;
-					// 认领带 owner pid 与本进程实例 id：跨进程与同进程切会话恢复都靠它们判活。
+					// The claim carries an owner pid and this process's instance id: cross-process and same-process session-switch recovery both rely on them to judge liveness.
 					else if (plan.wt && !rec.run) {
 						rec.worktreeClaim = {
 							path: plan.wt.path,
@@ -1055,9 +1055,9 @@ export class TaskController {
 					const pending = this.host.pending.get(taskId) as PendingWithDir | undefined;
 					const started = pending?.started !== undefined;
 					const dirReady = pending?.dirReady === true;
-					// 同一成员还有在跑的回合时，隔离返工只能接在队尾：这一格必须落 `queued`，
-					// 否则账本会在成员仍停留在 B 的 worktree 时就宣称 A 已 active（rework/update 入口随之谎报）。
-					// 只认隔离返工（`plan.wt`/`reworkWorktree`）：非隔离走 insert 搭车，没有可还原状态的排队回合。
+					// While the same member still has a running turn, isolated rework can only join the queue tail: this cell must land as `queued`,
+					// otherwise the ledger would declare A active while the member still sits in B's worktree (and the rework/update entry points would repeat the lie).
+					// Only isolated rework counts (`plan.wt`/`reworkWorktree`): non-isolated goes through insert piggybacking, with no queue round whose state could be restored.
 					const isolatedQueue = plan.wt !== undefined || pending?.reworkWorktree !== undefined;
 					const queuedBehind = isolatedQueue && !started && this.host.taskQueues.has(target.name);
 					const activeOrphan = rec.state === "active" && isFailedOrphan && !pending;
@@ -1142,7 +1142,7 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (rec.state === "active" && plan.wt && memberDirInLock !== plan.wt.path) {
-						// 返工指令要等前一条活收尾才轮到，账本不能提前把它写成 active。
+						// The rework instruction only gets its turn after the previous work wraps up; the ledger must not write it as active ahead of that.
 						if (queuedBehind) {
 							rec.state = "queued";
 							markDirty();
@@ -1152,8 +1152,8 @@ export class TaskController {
 							plan.pending = live;
 							if (live.started === undefined) plan.merge = true;
 						}
-						// 无论那一轮是否已经开跑，最新返工要求都要与本次激活写在同一个账本事务里；
-						// 已开跑时只追加正文、不碰 generation/run（活回合的凭据属于它自己）。
+						// Whether or not that round has already started, the latest rework requirement must be written in the same ledger transaction as this activation;
+						// once it has started, only the body is appended and generation/run are untouched (a live turn's credential belongs to itself).
 						rec.lastReworkText = cleanText;
 						markDirty();
 						if (!live?.started && sessionId) {
@@ -1215,8 +1215,8 @@ export class TaskController {
 				message: `Rework body for task ${taskId} was not sent: ledger read failed (${(error as Error).message}).`,
 			};
 		}
-		// R5 投递后的补写以「投递前」这一版为 CAS 基准：投递期间另一条已接受返工可能先登记，
-		// 用投递后的新快照去比对会把那次登记当成“旧值”而覆盖掉它（并发丢最新要求）。
+		// The R5 post-delivery backfill uses the "pre-delivery" version as its CAS base: during delivery another accepted rework may have registered first,
+		// and comparing against the post-delivery snapshot would treat that registration as "the old value" and overwrite it (concurrent loss of the newest requirement).
 		const persistBase = authoritative.get(taskId);
 		const persistRound = persistBase ? reworkRoundIdentityOf(persistBase) : "no-run";
 
@@ -1245,8 +1245,8 @@ export class TaskController {
 		}
 
 		const misses: DeliveryMisses = { reasons: [], ids: new Set<string>(), ledger: authoritative };
-		// pending 上的基线只在账本确认落盘之后才继承：写盘失败/重试时回调已经跑过一次，
-		// 但内存里的活回合凭据不能先带上没落盘的基线（否则重试或后续快照会把它当成本轮已结算的证据）。
+		// The baseline on the pending is inherited only after the ledger confirms persistence: on a failed write or retry the callback has already run once,
+		// but the in-memory live-turn credential must not carry a baseline that was never persisted (otherwise a retry or a later snapshot takes it as evidence that this round already settled).
 		if (mutation?.applied && outcome.plan.pending && !outcome.plan.pending.priorReportKey) {
 			const persistedKey = authoritative.get(taskId)?.run?.priorReportKey;
 			if (persistedKey) outcome.plan.pending.priorReportKey = persistedKey;
@@ -1378,9 +1378,9 @@ export class TaskController {
 			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("; ") };
 		}
 
-		// R5 原地追加根本不进基础事务（锁忙绝不能拦住这一轮 steer，见 ReworkKind 表）：投递成功后
-		// 再单独补一次「只写 lastReworkText」的单事务；若本次基础事务已经把 `lastReworkText` 落盘
-		// （`persistedReworkText`），不再重复无重试补写，避免锁忙误报「暂未落盘」。
+		// R5 append-in-place does not enter the base transaction at all (a busy lock must never block this round's steer, see the ReworkKind table): after a successful
+		// delivery a separate single transaction writes only `lastReworkText`; if this base transaction already persisted `lastReworkText`
+		// (`persistedReworkText`), the retry-free backfill is skipped to avoid a false "not persisted yet" report when the lock is busy.
 		let persistNote = "";
 		if (outcome.kind === "R5" && !outcome.plan.appendOnly && !(persistedReworkText && mutation?.applied)) {
 			const persisted = this.persistAcceptedReworkText(
@@ -1404,7 +1404,7 @@ export class TaskController {
 			taskId,
 			summary: cleanText,
 		});
-		// 回执必须是账本上的真实状态：隔离返工接在别人队尾时是 `queued`，不能对派活人谎报「已 active」。
+		// The receipt must reflect the true ledger state: when isolated rework joins someone else's queue tail it is `queued`, and the dispatcher must not be told "already active".
 		const finalState = authoritative.get(taskId)?.state;
 		const stateNote = finalState === "queued" ? " (queued; it switches back to the worktree automatically once the member's current task finishes)" : "";
 		return {
@@ -1418,13 +1418,13 @@ export class TaskController {
 	}
 
 	/**
-	 * 这条 talk 能不能动 `rec` 的返工状态（打回 / 重激活）：派活人本人，或**显式点名了 taskId 的 boss**。
+	 * Whether this talk may change `rec`'s rework state (send back / reactivate): the dispatcher themselves, or a **boss that explicitly named the taskId**.
 	 *
-	 * boss 为什么要额外要求显式 taskId：`authorize` 给 boss 全权，但没点名工单的 talk 只是对话；
-	 * 顺带把部长派出的 `pending_review` 单翻成 active，等于没经协商就改了别人的排期。
-	 * 为什么又不能只认 `rec.assigner === from`：`updateTask` 会带 taskId 调 `sendTalk`，旧口径把 boss 点名
-	 * 修订部长单当成纯对话 —— 账本停在 `pending_review`（成员看不到可执行工单），`updateTask` 却回
-	 * 「已重激活为 active」；正文里带 taskId 也匹配不上返工候选，会掉进「全部 pending_review」兜底分支去激活**另一条**工单。
+	 * Why boss needs an explicit taskId: `authorize` gives boss full authority, but a talk that names no ticket is just conversation;
+	 * flipping a manager-dispatched `pending_review` ticket to active on the way would change someone else's schedule without negotiation.
+	 * Why `rec.assigner === from` alone is not enough: `updateTask` calls `sendTalk` with a taskId, and the old rule treated a boss-named
+	 * revision of a manager's ticket as pure conversation — the ledger stayed `pending_review` (the member saw no executable ticket) while `updateTask` replied
+	 * "reactivated as active"; and a body containing a taskId could not match a rework candidate either, falling into the "all pending_review" fallback branch and activating **another** ticket.
 	 */
 	private canReworkRow(from: string, rec: AssignedTaskRecord, explicit: boolean): boolean {
 		if (rec.assigner === from || (from === "boss" && explicit)) return true;
@@ -1434,23 +1434,23 @@ export class TaskController {
 	}
 
 	/**
-	 * 把已落盘 run 快照的返工挂到内存队列并启动。
+	 * Attach a rework whose run snapshot is already persisted to the in-memory queue and start it.
 	 *
-	 * 账本写入已经在激活那一步一次完成，这里只剩内存：所以 `requireExistingRow` 是必须的 ——
-	 * 激活与入队之间有 `await syncMemberContext`，另一前台完全可能刚把这一单结单，缺行时只能放弃，
-	 * 不能拿 reload 前的旧快照把已结算的工单重建回来。返回值是给 `sendTalk` 的失败文案。
+	 * The ledger write already happened in one step during activation, so only memory is left here: hence `requireExistingRow` is mandatory —
+	 * there is an `await syncMemberContext` between activation and enqueue, and another foreground may well have just finished this ticket; when the row is missing we can only give up,
+	 * never rebuilding an already settled ticket from a pre-reload snapshot. The return value is the failure wording for `sendTalk`.
 	 */
 	private startRework(taskId: string, plan: ReworkPlan | undefined, reportPath: string): string | undefined {
-		// 只在「没有 pending 计划」时放弃：`plan.merge` 的 pending 若**没有任何驱动者**，分派侧会走 `schedule`，
-		// 这时必须真入队 —— 早退会让那条正文静默丢掉。`queueTask` 对未驱动的 pending 是幂等的
-		// （`pending.set` 同一实例 + 挂链一次），已驱动的那些在分派侧就走 `join`/`defer`，不会到这里。
+		// Give up only when there is "no pending plan": if the pending of `plan.merge` has **no driver**, the dispatch side goes `schedule`,
+		// and then it must really be enqueued — returning early would silently lose that body. `queueTask` is idempotent for an undriven pending
+		// (`pending.set` the same instance + attach the chain once); already driven ones take `join`/`defer` on the dispatch side and never reach here.
 		if (!plan) return undefined;
-		// 窗口（只追加正文、那一轮已经在跑）不能入队：再排一轮就是同一段正文跑两遍。
+		// The window (append the body only, that round is already running) must not enqueue: queuing again would run the same body twice.
 		if (plan.appendOnly) return undefined;
-		// 复核只在调用方那一处做（`reworkDeliveryGate` 每次都要重读账本）：`queueTask` 的 `requireExistingRow`
-		// 仍兜住「缺行」这一路，绝不拿旧快照把已结算的工单重新入队。
-		// `queueTask` 不是 async：`requireExistingRow` 那条校验是**同步 throw**，`.catch()` 接不住，
-		// 不裹 try/catch 就会让整条 sendTalk 以 rejected 形式炸掉（成员侧拿到未处理拒绝而不是 ok:false 文案）。
+		// The recheck happens only at the caller's single place (`reworkDeliveryGate` re-reads the ledger every time): `queueTask`'s `requireExistingRow`
+		// still covers the "missing row" path, and never re-enqueues an already settled ticket from an old snapshot.
+		// `queueTask` is not async: the `requireExistingRow` validation is a **synchronous throw**, which `.catch()` cannot catch,
+		// so without a try/catch the whole sendTalk blows up as a rejected promise (the member side gets an unhandled rejection instead of ok:false wording).
 		try {
 			void this.queueTask(taskId, plan.pending, reportPath, { requireExistingRow: true }).catch(() => {});
 		} catch (error) {
@@ -1460,19 +1460,19 @@ export class TaskController {
 	}
 
 	/**
-	 * 投递/入队前的最后一道复核（锁外）：账本行还在、归属没变、这条登记没被取消或替换掉。
+	 * The last recheck before delivery/enqueue (outside the lock): the ledger row still exists, ownership is unchanged, and this registration was neither cancelled nor replaced.
 	 *
-	 * `finishTask` 的取消是个同步动作（删账本行 + `pending.cancellation.abort()`），而 `sendTalk` 在激活之后
-	 * 还要跨过 `await syncMemberContext` / `await pool.insert`。这两处之间如果不复核，取消成功之后正文仍会
-	 * 送达成员（成员会去改一条已经结单的活），同时把 pending/concurrent 挂回来 —— 复活一条已结算的工单。
+	 * `finishTask`'s cancellation is a synchronous action (delete the ledger row + `pending.cancellation.abort()`), while `sendTalk` after activation
+	 * still has to cross `await syncMemberContext` / `await pool.insert`. Without a recheck between the two, the body would still reach the member
+	 * after a successful cancellation (the member would go and change already settled work), and pending/concurrent would be attached again — reviving a settled ticket.
 	 *
-	 * 返回 `undefined` = 可以递送；返回字符串 = 不递送的理由（直接给派活人看的结论）。
+	 * Returning `undefined` = deliverable; a string = the reason not to deliver (a conclusion shown straight to the dispatcher).
 	 *
-	 * `state.sent` 决定文案说的是哪一态 —— 三态必须分清，否则会对派活人说假话：
-	 * - 未发送（`sent: false`）：正文一条都没交出去 → 「返工正文未发出」，调用方 `ok:false`；
-	 * - 已发送但未登记（`sent: true`，即 `insert`/入队已成功之后才发现被取消/结单/改派）→
-	 *   「正文已送达，但返工未登记」，调用方 `ok:false`（不追回已交付的消息，也不谎报成功）；
-	 * - 已登记：放行（`undefined`），调用方按成功返回。
+	 * `state.sent` decides which state the wording describes — the three states must be distinguished, otherwise the dispatcher is told a lie:
+	 * - not sent (`sent: false`): not a single body was handed over → "rework body not sent", the caller returns `ok:false`;
+	 * - sent but not registered (`sent: true`, i.e. after `insert`/enqueue succeeded, we find it cancelled/finished/reassigned) →
+	 *   "body delivered, but the rework was not registered", caller `ok:false` (no recall of the delivered message, no lying about success);
+	 * - registered: pass (`undefined`), the caller returns success.
 	 */
 	private mayDeliver(
 		item: { id: string; plan: ReworkPlan },
@@ -1486,8 +1486,8 @@ export class TaskController {
 	}
 
 	/**
-	 * 投出之后再读一次权威账本（整批共用同一份快照）：投前那份快照已经过期，投递窗口里的结单/改派
-	 * 只能靠这一次看到。读失败返回 false —— 调用方必须按「未发出」处理，不能凭旧快照放行。
+	 * After delivering, read the authoritative ledger once more (the whole batch shares one snapshot): the pre-delivery snapshot is already stale, and
+	 * finishes/reassignments inside the delivery window can only be seen by this read. A failed read returns false — the caller must treat it as "not sent" and never pass on an old snapshot.
 	 */
 	private refreshReworkLedger(misses: DeliveryMisses): boolean {
 		try {
@@ -1499,7 +1499,7 @@ export class TaskController {
 		}
 	}
 
-	/** 记下一条「没送到」的理由并撤掉本条的内存占位：`landed` 只数没进 `misses.ids` 的项。 */
+	/** Record the reason for one "not delivered" item and drop this item's in-memory placeholder: `landed` counts only items not in `misses.ids`. */
 	private dropDelivery(item: { id: string; plan: ReworkPlan }, reason: string, misses: DeliveryMisses): void {
 		misses.reasons.push(reason);
 		misses.ids.add(item.id);
@@ -1515,17 +1515,17 @@ export class TaskController {
 		const pending = plan.pending as PendingWithDir;
 		const suffix = state.sent ? "body was delivered but rework was not registered; follow the latest instructions." : "rework body was not sent.";
 		if (pending.cancellation.signal.aborted) return `Task ${taskId} was cancelled; ${suffix}`;
-		// 登记身份：这条 talk 的登记对象必须还是内存里那一条。`owner` 只在「本条要入队/挂并发」的路径上要求，
-		// `join`/`steer` 用的本来就是那一轮活 pending，`plan.pending` 是这一轮新造的对象，身份不同是正常的。
+		// Registration identity: the registration target of this talk must still be the one in memory. `owner` is only required on the path where "this item enqueues/attaches concurrently",
+		// `join`/`steer` use the live pending of that turn anyway, and `plan.pending` is the object created this round, so a different identity is normal.
 		const registered = this.host.pending.get(taskId) as PendingWithDir | undefined;
 		if (state.owner && registered !== undefined && registered !== pending) {
 			return `Rework registration for task ${taskId} was taken over by another talk; ${suffix}`;
 		}
-		// 权威行只认盘上这份快照：`reloadAssignedTasks()` 读盘失败会沿用内存旧快照，那样「行还在、归属没变」
-		// 可能是假的，正文会发给盘上已结单/已改派的工单。快照由调用方整批读一次，读失败已统一 fail closed。
+		// The authoritative row only trusts this on-disk snapshot: when `reloadAssignedTasks()` fails to read disk it keeps the old in-memory snapshot, so "row still there, ownership unchanged"
+		// may be false and the body would go to a ticket already finished/reassigned on disk. The snapshot is read once per batch by the caller, and read failures fail closed uniformly.
 		const rec = ledger.get(taskId);
 		if (!rec) return `Task ${taskId} is already settled (no longer on the ledger); ${suffix}`;
-		// 归属也算账本：被改派/换了派活人的行，旧指令一律不能送到原成员手里。
+		// Ownership is part of the ledger too: a row that was reassigned or had its dispatcher changed must never receive the old instruction on the original member.
 		if (rec.target !== pending.target || rec.assigner !== (pending.assigner ?? "boss")) {
 			return `Ownership of task ${taskId} changed (reassigned); ${suffix}`;
 		}
@@ -1533,12 +1533,12 @@ export class TaskController {
 	}
 
 	/**
-	 * 隔离性只认「活 pending」。
+	 * Isolation is only recognized on a "live pending".
 	 *
-	 * `plan.pending` 可能是 `planFor` 新建的候补对象：它只看「有没有未启动的同目录 pending」，不看
-	 * `taskPromise`/`concurrent`，而且成员已经在 `wt.path` 里时 `liveWorktree()` 返回 undefined，
-	 * 新对象就不会带 `reworkWorktree` —— 拿它推断隔离性会把「隔离活 pending」误判成主目录单，
-	 * 于是用 insert 驱动：正文进了主目录那一轮的会话，`run.reworkPrompt` 一个字都没写，重启即丢。
+	 * `plan.pending` may be a candidate object newly created by `planFor`: it only looks at "is there an unstarted pending for the same directory", ignoring
+	 * `taskPromise`/`concurrent`, and when the member is already inside `wt.path` `liveWorktree()` returns undefined, so the
+	 * new object carries no `reworkWorktree` — inferring isolation from it would misjudge an "isolated live pending" as a main-directory ticket,
+	 * drive it with insert: the body enters the main-directory turn's session, not one word is written to `run.reworkPrompt`, and it is lost on restart.
 	 */
 	private isIsolatedRework(item: ReworkOutcome): boolean {
 		const live = this.host.pending.get(item.id) as QueuedTask | undefined;
@@ -1546,8 +1546,8 @@ export class TaskController {
 	}
 
 	/**
-	 * 权威读账本 + 归属判定（**只作「值不值得动」的凭据，不作写入凭据**：真正的写入判定在各 mutate 回调内
-	 * 用 `ownershipOfRow` 对锁内行再判一次，锁外预读随时可能过期）。读盘失败一律 fail closed。
+	 * Authoritative ledger read + ownership decision (**only as the credential for "is it worth acting", never as a write credential**: the real write decision is made
+	 * inside each mutate callback by re-checking `ownershipOfRow` against the row inside the lock; the outside pre-read may expire at any time). Read failures always fail closed.
 	 */
 	private ledgerOwnership(
 		taskId: string,
@@ -1565,10 +1565,10 @@ export class TaskController {
 	}
 
 	/**
-	 * 这次调度还认不认锁内这一行：目标/派活人/成员代次逐项比对，状态必须停在本次调度应有的那一档。
+	 * Whether this dispatch still recognizes the row inside the lock: target/assigner/member generation compared item by item, and the state must still be the one this dispatch expects.
 	 *
-	 * `generation` 只有两边都是数字时才比（旧账本没有这个字段，跳过以保持兼容）；`startedAt` 传入时额外校验
-	 * `run.started` 确实是本轮写的 —— 同一 session 里别人重写过的 run 快照不能拿来当自己的收尾凭据。
+	 * `generation` is only compared when both sides are numbers (old ledgers lack the field; skipping keeps compatibility); when `startedAt` is passed, `run.started`
+	 * is additionally verified to be the one written this round — a run snapshot rewritten by someone else in the same session must not serve as our own wrap-up credential.
 	 */
 	ownershipOfRow(
 		row: AssignedTaskRecord | undefined,
@@ -1596,9 +1596,9 @@ export class TaskController {
 	}
 
 	/**
-	 * 被取消/落空的那条登记：撤掉本次新建的内存占位，绝不把已结算的工单复活。
+	 * The registration that was cancelled/failed: drop the in-memory placeholder created this round and never revive an already settled ticket.
 	 *
-	 * 并进别人活 pending 的（`merge`）正文不动：那条 pending 自有驱动者，去留由它定（取消方大概率已经删了它）。
+	 * The body merged into someone else's live pending (`merge`) is untouched: that pending has its own driver, and its fate is decided by it (the cancelling side has most likely deleted it already).
 	 */
 	private releaseAbandonedPending(taskId: string, plan: ReworkPlan): void {
 		if (plan.merge) return;
@@ -1607,8 +1607,8 @@ export class TaskController {
 			this.host.concurrentTasks.delete(taskId);
 			plan.pending.cancellation.abort();
 		}
-		// 仅当本实例对该 taskId 已无任何在途/排队 pending 时才释放无 sessionId 认领，
-		// 避免 R5 join 失败或并发落败方误清同实例另一条活回合的 worktreeClaim。
+		// Release the sessionId-less claim only when this instance has no in-flight/queued pending left for this taskId,
+		// so a failed R5 join or a losing concurrent side does not wrongly clear the worktreeClaim of another live turn in the same instance.
 		if (plan.wt && !this.host.options.sessionId && !this.host.pending.has(taskId)) {
 			try {
 				this.mutateAssignedTasks((tasks, markDirty) => {
@@ -1618,17 +1618,17 @@ export class TaskController {
 					markDirty();
 				});
 			} catch {
-				// 落空释放失败不影响主路径，后续恢复或停机会按 ownerInstanceId 补清。
+				// A failed release of a failed item does not affect the main path; recovery or shutdown later clears it by ownerInstanceId.
 			}
 		}
 	}
 
 	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
 		this.host.reload();
-		// 读坏 ≠ 空账本：先回一条可辨认的读错，而不是在空/旧内存快照上回答「找不到任务」。
+		// Unreadable ≠ empty ledger: answer with a recognizable read error first, instead of "task not found" over an empty/stale in-memory snapshot.
 		const ledgerFault = this.host.taskStore.readFault;
 		if (ledgerFault) {
-			// 底层账本报错文案可能仍是中文：统一在英文前缀之后复述原因，入口据此标 isError。
+			// The underlying ledger's error wording may still be Chinese: restate the reason after the English prefix uniformly, and the entry marks isError based on it.
 			return ledgerFault.message.startsWith(TASK_LEDGER_UNREADABLE_PREFIX)
 				? ledgerFault.message
 				: `${TASK_LEDGER_UNREADABLE_PREFIX}: ${ledgerFault.message}`;
@@ -1685,8 +1685,8 @@ export class TaskController {
 			if (targetDept && actingSuperiorOfDepartment(this.host.team, targetDept) === "boss") return true;
 			return false;
 		};
-		// boss 概览仅展示两级可见成员的工单与状态（以及 boss 亲自派出或因多级空缺由 boss 代理兜底的工单），第三级底层执行细节保持透明；
-		// 显式按 taskId 查询（上方分支）不受限制，保障 boss 验收合并任意 worktree。
+		// The boss overview shows only the tickets and states of members visible at two levels (plus tickets dispatched by boss himself or delegated to boss because a level is vacant); third-level execution details stay transparent;
+		// an explicit query by taskId (the branch above) is unrestricted, so boss can review and merge any worktree.
 		const memberRecords = allRecords.filter(
 			(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec)),
 		);
@@ -1791,11 +1791,11 @@ export class TaskController {
 	}
 
 	/**
-	 * 把屏障结算结果投给登记方：boss 直投；成员一律复用 `deliverMemberDirect` 的现有路由，
-	 * 由它自己处理「不在册 / 已停活 / 暂停中 / 正常」四路（含离任部门交接簿兜底）。
+	 * Deliver the barrier settlement result to its registrant: boss is delivered directly; members always reuse `deliverMemberDirect`'s existing routing,
+	 * which itself handles "off roster / stopped / paused / normal" (including the handover-ledger fallback for a departed department).
 	 *
-	 * 已知限制（F6 遗留，本单不修）：`hasPausedTask` 只读盘 tasks.json，挡不住「只有 talk、无工单」
-	 * 的暂停主管 —— 这种部长仍会被 `pool.insert` 唤醒；真正的暂停投递收口留给 F6/F9。
+	 * Known limitation (F6 leftover, not fixed in this ticket): `hasPausedTask` only reads tasks.json from disk, so it cannot block a paused manager who has
+	 * "only talk, no ticket" — such a manager is still woken by `pool.insert`; the real closing of paused delivery is left to F6/F9.
 	 */
 	private releaseBarrierEntry(
 		entry: { owner: string; text: string; collected: BufferedReceipt[] },
@@ -1832,8 +1832,8 @@ export class TaskController {
 	}
 
 	/**
-	 * 批量结单多条任务：按「子单优先于父单 / 成员单优先于 boss 根单」拓扑排序后逐条调用 `finishTask`，
-	 * 允许模型在单次调用里把多条子单连同父单/根单一次收口；单条失败不阻断其余任务，逐项回报成败。
+	 * Finish several tasks in bulk: topologically sort by "child before parent / member ticket before the boss root ticket" and call `finishTask` one by one,
+	 * so the model can close several child tickets plus their parent/root in a single call; one failure does not block the others, and each outcome is reported.
 	 */
 	async finishTasks(
 		actor: string,
@@ -1909,7 +1909,7 @@ export class TaskController {
 		};
 	}
 
-	/** 批量结单拓扑排序：子任务先于父任务/根任务、非 boss 成员任务先于 boss 根任务，同层保持调用顺序。 */
+	/** Bulk-finish topological order: child tasks before parent/root tasks, non-boss member tasks before the boss root task; the same layer keeps call order. */
 	private orderBatchFinishIds(ids: readonly string[]): string[] {
 		if (ids.length <= 1) return [...ids];
 		const idSet = new Set(ids);
@@ -1973,9 +1973,9 @@ export class TaskController {
 		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
 
-		// 关闸（进程退出中）：TaskStore 的 closing 分支只改内存不落盘，若照常走两阶段结单，
-		// 对外会回「已结单/已持久化」，而盘上任务仍在、重开后会复活，报告/历史也会与账本撕开。
-		// 退出期不结单：磁盘原样不动，如实回一个「未落盘」的非成功回执，重启后任务仍在、重新结单即可。
+		// Gate closed (process exiting): TaskStore's closing branch only changes memory and persists nothing, so going through two-phase finish as usual
+		// would reply "finished/persisted" while the tasks remain on disk and revive after a reopen, tearing reports/history apart from the ledger.
+		// No finish during exit: disk stays untouched, and an honest non-success receipt saying "not persisted" is returned; after a restart the task is still there and can be finished again.
 		if (this.host.closing) {
 			return {
 				ok: false,
@@ -1991,11 +1991,11 @@ export class TaskController {
 			}
 			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
 			const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
-			// 中间层工单若已被取消或提前结单（移出 tasks.json 进入 task-history.jsonl），
-			// 仅查 allOpen 会导致父链在中间断裂、放跑仍在途的孙单；按需懒加载历史父链兜住多层任务树。
+			// If an intermediate ticket was already cancelled or finished early (moved out of tasks.json into task-history.jsonl),
+			// checking only allOpen would break the parent chain in the middle and let still-in-flight grandchild tickets escape; lazily load the historical parent chain on demand to cover multi-level task trees.
 			let historyParentById: Map<string, string> | undefined;
-			// 历史读失败不能静默退化为「只查活账本」：父链在历史里的在途孙单会被漏判成非后代，
-			// finish_task 随后 fail-open 放行（实测历史文件被目录占位时孙单仍 active 却返回 ok:true）。
+			// A failed history read must not silently degrade to "only the live ledger": in-flight grandchild tickets whose parent chain lives in history would be misjudged as non-descendants,
+			// and finish_task would then fail open (measured: with the history file occupied by a directory, an active grandchild still returned ok:true).
 			let historyReadError: unknown;
 			const lookupParentId = (id: string): string | undefined => {
 				const openParent = allOpen.get(id)?.parentTaskId?.trim();
@@ -2017,10 +2017,10 @@ export class TaskController {
 			};
 			const isDescendant = (rec: AssignedTaskRecord): boolean => {
 				if (rec.taskId === cleanId || rec.target === "boss") return false;
-				// 兄弟部长 AB-BA 互派场景（如 A 派单给 B，B 反向给 A 派复测单）：
-				// 落在调用者自己身上的反向子单不得反过来卡死调用者结单，避免无解死锁。
+				// Sibling-manager AB-BA mutual dispatch (e.g. A dispatches to B, B dispatches a re-test back to A):
+				// a reverse child ticket landing on the caller itself must not deadlock the caller's finish; avoid an unsolvable deadlock.
 				if (actor !== "boss" && rec.target === actor) return false;
-				// rootTaskId 短路不限于 boss 根单：成员名下的根单同样可能挂着只带 rootTaskId 的旧账本孙单。
+				// The rootTaskId short-circuit is not limited to the boss root ticket: a root ticket under a member's name can also hold old ledger descendants carrying only rootTaskId.
 				if (rec.rootTaskId === cleanId) return true;
 				let cursor = rec.parentTaskId?.trim();
 				const seen = new Set<string>([rec.taskId]);
@@ -2029,8 +2029,8 @@ export class TaskController {
 					seen.add(cursor);
 					cursor = lookupParentId(cursor);
 				}
-				// 兼容无 rootTaskId/parentTaskId 的历史旧账本记录：仅在唯一 boss 根任务时兜底拦截非用户直派的旧单。
-				// 注意 sayFocused 等用户直派工单落盘时 assigner 为 "boss"、assignerLabel 为 "你"（或 "用户"/"user"），不得误拦。
+				// Compatible with historical ledger records lacking rootTaskId/parentTaskId: intercept old non-user-dispatched tickets only when there is a single boss root task.
+				// Note that user-dispatched tickets such as sayFocused persist assigner as "boss" and assignerLabel as one of the user-label literals (see src/i18n zh/en labels), and must not be intercepted by mistake.
 				const isUserDirect =
 					rec.assigner === "user" ||
 					rec.assignerLabel === "你" ||
@@ -2065,12 +2065,12 @@ export class TaskController {
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
-		// 阶段 1 快照：Phase 2 锁内复核必须确认「这行还是启动结单时那一行」。
-		// 5s 中止窗口里另一前台可能已 `rework_task` 重激活（state/run/返工正文变）或收到新报告；
-		// 只查行在不在会把刚重激活的行当成旧行删掉（双前台 A 结单 / B 打回丢返工）。
+		// Stage 1 snapshot: the in-lock recheck in phase 2 must confirm "this row is still the row that existed when finish started".
+		// During the 5s abort window another foreground may have `rework_task`-reactivated it (state/run/rework body changed) or received a new report;
+		// only checking whether the row exists would delete a freshly reactivated row as if it were the old one (two foregrounds: A finishes while B's rework is lost).
 		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
-		// 跨前台取消保护：若工单正在另一个仍在线的前台会话运行，当前前台无法发 abort 中止对方回合，直接拒绝而非假报取消成功。
+		// Cross-foreground cancellation protection: if the ticket is running in another foreground session that is still online, this foreground cannot abort its turn, so refuse directly instead of faking a successful cancellation.
 		if (outcome === "cancelled" && !pendingJob) {
 			let foreignRunning = false;
 			try {
@@ -2086,7 +2086,7 @@ export class TaskController {
 					}
 				}
 			} catch {
-				// 读 tasks.json 失败时由下面的严格账本写锁兜底。
+				// A failed tasks.json read falls back to the strict ledger write lock below.
 			}
 			if (foreignRunning) {
 				return {
@@ -2111,9 +2111,9 @@ export class TaskController {
 		);
 
 		let abortedFinishedTurn = false;
-		// 两阶段终结 · 阶段 1：若需中止在跑回合（最多 await 5 秒），必须在删除 tasks.json 活行**之前**完成，
-		// 防止 await 期间崩溃导致工单从活账本蒸发且报告/历史/指标全丢。
-		// 中止前先在状态锁内快检账本可写且该行仍在，避免账本忙/损坏或已被别台结单时误杀在跑回合。
+		// Two-phase termination · stage 1: if a running turn must be aborted (up to 5 seconds of await), it must finish **before** the tasks.json live row is deleted,
+		// so a crash during the await cannot make the ticket vanish from the live ledger and lose the report/history/metrics.
+		// Before aborting, quickly check inside the state lock that the ledger is writable and the row still exists, so a busy/corrupted ledger or an already finished ticket does not kill a running turn by mistake.
 		if (needsAbort && pendingJob) {
 			let stillPresent = false;
 			try {
@@ -2157,8 +2157,8 @@ export class TaskController {
 			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
 			: false;
 
-		// 两阶段终结 · 阶段 2：在单次 `state.sqlite` 独占锁内复核权限与未结子单后原子删活行 + 落盘终版报告（renameSync）+ 补记指标，
-		// 消除 Phase 1（最多 await 5s）与 Phase 2 之间的 TOCTOU 窗口及崩溃蒸发/覆写竞态。
+		// Two-phase termination · stage 2: inside a single `state.sqlite` exclusive lock, recheck permissions and open child tickets, then atomically delete the live row + persist the final report (renameSync) + record metrics,
+		// eliminating the TOCTOU window between phase 1 (up to 5s of await) and phase 2, as well as crash-vanish/overwrite races.
 		let removedRecord: AssignedTaskRecord | undefined;
 		let rejectedReason: string | undefined;
 		let finalReply = "";
@@ -2170,8 +2170,8 @@ export class TaskController {
 				this.host.concurrentTasks.delete(cleanId);
 			}
 		};
-		// 阶段 1 的 await 窗口（最多 5s）里可能刚好进入退出窗口：此时再改账本只会命中 TaskStore
-		// 的 closing 内存分支，外部却拿到成功。先回滚阶段 1 的中止标记，再如实回「退出期未落盘」。
+		// During phase 1's await window (up to 5s) the exit window may be entered: changing the ledger then only hits TaskStore's
+		// closing in-memory branch while the outside is told success. Roll back phase 1's abort marker first, then honestly answer "not persisted during exit".
 		if (this.host.closing) {
 			rollbackPhase1Abort();
 			return {
@@ -2183,13 +2183,13 @@ export class TaskController {
 			const mutation = this.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(cleanId);
 				if (!live) return undefined;
-				// 阶段 1→2 行身份复核：等待期被另一前台打回重激活/换轮/改写交付正文或返工正文时，
-				// 本前台的删除依据已失效（参照 persistAcceptedReworkText 的「锁内按快照比对」写法）。
+				// Stage 1→2 row identity recheck: if another foreground sent it back for rework/reactivated it, switched turns or rewrote the delivery body or rework body during the wait,
+				// this foreground's deletion basis has expired (cf. persistAcceptedReworkText's "compare against the snapshot inside the lock" style).
 				if (finishSnapshot !== undefined && finishRowFingerprint(live) !== finishSnapshot) {
 					rejectedReason = `Settlement re-check conflict: task ${cleanId} was sent back for rework / reactivated by another front-end, or received a new report, during the settlement window (state, run turn or body changed); no report, history or metrics were written — refresh and re-confirm.`;
 					return undefined;
 				}
-				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
+				// Second in-lock recheck of permissions and open child tickets between stage 1 and 2 (to prevent TOCTOU from a child dispatched or a manager changed within the 5s await window).
 				const liveTeam = this.host.reload();
 				const liveVerdict = authorize(liveTeam, {
 					from: actor,
@@ -2243,8 +2243,8 @@ export class TaskController {
 							writeFileSync(tmp, body, "utf8");
 							renameSync(tmp, reportPath);
 						} catch {
-							// 报告落盘失败不阻断结单；失败路径（报告路径被目录占位/rename 失败）必须清掉半成品 tmp，
-							// 否则重试成功前会在 reports/ 里留一个无主 *.tmp。
+							// A failed report persist does not block finish; the failure path (report path occupied by a directory / rename failure) must clean up the half-written tmp,
+							// otherwise an ownerless *.tmp stays in reports/ until a retry succeeds.
 							cleanupReportTmp(reportPath);
 						}
 					}
@@ -2303,7 +2303,7 @@ export class TaskController {
 								});
 							}
 						} catch {
-							// 指标落盘失败不阻断结单。
+							// A failed metrics persist does not block finish.
 						}
 					}
 				},
@@ -2321,8 +2321,8 @@ export class TaskController {
 			return { ok: false, message: rejectedReason };
 		}
 		if (!removedRecord) {
-			// 锁内没删到这一行：这张单已被另一个前台结单/取消（或已不在盘上账本里）。一律不做任何
-			// 副作用，并把本地视图同步回盘上真相，让调用方明确知道这次结单没有生效。
+			// The row was not deleted inside the lock: this ticket was already finished/cancelled by another foreground (or is no longer in the on-disk ledger). No side effect
+			// is performed at all, and the local view is synced back to the on-disk truth, so the caller knows this finish did not take effect.
 			rollbackPhase1Abort();
 			this.host.reload();
 			return {
@@ -2336,7 +2336,7 @@ export class TaskController {
 			try {
 				removeHandoverByTaskId(this.host.paths, finalRec.assignerDepartment, cleanId);
 			} catch {
-				// 交接簿陈旧条目清理失败不阻断已生效的结单。
+				// Failure to clean stale handover entries does not block an already effective finish.
 			}
 		}
 		if (!finalReply) {
@@ -2352,9 +2352,9 @@ export class TaskController {
 		if (outcome === "cancelled" && target !== "boss") {
 			this.host.usageTracker.cancelTask(target, metricGen, cleanId, this.host.usageOf(target));
 		}
-		// 显式结单（验收 done / 取消 cancelled）都要结算关注该工单的屏障，同时唤醒处于 mode="any" 等待的派活人：
-		// 屏障登记的是工单号，结单后回执不会再由成员回合送达，只能在这里收口。
-		// 放在上面两条分支之外，是因为暂停或跨会话时工单已不在 pending（pendingJob === undefined）。
+		// An explicit finish (acceptance done / cancellation cancelled) must settle the barriers watching this ticket and wake dispatchers waiting in mode="any":
+		// the barrier registers ticket ids, and after a finish the receipt is no longer delivered by the member's turn, so it can only be wrapped up here.
+		// It sits outside the two branches above because on pause or across sessions the ticket is no longer in pending (pendingJob === undefined).
 		const kind = outcome === "cancelled" ? "cancelled" : "done";
 		this.notifyWaitersTaskEnded([{ taskId: cleanId, target, assigner }], {
 			kind,
@@ -2397,11 +2397,11 @@ export class TaskController {
 					...(reportPath ? { reportPath } : {}),
 					...(summaryText ? { summary: summaryText } : {}),
 				}, {
-					// 告警必须经 host 转发到 UI：进程内的 console.warn 只进 rack 的 stderr 尾巴，用户看不见。
+					// Warnings must be forwarded to the UI through the host: console.warn inside the process only reaches the rack's stderr tail and is invisible to the user.
 					onUnpersisted: (message) => this.host.onWarning(message),
 				});
 			} catch {
-				// 任务历史落盘失败不阻断结单。
+				// A failed task-history persist does not block finish.
 			}
 		}
 
@@ -2420,7 +2420,7 @@ export class TaskController {
 					}),
 				);
 			} catch {
-				// 共享事实写入失败不阻断结单。
+				// A failed shared-fact write does not block finish.
 			}
 		}
 
@@ -2433,8 +2433,8 @@ export class TaskController {
 			if (remainingBoss.length === 0) {
 				this.host.planState.finished = true;
 			}
-			// 全部根单与子单均已结清收工时，自动跑一次严格保守的安全清理（只清无效 worktree 与真祖先已合入分支），
-			// 并把清理结果及仍保留的未合入 worktree/临时分支直接汇报给 boss，避免收工后忘记收尾。
+			// When all root and child tickets are settled and wrapped up, automatically run one strictly conservative cleanup (only invalid worktrees and branches whose true ancestor is already merged),
+			// and report the cleanup result plus the remaining unmerged worktrees/temp branches straight to boss, so wrap-up is not forgotten after finishing.
 			let cleanupNote = "";
 			if (remainingBoss.length === 0 && this.host.assignedTasks.size === 0) {
 				try {
@@ -2462,7 +2462,7 @@ export class TaskController {
 					}
 					if (notes.length > 0) cleanupNote = `\n${notes.join("; ")}.`;
 				} catch {
-					// 自动收尾清理失败不影响根任务结单。
+					// A failed automatic wrap-up cleanup does not affect the root ticket's finish.
 				}
 			}
 			this.host.emitViz({
@@ -2490,8 +2490,8 @@ export class TaskController {
 
 		const remainingForTarget = this.assignedTasksOf(target);
 		this.host.refreshMemberPlanStatus(target);
-		// 仅取消作废（cancelled）需要立刻强重锚打断旧目标；常规验收结单（done）属于纯收敛，
-		// 走不强重锚同步，避免在成员刚交卷收尾的最后一轮击穿 50k~96k 前缀缓存。
+		// Only a cancelled-and-voided ticket needs an immediate forced re-anchor to interrupt the old target; a regular acceptance finish (done) is pure convergence,
+		// so it uses the non-forced sync and does not break the 50k~96k prefix cache in the final round right after a member submits.
 		await this.host.syncMemberContext(target, outcome === "cancelled");
 		this.host.broadcastMemberContexts(false);
 
@@ -2514,8 +2514,8 @@ export class TaskController {
 		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
 		const notice = `[steward] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
 		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
-			// 常规验收结单（done）一律走静默 `pool.say` 只记历史不唤醒：成员已交卷，无需再拉起一轮空跑去回复“知道了”，
-			// 也不会打断正在并发执行的下一条任务；仅取消作废（cancelled）且成员仍在运行/等待其它活跃任务时才 `pool.insert` 叫停纠偏。
+			// A regular acceptance finish (done) always uses a silent `pool.say` that records history without waking: the member has already submitted, no empty round needs to be pulled up to answer "got it",
+			// and the next concurrently running task is not interrupted; only a cancelled-and-voided ticket whose member is still running/waiting on other active tasks gets `pool.insert` to stop and redirect.
 			const shouldWake =
 				outcome === "cancelled" &&
 				!abortedFinishedTurn &&
@@ -2564,8 +2564,8 @@ export class TaskController {
 		patch: TaskPatchInput,
 	): Promise<UpdateTaskResult> {
 		if (this.host.closing) {
-			// 关闭期是「只收尾、不落新账」：绝不能走 TaskStore.mutate(closing) 的回调+afterWrite，
-			// 否则长转短会删掉旧账本仍在引用的正文，长转长会写出账本未提交的错配正文却假报成功。
+			// The closing period is "wrap up only, no new ledger entries": it must never go through TaskStore.mutate(closing)'s callback+afterWrite,
+			// otherwise a long-to-short conversion deletes the body the old ledger still references, and a long-to-long conversion writes a mismatched body the ledger never committed while reporting success.
 			return { ok: false, status: "blocked", message: "Team is shutting down; update_task was refused (no new ledger writes during shutdown)." };
 		}
 		this.host.reload();
@@ -2603,8 +2603,8 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: "The team is paused; call resume before editing member tasks." };
 		}
 
-		// 锁内基于最新 `rec.text/rec.brief` 重算：锁外快照可能已被另一进程改写，
-		// 拿旧快照拼正文再盲写会把对方刚写入的 context/files 抹掉（跨进程后写覆盖）。
+		// Recompute inside the lock from the latest `rec.text/rec.brief`: the outside snapshot may already have been rewritten by another process,
+		// and composing the body from an old snapshot and then blind-writing would wipe the context/files the other side just wrote (cross-process last writer wins).
 		let prevState: TaskLifecycleState = record.state;
 		let nextText = record.text;
 		let nextFiles: string[] = [];
@@ -2639,24 +2639,24 @@ export class TaskController {
 				}
 				rec.text = nextText;
 				rec.brief = merged.brief;
-				// `patch.files` 未传时正文里的 files 也可能来自对方刚写入的契约，
-				// 这里只同步正文，绝不顺手改写（或删掉）`run.files`。
+				// When `patch.files` is not passed, the files in the body may also come from the contract the other side just wrote,
+				// so only the body is synced here and `run.files` is never touched (or deleted) on the way.
 				if (rec.run && patch.files !== undefined) {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
 				}
 				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
-					// 账本是权威：先把旧正文留在内存，再原子替换正文并记 rollback，账本写失败时
-					// 在同一把锁内恢复，读者不会看到「新正文 + 旧账本」。
+					// The ledger is authoritative: keep the old body in memory first, then atomically replace the body and record the rollback; if the ledger write fails,
+					// restore inside the same lock, so a reader never sees "new body + old ledger".
 					const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
 					writeTextAtomic(taskFilePath, nextText);
 					bodyRollback = { path: taskFilePath, previous };
-					// 账本存绝对路径：成员在隔离 checkout 里也只有绝对路径能打开本团队的状态目录。
+					// The ledger stores absolute paths: even in an isolated checkout a member can only open this team's state directory with absolute paths.
 					rec.taskFile = taskFilePath;
 				} else if (rec.taskFile) {
 					delete rec.taskFile;
-					// 旧正文等账本真正落盘后再删；账本失败时旧账本仍要能指向旧正文。
+					// Delete the old body only after the ledger is really persisted; if the ledger write fails, the old ledger must still point at the old body.
 					oldBodyPath = taskFilePath;
 				}
 				markDirty();
@@ -2709,19 +2709,19 @@ export class TaskController {
 		}
 
 		const codename = this.host.codenameOf(record.target);
-		// 待验收单的契约修订必须真把工单打回返工（成员才会看到可执行的 Current）；
-		// `sendTalk` 也会拒（暂停/账本未落盘/会话不可用），那时不能对上级假报「已重激活」。
-		// 契约已经落账本；[TASKS] 热推送与活动回合唤醒都只是尽力而为：
-		// setContext 在没有 rack 时直接返回、吞掉 push 错误，insert 也可能等完整个空闲回合（默认 900s）。
-		// 这里只后台发起，不让更新回执等它们，也不把「无人确认」说成「已同步」。
+		// A contract revision of a ticket awaiting review must really send the ticket back for rework (so the member sees an executable Current);
+		// `sendTalk` also refuses (paused / ledger not persisted / session unavailable), and at that point the superior must not be told "reactivated" falsely.
+		// The contract is already in the ledger; the hot [TASKS] push and the live-turn wake-up are best effort only:
+		// setContext returns directly when there is no rack and swallows push errors, and insert may wait a whole idle turn (900s by default).
+		// Only start them in the background here: the update receipt does not wait for them, and "no acknowledgement" is never described as "synced".
 		let reactivateError: string | undefined;
 		let reworkConfirmed = false;
 		let reworkUnconfirmed = false;
 		let reloadError: string | undefined;
 		let settledState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
-			// 返工正文/状态可能已经落账，而 reworkTask 还卡在无确认的同步/唤醒上；边界只短期观察，
-			// 超时或异常不能被当成「整个更新失败」，也不能据此再触发一次返工。
+			// The rework body/state may already be persisted while reworkTask is still stuck on an unacknowledged sync/wake-up; the boundary only observes briefly,
+			// a timeout or exception must not be taken as "the whole update failed", and must not trigger another rework either.
 			const observation = await observeRework(
 				this.reworkTask(
 					actor,
@@ -2739,18 +2739,18 @@ export class TaskController {
 						settledState = this.host.assignedTasks.get(cleanId)?.state;
 					}
 				} catch (error) {
-					// 账本读失败不影响已保存的契约：按未确认回报，但必须显式标记「重读失败」——
-					// 只留一个缺席的 `state` 会让调用方把它误读成「状态正常」。
+					// A failed ledger read does not affect the saved contract: report it as unconfirmed, but explicitly mark "re-read failed" —
+					// leaving only an absent `state` would make the caller misread it as "state is normal".
 					reloadError = error instanceof Error ? error.message : String(error);
 				}
 				if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
 					reworkConfirmed = true;
 				} else if (!observation.result.ok && settledState === "pending_review") {
-					// 账本仍停在 pending_review：这是明确拒绝，不是投递异常。
+					// The ledger still sits at pending_review: that is an explicit refusal, not a delivery anomaly.
 					reactivateError = observation.result.message ?? "rework not activated";
 					void this.host.syncMemberContext(record.target, true).catch(() => {});
 				} else {
-					// reworkTask 已报错但账本已变成 active/queued，或成功却未见状态：不硬判成功/失败。
+					// reworkTask reported an error yet the ledger became active/queued, or succeeded yet no state is visible: do not force a success/failure verdict.
 					reworkUnconfirmed = true;
 				}
 			} else {
@@ -2761,7 +2761,7 @@ export class TaskController {
 			if (prevState === "active") {
 				const targetMember = this.host.team.members[record.target];
 				const streaming = targetMember && isSuperiorOf(this.host.team, actor, targetMember) ? "steer" : "followUp";
-				// 状态块是否已推到活动会话无从确认（也没有确认回执），唤醒必须指向账本而不是未经确认的 [TASKS]。
+				// Whether the status block was pushed to the live session cannot be confirmed (and there is no acknowledgement receipt), so the wake-up must target the ledger, not an unconfirmed [TASKS].
 				void this.host.pool
 					.insert(
 						record.target,
@@ -2840,8 +2840,8 @@ export class TaskController {
 			}
 			if (candidates.length > 1) {
 				if (actor === "boss") {
-					// 省略 taskId 一律跟着界面 `[TASKS] Current` 走（active 优先，同序第一条）；
-					// 取最后一条会让 boss 想接着做 A 的 plan 静默写到后建的 B 上，而块里仍展示 A 的步骤树。
+					// Omitting taskId always follows the UI's `[TASKS] Current` (active first, the first one in that order);
+					// taking the last one would make a plan boss intended to continue for A land silently on B created later, while the block still shows A's step tree.
 					targetTaskId = candidates[0]!.taskId;
 				} else {
 					return {
@@ -2901,7 +2901,7 @@ export class TaskController {
 
 		if (actor !== "boss") {
 			this.host.refreshMemberPlanStatus(actor, savedPlan ? renderPlanTreeLines(savedPlan) : undefined);
-			// 严守零重锚：仅更新宿主缓存块供后续压缩/重启使用，reanchor=false 绝不触发 LiveContext 重锚。
+			// Strictly zero re-anchors: only update the host cache block for later compaction/restart; reanchor=false never triggers a LiveContext re-anchor.
 			void this.host.syncMemberContext(actor, false).catch(() => {});
 		} else {
 			this.host.onChange();
@@ -2927,7 +2927,7 @@ export class TaskController {
 			const live = tasks.get(id);
 			if (live) return live;
 			if (!cachedHistory) {
-				// 挂接/推导旧父单必须读全量历史：默认 200 条窗口会把合法旧父链误判成「找不到父任务」。
+				// Attaching/deriving an old parent ticket must read the full history: the default 200-entry window would misjudge a legitimate old parent chain as "parent task not found".
 				cachedHistory = new Map(readTaskHistoryAll(this.host.paths).map((h) => [h.taskId, h]));
 			}
 			return cachedHistory.get(id);
@@ -2947,8 +2947,8 @@ export class TaskController {
 			const candidates = [...tasks.values()].filter(
 				(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
 			);
-			// 活跃优先于排队；只有唯一候选才允许静默挂载。多个候选无法判断真实意图，
-			// 必须让调用方显式指定 parentTaskId，避免“静默选最新”把子单挂到错误父单。
+			// Active takes precedence over queued; a silent attach is only allowed when there is a single candidate. Multiple candidates make the real intent undecidable,
+			// so the caller must specify parentTaskId explicitly, preventing "silently pick the newest" from attaching a child to the wrong parent.
 			const activeCandidates = candidates.filter((rec) => rec.state === "active");
 			const queuedCandidates = candidates.filter((rec) => rec.state === "queued");
 			const pool = activeCandidates.length > 0 ? activeCandidates : queuedCandidates;
@@ -3003,7 +3003,7 @@ export class TaskController {
 		if (opts.readOnly && opts.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
-		// 与展示正文同源落盘：局部更新只改这一个字段，不再反解正文。
+		// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
 		const storedBrief = toStoredBrief(opts.brief);
 		const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
 		const explicitParentId = (opts.parentTaskId ?? opts.brief?.parentTaskId)?.trim() || undefined;
@@ -3026,7 +3026,7 @@ export class TaskController {
 					writeFileSync(bodyPath, text, "utf8");
 					taskFile = bodyPath;
 				} catch {
-					// 落盘失败不阻断立项。
+					// A failed persist does not block ticket creation.
 				}
 			}
 			this.mutateAssignedTasks((tasks, markDirty) => {
@@ -3093,7 +3093,7 @@ export class TaskController {
 		const fromLabel = isUserDirect ? "you" : fromId === "boss" ? "boss" : this.host.codenameOf(fromId);
 		const assignerMember = opts.assigner ? this.host.team.members[opts.assigner] : undefined;
 
-		// 第一轮预检：只读盘上账本，不构造 pendingTask、不写任何东西。
+		// First-round pre-check: only reads the on-disk ledger, constructs no pendingTask and writes nothing.
 		if (this.host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
 		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
@@ -3150,7 +3150,7 @@ export class TaskController {
 						writeFileSync(taskFilePath, text, "utf8");
 						taskFile = taskFilePath;
 					} catch {
-						// 落盘失败不阻断派活。
+						// A failed persist does not block dispatch.
 					}
 				}
 				tasks.set(taskId, {
@@ -3187,10 +3187,10 @@ export class TaskController {
 			throw error;
 		}
 
-		// 事件发布是整个派活流程里**最后一个**副作用，必须落在各段 try/catch 之外：
-		// 正常分支等 `queueTask` 真登记完、忙碌非写分支等真实交付或回退排队成功才发。
-		// 这样界面观察者抛错只丢一条 viz，不会把已经入账、已经排上回合的工单按「失败」回滚掉；
-		// 反过来，被拒或已回滚的派活一条 assign 都不会漏出去。
+		// Event publishing is the **last** side effect in the whole dispatch flow and must sit outside every try/catch:
+		// the normal branch publishes only after `queueTask` really registered, the busy non-write branch only after a real delivery or a successful fallback queueing.
+		// This way an exception from a UI observer only loses one viz event and does not roll back an already booked, already queued ticket as "failed";
+		// conversely, a rejected or already rolled back dispatch never leaks an assign event.
 		const announce = () =>
 			this.host.emitViz({
 				kind: "message",
@@ -3203,8 +3203,8 @@ export class TaskController {
 				summary: text,
 			});
 
-		// 成员正忙（非写任务）：回退独立排队。`queueTask` 的副作用都排在入队之后，同步抛出时
-		// 队尾还没被碰过，所以失败只回滚本次登记，绝不 `taskQueues.delete(target)` 连既有队尾一起摘。
+		// The member is busy (non-write task): fall back to independent queueing. `queueTask`'s side effects all happen after enqueue, so when it throws synchronously
+		// the queue tail has not been touched, and a failure only rolls back this registration — never `taskQueues.delete(target)` taking the existing tail with it.
 		const queueFallback = () => {
 			let queued: Promise<void>;
 			try {
@@ -3229,18 +3229,18 @@ export class TaskController {
 		};
 
 		if (!concurrentNonWrite) {
-			// 登记已在上面同步完成（失败就在登记那里抛出去）；回合本身在后台跑，不 await 整张工单。
+			// The registration already completed synchronously above (failures throw there); the turn itself runs in the background and the whole ticket is not awaited.
 			announce();
 			void this.host.syncMemberContext(target, true).catch(() => {});
 			return talkResult;
 		}
 
-		// 尚未把触发消息送进成员当前回合前，绝不能加入 concurrentTasks，
-		// 避免前一条任务在 syncMemberContext 期间结束时误用前一条回复把本任务提前结算。
+		// Before the trigger message reaches the member's current turn, it must never be added to concurrentTasks,
+		// so that a previous task finishing during `syncMemberContext` cannot settle this task early with the previous task's reply.
 		try {
 			await this.host.syncMemberContext(target, true);
 		} catch (error) {
-			// 推送上下文失败 = 这次派活没有送达，账本/pending/tasks.json/正文必须一起撤掉。
+			// Context push failure = this dispatch was not delivered; the ledger/pending/tasks.json/body must all be rolled back together.
 			this.rollbackInsert(taskId, pendingTask, taskFilePath, assignedWritten);
 			throw error;
 		}
@@ -3360,9 +3360,9 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
-		// 账本损坏时整轮崩溃恢复都必须降级成「跳过 + 告警」：724249e 起读坏会抛
-		// TaskLedgerCorruptError，若直接冒到 reload/resume 主链，连后面的 boss 缓冲回放
-		// 一起断掉。fail-closed 口径不变：账本原样不动，读坏由 get_task/状态块继续报错。
+		// When the ledger is corrupted the entire crash recovery must degrade to "skip + warn": since 724249e a bad read throws
+		// TaskLedgerCorruptError, and if it escapes into the reload/resume main chain it also breaks the boss buffer replay that follows.
+		// The fail-closed rule is unchanged: the ledger stays untouched, and the unreadable state keeps being reported by get_task/the status block.
 		try {
 			return this.resumeTasksInner(interrupted);
 		} catch (error) {
@@ -3372,12 +3372,12 @@ export class TaskController {
 	}
 
 	private resumeTasksInner(interrupted?: readonly ReloadTask[]): number {
-		// 崩溃恢复：只写过 `worktreeClaim`、没有 `run` 的行没有可重投的 session 快照，
-		// 但认领会永久挡住 prune/merge/drop。这里在恢复入口先安全释放孤儿认领；
-		// handoff 里仍在内存中的任务必须保留，只有真正无人接管的 claim-only 行才清。
+		// Crash recovery: rows that only wrote `worktreeClaim` but no `run` have no session snapshot to re-deliver,
+		// yet the claim would occupy the worktree forever until prune/merge/drop. So the recovery entry releases orphaned claims safely first,
+		// and tasks still in memory inside the handoff must be kept, clearing only claim-only rows that really have no owner.
 		this.releaseOrphanedWorktreeClaims(interrupted);
-		// 报告已先于账本发布、但进程在清 run 前被杀：报告新于本轮起跑，即视为已结算，
-		// 清掉残留 run 并推进 pending_review，避免完成后仍占着 worktree 凭据。
+		// The report was published before the ledger but the process was killed before clearing the run: a report newer than this round's start counts as settled,
+		// so the leftover run is cleared and pending_review advanced, otherwise the worktree credential stays held after completion.
 		this.reconcilePublishedRuns(interrupted);
 		const { sessionId } = this.host.options;
 		if (interrupted ? !interrupted.length : !sessionId || !readTasks(this.host.paths).some((t) => t.sessionId === sessionId)) {
@@ -3404,7 +3404,7 @@ export class TaskController {
 				}
 			});
 		}
-		// 非写角色恢复多条并发活跃单时，先一次性同步全部活跃分摊桶，避免队尾单在队首回合内交卷时因尚未出队被记 0。
+		// When a non-writing role resumes several concurrent active tickets, first sync all active apportionment buckets at once, so a tail ticket submitted during the head round is not recorded as 0 for not being dequeued yet.
 		const activatedTargets = new Set<string>();
 		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
@@ -3423,17 +3423,17 @@ export class TaskController {
 				resuming: true,
 				...(!alreadyReportedAtResume ? { resumedBeforeDelivery: true } : {}),
 			};
-			// 先同步登记再排回合：登记失败（账本 / tasks.json 写不进盘）只会少恢复这一条，
-			// 快照与 pending 都不会留下已 abort 的僵尸，下一次 `resumeTasks` 能再拾起它。
-			// 写盘故障在这里不能虚报成功，也不能把 n 条的错误混成一个计数。
+			// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
+			// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
+			// A disk failure here must not fake success, nor merge n errors into one count.
 			resumed += this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId));
 		}
 		return resumed;
 	}
 
 	/**
-	 * 实例停机（非暂停）时释放本实例认领且无 `run` 的 `worktreeClaim`，
-	 * 避免同进程 `/new` 或切团队后遗留假活认领长期锁住隔离工作树。
+	 * On instance shutdown (not pause) release `worktreeClaim` entries claimed by this instance that have no `run`,
+	 * so a leftover fake-alive claim from a same-process `/new` or team switch does not lock the isolated worktree long-term.
 	 */
 	releaseOwnWorktreeClaims(): void {
 		if (!existsSync(this.host.paths.tasks)) return;
@@ -3459,13 +3459,13 @@ export class TaskController {
 				return changed;
 			});
 		} catch {
-			// 锁忙或写盘失败不阻断停机：本实例已从活跃表注销，后续恢复会按 ownerInstanceId 补清。
+			// A busy lock or failed disk write does not block shutdown: this instance has been removed from the active table, and later recovery clears it by ownerInstanceId.
 		}
 	}
 
 	/**
-	 * 释放没有 `run`、且认领者已经不在的孤儿 `worktreeClaim`；仍在 handoff/pending 里的、
-	 * 以及认领者（`ownerPid`/`ownerInstanceId`）仍活着的任务必须保留。
+	 * Release orphaned `worktreeClaim` entries that have no `run` and whose claimant is already gone; tasks still in handoff/pending,
+	 * and tasks whose claimant (`ownerPid`/`ownerInstanceId`) is still alive, must be kept.
 	 */
 	private releaseOrphanedWorktreeClaims(interrupted?: readonly ReloadTask[]): void {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
@@ -3473,8 +3473,8 @@ export class TaskController {
 		const selfId = this.host.instanceId;
 		const orphaned = (rec: { taskId: string; run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
 			Boolean(rec.worktreeClaim) && !rec.run && !keep.has(rec.taskId) && !claimOwnerAlive(rec.worktreeClaim, selfId);
-		// 先无锁扫一遍：没有候选时不写账本，避免恢复入口凭空多出一次写盘失败告警。
-		// 读坏时只跳过这一步（后面还有账本读，顶层 resumeTasks 会统一收口告警）。
+		// Scan without a lock first: with no candidates nothing is written, so the recovery entry does not raise a spurious write-failure warning.
+		// On an unreadable ledger only this step is skipped (the ledger is read further below and the top-level resumeTasks reports the warning uniformly).
 		let hasCandidate = false;
 		try {
 			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(orphaned);
@@ -3499,24 +3499,24 @@ export class TaskController {
 		}
 	}
 
-	/** 报告已发布但账本还留着旧 run 的崩溃窗口：按「本会话已报完 + 报告新于本轮起跑」补齐 pending_review 并清 run。 */
+	/** Crash window where the report was published but the ledger still holds an old run: advance pending_review and clear the run when "this session already reported + the report is newer than this round's start". */
 	private reconcilePublishedRuns(interrupted?: readonly ReloadTask[]): void {
 		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
 		for (const taskId of this.host.pending.keys()) keep.add(taskId);
 		const isReconcilable = (rec: AssignedTaskRecord): boolean => {
 			const run = rec.run;
 			if (!run || keep.has(rec.taskId)) return false;
-			// 仅 `settleDeliveredReport`（`report(done)` 后）存在「先发布报告、再写账本清 run」的崩溃窗口；
-			// 普通收尾先写账本再在 afterWrite 发布报告，绝不能把未报完的在途回合提前推成 pending_review。
+			// Only `settleDeliveredReport` (after `report(done)`) has the crash window of "publish the report first, then write the ledger to clear the run";
+			// a normal wrap-up writes the ledger first and publishes the report in afterWrite, so an unfinished in-flight turn must never be advanced to pending_review early.
 			if (rec.reportedDone !== true) return false;
-			// 多前台并发下只收口本会话的 run，避免误抢另一活跃前台正在收尾的任务。
+			// Under concurrent foregrounds only this session's own run is settled, so an active foreground's task that is still wrapping up is not taken over.
 			if (this.host.options.sessionId && run.sessionId && run.sessionId !== this.host.options.sessionId) return false;
 			const startedAt = run.started?.at;
 			if (startedAt === undefined) return false;
 			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
 			return snap !== undefined && snap.mtimeMs > startedAt;
 		};
-		// 同样先扫候选报告：没有命中行就不进锁写账本。
+		// Scan the candidate reports first in the same way: with no matching row, no lock is taken and no ledger is written.
 		let hasPublished = false;
 		try {
 			hasPublished = [...readTaskLedger(this.host.paths).values()].some(isReconcilable);
@@ -3553,10 +3553,10 @@ export class TaskController {
 		}
 	}
 
-	/** 恢复一条中断的工单：返回是否真的排上了回合（写盘失败/已撤回一律计为未恢复）。 */
+	/** Restore an interrupted ticket: returns whether a turn was really enqueued (a disk-write failure or a withdrawal both count as unrestored). */
 	private resumeOne(taskId: string, pending: QueuedTask, reportPath: string): number {
 		try {
-			// 快照已经在盘上（就是它把我们叫起来的），这里只重新校验 + 占位。
+			// The snapshot is already on disk (it is what woke us up), so here only re-validate and placehold.
 			this.registerTask(taskId, pending, { resume: true });
 		} catch (error) {
 			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
@@ -3565,7 +3565,7 @@ export class TaskController {
 		try {
 			void this.queueTask(taskId, pending, reportPath).catch(() => {});
 		} catch (error) {
-			// 账本没写成就没开工：撤掉本次登记的内存占位，快照原样留给下次恢复。
+			// No ledger write means no start: drop this registration's in-memory placeholder and leave the snapshot as it is for the next recovery.
 			this.releaseQueueSlot(taskId, pending);
 			this.host.onWarning(`恢复任务 ${taskId} 失败，已保留任务快照供重试：${(error as Error).message}`);
 			return 0;
@@ -3574,13 +3574,13 @@ export class TaskController {
 	}
 
 	/**
-	 * 同步登记一条派活：校验 +（落 tasks.json）+ 记入 pending。
+	 * Register one dispatch synchronously: validate + (persist to tasks.json) + record in pending.
 	 *
-	 * **同步**是硬要求：校验拒绝时异常必须原地抛给调用方。写成 async 只会把 throw 变成
-	 * rejection，一旦调用方 fire-and-forget 就永远没人看见 —— 那正是「假成功」的来源。
-	 * `resume: true` 用于恢复路线：那条工单的 `tasks.json` 快照早就落盘了（就是它把我们叫醒
-	 * 的），所以不再重写快照、也不把它自己当成「已存在」或「还有暂停的任务」拦下来 —— 调用方
-	 * 已在上游过滤过重复与会话归属。重新登记只做占位，失败了照常抛给恢复路线逐条计数。
+	 * **Synchronous** is a hard requirement: on a validation refusal the exception must be thrown to the caller in place. Written as async it would turn the throw into
+	 * a rejection, and once the caller fire-and-forgets it nobody ever sees it — that is exactly where "fake success" comes from.
+	 * `resume: true` is for the recovery path: that ticket's `tasks.json` snapshot is already on disk (it is what woke us
+	 * up), so the snapshot is not rewritten and the ticket is not blocked as "already exists" or "there is still a paused task" — the caller
+	 * has already filtered duplicates and session ownership upstream. A re-registration only placeholds; on failure it is thrown to the recovery path as usual and counted per item.
 	 */
 	private registerTask(
 		taskId: string,
@@ -3588,7 +3588,7 @@ export class TaskController {
 		options?: { resume?: boolean },
 	): void {
 		const { sessionId } = this.host.options;
-		// 恢复路线（`resume`）跳过重写与校验：快照已在盘上，重复/暂停拦的是本单自己。
+		// The recovery path (`resume`) skips the rewrite and the validation: the snapshot is already on disk, and what the duplicate/paused checks would block is this ticket itself.
 		if (!options?.resume) {
 			const verify = (tasks: readonly StoredTask[]) => {
 				if (tasks.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
@@ -3675,24 +3675,24 @@ export class TaskController {
 					}
 				}, { strict: true });
 			} catch {
-				// 登记都失败了，清理失败也不该盖住原始错误。
+				// The registration already failed, so a cleanup failure must not mask the original error.
 			}
 		}
 		if (taskFilePath) {
 			try {
 				rmSync(taskFilePath, { force: true });
 			} catch {
-				// 同上：正文清理失败不盖住原始错误。
+				// Same as above: a body-cleanup failure does not mask the original error.
 			}
 		}
 	}
 
 	/**
-	 * 撤掉本条的内存占位（pending / concurrentTasks），只撤自己那一份，不碰成员队列。
+	 * Drop this item's in-memory placeholder (pending / concurrentTasks), only its own copy, never the member's queue.
 	 *
-	 * `cancellation` 是**待入队对象自有的字段**（每次 `newPendingTask` 各一份），abort 只作用到传进来的这个实例；
-	 * 同一个 taskId 后来重建的 pending 是另一个实例、另一个 signal，不会被误伤。pending/concurrent 的删除
-	 * 仍然按 `=== pending` 的身份校验：别处重建的同 id 登记不能被本次收尾顺手摘掉。
+	 * `cancellation` is a **field owned by the pending-to-enqueue object** (one per `newPendingTask`), and abort only affects the instance passed in;
+	 * a pending rebuilt later for the same taskId is another instance with another signal and is not hit by mistake. The pending/concurrent delete
+	 * still checks identity against `=== pending`: a registration for the same id rebuilt elsewhere must not be swept away by this wrap-up.
 	 */
 	private releaseQueueSlot(taskId: string, pending: QueuedTask): void {
 		if (this.host.pending.get(taskId) === pending) {
@@ -3703,12 +3703,12 @@ export class TaskController {
 	}
 
 	/**
-	 * 整次派活失败时的回滚：pending / tasks.json 快照 / 超长正文文件 / 账本行。
+	 * Rollback when a whole dispatch fails: pending / the tasks.json snapshot / the oversized-body file / the ledger row.
 	 *
-	 * 账本行只在**仍是本次登记的原样**（`active`/`queued` 且未 `reportedDone`）时才删：成员已经
-	 * 合法交卷、或别的路径把它推进到 `pending_review` 的记录，不能因为一次失败收尾被抹掉。
-	 * 队列与 `concurrentTasks` 一概不动 —— 失败点都排在 `queueTask` 真正入队之前，此时摘队尾只会
-	 * 连该成员既有的队尾一起摘掉。
+	 * The ledger row is deleted only when it is **still exactly this registration** (`active`/`queued` and not `reportedDone`): a record the member already
+	 * legitimately submitted, or that another path advanced to `pending_review`, must not be erased because of one failed wrap-up.
+	 * The queue and `concurrentTasks` are not touched at all — every failure point sits before `queueTask` really enqueues, and dropping the queue tail here would
+	 * take the member's existing tail with it.
 	 */
 	private rollbackInsert(
 		taskId: string,
@@ -3721,7 +3721,7 @@ export class TaskController {
 			try {
 				rmSync(taskFilePath, { force: true });
 			} catch {
-				// 正文清理失败不盖住原始错误。
+				// A body-cleanup failure does not mask the original error.
 			}
 		}
 		if (!assignedWritten) return;
@@ -3732,11 +3732,11 @@ export class TaskController {
 			markDirty();
 		};
 		try {
-			// 回滚也要 strict：账本那一行确实写进盘就必须确实删掉，否则重启后会出现
-			// 「已 reject 但账本还在」的僵尸行。
+			// The rollback must be strict too: if that ledger row really was written to disk it must really be deleted, otherwise after a restart there is a
+			// zombie row "rejected, yet still in the ledger".
 			this.mutateAssignedTasks(removeRow, { strict: true });
 		} catch {
-			// 连回滚写盘都失败：退回非严格，至少把本进程内存态对齐，且不盖住原始错误。
+			// Even the rollback write failed: fall back to non-strict, at least align this process's memory, and do not mask the original error.
 			this.mutateAssignedTasks(removeRow);
 		}
 	}
@@ -3746,14 +3746,14 @@ export class TaskController {
 		try {
 			return this.queueTask(taskId, pending, reportPath);
 		} catch (error) {
-			// `queueTask` 同步抛出只可能是账本真写不进盘：这条登记从没开工，整条撤回再抛。
-			// 撤的是**本次**登记（tasks.json 快照 + pending + 正文），所以同一个 taskId
-			// 之后重试时不会撞「任务已存在」；`assigned-tasks.json` 里本来就没写成过。
+			// A synchronous throw from `queueTask` can only mean the ledger really cannot be written to disk: this registration never started, so the whole item is withdrawn and rethrown.
+			// What is withdrawn is **this** registration (tasks.json snapshot + pending + body), so a retry for the same taskId
+			// later does not hit "task already exists"; nothing was ever written to `assigned-tasks.json`.
 			try {
 				this.rollbackRegistration(taskId, pending, undefined);
 			} catch {
-				// 回滚自身（通常是同一故障让 tasks.json 也写不进）失败不盖住原始错误，
-				// 调用方仍能拿到「账本写失败」这条真因。
+				// A failed rollback itself (usually the same fault prevents writing tasks.json) does not mask the original error,
+				// and the caller still gets the real cause "ledger write failed".
 			}
 			throw error;
 		}
@@ -3772,14 +3772,14 @@ export class TaskController {
 		options?: { requireExistingRow?: boolean },
 	): Promise<void> {
 		const { target } = pending;
-		// 既有契约：同一 taskId 只能有一份在途 pending，这里就是它。谁有资格入队、要不要并正文，
-		// 由返工入口（`sendTalk` 的锁内判定 + `reworkDeliveryGate`）负责；**不在这里按字符串合并正文**——
-		// 那会把另一个对象/过时 generation 的正文复制进来，造成串台。
+		// Existing contract: only one in-flight pending may exist per taskId, and this is it. Who is entitled to enqueue, and whether to merge the body,
+		// is decided by the rework entry (`sendTalk`'s in-lock verdict + `reworkDeliveryGate`); the body is **not** merged by string here —
+		// that would copy in the body of another object/outdated generation and cross-wire two tasks.
 		this.host.pending.set(taskId, pending);
 		const previous = this.host.taskQueues.get(target);
 		this.reloadAssignedTasks();
 		if (options?.requireExistingRow && !this.host.assignedTasks.has(taskId)) {
-			// 只给返工入队用：缺行说明这一单已被另一个前台结单/取消，绝不能借 `rec` 旧快照把它重建回来。
+			// Only for the rework enqueue path: a missing row means this ticket was already finished/cancelled by another foreground, and `rec`'s old snapshot must never rebuild it.
 			this.releaseQueueSlot(taskId, pending);
 			throw new Error("the task is no longer on the ledger (possibly settled by another front-end); rework was not enqueued");
 		}
@@ -3791,13 +3791,13 @@ export class TaskController {
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
-			// strict：这一行是重启恢复的唯一盘上凭据，必须真写进 `tasks.json` 统一账本。
+			// strict: this row is the only on-disk credential for restart recovery, and it must really land in the unified `tasks.json` ledger.
 			try {
 				const isolatedRework = pending.reworkPrompt !== undefined && pending.reworkWorktree !== undefined;
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const existing = tasks.get(taskId);
 					if (existing) {
-						// 隔离返工在恢复时也要等真正切目录；此前保持 queued，避免重启后先亮 active。
+						// Isolated rework must also wait for the real directory switch on recovery; until then it stays queued, so a restart does not flash active first.
 						if (isolatedRework && pending.resuming && existing.state === "active") {
 							existing.state = "queued";
 						} else if (existing.state === "queued" && !previous && !isolatedRework) {
@@ -3823,9 +3823,9 @@ export class TaskController {
 					markDirty();
 				}, { strict: true });
 			} catch (error) {
-				// 账本没写成就没有「已开工」，本条的内存占位必须撤掉，否则它会变成一个
-				// 已 abort、无人驱动、也挡着同一 taskId 重试的僵尸。`tasks.json` 快照**不动**：
-				// 那是这条工单唯一的记录，恢复路线正是靠它重拾。
+				// No ledger write means no "started", so this item's in-memory placeholder must be dropped, otherwise it becomes an
+				// aborted, undriven zombie that also blocks a retry for the same taskId. The `tasks.json` snapshot is **not** touched:
+				// that is this ticket's only record, and the recovery path is exactly what relies on it.
 				this.releaseQueueSlot(taskId, pending);
 				throw error;
 			}
@@ -3866,9 +3866,9 @@ export class TaskController {
 		if (!active() || this.host.closing) {
 			return undefined;
 		}
-		// 部长的常驻目录是本部门主分支工作树：已有且非返工/恢复原隔离任务时起跑前驻留进去；
-		// 其余成员（或尚无部门主分支的部长、或正在返工原任务隔离目录的升任部长）照旧在起跑前确认上一个 checkout 已放手。
-		// 先同步判定有无常驻目录：没有时不引入额外 await，起跑时序与原先完全一致。
+		// A manager's resident directory is the department's main-branch worktree: when it exists and this is not a rework/recovery of an originally isolated task, move in before the run starts;
+		// other members (or a manager without a department main branch, or a promoted manager currently reworking the original task's isolated directory) still confirm as before the run starts that the previous checkout was released.
+		// Decide whether a resident directory exists synchronously first: when there is none, no extra await is introduced and the pre-run timing stays exactly as before.
 		const hasExplicitTaskWorktree = Boolean(pending.reworkWorktree || pending.started?.worktree);
 		const home = hasExplicitTaskWorktree
 			? undefined
@@ -3883,11 +3883,11 @@ export class TaskController {
 		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
 		if (homeWarning) this.host.onWarning(`${target} 未能驻留部门工作树：${homeWarning}`);
 		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
-		// 只读分析单（`readOnly: true`）：跳过子部门/并行 worktree 隔离与主写锁，允许同部门多 worker 并行只读调研，
-		// 由 rack 侧只读守卫硬拦仓库文件改写（仅放行 `.pi/steward/tmp/` 落设计稿）。
+		// Read-only analysis ticket (`readOnly: true`): skip sub-department/parallel worktree isolation and the main write lock, allowing several workers of the same department to research read-only in parallel,
+		// with the rack-side read-only guard hard-blocking repository file rewrites (only `.pi/steward/tmp/` design drafts are let through).
 		const effectiveWriteTask = this.host.isWriteTask(target) && pending.readOnly !== true;
-		// 部门 worker 的写任务一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支：
-		// 否则「只有一个写者」时会直接写根主目录、绕过部门主分支与部长验收。它不落主目录，也就不必等主目录写者。
+		// A department worker's write task is always cut from the department main branch into an isolated worktree, merged into the department main branch after the manager accepts it:
+		// otherwise "there is only one writer" would write the root main directory directly, bypassing the department main branch and the manager's acceptance. It does not land in the main directory, so it need not wait for the main-directory writer.
 		const departmentIsolate = effectiveWriteTask && this.host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
 		while (
 			active() &&
@@ -3922,10 +3922,10 @@ export class TaskController {
 			throw new Error(`Cannot restore the original task's worktree: ${savedCheckout.path}`);
 		}
 		const startedAt = prior?.at ?? Date.now();
-		// 权威读第 1 处（只作「值不值得起跑」的早退凭据，**不作写入凭据**）：登记到现在跨了 `dispatchBatch`/
-		// `releaseWorktree`/`mainWriter` 三个 await，这一行可能已被别台结单或改派。读失败/归属不符一律不起跑，
-		// 且必须在 `tracker.begin`/`writers.set`/`isolateFor` **之前** —— 它们会真的占用 writer 位并建出 worktree。
-		// 这里只判归属（行在、target、assigner、代次），不判状态：恢复/暂停后的行本来就可能是 `pending_review`。
+		// Authoritative read #1 (only as an early-exit credential for "is it worth starting", **not as a write credential**): registration to now crossed `dispatchBatch`/
+		// `releaseWorktree`/`mainWriter` three awaits, and this row may already have been finished or reassigned by another instance. A read failure or an ownership mismatch never starts,
+		// and it must happen **before** `tracker.begin`/`writers.set`/`isolateFor` — those really occupy a writer slot and create a worktree.
+		// Only ownership is judged here (row exists, target, assigner, generation), not state: a row after recovery/pause may legitimately be `pending_review`.
 		const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
 		if (earlyRefusal !== undefined) {
 			if (!active()) return undefined;
@@ -3947,8 +3947,8 @@ export class TaskController {
 						this.host.onWarning(isolation.warning);
 					}
 				} else if (verdict.repo) {
-					// 只要是 git 仓库且写任务落入主目录（含 detached HEAD / git rebase 冲突态）：
-					// 0) 即使起跑前以为会走隔离（如 detached HEAD 退回主目录），也必须先等现有主目录写者退出；
+					// As long as it is a git repository and the write task lands in the main directory (including detached HEAD / git rebase conflict state):
+					// 0) even if isolation was expected before starting (e.g. detached HEAD falling back to the main directory), the existing main-directory writer must exit first;
 					while (active() && this.host.mainWriter) {
 						await this.host.mainWriter;
 					}
@@ -3956,9 +3956,9 @@ export class TaskController {
 						this.host.worktrees.writers.delete(taskId);
 						return undefined;
 					}
-					// 1) 必须先拦截任何未完成的 merge/rebase/am/cherry-pick/revert 冲突现场；
-					// 2) 登记 mainWriter 互斥位，防止 detached HEAD 或主目录单写与后续合并/写者并发互踩。
-					// （非 git 目录无 worktree 隔离机制，保持直接并行回退主目录，避免多写者死锁。）
+					// 1) any unfinished merge/rebase/am/cherry-pick/revert conflict scene must be blocked first;
+					// 2) register the mainWriter mutex slot, so detached HEAD or a main-directory single writer cannot collide with later merges/writers.
+					// (A non-git directory has no worktree isolation mechanism, so it keeps falling back to the main directory with direct parallelism, avoiding multi-writer deadlock.)
 					const mainPending = pendingGitState(verdict.repo);
 					if (mainPending) {
 						throw new Error(
@@ -3979,9 +3979,9 @@ export class TaskController {
 				const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
 				const started: TaskStart = { at: startedAt, worktree };
 				if (this.host.options.sessionId) {
-					// 写入判定只看**锁内**这一行：`isolateFor` 可能刚建/带了 worktree，别台也可能在这期间改派。
-					// 归属不符就不写 `run`（尤其不许把 `run.started` 记到别人行上），并回滚本次刚建的隔离 checkout？
-					// 不必：`catch` 里已有的 `releaseWorktree` + `writers.delete` 会在下面 `throw` 时统一收拾。
+					// The write decision only looks at this row **inside the lock**: `isolateFor` may have just created/carried a worktree, and another instance may have reassigned in the meantime.
+					// On an ownership mismatch, do not write `run` (especially never record `run.started` on someone else's row), and roll back the isolated checkout just created?
+					// Not needed: the existing `releaseWorktree` + `writers.delete` in `catch` clean up uniformly when it `throw`s below.
 					let refused: string | undefined;
 					this.mutateAssignedTasks((tasks, markDirty) => {
 						const row = tasks.get(taskId);
@@ -3998,7 +3998,7 @@ export class TaskController {
 				}
 				pending.started = started;
 			}
-			// 新一轮起跑：就绪位先清零，`executeTaskBody` 在目录切好（或非隔离注入完上下文）之后才置位。
+			// A new round starts: the ready flag is cleared first, and `executeTaskBody` sets it only after the directory is switched (or, for non-isolated, after the context is injected).
 			(pending as PendingWithDir).dirReady = false;
 			return { member, startedAt, prior, isolation, releaseMainWriter };
 		} catch (error) {
@@ -4034,12 +4034,12 @@ export class TaskController {
 			const resumeNote = pending.reworkWorktree
 				? `(Note: the last rework did not finish because the session was interrupted; verify the existing changes in the current worktree before continuing task ${taskId}.)`
 				: `(Note: the last rework did not finish because the session was interrupted; verify the existing changes before continuing task ${taskId}.)`;
-			// 起跑提示指向最新契约，不重贴排队时暂存的旧正文：最新一段返工正文已由 `reworkTask` 落进
-			// `lastReworkText`（[TASKS] 的「最新返工要求」/`get_task` 可读），开跑那一刻以账本为准；
-			// 更早的合并段账本只保留最后一段，仍随提示词带上，避免窗口期正文被静默吞掉。
+			// The start prompt points at the latest contract and does not re-paste the old body staged at queue time: the latest rework body has already been written into
+			// `lastReworkText` by `reworkTask` (readable as `[TASKS]`'s "latest rework requirement" / `get_task`), and the ledger is authoritative at the moment the run starts;
+			// for earlier merged segments the ledger keeps only the last one, which still comes along with the prompt, so the window-period body is not silently swallowed.
 			const latest = this.host.assignedTasks.get(taskId)?.lastReworkText?.trim();
 			const segments = pending.reworkPrompt.split("\n\n");
-			// 只有确认末段就是账本里的最新返工正文才省掉它；对不上（契约又被改过）时宁可整段带上，不静默丢正文。
+			// Skip that last segment only when it is confirmed to be the latest rework body in the ledger; on a mismatch (the contract was edited again) rather carry the whole segment than silently drop the body.
 			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
 			const supplemental = keep.join("\n\n").trim();
 			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).`;
@@ -4068,9 +4068,9 @@ export class TaskController {
 	}
 
 	/**
-	 * 已交卷但回合被 abort 时的最小收尾：只补「报告落盘 + 摘 pending 自己那条」。
-	 * 不调 `tracker.finish`（成员在暂停中必须保持「已暂停」note）、不发回执（`report(done)` 已经发过）、
-	 * 不 `recordFact`、不新增调度 —— 后半段的 `requeueSurvivingConcurrentTasks` 保持唯一出口。
+	 * Minimal wrap-up when a round was aborted after submission: only "persist the report + drop pending's own entry".
+	 * Do not call `tracker.finish` (the member must keep a "paused" note while paused), do not send a receipt (`report(done)` already sent it),
+	 * do not `recordFact`, do not add a schedule — the later `requeueSurvivingConcurrentTasks` stays the single exit point.
 	 */
 	private settleDeliveredReport(input: {
 		taskId: string;
@@ -4081,7 +4081,7 @@ export class TaskController {
 	}): void {
 		const { taskId, pending, reportPath, startedAt, cleanupWarning } = input;
 		const target = pending.target;
-		// 零成本早退：内存里已经不是「已交卷」就不必进锁（这不是发布凭据，只是省一次锁）。
+		// Zero-cost early exit: if memory already says "not submitted" there is no need to take the lock (this is not a publish credential, merely one lock saved).
 		const assigned = this.host.assignedTasks.get(taskId);
 		if (!assigned || assigned.reportedDone !== true) return;
 		if (this.host.closing) return;
@@ -4096,40 +4096,40 @@ export class TaskController {
 		let refused: string | undefined;
 		let published = false;
 		let wroteMetricDone = false;
-		// 单次 `state.sqlite` 独占锁内先验证归属并原子发布报告（`renameSync`），再推进
-		// `tasks.json` 至 `pending_review` 并清 `run`；指标仍留在 `afterWrite`。
-		// 这样两步之间被杀也只会留下「报告在、run 未清」，可在下次启动按报告 mtime 自愈。
+		// Inside a single `state.sqlite` exclusive lock, first verify ownership and atomically publish the report (`renameSync`), then advance
+		// `tasks.json` to `pending_review` and clear `run`; metrics still stay in `afterWrite`.
+		// This way, being killed between the two steps only leaves "report present, run not cleared", which self-heals on the next start from the report's mtime.
 		const mutation = this.mutateAssignedTasks(
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
-				// 判据只认**锁内**这一行；只拦返工档（`createTask` 首跑 / `resume` / `recoverQuiesced` 保持老语义）。
+				// The criterion only trusts this row **inside the lock**; only the rework mode is blocked (`createTask`'s first run / `resume` / `recoverQuiesced` keep the old semantics).
 				if (pending.reworkPrompt !== undefined) {
 					refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, ownStarted);
 					if (refused !== undefined) return undefined;
 				}
-				// 与上面同一份判据：打回返工（`reworkTask` 复位 `reportedDone`）或从未交卷都不发布。
+				// The same criterion as above: a rework send-back (`reworkTask` resets `reportedDone`) or a never-submitted task publishes nothing.
 				if (!rec || rec.reportedDone !== true) return undefined;
-				// 正文必须取**锁内**这行的 `lastReportText`：回调外那份可能已被别台改写过。
+				// The body must be taken from this row's `lastReportText` **inside the lock**: the copy outside the callback may have been rewritten by another instance.
 				const deliveryText = rec.lastReportText?.trim() || "";
 				const body = renderReport({
 					taskId,
 					member: target,
 					task: pending.text,
 					reply: deliveryText,
-					// `renderReport` 只在 `status === "failed"` 时用 `delivery`；这里状态是 `done`，
-					// 所以正文必须显式进 `reply` —— 塞 `delivery` 会让报告印出「这一轮没有任何正文输出」。
+					// `renderReport` only uses `delivery` when `status === "failed"`; here the status is `done`,
+					// so the body must go into `reply` explicitly — putting it in `delivery` would make the report print "this round produced no body output".
 					delivery: deliveryText || undefined,
 					startedAt,
 					finishedAt: Date.now(),
 					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
 					selfEdits: this.host.planState.selfEditCount,
-					// 绝不复用本回合的失败文本：abort 的 `outcome` 是 `cancelled`，它属于运行状态，不是交付内容。
+					// Never reuse this round's failure text: an abort's `outcome` is `cancelled`, which is a run state, not delivery content.
 					outcome: { status: "done", text: "" },
 					cleanupWarning,
 				});
-				// 先在锁内原子发布报告，再推进 `pending_review` 并清 `run`：
-				// 若报告落盘失败，账本保持原样（`run` 仍在）供恢复重结算；
-				// 绝不再出现「账本已清 run、报告还没 rename」的丢报告窗口。
+				// Atomically publish the report inside the lock first, then advance `pending_review` and clear `run`:
+				// if publishing the report fails, the ledger stays as it is (`run` still there) for recovery to settle again;
+				// never again a lost-report window of "ledger already cleared run, report not yet renamed".
 				try {
 					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
 					mkdirSync(this.host.paths.reports, { recursive: true });
@@ -4142,7 +4142,7 @@ export class TaskController {
 					} catch {}
 					return undefined;
 				}
-				// 暂存成功后才推终态：`pending_review`（= 等待派活人决定）并按**本次** `run.started.at` 摘自己的 run 快照。
+				// Only after staging succeeds is the terminal state pushed: `pending_review` (= awaiting the dispatcher's decision), with this round's own run snapshot dropped by **this round's** `run.started.at`.
 				if (rec.state !== "pending_review") {
 					rec.state = "pending_review";
 					markDirty();
@@ -4155,14 +4155,14 @@ export class TaskController {
 				if (
 					this.host.options.sessionId &&
 					rec.run?.sessionId === this.host.options.sessionId &&
-					// 排队中（`ownStarted` 还没写）的返工轮也要清：交卷已登记、这一轮不再跑，
-					// 残留 run 只会把这条已可验收的工单钉成「在途」；但不能拿 `ownStarted === undefined`
-					// 去误伤已起跑或已换轮的新 run。
+					// A rework round still queued (`ownStarted` not yet written) must be cleared too: the submission is already registered and this round will not run again,
+					// and a leftover run would only pin this already-acceptable ticket as "in flight"; but `ownStarted === undefined` must not be used
+					// to hit by mistake a new run that has already started or switched rounds.
 					(ownStarted === undefined ? rec.run.started === undefined : rec.run.started?.at === ownStarted)
 				) {
 					const live = this.host.pending.get(taskId);
-					// 多一个 `live === pending`：`ownStarted` 还没写时，同名工单上可能已经挂了一条**新一轮**登记，
-					// 不能拿「两边都没 started」把它认成自己。
+					// One more `live === pending`: when `ownStarted` is not yet written, a **new round's** registration may already be attached to the same-name ticket,
+					// so "both sides have nothing started" must not mistake it for our own.
 					if (live === pending || live === undefined || (ownStarted !== undefined && live.started?.at === ownStarted)) {
 						clearTaskRun(rec);
 						markDirty();
@@ -4170,13 +4170,13 @@ export class TaskController {
 				}
 				return { recSnap: { ...rec } };
 			},
-			// 告警由这里统一发一条：`TaskStore` 的通用「未落盘」告警会让同一故障出现两条。
+			// The warning is emitted once from here: `TaskStore`'s generic "not persisted" warning would produce two lines for the same fault.
 			{
 				onUnpersisted: () => {},
 				afterWrite: (res) => {
 					if (!res) return;
-					// 与成员回合收尾（:3841）同一守卫：进程已在 closing，链路会整体停掉，
-					// 这里补记指标只会和重启后的自愈重结算叠加成重复 done。
+					// The same guard as the member round wrap-up (:3841): the process is already closing and the chain stops entirely,
+					// so recording metrics here would only stack a duplicate done on top of the self-healing re-settlement after restart.
 					if (this.host.closing) return;
 					if (wroteMetricDone) {
 						try {
@@ -4206,7 +4206,7 @@ export class TaskController {
 								});
 							}
 						} catch {
-							// 指标落盘失败不阻断交付结算。
+							// A failed metrics write does not block delivery settlement.
 						}
 					}
 				},
@@ -4216,7 +4216,7 @@ export class TaskController {
 			try {
 				unlinkSync(tmp);
 			} catch {
-				// 清理未发布的暂存文件失败不影响恢复语义。
+				// A failed cleanup of unpublished staged files does not affect recovery semantics.
 			}
 			this.host.onWarning(
 				`任务 ${taskId} 的交付未结算（账本未落盘，reason=${mutation.reason}）${published ? "，报告已发布，待下次恢复重结算" : "，报告未发布"}`,
@@ -4227,9 +4227,9 @@ export class TaskController {
 			this.host.onWarning(`任务 ${taskId} 账本已推至待验收，但报告文件发布失败：${reportPath}`);
 		}
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
-		// 暂停记录在这里**不摘**：它就是「这条工单在暂停期里等着」的唯一凭据，摘掉会让摘要虚报
-		// 「已恢复 0 条」并把成员从暂停闸门里放出来。收尾统一交给下一次 `resume` 的既有落盘过滤
-		// （报告已写盘 ⇒ `isTaskReportSettled` 为真 ⇒ 不会再被排上）。
+		// The paused record is **not** dropped here: it is the only credential for "this ticket is waiting during the pause", and dropping it would make the summary falsely report
+		// "restored 0" and let the member out of the pause gate. Wrap-up is left uniformly to the next `resume`'s existing on-disk filter
+		// (report already on disk ⇒ `isTaskReportSettled` is true ⇒ it will not be scheduled again).
 		this.host.onChange();
 	}
 
@@ -4254,10 +4254,10 @@ export class TaskController {
 		const route = assigner ?? "boss";
 		const record = isolation.isolation ? isolation.record : undefined;
 		const reply = outcome.text;
-		// M13 脱敏收口：失败错误会进入 tracker 状态、报告、回执与 timeline.jsonl，在入口统一遮蔽凭据。
+		// M13 redaction closing: failure errors enter the tracker state, reports, receipts and timeline.jsonl, so credentials are masked uniformly at the entry.
 		const error = outcome.status === "failed" ? redactCommandSecrets(outcome.error ?? "failed") : undefined;
 
-		// 兼容测试替身或未带 timeoutContext 的超时失败：在 tracker.finish 清空 currentTool 前先尝试兜底抓拍一次。
+		// Compatible with test doubles or timeout failures without timeoutContext: try one fallback capture before tracker.finish clears currentTool.
 		let resolvedTimeoutContext: TimeoutDiagnostic | undefined = outcome.timeoutContext;
 		if (!resolvedTimeoutContext && outcome.status === "failed" && error && /^no settle\b/.test(error)) {
 			const liveStatus = this.host.tracker.get(target);
@@ -4292,22 +4292,22 @@ export class TaskController {
 		}
 
 		this.host.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
-		// 只摘**自己这次登记**的那一条：`queueTask` 的 finally 也是这个判据。登记失败、或同 id 被
-		// 重新登记过后，这里若无条件 delete，就会把别人的 / 快照里正在等恢复的那条摘掉 ——
-		// 那正是「任务恢复快照丢失」的另一半。
+		// Only drop **this registration's own** entry: `queueTask`'s finally uses the same criterion. After a failed registration, or after the same id was
+		// re-registered, an unconditional delete here would drop someone else's entry / the one still awaiting recovery in the snapshot —
+		// which is the other half of "task recovery snapshot lost".
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		const finishedAt = Date.now();
-		// 纯函数：只算「这条工单该变成什么」，不碰任何外部状态；结果在回调真正作用到可信磁盘态后才可用。
-		// metricStatus 同步随本次 tasks.json 一次写入，不再放锁后二次抢锁回写（消除崩溃双计窗口）。
+		// Pure function: it only computes "what this ticket should become" and touches no external state; the result is usable only after the callback really applied it to the trusted on-disk state.
+		// metricStatus is written in that same tasks.json write, no longer re-locking after the fact to write it back (eliminating the crash double-count window).
 		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
 			const rec = tasks.get(taskId);
-			// 收尾判定同样在锁内：回合跑完时这一行可能已被另一个前台结单/改派（成员代次也可能变了）。
-			// 零写入 —— 不推 `pending_review`、不写 `lastReportText`、不清别人的 `run`；只摘自己这条 pending，
-			// 由调用方给一条告警。「成功」与「失败」两种终局都走这一条守卫。
+			// The wrap-up verdict is likewise made inside the lock: when the round finishes, this row may already have been finished/reassigned by another foreground (the member's generation may have changed too).
+			// Zero writes — no `pending_review` push, no `lastReportText` write, no clearing someone else's `run`; only this entry's own pending is dropped,
+			// and the caller emits one warning. Both terminal outcomes, "success" and "failure", go through this single guard.
 			const refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, startedAt);
 			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, refused };
 			const reported = rec?.reportedDone === true;
-			// 成员已用 report(done) 提交正式交付物时，原回合末尾的礼貌回复不得覆盖交付正文。
+			// When the member already submitted a real deliverable with report(done), the polite closing reply at the end of the original round must not overwrite the delivery body.
 			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : reply;
 			const metricStatus = reported ? "done" as const : outcome.status;
 			if (rec && !error) {
@@ -4317,12 +4317,12 @@ export class TaskController {
 				clearTaskRun(rec);
 				markDirty();
 			} else if (rec && error) {
-				// 失败终局同样进 `pending_review`（= 等待派活人决定），这样同 taskId 的 rework_task 打回能真返工，
-				// finish_task(cancelled) 也照旧可取消；停在 active 会把失败工单钉死在「在途」。
-				// 判据必须看「摘掉自己之后仍无占位」：若把快照取在 delete 之前再否决，
-				// 本次真正失败、占位就是自己这条的单反而被排除，永远推进不了 pending_review。
+				// The failure outcome also enters `pending_review` (= awaiting the dispatcher's decision), so a `rework_task` send-back for the same taskId can really rework it,
+				// and `finish_task(cancelled)` can still cancel it; staying at active would pin the failed ticket as "in flight".
+				// The criterion must look at "still no placeholder after dropping our own": taking the snapshot before delete and then vetoing
+				// would exclude exactly the ticket whose placeholder is this failed one, and it could never advance to pending_review.
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				// 失败正文也会写进账本（tasks.json）永久落盘：上游 reason 可能带着未脱敏 headline，幂等再盖一遍。
+				// The failure body is also written into the ledger (tasks.json) permanently: the upstream reason may carry an unredacted headline, so redact it again idempotently.
 				if (!reported)
 					rec.lastReportText = timeoutDetail
 						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
@@ -4334,10 +4334,10 @@ export class TaskController {
 			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, refused: undefined };
 		};
 		let reportError: string | undefined;
-		// `TaskStore.mutate` 内部已经同步重试过一轮（默认 ~500ms）；这里是同步收尾函数，不再叠加等待。
-		// 报告 `renameSync` 与 `appendTaskMetric` 全部收口在 `afterWrite`（仍在同一把 `state.sqlite` 独占锁内）：
-		// 1) 若 `tasks.json` 落盘失败，afterWrite 不会运行，正式报告保持原字节；
-		// 2) 若落盘成功，锁内立刻 rename 报告，杜绝另一前台在锁缝里抢先返工/结单后被旧进程盲覆写终版报告。
+		// `TaskStore.mutate` already retried synchronously once internally (~500ms by default); this is a synchronous wrap-up function and adds no more waiting.
+		// The report `renameSync` and `appendTaskMetric` are all gathered into `afterWrite` (still inside the same `state.sqlite` exclusive lock):
+		// 1) if the tasks.json write fails, afterWrite does not run and the official report keeps its original bytes;
+		// 2) if the write succeeds, the report is renamed immediately inside the lock, preventing another foreground from slipping into the lock gap, reworking/finishing first, and being blind-overwritten with the final report by the stale process.
 		const mutation = this.mutateAssignedTasks(applyOutcome, {
 			onUnpersisted: () => {},
 			afterWrite: (res) => {
@@ -4347,7 +4347,7 @@ export class TaskController {
 					member: target,
 					task: text,
 					reply: res.text,
-					// 只认已确证的正式交付正文：`res.text` 在本回合已被换成末段正文，那正是失败的零碎输出。
+					// Only the confirmed official delivery body counts: `res.text` has been replaced by the last-segment body within this round, which is exactly the failure's fragmentary output.
 					delivery: res.reported ? res.record.lastReportText?.trim() || undefined : undefined,
 					error,
 					startedAt,
@@ -4364,7 +4364,7 @@ export class TaskController {
 					renameSync(tmp, reportPath);
 				} catch (err) {
 					reportError = (err as Error).message;
-					// 发布失败（报告路径被目录占位/rename 失败）同样不能留 *.tmp 残骸。
+					// A failed publish (report path taken by a directory / rename failure) likewise must not leave *.tmp debris behind.
 					cleanupReportTmp(reportPath);
 				}
 				try {
@@ -4392,15 +4392,15 @@ export class TaskController {
 						...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
 					});
 				} catch {
-					// 指标落盘失败不阻断回执投递。
+					// A failed metrics write does not block receipt delivery.
 				}
 			},
 		});
 		if (!mutation.applied) {
-			// 账本这一步没落盘（`reason` = busy/read/write/callback）：本次交付**不结算**。
-			// 正式报告保持原字节、不发 `[reply from …]`、不起 viz、不记 metric/fact、不推进状态、不摘 run ——
-			// 只留一条明确告警，等派活人重试。绝不用本进程内存里的行兜底：那会凭空造出「已收报告 / 已待验收」
-			// 的假象，而磁盘上一行都没变（stale 进程的数据一律不作数）。
+			// This ledger step was not persisted (`reason` = busy/read/write/callback): this delivery is **not settled**.
+			// The official report keeps its original bytes, no `[reply from …]` is sent, no viz event is started, no metric/fact is recorded, the state is not advanced and the run is not dropped —
+			// only one explicit warning is left, awaiting the dispatcher's retry. Never fall back to the row in this process's memory: that would conjure up a fake
+			// "report received / awaiting review" while nothing at all changed on disk (data from a stale process never counts).
 			this.host.onWarning(
 				`任务 ${taskId} 账本未落盘（reason=${mutation.reason}），本次交付未结算；正式报告未写入，成员会话输出保留在原 session 文件（${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}）。`,
 			);
@@ -4414,8 +4414,8 @@ export class TaskController {
 		const { record: assigned, reported: alreadyReportedDone, refused } = mutation.value;
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (refused !== undefined) {
-			// 锁内判定：这一行已不属于本次回合（被其他前台结单/改派，或成员代次已变）。收尾零写入，
-			// 只摘自己这条 pending 并告警一条 —— 既不写报告、也不发回执、也不推状态；同时释放等待方避免空等 1 小时。
+			// In-lock verdict: this row no longer belongs to this round (finished/reassigned by another foreground, or the member's generation changed). The wrap-up writes nothing,
+			// only drops this entry's own pending and emits one warning — no report written, no receipt sent, no state pushed; the waiter is still released so it does not idle for an hour in vain.
 			if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 			this.host.onWarning(`任务 ${taskId} 本轮产出未结算：${refused}`);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
@@ -4426,8 +4426,8 @@ export class TaskController {
 			return;
 		}
 		if (!assigned) {
-			// 工单已被本前台或另一前台提前 finish_task（结单/取消）或 stop/fire 移除：
-			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执；只释放可能仍挂着的等待方。
+			// The ticket was already finished/cancelled early by this or another foreground's finish_task, or removed by stop/fire:
+			// the report of an already finished/cancelled ticket must not be overwritten as done, and no completion receipt may be sent; only the possibly pending waiter is released.
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
 				reason: "the task was settled or removed",
@@ -4461,7 +4461,7 @@ export class TaskController {
 				);
 				this.host.broadcastMemberContexts(false);
 			} catch {
-				// 共享事实写入失败不阻断回执投递。
+				// A failed shared-fact write does not block receipt delivery.
 			}
 		}
 		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
@@ -4500,7 +4500,7 @@ export class TaskController {
 		}
 	}
 
-	/** 共享回合因主任务取消而中止时，把搭载在该回合上、未被取消的并发非写任务重新排入独立回合执行。 */
+	/** When a shared turn is aborted because the main task was cancelled, re-enqueue the non-write concurrent tasks riding that turn, which were not cancelled, as independent turns. */
 	private requeueSurvivingConcurrentTasks(target: string): void {
 		if (this.host.stopped || this.host.closing || this.host.isPaused || this.host.stoppingMembers.has(target)) return;
 		for (const otherId of [...this.host.concurrentTasks]) {
@@ -4521,7 +4521,7 @@ export class TaskController {
 		}
 	}
 
-	/** 起跑前发现账本归属已变：告警、摘掉本条占位并通知等待者，绝不补写结果。 */
+	/** Before the run starts, the ledger ownership is found changed: warn, drop this entry's placeholder and notify the waiters; never write a result. */
 	private abandonScheduledRun(taskId: string, pending: QueuedTask, reason: string): void {
 		const target = pending.target;
 		this.host.onWarning(`任务 ${taskId} 本轮未执行：${reason}`);
@@ -4541,15 +4541,15 @@ export class TaskController {
 			return;
 		}
 		const assignedBeforeStart = this.host.assignedTasks.get(taskId);
-		// 交卷已登记（`pending_review` + `reportedDone`）而这一轮还没起跑：再跑一遍就是重跑，且这一轮的
-		// 收尾也永远不会发生 —— 起跑的 `ownershipOfRow(..., START_STATES)` 只认 active/queued，必然拒绝。
-		// 返工档同样走这条短路（原先只短路首跑/恢复）：只补「报告落盘 + 清 run + 摘自己这条 pending」。
+		// Submitted and registered (`pending_review` + `reportedDone`) while this round has not started: running it again would be a re-run, and this round's
+		// wrap-up would never happen either — the start's `ownershipOfRow(..., START_STATES)` only accepts active/queued and necessarily refuses.
+		// The rework mode takes this short-circuit too (it used to cover only first-run/recovery): only "persist the report + clear run + drop this entry's own pending" is done.
 		const deliveredBeforeStart =
 			assignedBeforeStart?.reportedDone === true &&
 			(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
 		if ((!pending.resuming || pending.resumedBeforeDelivery) && deliveredBeforeStart) {
-			// 该排队单（含 pause/resume 恢复后排在队尾的并发单）在出队前已被成员提前 report(done) 交卷：
-			// 补写报告、结算非零用量桶并释放队列槽，不再覆写回 active 重跑或写入 0-token 假指标。
+			// This queued ticket (including a concurrent one queued at the tail after pause/resume) was submitted early by the member with report(done) before dequeue:
+			// write the report, settle the non-zero usage bucket and release the queue slot, instead of overwriting it back to active for a re-run or writing a fake 0-token metric.
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
 			this.releaseQueueSlot(taskId, pending);
 			this.host.onChange();
@@ -4573,7 +4573,7 @@ export class TaskController {
 				return error;
 			});
 			if (prepared instanceof OwnershipRefused) {
-				// 归属在起跑前就被别台改掉：静默收尾（正常取消会被 `active()` 先拦下，那种情况不告警）。
+				// Ownership was changed by another instance before the run started: wrap up silently (a normal cancellation is caught earlier by `active()`, and that case does not warn).
 				if (!active()) return;
 				this.host.onWarning(`任务 ${taskId} 本轮未执行：${prepared.reason}`);
 				this.releaseQueueSlot(taskId, pending);
@@ -4623,14 +4623,14 @@ export class TaskController {
 				this.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: activatedAt });
 			}
 
-			// 提示词必须在**目录就绪之后**才组合：窗口里（`prepareTaskWorkspace` 已置 `started`、还没切目录）
-			// 并进 `pending.reworkPrompt` 的正文，要由这一次组合读进提示词 —— 恰好一次、在正确的目录上。
-			// `composeTaskPrompt` 只读 pending/member，与目录无关，挪到这里是安全的。
-			// 执行期窗口的权威校验（第一处，赶在下面 `syncMemberContext`/`setMemberDir` 之前）：从登记到这一刻要跨好几个 await
-			// （`prepareTaskWorkspace`），期间另一个前台完全可能把这一单结单或改派。这里只做**只读**预检；
-			// 真正写 active 移到目录切换完成之后，避免隔离返工在 worktree 尚未切过去时提前变 active。
-			// 只拦「返工」这一档：`createTask` 首跑、`resume`/`recoverQuiesced` 恢复与普通任务保持老兼容
-			// （返工标记取 `reworkPrompt`：返工一定带正文，首跑与恢复的 pending 不带）。
+			// The prompt must be composed only **after the directory is ready**: a body merged into `pending.reworkPrompt` during the window (`prepareTaskWorkspace` has set `started`, directory not yet switched)
+			// has to be read into the prompt by this composition — exactly once, in the right directory.
+			// `composeTaskPrompt` only reads pending/member and is directory-independent, so moving it here is safe.
+			// Authoritative check of the execution window (first place, before the `syncMemberContext`/`setMemberDir` below): from registration to this moment several awaits are crossed
+			// (`prepareTaskWorkspace`), and during them another foreground may well have finished or reassigned this ticket. This is only a **read-only** pre-check;
+			// the real write of active moves to after the directory switch completes, so isolated rework does not turn active early while the worktree has not switched yet.
+			// Only the "rework" mode is blocked: `createTask`'s first run, `resume`/`recoverQuiesced` recovery and normal tasks keep the old compatibility
+			// (the rework marker is `reworkPrompt`: rework always carries a body, while first-run and recovery pendings do not).
 			const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
 			if (earlyRefusal !== undefined) {
 				if (!active()) return;
@@ -4646,9 +4646,9 @@ export class TaskController {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
 				return;
 			}
-			// 目录已切换后再把账本从 queued 翻到 active，并补齐隔离任务的 `worktreeBranch`；
-			// 放在 `syncMemberContext` 与 `dirReady = true` 之前，确保单次推送即带最新 active/worktree，
-			// 且 `dirReady = true` / `beforeRun` 到 `pool.runTask` 之间保持完全同步、无额外 await 窗口。
+			// After the directory has switched, flip the ledger from queued to active and fill in the isolated task's `worktreeBranch`;
+			// place it before `syncMemberContext` and `dirReady = true`, so a single push already carries the latest active/worktree,
+			// and the span from `dirReady = true` / `beforeRun` to `pool.runTask` stays fully synchronous with no extra await window.
 			const currentAssigned = this.host.assignedTasks.get(taskId);
 			const needsWorktreeBranch =
 				isolation.isolation && currentAssigned?.worktreeBranch !== isolation.record.branch;
@@ -4671,12 +4671,12 @@ export class TaskController {
 				}
 			}
 			await this.host.syncMemberContext(target, true);
-			// 目录/上下文都就绪了：从这一刻起，`sendTalk` 的 `started` 才能判成 `join`（正文可以 steer 进这一轮）。
+			// Directory and context are both ready: from this moment `sendTalk`'s `started` can be judged `join` (the body can steer into this round).
 			(pending as PendingWithDir).dirReady = true;
-			// 执行期窗口的权威校验（第二处，`setMemberDir`/`syncMemberContext` 之后、组合提示词之前）：
-			// 这两次 await 才是真正的窗口 —— 卡在这里时另一个前台完全可能把行结单或改派。`sendTalk` 的 gate
-			// 管不到（这个回合是 `queueTask` 早就注册好的），所以只认盘上的行：归属/派活人/状态对不上就不跑，
-			// 绝不把旧正文送给已被改派走的成员。读盘失败同样 fail closed（宁可不跑）。
+			// Authoritative check of the execution window (second place, after `setMemberDir`/`syncMemberContext` and before composing the prompt):
+			// these two awaits are the real window — stuck here, another foreground may well have finished or reassigned the row. `sendTalk`'s gate
+			// cannot cover it (this round was registered long ago by `queueTask`), so only the on-disk row counts: on an ownership/dispatcher/state mismatch it does not run,
+			// and an old body is never handed to a member who has been reassigned away. Read failures likewise fail closed (rather not run).
 			const { prompt, nextSnapshot, consumedTimeout } = this.composeTaskPrompt(taskId, pending, member, prior);
 			if (!active()) {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
@@ -4686,9 +4686,9 @@ export class TaskController {
 			const taskStreaming: "steer" | "followUp" = isSuperiorOf(this.host.team, taskAssigner, member)
 				? "steer"
 				: "followUp";
-			// 第三处（也是最后一处）权威读：每次**真实投递**前各读一次（这里 + 下面首轮异常后的重试）。
-			// 它与前面那次「副作用前预读」隔着 `setMemberDir`/`syncMemberContext`，正是沈岚复现的执行期窗口；
-			// 只拦返工档（`reworkPrompt` 存在的才算返工），`createTask` 首跑 / `resume` / `recoverQuiesced` 保持老兼容。
+			// Third place (and the last) authoritative read: one per **real delivery** (here + the retry after the first-round exception).
+			// It is separated from the earlier "pre-read before side effects" by `setMemberDir`/`syncMemberContext`, exactly the execution window Shen Lan reproduced;
+			// only the rework mode is blocked (only a `reworkPrompt` counts as rework), while `createTask`'s first run / `resume` / `recoverQuiesced` keep the old compatibility.
 			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 			if (beforeRun) {
 				if (!active()) return;
@@ -4721,7 +4721,7 @@ export class TaskController {
 				}
 				retries += 1;
 				this.host.tracker.markDead(target);
-				// 重试就是第二次真实投递：首轮崩溃期间别的前台完全可能把这一单结单/改派，所以再读一次。
+				// A retry is the second real delivery: during the first round's crash another foreground may well have finished/reassigned this ticket, so read once more.
 				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 				if (beforeRetry) {
 					this.host.onWarning(`任务 ${taskId} 本轮未重跑：${beforeRetry}`);
@@ -4760,7 +4760,7 @@ export class TaskController {
 			}
 			this.host.worktrees.writers.delete(taskId);
 			if (!isolation.isolation && !this.host.stopped && this.host.worktrees.isBound(target)) {
-				// 运行期间若部长被降职/调离，任务结束后立即对账释放旧部门工作树绑定。
+				// If the manager is demoted/transferred during the run, reconcile and release the old department worktree binding immediately after the task ends.
 				const home = this.host.homeWorktreeOf(target);
 				if (!home || this.host.worktrees.boundDirOf(target) !== home.path) {
 					await this.host.reconcileHomeBinding(target).catch(() => {});
@@ -4795,29 +4795,29 @@ export class TaskController {
 		} else if (
 			!pending.settledByFinish &&
 			cancellation.signal.aborted &&
-			// 只在「同一 taskId 已被真实地重新 pending」时放弃补写：那说明新一轮已在跑，
-			// 本轮报告落盘归新一轮管。pending 为空（暂停/停活摘走）不算顶替，照旧补写。
+			// Only skip the backfill when "the same taskId has really been re-pended": that means a new round is already running,
+			// and this round's report persistence is the new round's business. An empty pending (dropped by pause/stop-work) does not count as being superseded, and the backfill still happens.
 			!(this.host.pending.get(taskId) !== undefined && this.host.pending.get(taskId) !== pending)
 		) {
-			// 已交卷 + 回合被 abort（暂停/取消）：`settleTaskOutcome` 整块按 `active()` 跳过，报告永远不落盘，
-			// 恢复时又因 `isTaskReportSettled` 只看文件而被当成「未结算中断」整轮重跑。这里只补落盘，不重跑。
+			// Submitted and the round was aborted (pause/cancel): `settleTaskOutcome` is skipped wholesale on `active()`, so the report is never persisted,
+			// and on recovery `isTaskReportSettled` only looks at the file and treats it as an "unsettled interruption" to re-run entirely. Here only the persistence is backfilled, with no re-run.
 			this.settleDeliveredReport({ taskId, pending, reportPath, startedAt, cleanupWarning });
 		}
 		if (this.host.stopped || this.host.closing) return;
-		// 正常结束与取消走同一条尾部：搭乘进来的并行工单（`insert` 只投了一条「新增任务 …」触发消息）
-		// 在同一轮里没有属于它自己的产出 —— 主回合的 `outcome.text` 是主单那一段，直接拿它结算会让
-		// 两条工单的正文逐字节相同、谁也认不出是谁的交付。统一交给 `requeueSurvivingConcurrentTasks`
-		// 排成独立回合，由各自那一轮正常结算；它已有的 `stoppingMembers`/`isPaused`/`settledByFinish`/
-		// `reportedDone` 三类跳过条件就是这里需要的全部判据，不要在尾部另写一份。
+		// A normal end and a cancellation share the same tail: a parallel ticket riding along (`insert` delivered only one "new task …" trigger message)
+		// has no output of its own in that round — the main round's `outcome.text` is the main ticket's segment, and settling it directly would make
+		// the two tickets' bodies byte-identical, so nobody could tell whose delivery it is. This is left uniformly to `requeueSurvivingConcurrentTasks`
+		// to be scheduled as an independent round and settled normally by each round; its existing skip conditions `stoppingMembers`/`isPaused`/`settledByFinish`/
+		// `reportedDone` are all the criteria needed here, so no second copy should be written in the tail.
 		this.requeueSurvivingConcurrentTasks(target);
 	}
 }
 
-/** 清理报告落盘的半成品 tmp（rename 失败或进程内其它发布失败时调用）；删除失败不影响结单/交付语义。 */
+/** Clean up the half-written tmp of a persisted report (called when rename fails or another in-process publish fails); a deletion failure does not affect finish/delivery semantics. */
 function cleanupReportTmp(reportPath: string): void {
 	try {
 		unlinkSync(`${reportPath}.${process.pid}.tmp`);
 	} catch {
-		// tmp 本就不存在或已被清理：无需处理。
+		// The tmp does not exist or was already cleaned up: nothing to do.
 	}
 }
