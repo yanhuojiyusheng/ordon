@@ -1718,6 +1718,8 @@ export function mergeWorktree(
 	const ignored = ignoredArtifacts(record.path);
 	// A failed merge must say plainly whether the isolated branch's commit happened, so leave a trace here.
 	let committedNow = false;
+	const customMsg = options.message?.trim();
+	const snapshotMsg = customMsg || `steward: ${record.taskId}`;
 	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
 		return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
@@ -1727,7 +1729,7 @@ export function mergeWorktree(
 		if (!added.ok) {
 			return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
 		}
-		const committed = git(record.path, ["commit", "--only", "-m", `steward: ${record.taskId}`, "--", ...PROJECT_PATHS]);
+		const committed = git(record.path, ["commit", "--only", "-m", snapshotMsg, "--", ...PROJECT_PATHS]);
 		if (!committed.ok) {
 			return {
 				ok: false,
@@ -1745,7 +1747,6 @@ export function mergeWorktree(
 		};
 	}
 	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
-	const customMsg = options.message?.trim();
 	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
 	const defaultSquashMsg =
 		record.kind === "department" && record.department
@@ -1807,7 +1808,7 @@ export function mergeWorktree(
 			const detail = (squashed.stderr || squashed.stdout || "merge failed").trim();
 			return {
 				ok: false,
-				...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, {
+				...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow, message: snapshotMsg }, {
 					en: targetLabel,
 					zh: targetLabelZh,
 				}),
@@ -1842,7 +1843,7 @@ export function mergeWorktree(
 		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
 		return {
 			ok: false,
-			...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow }, {
+			...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow, message: snapshotMsg }, {
 					en: targetLabel,
 					zh: targetLabelZh,
 				}),
@@ -2111,6 +2112,7 @@ function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
 interface IsolationCommit {
 	taskId: string;
 	committed: boolean;
+	message?: string;
 }
 
 const MAIN_DIRECTORY_LABEL: BilingualMessage = { en: "the main directory", zh: "主目录" };
@@ -2150,14 +2152,15 @@ function pendingReason(
 			? `this merge hit conflicts; the state was kept${markedEn}`
 			: `the merge did not finish; Git left the state behind${markedEn}`;
 		const headlineZh = state.conflicting.length ? `本次合并产生冲突，已保留现场${markedZh}` : `合并未完成，Git 已留下现场${markedZh}`;
+		const isoLabel = isolation?.message || `steward: ${isolation?.taskId ?? ""}`;
 		const isoNoteEn = isolation
 			? isolation.committed
-				? `the changes were committed in the isolation directory as steward: ${isolation.taskId} (not merged)`
+				? `the changes were committed in the isolation directory as ${isoLabel} (not merged)`
 				: "the isolation directory had no uncommitted changes (no new commit)"
 			: "";
 		const isoNoteZh = isolation
 			? isolation.committed
-				? `已在隔离目录把改动提交为 steward: ${isolation.taskId}（未合并）`
+				? `已在隔离目录把改动提交为 ${isoLabel}（未合并）`
 				: "隔离目录本来就没有未提交改动（未产生新提交）"
 			: "";
 		const isoEn = isoNoteEn ? `${isoNoteEn}. ` : "";
@@ -2390,6 +2393,14 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 }
 
 function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: string): number | undefined {
+	// If the worktree branch never moved past its creation commit (`baseCommit`), it has 0 commits of its own,
+	// even if the baseline branch was later rewritten (rebase / amend / reset) so `baseCommit` is no longer an ancestor of `refs/heads/<base>`.
+	if (record.baseCommit) {
+		const targetOid = git(cwd, ["rev-parse", "--verify", "--quiet", targetRef]);
+		if (targetOid.ok && targetOid.stdout.trim() === record.baseCommit) {
+			return 0;
+		}
+	}
 	let baselineRef: string | undefined;
 	if (record.base && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.base}`]).ok) {
 		baselineRef = `refs/heads/${record.base}`;

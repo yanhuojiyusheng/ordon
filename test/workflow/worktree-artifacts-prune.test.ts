@@ -968,3 +968,46 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("worktree: baseline history rewrite does not lock an untouched worktree (HEAD === baseCommit), while real local commits remain protected; custom merge message is reused for auto-snapshot", () => {
+	const dir = freshRepo("wt-rewrite-and-msg");
+	try {
+		// Make an extra baseline commit so amending it diverges from the created worktrees' baseCommit.
+		writeFileSync(join(dir, "base.txt"), "v1\n");
+		wt.git(dir, ["add", "base.txt"], false);
+		wt.git(dir, ["commit", "-qm", "base v1"], false);
+
+		const untouched = wt.createWorktree({ root: dir, taskId: "t-untouched-rewrite" });
+		const withCommit = wt.createWorktree({ root: dir, taskId: "t-committed-rewrite" });
+		writeFileSync(join(withCommit.path, "member.txt"), "real work\n");
+		wt.git(withCommit.path, ["add", "member.txt"], false);
+		wt.git(withCommit.path, ["commit", "-qm", "feat: member work"], false);
+
+		// Rewrite baseline history (amend base commit) so the original baseCommit is no longer an ancestor of HEAD.
+		writeFileSync(join(dir, "base.txt"), "v1-amended\n");
+		wt.git(dir, ["add", "base.txt"], false);
+		wt.git(dir, ["commit", "--amend", "-qm", "base v1 amended"], false);
+
+		// 1) Untouched worktree (HEAD === baseCommit, clean tree) must be recognized as having 0 commits of its own and droppable without force.
+		const untouchedValidity = wt.inspectWorktreeValidity(untouched);
+		expect(untouchedValidity.valid, `untouched worktree after baseline rewrite should be droppable: ${JSON.stringify(untouchedValidity)}`).toBe(false);
+		expect(untouchedValidity.aheadCommits).toBe(0);
+		expect(wt.removeWorktree(untouched).ok).toBe(true);
+
+		// 2) Worktree with a real member commit must still be protected as valid: true.
+		const committedValidity = wt.inspectWorktreeValidity(withCommit);
+		expect(committedValidity.valid, `worktree with real commit must remain protected: ${JSON.stringify(committedValidity)}`).toBe(true);
+		expect(committedValidity.aheadCommits).toBeGreaterThan(0);
+		wt.removeWorktree(withCommit, { force: true });
+
+		// 3) Auto-snapshot commit during mergeWorktree reuses custom `message` when provided.
+		const snapWt = wt.createWorktree({ root: dir, taskId: "t-semantic-snap" });
+		writeFileSync(join(snapWt.path, "snap.txt"), "semantic\n");
+		const merged = wt.mergeWorktree(snapWt, { strategy: "no-ff", message: "feat(i18n): semantic auto-snapshot" });
+		expect(merged.ok, `merge should succeed: ${merged.reason}`).toBe(true);
+		const secondParentSubject = wt.git(dir, ["log", "-1", "--format=%s", "HEAD^2"]).stdout.trim();
+		expect(secondParentSubject).toBe("feat(i18n): semantic auto-snapshot");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
