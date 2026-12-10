@@ -41,19 +41,19 @@ const blockedPaths = (root: string) => [
 	join(root, ".pi/steward/patches-archive/old.patch"),
 ];
 
-it("manager 未切入部门工作树：写 .pi/steward/tmp/** 与 teams/<team>/tmp/** 放行", () => {
+it("manager not checked into the department worktree: writing .pi/steward/tmp/** and teams/<team>/tmp/** is allowed", () => {
 	const repo = freshRepo("wt-mgr-tmp-allow");
 	try {
 		for (const path of allowedPaths(repo)) {
-			expect(isManagerRootRepoWritePath(path, repo), `应放行临时产物：${path}`).toBe(false);
+			expect(isManagerRootRepoWritePath(path, repo), `tmp artifacts should be allowed: ${path}`).toBe(false);
 			expect(
 				checkWorktreeToolCall({ toolName: "write", input: { path } }, repo, { isolated: false, role: "manager" }),
-				`checkWorktreeToolCall 不应拦临时产物：${path}`,
+				`checkWorktreeToolCall must not block tmp artifacts: ${path}`,
 			).toBe(undefined);
 		}
 		// Allowed likewise when the dir does not exist yet (canonicalisation must handle missing multi-level parents).
 		mkdirSync(join(repo, ".pi/steward/tmp"), { recursive: true });
-		writeFileSync(join(repo, ".pi/steward/tmp/run.log"), "日志\n");
+		writeFileSync(join(repo, ".pi/steward/tmp/run.log"), "log\n");
 		expect(
 			checkWorktreeToolCall({ toolName: "write", input: { path: join(repo, ".pi/steward/tmp/run.log") } }, repo, {
 				isolated: false,
@@ -65,26 +65,26 @@ it("manager 未切入部门工作树：写 .pi/steward/tmp/** 与 teams/<team>/t
 	}
 });
 
-it("manager 未切入部门工作树：写源码、状态账本或兄弟 worktree 仍被硬拦", () => {
+it("manager not checked into the department worktree: writing source, state ledgers or a sibling worktree is still hard-blocked", () => {
 	const repo = freshRepo("wt-mgr-tmp-block");
 	try {
 		mkdirSync(join(repo, ".pi/steward/tmp"), { recursive: true });
 		mkdirSync(join(repo, ".pi/steward/patches"), { recursive: true });
 		for (const path of blockedPaths(repo)) {
-			expect(isManagerRootRepoWritePath(path, repo), `必须硬拦：${path}`).toBe(true);
+			expect(isManagerRootRepoWritePath(path, repo), `must be hard-blocked: ${path}`).toBe(true);
 			const blocked = checkWorktreeToolCall({ toolName: "write", input: { path } }, repo, {
 				isolated: false,
 				role: "manager",
 			});
-			expect(blocked?.block, `checkWorktreeToolCall 必须拦：${path}`).toBe(true);
-			expect(blocked?.reason, "应复用 manager 根仓写拦截理由").toBe(MANAGER_ROOT_WRITE_BLOCK_REASON);
+			expect(blocked?.block, `checkWorktreeToolCall must block: ${path}`).toBe(true);
+			expect(blocked?.reason, "it should reuse the manager root-repo write block reason").toBe(MANAGER_ROOT_WRITE_BLOCK_REASON);
 		}
 	} finally {
 		rmSync(repo, { recursive: true, force: true });
 	}
 });
 
-it("manager 未切入部门工作树：显式 repoRoot 与从子包启动时 tmp 放行语义一致", () => {
+it("manager not checked into the department worktree: an explicit repoRoot and starting from a sub-package allow tmp the same way", () => {
 	const repo = freshRepo("wt-mgr-tmp-subpkg");
 	try {
 		mkdirSync(join(repo, "pkg/src"), { recursive: true });
@@ -95,15 +95,15 @@ it("manager 未切入部门工作树：显式 repoRoot 与从子包启动时 tmp
 				role: "manager",
 				repoRoot: repo,
 			}),
-			"子包启动下 teams/<team>/tmp 与 tmp 均应放行",
+			"under a sub-package start, both teams/<team>/tmp and tmp should be allowed",
 		).toBe(undefined);
 		expect(
 			isManagerRootRepoWritePath(join(repo, "pkg/.pi/steward/teams/fix/tmp/note.md"), join(repo, "pkg/src"), repo),
-			"子包启动下 teams/<team>/tmp 应放行",
+			"under a sub-package start, teams/<team>/tmp should be allowed",
 		).toBe(false);
 		expect(
 			isManagerRootRepoWritePath(join(repo, "src/index.ts"), join(repo, "pkg/src"), repo),
-			"子包启动下源码仍须硬拦",
+			"under a sub-package start, source must still be hard-blocked",
 		).toBe(true);
 	} finally {
 		rmSync(repo, { recursive: true, force: true });

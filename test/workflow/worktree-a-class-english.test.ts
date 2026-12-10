@@ -22,8 +22,8 @@ interface Receipt {
  * displaced by English nor had its meaning changed.
  */
 function expectEnglishReceipt(label: string, receipt: Receipt, zhFragment: string): void {
-	expect(CJK.test(receipt.message), `${label} 的 message 必须是英文单语：${receipt.message}`).toBe(false);
-	expect(receipt.messageZh ?? "", `${label} 丢了 messageZh，中文原文只准留在这里`).includes(zhFragment);
+	expect(CJK.test(receipt.message), `${label} message must be English-only: ${receipt.message}`).toBe(false);
+	expect(receipt.messageZh ?? "", `${label} lost messageZh; the original Chinese belongs here only`).includes(zhFragment);
 }
 
 /**
@@ -31,7 +31,7 @@ function expectEnglishReceipt(label: string, receipt: Receipt, zhFragment: strin
  *
  * Covers the failure and partial-failure paths of six receipt kinds: merge / sync / drop / prune / show / department main branch.
  */
-it("worktree 族回执：message 英文单语，messageZh 保留中文原文", async () => {
+it("worktree family receipts: message is English-only while messageZh keeps the original Chinese", async () => {
 	const dir = freshRepo("wt-a-class-english");
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -43,42 +43,42 @@ it("worktree 族回执：message 英文单语，messageZh 保留中文原文", a
 	const coord = new WorktreeCoordinator(dir, paths, pool);
 
 	// 1) The four failure receipts for a missing task: show / merge / sync / drop.
-	expectEnglishReceipt("show 缺单", coord.inspectWorktree("t-none"), "任务 t-none 没有隔离 checkout（它可能就在主目录跑的）");
-	expectEnglishReceipt("merge 缺单", coord.mergeWorktree("t-none"), "任务 t-none 没有隔离 checkout");
-	expectEnglishReceipt("sync 缺单", coord.syncWorktree("t-none"), "未找到工作树：t-none");
-	expectEnglishReceipt("drop 缺单", coord.discardWorktree("t-none"), "任务 t-none 没有隔离 checkout");
+	expectEnglishReceipt("show missing task", coord.inspectWorktree("t-none"), "任务 t-none 没有隔离 checkout（它可能就在主目录跑的）");
+	expectEnglishReceipt("merge missing task", coord.mergeWorktree("t-none"), "任务 t-none 没有隔离 checkout");
+	expectEnglishReceipt("sync missing task", coord.syncWorktree("t-none"), "未找到工作树：t-none");
+	expectEnglishReceipt("drop missing task", coord.discardWorktree("t-none"), "任务 t-none 没有隔离 checkout");
 
 	// 2) show after real isolation: English labels coexist with the original Chinese.
 	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
 	const isolated = coord.isolateFor("t-a", "w1", team, verdict);
-	expect(isolated.isolation, `应真隔离：${JSON.stringify(isolated)}`).toBeTruthy();
+	expect(isolated.isolation, `should be truly isolated: ${JSON.stringify(isolated)}`).toBeTruthy();
 	const shown = coord.inspectWorktree("t-a");
 	expect(shown.ok).toBe(true);
-	expect(CJK.test(shown.message), `show 的英文回执：${shown.message}`).toBe(false);
+	expect(CJK.test(shown.message), `the show receipt in English: ${shown.message}`).toBe(false);
 	expect(shown.message).toContain("branch:");
-	expect(shown.messageZh ?? "", "show 的 messageZh 必须保留中文标签").toContain("分支:");
+	expect(shown.messageZh ?? "", "the show messageZh must keep the Chinese label").toContain("分支:");
 
 	// 3) Dirty merge target -> merge refuses: an English refusal while `messageZh` keeps the pre-migration Chinese verbatim.
 	await coord.releaseWorktree("w1");
 	writeFileSync(join(dir, "README.md"), "dirty\n");
 	const refused = coord.mergeWorktree("t-a");
 	expect(refused.ok).toBe(false);
-	expect(refused.message, `脏目标拒绝须说明原因：${refused.message}`).toContain("uncommitted changes");
-	expectEnglishReceipt("merge 脏目标拒绝", refused, "存在未提交的改动（共 1 个文件），为避免破坏工作区或污染改动归因，已拒绝合并");
+	expect(refused.message, `the dirty-target refusal should explain why: ${refused.message}`).toContain("uncommitted changes");
+	expectEnglishReceipt("merge dirty-target refusal", refused, "存在未提交的改动（共 1 个文件），为避免破坏工作区或污染改动归因，已拒绝合并");
 
 	// 4) prune dry run: English receipt + the original Chinese (including "dry run, nothing deleted").
 	const pruned = coord.pruneWorktrees({ dryRun: true });
 	expect(pruned.message).toContain("[dry run: nothing was deleted]");
-	expectEnglishReceipt("prune 演练", pruned, "[演练未执行删除]");
+	expectEnglishReceipt("prune dry run", pruned, "[演练未执行删除]");
 
 	// 5) Batch discard: English receipt + the original Chinese.
 	const droppedAll = coord.discardAllWorktrees({ force: true });
 	expect(droppedAll.message).toContain("batch-dropped");
-	expectEnglishReceipt("批量丢弃", droppedAll, "已批量丢弃");
+	expectEnglishReceipt("batch discard", droppedAll, "已批量丢弃");
 
 	// 6) Department main branch: two refusal receipts, for an empty name and for a non-git repo.
 	expectEnglishReceipt(
-		"部门主分支空名",
+		"empty department main-branch name",
 		coord.ensureDepartmentWorktree("", team),
 		"部门名不能为空，无法建立部门主分支。",
 	);

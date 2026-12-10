@@ -82,11 +82,11 @@ export async function waitForChildFile(
 		while (!existsSync(path)) {
 			if (seenExit !== null || child.exitCode !== null || child.signalCode !== null) {
 				const why = seenExit ?? `code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}`;
-				throw new Error(`子进程先退出了（${why}），没写出 ${label}：${describeChild(child, stderrChunks.join(""), path)}`);
+				throw new Error(`the child exited first (${why}) before writing ${label}: ${describeChild(child, stderrChunks.join(""), path)}`);
 			}
 			const left = deadline - Date.now();
 			if (left <= 0) {
-				throw new Error(`等 ${label} 超时（${timeoutMs}ms）：${describeChild(child, stderrChunks.join(""), path)}`);
+				throw new Error(`timed out waiting for ${label} (${timeoutMs}ms): ${describeChild(child, stderrChunks.join(""), path)}`);
 			}
 			await new Promise((resolve) => setTimeout(resolve, Math.min(STALL_REPORT_MS, left)));
 		}
@@ -104,7 +104,7 @@ export async function waitForFile(path: string, options: { timeoutMs?: number; l
 	const deadline = Date.now() + timeoutMs;
 	while (!existsSync(path)) {
 		const left = deadline - Date.now();
-		if (left <= 0) throw new Error(`等 ${label} 超时（${timeoutMs}ms，预期文件 ${path}）`);
+		if (left <= 0) throw new Error(`timed out waiting for ${label} (${timeoutMs}ms, expected file ${path})`);
 		await new Promise((resolve) => setTimeout(resolve, Math.min(STALL_REPORT_MS, left)));
 	}
 	return readFileSync(path, "utf8");
@@ -113,11 +113,11 @@ export async function waitForFile(path: string, options: { timeoutMs?: number; l
 /** Describe a child's site: report pid and termination state while alive; on death carry the exit code, signal and stderr tail lines. */
 function describeChild(child: ChildProcess, stderr: string, path: string): string {
 	const text = stderr.trim();
-	const tail = text ? `\n  子进程 stderr（尾 800 字）：${text.slice(-800)}` : "\n  子进程 stderr 为空";
+	const tail = text ? `\n  child stderr (last 800 chars): ${text.slice(-800)}` : "\n  child stderr is empty";
 	if (child.exitCode !== null || child.signalCode !== null) {
-		return `已退出（code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}，预期文件 ${path}）${tail}`;
+		return `exited (code=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}, expected file ${path})${tail}`;
 	}
-	return `仍在运行（pid=${child.pid}，${child.killed ? "已收到终止信号" : "未收到终止信号"}，预期文件 ${path}）${tail}`;
+	return `still running (pid=${child.pid}, ${child.killed ? "termination signal received" : "no termination signal yet"}, expected file ${path})${tail}`;
 }
 
 /**
@@ -265,7 +265,7 @@ export async function probeJson<T>(probe: Probe): Promise<T> {
 	try {
 		return JSON.parse(result.stdout.trim()) as T;
 	} catch {
-		throw new Error(`探针输出不是 JSON：${result.stdout}\n  探针 stderr：${result.stderr}`);
+		throw new Error(`the probe output is not JSON: ${result.stdout}\n  probe stderr: ${result.stderr}`);
 	}
 }
 
@@ -398,8 +398,8 @@ export function deptFixture(dir: string, tag: string): DeptFixture {
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
-		{ name: "m1", codename: "林舟", role: "manager", department: "研发部" },
-		{ name: "w1", codename: "阿岩", role: "worker", department: "研发部" },
+		{ name: "m1", codename: "Lin", role: "manager", department: "研发部" },
+		{ name: "w1", codename: "Yan", role: "worker", department: "研发部" },
 	]);
 	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 	saveTeam(paths, team);
@@ -441,20 +441,20 @@ export const detailOf = (result: { readonly details?: unknown }): Record<string,
 export function okOf<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
 	if (!result.ok) {
 		const message = "message" in result && typeof result.message === "string" ? result.message : "";
-		throw new Error(message || "结构化结果应成功");
+		throw new Error(message || "the structured result should succeed");
 	}
 	return result as Extract<T, { ok: true }>;
 }
 
 /** Take a record that must exist: a missing one is a broken site, so it throws rather than silently becoming undefined. */
 export function recordOf<T>(record: T | undefined, label: string): T {
-	if (record === undefined) throw new Error(`${label}：worktree 记录缺失`);
+	if (record === undefined) throw new Error(`${label}: the worktree record is missing`);
 	return record;
 }
 
 /** Take the reason of a rejection result: a missing one is a broken site, so it throws rather than silently becoming an empty string. */
 export function reasonOf(result: { readonly reason?: string }, label: string): string {
-	if (!result.reason) throw new Error(`${label}：拒绝结果缺 reason`);
+	if (!result.reason) throw new Error(`${label}: the refusal result is missing a reason`);
 	return result.reason;
 }
 
@@ -462,7 +462,7 @@ export function reasonOf(result: { readonly reason?: string }, label: string): s
 export function isolateOf<T extends { isolation: boolean }>(result: T): Extract<T, { isolation: true }> {
 	if (!result.isolation) {
 		const reason = "reason" in result && typeof result.reason === "string" ? result.reason : "";
-		throw new Error(reason || "结构化结果应隔离");
+		throw new Error(reason || "the structured result should be isolated");
 	}
 	return result as Extract<T, { isolation: true }>;
 }
@@ -495,7 +495,7 @@ export async function startStubModel(
 		server.listen(0, "127.0.0.1", () => resolve());
 	});
 	const address = server.address();
-	if (!address || typeof address === "string") throw new Error(`stub 服务没有拿到端口：${JSON.stringify(address)}`);
+	if (!address || typeof address === "string") throw new Error(`the stub server got no port: ${JSON.stringify(address)}`);
 	return {
 		baseUrl: `http://127.0.0.1:${address.port}/v1`,
 		close: async () => {
@@ -568,14 +568,14 @@ export function stewardCommandDeps(options: {
 
 /** The worktree record's base commit: always written when creating a worktree, so a missing one is a broken site and is reported rather than silently becoming undefined. */
 export function baseCommitOf(record: WorktreeRecord, label: string): string {
-	if (!record.baseCommit) throw new Error(`${label}：worktree 记录缺 baseCommit（${record.taskId}）`);
+	if (!record.baseCommit) throw new Error(`${label}: the worktree record is missing baseCommit (${record.taskId})`);
 	return record.baseCommit;
 }
 
 /** Main-directory snapshot: undefined when not a git repository or when the read fails, so cases must block it explicitly instead of comparing an empty snapshot. */
 export function snapshotOf(dir: string): wt.WorkingTreeSnapshot {
 	const snapshot = wt.snapshotWorkingTree(dir);
-	if (!snapshot) throw new Error(`应能对 ${dir} 取主目录快照`);
+	if (!snapshot) throw new Error(`a main-directory snapshot of ${dir} should be obtainable`);
 	return snapshot;
 }
 
@@ -592,7 +592,7 @@ export function deptEnsured(
 	options?: Parameters<StewardRuntime["ensureDepartmentWorktree"]>[1],
 ): DeptEnsureOk {
 	const result = rt.ensureDepartmentWorktree(department, options);
-	if (!result.ok) throw new Error(`懒建部门主分支应成功：${result.message}`);
+	if (!result.ok) throw new Error(`lazily creating the department main branch should succeed: ${result.message}`);
 	return result;
 }
 
@@ -601,7 +601,7 @@ export type IsolateOk = Extract<ReturnType<WorktreeCoordinator["isolateFor"]>, {
 
 /** Assert that isolated worktree create took effect and take the receipt, with the rejection reason going into the diagnostic. */
 export function isolated(result: ReturnType<WorktreeCoordinator["isolateFor"]>): IsolateOk {
-	if (!result.isolation) throw new Error(`任务应隔离建树：${result.reason}`);
+	if (!result.isolation) throw new Error(`the task should create an isolated worktree: ${result.reason}`);
 	return result;
 }
 

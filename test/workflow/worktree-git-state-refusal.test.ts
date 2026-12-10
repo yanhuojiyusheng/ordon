@@ -16,11 +16,11 @@ import { dirname, join } from "node:path";
 
 /** Assert the merge was refused and take its `reason` (`reason` is optional, so a missing one must fail on the spot instead of yielding "undefined"). */
 const refusedReason = (result: { readonly ok: boolean; readonly reason?: string }, what: string): string => {
-	if (!result.reason) throw new Error(`${what}：拒绝时必须给出原因，实际：${JSON.stringify(result)}`);
+	if (!result.reason) throw new Error(`${what}: a refusal must give a reason, actual: ${JSON.stringify(result)}`);
 	return result.reason;
 };
 
-it("worktree：分支里含嵌套 Steward 状态提交时也拒绝自动合并", () => {
+it("worktree: a branch whose history contains nested Steward state commits is likewise refused automatic merging", () => {
 	const dir = freshRepo("wt-nested-history");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-nested-history" });
@@ -31,298 +31,298 @@ it("worktree：分支里含嵌套 Steward 状态提交时也拒绝自动合并",
 		wt.git(record.path, ["commit", "-m", "nested state fixture"], false);
 		writeFileSync(join(record.path, "README.md"), "keep for review\n");
 		const result = wt.mergeWorktree(record);
-		expect(!result.ok, `嵌套状态提交也应被历史守卫拦下：${JSON.stringify(result)}`).toBeTruthy();
-		const resultReason = refusedReason(result, "合并应被拒绝");
-		expect(resultReason.includes("touch Steward state"), `拒绝原因要点名状态提交：${resultReason}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拒绝后主分支保持原样").toBe(baseCommitOf(record, "任务分支基线"));
-		expect(existsSync(record.path), "保留工作树供处理").toBeTruthy();
+		expect(!result.ok, `nested state commits should be stopped by the history guard too: ${JSON.stringify(result)}`).toBeTruthy();
+		const resultReason = refusedReason(result, "the merge should be refused");
+		expect(resultReason.includes("touch Steward state"), `the refusal reason must name the state commits: ${resultReason}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "after the refusal the main branch stays as it was").toBe(baseCommitOf(record, "task branch baseline"));
+		expect(existsSync(record.path), "keep the working tree for handling").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：冲突时保留现场并上报，不静默丢弃", () => {
+it("worktree: on conflict the scene is kept and reported instead of being dropped silently", () => {
 	const dir = freshRepo("wt-conflict");
 	const record = wt.createWorktree({ root: dir, taskId: "t-par-2" });
-	writeFileSync(join(record.path, "README.md"), "隔离版本的改法\n");
+	writeFileSync(join(record.path, "README.md"), "isolation-side change\n");
 	// The main dir also changed the same line and committed: the merge is bound to conflict.
-	writeFileSync(join(dir, "README.md"), "主目录版本的改法\n");
+	writeFileSync(join(dir, "README.md"), "main-side change\n");
 	wt.git(dir, ["add", "-A"]);
-	wt.git(dir, ["commit", "-q", "-m", "boss 的改动"]);
+	wt.git(dir, ["commit", "-q", "-m", "boss change"]);
 	const merged = wt.mergeWorktree(record);
-	expect(!merged.ok, "冲突时应报失败").toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-	expect((merged.conflicting ?? []).some((f) => /README\.md/.test(f)), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
+	expect(!merged.ok, "a conflict should report a failure").toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+	expect((merged.conflicting ?? []).some((f) => /README\.md/.test(f)), `the conflicting files should be listed: ${JSON.stringify(merged)}`).toBeTruthy();
 	// Scene preserved: both the worktree dir and the branch are still there, and the conflict markers stay in the main dir.
-	expect(existsSync(record.path), "冲突后 worktree 不该被删").toBeTruthy();
-	expect(wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "冲突后临时分支不该被删").toBeTruthy();
-	expect(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "主目录应留着冲突现场").toBeTruthy();
+	expect(existsSync(record.path), "after a conflict the worktree must not be deleted").toBeTruthy();
+	expect(wt.git(dir, ["rev-parse", "--verify", record.branch]).ok, "after a conflict the temporary branch must not be deleted").toBeTruthy();
+	expect(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "the main directory should keep the conflict scene").toBeTruthy();
 	// This conflict must stay distinguishable from "the main dir already had an unfinished merge".
-	expect(mergedReason.includes("this merge hit conflicts"), `本次冲突要带前缀说明：${mergedReason}`).toBeTruthy();
-	expect(/git reset --merge/.test(mergedReason), `根分支默认 squash 冲突应给出 git reset --merge 建议：${mergedReason}`).toBeTruthy();
-	expect(mergedReason.includes("README.md"), `本次冲突要列出冲突文件：${mergedReason}`).toBeTruthy();
+	expect(mergedReason.includes("this merge hit conflicts"), `this conflict needs the prefix explanation: ${mergedReason}`).toBeTruthy();
+	expect(/git reset --merge/.test(mergedReason), `the default squash conflict on the root branch should suggest git reset --merge: ${mergedReason}`).toBeTruthy();
+	expect(mergedReason.includes("README.md"), `this conflict must list the conflicting files: ${mergedReason}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("worktree：主目录残留 MERGE_HEAD 时合并前就拦下，不做任何改动", () => {
+it("worktree: when the main directory has a leftover MERGE_HEAD the merge is stopped before doing anything", () => {
 	const dir = freshRepo("wt-stale-merge");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-stale" });
 		// A fresh file for delivery: keeps it from overlapping the README.md conflict made in the main dir.
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// Create an unrelated conflicting merge in the main dir, leaving a MERGE_HEAD scene (as if the user had not cleaned up last time).
-		wt.git(dir, ["switch", "-c", "side", baseCommitOf(record, "任务分支基线")], false);
-		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		wt.git(dir, ["switch", "-c", "side", baseCommitOf(record, "task branch baseline")], false);
+		writeFileSync(join(dir, "README.md"), "side branch change\n");
 		wt.git(dir, ["commit", "-qam", "side"], false);
 		wt.git(dir, ["switch", "-", "--discard-changes"], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		wt.git(dir, ["merge", "side"]);
-		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：主目录应停在未完成合并").toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "precondition: the main directory should be stuck in an unfinished merge").toBeTruthy();
 		const mainHead = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const mergeHead = wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).stdout;
 		const branchTip = wt.git(dir, ["rev-parse", "--verify", record.branch]).stdout;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `主目录有未完成合并时不该尝试合并：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished merge"), `reason 应说明主目录有未完成合并：${mergedReason}`).toBeTruthy();
-		expect(/git merge --abort/.test(mergedReason), `应给出 abort 建议：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("Nothing was changed in the main directory"), `应说明没有改动主目录：${mergedReason}`).toBeTruthy();
-		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
+		expect(!merged.ok, `with an unfinished merge in the main directory it must not even try to merge: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished merge"), `the reason should state that the main directory has an unfinished merge: ${mergedReason}`).toBeTruthy();
+		expect(/git merge --abort/.test(mergedReason), `it should suggest abort: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("Nothing was changed in the main directory"), `it should state that the main directory was not changed: ${mergedReason}`).toBeTruthy();
+		expect((merged.conflicting ?? []).includes("README.md"), `the conflicting files should be listed: ${JSON.stringify(merged)}`).toBeTruthy();
 		// Key evidence: no git merge ran at all -- otherwise vague copy like "Merging is not possible" would show up.
-		expect(!mergedReason.includes("Merging is not possible"), `不该把 git 的含糊报错透给用户：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("原始信息"), "前置拦截不应带 git merge 的原始输出").toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "主目录 HEAD 不该变").toBe(mainHead);
-		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).stdout, "MERGE_HEAD 应保持原值").toBe(mergeHead);
-		expect(wt.git(dir, ["rev-parse", "--verify", record.branch]).stdout, "任务分支打点不该变").toBe(branchTip);
-		expect(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "用户冲突现场不该被动").toBeTruthy();
+		expect(!mergedReason.includes("Merging is not possible"), `git's vague error must not be passed through to the user: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("raw git merge output"), "a pre-check block must not carry the raw git merge output").toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "the main-directory HEAD must not change").toBe(mainHead);
+		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).stdout, "MERGE_HEAD should keep its original value").toBe(mergeHead);
+		expect(wt.git(dir, ["rev-parse", "--verify", record.branch]).stdout, "the task branch tip must not change").toBe(branchTip);
+		expect(/<<<<<<<|=======/.test(readFileSync(join(dir, "README.md"), "utf8")), "the user's conflict scene must not be touched").toBeTruthy();
 		// Clean up the scene (inside the temp repo only) to prove the new behaviour does not merely hang on the leftover state.
 		wt.git(dir, ["merge", "--abort"], false);
 		const after = wt.mergeWorktree(record);
-		expect(after.ok, `abort 后应能正常合并：${JSON.stringify(after)}`).toBeTruthy();
-		expect(readFileSync(join(dir, "delivered.txt"), "utf8"), "合并后主目录应有隔离改动").toBe("隔离里的交付\n");
+		expect(after.ok, `after the abort it should merge normally: ${JSON.stringify(after)}`).toBeTruthy();
+		expect(readFileSync(join(dir, "delivered.txt"), "utf8"), "after the merge the main directory should hold the isolated change").toBe("delivery from the isolation\n");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：索引仍有 unmerged 但没有 MERGE_HEAD 时，只报现场不猜 abort 参数", () => {
+it("worktree: with unmerged index entries but no MERGE_HEAD only the scene is reported, without guessing the abort command", () => {
 	const dir = freshRepo("wt-unmerged-only");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-unmerged-only" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
-		wt.git(dir, ["switch", "-c", "side", baseCommitOf(record, "任务分支基线")], false);
-		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
+		wt.git(dir, ["switch", "-c", "side", baseCommitOf(record, "task branch baseline")], false);
+		writeFileSync(join(dir, "README.md"), "side branch change\n");
 		wt.git(dir, ["commit", "-qam", "side"], false);
 		wt.git(dir, ["switch", "-", "--discard-changes"], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		wt.git(dir, ["merge", "side"]);
 		// The user deleted MERGE_HEAD without resolving the index: the scene is still there but no longer identifiable as a merge or something else.
 		rmSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim()), { force: true });
-		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：MERGE_HEAD 已清").toBeTruthy();
-		expect(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "前置条件：索引仍有 unmerged").toBeGreaterThan(0);
+		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "precondition: MERGE_HEAD is already cleared").toBeTruthy();
+		expect(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "precondition: the index still has unmerged entries").toBeGreaterThan(0);
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `索引 unmerged 也应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("still has unmerged entries in the index"), `应说明索引仍有未合并条目：${mergedReason}`).toBeTruthy();
-		expect(!/git merge --abort|git rebase --abort|git cherry-pick --abort/.test(mergedReason), `类型拿不准时不该猜 abort 参数：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git status"), `应建议用 git status 看清来源：${mergedReason}`).toBeTruthy();
-		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拦下时主目录 HEAD 不该变").toBe(head);
+		expect(!merged.ok, `unmerged index entries should stop it too: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("still has unmerged entries in the index"), `it should state that the index still has unmerged entries: ${mergedReason}`).toBeTruthy();
+		expect(!/git merge --abort|git rebase --abort|git cherry-pick --abort/.test(mergedReason), `when the kind is unclear it must not guess an abort command: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git status"), `it should suggest using git status to see where it came from: ${mergedReason}`).toBeTruthy();
+		expect((merged.conflicting ?? []).includes("README.md"), `the conflicting files should be listed: ${JSON.stringify(merged)}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "when stopped the main-directory HEAD must not change").toBe(head);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：rebase 现场只建议 rebase --abort，不给 merge --abort", () => {
+it("worktree: a rebase scene only suggests rebase --abort, never merge --abort", () => {
 	const dir = freshRepo("wt-rebase");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-rebase" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// Create a rebase conflict (unrelated to the task, purely the user's unfinished business from last time).
-		wt.git(dir, ["switch", "-c", "rs", baseCommitOf(record, "任务分支基线")], false);
-		writeFileSync(join(dir, "README.md"), "rs 分支的改法\n");
+		wt.git(dir, ["switch", "-c", "rs", baseCommitOf(record, "task branch baseline")], false);
+		writeFileSync(join(dir, "README.md"), "rs branch change\n");
 		wt.git(dir, ["commit", "-qam", "rs"], false);
 		wt.git(dir, ["switch", "-q", record.base], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		wt.git(dir, ["rebase", "rs"]);
-		expect(wt.git(dir, ["rev-parse", "--verify", "REBASE_HEAD"]).ok, "前置条件：应停在 rebase 现场").toBeTruthy();
-		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：rebase 现场没有 MERGE_HEAD").toBeTruthy();
-		expect(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "前置条件：索引有 unmerged").toBeGreaterThan(0);
+		expect(wt.git(dir, ["rev-parse", "--verify", "REBASE_HEAD"]).ok, "precondition: it should be stuck in a rebase scene").toBeTruthy();
+		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "precondition: a rebase scene has no MERGE_HEAD").toBeTruthy();
+		expect(wt.git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "precondition: the index has unmerged entries").toBeGreaterThan(0);
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `rebase 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished rebase"), `应说明是 rebase 现场：${mergedReason}`).toBeTruthy();
-		expect(/git rebase --abort/.test(mergedReason), `应建议 git rebase --abort：${mergedReason}`).toBeTruthy();
-		expect(!/git merge --abort/.test(mergedReason), `rebase 现场不能建议 merge --abort：${mergedReason}`).toBeTruthy();
-		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拦下时主目录 HEAD 不该变").toBe(head);
+		expect(!merged.ok, `a rebase scene should stop it: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished rebase"), `it should state that this is a rebase scene: ${mergedReason}`).toBeTruthy();
+		expect(/git rebase --abort/.test(mergedReason), `it should suggest git rebase --abort: ${mergedReason}`).toBeTruthy();
+		expect(!/git merge --abort/.test(mergedReason), `a rebase scene must not suggest merge --abort: ${mergedReason}`).toBeTruthy();
+		expect((merged.conflicting ?? []).includes("README.md"), `the conflicting files should be listed: ${JSON.stringify(merged)}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "when stopped the main-directory HEAD must not change").toBe(head);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：cherry-pick 现场只建议 cherry-pick --abort", () => {
+it("worktree: a cherry-pick scene only suggests cherry-pick --abort", () => {
 	const dir = freshRepo("wt-cherry-pick");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-cherry-pick" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
-		wt.git(dir, ["switch", "-c", "cp", baseCommitOf(record, "任务分支基线")], false);
-		writeFileSync(join(dir, "README.md"), "cp 分支的改法\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
+		wt.git(dir, ["switch", "-c", "cp", baseCommitOf(record, "task branch baseline")], false);
+		writeFileSync(join(dir, "README.md"), "cp branch change\n");
 		wt.git(dir, ["commit", "-qam", "cp"], false);
 		wt.git(dir, ["switch", "-q", record.base], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		wt.git(dir, ["cherry-pick", "cp"]);
-		expect(wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置条件：应停在 cherry-pick 现场").toBeTruthy();
-		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：cherry-pick 现场没有 MERGE_HEAD").toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "precondition: it should be stuck in a cherry-pick scene").toBeTruthy();
+		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "precondition: a cherry-pick scene has no MERGE_HEAD").toBeTruthy();
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `cherry-pick 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished cherry-pick"), `应说明是 cherry-pick 现场：${mergedReason}`).toBeTruthy();
-		expect(/git cherry-pick --abort/.test(mergedReason), `应建议 git cherry-pick --abort：${mergedReason}`).toBeTruthy();
-		expect(!/git merge --abort|git rebase --abort/.test(mergedReason), `cherry-pick 现场不该给别的 abort：${mergedReason}`).toBeTruthy();
-		expect((merged.conflicting ?? []).includes("README.md"), `应列出冲突文件：${JSON.stringify(merged)}`).toBeTruthy();
+		expect(!merged.ok, `a cherry-pick scene should stop it: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished cherry-pick"), `it should state that this is a cherry-pick scene: ${mergedReason}`).toBeTruthy();
+		expect(/git cherry-pick --abort/.test(mergedReason), `it should suggest git cherry-pick --abort: ${mergedReason}`).toBeTruthy();
+		expect(!/git merge --abort|git rebase --abort/.test(mergedReason), `a cherry-pick scene must not give another abort: ${mergedReason}`).toBeTruthy();
+		expect((merged.conflicting ?? []).includes("README.md"), `the conflicting files should be listed: ${JSON.stringify(merged)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：非冲突的 merge 失败原样透传 git 输出，不套「本次冲突」文案", () => {
+it("worktree: a non-conflict merge failure passes git's output through unchanged without the 'this merge hit conflicts' wording", () => {
 	const dir = freshRepo("wt-plain-fail");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-plain-fail" });
-		writeFileSync(join(record.path, "README.md"), "隔离里的改法\n");
+		writeFileSync(join(record.path, "README.md"), "isolation-side change\n");
 		// The main dir changed the same file without committing: git merge refuses with "local changes would be overwritten",
 		// a path that produces neither MERGE_HEAD nor unmerged entries (explicit allowDirtyMain to test how the low-level git failure passes through).
-		writeFileSync(join(dir, "README.md"), "主目录未提交的改法\n");
+		writeFileSync(join(dir, "README.md"), "uncommitted main-side change\n");
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record, { allowDirtyMain: true });
-		expect(!merged.ok, `脏工作区应报失败：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(!mergedReason.includes("this merge hit conflicts"), `普通失败不能自造冲突文案：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("Your local changes to the following files would be overwritten"), `应原样保留 git 原始错误：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("git merge --abort"), `普通失败不该附 abort 建议：${mergedReason}`).toBeTruthy();
-		expect((merged.conflicting ?? []).length, `普通失败不该编出冲突文件：${JSON.stringify(merged)}`).toBe(0);
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "普通失败不该动主目录 HEAD").toBe(head);
-		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "普通失败不该留下 MERGE_HEAD").toBeTruthy();
+		expect(!merged.ok, `a dirty working area should report a failure: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(!mergedReason.includes("this merge hit conflicts"), `an ordinary failure must not invent conflict wording: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("Your local changes to the following files would be overwritten"), `git's original error should be kept verbatim: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("git merge --abort"), `an ordinary failure must not add an abort suggestion: ${mergedReason}`).toBeTruthy();
+		expect((merged.conflicting ?? []).length, `an ordinary failure must not invent conflicting files: ${JSON.stringify(merged)}`).toBe(0);
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "an ordinary failure must not move the main-directory HEAD").toBe(head);
+		expect(!wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "an ordinary failure must not leave a MERGE_HEAD behind").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：链接 checkout（.git 是文件）时也按 git 解析的路径认出 MERGE_HEAD", () => {
+it("worktree: in a linked checkout (.git is a file) MERGE_HEAD is still recognised via the path git resolves", () => {
 	const dir = freshRepo("wt-gitfile");
 	const linked = join(dir, "linked");
 	try {
 		wt.git(dir, ["worktree", "add", "-q", "-b", "feature", linked], false);
-		expect(existsSync(linked), "链接 checkout 应建好").toBeTruthy();
-		expect(!existsSync(join(linked, ".git", "MERGE_HEAD")), "前置条件：链接 checkout 里 .git 是文件，硬拼路径找不到 MERGE_HEAD").toBeTruthy();
+		expect(existsSync(linked), "the linked checkout should be created").toBeTruthy();
+		expect(!existsSync(join(linked, ".git", "MERGE_HEAD")), "precondition: in a linked checkout .git is a file, so a hand-built path finds no MERGE_HEAD").toBeTruthy();
 		// Create a conflicting merge inside the linked checkout: MERGE_HEAD lands under worktrees/<name>/ in the main repo.
-		writeFileSync(join(linked, "README.md"), "linked 分支\n");
+		writeFileSync(join(linked, "README.md"), "linked branch\n");
 		wt.git(linked, ["commit", "-qam", "feature"], false);
 		wt.git(dir, ["switch", "-c", "other", "main"], false);
-		writeFileSync(join(dir, "README.md"), "other 分支\n");
+		writeFileSync(join(dir, "README.md"), "other branch\n");
 		wt.git(dir, ["commit", "-qam", "other"], false);
 		wt.git(dir, ["switch", "-q", "main"], false);
 		wt.git(linked, ["merge", "other"]);
-		expect(wt.git(linked, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "前置条件：链接 checkout 应停在未完成合并").toBeTruthy();
+		expect(wt.git(linked, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "precondition: the linked checkout should be stuck in an unfinished merge").toBeTruthy();
 		// Add the conflicting file away and leave only MERGE_HEAD -- so only the MERGE_HEAD predicate can stop it,
 		// and it can only be found through `git rev-parse --git-path`.
-		writeFileSync(join(linked, "README.md"), "已解决\n");
+		writeFileSync(join(linked, "README.md"), "resolved\n");
 		wt.git(linked, ["add", "README.md"], false);
-		expect(wt.git(linked, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "前置条件：索引已无 unmerged").toBe(0);
+		expect(wt.git(linked, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim().length, "precondition: the index has no unmerged entries any more").toBe(0);
 		const record = wt.createWorktree({ root: linked, taskId: "t-gitfile", allowDirty: true });
-		writeFileSync(join(record.path, "README.md"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "README.md"), "delivery from the isolation\n");
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `链接 checkout 的 MERGE_HEAD 也应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-		const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished merge"), `链接 checkout 的 MERGE_HEAD 应说明是未完成合并：${mergedReason}`).toBeTruthy();
+		expect(!merged.ok, `the linked checkout's MERGE_HEAD should stop it too: ${JSON.stringify(merged)}`).toBeTruthy();
+		const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished merge"), `the linked checkout's MERGE_HEAD should be described as an unfinished merge: ${mergedReason}`).toBeTruthy();
 		const gitPath = wt.git(linked, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim();
 		// In a linked checkout git gives an absolute path, so the root must not be joined again.
 		const resolved = gitPath.startsWith("/") ? gitPath : join(linked, gitPath);
-		expect(existsSync(resolved), `MERGE_HEAD 仍在原位（没被我们动过）：${resolved}`).toBeTruthy();
+		expect(existsSync(resolved), `MERGE_HEAD is still in place (we did not touch it): ${resolved}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：git am 现场给 git am --abort，不给必失败的 rebase --abort", () => {
+it("worktree: a git am scene gets git am --abort instead of a rebase --abort that is bound to fail", () => {
 	const dir = freshRepo("wt-am");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-am" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// Create a patch that cannot apply: the side branch changed README and the main dir changed the same line.
 		wt.git(dir, ["switch", "-qc", "side"], false);
-		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		writeFileSync(join(dir, "README.md"), "side branch change\n");
 		wt.git(dir, ["commit", "-qam", "side"], false);
 		const patch = wt.git(dir, ["format-patch", "-1", "--stdout"], false).stdout;
 		wt.git(dir, ["switch", "-q", "main"], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		writeFileSync(join(dir, "p.patch"), `${patch}\n`);
 		const am = wt.git(dir, ["am", "p.patch"]);
-		expect(!am.ok, `前置条件：git am 应打不上：${JSON.stringify(am)}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).ok, "前置条件：应留下 rebase-apply").toBeTruthy();
-		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).stdout.trim())), "前置条件：应留下 applying").toBeTruthy();
-		expect(!wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).ok || !existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "前置条件：am 现场不该有 rebasing").toBeTruthy();
+		expect(!am.ok, `precondition: git am should fail to apply: ${JSON.stringify(am)}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).ok, "precondition: a rebase-apply should be left behind").toBeTruthy();
+		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/applying"]).stdout.trim())), "precondition: an applying marker should be left behind").toBeTruthy();
+		expect(!wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).ok || !existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "precondition: an am scene should have no rebasing marker").toBeTruthy();
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const index = wt.git(dir, ["ls-files", "-s"]).stdout;
 		const mergeHeadBefore = wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `am 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(/git am/.test(mergedReason), `reason 应说明 am 现场：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git am --abort"), `应给 git am --abort：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("git rebase --abort"), `不能给必失败的 rebase --abort：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("Merging is not possible"), `不该把 git 的含糊报错透给用户：${mergedReason}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "am 现场的 HEAD 不该变").toBe(head);
-		expect(wt.git(dir, ["ls-files", "-s"]).stdout, "am 现场的索引不该变").toBe(index);
-		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "MERGE_HEAD 状态不该变").toBe(mergeHeadBefore);
+		expect(!merged.ok, `an am scene should stop it: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(/git am/.test(mergedReason), `the reason should describe the am scene: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git am --abort"), `it should give git am --abort: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("git rebase --abort"), `it must not give a rebase --abort that is bound to fail: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("Merging is not possible"), `git's vague error must not be passed through to the user: ${mergedReason}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "the HEAD in an am scene must not change").toBe(head);
+		expect(wt.git(dir, ["ls-files", "-s"]).stdout, "the index in an am scene must not change").toBe(index);
+		expect(wt.git(dir, ["rev-parse", "--verify", "MERGE_HEAD"]).ok, "the MERGE_HEAD state must not change").toBe(mergeHeadBefore);
 		// Follow the hint for real: the hint must actually clean the scene (and delete the temp patch file the test built).
 		wt.git(dir, ["am", "--abort"], false);
 		rmSync(join(dir, "p.patch"), { force: true });
-		expect(!existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply"]).stdout.trim())), "提示的 git am --abort 应能清掉现场").toBeTruthy();
+		expect(!existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply"]).stdout.trim())), "the suggested git am --abort should be able to clear the scene").toBeTruthy();
 		const after = wt.mergeWorktree(record);
-		expect(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`).toBeTruthy();
+		expect(after.ok, `after clearing the scene it should merge normally: ${JSON.stringify(after)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：git rebase --apply 现场仍判 rebase，不被 am 判据误伤", () => {
+it("worktree: a git rebase --apply scene is still judged a rebase and is not mis-harmed by the am criterion", () => {
 	const dir = freshRepo("wt-rebase-apply");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-rebase-apply" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		wt.git(dir, ["switch", "-qc", "side"], false);
-		writeFileSync(join(dir, "README.md"), "side 分支的改法\n");
+		writeFileSync(join(dir, "README.md"), "side branch change\n");
 		wt.git(dir, ["commit", "-qam", "side"], false);
 		wt.git(dir, ["switch", "-q", "main"], false);
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["commit", "-qam", "main"], false);
 		wt.git(dir, ["rebase", "--apply", "side"]);
-		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "前置条件：应留下 rebase-apply/rebasing").toBeTruthy();
+		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "rebase-apply/rebasing"]).stdout.trim())), "precondition: a rebase-apply/rebasing marker should be left behind").toBeTruthy();
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `rebase --apply 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished rebase"), `应判成 rebase：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git rebase --abort"), `应给 git rebase --abort：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("git am --abort"), `不该误报成 am：${mergedReason}`).toBeTruthy();
+		expect(!merged.ok, `a rebase --apply scene should stop it: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished rebase"), `it should be judged a rebase: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git rebase --abort"), `it should give git rebase --abort: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("git am --abort"), `it must not be misreported as am: ${mergedReason}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：revert 现场给 git revert --abort，不落回含糊的 unmerged", () => {
+it("worktree: a revert scene gets git revert --abort instead of falling back to a vague unmerged", () => {
 	const dir = freshRepo("wt-revert");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-revert" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// After three commits, revert the middle one: the reverse patch does not apply, leaving REVERT_HEAD + unmerged.
 		writeFileSync(join(dir, "f.txt"), "c1\n");
 		wt.git(dir, ["add", "-A"], false);
@@ -332,23 +332,23 @@ it("worktree：revert 现场给 git revert --abort，不落回含糊的 unmerged
 		writeFileSync(join(dir, "f.txt"), "c3\n");
 		wt.git(dir, ["commit", "-qam", "c3"], false);
 		wt.git(dir, ["revert", "--no-edit", "HEAD~1"]);
-		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "REVERT_HEAD"]).stdout.trim())), "前置条件：应留下 REVERT_HEAD").toBeTruthy();
+		expect(existsSync(join(dir, wt.git(dir, ["rev-parse", "--git-path", "REVERT_HEAD"]).stdout.trim())), "precondition: a REVERT_HEAD should be left behind").toBeTruthy();
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `revert 现场应拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git revert --abort"), `应给 git revert --abort：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("git merge --abort"), `不该建议 merge --abort：${mergedReason}`).toBeTruthy();
+		expect(!merged.ok, `a revert scene should stop it: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished revert"), `it should be judged a revert: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git revert --abort"), `it should give git revert --abort: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("git merge --abort"), `it must not suggest merge --abort: ${mergedReason}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：批量 cherry-pick --no-commit 清空冲突后仍按 sequencer 拦下", () => {
+it("worktree: after a batch cherry-pick --no-commit clears the conflicts it is still stopped via the sequencer", () => {
 	const dir = freshRepo("wt-sequencer-pick");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-seq-pick" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// Two commits branched from main change the same line: a batch --no-commit conflicts on the second and does not write CHERRY_PICK_HEAD.
 		for (const [branch, text] of [["pick-a", "pick-a\n"], ["pick-b", "pick-b\n"]] as const) {
 			wt.git(dir, ["switch", "-qc", branch], false);
@@ -358,39 +358,39 @@ it("worktree：批量 cherry-pick --no-commit 清空冲突后仍按 sequencer �
 		}
 		wt.git(dir, ["cherry-pick", "--no-commit", "pick-a", "pick-b"]);
 		const todoPath = join(dir, wt.git(dir, ["rev-parse", "--git-path", "sequencer/todo"]).stdout.trim());
-		expect(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "前置：应停在 cherry-pick 冲突").toBeTruthy();
-		expect(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置：--no-commit 冲突时没有 CHERRY_PICK_HEAD").toBeTruthy();
-		expect(existsSync(todoPath), "前置：应留下 sequencer/todo").toBeTruthy();
-		expect(wt.pendingGitState(dir)?.kind, "冲突阶段就应按 sequencer 判成 cherry-pick").toBe("cherry-pick");
+		expect(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "precondition: it should be stuck in a cherry-pick conflict").toBeTruthy();
+		expect(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "precondition: a --no-commit conflict has no CHERRY_PICK_HEAD").toBeTruthy();
+		expect(existsSync(todoPath), "precondition: sequencer/todo should be left behind").toBeTruthy();
+		expect(wt.pendingGitState(dir)?.kind, "even at the conflict stage it should be judged a cherry-pick via the sequencer").toBe("cherry-pick");
 
 		// After restoring the conflicting file the worktree is clean, but the cherry-pick is still in progress.
 		wt.git(dir, ["checkout", "HEAD", "--", "README.md"], false);
 		wt.git(dir, ["add", "README.md"], false);
-		expect(wt.dirtyProjectFiles(dir).files.length, "前置：冲突恢复后项目文件应干净").toBe(0);
-		expect(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "前置：干净阶段仍没有 CHERRY_PICK_HEAD").toBeTruthy();
-		expect(existsSync(todoPath), "前置：sequencer/todo 仍在").toBeTruthy();
+		expect(wt.dirtyProjectFiles(dir).files.length, "precondition: after resolving the conflict the project files should be clean").toBe(0);
+		expect(!wt.git(dir, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).ok, "precondition: the clean stage still has no CHERRY_PICK_HEAD").toBeTruthy();
+		expect(existsSync(todoPath), "precondition: sequencer/todo is still there").toBeTruthy();
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `只剩 sequencer 的 cherry-pick 现场也必须拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished cherry-pick"), `应判成 cherry-pick：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git cherry-pick --abort"), `应给 cherry-pick --abort：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("git merge --abort"), `不该退化成 merge --abort：${mergedReason}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head && wt.dirtyProjectFiles(dir).files.length === 0, "拦下时主目录不应被改动").toBeTruthy();
+		expect(!merged.ok, `a cherry-pick scene with only the sequencer left must be stopped too: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished cherry-pick"), `it should be judged a cherry-pick: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git cherry-pick --abort"), `it should give cherry-pick --abort: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("git merge --abort"), `it must not degrade into merge --abort: ${mergedReason}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout === head && wt.dirtyProjectFiles(dir).files.length === 0, "when stopped the main directory should not be modified").toBeTruthy();
 		wt.git(dir, ["cherry-pick", "--abort"], false);
-		expect(!existsSync(todoPath), "提示的 git cherry-pick --abort 应能清掉 sequencer").toBeTruthy();
+		expect(!existsSync(todoPath), "the suggested git cherry-pick --abort should be able to clear the sequencer").toBeTruthy();
 		const after = wt.mergeWorktree(record);
-		expect(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`).toBeTruthy();
+		expect(after.ok, `after clearing the scene it should merge normally: ${JSON.stringify(after)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：批量 revert 只剩 sequencer 时仍判 revert 并给 revert --abort", () => {
+it("worktree: a batch revert with only the sequencer left is still judged a revert and gets revert --abort", () => {
 	const dir = freshRepo("wt-sequencer-revert");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-seq-revert" });
-		writeFileSync(join(record.path, "delivered.txt"), "隔离里的交付\n");
+		writeFileSync(join(record.path, "delivered.txt"), "delivery from the isolation\n");
 		// Commit c1/c2 then return to base for a batch revert: the second conflicts and --no-commit leaves a sequencer.
 		wt.git(dir, ["switch", "-qc", "rev-c1"], false);
 		writeFileSync(join(dir, "README.md"), "rev-c1\n");
@@ -400,31 +400,31 @@ it("worktree：批量 revert 只剩 sequencer 时仍判 revert 并给 revert --a
 		wt.git(dir, ["commit", "-qam", "rev-c2"], false);
 		wt.git(dir, ["switch", "-q", "main"], false);
 		wt.git(dir, ["revert", "--no-commit", "rev-c1", "rev-c2"]);
-		expect(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "前置：应停在 revert 冲突").toBeTruthy();
+		expect(wt.git(dir, ["status", "--porcelain"]).stdout.includes("UU README.md"), "precondition: it should be stuck in a revert conflict").toBeTruthy();
 		wt.git(dir, ["checkout", "HEAD", "--", "README.md"], false);
 		wt.git(dir, ["add", "README.md"], false);
 		// Simulate the sequencer stage that is independent of single-commit markers: clear REVERT_HEAD and look only at the queue.
 		wt.git(dir, ["update-ref", "-d", "REVERT_HEAD"], false);
 		const todoPath = join(dir, wt.git(dir, ["rev-parse", "--git-path", "sequencer/todo"]).stdout.trim());
-		expect(wt.dirtyProjectFiles(dir).files.length, "前置：冲突恢复后项目文件应干净").toBe(0);
-		expect(!wt.git(dir, ["rev-parse", "--verify", "REVERT_HEAD"]).ok, "前置：单条标记已不在").toBeTruthy();
-		expect(existsSync(todoPath), "前置：sequencer/todo 仍在").toBeTruthy();
-		expect(wt.pendingGitState(dir)?.kind, "只剩 sequencer 也应判成 revert").toBe("revert");
+		expect(wt.dirtyProjectFiles(dir).files.length, "precondition: after resolving the conflict the project files should be clean").toBe(0);
+		expect(!wt.git(dir, ["rev-parse", "--verify", "REVERT_HEAD"]).ok, "precondition: the single marker is gone already").toBeTruthy();
+		expect(existsSync(todoPath), "precondition: sequencer/todo is still there").toBeTruthy();
+		expect(wt.pendingGitState(dir)?.kind, "with only the sequencer left it should still be judged a revert").toBe("revert");
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `只剩 sequencer 的 revert 现场也必须拦下：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("has an unfinished revert"), `应判成 revert：${mergedReason}`).toBeTruthy();
-		expect(mergedReason.includes("git revert --abort"), `应给 git revert --abort：${mergedReason}`).toBeTruthy();
+		expect(!merged.ok, `a revert scene with only the sequencer left must be stopped too: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("has an unfinished revert"), `it should be judged a revert: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("git revert --abort"), `it should give git revert --abort: ${mergedReason}`).toBeTruthy();
 		wt.git(dir, ["revert", "--abort"], false);
-		expect(!existsSync(todoPath), "提示的 git revert --abort 应能清掉 sequencer").toBeTruthy();
+		expect(!existsSync(todoPath), "the suggested git revert --abort should be able to clear the sequencer").toBeTruthy();
 		const after = wt.mergeWorktree(record);
-		expect(after.ok, `收拾现场后应能正常合并：${JSON.stringify(after)}`).toBeTruthy();
+		expect(after.ok, `after clearing the scene it should merge normally: ${JSON.stringify(after)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：linked worktree 内的 sequencer 也能识别", () => {
+it("worktree: a sequencer inside a linked worktree is recognised too", () => {
 	const dir = freshRepo("wt-sequencer-linked");
 	let linked;
 	try {
@@ -438,59 +438,59 @@ it("worktree：linked worktree 内的 sequencer 也能识别", () => {
 		wt.git(linked.path, ["cherry-pick", "--no-commit", "link-pick-a", "link-pick-b"]);
 		wt.git(linked.path, ["checkout", "HEAD", "--", "README.md"], false);
 		wt.git(linked.path, ["add", "README.md"], false);
-		expect(wt.git(linked.path, ["status", "--porcelain"]).stdout.trim(), "前置：linked worktree 工作区应干净").toBe("");
-		expect(wt.pendingGitState(linked.path)?.kind, "应通过 worktree 私有 gitdir 找到 sequencer/todo").toBe("cherry-pick");
+		expect(wt.git(linked.path, ["status", "--porcelain"]).stdout.trim(), "precondition: the linked worktree's working area should be clean").toBe("");
+		expect(wt.pendingGitState(linked.path)?.kind, "the sequencer/todo should be found through the worktree-private gitdir").toBe("cherry-pick");
 		wt.git(linked.path, ["cherry-pick", "--abort"], false);
-		expect(wt.pendingGitState(linked.path), "abort 后 sequencer 现场应消失").toBe(undefined);
+		expect(wt.pendingGitState(linked.path), "after the abort the sequencer scene should be gone").toBe(undefined);
 	} finally {
 		if (linked) wt.removeWorktree(linked, { force: true });
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：本次冲突时如实说明隔离目录已提交 steward 提交", () => {
+it("worktree: on this conflict honestly state that the isolation directory already committed the steward commit", () => {
 	const dir = freshRepo("wt-iso-commit");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-iso" });
 		// Leave uncommitted changes in the isolated dir: mergeWorktree adds + commits them onto the isolated branch first.
-		writeFileSync(join(record.path, "README.md"), "隔离里的改法\n");
+		writeFileSync(join(record.path, "README.md"), "isolation-side change\n");
 		const before = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
-		expect(wt.isDirty(record.path), "前置条件：隔离目录应有未提交改动").toBeTruthy();
-		writeFileSync(join(dir, "README.md"), "主目录的改法\n");
+		expect(wt.isDirty(record.path), "precondition: the isolation directory should have uncommitted changes").toBeTruthy();
+		writeFileSync(join(dir, "README.md"), "main-side change\n");
 		wt.git(dir, ["add", "-A"], false);
 		wt.git(dir, ["commit", "-qm", "main"], false);
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, `冲突应报失败：${JSON.stringify(merged)}`).toBeTruthy();
-	const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("the changes were committed in the isolation directory as steward: t-iso (not merged)"), `文案要如实说已提交：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("nothing was changed in the isolation directory"), `不能再写「没有动隔离目录」：${mergedReason}`).toBeTruthy();
-		expect(!mergedReason.includes("no new commit was created"), `本次确实产生了新提交：${mergedReason}`).toBeTruthy();
+		expect(!merged.ok, `a conflict should report a failure: ${JSON.stringify(merged)}`).toBeTruthy();
+	const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("the changes were committed in the isolation directory as steward: t-iso (not merged)"), `the wording must honestly say it was committed: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("nothing was changed in the isolation directory"), `it must not say 'the isolation directory was not touched' any more: ${mergedReason}`).toBeTruthy();
+		expect(!mergedReason.includes("no new commit was created"), `this time a new commit was really created: ${mergedReason}`).toBeTruthy();
 		const after = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
-		expect(after, "隔离分支应多出一条提交").not.toBe(before);
-		expect(wt.git(record.path, ["rev-list", "--count", `${before}..HEAD`]).stdout, "隔离分支应正好多一条提交").toBe("1");
+		expect(after, "the isolation branch should gain one commit").not.toBe(before);
+		expect(wt.git(record.path, ["rev-list", "--count", `${before}..HEAD`]).stdout, "the isolation branch should gain exactly one commit").toBe("1");
 		const subject = wt.git(record.path, ["log", "-1", "--format=%s"]).stdout;
-		expect(subject, `提交说明应是 steward: t-iso：${subject}`).toBe("steward: t-iso");
+		expect(subject, `the commit subject should be steward: t-iso: ${subject}`).toBe("steward: t-iso");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree：拒绝错分支合并，建树重试保留原 checkout", async () => {
+it("worktree: refuse to merge into the wrong branch; retrying the tree build keeps the original checkout", async () => {
 	const dir = freshRepo("wt-wrong-branch");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-branch" });
-		writeFileSync(join(record.path, "README.md"), "留在隔离目录\n");
+		writeFileSync(join(record.path, "README.md"), "stay in the isolation directory\n");
 		wt.git(dir, ["switch", "-c", "other"], false);
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
-		expect(!merged.ok, "必须先回到登记的基线分支").toBeTruthy();
-		const mergedReason = refusedReason(merged, "合并应被拒绝");
-		expect(mergedReason.includes("main"), `拒绝原因要点名基线分支：${mergedReason}`).toBeTruthy();
-		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "其它分支的 HEAD 应保持原样").toBe(head);
-		expect(wt.isDirty(record.path), "拒绝时也不能在任务目录自动提交").toBeTruthy();
+		expect(!merged.ok, "it must first return to the registered baseline branch").toBeTruthy();
+		const mergedReason = refusedReason(merged, "the merge should be refused");
+		expect(mergedReason.includes("main"), `the refusal reason must name the baseline branch: ${mergedReason}`).toBeTruthy();
+		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "on another branch the HEAD should stay as it was").toBe(head);
+		expect(wt.isDirty(record.path), "on refusal it must not auto-commit inside the task directory either").toBeTruthy();
 		let refused = false;
 		try { wt.createWorktree({ root: dir, taskId: "t-branch" }); } catch { refused = true; }
-		expect(refused && readFileSync(join(record.path, "README.md"), "utf8") === "留在隔离目录\n", "重试不能删除同名 checkout").toBeTruthy();
+		expect(refused && readFileSync(join(record.path, "README.md"), "utf8") === "stay in the isolation directory\n", "a retry must not delete a checkout with the same name").toBeTruthy();
 
 		// When add fails (hook exits non-zero / disk full) the dir, registration and branch may all be in place already: everything must roll back,
 		// otherwise retries for the same taskId are blocked forever (R-12).
@@ -508,12 +508,12 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 			} catch (caught) {
 				addError = caught;
 			}
-			expect(addError, "hook 失败时应向调用方报错").not.toBe(undefined);
-			expect(!existsSync(failPath), `失败后不得留下 worktree 目录：${failPath}`).toBeTruthy();
-			expect(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${failBranch}`]).ok, `失败后不得留下挡路分支：${failBranch}`).toBeTruthy();
+			expect(addError, "a hook failure should be reported back to the caller").not.toBe(undefined);
+			expect(!existsSync(failPath), `after a failure no worktree directory may be left behind: ${failPath}`).toBeTruthy();
+			expect(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${failBranch}`]).ok, `after a failure no blocking branch may be left behind: ${failBranch}`).toBeTruthy();
 			rmSync(hook, { force: true });
 			const retried = wt.createWorktree({ root: rollbackDir, taskId: failId });
-			expect(existsSync(retried.path), "回滚后同一 taskId 重试应成功").toBeTruthy();
+			expect(existsSync(retried.path), "after the rollback a retry with the same taskId should succeed").toBeTruthy();
 			wt.removeWorktree(retried, { force: true });
 
 			// Only the branch is left over: the failure rollback cleans it too, without throwing branch already exists.
@@ -526,10 +526,10 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 			} catch (caught) {
 				firstStale = caught;
 			}
-			expect(firstStale, "stale 分支挡路时应报错").not.toBe(undefined);
-			expect(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${staleBranch}`]).ok, "stale 且无产出的分支应在失败回滚时删掉").toBeTruthy();
+			expect(firstStale, "a blocking stale branch should raise an error").not.toBe(undefined);
+			expect(!wt.git(rollbackDir, ["show-ref", "--verify", "--quiet", `refs/heads/${staleBranch}`]).ok, "a stale branch with no output should be deleted on the failure rollback").toBeTruthy();
 			const staleRec = wt.createWorktree({ root: rollbackDir, taskId: staleId });
-			expect(existsSync(staleRec.path), "清掉 stale 分支后重试应成功").toBeTruthy();
+			expect(existsSync(staleRec.path), "after clearing the stale branch a retry should succeed").toBeTruthy();
 			wt.removeWorktree(staleRec, { force: true });
 
 			// git subprocesses during worktree creation must not hold the state lock, otherwise when another front-end session settles a task,
@@ -553,10 +553,10 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 				);
 				chmodSync(lockHook, 0o755);
 				const lockfreeRec = wt.createWorktree({ root: lockfreeDir, taskId: "t-lockfree" });
-				expect(existsSync(lockfreeRec.path), "建树本身应成功").toBeTruthy();
+				expect(existsSync(lockfreeRec.path), "the tree build itself should succeed").toBeTruthy();
 				const probe = existsSync(probeOut) ? readFileSync(probeOut, "utf8") : "missing";
-				expect(probe, `建树期间不得占着 state 锁，另一个进程拿到的是 ${probe}`).toBe("free");
-				expect(wt.loadWorktrees(lockfreeDir).length, "登记仍应落盘").toBe(1);
+				expect(probe, `the tree build must not hold the state lock, another process got ${probe}`).toBe("free");
+				expect(wt.loadWorktrees(lockfreeDir).length, "the registration should still be written to disk").toBe(1);
 				wt.removeWorktree(lockfreeRec, { force: true });
 			} finally {
 				rmSync(lockfreeDir, { recursive: true, force: true });
@@ -572,14 +572,14 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 				const results = await Promise.all([run(), run()]);
 				const winners = results.filter((r): r is { ok: true; path: string } => r.ok);
 				const loser = results.find((r): r is { ok: false; message: string } => !r.ok);
-				expect(winners.length, `同 taskId 并发建树只能成功一个：${JSON.stringify(results)}`).toBe(1);
-				if (!loser) throw new Error(`并发建树必须有一方落败：${JSON.stringify(results)}`);
-				expect(loser.message.includes("already awaiting review"), `落败方必须报已有待验收 worktree：${loser.message}`).toBeTruthy();
+				expect(winners.length, `concurrent tree builds for the same taskId may only have one winner: ${JSON.stringify(results)}`).toBe(1);
+				if (!loser) throw new Error(`concurrent tree builds must have one side lose: ${JSON.stringify(results)}`);
+				expect(loser.message.includes("already awaiting review"), `the loser must report an existing worktree awaiting review: ${loser.message}`).toBeTruthy();
 				const winner = winners[0];
-				if (!winner) throw new Error(`并发建树必须有一方成功：${JSON.stringify(results)}`);
-				expect(existsSync(winner.path), "落败方不得删掉赢家刚建好的 checkout").toBeTruthy();
+				if (!winner) throw new Error(`concurrent tree builds must have one side win: ${JSON.stringify(results)}`);
+				expect(existsSync(winner.path), "the loser must not delete the checkout the winner just built").toBeTruthy();
 				const raceRecord = wt.loadWorktrees(raceDir)[0];
-				if (!raceRecord) throw new Error("赢家的登记应落盘");
+				if (!raceRecord) throw new Error("the winner's registration should be written to disk");
 				wt.removeWorktree(raceRecord, { force: true });
 			} finally {
 				rmSync(raceDir, { recursive: true, force: true });
@@ -601,21 +601,21 @@ it("worktree：拒绝错分支合并，建树重试保留原 checkout", async ()
 				// Empty content = the holder just open(wx) and has not written a pid yet: during the grace window treat it as a live placeholder -- neither grab nor delete it.
 				writeFileSync(claimPath, "");
 				const emptyBlocked = blockedBy("t-claim");
-				expect(emptyBlocked.includes("already awaiting review") && emptyBlocked.includes(".claim"), `空内容的活占位必须挡住：${emptyBlocked || "（没报错）"}`).toBeTruthy();
-				expect(existsSync(claimPath), "输方不得删掉别人的占位文件").toBeTruthy();
+				expect(emptyBlocked.includes("already awaiting review") && emptyBlocked.includes(".claim"), `an empty live placeholder must still block: ${emptyBlocked || "(no error reported)"}`).toBeTruthy();
+				expect(existsSync(claimPath), "the loser must not delete someone else's placeholder file").toBeTruthy();
 				writeFileSync(claimPath, String(process.pid));
 				const blocked = blockedBy("t-claim");
-				expect(blocked.includes("already awaiting review") && blocked.includes(".claim"), `活着的持有者必须挡住并在报错里点出占位文件：${blocked || "（没报错）"}`).toBeTruthy();
+				expect(blocked.includes("already awaiting review") && blocked.includes(".claim"), `a live holder must block and the error must point out the placeholder file: ${blocked || "(no error reported)"}`).toBeTruthy();
 				const dying = spawn(process.execPath, ["-e", ""]);
 				const deadPid = dying.pid;
 				await new Promise((resolve) => dying.on("close", resolve));
 				writeFileSync(claimPath, String(deadPid));
 				const rebuilt = wt.createWorktree({ root: claimDir, taskId: "t-claim" });
-				expect(existsSync(rebuilt.path), "陈旧占位（死 pid）不得永久占住 taskId，应能重新建树").toBeTruthy();
+				expect(existsSync(rebuilt.path), "a stale placeholder (dead pid) must not hold the taskId for ever; the tree should be buildable again").toBeTruthy();
 				// The placeholder is a creation-time temp file, so the disk-sweep fallback must not collect it as an orphan dir and turn it into a ghost record.
 				writeFileSync(claimPath, String(process.pid));
 				const listed = wt.loadWorktrees(claimDir);
-				expect(!listed.some((record) => record.taskId === "t-claim.claim" || record.path.endsWith(".claim")), `扫盘不得收录 .claim：${listed.map((record) => record.taskId).join(",")}`).toBeTruthy();
+				expect(!listed.some((record) => record.taskId === "t-claim.claim" || record.path.endsWith(".claim")), `directory scanning must not pick up .claim: ${listed.map((record) => record.taskId).join(",")}`).toBeTruthy();
 				rmSync(claimPath, { force: true });
 				wt.removeWorktree(rebuilt, { force: true });
 			} finally {

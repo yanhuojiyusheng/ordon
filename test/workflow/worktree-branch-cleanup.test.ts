@@ -21,7 +21,7 @@ import { freshRepo } from "./_worktree-fixture.js";
 const runCmd = (args: string, deps: unknown): Promise<void> =>
 	runStewardCommand(args, deps as StewardCommandDeps);
 
-it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、标记 squash 分支；--include-squashed 仅清已验证非空 squash", () => {
+it("orphan branch cleanup: by default reclaims branches that are true ancestors of the current and retired teams and marks squash branches; --include-squashed only clears verified non-empty squashes", () => {
 	const dir = freshRepo("wt-orphan-branch-cleanup");
 	try {
 		createTeamDir(dir, "live");
@@ -99,7 +99,7 @@ it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、�
 	}
 });
 
-it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 worktree 与已合入分支，并提醒未合入残留", async () => {
+it("when the Boss closes the last root task (finish_task) it safely cleans up invalid worktrees and merged branches and reminds about unmerged leftovers", async () => {
 	const dir = freshRepo("wt-finish-root-autoprune");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
@@ -114,9 +114,9 @@ it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 wo
 		git(dir, ["branch", "steward/t-orphan-done", "HEAD"], false);
 		git(dir, ["branch", "steward/t-orphan-wip", wtPending.branch], false);
 
-		const created = await runtime.createTask("boss", "验证收工自动清理", "boss");
+		const created = await runtime.createTask("boss", "verify automatic cleanup on close", "boss");
 		expect(created.taskId, JSON.stringify(created)).toBeTruthy();
-		const finished = await runtime.finishTask("boss", created.taskId!, { summary: "全部验收完成" });
+		const finished = await runtime.finishTask("boss", created.taskId!, { summary: "all accepted" });
 		expect(finished.ok, finished.message).toBe(true);
 		expect(finished.message).toContain("Auto-cleaned 1 invalid worktree(s), 1 merged temporary branch(es)");
 		expect(finished.message).toContain("Still not cleaned");
@@ -133,7 +133,7 @@ it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 wo
 	}
 });
 
-it("pruneWorktrees dryRun 预览不删除 worktree、分支与事实记录；Boss worktree 工具与 CLI 参数正确透传", async () => {
+it("pruneWorktrees dryRun only previews and deletes no worktree, branch or fact record; Boss worktree tools and CLI args are forwarded correctly", async () => {
 	const dir = freshRepo("wt-prune-dryrun-and-cli");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
@@ -175,7 +175,7 @@ it("pruneWorktrees dryRun 预览不删除 worktree、分支与事实记录；Bos
 				config: { bossDelivery: "auto", language: "zh" },
 				paths: stewardPaths(dir),
 				blockedByDraft: () => undefined,
-				getTaskText: () => "当前没有活跃的执行计划。",
+				getTaskText: () => "there is no active execution plan right now.",
 				setTask: () => {},
 				hire: async () => ({ ok: true, message: "" }),
 				fire: async () => ({ ok: true, message: "" }),
@@ -202,7 +202,7 @@ it("pruneWorktrees dryRun 预览不删除 worktree、分支与事实记录；Bos
 	}
 });
 
-it("/steward team clear 与 team delete 级联清理团队孤儿分支（非 force 保留未合入，--force 全清）", async () => {
+it("/steward team clear and team delete cascade-clean a team's orphan branches (non-force keeps unmerged ones, --force clears all)", async () => {
 	const dir = freshRepo("wt-team-clear-branches");
 	try {
 		const pathsAlpha = createTeamDir(dir, "alpha");

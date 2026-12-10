@@ -67,19 +67,19 @@ const withResolvers = <T>(): { promise: Promise<T>; resolve: (value: T) => void;
 	return { promise, resolve, reject };
 };
 
-it("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离目录", async () => {
+it("worktree: another foreground cannot clean up an isolated directory in use by a running rack or one that has not exited yet", async () => {
 	const dir = freshRepo("wt-process");
 	const holder = await spawnCheckoutHolder(dir);
 	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack: number | undefined;
 	try {
 		const { taskId, path } = JSON.parse(
-			await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）"),
+			await waitForHolderFile(holder, holder.ready, "checkout handover ready signal (worktree-owner-ready)"),
 		) as HolderReady;
-		expect(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "目录交给 rack 之前，另一个前台也不可验收或丢弃").toBeTruthy();
+			expect(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "before the directory is handed to the rack, another foreground can neither accept nor discard it").toBeTruthy();
 		writeFileSync(holder.startRack, "start");
-		const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack 就绪信号（worktree-rack-ready）"));
-		expect(Number.isFinite(rackPid) && rackPid > 0, `rack 就绪信号里应是进程号：${rackPid}`).toBeTruthy();
+			const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack ready signal (worktree-rack-ready)"));
+			expect(Number.isFinite(rackPid) && rackPid > 0, `the rack ready signal should carry a process id: ${rackPid}`).toBeTruthy();
 		if (process.platform === "win32") {
 			holder.child.kill();
 			await holder.exited;
@@ -98,7 +98,7 @@ it("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离�
 			await new Promise((resolve) => setTimeout(resolve, 25));
 			discarded = reviewer.discardWorktree(taskId);
 		}
-		expect(discarded.ok && !existsSync(path) && !reviewer.worktreeOf(taskId), `rack 离开后可验收或丢弃：${discarded.message}`).toBeTruthy();
+			expect(discarded.ok && !existsSync(path) && !reviewer.worktreeOf(taskId), `after the rack leaves the result may be accepted or discarded: ${discarded.message}`).toBeTruthy();
 	} finally {
 		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
 		await holder.exited;
@@ -113,24 +113,24 @@ it("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离�
 });
 
 // win32 has no SIGSTOP, so the "front end killed, rack still holding the checkout" scene cannot be produced: skip explicitly rather than fake a PASS.
-it("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32 无 SIGSTOP）", async (ctx) => {
-	if (process.platform === "win32") ctx.skip("win32 没有 SIGSTOP，造不出前台已退出而 rack 仍存活的现场");
+it("worktree: after the foreground exits, a rack that has not exited still holds the checkout (no SIGSTOP on win32)", async (ctx) => {
+		if (process.platform === "win32") ctx.skip("win32 has no SIGSTOP, so no scene where the foreground exited while the rack stays alive can be constructed");
 	const dir = freshRepo("wt-process-exit");
 	const holder = await spawnCheckoutHolder(dir);
 	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack: number | undefined;
 	try {
 		const { taskId, path } = JSON.parse(
-			await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）"),
+			await waitForHolderFile(holder, holder.ready, "checkout handover ready signal (worktree-owner-ready)"),
 		) as HolderReady;
 		writeFileSync(holder.startRack, "start");
-		const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack 就绪信号（worktree-rack-ready）"));
-		expect(Number.isFinite(rackPid) && rackPid > 0, `rack 就绪信号里应是进程号：${rackPid}`).toBeTruthy();
+			const rackPid = Number(await waitForHolderFile(holder, holder.rackReady, "rack ready signal (worktree-rack-ready)"));
+			expect(Number.isFinite(rackPid) && rackPid > 0, `the rack ready signal should carry a process id: ${rackPid}`).toBeTruthy();
 		process.kill(rackPid, "SIGSTOP");
 		frozenRack = rackPid;
 		holder.child.kill("SIGKILL");
 		await holder.exited;
-		expect(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "前台退出后，尚未退出的 rack 仍使用 checkout").toBeTruthy();
+			expect(!reviewer.mergeWorktree(taskId).ok && !reviewer.discardWorktree(taskId).ok && existsSync(path), "after the foreground exits, a rack that has not exited still uses the checkout").toBeTruthy();
 	} finally {
 		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
 		await holder.exited;
@@ -142,8 +142,8 @@ it("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32
 	}
 });
 
-it("worktree：等不到期望信号时报精确超时诊断，且看门狗不会抢先截成「用例超时」（握手门）", async () => {
-	expect(RACK_FIXTURE_WATCHDOG_MS, `看门狗必须长于夹具预算，否则诊断会被截断：watchdog=${RACK_FIXTURE_WATCHDOG_MS}ms budget=${RACK_FIXTURE_BUDGET_MS}ms`).toBeGreaterThan(RACK_FIXTURE_BUDGET_MS);
+it("worktree: a missing expected signal reports an exact timeout diagnosis, and the watchdog does not preempt it as a \"case timeout\" (handshake gate)", async () => {
+		expect(RACK_FIXTURE_WATCHDOG_MS, `the watchdog must be longer than the fixture budget, otherwise the diagnosis gets truncated: watchdog=${RACK_FIXTURE_WATCHDOG_MS}ms budget=${RACK_FIXTURE_BUDGET_MS}ms`).toBeGreaterThan(RACK_FIXTURE_BUDGET_MS);
 	const dir = freshRepo("wt-signal-blocked");
 	// Determinism: ready waits out the budget but deliberately never writes startRack, so the child never reaches ensureMember and
 	// rackReady cannot be written no matter how fast the machine is -- it is not betting on "the machine being slow enough".
@@ -151,19 +151,19 @@ it("worktree：等不到期望信号时报精确超时诊断，且看门狗不�
 	// The diagnostic copy claims to carry the stderr tail: stdin is ignored, stderr must be a pipe and be forwarded,
 	// otherwise child.stderr is null and the diagnostic only ever writes "child stderr is empty" -- a claim that does not match reality.
 	const stderr = holder.child.stderr;
-	expect(stderr, "holder 的 stderr 必须是 pipe，诊断才真能取到内容").not.toBe(null);
-	expect(stderr?.listenerCount("data"), "holder 的 stderr 要有转发监听，否则内容既不进诊断也不再可见").toBeGreaterThan(0);
+		expect(stderr, "the holder's stderr must be a pipe so the diagnosis can actually read it").not.toBe(null);
+		expect(stderr?.listenerCount("data"), "the holder's stderr needs a forwarding listener, otherwise its content neither reaches the diagnosis nor stays visible").toBeGreaterThan(0);
 	// Collect existence before the cleanup and assert only those constants afterwards (assertions never run against deleted dirs).
 	let readyWritten = false;
 	let rackReadyWritten = false;
 	let error: unknown;
 	try {
-		await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）");
+			await waitForHolderFile(holder, holder.ready, "checkout handover ready signal (worktree-owner-ready)");
 		readyWritten = existsSync(holder.ready);
 		// This wait is the test's own short budget (independent of the whole fixture budget) and only verifies the diagnostic shape.
 		await waitForChildFile(holder.rackReady, holder.child, {
 			timeoutMs: 1_200,
-			label: "rack 就绪信号（worktree-rack-ready）",
+				label: "rack ready signal (worktree-rack-ready)",
 		});
 	} catch (caught) {
 		error = caught;
@@ -176,16 +176,16 @@ it("worktree：等不到期望信号时报精确超时诊断，且看门狗不�
 	const message = error instanceof Error ? error.message : error ? String(error) : "";
 	// Key property: the failure must come from "never getting that deliberately blocked signal" and carry the label/expected file/child scene,
 	// instead of being cut off by the case-level watchdog as an incomprehensible "test timed out".
-	expect(readyWritten, "ready 应已写出（子进程确实跑起来了）").toBeTruthy();
-	expect(error, "故意不写 startRack 时，等 rackReady 必须超时报错").toBeTruthy();
-	expect(/等 rack 就绪信号（worktree-rack-ready） 超时（/.test(message), `诊断该带标签与预算，实际：${message}`).toBeTruthy();
-	expect(/预期文件 /.test(message), `诊断必须带预期文件路径，实际：${message}`).toBeTruthy();
-	expect(/(仍在运行（pid=|已退出（code=)/.test(message), `诊断必须带子进程现场，实际：${message}`).toBeTruthy();
-	expect(!/用例超时（/.test(message), `不能被用例级看门狗抢先截断，实际：${message}`).toBeTruthy();
-	expect(!rackReadyWritten, "startRack 从未写出，rackReady 不可能出现").toBeTruthy();
+		expect(readyWritten, "ready should have been written (the child really ran)").toBeTruthy();
+		expect(error, "when startRack is deliberately not written, waiting for rackReady must time out with an error").toBeTruthy();
+		expect(/timed out waiting for rack ready signal \(/.test(message), `the diagnosis should carry the label and the budget, actual: ${message}`).toBeTruthy();
+		expect(/expected file /.test(message), `the diagnosis must carry the expected file path, actual: ${message}`).toBeTruthy();
+		expect(/still running \(pid=|exited \(code=/.test(message), `the diagnosis must carry the child scene, actual: ${message}`).toBeTruthy();
+		expect(!/case timeout \(/.test(message), `it must not be preempted by the case-level watchdog, actual: ${message}`).toBeTruthy();
+		expect(!rackReadyWritten, "startRack was never written, so rackReady cannot appear").toBeTruthy();
 });
 
-it("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重建", async () => {
+it("worktree: changing directory goes through a cwd frame (not repeated spawns), and the session is really rebuilt", async () => {
 	const { RackProcess } = hostModule;
 	const dir = freshRepo("wt-cwd");
 	const rack = new RackProcess("rack-test", dir);
@@ -197,26 +197,26 @@ it("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重
 	};
 	// A member that has not spawned yet: only recorded in the Map, no frame sent (the dir is attached when it really spawns).
 	await rack.setDir("w1", join(dir, "wt-a"));
-	expect(frames.length, `没 spawn 过就不该发 cwd 帧：${JSON.stringify(frames)}`).toBe(0);
+		expect(frames.length, `no spawn yet means no cwd frame should be sent: ${JSON.stringify(frames)}`).toBe(0);
 	// The port: fake the internal "already spawned" state (the real path is covered by the child-process cases below).
 	rackInternals(rack).spawned.add("w1");
 	rack.rememberSession("w1", join(dir, "s.json"));
-	rack.rememberRole("w1", "worker", "你是工人", { codename: "阿一", up: "阿管" });
+	rack.rememberRole("w1", "worker", "You are a worker", { codename: "Yan", up: "Zhou" });
 	await rack.setDir("w1", join(dir, "wt-b"));
-	expect(frames.length, `已 spawn 的成员换目录必须发帧：${JSON.stringify(frames)}`).toBe(1);
+		expect(frames.length, `a spawned member changing directory must send a frame: ${JSON.stringify(frames)}`).toBe(1);
 	const frame = frames[0];
-	expect(frame?.type, `应当是 cwd 帧（重复 spawn 会被幂等短路）：${JSON.stringify(frame)}`).toBe("cwd");
-	expect(frame?.cwd === join(dir, "wt-b") && frame?.name === "w1", "帧里要带新目录与成员名").toBeTruthy();
-	expect(frame?.sessionFile && frame?.codename === "阿一" && frame?.up === "阿管", "重建会话要带上身份，否则会丢上下文").toBeTruthy();
-	expect(rack.dirOf("w1"), "宿主侧也要记下新目录").toBe(join(dir, "wt-b"));
+		expect(frame?.type, `it should be a cwd frame (a repeated spawn would be short-circuited by idempotency): ${JSON.stringify(frame)}`).toBe("cwd");
+		expect(frame?.cwd === join(dir, "wt-b") && frame?.name === "w1", "the frame must carry the new directory and the member name").toBeTruthy();
+		expect(frame?.sessionFile && frame?.codename === "Yan" && frame?.up === "Zhou", "rebuilding the session must carry the identity, otherwise context is lost").toBeTruthy();
+		expect(rack.dirOf("w1"), "the host side must record the new directory too").toBe(join(dir, "wt-b"));
 	await rack.setDir("w1", undefined);
-	expect(frames[1]?.cwd, "复位时应当发回主目录").toBe(dir);
-	expect(rack.dirOf("w1"), "复位后宿主侧应回到主目录").toBe(dir);
+		expect(frames[1]?.cwd, "on reset it should send back the main directory").toBe(dir);
+		expect(rack.dirOf("w1"), "after reset the host side should return to the main directory").toBe(dir);
 	rack.shutdown();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后回主目录（端到端）", async () => {
+it("worktree: after changing directory inside a real rack the member writes in the isolated directory and returns to the main directory on reset (end to end)", async () => {
 	const { RackProcess } = hostModule;
 	const dir = freshRepo("wt-e2e");
 	const wt = join(dir, "wt-e2e-one");
@@ -239,7 +239,7 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 						},
 					],
 				}
-			: { content: "写入完成" };
+			: { content: "write complete" };
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
 		response.end(
 			sseFrame("cwd-probe", { role: "assistant", ...delta }, null) +
@@ -272,28 +272,28 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 		const firstRequest = events.indexOf("request_start");
 		const firstTool = events.indexOf("tool_start");
 		const firstDelta = events.indexOf("text_delta");
-		expect(firstRequest >= 0 && firstRequest < firstTool && (firstDelta < 0 || firstRequest < firstDelta), `rack 必须在模型输出和工具调用之前发 request_start：${events.join(", ")}`).toBeTruthy();
-		expect(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "助手消息结束后先关闭模型请求，再执行工具").toBeTruthy();
-		expect(existsSync(join(wt, "who.txt")), "成员应当落在 worktree 里").toBeTruthy();
-		expect(!existsSync(join(dir, "who.txt")), "不该写进主目录").toBeTruthy();
+			expect(firstRequest >= 0 && firstRequest < firstTool && (firstDelta < 0 || firstRequest < firstDelta), `the rack must send request_start before model output and tool calls: ${events.join(", ")}`).toBeTruthy();
+			expect(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "an assistant message closes the model request before the tool runs").toBeTruthy();
+			expect(existsSync(join(wt, "who.txt")), "the member should land inside the worktree").toBeTruthy();
+			expect(!existsSync(join(dir, "who.txt")), "it must not write into the main directory").toBeTruthy();
 		// 2. Reset: the same member moves back to the main dir and the session is rebuilt (not reused with the old dir).
 		await rack.setDir("w1", undefined);
 		home = true;
 		await rack.send({ type: "prompt", name: "w1", text: "write in main", streaming: "followUp" }, 10_000);
-		const deadline = setTimeout(() => homeSettled.reject(new Error("后台会话超时")), 10_000);
+			const deadline = setTimeout(() => homeSettled.reject(new Error("the background session timed out")), 10_000);
 		try {
 			await homeSettled.promise;
 		} finally {
 			clearTimeout(deadline);
 		}
-		expect(homeStates.some(([kind, state]) => kind === "agent_start" && state === "running"), "后台 followUp 应在首包前显示工作").toBeTruthy();
-		expect(homeStates.some(([kind, state]) => kind === "tool_start" && state === "running") && tracker.get("w1")?.state === "idle", "跟随实际工具和会话结算显示运行或空闲").toBeTruthy();
+			expect(homeStates.some(([kind, state]) => kind === "agent_start" && state === "running"), "a background followUp should show work before the first packet").toBeTruthy();
+			expect(homeStates.some(([kind, state]) => kind === "tool_start" && state === "running") && tracker.get("w1")?.state === "idle", "it follows the actual tool and session settlement to show running or idle").toBeTruthy();
 		// The rack really moved the session dir (not just recorded a Map on the host side).
 		const status = await rack.send({ type: "status", name: "w1" }, 30_000);
-		expect(status?.busy, "换目录后会话应当还活着、并且空闲").toBe(false);
-		expect(existsSync(join(dir, "who.txt")), "复位后应当写回主目录").toBeTruthy();
-		expect(readFileSync(join(wt, "who.txt"), "utf8").trim(), "worktree 里应当是隔离那一轮写的").toBe("wt");
-		expect(readFileSync(join(dir, "who.txt"), "utf8").trim(), "主目录里应当是复位那一轮写的").toBe("main");
+			expect(status?.busy, "after changing directory the session should still be alive and idle").toBe(false);
+			expect(existsSync(join(dir, "who.txt")), "after reset it should write back into the main directory").toBeTruthy();
+			expect(readFileSync(join(wt, "who.txt"), "utf8").trim(), "inside the worktree it should be what the isolated round wrote").toBe("wt");
+			expect(readFileSync(join(dir, "who.txt"), "utf8").trim(), "in the main directory it should be what the reset round wrote").toBe("main");
 	} finally {
 		try {
 			await rack.shutdown();
@@ -306,7 +306,7 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 	}
 });
 
-it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目录并在重绑后恢复", async () => {
+it("worktree: after a real rack discards the isolated directory, dispatching refuses to fall back to the main directory and recovers after rebinding", async () => {
 	const dir = freshRepo("wt-stale-dir");
 	const wt = join(dir, "wt-stale-one");
 	mkdirSync(wt, { recursive: true });
@@ -327,7 +327,7 @@ it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目�
 		const finish = delta ? "tool_calls" : "stop";
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
 		response.end(
-			sseFrame(STALE_PROBE_ID, { role: "assistant", ...(delta ?? { content: "写入完成" }) }, null) +
+			sseFrame(STALE_PROBE_ID, { role: "assistant", ...(delta ?? { content: "write complete" }) }, null) +
 				sseFrame(STALE_PROBE_ID, {}, finish) +
 				"data: [DONE]\n\n",
 		);
@@ -354,25 +354,25 @@ it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目�
 		pool.bindRole("w1", "worker", undefined, { model: "stub/stale-dir-probe" });
 		await pool.setMemberDir("w1", wt);
 		const first = await pool.runTask("w1", "write in worktree", 20_000);
-		expect(first.status === "done" && readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`).toBeTruthy();
+			expect(first.status === "done" && readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `precondition: the first round must really write successfully in the isolated directory: ${JSON.stringify(first)}`).toBeTruthy();
 		rmSync(wt, { recursive: true, force: true });
 		// No session may start once the registered dir is gone: without the block it would fall back to the root main dir (root main branch) and edit code there, only to be exposed at review time.
 		const refusal: unknown = await pool.runTask("w1", "write after delete", 20_000).catch((error: unknown) => error);
 		// The refusal means the second prompt never reached the rack at all: the same sentinel write stimulus will not land in the root dir. If the old fallback regressed, sentinel.txt would appear in the root dir first.
-		expect(!existsSync(join(dir, "sentinel.txt")), `失效目录后不得回落到主目录执行：${toolResults.join("\n---\n")}`).toBeTruthy();
-		if (!(refusal instanceof Error)) throw new Error(`删除目录后派活必须被拒绝：${JSON.stringify(refusal)}`);
-		expect(refusal.message.includes(wt) && refusal.message.includes("refusing to fall back"), `拒绝原因必须点名失效目录：${refusal.message}`).toBeTruthy();
-		expect(toolErrors.length, `失联目录不得先跑起会话再报 cwd 失效：${toolResults.join("\n---\n")}`).toBe(0);
+			expect(!existsSync(join(dir, "sentinel.txt")), `after the directory is invalidated it must not fall back to the main directory: ${toolResults.join("\n---\n")}`).toBeTruthy();
+			if (!(refusal instanceof Error)) throw new Error(`dispatching after the directory was deleted must be refused: ${JSON.stringify(refusal)}`);
+			expect(refusal.message.includes(wt) && refusal.message.includes("refusing to fall back"), `the refusal reason must name the invalidated directory: ${refusal.message}`).toBeTruthy();
+			expect(toolErrors.length, `an unreachable directory must not start a session first and then report an invalid cwd: ${toolResults.join("\n---\n")}`).toBe(0);
 		// The refusal happens before dispatch: only the first round's single tool execution should happen, and no further tool may run.
-		expect(toolResults.length, `失联目录后不得再执行任何工具：${toolResults.join("\n---\n")}`).toBe(1);
-		expect(warnings.some((message) => message.includes(wt) && message.includes("refusing to fall back to the project root")), `失效目录必须明确告警：${JSON.stringify(warnings)}`).toBeTruthy();
+			expect(toolResults.length, `no tool may run after the directory becomes unreachable: ${toolResults.join("\n---\n")}`).toBe(1);
+			expect(warnings.some((message) => message.includes(wt) && message.includes("refusing to fall back to the project root")), `an invalidated directory must raise an explicit warning: ${JSON.stringify(warnings)}`).toBeTruthy();
 		// After rebuilding and re-registering the same path, dispatching must work again (without falling back to the main dir).
 		mkdirSync(wt, { recursive: true });
 		await pool.setMemberDir("w1", wt);
 		const reborn = await pool.runTask("w1", "write after rebind", 20_000);
-		expect(reborn.status, `重绑后派活应正常完成：${JSON.stringify(reborn)}`).toBe("done");
-		expect(readFileSync(join(wt, "sentinel.txt"), "utf8").trim(), `重绑后必须写回隔离目录：${existsSync(join(wt, "sentinel.txt"))}`).toBe("wt");
-		expect(!existsSync(join(dir, "sentinel.txt")), `重绑后写入也只能落在隔离目录：${toolResults.join("\n---\n")}`).toBeTruthy();
+			expect(reborn.status, `after rebinding the dispatch should complete normally: ${JSON.stringify(reborn)}`).toBe("done");
+			expect(readFileSync(join(wt, "sentinel.txt"), "utf8").trim(), `after rebinding it must write back into the isolated directory: ${existsSync(join(wt, "sentinel.txt"))}`).toBe("wt");
+			expect(!existsSync(join(dir, "sentinel.txt")), `after rebinding writes may only land in the isolated directory: ${toolResults.join("\n---\n")}`).toBeTruthy();
 	} finally {
 		await pool.shutdownAndWait();
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

@@ -28,55 +28,55 @@ function symlinkAlias(target: string): string {
  * The case reproduces this by pointing `record.path` at a symlink to the same dir, and keeps the reverse assertion
  * "really switching dir/branch must still be refused" so normalisation cannot hollow the guard out.
  */
-it("worktree：record.path 为软链入口时 inspectWorktreeValidity 仍能正常判定脏/干净", async () => {
+it("worktree: when record.path is a symlink entry, inspectWorktreeValidity still judges dirty/clean correctly", async () => {
 	const repo = freshRepo("wt-symlink-inspect");
 	const record = wt.createWorktree({ root: repo, taskId: "t-symlink-inspect" });
 	const alias = symlinkAlias(record.path);
 	const aliased = { ...record, path: alias } as WorktreeRecord;
 	// Before normalisation `repoRoot(alias) !== alias` (realpath vs symlink spelling) would judge "mismatch" and always keep it.
-	expect(wt.repoRoot(alias), "软链入口的 toplevel 是 realpath").toBe(record.path);
+	expect(wt.repoRoot(alias), "the toplevel behind a symlink entry is the realpath").toBe(record.path);
 
-	expect(wt.inspectWorktreeValidity(aliased).reason, "干净空 worktree 必须被识别为无残留").not.toMatch(/不符/);
-	expect(wt.inspectWorktreeValidity(aliased).valid, "干净空的隔离目录应判无效（可清理）").toBe(false);
+	expect(wt.inspectWorktreeValidity(aliased).reason, "a clean empty worktree must be recognized as leftover-free").not.toMatch(/does not match/);
+	expect(wt.inspectWorktreeValidity(aliased).valid, "a clean empty isolated directory should be judged invalid (collectable)").toBe(false);
 
-	writeFileSync(join(aliased.path, "README.md"), "隔离里改完\n");
+	writeFileSync(join(aliased.path, "README.md"), "edited in isolation\n");
 	const dirty = wt.inspectWorktreeValidity(aliased);
-	expect(dirty.reason, "脏 worktree 的原因应是真实脏状态，而不是路径不符").toBe("there are uncommitted changes");
-	expect(dirty.valid, "有未提交改动的软链入口 worktree 必须判有效").toBe(true);
+	expect(dirty.reason, "a dirty worktree should be dirty for the real reason, not a path mismatch").toBe("there are uncommitted changes");
+	expect(dirty.valid, "a symlink-entry worktree with uncommitted changes must be judged valid").toBe(true);
 	expect(dirty.exists).toBe(true);
 });
 
-it("worktree：record.path 为软链入口时 removeWorktree 正常删除而不误报分支不符", async () => {
+it("worktree: when record.path is a symlink entry, removeWorktree deletes normally without a false branch-mismatch report", async () => {
 	const repo = freshRepo("wt-symlink-remove");
 	const record = wt.createWorktree({ root: repo, taskId: "t-symlink-remove" });
 	const alias = symlinkAlias(record.path);
 	const aliased = { ...record, path: alias } as WorktreeRecord;
 
 	const receipt = wt.removeWorktree(aliased);
-	expect(receipt.ok, `软链入口的 worktree 应能正常删除：${receipt.reason ?? ""}`).toBe(true);
-	expect(existsSync(record.path), "隔离目录必须被真正删除").toBe(false);
+	expect(receipt.ok, `the worktree behind a symlink entry should be removable: ${receipt.reason ?? ""}`).toBe(true);
+	expect(existsSync(record.path), "the isolated directory must really be deleted").toBe(false);
 	expect(
 		wt.loadWorktrees(repo).map((entry) => entry.path),
-		"任务索引必须一并清掉（否则同名 rebuild 会撞登记冲突）",
+		"the task index must be cleared too (otherwise a same-name rebuild hits a registry conflict)",
 	).not.toContain(record.path);
 	expect(
 		wt.git(repo, ["branch", "--list", record.branch ?? ""]).stdout.trim(),
-		"隔离分支必须一并删除",
+		"the isolated branch must be deleted as well",
 ).toBe("");
 });
 
-it("worktree：归一化不削弱 guard——仓库/分支确实不符时仍拒绝清理", async () => {
+it("worktree: normalization does not weaken the guard - a genuinely mismatched repo/branch is still refused for cleanup", async () => {
 	const repo = freshRepo("wt-symlink-guard");
 	const first = wt.createWorktree({ root: repo, taskId: "t-symlink-guard-a" });
 	const second = { ...wt.createWorktree({ root: repo, taskId: "t-symlink-guard-b" }), branch: first.branch };
 
 	expect(
 		wt.removeWorktree(second).ok,
-		"记录路径指向别的 checkout（真不符）必须仍拒绝删除",
+		"a record path pointing at another checkout (a real mismatch) must still be refused for deletion",
 	).toBe(false);
 	expect(
 		wt.inspectWorktreeValidity(second).reason,
-		"真不符时仍走保守保留分支",
+		"a real mismatch keeps the conservative branch",
 ).toContain("does not match");
-	expect(existsSync(second.path), "拒绝时不得动目录").toBe(true);
+	expect(existsSync(second.path), "a refusal must not touch the directory").toBe(true);
 });
