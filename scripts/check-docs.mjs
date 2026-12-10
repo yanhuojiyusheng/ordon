@@ -781,7 +781,7 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 		["src/prompts/staffing-existing.md", 1200],
 		["src/prompts/manager.md", 5400],
 		["src/prompts/member.md", 3500],
-		["src/prompts/worker.md", 1200],
+		["src/prompts/worker.md", 2800],
 		["src/prompts/reviewer.md", 1100],
 		["src/prompts/planner.md", 900],
 	];
