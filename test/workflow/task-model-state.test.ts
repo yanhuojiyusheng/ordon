@@ -282,7 +282,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		const draftBlocked = await callTool(emptyBossTalk, "bt1", { target: "w1", text: "提前开工" });
 		emptyRt.stop();
 		rmSync(emptyDir, { recursive: true, force: true });
-		expect(draftBlocked.isError && draftBlocked.details?.status === "blocked" && textOf(draftBlocked).includes("团队还是空的"), `空团队首建期 talk 必须返回 status=blocked：${JSON.stringify(draftBlocked)}`).toBeTruthy();
+		expect(draftBlocked.isError && draftBlocked.details?.status === "blocked" && textOf(draftBlocked).includes("The team is still empty"), `空团队首建期 talk 必须返回 status=blocked：${JSON.stringify(draftBlocked)}`).toBeTruthy();
 
 		const bossTalk = createBossTalkTool(() => runtime as unknown as StewardRuntime);
 

@@ -104,7 +104,7 @@ it("resumeWork 与 resumeTasks：将无在途工单的崩溃遗留 interrupted �
 		// 1) 无暂停任务早退路径的 resumeWork：老陈与小陆（无在途工单）应复位为 idle 且清空旧中断文案；阿岩仍有 active 工单保持 interrupted
 		const res = await rt2.resumeWork();
 		expect(res.ok).toBe(true);
-		expect(res.message).toContain("已将 2 名无在途工单的遗留中断成员复位为 idle");
+		expect(res.message).toContain("reset 2 leftover interrupted member(s) with no in-flight task back to idle");
 
 		expect(rt2.tracker.get("chen")?.state).toBe("idle");
 		expect(rt2.tracker.get("chen")?.note).toBeUndefined();

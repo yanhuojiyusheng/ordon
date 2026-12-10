@@ -270,7 +270,7 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 		).toBeTruthy();
 		expect(
 			inserts.filter(
-				(item) => item.name === "m1" && item.text.includes("工作已恢复"),
+				(item) => item.name === "m1" && item.text.includes("Work resumed"),
 			).length,
 			`恢复唤醒应恰好 1 次，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
 		).toBe(1);
@@ -374,7 +374,7 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 		const again = await runtime.resumeWork();
 		await tick(30);
 		expect(
-			again.ok === true && again.message.includes("没有已暂停的工作"),
+			again.ok === true && again.message.includes("Nothing paused needs resuming"),
 			`第二次恢复应早退，实际：${again.message}`,
 		).toBeTruthy();
 		expect(

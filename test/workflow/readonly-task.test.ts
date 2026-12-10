@@ -118,7 +118,7 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 		// 互斥校验：readOnly: true 与 isolate: true 同时传必须拒绝
 		await expect(
 			runtime.createTask("w1", "冲突测试", "ning", undefined, { readOnly: true, isolate: true }),
-		).rejects.toThrow("不能同时指定 readOnly: true 与 isolate: true");
+		).rejects.toThrow("cannot set both readOnly: true and isolate: true");
 
 		// 拦截 pool.runTask 与 setMemberTaskReadOnly 以验证并发执行与动态开关时序
 		const toggles: Array<{ member: string; readOnly: boolean }> = [];

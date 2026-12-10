@@ -792,7 +792,7 @@ it("分层合并策略：runtime 入口按 canonical 目标判定——root 别�
 
 			// 5) 无记录直接明说没有隔离 checkout，不再走旧分类兜底。
 			const missing = rt.mergeWorktree("t-no-such-worktree");
-			expect(!missing.ok && missing.message.includes("没有隔离 checkout"), `无记录应明确报错：${missing.message}`).toBeTruthy();
+			expect(!missing.ok && missing.message.includes("no isolated checkout"), `无记录应明确报错：${missing.message}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}

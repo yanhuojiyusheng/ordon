@@ -1145,7 +1145,7 @@ it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标
 		expect(
 			f.bossMsgs.length === 1 &&
 				f.bossMsgs[0]!.delivery === "steer" &&
-				f.bossMsgs[0]!.text.includes("死锁告警") &&
+				f.bossMsgs[0]!.text.includes("DEADLOCK WARNING") &&
 				f.bossMsgs[0]!.text.includes("阿管"),
 			`双方互等必须立刻向 boss 发死锁告警唤醒：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
@@ -1192,7 +1192,7 @@ it("盲区 C（Runtime 集成）：循环互等秒级打破死锁，对话目标
 		f.emit("m1", { kind: "settled", generation: 1 });
 		const w1Wakes = f.inserts.filter((item) => item.name === "w1");
 		expect(
-			w1Wakes.length === 1 && w1Wakes[0]!.text.includes("等待结束"),
+			w1Wakes.length === 1 && w1Wakes[0]!.text.includes("WAIT OVER"),
 			`目标读完后回 idle 且未回复时必须立刻唤醒孤立空等的 w1：${JSON.stringify(w1Wakes)}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -1276,7 +1276,7 @@ it("汇聚屏障范围回归：屏障内真循环等待仍唤醒", async () => {
 		expect(
 			f.bossMsgs.length === 1 &&
 				f.bossMsgs[0]!.delivery === "steer" &&
-				f.bossMsgs[0]!.text.includes("死锁告警") &&
+				f.bossMsgs[0]!.text.includes("DEADLOCK WARNING") &&
 				f.bossMsgs[0]!.text.includes("阿管"),
 			`屏障范围内的真互等必须立刻唤醒 boss：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
@@ -1540,7 +1540,7 @@ it("汇聚屏障范围回归：屏障内的真互等仍须唤醒", async () => {
 		expect(
 			f.bossMsgs.length === 1 &&
 				f.bossMsgs[0]!.delivery === "steer" &&
-				f.bossMsgs[0]!.text.includes("死锁告警"),
+				f.bossMsgs[0]!.text.includes("DEADLOCK WARNING"),
 			`屏障范围内的真互等必须立刻唤醒 boss：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(!f.barrier("boss"), "打破死锁时应释放屏障").toBeTruthy();
@@ -1801,7 +1801,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 				!sentMsgs.some((m) =>
 					String(
 						(m.msg as { content?: string } | undefined)?.content ?? "",
-					).includes("等待结束"),
+					).includes("WAIT OVER"),
 				),
 				`aborted 结算不得触发虚假等待结束告警：${JSON.stringify(sentMsgs)}`,
 			).toBeTruthy();
@@ -1825,7 +1825,7 @@ it("P0 回归：agent_settled 在缓冲有回执或 aborted/pending 时不提前
 				!sentMsgs.some((m) =>
 					String(
 						(m.msg as { content?: string } | undefined)?.content ?? "",
-					).includes("等待结束"),
+					).includes("WAIT OVER"),
 				),
 				`hasPendingMessages 结算不得触发虚假等待结束告警：${JSON.stringify(sentMsgs)}`,
 			).toBeTruthy();

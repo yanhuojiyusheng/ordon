@@ -201,9 +201,9 @@ it("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk
 	const { dir } = freshProject("empty-team-gate");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
-	expect(/团队还是空的|首批/.test(runtime.blockedByDraft() ?? ""), "空团队未立根任务时也应拦改文件与派活，防止跳过 create_task 绕过门禁").toBeTruthy();
+	expect(/still empty|first batch/.test(runtime.blockedByDraft() ?? ""), "空团队未立根任务时也应拦改文件与派活，防止跳过 create_task 绕过门禁").toBeTruthy();
 	runtime.setTask("修 README 的错字");
-	expect(/团队还是空的|首批/.test(runtime.blockedByDraft() ?? ""), "空团队立项后应拦成员派活与 talk").toBeTruthy();
+	expect(/still empty|first batch/.test(runtime.blockedByDraft() ?? ""), "空团队立项后应拦成员派活与 talk").toBeTruthy();
 	expect(runtime.hireBlock(), "首批未提交时 hire 必须放行").toBe(undefined);
 
 	// 空团队下 Boss 可正常自建根任务并调用 plan
@@ -221,7 +221,7 @@ it("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk
 	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	expect(!asked.ok && runtime.pendingApproval(), "空团队首批应先立申请").toBeTruthy();
 	expect(/user approval|用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时继续拦成员派活与 talk").toBeTruthy();
-	expect(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有待批申请时防重复提交").toBeTruthy();
+	expect(/already pending approval/.test(runtime.hireBlock() ?? ""), "已有待批申请时防重复提交").toBeTruthy();
 
 	// 用户批准后立即全面放行，后续新任务全程零门禁
 	expect((await runtime.approveHire()).ok, "用户批准后应当入册").toBeTruthy();

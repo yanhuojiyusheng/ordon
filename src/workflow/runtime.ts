@@ -601,23 +601,23 @@ export class StewardRuntime {
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
 					if (armed.skipped && waitSkippedNotice(sender.role)) {
-						void this.delivery.replyToManager(actor, "等待的目标任务均已结束或当前无在途任务，请核对回执并继续。");
+						void this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
 					}
 				} else if (event.kind === "wait_timeout") {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					if (!released.delivered) {
-						const suffix = released.remaining.length ? `（仍在途：${released.remaining.join("、")}）` : "";
+						const suffix = released.remaining.length ? ` (still in flight: ${released.remaining.join(", ")})` : "";
 						const progress = this.formatActiveProgress(sender.name);
 						const wakeText = progress
-							? `等待到期${suffix}，当前在途进度：\n${progress}\n请按需跟进或继续。`
-							: `等待到期${suffix}，请检查当前进度并继续。`;
+							? `Wait timed out${suffix}; current in-flight progress:\n${progress}\nFollow up as needed or keep going.`
+							: `Wait timed out${suffix}; check the current progress and keep going.`;
 						this.emitViz({
 							kind: "message",
 							from: "system",
 							to: sender.name,
 							toLabel: sender.codename,
 							messageKind: "system",
-							summary: `等待到期${suffix}`,
+							summary: `Wait timed out${suffix}`,
 						});
 						void this.delivery.replyToManager(actor, wakeText);
 					}
@@ -860,7 +860,7 @@ export class StewardRuntime {
 
 	private async pauseWorkInner(reason?: string): Promise<PauseResult> {
 		if (this.closing || this.stopped) {
-			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward 已关闭或正在清理，无法暂停。" };
+			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward is shut down or shutting down; cannot pause." };
 		}
 		if (this.paused) {
 			const members = this.pausedMemberNames();
@@ -868,7 +868,7 @@ export class StewardRuntime {
 				ok: true,
 				pausedTasks: this.pausedTasks.length,
 				pausedMembers: members,
-				message: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
+				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.`,
 			};
 		}
 
@@ -911,7 +911,7 @@ export class StewardRuntime {
 				ok: true,
 				pausedTasks: 0,
 				pausedMembers: [],
-				message: "当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。",
+				message: "No member work is running or waiting; all members are idle, so there is nothing to pause.",
 			};
 		}
 
@@ -1004,16 +1004,16 @@ export class StewardRuntime {
 
 		// 摘要只报真正写了暂停态的名字，否则会「已暂停 2 名」而 tracker 里只有 1 个 interrupted。
 		const pausedList = pausedNow;
-		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
-		const whoText = pausedList.length > 0 ? `（${who}）` : "";
-		const reasonSuffix = cleanReason ? `（原因：${cleanReason}）` : "";
+		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
+		const whoText = pausedList.length > 0 ? ` (${who})` : "";
+		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
 		// 计数报合并后的全集（本轮在途 + 上一轮遗留待重试）：它们都会在 resume 时被拾起，
 		// 只报 `taskSnapshot.length` 会让「还有 1 条在等重试」在摘要里隐形。
 		// 只有待重试、没有正在工作的成员时，摘要不能说成「全员空闲」：还有活等下一次「继续」重试。
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
-			? `已暂停 ${pausedList.length} 名工作成员${whoText}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffix}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
-			: `已暂停（当前没有正在运行或等待中的成员${waiting > 0 ? `，另有 ${waiting} 名成员等待下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffix}。恢复时请调用 resume 或 /steward resume。`;
+					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
+					: `Paused (no member is running or waiting${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
@@ -1037,7 +1037,7 @@ export class StewardRuntime {
 
 	private async resumeWorkInner(): Promise<ResumeResult> {
 		if (this.closing || this.stopped) {
-			return { ok: false, resumedTasks: 0, resumedMembers: [], message: "steward 已关闭或正在清理，无法恢复。" };
+			return { ok: false, resumedTasks: 0, resumedMembers: [], message: "steward is shut down or shutting down; cannot resume." };
 		}
 
 		this.reload();
@@ -1061,8 +1061,8 @@ export class StewardRuntime {
 				resumedMembers: [],
 				message:
 					resetIdle > 0
-						? `当前没有已暂停的工作需要恢复；已将 ${resetIdle} 名无在途工单的遗留中断成员复位为 idle。`
-						: "当前没有已暂停的工作需要恢复。",
+											? `Nothing paused needs resuming; reset ${resetIdle} leftover interrupted member(s) with no in-flight task back to idle.`
+						: "Nothing paused needs resuming.",
 			};
 		}
 
@@ -1091,7 +1091,7 @@ export class StewardRuntime {
 		// 对同一条任务发两次恢复。
 		if (!this.options.sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
 
-		const wakePrompt = messageFrom("steward", "工作已恢复，请继续暂停前的事务（最新状态见下方 [STEWARD ACTIVE] 块）。");
+		const wakePrompt = messageFrom("steward", "Work resumed; continue what was in progress before the pause (see the latest [STEWARD ACTIVE] block below for current state).");
 		// 代次在拿到名单的这一刻就定死：循环里前面的成员要 await 唤醒，期间后面的成员可能已被 fire + 重招，
 		// 那时再「现取 generation」就会把新代当成这次要唤醒的目标。
 		const savedGenerations = new Map<string, number>();
@@ -1195,21 +1195,21 @@ export class StewardRuntime {
 		if (resumedTasks === 0) this.roster.replayHandovers();
 
 		const resumedMembers = [...resumedMemberSet];
-		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join("、");
+		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
 		const pendingRetry = [...this.retryMembers.keys()];
 		// 待重试任务数按本轮实际尝试过的集合算（不是 `pausedTasks.length`：有 sessionId 时它恒为 0）。
 		const retryTaskCount = retryTasks.length;
 		// A 恢复成功、B 仍待重试时，两条都要报：只报成员数会让「还有任务没起起来」在摘要里隐形。
 		const retryNote = [
-			pendingRetry.length > 0 ? `${pendingRetry.length} 名成员唤醒失败` : "",
-			retryTaskCount > 0 ? `${retryTaskCount} 条在途任务待重试` : "",
+			pendingRetry.length > 0 ? `${pendingRetry.length} member(s) failed to wake` : "",
+			retryTaskCount > 0 ? `${retryTaskCount} in-flight task(s) awaiting retry` : "",
 		].filter((part) => part.length > 0).join("、");
-		const retrySuffix = retryNote.length > 0 ? `；另有 ${retryNote}` : "";
+		const retrySuffix = retryNote.length > 0 ? `; plus ${retryNote}` : "";
 		const message = resumedMembers.length > 0
-			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${who}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffix}；空闲成员保持 idle。`
+					? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}; idle members stay idle.`
 			: pendingRetry.length > 0 || retryTaskCount > 0
-				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
-				: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
+				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed.`
+				: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
 
 		this.emitViz({
 			kind: "message",
@@ -1546,7 +1546,7 @@ export class StewardRuntime {
 			this.broadcastMemberContexts(false);
 			return "";
 		} catch (error) {
-			return `（${member.codename} 的会话暂时没重连：${(error as Error).message}，下次派活时再切）`;
+			return ` (${member.codename}'s session is not reconnected yet: ${(error as Error).message}; it will be switched on the next dispatch)`;
 		}
 	}
 
@@ -1581,7 +1581,7 @@ export class StewardRuntime {
 		try {
 			saveTeam(this.paths, this.team);
 		} catch (error) {
-			throw new Error(`无法保存花名册：${(error as Error).message}`);
+			throw new Error(`Cannot save the roster: ${(error as Error).message}`);
 		}
 		this.teamStatKey = fileStatKey(this.paths.team);
 	}
@@ -1687,7 +1687,7 @@ export class StewardRuntime {
 		return this.roster.approveHire(requestId);
 	}
 
-	rejectHire(note = "用户拒绝", requestId?: string): { ok: boolean; message: string } {
+	rejectHire(note = "user rejected", requestId?: string): { ok: boolean; message: string } {
 		return this.roster.rejectHire(note, requestId);
 	}
 
@@ -2163,7 +2163,7 @@ export class StewardRuntime {
 	private executeMemberNote(actor: MemberIdentity, event: NoteEvent): MemberRpcReply {
 		const sender = this.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期" };
+			return { ok: false, text: "Member session has expired or its generation is stale" };
 		}
 		const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
 		const target = verdict.ok ? locate(this.team, event.target) : undefined;
@@ -2171,12 +2171,12 @@ export class StewardRuntime {
 			return { ok: false, text: verdict.reason ?? "note refused" };
 		}
 		if (typeof event.text !== "string") {
-			return { ok: false, text: "笔记内容必须是字符串" };
+			return { ok: false, text: "note content must be a string" };
 		}
 		if (!hasVisibleText(event.text)) {
 			// 纯空白或只剩零宽字符的笔记落盘后只会剩一行署名，等于白记一条却回执「已记下」；
 			// 判据与文案同 writeNotes()。
-			return { ok: false, text: "笔记内容不能为空" };
+			return { ok: false, text: "note content cannot be empty" };
 		}
 		try {
 			// 与 writeNotes 共用 notesLockName 那把路径锁：成员 note 事件和 boss 整份覆盖不会互相吃掉。
@@ -2198,21 +2198,21 @@ export class StewardRuntime {
 			});
 			return {
 				ok: true,
-				text: `笔记已记下，会随下一次给 ${target.name} 的活带过去。`,
+				text: `Note recorded; it will be carried along with the next task for ${target.name}.`,
 				details: { target: target.name, path },
 			};
 		} catch (error) {
-			return { ok: false, text: `笔记无法保存：${(error as Error).message}` };
+			return { ok: false, text: `Cannot save the note: ${(error as Error).message}` };
 		}
 	}
 
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
 		if (this.stopped || this.closing) {
-			return { ok: false, text: "steward 已关闭" };
+			return { ok: false, text: "steward is shut down" };
 		}
 		const sender = this.reload().members[member];
 		if (!sender || (request.generation !== undefined && request.generation !== (sender.generation ?? 1))) {
-			return { ok: false, text: "成员会话已失效或代次已过期" };
+			return { ok: false, text: "Member session has expired or its generation is stale" };
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
 		// 重投去重只做两件事：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次。
@@ -2276,9 +2276,9 @@ export class StewardRuntime {
 		// 空白正文若拖到 `insert()` 那里才被判空，等于被契约「救活」成工单。判空按**可见字符**：
 		// 零宽字符不在 `trim()` 的空白集合里，只 trim 会漏过「视觉全空」的正文。
 		// （`insert()` 的兜底仍是 `trim()`，只用来挡住拼完契约后仍为空的内部调用，不外露给用户。）
-		if (!hasVisibleText(text)) throw new Error("任务正文不能为空");
+		if (!hasVisibleText(text)) throw new Error("task text cannot be empty");
 		if (brief?.readOnly && brief?.isolate) {
-			throw new Error("create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。");
+			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
 		const resolved = locate(this.team, target)?.name ?? target;
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
@@ -2544,9 +2544,9 @@ export class StewardRuntime {
 			let notice: string;
 			if (stall.kind === "deadlock") {
 				const chain = stall.cycle.map((n) => (n === "boss" ? "boss" : this.codenameOf(n))).join(" → ");
-				notice = `[steward 死锁告警] 检测到循环等待（${chain}），各方均处于 waiting 态不会自动推进，已提前唤醒你打破死锁，请直接决策、回复或推进任务。`;
+				notice = `[steward DEADLOCK WARNING] Circular wait detected (${chain}); all parties are waiting and will not advance on their own, so you were woken early to break the deadlock — decide, reply, or continue the task directly.`;
 			} else {
-				notice = "[steward 等待结束] 你等待的目标任务或对话对象当前均已不在途（已结束或空闲，不会再有回执到达），已提前唤醒你，请核对当前状态并继续。";
+				notice = "[steward WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight (they ended or are idle, so no further receipt will arrive); you were woken early — check the current state and continue.";
 			}
 			const payload = buffered ? `${notice}\n\n${buffered}` : notice;
 			if (target === "boss") {
@@ -2580,11 +2580,11 @@ export class StewardRuntime {
 			const parentDept = parentOf(this.team, dept);
 			if (parentDept) {
 				parentBoard = this.readDepartmentBoard(parentDept);
-				parentBoardLabel = `上级「${parentDept}」看板`;
+				parentBoardLabel = `superior "${parentDept}" board`;
 				parentBoardPath = departmentBoardFile(this.paths, parentDept);
 			} else {
 				parentBoard = this.readBoard();
-				parentBoardLabel = "根看板";
+				parentBoardLabel = "root board";
 				parentBoardPath = this.paths.board;
 			}
 		}
@@ -2697,7 +2697,7 @@ export class StewardRuntime {
 				from: "system",
 				to: "boss",
 				messageKind: "system",
-				summary: `成员进程中断并重拉：${affected.join("、")}`,
+				summary: `Member processes died and were relaunched: ${affected.join(", ")}`,
 			});
 		}
 		this.options.onChange?.();
@@ -2939,7 +2939,7 @@ export class StewardRuntime {
 
 	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {
 		if (record?.kind === "department" && record.department) {
-			return `steward(${record.department}): 合入「${record.department}」部门成果 (${taskId})`;
+			return `steward(${record.department}): merge the "${record.department}" department result (${taskId})`;
 		}
 		this.tasks.reloadAssignedTasks();
 		const live = this.assignedTasks.get(taskId);
@@ -2972,7 +2972,7 @@ export class StewardRuntime {
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
+		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout` };
 		// 目标判定必须与实际合并同源：旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍是根目标，
 		// 默认提交名与 map.md 刷新不得被跳过；嵌套 squash 也在任何 git/目录变更前就拒绝。
 		const resolved = resolveMergeTarget(record, {
@@ -3075,9 +3075,9 @@ export class StewardRuntime {
 	}
 
 	private assertOpen(target: string): void {
-		if (this.closing) throw new Error("steward 正在清理（/steward clear 进行中），不再接新任务");
-		if (this.stopped) throw new Error("steward 已关闭，不再接新任务");
-		if (this.stoppingMembers.has(target)) throw new Error(`${target} 正在停活，不再接新任务`);
+		if (this.closing) throw new Error("steward is clearing (/steward clear in progress) and no longer accepts new tasks");
+		if (this.stopped) throw new Error("steward is shut down and no longer accepts new tasks");
+		if (this.stoppingMembers.has(target)) throw new Error(`${target} is being stopped and no longer accepts new tasks`);
 	}
 
 	codenameOf(name: string): string {
@@ -3087,7 +3087,7 @@ export class StewardRuntime {
 
 	writeNotes(name: string, content: string): string {
 		this.reload();
-		if (!hasVisibleText(content)) throw new Error("笔记内容不能为空");
+		if (!hasVisibleText(content)) throw new Error("note content cannot be empty");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
@@ -3109,7 +3109,7 @@ export class StewardRuntime {
 	/** 追加交接笔记（带署名与时间戳），与 `writeNotes` 共用同一把路径锁，避免并发覆盖。 */
 	appendNotes(name: string, text: string, authorLabel = "boss"): string {
 		this.reload();
-		if (!hasVisibleText(text)) throw new Error("笔记内容不能为空");
+		if (!hasVisibleText(text)) throw new Error("note content cannot be empty");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const path = notesFile(this.paths, resolved);
@@ -3473,8 +3473,8 @@ export class StewardRuntime {
 
 	async sayFocused(text: string): Promise<TalkResult> {
 		const target = this.target;
-		if (!target) throw new Error("focus 是 boss，不该走 sayFocused");
-		if (!hasVisibleText(text)) throw new Error("任务正文不能为空");
+		if (!target) throw new Error("focus target is boss; sayFocused must not be used");
+		if (!hasVisibleText(text)) throw new Error("task text cannot be empty");
 		const status = this.tracker.get(target);
 		const taskId = status?.taskId;
 		if (status?.state === "waiting" && taskId && this.pending.get(taskId)?.target === target) {
@@ -3519,13 +3519,13 @@ export class StewardRuntime {
 		if (byName) return { member: byName };
 		const byCodename = Object.values(this.team.members).filter((member) => member.codename === want);
 		if (byCodename.length > 1) {
-			const names = byCodename.map((member) => member.name).join("、");
-			return { message: `代号「${want}」有 ${byCodename.length} 个人在用（${names}）：请用内部 name，例如 /steward ${command} ${byCodename[0]?.name}` };
+			const names = byCodename.map((member) => member.name).join(", ");
+			return { message: `Codename "${want}" is used by ${byCodename.length} member(s) (${names}); please use the internal name, e.g. /steward ${command} ${byCodename[0]?.name}` };
 		}
 		const [member] = byCodename;
 		if (member) return { member };
 		const known = Object.keys(this.team.members).join(", ") || "(none)";
-		return { message: `没有这个成员：${want}（现有：${known}）` };
+		return { message: `No such member: ${want} (existing: ${known})` };
 	}
 
 	blockedByDraft(): string | undefined {
@@ -3539,8 +3539,8 @@ export class StewardRuntime {
 	private pendingHireBlock(): string | undefined {
 		const pending = this.pendingApproval();
 		if (pending) {
-			const who = pending.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
-			return `已经有一份待批准的雇佣申请（${pending.id}：${who}），正在等用户在审批框处理，暂勿重复提交。`;
+			const who = pending.members.map((m) => (m.codename ? `${m.name} (${m.codename})` : m.name)).join(", ");
+			return `An employment request is already pending approval (${pending.id}: ${who}); wait for the user to handle it in the approval dialog and do not submit again.`;
 		}
 		return undefined;
 	}
@@ -3550,13 +3550,13 @@ export class StewardRuntime {
 		if (Object.keys(this.team.members).length > 0) return undefined;
 		const request = this.pendingApproval();
 		if (request) return firstBatchNotice();
-		return '团队还是空的：请先按需调 create_task({ target: "boss", goal: "..." }) 立项，并调 hire 提交首批雇佣申请，等用户批准入册后再改文件或向成员派活。';
+		return 'The team is still empty: create a task with create_task({ target: "boss", goal: "..." }), then submit the first batch of hires via hire; edit files or dispatch work to members only after the user approves them.';
 	}
 
 	blockedFromEditing(): string | undefined {
 		const reason = this.firstBatchBlock();
 		if (!reason) return undefined;
-		return `${reason}\n\n这一轮也**不要改文件**。${READ_ONLY_HINT}`;
+		return `${reason}\n\nAlso **do not edit files** this turn. ${READ_ONLY_HINT}`;
 	}
 
 	/** 从会话分支条目恢复 Boss 根任务的个人执行计划快照（支持 `/tree` 回滚）。 */

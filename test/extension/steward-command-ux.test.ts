@@ -76,7 +76,7 @@ it("M12：/steward switch 认代号；代号重名时报错而不是猜人", asy
 	expect(calls.notify.some((t) => t.includes("阿岩")), `应当提示切到了阿岩，实际：${calls.notify.join(" | ")}`).toBeTruthy();
 	await runStewardCommand("switch 重名", deps);
 	expect(runtime.focus, `重名时不该换人（更不该猜），实际 ${runtime.focus}`).toBe("w1");
-	expect(calls.notify.some((t) => t.includes("有 2 个人在用") && t.includes("switch w2")), `重名应当报错并指路，实际：${calls.notify.join(" | ")}`).toBeTruthy();
+	expect(calls.notify.some((t) => t.includes("is used by 2 member(s)") && t.includes("switch w2")), `重名应当报错并指路，实际：${calls.notify.join(" | ")}`).toBeTruthy();
 	// 内部 name 仍然可用。
 	await runStewardCommand("switch w3", deps);
 	expect(runtime.focus, `内部 name 应当仍可用，实际 ${runtime.focus}`).toBe("w3");

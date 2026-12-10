@@ -76,11 +76,11 @@ it("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后�
 	// 空团队进模式后即使还没建根任务：也必须拦改文件（防 `/steward start` 无参进模式不调 create_task 绕过门禁）；
 	// 零散问答/只读调研走 read/grep/只读 bash 仍不受影响。
 	const emptyBlocked = runtime.blockedFromEditing() ?? "";
-	expect(/团队还是空的|首批/.test(emptyBlocked), `空团队无根任务时也应拦改文件：${emptyBlocked}`).toBeTruthy();
+	expect(/still empty|first batch/.test(emptyBlocked), `空团队无根任务时也应拦改文件：${emptyBlocked}`).toBeTruthy();
 	expect(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false").toBeTruthy();
 	runtime.setTask("修 README 的错字");
 	const blocked = runtime.blockedFromEditing() ?? "";
-	expect(/团队还是空的|首批/.test(blocked), `空团队接活后应拦改文件并引导组队：${blocked}`).toBeTruthy();
+	expect(/still empty|first batch/.test(blocked), `空团队接活后应拦改文件并引导组队：${blocked}`).toBeTruthy();
 	expect(/write \/ edit/.test(blocked) || /read-only commands/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）").toBeTruthy();
 	expect(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false").toBeTruthy();
 

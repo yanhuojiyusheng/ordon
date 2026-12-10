@@ -256,7 +256,7 @@ it("M2：clear 取消在跑和排队的任务，等 rack 退出再清理", async
 		try {
 			await runtime.talk("w1", "关闸后不许再派");
 		} catch (error) {
-			refused = /正在清理/.test((error as Error).message);
+			refused = /is clearing/.test((error as Error).message);
 		}
 		expect(refused, "清理期间不再接活").toBeTruthy();
 		allowExit.resolve();

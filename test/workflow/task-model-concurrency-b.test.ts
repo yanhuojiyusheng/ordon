@@ -522,7 +522,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		} catch (error) {
 			rejected = (error as Error).message;
 		}
-		expect(rejected.includes("任务正文不能为空"), `空白正文应被可读拒绝，实际 ${JSON.stringify(rejected)}`).toBeTruthy();
+		expect(rejected.includes("task text cannot be empty"), `空白正文应被可读拒绝，实际 ${JSON.stringify(rejected)}`).toBeTruthy();
 		expect(ledgerCount(), `空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`).toBe(before);
 		expect(diskTaskIds().length, `空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(0);
 
@@ -534,7 +534,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		} catch (error) {
 			sayRejected = (error as Error).message;
 		}
-		expect(sayRejected.includes("任务正文不能为空"), `sayFocused 空白正文应被拒，实际 ${JSON.stringify(sayRejected)}`).toBeTruthy();
+		expect(sayRejected.includes("task text cannot be empty"), `sayFocused 空白正文应被拒，实际 ${JSON.stringify(sayRejected)}`).toBeTruthy();
 		expect(ledgerCount(), `sayFocused 空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`).toBe(before);
 		expect(diskTaskIds().length, `sayFocused 空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(0);
 
@@ -545,7 +545,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		} catch (error) {
 			noteRejected = (error as Error).message;
 		}
-		expect(noteRejected.includes("笔记内容不能为空"), `空白笔记应被拒，实际 ${JSON.stringify(noteRejected)}`).toBeTruthy();
+		expect(noteRejected.includes("note content cannot be empty"), `空白笔记应被拒，实际 ${JSON.stringify(noteRejected)}`).toBeTruthy();
 		const notePath = join(paths.notes, "w1.md");
 		expect(!existsSync(notePath), `空白笔记不得产生文件：${notePath}`).toBeTruthy();
 		rt.writeNotes("w1", "交接笔记：先看 src/index.ts");
@@ -583,7 +583,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 			} catch (error) {
 				briefRejected = (error as Error).message;
 			}
-			expect(briefRejected.includes("任务正文不能为空"), `空白正文带契约必须被拒，实际 ${JSON.stringify(briefRejected)}于 ${JSON.stringify(blank)}`).toBeTruthy();
+			expect(briefRejected.includes("task text cannot be empty"), `空白正文带契约必须被拒，实际 ${JSON.stringify(briefRejected)}于 ${JSON.stringify(blank)}`).toBeTruthy();
 			expect(ledgerCount(), `空白正文带契约不得进账本，实际 ${beforeBrief} -> ${ledgerCount()}`).toBe(beforeBrief);
 			expect(JSON.stringify(diskTaskIds()), `空白正文带契约不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
 		}
@@ -597,7 +597,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		await rt.handleDelegate({ name: "m_fix", generation: 1 }, { kind: "delegate", requestId: "dlg-blank", generation: 1, task: "  ", target: "w1", ...blankBrief });
 		expect(ledgerCount(), `委派空白正文不得进账本，实际 ${beforeBrief} -> ${ledgerCount()}`).toBe(beforeBrief);
 		expect(JSON.stringify(diskTaskIds()), `委派空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
-		expect(delegateReplies.some((text) => text.includes("任务正文不能为空")), `委派空白正文应回执可读错误，实际 ${JSON.stringify(delegateReplies)}`).toBeTruthy();
+		expect(delegateReplies.some((text) => text.includes("task text cannot be empty")), `委派空白正文应回执可读错误，实际 ${JSON.stringify(delegateReplies)}`).toBeTruthy();
 
 		// 5c) 对照组：合法正文 + 契约，契约必须完整拼装、正文原样保留。
 		const briefTask = await rt.createTask("w1", "修 createTask 判空顺序", undefined, undefined, blankBrief);

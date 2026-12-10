@@ -232,14 +232,14 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 				expect(!existsSync(file), `纯空白笔记不该创建 ${file}（内容 ${JSON.stringify(blank)}）`).toBeTruthy();
 				expect(runtime.readNotes("w2"), "纯空白笔记不该写进可读取的笔记内容").toBe(undefined);
 				expect(sent.viz.length, `纯空白笔记不该产生 note 事件：${JSON.stringify(sent.viz)}`).toBe(0);
-				expect(sent.reply.includes("笔记内容不能为空"), `纯空白笔记的回执应说清不能为空，实际：${sent.reply}`).toBeTruthy();
+				expect(sent.reply.includes("note content cannot be empty"), `纯空白笔记的回执应说清不能为空，实际：${sent.reply}`).toBeTruthy();
 			}
 
 			for (const invalid of [undefined, null, 123, {}]) {
 				const sent = await note(invalid);
 				expect(!existsSync(file), "非字符串笔记不该落盘").toBeTruthy();
 				expect(sent.viz.length, "非字符串笔记不该产生 note 事件").toBe(0);
-				expect(sent.reply.includes("笔记内容必须是字符串"), `实际回执：${sent.reply}`).toBeTruthy();
+				expect(sent.reply.includes("note content must be a string"), `实际回执：${sent.reply}`).toBeTruthy();
 			}
 
 			// schema 层也挡一层（与 boss create_task 的 minLength 口径一致）。
@@ -255,14 +255,14 @@ it("M11：主管写纯空白笔记不落盘、不产生 note 事件，合法笔�
 			const signature = written.slice(legal.length);
 			expect(/^\n\n—— 阿管 · \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\n$/.test(signature), `署名行格式应保持「—— <codename> · <ISO>」，实际：${JSON.stringify(signature)}`).toBeTruthy();
 			expect(sentLegal.viz.length === 1 && sentLegal.viz[0]?.kind === "message" && sentLegal.viz[0].to === "w2", "合法笔记应产生一条 note 事件").toBeTruthy();
-			expect(sentLegal.reply.includes("笔记已记下"), `合法笔记的回执应说清已记下，实际：${sentLegal.reply}`).toBeTruthy();
+			expect(sentLegal.reply.includes("Note recorded"), `合法笔记的回执应说清已记下，实际：${sentLegal.reply}`).toBeTruthy();
 
 			// c) 先合法再纯空白：不得追加任何署名行，内容一字不增。
 			const before = readFileSync(file, "utf8");
 			const sentBlank = await note("  \n ");
 			expect(readFileSync(file, "utf8"), `纯空白笔记不得改动已有文件，实际：${JSON.stringify(readFileSync(file, "utf8"))}`).toBe(before);
 			expect(sentBlank.viz.length, `纯空白笔记不该产生 note 事件：${JSON.stringify(sentBlank.viz)}`).toBe(0);
-			expect(sentBlank.reply.includes("笔记内容不能为空"), `纯空白笔记的回执应说清不能为空，实际：${sentBlank.reply}`).toBeTruthy();
+			expect(sentBlank.reply.includes("note content cannot be empty"), `纯空白笔记的回执应说清不能为空，实际：${sentBlank.reply}`).toBeTruthy();
 		} finally {
 			runtime.stop();
 		}
@@ -336,7 +336,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				} catch (error) {
 					rejected = errorMessage(error);
 				}
-				expect(rejected.includes("任务正文不能为空"), `零宽正文应被可读拒绝（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
+				expect(rejected.includes("task text cannot be empty"), `零宽正文应被可读拒绝（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
 				expect(ledgerCount(), `零宽正文不得进账本（内容 ${JSON.stringify(invisible)}），实际 ${before} -> ${ledgerCount()}`).toBe(before);
 				expect(diskTaskIds().length, `零宽正文不得落盘（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(diskTaskIds())}`).toBe(0);
 				expect(taskFiles().length, `零宽正文不得产生 tasks/<id>.md，实际 ${JSON.stringify(taskFiles())}`).toBe(0);
@@ -351,7 +351,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				} catch (error) {
 					rejected = errorMessage(error);
 				}
-				expect(rejected.includes("笔记内容不能为空"), `零宽笔记应被拒（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
+				expect(rejected.includes("note content cannot be empty"), `零宽笔记应被拒（内容 ${JSON.stringify(invisible)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
 			}
 			expect(!existsSync(join(paths.notes, "w1.md")), "零宽笔记不得产生文件").toBeTruthy();
 			const legalNote = "交接笔记：先看 src/index.ts";
@@ -369,7 +369,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				const sent = await note(invisible);
 				expect(!existsSync(notePath), `零宽笔记不该创建 ${notePath}（内容 ${JSON.stringify(invisible)}）`).toBeTruthy();
 				expect(sent.viz.length, `零宽笔记不该产生 note 事件：${JSON.stringify(sent.viz)}`).toBe(0);
-				expect(sent.reply.includes("笔记内容不能为空"), `零宽笔记的回执应说清不能为空，实际：${sent.reply}`).toBeTruthy();
+				expect(sent.reply.includes("note content cannot be empty"), `零宽笔记的回执应说清不能为空，实际：${sent.reply}`).toBeTruthy();
 			}
 
 			// d) 纯空白沿用原文案（不回归）。
@@ -380,14 +380,14 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 				} catch (error) {
 					rejected = errorMessage(error);
 				}
-				expect(rejected.includes("任务正文不能为空"), `纯空白正文仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
+				expect(rejected.includes("task text cannot be empty"), `纯空白正文仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(rejected)}`).toBeTruthy();
 				let noteRejected = "";
 				try {
 					rt.writeNotes("w1", blank);
 				} catch (error) {
 					noteRejected = errorMessage(error);
 				}
-				expect(noteRejected.includes("笔记内容不能为空"), `纯空白笔记仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(noteRejected)}`).toBeTruthy();
+				expect(noteRejected.includes("note content cannot be empty"), `纯空白笔记仍应被拒（内容 ${JSON.stringify(blank)}），实际 ${JSON.stringify(noteRejected)}`).toBeTruthy();
 			}
 			expect(ledgerCount() === before && diskTaskIds().length === 0, "纯空白对照组也不得动账本").toBeTruthy();
 
@@ -423,7 +423,7 @@ it("M14：零宽字符正文与笔记按「可见字符」判空，夹杂零宽�
 			} catch (error) {
 				focusRejected = errorMessage(error);
 			}
-			expect(focusRejected.includes("任务正文不能为空"), `waiting 状态下 sayFocused 也应拒绝纯零宽输入：${JSON.stringify(focusRejected)}`).toBeTruthy();
+			expect(focusRejected.includes("task text cannot be empty"), `waiting 状态下 sayFocused 也应拒绝纯零宽输入：${JSON.stringify(focusRejected)}`).toBeTruthy();
 			expect(inserted, `被拒的纯零宽消息不得触发 pool.insert，实际 ${inserted}`).toBe(0);
 		} finally {
 			rt.stop();

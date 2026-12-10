@@ -324,7 +324,7 @@ it("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在�
 		emit("m1", { kind: "wait_timeout", generation: 1 });
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		expect(toManager.length === 1 && toManager[0]?.name === "m1", `主管到期应收到唤醒：${JSON.stringify(toManager)}`).toBeTruthy();
-		expect(toManager[0]?.text.includes("当前在途进度")
+		expect(toManager[0]?.text.includes("current in-flight progress")
 				&& toManager[0]?.text.includes(r1.taskId)
 				&& toManager[0]?.text.includes("阿一(w1)")
 				&& toManager[0]?.text.includes("tool edit")
@@ -525,7 +525,7 @@ it("armed.skipped 回执只发 manager：非 manager 的 mode=all 空汇聚静�
 		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all" });
 		await runtime.settlePending(200);
 		expect(inserted.length === 1 && inserted[0]?.name === "m1", `manager 应收到一条 skipped 回执：${JSON.stringify(inserted)}`).toBeTruthy();
-		expect(inserted[0]?.text, `manager 的 skipped 文案必须逐字不变：${inserted[0]?.text}`).toBe("[from steward]\n等待的目标任务均已结束或当前无在途任务，请核对回执并继续。");
+		expect(inserted[0]?.text, `manager 的 skipped 文案必须逐字不变：${inserted[0]?.text}`).toBe("[from steward]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -598,7 +598,7 @@ it("mode=all 显式 tasks 按归属过滤：混入他人在途单不再阻塞归
 		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all", tasks: [r3.taskId] });
 		await waitFor(() => inserted.length >= 1);
 		expect(inserted.length === 1 &&
-				inserted[0]?.text === "[from steward]\n等待的目标任务均已结束或当前无在途任务，请核对回执并继续。", `manager 的 skipped 文案必须逐字不变：${JSON.stringify(inserted)}`).toBeTruthy();
+				inserted[0]?.text === "[from steward]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.", `manager 的 skipped 文案必须逐字不变：${JSON.stringify(inserted)}`).toBeTruthy();
 
 		// 5) 非 manager 仍静默保持（R-28 既定语义不被本次改动带回退）。
 		emit("w3", { kind: "wait_barrier", generation: 1, mode: "all" });

@@ -101,7 +101,7 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 		// D) 不同代次/失效成员仍走原有校验，不能被去重缓存绕过。
 		const liveGen = runtime!.reload().members.m_fix?.generation ?? 1;
 		const stale = await runtime.handleMemberRpc("m_fix", { ...notePayload, generation: liveGen + 99 } as unknown as MemberRpcPayload);
-		expect(!stale.ok && stale.text.includes("代次"), `代次不符必须拒绝：${stale.text}`).toBeTruthy();
+		expect(!stale.ok && stale.text.includes("generation is stale"), `代次不符必须拒绝：${stale.text}`).toBeTruthy();
 	} finally {
 		gateOpen = true;
 		gate.resolve();

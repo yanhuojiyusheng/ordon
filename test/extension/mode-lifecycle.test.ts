@@ -302,7 +302,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			});
 			expect(inserts(seq), `④ 第一次成功时 insertCalls 必须恰好 1，实际 ${inserts(seq)}`).toBe(1);
 			expect(r1.resumedMembers.includes("m1"), `④ 第一次应已唤醒 m1：${JSON.stringify(r1)}`).toBeTruthy();
-			expect(r2.message.includes("当前没有已暂停的工作需要恢复"), `④ 第二次应在排队后回早退文案：${r2.message}`).toBeTruthy();
+			expect(r2.message.includes("Nothing paused needs resuming"), `④ 第二次应在排队后回早退文案：${r2.message}`).toBeTruthy();
 		});
 
 		// ⑤ talk 成员唤醒失败必须留下可重试记录：状态仍是 interrupted + 暂停文案，不得落成「已停止」。
@@ -348,14 +348,14 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			expect(internals(retryRt).retryMembers.get("m1"), `⑤ 可重试记录必须带上失败当时的成员代次，实际 ${JSON.stringify(internals(retryRt).retryMembers.get("m1"))} / ${mustOwn(retryTeam.members, "m1", "重试成员 m1").generation}`).toBe(mustOwn(retryTeam.members, "m1", "重试成员 m1").generation);
 			expect(retryRt.hasPausedTasks(), "⑤ 失败待重试时 hasPausedTasks 必须仍为 true").toBe(true);
 			expect(firstResume.resumedMembers.length, `⑤ 首次失败不应计入 resumedMembers：${JSON.stringify(firstResume)}`).toBe(0);
-			expect(firstResume.message.includes("待重试"), `⑤ message 必须如实报出待重试：${firstResume.message}`).toBeTruthy();
+			expect(firstResume.message.includes("awaiting retry"), `⑤ message 必须如实报出待重试：${firstResume.message}`).toBeTruthy();
 			expect(retryWarnings.some((msg) => msg.includes("已保留待重试")), `⑤ 应发出保留待重试的告警：${JSON.stringify(retryWarnings)}`).toBeTruthy();
 
 			// ⑥ 第二次 resume 不得回早退文案，且必须真的再插一次。
 			const secondResume = await retryRt.resumeWork();
-			expect(!secondResume.message.includes("当前没有已暂停的工作需要恢复"), `⑥ 有待重试记录时不得回早退文案：${secondResume.message}`).toBeTruthy();
+			expect(!secondResume.message.includes("Nothing paused needs resuming"), `⑥ 有待重试记录时不得回早退文案：${secondResume.message}`).toBeTruthy();
 			expect(retryInserts.length, `⑥ 第二次 resume 必须真的再试一次，实际 insertCalls=${retryInserts.length}`).toBe(2);
-			expect(retryInserts.every((call) => call.text.includes("工作已恢复")), `⑥ 重试应沿用原唤醒文案：${JSON.stringify(retryInserts)}`).toBeTruthy();
+			expect(retryInserts.every((call) => call.text.includes("Work resumed")), `⑥ 重试应沿用原唤醒文案：${JSON.stringify(retryInserts)}`).toBeTruthy();
 			expect(internals(retryRt).retryMembers.has("m1") && retryRt.hasPausedTasks() === true, "⑥ 第二次仍失败时记录与 hasPausedTasks 都要保留").toBeTruthy();
 
 			// ⑦ 第三次成功：running + note 清 + 记录清空；负对照：无暂停时 hasPausedTasks 为假。
@@ -419,7 +419,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			expect(noSessFirst.resumedTasks, `⑧ 首轮失败应恢复 0 条：${JSON.stringify(noSessFirst)}`).toBe(0);
 			expect(internals(noSessRt).pausedTasks.length === 1 && internals(noSessRt).pausedTasks[0]?.taskId === noSessTask.taskId, `⑧ 无会话恢复失败必须把任务写回暂停快照等重试，实际 ${JSON.stringify(internals(noSessRt).pausedTasks)}`).toBeTruthy();
 			expect(noSessRt.hasPausedTasks(), "⑧ 有待重试任务时 hasPausedTasks 必须仍为 true").toBe(true);
-			expect(noSessFirst.message.includes("待重试"), `⑧ 首轮 message 必须如实报出待重试：${noSessFirst.message}`).toBeTruthy();
+			expect(noSessFirst.message.includes("awaiting retry"), `⑧ 首轮 message 必须如实报出待重试：${noSessFirst.message}`).toBeTruthy();
 			expect(noSessWarnings.some((msg) => msg.includes("已保留任务快照供重试")), `⑧ 应发出保留快照的告警：${JSON.stringify(noSessWarnings)}`).toBeTruthy();
 			taskInternals(internals(noSessRt).tasks).registerTask = originalRegister;
 			const noSessSecond = await noSessRt.resumeWork();
@@ -658,7 +658,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 
 			// 没有 running、只有遗留待重试项：必须走完整流程，不能回「无需暂停」。
 			const idlePause2 = await idleRt.pauseWork("只剩遗留待重试");
-			expect(!idlePause2.message.includes("无需暂停"), `⑨c 只剩遗留待重试项时不得回早退文案：${idlePause2.message}`).toBeTruthy();
+			expect(!idlePause2.message.includes("nothing to pause"), `⑨c 只剩遗留待重试项时不得回早退文案：${idlePause2.message}`).toBeTruthy();
 			expect(idlePause2.pausedTasks, `⑨c 摘要任务数必须等于遗留快照数（1），实际 ${JSON.stringify(idlePause2)}`).toBe(1);
 			// 遗留条目的成员此刻已经 idle（甲跑完回 idle、乙还没起），所以不会被重新标 interrupted：
 			// 摘要如实报 0 名工作成员，但任务数与「有待重试」必须明说。
@@ -987,7 +987,7 @@ it("pause / resume 工具与 /steward pause|resume 子命令端到端", async ()
 		const idleRes = await pauseTool.execute("c1", {}, undefined, undefined, TOOL_CTX);
 		const idleText = toolText(idleRes, "pause 工具提示");
 		expect(cancelledBossWait, "pause 工具应先取消 boss wait").toBe(1);
-		expect(idleText.includes("无需暂停") && !runtime.isPaused, `全员 idle 时不应锁进暂停态：${idleText}`).toBeTruthy();
+		expect(idleText.includes("nothing to pause") && !runtime.isPaused, `全员 idle 时不应锁进暂停态：${idleText}`).toBeTruthy();
 
 		// 2) w1 工作中时用工具暂停，再通过工具恢复。
 		runtime.tracker.begin("w1");
@@ -1021,7 +1021,7 @@ it("pause / resume 工具与 /steward pause|resume 子命令端到端", async ()
 		expect(notices.at(-1)?.text.includes("午休一下"), `/steward pause 应通知原因：${JSON.stringify(notices)}`).toBeTruthy();
 
 		await runStewardCommand("resume", deps);
-		expect(!runtime.isPaused && notices.at(-1)?.text.includes("已恢复工作"), `/steward resume 应恢复工作：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(!runtime.isPaused && notices.at(-1)?.text.includes("Work resumed"), `/steward resume 应恢复工作：${JSON.stringify(notices)}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

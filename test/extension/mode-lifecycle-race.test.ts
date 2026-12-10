@@ -93,7 +93,7 @@ it("C10：暂停门闩期间成员被解雇并同名重招，不得把新代写�
 		expect(runtime.tracker.get("w2")?.taskId, `w2 应保留自己的在途 taskId，实际 ${JSON.stringify(runtime.tracker.get("w2")?.taskId)}`).toBe(t2.taskId);
 		expect(paused.pausedTasks, `任务快照不受换代影响，应仍为 2 条，实际 ${JSON.stringify(paused.pausedTasks)}`).toBe(2);
 		expect(runtime.hasPausedTasks(), "暂停态应仍然成立（不得因换代整体作废）").toBe(true);
-		expect(paused.message.includes("已暂停 1 名工作成员"), `摘要里的名数应与实际一致：${paused.message}`).toBeTruthy();
+		expect(paused.message.includes("Paused 1 working member(s)"), `摘要里的名数应与实际一致：${paused.message}`).toBeTruthy();
 		expect(t1.taskId !== t2.taskId && abortCalls.includes("w2") && worktreeCalls.includes("w1"), `前置核对：两条任务与 abort/release 路径都应走到：${JSON.stringify({ abortCalls, worktreeCalls })}`).toBeTruthy();
 		runtime.stop();
 	} finally {
@@ -169,7 +169,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		expect(runtime.hasPausedTasks(), `旧代换代后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
 		// 下一次 resume 不许报「待重试」：旧代的重试记录不该存在。
 		const emptyResume = await runtime.resumeWork();
-		expect(!emptyResume.message.includes("待重试") && !emptyResume.message.includes("唤醒失败"), `换代后不得凭空报待重试：${emptyResume.message}`).toBeTruthy();
+		expect(!emptyResume.message.includes("awaiting retry") && !emptyResume.message.includes("failed to wake"), `换代后不得凭空报待重试：${emptyResume.message}`).toBeTruthy();
 
 		// ---- 第二段：恢复失败那一刻已经换代（catch 分支的代次复核） ----
 		runtime.pool.abort = async () => {};
@@ -181,7 +181,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		const insertGate = deferred();
 		gates.push(insertGate);
 		runtime.pool.insert = async (name, text) => {
-			if (name !== "w1" || !text.includes("工作已恢复")) return "";
+			if (name !== "w1" || !text.includes("Work resumed; continue")) return "";
 			insertEntered.resolve();
 			await insertGate.promise;
 			throw new Error("rack 未注册会话");
@@ -202,7 +202,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		expect(!warnings.some((message) => message.includes("恢复成员 w1 失败")), `换代导致的失败不该向 boss 告警，实际 ${JSON.stringify(warnings)}`).toBeTruthy();
 		// 侧证「无旧代残条」：下一次 resume 不再报待重试，且没有悬空的待恢复项。
 		const again = await runtime.resumeWork();
-		expect(!again.message.includes("待重试") && !again.message.includes("唤醒失败"), `换代后不得凭空报待重试：${again.message}`).toBeTruthy();
+		expect(!again.message.includes("awaiting retry") && !again.message.includes("failed to wake"), `换代后不得凭空报待重试：${again.message}`).toBeTruthy();
 		expect(runtime.hasPausedTasks(), `第二段收尾后不应再有待恢复项，实际 ${runtime.hasPausedTasks()}`).toBe(false);
 
 		// ---- 第三段：恢复失败那一刻成员已离册（fire 不重招） ----
@@ -215,7 +215,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		const departedGate = deferred();
 		gates.push(departedGate);
 		runtime.pool.insert = async (name, text) => {
-			if (name !== "w1" || !text.includes("工作已恢复")) return "";
+			if (name !== "w1" || !text.includes("Work resumed; continue")) return "";
 			departedEntered.resolve();
 			await departedGate.promise;
 			throw new Error("rack 未注册会话");
@@ -303,7 +303,7 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 
 		expect(runtime.team.members.w1?.generation === 2 || loadTeam(paths).members.w1?.generation === 2, `唤醒窗口里 w1 应换代，实际 ${JSON.stringify({ memory: runtime.team.members.w1?.generation, disk: loadTeam(paths).members.w1?.generation })}`).toBeTruthy();
 		// 唤醒请求不属于新代：不许投递旧代的 wakePrompt。
-		expect(!inserts.some((one) => one.name === "w1" && one.text.includes("工作已恢复，请继续暂停前的事务")), `换代后不得向新代投递旧代唤醒：${JSON.stringify(inserts)}`).toBeTruthy();
+		expect(!inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `换代后不得向新代投递旧代唤醒：${JSON.stringify(inserts)}`).toBeTruthy();
 		// 也不许谎报「重新注入状态块唤醒了 w1」。
 		expect(!resumed.resumedMembers.includes("w1"), `resumedMembers 不得含已换代的 w1：${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
 		expect(!resumed.message.includes("阿再(w1)"), `摘要不得声称唤醒了新代：${resumed.message}`).toBeTruthy();
@@ -362,7 +362,7 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 		const resumed1 = await runtime.resumeWork();
 		expect(JSON.stringify(resumed1.resumedMembers), `对照组：未换代时必须照常记「已恢复 w1」，实际 ${JSON.stringify(resumed1.resumedMembers)}`).toBe('["w1"]');
 		expect(runtime.tracker.get("w1")?.state, `对照组：未换代时唤醒后应为 running，实际 ${JSON.stringify(runtime.tracker.get("w1"))}`).toBe("running");
-		expect(resumed1.message.includes("重新注入最新状态块唤醒 1 名原工作成员"), `对照组：未换代时应播报唤醒成功，实际 ${resumed1.message}`).toBeTruthy();
+		expect(resumed1.message.includes("re-injected the latest state block to wake 1 previously working member(s)"), `对照组：未换代时应播报唤醒成功，实际 ${resumed1.message}`).toBeTruthy();
 
 		// ---- 被测段：`pool.insert` 成功返回的那一刻已经换代 ----
 		runtime.tracker.begin("w1");
@@ -378,7 +378,7 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 		let gated = false;
 		runtime.pool.insert = async (name, text) => {
 			inserts.push({ name, text });
-			if (name !== "w1" || !text.includes("工作已恢复") || gated) return "";
+			if (name !== "w1" || !text.includes("Work resumed; continue") || gated) return "";
 			gated = true;
 			entered.resolve();
 			await gate.promise;
@@ -396,11 +396,11 @@ it("C10-b 路C：`pool.insert` 成功返回前换代，不得把「已恢复」�
 		const resumed2 = await resuming;
 
 		expect(loadTeam(paths).members.w1?.generation, `insert 窗口里 w1 应换代，实际 ${JSON.stringify(loadTeam(paths).members.w1?.generation)}`).toBe(2);
-		expect(inserts.some((one) => one.name === "w1" && one.text.includes("工作已恢复，请继续暂停前的事务")), `前置：旧代的 wake 必须真的投递出去了，实际 ${JSON.stringify(inserts)}`).toBeTruthy();
+		expect(inserts.some((one) => one.name === "w1" && one.text.includes("Work resumed; continue what was in progress")), `前置：旧代的 wake 必须真的投递出去了，实际 ${JSON.stringify(inserts)}`).toBeTruthy();
 		// 唤醒送给了已经不存在的旧代：不许把「已恢复」记到当前这代头上。
 		expect(resumed2.resumedMembers.length, `换代窗口里 insert 成功返回不得记「已恢复」，实际 ${JSON.stringify(resumed2.resumedMembers)}`).toBe(0);
 		expect(resumed2.resumedTasks, `不得续跑任务，实际 ${resumed2.resumedTasks}`).toBe(0);
-		expect(!resumed2.message.includes("重新注入最新状态块唤醒"), `不得播报唤醒成功：${resumed2.message}`).toBeTruthy();
+		expect(!resumed2.message.includes("re-injected the latest state block to wake"), `不得播报唤醒成功：${resumed2.message}`).toBeTruthy();
 		const status = runtime.tracker.get("w1");
 		expect(status === null || status === undefined || (status.state !== "running" && status.state !== "interrupted"), `新代不得被写成 running/interrupted，实际 ${JSON.stringify(status)}`).toBeTruthy();
 		expect(internals(runtime).retryMembers.size, `不得留待重试记录，实际 ${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(0);
