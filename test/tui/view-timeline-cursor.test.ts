@@ -3,16 +3,16 @@ import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
-/** feed 私有偏好态：测试直接读/置游标。 */
+/** feed private preference state: the test reads and sets the cursor directly. */
 interface FeedPrefs {
 	timelineMode: string;
 	timelineCursor: number;
 }
-/** feed 私有消息数组：模拟 `/steward clear`、团队重载后流水缩短。 */
+/** feed private message array: shrink the flow after `/steward clear` or a team reload. */
 interface FeedInner {
 	messages: unknown[];
 }
-/** 组件私有动画器：`replay` 会把重放项压进 `active`。 */
+/** Component-private animator: `replay` pushes replay entries into `active`. */
 interface AnimatorPeek {
 	animator: { active: { msg: { summary: string } }[] };
 }
@@ -45,7 +45,7 @@ function mountView(count: number): { comp: StewardViewComponent; feed: ViewFeed;
 	return { comp, feed, prefs: peek<FeedPrefs>(feed.prefs) };
 }
 
-/** 把流水缩成前 `keep` 条，并重渲染让快照/游标面对新长度。 */
+/** Shrink the flow to the first `keep` rows and re-render so snapshot and cursor face the new length. */
 function shrinkFeed(feed: ViewFeed, comp: StewardViewComponent, keep: number): void {
 	peek<FeedInner>(feed).messages = feed.allMessages().slice(0, keep);
 	comp.render(110);
@@ -59,7 +59,7 @@ it("view/timeline-cursor：流水缩短后首按 ↑ 立即上移，不必用越
 		comp.render(110);
 
 		shrinkFeed(feed, comp, 3);
-		// 只剩 3 条时 maxIdx=2：新实现先把游标收进边界再自减，一次 ↑ 就落到 1。
+		// With only 3 rows left maxIdx=2; the new implementation clamps the cursor into bounds before decrementing, so one Up lands on 1.
 		comp.handleInput("\x1b[A");
 		comp.render(110);
 		expect(prefs.timelineCursor, "首按 ↑ 就应立即上移到 1（旧实现要按 11 次）").toBe(1);

@@ -14,7 +14,7 @@ const fakeTheme: ViewThemeLike = {
 	getFgAnsi: () => "\x1b[38;2;230;235;245m",
 };
 
-/** 三名成员 + boss，费用统一 0.42 → `fmtUsd` 输出 `$0.4200`（7 列，正好是「完整可辨」的最小宽度）。 */
+/** Three members plus boss, cost fixed at 0.42 -> `fmtUsd` prints `$0.4200` (7 columns, exactly the minimum width for full legibility). */
 function snapshotInput(): CostSnapshotInput {
 	return {
 		now: 1_760_000_120_000,
@@ -80,7 +80,7 @@ it("cost/agents 费用列：100/101/105/110/140 列下「费用」表头与美�
 		expect(header!.includes("费用"), `${width} 列「费用」表头不得被裁掉：${header}`).toBe(true);
 		expect(header!.includes("费…"), `${width} 列「费用」表头不得被省略号截断：${header}`).toBe(false);
 
-		// 成员列显示的是去标识短名（`fitAgentLabel`），这里按短名挑出三行数据行。
+		// The member column shows de-identified short names (`fitAgentLabel`); select the three data rows by those short names here.
 		const dataRows = lines.filter((line) => NAMES.some((name) => line.includes(name) && !line.includes(COST_HEADER)));
 		expect(dataRows.length, `${width} 列应画出三名成员行`).toBeGreaterThanOrEqual(3);
 		for (const row of dataRows) {
@@ -91,7 +91,7 @@ it("cost/agents 费用列：100/101/105/110/140 列下「费用」表头与美�
 });
 
 it("cost/agents 费用列：wide/mid 档切换阈值处（96/104/105/106）金额同样完整", () => {
-	// 96～104 现在落入 mid 档（此前 96/97 会整列消失、98～104 只剩 1～7 列），105 起才是 wide 档。
+	// 96..104 now land in the mid tier (previously 96/97 lost the whole column and 98..104 kept only 1..7 columns); wide starts at 105.
 	for (const width of [96, 104, 105, 106]) {
 		const lines = plainLines(width);
 		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.4200/.test(line));

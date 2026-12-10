@@ -5,7 +5,7 @@ import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { dev, fakeTheme, last, makeSnapshotSource, makeTeamFixture, type RenderState, type SnapshotSource, type Team } from "./_view-helpers.js";
 import { ViewFeed } from "../../src/tui/view/index.js";
 
-/** 视图语言的回归：默认 en、显式 zh、结构化标签着色与「禁字面前缀判别」静态守卫。 */
+/** View language regression: default en, explicit zh, structured-label coloring, and a static guard against "prefix sniffing on glyphs". */
 const ACCENT = "\x1b[38;2;90;170;255m";
 
 function makeSource(): { source: SnapshotSource; feed: ViewFeed } {

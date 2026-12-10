@@ -17,20 +17,20 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
-/** 最小 TUI 宿主：成本窗口只依赖 `terminal.rows` 与 `requestRender`。 */
+/** Minimal TUI host: the cost window only needs `terminal.rows` and `requestRender`. */
 function tuiHost(rows: number, onRender: () => void = () => {}): TUI {
 	return { terminal: { rows }, requestRender: onRender } as unknown as TUI;
 }
 
-/** 只带滚轮方向的鼠标事件（其余字段窗口不读）。 */
+/** Wheel-only mouse event (the window reads no other field). */
 function wheel(wheelDelta: number): TuiMouseEvent {
 	return { type: "wheel", wheelDelta } as unknown as TuiMouseEvent;
 }
 
 /**
- * 假时钟：接管 setTimeout/clearTimeout/Date，记录每次排期与清除（原 runner `useMockTimers` 的 Vitest 等价物）。
+  * Fake clock: takes over setTimeout/clearTimeout/Date and records every schedule and cancellation (the Vitest equivalent of the old runner's `useMockTimers`).
  *
- * `scheduled` 用于断言重试间隔节奏，`cleared` 用于断言 dispose 整撤销；用例必须在 finally `restore()`。
+  * `scheduled` asserts the retry cadence while `cleared` asserts dispose clears everything; each case must `restore()` in finally.
  */
 function useMockTimers({ now = 1000 }: { now?: number } = {}) {
 	vi.useFakeTimers({ now, toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -366,7 +366,7 @@ it("成本视图：buildCostSnapshot 合并 boss/成员/历史 trace 并按多�
 		`按 cache 排序首行应为 w1(73%)：${byCache[0]?.name}`,
 	).toBe("w1");
 
-	// Live 用量高于 trace 时应保留更大累计值
+	// Keep the larger cumulative value when live usage exceeds the trace
 	const liveHigher = buildCostSnapshot({
 		boss: {
 			usage: {
@@ -452,7 +452,7 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 		`Overview 应展示 boss(前台) tok：${overviewPlain}`,
 	).toBeTruthy();
 
-	// 成员详情弹窗、回合详情弹窗、帮助弹窗、ASCII 与空态
+	// Member detail popup, turn detail popup, help popup, ASCII mode and empty state
 	const agentDetail = stripTerminalSequences(
 		renderCostView(
 			snap,
@@ -527,7 +527,7 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 		"应渲染帮助弹窗",
 	).toBeTruthy();
 
-	// Cache 页高代价行必须展示实际漏命中量（prevPrompt - cacheRead），而非本轮 input。
+	// Costly cache rows must show the actual miss count (prevPrompt - cacheRead), not this turn's input
 	const missEvent = snap.traceSummary.cacheHealth.topMisses.find(
 		(m) => m.agentName === "r1",
 	);
@@ -637,7 +637,7 @@ it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController �
 	expect(closed, "在主页面按 Esc 应关闭窗口").toBe(1);
 	comp.dispose();
 
-	// 非 TUI ctx 静默返回 false 以便命令回退纯文本
+	// Non-TUI ctx returns false silently so the command falls back to plain text
 	const ctrl = new CostOverlayController({
 		getCtx: () =>
 			({ hasUI: false, mode: "print", ui: {} }) as unknown as ExtensionContext,
@@ -674,7 +674,7 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 		},
 	);
 	try {
-		// 冷启动即失败：旧实现下 render/moveSelection 会把异常冒到 pi-tui 定时渲染（宿主退出）。
+		// Cold-start failure: the old implementation let render/moveSelection leak the exception into pi-tui's scheduled render (host exit).
 		const errText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			errText.includes("读取用量数据失败") &&
@@ -687,14 +687,14 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 		).toBeTruthy();
 		expect(!/\n\s*at\s/.test(errText), "错误行不得包含堆栈").toBeTruthy();
 
-		// 错误态下键盘选择、Tab 切页、滚轮都不得抛异常。
+		// In the error state, keyboard selection, Tab page switching and the wheel must never throw.
 		comp.handleInput("\r");
 		comp.handleInput("\t");
 		comp.handleMouse(wheel(1));
 		comp.handleInput("\x1b");
 		expect(closed, "错误态下按 Esc 仍应能关闭窗口").toBe(1);
 
-		// 数据修复后下一次 render 自动重建快照并恢复正常画面。
+		// After the data is fixed the next render rebuilds the snapshot and returns to the normal screen automatically.
 		broken = false;
 		const okText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
@@ -702,7 +702,7 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 			`数据恢复后应渲染正常画面：${okText.slice(0, 200)}`,
 		).toBeTruthy();
 
-		// 已有快照后刷新失败：不得永久粘住旧的 dirty 状态，再次修复后仍可自动重试。
+		// Refresh fails after a snapshot exists: never keep the stale dirty flag forever, so a later fix can still auto-retry.
 		comp.handleInput("r");
 		broken = true;
 		const staleText = stripTerminalSequences(comp.render(100).join("\n"));
@@ -749,7 +749,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 		() => {},
 	);
 	try {
-		// 1. 冷启动失败：可读错误行 + 只挂一个 500ms 重试（不是同步递归渲染）。
+		// 1. Cold-start failure: readable error rows plus only one scheduled 500ms retry (not a synchronous recursive render).
 		const errText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			errText.includes("读取用量数据失败"),
@@ -764,7 +764,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 			`首次重试应在 500ms：${JSON.stringify(clock.scheduled)}`,
 		).toBeTruthy();
 
-		// 2. 持续故障：间隔精确按 500 → 1000 → 2000 → 2000 翻倍限频，500ms 前不得重试。
+		// 2. Persistent failure: the interval doubles exactly 500 -> 1000 -> 2000 -> 2000 (rate limited); nothing retries before 500ms.
 		clock.tick(499);
 		expect(frames, `500ms 前不得重试，实际已渲染 ${frames} 次`).toBe(0);
 		clock.tick(1);
@@ -802,7 +802,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 			`上限后间隔应恒为 2000ms：${JSON.stringify(clock.scheduled)}`,
 		).toBeTruthy();
 
-		// 3. 数据恢复：不按任何键、不发任何事件，下一次重试把画面自动带回正常视图。
+		// 3. Recovery: with no keypress and no event, the next retry brings the screen back to normal by itself.
 		broken = false;
 		clock.tick(2000);
 		expect(frames, `恢复后应再重试一帧：frames=${frames}`).toBe(5);
@@ -811,7 +811,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 			`自动恢复后应渲染正常画面：${lastText.slice(0, 200)}`,
 		).toBeTruthy();
 
-		// 4. 恢复后再次失败：间隔从 500ms 重新起算，而不是沿用 2000ms。
+		// 4. Failure again after recovery: the interval restarts at 500ms instead of reusing 2000ms.
 		broken = true;
 		comp.handleInput("r");
 		const refailText = stripTerminalSequences(comp.render(100).join("\n"));
@@ -834,7 +834,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 			`500ms 重试后下一间应为 1000ms：frames=${frames}`,
 		).toBeTruthy();
 
-		// 5. 错误态定时器仍挂着就 dispose：应清掉该句柄，推进时钟不再新帧。
+		// 5. dispose while an error-state timer is still armed: the handle must be cleared and advancing the clock produces no new frame.
 		const pending = clock.scheduled.at(-1)!.handle;
 		const framesBeforeDispose = frames;
 		comp.dispose();
@@ -1095,7 +1095,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 			`@${width} 应渲染全部 4 个成员行，实际 ${memberLines.length}`,
 		).toBe(4);
 
-		// 检查每个成员行的右端进度条起点列、tok 列末尾、以及闭合方括号完全对齐且不漏条。
+		// Check that each member row's right-hand progress-bar start column, the tok column end and the closing bracket all line up with no dropped row.
 		const barStarts = new Set();
 		const tokEnds = new Set();
 		for (const ml of memberLines) {
@@ -1471,7 +1471,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		compression: { kind: "none" },
 		durationMs: 2000,
 	});
-	// 20 个不同工具（费用递减）撑出超出一屏的工具列表；最新回合带 24 次工具调用撑出可滚动详情。
+	// 20 distinct tools (cost descending) overflow the tool list; the newest turn carries 24 tool calls to overflow the scrollable detail.
 	const traces = Array.from({ length: 20 }, (_, i) =>
 		turnRecord(
 			baseTs + i,
@@ -1524,10 +1524,10 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			topAtStart,
 			`工具列表顶部应为费用最高的 tool_00：${topAtStart}`,
 		).toBe("tool_00");
-		// 先滚到渲染确认的底部（这一帧把上限交给输入侧）。
+		// Scroll to the bottom the render confirmed first (that frame hands the bound to the input side).
 		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
 		const topAtBottom = firstTool(plainText());
-		// 关键路径：从已渲染底部起，连续 PageDown 再 PageUp，中间不 render。
+		// Critical path: from the rendered bottom, press PageDown then PageUp without a render in between.
 		for (let i = 0; i < 3; i++) comp.handleInput("\x1b[6~");
 		comp.handleInput("\x1b[5~");
 		const topAfterUp = firstTool(plainText());
@@ -1536,7 +1536,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			`合并重绘前连按 PgDn 再 PgUp，最后一帧应已上移：仍停在 ${topAfterUp}（底部 ${topAtBottom}）`,
 		).not.toBe(topAtBottom);
 
-		// 鼠标滚轮与按键共用同一条钳制路径。
+		// Mouse wheel and keys share the same clamping path.
 		for (let i = 0; i < 20; i++) comp.handleMouse(wheel(1));
 		const wheelBottom = firstTool(plainText());
 		comp.handleMouse(wheel(1));
@@ -1547,7 +1547,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			`滚轮到底后继续下滚再上滚一格，最后一帧应已上移：仍停在 ${wheelAfterUp}（底部 ${wheelBottom}）`,
 		).not.toBe(wheelBottom);
 
-		// 回合详情弹窗同样验证「中间不 render」的反向一步。
+		// The turn detail popup gets the same reverse-step check with no render in between.
 		comp.handleInput("5");
 		plainText();
 		comp.handleInput("\r");
@@ -1566,7 +1566,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			"详情滚到底后连按 PgDn 再 PgUp，最后一帧应已上移",
 		).not.toBe(detailAtBottom);
 
-		// 空态帧必须把工具/缓存页的输入上限归零，不能沿用上一页残留上限。
+		// An empty-state frame must zero the tool/cache page input bound instead of inheriting the previous page's leftover bound.
 		const palette = createPalette(fakeTheme("dark"), false);
 		const emptySnap = buildCostSnapshot({
 			members: [],
@@ -1706,7 +1706,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 	);
 	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
 	try {
-		// 成员列表：光标停在旧末行后缩短到仍有 2 行，第一次按上必须选到前一行，再 Enter 打开它。
+		// Member list: after shrinking to still 2 rows with the cursor on the old last row, the first Up must select the previous row and Enter must open it.
 		comp.handleInput("2");
 		plainText();
 		comp.handleInput("\x1b[6~");
@@ -1723,7 +1723,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
-		// 再缩到 1 行：末尾旧光标也要被钳到唯一合法行，Enter 打开 boss。
+		// Shrink to a single row: the old end cursor is clamped to the only legal row and Enter opens boss.
 		comp.handleInput("\x1b[6~");
 		plainText();
 		input.members = [];
@@ -1740,7 +1740,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
-		// 回合列表：光标停在第 3 条后缩短到只剩最新 1 条。
+		// Turn list: cursor left on item 3 while the list shrinks to just the newest one.
 		comp.handleInput("5");
 		plainText();
 		comp.handleInput("\x1b[6~");
@@ -1755,7 +1755,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
-		// 目标树：光标停在第 3 行后缩短到只剩根目标。
+		// Goal tree: cursor left on row 3 while the tree shrinks to only the root goal.
 		comp.handleInput("6");
 		plainText();
 		comp.handleInput("\x1b[6~");
@@ -1815,7 +1815,7 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 		`Enter 应打开阿岩详情：${opened.slice(0, 200)}`,
 	).toBeTruthy();
 
-	// 实时刷新把详情目标移除：不重绘就直接按键，键盘必须已恢复。
+	// A live refresh removes the detail target: press keys without repainting first and the keyboard must already be restored.
 	input.members = input.members.filter((m) => m.name !== "w1");
 	onChange();
 	comp.handleInput("5");
@@ -1830,7 +1830,7 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	).toBeTruthy();
 	expect(closed, "切页不应关闭窗口").toBe(0);
 
-	// 目标仍在时刷新：详情保留，滚动与 Esc 照常。
+	// Refresh while the target still exists: the detail is kept and scroll / Esc behave as usual.
 	comp.handleInput("2");
 	plainText();
 	comp.handleInput("\r");
@@ -1860,7 +1860,7 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	).toBeTruthy();
 	expect(closed, "详情交互不应关闭窗口").toBe(0);
 
-	// 回合详情用 turnRecordKey 匹配，移除目标后数字键同样立即恢复。
+	// Turn detail matches on turnRecordKey; after the target is removed the number keys recover immediately too.
 	comp.handleInput("5");
 	input.traces = [
 		{
@@ -1959,7 +1959,7 @@ it("成本视图：默认 en 语言下六页签 UI 文案全英文（zh 逐字�
 	}
 });
 
-/** en 页签名（按 key 断言，避免依赖 `COST_TABS.label` 的具体语言实现）。 */
+/** en tab names (asserted by key, so the concrete language implementation of `COST_TABS.label` does not matter). */
 function pickCostTabLabelForTest(key: string): string {
 	const labels: Record<string, string> = {
 		overview: "Overview",
@@ -1994,7 +1994,7 @@ it("成本视图：错误屏标题与原因随语言切换（en 默认 / zh 逐�
 			comp.dispose();
 		}
 	};
-	const enText = renderError(); // 桥未提供 getLanguage → 默认 en
+	const enText = renderError(); // the bridge provides no getLanguage -> defaults to en
 	expect(
 		enText.includes("Failed to read usage data · press q to close") &&
 			enText.includes("Reason:") &&

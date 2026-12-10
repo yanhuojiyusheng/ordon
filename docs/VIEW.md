@@ -1,180 +1,182 @@
-# 团队可视化 `/steward view` 设计定稿
+# Team visualization `/steward view` design (final)
 
-`/steward view` 用 Pi 的 `ctx.ui.custom` 全屏 overlay 打开团队指挥室：boss 在最上方，下面按部门分栏排列成员卡，每张卡实时显示状态和输出。有人发消息时，字符箭头沿走廊从发送方「飞」到接收方。视图只读，按 `Esc` 或 `q` 关闭，后台照常运行。要给 boss 打字，先按 `Esc` 退出视图。
+`/steward view` opens the team command room as a full-screen overlay through Pi's `ctx.ui.custom`: boss sits at the top, member cards are arranged in department columns below, and every card shows the member's status and output live. When someone sends a message, arrow characters fly along the corridor from the sender to the receiver. The view is read-only; press `Esc` or `q` to close it and background work keeps running. To type to boss, press `Esc` to leave the view first.
 
-## 已定决策
+## Settled decisions
 
-| 项 | 决定 |
+| Item | Decision |
 | --- | --- |
-| 形态 | 终端内全屏 overlay，不开端口，不接管页脚和编辑器 |
-| 命令 | `/steward view` |
-| 权限 | 只读。视图打开时键盘归视图，打字前先按 `Esc` |
-| 风格 | 深色指挥室风，颜色全部取 pi 主题，部门色按主题明暗生成 |
-| 系统消息 | 默认显示，使用专用系统配色（`customMessageLabel`、斜体、`┈` 线、`⚙` 头），可按 `f` 过滤 |
-| 与弹窗共存 | 雇佣审批弹窗打开前视图自动收起，弹窗关闭后自动恢复 |
-| 打开失败 | 显式 `/steward view` 用 `notifyReport` 回执（无 UI 落 stderr）；`plan` 保留一条 warning + 纯文本回退；reload 恢复被拒保留旧 warning；每次仅一条 |
+| Shape | Full-screen overlay inside the terminal; no port is opened, the footer and editor are not taken over |
+| Command | `/steward view` |
+| Permissions | Read-only. While the view is open the keyboard belongs to the view; press `Esc` before typing |
+| Style | Dark command-room style; all colors come from the pi theme, department colors are derived for light and dark themes |
+| System messages | Shown by default with a dedicated system palette (`customMessageLabel`, italic, `┈` line, `⚙` header); filter with `f` |
+| Coexistence with dialogs | The view collapses before an hire-approval dialog opens and restores itself after the dialog closes |
+| Open failure | An explicit `/steward view` reports back through `notifyReport` (stderr without a UI); `plan` keeps one warning plus a plain-text fallback; a rejected reload restore keeps the old warning; exactly one per occurrence |
 
-## 屏幕布局
+## Screen layout
 
 ```
-╭ pi-steward · myproject ─ T-12 重构登录（已确认）─ ⚠1 ─────── $1.23 · 412k ─ 19:42 ╮
-│ (你)                    ┌─ 👑 BOSS · opus · ⠹ 思考中 02:14 ─┐           ⚙ steward │
-│   └────────────────────▶│ 好的，我先让前端部拆一下登录页…     │                     │
-│                         │ ▸ create_task 阿丽「改写 LoginForm」│                     │
-│                         └──────────────┬─────────────────────┘                     │
-│ ═══════════════════════════════════════╪════════════════════════════ 消息总线 ════ │
-│ ┄ 直属 boss ┄┄┄  ┄ 前端部 3人 ●2 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  ┄ 质量部 2人 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │
-│ ┌────────────┐   ┌★ 阿丽 · 主管 ──────────────┐   ┌★ 老周 · 主管 ─────────────┐  │
-│ │小规 · 规划 │   │● 运行 01:02  🔧 create_task │   │◌ 等待 2 条回执            │  │
-│ │○ 空闲 5m   │   │拆成两件事：表单和校验，先…   │   │                           │  │
-│ └────────────┘   │🌿 隔离 · $0.21  ▁▂▅▇▅▂       │   └───────────────────────────┘  │
+╭ pi-steward · myproject ─ T-12 Refactor login (confirmed) ─ ⚠1 ──── $1.23 · 412k ─ 19:42 ╮
+│ (you)                   ┌─ 👑 BOSS · opus · ⠹ thinking 02:14 ─┐          ⚙ steward │
+│   └────────────────────▶│ Let me have the frontend dept      │                    │
+│                         │ break down the login page first…   │                    │
+│                         │ ▸ create_task Ali「Rewrite LoginForm」                   │
+│                         └──────────────┬─────────────────────┘                    │
+│ ═══════════════════════════════════════╪════════════════════════════ message bus ═ │
+│ ┄ Direct boss ┄┄┄  ┄ Frontend dept 3 ●2 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  ┄ QA dept 2 ┄┄┄┄┄┄┄┄┄┄┄ │
+│ ┌────────────┐   ┌★ Ali · Lead ──────────────┐   ┌★ Old Zhou · Lead ─────────┐   │
+│ │Xiao Gui ·   │   │● running 01:02  🔧 create_task │   │◌ waiting 2 receipts        │   │
+│ │  Planner    │   │Split into two: form and     │   │                           │   │
+│ │○ idle 5m    │   │validation, first…           │   │                           │   │
+│ └────────────┘   │🌿 isolated · $0.21  ▁▂▅▇▅▂       │   └───────────────────────────┘   │
 │                  └──────────────────────────────┘                                  │
-│ ┄ 暂离 ┄ 小赵（召回剩 23:10）                                                       │
-├─ 时间线 ───────────────────────────────────────────────────────────────────────────┤
-│ 19:42:03 boss → 阿丽   派活「改写 LoginForm…」                                      │
-╰ Esc 关闭 · Tab 选人 · Enter 详情 · k 任务(2) · t 时间线 · f 过滤 · r 重放 · h 帮助 ╯
+│ ┄ Away ┄ Xiao Zhao (recall left 23:10)                                              │
+├─ Timeline ─────────────────────────────────────────────────────────────────────────┤
+│ 19:42:03 boss → Ali    assign「Rewrite LoginForm…」                                 │
+╰ Esc close · Tab select · Enter details · k tasks(2) · t timeline · f filter · r replay · h help ╯
 ```
 
-- **顶栏**：项目名、任务编号和标题、计划阶段、告警计数（卡住和失联的人数，闪烁显示）、总费用与 token、时钟。
-- **顶部节点**：左上 `(你)` 是用户消息的起点。boss 卡居中加宽（约 60% 宽，最多 72 列），显示模型、旋转指示、本轮用时、当前工具和实时输出；有执行计划且卡片够高时首行显示 `计划 k/N · ● 当前步骤`；有待批事项时加 `⏳` 角标。右上 `⚙ steward` 是系统消息的端点。
-- **外框**：四周完整边框，总线两端以 `╞ ╡` 接到外框上；部门区左右各留一列贴边走廊，连线不压外框。
-- **消息总线**：boss 卡下方横贯全屏的 `═══`，是箭头的主干道。右端标签位平时写「消息总线」，有消息在飞时实时显示最新一条 `▶ 发送方 → 接收方 · 类型`（颜色与箭头一致，`+N` 表示同时还有几条）。部门分页时左端显示 `‹ 1/2 ›`。
-- **部门分栏**：「直属 boss」栏在最左，其余部门按 `team.departments` 顺序排列。主管卡置顶并加 `★`，其余成员按入职顺序排列，**不按状态重排**，免得卡片跳动、箭头失准。部长空缺时显示虚线占位框和待交接条数。放不下时分页，用 `←` / `→` 翻页。
-- **暂离条**列出 `team.recalls` 中的成员和召回倒计时。
-- **任务与等待树面板**（按 `k` 打开任务面板，按 `p` 或 `/steward plan` 直达 `[3] 计划` 页签）：在 `[1] 任务树`（在途与待验收的父子任务树）、`[2] 等待树`（等待阻塞链，标注死锁环）、`[3] 计划`（实时展示 Boss 与各成员的三态步骤树 `✓ / ● / ○`）与 `[4] 历史树`（本地持久化 `.pi/steward/logs/task-history.jsonl`，结单或停止后按大目标归档）四个页签间切换；页签可用 `Tab` / `←` / `→` 或 `1`～`4` 切换，列表仅展示成员中文代号并隐藏任务编号，按 `Enter` 打开任务详情查看完整 `taskId`、路径、步骤树与交付正文。
-- **时间线**在底部，可在 2 行、半屏、隐藏三档之间切换。
-- **底栏**是快捷键提示（按键高亮、说明淡色），每个提示都是「键 + 空格 + 完整说明」的一个词组，放不下时按优先级**整项**让位（依次让出 翻页 / 滚动、`r 重放`、`f 过滤`、`t 时间线`、`Enter 详情`、`Tab 选人`、`k 任务`、`h 帮助`），绝不截成半截；当前页的 `Esc`（关闭或返回上一层）恒留。详情页（成员详情 / 任务详情）的 `q` 与 `Esc` 同为返回上一层，合并显示为 `Esc/q 返回`（`Esc/q 返回列表`），不再单占一格；任务列表的 `q` 仍是关闭视图。`h 帮助` 只在帮助浮层真的画得出来（宽 ≥ 28 列、高 ≥ 7 行）时才出现，窄于此宽时底栏不广告它，按 `h` 也不会进入看不见的浮层、更不会吞掉下一次按键（浮层已打开时把窗口收窄到画不出，状态自动收起）。翻页与滚动提示只在确有多页 / 可滚动时出现。
+- **Top bar**: project name, task id and title, plan stage, alert count (stuck and offline members, blinking), total cost and tokens, clock.
+- **Top nodes**: `(you)` at the top left is where user messages start. The boss card is centered and widened (about 60% of the width, at most 72 columns) and shows the model, a spinner, this round's elapsed time, the current tool and live output; when a plan exists and the card is tall enough its first line shows `plan k/N · ● current step`; a pending approval adds a `⏳` badge. `⚙ steward` at the top right is the endpoint for system messages.
+- **Outer frame**: a complete border on all four sides, with both bus ends attached to it as `╞ ╡`; the department area keeps one edge corridor column on each side, so connections never cover the frame.
+- **Message bus**: the `═══` line spanning the screen below the boss card is the backbone for arrows. Its right-hand label reads "message bus" at rest and shows the newest in-flight message `▶ sender → receiver · type` live (colored like the arrow, `+N` for further messages in flight). When department columns are paged, the left end shows `‹ 1/2 ›`.
+- **Department columns**: the "direct boss" column is leftmost, the remaining departments follow `team.departments` order. The manager card is pinned to the top and marked with `★`, other members follow join order and are **never reordered by status**, so cards do not jump and arrows stay aligned. A vacant manager slot shows a dashed placeholder box with the number of pending handovers. When it does not fit, columns page with `←` / `→`.
+- **Away strip** lists members from `team.recalls` with their recall countdown.
+- **Task and wait tree panel** (open with `k`; `p` or `/steward plan` jumps straight to the `[3] 计划` plan tab): switch between four tabs — `[1] 任务树` task tree (in-flight and awaiting-acceptance parent/child task trees), `[2] 等待树` wait tree (blocked wait chains, deadlock rings flagged), `[3] 计划` plan (the boss' and every member's tri-state step tree `✓ / ● / ○` live) and `[4] 历史树` history tree (locally persisted `.pi/steward/logs/task-history.jsonl`, archived by high-level goal after a task is closed or stopped); tabs switch with `Tab` / `←` / `→` or `1`–`4`, the list shows only member codenames and hides task ids, and `Enter` opens the task detail page with the full `taskId`, paths, step tree and delivery body.
+- **Timeline** sits at the bottom and toggles between 2 lines, half screen and hidden.
+- **Bottom bar** is the shortcut hint (keys highlighted, descriptions dimmed); every hint is one phrase of the form "key + space + full label", and when space runs out items yield **whole** in priority order (paging / scrolling, `r replay`, `f filter`, `t timeline`, `Enter details`, `Tab select`, `k tasks`, `h help`), never cut in half; the current page's `Esc` (close or go back one level) always stays. On detail pages (member detail / task detail) `q` and `Esc` both go back one level, merged into one `Esc/q back` (`Esc/q back to list`) instead of taking two slots; `q` on the task list still closes the view. `h help` appears only when the help overlay can really be drawn (width ≥ 28 columns, height ≥ 7 rows); below that width the bottom bar does not advertise it, pressing `h` does not enter an invisible overlay and does not swallow the next keypress (an already open overlay auto-collapses when the window is narrowed until it cannot be drawn). Paging and scrolling hints appear only when there really are more pages or content to scroll.
 
-### 成员卡
+### Member card
 
-| 行 | 内容 |
+| Row | Content |
 | --- | --- |
-| 标题 | 中文代号（主视图与列表隐藏内部英文 ID，详情页保留 `代号 (name)`）、职位徽章（主管、成员、审查、规划） |
-| 状态 | 状态符号、状态文字、本轮用时或空闲时长、当前工具 |
-| 输出 | 最近输出（标准 1 行，宽屏 3 行）。收到消息或按 `r` 重放时临时换成气泡 `📨 boss: 摘要…`，过期时间 = 起点 + 4.8 秒（入账按入账时刻、`r` 按按下时刻）。起点到箭头抵达前不画——通过筛选的箭头处于启动或飞行阶段时隐藏目标气泡（起飞 220ms + 飞行 550～1500ms），单条即时消息约可见 3.1～4.0 秒。同一对收发方且同类型的消息在 300ms 内合并进活跃箭头（只换最新正文、显示 `×N`，抵达时刻不变），后到消息覆盖同一卡片气泡并重设过期时间。`motion: off` 不飞箭头、气泡不被隐藏，总按过期时间画。正文先按 420 显示列压成一行，画进卡片再按内宽与行数截断。关闭视图时气泡照过期、不可见也不清空；重开只把最近 3 条未读重放成箭头（不重计时、不点亮气泡），未被隐藏的气泡照常显示；按 `r` 才重新计时并点亮 |
-| 底栏 | worktree 隔离标记、累计费用、活跃度火花线（宽屏）；主视图与列表隐藏 `taskId`，在详情页展示 |
+| Title | Chinese codename (the main view and lists hide the internal English id, the detail page keeps `codename (name)`), role badge (manager, member, reviewer, planner) |
+| Status | Status symbol, status text, this round's elapsed time or idle duration, current tool |
+| Output | Latest output (1 line at standard size, 3 lines on wide screens). Replaced temporarily by a bubble `📨 boss: summary…` when a message arrives or `r` is pressed; the expiry is the start point + 4.8s (bookkeeping time for real messages, press time for `r`). Nothing is drawn between the start point and the arrow's arrival — bubbles of targets are hidden while their passing arrow is launching or flying (220ms takeoff + 550–1500ms flight), so a single immediate message stays visible for about 3.1–4.0s. Messages between the same sender/receiver pair with the same type merge into the active arrow within 300ms (only the newest body is kept, `×N` is shown, the arrival time does not move); a later message overrides the same card's bubble and resets its expiry. `motion: off` flies no arrows, bubbles are never hidden and always shown until they expire. The body is first squashed to one line by 420 display columns, then truncated to the card's inner width and line count when drawn. When the view closes, bubbles keep expiring, stay invisible but are not cleared; reopening only replays the latest 3 unread messages as arrows (without restarting their clocks or lighting their bubbles), and bubbles that are not hidden are drawn as usual; pressing `r` restarts the clock and lights them |
+| Bottom row | worktree isolation marker, cumulative cost, activity sparkline (wide screens); the main view and lists hide `taskId`, the detail page shows it |
 
-| 状态 | 符号 | 颜色 token | 动效 |
+| Status | Symbol | Color token | Animation |
 | --- | --- | --- | --- |
-| idle | `○` | `dim` | 无，显示空闲时长 |
-| running | `●`/`◉` | `success` | 状态点呼吸 |
-| waiting | `◌` | `accent` | 显示等待原因 |
-| stuck | `⚠` | `warning` | 边框闪烁 |
-| interrupted | `◍` | `warning` | 虚线边框 |
-| dead | `✖` | `error` | 抖动一次 |
-| stopped | `■` | `muted` | 卡片变暗 |
+| idle | `○` | `dim` | none, shows idle duration |
+| running | `●`/`◉` | `success` | status dot breathes |
+| waiting | `◌` | `accent` | shows the wait reason |
+| stuck | `⚠` | `warning` | border blinks |
+| interrupted | `◍` | `warning` | dashed border |
+| dead | `✖` | `error` | shakes once |
+| stopped | `■` | `muted` | card dims |
 
-## 附加设定
+## Additional settings
 
-1. **部门配色**：每个部门有自己的颜色，用于栏标题、栏顶线、成员卡边框，以及时间线和详情页里的部门标签。
-   - 颜色在 OKLCH 色环上取 8 个等距色相。暗色主题取 L=0.74、C=0.12，亮色主题取 L=0.52、C=0.14，保证在两种背景上都清晰。
-   - 色相按部门名的哈希选取。哈希冲突时，按部门顺序顺延到下一个未占用的色相，因此 8 个以内的部门一定互不相同，部门增减时已有部门也尽量不变色。
-   - 「直属 boss」栏使用 `muted`，boss 卡使用 `warning`（金色）。
-   - 告警状态优先于部门色：卡住用 `warning`，失联用 `error`。
-2. **部门汇总**：栏标题后显示人数、运行数和告警数，例如 `前端部 3人 ●2 ⚠1`。
-3. **活跃度火花线**：宽屏模式下，成员卡底栏显示最近 60 秒的活动，每 5 秒一格，共 12 格 `▁▂▃▄▅▆▇█`。
-4. **时长**：运行中显示本轮用时，空闲时显示已空闲多久，等待时显示已等待多久。
-5. **选中联动**：按 `Tab` 选中某人后，与他相关的箭头保持高亮，无关箭头变暗，时间线只显示与他相关的消息。
-6. **boss 旋转指示**：boss 思考时用 braille 旋转符 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`。
-7. **视图状态记忆**：页码、时间线档位、过滤和选中对象在本会话内保留，重新打开时恢复。
-8. **关闭期间的消息**：视图关闭时消息照常记录。重新打开后，时间线顶部提示「关闭期间 N 条」（N 按关闭期**全部**消息计数，`unreadCount`），只重放最近 3 条的箭头（重放候选缓存另限 16 条，超出丢最旧的）。
+1. **Department colors**: every department has its own color, used for the column title, the column top line, member card borders, and department tags in the timeline and detail pages.
+   - Colors are 8 evenly spaced hues on the OKLCH hue circle. The dark theme uses L=0.74, C=0.12, the light theme L=0.52, C=0.14, so both stay legible on their backgrounds.
+   - The hue is picked from the department name's hash. On a hash collision the next free hue is taken in department order, so up to 8 departments are always distinct and existing departments keep their color across additions and removals as far as possible.
+   - The "direct boss" column uses `muted`, the boss card uses `warning` (gold).
+   - Alert states override department colors: `warning` for stuck, `error` for offline.
+2. **Department summary**: the column title is followed by head count, running count and alert count, e.g. `Frontend 3 ●2 ⚠1`.
+3. **Activity sparkline**: in wide mode the member card's bottom row shows the last 60 seconds of activity, one cell per 5 seconds, 12 cells of `▁▂▃▄▅▆▇█`.
+4. **Durations**: running shows this round's elapsed time, idle shows how long it has been idle, waiting shows how long it has waited.
+5. **Selection linkage**: after selecting someone with `Tab`, arrows related to them stay highlighted and unrelated arrows dim, and the timeline shows only their messages.
+6. **Boss spinner**: while boss is thinking, braille frames `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`.
+7. **View state memory**: page, timeline level, filter and selection are kept for this session and restored when the view reopens.
+8. **Messages while closed**: messages are still recorded while the view is closed. After reopening, the timeline shows a "N messages while closed" header (N counts **all** messages in the closed period, `unreadCount`), and only the latest 3 are replayed as arrows (the replay candidate cache holds at most 16, the oldest are dropped).
 
-## 消息与箭头
+## Messages and arrows
 
-| 类型 | 发送 → 接收 | 埋点 | 颜色 | 线形 | 飞信头 |
+| Type | Sender → receiver | Hook | Color | Line | Flying head |
 | --- | --- | --- | --- | --- | --- |
-| 用户 | 你 → boss 或成员 | `input` 钩子、`sayFocused()` | `text` | `─` | `✉` |
-| 派活 | boss 或主管 → 成员 | `createTask()`、`handleDelegate()` | `accent` | `─` | `▶` |
-| 对话 | 任意授权方 → 目标 | `sendTalk()` | `accent` | `┄` | `💬`/`>` |
-| 结单 | 派活人或 boss → 成员 | `finishTask()` | 成功 `success`，取消 `muted` | `─` | `✓`/`×` |
-| 回执 | 成员 → 派活人 | `deliverReceipt()` | 成功 `success`，失败 `error` | `─` | `✔`/`✘` |
-| 上报 | 成员 → 上级 | `deliverReport()` | `warning` | `─` | `▲` |
-| 越级 | 审查/规划/紧急执行者 → boss | `deliverReport()`（escalate） | `error` | `╌` | `⇈` |
-| 笔记 | boss 或主管 → 成员 | `writeNotes()` / note 事件 | `muted` | `┄` | `✎` |
-| 交接 | 部门收件箱 → 新部长 | `deliverHandover()` | `mdLink` | `─` | `⇄` |
-| 系统 | ⚙ ↔ boss 或成员 | 等待到期、交接兜底、告警、rack 重派 | `customMessageLabel`，斜体 | `┈` | `⚙` |
+| User | you → boss or a member | `input` hook, `sayFocused()` | `text` | `─` | `✉` |
+| Assign | boss or a manager → a member | `createTask()`, `handleDelegate()` | `accent` | `─` | `▶` |
+| Talk | any authorized party → target | `sendTalk()` | `accent` | `┄` | `💬`/`>` |
+| Close | assigner or boss → a member | `finishTask()` | `success` on success, `muted` when cancelled | `─` | `✓`/`×` |
+| Receipt | member → assigner | `deliverReceipt()` | `success` on success, `error` on failure | `─` | `✔`/`✘` |
+| Report | member → superior | `deliverReport()` | `warning` | `─` | `▲` |
+| Escalation | reviewer / planner / emergency worker → boss | `deliverReport()` (escalate) | `error` | `╌` | `⇈` |
+| Note | boss or a manager → a member | `writeNotes()` / note event | `muted` | `┄` | `✎` |
+| Handover | department inbox → new manager | `deliverHandover()` | `mdLink` | `─` | `⇄` |
+| System | ⚙ ↔ boss or a member | wait expiry, handover fallback, alerts, rack re-dispatch | `customMessageLabel`, italic | `┈` | `⚙` |
 
-- 雇佣和暂离不画箭头，而是用卡片动画：入职时卡片逐行展开，暂离时卡片变暗后折叠进暂离条。
-- **路由**：连线从发送方卡片**边框上的端口**出发（上/下边框画成 `┴` / `┬` 接口），沿走廊正交走线，以插进目标边框的 `▼ ▲` 箭头抵达。成员卡端口在卡片右侧（离右边框 3 格），竖线穿过部门标题行时落在 `┄` 填充上，不盖部门名；boss 卡端口在下边框正中。走廊包括总线、部门标题行、卡片间空行和栏间 3 列空隙的中间列（优先走栏间走廊，不贴外框）。线路不穿过卡片内部，拐角用 `┐└┘┌`，交叉处画 `┼`。同栏上下级之间走栏内短线。目标在其他页时，箭头停在部门标题行的边缘走廊上并写明「部门·代号」。
-- **时间轴**（单条消息约 2–3 秒）：
-  1. 起飞（220ms）：发送方边框高亮，整条路线先以淡点线 `┈┊` 预告去向。
-  2. 飞行（按 40 格/秒计，550–1500ms，缓入缓出）：飞信头是朝向行进方向的 `▶◀▲▼`，身后 5 格粗线 `━┃` 彗星尾，已走过的路段转为细线淡出，前方仍是淡点线。
-  3. 抵达（500ms）：整条线点亮，目标边框上画入口箭头并反色闪一下（220ms）。目标卡片此刻才弹出消息气泡（飞行途中不弹）；气泡过期时间是「起点 + 4.8 秒」（按 `r` 重放从按下那一刻重新起算），普通即时起飞的单条消息抵达后约可见 3.1～4.0 秒，排队出队与后到消息覆盖会改变这个窗口，`motion: off` 不飞箭头、照过期时间显示。
-  4. 余晖（650ms）：整条线退回淡点线后消失。
-- **并发**：最多同时飞 6 条，超出的排队、出队才开始计时。同一对收发方且同类型的消息在 300ms 内合并到**活跃箭头**上，只更新正文并显示 `×N`，起点不变、抵达时刻不推后；排队中的不参与合并。
-- **帧率**：有动画或流式输出时 20fps，静止时只在事件到来时刷新（最多 10fps）。定时器在视图关闭时清除，并且 `unref()`。
-- **错误画面**：团队数据读失败时整屏显示可读错误行（标题 + 首行原因），不把异常冒到 pi-tui 定时渲染。无按键、无事件时也按固定节奏自动重试（0.5s 起逐次翻倍，上限 2s），数据恢复后自动回到正常画面；重试与动画循环共用同一 `timer` 句柄，关闭视图即撤销。错误重试与事件触发的刷新合并：事件撞上已挂的重试帧时就并入该帧一起重绘（最多多等 2s），按键与关闭/让位仍即时生效、不受重试定时器影响。
+- Hiring and away use no arrow but a card animation: a card unfolds row by row on join and dims then folds into the away strip when a member leaves.
+- **Routing**: a connection leaves from a **port on the sender's card border** (the top/bottom border is drawn as a `┴` / `┬` connector), runs orthogonally along corridors, and arrives as a `▼ ▲` arrow plugged into the target border. A member card's port is on its right side (3 cells from the right border), and its vertical line falls on the `┄` filler when crossing the department title row without covering the department name; the boss card's port is at the center of its bottom border. Corridors are the bus, the department title row, the blank row between cards, and the middle column of the 3-column gap between columns (the inter-column corridor is preferred, never the outer frame). Routes never cross card interiors, corners are `┐└┘┌`, crossings are `┼`. Short lines inside a column are used between a manager and their reports. When the target lives on another page, the arrow stops at the edge corridor of the department title row and names the target as "department·codename".
+- **Timeline** (a single message takes about 2–3 seconds):
+  1. Takeoff (220ms): the sender's border highlights and the whole route is first previewed as a faint dotted line `┈┊`.
+  2. Flight (40 cells per second, 550–1500ms, ease in and out): the flying head is a `▶◀▲▼` pointing along the direction of travel, with a 5-cell heavy trail `━┃` behind it, the traversed part turns into a thin fading line, and the part ahead is still a faint dotted line.
+  3. Arrival (500ms): the whole line lights up, an entry arrow is drawn on the target border and it flashes inverted (220ms). Only now does the target card pop its message bubble (never during flight); the bubble expires at "start point + 4.8s" (for an `r` replay the clock starts at the keypress), so a single immediate message stays visible for about 3.1–4.0s after arrival, while queue draining and later overrides change that window; `motion: off` flies no arrows and keeps the expiry timing.
+  4. Afterglow (650ms): the whole line falls back to a faint dotted line and disappears.
+- **Concurrency**: at most 6 messages fly at once; the rest queue and only start their clock when dequeued. Messages between the same sender/receiver pair with the same type merge into the **active arrow** within 300ms, only the body is updated and `×N` is shown, the start point stays and the arrival time is not pushed back; queued messages do not participate in merging.
+- **Frame rate**: 20fps while animating or streaming, otherwise refreshed only when an event arrives (at most 10fps). Timers are cleared when the view closes and are `unref()`ed.
+- **Error screen**: when reading team data fails, the whole screen shows readable error lines (a title plus the reason's first line), and the exception never reaches pi-tui's scheduled rendering. Without any keypress or event it retries automatically at a fixed cadence (0.5s doubling up to 2s), and returns to the normal screen once the data recovers; the retry and the animation loop share the same `timer` handle, which the view clears on close. Error retries merge with event-triggered refreshes: an event hitting an already armed retry frame joins that frame and repaints together (waiting at most 2s longer), while keypresses and close/yield handling stay immediate and unaffected by the retry timer.
 
-## 交互
+## Interaction
 
-| 键 / 操作 | 作用 |
+| Key / action | Effect |
 | --- | --- |
-| `Esc` / `q` | 关闭视图（在成员详情页、任务面板和任务详情中先返回上一层） |
-| `←` / `→` | 部门翻页（任务面板中在「任务树 / 等待树 / 计划 / 历史树」四页签间切换） |
-| `↑` / `↓` / `PgUp` / `PgDn` | 纵向滚动（展开时间线或任务面板时移动选中项） |
-| `Tab` / `Shift+Tab` | 在 boss 和各成员之间切换选中，转完一圈解除选中（任务面板中切换页签） |
-| `Enter` | 打开选中者的详情页（任务面板中打开选中任务的详情页） |
-| `k` | 打开或关闭任务面板（`1` 任务树 / `2` 等待树 / `3` 计划 / `4` 历史树） |
-| `1`～`4` | 任务面板内直达对应页签：任务树 / 等待树 / 计划 / 历史树 |
-| `p` | 直达或收起 `[3] 计划` 页签（实时查看 Boss 与各成员的三态步骤树） |
-| `t` | 时间线档位：2 行 → 半屏 → 隐藏 |
-| `f` | 过滤：全部 → 不含系统 → 派活/回执（含对话/结单/上报） → 仅选中 |
-| `r` | 重放最新的消息及抵达气泡（时间线展开时重放所选的那条） |
-| `h` | 打开或关闭帮助浮层（任意键关闭浮层） |
-| 鼠标滚轮 / 左键 | 滚轮滚动当前视图/列表/详情；单击选中卡片，双击打开成员详情页 |
+| `Esc` / `q` | Close the view (on the member detail page, the task panel and the task detail page, go back one level first) |
+| `←` / `→` | Page departments (in the task panel, cycle the 四页签 任务树 task tree / 等待树 wait tree / 计划 plan / 历史树 history tree) |
+| `↑` / `↓` / `PgUp` / `PgDn` | Vertical scrolling (moves the selection when the timeline or the task panel is expanded) |
+| `Tab` / `Shift+Tab` | Cycle the selection through boss and all members, clearing it after a full round (in the task panel, switch tabs) |
+| `Enter` | Open the detail page of the selected member (in the task panel, open the selected task's detail page) |
+| `k` | Open or close the task panel (`1` 任务树 task tree / `2` 等待树 wait tree / `3` 计划 plan / `4` 历史树 history tree) |
+| `1`～`4` | Jump straight to the matching tab inside the task panel: 任务树 task tree / 等待树 wait tree / 计划 plan / 历史树 history tree |
+| `p` | Jump to or collapse the `[3] 计划` plan tab (the boss' and every member's tri-state step tree live) |
+| `t` | Timeline level: 2 lines → half screen → hidden |
+| `f` | Filter: all → without system → assign/receipt (including talk/close/report) → selected only |
+| `r` | Replay the latest message and its arrival bubble (when the timeline is expanded, replay the selected one) |
+| `h` | Open or close the help overlay (any key closes it) |
+| Mouse wheel / left button | Wheel scrolls the current view/list/detail; a click selects a card, a double click opens the member detail page |
 
-## 尺寸自适应
+## Size adaptation
 
-| 终端 | 模式 |
+| Terminal | Mode |
 | --- | --- |
-| ≥ 120×36 | 宽屏：boss 输出 6 行，成员卡输出 3 行，显示火花线 |
-| ≥ 80×24 | 标准：boss 输出 4 行，成员卡 5 行高 |
-| ≥ 60×18 | 紧凑：成员卡 2 行，只画总线主干箭头 |
-| 更小 | 列表：一行一人，不画箭头，消息改为行尾闪烁 `◀ 来自 boss` |
+| ≥ 120×36 | Wide: boss output 6 lines, member card output 3 lines, sparklines shown |
+| ≥ 80×24 | Standard: boss output 4 lines, member cards 5 rows tall |
+| ≥ 60×18 | Compact: member cards 2 rows, only the bus backbone arrows are drawn |
+| smaller | List: one person per line, no arrows, messages become a blinking `◀ from boss` at the line end |
 
-## 配置
+## Configuration
 
-在全局或项目的 `config.json` 中可选配置 `view`：
+`view` can optionally be configured in the global or project `config.json`:
 
 ```json
 { "view": { "motion": "on", "ascii": false } }
 ```
 
-- `motion: "off"`：箭头不飞行，整条直接出现，1 秒后消失。
-- `ascii: true`：把 emoji 和特殊符号换成 ASCII，供字体不全的终端使用。
+- `motion: "off"`: arrows do not fly, the whole line appears at once and disappears after 1 second.
+- `ascii: true`: replaces emoji and special symbols with ASCII for terminals with incomplete fonts.
 
-## 实现结构
+## Implementation structure
 
-代码放在 `src/tui/view/`（`canvas.ts` 与 `palette.ts` 同时被 `src/tui/cost/` 复用）：
+The code lives in `src/tui/view/` (`canvas.ts` and `palette.ts` are shared with `src/tui/cost/`):
 
-| 文件 | 职责 |
+| File | Responsibility |
 | --- | --- |
-| `types.ts` | 视图配置、消息、任务与快照类型，以及 runtime 可选回调的 `VizEvent` |
-| `canvas.ts` | 字符画布：宽字符占位、样式区段、画框，最后转成 ANSI 行 |
-| `palette.ts` | 部门配色、状态与消息样式 |
-| `messages.ts` | 消息摘要、过滤模式与时长/费用格式化 |
-| `snapshot.ts` | 从 runtime 和 feed 汇总视图所需数据（纯函数） |
-| `layout.ts` | 根据快照和终端尺寸计算栏、卡片、走廊和分页（纯函数） |
-| `feed.ts` | 内存与流水数据源：boss 实时输出、消息环形缓冲（500 条）、气泡、活跃度及 `timeline.jsonl` 持久化回放 |
-| `render.ts` | 把快照、外框、总线标签、四页签任务面板、详情页和帮助画到画布上 |
-| `paths.ts` | 消息飞行动画（预告点线、彗星尾、方向飞信头、抵达箭头）的绘制，边框端口接口与交叉点处理 |
-| `route.ts` / `animator.ts` | 正交路由与箭头时间轴 |
-| `view.ts` / `index.ts` | 全屏组件、键盘与鼠标处理、定时器、收起与恢复及对外导出 |
+| `types.ts` | View config, messages, task and snapshot types, plus the runtime's optional `VizEvent` callbacks |
+| `canvas.ts` | Character canvas: wide-character placeholders, style spans, frames, and conversion to ANSI lines |
+| `palette.ts` | Department colors, status and message styles |
+| `messages.ts` | Message summaries, filter modes, duration/cost formatting |
+| `snapshot.ts` | Collects the data the view needs from runtime and feed (pure functions) |
+| `layout.ts` | Computes columns, cards, corridors and paging from the snapshot and terminal size (pure functions) |
+| `feed.ts` | In-memory and streaming data source: boss live output, message ring buffer (500), bubbles, activity, and `timeline.jsonl` persistence/replay |
+| `render.ts` | Draws the snapshot, frame, bus label, the four-tab task panel, detail pages and help onto the canvas |
+| `paths.ts` | Draws message flight animations (preview dots, comet trail, directional heads, arrival arrows), border ports and crossings |
+| `route.ts` / `animator.ts` | Orthogonal routing and the arrow timeline |
+| `view.ts` / `index.ts` | The full-screen component, keyboard and mouse handling, timers, collapse/restore and public exports |
 
-- runtime 新增可选回调 `onViz`，在上表的埋点处发出消息，runtime 自身仍不碰 UI。
-- 每帧 `buildViewSnapshot` 只读取一次工作树索引，成员卡与在途任务共用同一份 `taskId → branch` 映射；下一帧重新读取，不跨帧缓存。
-- `steward.ts` 用 `message_update`、`tool_execution_start|end`、`input` 钩子把 boss 的实时数据喂给 feed。
+- Runtime gains an optional `onViz` callback that emits messages at the hooks in the table above; runtime itself still never touches the UI.
+- Each frame `buildViewSnapshot` reads the worktree index once, so member cards and in-flight tasks share one `taskId → branch` mapping; the next frame reads it again and nothing is cached across frames.
+- `steward.ts` feeds boss' live data into the feed through the `message_update`, `tool_execution_start|end` and `input` hooks.
 
-## 隐私与安全
+## Privacy and security
 
-- 视图只在本进程的终端渲染，不开网络端口。
-- 实时工具参数沿用面板的内存显示规则；持久化到 `.pi/steward/logs/timeline.jsonl` 的消息与历史恢复严格遵守 M13 脱敏口径（`bash`/`codemode` 等敏感工具绝不落盘或从历史还原参数内容）。
-- 外来文本先剥离控制字符和 ANSI，再写入画布，防止成员输出注入终端转义序列。
+- The view renders only in this process's terminal and opens no network port.
+- Live tool arguments follow the panel's in-memory display rules; messages and history restored into `.pi/steward/logs/timeline.jsonl` strictly follow the M13 redaction policy (`bash`/`codemode` and other sensitive tools never persist or restore argument content).
+- Foreign text has control characters and ANSI stripped before it is written onto the canvas, so member output cannot inject terminal escape sequences.
 
-## 分期
+## Phases
 
-| 期 | 内容 |
+| Phase | Content |
 | --- | --- |
-| P1 | 画布、配色、快照、布局、feed、全屏组件；boss 卡和成员卡显示实时状态与输出；分页、详情、帮助、四档尺寸；弹窗时收起和恢复 |
-| P2 | runtime 消息埋点、路由、箭头动画、气泡、时间线、过滤和重放 |
-| P3 | 入职和暂离动画、火花线、reload 后恢复、`motion` 和 `ascii` 配置、e2e 与性能测试 |
+| P1 | Canvas, palette, snapshot, layout, feed, full-screen component; boss card and member cards with live status and output; paging, detail, help, the four size modes; collapse and restore around dialogs |
+| P2 | Runtime message hooks, routing, arrow animation, bubbles, timeline, filtering and replay |
+| P3 | Join and away animations, sparklines, restore after reload, `motion` and `ascii` configuration, e2e and performance tests |

@@ -3,7 +3,7 @@ import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
-/** 组件私有态：遮罩开关、详情页与最近一次布局（用于算卡片坐标）。 */
+/** Component-private state: mask flag, detail page and the latest layout (used to compute card coordinates). */
 interface CompPeek {
 	tasksOpen: boolean;
 	detailId: string | undefined;
@@ -37,7 +37,7 @@ function mountView(): { comp: StewardViewComponent; feed: ViewFeed; inner: CompP
 	return { comp, feed, inner: peek<CompPeek>(comp) };
 }
 
-/** 取一张真实成员/部长卡及其中心坐标（跳过 user/boss/system 固定节点）。 */
+/** Take a real member/manager card and its center coordinates (skipping the fixed user/boss/system nodes). */
 function pickCard(inner: CompPeek): { id: string; x: number; y: number } {
 	const layout = inner.lastLayout;
 	if (!layout) throw new Error("布局未生成");
@@ -64,7 +64,7 @@ it("view/click-mask：任务弹窗打开时双击底层卡片不再暗写 detail
 		const masked = stripTerminalSequences(comp.render(110).join("\n"));
 		expect(masked.includes("· 成员 ·"), "遮罩下画面不应出现成员详情页").toBeFalsy();
 
-		// 关闭弹窗（k）后仍是团队视图，而不是意外的成员详情。
+		// After closing the dialog (k) the team view is still there, not an unexpected member detail.
 		comp.handleInput("k");
 		expect(inner.tasksOpen).toBe(false);
 		expect(inner.detailId, "关闭弹窗后 detailId 仍应为空").toBe(undefined);
