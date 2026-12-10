@@ -1627,7 +1627,14 @@ export class WorktreeCoordinator {
 	}
 }
 
-/** Sort by nesting depth, deepest first (subordinates before parents), so batch drop/cleanup wraps up subordinates before the parent worktree. */
+/**
+ * Sort for safe batch drop/cleanup:
+ * 1. All non-department leaf task worktrees first (including index-less `base === ""` orphans whose true parent depth is unknown),
+ *    because task worktrees are never baselines for other worktrees and clearing them first prevents `unknownBaselineRefusal`
+ *    deadlocks on parent department branches;
+ * 2. Department worktrees afterwards, deepest first (`b.depth - a.depth`), with index-less `base === ""` departments before
+ *    indexed peers at the same depth so unknown-parent sub-departments clear before top-level department branches.
+ */
 function deepestFirst(records: WorktreeRecord[]): WorktreeRecord[] {
 	const byId = new Map(records.map((record) => [record.taskId, record]));
 	const byPath = new Map(records.map((record) => [record.path, record]));
@@ -1647,7 +1654,13 @@ function deepestFirst(records: WorktreeRecord[]): WorktreeRecord[] {
 		return depth;
 	};
 	return records
-		.map((record, index) => ({ record, index, depth: depthOf(record) }))
-		.sort((a, b) => b.depth - a.depth || a.index - b.index)
+		.map((record, index) => ({
+			record,
+			index,
+			depth: depthOf(record),
+			isDept: isDepartmentWorktree(record) ? 1 : 0,
+			knownBase: record.base === "" ? 0 : 1,
+		}))
+		.sort((a, b) => a.isDept - b.isDept || b.depth - a.depth || a.knownBase - b.knownBase || a.index - b.index)
 		.map((entry) => entry.record);
 }

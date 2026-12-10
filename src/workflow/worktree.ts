@@ -610,10 +610,12 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		const worktreesDir = join(state, "worktrees");
 		if (!existsSync(worktreesDir)) continue;
 		const stateRoot = stateRootOf(state);
-		for (const entry of readdirSync(worktreesDir)) {
-			// `.claim` and its contested remains (`.claim.stale.<pid>` / `.claim.pruned.<pid>`) are temporary artifacts of tree creation, neither directories nor records:
-			// collecting them as orphan directories creates ghost records with taskId `t-x.claim`.
-			if (isClaimArtifactName(entry)) continue;
+		for (const dirent of readdirSync(worktreesDir, { withFileTypes: true })) {
+			const entry = dirent.name;
+			// Only real directories can be orphan worktrees: skip `.claim` artifacts and stray regular files / symlinks
+			// (e.g. accidental temp files written directly into `worktrees/`), otherwise they become ghost `base: ""` records
+			// that block department branch cleanup via `unknownBaselineRefusal`.
+			if (isClaimArtifactName(entry) || !dirent.isDirectory()) continue;
 			const path = join(worktreesDir, entry);
 			if (records.has(path)) continue;
 			const detected = currentBranch(path);

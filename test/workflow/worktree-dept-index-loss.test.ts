@@ -196,3 +196,60 @@ it("dept-settle：批量丢弃跳过仍有成员驻留的目录并给出可读�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("fallback-scan: stray regular files inside worktrees/ are ignored and never block department worktree cleanup", async () => {
+	const dir = freshRepo("wt-stray-file-ignore");
+	const fixture = await deptFixture(dir, "stray-file-ignore");
+	const { paths, rt } = fixture;
+	try {
+		const deptWt = deptEnsured(rt).record;
+		const strayFile = join(paths.root, "worktrees", "tmp-mutation-table.json");
+		writeFileSync(strayFile, JSON.stringify({ hello: "stray" }), "utf8");
+
+		const listed = wt.loadWorktrees(dir);
+		expect(
+			listed.some((record) => record.taskId === "tmp-mutation-table.json"),
+			`stray regular file must not be treated as a worktree record: ${JSON.stringify(listed)}`,
+		).toBe(false);
+
+		const settled = await rt.settleAllWorktrees({ force: true });
+		expect(settled.ok, `department worktree force cleanup must not be blocked by stray regular files: ${settled.message}`).toBe(true);
+		expect(existsSync(deptWt.path), "department worktree directory must be removed").toBe(false);
+		expect(existsSync(strayFile), "stray regular file outside git worktrees is left untouched rather than misidentified").toBe(true);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("batch-drop-order: force cleanup removes index-less subordinate worktrees before department branches in a single pass", async () => {
+	const dir = freshRepo("wt-batch-unknown-child-order");
+	const fixture = await deptFixture(dir, "batch-unknown-child-order");
+	const { paths, rt } = fixture;
+	try {
+		const deptWt = deptEnsured(rt).record;
+		const iso = isolated(
+			internals(rt).worktrees.isolateFor(
+				"t-orphan-child",
+				"w1",
+				rt.team,
+				{ isolation: true, repo: dir, reason: "test" },
+				undefined,
+				"m1",
+			),
+		);
+		await internals(rt).worktrees.releaseWorktree("w1");
+		// Drop only the subordinate index so its `base` becomes `""` and `depthOf` drops to 0.
+		rmSync(join(paths.root, "worktree-index", "t-orphan-child.json"), { force: true });
+
+		const settled = await rt.settleAllWorktrees({ force: true });
+		expect(settled.ok, `single-pass force cleanup must drop orphan task before department branch: ${settled.message}`).toBe(true);
+		expect(settled.failed.length, `no worktrees should fail cleanup: ${JSON.stringify(settled.failed)}`).toBe(0);
+		expect(settled.dropped, `both orphan task and department branch must be dropped: ${JSON.stringify(settled)}`).toBeGreaterThanOrEqual(2);
+		expect(rt.worktreeList().length, "no worktree records should remain after force cleanup").toBe(0);
+		expect(existsSync(iso.record.path) || existsSync(deptWt.path), "both subordinate and department directories must be gone").toBe(false);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
