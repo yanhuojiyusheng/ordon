@@ -1,9 +1,9 @@
 /**
- * `/steward view` 任务面板（`k`）的树形数据构造器：
- * - `buildInflightTaskTreeRows`: 在途任务树（按 `parentTaskId` 展开，已结单父节点以灰色占位保血缘）；
- * - `buildWaitingTreeRows`: 等待阻塞树（以等待方为根，递归展开「在等谁 / 哪条任务 → 对方在跑/待验收/也在等谁」）；
- * - `buildHistoryTaskTreeRows`: 历史交付树（按 `rootTaskId` 聚合所有含历史记录的目标树，
- *   并把仍在途的父任务或同树在途子任务一并纳入并标为 `live-in-history` 特殊高亮）。
+ * Tree data builders for the `/steward view` task pane (`k`):
+ * - `buildInflightTaskTreeRows`: in-flight task tree (expanded by `parentTaskId`, closed parents kept as gray placeholders to preserve lineage);
+ * - `buildWaitingTreeRows`: waiting/blocking tree (rooted at the waiter, recursively expanding "whom it waits for / which task → whether that party is running, awaiting acceptance, or itself waiting");
+ * - `buildHistoryTaskTreeRows`: historical delivery tree (aggregates every target tree that has history records by `rootTaskId`,
+ *   and pulls still-open parent or sibling tasks of the same tree in as well, marking them with the special `live-in-history` highlight).
  */
 
 import { deriveTaskTitle, taskDisplayTitle } from "../../workflow/brief.js";
@@ -26,12 +26,12 @@ export interface TaskChildRef {
 
 export interface TaskTreeRow {
 	kind: "inflight" | "history";
-	/** `ghost-closed` = 在途树里的灰色已结父占位；`live-in-history` = 历史树里纳入的仍在途节点。 */
+	/** `ghost-closed` = gray closed-parent placeholder in the in-flight tree; `live-in-history` = still-open node pulled into the history tree. */
 	highlight?: "ghost-closed" | "live-in-history";
 	taskId: string;
-	/** ≤20 字短标题（供祖先面包屑、子任务列表等紧凑上下文使用）。 */
+	/** Short title of ≤20 chars (for compact contexts such as ancestor breadcrumbs and subtask lists). */
 	title: string;
-	/** UI 列表/详情主展示文本（有显式 title 用 title，否则保留完整 goal 首行按终端宽度动态裁切）。 */
+	/** Primary display text for UI list/detail (an explicit title when present, otherwise the first line of the full goal clipped dynamically to the terminal width). */
 	displayTitle: string;
 	depth: number;
 	branchPrefix: string;
@@ -119,7 +119,7 @@ function toUnifiedNodes(snapshot: ViewSnapshot): Map<string, UnifiedTreeNode> {
 			history: h,
 		});
 	}
-	// 在途优先覆盖同 ID 记录，保证最新实时态不丢。
+	// In-flight records overwrite the same-id record first so the freshest live state is never lost.
 	for (const t of snapshot.tasks) {
 		map.set(t.taskId, {
 			taskId: t.taskId,
@@ -236,7 +236,7 @@ function buildRowsFromSubset(
 	roots.forEach((root, idx) => {
 		visit(root, 0, [], idx === roots.length - 1, []);
 	});
-	// 兜底：若存在环导致未访问节点，按根补齐，绝不静默丢行。
+	// Fallback: if a cycle leaves nodes unvisited, backfill them from the roots — never silently drop rows.
 	for (const id of includedIds) {
 		if (visited.has(id)) continue;
 		const node = allNodes.get(id);
@@ -245,14 +245,14 @@ function buildRowsFromSubset(
 	return rows;
 }
 
-/** 构造「1: 任务树」（在途任务树）：包含全部在途任务及其已结单祖先占位。 */
+/** Build "1: task tree" (in-flight task tree): all in-flight tasks plus their closed ancestors as placeholders. */
 export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.tasks.length === 0) return [];
 	const allNodes = toUnifiedNodes(snapshot);
 	const included = new Set<string>();
 	for (const t of snapshot.tasks) {
 		included.add(t.taskId);
-		// 沿 parentTaskId 向上补入已结单的父/祖先占位，防止子任务在树中孤立。
+		// Walk up `parentTaskId` to add closed parent/ancestor placeholders so subtasks are never orphaned in the tree.
 		const seen = new Set<string>([t.taskId]);
 		let cur = t.parentTaskId;
 		while (cur && !seen.has(cur)) {
@@ -267,16 +267,16 @@ export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardL
 }
 
 /**
- * 构造「4: 历史树」：
- * - 选出所有包含至少 1 条历史记录的根目标树；
- * - 树中仍在途的父任务、兄弟任务或子任务一并纳入并标记为 `live-in-history` 特殊高亮，
- *   让用户一眼看清每个大目标已完成的功能与仍在推进的部分。
+ * Build "4: history tree":
+ * - select every root target tree containing at least 1 history record;
+ * - still-open parent, sibling or child tasks of that tree are pulled in and marked with the special `live-in-history` highlight,
+ *   so a glance shows what each big goal has finished and what is still in progress.
  */
 export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.taskHistory.length === 0) return [];
 	const allNodes = toUnifiedNodes(snapshot);
 
-	// 为每个节点解析真实顶层根 ID（兼容旧数据无 rootTaskId 时沿 parentTaskId 向上找）。
+	// Resolve the real top-level root id per node (compatible with legacy data lacking rootTaskId by walking up parentTaskId).
 	const resolvedRoot = new Map<string, string>();
 	const findRoot = (id: string): string => {
 		const cached = resolvedRoot.get(id);
@@ -312,7 +312,7 @@ export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLa
 	return buildRowsFromSubset(included, allNodes, "history", lang);
 }
 
-/** 构造「2: 等待树」：以等待节点为根，递归展开等待阻塞链（谁在等谁 / 哪条任务）。 */
+/** Build "2: waiting tree": rooted at the waiting node, recursively expanding the blocking chain (who waits for whom / which task). */
 export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): WaitingTreeRow[] {
 	const memberById = new Map<string, MemberView>();
 	for (const dept of snapshot.departments) {
@@ -347,7 +347,7 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 	for (const link of snapshot.waitingLinks) {
 		if (waiters.has(link.from)) addTarget(link.from, link.to);
 	}
-	// 兜底：若某等待方没有 waitingLinks，补充它名下派出的未结单目标。
+	// Fallback: if some waiter has no waitingLinks, add the open targets it dispatched.
 	for (const owner of waiters) {
 		if ((targetsByOwner.get(owner)?.length ?? 0) > 0) continue;
 		for (const t of snapshot.tasks) {
@@ -370,7 +370,7 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 
 	let roots = [...waiters].filter((id) => !waitedByOtherWaiter.has(id));
 	if (roots.length === 0) {
-		// 全员成环（死锁）：按管理层级挑最高节点作为展示根。
+		// Everyone is in a cycle (deadlock): pick the highest node by management level as the display root.
 		roots = [...waiters].sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b)).slice(0, 1);
 	} else {
 		roots.sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b));

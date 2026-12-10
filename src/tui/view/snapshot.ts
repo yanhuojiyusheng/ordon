@@ -14,7 +14,7 @@ import type {
 	ViewTaskItem,
 } from "./types.js";
 
-/** 从运行时读取可视化快照所需的窄接口（方便单测直接构造桩）。 */
+/** Narrow interface for reading the visualization snapshot from the runtime (so unit tests can build a stub directly). */
 export interface SnapshotSource {
 	cwd: string;
 	team: Team;
@@ -40,11 +40,11 @@ export interface SnapshotContext {
 	bossTokens: number;
 	bossUsage?: import("../../team/types.js").MemberUsage;
 	now?: number;
-	/** 界面语言：决定派活人/直属部门等待展示文案（默认 en，zh 逐字沿用旧中文）。 */
+	/** UI language: decides assignee/direct-department waiting display text (defaults to en; zh reuses the legacy Chinese wording verbatim). */
 	lang?: StewardLanguage;
 }
 
-/** 汇总当前团队、部门、状态、消息与待批信息为不可变视图快照。 */
+/** Gather the current team, departments, state, messages and pending approvals into an immutable view snapshot. */
 export function buildViewSnapshot(
 	source: SnapshotSource,
 	feed: ViewFeed,
@@ -72,7 +72,7 @@ export function buildViewSnapshot(
 		planByTarget.set("boss", bossPlanRef.plan);
 	}
 
-	// 反查每个成员在途任务的派活人与正文、每个主管正在等的下属回执，以及派活/等待连线。
+	// Cross-reference each member's in-flight task assigner and body, each manager's pending subordinate receipts, and the assign/waiting links.
 	const taskByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
 	const waitingOn = new Map<string, string[]>();
 	const pendingTargetsByOwner = new Map<string, Set<string>>();
@@ -222,7 +222,7 @@ export function buildViewSnapshot(
 			),
 		);
 	}
-	// 容错：若花名册里仍有部门未出现在 team.departments，也补成一栏，不漏人。
+	// Tolerance: departments still on the roster but missing from team.departments are added as their own column so nobody is lost.
 	for (const [deptName, members] of byDept) {
 		if (seen.has(deptName) || members.length === 0) continue;
 		seen.add(deptName);

@@ -16,12 +16,12 @@ import {
 } from "./route.js";
 import type { Rect, ViewMessage } from "./types.js";
 
-/** 飞行中彗星尾迹的格数（头部之后用粗线高亮）。 */
+/** Number of cells in the comet trail while flying (highlighted with thick lines behind the head). */
 const COMET_CELLS = 5;
 
 /**
- * 温和的缓入缓出：一半匀速、一半 smoothstep。
- * 起步立刻有位移（不会像纯缓入那样在起点「卡」一下），抵达时减速，眼睛更容易跟住飞信头。
+ * Gentle ease in/out: half constant speed, half smoothstep.
+ * Motion starts immediately (no "stuck at the start" like a pure ease-in) and decelerates on arrival, so the eye can follow the flying head.
  */
 export function easeInOut(t: number): number {
 	const x = Math.max(0, Math.min(1, t));
@@ -30,7 +30,7 @@ export function easeInOut(t: number): number {
 
 type Orient = "h" | "v" | "corner";
 
-/** 一条线段的画法：横 / 竖字符与拐角字符集。 */
+/** How one segment is drawn: horizontal / vertical characters and the corner glyph set. */
 interface Stroke {
 	h: string;
 	v: string;
@@ -38,11 +38,11 @@ interface Stroke {
 }
 
 /**
- * 画路径用的「笔」：认识卡片的内部与上下边框，维护交叉点。
+ * The "pen" used to draw paths: knows a card's interior and top/bottom borders, and tracks intersections.
  *
- * - 卡片内部一律不画（正文不被线盖住）；
- * - 端点落在卡片上/下边框时画成 `┴` / `┬` 接口，或直接画抵达箭头，线看起来是「插」进卡片的；
- * - 横竖两条线在同一格相遇时画 `┼`。
+ * - nothing is drawn inside a card (the body must never be covered by lines);
+ * - endpoints landing on a card's top/bottom border are drawn as `┴` / `┬` joints, or straight as an arrival arrow, so the line looks plugged into the card;
+ * - a horizontal and a vertical line meeting in the same cell draw `┼`.
  */
 class PathPen {
 	private readonly orient = new Map<number, "h" | "v" | "both">();
@@ -74,7 +74,7 @@ class PathPen {
 		return false;
 	}
 
-	/** 该格是否落在某张卡片可见的上 / 下边框（不含四角）。 */
+	/** Whether this cell falls on a card's visible top / bottom border (corners excluded). */
 	borderSide(x: number, y: number): "top" | "bottom" | undefined {
 		const b = this.bossRect;
 		if (b.w >= 3 && b.h >= 2 && x > b.x && x < b.x + b.w - 1) {
@@ -90,7 +90,7 @@ class PathPen {
 		return undefined;
 	}
 
-	/** 画路径上第 i 格的线段。 */
+	/** Draw the segment of cell i on the path. */
 	stroke(pts: readonly GridPoint[], i: number, stroke: Stroke, style: CellStyle): void {
 		const pt = pts[i]!;
 		const { x, y } = pt;
@@ -113,20 +113,20 @@ class PathPen {
 		this.canvas.setCell(x, y, ch, style);
 	}
 
-	/** 在某格画一个标记（飞信头、抵达箭头）。卡片内部不画。 */
+	/** Draw a marker in a cell (flying head, arrival arrow). Nothing inside a card. */
 	mark(pt: GridPoint, glyph: string, style: CellStyle): void {
 		if (!this.canvas.inBounds(pt.x, pt.y) || this.insideCard(pt.x, pt.y)) return;
 		this.canvas.setCell(pt.x, pt.y, glyph, style);
 	}
 
-	/** 在不压卡片内部的前提下写一小段文字（`×3` 角标、屏外方向标）。 */
+	/** Write a short text without covering a card interior (`×3` badge, off-screen direction marker). */
 	text(x: number, y: number, text: string, style: CellStyle, maxW: number): void {
 		if (this.insideCard(x, y)) return;
 		this.canvas.drawText(x, y, text, style, maxW, true, this.ascii);
 	}
 }
 
-/** 从 a 走到 b 的方向（相邻两格）。 */
+/** Direction from a to b (two adjacent cells). */
 function directionOf(a: GridPoint | undefined, b: GridPoint | undefined): ArrowDirection | undefined {
 	if (!a || !b) return undefined;
 	if (b.x > a.x) return "right";
@@ -151,7 +151,7 @@ function drawOffscreenTag(pen: PathPen, layout: ViewLayout, palette: ViewPalette
 	const a = palette.icons.arrow;
 	const inner = { left: layout.deptArea.x, right: layout.deptArea.x + layout.deptArea.w };
 	if (edge.side === "left" || edge.side === "right") {
-		// 箭头本身就在边缘走廊上，这里只在它旁边写「去哪一页的谁」。
+		// The arrow is already on the edge corridor; just write "who on which page" beside it.
 		const tag = ` ${edge.label} `;
 		const tagW = Math.min(visibleWidth(tag), 20);
 		const tx = edge.side === "right" ? Math.max(inner.left, edge.x - tagW) : Math.min(inner.right - tagW, edge.x + 1);
@@ -165,12 +165,12 @@ function drawOffscreenTag(pen: PathPen, layout: ViewLayout, palette: ViewPalette
 }
 
 /**
- * 画正在飞的消息：
+ * Draw messages in flight:
  *
- * - 起飞：整条路线先以淡点线预告（一眼看到要去哪），飞信头停在发送方边框上；
- * - 飞行：飞信头是朝向行进方向的 `▶◀▲▼`，身后 5 格粗线彗星尾，已走过的路段细线淡出，前方仍是淡点线；
- * - 抵达：整条线点亮，目标边框上画入口箭头；
- * - 余晖：整条线退回淡点线，随后消失。
+ * - takeoff: the whole route is previewed as a faint dotted line (one glance shows where it goes), the flying head rests on the sender border;
+ * - flight: the head is `▶◀▲▼` pointing along the direction of travel, 5 thick comet-trail cells behind it, the traversed part fades to thin lines, the part ahead stays a faint dotted line;
+ * - arrival: the whole line lights up and an entry arrow is drawn on the target border;
+ * - afterglow: the whole line drops back to a faint dotted line and then disappears.
  */
 export function drawMessageArrows(
 	canvas: Canvas,
@@ -182,9 +182,9 @@ export function drawMessageArrows(
 ): void {
 	if (arrows.length === 0 || layout.mode === "list") return;
 	const pen = new PathPen(canvas, layout, palette.ascii);
-	// 先画所有线，再统一画飞信头 / 箭头 / 角标：多条消息共用一格时，线不会把别人的头盖掉。
+	// Draw all lines first, then the heads / arrows / badges together: when several messages share a cell, a line never covers someone else's head.
 	const marks: Array<() => void> = [];
-	// 旧的先画，新的后画（新消息压在上面）。
+	// Old first, new last (new messages stack on top).
 	const ordered = [...arrows].sort((a, b) => a.msg.ts - b.msg.ts);
 	for (const arrow of ordered) {
 		if (!passes(arrow.msg)) continue;
@@ -228,7 +228,7 @@ export function drawMessageArrows(
 	for (const mark of marks) mark();
 }
 
-/** 合并后的条数角标 `×N`，贴在飞信头或抵达箭头右侧（放不下就放左侧）。 */
+/** Merged count badge `×N`, pinned to the right of the flying head or arrival arrow (to the left when it does not fit). */
 function countBadge(pen: PathPen, layout: ViewLayout, at: GridPoint, count: number, style: CellStyle): void {
 	if (count <= 1) return;
 	const badge = `×${count}`;

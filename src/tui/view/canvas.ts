@@ -8,9 +8,9 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const RESET = "\x1b[0m";
 
 export interface CellStyle {
-	/** 前景色 ANSI 起始转义序列（如 `\x1b[38;2;...m`）。 */
+	/** Foreground ANSI start escape (e.g. `\x1b[38;2;...m`). */
 	fg?: string;
-	/** 背景色 ANSI 起始转义序列。 */
+	/** Background ANSI start escape. */
 	bg?: string;
 	bold?: boolean;
 	dim?: boolean;
@@ -37,7 +37,7 @@ const BOX_CHARS: Record<BorderStyle, BoxChars> = {
 	ascii: { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|" },
 };
 
-/** 剥离所有控制字符与终端转义序列，防止外来输出注入终端。 */
+/** Strip all control characters and terminal escapes so foreign output cannot inject into the terminal. */
 export function sanitizeCellText(text: string): string {
 	return replaceControlCharacters(stripTerminalSequences(text));
 }
@@ -73,10 +73,10 @@ function hasAnyStyle(style: CellStyle | undefined): boolean {
 }
 
 /**
- * 固定尺寸二维字符画布。
+ * Fixed-size 2D character canvas.
  *
- * 宽字符（中文、emoji 等占 2 列的字形）在起点写入完整字形，右侧一格写入空串 `""` 作续格占位。
- * 覆盖任一半宽字符时自动清理另一半，保证每行最终输出列数严格等于 `width`。
+ * Wide glyphs (Chinese, emoji and any glyph occupying 2 columns) are written whole at their start cell, with the cell to the right holding the empty string `""` as a continuation placeholder.
+ * Overwriting either half of a wide glyph automatically clears the other half, guaranteeing every output row has exactly `width` columns.
  */
 export class Canvas {
 	readonly width: number;
@@ -100,7 +100,7 @@ export class Canvas {
 		this.clipY1 = this.height;
 	}
 
-	/** 在指定裁剪矩形内执行绘制（自动与当前裁剪区求交，并在回调结束后恢复）。 */
+	/** Run drawing inside a clip rectangle (auto-intersected with the current clip and restored afterwards). */
 	withClip(rect: { x: number; y: number; w: number; h: number }, fn: () => void): void {
 		const prevX0 = this.clipX0;
 		const prevY0 = this.clipY0;
@@ -128,7 +128,7 @@ export class Canvas {
 		return x >= this.clipX0 && y >= this.clipY0 && x < this.clipX1 && y < this.clipY1;
 	}
 
-	/** 清空画布。 */
+	/** Clear the canvas. */
 	clear(): void {
 		this.chars.fill(" ");
 		this.styles.fill(undefined);
@@ -142,19 +142,19 @@ export class Canvas {
 		return x >= 0 && y >= 0 && x < this.width && y < this.height;
 	}
 
-	/** 读取某格字符（续格返回 `""`，越界返回 `undefined`）。 */
+	/** Read a cell's character (continuation cells return `""`, out-of-range returns `undefined`). */
 	getChar(x: number, y: number): string | undefined {
 		if (!this.inBounds(x, y)) return undefined;
 		return this.chars[this.index(x, y)];
 	}
 
-	/** 读取某格样式。 */
+	/** Read a cell's style. */
 	getStyle(x: number, y: number): CellStyle | undefined {
 		if (!this.inBounds(x, y)) return undefined;
 		return this.styles[this.index(x, y)];
 	}
 
-	/** 清除 `(x, y)` 上的宽字符残留：若改写续格则把左半清成空格；若改写左半则把右半清成空格。 */
+	/** Clear wide-glyph residue at `(x, y)`: overwriting the continuation cell blanks the left half, overwriting the left half blanks the right half. */
 	private clearOverlap(x: number, y: number): void {
 		const idx = this.index(x, y);
 		const existing = this.chars[idx];
@@ -173,7 +173,7 @@ export class Canvas {
 		}
 	}
 
-	/** 写入单个字形（自动处理 1 列与 2 列字形）。返回写入占用的列数。 */
+	/** Write a single glyph (handles 1-column and 2-column glyphs automatically). Returns the number of columns consumed. */
 	setCell(x: number, y: number, glyph: string, style?: CellStyle): number {
 		if (!this.inClip(x, y)) return 0;
 		const clean = sanitizeCellText(glyph);
@@ -181,7 +181,7 @@ export class Canvas {
 		const w = visibleWidth(clean);
 		if (w <= 0) return 0;
 		if (w === 2 && x + 1 >= this.clipX1) {
-			// 右边缘放不下宽字符：清成空格以免破宽或越出裁剪区。
+			// A wide glyph does not fit at the right edge: blank it so the width is not broken and the clip rect is not exceeded.
 			this.clearOverlap(x, y);
 			this.chars[this.index(x, y)] = " ";
 			this.styles[this.index(x, y)] = style;
@@ -200,8 +200,8 @@ export class Canvas {
 	}
 
 	/**
-	 * 从 `(x, y)` 写入一段单行文本，按 `maxWidth` 显示列截断。
-	 * 若 `ellipsis` 为 true 且发生截断，末尾留 `…`（或 ASCII `.`）。
+	 * Write a single-line run of text starting at `(x, y)`, truncated by `maxWidth` display columns.
+	 * When `ellipsis` is true and truncation happens, leave `…` (or ASCII `.`) at the end.
 	 */
 	drawText(
 		x: number,
@@ -247,7 +247,7 @@ export class Canvas {
 		return written;
 	}
 
-	/** 用同一字符填充矩形区域。 */
+	/** Fill a rectangle with the same character. */
 	fillRect(x: number, y: number, w: number, h: number, ch = " ", style?: CellStyle): void {
 		const x0 = Math.max(this.clipX0, Math.floor(x));
 		const y0 = Math.max(this.clipY0, Math.floor(y));
@@ -278,7 +278,7 @@ export class Canvas {
 		}
 	}
 
-	/** 画矩形框，可选左上角标题与右上角标签。 */
+	/** Draw a rectangle frame, with an optional top-left title and top-right label. */
 	drawBox(
 		x: number,
 		y: number,
@@ -329,7 +329,7 @@ export class Canvas {
 		}
 	}
 
-	/** 把画布转为可直接交给 pi-tui 的 ANSI 行数组。 */
+	/** Convert the canvas into ANSI row strings ready for pi-tui. */
 	toLines(): string[] {
 		const lines: string[] = [];
 		for (let row = 0; row < this.height; row++) {
@@ -339,7 +339,7 @@ export class Canvas {
 			for (let col = 0; col < this.width; col++) {
 				const idx = rowStart + col;
 				const ch = this.chars[idx]!;
-				if (ch === "") continue; // 宽字符续格已随前格输出
+				if (ch === "") continue; // if (ch === "") continue; // a wide-glyph continuation cell was already emitted with the cell before it
 				const st = this.styles[idx];
 				if (!sameStyle(activeStyle, st)) {
 					if (hasAnyStyle(activeStyle)) out += RESET;

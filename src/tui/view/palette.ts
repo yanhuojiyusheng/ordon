@@ -7,7 +7,7 @@ import type { CellStyle } from "./canvas.js";
 import { type StewardLanguage, pickLang, TXT } from "./text.js";
 import type { ViewMessageKind } from "./types.js";
 
-/** 与 pi Theme 兼容的最小配色接口，方便生产与单测共用。 */
+/** Minimal color interface compatible with the pi Theme, shared by production and unit tests. */
 export interface ViewThemeLike {
 	appearance?: "dark" | "light";
 	getFgAnsi?(color: string): string;
@@ -15,7 +15,7 @@ export interface ViewThemeLike {
 	getColorMode?(): TerminalColorMode;
 }
 
-/** 8 个等距 OKLCH 色相，避开容易混淆的纯红/纯灰。 */
+/** 8 evenly spaced OKLCH hues, avoiding confusing pure red / pure gray. */
 const DEPT_HUES = [205, 160, 295, 70, 250, 115, 25, 340] as const;
 
 export interface ViewIcons {
@@ -78,17 +78,17 @@ export interface ViewPalette {
 	icons: ViewIcons;
 	fg(token: string): string;
 	style(token: string, extra?: Omit<CellStyle, "fg">): CellStyle;
-	/** 部门名 → 前景色 ANSI（空串为直属 boss）。 */
+	/** Department name → foreground ANSI (an empty string means direct boss). */
 	deptAnsi(deptName: string, allDeptNames: readonly string[]): string;
 	deptStyle(deptName: string, allDeptNames: readonly string[], extra?: Omit<CellStyle, "fg">): CellStyle;
 	roleStyle(role: string): CellStyle;
 	stateVisual(state: string): StateVisual;
 	messageVisual(kind: ViewMessageKind, ok?: boolean): MessageVisual;
-	/** 专用系统配色（用于 `⚙ steward` 与系统消息）。 */
+	/** Dedicated system colors (for `⚙ steward` and system messages). */
 	systemStyle(extra?: Omit<CellStyle, "fg">): CellStyle;
 }
 
-/** 确定性 FNV-1a 哈希。 */
+/** Deterministic FNV-1a hash. */
 function fnv1a(text: string): number {
 	let hash = 2166136261;
 	for (let i = 0; i < text.length; i++) {
@@ -99,8 +99,8 @@ function fnv1a(text: string): number {
 }
 
 /**
- * 为部门列表分配互不相同的 OKLCH 色相索引（8 个以内保证完全不重复）。
- * 按名称哈希优先占位，冲突时按部门顺序顺延到下一个空槽。
+ * Assign mutually distinct OKLCH hue indices to a department list (no duplicates at all within 8).
+ * Names claim slots by hash first and defer to the next free slot in department order on collision.
  */
 export function assignDepartmentHueIndices(deptNames: readonly string[]): Map<string, number> {
 	const result = new Map<string, number>();
@@ -127,7 +127,7 @@ export function assignDepartmentHueIndices(deptNames: readonly string[]): Map<st
 export function createPalette(
 	theme: ViewThemeLike | undefined,
 	ascii = false,
-	/** 界面语言：决定成员状态标签等文案（默认 en，zh 逐字沿用旧中文）。 */
+	/** UI language: decides texts such as member state labels (defaults to en; zh reuses the legacy Chinese wording verbatim). */
 	lang: StewardLanguage = "en",
 ): ViewPalette {
 	const appearance: "dark" | "light" = theme?.appearance === "light" ? "light" : "dark";
@@ -358,7 +358,7 @@ export function createPalette(
 	};
 }
 
-/** 根据活动计数数组生成 12 格火花线字符串。 */
+/** Build a 12-slot sparkline string from an array of activity counts. */
 export function renderSparkline(buckets: readonly number[], icons: ViewIcons): string {
 	const glyphs = icons.sparkline;
 	const max = Math.max(1, ...buckets);

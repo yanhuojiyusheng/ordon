@@ -1,17 +1,17 @@
 /**
- * `/steward view` 视图层的中英双语文案表与结构化标签键。
+ * Bilingual (en/zh) text tables and structured label keys of the `/steward view` layer.
  *
- * - 只放 `{en, zh}` 字面量与纯函数（无运行时依赖），zh 逐字沿用旧文案，en 为新增默认。
- * - `UI_LABEL` 是「行首标签」的稳定键：渲染按 labelKey 决定着色，不再用
- *   `startsWith("任务内容：")` 之类的字面前缀判别，en/zh 共用同一判定 token。
- * - `fill(lang, text, vars)` 支持 `{name}` 占位符，中英文可以换语序而不必在调用点写分支。
+ * - Only `{en, zh}` literals and pure functions (no runtime dependencies); zh reuses the legacy Chinese wording verbatim, en is the new default.
+ * - `UI_LABEL` holds stable keys for "line-leading labels": rendering colors by labelKey instead of
+ *   literal prefix checks such as `startsWith("task brief:")`, so en and zh share one decision token.
+ * - `fill(lang, text, vars)` supports `{name}` placeholders, so en and zh can reorder clauses without branching at call sites.
  */
 import { pickLang, type BilingualText, type StewardLanguage } from "../../i18n/index.js";
 
 export type { BilingualText, StewardLanguage } from "../../i18n/index.js";
 export { pickLang };
 
-/** 模板填充：`fill(lang, TXT.x, { n: 3 })`，缺省占位符渲染为空串。 */
+/** Template fill: `fill(lang, TXT.x, { n: 3 })`; a missing placeholder renders as an empty string. */
 export function fill(
 	lang: StewardLanguage | undefined,
 	text: BilingualText,
@@ -24,8 +24,8 @@ export function fill(
 }
 
 /**
- * 行首标签键：详情页 / 任务面板的「标签 + 正文」行都带一个 labelKey，
- * 着色只认 labelKey，不再依赖中文字面前缀。
+ * Line-leading label keys: the "label + body" lines of detail pages and the task pane all carry a labelKey,
+ * and coloring looks only at labelKey instead of relying on Chinese literal prefixes.
  */
 export const UI_LABEL = {
 	chain: { en: "Wait chain: ", zh: "等待链：" },
@@ -41,12 +41,12 @@ export const UI_LABEL = {
 
 export type ViewLabelKey = keyof typeof UI_LABEL;
 
-/** 标签行首前缀文案：en/zh 同源，供拼行与着色共用。 */
+/** Line-leading label texts: en and zh share one source, used by both line assembly and coloring. */
 export function labelPrefix(lang: StewardLanguage | undefined, key: ViewLabelKey): string {
 	return pickLang(lang, UI_LABEL[key]);
 }
 
-/** 列表连接符（`、` / `, `）。 */
+/** List separator (`、` / `, `). */
 export const LIST_SEP: BilingualText = { en: ", ", zh: "、" };
 
 export const TXT = {

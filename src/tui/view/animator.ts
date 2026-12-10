@@ -2,14 +2,14 @@ import type { ViewMessage } from "./types.js";
 
 const MAX_CONCURRENT = 6;
 const COALESCE_WINDOW_MS = 300;
-/** 起飞：发送方边框高亮、整条路线以淡点线预告。 */
+/** Takeoff: the sender border is highlighted and the whole route previewed as a faint dotted line. */
 const LAUNCH_MS = 220;
-/** 抵达：整条线点亮、目标边框反色闪一下。 */
+/** Arrival: the whole line lights up and the target border flashes in reverse video once. */
 const ARRIVE_MS = 500;
 const ARRIVE_FLASH_MS = 220;
-/** 余晖：线退回淡点线后消失。 */
+/** Afterglow: the line drops back to a faint dotted line and then disappears. */
 const AFTERGLOW_MS = 650;
-/** 飞行速度（格/秒）与时长上下限：短路线也要看得清，长路线不拖沓。 */
+/** Flight speed (cells/sec) and duration bounds: short routes must stay readable, long routes must not drag. */
 const FLY_CELLS_PER_SEC = 40;
 const FLY_MIN_MS = 550;
 const FLY_MAX_MS = 1_500;
@@ -21,13 +21,13 @@ export interface ActiveArrowState {
 	msg: ViewMessage;
 	count: number;
 	phase: ArrowPhase;
-	/** 0..1 飞行进度。 */
+	/** Flight progress 0..1. */
 	flyProgress: number;
-	/** 发送方高亮（起飞期）。 */
+	/** Sender highlight (takeoff phase). */
 	sourceGlow: boolean;
-	/** 目标方反色闪烁（抵达期前两帧）。 */
+	/** Target reverse-video flash (first two frames of the arrival phase). */
 	targetFlash: boolean;
-	/** 剩余生命比例（用于淡出或排序）。 */
+	/** Remaining life ratio (for fading out or ordering). */
 	elapsedMs: number;
 }
 
@@ -40,16 +40,16 @@ interface InternalArrow {
 }
 
 /**
- * 消息箭头动画调度器（纯时钟驱动，无内部定时器，便于单测）。
+ * Message arrow animation scheduler (purely clock-driven with no internal timers, easy to unit test).
  *
- * - 同时最多 6 条并发，超出的进入 FIFO 队列；
- * - 同一对 `(from, to, kind)` 在 300ms 内合并为一条并累加 `count`（显示 `×N`）；
- * - `motion: "off"` 时不播放飞行，直接以 `static` 阶段显示 1 秒后淡出；
- * - 支持 `paused` 冻结动画时钟。
+ * - at most 6 concurrent; extras go into a FIFO queue;
+ * - the same `(from, to, kind)` within 300ms merges into one arrow and accumulates `count` (rendered `×N`);
+ * - with `motion: "off"` nothing flies; it shows in the `static` phase for 1s and then fades out;
+ * - supports `paused` to freeze the animation clock.
  */
 export class MessageAnimator {
 	private active: InternalArrow[] = [];
-	/** 排队项连同入队时的路线长度一起记住，补位时按真实距离算飞行时长。 */
+	/** Queue entries remember the route length at enqueue time so a promoted slot is timed by the real distance. */
 	private queue: { msg: ViewMessage; pathLengthHint: number }[] = [];
 	private motion: "on" | "off";
 	private paused = false;
@@ -86,10 +86,10 @@ export class MessageAnimator {
 		return now - this.pausedOffset;
 	}
 
-	/** 入队一条新消息（支持 300ms 合并）。 */
+	/** Enqueue a new message (merged when within 300ms). */
 	enqueue(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): void {
 		const t = this.clock(now);
-		// 先尝试合并进活跃箭头：同收发方、同类型且距该箭头上次合并 ≤ 300ms；只更新正文与计数，起点不动，排队中的不参与合并。
+		// Try merging into an active arrow first: same sender/receiver, same kind and ≤ 300ms since that arrow's last merge; only body and count are updated, the start point stays, queued items never merge.
 		for (const item of this.active) {
 			if (
 				item.msg.from === msg.from &&
@@ -111,7 +111,7 @@ export class MessageAnimator {
 		}
 	}
 
-	/** 手动重放一条历史消息（不合并，立刻进入播放）。 */
+	/** Manually replay a history message (no merging, starts playing immediately). */
 	replay(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): void {
 		const t = this.clock(now);
 		if (this.active.length >= MAX_CONCURRENT) this.active.shift();
@@ -129,7 +129,7 @@ export class MessageAnimator {
 		};
 	}
 
-	/** 推进动画并返回当前所有活跃箭头状态。 */
+	/** Advance the animation and return the state of all active arrows. */
 	tick(now = Date.now()): ActiveArrowState[] {
 		const t = this.clock(now);
 		const nextActive: InternalArrow[] = [];

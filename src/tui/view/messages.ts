@@ -2,17 +2,17 @@ import { clipDisplay, flattenPreview } from "../../workflow/status.js";
 import { type StewardLanguage, pickLang, TXT } from "./text.js";
 import type { ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
 
-/** 摘要最大显示列数。 */
+/** Maximum display columns of a summary. */
 export const MESSAGE_SUMMARY_MAX_COLS = 60;
 
-/** 把原始消息正文压成安全、单行、定宽的摘要。 */
+/** Compress raw message bodies into safe, single-line, fixed-width summaries. */
 export function summarizeMessage(text: string, maxCols = MESSAGE_SUMMARY_MAX_COLS): string {
 	const cleaned = flattenPreview(text).trim();
 	if (!cleaned) return "";
 	return clipDisplay(cleaned, maxCols);
 }
 
-/** 消息类型的短标签（`lang` 默认 en，zh 逐字沿用旧中文）。 */
+/** Short labels for message kinds (`lang` defaults to en; zh reuses the legacy Chinese wording verbatim). */
 export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: StewardLanguage = "en"): string {
 	switch (kind) {
 		case "user":
@@ -40,7 +40,7 @@ export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: Stew
 	}
 }
 
-/** 过滤模式的短标签（`lang` 默认 en）。 */
+/** Short labels for filter modes (`lang` defaults to en). */
 export function filterLabel(filter: ViewFilter, lang: StewardLanguage = "en"): string {
 	switch (filter) {
 		case "all":
@@ -54,7 +54,7 @@ export function filterLabel(filter: ViewFilter, lang: StewardLanguage = "en"): s
 	}
 }
 
-/** 下一档过滤模式。 */
+/** Next filter mode in the cycle. */
 export function nextFilter(filter: ViewFilter): ViewFilter {
 	switch (filter) {
 		case "all":
@@ -68,7 +68,7 @@ export function nextFilter(filter: ViewFilter): ViewFilter {
 	}
 }
 
-/** 按当前过滤器和选中对象筛选消息。 */
+/** Select messages by the current filter and the selected subject. */
 export function filterMessages(
 	messages: readonly ViewMessage[],
 	filter: ViewFilter,
@@ -95,13 +95,13 @@ export function filterMessages(
 	}
 }
 
-/** 判断一条消息是否和某个选中对象相关。 */
+/** Whether a message relates to a given selected subject. */
 export function isMessageRelated(msg: ViewMessage, selectedId: string | undefined): boolean {
 	if (!selectedId) return true;
 	return msg.from === selectedId || msg.to === selectedId;
 }
 
-/** 格式化时长（`00:14`、`02:35`、`1h05m`）。 */
+/** Format a duration (`00:14`, `02:35`, `1h05m`). */
 export function formatDuration(ms: number): string {
 	const totalSec = Math.max(0, Math.floor(ms / 1000));
 	const hours = Math.floor(totalSec / 3600);
@@ -111,7 +111,7 @@ export function formatDuration(ms: number): string {
 	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-/** 格式化短空闲时长（`12s`、`5m`、`2h`）。 */
+/** Format a short idle duration (`12s`, `5m`, `2h`). */
 export function formatShortDuration(ms: number): string {
 	const totalSec = Math.max(0, Math.floor(ms / 1000));
 	if (totalSec < 60) return `${totalSec}s`;
@@ -121,7 +121,7 @@ export function formatShortDuration(ms: number): string {
 	return `${hours}h`;
 }
 
-/** 格式化时间戳为 `HH:MM:SS` 或 `HH:MM`。 */
+/** Format a timestamp as `HH:MM:SS` or `HH:MM`. */
 export function formatClock(ts: number, withSeconds = false): string {
 	const d = new Date(ts);
 	const hh = String(d.getHours()).padStart(2, "0");
@@ -131,7 +131,7 @@ export function formatClock(ts: number, withSeconds = false): string {
 	return `${hh}:${mm}:${ss}`;
 }
 
-/** 格式化 token 数（`850`、`412k`、`1.2M`）。 */
+/** Format a token count (`850`, `412k`, `1.2M`). */
 export function formatTokens(tokens: number): string {
 	const n = Math.max(0, Math.floor(tokens));
 	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -139,7 +139,7 @@ export function formatTokens(tokens: number): string {
 	return String(n);
 }
 
-/** 格式化美元费用。 */
+/** Format a USD cost. */
 export function formatCost(cost: number): string {
 	if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
 	if (cost < 0.01) return `$${cost.toFixed(3)}`;
