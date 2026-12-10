@@ -29,7 +29,7 @@ const stepSchema = Type.Object({
 			Type.Literal("completed"),
 		],
 		{
-			description: "Required: step status: pending / in_progress (at most 1) / done",
+			description: "Required: step status: pending / in_progress (at most 1) / done (advance through in_progress rather than batch-completing at the end)",
 		},
 	),
 });
@@ -43,7 +43,7 @@ const noteSchema = Type.Optional(
 
 const stepsArraySchema = Type.Array(stepSchema, {
 	maxItems: PLAN_MAX_STEPS,
-	description: `Required: a full-coverage list of ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps ([] clears it); keep steps already done, and never call this for trivial or single-step tasks`,
+	description: `Required: full list of ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps ([] clears it). Keep done steps, mark each finished step done and the next in_progress at every phase switch; skip for 1-2 step work`,
 });
 
 const singleTaskParameters = Type.Object({
@@ -88,8 +88,8 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"Maintain a 2-8 step three-state personal checklist for the currently active task (full coverage, no dialogs, no status-block re-anchor). Never call this for 1-2 steps or trivial tasks; update it to done before report(done) submission, after which no further plan call is needed.",
-		promptSnippet: "Maintain a 2-8 step three-state checklist for the currently active task (never for 1-2 steps, update before submitting, no status-block re-anchor).",
+			"Track a 2-8 step checklist for your active task (pass taskId when multiple tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; mark remaining steps done before report(done) (no call needed after submitting); skip for 1-2 step trivial work.",
+		promptSnippet: "Track a 2-8 step checklist for ≥3-step tasks; update promptly at each phase transition in parallel with your next tool (finish before report(done)).",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			if (getLanguage) setCardLang(getLanguage());

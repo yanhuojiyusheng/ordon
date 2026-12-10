@@ -28,7 +28,7 @@ const stepSchema = Type.Object({
 			Type.Literal("completed"),
 		],
 		{
-			description: "[required] Step status: pending / in_progress (at most 1) / done",
+			description: "[required] Step status: pending / in_progress (at most 1) / done (advance through in_progress rather than batch-completing at the end)",
 		},
 	),
 });
@@ -47,7 +47,7 @@ const parameters = Type.Object({
 	),
 	steps: Type.Array(stepSchema, {
 		maxItems: PLAN_MAX_STEPS,
-		description: `[required] Full-coverage list of ${PLAN_MIN_STEPS}–${PLAN_MAX_STEPS} steps ([] clears it); keep steps already done; never call this for trivial or single-step work`,
+		description: `[required] Full list of ${PLAN_MIN_STEPS}–${PLAN_MAX_STEPS} steps ([] clears it). Keep done steps, mark each finished step done and the next in_progress at every phase switch; skip for 1–2 step work`,
 	}),
 });
 
@@ -64,8 +64,8 @@ export function createPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"Maintain a 2–8 step three-state personal checklist for your own root task (full coverage, no popups, no state-block re-anchoring; pass taskId for multiple root tasks). Never call this for 1–2 steps or trivial work.",
-		promptSnippet: "Maintain a 2–8 step three-state checklist for your own root task (never for 1–2 steps, no state-block re-anchoring).",
+			"Track a 2–8 step checklist for your root task (pass taskId when multiple root tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; skip for 1–2 step trivial work.",
+		promptSnippet: "Track a 2–8 step checklist for ≥3-step root tasks; update promptly at each phase transition in parallel with your next tool.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

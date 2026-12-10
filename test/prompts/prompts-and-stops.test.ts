@@ -16,6 +16,8 @@ import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import * as __load0 from "../../src/team/team.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createPlanTool } from "../../src/tools/boss/plan.ts";
+import { createMemberPlanTool } from "../../src/tools/member/plan.ts";
 import * as __load4 from "../../src/workflow/inject.ts";
 import * as __load2 from "../../src/workflow/report.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -716,4 +718,33 @@ it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、
 		`阈值 4.9 向下取整为 4：${fourExisting}`,
 	).toBeTruthy();
 	expect(!fourEmpty.includes("7+") && !fourExisting.includes("7+"), "替换后不得残留默认阈值字面").toBeTruthy();
+});
+
+it("prompts & tools：plan 引导模型在阶段切换时与下一步工具并行更新，且工具描述不含宿主内部术语", () => {
+	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
+	const managerTemplate = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
+	for (const [label, text] of [
+		["boss.md", BOSS_PROMPT],
+		["member.md", memberTemplate],
+		["manager.md", managerTemplate],
+	] as const) {
+		expect(/phase switch/i.test(text), `${label} must guide updating plan on phase switches`).toBeTruthy();
+		expect(/in parallel with your next tool/i.test(text), `${label} must tell the model plan can run in parallel with the next tool`).toBeTruthy();
+		expect(/go stale/i.test(text), `${label} must warn against letting plan go stale`).toBeTruthy();
+	}
+
+	const bossTool = createPlanTool(() => {
+		throw new Error("unused");
+	});
+	const memberTool = createMemberPlanTool(1, () => [], () => true, "worker");
+	for (const [label, tool] of [
+		["boss plan tool", bossTool],
+		["member plan tool", memberTool],
+	] as const) {
+		const combined = `${tool.description}\n${tool.promptSnippet ?? ""}`;
+		expect(/phase transition/i.test(combined), `${label} must guide phase-transition updates`).toBeTruthy();
+		expect(/in parallel with your next tool/i.test(combined), `${label} must encourage parallel invocation with the next tool`).toBeTruthy();
+		expect(/batch-ticking/i.test(combined), `${label} must discourage batch-ticking at the end`).toBeTruthy();
+		expect(!/re-anchor|no popups|no dialogs/i.test(combined), `${label} must not leak host-internal re-anchor/dialog jargon: ${combined}`).toBeTruthy();
+	}
 });
