@@ -31,12 +31,12 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ConfigPatch, ConfigScope } from "../project/config.js";
 import { THINKING_LEVELS } from "../rack/model-spec.js";
+import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import {
 	isThinkingLevel,
 	type BossDelivery,
 	type MemberRole,
 	type StewardConfig,
-	type StewardLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
 import { withDialogGuard } from "./dialog.js";
@@ -73,60 +73,47 @@ export interface StewardSettingsBridge {
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;
 }
 
-interface BilingualText {
-	en: string;
-	zh: string;
-}
-
-function t(lang: StewardLanguage, text: BilingualText): string {
-	return lang === "zh" ? text.zh : text.en;
-}
-
-const ROLE_LABELS: Record<MemberRole, BilingualText> = {
+/** 角色二元组文案（导出供双语一致性断言使用）。 */
+export const ROLE_LABELS: Record<MemberRole, BilingualText> = {
 	manager: { en: "Manager", zh: "部长 (manager)" },
 	worker: { en: "Worker", zh: "执行者 (worker)" },
 	reviewer: { en: "Reviewer", zh: "审查者 (reviewer)" },
 	planner: { en: "Planner", zh: "规划者 (planner)" },
 };
 
-function languageDisplayLabel(lang: StewardLanguage): string {
-	return lang === "zh" ? "zh (中文)" : "en (English)";
+export function languageDisplayLabel(lang: StewardLanguage): string {
+	return pickLang(lang, { en: "en (English)", zh: "zh (中文)" });
 }
 
 function parseLanguageDisplay(label: string): StewardLanguage {
 	return label.trim().toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-function followBossLabel(lang: StewardLanguage): string {
-	return lang === "zh" ? "跟随 boss" : "Follow Boss";
+export function followBossLabel(lang: StewardLanguage): string {
+	return pickLang(lang, { en: "Follow Boss", zh: "跟随 boss" });
 }
 
-function followLeaderLabel(level: number, lang: StewardLanguage): string {
+export function followLeaderLabel(level: number, lang: StewardLanguage): string {
 	if (level <= 1) return followBossLabel(lang);
-	return lang === "zh" ? `继承 L${level - 1} 部长` : `Follow L${level - 1}`;
+	return pickLang(lang, { en: `Follow L${level - 1}`, zh: `继承 L${level - 1} 部长` });
 }
 
 function managerLevelLabel(level: number, totalDepth: number, lang: StewardLanguage): string {
-	if (lang === "zh") {
-		if (totalDepth <= 1) return "部长 (manager)";
-		return level === 1 ? "一级部长 (L1)" : `${level} 级部长 (L${level})`;
-	}
-	if (totalDepth <= 1) return "Manager (L1)";
-	return level === 1 ? "Manager L1 (Dept Lead)" : `Manager L${level} (Sub-dept Lead)`;
+	if (totalDepth <= 1) return pickLang(lang, { en: "Manager (L1)", zh: "部长 (manager)" });
+	if (level === 1) return pickLang(lang, { en: "Manager L1 (Dept Lead)", zh: "一级部长 (L1)" });
+	return pickLang(lang, { en: `Manager L${level} (Sub-dept Lead)`, zh: `${level} 级部长 (L${level})` });
 }
 
 export function scopeShortLabel(scope: ConfigScope, lang: StewardLanguage): string {
-	if (lang === "zh") {
-		return scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
-	}
-	return scope === "global" ? "Global" : scope === "team" ? "Team" : "Project";
+	const zh = scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
+	const en = scope === "global" ? "Global" : scope === "team" ? "Team" : "Project";
+	return pickLang(lang, { en, zh });
 }
 
 function scopeDisplayLabel(scope: ConfigScope, lang: StewardLanguage): string {
-	if (lang === "zh") {
-		return scope === "global" ? "全局 (~/.pi/steward)" : scope === "team" ? "当前团队" : "项目 (.pi/steward)";
-	}
-	return scope === "global" ? "Global (~/.pi/steward)" : scope === "team" ? "Current Team" : "Project (.pi/steward)";
+	const zh = scope === "global" ? "全局 (~/.pi/steward)" : scope === "team" ? "当前团队" : "项目 (.pi/steward)";
+	const en = scope === "global" ? "Global (~/.pi/steward)" : scope === "team" ? "Current Team" : "Project (.pi/steward)";
+	return pickLang(lang, { en, zh });
 }
 
 function paint(theme: SettingsThemeLike | undefined, color: string, text: string, bold = false): string {
@@ -177,15 +164,15 @@ class BorderLine implements Component {
 }
 
 function offPiDefaultLabel(lang: StewardLanguage): string {
-	return lang === "zh" ? "关闭 (Pi 默认)" : "Off (Pi default)";
+	return pickLang(lang, { en: "Off (Pi default)", zh: "关闭 (Pi 默认)" });
 }
 
 function unlimitedLabel(lang: StewardLanguage): string {
-	return lang === "zh" ? "不限" : "Unlimited";
+	return pickLang(lang, { en: "Unlimited", zh: "不限" });
 }
 
 function offLabel(lang: StewardLanguage): string {
-	return lang === "zh" ? "关闭" : "Off";
+	return pickLang(lang, { en: "Off", zh: "关闭" });
 }
 
 function formatRatio(ratio: number, lang: StewardLanguage): string {
@@ -210,7 +197,7 @@ function parseTokenLabel(label: string): number {
 }
 
 function formatGrowthRatio(ratio: number, lang: StewardLanguage): string {
-	if (ratio <= 0) return lang === "zh" ? "0% (全审)" : "0% (Always)";
+	if (ratio <= 0) return pickLang(lang, { en: "0% (Always)", zh: "0% (全审)" });
 	return `${Math.round(ratio * 100)}%`;
 }
 
@@ -276,9 +263,9 @@ function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): str
 		const spec = cfg.roleModels?.[role];
 		if (spec) pairs.push(`${role}=${spec}`);
 	}
-	if (pairs.length === 0) return lang === "zh" ? "全部默认继承" : "All follow leader/Boss";
+	if (pairs.length === 0) return pickLang(lang, { en: "All follow leader/Boss", zh: "全部默认继承" });
 	if (pairs.length <= 2) return pairs.join(", ");
-	return lang === "zh" ? `已配 ${pairs.length} 项` : `${pairs.length} configured`;
+	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
 function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
@@ -302,9 +289,9 @@ function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): 
 		const lv = cfg.roleThinking?.[role];
 		if (lv) pairs.push(`${role}=${lv}`);
 	}
-	if (pairs.length === 0) return lang === "zh" ? "全部默认继承" : "All follow leader/Boss";
+	if (pairs.length === 0) return pickLang(lang, { en: "All follow leader/Boss", zh: "全部默认继承" });
 	if (pairs.length <= 2) return pairs.join(", ");
-	return lang === "zh" ? `已配 ${pairs.length} 项` : `${pairs.length} configured`;
+	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
 interface NumericSettingSpec {
@@ -575,15 +562,17 @@ class NumericInputSubmenu extends Container {
 		this.onCancel = onCancel;
 
 		const rangeLabel = spec.allowZeroOff
-			? lang === "zh"
-				? `范围：${spec.zeroHint?.zh ?? "0 = 关闭"} 或 ${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`
-				: `Range: ${spec.zeroHint?.en ?? "0 = Off"} or ${spec.min}–${spec.max} (${spec.unitName.en})`
-			: lang === "zh"
-				? `范围：${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`
-				: `Range: ${spec.min}–${spec.max} (${spec.unitName.en})`;
+			? pickLang(lang, {
+				en: `Range: ${spec.zeroHint?.en ?? "0 = Off"} or ${spec.min}–${spec.max} (${spec.unitName.en})`,
+				zh: `范围：${spec.zeroHint?.zh ?? "0 = 关闭"} 或 ${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`,
+			})
+			: pickLang(lang, {
+				en: `Range: ${spec.min}–${spec.max} (${spec.unitName.en})`,
+				zh: `范围：${spec.min}～${spec.max}（单位：${spec.unitName.zh}）`,
+			});
 
-		this.addChild(new Text(paint(theme, "accent", t(lang, spec.title), true), 0, 0));
-		this.addChild(new Text(paint(theme, "muted", t(lang, spec.description)), 0, 0));
+		this.addChild(new Text(paint(theme, "accent", pickLang(lang, spec.title), true), 0, 0));
+		this.addChild(new Text(paint(theme, "muted", pickLang(lang, spec.description)), 0, 0));
 		this.addChild(new Text(paint(theme, "dim", rangeLabel), 0, 0));
 		this.addChild(new Spacer(1));
 
@@ -601,9 +590,10 @@ class NumericInputSubmenu extends Container {
 				paint(
 					theme,
 					"dim",
-					lang === "zh"
-						? "  仅限输入数字 0–9 · ←/→ 移动光标 · Enter 确认 · Esc 返回"
-						: "  Digits 0–9 only · ←/→ cursor · Enter confirm · Esc back",
+					pickLang(lang, {
+						en: "  Digits 0–9 only · ←/→ cursor · Enter confirm · Esc back",
+						zh: "  仅限输入数字 0–9 · ←/→ 移动光标 · Enter 确认 · Esc 返回",
+					}),
 				),
 				0,
 				0,
@@ -615,7 +605,7 @@ class NumericInputSubmenu extends Container {
 		const raw = this.input.getValue().trim();
 		if (!raw || !/^\d+$/.test(raw)) {
 			this.errorText.setText(
-				paint(this.theme, "error", this.lang === "zh" ? "  请输入有效数字" : "  Please enter a valid number"),
+				paint(this.theme, "error", pickLang(this.lang, { en: "  Please enter a valid number", zh: "  请输入有效数字" })),
 			);
 			return;
 		}
@@ -623,12 +613,14 @@ class NumericInputSubmenu extends Container {
 		const valid = (this.spec.allowZeroOff && num === 0) || (num >= this.spec.min && num <= this.spec.max);
 		if (!valid) {
 			const msg = this.spec.allowZeroOff
-				? this.lang === "zh"
-					? `  数值超出范围：须为 0 或 ${this.spec.min}～${this.spec.max}`
-					: `  Out of range: must be 0 or ${this.spec.min}–${this.spec.max}`
-				: this.lang === "zh"
-					? `  数值超出范围：须在 ${this.spec.min}～${this.spec.max} 之间`
-					: `  Out of range: must be between ${this.spec.min} and ${this.spec.max}`;
+				? pickLang(this.lang, {
+					en: `  Out of range: must be 0 or ${this.spec.min}–${this.spec.max}`,
+					zh: `  数值超出范围：须为 0 或 ${this.spec.min}～${this.spec.max}`,
+				})
+				: pickLang(this.lang, {
+					en: `  Out of range: must be between ${this.spec.min} and ${this.spec.max}`,
+					zh: `  数值超出范围：须在 ${this.spec.min}～${this.spec.max} 之间`,
+				});
 			this.errorText.setText(paint(this.theme, "error", msg));
 			return;
 		}
@@ -1008,9 +1000,10 @@ class SearchableSelectSubmenu extends Container {
 				paint(
 					theme,
 					"dim",
-					lang === "zh"
-						? "  直接输入搜索 · ↑↓ 移动 · Enter 选择 · Esc 返回"
-						: "  Type to search · ↑↓ navigate · Enter select · Esc back",
+					pickLang(lang, {
+						en: "  Type to search · ↑↓ navigate · Enter select · Esc back",
+						zh: "  直接输入搜索 · ↑↓ 移动 · Enter 选择 · Esc 返回",
+					}),
 				),
 				0,
 				0,
@@ -1080,9 +1073,9 @@ class RoleModelsSubmenu extends Container {
 			const options: SelectItem[] = [
 				{
 					value: CLEAR_VALUE,
-					label: `${cur === inheritLabel ? "✓ " : "  "}${inheritLabel}${lang === "zh" ? "（清除覆盖）" : " (Clear override)"}`,
+					label: `${cur === inheritLabel ? "✓ " : "  "}${inheritLabel}${pickLang(lang, { en: " (Clear override)", zh: "（清除覆盖）" })}`,
 					description:
-						lang === "zh" ? "移除本层模型覆盖，改由默认继承链决定" : "Clear override and inherit from superior / Boss",
+						pickLang(lang, { en: "Clear override and inherit from superior / Boss", zh: "移除本层模型覆盖，改由默认继承链决定" }),
 				},
 			];
 			const seen = new Set<string>();
@@ -1100,7 +1093,7 @@ class RoleModelsSubmenu extends Container {
 				options.splice(1, 0, {
 					value: cur,
 					label: `✓ ${cur}`,
-					description: lang === "zh" ? "当前已配置" : "Currently configured",
+					description: pickLang(lang, { en: "Currently configured", zh: "当前已配置" }),
 				});
 			}
 			return options;
@@ -1116,19 +1109,22 @@ class RoleModelsSubmenu extends Container {
 				label,
 				description:
 					level === 1
-						? lang === "zh"
-							? "一级部门部长默认模型（未配置时跟随前台 boss 模型）"
-							: "Default model for L1 department managers (inherits Boss when unset)"
-						: lang === "zh"
-							? `${level} 级子部门部长默认模型（未配置时默认继承其直属上级 L${level - 1} 部长模型）`
-							: `Default model for L${level} sub-department managers (inherits their direct leader / L${level - 1} when unset)`,
+						? pickLang(lang, {
+							en: "Default model for L1 department managers (inherits Boss when unset)",
+							zh: "一级部门部长默认模型（未配置时跟随前台 boss 模型）",
+						})
+						: pickLang(lang, {
+							en: `Default model for L${level} sub-department managers (inherits their direct leader / L${level - 1} when unset)`,
+							zh: `${level} 级子部门部长默认模型（未配置时默认继承其直属上级 L${level - 1} 部长模型）`,
+						}),
 				currentValue: current,
 				submenu: (cur, done) =>
 					new SearchableSelectSubmenu(
-						lang === "zh" ? `${label} 默认模型` : `${label} Model`,
-						lang === "zh"
-							? "选择该层级部长默认模型（立刻保存并热生效）"
-							: "Choose default model for this manager tier (saved & applied immediately)",
+						pickLang(lang, { en: `${label} Model`, zh: `${label} 默认模型` }),
+						pickLang(lang, {
+							en: "Choose default model for this manager tier (saved & applied immediately)",
+							zh: "选择该层级部长默认模型（立刻保存并热生效）",
+						}),
 						buildModelOptions(cur, inherit),
 						cur === inherit ? CLEAR_VALUE : cur,
 						lang,
@@ -1147,21 +1143,23 @@ class RoleModelsSubmenu extends Container {
 		const bossInherit = followBossLabel(lang);
 		for (const role of NON_MANAGER_ROLES) {
 			const current = cfg.roleModels?.[role] ?? bossInherit;
-			const label = t(lang, ROLE_LABELS[role]);
+			const label = pickLang(lang, ROLE_LABELS[role]);
 			items.push({
 				id: role,
 				label,
 				description:
-					lang === "zh"
-						? `设置 ${role} 默认模型（清除后跟随前台 boss 当前模型）`
-						: `Default model for ${role} role (inherits Boss model when unset)`,
+					pickLang(lang, {
+						en: `Default model for ${role} role (inherits Boss model when unset)`,
+						zh: `设置 ${role} 默认模型（清除后跟随前台 boss 当前模型）`,
+					}),
 				currentValue: current,
 				submenu: (cur, done) =>
 					new SearchableSelectSubmenu(
-						lang === "zh" ? `${label} 默认模型` : `${label} Model`,
-						lang === "zh"
-							? "选择该角色新派活与重绑时使用的默认模型（立刻保存并热生效）"
-							: "Choose default model for this role (saved & applied immediately)",
+						pickLang(lang, { en: `${label} Model`, zh: `${label} 默认模型` }),
+						pickLang(lang, {
+							en: "Choose default model for this role (saved & applied immediately)",
+							zh: "选择该角色新派活与重绑时使用的默认模型（立刻保存并热生效）",
+						}),
 						buildModelOptions(cur, bossInherit),
 						cur === bossInherit ? CLEAR_VALUE : cur,
 						lang,
@@ -1182,7 +1180,7 @@ class RoleModelsSubmenu extends Container {
 				paint(
 					theme,
 					"accent",
-					lang === "zh" ? "角色与分级部长默认模型（managerModels / roleModels）" : "Role & Manager-Tier Models",
+					pickLang(lang, { en: "Role & Manager-Tier Models", zh: "角色与分级部长默认模型（managerModels / roleModels）" }),
 					true,
 				),
 				0,
@@ -1198,9 +1196,10 @@ class RoleModelsSubmenu extends Container {
 			onDone,
 			{
 				hintText: () =>
-					lang === "zh"
-						? "  ↑↓ 移动 · Enter 选择模型 · Esc 返回"
-						: "  ↑↓ navigate · Enter choose model · Esc back",
+					pickLang(lang, {
+						en: "  ↑↓ navigate · Enter choose model · Esc back",
+						zh: "  ↑↓ 移动 · Enter 选择模型 · Esc 返回",
+					}),
 			},
 		);
 		this.addChild(this.list);
@@ -1236,12 +1235,14 @@ class RoleThinkingSubmenu extends Container {
 				label,
 				description:
 					level === 1
-						? lang === "zh"
-							? `一级部长默认思考强度（“${inherit}”表示清除覆盖）`
-							: `Default thinking level for L1 managers ("${inherit}" clears override)`
-						: lang === "zh"
-							? `${level} 级部长默认思考强度（“${inherit}”表示继承直属上级）`
-							: `Default thinking level for L${level} managers ("${inherit}" inherits direct leader)`,
+						? pickLang(lang, {
+							en: `Default thinking level for L1 managers ("${inherit}" clears override)`,
+							zh: `一级部长默认思考强度（“${inherit}”表示清除覆盖）`,
+						})
+						: pickLang(lang, {
+							en: `Default thinking level for L${level} managers ("${inherit}" inherits direct leader)`,
+							zh: `${level} 级部长默认思考强度（“${inherit}”表示继承直属上级）`,
+						}),
 				currentValue: configuredManagerThinkingForLevel(cfg, level) ?? inherit,
 				values: [inherit, ...THINKING_LEVELS],
 			});
@@ -1251,11 +1252,12 @@ class RoleThinkingSubmenu extends Container {
 		for (const role of NON_MANAGER_ROLES) {
 			items.push({
 				id: role,
-				label: t(lang, ROLE_LABELS[role]),
+				label: pickLang(lang, ROLE_LABELS[role]),
 				description:
-					lang === "zh"
-						? `设置 ${role} 默认思考强度（“${bossInherit}”表示清除覆盖）`
-						: `Default thinking level for ${role} ("${bossInherit}" clears override)`,
+					pickLang(lang, {
+						en: `Default thinking level for ${role} ("${bossInherit}" clears override)`,
+						zh: `设置 ${role} 默认思考强度（“${bossInherit}”表示清除覆盖）`,
+					}),
 				currentValue: cfg.roleThinking?.[role] ?? bossInherit,
 				values: [bossInherit, ...THINKING_LEVELS],
 			});
@@ -1266,7 +1268,7 @@ class RoleThinkingSubmenu extends Container {
 				paint(
 					theme,
 					"accent",
-					lang === "zh" ? "角色与分级部长思考强度（managerThinking / roleThinking）" : "Role & Manager-Tier Thinking",
+					pickLang(lang, { en: "Role & Manager-Tier Thinking", zh: "角色与分级部长思考强度（managerThinking / roleThinking）" }),
 					true,
 				),
 				0,
@@ -1297,9 +1299,10 @@ class RoleThinkingSubmenu extends Container {
 			onDone,
 			{
 				hintText: () =>
-					lang === "zh"
-						? "  ↑↓ 移动 · ←/→ 或 Enter 切换强度 · Esc 返回"
-						: "  ↑↓ navigate · ←/→ or Enter cycle · Esc back",
+					pickLang(lang, {
+						en: "  ↑↓ navigate · ←/→ or Enter cycle · Esc back",
+						zh: "  ↑↓ 移动 · ←/→ 或 Enter 切换强度 · Esc 返回",
+					}),
 			},
 		);
 		this.addChild(this.list);
@@ -1349,11 +1352,12 @@ export class StewardSettingsComponent extends Container {
 			{
 				enableSearch: true,
 				hintText: () =>
-					this.lang === "zh"
-						? "  输入搜索 · ←/→ 调数值/切换 · Enter 数字输入/子菜单 · Esc 关闭"
-						: "  Type to search · ←/→ adjust/cycle · Enter edit/submenu · Esc close",
-				emptyLabel: () => (this.lang === "zh" ? "  暂无可配置项" : "  No settings available"),
-				noMatchLabel: () => (this.lang === "zh" ? "  未找到匹配配置项" : "  No matching settings"),
+					pickLang(this.lang, {
+						en: "  Type to search · ←/→ adjust/cycle · Enter edit/submenu · Esc close",
+						zh: "  输入搜索 · ←/→ 调数值/切换 · Enter 数字输入/子菜单 · Esc 关闭",
+					}),
+				emptyLabel: () => (pickLang(this.lang, { en: "  No settings available", zh: "  暂无可配置项" })),
+				noMatchLabel: () => (pickLang(this.lang, { en: "  No matching settings", zh: "  未找到匹配配置项" })),
 				onAdjust: (id, delta) => this.handleNumericStep(id, delta),
 			},
 		);
@@ -1366,8 +1370,8 @@ export class StewardSettingsComponent extends Container {
 	}
 
 	private renderHeader(): string {
-		const title = paint(this.theme, "accent", this.lang === "zh" ? "Steward 设置" : "Steward Settings", true);
-		const prefix = this.lang === "zh" ? "写入目标：" : "Target: ";
+		const title = paint(this.theme, "accent", pickLang(this.lang, { en: "Steward Settings", zh: "Steward 设置" }), true);
+		const prefix = pickLang(this.lang, { en: "Target: ", zh: "写入目标：" });
 		const target = paint(this.theme, "muted", `${prefix}${this.bridge.describeScope(this.scope, this.lang)}`);
 		return `  ${title}  ·  ${target}`;
 	}
@@ -1376,9 +1380,10 @@ export class StewardSettingsComponent extends Container {
 		return paint(
 			this.theme,
 			"dim",
-			this.lang === "zh"
-				? "  所有修改即时保存并热生效（运行中成员不打断，下次派活自动生效）"
-				: "  Changes save & hot-apply immediately (active tasks uninterrupted; synced on next turn)",
+			pickLang(this.lang, {
+				en: "  Changes save & hot-apply immediately (active tasks uninterrupted; synced on next turn)",
+				zh: "  所有修改即时保存并热生效（运行中成员不打断，下次派活自动生效）",
+			}),
 		);
 	}
 
@@ -1416,8 +1421,8 @@ export class StewardSettingsComponent extends Container {
 	private buildNumericItem(spec: NumericSettingSpec, cfg: StewardConfig): SettingItem {
 		return {
 			id: spec.id,
-			label: t(this.lang, spec.title),
-			description: t(this.lang, spec.description),
+			label: pickLang(this.lang, spec.title),
+			description: pickLang(this.lang, spec.description),
 			currentValue: spec.formatDisplay(cfg, this.lang),
 			submenu: (_cur, done) =>
 				new NumericInputSubmenu(
@@ -1443,31 +1448,34 @@ export class StewardSettingsComponent extends Container {
 		return [
 			{
 				id: "scope",
-				label: lang === "zh" ? "配置保存层级" : "Config Save Scope",
+				label: pickLang(lang, { en: "Config Save Scope", zh: "配置保存层级" }),
 				description:
-					lang === "zh"
-						? "决定本次修改写入哪个 config.json（读取始终按 全局 → 项目 → 团队 三层合并）"
-						: "Choose which config.json receives edits (reads always merge Global → Project → Team)",
+					pickLang(lang, {
+						en: "Choose which config.json receives edits (reads always merge Global → Project → Team)",
+						zh: "决定本次修改写入哪个 config.json（读取始终按 全局 → 项目 → 团队 三层合并）",
+					}),
 				currentValue: scopeDisplayLabel(this.scope, lang),
 				values: scopeValues,
 			},
 			{
 				id: "language",
-				label: lang === "zh" ? "项目主体语言" : "Project Language",
+				label: pickLang(lang, { en: "Project Language", zh: "项目主体语言" }),
 				description:
-					lang === "zh"
-						? "切换项目主体语言（en 默认英文 / zh 中文，设置面板与 CLI 即时切换）"
-						: "Switch project primary language (en = English default, zh = Chinese; applies live)",
+					pickLang(lang, {
+						en: "Switch project primary language (en = English default, zh = Chinese; applies live)",
+						zh: "切换项目主体语言（en 默认英文 / zh 中文，设置面板与 CLI 即时切换）",
+					}),
 				currentValue: languageDisplayLabel(cfg.language),
 				values: [languageDisplayLabel("en"), languageDisplayLabel("zh")],
 			},
 			{
 				id: "memberCompaction.bili",
-				label: lang === "zh" ? "员工启用 Bili 扩展" : "Member Bili Extension",
+				label: pickLang(lang, { en: "Member Bili Extension", zh: "员工启用 Bili 扩展" }),
 				description:
-					lang === "zh"
-						? "true：用户已安装 billion-context 时自动引入；false：仅 Boss 保留，员工改由 Pi 原生压缩接管"
-						: "true: load installed billion-context for members; false: Boss only, members use native Pi compaction",
+					pickLang(lang, {
+						en: "true: load installed billion-context for members; false: Boss only, members use native Pi compaction",
+						zh: "true：用户已安装 billion-context 时自动引入；false：仅 Boss 保留，员工改由 Pi 原生压缩接管",
+					}),
 				currentValue: cfg.memberCompaction.bili ? "true" : "false",
 				values: ["true", "false"],
 			},
@@ -1476,41 +1484,45 @@ export class StewardSettingsComponent extends Container {
 			numeric("cloneInlineTokenLimit"),
 			{
 				id: "bossDelivery",
-				label: lang === "zh" ? "Boss 回执投递方式" : "Boss Receipt Delivery",
+				label: pickLang(lang, { en: "Boss Receipt Delivery", zh: "Boss 回执投递方式" }),
 				description:
-					lang === "zh"
-						? "auto：正常完工排队、失败/阻塞立刻插入；steer：全部立刻插入；queue：全部等本轮结束再给"
-						: "auto: queue completions, steer failures/blockers; steer: interrupt immediately; queue: wait for turn end",
+					pickLang(lang, {
+						en: "auto: queue completions, steer failures/blockers; steer: interrupt immediately; queue: wait for turn end",
+						zh: "auto：正常完工排队、失败/阻塞立刻插入；steer：全部立刻插入；queue：全部等本轮结束再给",
+					}),
 				currentValue: cfg.bossDelivery,
 				values: ["auto", "steer", "queue"],
 			},
 			{
 				id: "codemode",
-				label: lang === "zh" ? "全员 Codemode 沙箱" : "Codemode Sandbox",
+				label: pickLang(lang, { en: "Codemode Sandbox", zh: "全员 Codemode 沙箱" }),
 				description:
-					lang === "zh"
-						? "为前台 Boss 与全体员工开启 Pi codemode 沙箱脚本工具（Boss 当场热开关，员工下次派活同步）"
-						: "Enable Pi codemode sandbox script tool for Boss and all members (hot-toggled for Boss)",
+					pickLang(lang, {
+						en: "Enable Pi codemode sandbox script tool for Boss and all members (hot-toggled for Boss)",
+						zh: "为前台 Boss 与全体员工开启 Pi codemode 沙箱脚本工具（Boss 当场热开关，员工下次派活同步）",
+					}),
 				currentValue: cfg.codemode ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
 				id: "readonlySandbox",
-				label: lang === "zh" ? "只读角色 bwrap 沙箱" : "Read-Only bwrap Sandbox",
+				label: pickLang(lang, { en: "Read-Only bwrap Sandbox", zh: "只读角色 bwrap 沙箱" }),
 				description:
-					lang === "zh"
-						? "Linux + bwrap 可用时对 reviewer 等只读角色的 bash 套内核只读挂载"
-						: "Mount repository read-only via Linux bubblewrap for reviewer / read-only tasks when available",
+					pickLang(lang, {
+						en: "Mount repository read-only via Linux bubblewrap for reviewer / read-only tasks when available",
+						zh: "Linux + bwrap 可用时对 reviewer 等只读角色的 bash 套内核只读挂载",
+					}),
 				currentValue: cfg.readonlySandbox ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
 				id: "roleModels",
-				label: lang === "zh" ? "角色与分级部长模型" : "Role & Manager Models",
+				label: pickLang(lang, { en: "Role & Manager Models", zh: "角色与分级部长模型" }),
 				description:
-					lang === "zh"
-						? "按部门层级单独配置各级部长模型（默认继承直属上级）及 worker / reviewer / planner 默认模型"
-						: "Configure per-level Manager models (L1..Ln inherit direct leader) and Worker / Reviewer / Planner models",
+					pickLang(lang, {
+						en: "Configure per-level Manager models (L1..Ln inherit direct leader) and Worker / Reviewer / Planner models",
+						zh: "按部门层级单独配置各级部长模型（默认继承直属上级）及 worker / reviewer / planner 默认模型",
+					}),
 				currentValue: summarizeModelOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleModelsSubmenu(
@@ -1529,11 +1541,12 @@ export class StewardSettingsComponent extends Container {
 			},
 			{
 				id: "roleThinking",
-				label: lang === "zh" ? "角色与分级部长思考强度" : "Role & Manager Thinking",
+				label: pickLang(lang, { en: "Role & Manager Thinking", zh: "角色与分级部长思考强度" }),
 				description:
-					lang === "zh"
-						? "按部门层级单独配置各级部长思考强度（默认继承直属上级）及 worker / reviewer / planner 思考强度"
-						: "Configure per-level Manager thinking (L1..Ln inherit direct leader) and Worker / Reviewer / Planner thinking",
+					pickLang(lang, {
+						en: "Configure per-level Manager thinking (L1..Ln inherit direct leader) and Worker / Reviewer / Planner thinking",
+						zh: "按部门层级单独配置各级部长思考强度（默认继承直属上级）及 worker / reviewer / planner 思考强度",
+					}),
 				currentValue: summarizeThinkingOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleThinkingSubmenu(
@@ -1560,21 +1573,23 @@ export class StewardSettingsComponent extends Container {
 			numeric("maxTaskDurationMs"),
 			{
 				id: "view.motion",
-				label: lang === "zh" ? "视图消息飞行动画" : "View Message Animation",
+				label: pickLang(lang, { en: "View Message Animation", zh: "视图消息飞行动画" }),
 				description:
-					lang === "zh"
-						? "/steward view 消息箭头飞行动画（off 时直接出现 1 秒后消失）"
-						: "Animated message arrows in /steward view (off shows static arrow for 1s)",
+					pickLang(lang, {
+						en: "Animated message arrows in /steward view (off shows static arrow for 1s)",
+						zh: "/steward view 消息箭头飞行动画（off 时直接出现 1 秒后消失）",
+					}),
 				currentValue: cfg.view?.motion ?? "on",
 				values: ["on", "off"],
 			},
 			{
 				id: "view.ascii",
-				label: lang === "zh" ? "视图纯 ASCII 模式" : "View Pure ASCII Mode",
+				label: pickLang(lang, { en: "View Pure ASCII Mode", zh: "视图纯 ASCII 模式" }),
 				description:
-					lang === "zh"
-						? "/steward view 强制使用纯 ASCII 符号（兼容字体不全终端）"
-						: "Force pure ASCII glyphs in /steward view for terminals without Unicode box-drawing fonts",
+					pickLang(lang, {
+						en: "Force pure ASCII glyphs in /steward view for terminals without Unicode box-drawing fonts",
+						zh: "/steward view 强制使用纯 ASCII 符号（兼容字体不全终端）",
+					}),
 				currentValue: cfg.view?.ascii ? "true" : "false",
 				values: ["false", "true"],
 			},
@@ -1608,9 +1623,10 @@ export class StewardSettingsComponent extends Container {
 					this.headerText.setText(this.renderHeader());
 					this.setStatus(
 						true,
-						this.lang === "zh"
-							? `保存层级切换为：${this.bridge.describeScope(this.scope, this.lang)}`
-							: `Save scope switched to: ${this.bridge.describeScope(this.scope, this.lang)}`,
+						pickLang(this.lang, {
+							en: `Save scope switched to: ${this.bridge.describeScope(this.scope, this.lang)}`,
+							zh: `保存层级切换为：${this.bridge.describeScope(this.scope, this.lang)}`,
+						}),
 					);
 				}
 				return;
@@ -1690,9 +1706,10 @@ export function parseSettingCliAssignment(
 		return {
 			ok: false,
 			message:
-				lang === "zh"
-					? "用法：/steward settings set <key> <value> [--global|--project|--team]"
-					: "Usage: /steward settings set <key> <value> [--global|--project|--team]",
+				pickLang(lang, {
+					en: "Usage: /steward settings set <key> <value> [--global|--project|--team]",
+					zh: "用法：/steward settings set <key> <value> [--global|--project|--team]",
+				}),
 		};
 	}
 
@@ -1708,14 +1725,14 @@ export function parseSettingCliAssignment(
 			}
 			return {
 				ok: false,
-				message: lang === "zh" ? "language 仅支持 en | zh" : "language must be en | zh",
+				message: pickLang(lang, { en: "language must be en | zh", zh: "language 仅支持 en | zh" }),
 			};
 		}
 		case "bossDelivery": {
 			if (val !== "auto" && val !== "steer" && val !== "queue") {
 				return {
 					ok: false,
-					message: lang === "zh" ? "bossDelivery 仅支持 auto | steer | queue" : "bossDelivery must be auto | steer | queue",
+					message: pickLang(lang, { en: "bossDelivery must be auto | steer | queue", zh: "bossDelivery 仅支持 auto | steer | queue" }),
 				};
 			}
 			return { ok: true, patch: { bossDelivery: val }, display: `bossDelivery = ${val}` };
@@ -1724,7 +1741,7 @@ export function parseSettingCliAssignment(
 		case "readonlySandbox": {
 			const b = parseBoolArg(val);
 			if (b === undefined) {
-				return { ok: false, message: lang === "zh" ? `${key} 仅支持 true | false` : `${key} must be true | false` };
+				return { ok: false, message: pickLang(lang, { en: `${key} must be true | false`, zh: `${key} 仅支持 true | false` }) };
 			}
 			return { ok: true, patch: { [key]: b }, display: `${key} = ${b}` };
 		}
@@ -1734,7 +1751,7 @@ export function parseSettingCliAssignment(
 			if (b === undefined) {
 				return {
 					ok: false,
-					message: lang === "zh" ? "memberCompaction.bili 仅支持 true | false" : "memberCompaction.bili must be true | false",
+					message: pickLang(lang, { en: "memberCompaction.bili must be true | false", zh: "memberCompaction.bili 仅支持 true | false" }),
 				};
 			}
 			return { ok: true, patch: { memberCompaction: { bili: b } }, display: `memberCompaction.bili = ${b}` };
@@ -1754,9 +1771,10 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）"
-							: "memberCompaction.triggerRatio must be 0 (off) or 0.1–0.99 (e.g. 70%)",
+						pickLang(lang, {
+							en: "memberCompaction.triggerRatio must be 0 (off) or 0.1–0.99 (e.g. 70%)",
+							zh: "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）",
+						}),
 				};
 			}
 			return {
@@ -1780,9 +1798,10 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? "memberCompaction.maxTokens 必须 ≥ 10000（支持 140k 写法），或传 0/clear 清除"
-							: "memberCompaction.maxTokens must be >= 10000 (supports e.g. 140k), or 0/clear to unset",
+						pickLang(lang, {
+							en: "memberCompaction.maxTokens must be >= 10000 (supports e.g. 140k), or 0/clear to unset",
+							zh: "memberCompaction.maxTokens 必须 ≥ 10000（支持 140k 写法），或传 0/clear 清除",
+						}),
 				};
 			}
 			return {
@@ -1797,9 +1816,10 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? "cloneInlineTokenLimit 必须 ≥ 1000（支持 50k 写法）"
-							: "cloneInlineTokenLimit must be >= 1000 (supports e.g. 50k)",
+						pickLang(lang, {
+							en: "cloneInlineTokenLimit must be >= 1000 (supports e.g. 50k)",
+							zh: "cloneInlineTokenLimit 必须 ≥ 1000（支持 50k 写法）",
+						}),
 				};
 			}
 			return {
@@ -1816,7 +1836,7 @@ export function parseSettingCliAssignment(
 			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1) {
 				return {
 					ok: false,
-					message: lang === "zh" ? `${key} 必须为 ≥ 1 的整数` : `${key} must be an integer >= 1`,
+					message: pickLang(lang, { en: `${key} must be an integer >= 1`, zh: `${key} 必须为 ≥ 1 的整数` }),
 				};
 			}
 			return { ok: true, patch: { [key]: num }, display: `${key} = ${num}` };
@@ -1835,9 +1855,10 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? "directSpanRemindThreshold 必须为 ≥ 0 的整数（0 或 off 表示关闭提醒）"
-							: "directSpanRemindThreshold must be an integer >= 0 (0 or off disables reminders)",
+						pickLang(lang, {
+							en: "directSpanRemindThreshold must be an integer >= 0 (0 or off disables reminders)",
+							zh: "directSpanRemindThreshold 必须为 ≥ 0 的整数（0 或 off 表示关闭提醒）",
+						}),
 				};
 			}
 			return {
@@ -1853,9 +1874,10 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? "growthApprovalThreshold 必须为 ≥ 0 的数字或百分比（如 0.3 / 30%）"
-							: "growthApprovalThreshold must be a number or percentage >= 0 (e.g. 0.3 / 30%)",
+						pickLang(lang, {
+							en: "growthApprovalThreshold must be a number or percentage >= 0 (e.g. 0.3 / 30%)",
+							zh: "growthApprovalThreshold 必须为 ≥ 0 的数字或百分比（如 0.3 / 30%）",
+						}),
 				};
 			}
 			return {
@@ -1870,7 +1892,7 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh" ? "stallTimeoutMs 必须 ≥ 1（支持 120s / 2m 写法）" : "stallTimeoutMs must be >= 1 (e.g. 120s / 2m)",
+						pickLang(lang, { en: "stallTimeoutMs must be >= 1 (e.g. 120s / 2m)", zh: "stallTimeoutMs 必须 ≥ 1（支持 120s / 2m 写法）" }),
 				};
 			}
 			return { ok: true, patch: { stallTimeoutMs: ms }, display: `stallTimeoutMs = ${formatDurationMs(ms, "120s")}` };
@@ -1882,23 +1904,24 @@ export function parseSettingCliAssignment(
 				return {
 					ok: false,
 					message:
-						lang === "zh"
-							? `${key} 必须 ≥ 0（支持 15m / 900s / 0 写法）`
-							: `${key} must be >= 0 (supports e.g. 15m / 900s / 0)`,
+						pickLang(lang, {
+							en: `${key} must be >= 0 (supports e.g. 15m / 900s / 0)`,
+							zh: `${key} 必须 ≥ 0（支持 15m / 900s / 0 写法）`,
+						}),
 				};
 			}
 			return { ok: true, patch: { [key]: ms }, display: `${key} = ${formatDurationMs(ms, "0")}` };
 		}
 		case "view.motion": {
 			if (val !== "on" && val !== "off") {
-				return { ok: false, message: lang === "zh" ? "view.motion 仅支持 on | off" : "view.motion must be on | off" };
+				return { ok: false, message: pickLang(lang, { en: "view.motion must be on | off", zh: "view.motion 仅支持 on | off" }) };
 			}
 			return { ok: true, patch: { view: { motion: val } }, display: `view.motion = ${val}` };
 		}
 		case "view.ascii": {
 			const b = parseBoolArg(val);
 			if (b === undefined) {
-				return { ok: false, message: lang === "zh" ? "view.ascii 仅支持 true | false" : "view.ascii must be true | false" };
+				return { ok: false, message: pickLang(lang, { en: "view.ascii must be true | false", zh: "view.ascii 仅支持 true | false" }) };
 			}
 			return { ok: true, patch: { view: { ascii: b } }, display: `view.ascii = ${b}` };
 		}
@@ -1909,9 +1932,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `非法部长层级「${levelStr}」，须为正整数（如 managerModels.1 / managerModels.2）`
-								: `Invalid manager level "${levelStr}" (must be a positive integer like managerModels.1 / managerModels.2)`,
+							pickLang(lang, {
+								en: `Invalid manager level "${levelStr}" (must be a positive integer like managerModels.1 / managerModels.2)`,
+								zh: `非法部长层级「${levelStr}」，须为正整数（如 managerModels.1 / managerModels.2）`,
+							}),
 					};
 				}
 				const level = Number(levelStr);
@@ -1938,9 +1962,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `非法部长层级「${levelStr}」，须为正整数（如 managerThinking.1 / managerThinking.2）`
-								: `Invalid manager level "${levelStr}" (must be a positive integer like managerThinking.1 / managerThinking.2)`,
+							pickLang(lang, {
+								en: `Invalid manager level "${levelStr}" (must be a positive integer like managerThinking.1 / managerThinking.2)`,
+								zh: `非法部长层级「${levelStr}」，须为正整数（如 managerThinking.1 / managerThinking.2）`,
+							}),
 					};
 				}
 				const level = Number(levelStr);
@@ -1959,9 +1984,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`
-								: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+							pickLang(lang, {
+								en: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+								zh: `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`,
+							}),
 					};
 				}
 				return {
@@ -1976,9 +2002,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`
-								: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+							pickLang(lang, {
+								en: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+								zh: `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`,
+							}),
 					};
 				}
 				const lower = val.toLowerCase();
@@ -2000,9 +2027,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`
-								: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+							pickLang(lang, {
+								en: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+								zh: `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`,
+							}),
 					};
 				}
 				const lower = val.toLowerCase();
@@ -2020,9 +2048,10 @@ export function parseSettingCliAssignment(
 					return {
 						ok: false,
 						message:
-							lang === "zh"
-								? `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`
-								: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+							pickLang(lang, {
+								en: `Invalid thinking level "${val}". Supported: ${THINKING_LEVELS.join(" / ")} or clear`,
+								zh: `非法思考强度「${val}」，仅支持 ${THINKING_LEVELS.join(" / ")} 或 clear`,
+							}),
 					};
 				}
 				return { ok: true, patch: { roleThinking: { [role]: lower } }, display: `roleThinking.${role} = ${lower}` };
@@ -2032,9 +2061,10 @@ export function parseSettingCliAssignment(
 			return {
 				ok: false,
 				message:
-					lang === "zh"
-						? `未知配置项「${key}」。支持：${supportedList}`
-						: `Unknown setting "${key}". Supported: ${supportedList}`,
+					pickLang(lang, {
+						en: `Unknown setting "${key}". Supported: ${supportedList}`,
+						zh: `未知配置项「${key}」。支持：${supportedList}`,
+					}),
 			};
 		}
 	}
@@ -2044,13 +2074,15 @@ export function parseSettingCliAssignment(
 export function formatSettingsSummary(cfg: StewardConfig, configPath: string): string {
 	const lang = cfg.language ?? "en";
 	const header =
-		lang === "zh"
-			? `Steward 当前生效配置（默认写入：${configPath}）`
-			: `Steward Active Settings (default write target: ${configPath})`;
+		pickLang(lang, {
+			en: `Steward Active Settings (default write target: ${configPath})`,
+			zh: `Steward 当前生效配置（默认写入：${configPath}）`,
+		});
 	const footer =
-		lang === "zh"
-			? "快捷修改：/steward settings set <key> <value> [--global|--project|--team]"
-			: "Quick set: /steward settings set <key> <value> [--global|--project|--team]";
+		pickLang(lang, {
+			en: "Quick set: /steward settings set <key> <value> [--global|--project|--team]",
+			zh: "快捷修改：/steward settings set <key> <value> [--global|--project|--team]",
+		});
 	return [
 		header,
 		`  language                        ${languageDisplayLabel(lang)}`,
