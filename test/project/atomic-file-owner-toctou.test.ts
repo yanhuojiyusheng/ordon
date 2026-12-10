@@ -39,31 +39,31 @@ afterEach(() => {
 	fsRace.triggered = 0;
 });
 
-it("atomic-file：EEXIST 后占位 tmp 已被并发方清掉（lstat 撞 ENOENT）时仍降级到私有名写成功", async () => {
+it("atomic-file: still degrades to a private name and writes successfully when the concurrent party clears the placeholder tmp after EEXIST (lstat hits ENOENT)", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
 	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-toctou-"));
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
 		// The concurrent party holds a same-name tmp: a real regular file (the old code's hook would delete it before lstat, so this is only the "was once occupied" scene).
-		writeFileSync(tmp, "并发方的占位");
+		writeFileSync(tmp, "concurrent placeholder");
 		fsRace.vanishOnEexist = tmp;
 
 		replaceFileAtomic(tmp, target, (ownedTmp) => {
-			expect(ownedTmp, "占位消失后必须降级到私有随机名，不能接管已消失的原路径").not.toBe(tmp);
-			expect(ownedTmp.startsWith(`${tmp}.`), `降级名应为 tmp 的私有随机名：${ownedTmp}`).toBeTruthy();
-			writeFileSync(ownedTmp, "竞态恢复后的正文", "utf8");
+			expect(ownedTmp, "must degrade to a private random name after the placeholder disappears, not take over the vanished original path").not.toBe(tmp);
+			expect(ownedTmp.startsWith(`${tmp}.`), `degraded name should be a private random name derived from tmp: ${ownedTmp}`).toBeTruthy();
+			writeFileSync(ownedTmp, "body after race recovery", "utf8");
 		});
 
-		expect(fsRace.triggered, "用例必须真的撞到 EEXIST 竞态").toBe(1);
-		expect(readFileSync(target, "utf8"), "竞态恢复后目标仍要原子落盘").toBe("竞态恢复后的正文");
-		expect(readdirSync(dir), "只允许保留目标文件，不得残留本次私有 tmp").toEqual(["ledger.json"]);
+		expect(fsRace.triggered, "the case must actually hit the EEXIST race").toBe(1);
+		expect(readFileSync(target, "utf8"), "the target must still be written atomically after race recovery").toBe("body after race recovery");
+		expect(readdirSync(dir), "only the target file may remain; no private tmp from this run").toEqual(["ledger.json"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("atomic-file：同名 tmp 被目录占住时仍按写盘失败抛出，不接管也不清理占位", async () => {
+it("atomic-file: throws a write failure when the same-name tmp is occupied by a directory, without taking it over or cleaning it up", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
 	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-dirtmp-"));
 	try {
@@ -73,41 +73,41 @@ it("atomic-file：同名 tmp 被目录占住时仍按写盘失败抛出，不接
 		let failed: unknown;
 		try {
 			replaceFileAtomic(tmp, target, () => {
-				throw new Error("不应进入写回调");
+				throw new Error("must not enter the write callback");
 			});
 		} catch (error) {
 			failed = error;
 		}
-		expect(failed, "目录占位不是崩溃残留，必须按写盘失败抛出").toBeTruthy();
-		expect((failed as NodeJS.ErrnoException).code, "应保留原始 EEXIST 语义").toBe("EEXIST");
-		expect(readdirSync(dir), "目录占位与目标都不得被改动").toEqual(["ledger.json.tmp"]);
-		expect(readdirSync(tmp), "目录占位内容不得被改动").toEqual([]);
+		expect(failed, "a directory placeholder is not crash residue; it must throw as a write failure").toBeTruthy();
+		expect((failed as NodeJS.ErrnoException).code, "should preserve the original EEXIST semantics").toBe("EEXIST");
+		expect(readdirSync(dir), "neither the directory placeholder nor the target may be modified").toEqual(["ledger.json.tmp"]);
+		expect(readdirSync(tmp), "the directory placeholder contents must not be modified").toEqual([]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("atomic-file：同名 tmp 被符号链接占住时仍拒写，链接本身原样保留", async () => {
+it("atomic-file: refuses to write when the same-name tmp is occupied by a symlink, preserving the link as-is", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
 	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-linktmp-"));
 	try {
 		const target = join(dir, "ledger.json");
 		const decoy = join(dir, "decoy.json");
 		const tmp = join(dir, "ledger.json.tmp");
-		writeFileSync(decoy, "诱饵文件", "utf8");
+		writeFileSync(decoy, "decoy file", "utf8");
 		symlinkSync(decoy, tmp);
 		let failed: unknown;
 		try {
 			replaceFileAtomic(tmp, target, () => {
-				throw new Error("不应进入写回调");
+				throw new Error("must not enter the write callback");
 			});
 		} catch (error) {
 			failed = error;
 		}
-		expect(failed, "符号链接占位必须按写盘失败抛出").toBeTruthy();
-		expect((failed as NodeJS.ErrnoException).code, "应保留原始 EEXIST 语义").toBe("EEXIST");
-		expect(readFileSync(decoy, "utf8"), "软链目标不得被写入或删除").toBe("诱饵文件");
-		expect(readdirSync(dir).sort(), "软链占位本身必须保留").toEqual(["decoy.json", "ledger.json.tmp"]);
+		expect(failed, "a symlink placeholder must throw as a write failure").toBeTruthy();
+		expect((failed as NodeJS.ErrnoException).code, "should preserve the original EEXIST semantics").toBe("EEXIST");
+		expect(readFileSync(decoy, "utf8"), "the symlink target must not be written or deleted").toBe("decoy file");
+		expect(readdirSync(dir).sort(), "the symlink placeholder itself must be preserved").toEqual(["decoy.json", "ledger.json.tmp"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

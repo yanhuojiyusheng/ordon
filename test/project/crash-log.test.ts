@@ -48,7 +48,7 @@ interface RackHandle {
 	spawnedNames: string[];
 }
 
-it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转并容错不抛", () => {
+it("crash-log: appendCrashLog writes structured crash records, rotates when over the limit, and fails gracefully without throwing", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-"));
 	const file = join(dir, "logs", "crash.log");
 	try {
@@ -68,7 +68,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		);
 		expect(
 			written === file && existsSync(file),
-			"首次写入应自动建目录并落盘 crash.log",
+			"the first write should create the directory automatically and persist crash.log",
 		).toBeTruthy();
 		const content = readFileSync(file, "utf8");
 		expect(
@@ -78,7 +78,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 				content.includes("members: m_fix, w1") &&
 				content.includes("exit: code=1 signal=null") &&
 				content.includes("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
-			`崩溃日志格式缺关键字段：\n${content}`,
+			`crash log format is missing key fields:\n${content}`,
 		).toBeTruthy();
 
 		// Trigger rotation (maxBytes=400: by the second write the file already exceeds 400, or write a large detail then one more line).
@@ -96,12 +96,12 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		);
 		expect(
 			existsSync(`${file}.1`),
-			"超出上限后应轮转出 crash.log.1",
+			"should rotate out crash.log.1 after exceeding the limit",
 		).toBeTruthy();
 		expect(
 			readFileSync(file, "utf8").includes("after-rotate") &&
 				readFileSync(file, "utf8").includes("Error: boom"),
-			"新文件应记录轮转后的崩溃与堆栈",
+			"the new file should record the post-rotation crash and stack",
 		).toBeTruthy();
 
 		// R-14: rotation's stat/rename/append must hold one short lock throughout; when the other process holds it,
@@ -115,14 +115,14 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 				{ source: "lock-busy", summary: "busy-entry" },
 				{ path: file, maxBytes: 400 },
 			);
-			expect(busy, "锁忙时仍应返回写入路径").toBe(file);
+			expect(busy, "should still return the written path when the lock is busy").toBe(file);
 			expect(
 				readFileSync(`${file}.1`, "utf8"),
-				"锁忙时不得轮转覆盖 .1 历史备份",
+				"must not rotate over the .1 historical backup while the lock is busy",
 			).toBe("OLDER\n");
 			expect(
 				readFileSync(file, "utf8").includes("busy-entry"),
-				"锁忙退化路径不得丢弃本条日志",
+				"the lock-busy degradation path must not drop this log entry",
 			).toBeTruthy();
 		} finally {
 			held.close();
@@ -134,7 +134,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		expect(
 			readFileSync(`${file}.1`, "utf8").includes("busy-entry") &&
 				readFileSync(file, "utf8").includes("after-unlock"),
-			"释放锁后应恢复轮转并保留上一轮主文件内容",
+			"should resume rotation after the lock is released and keep the previous main file contents",
 		).toBeTruthy();
 
 		// R-19: both cut points of detail's head+tail clipping can split a surrogate pair, and utf8 serialisation turns a lone surrogate into U+FFFD,
@@ -151,7 +151,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			wellFormed(clipped) &&
 				!clipped.includes("\uFFFD") &&
 				clipped.includes("... [3682 chars omitted] ..."),
-			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变（默认 en）",
+			"head+tail clipping must not split a surrogate pair, and the elision count and middle marker stay unchanged (en by default)",
 		).toBeTruthy();
 
 		// Legacy-compat surface: with an explicit lang="zh" the elision marker keeps the old Chinese copy verbatim.
@@ -163,7 +163,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		const clippedZh = readFileSync(clipZhFile, "utf8");
 		expect(
 			wellFormed(clippedZh) && !clippedZh.includes("\uFFFD") && clippedZh.includes("... [省略 3682 字符] ..."),
-			"lang=zh 时省略标记应与迁移前中文逐字一致",
+			"with lang=zh the elision marker must match the pre-migration Chinese copy verbatim",
 		).toBeTruthy();
 
 		// R-20: when the lock path itself is unusable (a directory / leftover non-sqlite content) not a single log entry may be lost,
@@ -177,7 +177,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		expect(
 			dirLockWritten === dirLockFile &&
 				readFileSync(dirLockFile, "utf8").includes("dir-lock-entry"),
-			"锁路径是目录时应降级为无锁追加并照常落盘",
+			"should degrade to an unlocked append and persist normally when the lock path is a directory",
 		).toBeTruthy();
 
 		const garbageLockFile = join(dir, "logs", "lock-garbage.log");
@@ -189,7 +189,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		expect(
 			garbageWritten === garbageLockFile &&
 				readFileSync(garbageLockFile, "utf8").includes("garbage-lock-entry"),
-			"锁文件残留非 sqlite 内容时应降级为无锁追加并照常落盘",
+			"should degrade to an unlocked append and persist normally when the lock file holds non-sqlite content",
 		).toBeTruthy();
 
 		// R-20 closure: when the main file itself is a directory the append must throw (the budget defaults to 2 MiB so a dir's size
@@ -201,7 +201,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 				{ source: "dir-as-log", summary: "must-fail" },
 				{ path: dirAsLog },
 			),
-			"主文件是目录时 appendCrashLog 必须返回 undefined，不得误报成功",
+			"appendCrashLog must return undefined when the main file is a directory, never reporting false success",
 		).toBe(undefined);
 
 		// An unwritable path (parent is a regular file) must silently return undefined and never throw into a second crash.
@@ -211,13 +211,13 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			{ source: "test", summary: "should-not-throw" },
 			{ path: join(blocker, "crash.log") },
 		);
-		expect(silent, "不可写路径应静默降级返回 undefined").toBe(undefined);
+		expect(silent, "an unwritable path should silently degrade and return undefined").toBe(undefined);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs 支持查看与清空", async () => {
+it("crash-log: extractErrorHeadline accurately extracts the first error line, and /steward logs supports viewing and clearing", async () => {
 	const { runStewardCommand } = __load0;
 	const sampleStderr = [
 		"file:///home/user/pi-steward/src/extension/retention.ts:80",
@@ -232,9 +232,9 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 	const headline = extractErrorHeadline(sampleStderr);
 	expect(
 		headline?.startsWith("SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]:"),
-		`应精准抽取 SyntaxError 首行，实际：${headline}`,
+		`should accurately extract the SyntaxError first line, actual: ${headline}`,
 	).toBeTruthy();
-	expect(extractErrorHeadline("   \n  "), "空 stderr 应返回 undefined").toBe(
+	expect(extractErrorHeadline("   \n  "), "empty stderr should return undefined").toBe(
 		undefined,
 	);
 	// Cross-file regression: the leaderboard digest and the crash log's first line share report.ts's clipText, so a cut inside a surrogate pair must not leave half an emoji.
@@ -244,7 +244,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 		wideHeadline.length <= 180 &&
 			wellFormed(wideHeadline) &&
 			wideHeadline.endsWith("…"),
-		`崩溃首行按预算截断时不得劈半个 emoji，实际：${JSON.stringify(wideHeadline)}`,
+		`the crash first line must not split an emoji when truncated to budget, actual: ${JSON.stringify(wideHeadline)}`,
 	).toBeTruthy();
 
 	// Point the crash log at a temp file through an env var to verify /steward logs viewing and /steward logs clear.
@@ -253,7 +253,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 	const prevEnv = process.env.PI_STEWARD_CRASH_LOG;
 	process.env.PI_STEWARD_CRASH_LOG = logPath;
 	try {
-		expect(globalCrashLogPath(), "PI_STEWARD_CRASH_LOG 应覆盖全局路径").toBe(
+		expect(globalCrashLogPath(), "PI_STEWARD_CRASH_LOG should override the global path").toBe(
 			logPath,
 		);
 		const notices: { text: string; level?: string }[] = [];
@@ -275,7 +275,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 		expect(
 			notices.at(-1)?.text.includes("No crash log yet") &&
 				notices.at(-1)?.text.includes(logPath),
-			`无日志时应提示路径：${notices.at(-1)?.text}`,
+			`should mention the path when there is no log: ${notices.at(-1)?.text}`,
 		).toBeTruthy();
 
 		appendCrashLog({
@@ -285,22 +285,22 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 		});
 		expect(
 			readCrashLogTail(20).text.includes("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
-			"readCrashLogTail 应读出最新崩溃记录",
+			"readCrashLogTail should read the latest crash record",
 		).toBeTruthy();
 
 		await runStewardCommand("logs 30", deps);
 		expect(
 			notices.at(-1)?.text.includes("demo crash") &&
 				notices.at(-1)?.text.includes("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
-			`/steward logs 应输出崩溃详情：${notices.at(-1)?.text}`,
+			`/steward logs should print crash details: ${notices.at(-1)?.text}`,
 		).toBeTruthy();
 
 		await runStewardCommand("logs clear", deps);
 		expect(
 			!existsSync(logPath) && notices.at(-1)?.text.includes("Crash log cleared"),
-			`/steward logs clear 应清空日志：${notices.at(-1)?.text}`,
+			`/steward logs clear should empty the log: ${notices.at(-1)?.text}`,
 		).toBeTruthy();
-		expect(clearCrashLog(logPath), "重复清空应返回 undefined").toBe(undefined);
+		expect(clearCrashLog(logPath), "clearing again should return undefined").toBe(undefined);
 	} finally {
 		if (prevEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
 		else process.env.PI_STEWARD_CRASH_LOG = prevEnv;
@@ -308,7 +308,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 	}
 });
 
-it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日志、清掉半行缓冲且不重复报死", async () => {
+it("crash-log: captures stderr into the global crash log when a rack child exits abnormally, clears the half-line buffer, and does not report death twice", async () => {
 	const { RackPool, RackProcess } = hostModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crashlog-"));
 	const logPath = join(dir, "global-crash.log");
@@ -322,7 +322,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 	try {
 		const crashes: { members: string[]; reason: string }[] = [];
 		pool.onRackCrash((members, reason) => crashes.push({ members, reason }));
-		pool.bindRole("w1", "worker", "prompt", { codename: "阿岩", up: "boss" });
+		pool.bindRole("w1", "worker", "prompt", { codename: "Sam", up: "boss" });
 		// Get the really spawned rack child (send hello to confirm it is ready).
 		const rack = (
 			pool as unknown as { rackFor(member: string): RackHandle }
@@ -333,7 +333,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		rack.child!.stderr!.emit("data", stderrLine);
 		// R-03: the previous generation was SIGKILLed mid-output, leaving a half JSON line without a trailing newline in the buffer.
 		rack.child!.stdout!.emit("data", '{"type":"reply","id":"trunc');
-		expect(rack.buffer.length, "半行帧应先留在 buffer 里").toBeGreaterThan(0);
+		expect(rack.buffer.length, "the half-line frame should first remain in the buffer").toBeGreaterThan(0);
 
 		const exited = new Promise<{ reason: string; members: string[] }>(
 			(resolve) => {
@@ -347,22 +347,22 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 			crash.reason.includes(
 				"SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]",
 			) && crash.reason.includes(logPath),
-			`崩溃 reason 应包含抽取的错误首行与日志路径：${crash.reason}`,
+			`crash reason should include the extracted first error line and log path: ${crash.reason}`,
 		).toBeTruthy();
 		expect(
 			existsSync(logPath),
-			"rack 异常退出后应自动写入全局崩溃日志",
+			"should automatically write the global crash log after an abnormal rack exit",
 		).toBeTruthy();
 		expect(
 			rack.buffer,
-			`结算后必须清空上一代缓冲，否则新代首帧会与半行拼坏并被 JSON.parse 静默丢弃：${JSON.stringify(rack.buffer)}`,
+			`the previous generation buffer must be cleared after settling, otherwise the new generation's first frame gets spliced with the half-line and silently dropped by JSON.parse: ${JSON.stringify(rack.buffer)}`,
 		).toBe("");
 		const logged = readFileSync(logPath, "utf8");
 		expect(
 			logged.includes("[rack-exit]") &&
 				logged.includes("simulated strip-only crash") &&
 				logged.includes(`cwd: ${dir}`),
-			`全局崩溃日志应完整保留 stderr 与项目路径：\n${logged}`,
+			`the global crash log should fully preserve stderr and the project path:\n${logged}`,
 		).toBeTruthy();
 
 		// R-04a: within one generation's lifetime, repeated "internal self-report of death" counts only the first time.
@@ -374,7 +374,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 				if (rack.child && rack.child !== prev) return;
 				await new Promise((resolve) => setTimeout(resolve, 20));
 			}
-			throw new Error("等待 rack 重拉超时");
+			throw new Error("timed out waiting for the rack to respawn");
 		};
 		const dedupeA: string[] = [];
 		let stateDuringCrash:
@@ -395,26 +395,26 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		rack.reportCrashBeforeDeath("rack-dup");
 		expect(
 			dedupeA.length,
-			`child 存活期重复报死只应报一次：${JSON.stringify(dedupeA)}`,
+			`repeated death reports during the child's lifetime should report only once: ${JSON.stringify(dedupeA)}`,
 		).toBe(1);
 		expect(
 			stateDuringCrash &&
 				stateDuringCrash.isUp === false &&
 				stateDuringCrash.hasChild === false &&
 				stateDuringCrash.spawnedCount === 0,
-			`fireCrash 触发时旧垂死进程必须已被剥离（防同 rack 无辜成员往旧 stdin 写重跑 prompt）：${JSON.stringify(stateDuringCrash)}`,
+			`the old dying process must already be detached when fireCrash triggers (so innocent members of the same rack do not write a re-run prompt to the old stdin): ${JSON.stringify(stateDuringCrash)}`,
 		).toBeTruthy();
 		await reaped;
 		expect(
 			dyingChild.exitCode !== null || dyingChild.signalCode !== null,
-			"reportCrashBeforeDeath 返回的 Promise 应待 OS 回收进程后再 resolve",
+			"the Promise returned by reportCrashBeforeDeath should resolve after the OS reaps the process",
 		).toBeTruthy();
 		const generationA = rack.child;
 		await waitChildChange(generationA);
 		// exit dispatched after that generation was killed: `announced` already covers it, so a second report must not be sent.
 		expect(
 			dedupeA.length,
-			`exit 处理器不得为已报过的崩溃补报：${JSON.stringify(dedupeA)}`,
+			`the exit handler must not re-report an already reported crash: ${JSON.stringify(dedupeA)}`,
 		).toBe(1);
 
 		// R-04b: two consecutive killRack calls hitting the same generation still report a crash only once.
@@ -425,12 +425,12 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		pool.killRack("w1");
 		expect(
 			dedupeB.length,
-			`连续两次 killRack 只应报一次崩溃：${JSON.stringify(dedupeB)}`,
+			`two consecutive killRack calls should report a crash only once: ${JSON.stringify(dedupeB)}`,
 		).toBe(1);
 		await waitChildChange(generationB);
 		expect(
 			dedupeB.length,
-			`同一代崩溃不得被 exit 处理器再报一次：${JSON.stringify(dedupeB)}`,
+			`a same-generation crash must not be reported again by the exit handler: ${JSON.stringify(dedupeB)}`,
 		).toBe(1);
 
 		// R-04c: settle() already cleared child/announced (the process exited), so a later death report must not emit a crash notification.
@@ -440,7 +440,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		settled.reportCrashBeforeDeath("rack-settled");
 		expect(
 			settledCrashes.length,
-			`进程已退出后再报死不该补发崩溃：${JSON.stringify(settledCrashes)}`,
+			`a death report after the process already exited must not emit a crash: ${JSON.stringify(settledCrashes)}`,
 		).toBe(0);
 	} finally {
 		pool.shutdown();
@@ -450,7 +450,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 	}
 });
 
-it("crash-log：M13 —— summary/detail/error 里的凭据落盘前必须脱敏，栈与原因原样保留", () => {
+it("crash-log: M13 - credentials in summary/detail/error must be redacted before persisting, while stack and reason stay intact", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-m13-"));
 	const file = join(dir, "crash.log");
 	try {
@@ -472,26 +472,26 @@ it("crash-log：M13 —— summary/detail/error 里的凭据落盘前必须脱�
 		for (const secret of [bearer, assigned, sessionToken]) {
 			expect(
 				!content.includes(secret),
-				`崩溃日志不得出现未脱敏凭据 ${secret}：\n${content}`,
+				`the crash log must not contain unredacted credentials ${secret}:\n${content}`,
 			).toBeTruthy();
 		}
 		expect(
 			content.includes("[REDACTED]"),
-			`凭据位置应留下脱敏标记而不是整段抹掉：\n${content}`,
+			`the credential position should leave a redaction marker instead of wiping the whole span:\n${content}`,
 		).toBeTruthy();
 		// Keep the real reason and stack (M13 only masks credential values).
 		expect(
 			content.includes("TypeError") &&
 				content.includes("at handler (/srv/app/handler.ts:42)") &&
 				content.includes("request failed"),
-			`错误原因与栈必须原样保留：\n${content}`,
+			`the error reason and stack must be preserved verbatim:\n${content}`,
 		).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("crash-log/M13：extractErrorHeadline 出口也要脱敏——stderr 里的 Bearer 不得原样进 headline", () => {
+it("crash-log/M13: extractErrorHeadline must also redact on output - a Bearer token in stderr must not enter the headline verbatim", () => {
 	// headline is the upstream source of the "permanently persisted surface": host.ts builds the crash summary from it -> failAll(reason) -> the task failure body.
 	const bearer = "ghp_abcdefghij1234567890";
 	const stderr = [
@@ -502,14 +502,14 @@ it("crash-log/M13：extractErrorHeadline 出口也要脱敏——stderr 里的 B
 	const headline = extractErrorHeadline(stderr) ?? "";
 	expect(
 		!headline.includes(bearer),
-		`headline 不得带原文凭据：${headline}`,
+		`the headline must not carry raw credentials: ${headline}`,
 	).toBeTruthy();
 	expect(
 		headline.includes("[REDACTED]"),
-		`凭据位置应留脱敏标记而不是整段抹掉：${headline}`,
+		`the credential position should leave a redaction marker instead of wiping the whole span: ${headline}`,
 	).toBeTruthy();
 	expect(
 		headline.includes("SyntaxError") && headline.includes("bad manifest"),
-		`真实错误原因必须原样保留：${headline}`,
+		`the real error reason must be preserved verbatim: ${headline}`,
 	).toBeTruthy();
 });
