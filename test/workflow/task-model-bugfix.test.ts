@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 it("task-model/rack-strip-types：src/rack/rack.ts 在 Node --experimental-strip-types 模式下能直接启动并应答 hello", async (ctx: TestContext) => {
-	// 发行版 Node 没有擦除能力：这不是回归，环境就直跑不了，正式计跳过而不是让整个域红。
+	// A distribution Node without erase support: this is not a regression, the environment simply cannot run it, so it counts as a formal skip instead of reddening the whole domain.
 	const unsupportedReason = typeScriptStripUnsupported();
 	if (unsupportedReason) ctx.skip(`本机 Node ${process.version} ${unsupportedReason}，直跑源码 rack 必然失败`);
 	const child = spawn(
@@ -47,7 +47,7 @@ it("task-model/rack-strip-types：src/rack/rack.ts 在 Node --experimental-strip
 });
 
 it("task-model/bug1-cancel-abort：finish_task(cancelled) 立即中止后台回合、触发 Rack abort 并释放主目录写锁", async () => {
-	// 1) 直测 RackPool.runTask：在 wait 期间 signal.abort() 必须立刻解开等待并调用 abort(name)。
+	// 1) Test RackPool.runTask directly: signal.abort() during the wait must release it at once and call abort(name).
 	const dirPool = mkdtempSync(join(tmpdir(), "steward-bug1-pool-"));
 	const pool = new hostModule.RackPool({ cwd: dirPool, rackSize: 2, sessionsDir: join(dirPool, "sessions") });
 	try {
@@ -66,7 +66,7 @@ it("task-model/bug1-cancel-abort：finish_task(cancelled) 立即中止后台回�
 		rmSync(dirPool, { recursive: true, force: true });
 	}
 
-	// 2) 端到端 runtime：取消主目录写任务后，成员回合立即结束，后续写者不再被主目录写锁卡住。
+	// 2) End-to-end runtime: after cancelling a main-directory write task the member round ends immediately and later writers are no longer stuck on the main-directory write lock.
 	const dir = initGitRepo("steward-bug1-rt-");
 	try {
 		buildSampleTeam(dir);
@@ -99,7 +99,7 @@ it("task-model/bug1-cancel-abort：finish_task(cancelled) 立即中止后台回�
 		expect(abortCalls.includes("w1"), "取消在跑任务必须显式调用 pool.abort(w1)").toBeTruthy();
 		expect(runtime.tracker.get("w1")?.state, `取消返回时 w1 应已退出 running，实际 ${runtime.tracker.get("w1")?.state}`).toBe("idle");
 
-		// 主目录写锁已释放：此时给 w2 派主目录写任务必须立刻启动，不能卡死。
+		// The main-directory write lock is released: dispatching a main-directory write task to w2 must start at once and never deadlock.
 		await runtime.createTask("w2", "接棒写主目录");
 		const w2Started = await Promise.race([
 			enteredW2.promise.then(() => true),
@@ -135,7 +135,7 @@ it("task-model/bug2-worktree-rework：隔离任务被 talk 打回返工时重新
 			return { status: "done", text: "返工完成" };
 		};
 
-		// 首轮隔离执行
+		// First round runs isolated
 		const t1 = await runtime.createTask("w1", "隔离修改功能", undefined, undefined, { isolate: true });
 		await runtime.settlePending(3000);
 		const wt = runtime.worktreeOf(t1.taskId);
@@ -143,7 +143,7 @@ it("task-model/bug2-worktree-rework：隔离任务被 talk 打回返工时重新
 		expect(runtime.pool.memberDir("w1"), "首轮结束后应复位主目录以便 boss 检查").toBe(undefined);
 		expect(existsSync(join(wt!.path, "round1.txt")) && !existsSync(join(dir, "round1.txt")), "首轮改动只在 worktree").toBeTruthy();
 
-		// 上级通过 rework_task 显式打回修改
+		// The supervisor explicitly reworks it through rework_task
 		const talked = await runtime.reworkTask("boss", t1.taskId, "请补写 round2.txt");
 		expect(talked.ok, `rework_task 打回应成功：${talked.message}`).toBeTruthy();
 		await reworkDone.promise;
@@ -175,7 +175,7 @@ it("task-model/bug3-restart-pending-review：待验收任务持久落盘，重�
 		expect(rt1.assignedTasksOf("w1")[0]?.state, "首轮完成应进入 pending_review").toBe("pending_review");
 		await rt1.stopAndWait();
 
-		// 模拟重启同一会话：全新 StewardRuntime 实例。
+		// Simulate restarting the same session: a brand-new StewardRuntime instance.
 		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
 		rt2.pool.say = async () => {};
 		rt2.pool.insert = async () => "";
@@ -188,7 +188,7 @@ it("task-model/bug3-restart-pending-review：待验收任务持久落盘，重�
 		expect(rt2.assignedTasksOf("w1").length, "结单后内存账本应清除该任务").toBe(0);
 		await rt2.stopAndWait();
 
-		// 再次重启：已结单任务不能复活。
+		// Restart again: a closed task must not come back to life.
 		const rt3: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
 		expect(rt3.assignedTasksOf("w1").length, "结单后再次重启不应复活已结单任务").toBe(0);
 		rt3.stop();
@@ -210,8 +210,8 @@ it("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条并行任�
 		} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
-		// 搭乘单（r1 忙碌时 insert 进来的 t2）没有自己的产出，现在会续跑成独立回合：
-		// 第 0 轮是 t1 的回合，第 1 轮是 t2 自己的一轮，两轮正文必须不同才认得出归属。
+		// A piggyback task (t2 inserted while r1 was busy) has no output of its own, so it now continues as an independent round:
+		// round 0 is t1's turn and round 1 is t2's own, so the two bodies must differ for attribution to be recognizable.
 		const roundTexts: [string, string] = ["结论：主任务 A 自己的正文", "结论：搭乘任务 B 续跑后的正文"];
 		let rounds = 0;
 		rt.pool.runTask = async () => {
@@ -224,22 +224,22 @@ it("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条并行任�
 
 		const t1 = await rt.createTask("r1", "审查模块 A");
 		await enteredR1.promise;
-		// r1 正忙时再派第二条任务 t2（走 concurrentNonWrite 分支）。
+		// Dispatch a second task t2 while r1 is busy (taking the concurrentNonWrite branch).
 		const t2 = await rt.createTask("r1", "审查模块 B");
 
-		// 1) wait(mode="all") 必须同时跟踪 t1 与 t2，不跳过第二条。
+		// 1) wait(mode="all") must track both t1 and t2, never skipping the second.
 		const barrier = rt.armWaitBarrier("boss", { mode: "all", tasks: [t1.taskId, t2.taskId] });
 		expect(barrier.armed && barrier.tracking.includes(t1.taskId) && barrier.tracking.includes(t2.taskId), `wait 屏障必须包含两条并行任务：${JSON.stringify(barrier)}`).toBeTruthy();
 
-		// 2) reload 快照与磁盘 tasks.json 必须包含 t2。
+		// 2) The reload snapshot and the on-disk tasks.json must both contain t2.
 		const reloadIds = rt.snapshotReloadTasks().map((item) => item.taskId);
 		expect(reloadIds.includes(t1.taskId) && reloadIds.includes(t2.taskId), `reload 快照应包含两条任务：${JSON.stringify(reloadIds)}`).toBeTruthy();
 		const storedIds = readTasks(paths).map((item) => item.taskId);
 		expect(storedIds.includes(t1.taskId) && storedIds.includes(t2.taskId), `tasks.json 应持久化第二条并行任务：${JSON.stringify(storedIds)}`).toBeTruthy();
 
-		// 3) 第三条搭乘单在回合内用 report(done) 交了自己的正文：`deliverReport` 会当场把它从
-		//    concurrentTasks + pending 摘除 ⇒ 主回合尾部的搭乘循环根本扫不到它。
-		//    S3「已 report 的搭乘单不再多跑一轮」因此不可达，产品不为它加分支（这里只留观测）。
+		// 3) A third piggyback task submits its own body with report(done) inside the turn: `deliverReport` removes it from
+		//    concurrentTasks + pending right there => the piggyback loop at the end of the main turn never sees it at all.
+		//    So S3 ("an already-reported piggyback task does not run another round") is unreachable, and the product adds no branch for it (only observation here).
 		const t3 = await rt.createTask("r1", "审查模块 C");
 		rt.start();
 		rt.pool.eventHandlers[0]?.("r1", {
@@ -253,7 +253,7 @@ it("task-model/bug4-concurrent-reviewer：忙碌审查员的第二条并行任�
 		expect(!rt.concurrentTasks.has(t3.taskId), "已 report(done) 的搭乘单必须当场摘出 concurrentTasks").toBeTruthy();
 		expect(!rt.pending.has(t3.taskId), "已 report(done) 的搭乘单必须当场摘出 pending").toBeTruthy();
 
-		// 4) 审查员未调 report(done) 自然结束回合时，t2 必须自己续跑一轮并生成**属于它自己**的报告。
+		// 4) When the reviewer ends the turn naturally without calling report(done), t2 must continue one round by itself and produce a report **of its own**.
 		holdR1.resolve();
 		expect((await drainPending(rt)), `续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
 		expect(existsSync(t1.reportPath!) && existsSync(t2.reportPath!), "两条任务均应生成报告文件").toBeTruthy();
@@ -297,7 +297,7 @@ it("task-model/bug5-finish-before-turn-end：原回合结束前已验收结单�
 		const t1 = await rt.createTask("w1", "修复主题切换闪烁");
 		await entered.promise;
 
-		// 1) 成员在回合内通过 report(done) 提交正式交付正文。
+		// 1) The member submits its formal delivered body with report(done) inside the turn.
 		handler?.("w1", {
 			kind: "report",
 			generation: 1,
@@ -309,11 +309,11 @@ it("task-model/bug5-finish-before-turn-end：原回合结束前已验收结单�
 		await new Promise((resolve) => setImmediate(resolve));
 		const msgCountBeforeFinish = bossMsgs.length;
 
-		// 2) 上级在原回合尚未退出前就调用 finish_task(done) 验收结单。
+		// 2) The supervisor calls finish_task(done) to accept and close it before the original turn has exited.
 		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "验收通过，改动准确" });
 		expect(fin.ok, `提前结单应成功：${JSON.stringify(fin)}`).toBeTruthy();
 
-		// 3) 原回合随后自然结束，返回一句普通收尾语。
+		// 3) The original turn then ends naturally, returning a plain wrap-up line.
 		holdTurn.resolve();
 		await rt.settlePending(2000);
 
@@ -339,16 +339,16 @@ it("task-model/bug6-lock-conflict-mainwriter：prepareTaskWorkspace 账本更新
 			return { status: "done", text: `${name} done` };
 		};
 
-		// 派给 w1：acceptTask 刚写完 tasks.json 后，把 tasks.json 破坏成非法 JSON，
-		// 让 prepareTaskWorkspace 在拿到 mainWriter 锁后调 updateTasks 时抛错。
+		// Dispatch to w1: right after acceptTask has written tasks.json, break it into invalid JSON
+		// so prepareTaskWorkspace throws when it calls updateTasks after acquiring the mainWriter lock.
 		const t1 = await rt.createTask("w1", "首单主目录写任务");
 		writeFileSync(paths.tasks, "{corrupt-json", "utf8");
 		await rt.settlePending(2000);
-		// 账本读坏 ⇒ 本次交付不结算：正式报告一个字节都不写（不能再让未结算的回合去覆写已有报告）；
-		// 这条用例真正要守的是下面的 mainWriter 回滚。
+		// A corrupt ledger read => this delivery is not settled: not one byte of the formal report is written (an unsettled turn must no longer overwrite an existing report);
+		// what this case really guards is the mainWriter rollback below.
 		expect(!existsSync(t1.reportPath!), "账本读坏时本轮不得写正式报告（未结算）").toBeTruthy();
 
-		// 恢复 tasks.json，立刻派给 w2：如果 mainWriter 未回滚，w2 会永久卡死。
+		// Restore tasks.json and dispatch to w2 at once: without the mainWriter rollback, w2 would deadlock forever.
 		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [] }), "utf8");
 		await rt.createTask("w2", "第二单主目录写任务");
 		const w2Started = await Promise.race([
@@ -388,12 +388,12 @@ it("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消的 active/
 			return { status: "failed", text: "", error: "cancelled" };
 		};
 
-		// 1) w1 先完成一条任务 t0（进入 pending_review）。
+		// 1) w1 first completes one task t0 (entering pending_review).
 		const t0 = await rt.createTask("w1", "已完工等待验收的任务");
 		await rt.settlePending(2000);
 		expect(rt.assignedTasksOf("w1")[0]?.state, "t0 应处于 pending_review").toBe("pending_review");
 
-		// 2) 再给 w1 派两条（t1 active + t2 queued），给 w2 派两条（只有 active + queued）。
+		// 2) Then dispatch two more to w1 (t1 active + t2 queued) and two to w2 (just active + queued).
 		blockNext = true;
 		const t1 = await rt.createTask("w1", "正在跑的任务");
 		const t2 = await rt.createTask("w1", "排队中的任务");
@@ -401,7 +401,7 @@ it("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消的 active/
 		const t4 = await rt.createTask("w2", "w2 排队中");
 		await entered.promise;
 
-		// 3) stop w1：应清除 t1/t2，保留 t0(pending_review)，并重锚 w1 的 [TASKS]。
+		// 3) stop w1: t1/t2 should be cleared, t0 (pending_review) kept, and w1's [TASKS] re-anchored.
 		const stopW1 = await rt.stopWork("w1");
 		expect(stopW1.ok, `stop w1 应成功：${stopW1.message}`).toBeTruthy();
 		const w1Tasks = rt.assignedTasksOf("w1");
@@ -409,7 +409,7 @@ it("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消的 active/
 		const w1State = rt.memberContextOf("w1")?.state ?? "";
 		expect(!w1State.includes(t1.taskId) && !w1State.includes(t2.taskId) && w1State.includes(t0.taskId), `w1 状态块 [TASKS] 不应残留已取消任务：\n${w1State}`).toBeTruthy();
 
-		// 4) stop w2：无 pending_review，重锚后应恢复「No tasks for now; you may stay idle.」。
+		// 4) stop w2: with no pending_review, the re-anchor should restore "No tasks for now; you may stay idle.".
 		const stopW2 = await rt.stopWork("w2");
 		expect(stopW2.ok, `stop w2 应成功：${stopW2.message}`).toBeTruthy();
 		expect(rt.assignedTasksOf("w2").length, "w2 所有取消任务应清空").toBe(0);

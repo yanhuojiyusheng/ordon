@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 /**
- * 文件级 `node:fs` 注入：只在 `:5235` state-paths 用例里让「目标为长正文文件」的 rename 抛错。
- * SUT（`src/project/atomic-file.ts`）是命名导入，所以命名导出与 `default` 必须同时包装；
- * 未命中规则一律透传真实现，`afterEach` 复位，污染范围仅限本文件。
+ * File-level `node:fs` injection: only the `:5235` state-paths case makes the rename of "target is a long-body file" throw.
+ * The SUT (`src/project/atomic-file.ts`) is imported by name, so the named exports and `default` must both be wrapped;
+ * anything not matching a rule is passed through to the real implementation, `afterEach` restores it, and the blast radius is this file only.
  */
 const fsFault = vi.hoisted(() => ({ failRenameTo: null as string | null, attempts: 0 }));
 vi.mock("node:fs", async (importOriginal) => {
@@ -54,7 +54,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		// 命名团队：必须能用真实团队路径造出可读文件（而不是默认团队的 `.pi/steward/`）。
+		// Named team: real team paths must be able to produce a readable file (not the default team's `.pi/steward/`).
 		const namedPaths = createTeamDir(dir, "alpha");
 		ensureDirs(namedPaths);
 		const namedTeam = loadTeam(namedPaths);
@@ -83,7 +83,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 			...(taskFile ? { taskFile } : {}),
 		} as unknown as Parameters<typeof buildMemberState>[0]["tasks"][number]);
 
-		// 1) 三处截断指路：给出的是本团队真实绝对路径，且照提示 read 得到完整内容。
+		// 1) The three truncation pointers: they give this team's real absolute path, and following the hint with read yields the full content.
 		const named = buildMemberState({
 			member: team.members.w1!,
 			team,
@@ -100,7 +100,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		expect(readFileSync(notesFile(namedPaths, "w1"), "utf8"), "笔记指路文件应可读且是完整内容").toBe(notes);
 		expect(readFileSync(bodyPath, "utf8"), "正文指路文件应可读且是完整内容").toBe(longGoal);
 
-		// 2) 默认团队：路径统一落在 `.pi/steward/teams/default/`（绝对路径前缀正确、内容可读）。
+		// 2) Default team: paths all land under `.pi/steward/teams/default/` (correct absolute prefix, readable content).
 		ensureDirs(paths);
 		writeBoard(paths, board);
 		writeFileSync(notesFile(paths, "w1"), notes, "utf8");
@@ -122,21 +122,21 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 			expect(existsSync(hint), `默认团队指路文件应存在：${hint}`).toBeTruthy();
 		}
 
-		// 2b) 隔离 checkout：指路必须是绝对路径，换个 cwd 也能打开（相对路径在 worktree 里会指错地方）。
+		// 2b) Isolated checkout: the pointer must be absolute so it opens from another cwd (a relative path points at the wrong place in a worktree).
 		for (const hint of [notesFile(namedPaths, "w1"), namedPaths.board, bodyPath]) {
 			expect(isAbsolute(hint), `指路必须是绝对路径才能在隔离 checkout 打开：${hint}`).toBeTruthy();
 		}
-		// 不用 process.chdir 验证：单测是多域名进程池，worker 的 cwd 一旦悬空（临时目录随后被删）
-		// 会把后续跨进程域一起带红；绝对路径本身即保证任何 cwd 下都能打开。
+		// Verified without process.chdir: the unit tests are a multi-domain worker pool, and once a worker's cwd dangles (its temp directory deleted afterwards)
+		// it turns later cross-process domains red too; an absolute path already guarantees it opens from any cwd.
 
-		// 3) 账本里遗留的默认团队相对路径 + 本团队正文缺失：不得回退到默认团队的同 ID 正文，
-		//    只保留 get_task 指路。旧三处写盘一直用本团队 paths.root，旧相对值本身就是指路 bug，
-		//    靠它「救」会把 read 引到另一个团队的同序号正文（跨队串正文比不给指路更危险）。
+		// 3) A leftover default-team relative path in the ledger with this team's body missing: never fall back to the default team's body with the same ID,
+		//    keep only the get_task pointer. The old three write sites always used this team's paths.root, so an old relative value is itself a pointer bug;
+		//    "rescuing" it would point read at another team's body with the same sequence number (cross-team body leakage is worse than no pointer).
 		const legacyDir = join(dir, ".pi", "steward", "tasks");
 		mkdirSync(legacyDir, { recursive: true });
 		const legacyAbs = join(legacyDir, "t-legacy.md");
 		writeFileSync(legacyAbs, longGoal, "utf8");
-		// 默认团队同 ID 正文真实存在（正是旧回退会命中的那个文件），用来挡住跨队串正文回归。
+		// A default-team body with the same ID really exists (exactly the file the old fallback would hit), to block cross-team body leakage regressions.
 		const defaultSameId = taskBodyFile(paths, "t-legacy");
 		mkdirSync(join(paths.root, "tasks"), { recursive: true });
 		writeFileSync(defaultSameId, longGoal, "utf8");
@@ -153,7 +153,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		expect(!legacyState.includes(`read ${legacyAbs}`) && !legacyState.includes(`read ${defaultSameId}`), `缺正文时不得给任何 read 指路（尤其不能指向默认团队同 ID 正文）：${legacyState.slice(0, 300)}`).toBeTruthy();
 		expect(!legacyState.includes("read .pi/steward/tasks/t-legacy.md"), "不得把账本里的旧相对路径原样抛给用户").toBeTruthy();
 
-		// 4) 派活 + 更新落盘也按团队派生：命名团队里长正文写在本团队目录，短工单不留任何 taskFile 文件。
+		// 4) Dispatch + update persistence are also derived per team: a long body in a named team lands in this team's directory, a short task leaves no taskFile at all.
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, teamName: "alpha", deliverToBoss: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "ok" });
 		const long = "命名团队派活长正文。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 10));
@@ -176,7 +176,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		expect(updatedRec?.taskFile, `更新长正文后账本应仍是本团队绝对路径，实际 ${updatedRec?.taskFile}`).toBe(writePath);
 		expect(isAbsolute(updatedRec?.taskFile ?? ""), `账本正文路径必须是绝对路径：${updatedRec?.taskFile}`).toBeTruthy();
 
-		// 注入 rename 失败：旧正文逐字节不变，修改返回失败，且可重试；不能账本成功而文件还是旧文。
+		// Inject a rename failure: the old body stays byte-identical, the modification returns a failure, and it is retryable; the ledger must not succeed while the file is stale.
 		const atomicBody = readFileSync(writePath, "utf8");
 		fsFault.failRenameTo = writePath;
 		let failed;
@@ -192,7 +192,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const retried = await rt.updateTask("boss", created.taskId, { goal: `${long}重试成功` });
 		expect(retried.ok && readFileSync(writePath, "utf8").includes("重试成功"), "故障恢复后更新应可重试").toBeTruthy();
 
-		// 账本提交失败：正文与账本必须一起留在旧版本，回执不得成功；补偿仍在同一把锁内。
+		// Ledger commit failure: body and ledger must both stay on the old version and the receipt must not claim success; the compensation still runs inside the same lock.
 		const breakLedger = () => {
 			const tmp = `${rt.paths.tasks}.${process.pid}.tmp`;
 			rmSync(tmp, { recursive: true, force: true });
@@ -209,7 +209,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		expect(rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.text, "长→长账本失败必须保留旧账本正文").toBe(oldText);
 		expect(!existsSync(`${writePath}.${process.pid}.tmp`), "长→长账本失败后不得残留正文临时文件").toBeTruthy();
 
-		// 长→短：账本失败时旧账本仍引用旧正文，文件不能被提前 unlink；成功后旧文件清理。
+		// Long -> short: when the ledger write fails the old ledger still references the old body, so the file must not be unlinked early; after success the old file is cleaned up.
 		const repairShort = breakLedger();
 		const failedShort = await rt.updateTask("boss", created.taskId, { goal: "短契约" });
 		repairShort();
@@ -221,7 +221,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		expect(!rt.assignedTasksOf("w1").find((item) => item.taskId === created.taskId)?.taskFile, "长→短成功后账本应删除 taskFile").toBeTruthy();
 		expect(!existsSync(writePath), "长→短成功后旧正文文件应清理").toBeTruthy();
 
-		// 原本无外置正文 → 长：账本失败不得留下偷跑的正文，成功后才可见。
+		// No external body at all -> long: a failed ledger write must leave no sneakily written body; it only becomes visible after success.
 		const plain = await rt.createTask("w1", "短任务");
 		const plainPath = taskBodyFile(rt.paths, plain.taskId);
 		expect(!existsSync(plainPath), "前置：短任务不应有外置正文").toBeTruthy();
@@ -234,13 +234,13 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const plainLongOk = await rt.updateTask("boss", plain.taskId, { goal: `${long}无正文成功` });
 		expect(plainLongOk.ok && existsSync(plainPath), "无正文→长账本成功后正文应可见").toBeTruthy();
 
-		// 账本是权威：正文文件被留成旧/错版本时，read 指路回退 get_task，不让成员按错文件取契约。
+		// The ledger is authoritative: when the body file is left at a stale/wrong version, the read pointer falls back to get_task instead of letting the member read the wrong contract.
 		const ledgerContract = rt.assignedTasksOf("w1").find((item) => item.taskId === plain.taskId)?.text;
 		writeFileSync(plainPath, "过期正文\n", "utf8");
 		expect(taskBodyHint(rt.paths, plain.taskId, ledgerContract), "正文与账本不一致时必须撤销 read 指路").toBe(undefined);
 
-		// 直属父任务指路：前台与 rack 共用同一契约——本团队派生路径且正文与账本一致；
-		// 旧账本里跨团队的 taskFile 值一律不信。
+		// Direct-parent pointer: front desk and rack share one contract — a path derived from this team with a body matching the ledger;
+		// cross-team taskFile values in an old ledger are never trusted.
 		const parent = await rt.createTask("w1", long, undefined, undefined, { title: "父任务指路" });
 		await rt.createTask("m_fix", "子任务", undefined, undefined, {
 			title: "子任务",
@@ -254,8 +254,8 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const rackParent = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
 		expect(rackParent.includes(`Task file: ${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`).toBeTruthy();
 
-		// 把账本 taskFile 改成默认团队的同 ID 正文（内容故意正确），再让本团队正文错配；
-		// 前台与 rack 都必须忽略旧值、且不提示错配文件。
+		// Set the ledger taskFile to the default team's body with the same ID (deliberately correct content), then mismatch this team's body;
+		// both front desk and rack must ignore the old value and must not point at the mismatched file.
 		const wrongParentPath = taskBodyFile(paths, parent.taskId);
 		mkdirSync(join(paths.root, "tasks"), { recursive: true });
 		writeFileSync(wrongParentPath, parentText!, "utf8");
@@ -270,14 +270,14 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const mismatchRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
 		expect(!mismatchRack.includes("Task file: "), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`).toBeTruthy();
 
-		// 恢复正常正文后，两端都只认本团队派生路径，不认账本里默认团队的旧 taskFile。
+		// Once the body is back to normal, both ends only accept this team's derived path and not the default-team taskFile left in the ledger.
 		writeFileSync(parentPath, parentText!, "utf8");
 		const restoredState = rt.memberContextOf("m_fix", false)?.state ?? "";
 		expect(restoredState.includes(`read ${parentPath}`) && !restoredState.includes(`read ${wrongParentPath}`), `恢复后前台应指回本团队正文：${restoredState.slice(0, 500)}`).toBeTruthy();
 		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
 		expect(restoredRack.includes(`Task file: ${parentPath}`) && !restoredRack.includes(wrongParentPath), `恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`).toBeTruthy();
 
-		// 5) 旧 `.steward/teams/default/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
+		// 5) The old `.steward/teams/default/` layout: the path comes from projectStewardRoot, so the pointer must follow the old directory.
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
 		try {
 			mkdirSync(join(legacyRoot, ".steward/teams/default"), { recursive: true });
@@ -322,13 +322,13 @@ it("task-model/assign-prefix：生产端英文派活前缀，历史中文前缀�
 		rt.pool.setContext = async () => {};
 		rt.pool.say = async () => {};
 		try {
-			// 1) 新派活走英文前缀，且旧中文前缀在生产端消失
+			// 1) New dispatches use the English prefix, and the old Chinese prefix is gone from the production side
 			const t = await rt.createTask("w1", "改缓存淘汰策略并补单测", "m_fix");
 			await rt.settlePending(2000);
 			expect(sent.some((text) => text.includes(`New task ${t.taskId}`)), `派活触发消息应使用英文前缀：${sent.join(" | ")}`).toBeTruthy();
 			expect(sent.every((text) => !text.includes("新增任务 ")), `生产端不得再发中文派活前缀：${sent.join(" | ")}`).toBeTruthy();
 
-			// 2) 历史行仍是中文前缀正文：读取侧原样透传，不得丢正文或改写行
+			// 2) Historical rows still hold Chinese-prefixed bodies: the read side passes them through verbatim and must not drop the body or rewrite the row
 			const ledger = readTaskLedger(paths);
 			const row = ledger.get(t.taskId);
 			expect(row, "前置：任务行必须存在").toBeDefined();
@@ -363,37 +363,37 @@ it("task-model/task-tree-and-title：三级任务树自动继承、显式 parent
 		rt.pool.say = async () => {};
 		rt.pool.setContext = async () => {};
 		try {
-			// 1) boss 建根任务（带 title）
+			// 1) boss creates a root task (with a title)
 			const root = await rt.createTask("boss", "完成缓存架构整体升级并验收", undefined, undefined, {
 				title: "缓存架构整体升级",
 			});
 			expect(root.title === "缓存架构整体升级" && root.rootTaskId === root.taskId && !root.parentTaskId, `根任务树元数据错误：${JSON.stringify(root)}`).toBeTruthy();
 
-			// 2) boss 派一级任务给 m_fix（省略 parentTaskId，自动挂到 boss 当前根任务）
+			// 2) boss dispatches a level-1 task to m_fix (parentTaskId omitted, so it attaches to boss's current root task)
 			const l1 = await rt.createTask("m_fix", "统筹缓存层拆分与压测", "boss", undefined, {
 				title: "缓存层拆分统筹",
 			});
 			expect(l1.parentTaskId === root.taskId && l1.rootTaskId === root.taskId, `一级任务应自动继承根任务：${JSON.stringify(l1)}`).toBeTruthy();
 
-			// 3) m_fix 派二级子任务给 w1（省略 parentTaskId，自动挂到 m_fix 当前激活任务）
+			// 3) m_fix dispatches a level-2 subtask to w1 (parentTaskId omitted, so it attaches to m_fix's currently active task)
 			const l2 = await rt.createTask("w1", "实现分段锁淘汰策略并补单测", "m_fix", undefined, {
 				title: "实现分段锁淘汰策略并补齐全部并发单测回归用例验证",
 			});
 			expect([...(l2.title ?? "")].length, `超长 title 应自动裁剪到 20 字，实际：${l2.title}`).toBe(20);
 			expect(l2.parentTaskId === l1.taskId && l2.rootTaskId === root.taskId, `二级子任务应继承 l1 为父、root 为根：${JSON.stringify(l2)}`).toBeTruthy();
 
-			// 4) 账本与 inFlightTasks 同步携带 title / parentTaskId / rootTaskId
+			// 4) The ledger and inFlightTasks both carry title / parentTaskId / rootTaskId
 			const ledger = readTaskLedger(paths);
 			expect(ledger.get(l2.taskId)?.parentTaskId === l1.taskId && ledger.get(l2.taskId)?.rootTaskId === root.taskId, "tasks.json 应持久化父子与根任务 ID").toBeTruthy();
 			const inflight = rt.inFlightTasks();
 			const l2Flight = inflight.find((t) => t.taskId === l2.taskId);
 			expect(l2Flight?.parentTaskId === l1.taskId && l2Flight?.rootTaskId === root.taskId && l2Flight?.title === l2.title, `inFlightTasks 应含完整树元数据：${JSON.stringify(l2Flight)}`).toBeTruthy();
 
-			// 5) update_task 支持局部修改 title
+			// 5) update_task supports partially updating the title
 			const upd = await rt.updateTask("m_fix", l2.taskId, { title: "分段锁淘汰与单测" });
 			expect(upd.ok && readTaskLedger(paths).get(l2.taskId)?.title === "分段锁淘汰与单测", `update_task 应更新 title：${JSON.stringify(upd)}`).toBeTruthy();
 
-			// 6) 非法跨人挂接父任务被拒绝
+			// 6) Attaching a parent task across people is rejected
 			let crossErr = "";
 			try {
 				await rt.createTask("w1", "越权挂接测试", "m_fix", undefined, { parentTaskId: root.taskId });
@@ -402,7 +402,7 @@ it("task-model/task-tree-and-title：三级任务树自动继承、显式 parent
 			}
 			expect(crossErr.includes("is not one of your tasks"), `主管不得把子任务挂在非本人名下的父任务下：${crossErr}`).toBeTruthy();
 
-			// 7) 结单后 history 与 metrics 均保留 title / parentTaskId / rootTaskId
+			// 7) After closing, both history and metrics keep title / parentTaskId / rootTaskId
 			await rt.settlePending(3000);
 			const fin = await rt.finishTask("m_fix", l2.taskId, { outcome: "done", summary: "分段锁已落地" });
 			expect(fin.ok, `结单应成功：${fin.message}`).toBeTruthy();
@@ -424,13 +424,13 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
-		// 让父单保持 active，避免 runTask 立刻完成把第一条父单推进 pending_review。
+		// Keep the parent task active so a runTask completion does not immediately push the first parent into pending_review.
 		rt.pool.runTask = async () => new Promise(() => {});
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.setContext = async () => {};
 		try {
-			// 1) boss 入口：两条活跃根单并存时，省略 parentTaskId 必须拒绝而不是静默挂到最新一条。
+			// 1) boss entry point: with two active root tasks, omitting parentTaskId must be rejected rather than silently attaching to the newest one.
 			const rootA = await rt.createTask("boss", "根目标 A");
 			const rootB = await rt.createTask("boss", "根目标 B");
 			const ledgerBeforeBoss = [...readTaskLedger(paths).keys()].sort().join("|");
@@ -448,7 +448,7 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 			expect(rt.pending.size, "歧义拒绝不得留下 pending 回合").toBe(pendingBeforeBoss);
 			expect(rt.worktreeList().length, "歧义拒绝不得分配 worktree").toBe(worktreesBeforeBoss);
 
-			// 2) manager 入口：名下两条活跃父单并存时同样拒绝；显式指定后父链与下游结单门禁仍按指定父单生效。
+			// 2) manager entry point: with two active parent tasks it is rejected the same way; once named explicitly, the parent chain and the downstream close gate still follow it.
 			const root = await rt.createTask("boss", "根目标 C");
 			const parentA = await rt.createTask("m_fix", "父单 A", "boss", undefined, { parentTaskId: root.taskId });
 			const parentB = await rt.createTask("m_fix", "父单 B", "boss", undefined, { parentTaskId: root.taskId });
@@ -474,7 +474,7 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 			const blockedFinish = await rt.finishTask("boss", parentA.taskId, { outcome: "done" });
 			expect(!blockedFinish.ok && blockedFinish.message.includes(child.taskId), `指定父单仍须被未结子单卡住结单：${blockedFinish.message}`).toBeTruthy();
 
-			// 3) resolver 语义：活跃优先于排队；唯一候选自动挂载；无活跃时唯一排队回退；多个排队同样拒绝。
+			// 3) Resolver semantics: active beats queued; a sole candidate attaches automatically; with nothing active a sole queued task is the fallback; several queued are rejected too.
 			const row = (taskId: string, state: "active" | "queued", createdAt: number, target = "m_fix"): AssignedTaskRecord => ({ taskId, target, state, createdAt, rootTaskId: taskId } as unknown as AssignedTaskRecord);
 			const lineage = (tasks: ReadonlyMap<string, AssignedTaskRecord>, explicitParentId: string | undefined) => rt.tasks.resolveTaskLineage("child", "m_fix", false, explicitParentId, tasks);
 			expect(lineage(new Map(), undefined).rootTaskId, "无候选时应把自身作为根单").toBe("child");
@@ -523,7 +523,7 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 				title: "编写缓存监控指标",
 			});
 
-			// 1) 成员注入块：先展示自己的任务正文，再在下方附 1 行直属上级任务标题；不暴露祖父或兄弟任务
+			// 1) Member injection block: show the member's own task body first, then one line with the direct supervisor's task title below; never expose grandparent or sibling tasks
 			const w1Block = rt.memberContextOf("w1", false)?.state ?? "";
 			const ownIdx = w1Block.indexOf("实现分段锁 LRU 淘汰与并发测试");
 			const parentIdx = w1Block.indexOf(`Parent task: ${l1.taskId} · 缓存淘汰算法统筹`);
@@ -531,7 +531,7 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 			expect(!w1Block.includes(root.taskId) && !w1Block.includes("顶层战略目标"), `成员块不得泄露祖父根任务：\n${w1Block}`).toBeTruthy();
 			expect(!w1Block.includes(sibling.taskId) && !w1Block.includes("缓存监控指标"), `成员块不得泄露兄弟任务：\n${w1Block}`).toBeTruthy();
 
-			// 2) 成员 get_task：列表带 parent=，按 taskId 可读自身与直属父任务（含完整正文），拒读祖父与兄弟任务
+			// 2) Member get_task: the list carries parent=, a taskId reads the member's own and direct-parent tasks (full bodies included), and refuses grandparent and sibling tasks
 			const overview = readMemberTasksFromDisk(paths.root, "w1", "worker");
 			expect(overview.includes(`parent=${l1.taskId}`) && overview.includes("实现分段锁LRU淘汰"), `成员 get_task 列表应含 parent 与 title：\n${overview}`).toBeTruthy();
 
@@ -547,7 +547,7 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 			const siblingRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", sibling.taskId);
 			expect(siblingRefused.includes("No unclosed tasks you can view"), `成员不得读取兄弟子任务：${siblingRefused}`).toBeTruthy();
 
-			// 3) 名下仍有未结子单时，父任务不能直接结为 done；若父任务取消进入 task-history.jsonl，仍在途的子任务执行人依然能查到直属父任务
+			// 3) While the member still has open subtasks a parent task cannot close as done; if the parent is cancelled into task-history.jsonl, a still-running subtask's owner can still look up its direct parent
 			const blockedDone = await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "统筹阶段已收口" });
 			expect(!blockedDone.ok && blockedDone.message.includes(l2.taskId), `有未结子单时父任务不得直接结为 done：${blockedDone.message}`).toBeTruthy();
 			const cancelledParent = await rt.finishTask("boss", l1.taskId, { outcome: "cancelled", summary: "统筹阶段已收口" });
@@ -585,7 +585,7 @@ it("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pendi
 			return { status: "done", text: `第 ${runs} 轮完成` };
 		};
 
-		// 权限校验：仅 boss 与原派活部长可 rework_task
+		// Permission check: only boss and the original dispatching manager may rework_task
 		expect(authorize(rt.team, { from: "boss", action: "rework_task", assigner: "m_fix" }).ok, "boss 应可 rework_task").toBeTruthy();
 		expect(authorize(rt.team, { from: "m_fix", action: "rework_task", assigner: "m_fix" }).ok, "原派活部长应可 rework_task").toBeTruthy();
 		expect(!authorize(rt.team, { from: "m_rev", action: "rework_task", assigner: "m_fix" }).ok, "非派活部长不得 rework_task").toBeTruthy();
@@ -597,7 +597,7 @@ it("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pendi
 		const wt = rt.worktreeOf(t1.taskId);
 		expect(wt && rt.assignedTasksOf("w1")[0]?.state === "pending_review", "前置：隔离单应进入 pending_review").toBeTruthy();
 
-		// 1) 验收前用 talk 询问事实（无论是否传 taskId）：绝不能把 pending_review 翻成 active，也不重跑、不切 worktree。
+		// 1) Ask a factual question with talk before review (with or without taskId): it must never flip pending_review to active, nor rerun, nor switch worktree.
 		const ask1 = await rt.sendTalk("boss", "w1", "你改动的边界条件具体在哪一行？");
 		const ask2 = await rt.sendTalk("boss", "w1", "顺便确认下缓存失效分支测过没？", t1.taskId);
 		expect(ask1.ok && ask2.ok, `纯 talk 应均成功：${JSON.stringify([ask1, ask2])}`).toBeTruthy();
@@ -606,7 +606,7 @@ it("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pendi
 		expect(rt.pool.memberDir("w1"), "纯 talk 不得重挂隔离 worktree").toBe(undefined);
 		expect(inserts.length === 2 && inserts[1]?.text.includes(`(task ${t1.taskId})`), "带 taskId 的纯 talk 仅作上下文标注").toBeTruthy();
 
-		// 2) Boss 工具与 Member 工具校验：拒绝 boss 根任务，正常任务显式打回并切回原 worktree。
+		// 2) Boss tool and Member tool checks: the boss root task is refused; a normal task is explicitly reworked and switched back to its original worktree.
 		const bossTool = createReworkTaskTool(() => rt as unknown as StewardRuntime);
 		expect(bossTool.exposure, "boss rework_task 须声明 model-only").toBe("model-only");
 		const rootRefused = await callTool(bossTool, "rw-root", { taskId: bossRoot.taskId, text: "重做" });
@@ -618,7 +618,7 @@ it("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pendi
 		expect(runs === 2 && observedDirs[1]?.dir === wt!.path, `rework_task 必须切回原 worktree 执行：${JSON.stringify(observedDirs)}`).toBeTruthy();
 		expect(observedDirs[1]?.prompt.includes("get_task") && !observedDirs[1]?.prompt.includes("补齐空数组边界单测"), `起跑提示必须指向最新契约、不重贴旧返工正文：${observedDirs[1]?.prompt}`).toBeTruthy();
 
-		// 3) Manager 侧工具发出 rework_task 事件帧
+		// 3) The manager-side tool emits a rework_task event frame
 		const emitted: Array<{ kind: string; taskId?: string }> = [];
 		const mgrTool = createMemberReworkTaskTool(1, (ev: { kind: string; taskId?: string }) => { emitted.push(ev); return true; });
 		expect(mgrTool.exposure, "member rework_task 须声明 model-only").toBe("model-only");
@@ -638,7 +638,7 @@ it("task-model/contracts-symmetry：note 统一默认追加、wait 双侧描述�
 	const { createWaitTool } = __load10;
 	const { createPlanTool: createBossPlanTool } = __load11;
 
-	// 1) wait 工具参数描述：Boss 侧不能谎称 tasks「仅 manager 生效」
+	// 1) wait tool parameter description: the Boss side must not claim tasks is "manager-only"
 	const bossWait = createWaitTool("boss", () => undefined);
 	const memberWait = createWaitTool("member", () => undefined);
 	const bossTasksDesc = (bossWait.parameters.properties.tasks as { description?: string }).description ?? "";
@@ -646,7 +646,7 @@ it("task-model/contracts-symmetry：note 统一默认追加、wait 双侧描述�
 	expect(!/仅 manager 生效|only applies to managers/.test(bossTasksDesc) && bossTasksDesc.includes('mode="all"'), `boss wait tasks 描述应准确：${bossTasksDesc}`).toBeTruthy();
 	expect(/(?:仅 manager 生效|only applies to managers)/.test(memberTasksDesc) && memberTasksDesc.includes('mode="all"'), `member wait tasks 描述应准确：${memberTasksDesc}`).toBeTruthy();
 
-	// 2) note 工具双侧核心参数统一为 target/text，Boss 默认 append 不覆写、传 replace 才整份覆写
+	// 2) note tool: core parameters are target/text on both sides, Boss appends by default instead of overwriting, and only replace overwrites the whole file
 	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));
 	try {
 		buildSampleTeam(dir);
@@ -667,7 +667,7 @@ it("task-model/contracts-symmetry：note 统一默认追加、wait 双侧描述�
 		expect(!n3.isError, `boss note replace 应成功：${JSON.stringify(n3)}`).toBeTruthy();
 		expect(rt.readNotes("w1"), `mode=replace 应整份覆写：${rt.readNotes("w1")}`).toBe("全新覆写正文");
 
-		// 3) boss plan 支持显式 taskId 为多根任务分别维护 plan
+		// 3) boss plan supports an explicit taskId to keep separate plans for several root tasks
 		const bossPlan = createBossPlanTool(() => rt as unknown as StewardRuntime);
 		expect("taskId" in bossPlan.parameters.properties, "boss plan 参数必须包含 taskId").toBeTruthy();
 		const r1 = await rt.createTask("boss", "根任务 A");
@@ -724,7 +724,7 @@ it("task-model/two-phase-finish：finishTask 先中止回合再删活账本（aw
 			const created = await rt.createTask("w1", "两阶段取消防蒸发验证", "boss");
 			await started.promise;
 
-			// 发起 cancelled 结单：阶段 1 正在 await taskPromise 期间，tasks.json 必须仍保留活行，且同进程重入被拦
+			// Start a cancelled close: while phase 1 is awaiting taskPromise the live row must still be in tasks.json, and same-process re-entry is blocked
 			const finishing = rt.finishTask("boss", created.taskId, { outcome: "cancelled", summary: "中断测试" });
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			sawLiveRowDuringAbort = readTaskLedger(paths).has(created.taskId);
@@ -739,7 +739,7 @@ it("task-model/two-phase-finish：finishTask 先中止回合再删活账本（aw
 			expect(!readTaskLedger(paths).has(created.taskId), "阶段 2 提交后活行应从 tasks.json 移除").toBeTruthy();
 			expect(existsSync(created.reportPath), "阶段 2 同锁内应已落盘终版报告").toBeTruthy();
 
-			// 验证 settleTaskOutcome 单锁内同时写入 metricStatus 与报告文件
+			// Verify settleTaskOutcome writes metricStatus and the report file together inside one lock
 			rt.pool.runTask = async () => ({ status: "done", text: "结论：单锁原子结算完成" });
 			const t2 = await rt.createTask("w1", "单锁结算验证", "boss");
 			await rt.settlePending(3000);
@@ -764,7 +764,7 @@ it("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场�
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.setContext = async () => {};
-		// boss 根 R ← m_rev 顶层单 M1 ← m_fix 中间单 M2（结单进历史）← 活跃孙单 C
+		// boss root R <- m_rev's top-level task M1 <- m_fix's intermediate task M2 (closed into history) <- active grandchild C
 		const root = await rt.createTask("boss", "根任务：守卫验证");
 		const m1 = await rt.createTask("m_rev", "顶层单：审查部收口", "boss");
 		const m2 = await rt.createTask("m_fix", "中间单：修复部实现", "m_rev");
@@ -801,7 +801,7 @@ it("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场�
 		expect(!fin.ok && fin.message.includes("unsettled child task"), `${scene}：孙单仍在途时顶层单必须被拦住：${JSON.stringify(fin)}`).toBeTruthy();
 		expect(rt.assignedTasks.has(c.taskId), `${scene}：拦结单后孙单必须仍在活账本里`).toBeTruthy();
 	};
-	// 场景 1：历史 520 条（未达 600 压缩阈值），中间父单被挤出最近 500 条读取窗口
+	// Scenario 1: 520 history rows (below the 600 compaction threshold), the intermediate parent is pushed out of the latest-500 read window
 	const d1 = mkdtempSync(join(tmpdir(), "steward-guard-window-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d1);
@@ -816,7 +816,7 @@ it("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场�
 	} finally {
 		rmSync(d1, { recursive: true, force: true });
 	}
-	// 场景 2：追加越过 600 行触发落盘压缩，仍被活跃父链引用的中间父单必须活下来
+	// Scenario 2: appends cross 600 lines and trigger on-disk compaction; an intermediate parent still referenced by an active parent chain must survive
 	const d2 = mkdtempSync(join(tmpdir(), "steward-guard-compact-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d2);
@@ -831,7 +831,7 @@ it("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场�
 	} finally {
 		rmSync(d2, { recursive: true, force: true });
 	}
-	// 场景 3：账本短时不可读时不得压缩（否则父单被裁 + 恢复后拦不住）；恢复后下一轮压缩仍保留父单
+	// Scenario 3: nothing may be compacted while the ledger is briefly unreadable (otherwise the parent gets trimmed and the gate cannot block after recovery); the next compaction still keeps the parent
 	const d3 = mkdtempSync(join(tmpdir(), "steward-guard-ledger-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d3);
@@ -865,7 +865,7 @@ it("task-model/ancestry-guard-readfail：历史读失败不得放行结单、roo
 			rt.pool.setContext = async () => {};
 			return { dir, paths, rt };
 		};
-		// 场景 1：父链只在历史里，历史文件被目录占位（EISDIR）⇒ 结单必须失败而不是 ok:true
+		// Scenario 1: the parent chain lives only in history and the history file is occupied by a directory (EISDIR) => the close must fail rather than return ok:true
 		const a = await buildTree("steward-readfail-eisdir-");
 		try {
 			await a.rt.createTask("boss", "根任务：读失败守卫");
@@ -887,7 +887,7 @@ it("task-model/ancestry-guard-readfail：历史读失败不得放行结单、roo
 			a.rt.stop();
 			rmSync(a.dir, { recursive: true, force: true });
 		}
-		// 场景 2：非 boss 根的成员单，孙单只带 rootTaskId（旧账本无 parentTaskId）也必须拦住
+		// Scenario 2: a member task below a non-boss root — a grandchild carrying only rootTaskId (an old ledger without parentTaskId) must still be blocked
 		const b = await buildTree("steward-rootid-member-");
 		try {
 			const t = await b.rt.createTask("w1", "成员根单", "boss");
@@ -938,25 +938,25 @@ it("task-model/task-lineage-history-all：>200 条历史时显式挂旧父单成
 				...(rootTaskId ? { rootTaskId } : {}),
 			});
 			const base = 1_767_000_000_000;
-			// 旧父链：根 ← 中间父单（只带 parentTaskId、不带 rootTaskId，root 必须靠沿历史链走到根）。
+			// Old parent chain: root <- intermediate parent (only parentTaskId, no rootTaskId, so the root must be walked up through the history chain).
 			appendTaskHistory(paths, hist("t-hist-root", "boss", undefined, undefined, base));
 			appendTaskHistory(paths, hist("t-lineage-old-parent", "m_fix", "t-hist-root", undefined, base + 1));
-			// 201 条更新的无关历史：把上面两条挤出 readTaskHistory 的默认 200 条窗口。
+			// 201 newer unrelated history rows: push the two above out of readTaskHistory's default 200-row window.
 			for (let i = 0; i < 201; i += 1) {
 				appendTaskHistory(paths, hist(`t-lineage-filler-${i}`, "boss", undefined, undefined, base + 10 + i));
 			}
-			// 默认窗口里放一条别人名下的历史父单：归属校验不得因为读全量而放宽。
+			// Put a history parent owned by someone else inside the default window: ownership checks must not loosen just because everything is read.
 			appendTaskHistory(paths, hist("t-lineage-foreign", "w2", "t-hist-root", "t-hist-root", base + 500));
 			expect(readTaskHistory(paths).every((h) => h.taskId !== "t-lineage-old-parent"), "前置：旧父单必须落在 readTaskHistory 默认 200 条窗口之外").toBeTruthy();
 			expect(readTaskHistory(paths).some((h) => h.taskId === "t-lineage-foreign"), "前置：跨人父单必须仍在默认窗口内").toBeTruthy();
 			try {
-				// 正常入口：m_fix 在 >200 条历史之后显式挂旧父单，root 应沿历史链推导到根。
+				// Normal entry point: m_fix explicitly attaches the old parent after >200 history rows, and root is derived by walking the history chain up to the root.
 				const child = await rt.createTask("w1", "沿历史父链补齐回归", "m_fix", undefined, {
 					parentTaskId: "t-lineage-old-parent",
 				});
 				expect(child.parentTaskId === "t-lineage-old-parent" && child.rootTaskId === "t-hist-root", `显式旧父单必须挂上且 root 推导到根：${JSON.stringify(child)}`).toBeTruthy();
 				expect(readTaskLedger(paths).get(child.taskId)?.rootTaskId, `账本必须持久化推导出的 rootTaskId：${JSON.stringify(readTaskLedger(paths).get(child.taskId))}`).toBe("t-hist-root");
-				// 归属校验保留：挂在别人名下的历史父单仍然被拒（不得为了读到就放宽）。
+				// Ownership checks hold: a history parent owned by someone else is still refused (reading it must not loosen the rule).
 				let crossErr = "";
 				try {
 					await rt.createTask("w1", "跨人挂接历史父单", "m_fix", undefined, { parentTaskId: "t-lineage-foreign" });

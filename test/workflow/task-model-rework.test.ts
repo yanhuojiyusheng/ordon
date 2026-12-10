@@ -38,13 +38,13 @@ it("report(kind=done) 自动绑定单活跃 taskId：单 active 自动补齐进 
 		() => openTasks,
 	);
 
-	// 1) 0 条未结单任务时省略 taskId 交卷 done 必须拒绝，不发出无主的 done 事件；progress/blocker 仍可无 taskId 发送
+	// 1) With zero open tasks, submitting done while omitting taskId must be rejected and must not emit an ownerless done event; progress/blocker may still be sent without taskId
 	const zeroDone = await callTool(reportTool, "r-zero", { kind: "done", text: "没有工单却交卷" });
 	expect(zeroDone.isError === true && emitted.length === 0, `0 条未结单任务省略 taskId 的 done 应拒绝：${JSON.stringify(zeroDone)}`).toBeTruthy();
 	const zeroProgress = await callTool(reportTool, "r-prog", { kind: "progress", text: "普通询问的进展说明" });
 	expect(!zeroProgress.isError && emitted.length === 1 && emitted[0]!.taskId === undefined, "progress 无 taskId 不受影响").toBeTruthy();
 
-	// 2) 恰好 1 条 active 工单（即使另有 1 条 queued 排队单）时省略 taskId 自动补全该 active taskId
+	// 2) With exactly one active task (even if one more is queued), omitting taskId auto-fills that active taskId
 	openTasks = [
 		{ taskId: "t-sole-active", state: "active" },
 		{ taskId: "t-queued-next", state: "queued" },
@@ -54,7 +54,7 @@ it("report(kind=done) 自动绑定单活跃 taskId：单 active 自动补齐进 
 			autoBound.details?.taskId === "t-sole-active" &&
 			emitted.at(-1)?.taskId === "t-sole-active", `单 active 工单省略 taskId 时必须自动绑定 t-sole-active：${JSON.stringify({ autoBound, last: emitted.at(-1) })}`).toBeTruthy();
 
-	// 3) 同时有 >=2 条并行 active 工单时省略 taskId 必须拒绝并列出候选编号
+	// 3) With >=2 parallel active tasks, omitting taskId must be rejected and the candidate ids listed
 	openTasks = [
 		{ taskId: "t-par-1", state: "active" },
 		{ taskId: "t-par-2", state: "active" },
@@ -92,11 +92,11 @@ it("rework_task 扩容至 2400 字（去掉 Schema maxLength 走友好中文报�
 			await rt.settlePending(3000);
 			expect(rt.assignedTasksOf("w1")[0]?.state, "前置：工单已进 pending_review").toBe("pending_review");
 
-			// 1) 上级向仅持有 pending_review 工单的下属发 talk（无论带不带 taskId）：不阻断事实询问，但醒目提醒改代码须调 rework_task
+			// 1) A supervisor talks to a subordinate holding only a pending_review task (with or without taskId): the factual question is not blocked, but a prominent warning says code changes require rework_task
 			const talkNoId = await rt.sendTalk("boss", "w1", "确认一下你是否覆盖了空指针分支？");
 			expect(talkNoId.ok && talkNoId.message.includes("rework_task") && talkNoId.message.includes(t1.taskId), `上级向 pending_review 下属发 talk 必须附带 rework_task 提醒：${talkNoId.message}`).toBeTruthy();
 
-			// 2) talk 与 rework_task 工具 Schema 不再写死 maxLength，超长时由 execute() 返回精确字数与中文引导
+			// 2) The talk and rework_task tool schemas no longer hard-code maxLength; when too long, execute() returns the exact character count plus a Chinese-side hint
 			const emitted: ReportEvent[] = [];
 			const mgrRework = createMemberReworkTaskTool(1, (ev: RackEvent) => { emitted.push(ev as ReportEvent); return true; });
 			const bossRework = createReworkTaskTool(() => rt as unknown as StewardRuntime);
@@ -114,8 +114,8 @@ it("rework_task 扩容至 2400 字（去掉 Schema maxLength 走友好中文报�
 			expect(overTalk.isError).toBe(true);
 			expect(textOf(overTalk)).toContain("412/400 chars");
 
-			// 3) Boss / Member 工具均放行 1650+ 字且 <=2400 字返工指令，并将 lastReworkText 持久化进账本；
-			//    [TASKS] Current 内联截断至 1200 字并指向 get_task，双侧 get_task 均展示全文。
+			// 3) Both Boss and Member tools accept 1650+ and <=2400 character rework instructions and persist lastReworkText into the ledger;
+			//    [TASKS] Current is inlined truncated to 1200 characters with a get_task pointer, and get_task on both sides shows the full text.
 			const mgrOk = await callTool(mgrRework, "m-rw", { taskId: t1.taskId, text: midText });
 			expect(!mgrOk.isError && emitted.length === 1, `部长 rework_task 应放行 1650+ 字指令：${JSON.stringify(mgrOk)}`).toBeTruthy();
 
@@ -154,13 +154,13 @@ it("update_task 推送无确认/insert 永不完成：及时回已保存与尽�
 		buildSampleTeam(dir);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-update-delivery", deliverToBoss: () => {} }));
 		const originalSync = rt.syncMemberContext;
-		// 合成一个 active 成员工单：insert 先置空，避免真的起回合。
+		// Synthesize an active member task: insert is emptied first so no round really starts.
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		const task = await rt.createTask("阿岩", "初始契约", "m_fix");
 		expect(typeof task.taskId, `应建立成员工单：${JSON.stringify(task)}`).toBe("string");
 
-		// 1) 正常成员入口：状态块推送永不回执，活动回合 insert 也永不完成；不得等 30s / 完整空闲回合。
+		// 1) Normal member entry: a state-block push never receipts, and an active round's insert never completes; it must not wait 30s or a fully idle round.
 		rt.syncMemberContext = () => new Promise(() => {});
 		rt.pool.insert = () => new Promise(() => {});
 		const emitted: ReportEvent[] = [];
@@ -185,7 +185,7 @@ it("update_task 推送无确认/insert 永不完成：及时回已保存与尽�
 		expect(emitted.length, `走同步 RPC 时不得回退单向事件：${JSON.stringify(emitted)}`).toBe(0);
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("推送未确认后的目标"), "账本正文必须已更新").toBeTruthy();
 
-		// 2) boss 入口同样不被挂起的 insert 拖住。
+		// 2) The boss entry point is likewise not dragged by a suspended insert.
 		const bossTool = createUpdateTaskTool(() => rt as unknown as StewardRuntime);
 		const bossStarted = Date.now();
 		const bossRes = await callTool(bossTool, "u-boss-hang", { taskId: task.taskId, goal: "boss 入口未确认后的目标" });
@@ -194,7 +194,7 @@ it("update_task 推送无确认/insert 永不完成：及时回已保存与尽�
 		expect(!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("best effort") && bossText.includes("no need to call update_task again"), `boss 入口应返回尽力而为回执并透出真实 state：${bossText}`).toBeTruthy();
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("boss 入口未确认后的目标"), "账本正文必须已更新").toBeTruthy();
 
-		// 3) 恢复：不再挂起后，下一次同步能重建出账本里的最新契约。
+		// 3) Recovery: once it is no longer suspended, the next sync rebuilds the ledger's latest contract.
 		rt.syncMemberContext = originalSync;
 		rt.pool.insert = async () => "";
 		await rt.syncMemberContext("w1", true);
@@ -210,7 +210,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 	try {
 		buildSampleTeam(dir);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-update-pending", deliverToBoss: () => {} }));
-		// 合成 pending_review：首轮正常交卷，后续不改口。
+		// Synthesize pending_review: the first round submits normally and never changes its story afterwards.
 		rt.pool.runTask = async () => ({ status: "done", text: "首轮完成，等待验收" });
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -232,7 +232,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		const textOf = (res: { content: Array<{ type: string; text?: string }> }): string =>
 			res.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 
-		// 1) reworkTask 抛错（契约/返工状态已落盘后才异常）：不得让 RPC 把整个更新报失败。
+		// 1) reworkTask throws (the anomaly comes after the contract/rework state is already persisted): the RPC must not report the whole update as failed.
 		rt.tasks.reworkTask = async () => {
 			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(task.taskId);
@@ -252,7 +252,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 				&& !textOf(thrown.res).includes("Retry"), `返工抛错应返回 updated 且只报未确认：${JSON.stringify(thrown.res)}`).toBeTruthy();
 		expect(recOf()?.state, "返工抛错后账本已落盘的状态不应被回滚").toBe("active");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("异常拒绝 后的新契约"), "返工抛错时账本正文必须已更新").toBeTruthy();
-		// 为后续场景恢复待验收前置（抛错模拟本身已经落盘 active）。
+		// Restore the pending-review precondition for later scenarios (the throwing simulation itself already persisted active).
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(task.taskId);
 			if (rec) {
@@ -262,7 +262,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 			}
 		});
 
-		// 1b) 明确拒绝（及时返回 ok:false）：账本仍 pending_review，契约已保存；不得报成更新失败。
+		// 1b) An explicit rejection (ok:false returned promptly): the ledger stays pending_review and the contract is saved; it must not be reported as an update failure.
 		rt.tasks.reworkTask = async () => ({ ok: false, status: "blocked", message: "测试拒绝：归属已改派" });
 		const rejected = await runMemberUpdate("明确拒绝");
 		expect(!rejected.res.isError && rejected.res.details?.status === "completed" && rejected.res.details?.reactivated === undefined
@@ -271,7 +271,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		expect(recOf()?.state, "明确拒绝后账本仍应 pending_review").toBe("pending_review");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("明确拒绝 后的新契约"), "明确拒绝时账本正文必须已更新").toBeTruthy();
 
-		// 2) reworkTask 永不返回：边界只短等，不耗尽 RPC；不得硬判成功/失败，也不得诱导重试。
+		// 2) reworkTask never returns: the boundary only waits briefly instead of exhausting the RPC; it must not hard-judge success/failure, nor invite retries.
 		rt.tasks.reworkTask = () => new Promise(() => {});
 		const hung = await runMemberUpdate("未确认");
 		expect(hung.elapsed, `reworkTask 永不返回时必须短等返回，实际 ${hung.elapsed}ms`).toBeLessThan(2500);
@@ -284,7 +284,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		expect(recOf()?.state, "未确认时不得擅自改账本状态").toBe("pending_review");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("未确认 后的新契约"), "未确认时账本正文必须已更新").toBeTruthy();
 
-		// 3) 正常及时：真实 reworkTask 成功，回报真实状态与已确认。
+		// 3) Normally prompt: the real reworkTask succeeds and the real state plus confirmation are reported.
 		rt.tasks.reworkTask = originalRework;
 		rt.pool.runTask = () => new Promise(() => {});
 		const timely = await runMemberUpdate("已确认");
@@ -294,10 +294,10 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 				&& textOf(timely.res).includes("rework was confirmed")
 				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "requeued as queued" : "reactivated as active"), `正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`).toBeTruthy();
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新").toBeTruthy();
-		// 3b) 确认态为 queued（成员还有回合在跑，返工接在队尾）：回执必须带「已重新排队…自动切回」后缀，不能只报状态值；active 态不得误带该后缀。
+		// 3b) A queued confirmation state (the member still has a running round, so the rework joins the tail): the receipt must carry the "requeued... switched back automatically" suffix instead of only the state value; the active state must not carry it by mistake.
 		expect(!textOf(timely.res).includes("自动切回"), `active 起跑回执不得带排队后缀：${textOf(timely.res)}`).toBeTruthy();
 		const queuedReentry = await (async () => {
-			// 重新造待验收前置，再合成 queued 终态：只有 pending_review 入口才会走返工观察分支。
+			// Rebuild the pending-review precondition, then synthesize a queued terminal state: only the pending_review entry goes through the rework observation branch.
 			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(task.taskId);
 				if (rec) {
@@ -307,7 +307,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 				}
 			});
 			rt.tasks.reworkTask = async () => {
-				// 只合成账本终态：返工已落盘为 queued，后续 reload 才能读到。
+				// Synthesize the ledger terminal state only: the rework was persisted as queued so the later reload can read it.
 				rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 					const rec = tasks.get(task.taskId);
 					if (rec) {
@@ -326,7 +326,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 				&& textOf(queuedReentry.res).includes("requeued as queued; it switches back to the worktree automatically once the member's current task finishes")
 				&& textOf(queuedReentry.res).includes("rework was confirmed"), `queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`).toBeTruthy();
 
-		// 4) 返工已落盘、但账本重读失败：回执必须显式标记 stateReloadFailed，不能只留一个缺席的 state 让人误读成「状态正常」。
+		// 4) The rework is persisted but the ledger re-read fails: the receipt must explicitly mark stateReloadFailed instead of leaving an absent state that reads as "state is fine".
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(task.taskId);
 			if (rec) {
@@ -339,7 +339,7 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		rt.tasks.reworkTask = async () => ({ ok: true, taskId: task.taskId, target: "w1", codename: "阿岩", message: "返工已落账" });
 		let reloadCalls = 0;
 		rt.tasks.reloadAssignedTasks = () => {
-			// 直调 updateTask 的入口链会先来两次「成功」重读（host.reload + 入口 reload），只让返工后的终态重读失败。
+			// The direct updateTask entry chain does two "successful" re-reads first (host.reload + entry reload); only the post-rework terminal re-read is failed.
 			if (reloadCalls++ < 2) {
 				originalReload();
 				return;
@@ -407,17 +407,17 @@ it("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错�
 			);
 			const toolByName = new Map(toolList.map((t) => [t.name, t] as const));
 
-			// 1) board 写与读在当轮 tool_result 直接拿到真实看板正文，不落旧单向事件、不发 [from steward] 唤醒
+			// 1) board writes and reads get the real board text straight in the same turn's tool_result, emitting no legacy unidirectional event and no [from steward] wake-up
 			const bWrite = await callTool(toolByName.get("board"), "rpc-b1", { content: "# 修复部公约\n保持最小改动" });
 			expect(!bWrite.isError && bWrite.details?.status === "completed", `board 写入应同步完成：${JSON.stringify(bWrite)}`).toBeTruthy();
 			const bRead = await callTool(toolByName.get("board"), "rpc-b2", {});
 			expect(!bRead.isError && textOf(bRead).includes("保持最小改动"), `board 读取应当轮直接返回看板内容：${JSON.stringify(bRead)}`).toBeTruthy();
 
-			// 2) worktree init 在运行中回合内同步建好部门分支并返回路径，不因等待自身 waitForIdle 死锁
+			// 2) worktree init creates the department branch synchronously inside a running turn and returns its path, without deadlocking on its own waitForIdle
 			const wtInit = await callTool(toolByName.get("worktree"), "rpc-wt1", { action: "init" });
 			expect(!wtInit.isError && wtInit.details?.status === "completed" && typeof wtInit.details?.branch === "string", `worktree init 应同步返回新建部门主分支信息：${JSON.stringify(wtInit)}`).toBeTruthy();
 
-			// 3) 免审 hire 当轮毫秒级同步入册，紧接同轮 create_task 即可派活并直接拿到真实 taskId
+			// 3) An approval-free hire is registered in milliseconds in the same turn, so a create_task in that same turn can dispatch immediately and get the real taskId
 			const hireRes = await callTool(toolByName.get("hire"), "rpc-h1", {
 				members: [{ name: "r_sync", codename: "阿核", role: "reviewer" }],
 			});
@@ -434,7 +434,7 @@ it("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错�
 			expect(!createRes.isError && typeof createdTaskId === "string" && createdTaskId.startsWith("t-"), `create_task 必须在当轮 tool_result 同步返回真实 taskId：${JSON.stringify(createRes)}`).toBeTruthy();
 			await rt.settlePending(3000);
 
-			// 4) 越权操作当轮直接返回 isError: true；合法 update_task / rework_task / finish_task / fire 全程零 [from steward] 唤醒
+			// 4) An unauthorized operation returns isError: true in the same turn; legitimate update_task / rework_task / finish_task / fire cause zero [from steward] wake-ups throughout
 			const badCreate = await callTool(toolByName.get("create_task"), "rpc-c-bad", { target: "boss", goal: "反向派单" });
 			expect(badCreate.isError === true && textOf(badCreate).includes("Refused"), `越权派单应当轮直接报错：${JSON.stringify(badCreate)}`).toBeTruthy();
 
@@ -450,8 +450,8 @@ it("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错�
 			expect(emittedFallback.length, `注入 callHost 时不得再走旧单向 emit：${emittedFallback.length}`).toBe(0);
 			expect(stewardWakeups.length, `同步 RPC 不得向部长会话注入冗余 [from steward] 唤醒：${JSON.stringify(stewardWakeups)}`).toBe(0);
 
-			// 5) 满 10 人且单批 >=30% 触发人工审批的 hire：立即返回 status="pending" 不卡死工具调用，用户拍板后再异步通知部长
-			// buildSampleTeam 已有 7 人：先免审补 2 人至 9 人（<10 人免审），再单批招 3 人（9+3=12>=10 且 3>=ceil(9*0.3)=3）触发人工审批
+			// 5) A hire at 10+ members with a single batch of >=30% triggers human approval: it returns status="pending" at once without blocking the tool call, and the manager is notified asynchronously after the user decides
+			// buildSampleTeam already has 7 members: top up 2 to 9 without approval (<10 is approval-free), then hire 3 in one batch (9+3=12>=10 and 3>=ceil(9*0.3)=3), which triggers human approval
 			await rt.hire([
 				{ name: "extra1", codename: "甲一", role: "worker", department: "修复部" },
 				{ name: "extra2", codename: "甲二", role: "worker", department: "修复部" },
@@ -493,7 +493,7 @@ it("task-model/notes-unreadable：交接笔记不可读不得阻断派活与状�
 			await hold.promise;
 			return { status: "done", text: "笔记坏了也照常完成" };
 		};
-		// 存在但读不出来的笔记（这里用目录占位模拟权限/损坏的读盘失败）：existsSync 为真、readFileSync 必抛。
+		// A note that exists but cannot be read (a directory stands in for a permission/corruption read failure): existsSync is true and readFileSync always throws.
 		const notePath = notesFile(paths, "w1");
 		mkdirSync(notePath, { recursive: true });
 		try {
@@ -512,7 +512,7 @@ it("task-model/notes-unreadable：交接笔记不可读不得阻断派活与状�
 			const settled = runtime.snapshotReloadTasks().find((item) => item.taskId === task.taskId);
 			expect(!settled, `任务应正常结算退出 pending，而不是卡成失败：${JSON.stringify(settled)}`).toBeTruthy();
 
-			// 修好文件后，下一次刷新必须能恢复笔记（可选失败只影响本次读，不留粘滞状态）。
+			// Once the file is fixed the next refresh must recover the note (an optional failure only affects this read and leaves no sticky state).
 			rmSync(notePath, { recursive: true, force: true });
 			writeFileSync(notePath, "恢复的交接笔记：继续按原计划", "utf8");
 			await runtime.syncMemberContext("w1", true);
@@ -537,7 +537,7 @@ it("task-model/report-task-id：显式无效或他人工单编号不得被误接
 	const replyOf = (result: { content?: Array<{ type: string; text?: string }> }): string =>
 		result.content?.map((c) => c.text ?? "").join("") ?? "";
 
-	// 正常入口旧码红证：显式他人工单编号曾被当成本单交卷投递（回执「已提交任务 t-other-9 验收报告」）。
+	// Red proof for the old normal-entry code: an explicit task id belonging to someone else was once taken as this task's submission (receipt "submitted task review report t-other-9").
 	const foreign = await callTool(tool, "r1", { text: "交卷", kind: "done", taskId: "t-other-9" });
 	expect(foreign.isError && emitted.length === 0, `他人工单编号必须拒绝且不投递：${JSON.stringify(foreign)}`).toBeTruthy();
 	expect(replyOf(foreign).includes("t-other-9") && replyOf(foreign).includes("t-own-1"), `拒绝反馈须点明错误编号与可汇报工单：${replyOf(foreign)}`).toBeTruthy();
@@ -577,29 +577,29 @@ it("talk 带 taskId 校验：放行发信人自身任务与接收人派出的任
 			const chenTask = await runtime.createTask("chen", "老陈复审单", "an");
 			await runtime.settlePending(3000);
 
-			// 1) 下属带着自己的 taskId 向部长发 talk（复现阿舟 -> 小安）必须放行
+			// 1) A subordinate sends talk to the manager with its own taskId (reproducing A-zhou -> Xiao An), which must pass
 			const subToMgrOwn = await runtime.sendTalk("zhou", "an", "确认一下边界条件", zhouTask.taskId);
 			expect(subToMgrOwn.ok, `下属带自己 taskId 问部长必须放行：${subToMgrOwn.message}`).toBe(true);
 
-			// 2) 下属向部长询问部长派出的兄弟单上下文（recordById.assigner === target）也放行
+			// 2) A subordinate asking the manager for the context of a sibling task the manager dispatched (recordById.assigner === target) also passes
 			const subToMgrSibling = await runtime.sendTalk("zhou", "an", "小陆那单接口定了没", luTask.taskId);
 			expect(subToMgrSibling.ok, `下属向派活部长询问同组工单应放行：${subToMgrSibling.message}`).toBe(true);
 
-			// 3) 同级（reviewer -> worker）带着自己的复审 taskId 核实事实必须放行
+			// 3) A peer (reviewer -> worker) verifying facts with its own review taskId must pass
 			const peerOwn = await runtime.sendTalk("chen", "zhou", "复审时核对一下该分支逻辑", chenTask.taskId);
 			expect(peerOwn.ok, `同级带发信人自己 taskId 沟通应放行：${peerOwn.message}`).toBe(true);
 
-			// 4) 部长带着本部门父任务 taskId 找下属对齐必须放行
+			// 4) A manager aligning with a subordinate using the department parent task's taskId must pass
 			const mgrParent = await runtime.sendTalk("an", "zhou", "对齐下主单上下文", deptTask.taskId);
 			expect(mgrParent.ok, `部长带自己父任务 taskId 沟通应放行：${mgrParent.message}`).toBe(true);
 
-			// 5) 部长给阿舟发消息却错填小陆的 taskId：仍必须拦截并提示可省略 taskId
+			// 5) A manager messaging A-zhou but filling in Xiao Lu's taskId: still blocked, with the hint that taskId can be omitted
 			const wrongSub = await runtime.sendTalk("an", "zhou", "把测试补一下", luTask.taskId);
 			expect(wrongSub.ok).toBe(false);
 			expect(wrongSub.message).toContain("unrelated to this conversation");
 			expect(wrongSub.message).toContain("omit taskId");
 
-			// 6) 同级阿舟找老陈却填了无关第三方小陆的 taskId：仍必须拦截
+			// 6) A peer, A-zhou, contacting Lao Chen but filling in an unrelated third party's (Xiao Lu's) taskId: still blocked
 			const wrongPeer = await runtime.sendTalk("zhou", "chen", "顺便看一眼", luTask.taskId);
 			expect(wrongPeer.ok).toBe(false);
 			expect(wrongPeer.message).toContain("unrelated to this conversation");

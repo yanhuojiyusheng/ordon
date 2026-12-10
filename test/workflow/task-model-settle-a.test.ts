@@ -40,7 +40,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			markDirty();
 		});
 	};
-	// 子场景之间必须清掉账本上一条，否则残留的 pending_review 会改变下一条 talk 的 scope 口径。
+	// Each sub-scenario must clear the ledger row from the previous one, or a leftover pending_review changes the next talk's scope criterion.
 	const dropRecord = (rt: TestRuntime, taskId: string) => {
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.delete(taskId);
@@ -62,7 +62,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 		};
 		rt.start();
 
-		// 1｜有效 journal：另一前台登记的同 id 未结返工（priorReportKey 等于当前失败报告 stat）⇒ 不重派。
+		// 1 | Valid journal: another front desk registered an open rework with the same id (priorReportKey equals the current failed report's stat) => no redispatch.
 		{
 			const taskId = unique();
 			const path = reportFile(paths, taskId);
@@ -78,7 +78,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			const before = runs;
 			const talk = await rt.reworkTask("boss", taskId, "请返工");
 			expect(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`).toBeTruthy();
-			// 排程是异步的：必须等本可能在途的返工跑完，才能断言「真的没重派」。
+			// Scheduling is asynchronous: wait for a possibly in-flight rework to finish before asserting "really not redispatched".
 			await rt.settlePending(2000);
 			expect(runs, `有未结 journal 的同 id 孤儿不得重派，runs ${before}→${runs}`).toBe(before);
 			const kept = rt.assignedTasksOf("w1").find((rec) => rec.taskId === taskId);
@@ -87,7 +87,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			dropRecord(rt, taskId);
 		}
 
-		// 2｜无效 journal：priorReportKey 与当前 stat 不等（返工已写过新报告）⇒ readTasks 不可见 ⇒ 按无 journal 判孤儿，允许重派。
+		// 2 | Invalid journal: priorReportKey differs from the current stat (the rework already wrote a newer report) => readTasks cannot see it => treat it as an orphan without a journal and allow a redispatch.
 		{
 			const taskId = unique();
 			const path = reportFile(paths, taskId);
@@ -109,7 +109,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			dropRecord(rt, taskId);
 		}
 
-		// 3｜失败终局：真失败（rack 报错）必须把账本推进 pending_review 并落 failed 报告。
+		// 3 | Terminal failure: a real failure (rack error) must advance the ledger to pending_review and persist a failed report.
 		{
 			const started = deferred<void>();
 			rt.pool.runTask = async () => {
@@ -126,7 +126,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			dropRecord(rt, task.taskId);
 		}
 
-		// 3｜歧义保护：真 active（带隔离 worktree）与失败孤儿同在时，无 taskId 的 talk 必须要求指名，不得直接切到孤儿。
+		// 3 | Ambiguity guard: with a real active task (with an isolated worktree) and a failed orphan present, a talk without taskId must demand naming instead of switching to the orphan.
 		{
 			const started = deferred<void>();
 			const settle = deferred<{ status: "done"; text: string }>();
@@ -137,7 +137,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			};
 			const live = await rt.createTask("w1", "在隔离目录里改造模块", undefined, undefined, { isolate: true });
 			await started.promise;
-			// 歧义判据靠 scope 里「有隔离 worktree 的任务」撑起来：没 worktree 的 active 会让 scopeWts 为空，同一 case 也能过（假绿）。
+			// The ambiguity criterion is propped up by "tasks with an isolated worktree" in scope: an active task without a worktree leaves scopeWts empty and the same case passes (a fake green).
 			const liveWorktree = rt.worktreeOf(live.taskId);
 			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `真 active 必须真带隔离 worktree（否则 scopeWts 为空，歧义保护走不到）：${JSON.stringify(liveWorktree)}`).toBeTruthy();
 			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `真 active 必须仍在账本里且是 active（歧义不能靠孤儿撑起），实际 ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`).toBe("active");
@@ -156,7 +156,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			await rt.settlePending(5000);
 		}
 
-		// 4｜原 pending_review 打回（同轮未结束先 report(done)）：账本必须回 active、reportedDone=false。
+		// 4 | Reworking an original pending_review (report(done) before the turn ended): the ledger must return to active with reportedDone=false.
 		{
 			const started = deferred<void>();
 			const settle = deferred<{ status: "done"; text: string }>();
@@ -206,7 +206,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		const handler = rt.pool.eventHandlers[0]!;
 		const DELIVERY = "结论：已修好，见 lib/hooks.ts:347";
 
-		// ---- 正向：report(done) 后同一回合失败 ----
+		// ---- positive: report(done) then the same turn fails ----
 		const t1 = await rt.createTask("w1", "修主题切换闪烁");
 		await entered.promise;
 		handler("w1", {
@@ -229,11 +229,11 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(afterFail?.reportedDone, "失败回合不得清掉已交卷标记").toBe(true);
 		expect(afterFail?.state, `失败后应停在 pending_review 等验收，实际 ${afterFail?.state}`).toBe("pending_review");
 
-		// 消费面 1：状态块里回显的 [LAST REPORT] 也必须是交付正文。
+		// Consumer 1: the [LAST REPORT] echoed in the state block must also be the delivered body.
 		const taskText = rt.getTaskText({ taskId: t1.taskId });
 		expect(taskText.includes(DELIVERY) && taskText.includes("[LAST REPORT]"), `状态块 [LAST REPORT] 应含交付正文：\n${taskText}`).toBeTruthy();
 
-		// 消费面 2：交接簿里出现的正文，报告文件里也必须出现（不得出现「只在 handover.json 留了正文」）。
+		// Consumer 2: a body appearing in the handover book must also appear in the report file (never "the body only lives in handover.json").
 		const handoverTexts: string[] = [];
 		const handoverPath = join(dir, ".pi", "steward", "handover.json");
 		if (existsSync(handoverPath)) {
@@ -250,7 +250,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 			walk(JSON.parse(readFileSync(handoverPath, "utf8")));
 		}
 
-		// 自动报告（settleTaskOutcome 落的那份）：正文在 `## Result`、诊断在既有 `## Warnings`、status 仍是 failed。
+		// The automatic report (written by settleTaskOutcome): the body sits under `## Result`, diagnostics under the existing `## Warnings`, status is still failed.
 		const autoBody = readFileSync(t1.reportPath, "utf8");
 		expect(autoBody.includes("- status: failed"), `自动报告应标出失败：\n${autoBody}`).toBeTruthy();
 		expect(autoBody.includes(DELIVERY), `自动报告应保留正式交付正文：\n${autoBody}`).toBeTruthy();
@@ -258,7 +258,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(autoBody.includes("## Warnings") && autoBody.includes("error: temporary rack failure"), `失败诊断应挪进 ## Warnings：\n${autoBody}`).toBeTruthy();
 		expect(handoverTexts.every((text) => autoBody.includes(text)), `交接簿里的正文报告文件里也必须有：${JSON.stringify(handoverTexts)}`).toBeTruthy();
 
-		// 最终文件（finish_task 落的那份）同样要保留正文。
+		// The final file (written by finish_task) must preserve the body as well.
 		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "验收通过" });
 		expect(fin.ok, `验收结单应成功：${JSON.stringify(fin)}`).toBeTruthy();
 		const finalBody = readFileSync(t1.reportPath, "utf8");
@@ -266,7 +266,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(!finalBody.includes("error: temporary rack failure"), `最终报告不得把正文换成裸 error：\n${finalBody}`).toBeTruthy();
 		expect(!finalBody.includes("## Warnings"), `正常验收（status=done）不该凭空多出 Warnings 段：\n${finalBody}`).toBeTruthy();
 
-		// ---- 反向 1：纯失败（没 report(done)）仍走旧格式 ----
+		// ---- reverse 1: a pure failure (no report(done)) still uses the old format ----
 		const entered2 = deferred<void>();
 		const holdTurn2 = deferred<void>();
 		rt.pool.runTask = async () => {
@@ -285,8 +285,8 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(plainBody.includes("## Result\n\nerror: rack rack-1 exited (code=7, signal=null)"), `纯失败报告应保持旧 error 格式：\n${plainBody}`).toBeTruthy();
 		expect(!plainBody.includes("## Warnings"), `纯失败报告不得新增 Warnings 段：\n${plainBody}`).toBeTruthy();
 
-		// 不得回归的反例：纯失败工单被 finish_task(done) 收口后，报告仍走 `failed ? … : reply` 的旧形态，
-		// `- status` 变 done、`## Result` 是成员正文（这里就是失败文案），不得凭空带出 `## Warnings`。
+		// A counter-example that must not regress: after a pure-failure task is closed by finish_task(done), the report keeps the old `failed ? ... : reply` shape,
+		// `- status` becomes done, `## Result` holds the member's body (here the failure copy), and no `## Warnings` may appear out of nowhere.
 		const plainFin = await rt.finishTask("boss", t2.taskId, { outcome: "done", summary: "验收：这轮确实没产出" });
 		expect(plainFin.ok, `纯失败工单也应能验收结单：${JSON.stringify(plainFin)}`).toBeTruthy();
 		const plainFinalBody = readFileSync(t2.reportPath, "utf8");
@@ -294,7 +294,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(plainFinalBody.includes("Failed: rack rack-1 exited (code=7, signal=null)"), `结单报告应保留失败文案：\n${plainFinalBody}`).toBeTruthy();
 		expect(!plainFinalBody.includes("## Warnings"), `没交过正式正文的工单结单时不得新增 Warnings：\n${plainFinalBody}`).toBeTruthy();
 
-		// ---- 取消路径守门：不许把取消总结从原 `## Result` 路径挪走 ----
+		// ---- cancellation gate: the cancellation summary must not be moved off its original `## Result` path ----
 		const entered4 = deferred<void>();
 		const holdTurn4 = deferred<void>();
 		rt.pool.runTask = async (_name: string, _text: string, _timeout: number | undefined, signal: AbortSignal | undefined) => {
@@ -320,15 +320,15 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		holdTurn4.resolve();
 		await rt.settlePending(3000);
 		const cancelBody = readFileSync(t4.reportPath, "utf8");
-		// 取消口径已翻转（boss 08:09）：已确证正式交付的工单被取消，`## Result` 必须保留交付正文，
-		// 诊断（`error: cancelled`）挪进既有 `## Warnings` 段 —— 取消不能把成员交的东西一起抹掉。
+		// The cancellation criterion has flipped (boss 08:09): when a task with confirmed formal delivery is cancelled, `## Result` must keep the delivered body and
+		// the diagnostic (`error: cancelled`) moves into the existing `## Warnings` section — cancelling must not wipe what the member handed in.
 		const cancelResult = cancelBody.split("\n## Result\n\n")[1]?.split("\n\n##")[0]?.trim() ?? "";
 		expect(cancelResult, `取消报告的 ## Result 必须是正式交付正文：\n${cancelBody}`).toBe("取消前交付");
 		expect(!cancelResult.includes("[验收结单"), `取消报告不得带验收结单尾注：\n${cancelBody}`).toBeTruthy();
 		expect(cancelBody.includes("- status: failed"), `取消必须保留 failed 状态：\n${cancelBody}`).toBeTruthy();
 		expect(cancelBody.includes("## Warnings\n\nerror: cancelled"), `取消原因必须在 ## Warnings 里可见：\n${cancelBody}`).toBeTruthy();
 
-		// ---- 反向 2：report(done) 两次，以最后一次为准（F8 不回归）----
+		// ---- reverse 2: report(done) twice, the last one wins (F8 does not regress) ----
 		const entered3 = deferred<void>();
 		const holdTurn3 = deferred<void>();
 		rt.pool.runTask = async () => {
@@ -393,9 +393,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 	};
 	const reportText = (task: { reportPath: string }) => (existsSync(task.reportPath) && statSync(task.reportPath).isFile() ? readFileSync(task.reportPath, "utf8") : "");
 	/**
-	 * 等报告落盘：`runTask` 返回之前 `exit` 就已经 resolve，而 `settleDeliveredReport` 是回合收尾里
-	 * 那个同步写盘函数 —— 只等 `exited()` 就断言会看运气（实测 3 跑 1 绿 2 红）。这里轮询文件，
-	 * 不红判据不变：真写不出来照样超时后断言失败。
+	 * Wait for the report to land: `exit` has already resolved before `runTask` returns, while `settleDeliveredReport` is the synchronous
+	 * disk-write call at the end of the turn — asserting after merely awaiting `exited()` is a coin flip (measured 1 green, 2 red out of 3 runs). This polls the file;
+	 * the red criterion is unchanged: a report that truly cannot be written still fails the assertion after the timeout.
 	 */
 	const waitReport = async (task: { reportPath: string }, timeoutMs = 2_000) => {
 		const deadline = Date.now() + timeoutMs;
@@ -405,7 +405,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 		}
 		return existsSync(task.reportPath) && statSync(task.reportPath).isFile();
 	};
-	/** 等真实状态（不是「让出 N 次宏任务」）：超时即断言失败，判据不放宽。 */
+	/** Wait for real state (not "yield N macrotasks"): a timeout fails the assertion, the criterion is never relaxed. */
 	const waitFor = async (predicate: () => boolean, what: string, timeoutMs = 3_000) => {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
@@ -416,9 +416,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 	};
 	const DELIVERY = "结论：防抖改好了，见 lib/hooks.ts:347";
 	/**
-	 * 回合桩：`onRound` 决定这一轮怎么结束 —— 返回 `true` 表示「先交卷、再等自己这条工单被 abort」
-	 * （正确的探测窗口，boss 的 gate 口径），返回 `false` 表示这一轮正常跑完。
-	 * 粗时序（先 abort 后交卷）走的是 `settleTaskOutcome` 的正常结算，`pausedTasks:0` 假绿，所以必须 gate。
+	 * Turn stub: `onRound` decides how this round ends — returning `true` means "submit first, then wait for this very task to be aborted"
+	 * (the correct observation window, boss's gate criterion); returning `false` means this round simply runs to completion.
+	 * The crude order (abort first, then submit) goes through `settleTaskOutcome`'s normal settlement and gives a fake green with `pausedTasks:0`, hence the gate.
 	 */
 	const makeRuns = (onRound?: (round: number, signal: AbortSignal | undefined) => boolean | Promise<boolean>) => {
 		const exits: Array<ReturnType<typeof deferred<number>>> = [];
@@ -447,7 +447,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			runs: () => runs,
 			enter: (round: number) =>
 				entered.length >= round ? Promise.resolve() : entered[round - 1]?.promise ?? new Promise(() => {}),
-			// 有界等待：变异体让工单提前结算时会永远等不到下一轮，5s 后给出可读的失败而不是挂住整条单测。
+			// Bounded wait: when a mutant settles the task early the next round never arrives, so after 5s it fails readably instead of hanging the whole case.
 			waitEnter: async (round: number) => {
 				const timeoutAt = Date.now() + 5_000;
 				while (entered.length < round) {
@@ -470,12 +470,12 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 		return rt;
 	};
 	/**
-	 * 交卷：工单 id 从账本里现查，不依赖外部 `task` 变量 —— `createTask` 一返回首轮可能就已经开跑，
-	 * 抓在轮次闭包里的 `task` 这时还是 `undefined`，交卷会被当成「不存在的工单」静默丢掉。
+	 * Submit: the task id is looked up from the ledger at that moment, never from an outer `task` variable — `createTask` may already start its first round when it returns,
+	 * so the `task` captured in the round closure is still `undefined` then, and submitting would be silently dropped as "no such task".
 	 */
 	const deliverDone = async (rt: TestRuntime, text: string) => {
-		// 同一 `dir` 的账本跨段累积：先认「此刻在跑的这条」，再退到最新一条，否则会交卷到前一段留下的工单上。
-		// 注意 `pending` 的值是 `QueuedTask`（没有 `taskId` 字段），id 在 map 的键上。
+		// The ledger accumulates across sections in the same `dir`: first take "the one running right now", then fall back to the newest, or the submission lands on a task left by an earlier section.
+		// Note that `pending`'s values are `QueuedTask` (no `taskId` field); the id lives in the map key.
 		const liveId = [...rt.pending.entries()].find(([, task]) => task.target === "w1")?.[0];
 		const recs = [...rt.assignedTasks.values()].filter((item) => item.target === "w1");
 		const taskId = liveId ?? recs.sort((a, b) => b.createdAt - a.createdAt)[0]?.taskId;
@@ -484,8 +484,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 		await new Promise((resolve) => setImmediate(resolve));
 	};
 	/**
-	 * 每节换一个干净目录：账本、`tasks.json`、journal 行都是跨节共享的，
-	 * 上一节留下的未结单/暂停行会让下一节的 `createTask` 直接被闸门拒掉（实测 run1 红在这里）。
+	 * Each section gets a clean directory: the ledger, `tasks.json` and journal rows are shared across sections,
+	 * and open tasks/paused rows left by the previous section make the next section's `createTask` be rejected by the gate outright (measured: run1 went red here).
 	 */
 	const freshDir = () => {
 		dir = mkdtempSync(join(writableTmpRoot(), "steward-p1-settle-"));
@@ -495,7 +495,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 	const startedRuntimes = [];
 	try {
 
-		// ---- ① 主线：report(done) → pause abort → 只补报告、不重跑 ----
+		// ---- (1) main line: report(done) -> pause abort -> only fill in the report, no rerun ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1");
@@ -520,8 +520,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			expect(!result.includes("这一轮没有任何正文输出"), `不得把交付正文丢成空正文：${JSON.stringify(result)}`).toBeTruthy();
 			expect(!result.includes("cancelled"), `abort 的运行状态不得写进 ## Result：${JSON.stringify(result)}`).toBeTruthy();
 			expect(rt.assignedTasks.get(task.taskId)?.state, `账本应停在待验收：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
-			// 本版不再按 taskId 摘暂停快照：保留记录、靠既有 settled 谓词过滤任务，成员暂停身份不丢。
-			// 方向反转：补写之后这条必须**原样留着**（taskId + 当时代次都对得上）。
+			// This version no longer strips pause snapshots by taskId: records are kept and tasks are filtered by the existing settled predicate, so a member's paused identity survives.
+			// Direction flipped: after the backfill this entry must be **kept as is** (the taskId and the generation both match).
 			expect(rt.pausedTasks.some((entry) => entry.taskId === task.taskId && (entry.generation ?? 1) === 1), `补写报告后暂停记录必须原样保留（不许按 taskId 摘快照）：${JSON.stringify(rt.pausedTasks)}`).toBeTruthy();
 			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `本次执行完的 journal 行应删掉，实际 ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(0);
 			expect(rt.tracker.get("w1")?.note, `暂停 note 不得被覆盖：${JSON.stringify(rt.tracker.get("w1"))}`).toBe("paused（waiting for resume）");
@@ -530,7 +530,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- ② 报告保存失败：不删行、不剔快照，修好后恢复路径重跑并补写 ----
+		// ---- (2) report persistence failure: no row deleted, no snapshot stripped; after the fix the resume path reruns and backfills ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1b");
@@ -543,7 +543,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.pool.runTask = run.runTask;
 			task = await rt.createTask("w1", "改 config 的默认值");
 			await run.waitEnter(1);
-			// 报告路径上先放同名目录：rename 到已存在目录必 EISDIR。必须在 abort 之前放，晚一步就写成功了。
+			// Put a directory with the same name on the report path first: renaming onto an existing directory always fails with EISDIR. It must be in place before abort; one step late and the write succeeds.
 			mkdirSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true });
 			await rt.pauseWork("P1 暂停-写失败");
 			await run.exited(1);
@@ -553,21 +553,21 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			expect(!existsSync(task.reportPath) || !statSync(task.reportPath).isFile(), `写失败不得留下半份报告：${task.reportPath}`).toBeTruthy();
 			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `写失败后 journal 行不得被删：${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(1);
 			expect(rt.pausedTasks.some((item) => item.taskId === task.taskId), "写失败后暂停快照不得被剔（否则摘要虚报已恢复、且无处再跑）").toBeTruthy();
-			// 修好写盘之后，恢复路径必须还能再跑一次并补写报告（失败不是静默吞工）。
+			// Once disk writes are fixed, the resume path must be able to run once more and backfill the report (a failure is not silently swallowed work).
 			rmSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true, force: true });
 			console.log(`[2 故障排除后] path_exists=${existsSync(join(pathsNow().reports, `${task.taskId}.md`))}`);
 			const retry = makeRuns(async () => {
 				await deliverDone(rt, "结论：重跑后补写的默认值");
-				return false; // 故障已排除，重跑这一轮正常跑完并结算（它必须能把报告写出去）
+				return false; // The fault is cleared: this rerun completes normally and settles (it must be able to write the report out)
 			});
 			rt.pool.runTask = retry.runTask;
 			const resumed = await rt.resumeWork();
 			expect(resumed.resumedTasks, `写失败后恢复必须把这 1 条重新跑起来，实际 ${JSON.stringify(resumed)}`).toBe(1);
 			await retry.waitEnter(1);
-			// 同一轮先被取消一次：`executeTaskBody` 的入口守卫就此退出，`armed` 作废 ——
-			// 再恢复一次才会真正重跑一轮（攻击面：恢复路径不能把「已作废的回合」当成已结算）。
+			// The same round was cancelled once first: `executeTaskBody`'s entry guard exits right there and `armed` is void —
+			// only a second resume really reruns a round (attack surface: the resume path must not treat a "voided round" as settled).
 			await retry.exited(1);
-			// 回合返回之后 `settleTaskOutcome` 才同步写盘：等到文件真的出现（并在 pending 清空后）再断言。
+			// `settleTaskOutcome` only writes to disk after the round returns: assert once the file really exists (and after pending is empty).
 			await waitReport(task);
 			for (let i = 0; i < 20 && rt.pending.size > 0; i += 1) await rt.settlePending(200);
 			await rt.settlePending(3000);
@@ -577,13 +577,13 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- ③ 同 ID 真返工：打回后 abort，不得替新一轮写报告、不得推成待验收 ----
+		// ---- (3) real rework of the same ID: reworked then aborted, must not write a report for the new round nor push it to pending review ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1c");
 			startedRuntimes.push(rt);
 			const run = makeRuns(async (round) => {
-				if (round > 1) return true; // 返工回合：不交卷，等 abort
+				if (round > 1) return true; // Rework round: do not submit, wait for abort
 				await deliverDone(rt, "结论：第一版交付");
 				return false;
 			});
@@ -591,8 +591,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			const task = await rt.createTask("w1", "写迁移脚本");
 			await run.waitEnter(1);
 			await run.exited(1);
-			// 回合返回之后 `settleTaskOutcome` 还有异步尾巴（写报告、再推终态）：等它整体落定再打回，
-			// 否则打回写入的 `active` 会被那一轮的尾巴按 `pending_review` 覆盖回去。
+			// After the round returns `settleTaskOutcome` still has an async tail (write the report, then push the terminal state): wait for it to settle before reworking,
+			// otherwise the `active` written by the rework is overwritten back to `pending_review` by that round's tail.
 			await rt.settlePending(3000);
 			expect(rt.assignedTasks.get(task.taskId)?.state, "首轮正常结算应进待验收").toBe("pending_review");
 			const talk = await rt.reworkTask("boss", task.taskId, "报告不完整");
@@ -607,7 +607,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			const reworkRetry = makeRuns(async () => false);
 			rt.pool.runTask = reworkRetry.runTask;
 			const resumedRework = await rt.resumeWork();
-			// 未交卷的返工被当成「已结算」写掉报告，恢复路径就再也排不上它 —— 这一条先把「排上了」钉住。
+			// A rework that never submitted is written off as "settled" and its report gets written, so the resume path can never queue it again — this case first pins down "it was queued".
 			expect(resumedRework.resumedTasks, `同 ID 真返工必须被重新排上（未交卷不得被当成已结算），实际 ${JSON.stringify(resumedRework)}`).toBeGreaterThanOrEqual(1);
 			await reworkRetry.waitEnter(1);
 			await reworkRetry.exited(1);
@@ -616,7 +616,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- ④ 无 sessionId：报告照写，差异只在 tasks.json 有没有那一行 ----
+		// ---- (4) no sessionId: the report is still written, the only difference is whether that row exists in tasks.json ----
 		{
 			freshDir();
 			const rt = mkRuntime(undefined);
@@ -634,13 +634,13 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			console.log(`[4 无会话] report=${existsSync(task.reportPath)} tasksJson=${existsSync(pathsNow().tasks)} runs=${run.runs()}`);
 			expect(existsSync(task.reportPath), `无 sessionId 也必须把报告写出来：${task.reportPath}`).toBeTruthy();
 			expect(resultSection(reportText(task)).includes("无会话也交付了"), "无会话报告也要有交付正文").toBeTruthy();
-			// 无会话时 `updateTasks` 分支整段跳过：该文件里不得出现这条工单的行（前面的用例可能已建过它）。
+			// Without a session the `updateTasks` branch is skipped entirely: that file must not contain a row for this task (earlier cases may already have created it).
 			expect(!rawRows().some((row) => row.taskId === task.taskId), `无 sessionId 时 tasks.json 不得写这条行：${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBeTruthy();
 			expect(run.runs(), `无会话下已交卷 + abort 同样不得重跑，实际 ${run.runs()} 次`).toBe(1);
 			rt.stop();
 		}
 
-		// ---- ⑤ 普通取消：同样只补落盘、不重跑 ----
+		// ---- (5) plain cancellation: likewise only backfill to disk, no rerun ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1e");
@@ -662,7 +662,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- ⑥ 未交卷 + abort：不得进新分支（负对照，照常留给恢复重跑） ----
+		// ---- (6) not submitted + abort: must not enter the new branch (negative control, still left to the resume rerun) ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1f");
@@ -671,8 +671,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.pool.runTask = run.runTask;
 			const task = await rt.createTask("w1", "改 merge 策略");
 			await run.waitEnter(1);
-			// 直接对「未交卷」的工单走一遍补写入口：它必须原样返回 —— 不写报告、不动账本。
-			// 这是 `rec.reportedDone !== true` 判据的独立红点（abort 路径上未交卷的记录也走同一个入口）。
+			// Run the backfill entry point directly on the "not submitted" task: it must return unchanged — no report written, ledger untouched.
+			// This is the standalone red point for the `rec.reportedDone !== true` criterion (unsubmitted records on the abort path go through the same entry).
 			const livePending = rt.pending.get(task.taskId);
 			expect(livePending, "未交卷的工单此刻应在 pending 里").toBeTruthy();
 			rt.tasks.settleDeliveredReport({ taskId: task.taskId, pending: livePending!, reportPath: task.reportPath, startedAt: livePending!.started?.at ?? Date.now(), cleanupWarning: undefined });
@@ -694,7 +694,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- ⑦ reload / 关机窗口：已知边界（不补写报告、账本保留、重开后靠既有 resume 重做一轮） ----
+		// ---- (7) reload / shutdown window: a known boundary (no report backfill, ledger kept, reopening relies on the existing resume to redo a round) ----
 		{
 			const closingDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-reload-"));
 			const cp = stewardPaths(closingDir);
@@ -733,7 +733,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			console.log(`[7 关机窗口] report=${cpReport().length > 0} journal=${JSON.stringify(cpRows().map((r) => r.taskId))} runs=${runA.runs()}`);
 			expect(cpReport(), "关机窗口（closing）报告不补写：这是本单显式保留的已知边界").toBe("");
 			expect(cpRows().filter((row) => row.taskId === task.taskId).length, `关机窗口必须保留 journal 行（重开后靠它恢复）：${JSON.stringify(cpRows())}`).toBe(1);
-			// 重开：同 cwd + 同 sessionId，靠既有 resume 重做一轮 —— 「重跑必须发生」，不是 reload 已修。
+			// Reopen: same cwd + same sessionId, relying on the existing resume to redo a round — "the rerun must happen", it is not that reload was fixed.
 			const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
 			startedRuntimes.push(rtB);
 			rtB.pool.insert = async () => "";
@@ -753,12 +753,12 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			expect(resumed.resumedTasks, `重开后必须把这条重做一轮（已知边界，不是修好）：${JSON.stringify(resumed)}`).toBeGreaterThanOrEqual(1);
 			expect(runsB, `重跑必须发生，实际 ${runsB} 次`).toBeGreaterThanOrEqual(1);
 			expect(resultSection(bodyB).includes("结论："), `报告被覆盖一次后内容仍必须是交付正文：${JSON.stringify(resultSection(bodyB))}`).toBeTruthy();
-			// 关机那一轮整个 `settleTaskOutcome` 都没跑（`closing` 早退），不写报告也不写 metrics；
-			// 所以重开后只有 1 条 metrics —— 这是「账本保留、重开重做一轮」这条边界的真实读数。
+			// During the shutdown round `settleTaskOutcome` never ran at all (`closing` exits early), writing no report and no metrics;
+			// so after reopening there is only 1 metrics entry — the real reading for this "ledger kept, reopen redoes a round" boundary.
 			expect(metrics, `关机窗口的回合不写 metrics，重开那一轮写 1 条，实际 ${metrics}`).toBe(1);
 			rmSync(closingDir, { recursive: true, force: true });
 		}
-		// ---- ⑧ 负对照：单次暂停（不叠加第二次暂停）→ 补写照常发生、暂停记录原样保留 ----
+		// ---- (8) negative control: a single pause (no second pause stacked) -> the backfill happens as usual and the pause record is kept as is ----
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1n");
@@ -778,18 +778,18 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			await waitReport(task);
 			const resumed = await rt.resumeWork();
 			console.log(`[8 单次暂停] resumed=${JSON.stringify(resumed)} pausedTasks=${rt.pausedTasks.length} hasPausedTask=${rt.hasPausedTask("w1")}`);
-			// 本版不按 taskId 摘记录：`resume` 靠既有 settled 谓词过滤任务，成员暂停身份不丢。
+			// This version does not strip records by taskId: `resume` filters tasks by the existing settled predicate, so the member's paused identity survives.
 			expect(rt.hasPausedTask("w1"), "报告已落盘后 hasPausedTask 必须转 false（既有落盘过滤起作用）").toBe(false);
 			expect(run.runs(), `单次暂停的 A 不得再重跑，实际 ${run.runs()} 次`).toBe(1);
 			expect(rt.assignedTasks.get(task.taskId)?.state, `补写后应是待验收：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
 			rt.stop();
 		}
 
-		// ---- ⑨ 重复暂停：pause1(A 已交卷) → resume1 → pause2(B) → A 晚返 → resume2 ----
-		// 之前那个 bug 的形态是「A 的晚到补写把 B 的快照按 taskId 摘掉」。本版不摘记录，所以这里应当自然绿；
-		// 它守的是「暂停记录不得按 taskId 被别人连带清掉」这条回归，将来谁再引入按 taskId 摘除就会在这里红。
-		// 真链路里 `pauseWork` 会等正在跑的回合收尾（`waitRunning`），没法在它返回前把尾巴挂住；
-		// 所以「A 晚返」按入口直调复现 —— 把旧回合的那次补写调用放到 pause2 之后执行，等价且确定。
+		// ---- (9) duplicate pause: pause1 (A already submitted) -> resume1 -> pause2 (B) -> A returns late -> resume2 ----
+		// The earlier bug looked like "A's late backfill stripped B's snapshot by taskId". This version does not strip records, so this should be green naturally;
+		// it guards the regression "a pause record must not be collateral-cleared by someone else via taskId" — whoever reintroduces taskId-based stripping goes red here.
+		// In the real chain `pauseWork` waits for the running round to wrap up (`waitRunning`), so the tail cannot be attached before it returns;
+		// hence "A returns late" is reproduced by calling the entry point directly — running the old round's backfill call after pause2 is equivalent and deterministic.
 		{
 			freshDir();
 			const rt = mkRuntime("sess-p1q");
@@ -808,7 +808,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			await run.exited(1);
 			await waitReport(taskA);
 			const resume1 = await rt.resumeWork();
-			// B 换一个成员：同 target 的回合严格串行，A 的存在会挡住 B 开跑。
+			// B uses another member: rounds of the same target are strictly serial, and A's presence would block B from starting.
 			const bRun = makeRuns(async () => true);
 			rt.pool.runTask = bRun.runTask;
 			void rt.createTask("w2", "改 lint 规则（重复暂停）");
@@ -818,7 +818,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			const keptB = rt.pausedTasks.filter((item) => item.taskId === taskBId);
 			console.log(`[9 pause2] paused=${JSON.stringify(pause2.pausedTasks)} pausedTasks=${JSON.stringify(rt.pausedTasks.map((item) => [item.taskId, item.target]))} B=${keptB.length}`);
 			expect(keptB.length, `第二次暂停必须保住 B 的快照：${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
-			// A 晚返：这次补写发生在「B 的暂停快照正在生效」的时刻。
+			// A returns late: this backfill happens exactly when "B's pause snapshot is in effect".
 			rt.tasks.settleDeliveredReport({
 				taskId: taskA.taskId,
 				pending: aPending!,
@@ -830,19 +830,19 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			console.log(`[9 A 晚返后] pausedTasks=${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))} B=${keptBAfter.length} aRuns=${run.runs()}`);
 			expect(keptBAfter.length, `A 的晚到补写不得摘掉 B 的暂停记录：${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
 			expect(keptBAfter[0]?.started?.at, "B 的暂停记录必须原样（同一 started 时刻）").toBe(keptB[0]?.started?.at);
-			// A 的条目在 pause1 收尾时已被 resume1 正常消费，pause2 的合并只取当轮快照与 carried 来源，
-			// 所以这里不该再要求它出现在 pausedTasks 里（要求了就等于要求快照被「永久保留」）。
+			// A's entry was already consumed normally by resume1 when pause1 wrapped up; pause2's merge only takes the current snapshot and carried sources,
+			// so it should not be required to appear in pausedTasks any more (requiring it would mean requiring the snapshot to be "kept forever").
 			expect(run.runs(), `已交卷的 A 不得被重跑，实际 ${run.runs()} 次`).toBe(1);
 			const resume2 = await rt.resumeWork();
 			console.log(`[9 resume1] ${JSON.stringify(resume1)}\n[9 resume2] ${JSON.stringify(resume2)} aRunsAfter=${run.runs()}`);
-			// A 已交卷且报告落盘 ⇒ `isTaskReportSettled` 把它过滤掉，绝不会再补一轮 A。
+			// A already submitted and its report landed => `isTaskReportSettled` filters it out, so no extra A round is ever backfilled.
 			expect(run.runs(), `恢复不得让已交卷的 A 重跑，实际 ${run.runs()} 次`).toBe(1);
 			rt.stop();
 		}
 
-		// ---- ⑩ 同 ID 已重新进入 pending ⇒ 入口守卫为假（旧回合的尾巴不得再补写） ----
-		// 真链路里这一态不可达（`taskQueues` 同 target 串行）；这里守的是入口表达式的前提：
-		// `pending.get(taskId)` 只要不是「本次那条」，补写分支就进不去。
+		// ---- (10) the same ID is pending again => the entry guard is false (an old round's tail must not backfill) ----
+		// This state is unreachable in the real chain (`taskQueues` is serial per target); what is guarded here is the premise of the entry expression:
+		// as long as `pending.get(taskId)` is not "this round's entry", the backfill branch cannot be entered.
 		{
 			freshDir();
 			const rt = mkRuntime();
@@ -884,9 +884,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			rt.stop();
 		}
 
-		// ---- 真实交付路径上的 pausedTarget 闸（boss 点名、文静确认缺的那条）----
-		// 走的不是 `sendTalk`/`createTask` 的全局暂停闸，而是 `deliverMemberDirect`（回执）与
-		// `deliverReport`（上报）里那两处 `!pausedTarget(name)` 判据。
+		// ---- the pausedTarget gate on the real delivery path (the one boss named and Wenjing confirmed missing) ----
+		// It is not the global pause gate in `sendTalk`/`createTask`, but the two `!pausedTarget(name)` criteria in `deliverMemberDirect` (receipts) and
+		// `deliverReport` (reports).
 		{
 			const gateDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-"));
 			const gatePaths = stewardPaths(gateDir);
@@ -928,13 +928,13 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				try {
 					gateRt.stop();
 				} catch {
-					/* 已停过 */
+					/* already paused */
 				}
 				rmSync(gateDir, { recursive: true, force: true });
 			}
 		}
 		{
-			// 未暂停对照：独立 runtime，证明闸门不是恒真。
+			// Not-paused control: a separate runtime proves the gate is not vacuously true.
 			const liveDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-live-"));
 			const livePaths = stewardPaths(liveDir);
 			ensureDirs(livePaths);
@@ -964,13 +964,13 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				try {
 					liveRt.stop();
 				} catch {
-					/* 已停过 */
+					/* already paused */
 				}
 				rmSync(liveDir, { recursive: true, force: true });
 			}
 		}
 		{
-			// 部长侧：暂停中的部长收到成员上报，必须转交接簿而不是被 insert。
+			// Manager side: a paused manager receiving a member's report must hand it to the handover book instead of an insert.
 			const mgrDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-mgr-"));
 			const mgrPaths = stewardPaths(mgrDir);
 			ensureDirs(mgrPaths);
@@ -1014,7 +1014,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				try {
 					mgrRt.stop();
 				} catch {
-					/* 已停过 */
+					/* already paused */
 				}
 				rmSync(mgrDir, { recursive: true, force: true });
 			}
@@ -1024,7 +1024,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			try {
 				rt.stop();
 			} catch {
-				/* 已停过 */
+				/* already paused */
 			}
 		}
 		for (const d of createdDirs) {

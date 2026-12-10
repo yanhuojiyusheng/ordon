@@ -31,16 +31,16 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 		rt.pool.runTask = async () => ({ status: "done", text: "完成" });
 		rt.start();
 
-		// 先建出 worktrees/ 目录，后面「未新建 worktree」的断言才有意义。
+		// Create the worktrees/ directory first, so the later "no new worktree" assertion means something.
 		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
 		mkdtempSync(join(paths.root, "worktrees", "probe-"));
 		const wtBefore = worktrees();
 
-		// 前置：盘上留一条「暂停的当前任务」（不在本运行时 pending 里、代次与成员一致）。
+		// Precondition: leave a "paused current task" on disk (not in this runtime's pending, generation matching the member).
 		writeJournal([{ taskId: makeTaskId(), target: "w1", text: "改 A", generation: 1, sessionId: "sess-r1-ghost-async-old", createdAt: Date.now() }]);
 
-		// 注入：第 1 次 hasPausedTask（insert 的预检）放行，第 2 次（registerTask 的校验）拒绝，
-		// 复现「预检之后、写 tasks.json 之前被别的会话抢跑」。只换这一处实现，不改生产代码。
+		// Injection: let the 1st hasPausedTask (insert's precheck) through, reject the 2nd (registerTask's check),
+		// reproducing "another session raced in after the precheck and before tasks.json was written". Only this implementation is swapped, no production code touched.
 		const realHasPausedTask = rt.hasPausedTask.bind(rt);
 		let asked = 0;
 		rt.hasPausedTask = (target, tasks) => {
@@ -51,35 +51,35 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 		const ghostId = makeTaskId();
 		const before = ledger().map((task) => task.taskId);
 		const vizBefore = viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length;
-		// 硬断言：第二轮校验拒绝必须 reject 到调用方，绝不 return 成功形状。
+		// Hard assertion: the second-round rejection must reject to the caller and never return a success shape.
 		await assertRejects(() => rt.insert("w1", "改 B", { taskId: ghostId }), /still has a paused task/);
 		expect(asked, `注入应恰好被调用两次（预检 + 校验）：${asked}`).toBe(2);
 
-		// (a) 账本零新增
+		// (a) zero new ledger rows
 		const after = ledger().map((task) => task.taskId);
 		expect(after.length, `账本条数应不变：${before.length} -> ${after.length}`).toBe(before.length);
 		expect(!after.includes(ghostId), `第二轮校验拒绝后账本必须零新增：${JSON.stringify(after)}`).toBeTruthy();
-		// (b) 无 pending、无 tasks.json 快照
+		// (b) no pending, no tasks.json snapshot
 		expect(!rt.pending.has(ghostId), "被拒工单不得留在 pending 里").toBeTruthy();
 		expect(!readTasks(paths).some((task) => task.taskId === ghostId), "被拒工单不得留在 tasks.json 里").toBeTruthy();
-		// (c) 未新建 worktree
+		// (c) no new worktree created
 		expect(worktrees().length, `不得为被拒的工单新建 worktree：${JSON.stringify(wtBefore)} -> ${JSON.stringify(worktrees())}`).toBe(wtBefore.length);
-		// (d) 超长正文文件不存在（被拒的正文不落盘）
+		// (d) the long-body file does not exist (a rejected body is never persisted)
 		const longBody = `改 B 超长正文 ${"x".repeat(2000)}`;
 		await assertRejects(() => rt.insert("w1", longBody, { taskId: ghostId }), /still has a paused task/);
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `被拒派活不得留下正文文件：tasks/${ghostId}.md`).toBeTruthy();
-		// (e) 没有 assign 型 viz 事件
+		// (e) no assign-type viz event
 		expect(viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === ghostId).length, `被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.kind === "message" && event.taskId === ghostId))}`).toBe(0);
 		expect(viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length, "被拒派活不得新增任何 assign 事件").toBe(vizBefore);
 
-		// (f) 清掉暂停任务后正常派活仍然成功（不是永久拒绝）
+		// (f) normal dispatch still succeeds once the paused task is cleared (not a permanent rejection)
 		writeJournal([]);
 		rt.reload();
 		const ok = await rt.insert("w1", "改 F", { taskId: makeTaskId() });
 		await rt.settlePending(3000);
 		expect(ledger().some((task) => task.taskId === ok.taskId), `恢复后正常派活必须入账：${ok.taskId}`).toBeTruthy();
 
-		// (g) 保留语义：taskId 已在统一账本里（真在跑），再派 → 拒绝，但账本那条不能被删。
+		// (g) retention semantics: the taskId is already in the unified ledger (really running), dispatching again is rejected, but that ledger row must not be deleted.
 		const dup = makeTaskId();
 		const dupCreatedAt = Date.now();
 		writeFileSync(
@@ -123,14 +123,14 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 
 it("task-model/r1-ghost-insert-async：成功派活必须异步立刻返回（insert 已 resolve 而任务仍在跑）", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-async-ok-"));
-	// 挂起回合的放行开关放到 try 外，finally 里才够得着（断言失败也必须放行，否则收尾 settlePending 会卡死）。
+	// Hoist the suspended round's release switch outside the try so finally can reach it (it must be released even when an assertion fails, or the trailing settlePending deadlocks).
 	const hold = deferred<void>();
 	try {
 		buildSampleTeam(dir);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-async-ok", deliverToBoss: () => {} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
-		// 显式进入信号：`deferred()` 没有 `settled` 字段，只能靠 entered 自报开工。
+		// Explicit entry signal: `deferred()` has no `settled` field, so only `entered` can report that work started.
 		const entered = deferred<void>();
 		rt.pool.runTask = async () => {
 			entered.resolve();
@@ -145,13 +145,13 @@ it("task-model/r1-ghost-insert-async：成功派活必须异步立刻返回（in
 			new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
 		]);
 		expect(startedInTime, "任务应真正开始执行（insert 不得 await 整张工单）").toBeTruthy();
-		// 断言通过后再放行挂起回合，否则 settlePending 会等到超时（finally 里还会再放一次，幂等）。
+		// Release the suspended round only after the assertions pass, or settlePending waits until timeout (finally releases it once more; idempotent).
 		hold.resolve();
 		if (startedInTime) await rt.settlePending(3000);
 		expect(rt.assignedTasksOf("w1").some((task) => task.state === "pending_review"), "跑完后应进入 pending_review").toBeTruthy();
 		await rt.stopAndWait();
 	} finally {
-		// 任何断言失败都要先把 runTask 的挂起回合放行，否则收尾的 settlePending 会被卡死。
+		// Any assertion failure must first release runTask's suspended round, or the trailing settlePending deadlocks.
 		hold.resolve();
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -176,7 +176,7 @@ it("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必
 		};
 		rt.start();
 
-		// 先挂一条真任务在跑：这样 `taskQueues` 里已经有该成员的链，能验证回滚不会把既有队尾一起摘掉。
+		// Hang one real task first: `taskQueues` then already holds this member's chain, which verifies the rollback does not detach the existing tail.
 		const keepId = "t-20261201000000-qorder-keep";
 		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
 		await Promise.race([new Promise((resolve) => setTimeout(resolve, 800)), Promise.resolve()]);
@@ -185,7 +185,7 @@ it("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必
 		const chainBefore = rt.taskQueues.get("w1");
 		expect(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里").toBeTruthy();
 
-		// 第 1 次账本写入之后，注入失败只作用在下面那次幽灵派活上。
+		// After the 1st ledger write, the injected failure only affects the ghost dispatch below.
 		const realMutate = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
 		let failNext = false;
 		rt.tasks.mutateAssignedTasks = (mutate, options) => {
@@ -202,7 +202,7 @@ it("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必
 		failNext = true;
 		await assertRejects(() => rt.insert("w1", ghostText, { taskId: ghostId }), /注入：账本写盘失败/, "账本写失败必须 reject 到调用方");
 
-		// (a) 本次派活零残留：账本、pending、tasks.json 快照、超长正文
+		// (a) zero residue from this dispatch: ledger, pending, tasks.json snapshot, long body
 		expect(!ledgerIds().includes(ghostId), `账本不得留下这条：${JSON.stringify(ledgerIds())}`).toBeTruthy();
 		expect(ledgerIds().length, `账本条数应回到原样：${before.length} -> ${ledgerIds().length}`).toBe(before.length);
 		expect(!rt.pending.has(ghostId), "失败后不得留下已登记的 pending（幽灵）").toBeTruthy();
@@ -210,14 +210,14 @@ it("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必
 		expect(!readTasks(paths).some((task) => task.taskId === ghostId), "失败后不得留在 tasks.json").toBeTruthy();
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), "失败后不得留下超长正文文件").toBeTruthy();
 
-		// (b) 任务未启动：pool.runTask 只跑过既有那条
+		// (b) the task never started: pool.runTask only ever ran the pre-existing one
 		expect(entered.length === 1 && entered[0] === "w1", `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`).toBeTruthy();
 
-		// (c) 既有队尾不被误伤：队列链还是原来那条，既有任务仍在 pending 里
+		// (c) the existing tail is untouched: the queue chain is still the original, the existing task is still pending
 		expect(rt.taskQueues.get("w1"), "回滚不得摘掉该成员既有的队尾").toBe(chainBefore);
 		expect(rt.pending.has(keep.taskId), "既有任务不得被回滚带走").toBeTruthy();
 
-		// 修好注入后正常派活仍要成功（且不阻塞：insert 立即返回、pending 已登记）。
+		// Normal dispatch must still succeed once the injection is fixed (and must not block: insert returns at once, pending is registered).
 		rt.tasks.mutateAssignedTasks = realMutate;
 		hold.resolve();
 		await rt.settlePending(3000);
@@ -226,7 +226,7 @@ it("task-model/r1-ghost-queue-order：排回合前账本写抛错时，登记必
 		await rt.settlePending(3000);
 		await rt.stopAndWait();
 	} finally {
-		// 任何断言失败都要放行挂起回合，否则收尾会卡死。
+		// Any assertion failure must release the suspended round, or the wrap-up deadlocks.
 		hold.resolve();
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -249,7 +249,7 @@ it("task-model/r1-ghost-assign-ledger-fail：账本首次写入失败时 insert 
 		};
 		rt.start();
 
-		// 先挂一条真任务，让 taskQueues 里已存在该成员的链（用于验证「不误伤既有队尾」）。
+		// Hang one real task first so this member's chain already exists in taskQueues (to verify "the existing tail is untouched").
 		const keepId = "t-20261201000000-assignfail-keep";
 		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -258,7 +258,7 @@ it("task-model/r1-ghost-assign-ledger-fail：账本首次写入失败时 insert 
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里").toBeTruthy();
 
-		// 账本写入：①insert 自己那次（注入失败）②catch 里的撤回（放行）。
+		// Ledger writes: (1) insert's own (injection fails) (2) the withdrawal in catch (allowed).
 		const real = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
 		let calls = 0;
 		rt.tasks.mutateAssignedTasks = (mutate, options) => {
@@ -267,7 +267,7 @@ it("task-model/r1-ghost-assign-ledger-fail：账本首次写入失败时 insert 
 			return real(mutate, options);
 		};
 		const ghostId = "t-20261201000000-assignfail";
-		// 用超长正文触发 `tasks/<id>.md` 落盘，验证回滚把正文也清掉。
+		// Use a long body to make `tasks/<id>.md` be persisted, verifying the rollback cleans the body up too.
 		const ghostText = "幽灵任务。".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 5));
 		expect(ghostText.length, "幽灵正文必须超过落盘阈值").toBeGreaterThan(MEMBER_TASK_MAX_CHARS);
 		const enteredBefore = entered.length;
@@ -282,13 +282,13 @@ it("task-model/r1-ghost-assign-ledger-fail：账本首次写入失败时 insert 
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `失败后不得留下超长正文文件：tasks/${ghostId}.md`).toBeTruthy();
 		expect(!rt.taskPromises.has(ghostId), "失败后不得留下回合 promise").toBeTruthy();
 		expect(!rt.assignedTasks.has(ghostId), "内存账本也不许留下这条").toBeTruthy();
-		// 任务未启动：pool.runTask 只在既有那条上跑过
+		// The task never started: pool.runTask only ran on the pre-existing one
 		expect(entered.length, `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`).toBe(enteredBefore);
-		// 不误伤既有队尾
+		// The existing tail is untouched
 		expect(rt.taskQueues.get("w1"), "回滚不得摘掉该成员既有的队尾").toBe(chainBefore);
 		expect(rt.pending.has(keep.taskId), "既有任务不得被回滚带走").toBeTruthy();
 
-		// 修好注入后正常派活仍成功。
+		// Normal dispatch still succeeds once the injection is fixed.
 		rt.tasks.mutateAssignedTasks = real;
 		hold.resolve();
 		await rt.settlePending(3000);
@@ -323,7 +323,7 @@ it("task-model/r1-ghost-queue-sync-throw：排回合同步抛错时 insert 必�
 		};
 		rt.start();
 
-		// 先挂一条真任务在跑：让该成员的 taskQueues 里已有链，才能验证回滚不会摘掉既有队尾。
+		// Hang one real task first: only when this member's taskQueues already holds a chain can the rollback be checked for not detaching the existing tail.
 		const keepId = "t-20261201000000-qsync-keep";
 		const keep = await rt.insert("w1", "先跑着的任务", { taskId: keepId });
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -332,8 +332,8 @@ it("task-model/r1-ghost-queue-sync-throw：排回合同步抛错时 insert 必�
 		expect(rt.pending.has(keep.taskId), "先跑的任务应在 pending 里").toBeTruthy();
 		const vizBefore = viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length;
 
-		// 边界：排回合这一步同步抛错（`queueTask` 是 insert 的 try 里最后一个副作用）。
-		// 只让下一次调用抛，之后换回真实实现 —— 这样「之后可以派活」的断言才有意义。
+		// Boundary: the round-scheduling step throws synchronously (`queueTask` is the last side effect inside insert's try).
+		// Make only the next call throw, then swap the real implementation back — that is what makes the "dispatch works afterwards" assertion meaningful.
 		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
 		let failNext = false;
 		rt.tasks.queueTask = (taskId, pending, reportPath) => {
@@ -354,25 +354,25 @@ it("task-model/r1-ghost-queue-sync-throw：排回合同步抛错时 insert 必�
 			/注入：排回合同步失败/,
 			"排回合同步失败时 insert 必须把原始错误抛给调用方（不能被回滚吞掉）",
 		);
-		// 注入点必须真的被执行到（否则这条断言没有意义）：失败标志被消费掉了。
+		// The injection point must really be reached (otherwise the assertion is meaningless): the failure flag was consumed.
 		expect(failNext, "注入点必须真的被执行到").toBe(false);
 
-		// (a) 账本零新增：本次派活那一行必须撤回，条数回到原样
+		// (a) zero new ledger rows: this dispatch's row must be withdrawn, back to the original count
 		expect(!ledgerIds().includes(ghostId), `账本那一行必须被撤回：${JSON.stringify(ledgerIds())}`).toBeTruthy();
 		expect(ledgerIds().length, `账本条数应回到原样：${before.length} -> ${ledgerIds().length}`).toBe(before.length);
 		expect(!rt.assignedTasks.has(ghostId), "内存账本也不许留下这条").toBeTruthy();
-		// (b) 登记与队列不留半条单
+		// (b) neither the registration nor the queue keeps half a task
 		expect(!rt.pending.has(ghostId), "被回滚的工单不得留在 pending").toBeTruthy();
 		expect(!rt.taskPromises.has(ghostId), "被回滚的工单不得留下回合 promise").toBeTruthy();
 		expect(!readTasks(paths).some((task) => task.taskId === ghostId), "被回滚的工单不得留在 tasks.json").toBeTruthy();
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `被回滚的派活不得留下正文文件：tasks/${ghostId}.md`).toBeTruthy();
-		// (c) 事件必须一个都没发（发布已挪到 try 之外，这里根本走不到）
+		// (c) no event may be emitted at all (publishing moved outside the try, so this path is unreachable)
 		expect(viz.filter((event) => event.kind === "message" && event.taskId === ghostId).length, `被回滚的派活不得留下该 taskId 的界面事件：${JSON.stringify(viz.filter((e) => e.kind === "message" && e.taskId === ghostId))}`).toBe(0);
 		expect(viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length, "被回滚的派活不得新增任何 assign 事件").toBe(vizBefore);
-		// (d) 既有队尾不被误伤，幽灵任务绝不进入执行
+		// (d) the existing tail is untouched and the ghost task never runs
 		expect(rt.taskQueues.get("w1"), "回滚不得摘掉该成员既有的队尾").toBe(chainBefore);
 		expect(entered.length, `幽灵任务绝不能进入执行：${JSON.stringify(entered)}`).toBe(enteredBefore);
-		// (e) 之后的真实派活仍成功，且成功路径确实会发 assign 事件（事件没被挪丢）
+		// (e) a later real dispatch still succeeds, and the success path really emits an assign event (the event was not dropped by the move)
 		rt.tasks.queueTask = realQueueTask;
 		hold.resolve();
 		await rt.settlePending(3000);
@@ -397,7 +397,7 @@ it("task-model/r1-ghost-viz-throw-after-queue：排回合成功后才发事件�
 			cwd: dir,
 			sessionId: "sess-r1-ghost-vizq",
 			deliverToBoss: () => {},
-			// 真实隔离边界的观察者异常：emitViz 内部有 try/catch，界面异常绝不能污染主流程。
+			// An observer throwing at the real isolation boundary: emitViz has try/catch internally, so a UI exception must never pollute the main flow.
 			onViz: () => {
 				throw new Error("注入：真实界面观察者异常");
 			},
@@ -414,7 +414,7 @@ it("task-model/r1-ghost-viz-throw-after-queue：排回合成功后才发事件�
 		rt.start();
 
 		const phantomId = "t-20261201000000-vizq";
-		// 观察者抛错不影响派活：调用方拿到成功回执，账本入账，回合已排上。
+		// A throwing observer does not affect dispatch: the caller gets a success receipt, the ledger records it, the round is queued.
 		const task = await rt.createTask("w1", "改 Q", undefined, undefined, undefined);
 		expect(rt.assignedTasks.has(task.taskId), `界面观察者抛错不得让派活失败（应为成功回执）：${JSON.stringify({ task, ledger: [...rt.assignedTasks.keys()] })}`).toBeTruthy();
 		expect(rt.pending.has(task.taskId), "界面观察者抛错后工单必须仍在 pending 里跑").toBeTruthy();
@@ -445,8 +445,8 @@ it("task-model/r1-ghost-rollback-throw：连回滚写盘都失败时，原始错
 			return { status: "done", text: "完成" };
 		};
 		rt.start();
-		// 触发点换成真实边界：排回合这一步同步抛错（事件发布已经挪到 try 之外，不再能触发回滚）。
-		// 只让下一次调用抛，之后恢复真实实现 —— 这样「之后该成员还能正常派活」的断言才有意义。
+		// Switch the trigger to the real boundary: the round-scheduling step throws synchronously (publishing now sits outside the try and can no longer trigger a rollback).
+		// Make only the next call throw, then restore the real implementation — that is what makes "this member can still be dispatched to" meaningful.
 		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
 		let failNext = false;
 		rt.tasks.queueTask = (taskId, pending, reportPath) => {
@@ -456,7 +456,7 @@ it("task-model/r1-ghost-rollback-throw：连回滚写盘都失败时，原始错
 			}
 			return realQueueTask(taskId, pending, reportPath);
 		};
-		// 第 1 次（insert 自己那次账本写入）放行，第 2 次（catch 里的撤回）失败 → 走非严格兜底分支。
+		// Let the 1st write through (insert's own ledger write) and fail the 2nd (the withdrawal in catch) -> the non-strict fallback branch runs.
 		const realMutate = rt.tasks.mutateAssignedTasks.bind(rt.tasks);
 		let mutateCalls = 0;
 		rt.tasks.mutateAssignedTasks = (mutate, options) => {
@@ -466,22 +466,22 @@ it("task-model/r1-ghost-rollback-throw：连回滚写盘都失败时，原始错
 		};
 		const ghostId = "t-20261201000000-rbthrow";
 		failNext = true;
-		// 原始错误必须是「派活排回合失败」，不能被回滚时抛出的「账本回滚写盘失败」盖住。
+		// The original error must be "dispatching the round failed", never masked by the "ledger rollback write failed" raised during the rollback.
 		await assertRejects(
 			() => rt.insert("w1", "改 L", { taskId: ghostId }),
 			/注入：派活排回合失败/,
 			"连回滚都失败时，调用方必须看到原始错误",
 		);
-		// 三次：①insert 自己那次（成功）②catch 里的 strict 撤回（被注入打断）③strict 失败后的非严格兜底（成功）。
+		// Three writes: (1) insert's own (succeeds) (2) the strict withdrawal in catch (interrupted by the injection) (3) the non-strict fallback after strict failed (succeeds).
 		expect(mutateCalls, `应为「写账本 → strict 撤回 → 非严格兜底」三次：mutateCalls=${mutateCalls}`).toBe(3);
-		// 非严格兜底至少把本进程内存态对齐
+		// The non-strict fallback at least aligns this process's in-memory state
 		expect(!rt.assignedTasks.has(ghostId), "回滚写盘失败后内存账本也不许留下这条").toBeTruthy();
 		expect(!rt.pending.has(ghostId), "回滚写盘失败后不得留在 pending").toBeTruthy();
 		expect(!rt.taskPromises.has(ghostId), "回滚写盘失败后不得留下回合 promise").toBeTruthy();
 		expect(entered.length, `回滚写盘失败后绝不能进入执行：${JSON.stringify(entered)}`).toBe(0);
 		expect(!readTasks(paths).some((task) => task.taskId === ghostId), "回滚写盘失败后不得留在 tasks.json").toBeTruthy();
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), "回滚写盘失败后不得留下正文文件").toBeTruthy();
-		// 之后该成员还能正常派活：回滚没有把成员或队列搞坏。
+		// This member can still be dispatched to afterwards: the rollback did not break the member or the queue.
 		rt.tasks.queueTask = realQueueTask;
 		const after = await rt.insert("w1", "改 M", { taskId: "t-20261201000000-rbthrow-ok" });
 		expect(rt.pending.has(after.taskId), "回滚失败后该成员必须仍能正常接活").toBeTruthy();
@@ -502,8 +502,8 @@ it("task-model/r1-ghost-twofront-race：两个前台同时给同一成员派活�
 			existsSync(paths.tasks)
 				? ((JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) as LedgerTask[]).filter((task) => Boolean(task.run?.sessionId)).map((task) => task.text)
 				: [];
-		// 12 轮：两个会话在同一 tick 向同一成员派活，第二个必然撞上「登记时发现另一会话已写了同一条记录」
-		// 或「成员还有暂停任务」的拒绝。旧实现里这条拒绝被 fire-and-forget 吞掉，账本里留下幽灵。
+		// 12 rounds: two sessions dispatch to the same member in the same tick, so the second is bound to hit "another session already wrote the same record at registration"
+		// or "the member still has a paused task". The old implementation swallowed that rejection fire-and-forget, leaving a ghost in the ledger.
 		let ghostRounds = 0;
 		for (let round = 0; round < 12; round += 1) {
 			const make = (sessionId: string): TestRuntime => {

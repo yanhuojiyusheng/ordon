@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 it("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工单应被拒；若被异端移除账本，原回合结算不得覆写报告或补发回执", async () => {
-	// A) 双持久化前台（不同 sessionId）：A 在跑，B 尝试取消必须拒绝而非假报成功
+	// A) Two persistent front desks (different sessionIds): with A running, B's cancel attempt must be rejected rather than falsely reported as success
 	const dir1 = mkdtempSync(join(tmpdir(), "steward-r2-1a-"));
 	try {
 		buildSampleTeam(dir1);
@@ -40,7 +40,7 @@ it("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工单应被�
 		rmSync(dir1, { recursive: true, force: true });
 	}
 
-	// B) 一次性无 sessionId 双前台：B 已提前取消并写 failed 报告后，A 完工不得把报告覆写成 done 或补发回执
+	// B) Two one-shot front desks without sessionId: once B has cancelled early and written a failed report, A's completion must not overwrite the report as done nor send an extra receipt
 	const dir2 = mkdtempSync(join(tmpdir(), "steward-r2-1b-"));
 	try {
 		buildSampleTeam(dir2);
@@ -66,7 +66,7 @@ it("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工单应被�
 		const reportAfterCancel = readFileSync(t2.reportPath, "utf8");
 		expect(reportAfterCancel.includes("- status: failed") && reportAfterCancel.includes("error: cancelled"), `取消报告应为 failed：\n${reportAfterCancel}`).toBeTruthy();
 
-		// 放行 A 的原回合：不得把 failed 覆写成 done，也不得发回执给 boss。
+		// Release A's original round: it must not overwrite failed with done, nor send a receipt to boss.
 		holdA.resolve();
 		await rtA.settlePending(2000);
 		const reportAfterA = readFileSync(t2.reportPath, "utf8");
@@ -103,10 +103,10 @@ it("task-model/r2-2-branch-switch-plan-immutability：推进 Plan 步骤后切�
 		const leafBeforeDone = sm.getLeafId();
 		expect(leafBeforeDone, "写入首版 Plan 后应有会话叶子节点").toBeTruthy();
 
-		// 尝试原地篡改调用方引用，不得污染会话 entry 快照
+		// Try to tamper with the caller's reference in place: the session entry snapshot must not be polluted
 		snapV1!.steps[0]!.status = "done";
 
-		// 推进到步骤二并写入新分支记录
+		// Advance to step two and write a record for the new branch
 		rt.updatePlan("boss", {
 			note: "阶段二",
 			steps: [
@@ -117,7 +117,7 @@ it("task-model/r2-2-branch-switch-plan-immutability：推进 Plan 步骤后切�
 		writePlanEntry(fakePi as unknown as ExtensionAPI, { taskId: rootTask.taskId, task: rt.currentTask, bossPlan: rt.bossActivePlan()?.plan ?? null });
 		expect(rt.bossActivePlan()?.plan.steps[1]!.status, "新分支游标应指向步骤二").toBe("in_progress");
 
-		// 切回完成前的旧分支并恢复
+		// Switch back to the old branch from before completion and restore
 		sm.branch(leafBeforeDone!);
 		const restored = readPlanEntry(fakeCtx as unknown as ExtensionContext);
 		expect(restored?.bossPlan, "切回旧分支应读回旧 Plan 快照").toBeTruthy();
@@ -139,7 +139,7 @@ it("task-model/r2-2-per-task-plan-isolation：并行多任务角色必须显式�
 		const tA = await rt.createTask("m_fix", "修复模块 A");
 		const tB = await rt.createTask("m_fix", "修复模块 B");
 
-		// m_fix 名下有两条活跃工单：省略 taskId 调用 updatePlan 必须拒绝并提示显式指定
+		// m_fix holds two active tasks: calling updatePlan without taskId must be rejected with a hint to name one explicitly
 		const ambiguous = rt.updatePlan("m_fix", {
 			steps: [
 				{ title: "拆解", status: "in_progress" },
@@ -183,7 +183,7 @@ it("task-model/r2-3-finish-task-lock-conflict：项目锁冲突时结单必须�
 		await rt1.settlePending(2000);
 		expect(rt1.assignedTasksOf("w1")[0]?.state, "t1 应进入 pending_review").toBe("pending_review");
 
-		// 占住项目状态锁，模拟跨进程 SQLite 锁冲突
+		// Hold the project state lock to simulate a cross-process SQLite lock conflict
 		const releaseLock = acquireProjectLock(join(paths.locks, "state.sqlite"), "exclusive");
 		try {
 			const res = await rt1.finishTask("boss", t1.taskId, { outcome: "done", summary: "锁冲突时的验收结论" });
@@ -195,7 +195,7 @@ it("task-model/r2-3-finish-task-lock-conflict：项目锁冲突时结单必须�
 		expect(!readFileSync(t1.reportPath, "utf8").includes("锁冲突时的验收结论"), "锁冲突失败时不应把验收结论写入报告").toBeTruthy();
 		await rt1.stopAndWait();
 
-		// 锁释放后重启，仍可正常结单
+		// Restart after the lock is released; closing still works normally
 		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} }));
 		rt2.pool.say = async () => {};
 		rt2.pool.insert = async () => "";
@@ -235,7 +235,7 @@ it("task-model/r2-4-normal-rework-recovery：普通（非隔离）工单返工�
 		await enteredRework.promise;
 		await rt1.stopAndWait();
 
-		// 重开同一会话：必须能恢复普通工单返工并覆写终稿报告
+		// Reopen the same session: normal task rework must be recoverable and the final report overwritten
 		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-4", deliverToBoss: () => {} }));
 		const prompts: string[] = [];
 		rt2.pool.runTask = async (_name, prompt) => {
@@ -270,7 +270,7 @@ it("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一次性打�
 		let storedAtInsert: string[] | null = null;
 		rt.pool.insert = async (_name, text) => {
 			inserts.push(text);
-			// 插入发生时（await 返回之前）就必须已经「每张返工工单都已进 pending 与快照」。
+			// At insert time (before the await returns), every reworked task must already be in pending and in the snapshot.
 			pendingAtInsert = rt.snapshotReloadTasks().map((item) => item.taskId);
 			storedAtInsert = readTasks(paths).map((item) => item.taskId);
 			return "";
@@ -289,7 +289,7 @@ it("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一次性打�
 			return { status: "done", text: "第三条审查完成" };
 		};
 
-		// r1 是 non-write（reviewer），先积两张 pending_review，再派第三条让成员保持忙碌。
+		// r1 is a non-write (reviewer): build up two pending_review tasks first, then dispatch a third to keep the member busy.
 		const t1 = await rt.createTask("r1", "审查模块 A");
 		await rt.settlePending(3000);
 		const t2 = await rt.createTask("r1", "审查模块 B");
@@ -301,13 +301,13 @@ it("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一次性打�
 		const t3 = await rt.createTask("r1", "审查模块 C");
 		await enteredRunning.promise;
 
-		// 逐单显式 reworkTask：两张 pending_review 分别打回。
+		// Explicitly reworkTask per task: the two pending_review tasks are reworked separately.
 		const rw1 = await rt.reworkTask("boss", t1.taskId, "第一份初稿请补充边界测试后重提");
 		expect(rw1.ok, `打回返工 t1 应成功：${rw1.message}`).toBeTruthy();
 		const rw2 = await rt.reworkTask("boss", t2.taskId, "第二份初稿请补充边界测试后重提");
 		expect(rw2.ok, `打回返工 t2 应成功：${rw2.message}`).toBeTruthy();
 
-		// 1) 每条被打回的工单都必须进入 pending、落盘 tasks.json，并各自收到一条触发消息。
+		// 1) Every reworked task must enter pending, be persisted to tasks.json, and each receives a trigger message.
 		const reactivatedIds = [t1.taskId, t2.taskId];
 		const inMemory = rt.snapshotReloadTasks().filter((item) => reactivatedIds.includes(item.taskId));
 		expect(inMemory.length, `两条被打回工单应全部在内存 pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(2);
@@ -322,13 +322,13 @@ it("task-model/r2-5-multi-nonwrite-rework-busy：非写成员忙时一次性打�
 		}
 		expect(inserts.length, `两条 rework_task 各插入一次，实际 ${inserts.length} 条：${JSON.stringify(inserts)}`).toBe(2);
 		expect(inserts.every((text) => text.includes("补充边界测试")), `插入的触发消息应含打回内容：${JSON.stringify(inserts)}`).toBeTruthy();
-		// 插入那一刻（早于任何异步唤醒完成）两条工单就必须已经持久化并可恢复。
+		// At the moment of insertion (before any async wake-up completes) both tasks must already be persisted and recoverable.
 		expect(pendingAtInsert !== null && reactivatedIds.every((id) => pendingAtInsert!.includes(id)), `第二条插入发生时两条返工都必须已在内存 pending：${JSON.stringify(pendingAtInsert)}`).toBeTruthy();
 		expect(storedAtInsert !== null && reactivatedIds.every((id) => storedAtInsert!.includes(id)), `第二条插入发生时两条返工都必须已落盘 tasks.json：${JSON.stringify(storedAtInsert)}`).toBeTruthy();
 		expect(t3.taskId !== t1.taskId && t3.taskId !== t2.taskId, "忙碌中的第三条任务不应被误打回").toBeTruthy();
 
-		// 2) 忙碌回合结束后，两条返工都回到 pending_review，不留 active 孤儿。
-		//    这两条是搭乘进来的：没有可归属的正式回复，回合结束后各续跑一轮，故要排空到底。
+		// 2) After the busy round ends both reworks return to pending_review, leaving no active orphan.
+		//    These two rode along: there is no attributable formal reply, so each continues one round after the turn ends; hence draining to the end.
 		holdRunning.resolve();
 		expect((await drainPending(rt)), `返工续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
 		const afterReview = rt.assignedTasksOf("r1");
@@ -391,7 +391,7 @@ it("task-model/r2-5-multi-nonwrite-rework-insert-fails：忙碌非写成员一�
 		const rw2 = await rt.reworkTask("boss", t2.taskId, "初稿 2 请补充边界测试后重提");
 		expect(rw2.ok, `触发插入失败不应让 reworkTask t2 整体失败：${rw2.message}`).toBeTruthy();
 		expect(inserts.length, `两条 rework_task 各尝试插入一次，实际 ${inserts.length} 条`).toBe(2);
-		// 插入失败时，补位走的不是「跳过」：两条返工仍在 pending 与快照里，等串行队列执行。
+		// On insert failure the fallback is not "skip": both reworks stay in pending and the snapshot, waiting for the serial queue.
 		expect(pendingAtInsert !== null && [t1.taskId, t2.taskId].every((id) => pendingAtInsert!.includes(id)), `插入失败后两条返工都应仍在内存 pending：${JSON.stringify(pendingAtInsert)}`).toBeTruthy();
 		expect(storedAtInsert !== null && [t1.taskId, t2.taskId].every((id) => storedAtInsert!.includes(id)), `插入失败后两条返工都应仍在 tasks.json：${JSON.stringify(storedAtInsert)}`).toBeTruthy();
 
@@ -421,7 +421,7 @@ it("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert：插入触发期
 		let cancelledId = "";
 		rt.pool.insert = async (_name, text) => {
 			inserts.push(text);
-			// 模拟成员处理触发消息时上级取消掉其中一张返工。
+			// Simulate the supervisor cancelling one of the reworks while the member handles the trigger message.
 			await rt.finishTask("boss", cancelledId, { outcome: "cancelled", summary: "插入期间取消" });
 			return "";
 		};
@@ -457,15 +457,15 @@ it("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert：插入触发期
 		expect(!rw1.ok, `插入期间被取消的单条返工应显式失败：${JSON.stringify(rw1)}`).toBeTruthy();
 		const rw2 = await rt.reworkTask("boss", t2.taskId, "初稿 2 请补充边界测试后重提");
 		expect(rw2.ok, `未取消的返工 t2 应成功：${rw2.message}`).toBeTruthy();
-		// finish_task 取消时也会给成员插入一条通知，所以只数打回触发那两条。
+		// finish_task cancellation also inserts a notice for the member, so only the two rework-trigger messages are counted.
 		expect(inserts.filter((text) => text.includes("补充边界测试")).length, `两条返工应各插入一次，实际 ${JSON.stringify(inserts)}`).toBe(2);
 		expect(!rt.snapshotReloadTasks().some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBeTruthy();
 		expect(!readTasks(paths).some((item) => item.taskId === cancelledId), `被取消的返工不应再留在 tasks.json：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`).toBeTruthy();
 
 		holdRunning.resolve();
 		expect((await drainPending(rt)), `返工续跑回合结束后不应再有待办：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
-		// 未被取消的那条先搭载当前回合（插入成功即挂进 concurrentTasks，不另起并行回合）；
-		// 但它没有可归属自己的正式回复，主回合结束后按 F8 口径续跑一轮，而不是复用主回合正文。
+		// The uncancelled one first piggybacks on the current round (a successful insert puts it in concurrentTasks without starting a parallel round);
+		// But it has no formal reply of its own to attribute, so per F8 it continues one round after the main turn ends instead of reusing that turn's body.
 		expect(reworks.length, `未被取消的返工应在主回合结束后续跑一轮，实际 ${reworks.length} 条：${JSON.stringify(reworks)}`).toBe(1);
 		const after = rt.assignedTasksOf("r1");
 		expect(!after.some((r) => r.taskId === cancelledId), `被取消的返工不应留在账本：${JSON.stringify(after.map((r) => r.taskId))}`).toBeTruthy();
@@ -514,7 +514,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 			return (JSON.parse(readFileSync(paths.tasks, "utf8")) as { tasks: Array<{ taskId: string }> }).tasks.map((t) => t.taskId);
 		};
 
-		// 1) boss 直派纯空白正文：必须可读拒绝，账本与 tasks.json 零新增。
+		// 1) boss dispatch with a whitespace-only body: must be rejected readably, with zero new ledger and tasks.json rows.
 		const before = ledgerCount();
 		let rejected = "";
 		try {
@@ -526,7 +526,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		expect(ledgerCount(), `空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`).toBe(before);
 		expect(diskTaskIds().length, `空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(0);
 
-		// 2) 聚焦成员的直聊入口走同一套校验。
+		// 2) The focused-member direct-chat entry point goes through the same validation.
 		rt.focusOn("w1");
 		let sayRejected = "";
 		try {
@@ -538,7 +538,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		expect(ledgerCount(), `sayFocused 空白正文不得进账本，实际 ${before} -> ${ledgerCount()}`).toBe(before);
 		expect(diskTaskIds().length, `sayFocused 空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(0);
 
-		// 3) 纯空白笔记不写盘、不覆盖已有内容、不产生空文件。
+		// 3) A whitespace-only note writes nothing, overwrites nothing, and creates no empty file.
 		let noteRejected = "";
 		try {
 			rt.writeNotes("w1", "   ");
@@ -553,11 +553,11 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		try {
 			rt.writeNotes("w1", "  \n \t ");
 		} catch {
-			// 已断言拒绝文案，这里只验证不覆盖。
+			// The rejection copy is already asserted; this only verifies nothing was overwritten.
 		}
 		expect(readFileSync(notePath, "utf8"), `空白笔记不得覆盖已有内容，实际 ${JSON.stringify(readFileSync(notePath, "utf8"))}`).toBe("交接笔记：先看 src/index.ts");
 
-		// 4) 对照组：首尾有空白但内容非空，照旧受理且落盘正文逐字节等于传入值。
+		// 4) Control: leading/trailing whitespace with non-empty content is still accepted and the persisted body equals the input byte for byte.
 		const body = "  改 A  边界测试  ";
 		const task = await rt.createTask("w1", body);
 		const stored = rt.assignedTasksOf("w1").find((t) => t.taskId === task.taskId);
@@ -565,9 +565,9 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		expect(stored!.text, `落盘正文必须原样保留（不做 trim），实际 ${JSON.stringify(stored?.text)}`).toBe(body);
 		expect(diskTaskIds().includes(task.taskId), "非空正文应进任务账本").toBeTruthy();
 
-		// 5) 空白正文 + 派活契约：契约不能把空白正文「救活」成工单。`formatTaskBrief()` 只要
-		//    有一项契约字段就会拼出非空 payload，判空必须在拼接之前。boss 直派与成员委派两条
-		//    入口都要拒绝，账本与 tasks.json 零新增；合法正文的契约仍要完整拼装。
+		// 5) Blank body + dispatch contract: the contract must not "rescue" a blank body into a task. `formatTaskBrief()` produces a non-empty payload
+		//    as soon as one contract field exists, so the emptiness check must come before assembling it. Both entry points, boss dispatch and
+		//    member delegation, must reject it with zero new ledger and tasks.json rows; a legitimate body's contract is still assembled in full.
 		const beforeBrief = ledgerCount();
 		const idsBefore = diskTaskIds();
 		const blankBrief = {
@@ -588,7 +588,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 			expect(JSON.stringify(diskTaskIds()), `空白正文带契约不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
 		}
 
-		// 5b) 成员委派入口（manager 的 delegate 事件）同样拒绝，且不建单、不回落账本。
+		// 5b) The member delegation entry point (a manager's delegate event) rejects it too, creating no task and writing no ledger row.
 		const delegateReplies: string[] = [];
 		rt.pool.insert = async (_name, message) => {
 			delegateReplies.push(String(message ?? ""));
@@ -599,7 +599,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 		expect(JSON.stringify(diskTaskIds()), `委派空白正文不得落盘，实际 ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
 		expect(delegateReplies.some((text) => text.includes("task text cannot be empty")), `委派空白正文应回执可读错误，实际 ${JSON.stringify(delegateReplies)}`).toBeTruthy();
 
-		// 5c) 对照组：合法正文 + 契约，契约必须完整拼装、正文原样保留。
+		// 5c) Control: a legitimate body plus a contract — the contract must be assembled in full and the body kept as is.
 		const briefTask = await rt.createTask("w1", "修 createTask 判空顺序", undefined, undefined, blankBrief);
 		const briefStored = rt.assignedTasksOf("w1").find((t) => t.taskId === briefTask.taskId);
 		expect(briefStored, "合法正文带契约应正常建单").not.toBe(undefined);
@@ -608,7 +608,7 @@ it("task-model/empty-body：空/纯空白正文不得建单或写笔记，非空
 			expect(briefStored!.text.includes(line), `契约缺少「${line}」：${briefStored!.text}`).toBeTruthy();
 		}
 
-		// 6) 笔记上限与锁：单条超长要留住开头的署名；writeNotes 与成员笔记追加共用同一把路径锁。
+		// 6) Note cap and lock: an over-long single note must keep the leading signature; writeNotes and member note appends share one path lock.
 		const { appendBoundedNote, MAX_NOTES_CHARS, notesLockName } = __load3;
 		const { ProjectBusyError, acquireProjectLock } = __load1;
 		const heading = "—— 阿岩 · 2026-12-04T00:00:00.000Z";

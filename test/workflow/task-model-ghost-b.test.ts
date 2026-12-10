@@ -46,7 +46,7 @@ it("task-model/r1-ghost-zero-side-effects：被拒派活不得在磁盘上新增
 			return { status: "done", text: "x" };
 		};
 		rt.start();
-		// 先跑一条长任务，让 w1 进入「有在途工单」的状态，再制造暂停任务。
+		// Run one long task first so w1 reaches "has an in-flight task", then create the paused task.
 		await rt.insert("w1", "A 的长跑");
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		rt.stop();
@@ -61,7 +61,7 @@ it("task-model/r1-ghost-zero-side-effects：被拒派活不得在磁盘上新增
 		rtB.pool.say = async () => {};
 		rtB.pool.runTask = async () => ({ status: "done", text: "ok" });
 		rtB.start();
-		// 起点快照放在新会话完全起来之后，只比较「被拒派活这一次」造成的磁盘差异。
+		// The baseline snapshot is taken once the new session is fully up, so only the disk delta of "this rejected dispatch" is compared.
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		const before = tree(paths.root);
 		const longBody = `被拒派活（长正文）${"z".repeat(9000)}`;
@@ -100,8 +100,8 @@ it("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（rename 失�
 			return { status: "done", text: "完成" };
 		};
 		rt.start();
-		// 真实写盘失败：账本路径变成目录，writeJsonAtomic 的临时文件 rename 必失败（EISDIR/ENOTEMPTY/EEXIST），
-		// 而 mutateAssignedTasks 默认会吞掉这种异常并保留内存态 —— 必须靠 strict 才能 reject 到调用方。
+		// A real write failure: the ledger path becomes a directory, so writeJsonAtomic's temp-file rename must fail (EISDIR/ENOTEMPTY/EEXIST),
+		// while mutateAssignedTasks swallows such exceptions and keeps the in-memory state by default — only strict makes it reject to the caller.
 		const ledgerBackup = existsSync(paths.tasks) ? readFileSync(paths.tasks, "utf8") : undefined;
 		rmSync(paths.tasks, { force: true });
 		mkdirSync(paths.tasks, { recursive: true });
@@ -114,7 +114,7 @@ it("task-model/r1-ghost-ledger-disk-fails：账本真写不进盘（rename 失�
 			outcome = "REJECTED";
 		}
 		expect(outcome, `账本写不进盘时 insert 必须 reject，实际 ${outcome}`).toBe("REJECTED");
-		// 回滚后绝不能有「内存有、盘上无」的半条单，也绝不能真的跑起来。
+		// After the rollback there must be no "in memory but not on disk" half task, and it must never really run.
 		expect(!rt.pending.has(blockedId), "账本写失败后不得留在 pending").toBeTruthy();
 		expect(!rt.taskPromises.has(blockedId), "账本写失败后不得留下回合 promise").toBeTruthy();
 		expect(!rt.taskQueues.has("w1"), `账本写失败后不得把回合排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`).toBeTruthy();
@@ -157,7 +157,7 @@ it("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推�
 		};
 		rt.start();
 
-		// 前置：r1 是 reviewer（非写任务），先让它挂一条正在跑的工单 —— 再派活就走「忙碌非写成员」分支。
+		// Precondition: r1 is a reviewer (not a writing task); hang one running task on it first — the next dispatch then takes the "busy non-writer" branch.
 		const first = await rt.createTask("r1", "审查任务一");
 		await entered.promise;
 		expect(rt.taskQueues.has("r1"), `第一条应已排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`).toBeTruthy();
@@ -168,7 +168,7 @@ it("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推�
 		const pendingBefore = new Set(rt.pending.keys());
 		const promisesBefore = new Set(rt.taskPromises.keys());
 
-		// 注入：向忙碌的 r1 推送上下文时同步抛出（等价于真实 pool.setContext 被拒）。
+		// Injection: pushing context to the busy r1 throws synchronously (equivalent to the real pool.setContext being rejected).
 		const realSetContext = rt.pool.setContext.bind(rt.pool);
 		let rejectCtx = true;
 		rt.pool.setContext = async (name, ctx) => {
@@ -178,7 +178,7 @@ it("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推�
 
 		const ghostText = `审查任务二（上下文推送必失败）${"y".repeat(MEMBER_TASK_MAX_CHARS)}`;
 		expect(ghostText.length, "正文必须超过落盘阈值，才能验证正文文件也被清掉").toBeGreaterThan(MEMBER_TASK_MAX_CHARS);
-		// 真实入口：rt.createTask 走到忙碌非写分支并 await 上下文推送。
+		// Real entry point: rt.createTask reaches the busy non-writer branch and awaits the context push.
 		await assertRejects(
 			() => rt.createTask("r1", ghostText),
 			/注入：上下文推送失败/,
@@ -186,7 +186,7 @@ it("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推�
 		);
 		rejectCtx = false;
 
-		// (a) 本次派活零残留：账本、pending、tasks.json 快照、超长正文
+		// (a) zero residue from this dispatch: ledger, pending, tasks.json snapshot, long body
 		expect(JSON.stringify(ids(ledgerRows())), `账本不得留下这条：${JSON.stringify(ids(ledgerRows()))}`).toBe(JSON.stringify(ledgerBefore));
 		expect(ledgerRows().length, `账本条数应回到原样：${ledgerBefore.length} -> ${ledgerRows().length}`).toBe(ledgerBefore.length);
 		const journalAfter = ids(readTasks(paths));
@@ -198,11 +198,11 @@ it("task-model/r1-ghost-busy-context-reject：忙碌非写成员的上下文推�
 		const extraFiles = tasksDirOf().filter((file) => !tasksDirBefore.includes(file));
 		expect(extraFiles.length, `被拒派活不得留下正文文件：${JSON.stringify(extraFiles)}`).toBe(0);
 
-		// (b) 拒绝路径一条 assign 都不许发（事件必须等真实交付/排队成功之后）
+		// (b) a rejection path may not emit a single assign (events must wait until delivery/queueing really succeeded)
 		expect(!viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId !== first.taskId), `被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.kind === "message" && event.taskId !== first.taskId))}`).toBeTruthy();
 		expect(viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === first.taskId).length, "成功派活仍应发出自己的 assign 事件").toBe(1);
 
-		// (c) 既有队尾不被误伤：链还是原来那条，第一条仍在 pending 里并能正常结算
+		// (c) the existing tail is untouched: the chain is still the original and the first task is still pending and settles normally
 		expect(rt.taskQueues.get("r1"), "回滚不得摘掉该成员既有的队尾").toBe(chainBefore);
 		expect(rt.pending.has(first.taskId), "既有任务不得被回滚带走").toBeTruthy();
 		hold.resolve();
@@ -251,7 +251,7 @@ it("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文推送期�
 		const pendingBefore = new Set(rt.pending.keys());
 		const promisesBefore = new Set(rt.taskPromises.keys());
 
-		// 注入：上下文推送期间第一条正好结束（队尾链被自己摘掉），推送返回后必然走「回退独立排队」分支。
+		// Injection: the first task finishes exactly during the context push (the tail detaches itself), so once the push returns the "fall back to standalone queueing" branch must run.
 		const realSetContext = rt.pool.setContext.bind(rt.pool);
 		let endFirstDuringCtx = true;
 		rt.pool.setContext = async (name, ctx) => {
@@ -262,7 +262,7 @@ it("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文推送期�
 			}
 			return realSetContext(name, ctx);
 		};
-		// 注入：回退排队同步抛出（真实场景是 queueTask 里的账本写/入队准备失败）。
+		// Injection: the fallback queueing throws synchronously (in reality a ledger write or enqueue preparation failure inside queueTask).
 		const realQueueTask = rt.tasks.queueTask.bind(rt.tasks);
 		let throwQueue = true;
 		rt.tasks.queueTask = (...args) => {
@@ -280,7 +280,7 @@ it("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文推送期�
 		);
 		throwQueue = false;
 
-		// (a) 本次派活零残留：账本、pending、tasks.json 快照
+		// (a) zero residue from this dispatch: ledger, pending, tasks.json snapshot
 		expect(JSON.stringify(ids(ledgerRows())), `账本不得留下这条：${JSON.stringify(ids(ledgerRows()))}`).toBe(JSON.stringify(ledgerBefore));
 		const journalAfter = ids(readTasks(paths));
 		expect(journalAfter.every((id) => journalBefore.includes(id)), `tasks.json 不得新增任何登记：${JSON.stringify(journalAfter)} 不在 ${JSON.stringify(journalBefore)}`).toBeTruthy();
@@ -291,15 +291,15 @@ it("task-model/r1-ghost-busy-queue-throw：忙碌非写分支上下文推送期�
 		const extraFiles = tasksDirOf().filter((file) => !tasksDirBefore.includes(file));
 		expect(extraFiles.length, `失败后不得留下正文文件：${JSON.stringify(extraFiles)}`).toBe(0);
 
-		// (b) 拒绝路径不许发 assign
+		// (b) a rejection path may not emit an assign
 		expect(!viz.some((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId !== first.taskId), `被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.kind === "message" && event.taskId !== first.taskId))}`).toBeTruthy();
 
-		// (c) 既有任务不被回滚带走：第一条已正常结算为待验收、报告真的写出来了
+		// (c) the existing task must not be dragged away by the rollback: the first task settled normally into pending review and its report really was written
 		await rt.settlePending(3000);
 		expect(rt.assignedTasksOf("r1").some((rec) => rec.taskId === first.taskId && rec.state === "pending_review"), "既有任务应正常结算为待验收").toBeTruthy();
 		expect(existsSync(rt.assignedTasksOf("r1").find((rec) => rec.taskId === first.taskId)?.reportPath ?? ""), "既有任务的报告必须真的写出").toBeTruthy();
 
-		// 回滚后该成员仍能正常接活（回滚没有把队列/成员搞坏）
+		// After the rollback the member can still take work (the rollback did not break the queue or the member)
 		rt.tasks.queueTask = realQueueTask;
 		rt.pool.runTask = async () => ({ status: "done", text: "第三条审查结论" });
 		const after = await rt.createTask("r1", "审查任务三");
@@ -370,8 +370,8 @@ it("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不得抹掉
 		await entered.promise;
 		expect(rt.taskQueues.has("r1"), `第一条应已排进 taskQueues：${JSON.stringify([...rt.taskQueues.keys()])}`).toBeTruthy();
 
-		// 注入：派活推上下文期间，别处把这条记录结算成 pending_review（等价于成员已合法交卷），
-		// 随后上下文推送才失败 —— 回滚必须保留这条已被别人处理过的记录。
+		// Injection: while the dispatch pushes context, something else settles this record into pending_review (equivalent to the member having legitimately submitted),
+		// and only then the context push fails — the rollback must keep this record someone else already handled.
 		const realSetContext = rt.pool.setContext.bind(rt.pool);
 		let settledId = "";
 		rt.pool.setContext = async (name, ctx) => {
@@ -392,13 +392,13 @@ it("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不得抹掉
 		};
 		await assertRejects(() => rt.createTask("r1", "审查任务二"), /注入：上下文推送失败/, "上下文推送失败必须 reject");
 
-		// 已被别处结算的记录必须原样留在账本里，不能被这次失败回滚抹掉。
+		// A record settled elsewhere must stay in the ledger as is and must not be wiped by this failure's rollback.
 		const kept = rt.assignedTasksOf("r1").find((rec) => rec.taskId === settledId);
 		expect(kept, `已结算记录不得被回滚删除：${JSON.stringify(rt.assignedTasksOf("r1"))}`).not.toBe(undefined);
 		expect(kept?.state === "pending_review" && kept?.reportedDone === true, `已结算状态必须保留：${JSON.stringify(kept)}`).toBeTruthy();
 		const onDisk: LedgerTask[] = JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [];
 		expect(onDisk.some((rec: LedgerTask) => rec.taskId === settledId && rec.state === "pending_review"), `盘上账本也要保留该记录：${JSON.stringify(onDisk)}`).toBeTruthy();
-		// 但本次派活的登记与回合必须撤干净。
+		// But this dispatch's registration and round must be withdrawn cleanly.
 		const extraPending = [...rt.pending.keys()].filter((id) => id !== first.taskId);
 		expect(extraPending.length, `本次登记仍须撤掉：${JSON.stringify(extraPending)}`).toBe(0);
 
@@ -413,9 +413,9 @@ it("task-model/r1-ghost-busy-keep-settled：忙碌分支失败回滚不得抹掉
 });
 
 /**
- * 把统一账本 `tasks.json` 的原子写临时文件做成目录，让独占创建（`O_EXCL`）报真 `EEXIST`
- * （旧实现的 `writeFileSync` 报 `EISDIR`）。
- * （别用 chmod：`renameSync` 会绕过权限位。）
+ * Turn the atomic-write temp file of the unified `tasks.json` ledger into a directory so exclusive creation (`O_EXCL`) really reports `EEXIST`
+ * (the old implementation's `writeFileSync` reported `EISDIR`).
+ * (Do not use chmod: `renameSync` bypasses permission bits.)
  */
 function injectLedgerWriteFailure(paths: { tasks: string }) {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
@@ -482,23 +482,23 @@ it("task-model/resume-ledger-fails：真写盘失败时恢复不得执行、不�
 			}
 			await new Promise((resolve) => setTimeout(resolve, 800));
 
-			// 契约 5：写盘失败不许计入成功。
+			// Contract 5: a failed disk write must never count as success.
 			expect(resumed, `账本写不进盘时恢复计数必须为 0，实际 ${resumed}（${JSON.stringify(warnings)}）`).toBe(0);
 			expect(warnings.length, `两条失败都应各报一次，实际 ${JSON.stringify(warnings)}`).toBe(2);
 			expect(warnings.every((text) => text.includes("the task snapshot is preserved for a retry")), `告警文案要点明可重试：${JSON.stringify(warnings)}`).toBeTruthy();
-			// 契约 1：一条都不许真的跑起来。
+			// Contract 1: none of them may really run.
 			expect(runs, `账本写不进盘时不得执行任何一条，实际 runTask ${runs} 次`).toBe(0);
-			// 契约 2：无回执、无报告。
+			// Contract 2: no receipt, no report.
 			expect(receipts.length, `失败恢复不得发回执，实际 ${receipts.length} 条`).toBe(0);
 			expect(reports().length, `失败恢复不得写报告，实际 ${JSON.stringify(reports())}`).toBe(0);
-			// 契约 3：快照原样留着（逐字节，含 sessionId 等字段）。
+			// Contract 3: the snapshot is kept as is (byte for byte, sessionId and friends included).
 			expect(readFileSync(paths.tasks, "utf8"), `失败恢复不得改动 tasks.json 快照：${readFileSync(paths.tasks, "utf8")}`).toBe(journalBefore);
 			expect(diskIds().join(","), `快照两条都必须留着：${JSON.stringify(diskIds())}`).toBe([idA, idB].join(","));
-			// 契约 4：不留已 abort、无人驱动的僵尸。
+			// Contract 4: no aborted zombie left with nobody driving it.
 			expect(!second.pending.has(idA) && !second.pending.has(idB), `失败后不得留下僵尸 pending：${JSON.stringify([...second.pending.keys()])}`).toBeTruthy();
 			expect(ledgerIds().join(","), `失败后统一账本原快照应保持原样：${JSON.stringify(ledgerIds())}`).toBe([idA, idB].join(","));
 
-			// 契约 6：移除故障后同会话重试成功，且每条只跑一次。
+			// Contract 6: after removing the fault, a retry in the same session succeeds and each task runs exactly once.
 			const retried = second.resumeTasks();
 			expect(retried, `修好故障后应恢复 2 条，实际 ${retried}`).toBe(2);
 			await second.settlePending(5000);
@@ -554,7 +554,7 @@ it("task-model/resume-partial-ledger-fails：部分工单写盘失败时计数�
 			};
 			second.start();
 
-			// 只让第二次账本写入失败：A 成功、B 失败。
+			// Fail only the second ledger write: A succeeds, B fails.
 			const realMutate = second.tasks.mutateAssignedTasks.bind(second.tasks);
 			let calls = 0;
 			second.tasks.mutateAssignedTasks = (mutate, options) => {
@@ -573,11 +573,11 @@ it("task-model/resume-partial-ledger-fails：部分工单写盘失败时计数�
 			expect(resumed, `A 成功 B 失败时应计 1 条，实际 ${resumed}（${JSON.stringify(warnings)}）`).toBe(1);
 			expect(warnings.length === 1 && warnings[0]?.includes(idB), `错误信息必须指到失败的那条 B：${JSON.stringify(warnings)}`).toBeTruthy();
 			expect(!ran.some((prompt) => prompt.includes("改 B")), `B 没开工，不能有它的回合：${JSON.stringify(ran)}`).toBeTruthy();
-			// A 已正常跑完并结算，它自己的待验收工单已清掉 run 快照；这里校验 B 的待恢复 run 快照仍在而 A 的 run 快照已清。
+			// A already ran and settled normally, so its pending-review task had its run snapshot cleared; this checks B's recoverable run snapshot is still there while A's is gone.
 			const activeRunIds = diskTasks().filter((task) => Boolean(task.run?.sessionId)).map((task) => task.taskId);
 			expect(activeRunIds.join(","), `B 未开工，其快照必须原样留着：${JSON.stringify(activeRunIds)}`).toBe(idB);
 
-			// 移除故障后只补恢复 B 一条。
+			// Once the fault is removed only B is restored.
 			const retried = second.resumeTasks();
 			expect(retried, `修好故障后只需恢复 B 一条，实际 ${retried}`).toBe(1);
 			await second.settlePending(5000);
@@ -629,7 +629,7 @@ it("task-model/execute-task-ledger-fails：executeTask 账本写失败必须如�
 				restoreFault();
 			}
 			await new Promise((resolve) => setTimeout(resolve, 300));
-			// 契约 7：一处都不许留。
+			// Contract 7: nothing may be left behind anywhere.
 			expect(!rt.pending.has(taskId), `失败后不得留下 pending：${JSON.stringify([...rt.pending.keys()])}`).toBeTruthy();
 			expect(!rt.taskPromises.has(taskId) && !rt.taskQueues.has("w1"), "失败后不得留下回合或队列").toBeTruthy();
 			expect(diskIds().join(","), `失败后 tasks.json 不得留下该条：${JSON.stringify(diskIds())}`).toBe("");
@@ -637,7 +637,7 @@ it("task-model/execute-task-ledger-fails：executeTask 账本写失败必须如�
 			expect(reports().length, `失败后不得写报告：${JSON.stringify(reports())}`).toBe(0);
 			expect(ran.length, `失败后不得执行：${JSON.stringify(ran)}`).toBe(0);
 			expect(receipts.length, `失败后不得发回执：${JSON.stringify(receipts)}`).toBe(0);
-			// 撤回得干净，同一个 taskId 不能撞「任务已存在」。
+			// The withdrawal must be clean, so the same taskId never trips "task already exists".
 			await rt.executeTask(taskId, "w1", "改 E", reportFile(paths, taskId));
 			await rt.settlePending(5000);
 			expect(ran.length, `重试后应恰好执行一次：${JSON.stringify(ran)}`).toBe(1);
@@ -661,9 +661,9 @@ it("task-model/settle-keeps-foreign-pending：结算只摘自己那次登记，�
 			rt.start();
 			const taskId = "t-20261201000000-settle-foreign";
 			const member = rt.team.members.w1;
-			// 结算入口真正的 pending：这条工单的登记没能落账本，任务快照还在盘上（等恢复）。
+			// The settlement entry point's real pending: this task's registration never made it into the ledger, its task snapshot is still on disk (awaiting recovery).
 			const settled = rt.tasks.newPendingTask("w1", "改 F", undefined, undefined);
-			// 内存里同 id 的这一份是另一路径（例如恢复路线）重新登记的，结算不许动它。
+			// The in-memory entry with the same id was registered again by another path (the recovery route, say); settlement must not touch it.
 			const ownerless = { ...rt.tasks.newPendingTask("w1", "改 F", undefined, undefined) };
 			rt.pending.set(taskId, ownerless);
 			rt.tasks.settleTaskOutcome({
@@ -682,7 +682,7 @@ it("task-model/settle-keeps-foreign-pending：结算只摘自己那次登记，�
 				retries: 0,
 			});
 			expect(rt.pending.get(taskId), "结算把别人登记的那条 pending 摘掉了（恢复快照因此丢失）").toBe(ownerless);
-			// 反向：结算自己的那条必须真的被摘掉，否则同一 id 之后重试会撞「任务已存在」。
+			// The reverse: settlement must really strip its own entry, or a later retry with the same id trips "task already exists".
 			rt.pending.set(taskId, settled);
 			rt.tasks.settleTaskOutcome({
 				taskId,

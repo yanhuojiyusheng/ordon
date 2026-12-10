@@ -52,21 +52,21 @@ it("task-model/p1-1-concurrent-sync-race：第一条审查在第二条推送上�
 		const t1 = await rt.createTask("r1", "审查任务一");
 		await enteredT1.promise;
 
-		// 派第二条时卡在 syncMemberContext，并在此时让第一条结束。
+		// The second dispatch gets stuck in syncMemberContext, and at that moment the first one is allowed to finish.
 		blockNextR1Ctx = true;
 		const t2Promise = rt.createTask("r1", "审查任务二");
 		await ctxEnteredT2.promise;
 		holdT1.resolve();
 		await new Promise((resolve) => setTimeout(resolve, 40));
 
-		// 第一条已结束，但第二条尚未送达，绝不能被第一条误结算或写报告。
+		// The first task has finished but the second has not been delivered yet; it must never be settled or reported by mistake on the first one's behalf.
 		const t1Rec = rt.assignedTasksOf("r1").find((r) => r.taskId === t1.taskId);
 		const t2RecMid = rt.assignedTasksOf("r1").find((r) => r.taskId !== t1.taskId);
 		expect(t1Rec?.state, `第一条应已待验收：${JSON.stringify(t1Rec)}`).toBe("pending_review");
 		expect(t2RecMid && t2RecMid.state === "active", `第二条尚未送达不应被标为待验收：${JSON.stringify(t2RecMid)}`).toBeTruthy();
 		expect(!existsSync(t2RecMid!.reportPath), "第二条尚未送达不应写出报告文件").toBeTruthy();
 
-		// 放行上下文推送：第二条应自动走独立回合执行并写出自己的报告。
+		// Release the context push: the second task should automatically run as its own round and write its own report.
 		releaseCtxT2.resolve();
 		const t2 = await t2Promise;
 		await t2RunStarted.promise;
@@ -87,23 +87,23 @@ it("task-model/p1-2-multi-foreground-ledger：两个前台并发派活不互相�
 	const dir = mkdtempSync(join(tmpdir(), "steward-p1-2-"));
 	try {
 		buildSampleTeam(dir);
-		// 两个前台同时启动（启动时账本均为空）。
+		// Both front desks start at the same time (both see an empty ledger at startup).
 		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
 		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-b", deliverToBoss: () => {} }));
 		rtA.pool.runTask = async () => ({ status: "done", text: "前台 A 完工" });
 		rtB.pool.runTask = async () => ({ status: "done", text: "前台 B 完工" });
 
-		// 前台 A 给 w1 派活并进入 pending_review。
+		// Front desk A dispatches to w1 and the task enters pending_review.
 		const tA = await rtA.createTask("w1", "前台 A 的任务");
 		await rtA.settlePending(2000);
 		expect(rtA.assignedTasksOf("w1").some((r) => r.taskId === tA.taskId && r.state === "pending_review"), "前台 A 的任务应待验收").toBeTruthy();
 
-		// 前台 B（内存里没有 tA）给 w2 派活并完工：不得覆盖前台 A 的记录。
+		// Front desk B (which has no tA in memory) dispatches to w2 and completes: it must not overwrite front desk A's record.
 		const tB = await rtB.createTask("w2", "前台 B 的任务");
 		await rtB.settlePending(2000);
 
 		await rtA.stopAndWait();
-		// 重开前台 A：仍能看到 tA 且可 finish_task 结单，同时不破坏前台 B 的 tB。
+		// Reopen front desk A: tA is still visible and can be closed with finish_task, without damaging front desk B's tB.
 		const rtA2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
 		rtA2.pool.say = async () => {};
 		rtA2.pool.insert = async () => "";
@@ -112,7 +112,7 @@ it("task-model/p1-2-multi-foreground-ledger：两个前台并发派活不互相�
 		const finA = await rtA2.finishTask("boss", tA.taskId, { outcome: "done", summary: "A 验收通过" });
 		expect(finA.ok, `重开 A 后应可正常结单 tA：${JSON.stringify(finA)}`).toBeTruthy();
 
-		// 前台 B 的 tB 必须完好无损。
+		// Front desk B's tB must be intact.
 		const remainB = rtB.assignedTasksOf("w2");
 		expect(remainB.length === 1 && remainB[0]!.taskId === tB.taskId && remainB[0]!.state === "pending_review", `A 结单后不应覆盖 B 的待验收任务：${JSON.stringify(remainB)}`).toBeTruthy();
 		await rtA2.stopAndWait();
@@ -123,11 +123,11 @@ it("task-model/p1-2-multi-foreground-ledger：两个前台并发派活不互相�
 });
 
 it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚未落盘时，本前台结单必须明确失败且不写历史/报告", async () => {
-	// 复刻 boss 双 PID 探针里 A 的窗口：A 经真实入口派活后只有**本地在途**（pending），盘上账本行已被
-	// B 删掉、而 B 的报告还没来得及落盘。此时 `record === undefined && !existsSync(reportPath)` 两条都成立，
-	// 「报告文件在不在」根本不是可靠判据 —— 上一版正是在这里返回 ok=true，历史变成 [loser A, winner B]。
-	// 窗口用「盘上状态复刻」而不是调度复刻：B 真实结单后把报告删掉，盘上就是那一刻的准确状态，
-	// 不依赖进程间时序抖动，但前提条件与真实双进程窗口逐项相同。
+	// Replay A's window from the boss double-PID probe: after A dispatches through the real entry point it only holds a **local in-flight** task (pending),
+	// while the on-disk ledger row has already been deleted by B and B's report has not landed yet. Then both `record === undefined && !existsSync(reportPath)` hold,
+	// so "does the report file exist" is no reliable criterion at all — the previous version returned ok=true right here and history became [loser A, winner B].
+	// The window is replayed with "disk state" rather than scheduling: after B really closes the task its report is deleted, leaving exactly that instant's state on disk,
+	// independent of inter-process jitter, while the preconditions match the real double-process window item by item.
 	const dir = mkdtempSync(join(tmpdir(), "steward-finish-race-claim-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
@@ -137,7 +137,7 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 		const taskId = "t-race-claim";
 		const reportPath = reportFile(paths, taskId);
 
-		// A：成员回合挂在闸门上 → 只有本地在途，不结算成 pending_review。
+		// A: the member round hangs on the gate -> only a local in-flight task, never settled into pending_review.
 		const holdA = deferred<void>();
 		const enteredA = deferred<void>();
 		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-race-a", deliverToBoss: () => {} }));
@@ -148,12 +148,12 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 			await holdA.promise;
 			return { status: "done", text: "A 晚到的完工正文" };
 		};
-		// 不 await：回合挂在闸门上，A 就是「有本地在途、回合没结束」的那一侧。
+		// Not awaited: the round hangs on the gate, so A is the side with "a local in-flight task whose round has not ended".
 		const runA = rtA.executeTask(taskId, "w1", "A 的在途单", reportPath);
 		await enteredA.promise;
 		expect(readTaskLedger(paths).has(taskId), "A 派活后账本应有一行").toBeTruthy();
 
-		// B：另一个前台真实结单（删账本行 + 写报告 + 写历史）。
+		// B: another front desk really closes the task (deletes the ledger row + writes the report + writes history).
 		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-race-b", deliverToBoss: () => {} }));
 		rtB.pool.say = async () => {};
 		rtB.pool.insert = async () => "";
@@ -161,7 +161,7 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 		expect(win.ok, `B 应先结单成功：${JSON.stringify(win)}`).toBeTruthy();
 		expect(!readTaskLedger(paths).has(taskId), "B 结单后账本上不应再有该工单").toBeTruthy();
 
-		// 窗口的另一半：B 的删账本与写报告之间 —— 报告此刻还不在盘上。
+		// The other half of the window: between B deleting the ledger row and writing the report — the report is not on disk yet.
 		rmSync(reportPath, { force: true });
 		expect(!existsSync(reportPath), "夹具应复刻「B 尚未写报告」的窗口").toBeTruthy();
 
@@ -172,7 +172,7 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 		expect(rows.length === 1 && rows[0]!.summary === "B winner", `历史必须恰一条且属 B：${JSON.stringify(rows.map((r) => r.summary))}`).toBeTruthy();
 		expect(!existsSync(reportPath), "A 不得替 B 写报告：窗口内报告缺失也不能补一份 loser 报告").toBeTruthy();
 
-		// 窗口的另一种切片：报告已由 B 落盘、账本行已删。此时 A 同样不能成功 —— 也不能靠「报告在不在」判抢功。
+		// Another slice of the window: the report was already written by B and the ledger row is gone. A must fail here too — and must not judge credit theft by "is the report there".
 		writeFileSync(reportPath, "# 报告由 B 写出\n\nB winner\n", "utf8");
 		const a2 = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser 2" });
 		expect(a2.ok === false && /already settled or cancelled by another front-end/.test(a2.message), `报告已在盘上时 A 也必须明确失败：${JSON.stringify(a2)}`).toBeTruthy();
@@ -205,7 +205,7 @@ it("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任�
 			return { status: "done", text: `第 ${round} 轮完成` };
 		};
 
-		// 连续派两条隔离任务给同一个 w1，均进入 pending_review。
+		// Dispatch two isolated tasks in a row to the same w1; both enter pending_review.
 		const t1 = await rt.createTask("w1", "隔离任务 1", undefined, undefined, { isolate: true });
 		await rt.settlePending(3000);
 		const t2 = await rt.createTask("w1", "隔离任务 2", undefined, undefined, { isolate: true });
@@ -214,7 +214,7 @@ it("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任�
 		const wt2 = rt.worktreeOf(t2.taskId);
 		expect(wt1 && wt2 && wt1!.path !== wt2!.path, "两条任务应各自拥有独立 worktree").toBeTruthy();
 
-		// 1) 纯 talk（即使不带 taskId 或正文提及）绝不误触发返工，两条任务保持 pending_review。
+		// 1) A pure talk (even without taskId or a body mention) never triggers rework by mistake; both tasks stay pending_review.
 		const talkInserts = [];
 		rt.pool.insert = async (name, text) => {
 			talkInserts.push({ name, text });
@@ -225,7 +225,7 @@ it("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任�
 		expect(talkInserts.length === 1 && observed.length === 2, "纯 talk 不得触发新的返工回合").toBeTruthy();
 		expect(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "纯 talk 后两条待验收任务均应保持 pending_review").toBeTruthy();
 
-		// 2) 通过 reworkTask 指定第二个任务编号：只重新激活 t2，并切进 wt2 执行。
+		// 2) Naming the second task id through reworkTask: only t2 is reactivated and runs inside wt2.
 		const rework = await rt.reworkTask("boss", t2.taskId, "请补写 round3.txt");
 		expect(rework.ok, `指定 t2 编号的返工应成功：${JSON.stringify(rework)}`).toBeTruthy();
 		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "t1 不应被误激活").toBe("pending_review");
@@ -236,7 +236,7 @@ it("task-model/p1-3-multi-worktree-rework-target：同一成员多个隔离任�
 		expect(!existsSync(join(wt1!.path, "round3.txt")), "返工改动绝不能写进 wt1").toBeTruthy();
 		expect(!existsSync(join(dir, "round3.txt")), "返工改动绝不能写进主目录").toBeTruthy();
 
-		// 3) 校验 talk 错配 taskId 拦截、reworkTask 拦截不存在工单、以及显式返工 t1 切进 wt1。
+		// 3) Verify that a talk with a mismatched taskId is blocked, that reworkTask refuses a nonexistent task, and that explicitly reworking t1 runs it in wt1.
 		const wrongTarget = await rt.sendTalk("boss", "w2", "顺手问一下", t1.taskId);
 		expect(!wrongTarget.ok && wrongTarget.message.includes("w1"), `显式 taskId 与 target 不符应拒绝：${JSON.stringify(wrongTarget)}`).toBeTruthy();
 		const missingId = await rt.reworkTask("boss", "t-missing-999", "返工已不存在的工单");
@@ -288,7 +288,7 @@ it("task-model/p2-4-cancel-first-concurrent-reviewer：取消第一条并行审�
 		await enteredT1.promise;
 		const t2 = await rt.createTask("r1", "并行审查 2");
 
-		// 取消第一条：第二条不能滞留在 active 且无人执行。
+		// Cancel the first task: the second must not linger in active with nobody running it.
 		const cancelled = await rt.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "取消第一条" });
 		expect(cancelled.ok, `取消第一条应成功：${JSON.stringify(cancelled)}`).toBeTruthy();
 
@@ -310,7 +310,7 @@ it("task-model/p2-4-cancel-first-concurrent-reviewer：取消第一条并行审�
 });
 
 it("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工中断后，重启与 /reload 均能恢复并继续在原 worktree 执行", async () => {
-	// A) 持久化会话重启恢复
+	// A) Persistent-session restart recovery
 	const dirRestart = initGitRepo("steward-p2-5-restart-");
 	try {
 		buildSampleTeam(dirRestart);
@@ -342,7 +342,7 @@ it("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工中断后�
 		await enteredRework.promise;
 		await rt1.stopAndWait();
 
-		// 重开同一会话：必须识别到未完成返工并恢复到原 worktree。
+		// Reopen the same session: the unfinished rework must be recognized and restored to its original worktree.
 		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dirRestart, sessionId: "sess-p2-5", deliverToBoss: () => {} }));
 		const resumedDirs: Array<{ memberDir: string | undefined; prompt: string }> = [];
 		rt2.pool.runTask = async (name, prompt) => {
@@ -366,7 +366,7 @@ it("task-model/p2-5-rework-recovery-restart-and-reload：隔离返工中断后�
 		rmSync(dirRestart, { recursive: true, force: true });
 	}
 
-	// B) 一次性会话 /reload 快照恢复（无 sessionId）
+	// B) One-shot session /reload snapshot recovery (no sessionId)
 	const dirReload = initGitRepo("steward-p2-5-reload-");
 	try {
 		buildSampleTeam(dirReload);
@@ -427,7 +427,7 @@ it("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Curr
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 
-		// 1) Boss 自建根任务 + 维护 Plan：状态块为纯 [SECTION]，[TEAM] 只留姓名+完整角色名，且更新 Plan 零重锚保缓存
+		// 1) Boss creates its own root task and maintains a Plan: the state block is a pure [SECTION], [TEAM] keeps only names plus full role names, and updating the Plan re-anchors nothing so the cache holds
 		rt.setTask("完成状态块精简与游标改造");
 		const rootTask = await rt.createTask("boss", "完成状态块精简与游标改造", undefined, undefined, {
 			boundaries: ["永不 push", "不碰 node_modules/"],
@@ -440,7 +440,7 @@ it("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Curr
 		expect(s1!.state.includes("- boundaries: 永不 push | 不碰 node_modules/"), "应保留紧凑边界").toBeTruthy();
 		expect(s1!.state.includes("老周(manager)") && !s1!.state.includes("(m_fix)"), `TEAM 应只留姓名+完整角色名：\n${s1!.state}`).toBeTruthy();
 
-		// 2) Boss 调 updatePlan 更新 4 步三态清单：scope 不变（零重锚），但新生成的 state 快照包含树形结构供重锚时注入
+		// 2) Boss calls updatePlan to update the four-step tri-state list: scope is unchanged (no re-anchor), but the newly generated state snapshot carries the tree structure for injection on re-anchor
 		const pRes = rt.updatePlan("boss", {
 			note: "分步推进",
 			steps: [
@@ -455,7 +455,7 @@ it("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Curr
 		expect(s2!.scope === s1!.scope && s2!.lazyScope === s1!.lazyScope, "更新 Plan 绝不能改变 scope 或 lazyScope 触发重锚").toBeTruthy();
 		expect(s2!.state.includes("1/4 steps · 分步推进") && s2!.state.includes("● 补齐 get_task"), `state 快照应携带树形结构：\n${s2!.state}`).toBeTruthy();
 
-		// 3) 派一条带选填契约的成员工单，成员同步 Plan 后完工进入 pending_review：boss 状态块保持缓存稳定（不重锚）
+		// 3) Dispatch a member task with an optional contract; the member syncs its Plan and finishes into pending_review: the boss state block stays cache-stable (no re-anchor)
 		const t1 = await rt.createTask("阿岩", "检查边界条件", undefined, undefined, { files: ["src/index.ts:12"], verify: "pnpm unit" });
 		const wPlan = rt.updatePlan("w1", {
 			note: "阅读边界",
@@ -472,7 +472,7 @@ it("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Curr
 		const s3 = rt.stewardState();
 		expect(s3!.scope, `成员工单进入 pending_review 不应击穿 boss 状态块缓存：\n${s3!.state}`).toBe(s2!.scope);
 
-		// 4) get_task() 默认返回 assigned（全员实时状态 + 纯 goal 工单摘要），传 section="plan"/"all" 拉完整计划，传 taskId 查完整详情
+		// 4) get_task() defaults to assigned (everyone's live state + goal-only task summaries); section="plan"/"all" pulls the full plan, and a taskId fetches full details
 		const defaultAssigned = rt.getTaskText();
 		expect(defaultAssigned.includes("[TEAM STATUS]") && defaultAssigned.includes(`pending_review: ${t1.taskId}`), `get_task() 默认应返回全员实时状态与待验收工单：\n${defaultAssigned}`).toBeTruthy();
 		expect(!defaultAssigned.includes("[ACTIVE PLANS") && defaultAssigned.includes('get_task({ section: "plan" })')
@@ -487,13 +487,13 @@ it("task-model/compact-state-and-get-task：精简纯 [SECTION] 状态块、Curr
 		expect(memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("检查边界条件")
 				&& memberTaskDetail.includes("- files: src/index.ts:12") && memberTaskDetail.includes("- verify: pnpm unit"), `get_task(t1) 单条详情仍应保留完整契约字段：\n${memberTaskDetail}`).toBeTruthy();
 
-		// 4b) update_task：修订 pending_review 成员工单自动重激活回 active
+		// 4b) update_task: revising a pending_review member task reactivates it to active automatically
 		const updatedT1 = await rt.updateTask("boss", t1.taskId, { goal: "补充检查异常分支", verify: "pnpm check" });
 		expect(updatedT1.ok && updatedT1.reactivated === true, `update_task 修改 pending_review 工单应自动重激活：${JSON.stringify(updatedT1)}`).toBeTruthy();
 		await rt.settlePending(2000);
 		expect(rt.getTaskText({ taskId: t1.taskId }).includes("补充检查异常分支"), "update_task 后详情应更新为新 goal").toBeTruthy();
 
-		// 5) 姓名（codename）查找：writeNotes 与 fire 直接传中文姓名生效
+		// 5) Lookup by name (codename): passing a Chinese name straight to writeNotes and fire works
 		const notePath = rt.writeNotes("阿岩", "交接笔记内容");
 		expect(notePath.endsWith("w1.md") && rt.readNotes("w1")?.includes("交接笔记内容"), `writeNotes 应支持传中文姓名：${notePath}`).toBeTruthy();
 		const fired = await rt.fire(["阿青"]);
