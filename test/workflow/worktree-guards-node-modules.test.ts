@@ -18,7 +18,7 @@ it("worktree：命名团队分支归属识别（清理删分支、兜底扫盘�
 	createTeamDir(dir, "alpha");
 	const state = join(dir, ".pi/steward/teams/alpha");
 	try {
-		// 1) 正常清理：命名团队的临时分支必须一并删除，否则同一 taskId 重建会撞 `branch already exists`。
+		// 1) Normal cleanup: the named team's temp branch must be deleted along with the dir, otherwise rebuilding the same taskId hits `branch already exists`.
 		const first = wt.createWorktree({ root: dir, taskId: "t-named", teamName: "alpha" });
 		expect(first.branch, `命名团队分支名不符：${first.branch}`).toBe("steward-team/alpha/t-named");
 		const cleaned = wt.removeWorktree(first, { force: true, teamName: "alpha" });
@@ -28,7 +28,7 @@ it("worktree：命名团队分支归属识别（清理删分支、兜底扫盘�
 		expect(rebuilt.branch === first.branch && existsSync(rebuilt.path), `同 taskId 应能重建：${rebuilt.branch}`).toBeTruthy();
 		wt.removeWorktree(rebuilt, { force: true, teamName: "alpha" });
 
-		// 2) 兜底扫盘：索引丢失且目录脱离 git 登记（被改名）后，仍应识别命名团队分支而不是空串。
+		// 2) Disk-sweep fallback: after the index is lost and the dir leaves git's registry (renamed), the named-team branch should still be recognised instead of coming back empty.
 		const scanned = wt.createWorktree({ root: dir, taskId: "t-named-scan", teamName: "alpha" });
 		const expectedBranch = scanned.branch;
 		rmSync(join(state, "worktree-index", "t-named-scan.json"), { force: true });
@@ -39,7 +39,7 @@ it("worktree：命名团队分支归属识别（清理删分支、兜底扫盘�
 		expect(orphan, `兜底扫盘应收录改名后的目录：${JSON.stringify(listed)}`).toBeTruthy();
 		if (!orphan) throw new Error(`兜底扫盘未收录改名后的目录：${JSON.stringify(listed)}`);
 		expect(orphan.branch, `兜底扫盘应识别命名团队分支（旧实现只认 steward/ 会记成空串）：${JSON.stringify(orphan)}`).toBe(expectedBranch);
-		// 收尾：改名不动的旧登记已成陈旧条目，prune 掉再删分支（真实 drop 路径已在上一步验证）。
+		// Wrap-up: the old registration from the rename that never happened is now a stale entry, so prune it and then delete the branch (the real drop path was already verified above).
 		wt.git(dir, ["worktree", "prune"]);
 		rmSync(movedPath, { recursive: true, force: true });
 		wt.git(dir, ["branch", "-D", expectedBranch], false);
@@ -51,7 +51,7 @@ it("worktree：命名团队分支归属识别（清理删分支、兜底扫盘�
 it("worktree：分支归属缺省按默认团队，清理绝不波及其他团队", async () => {
 	const { createTeamDir } = __load0;
 	const { isWorktreeBranch } = wt;
-	// 1) 缺省语义：不传 teamName 只认默认团队前缀，绝不把命名团队的分支都当成自己的临时分支。
+	// 1) Default semantics: without teamName only the default-team prefix counts, never every named-team branch as our own temp branch.
 	expect(isWorktreeBranch("steward/t-x"), "缺省应识别默认团队临时分支").toBeTruthy();
 	expect(!isWorktreeBranch("steward-team/alpha/t-x"), "缺省（无团队上下文）不得把命名团队分支当成自己的临时分支").toBeTruthy();
 	expect(isWorktreeBranch("steward-team/alpha/t-x", "alpha"), "显式 alpha 应识别 alpha 分支").toBeTruthy();
@@ -67,13 +67,13 @@ it("worktree：分支归属缺省按默认团队，清理绝不波及其他团�
 		const beta = wt.createWorktree({ root: dir, taskId: "t-shared", teamName: "beta" });
 		const hasBranch = (branch: string) => wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
 
-		// 2) 显式 teamName 的清理只删本团队分支，同名的另一团队 checkout/分支原样保留。
+		// 2) Cleanup with an explicit teamName deletes only this team's branch; a same-named checkout/branch of another team stays as it is.
 		const cleanedAlpha = wt.removeWorktree(alpha, { force: true, teamName: "alpha" });
 		expect(cleanedAlpha.ok, `显式 alpha 清理应成功：${cleanedAlpha.reason}`).toBeTruthy();
 		expect(!hasBranch(alpha.branch), "显式 alpha 清理应删除 alpha 分支").toBeTruthy();
 		expect(existsSync(beta.path) && hasBranch(beta.branch), "显式 alpha 清理绝不能动 beta 的目录与分支").toBeTruthy();
 
-		// 3) 无 teamName 的清理：目录照删，但缺省团队语义下不得删命名团队分支。
+		// 3) Cleanup without teamName: dirs are still deleted, but under default-team semantics named-team branches must not be deleted.
 		const cleanedBeta = wt.removeWorktree(beta, { force: true });
 		expect(cleanedBeta.ok, `无 teamName 清理应成功：${cleanedBeta.reason}`).toBeTruthy();
 		expect(!existsSync(beta.path), "无 teamName 清理仍应移除 checkout 目录").toBeTruthy();
@@ -94,7 +94,7 @@ it("worktree 守卫：write/edit 禁写 node_modules，日常合法命令不误�
 		expect(checkWorktreeToolCall({ toolName, input: { path: "/tmp/scratch/node_modules/a.js" } }, wtCwd, { isolated: true }), `${toolName} 写 /tmp 下的临时 node_modules 应放行`).toBe(undefined);
 		expect(checkWorktreeToolCall({ toolName, input: { path: "src/index.ts" } }, wtCwd, { isolated: true }), `${toolName} 正常业务文件应放行`).toBe(undefined);
 	}
-	// 日常合法命令（排除 node_modules 的 find、sed 替换字面量、rg 搜源码、node -e 写 /tmp）不得误杀。
+	// Everyday legal commands (find excluding node_modules, sed replacing a literal, rg searching source, node -e writing /tmp) must not be killed by mistake.
 	for (const cmd of [
 		'find . -name node_modules -prune -o -name "*.ts" -exec wc -l {} +',
 		'sed -i "s/node_modules/vendor/g" src/config.ts',
@@ -113,7 +113,7 @@ it("worktree 守卫：隔离会话硬拦 write/edit 越界写主仓或其他 wor
 	} = __load1;
 	const wtCwd = "/repo/.pi/steward/teams/1205/worktrees/t-guard-self";
 	for (const toolName of ["write", "edit"]) {
-		// 越界写主仓源码/文档/相对回跳/状态账本/他人 worktree 均须硬拦。
+		// Out-of-bounds writes to main-repo source/docs, relative hops back, the state ledger and other worktrees must all be blocked.
 		for (const badPath of [
 			"/repo/README.md",
 			"/repo/src/rack/host.ts",
@@ -126,7 +126,7 @@ it("worktree 守卫：隔离会话硬拦 write/edit 越界写主仓或其他 wor
 			const res = checkWorktreeToolCall({ toolName, input: { path: badPath } }, wtCwd, { isolated: true });
 			expect(res?.block === true && res.reason === WORKTREE_OUTSIDE_WRITE_BLOCK_REASON, `${toolName} 越界写 ${badPath} 必须拦截：${JSON.stringify(res)}`).toBeTruthy();
 		}
-		// 本 worktree 内文件、/tmp 临时文件、项目 .pi/steward/tmp 以及非 worktrees 的共享 patches 归档放行。
+		// Files inside this worktree, /tmp scratch files, the project's .pi/steward/tmp and the shared patches archive outside worktrees are allowed.
 		for (const okPath of [
 			"src/rack/host.ts",
 			`${wtCwd}/README.md`,
@@ -137,7 +137,7 @@ it("worktree 守卫：隔离会话硬拦 write/edit 越界写主仓或其他 wor
 			const res = checkWorktreeToolCall({ toolName, input: { path: okPath } }, wtCwd, { isolated: true });
 			expect(res, `${toolName} 合法路径 ${okPath} 不应被误拦：${JSON.stringify(res)}`).toBe(undefined);
 		}
-		// 非隔离主仓会话照常允许写主仓文件。
+		// A non-isolated main-repo session may write main-repo files as usual.
 		expect(checkWorktreeToolCall({ toolName, input: { path: "/repo/README.md" } }, "/repo", { isolated: false }), `非隔离主仓会话 ${toolName} 写主仓应放行`).toBe(undefined);
 	}
 });
@@ -149,19 +149,19 @@ it("依赖断链防护：非隔离会话也拦整目录 node_modules 软链到 /
 		WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	} = __load1;
 
-	// 1) 非隔离会话（如主仓审查员）试图把主仓 node_modules 整目录软链进 /tmp 也必须硬拦。
+	// 1) A non-isolated session (say a main-repo reviewer) symlinking the whole main-repo node_modules into /tmp must also be blocked.
 	const nonIsoLink = checkWorktreeToolCall(
 		{ toolName: "bash", input: { command: "ln -s /repo/node_modules /tmp/steward-check-123/node_modules" } },
 		"/repo",
 	);
 	expect(nonIsoLink?.block === true && nonIsoLink.reason === WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON, `非隔离会话整目录软链到 /tmp 也必须硬拦：${JSON.stringify(nonIsoLink)}`).toBeTruthy();
 
-	// 2) /tmp 校验脚本调用 pnpm 时，非隔离会话也自动注入 pnpm_config_verify_deps_before_run=false。
+	// 2) When a /tmp verification script calls pnpm, a non-isolated session also gets pnpm_config_verify_deps_before_run=false injected.
 	const tmpPnpm = { toolName: "bash", input: { command: "cd /tmp/steward-check-123 && pnpm typecheck" } };
 	expect(rewriteWorktreeBashEnv(tmpPnpm, "/repo"), "/tmp 下调用 pnpm 必须自动注入防隐式重装环境变量").toBe(true);
 	expect(tmpPnpm.input.command.startsWith("export pnpm_config_verify_deps_before_run=false\n"), `注入前缀应正确：${tmpPnpm.input.command}`).toBeTruthy();
 
-	// 3) 模拟 .pnpm/node_modules/@types/node 指向已删除的 /tmp 目录：断链自检与投影守卫必须立即识别。
+	// 3) Simulate .pnpm/node_modules/@types/node pointing at a deleted /tmp dir: the broken-link self-check and the projection guard must catch it at once.
 	const dir = freshRepo("wt-broken-pnpm");
 	try {
 		writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
@@ -196,7 +196,7 @@ it("worktree：主目录有未提交项目改动时默认拒绝 mergeWorktree（
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-dirty-main" });
 		writeFileSync(join(record.path, "feature.txt"), "隔离交付\n");
-		// 主目录改的是无关文件（原生 git merge --no-ff 会静默成功并改写 HEAD）：必须先拦下。
+		// The main dir changed unrelated files (a native git merge --no-ff would silently succeed and rewrite HEAD): this must be stopped first.
 		writeFileSync(join(dir, "unrelated.txt"), "主目录未提交改动\n");
 		const head = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
 		const merged = wt.mergeWorktree(record);
@@ -204,7 +204,7 @@ it("worktree：主目录有未提交项目改动时默认拒绝 mergeWorktree（
 		expect(merged.reason?.includes("has uncommitted changes") && merged.reason?.includes("unrelated.txt"), `应点名主目录脏文件：${merged.reason}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "拒绝后主目录 HEAD 不应移动").toBe(head);
 		expect(wt.git(record.path, ["status", "--porcelain"]).stdout.includes("feature.txt"), "拒绝应在隔离目录自动提交之前发生").toBeTruthy();
-		// 清理主目录后重试应顺利合并。
+		// After cleaning the main dir, a retry should merge smoothly.
 		rmSync(join(dir, "unrelated.txt"), { force: true });
 		const retried = wt.mergeWorktree(record);
 		expect(retried.ok, `清理主目录后应可正常合并：${JSON.stringify(retried)}`).toBeTruthy();
@@ -214,7 +214,7 @@ it("worktree：主目录有未提交项目改动时默认拒绝 mergeWorktree（
 	}
 });
 
-/** `Promise.withResolvers` 的手写替代（tsconfig 的 lib 不含 es2024）。 */
+/** A hand-written stand-in for `Promise.withResolvers` (tsconfig's lib lacks es2024). */
 const withResolvers = <T>(): { promise: Promise<T>; resolve: (value: T) => void } => {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((res) => {
@@ -251,12 +251,12 @@ it("worktree：活跃 mainWriter 写主目录期间禁止并发 mergeWorktree，
 			if (dirNow) writeFileSync(join(dirNow, "iso.txt"), "isolated work\n");
 			return { status: "done", text: "iso done" };
 		};
-		// 1) w1 单写占住主目录，并在主目录制造一个未提交改动。
+		// 1) w1's single write occupies the main dir and leaves one uncommitted change there.
 		await runtime.talk("w1", "solo main work");
 		await entered.promise;
 		writeFileSync(join(dir, "wip-main.txt"), "uncommitted main edit\n");
 
-		// 2) w2 走 isolate: true 建隔离 worktree：主目录脏态应触发显式告警，提醒未提交改动未带入。
+		// 2) w2 takes isolate: true and builds an isolated worktree: the dirty main dir should raise an explicit warning that the uncommitted changes were not carried over.
 		const iso = await runtime.createTask("w2", "isolated work", "boss", undefined, { isolate: true });
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		const deadline = Date.now() + 3000;
@@ -265,11 +265,11 @@ it("worktree：活跃 mainWriter 写主目录期间禁止并发 mergeWorktree，
 		}
 		expect(warnings.some((w) => w.includes("wip-main.txt") && w.includes("does not include them")), `主目录脏态切隔离 worktree 应发告警：${JSON.stringify(warnings)}`).toBeTruthy();
 
-		// 3) w1 仍在主目录写：此时合并 w2 的隔离 worktree 必须被活跃 mainWriter 守卫拦下。
+		// 3) w1 is still writing in the main dir: merging w2's isolated worktree must now be blocked by the active mainWriter guard.
 		const blockedMerge = runtime.mergeWorktree(iso.taskId);
 		expect(!blockedMerge.ok && blockedMerge.message.includes("w1") && blockedMerge.message.includes("in the main directory"), `活跃 mainWriter 应拦下合并：${blockedMerge.message}`).toBeTruthy();
 
-		// 4) 放行 w1 并清理主目录未提交改动后，再合并应成功。
+		// 4) After releasing w1 and cleaning the main dir's uncommitted changes, the merge should succeed.
 		release.resolve();
 		await runtime.settlePending(3000);
 		rmSync(join(dir, "wip-main.txt"), { force: true });
@@ -298,7 +298,7 @@ it("worktree：主目录停在 MERGE_HEAD 冲突态时拒绝新单写任务落�
 		},
 	});
 	try {
-		// 制造 MERGE_HEAD 冲突态。
+		// Create a MERGE_HEAD conflict state.
 		wt.git(dir, ["checkout", "-q", "-b", "conflict-side"], false);
 		writeFileSync(join(dir, "README.md"), "side\n");
 		wt.git(dir, ["add", "README.md"], false);
@@ -318,13 +318,13 @@ it("worktree：主目录停在 MERGE_HEAD 冲突态时拒绝新单写任务落�
 			return { status: "done", text: "ok" };
 		};
 
-		// 单写落主目录：必须拒绝，不得执行 runTask。
+		// A single write into the main dir: must refuse and never run runTask.
 		await runtime.talk("w1", "do single write");
 		await runtime.settlePending(3000);
 		expect(mainCalls, "MERGE_HEAD 冲突态下不得放行单写任务落入主目录").toBe(0);
 		expect(notices.some((n) => n.includes("must not land there")), `应向 boss 报告单写被 MERGE_HEAD 拦下：${JSON.stringify(notices)}`).toBeTruthy();
 
-		// 显式 isolate: true 任务不受主目录冲突影响，仍可在隔离 worktree 中运行。
+		// An explicit isolate: true task is unaffected by the main-dir conflict and can still run inside an isolated worktree.
 		const iso = await runtime.createTask("w1", "do isolated write", "boss", undefined, { isolate: true });
 		await runtime.settlePending(3000);
 		expect(isoCalls, "isolate 任务应仍在独立 worktree 中执行").toBe(1);
@@ -361,12 +361,12 @@ it("worktree：node_modules 投影重定向 workspace 内部包、保留生成�
 
 		const linkType = process.platform === "win32" ? "junction" : undefined;
 		symlinkSync(".pnpm/ext@1.0.0/node_modules/ext", join(mainNm, "ext"), linkType);
-		// workspace:* 内部包软链指向主仓 packages/core
+		// A workspace:* internal package symlink pointing at the main repo's packages/core
 		symlinkSync("../../packages/core", join(mainNm, "@mono/core"), linkType);
-		// .bin 存在孤立断链：不能因此全盘放弃 node_modules 投影
+		// .bin holds an orphaned broken link: node_modules projection must not be abandoned wholesale because of it
 		symlinkSync("../missing-cli/bin.js", join(mainNm, ".bin/dead-cli"));
 
-		// 子包 packages/app 也有自己的 node_modules（含外部包与 workspace 内部包）
+		// The sub-package packages/app also has its own node_modules (external packages plus workspace internals)
 		const appNm = join(dir, "packages/app/node_modules");
 		mkdirSync(join(appNm, "@mono"), { recursive: true });
 		symlinkSync("../../../node_modules/.pnpm/ext@1.0.0/node_modules/ext", join(appNm, "ext"), linkType);
@@ -376,7 +376,7 @@ it("worktree：node_modules 投影重定向 workspace 内部包、保留生成�
 		const created = wt.createWorktree({ root: dir, taskId: "t-mono-nm", owner: "w1", department: "core" });
 		try {
 			const wtNm = join(created.path, "node_modules");
-			// 1) .bin 孤立断链只跳过该条目，其余依赖与 .bin/good-cli 正常投影
+			// 1) The orphaned .bin link only skips that entry; other deps and .bin/good-cli project normally
 			expect(existsSync(join(wtNm, "ext/index.js")), "外部依赖应正常投影").toBeTruthy();
 			expect(existsSync(join(wtNm, ".bin/good-cli")), "有效 .bin 条目应正常投影").toBeTruthy();
 			let deadBinExists = true;
@@ -387,11 +387,11 @@ it("worktree：node_modules 投影重定向 workspace 内部包、保留生成�
 			}
 			expect(!deadBinExists, "断链 .bin 条目应单独跳过").toBeTruthy();
 
-			// 2) 生成点目录 .prisma 保留，包管理器元数据 .package-lock.json 排除
+			// 2) The generated .prisma dir is kept while the package-manager metadata .package-lock.json is excluded
 			expect(readFileSync(join(wtNm, ".prisma/client/index.js"), "utf8").includes("prisma = true"), "生成点目录 .prisma 应被投影").toBeTruthy();
 			expect(!existsSync(join(wtNm, ".package-lock.json")), "包管理器元数据 .package-lock.json 不应投影").toBeTruthy();
 
-			// 3) workspace:* 内部包必须重定向到 worktree 自己的 packages/core，而不是主仓旧源码
+			// 3) A workspace:* internal package must redirect to the worktree's own packages/core, not the stale main-repo source
 			writeFileSync(join(created.path, "packages/core/index.js"), "export const ver = 'worktree-v2';\n");
 			expect(readFileSync(join(wtNm, "@mono/core/index.js"), "utf8").includes("worktree-v2"), "根 node_modules/@mono/core 必须指向 worktree 内修改后的源码").toBeTruthy();
 			expect(readFileSync(join(created.path, "packages/app/node_modules/@mono/core/index.js"), "utf8").includes("worktree-v2"), "子包 packages/app/node_modules/@mono/core 也必须指向 worktree 内修改后的源码").toBeTruthy();
@@ -417,7 +417,7 @@ it("P1 回归：子目录启动的 worktree 优先按 .git 指针拦截越界写
 		wt.git(dir, ["add", "-A"], false);
 		wt.git(dir, ["commit", "-q", "-m", "mono"], false);
 
-		// 1) 从子目录 packages/app 建 worktree：resolveWorktreeMainRoot 必须通过 .git 指针识别真实根 dir，而非 packages/app！
+		// 1) Building a worktree from the sub-dir packages/app: resolveWorktreeMainRoot must find the real root dir through the .git pointer, not packages/app!
 		const appDir = join(dir, "packages/app");
 		const subRec = wt.createWorktree({ root: appDir, taskId: "t-subdir-guard" });
 		try {
@@ -430,7 +430,7 @@ it("P1 回归：子目录启动的 worktree 优先按 .git 指针拦截越界写
 			wt.removeWorktree(subRec, { force: true });
 		}
 
-		// 2) 通过指向仓库的符号链接路径建 worktree：路径应经 realpathSync 规范化，loadWorktrees 无重复且 mergeWorktree 正常通过。
+		// 2) Building a worktree through a symlink path pointing at the repo: the path should be normalised via realpathSync, loadWorktrees shows no duplicate and mergeWorktree passes as usual.
 		const repoLink = join(symHost, "repo-link");
 		symlinkSync(dir, repoLink);
 		const symRec = wt.createWorktree({ root: repoLink, taskId: "t-sym-root" });
@@ -494,7 +494,7 @@ it("P1 回归：git rebase 冲突（detached HEAD）不得绕过 pendingGitState
 it("P1 回归：残留 REBASE_HEAD（无 rebase 目录、工作区干净）不得误判为 rebase 现场", () => {
 	const dir = freshRepo("wt-stale-rebase-head");
 	try {
-		// 干净仓库里直接伪造残留标记，不依赖某个 Git 版本 `rebase --quit` 的清理细节。
+		// Fabricate leftover markers directly in a clean repo instead of depending on how a given Git version's `rebase --quit` cleans up.
 		wt.git(dir, ["update-ref", "REBASE_HEAD", "HEAD"], false);
 		expect(wt.git(dir, ["rev-parse", "--verify", "REBASE_HEAD"]).ok, "前置：应残留 REBASE_HEAD").toBeTruthy();
 		expect(!existsSync(join(dir, ".git/rebase-merge")) && !existsSync(join(dir, ".git/rebase-apply")), "前置：不应有 rebase-merge/rebase-apply 目录").toBeTruthy();
@@ -509,7 +509,7 @@ it("P1 回归：残留 REBASE_HEAD（无 rebase 目录、工作区干净）不�
 });
 
 it("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pnpm shim、支持自依赖与 3 层嵌套子包及根 .pnpm 断链全停", () => {
-	// 1) rewriteCopiedBinShim 正确改写 Windows .cmd/.ps1 与 POSIX sh 中的 .pnpm 相对路径，同时保留普通依赖/workspace 相对路径
+	// 1) rewriteCopiedBinShim rewrites the relative .pnpm paths in Windows .cmd/.ps1 and POSIX sh while keeping plain dependency/workspace relative paths
 	const cmdShim =
 		'@SET "NODE_PATH=%dp0%\\..\\.pnpm\\node_modules"\r\n"%dp0%\\..\\.pnpm\\typescript@5.9.3\\node_modules\\typescript\\bin\\tsc" %*\r\n"%~dp0..\\.pnpm\\vitest\\bin.js"\r\n"%dp0%\\..\\@mono\\core\\cli.js"';
 	const rewrittenCmd = wt.rewriteCopiedBinShim(cmdShim, "C:\\repo\\node_modules\\.bin");
@@ -523,7 +523,7 @@ it("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pn
 	expect(rewrittenPs1.includes("C:\\repo\\node_modules\\.pnpm/tsc/bin.js") ||
 			rewrittenPs1.includes("C:\\repo\\node_modules\\.pnpm\\tsc/bin.js"), `子包 .ps1 shim 应解析回主仓根 .pnpm：${rewrittenPs1}`).toBeTruthy();
 
-	// 2) 可写点缓存（.vite/.cache/.turbo/.next/.nuxt）不得软链回主仓；3 层嵌套子包与根包自依赖（rel === ""）应正确重定向到 worktree
+	// 2) Writable-point caches (.vite/.cache/.turbo/.next/.nuxt) must not be symlinked back to the main repo; a 3-level nested sub-package and a root-package self-dependency (rel === "") should redirect correctly into the worktree
 	const dir = freshRepo("wt-nm-iso-deep");
 	try {
 		writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
@@ -547,7 +547,7 @@ it("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pn
 		const linkType = process.platform === "win32" ? "junction" : undefined;
 		symlinkSync(".pnpm/ext@1.0.0/node_modules/ext", join(mainNm, "ext"), linkType);
 
-		// 3 层嵌套子包 packages/scope/pkg：依赖外部包 ext + 自依赖根包 mono-root (rel === "")
+		// A 3-level nested sub-package packages/scope/pkg: it depends on the external package ext plus the root package mono-root (rel === "")
 		const deepNm = join(dir, "packages/scope/pkg/node_modules");
 		mkdirSync(deepNm, { recursive: true });
 		symlinkSync("../../../../node_modules/.pnpm/ext@1.0.0/node_modules/ext", join(deepNm, "ext"), linkType);
@@ -570,7 +570,7 @@ it("P1 回归：node_modules 投影隔离可写点缓存、重映射 Windows .pn
 			wt.removeWorktree(created, { force: true });
 		}
 
-		// 3) 根仓 .pnpm/node_modules 存在悬空软链时，连同子包一并拒绝投影
+		// 3) When the root repo's .pnpm/node_modules has a dangling symlink, refuse projection for the sub-packages as well
 		mkdirSync(join(mainNm, ".pnpm/node_modules"), { recursive: true });
 		symlinkSync("../missing-pkg", join(mainNm, ".pnpm/node_modules/broken-dep"), linkType);
 		const createdBroken = wt.createWorktree({ root: dir, taskId: "t-broken-pnpm", owner: "w1", department: "core" });

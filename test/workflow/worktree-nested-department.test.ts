@@ -27,11 +27,11 @@ import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WorktreeEvent } from "../../src/workflow/runtime-types.ts";
 
-/** 部长回执记录：用例据此核对逐级上报的对话内容。 */
+/** Manager receipt records: the case uses them to check the escalation conversation content. */
 type Reply = { actor: string; text: string };
-/** 成员目录占用回调记录：用例据此核对驻留/释放顺序与目标目录。 */
+/** Member-dir occupancy callback records: the case uses them to check park/release order and target dirs. */
 type DirOp = { op: string; member: string; targetDir?: string; expectedDir?: string };
-/** 成员工具数组是各 `ToolDefinition` 的联合，用例只需按名取一份可调用签名。 */
+/** The member tool array is a union of `ToolDefinition`s; the case only needs one callable signature by name. */
 type CallableMemberTool = { execute(id: string, params: { action: string }): Promise<{ isError?: boolean }> };
 
 it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主分支、syncWorktree 拉齐上级基线与冲突保留", async () => {
@@ -41,7 +41,7 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 
 	const dir = freshRepo("wt-nested");
 	try {
-		// 1) 从根主分支切出部门主分支工作树
+		// 1) Branch the department main-branch worktree off the root main branch
 		const deptId = wt.departmentWorktreeId("研发部");
 		const deptRec = wt.createWorktree({
 			root: dir,
@@ -53,7 +53,7 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 		});
 		expect(wt.isDepartmentWorktree(deptRec) && !deptRec.parentPath, "一级部门主分支应记录 kind=department 且直属根仓").toBeTruthy();
 
-		// 2) 从部门主分支切出下属 worker 任务工作树（记录 parentPath & parentTaskId）
+		// 2) Branch a subordinate worker task worktree off the department main branch (recording parentPath & parentTaskId)
 		const childRec = wt.createWorktree({
 			root: dir,
 			baseDir: deptRec.path,
@@ -65,13 +65,13 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 		});
 		expect(childRec.base === deptRec.branch && childRec.parentPath === deptRec.path && childRec.parentTaskId === deptId, `子任务工作树应以部门主分支为基线：${JSON.stringify(childRec)}`).toBeTruthy();
 
-		// 落盘索引 reload 后仍保留 kind / parentPath / parentTaskId
+		// After reloading the index from disk, kind / parentPath / parentTaskId are still there
 		const reloaded = wt.loadWorktrees(dir);
 		const loadedDept = reloaded.find((r) => r.taskId === deptId);
 		const loadedChild = reloaded.find((r) => r.taskId === "t-worker-1");
 		expect(loadedDept?.kind === "department" && loadedChild?.parentPath === deptRec.path && loadedChild?.parentTaskId === deptId, "loadWorktrees 应完整恢复嵌套字段").toBeTruthy();
 
-		// 3) worker 改文件并由部长 merge 进部门主分支（根主分支此时完全不受影响！）
+		// 3) The worker edits files and the manager merges them into the department main branch (the root main branch is untouched at this point!)
 		writeFileSync(join(childRec.path, "dept-feature.txt"), "from worker\n", "utf8");
 		const mergedChild = wt.mergeWorktree(childRec);
 		expect(mergedChild.ok, `子任务应成功合并进部门主分支：${mergedChild.reason}`).toBeTruthy();
@@ -79,7 +79,7 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 		expect(!existsSync(join(dir, "dept-feature.txt")), "未合入根主分支前，主目录不得被改动").toBeTruthy();
 		wt.removeWorktree(childRec);
 
-		// 4) 根主分支同步前进（无冲突文件）→ syncWorktree 拉齐上级基线
+		// 4) The root main branch moves forward (no conflicting files) -> syncWorktree catches up to the upstream baseline
 		writeFileSync(join(dir, "root-update.txt"), "root v2\n", "utf8");
 		execFileSync("git", ["add", "root-update.txt"], { cwd: dir });
 		execFileSync("git", ["commit", "-m", "root update"], { cwd: dir });
@@ -90,7 +90,7 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 		const syncedAgain = wt.syncWorktree(deptRec);
 		expect(syncedAgain.ok && syncedAgain.alreadyUpToDate === true, "再次 sync 应直接报告 alreadyUpToDate").toBeTruthy();
 
-		// 5) 上级与部门改同一行制造冲突 → syncWorktree 不 abort 且保留冲突现场在部门工作树内
+		// 5) Upstream and the department edit the same line to force a conflict -> syncWorktree does not abort and keeps the conflict scene inside the department worktree
 		writeFileSync(join(deptRec.path, "shared.txt"), "dept line\n", "utf8");
 		execFileSync("git", ["add", "shared.txt"], { cwd: deptRec.path });
 		execFileSync("git", ["commit", "-m", "dept shared"], { cwd: deptRec.path });
@@ -104,7 +104,7 @@ it("nested-worktree：部门主分支懒建、嵌套子任务 merge 进部门主
 		expect(wt.pendingGitState(deptRec.path)?.kind, "部门工作树应保留 MERGE_HEAD 供部长自解").toBe("merge");
 		expect(!wt.pendingGitState(dir), "根主目录必须保持干净").toBeTruthy();
 
-		// 部长在部门工作树内解冲突提交，随后 boss 将部门主分支合入根主分支并清理
+		// The manager resolves the conflict and commits inside the department worktree, then boss merges the department main branch into the root main branch and cleans up
 		writeFileSync(join(deptRec.path, "shared.txt"), "resolved line\n", "utf8");
 		execFileSync("git", ["add", "shared.txt"], { cwd: deptRec.path });
 		execFileSync("git", ["commit", "--no-edit"], { cwd: deptRec.path });
@@ -145,7 +145,7 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 			replies.push({ actor: actor.name, text });
 		};
 		try {
-			// 1) 部长通过成员工具发起 init 建立研发部主分支
+			// 1) The manager uses the member tool to init the research department main branch
 			const emitted: WorktreeEvent[] = [];
 			const m1WtTool = recordOf(
 				createMemberTools(["worktree"], 1, "manager", "研发部", (ev) => {
@@ -160,18 +160,18 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 			const l1Wt = recordOf(rt.departmentWorktreeOf("研发部"), "部门主分支");
 			expect(l1Wt && existsSync(l1Wt.path), `init 后应建立研发部主分支工作树：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 2) 二级子部门（前端组）init 会以父部门（研发部）主分支为基线
+			// 2) A second-level sub-department (front-end group) init takes the parent department (research) main branch as its baseline
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-l2-init", generation: 1, action: "init" });
 			const l2Wt = recordOf(rt.departmentWorktreeOf("前端组"), "部门主分支");
 			expect(l2Wt && l2Wt.base === l1Wt.branch && l2Wt.parentPath === l1Wt.path, `二级部门主分支应以一级部门主分支为基线：${JSON.stringify(l2Wt)}`).toBeTruthy();
 
-			// 3) 前端组派隔离任务给 w2 → 自动以「前端组」主分支为基线
+			// 3) The front-end group dispatches an isolated task to w2 -> it automatically uses the front-end group main branch as the baseline
 			const isoW2 = isolateOf(internals(rt).worktrees.isolateFor("t-w2-ui", "w2", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m2"));
 			expect(isoW2.isolation && isoW2.record.base === l2Wt.branch && isoW2.record.parentPath === l2Wt.path, `w2 隔离任务应自动切自前端组主分支：${JSON.stringify(isoW2)}`).toBeTruthy();
 			writeFileSync(join(isoW2.record.path, "ui.txt"), "ui done\n", "utf8");
 			internals(rt).worktrees.releaseAllLocks();
 
-			// 4) 前端组部长 m2 merge w2 到前端组主分支成功；m2 尝试自合前端组主分支被硬拒
+			// 4) The front-end group manager m2 merges w2 into the front-end group main branch; m2 trying to self-merge that branch is refused outright
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-merge", generation: 1, action: "merge", taskId: "t-w2-ui" });
 			expect(replies.at(-1)?.text.includes("merged back into") && readFileSync(join(l2Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m2 应将 w2 合入前端组主分支：${replies.at(-1)?.text}`).toBeTruthy();
 			expect(!existsSync(join(l1Wt.path, "ui.txt")) && !existsSync(join(dir, "ui.txt")), "未逐级上报合并前，上级与根仓不受影响").toBeTruthy();
@@ -179,7 +179,7 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-self", generation: 1, action: "merge", taskId: l2Wt.taskId });
 			expect(replies.at(-1)?.text.includes("Refused:") && replies.at(-1)?.text.includes("report"), `部长严禁自行合入本部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 5) 研发部部长 m1 把前端组主分支合入研发部主分支，并拉齐根仓更新
+			// 5) Research manager m1 merges the front-end group main branch into the research main branch and catches up with the root repo
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-merge-l2", generation: 1, action: "merge", taskId: l2Wt.taskId });
 			expect(replies.at(-1)?.text.includes("merged back into") && readFileSync(join(l1Wt.path, "ui.txt"), "utf8").trim() === "ui done", `m1 应将前端组合入研发部主分支：${replies.at(-1)?.text}`).toBeTruthy();
 			expect(!rt.departmentWorktreeOf("前端组"), "前端组合并进研发部后应自动清理").toBeTruthy();
@@ -190,7 +190,7 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-sync", generation: 1, action: "sync" });
 			expect(replies.at(-1)?.text.includes("synced ") && readFileSync(join(l1Wt.path, "root-base.txt"), "utf8").trim() === "upstream", `m1 sync 应拉齐根主分支更新：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 6) boss 终验合并研发部主分支进根主分支并自动清理（先释放驻留部长的目录占用）
+			// 6) boss does the final merge of the research main branch into the root main branch with automatic cleanup (releasing the resident manager's dir occupancy first)
 			const releaseWarn = await rt.releaseWorktreeHolders(l1Wt.taskId);
 			expect(!releaseWarn, `释放研发部主分支占用应成功：${releaseWarn}`).toBeTruthy();
 			const finalMerge = rt.mergeWorktree(l1Wt.taskId);
@@ -216,7 +216,7 @@ it("manager 写权限与目录守卫：拥有 write/edit，未入部门 worktree
 	const dir = freshRepo("wt-mgr-write-guard");
 	const { dir: nonGitDir } = freshProject("steward-nongit-mgr");
 	try {
-		// 1) 未切入隔离 worktree 时，manager 写 git 根仓文件被硬拦；写 /tmp 或非 git 仓放行
+		// 1) Without having switched into an isolated worktree, a manager writing a git repo-root file is blocked outright; writes to /tmp or outside a git repo pass
 		const blockedRoot = checkWorktreeToolCall(
 			{ toolName: "write", input: { path: join(dir, "README.md") } },
 			dir,
@@ -238,7 +238,7 @@ it("manager 写权限与目录守卫：拥有 write/edit，未入部门 worktree
 		);
 		expect(!okNonGit, "非 git 仓库应允许 manager 直接 edit").toBeTruthy();
 
-		// 2) 建立研发部主分支并切入后，manager 绑定部门工作树、可自由 write 部门工作树内文件但仍禁越界写根仓；boss merge 自动先释放部长占用
+		// 2) After creating the research main branch and switching in, the manager is bound to the department worktree and may freely write inside it but still must not write the repo root; a boss merge releases the manager's occupancy automatically
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
@@ -317,24 +317,24 @@ it("嵌套 worktree 下级依赖：父工作树仍是下级合并目标时拒绝
 			await internals(rt).worktrees.releaseWorktree("w1");
 			expect(internals(rt).worktrees.dependentWorktrees(deptWt.taskId).map((entry) => entry.taskId).join(","), "dependentWorktrees 应识别以部门主分支为合并目标的下级").toBe("t-child");
 
-			// 1) 有下级时：merge 与 force drop 都必须拒绝，父子现场原样保留
+			// 1) With subordinates present: both merge and force drop must refuse, leaving the parent-child scene untouched
 			const merged = rt.mergeWorktree(deptWt.taskId);
 			expect(!merged.ok && merged.message.includes("dependent worktree") && merged.message.includes("t-child"), `应因下级依赖拒绝合并：${merged.message}`).toBeTruthy();
 			const dropped = rt.discardWorktree(deptWt.taskId, { force: true });
 			expect(!dropped.ok && dropped.message.includes("dependent worktree"), `force drop 也不得留下孤儿下级：${dropped.message}`).toBeTruthy();
 			expect(existsSync(deptWt.path) && rt.worktreeOf("t-child"), "父子工作树都应原样保留").toBeTruthy();
 
-			// 2) prune：空的部门主分支（无提交）也不能因下级依赖被清理
+			// 2) prune: an empty department main branch (no commits) must not be cleaned either while subordinates depend on it
 			const pruned = rt.pruneWorktrees({ pruneOrphanBranches: true });
 			expect(rt.departmentWorktreeOf("研发部") && pruned.kept.some((k) => k.taskId === deptWt.taskId && k.reason.includes("dependent worktrees")), `有下级依赖的部门主分支应被保留：${pruned.message}`).toBeTruthy();
 
-			// 3) 下级合入部门主分支后依赖解除，部门主分支即可逐级合入根主分支
+			// 3) Once the subordinate is merged into the department main branch the dependency lifts and the department main branch can be merged into the root main branch level by level
 			const childMerged = rt.mergeWorktree("t-child");
 			expect(childMerged.ok && !rt.worktreeOf("t-child"), `下级应合入部门主分支：${childMerged.message}`).toBeTruthy();
 			const deptMerged = rt.mergeWorktree(deptWt.taskId);
 			expect(deptMerged.ok && readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", `部门主分支应合入根主分支：${deptMerged.message}`).toBeTruthy();
 
-			// 4) 批量强制丢弃：由深到浅，父工作树不会被「仍有下级」拦住
+			// 4) Batch forced drop: from deepest to shallowest, so a parent worktree is never stopped by "still has subordinates"
 			const again = okOf(rt.ensureDepartmentWorktree("研发部"));
 			expect(again.ok, `应能重建部门主分支：${again.message}`).toBeTruthy();
 			const iso2 = isolateOf(internals(rt).worktrees.isolateFor("t-child-2", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1"));
@@ -387,7 +387,7 @@ it("worktree 安全收尾入口：预检先于释放驻留成员、在途任务�
 			const deptWt = recordOf(rt.departmentWorktreeOf("研发部"), "部门主分支");
 			expect(deptWt && internals(rt).worktrees.isBound("m1"), `init 后 m1 应驻留部门工作树：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 1) 在途任务：boss 误调 merge / drop 必须在预检阶段被拒，绝不先把 worker 踢出隔离目录
+			// 1) In-flight task: a mistaken boss merge / drop must be refused in the pre-check and never kick the worker out of its isolated dir first
 			const iso = isolateOf(internals(rt).worktrees.isolateFor("t-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1"));
 			expect(iso.isolation && iso.record.parentTaskId === deptWt.taskId, `子任务应以部门主分支为基线：${JSON.stringify(iso)}`).toBeTruthy();
 			writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
@@ -401,17 +401,17 @@ it("worktree 安全收尾入口：预检先于释放驻留成员、在途任务�
 			updateTasks(paths, () => []);
 			await internals(rt).worktrees.releaseWorktree("w1");
 
-			// 2) 下级依赖导致注定失败：在释放部长之前就拒绝
+			// 2) A subordinate dependency makes failure certain: refuse before releasing the manager
 			dirOps.length = 0;
 			const mergeDept = await boss({ action: "merge", taskId: deptWt.taskId });
 			expect(mergeDept.isError && contentText(mergeDept).includes("dependent worktree"), `应因下级依赖拒绝合并：${contentText(mergeDept)}`).toBeTruthy();
 			expect(!dirOps.some((d) => d.op === "release") && internals(rt).worktrees.isBound("m1"), `预检失败不得释放部长：${JSON.stringify(dirOps)}`).toBeTruthy();
 
-			// 3) 部长把下级合入部门主分支后依赖解除
+			// 3) After the manager merges the subordinate, the dependency lifts
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-merge-child", generation: 1, action: "merge", taskId: "t-child" });
 			expect(replies.at(-1)?.text.includes("merged back into") && !rt.worktreeOf("t-child"), `部长应把下级合入部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 4) 合并失败（根主目录有未提交改动）：已释放的部长应自动重绑回部门工作树
+			// 4) Merge failure (the root main dir has uncommitted changes): the already released manager should be rebound into the department worktree automatically
 			writeFileSync(join(dir, "README.md"), "dirty\n", "utf8");
 			dirOps.length = 0;
 			const failedMerge = await boss({ action: "merge", taskId: deptWt.taskId });
@@ -420,7 +420,7 @@ it("worktree 安全收尾入口：预检先于释放驻留成员、在途任务�
 					dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === deptWt.path) &&
 					internals(rt).worktrees.isBound("m1"), `合并失败后应把部长重绑回部门工作树：${JSON.stringify(dirOps)}`).toBeTruthy();
 
-			// 5) 清理后合入成功：部门主分支清理、部长不再驻留
+			// 5) Merge succeeds after the cleanup: the department main branch is cleaned and the manager no longer resides there
 			writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
 			const finalMerge = await boss({ action: "merge", taskId: deptWt.taskId });
 			expect(!finalMerge.isError && readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", `清理后应逐级合入根主分支：${contentText(finalMerge)}`).toBeTruthy();
@@ -525,12 +525,12 @@ it("部长常驻部门工作树：派活起跑前自动驻留、连续派活不�
 			homePath = ensured.record.path;
 			expect((await rt.ensureHomeWorktree("w1")).bound === false && !internals(rt).worktrees.isBound("w1"), "非部长不应被驻留进部门工作树").toBeTruthy();
 
-			// 1) 未驻留（模拟重启/暂停后）时派活：起跑前自动驻留部门工作树
+			// 1) Dispatching while not resident (after a restart/pause): park on the department worktree automatically before starting
 			await rt.talk("m1", "梳理部门计划");
 			await rt.settlePending();
 			expect(dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === homePath) && internals(rt).worktrees.isBound("m1"), `派活起跑前应把部长驻留进部门工作树：${JSON.stringify(dirOps)}`).toBeTruthy();
 
-			// 2) 连续派活：不再复位回根主目录
+			// 2) Consecutive dispatches: never reset back to the root main dir
 			dirOps.length = 0;
 			await rt.talk("m1", "继续推进");
 			await rt.settlePending();
@@ -539,7 +539,7 @@ it("部长常驻部门工作树：派活起跑前自动驻留、连续派活不�
 			await rt.stopAndWait();
 		}
 
-		// 3) 重启：新前台 start() 时自动恢复部长驻留
+		// 3) Restart: a new front end's start() restores the manager's residence automatically
 		const restartOps: DirOp[] = [];
 		const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		stubPool(restarted, restartOps);
@@ -589,7 +589,7 @@ it("部门 worker 单路写任务：一律从部门主分支切出隔离 worktre
 			expect(internals(rt).worktrees.requiresDepartmentIsolation("w1", rt.team, "boss"), "部门尚无主分支且非部长派活时不强制").toBe(false);
 			expect(internals(rt).worktrees.requiresDepartmentIsolation("d1", rt.team, "boss"), "boss 直属 worker 不受影响").toBe(false);
 
-			// 1) 部长给本部门唯一的 worker 派写任务（没有其他写者、未传 isolate）
+			// 1) The manager dispatches a writing task to its department's only worker (no other writers, isolate not passed)
 			const deptTask = await rt.createTask("w1", "实现部门功能", "m1");
 			await rt.settlePending();
 			const deptWt = recordOf(rt.departmentWorktreeOf("研发部"), "部门主分支");
@@ -599,10 +599,10 @@ it("部门 worker 单路写任务：一律从部门主分支切出隔离 worktre
 			expect(runDirs.some((d) => d.member === "w1" && d.targetDir === taskWt.path), `worker 应在任务 worktree 里执行：${JSON.stringify(runDirs)}`).toBeTruthy();
 			expect(!existsSync(join(dir, "feature.txt")), "部门 worker 的改动不得落到根主目录").toBeTruthy();
 
-			// 2) 部门主分支已存在时，即使派活人是 boss，部门 worker 的写任务也以部门主分支为基线
+			// 2) When the department main branch already exists, a department worker's writing task uses it as the baseline even when boss is the dispatcher
 			expect(internals(rt).worktrees.requiresDepartmentIsolation("w1", rt.team, "boss"), "部门已有主分支时一律强制部门隔离").toBe(true);
 
-			// 3) boss 直属 worker 单路写任务：仍走主目录快路径
+			// 3) A boss-direct worker with a single writing task: still takes the main-dir fast path
 			const directTask = await rt.createTask("d1", "改直属文档", "boss");
 			await rt.settlePending();
 			expect(!rt.worktreeOf(directTask.taskId), "boss 直属单写不应建隔离 worktree").toBeTruthy();
@@ -635,7 +635,7 @@ it("部门基线隔离的脏目录告警：检查部门工作树而非根主目�
 			const ensured = okOf(rt.ensureDepartmentWorktree("研发部"));
 			expect(ensured.ok, ensured.message).toBeTruthy();
 
-			// 1) 根主目录脏、部门工作树干净：任务从部门主分支切出，不应误报根主目录
+			// 1) Root main dir dirty, department worktree clean: the task branches off the department main branch and must not blame the root main dir
 			writeFileSync(join(dir, "README.md"), "root wip\n", "utf8");
 			const clean = isolateOf(internals(rt).worktrees.isolateFor("t-dirty-1", "w1", rt.team, verdict, undefined, "m1"));
 			expect(clean.isolation && clean.record.parentTaskId === ensured.record.taskId, "应以部门主分支为基线").toBeTruthy();
@@ -643,7 +643,7 @@ it("部门基线隔离的脏目录告警：检查部门工作树而非根主目�
 			await internals(rt).worktrees.releaseWorktree("w1");
 			writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
 
-			// 2) 部长在部门工作树里有未提交改动：告警应指向部门工作树
+			// 2) The manager has uncommitted changes in the department worktree: the warning should point at the department worktree
 			writeFileSync(join(ensured.record.path, "mgr-wip.txt"), "wip\n", "utf8");
 			const dirty = isolateOf(internals(rt).worktrees.isolateFor("t-dirty-2", "w1", rt.team, verdict, undefined, "m1"));
 			expect(dirty.isolation && dirty.warning?.includes("department main-branch worktree") && dirty.warning.includes("mgr-wip.txt") && !dirty.warning.includes("main directory has uncommitted changes"), `应告警部门工作树的未提交改动：${dirty.warning}`).toBeTruthy();
@@ -709,7 +709,7 @@ it("部门主分支失联恢复：无未合入提交的残留记录自动清理�
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {
-			// 1) 空部门主分支目录被删但索引还在 → ensureDepartmentWorktree 应自动清理失联记录并重建，不再卡死
+			// 1) An empty department main-branch dir was deleted but the index remains -> ensureDepartmentWorktree should clean the lost record and rebuild instead of hanging
 			const first = okOf(rt.ensureDepartmentWorktree("研发部"));
 			expect(first.ok && first.created, `首次建立应成功：${first.message}`).toBeTruthy();
 			rmSync(first.record.path, { recursive: true, force: true });
@@ -718,7 +718,7 @@ it("部门主分支失联恢复：无未合入提交的残留记录自动清理�
 			const rebuilt = okOf(rt.ensureDepartmentWorktree("研发部"));
 			expect(rebuilt.ok && rebuilt.created && existsSync(rebuilt.record.path), `失联空记录应自动清理并重建：${rebuilt.message}`).toBeTruthy();
 
-			// 2) 分支上已有未合入提交而目录被删 → 绝不静默删分支，必须安全拒绝并保留分支
+			// 2) The branch already has unmerged commits and the dir was deleted -> never silently delete the branch; refuse safely and keep the branch
 			writeFileSync(join(rebuilt.record.path, "precious.txt"), "keep\n", "utf8");
 			wt.git(rebuilt.record.path, ["add", "precious.txt"]);
 			wt.git(rebuilt.record.path, ["commit", "-q", "-m", "precious dept work"]);
@@ -728,13 +728,13 @@ it("部门主分支失联恢复：无未合入提交的残留记录自动清理�
 			expect(!refusedCommit.ok && refusedCommit.message.includes("refusing to overwrite-rebuild"), `有未合入提交时应拒绝覆盖：${refusedCommit.message}`).toBeTruthy();
 			expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${rebuilt.record.branch}`]).ok, "未合入分支不得被删除").toBeTruthy();
 
-			// 强制 drop 清理后应可再次建立
+			// After a forced drop cleanup it should be possible to build it again
 			const dropped = rt.discardWorktree(rebuilt.record.taskId, { force: true });
 			expect(dropped.ok, `强制清理失联记录应成功：${dropped.message}`).toBeTruthy();
 			const third = okOf(rt.ensureDepartmentWorktree("研发部"));
 			expect(third.ok && third.created && existsSync(third.record.path), `强制清理后应可重新建立：${third.message}`).toBeTruthy();
 
-			// 3) 仍有下级任务工作树依赖且部门目录被删 → 拒绝直接重建
+			// 3) Subordinate task worktrees still depend on it and the department dir was deleted -> refuse a direct rebuild
 			const child = isolateOf(internals(rt).worktrees.isolateFor("t-dep-child", "w1", rt.team, { isolation: true, repo: dir, reason: "test" }, undefined, "m1"));
 			expect(child.isolation && child.record.parentTaskId === third.record.taskId, "前置：子任务应挂在部门主分支下").toBeTruthy();
 			await internals(rt).worktrees.releaseWorktree("w1");
@@ -776,7 +776,7 @@ it("嵌套合并目标加锁：目标工作树正被独占使用时拒绝合入�
 			writeFileSync(join(iso.record.path, "locked.txt"), "ok\n", "utf8");
 			await internals(rt).worktrees.releaseWorktree("w1");
 
-			// 1) 目标工作树被另一处独占持锁 → 合并子任务应立刻被拒且不破坏任何现场
+			// 1) The target worktree is exclusively locked elsewhere -> merging the subtask must be refused at once without breaking any scene
 			const deptLock = wt.worktreeLockFile(dir, deptWt.taskId);
 			const releaseExclusive = wt.acquireWorktreeLock(deptLock, "exclusive");
 			try {
@@ -787,7 +787,7 @@ it("嵌套合并目标加锁：目标工作树正被独占使用时拒绝合入�
 				releaseExclusive();
 			}
 
-			// 2) 部长以 shared 锁驻留部门工作树时 → 子任务合入加 shared 锁兼容且成功
+			// 2) The manager resides on the department worktree with a shared lock -> the subtask merge adds a compatible shared lock and succeeds
 			expect(!(await rt.bindMemberWorktree("m1", deptWt)), "m1 应以 shared 锁驻留部门工作树").toBeTruthy();
 			const ok = rt.mergeWorktree("t-lock-child", { targetDir: deptWt.path });
 			expect(ok.ok && readFileSync(join(deptWt.path, "locked.txt"), "utf8").trim() === "ok", `与驻留部长 shared 锁应兼容：${ok.message}`).toBeTruthy();

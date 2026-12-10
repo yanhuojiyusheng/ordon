@@ -50,7 +50,7 @@ it("worktree：主目录有未提交改动时拒绝隔离，不 stash 不覆盖"
 		threw = (error as Error).message;
 	}
 	expect(/uncommitted changes/.test(threw), `应拒绝并说明原因：${threw}`).toBeTruthy();
-	// 现场没被动过：改动还在，没被 stash。
+	// The site was never touched: the change is still there and was not stashed.
 	expect(readFileSync(join(dir, "README.md"), "utf8"), "不该动主目录的文件").toBe("改了一半\n");
 	expect(!existsSync(wt.worktreePath(dir, "t-dirty-1")), "失败时不该留下半成品目录").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
@@ -61,10 +61,10 @@ it("worktree：并行写建独立 checkout，合并回分支后清理干净", ()
 	const record = wt.createWorktree({ root: dir, taskId: "t-par-1" });
 	expect(existsSync(record.path), "worktree 目录应存在").toBeTruthy();
 	expect(record.base === "main" && record.branch === "steward/t-par-1", `分支与基线：${JSON.stringify(record)}`).toBeTruthy();
-	// 成员在隔离目录里改文件（不提交，像真模型那样）。
+	// The member edits files inside the isolated dir (without committing, like a real model).
 	writeFileSync(join(record.path, "README.md"), "隔离里改完\n");
 	expect(wt.hasChanges(record), "应看到隔离里的改动").toBeTruthy();
-	// 主目录还看不到它（这就是并行不踩踏的证据）。
+	// The main dir cannot see it yet (that is the proof that parallel work does not trample).
 	expect(readFileSync(join(dir, "README.md"), "utf8"), "合并前主目录不该变").toBe("hello\n");
 	const localFiles: [string, ...string[]] = [".pi/steward/approval.json", ".pi/steward-locks/task.sqlite", ".steward/board.md"];
 	for (const file of localFiles) {
@@ -97,7 +97,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 		const mainCount = wt.git(dir, ["rev-list", "--count", "HEAD"]).stdout.trim();
 
-		// 1) 根 squash：隔离分支没有任何改动 → merge --squash 成功但不产生提交，HEAD 不动。
+		// 1) Root squash: the isolated branch has no changes -> merge --squash succeeds but creates no commit and HEAD does not move.
 		const squashRecord = wt.createWorktree({ root: dir, taskId: "t-zero-squash" });
 		const squashed = wt.mergeWorktree(squashRecord);
 		expect(squashed.ok, `空分支 squash 应成功：${JSON.stringify(squashed)}`).toBeTruthy();
@@ -108,7 +108,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		const cleanedOnce = wt.removeWorktree(squashRecord);
 		expect(cleanedOnce.ok, `清理应成功：${JSON.stringify(cleanedOnce)}`).toBeTruthy();
 
-		// 2) 净零树：分支确实多了提交，但树与基线完全一致 → squash 无暂存差异，仍没有产生提交。
+		// 2) Net-zero tree: the branch really has extra commits but the tree matches the baseline exactly -> squash stages no diff and still creates no commit.
 		const netZeroRecord = wt.createWorktree({ root: dir, taskId: "t-zero-net" });
 		writeFileSync(join(netZeroRecord.path, "tmp.txt"), "temp\n");
 		wt.git(netZeroRecord.path, ["add", "tmp.txt"], false);
@@ -126,7 +126,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		const cleanedNetZero = wt.removeWorktree(netZeroRecord);
 		expect(cleanedNetZero.ok, `清理应成功：${JSON.stringify(cleanedNetZero)}`).toBeTruthy();
 
-		// 3) no-ff：分支已是目标祖先 → merge --no-ff 只报 Already up to date，也不产生提交。
+		// 3) no-ff: the branch is already an ancestor of the target -> merge --no-ff only says Already up to date and creates no commit either.
 		const noFfRecord = wt.createWorktree({ root: dir, taskId: "t-zero-noff" });
 		const noFf = wt.mergeWorktree(noFfRecord, { strategy: "no-ff" });
 		expect(noFf.ok, `已是祖先时 no-ff 应成功：${JSON.stringify(noFf)}`).toBeTruthy();
@@ -137,9 +137,9 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		const cleanedNoFf = wt.removeWorktree(noFfRecord);
 		expect(cleanedNoFf.ok, `清理应成功：${JSON.stringify(cleanedNoFf)}`).toBeTruthy();
 
-		// 合成 PATH shim：只让指定形态的 `rev-parse` 失败，不干扰真实 merge。
+		// A synthetic PATH shim: make only the specified `rev-parse` fail without disturbing the real merge.
 		const makeGitShim = (mode: "full" | "short") => {
-			// 放在仓外：仓内目录会被当成未提交改动而拒绝合并。
+			// Placed outside the repo: a dir inside it would count as an uncommitted change and refuse the merge.
 			const shimDir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-git-shim-${mode}-`)));
 			const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 			const guard = mode === "full" ? '[ "$2" = "HEAD" ]' : '[ "$2" = "--short" ] && [ "$3" = "HEAD" ]';
@@ -153,7 +153,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 			};
 		};
 
-		// 4) 正常入口回执：squash 零提交用中性措辞，带当前 HEAD 与实际清理结果，且不宣称历史已合入。
+		// 4) Normal entry receipt: a zero-commit squash uses neutral wording, carries the current HEAD and the actual cleanup result, and never claims the history was merged.
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		wt.createWorktree({ root: dir, taskId: "t-zero-squash-receipt" });
 		const receipt = runtime.mergeWorktree("t-zero-squash-receipt");
@@ -165,13 +165,13 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		expect(!receipt.message.includes("merged back into"), `零提交不能写成「已合并回（SHA）」：${receipt.message}`).toBeTruthy();
 		expect(!existsSync(wt.worktreePath(dir, "t-zero-squash-receipt")), "回执说已清理就应真的清掉").toBeTruthy();
 
-		// 5) 已祖先的 no-ff 走同一套中性回执语义。
+		// 5) An already-ancestor no-ff follows the same neutral receipt semantics.
 		wt.createWorktree({ root: dir, taskId: "t-zero-noff-receipt" });
 		const noFfReceipt = runtime.mergeWorktree("t-zero-noff-receipt", { strategy: "no-ff" });
 		expect(noFfReceipt.ok, `no-ff 合并应成功：${noFfReceipt.message}`).toBeTruthy();
 		expect(noFfReceipt.message.includes("no new commit was created this time") && noFfReceipt.message.includes(mainHead), `no-ff 零提交回执：${noFfReceipt.message}`).toBeTruthy();
 
-		// 6) no-ff 前后 OID 读不到 → 状态未知，但真实合并与清理照常完成。
+		// 6) OIDs unreadable before and after no-ff -> the state is unknown, but the real merge and cleanup still complete as usual.
 		const unknownRecord = wt.createWorktree({ root: dir, taskId: "t-unknown-head" });
 		writeFileSync(join(unknownRecord.path, "README.md"), "真交付但读不到 HEAD\n");
 		wt.git(unknownRecord.path, ["add", "README.md"], false);
@@ -189,7 +189,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		expect(!existsSync(unknownRecord.path), "未知状态不影响清理").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim(), "真实合并已照常发生").not.toBe(mainHead);
 
-		// 7) squash 只读展示 HEAD 失败：真假不再依赖它，合并不被阻断。
+		// 7) The squash display-only HEAD read fails: true/false no longer depends on it and the merge is not blocked.
 		wt.createWorktree({ root: dir, taskId: "t-zero-nohead" });
 		const restoreShort = makeGitShim("short");
 		let shortReceipt;
@@ -202,7 +202,7 @@ it("worktree：零提交与未知状态必须给中性回执，不能把旧 HEAD
 		expect(shortReceipt.message.includes("no new commit was created this time") && shortReceipt.message.includes("the worktree and branch are cleaned up"), `展示失败仍应正常收尾：${shortReceipt.message}`).toBeTruthy();
 		expect(!existsSync(wt.worktreePath(dir, "t-zero-nohead")), "展示失败也要完成清理").toBeTruthy();
 
-		// 8) 真有新提交时保持原回执语义，不能被这次修正误伤。
+		// 8) With real new commits the original receipt semantics stay, so this fix must not hit them.
 		const realRecord = wt.createWorktree({ root: dir, taskId: "t-real-commit" });
 		writeFileSync(join(realRecord.path, "README.md"), "真交付\n");
 		const real = runtime.mergeWorktree("t-real-commit");
@@ -226,7 +226,7 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 
-		// 1) 空提交：squash 零暂存差异但仍留独有历史 → 保留现场并解释依据与下一步。
+		// 1) Empty commit: squash stages a zero diff but exclusive history remains -> keep the site and explain the basis and the next step.
 		const empty = wt.createWorktree({ root: dir, taskId: "t-squash-empty" });
 		wt.git(empty.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 		const emptyReceipt = runtime.mergeWorktree("t-squash-empty");
@@ -239,7 +239,7 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${empty.branch}`]).ok, "保留现场时分支也必须留着").toBeTruthy();
 		expect(!runtime.discardWorktree("t-squash-empty").ok && existsSync(empty.path), "非 force drop 不得删保留的独有历史").toBeTruthy();
 
-		// 1b) 独有历史 + 被忽略交付物：保留现场的回执必须点名交付物，并说清 force drop 会一并删除。
+		// 1b) Exclusive history + ignored deliverables: the keep-the-site receipt must name the deliverables and say a force drop deletes them too.
 		const both = wt.createWorktree({ root: dir, taskId: "t-squash-empty-delivery" });
 		wt.git(both.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 		mkdirSync(join(both.path, "dist"), { recursive: true });
@@ -251,7 +251,7 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		expect(bothReceipt.message.includes('force: true') && bothReceipt.message.includes("deletes them too"), `必须提示 force drop 会删掉未纳入提交的交付物：${bothReceipt.message}`).toBeTruthy();
 		expect(existsSync(both.path) && !existsSync(join(dir, "dist/report.txt")), "独有历史与交付物现场都要保留").toBeTruthy();
 
-		// 2) 净零树从正常入口：保留现场；改用 no-ff 后历史真进基线并正常清理。
+		// 2) Net-zero tree through the normal entry: keep the site; switching to no-ff then really lands the history in the baseline and cleans up normally.
 		const net = wt.createWorktree({ root: dir, taskId: "t-squash-net" });
 		writeFileSync(join(net.path, "tmp.txt"), "temp\n");
 		wt.git(net.path, ["add", "tmp.txt"], false);
@@ -269,20 +269,20 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		const history = wt.git(dir, ["log", "--format=%s", `${mainHead}..HEAD`]).stdout;
 		expect(history.includes("add temp") && history.includes("remove temp"), `no-ff 后净零历史必须在基线里：${history}`).toBeTruthy();
 
-		// 3) 空分支：没有任何独有提交 → 照常清理，不因新保护一律留存。
+		// 3) Empty branch: no exclusive commits at all -> clean up as usual, the new protection must not keep everything.
 		const clean = wt.createWorktree({ root: dir, taskId: "t-squash-empty-branch" });
 		const cleanReceipt = runtime.mergeWorktree("t-squash-empty-branch");
 		expect(cleanReceipt.ok && cleanReceipt.message.includes("the worktree and branch are cleaned up"), `空分支应正常清理：${cleanReceipt.message}`).toBeTruthy();
 		expect(!existsSync(clean.path), "空分支清理应真的发生").toBeTruthy();
 
-		// 4) 真实 squash 有新提交 → 按原约定报「已合并回」并清理。
+		// 4) A real squash with new commits -> report "merged back" per the original convention and clean up.
 		const real = wt.createWorktree({ root: dir, taskId: "t-squash-real" });
 		writeFileSync(join(real.path, "README.md"), "真 squash 交付\n");
 		const realReceipt = runtime.mergeWorktree("t-squash-real");
 		expect(realReceipt.ok && realReceipt.message.includes("merged back into main ("), `真实 squash 保持原回执：${realReceipt.message}`).toBeTruthy();
 		expect(!existsSync(real.path), "真实 squash 后正常清理").toBeTruthy();
 
-		// 5) 已先前 squash 集成过、又留着被忽略交付物：取回后重试不假称历史已合，给出 no-ff/force 收尾。
+		// 5) Already squash-integrated earlier with ignored deliverables left: after retrieving them a retry must not pretend the history was merged; give the no-ff/force wrap-up.
 		const prior = wt.createWorktree({ root: dir, taskId: "t-squash-prior" });
 		writeFileSync(join(prior.path, "README.md"), "第一次 squash\n");
 		wt.git(prior.path, ["add", "README.md"], false);
@@ -304,12 +304,12 @@ it("worktree：零提交 squash 的独有历史从正常 merge 入口留存，�
 		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
 		expect(priorHistory.includes("prior squash work"), "no-ff 后该分支历史必须真实进入基线").toBeTruthy();
 
-		// 6) 主分支预暂存了 `.pi/steward/*`（dirtyProjectFiles 把它们排除在「脏」之外）：
-		// squash 提交必须只收项目路径，不能把用户还没打算提交的状态文件一并卷进去。
+		// 6) The main branch pre-staged `.pi/steward/*` (dirtyProjectFiles treats them as not dirty):
+		// the squash commit must only take project paths and never swallow state files the user had not meant to commit.
 		const stagedState = wt.createWorktree({ root: dir, taskId: "t-squash-staged-state" });
 		writeFileSync(join(stagedState.path, "NOTES.md"), "带预暂存状态文件的 squash\n");
-		// 建完 worktree 再暂存：手工 createWorktree 会拒绝主目录脏（状态文件也不例外），
-		// 但合并前置的 dirtyProjectFiles 把 `.pi/steward/*` 排除在外——这就是缺陷的入口。
+		// Stage after the worktree is built: a manual createWorktree refuses a dirty main dir (state files included),
+		// but the pre-merge dirtyProjectFiles excludes `.pi/steward/*` -- that is the entry point of the defect.
 		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
 		writeFileSync(join(dir, ".pi/steward/board.md"), "staged-only\n");
 		wt.git(dir, ["add", ".pi/steward/board.md"], false);
@@ -349,7 +349,7 @@ it("worktree：分支有 Steward 状态的历史时拒绝自动合并", () => {
 
 it("worktree：子目录 cwd 下的嵌套 Steward 状态不进入改动列表与合并提交", () => {
 	const dir = freshRepo("wt-nested-state");
-	// 基线里就已经被跟踪的嵌套状态文件：最容易漏出的一类（pathspec 只排除了仓库顶层）。
+	// Nested state files already tracked in the baseline: the easiest class to leak (the pathspec only excluded the repo top level).
 	const trackedNested = ["pkg/a/.pi/steward/team.json", "pkg/a/.steward/board.md"];
 	for (const file of trackedNested) {
 		mkdirSync(join(dir, file, ".."), { recursive: true });
@@ -361,24 +361,24 @@ it("worktree：子目录 cwd 下的嵌套 Steward 状态不进入改动列表与
 	const listedSorted = (files: Iterable<string>) => [...files].sort((a, b) => a.localeCompare(b)).join(",");
 	try {
 		record = wt.createWorktree({ root: dir, taskId: "t-nested-state" });
-		// 已跟踪的嵌套状态：在隔离目录里改内容。
+		// Tracked nested state: change its content inside the isolated dir.
 		for (const file of trackedNested) writeFileSync(join(record.path, file), "changed nested state\n");
-		// 未跟踪的嵌套状态：子目录 cwd 下新建。
+		// Untracked nested state: create it under the sub-dir cwd.
 		const untrackedNested = ["pkg/.pi/steward/team.json", "pkg/a/.pi/steward/new.json", "pkg/.pi/steward-locks/task.sqlite"];
 		for (const file of untrackedNested) {
 			mkdirSync(join(record.path, file, ".."), { recursive: true });
 			writeFileSync(join(record.path, file), "local state fixture\n");
 		}
-		// 同一目录下用户的真实改动不能被误伤。
+		// The user's real changes in the same dir must not be hit by mistake.
 		const userFiles = ["pkg/a/src/a.txt", "pkg/.pi/project-rules.md"];
 		for (const file of userFiles) {
 			mkdirSync(join(record.path, file, ".."), { recursive: true });
 			writeFileSync(join(record.path, file), "user change\n");
 		}
 		const nested = [...trackedNested, ...untrackedNested];
-		// (a)(b)(c)：三种状态（已跟踪改、未跟踪新增、用户真实改动）一次看全。
-		// 本次只排除 Steward 状态目录（.pi/steward、.pi/steward-locks、.steward），
-		// `.pi/` 下的其它文件仍算用户内容，必须照常列出。
+		// (a)(b)(c): all three states in one look (tracked modification, untracked addition, user's real change).
+		// This time only the Steward state dirs are excluded (.pi/steward, .pi/steward-locks, .steward),
+		// while other files under `.pi/` still count as user content and must be listed as usual.
 		const listed = wt.listChangedFiles(record.path);
 		expect(listedSorted(listed), `只应列出用户真实改动：${JSON.stringify(listed)}`).toBe(listedSorted(userFiles));
 		expect(listed.includes("pkg/.pi/project-rules.md"), `\`.pi/\` 下非状态目录的文件属用户内容，应被列出：${JSON.stringify(listed)}`).toBeTruthy();
@@ -392,7 +392,7 @@ it("worktree：子目录 cwd 下的嵌套 Steward 状态不进入改动列表与
 		const committed = wt.git(dir, ["diff", "--name-only", baseCommitOf(record, "record 基线"), "HEAD"]).stdout.split("\n").filter(Boolean);
 		expect(userFiles.every((file) => committed.includes(file)), `合并提交应含用户改动：${JSON.stringify(committed)}`).toBeTruthy();
 		expect(!nested.some((file) => committed.includes(file)), `合并提交不该带嵌套 Steward 状态：${JSON.stringify(committed)}`).toBeTruthy();
-		// 已跟踪的嵌套状态在主目录回到基线内容：pathspec 只影响后续 add/commit，不重写已有历史。
+		// Tracked nested state returns to the baseline content in the main dir: the pathspec only affects later add/commit and does not rewrite history.
 		for (const file of trackedNested) expect(readFileSync(join(dir, file), "utf8"), `主目录 ${file} 应保留基线内容`).toBe("baseline tracked state\n");
 		expect(!wt.git(dir, ["status", "--porcelain", "--", ...nested]).stdout, "主目录不该因嵌套状态产生待提交改动").toBeTruthy();
 	} finally {
@@ -421,7 +421,7 @@ it("worktree：中文与含前后空格的文件名在变更回执里不失真",
 		for (const file of expected) expect(listed.includes(file), `变更回执应原样保留 ${JSON.stringify(file)}：${JSON.stringify(listed)}`).toBeTruthy();
 		expect(!listed.some((file) => file.includes('"') || /\\[0-7]{3}/.test(file)), `不该出现 Git 八进制转义：${JSON.stringify(listed)}`).toBeTruthy();
 
-		// 已提交路径（diff baseCommit..HEAD）同样不能失真。
+		// Committed paths (diff baseCommit..HEAD) must not be distorted either.
 		wt.git(record.path, ["add", "-A"], false);
 		wt.git(record.path, ["commit", "-q", "-m", "交付"], false);
 		const committed = wt.listChangedFiles(record.path, baseCommitOf(record, "record 基线"));
@@ -439,7 +439,7 @@ it("worktree：带前导空格的被忽略交付物必须被认出并保留现�
 		wt.git(dir, ["commit", "-q", "-m", "ignore leading-space delivery"], false);
 		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-space" });
 		const ignoredName = " ignored.txt ";
-		// 只放这一份被忽略交付物：`ls-files -z` 的第一条就带前导空格，trim 会把它吃掉。
+		// Only this ignored deliverable is present: the first entry of `ls-files -z` carries a leading space and a trim would swallow it.
 		writeFileSync(join(record.path, ignoredName), "交付物\n");
 		try {
 			const artifacts = wt.ignoredArtifacts(record.path);
@@ -469,7 +469,7 @@ it("worktree：被忽略的断链交付物按目录项本身保留现场", () =>
 		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-dangling" });
 		const linkName = "release-link";
 		const linkPath = join(record.path, linkName);
-		// 断链：链接本身存在，目标不存在。follow 的 existsSync 会说不存在。
+		// A broken link: the link exists but the target does not, so a following existsSync says it does not exist.
 		symlinkSync("missing-target", linkPath);
 		try {
 			expect(!existsSync(linkPath), "前置：断链目标不存在，existsSync 必须为 false").toBeTruthy();

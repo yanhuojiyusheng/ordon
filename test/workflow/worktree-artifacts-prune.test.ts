@@ -28,10 +28,10 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
-/** 台账行（`writeTaskLedger` 的 Map value）。 */
+/** A ledger row (the Map value of `writeTaskLedger`). */
 type LedgerRow = UnifiedTaskRecord;
 
-/** `send()` 回执里的 `tools` 是 `unknown`：投影成字符串数组再断言。 */
+/** `tools` in the `send()` receipt is `unknown`: project it into a string array before asserting. */
 const toolNames = (status: Record<string, unknown>): string[] =>
 	Array.isArray(status.tools) ? status.tools.filter((name): name is string => typeof name === "string") : [];
 
@@ -80,7 +80,7 @@ it("codemode：真 rack 默认全角色激活 codemode 且可运行脚本并守�
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "cm-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 
-		// 1. 默认开启：planner 拿到 codemode，脚本可调用 tools.ls，但拿不到 write 也拿不到 model-only 的 wait。
+		// 1. On by default: planner gets codemode, the script can call tools.ls, but it gets neither write nor the model-only wait.
 		poolOn.bindRole("p1", "planner");
 		const rackOn = await poolOn.ensureMember("p1");
 		const toolsOn = toolNames(await rackOn.send({ type: "status", name: "p1" }, 15_000));
@@ -93,7 +93,7 @@ it("codemode：真 rack 默认全角色激活 codemode 且可运行脚本并守�
 		expect(joined.includes('"hasWrite":false'), `planner 的 codemode 不得暴露 write：${joined}`).toBeTruthy();
 		expect(joined.includes('"hasWait":false'), `model-only 的 wait 不得暴露给 codemode 脚本：${joined}`).toBeTruthy();
 
-		// 2. codemode: false 关闭：worker 不注册也不激活 codemode。
+		// 2. codemode: false turns it off: worker neither registers nor activates codemode.
 		poolOff.bindRole("w1", "worker");
 		const rackOff = await poolOff.ensureMember("w1");
 		const toolsOff = toolNames(await rackOff.send({ type: "status", name: "w1" }, 15_000));
@@ -117,7 +117,7 @@ it("worktree：识别到被忽略的交付物时保留隔离目录与分支，�
 		wt.git(dir, ["commit", "-m", "ignore rules"], false);
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const record = wt.createWorktree({ root: dir, taskId: "t-keep" });
-		// tracked 改动照旧合并；被忽略的交付物进不了提交，必须留着现场。
+		// tracked changes are merged as before; ignored deliverables never make it into the commit and must stay on disk.
 		writeFileSync(join(record.path, "README.md"), "隔离里改完\n");
 		mkdirSync(join(record.path, "dist"), { recursive: true });
 		writeFileSync(join(record.path, "dist/report.txt"), "交付报告\n");
@@ -133,13 +133,13 @@ it("worktree：识别到被忽略的交付物时保留隔离目录与分支，�
 		expect(receipt.message.includes(record.path) && receipt.message.includes(record.branch), `回执要点名路径与分支：${receipt.message}`).toBeTruthy();
 		expect(receipt.message.includes("dist/report.txt"), `回执要点名交付物：${receipt.message}`).toBeTruthy();
 		expect(!receipt.message.includes("node_modules"), `依赖目录不该淹没回执：${receipt.message}`).toBeTruthy();
-		// 交接的那一刻文件真的还在（不是「说过之后才被删」）。
+		// the files really are still there at the moment of handoff (not "deleted right after someone said so").
 		expect(existsSync(join(record.path, "dist/report.txt")), `合并返回时交付物必须仍可读取：${record.path}`).toBeTruthy();
 		expect(readFileSync(join(record.path, "dist/report.txt"), "utf8"), "交付物内容应完好").toBe("交付报告\n");
 		expect(readFileSync(join(dir, "README.md"), "utf8"), "tracked 改动仍应合并回主目录").toBe("隔离里改完\n");
 		expect(!existsSync(join(dir, "dist")) && !existsSync(join(dir, "run.log")), "主目录不该凭空出现被忽略文件").toBeTruthy();
 
-		// 取走前不带 force 的 drop 会保护未纳入提交的交付物；确认废弃须传 force: true。
+		// drop without force protects deliverables that were not part of a commit; discarding them requires force: true.
 		const safeBlocked = runtime.discardWorktree("t-keep");
 		expect(!safeBlocked.ok && existsSync(record.path), `不带 force 不得误删保留的交付物现场：${safeBlocked.message}`).toBeTruthy();
 		const dropped = runtime.discardWorktree("t-keep", { force: true });
@@ -189,7 +189,7 @@ it("worktree：只有被忽略的交付物、没有 tracked 改动时同样保�
 });
 
 it("worktree：交付物检测失败不得当成「没有交付物」，也不静默清理", () => {
-	// 纯判据：检测失败一律按「可能还有交付物」处理，只有 检测成功且真没有文件 才允许清理。
+	// Pure verdict: any detection failure counts as "there may still be deliverables", and only a successful detection with no files may clean up.
 	expect(wt.shouldKeepWorktree({ ok: false, files: [] }), "检测失败必须保留现场").toBeTruthy();
 	expect(wt.shouldKeepWorktree({ ok: false, files: ["dist/report.txt"] }), "检测失败且有候选也必须保留").toBeTruthy();
 	expect(wt.shouldKeepWorktree({ ok: true, files: ["dist/report.txt"] }), "有交付物必须保留").toBeTruthy();
@@ -209,7 +209,7 @@ it("worktree：交付物检测失败不得当成「没有交付物」，也不�
 		mkdirSync(join(record.path, "dist"), { recursive: true });
 		writeFileSync(join(record.path, "dist/report.txt"), "别删我\n");
 
-		// 制造真实的检测失败：把 exclude 文件换成目录，`git ls-files --ignored` 直接 fatal。
+		// Force a real detection failure: replace the exclude file with a directory so `git ls-files --ignored` fails hard.
 		saved = readFileSync(exclude, "utf8");
 		rmSync(exclude, { force: true });
 		mkdirSync(exclude);
@@ -218,7 +218,7 @@ it("worktree：交付物检测失败不得当成「没有交付物」，也不�
 		expect(artifacts.files.length === 0 && artifacts.more === 0, `失败时不该伪造清单：${JSON.stringify(artifacts)}`).toBeTruthy();
 		expect(wt.shouldKeepWorktree(artifacts), "检测失败的结论必须是「保留」").toBeTruthy();
 
-		// 真跑一次合并：检测/状态读不出来时既不能报成功，也不能把现场清掉。
+		// Run a real merge: when the detection/status cannot be read it must neither report success nor wipe the site.
 		const receipt = runtime.mergeWorktree("t-detect-fail");
 		expect(!receipt.ok, `检测失败时不能报合并成功：${receipt.message}`).toBeTruthy();
 		expect(existsSync(record.path) && existsSync(join(record.path, "dist/report.txt")), `现场必须保留：${receipt.message}`).toBeTruthy();
@@ -240,7 +240,7 @@ it("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team cle
 	let runtime;
 	try {
 		const paths = stewardPaths(dir);
-		// 1) 正常建一条 worktree + 一条非标准分支名的孤儿 git worktree（无索引）+ 一个未登记残留目录 + 一个损坏索引文件。
+		// 1) Create one normal worktree + one orphan git worktree on a non-standard branch name (no index) + one unregistered leftover dir + one corrupt index file.
 		const normal = wt.createWorktree({ root: dir, taskId: "t-normal" });
 		const orphanPath = join(paths.root, "worktrees", "t-orphan-dir");
 		wt.git(dir, ["worktree", "add", "-b", "steward/cleanup-fail", orphanPath, "HEAD"], false);
@@ -248,7 +248,7 @@ it("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team cle
 		mkdirSync(staleDir, { recursive: true });
 		writeFileSync(join(staleDir, "junk.txt"), "leftover\n");
 		writeFileSync(join(paths.root, "worktree-index", "corrupt.json"), "{broken json");
-		// 同时在主仓建一个非 steward/ 的用户分支，确认强制清理绝不误删它。
+		// Also create a non-steward/ user branch in the main repo to confirm that a forced cleanup never touches it by mistake.
 		wt.git(dir, ["branch", "user-feature"], false);
 
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
@@ -257,7 +257,7 @@ it("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team cle
 		expect(listed.some((r) => r.taskId === "t-orphan-dir" && r.branch === "steward/cleanup-fail"), `应发现非标准分支孤儿 worktree：${JSON.stringify(listed)}`).toBeTruthy();
 		expect(listed.some((r) => r.taskId === "t-unregistered"), `应发现未登记残留目录：${JSON.stringify(listed)}`).toBeTruthy();
 
-		// 2) 不带 --force 的 /steward team clear 仍拒绝删除，并给出 drop --all 与 team clear --force 提示。
+		// 2) `/steward team clear` without --force still refuses deletion and hints at drop --all and team clear --force.
 		const notes: string[] = [];
 		let reset = false;
 		await runStewardCommand(
@@ -267,7 +267,7 @@ it("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team cle
 		expect(!reset && existsSync(normal.path) && existsSync(orphanPath), "普通 team clear 不应删除待验收隔离目录").toBeTruthy();
 		expect(notes.at(-1)?.includes("/steward worktree drop --all") && notes.at(-1)?.includes("/steward team clear --force"), `普通 team clear 应给出批量丢弃与强制清理指引：${notes.at(-1)}`).toBeTruthy();
 
-		// 3) /steward worktree drop --all 一次性清理所有隔离目录、steward/* 分支、残留目录与损坏索引。
+		// 3) `/steward worktree drop --all` cleans every isolated dir, steward/* branch, leftover dir and corrupt index in one go.
 		notes.length = 0;
 		await runStewardCommand("worktree drop --all", stewardCommandDeps({ dir, runtime, notes }));
 		expect(worktreeArtifacts(dir).length, `drop --all 后不应残留任何隔离产物：${JSON.stringify(worktreeArtifacts(dir))}`).toBe(0);
@@ -275,7 +275,7 @@ it("worktree：孤儿隔离目录可被识别并批量丢弃，/steward team cle
 		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/cleanup-fail"]).ok, "孤儿 steward/* 分支应删除").toBeTruthy();
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "非 steward/ 用户分支绝不能被删").toBeTruthy();
 
-		// 4) 再建隔离目录并写一条暂停任务快照：/steward team clear --force 确认后应连同隔离目录与状态目录一并清干净。
+		// 4) Recreate an isolated dir and write a paused-task snapshot: `/steward team clear --force` must then wipe the isolated dir and the state dir after confirmation.
 		const again = wt.createWorktree({ root: dir, taskId: "t-force-clear" });
 		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [{ taskId: "t-force-clear", target: "w1", text: "paused", sessionId: "s-old", createdAt: Date.now() }] }));
 		notes.length = 0;
@@ -349,33 +349,33 @@ it("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿
 	]);
 	saveTeam(paths, team);
 
-	// 1) 空 worktree（无任何改动）→ 无效，应被清理
+	// 1) An empty worktree (no changes at all) -> invalid, should be cleaned up
 	const wtEmpty = wt.createWorktree({ root: dir, taskId: "t-empty", owner: "w1", department: "core" });
-	// 2) 已提交但尚未合入的 worktree → 有效，必须保留
+	// 2) A worktree with commits that are not merged yet -> valid, must be kept
 	const wtCommitted = wt.createWorktree({ root: dir, taskId: "t-unmerged", owner: "w1", department: "core" });
 	writeFileSync(join(wtCommitted.path, "README.md"), "committed change\n");
 	wt.git(wtCommitted.path, ["add", "README.md"], false);
 	wt.git(wtCommitted.path, ["commit", "-m", "work commit"], false);
-	// 2b) 只有空提交（树未变）的 worktree → 仍有独有提交，必须保留
+	// 2b) Only empty commits (tree unchanged) -> still has exclusive commits, must be kept
 	const wtEmptyCommit = wt.createWorktree({ root: dir, taskId: "t-empty-commit", owner: "w1", department: "core" });
 	wt.git(wtEmptyCommit.path, ["commit", "--allow-empty", "-m", "empty work"], false);
 	const wtDirty = wt.createWorktree({ root: dir, taskId: "t-dirty", owner: "w2", department: "core" });
 	writeFileSync(join(wtDirty.path, "dirty.txt"), "uncommitted\n");
-	// 4) 已合入（no-ff 真实祖先）但目录残留的 worktree → 无效，应被清理
+	// 4) Already merged (a real no-ff ancestor) but the dir lingers -> invalid, should be cleaned up
 	const wtMerged = wt.createWorktree({ root: dir, taskId: "t-merged", owner: "w2", department: "core" });
 	writeFileSync(join(wtMerged.path, "merged.txt"), "merged work\n");
 	wt.git(wtMerged.path, ["add", "merged.txt"], false);
 	wt.git(wtMerged.path, ["commit", "-m", "merged work"], false);
 	const mergedRes = wt.mergeWorktree(wtMerged, { strategy: "no-ff" });
 	expect(mergedRes.ok, `前置 merge 应成功：${JSON.stringify(mergedRes)}`).toBeTruthy();
-	// 4b) squash 集成过、但提交不是基线祖先：没有可证实的提交关系，只能保守保留（不得凭树内容相同判无效）
+	// 4b) Squash-integrated, but the commit is not an ancestor of the baseline: no provable commit relation, so keep it conservatively (never call it invalid from identical tree content)
 	const wtSquashed = wt.createWorktree({ root: dir, taskId: "t-squash-merged", owner: "w1", department: "core" });
 	writeFileSync(join(wtSquashed.path, "squashed.txt"), "squashed work\n");
 	wt.git(wtSquashed.path, ["add", "squashed.txt"], false);
 	wt.git(wtSquashed.path, ["commit", "-m", "squashed work"], false);
 	const squashedRes = wt.mergeWorktree(wtSquashed);
 	expect(squashedRes.ok && squashedRes.newCommit === true, `前置 squash merge 应成功：${JSON.stringify(squashedRes)}`).toBeTruthy();
-	// 5) 在途任务 worktree → 即使暂无改动也仍在跑，必须保留
+	// 5) An in-flight task worktree -> still running even with no changes yet, must be kept
 	const wtActive = wt.createWorktree({ root: dir, taskId: "t-inflight", owner: "w1", department: "core" });
 	writeFileSync(
 		paths.tasks,
@@ -395,20 +395,20 @@ it("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿
 			}],
 		}),
 	);
-	// 6) 一条已合入孤儿 steward/* 分支 + 一条未合入孤儿 steward/* 分支 + 一条只有 squash 记录（非祖先）的孤儿分支
+	// 6) One merged orphan steward/* branch + one unmerged orphan steward/* branch + one orphan branch with only a squash record (not an ancestor)
 	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
 	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
 	wt.git(dir, ["branch", "steward/orphan-squash", wtSquashed.branch], false);
-	// 7) 隔离目录被异常删除、但未合入提交还在分支上：索引必须保留，分支不得被清
+	// 7) The isolated dir was deleted abnormally but the unmerged commit is still on its branch: the index must be kept and the branch must not be cleaned
 	const wtGone = wt.createWorktree({ root: dir, taskId: "t-gone", owner: "w2", department: "core" });
 	writeFileSync(join(wtGone.path, "gone.txt"), "unmerged work\n");
 	wt.git(wtGone.path, ["add", "gone.txt"], false);
 	wt.git(wtGone.path, ["commit", "-m", "gone work"], false);
 	rmSync(wtGone.path, { recursive: true, force: true });
-	// 8) 隔离目录被异常删除且分支无未合入提交：prune 应能删分支并收回索引
+	// 8) The isolated dir was deleted abnormally and the branch holds no unmerged commit: prune should delete the branch and reclaim the index
 	const wtGoneEmpty = wt.createWorktree({ root: dir, taskId: "t-gone-empty", owner: "w2", department: "core" });
 	rmSync(wtGoneEmpty.path, { recursive: true, force: true });
-	// 9) 普通用户工作树（仓库根下，不在 Steward 状态路径）被挪走：公开 prune 不得清其登记
+	// 9) A plain user worktree (under the repo root, outside the Steward state paths) got moved away: the public prune must not drop its registration
 	const userCheckout = join(dir, "user-checkout");
 	wt.git(dir, ["worktree", "add", "-q", "-b", "user-side", userCheckout, "HEAD"], false);
 	rmSync(userCheckout, { recursive: true, force: true });
@@ -419,11 +419,11 @@ it("worktree：prune 安全清理无效/已合并/缺失目录与已合入孤儿
 		expect(wt.inspectWorktreeValidity(wtCommitted).valid, "有未合入提交的 worktree 应判有效").toBe(true);
 		expect(wt.inspectWorktreeValidity(wtDirty).valid, "有未提交改动的 worktree 应判有效").toBe(true);
 		expect(wt.inspectWorktreeValidity(wtMerged).valid, "已合入无残留改动的 worktree 应判无效").toBe(false);
-		// squash 集成后分支提交不是基线祖先：没有可证实的提交关系，只能保守保留；旧记录缺 base 时回退 baseCommit。
+		// After a squash integration the branch commit is not an ancestor of the baseline: no provable commit relation, so keep it conservatively; an old record without `base` falls back to baseCommit.
 		const squashedValidity = wt.inspectWorktreeValidity(wtSquashed);
 		expect(squashedValidity.valid, `squash 集成的分支不得凭树内容相同判无效：${JSON.stringify(squashedValidity)}`).toBe(true);
 		expect(squashedValidity.reason?.includes("not merged into the baseline"), `保守保留的判据须说明还有未合入提交：${squashedValidity.reason}`).toBeTruthy();
-		// `base` 是新字段（类型必填），旧索引里没有它：这里按旧记录的现场显式去掉。
+		// `base` is a new (required) field that old indexes lack: here it is explicitly stripped to mimic the site of an old record.
 		const legacySquashed = { ...wtSquashed } as Partial<wt.WorktreeRecord>;
 		legacySquashed.base = undefined;
 		expect(wt.inspectWorktreeValidity(legacySquashed as wt.WorktreeRecord).valid, "旧记录缺基线名时应回退 baseCommit 判据并保留").toBe(true);
@@ -482,8 +482,8 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		const wtRace = wt.createWorktree({ root: dir, taskId: "t-race-rework" });
 		const wtGone = wt.createWorktree({ root: dir, taskId: "t-race-gone" });
 
-		// 先登记：prune 入口已读完任务快照，filter 回调里才把返工登记落盘（同一 runtime、无 sessionId：
-		// 账本只有 state=active，没有 journal 的 run 快照——只查 readTasks 的实现会漏掉并误删目录）。
+		// Register first: prune has already read the task snapshots and only then, inside the filter callback, writes the rework registration (same runtime, no sessionId:
+		// the ledger only holds state=active and has no run snapshot like the journal -- an implementation that only reads readTasks would miss it and delete the dir by mistake).
 		let registerSideEffects = 0;
 		const pruned = runtime.pruneWorktrees({
 			pruneOrphanBranches: true,
@@ -504,8 +504,8 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		expect(existsSync(wtRace.path), "返工目录必须原样保留，否则后续 isolateFor 会报原 worktree 不存在").toBeTruthy();
 		expect(pruned.kept.some((item) => item.taskId === "t-race-rework" && item.reason === "the task is still running"), `独占锁内应重读账本并保留：${JSON.stringify(pruned.kept)}`).toBeTruthy();
 
-		// 先清理：普通 prune 已把空目录清掉并释放独占锁，晚到的返工登记复查发现索引/目录失联 → 明确拒绝，
-		// 登记回调不得执行（无账本写入、无返工消息）。
+		// Clean up first: a plain prune already removed the empty dir and released the exclusive lock, so a late rework registration finds the index/dir gone -> refuses clearly,
+		// and the registration callback must not run (no ledger write, no rework message).
 		expect(pruned.prunedIds.includes("t-race-gone"), `无登记的空目录应先被清理：${JSON.stringify(pruned)}`).toBeTruthy();
 		expect(!existsSync(wtGone.path), "先清理阶段目录应已消失").toBeTruthy();
 		const registerAfterClean = runtime.withReusedWorktree("t-race-gone", wtGone, () => {
@@ -519,7 +519,7 @@ it("worktree：返工目录登记与 prune 真互斥（同一 runtime、无 sess
 		expect(registerSideEffects, "拒绝时登记回调不得执行（无账本/通知副作用）").toBe(1);
 		expect(!store.readTaskLedger(paths).has("t-race-gone"), "拒绝时不得写账本").toBeTruthy();
 
-		// 独占（验收/合并）中的目录：共享锁当场被拒（ProjectBusyError），同样零副作用。
+		// A dir held exclusively (acceptance/merge): the shared lock is refused on the spot (ProjectBusyError), likewise with zero side effects.
 		const wtBusy = wt.createWorktree({ root: dir, taskId: "t-race-busy" });
 		const busyLock = wt.worktreeLockFile(dir, "t-race-busy");
 		const busySignal = join(dir, "busy-signal");
@@ -584,14 +584,14 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 			return found;
 		};
 		const seedCommit = (record: wt.WorktreeRecord): void => {
-			// 前面的 merge 会把种子文件合进主分支，后面的工作树从 HEAD 建 → 每次用与任务同名的独立文件。
+			// The earlier merge folds the seed file into the main branch and later worktrees branch from HEAD, so use a distinct file named after the task each time.
 			writeFileSync(join(record.path, `${record.taskId}.txt`), "work\n");
 			const added = wt.git(record.path, ["add", "-A"]);
 			const committed = wt.git(record.path, ["commit", "-qm", "work"]);
 			expect(added.ok && committed.ok, `种子提交失败：${JSON.stringify({ added, committed, path: record.path })}`).toBeTruthy();
 		};
 
-		// 1) 无 sessionId 返工登记只有 worktreeClaim（无 run）：merge / drop / prune 三入口同一凭据拒绝。
+		// 1) A rework registration without sessionId holds only worktreeClaim (no run): merge / drop / prune reject it with the same credential.
 		const wtClaim = wt.createWorktree({ root: dir, taskId: "t-claim-nosession" });
 		seedCommit(wtClaim);
 		writeRows(row("t-claim-nosession", { worktreeClaim: { path: wtClaim.path, createdAt: wtClaim.createdAt } }));
@@ -604,7 +604,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		expect(!prunedClaim.prunedIds.includes("t-claim-nosession") && existsSync(wtClaim.path), `认领中的目录 prune 必须保留：${JSON.stringify(prunedClaim)}`).toBeTruthy();
 		expect(prunedClaim.kept.some((item) => item.taskId === "t-claim-nosession" && item.reason === "the task is still running"), `认领凭据应报任务仍在执行：${JSON.stringify(prunedClaim.kept)}`).toBeTruthy();
 
-		// 交卷/停止：凭据与 run 同生命周期（clearTaskRun），清掉后目录可正常验收。
+		// Report/stop: the credential shares the run's lifetime (clearTaskRun), and once cleared the dir can be accepted normally.
 		const claimRec = readRow("t-claim-nosession");
 		expect(journal.clearTaskRun(claimRec), "清理应同时摘掉目录认领").toBe(true);
 		claimRec.state = "pending_review";
@@ -613,8 +613,8 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		expect(mergedAfterClear.ok, `凭据清除后 merge 应放行：${mergedAfterClear.message}`).toBeTruthy();
 		expect(!existsSync(wtClaim.path), "merge 成功后目录应被收尾").toBeTruthy();
 
-		// 1c) 崩溃恢复：只有 worktreeClaim、没有 run 的 queued 行，重启时没有可重投的 session 快照；
-		// 必须在 resumeTasks 里安全释放孤儿认领，否则目录会被永久挡住。
+		// 1c) Crash recovery: a queued row with only worktreeClaim and no run has no session snapshot to re-deliver on restart;
+		// resumeTasks must safely release the orphan claim, otherwise the dir stays blocked forever.
 		const wtOrphanClaim = wt.createWorktree({ root: dir, taskId: "t-claim-orphan" });
 		seedCommit(wtOrphanClaim);
 		writeRows(
@@ -631,7 +631,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		expect(mergedOrphan.ok, `释放无主认领后 merge 必须放行：${mergedOrphan.message}`).toBeTruthy();
 		expect(!existsSync(wtOrphanClaim.path), "merge 成功后孤儿目录应被收尾").toBeTruthy();
 
-		// 1b) 真入口：无 sessionId 的 rework_task 必须写出目录认领（而不是只翻 active、无凭据）。
+		// 1b) Real entry: a rework_task without sessionId must write the dir claim (not merely flip active with no credential).
 		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
 		seedCommit(wtReal);
 		writeRows(row("t-claim-real", { state: "pending_review", reportPath: join(paths.reports, "t-claim-real.md") }));
@@ -653,7 +653,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		expect(droppedReal.ok, `凭据清掉后显式 force 丢弃应放行：${droppedReal.message}`).toBeTruthy();
 		expect(!existsSync(wtReal.path), "drop 成功后目录应消失").toBeTruthy();
 
-		// 2) 82e304c 的 queued 行（run.reworkWorktree）：不能因旧判据只看 state 而误放过，也不能永久挡清理。
+		// 2) The queued rows from 82e304c (run.reworkWorktree): the old predicate that only looked at state must neither let them through nor block cleanup forever.
 		const wtQueued = wt.createWorktree({ root: dir, taskId: "t-claim-queued" });
 		seedCommit(wtQueued);
 		writeRows(
@@ -679,7 +679,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		const droppedQueuedAfter = runtime.discardWorktree("t-claim-queued", { force: true });
 		expect(droppedQueuedAfter.ok && !existsSync(wtQueued.path), `凭据清掉后显式 force 丢弃应放行：${droppedQueuedAfter.message}`).toBeTruthy();
 
-		// 3) 旧 active 僵尸（报告 failed、无 run / 无认领）：可以直接验收，不再被 state===active 永久挡住。
+		// 3) An old active zombie (report failed, no run / no claim): it can be accepted directly and is no longer blocked forever by state===active.
 		const wtZombieMerge = wt.createWorktree({ root: dir, taskId: "t-claim-zombie-merge" });
 		seedCommit(wtZombieMerge);
 		writeRows(row("t-claim-zombie-merge"));
@@ -692,7 +692,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 		const prunedZombie = runtime.pruneWorktrees();
 		expect(prunedZombie.prunedIds.includes("t-claim-zombie") && !existsSync(wtZombie.path), `旧 active 无凭据的僵尸目录应被清理：${JSON.stringify(prunedZombie)}`).toBeTruthy();
 
-		// 4) 在途（R5：成员已在同一目录执行，run.started.worktree）：merge / drop 拒绝；交卷后目录可清理。
+		// 4) In flight (R5: the member already works in the same dir, run.started.worktree): merge / drop refuse; the dir can be cleaned after reporting.
 		const wtRunning = wt.createWorktree({ root: dir, taskId: "t-claim-running" });
 		writeRows(
 			row("t-claim-running", {
@@ -723,7 +723,7 @@ it("worktree：执行凭据（run / worktreeClaim）统一挡住 merge/drop/prun
 			: { ok: prunedRunningAfter.prunedIds.includes("t-claim-running"), message: "prune 已收尾" };
 		expect(droppedRunningAfter.ok && !existsSync(wtRunning.path), `凭据清掉后显式 force 丢弃应放行：${droppedRunningAfter.message}`).toBeTruthy();
 
-		// 5) 验收占用（prune/合并的独占锁持在别的进程）：merge / drop 的文案必须点明占用，不能伪装成凭据拒绝。
+		// 5) Acceptance occupancy (another process holds the exclusive prune/merge lock): the merge / drop copy must name the occupancy instead of pretending it is a credential refusal.
 		wt.createWorktree({ root: dir, taskId: "t-claim-busy" });
 		const busyLock = wt.worktreeLockFile(dir, "t-claim-busy");
 		const busySignal = join(dir, "claim-busy-signal");
@@ -757,8 +757,8 @@ it("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）�
 	const startedAt = Date.now();
 	mkdirSync(dirname(paths.tasks), { recursive: true });
 	const wtWindow = wt.createWorktree({ root: dir, taskId });
-	// 真实窗口：成员已交卷（账本 `pending_review` + `reportedDone` + `lastReportText`），报告发布收尾（rename + 摘 run）
-	// 还没发生（可能在另一个前台里进行），于是 run 仍在盘上、报告文件也还没出现。
+	// The real window: the member has reported (ledger `pending_review` + `reportedDone` + `lastReportText`) while the report publish wrap-up (rename + run removal)
+	// has not happened yet (it may be going on in another front end), so the run is still on disk and the report file does not exist yet.
 	writeFileSync(join(wtWindow.path, `${taskId}.txt`), "work\n");
 	wt.git(wtWindow.path, ["add", "-A"], false);
 	wt.git(wtWindow.path, ["commit", "-qm", "work"], false);
@@ -785,7 +785,7 @@ it("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）�
 	try {
 		const member = runtime.team.members.w1;
 		if (!member) throw new Error("前置：团队里应有成员 w1");
-		// 1) 交卷登记（真实入口）：runtime-delivery 锁内写 state=pending_review / reportedDone=true / lastReportText，不动 run。
+		// 1) Report registration (real entry): write state=pending_review / reportedDone=true / lastReportText under the runtime-delivery lock without touching the run.
 		internals(runtime).delivery.deliverReport(member, {
 			kind: "report",
 			generation: 1,
@@ -794,13 +794,13 @@ it("worktree：交卷登记已落盘、报告尚未完成发布（run 未清）�
 			taskId,
 			text: "结论：窗口交付完成",
 		});
-		// 2) 这里故意不调 `settleDeliveredReport`：报告尚未 rename 到盘上，正是「已交卷登记、收尾未完成」的瞬间。
+		// 2) Deliberately skip `settleDeliveredReport` here: the report has not been renamed onto disk yet, exactly the instant of "report registered, wrap-up unfinished".
 		const windowRow = store.readTaskLedger(paths).get(taskId);
 		expect(windowRow?.state === "pending_review" && windowRow.reportedDone === true, `前置：账本必须已交卷：${JSON.stringify(windowRow)}`).toBeTruthy();
 		expect(windowRow?.run, "前置：交卷登记不摘 run，发布收尾才摘（窗口里 run 必须还在）").not.toBe(undefined);
 		expect(!existsSync(join(paths.reports, `${taskId}.md`)), "前置：报告还没发布到盘上").toBeTruthy();
 
-		// 凭据闸：这是可重试的短暂窗口，不能回「任务还未完成…请恢复原会话继续任务」让人以为要重跑。
+		// Credential gate: this is a retryable transient window, so never answer "the task is not finished yet ... resume the original session to continue" and make people think they must re-run.
 		const droppedWindow = runtime.discardWorktree(taskId);
 		expect(!droppedWindow.ok, `报告未发布时 drop 仍应拒绝：${droppedWindow.message}`).toBeTruthy();
 		expect(droppedWindow.message.includes("is being published") && droppedWindow.message.includes("Retry the review/clean-up shortly"), `已交卷行的残留 run 必须回可重试文案：${droppedWindow.message}`).toBeTruthy();
@@ -823,12 +823,12 @@ it("worktree：隔离目录被异常删除后仍能 drop/prune 收尾，不被 u
 		wt.git(gone.path, ["add", "-A"], false);
 		wt.git(gone.path, ["commit", "-qm", "work"], false);
 		const live = wt.createWorktree({ root: dir, taskId: "t-live-direct" });
-		// 另一条无关 checkout 也被挪走、登记仍在：drop 目标时不得被连带清理
+		// Another unrelated checkout was also moved away with its registration still present: dropping the target must not clean it up along the way
 		const bystander = wt.createWorktree({ root: dir, taskId: "t-bystander-direct" });
 		rmSync(bystander.path, { recursive: true, force: true });
 		rmSync(gone.path, { recursive: true, force: true });
 		expect(wt.inspectWorktreeValidity(gone).valid, "有未合入提交的残留分支仍应判有效").toBeTruthy();
-		// 结构化基线判据：目录不存在且基线未知时必须显式置 unknownBaseline，而非仅靠 reason 文案。
+		// A structured baseline verdict: when the dir is gone and the baseline is unknown it must set unknownBaseline explicitly, not just rely on the reason copy.
 		const unknownBaselineGone = wt.inspectWorktreeValidity({ ...gone, base: "", baseCommit: undefined });
 		expect(
 			unknownBaselineGone.exists === false && unknownBaselineGone.unknownBaseline === true,
@@ -876,7 +876,7 @@ it("worktree：失效索引清理保留仍有临时分支的恢复线索", () =>
 		expect(wt.removeWorktree(loaded).ok, "保留的索引仍能驱动 drop 收尾").toBeTruthy();
 		expect(!existsSync(join(dir, ".pi/steward/worktree-index/t-orphan-index.json")), "分支删掉后索引应被收回").toBeTruthy();
 
-		// 相邻路径：分支已不存在，索引只是垃圾，仍应被清理
+		// An adjacent path: the branch no longer exists and the index is pure garbage, so it should still be cleaned
 		const dead = wt.createWorktree({ root: dir, taskId: "t-dead-index" });
 		rmSync(dead.path, { recursive: true, force: true });
 		wt.git(dir, ["worktree", "prune"], false);
@@ -903,7 +903,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 	runtime.pool.say = async () => {};
 	try {
 		runtime.start();
-		// 1) 无效（空改动）worktree：finish_task(done) 明确提示已无效并要求 drop / prune 清理
+		// 1) An invalid (empty-change) worktree: finish_task(done) states clearly that it is invalid and asks for drop / prune cleanup
 		const emptyWt = wt.createWorktree({ root: dir, taskId: "t-fin-empty", owner: "w1", department: "core", assigner: "m1" });
 		internals(runtime).tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.set("t-fin-empty", {
@@ -923,7 +923,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 		const emptyRes = await runtime.finishTask("m1", "t-fin-empty");
 		expect(emptyRes.ok && emptyRes.message.includes("is invalid") && emptyRes.message.includes('action: "drop"') && emptyRes.message.includes('action: "prune"'), `失效 worktree 结单应提示清理：${JSON.stringify(emptyRes)}`).toBeTruthy();
 
-		// 2) 仍有未合入改动的 worktree：manager 结单提示上报 boss 合并或废弃清理；boss 结单提示 show/merge/drop
+		// 2) A worktree still holding unmerged changes: on a manager settle it points at reporting to boss for merge or discarding, on a boss settle it points at show/merge/drop
 		const validWt = wt.createWorktree({ root: dir, taskId: "t-fin-valid", owner: "w1", department: "core", assigner: "m1" });
 		writeFileSync(join(validWt.path, "README.md"), "待合入改动\n");
 		internals(runtime).tasks.mutateAssignedTasks((tasks, markDirty) => {
@@ -944,7 +944,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 		const validMgrRes = await runtime.finishTask("m1", "t-fin-valid");
 		expect(validMgrRes.ok && validMgrRes.message.includes("there are uncommitted changes") && validMgrRes.message.includes("boss"), `有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`).toBeTruthy();
 
-		// 3) 取消含有效改动的任务（boss 侧）：提示确认废弃后 drop 清理
+		// 3) Cancelling a task with valid changes (boss side): it hints at drop cleanup after confirming the discard
 		const cancelWt = wt.createWorktree({ root: dir, taskId: "t-fin-cancel", owner: "w1", department: "core", assigner: "boss" });
 		writeFileSync(join(cancelWt.path, "README.md"), "取消前改动\n");
 		internals(runtime).tasks.mutateAssignedTasks((tasks, markDirty) => {

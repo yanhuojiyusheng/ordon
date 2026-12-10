@@ -19,7 +19,7 @@ it("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/
 	const { authorize } = __load1;
 	const { createMemberWorktreeTool } = __load2;
 
-	// 1) 工具列表与参数 schema 守卫：只有 manager 有 worktree，支持 init/merge/sync/list/show/drop/prune。
+	// 1) Tool list and parameter-schema guard: only a manager has worktree, supporting init/merge/sync/list/show/drop/prune.
 	expect(toolsForRole("manager").includes("worktree"), "manager 应拥有 worktree 工具").toBeTruthy();
 	for (const role of ["worker", "reviewer", "planner"] as const) {
 		expect(!ROLE_TOOLS[role].includes("worktree"), `${role} 不应拥有 worktree 工具`).toBeTruthy();
@@ -43,7 +43,7 @@ it("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/
 	const pruneEvent = emitted.find((event) => event.kind === "worktree");
 	expect(!okPrune.isError && pruneEvent?.action === "prune", "prune 应发出 worktree 事件").toBeTruthy();
 
-	// 2) 运行时权限：core 部长 m_core 只能 list/show/drop/prune 本部门，docs / 直属 / 未知归属全拒。
+	// 2) Runtime permissions: the core manager m_core may only list/show/drop/prune its own department, while docs / direct / unknown ownership are all refused.
 	const dir = freshRepo("wt-mgr-authz");
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -109,13 +109,13 @@ it("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/
 		const shown = await sendWt("m_core", { action: "show", taskId: "t-core-dirty" });
 		expect(shown.includes("core dirty"), `本部门 show 应返回 diff：${shown}`).toBeTruthy();
 
-		// 部长无 force 权限：对仍含未提交改动的本部门 worktree 调 drop 必须硬拦并保留现场；对已无效（干净/无未合入提交）的本部门 worktree 可正常 drop。
+		// A manager without force: dropping its own department's worktree that still has uncommitted changes must be blocked outright and keep the site; an already invalid (clean / no unmerged commits) department worktree can be dropped normally.
 		const deniedDirtyDrop = await sendWt("m_core", { action: "drop", taskId: "t-core-dirty" });
 		expect(deniedDirtyDrop.includes("refusing to drop") && existsSync(wtCoreDirty.path), `部长 drop 未提交改动的 worktree 必须硬拦防误删：${deniedDirtyDrop}`).toBeTruthy();
 		const wtCoreClean = wt.createWorktree({ root: dir, taskId: "t-core-clean", owner: "w_core", department: "core" });
 		const droppedClean = await sendWt("m_core", { action: "drop", taskId: "t-core-clean" });
 		expect(droppedClean.includes("dropped the isolated checkout") && !existsSync(wtCoreClean.path), `本部门无效 worktree 应允许部长 drop：${droppedClean}`).toBeTruthy();
-		// Boss 显式 force 才可强制丢弃含未提交改动的 worktree。
+		// Only an explicit boss force may discard a worktree holding uncommitted changes.
 		const bossForced = runtime.discardWorktree("t-core-dirty", { force: true });
 		expect(bossForced.ok && !existsSync(wtCoreDirty.path), `boss 显式 force drop 应成功：${bossForced.message}`).toBeTruthy();
 	} finally {
@@ -137,7 +137,7 @@ it("worktree：清理 checkout 时回收对应锁文件，prune 清扫历史陈�
 
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		// 1) 构造常驻锁、会话锁、历史陈旧孤儿锁与持共享锁中的无目录锁。
+		// 1) Build a resident lock, a session lock, a stale orphan lock from history and a shared-lock-without-dir lock.
 		mkdirSync(paths.locks, { recursive: true });
 		const stateLock = join(paths.locks, "state.sqlite");
 		const historyLock = join(paths.locks, "task-history.sqlite");
@@ -150,7 +150,7 @@ it("worktree：清理 checkout 时回收对应锁文件，prune 清扫历史陈�
 		const releaseBusy = acquireProjectLock(busyNoDirLock, "shared");
 
 		try {
-			// 2) 创建两个 worktree，并人为落地对应的 worktree 锁文件：drop 后立刻删除对应锁。
+			// 2) Create two worktrees and drop the matching worktree lock files by hand: after the drop the matching lock must vanish at once.
 			const wtDrop = wt.createWorktree({ root: dir, taskId: "t-drop-lock", owner: "w_core", department: "core" });
 			const dropLock = wt.worktreeLockFile(dir, "t-drop-lock");
 			writeFileSync(dropLock, "");
@@ -164,7 +164,7 @@ it("worktree：清理 checkout 时回收对应锁文件，prune 清扫历史陈�
 			expect(dropped.ok && !existsSync(wtDrop.path), `discardWorktree 应成功清理目录：${dropped.message}`).toBeTruthy();
 			expect(!existsSync(dropLock), `discardWorktree 完成后应回收锁文件：${dropLock}`).toBeTruthy();
 
-			// 3) 带 filter 的局部 prune（模拟部长只清本部门）不得越权清扫其他历史陈旧锁。
+			// 3) A filtered partial prune (simulating a manager cleaning only its own department) must not overreach and sweep other stale historical locks.
 			const wtDeptEmpty = wt.createWorktree({ root: dir, taskId: "t-dept-empty", owner: "w_core", department: "core" });
 			const deptLock = wt.worktreeLockFile(dir, "t-dept-empty");
 			writeFileSync(deptLock, "");
@@ -173,7 +173,7 @@ it("worktree：清理 checkout 时回收对应锁文件，prune 清扫历史陈�
 			expect(!existsSync(wtDeptEmpty.path) && !existsSync(deptLock), "局部 prune 应顺便回收本部门已删 worktree 的锁").toBeTruthy();
 			expect(existsSync(orphanLock), "局部 prune 不得清扫其他全局陈旧 worktree 锁").toBeTruthy();
 
-			// 4) 全局 prune 清扫孤儿陈旧锁，但必须保留在用/持锁/常驻锁/会话锁。
+			// 4) A global prune sweeps orphan stale locks but must keep in-use / held / resident / session locks.
 			const pruned = rt.pruneWorktrees({ pruneOrphanBranches: true });
 			expect(pruned.ok && pruned.prunedLocks.includes("worktree-old-orphan.sqlite"), `全局 prune 应回收历史陈旧锁：${JSON.stringify(pruned)}`).toBeTruthy();
 			expect(!existsSync(orphanLock), "历史陈旧 worktree 锁应被删除").toBeTruthy();
@@ -197,7 +197,7 @@ it("worktree：隔离目录内硬拦 git stash（含链式/选项/子 shell 变�
 		isIsolatedWorktreeDir,
 	} = __load4;
 
-	// 1) 所有应被拦截的 git stash 形态
+	// 1) Every git stash form that should be intercepted
 	const blocked = [
 		"git stash",
 		"git stash push -m 'wip'",
@@ -225,7 +225,7 @@ it("worktree：隔离目录内硬拦 git stash（含链式/选项/子 shell 变�
 		expect(containsGitStashCommand(cmd), `必须拦截 git stash 命令：${cmd}`).toBe(true);
 	}
 
-	// 2) 安全命令与仅在注释/字符串中出现 stash 的命令绝不误拦
+	// 2) Safe commands, and commands where stash only appears in a comment/string, must never be intercepted
 	const allowed = [
 		"git status",
 		"git diff",
@@ -243,7 +243,7 @@ it("worktree：隔离目录内硬拦 git stash（含链式/选项/子 shell 变�
 		expect(containsGitStashCommand(cmd), `不应误拦安全命令：${cmd}`).toBe(false);
 	}
 
-	// 3) 真实仓库主目录 vs 真实 git worktree 隔离目录判定 + tool_call 守卫行为
+	// 3) Real repo main dir vs real git worktree isolated dir verdict + tool_call guard behaviour
 	const dir = freshRepo("wt-stash-guard");
 	try {
 		expect(isIsolatedWorktreeDir(dir), "主仓库 .git 是目录，不应判为隔离 worktree").toBe(false);
@@ -277,12 +277,12 @@ interface PrunePayload {
 	message?: string;
 }
 
-/** 探针写出的结果文件（JSON）：父进程按 payload 断言，不靠退出码猜。 */
+/** The result file the probe writes (JSON): the parent asserts on the payload instead of guessing from the exit code. */
 const readJSON = <T>(file: string): T => JSON.parse(readFileSync(file, "utf8")) as T;
 
 it("worktree：prune 只回收它判过的那份占位，判完被换手的活占位一条都不许删（R-30）", async (ctx) => {
-	// 用 FIFO 当占位：prune 的判读会卡在 open/read 上，正好把「判完到动手」的窗口钉死，不靠 sleep 猜时序。
-	// 流程：子进程 open/read(FIFO) 堵住 → 父进程把占位路径换成一份活占位 → 再喂陈旧内容让判读返回。
+	// Use a FIFO as the placeholder: prune's read blocks on open/read, which pins the "decided to acted" window exactly, without guessing timing from a sleep.
+	// Flow: the child blocks in open/read(FIFO) -> the parent swaps the placeholder path for a live placeholder -> then feeds stale content to let the read return.
 	if (!hasMkfifo()) ctx.skip("没有 mkfifo，无法构造可暂停的占位");
 	const dir = freshRepo("wt-prune-seize");
 	const claim = claimPath(dir, "t-prune-seize");
@@ -293,13 +293,13 @@ it("worktree：prune 只回收它判过的那份占位，判完被换手的活�
 	const closed = probe.done;
 	let writer: number | undefined;
 	try {
-		// 给子进程时间卡进 read；此时占位还是一条没人写过的 FIFO。
+		// Give the child time to get stuck in read; at this point the placeholder is still a FIFO nobody has written to.
 		await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
 		writer = openSync(claim, "w");
-		// 判读还堵着：此刻把路径原子换成本进程的活占位（内容带活 pid），FIFO inode 仍被子进程握着。
+		// The read is still blocked: atomically swap the path for this process's live placeholder (content carries a live pid) while the child still holds the FIFO inode.
 		rmSync(claim, { force: true });
 		writeFileSync(claim, String(process.pid));
-		// 再喂陈旧内容：判读结果仍是「陈旧」，但路径上已经是别人的活占位了。
+		// Feed stale content again: the verdict is still "stale", but the path now holds someone else's live placeholder.
 		writeSync(writer, "999999" + String.fromCharCode(10));
 		closeSync(writer);
 		writer = undefined;
@@ -325,7 +325,7 @@ it("worktree：prune 夺权后确认搬走的不是判过的那份，必须原�
 		const deadPid = dying.pid;
 		await new Promise((resolve) => dying.on("close", resolve));
 		writeFileSync(claim, String(deadPid));
-		// 把「判完」到「rename 夺权」的窗口撑开，好让下面这次换手稳稳落在窗口里。
+		// Widen the window from "decided" to "rename takeover" so the next hand-off lands firmly inside it.
 		const probe = spawnPruneProbe(dir, outFile, { PI_STEWARD_TEST_PRUNE_DELAY_MS: "1200" });
 		const closed = probe.done;
 		await new Promise<void>((resolve) => setTimeout(() => resolve(), 500));
@@ -343,14 +343,14 @@ it("worktree：prune 夺权后确认搬走的不是判过的那份，必须原�
 });
 
 it("worktree：创建时自动投影安全只读 node_modules（真实目录 + 逐包/.bin 软链，跳过 .pnpm 元数据，不污染 git 状态，删除不伤主仓）", () => {
-	// 1) 已在 .gitignore 忽略 node_modules/ 的仓库：自动投影并保护主仓
+	// 1) A repo that already ignores node_modules/ in .gitignore: project automatically and protect the main repo
 	const dir = freshRepo("wt-nm-project");
 	try {
 		writeFileSync(join(dir, ".gitignore"), "node_modules/\n.pi/\n");
 		execFileSync("git", ["add", ".gitignore"], { cwd: dir });
 		execFileSync("git", ["commit", "-m", "ignore node_modules"], { cwd: dir, stdio: "ignore" });
 
-		// 构造仿真 pnpm 布局：.pnpm 真实包 + 顶层相对软链 + @scope 相对软链 + .bin 可执行入口 + 元数据文件 + 悬空断链
+		// Build a simulated pnpm layout: real packages under .pnpm + top-level relative symlinks + @scope relative symlinks + .bin executables + metadata files + a dangling link
 		const mainNm = join(dir, "node_modules");
 		const tsStore = join(mainNm, ".pnpm/typescript@5.9.3/node_modules/typescript");
 		const scopeStore = join(mainNm, ".pnpm/@scope+pkg@1.0.0/node_modules/@scope/pkg");
@@ -375,7 +375,7 @@ it("worktree：创建时自动投影安全只读 node_modules（真实目录 + �
 			expect(!lstatSync(join(wtNm, ".bin")).isSymbolicLink() && lstatSync(join(wtNm, ".bin")).isDirectory(), "worktree/node_modules/.bin 必须是真实目录").toBeTruthy();
 			expect(!lstatSync(join(wtNm, "@scope")).isSymbolicLink() && lstatSync(join(wtNm, "@scope")).isDirectory(), "worktree/node_modules/@scope 必须是真实目录").toBeTruthy();
 
-			// 顶层包、@scope 包与 .bin 入口可读且解析到主仓真身
+			// Top-level packages, @scope packages and .bin entries are readable and resolve to the real bodies in the main repo
 			expect(lstatSync(join(wtNm, "typescript")).isSymbolicLink(), "顶层包应按条目软链").toBeTruthy();
 			expect(readFileSync(join(wtNm, "typescript/index.js"), "utf8").includes("5.9.3"), "顶层包软链应解析到主仓真实包").toBeTruthy();
 			expect(lstatSync(join(wtNm, "@scope/pkg")).isSymbolicLink(), "@scope 包应按条目软链").toBeTruthy();
@@ -383,7 +383,7 @@ it("worktree：创建时自动投影安全只读 node_modules（真实目录 + �
 			expect(lstatSync(join(wtNm, ".bin/tsc")).isSymbolicLink(), ".bin 入口应按条目软链").toBeTruthy();
 			expect(readFileSync(join(wtNm, ".bin/tsc"), "utf8").includes("tsc-ok"), ".bin 入口软链应可读").toBeTruthy();
 
-			// .pnpm、.modules.yaml、.pnpm-workspace-state-v1.json 与悬空断链不得投影进 worktree
+			// .pnpm, .modules.yaml, .pnpm-workspace-state-v1.json and dangling links must never be projected into the worktree
 			expect(!existsSync(join(wtNm, ".pnpm")), "不得把 .pnpm 虚拟存储映射到 worktree").toBeTruthy();
 			expect(!existsSync(join(wtNm, ".modules.yaml")), "不得把 .modules.yaml 映射到 worktree").toBeTruthy();
 			expect(!existsSync(join(wtNm, ".pnpm-workspace-state-v1.json")), "不得把 .pnpm-workspace-state-v1.json 映射到 worktree").toBeTruthy();
@@ -395,18 +395,18 @@ it("worktree：创建时自动投影安全只读 node_modules（真实目录 + �
 			}
 			expect(!brokenExists, "主仓悬空断链不应被复制到 worktree").toBeTruthy();
 
-			// 不污染 git status 也不阻塞合并清理
+			// Does not pollute git status and does not block the merge cleanup
 			expect(wt.hasChanges(created), "投影后的 node_modules 不得造成 worktree 变脏").toBe(false);
 			const ignored = wt.ignoredArtifacts(created.path);
 			expect(ignored.ok && ignored.files.length === 0, `投影后的 node_modules 不得被当成未提交交付物：${JSON.stringify(ignored)}`).toBeTruthy();
 
-			// 删改 worktree 里的包软链，主仓必须丝毫无损
+			// Deleting or changing package symlinks inside the worktree must leave the main repo intact
 			rmSync(join(wtNm, "typescript"), { force: true });
 			rmSync(join(wtNm, "@scope/pkg"), { force: true });
 			expect(readlinkSync(join(mainNm, "typescript")), "删改 worktree 包软链绝不能影响主仓顶层软链").toBe(".pnpm/typescript@5.9.3/node_modules/typescript");
 			expect(readlinkSync(join(mainNm, "@scope/pkg")), "删改 worktree @scope 软链绝不能影响主仓 @scope 软链").toBe("../.pnpm/@scope+pkg@1.0.0/node_modules/@scope/pkg");
 
-			// 已有 node_modules 时再次调用投影必须原样跳过，删掉后可重新投影（兼容既有 worktree 复用）
+			// Calling projection again when node_modules already exists must skip as-is, and it can be re-projected after deletion (compatible with reusing existing worktrees)
 			expect(wt.projectWorktreeNodeModules(dir, created.path), "目标 node_modules 已存在时不得覆写").toBe(false);
 			rmSync(wtNm, { recursive: true, force: true });
 			expect(wt.projectWorktreeNodeModules(dir, created.path), "缺失 node_modules 的既有 worktree 复用时应可自动补投").toBe(true);
@@ -416,7 +416,7 @@ it("worktree：创建时自动投影安全只读 node_modules（真实目录 + �
 			expect(removed.ok, `删除带投影 node_modules 的 worktree 应成功：${removed.reason}`).toBeTruthy();
 		}
 
-		// worktree 删除后主仓 node_modules 与真身文件全部完好
+		// After the worktree is deleted the main repo's node_modules and the real bodies are all intact
 		expect(readFileSync(join(mainNm, "typescript/index.js"), "utf8").includes("5.9.3"), "删 worktree 后主仓 typescript 必须完好").toBeTruthy();
 		expect(readFileSync(join(mainNm, "@scope/pkg/index.js"), "utf8").includes("1.0.0"), "删 worktree 后主仓 @scope/pkg 必须完好").toBeTruthy();
 		expect(readFileSync(join(mainNm, ".bin/tsc"), "utf8").includes("tsc-ok"), "删 worktree 后主仓 .bin/tsc 必须完好").toBeTruthy();
@@ -424,7 +424,7 @@ it("worktree：创建时自动投影安全只读 node_modules（真实目录 + �
 		rmSync(dir, { recursive: true, force: true });
 	}
 
-	// 2) 未在 .gitignore 忽略 node_modules/ 的仓库：不得投影，防止出现未跟踪文件
+	// 2) A repo that does not ignore node_modules/ in .gitignore: do not project, to avoid untracked files
 	const plain = freshRepo("wt-nm-no-ignore");
 	try {
 		mkdirSync(join(plain, "node_modules/foo"), { recursive: true });
@@ -451,7 +451,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 		rewriteWorktreeBashEnv,
 	} = __load4;
 
-	// 1) 包管理器安装/改写依赖命令应被硬拦
+	// 1) Package-manager install / dependency-rewriting commands should be blocked outright
 	const blockedInstalls = [
 		"pnpm install",
 		"pnpm install --frozen-lockfile",
@@ -491,7 +491,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 		expect(containsWorktreeDepInstallCommand(cmd), `必须拦截依赖安装/改写命令：${cmd}`).toBe(true);
 	}
 
-	// 2) 安全脚本与只读命令绝不误拦
+	// 2) Safe scripts and read-only commands must never be intercepted
 	const allowedPkgCmds = [
 		"pnpm check",
 		"pnpm check:verbose",
@@ -523,7 +523,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 		expect(containsWorktreeDepInstallCommand(cmd), `不应误拦合法包管理器命令：${cmd}`).toBe(false);
 	}
 
-	// 3) 把 node_modules 或 .pnpm 整目录软链进当前工作树或 /tmp 校验目录都必须被硬拦，按单包逐项软链照常放行
+	// 3) Symlinking the whole node_modules or .pnpm into the current worktree or a /tmp verification dir must be blocked outright, while per-package symlinks still pass
 	const blockedSymlinks = [
 		"ln -s /repo/node_modules node_modules",
 		"ln -sfn /repo/node_modules ./node_modules",
@@ -557,7 +557,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 		expect(containsWorktreeNodeModulesSymlinkCommand(cmd), `不应误拦合法软链命令：${cmd}`).toBe(false);
 	}
 
-	// 4) 真实主仓 vs 隔离 worktree 的 tool_call 守卫与环境变量注入
+	// 4) tool_call guard and env-var injection for the real main repo vs an isolated worktree
 	const dir = freshRepo("wt-dep-guard");
 	try {
 		expect(checkWorktreeToolCall({ toolName: "bash", input: { command: "pnpm install" } }, dir), "主仓库内运行 pnpm install 不应被 worktree 守卫拦截").toBe(undefined);
@@ -575,7 +575,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 			);
 			expect(blockedLink?.block === true && blockedLink.reason === WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON, `隔离 worktree 内整目录 ln -s node_modules 必须被拦截：${JSON.stringify(blockedLink)}`).toBeTruthy();
 
-			// 隔离目录内的 pnpm check 放行，并自动注入 pnpm_config_verify_deps_before_run=false（幂等）
+			// pnpm check inside the isolated dir passes and gets pnpm_config_verify_deps_before_run=false injected automatically (idempotent)
 			const wtBash = { toolName: "bash", input: { command: "pnpm check" } };
 			expect(checkWorktreeToolCall(wtBash, created.path), "隔离 worktree 内 pnpm check 应放行").toBe(undefined);
 			expect(rewriteWorktreeBashEnv(wtBash, created.path), "隔离 worktree 内 bash 应注入 pnpm 环境变量").toBe(true);
@@ -586,7 +586,7 @@ it("worktree：隔离目录内硬拦包管理器写依赖与整目录 node_modul
 			expect(rewriteWorktreeBashEnv(wtPwsh, created.path), "隔离 worktree 内 powershell 也应注入环境变量").toBe(true);
 			expect(wtPwsh.args.command, `powershell 注入结果不符：${wtPwsh.args.command}`).toBe("$env:pnpm_config_verify_deps_before_run = 'false'\npnpm unit");
 
-			// 从主仓显式 cd 进入 steward worktree 时，同样阻断写依赖/软链并为 pnpm check 注入关闭自动重装变量
+			// Explicitly cd-ing from the main repo into a steward worktree likewise blocks dependency writes/symlinks and injects the no-auto-reinstall variable for pnpm check
 			const crossInstall = checkWorktreeToolCall(
 				{ toolName: "bash", input: { command: `cd ${created.path} && pnpm install` } },
 				dir,

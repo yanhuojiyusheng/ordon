@@ -20,13 +20,13 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from "nod
 import { join } from "node:path";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
-/** checkout 交接就绪信号里写出的内容（夹具 `_worktree-probes/checkout-holder.probe.ts` 约定）。 */
+/** What the checkout handoff ready signal writes (per the `_worktree-probes/checkout-holder.probe.ts` contract). */
 interface HolderReady {
 	taskId: string;
 	path: string;
 }
 
-/** `RackProcess.send` 收的是 `Record<string, unknown>`；本文件只关心 cwd 帧，这里按字段如实建模。 */
+/** `RackProcess.send` takes a `Record<string, unknown>`; this file only cares about the cwd frame, so it is modelled field by field. */
 interface CwdFrame {
 	type: string;
 	name: string;
@@ -36,27 +36,27 @@ interface CwdFrame {
 	up?: string;
 }
 
-/** `spawnFrame()` 产出的 cwd 帧就在 `Record<string, unknown>` 里，这里只做形状投影；字段缺失由用例断言暴露。 */
+/** The cwd frame `spawnFrame()` emits lives inside `Record<string, unknown>`; this only projects the shape, and a missing field is exposed by the case's assertion. */
 const asCwdFrame = (cmd: Record<string, unknown>): CwdFrame => cmd as unknown as CwdFrame;
 
-/** 只要最后一条消息的纯文本。 */
+/** Only the plain text of the last message. */
 const lastMessageText = async (request: import("node:http").IncomingMessage): Promise<string> =>
 	(await lastMessage(request)).text;
 
-/** 派活文本 → 该写进 who.txt 的标记（stub 模型只认这三种指令）。 */
+/** Dispatch text -> the marker to write into who.txt (the stub model only understands these three instructions). */
 const WRITE_TARGETS: Record<string, string> = { "write in worktree": "wt", "write in main": "main" };
 
-/** 落 sentinel.txt 的三种派活文本 → 工具调用 id（三种都用同一条写入刺激）。 */
+/** The three dispatch texts that land sentinel.txt -> tool call ids (all three use the same write stimulus). */
 const WRITE_SENTINEL_TARGETS: Record<string, string> = {
 	"write in worktree": "stale-wt",
 	"write after delete": "stale-after-delete",
 	"write after rebind": "rebind-wt",
 };
 
-/** 用例 6 的 stub 模型 id。 */
+/** The stub model id for case 6. */
 const STALE_PROBE_ID = "stale-dir-probe";
 
-/** `Promise.withResolvers` 的手写替代（tsconfig 的 lib 不含 es2024）。 */
+/** A hand-written stand-in for `Promise.withResolvers` (tsconfig's lib lacks es2024). */
 const withResolvers = <T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason?: unknown) => void } => {
 	let resolve!: (value: T) => void;
 	let reject!: (reason?: unknown) => void;
@@ -84,7 +84,7 @@ it("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离�
 			holder.child.kill();
 			await holder.exited;
 		} else {
-			// 冻住 rack 再杀前台，rack 才会在前台退出后继续持有 checkout；「仍在使用」的断言单列在下面一条 check 里。
+			// Freeze the rack and then kill the front end, so the rack keeps holding the checkout after the front end exits; the "still in use" assertion is a separate check right below.
 			process.kill(rackPid, "SIGSTOP");
 			frozenRack = rackPid;
 			holder.child.kill("SIGKILL");
@@ -103,16 +103,16 @@ it("worktree：其他前台不能清理运行中或尚未退出 rack 的隔离�
 		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
 		await holder.exited;
 		if (frozenRack) {
-			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
+			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack has exited */ }
 		}
 		reviewer.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
-	// 看门狗必须长于整段夹具预算：预算耗尽要让本用例自己抛出带 pid/stderr 的精确诊断，
-	// 不能被默认 60s 看门狗抢先截成「用例超时」，把夹具启动慢伪装成死循环。
+	// The watchdog must exceed the whole fixture budget: when the budget runs out the case itself must throw a precise diagnostic with pid/stderr,
+	// not be cut off by the default 60s watchdog as a vague "test timed out" that disguises a slow fixture start as an infinite loop.
 });
 
-// win32 没有 SIGSTOP：造不出「前台已被杀、rack 还活着持有 checkout」的现场，只能显式跳过而不是冒充 PASS。
+// win32 has no SIGSTOP, so the "front end killed, rack still holding the checkout" scene cannot be produced: skip explicitly rather than fake a PASS.
 it("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32 无 SIGSTOP）", async (ctx) => {
 	if (process.platform === "win32") ctx.skip("win32 没有 SIGSTOP，造不出前台已退出而 rack 仍存活的现场");
 	const dir = freshRepo("wt-process-exit");
@@ -135,7 +135,7 @@ it("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32
 		if (holder.child.exitCode === null && holder.child.signalCode === null) holder.child.kill();
 		await holder.exited;
 		if (frozenRack) {
-			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack 已退出 */ }
+			try { process.kill(frozenRack, "SIGCONT"); } catch { /* rack has exited */ }
 		}
 		reviewer.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -145,22 +145,22 @@ it("worktree：前台退出后，尚未退出的 rack 仍占着 checkout（win32
 it("worktree：等不到期望信号时报精确超时诊断，且看门狗不会抢先截成「用例超时」（握手门）", async () => {
 	expect(RACK_FIXTURE_WATCHDOG_MS, `看门狗必须长于夹具预算，否则诊断会被截断：watchdog=${RACK_FIXTURE_WATCHDOG_MS}ms budget=${RACK_FIXTURE_BUDGET_MS}ms`).toBeGreaterThan(RACK_FIXTURE_BUDGET_MS);
 	const dir = freshRepo("wt-signal-blocked");
-	// 确定性：ready 等够预算，但**故意不写 startRack**，子进程就永远到不了 ensureMember，
-	// rackReady 无论机器多快都写不出来——不是赌「机器慢到超时」。
+	// Determinism: ready waits out the budget but deliberately never writes startRack, so the child never reaches ensureMember and
+	// rackReady cannot be written no matter how fast the machine is -- it is not betting on "the machine being slow enough".
 	const holder = await spawnCheckoutHolder(dir);
-	// 诊断文案宣称带 stderr 尾行：stdin 忽略、stderr 必须是 pipe 且被转发，
-	// 否则 child.stderr 为 null，诊断永远只写「子进程 stderr 为空」——宣称与实际不符。
+	// The diagnostic copy claims to carry the stderr tail: stdin is ignored, stderr must be a pipe and be forwarded,
+	// otherwise child.stderr is null and the diagnostic only ever writes "child stderr is empty" -- a claim that does not match reality.
 	const stderr = holder.child.stderr;
 	expect(stderr, "holder 的 stderr 必须是 pipe，诊断才真能取到内容").not.toBe(null);
 	expect(stderr?.listenerCount("data"), "holder 的 stderr 要有转发监听，否则内容既不进诊断也不再可见").toBeGreaterThan(0);
-	// 清理前先采集存在性，清理后只断言这些常量（断言不跑在已被删掉的目录上）。
+	// Collect existence before the cleanup and assert only those constants afterwards (assertions never run against deleted dirs).
 	let readyWritten = false;
 	let rackReadyWritten = false;
 	let error: unknown;
 	try {
 		await waitForHolderFile(holder, holder.ready, "checkout 交接就绪信号（worktree-owner-ready）");
 		readyWritten = existsSync(holder.ready);
-		// 这段等待是测试自己给的短预算（不依赖整段夹具预算），只为验证诊断形状。
+		// This wait is the test's own short budget (independent of the whole fixture budget) and only verifies the diagnostic shape.
 		await waitForChildFile(holder.rackReady, holder.child, {
 			timeoutMs: 1_200,
 			label: "rack 就绪信号（worktree-rack-ready）",
@@ -174,8 +174,8 @@ it("worktree：等不到期望信号时报精确超时诊断，且看门狗不�
 		rmSync(dir, { recursive: true, force: true });
 	}
 	const message = error instanceof Error ? error.message : error ? String(error) : "";
-	// 关键性质：失败必须来自「等不到那个被故意堵住的信号」，且带标签/预期文件/子进程现场，
-	// 而不是被用例级看门狗截成不知所云的「用例超时」。
+	// Key property: the failure must come from "never getting that deliberately blocked signal" and carry the label/expected file/child scene,
+	// instead of being cut off by the case-level watchdog as an incomprehensible "test timed out".
 	expect(readyWritten, "ready 应已写出（子进程确实跑起来了）").toBeTruthy();
 	expect(error, "故意不写 startRack 时，等 rackReady 必须超时报错").toBeTruthy();
 	expect(/等 rack 就绪信号（worktree-rack-ready） 超时（/.test(message), `诊断该带标签与预算，实际：${message}`).toBeTruthy();
@@ -189,16 +189,16 @@ it("worktree：换目录走 cwd 帧（不靠重复 spawn），会话真的被重
 	const { RackProcess } = hostModule;
 	const dir = freshRepo("wt-cwd");
 	const rack = new RackProcess("rack-test", dir);
-	// 不起子进程：把 send 换成记录器，只看它发什么帧。
+	// No child process: replace send with a recorder and only look at the frames it would emit.
 	const frames: CwdFrame[] = [];
 	rack.send = async (cmd) => {
 		frames.push(asCwdFrame(cmd));
 		return { ok: true };
 	};
-	// 还没 spawn 的成员：只记 Map，不发帧（等真正 spawn 时再带上目录）。
+	// A member that has not spawned yet: only recorded in the Map, no frame sent (the dir is attached when it really spawns).
 	await rack.setDir("w1", join(dir, "wt-a"));
 	expect(frames.length, `没 spawn 过就不该发 cwd 帧：${JSON.stringify(frames)}`).toBe(0);
-	// 端口：伪造「已 spawn」的内部状态（真实路径由下面的子进程用例覆盖）。
+	// The port: fake the internal "already spawned" state (the real path is covered by the child-process cases below).
 	rackInternals(rack).spawned.add("w1");
 	rack.rememberSession("w1", join(dir, "s.json"));
 	rack.rememberRole("w1", "worker", "你是工人", { codename: "阿一", up: "阿管" });
@@ -267,7 +267,7 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		await rack.setDir("w1", wt);
 		await rack.spawnMember("w1");
-		// 先在隔离目录写入，文件不能落到主目录。
+		// Write into the isolated dir first: the file must not land in the main dir.
 		await rack.send({ type: "prompt", name: "w1", text: "write in worktree" }, 10_000);
 		const firstRequest = events.indexOf("request_start");
 		const firstTool = events.indexOf("tool_start");
@@ -276,7 +276,7 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 		expect(events.indexOf("request_end") > firstRequest && events.indexOf("request_end") < firstTool, "助手消息结束后先关闭模型请求，再执行工具").toBeTruthy();
 		expect(existsSync(join(wt, "who.txt")), "成员应当落在 worktree 里").toBeTruthy();
 		expect(!existsSync(join(dir, "who.txt")), "不该写进主目录").toBeTruthy();
-		// 2. 复位：同一成员换回主目录，会话被重建（不是继续用旧目录）。
+		// 2. Reset: the same member moves back to the main dir and the session is rebuilt (not reused with the old dir).
 		await rack.setDir("w1", undefined);
 		home = true;
 		await rack.send({ type: "prompt", name: "w1", text: "write in main", streaming: "followUp" }, 10_000);
@@ -288,7 +288,7 @@ it("worktree：真 rack 里换目录后，成员在隔离目录写、复位后�
 		}
 		expect(homeStates.some(([kind, state]) => kind === "agent_start" && state === "running"), "后台 followUp 应在首包前显示工作").toBeTruthy();
 		expect(homeStates.some(([kind, state]) => kind === "tool_start" && state === "running") && tracker.get("w1")?.state === "idle", "跟随实际工具和会话结算显示运行或空闲").toBeTruthy();
-		// rack 侧真的把会话挪了目录（不只是宿主记了个 Map）。
+		// The rack really moved the session dir (not just recorded a Map on the host side).
 		const status = await rack.send({ type: "status", name: "w1" }, 30_000);
 		expect(status?.busy, "换目录后会话应当还活着、并且空闲").toBe(false);
 		expect(existsSync(join(dir, "who.txt")), "复位后应当写回主目录").toBeTruthy();
@@ -314,7 +314,7 @@ it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目�
 	mkdirSync(agentDir);
 	const sessionsDir = join(dir, "sessions");
 	mkdirSync(sessionsDir, { recursive: true });
-	/** 本 stub 侧记录到的每次工具回包文本（用于断言「拒绝发生在任何工具执行之前」）。 */
+	/** Every tool reply text recorded on this stub side (used to assert that the refusal happens before any tool runs). */
 	const toolResults: string[] = [];
 	const lastUserWrite = (text: string): Record<string, unknown> | undefined =>
 		WRITE_SENTINEL_TARGETS[text] ? { tool_calls: [{ index: 0, id: WRITE_SENTINEL_TARGETS[text], type: "function", function: {
@@ -356,17 +356,17 @@ it("worktree：真实 rack 删除隔离目录后再派活，拒绝回落主目�
 		const first = await pool.runTask("w1", "write in worktree", 20_000);
 		expect(first.status === "done" && readFileSync(join(wt, "sentinel.txt"), "utf8").trim() === "wt", `前置：首轮必须真在隔离目录写成功：${JSON.stringify(first)}`).toBeTruthy();
 		rmSync(wt, { recursive: true, force: true });
-		// 登记目录被删后不得再起会话：不拦就会落回根主目录（root 主分支）直接改代码，验收时才暴露。
+		// No session may start once the registered dir is gone: without the block it would fall back to the root main dir (root main branch) and edit code there, only to be exposed at review time.
 		const refusal: unknown = await pool.runTask("w1", "write after delete", 20_000).catch((error: unknown) => error);
-		// 拒绝意味着第二条提示根本没进 rack：同一 sentinel 的写入刺激不会落到根目录。旧回落若回归，这里先是根目录多出 sentinel.txt。
+		// The refusal means the second prompt never reached the rack at all: the same sentinel write stimulus will not land in the root dir. If the old fallback regressed, sentinel.txt would appear in the root dir first.
 		expect(!existsSync(join(dir, "sentinel.txt")), `失效目录后不得回落到主目录执行：${toolResults.join("\n---\n")}`).toBeTruthy();
 		if (!(refusal instanceof Error)) throw new Error(`删除目录后派活必须被拒绝：${JSON.stringify(refusal)}`);
 		expect(refusal.message.includes(wt) && refusal.message.includes("refusing to fall back"), `拒绝原因必须点名失效目录：${refusal.message}`).toBeTruthy();
 		expect(toolErrors.length, `失联目录不得先跑起会话再报 cwd 失效：${toolResults.join("\n---\n")}`).toBe(0);
-		// 拒绝发生在派活前：整轮只应有首轮那一次工具执行，不得再跑任何工具。
+		// The refusal happens before dispatch: only the first round's single tool execution should happen, and no further tool may run.
 		expect(toolResults.length, `失联目录后不得再执行任何工具：${toolResults.join("\n---\n")}`).toBe(1);
 		expect(warnings.some((message) => message.includes(wt) && message.includes("refusing to fall back to the project root")), `失效目录必须明确告警：${JSON.stringify(warnings)}`).toBeTruthy();
-		// 重建并重新登记同一路径后必须恢复正常派活（不靠回落到主目录）。
+		// After rebuilding and re-registering the same path, dispatching must work again (without falling back to the main dir).
 		mkdirSync(wt, { recursive: true });
 		await pool.setMemberDir("w1", wt);
 		const reborn = await pool.runTask("w1", "write after rebind", 20_000);
