@@ -1,20 +1,20 @@
 /**
- * 界面语言基建：语言标记与双语文本的最小零依赖实现。
+ * UI language infrastructure: the minimal zero-dependency implementation of language tags and bilingual text.
  *
- * 只放类型与纯函数，不引入 node 内置或第三方依赖 —— 会被 rack 的
- * `--experimental-strip-types` 直跑链以 type-only 方式引用。
+ * Only types and pure functions live here; no node built-ins or third-party dependencies — the rack
+ * `--experimental-strip-types` direct-run chain refers to this module type-only.
  */
 
-/** 团队界面语言：`en`（默认）或 `zh`。 */
+/** Team UI language: `en` (default) or `zh`. */
 export type StewardLanguage = "en" | "zh";
 
-/** 一份文案的中英两版，`pickLang` 按语言挑选。 */
+/** The English and Chinese versions of one copy; `pickLang` selects by language. */
 export interface BilingualText {
 	readonly en: string;
 	readonly zh: string;
 }
 
-/** 按语言挑文案：`zh` 用中文，其余（含未配置）一律用英文。 */
+/** Pick copy by language: `zh` uses Chinese, everything else (including unset) uses English. */
 export function pickLang(lang: StewardLanguage | undefined, text: BilingualText): string {
 	return lang === "zh" ? text.zh : text.en;
 }

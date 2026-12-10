@@ -4,21 +4,22 @@ import { join, resolve, sep } from "node:path";
 import { acquireProjectLock } from "./lock.js";
 import { STEWARD_LOCK_DIR } from "./paths.js";
 
-/** 默认超过 30 分钟没有任何文件改动才允许清理的闲置阈值。 */
+/** Default idle threshold: a directory may be cleaned only after 30 minutes without any file change. */
 export const DEFAULT_STALE_TMP_MS = 30 * 60 * 1000;
 /**
- * 归属标记文件名。写到目录里的这份 JSON 才是「属于本项目」的唯一凭据：
- * 只靠目录名前缀会把别的程序/用户恰好叫 `steward-unrelated-project` 的目录当成自家产物删掉。
+ * Ownership marker file name. The JSON written into the directory is the only proof that it "belongs to this project":
+ * relying on the name prefix alone would delete a foreign program's or user's directory that merely happens to be called
+ * `steward-unrelated-project`.
  */
 export const MANAGED_TMP_MARKER = ".steward-tmp-owner.json";
-/** 目录名前缀仅作廉价的扫描预筛，是否可清理一律由标记文件决定。 */
+/** The name prefix is only a cheap scan prefilter; whether something may be cleaned is always decided by the marker file. */
 export const MANAGED_TMP_PREFIXES = ["steward-", "pi-steward-"] as const;
 
 const DEFAULT_MAX_DELETE = 200;
 const DEFAULT_MAX_DURATION_MS = 100;
 const STALE_SCAN_MAX_DEPTH = 4;
 const STALE_SCAN_BUDGET = 200;
-/** 归属标记只可能是几十字节的 JSON；超过这个体积按非本标记处理，不读入内存。 */
+/** The ownership marker is at most a few dozen bytes of JSON; anything larger is not ours and is never read into memory. */
 const MAX_MARKER_BYTES = 4096;
 
 interface TempOwnerMarker {
@@ -29,19 +30,19 @@ interface TempOwnerMarker {
 }
 
 export interface SweepStaleTempOptions {
-	/** 要扫描的临时目录根（默认为系统 `tmpdir()`）。 */
+	/** Temp directory root to scan (defaults to the system `tmpdir()`). */
 	baseDir?: string;
-	/** 目录（含内部嵌套文件）距今未改动阈值毫秒数（默认 30 分钟）。 */
+	/** Milliseconds without changes (including nested files) before a directory counts as stale (default 30 minutes). */
 	maxAgeMs?: number;
-	/** 当前时间戳覆写（测试用）。 */
+	/** Override for the current timestamp (tests). */
 	now?: number;
-	/** 额外排除路径列表（会自动包含 `process.cwd()` 及其祖先/子路径保护）。 */
+	/** Extra excluded paths (always includes `process.cwd()` and its ancestor/descendant protection). */
 	exclude?: readonly string[];
-	/** 单次清扫最多删除的目录数量上限（默认 200）。 */
+	/** Max number of directories removed per sweep (default 200). */
 	maxDelete?: number;
-	/** 单次清扫耗时预算毫秒数（默认 100ms），超预算即停以免阻塞事件循环。 */
+	/** Time budget in milliseconds per sweep (default 100ms); the sweep stops once exceeded to avoid blocking the event loop. */
 	maxDurationMs?: number;
-	/** 允许处理的目录名前缀（默认 `MANAGED_TMP_PREFIXES`），仅用于预筛。 */
+	/** Directory-name prefixes to consider (default `MANAGED_TMP_PREFIXES`), used only as a prefilter. */
 	prefixes?: readonly string[];
 }
 
@@ -50,7 +51,7 @@ export interface SweepStaleTempResult {
 	skippedActive: number;
 	skippedLocked: number;
 	skippedBudget: number;
-	/** 前缀相符但没有归属标记：绝不清理。 */
+	/** Prefix matched but no ownership marker: never cleaned. */
 	skippedUnowned: number;
 	errors: number;
 }
@@ -65,7 +66,7 @@ function isExcludedPath(candidate: string, excludedResolved: readonly string[]):
 	return false;
 }
 
-/** 写入归属标记；只有带标记的临时目录才会被自动清理。 */
+/** Write the ownership marker; only marked temp directories are ever swept automatically. */
 export function markManagedTempDir(dir: string): void {
 	const marker: TempOwnerMarker = {
 		version: 1,
@@ -81,11 +82,12 @@ export function markManagedTempDir(dir: string): void {
 }
 
 /**
- * 读出合法归属标记的**原始字节**；不是本项目产物时返回 `null`。
+ * Read the **raw bytes** of a valid ownership marker; returns `null` when this is not one of our artifacts.
  *
- * 保留原始字节是为了在 `rmSync` 中途失败时原样复原：某些运行时（Node 22）的递归删除会
- * 先删掉标记、再撞上 0500 子目录抛 EACCES，目录还在却没标记，下一轮就会被当成
- * 「无主残留」永久滞留。复原必须写回原字节，不能拿当前进程新建的标记覆盖 `createdAt`/`pid`。
+ * The raw bytes are kept so they can be restored verbatim when `rmSync` fails midway: on some runtimes (Node 22)
+ * recursive delete removes the marker first and then hits a 0500 subdirectory with EACCES, leaving the directory
+ * without a marker, which the next sweep would treat as an unowned leftover and keep forever. Restoration must write
+ * back the original bytes; a marker created by the current process would overwrite `createdAt`/`pid`.
  */
 function readManagedMarker(dir: string): string | null {
 	const markerPath = join(dir, MANAGED_TMP_MARKER);
@@ -102,8 +104,9 @@ function readManagedMarker(dir: string): string | null {
 }
 
 /**
- * `rmSync` 半途失败后，若目录仍在而标记已被删掉，就把原标记字节静默写回。
- * 标记还在（有的运行时先删子项、标记留到最后）则什么都不做；任何失败一律吞掉。
+ * After `rmSync` fails midway, silently write the original marker bytes back when the directory still exists but the
+ * marker was removed. Do nothing when the marker is still there (some runtimes delete children first and the marker
+ * last); every failure is swallowed.
  */
 function restoreManagedMarker(dir: string, raw: string): void {
 	const target = join(dir, MANAGED_TMP_MARKER);
@@ -111,24 +114,25 @@ function restoreManagedMarker(dir: string, raw: string): void {
 		lstatSync(target);
 		return;
 	} catch (error) {
-		// 只有确认标记确实缺失（ENOENT）才复原；目录本身无权访问（EACCES）时无需瞎写。
+		// Only restore when the marker is really missing (ENOENT); when the directory itself is inaccessible (EACCES)
+		// there is no point in blind writes.
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
 	}
 	const tmp = `${target}.restore.${process.pid}.tmp`;
 	try {
-		// 写临时文件再 rename，避免留下只写了一半的标记；内容原样，不改 pid/createdAt。
+		// Write a temp file then rename, so a half-written marker never remains; content is byte-identical, pid/createdAt untouched.
 		writeFileSync(tmp, raw, "utf8");
 		renameSync(tmp, target);
 	} catch {
 		try {
 			rmSync(tmp, { force: true });
 		} catch {
-			// 残留临时文件无归属标记，下一轮清扫也不会误删，无需上报。
+			// A leftover temp file has no ownership marker, so the next sweep will not delete it either; no need to report.
 		}
 	}
 }
 
-/** 目录里是否有任何条目（不递归）。用于扫描深度到顶时的保守判定。 */
+/** Whether the directory has any entry (non-recursive). Used for the conservative check when the scan depth limit is reached. */
 function hasAnyEntry(dir: string): boolean {
 	try {
 		return readdirSync(dir).length > 0;
@@ -138,9 +142,10 @@ function hasAnyEntry(dir: string): boolean {
 }
 
 /**
- * 递归检查目录及其内部子项是否在最近一段时间内有过改动。
- * 只要任意嵌套文件/子目录在 `cutoffMs` 之后修改过、超出预算或遇到权限错误，一律保守返回 `false`（不删除）；
- * 扫描到深度上限后仍存在子目录时无法确认更深处没有新写入，同样保守保留。
+ * Recursively check whether the directory or any nested entry changed recently.
+ * As soon as any nested file/subdirectory was modified after `cutoffMs`, the budget is exceeded or a permission error
+ * occurs, it conservatively returns `false` (keep); when the depth limit is reached and subdirectories remain, deeper
+ * writes cannot be ruled out, so the directory is kept as well.
  */
 function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 	let rootStat: ReturnType<typeof lstatSync>;
@@ -174,7 +179,8 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 			}
 			if (st.mtimeMs > cutoffMs) return false;
 			if (st.isDirectory() && !st.isSymbolicLink()) {
-				// 到深度上限后不再递归：只要还有子目录/内容，就无法证明深处没有新写入 → 保留。
+				// Stop recursing at the depth limit: while any subdirectory/content remains, recent writes deeper down cannot
+				// be disproved → keep.
 				if (current.depth + 1 >= STALE_SCAN_MAX_DEPTH) {
 					if (hasAnyEntry(child)) return false;
 					continue;
@@ -186,7 +192,7 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 	return true;
 }
 
-/** 探测目录下是否存在被存活进程持有的 steward SQLite 文件锁。 */
+/** Detect whether the directory holds a steward SQLite file lock held by a live process. */
 function hasActiveStewardLock(dir: string): boolean {
 	const lockDir = join(dir, STEWARD_LOCK_DIR);
 	let entries: string[];
@@ -194,7 +200,8 @@ function hasActiveStewardLock(dir: string): boolean {
 		entries = readdirSync(lockDir);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
-		// 锁目录不存在时说明无锁；其它权限/IO 异常保守按有锁处理，跳过清理。
+		// A missing lock directory means no locks; other permission/IO errors are conservatively treated as locked and
+		// skip cleanup.
 		return code !== "ENOENT";
 	}
 	for (const name of entries) {
@@ -211,12 +218,14 @@ function hasActiveStewardLock(dir: string): boolean {
 }
 
 /**
- * 安全延迟清理闲置临时目录：
- * - 只处理一级真实目录（忽略符号链接），且必须带本项目的归属标记（`MANAGED_TMP_MARKER`）：
- *   目录名前缀仅是预筛，绝不单独作为归属凭据（否则会误删同名无关目录）；
- * - 排除 `process.cwd()` 与调用方 `exclude`（含祖先/子路径）；
- * - 深度检查最近 `maxAgeMs`（默认 30 分钟）内无写入（扫描超出深度上限时按「无法确认即保留」）且无活跃 `.pi/steward-locks/*.sqlite` 锁后才删除；
- * - 受数量与耗时预算约束，任何异常绝不向外抛错。
+ * Safely defer cleaning idle temp directories:
+ * - only real first-level directories (symlinks ignored) carrying this project's ownership marker (`MANAGED_TMP_MARKER`)
+ *   are handled; the name prefix is only a prefilter and never proof of ownership (otherwise unrelated same-named
+ *   directories would be deleted);
+ * - `process.cwd()` and the caller's `exclude` are excluded (including ancestors/descendants);
+ * - a directory is deleted only after a deep check finds no writes within the last `maxAgeMs` (default 30 minutes)
+ *   (when the scan exceeds the depth limit, "cannot confirm" means keep) and no active `.pi/steward-locks/*.sqlite` lock;
+ * - bounded by count and time budgets; exceptions are never thrown outward.
  */
 export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepStaleTempResult {
 	const result: SweepStaleTempResult = {
@@ -265,14 +274,15 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 		}
 		if (st.isSymbolicLink() || !st.isDirectory()) continue;
 
-		// 预算先于读标记：同名前缀目录再多，也不能在归属判定上花掉超过预算的 IO。
+		// Budget before reading the marker: however many same-prefixed directories exist, ownership checks must not spend
+		// more IO than the budget allows.
 		if (result.removed.length >= maxDelete || performance.now() - startedAt >= maxDurationMs) {
 			result.skippedBudget += 1;
 			break;
 		}
 
-		// 归属标记是硬门槛：没有它就不是本项目的临时产物，绝不删除。
-		// 顺手留下原始字节：删除半途失败时要用它原样复原。
+		// The ownership marker is a hard gate: without it this is not one of our temp artifacts, never delete.
+		// Keep the raw bytes as well: they are needed to restore the marker verbatim if deletion fails midway.
 		const markerBytes = readManagedMarker(fullPath);
 		if (markerBytes === null) {
 			result.skippedUnowned += 1;
@@ -299,8 +309,9 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 			result.removed.push(fullPath);
 		} catch {
 			result.errors += 1;
-			// 递归删除可能先删掉标记、再撞上 0500 子目录抛 EACCES（Node 22 实测如此）：
-			// 目录还在却没有标记，下一轮就会被误判为无主残留而永久滞留。原样复原标记。
+			// Recursive delete may remove the marker first and then hit a 0500 subdirectory with EACCES (observed on Node
+			// 22): the directory remains without a marker and the next sweep would misread it as an unowned leftover that
+			// stays forever. Restore the marker verbatim.
 			restoreManagedMarker(fullPath, markerBytes);
 		}
 	}
@@ -308,28 +319,28 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 	return result;
 }
 
-/** 项目 `.pi/steward/tmp/` 过期清扫默认 TTL：24 小时。 */
+/** Default TTL for stale entries in the project `.pi/steward/tmp/`: 24 hours. */
 export const DEFAULT_PROJECT_TMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** 项目 `.pi/steward/tmp/` 体积兜底上限：200 MiB。 */
+/** Fallback size cap for the project `.pi/steward/tmp/`: 200 MiB. */
 export const DEFAULT_PROJECT_TMP_MAX_BYTES = 200 * 1024 * 1024;
-/** 体积淘汰时的活跃保护窗口：最近 1 小时内有改动的条目绝不提前淘汰。 */
+/** Active-protection window during size eviction: entries changed within the last hour are never evicted early. */
 export const DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS = 60 * 60 * 1000;
 
 const PROJECT_TMP_SCAN_MAX_DEPTH = 6;
 const PROJECT_TMP_SCAN_NODE_BUDGET = 500;
 
 export interface SweepProjectTmpOptions {
-	/** 超过该毫秒数未改动的条目按 TTL 清理（默认 24 小时）。 */
+	/** Entries not changed for this many milliseconds are removed by TTL (default 24 hours). */
 	maxAgeMs?: number;
-	/** 剩余总占用超过该字节数时按最旧 mtime 淘汰超保护窗条目（默认 200 MiB，0 表示关闭体积淘汰）。 */
+	/** When remaining usage exceeds this byte count, evict entries older than the active-protection window by oldest mtime (default 200 MiB; 0 disables size eviction). */
 	maxBytes?: number;
-	/** 体积淘汰时的活跃保护窗口（默认 1 小时）。 */
+	/** Active-protection window during size eviction (default 1 hour). */
 	activeProtectMs?: number;
-	/** 当前时间戳覆写（单测用）。 */
+	/** Override for the current timestamp (tests). */
 	now?: number;
-	/** 单次最多删除条目数（默认 200）。 */
+	/** Max entries removed per sweep (default 200). */
 	maxDelete?: number;
-	/** 单次清扫耗时预算毫秒数（默认 100ms）。 */
+	/** Time budget in milliseconds per sweep (default 100ms). */
 	maxDurationMs?: number;
 }
 
@@ -372,14 +383,14 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 		try {
 			names = readdirSync(current.dir);
 		} catch {
-			// 目录不可读时保守视为活跃，避免误删。
+			// When the directory is unreadable, conservatively treat it as active to avoid deleting it by mistake.
 			latestMtimeMs = Number.POSITIVE_INFINITY;
 			continue;
 		}
 		for (const name of names) {
 			scanned += 1;
 			if (scanned > PROJECT_TMP_SCAN_NODE_BUDGET) {
-				// 超大子树不继续深挖，按已观测到的最新 mtime 与累计体积估算。
+				// Do not dig further into a huge subtree; estimate from the latest observed mtime and the accumulated size.
 				return { path: entryPath, latestMtimeMs, bytes };
 			}
 			const child = join(current.dir, name);
@@ -404,10 +415,12 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 }
 
 /**
- * 后台清扫项目共享临时目录 `.pi/steward/tmp/`：
- * 1. 先按 TTL（默认 24h）删除超过闲置阈值的一级文件/子目录（递归检查内部最新 mtime，绝不误删在用日志）；
- * 2. 若剩余体积仍超上限（默认 200 MiB），按最旧 mtime 淘汰超活跃保护窗（默认 1h）的条目；
- * 3. `lstat` 不跟随符号链接，并受条数与 100ms 耗时预算保护。
+ * Background sweep of the project-shared temp directory `.pi/steward/tmp/`:
+ * 1. first delete first-level files/subdirectories idle beyond the TTL (default 24h, checking the latest nested mtime
+ *    recursively, never deleting in-use logs by mistake);
+ * 2. when the remaining size is still over the cap (default 200 MiB), evict entries older than the active-protection
+ *    window (default 1h) by oldest mtime;
+ * 3. `lstat` never follows symlinks, and the sweep is guarded by entry-count and 100ms time budgets.
  */
 export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptions = {}): SweepProjectTmpResult {
 	const result: SweepProjectTmpResult = {
@@ -503,7 +516,7 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 	return result;
 }
 
-/** 手动清空项目共享临时目录 `.pi/steward/tmp/` 内全部条目（保留 `tmp/` 空目录本身，不跟符号链接）。 */
+/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). */
 export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
 	const out = { removed: [] as string[], freedBytes: 0, errors: 0 };
 	let dirStat: ReturnType<typeof lstatSync>;

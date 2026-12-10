@@ -15,7 +15,7 @@ import { globalConfigPath, type StewardPaths } from "./paths.js";
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
 const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
 
-/** 配置读取失败时抛出，消息里带上出问题的路径，方便定位。 */
+/** Thrown when config reading fails; the message carries the offending path for easier diagnosis. */
 export class ConfigError extends Error {
 	readonly path: string;
 
@@ -30,7 +30,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** 读取并解析单个 JSON 配置文件；文件不存在返回 undefined，JSON 损坏或非对象抛 ConfigError。 */
+/** Read and parse a single JSON config file; returns undefined when missing, throws ConfigError on bad JSON or a non-object. */
 function readRawConfigFile(path: string): Record<string, unknown> | undefined {
 	let text: string;
 	try {
@@ -51,10 +51,11 @@ function readRawConfigFile(path: string): Record<string, unknown> | undefined {
 }
 
 /**
- * 合并用户级全局配置与项目级配置（项目覆盖全局）：
- * - 标量字段按项目优先；
- * - `roleModels` / `roleThinking` 按角色合并：项目侧显式传 `""` 或 `null` 可清除全局对应角色覆盖；
- *   类型或枚举非法（如 `false`、无效思考强度）不覆盖，保留上一层已合并的有效值。
+ * Merge the user-level global config with the project-level config (project overrides global):
+ * - scalar fields prefer the project value;
+ * - `roleModels` / `roleThinking` merge per role: the project side can clear a global role override with an explicit `""`
+ *   or `null`; illegal types or enum values (e.g. `false`, an invalid thinking level) do not override and keep the
+ *   effective value already merged from the previous layer.
  */
 export function mergeRawConfigs(
 	globalRaw: Record<string, unknown> | undefined,
@@ -79,7 +80,7 @@ export function mergeRawConfigs(
 				} else if (isModelMap ? typeof value === "string" : isThinkingLevel(value)) {
 					combined[entryKey] = value;
 				}
-				// 其它非法类型/枚举不覆盖：保留 combined 里上一层的有效值（没有就保持缺失）。
+				// Other illegal types/enums do not override: keep the previous layer's effective value (stay missing if none).
 			}
 		}
 		merged[key] = combined;
@@ -114,7 +115,7 @@ export function mergeRawConfigs(
 			) {
 				combinedMc.maxTokens = Math.floor(value);
 			}
-			// 其它非法类型/越界值不覆盖：保留上一层有效值。
+			// Other illegal types/out-of-range values do not override: keep the previous layer's effective value.
 		}
 		merged.memberCompaction = combinedMc;
 	}
@@ -122,10 +123,11 @@ export function mergeRawConfigs(
 }
 
 /**
- * 从任意对象里挑出合法的配置字段，缺失或类型不符的一律回退到基线（默认 DEFAULT_CONFIG）。
+ * Pick legal config fields from an arbitrary object; missing or mistyped fields all fall back to the baseline (default
+ * DEFAULT_CONFIG).
  *
- * 这里刻意不抛错：配置文件是人手写的，一个笔误不该让整个扩展起不来。
- * 只有 JSON 本身语法错误才抛 ConfigError。
+ * Deliberately no throws: config files are hand-written, and one typo must not prevent the whole extension from
+ * starting. Only syntactically invalid JSON raises ConfigError.
  */
 export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEFAULT_CONFIG): StewardConfig {
 	if (raw === undefined) return { ...base };
@@ -251,13 +253,13 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	};
 }
 
-/** 全局（用户级）配置读取失败时的降级记录：扩展照旧启动，只把这件事报给宿主。 */
+/** Degradation record when global (user-level) config reading fails: the extension still starts and only reports this to the host. */
 export interface GlobalConfigNotice {
-	/** 出问题的全局配置文件路径。 */
+	/** Path of the global config file at fault. */
 	path: string;
-	/** 失败类型：读不了 / JSON 语法错 / 不是对象。 */
+	/** Failure kind: unreadable / bad JSON syntax / not an object. */
 	kind: "io" | "json" | "shape";
-	/** 失败原因（`ConfigError.message` 去掉尾部 ` (path)`，避免和 `path` 字段重复）。 */
+	/** Reason (`ConfigError.message` without the trailing ` (path)`, to avoid duplicating the `path` field). */
 	message: string;
 }
 
@@ -267,18 +269,20 @@ function noticeKindOf(message: string): GlobalConfigNotice["kind"] {
 	return "io";
 }
 
-/** 去掉 `ConfigError` 消息尾部的 ` (path)`，留下纯原因。 */
+/** Strip the trailing ` (path)` from a `ConfigError` message, leaving the bare reason. */
 function withoutPath(message: string, path: string): string {
 	const suffix = ` (${path})`;
 	return message.endsWith(suffix) ? message.slice(0, -suffix.length) : message;
 }
 
 /**
- * 宿主启动用的配置读取：全局配置坏了也照旧把项目配置读出来，只返回一条降级记录。
+ * Host-startup config read: even when the global config is broken, the project config is still read; only a degradation
+ * record is returned.
  *
- * 与 [`loadConfig`] 的区别只有一处：读全局文件失败时吞掉错误、按「没有全局配置」重读一次。
- * 项目配置的错误照旧抛（`path` 判定必须落在全局文件上才降级，否则可能是项目配置的错被遮蔽）。
- * 降级那次调用固定传空串（等价于「没有全局配置」）：同一个全局文件整个启动只读一次。
+ * The only difference from [`loadConfig`]: a failed global read swallows the error and re-reads as "no global config".
+ * Project config errors are still thrown (`path` must identify the global file for degradation, otherwise a project
+ * error could be masked). The degraded call always passes an empty string (equivalent to "no global config"): the same
+ * global file is read only once per startup.
  */
 export function loadConfigForHost(
 	paths: StewardPaths,
@@ -288,12 +292,14 @@ export function loadConfigForHost(
 		return { config: loadConfig(paths, globalPath) };
 	} catch (error) {
 		if (!(error instanceof ConfigError) || globalPath === undefined) throw error;
-		// 项目配置坏了必须照旧抛：只有错误确实指向全局文件时才降级，免得把项目问题吞掉。
+		// A broken project config must still throw: degrade only when the error really points at the global file, so
+		// project problems are never swallowed.
 		if (resolve(error.path) !== resolve(globalPath)) throw error;
 		return {
-			// 第二次读必须按「没有全局配置」读：这里不能传 `undefined`——那是 `loadConfig` 默认参数的地盘，
-			// 传 undefined 等于让它再查一次 `globalConfigPath()`、把刚崩过的全局文件又读一遍。
-			// 空串在 `loadConfig` 里等价于「禁用全局配置」（与 `globalConfigPath()` 返回 undefined 同义）。
+			// The second read must behave as "no global config": do not pass `undefined` here — that is the territory of
+			// `loadConfig`'s default parameter, and passing undefined makes it consult `globalConfigPath()` again and read the
+			// global file that just crashed a second time. An empty string means "global config disabled" inside `loadConfig`
+			// (same meaning as `globalConfigPath()` returning undefined).
 			config: loadConfig(paths, ""),
 			globalError: { path: globalPath, kind: noticeKindOf(error.message), message: withoutPath(error.message, globalPath) },
 		};
@@ -301,11 +307,11 @@ export function loadConfigForHost(
 }
 
 /**
- * 读取配置（三层继承，后者覆盖前者）：
- * 1. 用户级全局配置 `~/.pi/steward/config.json`；
- * 2. 项目级共享配置 `.pi/steward/config.json`（`paths.projectConfig`）；
- * 3. 命名团队专属配置 `.pi/steward/teams/<name>/config.json`（`paths.config` 与 `projectConfig` 不同时生效）。
- * 均不存在时返回默认配置。
+ * Read config (three-layer inheritance, later overrides earlier):
+ * 1. user-level global config `~/.pi/steward/config.json`;
+ * 2. project-level shared config `.pi/steward/config.json` (`paths.projectConfig`);
+ * 3. named-team config `.pi/steward/teams/<name>/config.json` (applies when `paths.config` differs from `projectConfig`).
+ * When none exists, return the default config.
  */
 export function loadConfig(paths: StewardPaths, globalPath: string | undefined = globalConfigPath()): StewardConfig {
 	const projectConfigPath = paths.projectConfig ?? paths.config;
@@ -335,10 +341,10 @@ export function loadConfig(paths: StewardPaths, globalPath: string | undefined =
 	return currentBase;
 }
 
-/** 配置文件写入层级：项目共享、用户全局或命名团队专属。 */
+/** Config write layer: project-shared, user global or named-team specific. */
 export type ConfigScope = "project" | "global" | "team";
 
-/** 面向 `/steward settings` 与热更新的局部配置补丁（`null` 表示显式清除覆盖）。 */
+/** Local config patch for `/steward settings` and hot reload (`null` means explicitly clear the override). */
 export interface ConfigPatch {
 	language?: StewardLanguage;
 	bossDelivery?: BossDelivery;
@@ -369,13 +375,13 @@ export interface ConfigPatch {
 	managerThinking?: Record<string, ThinkingLevel | null>;
 }
 
-/** 当前团队是否独立于默认项目配置（命名团队时才展示/启用 `team` 写入层）。 */
+/** Whether the current team is independent of the default project config (the `team` write layer is shown/enabled only for named teams). */
 export function hasDedicatedTeamConfig(paths: Pick<StewardPaths, "config"> & { projectConfig?: string }): boolean {
 	const projectPath = paths.projectConfig ?? paths.config;
 	return resolve(paths.config) !== resolve(projectPath);
 }
 
-/** 解析指定配置层级对应的磁盘文件路径。 */
+/** Resolve the on-disk file path for the given config layer. */
 export function resolveConfigScopePath(
 	paths: Pick<StewardPaths, "config"> & { projectConfig?: string },
 	scope: ConfigScope,
@@ -393,10 +399,11 @@ export function resolveConfigScopePath(
 }
 
 /**
- * 读取目标 `config.json`、合并补丁并原子写盘（不丢失未修改的用户字段）。
+ * Read the target `config.json`, merge the patch and write atomically (unmodified user fields are not lost).
  *
- * `clearWithNull` 为 true（项目/团队层覆盖上级时）把显式清除的可选字段写成 `null`，
- * 以便覆盖全局层既有值；全局层直接删除对应键保持文件整洁。
+ * When `clearWithNull` is true (project/team layer overriding an upper layer), explicitly cleared optional fields are
+ * written as `null` to override an existing global value; the global layer deletes the keys instead to keep the file
+ * tidy.
  */
 export function patchConfigFile(
 	targetPath: string,

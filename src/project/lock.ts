@@ -10,9 +10,10 @@ export class ProjectBusyError extends Error {
 }
 
 /**
- * 锁路径本身不可用（建不了锁目录、锁路径被非目录文件占位、锁文件只读/只读挂载）：与「另一个进程正在持锁」
- * 严格区分开 —— 这类故障等多久都不会自己好，必须直接给出可读的处理提示，而不是把 SQLite 的
- * `unable to open database file` / `attempt to write a readonly database` 原样甩给用户。
+ * The lock path itself is unusable (lock directory cannot be created, the lock path is occupied by a non-directory file,
+ * the lock file is read-only / on a read-only mount): strictly distinct from "another process holds the lock" — this
+ * kind of failure never clears up by waiting, so it must surface a readable handling hint instead of dumping SQLite's
+ * `unable to open database file` / `attempt to write a readonly database` at the user.
  */
 export class LockUnavailableError extends Error {
 	constructor(path: string, detail: string) {
@@ -22,13 +23,15 @@ export class LockUnavailableError extends Error {
 }
 
 /**
- * 把「锁路径不可用」类异常映射成可读错误；认不出的返回 `undefined`，由调用方原样挑出 ——
- * 未知故障绝不掩盖，锁竞争（errcode 5/6）仍照旧归 `ProjectBusyError`。
+ * Map "lock path unusable" exceptions to a readable error; return `undefined` when unrecognized and let the caller
+ * pass it through — unknown failures are never masked, and lock contention (errcode 5/6) still maps to
+ * `ProjectBusyError` as before.
  *
- * 文件系统码来自 `mkdirSync` 与打开锁文件本身：ENOENT（锁目录或其符号链接目标已不存在）、
- * EEXIST（锁路径已被非目录文件占位/类型不对，部分平台回调 EEXIST）、ENOTDIR（中间父级不是目录）、
- * EACCES/EPERM/EROFS（无权限或只读挂载）。SQLite 侧只认主码（低 8 位）：
- * 8 = SQLITE_READONLY（打开成功但写不进去，如锁文件 0444）、14 = SQLITE_CANTOPEN（目录不可写/路径不是普通文件）。
+ * Filesystem codes come from `mkdirSync` and opening the lock file itself: ENOENT (lock directory or its symlink target
+ * gone), EEXIST (lock path occupied by a non-directory file / wrong type; some platforms report EEXIST), ENOTDIR (an
+ * intermediate parent is not a directory), EACCES/EPERM/EROFS (no permission or read-only mount). On the SQLite side
+ * only the primary code (low 8 bits) counts: 8 = SQLITE_READONLY (opened but cannot write, e.g. lock file 0444),
+ * 14 = SQLITE_CANTOPEN (directory not writable / path not a regular file).
  */
 export function describeLockUnavailable(path: string, error: unknown): LockUnavailableError | undefined {
 	const code = (error as { code?: unknown }).code;
@@ -63,10 +66,11 @@ export function describeLockUnavailable(path: string, error: unknown): LockUnava
 }
 
 /**
- * SQLite 的文件锁由操作系统在进程退出时释放。锁文件本身应保留。
+ * SQLite file locks are released by the OS when the process exits. The lock file itself must be kept.
  *
- * `timeoutMs` 是 busy timeout：默认 0 = 抢不到当场报 `ProjectBusyError`；
- * 需要「等对方让出锁」的调用方（例如 timeline 追加要等启动压缩的 rename 做完）传正数。
+ * `timeoutMs` is the busy timeout: 0 (the default) reports `ProjectBusyError` immediately on contention; callers that
+ * need to "wait for the other side to yield" (e.g. a timeline append waiting for the startup-compaction rename to
+ * finish) pass a positive value.
  */
 export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
 	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout must be a non-negative integer in milliseconds: ${timeoutMs}`);
@@ -75,13 +79,15 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 		mkdirSync(dirname(path), { recursive: true });
 		db = new DatabaseSync(path);
 	} catch (error) {
-		// 建目录与打开锁文件也可能先撞上文件系统码（ENOENT/EEXIST/ENOTDIR…）：与拿锁竞争必须分开报。
+		// Creating the directory and opening the lock file can also hit filesystem codes first (ENOENT/EEXIST/ENOTDIR…):
+		// these must be reported separately from lock contention.
 		throw describeLockUnavailable(path, error) ?? (error instanceof Error ? error : new Error(String(error)));
 	}
 	try {
-		// `new DatabaseSync(path, { timeout })` 是 Node 24 才有的选项，engines 仍声明 >=22.19.0，
-		// Node 22 上直接传会被忽略（拿不到等待），所以统一用 SQLite 自身的 PRAGMA，跨版本语义一致。
-		// PRAGMA 要显式写值（包括 0）：默认非阻塞语义由我们自己定，不依赖各版本构造器的默认行为。
+		// `new DatabaseSync(path, { timeout })` is a Node 24 option, while engines still declares >=22.19.0; on Node 22 it
+		// would be silently ignored (no waiting), so we always use SQLite's own PRAGMA, which behaves the same across
+		// versions. The PRAGMA is given an explicit value (including 0): the default non-blocking semantics are ours, not
+		// whatever each version's constructor happens to do.
 		db.exec(`PRAGMA busy_timeout = ${timeoutMs}`);
 		if (mode === "exclusive") db.exec("BEGIN EXCLUSIVE");
 		else db.exec("BEGIN; SELECT name FROM sqlite_master LIMIT 1");
@@ -89,39 +95,42 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 		db.close();
 		const code = (error as { errcode?: number }).errcode;
 		if (code !== undefined && ((code & 0xff) === 5 || (code & 0xff) === 6)) throw new ProjectBusyError(path);
-		// 打开成功但写不进去（锁文件 0444 / 只读挂载）：`BEGIN EXCLUSIVE` 抛 SQLITE_READONLY(8)，
-		// 同样要映射成可读文案，不能把 `attempt to write a readonly database` 原样交给用户。
+		// Opened fine but cannot write (lock file 0444 / read-only mount): `BEGIN EXCLUSIVE` throws SQLITE_READONLY(8),
+		// which must also become a readable message; `attempt to write a readonly database` is never handed to the user.
 		throw describeLockUnavailable(path, error) ?? error;
 	}
 	return () => db.close();
 }
 
 const STATE_LOCK_FILE = "state.sqlite";
-/** 固定常驻的 worktree 锁注册表文件（永不删除），用于序列化所有 `worktree-*.sqlite` 的打开与回收，消除 POSIX unlink 双 inode 竞态。 */
+/** Fixed always-present worktree lock registry file (never deleted), serializing the opening and reclamation of every `worktree-*.sqlite` and eliminating the POSIX unlink double-inode race. */
 const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
-/** `withStateLock` / `withPathLock` 默认短等待（ms）：吞掉跨进程瞬时碰撞，同时保持长持锁负控快速失败。 */
+/** Default short wait (ms) for `withStateLock` / `withPathLock`: absorbs transient cross-process collisions while keeping long-held-lock negative tests failing fast. */
 const STATE_LOCK_TIMEOUT_MS = 500;
 const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;
 
 /**
- * 按**完整锁路径**判重入：锁文件与业务状态无关，任务历史这类旁路锁也能复用同一套重入表，
- * 而不同锁路径之间互不影响（各自抢各自的 sqlite 文件）。
+ * Re-entrancy is keyed by the **full lock path**: lock files are independent of business state, so side-pass locks such
+ * as the task history reuse this same table, while different lock paths do not affect each other (each contends on its
+ * own sqlite file).
  */
 const heldPathLocks = new Set<string>();
 
-/** 拒绝 thenable：async 回调在这里应当是编译错误，而不是运行期提前解锁。 */
+/** Reject thenables: an async callback here should be a compile error, not a runtime early unlock. */
 type NotPromise<T> = "then" extends keyof T ? never : unknown;
 
-/** `withFileLock` 的默认等待：压缩持锁只有几个同步 syscall，5s 足够，也不会把主流程卡住太久。 */
+/** Default wait for `withFileLock`: compacting a lock takes only a few synchronous syscalls, so 5s is plenty and will not stall the main flow too long. */
 const FILE_LOCK_TIMEOUT_MS = 5_000;
 
-/** 锁竞争标记：只有 `tryFileLock` 会传 `busy`，拿到它时把异常换成「当场被占用」。 */
+/** Contention marker: only `tryFileLock` passes `busy`; when it receives it, a contention exception becomes "busy right now". */
 const LOCK_BUSY = Symbol("lock-busy");
 
 /**
- * 拿/放一个锁文件（重入表见上），泛型不受 `NotPromise` 约束，供三个公开 helper 复用。
+ * Take/release one lock file (re-entrancy table above); the generic is not constrained by `NotPromise`, so the three
+ * public helpers can reuse it.
  *
- * `busy` 非空时锁竞争不抛 `ProjectBusyError`，直接返回该标记，由调用方决定如何处理。
+ * When `busy` is set, lock contention does not throw `ProjectBusyError` but returns the marker, leaving the caller to
+ * decide.
  */
 function lockPathOnce<T>(path: string, run: () => T, busy?: undefined, timeoutMs?: number): T;
 function lockPathOnce<T>(path: string, run: () => T, busy: typeof LOCK_BUSY, timeoutMs?: number): T | typeof LOCK_BUSY;
@@ -144,10 +153,12 @@ function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY, ti
 }
 
 /**
- * 任意锁文件上的同步短锁（`paths.locks/<lockFileName>`），持锁范围同 `withStateLock`。
+ * Synchronous short lock on an arbitrary lock file (`paths.locks/<lockFileName>`), with the same hold scope as
+ * `withStateLock`.
  *
- * 锁文件按名区分：调用方只拿自己那份数据需要的锁，不与主 `state.sqlite` 互斥，
- * 也就不会把数据旁路的写盘延迟串进主链。同一路径的重入安全。
+ * Lock files are distinguished by name: a caller takes only the lock its own data needs, not mutually exclusive with the
+ * main `state.sqlite`, so side-pass writes never serialize their disk latency into the main chain. Re-entrant on the
+ * same path.
  */
 export function withPathLock<T>(
 	paths: Pick<StewardPaths, "locks">,
@@ -159,8 +170,9 @@ export function withPathLock<T>(
 }
 
 /**
- * 固定常驻的 `worktree-locks.sqlite` 互斥锁：保护同目录下所有 `worktree-*.sqlite` 的打开、加锁与回收，
- * 本身永不删除，从根源消灭 POSIX 下「unlink 旧 inode 与 open 新 inode 并发双持独占锁」的竞态。
+ * Fixed always-present `worktree-locks.sqlite` mutex: protects opening, locking and reclamation of every
+ * `worktree-*.sqlite` in the same directory and is itself never deleted, eliminating at the root the POSIX race where
+ * an unlink of the old inode and an open of the new inode concurrently double-hold the exclusive lock.
  */
 export function withWorktreeLockRegistry<T>(
 	lockPath: string,
@@ -172,21 +184,23 @@ export function withWorktreeLockRegistry<T>(
 }
 
 /**
- * 任意**绝对路径**锁文件上的阻塞短锁：抢不到就等 `timeoutMs`（默认 5s），仍抢不到才抛 `ProjectBusyError`。
+ * Blocking short lock on an arbitrary **absolute path** lock file: wait up to `timeoutMs` (default 5s), and only then
+ * throw `ProjectBusyError`.
  *
- * 用在「必须写进去、晚一点写也可以」的旁路写方（例如 timeline 追加）：与启动压缩共用同一把锁时，
- * 它能保证本次写入不会落进马上被 rename 覆盖掉的旧 inode；等不到锁也比静默丢行好，所以交给调用方兜底。
+ * Used by side-pass writers that "must write, can write a bit later" (e.g. timeline appends): sharing the lock with
+ * startup compaction guarantees this write does not land in an old inode that is about to be renamed away; waiting is
+ * better than silently losing a line, so the caller handles the final failure.
  */
 export function withFileLock<T>(lockFile: string, run: () => T & NotPromise<T>, options?: { timeoutMs?: number }): T {
 	return lockPathOnce(lockFile, run, undefined, options?.timeoutMs ?? FILE_LOCK_TIMEOUT_MS);
 }
 
 /**
- * 任意**绝对路径**锁文件上的非阻塞短锁（`undefined` = 当场被占用）。
+ * Non-blocking short lock on an arbitrary **absolute path** lock file (`undefined` = busy right now).
  *
- * 锁键就是被保护文件自身的路径，所以不同项目指向同一个自定义文件（例如同一个
- * `PI_STEWARD_TOKEN_TRACE`）时也能互斥；回调内的异常原样抛出，不会被当成锁竞争。
- * 同一路径的重入安全：重入时直接执行，不与自身争锁。
+ * The lock key is the protected file's own path, so different projects pointing at the same custom file (e.g. the same
+ * `PI_STEWARD_TOKEN_TRACE`) still exclude each other; exceptions from the callback propagate unchanged and are never
+ * mistaken for contention. Re-entrant on the same path: a re-entrant call runs directly without contending with itself.
  */
 export function tryFileLock<T>(lockFile: string, run: () => T & NotPromise<T>): T | undefined {
 	const result = lockPathOnce(lockFile, run, LOCK_BUSY);
@@ -194,11 +208,12 @@ export function tryFileLock<T>(lockFile: string, run: () => T & NotPromise<T>): 
 }
 
 /**
- * 主状态锁（花名册/任务账本等 `state.sqlite`）：只覆盖同步读、复核和写盘，外层可以在同一次提交中调用花名册写入。
+ * Main state lock (`state.sqlite` for roster/task ledger etc.): covers only synchronous reads, rechecks and writes; the
+ * outer layer may call roster writes within the same commit.
  *
- * 回调必须是同步的：`finally` 在第一个 `await` 处就会解锁，
- * 异步回调会让「先读后写」在解完锁之后才继续，事务等于没了。
- * 签名里的 `NotPromise` 让这类写法过不了 `pnpm typecheck`。
+ * The callback must be synchronous: `finally` unlocks at the first `await`, so an async callback would let a
+ * read-then-write continue after the lock is released and the transaction is gone. The `NotPromise` in the signature
+ * makes such code fail `pnpm typecheck`.
  */
 export function withStateLock<T>(
 	paths: Pick<StewardPaths, "locks">,

@@ -1,9 +1,9 @@
 /**
- * 全局崩溃日志（默认 `~/.pi/steward/logs/crash.log`）。
+ * Global crash log (default `~/.pi/steward/logs/crash.log`).
  *
- * 运行时依赖只有 `node:*` 与同样 strip-types 安全的 `lock.ts`、`workflow/report.ts`：这两个模块用 `.ts` 后缀导入，
- * 让 `src/rack/rack.ts` 在 Node `--experimental-strip-types` 直跑时也能解析；
- * `tsc` 侧由 `rewriteRelativeImportExtensions` 改写成 `.js`。
+ * Runtime dependencies are only `node:*` plus the equally strip-types-safe `lock.ts` and `workflow/report.ts`: those are
+ * imported with a `.ts` suffix so `src/rack/rack.ts` resolves them when run directly under Node
+ * `--experimental-strip-types`; `tsc` rewrites the specifiers to `.js` via `rewriteRelativeImportExtensions`.
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
@@ -13,39 +13,39 @@ import { clipText, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogate
 import { pickLang, type StewardLanguage } from "../i18n/index.ts";
 import { tryFileLock } from "./lock.ts";
 
-/** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
+/** Cap for a single crash log (default 2 MiB); once exceeded it rotates to `crash.log.1`, keeping at most two files. */
 export const DEFAULT_MAX_CRASH_LOG_BYTES = 2 * 1024 * 1024;
-/** 单条日志附带 detail（stderr / stack）的最大字符数。 */
+/** Max characters of detail (stderr / stack) attached to one log entry. */
 export const DEFAULT_MAX_DETAIL_CHARS = 16 * 1024;
-/** 传回前台/面板的摘要错误首行最大字符数。 */
+/** Max characters of the summary error headline returned to the front end/panel. */
 const MAX_HEADLINE_CHARS = 180;
 
 export interface CrashLogEntry {
-	/** 事件来源标识，如 `rack-exit` / `rack-uncaught` / `rack-respawn-exhausted` / `runtime`。 */
+	/** Event source tag, e.g. `rack-exit` / `rack-uncaught` / `rack-respawn-exhausted` / `runtime`. */
 	source: string;
-	/** 简短一句话摘要。 */
+	/** Short one-line summary. */
 	summary: string;
-	/** 所属项目目录（如有）。 */
+	/** Owning project directory (if any). */
 	cwd?: string;
-	/** rack 实例名（如有）。 */
+	/** Rack instance name (if any). */
 	rack?: string;
-	/** 受影响的成员列表（如有）。 */
+	/** Affected members (if any). */
 	members?: readonly string[];
-	/** 子进程退出码（如有）。 */
+	/** Child process exit code (if any). */
 	exitCode?: number | null;
-	/** 子进程终止信号（如有）。 */
+	/** Child process termination signal (if any). */
 	signal?: NodeJS.Signals | null;
-	/** 原始 stderr 或附加上下文。 */
+	/** Raw stderr or extra context. */
 	detail?: string;
-	/** 捕获到的异常对象（自动提取 stack / message）。 */
+	/** Captured exception object (stack / message extracted automatically). */
 	error?: unknown;
-	/** 界面语言：决定头尾裁剪省略标记的语种，未传时按 en。 */
+	/** UI language: chooses the language of the head/tail truncation marker; defaults to en. */
 	lang?: StewardLanguage;
 }
 
 /**
- * 全局崩溃日志路径（默认 `~/.pi/steward/logs/crash.log`）。
- * 支持通过 `PI_STEWARD_CRASH_LOG` 覆盖路径；设为空串或 `"none"` 禁用写入（单测隔离用）。
+ * Global crash log path (default `~/.pi/steward/logs/crash.log`).
+ * `PI_STEWARD_CRASH_LOG` can override the path; empty or `"none"` disables writing (used for test isolation).
  */
 export function globalCrashLogPath(): string | undefined {
 	const override = process.env.PI_STEWARD_CRASH_LOG;
@@ -57,7 +57,7 @@ export function globalCrashLogPath(): string | undefined {
 	return join(homedir(), ".pi/steward", "logs", "crash.log");
 }
 
-/** 把任意异常整理成可落盘的堆栈文本。 */
+/** Turn any thrown value into stack text suitable for the log. */
 export function formatErrorDetail(error: unknown): string {
 	if (error instanceof Error) {
 		return error.stack?.trim() || `${error.name}: ${error.message}`;
@@ -71,13 +71,14 @@ export function formatErrorDetail(error: unknown): string {
 }
 
 /**
- * 从子进程 `stderr` 中抽取最关键的一行报错，用于拼进任务失败回执与状态摘要。
+ * Extract the most important error line from child `stderr`, used to build the task failure receipt and status summary.
  *
- * 优先匹配 JS/Node 常见异常头（如 `SyntaxError [ERR_...]: ...`、`TypeError: ...`、`Error: ...`），
- * 找不到再回退到首个非空且非纯栈帧/脱字符号的行。
+ * Prefer common JS/Node exception headers (e.g. `SyntaxError [ERR_...]: ...`, `TypeError: ...`, `Error: ...`); if none
+ * match, fall back to the first non-empty line that is neither a pure stack frame nor a caret marker.
  *
- * 出口即脱敏：headline 会被拼进崩溃 summary → `failAll(reason)` → 任务失败正文与报告 `error` 段（两个永久落盘面），
- * stderr 里夹带的 `Authorization: Bearer …` / `api_key=…` 必须在源头就盖掉；上下文与真实错误原因逐字保留。
+ * Redacted at the exit: the headline is concatenated into the crash summary → `failAll(reason)` → task failure body and
+ * the report `error` section (two permanent on-disk surfaces), so `Authorization: Bearer …` / `api_key=…` carried in
+ * stderr must be masked at the source; context and the real error reason are kept verbatim.
  */
 export function extractErrorHeadline(stderr: string): string | undefined {
 	const lines = stderr
@@ -97,10 +98,12 @@ function clipDetail(text: string, lang?: StewardLanguage): string {
 	if (text.length <= DEFAULT_MAX_DETAIL_CHARS) return text;
 	const headLen = 4096;
 	const tailLen = DEFAULT_MAX_DETAIL_CHARS - headLen - 64;
-	// 头尾两段切点都可能劈代理对：首段丢孤立高位，尾段丢孤立低位，预算与省略标记不变。
+	// Both head and tail cut points can split a surrogate pair: drop a lone high surrogate from the first slice and a
+	// lone low surrogate from the tail slice; the budget and the omission marker stay unchanged.
 	const head = trimHighSurrogateTail(text.slice(0, headLen));
 	const tail = trimLowSurrogateHead(text.slice(text.length - tailLen));
-	// 两段都裁时各少保一位，省略数按实际保留长度回算，避免少报。
+	// When both slices are trimmed, one character less is kept on each side; the omission count is recomputed from the
+	// actual kept lengths so it is never under-reported.
 	const omitted = text.length - head.length - tail.length;
 	const marker = pickLang(lang, {
 		en: `... [${omitted} chars omitted] ...`,
@@ -110,11 +113,13 @@ function clipDetail(text: string, lang?: StewardLanguage): string {
 }
 
 /**
- * 落盘前统一过 M13 脱敏（复用 `workflow/report.ts` 的规则集，不另造平行实现）。
+ * Run everything through M13 redaction before it hits disk (reusing the rule set in `workflow/report.ts`, no parallel
+ * implementation).
  *
- * 崩溃日志是全项目唯一的「跨会话永久落盘」错诊通道：`detail` 是子进程 stderr 原文，
- * `summary`/`error` 常带 spawn/请求失败的原因串，三者都可能夹着 `Authorization: Bearer …`、
- * `api_key=…`、`--password …`。只遮蔽凭据值本身：错误原因与栈帧原样保留，便于定位。
+ * The crash log is the project's only cross-session permanent error-diagnosis channel: `detail` is raw child stderr,
+ * and `summary`/`error` often carry spawn/request failure reason strings; all three may contain
+ * `Authorization: Bearer …`, `api_key=…`, `--password …`. Only the credential values are masked: error reasons and
+ * stack frames stay verbatim so the failure is still diagnosable.
  */
 function redact(text: string): string {
 	return redactCommandSecrets(text);
@@ -148,13 +153,13 @@ function formatBlock(entry: CrashLogEntry): string {
 }
 
 /**
- * 追加写入一条崩溃日志。
+ * Append one crash log entry.
  *
- * 轮转的 stat/rename 与追加写入整段抢同一把短锁（`<file>.lock`，见 `tryFileLock`）：
- * 否则两个进程交错时，后到的 rename 会覆盖先到者刚写好的 `.1`，把更早的历史备份
- * 整段丢掉。锁忙（`tryFileLock` 返回 `undefined`）时退化为不轮转、直接追加当前这
- * 一条：宁可让主文件多涨一轮，也不能丢本条。写入失败静默吞掉（绝不抛出，避免引发
- * 二次崩溃）；成功时返回写入的日志路径。
+ * The rotation stat/rename and the append share one short lock (`<file>.lock`, see `tryFileLock`): otherwise two
+ * interleaved processes would let the later rename overwrite the `.1` the earlier one just wrote, losing the older
+ * history entirely. When the lock is busy (`tryFileLock` returns `undefined`) it degrades to append-only without
+ * rotation for this entry: better to let the main file grow one more round than lose the entry. Write failures are
+ * swallowed silently (never thrown, to avoid a second crash); on success it returns the log path written.
  */
 export function appendCrashLog(
 	entry: CrashLogEntry,
@@ -166,8 +171,9 @@ export function appendCrashLog(
 	try {
 		mkdirSync(dirname(file), { recursive: true });
 		const block = formatBlock(entry);
-		// 轮转只在持锁时做：锁不可用（被占 / 路径损坏）时无法与其它进程互斥，
-		// 退化路径一律只追加不轮转，宁可主文件多涨一轮，也不覆盖 `.1` 历史或丢本条日志。
+		// Rotation happens only while holding the lock: when the lock is unavailable (held elsewhere / broken path) there
+		// is no mutual exclusion, so the degraded path only appends, never rotates — the main file may grow, but `.1`
+		// history is never overwritten and this entry is never lost.
 		const appendOnly = (): void => {
 			appendFileSync(file, block, "utf8");
 		};
@@ -178,13 +184,13 @@ export function appendCrashLog(
 						renameSync(file, `${file}.1`);
 					}
 				} catch {
-					// 轮转失败不阻断追加写入。
+					// A rotation failure must not block the append.
 				}
 			}
 			appendOnly();
 		};
-		// `entered` 记「进过锁回调」，`wrote` 记「真的写完了一条」：两者分开，
-		// 回调内追加失败时不得把未落盘当成功（基线同输入返回 undefined）。
+		// `entered` records "the lock callback ran"; `wrote` records "one entry was really written": kept separate so a
+		// append failure inside the callback is not reported as success (the baseline returns undefined for the same input).
 		let entered = false;
 		let wrote = false;
 		try {
@@ -194,19 +200,20 @@ export function appendCrashLog(
 				wrote = true;
 				return true;
 			});
-			// 锁忙时回调未执行，降级为只追加（不轮转），成功后按实际结果返回。
+			// The lock was busy, so the callback never ran: degrade to append-only (no rotation), then report the real result.
 			if (locked === undefined && !entered) {
 				appendOnly();
 				wrote = true;
 			}
 		} catch {
-			// 锁路径本身不可用（目录、残留非 sqlite 内容、文件系统不支持锁）且回调未执行：
-			// 降级为无锁追加，绝不因为拿不到锁而丢掉这条日志。
+			// The lock path itself is unusable (directory, leftover non-sqlite content, filesystem without lock support) and
+			// the callback did not run: degrade to an unlocked append; never drop this entry just because no lock was taken.
 			if (!entered) {
 				appendOnly();
 				wrote = true;
 			}
-			// 进过回调却抛错：走下面统一返回 undefined，与基线一致，不补偿、不重写。
+			// The callback ran but threw: fall through to the unified undefined return, matching the baseline, with no
+			// compensation and no rewrite.
 		}
 		return wrote ? file : undefined;
 	} catch {
@@ -214,7 +221,7 @@ export function appendCrashLog(
 	}
 }
 
-/** 读取全局崩溃日志末尾 N 行，供 `/steward logs` 展示。 */
+/** Read the last N lines of the global crash log for `/steward logs`. */
 export function readCrashLogTail(
 	maxLines = 60,
 	pathOverride?: string,
@@ -233,7 +240,7 @@ export function readCrashLogTail(
 	}
 }
 
-/** 清空崩溃日志（含轮转备份 `.1`）。 */
+/** Clear the crash log (including the rotated backup `.1`). */
 export function clearCrashLog(pathOverride?: string): string | undefined {
 	const file = pathOverride ?? globalCrashLogPath();
 	if (!file) return undefined;
@@ -245,7 +252,7 @@ export function clearCrashLog(pathOverride?: string): string | undefined {
 				removed = true;
 			}
 		} catch {
-			// 忽略单文件删除失败。
+			// Ignore per-file deletion failures.
 		}
 	}
 	return removed ? file : undefined;
