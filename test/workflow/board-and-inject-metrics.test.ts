@@ -678,10 +678,13 @@ it("指标：提前 finishTask(done) 补记 done 指标，二次 finishTask 不�
 	}
 });
 
-it("scoped-board：分层看板读写、大纲抽取、二级隔离与缓存作用域（上级缩略走 lazyScope、本级全文走 scope）", async () => {
+it("scoped-board：分层看板读写、方案 A 注入（叶子无上级大纲；部长双栏：上级 800 强 scope + 本部 400 lazyScope）与精准同步扇出", async () => {
 	const { departmentBoardFile } = __load11;
 	const { loadTeam, saveTeam, hireMembers, readDepartmentBoard, writeDepartmentBoard, removeDepartmentBoard } = __load0;
-	const { summarizeBoardOutline } = __load3;
+	const { BOARD_MAX_CHARS, MANAGER_OWN_BOARD_MAX_CHARS } = __load3;
+
+	expect(BOARD_MAX_CHARS, "上级/主看板截断上限应为 800 字").toBe(800);
+	expect(MANAGER_OWN_BOARD_MAX_CHARS, "部长自看本部门看板截断上限应为 400 字").toBe(400);
 
 	// 1) departmentBoardFile accepts non-ASCII names while blocking path traversal and collisions
 	const { dir, paths } = freshProject("scoped-board");
@@ -692,32 +695,19 @@ it("scoped-board：分层看板读写、大纲抽取、二级隔离与缓存作�
 		expect(evilFile.startsWith(paths.boards) && !evilFile.includes("/../"), `非法字符应百分号转义防穿越：${evilFile}`).toBeTruthy();
 		expect(departmentBoardFile(paths, "a/b"), "不同部门名编码不应碰撞").not.toBe(departmentBoardFile(paths, "a_b"));
 
-		// 2) summarizeBoardOutline: prefer Markdown headings and ignore `#` inside code blocks; fall back to the first 3 lines when there is no heading
-		const withHeadings = [
-			"# 全局目标",
-			"正文第一段（不应出现在大纲）",
-			"```bash",
-			"# 代码块注释不应抽成标题",
-			"```",
-			"## 架构约束",
-			"- 细节条目",
-			"### 交付标准",
-		].join("\n");
-		const outline = summarizeBoardOutline(withHeadings);
-		expect(outline.includes("# 全局目标") && outline.includes("## 架构约束") && outline.includes("### 交付标准"), `应抽取 1-3 级标题：${outline}`).toBeTruthy();
-		expect(!outline.includes("正文第一段") && !outline.includes("代码块注释"), `不应包含正文或代码块注释：${outline}`).toBeTruthy();
-
-		const plainOutline = summarizeBoardOutline("第一行要点\n\n第二行要点\n第三行要点\n第四行应截掉");
-		expect(plainOutline.includes("第一行要点") && plainOutline.includes("第三行要点") && !plainOutline.includes("第四行"), `无标题应回退前 3 非空行：${plainOutline}`).toBeTruthy();
-
-		// 3) Department-level read/write and cleanup
+		// 2) Department-level read/write and cleanup
 		expect(readDepartmentBoard(paths, "研发部"), "未写入前部门看板应为空").toBe("");
 		writeDepartmentBoard(paths, "研发部", "## 研发排期\n先修 A 模块");
 		expect(readDepartmentBoard(paths, "研发部").includes("先修 A 模块"), "部门看板应原子落盘可读").toBeTruthy();
 		removeDepartmentBoard(paths, "研发部");
 		expect(readDepartmentBoard(paths, "研发部"), "清理后部门看板应为空").toBe("");
 
-		// 4) Runtime graded injection: a direct report sees the full root, L1 sees the root outline + its own full text, L2 sees the L1 outline + its own full text (the root board is never passed through), and an empty own board does not fall back to the supervisor's full text
+		// 3) Runtime graded injection (Scheme A):
+		// - Boss-direct leaf (d0): sees root board (800 chars, strong scope)
+		// - L1 manager (m1): sees root board (800 chars, strong scope) + own dept board (400 chars, lazyScope)
+		// - L1 ordinary worker (w1): sees ONLY own dept board (800 chars, strong scope; NO root board / NO outline)
+		// - L2 manager (m2): sees L1 dept board (800 chars, strong scope) + own dept board (400 chars, lazyScope; NO root board)
+		// - L2 ordinary worker (w2): sees ONLY L2 dept board (800 chars, strong scope; NO L1 board / NO root board)
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "d0", codename: "直属小王", role: "worker", department: "" },
@@ -742,58 +732,172 @@ it("scoped-board：分层看板读写、大纲抽取、二级隔离与缓存作�
 		try {
 			rt.writeBoard("# 根目标\n根正文机密细节A\n## 根红线\n不主动 push");
 			await new Promise((r) => setImmediate(r));
-			// A root board change should sync only direct reports and L1, never push to L2
-			expect(synced.some((s) => s.name === "d0") && synced.some((s) => s.name === "m1") && synced.some((s) => s.name === "w1"), "根看板更新应同步直属与 L1").toBeTruthy();
-			expect(!synced.some((s) => s.name === "m2" || s.name === "w2"), `根看板更新不应直推 L2：${synced.map((s) => s.name)}`).toBeTruthy();
+			// Root board changes sync ONLY Boss-direct reports (d0) and sitting L1 managers (m1, m_qa), NOT ordinary L1 workers (w1) or L2 (m2, w2)
+			expect(synced.some((s) => s.name === "d0") && synced.some((s) => s.name === "m1") && synced.some((s) => s.name === "m_qa"), "根看板更新应同步直属与一级在任部长").toBeTruthy();
+			expect(!synced.some((s) => s.name === "w1" || s.name === "m2" || s.name === "w2"), `根看板更新不应推送普通部门员工或 L2：${synced.map((s) => s.name)}`).toBeTruthy();
 
-			// d0 (direct boss) sees the full root board
+			// d0 (direct boss leaf) sees root board full text
 			const d0Ctx = rt.memberContextOf("d0");
 			expect(d0Ctx!.state.includes("根正文机密细节A"), `直属成员应看到根看板全文：${d0Ctx!.state}`).toBeTruthy();
 
-			// w1 (L1, own department board empty) sees only the root outline and does not fall back to the root body
+			// m1 (L1 manager) sees root board full text in strong scope
+			const m1BeforeRootEdit = rt.memberContextOf("m1");
+			expect(m1BeforeRootEdit!.state.includes("Superior board (root board):") && m1BeforeRootEdit!.state.includes("根正文机密细节A"), `L1 部长应看到根看板全文：${m1BeforeRootEdit!.state}`).toBeTruthy();
+
+			// w1 (L1 ordinary worker, own department board empty) sees NO [BOARD] and never falls back to root board
 			const w1EmptyOwn = rt.memberContextOf("w1");
-			expect(w1EmptyOwn!.state.includes("# 根目标") && w1EmptyOwn!.state.includes("## 根红线"), `L1 应看到根看板标题大纲：${w1EmptyOwn!.state}`).toBeTruthy();
-			expect(!w1EmptyOwn!.state.includes("根正文机密细节A"), `L1 空本级看板不得回退上级正文：${w1EmptyOwn!.state}`).toBeTruthy();
+			expect(!w1EmptyOwn!.state.includes("[BOARD]") && !w1EmptyOwn!.state.includes("根目标") && !w1EmptyOwn!.state.includes("根正文机密细节A"), `L1 普通员工在部门看板为空时不应看到上级看板：${w1EmptyOwn!.state}`).toBeTruthy();
 
-			// Changing the root body without changing headings: w1's scope and lazyScope both stay the same (zero cache invalidation)
+			// Editing root board body changes m1's strong scope immediately, while w1 is completely unaffected
 			rt.writeBoard("# 根目标\n根正文改为细节B\n## 根红线\n依旧不主动 push");
-			const w1AfterRootBodyEdit = rt.memberContextOf("w1");
-			expect(w1AfterRootBodyEdit!.scope === w1EmptyOwn!.scope && w1AfterRootBodyEdit!.lazyScope === w1EmptyOwn!.lazyScope, "修改上级看板正文但标题不变时，下级 scope 与 lazyScope 均不应改变").toBeTruthy();
+			const m1AfterRootEdit = rt.memberContextOf("m1");
+			const w1AfterRootEdit = rt.memberContextOf("w1");
+			expect(m1AfterRootEdit!.scope, "根看板正文变更应立刻改变 L1 部长强 scope").not.toBe(m1BeforeRootEdit!.scope);
+			expect(m1AfterRootEdit!.state.includes("根正文改为细节B"), `L1 部长应看到最新根看板正文：${m1AfterRootEdit!.state}`).toBeTruthy();
+			expect(w1AfterRootEdit!.scope === w1EmptyOwn!.scope && w1AfterRootEdit!.lazyScope === w1EmptyOwn!.lazyScope, "根看板变更不得影响部门普通员工缓存").toBeTruthy();
 
-			// Changing a root heading: only w1's lazyScope changes, scope stays
-			rt.writeBoard("# 根目标 v2\n根正文改为细节B\n## 根红线\n依旧不主动 push");
-			const w1AfterRootHeadingEdit = rt.memberContextOf("w1");
-			expect(w1AfterRootHeadingEdit!.scope === w1EmptyOwn!.scope && w1AfterRootHeadingEdit!.lazyScope !== w1EmptyOwn!.lazyScope, "修改上级看板标题时，下级应仅改变 lazyScope 而不强制重锚").toBeTruthy();
-
-			// Writing the research department board: only that department (own full text, scope change) and the frontend group (supervisor outline, lazyScope change) sync; quality department and direct reports are untouched
+			// Writing 研发部 board: syncs 研发部 members (m1, w1) and direct sub-department sitting manager (m2), NOT ordinary L2 worker (w2) or unrelated depts (m_qa, d0)
 			synced.length = 0;
+			const m2Before = rt.memberContextOf("m2");
 			const w2Before = rt.memberContextOf("w2");
 			rt.writeDepartmentBoard("研发部", "# 研发主线\n研发细节正文\n## 接口契约\n保持兼容");
 			await new Promise((r) => setImmediate(r));
-			expect(synced.some((s) => s.name === "w1") && synced.some((s) => s.name === "w2"), "研发部看板变更应同步研发部及直属子部前端组").toBeTruthy();
-			expect(!synced.some((s) => s.name === "m_qa" || s.name === "d0"), `研发部看板变更不应推送无关部门：${synced.map((s) => s.name)}`).toBeTruthy();
+			expect(synced.some((s) => s.name === "m1") && synced.some((s) => s.name === "w1") && synced.some((s) => s.name === "m2"), "研发部看板变更应同步研发部成员及直属子部在任部长").toBeTruthy();
+			expect(!synced.some((s) => s.name === "w2" || s.name === "m_qa" || s.name === "d0"), `研发部看板变更不应推送子部普通员工或无关部门：${synced.map((s) => s.name)}`).toBeTruthy();
 
+			// m1 editing own board: m1's strong scope stays unchanged (only lazyScope changes), so m1's own cache survives; m1 sees BOTH superior board and own board
+			const m1AfterOwnEdit = rt.memberContextOf("m1");
+			expect(m1AfterOwnEdit!.scope, "部长修改本部门看板不得改变自身强 scope").toBe(m1AfterRootEdit!.scope);
+			expect(m1AfterOwnEdit!.lazyScope, "部长修改本部门看板应进入自身 lazyScope").not.toBe(m1AfterRootEdit!.lazyScope);
+			expect(m1AfterOwnEdit!.state.includes("Superior board (root board):") && m1AfterOwnEdit!.state.includes("This department board (研发部):") && m1AfterOwnEdit!.state.includes("研发细节正文"), `L1 部长应同时看到上级全文与本部门看板：${m1AfterOwnEdit!.state}`).toBeTruthy();
+
+			// w1 (L1 ordinary worker): sees ONLY 研发部 board (no root board), strong scope changes immediately
 			const w1AfterDeptEdit = rt.memberContextOf("w1");
-			expect(w1AfterDeptEdit!.scope, "本部门看板变更应立刻改变本部门成员 scope").not.toBe(w1AfterRootHeadingEdit!.scope);
-			expect(w1AfterDeptEdit!.state.includes("研发细节正文") && w1AfterDeptEdit!.state.includes("# 根目标 v2"), `L1 成员应同时看到根大纲与本部门全文：${w1AfterDeptEdit!.state}`).toBeTruthy();
+			expect(w1AfterDeptEdit!.scope, "本部门看板变更应立刻改变本部门普通员工 scope").not.toBe(w1AfterRootEdit!.scope);
+			expect(w1AfterDeptEdit!.state.includes("研发细节正文") && !w1AfterDeptEdit!.state.includes("根目标"), `L1 普通员工应只看本部门看板、不看根看板：${w1AfterDeptEdit!.state}`).toBeTruthy();
 
-			// An L2 member sees only the L1 (research) outline + the L2 (frontend group) full text, never the root board
+			// m2 (L2 sitting manager): sees 研发部 full text (strong scope changes), never sees root board; w2 (L2 ordinary worker) still sees nothing until 前端组 board is written
+			const m2AfterL1Edit = rt.memberContextOf("m2");
+			expect(m2AfterL1Edit!.scope, "L1 看板变更应立刻改变 L2 部长强 scope").not.toBe(m2Before!.scope);
+			expect(m2AfterL1Edit!.state.includes('Superior board (superior "研发部" board):') && m2AfterL1Edit!.state.includes("研发细节正文") && !m2AfterL1Edit!.state.includes("根目标"), `L2 部长应看到 L1 全文而非根看板：${m2AfterL1Edit!.state}`).toBeTruthy();
+			expect(!rt.memberContextOf("w2")!.state.includes("研发细节正文"), "L2 普通员工不应看到 L1 看板").toBeTruthy();
+
+			// Writing 前端组 board: w2 sees ONLY 前端组 board (strong scope changes); m2 keeps strong scope and updates lazyScope
 			rt.writeDepartmentBoard("前端组", "前端组本级正文：先做状态栏");
+			const m2AfterOwnEdit = rt.memberContextOf("m2");
 			const w2After = rt.memberContextOf("w2");
-			expect(w2After!.state.includes("# 研发主线") && w2After!.state.includes("## 接口契约"), `L2 成员应看到 L1 大纲：${w2After!.state}`).toBeTruthy();
-			expect(!w2After!.state.includes("研发细节正文") && !w2After!.state.includes("根目标"), `L2 成员不应看到 L1 正文或根看板：${w2After!.state}`).toBeTruthy();
-			expect(w2After!.state.includes("前端组本级正文：先做状态栏"), `L2 成员应看到本级看板全文：${w2After!.state}`).toBeTruthy();
-			expect(w2After!.scope, "L2 本级看板写入后 scope 应改变").not.toBe(w2Before!.scope);
+			expect(m2AfterOwnEdit!.scope, "L2 部长改本部门看板不破自身强 scope").toBe(m2AfterL1Edit!.scope);
+			expect(m2AfterOwnEdit!.lazyScope, "L2 部长改本部门看板进入 lazyScope").not.toBe(m2AfterL1Edit!.lazyScope);
+			expect(w2After!.state.includes("前端组本级正文：先做状态栏") && !w2After!.state.includes("研发细节正文") && !w2After!.state.includes("根目标"), `L2 普通员工应只看到本级看板：${w2After!.state}`).toBeTruthy();
+			expect(w2After!.scope, "L2 本级看板写入后普通员工 scope 应改变").not.toBe(w2Before!.scope);
 
-			// Calling buildMemberState without parentBoard stays backward compatible
-			const legacyBuilt = buildMemberState({ member: team.members.w1, team, statuses: [], board: "直接看板", tasks: [] });
-			expect(legacyBuilt.state.includes("直接看板") && !legacyBuilt.state.includes("上级大纲"), "兼容模式不应拼上级大纲").toBeTruthy();
+			// buildMemberState enforces leaf isolation even if a caller passes parentBoard for a non-manager worker
+			const leafBuilt = buildMemberState({ member: team.members.w1!, team, statuses: [], board: "直接看板", parentBoard: "不该出现的上级看板", tasks: [] });
+			expect(leafBuilt.state.includes("直接看板") && !leafBuilt.state.includes("不该出现的上级看板"), "普通成员即使传入 parentBoard 也不应渲染上级看板").toBeTruthy();
 		} finally {
 			rt.stop();
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("状态块统一排布：Boss 与成员共享 [TEAM] -> [BOARD] -> [NOTES]/[FACTS] -> [TASKS] -> [PLAN] 顺序且 [PLAN] 不进 scope", () => {
+	const team: Team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "eng", manager: "m1", members: ["m1", "w1"] }],
+		members: {
+			m1: { name: "m1", codename: "老周", role: "manager", department: "eng", hiredAt: "", sessionFile: "", generation: 1 },
+			w1: { name: "w1", codename: "阿岩", role: "worker", department: "eng", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const activePlan = {
+		note: "阶段推进",
+		steps: [
+			{ title: "调研", status: "done" as const },
+			{ title: "实现", status: "in_progress" as const },
+			{ title: "验证", status: "pending" as const },
+		],
+		updatedAt: 1,
+		revision: 1,
+	};
+
+	const bossState = buildStewardState({
+		task: "统一排布",
+		team,
+		statuses: [],
+		board: "根看板基线",
+		paused: true,
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "重构看板", state: "active", plan: activePlan }],
+	});
+	expect(bossState, "Boss 状态块应生成").toBeTruthy();
+	const bText = bossState!.state;
+	const bTeam = bText.indexOf("[TEAM]");
+	const bBoard = bText.indexOf("[BOARD]");
+	const bTasks = bText.indexOf("[TASKS");
+	const bPlan = bText.indexOf("[PLAN]");
+	const bNow = bText.indexOf("[NOW]");
+	expect(bTeam >= 0 && bTeam < bBoard && bBoard < bTasks && bTasks < bPlan && bPlan < bNow, `Boss 排布应为 [TEAM] -> [BOARD] -> [TASKS] -> [PLAN] -> [NOW]：\n${bText}`).toBeTruthy();
+
+	const bossNoTask = buildStewardState({
+		task: "待立项需求",
+		team,
+		statuses: [],
+		board: "根看板基线",
+		paused: true,
+		bossTasks: [],
+	});
+	const bgText = bossNoTask!.state;
+	expect(bgText.indexOf("[TEAM]") < bgText.indexOf("[BOARD]") && bgText.indexOf("[BOARD]") < bgText.indexOf("[GOAL]") && bgText.indexOf("[GOAL]") < bgText.indexOf("[NOW]"), `Boss 无根任务时排布应为 [TEAM] -> [BOARD] -> [GOAL] -> [NOW]：\n${bgText}`).toBeTruthy();
+
+	const memberState = buildMemberState({
+		member: team.members.m1!,
+		team,
+		statuses: [],
+		parentBoard: "根看板基线",
+		parentBoardLabel: "root board",
+		board: "部门看板基线",
+		notes: "交接笔记",
+		facts: "- 已完成 A",
+		tasks: [{ taskId: "t-m1", assigner: "boss", assignerLabel: "boss", text: "带队实现", state: "active", plan: activePlan }],
+	});
+	const mText = memberState.state;
+	const mTeam = mText.indexOf("[TEAM]");
+	const mBoard = mText.indexOf("[BOARD]");
+	const mNotes = mText.indexOf("[NOTES]");
+	const mFacts = mText.indexOf("[FACTS]");
+	const mTasks = mText.indexOf("[TASKS");
+	const mPlan = mText.indexOf("[PLAN]");
+	expect(
+		mTeam >= 0 && mTeam < mBoard && mBoard < mNotes && mNotes < mFacts && mFacts < mTasks && mTasks < mPlan,
+		`成员排布应为 [TEAM] -> [BOARD] -> [NOTES] -> [FACTS] -> [TASKS] -> [PLAN]：\n${mText}`,
+	).toBeTruthy();
+
+	// Updating [PLAN] must not drift scope or lazyScope for Boss or Member
+	const updatedPlan = { ...activePlan, steps: [{ title: "调研", status: "done" as const }, { title: "实现", status: "done" as const }, { title: "验证", status: "in_progress" as const }], revision: 2 };
+	const bossUpdated = buildStewardState({
+		task: "统一排布",
+		team,
+		statuses: [],
+		board: "根看板基线",
+		paused: true,
+		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "重构看板", state: "active", plan: updatedPlan }],
+	});
+	expect(bossUpdated!.scope === bossState!.scope && bossUpdated!.lazyScope === bossState!.lazyScope, "Boss 更新 [PLAN] 不得改变 scope/lazyScope").toBeTruthy();
+	const memberUpdated = buildMemberState({
+		member: team.members.m1!,
+		team,
+		statuses: [],
+		parentBoard: "根看板基线",
+		parentBoardLabel: "root board",
+		board: "部门看板基线",
+		notes: "交接笔记",
+		facts: "- 已完成 A",
+		tasks: [{ taskId: "t-m1", assigner: "boss", assignerLabel: "boss", text: "带队实现", state: "active", plan: updatedPlan }],
+	});
+	expect(memberUpdated.scope === memberState.scope && memberUpdated.lazyScope === memberState.lazyScope, "成员更新 [PLAN] 不得改变 scope/lazyScope").toBeTruthy();
 });
 
 it("部门看板解散与召回：有成员解散存档并随整部门召回恢复，空部门解散同样清理且不留给新建同名部门", async () => {
@@ -893,17 +997,17 @@ it("注入缓存：截断线之后的正文改动不改变块内容，就不该�
 	const withTail = (prefixLen: number, total: number, ch: string) => "a".repeat(prefixLen) + ch.repeat(total - prefixLen);
 	const plain = (text: string, cut: number) => text.slice(0, cut);
 
-	// 1) Boss [BOARD]: truncated at 600 characters.
-	const boardA = withTail(600, 700, "b");
-	const boardB = withTail(600, 700, "c");
-	expect(plain(boardA, 600) === plain(boardB, 600) && boardA.length === boardB.length, "前置：黑板可见前缀与总长一致").toBeTruthy();
+	// 1) Boss [BOARD]: truncated at 800 characters.
+	const boardA = withTail(800, 900, "b");
+	const boardB = withTail(800, 900, "c");
+	expect(plain(boardA, 800) === plain(boardB, 800) && boardA.length === boardB.length, "前置：黑板可见前缀与总长一致").toBeTruthy();
 	const bossA = buildStewardState({ task: "巡检", team, statuses, board: boardA, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }] });
 	const bossB = buildStewardState({ task: "巡检", team, statuses, board: boardB, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }] });
 	expect(bossA!.state, "前置：Boss 块内容应逐字相同").toBe(bossB!.state);
 	expect(bossA!.scope, "Boss 强一致 scope 不该因黑板截断线后的改动而变").toBe(bossB!.scope);
 	expect(bossA!.lazyScope, `Boss lazyScope 不该因黑板截断线后的改动而变：${bossA!.lazyScope} ≠ ${bossB!.lazyScope}`).toBe(bossB!.lazyScope);
 
-	// 2) Member [BOARD] / [NOTES] / Current body: truncated at 600 / 800 / 1200 characters.
+	// 2) Leaf member [BOARD] / [NOTES] / Current body: truncated at 800 / 800 / 1200 characters.
 	const memberInput = (over: { text?: string } & Record<string, unknown> = {}) => ({
 		member: team.members.w1!,
 		team,
@@ -915,6 +1019,22 @@ it("注入缓存：截断线之后的正文改动不改变块内容，就不该�
 	expect(memberA.state, "前置：成员块内容应逐字相同").toBe(memberB.state);
 	expect(memberA.scope, "成员 scope 不该因黑板截断线后的改动而变").toBe(memberB.scope);
 	expect(memberA.lazyScope, "成员 lazyScope 不该因黑板截断线后的改动而变").toBe(memberB.lazyScope);
+
+	// 2b) Sitting manager dual [BOARD]: superior board truncated at 800 (strong scope), own department board truncated at 400 (lazyScope).
+	const ownBoardA = withTail(400, 500, "x");
+	const ownBoardB = withTail(400, 500, "y");
+	const mgrBase = {
+		member: team.members.m1!,
+		team,
+		statuses,
+		tasks: [{ taskId: "t-mgr", assigner: "boss", assignerLabel: "boss", text: "统筹", state: "active" as const }],
+	};
+	const mgrSupA = buildMemberState({ ...mgrBase, parentBoard: boardA, parentBoardLabel: "root board", board: ownBoardA });
+	const mgrSupB = buildMemberState({ ...mgrBase, parentBoard: boardB, parentBoardLabel: "root board", board: ownBoardB });
+	expect(mgrSupA.state, "前置：部长双看板截断线后改动块内容应逐字相同").toBe(mgrSupB.state);
+	expect(mgrSupA.scope, "部长上级看板 800 字截断线后改动不该漂移 scope").toBe(mgrSupB.scope);
+	expect(mgrSupA.lazyScope, "部长本部门看板 400 字截断线后改动不该漂移 lazyScope").toBe(mgrSupB.lazyScope);
+	expect(mgrSupA.state.includes("900 chars total") && mgrSupA.state.includes("500 chars total"), `部长双看板应分别按 800 / 400 字截断提示：\n${mgrSupA.state}`).toBeTruthy();
 
 	const notesA = withTail(800, 900, "d");
 	const notesB = withTail(800, 900, "e");

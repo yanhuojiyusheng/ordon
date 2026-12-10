@@ -19,7 +19,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
-import { alignDepartments, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
@@ -2583,6 +2583,7 @@ export class StewardRuntime {
 		// // The ledger's unreadable state must be refreshed from disk every turn: the member block's task area must also say "unreadable" explicitly, and revert to the normal block as soon as it is repaired.
 		this.tasks.reloadAssignedTasks();
 		const dept = departmentOf(member);
+		const isHead = Boolean(dept && member.role === "manager" && departmentBy(this.team, dept)?.manager === member.name);
 		let board: string;
 		let boardPath: string;
 		let parentBoard: string | undefined;
@@ -2594,15 +2595,17 @@ export class StewardRuntime {
 		} else {
 			board = this.readDepartmentBoard(dept);
 			boardPath = departmentBoardFile(this.paths, dept);
-			const parentDept = parentOf(this.team, dept);
-			if (parentDept) {
-				parentBoard = this.readDepartmentBoard(parentDept);
-				parentBoardLabel = `superior "${parentDept}" board`;
-				parentBoardPath = departmentBoardFile(this.paths, parentDept);
-			} else {
-				parentBoard = this.readBoard();
-				parentBoardLabel = "root board";
-				parentBoardPath = this.paths.board;
+			if (isHead) {
+				const parentDept = parentOf(this.team, dept);
+				if (parentDept) {
+					parentBoard = this.readDepartmentBoard(parentDept);
+					parentBoardLabel = `superior "${parentDept}" board`;
+					parentBoardPath = departmentBoardFile(this.paths, parentDept);
+				} else {
+					parentBoard = this.readBoard();
+					parentBoardLabel = "root board";
+					parentBoardPath = this.paths.board;
+				}
 			}
 		}
 		const notes = this.readNotes(name);
@@ -3695,10 +3698,16 @@ export class StewardRuntime {
 
 	writeBoard(content: string): string {
 		const path = writeBoard(this.paths, content);
-		// // Sync only the members affected by the root board (boss's direct members + first-level department members); second-level and deeper sub-departments do not read the root board directly.
+		// Sync only the members that read the root board (boss's direct reports and sitting level-1 department managers); ordinary department workers and deeper sub-departments do not read the root board directly.
 		for (const member of Object.values(this.team.members)) {
 			const dept = departmentOf(member);
-			if (!dept || !parentOf(this.team, dept)) {
+			const isL1Manager = Boolean(
+				dept &&
+				!parentOf(this.team, dept) &&
+				member.role === "manager" &&
+				departmentBy(this.team, dept)?.manager === member.name,
+			);
+			if (!dept || isL1Manager) {
 				void this.syncMemberContext(member.name, false).catch(() => {});
 			}
 		}
@@ -3712,10 +3721,16 @@ export class StewardRuntime {
 
 	writeDepartmentBoard(department: string, content: string): string {
 		const path = writeDepartmentBoard(this.paths, department, content);
-		// // Sync only this department's members (the department body, scope in effect) and direct sub-department members (the superior outline, lazyScope piggybacked).
+		// Sync this department's members (ordinary staff: strong scope; sitting manager: lazyScope own-board cache) and sitting managers of direct sub-departments (superior board: strong scope).
 		for (const member of Object.values(this.team.members)) {
 			const dept = departmentOf(member);
-			if (dept === department || (dept && parentOf(this.team, dept) === department)) {
+			const isDirectSubManager = Boolean(
+				dept &&
+				parentOf(this.team, dept) === department &&
+				member.role === "manager" &&
+				departmentBy(this.team, dept)?.manager === member.name,
+			);
+			if (dept === department || isDirectSubManager) {
 				void this.syncMemberContext(member.name, false).catch(() => {});
 			}
 		}

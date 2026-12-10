@@ -28,7 +28,7 @@ export function createMemberBoardTool(
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`${deptLabelEn} board tool: maintain this department's breakdown goals, interface contracts and boundaries (no running history log). Writes sync immediately to the department members (full text, effective at once) and to direct sub-departments (heading outline only, keeps prompt cache). Omit content to read the current board; pass department for a read-only view of a direct sub-department board.`,
+			`${deptLabelEn} board tool: maintain this department's breakdown goals, interface contracts and boundaries (no running history log). Writes sync immediately to this department's members and direct sub-department managers (truncated past 800 chars in their [BOARD]). Omit content to read the current board; pass department for a read-only view of a direct sub-department board.`,
 		promptSnippet: "Read or write your department board, or read a direct sub-department board (read-only).",
 		parameters,
 		async execute(_id, params) {

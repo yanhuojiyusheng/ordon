@@ -115,10 +115,10 @@ export function sanitizeSectionPayload(text: string): string {
 
 /* Inline limit for the goal text. */
 export const GOAL_MAX_CHARS = 300;
-/* Board injection limit: content beyond it is truncated at a line boundary with a pointer to `board()` / the current team's real `board.md`. */
-export const BOARD_MAX_CHARS = 600;
-/* Outline limit for the parent-level board digest (prefer Markdown headings, fall back to the first 3 lines when there are none). */
-export const PARENT_BOARD_OUTLINE_MAX_CHARS = 160;
+/* Board injection limit for Boss's root board, leaf members' received board, and a sitting manager's superior board. */
+export const BOARD_MAX_CHARS = 800;
+/* Own department board injection limit for a sitting manager (paired with the superior board up to BOARD_MAX_CHARS). */
+export const MANAGER_OWN_BOARD_MAX_CHARS = 400;
 /* Limit for the current task body in the member status block: when too long it is persisted to the current team's `tasks/<taskId>.md` with a `get_task` pointer. */
 export const MEMBER_TASK_MAX_CHARS = 1200;
 /* Limit for personal notes in the member status block. */
@@ -161,11 +161,11 @@ export interface MemberInjectInput {
 	board?: string;
  /* File path of this level's board (used for `read` pointers when content is truncated). */
 	boardPath?: string;
- /* Raw text of the parent-level board (the root board for first-level departments, the level-1 parent department board for level-2 sub-departments); only the heading outline is injected. */
+ /* Raw text of the superior's board (only injected for a sitting department manager: root board for level-1 managers, parent department board for level-2+ managers; truncated at BOARD_MAX_CHARS in strong scope). */
 	parentBoard?: string;
- /* Display label of the parent-level board (e.g. `root board` / `parent "engineering" board`). */
+ /* Display label of the superior's board (e.g. `root board` / `superior "engineering" board`). */
 	parentBoardLabel?: string;
- /* File path of the parent-level board (for reading the full content on demand). */
+ /* File path of the superior's board (for reading the full content on demand when truncated). */
 	parentBoardPath?: string;
 	notes?: string;
 	facts?: string;
@@ -178,37 +178,6 @@ export interface MemberInjectInput {
 	tasksReadFault?: boolean;
  /* This process read the ledger successfully before: when the read fails and memory is empty it distinguishes "once read as empty" from a cold start. */
 	ledgerLoadedOnce?: boolean;
-}
-
-/**
- * Extracts the outline of the parent-level board:
- * - prefer Markdown heading lines (`#` / `##` / `###`, ignoring `#` comments inside code blocks);
- * - with no headings, fall back to the first 3 non-empty lines;
- * - finally truncate at a line boundary to `maxChars` (default 160 characters).
- */
-export function summarizeBoardOutline(content: string, maxChars = PARENT_BOARD_OUTLINE_MAX_CHARS): string {
-	const normalized = content.replace(/\r\n/g, "\n").trim();
-	if (!normalized) return "";
-	const rawLines = normalized.split("\n");
-	const headings: string[] = [];
-	const fallback: string[] = [];
-	let inFence = false;
-	for (const line of rawLines) {
-		const trimmed = line.trim();
-		if (/^(?:```|~~~)/.test(trimmed)) {
-			inFence = !inFence;
-			continue;
-		}
-		if (!trimmed) continue;
-		if (fallback.length < 3) fallback.push(trimmed);
-		if (inFence) continue;
-		const match = /^(#{1,3})\s+(.+?)\s*#*$/.exec(trimmed);
-		if (match) headings.push(`${match[1]} ${match[2]}`);
-	}
-	const source = headings.length > 0 ? headings.join("\n") : fallback.join("\n");
-	if (!source) return "";
-	const cut = truncateLines(source, maxChars);
-	return cut.truncated ? `${cut.text}\n…` : cut.text;
 }
 
 /* Squeezes one line of text into a single line and limits its length. */
@@ -474,20 +443,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	];
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
-	if (taskText && bossTasks.length === 0) {
-		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
-		const goalHint = goal.truncated ? "\n… [truncated; full goal: get_task()]" : "";
-		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
-	}
-
 	if (members.length > 0) {
 		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
-	}
-
-	if (bossTasks.length > 0 || tasksFault) {
-		lines.push(
-			formatMemberTasks(bossTasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
-		);
 	}
 
 	const board = (input.board ?? "").trim();
@@ -497,6 +454,23 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			? `\n… [truncated, ${cut.totalChars} chars total; full content: board() or read ${boardHintPath(input.paths)}]`
 			: "";
 		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
+	}
+
+	if (taskText && bossTasks.length === 0) {
+		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
+		const goalHint = goal.truncated ? "\n… [truncated; full goal: get_task()]" : "";
+		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
+	}
+
+	if (bossTasks.length > 0 || tasksFault) {
+		lines.push(
+			formatMemberTasks(bossTasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+		);
+	}
+
+	const bossPlanSection = formatCurrentPlan(bossTasks);
+	if (bossPlanSection) {
+		lines.push(bossPlanSection);
 	}
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
@@ -693,6 +667,19 @@ function formatPeerInline(m: Member, selfName: string, dups: ReadonlySet<string>
 	return memberLabel(m, m.name, dups, selfName);
 }
 
+/** Renders the standalone `[PLAN]` section for the current task when it has unfinished steps (never enters scope; rides along on re-anchors). */
+function formatCurrentPlan(tasks: readonly MemberTaskEntry[]): string | undefined {
+	const { current } = taskRenderSlots(tasks);
+	if (!current?.plan || current.plan.steps.length === 0) return undefined;
+	const counts = planCounts(current.plan);
+	if (counts.done >= counts.total) return undefined;
+	const lines = ["[PLAN]"];
+	for (const pLine of renderPlanTreeLines(current.plan)) {
+		lines.push(sanitizeSectionPayload(pLine));
+	}
+	return lines.join("\n");
+}
+
 function formatMemberTasks(
 	tasks: readonly MemberTaskEntry[],
 	paths?: StatePaths,
@@ -754,14 +741,6 @@ function formatMemberTasks(
 			lines.push(`  [${REWORK_SECTION_MARKER}]\n${rwIndented}`);
 			if (rw.truncated) {
 				lines.push(`  … [truncated; full rework request: get_task({ taskId: "${current.taskId}" })]`);
-			}
-		}
-		if (current.plan && current.plan.steps.length > 0) {
-			const counts = planCounts(current.plan);
-			if (counts.done < counts.total) {
-				for (const pLine of renderPlanTreeLines(current.plan)) {
-					lines.push(`  ${sanitizeSectionPayload(pLine)}`);
-				}
 			}
 		}
 		if (current.parentTaskId) {
@@ -874,29 +853,35 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
 	const board = (input.board ?? "").trim();
-	const parentBoardRaw = (input.parentBoard ?? "").trim();
-	const parentOutline = parentBoardRaw ? summarizeBoardOutline(parentBoardRaw) : "";
+	const superiorBoard = isHead ? (input.parentBoard ?? "").trim() : "";
 	const ownBoardHint = input.boardPath ?? boardHintPath(input.paths);
-	if (parentOutline || board) {
+	if (isHead) {
 		const boardParts: string[] = [];
-		if (parentOutline) {
-			const parentLabel = input.parentBoardLabel || "parent board";
+		if (superiorBoard) {
+			const parentLabel = input.parentBoardLabel || "superior board";
 			const parentHint = input.parentBoardPath ?? boardHintPath(input.paths);
-			boardParts.push(`Parent outline (${parentLabel}, full content: read ${parentHint}):\n${sanitizeSectionPayload(parentOutline)}`);
+			const cut = truncateLines(superiorBoard, BOARD_MAX_CHARS);
+			const hint = cut.truncated
+				? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${parentHint}]`
+				: "";
+			boardParts.push(`Superior board (${parentLabel}):\n${sanitizeSectionPayload(cut.text)}${hint}`);
 		}
 		if (board) {
-			const cut = truncateLines(board, BOARD_MAX_CHARS);
+			const cut = truncateLines(board, MANAGER_OWN_BOARD_MAX_CHARS);
 			const hint = cut.truncated
-				? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${ownBoardHint}]`
+				? `\n… [truncated, ${cut.totalChars} chars total; full content: board() or read ${ownBoardHint}]`
 				: "";
-			if (parentOutline) {
-				const ownLabel = dept ? `this department board (${dept})` : "this board";
-				boardParts.push(`${ownLabel}:\n${sanitizeSectionPayload(cut.text)}${hint}`);
-			} else {
-				boardParts.push(`${sanitizeSectionPayload(cut.text)}${hint}`);
-			}
+			boardParts.push(`This department board (${dept}):\n${sanitizeSectionPayload(cut.text)}${hint}`);
 		}
-		lines.push(`[BOARD]\n${boardParts.join("\n\n")}`);
+		if (boardParts.length > 0) {
+			lines.push(`[BOARD]\n${boardParts.join("\n\n")}`);
+		}
+	} else if (board) {
+		const cut = truncateLines(board, BOARD_MAX_CHARS);
+		const hint = cut.truncated
+			? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${ownBoardHint}]`
+			: "";
+		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
 	const notes = (input.notes ?? "").trim();
@@ -912,25 +897,34 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	}
 
 	lines.push(
-			formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
+		formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
 	);
 
+	const memberPlanSection = formatCurrentPlan(tasks);
+	if (memberPlanSection) {
+		lines.push(memberPlanSection);
+	}
+
  // Member-side two-layer scope plus cache-preserving convergence metadata:
- // - strong-consistency scope: own role/department, personal handover notes, this level's board text ([BOARD]) and actionable tasks (active/queued) changes enter scope;
- // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, parent board outline and pending_review ids ride along plus the 33-round fallback;
+ // - strong-consistency scope: own role/department, personal handover notes, received board text (for leaf members: own level's board at BOARD_MAX_CHARS; for sitting managers: superior board at BOARD_MAX_CHARS) and actionable tasks (active/queued) changes enter scope;
+ // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, a sitting manager's own department board (MANAGER_OWN_BOARD_MAX_CHARS, so self-edits never pierce own cache) and pending_review ids ride along plus the 33-round fallback;
  // - taskScopeBase / taskScopeEntries: only record the slot-independent contract fingerprint of the non-task baseline and active/queued tasks,
  // letting LiveContext recognize "report(done) / finish_task(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
- // - [FACTS] and plan enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
+ // - [FACTS] and [PLAN] enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
 	const reviewTasks = tasks.filter((t) => t.state === "pending_review");
+	const strongBoardSig = isHead
+		? renderedSignature(superiorBoard, BOARD_MAX_CHARS)
+		: renderedSignature(board, BOARD_MAX_CHARS);
+	const lazyOwnBoardSig = isHead ? renderedSignature(board, MANAGER_OWN_BOARD_MAX_CHARS) : "";
 	const taskScopeBase = [
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
   // [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
 		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
-		renderedSignature(board, BOARD_MAX_CHARS),
+		strongBoardSig,
 	].join("|");
 	const taskScopeEntries: Record<string, string> = {};
 	for (const t of actionableTasks) {
@@ -951,7 +945,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.department ?? ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
   // The parent task title is rendered only for Current ("parent task: ... - title"); the other entries cannot see it.
 		slots.current?.parentTitle ?? "",
-		shortHash(parentOutline),
+		lazyOwnBoardSig,
 		reviewTasks.map((t) => t.taskId).join(","),
 	].join("|");
 

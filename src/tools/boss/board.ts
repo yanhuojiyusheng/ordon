@@ -19,9 +19,9 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		label: "Board",
 		exposure: "model-only",
 		description:
-			"Layered shared board tool: with department left empty, read/write the root board .pi/steward/board.md (direct reports see the full text, top-level departments see the heading outline; organize with Markdown headings). Passing department switches to a read-only view of a direct top-level department board. Omit content to return the current board; pass content to write the root board (an empty string clears it).",
+			"Layered shared board tool: with department left empty, read/write the root board .pi/steward/board.md (direct reports and top-level department managers see it in [BOARD], truncated past 800 chars). Passing department switches to a read-only view of a direct top-level department board. Omit content to return the current board; pass content to write the root board (an empty string clears it).",
 		promptSnippet:
-			"Read/write the root board (layered sync to direct reports and top-level departments), or pass department for a read-only direct-department board.",
+			"Read/write the root board (synced to direct reports and top-level managers), or pass department for a read-only direct-department board.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

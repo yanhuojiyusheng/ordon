@@ -138,11 +138,15 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		expect(out3.filter((m) => blockOf(m) === "steward-context").length, "重锚后旧块必须被删除，只留 1 个最新块").toBe(1);
 		expect(blockOf(out3.at(-1)!) === "steward-context" && (out3.at(-1) as LiveMessage).content.includes("t-2"), "新块必须落在最新尾部").toBeTruthy();
 
-		// A boss board edit is broadcast to every state block automatically (without forcing reanchor; members pick it up via lazyScope or the next dispatch), so board need not be repeated in create_task
+		// A boss root-board edit syncs automatically to Boss-direct members and sitting L1 managers (not ordinary department workers); a department-board edit syncs to that department's staff.
 		runtime.writeBoard("黑板 v2：优先修 R38");
 		await new Promise((resolve) => setImmediate(resolve));
-		expect(pushed.some((p) => p.member === "w1" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给修复部成员").toBeTruthy();
-		expect(pushed.some((p) => p.member === "m_rev" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给审查部部长").toBeTruthy();
+		expect(pushed.some((p) => p.member === "m_fix" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改根黑板应以非强重锚方式同步给修复部部长").toBeTruthy();
+		expect(pushed.some((p) => p.member === "m_rev" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改根黑板应以非强重锚方式同步给审查部部长").toBeTruthy();
+		expect(!pushed.some((p) => p.member === "w1"), "修改根黑板不应直推给部门普通成员 w1").toBeTruthy();
+		runtime.writeDepartmentBoard("修复部", "修复部黑板：优先修 R38");
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(pushed.some((p) => p.member === "w1" && !p.reanchor && p.state.includes("修复部黑板：优先修 R38")), "修改本部门黑板应以非强重锚方式同步给修复部成员 w1").toBeTruthy();
 
 		// After dispatch, finish_task removes the task and re-anchors to the idle hint
 		const t = await runtime.createTask("w1", "修复 R38 palette 缓存");

@@ -448,11 +448,11 @@ it("注入：黑板超长时截断并指路 board.md", async () => {
 	expect(built!.state.length, `块不该被黑板撑爆: ${built!.state.length}`).toBeLessThan(1400);
 
 	// R-16: when the truncation point falls inside a surrogate pair it must not leave a lone half, and it must still fit the budget.
-	const surrogateBoard = `${"x".repeat(598)}😀${"y".repeat(400)}`;
+	const surrogateBoard = `${"x".repeat(798)}😀${"y".repeat(400)}`;
 	const clipped = buildStewardState({ task: "审查", team, statuses: [], board: surrogateBoard, planned: true });
 	const boardLine = clipped!.state.split("\n").find((line) => line.startsWith("x"));
 	expect(boardLine, "截断后的黑板行应保留在块里").not.toBe(undefined);
-	expect(boardLine!.length, `黑板截断不得超原预算: ${boardLine!.length}`).toBeLessThanOrEqual(600);
+	expect(boardLine!.length, `黑板截断不得超原预算: ${boardLine!.length}`).toBeLessThanOrEqual(800);
 	expect(isWellFormed(clipped!.state), "截断后不得留下孤立代理项（半个 emoji）").toBeTruthy();
 
 	// R-16: the same guarantee for oneLine (the Next row summary, budget 120).
