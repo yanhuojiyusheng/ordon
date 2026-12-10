@@ -27,15 +27,15 @@ import type { TokenTraceRecord } from "../../src/workflow/token-trace.js";
 import * as traceMod from "../../src/workflow/token-trace.js";
 import { freshProject } from "../helpers/fixture.js";
 
-/** 子进程直跑 `.ts`：strip-types + `src/` 内 `.js`→`.ts` 的解析回退钩子。 */
+/** Run a `.ts` file directly in a child process: strip-types + the `.js`->`.ts` resolution fallback hook inside `src/`. */
 const TS_LOADER = fileURLToPath(
 	new URL("../helpers/ts-loader.mjs", import.meta.url),
 );
 const SRC_PREFIX = new URL("../../src/", import.meta.url).href;
 
 /**
- * 等子进程写出信号文件（旧 runner 的同名工具，仅本域使用故就近实现）。
- * 子进程早退或超时都立刻报错，禁止无界自旋。
+ * Wait until the child writes its signal file (the old runner's helper of the same name, kept local since only this domain uses it).
+ * An early child exit or a timeout fails at once; unbounded spinning is forbidden.
  */
 async function waitForChildFile(
 	path: string,
@@ -156,7 +156,7 @@ it("token-trace：环境变量默认开启、支持关闭/自定义路径与按�
 		"关闭后不应创建 trace 文件",
 	).toBeTruthy();
 
-	// 强制小体积阈值验证 .1 轮转与 readTokenTrace 合并读取。
+	// Force a tiny size threshold to verify .1 rotation and the merged read in readTokenTrace.
 	for (let i = 1; i <= 6; i += 1) {
 		expect(
 			appendTokenTrace(paths, makeRec(i), { env: {}, maxBytes: 1024 }),
@@ -172,7 +172,7 @@ it("token-trace：环境变量默认开启、支持关闭/自定义路径与按�
 		all.length >= 6 || all.some((r) => r.ts === 1006),
 		`合并读取应能读到最新与历史记录：count=${all.length}`,
 	).toBeTruthy();
-	// 即使当前环境设为 0 停止新写入，readTokenTrace 仍应读回已有历史。
+	// Even when this environment disables new writes (0), readTokenTrace must still read back the existing history.
 	const readWhileOff = readTokenTrace(paths, {
 		env: { PI_STEWARD_TOKEN_TRACE: "0" },
 	});
@@ -180,7 +180,7 @@ it("token-trace：环境变量默认开启、支持关闭/自定义路径与按�
 		all.length,
 	);
 
-	// 自定义写入路径也可读回；损坏行应容错跳过。
+	// A custom write path reads back too; corrupt lines are skipped tolerantly.
 	appendTokenTrace(paths, makeRec(99), {
 		env: { PI_STEWARD_TOKEN_TRACE: customPath },
 	});
@@ -208,7 +208,7 @@ it("token-trace：严格遵循 M13 脱敏口径且准确提取工具元数据与
 	const SECRET_TEXT = "SECRET_ASSISTANT_REPLY_666";
 
 	const tracker = new SessionTraceTracker();
-	// 注入块放在末尾也不应遮蔽真正触发轮次的工具返回与字符数统计。
+	// An injected block at the tail must not mask the tool result and character count of the turn that really triggered it.
 	tracker.onContext(
 		[
 			{
@@ -332,7 +332,7 @@ it("token-trace：严格遵循 M13 脱敏口径且准确提取工具元数据与
 });
 
 it("token-trace：触发源与 Bili 压缩识别（tool_only / mixed / acp_marker / auto_fold / postFold）", () => {
-	// 1) 各类入站触发识别（忽略尾部 steward-context）。
+	// 1) Recognising each inbound trigger kind (ignoring the trailing steward-context).
 	const ctxTail = {
 		role: "custom",
 		customType: "steward-context",
@@ -388,7 +388,7 @@ it("token-trace：触发源与 Bili 压缩识别（tool_only / mixed / acp_marke
 		"应识别 steward-handover",
 	).toBe("handover");
 
-	// 2) Bili 压缩各分支。
+	// 2) Every Bili compression branch.
 	const actionOnlyCompress = extractAssistantAction({
 		content: [
 			{
@@ -449,7 +449,7 @@ it("token-trace：触发源与 Bili 压缩识别（tool_only / mixed / acp_marke
 		"prompt 骤降应识别为 bili_auto_fold",
 	).toBeTruthy();
 
-	// 3) SessionTraceTracker：compress 工具成功后下一轮自动带 postFoldTurn；side_usage 不重复。
+	// 3) SessionTraceTracker: after a successful compress tool the next turn carries postFoldTurn; side_usage is not duplicated.
 	const tracker = new SessionTraceTracker();
 	tracker.onTurnStart(false, 100);
 	tracker.onAssistantMessageEnd(
@@ -520,7 +520,7 @@ it("token-trace：触发源与 Bili 压缩识别（tool_only / mixed / acp_marke
 
 it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟通边与缓存失效率根因", () => {
 	const records: TokenTraceRecord[] = [
-		// 1) coldStart：w1 首轮
+		// 1) coldStart: w1's first turn
 		{
 			version: 1,
 			kind: "turn",
@@ -551,7 +551,7 @@ it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟�
 			compression: { kind: "none" },
 			durationMs: 500,
 		},
-		// 2) stewardReanchor：w1 第二轮因状态块重锚导致 cacheWrite
+		// 2) stewardReanchor: w1's second turn pays cacheWrite because the state block got re-anchored
 		{
 			version: 1,
 			kind: "turn",
@@ -595,7 +595,7 @@ it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟�
 			},
 			durationMs: 400,
 		},
-		// 3) postCompression：w1 第三轮支付折叠后重写税 + talk 给 r1
+		// 3) postCompression: w1's third turn pays the post-fold rewrite tax + talk to r1
 		{
 			version: 1,
 			kind: "turn",
@@ -630,7 +630,7 @@ it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟�
 			compression: { kind: "none", postFoldTurn: true },
 			durationMs: 600,
 		},
-		// 4) ttlExpired：r1 空闲超 5 分钟
+		// 4) ttlExpired: r1 idle for over 5 minutes
 		{
 			version: 1,
 			kind: "turn",
@@ -666,7 +666,7 @@ it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟�
 			compression: { kind: "none" },
 			durationMs: 1500,
 		},
-		// 5) Pi compaction 旁路消耗
+		// 5) Pi compaction bypass cost
 		{
 			version: 1,
 			kind: "compaction",
@@ -752,7 +752,7 @@ it("token-trace：多维聚合准确拆解业务/Bili/压缩成本、工具/沟�
 			"4000,3100,2000" && s.cacheHealth.topMisses[0]!.input === 1000,
 		`高代价 Miss 应按实际漏命中量降序，且不得用 input 代替：${JSON.stringify(s.cacheHealth.topMisses.map((m) => ({ missed: m.missedTokens, input: m.input })))}`,
 	).toBeTruthy();
-	// extractRawUsage 兼容性 sanity check
+	// extractRawUsage compatibility sanity check
 	expect(
 		extractRawUsage({
 			input: 1,
@@ -796,7 +796,7 @@ it("token-trace：LiveContext.didReanchor 准确区分冷启动、复用与重�
 		"显式 reanchor 触发重锚时 didReanchor 应为 true",
 	).toBe(true);
 
-	// 第三方压缩工具返回成功结果时触发透明压缩重锚。
+	// A successful result from a third-party compression tool triggers transparent-compression re-anchoring.
 	live.apply("s1", [msg1, msg2], { state: "S2", scope: "task-2" });
 	expect(live.didReanchor("s1"), "常规复播应回落 false").toBe(false);
 	live.apply(
@@ -882,7 +882,7 @@ it("token-trace：StewardRuntime 吸收 rack turn_trace 事件并补全角色/�
 		`成员上下文与 taskId 补全错误：${JSON.stringify(rows[0])}`,
 	).toBeTruthy();
 
-	// 过时代次事件不得写入。
+	// Stale generation events must not be written.
 	emitMemberEvent("w1", {
 		kind: "turn_trace",
 		generation: 99,
@@ -890,7 +890,7 @@ it("token-trace：StewardRuntime 吸收 rack turn_trace 事件并补全角色/�
 	} as unknown as Parameters<(typeof rt.pool.eventHandlers)[number]>[1]);
 	expect(rt.tokenTraces().length, "过时代次的 turn_trace 应被忽略").toBe(1);
 
-	// 环境变量关闭时不新增写入。
+	// With the env var off, nothing new is written.
 	const prev = process.env.PI_STEWARD_TOKEN_TRACE;
 	process.env.PI_STEWARD_TOKEN_TRACE = "0";
 	try {
@@ -970,7 +970,7 @@ it("token-trace：boss 扩展钩子完整采集 turn / tool_usage / compaction /
 	);
 	await handler("cmd:steward")("start 排查耗电", ctx);
 
-	// 1) 主回合：context -> turn_start -> delta -> message_end + 新增 side_usage
+	// 1) Main turn: context -> turn_start -> delta -> message_end + the new side_usage
 	const baseMsgs = [{ role: "user", content: "[from user]\n排查耗电" }];
 	handler("context_with_system")(
 		{ type: "context_with_system", messages: baseMsgs },
@@ -1021,7 +1021,7 @@ it("token-trace：boss 扩展钩子完整采集 turn / tool_usage / compaction /
 		ctx,
 	);
 
-	// 2) tool_result 带 usage + session_compact 带 usage
+	// 2) tool_result with usage + session_compact with usage
 	handler("tool_result")(
 		{
 			type: "tool_result",
@@ -1294,9 +1294,9 @@ it("token-trace：analyze-tokens --sessions 支持离线直读 Pi session JSONL 
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- 并发轮转/读取交错
+// ---------------------------------------------------------------- concurrent rotation / read interleaving
 
-/** 落盘记录：600 字节量级，配合 maxBytes=1024 让每次追加都触发轮转。 */
+/** On-disk record: around 600 bytes, so maxBytes=1024 makes every append rotate. */
 const traceRecord = (
 	ts: number,
 	name = "w1",
@@ -1304,7 +1304,7 @@ const traceRecord = (
 	version: 1,
 	kind: "turn",
 	ts,
-	// 部门名填充到 300 字符：单条约 600 字节，两条即越过 1024 的轮转阈值。
+	// Department name padded to 300 chars: one record is ~600 bytes, so two of them cross the 1024 rotation threshold.
 	agent: {
 		name,
 		codename: name === "w1" ? "阿岩" : "小禾",
@@ -1345,11 +1345,11 @@ const readTraceTs = (paths: StewardPaths, includeRotated = true): number[] => {
 	];
 };
 
-/** 子进程等待放行门的兜底超时；必须小于 `waitForChildFile` 的 12s 等待上限。 */
+/** Fallback timeout for a child waiting on the release gate; must stay below `waitForChildFile`'s 12s wait cap. */
 const PROBE_GATE_TIMEOUT_MS = 8_000;
 
-/** 探针子进程：`child` 供父进程等门与清理，`done` 在退出后给出 stdout 的 JSON（非零退出即拒绝）。 */
-/** 探针 stdout 约定输出：轮转竞态用 {ok}，读快照用 {ts}。 */
+/** Probe child: `child` lets the parent wait for the gate and clean up, `done` yields the stdout JSON after exit (a non-zero exit rejects). */
+/** Probe stdout convention: {ok} for the rotation race, {ts} for read snapshots. */
 interface ProbeResult {
 	ok?: boolean;
 	ts?: number[];
@@ -1397,22 +1397,22 @@ const spawnProbe = (
 			}
 		});
 	});
-	// 父进程可能先等放行信号，再 await done。提前处理拒绝以保留正常的断言链路。
+	// The parent may wait for the release signal before awaiting done; handle the rejection early to keep the assertion chain intact.
 	done.catch(() => {});
 	return { child, done };
 };
 
-/** 放行门写入幂等：正常路径与断言失败后的清理共用同一套门，不会互相干扰。 */
+/** Idempotent gate writes: the normal path and the post-failure cleanup share one gate without interfering. */
 const openGate = (dir: string, name: string): void => {
 	try {
 		writeFileSync(join(dir, name), "1");
 	} catch {
-		// 目录已被清理时写门失败不影响断言结论。
+		// When the dir is already cleaned up, a failed gate write does not change the assertion outcome.
 	}
 };
 
 /**
- * 断言失败也要收尾：先放行所有门，再停止还活着的子进程。
+ * Clean up even when an assertion fails: release every gate first, then stop the children still alive.
  */
 const cleanupProbes = (
 	dir: string,
@@ -1423,16 +1423,16 @@ const cleanupProbes = (
 		try {
 			child.kill("SIGKILL");
 		} catch {
-			// 子进程已退出。
+			// The child has exited.
 		}
 	}
 };
 
-/** 仅用于「给写方一个固定窗口」的场景：不能换成等子进程退出，否则会掩盖锁竞争。 */
+/** Only for scenes needing "give the writer a fixed window": waiting for the child to exit would mask lock contention. */
 const sleep = (ms: number): Promise<void> =>
 	new Promise((resolve) => setTimeout(resolve, ms));
 
-/** 子进程共用头：按 buildDir 加载真实编译产物（`entry` 决定引入哪个追踪入口）。 */
+/** Shared child header: load the real build output by buildDir (`entry` picks which tracing entry to import). */
 const probeHead = (entry: string): string => `
 // 用 default 导入（CJS 命名空间对象可写），再由 syncBuiltinESMExports 把补丁同步回 ESM 绑定。
 const fs = (await import("node:fs")).default;
@@ -1456,7 +1456,7 @@ const waitGate = (name) => {
 };
 `;
 
-/** 拿旧 stat 后原地停住：让另一个进程在这段窗口里完成一次真实轮转。 */
+/** Stop in place after taking the old stat: let another process complete a real rotation inside this window. */
 const PAUSED_APPEND_PROBE = `${probeHead("appendTokenTrace")}
 const record = JSON.parse(process.env.TRACE_RECORD);
 const realStat = fs.statSync;
@@ -1484,7 +1484,7 @@ fs.writeFileSync(join(dir, "b-done"), String(ok));
 process.stdout.write(JSON.stringify({ ok }));
 `;
 
-/** 读完旧 .1 后原地停住：让写方在这段窗口里完成轮转与追加。 */
+/** Stop in place after reading the old .1: let the writer finish a rotation and an append inside this window. */
 const PAUSED_READ_PROBE = `${probeHead("readTokenTrace")}
 const realRead = fs.readFileSync;
 let paused = false;
@@ -1521,8 +1521,8 @@ it("token-trace：两进程同时轮转时保留全部历史记录（旧实现�
 		TRACE_DIR: dir,
 		TRACE_MAX_BYTES: String(TRACE_MAX_BYTES),
 	};
-	// A 取到「体积超阈值」的旧 stat 后停住；B 在这段窗口里完整跑一次 rename + append。
-	// 旧实现里 A 恢复后会用自己的 stat 结果再次 rename，覆盖 B 刚轮转出的 .1 历史。
+	// A takes the "size over threshold" stat and stops; B completes a full rename + append inside that window.
+	// Under the old implementation A renames again with its own stat on resume, overwriting the .1 history B just rotated out.
 	const probes = [];
 	try {
 		const a = spawnProbe(PAUSED_APPEND_PROBE, {
@@ -1536,7 +1536,7 @@ it("token-trace：两进程同时轮转时保留全部历史记录（旧实现�
 			TRACE_RECORD: JSON.stringify(traceRecord(5, "w2")),
 		});
 		probes.push(b);
-		// B 要么在这段窗口里直接写完（旧实现），要么被短锁挡住（修复后）：只留 100ms 窗口。
+		// B either writes through inside that window (old implementation) or gets blocked by the short lock (after the fix): only a 100ms window.
 		await sleep(100);
 		openGate(dir, "go");
 		const [aRes, bRes] = await Promise.all([a.done, b.done]);
@@ -1558,7 +1558,7 @@ it("token-trace：轮转与读取交错时只返回轮转前后的完整快照�
 	const { dir, paths } = freshProject("trace-read-race");
 	rmSync(dir, { recursive: true, force: true });
 	mkdirSync(paths.logs, { recursive: true });
-	// 合法快照只有轮转前 [1,2,3] 与轮转后 [2,3,4]；拼接会得到缺记录的 [1,4]。
+	// The only legal snapshots are [1,2,3] before rotation and [2,3,4] after; splicing yields the record-missing [1,4].
 	writeFileSync(
 		`${paths.tokenTrace}.1`,
 		`${JSON.stringify(traceRecord(1))}\n`,
@@ -1631,11 +1631,11 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
 it("token-trace：追踪锁被长时间占用时按默认预算放弃且丢弃计数可见，不拖住主流程", async () => {
 	const { dir, paths } = freshProject("trace-lock-budget");
-	// 锁键就是被保护文件自身的绝对路径：两个项目指向同一个自定义 trace 文件时也互斥。
+	// The lock key is the protected file's own absolute path: two projects pointing at the same custom trace file exclude each other too.
 	const lockPath = `${paths.tokenTrace}.lock`;
 	const probes = [];
 	try {
-		// 预算内正常写入：锁空闲时默认预算（50ms）一次即成，不因收紧预算误丢常态记录。
+		// Normal write within budget: with the lock free the default budget (50ms) succeeds first try, so tightening the budget must not drop routine records.
 		expect(
 			appendTokenTrace(paths, traceRecord(6), {
 				env: {},
@@ -1653,7 +1653,7 @@ it("token-trace：追踪锁被长时间占用时按默认预算放弃且丢弃�
 		});
 		probes.push(holder);
 		await waitForChildFile(join(dir, "locked"), holder.child);
-		// 默认预算必须是毫秒级：持锁方挂 2s 时单次追加最多阻塞一个短预算，不再拖住主线程 500ms。
+		// The default budget must be in the millisecond range: when the holder hangs for 2s, one append blocks at most a short budget instead of stalling the main thread for 500ms.
 		const defaultStarted = Date.now();
 		const defaultDropped = appendTokenTrace(paths, traceRecord(8), {
 			env: {},
@@ -1705,7 +1705,7 @@ it("token-trace：追踪锁被长时间占用时按默认预算放弃且丢弃�
 
 it("token-trace：锁忙时读取只给单一代快照，锁不可写时才无锁整段读取", async () => {
 	const { dir, paths } = freshProject("trace-read-lock-degrade");
-	// 序列化异常也必须是旁路失败：环形记录不得把异常抛给主流程。
+	// A serialisation error must fail aside too: record keeping must never throw into the main flow.
 	const cyclic = traceRecord(9);
 	cyclic.self = cyclic;
 	expect(
@@ -1716,7 +1716,7 @@ it("token-trace：锁忙时读取只给单一代快照，锁不可写时才无�
 		0,
 	);
 	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
-	// 合法快照：轮转前 [1,2,3]、轮转后 [2,3]；混合拼接会得到缺记录的 [1,2,3] 以外的错序结果。
+	// Legal snapshots: [1,2,3] before rotation and [2,3] after; a mixed splice produces something more broken than merely missing records.
 	writeFileSync(
 		`${paths.tokenTrace}.1`,
 		`${JSON.stringify(traceRecord(1))}\n`,
@@ -1737,7 +1737,7 @@ it("token-trace：锁忙时读取只给单一代快照，锁不可写时才无�
 		});
 		probes.push(holder);
 		await waitForChildFile(join(dir, "locked"), holder.child);
-		// 锁忙超预算：只读最近一代（主文件），绝不把 `.1` 与主文件无锁拼回去。
+		// Lock busy beyond budget: read only the latest generation (the main file), never splice `.1` with the main file without the lock.
 		const readBefore = tokenTraceLockStats();
 		const busy = readTokenTrace(paths, { env: {}, lockBudgetMs: 20 });
 		expect(
@@ -1754,7 +1754,7 @@ it("token-trace：锁忙时读取只给单一代快照，锁不可写时才无�
 		cleanupProbes(dir, probes);
 	}
 
-	// 锁文件不可建（同名目录占位模拟只读/权限不足）：没有并发写方，退化为无锁整段读取。
+	// Lock file cannot be created (a same-name dir simulates read-only / insufficient permission): with no concurrent writer it degrades to an unlocked full read.
 	rmSync(lockPath, { force: true });
 	mkdirSync(lockPath, { recursive: true });
 	const unlockable = readTokenTrace(paths, { env: {}, lockBudgetMs: 20 });
@@ -1765,7 +1765,7 @@ it("token-trace：锁忙时读取只给单一代快照，锁不可写时才无�
 	rmSync(lockPath, { recursive: true, force: true });
 });
 
-/** 冷读基准：直接按磁盘原文解析出 ts 序列，完全不经过被测模块的解析缓存。 */
+/** Cold-read baseline: parse the ts sequence straight from the on-disk text, bypassing the module's parse cache entirely. */
 const diskTs = (paths: StewardPaths, includeRotated = true): number[] => {
 	const collect = (file: string): number[] => {
 		if (!existsSync(file)) return [];
@@ -1800,13 +1800,13 @@ const writeRows = (file: string, rows: number[]): void =>
 	);
 
 it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，同 inode 改写一律整份重解", () => {
-	// 热读窗口里用磁盘原文解析结果作为「冷读」基准：缓存只要能改变观测结果，这里就会不等。
+	// Inside the hot-read window use the on-disk parse as the "cold read" baseline: if the cache can change what is observed, they diverge here.
 	const coldAssert = (
 		paths: StewardPaths,
 		label: string,
 		includeRotated = false,
 	): string => {
-		// 第三参必须同时喂给热读与冷读两侧；只传冷读会让「两代」场景下热读只读主文件而误判。
+		// The third argument must feed both the hot and the cold read; passing it only to the cold read makes the hot read see just the main file in "two generations" scenes and misjudge.
 		const hot = hotTs(paths, { includeRotated });
 		const cold = diskTs(paths, includeRotated).join(",");
 		expect(hot, `${label}：热读必须等于冷读，hot=${hot} cold=${cold}`).toBe(
@@ -1815,8 +1815,8 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 		return hot;
 	};
 
-	// A) 退回场景：先读 [1,2]，同 inode 原地重写成 [9,2,3]。旧末行 2 与偏移都没变，
-	//    首版「末行锚点续读尾巴」会误返 [1,2,3]，这里必须返回 [9,2,3]。
+	// A) Rollback scene: read [1,2] first, then rewrite the same inode in place as [9,2,3]. The old last line 2 and the
+	//    offset are unchanged, so the first "tail read from the last-line anchor" version wrongly returned [1,2,3]; here it must return [9,2,3].
 	const a = freshProject("trace-cache-rewrite-inplace");
 	mkdirSync(join(a.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(a.paths.tokenTrace, [1, 2]);
@@ -1835,8 +1835,8 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 		"同 inode 改写必须整份重解",
 	).toBe("9,2,3");
 
-	// B) 首末行位置不变、只改中间行且体积变大：[1,2,3] → [1,9,3,4]。
-	//    旧末行 3 与偏移不变，任何「首末行哨兵」都会误返 [1,2,3,4]。
+	// B) First and last lines keep their position, only middle lines change and the size grows: [1,2,3] -> [1,9,3,4].
+	//    The old last line 3 and the offset stay put, so any "first/last line sentinel" wrongly returns [1,2,3,4].
 	const b = freshProject("trace-cache-rewrite-middle");
 	mkdirSync(join(b.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(b.paths.tokenTrace, [1, 2, 3]);
@@ -1853,7 +1853,7 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 		"中间行改写必须整份重解",
 	).toBe("1,9,3,4");
 
-	// C) 同 inode 同体积改写：体积没变，只能靠 mtime/ctime 指纹失配重解。
+	// C) Same-inode same-size rewrite: the size is unchanged, so only an mtime/ctime fingerprint mismatch can force a reparse.
 	const c = freshProject("trace-cache-same-size");
 	mkdirSync(join(c.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(c.paths.tokenTrace, [20, 21, 22]);
@@ -1864,7 +1864,7 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 	);
 	writeRows(c.paths.tokenTrace, [30, 31, 32]);
 	const later = new Date(Date.now() + 1000);
-	utimesSync(c.paths.tokenTrace, later, later); // 拉开 mtime，避免快速连续写落入同一毫秒
+	utimesSync(c.paths.tokenTrace, later, later); // Widen the mtime gap so quick consecutive writes cannot land in the same millisecond
 	expect(statSync(c.paths.tokenTrace).ino, "夹具要求同 inode").toBe(inoCs);
 	expect(statSync(c.paths.tokenTrace).size, "夹具要求同体积").toBe(sizeCs);
 	expect(
@@ -1872,7 +1872,7 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 		"同体积改写必须整份重解",
 	).toBe("30,31,32");
 
-	// D) 原地截断（同 inode 变小）：不得保留旧记录。
+	// D) In-place truncation (same inode, smaller): stale records must not survive.
 	const d = freshProject("trace-cache-truncate");
 	mkdirSync(join(d.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(d.paths.tokenTrace, [40, 41, 42, 43]);
@@ -1886,7 +1886,7 @@ it("token-trace：解析缓存只在身份+版本指纹完全一致时复用，�
 });
 
 it("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路径串味", () => {
-	// 1) 追加后下一次读取必须立刻可见。
+	// 1) After an append the next read must see it at once.
 	const e = freshProject("trace-cache-append");
 	mkdirSync(join(e.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(e.paths.tokenTrace, [1, 2]);
@@ -1899,23 +1899,23 @@ it("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路
 	expect(hotTs(e.paths), `追加后必须立刻可见，实际 ${hotTs(e.paths)}`).toBe(
 		"1,2,3",
 	);
-	// limit 口径不变：仍取最后 N 条。
+	// The limit semantics are unchanged: still the last N entries.
 	expect(
 		hotTs(e.paths, { limit: 2 }),
 		`limit=2 应取最后两条，实际 ${hotTs(e.paths, { limit: 2 })}`,
 	).toBe("2,3");
-	// 缓存命中不得改变汇总口径。
+	// A cache hit must not change the aggregation semantics.
 	expect(
 		summarizeTokenTrace(readTokenTrace(e.paths, { env: {} })).totals.records,
 		"缓存命中后汇总条数必须仍为 3",
 	).toBe(3);
 
-	// 2) 坏半行跳过；补全成合法整行后必须被读到，且不重复既有记录。
-	appendFileSync(e.paths.tokenTrace, '{"version":1,"kind":"turn"', "utf8"); // 截断且无换行
+	// 2) A half-written line is skipped; once completed into a legal line it must be read, without duplicating existing records.
+	appendFileSync(e.paths.tokenTrace, '{"version":1,"kind":"turn"', "utf8"); // Truncated, with no trailing newline
 	expect(hotTs(e.paths), `坏半行只应被跳过，实际 ${hotTs(e.paths)}`).toBe(
 		"1,2,3",
 	);
-	appendFileSync(e.paths.tokenTrace, ',"ts":9}\n', "utf8"); // 仍是缺字段的坏行
+	appendFileSync(e.paths.tokenTrace, ',"ts":9}\n', "utf8"); // Still a field-missing corrupt line
 	expect(
 		hotTs(e.paths),
 		`补全后仍不合法，应继续保持 3 条，实际 ${hotTs(e.paths)}`,
@@ -1930,7 +1930,7 @@ it("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路
 		`坏行之后的正常记录必须可见，实际 ${hotTs(e.paths)}`,
 	).toBe("1,2,3,4");
 
-	// 3) 轮转换 inode：`.1` 换成旧主文件、主文件重建，缓存必须跟着换。
+	// 3) Rotation swaps the inode: `.1` becomes the old main file and the main file is rebuilt, so the cache must follow.
 	const f = freshProject("trace-cache-rotate");
 	mkdirSync(join(f.dir, ".pi/steward/logs"), { recursive: true });
 	writeRows(`${f.paths.tokenTrace}.1`, [1, 2]);
@@ -1947,13 +1947,13 @@ it("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路
 		diskTs(f.paths).join(","),
 	);
 
-	// 4) 缺 `.1`：只读主文件，不得因缓存残留返回轮转前的旧记录。
+	// 4) `.1` missing: read only the main file, and never return pre-rotation records left in the cache.
 	rmSync(`${f.paths.tokenTrace}.1`, { force: true });
 	expect(hotTs(f.paths), `缺 .1 时只应返回主文件，实际 ${hotTs(f.paths)}`).toBe(
 		"8",
 	);
 
-	// 5) 切路径不串味：两条不同追踪路径各自独立，交替读取互不影响。
+	// 5) Switching paths does not bleed: two different trace paths stay independent and alternating reads do not affect each other.
 	const g1 = freshProject("trace-cache-switch-a");
 	const g2 = freshProject("trace-cache-switch-b");
 	mkdirSync(join(g1.dir, ".pi/steward/logs"), { recursive: true });
@@ -1975,7 +1975,7 @@ it("token-trace：缓存不得吞掉追加/轮转/坏行补全，也不得跨路
 });
 
 it("token-trace：多路径交错读取下缓存淘汰不影响正确性（条目上限有界）", () => {
-	// 条目上限 32：造 40 条不同路径，读完后回读最早的几条，必须仍按各自文件内容返回。
+	// Entry cap 32: create 40 different paths, then read the earliest few again; each must still return its own file's content.
 	const projects = [];
 	for (let i = 0; i < 40; i += 1) {
 		const p = freshProject(`trace-cache-many-${i}`);
@@ -2001,7 +2001,7 @@ it("token-trace：返回值相互独立，调用方改写不得回写缓存与�
 		first.map((r) => r.agent.name).join(","),
 		`首读代号应为 w1，实际 ${first.map((r) => r.agent.name)}`,
 	).toBe("w1,w1,w1");
-	// 调用方就地改写第一轮返回的对象（含嵌套的 agent / toolCalls / usage）。
+	// The caller mutates the object returned by the first round in place (including the nested agent / toolCalls / usage).
 	for (const r of first) {
 		r.agent.name = "tampered";
 		r.usage.input = 999;
@@ -2024,7 +2024,7 @@ it("token-trace：返回值相互独立，调用方改写不得回写缓存与�
 		second.every((r) => r.action.toolCalls.length === 0),
 		`第二轮 toolCalls 不得被第一轮追加污染，实际 ${JSON.stringify(second[0]!.action.toolCalls)}`,
 	).toBeTruthy();
-	// 两轮必须是不同对象（否则第二轮的改写会串回第一轮与缓存）。
+	// The two rounds must be distinct objects (otherwise mutations in the second leak back into the first and the cache).
 	expect(second[0], "命中缓存必须返回新对象，不得共享同一对象引用").not.toBe(
 		first[0],
 	);
@@ -2032,7 +2032,7 @@ it("token-trace：返回值相互独立，调用方改写不得回写缓存与�
 		first[0]!.agent,
 	);
 
-	// 第三次再改，第四次仍应干净：任何次数都不能把缓存写脏。
+	// Mutate a third time; the fourth round must still be clean: no number of mutations may dirty the cache.
 	second[0]!.agent.name = "tampered-again";
 	expect(
 		readTokenTrace(paths, { env: {} })[0]!.agent.name,
@@ -2043,8 +2043,8 @@ it("token-trace：返回值相互独立，调用方改写不得回写缓存与�
 it("token-trace：单代 15 万条合法记录读取不抛（避免展开参数上限）", () => {
 	const { dir, paths } = freshProject("trace-cache-huge");
 	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
-	// 15 万条合法短行（仅 version/kind/ts/agent.name，约 65B/行，合计约 9.3MB）：
-	// 旧实现的 `out.push(...records)` 正是十几万条量级上撞 V8 实参上限而抛 RangeError。
+	// 150k legal short lines (version/kind/ts/agent.name only, ~65B each, ~9.3MB total):
+	// the old `out.push(...records)` is exactly what hits the V8 argument limit and throws RangeError at that magnitude.
 	const ROWS = 150_000;
 	const baseTs = 100_000_000;
 	const line = (ts: number): string =>
@@ -2063,7 +2063,7 @@ it("token-trace：单代 15 万条合法记录读取不抛（避免展开参数�
 	const hot = readTokenTrace(paths, { env: {} });
 	expect(hot.length, `缓存命中条数应为 ${ROWS}，实际 ${hot.length}`).toBe(ROWS);
 	expect(hot.at(-1)?.ts, "缓存命中必须读到末条").toBe(baseTs + ROWS);
-	// 聚合也要在大规模记录上跑通（summarize 逐条遍历，不展开）。
+	// Aggregation must work on large record sets too (summarize walks entry by entry without spreading).
 	expect(
 		summarizeTokenTrace(hot).totals.turns,
 		"大规模记录聚合条数必须正确",
@@ -2116,21 +2116,21 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 			},
 		},
 	];
-	// 模拟前台 ModelRegistry（find + getAll）
+	// Simulate the front-end ModelRegistry (find + getAll)
 	const registry = {
 		find: (provider: string, id: string) =>
 			models.find((m) => m.provider === provider && m.id === id),
 		getAll: () => models,
 	};
-	// 模拟 Rack ModelRuntime（getModel + getModels）
+	// Simulate the Rack ModelRuntime (getModel + getModels)
 	const runtimeRegistry = {
 		getModel: (provider: string, id: string) =>
 			models.find((m) => m.provider === provider && m.id === id),
 		getModels: () => models,
 	};
 
-	// 1) 复现 turn 1072 & 1086：上游按 group/sol（2.0/10.0/0.1）算出了 $0.1795 / $0.1596，
-	//    但真实 responseModel 是 opendesign/deepseek-v4.1-flash-eco（0.15/0.6/0.003），应重算为 ~$0.0133 / ~$0.0118。
+	// 1) Reproduce turns 1072 & 1086: upstream priced group/sol (2.0/10.0/0.1) at $0.1795 / $0.1596,
+	//    but the real responseModel is opendesign/deepseek-v4.1-flash-eco (0.15/0.6/0.003), so it should be recomputed as ~$0.0133 / ~$0.0118.
 	const tracker = new SessionTraceTracker();
 	const msg1072 = {
 		role: "assistant",
@@ -2202,7 +2202,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		`turn 1086 应对账为 $0.0118 而不是旧表 $0.1596：${JSON.stringify(t1086?.usage)}`,
 	).toBeTruthy();
 
-	// 2) 上游前缀剥离匹配：responseModel = "workbuddy/deepseek-v4.1-flash" 命中同 provider 下的裸 id "deepseek-v4.1-flash"
+	// 2) Upstream prefix stripping: responseModel = "workbuddy/deepseek-v4.1-flash" resolves to the bare id "deepseek-v4.1-flash" under the same provider
 	const prefixRates = resolveModelCostRates(runtimeRegistry, {
 		provider: "magpie",
 		requestedModel: "group/sol",
@@ -2215,7 +2215,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		`前缀剥离应命中裸模型单价：${JSON.stringify(prefixRates)}`,
 	).toBeTruthy();
 
-	// 3) 会话热切模型（无 responseModel，message.model 已切为新模型但旧费用仍按旧表算）也应按活注册表重算
+	// 3) A hot model switch mid-session (no responseModel, message.model already switched while the old cost still used the old table) must be recomputed against the live registry too
 	const hotSwitched = reconcileUsageCost(
 		{
 			input: 100_000,
@@ -2242,7 +2242,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		`热切模型后应按新模型单价重算为 $0.0156：${JSON.stringify(hotSwitched)}`,
 	).toBeLessThan(1e-8);
 
-	// 4) 供应商权威计费（totalFromProvider: true）绝不覆盖
+	// 4) Provider-authoritative billing (totalFromProvider: true) is never overwritten
 	const providerBilled = reconcileUsageCost(
 		{
 			input: 100_000,
@@ -2270,7 +2270,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		`供应商权威计费不得被覆盖：${JSON.stringify(providerBilled)}`,
 	).toBeLessThan(1e-9);
 
-	// 5) 分层计费（tiers）与 1h 长缓存写入 2x 倍率与 Pi calculateCost 同源
+	// 5) Tiered billing (tiers) and the 2x rate for 1h long-cache writes share one source with Pi calculateCost
 	const tiered = reconcileUsageCost(
 		{
 			input: 100_000,
@@ -2289,7 +2289,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		},
 		{ provider: "anthropic", requestedModel: "claude-tiered", registry },
 	);
-	// inputTokens = 260k > 200k 命中第二档 (6, 22.5, 0.6, 7.5)；shortWrite=6k@7.5, longWrite=4k@(6*2=12)
+	// inputTokens = 260k > 200k hits the second tier (6, 22.5, 0.6, 7.5); shortWrite=6k@7.5, longWrite=4k@(6*2=12)
 	const expectedTiered =
 		(100_000 * 6 + 1_000 * 22.5 + 150_000 * 0.6 + 6_000 * 7.5 + 4_000 * 12) /
 		1e6;
@@ -2298,7 +2298,7 @@ it("model-cost：路由回落与模型热切时按真实执行模型最新单价
 		`分层与 1h 长缓存计费应精确匹配：${tiered.cost} vs ${expectedTiered}`,
 	).toBeLessThan(1e-9);
 
-	// 6) extractSessionUsage（Boss /steward cost 与 TUI 统计）汇总时同样对账，不再把 185 轮放大 13~33 倍
+	// 6) extractSessionUsage (Boss /steward cost and TUI stats) reconciles the same way instead of inflating 185 turns 13-33x
 	const sessionEntries = [
 		{ type: "message", message: msg1072 },
 		{ type: "message", message: msg1086 },

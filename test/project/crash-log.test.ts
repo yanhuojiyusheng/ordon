@@ -22,7 +22,7 @@ import {
 } from "../../src/project/crash-log.js";
 import * as hostModule from "../../src/rack/host.js";
 
-/** `String.prototype.isWellFormed` 属 ES2024，本仓 lib 未含；按规范语义自判孤立代理对。 */
+/** `String.prototype.isWellFormed` is ES2024 and this repo's lib lacks it; judge lone surrogate pairs by the spec semantics. */
 const wellFormed = (text: string): boolean => {
 	for (let i = 0; i < text.length; i += 1) {
 		const code = text.charCodeAt(i);
@@ -37,7 +37,7 @@ const wellFormed = (text: string): boolean => {
 	return true;
 };
 
-/** `rackFor` / `child` / `buffer` 是 RackPool/RackProcess 的内部面，用例要观测它们，故在这里显式开洞。 */
+/** `rackFor` / `child` / `buffer` are internals of RackPool/RackProcess that the cases observe, so they are exposed explicitly here. */
 interface RackHandle {
 	send(frame: unknown): Promise<unknown>;
 	onCrash(handler: (reason: string, members: string[]) => void): void;
@@ -81,7 +81,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			`崩溃日志格式缺关键字段：\n${content}`,
 		).toBeTruthy();
 
-		// 触发轮转（maxBytes=400，第二条写入时已有内容 > 400 或先写大 detail 再写下一条）。
+		// Trigger rotation (maxBytes=400: by the second write the file already exceeds 400, or write a large detail then one more line).
 		appendCrashLog(
 			{ source: "runtime", summary: "pad", detail: "X".repeat(500) },
 			{ path: file, maxBytes: 400 },
@@ -104,8 +104,8 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"新文件应记录轮转后的崩溃与堆栈",
 		).toBeTruthy();
 
-		// R-14：轮转的 stat/rename/append 必须整段持同一把短锁；锁被对端进程占用时
-		// 不许轮转覆盖 `.1` 历史备份，也不许丢掉本条日志（退化为直接追加）。
+		// R-14: rotation's stat/rename/append must hold one short lock throughout; when the other process holds it,
+		// rotation must not overwrite the `.1` backup nor drop this log entry (it degrades to a direct append).
 		writeFileSync(file, "OLD\n".repeat(600), "utf8");
 		writeFileSync(`${file}.1`, "OLDER\n", "utf8");
 		const held = new DatabaseSync(`${file}.lock`, { timeout: 0 });
@@ -137,9 +137,9 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"释放锁后应恢复轮转并保留上一轮主文件内容",
 		).toBeTruthy();
 
-		// R-19：detail 的 head+tail 复合裁剪两段切点都可能劈代理对；utf8 落盘会把孤立代理写成 U+FFFD，
-		// 所以用「替换符缺席 + 省略计数/标记不变」来探真。
-		// 输入构造成第 4095 位是 😀 高位、尾段首位（总长 − tailLen）是另一对 😀 的低位。
+		// R-19: both cut points of detail's head+tail clipping can split a surrogate pair, and utf8 serialisation turns a lone surrogate into U+FFFD,
+		// so the probe is "the replacement char is absent + the elision count/marker is unchanged".
+		// The input puts a high half of 😀 at position 4095 and the low half of another 😀 at the tail's first char (total - tailLen).
 		const clipFile = join(dir, "logs", "clip.log");
 		const clipDetail = `${"x".repeat(4095)}😀${"y".repeat(3678)}😀${"z".repeat(12223)}`;
 		appendCrashLog(
@@ -154,7 +154,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变（默认 en）",
 		).toBeTruthy();
 
-		// 历史兼容面：显式传 lang="zh" 时省略标记逐字保留旧中文。
+		// Legacy-compat surface: with an explicit lang="zh" the elision marker keeps the old Chinese copy verbatim.
 		const clipZhFile = join(dir, "logs", "clip-zh.log");
 		appendCrashLog(
 			{ source: "runtime", summary: "clip-detail-zh", detail: clipDetail, lang: "zh" },
@@ -166,8 +166,8 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"lang=zh 时省略标记应与迁移前中文逐字一致",
 		).toBeTruthy();
 
-		// R-20：锁路径本身不可用（目录 / 残留非 sqlite 内容）时，本条日志一条都不能丢，
-		// 也不能抛出引发二次崩溃；降级只能是无锁追加，不能绕过既有上限与 .1 轮转语义。
+		// R-20: when the lock path itself is unusable (a directory / leftover non-sqlite content) not a single log entry may be lost,
+		// and nothing may throw into a second crash; the degradation is an unlocked append only, never bypassing the existing caps or .1 rotation.
 		const dirLockFile = join(dir, "logs", "lock-dir.log");
 		mkdirSync(`${dirLockFile}.lock`, { recursive: true });
 		const dirLockWritten = appendCrashLog(
@@ -192,8 +192,8 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"锁文件残留非 sqlite 内容时应降级为无锁追加并照常落盘",
 		).toBeTruthy();
 
-		// R-20 收口：主文件本身是目录时追加必抛（预算取默认 2 MiB，避免目录体积直接触发轮转），
-		// 进过回调 = 没写成功，必须与基线一样返回 undefined，绝不能让 host 把未落盘当已落盘。
+		// R-20 closure: when the main file itself is a directory the append must throw (the budget defaults to 2 MiB so a dir's size
+		// cannot trigger rotation); entering the callback = not written, so it must return undefined like the baseline and never let the host treat an unsaved entry as saved.
 		const dirAsLog = join(dir, "logs", "is-dir.log");
 		mkdirSync(dirAsLog, { recursive: true });
 		expect(
@@ -204,7 +204,7 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 			"主文件是目录时 appendCrashLog 必须返回 undefined，不得误报成功",
 		).toBe(undefined);
 
-		// 不可写路径（父路径是普通文件）必须静默返回 undefined，绝不抛出引发二次崩溃。
+		// An unwritable path (parent is a regular file) must silently return undefined and never throw into a second crash.
 		const blocker = join(dir, "not-a-dir");
 		writeFileSync(blocker, "file", "utf8");
 		const silent = appendCrashLog(
@@ -237,7 +237,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 	expect(extractErrorHeadline("   \n  "), "空 stderr 应返回 undefined").toBe(
 		undefined,
 	);
-	// 跨文件回归：排行榜摘要与崩溃日志首行共用 report.ts 的 clipText，切点落在代理对中间时不得留半个 emoji。
+	// Cross-file regression: the leaderboard digest and the crash log's first line share report.ts's clipText, so a cut inside a surrogate pair must not leave half an emoji.
 	const wideHeadline =
 		extractErrorHeadline(`Error: ${"a".repeat(171)}😀tail`) ?? "";
 	expect(
@@ -247,7 +247,7 @@ it("crash-log：extractErrorHeadline 精准抽取报错首行，/steward logs �
 		`崩溃首行按预算截断时不得劈半个 emoji，实际：${JSON.stringify(wideHeadline)}`,
 	).toBeTruthy();
 
-	// 通过环境变量指向临时崩溃日志，验证 /steward logs 查看与 /steward logs clear 清空。
+	// Point the crash log at a temp file through an env var to verify /steward logs viewing and /steward logs clear.
 	const dir = mkdtempSync(join(tmpdir(), "steward-logs-cmd-"));
 	const logPath = join(dir, "crash.log");
 	const prevEnv = process.env.PI_STEWARD_CRASH_LOG;
@@ -323,7 +323,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		const crashes: { members: string[]; reason: string }[] = [];
 		pool.onRackCrash((members, reason) => crashes.push({ members, reason }));
 		pool.bindRole("w1", "worker", "prompt", { codename: "阿岩", up: "boss" });
-		// 拿到真实拉起的 rack 子进程（发 hello 确认进程已就绪）。
+		// Get the really spawned rack child (send hello to confirm it is ready).
 		const rack = (
 			pool as unknown as { rackFor(member: string): RackHandle }
 		).rackFor("w1");
@@ -331,7 +331,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		const stderrLine =
 			"SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: simulated strip-only crash\n    at file:///tmp/fake.ts:1:1\n";
 		rack.child!.stderr!.emit("data", stderrLine);
-		// R-03：上一代输出到一半就被 SIGKILL，buffer 里会留下没有换行的半行 JSON。
+		// R-03: the previous generation was SIGKILLed mid-output, leaving a half JSON line without a trailing newline in the buffer.
 		rack.child!.stdout!.emit("data", '{"type":"reply","id":"trunc');
 		expect(rack.buffer.length, "半行帧应先留在 buffer 里").toBeGreaterThan(0);
 
@@ -340,7 +340,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 				rack.onCrash((reason, members) => resolve({ reason, members }));
 			},
 		);
-		// 模拟外部意外崩溃退出（不走 pool.killRack 的预先播报路径）。
+		// Simulate an external crash exit (not going through pool.killRack's pre-announce path).
 		rack.child!.kill("SIGKILL");
 		const crash = await exited;
 		expect(
@@ -365,7 +365,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 			`全局崩溃日志应完整保留 stderr 与项目路径：\n${logged}`,
 		).toBeTruthy();
 
-		// R-04a：同一代进程存活期内重复「内部自杀报死」只认第一次。
+		// R-04a: within one generation's lifetime, repeated "internal self-report of death" counts only the first time.
 		const waitChildChange = async (
 			prev: ChildProcess | undefined,
 		): Promise<void> => {
@@ -411,13 +411,13 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 		).toBeTruthy();
 		const generationA = rack.child;
 		await waitChildChange(generationA);
-		// 同一代进程被杀后 exit 派发：`announced` 认准它，不能再补报第二遍。
+		// exit dispatched after that generation was killed: `announced` already covers it, so a second report must not be sent.
 		expect(
 			dedupeA.length,
 			`exit 处理器不得为已报过的崩溃补报：${JSON.stringify(dedupeA)}`,
 		).toBe(1);
 
-		// R-04b：连续两次 killRack 命中同一代进程，也只能报一次崩溃。
+		// R-04b: two consecutive killRack calls hitting the same generation still report a crash only once.
 		const dedupeB: string[] = [];
 		rack.onCrash((reason) => dedupeB.push(reason));
 		const generationB = rack.child;
@@ -433,7 +433,7 @@ it("crash-log：rack 子进程异常退出时捕获 stderr 落盘全局崩溃日
 			`同一代崩溃不得被 exit 处理器再报一次：${JSON.stringify(dedupeB)}`,
 		).toBe(1);
 
-		// R-04c：settle() 已把 child/announced 一起清空（进程已退出），再报死不能补发崩溃通知。
+		// R-04c: settle() already cleared child/announced (the process exited), so a later death report must not emit a crash notification.
 		const settled = new RackProcess("rack-settled", dir);
 		const settledCrashes: string[] = [];
 		settled.onCrash((reason) => settledCrashes.push(reason));
@@ -479,7 +479,7 @@ it("crash-log：M13 —— summary/detail/error 里的凭据落盘前必须脱�
 			content.includes("[REDACTED]"),
 			`凭据位置应留下脱敏标记而不是整段抹掉：\n${content}`,
 		).toBeTruthy();
-		// 保留真实原因与栈（M13 只遮蔽凭据值）。
+		// Keep the real reason and stack (M13 only masks credential values).
 		expect(
 			content.includes("TypeError") &&
 				content.includes("at handler (/srv/app/handler.ts:42)") &&
@@ -492,7 +492,7 @@ it("crash-log：M13 —— summary/detail/error 里的凭据落盘前必须脱�
 });
 
 it("crash-log/M13：extractErrorHeadline 出口也要脱敏——stderr 里的 Bearer 不得原样进 headline", () => {
-	// headline 是「永久落盘面」的上游源头：host.ts 拿它拼崩溃 summary → failAll(reason) → 任务失败正文。
+	// headline is the upstream source of the "permanently persisted surface": host.ts builds the crash summary from it -> failAll(reason) -> the task failure body.
 	const bearer = "ghp_abcdefghij1234567890";
 	const stderr = [
 		"node:internal warning: suppressed",

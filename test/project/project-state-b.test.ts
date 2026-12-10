@@ -1,4 +1,4 @@
-/** 由旧 `scripts/unit/project-state.mjs` 迁入（原生 Vitest），用例标题逐字保持。 */
+/** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
 import * as __load20 from "../../src/extension/plan-entry.js";
 import * as __load17 from "../../src/extension/steward.js";
@@ -46,13 +46,13 @@ import {
 	fileURLToPath,
 } from "node:url";
 
-// ---- 称呼：对话里用 codename，不用内部 name ----
+// ---- Naming: use the codename in conversations, not the internal name ----
 
 /**
- * 旧 `project-state.mjs` 用 `(await import("node:fs")).default` 现场打补丁 + `syncBuiltinESMExports()`
- * 注入 lstat 瞬时故障、统计 readFileSync 次数。Vitest 下改成文件内自包含 `vi.mock("node:fs")`：
- * `src/` 对 fs 全部是命名导入，包一层即可拦到生产读路径，未命中钩子的调用一律委托真实现。
- * 边界不允许改 `test/helpers/*` 与 `vitest.config.ts`，故自持在本文件（与 lifecycle-status 同款）。
+ * The old `project-state.mjs` patched `(await import("node:fs")).default` in place plus `syncBuiltinESMExports()`
+ * to inject transient lstat failures and count readFileSync calls. Under Vitest this is a self-contained `vi.mock("node:fs")`:
+ * `src/` imports fs only by named imports, so one wrapper catches every production read path and unmatched calls delegate to the real implementation.
+ * The boundary forbids touching `test/helpers/*` and `vitest.config.ts`, so it stays local to this file (same shape as lifecycle-status).
  */
 const fsFaults = vi.hoisted(() => ({
 	reads: [] as string[],
@@ -72,7 +72,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		return (real.lstatSync as (...args: unknown[]) => unknown)(target, ...rest);
 	}) as unknown as typeof real.lstatSync;
 	const wrapped = { ...real, readFileSync, lstatSync };
-	// 同时包 `default`：旧代码里 `(await import("node:fs")).default.x` 那种复位写法才不会绕过钩子。
+	// Wrap `default` too, so the old `(await import("node:fs")).default.x` reset style cannot bypass the hooks.
 	return { ...wrapped, default: wrapped };
 });
 
@@ -82,11 +82,11 @@ afterEach(() => {
 	fsFaults.lstatHook = null;
 });
 
-/** 子进程直跑 `.ts`：strip-types + `src/` 内 `.js`→`.ts` 解析回退（与 `test/helpers/child-probe` 同一 loader）。 */
+/** Run a `.ts` file directly in a child process: strip-types + the `.js`->`.ts` resolution fallback inside `src/` (same loader as `test/helpers/child-probe`). */
 const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 const SRC_ROOT = fileURLToPath(new URL("../../src", import.meta.url));
 
-/** `/steward` 命令用例的 ExtensionAPI / 上下文测试替身（只实现被用例调用的子集）。 */
+/** Test doubles for the ExtensionAPI / context of the `/steward` command cases (only the subset the cases call). */
 type StewardCtxShape = {
 	cwd: string;
 	mode?: string;
@@ -107,12 +107,12 @@ type CommandShape = { handler: (args: string, ctx: StewardCtxShape) => Promise<v
 type HandlerShape = (event: unknown, ctx: StewardCtxShape) => unknown;
 
 /**
- * 本文件里所有 `mkdtempSync` 建出来的临时目录都登记到这里，`afterEach` 统一兜底删除。
+ * Every temp dir created via `mkdtempSync` in this file registers here and `afterEach` removes the leftovers.
  *
- * 用例体内原有的 `try/finally rmSync` 一律保留（失败时尽早收尾）；这里只兜「断言先炸、
- * 或新加的一次性仓库忘了写 finally」那一路，避免每次全量跑在 `/tmp` 留下 `steward-*` 残骸。
- * 边界不允许改 `test/helpers/fixture.ts`，故本文件自持（不调 `trackTempDir`：它会打归属标记，
- * 会污染断言目录内容的用例）。
+ * The in-case `try/finally rmSync` blocks all stay (fail fast); this only covers "an assertion blew up first"
+ * or "a newly added one-off repo forgot its finally", so a full run leaves no `steward-*` debris in `/tmp`.
+ * The boundary forbids touching `test/helpers/fixture.ts`, so this file keeps its own copy (not `trackTempDir`:
+ * that writes an ownership marker, which would pollute cases asserting on dir contents).
  */
 const leftoverDirs: string[] = [];
 const trackTemp = (dir: string): string => {
@@ -123,10 +123,10 @@ afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** pi-steward 仓库根（供需要真仓库/CLI 脚本的用例）。 */
+/** The pi-steward repo root (for cases that need the real repo / CLI scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
-/** 一次性 git 仓库（worktree 用例要真仓库，边界不允许改 `test/helpers/`，故本文件自持）。 */
+/** A one-off git repo (worktree cases need a real repo; the boundary forbids touching `test/helpers/`, so this file keeps its own). */
 const freshRepo = (tag: string, withGit = true): string => {
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
@@ -145,7 +145,7 @@ const freshRepo = (tag: string, withGit = true): string => {
 it("锁不可用：SQLITE_READONLY(errcode 8) 与未知错误码的映射边界（合成错误码）", async () => {
 	const { describeLockUnavailable, LockUnavailableError } = __load9;
 	const lockFile = "/x/state.sqlite";
-	// 合成 SQLite 在只读锁文件/只读挂载上写进 journal 时的真实错误对象（Node sqlite 的 code/errcode 形状）。
+	// The real error object on-disk SQLite produces when writing a journal on a read-only lock file / read-only mount (Node sqlite code/errcode shape).
 	const readonlyError = Object.assign(new Error("attempt to write a readonly database"), {
 		code: "ERR_SQLITE_ERROR",
 		errcode: 8,
@@ -155,7 +155,7 @@ it("锁不可用：SQLITE_READONLY(errcode 8) 与未知错误码的映射边界�
 	expect(mapped instanceof LockUnavailableError, `SQLITE_READONLY 必须映射成 LockUnavailableError，实际：${mapped}`).toBeTruthy();
 	expect(mapped!.message.includes("SQLITE_READONLY") && mapped!.message.includes(lockFile), `必须点名 SQLITE_READONLY 与锁路径：${mapped!.message}`).toBeTruthy();
 	expect(!/attempt to write a readonly database/i.test(mapped!.message), `不得把裸 SQLite 文本当错误信息：${mapped!.message}`).toBeTruthy();
-	// 认不出的错误原样放过：未知故障不掩盖，抢锁失败（errcode 5/6 = SQLITE_BUSY/LOCKED）绝不能算「锁不可用」。
+	// Unknown errors pass through untouched: unmatched failures are never masked, and a lock race (errcode 5/6 = SQLITE_BUSY/LOCKED) must never count as "lock unavailable".
 	expect(describeLockUnavailable(lockFile, { code: "EWEIRD" }), "未知 code 必须返回 undefined").toBe(undefined);
 	expect(describeLockUnavailable(lockFile, { errcode: 5 }), "errcode 5 是抢锁失败，不能算锁不可用").toBe(undefined);
 	expect(describeLockUnavailable(lockFile, { errcode: 6 }), "errcode 6 是抢锁失败，不能算锁不可用").toBe(undefined);
@@ -205,26 +205,26 @@ it("多团队：目录、独立日志、锁与 clear/delete 严格隔离", async
 		writeActiveTeam(dir, "beta");
 		expect(readActiveTeam(dir), "active-team 指针应持久化").toBe("beta");
 
-		// 清空 default 时不得误删 alpha / beta 及各自日志。
+		// Clearing default must not wipe alpha / beta or their logs.
 		wipeStewardState(dir, "default");
 		expect(!existsSync(defPaths.tokenTrace) && !existsSync(defPaths.team), "clear default 应清除 default 的花名册与日志").toBeTruthy();
 		expect(readFileSync(alphaPaths.tokenTrace, "utf8").includes("alpha"), "clear default 绝不能影响 alpha 日志").toBeTruthy();
 		expect(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear default 绝不能影响 beta 日志").toBeTruthy();
 		expect(readActiveTeam(dir), "clear default 不应破坏 active-team 指针").toBe("beta");
 
-		// 清空 alpha 仅清空 alpha 内容，保留 alpha 团队目录且不动 beta。
+		// Clearing alpha wipes only alpha's content, keeps the alpha team dir and leaves beta alone.
 		wipeStewardState(dir, "alpha");
 		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.tokenTrace), "clear alpha 应清空其日志并保留空团队目录").toBeTruthy();
 		expect(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clear alpha 不得影响 beta").toBeTruthy();
 
-		// 删除当前激活的 beta 应移除目录并将 active-team 回退到 default；saveTeam 落下的常驻锁必须留下。
+		// Deleting the currently active beta removes its dir and falls active-team back to default; the resident lock written by saveTeam must stay.
 		deleteTeamState(dir, "beta");
 		expect(!existsSync(betaPaths.root), "deleteTeamState 应彻底移除 beta 目录").toBeTruthy();
 		expect(existsSync(join(betaPaths.locks, "state.sqlite")), "常驻 state.sqlite 不得随团队删除被删（同名重建会换 inode 并发双持锁）").toBeTruthy();
 		expect(existsSync(join(alphaPaths.locks, "state.sqlite")), "删除 beta 不得回收其他团队的锁文件").toBeTruthy();
 		expect(readActiveTeam(dir), "删除当前激活团队后 active-team 应回退 default").toBe("default");
 
-		// 禁止删除 default 与非法团队名。
+		// Deleting default and an illegal team name are refused.
 		let rejectedDefault = false;
 		try {
 			deleteTeamState(dir, "default");
@@ -258,13 +258,13 @@ it("多团队：deleteTeamState 不碰锁目录（常驻锁与旁路锁字节/in
 		ensureDirs(betaPaths);
 		const inodeOf = (path: string): number => statSync(path).ino;
 
-		// 真实持一次锁，让常驻 state.sqlite / worktree-locks.sqlite 落盘（不是凭空建的空目录）。
+		// Really take a lock once so the resident state.sqlite / worktree-locks.sqlite land on disk (not an empty dir conjured from nothing).
 		withStateLock(alphaPaths, () => {});
 		withStateLock(betaPaths, () => {});
 		const stateLock = join(betaPaths.locks, "state.sqlite");
 		const registry = join(betaPaths.locks, "worktree-locks.sqlite");
 		withWorktreeLockRegistry(join(betaPaths.locks, "worktree-seed.sqlite"), () => {});
-		// 旁路锁：注册表之外的逐树锁与单文件锁（包括 sqlite 附属文件）都不属于团队状态，删除团队不得碰。
+		// Sidecar locks: per-tree and single-file locks outside the registry (SQLite side files included) are not team state, so deleting the team must not touch them.
 		const history = join(betaPaths.locks, "task-history.sqlite");
 		const perWorktree = join(betaPaths.locks, "worktree-abc.sqlite");
 		const journal = `${perWorktree}-journal`;
@@ -278,7 +278,7 @@ it("多团队：deleteTeamState 不碰锁目录（常驻锁与旁路锁字节/in
 		writeActiveTeam(dir, "beta");
 		deleteTeamState(dir, "beta");
 		expect(!existsSync(betaPaths.root), "deleteTeamState 必须移除团队状态目录").toBeTruthy();
-		// 锁目录整体保留：常驻锁、旁路锁、附属文件一律不得删除（也不得换 inode）。
+		// The lock dir is kept whole: resident locks, sidecar locks and side files are never deleted (nor given a new inode).
 		for (const [key, path] of Object.entries(watched)) {
 			expect(existsSync(path), `删除团队不得删除锁文件（${key}：${path}）`).toBeTruthy();
 			const now = snap(path);
@@ -287,7 +287,7 @@ it("多团队：deleteTeamState 不碰锁目录（常驻锁与旁路锁字节/in
 		}
 		expect(readActiveTeam(dir), "删除当前激活团队后 active-team 应回退 default").toBe("default");
 
-		// 同名团队重建：目录新、常驻锁仍是同一文件（同 inode），持锁照常，不会出现双 inode 并发。
+		// Re-creating a team with the same name: a new dir but the same resident lock file (same inode), locking works as usual, no double-inode concurrency.
 		const betaAgain = createTeamDir(dir, "beta");
 		expect(betaAgain.locks, "同名重建必须回到同一锁目录").toBe(betaPaths.locks);
 		expect(inodeOf(stateLock), "同名重建必须复用同一常驻锁文件（inode 不变）").toBe(before.stateLock!.inode);
@@ -379,7 +379,7 @@ it("多团队：worktree 目录、分支前缀与清理按团队隔离互不干�
 	expect(loadWorktrees(repo, "default").length === 1 && loadWorktrees(repo, "default")[0]!.branch === recDef.branch, "default 视图只见 default worktree").toBeTruthy();
 	expect(loadWorktrees(repo, "alpha").length === 1 && loadWorktrees(repo, "alpha")[0]!.branch === recAlpha.branch, "alpha 视图只见 alpha worktree").toBeTruthy();
 
-	// 移除 default 的 worktree 后清空 default，不得被 alpha 的 worktree 阻塞，也不得误删 alpha。
+	// After removing default's worktree, clearing default must not be blocked by alpha's worktree nor wipe alpha.
 	expect(removeWorktree(recDef, { force: true }).ok, "应能移除 default worktree").toBeTruthy();
 	expect(worktreeArtifacts(repo, "default").length === 0 && worktreeArtifacts(repo, "alpha").length > 0, "worktreeArtifacts 应按团队独立统计").toBeTruthy();
 	wipeStewardState(repo, "default");
@@ -440,25 +440,25 @@ it("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各�
 
 	try {
 		registerSteward(pi);
-		// 1) Boss 工具集中不得出现多团队管理工具（对 Boss 透明）。
+		// 1) Boss tools must not contain multi-team management tools (transparent to boss).
 		expect(!tools.some((t) => /team/i.test(t.name)), `Boss 工具集不应暴露任何多团队切换/管理接口：${tools.map((t) => t.name).join(", ")}`).toBeTruthy();
 
 		const cmd = commands.get("steward")!;
 		expect(cmd, "应注册 /steward 命令").toBeTruthy();
 
-		// 2) 创建并切换到命名团队 perf。
+		// 2) Create and switch to the named team perf.
 		await cmd.handler("team create perf", ctx);
 		expect(readActiveTeam(dir), "创建后应自动切换到 perf 并更新 active-team").toBe("perf");
 		expect(sentUserMessages.length, "切换团队绝不向 Boss 对话注入系统消息").toBe(0);
 
-		// 3) Boss 提示词与动态状态块均不含 perf 或多团队字样。
+		// 3) Neither the boss prompt nor the dynamic state block mentions perf or any multi-team wording.
 		const perfPaths = stewardPaths(dir, "perf");
 		const bossPrompt = buildBossPrompt(perfPaths);
 		expect(!bossPrompt.includes("perf") && !bossPrompt.includes("teams/"), "Boss 系统提示词应对团队名透明").toBeTruthy();
 		const ctxResult = handlers.get("context_with_system")?.[0]?.({ messages: [{ role: "user", content: "hi" }] }, ctx);
 		expect(!JSON.stringify(ctxResult ?? "").includes("perf"), "动态状态块不应向 Boss 暴露团队名").toBeTruthy();
 
-		// 4) 用户侧 TUI 状态条展示 [perf]，default 团队不展示标签。
+		// 4) The user-side TUI status line shows [perf]; the default team shows no label.
 		const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
 		const panelArgs = { lines: () => [], focus: undefined, currentTask: undefined };
 		const perfPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "perf" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme, () => false, () => "zh");
@@ -466,7 +466,7 @@ it("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各�
 		expect(perfPanel.render(100).join("\n").includes("steward [perf]"), "非默认团队在用户状态条应显示 [perf]").toBeTruthy();
 		expect(!defPanel.render(100).join("\n").includes("[default]"), "默认团队状态条保持原样不加 [default]").toBeTruthy();
 
-		// 5) analyze-tokens --team 应读取指定团队独立日志。
+		// 5) analyze-tokens --team should read the named team's own logs.
 		mkdirSync(perfPaths.logs, { recursive: true });
 		writeFileSync(
 			perfPaths.tokenTrace,
@@ -488,11 +488,11 @@ it("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各�
 		const parsed = JSON.parse(reportJson);
 		expect(parsed.summary.totals.records === 1 && parsed.source.includes("/teams/perf/logs/token-trace.jsonl"), `analyze-tokens --team perf 应读取 perf 独立日志：${reportJson}`).toBeTruthy();
 
-		// 6) 删除当前团队 perf 自动切回 default。
+		// 6) Deleting the current team perf falls back to default automatically.
 		await cmd.handler("team delete perf", ctx);
 		expect(readActiveTeam(dir) === "default" && !existsSync(perfPaths.root), "删除当前团队后应切回 default 并移除目录").toBeTruthy();
 
-		// 清理扩展停机。
+		// Clean up the extension shutdown.
 		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "exit" }, ctx);
 	} finally {
 		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
@@ -527,7 +527,7 @@ it("多团队：team delete --force 只清目标团队的隔离目录与分支�
 		ui: { notify: (msg: string) => notes.push(msg), confirm: async () => true, theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t } },
 	};
 	try {
-		// 先切到 alpha，再删 beta（非当前团队）：走 commands.ts 的逐条 removeWorktree 分支。
+		// Switch to alpha first, then delete beta (not the current team): this goes through commands.ts's per-entry removeWorktree branch.
 		await cmd.handler("team use alpha", ctx);
 		notes.length = 0;
 		await cmd.handler("team delete beta --force", ctx);
@@ -545,7 +545,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 	const { acquireWorktreeLock, removeHeldLockFile, createWorktree, worktreeLockFile, git } = __load15;
 	const { spawn } = await import("node:child_process");
 
-	// 1) worktree-locks.sqlite 序列化保护：回收单个 worktree-*.sqlite 后，常驻注册表锁文件保留
+	// 1) worktree-locks.sqlite serialisation guard: after reclaiming a single worktree-*.sqlite the resident registry lock file stays
 	const dir1 = trackTemp(mkdtempSync(join(tmpdir(), "steward-wt-reg-")));
 	try {
 		const paths = stewardPaths(dir1);
@@ -559,7 +559,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 		rmSync(dir1, { recursive: true, force: true });
 	}
 
-	// 2) createWorktree 写索引撞锁失败时自动回滚刚建出的 checkout 与分支（不永久污染 taskId）
+	// 2) When createWorktree hits a lock failure while writing the index it rolls back the checkout and branch it just built (never poisoning the taskId permanently)
 	const dir2 = freshRepo("wt-rollback-busy", true);
 	let holder: ReturnType<typeof import("node:child_process").spawn> | undefined;
 	try {
@@ -590,7 +590,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 		expect(!existsSync(join(paths2.root, "worktrees", "t-rollback-1")), "写索引失败后必须回滚刚建出的 checkout 目录").toBeTruthy();
 		holder.kill("SIGKILL");
 		holder = undefined;
-		// 释放锁后同 taskId 应可重新正常创建（未被污染）
+		// After the lock is released the same taskId can be created normally again (unpoisoned)
 		const rec = createWorktree({ root: dir2, taskId: "t-rollback-1" });
 		expect(existsSync(rec.path), "释放锁后同 taskId 应能正常建 worktree").toBeTruthy();
 	} finally {
@@ -598,7 +598,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 		rmSync(dir2, { recursive: true, force: true });
 	}
 
-	// 3) fire() 在花名册提交后，即使 vacateDepartment 失败也不得谎报失败或跳过内存清理
+	// 3) After fire() commits the roster it must not report a bogus failure or skip in-memory cleanup even when vacateDepartment fails
 	const dir3 = trackTemp(mkdtempSync(join(tmpdir(), "steward-fire-vacate-")));
 	try {
 		const paths3 = stewardPaths(dir3);
@@ -610,7 +610,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 		]);
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths3, team);
-		// 把 handover.json 占成目录，模拟 vacateDepartment 写盘/撞锁异常
+		// Occupy handover.json with a directory to simulate a vacateDepartment write / lock failure
 		mkdirSync(join(paths3.root, "handover.json"), { recursive: true });
 
 		const forgotten: string[] = [];
@@ -640,7 +640,7 @@ it("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cwd，workt
 	mkdirSync(pkgA, { recursive: true });
 	mkdirSync(pkgB, { recursive: true });
 	try {
-		// 1) 在子目录 pkgA 创建 worktree：checkout 与索引锚定在 pkgA/.pi/steward/，git root 仍为 repo
+		// 1) Create a worktree under the sub-dir pkgA: the checkout and index anchor at pkgA/.pi/steward/, while the git root is still repo
 		const recA = createWorktree({ root: pkgA, taskId: "t-pkg-a" });
 		expect(recA.root, `record.root 应为 git 仓根：${recA.root}`).toBe(repo);
 		expect(recA.stateRoot === pkgA && recA.path.startsWith(join(pkgA, ".pi", "steward")), `worktree 应锚定在子目录 cwd：${recA.path}`).toBeTruthy();
@@ -648,7 +648,7 @@ it("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cwd，workt
 		expect(worktreeArtifacts(pkgA).length, "worktreeArtifacts(pkgA) 应命中未清理 worktree").toBeGreaterThan(0);
 		expect(worktreeArtifacts(pkgB).length, "兄弟子包 pkgB 不应误见 pkgA 的 worktree").toBe(0);
 
-		// wipeStewardState(pkgA) 必须被未处理 worktree 拦住
+		// wipeStewardState(pkgA) must be blocked by the outstanding worktree
 		let blockedA = false;
 		try {
 			wipeStewardState(pkgA);
@@ -657,7 +657,7 @@ it("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cwd，workt
 		}
 		expect(blockedA, "子目录 wipeStewardState 必须拦截本子目录未处理 worktree").toBeTruthy();
 
-		// 2) 兼容历史：若仓根 repo/.pi/steward/teams/legacy 下留有未合并 worktree，在子目录 pkgB 执行 deleteTeamState("legacy") 同样被拦
+		// 2) Legacy compatibility: an unmerged worktree left under repo/.pi/steward/teams/legacy likewise blocks deleteTeamState("legacy") from sub-dir pkgB
 		createTeamDir(pkgB, "legacy");
 		const recRootLegacy = createWorktree({ root: repo, taskId: "t-root-legacy", teamName: "legacy" });
 		expect(loadWorktrees(pkgB, "legacy").some((r) => r.taskId === "t-root-legacy"), "子目录 loadWorktrees 应兼容发现仓根遗留 worktree").toBeTruthy();
@@ -670,7 +670,7 @@ it("子目录启动（cwd ≠ repoRoot）：worktree 与索引锚定 cwd，workt
 		}
 		expect(blockedLegacy, "子目录 deleteTeamState 绝不能绕过仓根遗留 worktree 保护").toBeTruthy();
 
-		// 清理后两处均可顺利清空
+		// After cleanup both locations clear without trouble
 		expect(removeWorktree(recA, { force: true }).ok, "清理 recA").toBeTruthy();
 		expect(removeWorktree(recRootLegacy, { force: true, teamName: "legacy" }).ok, "清理 recRootLegacy").toBeTruthy();
 		expect(worktreeArtifacts(pkgA).length === 0 && worktreeArtifacts(pkgB, "legacy").length === 0, "清理后应无残留 worktree").toBeTruthy();
@@ -717,7 +717,7 @@ it("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔离、退�
 	const { stewardPaths } = __load5;
 	const { writePlanEntry, readPlanEntry } = __load20;
 
-	// 1) PlanEntry 按 teamName 隔离（旧版无 teamName 仅归 default）
+	// 1) PlanEntry is isolated by teamName (old entries without teamName belong to default)
 	const branch: { type: string; customType: string; data: unknown }[] = [];
 	type PlanPi = Parameters<typeof writePlanEntry>[0];
 	type PlanCtx = Parameters<typeof readPlanEntry>[0];
@@ -725,13 +725,13 @@ it("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔离、退�
 		appendEntry: (customType: string, data: unknown) => branch.push({ type: "custom", customType, data }),
 	} as unknown as PlanPi;
 	const fakeCtx = { sessionManager: { getBranch: () => branch } } as unknown as PlanCtx;
-	writePlanEntry(fakePi, { task: "默认团队目标" }); // legacy 无 teamName
+	writePlanEntry(fakePi, { task: "默认团队目标" }); // legacy has no teamName
 	writePlanEntry(fakePi, { teamName: "alpha", taskId: "t-alpha", task: "Alpha 专属目标" });
 	expect(readPlanEntry(fakeCtx, "alpha")?.task, "alpha 应读到自身 PlanEntry").toBe("Alpha 专属目标");
 	expect(readPlanEntry(fakeCtx, "default")?.task, "default 应兼容读到无 teamName 的旧条目").toBe("默认团队目标");
 	expect(readPlanEntry(fakeCtx, "beta"), "空团队 beta 不得串扰读到 default/alpha 的 PlanEntry").toBe(undefined);
 
-	// 2) Pause 持久化 + waitBarriers 释放 + 重启恢复 talk-only 成员 + Boss 缓冲落盘重放
+	// 2) Pause persistence + waitBarriers release + restart recovers talk-only members + boss buffer replays from disk
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-pause-persist-")));
 	try {
 		const paths = stewardPaths(dir);
@@ -744,7 +744,7 @@ it("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔离、退�
 		rt1.pool.abort = async () => {};
 		rt1.pool.setContext = async () => {};
 		try {
-			// 模拟 talk-only 运行成员（无任务账本行）+ Boss 运行中有一条未投出缓冲回执
+			// Simulate a talk-only running member (no task ledger row) plus one undelivered boss receipt buffer while boss runs
 			rt1.tracker.begin("w1");
 			rt1.setBossState("running");
 			rt1.announceToBoss("关闸前待投回执-1", false);
@@ -757,7 +757,7 @@ it("Pause 持久化 + 释放 waitBarriers、PlanEntry 按 teamName 隔离、退�
 			rt1.stop();
 		}
 
-		// 模拟重启 / reload 后新建 StewardRuntime：自动恢复暂停态、talk-only 成员及 Boss 缓冲
+		// Simulate a restart / reload creating a new StewardRuntime: pause state, talk-only members and the boss buffer are restored automatically
 		const replayed: { text: string; mode?: string }[] = [];
 		const rt2 = new runtimeModule.StewardRuntime({
 			cwd: dir,
@@ -792,7 +792,7 @@ it("paths：active-team 指针 rename 失败只清理本次 tmp，旧指针与�
 	try {
 		writeActiveTeam(dir, "alpha");
 		const file = activeTeamFile(dir);
-		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		// Aim the target at a dir: renaming a file onto a dir always fails, so the failure is reproducible.
 		rmSync(file);
 		mkdirSync(file, { recursive: true });
 		let failed;
@@ -809,8 +809,8 @@ it("paths：active-team 指针 rename 失败只清理本次 tmp，旧指针与�
 	}
 });
 
-// POSIX 默认 ACL 会让 O_EXCL 实际 mode 变成 0640（other::---）；不能用 umask 重算成 0644，
-// 否则写阶段和发布后都会把 other 读权放大。setfacl 缺失时直接用 libacl 设置默认 ACL。
+// A POSIX default ACL turns the effective O_EXCL mode into 0640 (other::---); umask must not recompute it as 0644,
+// widening other-read both while writing and after publishing. Falls back to libacl when setfacl is missing.
 it("atomic-file：POSIX 默认 ACL 的缺失目标以 inode 实际 mode 为准，不放大 other 读权", async (ctx) => {
 	if (process.platform !== "linux") ctx.skip("POSIX ACL 仅在 Linux 覆盖");
 	
@@ -836,7 +836,7 @@ it("atomic-file：POSIX 默认 ACL 的缺失目标以 inode 实际 mode 为准�
 		} catch {
 			ctx.skip("找不到 python3/libacl，无法构造 POSIX 默认 ACL");
 		}
-		// 旧 O_EXCL 在同一默认 ACL 下的实际权限就是 0640，而不是 umask 022 的 0644。
+		// Under the same default ACL the old O_EXCL really produced 0640, not the umask-022 0644.
 		const probe = join(dir, "acl-probe");
 		closeSync(openSync(probe, "wx"));
 		expect((statSync(probe).mode & 0o777), `O_EXCL 实际权限应为 ACL 0640：${(statSync(probe).mode & 0o777).toString(8)}`).toBe(0o640);
@@ -906,7 +906,7 @@ it("atomic-file：预存同名 tmp 哨兵不被动，写盘改走本次独占创
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
-		// 上一条崩溃留下的同名 tmp（或并发写抢先占用）：不是本次创建的，绝不能被接管或删除。
+		// A same-name tmp left by an earlier crash (or grabbed first by a concurrent writer): not created by this run, so it must never be taken over or deleted.
 		writeFileSync(tmp, "预存哨兵");
 		replaceFileAtomic(tmp, target, (ownedTmp) => writeFileSync(ownedTmp, "新内容"));
 		expect(readFileSync(target, "utf8"), "写盘结果应落到目标文件").toBe("新内容");
@@ -950,7 +950,7 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-atomic-mode-")));
 	const umaskMode = 0o666 & ~process.umask();
 	try {
-		// 保权限入口（team.ts writeTextAtomic 走同一条 helper）：目标 0o600，临时文件从创建起就是 0o600。
+		// Permissions-preserving entry (team.ts writeTextAtomic goes through the same helper): target 0o600, and the tmp file is 0o600 from creation.
 		const secret = join(dir, "secret.json");
 		writeFileSync(secret, "旧内容", { mode: 0o600 });
 		chmodSync(secret, 0o600);
@@ -964,8 +964,8 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 		expect((statSync(secret).mode & 0o777), `私有目标最终 mode 必须仍是 0o600，实际 ${(statSync(secret).mode & 0o777).toString(8)}`).toBe(0o600);
 		expect(readFileSync(secret, "utf8"), "内容应完整写入").toBe("敏感正文");
 
-		// 历史兼容：已有 0400 目标在普通写入口仍应成功并原样保权限；临时文件只多出 owner 写位，
-		// 不能把 group/other 的读写位放大。
+		// Legacy compatibility: an existing 0400 target still succeeds through the normal write entry and keeps its mode; the tmp file only gains the owner write bit,
+		// and the group/other read and write bits must never be widened.
 		const readonly = join(dir, "readonly.json");
 		writeFileSync(readonly, "旧只读", { mode: 0o400 });
 		chmodSync(readonly, 0o400);
@@ -978,7 +978,7 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 		expect((statSync(readonly).mode & 0o777), `0400 目标最终 mode 必须原样保留，实际 ${(statSync(readonly).mode & 0o777).toString(8)}`).toBe(0o400);
 		expect(readFileSync(readonly, "utf8"), "0400 目标内容应完整写入").toBe("新只读");
 
-		// 生产普通写入口 writeTextAtomic 也必须能覆盖 0400 文件并保权限，而不是只有裸 helper 能过。
+		// The production normal write entry writeTextAtomic must also overwrite a 0400 file and keep its permissions, not just the bare helper.
 		const { writeTextAtomic } = __load14;
 		const writeEntry = join(dir, "write-entry.md");
 		writeFileSync(writeEntry, "旧入口正文", { mode: 0o400 });
@@ -987,7 +987,7 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 		expect((statSync(writeEntry).mode & 0o777), `writeTextAtomic 0400 目标 mode 必须原样保留，实际 ${(statSync(writeEntry).mode & 0o777).toString(8)}`).toBe(0o400);
 		expect(readFileSync(writeEntry, "utf8"), "writeTextAtomic 0400 目标内容应完整写入").toBe("新入口正文");
 
-		// 新目标在「合法但去掉 owner 写位」的 umask 下也必须先写成功，再发布预期权限。
+		// A new target must write successfully under a "legal but without the owner write bit" umask, then publish the expected mode.
 		const noOwnerWrite = join(dir, "no-owner-write.json");
 		const savedUmask = process.umask(0o222);
 		try {
@@ -1000,7 +1000,7 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 		expect((statSync(noOwnerWrite).mode & 0o777), `无 owner 写位 umask 应发布 0444，实际 ${(statSync(noOwnerWrite).mode & 0o777).toString(8)}`).toBe(0o444);
 		expect(readFileSync(noOwnerWrite, "utf8"), "内容应完整写入").toBe("无 owner 写位也能写");
 
-		// 普通入口：目标不存在时沿用旧 umask 语义（不强行写死 0o600/0o644）。
+		// Normal entry: when the target does not exist the old umask semantics hold (no forced 0o600/0o644).
 		const plain = join(dir, "plain.json");
 		replaceFileAtomic(`${plain}.${process.pid}.tmp`, plain, (tmpPath) => {
 			writeFileSync(tmpPath, "普通正文", "utf8");
@@ -1009,7 +1009,7 @@ it("atomic-file：目标 mode 私有时写入途中也不宽于目标，无目�
 		expect(seen[2], `无目标时临时文件应跟随 umask（期望 ${umaskMode.toString(8)}，实际 ${seen[2]!.toString(8)}）`).toBe(umaskMode);
 		expect((statSync(plain).mode & 0o777), `无目标时最终 mode 应跟随 umask，实际 ${(statSync(plain).mode & 0o777).toString(8)}`).toBe(umaskMode);
 
-		// 指针入口（plain）：旧目标 mode 被沿用，至少不会因原子写被放宽。
+		// Pointer entry (plain): the old target mode is reused, so at least nothing is widened by the atomic write.
 		writeActiveTeam(dir, "alpha");
 		chmodSync(activeTeamFile(dir), 0o600);
 		writeActiveTeam(dir, "beta");
@@ -1028,9 +1028,9 @@ it("ensureDirs：并发前台先写好黑板时，初始化空看板不得清空
 	try {
 		const paths = stewardPaths(dir);
 		const board = boardFile(paths);
-		// 明确闸门：第二个前台先走生产写看板路径完整写入，再把第一个前台的「三态判定」钉成「缺失」，
-		// 复现「先判缺失、`wx` 随后撞 EEXIST」的竞态窗口。钉的是初始化真正依赖的 lstat 判据，
-		// 而不是 existsSync——后者已不再是创建路径上的检查。
+		// An explicit gate: the second front end first writes the board through the production path, then pins the first front end's
+		// "three-state verdict" to "missing", reproducing the race window where "judged missing, then `wx` hits EEXIST". It pins the
+		// lstat criterion the init really depends on, not existsSync -- the latter is no longer a check on the create path.
 		writeBoard(paths, "# 另一前台写好的黑板\n");
 		let gated = 0;
 		fsFaults.lstatHook = (target) => {
@@ -1047,11 +1047,11 @@ it("ensureDirs：并发前台先写好黑板时，初始化空看板不得清空
 			fsFaults.lstatHook = null;
 		}
 		expect(readFileSync(board, "utf8"), `并发写入的黑板内容必须原样保留：${JSON.stringify(readFileSync(board, "utf8"))}`).toBe("# 另一前台写好的黑板\n");
-		// 后到者撞 EEXIST 属正常重复启动：不得产生告警，也不留临时文件。
+		// A later starter hitting EEXIST is a normal duplicate start: no warning and no leftover tmp file.
 		expect(warnings.length, `看板已被别人建好时不得产生告警：${JSON.stringify(warnings)}`).toBe(0);
 		expect(!readdirSync(paths.root).some((name) => name.includes(".tmp")), `独占创建失败让路时不得残留临时文件：${JSON.stringify(readdirSync(paths.root))}`).toBeTruthy();
 
-		// 已有看板 + 目录可读不可写：正常重复启动只走免写快路径，不得因「试图原子重写」冒出虚假告警。
+		// Existing board + readable but not writable dir: a normal duplicate start takes the write-free fast path and must not raise a bogus warning by "trying an atomic rewrite".
 		chmodSync(paths.root, 0o500);
 		try {
 			expect(ensureDirs(paths).length, "看板已存在且目录不可写时不得产生告警").toBe(0);
@@ -1061,7 +1061,7 @@ it("ensureDirs：并发前台先写好黑板时，初始化空看板不得清空
 		expect(readFileSync(board, "utf8"), "免写快路径不得改动已有看板").toBe("# 另一前台写好的黑板\n");
 		expect(gated, `空看板创建前应恰好命中一次三态判定，实际 ${gated}；看板路径 ${board}`).toBe(1);
 
-		// 原始初始化语义保留：全新状态目录仍建出空看板。
+		// Original init semantics kept: a brand-new state dir still gets an empty board.
 		expect(ensureDirs(stewardPaths(fresh)).length, "全新目录初始化不应有告警").toBe(0);
 		expect(existsSync(boardFile(stewardPaths(fresh))), "全新目录初始化必须建出黑板").toBeTruthy();
 		expect(readFileSync(boardFile(stewardPaths(fresh)), "utf8"), "全新看板内容应为空串").toBe("");
@@ -1077,7 +1077,7 @@ it("ensureDirs：看板路径被目录占用时报明确路径与原因，不删
 		const paths = stewardPaths(dir);
 		const board = paths.board;
 		mkdirSync(board, { recursive: true });
-		// 目录占位时 `existsSync` 判「已存在」，旧实现直接跳过创建，启动零告警、后续读写 EISDIR。
+		// When a directory occupies the path, `existsSync` says "exists", the old implementation skipped creation, startup stayed silent and later reads/writes failed with EISDIR.
 		expect(existsSync(board), "目录占位时 existsSync 仍应为 true（旧实现因此静默跳过）").toBeTruthy();
 		const warnings = ensureDirs(paths);
 		expect(warnings.length, `目录占位必须且只报一条降级：${JSON.stringify(warnings)}`).toBe(1);
@@ -1098,8 +1098,8 @@ it("ensureDirs：看板路径是悬挂链接（POSIX）时报明确原因且不�
 		mkdirSync(paths.root, { recursive: true });
 		const missingTarget = join(dir, "no-such-board-target.md");
 		symlinkSync(missingTarget, board);
-		// POSIX 语义：悬挂链接本身存在（lstat 可见），但跟随链接的 existsSync/stat 报不存在——
-		// 旧实现在这里认为「没看板」，`wx` 撞 EEXIST 后被当作正常重复启动静默吞掉。
+		// POSIX semantics: a dangling link exists itself (lstat sees it) while existsSync/stat following it reports missing --
+		// the old implementation read that as "no board", swallowed the wx EEXIST and treated it as a normal duplicate start.
 		expect(lstatSync(board).isSymbolicLink(), "悬挂链接本身必须存在").toBeTruthy();
 		expect(!existsSync(board), "悬挂链接的 existsSync 应为 false（跟随目标失败）").toBeTruthy();
 		const warnings = ensureDirs(paths);
@@ -1139,7 +1139,7 @@ it("ensureDirs：三态判定之后坏占位才抢进来时，EEXIST 复判仍�
 	try {
 		const paths = stewardPaths(dir);
 		const board = boardFile(paths);
-		// 竞态：第一次判型看到「缺失」，随后目录占位在 `wx` 之前抢进同一路径（命中 EEXIST）。
+		// Race: the first type check sees "missing", then a directory grabs the same path before `wx` (hitting EEXIST).
 		let gated = 0;
 		fsFaults.lstatHook = (target) => {
 			if (target === board && gated === 0) {
@@ -1154,8 +1154,8 @@ it("ensureDirs：三态判定之后坏占位才抢进来时，EEXIST 复判仍�
 		try {
 			warnings = ensureDirs(paths);
 		} finally {
-			// 旧脚本这里写成 `(await import("node:fs")).default.lstatSync` 复位——mock 生效后会把钩子
-			// 还原成 mock 自身、留下半补丁，迁移后统一清空文件内钩子。
+			// The old script reset with `(await import("node:fs")).default.lstatSync` here -- once the mock is active that rewrites the hook
+			// back to the mock itself, leaving a half patch; after the migration the in-file hooks are cleared uniformly.
 			fsFaults.lstatHook = null;
 		}
 		expect(gated, `竞态闸门应恰好命中一次判型，实际 ${gated}`).toBe(1);
@@ -1183,7 +1183,7 @@ it("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不阻塞，�
 		mkdirSync(paths.boards, { recursive: true });
 		const deptBoard = join(paths.boards, "docs.md");
 		execFileSync("mkfifo", [deptBoard]);
-		// 真子进程 + kill timeout：旧实现 readFileSync(FIFO) 会同步阻塞到有写端出现，把整个回合挂死。
+		// Real child process + kill timeout: the old implementation blocked synchronously in readFileSync(FIFO) until a writer appeared, hanging the whole turn.
 		const probe = join(dir, "read-probe.mjs");
 		writeFileSync(
 			probe,
@@ -1202,7 +1202,7 @@ it("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不阻塞，�
 		const out = JSON.parse(child.stdout);
 		expect(out.board, `根看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.board)}`).toBe("");
 		expect(out.dept, `部门看板被 FIFO 占用时应返回空串，实际 ${JSON.stringify(out.dept)}`).toBe("");
-		// 初始化：只报带路径与原因（特殊文件）的降级，FIFO 占位原样保留。
+		// Init: report only the degradation with path and reason (special file), and keep the FIFO placeholder as-is.
 		const warnings = ensureDirs(paths);
 		expect(warnings.length, `FIFO 占位必须且只报一条降级：${JSON.stringify(warnings)}`).toBe(1);
 		expect(warnings[0]!.includes("shared board unusable") && warnings[0]!.includes(paths.board) && warnings[0]!.includes("special file"), `告警须带路径与原因：${warnings[0]!}`).toBeTruthy();

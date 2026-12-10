@@ -23,11 +23,11 @@ import { freshProject } from "../helpers/fixture.ts";
 import { hireApproved } from "../helpers/team-factory.ts";
 import type { Member, Team } from "../../src/team/types.ts";
 
-// 与 src/workflow/report.ts:361 的 KEY_EN_RE 保持一致，用于校验模板头不越出白名单。
+// Kept in step with KEY_EN_RE at src/workflow/report.ts:361, used to check template headers stay inside the whitelist.
 const KEY_EN_RE =
 	/^(?:summary|conclusion|results?|verdict|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|blockers?|next\s+steps?)\s*:/i;
 
-// 旧脚本用的 Promise.withResolvers 要 lib es2024，测试侧手写等价物。
+// The old script's Promise.withResolvers needs lib es2024, so the test side hand-writes an equivalent.
 const deferred = <T = void>() => {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((r) => {
@@ -54,7 +54,7 @@ import {
 	join,
 } from "node:path";
 
-// ---------------------------------------------------------------- prompts：统一角色提示词与可选项目补充
+// ---------------------------------------------------------------- prompts: unified role prompt plus optional project supplement
 it("prompts：boss 内置提示词聚焦团队控制，可选自定义 boss.md 仅作补充追加且不覆盖内置规则", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
 	const paths = stewardPaths(dir);
@@ -99,7 +99,7 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 	const matches = sameName.match(/偏爱小步提交和先写断言。/g) ?? [];
 	expect(matches.length, `成员名与角色同名时不应重复拼同一文件，实际 ${matches.length} 次`).toBe(1);
 
-	// 兼容旧/手工编辑的 team.json：成员名恰好与其他内置角色或 boss 同名（含大小写变体）时，不应把别的角色补充误当成员补充加载
+	// Compatible with old / hand-edited team.json: when a member name happens to equal another built-in role or boss (case variants included), that role's supplement must not be loaded as the member's
 	writeFileSync(join(paths.agents, "boss.md"), "这是 boss 补充，不应混入普通成员。", "utf8");
 	writeFileSync(join(paths.agents, "reviewer.md"), "这是 reviewer 角色补充。", "utf8");
 	const crossRole = rolePrompt(team, { ...(team.members["w1"] as Member), name: "reviewer", codename: "阿审" }, paths);
@@ -107,7 +107,7 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 	const crossBoss = rolePrompt(team, { ...(team.members["w1"] as Member), name: "Boss", codename: "阿总" }, paths);
 	expect(!crossBoss.includes("这是 boss 补充") && !crossBoss.includes("## Member Addendum"), `成员名撞 boss（含大写）时不应串读 boss.md：${crossBoss}`).toBeTruthy();
 
-	// 写入守卫与 hire 校验同样必须拒绝保留角色名及 Boss 大小写变体，防止覆写共享角色/boss 提示词
+	// The write guard and hire validation must likewise reject reserved role names and boss case variants, so shared role/boss prompts cannot be overwritten
 	const { validateHireMembers } = __load0;
 	const { writeMemberPersona } = __load1;
 	for (const reserved of ["boss", "Boss", "reviewer", "Manager", "worker", "planner"]) {
@@ -142,7 +142,7 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 			expect(boss.includes(keyword), `boss 控制提示词应包含关键协作约定：${keyword}`).toBeTruthy();
 		}
 
-		// 空团队与已有团队的按需建制指引无残留占位符且含关键建制规范
+		// The on-demand staffing guidance for an empty team and for an existing team leaves no placeholder behind and contains the key staffing rules
 		const emptyTeam = loadTeam(paths);
 		const emptyStaffing = buildTaskStaffingPrompt(emptyTeam);
 		expect(emptyStaffing === STAFFING_EMPTY_PROMPT && !/\{\{[^}]+\}\}/.test(emptyStaffing), "空团队建制指引不应有未展开占位符").toBeTruthy();
@@ -171,13 +171,13 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 			expect(prompt.includes('kind: "progress"'), `${name} 提示词应强调阶段性发现或进展主动上报`).toBeTruthy();
 			expect(prompt.includes('kind: "done"'), `${name} 提示词应说明交卷验收流程`).toBeTruthy();
 			expect(prompt.includes("Fixed Delivery Template") || prompt.includes("Fixed Upward Summary Template"), `${name} 提示词应给出明确交付模板`).toBeTruthy();
-			// 验证模板里声明的要点头能被 summarizeReceipt 精准抽取。
+			// Verifies the key headers declared in the template can be extracted exactly by summarizeReceipt.
 			const headers = [...prompt.matchAll(/`([A-Z][A-Za-z ]+):`/g)].map((m) => m[1]);
 			expect(headers.length, `${name} 模板应包含至少 3 个结构化要点头，实际：${headers.join(", ")}`).toBeGreaterThanOrEqual(3);
 			for (const h of headers) {
 				expect(KEY_EN_RE.test(`${h}:`), `${name} 模板要点头「${h}:」不在 report.ts KEY_EN_RE 白名单内`).toBeTruthy();
 			}
-			// 收窄证据：无任何模板依据的四个键不得重回白名单（否则任意 `Evidence:` 噪声行都能抢占摘要预算）。
+			// Narrowing evidence: the four keys with no template basis must not return to the whitelist (otherwise any noisy `Evidence:` line could grab the summary budget).
 			for (const h of ["Findings", "Evidence", "Approach", "Open questions"]) {
 				expect(KEY_EN_RE.test(`${h}:`), `无模板依据的键「${h}:」不应命中 KEY_EN_RE`).toBe(false);
 			}
@@ -197,7 +197,7 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 
 it("prompts：模板里反引号包裹的键（`Summary:`）也能被 summarizeReceipt 端到端抽取（P2-f）", () => {
 	const { summarizeReceipt } = __load2;
-	// 交付模板里键写作 `` `Summary:` ``：反引号未剥离时旧实现只剥粗斜体，端到端抽取整体 MISS。
+	// In the delivery template the key is written as `` `Summary:` ``: with backticks left unstripped the old implementation only removed bold/italic, so end-to-end extraction missed entirely.
 	const headers = ["Summary", "Changes", "Verification", "Risks", "Assumptions"];
 	const noise = Array.from({ length: 30 }, (_, i) => `verbose trace line ${i}: ${"x".repeat(25)}`);
 	const sample = [
@@ -209,7 +209,7 @@ it("prompts：模板里反引号包裹的键（`Summary:`）也能被 summarizeR
 		expect(summary.includes(`示例内容-${h}`), `反引号键「\`${h}:\`」应被精准抽取：${summary}`).toBeTruthy();
 	}
 	expect(!summary.includes("verbose trace line"), `非要点噪声行不应挤占摘要：${summary}`).toBeTruthy();
-	// 既有 KEY_EN_RE 白名单断言口径不变：五个模板键去装饰后仍命中。
+	// The existing KEY_EN_RE whitelist assertion is unchanged: five template keys still match once decorations are removed.
 	for (const h of headers) expect(KEY_EN_RE.test(`${h}:`), `模板键「${h}:」应仍在 KEY_EN_RE 白名单内`).toBeTruthy();
 });
 
@@ -236,20 +236,20 @@ it("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 
 	const entry = bound.find((b) => b.name === "r1");
 	expect(entry && entry.prompt.includes("专盯并发竞态和错误处理遗漏。"), "bindRole 传入的 prompt 应带上成员人设").toBeTruthy();
 
-	// 原子写：rename 换目录项，旧 inode 在替换前仍被占用，写后 inode 必然变化；
-	// 直接 writeFileSync 会原地截断同一 inode，这条断言在修复前会红。
+	// Atomic write: rename swaps the directory entry, so the old inode is still in use until the swap and the inode must change afterwards;
+	// a plain writeFileSync truncates the same inode in place, so this assertion was red before the fix.
 	const { writeMemberPersona } = __load1;
 	const inoBefore = statSync(file).ino;
 	writeMemberPersona(runtime.paths, "r1", "改后的人设");
 	expect(readFileSync(file, "utf8"), "原子替换后应读到完整新人设").toBe("改后的人设\n");
 	expect(statSync(file).ino, "成员人设应通过 tmp+rename 换新 inode，而非原地覆盖").not.toBe(inoBefore);
-	// 新 inode 默认按 umask 取 0o644：用户收紧到 0o600 的人设不能被覆盖时悄悄放宽（R-15）。
+	// A new inode takes 0o644 by umask by default: a persona the user tightened to 0o600 must not be silently widened when overwritten (R-15).
 	chmodSync(file, 0o600);
 	writeMemberPersona(runtime.paths, "r1", "再改一次的人设");
 	expect(readFileSync(file, "utf8"), "收紧权限后人设仍应能写回").toBe("再改一次的人设\n");
 	expect((statSync(file).mode & 0o777), `已存在的 0o600 人设写入后必须仍为 0o600，实际 ${(statSync(file).mode & 0o777).toString(8)}`).toBe(0o600);
 
-	// 补充文件变成目录/读取失败时必须优雅忽略并回退内置提示词，不能把每轮的提示词拼装整体打断。
+	// When the supplement file becomes a directory or fails to read, it must be ignored gracefully and fall back to the built-in prompt, never breaking per-turn prompt assembly.
 	const unreadableTeam = loadTeam(runtime.paths);
 	rmSync(file);
 	mkdirSync(file);
@@ -458,19 +458,19 @@ it("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引
 		const stewardCommand = commands.get("steward")!;
 		await sessionStart({ reason: "startup" }, ctx);
 
-		// 1) /steward start 无任务：不触发建制指引
+		// 1) /steward start with no task: no staffing guidance is triggered
 		await stewardCommand.handler("start", ctx);
 		const idleEv: BeforeEv = { messageType: "user", prompt: "[from user]\n随便聊聊", systemPromptOptions: { sections: {} } };
 		const idleRes = await beforeStart(idleEv, ctx);
 		expect(!idleRes?.message, `无任务的 /steward start 不应注入建制指引：${JSON.stringify(idleRes)}`).toBeTruthy();
 		expect(idleEv.systemPromptOptions.sections["steward-boss"], "系统提示词 section 应仅注入控制提示词").toBe(BOSS_PROMPT);
 
-		// 2) 空团队 + /steward <任务>：用户消息保持干净，before_agent_start 单次注入空团队招募指引
+		// 2) Empty team + /steward <task>: the user message stays clean and before_agent_start injects the empty-team recruiting guidance exactly once
 		sentUser.length = 0;
 		await stewardCommand.handler("修一个复杂竞态", ctx);
 		expect(sentUser.at(-1), `用户消息气泡不应混入建制指引：${sentUser.at(-1)}`).toBe("[from user]\n修一个复杂竞态");
 
-		// 中途收到成员回执（非 [from user]）不得误消费 pendingTaskStaffing
+		// A member receipt arriving mid-flight (not [from user]) must not consume pendingTaskStaffing by mistake
 		const receiptEv: BeforeEv = { messageType: "user", prompt: "[reply from 阿岩]\n已完成", systemPromptOptions: { sections: {} } };
 		const receiptRes = await beforeStart(receiptEv, ctx);
 		expect(!receiptRes?.message, "成员回执不得误消费或收到建制指引").toBeTruthy();
@@ -484,14 +484,14 @@ it("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引
 				turn1Res.message.content.includes("Hard task"), `空团队首轮应隐藏注入三档招募指引：${JSON.stringify(turn1Res)}`).toBeTruthy();
 		expect(turn1Res!.systemPrompt, "不应强制覆盖 systemPrompt 以保住前缀缓存").toBe(undefined);
 
-		// 下一轮不再重复注入（one-shot）
+		// The next turn does not inject it again (one-shot)
 		const turn2Res = await beforeStart(
 			{ messageType: "user", prompt: "[from user]\n补充一句", systemPromptOptions: { sections: {} } },
 			ctx,
 		);
 		expect(!turn2Res?.message, "建制指引应仅在下发任务的当轮单次注入，后续轮次不重复").toBeTruthy();
 
-		// 3) 已有团队 + /steward <新任务>：切换为已有团队编制评估指引（含当前人数与部门摘要）
+		// 3) Existing team + /steward <new task>: switches to the staffing-assessment guidance for existing teams (with current headcount and department digest)
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "m1", codename: "阿管", role: "manager", department: "研发部" },
@@ -519,7 +519,7 @@ it("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引
 
 it("状态块：段落标记缩进统一识别 Unicode 空白与既有零宽集合，普通正文、断行与字符逐字保持", async () => {
 	const { sanitizeSectionPayload } = __load4;
-	// 行首非可见空白后的段落标记一律缩进两格；既有零宽字符必须原样保留，不做清洗。
+	// Paragraph markers after non-visible leading whitespace are always indented by two spaces; existing zero-width characters stay verbatim, never sanitised.
 	const invisibleHeads = [" ", "\t", "\u00a0", "\u3000", "\ufeff", "\u200b", "\u200c", "\u200d", "\u2060"];
 	for (const ch of invisibleHeads) {
 		const input = `${ch}[body]\n${ch}</note>\n普通正文`;
@@ -544,7 +544,7 @@ it("Persona：rename 失败只清本次独占的 tmp，占位目标与临时哨�
 		const paths = stewardPaths(dir);
 		mkdirSync(paths.agents, { recursive: true });
 		const file = join(paths.agents, "w1.md");
-		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		// Aim the target at a dir: renaming a file onto a dir always fails, so the failure is reproducible.
 		mkdirSync(file, { recursive: true });
 		writeFileSync(join(file, "keep.txt"), "占位目录里的旧内容");
 		const sentinel = `${file}.${process.pid}.tmp`;
@@ -582,8 +582,8 @@ it("回执摘要：失败回执与长答复都把「(see …)」后缀算进 600
 });
 
 it("M13：`--password/--api-key` 这类空格取值的命令行参数也要脱敏，不得原样进超时诊断", () => {
-	// 超时诊断（toolSummary）最终会写进报告与回执：M13 只认 `KEY=value` 赋值式，
-	// 空格传值的长选项（`deploy --password <明文>`）会整串原样落盘。
+	// The timeout diagnostic (toolSummary) eventually lands in reports and receipts: M13 only recognises `KEY=value` assignments, so
+	// a long option passing its value after a space (`deploy --password <plaintext>`) is written through verbatim.
 	const command = "deploy --password hunter2plain --api-key AKIA1234567890 --region cn-north-1";
 	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
 	expect(!summary.includes("hunter2plain"), `超时摘要不得含 --password 的明文：${summary}`).toBeTruthy();
@@ -596,8 +596,8 @@ it("M13：`--password/--api-key` 这类空格取值的命令行参数也要脱�
 });
 
 it("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值型空格/等号/引号与幂等一并对齐", () => {
-	// `--no-auth --api-key <值>`：`--no-auth` 自身带 AUTH 关键词但没有值，合成一条正则时它会把
-	// `--api-key` 当成自己的值吞掉，真正的密钥反而原样留在摘要里。
+	// `--no-auth --api-key <value>`: `--no-auth` itself carries the AUTH keyword but no value, so in one combined regex it swallows
+	// `--api-key` as its own value and the real secret stays verbatim in the summary.
 	const secret = "AKIAZXCVBNM12345678";
 	const command = `deploy --no-auth --api-key ${secret} --region cn-north-1`;
 	const redacted = hostModule.redactCommandSecrets(command);
@@ -606,7 +606,7 @@ it("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值型空格/
 	expect(redacted.includes("--region cn-north-1"), `非敏感选项不该被误伤：${redacted}`).toBeTruthy();
 	const summary = hostModule.describeToolForTimeout("bash", { command }).toolSummary;
 	expect(!summary.includes(secret), `超时摘要同样不得含相邻 flag 后的明文：${summary}`).toBeTruthy();
-	// 值型：等号 / 双引号 / 单引号 都要盖，且不得二次变形（幂等）。
+	// Value forms: equals / double quotes / single quotes must all be covered, and the result must not be re-mangled (idempotent).
 	const eq = hostModule.redactCommandSecrets(`--password=${secret}`);
 	const quoted = hostModule.redactCommandSecrets(`--token "${secret}"`);
 	const single = hostModule.redactCommandSecrets(`--secret-key '${secret}'`);
@@ -614,10 +614,10 @@ it("M13：相邻 flag 不得被前一个无值敏感选项吞掉，值型空格/
 	for (const once of [eq, quoted, single, redacted]) {
 		expect(hostModule.redactCommandSecrets(once), `二次脱敏必须幂等：${once}`).toBe(once);
 	}
-	// 无值尾部 flag 与普通散文不误伤。
+	// A trailing flag with no value and ordinary prose are not hit by mistake.
 	expect(hostModule.redactCommandSecrets("deploy --api-key"), "没有取值的敏感选项保持原样").toBe("deploy --api-key");
 	expect(hostModule.redactCommandSecrets("token 说明见文档"), "散文里的 token 不是命令行参数").toBe("token 说明见文档");
-	// 多行日志：无值敏感选项后的换行不得跨行吞掉下一行报错头；同行 Tab 分隔值仍须脱敏。
+	// Multi-line logs: the newline after a valueless sensitive option must not swallow the next line's error header, while a same-line tab-separated value is still masked.
 	const multiline = "deploy --no-auth\nError: connection refused\nNext: retry";
 	expect(hostModule.redactCommandSecrets(multiline), `换行不得被 --no-auth 跨行吞并：${hostModule.redactCommandSecrets(multiline)}`).toBe(multiline);
 	const tabSecret = hostModule.redactCommandSecrets(`deploy --api-key\t${secret}`);
@@ -671,15 +671,15 @@ it("M13：任务失败结算的回执、tracker 与 timeline.jsonl 一律脱敏�
 });
 
 it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、非默认阈值只换数字", () => {
-	// 模板契约：英译后的 staffing-*.md 统一写成 `7+ direct reports`。
+	// Template contract: the translated staffing-*.md all say `7+ direct reports`.
 	const enEmpty = "- **High difficulty**: multi-round rework / cross-module coordination / 7+ direct reports) use `hire`.";
 	const enExisting = "- **Dept setup**: When 7+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear, directly use `hire`.";
 
-	// 1) 默认 7（或未配置）：逐字节不动。
+	// 1) Default 7 (or unconfigured): byte-for-byte unchanged.
 	expect(applyDirectSpanThreshold(enEmpty)).toBe(enEmpty);
 	expect(applyDirectSpanThreshold(enEmpty, 7)).toBe(enEmpty);
 
-	// 2) 设 0 关闭：整段剔除提醒句子，不残留半句。
+	// 2) Set to 0 to disable: the whole reminder sentence is removed, with no half sentence left.
 	const zeroEmpty = applyDirectSpanThreshold(enEmpty, 0);
 	const zeroExisting = applyDirectSpanThreshold(enExisting, 0);
 	expect(!zeroEmpty.includes("direct reports") && zeroEmpty.includes("cross-module coordination)"), `阈值 0 只剔除提醒：${zeroEmpty}`).toBeTruthy();
@@ -694,7 +694,7 @@ it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、
 	expect(!/ or ,/g.test(zeroEmpty) && !/ or ,/g.test(zeroExisting), `阈值 0 不得残留 " or ,"：${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
 	expect(!/\/\s*\)/.test(zeroEmpty) && !/ or\b.*call for/.test(zeroExisting), `阈值 0 不得残留半句：${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
 
-	// 回归：直接作用于两份真实模板时，0 关闭后语法完整、无残留默认阈值。
+	// Regression: applied to both real templates, turning it off at 0 leaves the syntax complete and no default threshold behind.
 	const zeroRealEmpty = applyDirectSpanThreshold(STAFFING_EMPTY_PROMPT, 0);
 	const zeroRealExisting = applyDirectSpanThreshold(STAFFING_EXISTING_TEMPLATE, 0);
 	for (const out of [zeroEmpty, zeroExisting, zeroRealEmpty, zeroRealExisting]) {
@@ -703,7 +703,7 @@ it("prompts：直属规模阈值默认 7 不改写、设 0 整段剔除提醒、
 	}
 	expect(zeroRealExisting.includes("When multiple independent function lines appear, ")).toBeTruthy();
 
-	// 3) 非默认阈值：只替换数字，其余措辞不变。
+	// 3) Non-default threshold: only the number is replaced and the remaining wording stays put.
 	const fourEmpty = applyDirectSpanThreshold(enEmpty, 4);
 	const fourExisting = applyDirectSpanThreshold(enExisting, 4.9);
 	expect(fourEmpty.includes("cross-module coordination / 4+ direct reports) use `hire`."), `阈值 4 只换数字：${fourEmpty}`).toBeTruthy();

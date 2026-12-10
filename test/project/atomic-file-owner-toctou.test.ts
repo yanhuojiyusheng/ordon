@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
- * `createOwnedTempFd` 的 EEXIST → lstat 竞态窗口（`src/project/atomic-file.ts`）：
- * `openSync(tmp, "wx")` 报 EEXIST 只说明「此刻被占」，紧接着的 `lstatSync` 之间并发方可能已经清掉那份占位。
- * 旧码把「lstat 读不到」当致命错误抛出（ENOENT），整次原子写盘失败、拒不到废弃降级到私有随机名分支。
+ * The EEXIST -> lstat race window of `createOwnedTempFd` (`src/project/atomic-file.ts`): `openSync(tmp, "wx")` reporting EEXIST
+ * only means "occupied right now"; between it and the following `lstatSync` the concurrent party may already have removed that placeholder.
+ * The old code treated "lstat cannot read it" as a fatal error (ENOENT), failing the whole atomic write and refusing to degrade to the private random-name branch.
  *
- * 这里用 `vi.mock("node:fs")` 拦 `openSync`：目标 tmp 上真放一个普通文件（模拟并发占位），
- * 在 `wx` 报 EEXIST 的那一刻把它删掉（模拟并发方清理），随后 `lstatSync` 走的是**真实现**——
- * 于是完全复现真实竞态，而不是靠打桩 lstat 伪造返回值。目录/符号链接占位走真文件系统。
+ * Here `vi.mock("node:fs")` intercepts `openSync`: a real regular file sits at the target tmp (a concurrent placeholder) and is
+ * deleted the moment `wx` reports EEXIST (the concurrent party cleaning up), after which `lstatSync` runs the **real** implementation --
+ * so the real race is reproduced end to end instead of stubbing lstat to fake a return value. Directory/symlink placeholders use the real filesystem.
  */
 const fsRace = vi.hoisted(() => ({ vanishOnEexist: null as string | null, triggered: 0 }));
 
@@ -18,7 +18,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
 	const openSync = ((target: string, flags: string, mode?: number) => {
 		if (fsRace.vanishOnEexist !== null && String(target) === fsRace.vanishOnEexist) {
-			// 并发方在「我们撞 EEXIST」与「我们 lstat」之间清理掉残留占位，然后 O_EXCL 照常报 EEXIST。
+			// The concurrent party removes the leftover placeholder between "we hit EEXIST" and "we lstat", and O_EXCL still reports EEXIST as usual.
 			rmSync(String(target), { force: true });
 			fsRace.triggered += 1;
 			const error = new Error(`EEXIST: file already exists, open '${String(target)}'`) as NodeJS.ErrnoException;
@@ -45,7 +45,7 @@ it("atomic-file：EEXIST 后占位 tmp 已被并发方清掉（lstat 撞 ENOENT�
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
-		// 并发方占着同名 tmp：真实普通文件（旧码会在 lstat 前被钩子删掉，所以这里只是「曾被占」的现场）。
+		// The concurrent party holds a same-name tmp: a real regular file (the old code's hook would delete it before lstat, so this is only the "was once occupied" scene).
 		writeFileSync(tmp, "并发方的占位");
 		fsRace.vanishOnEexist = tmp;
 

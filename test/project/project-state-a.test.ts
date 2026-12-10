@@ -1,4 +1,4 @@
-/** 由旧 `scripts/unit/project-state.mjs` 迁入（原生 Vitest），用例标题逐字保持。 */
+/** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
 import * as __load0 from "../../src/project/config.js";
 import * as __load9 from "../../src/project/lock.js";
@@ -49,13 +49,13 @@ import {
 	fileURLToPath,
 } from "node:url";
 
-// ---- 称呼：对话里用 codename，不用内部 name ----
+// ---- Naming: use the codename in conversations, not the internal name ----
 
 /**
- * 旧 `project-state.mjs` 用 `(await import("node:fs")).default` 现场打补丁 + `syncBuiltinESMExports()`
- * 注入 lstat 瞬时故障、统计 readFileSync 次数。Vitest 下改成文件内自包含 `vi.mock("node:fs")`：
- * `src/` 对 fs 全部是命名导入，包一层即可拦到生产读路径，未命中钩子的调用一律委托真实现。
- * 边界不允许改 `test/helpers/*` 与 `vitest.config.ts`，故自持在本文件（与 lifecycle-status 同款）。
+ * The old `project-state.mjs` patched `(await import("node:fs")).default` in place plus `syncBuiltinESMExports()`
+ * to inject transient lstat failures and count readFileSync calls. Under Vitest this is a self-contained `vi.mock("node:fs")`:
+ * `src/` imports fs only by named imports, so one wrapper catches every production read path and unmatched calls delegate to the real implementation.
+ * The boundary forbids touching `test/helpers/*` and `vitest.config.ts`, so it stays local to this file (same shape as lifecycle-status).
  */
 const fsFaults = vi.hoisted(() => ({
 	reads: [] as string[],
@@ -75,7 +75,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		return (real.lstatSync as (...args: unknown[]) => unknown)(target, ...rest);
 	}) as unknown as typeof real.lstatSync;
 	const wrapped = { ...real, readFileSync, lstatSync };
-	// 同时包 `default`：旧代码里 `(await import("node:fs")).default.x` 那种复位写法才不会绕过钩子。
+	// Wrap `default` too, so the old `(await import("node:fs")).default.x` reset style cannot bypass the hooks.
 	return { ...wrapped, default: wrapped };
 });
 
@@ -85,7 +85,7 @@ afterEach(() => {
 	fsFaults.lstatHook = null;
 });
 
-/** 子进程直跑 `.ts`：strip-types + `src/` 内 `.js`→`.ts` 解析回退（与 `test/helpers/child-probe` 同一 loader）。 */
+/** Run a `.ts` file directly in a child process: strip-types + the `.js`->`.ts` resolution fallback inside `src/` (same loader as `test/helpers/child-probe`). */
 const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 const SRC_ROOT = fileURLToPath(new URL("../../src", import.meta.url));
 
@@ -105,10 +105,10 @@ it("回执用 codename 而不是内部 name", async () => {
 	runtime.stop();
 });
 
-// ---- 插入模式：不排队 ----
+// ---- Insert mode: no queueing ----
 it("插入模式：成员忙时新活插进当前回合，而不是排队等", async () => {
 	const { dir } = freshProject("insert");
-	// 直接铺一份已经有成员的 team.json，绕开 hire。
+	// Lay down a team.json that already has members, bypassing hire.
 	const paths2 = stewardPaths(dir);
 	ensureDirs(paths2);
 	saveTeam(paths2, {
@@ -123,8 +123,8 @@ it("插入模式：成员忙时新活插进当前回合，而不是排队等", a
 		cwd: dir,
 		deliverToBoss: () => {},
 	});
-	// 只替换 pool，验的是「有没有走 followUp、有没有真的等 settled」。
-	// 现在走 runTask（报告 H4 的三态结局），所以替换的是它。
+	// Only the pool is replaced: the check is whether followUp is used at all and whether it really waits for settled.
+	// It now goes through runTask (which reports the H4 three-state outcome), so that is what gets replaced.
 	const calls: { name: string; text: string }[] = [];
 	runtime.pool.runTask = async (name, text) => {
 		calls.push({ name, text });
@@ -139,7 +139,7 @@ it("插入模式：成员忙时新活插进当前回合，而不是排队等", a
 	runtime.stop();
 });
 
-// ---- 角色工具集 ----
+// ---- Role tool sets ----
 it("角色工具集：reviewer 没有写权限，planner 纯只读", () => {
 	expect(!toolsForRole("reviewer").includes("write"), "reviewer 不该有 write").toBeTruthy();
 	expect(!toolsForRole("reviewer").includes("edit"), "reviewer 不该有 edit").toBeTruthy();
@@ -167,7 +167,7 @@ it("codemode：全角色含 codemode、控制流工具标 model-only、配置支
 	expect(!toolsForRole("worker").includes("update_task"), "worker 不应持有 update_task").toBeTruthy();
 	expect(!toolsForRole("worker").includes("rework_task"), "worker 不应持有 rework_task").toBeTruthy();
 
-	// 全量双侧 exposure 矩阵校验：控制流/审批/组织/破坏性/状态机一律 model-only，纯只读 get_task 放开给脚本批量查询。
+	// Full two-sided exposure matrix: control flow / approval / org / destructive / state machine stay model-only, while the read-only get_task opens to scripts for batch queries.
 	type ToolShape = {
 	name: string;
 	description: string;
@@ -227,7 +227,7 @@ it("codemode：全角色含 codemode、控制流工具标 model-only、配置支
 		expect("taskId" in multiPlanTool.parameters.properties, `多活跃/恢复可达的 ${multiRole} 的 plan 应开放可选 taskId`).toBeTruthy();
 	}
 
-	// rackSpawnEnv：默认按 rackSize 透传 PI_CODEMODE_MAX_WORKERS，避免同 rack 6 人抢 2 槽饿死，且尊重显式配置。
+	// rackSpawnEnv: by default it forwards PI_CODEMODE_MAX_WORKERS according to rackSize, so 6 members on one rack do not starve on 2 slots, and an explicit config is respected.
 	expect(rackSpawnEnv(6, {}).PI_CODEMODE_MAX_WORKERS, "rackSize=6 应透传 PI_CODEMODE_MAX_WORKERS=6").toBe("6");
 	expect(rackSpawnEnv(1, {}).PI_CODEMODE_MAX_WORKERS, "rackSize<2 至少保留默认 2 槽").toBe("2");
 	expect(rackSpawnEnv(6, { PI_CODEMODE_MAX_WORKERS: "12" }).PI_CODEMODE_MAX_WORKERS, "用户显式设置的 PI_CODEMODE_MAX_WORKERS 不得被覆盖").toBe("12");
@@ -246,7 +246,7 @@ it("codemode：全角色含 codemode、控制流工具标 model-only、配置支
 	expect(planPreview, `面板应兼容 completed 状态预览进度：${planPreview}`).toBe("plan 1/2 · 补齐回归测试");
 });
 
-// ---- 黑板 ----
+// ---- Board ----
 it("黑板：ensureDirs 建出空的 board.md，写入可读回", () => {
 	const { paths } = freshProject("board");
 	expect(readBoard(paths), "初始应为空").toBe("");
@@ -254,11 +254,11 @@ it("黑板：ensureDirs 建出空的 board.md，写入可读回", () => {
 	expect(readBoard(paths).includes("修 README"), "写回失败").toBeTruthy();
 });
 
-// ---- 状态目录兼容 ----
+// ---- State-dir compatibility ----
 it("路径：默认团队统一落入 teams/default，不回退旧平铺目录；新旧 .steward/teams/default 并存时新位置优先", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-roster-"));
 	try {
-		// 旧平铺 .pi/steward/team.json 与 .steward/team.json 都不再被默认团队回退读取
+		// Neither the old flat .pi/steward/team.json nor .steward/team.json is read again by the default-team fallback
 		mkdirSync(join(dir, ".steward"), { recursive: true });
 		writeFileSync(join(dir, ".steward", "team.json"), JSON.stringify({ members: { flatOld: { name: "flatOld", role: "worker" } } }));
 		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
@@ -267,7 +267,7 @@ it("路径：默认团队统一落入 teams/default，不回退旧平铺目录�
 		expect(defaultPaths.root, `默认团队必须落入 teams/default：${defaultPaths.root}`).toBe(join(dir, ".pi/steward/teams/default"));
 		expect(!loadTeam(defaultPaths).members.flatOld && !loadTeam(defaultPaths).members.flatNew, "不得回退读取旧平铺 team.json").toBeTruthy();
 
-		// 新旧 .steward/teams/default 并存时，新位置空壳不遮住旧 teams/default 花名册，新位置有 team.json 后优先
+		// When old and new .steward/teams/default coexist, an empty shell in the new location must not hide the old roster, and the new location wins as soon as it has its own team.json
 		const legacyDef = join(dir, ".steward/teams/default");
 		mkdirSync(legacyDef, { recursive: true });
 		const legacyPaths = stewardPaths(dir);
@@ -291,7 +291,7 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 	const pathsMod = __load5;
 	const dir = mkdtempSync(join(tmpdir(), "steward-half-migration-"));
 	try {
-		// 旧布局：默认团队 w1 在 .steward/teams/default，另有一个旧版命名团队在 .steward/teams/legacy-foo。
+		// Old layout: default team w1 lives in .steward/teams/default, plus an old-style named team in .steward/teams/legacy-foo.
 		const legacy = join(dir, ".steward");
 		const legacyDef = join(legacy, "teams", "default");
 		mkdirSync(legacyDef, { recursive: true });
@@ -300,7 +300,7 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 		const oldTeam = loadTeam(oldPaths);
 		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker", department: "" }]);
 		saveTeam(oldPaths, oldTeam);
-		// 旧布局里新建命名团队仍落旧目录（当时新位置还不存在）；新位置出现后新建的落新位置。
+		// Under the old layout a newly created named team still lands in the old dir (the new location did not exist yet); once the new location appears, new teams land there.
 		expect(stewardPaths(dir, "fresh-foo").root, "纯旧布局新建命名团队应落旧目录").toBe(join(legacy, "teams", "fresh-foo"));
 		const legacyNamed = stewardPaths(dir, "legacy-foo");
 		expect(legacyNamed.root, `旧版命名团队应在旧目录：${legacyNamed.root}`).toBe(join(legacy, "teams", "legacy-foo"));
@@ -309,7 +309,7 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 		hireMembers(legacyNamedTeam, legacyNamed, [{ name: "lf1", role: "worker", department: "" }]);
 		saveTeam(legacyNamed, legacyNamedTeam);
 
-		// 新位置局部就绪：部分迁移建出了 .pi/steward/teams/new-foo，默认团队花名册仍只在旧目录。
+		// Partially ready new location: a partial migration created .pi/steward/teams/new-foo while the default roster still lives only in the old dir.
 		const preferred = join(dir, ".pi/steward");
 		const preferredDef = join(preferred, "teams", "default");
 		const newNamedRoot = join(preferred, "teams", "new-foo");
@@ -321,7 +321,7 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 		hireMembers(newNamedTeam, newNamed, [{ name: "nf1", role: "worker", department: "" }]);
 		saveTeam(newNamed, newNamedTeam);
 
-		// 半迁移重启：默认团队仍读旧 teams/default，整组不拆开。
+		// Half-migrated restart: the default team still reads the old teams/default and the group is not split apart.
 		const half = stewardPaths(dir);
 		expect(half.root, `半迁移时默认团队应继续读旧 teams/default：${half.root}`).toBe(legacyDef);
 		expect(loadTeam(half).members.w1, "半迁移重启不得把默认团队花名册读空").toBeTruthy();
@@ -333,20 +333,20 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 		expect(stewardPaths(dir, "legacy-foo").root === legacyNamed.root && loadTeam(stewardPaths(dir, "legacy-foo")).members.lf1, "旧版命名团队入口仍可用").toBeTruthy();
 		expect(pathsMod.activeTeamFile(dir), "项目指针属于项目级文件，写在新位置").toBe(join(preferred, "active-team"));
 
-		// 激活旧版命名团队：指针写在新位置，但指向旧目录的团队时仍然认得。
+		// Activating an old-style named team: the pointer is written in the new location but still recognises a team living in the old dir.
 		pathsMod.writeActiveTeam(dir, "legacy-foo");
 		expect(pathsMod.readActiveTeam(dir), "active-team 指向旧目录的命名团队应生效").toBe("legacy-foo");
 		expect(stewardPaths(dir).root, `按指针解析应落到旧目录命名团队：${stewardPaths(dir).root}`).toBe(legacyNamed.root);
 		pathsMod.writeActiveTeam(dir, "default");
 
-		// 完整迁移：新位置 teams/default 有了自己的 team.json → 默认团队切新位置，旧数据原样保留。
+		// Full migration: the new location's teams/default has its own team.json -> the default team switches there and the old data is kept as-is.
 		mkdirSync(preferredDef, { recursive: true });
 		writeFileSync(join(preferredDef, "team.json"), JSON.stringify(oldTeam));
 		const migrated = stewardPaths(dir);
 		expect(migrated.root === preferredDef && loadTeam(migrated).members.w1, "完整迁移后应读新位置花名册").toBeTruthy();
 		expect(existsSync(join(legacyDef, "team.json")) && loadTeam(oldPaths).members.w1, "旧数据不得被覆盖或删除").toBeTruthy();
 
-		// 冲突：新旧各有完整花名册时以新位置为准，旧文件仍原样保留。
+		// Conflict: when both locations hold a complete roster the new location wins, and the old file is still kept as-is.
 		writeFileSync(join(preferredDef, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
 		expect(stewardPaths(dir, "default").root, "冲突数据以新位置为准").toBe(preferredDef);
 		expect(loadTeam(oldPaths).members.w1, "冲突时旧花名册不被改写").toBeTruthy();
@@ -355,10 +355,10 @@ it("路径：半迁移（旧 teams/default + 新命名团队）不吞旧花名�
 	}
 });
 
-// ---- 清除全部设定 ----
+// ---- Clear all settings ----
 it("clear：新旧 teams/default 目录都删掉，保留项目级 config.json 与其他命名团队", () => {
 	const { dir, paths } = freshProject("wipe");
-	// 造点内容，确认不是只删空目录；同时放入项目共享配置，clear 不得误删项目共享配置。
+	// Create some content so this is not merely deleting empty dirs; also place the project shared config, which clear must not wipe.
 	writeFileSync(paths.projectConfig, JSON.stringify({ maxTeamSize: 20 }));
 	writeFileSync(join(paths.root, "team.json"), JSON.stringify({ members: { w1: {} } }));
 	mkdirSync(join(dir, ".steward/teams/default"), { recursive: true });
@@ -368,9 +368,9 @@ it("clear：新旧 teams/default 目录都删掉，保留项目级 config.json �
 	expect(!existsSync(paths.root), ".pi/steward/teams/default 还在").toBeTruthy();
 	expect(!existsSync(join(dir, ".steward/teams/default")), ".steward/teams/default 还在").toBeTruthy();
 	expect(existsSync(paths.projectConfig), "clear 默认团队不得误删项目级 .pi/steward/config.json").toBeTruthy();
-	// 幂等：再删一次不报错、返回空。
+	// Idempotent: a second clear does not throw and returns empty.
 	expect(wipeStewardState(dir).removed.length, "第二次应该没东西可删").toBe(0);
-	// 不许伤到代码/别的插件状态。
+	// Must not touch code or another plugin's state.
 	expect(existsSync(join(dir, ".pi")), ".pi 目录被误删").toBeTruthy();
 });
 
@@ -424,7 +424,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 	const touch = (target: string, sec: number) => utimesSync(target, sec, sec);
 
 	try {
-		// 1) 超 30 分钟的 steward-* / pi-steward-* 目录（带归属标记）：应当被删。
+		// 1) steward-* / pi-steward-* dirs older than 30 minutes (with an ownership marker): should be deleted.
 		const oldSteward = join(root, "steward-old-1");
 		const oldPiSteward = join(root, "pi-steward-old-2");
 		mkdirSync(join(oldSteward, "sub"), { recursive: true });
@@ -440,14 +440,14 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 		touch(join(oldPiSteward, MANAGED_TMP_MARKER), oldSec);
 		touch(oldPiSteward, oldSec);
 
-		// 1b) 同前缀但没有任何归属标记的真实目录：无论多旧都不得删（旧实现会把它当自家产物）。
+		// 1b) A real dir with the same prefix but no ownership marker: never deleted, however old (the old implementation took it for our own artifact).
 		const unowned = join(root, "steward-unrelated-project");
 		mkdirSync(unowned, { recursive: true });
 		writeFileSync(join(unowned, "draft.txt"), "别动我", "utf8");
 		touch(join(unowned, "draft.txt"), oldSec);
 		touch(unowned, oldSec);
 
-		// 1d) 标记是符号链接（指向别处一份合法标记）：不认作自家产物，绝不清理。
+		// 1d) The marker is a symlink (pointing at a legit marker elsewhere): not ours, never cleaned.
 		const markerSource = join(root, "marker-source");
 		mkdirSync(markerSource, { recursive: true });
 		markManagedTempDir(markerSource);
@@ -456,7 +456,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 		writeFileSync(join(symlinkMarkerDir, "payload.txt"), "别人的", "utf8");
 		symlinkSync(join(markerSource, MANAGED_TMP_MARKER), join(symlinkMarkerDir, MANAGED_TMP_MARKER), "file");
 
-		// 1e) 标记存在但不是普通文件（目录）：同样不认。
+		// 1e) The marker exists but is not a regular file (a directory): likewise not ours.
 		const dirMarkerDir = join(root, "steward-dir-marker");
 		mkdirSync(join(dirMarkerDir, MANAGED_TMP_MARKER), { recursive: true });
 		writeFileSync(join(dirMarkerDir, "payload.txt"), "别人的", "utf8");
@@ -465,7 +465,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 			touch(join(symlinkMarkerDir, rel), oldSec);
 		}
 
-		// 1c) 有标记，但扫描深度上限（4 层）处还有子目录：无法确认深处没有新写入，必须保留。
+		// 1c) A marker exists, but sub-dirs remain at the scan-depth limit (4 levels): deep writes cannot be ruled out, so it must be kept.
 		const deepUnknown = join(root, "steward-deep-unknown");
 		mkdirSync(join(deepUnknown, "a/b/c/d/live"), { recursive: true });
 		writeFileSync(join(deepUnknown, "a/b/c/d/live", "blob.bin"), "x", "utf8");
@@ -474,12 +474,12 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 			touch(join(deepUnknown, rel), oldSec);
 		}
 
-		// 2) 未满 30 分钟的活跃目录：保留。
+		// 2) An active dir younger than 30 minutes: kept.
 		const freshDir = join(root, "steward-fresh");
 		mkdirSync(freshDir, { recursive: true });
 		touch(freshDir, recentSec);
 
-		// 3) 顶层目录 mtime 很旧，但内部子文件 2 分钟前刚被写入：深度校验必须保住它。
+		// 3) The top-level dir mtime is old but an inner file was written 2 minutes ago: the depth check must keep it.
 		const deepActive = join(root, "steward-deep-active");
 		mkdirSync(join(deepActive, "nested"), { recursive: true });
 		markManagedTempDir(deepActive);
@@ -490,7 +490,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 		touch(join(deepActive, "nested"), oldSec);
 		touch(deepActive, oldSec);
 
-		// 4) 非 steward 前缀与符号链接：一律不得触碰（目标目录也完好）。
+		// 4) Non-steward prefixes and symlinks: never touched (and the target dir stays intact).
 		const otherApp = join(root, "other-app-old");
 		mkdirSync(otherApp, { recursive: true });
 		touch(otherApp, oldSec);
@@ -501,14 +501,14 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 		const symlinkEntry = join(root, "steward-symlink-old");
 		symlinkSync(symlinkTarget, symlinkEntry, "dir");
 
-		// 5) 在 exclude 排除清单中的旧目录：保留。
+		// 5) An old dir on the exclude list: kept.
 		const excludedDir = join(root, "steward-excluded-old");
 		mkdirSync(excludedDir, { recursive: true });
 		markManagedTempDir(excludedDir);
 		touch(join(excludedDir, MANAGED_TMP_MARKER), oldSec);
 		touch(excludedDir, oldSec);
 
-		// 6) 持有活跃 SQLite 排他锁的旧目录：即使 mtime 很旧也必须跳过。
+		// 6) An old dir holding a live SQLite exclusive lock: skipped even when the mtime is very old.
 		const lockedDir = join(root, "steward-locked-old");
 		const lockFile = join(lockedDir, ".pi/steward-locks/state.sqlite");
 		const release = acquireProjectLock(lockFile, "exclusive");
@@ -522,7 +522,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 			touch(join(lockedDir, ".pi"), oldSec);
 			touch(lockedDir, oldSec);
 
-			// 7) 预算限流：maxDelete: 1 每次至多删 1 条，剩下的留给下一轮。
+			// 7) Budget throttling: with maxDelete: 1 at most one entry goes per round and the rest wait for the next one.
 			maxDeleteRes = sweepStaleTempDirs({
 				baseDir: root,
 				now,
@@ -533,7 +533,7 @@ it("临时清理：仅清理超 30 分钟且无活跃改动/无锁/非排除的 
 			expect(maxDeleteRes.removed.length, `maxDelete=1 时本轮只能删 1 个，实际 ${JSON.stringify(maxDeleteRes)}`).toBe(1);
 			expect(maxDeleteRes.skippedBudget, `触达 maxDelete 上限时应记入 skippedBudget：${JSON.stringify(maxDeleteRes)}`).toBe(1);
 
-			// 再跑一轮放开预算：剩下的那个超期目录也应删掉，其余全部安然无恙。
+			// A second round with the budget lifted: the remaining expired dir is deleted too and everything else is untouched.
 			sweepRes = sweepStaleTempDirs({
 				baseDir: root,
 				now,
@@ -566,7 +566,7 @@ it("临时清理：清扫撞 0500 子目录报 EACCES 时保留原归属标记�
 		
 		const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER } = __load8;
 
-		// 0500 子目录挡得住的只有非 root 的 POSIX 运行时。
+		// A 0500 sub-dir only blocks non-root POSIX runtimes.
 		if (process.platform === "win32") ctx.skip("win32 没有 POSIX 目录权限语义，造不出 EACCES");
 		if (process.getuid?.() === 0) ctx.skip("root 下 0500 挡不住递归删除，造不出 EACCES");
 
@@ -575,7 +575,7 @@ it("临时清理：清扫撞 0500 子目录报 EACCES 时保留原归属标记�
 		const oldSec = (now - DEFAULT_STALE_TMP_MS - 60_000) / 1000;
 		const touch = (target: string, sec: number) => utimesSync(target, sec, sec);
 
-		// 原标记的 pid/createdAt 明显不是当前进程：复原必须原样回写，不得拿新标记覆盖。
+		// The original marker's pid/createdAt clearly are not this process: restoration must write it back as-is, never overwrite it with a new marker.
 		const dir = join(root, "steward-eacces-marker");
 		const blocked = join(dir, "s-blocked");
 		const markerPath = join(dir, MANAGED_TMP_MARKER);
@@ -601,7 +601,7 @@ it("临时清理：清扫撞 0500 子目录报 EACCES 时保留原归属标记�
 			expect(existsSync(markerPath), "清扫失败后归属标记必须仍在（否则下一轮会被当成无主残留永久滞留）").toBeTruthy();
 			expect(readFileSync(markerPath, "utf8"), `复原必须原样写回原标记（pid/createdAt 不得改），实际 ${readFileSync(markerPath, "utf8").slice(0, 80)}`).toBe(markerBytes);
 
-			// 恢复权限后第二次清扫：这次应当真正删掉，且不再报错。
+			// A second sweep after the permissions are restored: this time it really deletes, without errors.
 			chmodSync(blocked, 0o700);
 			unlocked = true;
 			const second = sweepStaleTempDirs({ baseDir: root, now, maxDurationMs: 5_000 });
@@ -613,7 +613,7 @@ it("临时清理：清扫撞 0500 子目录报 EACCES 时保留原归属标记�
 				try {
 					chmodSync(blocked, 0o700);
 				} catch {
-					// 夹具可能未建成，忽略。
+					// The fixture may not have been built; ignore.
 				}
 			}
 			rmSync(root, { recursive: true, force: true });
@@ -638,7 +638,7 @@ it("日志路径归口：metrics / task-history / timeline / token-trace 落入 
 	const legacyHistory = legacyLogFile(paths, "task-history.jsonl");
 	const legacyTimeline = legacyLogFile(paths, "timeline.jsonl");
 
-	// 在旧扁平位置预置记录，模拟升级前的老项目目录。
+	// Pre-seed the record in the old flat location, simulating a project dir from before the upgrade.
 	writeFileSync(
 		legacyMetrics,
 		`${JSON.stringify({
@@ -695,7 +695,7 @@ it("日志路径归口：metrics / task-history / timeline / token-trace 落入 
 		"utf8",
 	);
 
-	// 新写入应仅落入 logs/，不改动旧文件。
+	// New writes should land in logs/ only and leave the old file alone.
 	appendTaskMetric(paths, {
 		version: 1,
 		taskId: "t-new",
@@ -747,7 +747,7 @@ it("日志路径归口：metrics / task-history / timeline / token-trace 落入 
 	expect(readFileSync(legacyTimeline, "utf8").trim().split(/\r?\n/).length, `旧 timeline.jsonl 不应被改写，目录=${dir}`).toBe(1);
 });
 
-/** 指标记录夹具：只保留读取路径真正关心的字段，便于按 ts 序列比对。 */
+/** Metrics fixture: keep only the fields the read path really cares about, so sequences can be compared by ts. */
 const metricRecord = (
 	taskId: string,
 	usageInput = 10,
@@ -769,7 +769,7 @@ const metricRecord = (
 	retries: 0,
 });
 
-/** 冷读基准：直接按磁盘原文解析 taskId 序列，完全不经过被测模块的读取缓存。 */
+/** Cold-read baseline: parse the taskId sequence straight from the on-disk text, bypassing the module's read cache entirely. */
 const diskTaskIds = (file: string): string[] => {
 	if (!existsSync(file)) return [];
 	return readFileSync(file, "utf8")
@@ -784,7 +784,7 @@ const diskTaskIds = (file: string): string[] => {
 		});
 };
 
-/** 热读：走被测模块的 readTaskMetrics（legacy 空时即单文件口径）。 */
+/** Hot read through the module's readTaskMetrics (single-file semantics when legacy is empty). */
 const hotTaskIds = (readTaskMetrics: (paths: StewardPaths) => TaskMetricRecord[], paths: StewardPaths): string =>
 	readTaskMetrics(paths)
 		.map((r) => r.taskId)
@@ -800,7 +800,7 @@ it("metrics 读取缓存：指纹完全一致才复用解析，任何变化一�
 
 	const { dir, paths } = freshProject("metrics-cache-fingerprint");
 	mkdirSync(paths.logs, { recursive: true });
-	/** 热读必须等于磁盘原文冷读（缓存只要能改变观测结果，这里就会不等）。 */
+	/** The hot read must equal the cold on-disk read (if the cache can change what is observed, they diverge here). */
 	const coldAssert = (label: string): string => {
 		const hot = hotTaskIds(readTaskMetrics, paths);
 		const cold = diskTaskIds(paths.metrics).join(",");
@@ -808,43 +808,43 @@ it("metrics 读取缓存：指纹完全一致才复用解析，任何变化一�
 		return hot;
 	};
 
-	// A) 指纹不变时重复读结果稳定（命中缓存路径）。
+	// A) Repeated reads are stable while the fingerprint is unchanged (cache-hit path).
 	writeMetricRows(paths.metrics, [metricRecord("t-1"), metricRecord("t-2")]);
 	expect(hotTaskIds(readTaskMetrics, paths), "首读应为 t-1,t-2").toBe("t-1,t-2");
 	expect(coldAssert("指纹不变重复读"), "指纹不变时重复读必须仍为 t-1,t-2").toBe("t-1,t-2");
 
-	// B) 追加后下一次读立刻可见，且不重复既有记录。
+	// B) After an append the next read sees it at once and does not duplicate existing records.
 	appendTaskMetric(paths, metricRecord("t-3"));
 	expect(hotTaskIds(readTaskMetrics, paths), "追加后必须立刻可见").toBe("t-1,t-2,t-3");
 
-	// C) 同 inode 原地改写：只改中间行且体积变大（末行链与旧行数都还在，增量续读会漏掉）。
+	// C) Same-inode in-place rewrite: only middle lines change and the size grows (last-line chain and old line count survive, so incremental tail reading would miss it).
 	const inoBefore = statSync(paths.metrics).ino;
 	writeMetricRows(paths.metrics, [metricRecord("t-1"), metricRecord("t-9"), metricRecord("t-3"), metricRecord("t-4")]);
 	expect(statSync(paths.metrics).ino, "夹具要求原地改写（同 inode）").toBe(inoBefore);
 	expect(coldAssert("同 inode 中间行改写"), "同 inode 改写必须整份重解").toBe("t-1,t-9,t-3,t-4");
 
-	// D) 同 inode 同体积改写：只能靠 mtime/ctime 指纹失配重解。
+	// D) Same-inode same-size rewrite: only an mtime/ctime fingerprint mismatch can force a reparse.
 	writeMetricRows(paths.metrics, [metricRecord("t-20"), metricRecord("t-21")]);
 	const sameSize = statSync(paths.metrics).size;
 	writeMetricRows(paths.metrics, [metricRecord("t-30"), metricRecord("t-31")]);
 	const later = new Date(Date.now() + 1000);
-	utimesSync(paths.metrics, later, later); // 拉开 mtime，避免连续写落入同一毫秒
+	utimesSync(paths.metrics, later, later); // Widen the mtime gap so consecutive writes cannot land in the same millisecond
 	expect(statSync(paths.metrics).ino, "夹具要求同 inode").toBe(inoBefore);
 	expect(statSync(paths.metrics).size, "夹具要求同体积").toBe(sameSize);
 	expect(coldAssert("同 inode 同体积改写"), "同体积改写必须整份重解").toBe("t-30,t-31");
 
-	// E) 换 inode（rename 覆盖）：不得复用旧 inode 的解析结果。
+	// E) Different inode (rename over): the old inode's parse result must not be reused.
 	const staging = join(paths.logs, "staging.jsonl");
 	writeMetricRows(staging, [metricRecord("t-50"), metricRecord("t-51"), metricRecord("t-52")]);
 	renameSync(staging, paths.metrics);
 	expect(statSync(paths.metrics).ino, "夹具要求换 inode").not.toBe(inoBefore);
 	expect(coldAssert("换 inode"), "换 inode 必须重新解析").toBe("t-50,t-51,t-52");
 
-	// F) 原地截断（同 inode 变小）：不得保留旧记录。
+	// F) In-place truncation (same inode, smaller): stale records must not survive.
 	writeMetricRows(paths.metrics, [metricRecord("t-60")]);
 	expect(coldAssert("原地截断"), "截断后必须只返回剩余记录").toBe("t-60");
 
-	// G) 坏行跳过语义不变；文件消失（ENOENT）返回空而非报错。
+	// G) Bad-line skipping semantics unchanged; a vanished file (ENOENT) returns empty instead of throwing.
 	appendFileSync(paths.metrics, '{"version":1,' , "utf8");
 	expect(coldAssert("尾部坏半行"), "坏半行必须跳过").toBe("t-60");
 	rmSync(paths.metrics);
@@ -864,16 +864,16 @@ it("metrics 读取缓存：legacy 与当前文件合并口径/顺序不变，改
 	writeMetricRows(legacy, [metricRecord("t-legacy-1"), metricRecord("t-legacy-2")]);
 	writeMetricRows(paths.metrics, [metricRecord("t-current-1")]);
 
-	// 合并顺序：legacy 在前、current 在后，逐条与磁盘原文一致。
+	// Merge order: legacy first, current second, entry by entry matching the on-disk text.
 	const diskMerged = [...diskTaskIds(legacy), ...diskTaskIds(paths.metrics)].join(",");
 	expect(hotTaskIds(readTaskMetrics, paths), `合并口径应为 ${diskMerged}`).toBe(diskMerged);
 	expect(hotTaskIds(readTaskMetrics, paths), "热读第二遍必须仍与冷读一致").toBe(diskMerged);
 
-	// 命中缓存期间向 legacy 追加：下一次读必须立刻可见（两份文件各自独立指纹）。
+	// Append to legacy while the cache is hot: the next read must see it at once (each file has its own fingerprint).
 	appendFileSync(legacy, `${JSON.stringify(metricRecord("t-legacy-3"))}\n`, "utf8");
 	expect(hotTaskIds(readTaskMetrics, paths), `legacy 追加后必须立刻可见，实际 ${hotTaskIds(readTaskMetrics, paths)}`).toBe("t-legacy-1,t-legacy-2,t-legacy-3,t-current-1");
 
-	// 读方就地改写上一轮返回对象：下一轮必须返回缓存原文。
+	// The reader mutates the object returned last round in place: the next round must still return the cached original.
 	const first = readTaskMetrics(paths);
 	expect(first[0]!.usage.input === 10 && first[0]!.codename === "阿岩", "首读字段应来自磁盘").toBeTruthy();
 	first[0]!.usage.input = 999;
@@ -883,7 +883,7 @@ it("metrics 读取缓存：legacy 与当前文件合并口径/顺序不变，改
 	expect(second[0]!.codename, `第二轮 codename 不得被写脏，实际 ${second[0]!.codename}`).toBe("阿岩");
 	expect(second[0] !== first[0] && second[0]!.usage !== first[0]!.usage, "命中缓存必须交付新对象，不得共享引用").toBeTruthy();
 
-	// 替换记录（同 taskId 新内容）在正常刷新中可见，且不产生额外条目。
+	// A replaced record (same taskId, new content) is visible on a normal refresh and adds no extra entry.
 	writeMetricRows(paths.metrics, [metricRecord("t-current-2")]);
 	expect(hotTaskIds(readTaskMetrics, paths), "替换后的 current 记录必须可见").toBe("t-legacy-1,t-legacy-2,t-legacy-3,t-current-2");
 	rmSync(dir, { recursive: true, force: true });
@@ -926,12 +926,12 @@ it("仓库地图：重写 map.md 走同目录临时文件 + rename，读者不�
 });
 
 /**
- * 统计「被测代码对某个具体路径」的 `readFileSync` 次数，用来判定「命中缓存时没有真的重读文件」。
+ * Count the `readFileSync` calls the code under test makes for one specific path, to decide "a cache hit really did not re-read the file".
  *
- * 不能用进程级字节计数（Linux `/proc/self/io` 的 `rchar`）：那个计数按字节累计，任何无关读写、
- * 甚至行内容长度/数字位数的变化都会让差值为非零而假红。迁移后改由文件内 `vi.mock("node:fs")`
- * 的包装器统一记路径（`fsFaults.reads`），只统计目标路径，其余原样委托真实现。
- * 回调结束（含抛错）后在 finally 里关窗，绝不留全局副作用。
+ * A process-level byte counter (Linux `/proc/self/io` `rchar`) cannot be used: it accumulates bytes, so any unrelated I/O --
+ * even a change in line length or digit count -- makes the delta non-zero and the case falsely red. After the migration the
+ * in-file `vi.mock("node:fs")` wrapper records paths centrally (`fsFaults.reads`), counting only the target path and
+ * delegating everything else. The window closes in a finally even when the callback throws, leaving no global side effect.
  */
 const readFileSyncCalls = async (
 	targets: string[],
@@ -940,7 +940,7 @@ const readFileSyncCalls = async (
 	const wanted = new Set(targets);
 	const counts = new Map(targets.map((target) => [target, 0]));
 	const before = fsFaults.reads.length;
-	// 上一轮（含抛错）没关窗就不允许继续往下跑，否则后续用例会静默测到错的东西。
+	// If the previous round (throw included) left the window open, do not continue, or later cases silently test the wrong thing.
 	expect(fsFaults.counting, "进入统计前读取统计窗口必须已关闭").toBe(false);
 	fsFaults.counting = true;
 	try {
@@ -948,7 +948,7 @@ const readFileSyncCalls = async (
 	} finally {
 		fsFaults.counting = false;
 	}
-	// 还原失败会污染同进程后续所有用例，必须显式报错而不是静静带着钩子往下跑。
+	// A failed restore pollutes every later case in this process, so it must throw loudly instead of running on with the hook attached.
 	expect(fsFaults.counting, "统计结束后必须关闭读取统计窗口").toBe(false);
 	for (const one of fsFaults.reads.slice(before)) {
 		if (wanted.has(one)) counts.set(one, (counts.get(one) ?? 0) + 1);
@@ -962,8 +962,8 @@ it("metrics 读取缓存：畸形 role 归一为 worker 且 role 不回写缓存
 
 	const { dir, paths } = freshProject("metrics-cache-role-shape");
 	mkdirSync(paths.logs, { recursive: true });
-	// 合法行（version/taskId/member 都齐），但 role 写成对象：宝塔式畸形历史数据。
-	// 若按 `as Role` 直接 cast，对象引用会进记录；一旦共享引用，读方改 `role.label` 就会把缓存写脏。
+	// A valid line (version/taskId/member all present) but role written as an object: BT-panel-style malformed legacy data.
+	// A plain `as Role` cast would let the object reference into the record; once shared, a reader touching `role.label` dirties the cache.
 	const malformed = { ...metricRecord("t-role-obj"), role: { label: "worker" } };
 	const good = { ...metricRecord("t-role-str"), role: "reviewer" };
 	writeMetricRows(paths.metrics, [malformed, good]);
@@ -974,50 +974,50 @@ it("metrics 读取缓存：畸形 role 归一为 worker 且 role 不回写缓存
 	expect(typeof first[0]!.role, "role 必须是字符串，绝不能是外部对象引用").toBe("string");
 	expect(first[1]!.role, "字符串 role 必须原样保留").toBe("reviewer");
 
-	// 读方把 role 改成对象并就地改字段：下一轮必须仍是归一后的原值。
+	// The reader turns role into an object and mutates its fields: the next round must still be the normalised original.
 	first[0]!.role = { label: "tampered" } as unknown as Role;
 	first[1]!.role = "manager";
 	const second = readTaskMetrics(paths);
 	expect(typeof second[0]!.role === "string" && second[0]!.role === "worker", `第二轮 role 不得被写脏，实际 ${JSON.stringify(second[0]!.role)}`).toBeTruthy();
 	expect(second[1]!.role, `第二轮字符串 role 不得被写脏，实际 ${second[1]!.role}`).toBe("reviewer");
-	// 再改一轮，第三轮仍干净；且每轮都是不同对象。
+	// Mutate once more; the third round is still clean, and every round yields a distinct object.
 	second[0]!.role = { label: "tampered-again" } as unknown as Role;
 	const third = readTaskMetrics(paths);
 	expect(typeof third[0]!.role === "string" && third[0]!.role === "worker", "任意轮次改写都不得回写缓存").toBeTruthy();
 	expect(third[0], "每轮必须交付新对象").not.toBe(second[0]!);
 
-	// 正常记录与合并口径不受影响：legacy 仍在前。
+	// Normal records and the merge semantics are unaffected: legacy still comes first.
 	const { legacyLogFile } = __load5;
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	writeMetricRows(legacy, [metricRecord("t-legacy-role")]);
 	expect(readTaskMetrics(paths).map((r) => r.taskId).join(","), "合并顺序仍应是 legacy 在前、current 在后").toBe("t-legacy-role,t-role-obj,t-role-str");
 
-	// 冷读 = 磁盘原文（role 归一后），逐字段与热读一致。
+	// Cold read = on-disk text (role normalised), field by field equal to the hot read.
 	expect(readTaskMetrics(paths).map((r) => `${r.taskId}:${r.role}`).join(","), "冷读归一结果必须与热读一致").toBe("t-legacy-role:worker,t-role-obj:worker,t-role-str:reviewer");
 
-	// 「缓存复用」断言：命中时只 stat 取指纹 + 交付，不得真的把文件读进内存（读次数为 0）。
-	// 按目标路径统计 fs 读取次数，而不是照着进程级字节计数：计数按字节累计，命中窗口里只要有
-	// 任何无关读写（甚至同一份数据的行长度/数字位数变化）就会让差值为非零而假红；
-	// 耗时阈值在单测里同样不可靠。缓存被禁用（每次都重读）时这条必红。
+	// The "cache reuse" assertion: a hit only stats for the fingerprint and delivers, without really pulling the file into memory (0 reads).
+	// Count fs reads by target path instead of a process-level byte counter: the latter accumulates bytes, so during a hit window
+	// any unrelated I/O (even the same data with a different line length or digit count) makes the delta non-zero and falsely red;
+	// timing thresholds are equally unreliable in unit tests. This case goes red when the cache is disabled (re-reading every time).
 	const noise = join(dir, "noise.txt");
 	const hitReads = await readFileSyncCalls([paths.metrics], () => {
 		const hit = readTaskMetrics(paths);
 		expect(hit.length, "命中路径仍应返回 3 条").toBe(3);
-		// 反假红：命中窗口里故意做两次长度不同的无关读写，旧 rchar 断言会因此漂移，
-		// 按目标路径计数则完全不受影响。
+		// Anti-false-red: inside the hit window, deliberately do two unrelated reads and writes of differing length; the old rchar
+		// assertion would drift, while counting by target path is unaffected.
 		writeFileSync(noise, "x");
 		readFileSync(noise, "utf8");
 		writeFileSync(noise, "x".repeat(4096));
 		readFileSync(noise, "utf8");
 	});
 	expect(hitReads[paths.metrics], `指纹未变时命中缓存不得重读文件，实际读 ${hitReads[paths.metrics]} 次：${paths.metrics}`).toBe(0);
-	// 反向验证：文件指纹真变了（追加一行）就必须重新读取，而不是继续交旧结果。
+	// Reverse check: when the file fingerprint really changes (one appended line) it must re-read instead of serving the old result.
 	appendTaskMetric(paths, metricRecord("t-append-fresh"));
 	const missReads = await readFileSyncCalls([paths.metrics], () => {
 		readTaskMetrics(paths);
 	});
 	expect(missReads[paths.metrics], `指纹变化时必须重读文件，实际读 ${missReads[paths.metrics]} 次`).toBeGreaterThanOrEqual(1);
-	// 计数窗口结束后补丁必须已拆：此刻的读走的是原始实现，计数与上一轮无关。
+	// Once the counting window ends the patch must be gone: reads now go through the original implementation, unrelated to the last round.
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1081,7 +1081,7 @@ it("锁等待：跨进程持锁期间 busy timeout 必须等待并在释放后�
 		while (!existsSync(ready) && Date.now() - start < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(existsSync(ready), "持锁子进程应先拿到排他锁再通知父进程").toBeTruthy();
 
-		// 0ms：裸 SQLite 的 SQLITE_BUSY/SQLITE_LOCKED（errcode 5/6）经 acquireProjectLock 转成 ProjectBusyError。
+		// 0ms: raw SQLite SQLITE_BUSY/SQLITE_LOCKED (errcode 5/6) are converted into ProjectBusyError by acquireProjectLock.
 		const raw = new DatabaseSync(lockFile);
 		let rawCode: number | undefined;
 		try {
@@ -1101,7 +1101,7 @@ it("锁等待：跨进程持锁期间 busy timeout 必须等待并在释放后�
 		}
 		expect(busy instanceof ProjectBusyError, `默认 timeoutMs=0 应立即抛 ProjectBusyError，实际 ${busy}`).toBeTruthy();
 
-		// 正数：等待期间不能报错，持锁方释放后必须拿到；两种实现（Node 24 的 timeout 选项 / PRAGMA）都成立。
+		// Positive value: no error while waiting, and the lock is acquired once the holder releases; both implementations (Node 24's timeout option / PRAGMA) hold.
 		const waitedAt = Date.now();
 		const release = acquireProjectLock(lockFile, "exclusive", 4000);
 		const waited = Date.now() - waitedAt;
@@ -1133,23 +1133,23 @@ it("锁不可用：ENOENT/EEXIST/ENOTDIR 与只读目录(SQLITE_CANTOPEN) 都必
 		expect(!/mkdir '|file already exists|unable to open database file/i.test((error as Error).message), `不得把原始 syscall/SQLite 文本当错误信息：${(error as Error).message}`).toBeTruthy();
 	};
 	try {
-		// ENOENT：锁目录是悬空符号链接（目标已被删除），建目录阶段就失败。
+		// ENOENT: the lock dir is a dangling symlink (target deleted), so dir creation fails.
 		const dangling = join(dir, "dangling");
 		symlinkSync(join(dir, "gone-target"), dangling);
 		const danglingLock = join(dangling, "state.sqlite");
 		expectLockError(grab(danglingLock), "ENOENT", danglingLock);
 
-		// EEXIST：锁目录的父级已被普通文件占位（递归 mkdir 直接读到 EEXIST）。
+		// EEXIST: the lock dir's parent is occupied by a regular file (recursive mkdir hits EEXIST at once).
 		const blocker = join(dir, "blocker");
 		writeFileSync(blocker, "not a dir\n");
 		const occupiedLock = join(blocker, "state.sqlite");
 		expectLockError(grab(occupiedLock), "EEXIST", occupiedLock);
 
-		// ENOTDIR：中间某级父目录不是目录。
+		// ENOTDIR: one intermediate parent is not a directory.
 		const notDirLock = join(blocker, "sub", "state.sqlite");
 		expectLockError(grab(notDirLock), "ENOTDIR", notDirLock);
 
-		// SQLITE_CANTOPEN(14)：锁目录存在但不可写（0555），打开锁文件时 SQLite 只报裸文本。
+		// SQLITE_CANTOPEN(14): the lock dir exists but is not writable (0555), so SQLite reports bare text when opening the lock file.
 		mkdirSync(readOnlyDir, { recursive: true });
 		chmodSync(readOnlyDir, 0o555);
 		const unopenableLock = join(readOnlyDir, "state.sqlite");

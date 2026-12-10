@@ -3,7 +3,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { expect, it } from "vitest";
 import { clipDisplay, displayWidth } from "../../src/workflow/status.js";
 
-/** 断言「不含」：Node 版 `assert(!cond, msg)` 的等价表达。 */
+/** Assert "does not contain": the equivalent of Node's `assert(!cond, msg)`. */
 const expectNot = (cond: unknown, message: string): void => {
 	expect(!cond, message).toBeTruthy();
 };
