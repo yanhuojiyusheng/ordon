@@ -596,11 +596,14 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "boss 与 member 的 talk 工具应标为 model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "talk 工具应具备草案门禁与长度护栏");
 	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task 应默认聚焦 assigned");
-	assert(read("src/tools/member/report.ts").includes("300 字内"), "member report 应约束 done 交卷精炼长度");
+	assert(/within 300 characters|300 字内/.test(read("src/tools/member/report.ts")), "member report 应约束 done 交卷精炼长度");
 	const hireTool = read("src/tools/boss/hire.ts");
-	assert(!/分组名，按任务内容起/.test(hireTool), "hire 工具描述不该再把部门说成分组名");
-	assert(/常驻(?:职能)?部门名/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
-	assert(!read("src/tools/boss/fire.ts").includes("同名再招可以续上"), "fire 工具描述不能违背 H3 代次隔离");
+	assert(!/分组名，按任务内容起/.test(hireTool) && !/batch group name/i.test(hireTool), "hire 工具描述不该再把部门说成分组名");
+	assert(/standing (?:functional )?department name|常驻(?:职能)?部门名/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
+	assert(
+		!read("src/tools/boss/fire.ts").includes("同名再招可以续上") && !read("src/tools/boss/fire.ts").includes("same generation continues"),
+		"fire 工具描述不能违背 H3 代次隔离",
+	);
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("中文代号") && costAgents.includes("6 个页签"), "src/tui/cost/AGENTS.md 要说明 6 页签与中文代号显示口径");
 	const viewDoc = read("docs/VIEW.md");
@@ -771,8 +774,12 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	assert(!read("src/workflow/readonly.ts").includes("计划确认"), "src/workflow/readonly.ts 不应再残留旧「计划确认」文案");
 	assert(!read("src/AGENTS.md").includes("计划确认"), "src/AGENTS.md 不应再残留旧「计划确认」文案");
 	const memberCreateTask = read("src/tools/member/create-task.ts");
-	assert(!memberCreateTask.includes("催办"), "src/tools/member/create-task.ts 不应再包含违背四禁的「催办」文案");
-	assert(!memberCreateTask.includes("其他部门现任部长"), "src/tools/member/create-task.ts 应按树形部门权限表述，不再写「其他部门现任部长」");
+	// 英文侧必须用词边界：`includes("nag")` 会误命中 management/manager 等本就可以出现的词。
+	assert(!memberCreateTask.includes("催办") && !/\bnag(?:ging)?\b/i.test(memberCreateTask), "src/tools/member/create-task.ts 不应再包含违背四禁的「催办」文案");
+	assert(
+		!memberCreateTask.includes("其他部门现任部长") && !memberCreateTask.includes("manager of another department"),
+		"src/tools/member/create-task.ts 应按树形部门权限表述，不再写「其他部门现任部长」",
+	);
 	const workerRules = read("src/prompts/worker.md");
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md 不应写死本仓专属 pnpm 命令");
 	const budgets = [

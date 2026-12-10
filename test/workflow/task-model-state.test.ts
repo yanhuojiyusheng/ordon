@@ -228,9 +228,9 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 	const directTalk = createTalkTool(1, "planner", "", () => true);
 	const talkEmitted: RackEvent[] = [];
 	const deptTalk = createTalkTool(1, "worker", "修复部", (ev: RackEvent) => { talkEmitted.push(ev); return true; });
-	expect(mgrTalk.description.includes("直接子部门部长") && mgrTalk.description.includes("兄弟部长"), `部长 talk 描述应写明树形部门联系范围：${mgrTalk.description}`).toBeTruthy();
-	expect(directTalk.description.includes("boss 直属成员") && directTalk.description.includes("一级部门现任部长"), `直属 talk 描述应写明权限：${directTalk.description}`).toBeTruthy();
-	expect(deptTalk.description.includes("修复部") && deptTalk.description.includes("严禁直接 talk boss"), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`).toBeTruthy();
+	expect(/direct sub-department managers|直接子部门部长/.test(mgrTalk.description) && /sibling managers|兄弟部长/.test(mgrTalk.description), `部长 talk 描述应写明树形部门联系范围：${mgrTalk.description}`).toBeTruthy();
+	expect(/boss-direct members|boss 直属成员/.test(directTalk.description) && /sitting manager of a top-level department|一级部门现任部长/.test(directTalk.description), `直属 talk 描述应写明权限：${directTalk.description}`).toBeTruthy();
+	expect(deptTalk.description.includes("修复部") && /must never talk to boss directly|严禁直接 talk boss/.test(deptTalk.description), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`).toBeTruthy();
 
 	// member talk 长度与可见字符护栏
 	const emptyMemberTalk = await callTool(deptTalk, "mt1", { target: "m_fix", text: "\u200b\u200d" });

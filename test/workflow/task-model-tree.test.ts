@@ -603,8 +603,8 @@ it("task-model/contracts-symmetry：note 统一默认追加、wait 双侧描述�
 	const memberWait = createWaitTool("member", () => undefined);
 	const bossTasksDesc = (bossWait.parameters.properties.tasks as { description?: string }).description ?? "";
 	const memberTasksDesc = (memberWait.parameters.properties.tasks as { description?: string }).description ?? "";
-	expect(!bossTasksDesc.includes("仅 manager 生效") && bossTasksDesc.includes('mode="all"'), `boss wait tasks 描述应准确：${bossTasksDesc}`).toBeTruthy();
-	expect(memberTasksDesc.includes("仅 manager 生效") && memberTasksDesc.includes('mode="all"'), `member wait tasks 描述应准确：${memberTasksDesc}`).toBeTruthy();
+	expect(!/仅 manager 生效|only applies to managers/.test(bossTasksDesc) && bossTasksDesc.includes('mode="all"'), `boss wait tasks 描述应准确：${bossTasksDesc}`).toBeTruthy();
+	expect(/(?:仅 manager 生效|only applies to managers)/.test(memberTasksDesc) && memberTasksDesc.includes('mode="all"'), `member wait tasks 描述应准确：${memberTasksDesc}`).toBeTruthy();
 
 	// 2) note 工具双侧核心参数统一为 target/text，Boss 默认 append 不覆写、传 replace 才整份覆写
 	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));
