@@ -97,50 +97,50 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 /** After splitting on blank lines, the data-row count of each section (the first section is the title row and is excluded). */
 const blockRows = (text: string): number[] => text.split("\n\n").slice(1).map((block) => block.split("\n").length - 1);
 
-describe("command-help：双语帮助", () => {
-	it("默认不传 lang 输出全英文，`zh` 与迁移前逐字一致", () => {
+describe("command-help: bilingual help", () => {
+	it("omitting lang outputs all-English, while `zh` matches the pre-migration copy verbatim", () => {
 		const en = formatAllCommandsHelp();
-		expect(cjk.test(en), `默认总览不得含中文：${en}`).toBe(false);
-		expect(en.includes("pi-steward command overview") && en.includes("Hint: append -h / --help"), `en 总览缺框架文案：${en}`).toBe(true);
-		expect(en.includes("[Session & modes]") && en.includes("[Teams & cleanup]"), `en 分组名：${en}`).toBe(true);
+		expect(cjk.test(en), `the default overview must not contain Chinese: ${en}`).toBe(false);
+		expect(en.includes("pi-steward command overview") && en.includes("Hint: append -h / --help"), `the en overview is missing framework copy: ${en}`).toBe(true);
+		expect(en.includes("[Session & modes]") && en.includes("[Teams & cleanup]"), `en section names: ${en}`).toBe(true);
 		// The zh overview line-by-line snapshot: the pre-migration text, not one line of which may move.
-		expect(formatAllCommandsHelp("zh").split("\n"), "zh 总览必须逐行等于迁移前").toEqual(ZH_OVERVIEW_LINES);
+		expect(formatAllCommandsHelp("zh").split("\n"), "the zh overview must equal the pre-migration lines, line by line").toEqual(ZH_OVERVIEW_LINES);
 		for (const name of SUBCOMMAND_LIST) {
 			const actual = helpOf(name, "zh");
 			const sha = createHash("sha256").update(actual).digest("hex");
-			expect(sha, `zh 详情被改动（${name}）：\n${actual}`).toBe(ZH_GOLDEN_SHA[name]);
+			expect(sha, `zh details changed (${name}):\n${actual}`).toBe(ZH_GOLDEN_SHA[name]);
 		}
 	});
 
-	it("每个子命令 en/zh 详情都非空；en 侧除中文别名与部门名示例外零中文", () => {
+	it("every subcommand has non-empty en/zh details; the en side has no Chinese beyond the alias and department-name samples", () => {
 		for (const name of SUBCOMMAND_LIST) {
 			const en = helpOf(name);
 			const zh = helpOf(name, "zh");
-			expect(en.length > 0 && zh.length > 0, `${name} 两种语言都要有详情`).toBe(true);
-			expect(en.startsWith(`/steward ${name} —— `), `${name} en 标题行：${en.split("\n")[0]}`).toBe(true);
-			expect(zh.startsWith(`/steward ${name} —— `), `${name} zh 标题行：${zh.split("\n")[0]}`).toBe(true);
-			expect(en.includes("Usage:") && zh.includes("用法："), `${name} 用法标签`).toBe(true);
+			expect(en.length > 0 && zh.length > 0, `${name} must have details in both languages`).toBe(true);
+			expect(en.startsWith(`/steward ${name} —— `), `${name} en title line: ${en.split("\n")[0]}`).toBe(true);
+			expect(zh.startsWith(`/steward ${name} —— `), `${name} zh title line: ${zh.split("\n")[0]}`).toBe(true);
+			expect(en.includes("Usage:") && zh.includes("用法："), `${name} usage label`).toBe(true);
 			let stripped = en;
 			for (const token of ALLOWED_ZH_TOKENS) stripped = stripped.split(token).join("");
-			expect(cjk.test(stripped), `${name} 的 en 详情残留中文：\n${en}`).toBe(false);
+			expect(cjk.test(stripped), `${name} en details still contain Chinese:\n${en}`).toBe(false);
 		}
 		// The Chinese alias must not be deleted in the name of "all English": the `--dept` flag must stay and note its English equivalent.
-		expect(helpOf("hire").includes("--部门") && helpOf("hire").includes("--dept"), "en hire 必须保留 `--部门` 并注明 `--dept`").toBe(true);
+		expect(helpOf("hire").includes("--部门") && helpOf("hire").includes("--dept"), "en hire must keep `--部门` and mention `--dept`").toBe(true);
 	});
 
-	it("用法/说明/示例的行数两语言严格一致（拼接不掉行）", () => {
+	it("usage/description/examples line counts are strictly equal across languages (nothing dropped when joining)", () => {
 		for (const name of SUBCOMMAND_LIST) {
 			const en = blockRows(helpOf(name));
 			const zh = blockRows(helpOf(name, "zh"));
-			expect(en, `${name} 各段行数必须对齐：\nen=${JSON.stringify(en)}\nzh=${JSON.stringify(zh)}`).toEqual(zh);
+			expect(en, `${name} section line counts must align:\nen=${JSON.stringify(en)}\nzh=${JSON.stringify(zh)}`).toEqual(zh);
 		}
 		// The overview also only swaps the copy, never the line count.
-		expect(formatAllCommandsHelp().split("\n").length, "en 总览行数应与 zh 一致").toBe(ZH_OVERVIEW_LINES.length);
+		expect(formatAllCommandsHelp().split("\n").length, "the en overview line count must match zh").toBe(ZH_OVERVIEW_LINES.length);
 	});
 
-	it("未知子命令两种语言都返回 undefined", () => {
-		expect(formatSubcommandHelp("nope"), "未知子命令 en").toBe(undefined);
-		expect(formatSubcommandHelp("nope", "zh"), "未知子命令 zh").toBe(undefined);
+	it("an unknown subcommand returns undefined in both languages", () => {
+		expect(formatSubcommandHelp("nope"), "unknown subcommand en").toBe(undefined);
+		expect(formatSubcommandHelp("nope", "zh"), "unknown subcommand zh").toBe(undefined);
 	});
 
 	/**
@@ -148,24 +148,24 @@ describe("command-help：双语帮助", () => {
 	 * This case locks the "text body <-> echo outlet" single-source relation: copy is maintained only in `formatSubcommandHelp` /
 	 * `formatAllCommandsHelp`, and any regression that re-assembles or re-translates at the outlet turns red.
 	 */
-	it("7B：-h 出口文本与帮助文本本体逐字同源（help -h / <sub> -h / 未知子命令，两语种）", () => {
-		expect(resolveCommandHelp("help -h", "en")?.text, "help -h en 取 help 详情").toBe(helpOf("help"));
-		expect(resolveCommandHelp("help -h", "zh")?.text, "help -h zh 取 help 详情 zh").toBe(helpOf("help", "zh"));
+	it("7B: the -h outlet text is verbatim identical to the help body (help -h / <sub> -h / unknown subcommand, both languages)", () => {
+		expect(resolveCommandHelp("help -h", "en")?.text, "help -h en takes the help details").toBe(helpOf("help"));
+		expect(resolveCommandHelp("help -h", "zh")?.text, "help -h zh takes the zh help details").toBe(helpOf("help", "zh"));
 		for (const name of SUBCOMMAND_LIST) {
-			expect(resolveCommandHelp(`${name} -h`, "en")?.text, `${name} -h 应取该子命令 en 详情`).toBe(helpOf(name));
-			expect(resolveCommandHelp(`${name} -h`, "zh")?.text, `${name} -h 应取该子命令 zh 详情`).toBe(helpOf(name, "zh"));
+			expect(resolveCommandHelp(`${name} -h`, "en")?.text, `${name} -h must take that subcommand's en details`).toBe(helpOf(name));
+			expect(resolveCommandHelp(`${name} -h`, "zh")?.text, `${name} -h must take that subcommand's zh details`).toBe(helpOf(name, "zh"));
 		}
 		// -h / help without a subcommand goes to the overview and is likewise verbatim from the same source.
-		expect(resolveCommandHelp("-h", "en")?.text, "裸 -h en 取总览").toBe(formatAllCommandsHelp("en"));
-		expect(resolveCommandHelp("help", "zh")?.text, "裸 help zh 取总览").toBe(formatAllCommandsHelp("zh"));
+		expect(resolveCommandHelp("-h", "en")?.text, "bare -h en takes the overview").toBe(formatAllCommandsHelp("en"));
+		expect(resolveCommandHelp("help", "zh")?.text, "bare help zh takes the overview").toBe(formatAllCommandsHelp("zh"));
 		// Unknown subcommand: both prefixes are verbatim per language and the body still appends the overview (the level is always warning).
 		const enUnknown = resolveCommandHelp("help nosuch", "en");
-		expect(enUnknown?.text, "en 未知子命令 = 英文前缀 + 空行 + en 总览").toBe(
+		expect(enUnknown?.text, "en unknown subcommand = English prefix + blank line + en overview").toBe(
 			`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`,
 		);
-		expect(enUnknown?.level, "未知子命令级别").toBe("warning");
-		expect(resolveCommandHelp("-h nosuch", "en")?.text, "-h nosuch 与 help nosuch 同文").toBe(enUnknown?.text);
-		expect(resolveCommandHelp("help nosuch", "zh")?.text, "zh 未知子命令 = 中文前缀 + 空行 + zh 总览").toBe(
+		expect(enUnknown?.level, "unknown subcommand level").toBe("warning");
+		expect(resolveCommandHelp("-h nosuch", "en")?.text, "-h nosuch and help nosuch produce the same text").toBe(enUnknown?.text);
+		expect(resolveCommandHelp("help nosuch", "zh")?.text, "zh unknown subcommand = Chinese prefix + blank line + zh overview").toBe(
 			`未知子命令：nosuch\n\n${formatAllCommandsHelp("zh")}`,
 		);
 	});

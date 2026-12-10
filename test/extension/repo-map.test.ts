@@ -10,7 +10,7 @@ import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { hireStaff } from "./_receipt-fixture.ts";
 
 
-it("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_modules", async () => {
+it("repo map: buildRepoSkeleton extracts symbols and ignores .git / node_modules", async () => {
 	const { buildRepoSkeleton, writeRepoSkeleton } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-"));
 	try {
@@ -22,33 +22,33 @@ it("代码地图：buildRepoSkeleton 提取符号并忽略 .git / node_modules",
 		writeFileSync(join(dir, "node_modules/pkg/index.js"), "export function ignored() {}\n", "utf8");
 
 		const skeleton = buildRepoSkeleton(dir);
-		expect(skeleton.includes("src/: auth.ts (Token, verifyToken)"), `骨架应提取导出符号：${skeleton}`).toBeTruthy();
-		expect(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "骨架应忽略 .git 与 node_modules").toBeTruthy();
-		expect(buildRepoSkeleton(dir, { maxChars: 5 }).length, "截断提示也要计入代码地图长度上限").toBeLessThanOrEqual(5);
-		expect(buildRepoSkeleton(dir, { maxChars: 0 }), "零长度上限不应输出地图").toBe("");
+		expect(skeleton.includes("src/: auth.ts (Token, verifyToken)"), `the skeleton must extract exported symbols: ${skeleton}`).toBeTruthy();
+		expect(!skeleton.includes(".git") && !skeleton.includes("node_modules"), "the skeleton must ignore .git and node_modules").toBeTruthy();
+		expect(buildRepoSkeleton(dir, { maxChars: 5 }).length, "the truncation hint also counts toward the map length cap").toBeLessThanOrEqual(5);
+		expect(buildRepoSkeleton(dir, { maxChars: 0 }), "a zero-length cap must produce no map").toBe("");
 
 		const mapFile = writeRepoSkeleton(stewardPaths(dir));
-		expect(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton 应写出 .pi/steward/map.md").toBeTruthy();
+		expect(mapFile && readFileSync(mapFile, "utf8").includes("verifyToken"), "writeRepoSkeleton must write .pi/steward/map.md").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("代码地图：非 Git 目录也读取含反斜杠的 POSIX 文件名（win32 无此文件名）", async (ctx) => {
-	if (process.platform === "win32") ctx.skip("win32 上反斜杠是目录分隔符，建不出该文件名");
+it("repo map: non-git directories still read POSIX filenames containing backslashes (win32 cannot create them)", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("backslash is a directory separator on win32, so this filename cannot be created");
 	const { buildRepoSkeleton } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-posix-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
 		writeFileSync(join(dir, "src/反\\斜杠.ts"), "export const posixFile = 1;\n", "utf8");
 		const withPosixPath = buildRepoSkeleton(dir);
-		expect(withPosixPath.includes("反\\斜杠.ts (posixFile)"), `非 Git 目录也应读取原始 POSIX 文件名：${withPosixPath}`).toBeTruthy();
+		expect(withPosixPath.includes("反\\斜杠.ts (posixFile)"), `a non-git directory must still read the raw POSIX filename: ${withPosixPath}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("代码地图：-z 输出不做 trim/反斜杠替换，中文名与前导空格文件名都能读到内容", async () => {
+it("repo map: -z output is not trimmed and backslashes are not rewritten, so CJK and leading-space filenames are still read", async () => {
 	const { buildRepoSkeleton } = __load0;
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-unicode-"));
@@ -71,17 +71,17 @@ it("代码地图：-z 输出不做 trim/反斜杠替换，中文名与前导空�
 		const skeleton = buildRepoSkeleton(dir);
 		// An exported symbol showing up proves the corresponding file was really read, rather than its path being broken and reported as missing.
 		for (const [file, symbol] of expected) {
-			expect(skeleton.includes(file), `骨架应保留原始文件名 ${file}：${JSON.stringify(skeleton)}`).toBeTruthy();
-			expect(skeleton.includes(symbol), `应读到 ${file} 的导出 ${symbol}：${JSON.stringify(skeleton)}`).toBeTruthy();
+			expect(skeleton.includes(file), `the skeleton must keep the raw filename ${file}: ${JSON.stringify(skeleton)}`).toBeTruthy();
+			expect(skeleton.includes(symbol), `the export ${symbol} of ${file} must be read: ${JSON.stringify(skeleton)}`).toBeTruthy();
 		}
-		expect(!skeleton.includes("\\344"), `不应残留 C 转义路径：${skeleton}`).toBeTruthy();
+		expect(!skeleton.includes("\\344"), `no C-escaped path may remain: ${skeleton}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("代码地图：-z 输出保留文件名里的反斜杠（win32 无此文件名）", async (ctx) => {
-	if (process.platform === "win32") ctx.skip("win32 上反斜杠是目录分隔符，建不出该文件名");
+it("repo map: -z output keeps backslashes inside filenames (win32 cannot create them)", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("backslash is a directory separator on win32, so this filename cannot be created");
 	const { buildRepoSkeleton } = __load0;
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-backslash-"));
@@ -93,16 +93,16 @@ it("代码地图：-z 输出保留文件名里的反斜杠（win32 无此文件�
 		execFileSync("git", ["add", "-A"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 		const skeleton = buildRepoSkeleton(dir);
-		expect(skeleton.includes("反\\斜杠.ts"), `骨架应保留原始文件名：${JSON.stringify(skeleton)}`).toBeTruthy();
-		expect(skeleton.includes("backslashName"), `应读到该文件的导出：${JSON.stringify(skeleton)}`).toBeTruthy();
-		expect(!skeleton.includes("\\344"), `不应残留 C 转义路径：${skeleton}`).toBeTruthy();
-		expect(!skeleton.includes("反/斜杠"), `不应把文件名里的反斜杠替换成斜杠：${skeleton}`).toBeTruthy();
+		expect(skeleton.includes("反\\斜杠.ts"), `the skeleton must keep the raw filename: ${JSON.stringify(skeleton)}`).toBeTruthy();
+		expect(skeleton.includes("backslashName"), `the export of that file must be read: ${JSON.stringify(skeleton)}`).toBeTruthy();
+		expect(!skeleton.includes("\\344"), `no C-escaped path may remain: ${skeleton}`).toBeTruthy();
+		expect(!skeleton.includes("反/斜杠"), `the backslash in the filename must not be rewritten to a slash: ${skeleton}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防深层文档饿死，合入后刷新 map.md", async () => {
+it("repo map: extracts TS/Python/Rust classes and impl methods, prefers BFS in git so deep docs cannot starve sources, and refreshes map.md after a merge", async () => {
 	const { buildRepoSkeleton, extractSymbols } = __load0;
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-v2-"));
@@ -120,15 +120,15 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 			"}",
 		].join("\n"));
 		const tsLabels = tsSymbols.map((s) => `${s.line}:${s.label}`);
-		expect(tsLabels.includes("1:export class AuthService"), `应提取类定义：${tsLabels}`).toBeTruthy();
-		expect(tsLabels.includes("3:AuthService.verifyToken") && tsLabels.includes("8:AuthService.revokeAll"), `应提取类方法：${tsLabels}`).toBeTruthy();
-		expect(!tsLabels.some((l) => l.includes(".if") || l.includes(".for") || l.includes(".constructor")), `不应误抓控制流或构造器：${tsLabels}`).toBeTruthy();
+		expect(tsLabels.includes("1:export class AuthService"), `class definitions must be extracted: ${tsLabels}`).toBeTruthy();
+		expect(tsLabels.includes("3:AuthService.verifyToken") && tsLabels.includes("8:AuthService.revokeAll"), `class methods must be extracted: ${tsLabels}`).toBeTruthy();
+		expect(!tsLabels.some((l) => l.includes(".if") || l.includes(".for") || l.includes(".constructor")), `control flow and constructors must not be captured: ${tsLabels}`).toBeTruthy();
 
 		const pySymbols = extractSymbols("app.py", "class Worker:\n    def __init__(self):\n        pass\n    async def run_job(self):\n        return 1\n");
-		expect(pySymbols.some((s) => s.label === "def Worker.run_job"), `应提取 Python 类方法：${JSON.stringify(pySymbols)}`).toBeTruthy();
+		expect(pySymbols.some((s) => s.label === "def Worker.run_job"), `Python class methods must be extracted: ${JSON.stringify(pySymbols)}`).toBeTruthy();
 
 		const rsSymbols = extractSymbols("lib.rs", "pub struct Pool;\nimpl Pool {\n    pub async fn spawn(&self) {}\n}\n");
-		expect(rsSymbols.some((s) => s.label === "fn Pool::spawn"), `应提取 Rust impl 方法：${JSON.stringify(rsSymbols)}`).toBeTruthy();
+		expect(rsSymbols.some((s) => s.label === "fn Pool::spawn"), `Rust impl methods must be extracted: ${JSON.stringify(rsSymbols)}`).toBeTruthy();
 
 		// 2. Inside a git repo it honours .gitignore and prefers shallow sources via BFS, so deep piles of docs cannot starve src/.
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
@@ -147,28 +147,28 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
 		const skeleton = buildRepoSkeleton(dir, { maxFiles: 5 });
-		expect(skeleton.includes("src/: core.ts (entryCore)"), `BFS 应优先收录浅层源码 src/core.ts：${skeleton}`).toBeTruthy();
-		expect(!skeleton.includes("shouldIgnore"), `应尊重 .gitignore 排除忽略目录：${skeleton}`).toBeTruthy();
+		expect(skeleton.includes("src/: core.ts (entryCore)"), `BFS must include the shallow source src/core.ts first: ${skeleton}`).toBeTruthy();
+		expect(!skeleton.includes("shouldIgnore"), `.gitignore must be honoured to exclude ignored directories: ${skeleton}`).toBeTruthy();
 
 		// 3. A successful mergeWorktree refreshes .pi/steward/map.md automatically.
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
-		hireStaff(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
+		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
 		const wt = __load1;
 		const record = wt.createWorktree({ root: dir, taskId: "t-map-refresh", allowDirty: true });
 		writeFileSync(join(record.path, "src/added.ts"), "export function newlyMerged() {}\n", "utf8");
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const merged = runtime.mergeWorktree("t-map-refresh");
-		expect(merged.ok, `合并应成功：${merged.ok ? "" : merged.message}`).toBeTruthy();
+		expect(merged.ok, `the merge must succeed: ${merged.ok ? "" : merged.message}`).toBeTruthy();
 		const mapContent = readFileSync(join(paths.root, "map.md"), "utf8");
-		expect(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `合并后应刷新 map.md：${mapContent}`).toBeTruthy();
+		expect(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `map.md must be refreshed after the merge: ${mapContent}`).toBeTruthy();
 
 		// 4. The map must also be refreshed after a direct boss edit (no merge, no contract change); the old implementation only refreshed on setTask/root merge.
 		writeFileSync(join(dir, "src/boss-direct.ts"), "export function bossDirect() {}\n", "utf8");
 		runtime.noteSelfEdit("write", join(dir, "src/boss-direct.ts"));
 		const directMap = readFileSync(join(paths.root, "map.md"), "utf8");
-		expect(directMap.includes("bossDirect"), `boss 直改后应刷新 map.md：${directMap}`).toBeTruthy();
+		expect(directMap.includes("bossDirect"), `map.md must be refreshed after a direct boss edit: ${directMap}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

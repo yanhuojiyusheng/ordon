@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 
-it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整多级树形展示（含 renderRoster 缩进）", async () => {
+it("command: /steward dept supports --parent sub-departments, move, and the full multi-level tree view (including renderRoster indentation)", async () => {
 	const { handleDeptCommand, renderRoster } = __load8;
 	const calls: Array<{ op: string; name?: string; manager?: string; opts?: { parent?: string }; department?: string; members?: string[] }> = [];
 	const notices: Array<{ msg: string; level?: string }> = [];
@@ -39,41 +39,41 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 				return { ok: true, message: "ok" };
 			},
 			departmentLines: () => [
-				{ name: "eng", depth: 1, manager: "林舟", members: ["林舟(l1a)"], vacancy: false },
-				{ name: "cache", parent: "eng", depth: 2, manager: "陈屿", members: ["陈屿(l2a)", "阿岩(w1)"], vacancy: false },
+				{ name: "eng", depth: 1, manager: "Ivy", members: ["Ivy(l1a)"], vacancy: false },
+				{ name: "cache", parent: "eng", depth: 2, manager: "Kai", members: ["Kai(l2a)", "Alex(w1)"], vacancy: false },
 			],
 			directMembers: () => ["d0"],
-			codenameOf: (n: string) => (({ d0: "小直" }) as Record<string, string>)[n] ?? n,
+			codenameOf: (n: string) => (({ d0: "Dana" }) as Record<string, string>)[n] ?? n,
 		},
 	};
 
 	// 1) The full `/steward dept` tree listing
 	await handleDeptCommand([], deps as unknown as CommandDeps);
 	const listOut = notices.at(-1)?.msg ?? "";
-	expect(listOut.includes("「eng」· 部长 林舟") && listOut.includes("  └─ 「cache」（隶属 eng）· 部长 陈屿") && listOut.includes("boss 直属 · 小直(d0)"), `dept 列表应按多级树形缩进展示：\n${listOut}`).toBeTruthy();
+	expect(listOut.includes("「eng」· 部长 Ivy") && listOut.includes("  └─ 「cache」（隶属 eng）· 部长 Kai") && listOut.includes("boss 直属 · Dana(d0)"), `the dept listing must render the multi-level tree with indentation:\n${listOut}`).toBeTruthy();
 
 	// 2) /steward dept new cache l2a --parent "AI Infra"
 	await handleDeptCommand(["new", "cache", "l2a", "--parent", '"AI', 'Infra"'], deps as unknown as CommandDeps);
-	expect(calls.at(-1)?.op === "create" && calls.at(-1)?.name === "cache" && calls.at(-1)?.manager === "l2a" && calls.at(-1)?.opts?.parent === "AI Infra", `dept new --parent 应解析带空格引号父部门：${JSON.stringify(calls.at(-1))}`).toBeTruthy();
+	expect(calls.at(-1)?.op === "create" && calls.at(-1)?.name === "cache" && calls.at(-1)?.manager === "l2a" && calls.at(-1)?.opts?.parent === "AI Infra", `dept new --parent must parse a quoted parent department containing spaces: ${JSON.stringify(calls.at(-1))}`).toBeTruthy();
 
 	// 3) /steward dept move cache w1 w2
 	await handleDeptCommand(["move", "cache", "w1", "w2"], deps as unknown as CommandDeps);
-	expect(calls.at(-1)?.op === "move" && calls.at(-1)?.department === "cache" && calls.at(-1)?.members?.join(",") === "w1,w2", `dept move 应解析目标部门与成员列表：${JSON.stringify(calls.at(-1))}`).toBeTruthy();
+	expect(calls.at(-1)?.op === "move" && calls.at(-1)?.department === "cache" && calls.at(-1)?.members?.join(",") === "w1,w2", `dept move must parse the target department and member list: ${JSON.stringify(calls.at(-1))}`).toBeTruthy();
 
 	// 4) renderRoster indents the tree and keeps the same order
 	const rows = [
-		{ name: "w1", codename: "阿岩", role: "worker", department: "cache", state: "idle" },
-		{ name: "l1a", codename: "林舟", role: "manager", department: "eng", state: "running" },
-		{ name: "d0", codename: "小直", role: "worker", department: "", state: "idle" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "cache", state: "idle" },
+		{ name: "l1a", codename: "Ivy", role: "manager", department: "eng", state: "running" },
+		{ name: "d0", codename: "Dana", role: "worker", department: "", state: "idle" },
 	];
 	const rendered = renderRoster(rows, "w1", deps.runtime.departmentLines(), "zh").join("\n");
 	expect(rendered.indexOf("boss 直属") < rendered.indexOf("「eng」部门") &&
 		rendered.indexOf("「eng」部门") < rendered.indexOf("  └─ 「cache」部门（隶属 eng）") &&
-		rendered.includes("  ▸ 3. 阿岩(w1)"), `renderRoster 应按完整树序缩进并保留连续编号：\n${rendered}`).toBeTruthy();
+		rendered.includes("  ▸ 3. Alex(w1)"), `renderRoster must indent by the full tree order and keep continuous numbering:\n${rendered}`).toBeTruthy();
 });
 
 
-it("/steward settings：支持运行时原地热生效、CLI 快速读写、三层清除与 Pi 风格交互组件按键切换", async () => {
+it("/steward settings: in-place hot apply at runtime, quick CLI read/write, three-tier clearing, and Pi-style interactive key switching", async () => {
 	
 	const { StewardRuntime } = runtimeModule;
 	const { ensureDirs, hireMembers, loadTeam, saveTeam } = __load10;
@@ -90,15 +90,15 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 	}));
 
 	try {
-		expect(parseStewardCommand("settings").sub, "settings 应识别为子命令").toBe("settings");
-		expect(parseStewardCommand("setting").sub, "setting 别名应识别为子命令").toBe("setting");
-		expect(resolveCommandHelp("settings -h")?.text.includes("/steward settings"), "settings -h 应返回帮助").toBeTruthy();
-		expect(resolveCommandHelp("setting -h")?.text.includes("/steward setting"), "setting -h 应返回帮助").toBeTruthy();
+		expect(parseStewardCommand("settings").sub, "settings must be recognised as a subcommand").toBe("settings");
+		expect(parseStewardCommand("setting").sub, "the setting alias must be recognised as a subcommand").toBe("setting");
+		expect(resolveCommandHelp("settings -h")?.text.includes("/steward settings"), "settings -h must return help").toBeTruthy();
+		expect(resolveCommandHelp("setting -h")?.text.includes("/steward setting"), "setting -h must return help").toBeTruthy();
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
-		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -123,15 +123,15 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 				{ memberCompaction: { bili: false, triggerRatio: 0.65, maxTokens: null }, stallTimeoutMs: 180_000 },
 				{ scope: "project", globalConfigPath: globalCfg },
 			);
-			expect(rt.config, "updateConfig 必须原地更新 config 对象以保持 StatusTracker 引用一致").toBe(origConfigRef);
+			expect(rt.config, "updateConfig must mutate the config object in place so StatusTracker references stay consistent").toBe(origConfigRef);
 			expect(rt.config.memberCompaction.bili === false &&
 				rt.config.memberCompaction.triggerRatio === 0.65 &&
 				rt.config.memberCompaction.maxTokens === undefined &&
-				rt.config.stallTimeoutMs === 180_000, `热更新后内存配置应立即可见并清除全局 maxTokens：${JSON.stringify(rt.config)}`).toBeTruthy();
-			expect(r1.dirtyMembers === 1 && dirtyMarked.includes("w1"), `压缩配置变更应标脏在岗成员：${JSON.stringify({ r1, dirtyMarked })}`).toBeTruthy();
-			expect(poolUpdates.at(-1)?.memberCompaction?.bili, "RackPool 应实时同步最新 memberCompaction").toBe(false);
+				rt.config.stallTimeoutMs === 180_000, `the in-memory config must be visible immediately and clear global maxTokens: ${JSON.stringify(rt.config)}`).toBeTruthy();
+			expect(r1.dirtyMembers === 1 && dirtyMarked.includes("w1"), `a compaction config change must mark on-roster members dirty: ${JSON.stringify({ r1, dirtyMarked })}`).toBeTruthy();
+			expect(poolUpdates.at(-1)?.memberCompaction?.bili, "RackPool must sync the latest memberCompaction immediately").toBe(false);
 			const diskCfg = JSON.parse(readFileSync(paths.projectConfig, "utf8"));
-			expect(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `项目 config.json 应落盘 null 哨兵清除全局值：${JSON.stringify(diskCfg)}`).toBeTruthy();
+			expect(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `project config.json must persist the null sentinel that clears the global value: ${JSON.stringify(diskCfg)}`).toBeTruthy();
 
 			// 2) Run `/steward setting set ...` and `--plain` through runStewardCommand
 			const notices: Array<{ msg: string; level?: string }> = [];
@@ -153,32 +153,32 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			};
 
 			await runStewardCommand("setting set codemode false", deps as unknown as CommandDeps);
-			expect(rt.config.codemode, "CLI 修改 codemode 应立即热生效").toBe(false);
-			expect(configEvents.at(-1)?.codemodeChanged, "codemode 变更必须通知宿主热切换 Boss 工具集").toBe(true);
+			expect(rt.config.codemode, "a CLI codemode change must take effect immediately").toBe(false);
+			expect(configEvents.at(-1)?.codemodeChanged, "a codemode change must notify the host to hot-swap the Boss toolset").toBe(true);
 
 			await runStewardCommand("settings set cloneInlineTokenLimit 80k", deps as unknown as CommandDeps);
-			expect(rt.config.cloneInlineTokenLimit, `cloneInlineTokenLimit 应解析 80k：${rt.config.cloneInlineTokenLimit}`).toBe(80_000);
+			expect(rt.config.cloneInlineTokenLimit, `cloneInlineTokenLimit must parse 80k: ${rt.config.cloneInlineTokenLimit}`).toBe(80_000);
 
 			await runStewardCommand("settings set roleModels.worker anthropic/claude-sonnet-4-5", deps as unknown as CommandDeps);
-			expect(rt.config.roleModels?.worker, "roleModels.worker 应热更新").toBe("anthropic/claude-sonnet-4-5");
+			expect(rt.config.roleModels?.worker, "roleModels.worker must hot-update").toBe("anthropic/claude-sonnet-4-5");
 
 			await runStewardCommand("settings set roleModels.worker clear", deps as unknown as CommandDeps);
-			expect(rt.config.roleModels?.worker, "roleModels.worker clear 应清除覆盖").toBe(undefined);
+			expect(rt.config.roleModels?.worker, "roleModels.worker clear must remove the override").toBe(undefined);
 
 			await runStewardCommand("settings set roleThinking.reviewer high", deps as unknown as CommandDeps);
-			expect(rt.config.roleThinking?.reviewer, "roleThinking.reviewer 应热更新").toBe("high");
+			expect(rt.config.roleThinking?.reviewer, "roleThinking.reviewer must hot-update").toBe("high");
 
 			await runStewardCommand("settings set hireApprovalMinSize 15", deps as unknown as CommandDeps);
-			expect(rt.config.hireApprovalMinSize, "hireApprovalMinSize 应热更新为 15").toBe(15);
+			expect(rt.config.hireApprovalMinSize, "hireApprovalMinSize must hot-update to 15").toBe(15);
 
 			await runStewardCommand("settings set directSpanRemindThreshold 9", deps as unknown as CommandDeps);
-			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold 应热更新为 9").toBe(9);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold must hot-update to 9").toBe(9);
 
 			await runStewardCommand("settings set directSpanRemindThreshold off", deps as unknown as CommandDeps);
-			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold off 应置为 0").toBe(0);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold off must become 0").toBe(0);
 
 			await runStewardCommand("settings set directSpanRemindThreshold 7", deps as unknown as CommandDeps);
-			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold 应恢复为 7").toBe(7);
+			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold must return to 7").toBe(7);
 
 			await runStewardCommand("settings set managerModels.1 anthropic/claude-opus-4-6", deps as unknown as CommandDeps);
 			await runStewardCommand("settings set managerModels.2 openai/gpt-5.3-codex", deps as unknown as CommandDeps);
@@ -188,12 +188,12 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			expect(rt.config.managerThinking?.["2"]).toBe("medium");
 
 			await runStewardCommand("settings set managerModels.2 clear", deps as unknown as CommandDeps);
-			expect(rt.config.managerModels?.["2"], "managerModels.2 clear 应清除二级部长覆盖").toBe(undefined);
+			expect(rt.config.managerModels?.["2"], "managerModels.2 clear must remove the level-2 manager override").toBe(undefined);
 
 			await runStewardCommand("settings set unknownKey foo", deps as unknown as CommandDeps);
 			expect(
 				notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("Unknown setting"),
-				`默认英文模式下非法键名应英文告警：${notices.at(-1)?.msg}`,
+				`an invalid key must warn in English under the default English mode: ${notices.at(-1)?.msg}`,
 			).toBeTruthy();
 
 			await runStewardCommand("settings --plain", deps as unknown as CommandDeps);
@@ -203,7 +203,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 					notices.at(-1)?.msg.includes("directSpanRemindThreshold") &&
 					notices.at(-1)?.msg.includes("memberCompaction.bili") &&
 					notices.at(-1)?.msg.includes("cloneInlineTokenLimit"),
-				`默认英文 plain 摘要应列出关键配置项：${notices.at(-1)?.msg}`,
+				`the default English plain summary must list the key settings: ${notices.at(-1)?.msg}`,
 			).toBeTruthy();
 
 			// 3) The interactive StewardSettingsComponent: English by default, keeping all Chinese copy after the switch, left/right stepping, Enter numeric input and the tiered manager submenu
@@ -232,42 +232,42 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 					initialScreen.includes("Project Language") &&
 					initialScreen.includes("Member Bili Extension") &&
 					initialScreen.includes("Member Compaction Trigger Ratio (%)"),
-				`默认设置面板应为英文：${initialScreen}`,
+				`the default settings panel must be English: ${initialScreen}`,
 			).toBeTruthy();
 
 			// Item 0 is scope; down to item 1 `language` (currently en) and right switches to zh: the panel re-renders with the preserved Chinese copy
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[C");
-			expect(rt.config.language, "language 应热切换为 zh").toBe("zh");
+			expect(rt.config.language, "language must hot-switch to zh").toBe("zh");
 			const zhScreen = comp.render(100).join("\n");
 			expect(
 				zhScreen.includes("Steward 设置") &&
 					zhScreen.includes("项目主体语言") &&
 					zhScreen.includes("员工启用 Bili 扩展") &&
 					zhScreen.includes("员工原生压缩触发比例"),
-				`切至 zh 后应完整呈现中文文案：${zhScreen}`,
+				`after switching to zh the Chinese copy must render completely: ${zhScreen}`,
 			).toBeTruthy();
 
 			// Down again to item 2, the "member Bili extension" toggle (currently false); Enter switches it back to true
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\r");
-			expect(rt.config.memberCompaction.bili, "交互面板 Enter 切换 bili 应立刻热生效").toBe(true);
-			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "底部状态行应展示热生效反馈").toBeTruthy();
+			expect(rt.config.memberCompaction.bili, "Enter in the interactive panel toggles bili immediately").toBe(true);
+			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
 			// Back to English, then locate Hire Approval Min Team Size (currently 15) through search, clear the search first and exercise left/right stepping and Enter numeric input
 			// Navigate straight down to hireApprovalMinSize (index 2 -> index 13, eleven down presses)
 			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
-			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "光标应落在扩编审批起始人数项").toBeTruthy();
+			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "the cursor must land on the hire-approval minimum-size item").toBeTruthy();
 			// Right steps +1 (15 -> 16), left steps -1 (16 -> 15)
 			comp.handleInput("\x1b[C");
-			expect(rt.config.hireApprovalMinSize, "右方向键应步进 +1").toBe(16);
+			expect(rt.config.hireApprovalMinSize, "the right arrow must step +1").toBe(16);
 			comp.handleInput("\x1b[D");
-			expect(rt.config.hireApprovalMinSize, "左方向键应步进 -1").toBe(15);
+			expect(rt.config.hireApprovalMinSize, "the left arrow must step -1").toBe(15);
 
 			// Enter opens the numeric input: letters and symbols must be filtered out silently, only digits 0-9 are accepted
 			comp.handleInput("\r");
 			const numScreen = comp.render(100).join("\n");
-			expect(numScreen.includes("仅限输入数字 0–9"), `Enter 应弹出纯数字输入框：${numScreen}`).toBeTruthy();
+			expect(numScreen.includes("仅限输入数字 0–9"), `Enter must open a digits-only input box: ${numScreen}`).toBeTruthy();
 			comp.handleInput("\x15"); // Ctrl+U clears the current "15"
 			comp.handleInput("a");
 			comp.handleInput("-");
@@ -276,16 +276,16 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			comp.handleInput("4");
 			comp.handleInput(".");
 			comp.handleInput("\r");
-			expect(rt.config.hireApprovalMinSize, "纯数字输入应过滤非数字字符并提交 24").toBe(24);
+			expect(rt.config.hireApprovalMinSize, "digits-only input must filter non-digit characters and submit 24").toBe(24);
 
 			// Two rows further down to the department-direct-report reminder count (index 13 -> index 15), then exercise left/right stepping
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[B");
-			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "光标应落在划分部门直属提醒人数项").toBeTruthy();
+			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "the cursor must land on the department direct-report reminder item").toBeTruthy();
 			comp.handleInput("\x1b[C");
-			expect(rt.config.directSpanRemindThreshold, "右方向键应步进 +1 (7 -> 8)").toBe(8);
+			expect(rt.config.directSpanRemindThreshold, "the right arrow must step +1 (7 -> 8)").toBe(8);
 			comp.handleInput("\x1b[D");
-			expect(rt.config.directSpanRemindThreshold, "左方向键应步进 -1 (8 -> 7)").toBe(7);
+			expect(rt.config.directSpanRemindThreshold, "the left arrow must step -1 (8 -> 7)").toBe(7);
 
 			// Up to the role and tiered-manager model (index 15 -> index 9, six up presses), Enter opens the multi-tier manager submenu
 			for (let i = 0; i < 6; i += 1) comp.handleInput("\x1b[A");
@@ -293,13 +293,13 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			const roleSubScreen = comp.render(100).join("\n");
 			expect(
 				roleSubScreen.includes("一级部长 (L1)") && roleSubScreen.includes("2 级部长 (L2)") && roleSubScreen.includes("继承 L1 部长"),
-				`多级部长模型子菜单应展示 L1 / L2 部长与继承提示：${roleSubScreen}`,
+				`the multi-tier manager submenu must show L1 / L2 managers and the inheritance hint: ${roleSubScreen}`,
 			).toBeTruthy();
 			comp.handleInput("\x1b"); // Leave the submenu
 
 			// Esc closes the panel
 			comp.handleInput("\x1b");
-			expect(closed, "Esc 应触发关闭回调").toBe(true);
+			expect(closed, "Esc must trigger the close callback").toBe(true);
 		} finally {
 			rt.stop();
 		}
@@ -309,7 +309,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 });
 
 
-it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）职责分离 + 后台 TTL/体积清扫", async () => {
+it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) stay separated, plus the background TTL/size sweep", async () => {
 	
 	const { createTeamDir, projectTmpDir, stewardPaths } = __load11;
 	const { clearProjectTmpDir, sweepProjectTmpDir } = __load13;
@@ -321,7 +321,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 	try {
 		const defPaths = stewardPaths(dir, "default");
 		ensureDirs(defPaths);
-		expect(existsSync(defPaths.tmp) && defPaths.tmp === projectTmpDir(dir), `ensureDirs 应自动创建项目 tmp 目录：${defPaths.tmp}`).toBeTruthy();
+		expect(existsSync(defPaths.tmp) && defPaths.tmp === projectTmpDir(dir), `ensureDirs must create the project tmp directory automatically: ${defPaths.tmp}`).toBeTruthy();
 
 		// 1) Background sweep: TTL expiry deletes old files, active nested files are protected, an oversized dir evicts oldest while keeping entries active within 1h, and external symlinks are not followed
 		const outside = join(dir, "outside-secret.txt");
@@ -353,10 +353,10 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 			maxBytes: 600,
 			activeProtectMs: hour,
 		});
-		expect(!existsSync(expiredDir), "超过 24h 的旧临时目录必须被 TTL 清扫").toBeTruthy();
-		expect(!existsSync(olderBig), "超 600B 体积上限且超过 1h 保护窗的旧大文件应被淘汰").toBeTruthy();
-		expect(existsSync(nestedFreshDir), "内部有 10 分钟前活跃文件的目录绝不可被误删").toBeTruthy();
-		expect(swept.removed.length >= 2 && swept.freedBytes >= 800, `清扫统计应准确：${JSON.stringify(swept)}`).toBeTruthy();
+		expect(!existsSync(expiredDir), "a temp directory older than 24h must be TTL-swept").toBeTruthy();
+		expect(!existsSync(olderBig), "an old large file over the 600B cap and past the 1h protection window must be evicted").toBeTruthy();
+		expect(existsSync(nestedFreshDir), "a directory with a file active 10 minutes ago must never be removed").toBeTruthy();
+		expect(swept.removed.length >= 2 && swept.freedBytes >= 800, `the sweep statistics must be accurate: ${JSON.stringify(swept)}`).toBeTruthy();
 
 		// 2) `/steward clear` empties `.pi/steward/tmp/` only and never touches team data; `--force` gives a migration hint
 		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
@@ -410,27 +410,27 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 		};
 
 		await runStewardCommand("clear --force", deps as unknown as CommandDeps);
-		expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("/steward team clear"), `clear --force 应指引改用 team clear：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
-		expect(existsSync(defPaths.team) && resetCalls === 0, "clear --force 不得触碰团队数据").toBeTruthy();
+		expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("/steward team clear"), `clear --force must point at team clear instead: ${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+		expect(existsSync(defPaths.team) && resetCalls === 0, "clear --force must not touch team data").toBeTruthy();
 
 		await runStewardCommand("clear", deps as unknown as CommandDeps);
-		expect(existsSync(defPaths.tmp) && readdirSync(defPaths.tmp).length === 0, "/steward clear 应清空 tmp 内全部条目并保留空 tmp 目录").toBeTruthy();
-		expect(readFileSync(outside, "utf8"), "清理 tmp 里的符号链接绝不得删掉外部目标文件").toBe("KEEP_OUTSIDE");
-		expect(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/steward clear 绝不能触碰任何团队花名册或触发 resetAll").toBeTruthy();
+		expect(existsSync(defPaths.tmp) && readdirSync(defPaths.tmp).length === 0, "/steward clear must empty every tmp entry and keep the empty tmp directory").toBeTruthy();
+		expect(readFileSync(outside, "utf8"), "clearing a symlink inside tmp must never delete the external target file").toBe("KEEP_OUTSIDE");
+		expect(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/steward clear must never touch any team roster or trigger resetAll").toBeTruthy();
 
 		// A second clear reports nothing to clear
 		await runStewardCommand("clear", deps as unknown as CommandDeps);
-		expect(notes.at(-1)?.text.includes("已是空的"), `空目录 clear 应友好提示：${notes.at(-1)?.text}`).toBeTruthy();
+		expect(notes.at(-1)?.text.includes("已是空的"), `clear on an empty directory must give a friendly notice: ${notes.at(-1)?.text}`).toBeTruthy();
 
 		// 3) `/steward team clear alpha` empties a non-current team (without stopping the current team or triggering resetAll)
 		await runStewardCommand("team clear alpha", deps as unknown as CommandDeps);
-		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.team), "team clear alpha 应清空 alpha 数据并保留空目录").toBeTruthy();
-		expect(existsSync(defPaths.team) && resetCalls === 0, "清空非当前团队不应影响当前团队或触发 resetAll").toBeTruthy();
+		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.team), "team clear alpha must wipe alpha data and keep the empty directory").toBeTruthy();
+		expect(existsSync(defPaths.team) && resetCalls === 0, "wiping a non-current team must not affect the current team or trigger resetAll").toBeTruthy();
 
 		// 4) `/steward team clear` empties the current team (triggering resetAll, keeping the tmp directory itself)
 		await runStewardCommand("team clear", deps as unknown as CommandDeps);
-		expect(!existsSync(defPaths.team) && resetCalls === 1, "team clear 应清空当前默认团队并复位").toBeTruthy();
-		expect(existsSync(defPaths.tmp), "team clear 不应破坏项目 tmp 目录").toBeTruthy();
+		expect(!existsSync(defPaths.team) && resetCalls === 1, "team clear must wipe the current default team and reset").toBeTruthy();
+		expect(existsSync(defPaths.tmp), "team clear must not destroy the project tmp directory").toBeTruthy();
 		void clearProjectTmpDir;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -438,7 +438,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 });
 
 
-it("/steward dept / recall 回显接线：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
+it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleDeptCommand, handleRecallCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
 	const backend = {
@@ -485,9 +485,9 @@ it("/steward dept / recall 回显接线：zh 逐字回显后端 messageZh、en �
 			const out = notes.at(-1)?.msg ?? "";
 			const expected = backend[item.key];
 			if (language === "zh") {
-				expect(out === expected.zh, `${item.key} 的 zh 回显必须是后端 messageZh 原文（不是 en message）：${out}`).toBeTruthy();
+				expect(out === expected.zh, `the zh echo of ${item.key} must be the raw backend messageZh (not the en message): ${out}`).toBeTruthy();
 			} else {
-				expect(out === expected.en && !cjk.test(out), `${item.key} 的 en 回显必须取 message 且零 CJK：${out}`).toBeTruthy();
+				expect(out === expected.en && !cjk.test(out), `the en echo of ${item.key} must use message and contain zero CJK: ${out}`).toBeTruthy();
 			}
 		}
 	}

@@ -26,15 +26,15 @@ export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCal
 			members() {
 				return this._members;
 			},
-			lines: () => [{ name: "w1", codename: "阿岩", role: "worker", department: "docs", state: "idle" }],
+			lines: () => [{ name: "w1", codename: "Alex", role: "worker", department: "docs", state: "idle" }],
 			costReport: () => [],
 			focus: undefined,
 			focusOn(name?: string) {
 				deps.focusSet = name;
-				if (name === "重名") {
+				if (name === "duplicate") {
 					return {
 						ok: false,
-						message: "代号「重名」有 2 个人在用（w1、w2）：请用内部 name，例如 /steward switch w1",
+						message: 'codename "duplicate" is used by 2 members (w1, w2): use the internal name, e.g. /steward switch w1',
 					};
 				}
 				return { ok: true, who: name ?? "boss" };

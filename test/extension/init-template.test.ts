@@ -30,7 +30,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		if (mode === "throw") throw new Error("injected init write failure");
 		if (mode === "partial") {
 			// Write half of it and throw: the old implementation had not set wroteTmp yet, so a half-written tmp stayed on disk.
-			realWrite(path, "半截模板");
+			realWrite(path, "half-written template");
 			throw new Error("injected init partial write failure");
 		}
 		realWrite(path, ...args);
@@ -73,7 +73,7 @@ afterEach(() => {
 	hoisted.failWrite = null;
 });
 
-it("init 模板：原子创建、不覆盖自定义、注入失败不留半截且可重试", async (ctx) => {
+it("init template: atomic creation, a custom template is never overwritten, injected failures leave no half-written file, and retry works", async (ctx) => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-init-atomic-"));
 	try {
 		const paths = stewardPaths(dir);
@@ -82,20 +82,20 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		const deps = initDeps(dir, notices);
 
 		await runStewardCommand("init", deps);
-		expect(existsSync(file), `init 应创建 ${file}`).toBeTruthy();
-		expect(!existsSync(`${file}.${process.pid}.tmp`), "init 成功后不得残留临时文件").toBeTruthy();
+		expect(existsSync(file), `init must create ${file}`).toBeTruthy();
+		expect(!existsSync(`${file}.${process.pid}.tmp`), "a successful init must leave no temp file behind").toBeTruthy();
 
 		// A custom template already exists: never overwrite it, and later inits still warn.
-		writeFileSync(file, "自定义模板\n", "utf8");
+		writeFileSync(file, "custom template\n", "utf8");
 		await runStewardCommand("init", deps);
-		expect(readFileSync(file, "utf8"), "init 必须保留已有自定义模板").toBe("自定义模板\n");
-		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
+		expect(readFileSync(file, "utf8"), "init must keep an existing custom template").toBe("custom template\n");
+		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `an existing template must warn: ${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
 		// Already exists with mode 0400: report "already exists" from a read-only stat first, never inherit the 0400 tmp and fail with EACCES.
 		chmodSync(file, 0o400);
 		await runStewardCommand("init", deps);
-		expect(readFileSync(file, "utf8"), "0400 模板必须原样保留").toBe("自定义模板\n");
-		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), "0400 已存在时应告警且不尝试写").toBeTruthy();
+		expect(readFileSync(file, "utf8"), "a 0400 template must be preserved as is").toBe("custom template\n");
+		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), "a 0400 existing template must warn without attempting a write").toBeTruthy();
 		chmodSync(file, 0o600);
 
 		// A template already exists in a read-only directory: not even mkdir or a temp file may be attempted.
@@ -103,7 +103,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 			chmodSync(paths.agents, 0o500);
 			try {
 				await runStewardCommand("init", deps);
-				expect(readFileSync(file, "utf8"), "只读目录中的模板必须原样保留").toBe("自定义模板\n");
+				expect(readFileSync(file, "utf8"), "a template in a read-only directory must be preserved as is").toBe("custom template\n");
 			} finally {
 				chmodSync(paths.agents, 0o700);
 			}
@@ -111,16 +111,16 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 
 		// The exclusive-create EEXIST path: the later writer must not overwrite the earlier one.
 		rmSync(file, { force: true });
-		expect(writeTextAtomicIfAbsent(file, "先到\n"), "首个独占创建应成功").toBe(true);
-		expect(writeTextAtomicIfAbsent(file, "后到\n"), "目标已存在时独占创建必须失败").toBe(false);
-		expect(readFileSync(file, "utf8"), "后到者不得覆盖先到者的模板").toBe("先到\n");
+		expect(writeTextAtomicIfAbsent(file, "first\n"), "the first exclusive creation must succeed").toBe(true);
+		expect(writeTextAtomicIfAbsent(file, "later\n"), "exclusive creation must fail once the target exists").toBe(false);
+		expect(readFileSync(file, "utf8"), "the later writer must not overwrite the earlier template").toBe("first\n");
 
 		// The new template is still created per umask and must not borrow permissions from any old target.
 		const oldUmask = process.umask(0o077);
 		try {
 			rmSync(file, { force: true });
 			await runStewardCommand("init", deps);
-			expect(statSync(file).mode & 0o777, `新模板应遵循 umask 077：${(statSync(file).mode & 0o777).toString(8)}`).toBe(0o600);
+			expect(statSync(file).mode & 0o777, `a new template must follow umask 077: ${(statSync(file).mode & 0o777).toString(8)}`).toBe(0o600);
 		} finally {
 			process.umask(oldUmask);
 		}
@@ -128,10 +128,10 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		// A same-named ordinary tmp in the same directory belongs to someone else: this creation switches to a private random tmp and must not delete it on success or failure.
 		rmSync(file, { force: true });
 		const staleTmp = `${file}.${process.pid}.tmp`;
-		writeFileSync(staleTmp, "旧残片\n", "utf8");
-		expect(writeTextAtomicIfAbsent(file, "新模板\n"), "旧 tmp 残片不应阻止独占创建").toBe(true);
-		expect(readFileSync(staleTmp, "utf8"), "不得接管或清理同名旧普通 tmp").toBe("旧残片\n");
-		expect(readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length, "本次私有 tmp 应清理，目录里只留下旧残片").toBe(1);
+		writeFileSync(staleTmp, "stale fragment\n", "utf8");
+		expect(writeTextAtomicIfAbsent(file, "new template\n"), "an old tmp fragment must not block exclusive creation").toBe(true);
+		expect(readFileSync(staleTmp, "utf8"), "an unrelated same-named old plain tmp must not be taken over or cleaned").toBe("stale fragment\n");
+		expect(readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length, "this private tmp must be cleaned up, leaving only the stale fragment").toBe(1);
 		rmSync(file, { force: true });
 		rmSync(staleTmp, { force: true });
 
@@ -146,9 +146,9 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		} finally {
 			hoisted.failWrite = null;
 		}
-		expect(threw, "注入写失败时 init 应失败，不能假装成功").toBeTruthy();
-		expect(!existsSync(file), "写失败不得留下半截 boss.md").toBeTruthy();
-		expect(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件").toBeTruthy();
+		expect(threw, "init must fail instead of pretending success when the write is injected to fail").toBeTruthy();
+		expect(!existsSync(file), "a failed write must not leave a half-written boss.md").toBeTruthy();
+		expect(!existsSync(`${file}.${process.pid}.tmp`), "no temp file may remain after a failed write").toBeTruthy();
 
 		// Throw after a partial write: the old implementation had not set wroteTmp yet, so a half-written tmp stayed on disk.
 		hoisted.failWrite = (path) => (path.endsWith(".tmp") ? "partial" : null);
@@ -160,35 +160,35 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		} finally {
 			hoisted.failWrite = null;
 		}
-		expect(partialThrew, "部分写失败时 init 应失败").toBeTruthy();
-		expect(!existsSync(file), "部分写失败不得留下半截 boss.md").toBeTruthy();
-		expect(!existsSync(`${file}.${process.pid}.tmp`), "部分写失败后不得残留临时文件").toBeTruthy();
-		expect(readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length, "部分写失败后目录不得残留任何本次 tmp").toBe(0);
+		expect(partialThrew, "init must fail on a partial write failure").toBeTruthy();
+		expect(!existsSync(file), "a partial write failure must not leave a half-written boss.md").toBeTruthy();
+		expect(!existsSync(`${file}.${process.pid}.tmp`), "no temp file may remain after a partial write failure").toBeTruthy();
+		expect(readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length, "no tmp from this run may remain after a partial write failure").toBe(0);
 
 		// With umask 0222 a missing target opened O_EXCL gets 0444; it must be written through the already-open fd, never reopened by path and fail with EACCES.
 		rmSync(file, { force: true });
 		const oldInitUmask = process.umask(0o222);
 		try {
 			await runStewardCommand("init", deps);
-			expect(existsSync(file) && readFileSync(file, "utf8").length > 0, "umask 0222 下 init 应正常发布模板").toBeTruthy();
-			expect(statSync(file).mode & 0o777, `umask 0222 新模板应保持 0444：${(statSync(file).mode & 0o777).toString(8)}`).toBe(0o444);
-			expect(readdirSync(paths.agents).every((name) => !name.endsWith(".tmp")), "umask 0222 成功后不得残留 tmp").toBeTruthy();
+			expect(existsSync(file) && readFileSync(file, "utf8").length > 0, "init must publish the template normally under umask 0222").toBeTruthy();
+			expect(statSync(file).mode & 0o777, `a new template under umask 0222 must stay 0444: ${(statSync(file).mode & 0o777).toString(8)}`).toBe(0o444);
+			expect(readdirSync(paths.agents).every((name) => !name.endsWith(".tmp")), "no tmp may remain after success under umask 0222").toBeTruthy();
 		} finally {
 			process.umask(oldInitUmask);
 			if (existsSync(file)) chmodSync(file, 0o600);
 		}
 		await runStewardCommand("init", deps);
-		expect(existsSync(file) && readFileSync(file, "utf8").length > 0, "故障恢复后 init 应可自然重试").toBeTruthy();
+		expect(existsSync(file) && readFileSync(file, "utf8").length > 0, "init must retry naturally once the fault clears").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 	// The block above depends on POSIX permission bits and on "non-root is refused": these two environments are skipped explicitly, never silently passed.
 	if (process.platform === "win32" || process.getuid?.() === 0) {
-		ctx.skip("root 下 chmod 造不出 EPERM；win32 无 POSIX 权限位");
+		ctx.skip("chmod cannot produce the EPERM probe as root; win32 has no POSIX permission bits");
 	}
 });
 
-it("init 并发：同目标独占创建只成功一个，内容不混写", async () => {
+it("init concurrency: only one exclusive creation per target succeeds and contents never interleave", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-init-race-"));
 	try {
 		mkdirSync(dir, { recursive: true });
@@ -197,11 +197,11 @@ it("init 并发：同目标独占创建只成功一个，内容不混写", async
 		const start = Date.now() + 800;
 		const baseEnv = { PI_INIT_TARGET: target, PI_INIT_START: String(start) };
 		const { results, exits } = await runRaceProbes(baseEnv);
-		expect(exits.every((code) => code === 0), `两路探针都应正常退出：${JSON.stringify(exits)}`).toBeTruthy();
-		expect(results.filter((item) => item === "true").length, `并发创建只能成功一个：${JSON.stringify(results)}`).toBe(1);
-		expect(results.includes("false"), `后到者应返回 false：${JSON.stringify(results)}`).toBeTruthy();
+		expect(exits.every((code) => code === 0), `both probes must exit cleanly: ${JSON.stringify(exits)}`).toBeTruthy();
+		expect(results.filter((item) => item === "true").length, `exactly one concurrent creation may succeed: ${JSON.stringify(results)}`).toBe(1);
+		expect(results.includes("false"), `the later writer must return false: ${JSON.stringify(results)}`).toBeTruthy();
 		const finalText = readFileSync(target, "utf8");
-		expect(finalText === "先到者\n" || finalText === "后到者\n", `目标不得混写：${JSON.stringify(finalText)}`).toBeTruthy();
+		expect(finalText === "first writer\n" || finalText === "later writer\n", `the target must not interleave contents: ${JSON.stringify(finalText)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -210,13 +210,13 @@ it("init 并发：同目标独占创建只成功一个，内容不混写", async
 /** Start two concurrent probes with different data and the same start instant; return each stdout and exit code. */
 async function runRaceProbes(env: Record<string, string>): Promise<{ results: string[]; exits: Array<number | null> }> {
 	const probeFile = fileURLToPath(new URL("./_receipt-probes/init-atomic-race.probe.ts", import.meta.url));
-	const first = spawnProbe(probeFile, { env: { ...env, PI_INIT_DATA: "先到者\n" } });
-	const second = spawnProbe(probeFile, { env: { ...env, PI_INIT_DATA: "后到者\n" } });
+	const first = spawnProbe(probeFile, { env: { ...env, PI_INIT_DATA: "first writer\n" } });
+	const second = spawnProbe(probeFile, { env: { ...env, PI_INIT_DATA: "later writer\n" } });
 	const [one, two] = await Promise.all([first.done, second.done]);
 	return { results: [one.stdout.trim(), two.stdout.trim()], exits: [one.code, two.code] };
 }
 
-it("命令：默认语言（未配置 language）下 init 行为等价，且 en/zh 告警回显各走本语种", async () => {
+it("command: init behaves identically under the default language (no configured language), and en/zh warnings each use their own language", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-init-en-"));
 	try {
 		const paths = stewardPaths(dir);
@@ -226,18 +226,18 @@ it("命令：默认语言（未配置 language）下 init 行为等价，且 en/
 		const deps = initDeps(dir, notices, "en");
 
 		await runStewardCommand("init", deps);
-		expect(existsSync(file), `en 默认下 init 应创建 ${file}`).toBeTruthy();
+		expect(existsSync(file), `init must create ${file} under the en default`).toBeTruthy();
 
-		writeFileSync(file, "自定义模板\n", "utf8");
+		writeFileSync(file, "custom template\n", "utf8");
 		await runStewardCommand("init", deps);
-		expect(readFileSync(file, "utf8"), "en 默认下 init 仍必须保留已有自定义模板").toBe("自定义模板\n");
-		expect(notices.at(-1)?.level, `en 默认下已存在仍应告警：${JSON.stringify(notices.at(-1))}`).toBe("warning");
+		expect(readFileSync(file, "utf8"), "init must still keep an existing custom template under the en default").toBe("custom template\n");
+		expect(notices.at(-1)?.level, `an existing template must still warn under the en default: ${JSON.stringify(notices.at(-1))}`).toBe("warning");
 		// Both tracks: the zh fixture must echo the pre-migration Chinese verbatim, while the en default must no longer print Chinese.
-		expect(notices.at(-1)?.text, `en 默认下 init 告警应走英文：${notices.at(-1)?.text}`).toBe(`Already exists: ${file} — not overwritten`);
+		expect(notices.at(-1)?.text, `the init warning must be English under the en default: ${notices.at(-1)?.text}`).toBe(`Already exists: ${file} — not overwritten`);
 		const zhNotices: Array<{ text: string; level: string }> = [];
 		const zhDeps = initDeps(dir, zhNotices, "zh");
 		await runStewardCommand("init", zhDeps);
-		expect(zhNotices.at(-1)?.text, `zh 夹具下 init 告警必须逐字保留中文：${zhNotices.at(-1)?.text}`).toBe(`已存在 ${file}，没有覆盖`);
+		expect(zhNotices.at(-1)?.text, `the init warning must keep the Chinese copy verbatim under the zh fixture: ${zhNotices.at(-1)?.text}`).toBe(`已存在 ${file}，没有覆盖`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

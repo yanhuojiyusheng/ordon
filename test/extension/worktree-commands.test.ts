@@ -24,7 +24,7 @@ type Handoff = { sessionId?: string; cwd?: string; tasks?: unknown };
 type Confirm = { title: string; body: string };
 
 
-it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位 + R-02 停机失败仍落盘 handoff", async () => {
+it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure reset + R-02 shutdown failure still persists handoff", async () => {
 	const called: Array<{ pruneOrphanBranches?: boolean } | undefined> = [];
 	const notes: Notice[] = [];
 	await runCmd("worktree prune", {
@@ -48,7 +48,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 			discardAllWorktrees: () => ({ ok: true, dropped: 0, failed: [], message: "" }),
 			pruneWorktrees: (opts?: { pruneOrphanBranches?: boolean }) => {
 				called.push(opts);
-				return { ok: true, prunedIds: ["t-1"], prunedBranches: [], kept: [], failed: [], message: "已清理 1 项无效 worktree（t-1）" };
+			return { ok: true, prunedIds: ["t-1"], prunedBranches: [], kept: [], failed: [], message: "已清理 1 项无效 worktree（t-1）" };
 			},
 		},
 		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
@@ -56,8 +56,8 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 		resetAll: () => {},
 		reviewPendingHire: async () => {},
 	});
-	expect(called.length === 1 && called[0]?.pruneOrphanBranches === true, `应传 pruneOrphanBranches: true：${JSON.stringify(called)}`).toBeTruthy();
-	expect(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `应通知清理结果：${JSON.stringify(notes)}`).toBeTruthy();
+	expect(called.length === 1 && called[0]?.pruneOrphanBranches === true, `must pass pruneOrphanBranches: true: ${JSON.stringify(called)}`).toBeTruthy();
+	expect(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `the cleanup result must be notified: ${JSON.stringify(notes)}`).toBeTruthy();
 
 	// R-01: stopAndWait() already marked RackPool closed, so even when dropping the isolated dir fails and returns early resetAll must still run,
 	// otherwise the runtime keeps a closed pool and every later /steward command throws rack pool is closed.
@@ -86,7 +86,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 				inspectWorktree: () => ({ ok: false, message: "" }),
 				mergeWorktree: () => ({ ok: false, message: "" }),
 				discardWorktree: () => ({ ok: false, message: "" }),
-				discardAllWorktrees: () => ({ ok: false, dropped: 0, failed: ["t-1"], message: "隔离目录被占用" }),
+			discardAllWorktrees: () => ({ ok: false, dropped: 0, failed: ["t-1"], message: "隔离目录被占用" }),
 				stopAndWait: async () => {
 					stops += 1;
 				},
@@ -98,9 +98,9 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 			},
 			reviewPendingHire: async () => {},
 		});
-		expect(stops, `应先 stopAndWait 一次：${stops}`).toBe(1);
-		expect(clearNotes.some((n) => n.text.includes("清理失败") && n.level === "error"), `丢弃失败应提示错误：${JSON.stringify(clearNotes)}`).toBeTruthy();
-		expect(resets, `stopAndWait 之后丢弃失败也必须 resetAll，实际 ${resets} 次（runtime 会留在已关闭的 rack 池上）`).toBe(1);
+	expect(stops, `stopAndWait must run exactly once: ${stops}`).toBe(1);
+	expect(clearNotes.some((n) => n.text.includes("清理失败") && n.level === "error"), `a failed discard must be reported as an error: ${JSON.stringify(clearNotes)}`).toBeTruthy();
+	expect(resets, `a failed discard after stopAndWait must still call resetAll, actual: ${resets} times (the runtime would be left on a closed rack pool)`).toBe(1);
 	} finally {
 		rmSync(clearDir, { recursive: true, force: true });
 	}
@@ -128,7 +128,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 	} as unknown as Parameters<typeof install>[0]);
 	const hook = (name: string): Handler => {
 		const fn = handlers.get(name);
-		if (!fn) throw new Error(`未注册的扩展钩子：${name}`);
+		if (!fn) throw new Error(`unregistered extension hook: ${name}`);
 		return fn;
 	};
 	const readHandoff = (): Handoff | undefined => (globalThis as unknown as { __piStewardReload?: Handoff }).__piStewardReload;
@@ -152,7 +152,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 	};
 	const originalStop = StewardRuntime.prototype.stopAndWait;
 	StewardRuntime.prototype.stopAndWait = async () => {
-		throw new Error("rack rack-1 未确认退出");
+		throw new Error("rack rack-1 did not confirm exit");
 	};
 	try {
 		await hook("session_start")({ type: "session_start", reason: "startup" }, handoffCtx);
@@ -160,8 +160,8 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 		clearHandoff();
 		await hook("session_shutdown")({ type: "session_shutdown", reason: "reload" }, handoffCtx);
 		const handoff = readHandoff();
-		expect(handoff?.sessionId, `停机 reject 后仍必须落盘 handoff：${JSON.stringify(handoff)}`).toBe("sess-r02");
-		expect(handoff?.cwd === handoffDir && Array.isArray(handoff?.tasks), "handoff 应带上 cwd 与在途任务快照").toBeTruthy();
+	expect(handoff?.sessionId, `the handoff must still be persisted after the shutdown reject: ${JSON.stringify(handoff)}`).toBe("sess-r02");
+	expect(handoff?.cwd === handoffDir && Array.isArray(handoff?.tasks), "the handoff must carry cwd and the in-flight task snapshot").toBeTruthy();
 
 		// R-02b: same for session_start's detach branch -- when another session's leftover runtime rejects on shutdown,
 		// the handoff hit must still be consumed and fed back (the in-flight snapshot and boss buffer must survive).
@@ -173,9 +173,9 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 				sessionManager: { getBranch: () => branch, getSessionId: () => "sess-other", getEntries: () => branch },
 			};
 			await hook("session_start")({ type: "session_start", reason: "startup" }, otherCtx);
-			expect(readHandoff()?.sessionId, "另一会话的 startup 不得吞掉不属于它的 handoff").toBe("sess-r02");
+		expect(readHandoff()?.sessionId, "a startup in another session must not swallow a handoff it does not own").toBe("sess-r02");
 			await hook("session_start")({ type: "session_start", reason: "reload" }, handoffCtx);
-			expect(readHandoff(), "session_start 停机 reject 时必须仍消费 handoff 并完成回灌（不能吞在 catch 里）").toBe(undefined);
+		expect(readHandoff(), "on a shutdown reject session_start must still consume the handoff and finish the replay (it must not be swallowed in the catch)").toBe(undefined);
 		} finally {
 			rmSync(otherDir, { recursive: true, force: true });
 		}
@@ -187,7 +187,7 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 });
 
 
-it("/steward worktree drop 的 --force 前置或后置解析成同一任务，批量与无编号路径保持", async () => {
+it("/steward worktree drop resolves --force before or after the task into the same task, and keeps the batch and index-less paths", async () => {
 	const makeDeps = () => {
 		const dropped: Array<{ taskId?: string; opts?: { force?: boolean } }> = [];
 		const discardedAll: boolean[] = [];
@@ -212,11 +212,11 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 				mergeWorktree: () => ({ ok: false, message: "" }),
 				discardWorktree: (taskId: string, opts?: { force?: boolean }) => {
 					dropped.push({ taskId, opts });
-					return { ok: true, message: `已丢弃 ${taskId}` };
+				return { ok: true, message: `已丢弃 ${taskId}` };
 				},
 				discardAllWorktrees: () => {
 					discardedAll.push(true);
-					return { ok: true, dropped: 1, droppedIds: ["t-batch"], failed: [], message: "已批量丢弃" };
+				return { ok: true, dropped: 1, droppedIds: ["t-batch"], failed: [], message: "已批量丢弃" };
 				},
 			},
 			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
@@ -245,8 +245,8 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 	]) {
 		const { deps, dropped, confirms } = makeDeps();
 		await runCmd(c.cmd, deps);
-		expect(dropped.length === 1 && dropped[0]?.taskId === c.id && dropped[0]?.opts?.force === c.force, `${c.cmd} 应只丢弃任务 ${c.id}（force=${c.force}）：${JSON.stringify(dropped)}`).toBeTruthy();
-		expect(confirms.length === 1 && confirms[0]?.body.includes(c.id), `${c.cmd} 确认文案应指向真实任务编号：${JSON.stringify(confirms)}`).toBeTruthy();
+	expect(dropped.length === 1 && dropped[0]?.taskId === c.id && dropped[0]?.opts?.force === c.force, `${c.cmd} must drop only task ${c.id} (force=${c.force}): ${JSON.stringify(dropped)}`).toBeTruthy();
+	expect(confirms.length === 1 && confirms[0]?.body.includes(c.id), `${c.cmd} confirmation copy must point at the real task id: ${JSON.stringify(confirms)}`).toBeTruthy();
 	}
 
 	// Destructive commands accept exactly one target: multiple targets, an unknown flag or --all mixed with a target must all stay side-effect free and answer with usage.
@@ -260,42 +260,42 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 	]) {
 		const invalid = makeDeps();
 		await runCmd(cmd, invalid.deps);
-		expect(invalid.dropped.length === 0 && invalid.discardedAll.length === 0 && invalid.confirms.length === 0, `${cmd} 不得产生任何丢弃/确认动作：${JSON.stringify({ dropped: invalid.dropped, all: invalid.discardedAll, confirms: invalid.confirms })}`).toBeTruthy();
-		expect(invalid.notes.some((n) => n.text.includes("用法")), `${cmd} 应明确回用法：${JSON.stringify(invalid.notes)}`).toBeTruthy();
+	expect(invalid.dropped.length === 0 && invalid.discardedAll.length === 0 && invalid.confirms.length === 0, `${cmd} must not produce any drop/confirm action: ${JSON.stringify({ dropped: invalid.dropped, all: invalid.discardedAll, confirms: invalid.confirms })}`).toBeTruthy();
+	expect(invalid.notes.some((n) => n.text.includes("用法")), `${cmd} must echo the usage: ${JSON.stringify(invalid.notes)}`).toBeTruthy();
 	}
 
 	// Batch entries preserved: `drop --all` and the legacy alias `drop all` both go through full confirmation and the batch drop, never the single-task branch.
 	for (const cmd of ["worktree drop --all", "worktree drop all"]) {
 		const batch = makeDeps();
 		await runCmd(cmd, batch.deps);
-		expect(batch.dropped.length === 0 && batch.discardedAll.length === 1, `${cmd} 应走批量丢弃：${JSON.stringify({ dropped: batch.dropped, all: batch.discardedAll })}`).toBeTruthy();
-		expect(batch.confirms.length === 1 && batch.confirms[0]?.body.includes("全部"), `${cmd} 应保留批量确认门槛：${JSON.stringify(batch.confirms)}`).toBeTruthy();
+	expect(batch.dropped.length === 0 && batch.discardedAll.length === 1, `${cmd} must take the batch drop path: ${JSON.stringify({ dropped: batch.dropped, all: batch.discardedAll })}`).toBeTruthy();
+	expect(batch.confirms.length === 1 && batch.confirms[0]?.body.includes("全部"), `${cmd} must keep the batch confirmation gate: ${JSON.stringify(batch.confirms)}`).toBeTruthy();
 	}
 
 	// No id given: no confirmation, no drop, usage only.
 	const missing = makeDeps();
 	await runCmd("worktree drop --force", missing.deps);
-	expect(missing.dropped.length === 0 && missing.discardedAll.length === 0 && missing.confirms.length === 0, `无编号的 drop 不得产生任何丢弃动作：${JSON.stringify({ dropped: missing.dropped, all: missing.discardedAll, confirms: missing.confirms })}`).toBeTruthy();
-	expect(missing.notes.some((n) => n.text.includes("用法")), `无编号的 drop 应回用法：${JSON.stringify(missing.notes)}`).toBeTruthy();
+	expect(missing.dropped.length === 0 && missing.discardedAll.length === 0 && missing.confirms.length === 0, `a drop without an index must not drop anything: ${JSON.stringify({ dropped: missing.dropped, all: missing.discardedAll, confirms: missing.confirms })}`).toBeTruthy();
+	expect(missing.notes.some((n) => n.text.includes("用法")), `a drop without an index must echo the usage: ${JSON.stringify(missing.notes)}`).toBeTruthy();
 });
 
 
-it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () => {
+it("command: worktree merge distinguishes -m commit messages from taskId", async () => {
 	const { parseWorktreeMergeArgs } = __load8;
 	// Legacy `-m` swallowed everything up to the next flag: `-m msg t-xxx` ate the taskId into the commit message and lost the merge target.
 	const before = parseWorktreeMergeArgs(["-m", "msg", "t-123"]);
-	expect(before.taskId, `-m 后面的任务编号必须归位 taskId，实际 ${JSON.stringify(before)}`).toBe("t-123");
-	expect(before.message, `-m 只吃紧跟的一个词，实际 ${JSON.stringify(before)}`).toBe("msg");
+	expect(before.taskId, `the task id after -m must land in taskId, actual: ${JSON.stringify(before)}`).toBe("t-123");
+	expect(before.message, `-m eats only the immediately following word, actual: ${JSON.stringify(before)}`).toBe("msg");
 	const quoted = parseWorktreeMergeArgs(["-m", '"fix lock"', "t-123"]);
-	expect(quoted.taskId === "t-123" && quoted.message === "fix lock", `引号多词消息后仍要认出 taskId：${JSON.stringify(quoted)}`).toBeTruthy();
-	const reordered = parseWorktreeMergeArgs(["t-123", "--no-ff", "-m", '"fix(lock): 修复锁重入"']);
-	expect(reordered.taskId === "t-123" && reordered.strategy === "no-ff" && reordered.message === "fix(lock): 修复锁重入", `taskId 在前/引号消息应保持解析：${JSON.stringify(reordered)}`).toBeTruthy();
+	expect(quoted.taskId === "t-123" && quoted.message === "fix lock", `a quoted multi-word message must still resolve taskId: ${JSON.stringify(quoted)}`).toBeTruthy();
+	const reordered = parseWorktreeMergeArgs(["t-123", "--no-ff", "-m", '"fix(lock): repair lock reentry"']);
+	expect(reordered.taskId === "t-123" && reordered.strategy === "no-ff" && reordered.message === "fix(lock): repair lock reentry", `taskId first plus a quoted message must still parse: ${JSON.stringify(reordered)}`).toBeTruthy();
 	const missingMsg = parseWorktreeMergeArgs(["-m", "--squash", "t-123"]);
-	expect(missingMsg.error?.includes("需要提供提交说明"), `-m 紧邻旗标应报缺消息：${JSON.stringify(missingMsg)}`).toBeTruthy();
+	expect(missingMsg.error?.includes("需要提供提交说明"), `-m next to a flag must report the missing message: ${JSON.stringify(missingMsg)}`).toBeTruthy();
 	const extra = parseWorktreeMergeArgs(["-m", "msg", "t-123", "extra"]);
-	expect(extra.error?.includes("只能处理一个任务编号"), `多余裸词不能静默丢弃：${JSON.stringify(extra)}`).toBeTruthy();
+	expect(extra.error?.includes("只能处理一个任务编号"), `extra bare words must not be dropped silently: ${JSON.stringify(extra)}`).toBeTruthy();
 	const unclosed = parseWorktreeMergeArgs(["-m", '"fix', "--squash", "t-123"]);
-	expect(unclosed.error?.includes("引号未闭合"), `未闭合引号不能被当成消息吞掉旗标：${JSON.stringify(unclosed)}`).toBeTruthy();
+	expect(unclosed.error?.includes("引号未闭合"), `an unclosed quote must not swallow the flag as a message: ${JSON.stringify(unclosed)}`).toBeTruthy();
 
 	// End to end: `merge -m msg t-xxx` must enter confirmation and pass the taskId to settle instead of only answering with usage.
 	const notices: MsgNotice[] = [];
@@ -322,17 +322,17 @@ it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () =>
 		},
 	};
 	await runCmd('worktree merge -m "fix lock" t-123', deps);
-	expect(confirms.length === 1 && settles.length === 1, `-m 在前仍应进入确认与合并：${JSON.stringify({ notices, confirms, settles })}`).toBeTruthy();
-	expect(settles[0]?.taskId === "t-123" && settles[0]?.options?.message === "fix lock", `taskId 与消息都要传到运行时：${JSON.stringify(settles[0])}`).toBeTruthy();
+	expect(confirms.length === 1 && settles.length === 1, `-m first must still reach confirmation and merge: ${JSON.stringify({ notices, confirms, settles })}`).toBeTruthy();
+	expect(settles[0]?.taskId === "t-123" && settles[0]?.options?.message === "fix lock", `both taskId and message must reach the runtime: ${JSON.stringify(settles[0])}`).toBeTruthy();
 });
 
 
-it("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静默选择", async () => {
+it("command: worktree merge rejects conflicting strategy flags readably instead of choosing silently", async () => {
 	const { parseWorktreeMergeArgs } = __load8;
 	// The old code let the later --squash win silently (users thought they got a three-way merge but could be squashed into one commit); the new code rejects the whole command.
 	for (const order of [["--squash", "--no-ff"], ["--no-ff", "--squash"]]) {
 		const conflict = parseWorktreeMergeArgs(["t-123", ...order]);
-		expect(conflict.error?.includes("二选一") && !conflict.strategy, `${order.join("/")} 应拒绝：${JSON.stringify(conflict)}`).toBeTruthy();
+		expect(conflict.error?.includes("二选一") && !conflict.strategy, `${order.join("/")} must be rejected: ${JSON.stringify(conflict)}`).toBeTruthy();
 	}
 	const notices: MsgNotice[] = [];
 	const confirms: Confirm[] = [];
@@ -358,12 +358,12 @@ it("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静�
 		},
 	};
 	await runCmd("worktree merge t-123 --squash --no-ff", deps);
-	expect(confirms.length === 0 && settles.length === 0, `双旗标冲突不得弹确认或合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("二选一"), `双旗标应给可读拒绝：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
+	expect(confirms.length === 0 && settles.length === 0, `conflicting flags must not prompt or merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
+	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("二选一"), `conflicting flags must be rejected readably: ${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 });
 
 
-it("命令：worktree merge 不把界面 focus 当发起人身份（CLI 无自合并豁免）", async () => {
+it("command: worktree merge does not treat UI focus as the requester identity (CLI has no self-merge exemption)", async () => {
 	for (const focus of ["m1", "w1", undefined]) {
 		const notices: MsgNotice[] = [];
 		const settles: Settle[] = [];
@@ -386,13 +386,13 @@ it("命令：worktree merge 不把界面 focus 当发起人身份（CLI 无自�
 			},
 		};
 		await runCmd("worktree merge t-123", deps);
-		expect(settles.length === 1 && settles[0]?.action === "merge", `focus=${focus} 时 merge 应正常进入运行时：${JSON.stringify(settles)}`).toBeTruthy();
-		expect(settles[0]?.options?.requester, `CLI 不得把界面 focus 当 requester（否则任意成员可借焦点冒充驻留部长）：focus=${focus} → ${JSON.stringify(settles[0]?.options)}`).toBe(undefined);
+	expect(settles.length === 1 && settles[0]?.action === "merge", `merge must reach the runtime normally when focus=${focus}: ${JSON.stringify(settles)}`).toBeTruthy();
+	expect(settles[0]?.options?.requester, `the CLI must not treat UI focus as requester (otherwise any member could borrow focus to impersonate a sitting manager): focus=${focus} -> ${JSON.stringify(settles[0]?.options)}`).toBe(undefined);
 	}
 });
 
 
-it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认文案区分根/嵌套默认策略", async () => {
+it("command: worktree merge rejects --squash for nested department targets and makes the confirmation copy distinguish root vs nested defaults", async () => {
 	const notices: MsgNotice[] = [];
 	const confirms: Confirm[] = [];
 	const settles: Settle[] = [];
@@ -431,40 +431,40 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 
 	// 1) Nested department target with explicit --squash: must be refused clearly before confirmation and before any merge action.
 	await runCmd("worktree merge t-sub --squash", deps);
-	expect(confirms.length === 0 && settles.length === 0, `嵌套 squash 不应弹确认或进入合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("are untouched"), `嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
+	expect(confirms.length === 0 && settles.length === 0, `nested squash must neither prompt nor merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
+	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("are untouched"), `nested squash must give clear feedback and say the scene is untouched: ${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
 	// 2) Nested targets default to a three-way no-ff; the confirmation copy must no longer claim "default squash".
 	await runCmd("worktree merge t-sub", deps);
-	expect(confirms.length === 1 && settles.length === 1, `嵌套默认合并应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(confirms[0]?.body.includes("--no-ff") && !confirms[0]?.body.includes("默认 squash"), `嵌套默认确认文案应写明 no-ff 而非 squash：${confirms[0]?.body}`).toBeTruthy();
-	expect(settles[0]?.options?.strategy === undefined && settles[0]?.options?.force === false, `未显式传策略时不应臆造 strategy：${JSON.stringify(settles[0]?.options)}`).toBeTruthy();
+	expect(confirms.length === 1 && settles.length === 1, `the nested default merge must reach confirmation and merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
+	expect(confirms[0]?.body.includes("--no-ff") && !confirms[0]?.body.includes("默认 squash"), `the nested default confirmation must say no-ff rather than squash: ${confirms[0]?.body}`).toBeTruthy();
+	expect(settles[0]?.options?.strategy === undefined && settles[0]?.options?.force === false, `no strategy may be invented when none was passed: ${JSON.stringify(settles[0]?.options)}`).toBeTruthy();
 
 	// 3) The root main branch still defaults to a squashed linear single commit.
 	await runCmd("worktree merge t-root", deps);
-	expect(confirms.length === 2 && settles.length === 2, "根默认合并应正常进入确认与合并").toBeTruthy();
-	expect(confirms[1]?.body.includes("默认 squash"), `根默认确认文案应保留 squash：${confirms[1]?.body}`).toBeTruthy();
+	expect(confirms.length === 2 && settles.length === 2, "the root default merge must reach confirmation and merge").toBeTruthy();
+	expect(confirms[1]?.body.includes("默认 squash"), `the root default confirmation must keep squash: ${confirms[1]?.body}`).toBeTruthy();
 
 	// 4) A root target with explicit --squash is still allowed and labelled as an explicit squash.
 	await runCmd("worktree merge t-root --squash", deps);
-	expect(confirms.length === 3 && settles.length === 3, "根显式 squash 应正常进入确认与合并").toBeTruthy();
-	expect(confirms[2]?.body.includes("--squash"), `根显式 squash 确认文案应标注用户选择：${confirms[2]?.body}`).toBeTruthy();
-	expect(settles[2]?.options?.strategy, `根显式 squash 应把 strategy 传到运行时：${JSON.stringify(settles[2]?.options)}`).toBe("squash");
+	expect(confirms.length === 3 && settles.length === 3, "the explicit root squash must reach confirmation and merge").toBeTruthy();
+	expect(confirms[2]?.body.includes("--squash"), `the explicit root squash confirmation must mark the user choice: ${confirms[2]?.body}`).toBeTruthy();
+	expect(settles[2]?.options?.strategy, `the explicit root squash must pass strategy to the runtime: ${JSON.stringify(settles[2]?.options)}`).toBe("squash");
 
 	// 5) Legacy record whose parentPath is a root alias (doubled separators): still a root target, so --squash must pass.
 	await runCmd("worktree merge t-root-alias --squash", deps);
-	expect(confirms.length === 4 && settles.length === 4, `根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(confirms[3]?.body.includes("--squash"), `根别名确认文案应标注显式压缩：${confirms[3]?.body}`).toBeTruthy();
-	expect(settles[3]?.options?.strategy, `根别名 --squash 应传 strategy 且不按嵌套拒绝：${JSON.stringify(settles[3]?.options)}`).toBe("squash");
+	expect(confirms.length === 4 && settles.length === 4, `the root alias --squash must reach confirmation and merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
+	expect(confirms[3]?.body.includes("--squash"), `the root alias confirmation must mark the explicit squash: ${confirms[3]?.body}`).toBeTruthy();
+	expect(settles[3]?.options?.strategy, `the root alias --squash must pass strategy and not be rejected as nested: ${JSON.stringify(settles[3]?.options)}`).toBe("squash");
 
 	// 6) Legacy record whose parentPath is a symlink to the root: same source after canonicalisation, so it must also pass.
 	await runCmd("worktree merge t-root-symlink --squash", deps);
-	expect(confirms.length === 5 && settles.length === 5, `软链接根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(settles[4]?.options?.strategy, `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4]?.options)}`).toBe("squash");
+	expect(confirms.length === 5 && settles.length === 5, `the symlinked root alias --squash must reach confirmation and merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
+	expect(settles[4]?.options?.strategy, `the symlinked root alias --squash must pass strategy: ${JSON.stringify(settles[4]?.options)}`).toBe("squash");
 	rmSync(aliasDir, { recursive: true, force: true });
 });
 
-it("命令：默认语言（未配置 language）下 worktree 自撰文案为英文且无中文残留", async () => {
+it("command: under the default language (no language configured) the worktree copy is English with no Chinese left", async () => {
 	const notes: Notice[] = [];
 	const confirms: Confirm[] = [];
 	let discardedAll = 0;
@@ -500,18 +500,18 @@ it("命令：默认语言（未配置 language）下 worktree 自撰文案为英
 
 	// Argument errors and usage: en by default (English is the default when no language is configured).
 	await runCmd("worktree drop --bogus t-en", deps);
-	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("Usage:"), `默认 en 的 drop 用法应为英文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
-	expect(!cjk.test(notes.at(-1)?.text ?? ""), `默认 en 的用法文案不得残留中文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("Usage:"), `the default en drop usage must be English: ${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+	expect(!cjk.test(notes.at(-1)?.text ?? ""), `the default en usage copy must not keep Chinese: ${JSON.stringify(notes.at(-1))}`).toBeTruthy();
 
 	// Batch drop confirmation and result: confirmation copy in English, no Chinese left behind.
 	await runCmd("worktree drop --all", deps);
-	expect(discardedAll === 1, "drop --all 应走批量丢弃").toBeTruthy();
-	expect(confirms.at(-1)?.body.includes("isolated worktree") && !cjk.test(confirms.at(-1)?.body ?? ""), `默认 en 的批量确认应为英文：${JSON.stringify(confirms.at(-1))}`).toBeTruthy();
-	expect(notes.at(-1)?.text === "batch drop ok", "转发 runtime 原文不得被改写或加前缀（成功类）").toBeTruthy();
+	expect(discardedAll === 1, "drop --all must take the batch drop path").toBeTruthy();
+	expect(confirms.at(-1)?.body.includes("isolated worktree") && !cjk.test(confirms.at(-1)?.body ?? ""), `the default en batch confirmation must be English: ${JSON.stringify(confirms.at(-1))}`).toBeTruthy();
+	expect(notes.at(-1)?.text === "batch drop ok", "forwarded runtime copy must not be rewritten or prefixed (success class)").toBeTruthy();
 });
 
 
-it("/steward worktree 五类命令回显：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
+it("/steward worktree echo across five commands: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleWorktreeCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh`; the command layer picks by UI language, and `show`'s diff is still appended.
 	const backend = {
@@ -560,9 +560,9 @@ it("/steward worktree 五类命令回显：zh 逐字回显后端 messageZh、en 
 			const expected = backend[item.key];
 			const want = `${language === "zh" ? expected.zh : expected.en}${item.extra ?? ""}`;
 			if (language === "zh") {
-				expect(out === want && !out.includes(expected.en), `${item.key} 的 zh 回显必须逐字取后端 messageZh：${out}`).toBeTruthy();
+				expect(out === want && !out.includes(expected.en), `the zh echo of ${item.key} must be the backend messageZh verbatim: ${out}`).toBeTruthy();
 			} else {
-				expect(out === want && !cjk.test(out), `${item.key} 的 en 回显必须取 message 且零 CJK：${out}`).toBeTruthy();
+				expect(out === want && !cjk.test(out), `the en echo of ${item.key} must use message with zero CJK: ${out}`).toBeTruthy();
 			}
 		}
 	}

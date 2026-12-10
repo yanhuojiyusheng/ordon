@@ -58,14 +58,14 @@ const makeRuntime = (
 	runtime.pool.abort = async () => {};
 	runtime.pool.say = async () => {};
 	runtime.pool.insert = async (name, text) => {
-		if (options.failInsert?.(name)) throw new Error(`insert ${name} 失败`);
+		if (options.failInsert?.(name)) throw new Error(`failed to insert ${name}`);
 		inserts.push({ name, text });
 		return "";
 	};
 	runtime.pool.runTask = async (member) => {
 		const before = view(runtime).pending.size;
 		while (before > 0 && view(runtime).pending.size >= before) await tick(5);
-		return { status: "done", text: `${member} 完工` };
+		return { status: "done", text: `${member} finished` };
 	};
 	return { dir, paths, team, runtime, inserts, warnings };
 };
@@ -80,29 +80,29 @@ const writeJournal = (paths: StewardPaths, tasks: unknown[]) => {
 };
 
 // ---------------------------------------------------------------- F6: the pause predicate must take effect per target
-it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-only 成员（他会话 journal 仍受保护）", async () => {
+it("F6: the pause predicate must cover talk-only members, journaled tasks without a session, and retry-only members (their journal stays protected)", async () => {
 	// (1) talk-only: the paused member owns no task and is never found in the journal, so only the in-memory list can tell.
 	{
 		const f = makeRuntime("talk-only", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
 		]);
 		try {
 			f.runtime.tracker.begin("m1");
 			await f.runtime.pauseWork();
 			expect(
 				readTasks(f.paths).length,
-				`talk-only 场景不该有落盘任务，实际 ${readTasks(f.paths).length} 条`,
+				`talk-only scenarios must leave no journaled task, actual: ${readTasks(f.paths).length} entries`,
 			).toBe(0);
 			console.log(
-				`  talk-only 暂停成员 hasPausedTask("m1") = ${view(f.runtime).hasPausedTask("m1")}（journal ${readTasks(f.paths).length} 条）`,
+				`  talk-only paused member hasPausedTask("m1") = ${view(f.runtime).hasPausedTask("m1")} (journal ${readTasks(f.paths).length} entries)`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("m1"),
-				"暂停的 talk-only 成员必须判为已暂停（旧口径只读 journal，必然漏判）",
+				"a paused talk-only member must count as paused (the old journal-only rule always missed it)",
 			).toBe(true);
 			expect(
 				view(f.runtime).hasPausedTask("boss"),
-				"没被暂停的 boss 不能被顺带判成已暂停",
+				"an unpaused boss must not be swept into the paused state",
 			).toBe(false);
 		} finally {
 			dispose(f);
@@ -112,33 +112,33 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 	// (2) A real task without sessionId: pausing removes it from pending and writes no journal entry — only the pause snapshot knows it.
 	{
 		const f = makeRuntime("no-session", [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
-			const task = await f.runtime.talk("w1", "改文件 A");
+			const task = await f.runtime.talk("w1", "edit file A");
 			console.log(
-				`  正常在途 hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")}（pending ${view(f.runtime).pending.size} 条）`,
+				`  normal in-flight task hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")} (pending ${view(f.runtime).pending.size} entries)`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("w1"),
-				"在跑的任务是本进程在途，不该判成已暂停",
+				"in-flight tasks live in this process and must not count as paused",
 			).toBe(false);
 			await f.runtime.pauseWork();
 			expect(
 				readTasks(f.paths).length,
-				`无 sessionId 的任务不落 journal，实际 ${readTasks(f.paths).length} 条`,
+				`tasks without a sessionId are not journaled, actual: ${readTasks(f.paths).length} entries`,
 			).toBe(0);
 			console.log(
-				`  无 sessionId 暂停任务 hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")}（journal ${readTasks(f.paths).length} 条，暂停快照 ${view(f.runtime).pausedTasks.length} 条）`,
+				`  sessionId-less paused task hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")} (journal ${readTasks(f.paths).length} entries, pause snapshot ${view(f.runtime).pausedTasks.length} entries)`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("w1"),
-				"无 sessionId 的暂停任务只存在于内存快照里，必须判为已暂停（否则投递会直接插进被暂停的成员）",
+				"a paused task without a sessionId lives only in the in-memory snapshot and must count as paused (otherwise a delivery is inserted straight into the paused member)",
 			).toBe(true);
 			expect(
 				view(f.runtime).hasPausedTask(task.target) &&
 					view(f.runtime).pausedTasks.some((t) => t.taskId === task.taskId),
-				"暂停快照里应留着这条任务",
+				"the pause snapshot must still hold this task",
 			).toBeTruthy();
 		} finally {
 			dispose(f);
@@ -149,33 +149,33 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 	{
 		const f = makeRuntime(
 			"retry-only",
-			[{ name: "w2", codename: "阿二", role: "worker", department: "core" }],
+			[{ name: "w2", codename: "Sam", role: "worker", department: "core" }],
 			{ failInsert: (name) => name === "w2" },
 		);
 		try {
 			f.runtime.tracker.begin("w2");
 			await f.runtime.pauseWork();
 			const resumed = await f.runtime.resumeWork();
-			expect(resumed.ok, `恢复应成功：${resumed.message}`).toBe(true);
+			expect(resumed.ok, `resume must succeed: ${resumed.message}`).toBe(true);
 			expect(
 				view(f.runtime).retryMembers.has("w2"),
-				"唤醒失败的成员必须留下待重试记录",
+				"members that fail to wake must leave a retry record",
 			).toBe(true);
 			expect(
 				f.warnings.some((message) => message.includes("Restoring member w2 failed")),
-				`应有唤醒失败告警：${f.warnings.join(" | ")}`,
+				`a wake-failure warning must be emitted: ${f.warnings.join(" | ")}`,
 			).toBeTruthy();
 			console.log(
-				`  retry-only 成员 hasPausedTask("w2") = ${view(f.runtime).hasPausedTask("w2")}（retry ${JSON.stringify([...view(f.runtime).retryMembers])}）`,
+				`  retry-only member hasPausedTask("w2") = ${view(f.runtime).hasPausedTask("w2")} (retry ${JSON.stringify([...view(f.runtime).retryMembers])})`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("w2"),
-				"只有 retry 记录的成员仍是被暂停的，必须挡住投递",
+				"a member with only a retry record is still paused and must block deliveries",
 			).toBe(true);
 			expect(
 				view(f.runtime).pausedTasks.length === 0 &&
 					readTasks(f.paths).length === 0,
-				"retry 场景下暂停快照与 journal 都是空的，只能靠 retry 记录命中",
+				"in the retry scenario both the pause snapshot and the journal are empty, so only the retry record can match",
 			).toBeTruthy();
 			// Stale-generation leftovers: a record whose generation does not match the new one is voided and must not block the new generation.
 			view(f.runtime).retryMembers.set(
@@ -183,11 +183,11 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 				(f.team.members.w2!.generation ?? 1) + 1,
 			);
 			console.log(
-				`  换代后旧 retry 记录 hasPausedTask("w2") = ${view(f.runtime).hasPausedTask("w2")}（成员第 ${f.team.members.w2!.generation ?? 1} 代，记录写下 ${view(f.runtime).retryMembers.get("w2")} 代）`,
+				`  stale retry record after regeneration hasPausedTask("w2") = ${view(f.runtime).hasPausedTask("w2")} (member generation ${f.team.members.w2!.generation ?? 1}, record written for generation ${view(f.runtime).retryMembers.get("w2")})`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("w2"),
-				"换代后旧 retry 记录不该再挡新代成员",
+				"a stale retry record must no longer block the new generation",
 			).toBe(false);
 		} finally {
 			dispose(f);
@@ -197,7 +197,7 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 	// (4) Disk fallback: a paused task from another session is not in this process's pending list and must still be protected (no session filter allowed).
 	{
 		const f = makeRuntime("foreign-journal", [
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			writeJournal(f.paths, [
@@ -215,14 +215,14 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 			expect(
 				view(f.runtime).pausedTasks.length === 0 &&
 					view(f.runtime).pausedTalkMembers.length === 0,
-				"本进程没有暂停中的任务/成员，只能靠落盘兜底命中",
+				"this process holds no paused task or member, so only the journal fallback can match",
 			).toBeTruthy();
 			console.log(
-				`  他会话落盘任务 hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")}（journal ${readTasks(f.paths).length} 条，sessionId=other-session）`,
+				`  other-session journaled task hasPausedTask("w1") = ${view(f.runtime).hasPausedTask("w1")} (journal ${readTasks(f.paths).length} entries, sessionId=other-session)`,
 			);
 			expect(
 				view(f.runtime).hasPausedTask("w1"),
-				'他会话 sessionId="other-session" 的暂停任务必须判为已暂停（移除 session 过滤才是反向）',
+				'paused tasks from another session sessionId="other-session" must count as paused (removing the session filter would invert this)',
 			).toBe(true);
 		} finally {
 			dispose(f);
@@ -231,10 +231,10 @@ it("F6：暂停判据要覆盖 talk-only、无 session 落盘任务与 retry-onl
 });
 
 // ---------------------------------------------------------------- F6: the delivery gate really blocks and is then released
-it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收到回执", async () => {
+it("F6: paused members reject deliveries, and the same member receives receipts normally after resume", async () => {
 	const f = makeRuntime("gate", [
-		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 	]);
 	try {
 		const { runtime, paths, inserts } = f;
@@ -243,62 +243,62 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 		await runtime.pauseWork();
 		expect(
 			runtime.tracker.get("m1")?.state,
-			`暂停后成员应为 interrupted，实际 ${runtime.tracker.get("m1")?.state}`,
+			`after pause the member must be interrupted, actual: ${runtime.tracker.get("m1")?.state}`,
 		).toBe("interrupted");
 
 		// A receipt during the pause must go to the handover ledger, never pool.insert that would wake the paused member.
-		runtime.deliverReceipt("m1", "回执：暂停期间的进展", {
+		runtime.deliverReceipt("m1", "receipt: progress while paused", {
 			from: "w1",
 			department: "core",
 		});
 		// Handover delivery is a fire-and-forget promise chain, so microtasks must drain before asserting, or the code reads as "not delivered yet".
 		await tick(50);
 		console.log(
-			`  暂停期间回执投递 insert = ${inserts.length} 次，交接簿 ${readHandover(paths, "core").length} 条`,
+			`  receipts inserted while paused = ${inserts.length} times, handover book ${readHandover(paths, "core").length} entries`,
 		);
 		expect(
 			inserts.length,
-			`被暂停的成员不该收到投递，实际 insert ${inserts.length} 次：${JSON.stringify(inserts)}`,
+			`a paused member must not receive deliveries, actual: insert ${inserts.length} times: ${JSON.stringify(inserts)}`,
 		).toBe(0);
 		expect(
 			readHandover(paths, "core").length,
-			`回执应积压在 core 交接簿，实际 ${readHandover(paths, "core").length} 条`,
+			`the receipt must queue in the core handover book, actual: ${readHandover(paths, "core").length} entries`,
 		).toBe(1);
 
 		const resumed = await runtime.resumeWork();
 		expect(
 			resumed.ok === true && resumed.resumedMembers.includes("m1"),
-			`恢复应唤醒 m1：${JSON.stringify(resumed)}`,
+			`resume must wake m1: ${JSON.stringify(resumed)}`,
 		).toBeTruthy();
 		expect(
 			inserts.filter(
 				(item) => item.name === "m1" && item.text.includes("Work resumed"),
 			).length,
-			`恢复唤醒应恰好 1 次，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+			`resume must wake exactly once, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 		).toBe(1);
 
 		// Back to idle: the gate really opens and the same member receives the receipt directly.
 		runtime.tracker.finish("m1", undefined, true);
-		expect(view(runtime).hasPausedTask("m1"), "恢复后成员不再是被暂停的").toBe(
+		expect(view(runtime).hasPausedTask("m1"), "the member is no longer paused after resume").toBe(
 			false,
 		);
-		runtime.deliverReceipt("m1", "回执：恢复后的进展", {
+		runtime.deliverReceipt("m1", "receipt: progress after resume", {
 			from: "w1",
 			department: "core",
 		});
 		await tick(50);
 		console.log(
-			`  恢复后 insert 明细 = ${JSON.stringify(inserts.map((item) => `${item.name}:${(item.text.split("\n")[0] ?? "").slice(0, 18)}`))}`,
+			`  inserts after resume = ${JSON.stringify(inserts.map((item) => `${item.name}:${(item.text.split("\n")[0] ?? "").slice(0, 18)}`))}`,
 		);
 		expect(
 			inserts.some(
-				(item) => item.name === "m1" && item.text.includes("恢复后的进展"),
+				(item) => item.name === "m1" && item.text.includes("progress after resume"),
 			),
-			`恢复后回执应直接投递到 m1，实际 ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 12)}`))}`,
+			`after resume the receipt must go straight to m1, actual: ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 12)}`))}`,
 		).toBeTruthy();
 		expect(
-			inserts.filter((item) => item.text.includes("暂停期间的进展")).length,
-			`同一条积压回执不得重复投递，实际 ${inserts.filter((item) => item.text.includes("暂停期间的进展")).length} 次`,
+			inserts.filter((item) => item.text.includes("progress while paused")).length,
+			`the same queued receipt must not be delivered twice, actual: ${inserts.filter((item) => item.text.includes("progress while paused")).length} times`,
 		).toBeLessThanOrEqual(1);
 	} finally {
 		dispose(f);
@@ -306,23 +306,23 @@ it("F6：被暂停的成员不收投递，恢复后同一个成员能正常收�
 });
 
 // ---------------------------------------------------------------- F9: a zero-task resume must replay the handover ledger too
-it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的部长恢复 idle 后积压要送出且只送一次）", async () => {
+it("F9: resuming with zero tasks must replay the handover book (a paused manager back to idle flushes its backlog exactly once)", async () => {
 	const f = makeRuntime("f9", [
-		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 	]);
 	try {
 		const { runtime, paths, inserts } = f;
 		// The manager's only task is closed by boss during the pause, so the resume is a "zero-task continuation".
-		const task = await runtime.talk("m1", "改文件 A");
+		const task = await runtime.talk("m1", "edit file A");
 		await runtime.pauseWork();
 		expect(
 			runtime.tracker.get("m1")?.state,
-			`暂停后部长应为 interrupted，实际 ${runtime.tracker.get("m1")?.state}`,
+			`after pause the manager must be interrupted, actual: ${runtime.tracker.get("m1")?.state}`,
 		).toBe("interrupted");
 
 		// One receipt lands in the handover ledger during the pause (the paused manager must not be woken by insert).
-		runtime.deliverReceipt("m1", "回执：暂停期间的进展", {
+		runtime.deliverReceipt("m1", "receipt: progress while paused", {
 			from: "w1",
 			department: "core",
 		});
@@ -331,45 +331,45 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 		await tick(50);
 		expect(
 			inserts.length,
-			`暂停期间不该投递，实际 insert ${inserts.length} 次`,
+			`nothing may be inserted while paused, actual: insert ${inserts.length} times`,
 		).toBe(0);
 		expect(
 			readHandover(paths, "core").length,
-			`回执应积压在交接簿，实际 ${readHandover(paths, "core").length} 条`,
+			`the receipt must queue in the handover book, actual: ${readHandover(paths, "core").length} entries`,
 		).toBe(1);
 
 		const finished = await runtime.finishTask("boss", task.taskId, {
 			outcome: "done",
-			summary: "暂停期间验收",
+			summary: "verification while paused",
 		});
-		expect(finished.ok, `暂停期间应能结单：${finished.message}`).toBe(true);
+		expect(finished.ok, `closing the task while paused must succeed: ${finished.message}`).toBe(true);
 
 		const resumed = await runtime.resumeWork();
 		// The replay is fire-and-forget too (`void deliverHandover`), so assert only once it settles.
 		await tick(50);
-		expect(resumed.ok, `恢复应成功：${resumed.message}`).toBe(true);
+		expect(resumed.ok, `resume must succeed: ${resumed.message}`).toBe(true);
 		expect(
 			resumed.resumedTasks,
-			`暂停期工单已结单，本轮不应续跑任何任务，实际 ${resumed.resumedTasks}`,
+			`the task was closed during the pause, so no task may resume this round, actual: ${resumed.resumedTasks}`,
 		).toBe(0);
 		expect(
 			runtime.tracker.get("m1")?.state,
-			`已无在途工作的部长应复位 idle，实际 ${runtime.tracker.get("m1")?.state}`,
+			`a manager with no in-flight work must fall back to idle, actual: ${runtime.tracker.get("m1")?.state}`,
 		).toBe("idle");
 		console.log(
-			`  F9 恢复后：resumedTasks=${resumed.resumedTasks}，m1=${runtime.tracker.get("m1")?.state}，交接簿剩 ${readHandover(paths, "core").length} 条，insert ${JSON.stringify(inserts.map((item) => item.name))}`,
+			`  after F9 resume: resumedTasks=${resumed.resumedTasks}, m1=${runtime.tracker.get("m1")?.state}, handover book left ${readHandover(paths, "core").length} entries, insert ${JSON.stringify(inserts.map((item) => item.name))}`,
 		);
 		expect(
 			readHandover(paths, "core").length,
-			`恢复收尾应把交接簿 replay 出去，实际还剩 ${readHandover(paths, "core").length} 条`,
+			`the resume tail must replay the handover book, actual: ${readHandover(paths, "core").length} entries left`,
 		).toBe(0);
 		expect(
 			inserts.length === 1 && inserts[0]?.name === "m1",
-			`交接应恰好 insert 1 次到 m1，实际 ${JSON.stringify(inserts)}`,
+			`the handover must insert exactly 1 times into m1, actual: ${JSON.stringify(inserts)}`,
 		).toBeTruthy();
 		expect(
-			inserts[0]?.text.includes("暂停期间的进展"),
-			`送出的是那条积压回执：${inserts[0]?.text}`,
+			inserts[0]?.text.includes("progress while paused"),
+			`the queued receipt itself must be sent: ${inserts[0]?.text}`,
 		).toBeTruthy();
 
 		// Delivered once only: a second resume returns early with an empty ledger and must not deliver again.
@@ -377,11 +377,11 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 		await tick(30);
 		expect(
 			again.ok === true && again.message.includes("Nothing paused needs resuming"),
-			`第二次恢复应早退，实际：${again.message}`,
+			`a second resume must exit early, actual: ${again.message}`,
 		).toBeTruthy();
 		expect(
 			inserts.length,
-			`第二次恢复不得重复投递，实际 insert ${inserts.length} 次`,
+			`a second resume must not deliver twice, actual: insert ${inserts.length} times`,
 		).toBe(1);
 	} finally {
 		dispose(f);
@@ -389,58 +389,58 @@ it("F9：零任务续跑的 resume 收尾必须 replay 交接簿（暂停中的�
 });
 
 // ---------------------------------------------------------------- Closing a task while paused: the gate must follow the current pause ownership
-it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 journal、不只看 interrupted）", async () => {
+it("after closing a task while paused, the delivery gate must block by current pause ownership (not by the journal, not by interrupted alone)", async () => {
 	// (1) Main defect: closing the only task via finish_task(done) during the pause immediately opens the journal/ledger view while the member stays interrupted.
 	{
 		const f = makeRuntime("closed-done", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, paths, inserts } = f;
-			const task = await runtime.talk("w1", "改文件 A");
+			const task = await runtime.talk("w1", "edit file A");
 			await runtime.pauseWork();
 			expect(
 				runtime.tracker.get("w1")?.state,
-				`暂停后 w1 应为 interrupted，实际 ${runtime.tracker.get("w1")?.state}`,
+				`after pause w1 must be interrupted, actual: ${runtime.tracker.get("w1")?.state}`,
 			).toBe("interrupted");
 
 			const finished = await runtime.finishTask("boss", task.taskId, {
 				outcome: "done",
-				summary: "暂停期间验收",
+				summary: "verification while paused",
 			});
-			expect(finished.ok, `暂停期结单应成功：${finished.message}`).toBe(true);
+			expect(finished.ok, `closing the task while paused must succeed: ${finished.message}`).toBe(true);
 			console.log(
-				`  结单后 hasPausedTask("w1")=${view(runtime).hasPausedTask("w1")}（journal ${readTasks(paths).length} 条，暂停快照 ${view(runtime).pausedTasks.length} 条，state=${runtime.tracker.get("w1")?.state}）`,
+				`  after closing hasPausedTask("w1")=${view(runtime).hasPausedTask("w1")} (journal ${readTasks(paths).length} entries, pause snapshot ${view(runtime).pausedTasks.length} entries, state=${runtime.tracker.get("w1")?.state})`,
 			);
 			// Defect premise: the journal/tasks.json view inevitably opens, so it cannot serve as the delivery gate.
 			expect(
 				view(runtime).hasPausedTask("w1"),
-				"工单结单后 hasPausedTask 应转 false（这正是提前投递的入口）",
+				"hasPausedTask must flip to false after the task is closed (this is exactly the early-delivery entry point)",
 			).toBe(false);
 			expect(
 				runtime.tracker.get("w1")?.state,
-				"成员此刻仍是 interrupted（文案还写着「已暂停（等待 resume 恢复）」）",
+				"the member is still interrupted right now (the copy still says 「已暂停（等待 resume 恢复）」)",
 			).toBe("interrupted");
 
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：暂停期结单后的进展", {
+			runtime.deliverReceipt("w1", "receipt: progress after closing a task while paused", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			const woke = inserts.filter((item) => item.name === "w1");
 			console.log(
-				`  结单后投递 insert=${JSON.stringify(inserts.map((item) => item.name))}（唤醒 w1 ${woke.length} 次）`,
+				`  inserts after closing=${JSON.stringify(inserts.map((item) => item.name))} (woke w1 ${woke.length} times)`,
 			);
 			expect(
 				woke.length,
-				`暂停中的成员不该被投递唤醒，实际 insert ${JSON.stringify(woke.map((item) => item.name))}`,
+				`a paused member must not be woken by a delivery, actual: insert ${JSON.stringify(woke.map((item) => item.name))}`,
 			).toBe(0);
 			// The receipt must not be lost: it is handed to the department handover ledger and collected by the manager.
 			expect(
-				inserts.some((item) => item.text.includes("结单后的进展")),
-				`回执必须转投部门部长而不是消失，实际 ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 14)}`))}，交接簿 ${readHandover(paths, "core").length} 条`,
+				inserts.some((item) => item.text.includes("progress after closing a task while paused")),
+				`the receipt must be redirected to the department manager instead of vanishing, actual: ${JSON.stringify(inserts.map((item) => `${item.name}:${item.text.slice(0, 14)}`))}, handover book ${readHandover(paths, "core").length} entries`,
 			).toBeTruthy();
 
 			// After the resume close-out (zero-task continuation) the member is idle again and never re-delivers the receipt already collected.
@@ -448,19 +448,19 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			await tick(50);
 			expect(
 				resumed.ok === true && resumed.resumedTasks === 0,
-				`暂停期已结单，本轮不该续跑任务：${JSON.stringify(resumed)}`,
+				`the task was closed during the pause, so no task may resume this round: ${JSON.stringify(resumed)}`,
 			).toBeTruthy();
 			expect(
 				runtime.tracker.get("w1")?.state,
-				`已无在途工作的成员应复位 idle，实际 ${runtime.tracker.get("w1")?.state}`,
+				`a member with no in-flight work must fall back to idle, actual: ${runtime.tracker.get("w1")?.state}`,
 			).toBe("idle");
 			expect(
-				inserts.filter((item) => item.text.includes("结单后的进展")).length,
-				`同一条回执不得重复投递，实际 ${inserts.filter((item) => item.text.includes("结单后的进展")).length} 次`,
+				inserts.filter((item) => item.text.includes("progress after closing a task while paused")).length,
+				`the same receipt must not be delivered twice, actual: ${inserts.filter((item) => item.text.includes("progress after closing a task while paused")).length} times`,
 			).toBe(1);
 			expect(
 				inserts.every((item) => item.name !== "w1"),
-				`恢复后也不该因这条回执唤醒 w1，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`neither must this receipt wake w1 after resume, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBeTruthy();
 		} finally {
 			dispose(f);
@@ -470,38 +470,38 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (2) Cancellation close-out: the task is gone but the member is still in the pause snapshot, so it still blocks (a cancellation must not open the gate).
 	{
 		const f = makeRuntime("closed-cancel", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, paths, inserts } = f;
-			const task = await runtime.talk("w1", "改文件 B");
+			const task = await runtime.talk("w1", "edit file B");
 			await runtime.pauseWork();
 			const finished = await runtime.finishTask("boss", task.taskId, {
 				outcome: "cancelled",
-				summary: "暂停期取消",
+				summary: "cancel while paused",
 			});
-			expect(finished.ok, `暂停期取消应成功：${finished.message}`).toBe(true);
+			expect(finished.ok, `cancelling while paused must succeed: ${finished.message}`).toBe(true);
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：取消后的进展", {
+			runtime.deliverReceipt("w1", "receipt: progress after cancel", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  取消结单后 hasPausedTask("w1")=${view(runtime).hasPausedTask("w1")}，insert=${JSON.stringify(inserts.map((item) => item.name))}`,
+				`  after the cancel closes it hasPausedTask("w1")=${view(runtime).hasPausedTask("w1")}, insert=${JSON.stringify(inserts.map((item) => item.name))}`,
 			);
 			expect(
 				inserts.filter((item) => item.name === "w1").length,
-				`暂停快照还在，成员不该被唤醒，实际 insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
+				`the pause snapshot is still there, so the member must not be woken, actual: insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
 			).toBe(0);
 			expect(
-				inserts.some((item) => item.text.includes("取消后的进展")),
-				"回执必须转投部门部长而不是消失",
+				inserts.some((item) => item.text.includes("progress after cancel")),
+				"the receipt must be redirected to the department manager instead of vanishing",
 			).toBeTruthy();
 			expect(
 				readHandover(paths, "core").length,
-				`交给部长后交接簿应清空，实际 ${readHandover(paths, "core").length} 条`,
+				`the handover book must be empty once handed to the manager, actual: ${readHandover(paths, "core").length} entries`,
 			).toBe(0);
 		} finally {
 			dispose(f);
@@ -511,69 +511,69 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (5) Manager side (a: handover ledger without waking, b: resume delivers once): after the paused manager's task is closed, the handover replay must not wake it.
 	{
 		const f = makeRuntime("mgr-settled", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, paths, inserts } = f;
-			const task = await runtime.talk("m1", "改文件 C");
+			const task = await runtime.talk("m1", "edit file C");
 			await runtime.pauseWork();
 			const finished = await runtime.finishTask("boss", task.taskId, {
 				outcome: "done",
-				summary: "暂停期间验收",
+				summary: "verification while paused",
 			});
-			expect(finished.ok, `暂停期结单应成功：${finished.message}`).toBe(true);
+			expect(finished.ok, `closing the task while paused must succeed: ${finished.message}`).toBe(true);
 			expect(
 				view(runtime).hasPausedTask("m1"),
-				"结单后 journal 口径必然放开（缺陷前提）",
+				"once the task is closed the journal rule necessarily opens up (the defect premise)",
 			).toBe(false);
-			expect(runtime.tracker.get("m1")?.state, "部长此刻仍是 interrupted").toBe(
+			expect(runtime.tracker.get("m1")?.state, "the manager is still interrupted right now").toBe(
 				"interrupted",
 			);
 
 			inserts.length = 0;
-			runtime.deliverReceipt("m1", "回执：部长侧结单后的进展", {
+			runtime.deliverReceipt("m1", "receipt: manager-side progress after closing", {
 				from: "w1",
 				department: "core",
 			});
 			await tick(50);
 			const queued = readHandover(paths, "core");
 			console.log(
-				`  部长结单后 insert=${JSON.stringify(inserts.map((item) => item.name))}，交接簿 ${queued.length} 条`,
+				`  inserts after the manager closes=${JSON.stringify(inserts.map((item) => item.name))}, handover book ${queued.length} entries`,
 			);
 			expect(
 				inserts.filter((item) => item.name === "m1").length,
-				`暂停中的部长不该被交接回放唤醒，实际 insert ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`a paused manager must not be woken by the handover replay, actual: insert ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBe(0);
 			expect(
 				queued.length,
-				`回执必须留在交接簿等恢复，实际 ${queued.length} 条`,
+				`the receipt must stay in the handover book until resume, actual: ${queued.length} entries`,
 			).toBe(1);
 
 			const resumed = await runtime.resumeWork();
 			await tick(50);
 			const delivered = inserts.filter((item) => item.name === "m1");
 			console.log(
-				`  恢复后 resumedTasks=${resumed.resumedTasks}，insert m1 ${delivered.length} 次（${JSON.stringify(delivered.map((item) => item.text.slice(0, 16)))}），交接簿 ${readHandover(paths, "core").length} 条`,
+				`  after resume resumedTasks=${resumed.resumedTasks}, insert m1 ${delivered.length} times (${JSON.stringify(delivered.map((item) => item.text.slice(0, 16)))}), handover book ${readHandover(paths, "core").length} entries`,
 			);
 			expect(
 				delivered.length,
-				`恢复后应补投恰好一次，实际 ${delivered.length} 次`,
+				`after resume exactly one catch-up delivery must happen, actual: ${delivered.length} times`,
 			).toBe(1);
 			expect(
-				delivered[0]?.text.includes("部长侧结单后的进展"),
-				`补投正文必须是原回执：${String(delivered[0]?.text ?? "").slice(0, 40)}`,
+				delivered[0]?.text.includes("manager-side progress after closing"),
+				`the catch-up body must be the original receipt: ${String(delivered[0]?.text ?? "").slice(0, 40)}`,
 			).toBeTruthy();
 			expect(
 				readHandover(paths, "core").length,
-				`投出后交接簿应清空，实际 ${readHandover(paths, "core").length} 条`,
+				`the handover book must be empty once delivered, actual: ${readHandover(paths, "core").length} entries`,
 			).toBe(0);
 			// Idempotent: another resume must not deliver again.
 			await runtime.resumeWork();
 			await tick(50);
 			expect(
 				inserts.filter((item) => item.name === "m1").length,
-				`重复恢复不得重复投递，实际 ${inserts.filter((item) => item.name === "m1").length} 次`,
+				`repeated resumes must not deliver twice, actual: ${inserts.filter((item) => item.name === "m1").length} times`,
 			).toBe(1);
 		} finally {
 			dispose(f);
@@ -583,29 +583,29 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (6) The normal path must not be blocked (c): a member that is not paused still gets direct delivery and never enters the ledger.
 	{
 		const f = makeRuntime("live-direct", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, paths, inserts } = f;
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：未暂停直投", {
+			runtime.deliverReceipt("w1", "receipt: direct delivery while not paused", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  未暂停直投 insert=${JSON.stringify(inserts.map((item) => item.name))}，交接簿 ${readHandover(paths, "core").length} 条`,
+				`  unpaused direct delivery insert=${JSON.stringify(inserts.map((item) => item.name))}, handover book ${readHandover(paths, "core").length} entries`,
 			);
 			expect(
 				inserts.some(
-					(item) => item.name === "w1" && item.text.includes("未暂停直投"),
+					(item) => item.name === "w1" && item.text.includes("direct delivery while not paused"),
 				),
-				`未暂停成员必须直投，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`an unpaused member must receive it directly, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBeTruthy();
 			expect(
 				readHandover(paths, "core").length,
-				`直投不该进交接簿，实际 ${readHandover(paths, "core").length} 条`,
+				`a direct delivery must not enter the handover book, actual: ${readHandover(paths, "core").length} entries`,
 			).toBe(0);
 		} finally {
 			dispose(f);
@@ -615,8 +615,8 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (7) Stale records must not block a new generation (d): when the retry record names another generation, manager-side delivery still arrives.
 	{
 		const f = makeRuntime("mgr-new-gen", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, team, paths, inserts } = f;
@@ -625,31 +625,31 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			// Same-generation record: it belongs to this pause, so it blocks (the receipt moves to the ledger).
 			view(runtime).retryMembers.set("m1", generation);
 			inserts.length = 0;
-			runtime.deliverReceipt("m1", "回执：同代先挡一次", {
+			runtime.deliverReceipt("m1", "receipt: same-generation block first", {
 				from: "w1",
 				department: "core",
 			});
 			await tick(50);
 			expect(
 				inserts.filter((item) => item.name === "m1").length,
-				`同代记录必须挡住部长投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`a same-generation record must block manager deliveries, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBe(0);
 			// Stale record (member is generation N while the record names N+1): a leftover, so it does not block.
 			view(runtime).retryMembers.set("m1", generation + 1);
 			inserts.length = 0;
-			runtime.deliverReceipt("m1", "回执：新代可回放", {
+			runtime.deliverReceipt("m1", "receipt: new generation can replay", {
 				from: "w1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  新代部长投递 insert=${JSON.stringify(inserts.map((item) => item.name))}（成员第 ${generation} 代，记录写下 ${generation + 1} 代），交接簿 ${readHandover(paths, "core").length} 条`,
+				`  new-generation manager insert=${JSON.stringify(inserts.map((item) => item.name))} (member generation ${generation}, record written for generation ${generation + 1}), handover book ${readHandover(paths, "core").length} entries`,
 			);
 			expect(
 				inserts.some(
-					(item) => item.name === "m1" && item.text.includes("新代可回放"),
+					(item) => item.name === "m1" && item.text.includes("new generation can replay"),
 				),
-				`旧代记录不该挡住新代部长的投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`a stale record must not block the new-generation manager delivery, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBeTruthy();
 		} finally {
 			dispose(f);
@@ -659,8 +659,8 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (3) Unrelated historical interrupted state: never paused by this process (the C10 family), so it is not owned here and does not block.
 	{
 		const f = makeRuntime("stale-state", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, inserts } = f;
@@ -669,22 +669,22 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 				view(runtime).pausedTasks.length === 0 &&
 					view(runtime).pausedTalkMembers.length === 0 &&
 					view(runtime).retryMembers.size === 0,
-				"该成员不在任何暂停来源里",
+				"this member is in no pause source",
 			).toBeTruthy();
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：与本次暂停无关", {
+			runtime.deliverReceipt("w1", "receipt: unrelated to this pause", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  无关 interrupted insert=${JSON.stringify(inserts.map((item) => item.name))}`,
+				`  unrelated interrupted insert=${JSON.stringify(inserts.map((item) => item.name))}`,
 			);
 			expect(
 				inserts.some(
-					(item) => item.name === "w1" && item.text.includes("与本次暂停无关"),
+					(item) => item.name === "w1" && item.text.includes("unrelated to this pause"),
 				),
-				`只有 interrupted 状态、没有暂停归属的成员不该被挡，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`a member that is only interrupted without pause ownership must not be blocked, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBeTruthy();
 		} finally {
 			dispose(f);
@@ -694,8 +694,8 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 	// (4) Generation change does not block wrongly: a stale leftover (retry record naming another generation) must not block the new generation's delivery.
 	{
 		const f = makeRuntime("stale-record", [
-			{ name: "m1", codename: "阿管", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿一", role: "worker", department: "core" },
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		try {
 			const { runtime, team, inserts } = f;
@@ -704,35 +704,35 @@ it("暂停期结单后投递闸门必须按当前暂停归属挡住（不读 jou
 			// Same-generation record: it still belongs to this pause, so it blocks.
 			view(runtime).retryMembers.set("w1", generation);
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：同代仍挡", {
+			runtime.deliverReceipt("w1", "receipt: same generation still blocked", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  同代 retry 记录 insert=${JSON.stringify(inserts.map((item) => item.name))}`,
+				`  same-generation retry record insert=${JSON.stringify(inserts.map((item) => item.name))}`,
 			);
 			expect(
 				inserts.filter((item) => item.name === "w1").length,
-				`同代暂停记录必须继续挡住投递，实际 insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
+				`a same-generation pause record must keep blocking deliveries, actual: insert ${JSON.stringify(inserts.filter((item) => item.name === "w1").map((item) => item.name))}`,
 			).toBe(0);
 
 			// Cross-generation record (member is generation N, record names N+1): a stale leftover, so it does not block.
 			view(runtime).retryMembers.set("w1", generation + 1);
 			inserts.length = 0;
-			runtime.deliverReceipt("w1", "回执：新代可达", {
+			runtime.deliverReceipt("w1", "receipt: new generation reachable", {
 				from: "m1",
 				department: "core",
 			});
 			await tick(50);
 			console.log(
-				`  异代 retry 记录 insert=${JSON.stringify(inserts.map((item) => item.name))}（成员第 ${generation} 代，记录写下 ${generation + 1} 代）`,
+				`  other-generation retry record insert=${JSON.stringify(inserts.map((item) => item.name))} (member generation ${generation}, record written for generation ${generation + 1})`,
 			);
 			expect(
 				inserts.some(
-					(item) => item.name === "w1" && item.text.includes("新代可达"),
+					(item) => item.name === "w1" && item.text.includes("new generation reachable"),
 				),
-				`旧代记录不该挡住新代成员的投递，实际 ${JSON.stringify(inserts.map((item) => item.name))}`,
+				`a stale record must not block the new-generation member delivery, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
 			).toBeTruthy();
 		} finally {
 			dispose(f);

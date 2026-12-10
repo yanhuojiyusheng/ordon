@@ -69,7 +69,7 @@ async function echo(command: string, lang: Lang, prepare: (dir: string) => void 
 	const notes: string[] = [];
 	prepare(dir);
 	await runStewardCommand(command, makeDeps(dir, lang, notes));
-	expect(notes.length, `${command}（${lang}）应给出可见回执`).toBeGreaterThan(0);
+	expect(notes.length, `${command} (${lang}) must produce a visible receipt`).toBeGreaterThan(0);
 	return notes[notes.length - 1] as string;
 }
 
@@ -77,7 +77,7 @@ const CASES: Array<{ command: string; zh: (dir: string) => string; prepare?: (di
 	{
 		command: "init",
 		zh: (d) => `已存在 ${join(stewardPaths(d).agents, "boss.md")}，没有覆盖`,
-		prepare: (d) => writeFileSync(join(stewardPaths(d).agents, "boss.md"), "自定义模板\n", "utf8"),
+		prepare: (d) => writeFileSync(join(stewardPaths(d).agents, "boss.md"), "custom template\n", "utf8"),
 	},
 	{ command: "status", zh: () => "团队为空" },
 	{
@@ -101,20 +101,20 @@ const CASES: Array<{ command: string; zh: (dir: string) => string; prepare?: (di
 	{ command: "resume", zh: () => "当前运行时不支持 resume" },
 ];
 
-it("双语门禁：每个人类可见入口 en 不含 CJK、zh 逐字等于迁移前原文、两路不同", async () => {
+it("bilingual gate: every human-visible entry has no CJK in en, equals the pre-migration zh text verbatim in zh, and the two tracks differ", async () => {
 	const problems: string[] = [];
 	for (const entry of CASES) {
 		const zh = await echo(entry.command, "zh", entry.prepare);
 		const en = await echo(entry.command, "en", entry.prepare);
-		if (CJK.test(en)) problems.push(`en 漏出中文：${entry.command} → ${JSON.stringify(en)}`);
-		if (zh !== entry.zh(dir)) problems.push(`zh 与迁移前原文不一致：${entry.command} → ${JSON.stringify(zh)}`);
-		if (zh === en) problems.push(`en/zh 未分化：${entry.command}`);
+		if (CJK.test(en)) problems.push(`en leaks Chinese: ${entry.command} → ${JSON.stringify(en)}`);
+		if (zh !== entry.zh(dir)) problems.push(`zh differs from the pre-migration text: ${entry.command} → ${JSON.stringify(zh)}`);
+		if (zh === en) problems.push(`en/zh are not differentiated: ${entry.command}`);
 	}
 	expect(problems, problems.join("\n")).toEqual([]);
 });
 
 /** Real-entry gate: the registered handler answers `/steward -h` before the runtime exists, so the language must come from the on-disk config. */
-it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 / en 零 CJK / 两路不同）", async () => {
+it("registered path: /steward -h follows the on-disk config language (zh Chinese help / en zero CJK / the two tracks differ)", async () => {
 	type Handler = (args: string, ctx: unknown) => Promise<void>;
 	const commands = new Map<string, { description: string; handler: Handler }>();
 	const pi = {
@@ -132,33 +132,33 @@ it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 /
 	};
 	stewardExtension(pi as unknown as Parameters<typeof stewardExtension>[0]);
 	const spec = commands.get("steward");
-	expect(spec, "扩展必须注册 /steward 命令").toBeTruthy();
+	expect(spec, "the extension must register the /steward command").toBeTruthy();
 
 	const run = async (language: Lang, args: string): Promise<string[]> => {
 		writeFileSync(stewardPaths(dir).projectConfig, `${JSON.stringify({ language }, null, 2)}\n`, "utf8");
 		const notes: string[] = [];
 		const ctx = { cwd: dir, hasUI: true, ui: { notify: (text: string) => notes.push(text), confirm: async () => true }, sessionManager: { getSessionId: () => "sess-i18n" } };
 		await spec?.handler(args, ctx);
-		expect(notes.length, `/steward ${args}（${language}）应回一条帮助`).toBe(1);
+		expect(notes.length, `/steward ${args} (${language}) must return one help notice`).toBe(1);
 		return notes;
 	};
 
 	const zhHelp = (await run("zh", "-h"))[0] as string;
 	const enHelp = (await run("en", "-h"))[0] as string;
-	expect(CJK.test(zhHelp), `zh 配置下 /steward -h 必须回中文帮助：${zhHelp.slice(0, 80)}`).toBe(true);
-	expect(CJK.test(enHelp), `en 配置下 /steward -h 不得含 CJK：${enHelp.slice(0, 80)}`).toBe(false);
-	expect(zhHelp, "en/zh 帮助正文必须不同").not.toBe(enHelp);
+	expect(CJK.test(zhHelp), `with a zh config /steward -h must return the Chinese help: ${zhHelp.slice(0, 80)}`).toBe(true);
+	expect(CJK.test(enHelp), `with an en config /steward -h must not contain CJK: ${enHelp.slice(0, 80)}`).toBe(false);
+	expect(zhHelp, "the en/zh help bodies must differ").not.toBe(enHelp);
 
 	const zhUnknown = (await run("zh", "-h nope"))[0] as string;
 	const enUnknown = (await run("en", "-h nope"))[0] as string;
-	expect(zhUnknown.startsWith("未知子命令：nope"), `zh 配置下未知子命令前缀必须逐字为「未知子命令：」：${zhUnknown.slice(0, 40)}`).toBe(true);
-	expect(enUnknown.startsWith("Unknown subcommand: nope"), `en 配置下未知子命令前缀必须为英文：${enUnknown.slice(0, 40)}`).toBe(true);
+	expect(zhUnknown.startsWith("未知子命令：nope"), `with a zh config the unknown-subcommand prefix must be verbatim "未知子命令：": ${zhUnknown.slice(0, 40)}`).toBe(true);
+	expect(enUnknown.startsWith("Unknown subcommand: nope"), `with an en config the unknown-subcommand prefix must be English: ${enUnknown.slice(0, 40)}`).toBe(true);
 	// Verbatim pin on the code site (steward.ts:418): the first line is prefix + target, and the body after it is the whole help text.
-	expect(zhUnknown.split("\n")[0], `zh 首行必须逐字为「未知子命令：nope」：${zhUnknown.split("\n")[0]}`).toBe("未知子命令：nope");
-	expect(enUnknown.split("\n")[0], `en 首行必须逐字为「Unknown subcommand: nope」：${enUnknown.split("\n")[0]}`).toBe("Unknown subcommand: nope");
-	expect(enUnknown, "en 未知子命令正文必须逐字为 前缀+目标+全量帮助").toBe(`Unknown subcommand: nope\n\n${formatAllCommandsHelp("en")}`);
-	expect(zhUnknown, "zh 未知子命令正文必须逐字为 前缀+目标+全量帮助").toBe(`未知子命令：nope\n\n${formatAllCommandsHelp("zh")}`);
-	expect(CJK.test(enUnknown), "en 配置下未知子命令正文不得含 CJK").toBe(false);
+	expect(zhUnknown.split("\n")[0], `the zh first line must be verbatim "未知子命令：nope": ${zhUnknown.split("\n")[0]}`).toBe("未知子命令：nope");
+	expect(enUnknown.split("\n")[0], `the en first line must be verbatim "Unknown subcommand: nope": ${enUnknown.split("\n")[0]}`).toBe("Unknown subcommand: nope");
+	expect(enUnknown, "the en unknown-subcommand body must be verbatim prefix + target + full help").toBe(`Unknown subcommand: nope\n\n${formatAllCommandsHelp("en")}`);
+	expect(zhUnknown, "the zh unknown-subcommand body must be verbatim prefix + target + full help").toBe(`未知子命令：nope\n\n${formatAllCommandsHelp("zh")}`);
+	expect(CJK.test(enUnknown), "with an en config the unknown-subcommand body must not contain CJK").toBe(false);
 });
 
 /** Chinese tokens allowed on the `en` side (same whitelist as `command-help-i18n.test.ts`): the `--dept` alias and the function-name department samples. */
@@ -175,79 +175,79 @@ const stripAllowedZH = (text: string): string =>
  *   (`steward.ts:500-506`), hence no receipt; the real "unknown subcommand" prefix comes out of help requests
  *   (`help nosuch`/`-h nosuch`), verbatim per language.
  */
-it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无中文、zh 逐字等于 7A 冻结文案", async () => {
+it("7B: the language chain of the three -h entries (help -h / dept -h / unknown subcommand): en has no Chinese, zh equals the 7A frozen copy", async () => {
 	// Entry 1: runStewardCommand("help -h")
 	for (const language of ["en", "zh"] as const) {
 		const notes: string[] = [];
 		await runStewardCommand("help -h", makeDeps(dir, language, notes));
-		expect(notes.length, `runStewardCommand("help -h")（${language}）应回一条`).toBe(1);
+		expect(notes.length, `runStewardCommand("help -h") (${language}) must return one notice`).toBe(1);
 		expect(
 			notes[0],
-			`help -h（${language}）必须逐字等于 formatSubcommandHelp("help", "${language}")`,
+			`help -h (${language}) must equal formatSubcommandHelp("help", "${language}") verbatim`,
 		).toBe(formatSubcommandHelp("help", language));
-		if (language === "en") expect(CJK.test(notes[0] as string), "help -h en 不得含 CJK").toBe(false);
+		if (language === "en") expect(CJK.test(notes[0] as string), "help -h en must not contain CJK").toBe(false);
 	}
 
 	// Entry 2: resolveCommandHelp("dept -h", lang)
 	const enDept = resolveCommandHelp("dept -h", "en");
 	const zhDept = resolveCommandHelp("dept -h", "zh");
-	expect(enDept?.text, "dept -h en 逐字等于 formatSubcommandHelp(dept, en)").toBe(formatSubcommandHelp("dept", "en"));
-	expect(zhDept?.text, "dept -h zh 逐字等于 formatSubcommandHelp(dept, zh)").toBe(formatSubcommandHelp("dept", "zh"));
-	expect(enDept?.level, "dept -h 级别").toBe("info");
+	expect(enDept?.text, "dept -h en equals formatSubcommandHelp(dept, en) verbatim").toBe(formatSubcommandHelp("dept", "en"));
+	expect(zhDept?.text, "dept -h zh equals formatSubcommandHelp(dept, zh) verbatim").toBe(formatSubcommandHelp("dept", "zh"));
+	expect(enDept?.level, "dept -h level").toBe("info");
 	expect(
 		CJK.test(stripAllowedZH(enDept?.text ?? "")),
-		"dept -h en 除 --部门与中文部门名示例外不得有中文",
+		"dept -h en may only contain --部门 and the Chinese department-name samples",
 	).toBe(false);
 
 	// Unknown subcommand: the real outlet is a help request; both prefixes are verbatim per language, and the en body has no Chinese.
 	for (const raw of ["help nosuch", "-h nosuch"]) {
-		expect(resolveCommandHelp(raw, "en")?.text.startsWith("Unknown subcommand: nosuch"), `${raw} en 前缀`).toBe(true);
-		expect(resolveCommandHelp(raw, "zh")?.text.startsWith("未知子命令：nosuch"), `${raw} zh 前缀`).toBe(true);
-		expect(resolveCommandHelp(raw, "en")?.text, `${raw} en 正文必须逐字为 前缀+目标+全量帮助`).toBe(`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`);
-		expect(resolveCommandHelp(raw, "zh")?.text, `${raw} zh 正文必须逐字为 前缀+目标+全量帮助`).toBe(`未知子命令：nosuch\n\n${formatAllCommandsHelp("zh")}`);
-		expect(resolveCommandHelp(raw, "en")?.level, `${raw} 未知子命令必须按 warning 级别回执`).toBe("warning");
-		expect(CJK.test(resolveCommandHelp(raw, "en")?.text ?? ""), `${raw} en 正文不得含 CJK`).toBe(false);
+		expect(resolveCommandHelp(raw, "en")?.text.startsWith("Unknown subcommand: nosuch"), `${raw} en prefix`).toBe(true);
+		expect(resolveCommandHelp(raw, "zh")?.text.startsWith("未知子命令：nosuch"), `${raw} zh prefix`).toBe(true);
+		expect(resolveCommandHelp(raw, "en")?.text, `${raw} en body must be verbatim prefix + target + full help`).toBe(`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`);
+		expect(resolveCommandHelp(raw, "zh")?.text, `${raw} zh body must be verbatim prefix + target + full help`).toBe(`未知子命令：nosuch\n\n${formatAllCommandsHelp("zh")}`);
+		expect(resolveCommandHelp(raw, "en")?.level, `${raw} unknown subcommand must answer at warning level`).toBe("warning");
+		expect(CJK.test(resolveCommandHelp(raw, "en")?.text ?? ""), `${raw} en body must not contain CJK`).toBe(false);
 	}
 
 	// Entry 3: runStewardCommand("nosuch") returns no receipt (an unknown first word becomes a task, not an "unknown subcommand" hint).
 	for (const language of ["en", "zh"] as const) {
 		const notes: string[] = [];
 		await runStewardCommand("nosuch", makeDeps(dir, language, notes));
-		expect(notes, `runStewardCommand("nosuch")（${language}）不是回显口，不得回任何文案`).toEqual([]);
+		expect(notes, `runStewardCommand("nosuch") (${language}) is not an echo path and must return no copy`).toEqual([]);
 	}
 });
 
 /**
  * 7B hot-switch gate: mutating `config.language` in place on the same runtime must change the `-h` echo (guards against a build-time static language).
  */
-it("7B：同一 runtime 原地 config.language en↔zh 切换后 -h 回显随之改变", async () => {
+it("7B: an in-place config.language switch en↔zh on the same runtime changes the -h echo", async () => {
 	for (const from of ["en", "zh"] as const) {
 		const to: Lang = from === "en" ? "zh" : "en";
 		const notes: string[] = [];
 		const deps = makeDeps(dir, from, notes);
 		await runStewardCommand("help -h", deps);
 		const before = notes.at(-1) as string;
-		expect(CJK.test(before), `初始 ${from} 的语种判定`).toBe(from === "zh");
+		expect(CJK.test(before), `initial language detection for ${from}`).toBe(from === "zh");
 		// Change the language in place (no runtime rebuild, nothing written to disk), mimicking the hot apply of `/steward settings`.
 		(deps.runtime.config as { language: Lang }).language = to;
 		notes.length = 0;
 		await runStewardCommand("help -h", deps);
 		const after = notes.at(-1) as string;
-		expect(after, `原地 ${from}→${to} 后帮助正文必须随语种改变`).not.toBe(before);
-		expect(after, `原地切到 ${to} 后正文必须逐字等于该语种冻结文案`).toBe(formatSubcommandHelp("help", to));
+		expect(after, `the help body must follow the language after an in-place ${from}→${to} switch`).not.toBe(before);
+		expect(after, `after switching in place to ${to} the body must equal that language's frozen copy verbatim`).toBe(formatSubcommandHelp("help", to));
 		expect(
 			CJK.test(stripAllowedZH(after)),
-			`原地切到 ${to} 后不得漏出另一语种中文`,
+			`after switching in place to ${to} no Chinese from the other language may leak`,
 		).toBe(to === "zh");
 		// The unknown-subcommand prefix and the overview follow the same runtime config.
 		notes.length = 0;
 		await runStewardCommand("help nosuch", deps);
 		expect(
 			notes.at(-1)?.startsWith(to === "zh" ? "未知子命令：" : "Unknown subcommand: "),
-			`切到 ${to} 后未知子命令前缀必须跟随`,
+			`after switching to ${to} the unknown-subcommand prefix must follow`,
 		).toBe(true);
 		notes.length = 0;
 		await runStewardCommand("-h", deps);
-		expect(notes.at(-1), `切到 ${to} 后总览必须跟随`).toBe(formatAllCommandsHelp(to));
+		expect(notes.at(-1), `after switching to ${to} the overview must follow`).toBe(formatAllCommandsHelp(to));
 	}
 });

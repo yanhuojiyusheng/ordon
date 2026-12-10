@@ -45,76 +45,76 @@ function fixture() {
 	return { dir, deps, run, setLang, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-it("热切换：settings 摘要随 config.language 即时改变（en→zh→en 往返逐字）", async () => {
+it("hot switch: the settings summary follows config.language immediately (en→zh→en round trip is verbatim)", async () => {
 	const { run, setLang, cleanup } = fixture();
 	setLang("en");
 	const en = await run("settings list");
-	expect(en, "en 表头").toContain("Steward Active Settings (default write target:");
-	expect(CJK.test(en), `en 摘要不得残留中文：${en}`).toBe(false);
+	expect(en, "en header").toContain("Steward Active Settings (default write target:");
+	expect(CJK.test(en), `the en summary must not keep Chinese: ${en}`).toBe(false);
 
 	// Mutate the language in place: no runtime rebuild, no config reload.
 	setLang("zh");
 	const zh = await run("settings list");
-	expect(zh, "zh 表头逐字与迁移前一致").toContain("Steward 当前生效配置（默认写入：");
-	expect(zh, "zh 取值逐字：无上限").toContain("不限");
-	expect(zh, "zh 取值逐字：继承说明").toContain("全部默认继承");
-	expect(zh, "zh 快捷修改提示逐字").toContain("快捷修改：/steward settings set <key> <value>");
-	expect(zh, "热切换后 zh 回显必须与 en 不同").not.toBe(en);
-	expect(zh.split("\n").length, "两语言行数应一致（只换文案不掉行）").toBe(en.split("\n").length);
+	expect(zh, "the zh header is verbatim identical to the pre-migration copy").toContain("Steward 当前生效配置（默认写入：");
+	expect(zh, "zh value verbatim: no cap").toContain("不限");
+	expect(zh, "zh value verbatim: inheritance note").toContain("全部默认继承");
+	expect(zh, "zh quick-edit hint verbatim").toContain("快捷修改：/steward settings set <key> <value>");
+	expect(zh, "after the hot switch the zh echo must differ from en").not.toBe(en);
+	expect(zh.split("\n").length, "both languages must have the same line count (copy swapped, nothing dropped)").toBe(en.split("\n").length);
 
 	// Switch back to en in reverse: the same runtime returns to a verbatim-identical en echo.
 	setLang("en");
-	expect(await run("settings list"), "zh→en 往返应回到同一份 en 回显").toBe(en);
+	expect(await run("settings list"), "the zh→en round trip must return the same en echo").toBe(en);
 	cleanup();
 });
 
-it("热切换：dept 列表同一条命令 en/zh 回显不同且 zh 逐字", async () => {
+it("hot switch: the dept listing echoes differently in en/zh for the same command, with zh verbatim", async () => {
 	const { run, setLang, cleanup } = fixture();
 	setLang("en");
 	const en = await run("dept");
-	expect(en, "en 部门行").toContain('"platform" (under engineering)· manager w1 · w1, w2');
-	expect(en, "en boss 直属行").toContain("Boss direct · w3(w3)");
-	expect(en, "en 无成员占位").toContain('"solo"· manager w2 · (no members)');
-	expect(CJK.test(en), `en 部门列表不得残留中文：${en}`).toBe(false);
+	expect(en, "en department row").toContain('"platform" (under engineering)· manager w1 · w1, w2');
+	expect(en, "en boss-direct row").toContain("Boss direct · w3(w3)");
+	expect(en, "en empty-department placeholder").toContain('"solo"· manager w2 · (no members)');
+	expect(CJK.test(en), `the en department listing must not keep Chinese: ${en}`).toBe(false);
 
 	setLang("zh");
 	const zh = await run("dept");
-	expect(zh, "zh 部门行逐字").toContain("「platform」（隶属 engineering）· 部长 w1 · w1、w2");
-	expect(zh, "zh boss 直属行逐字").toContain("boss 直属 · w3");
-	expect(zh, "zh 无成员占位").toContain("（无成员）");
-	expect(zh, "热切换后 zh 回显必须与 en 不同").not.toBe(en);
+	expect(zh, "zh department row verbatim").toContain("「platform」（隶属 engineering）· 部长 w1 · w1、w2");
+	expect(zh, "zh boss-direct row verbatim").toContain("boss 直属 · w3");
+	expect(zh, "zh empty-department placeholder").toContain("（无成员）");
+	expect(zh, "after the hot switch the zh echo must differ from en").not.toBe(en);
 
 	setLang("en");
-	expect(await run("dept"), "zh→en 往返逐字一致").toBe(en);
+	expect(await run("dept"), "the zh→en round trip is verbatim identical").toBe(en);
 	cleanup();
 });
 
-it("热切换：team 列表与 worktree 列表提示行随语言切换", async () => {
+it("hot switch: the team and worktree listing hint lines follow the language", async () => {
 	const { run, setLang, cleanup } = fixture();
 	setLang("en");
 	const teamEn = await run("team list");
-	expect(teamEn, "en team 提示行").toContain("Tip: /steward team create <name>");
-	expect(CJK.test(teamEn), `en team 列表不得残留中文：${teamEn}`).toBe(false);
+	expect(teamEn, "en team hint line").toContain("Tip: /steward team create <name>");
+	expect(CJK.test(teamEn), `the en team listing must not keep Chinese: ${teamEn}`).toBe(false);
 
 	setLang("zh");
 	const teamZh = await run("team list");
-	expect(teamZh, "zh team 提示行逐字").toContain("提示：/steward team create <名称>");
-	expect(teamZh, "zh 人数单位逐字").toContain("0 人");
+	expect(teamZh, "zh team hint line verbatim").toContain("提示：/steward team create <名称>");
+	expect(teamZh, "zh member-count unit verbatim").toContain("0 人");
 	expect(teamZh).not.toBe(teamEn);
 
 	setLang("en");
 	const wtEn = await run("worktree list");
-	expect(wtEn, "en worktree 计数行").toContain("1 isolated worktree(s):");
-	expect(wtEn, "en worktree 提示行").toContain("Tip: handle one with /steward worktree show|merge|drop <taskId>");
-	expect(CJK.test(wtEn), `en worktree 列表不得残留中文：${wtEn}`).toBe(false);
+	expect(wtEn, "en worktree count line").toContain("1 isolated worktree(s):");
+	expect(wtEn, "en worktree hint line").toContain("Tip: handle one with /steward worktree show|merge|drop <taskId>");
+	expect(CJK.test(wtEn), `the en worktree listing must not keep Chinese: ${wtEn}`).toBe(false);
 
 	setLang("zh");
 	const wtZh = await run("worktree list");
-	expect(wtZh, "zh worktree 计数行逐字").toContain("共 1 个隔离目录：");
-	expect(wtZh, "zh worktree 提示行逐字").toContain("提示：单条处理用 /steward worktree show|merge|drop <taskId>");
+	expect(wtZh, "zh worktree count line verbatim").toContain("共 1 个隔离目录：");
+	expect(wtZh, "zh worktree hint line verbatim").toContain("提示：单条处理用 /steward worktree show|merge|drop <taskId>");
 	expect(wtZh).not.toBe(wtEn);
 
 	setLang("en");
-	expect(await run("worktree list"), "zh→en 往返逐字一致").toBe(wtEn);
+	expect(await run("worktree list"), "the zh→en round trip is verbatim identical").toBe(wtEn);
 	cleanup();
 });
