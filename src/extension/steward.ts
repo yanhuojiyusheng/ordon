@@ -23,7 +23,7 @@ import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
-import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab } from "../tui/view/index.js";
+import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
@@ -431,6 +431,21 @@ function notifyReport(
 	if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 }
 
+/**
+ * 语言透传垫片：界面部在 `src/tui/**` 的新签名（`renderGoalTreePlain` / `hireApprovalDialog` 的 `language?`
+ * 参数与 `ViewConfig.language`）尚未合入本部门分支，这里先按可选参扩展接线，合流后收口。
+ */
+const renderGoalTreePlainWithLang = renderGoalTreePlain as unknown as (
+	rows: Parameters<typeof renderGoalTreePlain>[0],
+	language?: StewardLanguage,
+) => ReturnType<typeof renderGoalTreePlain>;
+const hireApprovalDialogWithLang = hireApprovalDialog as unknown as (
+	ctx: Parameters<typeof hireApprovalDialog>[0],
+	request: Parameters<typeof hireApprovalDialog>[1],
+	signal: Parameters<typeof hireApprovalDialog>[2],
+	language?: StewardLanguage,
+) => ReturnType<typeof hireApprovalDialog>;
+
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const help = resolveCommandHelp(args);
@@ -582,7 +597,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const taskHistory = runtime.taskHistory?.() ?? [];
 			if (parsed.tab === "goals") {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
-				const goalLines = renderGoalTreePlain(goalRows);
+				const goalLines = renderGoalTreePlainWithLang(goalRows, runtime.config.language ?? "en");
 				notifyReport(
 					ctx,
 					goalLines.length > 0 ? goalLines.join("\n") : "暂无可按目标树统计的任务记录",
@@ -593,7 +608,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail });
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
-				const goalLines = renderGoalTreePlain(goalRows);
+				const goalLines = renderGoalTreePlainWithLang(goalRows, runtime.config.language ?? "en");
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {
@@ -838,7 +853,8 @@ export default function (pi: ExtensionAPI) {
 						...(synced?.usage ? { usage: synced.usage } : {}),
 					};
 				},
-				getViewConfig: () => runtime?.config.view,
+				getViewConfig: () =>
+					({ ...runtime?.config.view, language: runtime?.config.language ?? "en" }) as ViewConfig,
 			});
 			unregisterDialogGuard = registerDialogGuard({
 				before: () => viewController?.suspend(),
@@ -865,7 +881,8 @@ export default function (pi: ExtensionAPI) {
 						taskHistory: runtime?.taskHistory() ?? [],
 					};
 				},
-				getViewConfig: () => runtime?.config.view,
+				getViewConfig: () =>
+					({ ...runtime?.config.view, language: runtime?.config.language ?? "en" }) as ViewConfig,
 				getLanguage: () => runtime?.config.language ?? "en",
 				subscribe: (onChange) => viewFeed.onUpdate(onChange),
 			};
@@ -988,7 +1005,8 @@ export default function (pi: ExtensionAPI) {
 				teamName,
 				sessionId: runtimeSessionId,
 				defaultModel: bossModelOf(ctx),
-				requestHireApproval: (request, signal) => hireApprovalDialog(lastCtx ?? ctx, request, signal),
+				requestHireApproval: (request, signal) =>
+					hireApprovalDialogWithLang(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
 					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
