@@ -1272,3 +1272,15 @@ it("换任 dept lead：职务工单原子过户新部长、防新部长自验、
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("departmentLabel：lang 缺省与 zh 保持旧字面", () => {
+	expect(departmentLabel({ department: "docs" })).toBe("「docs」部门");
+	expect(departmentLabel({ department: "" })).toBe("boss 直属");
+	expect(departmentLabel({ department: "docs" }, "zh")).toBe("「docs」部门");
+	expect(departmentLabel({ department: "" }, "zh")).toBe("boss 直属");
+});
+
+it("departmentLabel：lang=en 输出英文归属", () => {
+	expect(departmentLabel({ department: "docs" }, "en")).toBe('Member of "docs"');
+	expect(departmentLabel({ department: "" }, "en")).toBe("Direct to boss");
+});

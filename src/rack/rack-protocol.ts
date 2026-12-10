@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
+import type { StewardLanguage } from "../i18n/index.js";
 
 /**
  * 由 spawn 帧推导成员侧的 `.pi/steward` 路径（`get_task` 读账本的根）。
@@ -610,8 +611,22 @@ export function createSteerQueue(): {
 	};
 }
 
-/** 角色的人话说明，报错与面板用。 */
-export function roleLabel(role: string): string {
+/** 角色的人话说明，报错与面板用。`lang` 默认 `zh`，现有调用方输出不变。 */
+export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
+	if (lang !== "zh") {
+		switch (role) {
+			case "manager":
+				return "Manager";
+			case "reviewer":
+				return "Reviewer";
+			case "planner":
+				return "Planner";
+			case "boss":
+				return "Boss";
+			default:
+				return "Worker";
+		}
+	}
 	switch (role) {
 		case "manager":
 			return "主管";

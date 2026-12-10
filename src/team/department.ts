@@ -1,5 +1,6 @@
 import { reviveDepartment, TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
+import type { StewardLanguage } from "../i18n/index.js";
 import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
 
 /**
@@ -55,9 +56,10 @@ export function isDirect(member: Pick<Member, "department">): boolean {
 	return departmentOf(member) === DIRECT;
 }
 
-/** 给人看的归属描述（提示词首行、面板、状态行共用）。 */
-export function departmentLabel(member: Pick<Member, "department">): string {
+/** 给人看的归属描述（提示词首行、面板、状态行共用）。`lang` 默认 `zh`，现有调用方输出不变。 */
+export function departmentLabel(member: Pick<Member, "department">, lang: StewardLanguage = "zh"): string {
 	const dept = departmentOf(member);
+	if (lang !== "zh") return dept ? `Member of "${dept}"` : "Direct to boss";
 	return dept ? `「${dept}」部门` : "boss 直属";
 }
 
