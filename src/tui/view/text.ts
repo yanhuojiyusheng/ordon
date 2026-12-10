@@ -1,0 +1,325 @@
+/**
+ * `/steward view` 视图层的中英双语文案表与结构化标签键。
+ *
+ * - 只放 `{en, zh}` 字面量与纯函数（无运行时依赖），zh 逐字沿用旧文案，en 为新增默认。
+ * - `UI_LABEL` 是「行首标签」的稳定键：渲染按 labelKey 决定着色，不再用
+ *   `startsWith("任务内容：")` 之类的字面前缀判别，en/zh 共用同一判定 token。
+ * - `fill(lang, text, vars)` 支持 `{name}` 占位符，中英文可以换语序而不必在调用点写分支。
+ */
+import { pickLang, type BilingualText, type StewardLanguage } from "../../i18n/index.js";
+
+export type { BilingualText, StewardLanguage } from "../../i18n/index.js";
+export { pickLang };
+
+/** 模板填充：`fill(lang, TXT.x, { n: 3 })`，缺省占位符渲染为空串。 */
+export function fill(
+	lang: StewardLanguage | undefined,
+	text: BilingualText,
+	vars: Record<string, string | number>,
+): string {
+	return pickLang(lang, text).replace(/\{(\w+)\}/g, (_m, key: string) => {
+		const value = vars[key];
+		return value === undefined ? "" : String(value);
+	});
+}
+
+/**
+ * 行首标签键：详情页 / 任务面板的「标签 + 正文」行都带一个 labelKey，
+ * 着色只认 labelKey，不再依赖中文字面前缀。
+ */
+export const UI_LABEL = {
+	chain: { en: "Wait chain: ", zh: "等待链：" },
+	node: { en: "Node: ", zh: "节点：" },
+	relatedTask: { en: "Related task: ", zh: "关联工单：" },
+	taskContent: { en: "Task: ", zh: "任务内容：" },
+	lastReport: { en: "Last report: ", zh: "最近汇报：" },
+	closeSummary: { en: "Close summary: ", zh: "结单摘要：" },
+	title: { en: "Title: ", zh: "标题：" },
+	taskSource: { en: "Source: ", zh: "任务来源：" },
+	flow: { en: "Flow: ", zh: "派活流向：" },
+} as const satisfies Record<string, BilingualText>;
+
+export type ViewLabelKey = keyof typeof UI_LABEL;
+
+/** 标签行首前缀文案：en/zh 同源，供拼行与着色共用。 */
+export function labelPrefix(lang: StewardLanguage | undefined, key: ViewLabelKey): string {
+	return pickLang(lang, UI_LABEL[key]);
+}
+
+/** 列表连接符（`、` / `, `）。 */
+export const LIST_SEP: BilingualText = { en: ", ", zh: "、" };
+
+export const TXT = {
+	sep: {
+		dot: { en: " · ", zh: " · " },
+	},
+	node: {
+		you: { en: "you", zh: "你" },
+		youParen: { en: "(you)", zh: "(你)" },
+		inbox: { en: "{dept} inbox", zh: "{dept}收件箱" },
+		boss: { en: "boss", zh: "boss" },
+		user: { en: "user", zh: "用户" },
+		team: { en: "team", zh: "团队" },
+	},
+	draft: {
+		drafting: { en: "drafting", zh: "草案中" },
+		confirmed: { en: "confirmed", zh: "已确认" },
+		cancelled: { en: "cancelled", zh: "已取消" },
+		idle: { en: "idle", zh: "空闲" },
+	},
+	unit: {
+		steps: { en: "{done}/{total} steps", zh: "{done}/{total}步" },
+		people: { en: "{n} people", zh: "{n}人" },
+		ago: { en: "{age} ago ", zh: "{age}前 " },
+	},
+	topBar: {
+		tasksOpen: { en: " [In-flight {n}] ", zh: " [在途 {n}] " },
+		tasksIdle: { en: " In-flight {n} ", zh: " 在途 {n} " },
+	},
+	boss: {
+		notInMode: { en: "Not in steward mode", zh: "未在 steward 模式" },
+		thinking: { en: "{icon} thinking{dur}", zh: "{icon} 思考中{dur}" },
+		waiting: { en: "{icon} waiting {dur}", zh: "{icon} 等待 {dur}" },
+		waitingReceipt: { en: "{icon} waiting for receipt", zh: "{icon} 等待回执" },
+		idle: { en: "{icon} idle {dur}", zh: "{icon} 空闲 {dur}" },
+		waitingOn: { en: "{icon} waiting on {who}", zh: "{icon} 等 {who}" },
+		planProgress: { en: "Plan {done}/{total}", zh: "计划 {done}/{total}" },
+		planAllDone: { en: " · all done", zh: " · 全部完成" },
+		thinkingHint: { en: "thinking…", zh: "正在思考…" },
+		idleHint: { en: "awaiting instructions…", zh: "等待指令…" },
+	},
+	message: {
+		from: { en: "{head} From {from} · {kind}", zh: "{head} 来自 {from} · {kind}" },
+		busLabel: { en: " Message bus ", zh: " 消息总线 " },
+	},
+	dept: {
+		noMembers: {
+			en: "No members yet · assign work to boss and approve the first hires to form a team",
+			zh: "还没有成员 · 对 boss 下达任务并批准首批雇佣后即可组建团队",
+		},
+		emptyMembers: { en: "No members", zh: "暂无成员" },
+		vacancy: { en: "Manager seat vacant", zh: "部长空缺" },
+		vacancyHandover: { en: "Manager seat vacant · {n} handovers", zh: "部长空缺 · {n} 条待交接" },
+		directBoss: { en: "Boss direct", zh: "直属 boss" },
+		directTag: { en: "[Direct]", zh: "[直属]" },
+		worktree: { en: "worktree", zh: "隔离" },
+	},
+	member: {
+		waitingOn: { en: " waiting on {who}", zh: " 等 {who}" },
+		waitingReplies: { en: " waiting for {n} receipts", zh: " 等{n}回执" },
+		from: { en: " {icon} from {from}", zh: " {icon} 来自 {from}" },
+	},
+	recall: {
+		item: { en: "{name} ({dur} left)", zh: "{name}(剩 {dur})" },
+		bar: { en: " {dash} On leave {dash} {items}", zh: " {dash} 暂离 {dash} {items}" },
+	},
+	timeline: {
+		header: { en: " Timeline [{filter}]{unread} ", zh: " 时间线 [{filter}]{unread} " },
+		unread: { en: " · {n} while closed", zh: " · 关闭期间 {n} 条" },
+		empty: { en: "No messages", zh: "暂无消息" },
+	},
+	detail: {
+		bossTitle: { en: " {icon} BOSS details ", zh: " {icon} BOSS 详情 " },
+		fallbackTitle: { en: " Details: {id} ", zh: " 详情：{id} " },
+		back: { en: " Esc back ", zh: " Esc 返回 " },
+		bossState: {
+			en: "Status: {state} · Mode: {mode} · Model: {model} · Thinking: {thinking}{dur}",
+			zh: "状态：{state} · 模式：{mode} · 模型：{model} · 思考强度：{thinking}{dur}",
+		},
+		memberState: {
+			en: "Status: {head} {dur}{active} · Model: {model} · Thinking: {thinking}",
+			zh: "状态：{head} {dur}{active} · 模型：{model} · 思考强度：{thinking}",
+		},
+		usage: { en: "Usage: {usage} · {cost}{extra}", zh: "用量：{usage} · {cost}{extra}" },
+		tool: { en: " · tool: {tool}", zh: " · 工具：{tool}" },
+		activeTotal: { en: " · active {dur}", zh: " · 累计活跃：{dur}" },
+		deptHierarchy: { en: "Department: {label} (parent: {parent})", zh: "部门层级：{label}（上级部门：{parent}）" },
+		worktree: { en: " · worktree: {branch}", zh: " · 隔离：{branch}" },
+		memberTask: { en: "Task: {id} · Assigner: {assigner}{replies}", zh: "当前任务：{id} · 派活人：{assigner}{replies}" },
+		pendingReplies: { en: " · pending receipts: {list}", zh: " · 等回执：{list}" },
+		currentTool: { en: "Tool: {tool}", zh: "当前工具：{tool}" },
+		memberGone: { en: "This member is no longer on the roster.", zh: "该成员已不在当前花名册中。" },
+		noRecentOutput: { en: "(no recent output)", zh: "（暂无近期输出）" },
+		normalMode: { en: "normal", zh: "普通" },
+		defaultValue: { en: "default", zh: "默认" },
+		planHead: { en: "Plan: {done}/{total} steps", zh: "执行计划：{done}/{total} steps" },
+	},
+	inflight: {
+		running: { en: "running", zh: "运行" },
+		toVerify: { en: "to verify", zh: "待验" },
+		toRuling: { en: "to rule", zh: "待裁" },
+		queued: { en: "queued", zh: "排队" },
+	},
+	history: {
+		done: { en: "done", zh: "完成" },
+		cancelled: { en: "cancelled", zh: "取消" },
+		stopped: { en: "stopped", zh: "停止" },
+	},
+	tasks: {
+		waitingDetail: { en: " Waiting node details ", zh: " 等待节点详情 " },
+		detail: { en: " Task details ", zh: " 任务详情 " },
+		paneTitle: {
+			en: " Tasks & wait tree · in-flight {n} · waiting {m} · plans {p} · history {h} ",
+			zh: " 任务与等待树 · 在途 {n} · 等待 {m} · 计划 {p} · 历史 {h} ",
+		},
+		backToList: { en: " Esc back to list ", zh: " Esc 返回列表 " },
+		closePane: { en: " k/p/Esc close ", zh: " k/p/Esc 关闭 " },
+		nodeLine: { en: "Node: {label}{role}", zh: "节点：{label}{role}" },
+		nodeStatus: { en: "{head} · status: {note}", zh: "{head} · 状态：{note}" },
+		relatedTask: { en: "Related task: {id}{title} ({from} {arrow} {to})", zh: "关联工单：{id}{title}（{from} {arrow} {to}）" },
+		noLinkedTask: {
+			en: "No open task linked to this node (it may be waiting for a reply or a summary).",
+			zh: "当前节点暂无关联的未结单工单（可能在等待对话回复或阶段汇总）。",
+		},
+		title: { en: "Title: {title} ({id})", zh: "标题：{title} ({id})" },
+		flow: {
+			en: "Flow: {fromLabel} ({from}) {arrow} {toLabel} ({to}) · Dept: {dept}",
+			zh: "派活流向：{fromLabel} ({from}) {arrow} {toLabel} ({to}) · 部门：{dept}",
+		},
+		crumbCurrent: { en: "{title} (current)", zh: "{title}(当前)" },
+		source: { en: "Source: {crumb}", zh: "任务来源：{crumb}" },
+		status: {
+			en: "Status: {vis} · elapsed {elapsed} · created {created}{reported}",
+			zh: "状态：{vis} · 耗时：{elapsed} · 创建：{created}{reported}",
+		},
+		reportedDone: { en: " · reported done", zh: " · 已正式交卷" },
+		outcome: {
+			en: "Outcome: {vis} · closed by {by} · elapsed {elapsed} · finished {finished}",
+			zh: "结局：{vis} · 结单人：{by} · 耗时：{elapsed} · 完成：{finished}",
+		},
+		branch: { en: "branch: {branch}", zh: "分支：{branch}" },
+		report: { en: "report: {report}", zh: "报告：{report}" },
+		children: { en: "Subtasks ({n}): {list}", zh: "子任务 ({n})：{list}" },
+		noBody: { en: "(no task body)", zh: "（无任务正文）" },
+		tabInflight: { en: " [1] Tasks ({n}) ", zh: " [1] 任务树 ({n}) " },
+		tabWaiting: { en: " [2] Waiting ({n}) ", zh: " [2] 等待树 ({n}) " },
+		tabPlans: { en: " [3] Plans ({n}) ", zh: " [3] 计划 ({n}) " },
+		tabHistory: { en: " [4] History ({n}) ", zh: " [4] 历史树 ({n}) " },
+		subHint: { en: "  Tab/←→/1-4 switch · ↑↓ move · Enter details", zh: "  Tab/←→/1-4 切换 · ↑↓ 移动 · Enter 详情" },
+		emptyInflight: {
+			en: "No in-flight or review-pending tasks · tasks assigned to boss show up here as a live parent/child tree",
+			zh: "当前没有在途或待验收任务 · 对 boss 派活后会在此按父子树形实时展示",
+		},
+		emptyWaiting: {
+			en: "Nobody is waiting right now · when boss or a manager waits on downstream receipts, the blocking chain shows here as a tree",
+			zh: "当前没有处于等待态的角色 · 当 boss 或主管调用 wait 等待下游回执时，在此以树形展示阻塞链",
+		},
+		emptyPlans: {
+			en: "No active plan right now · after boss or a member calls plan on a ≥ 3-step task, the step tree shows here live",
+			zh: "当前没有活跃的执行计划 · Boss 或成员对 ≥ 3 步任务调用 plan 后在此实时展示步骤树",
+		},
+		emptyHistory: {
+			en: "No closed or stopped tasks yet · closed/stopped tasks are archived by goal tree (.pi/steward/logs/task-history.jsonl)",
+			zh: "暂无已结单或停止的历史任务 · 结单/停止后会自动按大目标树归档 (.pi/steward/logs/task-history.jsonl)",
+		},
+		liveTag: { en: "[In-flight] ", zh: "[在途] " },
+		closedTag: { en: "[Closed] ", zh: "[已结] " },
+		reportedTag: { en: " · reported", zh: " · 已正式交卷" },
+	},
+	plan: {
+		rootTask: { en: "current root task", zh: "当前根任务" },
+	},
+	keys: {
+		backToList: { en: "back to list", zh: "返回列表" },
+		scroll: { en: "scroll", zh: "滚动" },
+		backToMain: { en: "back to main", zh: "返回主图" },
+		switchTab: { en: "switch tab", zh: "切页签" },
+		select: { en: "select", zh: "选择" },
+		details: { en: "details", zh: "详情" },
+		close: { en: "close", zh: "关闭" },
+		back: { en: "back", zh: "返回" },
+		scrollLog: { en: "scroll log", zh: "滚动日志" },
+		pickMember: { en: "pick", zh: "选人" },
+		tasks: { en: "tasks({n})", zh: "任务({n})" },
+		timeline: { en: "timeline", zh: "时间线" },
+		filter: { en: "filter", zh: "过滤" },
+		replay: { en: "replay", zh: "重放" },
+		paging: { en: "page", zh: "翻页" },
+		help: { en: "help", zh: "帮助" },
+	},
+	help: {
+		title: { en: " /steward view shortcuts ", zh: " /steward view 快捷键 " },
+		anyKey: { en: " any key to close ", zh: " 任意键关闭 " },
+		overflow: { en: "… {n} more rows don't fit", zh: "… 还有 {n} 行放不下" },
+		close: { en: "Close the view (detail / task pane go back one level)", zh: "关闭视图（详情 / 任务面板中返回上一层）" },
+		paging: { en: "Department paging (task pane: switch tabs)", zh: "部门翻页（任务面板中切换页签）" },
+		scroll: { en: "Vertical scroll (expanded timeline / move selection in the task pane)", zh: "纵向滚动（展开时间线 / 任务面板时移动选中项）" },
+		select: { en: "Cycle selection between boss and members; only their links light up", zh: "在 boss 与各成员间切换选中，只高亮与他相关的线" },
+		enter: { en: "Open the detail page of the selected node or task", zh: "打开选中者或选中任务的详情页" },
+		tasks: { en: "Tasks & wait tree: 1 tasks / 2 waiting / 3 plans / 4 history", zh: "任务与等待树：1 任务树 / 2 等待树 / 3 计划 / 4 历史树" },
+		plans: { en: "Jump to the plan tab (three-state step tree)", zh: "直达执行计划页签（三态步骤树）" },
+		timeline: { en: "Timeline height: 2 rows → half screen → hidden", zh: "时间线档位：2 行 → 半屏 → 隐藏" },
+		filter: { en: "Message filter: all → no system → assign/receipt → selected only", zh: "过滤消息：全部 → 不含系统 → 派活/回执 → 仅选中" },
+		replay: { en: "Replay the flight animation of the latest (or selected) message", zh: "重放最新（或时间线所选）消息的飞行动画" },
+		helpToggle: { en: "Open / close this help", zh: "打开 / 关闭本帮助" },
+		legendFlight: { en: "In-flight message: the letter head points along its route, comet tail behind", zh: "飞行中的消息：飞信头朝向行进方向，身后是彗星尾" },
+		legendRoute: { en: "Dotted line: route still ahead / afterglow after arrival", zh: "淡点线：即将经过的路线 / 抵达后的余晖" },
+		legendFlightAscii: { en: "message in flight: head + trail", zh: "飞行中的消息：飞信头朝向行进方向，身后是彗星尾" },
+		legendRouteAscii: { en: "route preview / afterglow", zh: "淡点线：即将经过的路线 / 抵达后的余晖" },
+	},
+	screen: {
+		notReady: { en: "steward runtime is not initialized yet · press Esc to close", zh: "steward 运行时尚未初始化 · 按 Esc 关闭" },
+		readFailed: { en: "steward view failed to read team data · press Esc to close", zh: "steward 视图读取团队数据失败 · 按 Esc 关闭" },
+		reason: { en: "Reason: {reason}", zh: "原因: {reason}" },
+	},
+	snapshot: {
+		hiresPending: { en: "Hiring pending {n} people", zh: "雇佣待批 {n} 人" },
+		planPending: { en: "Plan awaiting confirmation", zh: "待确认计划" },
+	},
+	state: {
+		running: { en: "running", zh: "运行" },
+		waiting: { en: "waiting", zh: "等待" },
+		stuck: { en: "stuck", zh: "卡住" },
+		interrupted: { en: "interrupted", zh: "中断" },
+		dead: { en: "offline", zh: "失联" },
+		stopped: { en: "stopped", zh: "已停" },
+		idle: { en: "idle", zh: "空闲" },
+	},
+	kind: {
+		user: { en: "user", zh: "用户" },
+		assign: { en: "assign", zh: "派活" },
+		talk: { en: "talk", zh: "对话" },
+		finishCancelled: { en: "cancel", zh: "取消" },
+		finish: { en: "finish", zh: "结单" },
+		receiptFailed: { en: "failed", zh: "失败" },
+		receipt: { en: "receipt", zh: "回执" },
+		report: { en: "report", zh: "上报" },
+		escalate: { en: "escalate", zh: "越级" },
+		note: { en: "note", zh: "笔记" },
+		handover: { en: "handover", zh: "交接" },
+		rosterFired: { en: "fired", zh: "解雇" },
+		roster: { en: "hired", zh: "入册" },
+		system: { en: "system", zh: "系统" },
+	},
+	filter: {
+		all: { en: "all", zh: "全部" },
+		noSystem: { en: "no system", zh: "不含系统" },
+		work: { en: "assign/receipt", zh: "派活/回执" },
+		selected: { en: "selected", zh: "仅选中" },
+	},
+	feed: {
+		hired: { en: "hired", zh: "雇佣入册" },
+		recalled: { en: "recalled", zh: "召回入册" },
+		fired: { en: "fired", zh: "解雇暂离" },
+		note: { en: " ({note})", zh: "（{note}）" },
+		summary: { en: "{verb}: {who}{note}", zh: "{verb}：{who}{note}" },
+	},
+	tree: {
+		toVerify: { en: "to verify", zh: "待验收" },
+		queued: { en: "queued", zh: "排队中" },
+		inProgress: { en: "running", zh: "进行中" },
+		cancelled: { en: "cancelled", zh: "已取消" },
+		stopped: { en: "stopped", zh: "已停止" },
+		done: { en: "done", zh: "已完成" },
+		cycle: { en: "↻ cyclic wait", zh: "↻ 循环等待" },
+		waitingN: { en: "Waiting {n} items", zh: "等待 {n} 项" },
+		waitingNoTarget: { en: "Waiting (no downstream target)", zh: "等待中（无下游目标）" },
+		reviewPending: { en: "to verify (close / rework)", zh: "待验收（可结单/打回）" },
+		stuck: { en: "⚠ stuck", zh: "⚠ 卡死" },
+		offline: { en: "✕ offline", zh: "✕ 离线" },
+		running: { en: "running · {tool}", zh: "执行中 · {tool}" },
+		runningNoTool: { en: "running", zh: "执行中" },
+		paused: { en: "paused/interrupted", zh: "已暂停/中断" },
+		idleNoReply: { en: "idle (no pending receipt)", zh: "空闲（无在途回执）" },
+	},
+} as const satisfies Record<string, Record<string, BilingualText>>;
