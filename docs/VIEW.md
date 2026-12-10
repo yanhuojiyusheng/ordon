@@ -43,7 +43,7 @@
 - **Message bus**: the `═══` line spanning the screen below the boss card is the backbone for arrows. Its right-hand label reads "message bus" at rest and shows the newest in-flight message `▶ sender → receiver · type` live (colored like the arrow, `+N` for further messages in flight). When department columns are paged, the left end shows `‹ 1/2 ›`.
 - **Department columns**: the "direct boss" column is leftmost, the remaining departments follow `team.departments` order. The manager card is pinned to the top and marked with `★`, other members follow join order and are **never reordered by status**, so cards do not jump and arrows stay aligned. A vacant manager slot shows a dashed placeholder box with the number of pending handovers. When it does not fit, columns page with `←` / `→`.
 - **Away strip** lists members from `team.recalls` with their recall countdown.
-- **Task and wait tree panel** (open with `k`; `p` or `/steward plan` jumps straight to the `[3] 计划` plan tab): switch between four tabs — `[1] 任务树` task tree (in-flight and awaiting-acceptance parent/child task trees), `[2] 等待树` wait tree (blocked wait chains, deadlock rings flagged), `[3] 计划` plan (the boss' and every member's tri-state step tree `✓ / ● / ○` live) and `[4] 历史树` history tree (locally persisted `.pi/steward/logs/task-history.jsonl`, archived by high-level goal after a task is closed or stopped); tabs switch with `Tab` / `←` / `→` or `1`–`4`, the list shows only member codenames and hides task ids, and `Enter` opens the task detail page with the full `taskId`, paths, step tree and delivery body.
+- **Task and wait tree panel** (open with `k`; `p` or `/steward plan` jumps straight to the `[3] Plans` plan tab): switch between four tabs — `[1] Tasks` task tree (in-flight and awaiting-acceptance parent/child task trees), `[2] Waiting` wait tree (blocked wait chains, deadlock rings flagged), `[3] Plans` plan (the boss' and every member's tri-state step tree `✓ / ● / ○` live) and `[4] History` history tree (locally persisted `.pi/steward/logs/task-history.jsonl`, archived by high-level goal after a task is closed or stopped); tabs switch with `Tab` / `←` / `→` or `1`–`4`, the list shows only member codenames and hides task ids, and `Enter` opens the task detail page with the full `taskId`, paths, step tree and delivery body.
 - **Timeline** sits at the bottom and toggles between 2 lines, half screen and hidden.
 - **Bottom bar** is the shortcut hint (keys highlighted, descriptions dimmed); every hint is one phrase of the form "key + space + full label", and when space runs out items yield **whole** in priority order (paging / scrolling, `r replay`, `f filter`, `t timeline`, `Enter details`, `Tab select`, `k tasks`, `h help`), never cut in half; the current page's `Esc` (close or go back one level) always stays. On detail pages (member detail / task detail) `q` and `Esc` both go back one level, merged into one `Esc/q back` (`Esc/q back to list`) instead of taking two slots; `q` on the task list still closes the view. `h help` appears only when the help overlay can really be drawn (width ≥ 28 columns, height ≥ 7 rows); below that width the bottom bar does not advertise it, pressing `h` does not enter an invisible overlay and does not swallow the next keypress (an already open overlay auto-collapses when the window is narrowed until it cannot be drawn). Paging and scrolling hints appear only when there really are more pages or content to scroll.
 
@@ -112,13 +112,13 @@
 | Key / action | Effect |
 | --- | --- |
 | `Esc` / `q` | Close the view (on the member detail page, the task panel and the task detail page, go back one level first) |
-| `←` / `→` | Page departments (in the task panel, cycle the 四页签 任务树 task tree / 等待树 wait tree / 计划 plan / 历史树 history tree) |
+| `←` / `→` | Page departments (in the task panel, cycle the four tabs: Tasks / Waiting / Plans / History task and wait trees) |
 | `↑` / `↓` / `PgUp` / `PgDn` | Vertical scrolling (moves the selection when the timeline or the task panel is expanded) |
 | `Tab` / `Shift+Tab` | Cycle the selection through boss and all members, clearing it after a full round (in the task panel, switch tabs) |
 | `Enter` | Open the detail page of the selected member (in the task panel, open the selected task's detail page) |
-| `k` | Open or close the task panel (`1` 任务树 task tree / `2` 等待树 wait tree / `3` 计划 plan / `4` 历史树 history tree) |
-| `1`～`4` | Jump straight to the matching tab inside the task panel: 任务树 task tree / 等待树 wait tree / 计划 plan / 历史树 history tree |
-| `p` | Jump to or collapse the `[3] 计划` plan tab (the boss' and every member's tri-state step tree live) |
+| `k` | Open or close the task panel (`1` Tasks task tree / `2` Waiting wait tree / `3` Plans plan / `4` History history tree) |
+| `1`～`4` | Jump straight to the matching tab inside the task panel: Tasks task tree / Waiting wait tree / Plans plan / History history tree |
+| `p` | Jump to or collapse the `[3] Plans` plan tab (the boss' and every member's tri-state step tree live) |
 | `t` | Timeline level: 2 lines → half screen → hidden |
 | `f` | Filter: all → without system → assign/receipt (including talk/close/report) → selected only |
 | `r` | Replay the latest message and its arrival bubble (when the timeline is expanded, replay the selected one) |

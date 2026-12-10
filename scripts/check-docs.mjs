@@ -111,7 +111,7 @@ check("H1：README 写明「只读是约定，不是沙箱」并列出后果", (
 });
 
 check("H1：docs/DESIGN.md 同样写明只读是约定", () => {
-	assert(design.includes("只读是约定，不是沙箱"), "DESIGN.md 缺少只读风险说明");
+	assert(design.includes("Read-only is a convention, not a sandbox"), "DESIGN.md 缺少只读风险说明");
 	assert(design.includes("bash"), "DESIGN.md 的说明里要点出 bash 这个口子");
 });
 
@@ -126,10 +126,10 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
 		["README.md", readme],
 	];
-	// 三个提示词文件均已英文化：只接受英文口径。
+	// 提示词与 docs/DESIGN.md 均已英文化：只接受英文口径；README 仍为中文（待 8B/8D 批次英文化）。
 	// 按文件名分组而非按位置硬切：后续插文件不会把英文/中文断言错位。
-	const promptFiles = ["src/prompts/reviewer.md", "src/prompts/manager.md", "src/prompts/boss.md"];
-	for (const [file, text] of texts.filter(([name]) => promptFiles.includes(name))) {
+	const englishDocs = ["src/prompts/reviewer.md", "src/prompts/manager.md", "src/prompts/boss.md", "docs/DESIGN.md"];
+	for (const [file, text] of texts.filter(([name]) => englishDocs.includes(name))) {
 		assert(
 			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
 			`${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`,
@@ -139,27 +139,23 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 			`${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`,
 		);
 	}
-	for (const [file, text] of texts.filter(([name]) => !promptFiles.includes(name))) {
-		assert(
-			!/仅\s*`?\/tmp`?\s*可写/.test(text) && !/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
-			`${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`,
-		);
-		assert(
-			/不跨(?:调用|下一次)/.test(text) ||
-				/does not persist across (?:bash )?calls|no persistence across calls|does not survive into the next call/i.test(text),
-			`${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`,
-		);
+	for (const [file, text] of texts.filter(([name]) => !englishDocs.includes(name))) {
+		assert(!/仅\s*`?\/tmp`?\s*可写/.test(text), `${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`);
+		assert(/不跨(?:调用|下一次)|does not (?:persist across|survive into the next) (?:bash )?call/i.test(text), `${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`);
 	}
 	const design = read("docs/DESIGN.md");
-	assert(design.includes("单条命令") && design.includes("covered()"), "DESIGN 要写清 tmpfs 的单条命令生命周期与 cwd 覆盖例外");
+	assert(
+		(design.includes("single command") || design.includes("单条命令")) && design.includes("covered()"),
+		"DESIGN must spell out the tmpfs single-command lifetime and the cwd coverage exception",
+	);
 });
 
 // worktree 的 node_modules 只是「共享软链」，写入拦截靠 worktree-guard，不是文件系统级只读。
 check("H1：DESIGN 的 worktree node_modules 写明共享软链 + 守卫禁写，不写成只读软链", () => {
 	const design = read("docs/DESIGN.md");
-	const worktreeSection = design.slice(design.indexOf("## 并行写与隔离"));
-	assert(!worktreeSection.includes("只读软链"), "DESIGN 不能把 worktree 的 node_modules 说成「只读软链」（实际是共享软链 + 守卫拦写入）");
-	assert(/共享符号链接|共享软链/.test(worktreeSection), "DESIGN 要写明 node_modules 是逐包/逐 `.bin` 的共享软链");
+	const worktreeSection = design.slice(design.indexOf("## Parallel writes and isolation"));
+	assert(!/read-only symlink/i.test(worktreeSection), "DESIGN 不能把 worktree 的 node_modules 说成「只读软链」（实际是共享软链 + 守卫拦写入）");
+	assert(/shared symlinks?/i.test(worktreeSection), "DESIGN 要写明 node_modules 是逐包/逐 `.bin` 的共享软链");
 	assert(worktreeSection.includes("worktree-guard"), "DESIGN 要写明写入靠 worktree-guard 拦，而非文件系统只读");
 });
 
@@ -245,12 +241,12 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 		assert(readme.includes(word) || read("docs/DESIGN.md").includes(word), `README 或 DESIGN 要提到「${word}」`);
 	}
 	const worktree = read("src/workflow/worktree.ts");
-	assert(worktree.includes("export function createWorktree"), "worktree.ts 应当有 createWorktree");
-	assert(worktree.includes("export function mergeWorktree"), "worktree.ts 应当有 mergeWorktree");
-	assert(worktree.includes('"merge", "--no-ff"'), "合并应当是一次真提交（--no-ff）");
-	assert(readRuntimeBundle().includes("export function replyRoute"), "runtime 应当有 replyRoute");
-	// 草案期「只读命令放行」是文档与代码最容易再次打架的一条（审计就抓过这里）：
-	// 文档写了放行，代码就必须真的有个判定，而且钩子必须真的用它。
+	assert(worktree.includes("export function createWorktree"), "worktree.ts must have createWorktree");
+	assert(worktree.includes("export function mergeWorktree"), "worktree.ts must have mergeWorktree");
+	assert(worktree.includes('"merge", "--no-ff"'), "the merge must be a real commit (--no-ff)");
+	assert(readRuntimeBundle().includes("export function replyRoute"), "runtime must have replyRoute");
+	// Draft-phase "read-only commands pass" is the rule docs and code break most often (an audit caught it):
+	// if docs promise the bypass, the code must really have a verdict and the hook must really use it.
 	const readonly = read("src/workflow/readonly.ts");
 	assert(readonly.includes("export function isReadOnlyCommand"), "readonly.ts 应当有 isReadOnlyCommand");
 	const steward = read("src/extension/steward.ts");
@@ -266,8 +262,8 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	// 注入块示例与默认委派口径：README 与 DESIGN 都不能再写成 <team>/<next> 或旧 XML/talk 门禁。
 	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md"]) {
 		assert(
-			/默认委派|delegate\s+by\s+default/i.test(read(file)),
-			`${file} must state the "delegate by default" principle consistently`,
+			read(file).includes("默认委派") || /delegat\w*[^.]{0,80}by default/i.test(read(file)),
+			`${file} 要统一写清「默认委派」原则`,
 		);
 	}
 	assert(
@@ -277,30 +273,42 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		for (const [rule, pattern] of [
-			["必须组建团队", /必须组建团队|a team must be formed/i],
-			["boss 可以亲自执行", /boss 可以亲自执行|boss may personally/i],
+			["a team must be built", /必须组建团队|a team must be formed|must build (?:and manage )?a team/i],
+			["boss may personally execute", /boss 可以亲自执行|boss may personally/i],
 		]) {
-			assert(pattern.test(text), `${file} 要写清「${rule}」`);
+			assert(pattern.test(text), `${file} must state “${rule}”`);
 		}
 		assert(!/<team>/i.test(text) && !/<next>/i.test(text), `${file} 的注入块示例不能还用 <team>/<next>（代码输出的是 [TEAM]/[BOARD]/[NOW]）`);
 		assert(!/composeMemberContext\(\)/.test(text), `${file} 不能再把旧 XML 去重写成现行注入机制`);
 		assert(!/hire\s*\/\s*talk\s*(?:被硬拦|直接返回|同样被拦|仍然被拦)/.test(text), `${file} 草案期拦截的是 hire / create_task，不是 talk`);
 		assert(/\[NOW\]/.test(text) && /\[TEAM\]/.test(text), `${file} 的注入块示例要写成代码真正的分段`);
 	}
-	for (const word of ["只读命令", "isReadOnlyCommand", "shellGate", "bwrap"]) {
-		assert(readme.includes(word) || read("docs/DESIGN.md").includes(word), `文档要写清草案期 bash 怎么放行（${word}）`);
+	for (const [word, pattern] of [
+		["read-only commands", /只读命令|read-only commands?/i],
+		["isReadOnlyCommand", /isReadOnlyCommand/],
+		["shellGate", /shellGate/],
+		["bwrap", /bwrap/],
+	]) {
+		assert(
+			readme.includes(word) || pattern.test(readme) || read("docs/DESIGN.md").includes(word) || pattern.test(read("docs/DESIGN.md")),
+			`docs must explain how draft-phase bash passes (${word})`,
+		);
 	}
-	// 沙箱是这一条的产品语义：文档必须写明「沙箱装不上就退回严格白名单」，否则降级不被知道。
-	assert(/退回严格白名单|只放行第 1 档|fall back to the strict allowlist/.test(readme), "README 要写清沙箱不可用时的降级");
-	assert(/退回严格白名单|只放行第 1 档/.test(read("docs/DESIGN.md")), "DESIGN 要写清沙箱不可用时的降级");
+	// The sandbox is the product semantics of this check: docs must state "no sandbox → strict allowlist", otherwise the degradation is invisible.
+	assert(/退回严格白名单|只放行第 1 档|fall back to the strict allowlist/.test(readme), "README must state the degradation when the sandbox is unavailable");
+	assert(
+		/(?:退回严格白名单|只放行第 1 档)/.test(read("docs/DESIGN.md")) ||
+			/falls? back to the strict[^.]{0,30}allowlist/i.test(read("docs/DESIGN.md")),
+		"DESIGN must state the degradation when the sandbox is unavailable",
+	);
 	const design = read("docs/DESIGN.md");
-	assert(!/草案确认之前，`write`\/`edit`\/`bash`\/`powershell` 一律被拦/.test(design), "DESIGN 不能再说 bash 一律被拦");
-	// 白名单里有能写文件/执行命令的东西就等于没门（审计打穿过 sed/awk/git config）。
-	assert(!/["']sed["']\.?\s*,?\s*["']awk["']/.test(readonly), "readonly.ts 不能把 sed / awk 当只读命令");
-	// 沙箱与回执通道这两条语义（审计两次抓到的文档漂移）。
-	assert(!/manager 派的回到该主管会话（`pool\.say`/.test(design), "DESIGN 不能再说主管回执走 pool.say（它不触发新一轮）");
-	assert(design.includes("pool.insert"), "DESIGN 要写清主管回执走 pool.insert（followUp 唤醒）");
-	// 并行写：隔离目录必须真的换到成员会话上（审计抓到过只改宿主 Map）。
+	assert(!/草案确认之前，`write`\/`edit`\/`bash`\/`powershell` 一律被拦/.test(design), "DESIGN must no longer say bash is blocked outright");
+	// An allowlist that can write files or run commands is no gate at all (an audit broke through sed/awk/git config).
+	assert(!/["']sed["']\.?\s*,?\s*["']awk["']/.test(readonly), "readonly.ts must not treat sed / awk as read-only commands");
+	// Sandbox and receipt channel semantics (docs drifted here twice, both caught by audits).
+	assert(!/manager 派的回到该主管会话（`pool\.say`/.test(design), "DESIGN must no longer say manager receipts travel over pool.say (it does not start a new turn)");
+	assert(design.includes("pool.insert"), "DESIGN must state that manager receipts use pool.insert (a followUp wake-up)");
+	// Parallel writes: the isolated directory really has to be switched onto the member session (an audit caught a host-Map-only change).
 	const hostSrc = read("src/rack/host.ts");
 	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\), [^)]*\)/.test(hostSrc), "host 要等 rack 确认 cwd 帧");
 	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir 要返回 promise，并把 checkout 锁一并交给 rack");
@@ -381,11 +389,11 @@ check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一�
 	const types = read("src/team/types.ts");
 	const runtime = readRuntimeBundle();
 	for (const [label, pattern] of [
-		["少于 10 人", /fewer than 10/i],
-		["组建团队", /a team must be formed|initial team must be approved/i],
-		["没有时限", /no time limit/i],
-		["同意雇佣 / 拒绝雇佣", /the user to "hire" or "reject"/i],
-		["Esc 暂缓", /Esc postpones/i],
+		["fewer than 10 members", /fewer than 10/i],
+		["team formation", /a team must be formed|initial team must be approved/i],
+		["no time limit", /no time limit/i],
+		["approve hire / reject hire", /the user to "hire" or "reject"/i],
+		["Esc postpones", /Esc postpones/i],
 	]) {
 		assert(pattern.test(readme), `README 要提到「${label}」`);
 	}
@@ -444,8 +452,9 @@ check("结案表：21 项齐全，且点名的断言都真实存在", () => {
 	}
 });
 
-// 部门：只有 boss 能建部、建部必须带部长、成员归属跨任务保存、直属 boss 这个概念要在文档里成立。
-check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss」", () => {
+// Departments: only the boss creates them, a new department needs a manager, membership survives across tasks,
+// and the "direct to the boss" notion has to hold in docs.
+check("Departments: README / DESIGN / prompts state the department-creation rules and “direct to the boss” membership", () => {
 	const readme = read("README.md");
 	const design = read("docs/DESIGN.md");
 	const boss = read("src/prompts/boss.md");
@@ -453,16 +462,16 @@ check("部门：README / DESIGN / 提示词写清建部规则与「直属 boss�
 	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
 		assert(text.includes("/steward dept"), `${label} 要写 /steward dept 的用法`);
 		assert(
-			text.includes("直属 boss") || text.includes("boss 直属") || /direct to the boss/i.test(text),
-			`${label} 要写「直属 boss」这个归属`,
+			text.includes("直属 boss") || text.includes("boss 直属") || /direct(?:ly)? (?:to|under)(?: the)? boss/i.test(text),
+			`${label} must document the “direct to the boss” membership`,
 		);
 	}
-	assert(/建部必须带部长|建部要有部长|must be created with a manager/i.test(`${readme}${design}`), "要说明建部必须带部长");
+	assert(/建部必须带部长|建部要有部长|must be created with a manager/.test(`${readme}${design}`) || /already on duty as its manager/i.test(design), "要说明建部必须带部长");
 	assert(`${boss}\n${bossStaffing}`.includes('dept({ action: "create"'), "boss 控制提示词或建制指引要告诉它怎么用 dept 工具建部");
 	// general 不再是兜底部门：只有当作文档说明「已迁移」时才能出现。
 	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
 	assert(generalUses > 0, "要说明老数据里的 general 已迁移（否则用户会以为还在用）");
-	assert(/迁移|迁成|不再|migrated/i.test(`${readme}${design}`), "general 要出现在「已迁移」的语境里");
+	assert(/迁移|迁成|不再|migrat/i.test(`${readme}${design}`), "general 要出现在「已迁移」的语境里");
 });
 
 // 命名约束：部门是常驻编制，示例必须用职能名。旧帮助曾示范「core / eng / cache / AI Infra」，
@@ -545,7 +554,11 @@ check("交接：文档写清部长空缺期间的消息落盘与补任交付", (
 	assert(/补任后按到达顺序交给新部长|handed to the new manager in arrival order/i.test(readme), "README 要写补任后按序交付");
 	const design = read("docs/DESIGN.md");
 	assert(/handover\.ts/.test(design), "DESIGN 要指到 handover.ts");
-	assert(design.includes("acknowledgeHandover()") && design.includes("投递失败可重试"), "DESIGN 要写清交接确认与重试");
+	assert(
+		design.includes("acknowledgeHandover()") &&
+			(design.includes("投递失败可重试") || /failed[^.]{0,40}retr(?:y|ies|ied)|retries (?:the )?handover/i.test(design)),
+		"DESIGN must spell out handover acknowledgement and retry",
+	);
 	const handover = read("src/workflow/handover.ts");
 	for (const symbol of ["loadHandover", "vacate", "push", "readHandover", "acknowledgeHandover", "backlog", "renderHandover"]) {
 		assert(handover.includes(`export function ${symbol}(`), `handover.ts 缺 ${symbol}`);
@@ -560,14 +573,17 @@ check("交接：文档写清部长空缺期间的消息落盘与补任交付", (
 check("界面：不画整屏框、不接管页脚，状态条写清对话对象/人数/运行数", () => {
 	const tui = read("src/tui/ui.ts");
 	const frame = read("src/tui/frame.ts");
-	assert(!/class StewardFooter/.test(tui), "StewardFooter 已移除：接管 footer 会盖住 pi 原生页脚");
-	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "Steward 面板只放在编辑器上方");
-	assert(!/tui\.showOverlay\(/.test(frame), "整屏 overlay 已移除（上沿/两侧竖线）");
-	assert(/export function segLine\(/.test(frame) && /segLine\(/.test(tui), "状态条要靠 frame.ts 的 segLine() 按显示列排版");
-	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "窄终端宽度与计划框行数上限要有定义");
-	assert(/对话对象/.test(tui) && /运行/.test(tui), "状态条要写清对话对象与运行数");
-	assert(/Pi 原生页脚|pi 自己的页脚|pi's own footer/i.test(readme), "README 要说明页脚必须可见");
-	assert(read("docs/DESIGN.md").includes("不接管页脚"), "DESIGN 要说明为什么不接管页脚");
+	assert(!/class StewardFooter/.test(tui), "StewardFooter is gone: taking over the footer would cover pi's native footer");
+	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "the Steward panel only sits above the editor");
+	assert(!/tui\.showOverlay\(/.test(frame), "the full-screen overlay is gone (top bar / side rules)");
+	assert(/export function segLine\(/.test(frame) && /segLine\(/.test(tui), "the status bar must be laid out by display columns through frame.ts segLine()");
+	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "the narrow-terminal width and the plan-box row cap must be defined");
+	assert(/对话对象/.test(tui) && /运行/.test(tui), "the status bar must state the interlocutor and the running count");
+	assert(/Pi 原生页脚|pi 自己的页脚|pi's own footer/i.test(readme), "README must state that the footer stays visible");
+	assert(
+		read("docs/DESIGN.md").includes("不接管页脚") || /footer takeover/i.test(read("docs/DESIGN.md")),
+		"DESIGN must explain why the footer is not taken over",
+	);
 	const e2e = read("scripts/e2e-tui.py");
 	assert(e2e.includes("不再画整屏粗框") && e2e.includes("窄窗口"), "e2e 要实测「没有粗框」与窄窗口");
 });
@@ -584,37 +600,41 @@ check("暂离召回：归档内容、30 分钟窗口与合并写反向记号都�
 	}
 	assert(/RECALL_WINDOW_MS/.test(team), "召回窗口常量要在");
 	const design = read("docs/DESIGN.md");
-	assert(design.includes("暂离、解散与召回"), "DESIGN 要有暂离召回一节");
-	assert(design.includes("revived") && design.includes("dissolvedDep"), "DESIGN 要写清合并写的反向记号");
-	assert(readme.includes("/steward recall"), "README 要写召回命令");
-	assert(/30 分钟|within 30 minutes/i.test(readme), "README 要写 30 分钟窗口");
-	assert(readme.includes("archive/"), "README 要写归档目录");
+	assert(
+		design.includes("暂离、解散与召回") || /Suspension, dissolution/i.test(design),
+		"DESIGN must have a furlough/recall section",
+	);
+	assert(design.includes("revived") && design.includes("dissolvedDep"), "DESIGN must spell out the reverse markers of merged writes");
+	assert(readme.includes("/steward recall"), "README must document the recall command");
+	assert(/30 分钟|within 30 minutes/i.test(readme), "README must document the 30-minute window");
+	assert(readme.includes("archive/"), "README must document the archive directory");
 });
 
-// 单独召回 vs 整部门召回：两条路径的部门语义必须写在文档里，而且不能互相矛盾。
-check("召回：单独召回时原部门未恢复即直属 boss", () => {
+// Solo recall vs whole-department recall: both paths' department semantics must be documented and must not contradict each other.
+check("Recall: a solo recall leaves the member direct to the boss when the original department is not restored", () => {
 	const team = read("src/team/team.ts");
 	assert(/直属 boss/.test(team) || /member\.department = ""/.test(team), "restoreMember 要能把归属清成直属 boss");
 	const runtime = readRuntimeBundle();
-	assert(/if \(options\.department\) \{[\s\S]{0,400}?disk\.departments\.push\(/.test(runtime), "只有整部门召回才先把部门壳子立起来");
-	assert(/restoreMember\(disk, entry\)/.test(runtime), "人还是逐个 restoreMember 放回去");
-	assert(/原部门未恢复，现在直属 boss/.test(runtime), "召回结论要说清直属 boss");
-	// Phase 5 把模型侧文案切成英文（head），中文只留 headZh；英文生产文案必须同样说清「直属 boss」。
+	assert(/if \(options\.department\) \{[\s\S]{0,400}?disk\.departments\.push\(/.test(runtime), "only a whole-department recall creates the department shell first");
+	assert(/restoreMember\(disk, entry\)/.test(runtime), "members still come back one by one through restoreMember");
+	assert(/原部门未恢复，现在直属 boss/.test(runtime), "the recall conclusion must state direct-to-boss");
+	// Phase 5 switched the model-side wording to English (head), keeping Chinese only in headZh; the English production
+	// wording must say "direct to the boss" just the same.
 	assert(
 		/original department not restored, now boss direct/.test(runtime),
 		"召回英文生产文案要说清直属 boss（original department not restored, now boss direct）",
 	);
-	assert(/原部门已解散的话，人回「直属 boss」|original department was dissolved[^\n]*direct to boss/i.test(readme), "README 要写这条规则");
-	assert(read("docs/DESIGN.md").includes("直属 boss"), "DESIGN 要写这条规则");
-	// 整部门召回的恢复顺序与「召回即复任」的交接，都是审计踩出来过的坑，机制必须写在 DESIGN 里。
-	const design = read("docs/DESIGN.md");
-	assert(design.includes("部长先") || design.includes("部长先、"), "DESIGN 要写整部门召回按部长优先恢复");
-	assert(design.includes("召回即复任"), "DESIGN 要写召回部长时当场交接积压");
-	// 文档已英文化：召回部长也会交接（appointment/recall/restore 三个入口都重试 handover），语义等价且更严。
+	assert(/原部门已解散的话，人回「直属 boss」|original department was dissolved[^\n]*direct to boss/i.test(readme), "README must document this rule");
 	assert(
-		/on appointment, recall and restore[^.]*retries the handover/.test(read("src/workflow/AGENTS.md")),
-		"workflow AGENTS.md 要写召回部长也会交接",
+		/(?:直属 boss|boss direct|directly under boss|direct to the boss)/.test(read("docs/DESIGN.md")),
+		"DESIGN must document this rule",
 	);
+	// The restore order of a whole-department recall and the "recall = reappointment" handover were both found by audits;
+	// the mechanism must be written in DESIGN.
+	const design = read("docs/DESIGN.md");
+	assert(design.includes("部长先") || design.includes("部长先、") || /manager first/i.test(design), "DESIGN 要写整部门召回按部长优先恢复");
+	assert(design.includes("召回即复任") || /recall[^.]{0,40}reinstatement/i.test(design), "DESIGN 要写召回部长时当场交接积压");
+	assert(/补任、召回|on appointment, recall and restore[^.\n]{0,80}retries the handover/i.test(read("src/workflow/AGENTS.md")), "workflow AGENTS.md 要写召回部长也会交接");
 	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md 要写部长索引从成员表推回来");
 	assert(runtime.includes("const delivered = await this.deliverHandover(dept.name)"), "召回复任时要重试交接");
 });
@@ -712,7 +732,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 //「派活关系 / 等待关系」等正常表述，也不把文档检查绑到生产代码的具体语法。
 check("view：任务面板四页签键位表与 README 计划入口一致", () => {
 	const viewDoc = read("docs/VIEW.md");
-	const tabs = ["任务树", "等待树", "计划", "历史树"];
+	const tabs = ["Tasks", "Waiting", "Plans", "History"];
 	const rows = viewDoc.split("\n").filter((line) => line.trimStart().startsWith("| `"));
 	const row = (key) => rows.find((line) => line.trimStart().startsWith(`| \`${key}\` |`));
 	const violations = [];
@@ -729,14 +749,14 @@ check("view：任务面板四页签键位表与 README 计划入口一致", () =
 	const arrowsRow = row("←` / `→");
 	if (!arrowsRow) violations.push("缺少 `←` / `→` 行");
 	else {
-		if (!arrowsRow.includes("四页签")) violations.push("←/→ 行未写四页签");
+		if (!/four tabs|四页签/.test(arrowsRow)) violations.push("←/→ 行未写 four tabs");
 		for (const tab of tabs) if (!arrowsRow.includes(tab)) violations.push(`←/→ 行缺少 ${tab}`);
 	}
 	const pRow = row("p");
-	if (!pRow || !pRow.includes("[3] 计划")) violations.push("p 行未指向 [3] 计划");
+	if (!pRow || !(pRow.includes("[3] Plans") || pRow.includes("[3] 计划"))) violations.push("p 行未指向 [3] Plans");
 	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
-		violations.push("键位表不得再列已删除的空格关系连线");
-	assert(violations.length === 0, `docs/VIEW.md 键位表与四页签契约不符：${violations.join("；")}`);
+		violations.push("the key table must not still list the removed space-key relationship lines");
+	assert(violations.length === 0, `docs/VIEW.md key table does not match the four-tab contract: ${violations.join("; ")}`);
 
 	const planLines = readme
 		.split("\n")
