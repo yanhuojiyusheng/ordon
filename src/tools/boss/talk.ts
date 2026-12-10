@@ -6,19 +6,19 @@ import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "[必填] 接收人（团队成员的 name 或 codename；不可填 \"boss\"）" }),
+	target: Type.String({ minLength: 1, description: "[required] Recipient (a team member's name or codename; \"boss\" is not allowed)" }),
 	text: Type.String({
 		minLength: 1,
-		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
+		description: `[required] Short message, in-flight correction, or blocking single-point clarification (≤ ${TALK_MAX_CHARS} chars; no code snippets or raw logs, no politeness receipts such as "got it"/"ok")`,
 	}),
 	taskId: Type.Optional(
 		Type.String({
-			description: "[选填] 仅作上下文标注关联的 taskId（关联己方或对方任务，通用沟通可省略；纯沟通不会重激活工单或重挂 worktree，打回返工请用 rework_task）",
+			description: "[optional] taskId only as a context annotation (links to your own or the recipient's task; omit for general communication; pure communication never reactivates a task or re-attaches a worktree, use rework_task to send work back)",
 		}),
 	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
-			description: "[选填] 紧急越级开关：默认禁止绕过在任部长直接对话部门成员或子部门；仅在部长失联或紧急止损时显式设为 true",
+			description: "[optional] Emergency bypass switch: by default you may not bypass the sitting manager to talk directly to a department's members or a sub-department; set true explicitly only when the manager is unreachable or for emergency damage control",
 		}),
 	),
 });
@@ -33,8 +33,8 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Talk",
 		exposure: "model-only",
 		description:
-			`向团队成员发送纯沟通消息（在途纠偏、验收前事实核实或阻断性单点澄清，限 ${TALK_MAX_CHARS} 字内；绝不改动工单状态、不重激活 pending_review 也不重挂 worktree）。打回返工请调 rework_task，查实时进展调 get_task，新派工单调 create_task。`,
-		promptSnippet: `向直属人员发送纯沟通纠偏或事实核实（限 ${TALK_MAX_CHARS} 字，不动工单状态）。`,
+			`Send a pure-communication message to a team member (in-flight correction, pre-acceptance fact-check, or blocking single-point clarification, ≤ ${TALK_MAX_CHARS} chars; never changes task state, never reactivates pending_review, never re-attaches a worktree). Reach covers direct reports, sitting managers, direct sub-department managers, and sibling managers, subject to the direct-command gate. Use rework_task to send work back, get_task for live progress, and create_task to dispatch new work.`,
+		promptSnippet: `Send a direct report a pure-communication correction or fact-check (≤ ${TALK_MAX_CHARS} chars, no task-state changes).`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {

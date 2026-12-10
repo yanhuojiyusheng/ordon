@@ -10,37 +10,37 @@ const parameters = Type.Object({
 		Type.Literal("drop"),
 		Type.Literal("prune"),
 	], {
-		description: "list 查看列表；show 查看 diff；merge 合并回本地基线分支（不主动 push）；drop 丢弃改动并清理；prune 安全清理失效/空/已合并 worktree 及已合入孤儿分支",
+		description: "list shows the list; show shows the diff; merge merges back into the local base branch (never pushes); drop discards changes and cleans up; prune safely cleans up invalid/empty/merged worktrees and merged orphan branches",
 	}),
-	taskId: Type.Optional(Type.String({ description: "目标任务编号 taskId（show / merge / drop 必填）" })),
+	taskId: Type.Optional(Type.String({ description: "Target task id (required for show / merge / drop)" })),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
-			description: "仅 merge 可选：合入根主分支默认 squash（压缩为 1 条干净单亲线性提交）；合入嵌套部门主分支固定 no-ff 保基线。需在根分支保留拓扑时显式传 no-ff；对嵌套目标传 squash 会在任何 Git 变更前被拒绝",
+			description: "Optional, merge only: merging into the root main branch defaults to squash (compressed into 1 clean single-parent linear commit); merging into a nested department main branch is fixed to no-ff to preserve the baseline. Pass no-ff explicitly to keep topology on the root branch; passing squash for a nested target is rejected before any Git change",
 		}),
 	),
 	message: Type.Optional(
 		Type.String({
-			description: "仅 merge 可选：自定义根主分支合入提交信息（如 \"fix(lock): ...\"；省略时自动取任务 title）",
+			description: "Optional, merge only: custom merge commit message for the root main branch (e.g. \"fix(lock): ...\"; defaults to the task title when omitted)",
 		}),
 	),
 	force: Type.Optional(
 		Type.Boolean({
-			description: "仅 drop 可选：设为 true 才允许强制丢弃仍含未提交改动或未合入提交的 worktree（默认 false，安全拦截有效成果）",
+			description: "Optional, drop only: set true to allow force-discarding a worktree that still holds uncommitted changes or unmerged commits (default false, safely blocking valid work)",
 		}),
 	),
 	includeSquashed: Type.Optional(
 		Type.Boolean({
-			description: "仅 prune 可选：设为 true 时连同清理经 git cherry 确认非空净改动已 squash 合入 HEAD 的孤儿临时分支（默认 false）",
+			description: "Optional, prune only: set true to also clean up orphan temporary branches whose non-empty net changes git cherry confirms were already squash-merged into HEAD (default false)",
 		}),
 	),
 	allTeams: Type.Optional(
 		Type.Boolean({
-			description: "仅 prune 可选：设为 true 时扫描全部 steward 团队分支前缀（仍跳过任意活动 worktree 检出或未合入分支；默认 false 仅当前团队与已注销团队）",
+			description: "Optional, prune only: set true to scan every steward team branch prefix (still skipping worktrees checked out by any active task and unmerged branches; default false covers only the current and retired teams)",
 		}),
 	),
 	dryRun: Type.Optional(
 		Type.Boolean({
-			description: "仅 prune 可选：设为 true 时仅预览将清理与保留的 worktree/分支，不执行删除",
+			description: "Optional, prune only: set true to only preview the worktrees/branches that would be pruned or kept, without deleting anything",
 		}),
 	),
 });
@@ -52,8 +52,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"受控管理并行写任务与一级部门主分支的隔离 git worktree：list 查看列表，show 看 diff，merge 合并回本地基线分支并清理（根主分支默认 squash 为单条干净线性提交，嵌套部门主分支默认 no-ff 保基线，不主动 git push），drop 丢弃改动，prune 安全清理失效 worktree 与已合入孤儿分支。",
-		promptSnippet: "查看、合并（根默认 squash、嵌套部门默认 no-ff）、丢弃或清理隔离 git worktree。",
+			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show shows the diff, merge merges back into the local base branch and cleans up (the root main branch defaults to squash into a single clean linear commit, nested department main branches default to no-ff to preserve the baseline, never git push), drop discards changes, prune safely cleans invalid worktrees and merged orphan branches.",
+		promptSnippet: "View, merge (root defaults to squash, nested departments to no-ff), drop, or prune isolated git worktrees.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

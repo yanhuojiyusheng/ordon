@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	reason: Type.Optional(Type.String({ description: "暂停原因（可选）" })),
+	reason: Type.Optional(Type.String({ description: "Pause reason (optional)" })),
 });
 
 export function createPauseTool(
@@ -16,7 +16,7 @@ export function createPauseTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle。后续调用 resume 恢复原工作成员。",
+			"Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			onPause?.();

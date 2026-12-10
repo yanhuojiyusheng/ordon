@@ -16,7 +16,7 @@ const stepSchema = Type.Object({
 	title: Type.String({
 		minLength: 1,
 		maxLength: PLAN_STEP_TITLE_MAX_CHARS,
-		description: `[必填] 单步简短动宾短句（≤ ${PLAN_STEP_TITLE_MAX_CHARS} 字，勿写序号、代码与长命令）`,
+		description: `[required] One short verb-object phrase (≤ ${PLAN_STEP_TITLE_MAX_CHARS} chars; no numbering, code, or long commands)`,
 	}),
 	status: Type.Union(
 		[
@@ -26,7 +26,7 @@ const stepSchema = Type.Object({
 			Type.Literal("completed"),
 		],
 		{
-			description: "[必填] 步骤状态：pending / in_progress（最多 1 项）/ done",
+			description: "[required] Step status: pending / in_progress (at most 1) / done",
 		},
 	),
 });
@@ -35,17 +35,17 @@ const parameters = Type.Object({
 	note: Type.Optional(
 		Type.String({
 			maxLength: PLAN_NOTE_MAX_CHARS,
-			description: `[选填] 仅在调整计划结构或发现关键新事实时用一句话说明原因（≤ ${PLAN_NOTE_MAX_CHARS} 字，禁换行）；常规勾选步骤时留空`,
+			description: `[optional] A one-line reason only when restructuring the plan or discovering a key new fact (≤ ${PLAN_NOTE_MAX_CHARS} chars, no newlines); leave empty for routine step ticking`,
 		}),
 	),
 	taskId: Type.Optional(
 		Type.String({
-			description: "[选填] 同时持有多条活跃根任务时显式指定目标 taskId；单根任务省略即可",
+			description: "[optional] Explicit target taskId when several active root tasks are in flight; omit for a single root task",
 		}),
 	),
 	steps: Type.Array(stepSchema, {
 		maxItems: PLAN_MAX_STEPS,
-		description: `[必填] ${PLAN_MIN_STEPS}～${PLAN_MAX_STEPS} 步全量覆盖列表（传 [] 清空）；保留已 done 步骤，琐碎或单步任务严禁调用`,
+		description: `[required] Full-coverage list of ${PLAN_MIN_STEPS}–${PLAN_MAX_STEPS} steps ([] clears it); keep steps already done; never call this for trivial or single-step work`,
 	}),
 });
 
@@ -62,8 +62,8 @@ export function createPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"为自身根任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块；多根任务可传 taskId）。1～2 步或琐碎工作禁调。",
-		promptSnippet: "为自身根任务维护 2～8 步三态清单（1～2 步禁调，不重锚状态块）。",
+			"Maintain a 2–8 step three-state personal checklist for your own root task (full coverage, no popups, no state-block re-anchoring; pass taskId for multiple root tasks). Never call this for 1–2 steps or trivial work.",
+		promptSnippet: "Maintain a 2–8 step three-state checklist for your own root task (never for 1–2 steps, no state-block re-anchoring).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
