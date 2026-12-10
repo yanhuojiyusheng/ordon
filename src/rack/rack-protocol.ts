@@ -270,6 +270,7 @@ export type RackEvent =
 	| { kind: "request_start"; generation?: number }
 	| { kind: "request_end"; generation?: number }
 	| { kind: "tool_start"; tool: string; args?: unknown; generation?: number }
+	| { kind: "tool_update"; tool: string; generation?: number }
 	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
@@ -368,6 +369,7 @@ const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
 	"request_start",
 	"request_end",
 	"tool_start",
+	"tool_update",
 	"tool_end",
 	"agent_start",
 	"agent_end",

@@ -1290,6 +1290,7 @@ const ACTIVITY_EVENTS = new Set([
 	"request_end",
 	"text_delta",
 	"tool_start",
+	"tool_update",
 	"tool_end",
 	"agent_end",
 ]);

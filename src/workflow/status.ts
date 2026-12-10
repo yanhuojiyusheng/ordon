@@ -1007,6 +1007,11 @@ export class StatusTracker {
 				this.recordActivity(status, now);
 				break;
 			}
+			case "tool_update": {
+				// Tool streaming heartbeat: refresh liveness timestamp without bumping revision (zero prompt-cache impact).
+				status.lastEventAt = now;
+				break;
+			}
 			case "tool_end": {
 				const running = Math.max(0, (this.activeTools.get(name) ?? 1) - 1);
 				this.activeTools.set(name, running);

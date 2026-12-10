@@ -592,6 +592,10 @@ function armWait(entry: SessionEntry): void {
 	wait.timer.unref();
 }
 
+/** Minimum interval between `tool_update` heartbeats forwarded to the foreground while a long-running tool streams output. */
+const TOOL_UPDATE_HEARTBEAT_MS = 5_000;
+const lastToolUpdateHeartbeat = new Map<string, number>();
+
 /** Trim pi session events down to the minimal set the foreground needs, avoiding event floods. */
 function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const record = event as Record<string, unknown>;
@@ -661,6 +665,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "tool_execution_start") {
+		lastToolUpdateHeartbeat.set(name, Date.now());
 		send({
 			type: "event",
 			name,
@@ -668,7 +673,21 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		});
 		return;
 	}
+	if (kind === "tool_execution_update") {
+		const now = Date.now();
+		const prev = lastToolUpdateHeartbeat.get(name) ?? 0;
+		if (now - prev >= TOOL_UPDATE_HEARTBEAT_MS) {
+			lastToolUpdateHeartbeat.set(name, now);
+			send({
+				type: "event",
+				name,
+				event: stamp({ kind: "tool_update", tool: String(record.toolName ?? "?") }),
+			});
+		}
+		return;
+	}
 	if (kind === "tool_execution_end") {
+		lastToolUpdateHeartbeat.delete(name);
 		send({
 			type: "event",
 			name,
@@ -677,6 +696,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
+		lastToolUpdateHeartbeat.delete(name);
 		// An exceptional/interrupted ending may come without turn_end, so a member must never be stuck as "online" forever.
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);

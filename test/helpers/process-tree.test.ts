@@ -53,10 +53,10 @@ it("process-tree helper：按父子图找齐直接子进程与孙进程，并由
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-pt-"));
 	const pidFile = join(dir, "grandchild.pid");
-	const shell = spawn("sh", ["-c", 'sleep 5 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
+	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	const shellPid = shell.pid ?? 0;
 	try {
-		expect(await waitForFile(pidFile, 5_000), `孙进程 pid 未落盘，无法验证后代枚举：${pidFile}`).toBeTruthy();
+		expect(await waitForFile(pidFile, 10_000), `孙进程 pid 未落盘，无法验证后代枚举：${pidFile}`).toBeTruthy();
 		const raw = readFileSync(pidFile, "utf8");
 		const grandchildPid = Number(raw.trim());
 		expect(
@@ -73,9 +73,9 @@ it("process-tree helper：按父子图找齐直接子进程与孙进程，并由
 			`孙进程 ${grandchildPid} 应出现在后代树中：${descendants.join(",")}`,
 		).toBeTruthy();
 		killDescendantTree(process.pid);
-		expect(await waitGone(grandchildPid, 5_000), `孙进程 ${grandchildPid} 应被由深到浅的 SIGKILL 收掉`).toBeTruthy();
+		expect(await waitGone(grandchildPid, 10_000), `孙进程 ${grandchildPid} 应被由深到浅的 SIGKILL 收掉`).toBeTruthy();
 		expect(
-			await waitGone(shellPid, 5_000),
+			await waitGone(shellPid, 10_000),
 			`中间层 sh ${shellPid} 也应被收掉（否则后代会被 init 收养）`,
 		).toBeTruthy();
 	} finally {
@@ -105,7 +105,7 @@ it("process-tree helper：ps 模式下能枚举活子进程且不把自己拉起
 		`无后台子进程时 ps 模式应返回空数组，不得把刚退出的 ps 自身记为后代：${empty.join(",")}`,
 	).toBeTruthy();
 	// Positive check: really spawn a live child process, proving the ps command did succeed and did exclude its own pid (so a ps failure returning an empty array cannot fake a green).
-	const child = spawn("sleep", ["5"], { stdio: "ignore" });
+	const child = spawn("sleep", ["30"], { stdio: "ignore" });
 	const childPid = child.pid ?? 0;
 	try {
 		expect(Number.isSafeInteger(childPid) && childPid > 0, "应拉起活子进程").toBeTruthy();
@@ -120,6 +120,6 @@ it("process-tree helper：ps 模式下能枚举活子进程且不把自己拉起
 		} catch {
 			// Already exited.
 		}
-		await waitGone(childPid, 3_000);
+		await waitGone(childPid, 10_000);
 	}
 });

@@ -10,7 +10,9 @@ import registerSteward from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { ENV_HINT_BUILD } from "../../src/rack/host.ts";
-import { memberLanguageOf, memberRpcTimeoutReply, resolveConfiguredModelForMember } from "../../src/rack/rack-protocol.ts";
+import { isRackEvent, memberLanguageOf, memberRpcTimeoutReply, resolveConfiguredModelForMember } from "../../src/rack/rack-protocol.ts";
+import { DEFAULT_CONFIG } from "../../src/team/types.ts";
+import { StatusTracker } from "../../src/workflow/status.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { dispatchMemberRequest } from "../../src/tools/member/request.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
@@ -33,6 +35,8 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 // cannot start, started then SIGKILLed, and an explicit shutdown.
 const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/** Generous handshake budget for spawning real Node child processes under heavy host CPU load (resolves immediately on reply). */
+const RACK_HANDSHAKE_MS = 20_000;
 
 /** The result of `Array.find` must be readable directly: a missing one means the fixture never reached the expected branch, and blowing up exposes it earlier than an assertion. */
 const must = <T>(value: T | undefined, what: string): T => {
@@ -160,7 +164,7 @@ it("rack-routing：spawn 失败之后把 cwd 修好，下一次派活能重新�
 		mkdirSync(dir, { recursive: true });
 		const crashedBefore = crashes.length;
 		// `isUp` alone is not enough: only a real reply from the child counts as "really alive".
-		const hello = await rack.send({ type: "hello" }, 8000);
+		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(typeof hello.pid, `修好 cwd 后 hello 应回真实 pid：${JSON.stringify(hello)}`).toBe("number");
 		await sleep(300);
 		expect(crashes.length, `成功拉起后不该再报下线：${crashes.length - crashedBefore} 次多余`).toBe(crashedBefore);
@@ -179,15 +183,15 @@ it("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并重拉（e
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
-		void rack.send({ type: "hello" }, 8000).catch(() => undefined);
-		expect(await until(() => rack.isUp, 8000), "rack 子进程应当能正常拉起").toBeTruthy();
+		void rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch(() => undefined);
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "rack 子进程应当能正常拉起").toBeTruthy();
 		const pool = rack;
 		childOf(pool).kill("SIGKILL");
 		expect(await until(() => crashes.length > 0, 4000), "被杀后要报下线").toBeTruthy();
 		await sleep(300);
 		expect(crashes.length, `exit 与 close 都会送达，但只该结算一次：实际 ${crashes.length} 次`).toBe(1);
 		expect(crashes[0]?.includes("signal=SIGKILL"), `下线原因要带上信号：${crashes[0]}`).toBeTruthy();
-		expect(await until(() => rack.isUp, 8000), "第一次崩溃应当立刻重拉，不等退避").toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "第一次崩溃应当立刻重拉，不等退避").toBeTruthy();
 		expect(scope.entries("rack-exit").length, "正常退出的崩溃日志也只该写一条").toBe(1);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
@@ -233,15 +237,15 @@ it("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再�
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		void rack.send({ type: "hello" }, 500).catch(() => undefined);
-		expect(await until(() => rack.isUp, 8000), "探针 rack 应当能拉起").toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "探针 rack 应当能拉起").toBeTruthy();
 		const pidFile = `${heartbeat}.pid`;
-		expect(await until(() => existsSync(pidFile) && existsSync(heartbeat), 8000), "孙进程应当写出 pid 与心跳").toBeTruthy();
+		expect(await until(() => existsSync(pidFile) && existsSync(heartbeat), RACK_HANDSHAKE_MS), "孙进程应当写出 pid 与心跳").toBeTruthy();
 		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
 		expect(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 非法：${grandchildPid}`).toBeTruthy();
 		await sleep(300);
 		// Kill only the leader (not the process group): the old implementation settled without a group kill, so the grandchild kept writing to the same worktree.
 		childOf(rack).kill("SIGKILL");
-		expect(await until(() => crashes.length > 0, 8000), "leader 应当先退出并结算一次").toBeTruthy();
+		expect(await until(() => crashes.length > 0, RACK_HANDSHAKE_MS), "leader 应当先退出并结算一次").toBeTruthy();
 		const before = readFileSync(heartbeat, "utf8").length;
 		await sleep(800);
 		const after = existsSync(heartbeat) ? readFileSync(heartbeat, "utf8").length : 0;
@@ -270,7 +274,7 @@ it("rack-routing：进程已在跑时收到的 error 不冒充 spawn 失败，�
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
-		const hello = await rack.send({ type: "hello" }, 8000);
+		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(typeof hello.pid, "rack 应当先正常起来").toBe("number");
 		// An error carrying a pid (a failed kill, say) is not "never started", so it must not rewrite the settlement reason.
 		childOf(rack).emit?.("error", new Error("boom-while-running"));
@@ -309,7 +313,7 @@ it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接
 		return originalSend(cmd, timeoutMs);
 	};
 	try {
-		const hello = await rack.send({ type: "hello" }, 8000);
+		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(typeof hello.pid, `rack 应当先正常起来：${JSON.stringify(hello)}`).toBe("number");
 		const pool = rack;
 		// Lao Chen's site: the rack's cwd is renamed -> SIGKILL -> the first respawn hits ENOENT -> then the directory is renamed back.
@@ -320,7 +324,7 @@ it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接
 		// Key: the generation whose spawn failed never spawned anyone, so an empty roster must not overwrite "members not yet reattached".
 		expect(rackState(pool).pendingRecover.has("w1"), "重拉遇 spawn 失败后，待恢复名单不能被清空").toBeTruthy();
 		renameSync(moved, dir);
-		const again = await rack.send({ type: "hello" }, 8000);
+		const again = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(typeof again.pid, `cwd 恢复后 hello 应正常：${JSON.stringify(again)}`).toBe("number");
 		expect(await until(() => sent.some((frame) => frame.type === "spawn" && frame.name === "w1"), 5000), `恢复后必须重放 w1 的会话，否则成员停在「进程活了、会话没了」：${JSON.stringify(sent.slice(-6))}`).toBeTruthy();
 	} finally {
@@ -339,8 +343,8 @@ it("rack-routing：主动 shutdown 不报崩溃、也不重拉", async () => {
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
-		void rack.send({ type: "hello" }, 8000).catch(() => undefined);
-		expect(await until(() => rack.isUp, 8000), "rack 子进程应当能正常拉起").toBeTruthy();
+		void rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch(() => undefined);
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "rack 子进程应当能正常拉起").toBeTruthy();
 		await rack.shutdown();
 		await sleep(300);
 		expect(crashes.length, `主动关闭不算崩溃：实际报了 ${crashes.length} 次`).toBe(0);
@@ -465,7 +469,7 @@ it("rack-routing：父进程仅禁用 strip-types 时子进程仍能 hello（能
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-parent-flag", dir);
 	try {
-		const hello = await rack.send({ type: "hello" }, 8000);
+		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(typeof hello.pid, `子进程显式启用擦除后必须能起来：${JSON.stringify(hello)}`).toBe("number");
 	} finally {
 		await rack.shutdown().catch(() => undefined);
@@ -509,7 +513,7 @@ it("rack-routing：预检放行后子进程报 ERR_NO_TYPESCRIPT，只结算一�
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
-		const error = await rack.send({ type: "hello" }, 8000).catch((err) => err as Error);
+		const error = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch((err) => err as Error);
 		const hint = typeScriptEnvironmentHint();
 		expect(error instanceof Error, `子进程报错后 send 必须 reject：${error}`).toBeTruthy();
 		expect((error as Error).message.includes(hint), `首次失败就要带可操作修法：${(error as Error).message}`).toBeTruthy();
@@ -572,10 +576,10 @@ it("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」�
 			if (crashes.length >= 3) void rack.shutdown().catch(() => undefined);
 		});
 		try {
-			const error = await rack.send({ type: "hello" }, 8000).catch((err) => err as Error);
+			const error = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch((err) => err as Error);
 			expect(error instanceof Error, `${label}：子进程报普通错误后 send 必须 reject：${error}`).toBeTruthy();
 			expect(!(error as Error).message.includes(hint), `${label}：普通错误不得带环境不兼容修法：${(error as Error).message}`).toBeTruthy();
-			expect(await until(() => crashes.length >= 2, 8000), `${label}：必须照常重拉（实测 ${crashes.length} 次崩溃）`).toBeTruthy();
+			expect(await until(() => crashes.length >= 2, RACK_HANDSHAKE_MS), `${label}：必须照常重拉（实测 ${crashes.length} 次崩溃）`).toBeTruthy();
 			expect(rackState(rack).environmentFailure, `${label}：普通错误不得被标成环境不兼容：${rackState(rack).environmentFailure}`).toBe(undefined);
 			expect(crashes.every((reason) => !reason.includes("无法启动")), `${label}：崩溃原因不得写成环境不兼容：${JSON.stringify(crashes.slice(0, 2))}`).toBeTruthy();
 			expect(scope.entries("rack-exit").length, `${label}：每次崩溃都该有 rack-exit 日志：${scope.entries("rack-exit").length} 条`).toBeGreaterThanOrEqual(2);
@@ -757,7 +761,7 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-corrupt", dir);
 	try {
-		const hello = await rack.send({ type: "hello" }, 8000);
+		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		expect(hello.envClean, `真实 rack 子进程启动后必须立即从 process.env 清除 PI_STEWARD_IN_RACK：${JSON.stringify(hello)}`).toBe(true);
 		rackState(rack).handleLine("not-valid-json-from-rogue-extension");
 		const entries = scope.entries("rack-protocol-corrupt");
@@ -830,7 +834,7 @@ it("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 stdin 回写
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-mrpc", dir);
 	try {
-		await rack.send({ type: "hello" }, 8000);
+		await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		const written: string[] = [];
 		const child = childOf(rack);
 		const origWrite = child.stdin.write.bind(child.stdin);
@@ -1750,5 +1754,64 @@ it("成员模型降级告警按盘上 config 语种回显：zh 团队配置回�
 	} finally {
 		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
 		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;
+	}
+});
+
+it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without tripping no-settle, and keeps StatusTracker fresh without bumping revision", async () => {
+	// 1) Protocol IPC boundary accepts lightweight `tool_update`
+	expect(isRackEvent({ kind: "tool_update", tool: "bash", generation: 1 })).toBe(true);
+
+	// 2) StatusTracker updates lastEventAt without bumping revisionCount (zero prompt-cache churn)
+	const dir = trackTempDir("steward-tool-update-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.markAlive("w1");
+	tracker.observe("w1", { kind: "tool_start", tool: "bash", args: { command: "pnpm check" } });
+	const revBefore = tracker.revisionCount;
+	const tsBefore = tracker.get("w1")?.lastEventAt ?? 0;
+	await sleep(15);
+	tracker.observe("w1", { kind: "tool_update", tool: "bash" });
+	expect(tracker.revisionCount).toBe(revBefore);
+	expect(tracker.get("w1")?.lastEventAt ?? 0).toBeGreaterThanOrEqual(tsBefore);
+
+	// 3) RackPool idle watchdog renews on `tool_update`: emit tool_update every 40ms across 240ms
+	//    with a 110ms idle timeout — the task must survive and settle cleanly instead of hitting `no settle (idle)`.
+	const pool = new hostModule.RackPool({
+		rackSize: 2,
+		cwd: dir,
+		sessionsDir: paths.sessions,
+		stewardRoot: paths.root,
+	});
+	const allocated = (pool as unknown as { rackFor(member: string): InstanceType<typeof hostModule.RackProcess> }).rackFor("w1");
+	let activePromptId = "";
+	allocated.send = (async (cmd: Record<string, unknown>) => {
+		if (cmd.type === "prompt") {
+			activePromptId = String(cmd.promptId ?? "");
+			return { queued: true };
+		}
+		return { ok: true };
+	}) as unknown as typeof allocated.send;
+	pool.ensureMember = (async () => allocated) as unknown as typeof pool.ensureMember;
+
+	try {
+		const runPromise = pool.runTask("w1", "run long check", 110, undefined, 0);
+		expect(await until(() => activePromptId.length > 0, 2_000)).toBe(true);
+		const pushEvent = (event: Record<string, unknown>) => {
+			rackState(allocated).handleLine(JSON.stringify({ type: "event", name: "w1", event }));
+		};
+		pushEvent({ kind: "tool_start", tool: "bash" });
+		for (let i = 0; i < 6; i += 1) {
+			await sleep(40);
+			pushEvent({ kind: "tool_update", tool: "bash" });
+		}
+		pushEvent({ kind: "tool_end", tool: "bash", isError: false });
+		pushEvent({ kind: "settled", id: activePromptId, text: "heartbeat-ok" });
+
+		const outcome = await runPromise;
+		expect(outcome.status, `tool_update heartbeats should prevent idle timeout: ${JSON.stringify(outcome)}`).toBe("done");
+		expect(outcome.text).toBe("heartbeat-ok");
+	} finally {
+		await pool.shutdownAndWait().catch(() => undefined);
 	}
 });

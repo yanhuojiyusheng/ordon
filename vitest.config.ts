@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { availableParallelism, totalmem } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vitest/config";
@@ -8,9 +9,34 @@ const srcDir = resolve(root, "src");
 const verbose = process.env.PI_UNIT_VERBOSE === "1";
 
 /**
- * `src/` 内部按 NodeNext 约定写相对 `.js` 后缀（`rack.ts` 直跑链路还必须带 `.ts`）；
- * Vite 不会把 `./foo.js` 自动落到同目录 `foo.ts`，这里只对本项目 `src/` 下的相对 `.js`
- * 做同目录 `.ts` 回退，别处解析一概不碰。
+ * Compute an adaptive Vitest fork pool cap from host CPU cores and total RAM:
+ * - explicit `PI_UNIT_WORKERS` always wins;
+ * - standalone runs scale with machine CPU & RAM (~0.75 GB per fork worker) while leaving headroom;
+ * - runs launched inside an isolated `.pi/steward/.../worktrees/` checkout divide the budget so multiple
+ *   parallel worktrees running `pnpm check` simultaneously do not saturate host CPU/IO.
+ */
+function resolveAdaptiveMaxWorkers(): number {
+	const raw = process.env.PI_UNIT_WORKERS?.trim();
+	if (raw && /^\d+$/.test(raw)) {
+		const parsed = Number.parseInt(raw, 10);
+		if (parsed >= 1) return parsed;
+	}
+	const cpus = Math.max(1, availableParallelism());
+	const memWorkers = Math.max(1, Math.floor(totalmem() / (768 * 1024 * 1024)));
+	const standaloneBudget = Math.max(1, Math.min(12, Math.max(2, Math.floor(cpus * 0.75)), memWorkers));
+	const normalizedRoot = root.replace(/\\/g, "/");
+	const inIsolatedWorktree = /\/\.(?:pi\/)?steward\/(?:teams\/[^/]+\/)?worktrees\//.test(normalizedRoot);
+	if (inIsolatedWorktree) {
+		return Math.max(1, Math.min(4, Math.floor(standaloneBudget / 4) || 2));
+	}
+	return standaloneBudget;
+}
+
+const maxWorkers = resolveAdaptiveMaxWorkers();
+
+/**
+ * Inside `src/`, NodeNext requires relative `.js` suffixes (while the `rack.ts` direct-run chain uses `.ts`);
+ * Vite does not automatically fall back from `./foo.js` to `./foo.ts`, so resolve that fallback only within `src/`.
  */
 const srcTsSuffixFallback = (): Plugin => ({
 	name: "pi-steward/src-ts-suffix-fallback",
@@ -34,8 +60,9 @@ export default defineConfig({
 		environment: "node",
 		include: ["test/**/*.test.ts"],
 		setupFiles: ["test/helpers/setup.ts"],
-		// forks：SQLite 文件锁、process.chdir、spawn 与信号竞态在独立进程池里最稳。
+		// forks: SQLite file locks, process.chdir, spawn, and signal races are most stable in isolated worker processes.
 		pool: "forks",
+		maxWorkers,
 		testTimeout: 60_000,
 		hookTimeout: 15_000,
 		teardownTimeout: 10_000,
@@ -47,7 +74,7 @@ export default defineConfig({
 		},
 		unstubEnvs: true,
 		restoreMocks: true,
-		// PI_UNIT_VERBOSE=1：`pnpm check:verbose` 用同一开关同时展开单测与 check:docs 的逐条明细。
+		// PI_UNIT_VERBOSE=1: `pnpm check:verbose` uses the same flag for both unit tests and check:docs.
 		reporters: [verbose ? "verbose" : "dot", ...(process.env.GITHUB_ACTIONS ? ["github-actions"] : [])],
 		silent: verbose ? false : "passed-only",
 	},
