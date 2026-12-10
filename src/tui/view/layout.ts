@@ -116,7 +116,8 @@ export function computeLayout(
 	const bossX = Math.max(1, Math.floor((W - bossW) / 2));
 	const bossCard: Rect = { x: bossX, y: bossY, w: bossW, h: bossH };
 
-	// The column width taken by `(you)` is measured from the actual label (zh `(你)` = 4 cells → 5, matching the legacy value).
+	// The column width taken by the focus marker is measured from the actual label (the zh focus marker is 4 cells → 5, matching the legacy value).
+
 	const userLabelW = Math.max(5, visibleWidth(fill(lang, TXT.node.youParen, {})) + 1);
 	const userW = Math.min(userLabelW, Math.max(4, bossX - 3));
 	const userNode: Rect = {

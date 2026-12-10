@@ -38,29 +38,29 @@ import { readTasks } from "../workflow/task-journal.js";
 import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
-/** 命令层文案：按当前界面语言取一份（`zh` 侧逐字保留既有中文，en 为默认）。 */
+/** Command-layer copy: one variant per current UI language; the zh side keeps its existing Chinese verbatim and en is the default. */
 function tr(lang: StewardLanguage, en: string, zh: string): string {
 	return pickLang(lang, { en, zh });
 }
 
-/** 命令回显文案：后端回执若带 `messageZh`（人侧中文原文），zh 界面逐字回显中文原文，en 或无中文原文时用 `message`。
- * `messageZh` 只允许命令路径读取：工具 `execute()` 路径已由 `stripMessageZh` 剥离。 */
+/** Command echo copy: when the backend receipt carries `messageZh` (the human-facing Chinese source), the zh UI echoes it verbatim; en (or a receipt without it) echoes `message`.
+ * `messageZh` may only be read on the command path: the tool `execute()` path already strips it via `stripMessageZh`. */
 function humanText(lang: StewardLanguage, res: { message: string } & MessageZh): string {
 	return pickLang(lang, { en: res.message, zh: res.messageZh ?? res.message });
 }
 
-/** 当前界面语言（未配置即 en）；每次调用现算，热切换即时生效，不缓存。 */
+/** Current UI language (en when unset); computed per call so hot switches apply immediately, never cached. */
 function langOf(deps: StewardCommandDeps): StewardLanguage {
-	// 夹具可能整个没有 config 字段（只测命令路径），因此不能直接喂 fullConfigOf。
+	// A fixture may have no config field at all (command-path-only tests), so fullConfigOf cannot be fed directly.
 	const cfg: { language?: StewardLanguage } | undefined = deps.runtime.config;
 	return cfg?.language === "zh" ? "zh" : "en";
 }
 
-/** `/steward hire` 的参数用法：**唯一一份**，命令入口与参数报错共用（不要在 steward.ts 再写一遍）。 */
+/** Usage text for `/steward hire`: **the single copy**, shared by the command entry and the argument errors (do not write it again in steward.ts). */
 const HIRE_USAGE_ZH =
 	'用法：/steward hire <name>[:codename] ... [--部门 d | --部门 "带空格的名称"]（成员参数一律写在 --部门 之前：裸写与等号形式都不认后面的游离词；带空格的部门名请用引号）';
 
-/** hire 用法（双语）。CLI 路径一律显式传当前语言。 */
+/** hire usage (bilingual). CLI paths always pass the current language explicitly. */
 export function hireUsage(lang: StewardLanguage = "en"): string {
 	return pickLang(lang, {
 		en: 'Usage: /steward hire <name>[:codename] ... [--dept d | --dept "name with spaces"] (member args go before --dept: bare and `=` forms reject any trailing word; quote department names that contain spaces)',
@@ -68,7 +68,7 @@ export function hireUsage(lang: StewardLanguage = "en"): string {
 	});
 }
 
-/** 命令行参数写错时的可读错误：调用方包成 notify，而不是当成招人失败。 */
+/** Readable error for malformed command-line arguments: callers wrap it in notify instead of reporting a hire failure. */
 export class HireArgsError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -76,8 +76,8 @@ export class HireArgsError extends Error {
 	}
 }
 
-/** 部门命令的参数语法错误（引号没闭合、引号里只有空白、引号后面还有游离词）。
- * 与 `HireArgsError` 分开：hire 的文案带完整用法说明，部门命令的用法文案各自在 handler 里。 */
+/** Argument syntax error for department commands (unclosed quote, whitespace-only quote, stray words after the closing quote).
+ * Kept apart from `HireArgsError`: hire copy carries the full usage text, while department usage copy lives in each handler. */
 export class DeptArgsError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -86,14 +86,15 @@ export class DeptArgsError extends Error {
 }
 
 /**
- * 从 `args[start]` 读一个可能带空格的部门名（只读、不写任何状态）。
+ * Reads one possibly space-bearing department name from `args[start]` (read-only, writing no state).
  *
- * `parseStewardCommand()` 按空白切 token，**不替用户去引号**，所以 `"AI Infra"` 会作为
- * `"AI` / `Infra"` 两个 token 出现。这里按引号把跨 token 的整段名字拼回来；裸写只取
- * 这一个 token（部门命令里同段还有别的参数，不能贪吃）。
+ * `parseStewardCommand()` splits on whitespace and **does not strip quotes for the user**, so a quoted two-word name
+ * arrives as two tokens (an opening quote glued to the first word and a closing quote glued to the second). This joins
+ * the tokens back under the quotes; the bare spelling takes only this one token (department commands carry further
+ * arguments in the same segment, so it must not over-consume).
  *
- * 返回的 `next` 是本参数之后第一个**未消费** token 的下标，调用方据此取说明或成员名。
- * 语法错误一律抛 `DeptArgsError`：这样的输入不该被当成部门名去查花名册，更不该发起写操作。
+ * The returned `next` is the index of the first **unconsumed** token after this argument; callers use it to read the note or member names.
+ * Syntax errors always throw `DeptArgsError`: such input must never be looked up in the roster as a department name, let alone trigger a write.
  */
 export function readQuotedDeptName(
 	flag: string,
@@ -109,7 +110,7 @@ export function readQuotedDeptName(
 		return { value: trimmed, next, quoted: true };
 	};
 	if (!quote) return { value: head.trim(), next: start + 1, quoted: false };
-	// 整段名字都在这一个 token 里（`"AI Infra"` 这种）。
+	// The whole name sits in this single token (the quoted-name case).
 	const inline = head.slice(1);
 	if (inline.endsWith(quote)) return done(inline.slice(0, -1), start + 1);
 	const parts = [inline];
@@ -121,17 +122,17 @@ export function readQuotedDeptName(
 	throw new DeptArgsError(tr(lang, `${flag}: unclosed quote`, `${flag} 的引号没有闭合`));
 }
 
-/** `--dept` / `--部门` 的两种写法：裸写一个 token，或 `--dept=…` 等号形式。 */
+/** The two spellings of `--dept` (plus its Chinese alias in the zh catalog): a bare token, or the `--dept=…` equals form. */
 const DEPT_FLAG = /^(?:--部门|--dept)$/;
 const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
 
 /**
- * 解析 `recall --dept <部门名>` 的部门名（`rest` 已去掉子命令首词）。
+ * Parses the department name of `recall --dept <dept-name>` (`rest` has already dropped the subcommand word).
  *
- * 三种写法：`--dept AI Infra`（历史可用：后续所有 token 都是部门名，按单空格拼回）、
- * `--dept "AI Infra"` / `--dept='AI Infra'`（引号形式，跨 token 拼回、引号后不许再有游离词）、
- * `--dept=AI Infra` / `--dept="AI Infra"`（等号形式，值部分与裸写同一套规则）。
- * 返回 `undefined` 表示没写 `--dept`（不是整部门召回）。
+ * Three spellings: `--dept AI Infra` (historical: every remaining token is the name, joined with single spaces),
+ * `--dept "AI Infra"` / `--dept='AI Infra'` (quoted: joined across tokens, no stray words after the closing quote),
+ * `--dept=AI Infra` / `--dept="AI Infra"` (equals form: the value follows the same rules as the bare spelling).
+ * `undefined` means `--dept` was not given (not a whole-department recall).
  */
 export function parseRecallDepartment(rest: readonly string[], lang: StewardLanguage = "zh"): string | undefined {
 	let index = -1;
@@ -151,7 +152,7 @@ export function parseRecallDepartment(rest: readonly string[], lang: StewardLang
 	}
 	if (index < 0) return undefined;
 	const flag = "--dept";
-	// 等号形式把值当成第一个 token，跨 token 与引号的读法与裸写一致。
+	// The equals form treats the value as the first token; cross-token and quoted reads match the bare spelling.
 	const tokens = inline === undefined ? rest.slice(index + 1) : [inline, ...rest.slice(index + 1)];
 	const head = tokens[0] ?? "";
 	if (head[0] === '"' || head[0] === "'") {
@@ -168,29 +169,29 @@ export function parseRecallDepartment(rest: readonly string[], lang: StewardLang
 		}
 		return read.value;
 	}
-	// 裸写/等号裸值：历史语义是后续所有 token 都算部门名（`--dept AI Infra`）。
+	// Bare token / bare equals value: historically every remaining token counts as the name (`--dept AI Infra`).
 	const name = tokens.join(" ").trim();
 	if (!name) throw new DeptArgsError(tr(lang, "recall --dept needs a department name", "recall --dept 后面要写部门名"));
 	return name;
 }
 
 /**
- * 解析 `/steward hire w1:阿岩 w2:小满 --部门 docs`。
+ * Parses `/steward hire w1:rock w2:may --dept docs`.
  *
- * 部门名允许空格（`assertDepartmentName()` 只拒空/换行/制表符/超 24 字），但
- * `/steward` 这一路按空白切参数（`parseStewardCommand()` 用 `text.split(/\s+/)`），
- * 所以 `--部门 AI Infra` 的 `Infra` 分不出是「名字后半截」还是「下一个成员」——
- * 旧实现把它当成员招进了花名册（宋禾 P1 的幽灵成员 `Infra` / `extra`）。
+ * Department names may contain spaces (`assertDepartmentName()` only rejects empty / newline / tab / >24 chars), but the
+ * `/steward` path splits arguments on whitespace (`parseStewardCommand()` uses `text.split(/\s+/)`), so the `Infra` in
+ * `--dept AI Infra` cannot be told apart from "second half of the name" vs "next member" — the old implementation hired
+ * it into the roster (the P1 ghost-member bug, `Infra` / `extra`).
  *
- * 选 B：裸写多个词直接报错、花名册零新增，只接受两种无歧义写法——
- * ① 单个词的部门名，且**成员参数写在它前面**（`hire w1:阿岩 --部门 docs`）；
- * ② 用引号把整段名字括起来（`--部门 "AI Infra"`，引号原样留在 token 里，按引号跨 token 拼回）。
- * 等号形式（`--部门=docs`）同样只取一个 token 作部门名；它**不是**边界凭证——
- * `--部门=AI Infra`、`--部门=docs w1:阿岩` 里后面的词同样归属未知，必须报错。
- * 裸写与等号后面都不允许再跟游离词（同一个 `assertBareBoundary` 把关）：
- * `Infra` 之类被静默当成员招进花名册是宋禾 P1 的幽灵成员。
- * 不做 A 的「join 到下个 `-` 开头 token」：成员参数如果写在 `--部门 docs w1:阿岩`
- * 后面没有 `-` 可停，会被整段吞进部门名，等于换一类静默错。
+ * Choice B: a bare multi-word name fails with zero roster changes; only two unambiguous spellings are accepted —
+ * (1) a single-word department name with **member arguments written before it** (`hire w1:rock --dept docs`);
+ * (2) the whole name in quotes (`--dept "AI Infra"`; the quotes stay inside the token and are joined across tokens).
+ * The equals form (`--dept=docs`) likewise takes exactly one token as the name and is **not** a boundary proof —
+ * in `--dept=AI Infra` / `--dept=docs w1:rock` the trailing words are equally unattributable, so it must fail.
+ * Neither the bare nor the equals form may be followed by stray words (both are guarded by `assertBareBoundary`):
+ * silently hiring `Infra`-like words as members is exactly the P1 ghost-member bug.
+ * We deliberately skip choice A ("join up to the next `-`-prefixed token"): a member argument written after
+ * `--dept docs w1:rock` has no `-` to stop at, so it would be swallowed into the department name — a different silent bug.
  */
 export function parseHireArgs(
 	args: string[],
@@ -200,8 +201,8 @@ export function parseHireArgs(
 	const INLINE = /^(?:--部门|--dept)=(.*)$/;
 	const out: Array<{ name: string; codename?: string; role: Role; department?: string }> = [];
 	let department = "";
-	// 单独用布尔记「部门名是否已指定」：`department === ""` 是「还没写」还是「写了个空的」，
-	// 靠值判断会漏掉后者，重复指定就会静默覆盖前一个（`--部门 a --部门 b` 只认 b）。
+	// A dedicated boolean records "was a department name specified at all": a `department === ""` check cannot tell
+	// "not given yet" from "given empty", and a repeated flag would silently overwrite the earlier one (the last name wins).
 	let departmentSet = false;
 	const assertSingleDepartment = (flag: string): void => {
 		if (departmentSet) {
@@ -215,17 +216,17 @@ export function parseHireArgs(
 		}
 	};
 	/**
-	 * 从 start 处读一个部门名。裸写与等号形式都只取这一个 token；引号形式按引号跨 token 拼回。
-	 * 返回 `quoted` 只为选报错文案：引号只让部门名能带空格，**不是**边界凭证——
-	 * 闭合引号之后的裸词归属同样未知（`--部门 "AI" Infra`），一样要拦下来。
+	 * Reads one department name from start. Bare and equals forms take only this token; the quoted form joins across tokens.
+	 * `quoted` only selects the error copy: quotes merely let a name contain spaces and are **not** a boundary proof —
+	 * bare words after a closing quote are equally unattributable (`--dept "AI" Infra`) and must be rejected the same way.
 	 */
 	const readDepartment = (flag: string, start: number, head: string): { value: string; next: number; quoted: boolean } => {
-		// 后面直接跟另一个选项（`--部门 --dept` / `--部门=--dept`）时绝不能把选项当部门名。
+		// When another option follows directly (`--dept --dept`, `--dept=--dept`), the option must never be taken as the department name.
 		if (head.startsWith("-") && !(head[0] === '"' || head[0] === "'")) {
 			throw new HireArgsError(tr(lang, `${flag} needs a department name (not another option)`, `${flag} 后面要写部门名（不是另一个选项）`));
 		}
-		// 引号形式：parseStewardCommand 不替用户去引号，`"` 会原样留在 token 里，
-		// 这里按引号把跨 token 的整段名字拼回来——这是命令行里唯一能带空格的写法。
+		// Quoted form: parseStewardCommand does not strip quotes for the user, so the quote characters stay inside the token,
+		// and this joins the whole name back under the quotes — the only command-line spelling that may contain spaces.
 		const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
 		if (quote) {
 			const quoted = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
@@ -233,7 +234,7 @@ export function parseHireArgs(
 				if (!trimmed) throw new HireArgsError(tr(lang, `${flag}: the quoted name is blank; a department name cannot be empty`, `${flag} 的引号里只有空白，部门名不能是空的`));
 				return { value: trimmed, next, quoted: true };
 			};
-			// 整段名字都在这一个 token 里（`--部门 "AI"` 这种）。
+			// The entire name sits in this one token (the quoted-name case).
 			if (head.length > 1 && head.endsWith(quote)) return quoted(head.slice(1, -1), start + 1);
 			const parts = [head.slice(1)];
 			for (let j = start + 1; j < args.length; j++) {
@@ -246,8 +247,8 @@ export function parseHireArgs(
 		return { value: head.trim(), next: start + 1, quoted: false };
 	};
 	/**
-	 * 边界不明：后面的词可能是名字后半截、也可能是下一个成员，再往下吃就会招进
-	 * 幽灵成员（宋禾 P1），所以裸写、等号、引号三种形式一律报错并给出合法写法。
+	 * Ambiguous boundary: trailing words may be the rest of the name or the next member; consuming them would hire
+	 * ghost members (the P1 bug), so bare, equals and quoted forms all fail and list the legal spellings.
 	 */
 	const assertBareBoundary = (flag: string, read: { value: string; next: number; quoted: boolean }, head: string): void => {
 		const extra = args[read.next];
@@ -273,8 +274,8 @@ export function parseHireArgs(
 		const arg = args[i] ?? "";
 		const inline = INLINE.exec(arg);
 		if (inline) {
-			// 等号形式只省掉「读下一个 token」这一跳，边界判定与裸写完全一致：
-			// 部门名到空白结束，但后面的游离词仍归属未知（`--部门=AI Infra` / `--部门=docs w1:阿岩`），必须报错。
+			// The equals form only skips the "read the next token" hop; boundary handling matches the bare form exactly:
+			// the name ends at whitespace, but trailing stray words stay unattributable (`--dept=AI Infra`, `--dept=docs w1:rock`), so it must fail.
 			const flag = arg.slice(0, arg.indexOf("="));
 			assertSingleDepartment(flag);
 			const head = inline[1] ?? "";
@@ -403,9 +404,9 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			`Usage: /steward dept ${action} <dept> [note] (quote department names that contain spaces: /steward dept ${action} "AI Infra" [note])`,
 			`用法：/steward dept ${action} <部门名> [说明]（带空格的部门名请用引号：/steward dept ${action} "AI Infra" [说明]）`,
 		);
-		// 部门名带空格时必须用引号：裸写的第二个词是「说明」还是名字后半截分不出来，
-		// 旧实现只取首个 token，`dept suspend AI Infra` 会去找名为 `AI` 的部门、
-		// `dept suspend "AI Infra"` 会去找名为 `"AI` 的部门 —— 两种都只会得到「没有部门」。
+		// Space-bearing department names require quotes: a bare second word cannot be told apart from a note vs the name's tail;
+		// the old implementation took only the first token, so `dept suspend AI Infra` looked for a department named `AI`
+		// and `dept suspend "AI Infra"` looked one up with the quote still attached — both only answered "no such department".
 		let name: string;
 		let note: string;
 		try {
@@ -476,8 +477,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 				}
 				positional.push(token);
 			}
-			// 成员名只认一个 token：多出来的词归属未知（可能是部门名后半截、也可能是笔误的第二个成员），
-			// 旧实现只取 `rest[2]`，`dept new AI Infra d2` 会拿 `Infra` 当部长去查花名册。
+			// Member names take exactly one token: extra words are unattributable (either the department name's tail or a typo'd second member);
+			// the old implementation took `rest[2]`, so `dept new AI Infra d2` looked `Infra` up in the roster as a manager.
 			if (positional.length > 1) {
 				throw new DeptArgsError(
 					tr(
@@ -787,8 +788,8 @@ function formatBytesCompact(bytes: number): string {
 }
 
 /**
- * `/steward clear`：纯粹的临时文件清理工具（只清空 `.pi/steward/tmp/`，不碰任何团队数据）。
- * 清空团队状态归口至 `/steward team clear [名称] [--force]`。
+ * `/steward clear`: a pure scratch-file cleanup tool (empties `.pi/steward/tmp/` only and touches no team data).
+ * Clearing team state is owned by `/steward team clear [name] [--force]`.
  */
 export function handleClearCommand(rest: string[], deps: StewardCommandDeps): void {
 	const { ctx } = deps;
@@ -824,7 +825,7 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 	);
 }
 
-/** 清空指定团队（默认当前激活团队）的全部状态与日志，绝不误删项目级配置或其他团队。 */
+/** Wipes all state and logs of the given team (the currently active team by default) and never project-level config or other teams. */
 export async function handleTeamClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
@@ -942,9 +943,9 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		} catch (error) {
 			ctx.ui.notify(tr(lang, `Cleanup failed: ${(error as Error).message}`, `清理失败：${(error as Error).message}`), "error");
 		} finally {
-			// `stopAndWait()` 已经把 RackPool 标成 closed，此时再 discard 失败或抛错若直接 return，
-			// runtime 会挂在已关闭的池上（之后任何 /steward 命令都抛 rack pool is closed）。
-			// 复位必须无条件执行：下一轮命令会按需重建 runtime 与 rack 池。
+			// `stopAndWait()` has already marked the RackPool closed; if a later discard failure or throw returned early,
+			// the runtime would stay pinned to a closed pool (every later /steward command throws rack pool is closed).
+			// Reset must run unconditionally: the next command rebuilds the runtime and rack pool on demand.
 			deps.resetAll();
 		}
 		return;
@@ -1020,12 +1021,12 @@ const TEAM_USAGE_EN = [
 	"  /steward team delete <name> [--force]     delete a named team (default is undeletable; --force drops isolated worktrees)",
 ].join("\n");
 
-/** team 用法（双语）；`zh` 侧逐字保留既有中文。 */
+/** team usage (bilingual); the zh side keeps the existing Chinese verbatim. */
 function teamUsage(lang: StewardLanguage): string {
 	return pickLang(lang, { en: TEAM_USAGE_EN, zh: TEAM_USAGE_ZH });
 }
 
-/** 兼容旧的无参引用（中文用法，供其它模块串行批接线前使用）。 */
+/** Legacy no-argument reference (Chinese usage) kept until other modules finish wiring their serial batches. */
 export const TEAM_USAGE = TEAM_USAGE_ZH;
 
 function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLanguage = "en"): string {
@@ -1037,7 +1038,7 @@ function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLan
 			bytes += statSync(file).size;
 			files += 1;
 		} catch {
-			// 忽略并发轮转
+			// Ignore concurrent rotation
 		}
 	}
 	if (files === 0) return tr(lang, "no logs yet", "暂无日志");
@@ -1292,14 +1293,14 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 	let strategy: "squash" | "no-ff" | undefined;
 	let message: string | undefined;
 	const setStrategy = (next: "squash" | "no-ff"): string | undefined => {
-		// 两个旗标同时出现时以前是「后写的静默胜出」：用户以为拿到了三路合并，实际可能被压成单条。
+		// Both flags used to resolve to "last one silently wins": users assumed a three-way merge but could get a squashed single commit.
 		if (strategy && strategy !== next) {
 		return tr(lang, "--squash and --no-ff are mutually exclusive; drop one of them", "--squash 与 --no-ff 只能二选一，不能同时指定（请去掉一个）");
 	}
 		strategy = next;
 		return undefined;
 	};
-	// 旗标token（含 `--message=` 形式）：`-m` 后面跟着它们说明提交说明缺失，不能被当成消息文本。
+	// Flag tokens (including the `--message=` form): when they follow `-m`, the commit message is missing and must not be read as message text.
 	const isOptionToken = (value: string): boolean =>
 		value === "--squash" || value === "--no-ff" || value === "-m" || value === "--message" || value.startsWith("--message=");
 	for (let i = 0; i < args.length; i += 1) {
@@ -1315,8 +1316,8 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 			continue;
 		}
 		if (token === "-m" || token === "--message") {
-			// `-m` 只吃紧跟的一个参数（含被引号括起来的多词消息）：以前它一路吞到下一个旗标，
-			// 把 `-m msg t-xxx` 的 taskId 也吞成了提交说明，任务编号随之丢失。
+			// `-m` consumes exactly one following argument (a quoted multi-word message included): it used to swallow everything up to
+			// the next flag, eating the taskId of `-m msg t-xxx` as commit message text and losing the task number.
 			const first = args[i + 1];
 			if (first === undefined || isOptionToken(first)) {
 				return { error: tr(lang, "-m / --message needs a commit message (quote multi-word messages)", "-m / --message 需要提供提交说明（多词消息请用引号括起来）") };
@@ -1572,8 +1573,8 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const force = action === "drop" && (dropParsed?.force ?? false);
 		const strategy = mergeParsed?.strategy;
 		const message = mergeParsed?.message;
-		// 嵌套目标（合入部门主分支）固定走三路 --no-ff；在确认与任何 Git/目录变更前就拦住不适用的 squash。
-		// 与实际 merge、boss 工具预检共用 resolveMergeTarget 的 canonical 判定，兼容旧记录 parentPath 指向根别名。
+		// Nested targets (merges into a department main branch) always go three-way --no-ff; an unusable squash is rejected before confirmation and before any Git/directory change.
+		// Shares resolveMergeTarget's canonical check with the real merge and the boss-tool precheck, tolerating legacy records whose parentPath points at a root alias.
 		const mergeRecord = action === "merge" ? runtime.worktreeList().find((record) => record.taskId === taskId) : undefined;
 		const targetPlan = mergeRecord ? resolveMergeTarget(mergeRecord, strategy ? { strategy } : {}) : undefined;
 		if (targetPlan && !targetPlan.ok) {
@@ -1613,12 +1614,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			ctx.ui.notify(tr(lang, "Cancelled", "已取消"), "info");
 			return;
 		}
-		// 有安全入口时统一走它（预检通过后才释放部门主分支的驻留部长，失败自动重绑）；旧桩退回同步实现。
+		// When the safe entry point exists, always use it (it releases the resident manager of the department main branch only after the precheck passes and rebinds on failure); legacy stubs fall back to the synchronous implementation.
 		const mergeOpts = {
-			// CLI 是前台操作者，没有可用成员身份：`runtime.focus` 只是界面焦点，既可能是任意成员、也可能
-			// 被切走，拿它当 requester 等于让任何人借焦点拿到「部长自合并」豁免。此处不传 requester，
-			// 目标部门树的驻留判据按失败关闭处理；只有 runtime-delivery 的 member RPC（已验证代次、
-			// 且成员会话同步等待回执）才可传本人身份豁免。
+			// The CLI is the foreground operator with no usable member identity: `runtime.focus` is only UI focus, may be any member
+			// and may be switched away, so treating it as the requester would let anyone borrow focus into the "manager self-merge" exemption.
+			// No requester is passed here, so the resident-manager check on the target department tree fails closed; only runtime-delivery
+			// member RPCs (verified generation, with the member session waiting synchronously for the receipt) may pass their own identity.
 			...(strategy ? { strategy } : {}),
 			...(message ? { message } : {}),
 		};

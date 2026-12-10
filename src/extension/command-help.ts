@@ -1,33 +1,33 @@
 /**
- * `/steward` 全部专属命令的 `-h` / `--help` 帮助定义（单一事实源）。
+ * `-h` / `--help` definitions for every `/steward`-specific command (single source of truth).
  *
- * 约定：
- * - 所有注册在 `SUBCOMMANDS` 里的子命令都必须在此登记帮助，TypeScript 编译期强制齐全；
- * - `/steward -h`、`/steward --help`、`/steward help` 输出总览；
- * - `/steward <子命令> -h`、`/steward <子命令> --help`、`/steward help <子命令>` 输出对应命令的详细用法与示例；
- * - 帮助文案全量双语（`en` 默认、`zh` 逐字保留），条目文案统一走本地 `h(en, zh)`，不另建 i18n 语义。
+ * Rules:
+ * - Every subcommand registered in `SUBCOMMANDS` must have a help entry here; TypeScript enforces completeness at compile time;
+ * - `/steward -h`, `/steward --help` and `/steward help` print the overview;
+ * - `/steward [sub] -h`, `/steward [sub] --help` and `/steward help [sub]` print that command's detailed usage and examples;
+ * - All help copy is bilingual (`en` default, `zh` kept verbatim); entry copy goes through the local `h(en, zh)` helper, with no separate i18n semantics.
  */
 
 import { pickLang, type BilingualText, type StewardLanguage } from "../i18n/index.js";
 
-/** `en` 在前、`zh` 在后的双语构造器（参数顺序与 `pickLang(lang, text)` 一致）。 */
+/** Bilingual constructor with `en` first and `zh` second (argument order matches `pickLang(lang, text)`). */
 const h = (en: string, zh: string): BilingualText => ({ en, zh });
 
-/** `/steward -h` 总览的分组键：ASCII 稳定标识，显示名见 `GROUP_LABELS`。 */
+/** Group keys for the `/steward -h` overview: stable ASCII ids; display names live in `GROUP_LABELS`. */
 export type HelpGroup = "modes" | "team" | "tasks" | "insights" | "cleanup";
 
 export interface CommandHelpEntry {
-	/** 分类键，用于 `/steward -h` 总览分组。 */
+	/** Category key used to group the `/steward -h` overview. */
 	group: HelpGroup;
-	/** 总览里的一行简介。 */
+	/** One-line summary shown in the overview. */
 	summary: BilingualText;
-	/** 用法行（可多行）。 */
+	/** Usage line(s); may span several lines. */
 	usage: readonly BilingualText[];
-	/** 详细说明与注意事项。 */
+	/** Detailed explanation and caveats. */
 	details: readonly BilingualText[];
-	/** 典型示例。 */
+	/** Typical examples. */
 	examples?: readonly BilingualText[];
-	/** 若为兼容别名，指向主命令名（总览中不重复占行，查它时照常展示）。 */
+	/** Primary command name when this entry is a compatibility alias (no duplicate row in the overview, still shown when queried directly). */
 	aliasOf?: string;
 }
 
@@ -39,7 +39,7 @@ const GROUP_LABELS: Record<HelpGroup, BilingualText> = {
 	cleanup: h("Teams & cleanup", "多团队与清理"),
 };
 
-/** 总览与详情段的框架文案（条目文案在 `HELP_ENTRIES` 里）。 */
+/** Framework copy for the overview and detail sections (entry copy lives in `HELP_ENTRIES`). */
 const SHELL_TEXT = {
 	overviewTitle: h(
 		"pi-steward command overview (/steward <task> enters the mode and hands the task to boss)",
@@ -55,8 +55,8 @@ const SHELL_TEXT = {
 } as const satisfies Record<string, BilingualText>;
 
 /**
- * 帮助表（单一事实源）。`zh` 一律逐字取自迁移前的中文字面；
- * `en` 是对照新写的英文，**不删中文别名**（`--部门` 等）并注明等价英文别名。
+ * Help table (single source of truth). `zh` is always copied verbatim from the pre-migration Chinese literals;
+ * `en` is newly written English that **keeps the Chinese alias tokens** of the zh catalog and names the English equivalents.
  */
 const HELP_ENTRIES = {
 	start: {
@@ -580,15 +580,15 @@ const HELP_ENTRIES = {
 
 export type StewardSubcommand = keyof typeof HELP_ENTRIES;
 
-/** `/steward` 全部子命令清单（与帮助表单一事实源绑定，防止漏写帮助）。 */
+/** Full `/steward` subcommand list (bound to the help table's single source of truth so no help entry can be missed). */
 export const SUBCOMMAND_LIST = Object.keys(HELP_ENTRIES) as StewardSubcommand[];
 
 const GROUP_ORDER: readonly HelpGroup[] = ["modes", "team", "tasks", "insights", "cleanup"];
 
-/** 含自由正文的子命令：仅当唯一参数就是 `-h`/`--help` 时视作查帮助，避免误拦含 `-h` 的自然语言正文。 */
+/** Subcommands with free-form text: treat `-h`/`--help` as a help request only when it is the sole argument, so natural-language text containing `-h` is not intercepted. */
 const FREE_TEXT_SUBCOMMANDS = new Set<string>(["start", "pause"]);
 
-/** 判断子命令参数是否在请求 `-h` / `--help` 帮助。 */
+/** Whether the subcommand arguments request `-h` / `--help`. */
 export function isSubcommandHelpRequest(sub: string, rest: readonly string[]): boolean {
 	if (rest.length === 0) return false;
 	const isFlag = (token: string) => token === "-h" || token === "--help";
@@ -601,7 +601,7 @@ export function isSubcommandHelpRequest(sub: string, rest: readonly string[]): b
 	return rest.some(isFlag);
 }
 
-/** 渲染 `/steward -h` 全部命令总览（`lang` 默认 `en`，与 `DEFAULT_CONFIG.language` 同口径）。 */
+/** Renders the full `/steward -h` command overview (`lang` defaults to `en`, same rule as `DEFAULT_CONFIG.language`). */
 export function formatAllCommandsHelp(lang: StewardLanguage = "en"): string {
 	const lines: string[] = [pickLang(lang, SHELL_TEXT.overviewTitle), ""];
 	for (const group of GROUP_ORDER) {
@@ -617,7 +617,7 @@ export function formatAllCommandsHelp(lang: StewardLanguage = "en"): string {
 	return lines.join("\n");
 }
 
-/** 渲染单个子命令的 `-h` 详细帮助；未知命令返回 undefined。`lang` 默认 `en`。 */
+/** Renders the `-h` detail help of one subcommand; unknown commands return undefined. `lang` defaults to `en`. */
 export function formatSubcommandHelp(rawName: string, lang: StewardLanguage = "en"): string | undefined {
 	const key = rawName.trim().toLowerCase().replace(/^\/steward\s+/, "");
 	if (!Object.hasOwn(HELP_ENTRIES, key)) return undefined;
