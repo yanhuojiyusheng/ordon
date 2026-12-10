@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：v2 头 legacyMigrated 迁移权威。
+ * Domain B (`task-ledger-persist`): the migration authority of the v2 header's legacyMigrated flag.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { createHash } from "node:crypto";
@@ -33,7 +33,7 @@ import {
 it("task-ledger-persist/M1-复活边界：A 迁入 v2 后被结单移除，重启再读不得从保留旧包复活 A，旧包字节保留", async () => {
 	const fixture = freshProject("legacy-no-resurrect");
 	const paths = fixture.paths;
-	// 旧包：有效单 t-a + 非法行（缺 taskId）——非法行让旧包被保留，A 的残留行才有复活机会。
+	// Legacy package: a valid task t-a plus an illegal line (missing taskId) — the illegal line keeps the legacy package around, which is what gives A's leftover line a chance to come back.
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({
@@ -56,7 +56,7 @@ it("task-ledger-persist/M1-复活边界：A 迁入 v2 后被结单移除，重�
 		ledgerHeader(paths).legacyMigrated?.includes("t-a"),
 		"迁移事实必须落盘进 v2 头",
 	).toBeTruthy();
-	// A 被 finish_task 结单：从 v2 移除（重启模拟）
+	// A is closed by finish_task: removed from v2 (restart simulation)
 	const finished = new Map(first);
 	finished.delete("t-a");
 	writeTaskLedger(paths, finished, { onLegacyFault: (m) => faults.push(m) });
@@ -89,7 +89,7 @@ it("task-ledger-persist/M2-修好旧包后再读：去掉非法行后旧包可�
 	const finished = new Map(first);
 	finished.delete("t-a");
 	writeTaskLedger(paths, finished);
-	// 人手工把旧包修好（只剩合法行 t-a），再读：旧包解析成功也不许复活已结单的 A。
+	// Someone repairs the legacy package by hand (only the legal row t-a remains) and reads again: even a successfully parsed package must not revive the settled A.
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-a")] }),
@@ -131,7 +131,7 @@ it("task-ledger-persist/M3-未迁入行仍迁入：旧包里的新增行照常�
 	const finished = new Map(first);
 	finished.delete("t-a");
 	writeTaskLedger(paths, finished);
-	// 后来又多出一条从未迁入的 t-late（旧包同时保留非法行）
+	// Later one more row never migrated, t-late, appears (the package keeps its illegal rows too)
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({
@@ -178,7 +178,7 @@ it("task-ledger-persist/M4-写侧指纹门禁：读后被改动的旧包不清�
 			legacyRead = result;
 		},
 	});
-	// 读完之后别人又往旧包写了一条：删掉它就会连这条新行一起丢。
+	// After the read someone writes another row into the package: deleting it would lose that new row too.
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({
@@ -222,7 +222,7 @@ it("task-ledger-persist/M5-关闭期第二道门禁：closing 期不得删保留
 	const store = new TaskStore(paths);
 	store.load();
 	expect(store.records.has("t-a"), "前置：旧包记录已迁入内存").toBeTruthy();
-	// 关闭期（进程正在退出）的结单只改内存：不落盘，也不许顺手清理旧包。
+	// Settling during closing (the process is exiting) only changes memory: it neither persists nor opportunistically cleans the package.
 	const closing = store.mutate(
 		(tasks, markDirty) => {
 			tasks.delete("t-a");
@@ -245,14 +245,14 @@ it("task-ledger-persist/M5-关闭期第二道门禁：closing 期不得删保留
 		restart.has("t-a"),
 		"前置：关闭期没落盘，重启后 A 仍应从旧包迁回（这是「没提交」而不是「复活」）",
 	).toBeTruthy();
-	// 第二次门禁：正常结单走 TaskStore 同锁读改写（带读凭据）落盘后，重启也不得复活。
+	// Second gate: once a normal settle goes through TaskStore's same-lock read-modify-write (with read credentials) and persists, a restart must not revive it either.
 	const normal = new TaskStore(paths, { onReadFault: () => {} });
 	normal.load();
 	expect(
 		normal.records.has("t-a"),
 		"前置：重启后 A 必须从旧包迁回内存",
 	).toBeTruthy();
-	// 结单流程先写任务历史、再写账本：历史里的终结行才是「A 迁入过」的证据。
+	// The settle flow writes task history first and the ledger second: the terminal row in history is the evidence that "A was migrated".
 	mkdirSync(dirname(paths.taskHistory), { recursive: true });
 	writeFileSync(
 		paths.taskHistory,
@@ -295,7 +295,7 @@ it("task-ledger-persist/M6-伪造标记：调用方自备 map 首写不得把未
 	const packBytes = sha256(paths.assignedTasks);
 	const faults: string[] = [];
 	const selfMade = () => new Map([["t-main", ledgerRecord(paths, "t-main")]]);
-	// 调用方自备 map（不含 t-a）、且无读凭据：这张 map 从没合并过旧包。
+	// The caller brings its own map (without t-a) and no read credentials: that map never merged the package.
 	writeTaskLedger(paths, selfMade(), { onLegacyFault: (m) => faults.push(m) });
 	expect(
 		existsSync(paths.assignedTasks),
@@ -311,7 +311,7 @@ it("task-ledger-persist/M6-伪造标记：调用方自备 map 首写不得把未
 		!(header.legacyMigrated ?? []).includes("t-a"),
 		`未迁入的行不得被记成已迁移：${JSON.stringify(header.legacyMigrated)}`,
 	).toBeTruthy();
-	// 两侧下一次读取：t-a 仍在旧包里、且没被盖过「已迁移」章 → 必须照常迁入可见。
+	// Both sides on the next read: t-a is still in the package and was never stamped as migrated => it must still migrate and be visible as usual.
 	const sideRead = readTaskLedger(paths, { onLegacyFault: () => {} });
 	expect(
 		sideRead.has("t-a"),
@@ -323,7 +323,7 @@ it("task-ledger-persist/M6-伪造标记：调用方自备 map 首写不得把未
 		store.records.has("t-a"),
 		`扩展侧读必须照常迁入 t-a：${JSON.stringify([...store.records.keys()])}`,
 	).toBeTruthy();
-	// 再写一次（同样自备 map、无凭据）：t-a 仍没进主表，旧包必须还在 —— 否则就是丢活。
+	// Write once more (again with a self-provided map and no credentials): t-a is still not in the main table, so the package must still exist — otherwise work is lost.
 	writeTaskLedger(paths, selfMade(), { onLegacyFault: (m) => faults.push(m) });
 	expect(
 		existsSync(paths.assignedTasks),
@@ -341,16 +341,16 @@ it("task-ledger-persist/M6-伪造标记：调用方自备 map 首写不得把未
 it("task-ledger-persist/M7-journal 同锁读写：完整合并后旧包必被清理，同锁删掉的行不复活", async () => {
 	const fixture = freshProject("legacy-journal-chain");
 	const paths = fixture.paths;
-	// 迁移证据来自主表本身：这一行写盘前就已经在 v2 里（旧包只是残留副本），同锁完整合并后必清理。
-	// 无迁移证据的孤儿（v2 里没有、也没有终结历史）不在本条覆盖内 —— 那条是 M7b 的口径（旧包必须保留）。
+	// Migration evidence comes from the main table itself: this row was already in v2 before the write (the package is only a leftover copy), so a complete same-lock merge must clean it up.
+	// Orphans without migration evidence (absent from v2, no terminal history) are out of scope here — that is M7b's rule (the package must be kept).
 	const oldRow = ledgerRecord(paths, "t-old");
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({ version: 1, tasks: [oldRow] }),
 	);
 	writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [oldRow] }));
-	// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。凭据必须随之交上去，
-	// 否则「完整合并」永远清不掉旧包。
+	// The real journal chain (`updateTasks`): read the package, merge, persist, all inside the same lock. Credentials must be handed over with it,
+	// or a "complete merge" never cleans the package.
 	journal.updateTasks(paths, (tasks) => tasks);
 	expect(
 		!existsSync(paths.assignedTasks),
@@ -364,7 +364,7 @@ it("task-ledger-persist/M7-journal 同锁读写：完整合并后旧包必被清
 		ledgerHeader(paths).legacyMigrated?.includes("t-old"),
 		`已在主表的旧行必须记进已迁移名单：${JSON.stringify(ledgerHeader(paths))}`,
 	).toBeTruthy();
-	// 停活/结单式整行删除：旧包又被手工放回（含同一条），本锁内读后写删行 —— 不得被旧包复活。
+	// Whole-row deletion as in fire/settle: the package is put back by hand (same row included), and this read-then-write deletes the row inside the lock — the package must not revive it.
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-old")] }),
@@ -404,15 +404,15 @@ it("task-ledger-persist/M7-journal 同锁读写：完整合并后旧包必被清
 it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行不被盖章、旧包保留、行仍可见（名单不扩）", async () => {
 	const fixture = freshProject("legacy-journal-orphan");
 	const paths = fixture.paths;
-	// 旧包有 t-orphan，v2 是空表、没有 legacyMigrated，结单历史也认不出它：没有任何迁移证据。
+	// The package holds t-orphan, v2 is an empty table without legacyMigrated, and the settle history does not mention it: there is no migration evidence at all.
 	writeFileSync(
 		paths.assignedTasks,
 		JSON.stringify({ version: 1, tasks: [ledgerRecord(paths, "t-orphan")] }),
 	);
 	writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
 	const packBytes = readFileSync(paths.assignedTasks);
-	// 真实 journal 链（`updateTasks`）：同一把锁内读旧包 → 合并 → 写盘。读侧判出的无凭据名单必须随凭据一起
-	// 交回写侧（`39ebf0b` 透传 `state.legacyUnverified`），否则这里首写就会盖章 + 删包。
+	// The real journal chain (`updateTasks`): read the package, merge, persist, all inside the same lock. The unverified list judged by the read side must be handed back
+	// to the write side along with the credentials (`39ebf0b` passes `state.legacyUnverified` through), or the first write here stamps and deletes the package.
 	journal.updateTasks(paths, (tasks) => tasks);
 	const header = ledgerHeader(paths);
 	expect(
@@ -435,7 +435,7 @@ it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行�
 		readTaskLedger(paths).has("t-orphan"),
 		"孤儿行必须照常可见（只补回不隐去）",
 	).toBeTruthy();
-	// 再写一轮：名单不许靠「上一轮自己写进头的 unverified」翻转成已迁移（不扩名单、不再删包）。
+	// Write another round: the list must not flip to migrated through "the unverified flag this round itself wrote into the header" (no list growth, no package deletion).
 	journal.updateTasks(paths, (tasks) => tasks);
 	const header2 = ledgerHeader(paths);
 	expect(
@@ -455,7 +455,7 @@ it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行�
 		existsSync(paths.assignedTasks),
 		"重启读不得清理无凭据孤儿的旧包",
 	).toBeTruthy();
-	// 拿到终结证据（结单历史认出它 + 主表里已按结单删掉这行）后自然转为已迁移：旧包才允许清理。
+	// Once terminal evidence arrives (the settle history recognizes it and the main table has dropped the row per the settle), it naturally becomes migrated: only then may the package be cleaned.
 	mkdirSync(paths.reports, { recursive: true });
 	appendTaskHistory(paths, {
 		version: 1,
@@ -473,8 +473,8 @@ it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行�
 		closedBy: "boss",
 		closedByLabel: "boss",
 	});
-	// 结单语义 = 历史留痕 + 从主表移出（走结单/停活那条整行删除路径，`finish_task` 就是它）：
-	// 只写历史不移出的话它仍是「还在跑的无凭据孤儿」，旧包必须继续留着。
+	// Settle semantics = leave a history trace + remove from the main table (through the whole-row deletion path of settle/fire, which is what `finish_task` does):
+	// writing history without removing it leaves an "unverified orphan still running", and the package must stay.
 	let credential;
 	const ledger = readTaskLedgerState(paths, {
 		onLegacyRead: (read) => (credential = read),
@@ -489,8 +489,8 @@ it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行�
 		ledgerHeader(paths).tasks.every((rec) => rec.taskId !== "t-orphan"),
 		"前缀：结单后主表里不该再有 t-orphan",
 	).toBeTruthy();
-	// 升格发生在**读**侧：主表里已经没有这行、历史又认出「迁入过且已终结」才转成已记账。
-	// 结单那一写本身仍然带着上一轮的 legacyUnverified，所以旧包这时还得留着。
+	// The promotion happens on the **read** side: only when the main table no longer holds the row and history recognizes "migrated and terminated" does it become recorded.
+	// The settle write itself still carries the previous round's legacyUnverified, so the package must stay for now.
 	expect(
 		existsSync(paths.assignedTasks),
 		"结单那一次写盘还带着旧的 legacyUnverified，旧包应保留到读侧升格",
@@ -527,7 +527,7 @@ it("task-ledger-persist/M7b-journal 同锁读写：无迁移证据的孤儿行�
 it("task-ledger-persist/M8-指纹字节级：解码字符串相同但字节不同的旧包也必须算「被改动」（不得清理）", async () => {
 	const fixture = freshProject("legacy-fingerprint-bytes");
 	const paths = fixture.paths;
-	// 两份字节不同、但 `utf8` 解码后完全相同且都是合法 JSON 的旧包：非法字节 0xFF 与替换字符 U+FFFD。
+	// Two packages with different bytes that decode identically under `utf8` and are both legal JSON: the illegal byte 0xFF versus the replacement character U+FFFD.
 	const packA = Buffer.concat([
 		Buffer.from(`{"version":1,"tasks":[{"taskId":"t-a","target":"w1","text":"`),
 		Buffer.from([0xff]),
@@ -550,7 +550,7 @@ it("task-ledger-persist/M8-指纹字节级：解码字符串相同但字节不�
 		},
 	});
 	expect(read.tasks.has("t-a"), "前置：合法旧包必须能读进来").toBeTruthy();
-	// 读完后字节被换（解码字符串不变）：这是「被改动」，不是同一份文件。
+	// The bytes are swapped after reading (the decoded string is unchanged): that counts as "modified", not as the same file.
 	writeFileSync(paths.assignedTasks, packB);
 	writeTaskLedger(paths, read.tasks, {
 		...(legacyRead ? { legacyRead } : {}),
@@ -572,7 +572,7 @@ it("task-ledger-persist/M8-指纹字节级：解码字符串相同但字节不�
 it("task-ledger-persist/M9-升级首读不复活：旧版本写的 v2 头没有 legacyMigrated 时，结单历史里的旧行首读不得复活", async () => {
 	const fixture = freshProject("legacy-upgrade-first-read");
 	const paths = fixture.paths;
-	// 旧版本留下的现场：v2 头没有 legacyMigrated，保留的旧包里既有已结单的 t-done、也有从未迁入的 t-alive。
+	// Scene left by an older version: the v2 header has no legacyMigrated, and the retained package holds both the settled t-done and the never-migrated t-alive.
 	writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [] }));
 	writeFileSync(
 		paths.assignedTasks,
@@ -581,7 +581,7 @@ it("task-ledger-persist/M9-升级首读不复活：旧版本写的 v2 头没有 
 			tasks: [ledgerRecord(paths, "t-done"), ledgerRecord(paths, "t-alive")],
 		}),
 	);
-	// 结单历史是独立证据：t-done 迁入过并已终结（v2 头缺名单时只能靠它识别）。
+	// Settle history is independent evidence: t-done was migrated and terminated (when the v2 header lacks the list, only history can identify it).
 	writeFileSync(
 		paths.taskHistory,
 		`${JSON.stringify({
@@ -606,7 +606,7 @@ it("task-ledger-persist/M9-升级首读不复活：旧版本写的 v2 头没有 
 		!first.has("t-done"),
 		`已结单的旧行首读不得复活：${JSON.stringify([...first.keys()])}`,
 	).toBeTruthy();
-	// 写入后重启：t-done 有终结证据（名单里），t-alive 是无凭据孤儿（可见但不盖章）。
+	// Restart after the write: t-done has terminal evidence (it is in the list), t-alive is an unverified orphan (visible but never stamped).
 	const store = new TaskStore(paths, { onReadFault: () => {} });
 	store.load();
 	store.mutate((tasks, markDirty) => {
@@ -653,7 +653,7 @@ it("task-ledger-persist/M10-无凭据孤儿不写 migrated、不删包：v2 头�
 			.digest("hex");
 	const before = packHash();
 	const faults: string[] = [];
-	// 首读：孤儿照常可见（P3 保持现状），但不得进已迁移名单。
+	// First read: the orphan stays visible as usual (P3 keeps the status quo), but must not enter the migrated list.
 	const read1 = readTaskLedgerState(paths, { onLegacyFault: () => {} });
 	expect(
 		read1.tasks.has(prunedId),
@@ -663,7 +663,7 @@ it("task-ledger-persist/M10-无凭据孤儿不写 migrated、不删包：v2 头�
 		!read1.legacyMigrated.includes(prunedId),
 		`无凭据孤儿不得进已迁移名单：${JSON.stringify(read1.legacyMigrated)}`,
 	).toBeTruthy();
-	// 首读→自身写盘（TaskStore 同锁读改写）：旧包字节原样保留、名单不扩写该 id，多次写都不删。
+	// First read -> self write (TaskStore same-lock read-modify-write): the package bytes stay verbatim, the list does not grow that id, and repeated writes never delete.
 	const store = new TaskStore(paths, {
 		onReadFault: (message) => faults.push(message),
 	});
@@ -701,7 +701,7 @@ it("task-ledger-persist/M10-无凭据孤儿不写 migrated、不删包：v2 头�
 		),
 		`必须给出「没有迁移证据」诊断：${JSON.stringify(faults)}`,
 	).toBeTruthy();
-	// rack 侧（只读消费）：同口径可见，且不得落盘/删包。
+	// Rack side (read-only consumer): visible under the same rule, and must not persist or delete the package.
 	const rack = readDiskTaskLedger(paths.root);
 	expect(
 		rack.ok === true && diskTasks(rack).some((rec) => rec.taskId === prunedId),
@@ -753,7 +753,7 @@ it("task-ledger-persist/M12-混合旧包诊断不丢类别：非法行 + 无凭�
 	const orphanId = "t-orphan";
 	const badId = "t-bad";
 	writeFileSync(paths.tasks, snapshotV2Ledger([]), "utf8");
-	// 混合旧包：1 条合法但无迁移证据的孤儿 + 1 条缺 target 的非法行。
+	// A mixed package: one legal row lacking migration evidence plus one illegal row missing target.
 	writeFileSync(
 		paths.assignedTasks,
 		snapshotLegacyPackage([
@@ -843,7 +843,7 @@ it("task-ledger-persist/M13-首行 BOM 的结单历史仍是终结证据：已�
 		]),
 		"utf8",
 	);
-	// 唯一那条终结证据就是文件首行，且首行带 BOM（外部编辑器留下的）：旧实现 JSON.parse 整行失败 → 证据丢失 → t-done 复活。
+	// The only terminal evidence is the file's first line, and that line carries a BOM (left by an external editor): the old implementation failed to JSON.parse the line => evidence lost => t-done revived.
 	const doneRow = JSON.stringify({
 		version: 1,
 		taskId: "t-done",
@@ -869,7 +869,7 @@ it("task-ledger-persist/M13-首行 BOM 的结单历史仍是终结证据：已�
 		first.has("t-live"),
 		`没有终结证据的孤儿必须照常可见：${JSON.stringify([...first.keys()])}`,
 	).toBeTruthy();
-	// rack 镜像同口径：不能因为首行 BOM 就把已结单的旧行显示回来。
+	// The rack mirror follows the same rule: a first-line BOM must not bring a settled legacy row back on screen.
 	const rack = readDiskTaskLedger(paths.root);
 	expect(rack.ok, `rack 读取必须成功：${JSON.stringify(rack)}`).toBe(true);
 	expect(
@@ -880,7 +880,7 @@ it("task-ledger-persist/M13-首行 BOM 的结单历史仍是终结证据：已�
 		diskTasks(rack).some((rec) => rec.taskId === "t-live"),
 		`rack 侧必须看到无终结证据的 t-live：${JSON.stringify(diskTasks(rack).map((rec) => rec.taskId))}`,
 	).toBeTruthy();
-	// 写盘：t-done 记进已迁移名单；t-live 无证据 → 旧包整份保留且字节不变。
+	// Write: t-done enters the migrated list; t-live has no evidence => the whole package is kept with unchanged bytes.
 	const store = new TaskStore(paths, { onReadFault: () => {} });
 	store.load();
 	store.mutate((tasks, markDirty) => {

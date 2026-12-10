@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：started 但目录未就绪的窗口与 R4 覆写活 run。
+ * Domain B (`task-ledger-persist`): the window where a task is started but its dir is not ready, and R4 overwriting a live run.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync } from "node:fs";
@@ -63,8 +63,8 @@ it("task-ledger-persist/E10f(R5 stale)-投递等待期活工单迁移部门/发�
 		const taskId = created.taskId;
 		await started.promise;
 		observations.inserts.length = 0;
-		// 模拟 runtime-roster 的活工单迁移：投递等待期换了归属部门与 run 发送人镜像（派活人本身未变，投递闸门查不到）。
-		// 旧实现只比对目标/轮次/旧正文，会把新归属的登记算到旧派活人头上并声称成功。
+		// Simulate runtime-roster's live-task migration: during the delivery wait the owning department and the run's sender mirror are swapped (the dispatcher itself is unchanged, so the delivery gate cannot see it).
+		// The old implementation only compared target/round/old body, so it credited the new owner's registration to the old dispatcher and claimed success.
 		rt.pool.insert = async (name, body) => {
 			const current = expectDefined(
 				readTaskLedger(fixture.paths).get(taskId),
@@ -134,7 +134,7 @@ it("task-ledger-persist/E11(barrier)-隔离返工正文只在 setMemberDir 之�
 		[];
 	const realSetMemberDir = rt.pool.setMemberDir.bind(rt.pool);
 	rt.pool.setMemberDir = async (...args) => {
-		// 切目录这一刻：本次 talk 的正文一次都还没进过成员会话（这条是直接证据，不靠时序推断）。
+		// At the moment of the directory switch: not one piece of this talk's body has entered the member's session yet (this is direct evidence, not timing inference).
 		const carriersBefore = [
 			...observations.inserts,
 			...observations.prompts,
@@ -170,7 +170,7 @@ it("task-ledger-persist/E11(barrier)-隔离返工正文只在 setMemberDir 之�
 		const talk = await rt.reworkTask("boss", taskId, text);
 		expect(talk.ok, `隔离返工必须成功：${JSON.stringify(talk)}`).toBeTruthy();
 		await rt.settlePending(8000);
-		// 只认「这一轮返工」的切目录：窗口内可能因为别的回合也切一次，所以按「切到该 worktree」筛。
+		// Only accept "this round's rework" directory switches: another round may also switch during the window, so filter by "switched to that worktree".
 		const mine = dirSwitches.filter(
 			(item) => item.to === expectDefined(wtRec, "前置：wtRec 必须存在").path,
 		);
@@ -182,7 +182,7 @@ it("task-ledger-persist/E11(barrier)-隔离返工正文只在 setMemberDir 之�
 			mine.every((item) => item.carriersBefore === 0),
 			`setMemberDir 之前不得有任何本次正文的投递：${JSON.stringify(dirSwitches)}`,
 		).toBeTruthy();
-		// 本次正文只交给那一轮起跑提示，不 insert、不双投。
+		// This body is handed only to that round's start prompt: no insert, no double delivery.
 		expect(
 			observations.inserts.length === 0 && observations.prompts.length === 1,
 			`本次正文必须恰好交付一次（insert 与 prompt 不许双投）：${JSON.stringify([...observations.inserts, ...observations.prompts].map((c) => c.name))}`,
@@ -212,7 +212,7 @@ it("task-ledger-persist/E11(barrier)-隔离返工正文只在 setMemberDir 之�
 				),
 			`投递的正文必须是本次 talk 全文：${JSON.stringify(expectDefined(carriers[0], "前置：carriers[0] 必须存在").text)}`,
 		).toBeTruthy();
-		// 主目录会话里一条都不能有。
+		// The main directory's session must hold not a single one.
 		expect(
 			observations.inserts.every((item) => item.dir === wtRec.path),
 			`主目录里不得出现本次正文：${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
@@ -234,7 +234,7 @@ it("task-ledger-persist/E13(窗口)-R4 started 但目录未就绪：正文并进
 		}),
 	);
 	stubPool(rt);
-	// 只能在 `stubPool` 之后包一次观察层：再覆盖 `pool.runTask` 会把这一层打掉（prompts 永远收不到）。
+	// Wrap the observation layer only once, after `stubPool`: overriding `pool.runTask` again would knock this layer off (prompts would never arrive).
 	const observations = observeDirs(rt);
 	try {
 		const created = await rt.createTask(
@@ -271,7 +271,7 @@ it("task-ledger-persist/E13(窗口)-R4 started 但目录未就绪：正文并进
 		row.run = JSON.parse(JSON.stringify(seededRun));
 		writeTaskLedger(fixture.paths, ledger);
 		rt.tasks.reloadAssignedTasks();
-		// 窗口：`prepareTaskWorkspace` 已置 `started`，但目录还没切好（没有 `dirReady`）。
+		// Window: `prepareTaskWorkspace` has already set `started`, but the directory is not switched yet (no `dirReady`).
 		const pendingEntry = liveRoundPending(taskId, wtRec, {
 			generation: 1,
 			prompt: seededRun.reworkPrompt,
@@ -283,7 +283,7 @@ it("task-ledger-persist/E13(窗口)-R4 started 但目录未就绪：正文并进
 			talk.ok,
 			`窗口内的追加必须成功：${JSON.stringify(talk)}`,
 		).toBeTruthy();
-		// 窗口不投递：正文交给开跑的那一轮（`composeTaskPrompt` 会读它）。
+		// No delivery during the window: the body goes to the round that starts (`composeTaskPrompt` will read it).
 		expect(
 			observations.inserts.length,
 			`窗口内不得 insert：${JSON.stringify(observations.inserts)}`,
@@ -313,7 +313,7 @@ it("task-ledger-persist/E13(窗口)-R4 started 但目录未就绪：正文并进
 				).includes("第一次返工"),
 			`窗口内的正文必须累加进 reworkPrompt（不许覆盖旧指令）：${pendingEntry.reworkPrompt}`,
 		).toBeTruthy();
-		// 目录就绪后那一轮开跑：正文恰好被读到一次，且只在正确目录里。
+		// That round starts once the directory is ready: the body is read exactly once, and only in the correct directory.
 		observations.prompts.length = 0;
 		pendingEntry.dirReady = true;
 		pendingEntry.reworkPrompt = ("[talk from boss]\n第一次返工\n\n" +
@@ -364,7 +364,7 @@ it("task-ledger-persist/E14(窗口)-同一窗口连发两条 talk：正文累加
 		}),
 	);
 	stubPool(rt);
-	// 同上：不覆盖 `pool.runTask`，否则观察层被打掉。
+	// Same as above: do not override `pool.runTask`, or the observation layer is knocked off.
 	const observations = observeDirs(rt);
 	try {
 		const created = await rt.createTask(
@@ -421,7 +421,7 @@ it("task-ledger-persist/E14(窗口)-同一窗口连发两条 talk：正文累加
 			body.split("甲").length - 1 === 1 && body.split("乙").length - 1 === 1,
 			`两段正文必须都在且各一次（累加而不是覆盖）：${body}`,
 		).toBeTruthy();
-		// 窗口结束后那一轮就绪开跑：正文只由这一轮读一次。
+		// The round after the window starts once ready: this round reads the body exactly once.
 		pendingEntry.dirReady = true;
 		observations.prompts.length = 0;
 		await rt.tasks.queueTask(
@@ -461,7 +461,7 @@ it("task-ledger-persist/E14(窗口)-同一窗口连发两条 talk：正文累加
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- E15–E16. 窗口崩溃恢复 + R5 窗口（周宁真实 barrier 结论）
+// ---------------------------------------------------------------- E15-E16. window crash recovery + the R5 window (Zhou Ning's real-barrier findings)
 
 it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.reworkPrompt：新 runtime 恢复出的 pending 带着它，compose 时恰好读一次", async () => {
 	const fixture = freshGitProject("ledger-window-recover");
@@ -476,7 +476,7 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 	stubPool(rt);
 	const observations = observeDirs(rt);
 	try {
-		// `worktreeOf` 从盘上 load 记录：必须用真隔离任务造出 worktree，否则 `liveWorktree` 不认、R4 根本不进候选。
+		// `worktreeOf` loads the record from disk: a real isolated task must create the worktree, or `liveWorktree` will not accept it and R4 never enters the candidate set.
 		const created = await rt.createTask(
 			"w1",
 			"窗口崩溃恢复的正文",
@@ -503,7 +503,7 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 				},
 			},
 			reworkPrompt: "[talk from boss]\n旧指令",
-			// 必须是当前报告的 stat：否则 `isTaskReportSettled` 会判这一轮已结算，重启后 `readTasks` 直接把它滤掉。
+			// Must be the current report's stat: otherwise `isTaskReportSettled` judges this round settled and `readTasks` filters it out right after restart.
 			priorReportKey: journal.reportStatKey(reportFile(fixture.paths, taskId)),
 		};
 		expectDefined(row, "前置：row 必须存在").state = "active";
@@ -512,13 +512,13 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 		row.run = JSON.parse(JSON.stringify(seededRun));
 		writeTaskLedger(fixture.paths, ledger);
 		rt.tasks.reloadAssignedTasks();
-		// 窗口：`prepareTaskWorkspace` 已置 `started`，目录还没就绪（没有 `dirReady`）。
+		// Window: `prepareTaskWorkspace` has already set `started`, the directory is not ready yet (no `dirReady`).
 		const pendingEntry = liveRoundPending(taskId, wtRec, {
 			generation: 1,
 			prompt: seededRun.reworkPrompt,
 		});
 		rt.pending.set(taskId, pendingEntry);
-		// 建单那一轮的回合/投递也在这一层观察里，投递断言只看窗口这一次。
+		// The round and delivery of the task-creating call are also inside this observation layer; delivery assertions only look at this one window occurrence.
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
 		const text = `窗口里的正文：${taskId} 崩溃前必落盘`;
@@ -527,14 +527,14 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 			talk.ok,
 			`窗口内的追加必须成功：${JSON.stringify(talk)}`,
 		).toBeTruthy();
-		// ① 锁内必须把它写进 run.reworkPrompt（崩溃前唯一的盘上载体）。
+		// (1) It must be written into run.reworkPrompt inside the lock (the only on-disk carrier before a crash).
 		const after = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			after?.run?.reworkPrompt?.includes("崩溃前必落盘") &&
 				after?.run?.reworkPrompt?.includes("旧指令"),
 			`窗口内正文必须累加进 run.reworkPrompt：${JSON.stringify(after?.run?.reworkPrompt)}`,
 		).toBeTruthy();
-		// ② 其它凭据一字不动：活回合靠它们恢复。
+		// (2) Other credentials stay byte-identical: live rounds rely on them to recover.
 		expect(
 			JSON.stringify(after?.run?.started),
 			`窗口持久化只许动 reworkPrompt：started 必须原样：${JSON.stringify(after?.run?.started)}`,
@@ -546,14 +546,14 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 				after?.run?.priorReportKey === seededRun.priorReportKey,
 			`generation/acceptedAt/sender/priorReportKey 必须原样：${JSON.stringify({ ...after?.run, reworkPrompt: undefined, started: undefined })}`,
 		).toBeTruthy();
-		// ③ 窗口不投递。
+		// (3) No delivery during the window.
 		expect(
 			observations.inserts.length === 0 && observations.prompts.length === 0,
 			`窗口内不得投递：${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
 		).toBeTruthy();
 		await rt.stopAndWait();
 		rt.stop();
-		// ④ 新进程（模拟 compose 前崩溃）：`readTasks` 从 run 还原出的 pending 必须带着这段正文。
+		// (4) A new process (simulating a crash before compose): the pending restored from run by `readTasks` must carry this body.
 		const restored = journal
 			.readTasks(fixture.paths)
 			.find((item) => item.taskId === taskId);
@@ -562,7 +562,7 @@ it("task-ledger-persist/E15(崩溃恢复)-窗口内正文必须落进 run.rework
 				restored?.reworkPrompt?.includes("旧指令"),
 			`恢复出来的 pending 必须带着这段正文：${JSON.stringify(restored?.reworkPrompt)}`,
 		).toBeTruthy();
-		// ⑤ 那一轮 compose 出来的提示词里恰好一次。
+		// (5) In the prompt that round composes, exactly once.
 		const rt2 = runtimeInternals(
 			new StewardRuntime({
 				cwd: fixture.dir,

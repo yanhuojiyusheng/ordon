@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：重启恢复、排队与目录认领。
+ * Domain B (`task-ledger-persist`): restart recovery, queueing and dir claiming.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import {
@@ -68,7 +68,7 @@ it("task-ledger-persist/E33-窗口返工给首跑 run 补 priorReportKey：带 r
 			runBefore && runBefore.priorReportKey === undefined,
 			`前置：首跑 run 不带 priorReportKey：${JSON.stringify(runBefore)}`,
 		).toBeTruthy();
-		// 执行期窗口：`prepareTaskWorkspace` 已置 started，`pending.dirReady` 还没置位（真实入口此时走 R5 merge）。
+		// Execution-time window: `prepareTaskWorkspace` has already set started, `pending.dirReady` is not set yet (the real entry takes R5 merge at this point).
 		const livePending = expectDefined(
 			rt.pending.get(taskId),
 			"前置：livePending 必须存在",
@@ -91,8 +91,8 @@ it("task-ledger-persist/E33-窗口返工给首跑 run 补 priorReportKey：带 r
 				afterTalk.run.priorReportKey.length > 0,
 			`窗口分支只补正文时也必须补上返工前的报告基线（缺它报告落地后也判永不结算）：${JSON.stringify(afterTalk?.run)}`,
 		).toBeTruthy();
-		// 报告发布但 run 被保留（真实收尾里 `ownStarted`/session 对不上就不摘 run，见 `settleDeliveredReport`；
-		// 跨前台登记或旧版遗留行都会走到这个口径）。
+		// The report was published but the run was kept (in the real wrap-up `ownStarted`/session do not match, so run is not cleared; see `settleDeliveredReport`;
+		// both cross-foreground registration and rows left by older versions take this rule).
 		const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -153,7 +153,7 @@ it("task-ledger-persist/E33-窗口返工给首跑 run 补 priorReportKey：带 r
 		await rt.stopAndWait();
 		rt.stop();
 	}
-	// 重启：已结算的行不得被 resumeTasks 再排一轮。
+	// Restart: settled rows must not be queued again by resumeTasks.
 	const rt2 = runtimeInternals(
 		new StewardRuntime({
 			cwd: fixture.dir,
@@ -185,7 +185,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 	mkdirSync(dirname(reportPath), { recursive: true });
 	const base = { taskId, reworkPrompt: "[rework from boss]\n补一句" };
 	try {
-		// ① 无报告：无论有无基线都未结算。
+		// (1) No report: unsettled whether or not there is a baseline.
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
 				...base,
@@ -194,7 +194,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 			}),
 			"没有报告文件时必须判未结算",
 		).toBe(false);
-		// ② 前轮旧报告（mtime 早于本轮起跑）：缺基线也必须判未结算，供恢复重跑。
+		// (2) A previous round's old report (mtime earlier than this round's start): must judge unsettled even without a baseline, so recovery can rerun it.
 		const oldAt = Date.now() - 60_000;
 		writeFileSync(reportPath, "前轮旧报告", "utf8");
 		utimesSync(reportPath, oldAt / 1000, oldAt / 1000);
@@ -206,7 +206,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 			}),
 			`缺基线且报告早于本轮起跑时必须判未结算：${JSON.stringify(journal.reportStatKey(reportPath))}`,
 		).toBe(false);
-		// ③ 本轮新报告（mtime 晚于本轮起跑）：缺基线也要判已结算，不误恢复。
+		// (3) This round's new report (mtime later than this round's start): must judge settled even without a baseline, never restoring it by mistake.
 		writeFileSync(reportPath, "本轮新报告", "utf8");
 		const startedAt = Date.now() - 5_000;
 		expect(
@@ -217,7 +217,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 			}),
 			"缺基线但报告写于本轮起跑之后时必须判已结算",
 		).toBe(true);
-		// ④ 有基线：既有语义不动——基线等于当前 stat ⇒ 未结算；不等 ⇒ 已结算。
+		// (4) With a baseline: existing semantics untouched — baseline equals current stat => unsettled; differs => settled.
 		const currentKey = journal.reportStatKey(reportPath);
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
@@ -237,7 +237,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 			}),
 			"有基线且报告已更新时必须判已结算",
 		).toBe(true);
-		// ⑤ 非返工行保持「报告存在即已结算」。
+		// (5) Non-rework rows keep "a report exists means settled".
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
 				taskId,
@@ -251,7 +251,7 @@ it("task-ledger-persist/E34-旧版缺基线行按报告写入时间判定：前�
 	}
 });
 it("task-ledger-persist/E35a-窗口返工写盘失败（非 root/Windows）：回调跑过也不泄漏 pending 基线、账本零写入", async (ctx) => {
-	// chmod 造真写失败在 root / Windows 上不成立：沿用本域 I7 的条件跳过；成功路径断言留在 E35。
+	// chmod cannot produce a real write failure on root / Windows: reuse this domain's I7 conditional skip; the success-path assertion stays in E35.
 	if (process.platform === "win32")
 		ctx.skip("Windows 下 chmod 不产生可移植的读失败");
 	if (process.getuid?.() === 0) ctx.skip("root 下撤写权限不产生 EACCES");
@@ -288,8 +288,8 @@ it("task-ledger-persist/E35a-窗口返工写盘失败（非 root/Windows）：�
 		);
 		expect(pending?.started, "前置：回合必须已在跑").not.toBe(undefined);
 		pending.dirReady = false;
-		// 账本写盘失败（steward 根只读）：回调执行过一次但没落盘，pending 上的基线不得先落内存
-		// （否则重试/后续快照会把没落盘的基线带进下一轮，变成泄漏的"已结算"凭据）。
+		// Ledger write failed (steward root read-only): the callback ran once but nothing persisted, so the baseline on pending must not land in memory first
+		// (otherwise retries/later snapshots would carry an unpersisted baseline into the next round and leak a "settled" credential).
 		chmodSync(stewardDir, 0o555);
 		try {
 			const talk = await rt.reworkTask("boss", taskId, "写盘失败时打回");
@@ -354,7 +354,7 @@ it("task-ledger-persist/E35-窗口返工补基线只认落盘：已有基线一�
 		);
 		expect(pending?.started, "前置：回合必须已在跑").not.toBe(undefined);
 		expectDefined(pending, "前置：pending 必须存在").dirReady = false;
-		// ② 已有基线（run 与 pending 各带一个）：成功返工后一字不动。
+		// (2) A baseline already exists (one on run and one on pending): after a successful rework it stays byte-identical.
 		const ledger = readTaskLedger(fixture.paths);
 		runOf(mustGet(ledger, taskId, "前置：ledger 必须存在")).priorReportKey =
 			"k-keep";
@@ -380,7 +380,7 @@ it("task-ledger-persist/E35-窗口返工补基线只认落盘：已有基线一�
 			`pending 已有基线必须一字不动：${expectDefined(pending, "前置：pending 必须存在").priorReportKey}`,
 		).toBe("k-keep");
 
-		// ③ 无基线的成功路径：落盘后 pending 继承账本上那一份（同一值，不许各写各的）。
+		// (3) Success path without a baseline: after persisting, pending inherits the ledger's copy (same value, no writing each their own).
 		const ledger2 = readTaskLedger(fixture.paths);
 		delete runOf(mustGet(ledger2, taskId, "前置：ledger2 必须存在"))
 			.priorReportKey;
@@ -442,7 +442,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 		},
 	};
 	try {
-		// ① 报告路径被占为目录：目录也有 ino/mtime/size，但绝不是本轮结算报告 —— 判结算就会误恢复后重跑。
+		// (1) The report path is occupied by a directory: directories also have ino/mtime/size, but they are never this round's settle report — judging them settled would restore and rerun by mistake.
 		mkdirSync(reportPath);
 		utimesSync(reportPath, Date.now() / 1000, Date.now() / 1000);
 		expect(
@@ -458,7 +458,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 			journal.readTasks(fixture.paths).some((task) => task.taskId === taskId),
 			"目录占位行必须保留在 readTasks 里等恢复重结算/重跑",
 		).toBeTruthy();
-		// ② 有基线(missing) + 目录占位：两侧都必须是 "missing"，不得比出一份「更新过的报告」。
+		// (2) A baseline (missing) plus a directory placeholder: both sides must be "missing", never compared into an "updated report".
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
 				...base,
@@ -466,7 +466,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 			}),
 			`有基线(missing) + 目录占位必须判未结算：${JSON.stringify(journal.reportStatKey(reportPath))}`,
 		).toBe(false);
-		// ③ 同一路径换成写于起跑之后的可读普通文件：这才算本轮结算证据，账本行被收掉。
+		// (3) The same path replaced by a readable regular file written after the start: only this counts as this round's settle evidence, and the ledger row is collected.
 		rmSync(reportPath, { recursive: true, force: true });
 		writeFileSync(reportPath, "本轮报告", "utf8");
 		const currentKey = journal.reportStatKey(reportPath);
@@ -479,7 +479,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 			!journal.readTasks(fixture.paths).some((task) => task.taskId === taskId),
 			"已结算行必须从 readTasks 收掉",
 		).toBeTruthy();
-		// ④ 有基线两侧：与当前普通文件 stat 一致 ⇒ 未结算；换成新普通文件 ⇒ 已结算。
+		// (4) With a baseline on both sides: equal to the current regular file's stat => unsettled; replaced by a new regular file => settled.
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
 				...base,
@@ -495,7 +495,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 			}),
 			"有基线(旧文件) + 换新普通文件必须判结算",
 		).toBe(true);
-		// ⑤ 符号链接指向普通文件：链接本身不是报告文件（写报告用的是 writeFile+renameSync 的普通文件）。
+		// (5) A symlink pointing at a regular file: the link itself is not a report file (reports are written by writeFile+renameSync as regular files).
 		const realReport = join(fixture.dir, "real-report-target.md");
 		writeFileSync(realReport, "链接目标的报告", "utf8");
 		rmSync(reportPath, { force: true });
@@ -515,7 +515,7 @@ it("task-ledger-persist/N1-非文件 report 不判结算：目录/符号链接�
 			}),
 			"有基线(missing) + 符号链接占位必须判未结算",
 		).toBe(false);
-		// ⑥ 非返工行同样只认普通文件：目录/链接占位不是报告，不得因此收掉恢复资格。
+		// (6) Non-rework rows likewise only accept regular files: a directory/link placeholder is not a report and must not cost it its recovery eligibility.
 		rmSync(reportPath, { force: true });
 		mkdirSync(reportPath);
 		expect(
@@ -542,7 +542,7 @@ it("task-ledger-persist/N2-结算判定只用一次 lstat 快照：存在性证�
 		started: { at: startedAt },
 	};
 	try {
-		// ① 目录占位没有快照：判定入口拿不到「普通文件」证据时直接未结算，不会再去算 key。
+		// (1) A directory placeholder has no snapshot: when the judging entry cannot obtain "regular file" evidence it is directly unsettled and never goes on to compute the key.
 		mkdirSync(reportPath);
 		expect(journal.reportSnapshot(reportPath), "目录占位不得产出报告快照").toBe(
 			undefined,
@@ -550,7 +550,7 @@ it("task-ledger-persist/N2-结算判定只用一次 lstat 快照：存在性证�
 		expect(journal.reportStatKey(reportPath), "目录占位不得给报告签名").toBe(
 			"missing",
 		);
-		// ② 普通文件：同一份快照既作证据又给出 key/mtime，key 与 reportStatKey 完全同源。
+		// (2) A regular file: one snapshot serves as evidence and yields key/mtime, with the key sourced identically to reportStatKey.
 		rmSync(reportPath, { recursive: true, force: true });
 		writeFileSync(reportPath, "本轮报告", "utf8");
 		const snap = expectDefined(
@@ -569,7 +569,7 @@ it("task-ledger-persist/N2-结算判定只用一次 lstat 快照：存在性证�
 		expect(snap.mtimeMs, "快照 mtime 必须是这份文件自己的").toBeGreaterThan(
 			startedAt,
 		);
-		// ③ 判定与快照自洽：拿快照 key 当基线 ⇒ 未结算；换旧基线 ⇒ 已结算。
+		// (3) Judging and snapshot are consistent: taking the snapshot's key as the baseline => unsettled; using an old baseline => settled.
 		expect(
 			journal.isTaskReportSettled(fixture.paths, {
 				...base,
@@ -634,7 +634,7 @@ it("task-ledger-persist/H2-交卷先发布报告再清 run：账本写失败时�
 		rmSync(reportPath, { force: true });
 		const restore = breakLedgerWrite(fixture.paths);
 		try {
-			// 模拟崩溃窗口：报告先 rename 成功，随后账本写盘失败（run 未清）。
+			// Simulate a crash window: the report's rename succeeds first, then the ledger write fails (run not cleared).
 			tasksInternals(rt.tasks).settleDeliveredReport({
 				taskId: task.taskId,
 				pending,
@@ -649,7 +649,7 @@ it("task-ledger-persist/H2-交卷先发布报告再清 run：账本写失败时�
 		const still = readTaskLedger(fixture.paths).get(task.taskId);
 		expect(still?.run, "账本写失败时必须保留 run，不能提前清空").toBeTruthy();
 
-		// 重启：报告 mtime 新于本轮起跑，必须补齐 pending_review 并清掉残留 run。
+		// Restart: the report's mtime is later than this round's start, so pending_review must be filled in and the leftover run cleared.
 		const resumed = rt.resumeTasks();
 		expect(resumed, `已发布报告不应被误重投：${resumed}`).toBe(0);
 		const healed = expectDefined(
@@ -696,7 +696,7 @@ it("task-ledger-persist/H-new-报告落盘失败（报告路径被目录占位�
 	const leftovers = () =>
 		readdirSync(reportsDir).filter((name) => name.endsWith(".tmp"));
 	try {
-		// 场景 A：成员交卷发布（settleTaskOutcome）时报告路径被目录占位 → rename 失败
+		// Scenario A: when the member delivers and publishes (settleTaskOutcome) the report path is occupied by a directory => rename fails
 		const a = await rt.createTask("w1", "交卷发布失败场景");
 		const reportA = reportFile(fixture.paths, a.taskId);
 		rmSync(reportA, { force: true });
@@ -712,7 +712,7 @@ it("task-ledger-persist/H-new-报告落盘失败（报告路径被目录占位�
 			leftovers().length,
 			`交卷发布失败后不得残留 *.tmp：${leftovers().join(", ")}`,
 		).toBe(0);
-		// 场景 B：结单验收报告（finishTask 内 afterWrite）同样清理 tmp
+		// Scenario B: the settle acceptance report (finishTask's afterWrite) likewise cleans up the tmp file
 		const b = await rt.createTask("w2", "结单报告失败场景");
 		await rt.settlePending(3000);
 		const reportB = reportFile(fixture.paths, b.taskId);
@@ -727,7 +727,7 @@ it("task-ledger-persist/H-new-报告落盘失败（报告路径被目录占位�
 			leftovers().length,
 			`结单报告落盘失败后不得残留 *.tmp：${leftovers().join(", ")}`,
 		).toBe(0);
-		// 场景 C：成功路径行为不变 —— 正式报告正常写出且无 tmp 残骸
+		// Scenario C: the success path behaves unchanged — the formal report is written normally with no tmp leftovers
 		const c = await rt.createTask("w2", "成功路径对照");
 		await rt.settlePending(3000);
 		const reportC = reportFile(fixture.paths, c.taskId);

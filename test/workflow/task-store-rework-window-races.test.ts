@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：窗口竞态：双前台、重激活与接管。
+ * Domain B (`task-ledger-persist`): window races: dual foreground, reactivation and takeover.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { expect, it } from "vitest";
@@ -75,15 +75,15 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 		row.run = JSON.parse(JSON.stringify(seededRun));
 		writeTaskLedger(fixture.paths, ledger);
 		rt.tasks.reloadAssignedTasks();
-		// 周宁的真实 binding 顺序：`setMemberDir` 里 `memberDirs.set` 已执行（`memberDir === wt.path`），
-		// 但 `executeTaskBody` 还没走到置 `dirReady` 那一步 —— 这就是 R5 窗口（成员就在该 worktree 里）。
+		// Zhou Ning's real binding order: inside `setMemberDir` the `memberDirs.set` has already run (`memberDir === wt.path`),
+		// but `executeTaskBody` has not reached the point where `dirReady` is set — that is exactly the R5 window (the member is already inside that worktree).
 		poolInternals(rt.pool).memberDirs.set("w1", { cwd: wtRec.path });
 		const pendingEntry = liveRoundPending(taskId, wtRec, {
 			generation: 1,
 			prompt: seededRun.reworkPrompt,
 		});
 		rt.pending.set(taskId, pendingEntry);
-		// 同上：只观察窗口这一次的投递。
+		// Same as above: only observe the delivery made inside the window.
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
 		const text = `窗口里的正文：${taskId} 不许 insert`;
@@ -92,7 +92,7 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 			talk.ok,
 			`R5 窗口内的追加必须成功：${JSON.stringify(talk)}`,
 		).toBeTruthy();
-		// 判 defer：一条 insert 都不许有（周宁实测旧口径会 insert 一条但正文进不了提示词 = 静默丢）。
+		// Judges defer: not a single insert is allowed (Zhou Ning measured that the old rule inserted one but the body never reached the prompt = silently lost).
 		expect(
 			observations.inserts.length,
 			`R5 窗口判 defer，绝不许 insert：${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
@@ -122,7 +122,7 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 			).includes("不许 insert"),
 			`正文必须并进内存 pending（那一轮 compose 才读得到）：${pendingEntry.reworkPrompt}`,
 		).toBeTruthy();
-		// 窗口内同一段要求被换号/重试再次提交：幂等追加，不得变成两遍。
+		// The same request resubmitted within the window under a new number or retry: idempotent append, never two copies.
 		const retry = await rt.reworkTask("boss", taskId, text);
 		expect(
 			retry.ok,
@@ -165,8 +165,8 @@ it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之�
 	let taskId = "";
 	let windowTalk: Promise<unknown> | undefined;
 	rt.pool.setMemberDir = async (...args) => {
-		// 真实 barrier：`setMemberDir` 还没返回（`memberDirs` 未更新、`dirReady` 未置），此刻打回一条 reworkTask。
-		// 这一轮的组合提示词必须发生在切目录之后，否则这段正文只会进会话、永远进不了提示词。
+		// A real barrier: `setMemberDir` has not returned yet (`memberDirs` unchanged, `dirReady` unset) and a reworkTask is sent back right now.
+		// This round's combined prompt must be built after the directory switch, or that body only lands in the session and never reaches the prompt.
 		if (taskId && windowTalk === undefined && args[1] !== undefined) {
 			windowTalk = rt.reworkTask("boss", taskId, windowText);
 		}
@@ -193,7 +193,7 @@ it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之�
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
 		windowTalk = undefined;
-		// 打回一条：这一轮会切回该 worktree，钩子在 `setMemberDir` 里再追加一条 talk（= 窗口内）。
+		// Send one back: this round will switch back to that worktree, and the hook appends another talk inside `setMemberDir` (= inside the window).
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
@@ -240,14 +240,14 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 	);
 	stubPool(rt);
 	const observations = observeDirs(rt);
-	// 返工那一轮卡住：跑起来之后读账本，能看到 `run` 快照里是不是两条正文。
+	// The rework round is wedged: after it starts, reading the ledger shows whether the `run` snapshot holds two bodies.
 	const runGate = Promise.withResolvers();
-	// 必须在**进闸门之前**记下提示词：卡在闸门里的那一轮已经算起了一轮，等闸门放行再记会把「起了几轮」看漏。
+	// The prompt must be recorded **before entering the gate**: a round wedged inside the gate already counts as started, so recording after the gate opens would miss "how many rounds started".
 	const roundPrompts: ObservedInsert[] = [];
 	const recordedRun = rt.pool.runTask.bind(rt.pool);
 	rt.pool.runTask = async (name, text, ...rest) => {
 		roundPrompts.push({ name, text, dir: rt.pool.memberDir(name) });
-		// 起跑提示改为指向最新契约后，正文不再贴在 prompt 里；闸门按「这是返工回合」识别。
+		// With the start prompt now pointing at the latest contract, the body is no longer pasted into the prompt; the gate identifies the round by "this is a rework turn".
 		if (text.includes("Rework task")) await runGate.promise;
 		return recordedRun(name, text, ...rest);
 	};
@@ -275,17 +275,17 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 		).toBeTruthy();
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
-		// `createTask` 那一轮也是 `runTask`，先清掉它，只数返工这一轮。
+		// The `createTask` round is also a `runTask`, so clear it first and count only the rework round.
 		roundPrompts.length = 0;
 		const fence = fenceSyncMemberContext(rt);
-		// 第一条：激活后卡在 `syncMemberContext` 上（已登记、未入队）。
+		// The first one: after activation it is wedged on `syncMemberContext` (registered, not yet enqueued).
 		const firstTalk = rt.reworkTask(
 			"boss",
 			taskId,
 			`${firstText}（${taskId}）`,
 		);
 		await fence.entered;
-		// 第二条：此刻账本已是 active、内存里必须已经有第一条登记的那条 pending。
+		// The second one: the ledger is already active now, and memory must already hold the pending registered by the first.
 		const secondTalk = await rt.reworkTask(
 			"boss",
 			taskId,
@@ -301,7 +301,7 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 			secondTalk.ok,
 			`第二条 talk 必须成功：${JSON.stringify(secondTalk)}`,
 		).toBeTruthy();
-		// 等返工那一轮真跑起来（它被 runGate 卡住，方便读账本）。
+		// Wait for the rework round to really start (it is wedged on runGate, which makes the ledger easy to read).
 		for (let i = 0; i < 400 && roundPrompts.length === 0; i += 1) {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
@@ -360,8 +360,8 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 	);
 	stubPool(rt);
 	const observations = observeDelivery(rt);
-	// 目标成员必须是**非写角色**（老周是 manager）：只有非写成员手里的排队返工才走「insert 驱动」那条
-	// 分支（`mainSchedule` 的 else 分支直接 `startRework`，那条路上 `requireExistingRow` 已经挡住取消）。
+	// The target member must be a **non-write** role (Lao Zhou is a manager): only queued rework in a non-write member's hands takes the "insert to drive" branch
+	// (`mainSchedule`'s else branch goes straight to `startRework`, where `requireExistingRow` already blocks cancellation).
 	const headGate = Promise.withResolvers();
 	let runs = 0;
 	rt.pool.runTask = async () => {
@@ -378,7 +378,7 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 			rt.taskQueues.has("m_fix"),
 			"前置：成员手里必须有一条在途队列",
 		).toBeTruthy();
-		// `rt.insert` 自己也会走一次 `pool.insert`：断言只看这次 talk 引起的投递。
+		// `rt.insert` itself also goes through `pool.insert`: assert only on the delivery caused by this talk.
 		observations.inserts.length = 0;
 		appendLedger(fixture.paths, [
 			{
@@ -422,8 +422,8 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 			result.message.includes("was not sent"),
 			`失败文案必须写清未发出：${result.message}`,
 		).toBeTruthy();
-		// 取消本身会通知成员（`[steward] 任务 … 已由 boss 取消`），那条是取消的合法副作用；
-		// 这里只要求**这次 talk 的正文**一条都没投出去。
+		// Cancellation itself notifies the member (`[steward] task ... was cancelled by boss`), which is a legitimate side effect of cancelling;
+		// here only "not one body of this talk was delivered" is required.
 		const talkInserts = observations.inserts.filter((item) =>
 			item.text?.includes("请补测试"),
 		);
@@ -440,9 +440,9 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 			!readTaskLedger(fixture.paths).has(taskId),
 			"盘上也不得留下这一行",
 		).toBeTruthy();
-		// ④ⓐ：取消之后那条已入队的回合必须自己判成「不再 active」而空跑 —— `active()` 是
-		// `!stopped && !cancellation.signal.aborted && pending.get(id) === pending`，取消把三样都破了。
-		// 放掉那条占着成员队列的头单，再看被取消的返工有没有偷偷跑起来。
+		// (4a): after the cancellation the already-enqueued round must judge itself "no longer active" and no-op — `active()` is
+		// `!stopped && !cancellation.signal.aborted && pending.get(id) === pending`, and a cancellation breaks all three.
+		// Release the head order occupying the member's queue, then check whether the cancelled rework secretly ran.
 		headGate.resolve();
 		await rt.settlePending(8000);
 		expect(runs, `取消后那条回合不得再跑（只该空跑早退）：runs=${runs}`).toBe(
@@ -522,7 +522,7 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 			result.message.includes(taskId),
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
-		// 三态里的第二态：正文已经交出去了，文案必须说「已送达」，不许说「未发出」。
+		// The second of the three states: the body is already delivered, so the copy must say "delivered", never "not sent".
 		expect(
 			result.message.includes("body was delivered") && !result.message.includes("was not sent"),
 			`已投出后被取消，文案不能说「未发出」：${result.message}`,
@@ -571,7 +571,7 @@ it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中�
 		const created = await rt.createTask("m_fix", "join 取消单");
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		// R3 现场：原轮「已 started 且目录就绪」，打回只能 steer（`join`）。
+		// R3 scene: the original round is "already started with the directory ready", so sending it back can only steer (`join`).
 		rt.pending.set(taskId, {
 			taskId,
 			target: "m_fix",
@@ -646,8 +646,8 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
 		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
 		const acceptedAt = 1700000000000;
-		// 现场照抄 `createTask(..., {isolate:true})` 早排那一格：pending 只有 `text`、**没有** `reworkPrompt`；
-		// 账本 run 是 `queueTask` 写的旧快照，同样没有 `reworkPrompt`。
+		// Copy the scene from `createTask(..., {isolate:true})`'s early-enqueue slot: pending has only `text`, **no** `reworkPrompt`;
+		// the ledger run is the old snapshot written by `queueTask`, equally without `reworkPrompt`.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		expectDefined(row, "前置：row 必须存在").state = "active";
@@ -747,7 +747,7 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 		await rt.settlePending(5000);
 		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
 		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
-		// 造「已早排、还没开跑」的现场：`taskPromises` 有链（`decideDelivery` 判 defer）、`started` 未置。
+		// Build the "already enqueued, not started" scene: `taskPromises` has a chain (decideDelivery judges defer) and `started` is unset.
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
 		expectDefined(row, "前置：row 必须存在").state = "active";
@@ -775,7 +775,7 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 		});
 		const parked = Promise.resolve();
 		rt.taskPromises.set(taskId, parked);
-		// 「成员此刻已经在那个 worktree 里」：这一条正是 needsLedgerWrite 旧口径会判 false 的那格。
+		// "The member is already inside that worktree right now": this is exactly the cell where the old needsLedgerWrite rule judged false.
 		rt.pool.memberDir = () => wtRec.path;
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
@@ -874,7 +874,7 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 			cancellation: new AbortController(),
 			reworkPrompt: oldText,
 			reworkWorktree: wtRec,
-			// 没有任何驱动者（没 `started`、`taskPromises` 也没有链）：后来的 talk 必须能接手驱动。
+			// Nobody drives it (no `started`, no chain in `taskPromises`): a later talk must be able to take over and drive it.
 		};
 		rt.pending.set(taskId, pendingEntry);
 		observations.inserts.length = 0;
@@ -935,7 +935,7 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 		const created = await rt.createTask("m_fix", "join 失败单");
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		// R3 现场：原轮「已 started 且目录就绪」→ 打回只能 steer（`join`）。
+		// R3 scene: the original round is "already started with the directory ready" -> sending it back can only steer (`join`).
 		const liveRound = {
 			taskId,
 			target: "m_fix",
@@ -981,8 +981,8 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 				rt.pending.get(taskId) === liveRound,
 			"投递失败不得换掉那条在跑回合的 pending（登记对象必须原样或撤掉）",
 		).toBeTruthy();
-		// 这次 R3 的登记本身已经落盘（active/未结算），失败的是投递：账本只能保持这一份登记，
-		// 既不回滚成 pending_review，也不许出现第二份/被删掉的行。
+		// This R3 registration has already persisted (active/unsettled); the failure is in delivery, so the ledger must keep exactly this one registration,
+		// neither rolling back to pending_review nor producing a second/deleted row.
 		const after = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			after !== undefined &&

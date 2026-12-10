@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：锁忙/结单/返工/回执的正常与竞争路径。
+ * Domain B (`task-ledger-persist`): normal and racing paths for lock busy / finish / rework / receipts.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -39,7 +39,7 @@ import {
 	unpersistedReason,
 } from "./_ledger-fixture.ts";
 
-// ---------------------------------------------------------------- A. 正常路径
+// ---------------------------------------------------------------- A. Normal path
 
 it("task-ledger-persist/A1-正常：无竞争时建单成功、盘与内存一致，且不产生任何未落盘告警", async () => {
 	const fixture = freshProject("ledger-ok");
@@ -104,7 +104,7 @@ it("task-ledger-persist/A2-正常：锁释放后下一次调用自然成功，�
 		"前置：子进程必须真的占住项目锁（否则本用例什么也没测到）",
 	).toBeTruthy();
 	try {
-		// 非 strict 的 mutate 在锁忙时降级（回调不执行、盘不动、内存不动）。
+		// A non-strict mutate degrades when the lock is busy (callback not run, disk untouched, memory untouched).
 		let ran = 0;
 		const degraded = rt.tasks.mutateAssignedTasks(
 			(tasks, markDirty) => {
@@ -145,7 +145,7 @@ it("task-ledger-persist/A2-正常：锁释放后下一次调用自然成功，�
 			warnings.some((text) => text.includes("nothing was persisted this time")),
 			`锁忙必须告警「未落盘」：${JSON.stringify(warnings)}`,
 		).toBeTruthy();
-		// 他人工单逐字段仍在（写盘失败/锁忙都不得整份覆盖别人的账本）。
+		// A foreign order survives field by field (neither a write failure nor a busy lock may overwrite someone else's whole ledger).
 		const keep = readTaskLedger(fixture.paths).get("t-keep-normal");
 		expect(
 			keep?.lastReportText,
@@ -154,7 +154,7 @@ it("task-ledger-persist/A2-正常：锁释放后下一次调用自然成功，�
 	} finally {
 		await lock.release();
 	}
-	// 锁释放后同一次变更真正落盘。
+	// After the lock is released the same change really lands on disk.
 	const now = rt.tasks.mutateAssignedTasks(
 		(tasks, markDirty) => {
 			tasks.set("t-now-applied", {
@@ -190,7 +190,7 @@ it("task-ledger-persist/A2-正常：锁释放后下一次调用自然成功，�
 	).toBeTruthy();
 	rt.stop();
 });
-// ---------------------------------------------------------------- B. 真实入口：建单 strict
+// ---------------------------------------------------------------- B. real entry points: strict task creation
 
 it("task-ledger-persist/B1-锁忙建单：createTask 抛可重试错误，盘上无该 id、内存无残留、无 pending/worktree 泄漏", async () => {
 	const fixture = freshProject("ledger-create-busy");
@@ -255,7 +255,7 @@ it("task-ledger-persist/B1-锁忙建单：createTask 抛可重试错误，盘上
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- C. 真实入口：结单
+// ---------------------------------------------------------------- C. real entry points: settling
 
 it("task-ledger-persist/C1-锁忙结单：finishTask 不谎报 done，盘上行仍在、内存一致，释放后重试成功", async () => {
 	const fixture = freshProject("ledger-finish-busy");
@@ -343,7 +343,7 @@ it("task-ledger-persist/C1-锁忙结单：finishTask 不谎报 done，盘上行�
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- C2. 结单等待期被另一前台重激活
+// ---------------------------------------------------------------- C2. reactivated by another foreground while settling waits
 
 it("task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内行指纹不符就不删行、不写报告", async () => {
 	const fixture = freshProject("ledger-finish-reactivated");
@@ -385,8 +385,8 @@ it("task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内�
 	rt.pending.set(taskId, pendingEntry);
 	rt.writers.set(taskId, "w1");
 	let abortCalled = false;
-	// 阶段 1 的 5s 中止等待正是双前台窗口：让「另一个前台」在这里完成 rework_task 的账本重激活。
-	// 旧实现只在锁内复核「行还在不在」，会把这条刚重激活的行当成旧行删掉。
+	// Phase 1's 5s abort wait is exactly the two-foreground window: let "another foreground" complete rework_task's ledger reactivation here.
+	// The old implementation only re-checked "is the row still there" inside the lock, so it deleted this freshly reactivated row as if it were the old one.
 	rt.pool.abort = async () => {
 		abortCalled = true;
 		const ledger = readTaskLedger(fixture.paths);
@@ -428,7 +428,7 @@ it("task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内�
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- D. 真实入口：返工 / 回执 / 花名册
+// ---------------------------------------------------------------- D. real entry points: rework / receipts / roster
 
 it("task-ledger-persist/D1-锁忙返工：sendTalk 显式失败（不投递/不入队/盘不动），释放后返工真正落盘并投递", async () => {
 	const fixture = freshProject("ledger-rework-busy");
@@ -465,7 +465,7 @@ it("task-ledger-persist/D1-锁忙返工：sendTalk 显式失败（不投递/不�
 		const lock = await holdLockElsewhere(fixture.paths);
 		expect(lock.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
 		try {
-			// 真入口：部长打回成员。返工激活与 run 快照必须一次落盘；落不了盘就只能显式失败。
+			// Real entry: a manager sends it back. The rework activation and the run snapshot must persist in one go; if they cannot, it must fail explicitly.
 			const talk = await rt.reworkTask("boss", taskId, "打回：请补测试");
 			expect(
 				!talk.ok,
@@ -516,7 +516,7 @@ it("task-ledger-persist/D1-锁忙返工：sendTalk 显式失败（不投递/不�
 		} finally {
 			await lock.release();
 		}
-		// 锁释放后同样的返工动作真正落盘，这时才允许投递。
+		// After the lock is released the same rework action really lands on disk, and only then may delivery happen.
 		const again = await rt.reworkTask(
 			"boss",
 			taskId,
@@ -549,7 +549,7 @@ it("task-ledger-persist/D1-锁忙返工：sendTalk 显式失败（不投递/不�
 it("task-ledger-persist/D2-锁忙回执：deliverReport 落库不抛错、告警未落盘、盘字节不变，释放后落盘", async () => {
 	const fixture = freshProject("ledger-report-busy");
 	buildTeam(fixture);
-	// 直接按账本格式预置一条在途工单（不派活、不起回合），把回执路径的并发干扰降到零。
+	// Seed one in-flight order directly in ledger format (no dispatch, no round started) to keep concurrent interference off the receipt path.
 	seedLedger(fixture.paths, [
 		{
 			taskId: "t-20261203120000-report-busy",
@@ -593,7 +593,7 @@ it("task-ledger-persist/D2-锁忙回执：deliverReport 落库不抛错、告警
 		const lock = await holdLockElsewhere(fixture.paths);
 		expect(lock.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
 		try {
-			// 真入口：成员交卷回执（runtime-delivery.ts:423 的 non-strict mutate）。
+			// Real entry: the member's delivery receipt (the non-strict mutate at runtime-delivery.ts:423).
 			report("锁忙时的交卷正文");
 			expect(
 				warnings.some((text) => text.includes("nothing was persisted this time")),
@@ -644,7 +644,7 @@ it("task-ledger-persist/D2-锁忙回执：deliverReport 落库不抛错、告警
 it("task-ledger-persist/D3-锁忙花名册：fire 显式失败（不谎报暂离）、盘上花名册与账本均不变，释放后一次成功且账本清干净", async () => {
 	const fixture = freshProject("ledger-roster-busy");
 	buildTeam(fixture);
-	// 停活前盘上有 w2 一条在途记录：成功那次清理一定会走到 runtime-roster.ts:634。
+	// Before the fire the disk holds one in-flight record for w2: the successful cleanup definitely passes through runtime-roster.ts:634.
 	seedLedger(fixture.paths, [
 		{
 			taskId: "t-roster-busy",
@@ -676,7 +676,7 @@ it("task-ledger-persist/D3-锁忙花名册：fire 显式失败（不谎报暂离
 		} finally {
 			await lock.release();
 		}
-		// 花名册提交同样要拿项目锁：锁忙时整次停活必须显式失败，绝不能报「已暂离」而盘上人还在。
+		// The roster commit also needs the project lock: a busy lock must fail the whole fire explicitly, never report "away" while the person is still on disk.
 		expect(
 			!blocked.ok,
 			`锁忙时 fire 必须显式失败：${JSON.stringify(blocked)}`,
@@ -698,7 +698,7 @@ it("task-ledger-persist/D3-锁忙花名册：fire 显式失败（不谎报暂离
 			rt.assignedTasks.has("t-roster-busy"),
 			"内存账本必须与盘一致",
 		).toBeTruthy();
-		// 释放后同一次停活真正落盘：人暂离 + 账本行删除。
+		// After release the same fire really lands on disk: the member is away and the ledger row is deleted.
 		const fired = await rt.fire(["w2"]);
 		expect(
 			fired.ok,
@@ -720,12 +720,12 @@ it("task-ledger-persist/D3-锁忙花名册：fire 显式失败（不谎报暂离
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- E. 读坏 / 写坏 fail-closed
+// ---------------------------------------------------------------- E. bad reads / bad writes fail closed
 
 it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节完全不动、非 strict 不抛到主链、告警「损坏」", async () => {
 	const fixture = freshProject("ledger-corrupt");
 	buildTeam(fixture);
-	// 先用真实 writeTaskLedger 写一条他人工单（含正文，便于断言「别人的字节一字未动」）。
+	// First write a foreign order through the real writeTaskLedger (with a body, so "nobody else's bytes changed" can be asserted).
 	const keep = {
 		taskId: "t-keep-corrupt",
 		target: "w1",
@@ -754,14 +754,14 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 	);
 	stubPool(rt);
 	try {
-		// 内存里已加载这条工单，然后把盘上字节破坏成不可解析的 JSON。
+		// The order is already loaded in memory, then the on-disk bytes are corrupted into unparseable JSON.
 		expect(
 			rt.assignedTasks.get(keep.taskId)?.state,
 			"前置：内存已加载该工单",
 		).toBe("active");
 		writeFileSync(fixture.paths.tasks, good.slice(0, good.length - 40), "utf8");
 		const brokenBytes = ledgerBytes(fixture.paths);
-		// 真入口：成员交卷回执（非 strict mutate 的唯一写盘点）此刻绝不能把坏账本整份重写。
+		// Real entry: the member's delivery receipt (the only write point of a non-strict mutate) must not rewrite the broken ledger wholesale here.
 		const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -787,14 +787,14 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 			rt.assignedTasks.get(keep.taskId)?.state,
 			"内存状态不得被推进成 pending_review",
 		).toBe("active");
-		// 真入口：strict 建单必须在同一坏账本上抛可重试错误，而不是假装成功。
+		// Real entry: strict creation must raise a retryable error on the same broken ledger instead of pretending success.
 		const error = await failureOf(async () => {
 			await rt.createTask("w1", "坏账本建单");
 		}, "预期必抛");
 
-		// 建单的第一道读盘（`insert()` 的 `readTasks()` 预检，runtime-tasks.ts:270）会先于账本 mutate 抛错；
-		// 那条路径抛的是原始读错文案，这里只要求「显式失败、不假装成功」。账本层面的 fail-closed 契约
-		// 由下面直连 `TaskStore.mutate` 的断言逐条钉死。
+		// Creation's first disk read (the `readTasks()` precheck in `insert()`, runtime-tasks.ts:270) throws before the ledger mutate;
+		// that path raises the raw read error text, so here only "fails explicitly, no fake success" is required. The ledger-level fail-closed contract
+		// is pinned assertion by assertion by the `TaskStore.mutate` calls directly below.
 		expect(error, "坏账本时建单不得假装成功").not.toBe(undefined);
 		expect(
 			error instanceof TaskLedgerUnpersistedError
@@ -802,7 +802,7 @@ it("task-ledger-persist/E1-读坏：账本变坏 JSON 后 fail-closed，字节�
 				: error.message.includes("Task ledger is corrupt and cannot be read"),
 			`坏账本时建单必须抛出读盘失败：${error?.name}: ${error?.message}`,
 		).toBeTruthy();
-		// 直连 store：strict 读坏必须抛 `TaskLedgerUnpersistedError("read")` —— 可辨认、可重试。
+		// Straight to the store: a strict bad read must throw `TaskLedgerUnpersistedError("read")` — recognizable and retryable.
 		const directStore = new TaskStore(stewardPaths(fixture.dir), {
 			retry: NO_RETRY,
 		});
@@ -863,7 +863,7 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 		return doneOutcome("初稿");
 	};
 	const taskId = "t-20261203120000-writefail";
-	// 另一条他人工单先放在盘上，用它证明「写坏不会整份覆盖/丢别人的活」。
+	// Another foreign order sits on disk first, proving a failed write neither overwrites the whole ledger nor loses someone else's work.
 	const other = {
 		taskId: "t-keep-writefail",
 		target: "w2",
@@ -886,9 +886,9 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 		).toBe("pending_review");
 		const beforeBytes = ledgerBytes(fixture.paths);
 		const beforeIds = ledgerIds(fixture.paths);
-		// 真实写盘失败：把 `writeJsonAtomic` 的 tmp 路径建成目录 —— 写临时文件必失败，读账本仍然正常。
+		// A real write failure: make the `writeJsonAtomic` tmp path a directory — writing the temp file must fail while ledger reads still work.
 		const repairLedger = breakLedgerWrite(fixture.paths);
-		// 非 strict 入口：成员交卷回执把它推进 pending_review 的同一个 mutate 现在会写盘失败。
+		// Non-strict entry: the member's delivery receipt moving it to pending_review in the same mutate now fails to write.
 		const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -906,7 +906,7 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 			sameBytes(ledgerBytes(fixture.paths), beforeBytes),
 			"写盘失败期间盘上一个字节都没变",
 		).toBeTruthy();
-		// 内存不得先行删除/前进：本次内存态仍等于上一份成功读到的磁盘态。
+		// Memory must not delete/advance first: the in-memory state still equals the last successfully read disk state.
 		expect(
 			rt.assignedTasks.get(taskId)?.state,
 			"写盘失败时内存不得前进（避免盘上还在、内存已删）",
@@ -923,7 +923,7 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 			rt.assignedTasks.get(taskId)?.lastReportText,
 			"未落盘的交卷正文不得进内存",
 		).not.toBe("写盘失败时的交卷");
-		// 恢复写盘能力后，下一次 mutate 必须真的落盘（这就是「可重试」）。
+		// Once writing works again the next mutate must really persist (that is what "retryable" means).
 		repairLedger();
 		expect(
 			ledgerIds(fixture.paths).join(","),
@@ -951,7 +951,7 @@ it("task-ledger-persist/E2-写坏：写盘失败时非 strict 不改内存、告
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- G. 账本没落盘 = 不结算
+// ---------------------------------------------------------------- G. ledger not persisted = not settled
 
 it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算、账本行仍 active 且 run 未摘，释放后可结单（不留幽灵）", async () => {
 	const fixture = freshProject("ledger-settle-busy");
@@ -968,7 +968,7 @@ it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算�
 			onWarning: (message) => warnings.push(message),
 		}),
 	);
-	// 让回合在「锁已被占住」之后才跑完，收尾那一步才真的会撞上锁忙。
+	// Let the round finish only after the lock is already held, so the wrapping-up step really hits a busy lock.
 	const runsGate = Promise.withResolvers();
 	rt.pool.say = async () => {};
 	rt.pool.insert = async (_name, text) => {
@@ -997,12 +997,12 @@ it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算�
 		const lock = await holdLockElsewhere(fixture.paths);
 		expect(lock.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
 		try {
-			// 回合跑完并收尾，但账本这一步锁忙：本次交付**不结算**，正式报告与回执一个都不能出现。
+			// The round finished and wrapped up, but this ledger step found the lock busy: this delivery is **not settled** and no formal report or receipt may appear.
 			runsGate.resolve();
 			await rt.settlePending(8000);
-			// 锁忙窗口里账本各步都可能在重试耗尽后降级：通用忙提示（task-store）与「未结算」
-			// 收尾提示（runtime-tasks）属于两个类别。这里按类别+上界断言，别把「本单恰一条」
-			// 写成「全局只一条」——后者随锁忙时序抖动。
+			// In a busy-lock window every ledger step may degrade after the retry budget is spent: the generic busy notice (task-store) and the "not settled"
+			// closing notice (runtime-tasks) belong to two classes. Assert per class with an upper bound; never turn "exactly one of this kind here"
+			// into "exactly one globally" — the latter jitters with busy-lock timing.
 			const settleWarnings = warnings.filter((text) => text.includes("not settled"));
 			const busyWarnings = warnings.filter(
 				(text) => text.startsWith("task ledger") && !text.includes("not settled"),
@@ -1053,8 +1053,8 @@ it("task-ledger-persist/G1-锁忙收尾：正式报告不写、告警未结算�
 		} finally {
 			await lock.release();
 		}
-		// 报告已落盘 ⇒ `isTaskReportSettled` 为真 ⇒ 重启/恢复都不会重跑这一单。
-		// 人还在账本里是「可重试」的正当形态；下一次成功落盘的入口（结单）把它收干净。
+		// The report is persisted => `isTaskReportSettled` is true => neither a restart nor a recovery reruns this order.
+		// The member still being in the ledger is the legitimate "retryable" shape; the next entry point that persists successfully (settling) cleans it up.
 		const finished = await rt.finishTask("boss", id, {
 			outcome: "done",
 			summary: "锁释放后验收",

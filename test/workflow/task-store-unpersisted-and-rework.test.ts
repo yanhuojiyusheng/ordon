@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：未落盘告警、真写失败（EACCES）与返工落盘。
+ * Domain B (`task-ledger-persist`): unpersisted warnings, real write failures (EACCES) and rework persistence.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import {
@@ -49,11 +49,11 @@ import {
 	unpersistedReason,
 } from "./_ledger-fixture.ts";
 
-// ---------------------------------------------------------------- I. 未落盘 = 不结算（三轮）
+// ---------------------------------------------------------------- I. Not persisted = not settled (three rounds)
 
 it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无 [reply from、告警未结算、账本行仍 active 未摘，恢复后续跑才写报告", async (ctx) => {
-	// root 下 EACCES 不生效（一切仍可写），这条真写失败用例只能非 root 跑。
-	// R-17：跳过必须显式标记并计入 skipped，不能再早退冒充 PASS。
+	// EACCES has no effect under root (everything stays writable), so this real-write-failure case can only run as non-root.
+	// R-17: a skip must be marked explicitly and counted as skipped; it may no longer early-return pretending to be a PASS.
 	if (process.getuid?.() === 0) {
 		ctx.skip("root 下 EACCES 不生效，无法造真 write 失败");
 	}
@@ -84,8 +84,8 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 		await runsGate.promise;
 		return doneOutcome("完成：I1");
 	};
-	// 账本写不进去：账号根目录（tasks.json 与它的 .tmp 都在这层）只给读+执行。
-	// reports/ 子目录仍可写 —— 这才证明「正式报告零字节变化」是因为**没写**，而不是写失败。
+	// The ledger cannot be written: the account root dir (holding both tasks.json and its .tmp) is read+execute only.
+	// The reports/ subdirectory stays writable — that is what proves the "zero-byte change in the formal report" comes from it never being written, not from a failed write.
 	const stewardDir = dirname(fixture.paths.tasks);
 	try {
 		const created = await rt.createTask(
@@ -97,7 +97,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 		);
 		const id = created.taskId;
 		const reportPath = created.reportPath;
-		// 等回合真正开跑（started 快照已落盘）再动手，避免把开工写盘也算到「收尾写失败」里。
+		// Wait until the turn really starts (the started snapshot is on disk) before acting, so the kickoff write is not counted as the "teardown write failure".
 		await turnStarted.promise;
 		mkdirSync(dirname(reportPath), { recursive: true });
 		writeFileSync(
@@ -160,8 +160,8 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 			sameBytes(ledgerBytes(fixture.paths), ledgerBefore),
 			"写失败时账本必须逐字节不变",
 		).toBeTruthy();
-		// 恢复权限后重跑同一张工单：回合身份照原样重排（与恢复路线同形：pending.resuming 不必置位，
-		// 行已在盘上，queueTask 不会重写它），只把这轮跑完并收尾 —— 这次账本写得进去，才允许写报告。
+		// Rerun the same order after restoring permissions: round identity is rebuilt as-is (same shape as the recovery route: pending.resuming need not be set,
+		// the row is already on disk so queueTask will not rewrite it), the round simply runs and wraps up — only when the ledger write succeeds may the report be written.
 		const retryPending = rt.tasks.newPendingTask(
 			"w1",
 			"权限写失败（重试）",
@@ -231,9 +231,9 @@ it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推�
 		);
 		const id = created.taskId;
 		const reportPath = created.reportPath;
-		// 等回合真正开跑（started 快照已落盘）再撮他台的版本，否则开跑写盘会把我们的字节比较搅掉。
+		// Wait for the round to really start (the started snapshot persisted) before snapshotting the other side's version, or the start write would disturb the byte comparison.
 		await turnStarted.promise;
-		// 模拟另一个前台在我们回合跑的同时把这行推进/换代：盘上已是它写的版本。
+		// Simulate another foreground advancing/switching this row while our round runs: the disk already holds its version.
 		const row = readTaskLedger(fixture.paths).get(id);
 		expect(row, "前置：盘上要有这行").not.toBe(undefined);
 		seedLedger(fixture.paths, [
@@ -326,11 +326,11 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 		}),
 	);
 	stubPool(rt);
-	// 屏障/投递入口的入参抓取：`settlesTask` 与 doneHint 都从这里看。
+	// Input capture for the barrier/delivery entry points: `settlesTask` and doneHint are both read from here.
 	rt.delivery.announceToBoss = (text, urgent, opts) => {
 		announced.push({ text, urgent, opts });
 	};
-	// 占位：未落盘时这两个内存集合一条都不能被摘。
+	// Placeholder: none of these two in-memory sets may be dropped while unpersisted.
 	const pendingEntry = {
 		taskId,
 		target: "w1",
@@ -427,7 +427,7 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- H. typed 结果（二轮返工）
+// ---------------------------------------------------------------- H. typed results (second-round rework)
 
 it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1 次、绝不进重试，strict 抛 reason=callback、非 strict 返回 applied:false", async () => {
 	const fixture = freshProject("ledger-callback-busy");
@@ -447,7 +447,7 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 		},
 	]);
 	const warnings: string[] = [];
-	// 重试预算故意给 5 次：只要回调被重跑，`calls` 就会 > 1。
+	// The retry budget is deliberately 5: `calls` exceeds 1 as soon as the callback is rerun.
 	const store = new TaskStore(paths, {
 		retry: { attempts: 5, intervalMs: 0 },
 		onUnpersisted: (message) => warnings.push(message),
@@ -517,7 +517,7 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 		`文案要写清未落盘：${expectDefined(strictError, "前置：strict 回调必须抛错").message}`,
 	).toBeTruthy();
 
-	// 回调里的**非锁**业务错误两种模式都原样上抛：包成持久化失败会被降级路径吞成静默。
+	// A **non-lock** business error inside the callback is rethrown as-is in both modes: wrapping it as a persistence failure gets it swallowed by the degraded path.
 	let businessError: Error | undefined;
 	try {
 		store.mutate(() => {
@@ -561,7 +561,7 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 	});
 	store.load();
 	const beforeBytes = ledgerBytes(paths);
-	// 真实写盘失败：tmp 路径建成目录（读账本仍正常，失败点一定是 write 而不是 read）。
+	// A real write failure: the tmp path is a directory (ledger reads still work, so the failure point is certainly write, not read).
 	const repairLedger = breakLedgerWrite(paths);
 	const outcome = store.mutate((tasks, markDirty) => {
 		tasks.delete("t-seed-write");
@@ -584,7 +584,7 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 		warnings.some((text) => text.includes("nothing was persisted this time")),
 		`必须告警未落盘：${JSON.stringify(warnings)}`,
 	).toBeTruthy();
-	// 恢复写盘能力后同一变更重试：返回 applied:true 并真的落盘。
+	// After writing works again the same change is retried: it returns applied:true and really persists.
 	repairLedger();
 	expect(
 		sameBytes(ledgerBytes(paths), beforeBytes),
@@ -636,7 +636,7 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 			? readFileSync(created.reportPath)
 			: undefined;
 		expect(ledgerBefore, "前置：盘上必须已有账本").not.toBe(undefined);
-		// 真写失败（tmp 路径建成目录）：finishTask 的 strict 删除必失败，账本仍可读。
+		// A real write failure (tmp path is a directory): finishTask's strict delete must fail, and the ledger stays readable.
 		const repairLedger = breakLedgerWrite(fixture.paths);
 		const res = await rt.finishTask("boss", id, {
 			outcome: "done",
@@ -665,7 +665,7 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 			sameBytes(reportBefore, reportAfter),
 			"结单失败不得改写报告（不产生 done 回执）",
 		).toBeTruthy();
-		// 恢复写盘能力后重试：这次必须真的结单。
+		// Retried after writing works again: this time it must really settle.
 		repairLedger();
 		const retried = await rt.finishTask("boss", id, {
 			outcome: "done",
@@ -701,8 +701,8 @@ it("task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一�
 	]);
 	const store = new TaskStore(paths, { retry: NO_RETRY });
 	store.load();
-	// 模拟人类失误：改了记录却忘记 markDirty（批量改多行时最容易漏最后一处）。
-	// `applied:true` 一旦是假的，调用方会拿着「已生效」的结论继续往下走。
+	// Simulate a human mistake: records are changed but markDirty is forgotten (easiest to miss on the last of many batched row edits).
+	// Once `applied:true` is a lie, the caller proceeds on a "already in effect" conclusion.
 	const ghost = store.mutate((tasks) => {
 		const rec = tasks.get("t-forgot-dirty");
 		if (rec) rec.text = "改过的正文";
@@ -722,7 +722,7 @@ it("task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一�
 	).toBe("改过的正文");
 });
 it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登记，且仍回原派活人（boss / 原部长）", async () => {
-	// 场景 A1：原派活人是 boss（越级 critical 一并带上，验「未登记 header 不得丢越级原因」）。
+	// Scene A1: the original dispatcher is boss (carrying the cross-level critical too, proving "an unregistered header must not drop the escalation reason").
 	const fixture = freshProject("ledger-noop-stale-boss");
 	buildTeam(fixture);
 	const taskId = "t-20261203140000-noop-boss";
@@ -758,7 +758,7 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 	rt.concurrentTasks.add(taskId);
 	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 	try {
-		// 他台结单：盘上这行被删，只剩他人工单。reload 之后本进程就看不到它了。
+		// Another foreground settles it: this row is deleted from disk leaving only the foreign order, so this process cannot see it after the reload.
 		seedLedger(fixture.paths, [other]);
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
@@ -769,8 +769,8 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 			kind: "report",
 			generation: member.generation ?? 1,
 			reportKind: "done",
-			// worker 的 critical 越级必须同时带 severity + reason 才走 workerCriticalEscalate；
-			// 两处 header（提交验收 / 交付未登记）都靠 criticalNote 承载这个 reason。
+			// A worker's critical escalation must carry both severity and reason to take workerCriticalEscalate;
+			// both headers (delivered for acceptance / delivery unrecorded) rely on criticalNote to carry that reason.
 			escalate: true,
 			severity: "critical",
 			reason: "数据损坏级风险",
@@ -781,7 +781,7 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 			extraText: "critical escalation reason: 数据损坏级风险",
 		});
 		assertNotSettled(observations);
-		// 回原派活人：assigner=boss ⇒ 仍然走 boss 直投分支。
+		// Back to the original dispatcher: assigner=boss still takes the direct-to-boss branch.
 		expect(
 			observations.announced.length === 1 &&
 				!observations.inserts.some((i) => i.text.includes("[report/done")),
@@ -820,7 +820,7 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 it("task-ledger-persist/I4a2-他台已结单(行被删)+原派活人是部长：回执仍回该部长（不靠 upOf 也不丢件）", async () => {
 	const fixture = freshProject("ledger-noop-stale-mgr");
 	buildTeam(fixture);
-	// 另招一个别的部门的部长当派活人：它与 `upOf(team, w1)=老周` 不同，能证明回退真的按快照走。
+	// Hire another department's manager as the dispatcher: it differs from `upOf(team, w1)=Lao Zhou`, proving the fallback really follows the snapshot.
 	hireMembers(fixture.team, fixture.paths, [
 		{
 			name: "m_rev",
@@ -930,7 +930,7 @@ it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投�
 	const observations = { ...observeDelivery(rt), warnings };
 	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 	try {
-		// 改派：同一 taskId 的 target 被改成 w2。
+		// Reassigned: the same taskId now targets w2.
 		seedLedger(fixture.paths, [{ ...original, target: "w2" }, other]);
 		const beforeBytes = ledgerBytes(fixture.paths);
 		rt.delivery.deliverReport(member, {
@@ -946,7 +946,7 @@ it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投�
 			observations.announced.length,
 			`改派场景不得走 boss 直投：${JSON.stringify(observations.announced)}`,
 		).toBe(0);
-		// 快照里这行原本 target=w1（属发件人），但它已经不存在于盘上 —— 不得借快照错投给 m_rev。
+		// The snapshot row originally had target=w1 (the sender's), but it no longer exists on disk — the snapshot must not be used to deliver it wrongly to m_rev.
 		expect(
 			observations.inserts.length === 1 &&
 				expectDefined(
@@ -985,7 +985,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 		target: "w2",
 		assigner: "boss",
 	});
-	// 盘上原本没有该 taskId：模拟它刚被别台结单删掉、rework 还没把行建回来。
+	// The taskId was not on disk: simulate it being settled and deleted by another foreground while rework has not rebuilt the row yet.
 	seedLedger(fixture.paths, [other]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
@@ -998,7 +998,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 	);
 	stubPool(rt);
 	const observations = { ...observeDelivery(rt), warnings };
-	// 屏障参数的观察点：成员直投时 settlesTask 走 waitBarriers.intercept。
+	// Barrier parameter observation point: on direct member delivery settlesTask goes through waitBarriers.intercept.
 	const intercepted: InterceptRecord[] = [];
 	const realIntercept = rt.waitBarriers.intercept.bind(rt.waitBarriers);
 	rt.waitBarriers.intercept = (owner, opts) => {
@@ -1006,8 +1006,8 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 		return realIntercept(owner, opts);
 	};
 	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
-	// 确定性交错：包一层**真实** reload（不是把它停掉造假状态），在 reload 之后、mutation 读盘之前
-	// 让 enqueueTrackedRework 把同一 taskId 的行重新写回盘上 —— mutation 随后是真读到、真写盘。
+	// Deterministic interleaving: wrap the **real** reload (never stop it to fake a state), and after the reload but before the mutation reads the disk,
+	// let enqueueTrackedRework write that same taskId's row back to disk — the mutation then really reads it and really writes.
 	const realReload = rt.tasks.reloadAssignedTasks.bind(rt.tasks);
 	let reloads = 0;
 	rt.tasks.reloadAssignedTasks = (force) => {
@@ -1046,7 +1046,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 			taskId,
 			text: "I6 rework 重建后的交卷正文",
 		});
-		// ① 走过真 reload，且登记回调在锁内真读到重建出来的行、真写盘成功。
+		// (1) The real reload ran, and inside the lock the registered callback really read the rebuilt row and really persisted it.
 		expect(
 			reloads,
 			`必须走过真实 reload：reloads=${reloads}`,
@@ -1064,7 +1064,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 			ledged?.lastReportText,
 			`盘上 lastReportText 必须为本轮正文：${JSON.stringify(ledged?.lastReportText)}`,
 		).toBe("I6 rework 重建后的交卷正文");
-		// ② settled=true：header 含「提交验收」不含「交付未登记」，正文带 doneHint。
+		// (2) settled=true: the header says "delivered for acceptance" and not "delivery unrecorded", and the body carries doneHint.
 		expect(
 			observations.inserts.length,
 			`必须恰好一条成员直投：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
@@ -1073,7 +1073,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 			observations.announced.length,
 			`派活人是 m_rev，不得走 boss 直投：${JSON.stringify(observations.announced)}`,
 		).toBe(0);
-		// ③ 路由到锁内那行的 assigner（快照里没有这行，old 逻辑会给 upOf=老周）。
+		// (3) Routed to the in-lock row's assigner (the snapshot lacks this row, so the old logic would use upOf = Lao Zhou).
 		expect(
 			expectDefined(
 				observations.inserts[0],
@@ -1098,7 +1098,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 			text.includes(`finish_task({ taskId: "${taskId}" })`),
 			`settled=true 必须有 doneHint：${text}`,
 		).toBeTruthy();
-		// 屏障收口同样只看 settled。
+		// The barrier closes on settled alone.
 		expect(
 			intercepted.length,
 			`必须恰好一条屏障参数：${intercepted.length}`,
@@ -1108,13 +1108,13 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 				?.settlesTask,
 			`settled=true 时 settlesTask 必须为 true：${JSON.stringify(expectDefined(intercepted[0], "前置：intercepted[0] 必须存在").opts)}`,
 		).toBe(true);
-		// ④ pending / concurrent 已清。
+		// (4) pending / concurrent are cleared.
 		expect(!rt.pending.has(taskId), "结算后 pending 条目必须被摘").toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
 			"结算后 concurrentTasks 必须删掉该 id",
 		).toBeTruthy();
-		// ⑥ 没有任何「未登记/未结算」告警。
+		// (6) No "unrecorded / unsettled" warnings at all.
 		expect(
 			warnings.length,
 			`成功登记时不得有告警：${JSON.stringify(warnings)}`,

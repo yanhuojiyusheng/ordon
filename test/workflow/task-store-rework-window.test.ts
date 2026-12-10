@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：started 但目录未就绪的窗口与 R4 覆写活 run。
+ * Domain B (`task-ledger-persist`): the window where a task is started but its dir is not ready, and R4 overwriting a live run.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { expect, it } from "vitest";
@@ -66,7 +66,7 @@ it("task-ledger-persist/E7(R4)-merge 不丢正文：账本 run 用合并正文�
 		rt.pending.delete(taskId);
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		// 造「别的前台把这条 active 单的 pending（绑着该 worktree、尚未启动）留在了本进程」。
+		// Build "another foreground left this active order's pending (bound to that worktree, not yet started) in this process".
 		row.state = "active";
 		row.reportedDone = true;
 		row.run = {
@@ -88,7 +88,7 @@ it("task-ledger-persist/E7(R4)-merge 不丢正文：账本 run 用合并正文�
 			reworkWorktree: wtRec,
 		};
 		rt.pending.set(taskId, pendingEntry);
-		// 这条 pending 已排在独立回合上（`taskPromises` 有链）⇒ `defer`，靠 pending 正文送达。
+		// This pending is already scheduled on a separate round (`taskPromises` has a chain) => `defer`, and the pending body delivers it.
 		rt.taskPromises.set(taskId, Promise.resolve());
 		const runsBefore = runs;
 		observations.inserts.length = 0;
@@ -180,8 +180,8 @@ it("task-ledger-persist/E8(R3)-原轮在跑时打回：正文只走 steer（inse
 		cancellation: new AbortController(),
 		reworkPrompt: "[talk from boss]\n第一次返工",
 		started: { at: 1700000001000 },
-		// R3 的前提是**目录已就绪**（`dirReady`）：只有 `started` 而没就绪属于「窗口」，
-		// 那时正文还得并进 `reworkPrompt`（见 E13），判 `defer` 而不是 steer。
+		// R3's precondition is that the **directory is ready** (`dirReady`): `started` without readiness belongs to the "window",
+		// where the body must still be folded into `reworkPrompt` (see E13) and the verdict is `defer`, not steer.
 		dirReady: true,
 	};
 	rt.pending.set(taskId, pendingEntry);
@@ -270,8 +270,8 @@ it("task-ledger-persist/E9(R2)-pending 由 insert 驱动（concurrentTasks 有�
 		reworkPrompt: "[talk from boss]\n第一次返工",
 	};
 	rt.pending.set(taskId, pendingEntry);
-	// 这条 pending 的正文当初是 insert 进别人那一轮的（`concurrentTasks` 有它、`taskPromises` 没有）：
-	// 没有任何回合会再读 `pending.reworkPrompt`，所以既不能 defer（丢正文）也不能 schedule（双执行）。
+	// This pending's body was originally inserted into someone else's round (`concurrentTasks` has it, `taskPromises` does not):
+	// no round will ever read `pending.reworkPrompt` again, so it may neither defer (lose the body) nor schedule (double execution).
 	rt.concurrentTasks.add(taskId);
 	try {
 		const text = `再补一句：${taskId} 加断言`;
@@ -328,7 +328,7 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 		throw new Error("R4-started 不得另起回合");
 	};
 	const taskId = "t-20261203200000-r4-started";
-	// 真 worktree：另一前台正跑这一单时，本进程没有把成员绑进该目录（memberDir 为 undefined），才走 R4 分支。
+	// A real worktree: while another foreground runs this order, this process never bound the member into that directory (memberDir is undefined), which is the only path to the R4 branch.
 	const wtRec = createWorktree({
 		root: fixture.dir,
 		taskId,
@@ -363,8 +363,8 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 		},
 	]);
 	rt.tasks.reloadAssignedTasks();
-	// 活回合：已 started 且目录已就绪，但成员此刻不在那个 worktree（等价另一前台正跑着，本进程被叫来追加指令）。
-	// 注意这里不给 `reworkPrompt` 之外的正文：R4 的判据正是「active 且成员不在该 worktree」。
+	// A live round: started with the directory ready, but the member is not in that worktree right now (equivalent to another foreground running it while this process is asked to append instructions).
+	// Note the body given here is outside `reworkPrompt`: R4's criterion is exactly "active and the member is not in that worktree".
 	const pendingEntry = liveRoundPending(taskId, wtRec, {
 		generation: 5,
 		dirReady: true,
@@ -379,7 +379,7 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 			talk.ok,
 			`R4-started 追加指令必须成功：${JSON.stringify(talk)}`,
 		).toBeTruthy();
-		// 正文只能 steer 进那一轮：一条 insert、不另起回合。
+		// The body can only be steered into that round: one insert, no new round.
 		expect(
 			observations.inserts.length,
 			`R4-started 的正文只能 steer 一条：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
@@ -392,7 +392,7 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 			`steer 的正文必须是本次 talk 全文：${JSON.stringify(expectDefined(observations.inserts[0], "前置：observations.inserts[0] 必须存在").text)}`,
 		).toBe(`[rework from boss]\n${text}`);
 		const rowAfter = JSON.stringify(readTaskLedger(fixture.paths).get(taskId));
-		// 行状态本身不改（已是 active）；关键是 run 快照逐字段不变 —— 抹掉 `started` 会让恢复流程当它「没开跑」再起一轮。
+		// The row state itself is unchanged (it is already active); what matters is that the run snapshot is field-identical — erasing `started` would make recovery treat it as "never started" and start another round.
 		const after = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			JSON.stringify(after?.run),
@@ -410,7 +410,7 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 			pendingEntry.reworkPrompt,
 			`R4-started 不得覆盖内存 pending 的正文（那一轮提示词早已定稿）：${pendingEntry.reworkPrompt}`,
 		).toBe(seededRun.reworkPrompt);
-		// 这次返工已经进了同一个账本事务：最新要求必须随本次激活一起落盘，而不是继续留着上一轮。
+		// This rework is already inside the same ledger transaction: the latest request must persist with this activation instead of leaving the previous round's text behind.
 		expect(
 			after?.lastReworkText,
 			`R4-started 必须把最新返工要求写进账本：${JSON.stringify(after?.lastReworkText)}`,
@@ -580,8 +580,8 @@ it("task-ledger-persist/E10c(R5 conflict)-投递期间另一条已接受返工�
 		);
 		const taskId = created.taskId;
 		await started.promise;
-		// 本条 await insert 期间，另一条已接受返工完成登记（run 不动）：CAS 基准是投递前那一版，
-		// 于后到的本条必须看见「先登记文本 ≠ 旧值」并报冲突，而不是把它当旧值覆盖。
+		// While this one awaits insert, another accepted rework finishes its registration (run unchanged): the CAS baseline is the version from before delivery,
+		// so this later arrival must see "the earlier registered text differs from the old value" and report a conflict instead of overwriting it as the old value.
 		rt.pool.insert = async (name, text) => {
 			const row = readTaskLedger(fixture.paths).get(taskId);
 			expect(row, "前置：账本行在").not.toBe(undefined);
@@ -654,8 +654,8 @@ it("task-ledger-persist/E10d(R5 stale)-投递期间工单换轮：CAS 按 run �
 		);
 		const taskId = created.taskId;
 		await started.promise;
-		// 旧正文先落账本，且注入只换 run 身份、原样保留旧正文：这样「拒写」只能由 run 身份 CAS 单独判出，
-		// 不能靠注入文案里出现「换轮」或旧正文已被改写来蒙混过关（回执判据也必须来自账本事实）。
+		// The old body lands in the ledger first, and the injection only swaps the run identity while keeping the old body verbatim: this way "refuse to write" can be judged by the run-identity CAS alone,
+		// never faked by "round swap" words appearing in the injected copy or by the old body already being rewritten (the receipt criterion must come from ledger facts too).
 		const oldRework = "上一轮要求：先保持缓存边界";
 		const row = readTaskLedger(fixture.paths).get(taskId);
 		expect(
@@ -679,7 +679,7 @@ it("task-ledger-persist/E10d(R5 stale)-投递期间工单换轮：CAS 按 run �
 				current !== undefined && current.run !== undefined,
 				"前置：投递期间账本行与 run 快照都在",
 			).toBeTruthy();
-			// 只换 run 身份（generation/acceptedAt），lastReworkText 保持上一轮旧值。
+			// Only the run identity (generation/acceptedAt) is swapped; lastReworkText keeps the previous round's old value.
 			appendLedger(fixture.paths, [
 				{
 					...current,
@@ -756,9 +756,9 @@ it("task-ledger-persist/E10e(R5 CAS)-投递等待期并行登记不同正文：�
 		const text = `再补一句 ${taskId}：这条正文账本里本来就有`;
 		const row = readTaskLedger(fixture.paths).get(taskId);
 		expect(row, "前置：账本行在").not.toBe(undefined);
-		// 投递前账本已持有同一正文：旧实现事务外 `previous === text` 早退，
-		// 于是投递等待期别人写进不同正文时它毫不知情，还把这次投递当「无变化」；
-		// 唯一可靠的判据只能在事务内按投递前那一版再核对一次。
+		// Before delivery the ledger already holds the same body: the old implementation early-returned on `previous === text` outside the transaction,
+		// so when someone wrote a different body during the delivery wait it never noticed and treated this delivery as "no change";
+		// the only reliable criterion is to re-check against the pre-delivery version inside the transaction.
 		appendLedger(fixture.paths, [
 			{
 				...expectDefined(row, "前置：账本必须有这条工单"),

@@ -1,8 +1,8 @@
 /**
- * 域 B（`task-ledger-persist`）：账本格式口径与损坏恢复。
+ * Domain B (`task-ledger-persist`): ledger format semantics and corruption recovery.
  *
- * 拆分自原 `scripts/unit/task-ledger-persist.mjs`，用例标题逐字保留；共享夹具见 `_ledger-fixture.ts`，
- * 跨进程探针见 `_ledger-probes/*.probe.ts`。
+ * Split out of the former `scripts/unit/task-ledger-persist.mjs`; case titles are preserved verbatim.
+ * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -52,7 +52,7 @@ import {
 	toolContext,
 } from "./_ledger-fixture.ts";
 
-// ---------------------------------------------------------------- F. 管理侧回执：写盘成功后才发，失败不静默
+// ---------------------------------------------------------------- F. Management-side receipts: sent only after a successful write, never silent on failure
 
 it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已保存」，insert 抛错不静默吞、告警并落部门交接簿，成功后回执才携带新契约", async () => {
 	const fixture = freshProject("ledger-reply-order");
@@ -100,7 +100,7 @@ it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已�
 			taskId,
 			goal,
 		});
-		// 旧实现先发成功回执、后写盘（或写盘失败也只吞掉）；这里让账本真写坏，回执不得声称已保存。
+		// The old implementation sent a success receipt first and wrote to disk afterwards (or swallowed a write failure); here the ledger is really broken, so no receipt may claim it was saved.
 		const repair = breakLedgerWrite(fixture.paths);
 		await rt.delivery.handleMemberUpdateTask(actor, event("写盘失败的新目标"));
 		expect(
@@ -145,7 +145,7 @@ it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已�
 			).includes("写盘成功的新目标"),
 			`回执发送时账本必须已是新契约（写盘后发）：${goalAtInsert}`,
 		).toBeTruthy();
-		// 插入失败：旧实现 `.catch(() => {})` 会吞掉且无落盘；现在必须告警并转部门交接簿。
+		// Insert failure: the old implementation's `.catch(() => {})` swallowed it with no persistence; now it must warn and hand it to the department handover book.
 		rt.pool.insert = async () => {
 			throw new Error("rack 已断开");
 		};
@@ -196,7 +196,7 @@ it("task-ledger-persist/D15-排队返工轮起跑前交卷：残留 run 必须�
 	rt.pool.runTask = async (name, prompt, _timeout, signal) => {
 		runs += 1;
 		prompts.push({ name, prompt });
-		// 第二轮是「B 单」：占住成员与 B 的 worktree，A 的返工只能排队。
+		// The second round is "order B": it occupies the member and B's worktree, so A's rework can only queue.
 		if (runs === 2) {
 			await Promise.race([
 				gate.promise,
@@ -241,7 +241,7 @@ it("task-ledger-persist/D15-排队返工轮起跑前交卷：残留 run 必须�
 				typeof queued.run.priorReportKey === "string",
 			`前置：排队返工的 run 必须带正文与报告基线：${JSON.stringify(queued?.run)}`,
 		).toBeTruthy();
-		// 真实形态：返工轮还没起跑，成员先把 `done` 登记进账本（活会话先回话）。
+		// Real shape: the rework round has not started yet and the member registers `done` in the ledger first (a live session replies first).
 		const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -344,7 +344,7 @@ it("task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/dro
 			wtA && existsSync(wtA.path),
 			`前置：A 必须带真 worktree：${JSON.stringify(wtA)}`,
 		).toBeTruthy();
-		// 合成账本：按真实残留样本的形状写回这一行（报告仍是首轮那份 = priorReportKey 与文件 stat 一致）。
+		// Synthetic ledger: write this row back in the shape of a real residual sample (the report is still the first round's = priorReportKey matches the file's stat).
 		const ledger = readTaskLedger(fixture.paths);
 		const row = expectDefined(ledger.get(aId), "前置：row 必须存在");
 		expect(row, "前置：账本上必须有 A 这一行").not.toBe(undefined);
@@ -393,14 +393,14 @@ it("task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/dro
 		expect(merged.ok, `残留行不得挡住 merge：${merged.message}`).toBeTruthy();
 		expect(!existsSync(wtA.path), "merge 后 worktree 必须被清理").toBeTruthy();
 
-		// 自愈：下一次账本写入（`updateTasks` 手写 pending 快照那一路）就把残留 run 清掉。
+		// Self-healing: the next ledger write (the `updateTasks` path that writes the pending snapshot by hand) clears the leftover run.
 		journal.updateTasks(fixture.paths, (tasks) => tasks);
 		expect(
 			readTaskLedger(fixture.paths).get(aId)?.run,
 			`残留 run 必须在下一次账本写入时清掉：${JSON.stringify(readTaskLedger(fixture.paths).get(aId)?.run)}`,
 		).toBe(undefined);
 
-		// 82e304c 的 queued / active 凭据语义不变：同样有 run，但没交卷 → 照旧拒绝 merge 与 drop。
+		// `82e304c`'s queued / active credential semantics are unchanged: likewise a run exists but nothing was delivered => still refuse merge and drop.
 		const cId = (
 			await rt.createTask("w1", "凭据保护样本", undefined, undefined, {
 				isolate: true,
@@ -446,12 +446,12 @@ it("task-ledger-persist/D16-旧码遗留的待验收残留行：不挡 merge/dro
 		rt.stop();
 	}
 });
-// ---------------------------------------------------------------- E11-E13：账本损坏必须可见、缺字段不得静默丢、临时文件要清理
+// ---------------------------------------------------------------- E11-E13: ledger corruption must be visible, missing fields must not vanish silently, temp files must be cleaned
 
 it("task-ledger-persist/E14-0 字节账本：启动告警 + 两侧 get_task 回执 isError，绝不当成空账本", async () => {
 	const fixture = freshProject("ledger-zero-byte");
 	buildTeam(fixture);
-	// 现场：文件存在但 0 字节（JSON.parse("") 失败）；旧码 reload 吞掉读错 → 内存空账本、零告警。
+	// Scene: the file exists but is 0 bytes (JSON.parse("") fails); the old code swallowed the read error on reload => empty in-memory ledger with zero warnings.
 	writeFileSync(fixture.paths.tasks, "", "utf8");
 	const before = ledgerBytes(fixture.paths);
 	const warnings: string[] = [];
@@ -520,7 +520,7 @@ it("task-ledger-persist/E14-0 字节账本：启动告警 + 两侧 get_task 回�
 			),
 			`成员侧必须回可辨认的读坏文案：${firstText(memberRes.content)}`,
 		).toBeTruthy();
-		// 直连 store：读坏后不能返回「空账本成功」的快照语义。
+		// Straight to the store: after a bad read it must not return the "empty ledger succeeded" snapshot semantics.
 		const directStore = new TaskStore(stewardPaths(fixture.dir), {
 			retry: NO_RETRY,
 		});
@@ -559,7 +559,7 @@ it("task-ledger-persist/E16-损坏账本中断恢复：resumeTasks 只告警返�
 		);
 		stubPool(rt);
 		try {
-			// 旧码：预扫 readTaskLedger / readTasks 直接抛 TaskLedgerCorruptError，整轮恢复中断。
+			// Old code: the pre-scan readTaskLedger / readTasks threw TaskLedgerCorruptError directly and the whole recovery round was cut short.
 			let resumed: number;
 			try {
 				resumed = rt.tasks.resumeTasks([reloadRow("t-resume-corrupt")]);
@@ -766,7 +766,7 @@ it("task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标
 		text: "closing 收尾",
 		cancellation: new AbortController(),
 	};
-	// 非零用量桶：收尾会走 wroteMetricDone → afterWrite 补指标。
+	// A non-zero usage bucket: the wrap-up goes through wroteMetricDone -> afterWrite to top up the metric.
 	const zero = {
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		cost: 0,
@@ -788,8 +788,8 @@ it("task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标
 		zero,
 	);
 	rt.usageTracker.observeUsage("w1", 1, used);
-	// 把 closing 翻转卡在事务中途（渲染报告会读 sessionOf）：此时顶层的 closing 早退已经过了，
-	// 只剩 afterWrite 自己还有机会守卫。
+	// Wedge the closing flip in the middle of the transaction (rendering the report reads sessionOf): by then the top-level closing early return is already past,
+	// leaving only afterWrite with a chance to guard.
 	const realSessionOf = rt.pool.sessionOf.bind(rt.pool);
 	let flipped = false;
 	rt.pool.sessionOf = (name) => {
@@ -835,7 +835,7 @@ it("task-ledger-persist/K1-收尾 afterWrite 遇 closing：不补记 done 指标
 });
 it("task-ledger-persist/E16-rename 失败：writeJsonAtomic 必须清掉自己的 *.tmp，不留垃圾", async () => {
 	const created = freshProject("json-atomic-tmp");
-	// 目标是个目录：临时文件能写出来，rename 一定失败（EISDIR/ENOTDIR）。
+	// The target is a directory: the temp file can be written but rename always fails (EISDIR/ENOTDIR).
 	const target = join(created.paths.root, "atomic-target-is-a-dir");
 	mkdirSync(target, { recursive: true });
 	const tmp = `${target}.${process.pid}.tmp`;
@@ -949,7 +949,7 @@ it("task-ledger-persist/F5-合法兼容：v1 旧快照与旧 assigned-tasks.json
 		`rack 侧必须归一为 active：${v1.rackText}`,
 	).toBeTruthy();
 
-	// 旧 `assigned-tasks.json`（无 tasks.json、记录天然没有 state）：旧包必须照旧读，缺失 state 归一为 active。
+	// The old `assigned-tasks.json` (no tasks.json, records naturally have no state): the legacy package must still be read as before, and a missing state normalizes to active.
 	const legacy = freshProject("ledger-legacy-assigned");
 	buildTeam(legacy);
 	writeFileSync(
