@@ -280,57 +280,37 @@ function triggerLabel(
 	lookup: ReadonlyMap<string, string> | undefined,
 	lang: StewardLanguage,
 ): string {
-	const from = trigger.from ? `←${displayMemberRef(trigger.from, lookup)}` : "";
-	if (lang !== "zh") {
-		const tail = trigger.from ? ` ${displayMemberRef(trigger.from, lookup)}` : "";
-		switch (trigger.kind) {
-			case "user":
-				return "user input";
-			case "task_assign":
-				return `assign${tail}`;
-			case "talk":
-				return `talk${tail}`;
-			case "report":
-				return `report${tail}`;
-			case "receipt":
-				return `receipt${tail}`;
-			case "handover":
-				return `handover${tail}`;
-			case "wait_timeout":
-				return "wait timeout";
-			case "tool_result":
-				return trigger.isError ? `tool error${tail}` : `tool result${tail}`;
-			case "compaction":
-				return "compaction";
-			case "side":
-				return `side${tail}`;
-			default:
-				return trigger.from ? `unknown${tail}` : "unknown";
-		}
-	}
+	const name = trigger.from ? displayMemberRef(trigger.from, lookup) : "";
+	// zh appends the sender as `←name`, en as a trailing ` name`; kinds without a sender ignore both.
+	const enTail = name ? ` ${name}` : "";
+	const zhTail = name ? `←${name}` : "";
 	switch (trigger.kind) {
 		case "user":
-			return "用户输入";
+			return pickLang(lang, bi("user input", "用户输入"));
 		case "task_assign":
-			return `派活${from}`;
+			return pickLang(lang, bi(`assign${enTail}`, `派活${zhTail}`));
 		case "talk":
-			return `对话${from}`;
+			return pickLang(lang, bi(`talk${enTail}`, `对话${zhTail}`));
 		case "report":
-			return `上报${from}`;
+			return pickLang(lang, bi(`report${enTail}`, `上报${zhTail}`));
 		case "receipt":
-			return `回执${from}`;
+			return pickLang(lang, bi(`receipt${enTail}`, `回执${zhTail}`));
 		case "handover":
-			return `交接${from}`;
+			return pickLang(lang, bi(`handover${enTail}`, `交接${zhTail}`));
 		case "wait_timeout":
-			return "等待超时";
+			return pickLang(lang, bi("wait timeout", "等待超时"));
 		case "tool_result":
-			return trigger.isError ? `工具报错${from}` : `工具结果${from}`;
+			return trigger.isError
+				? pickLang(lang, bi(`tool error${enTail}`, `工具报错${zhTail}`))
+				: pickLang(lang, bi(`tool result${enTail}`, `工具结果${zhTail}`));
 		case "compaction":
-			return "会话压缩";
+			return pickLang(lang, bi("compaction", "会话压缩"));
 		case "side":
-			return `旁路${from}`;
+			return pickLang(lang, bi(`side${enTail}`, `旁路${zhTail}`));
 		default:
-			return from ? `unknown${from}` : "未知";
+			return name
+				? pickLang(lang, bi(`unknown${enTail}`, `unknown${zhTail}`))
+				: pickLang(lang, bi("unknown", "未知"));
 	}
 }
 
