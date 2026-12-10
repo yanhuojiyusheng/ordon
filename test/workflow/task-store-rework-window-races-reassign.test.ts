@@ -27,7 +27,7 @@ import {
 	stubPool,
 } from "./_ledger-fixture.ts";
 
-it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、成员已在该目录）：必须锁内 append 后真入队，绝不用主目录 insert 驱动", async () => {
+it("task-ledger-persist/E25-Isolated live pending (not started, no taskPromise, member already in that directory): must append inside lock then truly enqueue, never drive with main directory insert", async () => {
 	const fixture = freshGitProject("ledger-isolated-live-no-promise");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -40,23 +40,32 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 	stubPool(rt);
 	const observations = observeDirs(rt);
 	const roundGate = Promise.withResolvers();
-	const text = "隔离活 pending 的追加正文";
+	const text = "Append body for isolated active pending";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"隔离活单",
+			"Isolated active order",
 			undefined,
 			undefined,
 			{ isolate: true },
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").state = "active";
-		expectDefined(row, "前置：row 必须存在").reportedDone = false;
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").state = "active";
+		expectDefined(row, "Precondition: row must exist").reportedDone = false;
 		row.run = {
 			sessionId: "sess-isolated-live",
 			sender: "boss",
@@ -71,7 +80,7 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 			taskId,
 			target: "w1",
 			assigner: "boss",
-			text: "隔离活单",
+			text: "Isolated active order",
 			generation: 1,
 			cancellation: new AbortController(),
 			reworkWorktree: wtRec,
@@ -79,31 +88,31 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 		rt.pool.memberDir = () => wtRec.path;
 		rt.pool.runTask = async () => {
 			await roundGate.promise;
-			return doneOutcome("完成");
+			return doneOutcome("Done");
 		};
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
-			`再补一句：${taskId} ${text}`,
+			`append another line: ${taskId} ${text}`,
 		);
 		expect(
 			talk.ok,
-			`隔离活 pending 的追加必须成功：${JSON.stringify(talk)}`,
+			`isolated live pending append must succeed: ${JSON.stringify(talk)}`,
 		).toBeTruthy();
 		const recorded = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			recorded?.run?.reworkPrompt?.includes(text),
-			`隔离活 pending 的正文必须落在 run.reworkPrompt 上（重启才不丢）：${JSON.stringify(recorded?.run?.reworkPrompt)}`,
+			`isolated live pending body must land on run.reworkPrompt (otherwise lost on restart): ${JSON.stringify(recorded?.run?.reworkPrompt)}`,
 		).toBe(true);
 		expect(
 			observations.inserts.length,
-			`隔离活 pending 不许用主目录 insert 驱动（正文会进错目录）：${JSON.stringify(observations.inserts)}`,
+			`isolated live pending must not be driven by main-directory insert (body would go to the wrong directory): ${JSON.stringify(observations.inserts)}`,
 		).toBe(0);
 		expect(
 			rt.taskPromises.has(taskId),
-			"隔离活 pending 的追加必须真入队一次（同步建驱动链）",
+			"Append to isolated active pending must truly enqueue once (synchronously build driver chain)",
 		).toBeTruthy();
 		// Simulate a restart: the new runtime restores from the ledger only, and the body must still be on run.reworkPrompt.
 		const reborn = runtimeInternals(
@@ -116,7 +125,7 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 		try {
 			expect(
 				reborn.assignedTasks.get(taskId)?.run?.reworkPrompt?.includes(text),
-				`重启后账本里正文必须还在：${JSON.stringify(reborn.assignedTasks.get(taskId)?.run?.reworkPrompt)}`,
+				`body must still be in the ledger after restart: ${JSON.stringify(reborn.assignedTasks.get(taskId)?.run?.reworkPrompt)}`,
 			).toBe(true);
 		} finally {
 			reborn.stop();
@@ -127,7 +136,7 @@ it("task-ledger-persist/E25-隔离活 pending（未 started、无 taskPromise、
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已改派：盘上 run 逐字段不变、零 writer、零 runTask、告警恰一条", async () => {
+it("task-ledger-persist/E24c-Before start (before prepare side effects) discovers on-disk reassignment: on-disk run unchanged field by field, zero writer, zero runTask, exactly one warning", async () => {
 	const fixture = freshGitProject("ledger-prepare-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -142,7 +151,7 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 	rt.options.onWarning = (message) => warnings.push(message);
 	const observations = observeDirs(rt);
 	const taskId = "t-20261203180000-prepare-reassign";
-	const reworkText = "[talk from boss]\n打回：请继续改";
+	const reworkText = "[talk from boss]\nreject: please keep revising";
 	try {
 		appendLedger(fixture.paths, [
 			{
@@ -150,7 +159,7 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "排队后被改派的单",
+				text: "Order reassigned after queuing",
 				state: "active",
 				reportPath: reportFile(fixture.paths, taskId),
 				createdAt: 5,
@@ -166,9 +175,12 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 		rt.tasks.reloadAssignedTasks();
 		// Another foreground reassigns inside the lock while this process has not started the round yet, replacing run with its own snapshot.
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").target = "w2";
-		expectDefined(row, "前置：row 必须存在").assigner = "m_fix";
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").target = "w2";
+		expectDefined(row, "Precondition: row must exist").assigner = "m_fix";
 		row.run = {
 			sessionId: "sess-other",
 			sender: "boss",
@@ -190,7 +202,7 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "排队后被改派的单",
+				text: "Order reassigned after queuing",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: new AbortController(),
 				reworkPrompt: reworkText,
@@ -201,36 +213,41 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 		const finalRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			JSON.stringify(finalRow),
-			`这一行必须逐字段等于别台写入的那版：${reassigned} vs ${JSON.stringify(finalRow)}`,
+			`This row must equal field-by-field the version written by another host: ${reassigned} vs ${JSON.stringify(finalRow)}`,
 		).toBe(reassigned);
 		expect(
 			rt.worktrees.writers.size,
-			`不得占用 writer 位：${rt.worktrees.writers.size}`,
+			`must not occupy a writer slot: ${rt.worktrees.writers.size}`,
 		).toBe(writersBefore);
-		expect(rt.worktrees.isBound("w1"), "不得新建 worktree").toBe(boundBefore);
-		expect(
-			observations.prompts.filter((item) =>
-				item.text?.includes("打回：请继续改"),
-			).length,
-			`旧成员绝不许开跑：${JSON.stringify(observations.prompts.map((item) => item.text?.slice(0, 40)))}`,
-		).toBe(0);
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
+		expect(rt.worktrees.isBound("w1"), "Must not create a new worktree").toBe(
+			boundBefore,
 		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-				taskId,
-			) &&
-				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"reassigned",
-				),
-			`告警必须带 id 与原因：${warnings[0]}`,
+			observations.prompts.filter((item) =>
+				item.text?.includes("Rejected: please keep revising"),
+			).length,
+			`Legacy members must never start: ${JSON.stringify(observations.prompts.map((item) => item.text?.slice(0, 40)))}`,
+		).toBe(0);
+		expect(
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId) &&
+				expectDefined(
+					warnings[0],
+					"Precondition: warnings[0] must exist",
+				).includes("reassigned"),
+			`The warning must include the id and reason: ${warnings[0]}`,
 		).toBeTruthy();
 	} finally {
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写入、无报告、无回执、告警恰一条", async () => {
+it("task-ledger-persist/E24d-Reassigned after runTask enters: old round settles with zero writes, no report, no receipt, exactly one warning", async () => {
 	const fixture = freshGitProject("ledger-round-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -258,7 +275,7 @@ it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "跑起来后被改派的单",
+				text: "A task reassigned after it started running",
 				state: "active",
 				reportPath,
 				createdAt: 13,
@@ -278,7 +295,7 @@ it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写�
 		rt.pool.runTask = async () => {
 			roundEntered.resolve();
 			await holdRound.promise;
-			return doneOutcome("旧回合的产出正文");
+			return doneOutcome("Output body of the old round");
 		};
 		void rt.tasks.queueTask(
 			taskId,
@@ -286,20 +303,23 @@ it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写�
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "跑起来后被改派的单",
+				text: "A task reassigned after it started running",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: new AbortController(),
-				reworkPrompt: "[talk from boss]\n打回：跑起来后被改派",
+				reworkPrompt: "[talk from boss]\nreject: reassigned after starting",
 			}),
 			reportPath,
 		);
 		await roundEntered.promise;
 		// Delivery already happened (`runTask` is running): another foreground reassigns inside the lock right now and flips the state back to awaiting review.
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").target = "w2";
-		expectDefined(row, "前置：row 必须存在").assigner = "m_fix";
-		expectDefined(row, "前置：row 必须存在").state = "pending_review";
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").target = "w2";
+		expectDefined(row, "Precondition: row must exist").assigner = "m_fix";
+		expectDefined(row, "Precondition: row must exist").state = "pending_review";
 		row.run = {
 			sessionId: "sess-other",
 			sender: "boss",
@@ -317,26 +337,33 @@ it("task-ledger-persist/E24d-runTask 进入后被改派：旧回合收尾零写�
 		const finalRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			JSON.stringify(finalRow),
-			`旧回合收尾必须零写入（不许推状态/写 lastReportText/清别人 run）：${reassigned} vs ${JSON.stringify(finalRow)}`,
+			`Legacy round settle must be zero-write (no status push / no lastReportText write / no clearing others' run): ${reassigned} vs ${JSON.stringify(finalRow)}`,
 		).toBe(reassigned);
-		expect(!existsSync(reportPath), "旧回合收尾不得写报告").toBeTruthy();
+		expect(
+			!existsSync(reportPath),
+			"Settling an old round must not write a report",
+		).toBeTruthy();
 		expect(
 			inserts.filter((item) => item.text?.includes("[reply from")).length,
-			`不得补发回执：${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
+			`must not resend receipts: ${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
 		).toBe(0);
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
-		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(taskId),
-			`告警必须带任务 id：${warnings[0]}`,
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId),
+			`The warning must include the task id: ${warnings[0]}`,
 		).toBeTruthy();
 	} finally {
 		releaseRound?.();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：第二次绝不许再投递旧正文", async () => {
+it("task-ledger-persist/E29-First runTask throws, before retry discovers reassigned: second time must never deliver old body", async () => {
 	const fixture = freshGitProject("ledger-retry-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -358,7 +385,7 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "首轮抛错后被改派的单",
+				text: "Order reassigned after first round throws",
 				state: "active",
 				reportPath,
 				createdAt: 16,
@@ -378,8 +405,11 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 			// First round: throw first, then reassign the ledger from the catch; the authoritative read before the retry must see that result.
 			if (attempts === 1) {
 				const ledger = readTaskLedger(fixture.paths);
-				const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-				expectDefined(row, "前置：row 必须存在").target = "w2";
+				const row = expectDefined(
+					ledger.get(taskId),
+					"Precondition: row must exist",
+				);
+				expectDefined(row, "Precondition: row must exist").target = "w2";
 				row.run = {
 					sessionId: "sess-other",
 					sender: "boss",
@@ -388,9 +418,9 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 					started: { at: 18 },
 				};
 				writeTaskLedger(fixture.paths, ledger);
-				throw new Error("首轮失败");
+				throw new Error("First round failure");
 			}
-			return doneOutcome("不该发生的第二轮");
+			return doneOutcome("The second round that should not happen");
 		};
 		void rt.tasks.queueTask(
 			taskId,
@@ -398,41 +428,50 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "首轮抛错后被改派的单",
+				text: "Order reassigned after first round throws",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: new AbortController(),
-				reworkPrompt: "[talk from boss]\n打回：首轮抛错",
+				reworkPrompt: "[talk from boss]\nreject: first round threw",
 			}),
 			reportPath,
 		);
 		await rt.settlePending(8000);
 		expect(
 			attempts,
-			`首轮抛错后重试前已改派，不得再投一次：attempts=${attempts}`,
+			`reassigned before retry after first-round throw, must not deliver again: attempts=${attempts}`,
 		).toBe(1);
 		const finalRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			finalRow?.target,
-			`盘上必须保持别台写入的 w2：${finalRow?.target}`,
+			`On disk, w2 written by another instance must be preserved: ${finalRow?.target}`,
 		).toBe("w2");
 		expect(
 			finalRow?.run?.started?.at,
-			`别台 run 快照必须逐字段不变：${JSON.stringify(finalRow?.run)}`,
+			`Another host's run snapshot must be field-by-field unchanged: ${JSON.stringify(finalRow?.run)}`,
 		).toBe(18);
-		expect(!existsSync(reportPath), "这一轮不得写报告").toBeTruthy();
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
-		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-				taskId,
-			) &&
-				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"reassigned",
-				),
-			`告警必须带 id 与原因：${warnings[0]}`,
+			!existsSync(reportPath),
+			"No report may be written this round",
 		).toBeTruthy();
-		expect(attempts, "前置：首轮必须真的投过一次").toBeGreaterThanOrEqual(1);
+		expect(
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId) &&
+				expectDefined(
+					warnings[0],
+					"Precondition: warnings[0] must exist",
+				).includes("reassigned"),
+			`The warning must include the id and reason: ${warnings[0]}`,
+		).toBeTruthy();
+		expect(
+			attempts,
+			"Precondition: the first round must have actually delivered once",
+		).toBeGreaterThanOrEqual(1);
 	} finally {
 		rt.stop();
 	}

@@ -51,11 +51,13 @@ import {
 
 // ---------------------------------------------------------------- I. Not persisted = not settled (three rounds)
 
-it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无 [reply from、告警未结算、账本行仍 active 未摘，恢复后续跑才写报告", async (ctx) => {
+it("task-ledger-persist/I1-Real write failure (EACCES): formal report bytes unchanged, no [reply from, alert not settled, ledger row still active not removed; only after recovery and continued run is report written", async (ctx) => {
 	// EACCES has no effect under root (everything stays writable), so this real-write-failure case can only run as non-root.
 	// R-17: a skip must be marked explicitly and counted as skipped; it may no longer early-return pretending to be a PASS.
 	if (process.getuid?.() === 0) {
-		ctx.skip("root 下 EACCES 不生效，无法造真 write 失败");
+		ctx.skip(
+			"EACCES does not take effect under root, cannot create a real write failure",
+		);
 	}
 	const fixture = freshProject("ledger-settle-eacces");
 	buildTeam(fixture);
@@ -82,7 +84,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 	rt.pool.runTask = async () => {
 		turnStarted.resolve();
 		await runsGate.promise;
-		return doneOutcome("完成：I1");
+		return doneOutcome("Done: I1");
 	};
 	// The ledger cannot be written: the account root dir (holding both tasks.json and its .tmp) is read+execute only.
 	// The reports/ subdirectory stays writable — that is what proves the "zero-byte change in the formal report" comes from it never being written, not from a failed write.
@@ -90,7 +92,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"权限写失败",
+			"Permission write failure",
 			"boss",
 			undefined,
 			undefined,
@@ -102,13 +104,13 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 		mkdirSync(dirname(reportPath), { recursive: true });
 		writeFileSync(
 			reportPath,
-			"# 正式报告（哨兵，不得被未结算的回合覆写）\n",
+			"# Formal report (sentinel, must not be overwritten by an unsettled round)\n",
 			"utf8",
 		);
 		const beforeHash = sha256(reportPath);
 		expect(
 			readTaskLedger(fixture.paths).get(id)?.state,
-			"前置：盘上 active",
+			"Precondition: active on disk",
 		).toBe("active");
 		const ledgerBefore = ledgerBytes(fixture.paths);
 		chmodSync(stewardDir, 0o555);
@@ -118,72 +120,76 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 		} finally {
 			chmodSync(stewardDir, 0o755);
 		}
-		expect(sha256(reportPath), "未结算时正式报告必须逐字节不变").toBe(
-			beforeHash,
-		);
+		expect(
+			sha256(reportPath),
+			"Formal report must remain byte-for-byte unchanged when unsettled",
+		).toBe(beforeHash);
 		expect(
 			!delivered.some((text) => text.includes("[reply from")),
-			`未结算不得发 [reply from 回执：${JSON.stringify(delivered)}`,
+			`Unsettled must not send [reply from receipt: ${JSON.stringify(delivered)}`,
 		).toBeTruthy();
 		expect(
 			warnings.length,
-			`必须恰一条告警（不刷屏也不双报）：${JSON.stringify(warnings)}`,
+			`Must have exactly one warning (no spam, no double report): ${JSON.stringify(warnings)}`,
 		).toBe(1);
-		const settleWarnings = warnings.filter((text) => text.includes("not settled"));
+		const settleWarnings = warnings.filter((text) =>
+			text.includes("not settled"),
+		);
 		expect(
 			settleWarnings.length,
-			`必须恰一条「未结算」告警：${JSON.stringify(warnings)}`,
+			`Must have exactly one "unsettled" warning: ${JSON.stringify(warnings)}`,
 		).toBe(1);
 		expect(
 			expectDefined(
 				settleWarnings[0],
-				"前置：settleWarnings[0] 必须存在",
+				"Precondition: settleWarnings[0] must exist",
 			).includes("reason=write"),
-			`告警必须带真因 reason=write：${settleWarnings[0]}`,
+			`The warning must include the true reason reason=write: ${settleWarnings[0]}`,
 		).toBeTruthy();
 		expect(
 			expectDefined(
 				settleWarnings[0],
-				"前置：settleWarnings[0] 必须存在",
+				"Precondition: settleWarnings[0] must exist",
 			).includes("not persisted"),
-			`告警必须写明未落盘：${settleWarnings[0]}`,
+			`The warning must state that it was not persisted: ${settleWarnings[0]}`,
 		).toBeTruthy();
 		const disk = readTaskLedger(fixture.paths).get(id);
 		expect(
 			disk?.state,
-			`账本不得在写失败时假装结算：${JSON.stringify(disk)}`,
+			`Ledger must not pretend to settle on write failure: ${JSON.stringify(disk)}`,
 		).toBe("active");
-		expect(disk?.run, "run 快照不得被摘（否则下一轮恢复失去凭据）").not.toBe(
-			undefined,
-		);
+		expect(
+			disk?.run,
+			"run snapshot must not be removed (otherwise next round recovery loses its credential)",
+		).not.toBe(undefined);
 		expect(
 			sameBytes(ledgerBytes(fixture.paths), ledgerBefore),
-			"写失败时账本必须逐字节不变",
+			"Ledger must be byte-for-byte unchanged when write fails",
 		).toBeTruthy();
 		// Rerun the same order after restoring permissions: round identity is rebuilt as-is (same shape as the recovery route: pending.resuming need not be set,
 		// the row is already on disk so queueTask will not rewrite it), the round simply runs and wraps up — only when the ledger write succeeds may the report be written.
 		const retryPending = rt.tasks.newPendingTask(
 			"w1",
-			"权限写失败（重试）",
+			"Permission write failure (retry)",
 			"boss",
 		);
 		void rt.tasks.queueTask(id, retryPending, reportPath).catch(() => {});
 		await rt.settlePending(8000);
 		expect(
 			sha256(reportPath),
-			"重试结算成功时正式报告必须被真写入（字节变化）",
+			"On a successful retry settlement the formal report must actually be written (bytes change)",
 		).not.toBe(beforeHash);
 		expect(
-			readFileSync(reportPath, "utf8").includes("完成：I1"),
-			`报告里要含重试回合的正文：${readFileSync(reportPath, "utf8")}`,
+			readFileSync(reportPath, "utf8").includes("Done: I1"),
+			`Report must contain the retry turn's body: ${readFileSync(reportPath, "utf8")}`,
 		).toBeTruthy();
 		expect(
 			readTaskLedger(fixture.paths).get(id)?.state,
-			"重试结算成功后账本必须推到 pending_review",
+			"After a successful retry settlement the ledger must advance to pending_review",
 		).toBe("pending_review");
 		expect(
 			delivered.some((text) => text.includes("[reply from")),
-			"重试结算成功后回执才允许发出",
+			"The receipt may only be sent after the retry settlement succeeds",
 		).toBeTruthy();
 	} finally {
 		try {
@@ -193,7 +199,7 @@ it("task-ledger-persist/I1-真写失败(EACCES)：正式报告字节不变、无
 		rt.stop();
 	}
 });
-it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推进，本次收尾走 busy 降级 —— 报告不写、无 [reply from、告警未结算、盘字节不变（不拿内存回写）", async () => {
+it("task-ledger-persist/I2-stale/other terminal row change: ledger row already advanced by another frontend, this settle goes busy degradation — report not written, no [reply from, alert not settled, disk bytes unchanged (no memory write-back)", async () => {
 	const fixture = freshProject("ledger-settle-stale");
 	buildTeam(fixture);
 	const warnings: string[] = [];
@@ -219,12 +225,12 @@ it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推�
 	rt.pool.runTask = async () => {
 		turnStarted.resolve();
 		await runsGate.promise;
-		return doneOutcome("完成：I2");
+		return doneOutcome("Done: I2");
 	};
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"他台推进",
+			"Another instance advances",
 			"boss",
 			undefined,
 			undefined,
@@ -235,52 +241,59 @@ it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推�
 		await turnStarted.promise;
 		// Simulate another foreground advancing/switching this row while our round runs: the disk already holds its version.
 		const row = readTaskLedger(fixture.paths).get(id);
-		expect(row, "前置：盘上要有这行").not.toBe(undefined);
+		expect(row, "Precondition: this row must exist on disk").not.toBe(
+			undefined,
+		);
 		seedLedger(fixture.paths, [
 			{
-				...expectDefined(row, "前置：盘上要有这行"),
+				...expectDefined(row, "Precondition: this row must exist on disk"),
 				state: "pending_review",
 				generation: 9,
 				reportedDone: true,
-				lastReportText: "另一前台登记的正文",
+				lastReportText: "Body registered by another foreground",
 			},
 		]);
 		const otherBytes = ledgerBytes(fixture.paths);
 		const lock = await holdLockElsewhere(fixture.paths);
-		expect(lock.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
+		expect(
+			lock.ok,
+			"Precondition: the child process must actually hold the project lock",
+		).toBeTruthy();
 		try {
 			runsGate.resolve();
 			await rt.settlePending(8000);
 			expect(
 				!existsSync(reportPath),
-				"stale 行不得被本次收尾覆写成正式报告",
+				"stale row must not be overwritten as a formal report by this settle",
 			).toBeTruthy();
 			expect(
 				!delivered.some((text) => text.includes("[reply from")),
-				`未结算不得发 [reply from 回执：${JSON.stringify(delivered)}`,
+				`Unsettled must not send [reply from receipt: ${JSON.stringify(delivered)}`,
 			).toBeTruthy();
 			expect(
 				warnings.length,
-				`必须恰一条告警：${JSON.stringify(warnings)}`,
+				`Must have exactly one warning: ${JSON.stringify(warnings)}`,
 			).toBe(1);
 			expect(
 				warnings.some(
-					(text) => text.includes("not settled") && text.includes("reason=busy"),
+					(text) =>
+						text.includes("not settled") && text.includes("reason=busy"),
 				),
-				`必须告警未结算且带 reason=busy：${JSON.stringify(warnings)}`,
+				`Must warn unsettled with reason=busy: ${JSON.stringify(warnings)}`,
 			).toBeTruthy();
 			expect(
 				sameBytes(ledgerBytes(fixture.paths), otherBytes),
-				"他台写的那一版必须逐字节不变（不拿本进程内存回写）",
+				"The version written by another instance must be byte-for-byte unchanged (do not write back from this process's memory)",
 			).toBeTruthy();
 			const disk = readTaskLedger(fixture.paths).get(id);
 			expect(
 				disk?.generation,
-				`盘上代次必须保住他台的值：${JSON.stringify(disk)}`,
+				`On-disk generation must preserve the other instance's value: ${JSON.stringify(disk)}`,
 			).toBe(9);
-			expect(disk?.lastReportText, "盘上正文必须是他台那一份").toBe(
-				"另一前台登记的正文",
-			);
+			expect(
+				disk?.lastReportText,
+				"Body on disk must be the one from the other instance",
+			).toBe("Body registered by another foreground");
 		} finally {
 			await lock.release();
 		}
@@ -289,7 +302,7 @@ it("task-ledger-persist/I2-stale/他台改行：账本行已被另一前台推�
 		rt.stop();
 	}
 });
-it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 doneHint、settlesTask=false、不删 pending/concurrent、不清理 tasks.json", async () => {
+it("task-ledger-persist/I3-Receipt registration not persisted: body delivered as usual, but no doneHint, settlesTask=false, pending/concurrent not deleted, tasks.json not cleaned", async () => {
 	const fixture = freshProject("ledger-report-unpersisted");
 	buildTeam(fixture);
 	const taskId = "t-20261203130000-report-unpersisted";
@@ -299,7 +312,7 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "回执未落盘",
+			text: "Receipt was not persisted",
 			state: "active",
 			reportPath: reportFile(fixture.paths, taskId),
 			createdAt: 1,
@@ -335,16 +348,22 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: "回执未落盘",
+		text: "Receipt was not persisted",
 		cancellation: new AbortController(),
 	};
 	rt.pending.set(taskId, pendingEntry);
 	rt.concurrentTasks.add(taskId);
-	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
+	const member = expectDefined(
+		rt.team.members.w1,
+		"Precondition: member must exist",
+	);
 	try {
 		const beforeBytes = ledgerBytes(fixture.paths);
 		const lock = await holdLockElsewhere(fixture.paths);
-		expect(lock.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
+		expect(
+			lock.ok,
+			"Precondition: the child process must actually hold the project lock",
+		).toBeTruthy();
 		try {
 			rt.delivery.deliverReport(member, {
 				kind: "report",
@@ -352,72 +371,76 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 				reportKind: "done",
 				escalate: false,
 				taskId,
-				text: "I3 交卷正文",
+				text: "I3 submit report body",
 			});
 			expect(
 				announced.length,
-				`boss 侧必须恰好收到一条消息：${JSON.stringify(announced)}`,
+				`Boss side must receive exactly one message: ${JSON.stringify(announced)}`,
 			).toBe(1);
 			const { text, opts } = expectDefined(
 				announced[0],
-				"前置：boss 必须收到一条消息",
+				"Precondition: boss must receive one message",
 			);
 			expect(
-				text.includes("I3 交卷正文"),
-				`正文必须照常投递（不能因未落盘吞掉交付）：${text}`,
+				text.includes("I3 submit report body"),
+				`Body must be delivered as usual (must not swallow delivery due to not persisted): ${text}`,
 			).toBeTruthy();
 			expect(
 				text.includes("[report/done"),
-				`仍走 done 头：${text}`,
+				`still uses the done header: ${text}`,
 			).toBeTruthy();
 			expect(
 				!text.includes("submitted for acceptance"),
-				`未登记时不得再宣称「提交验收」：${text}`,
+				`When unregistered, must not claim "submit for acceptance": ${text}`,
 			).toBeTruthy();
 			expect(
 				text.includes("delivery unregistered · not settled"),
-				`未登记 header 必须三态化：${text}`,
+				`Unregistered header must be tri-stated: ${text}`,
 			).toBeTruthy();
 			expect(
 				text.includes("delivery unregistered · not settled"),
-				`正文必须带三态标注：交付未登记 / 未结算：${text}`,
+				`Body must carry tri-state annotation: delivery unregistered / unsettled: ${text}`,
 			).toBeTruthy();
 			expect(
 				text.includes("body is only the delivery content"),
-				`正文必须点明「仅为交付内容」：${text}`,
+				`Body must state "delivery content only": ${text}`,
 			).toBeTruthy();
 			expect(
 				text.includes("reason=busy"),
-				`说明里必须带 reason：${text}`,
+				`The description must include reason: ${text}`,
 			).toBeTruthy();
 			expect(
 				!text.includes("finish_task({ taskId:"),
-				`未登记时不得出现 doneHint：${text}`,
+				`When unregistered, doneHint must not appear: ${text}`,
 			).toBeTruthy();
 			expect(
 				opts?.settlesTask,
-				`未登记时必须 settlesTask=false（不收 wait 屏障）：${JSON.stringify(opts)}`,
+				`When unregistered, settlesTask=false must hold (no wait barrier): ${JSON.stringify(opts)}`,
 			).toBe(false);
 			expect(
 				warnings.some(
 					(text) =>
 						text.includes("was neither registered nor settled") ||
-						(text.includes("delivery not registered") && text.includes("not settled")),
+						(text.includes("delivery not registered") &&
+							text.includes("not settled")),
 				),
-				`必须告警未登记/未结算：${JSON.stringify(warnings)}`,
+				`Must warn unregistered/unsettled: ${JSON.stringify(warnings)}`,
 			).toBeTruthy();
-			expect(rt.pending.get(taskId), "pending 条目不得被摘").toBe(pendingEntry);
+			expect(
+				rt.pending.get(taskId),
+				"pending entries must not be removed",
+			).toBe(pendingEntry);
 			expect(
 				rt.concurrentTasks.has(taskId),
-				"concurrentTasks 不得被删（updateTasks 也就不会被调到）",
+				"concurrentTasks must not be deleted (so updateTasks won't be called either)",
 			).toBeTruthy();
 			expect(
 				sameBytes(ledgerBytes(fixture.paths), beforeBytes),
-				"账本必须逐字节不变（含 tasks.json 的 run 快照）",
+				"The ledger must be byte-for-byte unchanged (including the run snapshot in tasks.json)",
 			).toBeTruthy();
 			expect(
 				readTaskLedger(fixture.paths).get(taskId)?.state,
-				"盘上行不得被推进成 pending_review",
+				"Row on disk must not be advanced to pending_review",
 			).toBe("active");
 		} finally {
 			await lock.release();
@@ -429,7 +452,7 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 });
 // ---------------------------------------------------------------- H. typed results (second-round rework)
 
-it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1 次、绝不进重试，strict 抛 reason=callback、非 strict 返回 applied:false", async () => {
+it("task-ledger-persist/H1-Callback lock contention: callback throwing ProjectBusyError executes only once, never retries; strict throws reason=callback, non-strict returns applied:false", async () => {
 	const fixture = freshProject("ledger-callback-busy");
 	const paths = stewardPaths(fixture.dir);
 	seedLedger(paths, [
@@ -438,11 +461,11 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "种子",
+			text: "seed",
 			state: "pending_review",
 			reportPath: reportFile(paths, "t-seed-callback"),
 			createdAt: 1,
-			lastReportText: "种子正文",
+			lastReportText: "seed body",
 			reportedDone: true,
 		},
 	]);
@@ -464,23 +487,23 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 	});
 	expect(
 		calls,
-		`回调只能执行一次，重试预算 5 次也不得重跑（实际 ${calls} 次）`,
+		`The callback must execute only once; even with a retry budget of 5 it must not rerun (actual ${calls} times)`,
 	).toBe(1);
 	expect(
 		degraded.applied === false && unpersistedReason(degraded) === "callback",
-		`非 strict 回调抛锁忙必须归 callback：${JSON.stringify(degraded)}`,
+		`non-strict callback throwing lock busy must be attributed to callback: ${JSON.stringify(degraded)}`,
 	).toBeTruthy();
 	expect(
 		store.records.has("t-seed-callback"),
-		"回调抛错时内存不得前进",
+		"Memory must not advance when the callback throws",
 	).toBeTruthy();
 	expect(
 		readTaskLedger(paths).has("t-seed-callback"),
-		"回调抛错时盘上不得前进",
+		"On-disk state must not advance when the callback throws",
 	).toBeTruthy();
 	expect(
 		warnings.some((text) => text.includes("nothing was persisted this time")),
-		`必须告警未落盘：${JSON.stringify(warnings)}`,
+		`Must warn not persisted: ${JSON.stringify(warnings)}`,
 	).toBeTruthy();
 
 	calls = 0;
@@ -496,48 +519,54 @@ it("task-ledger-persist/H1-回调抢锁：回调抛 ProjectBusyError 只执行 1
 	} catch (error) {
 		strictError = error as Error;
 	}
-	expect(calls, `strict 模式回调同样只能执行一次（实际 ${calls} 次）`).toBe(1);
+	expect(
+		calls,
+		`strict-mode callback must likewise execute only once (actual ${calls} times)`,
+	).toBe(1);
 	expect(
 		strictError instanceof TaskLedgerUnpersistedError,
-		`strict 回调抛锁忙必须抛账本错误：${strictError?.name}: ${strictError?.message}`,
+		`strict callback throwing lock busy must throw a ledger error: ${strictError?.name}: ${strictError?.message}`,
 	).toBeTruthy();
 	expect(
-		unpersistedReason(expectDefined(strictError, "前置：strict 回调必须抛错")),
-		`原因应为 callback：${expectDefined(strictError, "前置：strict 回调必须抛错") && (strictError as TaskLedgerUnpersistedError).reason}`,
+		unpersistedReason(
+			expectDefined(strictError, "Precondition: strict callback must throw"),
+		),
+		`Reason should be callback: ${expectDefined(strictError, "Precondition: strict callback must throw") && (strictError as TaskLedgerUnpersistedError).reason}`,
 	).toBe("callback");
 	expect(
-		expectDefined(strictError, "前置：strict 回调必须抛错").cause instanceof
-			ProjectBusyError,
-		"cause 必须保留原始锁忙错误",
+		expectDefined(strictError, "Precondition: strict callback must throw")
+			.cause instanceof ProjectBusyError,
+		"cause must preserve the original lock busy error",
 	).toBeTruthy();
 	expect(
-		expectDefined(strictError, "前置：strict 回调必须抛错").message.includes(
-			"nothing was persisted this time",
-		),
-		`文案要写清未落盘：${expectDefined(strictError, "前置：strict 回调必须抛错").message}`,
+		expectDefined(
+			strictError,
+			"Precondition: strict callback must throw",
+		).message.includes("nothing was persisted this time"),
+		`Message must clearly state not persisted: ${expectDefined(strictError, "precondition: strict callback must throw").message}`,
 	).toBeTruthy();
 
 	// A **non-lock** business error inside the callback is rethrown as-is in both modes: wrapping it as a persistence failure gets it swallowed by the degraded path.
 	let businessError: Error | undefined;
 	try {
 		store.mutate(() => {
-			throw new Error("任务 t-x 已存在");
+			throw new Error("Task t-x already exists");
 		});
 	} catch (error) {
 		businessError = error as Error;
 	}
 	expect(
 		businessError instanceof Error &&
-			businessError.message === "任务 t-x 已存在" &&
+			businessError.message === "Task t-x already exists" &&
 			!(businessError instanceof TaskLedgerUnpersistedError),
-		`非锁业务错误必须原样上抛：${businessError?.name}: ${businessError?.message}`,
+		`non-lock business errors must be rethrown as-is: ${businessError?.name}: ${businessError?.message}`,
 	).toBeTruthy();
 	expect(
 		readTaskLedger(paths).has("t-seed-callback"),
-		"业务错误也不得改盘",
+		"Business errors must not modify the disk either",
 	).toBeTruthy();
 });
-it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 applied:false(reason write)、内存不前进，恢复后可重试", async () => {
+it("task-ledger-persist/H2-Write failure return value: non-strict write failure returns applied:false(reason write), memory does not advance, retry possible after recovery", async () => {
 	const fixture = freshProject("ledger-writefail-typed");
 	const paths = stewardPaths(fixture.dir);
 	seedLedger(paths, [
@@ -546,11 +575,11 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "种子",
+			text: "seed",
 			state: "pending_review",
 			reportPath: reportFile(paths, "t-seed-write"),
 			createdAt: 1,
-			lastReportText: "种子正文",
+			lastReportText: "seed body",
 			reportedDone: true,
 		},
 	]);
@@ -570,25 +599,25 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 	});
 	expect(
 		outcome.applied,
-		`写盘失败必须返回 applied:false：${JSON.stringify(outcome)}`,
+		`write failure must return applied:false: ${JSON.stringify(outcome)}`,
 	).toBe(false);
 	expect(
 		unpersistedReason(outcome),
-		`写盘失败原因必须是 write：${JSON.stringify(unpersistedReason(outcome))}`,
+		`write failure reason must be write: ${JSON.stringify(unpersistedReason(outcome))}`,
 	).toBe("write");
 	expect(
 		store.records.has("t-seed-write"),
-		"写盘失败时内存不得前进（内存与盘仍一致）",
+		"In-memory must not advance when persist fails (memory and disk still consistent)",
 	).toBeTruthy();
 	expect(
 		warnings.some((text) => text.includes("nothing was persisted this time")),
-		`必须告警未落盘：${JSON.stringify(warnings)}`,
+		`Must warn not persisted: ${JSON.stringify(warnings)}`,
 	).toBeTruthy();
 	// After writing works again the same change is retried: it returns applied:true and really persists.
 	repairLedger();
 	expect(
 		sameBytes(ledgerBytes(paths), beforeBytes),
-		"前置：写失败期间盘上一个字节都没变",
+		"Precondition: not a single byte on disk changed during the write failure",
 	).toBeTruthy();
 	const retried = store.mutate(
 		(tasks, markDirty) => {
@@ -600,15 +629,18 @@ it("task-ledger-persist/H2-写坏返回值：非 strict 写盘失败返回 appli
 	);
 	expect(
 		retried.applied === true && retried.value === "deleted",
-		`恢复后必须真正应用：${JSON.stringify(retried)}`,
+		`After restore must actually apply: ${JSON.stringify(retried)}`,
 	).toBeTruthy();
 	expect(
 		!readTaskLedger(paths).has("t-seed-write"),
-		"恢复后删除必须落盘",
+		"Deletion after recovery must persist",
 	).toBeTruthy();
-	expect(!store.records.has("t-seed-write"), "内存必须与盘一致").toBeTruthy();
+	expect(
+		!store.records.has("t-seed-write"),
+		"Memory must be consistent with disk",
+	).toBeTruthy();
 });
-it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:false、账本行仍在、不产生 done 回执，恢复后可重试", async () => {
+it("task-ledger-persist/H3-Finish strict write failure: public finishTask returns ok:false, ledger row remains, no done receipt produced, retry possible after recovery", async () => {
 	const fixture = freshProject("ledger-finish-strict-write");
 	buildTeam(fixture);
 	const warnings: string[] = [];
@@ -624,7 +656,7 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"严格结单写坏",
+			"Strict finish writes corrupt",
 			"boss",
 			undefined,
 			undefined,
@@ -635,57 +667,64 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 		const reportBefore = existsSync(created.reportPath)
 			? readFileSync(created.reportPath)
 			: undefined;
-		expect(ledgerBefore, "前置：盘上必须已有账本").not.toBe(undefined);
+		expect(
+			ledgerBefore,
+			"Precondition: ledger must already exist on disk",
+		).not.toBe(undefined);
 		// A real write failure (tmp path is a directory): finishTask's strict delete must fail, and the ledger stays readable.
 		const repairLedger = breakLedgerWrite(fixture.paths);
 		const res = await rt.finishTask("boss", id, {
 			outcome: "done",
-			summary: "写坏时的验收",
+			summary: "Acceptance when write is corrupted",
 		});
 		expect(
 			res.ok,
-			`严格写坏时结单必须返回 ok:false：${JSON.stringify(res)}`,
+			`on strict write corruption, finish must return ok:false: ${JSON.stringify(res)}`,
 		).toBe(false);
 		expect(
-			res.message.includes("Settlement failed") && res.message.includes("nothing was persisted this time"),
-			`文案要写清结单失败与未落盘：${res.message}`,
+			res.message.includes("Settlement failed") &&
+				res.message.includes("nothing was persisted this time"),
+			`Message must clearly state finish failure and not persisted: ${res.message}`,
 		).toBeTruthy();
 		expect(
 			rt.assignedTasks.has(id),
-			"结单失败后本进程内存里的工单必须仍在（可重试）",
+			"After a failed close, the task in this process's memory must still exist (retryable)",
 		).toBeTruthy();
 		expect(
 			ledgerIds(fixture.paths).includes(id),
-			`结单失败后盘上该行必须仍在（strict 不许静默跳过持久化）：${JSON.stringify(ledgerIds(fixture.paths))}`,
+			`After a failed finish, the row must still be on disk (strict must not silently skip persistence): ${JSON.stringify(ledgerIds(fixture.paths))}`,
 		).toBeTruthy();
 		const reportAfter = existsSync(created.reportPath)
 			? readFileSync(created.reportPath)
 			: undefined;
 		expect(
 			sameBytes(reportBefore, reportAfter),
-			"结单失败不得改写报告（不产生 done 回执）",
+			"A failed close must not rewrite the report (no done receipt produced)",
 		).toBeTruthy();
 		// Retried after writing works again: this time it must really settle.
 		repairLedger();
 		const retried = await rt.finishTask("boss", id, {
 			outcome: "done",
-			summary: "恢复后的验收",
+			summary: "Acceptance after recovery",
 		});
 		expect(
 			retried.ok,
-			`账本恢复后结单必须成功：${JSON.stringify(retried)}`,
+			`Finishing must succeed after ledger recovery: ${JSON.stringify(retried)}`,
 		).toBeTruthy();
 		expect(
 			!ledgerIds(fixture.paths).includes(id),
-			"重试成功后该行必须真的删除",
+			"After a successful retry the line must actually be deleted",
 		).toBeTruthy();
-		expect(!rt.assignedTasks.has(id), "重试成功后内存也必须摘掉").toBeTruthy();
+		expect(
+			!rt.assignedTasks.has(id),
+			"After a successful retry it must also be removed from memory",
+		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一致，不得把幽灵改动当成功同步", async () => {
+it("task-ledger-persist/H4-Callback misses markDirty: memory and disk must still be consistent; must not treat ghost changes as successful sync", async () => {
 	const fixture = freshProject("ledger-mutation-forgot-dirty");
 	const paths = stewardPaths(fixture.dir);
 	seedLedger(paths, [
@@ -694,7 +733,7 @@ it("task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一�
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "种子正文",
+			text: "seed body",
 			state: "pending_review",
 			createdAt: 1,
 		},
@@ -705,23 +744,23 @@ it("task-ledger-persist/H4-回调漏调 markDirty：内存与盘上仍必须一�
 	// Once `applied:true` is a lie, the caller proceeds on a "already in effect" conclusion.
 	const ghost = store.mutate((tasks) => {
 		const rec = tasks.get("t-forgot-dirty");
-		if (rec) rec.text = "改过的正文";
+		if (rec) rec.text = "Modified body";
 		return "changed";
 	});
 	expect(
 		ghost.applied,
-		`真的改了记录时必须返回 applied:true：${JSON.stringify(ghost)}`,
+		`When the record is actually changed, applied:true must be returned: ${JSON.stringify(ghost)}`,
 	).toBe(true);
 	expect(
 		readTaskLedger(paths).get("t-forgot-dirty")?.text,
-		`漏调 markDirty 的改动也必须落盘（否则 applied:true 是幽灵）：盘上 ${JSON.stringify(readTaskLedger(paths).get("t-forgot-dirty")?.text)}`,
-	).toBe("改过的正文");
+		`Changes that miss calling markDirty must also be persisted (otherwise applied:true is a ghost): on disk ${JSON.stringify(readTaskLedger(paths).get("t-forgot-dirty")?.text)}`,
+	).toBe("Modified body");
 	expect(
 		store.records.get("t-forgot-dirty")?.text,
-		`内存不得停在旧值：${JSON.stringify(store.records.get("t-forgot-dirty")?.text)}`,
-	).toBe("改过的正文");
+		`memory must not stay at the old value: ${JSON.stringify(store.records.get("t-forgot-dirty")?.text)}`,
+	).toBe("Modified body");
 });
-it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登记，且仍回原派活人（boss / 原部长）", async () => {
+it("task-ledger-persist/I4a-Other terminal already finished (row deleted): done receipt must not be registered, and still returns to original dispatcher (boss / original minister)", async () => {
 	// Scene A1: the original dispatcher is boss (carrying the cross-level critical too, proving "an unregistered header must not drop the escalation reason").
 	const fixture = freshProject("ledger-noop-stale-boss");
 	buildTeam(fixture);
@@ -751,18 +790,21 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: "no-op 回执",
+		text: "no-op receipt",
 		cancellation: new AbortController(),
 	};
 	rt.pending.set(taskId, pendingEntry);
 	rt.concurrentTasks.add(taskId);
-	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
+	const member = expectDefined(
+		rt.team.members.w1,
+		"Precondition: member must exist",
+	);
 	try {
 		// Another foreground settles it: this row is deleted from disk leaving only the foreign order, so this process cannot see it after the reload.
 		seedLedger(fixture.paths, [other]);
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"前置：盘上该行已被他台结单删除",
+			"Precondition: this row on disk was already deleted by another instance's finish",
 		).toBeTruthy();
 		const beforeBytes = ledgerBytes(fixture.paths);
 		rt.delivery.deliverReport(member, {
@@ -773,19 +815,19 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 			// both headers (delivered for acceptance / delivery unrecorded) rely on criticalNote to carry that reason.
 			escalate: true,
 			severity: "critical",
-			reason: "数据损坏级风险",
+			reason: "Data-corruption-level risk",
 			taskId,
-			text: "I4a 交卷正文",
+			text: "I4a submit report body",
 		});
 		assertUnregisteredDone(observations, {
-			extraText: "critical escalation reason: 数据损坏级风险",
+			extraText: "critical escalation reason: Data-corruption-level risk",
 		});
 		assertNotSettled(observations);
 		// Back to the original dispatcher: assigner=boss still takes the direct-to-boss branch.
 		expect(
 			observations.announced.length === 1 &&
 				!observations.inserts.some((i) => i.text.includes("[report/done")),
-			`原派活人是 boss，done 回执必须仍投给 boss（inserts 里只允许越级抄送）：${JSON.stringify(
+			`Original dispatcher is boss, done receipt must still be delivered to boss (only escalation CC allowed in inserts): ${JSON.stringify(
 				{
 					a: observations.announced.length,
 					i: observations.inserts.map((i) => i.name),
@@ -795,38 +837,40 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 		expect(
 			expectDefined(
 				observations.announced[0],
-				"前置：observations.announced[0] 必须存在",
+				"Precondition: observations.announced[0] must exist",
 			).opts?.settlesTask,
-			`未登记时 settlesTask 必须为 false：${JSON.stringify(expectDefined(observations.announced[0], "前置：observations.announced[0] 必须存在").opts)}`,
+			`When unregistered, settlesTask must be false: ${JSON.stringify(expectDefined(observations.announced[0], "precondition: observations.announced[0] must exist").opts)}`,
 		).toBe(false);
-		expect(rt.pending.get(taskId), "pending 条目不得被摘").toBe(pendingEntry);
+		expect(rt.pending.get(taskId), "pending entries must not be removed").toBe(
+			pendingEntry,
+		);
 		expect(
 			rt.concurrentTasks.has(taskId),
-			"concurrentTasks 不得被删",
+			"concurrentTasks must not be deleted",
 		).toBeTruthy();
 		expect(
 			sameBytes(ledgerBytes(fixture.paths), beforeBytes),
-			"no-op 时账本必须逐字节不变",
+			"ledger must remain byte-for-byte unchanged on no-op",
 		).toBeTruthy();
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"盘上仍然没有这条工单（不应凭空写出来）",
+			"This order still absent on disk (must not be written out of thin air)",
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/I4a2-他台已结单(行被删)+原派活人是部长：回执仍回该部长（不靠 upOf 也不丢件）", async () => {
+it("task-ledger-persist/I4a2-Other terminal already finished (row deleted) + original dispatcher is minister: receipt still returns to that minister (not relying on upOf and not dropping)", async () => {
 	const fixture = freshProject("ledger-noop-stale-mgr");
 	buildTeam(fixture);
 	// Hire another department's manager as the dispatcher: it differs from `upOf(team, w1)=Lao Zhou`, proving the fallback really follows the snapshot.
 	hireMembers(fixture.team, fixture.paths, [
 		{
 			name: "m_rev",
-			codename: "林清",
+			codename: "Lin Qing",
 			role: "manager",
-			department: "审查部",
+			department: "Review department",
 		},
 	]);
 	saveTeam(fixture.paths, fixture.team);
@@ -842,7 +886,7 @@ it("task-ledger-persist/I4a2-他台已结单(行被删)+原派活人是部长：
 			taskId,
 			target: "w1",
 			assigner: "m_rev",
-			department: "审查部",
+			department: "Review department",
 		}),
 		other,
 	]);
@@ -857,7 +901,10 @@ it("task-ledger-persist/I4a2-他台已结单(行被删)+原派活人是部长：
 	);
 	stubPool(rt);
 	const observations = { ...observeDelivery(rt), warnings };
-	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
+	const member = expectDefined(
+		rt.team.members.w1,
+		"Precondition: member must exist",
+	);
 	try {
 		seedLedger(fixture.paths, [other]);
 		const beforeBytes = ledgerBytes(fixture.paths);
@@ -867,39 +914,39 @@ it("task-ledger-persist/I4a2-他台已结单(行被删)+原派活人是部长：
 			reportKind: "done",
 			escalate: false,
 			taskId,
-			text: "I4a2 交卷正文",
+			text: "I4a2 submit report body",
 		});
 		assertUnregisteredDone(observations);
 		expect(
 			observations.announced.length,
-			`非越级且派活人不是 boss，不得走 boss 直投：${JSON.stringify(observations.announced)}`,
+			`non-skip-level dispatch where dispatcher is not boss must not use boss direct delivery: ${JSON.stringify(observations.announced)}`,
 		).toBe(0);
 		expect(
 			observations.inserts.length === 1 &&
 				expectDefined(
 					observations.inserts[0],
-					"前置：observations.inserts[0] 必须存在",
+					"Precondition: observations.inserts[0] must exist",
 				).name === "m_rev",
-			`stale 回执必须回原派活人 m_rev（不是 upOf 给的 m_fix）：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
+			`stale receipt must go back to the original dispatcher m_rev (not m_fix given by upOf): ${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBeTruthy();
 		expect(
 			sameBytes(ledgerBytes(fixture.paths), beforeBytes),
-			"no-op 时账本必须逐字节不变",
+			"ledger must remain byte-for-byte unchanged on no-op",
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投，按无关联路由（upOf），且盘上行 target/state 原样", async () => {
+it("task-ledger-persist/I4b-Reassignment (target changed to w2): must not misdeliver via snapshot; route by unassociated (upOf), and disk row target/state unchanged", async () => {
 	const fixture = freshProject("ledger-noop-reassign");
 	buildTeam(fixture);
 	hireMembers(fixture.team, fixture.paths, [
 		{
 			name: "m_rev",
-			codename: "林清",
+			codename: "Lin Qing",
 			role: "manager",
-			department: "审查部",
+			department: "Review department",
 		},
 	]);
 	saveTeam(fixture.paths, fixture.team);
@@ -908,7 +955,7 @@ it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投�
 		taskId,
 		target: "w1",
 		assigner: "m_rev",
-		department: "审查部",
+		department: "Review department",
 	});
 	const otherId = "t-20261203142001-reassign-other";
 	const other = noopRow(fixture.paths, {
@@ -928,7 +975,10 @@ it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投�
 	);
 	stubPool(rt);
 	const observations = { ...observeDelivery(rt), warnings };
-	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
+	const member = expectDefined(
+		rt.team.members.w1,
+		"Precondition: member must exist",
+	);
 	try {
 		// Reassigned: the same taskId now targets w2.
 		seedLedger(fixture.paths, [{ ...original, target: "w2" }, other]);
@@ -939,43 +989,50 @@ it("task-ledger-persist/I4b-改派(target 已改成 w2)：不得借快照错投�
 			reportKind: "done",
 			escalate: false,
 			taskId,
-			text: "I4b 交卷正文",
+			text: "I4b submit report body",
 		});
 		assertUnregisteredDone(observations);
 		expect(
 			observations.announced.length,
-			`改派场景不得走 boss 直投：${JSON.stringify(observations.announced)}`,
+			`Reassignment scenario must not use boss direct delivery: ${JSON.stringify(observations.announced)}`,
 		).toBe(0);
 		// The snapshot row originally had target=w1 (the sender's), but it no longer exists on disk — the snapshot must not be used to deliver it wrongly to m_rev.
 		expect(
 			observations.inserts.length === 1 &&
 				expectDefined(
 					observations.inserts[0],
-					"前置：observations.inserts[0] 必须存在",
+					"Precondition: observations.inserts[0] must exist",
 				).name === "m_fix",
-			`改派场景必须按无关联路由给 upOf=老周（m_fix），不得错投 m_rev：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
+			`Reassignment scenario must route to upOf=Lao Zhou (m_fix) per unrelated routing, must not misdeliver to m_rev: ${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBeTruthy();
 		expect(
 			sameBytes(ledgerBytes(fixture.paths), beforeBytes),
-			"no-op 时账本必须逐字节不变",
+			"ledger must remain byte-for-byte unchanged on no-op",
 		).toBeTruthy();
 		const row = readTaskLedger(fixture.paths).get(taskId);
-		expect(row?.target, `盘上 target 不得被改写：${JSON.stringify(row)}`).toBe(
-			"w2",
-		);
-		expect(row?.state, `盘上 state 不得被改写：${JSON.stringify(row)}`).toBe(
-			"active",
-		);
+		expect(
+			row?.target,
+			`On-disk target must not be rewritten: ${JSON.stringify(row)}`,
+		).toBe("w2");
+		expect(
+			row?.state,
+			`On-disk state must not be rewritten: ${JSON.stringify(row)}`,
+		).toBe("active");
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重建）：settled 只认锁内结果，仍要 doneHint/收屏障，路由按锁内行", async () => {
+it("task-ledger-persist/I6-Registration succeeded but reload snapshot lacks this row (rework rebuild): settled only trusts in-lock result, still needs doneHint/settle barrier, routing by in-lock row", async () => {
 	const fixture = freshProject("ledger-registered-after-reload");
 	buildTeam(fixture);
 	hireMembers(fixture.team, fixture.paths, [
-		{ name: "m_rev", codename: "林清", role: "manager", department: "审查部" },
+		{
+			name: "m_rev",
+			codename: "Lin Qing",
+			role: "manager",
+			department: "Review department",
+		},
 	]);
 	saveTeam(fixture.paths, fixture.team);
 	const taskId = "t-20261203150000-rework-rebuild";
@@ -1005,7 +1062,10 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 		intercepted.push({ owner, opts });
 		return realIntercept(owner, opts);
 	};
-	const member = expectDefined(rt.team.members.w1, "前置：member 必须存在");
+	const member = expectDefined(
+		rt.team.members.w1,
+		"Precondition: member must exist",
+	);
 	// Deterministic interleaving: wrap the **real** reload (never stop it to fake a state), and after the reload but before the mutation reads the disk,
 	// let enqueueTrackedRework write that same taskId's row back to disk — the mutation then really reads it and really writes.
 	const realReload = rt.tasks.reloadAssignedTasks.bind(rt.tasks);
@@ -1018,7 +1078,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 					taskId,
 					target: "w1",
 					assigner: "m_rev",
-					department: "审查部",
+					department: "Review department",
 				}),
 				other,
 			]);
@@ -1028,7 +1088,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 		taskId,
 		target: "w1",
 		assigner: "m_rev",
-		text: "I6 rework 重建后的交卷正文",
+		text: "I6 submit report body after rework rebuild",
 		cancellation: new AbortController(),
 	};
 	rt.pending.set(taskId, pendingEntry);
@@ -1036,7 +1096,7 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 	try {
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"前置：reload 那一刻盘上确实没有这行",
+			"Precondition: at reload time this row truly was not on disk",
 		).toBeTruthy();
 		rt.delivery.deliverReport(member, {
 			kind: "report",
@@ -1044,80 +1104,86 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 			reportKind: "done",
 			escalate: false,
 			taskId,
-			text: "I6 rework 重建后的交卷正文",
+			text: "I6 submit report body after rework rebuild",
 		});
 		// (1) The real reload ran, and inside the lock the registered callback really read the rebuilt row and really persisted it.
 		expect(
 			reloads,
-			`必须走过真实 reload：reloads=${reloads}`,
+			`Must go through real reload: reloads=${reloads}`,
 		).toBeGreaterThanOrEqual(1);
 		const ledged = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			ledged?.state,
-			`盘上必须已被登记为 pending_review：${JSON.stringify(ledged)}`,
+			`On disk it must already be registered as pending_review: ${JSON.stringify(ledged)}`,
 		).toBe("pending_review");
 		expect(
 			ledged?.reportedDone,
-			`盘上 reportedDone 必须为 true：${JSON.stringify(ledged)}`,
+			`On-disk reportedDone must be true: ${JSON.stringify(ledged)}`,
 		).toBe(true);
 		expect(
 			ledged?.lastReportText,
-			`盘上 lastReportText 必须为本轮正文：${JSON.stringify(ledged?.lastReportText)}`,
-		).toBe("I6 rework 重建后的交卷正文");
+			`On-disk lastReportText must be this round's body: ${JSON.stringify(ledged?.lastReportText)}`,
+		).toBe("I6 submit report body after rework rebuild");
 		// (2) settled=true: the header says "delivered for acceptance" and not "delivery unrecorded", and the body carries doneHint.
 		expect(
 			observations.inserts.length,
-			`必须恰好一条成员直投：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
+			`Must have exactly one member direct delivery: ${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBe(1);
 		expect(
 			observations.announced.length,
-			`派活人是 m_rev，不得走 boss 直投：${JSON.stringify(observations.announced)}`,
+			`Dispatcher is m_rev, must not use boss direct delivery: ${JSON.stringify(observations.announced)}`,
 		).toBe(0);
 		// (3) Routed to the in-lock row's assigner (the snapshot lacks this row, so the old logic would use upOf = Lao Zhou).
 		expect(
 			expectDefined(
 				observations.inserts[0],
-				"前置：observations.inserts[0] 必须存在",
+				"Precondition: observations.inserts[0] must exist",
 			).name,
-			`必须按锁内行路由给 m_rev：${expectDefined(observations.inserts[0], "前置：observations.inserts[0] 必须存在").name}`,
+			`Must route to m_rev by the in-lock row: ${expectDefined(observations.inserts[0], "precondition: observations.inserts[0] must exist").name}`,
 		).toBe("m_rev");
 		const text = expectDefined(
 			observations.inserts[0],
-			"前置：observations.inserts[0] 必须存在",
+			"Precondition: observations.inserts[0] must exist",
 		).text;
-		expect(text.includes("[report/done"), `仍走 done 头：${text}`).toBeTruthy();
+		expect(
+			text.includes("[report/done"),
+			`still uses the done header: ${text}`,
+		).toBeTruthy();
 		expect(
 			text.includes("submitted for acceptance"),
-			`settled=true 时 header 必须写「提交验收」：${text}`,
+			`when settled=true, header must say "submit for acceptance": ${text}`,
 		).toBeTruthy();
 		expect(
 			!text.includes("delivery unregistered"),
-			`settled=true 时不得出现未登记说明：${text}`,
+			`when settled=true, no unregistered note may appear: ${text}`,
 		).toBeTruthy();
 		expect(
 			text.includes(`finish_task({ taskId: "${taskId}" })`),
-			`settled=true 必须有 doneHint：${text}`,
+			`settled=true must have doneHint: ${text}`,
 		).toBeTruthy();
 		// The barrier closes on settled alone.
 		expect(
 			intercepted.length,
-			`必须恰好一条屏障参数：${intercepted.length}`,
+			`Must have exactly one barrier param: ${intercepted.length}`,
 		).toBe(1);
 		expect(
-			expectDefined(intercepted[0], "前置：intercepted[0] 必须存在").opts
-				?.settlesTask,
-			`settled=true 时 settlesTask 必须为 true：${JSON.stringify(expectDefined(intercepted[0], "前置：intercepted[0] 必须存在").opts)}`,
+			expectDefined(intercepted[0], "Precondition: intercepted[0] must exist")
+				.opts?.settlesTask,
+			`when settled=true, settlesTask must be true: ${JSON.stringify(expectDefined(intercepted[0], "precondition: intercepted[0] must exist").opts)}`,
 		).toBe(true);
 		// (4) pending / concurrent are cleared.
-		expect(!rt.pending.has(taskId), "结算后 pending 条目必须被摘").toBeTruthy();
+		expect(
+			!rt.pending.has(taskId),
+			"After settlement, the pending entry must be removed",
+		).toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
-			"结算后 concurrentTasks 必须删掉该 id",
+			"After settlement, concurrentTasks must delete that id",
 		).toBeTruthy();
 		// (6) No "unrecorded / unsettled" warnings at all.
 		expect(
 			warnings.length,
-			`成功登记时不得有告警：${JSON.stringify(warnings)}`,
+			`No warnings on successful registration: ${JSON.stringify(warnings)}`,
 		).toBe(0);
 		void pendingEntry;
 	} finally {

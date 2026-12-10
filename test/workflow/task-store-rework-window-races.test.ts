@@ -32,7 +32,7 @@ import {
 	stubPool,
 } from "./_ledger-fixture.ts";
 
-it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录未就绪：判 defer、正文落 run.reworkPrompt、一条 insert 都不许有", async () => {
+it("task-ledger-persist/E16(R5 window)-Member is in that worktree but directory not ready: judge defer, body lands in run.reworkPrompt, not a single insert allowed", async () => {
 	const fixture = freshGitProject("ledger-window-r5");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -47,17 +47,26 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"R5 窗口正文",
+			"R5 window body",
 			undefined,
 			undefined,
 			{ isolate: true },
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
 		const seededRun = {
 			sessionId: "sess-window-r5",
 			sender: "boss",
@@ -67,7 +76,7 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 				at: 1700000001000,
 				worktree: { path: wtRec.path, createdAt: wtRec.createdAt },
 			},
-			reworkPrompt: "[talk from boss]\n旧指令",
+			reworkPrompt: "[talk from boss]\nold instruction",
 		};
 		row.state = "active";
 		row.reportedDone = false;
@@ -86,70 +95,70 @@ it("task-ledger-persist/E16(R5 窗口)-成员就在那条 worktree 里但目录�
 		// Same as above: only observe the delivery made inside the window.
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
-		const text = `窗口里的正文：${taskId} 不许 insert`;
+		const text = `Body in the window: ${taskId} must not insert`;
 		const talk = await rt.reworkTask("boss", taskId, text);
 		expect(
 			talk.ok,
-			`R5 窗口内的追加必须成功：${JSON.stringify(talk)}`,
+			`Append within R5 window must succeed: ${JSON.stringify(talk)}`,
 		).toBeTruthy();
 		// Judges defer: not a single insert is allowed (Zhou Ning measured that the old rule inserted one but the body never reached the prompt = silently lost).
 		expect(
 			observations.inserts.length,
-			`R5 窗口判 defer，绝不许 insert：${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
+			`R5 window judges defer, must never insert: ${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
 		).toBe(0);
 		expect(
 			observations.prompts.length,
-			`R5 窗口也不许另起回合：${observations.prompts.length}`,
+			`R5 window also must not start a new round: ${observations.prompts.length}`,
 		).toBe(0);
 		const after = readTaskLedger(fixture.paths).get(taskId);
 		expect(
-			after?.run?.reworkPrompt?.includes("不许 insert") &&
-				after?.run?.reworkPrompt?.includes("旧指令"),
-			`R5 窗口的正文必须落进 run.reworkPrompt（崩溃边界）：${JSON.stringify(after?.run?.reworkPrompt)}`,
+			after?.run?.reworkPrompt?.includes("must not insert") &&
+				after?.run?.reworkPrompt?.includes("old instruction"),
+			`R5 window body must land in run.reworkPrompt (crash boundary): ${JSON.stringify(after?.run?.reworkPrompt)}`,
 		).toBeTruthy();
 		expect(
 			JSON.stringify(after?.run?.started),
-			`窗口只动 reworkPrompt：started 必须原样：${JSON.stringify(after?.run?.started)}`,
+			`The window only touches reworkPrompt: started must remain as-is: ${JSON.stringify(after?.run?.started)}`,
 		).toBe(JSON.stringify(seededRun.started));
 		expect(
 			after?.state,
-			`R5 窗口不得改行状态：${JSON.stringify(after?.state)}`,
+			`R5 window must not change row state: ${JSON.stringify(after?.state)}`,
 		).toBe("active");
 		expect(
 			expectDefined(
 				pendingEntry.reworkPrompt,
-				"前置：pendingEntry 必须存在",
-			).includes("不许 insert"),
-			`正文必须并进内存 pending（那一轮 compose 才读得到）：${pendingEntry.reworkPrompt}`,
+				"Precondition: pendingEntry must exist",
+			).includes("must not insert"),
+			`Body must be merged into in-memory pending (only then that round's compose can read it): ${pendingEntry.reworkPrompt}`,
 		).toBeTruthy();
 		// The same request resubmitted within the window under a new number or retry: idempotent append, never two copies.
 		const retry = await rt.reworkTask("boss", taskId, text);
 		expect(
 			retry.ok,
-			`窗口内重试必须成功：${JSON.stringify(retry)}`,
+			`Retrying within the window must succeed: ${JSON.stringify(retry)}`,
 		).toBeTruthy();
 		const afterRetry = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			expectDefined(
 				pendingEntry.reworkPrompt,
-				"前置：pendingEntry 必须存在",
+				"Precondition: pendingEntry must exist",
 			).split(text).length - 1,
-			`窗口内重试不得把同一段正文追加两遍：${pendingEntry.reworkPrompt}`,
+			`Retrying within the window must not append the same body twice: ${pendingEntry.reworkPrompt}`,
 		).toBe(1);
 		expect(
 			expectDefined(
-				expectDefined(afterRetry, "前置：afterRetry 必须存在").run
+				expectDefined(afterRetry, "Precondition: afterRetry must exist").run
 					?.reworkPrompt,
-				"前置：run.reworkPrompt 必须存在",
+				"Precondition: run.reworkPrompt must exist",
 			).split(text).length - 1,
-			`窗口内重试不得把同一段正文写两遍进 run：${JSON.stringify(afterRetry?.run?.reworkPrompt)}`,
+			`Retrying within the window must not write the same body twice into run: ${JSON.stringify(afterRetry?.run?.reworkPrompt)}`,
 		).toBe(1);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之前：本轮提示词必须带上这段正文、主会话零 insert", async () => {
+it("task-ledger-persist/E12(real barrier window)-talk lands before setMemberDir: this round's prompt must include this body, zero insert to main session", async () => {
 	const fixture = freshGitProject("ledger-window-barrier");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -172,11 +181,11 @@ it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之�
 		}
 		await realSetMemberDir(...args);
 	};
-	const windowText = "窗口 barrier 里的正文";
+	const windowText = "body in the window barrier";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"窗口 barrier 单",
+			"window barrier task",
 			undefined,
 			undefined,
 			{ isolate: true },
@@ -184,11 +193,17 @@ it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之�
 		const createdId = created.taskId;
 		await rt.settlePending(5000);
 		taskId = createdId;
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		expect(
 			readTaskLedger(fixture.paths).get(taskId)?.state,
-			"前置：首轮先进入 pending_review",
+			"Precondition: the first round first enters pending_review",
 		).toBe("pending_review");
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
@@ -197,38 +212,41 @@ it("task-ledger-persist/E12(窗口真实 barrier)-talk 落在 setMemberDir 之�
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
-			`打回：${taskId} 切目录前的追加`,
+			`Bounce back: ${taskId} append before switching directories`,
 		);
-		expect(talk.ok, `打回必须成功：${JSON.stringify(talk)}`).toBeTruthy();
+		expect(
+			talk.ok,
+			`Rejection must succeed: ${JSON.stringify(talk)}`,
+		).toBeTruthy();
 		if (windowTalk) await windowTalk;
 		await rt.settlePending(8000);
 		const carriers = observations.prompts;
 		expect(
 			carriers.length,
-			`窗口里的正文必须由这一轮读到且只读一次：${JSON.stringify(observations.prompts.map((p) => p.text.slice(0, 60)))}`,
+			`The body in the window must be read by this round and only once: ${JSON.stringify(observations.prompts.map((p) => p.text.slice(0, 60)))}`,
 		).toBe(1);
 		expect(
 			reworkPromptReaches(
-				expectDefined(carriers[0], "前置：carriers[0] 必须存在").text,
+				expectDefined(carriers[0], "Precondition: carriers[0] must exist").text,
 				readTaskLedger(fixture.paths).get(taskId),
 				windowText,
 			),
-			`起跑提示必须指向最新契约、正文不得重复：${JSON.stringify(expectDefined(carriers[0], "前置：carriers[0] 必须存在").text)}`,
+			`Start prompt must point to the latest contract and the body must not be duplicated: ${JSON.stringify(expectDefined(carriers[0], "precondition: carriers[0] must exist").text)}`,
 		).toBeTruthy();
 		expect(
 			observations.inserts.length,
-			`窗口内不许 insert（正文只能进这一轮的提示词）：${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
+			`No insert is allowed within the window (the body may only enter this round's prompt): ${JSON.stringify(observations.inserts.map((i) => i.dir))}`,
 		).toBe(0);
 		expect(
-			expectDefined(carriers[0], "前置：carriers[0] 必须存在").dir,
-			`正文必须在 worktree 目录里：${JSON.stringify(expectDefined(carriers[0], "前置：carriers[0] 必须存在").dir)}`,
+			expectDefined(carriers[0], "Precondition: carriers[0] must exist").dir,
+			`Body must be in the worktree directory: ${JSON.stringify(expectDefined(carriers[0], "precondition: carriers[0] must exist").dir)}`,
 		).toBe(wtRec.path);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再打回一条，两条正文合成一轮、各一次、目录正确", async () => {
+it("task-ledger-persist/E17-Race one: another reject in await window between registration and enqueue, two bodies merge into one round, each once, directory correct", async () => {
 	const fixture = freshGitProject("ledger-race-window");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -251,27 +269,33 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 		if (text.includes("Rework task")) await runGate.promise;
 		return recordedRun(name, text, ...rest);
 	};
-	const firstText = "打回：第一条指令";
-	const secondText = "加入第二条指令";
+	const firstText = "Rejection: first instruction";
+	const secondText = "Add a second instruction";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"竞态一的单",
+			"race one's task",
 			undefined,
 			undefined,
 			{ isolate: true },
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		expect(
 			readTaskLedger(fixture.paths).get(taskId)?.state,
-			"前置：首轮必须先进入 pending_review",
+			"Precondition: the first round must first enter pending_review",
 		).toBe("pending_review");
 		expect(
 			!rt.taskPromises.has(taskId),
-			"前置：本进程不能已经排着这条工单的回合",
+			"Precondition: this process must not already have a round queued for this task",
 		).toBeTruthy();
 		observations.inserts.length = 0;
 		observations.prompts.length = 0;
@@ -295,11 +319,11 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 		const firstResult = await firstTalk;
 		expect(
 			firstResult.ok,
-			`第一条 talk 必须成功：${JSON.stringify(firstResult)}`,
+			`The first talk must succeed: ${JSON.stringify(firstResult)}`,
 		).toBeTruthy();
 		expect(
 			secondTalk.ok,
-			`第二条 talk 必须成功：${JSON.stringify(secondTalk)}`,
+			`The second talk must succeed: ${JSON.stringify(secondTalk)}`,
 		).toBeTruthy();
 		// Wait for the rework round to really start (it is wedged on runGate, which makes the ledger easy to read).
 		for (let i = 0; i < 400 && roundPrompts.length === 0; i += 1) {
@@ -307,38 +331,39 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 		}
 		expect(
 			roundPrompts.length,
-			`两条 talk 必须只起一轮驱动（起 ${roundPrompts.length} 轮：${JSON.stringify(roundPrompts.map((item) => item.text.slice(0, 40)))}）`,
+			`the two talks must start only one driver round (started ${roundPrompts.length} rounds: ${JSON.stringify(roundPrompts.map((item) => item.text.slice(0, 40)))}）`,
 		).toBe(1);
 		const prompt = expectDefined(
 			roundPrompts[0],
-			"前置：roundPrompts[0] 必须存在",
+			"Precondition: roundPrompts[0] must exist",
 		).text;
 		const row17 = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			prompt.includes(firstText),
-			`第一条正文不得双投：${prompt}`,
+			`The first body must not be double-delivered: ${prompt}`,
 		).not.toBe(Boolean(row17?.lastReworkText?.includes(firstText)));
 		expect(
 			reworkPromptReaches(prompt, row17, secondText),
-			`第二条正文必须由账本承载且提示词指向契约：${prompt}`,
+			`The second body must be carried by the ledger and the prompt must point to the contract: ${prompt}`,
 		).toBeTruthy();
 		expect(
 			prompt.includes("get_task"),
-			`起跑提示必须带 get_task 指引：${prompt}`,
+			`Start prompt must include get_task guidance: ${prompt}`,
 		).toBeTruthy();
 		expect(
-			expectDefined(roundPrompts[0], "前置：roundPrompts[0] 必须存在").dir,
-			`返工回合必须在任务 worktree 里跑：${JSON.stringify(expectDefined(roundPrompts[0], "前置：roundPrompts[0] 必须存在").dir)}`,
+			expectDefined(roundPrompts[0], "Precondition: roundPrompts[0] must exist")
+				.dir,
+			`Rework round must run in the task worktree: ${JSON.stringify(expectDefined(roundPrompts[0], "precondition: roundPrompts[0] must exist").dir)}`,
 		).toBe(wtRec.path);
 		expect(
 			observations.inserts.length,
-			`隔离返工一律 insert 驱动：${JSON.stringify(observations.inserts.map((item) => item.name))}`,
+			`isolated rework must always be insert-driven: ${JSON.stringify(observations.inserts.map((item) => item.name))}`,
 		).toBe(0);
 		const ledgerRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			ledgerRow?.run?.reworkPrompt?.includes(firstText) === true &&
 				ledgerRow?.run?.reworkPrompt?.includes(secondText) === true,
-			`账本 run 必须是两条正文合并后的那一份：${JSON.stringify(ledgerRow?.run?.reworkPrompt)}`,
+			`Ledger run must be the merged body of the two bodies: ${JSON.stringify(ledgerRow?.run?.reworkPrompt)}`,
 		).toBeTruthy();
 		runGate.resolve();
 		await rt.settlePending(8000);
@@ -348,7 +373,7 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间被 finishTask 取消 → ok:false「未发出」、零 insert、无 pending/concurrent 残留", async () => {
+it('task-ledger-persist/E18-Race two (cancel before delivery): cancelled by finishTask between activation and insert → ok:false "was not sent", zero insert, no pending/concurrent residue', async () => {
 	const fixture = freshProject("ledger-race-cancel-before");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -367,16 +392,16 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 	rt.pool.runTask = async () => {
 		runs += 1;
 		await headGate.promise;
-		return doneOutcome("完成");
+		return doneOutcome("Done");
 	};
 	const taskId = "t-20261203140000-race-cancel";
 	try {
-		await rt.insert("m_fix", "先跑的单", {
+		await rt.insert("m_fix", "The one that ran first", {
 			taskId: "t-20261203140000-race-head",
 		});
 		expect(
 			rt.taskQueues.has("m_fix"),
-			"前置：成员手里必须有一条在途队列",
+			"Precondition: the member must have an in-flight queue",
 		).toBeTruthy();
 		// `rt.insert` itself also goes through `pool.insert`: assert only on the delivery caused by this talk.
 		observations.inserts.length = 0;
@@ -386,7 +411,7 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 				target: "m_fix",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "返工取消竞态",
+				text: "Rework cancellation race",
 				state: "pending_review",
 				reportPath: reportFile(fixture.paths, taskId),
 				createdAt: 2,
@@ -395,66 +420,74 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 		]);
 		rt.tasks.reloadAssignedTasks();
 		const fence = fenceSyncMemberContext(rt);
-		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
+		const talk = rt.reworkTask(
+			"boss",
+			taskId,
+			`Bounce back: ${taskId} please add tests`,
+		);
 		await fence.entered;
 		const cancelled = await rt.finishTask("boss", taskId, {
 			outcome: "cancelled",
 		});
 		expect(
 			cancelled.ok,
-			`取消必须成功：${JSON.stringify(cancelled)}`,
+			`Cancel must succeed: ${JSON.stringify(cancelled)}`,
 		).toBeTruthy();
 		expect(
 			!rt.assignedTasks.has(taskId),
-			"取消必须先从账本删掉这一行",
+			"Cancellation must first delete this row from the ledger",
 		).toBeTruthy();
 		fence.release();
 		const result = await talk;
 		expect(
 			!result.ok,
-			`取消后返工不得报成功（旧正文会送到已取消的工单上）：${JSON.stringify(result)}`,
+			`After cancel rework must not report success (old body would be sent to cancelled task): ${JSON.stringify(result)}`,
 		).toBeTruthy();
 		expect(
 			result.message.includes(taskId),
-			`失败文案必须带 taskId：${result.message}`,
+			`The failure message must include taskId: ${result.message}`,
 		).toBeTruthy();
 		expect(
 			result.message.includes("was not sent"),
-			`失败文案必须写清未发出：${result.message}`,
+			`The failure message must clearly state that it was not sent: ${result.message}`,
 		).toBeTruthy();
 		// Cancellation itself notifies the member (`[steward] task ... was cancelled by boss`), which is a legitimate side effect of cancelling;
 		// here only "not one body of this talk was delivered" is required.
 		const talkInserts = observations.inserts.filter((item) =>
-			item.text?.includes("请补测试"),
+			item.text?.includes("Please add tests"),
 		);
 		expect(
 			talkInserts.length,
-			`取消后 talk 正文一条都不许有：${JSON.stringify(talkInserts.map((item) => item.name))}`,
+			`After cancel no talk body entries allowed: ${JSON.stringify(talkInserts.map((item) => item.name))}`,
 		).toBe(0);
-		expect(!rt.pending.has(taskId), "取消后不得留 pending 残留").toBeTruthy();
+		expect(
+			!rt.pending.has(taskId),
+			"After cancellation, must not leave pending residue",
+		).toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
-			"取消后不得留 concurrentTasks 残留",
+			"After cancellation, must not leave concurrentTasks residue",
 		).toBeTruthy();
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"盘上也不得留下这一行",
+			"This row must also not be left on disk",
 		).toBeTruthy();
 		// (4a): after the cancellation the already-enqueued round must judge itself "no longer active" and no-op — `active()` is
 		// `!stopped && !cancellation.signal.aborted && pending.get(id) === pending`, and a cancellation breaks all three.
 		// Release the head order occupying the member's queue, then check whether the cancelled rework secretly ran.
 		headGate.resolve();
 		await rt.settlePending(8000);
-		expect(runs, `取消后那条回合不得再跑（只该空跑早退）：runs=${runs}`).toBe(
-			1,
-		);
+		expect(
+			runs,
+			`After cancel that round must not run again (should only no-op early exit): runs=${runs}`,
+		).toBe(1);
 	} finally {
 		headGate.resolve();
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还在等回执时取消 → 不复活、不谎报成功（ok:false），无 pending/concurrent 残留", async () => {
+it("task-ledger-persist/E19-Race two (cancel during delivery): insert started, cancelled while waiting receipt → no revival, no false success (ok:false), no pending/concurrent residue", async () => {
 	const fixture = freshProject("ledger-race-cancel-during");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -468,7 +501,7 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 	const headGate = Promise.withResolvers();
 	rt.pool.runTask = async () => {
 		await headGate.promise;
-		return doneOutcome("完成");
+		return doneOutcome("Done");
 	};
 	const inserts: ObservedInsert[] = [];
 	const insertEntered = Promise.withResolvers();
@@ -481,12 +514,12 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 	};
 	const taskId = "t-20261203140000-race-cancel-during";
 	try {
-		await rt.insert("m_fix", "先跑的单", {
+		await rt.insert("m_fix", "The one that ran first", {
 			taskId: "t-20261203140000-race-head-2",
 		});
 		expect(
 			rt.taskQueues.has("m_fix"),
-			"前置：成员手里必须有一条在途队列",
+			"Precondition: the member must have an in-flight queue",
 		).toBeTruthy();
 		inserts.length = 0;
 		appendLedger(fixture.paths, [
@@ -495,7 +528,7 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 				target: "m_fix",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "返工投递中取消",
+				text: "Cancel during rework delivery",
 				state: "pending_review",
 				reportPath: reportFile(fixture.paths, taskId),
 				createdAt: 3,
@@ -503,42 +536,50 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 			},
 		]);
 		rt.tasks.reloadAssignedTasks();
-		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补断言`);
+		const talk = rt.reworkTask(
+			"boss",
+			taskId,
+			`Bounce back: ${taskId} please add assertions`,
+		);
 		await insertEntered.promise;
 		const cancelled = await rt.finishTask("boss", taskId, {
 			outcome: "cancelled",
 		});
 		expect(
 			cancelled.ok,
-			`取消必须成功：${JSON.stringify(cancelled)}`,
+			`Cancel must succeed: ${JSON.stringify(cancelled)}`,
 		).toBeTruthy();
 		insertRelease.resolve();
 		const result = await talk;
 		expect(
 			!result.ok,
-			`投递中被取消不得对外报旧返工成功：${JSON.stringify(result)}`,
+			`Cancellation during delivery must not report stale rework success externally: ${JSON.stringify(result)}`,
 		).toBeTruthy();
 		expect(
 			result.message.includes(taskId),
-			`失败文案必须带 taskId：${result.message}`,
+			`The failure message must include taskId: ${result.message}`,
 		).toBeTruthy();
 		// The second of the three states: the body is already delivered, so the copy must say "delivered", never "not sent".
 		expect(
-			result.message.includes("body was delivered") && !result.message.includes("was not sent"),
-			`已投出后被取消，文案不能说「未发出」：${result.message}`,
+			result.message.includes("body was delivered") &&
+				!result.message.includes("was not sent"),
+			`Cancelled after delivery, the message must not say "was not sent": ${result.message}`,
 		).toBeTruthy();
-		expect(!rt.pending.has(taskId), "取消后不得把 pending 挂回来").toBeTruthy();
+		expect(
+			!rt.pending.has(taskId),
+			"After cancellation, must not hang pending back",
+		).toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
-			"取消后不得留 concurrentTasks 残留",
+			"After cancellation, must not leave concurrentTasks residue",
 		).toBeTruthy();
 		expect(
 			!rt.assignedTasks.has(taskId),
-			"账本行必须已删（不得复活）",
+			"The ledger line must be deleted (must not be revived)",
 		).toBeTruthy();
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"盘上也不得复活这一行",
+			"This row must also not be resurrected on disk",
 		).toBeTruthy();
 	} finally {
 		insertRelease.resolve();
@@ -547,7 +588,7 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中被取消 → 不复活、不谎报成功、文案说「已送达」", async () => {
+it('task-ledger-persist/E22-join(R3 steer) insert also rechecked: cancelled during delivery → no revival, no false success, text says "delivered"', async () => {
 	const fixture = freshProject("ledger-join-cancel");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -568,7 +609,7 @@ it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中�
 		return "";
 	};
 	try {
-		const created = await rt.createTask("m_fix", "join 取消单");
+		const created = await rt.createTask("m_fix", "join cancel task");
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
 		// R3 scene: the original round is "already started with the directory ready", so sending it back can only steer (`join`).
@@ -576,43 +617,54 @@ it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中�
 			taskId,
 			target: "m_fix",
 			assigner: "boss",
-			text: "join 取消单",
+			text: "join cancel task",
 			generation: 1,
 			cancellation: new AbortController(),
 			started: { at: Date.now() },
 			dirReady: true,
 		});
-		mustGet(rt.pending, taskId, "前置：rt.pending 必须存在").dirReady = true;
+		mustGet(
+			rt.pending,
+			taskId,
+			"Precondition: rt.pending must exist",
+		).dirReady = true;
 		observations.inserts.length = 0;
-		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请补测试`);
+		const talk = rt.reworkTask(
+			"boss",
+			taskId,
+			`Bounce back: ${taskId} please add tests`,
+		);
 		await insertEntered.promise;
 		const cancelled = await rt.finishTask("boss", taskId, {
 			outcome: "cancelled",
 		});
 		expect(
 			cancelled.ok,
-			`取消必须成功：${JSON.stringify(cancelled)}`,
+			`Cancel must succeed: ${JSON.stringify(cancelled)}`,
 		).toBeTruthy();
 		insertRelease.resolve();
 		const result = await talk;
 		expect(
 			!result.ok,
-			`join 投递中被取消不得谎报成功：${JSON.stringify(result)}`,
+			`cancellation during join delivery must not falsely report success: ${JSON.stringify(result)}`,
 		).toBeTruthy();
 		expect(
 			result.message.includes(taskId) &&
 				result.message.includes("body was delivered") &&
 				!result.message.includes("was not sent"),
-			`join 的路上正文已经交出去了，文案必须说「已送达」：${result.message}`,
+			`the body was already handed over on the way to join, so the message must say "delivered": ${result.message}`,
 		).toBeTruthy();
-		expect(!rt.pending.has(taskId), "取消后不得把 pending 挂回来").toBeTruthy();
+		expect(
+			!rt.pending.has(taskId),
+			"After cancellation, must not hang pending back",
+		).toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
-			"取消后不得留 concurrentTasks 残留",
+			"After cancellation, must not leave concurrentTasks residue",
 		).toBeTruthy();
 		expect(
 			!readTaskLedger(fixture.paths).has(taskId),
-			"盘上不得复活这一行",
+			"This row must not be resurrected on disk",
 		).toBeTruthy();
 	} finally {
 		insertRelease.resolve();
@@ -620,7 +672,7 @@ it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中�
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run 是旧快照、未 started）：追加正文必须补进 run.reworkPrompt 与内存 pending", async () => {
+it("task-ledger-persist/E21b-Isolated early scheduling scene (pending without reworkPrompt, run is old snapshot, not started): appended body must be added to run.reworkPrompt and in-memory pending", async () => {
 	const fixture = freshGitProject("ledger-isolated-early-queue");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -632,27 +684,36 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 	);
 	stubPool(rt);
 	const observations = observeDirs(rt);
-	const appendText = "早排之后补的正文";
+	const appendText = "Body added after early queuing";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"隔离早排单",
+			"Isolated early dispatch order",
 			undefined,
 			undefined,
 			{ isolate: true },
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		const acceptedAt = 1700000000000;
 		// Copy the scene from `createTask(..., {isolate:true})`'s early-enqueue slot: pending has only `text`, **no** `reworkPrompt`;
 		// the ledger run is the old snapshot written by `queueTask`, equally without `reworkPrompt`.
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").state = "active";
-		expectDefined(row, "前置：row 必须存在").reportedDone = false;
-		expectDefined(row, "前置：row 必须存在").run = {
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").state = "active";
+		expectDefined(row, "Precondition: row must exist").reportedDone = false;
+		expectDefined(row, "Precondition: row must exist").run = {
 			sessionId: "sess-isolated-early-queue",
 			sender: "boss",
 			generation: 1,
@@ -667,7 +728,7 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 			taskId,
 			target: "w1",
 			assigner: "boss",
-			text: "隔离早排单",
+			text: "Isolated early dispatch order",
 			generation: 1,
 			cancellation: new AbortController(),
 			reworkWorktree: wtRec,
@@ -680,22 +741,24 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 			const talk = await rt.reworkTask(
 				"boss",
 				taskId,
-				`再补一句：${taskId} ${appendText}`,
+				`append another line: ${taskId} ${appendText}`,
 			);
 			expect(
 				talk.ok,
-				`早排现场的同目录追加必须成功：${JSON.stringify(talk)}`,
+				`Same-directory append on an early-scheduled site must succeed: ${JSON.stringify(talk)}`,
 			).toBeTruthy();
 			const recorded = readTaskLedger(fixture.paths).get(taskId);
 			expect(
 				recorded?.run?.reworkPrompt,
-				`账本 run.reworkPrompt 必须正好是本次正文（不得有伪造旧段）：${JSON.stringify(recorded?.run?.reworkPrompt)}`,
-			).toBe(`[rework from boss]\n再补一句：${taskId} ${appendText}`);
+				`Ledger run.reworkPrompt must be exactly this body (no forged old segment): ${JSON.stringify(recorded?.run?.reworkPrompt)}`,
+			).toBe(
+				`[rework from boss]\nappend another line: ${taskId} ${appendText}`,
+			);
 			expect(
 				recorded?.state === "active" &&
 					recorded?.reportedDone === false &&
 					recorded?.generation === generationBefore,
-				`追加不得改状态/代数：${JSON.stringify({
+				`Append must not change state/generation: ${JSON.stringify({
 					state: recorded?.state,
 					reportedDone: recorded?.reportedDone,
 					generation: recorded?.generation,
@@ -703,15 +766,17 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 			).toBeTruthy();
 			expect(
 				recorded?.run?.acceptedAt,
-				`活的恢复凭据 acceptedAt 不许动：${recorded?.run?.acceptedAt}`,
+				`Live recovery credential acceptedAt must not be touched: ${recorded?.run?.acceptedAt}`,
 			).toBe(acceptedAt);
 			expect(
 				rt.pending.get(taskId)?.reworkPrompt,
-				`内存 pending 也要补上同一段正文：${JSON.stringify(rt.pending.get(taskId)?.reworkPrompt)}`,
-			).toBe(`[rework from boss]\n再补一句：${taskId} ${appendText}`);
+				`in-memory pending must also get the same body segment: ${JSON.stringify(rt.pending.get(taskId)?.reworkPrompt)}`,
+			).toBe(
+				`[rework from boss]\nappend another line: ${taskId} ${appendText}`,
+			);
 			expect(
 				observations.inserts.length === 0 && observations.prompts.length === 0,
-				`判 defer 的追加不许提前投递：inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
+				`Deferred appends must not be delivered early: inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
 			).toBeTruthy();
 		} finally {
 			rt.taskPromises.delete(taskId);
@@ -721,7 +786,7 @@ it("task-ledger-persist/E21b-隔离早排现场（pending 无 reworkPrompt、run
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktree、尚未 started：追加正文必须落进账本 run.reworkPrompt", async () => {
+it("task-ledger-persist/E21-Isolated task already has live queue, member in that worktree, not yet started: appended body must land in ledger run.reworkPrompt", async () => {
 	const fixture = freshGitProject("ledger-isolated-append");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -733,25 +798,34 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 	);
 	stubPool(rt);
 	const observations = observeDirs(rt);
-	const firstText = "[talk from boss]\n第一次返工";
-	const secondText = "第二条追加正文";
+	const firstText = "[talk from boss]\nfirst rework";
+	const secondText = "second appended body";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"隔离追加单",
+			"Isolated append order",
 			undefined,
 			undefined,
 			{ isolate: true },
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const wtRec = expectDefined(rt.worktreeOf(taskId), "前置：wtRec 必须存在");
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		const wtRec = expectDefined(
+			rt.worktreeOf(taskId),
+			"Precondition: wtRec must exist",
+		);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		// Build the "already enqueued, not started" scene: `taskPromises` has a chain (decideDelivery judges defer) and `started` is unset.
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").state = "active";
-		expectDefined(row, "前置：row 必须存在").reportedDone = false;
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").state = "active";
+		expectDefined(row, "Precondition: row must exist").reportedDone = false;
 		row.run = {
 			sessionId: "sess-isolated-append",
 			sender: "boss",
@@ -767,7 +841,7 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 			taskId,
 			target: "w1",
 			assigner: "boss",
-			text: "隔离追加单",
+			text: "Isolated append order",
 			generation: 1,
 			cancellation: new AbortController(),
 			reworkPrompt: firstText,
@@ -783,29 +857,29 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 			const talk = await rt.reworkTask(
 				"boss",
 				taskId,
-				`再补一句：${taskId} ${secondText}`,
+				`append another line: ${taskId} ${secondText}`,
 			);
 			const recorded = readTaskLedger(fixture.paths).get(taskId);
 			expect(
 				talk.ok,
-				`同目录追加必须成功：${JSON.stringify(talk)}`,
+				`Appending in the same directory must succeed: ${JSON.stringify(talk)}`,
 			).toBeTruthy();
 			expect(
 				recorded?.run?.reworkPrompt?.includes(firstText) === true &&
 					recorded?.run?.reworkPrompt?.includes(secondText) === true,
-				`账本 run.reworkPrompt 必须含两段正文（崩溃恢复才不丢）：${JSON.stringify(recorded?.run?.reworkPrompt)}`,
+				`Ledger run.reworkPrompt must contain both bodies (so crash recovery does not lose them): ${JSON.stringify(recorded?.run?.reworkPrompt)}`,
 			).toBeTruthy();
 			expect(
 				recorded?.state === "active" && recorded?.reportedDone === false,
-				`追加不得改变行状态：${JSON.stringify({ state: recorded?.state, reportedDone: recorded?.reportedDone })}`,
+				`Append must not change row state: ${JSON.stringify({ state: recorded?.state, reportedDone: recorded?.reportedDone })}`,
 			).toBeTruthy();
 			expect(
 				observations.inserts.length === 0 && observations.prompts.length === 0,
-				`判 defer 的追加不许提前投递：inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
+				`Deferred appends must not be delivered early: inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
 			).toBeTruthy();
 			expect(
 				rt.pending.get(taskId),
-				"追加后内存 pending 必须还在（它是正文载体）",
+				"In-memory pending must still exist after appending (it carries the body)",
 			).not.toBe(undefined);
 		} finally {
 			rt.taskPromises.delete(taskId);
@@ -815,7 +889,7 @@ it("task-ledger-persist/E21-隔离工单已有活队列、成员就在该 worktr
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 talk 必须接手驱动（恰好入队一次、正文不丢）", async () => {
+it("task-ledger-persist/E20-Driver takeover: when placeholder no longer in flight, later talk must take over driving (enqueue exactly once, body not lost)", async () => {
 	const fixture = freshGitProject("ledger-driver-takeover");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -833,12 +907,12 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 		runs += 1;
 		return recordedRun(name, text, ...rest);
 	};
-	const oldText = "[talk from boss]\n第一次返工";
-	const newText = "接管后追加的正文";
+	const oldText = "[talk from boss]\nfirst rework";
+	const newText = "Body appended after takeover";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"驱动权接管单",
+			"Driver ownership takeover order",
 			undefined,
 			undefined,
 			{ isolate: true },
@@ -846,15 +920,21 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
 		const wtRec = rt.worktreeOf(taskId);
-		expect(wtRec, "前置：隔离任务必须留下 worktree").not.toBe(undefined);
+		expect(
+			wtRec,
+			"Precondition: an isolated task must leave a worktree behind",
+		).not.toBe(undefined);
 		expect(
 			!rt.taskPromises.has(taskId),
-			"前置：不能还挂着这条工单的回合",
+			"Precondition: there must be no round still attached to this task",
 		).toBeTruthy();
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").state = "active";
-		expectDefined(row, "前置：row 必须存在").reportedDone = false;
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").state = "active";
+		expectDefined(row, "Precondition: row must exist").reportedDone = false;
 		row.run = {
 			sessionId: "sess-driver-takeover",
 			sender: "boss",
@@ -869,7 +949,7 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 			taskId,
 			target: "w1",
 			assigner: "boss",
-			text: "正文",
+			text: "Body",
 			generation: 1,
 			cancellation: new AbortController(),
 			reworkPrompt: oldText,
@@ -883,35 +963,38 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
-			`再补一句：${taskId} ${newText}`,
+			`append another line: ${taskId} ${newText}`,
 		);
-		expect(talk.ok, `接管驱动必须成功：${JSON.stringify(talk)}`).toBeTruthy();
+		expect(
+			talk.ok,
+			`Takeover driver must succeed: ${JSON.stringify(talk)}`,
+		).toBeTruthy();
 		for (let i = 0; i < 400 && runs === runsBefore; i += 1) {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
 		expect(
 			runs,
-			`接管后必须恰好入队跑一次：runs=${runs}（before=${runsBefore}）`,
+			`After takeover must enqueue and run exactly once: runs=${runs} (before=${runsBefore})`,
 		).toBe(runsBefore + 1);
 		expect(
 			observations.prompts.length === 1 &&
 				expectDefined(
 					observations.prompts[0],
-					"前置：observations.prompts[0] 必须存在",
+					"Precondition: observations.prompts[0] must exist",
 				).text.includes(oldText) &&
 				reworkPromptReaches(
 					expectDefined(
 						observations.prompts[0],
-						"前置：observations.prompts[0] 必须存在",
+						"Precondition: observations.prompts[0] must exist",
 					).text,
 					readTaskLedger(fixture.paths).get(taskId),
 					newText,
 				),
-			`那一轮必须读到合并后的正文：${JSON.stringify(observations.prompts.map((item) => item.text))}`,
+			`That round must read the merged body: ${JSON.stringify(observations.prompts.map((item) => item.text))}`,
 		).toBeTruthy();
 		expect(
 			observations.inserts.length,
-			`接管走入队、不许 insert：${observations.inserts.length}`,
+			`Takeover goes through enqueue, must not insert: ${observations.inserts.length}`,
 		).toBe(0);
 		await rt.settlePending(8000);
 	} finally {
@@ -919,7 +1002,7 @@ it("task-ledger-persist/E20-驱动权接管：占位者已不在途时后来的 
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报「未发出」，不许谎报成功、不复活内存占位", async () => {
+it('task-ledger-persist/E23-join(R3 steer) insert throws: must explicitly report "was not sent", no false success, no revival of in-memory placeholder', async () => {
 	const fixture = freshProject("ledger-join-insert-throws");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -932,7 +1015,7 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 	stubPool(rt);
 	const observations = observeDelivery(rt);
 	try {
-		const created = await rt.createTask("m_fix", "join 失败单");
+		const created = await rt.createTask("m_fix", "join failed task");
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
 		// R3 scene: the original round is "already started with the directory ready" -> sending it back can only steer (`join`).
@@ -940,7 +1023,7 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 			taskId,
 			target: "m_fix",
 			assigner: "boss",
-			text: "join 失败单",
+			text: "join failed task",
 			generation: 1,
 			cancellation: new AbortController(),
 			started: { at: Date.now() },
@@ -954,32 +1037,32 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
-			`打回：${taskId} 请补测试`,
+			`Bounce back: ${taskId} please add tests`,
 		);
 		expect(
 			!talk.ok,
-			`join 投递失败必须显式失败：${JSON.stringify(talk)}`,
+			`join delivery failure must fail explicitly: ${JSON.stringify(talk)}`,
 		).toBeTruthy();
 		expect(
 			talk.message.includes(taskId),
-			`失败文案必须带 taskId：${talk.message}`,
+			`The failure message must include taskId: ${talk.message}`,
 		).toBeTruthy();
 		expect(
 			talk.message.includes("was not sent"),
-			`失败文案必须说「未发出」：${talk.message}`,
+			`The failure message must say "was not sent": ${talk.message}`,
 		).toBeTruthy();
 		expect(
 			!talk.message.includes("body was delivered"),
-			`没投出去就不许说「已送达」：${talk.message}`,
+			`If not delivered, must not say "delivered": ${talk.message}`,
 		).toBeTruthy();
 		expect(
 			!rt.concurrentTasks.has(taskId),
-			"投递失败的登记不得进 concurrentTasks",
+			"A failed delivery registration must not enter concurrentTasks",
 		).toBeTruthy();
 		expect(
 			rt.pending.get(taskId) === undefined ||
 				rt.pending.get(taskId) === liveRound,
-			"投递失败不得换掉那条在跑回合的 pending（登记对象必须原样或撤掉）",
+			"Delivery failure must not replace the pending of the running round (the registered object must stay as-is or be removed)",
 		).toBeTruthy();
 		// This R3 registration has already persisted (active/unsettled); the failure is in delivery, so the ledger must keep exactly this one registration,
 		// neither rolling back to pending_review nor producing a second/deleted row.
@@ -988,11 +1071,12 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 			after !== undefined &&
 				after.state === "active" &&
 				after.reportedDone === false,
-			`投递失败后账本只能保留那次登记：${JSON.stringify({ state: after?.state, reportedDone: after?.reportedDone })}`,
+			`After delivery failure the ledger may only retain that registration: ${JSON.stringify({ state: after?.state, reportedDone: after?.reportedDone })}`,
 		).toBeTruthy();
-		expect(ledgerIds(fixture.paths).length, "投递失败不得凭空多出账本行").toBe(
-			1,
-		);
+		expect(
+			ledgerIds(fixture.paths).length,
+			"Delivery failure must not conjure extra ledger rows",
+		).toBe(1);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

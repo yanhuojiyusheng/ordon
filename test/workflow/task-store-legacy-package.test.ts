@@ -28,14 +28,14 @@ import {
 } from "./_ledger-fixture.ts";
 
 /** The three "cannot parse a structure" classes for the legacy package: 0 bytes / broken JSON / wrong version (record-level invalidity is covered by L2). */
-it("task-ledger-persist/L1-旧包0 字节：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径", async () => {
+it("task-ledger-persist/L1-Old package 0 bytes: main ledger loads as usual, old package bytes untouched, diagnostic names reason and path", async () => {
 	const fixture = freshProject("legacy-zero");
 	const paths = fixture.paths;
 	seedLedger(paths, [ledgerRecord(paths, "t-main")]);
 	writeFileSync(paths.assignedTasks, "");
 	const before = expectDefined(
 		sha256(paths.assignedTasks),
-		"前置：before 必须存在",
+		"Precondition: before must exist",
 	);
 	const faults: string[] = [];
 	const map = readTaskLedger(paths, {
@@ -43,23 +43,28 @@ it("task-ledger-persist/L1-旧包0 字节：主账本照常加载、旧包字节
 	});
 	expect(
 		map.has("t-main"),
-		`主账本必须照常加载：${JSON.stringify([...map.keys()])}`,
+		`the main ledger must load as usual: ${JSON.stringify([...map.keys()])}`,
 	).toBeTruthy();
 	expect(
 		map.size,
-		`坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`,
+		`A corrupt old package must not create extra records out of thin air: ${JSON.stringify([...map.keys()])}`,
 	).toBe(1);
-	expect(sha256(paths.assignedTasks), "坏旧包字节不得被改写").toBe(before);
+	expect(
+		sha256(paths.assignedTasks),
+		"Bad old package bytes must not be rewritten",
+	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("0 bytes") &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
+				"0 bytes",
+			) &&
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				paths.assignedTasks,
 			),
-		`诊断必须点名「0 字节」与旧包路径：${JSON.stringify(faults)}`,
+		`Diagnostics must name "0 bytes" and the old package path: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/L1-旧包JSON 解析失败：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径", async () => {
+it("task-ledger-persist/L1-Old package JSON parse failure: main ledger loads as usual, old package bytes untouched, diagnostic names reason and path", async () => {
 	const fixture = freshProject("legacy-badjson");
 	const paths = fixture.paths;
 	seedLedger(paths, [ledgerRecord(paths, "t-main")]);
@@ -71,25 +76,28 @@ it("task-ledger-persist/L1-旧包JSON 解析失败：主账本照常加载、旧
 	});
 	expect(
 		map.has("t-main"),
-		`主账本必须照常加载：${JSON.stringify([...map.keys()])}`,
+		`the main ledger must load as usual: ${JSON.stringify([...map.keys()])}`,
 	).toBeTruthy();
 	expect(
 		map.size,
-		`坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`,
+		`A corrupt old package must not create extra records out of thin air: ${JSON.stringify([...map.keys()])}`,
 	).toBe(1);
-	expect(sha256(paths.assignedTasks), "坏旧包字节不得被改写").toBe(before);
+	expect(
+		sha256(paths.assignedTasks),
+		"Bad old package bytes must not be rewritten",
+	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"JSON parse failed",
 			) &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				paths.assignedTasks,
 			),
-		`诊断必须点名「JSON 解析失败」与旧包路径：${JSON.stringify(faults)}`,
+		`Diagnostics must name "JSON parse failure" and the old package path: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/L1-旧包version 不是 1：主账本照常加载、旧包字节分毫不动、诊断点名原因与路径", async () => {
+it("task-ledger-persist/L1-Old package version not 1: main ledger loads as usual, old package bytes untouched, diagnostic names reason and path", async () => {
 	const fixture = freshProject("legacy-badversion");
 	const paths = fixture.paths;
 	seedLedger(paths, [ledgerRecord(paths, "t-main")]);
@@ -101,25 +109,28 @@ it("task-ledger-persist/L1-旧包version 不是 1：主账本照常加载、旧�
 	});
 	expect(
 		map.has("t-main"),
-		`主账本必须照常加载：${JSON.stringify([...map.keys()])}`,
+		`the main ledger must load as usual: ${JSON.stringify([...map.keys()])}`,
 	).toBeTruthy();
 	expect(
 		map.size,
-		`坏旧包不得凭空多出记录：${JSON.stringify([...map.keys()])}`,
+		`A corrupt old package must not create extra records out of thin air: ${JSON.stringify([...map.keys()])}`,
 	).toBe(1);
-	expect(sha256(paths.assignedTasks), "坏旧包字节不得被改写").toBe(before);
+	expect(
+		sha256(paths.assignedTasks),
+		"Bad old package bytes must not be rewritten",
+	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"version is not 1",
 			) &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				paths.assignedTasks,
 			),
-		`诊断必须点名「version 不是 1」与旧包路径：${JSON.stringify(faults)}`,
+		`Diagnostics must name "version is not 1" and the old package path: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/L2-旧包记录非法（缺 taskId/target）：合法记录照常合并、诊断点名第几条，旧包字节保留", async () => {
+it("task-ledger-persist/L2-Old package record invalid (missing taskId/target): legal records merge as usual, diagnostic names which row, old package bytes preserved", async () => {
 	const fixture = freshProject("legacy-bad-records");
 	const paths = fixture.paths;
 	seedLedger(paths, [ledgerRecord(paths, "t-main")]);
@@ -129,7 +140,7 @@ it("task-ledger-persist/L2-旧包记录非法（缺 taskId/target）：合法记
 			version: 1,
 			tasks: [
 				ledgerRecord(paths, "t-ok"),
-				{ target: "w1", text: "没有 taskId" },
+				{ target: "w1", text: "No taskId" },
 				{ taskId: "t-no-target" },
 			],
 		}),
@@ -141,25 +152,28 @@ it("task-ledger-persist/L2-旧包记录非法（缺 taskId/target）：合法记
 	});
 	expect(
 		map.has("t-main") && map.has("t-ok"),
-		`主账本与合法旧记录都要在：${JSON.stringify([...map.keys()])}`,
+		`both the main ledger and valid legacy records must be present: ${JSON.stringify([...map.keys()])}`,
 	).toBeTruthy();
-	expect(map.get("t-ok")?.state, "合并来的旧记录必须照常进主表").toBe("active");
+	expect(
+		map.get("t-ok")?.state,
+		"Merged old records must enter the main table as usual",
+	).toBe("active");
 	expect(
 		sha256(paths.assignedTasks),
-		"记录非法不等于整包可删，字节必须保留",
+		"An illegal record does not mean the whole package can be deleted; the bytes must be preserved",
 	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"record #2 is missing taskId",
 			) &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"record #3 (taskId=t-no-target) is missing target",
 			),
-		`诊断必须点名第几条缺什么：${JSON.stringify(faults)}`,
+		`Diagnostics must name which entry is missing what: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/L3-写侧：坏旧包不得被 rmSync 删掉（字节保留 + 告警），主账本照常落盘", async () => {
+it("task-ledger-persist/L3-Write side: corrupt old package must not be deleted by rmSync (bytes preserved + alert), main ledger persists as usual", async () => {
 	const fixture = freshProject("legacy-write-broken");
 	const paths = fixture.paths;
 	writeFileSync(paths.assignedTasks, '{ "version": 1, "tasks": [');
@@ -170,15 +184,18 @@ it("task-ledger-persist/L3-写侧：坏旧包不得被 rmSync 删掉（字节保
 	});
 	expect(
 		existsSync(paths.assignedTasks),
-		"读不出来的旧包绝不能删：删掉就等于用户旧工单永久消失",
+		"A legacy package that cannot be read must never be deleted: deleting it means the user's old tasks vanish forever",
 	).toBeTruthy();
-	expect(sha256(paths.assignedTasks), "坏旧包字节必须原样保留").toBe(before);
+	expect(
+		sha256(paths.assignedTasks),
+		"Corrupt old package bytes must be preserved verbatim",
+	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"JSON parse failed",
 			),
-		`写侧也必须给诊断：${JSON.stringify(faults)}`,
+		`the write side must also provide diagnostics: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 	const parsed = JSON.parse(readFileSync(paths.tasks, "utf8")) as {
 		version?: number;
@@ -187,10 +204,10 @@ it("task-ledger-persist/L3-写侧：坏旧包不得被 rmSync 删掉（字节保
 	expect(
 		parsed.version === 2 &&
 			(parsed.tasks ?? []).some((rec) => rec.taskId === "t-main"),
-		"主账本必须照常写成 v2",
+		"Main ledger must still be written as v2",
 	).toBeTruthy();
 });
-it("task-ledger-persist/L4-写侧：合法旧包但有记录没进本次主表时不得删（不完整合并）", async () => {
+it("task-ledger-persist/L4-Write side: legal old package but records not in this main table must not be deleted (incomplete merge)", async () => {
 	const fixture = freshProject("legacy-write-unmerged");
 	const paths = fixture.paths;
 	writeFileSync(
@@ -204,19 +221,24 @@ it("task-ledger-persist/L4-写侧：合法旧包但有记录没进本次主表�
 	});
 	expect(
 		existsSync(paths.assignedTasks),
-		"旧包记录没进主表就删 = 丢活，必须保留",
+		"Deleting the old package before its records enter the main table = losing work; it must be kept",
 	).toBeTruthy();
-	expect(sha256(paths.assignedTasks), "保留的旧包字节不得改动").toBe(before);
+	expect(
+		sha256(paths.assignedTasks),
+		"The retained old package bytes must not be modified",
+	).toBe(before);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"did not make it into the main ledger",
 			) &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("t-legacy"),
-		`诊断必须点名没合并进去的记录：${JSON.stringify(faults)}`,
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
+				"t-legacy",
+			),
+		`Diagnostics must name the records that were not merged: ${JSON.stringify(faults)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/L5-合法旧包：照常合并进主表、无告警，并在写盘后清理旧文件", async () => {
+it("task-ledger-persist/L5-Legal old package: merges into main table as usual, no alert, and old file cleaned after write", async () => {
 	const fixture = freshProject("legacy-write-ok");
 	const paths = fixture.paths;
 	writeFileSync(
@@ -229,22 +251,25 @@ it("task-ledger-persist/L5-合法旧包：照常合并进主表、无告警，�
 	});
 	expect(
 		map.has("t-old"),
-		`合法旧包必须合并：${JSON.stringify([...map.keys()])}`,
+		`Valid legacy package must be merged: ${JSON.stringify([...map.keys()])}`,
 	).toBeTruthy();
-	expect(faults.length, `合法旧包不得告警：${JSON.stringify(faults)}`).toBe(0);
+	expect(
+		faults.length,
+		`Valid legacy package must not warn: ${JSON.stringify(faults)}`,
+	).toBe(0);
 	writeTaskLedger(paths, map, {
 		onLegacyFault: (message) => faults.push(message),
 	});
 	expect(
 		!existsSync(paths.assignedTasks),
-		"解析成功且完整合并后必须清理旧文件",
+		"After successful parsing and complete merging, the old file must be cleaned up",
 	).toBeTruthy();
 	expect(
 		faults.length,
-		`清理旧文件不得产生告警：${JSON.stringify(faults)}`,
+		`Cleaning up legacy files must not produce warnings: ${JSON.stringify(faults)}`,
 	).toBe(0);
 });
-it("task-ledger-persist/L6-v2 记录缺省字段（无 text/title/brief）是合法格式：只 normalize 不报错也不告警", async () => {
+it("task-ledger-persist/L6-v2 record missing default fields (no text/title/brief) is legal format: only normalize, no error or alert", async () => {
 	const fixture = freshProject("ledger-v2-defaults");
 	const paths = fixture.paths;
 	const minimal = ledgerRecord(paths, "t-min");
@@ -256,11 +281,14 @@ it("task-ledger-persist/L6-v2 记录缺省字段（无 text/title/brief）是合
 	});
 	expect(
 		map.get("t-min")?.text,
-		`缺 text 必须收口成空串：${JSON.stringify(map.get("t-min")?.text)}`,
+		`Missing text must be normalized to an empty string: ${JSON.stringify(map.get("t-min")?.text)}`,
 	).toBe("");
-	expect(faults.length, `缺省字段不是损坏：${JSON.stringify(faults)}`).toBe(0);
+	expect(
+		faults.length,
+		`Default fields are not corruption: ${JSON.stringify(faults)}`,
+	).toBe(0);
 });
-it("task-ledger-persist/L7-TaskStore：坏旧包告警只报一次、不改写字节，且不把主账本判成「读不出来」", async () => {
+it('task-ledger-persist/L7-TaskStore: corrupt old package alerts only once, does not rewrite bytes, and does not judge main ledger as "unreadable"', async () => {
 	const fixture = freshProject("legacy-store-warn");
 	const paths = fixture.paths;
 	seedLedger(paths, [ledgerRecord(paths, "t-keep")]);
@@ -275,27 +303,32 @@ it("task-ledger-persist/L7-TaskStore：坏旧包告警只报一次、不改写�
 	store.reload(true);
 	expect(
 		store.readFault,
-		"旧包坏不是「整本账读不出来」：readFault 必须为空",
+		"A bad old package is not 'the whole ledger is unreadable': readFault must be empty",
 	).toBe(undefined);
-	expect(store.records.has("t-keep"), "主账本记录必须照常进内存").toBeTruthy();
+	expect(
+		store.records.has("t-keep"),
+		"Main ledger records must still enter memory",
+	).toBeTruthy();
 	expect(
 		warnings.length,
-		`同一份坏旧包只告警一次：${JSON.stringify(warnings)}`,
+		`The same corrupt old package must warn only once: ${JSON.stringify(warnings)}`,
 	).toBe(1);
 	expect(
-		expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
+		expectDefined(warnings[0], "Precondition: warnings[0] must exist").includes(
 			"assigned-tasks.json",
 		) &&
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-				paths.assignedTasks,
-			),
-		`告警必须点名旧包：${warnings[0]}`,
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(paths.assignedTasks),
+		`The warning must name the old package: ${warnings[0]}`,
 	).toBeTruthy();
-	expect(sha256(paths.assignedTasks), "告警路径同样不得改写旧包字节").toBe(
-		before,
-	);
+	expect(
+		sha256(paths.assignedTasks),
+		"The alert path likewise must not rewrite old package bytes",
+	).toBe(before);
 });
-it("task-ledger-persist/L8-读后有意移除（停活/结单）：map 里不再有该旧记录时仍按已合并清理旧包，且不告警", async () => {
+it("task-ledger-persist/L8-Intentional removal after read (stop/finish): when old record no longer in map, still clean old package as merged, no alert", async () => {
 	const fixture = freshProject("legacy-after-read");
 	const paths = fixture.paths;
 	writeFileSync(
@@ -309,7 +342,7 @@ it("task-ledger-persist/L8-读后有意移除（停活/结单）：map 里不再
 	store.load();
 	expect(
 		store.records.has("t-old"),
-		`前置：旧包记录必须已合并进内存：${JSON.stringify([...store.records.keys()])}`,
+		`Precondition: legacy package records must be merged into memory: ${JSON.stringify([...store.records.keys()])}`,
 	).toBeTruthy();
 	// The record obtained in this same read is deliberately deleted by the callback (equivalent to a whole-table write-back after a fire or settle).
 	store.mutate((tasks, markDirty) => {
@@ -318,14 +351,14 @@ it("task-ledger-persist/L8-读后有意移除（停活/结单）：map 里不再
 	});
 	expect(
 		!existsSync(paths.assignedTasks),
-		"读清楚过的旧包在有意移除记录后仍应被清理",
+		"A legacy package that was read successfully should still be cleaned up after its records are intentionally removed",
 	).toBeTruthy();
 	expect(
 		warnings.length,
-		`合法旧包清理不得告警：${JSON.stringify(warnings)}`,
+		`Cleanup of valid old packages must not warn: ${JSON.stringify(warnings)}`,
 	).toBe(0);
 });
-it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、修复后退回正常块且 get_task 仍可辨认", async () => {
+it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state must not pretend idle, hot state marks old snapshot, after repair reverts to normal block and get_task still identifiable", async () => {
 	const fixture = freshProject("ledger-corrupt-hint");
 	buildTeam(fixture);
 	const bossId = "t-boss-root";
@@ -336,7 +369,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			target: "boss",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "根任务：清点仓库",
+			text: "Root task: inventory the warehouse",
 			state: "active",
 			reportPath: reportFile(fixture.paths, bossId),
 			createdAt: 1,
@@ -346,7 +379,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "成员工单：核对账本",
+			text: "Member task: verify ledger",
 			state: "active",
 			reportPath: reportFile(fixture.paths, memberId),
 			createdAt: 2,
@@ -361,46 +394,59 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 	let cold;
 	try {
 		// Hot-state baseline: the normal read branch is unchanged.
-		const before = expectDefined(rt.stewardState(), "前置：before 必须存在");
-		expect(before?.state.includes(`[TASKS`), "正常态应带任务区").toBeTruthy();
+		const before = expectDefined(
+			rt.stewardState(),
+			"Precondition: before must exist",
+		);
 		expect(
-			!expectDefined(before.state, "前置：before 必须存在").includes(
-				"账本损坏",
-			) && !before.state.includes("ledger=corrupt"),
-			"正常态不得出现损坏标注",
+			before?.state.includes(`[TASKS`),
+			"Normal state should include task section",
 		).toBeTruthy();
 		expect(
-			rt.memberContextOf("w1")?.state.includes("成员工单：核对账本"),
-			"正常态成员块应带工单",
+			!expectDefined(before.state, "Precondition: before must exist").includes(
+				"Ledger corrupted",
+			) && !before.state.includes("ledger=corrupt"),
+			"Normal state must not show corruption annotation",
+		).toBeTruthy();
+		expect(
+			rt.memberContextOf("w1")?.state.includes("Member task: verify ledger"),
+			"Normal-state member block should include the order",
 		).toBeTruthy();
 		// Hot-state corruption: the last successful snapshot is still in memory => mark it stale, and never claim idle/zero tasks.
 		writeFileSync(fixture.paths.tasks, "");
-		const hot = expectDefined(rt.stewardState(), "前置：hot 必须存在");
+		const hot = expectDefined(
+			rt.stewardState(),
+			"Precondition: hot must exist",
+		);
 		expect(
 			hot?.state.includes("ledger=corrupt"),
-			`热态 header 必须标注：${hot?.state.split("\n")[0]}`,
+			`The hot header must be annotated: ${hot?.state.split("\n")[0]}`,
 		).toBeTruthy();
 		expect(
-			hot.state.includes("Task ledger is corrupt") && hot.state.includes("possibly stale"),
-			"热态必须说明是旧快照",
+			hot.state.includes("Task ledger is corrupt") &&
+				hot.state.includes("possibly stale"),
+			"Hot state must state it is an old snapshot",
 		).toBeTruthy();
-		expect(!hot.state.includes("No tasks for now"), "热态不得冒充空闲").toBeTruthy();
+		expect(
+			!hot.state.includes("No tasks for now"),
+			"Hot state must not masquerade as idle",
+		).toBeTruthy();
 		const hotMember = expectDefined(
 			rt.memberContextOf("w1"),
-			"前置：hotMember 必须存在",
+			"Precondition: hotMember must exist",
 		);
 		expect(
 			hotMember?.state.includes("ledger=corrupt"),
-			"成员块 header 必须标注",
+			"Member block header must be annotated",
 		).toBeTruthy();
 		expect(
 			hotMember.state.includes("Task ledger is corrupt") &&
 				!hotMember.state.includes("No tasks for now"),
-			"成员块热态必须标明账本损坏且不冒充空闲",
+			"Member block in hot state must indicate ledger corruption and not masquerade as idle",
 		).toBeTruthy();
 		expect(
 			rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
-			"get_task 仍须明确区分损坏",
+			"get_task must still clearly distinguish corruption",
 		).toBeTruthy();
 		// Repairing the ledger: the notice clears immediately and the normal block returns (the cache anchor re-anchors naturally as the scope changes).
 		seedLedger(fixture.paths, [
@@ -409,7 +455,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 				target: "boss",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "根任务：清点仓库",
+				text: "Root task: inventory the warehouse",
 				state: "active",
 				reportPath: reportFile(fixture.paths, bossId),
 				createdAt: 1,
@@ -419,7 +465,7 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "成员工单：核对账本",
+				text: "Member task: verify ledger",
 				state: "active",
 				reportPath: reportFile(fixture.paths, memberId),
 				createdAt: 2,
@@ -427,20 +473,20 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 		]);
 		const repaired = expectDefined(
 			rt.stewardState(),
-			"前置：repaired 必须存在",
+			"Precondition: repaired must exist",
 		);
 		expect(
-			!repaired?.state.includes("账本损坏") &&
+			!repaired?.state.includes("Ledger corrupted") &&
 				!repaired.state.includes("ledger=corrupt"),
-			"修复后必须清提示",
+			"After fix, the hint must be cleared",
 		).toBeTruthy();
 		expect(
 			!rt.memberContextOf("w1")?.state.includes("ledger=corrupt"),
-			"修复后成员块必须清提示",
+			"After fix, the member block must clear the hint",
 		).toBeTruthy();
 		expect(
 			!rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
-			"修复后 get_task 回到正常正文",
+			"After fix, get_task returns to the normal body",
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
@@ -455,39 +501,42 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 	});
 	stubPool(cold);
 	try {
-		const state = expectDefined(cold.stewardState(), "前置：state 必须存在");
+		const state = expectDefined(
+			cold.stewardState(),
+			"Precondition: state must exist",
+		);
 		expect(
 			state?.state.includes("ledger=corrupt"),
-			"冷态 header 必须标注",
+			"Cold-state header must be annotated",
 		).toBeTruthy();
 		expect(
 			state.state.includes("Task ledger is corrupt") &&
 				state.state.includes("zero tasks"),
-			"冷态必须明确不可读",
+			"Cold state must be explicitly unreadable",
 		).toBeTruthy();
 		expect(
 			!state.state.includes("No tasks for now"),
-			"冷态不得冒充空闲",
+			"Cold state must not masquerade as idle",
 		).toBeTruthy();
 		const member = expectDefined(
 			cold.memberContextOf("w1"),
-			"前置：member 必须存在",
+			"Precondition: member must exist",
 		);
 		expect(
 			member?.state.includes("ledger=corrupt") &&
 				member.state.includes("Task ledger is corrupt"),
-			"冷态成员块必须明确不可读",
+			"Cold-state member block must be explicitly unreadable",
 		).toBeTruthy();
 		expect(
 			!member.state.includes("No tasks for now"),
-			"冷态成员块不得冒充空闲",
+			"Cold-state member block must not masquerade as idle",
 		).toBeTruthy();
 	} finally {
 		await cold.stopAndWait();
 		cold.stop();
 	}
 });
-it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（有效+非法）/ 两者同存 —— 有效单两侧可见、旧包非法行两侧各告警一次", async () => {
+it("task-ledger-persist/F6-Three file role scenarios: only main format / only old package (valid+invalid) / both coexist — valid single visible on both sides, invalid old package rows alert once per side", async () => {
 	// (1) Main format `tasks.json` only: a normal ledger, both sides list it, and no legacy-package diagnostic appears.
 	const mainOnly = await readLedgerOnBothSides("roles-main-only", {
 		tasksText: `${JSON.stringify(
@@ -498,7 +547,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 						taskId: "t-main",
 						target: "w1",
 						state: "active",
-						text: "主账本工单",
+						text: "Main ledger order",
 					},
 				],
 			},
@@ -508,21 +557,21 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 	});
 	expect(
 		!mainOnly.rackText.startsWith(mainOnly.prefix),
-		`只主格式 rack 侧不得报坏：${mainOnly.rackText}`,
+		`Main-format-only rack side must not report bad: ${mainOnly.rackText}`,
 	).toBeTruthy();
 	expect(
 		mainOnly.rackText.includes("- t-main [active]"),
-		`rack 侧必须列出主账本工单：${mainOnly.rackText}`,
+		`the rack side must list main-ledger orders: ${mainOnly.rackText}`,
 	).toBeTruthy();
 	expect(
 		firstText(mainOnly.bossRes.content).includes("t-main"),
-		`前台必须列出主账本工单：${firstText(mainOnly.bossRes.content)}`,
+		`Foreground must list main ledger tasks: ${firstText(mainOnly.bossRes.content)}`,
 	).toBeTruthy();
 	expect(
 		mainOnly.warnings.every(
 			(message) => !message.includes("assigned-tasks.json"),
 		),
-		`只主格式不得出现旧包诊断：${JSON.stringify(mainOnly.warnings)}`,
+		`Main-format-only must not show legacy package diagnostics: ${JSON.stringify(mainOnly.warnings)}`,
 	).toBeTruthy();
 
 	// (2) Legacy package only: one valid row + two illegal rows. The legacy package is fault-tolerant: valid rows are visible, illegal rows go to diagnostics, the whole package is never reported broken.
@@ -535,14 +584,18 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 						taskId: "t-legacy-ok",
 						target: "w1",
 						state: "active",
-						text: "旧包有效工单",
+						text: "Legacy package valid order",
 					},
-					{ taskId: "t-bad-target", state: "active", text: "旧包缺 target" },
+					{
+						taskId: "t-bad-target",
+						state: "active",
+						text: "Legacy package missing target",
+					},
 					{
 						taskId: "t-bad-state",
 						target: "w1",
 						state: "donee",
-						text: "旧包坏 state",
+						text: "Legacy package bad state",
 					},
 				],
 			},
@@ -552,11 +605,11 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 	});
 	expect(
 		!legacyOnly.rackText.startsWith(legacyOnly.prefix),
-		`旧包记录级非法不得整包报坏：${legacyOnly.rackText}`,
+		`Legacy package record-level invalid must not mark the whole package bad: ${legacyOnly.rackText}`,
 	).toBeTruthy();
 	expect(
 		legacyOnly.rackText.includes("- t-legacy-ok [active]"),
-		`旧包有效行必须两侧可见（rack）：${legacyOnly.rackText}`,
+		`Valid old package rows must be visible on both sides (rack): ${legacyOnly.rackText}`,
 	).toBeTruthy();
 	expect(
 		legacyOnly.rackText.includes("[LEDGER DIAGNOSTICS]") &&
@@ -564,36 +617,39 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 			legacyOnly.rackText.includes("2 invalid record(s)") &&
 			legacyOnly.rackText.includes("t-bad-target") &&
 			legacyOnly.rackText.includes("t-bad-state"),
-		`rack 侧旧包诊断必须一条点名两条非法行：${legacyOnly.rackText}`,
+		`the rack side's legacy-package diagnostic must name both illegal lines in one entry: ${legacyOnly.rackText}`,
 	).toBeTruthy();
 	// Diagnostics are appended at the end only: valid orders must precede them and never be hidden.
 	expect(
 		legacyOnly.rackText.indexOf("- t-legacy-ok"),
-		`旧包诊断不得遮住有效工单：${legacyOnly.rackText}`,
+		`Legacy package diagnostics must not hide valid tasks: ${legacyOnly.rackText}`,
 	).toBeLessThan(legacyOnly.rackText.indexOf("[LEDGER DIAGNOSTICS]"));
 	expect(
 		legacyOnly.bossRes.isError,
-		`旧包非法行不得让前台 get_task 失败：${JSON.stringify(legacyOnly.bossRes)}`,
+		`Legacy package invalid rows must not make frontend get_task fail: ${JSON.stringify(legacyOnly.bossRes)}`,
 	).not.toBe(true);
 	expect(
 		firstText(legacyOnly.bossRes.content).includes("t-legacy-ok"),
-		`旧包有效行必须两侧可见（前台）：${firstText(legacyOnly.bossRes.content)}`,
+		`Legacy package valid rows must be visible on both sides (frontend): ${firstText(legacyOnly.bossRes.content)}`,
 	).toBeTruthy();
 	const legacyFaults = legacyOnly.warnings.filter((message) =>
 		message.includes("assigned-tasks.json"),
 	);
 	expect(
 		legacyFaults.length === 1 &&
-			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
-				"could not be fully merged",
-			) &&
-			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
-				"t-bad-target",
-			) &&
-			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
-				"t-bad-state",
-			),
-		`前台对旧包非法行必须点名且只告警一次（去重）：${JSON.stringify(legacyOnly.warnings)}`,
+			expectDefined(
+				legacyFaults[0],
+				"Precondition: legacyFaults[0] must exist",
+			).includes("could not be fully merged") &&
+			expectDefined(
+				legacyFaults[0],
+				"Precondition: legacyFaults[0] must exist",
+			).includes("t-bad-target") &&
+			expectDefined(
+				legacyFaults[0],
+				"Precondition: legacyFaults[0] must exist",
+			).includes("t-bad-state"),
+		`Foreground must name illegal lines in legacy package and warn only once (dedup): ${JSON.stringify(legacyOnly.warnings)}`,
 	).toBeTruthy();
 
 	// (3) Both present: main ledger v2 is the source of truth (not overridden by the legacy package), valid package-only rows still fill in visibly, and illegal rows stay in diagnostics.
@@ -606,7 +662,7 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 						taskId: "t-main",
 						target: "w1",
 						state: "active",
-						text: "主账本正文（真相源）",
+						text: "Main ledger body (source of truth)",
 					},
 				],
 			},
@@ -621,15 +677,19 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 						taskId: "t-main",
 						target: "w1",
 						state: "active",
-						text: "旧包残留正文",
+						text: "Legacy package residual body",
 					},
 					{
 						taskId: "t-legacy-only",
 						target: "w1",
 						state: "active",
-						text: "旧包独有工单",
+						text: "Legacy package unique order",
 					},
-					{ taskId: "t-bad-target", state: "active", text: "旧包缺 target" },
+					{
+						taskId: "t-bad-target",
+						state: "active",
+						text: "Legacy package missing target",
+					},
 				],
 			},
 			null,
@@ -638,47 +698,48 @@ it("task-ledger-persist/F6-文件角色三场景：只主格式 / 只旧包（�
 	});
 	expect(
 		!both.rackText.startsWith(both.prefix),
-		`两者同存 rack 侧不得报坏：${both.rackText}`,
+		`when both coexist, the rack side must not report corruption: ${both.rackText}`,
 	).toBeTruthy();
 	expect(
 		both.rackText.includes("- t-main [active]"),
-		`两者同存 rack 侧必须列出主账本工单：${both.rackText}`,
+		`when both coexist, the rack side must list main-ledger tasks: ${both.rackText}`,
 	).toBeTruthy();
 	expect(
 		both.rackText.includes("- t-legacy-only [active]"),
-		`两者同存 rack 侧必须列出旧包独有工单：${both.rackText}`,
+		`when both coexist, the rack side must list tasks unique to the old package: ${both.rackText}`,
 	).toBeTruthy();
 	expect(
 		both.rackText.includes("could not be fully merged") &&
 			both.rackText.includes("t-bad-target"),
-		`两者同存 rack 侧仍须给旧包非法行诊断：${both.rackText}`,
+		`when both coexist, the rack side must still diagnose invalid lines in the old package: ${both.rackText}`,
 	).toBeTruthy();
 	expect(
 		both.bossRes.isError,
-		`两者同存前台 get_task 不得失败：${JSON.stringify(both.bossRes)}`,
+		`when both coexist, frontend get_task must not fail: ${JSON.stringify(both.bossRes)}`,
 	).not.toBe(true);
 	expect(
 		firstText(both.bossRes.content).includes("t-main") &&
 			firstText(both.bossRes.content).includes("t-legacy-only"),
-		`两者同存前台必须同时列出主账本与旧包独有工单：${firstText(both.bossRes.content)}`,
+		`when both coexist, the frontend must list both main-ledger and old-package-only tasks: ${firstText(both.bossRes.content)}`,
 	).toBeTruthy();
 	const bothFaults = both.warnings.filter((message) =>
 		message.includes("assigned-tasks.json"),
 	);
 	expect(
 		bothFaults.length === 1 &&
-			expectDefined(bothFaults[0], "前置：bothFaults[0] 必须存在").includes(
-				"t-bad-target",
-			),
-		`两者同存前台仍须对旧包非法行告警一次：${JSON.stringify(both.warnings)}`,
+			expectDefined(
+				bothFaults[0],
+				"Precondition: bothFaults[0] must exist",
+			).includes("t-bad-target"),
+		`when both coexist, the frontend must still warn once about invalid lines in the old package: ${JSON.stringify(both.warnings)}`,
 	).toBeTruthy();
 	// Package-only rows must appear in both sides' receipts (v2's override precedence is covered by the write cases in E7/E8; this only locks read visibility).
 	expect(
 		both.rackText.includes("t-legacy-only"),
-		`旧包独有行必须在 rack 回执内：${both.rackText}`,
+		`Legacy package unique rows must be inside the rack receipt: ${both.rackText}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空闲、热态标旧快照、曾读空不误报冷启动、修复后退回正常块且 get_task 仍可辨认", async () => {
+it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state must not pretend idle, hot state marks old snapshot, previously read empty must not falsely report cold start, after repair reverts to normal block and get_task still identifiable", async () => {
 	const fixture = freshProject("ledger-corrupt-hint");
 	buildTeam(fixture);
 	const bossId = "t-boss-root";
@@ -690,7 +751,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 				target: "boss",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "根任务：清点仓库",
+				text: "Root task: inventory the warehouse",
 				state: "active",
 				reportPath: reportFile(fixture.paths, bossId),
 				createdAt: 1,
@@ -700,7 +761,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "成员工单：核对账本",
+				text: "Member task: verify ledger",
 				state: "active",
 				reportPath: reportFile(fixture.paths, memberId),
 				createdAt: 2,
@@ -714,58 +775,75 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 	});
 	stubPool(rb);
 	try {
-		const before = expectDefined(rb.stewardState(), "前置：before 必须存在");
-		expect(before?.state.includes("[TASKS"), "正常态应带任务区").toBeTruthy();
+		const before = expectDefined(
+			rb.stewardState(),
+			"Precondition: before must exist",
+		);
 		expect(
-			!expectDefined(before.state, "前置：before 必须存在").includes(
-				"账本损坏",
-			) && !before.state.includes("ledger=corrupt"),
-			"正常态不得出现损坏标注",
+			before?.state.includes("[TASKS"),
+			"Normal state should include task section",
 		).toBeTruthy();
 		expect(
-			rb.memberContextOf("w1")?.state.includes("成员工单：核对账本"),
-			"正常态成员块应带工单",
+			!expectDefined(before.state, "Precondition: before must exist").includes(
+				"Ledger corrupted",
+			) && !before.state.includes("ledger=corrupt"),
+			"Normal state must not show corruption annotation",
+		).toBeTruthy();
+		expect(
+			rb.memberContextOf("w1")?.state.includes("Member task: verify ledger"),
+			"Normal-state member block should include the order",
 		).toBeTruthy();
 		writeFileSync(fixture.paths.tasks, "");
-		const hot = expectDefined(rb.stewardState(), "前置：hot 必须存在");
+		const hot = expectDefined(
+			rb.stewardState(),
+			"Precondition: hot must exist",
+		);
 		expect(
 			hot?.state.includes("ledger=corrupt"),
-			`热态 header 必须标注：${hot?.state.split("\n")[0]}`,
+			`The hot header must be annotated: ${hot?.state.split("\n")[0]}`,
 		).toBeTruthy();
 		expect(
-			expectDefined(hot.state, "前置：hot 必须存在").includes("Task ledger is corrupt") &&
-				expectDefined(hot.state, "前置：hot 必须存在").includes("possibly stale"),
-			"热态必须说明是旧快照",
+			expectDefined(hot.state, "Precondition: hot must exist").includes(
+				"Task ledger is corrupt",
+			) &&
+				expectDefined(hot.state, "Precondition: hot must exist").includes(
+					"possibly stale",
+				),
+			"Hot state must state it is an old snapshot",
 		).toBeTruthy();
 		expect(
-			!expectDefined(hot.state, "前置：hot 必须存在").includes("No tasks for now"),
-			"热态不得冒充空闲",
+			!expectDefined(hot.state, "Precondition: hot must exist").includes(
+				"No tasks for now",
+			),
+			"Hot state must not masquerade as idle",
 		).toBeTruthy();
 		expect(
 			!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(
-				expectDefined(hot, "前置：hot 必须存在").state,
+				expectDefined(hot, "Precondition: hot must exist").state,
 			),
-			"故障态 boss header 不得给不可靠的任务计数",
+			"Faulty boss header must not give unreliable task counts",
 		).toBeTruthy();
 		const hotMember = expectDefined(
 			rb.memberContextOf("w1"),
-			"前置：hotMember 必须存在",
+			"Precondition: hotMember must exist",
 		);
 		expect(
 			hotMember?.state.includes("ledger=corrupt"),
-			"成员块 header 必须标注",
+			"Member block header must be annotated",
 		).toBeTruthy();
 		expect(
 			!/\[TASKS[^\]]*\bactive=\d/.test(
-				expectDefined(hotMember, "前置：hotMember 必须存在").state,
+				expectDefined(hotMember, "Precondition: hotMember must exist").state,
 			),
-			"故障态成员 header 不得给不可靠的计数",
+			"Faulty member header must not give unreliable counts",
 		).toBeTruthy();
 		expect(
-			expectDefined(hotMember.state, "前置：hotMember 必须存在").includes(
-				"Task ledger is corrupt",
-			) && !hotMember.state.includes("No tasks for now"),
-			"成员块热态必须标明账本损坏且不冒充空闲",
+			expectDefined(
+				hotMember.state,
+				"Precondition: hotMember must exist",
+			).includes("Task ledger is corrupt") &&
+				!hotMember.state.includes("No tasks for now"),
+			"Member block in hot state must indicate ledger corruption and not masquerade as idle",
 		).toBeTruthy();
 		let pushed: { name: string; ctx?: { state: string } | null } | undefined;
 		rb.pool.setContext = async (name, ctx) => {
@@ -774,20 +852,27 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 		await rb.syncMemberContext("w1");
 		expect(
 			pushed?.name === "w1" && pushed?.ctx?.state.includes("ledger=corrupt"),
-			"rack setContext 必须拿到标注块",
+			"rack setContext must receive the annotation block",
 		).toBeTruthy();
 		expect(
 			rb.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
-			"get_task 仍须明确区分损坏",
+			"get_task must still clearly distinguish corruption",
 		).toBeTruthy();
-		const again = expectDefined(rb.stewardState(), "前置：again 必须存在");
-		expect(again?.scope, "连续故障 scope 必须稳定").toBe(
-			expectDefined(hot, "前置：hot 必须存在").scope,
+		const again = expectDefined(
+			rb.stewardState(),
+			"Precondition: again must exist",
 		);
-		expect(again.state, "连续故障 state 必须稳定").toBe(hot.state);
+		expect(
+			again?.scope,
+			"scope must stay stable across consecutive failures",
+		).toBe(expectDefined(hot, "Precondition: hot must exist").scope);
+		expect(
+			again.state,
+			"state must stay stable across consecutive failures",
+		).toBe(hot.state);
 		expect(
 			readFileSync(fixture.paths.tasks).length,
-			"展示损坏不得改动账本原文件",
+			"Displaying corruption must not modify the original ledger file",
 		).toBe(0);
 		// After a normal finish: the root order is settled and the ledger only holds member orders => the closing block; a later bad read must not be hidden by the closing early exit.
 		seedLedger(fixture.paths, [
@@ -796,7 +881,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "成员工单：核对账本",
+				text: "Member task: verify ledger",
 				state: "active",
 				reportPath: reportFile(fixture.paths, memberId),
 				createdAt: 2,
@@ -805,44 +890,44 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 		rb.finish();
 		expect(
 			rb.stewardState()?.state.includes("WRAPPING UP"),
-			"前置：正常 finish 后应进入收尾块",
+			"Precondition: after a normal finish it should enter the settle block",
 		).toBeTruthy();
 		writeFileSync(fixture.paths.tasks, "");
 		const finishedFault = expectDefined(
 			rb.stewardState(),
-			"前置：finishedFault 必须存在",
+			"Precondition: finishedFault must exist",
 		);
 		expect(
 			finishedFault?.state.includes("ledger=corrupt"),
-			"finish 后读坏也必须标注",
+			"corruption must still be flagged when read after finish",
 		).toBeTruthy();
 		expect(
 			finishedFault.state.includes("Task ledger is corrupt") &&
 				!finishedFault.state.includes("WRAPPING UP"),
-			"收尾早退不得遮蔽损坏告警",
+			"Early settle exit must not mask the corruption warning",
 		).toBeTruthy();
 		expect(
 			finishedFault.state.includes("the last successful read saw no tasks") ||
 				finishedFault.state.includes("possibly stale"),
-			"收尾后读坏需给出明确旧态提示",
+			"Reading corruption after settle must give a clear stale-state hint",
 		).toBeTruthy();
 		seedTwo();
 		const repaired = expectDefined(
 			rb.stewardState(),
-			"前置：repaired 必须存在",
+			"Precondition: repaired must exist",
 		);
 		expect(
-			!repaired?.state.includes("账本损坏") &&
+			!repaired?.state.includes("Ledger corrupted") &&
 				!repaired.state.includes("ledger=corrupt"),
-			"修复后必须清提示",
+			"After fix, the hint must be cleared",
 		).toBeTruthy();
 		expect(
 			!rb.memberContextOf("w1")?.state.includes("ledger=corrupt"),
-			"修复后成员块必须清提示",
+			"After fix, the member block must clear the hint",
 		).toBeTruthy();
 		expect(
 			!rb.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
-			"修复后 get_task 回到正常正文",
+			"After fix, get_task returns to the normal body",
 		).toBeTruthy();
 	} finally {
 		await rb.stopAndWait();
@@ -858,49 +943,52 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 	stubPool(re);
 	try {
 		const baseline = re.stewardState();
-		expect(baseline, "前置：空账本应能正常出块").not.toBe(undefined);
+		expect(
+			baseline,
+			"Precondition: empty ledger should still produce blocks normally",
+		).not.toBe(undefined);
 		writeFileSync(emptyFixture.paths.tasks, "");
 		const hotEmpty = expectDefined(
 			re.stewardState(),
-			"前置：hotEmpty 必须存在",
+			"Precondition: hotEmpty must exist",
 		);
 		expect(
 			hotEmpty?.state.includes("ledger=corrupt"),
-			"曾读空/热态也必须标注",
+			"Previously read-empty/hot state must also be annotated",
 		).toBeTruthy();
 		expect(
 			hotEmpty.state.includes("the last successful read saw no tasks") &&
 				!hotEmpty.state.includes("no task can be read"),
-			"曾读空不得误报冷启动",
+			"Previously read-empty must not falsely report cold start",
 		).toBeTruthy();
 		expect(
 			!hotEmpty.state.includes("No tasks for now"),
-			"曾读空不得冒充空闲",
+			"Previously read-empty must not masquerade as idle",
 		).toBeTruthy();
 		expect(
 			!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(hotEmpty.state),
-			"曾读空 boss header 不得给 0 计数",
+			"A previously read-empty boss header must not yield a count of 0",
 		).toBeTruthy();
 		const hotEmptyMember = expectDefined(
 			re.memberContextOf("w1"),
-			"前置：hotEmptyMember 必须存在",
+			"Precondition: hotEmptyMember must exist",
 		);
 		expect(
 			hotEmptyMember?.state.includes("the last successful read saw no tasks"),
-			"成员块曾读空不得误报冷启动",
+			"Member block that once read empty must not falsely report cold start",
 		).toBeTruthy();
 		expect(
 			!/\[TASKS[^\]]*\bactive=\d/.test(hotEmptyMember.state),
-			"成员块曾读空不得给 0 计数",
+			"Member block that once read empty must not report a count of 0",
 		).toBeTruthy();
 		rmSync(emptyFixture.paths.tasks, { force: true });
 		expect(
-			!re.stewardState()?.state.includes("账本损坏"),
-			"修复后 boss 块清提示",
+			!re.stewardState()?.state.includes("Ledger corrupted"),
+			"After fix, boss block clears the hint",
 		).toBeTruthy();
 		expect(
 			re.memberContextOf("w1")?.state.includes("No tasks for now"),
-			"修复后成员块恢复空闲提示",
+			"After fix, the member block restores the idle hint",
 		).toBeTruthy();
 	} finally {
 		await re.stopAndWait();
@@ -916,43 +1004,46 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 	});
 	stubPool(rc);
 	try {
-		const state = expectDefined(rc.stewardState(), "前置：state 必须存在");
+		const state = expectDefined(
+			rc.stewardState(),
+			"Precondition: state must exist",
+		);
 		expect(
 			state?.state.includes("ledger=corrupt"),
-			"冷态 header 必须标注",
+			"Cold-state header must be annotated",
 		).toBeTruthy();
 		expect(
-			expectDefined(state.state, "前置：state 必须存在").includes(
+			expectDefined(state.state, "Precondition: state must exist").includes(
 				"Task ledger is corrupt",
 			) &&
-				expectDefined(state.state, "前置：state 必须存在").includes(
+				expectDefined(state.state, "Precondition: state must exist").includes(
 					"zero tasks",
 				),
-			"冷态必须明确不可读",
+			"Cold state must be explicitly unreadable",
 		).toBeTruthy();
 		expect(
 			!state.state.includes("No tasks for now"),
-			"冷态不得冒充空闲",
+			"Cold state must not masquerade as idle",
 		).toBeTruthy();
 		const member = expectDefined(
 			rc.memberContextOf("w1"),
-			"前置：member 必须存在",
+			"Precondition: member must exist",
 		);
 		expect(
 			member?.state.includes("ledger=corrupt") &&
 				member.state.includes("Task ledger is corrupt"),
-			"冷态成员块必须明确不可读",
+			"Cold-state member block must be explicitly unreadable",
 		).toBeTruthy();
 		expect(
 			!member.state.includes("No tasks for now"),
-			"冷态成员块不得冒充空闲",
+			"Cold-state member block must not masquerade as idle",
 		).toBeTruthy();
 	} finally {
 		await rc.stopAndWait();
 		rc.stop();
 	}
 });
-it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准整份报坏（旧包容错不得掩盖主格式损坏）", async () => {
+it("task-ledger-persist/F7-Main ledger corrupt + old package valid: still report entire main ledger as corrupt (old package tolerance must not mask main format corruption)", async () => {
 	const side = await readLedgerOnBothSides("roles-broken-main", {
 		tasksText: `{ "version": 2, "tasks": [ { "taskId": "t-main", "target": "w1", } ] }\n`,
 		assignedText: `${JSON.stringify(
@@ -963,7 +1054,7 @@ it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准�
 						taskId: "t-legacy-ok",
 						target: "w1",
 						state: "active",
-						text: "旧包有效工单",
+						text: "Legacy package valid order",
 					},
 				],
 			},
@@ -975,17 +1066,18 @@ it("task-ledger-persist/F7-主账本坏 + 旧包有效：仍以主账本为准�
 	expect(
 		side.warnings.some(
 			(message) =>
-				message.includes("Task ledger is corrupt") && message.includes("JSON parse failed"),
+				message.includes("Task ledger is corrupt") &&
+				message.includes("JSON parse failed"),
 		),
-		`前台必须报主账本坏 JSON：${JSON.stringify(side.warnings)}`,
+		`Foreground must report main ledger bad JSON: ${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
 	expect(
 		side.bossRes.isError,
-		`前台 boss get_task 必须标失败：${JSON.stringify(side.bossRes)}`,
+		`Foreground boss get_task must be marked failed: ${JSON.stringify(side.bossRes)}`,
 	).toBe(true);
 	expect(
 		side.rackText.startsWith(side.prefix) &&
 			side.rackText.includes("JSON parse failed"),
-		`rack 侧必须对主账本坏 JSON 整份报坏：${side.rackText}`,
+		`the rack side must report the main ledger's bad JSON as entirely bad: ${side.rackText}`,
 	).toBeTruthy();
 });

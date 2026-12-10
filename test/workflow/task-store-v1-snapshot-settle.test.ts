@@ -35,7 +35,7 @@ import {
 	tasksInternals,
 } from "./_ledger-fixture.ts";
 
-it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复 / 旧包新增未迁入行 / 同存诊断 —— 每态同时断言前台与 rack，写后再读不复活也不丢未迁入行", async () => {
+it("task-ledger-persist/F8-Old package authority boundary four states: A deleted / old package repaired / old package new unmigrated rows / coexist diagnostics — each state asserts both frontend and rack; after write then read, no resurrection and no loss of unmigrated rows", async () => {
 	const fixture = freshProject("legacy-authority");
 	buildTeam(fixture);
 	const rackView = () =>
@@ -47,16 +47,21 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	const liveId = "t-live";
 	const newId = "t-new";
 	const liveTasks = [
-		{ taskId: liveId, target: "w1", state: "active", text: "在活工单" },
+		{
+			taskId: liveId,
+			target: "w1",
+			state: "active",
+			text: "Active task exists",
+		},
 	];
 	const legacyPair = [
 		{
 			taskId: deletedId,
 			target: "w1",
 			state: "active",
-			text: "已结单工单的旧包残留",
+			text: "Old package residue of a closed task",
 		},
-		{ taskId: liveId, target: "w1", state: "active", text: "旧包副本" },
+		{ taskId: liveId, target: "w1", state: "active", text: "Old package copy" },
 	];
 	writeFileSync(
 		fixture.paths.tasks,
@@ -73,20 +78,20 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	const front1 = await openSnapshotFront(fixture.dir, "sess-auth-1");
 	expect(
 		!front1.text.includes(deletedId),
-		`态① 前台不得列出已结单的 t-del：${front1.text}`,
+		`State ① frontend must not list finished t-del: ${front1.text}`,
 	).toBeTruthy();
 	expect(
 		front1.text.includes(liveId),
-		`态① 前台必须列出在活工单：${front1.text}`,
+		`State ① frontend must list active tasks: ${front1.text}`,
 	).toBeTruthy();
 	const rack1 = rackView();
 	expect(
 		rack1.includes(liveId),
-		`态① rack 必须列出在活工单：${rack1}`,
+		`State ① rack must list active tasks: ${rack1}`,
 	).toBeTruthy();
 	expect(
 		!rack1.includes(deletedId),
-		`态① rack 侧不得从保留旧包复活已删除的 t-del：${rack1}`,
+		`State ① rack side must not resurrect deleted t-del from retained old package: ${rack1}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front1);
 
@@ -100,22 +105,24 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	expect(
 		front2a.warnings.some(
 			(message) =>
-				message.includes("assigned-tasks.json") && message.includes("cannot be read"),
+				message.includes("assigned-tasks.json") &&
+				message.includes("cannot be read"),
 		),
-		`态② 旧包坏掉必须报「读不出来」诊断：${JSON.stringify(front2a.warnings)}`,
+		`State ② must report "unreadable" diagnostic when old package broken: ${JSON.stringify(front2a.warnings)}`,
 	).toBeTruthy();
 	expect(
 		!front2a.text.includes(deletedId),
-		`态② 旧包坏掉时前台也不得列出 t-del：${front2a.text}`,
+		`State ② frontend must not list t-del when old package broken: ${front2a.text}`,
 	).toBeTruthy();
 	const rack2a = rackView();
 	expect(
 		!rack2a.includes(deletedId),
-		`态② 旧包坏掉时 rack 也不得列出 t-del：${rack2a}`,
+		`State ② rack must not list t-del when old package broken: ${rack2a}`,
 	).toBeTruthy();
 	expect(
-		rack2a.includes("[LEDGER DIAGNOSTICS]") && rack2a.includes("cannot be read"),
-		`态② rack 侧仍须给旧包坏掉诊断：${rack2a}`,
+		rack2a.includes("[LEDGER DIAGNOSTICS]") &&
+			rack2a.includes("cannot be read"),
+		`State ② rack side must still give broken old package diagnostic: ${rack2a}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front2a);
 
@@ -127,20 +134,20 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 	const front2b = await openSnapshotFront(fixture.dir, "sess-auth-2b");
 	expect(
 		front2b.warnings.every((message) => !message.includes("cannot be read")),
-		`态② 旧包修好后不得再报读不出来：${JSON.stringify(front2b.warnings)}`,
+		`State ② must not report unreadable after old package fixed: ${JSON.stringify(front2b.warnings)}`,
 	).toBeTruthy();
 	expect(
 		!front2b.text.includes(deletedId),
-		`态② 旧包修好后前台仍不得列出 t-del：${front2b.text}`,
+		`State ② frontend must still not list t-del after old package fixed: ${front2b.text}`,
 	).toBeTruthy();
 	const rack2b = rackView();
 	expect(
 		!rack2b.includes(deletedId),
-		`态② 旧包修好后 rack 仍不得复活 t-del：${rack2b}`,
+		`State ② rack must still not resurrect t-del after old package fixed: ${rack2b}`,
 	).toBeTruthy();
 	expect(
 		rack2b.includes(liveId),
-		`态② 旧包修好后 rack 仍须列出在活工单：${rack2b}`,
+		`State ② rack must still list active tasks after old package fixed: ${rack2b}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front2b);
 
@@ -149,27 +156,32 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
 			...legacyPair,
-			{ taskId: newId, target: "w1", state: "active", text: "未迁入新行" },
+			{
+				taskId: newId,
+				target: "w1",
+				state: "active",
+				text: "Not migrated into new row",
+			},
 		]),
 		"utf8",
 	);
 	const front3 = await openSnapshotFront(fixture.dir, "sess-auth-3");
 	expect(
 		front3.text.includes(newId),
-		`态③ 前台必须迁入未记账的 t-new：${front3.text}`,
+		`State ③ frontend must migrate in unrecorded t-new: ${front3.text}`,
 	).toBeTruthy();
 	expect(
 		!front3.text.includes(deletedId),
-		`态③ 前台仍不得列出 t-del：${front3.text}`,
+		`State ③ frontend must still not list t-del: ${front3.text}`,
 	).toBeTruthy();
 	const rack3 = rackView();
 	expect(
 		rack3.includes(newId),
-		`态③ rack 必须迁入未记账的 t-new：${rack3}`,
+		`State ③ rack must migrate in unrecorded t-new: ${rack3}`,
 	).toBeTruthy();
 	expect(
 		!rack3.includes(deletedId),
-		`态③ rack 仍不得复活 t-del：${rack3}`,
+		`State ③ rack must still not resurrect t-del: ${rack3}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front3);
 
@@ -178,69 +190,75 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
 			...legacyPair,
-			{ taskId: newId, target: "w1", state: "active", text: "未迁入新行" },
-			{ taskId: "t-bad", state: "active", text: "缺 target 的非法行" },
+			{
+				taskId: newId,
+				target: "w1",
+				state: "active",
+				text: "Not migrated into new row",
+			},
+			{ taskId: "t-bad", state: "active", text: "illegal row missing target" },
 		]),
 		"utf8",
 	);
 	const front4 = await openSnapshotFront(fixture.dir, "sess-auth-4");
 	expect(
 		front4.text.includes(newId),
-		`态④ 前台必须列出有效行 t-new：${front4.text}`,
+		`State ④ frontend must list valid row t-new: ${front4.text}`,
 	).toBeTruthy();
 	expect(
 		!front4.text.includes(deletedId),
-		`态④ 前台仍不得列出 t-del：${front4.text}`,
+		`State ④ frontend must still not list t-del: ${front4.text}`,
 	).toBeTruthy();
 	const legacyFaults = front4.warnings.filter((message) =>
 		message.includes("assigned-tasks.json"),
 	);
 	expect(
 		legacyFaults.length === 1 &&
-			expectDefined(legacyFaults[0], "前置：legacyFaults[0] 必须存在").includes(
-				"t-bad",
-			),
-		`态④ 前台对旧包非法行必须点名且只告警一次：${JSON.stringify(front4.warnings)}`,
+			expectDefined(
+				legacyFaults[0],
+				"Precondition: legacyFaults[0] must exist",
+			).includes("t-bad"),
+		`State ④ frontend must name old package invalid row and warn only once: ${JSON.stringify(front4.warnings)}`,
 	).toBeTruthy();
 	const rack4 = rackView();
 	expect(
 		rack4.includes(newId),
-		`态④ rack 必须列出有效行 t-new：${rack4}`,
+		`State ④ rack must list valid row t-new: ${rack4}`,
 	).toBeTruthy();
 	expect(
 		!rack4.includes(deletedId),
-		`态④ rack 仍不得复活 t-del：${rack4}`,
+		`State ④ rack must still not resurrect t-del: ${rack4}`,
 	).toBeTruthy();
 	expect(
 		rack4.includes("could not be fully merged") && rack4.includes("t-bad"),
-		`态④ rack 侧仍须给旧包非法行诊断：${rack4}`,
+		`State ④ rack side must still give old package invalid row diagnostic: ${rack4}`,
 	).toBeTruthy();
 
 	// ---- Read after the write side (simulating a restart): after the foreground persists (including the migrated list) the same legacy package is put back by hand,
 	// and both the restarted foreground and the rack must "not revive t-del, not lose the just-migrated t-new".
 	const mutation = front4.rt.taskStore.mutate((tasks, markDirty) => {
 		const live = tasks.get(liveId);
-		if (live) live.title = "写侧改动";
+		if (live) live.title = "Write-side change";
 		markDirty();
 	});
 	expect(
 		mutation.applied,
-		`态④ 写侧必须落盘成功：${JSON.stringify(mutation)}`,
+		`State ④ write side must persist successfully: ${JSON.stringify(mutation)}`,
 	).toBe(true);
 	const written = JSON.parse(readFileSync(fixture.paths.tasks, "utf8"));
 	expect(
 		Array.isArray(written.legacyMigrated) &&
 			written.legacyMigrated.includes(deletedId),
-		`写侧必须把有证据的已删单 t-del 落进名单（t-new 没有迁移证据不得盖章）：${JSON.stringify(written.legacyMigrated)}`,
+		`the write side must put the evidenced deleted task t-del into the roster (t-new has no migration evidence and must not be stamped): ${JSON.stringify(written.legacyMigrated)}`,
 	).toBeTruthy();
 	expect(
 		Array.isArray(written.legacyUnverified) &&
 			written.legacyUnverified.includes(newId),
-		`没有迁移证据的 t-new 必须记进无凭据名单：${JSON.stringify(written.legacyUnverified)}`,
+		`t-new without migration evidence must be recorded in the unverified list: ${JSON.stringify(written.legacyUnverified)}`,
 	).toBeTruthy();
 	expect(
 		!written.legacyMigrated?.includes(newId),
-		`无凭据孤儿不得进已迁移名单：${JSON.stringify(written.legacyMigrated)}`,
+		`Orphan without evidence must not enter migrated list: ${JSON.stringify(written.legacyMigrated)}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front4);
 
@@ -249,166 +267,187 @@ it("task-ledger-persist/F8-旧包权威边界四态：A 已删 / 旧包被修复
 		fixture.paths.assignedTasks,
 		snapshotLegacyPackage([
 			...legacyPair,
-			{ taskId: newId, target: "w1", state: "active", text: "未迁入新行" },
+			{
+				taskId: newId,
+				target: "w1",
+				state: "active",
+				text: "Not migrated into new row",
+			},
 		]),
 		"utf8",
 	);
 	const front5 = await openSnapshotFront(fixture.dir, "sess-auth-5");
 	expect(
 		!front5.text.includes(deletedId),
-		`重启后前台不得复活 t-del：${front5.text}`,
+		`foreground must not revive t-del after restart: ${front5.text}`,
 	).toBeTruthy();
 	expect(
 		front5.text.includes(newId),
-		`重启后前台不得丢掉 t-new：${front5.text}`,
+		`foreground must not lose t-new after restart: ${front5.text}`,
 	).toBeTruthy();
 	const rack5 = rackView();
 	expect(
 		!rack5.includes(deletedId),
-		`重启后 rack 不得复活 t-del：${rack5}`,
+		`Rack must not revive t-del after restart: ${rack5}`,
 	).toBeTruthy();
 	expect(
 		rack5.includes(newId),
-		`重启后 rack 不得丢掉 t-new：${rack5}`,
+		`Rack must not lose t-new after restart: ${rack5}`,
 	).toBeTruthy();
 	await stopSnapshotFront(front5);
 });
-it("task-ledger-persist/G1-v1 主快照带合法 state（active/queued/pending_review）：两侧必须同口径照旧保留，不得被归一成 active", async () => {
+it("task-ledger-persist/G1-v1 main snapshot with legal state (active/queued/pending_review): both sides must preserve as-is with same criteria; must not normalize to active", async () => {
 	const side = await readLedgerOnBothSides("v1-legal-states", {
 		tasksText: snapshotV1Ledger([
-			{ taskId: "t-v1-active", target: "w1", state: "active", text: "在跑" },
-			{ taskId: "t-v1-queued", target: "w1", state: "queued", text: "排队" },
+			{ taskId: "t-v1-active", target: "w1", state: "active", text: "Running" },
+			{ taskId: "t-v1-queued", target: "w1", state: "queued", text: "Queued" },
 			{
 				taskId: "t-v1-review",
 				target: "w1",
 				state: "pending_review",
-				text: "待验收",
+				text: "Pending acceptance",
 			},
 		]),
 	});
 	expect(
 		!side.rackText.startsWith(side.prefix),
-		`G1 v1 合法 state 不得报坏：${side.rackText}`,
+		`G1 valid v1 state must not be reported as broken: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes("- t-v1-queued [queued]"),
-		`G1 rack 必须照旧保留 queued：${side.rackText}`,
+		`G1 rack must still keep queued: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes("- t-v1-review [pending_review]"),
-		`G1 rack 必须照旧保留 pending_review：${side.rackText}`,
+		`G1 rack must retain pending_review as before: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.warnings.every((message) => !message.includes("tasks.json")),
-		`G1 合法 v1 快照不得有诊断告警：${JSON.stringify(side.warnings)}`,
+		`G1 valid v1 snapshot must have no diagnostic warnings: ${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
 	expect(
 		side.warnings.length,
-		`G1 合法 v1 快照不得有告警：${JSON.stringify(side.warnings)}`,
+		`G1 valid v1 snapshot must have no warnings: ${JSON.stringify(side.warnings)}`,
 	).toBe(0);
 	// Foreground: a v1 snapshot's queued / pending_review must appear exactly as the rack sees it (never lifted to active).
 	expect(
 		firstText(side.bossRes.content).includes("t-v1-queued") &&
 			firstText(side.bossRes.content).includes("[queued]"),
-		`G1 前台必须照旧保留 queued：[${firstText(side.bossRes.content)}]`,
+		`G1 frontend must still keep queued: [${firstText(side.bossRes.content)}]`,
 	).toBeTruthy();
 	expect(
 		firstText(side.bossRes.content).includes("t-v1-review") &&
 			firstText(side.bossRes.content).includes("[pending_review]"),
-		`G1 前台必须照旧保留 pending_review：[${firstText(side.bossRes.content)}]`,
+		`G1 frontend must still keep pending_review: [${firstText(side.bossRes.content)}]`,
 	).toBeTruthy();
 	expect(
 		side.bossRes.isError,
-		`G1 前台不得报坏：${JSON.stringify(side.bossRes)}`,
+		`G1 frontend must not report broken: ${JSON.stringify(side.bossRes)}`,
 	).not.toBe(true);
 });
-it("task-ledger-persist/G2-v1 主快照单条 state 非法：按迁移兼容逐行容错（跳过该行 + 一次诊断），不得整份报坏、不得把该行当 active", async () => {
+it("task-ledger-persist/G2-v1 main snapshot single record invalid state: per-row tolerance for migration compatibility (skip row + one diagnostic); must not report entire ledger corrupt, must not treat row as active", async () => {
 	const side = await readLedgerOnBothSides("v1-bad-state", {
 		tasksText: snapshotV1Ledger([
-			{ taskId: "t-v1-good", target: "w1", state: "active", text: "好的行" },
-			{ taskId: "t-v1-bad", target: "w1", state: "donee", text: "手改坏状态" },
-			{ taskId: "t-v1-num", target: "w1", state: 3, text: "状态写成数字" },
+			{ taskId: "t-v1-good", target: "w1", state: "active", text: "Good row" },
+			{
+				taskId: "t-v1-bad",
+				target: "w1",
+				state: "donee",
+				text: "Manually corrupted status",
+			},
+			{
+				taskId: "t-v1-num",
+				target: "w1",
+				state: 3,
+				text: "Status written as a number",
+			},
 		]),
 	});
 	expect(
 		!side.rackText.startsWith(side.prefix),
-		`G2 v1 单条非法 state 不得整份报坏：${side.rackText}`,
+		`G2 v1 single invalid state must not report the whole file as broken: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes("- t-v1-good [active]"),
-		`G2 rack 必须照常列出合法行：${side.rackText}`,
+		`G2 rack must still list valid rows: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		!side.rackText.includes("- t-v1-bad ["),
-		`G2 rack 不得把非法 state 行当 active 列出：${side.rackText}`,
+		`G2 rack must not list invalid state rows as active: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		!side.rackText.includes("- t-v1-num ["),
-		`G2 rack 不得把非字符串 state 行列出：${side.rackText}`,
+		`G2 rack must not list non-string state rows: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes("2 record(s)") &&
 			side.rackText.includes("t-v1-bad") &&
 			side.rackText.includes("t-v1-num"),
-		`G2 rack 诊断必须一条点名两条非法行：${side.rackText}`,
+		`G2 rack diagnostics must name two invalid rows in one entry: ${side.rackText}`,
 	).toBeTruthy();
 	const faults = side.warnings.filter((message) =>
 		message.includes("tasks.json"),
 	);
 	expect(
 		faults.length === 1 &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes(
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
 				"t-v1-bad",
 			) &&
-			expectDefined(faults[0], "前置：faults[0] 必须存在").includes("t-v1-num"),
-		`G2 前台必须点名两条非法行且只告警一次：${JSON.stringify(side.warnings)}`,
+			expectDefined(faults[0], "Precondition: faults[0] must exist").includes(
+				"t-v1-num",
+			),
+		`G2 frontend must name two invalid rows and warn only once: ${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
 	expect(
 		side.bossRes.isError,
-		`G2 前台不得整份报坏：${JSON.stringify(side.bossRes)}`,
+		`G2 frontend must not report the whole file as broken: ${JSON.stringify(side.bossRes)}`,
 	).not.toBe(true);
 	expect(
 		firstText(side.bossRes.content).includes("t-v1-good"),
-		`G2 前台必须列出合法行：${firstText(side.bossRes.content)}`,
+		`G2 frontend must list valid rows: ${firstText(side.bossRes.content)}`,
 	).toBeTruthy();
 	expect(
 		!firstText(side.bossRes.content).includes("t-v1-bad") &&
 			!firstText(side.bossRes.content).includes("t-v1-num"),
-		`G2 前台不得列出非法 state 行：${firstText(side.bossRes.content)}`,
+		`G2 frontend must not list invalid state rows: ${firstText(side.bossRes.content)}`,
 	).toBeTruthy();
 });
-it("task-ledger-persist/G3-v1 主快照缺省 state：两侧都归一为 active 且可见", async () => {
+it("task-ledger-persist/G3-v1 main snapshot missing state: both sides normalize to active and visible", async () => {
 	const side = await readLedgerOnBothSides("v1-missing-state", {
 		tasksText: snapshotV1Ledger([
-			{ taskId: "t-v1-nostate", target: "w1", text: "旧快照没有 state" },
+			{
+				taskId: "t-v1-nostate",
+				target: "w1",
+				text: "Old snapshot has no state",
+			},
 		]),
 	});
 	expect(
 		!side.rackText.startsWith(side.prefix),
-		`G3 v1 缺省 state 不得报坏：${side.rackText}`,
+		`G3 v1 missing state must not be reported as broken: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes("- t-v1-nostate [active]"),
-		`G3 rack 必须归一为 active：${side.rackText}`,
+		`G3 rack must normalize to active: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.bossRes.isError,
-		`G3 前台不得报坏：${JSON.stringify(side.bossRes)}`,
+		`G3 frontend must not report broken: ${JSON.stringify(side.bossRes)}`,
 	).not.toBe(true);
 	expect(
 		firstText(side.bossRes.content).includes("t-v1-nostate"),
-		`G3 前台必须列出该行：${firstText(side.bossRes.content)}`,
+		`G3 frontend must list that row: ${firstText(side.bossRes.content)}`,
 	).toBeTruthy();
 	expect(
 		side.warnings.length,
-		`G3 缺省 state 属兼容，不得告警：${JSON.stringify(side.warnings)}`,
+		`G3 missing state is compatible, must not warn: ${JSON.stringify(side.warnings)}`,
 	).toBe(0);
 });
 // ---------------------------------------------------------------- F9/F9b: assertions on both sides for review P2 (foreground `settledTaskIds` + rack mirror)
 
 // Review P2 (owned by Xiao Xi: `settledTaskIds` prevents resurrection on the read side; this case adds the rack mirror and a post-write re-read): assertions independent of the implementer's M9 cases.
 // This case is red at baseline 3933738 (both sides list `t-closed` again) and green on P2 (1ab6111 + rack mirror).
-it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时，结单/停活历史里的旧包残留首读不得复活，合法行照常迁入、主账本权威，写盘后再读两侧口径一致（前台+rack）", async () => {
+it("task-ledger-persist/F9-Review P2 headless upgrade: when v2 header lacks legacyMigrated, old package remnants in finish/stop history must not resurrect on first read; legal rows migrate as usual, main ledger authoritative; after write then read both sides consistent (frontend+rack)", async () => {
 	const fixture = freshProject("legacy-headless");
 	buildTeam(fixture);
 	const rackView = () =>
@@ -431,7 +470,7 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 				taskId: liveId,
 				target: "w1",
 				state: "active",
-				text: "在活工单",
+				text: "Active task exists",
 				createdAt: liveAt,
 			},
 		]),
@@ -444,35 +483,35 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 				taskId: closedId,
 				target: "w1",
 				state: "active",
-				text: "已结单工单的旧包残留",
+				text: "Old package residue of a closed task",
 				createdAt: closedAt,
 			},
 			{
 				taskId: stoppedId,
 				target: "w1",
 				state: "active",
-				text: "已停活工单的旧包残留",
+				text: "Old package residue of a stopped task",
 				createdAt: stoppedAt,
 			},
 			{
 				taskId: liveId,
 				target: "w1",
 				state: "active",
-				text: "旧包副本",
+				text: "Old package copy",
 				createdAt: liveAt,
 			},
 			{
 				taskId: legitId,
 				target: "w1",
 				state: "active",
-				text: "从未迁入过的合法新行",
+				text: "A legitimate new row that was never migrated",
 				createdAt: legitAt,
 			},
 			{
 				taskId: noCreatedId,
 				target: "w1",
 				state: "active",
-				text: "缺 createdAt 的戳",
+				text: "stamp missing createdAt",
 			},
 		]),
 		"utf8",
@@ -481,7 +520,7 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 	// plus `t-legit`'s `outcome:"active"` and `t-nocreated`'s row missing outcome (non-terminal/malformed, no evidence).
 	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
 	const historyLine = (rec: Record<string, unknown>) =>
-		`${JSON.stringify({ version: 1, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "阿岩", department: "修复部", text: "", durationMs: 1, closedBy: "boss", closedByLabel: "boss", ...rec })}\n`;
+		`${JSON.stringify({ version: 1, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "Ayan", department: "Repair Dept", text: "", durationMs: 1, closedBy: "boss", closedByLabel: "boss", ...rec })}\n`;
 	writeFileSync(
 		fixture.paths.taskHistory,
 		historyLine({
@@ -519,21 +558,21 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 			for (const id of [closedId, stoppedId]) {
 				expect(
 					!front.text.includes(id),
-					`${label}前台不得复活历史已结单/停活的 ${id}：${front.text}`,
+					`${label}frontend must not revive historically finished/stopped ${id}: ${front.text}`,
 				).toBeTruthy();
 				expect(
 					!rackView().includes(id),
-					`${label}rack 不得复活历史已结单/停活的 ${id}：${rackView()}`,
+					`${label}rack must not revive historically finished/stopped ${id}: ${rackView()}`,
 				).toBeTruthy();
 			}
 			for (const id of [liveId, legitId, noCreatedId]) {
 				expect(
 					front.text.includes(id),
-					`${label}前台不得隐藏合法行 ${id}：${front.text}`,
+					`${label}frontend must not hide valid row ${id}: ${front.text}`,
 				).toBeTruthy();
 				expect(
 					rackView().includes(id),
-					`${label}rack 不得隐藏合法行 ${id}：${rackView()}`,
+					`${label}rack must not hide valid row ${id}: ${rackView()}`,
 				).toBeTruthy();
 			}
 		} finally {
@@ -542,37 +581,37 @@ it("task-ledger-persist/F9-复核 P2 无头升级：v2 头无 legacyMigrated 时
 	};
 
 	// (c) First read, no foreground write has happened yet: neither side may revive.
-	await assertBothSides("sess-headless-1", "首读");
+	await assertBothSides("sess-headless-1", "First read");
 	// The read side only interprets, never deletes the package: the legacy bytes must stay verbatim for the write side to clean up in one go.
 	expect(
 		existsSync(fixture.paths.assignedTasks),
-		"首读不得删除保留的旧包",
+		"First read must not delete retained old package",
 	).toBeTruthy();
 	// (c) One foreground write (carrying read credentials) on the same snapshot, then read again: neither side revives, unmigrated rows still migrate and are recorded as migrated.
 	const store = new TaskStore(fixture.paths);
 	store.load();
 	store.mutate((tasks, markDirty) => {
 		const rec = tasks.get(liveId);
-		if (rec) rec.title = "写后复读";
+		if (rec) rec.title = "Re-read after write";
 		markDirty();
 	});
 	expect(
 		existsSync(fixture.paths.assignedTasks),
-		"旧包里还有没有迁移证据的合法旧行（t-legit/t-nocreated）时，旧包必须保留（唯一修复依据）",
+		"When the old package still has legitimate old rows without migration evidence (t-legit/t-nocreated), the old package must be kept (the only basis for repair)",
 	).toBeTruthy();
 	expect(
 		ledgerHeader(fixture.paths).legacyMigrated?.includes(closedId),
-		"写盘后已终结旧行必须记进已迁移名单",
+		"Terminated old rows must be recorded in the migrated list after persisting",
 	).toBeTruthy();
 	expect(
 		ledgerHeader(fixture.paths).legacyUnverified?.includes(legitId),
-		`无迁移证据的 t-legit 必须记进无凭据名单：${JSON.stringify(ledgerHeader(fixture.paths).legacyUnverified)}`,
+		`t-legit without migration evidence must be recorded in unverified list: ${JSON.stringify(ledgerHeader(fixture.paths).legacyUnverified)}`,
 	).toBeTruthy();
-	await assertBothSides("sess-headless-2", "写后");
+	await assertBothSides("sess-headless-2", "After write");
 });
-	// The 500-line compaction blind spot: once the settle record has been trimmed from history the read side has no recognizable evidence left — the only behaviour is "fall back to never-migrated, visible",
-	// neither hiding it nor deleting the package (losing work is worse than listing one extra row). P2's comment and implementation follow that rule, and this case locks it as the contract.
-it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压缩裁掉后两侧都退回可见，不隐去也不删旧包", async () => {
+// The 500-line compaction blind spot: once the settle record has been trimmed from history the read side has no recognizable evidence left — the only behaviour is "fall back to never-migrated, visible",
+// neither hiding it nor deleting the package (losing work is worse than listing one extra row). P2's comment and implementation follow that rule, and this case locks it as the contract.
+it("task-ledger-persist/F9b-Review P2 500-row compression blind spot: after finish records are compressed away, both sides revert to visible; neither hide nor delete old package", async () => {
 	const fixture = freshProject("legacy-trimmed");
 	buildTeam(fixture);
 	const trimmedId = "t-trimmed";
@@ -584,7 +623,7 @@ it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压�
 				taskId: trimmedId,
 				target: "w1",
 				state: "active",
-				text: "历史被裁掉的已结单残留",
+				text: "Finished-order residue whose history was trimmed away",
 				createdAt: 1_710_000_000_000,
 			},
 		]),
@@ -595,7 +634,7 @@ it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压�
 	const fillers = [];
 	for (let i = 0; i < 600; i += 1) {
 		fillers.push(
-			`${JSON.stringify({ version: 1, taskId: `t-filler-${i}`, assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "阿岩", department: "修复部", text: "", outcome: "done", createdAt: i, finishedAt: i + 1, durationMs: 1, closedBy: "boss", closedByLabel: "boss" })}\n`,
+			`${JSON.stringify({ version: 1, taskId: "t-filler-${i}", assigner: "boss", assignerLabel: "boss", target: "w1", targetLabel: "Ayan", department: "Repair Dept", text: "", outcome: "done", createdAt: i, finishedAt: i + 1, durationMs: 1, closedBy: "boss", closedByLabel: "boss" })}\n`,
 		);
 	}
 	writeFileSync(fixture.paths.taskHistory, fillers.join(""), "utf8");
@@ -604,23 +643,23 @@ it("task-ledger-persist/F9b-复核 P2 500 行压缩盲区：结单记录被压�
 	try {
 		expect(
 			front.text.includes(trimmedId),
-			`无证据时前台必须退回可见：${front.text}`,
+			`Frontend must fall back to visible when no evidence: ${front.text}`,
 		).toBeTruthy();
 		expect(
 			readMemberTasksFromDisk(fixture.paths.root, "w1", "worker").includes(
 				trimmedId,
 			),
-			"无证据时 rack 必须退回可见",
+			"Without evidence, rack must fall back to visible",
 		).toBeTruthy();
 	} finally {
 		await stopSnapshotFront(front);
 	}
 	expect(
 		existsSync(fixture.paths.assignedTasks),
-		"盲区路径不得删除旧包",
+		"The blind-spot path must not delete the old package",
 	).toBeTruthy();
 });
-it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.mutate 插入 8 行、父进程同时读改自己的行，盘上三条前缀全在、无覆盖写、无复活", async () => {
+it("task-ledger-persist/S1-True multi-process concurrent write: 3 processes each TaskStore.mutate insert 8 rows, parent process simultaneously reads and modifies its own rows; all three prefixes on disk, no overwrite, no resurrection", async () => {
 	const fixture = freshProject("cross-process-mutate");
 	buildTeam(fixture);
 	const paths = fixture.paths;
@@ -632,7 +671,7 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "父进程的基线工单",
+			text: "Parent process's baseline order",
 			state: "active",
 			reportPath: reportFile(paths, baseId),
 			createdAt: 1000,
@@ -651,7 +690,10 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 				fixture.dir,
 				prefix,
 				String(count),
-				expectDefined(doneFiles[index], "前置：done 文件路径必须存在"),
+				expectDefined(
+					doneFiles[index],
+					"Precondition: done file path must exist",
+				),
 			],
 			cwd: fixture.dir,
 		});
@@ -664,7 +706,7 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 	for (let round = 0; round < 12; round += 1) {
 		store.mutate((tasks, markDirty) => {
 			const rec = tasks.get(baseId);
-			if (rec) rec.title = `父进程第 ${round} 轮`;
+			if (rec) rec.title = `Parent process round ${round}`;
 			markDirty();
 		});
 		await new Promise((resolve) => setTimeout(resolve, 3));
@@ -676,12 +718,15 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 	])) as (number | string)[] | "timeout";
 	if (exits === "timeout") {
 		for (const entry of children) entry.child.kill("SIGKILL");
-		expect(false, "子进程 40s 内未退出（锁重试卡死或子进程泄漏）").toBeTruthy();
+		expect(
+			false,
+			"Child process did not exit within 40s (lock retry stuck or child process leaked)",
+		).toBeTruthy();
 	}
 	const exitCodes: (number | string)[] = exits === "timeout" ? [] : exits;
 	expect(
 		exitCodes.every((code) => code === 0),
-		`子进程必须全部成功退出：${JSON.stringify(exitCodes)}`,
+		`All child processes must exit successfully: ${JSON.stringify(exitCodes)}`,
 	).toBeTruthy();
 	const final = readTaskLedger(paths);
 	for (const prefix of prefixes) {
@@ -690,16 +735,19 @@ it("task-ledger-persist/S1-真多进程并发写：3 个进程各自 TaskStore.m
 		);
 		expect(
 			rows.length,
-			`子进程 ${prefix} 的 ${count} 行必须一行不丢：${JSON.stringify(rows)}`,
+			`The ${count} lines from child process ${prefix} must not lose a single line: ${JSON.stringify(rows)}`,
 		).toBe(count);
 	}
-	expect(final.has(baseId), "父进程那一行不得被子进程覆盖掉").toBeTruthy();
+	expect(
+		final.has(baseId),
+		"Parent process's row must not be overwritten by the child process",
+	).toBeTruthy();
 	expect(
 		final.size,
-		`盘上只能有 ${count * prefixes.length + 1} 行：${final.size}`,
+		`There must be only ${count * prefixes.length + 1} lines on disk: ${final.size}`,
 	).toBe(count * prefixes.length + 1);
 });
-it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已起跑的 run", async () => {
+it("task-ledger-persist/L1-Unstarted old submit must not mistakenly clear new round queue or already-started run", async () => {
 	const fixture = freshProject("ledger-settle-unstarted-guard");
 	buildTeam(fixture);
 	const taskId = "t-20261208010000-unstarted-guard";
@@ -710,13 +758,13 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "新一轮排队中",
+			text: "In a new queuing round",
 			state: "active",
 			reportPath,
 			createdAt: 1,
 			generation: 1,
 			reportedDone: true,
-			lastReportText: "旧轮交卷",
+			lastReportText: "Old round submission",
 			run: {
 				sessionId: "sess-unstarted-guard",
 				sender: "boss",
@@ -737,7 +785,7 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: "旧排队轮",
+		text: "Old queuing round",
 		generation: 1,
 		acceptedAt: 100,
 		cancellation: new AbortController(),
@@ -746,7 +794,7 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: "新排队轮",
+		text: "New queuing round",
 		generation: 1,
 		acceptedAt: 200,
 		cancellation: new AbortController(),
@@ -763,7 +811,7 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 		const afterQueued = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			afterQueued?.run?.acceptedAt,
-			`旧未起跑轮结算不得清掉同名工单新排队轮的 run：${JSON.stringify(afterQueued?.run)}`,
+			`Legacy not-started round settle must not clear the run of a same-name task's new queued round: ${JSON.stringify(afterQueued?.run)}`,
 		).toBe(200);
 
 		// If the new round has already started (run.started written), an old unstarted round certainly must not clear it.
@@ -783,14 +831,14 @@ it("task-ledger-persist/L1-未起跑旧交卷不得误清新一轮排队或已�
 		const afterStarted = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			afterStarted?.run?.started?.at,
-			`旧未起跑轮结算不得清掉已起跑新一轮的 run：${JSON.stringify(afterStarted?.run)}`,
+			`Legacy not-started round settle must not clear the run of a started new round: ${JSON.stringify(afterStarted?.run)}`,
 		).toBe(300);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/L2-reconcilePublishedRuns 不得把未报完或他会话的在途任务提前推成 pending_review", async () => {
+it("task-ledger-persist/L2-reconcilePublishedRuns must not prematurely push unfinished or other-session in-flight tasks to pending_review", async () => {
 	const fixture = freshProject("ledger-reconcile-guard");
 	buildTeam(fixture);
 	const tUnreported = "t-20261208010001-unreported";
@@ -804,7 +852,7 @@ it("task-ledger-persist/L2-reconcilePublishedRuns 不得把未报完或他会话
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "尚未 report(done) 的在途单",
+			text: "In-flight orders that have not yet report(done)",
 			state: "active",
 			reportPath: r1,
 			createdAt: 1,
@@ -823,7 +871,7 @@ it("task-ledger-persist/L2-reconcilePublishedRuns 不得把未报完或他会话
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "另一会话正在收尾的单",
+			text: "Order being settled by another session",
 			state: "active",
 			reportPath: r2,
 			createdAt: 1,
@@ -855,19 +903,19 @@ it("task-ledger-persist/L2-reconcilePublishedRuns 不得把未报完或他会话
 		expect(
 			after.get(tUnreported)?.state === "active" &&
 				Boolean(after.get(tUnreported)?.run),
-			`未 reportedDone 的行不得被提前推成 pending_review 或清 run：${JSON.stringify(after.get(tUnreported))}`,
+			`Row not reportedDone must not be prematurely pushed to pending_review or have run cleared: ${JSON.stringify(after.get(tUnreported))}`,
 		).toBeTruthy();
 		expect(
 			after.get(tOtherSession)?.state === "active" &&
 				after.get(tOtherSession)?.run?.sessionId === "sess-b",
-			`另一会话的 run 不得被本会话 resumeTasks 越权清空：${JSON.stringify(after.get(tOtherSession))}`,
+			`Another session's run must not be cleared by this session's resumeTasks: ${JSON.stringify(after.get(tOtherSession))}`,
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/L3-update_task 返工落地后账本读坏：识别 TaskStore.readFault 并回报「账本重读失败」", async () => {
+it('task-ledger-persist/L3-After update_task rework lands, ledger read corrupt: recognize TaskStore.readFault and report "ledger re-read failed"', async () => {
 	const fixture = freshProject("ledger-update-reload-fault");
 	buildTeam(fixture);
 	const taskId = "t-20261208010003-reload-fault";
@@ -877,7 +925,7 @@ it("task-ledger-persist/L3-update_task 返工落地后账本读坏：识别 Task
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
-			text: "待验收旧契约",
+			text: "Pending acceptance old contract",
 			state: "pending_review",
 			reportPath: reportFile(fixture.paths, taskId),
 			createdAt: 1,
@@ -902,17 +950,19 @@ it("task-ledger-persist/L3-update_task 返工落地后账本读坏：识别 Task
 		return res;
 	};
 	try {
-		const updated = await rt.updateTask("boss", taskId, { goal: "修订后契约" });
+		const updated = await rt.updateTask("boss", taskId, {
+			goal: "Revised contract",
+		});
 		expect(
 			updated.ok && updated.message.includes("ledger re-read failed"),
-			`返工后账本损坏必须显式回报账本重读失败：${JSON.stringify(updated)}`,
+			`Ledger corruption after rework must explicitly report ledger reread failure: ${JSON.stringify(updated)}`,
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/L4-成员状态块在账本损坏时只标 ledger=corrupt，不附带陈旧的 queued/review 计数", async () => {
+it("task-ledger-persist/L4-Member status block when ledger corrupt only marks ledger=corrupt, no stale queued/review counts", async () => {
 	const fixture = freshProject("member-state-corrupt-header");
 	buildTeam(fixture);
 	const team = loadTeam(fixture.paths);
@@ -925,14 +975,14 @@ it("task-ledger-persist/L4-成员状态块在账本损坏时只标 ledger=corrup
 				taskId: "t-stale-queued",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "排队任务",
+				text: "Queued task",
 				state: "queued",
 			},
 			{
 				taskId: "t-stale-review",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "待验收任务",
+				text: "Pending acceptance task",
 				state: "pending_review",
 			},
 		],
@@ -942,10 +992,10 @@ it("task-ledger-persist/L4-成员状态块在账本损坏时只标 ledger=corrup
 	const header = res.state.split("\n")[0] ?? "";
 	expect(
 		header.includes("ledger=corrupt"),
-		`账本损坏必须标 ledger=corrupt：${header}`,
+		`Ledger corruption must mark ledger=corrupt: ${header}`,
 	).toBeTruthy();
 	expect(
 		!header.includes("queued=") && !header.includes("review="),
-		`账本损坏时头行不得继续带陈旧 queued/review 计数：${header}`,
+		`Header must not keep stale queued/review counts when ledger is corrupt: ${header}`,
 	).toBeTruthy();
 });

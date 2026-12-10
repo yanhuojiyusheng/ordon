@@ -183,14 +183,17 @@ export function tasksInternals(tasks: TaskController): TaskControllerInternals {
 /** The ledger row's `run` snapshot: every case's precondition requires it, so a missing one means a broken fixture. */
 export function runOf(
 	row: UnifiedTaskRecord,
-	why = "账本行必须带 run 快照",
+	why = "The ledger line must carry the run snapshot",
 ): TaskRunSnapshot {
 	return expectDefined(row.run, why);
 }
 
 /** Roster members (used to narrow when names are hard-coded, so no site repeats the precondition assertion). */
 export function memberOf(team: Team, name: string): Member {
-	return expectDefined(team.members[name], `前置：${name} 必须在册`);
+	return expectDefined(
+		team.members[name],
+		`Precondition: ${name} must be on roster`,
+	);
 }
 
 /** Success-branch narrowing: `ok:false` throws outright, so assertions can read `taskId`/`state`/`reactivated`/`outcome`. */
@@ -223,7 +226,7 @@ export function reloadRow(
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: `${taskId} 的任务正文`,
+		text: `Task body for ${taskId}`,
 		cancellation: new AbortController(),
 		...overrides,
 	});
@@ -231,7 +234,7 @@ export function reloadRow(
 }
 
 /** The two return shapes used when overriding `runTask` (a failed `TaskOutcome` carries an empty text too). */
-export function doneOutcome(text = "完成"): TaskOutcome {
+export function doneOutcome(text = "Done"): TaskOutcome {
 	return { status: "done", text };
 }
 
@@ -258,14 +261,17 @@ export function queuedTaskOf(
 export function mustGet<V>(
 	map: ReadonlyMap<string, V>,
 	key: string,
-	why = "前置：映射里必须有这一行",
+	why = "Precondition: this row must be in the map",
 ): V {
 	return expectDefined(map.get(key), why);
 }
 
 /** The success branch of a disk read (`DiskLedgerRead` is a discriminated union; the failure state has no tasks). */
 export function diskTasks(read: DiskLedgerRead): readonly DiskTaskRecord[] {
-	if (!read.ok) throw new Error(`前置：读盘必须成功，实际失败：${read.reason}`);
+	if (!read.ok)
+		throw new Error(
+			`Precondition: disk read must succeed, actually failed: ${read.reason}`,
+		);
 	return read.tasks;
 }
 
@@ -360,9 +366,19 @@ export function buildTeam({
 	team,
 }: Pick<LedgerFixture, "paths" | "team">): void {
 	hireMembers(team, paths, [
-		{ name: "m_fix", codename: "老周", role: "manager", department: "修复部" },
-		{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" },
-		{ name: "w2", codename: "阿青", role: "worker", department: "修复部" },
+		{
+			name: "m_fix",
+			codename: "Lao Zhou",
+			role: "manager",
+			department: "Fix section",
+		},
+		{ name: "w1", codename: "Ayan", role: "worker", department: "Fix section" },
+		{
+			name: "w2",
+			codename: "Aqing",
+			role: "worker",
+			department: "Fix section",
+		},
 	]);
 	saveTeam(paths, team);
 }
@@ -414,7 +430,9 @@ export async function failureOf(
 	} catch (caught) {
 		return asError(caught);
 	}
-	throw new Error(`${label}：预期抛错，实际成功返回`);
+	throw new Error(
+		`${label}: expected to throw, actually returned successfully`,
+	);
 }
 
 /** The synchronous twin of `failureOf`: same criterion for the places `await` does not fit (fails when nothing is thrown). */
@@ -427,7 +445,9 @@ export function failureOfSync(
 	} catch (caught) {
 		return asError(caught);
 	}
-	throw new Error(`${label}：预期抛错，实际成功返回`);
+	throw new Error(
+		`${label}: expected to throw, actually returned successfully`,
+	);
 }
 
 /** The smallest discriminable `TaskRunSnapshot` (sender/generation/acceptedAt are the three required fields). */
@@ -448,7 +468,7 @@ export function ledgerRecord(
 		target: "w1",
 		assigner: "boss",
 		assignerLabel: "boss",
-		text: `${taskId} 的任务正文`,
+		text: `Task body for ${taskId}`,
 		state: "active",
 		...overrides,
 	});
@@ -538,7 +558,7 @@ function freshGitRepo(tag: string): string {
 	]) {
 		const outcome: GitOutcome = git(dir, args ?? []);
 		if (!outcome.ok)
-			throw new Error(`git ${args?.join(" ")} 失败：${outcome.stderr}`);
+			throw new Error(`git ${args?.join(" ")} failed: ${outcome.stderr}`);
 	}
 	return dir;
 }
@@ -551,7 +571,7 @@ export function stubPool(raw: StewardRuntime | RuntimeInternals): void {
 	runtime.pool.say = async () => {};
 	runtime.pool.insert = async () => "";
 	runtime.pool.setContext = async () => {};
-	runtime.pool.runTask = async () => ({ status: "done", text: "完成" });
+	runtime.pool.runTask = async () => ({ status: "done", text: "Done" });
 }
 
 // ---------------------------------------------------------------- cross-process lock
@@ -643,7 +663,7 @@ export function assertTalkDelivered(
 	const count = inserts.length + prompts.length;
 	expect(
 		count,
-		`${label}：正文必须恰好投递一次（insert=${JSON.stringify(inserts.map((i) => i.name))}，prompts=${prompts.length}）`,
+		`${label}: body must be delivered exactly once (insert=${JSON.stringify(inserts.map((i) => i.name))}, prompts=${prompts.length})`,
 	).toBe(1);
 }
 
@@ -659,45 +679,49 @@ export function assertUnregisteredDone(
 	].filter((t) => t.includes("[report/done"));
 	expect(
 		delivered.length,
-		`done 回执必须恰好一条：${JSON.stringify(delivered)}`,
+		`there must be exactly one done receipt: ${JSON.stringify(delivered)}`,
 	).toBe(1);
 	const text = delivered[0] ?? "";
-	expect(text.includes("[report/done"), `仍走 done 头：${text}`).toBeTruthy();
+	expect(
+		text.includes("[report/done"),
+		`still uses the done header: ${text}`,
+	).toBeTruthy();
 	expect(
 		!text.includes("submitted for acceptance"),
-		`未登记时不得宣称「提交验收」：${text}`,
+		`When unregistered, must not claim "submit for acceptance": ${text}`,
 	).toBeTruthy();
 	expect(
 		text.includes("delivery unregistered · not settled"),
-		`header 必须三态化：${text}`,
+		`header must be tri-state: ${text}`,
 	).toBeTruthy();
 	expect(
 		text.includes("reason=no-op"),
-		`说明里必须标明 reason=no-op：${text}`,
+		`The description must indicate reason=no-op: ${text}`,
 	).toBeTruthy();
 	expect(
 		text.includes("body is only the delivery content"),
-		`必须声明正文仅为交付内容：${text}`,
+		`Must declare body is delivery content only: ${text}`,
 	).toBeTruthy();
 	expect(
 		!text.includes("finish_task({ taskId:"),
-		`未登记时不得出现 doneHint：${text}`,
+		`When unregistered, doneHint must not appear: ${text}`,
 	).toBeTruthy();
 	if (extraText !== undefined) {
 		expect(
 			text.includes(extraText),
-			`正文必须含 ${extraText}：${text}`,
+			`Body must contain ${extraText}: ${text}`,
 		).toBeTruthy();
 	}
 	expect(
 		observations.warnings.length,
-		`必须至少一条告警：${JSON.stringify(observations.warnings)}`,
+		`Must have at least one warning: ${JSON.stringify(observations.warnings)}`,
 	).toBeGreaterThanOrEqual(1);
 	expect(
 		observations.warnings.some(
-			(w) => w.includes("the ledger row is gone") || w.includes("ownership changed"),
+			(w) =>
+				w.includes("the ledger row is gone") || w.includes("ownership changed"),
 		),
-		`no-op 告警必须点名成因：${JSON.stringify(observations.warnings)}`,
+		`no-op warning must name the cause: ${JSON.stringify(observations.warnings)}`,
 	).toBeTruthy();
 	return text;
 }
@@ -711,7 +735,7 @@ export function assertNotSettled(observations: DeliveryObservations): void {
 	const settles = opts.filter((o) => o.settlesTask === true);
 	expect(
 		observations.announced.length === 0 || settles.length === 0,
-		`未登记时 settlesTask 不得为 true：${JSON.stringify(opts)}`,
+		`When unregistered, settlesTask must not be true: ${JSON.stringify(opts)}`,
 	).toBeTruthy();
 }
 
@@ -737,7 +761,7 @@ export function noopRow(
 		assigner,
 		assignerLabel: assigner,
 		...(department ? { assignerDepartment: department } : {}),
-		text: "no-op 回执",
+		text: "no-op receipt",
 		state: "active",
 		reportPath: reportFile(paths, taskId),
 		createdAt: 1,
@@ -787,7 +811,7 @@ export function liveRoundPending(
 		taskId,
 		target: "w1",
 		assigner: "boss",
-		text: "正文",
+		text: "Body",
 		...(generation === undefined ? {} : { generation }),
 		cancellation: new AbortController(),
 		...(prompt ? { reworkPrompt: prompt } : {}),
@@ -856,40 +880,46 @@ export async function parkCompletedAAndBusyB(
 			dir: rt.pool.memberDir(name),
 			state: readTaskLedger(fixture.paths).get(taskId)?.state,
 		});
-		if (runIndex === 1) return { status: "done", text: "A 首轮完成" };
+		if (runIndex === 1)
+			return { status: "done", text: "A first round complete" };
 		if (runIndex === 2) {
 			bEntered.resolve();
 			await bGate.promise;
-			return { status: "done", text: "B 完成" };
+			return { status: "done", text: "B complete" };
 		}
 		aEntered.resolve();
-		return { status: "done", text: "A 返工完成" };
+		return { status: "done", text: "A rework complete" };
 	};
-	const createdA = await rt.insert("w1", "任务 A：首轮正文", {
+	const createdA = await rt.insert("w1", "Task A: first-round body", {
 		taskId: aId,
 		isolate: true,
 	});
-	expect(createdA.taskId, `前置：A 建单成功：${JSON.stringify(createdA)}`).toBe(
-		aId,
-	);
+	expect(
+		createdA.taskId,
+		`Precondition: A task creation succeeds: ${JSON.stringify(createdA)}`,
+	).toBe(aId);
 	await rt.settlePending(5000);
-	const wtA = expectDefined(rt.worktreeOf(aId), "前置：A 必须保留原 worktree");
+	const wtA = expectDefined(
+		rt.worktreeOf(aId),
+		"Precondition: A must retain the original worktree",
+	);
 	expect(
 		wtA && readTaskLedger(fixture.paths).get(aId)?.state === "pending_review",
-		"前置：A 必须已交卷待验收并保留原 worktree",
+		"Precondition: A must have submitted report awaiting acceptance and retain the original worktree",
 	).toBeTruthy();
-	const createdB = await rt.insert("w1", "任务 B：占用同一成员", {
+	const createdB = await rt.insert("w1", "Task B: occupies the same member", {
 		taskId: bId,
 		isolate: true,
 	});
-	expect(createdB.taskId, `前置：B 建单成功：${JSON.stringify(createdB)}`).toBe(
-		bId,
-	);
+	expect(
+		createdB.taskId,
+		`Precondition: B task creation succeeds: ${JSON.stringify(createdB)}`,
+	).toBe(bId);
 	await bEntered.promise;
 	const wtB = rt.worktreeOf(bId);
 	expect(
 		wtB && rt.pool.memberDir("w1") === wtB.path,
-		`前置：成员必须已在 B 的 worktree 里执行（memberDir=${rt.pool.memberDir("w1")}）`,
+		`Precondition: member must already be executing in B's worktree (memberDir=${rt.pool.memberDir("w1")})`,
 	).toBeTruthy();
 	return { bGate, aEntered, runs, wtA };
 }
@@ -1004,42 +1034,43 @@ export function assertBothDiagnose(
 	expect(
 		side.warnings.some(
 			(message) =>
-				message.includes("Task ledger is corrupt") && message.includes(reasonFragment),
+				message.includes("Task ledger is corrupt") &&
+				message.includes(reasonFragment),
 		),
-		`${label}：前台启动告警必须点名损坏与原因（${reasonFragment}）：${JSON.stringify(side.warnings)}`,
+		`${label}: frontend startup warning must name corruption and reason (${reasonFragment}): ${JSON.stringify(side.warnings)}`,
 	).toBeTruthy();
 	expect(
 		side.bossRes.isError,
-		`${label}：前台 boss get_task 必须标 isError：${JSON.stringify(side.bossRes)}`,
+		`${label}: frontend boss get_task must mark isError: ${JSON.stringify(side.bossRes)}`,
 	).toBe(true);
 	expect(
 		first?.text.includes(reasonFragment),
-		`${label}：前台回执必须复述同一原因：${first?.text ?? ""}`,
+		`${label}: frontend receipt must repeat the same reason: ${first?.text ?? ""}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.startsWith(side.prefix),
-		`${label}：rack 侧不得把坏账本当空表/暂无任务：${side.rackText}`,
+		`${label}: rack side must not treat corrupt ledger as empty table/no tasks: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackText.includes(reasonFragment),
-		`${label}：rack 侧必须复述与前台同一原因（${reasonFragment}）：${side.rackText}`,
+		`${label}: rack side must repeat the same reason as frontend (${reasonFragment}): ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		!side.rackText.includes("No unclosed tasks."),
-		`${label}：rack 侧不得把损坏读成「暂无任务」：${side.rackText}`,
+		`${label}: rack side must not read corruption as "no tasks": ${side.rackText}`,
 	).toBeTruthy();
 	// Second independent criterion: the diagnostic must name the corrupt ledger file path (no fixed phrasing, so rewording the copy can never make it vacuously true).
 	expect(
 		side.rackText.includes(side.fixture.paths.tasks),
-		`${label}：rack 侧诊断必须点名坏账本路径 ${side.fixture.paths.tasks}：${side.rackText}`,
+		`${label}: rack side diagnostics must name corrupt ledger path ${side.fixture.paths.tasks}: ${side.rackText}`,
 	).toBeTruthy();
 	expect(
 		side.rackRecords,
-		`${label}：rack 侧磁盘记录读取必须报告不可用，而不是返回空数组`,
+		`${label}: rack side disk record read must report unavailable, not return empty array`,
 	).toBe(undefined);
 	expect(
 		sameBytes(ledgerBytes(side.fixture.paths), side.bytes),
-		`${label}：两侧都不得改动原账本字节`,
+		`${label}: both sides must not modify original ledger bytes`,
 	).toBeTruthy();
 }
 
@@ -1059,8 +1090,8 @@ export function prunedHistoryRows(
 			assignerLabel: "boss",
 			target: "w1",
 			targetLabel: "w1",
-			department: "研发部",
-			text: `历史行 ${index}`,
+			department: "R&D department",
+			text: `Historical row ${index}`,
 			outcome: "done",
 			finishedAt: 1000 + index,
 		}),
@@ -1073,8 +1104,8 @@ export function prunedHistoryRows(
 			assignerLabel: "boss",
 			target: "w1",
 			targetLabel: "w1",
-			department: "研发部",
-			text: "已结单",
+			department: "R&D department",
+			text: "Closed",
 			outcome: "done",
 			finishedAt: 9000,
 		});
@@ -1177,11 +1208,12 @@ export async function waitForChildFile(
 	while (!existsSync(path)) {
 		if (child.exitCode !== null || child.signalCode !== null) {
 			throw new Error(
-				`子进程先退出了（code=${child.exitCode}, signal=${child.signalCode}），没写出 ${label}`,
+				`The child process exited early (code=${child.exitCode}, signal=${child.signalCode}) without writing ${label}`,
 			);
 		}
 		const left = deadline - Date.now();
-		if (left <= 0) throw new Error(`等 ${label} 超时（${timeoutMs}ms）`);
+		if (left <= 0)
+			throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`);
 		await new Promise((resolve) => setTimeout(resolve, Math.min(20, left)));
 	}
 	return readFileSync(path, "utf8");

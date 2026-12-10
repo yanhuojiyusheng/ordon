@@ -35,7 +35,7 @@ import {
 	stubPool,
 } from "./_ledger-fixture.ts";
 
-it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘上被别台改派：报告文件字节逐字节不变、w2 行零改动、无回执、告警恰一条", async () => {
+it("task-ledger-persist/E30-After submit report round aborted, and this task already reassigned on disk by another: report file bytes unchanged byte by byte, w2 row zero changes, no receipt, exactly one warning", async () => {
 	const fixture = freshGitProject("ledger-settle-report-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -55,7 +55,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 	};
 	rt.pool.say = async () => {};
 	const taskId = "t-20261203180000-report-reassign";
-	const reworkText = "[talk from boss]\n打回：请继续改";
+	const reworkText = "[talk from boss]\nreject: please keep revising";
 	let releaseRound: (() => void) | undefined;
 	try {
 		appendLedger(fixture.paths, [
@@ -64,7 +64,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "已交卷后改派的单",
+				text: "Order reassigned after submitting report",
 				state: "active",
 				reportPath: reportFile(fixture.paths, taskId),
 				createdAt: 10,
@@ -87,14 +87,14 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 			// Hand-in: goes through the real event channel, and the ledger records `reportedDone` + `lastReportText`.
 			expectDefined(
 				poolInternals(rt.pool).eventHandlers?.[0],
-				"前置：pool 必须先 start",
+				"Precondition: pool must be started first",
 			)("w1", {
 				kind: "report",
 				generation: 1,
 				escalate: false,
 				taskId,
 				reportKind: "done",
-				text: "结论：交付正文 v1",
+				text: "conclusion: delivery body v1",
 			});
 			await holdRound.promise;
 			await new Promise((resolve) => {
@@ -112,7 +112,7 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "已交卷后改派的单",
+				text: "Order reassigned after submitting report",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: new AbortController(),
 				reworkPrompt: reworkText,
@@ -124,14 +124,17 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 		const reportPath = reportFile(fixture.paths, taskId);
 		expect(
 			!existsSync(reportPath),
-			"前置：收尾之前报告文件还不该存在",
+			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
-		const placeHolder = "别台结算写入的报告正文";
+		const placeHolder = "Report body written by settlement on another machine";
 		writeFileSync(reportPath, placeHolder, "utf8");
 		const bytesBefore = readFileSync(reportPath);
 		// The other foreground reassigns under the lock (target/assigner/run all swapped), and only then does this process enter `settleDeliveredReport` because of the abort.
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
 		row.target = "w2";
 		row.assigner = "m_fix";
 		row.state = "pending_review";
@@ -148,35 +151,39 @@ it("task-ledger-persist/E30-已交卷后回合被 abort、且这一单已在盘�
 		);
 		warnings.length = 0;
 		inserts.length = 0;
-		await rt.pauseWork("E30 暂停");
+		await rt.pauseWork("E30 pause");
 		releaseRound();
 		await rt.settlePending(8000);
 		expect(
 			sameBytes(bytesBefore, readFileSync(reportPath)),
-			`报告文件必须逐字节不变（绝不许覆盖别台结算那一版）：${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
+			`Report file must be byte-for-byte unchanged (must never overwrite the version settled by another instance): ${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
 		).toBeTruthy();
 		const finalRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			JSON.stringify(finalRow),
-			`w2 那一行必须逐字段零改动：${reassigned} vs ${JSON.stringify(finalRow)}`,
+			`the w2 row must be unchanged field by field: ${reassigned} vs ${JSON.stringify(finalRow)}`,
 		).toBe(reassigned);
 		expect(
 			inserts.filter((item) => item.text?.includes("[reply from")).length,
-			`不得补发回执：${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
+			`must not resend receipts: ${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
 		).toBe(0);
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
-		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(taskId),
-			`告警必须带任务 id：${warnings[0]}`,
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId),
+			`The warning must include the task id: ${warnings[0]}`,
 		).toBeTruthy();
 	} finally {
 		releaseRound?.();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE）：绝不发布旧报告、w2 行零改动、告警恰一条", async () => {
+it("task-ledger-persist/E31-Lock busy at settlement (another frontend truly holds BEGIN EXCLUSIVE): never publish old report, w2 row zero changes, exactly one warning", async () => {
 	const fixture = freshGitProject("ledger-settle-busy");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -195,7 +202,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		return "";
 	};
 	const taskId = "t-20261203180000-settle-busy";
-	const reworkText = "[talk from boss]\n打回：请继续改";
+	const reworkText = "[talk from boss]\nreject: please keep revising";
 	const reportPath = reportFile(fixture.paths, taskId);
 	let releaseRound: (() => void) | undefined;
 	let holder;
@@ -206,7 +213,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "结账时锁忙的单",
+				text: "task with lock busy at settlement",
 				state: "active",
 				reportPath,
 				createdAt: 20,
@@ -227,7 +234,11 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		// pauseWork aborts the current task synchronously first and then waits for the running promise to land; release as soon as abort arrives so the 10s fallback timeout is not exhausted.
 		cancel.signal.addEventListener(
 			"abort",
-			() => expectDefined(releaseRound, "前置：releaseRound 必须已赋值")(),
+			() =>
+				expectDefined(
+					releaseRound,
+					"Precondition: releaseRound must be assigned",
+				)(),
 			{
 				once: true,
 			},
@@ -241,7 +252,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 				escalate: false,
 				taskId,
 				reportKind: "done",
-				text: "结论：交付正文 v1",
+				text: "conclusion: delivery body v1",
 			});
 			await holdRound.promise;
 			await new Promise((resolve) => {
@@ -259,7 +270,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "结账时锁忙的单",
+				text: "task with lock busy at settlement",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: cancel,
 				reworkPrompt: reworkText,
@@ -269,43 +280,53 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		await roundEntered.promise;
 		expect(
 			!existsSync(reportPath),
-			"前置：收尾之前报告文件还不该存在",
+			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
-		writeFileSync(reportPath, "别台结算写入的报告正文", "utf8");
+		writeFileSync(
+			reportPath,
+			"Report body written by settlement on another machine",
+			"utf8",
+		);
 		const bytesBefore = readFileSync(reportPath);
 		// Another foreground really holds `state.sqlite`'s EXCLUSIVE lock: this process's settle mutate retries until the budget is spent.
 		holder = await holdLockElsewhere(fixture.paths);
-		expect(holder.ok, "前置：子进程必须真的占住项目锁").toBeTruthy();
+		expect(
+			holder.ok,
+			"Precondition: the child process must actually hold the project lock",
+		).toBeTruthy();
 		const rowBefore = JSON.stringify(readTaskLedger(fixture.paths).get(taskId));
 		warnings.length = 0;
 		inserts.length = 0;
 		// Pause this round through `pauseWork` (the same entry as E30): only after the abort does wrapping up reach `settleDeliveredReport`.
-		await rt.pauseWork("E31 暂停");
+		await rt.pauseWork("E31 pause");
 		releaseRound();
 		await rt.settlePending(12000);
 		expect(
 			sameBytes(bytesBefore, readFileSync(reportPath)),
-			`锁忙时绝不许发布旧报告：${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
+			`old report must never be published when lock is busy: ${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
 		).toBeTruthy();
 		expect(
 			JSON.stringify(readTaskLedger(fixture.paths).get(taskId)),
-			"账本一行都不许改（锁忙时本进程根本没拿到写权）",
+			"Not a single ledger line may change (on lock busy this process never obtained write access)",
 		).toBe(rowBefore);
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
-		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-				taskId,
-			) &&
-				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"not settled",
-				),
-			`告警必须写清任务 id 与未结算：${warnings[0]}`,
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId) &&
+				expectDefined(
+					warnings[0],
+					"Precondition: warnings[0] must exist",
+				).includes("not settled"),
+			`The warning must clearly state the task id and that it was not settled: ${warnings[0]}`,
 		).toBeTruthy();
 		expect(
 			inserts.filter((item) => item.text?.includes("[reply from")).length,
-			`未结算不得补发回执：${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
+			`Unsettled must not resend receipt: ${JSON.stringify(inserts.map((item) => item.text?.slice(0, 30)))}`,
 		).toBe(0);
 	} finally {
 		releaseRound?.();
@@ -313,7 +334,7 @@ it("task-ledger-persist/E31-结账时锁忙（另一前台真持 BEGIN EXCLUSIVE
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w2 行零改动、告警恰一条", async () => {
+it("task-ledger-persist/E32-Reassigned by another before settlement lock acquisition: do not publish report, w2 row zero changes, exactly one warning", async () => {
 	const fixture = freshGitProject("ledger-settle-pre-lock-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -327,7 +348,7 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 	const warnings: string[] = [];
 	rt.options.onWarning = (message) => warnings.push(message);
 	const taskId = "t-20261203180000-settle-pre-lock";
-	const reworkText = "[talk from boss]\n打回：请继续改";
+	const reworkText = "[talk from boss]\nreject: please keep revising";
 	const reportPath = reportFile(fixture.paths, taskId);
 	let releaseRound;
 	let reassigned;
@@ -338,7 +359,7 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "取锁前被改派的单",
+				text: "Order reassigned before lock acquisition",
 				state: "active",
 				reportPath,
 				createdAt: 21,
@@ -363,7 +384,7 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 				escalate: false,
 				taskId,
 				reportKind: "done",
-				text: "结论：交付正文 v1",
+				text: "conclusion: delivery body v1",
 			});
 			// Wait for an external abort (or test teardown): `pauseWork` aborts this round, and it must be woken by that abort,
 			// otherwise `pauseWork` waits for the round to wrap up while the round waits for the test to open the gate — a deadlock.
@@ -379,10 +400,14 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 			// The window is right here: the round is aborted but the wrapping-up mutate has not run yet — another foreground reassigns inside the lock now.
 			// `writeTaskLedger` is synchronous, so the "before taking the lock" instant can be pinned inside the same tick.
 			const ledger = readTaskLedger(fixture.paths);
-			const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-			expectDefined(row, "前置：row 必须存在").target = "w2";
-			expectDefined(row, "前置：row 必须存在").assigner = "m_fix";
-			expectDefined(row, "前置：row 必须存在").state = "pending_review";
+			const row = expectDefined(
+				ledger.get(taskId),
+				"Precondition: row must exist",
+			);
+			expectDefined(row, "Precondition: row must exist").target = "w2";
+			expectDefined(row, "Precondition: row must exist").assigner = "m_fix";
+			expectDefined(row, "Precondition: row must exist").state =
+				"pending_review";
 			row.run = {
 				sessionId: "sess-other",
 				sender: "boss",
@@ -400,7 +425,7 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 				taskId,
 				target: "w1",
 				assigner: "boss",
-				text: "取锁前被改派的单",
+				text: "Order reassigned before lock acquisition",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: new AbortController(),
 				reworkPrompt: reworkText,
@@ -410,36 +435,47 @@ it("task-ledger-persist/E32-结账取锁前被别台改派：不发布报告、w
 		await roundEntered.promise;
 		expect(
 			!existsSync(reportPath),
-			"前置：收尾之前报告文件还不该存在",
+			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
-		writeFileSync(reportPath, "别台结算写入的报告正文", "utf8");
+		writeFileSync(
+			reportPath,
+			"Report body written by settlement on another machine",
+			"utf8",
+		);
 		const bytesBefore = readFileSync(reportPath);
 		warnings.length = 0;
-		await rt.pauseWork("E32 暂停");
+		await rt.pauseWork("E32 pause");
 		releaseRound();
 		await rt.settlePending(12000);
-		expect(reassigned, "前置：结账取锁前必须已经改派").not.toBe(undefined);
+		expect(
+			reassigned,
+			"Precondition: reassignment must have happened before settle acquires the lock",
+		).not.toBe(undefined);
 		expect(
 			sameBytes(bytesBefore, readFileSync(reportPath)),
-			`改派后绝不许发布旧报告：${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
+			`After reassignment must never publish the old report: ${JSON.stringify(readFileSync(reportPath, "utf8").slice(0, 40))}`,
 		).toBeTruthy();
 		expect(
 			JSON.stringify(readTaskLedger(fixture.paths).get(taskId)),
-			`w2 那一行必须逐字段零改动：${reassigned} vs ${JSON.stringify(readTaskLedger(fixture.paths).get(taskId))}`,
+			`the w2 row must be unchanged field by field: ${reassigned} vs ${JSON.stringify(readTaskLedger(fixture.paths).get(taskId))}`,
 		).toBe(reassigned);
-		expect(warnings.length, `必须恰一条告警：${JSON.stringify(warnings)}`).toBe(
-			1,
-		);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(taskId),
-			`告警必须带任务 id：${warnings[0]}`,
+			warnings.length,
+			`Must have exactly one warning: ${JSON.stringify(warnings)}`,
+		).toBe(1);
+		expect(
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId),
+			`The warning must include the task id: ${warnings[0]}`,
 		).toBeTruthy();
 	} finally {
 		releaseRound?.();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24-执行期改派：开跑前发现盘上已改派 → 不跑旧正文、不补写活、告警恰一条、无残留", async () => {
+it("task-ledger-persist/E24-Execution-time reassignment: before start discovers on-disk reassignment → do not run old body, do not write live, exactly one warning, no residue", async () => {
 	const fixture = freshGitProject("ledger-exec-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -453,11 +489,11 @@ it("task-ledger-persist/E24-执行期改派：开跑前发现盘上已改派 →
 	const warnings: string[] = [];
 	rt.options.onWarning = (message) => warnings.push(message);
 	const observations = observeDirs(rt);
-	const reworkText = "[talk from boss]\n打回：请继续改";
+	const reworkText = "[talk from boss]\nreject: please keep revising";
 	try {
 		const created = await rt.createTask(
 			"w1",
-			"执行期改派单",
+			"Reassignment order during execution",
 			undefined,
 			undefined,
 			{ isolate: true },
@@ -468,72 +504,81 @@ it("task-ledger-persist/E24-执行期改派：开跑前发现盘上已改派 →
 		observations.prompts.length = 0;
 		warnings.length = 0;
 		const fence = fenceSyncMemberContext(rt);
-		const talk = rt.reworkTask("boss", taskId, `打回：${taskId} 请继续改`);
+		const talk = rt.reworkTask(
+			"boss",
+			taskId,
+			`Bounce back: ${taskId} please continue revising`,
+		);
 		await fence.entered;
 		// Execution-time window: another foreground reassigns this order to w2 inside the lock (and flips the state back to awaiting review).
 		const beforeText = readTaskLedger(fixture.paths).get(
 			taskId,
 		)?.lastReportText;
 		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(ledger.get(taskId), "前置：row 必须存在");
-		expectDefined(row, "前置：row 必须存在").target = "w2";
+		const row = expectDefined(
+			ledger.get(taskId),
+			"Precondition: row must exist",
+		);
+		expectDefined(row, "Precondition: row must exist").target = "w2";
 		row.state = "pending_review";
 		writeTaskLedger(fixture.paths, ledger);
 		fence.release();
 		expect(
 			(await talk).ok,
-			"投递那一刻账本还没变，这次 talk 必须成功",
+			"The ledger has not changed at the moment of delivery; this talk must succeed",
 		).toBeTruthy();
 		await rt.settlePending(8000);
 		const finalRow = readTaskLedger(fixture.paths).get(taskId);
 		expect(
 			finalRow?.target,
-			`盘上归属必须保持别台写入的 w2：${finalRow?.target}`,
+			`On-disk ownership must remain w2 written by another instance: ${finalRow?.target}`,
 		).toBe("w2");
 		expect(
 			finalRow?.state,
-			`撤销后不许把行强行改回 active：${JSON.stringify({ state: finalRow?.state, target: finalRow?.target })}`,
+			`After revocation must not force the row back to active: ${JSON.stringify({ state: finalRow?.state, target: finalRow?.target })}`,
 		).toBe("pending_review");
 		expect(
 			finalRow?.lastReportText,
-			`撤销后不许写旧回执正文：${JSON.stringify({ before: beforeText, after: finalRow?.lastReportText })}`,
+			`After revocation must not write old receipt body: ${JSON.stringify({ before: beforeText, after: finalRow?.lastReportText })}`,
 		).toBe(beforeText);
 		expect(
 			observations.prompts.filter((item) => item.text?.includes(reworkText))
 				.length,
-			`旧成员这一轮绝不许开跑：${JSON.stringify(observations.prompts.map((item) => item.text?.slice(0, 20)))}`,
+			`Legacy members must never start this round: ${JSON.stringify(observations.prompts.map((item) => item.text?.slice(0, 20)))}`,
 		).toBe(0);
 		expect(
 			warnings.length,
-			`必须恰一条告警（未执行/已改派）：${JSON.stringify(warnings)}`,
+			`Must have exactly one warning (not executed/reassigned): ${JSON.stringify(warnings)}`,
 		).toBe(1);
 		expect(
-			expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-				taskId,
-			) &&
-				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"reassigned",
-				),
-			`告警必须带任务 id 与原因：${warnings[0]}`,
+			expectDefined(
+				warnings[0],
+				"Precondition: warnings[0] must exist",
+			).includes(taskId) &&
+				expectDefined(
+					warnings[0],
+					"Precondition: warnings[0] must exist",
+				).includes("reassigned"),
+			`The warning must include the task id and reason: ${warnings[0]}`,
 		).toBeTruthy();
 		expect(
 			!rt.pending.has(taskId),
-			"落空的这一轮不得把 pending 挂回来",
+			"This failed round must not re-attach pending",
 		).toBeTruthy();
 		expect(
 			!rt.taskPromises.has(taskId),
-			"落空的这一轮不得把 taskPromises 挂回来",
+			"This failed round must not re-attach taskPromises",
 		).toBeTruthy();
 		expect(
 			sameBytes(reportBytes, readFileSync(reportFile(fixture.paths, taskId))),
-			"撤销后不许写旧报告",
+			"Must not write the old report after revocation",
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归属告警：早/晚两处 skipped 都走静默收尾", async () => {
+it("task-ledger-persist/E24e-Normal cancellation (finishTask cancelled) must not raise ownership warning: both early/late skipped go through silent settle", async () => {
 	const fixture = freshGitProject("ledger-cancel-quiet");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -556,7 +601,7 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "早处取消的单",
+				text: "Order cancelled early",
 				state: "active",
 				reportPath: reportFile(fixture.paths, earlyId),
 				createdAt: 8,
@@ -584,10 +629,10 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 				taskId: earlyId,
 				target: "w1",
 				assigner: "boss",
-				text: "早处取消的单",
+				text: "Order cancelled early",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: earlyCancel,
-				reworkPrompt: "[talk from boss]\n打回：早处取消",
+				reworkPrompt: "[talk from boss]\nreject: cancel at early point",
 			}),
 			reportFile(fixture.paths, earlyId),
 		);
@@ -597,14 +642,14 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 		});
 		expect(
 			cancelledEarly.ok,
-			`取消必须成功：${JSON.stringify(cancelledEarly)}`,
+			`Cancel must succeed: ${JSON.stringify(cancelledEarly)}`,
 		).toBeTruthy();
 		fence.release();
 		await rt.settlePending(8000);
 
 		expect(
 			warnings.length,
-			`正常取消不得冒归属告警：${JSON.stringify(warnings)}`,
+			`Normal cancellation must not raise ownership warnings: ${JSON.stringify(warnings)}`,
 		).toBe(0);
 
 		// Late stage: start first (the window after `setMemberDir`), cancel afterwards.
@@ -625,7 +670,7 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "晚处取消的单",
+				text: "Order cancelled late",
 				state: "active",
 				reportPath: reportFile(fixture.paths, lateId),
 				createdAt: 9,
@@ -647,10 +692,10 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 				taskId: lateId,
 				target: "w1",
 				assigner: "boss",
-				text: "晚处取消的单",
+				text: "Order cancelled late",
 				generation: rt.team.members.w1?.generation ?? 1,
 				cancellation: lateCancel,
-				reworkPrompt: "[talk from boss]\n打回：晚处取消",
+				reworkPrompt: "[talk from boss]\nreject: cancel at late point",
 			}),
 			reportFile(fixture.paths, lateId),
 		);
@@ -663,20 +708,20 @@ it("task-ledger-persist/E24e-正常取消（finishTask cancelled）不得冒归�
 		});
 		expect(
 			cancelledLate.ok,
-			`取消必须成功：${JSON.stringify(cancelledLate)}`,
+			`Cancel must succeed: ${JSON.stringify(cancelledLate)}`,
 		).toBeTruthy();
 		runGate.resolve();
 		await rt.settlePending(8000);
 
 		expect(
 			warnings.length,
-			`正常取消不得冒归属告警：${JSON.stringify(warnings)}`,
+			`Normal cancellation must not raise ownership warnings: ${JSON.stringify(warnings)}`,
 		).toBe(0);
 	} finally {
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复不受执行期归属拦截影响", async () => {
+it("task-ledger-persist/E24b-Backward compatibility: normal createTask and resume recovery unaffected by execution-time ownership interception", async () => {
 	const fixture = freshProject("ledger-exec-compat");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -692,22 +737,22 @@ it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复�
 	const observations = observeDirs(rt);
 	try {
 		const fence = fenceSyncMemberContext(rt);
-		const createdPromise = rt.createTask("w1", "普通首跑单");
+		const createdPromise = rt.createTask("w1", "Normal first-run order");
 		await fence.entered;
 		fence.release();
 		const created = await createdPromise;
 		await rt.settlePending(5000);
 		expect(
 			warnings.length,
-			`普通首跑不许有归属告警：${JSON.stringify(warnings)}`,
+			`Ordinary first run must not have ownership warnings: ${JSON.stringify(warnings)}`,
 		).toBe(0);
 		expect(
 			observations.prompts.length,
-			`普通首跑必须真跑一轮：${observations.prompts.length}`,
+			`Ordinary first run must actually run one round: ${observations.prompts.length}`,
 		).toBe(1);
 		expect(
 			readTaskLedger(fixture.paths).get(created.taskId)?.state,
-			"普通首跑必须正常结算",
+			"Normal first run must settle correctly",
 		).toBe("pending_review");
 		// Resume path: pending without `reworkPrompt` (a resume is not rework) is always delivered.
 		const resumeId = "t-20261203130000-resume-compat";
@@ -717,7 +762,7 @@ it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复�
 				target: "w2",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "恢复单",
+				text: "Recovery order",
 				state: "active",
 				reportPath: reportFile(fixture.paths, resumeId),
 				createdAt: 4,
@@ -732,7 +777,7 @@ it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复�
 				taskId: resumeId,
 				target: "w2",
 				assigner: "boss",
-				text: "恢复单",
+				text: "Recovery order",
 				generation: rt.team.members.w2?.generation ?? 1,
 				cancellation: new AbortController(),
 				resuming: true,
@@ -742,18 +787,18 @@ it("task-ledger-persist/E24b-反向兼容：普通 createTask 与 resume 恢复�
 		await rt.settlePending(5000);
 		expect(
 			warnings.length,
-			`恢复路径不许被归属拦截：${JSON.stringify(warnings)}`,
+			`Restore path must not be blocked by ownership: ${JSON.stringify(warnings)}`,
 		).toBe(0);
 		expect(
 			observations.prompts.length,
-			`恢复路径必须真跑一轮：${observations.prompts.length}`,
+			`Restore path must actually run one round: ${observations.prompts.length}`,
 		).toBe(1);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail closed —— 零投递、ok:false 说「未发出」、账本字节不变", async () => {
+it('task-ledger-persist/E26-Rework authoritative read failure (ledger corrupted): fail closed — zero delivery, ok:false says "was not sent", ledger bytes unchanged', async () => {
 	const fixture = freshProject("ledger-authoritative-read-fail");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
@@ -773,7 +818,7 @@ it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail close
 				target: "m_fix",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "权威读失败单",
+				text: "Authoritative read failure order",
 				state: "pending_review",
 				reportPath: reportFile(fixture.paths, taskId),
 				createdAt: 5,
@@ -789,23 +834,23 @@ it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail close
 		const talk = await rt.reworkTask(
 			"boss",
 			taskId,
-			`打回：${taskId} 请继续改`,
+			`Bounce back: ${taskId} please continue revising`,
 		);
 		expect(
 			!talk.ok,
-			`账本读失败必须显式失败：${JSON.stringify(talk)}`,
+			`Ledger read failure must fail explicitly: ${JSON.stringify(talk)}`,
 		).toBeTruthy();
 		expect(
 			talk.message.includes("was not sent"),
-			`文案必须说「未发出」：${talk.message}`,
+			`Message must say "was not sent": ${talk.message}`,
 		).toBeTruthy();
 		expect(
 			observations.inserts.length === 0 && observations.prompts.length === 0,
-			`读不到权威行就不许投递：inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
+			`Must not deliver if the authoritative row cannot be read: inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
 		).toBeTruthy();
 		expect(
 			sameBytes(broken, ledgerBytes(fixture.paths)),
-			"读失败不得改动账本字节",
+			"A read failure must not alter the ledger bytes",
 		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
