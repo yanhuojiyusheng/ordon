@@ -150,8 +150,20 @@ it("crash-log：appendCrashLog 写入结构化崩溃记录、超限自动轮转�
 		expect(
 			wellFormed(clipped) &&
 				!clipped.includes("\uFFFD") &&
-				clipped.includes("... [省略 3682 字符] ..."),
-			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变",
+				clipped.includes("... [3682 chars omitted] ..."),
+			"head+tail 裁剪不得劈半个代理对，且省略计数与中间标记保持不变（默认 en）",
+		).toBeTruthy();
+
+		// 历史兼容面：显式传 lang="zh" 时省略标记逐字保留旧中文。
+		const clipZhFile = join(dir, "logs", "clip-zh.log");
+		appendCrashLog(
+			{ source: "runtime", summary: "clip-detail-zh", detail: clipDetail, lang: "zh" },
+			{ path: clipZhFile, maxBytes: 2 * 1024 * 1024 },
+		);
+		const clippedZh = readFileSync(clipZhFile, "utf8");
+		expect(
+			wellFormed(clippedZh) && !clippedZh.includes("\uFFFD") && clippedZh.includes("... [省略 3682 字符] ..."),
+			"lang=zh 时省略标记应与迁移前中文逐字一致",
 		).toBeTruthy();
 
 		// R-20：锁路径本身不可用（目录 / 残留非 sqlite 内容）时，本条日志一条都不能丢，

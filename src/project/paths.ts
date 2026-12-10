@@ -29,7 +29,7 @@ export function normalizeTeamName(name?: string): string {
 	const trimmed = (name ?? "").trim();
 	if (!trimmed || trimmed === DEFAULT_TEAM) return DEFAULT_TEAM;
 	if (trimmed === "." || trimmed === ".." || !TEAM_NAME_RE.test(trimmed)) {
-		throw new Error(`非法团队名：${JSON.stringify(name)}（仅允许 1-64 位字母、数字及 . _ -，且需以字母或数字开头）`);
+		throw new Error(`Invalid team name: ${JSON.stringify(name)} (only 1-64 chars from letters, digits and . _ -, and it must start with a letter or digit)`);
 	}
 	return trimmed;
 }
@@ -38,7 +38,7 @@ export function normalizeTeamName(name?: string): string {
 export function assertNamedTeam(name: string): string {
 	const normalized = normalizeTeamName(name);
 	if (normalized === DEFAULT_TEAM) {
-		throw new Error(`「${DEFAULT_TEAM}」是内置默认团队名，请换一个名称`);
+		throw new Error(`"${DEFAULT_TEAM}" is the built-in default team name; pick another name`);
 	}
 	return normalized;
 }
@@ -244,7 +244,7 @@ export function createTeamDir(root: string, teamName: string): StewardPaths {
 	const normalized = assertNamedTeam(teamName);
 	const paths = stewardPaths(root, normalized);
 	if (existsSync(paths.root)) {
-		throw new Error(`团队「${normalized}」已存在`);
+		throw new Error(`Team "${normalized}" already exists`);
 	}
 	mkdirSync(paths.root, { recursive: true });
 	return paths;
@@ -353,7 +353,7 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 	const paths = stewardPaths(root, resolved);
 	return withStateLock(paths, () => {
 		const worktrees = worktreeArtifacts(root, resolved);
-		if (worktrees.length) throw new Error(`存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
+		if (worktrees.length) throw new Error(`Accept or drop the pending worktrees first:\n${worktrees.join("\n")}`);
 		const removed: string[] = [];
 		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
@@ -376,7 +376,7 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 	const paths = stewardPaths(root, resolved);
 	const removed = withStateLock(paths, () => {
 		const worktrees = worktreeArtifacts(root, resolved);
-		if (worktrees.length) throw new Error(`团队「${resolved}」存在待处理的 worktree，请先验收或丢弃：\n${worktrees.join("\n")}`);
+		if (worktrees.length) throw new Error(`Team "${resolved}" has pending worktrees — accept or drop them first:\n${worktrees.join("\n")}`);
 		const dirs: string[] = [];
 		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;

@@ -682,7 +682,7 @@ it("task-ledger-persist/D3-锁忙花名册：fire 显式失败（不谎报暂离
 			`锁忙时 fire 必须显式失败：${JSON.stringify(blocked)}`,
 		).toBeTruthy();
 		expect(
-			blocked.message.includes("另一个 Steward 进程"),
+			blocked.message.includes("Another Steward process"),
 			`失败文案要点明锁忙：${blocked.message}`,
 		).toBeTruthy();
 		expect(

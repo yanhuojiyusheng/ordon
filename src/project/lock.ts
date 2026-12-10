@@ -5,7 +5,7 @@ import type { StewardPaths } from "./paths.js";
 
 export class ProjectBusyError extends Error {
 	constructor(path: string) {
-		super(`另一个 Steward 进程正在使用 ${path}，请稍后重试。`);
+		super(`Another Steward process is using ${path}; try again shortly.`);
 	}
 }
 
@@ -16,7 +16,7 @@ export class ProjectBusyError extends Error {
  */
 export class LockUnavailableError extends Error {
 	constructor(path: string, detail: string) {
-		super(`无法使用 Steward 状态锁文件（${path}）：${detail}。请确认该路径存在且可写，或改用可写目录。`);
+		super(`Cannot use the Steward state lock file (${path}): ${detail}. Make sure the path exists and is writable, or switch to a writable directory.`);
 		this.name = "LockUnavailableError";
 	}
 }
@@ -35,15 +35,15 @@ export function describeLockUnavailable(path: string, error: unknown): LockUnava
 	if (typeof code === "string") {
 		switch (code) {
 			case "ENOENT":
-				return new LockUnavailableError(path, "锁目录或锁文件不存在（ENOENT，指向它的符号链接目标可能已被删除）");
+				return new LockUnavailableError(path, "lock directory or lock file is missing (ENOENT; the symlink target it points to may have been deleted)");
 			case "EEXIST":
-				return new LockUnavailableError(path, "锁路径已被非目录文件占用或类型不对（EEXIST）");
+				return new LockUnavailableError(path, "lock path is occupied by a non-directory file or has the wrong type (EEXIST)");
 			case "ENOTDIR":
-				return new LockUnavailableError(path, "锁路径的某一级父目录不是目录（ENOTDIR）");
+				return new LockUnavailableError(path, "a parent directory of the lock path is not a directory (ENOTDIR)");
 			case "EACCES":
 			case "EPERM":
 			case "EROFS":
-				return new LockUnavailableError(path, `锁目录不可写或没有权限（${code}）`);
+				return new LockUnavailableError(path, `lock directory is not writable or not permitted (${code})`);
 			default:
 				break;
 		}
@@ -52,9 +52,9 @@ export function describeLockUnavailable(path: string, error: unknown): LockUnava
 	if (typeof errcode === "number") {
 		switch (errcode & 0xff) {
 			case 8:
-				return new LockUnavailableError(path, "锁文件只读，没有写权限（SQLITE_READONLY）");
+				return new LockUnavailableError(path, "lock file is read-only; no write permission (SQLITE_READONLY)");
 			case 14:
-				return new LockUnavailableError(path, "无法打开锁文件（SQLITE_CANTOPEN，通常是锁目录不可写或没有权限，或锁路径不是普通文件）");
+				return new LockUnavailableError(path, "cannot open the lock file (SQLITE_CANTOPEN: usually the lock directory is not writable or not permitted, or the lock path is not a regular file)");
 			default:
 				break;
 		}
@@ -69,7 +69,7 @@ export function describeLockUnavailable(path: string, error: unknown): LockUnava
  * 需要「等对方让出锁」的调用方（例如 timeline 追加要等启动压缩的 rename 做完）传正数。
  */
 export function acquireProjectLock(path: string, mode: "shared" | "exclusive", timeoutMs = 0): () => void {
-	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout 必须是非负整数毫秒：${timeoutMs}`);
+	if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw new RangeError(`busy timeout must be a non-negative integer in milliseconds: ${timeoutMs}`);
 	let db: DatabaseSync;
 	try {
 		mkdirSync(dirname(path), { recursive: true });

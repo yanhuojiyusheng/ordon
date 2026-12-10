@@ -10,6 +10,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { clipText, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
+import { pickLang, type StewardLanguage } from "../i18n/index.ts";
 import { tryFileLock } from "./lock.ts";
 
 /** 单份崩溃日志上限（默认 2 MiB）；超出后轮转为 `crash.log.1`，最多保留两份。 */
@@ -38,6 +39,8 @@ export interface CrashLogEntry {
 	detail?: string;
 	/** 捕获到的异常对象（自动提取 stack / message）。 */
 	error?: unknown;
+	/** 界面语言：决定头尾裁剪省略标记的语种，未传时按 en。 */
+	lang?: StewardLanguage;
 }
 
 /**
@@ -90,7 +93,7 @@ export function extractErrorHeadline(stderr: string): string | undefined {
 	return clipText(redactCommandSecrets(chosen), MAX_HEADLINE_CHARS);
 }
 
-function clipDetail(text: string): string {
+function clipDetail(text: string, lang?: StewardLanguage): string {
 	if (text.length <= DEFAULT_MAX_DETAIL_CHARS) return text;
 	const headLen = 4096;
 	const tailLen = DEFAULT_MAX_DETAIL_CHARS - headLen - 64;
@@ -99,7 +102,11 @@ function clipDetail(text: string): string {
 	const tail = trimLowSurrogateHead(text.slice(text.length - tailLen));
 	// 两段都裁时各少保一位，省略数按实际保留长度回算，避免少报。
 	const omitted = text.length - head.length - tail.length;
-	return `${head}\n... [省略 ${omitted} 字符] ...\n${tail}`;
+	const marker = pickLang(lang, {
+		en: `... [${omitted} chars omitted] ...`,
+		zh: `... [省略 ${omitted} 字符] ...`,
+	});
+	return `${head}\n${marker}\n${tail}`;
 }
 
 /**
@@ -134,7 +141,7 @@ function formatBlock(entry: CrashLogEntry): string {
 
 	const lines = [header, ...meta];
 	if (detailParts.length > 0) {
-		lines.push("--- detail ---", clipDetail(detailParts.join("\n\n")));
+		lines.push("--- detail ---", clipDetail(detailParts.join("\n\n"), entry.lang));
 	}
 	lines.push("");
 	return `${lines.join("\n")}\n`;

@@ -383,7 +383,7 @@ export function resolveConfigScopePath(
 ): string {
 	if (scope === "global") {
 		const target = globalPathOverride ?? globalConfigPath();
-		if (!target) throw new Error("无法定位用户全局配置目录（未检测到 HOME）");
+		if (!target) throw new Error("Cannot locate the user global config directory (HOME not detected)");
 		return target;
 	}
 	if (scope === "project") {

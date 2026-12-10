@@ -225,7 +225,7 @@ it("task-model/project-lock-unwritable：锁目录不可写时报可读错误", 
 		expect(sqliteError instanceof Error, "不可写锁目录必须抛错而不是静默放行").toBeTruthy();
 		const sqliteErr = sqliteError as Error;
 		expect(!sqliteErr.message.includes("unable to open database file"), `不得向用户抛原始 SQLite 文本：${sqliteErr.message}`).toBeTruthy();
-		expect(sqliteErr.message.includes("锁文件") && sqliteErr.message.includes("权限"), `应说明锁目录不可写或无权限：${sqliteErr.message}`).toBeTruthy();
+		expect(sqliteErr.message.includes("lock file") && sqliteErr.message.includes("not permitted"), `应说明锁目录不可写或无权限：${sqliteErr.message}`).toBeTruthy();
 		expect(!(sqliteError instanceof ProjectBusyError), `权限问题不得误报为进程占用：${sqliteErr.message}`).toBeTruthy();
 
 		// b) 目录都建不出来（父目录不可写）：mkdirSync 的 EACCES 同样必须转可读错误。
@@ -241,7 +241,7 @@ it("task-model/project-lock-unwritable：锁目录不可写时报可读错误", 
 			chmodSync(readonlyParent, 0o755);
 		}
 		expect(mkdirError instanceof Error, "无法创建锁目录时必须抛错").toBeTruthy();
-		expect((mkdirError as Error).message.includes("锁文件") && (mkdirError as Error).message.includes("权限"), `mkdir 失败同样应给可读错误：${(mkdirError as Error).message}`).toBeTruthy();
+		expect((mkdirError as Error).message.includes("lock file") && (mkdirError as Error).message.includes("not permitted"), `mkdir 失败同样应给可读错误：${(mkdirError as Error).message}`).toBeTruthy();
 		expect(!(mkdirError as Error).message.includes("unable to open database file"), `mkdir 失败不得混入 SQLite 文本：${(mkdirError as Error).message}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

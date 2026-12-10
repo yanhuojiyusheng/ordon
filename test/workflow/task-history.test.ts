@@ -423,7 +423,7 @@ it("结单历史：锁忙超过重试预算时明确告警且不静默，释放�
 			`告警文案必须含 taskId：${messages[0]!}`,
 		).toBeTruthy();
 		expect(
-			/另一个 Steward 进程/.test(messages[0]!),
+			/Another Steward process/.test(messages[0]!),
 			`告警文案必须含原因：${messages[0]!}`,
 		).toBeTruthy();
 		expect(
@@ -757,7 +757,7 @@ it("结单历史告警①：finishTask 落历史时锁忙超预算 → host.onWa
 				`结单时历史放弃写应经 host.onWarning 告警恰好 1 次，实际 ${hits.length} 次：${f.warnings.join(" | ")}`,
 			).toBe(1);
 			expect(
-				/另一个 Steward 进程/.test(hits[0]!),
+				/Another Steward process/.test(hits[0]!),
 				`告警必须含原因：${hits[0]!}`,
 			).toBeTruthy();
 			expect(
@@ -803,7 +803,7 @@ it("结单历史告警②：停活清账本时锁忙超预算 → host.onWarning
 				`停活写历史放弃时应经 host.onWarning 告警恰好 1 次，实际 ${hits.length} 次：${f.warnings.join(" | ")}`,
 			).toBe(1);
 			expect(
-				/另一个 Steward 进程/.test(hits[0]!),
+				/Another Steward process/.test(hits[0]!),
 				`告警必须含原因：${hits[0]!}`,
 			).toBeTruthy();
 			expect(
