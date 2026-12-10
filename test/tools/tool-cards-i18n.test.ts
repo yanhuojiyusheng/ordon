@@ -13,10 +13,10 @@ import { createMemberPlanTool } from "../../src/tools/member/plan.js";
 import type { StewardRuntime } from "../../src/workflow/runtime.js";
 
 /**
- * Phase 5E：9 个工具卡片的 en/zh 双断言。
+ * Phase 5E: bilingual (en/zh) assertions for the nine tool cards.
  *
- * 卡片语种由 `execute` 刷新的进程内缓存给出（`card-lang.ts`）：`renderResult` 拿不到 runtime，
- * 所以这里直接驱动缓存 + render，逐条钉住「同一 details 在中英两语下各出各的文案」。
+ * The card language comes from the in-process cache refreshed by `execute` (`card-lang.ts`): `renderResult` has no runtime handle,
+ * so this drives the cache + render directly and pins down, one by one, "the same details produce their own copy under each language".
  */
 
 type Rendered = { render(width: number): string[] };
@@ -59,7 +59,7 @@ it("卡片语种：execute 写入 config.language，render 按缓存取（未刷
 	expect(cardLang(), "未刷新时按 en").toBe("en");
 	setCardLang("zh");
 	expect(cardLang(), "execute 刷新后取 zh").toBe("zh");
-	// create_task 的 execute 是「runtime → setCardLang」的接线样本：fake runtime 给 zh，卡片就出中文。
+	// create_task's execute is the wiring sample for "runtime -> setCardLang": a fake runtime reporting zh makes the card render Chinese.
 	setCardLang("en");
 	const tool = stubbed(createCreateTaskTool(() => fakeRuntime));
 	await tool.execute("call-1", { target: "boss", goal: "x" } as never, undefined, undefined, {
