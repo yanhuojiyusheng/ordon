@@ -4,10 +4,11 @@ import { authorize } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	content: Type.Optional(Type.String({ description: "要写入根看板的 markdown；不传则返回当前看板" })),
+	content: Type.Optional(Type.String({ description: "Markdown to write into the root board; omit to return the current board" })),
 	department: Type.Optional(
 		Type.String({
-			description: "可选：仅用于只读查看直属一级部门（或空缺代管子部门）看板；传 department 时不得同时传 content",
+			description:
+				"Optional: read-only view of a direct top-level department board (or of a vacant sub-department under acting management); department cannot be combined with content",
 		}),
 	),
 });
@@ -18,8 +19,9 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		label: "Board",
 		exposure: "model-only",
 		description:
-			"分层共享看板工具：留空 department 时读写根看板 .pi/steward/board.md（直属成员看全文，一级部门看标题大纲；建议用 Markdown 标题组织）。传 department 时只读查看直属一级部门看板。不传 content 返回当前看板；传 content 写入根看板（传空串会清空）。",
-		promptSnippet: "读写根看板（分层同步直属与一级部门），或传 department 只读查看直属部门看板。",
+			"Layered shared board tool: with department left empty, read/write the root board .pi/steward/board.md (direct reports see the full text, top-level departments see the heading outline; organize with Markdown headings). Passing department switches to a read-only view of a direct top-level department board. Omit content to return the current board; pass content to write the root board (an empty string clears it).",
+		promptSnippet:
+			"Read/write the root board (layered sync to direct reports and top-level departments), or pass department for a read-only direct-department board.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

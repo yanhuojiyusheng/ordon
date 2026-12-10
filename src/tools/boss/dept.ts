@@ -6,30 +6,30 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
 		description:
-			"create 建部门或子部门（任命已有成员为部长，建议同时通过 members 批量划入成员）；move 将成员调入目标部门（或调回直属 boss）；lead 更换或补任部门部长；dissolve 安全解散无在岗成员、无子部门、无未合入改动的空壳部门",
+			"create builds a department or sub-department (appoints an existing member as its manager; recommended to batch members in via members); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve safely dissolves an empty-shell department with no seated members, no sub-departments, and no unmerged changes",
 	}),
 	name: Type.Optional(
 		Type.String({
 			description:
-				"新建部门名称（create 必填）。必须用职能名（如「研发部」「质量部」「前端部」），严禁用代码目录或技术名词（如「运行时」「工作树」）",
+				"New department name (required for create). Use a functional name (e.g. R&D Department / Quality Department / Frontend Department); never a code directory or technical jargon (e.g. Runtime / Worktree)",
 		}),
 	),
 	department: Type.Optional(
 		Type.String({
-			description: '目标部门名称（move / lead / dissolve 必填；move 传入空串、\"direct\" 或 \"直属\" 可将成员调回直属 boss）',
+			description: 'Target department name (required for move / lead / dissolve; for move, an empty string, "direct", or "直属" moves the member back to direct boss)',
 		}),
 	),
 	parent: Type.Optional(
 		Type.String({
-			description: "可选父部门名（仅 create 使用；留空建一级部门，填写现有部门名建其直属子部门，受 maxDepartmentDepth 限制）",
+			description: "Optional parent department name (create only; leave empty for a top-level department, or use an existing department name for its direct sub-department, subject to maxDepartmentDepth)",
 		}),
 	),
 	manager: Type.Optional(
-		Type.String({ description: "部长成员名或代号（create / lead 必填，必须是已在岗成员）" }),
+		Type.String({ description: "Manager member name or codename (required for create / lead; must be a seated member)" }),
 	),
 	members: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "要调入该部门的现有成员名或代号列表（move 必填；create 强烈建议一并传入同职能直属成员）",
+			description: "Existing member names or codenames to move into this department (required for move; strongly recommended for create together with same-function direct members)",
 		}),
 	),
 });
@@ -41,8 +41,8 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"组织架构调整工具：按职能建部门/子部门（create）、调配成员归属（move）、更换或补任部长（lead）、解散空壳部门（dissolve）。调整后自动重绑受影响成员的角色与编制块，不打断在途任务；建部或调入有部长部门时，你派给调入成员的未结单工单会自动移交该部长收口。",
-		promptSnippet: "按职能建部、调动成员、更换部长或解散空壳部门（create/move/lead/dissolve）。",
+			"Org-structure tool: create departments/sub-departments by function (create), reassign member affiliation (move), replace or fill a manager (lead), dissolve an empty-shell department (dissolve). Affected members' roles and roster blocks are rebound automatically without interrupting in-flight tasks; when a department is created or a member is moved into a department that has a sitting manager, your unfinished tasks for that member are handed over to that manager for closure.",
+		promptSnippet: "Create departments by function, move members, change managers, or dissolve empty-shell departments (create/move/lead/dissolve).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

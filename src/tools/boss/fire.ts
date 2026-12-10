@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), { description: "要暂离（开除）的成员名；整批一次生效" }),
+	names: Type.Array(Type.String(), { description: "Member names to suspend (fire); the whole batch takes effect at once" }),
 });
 
 export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -14,7 +14,7 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"暂离（开除）一名或多名成员（一次传给 names）：立即停活并将现场归档至 .pi/steward/archive/，30 分钟内可用 /steward recall 恢复原身份与会话；逾期自动离职，同名重招将作为新代次成员开启新会话。",
+			"Suspend (fire) one or more members (pass all in names): stop them immediately and archive their state to .pi/steward/archive/; /steward recall can restore the original identity and session within 30 minutes; after that they leave automatically, and re-hiring under the same name starts a new generation session with a fresh session.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

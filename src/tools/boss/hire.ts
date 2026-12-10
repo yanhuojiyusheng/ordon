@@ -6,32 +6,32 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
 
 const basePersonFields = {
-	name: Type.String({ description: "稳定 id（字母数字与 ._-），用作目录与会话文件名" }),
-	codename: Type.Optional(Type.String({ description: "叫得出口的自然人名，如 阿岩/小满/老陈；禁用岗位名" })),
+	name: Type.String({ description: "Stable id (letters, digits, and ._-), used as the roster and session file name" }),
+	codename: Type.Optional(Type.String({ description: "An easy-to-say natural human name, e.g. A-Yan / Xiao-Man / Lao-Chen; never a role title" })),
 	persona: Type.Optional(
 		Type.String({
-			description: "可选：成员专属的简短性格、风格或专长描述，写入 .pi/steward/agents/<name>.md",
+			description: "Optional: short personality, style, or expertise description for this member, written to .pi/steward/agents/<name>.md",
 		}),
 	),
 	model: Type.Optional(
 		Type.String({
-			description: "可选：该成员专属模型（如 openai/gpt-5-mini 或 id:low），覆盖 config.json 的 roleModels 与 Pi 默认",
+			description: "Optional: member-specific model (e.g. openai/gpt-5-mini or id:low) overriding config.json roleModels and the Pi default",
 		}),
 	),
 	thinkingLevel: Type.Optional(
 		Type.Enum([...THINKING_LEVELS], {
-			description: "可选：该成员专属思考强度（off/minimal/low/medium/high/xhigh/max），覆盖 config.json 的 roleThinking",
+			description: "Optional: member-specific thinking effort (off/minimal/low/medium/high/xhigh/max) overriding config.json roleThinking",
 		}),
 	),
 	cloneFrom: Type.Optional(
 		Type.String({
 			description:
-				'可选：克隆已有会话的只读调研与近期结论（填 "boss" / "self" 或已有成员 name/codename）；新成员可转换角色，彻底剔除用户消息、思考、注入块与管理/非只读工具历史，超 50k token 自动用新成员模型做一次 Pi 压缩',
+				'Optional: clone an existing session\'s read-only investigation and recent conclusions (pass "boss" / "self" or an existing member name/codename); the new member may switch roles, user messages, thinking, injected blocks, and management/non-read-only tool history are stripped entirely, and one Pi compaction with the new member model runs automatically when over 50k tokens',
 		}),
 	),
 	cloneFocus: Type.Optional(
 		Type.String({
-			description: "可选：配合 cloneFrom 使用，超 50k token 触发 Pi 压缩时的聚焦方向提示（≤300 字）",
+			description: "Optional: used with cloneFrom; focus hint for the Pi compaction triggered when over 50k tokens (≤300 chars)",
 		}),
 	),
 };
@@ -39,22 +39,22 @@ const basePersonFields = {
 const staffRoleField = Type.Optional(
 	Type.Enum(["worker", "reviewer", "planner"], {
 		description:
-			"默认 worker。写代码与改测试用 worker；纯只读审查、复现与独立复核必须用 reviewer（避免触发写门禁与空隔离目录）；复杂方案设计用 planner",
+			"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use planner for complex design work",
 	}),
 );
 
 const departmentSchema = Type.Object({
 	name: Type.String({
-		description: "常驻职能部门名（跨任务保留，如 研发部 / 质量部 / 前端部；严禁用代码目录或技术名词如 core / 运行时）",
+		description: "A standing department name kept across tasks (e.g. R&D / QA / Frontend); never a code directory or technical jargon such as core / runtime",
 	}),
 	parent: Type.Optional(
 		Type.String({
-			description: "可选：上级常驻部门名（用于直接建多级子部门，可填已有部门或同批前面声明的部门；受 maxDepartmentDepth 限制）",
+			description: "Optional: parent standing department name (builds multi-level sub-departments directly; may be an existing department or one declared earlier in this batch; subject to maxDepartmentDepth)",
 		}),
 	),
 	manager: Type.Optional(
 		Type.Object(basePersonFields, {
-			description: "该部门部长（自动设为 role: manager；新建部门必填，向已有部门补员时可省略）",
+			description: "Manager of this department (automatically set to role: manager; required for a new department, may be omitted when reinforcing an existing department)",
 		}),
 	),
 	members: Type.Optional(
@@ -63,7 +63,7 @@ const departmentSchema = Type.Object({
 				...basePersonFields,
 				role: staffRoleField,
 			}),
-			{ description: "可选：该部门下属普通成员（worker/reviewer/planner；部长请填在 manager 字段）" },
+			{ description: "Optional: ordinary members under this department (worker/reviewer/planner; put the manager in the manager field)" },
 		),
 	),
 });
@@ -73,18 +73,18 @@ const flatMemberSchema = Type.Object({
 	role: Type.Optional(
 		Type.Enum(["manager", "worker", "reviewer", "planner"], {
 			description:
-				"默认 worker。写代码与改测试用 worker；纯只读审查、复现与独立复核必须用 reviewer（避免触发写门禁与空隔离目录）；部门统筹用 manager；复杂方案设计用 planner",
+				"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use manager for department coordination; use planner for complex design work",
 		}),
 	),
 	department: Type.Optional(
 		Type.String({
 			description:
-				'常驻职能部门名（跨任务保留，如 研发部 / 质量部 / 前端部；严禁用代码目录或技术名词如 core / 运行时）。留空 = 直属 boss。进尚不存在的新部门时，推荐改用顶层 departments 参数，或同批带一名 role: "manager" 的部长',
+				'A standing department name kept across tasks (e.g. R&D / QA / Frontend); never a code directory or technical jargon such as core / runtime. Leave empty = direct boss. To enter a department that does not exist yet, prefer the top-level departments parameter, or bring a member with role: "manager" in the same batch',
 		}),
 	),
 	parentDepartment: Type.Optional(
 		Type.String({
-			description: "可选：配合 department 使用，指定新建子部门的上级部门名（推荐直接用顶层 departments[].parent）",
+			description: "Optional: used with department to name the parent of a new sub-department (prefer departments[].parent at the top level)",
 		}),
 	),
 });
@@ -93,12 +93,12 @@ const parameters = Type.Object({
 	departments: Type.Optional(
 		Type.Array(departmentSchema, {
 			description:
-				"推荐（多职能/中大型团队）：按常驻职能部门成组招募，一次完成建部、任命部长与配齐组员；支持用 parent 同批建子部门，也可省略 manager 向已有部门补员",
+				"Recommended (multi-function / medium-to-large teams): recruit group by standing function department, building the department, appointing its manager, and assembling its members in one call; supports building sub-departments in the same batch via parent, and adding members to an existing department by omitting manager",
 		}),
 	),
 	members: Type.Optional(
 		Type.Array(flatMemberSchema, {
-			description: "可选：招募直属 boss 成员（department 留空）或平铺指定 department；可与 departments 同批混用，整批只弹一次审批",
+			description: "Optional: recruit direct boss members (department left empty) or assign department flatly; can be mixed with departments in one batch, with only one approval prompt for the whole batch",
 		}),
 	),
 });
@@ -189,8 +189,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"批量招募团队成员。支持按 departments（常驻职能部门）一次建部配齐部长与组员，也支持用 members 招募直属 boss 成员，二者可同批混用且整批只弹一次审批。按任务难度与缺口配置人力，优先复用已有空闲匹配成员。空团队首批需审批；已有团队招完少于 10 人直接免审入册；满 10 人后单批达现有规模 30%（向上取整）才需审批；超过硬上限会被拒绝。",
-		promptSnippet: "按任务难度批量招募直属成员或按 departments 一次建部招人（支持 cloneFrom 克隆）。",
+			"Batch-recruit team members. Builds standing function departments with manager and members in one departments call, or recruits direct boss members via members; the two can be mixed in one batch with a single approval prompt. Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, hires that keep it under 10 members are admitted without approval; at 10+ members, a single batch reaching 30% (rounded up) of current size needs approval; exceeding the hard cap is rejected.",
+		promptSnippet: "Batch-recruit direct members by task difficulty, or staff standing departments in one departments call (supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();
