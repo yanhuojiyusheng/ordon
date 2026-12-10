@@ -394,7 +394,7 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
  * 工具入口（`src/tools/member/get-task.ts`）据此把回执标为失败态（`isError`）：
  * 只有纯文本「找不到你可以查看的未结单任务」而没有错误标记时，模型会把查不到当成成功返回。
  */
-export const MEMBER_TASK_NOT_FOUND_PREFIX = "找不到你可以查看的未结单任务：";
+export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
 /**
  * 成员侧账本文件存在但读不出来（0 字节/坏 JSON）时回执的前缀。
  *
@@ -439,9 +439,9 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 	if (taskId) {
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
-			const wt = found.worktreeBranch ? `\nworktree：${found.worktreeBranch}` : "";
-			const targetLine = found.target !== memberName ? `\n负责人：${found.target}` : "";
-			const titleLine = found.title ? `\n标题：${found.title}` : "";
+			const wt = found.worktreeBranch ? `\nworktree: ${found.worktreeBranch}` : "";
+			const targetLine = found.target !== memberName ? `\nOwner: ${found.target}` : "";
+			const titleLine = found.title ? `\nTitle: ${found.title}` : "";
 			let parentLine = "";
 			if (found.target === memberName && typeof found.parentTaskId === "string" && found.parentTaskId.trim()) {
 				const pid = found.parentTaskId.trim();
@@ -452,7 +452,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 					: pHist
 						? deriveTaskTitle(pHist.title, String(pHist.text ?? ""))
 						: "";
-				parentLine = `\n上级任务：${pid}${pTitle ? ` · ${pTitle}` : ""}`;
+				parentLine = `\nParent task: ${pid}${pTitle ? ` · ${pTitle}` : ""}`;
 			}
 			const reworkPart =
 				typeof found.lastReworkText === "string" && found.lastReworkText.trim()
@@ -482,21 +482,21 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 				let fileLine = "";
 				if (existsSync(pBody)) {
 					try {
-						if (readFileSync(pBody, "utf8") === pText) fileLine = `\n任务文件：${pBody}`;
+						if (readFileSync(pBody, "utf8") === pText) fileLine = `\nTask file: ${pBody}`;
 					} catch {
 						// 读不到正文文件时只保留 get_task 指路。
 					}
 				}
 				return withDiagnostics(
-					`[PARENT TASK ${pLive.taskId}]（直属上级任务 · 只读参考）\n标题：${pTitle}\n状态：${pLive.state ?? "active"}\n负责人：${pLive.target ?? "boss"}\n派活人：${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`,
+					`[PARENT TASK ${pLive.taskId}] (direct parent task · read-only)\nTitle: ${pTitle}\nStatus: ${pLive.state ?? "active"}\nOwner: ${pLive.target ?? "boss"}\nAssigner: ${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`,
 				);
 			}
 			const pHist = findParentInHistory(stewardRoot, taskId);
 			if (pHist) {
 				const pTitle = deriveTaskTitle(pHist.title, String(pHist.text ?? ""));
-				const summaryPart = pHist.summary ? `\n\n[结单摘要]\n${pHist.summary}` : "";
+				const summaryPart = pHist.summary ? `\n\n[Finish summary]\n${pHist.summary}` : "";
 				return withDiagnostics(
-					`[PARENT TASK ${pHist.taskId}]（直属上级任务 · 已结单 ${pHist.outcome ?? "done"}）\n标题：${pTitle}\n负责人：${pHist.target ?? "boss"}\n派活人：${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`,
+					`[PARENT TASK ${pHist.taskId}] (direct parent task · finished ${pHist.outcome ?? "done"})\nTitle: ${pTitle}\nOwner: ${pHist.target ?? "boss"}\nAssigner: ${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`,
 				);
 			}
 		}
@@ -513,7 +513,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 
 	const sections: string[] = [];
 	if (own.length === 0) {
-		sections.push("[MY TASKS]\n暂时无未结单任务。");
+		sections.push("[MY TASKS]\nNo unclosed tasks.");
 	} else {
 		const lines = [`[MY TASKS ${own.length}]`];
 		for (const r of own) {

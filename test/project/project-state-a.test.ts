@@ -134,7 +134,7 @@ it("插入模式：成员忙时新活插进当前回合，而不是排队等", a
 	await runtime.executeTask("t-test-1", "w1", "读一下 package.json", join(paths2.reports, "t-test-1.md"));
 	expect(calls.length, `executeTask 应调用 runTask 一次，实际 ${calls.length}`).toBe(1);
 	expect(calls[0]!.name, `派活对象错了：${calls[0]!.name}`).toBe("w1");
-	expect(calls[0]!.text.includes("新增任务 t-test-1"), `触发消息应指明任务编号：${calls[0]!.text}`).toBeTruthy();
+	expect(calls[0]!.text.includes("New task t-test-1"), `触发消息应指明任务编号：${calls[0]!.text}`).toBeTruthy();
 	expect(runtime.memberContextOf("w1")?.state.includes("读一下 package.json"), "成员状态块 [TASKS] 应包含完整任务原文").toBeTruthy();
 	runtime.stop();
 });

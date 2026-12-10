@@ -121,7 +121,7 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		type ChatMsg = { role: "user" | "assistant"; content: string };
 		const blockOf = (m: ChatMsg | LiveMessage): string | undefined => (m as { customType?: string }).customType;
 		const msg = (role: ChatMsg["role"], text: string): ChatMsg => ({ role, content: text });
-		const m1 = [msg("user", "[from boss]\n新增任务 t-1（详情见下方最新状态块 [TASKS]）")];
+		const m1 = [msg("user", "[from boss]\nNew task t-1 (details in the latest [TASKS] state block below)")];
 		const out1 = live.apply("w1", m1, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: true });
 		expect(out1.filter((m) => blockOf(m) === "steward-context").length, "上下文中只准存在 1 个状态块").toBe(1);
 		expect(blockOf(out1.at(-1)!), "首次应锚定在最新消息尾部").toBe("steward-context");
@@ -133,7 +133,7 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		expect(blockOf(out2[1]!) === "steward-context" && blockOf(out2.at(-1)!) !== "steward-context", "同轮冻结应留在原锚点不追尾").toBeTruthy();
 
 		// 新任务到达 reanchor=true：删老块并在最新位置插入新块
-		const m3 = [...m2, msg("user", "[from boss]\n新增任务 t-2（详情见下方最新状态块 [TASKS]）")];
+		const m3 = [...m2, msg("user", "[from boss]\nNew task t-2 (details in the latest [TASKS] state block below)")];
 		const out3 = live.apply("w1", m3, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1\n- t-2", scope: "s2", reanchor: true });
 		expect(out3.filter((m) => blockOf(m) === "steward-context").length, "重锚后旧块必须被删除，只留 1 个最新块").toBe(1);
 		expect(blockOf(out3.at(-1)!) === "steward-context" && (out3.at(-1) as LiveMessage).content.includes("t-2"), "新块必须落在最新尾部").toBeTruthy();
@@ -368,7 +368,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		const revTasks = runtime.assignedTasksOf("m_rev");
 		expect(revTasks.length, `审查部部长作为非写角色应同时激活两条任务而非阻塞排队，实际：${revTasks.length}`).toBe(2);
-		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`新增任务 ${revTasks[1]!.taskId}`)), `并行新任务应立刻通过 insert 唤醒老陈：${JSON.stringify(inserted)}`).toBeTruthy();
+		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`New task ${revTasks[1]!.taskId}`)), `并行新任务应立刻通过 insert 唤醒老陈：${JSON.stringify(inserted)}`).toBeTruthy();
 
 		// 4) 老周通过 report(kind="done", taskId=t2Id) 提交验收：精准路由给老陈（不越级进 boss！）
 		handler("m_fix", {

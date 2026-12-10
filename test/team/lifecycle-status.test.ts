@@ -533,7 +533,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		const t2 = await runtime.createTask("w1", "收口上一轮 WIP");
 		expect(t2.taskId, `第 2 单应派活成功：${JSON.stringify(t2)}`).toBeTruthy();
 		await runtime.settlePending();
-		expect(capturedPrompts[1]?.includes("[上一轮超时现场]") &&
+		expect(capturedPrompts[1]?.includes("[Previous-round timeout]") &&
 				capturedPrompts[1]?.includes(t1.taskId) &&
 				capturedPrompts[1]?.includes("node scripts/unit.mjs worktree --skip-build"), `续跑第 2 单必须自动附上上一轮超时现场：${capturedPrompts[1]}`).toBeTruthy();
 
@@ -541,7 +541,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		const t3 = await runtime.createTask("w1", "正常新任务");
 		expect(t3.taskId, `第 3 单应派活成功：${JSON.stringify(t3)}`).toBeTruthy();
 		await runtime.settlePending();
-		expect(!capturedPrompts[2]?.includes("[上一轮超时现场]"), `超时现场消费一次后不应重复注入：${capturedPrompts[2]}`).toBeTruthy();
+		expect(!capturedPrompts[2]?.includes("[Previous-round timeout]"), `超时现场消费一次后不应重复注入：${capturedPrompts[2]}`).toBeTruthy();
 
 		// 第 4 单再次超时后换代次（模拟解雇重聘 generation+1）：新人不得继承旧代次的超时现场。
 		const t4 = await runtime.createTask("w1", "再次超时");
@@ -552,7 +552,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		const t5 = await runtime.createTask("w1", "新代次首单");
 		expect(t5.taskId, `第 5 单应派活成功：${JSON.stringify(t5)}`).toBeTruthy();
 		await runtime.settlePending();
-		expect(!capturedPrompts[4]?.includes("[上一轮超时现场]"), `新代次成员不应继承旧代次的超时现场：${capturedPrompts[4]}`).toBeTruthy();
+		expect(!capturedPrompts[4]?.includes("[Previous-round timeout]"), `新代次成员不应继承旧代次的超时现场：${capturedPrompts[4]}`).toBeTruthy();
 	} finally {
 		await runtime.stop();
 	}

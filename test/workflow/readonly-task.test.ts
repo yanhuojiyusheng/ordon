@@ -163,7 +163,7 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 		const ledger = readTaskLedger(runtime.paths);
 		expect(ledger.get(t1.taskId)?.readOnly).toBe(true);
 		expect(ledger.get(t2.taskId)?.readOnly).toBe(true);
-		expect(prompts.every((p) => p.text.includes("【只读分析单】"))).toBe(true);
+		expect(prompts.every((p) => p.text.includes("[Read-only analysis task]"))).toBe(true);
 		// 起跑前已为两位成员打开任务级只读守卫
 		expect(toggles).toContainEqual({ member: "w1", readOnly: true });
 		expect(toggles).toContainEqual({ member: "w2", readOnly: true });

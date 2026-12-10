@@ -100,7 +100,7 @@ it("task-ledger-persist/E10f(R5 stale)-投递等待期活工单迁移部门/发�
 			`成功投递只允许一条、不得重发：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBe(1);
 		expect(
-			talk.message.includes("补写未登记") && talk.message.includes("归属"),
+			talk.message.includes("ledger write-back was not registered") && talk.message.includes("owner"),
 			`换派活人后补写必须按旧快照拒写并说明归属已变：${talk.message}`,
 		).toBeTruthy();
 		const after = readTaskLedger(fixture.paths).get(taskId);

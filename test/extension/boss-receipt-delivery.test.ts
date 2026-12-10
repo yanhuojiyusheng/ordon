@@ -192,7 +192,7 @@ it("结构化派活：formatTaskBrief 拼装紧凑键值契约（无 steward-map
 		runtime.pool.insert = async () => "";
 		await internals(runtime).handleDelegate({ name: "m1", generation: 1 }, eventOfKind(events[0], "delegate", "manager 派活"));
 		await runtime.settlePending(1000);
-		expect(sent[0]?.includes("新增任务 "), `manager 派活应发精简触发消息：${sent[0]}`).toBeTruthy();
+		expect(sent[0]?.includes("New task "), `manager 派活应发精简触发消息：${sent[0]}`).toBeTruthy();
 		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- boundaries: 勿改返回值 | 不 commit") && !activeW1State.includes("<steward-map>"), `manager 派活应把紧凑契约送达 worker 状态块：${activeW1State}`).toBeTruthy();
 		runtime.stop();
 	} finally {
@@ -360,7 +360,7 @@ it("去重注入：成员连续接活对未变黑板/笔记/事实使用轻量�
 
 		// 第 1 次派活：触发消息精简，board/notes 由动态状态块 [STEWARD ACTIVE] 承载。
 		await runtime.executeTask("t-d1", "w1", "步骤 1", join(paths.reports, "t-d1.md"));
-		expect((sent[0] ?? "").includes("新增任务 t-d1") && !(sent[0] ?? "").includes("黑板第一版"), `派活触发消息应保持精简：${sent[0]}`).toBeTruthy();
+		expect((sent[0] ?? "").includes("New task t-d1") && !(sent[0] ?? "").includes("黑板第一版"), `派活触发消息应保持精简：${sent[0]}`).toBeTruthy();
 		const state1 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state1.includes("黑板第一版：保持兼容") && state1.includes("笔记第一版：别动导出名"), `状态块应注入完整黑板与笔记：${state1}`).toBeTruthy();
 

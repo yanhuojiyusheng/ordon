@@ -1276,7 +1276,10 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 
 		// 核对新部长 m1 可查看并结单已移交工单，且 w1 交卷回执路由到 m1 而非 boss
 		const m1View = readMemberTasksFromDisk(paths.root, "m1", "manager", "t-w2-rev");
-		expect(m1View.includes("[TASK t-w2-rev]") && m1View.includes("负责人：w2"), `新部长应能 get_task 查看移交单：${m1View}`).toBeTruthy();
+		expect(
+			m1View.includes("[TASK t-w2-rev]") &&
+				// 布局来自 runtime-tasks.ts（阿岩波 1 待英译）：中英双兼容，任一措辞都算通过。
+				(m1View.includes("负责人：w2") || m1View.includes("Owner: w2")), `新部长应能 get_task 查看移交单：${m1View}`).toBeTruthy();
 		const finishByNewMgr = await rt.finishTask("m1", "t-w2-rev", { outcome: "done", summary: "新部长验收通过" });
 		expect(finishByNewMgr.ok, `新部长应可直接 finish_task 结单移交单：${msgOf(finishByNewMgr)}`).toBeTruthy();
 

@@ -113,9 +113,9 @@ it("task-ledger-persist/D9-原地追加（R5）：成员已在该 worktree 里�
 			).toBe(wtRec.path);
 			// 投递不能被锁忙牵连，但调用者必须看见「已送达、补写未登记（锁忙）」。
 			expect(
-				talk.message.includes("正文已送达") &&
-					talk.message.includes("账本补写未登记") &&
-					talk.message.includes("占用项目锁"),
+				talk.message.includes("body delivered") &&
+					talk.message.includes("ledger write-back was not registered") &&
+					talk.message.includes("holds the project lock"),
 				`锁忙补写失败必须回到回执里：${talk.message}`,
 			).toBeTruthy();
 		} finally {

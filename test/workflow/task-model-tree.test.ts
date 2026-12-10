@@ -252,7 +252,7 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const parentState = rt.memberContextOf("m_fix", false)?.state ?? "";
 		expect(parentState.includes(`read ${parentPath}`), `前台父任务指路应指向本团队正文：${parentState.slice(0, 500)}`).toBeTruthy();
 		const rackParent = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
-		expect(rackParent.includes(`任务文件：${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`).toBeTruthy();
+		expect(rackParent.includes(`Task file: ${parentPath}`), `rack 父任务指路应指向本团队正文：${rackParent.slice(0, 500)}`).toBeTruthy();
 
 		// 把账本 taskFile 改成默认团队的同 ID 正文（内容故意正确），再让本团队正文错配；
 		// 前台与 rack 都必须忽略旧值、且不提示错配文件。
@@ -268,14 +268,14 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 		const mismatchState = rt.memberContextOf("m_fix", false)?.state ?? "";
 		expect(!mismatchState.includes(`read ${parentPath}`) && !mismatchState.includes(`read ${wrongParentPath}`), `前台父正文错配时不得给任何 read 指路：${mismatchState.slice(0, 500)}`).toBeTruthy();
 		const mismatchRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
-		expect(!mismatchRack.includes("任务文件："), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`).toBeTruthy();
+		expect(!mismatchRack.includes("Task file: "), `rack 父正文错配时不得给任务文件指路：${mismatchRack.slice(0, 500)}`).toBeTruthy();
 
 		// 恢复正常正文后，两端都只认本团队派生路径，不认账本里默认团队的旧 taskFile。
 		writeFileSync(parentPath, parentText!, "utf8");
 		const restoredState = rt.memberContextOf("m_fix", false)?.state ?? "";
 		expect(restoredState.includes(`read ${parentPath}`) && !restoredState.includes(`read ${wrongParentPath}`), `恢复后前台应指回本团队正文：${restoredState.slice(0, 500)}`).toBeTruthy();
 		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
-		expect(restoredRack.includes(`任务文件：${parentPath}`) && !restoredRack.includes(wrongParentPath), `恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`).toBeTruthy();
+		expect(restoredRack.includes(`Task file: ${parentPath}`) && !restoredRack.includes(wrongParentPath), `恢复后 rack 应指回本团队正文：${restoredRack.slice(0, 500)}`).toBeTruthy();
 
 		// 5) 旧 `.steward/teams/default/` 布局：路径由 projectStewardRoot 决定，指路必须跟着旧目录走。
 		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
@@ -298,6 +298,46 @@ it("task-model/state-paths：命名团队的黑板/笔记/超长正文指路都�
 			rmSync(legacyRoot, { recursive: true, force: true });
 		}
 		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("task-model/assign-prefix：生产端英文派活前缀，历史中文前缀任务文本仍原样可见", async () => {
+	const { readTaskLedger, writeTaskLedger } = __load1;
+
+	const dir = mkdtempSync(join(tmpdir(), "steward-assign-prefix-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const sent: string[] = [];
+		rt.pool.runTask = async (_name, text) => {
+			sent.push(text);
+			return { status: "done", text: "交付完成" };
+		};
+		rt.pool.insert = async (_name, text) => {
+			sent.push(text);
+			return "";
+		};
+		rt.pool.setContext = async () => {};
+		rt.pool.say = async () => {};
+		try {
+			// 1) 新派活走英文前缀，且旧中文前缀在生产端消失
+			const t = await rt.createTask("w1", "改缓存淘汰策略并补单测", "m_fix");
+			await rt.settlePending(2000);
+			expect(sent.some((text) => text.includes(`New task ${t.taskId}`)), `派活触发消息应使用英文前缀：${sent.join(" | ")}`).toBeTruthy();
+			expect(sent.every((text) => !text.includes("新增任务 ")), `生产端不得再发中文派活前缀：${sent.join(" | ")}`).toBeTruthy();
+
+			// 2) 历史行仍是中文前缀正文：读取侧原样透传，不得丢正文或改写行
+			const ledger = readTaskLedger(paths);
+			const row = ledger.get(t.taskId);
+			expect(row, "前置：任务行必须存在").toBeDefined();
+			row!.text = `[from boss]\n新增任务 ${t.taskId}（详情见下方最新状态块 [TASKS]）`;
+			writeTaskLedger(paths, ledger);
+			expect(rt.getTaskText({ taskId: t.taskId }).includes(`新增任务 ${t.taskId}`), "前台 getTaskText 必须原样保留历史中文前缀正文").toBeTruthy();
+		} finally {
+			rt.stop();
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -496,16 +536,16 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 			expect(overview.includes(`parent=${l1.taskId}`) && overview.includes("实现分段锁LRU淘汰"), `成员 get_task 列表应含 parent 与 title：\n${overview}`).toBeTruthy();
 
 			const ownDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l2.taskId);
-			expect(ownDetail.includes("标题：实现分段锁LRU淘汰") && ownDetail.includes(`上级任务：${l1.taskId} · 缓存淘汰算法统筹`), `自身详情应带标题与上级任务：\n${ownDetail}`).toBeTruthy();
+			expect(ownDetail.includes("Title: 实现分段锁LRU淘汰") && ownDetail.includes(`Parent task: ${l1.taskId} · 缓存淘汰算法统筹`), `自身详情应带标题与Parent task: \n${ownDetail}`).toBeTruthy();
 
 			const parentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
 			expect(parentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && parentDetail.includes("统筹修复部完成缓存淘汰算法与单测验证"), `成员按 taskId 应可只读查看直属父任务全文：\n${parentDetail}`).toBeTruthy();
 
 			const grandParentRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", root.taskId);
-			expect(grandParentRefused.includes("找不到你可以查看"), `成员不得越级读取祖父任务：${grandParentRefused}`).toBeTruthy();
+			expect(grandParentRefused.includes("No unclosed tasks you can view"), `成员不得越级读取祖父任务：${grandParentRefused}`).toBeTruthy();
 
 			const siblingRefused = readMemberTasksFromDisk(paths.root, "w1", "worker", sibling.taskId);
-			expect(siblingRefused.includes("找不到你可以查看"), `成员不得读取兄弟子任务：${siblingRefused}`).toBeTruthy();
+			expect(siblingRefused.includes("No unclosed tasks you can view"), `成员不得读取兄弟子任务：${siblingRefused}`).toBeTruthy();
 
 			// 3) 名下仍有未结子单时，父任务不能直接结为 done；若父任务取消进入 task-history.jsonl，仍在途的子任务执行人依然能查到直属父任务
 			const blockedDone = await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "统筹阶段已收口" });
@@ -513,7 +553,7 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 			const cancelledParent = await rt.finishTask("boss", l1.taskId, { outcome: "cancelled", summary: "统筹阶段已收口" });
 			expect(cancelledParent.ok, `取消父任务应成功：${cancelledParent.message}`).toBeTruthy();
 			const closedParentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
-			expect(closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("已结单 cancelled") && closedParentDetail.includes("统筹阶段已收口"), `父任务结单后成员仍应可查阅直属父任务历史：\n${closedParentDetail}`).toBeTruthy();
+			expect(closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("finished cancelled") && closedParentDetail.includes("统筹阶段已收口"), `父任务结单后成员仍应可查阅直属父任务历史：\n${closedParentDetail}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}

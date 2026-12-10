@@ -52,13 +52,13 @@ it("member-tasks：历史日志末尾是截断坏行时，仍能命中有效父�
 	try {
 		const ownDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-child");
 		expect(
-			ownDetail.includes(`上级任务：${PARENT.taskId} · ${PARENT.title}`),
+			ownDetail.includes(`Parent task: ${PARENT.taskId} · ${PARENT.title}`),
 			`末尾坏行不得遮住有效父任务标题（实际回执：\n${ownDetail}）`,
 		).toBeTruthy();
 		const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
 		expect(
 			parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) &&
-				parentDetail.includes("已结单 done") &&
+				parentDetail.includes("finished done") &&
 				parentDetail.includes(PARENT.summary),
 			`末尾坏行不得阻断 get_task(parentId) 命中历史父任务（实际回执：\n${parentDetail}）`,
 		).toBeTruthy();
@@ -77,11 +77,11 @@ it("member-tasks：历史日志中间夹着坏行时，反向扫描继续向前�
 	try {
 		const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
 		expect(
-			parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) && parentDetail.includes("已结单 done"),
+			parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) && parentDetail.includes("finished done"),
 			`中间坏行不得阻断历史父任务查询（实际回执：\n${parentDetail}）`,
 		).toBeTruthy();
 		const laterDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-later");
-		expect(laterDetail.includes("找不到你可以查看"), "非直属父任务（无任何自身任务以其为 parent）不得被读到").toBeTruthy();
+		expect(laterDetail.includes("No unclosed tasks you can view"), "非直属父任务（无任何自身任务以其为 parent）不得被读到").toBeTruthy();
 	} finally {
 		cleanup();
 	}

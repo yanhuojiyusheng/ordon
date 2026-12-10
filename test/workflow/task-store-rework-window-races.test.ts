@@ -248,7 +248,7 @@ it("task-ledger-persist/E17-竞态一：登记后入队前的 await 窗口里再
 	rt.pool.runTask = async (name, text, ...rest) => {
 		roundPrompts.push({ name, text, dir: rt.pool.memberDir(name) });
 		// 起跑提示改为指向最新契约后，正文不再贴在 prompt 里；闸门按「这是返工回合」识别。
-		if (text.includes("的返工")) await runGate.promise;
+		if (text.includes("Rework task")) await runGate.promise;
 		return recordedRun(name, text, ...rest);
 	};
 	const firstText = "打回：第一条指令";

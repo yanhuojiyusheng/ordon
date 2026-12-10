@@ -266,14 +266,14 @@ const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
  * 工具入口（`src/tools/boss/get-task.ts`）据此把回执标为失败态（`isError`）：
  * 只有纯文本「找不到任务」而没有错误标记时，模型会把查不到当成成功返回。
  */
-export const TASK_NOT_FOUND_PREFIX = "找不到任务：";
+export const TASK_NOT_FOUND_PREFIX = "Task not found: ";
 /**
  * 账本文件存在但读不出来时 `getTaskText` 回执的前缀。
  *
  * 工具入口（`src/tools/boss/get-task.ts`）据此标 `isError`：读坏绝不能伪装成
  * 「没有任务」或「找不到任务」，否则模型会以为账本是空的。
  */
-export const TASK_LEDGER_UNREADABLE_PREFIX = "任务账本损坏";
+export const TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 /** 收尾窗口允许的行状态：成员已 `report(done)` 会把行翻成 `pending_review`，那也是本次回合的合法终态。 */
 const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
 
@@ -289,13 +289,13 @@ type ReworkOutcome = {
 function describeUnpersistedReason(reason: TaskLedgerUnpersistedReason): string {
 	switch (reason) {
 		case "busy":
-			return "另一个 Steward 进程正占用项目锁";
+			return "another Steward process holds the project lock";
 		case "read":
-			return "任务账本损坏、读不出来";
+			return "task ledger is corrupt and cannot be read";
 		case "write":
-			return "任务账本写盘失败";
+			return "task ledger write failed";
 		case "callback":
-			return "返工写入撞上了另一个 Steward 进程的锁";
+			return "the rework write hit another Steward process's lock";
 	}
 }
 
@@ -353,7 +353,7 @@ function finishRowFingerprint(rec: AssignedTaskRecord): string {
 
 /** R5 补写结局 → 回执附注：投递已成功，但必须让调用方看见哪一类账本补写没登记。 */
 function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred = false): string {
-	const deliveredLabel = deferred ? "正文已并入待启动回合" : "正文已送达";
+	const deliveredLabel = deferred ? "body merged into the pending run" : "body delivered";
 	switch (result.status) {
 		case "registered":
 		case "unchanged":
@@ -361,12 +361,12 @@ function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred =
 		case "conflict": {
 			const registered = result.registered;
 			const preview = registered.length > 60 ? `${registered.slice(0, 60)}…` : registered;
-			return `（${deliveredLabel}；但本条账本补写未登记：同一工单另一条已接受返工先登记了最新要求，当前记录以先登记文本「${preview || "（空）"}」为准，请先核对 get_task/[TASKS] 再决定是否重发。）`;
+			return ` (${deliveredLabel}; but this ledger write-back was not registered: another accepted rework for the same task registered the latest requirement first, so the current record follows the first-registered text "${preview || "(empty)"}" — cross-check get_task/[TASKS] before resending.)`;
 		}
 		case "stale":
-			return `（${deliveredLabel}；但该工单已换轮、状态或归属已变，本条账本补写未登记，请以 get_task/[TASKS] 为准核对后再处理。）`;
+			return ` (${deliveredLabel}; but this task changed run, state or owner, so this ledger write-back was not registered; cross-check get_task/[TASKS] before handling.)`;
 		case "unpersisted":
-			return `（${deliveredLabel}；但账本补写未登记（${describeUnpersistedReason(result.reason)}），最新返工要求暂未落盘，请先核对 get_task/[TASKS]，勿按同一请求盲目重发。）`;
+			return ` (${deliveredLabel}; but the ledger write-back was not registered (${describeUnpersistedReason(result.reason)}); the latest rework requirement was not persisted — cross-check get_task/[TASKS] and do not blindly resend the same request.)`;
 	}
 }
 
@@ -1627,9 +1627,10 @@ export class TaskController {
 		// 读坏 ≠ 空账本：先回一条可辨认的读错，而不是在空/旧内存快照上回答「找不到任务」。
 		const ledgerFault = this.host.taskStore.readFault;
 		if (ledgerFault) {
+			// 底层账本报错文案可能仍是中文：统一在英文前缀之后复述原因，入口据此标 isError。
 			return ledgerFault.message.startsWith(TASK_LEDGER_UNREADABLE_PREFIX)
 				? ledgerFault.message
-				: `${TASK_LEDGER_UNREADABLE_PREFIX}：${ledgerFault.message}`;
+				: `${TASK_LEDGER_UNREADABLE_PREFIX}: ${ledgerFault.message}`;
 		}
 		const now = Date.now();
 		const formatInlinePlan = (plan: TaskPlanSnapshot | undefined): string => {
@@ -1643,28 +1644,28 @@ export class TaskController {
 			if (cleanId.toLowerCase() === "goal") {
 				const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
 				const goal = bossActive ? extractTaskGoal(bossActive.text) : this.host.planState.task;
-				return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "当前没有设定任务目标。";
+				return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "No task goal has been set.";
 			}
 			const rec = this.host.assignedTasks.get(cleanId);
 			if (rec) {
-				const wt = rec.worktreeBranch ? `\nworktree：${rec.worktreeBranch}` : "";
-				const titleLine = rec.title ? `\n标题：${rec.title}` : "";
-				const parentLine = rec.parentTaskId ? `\n上级任务：${rec.parentTaskId}` : "";
+				const wt = rec.worktreeBranch ? `\nworktree: ${rec.worktreeBranch}` : "";
+				const titleLine = rec.title ? `\nTitle: ${rec.title}` : "";
+				const parentLine = rec.parentTaskId ? `\nParent task: ${rec.parentTaskId}` : "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
 					? (() => {
 							const counts = planCounts(rec.plan);
 							const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
-							return `\n\n[PLAN ${counts.done}/${counts.total} · ${age}前更新]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
+							return `\n\n[PLAN ${counts.done}/${counts.total} · updated ${age} ago]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
 						})()
 					: "";
 				const reworkBlock = rec.lastReworkText ? `\n\n[最新返工要求]\n${rec.lastReworkText}` : "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\n状态：${rec.state}\n负责人：${ownerLabel}\n派活人：${rec.assignerLabel}${parentLine}${wt}\n报告：${rec.reportPath}\n\n${rec.text}${reworkBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${wt}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
-				return `[TASK ${cleanId}]\n状态：active\n负责人：${this.host.codenameOf(pending.target)}\n派活人：${pending.sender}\n\n${pending.text}`;
+				return `[TASK ${cleanId}]\nStatus: active\nOwner: ${this.host.codenameOf(pending.target)}\nAssigner: ${pending.sender}\n\n${pending.text}`;
 			}
 			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
 		}
@@ -1703,9 +1704,9 @@ export class TaskController {
 			const withPlan = visiblePlanRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
 			if (withPlan.length === 0) {
 				if (rawGoal && bossRecords.length === 0) {
-					parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\n当前暂无登记中的执行计划（plan）。`);
+					parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\nNo active plans registered.`);
 				} else {
-					parts.push("[ACTIVE PLANS]\n当前暂无登记中的执行计划（plan）。");
+					parts.push("[ACTIVE PLANS]\nNo active plans registered.");
 				}
 			} else {
 				const planBlocks = [`[ACTIVE PLANS ${withPlan.length}]`];
@@ -1714,7 +1715,7 @@ export class TaskController {
 					const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
 					const goal = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
 					const shortGoal = clipText(goal, 80);
-					planBlocks.push(`- ${ownerLabel} · ${rec.taskId}（${age}前更新）· ${shortGoal}`);
+					planBlocks.push(`- ${ownerLabel} · ${rec.taskId} (updated ${age} ago) · ${shortGoal}`);
 					for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
 						planBlocks.push(line);
 					}
@@ -1770,7 +1771,7 @@ export class TaskController {
 				parts.push(statusLines.join("\n"));
 			}
 			if (memberRecords.length === 0) {
-				parts.push("[ASSIGNED TASKS]\n当前没有未结单的成员工单。");
+				parts.push("[ASSIGNED TASKS]\nNo unclosed member tasks.");
 			} else {
 				const lines = [`[ASSIGNED TASKS ${memberRecords.length}]`];
 				for (const rec of memberRecords) {
@@ -1782,7 +1783,7 @@ export class TaskController {
 				parts.push(lines.join("\n"));
 			}
 			if (section === "assigned" && options.section === undefined && allRecords.some((r) => r.plan?.steps.length)) {
-				parts.push('全队执行计划树：get_task({ section: "plan" })');
+				parts.push('Team-wide plan tree: get_task({ section: "plan" })');
 			}
 		}
 		return parts.join("\n\n");
@@ -3260,7 +3261,7 @@ export class TaskController {
 		if (!this.host.taskQueues.has(target)) {
 			queueFallback();
 		} else {
-			const triggerText = messageFrom(opts.sender ?? fromLabel, `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`);
+			const triggerText = messageFrom(opts.sender ?? fromLabel, `New task ${taskId} (details in the latest [TASKS] state block below)`);
 			const targetMember = this.host.team.members[target];
 			const triggerStreaming: "steer" | "followUp" = targetMember && isSuperiorOf(this.host.team, fromId, targetMember)
 				? "steer"
@@ -4024,13 +4025,13 @@ export class TaskController {
 		const prevTimeout = this.lastTimeoutByMember.get(pending.target);
 		const consumedTimeout = prevTimeout && prevTimeout.generation === generation ? prevTimeout : undefined;
 		const timeoutNote = consumedTimeout
-			? `[上一轮超时现场] 上一轮任务 ${consumedTimeout.taskId} 因「${consumedTimeout.error}」被中止。\n${consumedTimeout.detail}`
+			? `[Previous-round timeout] The previous round's task ${consumedTimeout.taskId} was aborted due to "${consumedTimeout.error}".\n${consumedTimeout.detail}`
 			: undefined;
 
 		if (pending.reworkPrompt) {
 			const resumeNote = pending.reworkWorktree
-				? `（注：上次返工因会话中断未完成，请先核对当前 worktree 已有改动再继续完成任务 ${taskId}。）`
-				: `（注：上次返工因会话中断未完成，请先核对已有改动再继续完成任务 ${taskId}。）`;
+				? `(Note: the last rework did not finish because the session was interrupted; verify the existing changes in the current worktree before continuing task ${taskId}.)`
+				: `(Note: the last rework did not finish because the session was interrupted; verify the existing changes before continuing task ${taskId}.)`;
 			// 起跑提示指向最新契约，不重贴排队时暂存的旧正文：最新一段返工正文已由 `reworkTask` 落进
 			// `lastReworkText`（[TASKS] 的「最新返工要求」/`get_task` 可读），开跑那一刻以账本为准；
 			// 更早的合并段账本只保留最后一段，仍随提示词带上，避免窗口期正文被静默吞掉。
@@ -4039,9 +4040,9 @@ export class TaskController {
 			// 只有确认末段就是账本里的最新返工正文才省掉它；对不上（契约又被改过）时宁可整段带上，不静默丢正文。
 			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
 			const supplemental = keep.join("\n\n").trim();
-			const trigger = `继续任务 ${taskId} 的返工：返工要求以最新契约为准（见下方最新状态块 [TASKS]，需要全文时调用 get_task({ taskId: "${taskId}" }) 读取最新返工要求）。`;
+			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).`;
 			const readOnlyReworkNote = pending.readOnly
-				? "【只读分析单】禁止修改仓库文件（仅允许在 .pi/steward/tmp/ 写入设计稿或临时产物；如需改代码请汇报派活人另派写任务）。"
+				? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 				: undefined;
 			const parts = [messageFrom(pending.sender, trigger), readOnlyReworkNote, supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
 			return {
@@ -4051,11 +4052,11 @@ export class TaskController {
 			};
 		}
 		const readOnlyNote = pending.readOnly
-			? "【只读分析单】禁止修改仓库文件（仅允许在 .pi/steward/tmp/ 写入设计稿或临时产物；如需改代码请汇报派活人另派写任务）。"
+			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 			: undefined;
 		const trigger = prior
-			? `继续原任务 ${taskId}（先核对中断前的操作结果，完整任务与背景见下方最新状态块 [TASKS]）`
-			: `新增任务 ${taskId}（详情见下方最新状态块 [TASKS]）`;
+			? `Resume task ${taskId} (verify the outcome of the interrupted operation first; the full task and background are in the latest [TASKS] state block below)`
+			: `New task ${taskId} (details in the latest [TASKS] state block below)`;
 		const body = [trigger, readOnlyNote, timeoutNote].filter(Boolean).join("\n\n");
 		return {
 			prompt: messageFrom(pending.sender, body),

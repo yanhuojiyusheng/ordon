@@ -492,7 +492,7 @@ it("task-ledger-persist/E10b(R5 started)-原地追加进已开跑的回合也必
 		const talk = await rt.reworkTask("boss", taskId, text);
 		expect(talk.ok, `原地追加必须成功：${JSON.stringify(talk)}`).toBeTruthy();
 		expect(
-			!talk.message.includes("补写未登记"),
+			!talk.message.includes("ledger write-back was not registered"),
 			`无竞争时补写必须成功、回执不得带未登记附注：${talk.message}`,
 		).toBeTruthy();
 		expect(
@@ -606,8 +606,8 @@ it("task-ledger-persist/E10c(R5 conflict)-投递期间另一条已接受返工�
 			`成功投递只允许一条、不得重发：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBe(1);
 		expect(
-			talk.message.includes("补写未登记") &&
-				talk.message.includes("先登记") &&
+			talk.message.includes("ledger write-back was not registered") &&
+				talk.message.includes("first-registered") &&
 				talk.message.includes("另一条先登记的正文"),
 			`回执必须报冲突并给出当前已登记文本：${talk.message}`,
 		).toBeTruthy();
@@ -705,8 +705,8 @@ it("task-ledger-persist/E10d(R5 stale)-投递期间工单换轮：CAS 按 run �
 			`成功投递只允许一条、不得重发：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBe(1);
 		expect(
-			talk.message.includes("补写未登记") &&
-				talk.message.includes("已换轮、状态或归属已变") &&
+			talk.message.includes("ledger write-back was not registered") &&
+				talk.message.includes("changed run, state or owner") &&
 				talk.message.includes("get_task"),
 			`换轮时回执必须命中明确的 stale 附注并以 get_task 为准：${talk.message}`,
 		).toBeTruthy();
@@ -790,7 +790,7 @@ it("task-ledger-persist/E10e(R5 CAS)-投递等待期并行登记不同正文：�
 			`成功投递只允许一条、不得重发：${JSON.stringify(observations.inserts.map((i) => i.name))}`,
 		).toBe(1);
 		expect(
-			talk.message.includes("补写未登记") &&
+			talk.message.includes("ledger write-back was not registered") &&
 				talk.message.includes("并行写入的正文"),
 			`同文重发也必须经事务内核对、并行写入不同正文要报冲突并给出已登记文本：${talk.message}`,
 		).toBeTruthy();

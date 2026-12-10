@@ -178,7 +178,7 @@ it("会话压缩：/steward compact 拒绝运行中成员，空闲成员压缩�
 
 		// 压缩后下一次派活状态块依然保持完整最新黑板。
 		await runtime.executeTask("t-c2", "w1", "压缩后任务", join(paths.reports, "t-c2.md"));
-		expect((sent[1] ?? "").includes("新增任务 t-c2"), "压缩后派活应走精简触发消息").toBeTruthy();
+		expect((sent[1] ?? "").includes("New task t-c2"), "压缩后派活应走精简触发消息").toBeTruthy();
 		expect((runtime.memberContextOf("w1")?.state ?? "").includes("共享黑板内容"), "compact 后状态块仍应包含完整黑板").toBeTruthy();
 		runtime.stop();
 	} finally {

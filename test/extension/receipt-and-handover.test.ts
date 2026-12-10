@@ -173,7 +173,7 @@ it("回执路由：manager 派出的活完工后回执进主管会话，不进 b
 	const { lastEventAt, taskId } = runtime.tracker.get("w1");
 	const checkAt = lastEventAt + runtime.config.stallTimeoutMs + 1;
 	try {
-		expect(prompt.startsWith(`[from 阿管]\n新增任务 ${taskId}`), `主管派活用主管的代号作消息前缀：${prompt}`).toBeTruthy();
+		expect(prompt.startsWith(`[from 阿管]\nNew task ${taskId}`), `主管派活用主管的代号作消息前缀：${prompt}`).toBeTruthy();
 		expect(runtime.memberContextOf("w1").state.includes("改 README"), "成员状态块应带上主管派活原文").toBeTruthy();
 		runtime.tracker.tick(checkAt);
 		runtime.tracker.tick(checkAt + 5_000);

@@ -29,7 +29,7 @@ it("worktree：同一轮的写任务各自隔离，后来者等待已开始的�
 	const entered = withResolvers();
 	const release = withResolvers();
 	const taskName = (text: string): string => {
-		const match = text.match(/新增任务 (\S+?)(?:（|$)/);
+		const match = text.match(/New task (\S+?) \(/);
 		if (!match) return text;
 		const key = match[1];
 		if (!key) return text;
@@ -198,7 +198,7 @@ it("reload：只恢复本轮中断的任务，沿用临时会话的编号与工�
 		expect(replacement.resumeTasks(interrupted), "重载应接续内存中的原任务").toBe(1);
 		await replacement.settlePending();
 		expect(observed.length === 1 && observed[0]?.cwd === checkout, "应在原隔离目录续跑一次").toBeTruthy();
-		expect(observed[0]?.text.includes(`继续原任务 ${task.taskId}`), "应向成员下发带原编号的继续指令").toBeTruthy();
+		expect(observed[0]?.text.includes(`Resume task ${task.taskId}`), "应向成员下发带原编号的继续指令").toBeTruthy();
 		expect(existsSync(task.reportPath), "应沿用原报告路径").toBeTruthy();
 	} finally {
 		await previous.stopAndWait();
