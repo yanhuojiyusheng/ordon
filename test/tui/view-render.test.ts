@@ -213,7 +213,7 @@ it("view/animator：四阶段时间轴、并发上限、300ms 合并、暂停与
 });
 
 it("view/render：四档尺寸、详情页、帮助浮层渲染宽/高不溢出且 30 人性能达标", () => {
-	const team = makeTeamFixture(5, 6); // 1 直属 + 5*6 = 31 人
+	const team = makeTeamFixture(5, 6); // 1 direct report + 5*6 = 31 people
 	const feed = new ViewFeed();
 	feed.setBossModel("anthropic/claude-opus-4-5", "high");
 	feed.onBossTurnStart(10_000);

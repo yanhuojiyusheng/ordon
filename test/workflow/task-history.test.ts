@@ -189,7 +189,7 @@ const { appendTaskHistory } = await import(process.env.HIST_MOD);
 const { stewardPaths } = await import(process.env.HIST_PATHS);
 const paths = stewardPaths(process.env.HIST_DIR);
 const gate = process.env.HIST_GATE;
-// 两进程对齐在同一时刻起跑（跨进程真实竞争，不靠注入）。
+// Start both processes at the same instant (a real cross-process race, not injected).
 if (gate) {
 	const cell = new Int32Array(new SharedArrayBuffer(4));
 	while (!existsSync(gate)) Atomics.wait(cell, 0, 0, 1);
@@ -993,7 +993,7 @@ it("结单历史：父链跨旧位置文件（团队根目录 task-history.jsonl
 		),
 	];
 	writeFileSync(paths.taskHistory, `${rows.join("\n")}\n`, "utf8");
-	appendTaskHistory(paths, record("t-trigger")); // 601 行 → 触发压缩
+	appendTaskHistory(paths, record("t-trigger")); // 601 lines -> triggers compaction
 	const merged = readTaskHistoryAll(paths);
 	const ids = new Set(merged.map((h) => h.taskId));
 	expect(ids.has("t-m2"), "旧位置文件里的中间父单必须仍在").toBeTruthy();
@@ -1109,7 +1109,7 @@ it("结单历史：另一前台持 state 锁提交期间压缩跳过本轮，不
 		historyLines(paths).length,
 		`本轮应跳过压缩（保持 601 行），实际 ${historyLines(paths).length}`,
 	).toBe(601);
-	appendTaskHistory(paths, record("t-trigger")); // 锁释放后的下一轮压缩：C 已在账本里，父链必须留下
+	appendTaskHistory(paths, record("t-trigger")); // the next compaction after the lock is released: C is already in the ledger, so the parent chain must remain
 	const after = new Set(readTaskHistoryAll(paths).map((h) => h.taskId));
 	expect(
 		after.has("t-m2") && after.has("t-m1"),
@@ -1259,7 +1259,7 @@ for (let i = 0; i < Number(count); i += 1) {
 		department: "研发部",
 		text: prefix + "-" + i + " 的结单",
 		outcome: "done",
-		// createdAt 是历史行的必需字段（缺了 parseHistoryLine 直接丢行）。
+		// createdAt is a required field of history rows (without it parseHistoryLine drops the row).
 		createdAt: 1000 + i,
 		finishedAt: 1001 + i,
 	});

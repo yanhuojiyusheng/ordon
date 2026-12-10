@@ -339,7 +339,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
             if tm("has-session", "-t", TMUX_SESSION, check=False).returncode != 0:
                 break
             time.sleep(1)
-        snapshots["busy"] = frame  # 触发 break 的那一帧本身，不再重读文件
+        snapshots["busy"] = frame  # the very frame that triggered the break; the file is not re-read
         snapshots["busy_at"] = str(time.time())
         # absolute milliseconds at hit time: subtracting the first assignment's ts in timeline.jsonl yields
         # "seconds from dispatch to actually running", instead of trusting only this process's relative clock.
@@ -810,9 +810,9 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     # but when the model starts with a long paragraph, both frames may differ without being "the same sentence growing".
     # Both count as growth, but the comparison must be **cumulative**: adjacent-frame-only comparison also misreads
     # cursor blinking and the scrolling `↑ N lines` counter changing as "growing".
-    got_live = ""        # 第一次看到真正文的那一帧
-    grown = ""           # 之后内容真的变长/变了的那一帧
-    live_row = ""        # 第一次看到 `▸` 的那一帧整屏
+    got_live = ""        # the first frame in which real body text showed up
+    grown = ""           # the later frame in which the content really grew / changed
+    live_row = ""        # the whole screen of the first frame that showed `▸`
     live_row_text = ""
     trail: list[str] = []  # body text of the window's bottom row per frame (for printing)
     # time series of `▸` lines: "content changed within 0.2s" = really streaming, not frozen.

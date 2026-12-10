@@ -2,13 +2,13 @@ import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * 全局 setupFile：宿主隔离先于任何用例执行。
+ * Global setupFile: host isolation runs before any case.
  *
- * 单测默认不读用户真实的 `~/.pi/steward/config.json`、不写全局崩溃日志、不继承 Rack
- * 递归守卫变量（成员会话里跑测试时扩展入口会被静默早退，造成假红），也关掉后台临时目录清扫；
- * 同时把本仓库根加入 `GIT_CEILING_DIRECTORIES`，防止外部将 `TMPDIR` 设在仓内时非 git 临时夹具
- * 向上穿透继承宿主 `.git`，把测试分支/worktree 泄漏进主仓。
- * 需要验证对应行为的用例自己显式覆写环境变量，别依赖宿主默认值。
+ * By default unit tests must not read the user's real `~/.pi/steward/config.json`, must not write the global crash log, must not
+ * inherit the Rack recursion-guard variables (running tests inside a member session makes the extension entry exit silently and
+ * produces false reds), and must not run the background temp-dir sweep. It also adds this repo root to `GIT_CEILING_DIRECTORIES`
+ * so a non-git temp fixture cannot inherit the host's `.git` when `TMPDIR` is set inside the repo, leaking test branches/worktrees
+ * into the main repo. Cases that need to verify those behaviours must override the env explicitly instead of relying on host defaults.
  */
 process.env.PI_STEWARD_GLOBAL_CONFIG = "";
 process.env.PI_STEWARD_CRASH_LOG = "none";

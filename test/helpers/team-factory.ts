@@ -1,5 +1,6 @@
 /**
- * 强类型花名册工厂：只造数据、不起 rack，授权这类纯函数用例直接喂。
+ * Strongly-typed roster factory: it only builds data and never starts a rack, so pure-function cases like
+ * authorization can be fed directly.
  */
 
 import type { StewardPaths } from "../../src/project/paths.ts";
@@ -20,7 +21,7 @@ export interface SampleMemberInput {
 	department: string;
 }
 
-/** 两个部门各一个主管 + 一个工人/审查的最小花名册（纯内存对象，不落盘）。 */
+/** Minimal roster with one manager plus one worker/reviewer per department (pure in-memory objects, nothing on disk). */
 export function fixtureTeam(): Team {
 	return {
 		version: 1,
@@ -40,14 +41,14 @@ export function fixtureTeam(): Team {
 	};
 }
 
-/** 往真实花名册落一批成员并保存。 */
+/** Persist a batch of members into the real roster and save it. */
 export function buildSampleTeam(team: Team, paths: StewardPaths, inputs: SampleMemberInput[]): Member[] {
 	const hired = hireMembers(team, paths, inputs);
 	saveTeam(paths, team);
 	return hired;
 }
 
-/** 无终端的测试直接批准实际生成的申请；小团队免审时使用入册结果。 */
+/** Terminal-less tests approve the generated request directly; when a small team is exempt from approval, use the enrolment result. */
 export async function hireApproved(runtime: HireApprovalHost, inputs: HireInput[]): Promise<HireResult> {
 	const result = await runtime.hire(inputs);
 	const request = result.ok ? undefined : runtime.pendingApproval();

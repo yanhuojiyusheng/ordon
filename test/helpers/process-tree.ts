@@ -1,9 +1,10 @@
 /**
- * 进程树枚举与整棵后代回收（自 `scripts/unit/lib/process-tree.mjs` 迁移，行为保持不变）。
+ * Process-tree enumeration and whole-subtree reaping (migrated from `scripts/unit/lib/process-tree.mjs`, behaviour unchanged).
  *
- * 两处收口需要连孙进程一起收：单条用例超时；Vitest 用例结束后仍残留的探针。
- * 只按直接子进程收不够：夹具常用 `sh -c "… &"` 或包装器再派生一层，中间层一死，
- * 后代就被 init 收养，之后再没有 pid 可杀，还会继承 stdout/stderr 拖住外层命令。
+ * Two shutdown paths need grandchildren reaped too: a single case timing out; probes still alive after a Vitest case ends.
+ * Reaping only direct children is not enough: fixtures commonly run `sh -c "… &"` or spawn another layer through a wrapper,
+ * and once the middle layer dies its descendants are adopted by init -- no pid left to kill -- while they still hold stdout/stderr
+ * and keep the outer command hanging.
  */
 
 import { spawnSync } from "node:child_process";
@@ -12,8 +13,8 @@ import { readFileSync, readdirSync } from "node:fs";
 export type ChildEnumMode = "proc" | "ps" | "none";
 
 /**
- * 子进程枚举能力：`proc`（Linux 经 `/proc`）、`ps`（其它 POSIX）、`none`（win32）。
- * `STEWARD_UNIT_TEST_CHILD_ENUM` 仅供夹具注入，用来强制走某条分支（尤其 `none`）。
+ * Child-enumeration capability: `proc` (Linux via `/proc`), `ps` (other POSIX), `none` (win32).
+ * `STEWARD_UNIT_TEST_CHILD_ENUM` exists only for fixtures to force a given branch (especially `none`).
  */
 export function childEnumMode(): ChildEnumMode {
 	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
@@ -27,8 +28,8 @@ export function childEnumMode(): ChildEnumMode {
 }
 
 /**
- * `ps` 的输出只是文本，pid 必须自己校验：`process.kill` 把 `0` 解释成整个进程组、
- * `-1` 解释成全部进程，小数/超界值根本不是可寻址 pid。
+ * `ps` output is just text, so pids must be validated here: `process.kill` reads `0` as the whole process group and
+ * `-1` as every process, while fractional / out-of-range values are not addressable pids at all.
  */
 function isKillablePid(pid: number): boolean {
 	return Number.isSafeInteger(pid) && pid > 0;
@@ -40,7 +41,7 @@ function errorCode(error: unknown): string | undefined {
 		: undefined;
 }
 
-/** Linux 下 `/proc/<pid>/stat` 为 `Z`/`X`（僵尸/已死）或已消失（ENOENT）时按已退出判定。 */
+/** On Linux, treat `/proc/<pid>/stat` as `Z`/`X` (zombie/dead) or gone (ENOENT) as exited. */
 function isLinuxDeadOrZombie(pid: number): boolean {
 	if (process.platform !== "linux") return false;
 	try {
@@ -54,7 +55,7 @@ function isLinuxDeadOrZombie(pid: number): boolean {
 	}
 }
 
-/** 进程是否仍存活（`kill(pid, 0)` 命中且非 Linux 僵尸态）。 */
+/** Whether the process is still alive (`kill(pid, 0)` succeeds and it is not a Linux zombie). */
 export function isProcessAlive(pid: number): boolean {
 	if (!isKillablePid(pid)) return false;
 	try {
@@ -65,7 +66,7 @@ export function isProcessAlive(pid: number): boolean {
 	return !isLinuxDeadOrZombie(pid);
 }
 
-/** Linux 下检查进程组是否仍有非僵尸成员：全员成僵尸等 PID 1 回收时 `kill(-pgid, 0)` 仍会成功。 */
+/** On Linux, check whether the process group still has a non-zombie member: while all are zombies awaiting PID 1 reaping, `kill(-pgid, 0)` still succeeds. */
 function linuxGroupHasLiveMember(pgid: number): boolean {
 	try {
 		for (const entry of readdirSync("/proc")) {
@@ -78,7 +79,7 @@ function linuxGroupHasLiveMember(pgid: number): boolean {
 				if (fields[0] === "Z" || fields[0] === "X") continue;
 				if (Number(fields[2]) === pgid) return true;
 			} catch {
-				// 进程可能刚退出或无权访问，忽略。
+				// The process may have just exited or be inaccessible; ignore.
 			}
 		}
 		return false;
@@ -87,7 +88,7 @@ function linuxGroupHasLiveMember(pgid: number): boolean {
 	}
 }
 
-/** 进程组是否仍有存活成员（Linux 排除仅剩僵尸态的组）。 */
+/** Whether the process group still has a live member (Linux excludes groups left with only zombies). */
 export function isProcessGroupAlive(pgid: number): boolean {
 	if (process.platform === "win32" || !isKillablePid(pgid)) return false;
 	try {
@@ -113,18 +114,18 @@ function procParentEdges(): ParentEdge[] {
 			if (fields[0] === "Z" || fields[0] === "X") continue;
 			out.push([pid, Number(fields[1])]);
 		} catch {
-			// 进程可能刚退出或无权访问，忽略。
+			// The process may have just exited or be inaccessible; ignore.
 		}
 	}
 	return out;
 }
 
-// `ps` 是外部命令，可能因负载、权限或 PATH 异常卡住：给有限预算，超时由 spawnSync 杀掉。
+// `ps` is an external command that can stall on load, permissions or a broken PATH: give it a bounded budget and let spawnSync kill it on timeout.
 const PS_TIMEOUT_MS = Number(process.env.PI_UNIT_PS_TIMEOUT_MS) > 0 ? Number(process.env.PI_UNIT_PS_TIMEOUT_MS) : 3_000;
 
 function psParentEdges(): ParentEdge[] {
-	// macOS / BSD 没有 /proc；`ps -A -o pid= -o ppid= -o stat=` 在 Linux/macOS/BSD 均可用。
-	// 必须剔除本次拉起的 `ps` 自身 pid，否则调用方会误以为还有残留子进程。
+	// macOS / BSD have no /proc; `ps -A -o pid= -o ppid= -o stat=` works on Linux/macOS/BSD alike.
+	// Drop the pid of the `ps` we just spawned, otherwise callers think child processes are still lingering.
 	const res = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "stat="], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
@@ -147,10 +148,10 @@ function psParentEdges(): ParentEdge[] {
 	return out;
 }
 
-/** 后代层级上限：防止枚举数据异常（pid 环、超深链）把收尾路径拖成无界循环。 */
+/** Descendant depth cap: keep anomalous enumeration data (pid cycles, very deep chains) from turning the shutdown path into an unbounded loop. */
 const MAX_TREE_DEPTH = 64;
 
-/** 按 BFS 展开 `rootPid` 的整棵后代树（不含自身），按深度升序返回；环与超深链在预算内截断。 */
+/** Expand `rootPid`'s whole descendant tree breadth-first (excluding itself) in ascending depth order; cycles and over-deep chains are cut at the budget. */
 function descendantsOf(rootPid: number, edges: readonly ParentEdge[]): number[] {
 	const childrenByParent = new Map<number, number[]>();
 	for (const [pid, ppid] of edges) {
@@ -178,21 +179,21 @@ function descendantsOf(rootPid: number, edges: readonly ParentEdge[]): number[] 
 	return out;
 }
 
-/** 收集 `rootPid` 的整棵后代树 pid（按深度升序）；无枚举能力或枚举失败返回空数组，绝不抛回调用者。 */
+/** Collect the pids of `rootPid`'s whole descendant tree (ascending depth); returns an empty array when enumeration is unavailable or fails, and never throws back to the caller. */
 export function descendantPids(rootPid: number, options: { mode?: ChildEnumMode } = {}): number[] {
 	try {
 		const mode = options.mode ?? childEnumMode();
 		if (mode === "none") return [];
 		return descendantsOf(rootPid, mode === "proc" ? procParentEdges() : psParentEdges());
 	} catch {
-		// 收尾路径上绝不能抛：否则清理临时目录与 exit(1) 会被跳过。
+		// Nothing on the shutdown path may throw: otherwise temp-dir cleanup and exit(1) get skipped.
 		return [];
 	}
 }
 
 /**
- * 由深到浅 SIGKILL `rootPid` 的整棵后代树（不含 rootPid 自身）。
- * 由浅到深会先杀中间层，后代被 init 收养后关系断链；所以先取叶子快照再反向开杀。
+ * SIGKILL `rootPid`'s whole descendant tree from the deepest level up (excluding rootPid itself).
+ * Shallow-first would kill the middle layers first, and once descendants are adopted by init the chain is broken; so snapshot the leaves first, then kill in reverse.
  */
 export function killDescendantTree(rootPid: number, options: { mode?: ChildEnumMode } = {}): number {
 	const descendants = descendantPids(rootPid, options);
@@ -202,7 +203,7 @@ export function killDescendantTree(rootPid: number, options: { mode?: ChildEnumM
 			process.kill(pid, "SIGKILL");
 			killed += 1;
 		} catch {
-			// 进程可能刚退出或无权访问，忽略。
+			// The process may have just exited or be inaccessible; ignore.
 		}
 	}
 	return killed;

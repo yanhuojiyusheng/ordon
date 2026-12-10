@@ -1,25 +1,25 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 
-/** Boss 计划快照在 session 里的 customType（随 `/tree` 分支回滚）。 */
+/** customType of the Boss plan snapshot inside the session (follows `/tree` branch rollback). */
 const PLAN_ENTRY = "steward-plan";
 
-/** 一份跟随对话分支的 Boss 个人执行计划快照。 */
+/** A Boss personal execution-plan snapshot that follows the conversation branch. */
 export interface PlanEntry {
-	/** 所属团队名（缺省视作 `"default"`，用于跨团队切换防串扰）。 */
+	/** Owning team name (`"default"` when absent, used to avoid cross-team bleed when switching). */
 	teamName?: string;
-	/** 绑定的 Boss 根任务编号（`create_task({ target: "boss" })` 产生）。 */
+	/** Bound Boss root task id (produced by `create_task({ target: "boss" })`). */
 	taskId?: string;
-	/** 当前 `/steward <任务>` 会话任务简述。 */
+	/** Short summary of the current `/steward <task>` session task. */
 	task?: string;
-	/** Boss 根任务的最新 `Plan` 快照；`null` 表示该分支已清空计划。 */
+	/** Latest `Plan` snapshot of the Boss root task; `null` means that branch has cleared its plan. */
 	bossPlan?: TaskPlanSnapshot | null;
 }
 
 /**
- * 把 Boss 当前任务与 `Plan` 快照写进会话（`custom` entry）。
+ * Write the Boss's current task and `Plan` snapshot into the session (a `custom` entry).
  *
- * `custom` entry 跟随会话树分支走，`/tree` 切换或回滚分支时 Boss 的 `Plan` 快照一并回退。
+ * A `custom` entry follows the session-tree branch, so switching or rolling back a branch via `/tree` rolls the Boss's `Plan` snapshot back too.
  */
 export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 	try {
@@ -33,11 +33,11 @@ export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 				: {}),
 		});
 	} catch {
-		// 没有会话（-p / rpc 的一次性会话）时不需要恢复，写不进去就算了。
+		// No session (a one-shot -p / rpc session) means there is nothing to restore, and if the write fails it is simply skipped.
 	}
 }
 
-/** 从当前分支倒着找最后一条匹配团队的计划快照，兼容旧版无 `teamName`（归属 `"default"`）及 `version: 1` 会话。 */
+/** Walk the current branch backwards for the last plan snapshot of the matching team, compatible with old sessions that lack `teamName` (owned by `"default"`) and with `version: 1`. */
 export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string): PlanEntry | undefined {
 	try {
 		const branch = ctx.sessionManager.getBranch();
@@ -82,7 +82,7 @@ export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string):
 			return undefined;
 		}
 	} catch {
-		// 老会话 / 非交互宿主没有 sessionManager 的完整 API：当成没有快照。
+		// Old sessions / non-interactive hosts lack the full sessionManager API: treat it as having no snapshot.
 	}
 	return undefined;
 }

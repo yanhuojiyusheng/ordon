@@ -1434,11 +1434,11 @@ const sleep = (ms: number): Promise<void> =>
 
 /** Shared child header: load the real build output by buildDir (`entry` picks which tracing entry to import). */
 const probeHead = (entry: string): string => `
-// 用 default 导入（CJS 命名空间对象可写），再由 syncBuiltinESMExports 把补丁同步回 ESM 绑定。
+// Import as default (a CJS namespace object is writable), then sync the patch back to ESM bindings via syncBuiltinESMExports.
 const fs = (await import("node:fs")).default;
 const { syncBuiltinESMExports } = await import("node:module");
 const { join } = await import("node:path");
-// src 内相对 .js 导入由 ts-loader 钩子回退到 .ts，这里直接拼源码 URL。
+// Relative .js imports inside src are mapped back to .ts by the ts-loader hook, so build the source URL directly here.
 const load = (rel) => import(process.env.TRACE_SRC_PREFIX + rel.replace(/\.js$/, ".ts"));
 const { ${entry} } = await load("workflow/token-trace.js");
 const { stewardPaths } = await load("project/paths.js");
@@ -1449,7 +1449,7 @@ const gateTimeoutMs = Number(process.env.TRACE_GATE_TIMEOUT_MS);
 const waitGate = (name) => {
 	const deadline = Date.now() + gateTimeoutMs;
 	while (!fs.existsSync(join(dir, name))) {
-		// 父进程断言失败/中断时不能永久挂在这里：超时抛错退出，父进程立刻拿到非零退出码。
+		// The parent must not hang forever when a child assertion fails or is interrupted: throw on timeout so the parent gets a non-zero exit at once.
 		if (Date.now() >= deadline) throw new Error("探针等待放行门 " + name + " 超时（父进程可能已中断）");
 		Atomics.wait(sleepCell, 0, 0, 2);
 	}
@@ -1471,14 +1471,14 @@ fs.statSync = (target, ...rest) => {
 	return stats;
 };
 syncBuiltinESMExports();
-// 竞态窗口故意让对方持锁 100ms：这里显式给足预算，验证的是「等到后不丢历史」而非默认短预算放弃。
+// The race window deliberately lets the other side hold the lock for 100ms: give an explicit budget here, since this verifies "nothing lost after waiting" rather than a default short-budget give-up.
 const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES), lockBudgetMs: 500 });
 process.stdout.write(JSON.stringify({ ok }));
 `;
 
 const PLAIN_APPEND_PROBE = `${probeHead("appendTokenTrace")}
 const record = JSON.parse(process.env.TRACE_RECORD);
-// 同上：等 A 的 100ms 持锁窗口，验证锁序列化后的轮转结果。
+// Same: wait out A's 100ms lock window to verify the result of the rotation after lock serialization.
 const ok = appendTokenTrace(paths, record, { env: {}, maxBytes: Number(process.env.TRACE_MAX_BYTES), lockBudgetMs: 500 });
 fs.writeFileSync(join(dir, "b-done"), String(ok));
 process.stdout.write(JSON.stringify({ ok }));
@@ -1498,7 +1498,7 @@ fs.readFileSync = (target, ...rest) => {
 	return data;
 };
 syncBuiltinESMExports();
-// 同上：读取必须等 PAUSED 写方放锁（其内部停 100ms），才算真正验证两代快照一致性。
+// Same: the read must wait for the PAUSED writer to release the lock (it pauses 100ms internally), which is what really verifies two generations of snapshots stay consistent.
 const rows = readTokenTrace(paths, { env: {}, lockBudgetMs: 500 });
 process.stdout.write(JSON.stringify({ ts: rows.map((r) => r.ts) }));
 `;

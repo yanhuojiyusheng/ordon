@@ -117,7 +117,7 @@ it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前
 			return { status: "done", text: "ok" };
 		};
 
-		// 准备一个驻留部长的部门主分支工作树，并在其中提交一个真实改动
+		// Prepare a department main-branch worktree with a resident manager, and commit one real change in it
 		const initRes = await runtime.ensureDepartmentWorktree("平台组", { owner: "m1", assigner: "boss" });
 		if (!initRes.ok) throw new Error(initRes.message);
 		const deptWt = initRes.record;
@@ -130,25 +130,25 @@ it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前
 
 		const { worktrees } = internals(runtime);
 
-		// 1) 发起第一个 settleWorktree(merge)，故意卡在 releaseMemberDir 异步窗口里
+		// 1) start the first settleWorktree(merge), deliberately stuck in the releaseMemberDir async window
 		const settle1Promise = runtime.settleWorktree(deptWt.taskId, "merge");
 		await releaseDirEntered;
 		expect(worktrees.isSettling()).toBe(true);
 
-		// 2) 在 merge 在途期间并发：
-		//    - 发起第二条 settleWorktree（必须排队等第一条完成，不互踩）
-		//    - 派发一条主目录写任务给 w1（必须在 merge 完成后才起跑，避免 mainWriter 冲突或读旧 HEAD）
+		// 2) while the merge is in flight, concurrently:
+		//    - start a second settleWorktree (it must queue behind the first, not step on it)
+		//    - dispatch a main-directory write task to w1 (it may only start after the merge completes, avoiding mainWriter conflict or a stale HEAD read)
 		const settle2Promise = worktrees.settleWorktree("t-nonexistent", "drop", () => {
 			events.push("settle2:run");
 			return { ok: true, message: "noop" };
 		});
 		await runtime.createTask("w1", "合入后的新任务");
 
-		// 短暂让出微任务与事件循环：在 settle1 放行前，settle2 与 w1 都不得提前开跑
+		// Yield to microtasks and the event loop briefly: settle2 and w1 must not start before settle1 is released
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		expect(events).toEqual(["settle1:release-enter"]);
 
-		// 3) 放行 settle1 完成合并
+		// 3) release settle1 to complete the merge
 		releaseDirGate?.();
 		const [res1, res2] = await Promise.all([settle1Promise, settle2Promise]);
 		await runtime.settlePending(5_000);
@@ -157,7 +157,7 @@ it("在途 settleWorktree 串行化与新任务起跑等待：合并未完成前
 		expect(res2.ok, res2.message).toBe(true);
 		expect(worktrees.isSettling()).toBe(false);
 
-		// 验证严格顺序：settle1 完整结束（含 git merge）后，settle2 与新任务才进入执行，且新任务看到的是合并后的最新 HEAD
+		// Verify strict ordering: only after settle1 fully finishes (including git merge) do settle2 and the new task start, and the new task sees the post-merge HEAD
 		const afterMergeHead = git(dir, ["rev-parse", "HEAD"]).stdout.trim();
 		expect(afterMergeHead).not.toBe(beforeMergeHead);
 		expect(observedHeadWhenTaskRan).toBe(afterMergeHead);

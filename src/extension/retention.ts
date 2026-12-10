@@ -1,30 +1,30 @@
 /**
- * 让注入块「一处、一份、跑完一轮就换」——照 pi-goal-x 的 `LiveTailRetention` 做。
+ * Make the injected block "one place, one copy, swapped after each run" — modelled on pi-goal-x's `LiveTailRetention`.
  *
- * 为什么要这么麻烦：
- *   我们在 `context_with_system` 里每次请求都往消息尾部追加一块状态。下一个请求到来时，
- *   上一轮的 assistant 回复正好坐在那块状态原来的位置，于是「请求 N」不再是「请求 N+1」的
- *   前缀，隐式 prompt cache（OpenAI 系没有显式 marker）就冻在第一次注入点，后面全部重算。
- *   日志里看到的那种「大量重复的 [STEWARD ACTIVE …]」也是同一个根因的可见后果。
+ * Why all this trouble:
+ *   In `context_with_system` we append a status block to the tail of messages on every request. When the next request arrives,
+ *   the previous round's assistant reply sits exactly where that block used to be, so "request N" is no longer a prefix of
+ *   "request N+1" and the implicit prompt cache (the OpenAI family has no explicit marker) freezes at the first injection point, with everything after it recomputed.
+ *   The "large numbers of duplicated [STEWARD ACTIVE …]" seen in logs are the visible consequence of the same root cause.
  *
- * 策略（与 goal 一致）：**一块、一个位置、一个 run 内冻结**。
- *   - 块只在「第一次需要它的那个请求」锚在消息尾部，之后每个请求都在同一个位置重放同一份文本；
- *   - 一个 run 结束时（`agent_settled`）丢掉保留副本，下次请求按新状态重新锚定；
- *   - 需要模型「现在就看到」的一次性提醒（`reanchor`）立刻重锚；
- *   - 历史被改写（压缩、恢复、编辑中间消息、工具结果错位）或检测到第三方透明压缩插件
- *     （如 `billion-context` 在代理层/工具结果中折叠旧消息但未缩减宿主 `messages`、未发 `session_compact`）
- *     则丢弃保留副本重新锚定。
+ * Strategy (same as goal): **one block, one position, frozen within one run**.
+ *   - The block anchors at the tail of messages only on "the first request that needs it", and every later request replays the same text at the same position;
+ *   - When a run ends (`agent_settled`) the retained copy is dropped, and the next request anchors again from the new state;
+ *   - A one-off reminder the model must "see right now" (`reanchor`) re-anchors immediately;
+ *   - If history was rewritten (compaction, restore, editing a middle message, misaligned tool results) or a third-party transparent compression plugin is detected
+ *     (e.g. `billion-context` folding old messages in the proxy layer or tool results without shrinking the host's `messages` and without emitting `session_compact`),
+ *     the retained copy is dropped and re-anchored.
  *
- * 历史校验是增量的：每条消息只在第一次见到时复制一份快照，之后只比较。超长字符串只留长度与
- * 哈希，避免把巨大的工具输出在内存里存两遍。
+ * History checking is incremental: each message is snapshotted once on first sight and only compared afterwards. Over-long strings keep only length and
+ * hash, so huge tool outputs are not stored twice in memory.
  */
 
 import { createHash } from "node:crypto";
 
-/** 注入块的消息类型标记，便于在 transcript 里认出来。 */
+/** The message-type marker of the injected block, so it can be recognized in the transcript. */
 export const STEWARD_CONTEXT_TYPE = "steward-context";
 
-/** 每个 session 只留一份块消息；不落盘，hook 每次重放。 */
+/** Only one block message per session; nothing persisted, the hook replays it on each call. */
 export interface LiveMessage {
 	role: "custom";
 	customType: typeof STEWARD_CONTEXT_TYPE;
@@ -33,106 +33,106 @@ export interface LiveMessage {
 	timestamp: 0;
 }
 
-/** 本次请求想注入的内容。 */
+/** What this request wants to inject. */
 export interface FreshBlock {
-	/** 完整的那一块文本。 */
+	/** The complete block text. */
 	state: string;
 	/**
-	 * 强一致 scope：变化时**立即重锚**（例如成员自身任务/契约/笔记变动、Boss 审批态或空团队首建切换）。
+	 * Strongly consistent scope: a change **re-anchors immediately** (e.g. the member's own task/contract/notes changing, the Boss approval state, or the empty-team first-build switch).
 	 */
 	scope: string;
 	/**
-	 * 慢变/可搭便车 scope：变化时不立刻删旧块打穿缓存，而是保持原地冻结并标记 dirty，
-	 * 等待下一次免费窗口（显式压缩、原生 compact、切树、缓存 TTL 过期、强一致 `scope` 变更或显式 `reanchor`）
-	 * 顺带刷新；若从首次变脏起连续 `lazyReanchorTurns`（默认 33）次请求仍未搭上便车，则主动重锚 1 次。
+	 * Slow-changing / piggybackable scope: on change, do not delete the old block at once and pierce the cache; stay frozen in place and mark dirty,
+	 * waiting for the next free window (explicit compression, native compact, tree switch, cache TTL expiry, a strongly consistent `scope` change or an explicit `reanchor`)
+	 * to refresh along the way; if `lazyReanchorTurns` (default 33) requests pass from the first dirty moment without a free ride, re-anchor once on our own initiative.
 	 */
 	lazyScope?: string;
 	/**
-	 * 成员侧非任务强一致前缀（role/dept/ledger/notes/board/cwd）与当前可执行任务契约表：
-	 * 当 `scope` 变化仅来自任务纯粹收敛（如 `report(done)` / `finish_task(done)` 移除部分或全部活跃单，
-	 * 且 `taskScopeBase` 不变、剩余活跃任务契约未变、调用方未要求 `reanchor: true`）时，原地保缓存降级为 `lazyDirty`，
-	 * 避免收尾轮次或连续交卷时击穿 50k~96k 前缀缓存；新派活、改契约、返工、取消或 `cwd`/看板/笔记变化仍立刻重锚。
+	 * The member-side non-task strongly consistent prefix (role/dept/ledger/notes/board/cwd) and the current executable task contract table:
+	 * when the `scope` change comes solely from tasks purely draining (e.g. `report(done)` / `finish_task(done)` removing some or all active tasks,
+	 * with `taskScopeBase` unchanged, the remaining active task contracts unchanged, and the caller not asking for `reanchor: true`), keep the cache in place and downgrade to `lazyDirty`,
+	 * avoiding a pierce of the 50k~96k prefix cache on wrap-up turns or consecutive submissions; new dispatches, contract changes, rework, cancellation or `cwd`/board/notes changes still re-anchor at once.
 	 */
 	taskScopeBase?: string;
 	taskScopeEntries?: Readonly<Record<string, string>>;
 	/**
-	 * 块里带了一次性提醒（必须让模型「这一轮」就看到）。块在一个 run 内是冻结的，
-	 * 所以这种提醒不能靠改文本，只能重锚一次。
+	 * The block carries a one-off reminder (the model must see it "this round"). The block is frozen within a run,
+	 * so such a reminder cannot work by rewriting text — it can only re-anchor once.
 	 */
 	reanchor?: boolean;
 	/**
-	 * 把块放到**最前面**（紧跟在系统提示之后），而不是尾部。
+	 * Put the block **at the very front** (right after the system prompt) instead of the tail.
 	 *
-	 * 尾部块的问题是：每个请求都让「上一次的块」落在对话中段，用户翻 transcript
-	 * 会看到一墙重复的 `[STEWARD ACTIVE …]`。放到最前面之后块的内容仍然每个 run 重放，
-	 * 但整个对话里始终只有「一条」位置固定的系统级状态，历史阅读体验与 goal 一致。
-	 * 代价：块每轮变化时前面的消息全部重算 —— 所以所有会变的东西都靠 scope 判重，
-	 * 一个 run 内绝不改文本。
+	 * The tail block's problem: every request leaves "the previous block" in the middle of the conversation, so a user scrolling the transcript
+	 * sees a wall of duplicated `[STEWARD ACTIVE …]`. With it at the front the block content is still replayed each run,
+	 * but the whole conversation always holds "one" fixed-position system-level status, giving a history-reading experience consistent with goal.
+	 * Cost: whenever the block changes, all preceding messages are recomputed — so everything that can change is deduplicated through scope,
+	 * and text is never changed within a run.
 	 */
 	pinned?: boolean;
 }
 
-/** 慢变 `lazyScope` 变脏后，未遇免费窗口时主动重锚的默认兜底请求轮数。 */
+/** Default fallback request rounds before a dirty slow-changing `lazyScope` re-anchors on its own without a free window. */
 export const DEFAULT_LAZY_REANCHOR_TURNS = 33;
-/** Signal 3（`bili_auto_fold` 滞后观测到 prompt token 骤降）时的较短兜底轮数：既不二次击穿刚建好的折叠缓存，也不失明 32 轮。 */
+/** Shorter fallback for Signal 3 (`bili_auto_fold` observing a prompt-token drop late): neither re-pierces the freshly built fold cache nor stays blind for 32 rounds. */
 export const SIGNAL3_REANCHOR_TURNS = 8;
 /**
- * 缓存 TTL 搭便车阈值（暂时调为 `Infinity` 禁用按时间猜过期）：
- * 实测 Gemini 可保活 10～15 分钟、DeepSeek 可保活 28 分钟以上，按固定短 TTL 猜过期反而会提前打穿活缓存；
- * 当前已有 `DEFAULT_LAZY_REANCHOR_TURNS = 33` 轮次兜底 + 显式压缩搭便车，默认不按时间触发重锚。
- * 仅在调用方显式传入有限正数 `cacheTtlMs` 时启用。
+ * Cache TTL piggyback threshold (temporarily set to `Infinity` to disable guessing expiry by time):
+ * measured Gemini keeps alive 10–15 minutes and DeepSeek 28+ minutes, so guessing expiry by a fixed short TTL would pierce a live cache early;
+ * there is already the `DEFAULT_LAZY_REANCHOR_TURNS = 33` round fallback plus explicit-compression piggybacking, so by default no re-anchor is triggered by time.
+ * It only takes effect when the caller explicitly passes a finite positive `cacheTtlMs`.
  */
 export const DEFAULT_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 
 export interface LiveContextOptions {
-	/** 自首次变脏起连续多少次请求未搭上免费窗口时主动重锚（默认 12；传 <= 1 等价立即重锚）。 */
+	/** How many consecutive requests without a free window, counted from the first dirty moment, trigger a self-initiated re-anchor (default 12; <= 1 means re-anchor at once). */
 	lazyReanchorTurns?: number;
-	/** 可选：显式指定空闲超过多少毫秒视为缓存 TTL 过期以搭便车（默认 `Infinity` 即禁用；传 <= 0 或 `Infinity` 均禁用）。 */
+	/** Optional: how many idle milliseconds count as cache TTL expiry for piggybacking (default `Infinity`, i.e. disabled; <= 0 or `Infinity` also disables it). */
 	cacheTtlMs?: number;
-	/** 最多同时跟踪多少个 session（LRU 淘汰；默认 `MAX_TRACKED_SESSIONS = 8`，rack 多成员池可调大防互相驱逐）。 */
+	/** How many sessions are tracked at once (LRU eviction; default `MAX_TRACKED_SESSIONS = 8`, and the rack's multi-member pool may raise it to prevent evicting each other). */
 	maxTrackedSessions?: number;
-	/** 时间源（默认 `Date.now`，便于单测注入虚拟时钟）。 */
+	/** Time source (defaults to `Date.now`; injectable for unit tests with a virtual clock). */
 	now?: () => number;
 }
 
 interface Retained {
 	anchorIndex: number;
-	/** 块前面那条消息在锚定时的样子，用来判断历史有没有被改写。 */
+	/** How the message right before the block looked when anchored, used to tell whether history was rewritten. */
 	anchorSnapshot: Snapshot;
 	state: string;
 	scope: string;
 	lazyScope: string;
 	taskScopeBase?: string;
 	taskScopeEntries?: Readonly<Record<string, string>>;
-	/** 是否存在尚未刷新的慢变变更（`lazyScope` 漂移、纯收敛任务变化或静默 `PROMPT_DROP` 降级标记）。 */
+	/** Whether there is a not-yet-refreshed slow change (`lazyScope` drift, a pure task drain, or a silent `PROMPT_DROP` downgrade marker). */
 	lazyDirty: boolean;
-	/** 静默 `PROMPT_DROP` 导致的脏标记（不随 `lazyScope` 回到原值而自动清除）。 */
+	/** The dirty marker caused by a silent `PROMPT_DROP` (not cleared automatically when `lazyScope` returns to its old value). */
 	dropDirty: boolean;
-	/** 自首次变脏起已历经的请求轮数。 */
+	/** Request rounds elapsed since the first dirty moment. */
 	dirtyTurns: number;
-	/** 上次 `apply()` 调用时间戳，用于判定空闲是否已超缓存 TTL。 */
+	/** Timestamp of the last `apply()` call, used to decide whether idleness has exceeded the cache TTL. */
 	lastApplyAt: number;
-	/** 自当前锚点之后观察到的最大单轮输入 prompt token 数（用于兜底识别无工具/无标记的代理透明压缩）。 */
+	/** The largest single-round input prompt token count observed since the current anchor (for catching marker-less, tool-less transparent proxy compression). */
 	maxPromptTokens: number;
 }
 
 interface SessionRetention {
 	retained: Retained | undefined;
-	/** 仅保存 `0 .. anchorIndex - 1` 的前缀消息快照；锚点之后的新增/变更不破坏锚点前缀，不纳入全量比对。 */
+	/** Only prefix message snapshots for `0 .. anchorIndex - 1` are kept; additions/changes after the anchor do not break the anchor prefix and take no part in full comparison. */
 	baseSnapshots: Snapshot[];
-	/** 已扫描过压缩信号的 `base` 长度游标（用于 `detectExternalCompression` 增量扫描）。 */
+	/** Cursor over the `base` length already scanned for compression signals (for `detectExternalCompression`'s incremental scan). */
 	scannedBaseLen: number;
-	/** 本次 apply 是否因前置变化/reanchor/透明压缩/兜底刷新触发了重锚。 */
+	/** Whether this apply triggered a re-anchor because of a preceding change, a reanchor, transparent compression or a fallback refresh. */
 	lastReanchored?: boolean;
-	/** 外部指令（如用户手敲 `/steward` 子命令）要求下一次请求立即重锚。 */
+	/** An external instruction (e.g. a user typing a `/steward` subcommand) asks the next request to re-anchor immediately. */
 	pendingReanchor?: boolean;
 }
 
-/** 超过这个长度的字符串只留长度 + 哈希。 */
+/** Strings longer than this keep only length + hash. */
 const RAW_STRING_MAX = 4096;
-/** 递归深度上限，防御异常结构。 */
+/** Recursion depth cap, guarding against abnormal structures. */
 const MAX_DEPTH = 64;
-/** 最多跟踪多少个 session（父 + 隔离运行）。超了淘汰最旧的，代价只是一次重锚。 */
+/** How many sessions are tracked at most (parent + isolated runs). The oldest is evicted beyond that, at the cost of just one re-anchor. */
 export const MAX_TRACKED_SESSIONS = 8;
 
 class LongString {
@@ -194,12 +194,12 @@ function sameAsSnapshot(snapshot: Snapshot, value: unknown, depth = 0): boolean 
 	return true;
 }
 
-/** null 快照永远不算「没变」（复制失败时保守处理）。 */
+/** A null snapshot never counts as "unchanged" (conservative handling when copying fails). */
 const unchanged = (snapshot: Snapshot, message: unknown): boolean => snapshot !== null && sameAsSnapshot(snapshot, message);
 
 /**
- * 工具结果必须紧跟在它回答的那次调用后面，所以块不能插在它前面。
- * 调用侧不需要判：插在调用前，调用与结果仍然相邻。
+ * A tool result must sit directly after the call it answers, so the block must not be inserted in front of it.
+ * No check needed at the call site: inserting before the call still leaves the call and its result adjacent.
  */
 function splitsToolBatch(next: unknown): boolean {
 	if (next === null || typeof next !== "object") return false;
@@ -220,11 +220,11 @@ function splitsToolBatch(next: unknown): boolean {
 }
 
 /**
- * 系统消息必须留在 index 0。
+ * The system message must stay at index 0.
  *
- * 宿主的校验是「handler 不能删掉开头的 system message」，把块插到 0 会被判成
- * `Handler removed the leading system message`（e2e 里实测炸过一次）。
- * 所以钉在头部的块要落在 system 之后那一格。
+ * The host validates that "the handler must not remove the leading system message", and inserting the block at 0 is judged as
+ * `Handler removed the leading system message` (measured blowing up once in e2e).
+ * So a front-pinned block lands in the slot right after system.
  */
 function pinnedSlot(base: readonly unknown[]): number {
 	const first = base[0] as { role?: unknown } | undefined;
@@ -232,8 +232,8 @@ function pinnedSlot(base: readonly unknown[]): number {
 }
 
 /**
- * 第三方透明压缩工具白名单（在宿主 `event.messages` 下方折叠旧历史，不删宿主消息也不发 `session_compact`）。
- * 刻意排除 `decompress`、`search_context`、`acp_status`、`acp_cache`、`acp_restore` 等只读/恢复工具，避免误重锚破坏缓存。
+ * Whitelist of third-party transparent compression tools (folding old history beneath the host's `event.messages` without deleting host messages and without emitting `session_compact`).
+ * Read-only/recovery tools such as `decompress`, `search_context`, `acp_status`, `acp_cache` and `acp_restore` are deliberately excluded to avoid a false re-anchor breaking the cache.
  */
 const EXTERNAL_COMPRESSION_TOOLS = new Set([
 	"compress",
@@ -246,10 +246,10 @@ const EXTERNAL_COMPRESSION_TOOLS = new Set([
 	"summarize_context",
 ]);
 
-/** 第三方代理在流式回复中写入的写操作压缩成功标记（对齐 `billion-context` `buildVisibilityMarker`）。 */
+/** The write-compression success marker a third-party proxy writes into the streaming reply (matching `billion-context`'s `buildVisibilityMarker`). */
 const ACP_COMPRESSION_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
 
-/** 单轮输入 prompt token 骤降兜底阈值（防止无标记/无工具名的透明代理压缩漏判，同时避开正常波动）。 */
+/** Fallback threshold for a single-round input prompt-token drop (catching marker-less, tool-less transparent proxy compression while avoiding normal jitter). */
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
 const PROMPT_DROP_RATIO = 0.8;
@@ -258,7 +258,7 @@ function finiteNonNegative(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-/** 信号 1：检测第三方压缩工具成功执行的结果消息（例如 `compress` / `absorb` / `blocksCreated > 0`）。 */
+/** Signal 1: detect the result message of a successful third-party compression tool run (e.g. `compress` / `absorb` / `blocksCreated > 0`). */
 function isExternalCompressionToolResult(message: unknown): boolean {
 	if (message === null || typeof message !== "object") return false;
 	const rec = message as Record<string, unknown>;
@@ -280,7 +280,7 @@ function isExternalCompressionToolResult(message: unknown): boolean {
 	return rawToolName.length > 0 && EXTERNAL_COMPRESSION_TOOLS.has(rawToolName.toLowerCase());
 }
 
-/** 信号 2：检测代理/wire 模式写入 assistant 可见文本行的成功压缩标记（如 `📦 [ACP] ...`）。 */
+/** Signal 2: detect the success compression marker written into assistant-visible text by a proxy/wire-mode proxy (e.g. `📦 [ACP] ...`). */
 function hasExternalCompressionMarker(message: unknown): boolean {
 	if (message === null || typeof message !== "object") return false;
 	const rec = message as Record<string, unknown>;
@@ -301,7 +301,7 @@ function hasExternalCompressionMarker(message: unknown): boolean {
 	return false;
 }
 
-/** 信号 3：从有效 assistant 消息提取本次请求消耗的 prompt token（`input + cacheRead + cacheWrite`）。 */
+/** Signal 3: extract the prompt tokens this request consumed (`input + cacheRead + cacheWrite`) from a valid assistant message. */
 function extractAssistantPromptTokens(message: unknown): number | undefined {
 	if (message === null || typeof message !== "object") return undefined;
 	const rec = message as Record<string, unknown>;
@@ -315,10 +315,10 @@ function extractAssistantPromptTokens(message: unknown): number | undefined {
 }
 
 /**
- * 扫描锚点之后新增的消息，判定是否发生了第三方透明压缩：
- * - `"immediate"`：显式 `compress` 等压缩工具结果或 `📦 [ACP]` 标记 —— 当轮本就重建前缀，立刻免费搭便车重锚；
- * - `"lazy"`：仅事后观测到上一轮 `usage` 的 prompt token 骤降（如 `bili_auto_fold` 滞后 1 轮感知）——
- *   标为 `dropDirty` 进入搭便车 + `SIGNAL3_REANCHOR_TURNS`（默认 8 轮）短兜底，避免把刚建好的折叠后缓存二次打穿。
+ * Scan the messages added after the anchor to decide whether third-party transparent compression happened:
+ * - `"immediate"`: an explicit `compress`-style tool result or a `📦 [ACP]` marker — the prefix is rebuilt this round anyway, so piggyback a free re-anchor right away;
+ * - `"lazy"`: only a late observation of a prompt-token drop in the previous round's `usage` (e.g. `bili_auto_fold` noticing one round late) —
+ *   mark `dropDirty` and fall back to piggybacking + the short `SIGNAL3_REANCHOR_TURNS` (default 8) fallback, so the freshly built post-fold cache is not pierced twice.
  */
 function detectExternalCompression(
 	base: readonly unknown[],
@@ -338,7 +338,7 @@ function detectExternalCompression(
 				promptTokens <= retained.maxPromptTokens * PROMPT_DROP_RATIO &&
 				retained.maxPromptTokens - promptTokens >= PROMPT_DROP_MIN_DELTA
 			) {
-				// 将峰值同步到折叠后的新水位，避免后续正常回合反复触发骤降判定。
+				// Sync the peak down to the new post-fold water mark, so later normal rounds do not keep re-triggering the drop test.
 				retained.maxPromptTokens = promptTokens;
 				sawDrop = true;
 			} else {
@@ -354,11 +354,11 @@ function makeLiveMessage(content: string): LiveMessage {
 }
 
 /**
- * 保留副本的管家（双层 `scope` / `lazyScope` + 搭便车重锚 + 33 轮兜底）。
+ * The keeper of the retained copy (two-layer `scope` / `lazyScope` + piggybacked re-anchor + 33-round fallback).
  *
- * 用法：`apply(sessionKey, base, fresh)`；`fresh` 为 null 表示「这一轮什么都不该注入」，
- * 顺手清掉保留副本。`session_compact` / `session_tree` 时调 `clear(sessionKey)`；
- * 外部用户 CLI 命令改写状态时调 `requestReanchor(sessionKey)` 令下轮立即刷新。
+ * Usage: `apply(sessionKey, base, fresh)`; `fresh` being null means "nothing should be injected this round",
+ * which also clears the retained copy. Call `clear(sessionKey)` on `session_compact` / `session_tree`;
+ * when an external user CLI command rewrites state, call `requestReanchor(sessionKey)` so the next round refreshes at once.
  */
 export class LiveContext {
 	private readonly sessions = new Map<string, SessionRetention>();
@@ -383,7 +383,7 @@ export class LiveContext {
 		this.now = options.now ?? Date.now;
 	}
 
-	/** 重放（或首次锚定）注入块，返回要交给模型的消息数组。 */
+	/** Replay (or first anchor) the injected block and return the message array to hand to the model. */
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshBlock | null): Array<T | LiveMessage> {
 		const pinned = fresh?.pinned === true;
 		if (fresh === null) {
@@ -393,7 +393,7 @@ export class LiveContext {
 		const nowMs = this.now();
 		let session = this.sessions.get(sessionKey);
 		if (session) {
-			// 真 LRU：命中后移到 Map 队尾，避免高频活跃成员在满载时被先驱逐。
+			// True LRU: on a hit move it to the tail of the Map, so a busy active member is not evicted first when full.
 			this.sessions.delete(sessionKey);
 			this.sessions.set(sessionKey, session);
 		} else {
@@ -411,14 +411,14 @@ export class LiveContext {
 		};
 		const prevScannedLen = session.scannedBaseLen;
 
-		// 外部用户命令请求立即刷新（例如 /steward hire/dept/pause）。
+		// An external user command asks for an immediate refresh (e.g. /steward hire/dept/pause).
 		if (session.pendingReanchor) {
 			session.pendingReanchor = false;
 			reset();
 		}
-		// 强一致 scope 变化：立即作废并重锚；
-		// 例外：成员侧纯任务收敛（`report(done)` / `finish_task(done)` 仅移除已完成任务，非任务基线与剩余活跃任务契约完全未变，
-		// 且调用方未显式要求 `reanchor: true`）时原地保缓存并标 `lazyDirty`，待下次新派活/压缩/兜底时再刷新。
+		// A strongly consistent scope change: invalidate and re-anchor at once;
+		// exception: a member-side pure task drain (`report(done)` / `finish_task(done)` only removing finished tasks, with the non-task base and remaining active task contracts
+		// completely unchanged and the caller not explicitly asking for `reanchor: true`) keeps the cache in place and marks `lazyDirty`, to refresh on the next dispatch/compression/fallback.
 		if (session.retained !== undefined && session.retained.scope !== fresh.scope) {
 			const isPureTaskDrain =
 				fresh.reanchor !== true &&
@@ -439,14 +439,14 @@ export class LiveContext {
 				reset();
 			}
 		}
-		// 历史为空时锚定的块会在真实历史到来后卡在最前面，先重置一次让它落到尾部。
-		// 钉在头部的块本来就在最前面，不适用。
+		// A block anchored on empty history would stay stuck at the front once real history arrives, so reset once to let it land at the tail.
+		// A front-pinned block is already at the front, so this does not apply.
 		if (!pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
-		// 系统消息出现/消失会让「头部之后那一格」变位置：重新算格子，不一致就重锚。
+		// A system message appearing/disappearing moves "the slot right after the front": recompute the slot and re-anchor on a mismatch.
 		if (pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
 
-		// 仅校验 `0 .. anchorIndex - 1` 的历史前缀：锚点之后的消息改写不会破坏锚点前缓存，
-		// 若强行连带重置锚点反而会放大缓存失效范围。
+		// Only verify the history prefix `0 .. anchorIndex - 1`: rewriting messages after the anchor does not break the pre-anchor cache,
+		// and forcing an anchor reset along with it would only widen the invalidation range.
 		if (session.retained !== undefined) {
 			const prefixLen = session.retained.anchorIndex;
 			if (base.length < prefixLen || session.baseSnapshots.length < prefixLen) {
@@ -461,22 +461,22 @@ export class LiveContext {
 			}
 		}
 
-		// 锚点失效：越界、前面的消息变了、或者插进去会拆散工具调用与结果。
+		// Anchor invalid: out of range, the preceding message changed, or inserting it would split a tool call from its result.
 		const retained = session.retained;
 		if (retained !== undefined) {
 			if (retained.anchorIndex > base.length) reset();
 			else if (retained.anchorIndex > 0 && !unchanged(retained.anchorSnapshot, base[retained.anchorIndex - 1])) reset();
-			// 插在 0 位置前面没有调用可拆，只有中间插入才可能拆散。
+			// There is no call before position 0 to split, so only a middle insertion can split.
 			else if (retained.anchorIndex > 0 && splitsToolBatch(base[retained.anchorIndex])) reset();
 		}
-		// 一次性提醒必须让模型「这一轮」就看到，冻结的块做不到，只好重锚。
+		// A one-off reminder must be seen "this round", which a frozen block cannot do, so it has to re-anchor.
 		if (fresh.reanchor === true) reset();
 
-		// 兼容第三方透明压缩插件（如 billion-context）：
-		// - Signal 1/2（显式 compress 结果或 [ACP] 标记）：当轮本就重建前缀，立刻免费搭便车重锚；
-		// - Signal 3（事后观测到 prompt token 骤降）：降级为 dropDirty（走搭便车 + 8 轮短兜底），防刚重建的折叠缓存被二次击穿。
+		// Compatibility with third-party transparent compression plugins (e.g. billion-context):
+		// - Signal 1/2 (an explicit compress result or an [ACP] marker): the prefix is rebuilt this round anyway, so piggyback a free re-anchor right away;
+		// - Signal 3 (a prompt-token drop observed late): downgrade to dropDirty (piggyback + the 8-round short fallback) so the freshly rebuilt fold cache is not pierced twice.
 		if (session.retained !== undefined) {
-			// 若锚点之后的消息被外部裁剪导致 base.length < prevScannedLen，将扫描游标回退到 anchorIndex，防止漏扫后续新标记。
+			// If messages after the anchor were trimmed externally and base.length < prevScannedLen, roll the scan cursor back to anchorIndex to avoid missing later new markers.
 			const effectivePrevScanned = prevScannedLen > base.length ? session.retained.anchorIndex : prevScannedLen;
 			const scanStart = Math.max(effectivePrevScanned, session.retained.anchorIndex);
 			const compressionSignal = detectExternalCompression(base, scanStart, session.retained);
@@ -491,10 +491,10 @@ export class LiveContext {
 			}
 		}
 
-		// 慢变 lazyScope 搭便车重锚与兜底：
-		// - 未变脏时保持原地冻结；
-		// - 变脏后优先等压缩 / TTL 自然过期（免费搭便车）或强一致 scope 变更顺带刷新；
-		// - 普通 lazyScope 兜底为 lazyReanchorTurns（默认 33 轮）；Signal 3 静默折叠兜底收紧为 min(lazyReanchorTurns, 8)。
+		// Slow-changing lazyScope piggybacked re-anchor and fallback:
+		// - stay frozen in place while not dirty;
+		// - once dirty, prefer waiting for compression / natural TTL expiry (a free ride) or a strongly consistent scope change to refresh along the way;
+		// - an ordinary lazyScope falls back after lazyReanchorTurns (default 33 rounds); the Signal 3 silent-fold fallback tightens to min(lazyReanchorTurns, 8).
 		const nextLazyScope = fresh.lazyScope ?? "";
 		if (session.retained !== undefined) {
 			if (nextLazyScope !== session.retained.lazyScope) {
@@ -503,7 +503,7 @@ export class LiveContext {
 					session.retained.dirtyTurns = 0;
 				}
 			} else if (session.retained.lazyDirty && !session.retained.dropDirty && session.retained.scope === fresh.scope) {
-				// 慢变状态又回到了冻结块一致的值（例如 pause 后迅速 resume），无需重锚。
+				// The slow-changing state returned to the value the frozen block already holds (e.g. a quick resume after pause), so no re-anchor is needed.
 				session.retained.lazyDirty = false;
 				session.retained.dirtyTurns = 0;
 			}
@@ -511,7 +511,7 @@ export class LiveContext {
 			if (session.retained.lazyDirty) {
 				const idleMs = Math.max(0, nowMs - session.retained.lastApplyAt);
 				if (Number.isFinite(this.cacheTtlMs) && this.cacheTtlMs > 0 && idleMs >= this.cacheTtlMs) {
-					// 调用方显式开启了有限 TTL 阈值且空闲超限：顺手搭便车重锚。
+					// The caller explicitly enabled a finite TTL threshold and idleness exceeded it: piggyback a re-anchor along the way.
 					reset();
 				} else {
 					session.retained.dirtyTurns += 1;
@@ -529,7 +529,7 @@ export class LiveContext {
 		session.lastReanchored = hadRetained && session.retained === undefined;
 		if (session.retained === undefined) {
 			const slot = pinned ? pinnedSlot(base) : base.length;
-			// 仅对锚点之前的前缀建立快照（`0 .. slot - 1`），不为锚点之后的后续轮消息做无谓全量快照。
+			// Snapshot only the prefix before the anchor (`0 .. slot - 1`), never taking pointless full snapshots of later rounds' messages after the anchor.
 			const snapshots: Snapshot[] = [];
 			for (let i = 0; i < slot; i++) snapshots.push(snapshotMessage(base[i]));
 			session.baseSnapshots = snapshots;
@@ -556,7 +556,7 @@ export class LiveContext {
 		return messages;
 	}
 
-	/** 标记下一次 `apply()` 立即重锚（用于外部用户 CLI 修改状态，保留 `didReanchor` 遥测语义）。 */
+	/** Mark the next `apply()` to re-anchor immediately (for external user CLI state changes; keeps the `didReanchor` telemetry semantics). */
 	requestReanchor(sessionKey?: string): void {
 		if (sessionKey === undefined) {
 			for (const session of this.sessions.values()) session.pendingReanchor = true;
@@ -566,17 +566,17 @@ export class LiveContext {
 		if (session) session.pendingReanchor = true;
 	}
 
-	/** 当前保留的块（调试/测试用）。 */
+	/** The currently retained block (for debugging/tests). */
 	stateOf(sessionKey: string): string | undefined {
 		return this.sessions.get(sessionKey)?.retained?.state;
 	}
 
-	/** 最近一次 `apply()` 是否因前置变化/reanchor/透明压缩/兜底刷新而重锚了状态块。 */
+	/** Whether the latest `apply()` re-anchored the status block due to a preceding change, a reanchor, transparent compression or a fallback refresh. */
 	didReanchor(sessionKey: string): boolean {
 		return this.sessions.get(sessionKey)?.lastReanchored === true;
 	}
 
-	/** 丢掉保留副本：下一个请求会按最新状态重新锚定。 */
+	/** Drop the retained copy: the next request anchors again from the latest state. */
 	clear(sessionKey?: string): void {
 		if (sessionKey === undefined) this.sessions.clear();
 		else this.sessions.delete(sessionKey);

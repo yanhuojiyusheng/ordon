@@ -1413,7 +1413,7 @@ it("等待语义（Runtime 集成）：默认 wait(any) 有独立在跑任务时
 		await f.runtime.sendTalk("m1", "boss", "需要你拍板接口方向");
 		f.bossMsgs.length = 0;
 		f.emit("m1", { kind: "waiting", generation: 1 });
-		f.runtime.setBossState("waiting"); // 默认 wait(any)，无屏障
+		f.runtime.setBossState("waiting"); // default wait(any), no barrier
 		expect(
 			f.bossMsgs.length,
 			`w2 仍在 running 时不得误报死锁：${JSON.stringify(f.bossMsgs)}`,

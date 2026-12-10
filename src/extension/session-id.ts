@@ -1,9 +1,9 @@
 /**
- * 前台会话的真实 ID（用量记账用）。
+ * The real id of the foreground session (used for usage accounting).
  *
- * 与 `savedSessionId` 分开：内存会话同样有 `getSessionId()`，只是没有 session file；
- * 记账必须按真实 ID 分账，否则多个内存会话会挤到同一条水位线上重复累计，
- * 而任务恢复仍只认能落盘的 ID（`getSessionFile()` 存在的那种）。
+ * Kept separate from `savedSessionId`: in-memory sessions also have `getSessionId()` but no session file;
+ * accounting must be split by the real id, otherwise several in-memory sessions pile onto one watermark and accumulate twice,
+ * while task restoration only recognises ids that can be persisted (those with an existing `getSessionFile()`).
  */
 export function liveSessionId(
 	ctx: { sessionManager?: { getSessionId?: () => string } } | undefined,
@@ -11,7 +11,7 @@ export function liveSessionId(
 	try {
 		return ctx?.sessionManager?.getSessionId?.();
 	} catch {
-		// 会话已关闭/切换时 pi 的 sessionManager 可能直接抛，记账降级成未识别即可。
+		// When the session is closed or switched, pi's sessionManager may throw outright; degrade to unidentified for accounting.
 		return undefined;
 	}
 }
