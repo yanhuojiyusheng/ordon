@@ -6,7 +6,7 @@ import { ENV_HINT_BUILD, HOST_HUMAN_TEXT } from "../../src/rack/host.ts";
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const CJK = /[\u4e00-\u9fff]/;
 
-/** 迁移前的原文：`host.ts` 人类可见中文的唯一真源（zh 必须逐字取它）。 */
+/** The pre-migration original text: the single source of truth for `host.ts`'s human-visible Chinese (zh must take it verbatim). */
 const ORIGINAL = execFileSync("git", ["show", "e594474:src/rack/host.ts"], {
 	cwd: ROOT,
 	encoding: "utf8",
@@ -14,12 +14,12 @@ const ORIGINAL = execFileSync("git", ["show", "e594474:src/rack/host.ts"], {
 });
 
 interface Case {
-	/** 必须与 `HOST_HUMAN_TEXT` 的键一一对应，否则「逐条覆盖」不成立。 */
+	/** Must map one-to-one onto `HOST_HUMAN_TEXT`'s keys, or "covered entry by entry" does not hold. */
 	name: keyof typeof HOST_HUMAN_TEXT;
 	run: (lang: "en" | "zh") => string;
-	/** 模板里的**静态**中文片段：既要在 `ORIGINAL` 里逐字存在，也要逐字出现在 zh 版里。 */
+	/** The **static** Chinese fragments in the templates: each must exist verbatim in `ORIGINAL` and appear verbatim in the zh version. */
 	static: readonly string[];
-	/** 含参数的完整 zh 句式（参数由用例给定，不参与原文比对）。 */
+	/** A complete zh sentence with parameters (the parameters are supplied by the case and take no part in the original-text comparison). */
 	render: readonly string[];
 }
 
@@ -106,10 +106,10 @@ const CASES: readonly Case[] = [
 
 describe("host.ts 人类可见文案双语", () => {
 	it("逐条覆盖：每个 HOST_HUMAN_TEXT 键都有用例，zh 逐字取 e594474 原文，en 零 CJK", () => {
-		// 1) 逐条覆盖：用例集合必须与文案表键集合完全一致（新增文案忘了测会在这里红）。
+		// 1) Entry-by-entry coverage: the case set must match the copy table's key set exactly (forgetting to test a new line goes red here).
 		expect(new Set(CASES.map((entry) => entry.name))).toEqual(new Set(Object.keys(HOST_HUMAN_TEXT)));
 
-		// 2) 构建期原因的第二种说法（`node_use_amaro=false`）也必须在原文里逐字存在。
+		// 2) The second wording of the build-time reason (`node_use_amaro=false`) must also exist verbatim in the original text.
 		const buildReason = HOST_HUMAN_TEXT.typeScriptEnvironmentHint(ENV_HINT_BUILD, "zh");
 		expect(buildReason.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）"), `构建期原因须取原文：${buildReason}`).toBe(true);
 		expect(ORIGINAL.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）")).toBe(true);
@@ -118,7 +118,7 @@ describe("host.ts 人类可见文案双语", () => {
 			const zh = entry.run("zh");
 			const en = entry.run("en");
 			for (const fragment of entry.static) {
-				// 静态片段先要在 e594474 原文里逐字存在，再逐字出现在 zh 版文案里：两头都咬住口径。
+				// A static fragment must first exist verbatim in the e594474 original, then appear verbatim in the zh copy: both ends hold the criterion.
 				expect(ORIGINAL.includes(fragment), `片段不在 e594474 原文里（说明 zh 是自创的）：${fragment}`).toBe(true);
 				expect(zh, `${entry.name} 的 zh 版丢了原文片段：${fragment}`).includes(fragment);
 			}
@@ -129,7 +129,7 @@ describe("host.ts 人类可见文案双语", () => {
 			expect(zh, `${entry.name} 的 zh/en 两版必须真的不同`).not.toBe(en);
 		}
 
-		// 3) 缺省语种按 en（未配置语言时宿主看到的是英文，不是中文）。
+		// 3) The default language is en (with nothing configured the host shows English, not Chinese).
 		expect(CJK.test(HOST_HUMAN_TEXT.cannotStart("w1", "boom"))).toBe(false);
 		expect(HOST_HUMAN_TEXT.typeScriptEnvironmentHint(undefined)).toBe(HOST_HUMAN_TEXT.typeScriptEnvironmentHint(undefined, "en"));
 	});

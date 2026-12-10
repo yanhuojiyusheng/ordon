@@ -7,9 +7,9 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs } from "../../src/team/team.ts";
 
 /**
- * `findParentInHistory` 的历史日志扫描必须逐行容错：
- * `task-history.jsonl` 末尾或中间出现截断/半写的坏 JSON 行（崩溃现场常见）时，
- * 只能丢掉那一行证据，绝不能让已结单父任务的查询与自身详情的「上级任务」标题整片消失。
+ * `findParentInHistory`'s history-log scan must tolerate line by line:
+ * when `task-history.jsonl` holds a truncated or half-written bad JSON line at the end or in the middle (common at a crash site),
+ * only that line's evidence may be dropped — a closed parent task's lookup and its own detail's "supervisor task" title must never vanish wholesale.
  */
 const PARENT = {
 	taskId: "t-parent",
@@ -32,7 +32,7 @@ const CHILD = {
 	text: "实现分段锁 LRU 淘汰与并发测试",
 };
 
-/** 造一个只有账本与历史日志的最小团队目录（无 team.json 时授权辅助函数直接退回空集）。 */
+/** Build a minimal team directory with only the ledger and the history log (without team.json the authorization helpers fall back to an empty set). */
 function buildLedgerDir(historyLines: readonly string[]): { root: string; cleanup: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "steward-history-resilience-"));
 	const paths = stewardPaths(dir);
@@ -46,7 +46,7 @@ function buildLedgerDir(historyLines: readonly string[]): { root: string; cleanu
 it("member-tasks：历史日志末尾是截断坏行时，仍能命中有效父任务与标题", () => {
 	const { root, cleanup } = buildLedgerDir([
 		JSON.stringify(PARENT),
-		// 模拟崩溃半写：整行 JSON 不完整（末尾被截断）。
+		// Simulate a half-written crash: the whole line's JSON is incomplete (truncated at the end).
 		'{"taskId":"t-half","title":"半写记录',
 	]);
 	try {
@@ -71,7 +71,7 @@ it("member-tasks：历史日志中间夹着坏行时，反向扫描继续向前�
 	const { root, cleanup } = buildLedgerDir([
 		JSON.stringify(PARENT),
 		"not-json-at-all{{{",
-		// 末尾还有另一条有效记录（逆序扫描先遇到它，再越过坏行才读到父任务）。
+		// Another valid record sits at the end (reverse scanning meets it first, then crosses the bad line to read the parent task).
 		JSON.stringify({ ...PARENT, taskId: "t-later", title: "后来的结单" }),
 	]);
 	try {

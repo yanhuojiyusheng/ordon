@@ -9,12 +9,12 @@ import {
 } from "../../src/rack/worktree-guard.ts";
 
 /**
- * `exec` 是纯透传包装命令：`exec git stash pop` 之后真正执行的仍是 `git stash pop`。
- * 旧版 `TRANSPARENT_WRAPPERS` 漏了 `exec`，于是 `exec git stash pop` / `exec pnpm install`
- * 直接把整条命令当「未知命令」放行——一行前缀就能绕过 `git stash` 与依赖安装两大硬拦。
+ * `exec` is a pure pass-through wrapper command: after `exec git stash pop` what really runs is still `git stash pop`.
+ * The old `TRANSPARENT_WRAPPERS` omitted `exec`, so `exec git stash pop` / `exec pnpm install`
+ * were let through as "unknown commands" outright — a single prefix bypassed both the `git stash` and dependency-install hard blocks.
  *
- * 同时钉住「按包装命令分别维护取值选项」：`exec -a name` 消费 argv[0]，但 `-a` 不是
- * `time`/`nice`/`timeout` 的取值项，共享一张表会把 `time -a git stash` 错读成执行 `stash`。
+ * It also pins "value-taking options are maintained per wrapper command": `exec -a name` consumes argv[0], but `-a` is not a
+ * value-taking option of `time`/`nice`/`timeout`, and sharing one table would misread `time -a git stash` as executing `stash`.
  */
 const stashWrappers = [
 	"exec git stash",
@@ -63,7 +63,7 @@ it("worktree-guard：exec 的 -c/-l/--/-a 解析不误伤正常命令", () => {
 		expect(containsGitStashCommand(command), `不得误拦 stash：${command}`).toBe(false);
 		expect(containsWorktreeDepInstallCommand(command), `不得误拦依赖安装：${command}`).toBe(false);
 	}
-	// `-a` 只对 exec 是取值项：共用一张表会把 `git` 当成 `-a` 的值而漏掉后面的真命令。
+	// `-a` takes a value only for exec: a shared table would treat `git` as `-a`'s value and miss the real command behind it.
 	expect(containsGitStashCommand("time -a git stash"), "time 的 -a 不取值，后面的 git stash 仍须拦截").toBe(true);
 	expect(containsWorktreeDepInstallCommand("nice -n 5 pnpm install"), "nice -n 5 的取值仍须正确跳过").toBe(true);
 });

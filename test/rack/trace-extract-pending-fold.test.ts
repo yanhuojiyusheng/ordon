@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { SessionTraceTracker, classifyTriggerFromMessages, type TurnTracePayload } from "../../src/rack/trace-extract.ts";
 
-/** 一个「干净的普通回合」：无 bili 工具、无 ACP 标记、token 平稳，只可能因 postFoldTurn 被标脏。 */
+/** A "clean ordinary turn": no bili tool, no ACP marker, steady tokens, so it can only be marked dirty by postFoldTurn. */
 function plainTurn(tracker: SessionTraceTracker, now: number): TurnTracePayload {
 	tracker.onTurnStart(false, now);
 	tracker.onDelta(now + 10);
@@ -40,7 +40,7 @@ it("rack/trace-extract pendingPostFold：合法压缩（含 usage<=0）仍让下
 	expect(withUsage.onCompaction(entry, { now: 10 })?.kind, "合法 compaction 应产出 trace").toBe("compaction");
 	const afterCompaction = plainTurn(withUsage, 1_000);
 	expect(afterCompaction.compression.postFoldTurn, "紧随合法压缩的下一回合应标 postFoldTurn").toBe(true);
-	// 只对紧随其后的那一回合生效，之后自然复位。
+	// It only affects the immediately following turn and resets itself afterwards.
 	expect(plainTurn(withUsage, 2_000).compression.postFoldTurn, "postFoldTurn 只作用于紧邻一回合").toBeUndefined();
 
 	const zeroUsage = new SessionTraceTracker();

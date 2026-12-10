@@ -2,7 +2,7 @@ import type { RackPool, RackProcess } from "../../src/rack/host.ts";
 import type { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 
-/** 假计时器夹具里被改写的字段（`ms`/`_idleTimeout` 是 Node 内部字段，`cleared` 是夹具自己记的）。 */
+/** Fields rewritten in the fake-timer fixture (`ms`/`_idleTimeout` are Node internals, `cleared` is recorded by the fixture itself). */
 export type FakeTimer = {
 	ms?: number;
 	_idleTimeout?: number;
@@ -14,7 +14,7 @@ export type FakeTimer = {
 	args?: unknown[];
 };
 
-/** 子进程夹具形状：真 ChildProcess 与假 child 都满足，`stdin.write` 可被整体替换。 */
+/** The child-process fixture shape: both a real ChildProcess and a fake child satisfy it, and `stdin.write` can be replaced wholesale. */
 export type RackChildLike = {
 	pid?: number;
 	exitCode: number | null;
@@ -24,7 +24,7 @@ export type RackChildLike = {
 	stdin: { write(chunk: string, ...rest: unknown[]): unknown };
 };
 
-/** 只读视图：这些用例专盯 spawn/崩溃/重拉状态机，旧域是直接摸私有字段的。 */
+/** Read-only view: these cases focus on the spawn/crash/respawn state machine, and the old domain poked the private fields directly. */
 export type RackInternals = {
 	child?: RackChildLike;
 	pending: Map<string, { timer?: FakeTimer; resolve?: (value: Record<string, unknown>) => void }>;

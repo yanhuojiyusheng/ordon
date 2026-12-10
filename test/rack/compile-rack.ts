@@ -3,11 +3,11 @@ import { cpSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * 按需把 `src/` 用 tsc 编到 `targetDir`，产出与旧构建缓存同构的编译版 rack。
+ * Compile `src/` into `targetDir` with tsc on demand, producing a compiled rack isomorphic to the old build cache.
  *
- * 旧域 `rack-routing.mjs` 的「编译版 rack 在发行版 Node 上仍能 hello」用例直接用了 runner 的
- * 构建缓存；Vitest 里没有构建缓存，这里现场编译一份：`tsc --outDir targetDir` 之后补上
- * `src/prompts/*.md` 与 node_modules 链接（rack 运行时要读提示词与依赖）。
+ * The old domain's `rack-routing.mjs` case "the compiled rack still says hello on a distribution Node" used the runner's
+ * build cache directly; Vitest has no build cache, so one is compiled here on the spot: `tsc --outDir targetDir`, then
+ * `src/prompts/*.md` and a node_modules link are added (the rack reads prompts and dependencies at run time).
  */
 export function compileRackInto(targetDir: string, projectRoot: string): void {
 	execFileSync(
