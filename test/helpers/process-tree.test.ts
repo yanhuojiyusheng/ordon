@@ -6,20 +6,22 @@ import { expect, it } from "vitest";
 import { childEnumMode, descendantPids, killDescendantTree } from "./process-tree.ts";
 
 /**
- * 进程树 helper 的单测域。
+ * Unit test domain for the process tree helper.
  *
- * 正常形态：起一个 `sh` 及其后台孙进程 `sleep`，验证按父子关系图能找齐整棵后代、由深到浅 SIGKILL 后清空。
- * 串行中断收口的合成形态（`PI_UNIT_SIGNAL_FIXTURE_DIR`）归 runner 域，这里不掺和。
+ * Normal shape: start a `sh` plus its background grandchild `sleep`, verify the descendant graph finds
+ * the whole tree and clears it with deepest-first SIGKILL.
+ * The synthetic shape for serial interrupt teardown (`PI_UNIT_SIGNAL_FIXTURE_DIR`) belongs to the
+ * runner domain and is not mixed in here.
  */
 
-/** 有界轮询等文件落盘（夹具握手，不是性能断言）。 */
+/** Bounded polling until a file lands on disk (fixture handshake, not a performance assertion). */
 async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (!existsSync(path) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
 	return existsSync(path);
 }
 
-/** 子进程是否已被收掉（僵尸态视同已退出：它只是在等父进程回收）。 */
+/** Whether the child process is already reaped (a zombie counts as exited: it is merely waiting for its parent to reap it). */
 function goneOrZombie(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -36,7 +38,7 @@ function goneOrZombie(pid: number): boolean {
 	}
 }
 
-/** 有界轮询等 pid 真正消失，返回最终是否已收掉。 */
+/** Bounded polling until the pid really disappears; returns whether it was reaped in the end. */
 async function waitGone(pid: number, timeoutMs: number): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (!goneOrZombie(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -80,13 +82,13 @@ it("process-tree helper：按父子图找齐直接子进程与孙进程，并由
 		try {
 			process.kill(shellPid, "SIGKILL");
 		} catch {
-			// 已收掉。
+			// Already reaped.
 		}
 		try {
 			const pid = Number(readFileSync(pidFile, "utf8").trim());
 			if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
 		} catch {
-			// 未写出或已退出。
+			// Never written or already exited.
 		}
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -102,7 +104,7 @@ it("process-tree helper：ps 模式下能枚举活子进程且不把自己拉起
 		empty.length === 0,
 		`无后台子进程时 ps 模式应返回空数组，不得把刚退出的 ps 自身记为后代：${empty.join(",")}`,
 	).toBeTruthy();
-	// 正向验证：真拉起一个活子进程，证明 ps 命令真实成功返回了子进程且剔除了自身 pid（避免 ps 报错返回空数组形成假绿）。
+	// Positive check: really spawn a live child process, proving the ps command did succeed and did exclude its own pid (so a ps failure returning an empty array cannot fake a green).
 	const child = spawn("sleep", ["5"], { stdio: "ignore" });
 	const childPid = child.pid ?? 0;
 	try {
@@ -116,7 +118,7 @@ it("process-tree helper：ps 模式下能枚举活子进程且不把自己拉起
 		try {
 			child.kill("SIGKILL");
 		} catch {
-			// 已退出。
+			// Already exited.
 		}
 		await waitGone(childPid, 3_000);
 	}

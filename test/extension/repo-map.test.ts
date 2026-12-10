@@ -56,8 +56,9 @@ it("代码地图：-z 输出不做 trim/反斜杠替换，中文名与前导空�
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
 		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-		// 前导空格与 `\` 都是合法的 POSIX 文件名字符；旧实现会 trim、并把 `\` 改成 `/`。
-		// 导出名用 ASCII：符号提取器只认 ASCII 标识符，符号能出现才证明文件真被读到（而非只把路径拼进名单）。
+		// A leading space and `\` are both legal POSIX filename characters; the old implementation trimmed and rewrote `\` to `/`.
+		// Exported names are ASCII: the symbol extractor only recognises ASCII identifiers, so a symbol
+		// appearing proves the file was really read (rather than only its path being spliced into the list).
 		writeFileSync(join(dir, "中文模块.ts"), "export function totalSum() {}\n", "utf8");
 		writeFileSync(join(dir, " 前导空格.ts"), "export function leadingSpace() {}\n", "utf8");
 		const expected: Array<[string, string]> = [
@@ -68,7 +69,7 @@ it("代码地图：-z 输出不做 trim/反斜杠替换，中文名与前导空�
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
 		const skeleton = buildRepoSkeleton(dir);
-		// 导出符号能出现，证明对应文件真的被读到了，而不是路径被改坏后报不存在。
+		// An exported symbol showing up proves the corresponding file was really read, rather than its path being broken and reported as missing.
 		for (const [file, symbol] of expected) {
 			expect(skeleton.includes(file), `骨架应保留原始文件名 ${file}：${JSON.stringify(skeleton)}`).toBeTruthy();
 			expect(skeleton.includes(symbol), `应读到 ${file} 的导出 ${symbol}：${JSON.stringify(skeleton)}`).toBeTruthy();
@@ -106,7 +107,7 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "steward-map-v2-"));
 	try {
-		// 1. 验证 TS 类方法、Python 类方法、Rust impl 方法提取（且过滤 if/for 控制语句）。
+		// 1. Verify extraction of TS class methods, Python class methods and Rust impl methods (and that if/for control flow is filtered out).
 		const tsSymbols = extractSymbols("src/svc.ts", [
 			"export class AuthService {",
 			"  constructor() {}",
@@ -129,7 +130,7 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 		const rsSymbols = extractSymbols("lib.rs", "pub struct Pool;\nimpl Pool {\n    pub async fn spawn(&self) {}\n}\n");
 		expect(rsSymbols.some((s) => s.label === "fn Pool::spawn"), `应提取 Rust impl 方法：${JSON.stringify(rsSymbols)}`).toBeTruthy();
 
-		// 2. git 仓库里遵守 .gitignore 且按 BFS 浅层源码优先，深层大量文档不会饿死 src/。
+		// 2. Inside a git repo it honours .gitignore and prefers shallow sources via BFS, so deep piles of docs cannot starve src/.
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
 		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
@@ -149,7 +150,7 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 		expect(skeleton.includes("src/: core.ts (entryCore)"), `BFS 应优先收录浅层源码 src/core.ts：${skeleton}`).toBeTruthy();
 		expect(!skeleton.includes("shouldIgnore"), `应尊重 .gitignore 排除忽略目录：${skeleton}`).toBeTruthy();
 
-		// 3. mergeWorktree 成功后自动刷新 .pi/steward/map.md。
+		// 3. A successful mergeWorktree refreshes .pi/steward/map.md automatically.
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "阿一", role: "worker" }]);
@@ -163,7 +164,7 @@ it("代码地图：提取 TS/Python/Rust 类与 impl 方法、git 优先 BFS 防
 		const mapContent = readFileSync(join(paths.root, "map.md"), "utf8");
 		expect(mapContent.includes("added.ts") && mapContent.includes("newlyMerged"), `合并后应刷新 map.md：${mapContent}`).toBeTruthy();
 
-		// 4. boss 直改（不经合并/契约变更）后 map 必须重刷；旧实现只在 setTask/根合入时刷。
+		// 4. The map must also be refreshed after a direct boss edit (no merge, no contract change); the old implementation only refreshed on setTask/root merge.
 		writeFileSync(join(dir, "src/boss-direct.ts"), "export function bossDirect() {}\n", "utf8");
 		runtime.noteSelfEdit("write", join(dir, "src/boss-direct.ts"));
 		const directMap = readFileSync(join(paths.root, "map.md"), "utf8");

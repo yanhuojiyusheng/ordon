@@ -1,9 +1,11 @@
 /**
- * 测试夹具与资源回收。
+ * Test fixtures and resource reclamation.
  *
- * 每个用例自己 `try/finally` 清理的时代结束了：建目录/起 runtime/拉子进程都登记到这里，
- * `afterEach` 统一收尾（先停 runtime，再杀子进程树，最后删临时目录），漏了也由回收兜底。
- * 临时目录同时打上本项目的归属标记，进程被 kill 后的残骸能被后台清扫识别。
+ * The era of every test cleaning up after itself with `try/finally` is over: temp dirs, started
+ * runtimes and spawned child processes are all registered here, and `afterEach` finishes the job
+ * uniformly (stop runtimes, then kill the child process trees, finally delete the temp dirs);
+ * anything missed is still caught by the reaper. Temp dirs are also stamped with this project's
+ * ownership marker so leftovers from a killed process can be recognised by the background sweeper.
  */
 
 import type { ChildProcess } from "node:child_process";
@@ -21,25 +23,34 @@ const tempDirs = new Set<string>();
 const runtimes = new Set<{ stop(): void; stopAndWait(): Promise<void> }>();
 const children = new Set<ChildProcess>();
 
-/** 登记一个临时目录：打归属标记，用例结束自动递归删除（`PI_UNIT_KEEP_TMP=1` 时保留现场）。 */
+/**
+ * Register a temp dir: stamp it with the ownership marker, and delete it recursively once the test
+ * ends (the site is preserved when `PI_UNIT_KEEP_TMP=1`).
+ */
 export function trackTempDir(dir: string): string {
 	markManagedTempDir(dir);
 	tempDirs.add(dir);
 	return dir;
 }
 
-/** 登记一个 runtime：用例结束自动 `stop()` + `stopAndWait()`，即使用例中途失败也不留 rack 进程。 */
+/**
+ * Register a runtime: it is `stop()` + `stopAndWait()`ed once the test ends, so no rack process
+ * is left behind even when the test fails halfway.
+ */
 export function trackRuntime(runtime: { stop(): void; stopAndWait(): Promise<void> }): void {
 	runtimes.add(runtime);
 }
 
-/** 登记一个子进程：用例结束先杀整棵后代树，再补一刀自身。 */
+/** Register a child process: kill its whole descendant tree on teardown, then finish off the child itself. */
 export function trackChild(child: ChildProcess): ChildProcess {
 	children.add(child);
 	return child;
 }
 
-/** 干净的项目目录（含 `.pi/steward/teams/<team>/` 骨架与空花名册），用例结束自动清理。 */
+/**
+ * A clean project dir (with the `.pi/steward/teams/<team>/` skeleton and an empty roster), cleaned
+ * up automatically when the test ends.
+ */
 export function freshProject(tag: string): { dir: string; paths: StewardPaths; team: Team } {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	const paths = stewardPaths(dir);
@@ -65,7 +76,7 @@ afterEach(async () => {
 				try {
 					child.kill("SIGKILL");
 				} catch {
-					// 进程已自然退出时 kill 会报 ESRCH，回收不该因此整轮报红。
+					// kill reports ESRCH when the process already exited on its own; reclamation must not turn the whole run red for that.
 				}
 			}
 		}

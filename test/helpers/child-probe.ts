@@ -1,8 +1,10 @@
 /**
- * 跨进程探针启动器：Node 原生 strip-types 直跑最新 `.ts` 源码，零编译。
+ * Cross-process probe launcher: Node's built-in strip-types runs the latest `.ts` sources directly,
+ * with zero compilation.
  *
- * 跨进程锁、日志轮转、信号竞态这些用例必须真的拉起独立进程；`ts-loader.mjs` 只把
- * `src/` 内的 `.js` 相对导入映射到 `.ts`，因此探针里可以直接 import 源码。
+ * Cases like cross-process locks, log rotation and signal races must really spawn an independent
+ * process; `ts-loader.mjs` only maps relative `.js` imports inside `src/` to `.ts`, so probes can
+ * import the sources directly.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -30,11 +32,11 @@ export interface Probe {
 	child: ChildProcess;
 	stdout(): string;
 	stderr(): string;
-	/** 等探针退出并拿到结果；超时先 SIGKILL 再以错误 reject，避免挂死整轮。 */
+	/** Wait for the probe to exit and collect its result; on timeout SIGKILL it and reject instead, so the run cannot hang. */
 	done: Promise<ProbeResult>;
 }
 
-/** 启动一个 `.ts` 探针进程；子进程登记到 fixture 的 afterEach 回收。 */
+/** Start a `.ts` probe process; the child is registered for teardown in the fixture's afterEach. */
 export function spawnProbe(script: string, options: ProbeOptions = {}): Probe {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	const child = spawn(process.execPath, ["--experimental-strip-types", "--import", loaderPath, script, ...(options.args ?? [])], {

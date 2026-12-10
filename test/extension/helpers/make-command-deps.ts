@@ -1,7 +1,7 @@
 import { runStewardCommand } from "../../../src/index.js";
 import { stewardPaths } from "../../../src/project/paths.js";
 
-/** /steward 命令冒烟替身收集到的「是否真的动过手」记录。 */
+/** Records collected by the /steward command smoke double, telling whether it really did something. */
 export interface CommandCalls {
 	notify: string[];
 	title: string[];
@@ -9,12 +9,13 @@ export interface CommandCalls {
 	hired: number;
 }
 
-/** `runStewardCommand` 的 deps 形状（生产走同一份代码）。 */
+/** Shape of the `runStewardCommand` deps (production goes through the same code). */
 export type CommandDeps = Parameters<typeof runStewardCommand>[1];
 
 /**
- * 造一份 /steward 命令依赖替身：runtime 只实现命令层会碰到的字段，
- * 副作用统一记进 `calls`，供断言「该动的动、不该动的没动」。
+ * Build a set of /steward command dependency doubles: the runtime only implements the fields the command
+ * layer touches, and side effects all land in `calls` so assertions can check "what should move did move,
+ * what should not move stayed put".
  */
 export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCalls } {
 	const calls: CommandCalls = { notify: [], title: [], attached: 0, hired: 0 };
@@ -39,7 +40,7 @@ export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCal
 				return { ok: true, who: name ?? "boss" };
 			},
 			_focusSet: undefined,
-			// 夹具显式 zh：本文件断言的中文命令文案与 mock 报错一律走中文回归（默认 en 另有覆盖）。
+			// Fixture pins zh explicitly: the Chinese command copy and mock errors asserted in this file go through the Chinese regression (the en default is covered elsewhere).
 			config: { bossDelivery: "steer", language: "zh" },
 			paths: stewardPaths(dir),
 			blockedByDraft: () => undefined,

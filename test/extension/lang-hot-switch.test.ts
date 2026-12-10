@@ -7,14 +7,16 @@ import { join } from "node:path";
 import { makeCmdDeps, type CommandDeps } from "./helpers/make-command-deps.js";
 
 /**
- * 语言热切换门禁：同一个 runtime（`config` 对象原地改 `language`，不重建、不重载）
- * 上跑同一条 `/steward` 子命令，回显必须随语言变化 —— 证明命令层每帧读配置而非启动时缓存。
+ * Language hot-switch gate: run the same `/steward` subcommand on one runtime (whose `config` object
+ * has `language` mutated in place, no rebuild, no reload); the echo must follow the language change,
+ * proving the command layer reads config every frame instead of caching it at startup.
  *
- * zh 侧断言一律用迁移前（开关前）的中文字面量逐字比对；en 侧断言除真实数据外不得有中文残留。
+ * zh-side assertions always compare verbatim against the Chinese literals from before the migration
+ * (before the switch was introduced); en-side assertions must contain no Chinese other than real data.
  */
 const CJK = /[\u4e00-\u9fff]/;
 
-/** 给 makeCmdDeps 的替身补上 dept / worktree 列表所需的最小方法（不改共享夹具）。 */
+/** Add the minimal methods the dept / worktree listings need to the makeCmdDeps double (without touching the shared fixture). */
 function withDeptAndWorktrees(deps: CommandDeps): CommandDeps {
 	const rt = deps.runtime as unknown as Record<string, unknown>;
 	rt.departmentLines = () => [
@@ -50,7 +52,7 @@ it("热切换：settings 摘要随 config.language 即时改变（en→zh→en �
 	expect(en, "en 表头").toContain("Steward Active Settings (default write target:");
 	expect(CJK.test(en), `en 摘要不得残留中文：${en}`).toBe(false);
 
-	// 原地改语言，不重建 runtime、不重载配置。
+	// Mutate the language in place: no runtime rebuild, no config reload.
 	setLang("zh");
 	const zh = await run("settings list");
 	expect(zh, "zh 表头逐字与迁移前一致").toContain("Steward 当前生效配置（默认写入：");
@@ -60,7 +62,7 @@ it("热切换：settings 摘要随 config.language 即时改变（en→zh→en �
 	expect(zh, "热切换后 zh 回显必须与 en 不同").not.toBe(en);
 	expect(zh.split("\n").length, "两语言行数应一致（只换文案不掉行）").toBe(en.split("\n").length);
 
-	// 反向切回 en：同一 runtime 再次回到逐字一致的 en 回显。
+	// Switch back to en in reverse: the same runtime returns to a verbatim-identical en echo.
 	setLang("en");
 	expect(await run("settings list"), "zh→en 往返应回到同一份 en 回显").toBe(en);
 	cleanup();
