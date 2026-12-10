@@ -338,7 +338,7 @@ export class StewardViewComponent implements Component {
 				width,
 				height,
 				pickLang(lang, TXT.screen.readFailed),
-				fill(lang, TXT.screen.reason, { reason: summarizeTuiError(error, Math.max(20, width - 10)) }),
+				fill(lang, TXT.screen.reason, { reason: summarizeTuiError(error, Math.max(20, width - 10), lang) }),
 			);
 		}
 		// 读盘已恢复：错误重试间隔复位，避免下次偶发失败直接跳到上限。

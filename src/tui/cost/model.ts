@@ -1,3 +1,4 @@
+import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { ZERO_USAGE, type Role } from "../../team/types.js";
 import { taskDisplayTitle } from "../../workflow/brief.js";
 import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
@@ -9,29 +10,29 @@ import {
 } from "../../workflow/token-trace.js";
 import type { CostAgentRow, CostArgResult, CostGoalRow, CostSnapshot, CostSnapshotInput, CostSortKey, CostTab } from "./types.js";
 
-export const COST_TABS: readonly { key: CostTab; num: string; label: string; shortLabel: string }[] = [
-	{ key: "overview", num: "1", label: "总览", shortLabel: "总览" },
-	{ key: "agents", num: "2", label: "成员", shortLabel: "成员" },
-	{ key: "tools", num: "3", label: "工具与沟通", shortLabel: "工具" },
-	{ key: "cache", num: "4", label: "缓存与压缩", shortLabel: "缓存" },
-	{ key: "turns", num: "5", label: "明细流水", shortLabel: "流水" },
-	{ key: "goals", num: "6", label: "目标树", shortLabel: "目标" },
+export const COST_TABS: readonly { key: CostTab; num: string; label: BilingualText; shortLabel: BilingualText }[] = [
+	{ key: "overview", num: "1", label: { en: "Overview", zh: "总览" }, shortLabel: { en: "Sum", zh: "总览" } },
+	{ key: "agents", num: "2", label: { en: "Members", zh: "成员" }, shortLabel: { en: "Mbr", zh: "成员" } },
+	{ key: "tools", num: "3", label: { en: "Tools & comms", zh: "工具与沟通" }, shortLabel: { en: "Tool", zh: "工具" } },
+	{ key: "cache", num: "4", label: { en: "Cache & fold", zh: "缓存与压缩" }, shortLabel: { en: "Cache", zh: "缓存" } },
+	{ key: "turns", num: "5", label: { en: "Turns", zh: "明细流水" }, shortLabel: { en: "Turn", zh: "流水" } },
+	{ key: "goals", num: "6", label: { en: "Goal tree", zh: "目标树" }, shortLabel: { en: "Goal", zh: "目标" } },
 ];
 
 export const COST_SORT_ORDER: readonly CostSortKey[] = ["cost", "output", "total", "cache", "turns"];
 
-export function sortKeyLabel(key: CostSortKey): string {
+export function sortKeyLabel(key: CostSortKey, lang: StewardLanguage = "en"): string {
 	switch (key) {
 		case "cost":
-			return "费用";
+			return pickLang(lang, { en: "Cost", zh: "费用" });
 		case "output":
-			return "输出";
+			return pickLang(lang, { en: "Output", zh: "输出" });
 		case "total":
-			return "总Token";
+			return pickLang(lang, { en: "Total tok", zh: "总Token" });
 		case "cache":
-			return "缓存命中";
+			return pickLang(lang, { en: "Cache hit", zh: "缓存命中" });
 		case "turns":
-			return "回合数";
+			return pickLang(lang, { en: "Turns", zh: "回合数" });
 	}
 }
 
@@ -547,22 +548,28 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 }
 
 /** 渲染纯文本版「按大目标任务树归因」（供 `/steward cost goals --plain` 与 `--plain -d` 使用）。 */
-export function renderGoalTreePlain(rows: readonly CostGoalRow[]): string[] {
+export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardLanguage = "en"): string[] {
 	if (rows.length === 0) return [];
-	const lines = ["按大目标汇总（任务树）："];
+	const lines = [pickLang(lang, { en: "Cost by goal (task tree):", zh: "按大目标汇总（任务树）：" })];
 	for (const row of rows) {
+		const done = pickLang(lang, { en: "done", zh: "完成" });
+		const failed = pickLang(lang, { en: "failed", zh: "失败" });
+		const live = pickLang(lang, { en: "live", zh: "在途" });
 		const statusMark = row.isLive
-			? `[在途:${row.status}]`
+			? pickLang(lang, { en: `[live:${row.status}]`, zh: `[在途:${row.status}]` })
 			: row.status === "done"
-				? "[完成]"
+				? `[${done}]`
 				: row.status === "failed"
-					? "[失败]"
+					? `[${failed}]`
 					: `[${row.status}]`;
-		const metricsText =
-			row.depth === 0 && row.treeTasks > 1
-				? `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`
-				: `${formatDuration(row.ownDurationMs)}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
-		lines.push(`  ${row.branchPrefix}${statusMark} ${row.title} (${row.targetLabel})  ${metricsText}`);
+			const metricsText =
+				row.depth === 0 && row.treeTasks > 1
+					? pickLang(lang, {
+						en: `${row.treeTasks} tasks (${row.treeDone} done${row.treeLive > 0 ? ` / ${row.treeLive} ${live}` : ""})  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
+						zh: `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
+					})
+					: `${formatDuration(row.ownDurationMs)}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
+			lines.push(`  ${row.branchPrefix}${statusMark} ${row.title} (${row.targetLabel})  ${metricsText}`);
 	}
 	return lines;
 }

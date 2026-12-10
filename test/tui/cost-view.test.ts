@@ -411,7 +411,7 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 				detailScroll: 0,
 				showHelp: false,
 			};
-			const lines = renderCostView(snap, state, w, h, palette);
+			const lines = renderCostView(snap, state, w, h, palette, undefined, "zh");
 			expect(
 				lines.length,
 				`${tabObj.key}@${w}x${h} 行数应为 ${h}，实际 ${lines.length}`,
@@ -439,8 +439,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			},
 			100,
 			26,
-			palette,
-		).join("\n"),
+			palette, undefined,
+		"zh").join("\n"),
 	);
 	expect(
 		/阿岩\s+1100 tok/.test(overviewPlain) &&
@@ -468,8 +468,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			},
 			100,
 			26,
-			palette,
-		).join("\n"),
+			palette, undefined,
+		"zh").join("\n"),
 	);
 	expect(
 		agentDetail.includes("成员详情 · 周审(r1)") &&
@@ -494,8 +494,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			},
 			100,
 			26,
-			asciiPalette,
-		).join("\n"),
+			asciiPalette, undefined,
+		"zh").join("\n"),
 	);
 	expect(
 		turnDetail.includes("回合详情") &&
@@ -517,8 +517,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 		},
 		90,
 		24,
-		asciiPalette,
-	);
+		asciiPalette, undefined,
+	"zh");
 	expect(
 		helpLines.length === 24 &&
 			stripTerminalSequences(helpLines.join("\n")).includes(
@@ -548,8 +548,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			},
 			140,
 			40,
-			palette,
-		).join("\n"),
+			palette, undefined,
+		"zh").join("\n"),
 	);
 	expect(
 		/miss 3000\s+cw 500/.test(cachePlain),
@@ -574,8 +574,8 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			},
 			80,
 			20,
-			palette,
-		).join("\n"),
+			palette, undefined,
+		"zh").join("\n"),
 	);
 	expect(
 		emptyText.includes("暂无成员消耗数据"),
@@ -595,6 +595,7 @@ it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController �
 			getCtx: () => undefined,
 			getSnapshotInput: () => makeRichSnapshotInput(),
 			getViewConfig: () => ({ ascii: false }),
+			getLanguage: () => "zh",
 		},
 		() => {
 			closed += 1;
@@ -642,6 +643,7 @@ it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController �
 			({ hasUI: false, mode: "print", ui: {} }) as unknown as ExtensionContext,
 		getSnapshotInput: () => ({ members: [], metrics: [], traces: [] }),
 		getViewConfig: () => undefined,
+		getLanguage: () => "zh",
 	});
 	expect(
 		ctrl.open() === false && !ctrl.isOpen,
@@ -665,6 +667,7 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 				return makeRichSnapshotInput();
 			},
 			getViewConfig: () => ({ ascii: true }),
+			getLanguage: () => "zh",
 		},
 		() => {
 			closed += 1;
@@ -741,6 +744,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 				return makeRichSnapshotInput();
 			},
 			getViewConfig: () => ({ ascii: true }),
+			getLanguage: () => "zh",
 		},
 		() => {},
 	);
@@ -913,6 +917,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		{ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false },
 		16,
 		false,
+		"zh",
 	);
 	expect(
 		visibleWidth(fittedWho) <= 16 && fittedWho.endsWith("(pei)"),
@@ -922,6 +927,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		{ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false },
 		16,
 		false,
+		"zh",
 	);
 	expect(
 		visibleWidth(fittedLabel) <= 16 && !fittedLabel.includes("(pei)"),
@@ -1041,8 +1047,8 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 				},
 				w,
 				h,
-				palette,
-			);
+				palette, undefined,
+			"zh");
 			expect(lines.length, `超长名 ${tabObj.key}@${w}x${h} 行数应为 ${h}`).toBe(
 				h,
 			);
@@ -1068,8 +1074,8 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 			},
 			width,
 			35,
-			palette,
-		).map((l) => stripTerminalSequences(l));
+			palette, undefined,
+		"zh").map((l) => stripTerminalSequences(l));
 		const joined = plainLines.join("\n");
 		expect(
 			/\{\{PERSON_tqx[^\s]*\s+11117580 tok/.test(joined) &&
@@ -1269,8 +1275,8 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 			},
 			w,
 			h,
-			palette,
-		);
+			palette, undefined,
+		"zh");
 		expect(
 			lines.length === h && lines.every((l) => visibleWidth(l) === w),
 			`goals@${w}x${h} 尺寸应严格对齐`,
@@ -1297,8 +1303,8 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 			},
 			w,
 			h,
-			palette,
-		);
+			palette, undefined,
+		"zh");
 		const modalPlain = modalLines
 			.map((l) => stripTerminalSequences(l))
 			.join("\n");
@@ -1309,7 +1315,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 		).toBeTruthy();
 	}
 
-	const plainReport = renderGoalTreePlain(snap.goalRows).join("\n");
+	const plainReport = renderGoalTreePlain(snap.goalRows, "zh").join("\n");
 	expect(
 		plainReport.includes("按大目标汇总（任务树）") &&
 			plainReport.includes("重构缓存引擎") &&
@@ -1375,8 +1381,8 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 		},
 		140,
 		26,
-		palette,
-	)
+		palette, undefined,
+	"zh")
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
@@ -1396,8 +1402,8 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 		},
 		140,
 		26,
-		palette,
-	)
+		palette, undefined,
+	"zh")
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
@@ -1417,8 +1423,8 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 		},
 		150,
 		26,
-		palette,
-	)
+		palette, undefined,
+	"zh")
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
@@ -1500,6 +1506,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			getCtx: () => undefined,
 			getSnapshotInput: () => input,
 			getViewConfig: () => ({ ascii: false }),
+			getLanguage: () => "zh",
 		},
 		() => {},
 	);
@@ -1575,7 +1582,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			scrollLimit: 999,
 			showHelp: false,
 		};
-		renderCostView(emptySnap, emptyToolsState, 100, 24, palette);
+		renderCostView(emptySnap, emptyToolsState, 100, 24, palette, undefined, "zh");
 		expect(
 			emptyToolsState.scrollLimit,
 			`无 trace 的工具页上限应归零：${emptyToolsState.scrollLimit}`,
@@ -1589,7 +1596,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 			scrollLimit: 999,
 			showHelp: false,
 		};
-		renderCostView(emptySnap, emptyCacheState, 100, 24, palette);
+		renderCostView(emptySnap, emptyCacheState, 100, 24, palette, undefined, "zh");
 		expect(
 			emptyCacheState.scrollLimit,
 			`无 miss 的缓存页上限应归零：${emptyCacheState.scrollLimit}`,
@@ -1689,6 +1696,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 			getCtx: () => undefined,
 			getSnapshotInput: () => input,
 			getViewConfig: () => ({ ascii: false }),
+			getLanguage: () => "zh",
 			subscribe: (onChange) => {
 				notifyChange = onChange;
 				return () => {};
@@ -1778,6 +1786,7 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 		{
 			getSnapshotInput: () => input,
 			getViewConfig: () => ({ ascii: false }),
+			getLanguage: () => "zh",
 			getCtx: () => undefined,
 			subscribe: (cb) => {
 				onChange = cb;
@@ -1903,5 +1912,102 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	expect(
 		!overviewPlain.includes("回合详情 · "),
 		`回合目标消失后不应再画详情弹窗：\n${overviewPlain}`,
+	).toBeTruthy();
+});
+
+it("成本视图：默认 en 语言下六页签 UI 文案全英文（zh 逐字保留另测）", () => {
+	const palette = createPalette(fakeTheme("dark"), false);
+	const snap = buildCostSnapshot(makeRichSnapshotInput());
+	const zhUiTokens = [
+		"成员用量与费用",
+		"暂无",
+		"排序",
+		"切页",
+		"回合详情",
+		"目标任务详情",
+		"按大目标归因",
+		"热门工具",
+		"压缩税",
+		"唤醒来源",
+		"关闭窗口",
+	];
+	const en = (tab: string, showHelp = false, w = 140, h = 32): string =>
+		renderCostView(
+			snap,
+			{ tab: tab as CostViewState["tab"], sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp },
+			w,
+			h,
+			palette,
+		)
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+	expect(
+		en("overview").includes("boss(front desk)"),
+		`en 总览应展示 boss(front desk)：\n${en("overview").slice(0, 120)}`,
+	).toBeTruthy();
+	for (const tabObj of COST_TABS) {
+		const plain = en(tabObj.key);
+		for (const token of zhUiTokens) {
+			expect(plain.includes(token), `en ${tabObj.key} 不应残留中文 UI 文案 \`${token}\``).toBe(false);
+		}
+		expect(plain.includes(pickCostTabLabelForTest(tabObj.key)), `en ${tabObj.key} 应出现英文页签名`).toBeTruthy();
+	}
+	const helpPlain = en("overview", true, 130, 40);
+	expect(helpPlain.includes("Cost analysis window shortcuts"), `en 帮助弹窗标题：\n${helpPlain.slice(0, 200)}`).toBeTruthy();
+	for (const token of zhUiTokens) {
+		expect(helpPlain.includes(token), `en 帮助弹窗不应残留中文 UI 文案 \`${token}\``).toBe(false);
+	}
+});
+
+/** en 页签名（按 key 断言，避免依赖 `COST_TABS.label` 的具体语言实现）。 */
+function pickCostTabLabelForTest(key: string): string {
+	const labels: Record<string, string> = {
+		overview: "Overview",
+		agents: "Members",
+		tools: "Tools & comms",
+		cache: "Cache & fold",
+		turns: "Turns",
+		"goals": "Goal tree",
+	};
+	return labels[key] ?? "";
+}
+
+it("成本视图：错误屏标题与原因随语言切换（en 默认 / zh 逐字保留）", () => {
+	const brokenInput = () => {
+		throw new Error("loadCostReport failed: /tmp/cost.json unreadable");
+	};
+	const renderError = (lang?: "en" | "zh"): string => {
+		const comp = new CostOverlayComponent(
+			tuiHost(24),
+			fakeTheme("dark"),
+			{
+				getCtx: () => undefined,
+				getSnapshotInput: brokenInput,
+				getViewConfig: () => ({ ascii: true }),
+				...(lang ? { getLanguage: () => lang } : {}),
+			},
+			() => {},
+		);
+		try {
+			return stripTerminalSequences(comp.render(100).join("\n"));
+		} finally {
+			comp.dispose();
+		}
+	};
+	const enText = renderError(); // 桥未提供 getLanguage → 默认 en
+	expect(
+		enText.includes("Failed to read usage data · press q to close") &&
+			enText.includes("Reason:") &&
+			enText.includes("loadCostReport failed") &&
+			!enText.includes("原因") &&
+			!enText.includes("成本窗口"),
+		`en 错误屏应为英文：[${enText.replace(/\s+/g, " ").slice(0, 400)}]`,
+	).toBeTruthy();
+	const zhText = renderError("zh");
+	expect(
+		zhText.includes("steward 成本窗口读取用量数据失败 · 按 q 关闭") &&
+			zhText.includes("原因:") &&
+			zhText.includes("loadCostReport failed"),
+		`zh 错误屏应逐字保留：[${zhText.replace(/\s+/g, " ").slice(0, 400)}]`,
 	).toBeTruthy();
 });

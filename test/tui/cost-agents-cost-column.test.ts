@@ -64,7 +64,7 @@ const agentsState: CostViewState = {
 
 function plainLines(width: number, height = 24): string[] {
 	const palette = createPalette(fakeTheme, false);
-	return renderCostView(buildCostSnapshot(snapshotInput()), agentsState, width, height, palette).map((line) =>
+	return renderCostView(buildCostSnapshot(snapshotInput()), agentsState, width, height, palette, undefined, "zh").map((line) =>
 		stripTerminalSequences(line),
 	);
 }

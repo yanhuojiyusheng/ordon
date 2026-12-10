@@ -1,4 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import { cacheHitRate, formatDuration } from "../../workflow/metrics.js";
 import type {
@@ -42,13 +43,33 @@ function fmtPct(part: number, total: number): string {
 
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-export function formatAgentWho(row: Pick<CostAgentRow, "codename" | "name" | "isBoss">): string {
-	return row.isBoss ? "boss(前台)" : `${row.codename}(${row.name})`;
+/** `{en, zh}` 字面量的紧凑写法：所有人类可见文案统一经 `pickLang(lang, ...)` 取当前语言。 */
+export function bi(en: string, zh: string): BilingualText {
+	return { en, zh };
 }
 
-/** 列表/排行展示名：boss 保留前台标注，成员仅展示中文名字（隐藏英文 ID）。 */
-export function formatAgentLabel(row: Pick<CostAgentRow, "codename" | "name" | "isBoss">): string {
-	return row.isBoss ? "boss(前台)" : (row.codename || row.name);
+/** boss 的展示代号：中文沿用「前台」，英文用 `front desk`（成员代号是真实数据，两种语言都不译）。 */
+const BOSS_CODENAME = bi("front desk", "前台");
+
+/** 按显示列补齐：`padEnd` 按码点算会把中文当 1 列，这里按 `visibleWidth` 对齐。 */
+function padCols(text: string, cols: number): string {
+	const gap = cols - visibleWidth(text);
+	return gap > 0 ? text + " ".repeat(gap) : text;
+}
+
+export function formatAgentWho(
+	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
+	lang: StewardLanguage = "en",
+): string {
+	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : `${row.codename}(${row.name})`;
+}
+
+/** 列表/排行展示名：boss 保留代号标注，成员仅展示名字（隐藏英文 ID）。 */
+export function formatAgentLabel(
+	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
+	lang: StewardLanguage = "en",
+): string {
+	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : row.codename || row.name;
 }
 
 /** 按终端显示列安全截断单行文本（先清控制字符，再按字素累计显示列宽）。 */
@@ -76,13 +97,14 @@ export function fitAgentWho(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
 	ascii: boolean,
+	lang: StewardLanguage = "en",
 ): string {
-	const full = formatAgentWho(row);
+	const full = formatAgentWho(row, lang);
 	if (maxCols <= 0) return "";
 	if (visibleWidth(full) <= maxCols) return full;
 
 	const codename = row.isBoss ? "boss" : row.codename;
-	const inner = row.isBoss ? "前台" : row.name;
+	const inner = row.isBoss ? pickLang(lang, BOSS_CODENAME) : row.name;
 	const suffix = `(${inner})`;
 	const suffixW = visibleWidth(suffix);
 	if (suffixW + 3 <= maxCols) {
@@ -101,8 +123,9 @@ export function fitAgentLabel(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
 	ascii: boolean,
+	lang: StewardLanguage = "en",
 ): string {
-	const full = formatAgentLabel(row);
+	const full = formatAgentLabel(row, lang);
 	if (maxCols <= 0) return "";
 	if (visibleWidth(full) <= maxCols) return full;
 	if (row.isBoss && maxCols >= 4) {
@@ -111,12 +134,12 @@ export function fitAgentLabel(
 	return clipByWidth(full, maxCols, ascii);
 }
 
-function buildNameLookup(snapshot: CostSnapshot): Map<string, string> {
+function buildNameLookup(snapshot: CostSnapshot, lang: StewardLanguage): Map<string, string> {
 	const map = new Map<string, string>([
 		["boss", "boss"],
-		["system", "系统"],
-		["user", "用户"],
-		["dept-up", "部长"],
+		["system", pickLang(lang, bi("system", "系统"))],
+		["user", pickLang(lang, bi("user", "用户"))],
+		["dept-up", pickLang(lang, bi("dept head", "部长"))],
 	]);
 	for (const a of snapshot.agents) {
 		if (a.name && a.codename && !a.isBoss) {
@@ -237,23 +260,54 @@ function drawStackedBar(
 	}
 }
 
-function causeLabel(cause: CacheMissCause): string {
+function causeLabel(cause: CacheMissCause, lang: StewardLanguage): string {
 	switch (cause) {
 		case "ttlExpired":
-			return "TTL 过期 (>5m)";
+			return pickLang(lang, bi("TTL expired (>5m)", "TTL 过期 (>5m)"));
 		case "stewardReanchor":
-			return "Steward 重锚";
+			return pickLang(lang, bi("Steward re-anchor", "Steward 重锚"));
 		case "postCompression":
-			return "压缩后重写";
+			return pickLang(lang, bi("rewritten after compaction", "压缩后重写"));
 		case "coldStart":
-			return "冷启动首轮";
+			return pickLang(lang, bi("cold-start first turn", "冷启动首轮"));
 		case "other":
-			return "其它未命中";
+			return pickLang(lang, bi("other misses", "其它未命中"));
 	}
 }
 
-function triggerLabel(trigger: TokenTraceTrigger, lookup?: ReadonlyMap<string, string>): string {
+function triggerLabel(
+	trigger: TokenTraceTrigger,
+	lookup: ReadonlyMap<string, string> | undefined,
+	lang: StewardLanguage,
+): string {
 	const from = trigger.from ? `←${displayMemberRef(trigger.from, lookup)}` : "";
+	if (lang !== "zh") {
+		const tail = trigger.from ? ` ${displayMemberRef(trigger.from, lookup)}` : "";
+		switch (trigger.kind) {
+			case "user":
+				return "user input";
+			case "task_assign":
+				return `assign${tail}`;
+			case "talk":
+				return `talk${tail}`;
+			case "report":
+				return `report${tail}`;
+			case "receipt":
+				return `receipt${tail}`;
+			case "handover":
+				return `handover${tail}`;
+			case "wait_timeout":
+				return "wait timeout";
+			case "tool_result":
+				return trigger.isError ? `tool error${tail}` : `tool result${tail}`;
+			case "compaction":
+				return "compaction";
+			case "side":
+				return `side${tail}`;
+			default:
+				return trigger.from ? `unknown${tail}` : "unknown";
+		}
+	}
 	switch (trigger.kind) {
 		case "user":
 			return "用户输入";
@@ -280,20 +334,20 @@ function triggerLabel(trigger: TokenTraceTrigger, lookup?: ReadonlyMap<string, s
 	}
 }
 
-function compressionBadge(comp: TokenTraceCompression): string {
+function compressionBadge(comp: TokenTraceCompression, lang: StewardLanguage): string {
 	switch (comp.kind) {
 		case "bili_tool_only":
-			return "[bili工具]";
+			return pickLang(lang, bi("[bili tool]", "[bili工具]"));
 		case "bili_tool_mixed":
-			return "[bili混合]";
+			return pickLang(lang, bi("[bili mixed]", "[bili混合]"));
 		case "bili_auto_fold":
-			return "[bili折叠]";
+			return pickLang(lang, bi("[bili fold]", "[bili折叠]"));
 		case "bili_acp_marker":
 			return "[bili-ACP]";
 		case "pi_compact":
-			return "[pi压缩]";
+			return pickLang(lang, bi("[pi compaction]", "[pi压缩]"));
 		case "none":
-			return comp.postFoldTurn ? "[fold后]" : "";
+			return comp.postFoldTurn ? pickLang(lang, bi("[post-fold]", "[fold后]")) : "";
 	}
 }
 
@@ -302,13 +356,16 @@ function renderChrome(
 	snapshot: CostSnapshot,
 	state: CostViewState,
 	palette: ViewPalette,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const h = canvas.height;
 	const hLine = palette.ascii ? "-" : "─";
 
 	// Row 0: 标题栏与实时全局指标
-	const title = w >= 54 ? " Steward 成本与 Token 追踪分析 " : " Steward Cost ";
+	const title = w >= 54
+		? pickLang(lang, bi(" Steward Cost & Token Analysis ", " Steward 成本与 Token 追踪分析 "))
+		: " Steward Cost ";
 	const badge = `${fmtUsd(snapshot.totalCost)} · ${fmtTok(snapshot.totalTokens)} tok · cache ${fmtRate(snapshot.overallCacheHitRate)}`;
 	const titleStyle = palette.style("accent", { bold: true });
 	const badgeStyle = snapshot.totalCost > 0 ? palette.style("warning", { bold: true }) : palette.style("muted");
@@ -324,7 +381,9 @@ function renderChrome(
 	const compact = w < 66;
 	for (const tab of COST_TABS) {
 		const active = tab.key === state.tab;
-		const text = compact ? ` ${tab.num}${tab.shortLabel} ` : ` ${tab.num} ${tab.label} `;
+		const text = compact
+			? ` ${tab.num}${pickLang(lang, tab.shortLabel)} `
+			: ` ${tab.num} ${pickLang(lang, tab.label)} `;
 		const style = active
 			? palette.style("accent", { bold: true, inverse: true })
 			: palette.style("muted");
@@ -334,8 +393,8 @@ function renderChrome(
 	}
 	if (!compact && w - tx >= 18) {
 		const traceMark = snapshot.hasTraces
-			? `流水 ${snapshot.traceSummary.totals.records} 条`
-			: "无 trace 流水";
+			? pickLang(lang, bi(`${snapshot.traceSummary.totals.records} trace records`, `流水 ${snapshot.traceSummary.totals.records} 条`))
+			: pickLang(lang, bi("no trace records", "无 trace 流水"));
 		canvas.drawText(w - visibleWidth(traceMark) - 1, 1, traceMark, palette.style("dim"), Math.max(0, w - tx - 1), true, palette.ascii);
 	}
 
@@ -346,17 +405,53 @@ function renderChrome(
 	const fy = h - 1;
 	let footerText: string;
 	if (state.detailKind) {
-		footerText = " [↑↓/PgUp/PgDn] 滚动详情   [Esc/Enter] 返回列表   [q] 关闭窗口";
+		footerText = pickLang(
+			lang,
+			bi(
+				" [↑↓/PgUp/PgDn] scroll detail   [Esc/Enter] back to list   [q] close window",
+				" [↑↓/PgUp/PgDn] 滚动详情   [Esc/Enter] 返回列表   [q] 关闭窗口",
+			),
+		);
 	} else if (state.tab === "agents") {
-		footerText = ` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey)})   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭`;
+		footerText = pickLang(
+			lang,
+			bi(
+				` [↑↓] select   [Enter] member detail   [s] sort(${sortKeyLabel(state.sortKey, lang)})   [1-6/Tab] tabs   [?] help   [q/Esc] close`,
+				` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey, lang)})   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
+			),
+		);
 	} else if (state.tab === "turns") {
-		footerText = " [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+		footerText = pickLang(
+			lang,
+			bi(
+				" [↑↓/PgUp/PgDn] select turn   [Enter] turn detail   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
+				" [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+			),
+		);
 	} else if (state.tab === "goals") {
-		footerText = " [↑↓/PgUp/PgDn] 选任务   [Enter] 目标详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+		footerText = pickLang(
+			lang,
+			bi(
+				" [↑↓/PgUp/PgDn] select task   [Enter] goal detail   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
+				" [↑↓/PgUp/PgDn] 选任务   [Enter] 目标详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+			),
+		);
 	} else if (state.tab === "tools" || state.tab === "cache") {
-		footerText = " [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭";
+		footerText = pickLang(
+			lang,
+			bi(
+				" [↑↓/PgUp/PgDn] scroll   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
+				" [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+			),
+		);
 	} else {
-		footerText = " [1-6/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭";
+		footerText = pickLang(
+			lang,
+			bi(
+				" [1-6/Tab] tabs   [r] refresh   [?] help   [--plain] text report   [q/Esc] close",
+				" [1-6/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭",
+			),
+		);
 	}
 	canvas.drawText(0, fy, footerText, palette.style("dim"), w, true, palette.ascii);
 }
@@ -392,6 +487,7 @@ function renderOverviewTab(
 	top: number,
 	bodyH: number,
 	palette: ViewPalette,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const { totals, costSplit, bili } = snapshot.traceSummary;
@@ -404,35 +500,59 @@ function renderOverviewTab(
 		const cardW = Math.floor(w / 4);
 		const cards: Array<{ title: string; main: string; mainStyle: CellStyle; sub: string }> = [
 			{
-				title: "累计费用",
+				title: pickLang(lang, bi("Total cost", "累计费用")),
 				main: fmtUsd(snapshot.totalCost),
 				mainStyle: palette.style("warning", { bold: true }),
 				sub: totals.cost > 0 && totals.costBreakdown.output + totals.costBreakdown.input > 0
 					? `out ${fmtUsd(totals.costBreakdown.output)} · cw ${fmtUsd(totals.costBreakdown.cacheWrite)}`
-					: `均耗 ${ms.avgDurationMs !== undefined ? formatDuration(ms.avgDurationMs) : "-"}`,
+					: pickLang(
+						lang,
+						bi(
+							`avg ${ms.avgDurationMs !== undefined ? formatDuration(ms.avgDurationMs) : "-"}`,
+							`均耗 ${ms.avgDurationMs !== undefined ? formatDuration(ms.avgDurationMs) : "-"}`,
+						),
+					),
 			},
 			{
-				title: "Token 总量",
+				title: pickLang(lang, bi("Total tokens", "Token 总量")),
 				main: `${fmtTok(snapshot.totalTokens)} tok`,
 				mainStyle: palette.style("text", { bold: true }),
 				sub: `out ${fmtTok(snapshot.totalUsage.output)} · cr ${fmtTok(snapshot.totalUsage.cacheRead)}`,
 			},
 			{
-				title: "缓存效率",
-				main: `命中 ${fmtRate(snapshot.overallCacheHitRate)}`,
+				title: pickLang(lang, bi("Cache efficiency", "缓存效率")),
+				main: pickLang(lang, bi(`hit ${fmtRate(snapshot.overallCacheHitRate)}`, `命中 ${fmtRate(snapshot.overallCacheHitRate)}`)),
 				mainStyle: palette.style(
 					(snapshot.overallCacheHitRate ?? 0) >= 0.7 ? "success" : "warning",
 					{ bold: true },
 				),
-				sub: `miss ${fmtTok(snapshot.totalUsage.input)} · 写 ${fmtTok(snapshot.totalUsage.cacheWrite)}`,
+				sub: pickLang(
+					lang,
+					bi(
+						`miss ${fmtTok(snapshot.totalUsage.input)} · write ${fmtTok(snapshot.totalUsage.cacheWrite)}`,
+						`miss ${fmtTok(snapshot.totalUsage.input)} · 写 ${fmtTok(snapshot.totalUsage.cacheWrite)}`,
+					),
+				),
 			},
 			{
-				title: "任务与压缩",
+				title: pickLang(lang, bi("Tasks & compaction", "任务与压缩")),
 				main: ms.totalTasks > 0
-					? `${ms.doneTasks}/${ms.totalTasks} 任务 (${ms.successRate !== undefined ? `${(ms.successRate * 100).toFixed(0)}%` : "-"})`
-					: `${totals.turns} 回合`,
+					? pickLang(
+							lang,
+							bi(
+								`${ms.doneTasks}/${ms.totalTasks} tasks (${ms.successRate !== undefined ? `${(ms.successRate * 100).toFixed(0)}%` : "-"})`,
+								`${ms.doneTasks}/${ms.totalTasks} 任务 (${ms.successRate !== undefined ? `${(ms.successRate * 100).toFixed(0)}%` : "-"})`,
+							),
+						)
+					: pickLang(lang, bi(`${totals.turns} turns`, `${totals.turns} 回合`)),
 				mainStyle: palette.style("accent", { bold: true }),
-				sub: `bili ${bili.toolOnlyTurns + bili.toolMixedTurns + bili.autoFoldTurns} 次 · 重试 ${totals.retries}`,
+				sub: pickLang(
+					lang,
+					bi(
+						`bili ${bili.toolOnlyTurns + bili.toolMixedTurns + bili.autoFoldTurns} times · retries ${totals.retries}`,
+						`bili ${bili.toolOnlyTurns + bili.toolMixedTurns + bili.autoFoldTurns} 次 · 重试 ${totals.retries}`,
+					),
+				),
 			},
 		];
 		for (let i = 0; i < cards.length; i++) {
@@ -445,8 +565,14 @@ function renderOverviewTab(
 		}
 		curY += 4;
 	} else {
-		const inner = drawBoxSection(canvas, 0, curY, w, kpiH, "总览指标", palette);
-		const summaryLine = `费用 ${fmtUsd(snapshot.totalCost)} · 总计 ${fmtTok(snapshot.totalTokens)} tok (out ${fmtTok(snapshot.totalUsage.output)} / miss ${fmtTok(snapshot.totalUsage.input)}) · cache ${fmtRate(snapshot.overallCacheHitRate)}`;
+		const inner = drawBoxSection(canvas, 0, curY, w, kpiH, pickLang(lang, bi("Overview metrics", "总览指标")), palette);
+		const summaryLine = pickLang(
+			lang,
+			bi(
+				`cost ${fmtUsd(snapshot.totalCost)} · total ${fmtTok(snapshot.totalTokens)} tok (out ${fmtTok(snapshot.totalUsage.output)} / miss ${fmtTok(snapshot.totalUsage.input)}) · cache ${fmtRate(snapshot.overallCacheHitRate)}`,
+				`费用 ${fmtUsd(snapshot.totalCost)} · 总计 ${fmtTok(snapshot.totalTokens)} tok (out ${fmtTok(snapshot.totalUsage.output)} / miss ${fmtTok(snapshot.totalUsage.input)}) · cache ${fmtRate(snapshot.overallCacheHitRate)}`,
+			),
+		);
 		if (inner.ih >= 1) {
 			canvas.drawText(inner.ix, inner.iy, summaryLine, palette.style("text", { bold: true }), inner.iw, true, palette.ascii);
 		}
@@ -466,7 +592,7 @@ function renderOverviewTab(
 		: { x: 0, y: curY + splitRect.h, w, h: remH - splitRect.h };
 
 	// 左/上：Token 结构条 + 费用拆分
-	const leftInner = drawBoxSection(canvas, splitRect.x, splitRect.y, splitRect.w, splitRect.h, "Token 构成与花费拆解", palette);
+	const leftInner = drawBoxSection(canvas, splitRect.x, splitRect.y, splitRect.w, splitRect.h, pickLang(lang, bi("Token composition & cost split", "Token 构成与花费拆解")), palette);
 	if (leftInner.ih >= 1 && leftInner.iw > 6) {
 		const u = snapshot.totalUsage;
 		drawStackedBar(
@@ -485,7 +611,13 @@ function renderOverviewTab(
 		);
 		let ly = leftInner.iy + 1;
 		if (ly < leftInner.iy + leftInner.ih) {
-			const legend = `O出${fmtPct(u.output, u.total)}  I缺${fmtPct(u.input, u.total)}  W写${fmtPct(u.cacheWrite, u.total)}  R命${fmtPct(u.cacheRead, u.total)}`;
+			const legend = pickLang(
+				lang,
+				bi(
+					`O out ${fmtPct(u.output, u.total)}  I miss ${fmtPct(u.input, u.total)}  W write ${fmtPct(u.cacheWrite, u.total)}  R hit ${fmtPct(u.cacheRead, u.total)}`,
+					`O出${fmtPct(u.output, u.total)}  I缺${fmtPct(u.input, u.total)}  W写${fmtPct(u.cacheWrite, u.total)}  R命${fmtPct(u.cacheRead, u.total)}`,
+				),
+			);
 			canvas.drawText(leftInner.ix, ly, legend, palette.style("muted"), leftInner.iw, true, palette.ascii);
 			ly += 1;
 		}
@@ -494,7 +626,7 @@ function renderOverviewTab(
 				canvas.drawText(
 					leftInner.ix,
 					ly,
-					"提示：尚无回合级 trace，仅展示成员与任务统计",
+					pickLang(lang, bi("Note: no turn-level traces yet; showing member & task stats only", "提示：尚无回合级 trace，仅展示成员与任务统计")),
 					palette.style("dim"),
 					leftInner.iw,
 					true,
@@ -502,26 +634,28 @@ function renderOverviewTab(
 				);
 			} else {
 				const splitRows: Array<{ label: string; cost: number; count: number; style: CellStyle }> = [
-					{ label: "业务推理", cost: costSplit.business.cost, count: costSplit.business.count, style: palette.style("success") },
-					{ label: "Bili工具", cost: costSplit.biliToolOnly.cost, count: costSplit.biliToolOnly.count, style: palette.style("warning") },
-					{ label: "Bili混合", cost: costSplit.biliToolMixed.cost, count: costSplit.biliToolMixed.count, style: palette.style("warning") },
-					{ label: "折叠重写", cost: costSplit.biliAutoAndPostFold.cost, count: costSplit.biliAutoAndPostFold.count, style: palette.style("error") },
-					{ label: "Pi压缩", cost: costSplit.piCompact.cost, count: costSplit.piCompact.count, style: palette.style("accent") },
-					{ label: "工具旁路", cost: costSplit.toolAndSideUsage.cost, count: costSplit.toolAndSideUsage.count, style: palette.style("muted") },
+					{ label: pickLang(lang, bi("Business reasoning", "业务推理")), cost: costSplit.business.cost, count: costSplit.business.count, style: palette.style("success") },
+					{ label: pickLang(lang, bi("Bili tool", "Bili工具")), cost: costSplit.biliToolOnly.cost, count: costSplit.biliToolOnly.count, style: palette.style("warning") },
+					{ label: pickLang(lang, bi("Bili mixed", "Bili混合")), cost: costSplit.biliToolMixed.cost, count: costSplit.biliToolMixed.count, style: palette.style("warning") },
+					{ label: pickLang(lang, bi("Fold rewrite", "折叠重写")), cost: costSplit.biliAutoAndPostFold.cost, count: costSplit.biliAutoAndPostFold.count, style: palette.style("error") },
+					{ label: pickLang(lang, bi("Pi compaction", "Pi压缩")), cost: costSplit.piCompact.cost, count: costSplit.piCompact.count, style: palette.style("accent") },
+					{ label: pickLang(lang, bi("Tool sidepath", "工具旁路")), cost: costSplit.toolAndSideUsage.cost, count: costSplit.toolAndSideUsage.count, style: palette.style("muted") },
 				];
+				// 标签列宽按 `visibleWidth` 标定：中文恰好 10 列（保持原排版），英文长标签自动撑开，不与进度条抢位。
+				const labelW = Math.max(10, ...splitRows.map((item) => visibleWidth(`${item.label} `)));
 				const denom = Math.max(totals.cost, 0.000001);
 				for (const item of splitRows) {
 					if (ly >= leftInner.iy + leftInner.ih) break;
-					const barW = Math.max(4, Math.min(12, leftInner.iw - 28));
+					const barW = Math.max(4, Math.min(12, leftInner.iw - labelW - 18));
 					const labelText = `${item.label} `;
-					canvas.drawText(leftInner.ix, ly, labelText, palette.style("text"), 10, false, palette.ascii);
-					const bx = leftInner.ix + 9;
+					canvas.drawText(leftInner.ix, ly, labelText, palette.style("text"), labelW, false, palette.ascii);
+					const bx = leftInner.ix + labelW - 1;
 					if (bx + barW + 14 <= leftInner.ix + leftInner.iw) {
 						drawMeterBar(canvas, bx, ly, barW, item.cost / denom, item.style, palette.style("dim"), palette.ascii);
 						const right = ` ${fmtUsd(item.cost)} (${item.count})`;
 						canvas.drawText(bx + barW, ly, right, palette.style("muted"), leftInner.ix + leftInner.iw - bx - barW, true, palette.ascii);
 					} else {
-						canvas.drawText(bx, ly, `${fmtUsd(item.cost)} (${item.count})`, palette.style("muted"), leftInner.iw - 9, true, palette.ascii);
+						canvas.drawText(bx, ly, `${fmtUsd(item.cost)} (${item.count})`, palette.style("muted"), leftInner.iw - labelW, true, palette.ascii);
 					}
 					ly += 1;
 				}
@@ -537,12 +671,12 @@ function renderOverviewTab(
 			membersRect.y,
 			membersRect.w,
 			membersRect.h,
-			`成员用量与费用 (${snapshot.agents.length})`,
-			palette,
-			snapshot.agents.length > 0 ? "2 切成员明细" : undefined,
-		);
-		if (snapshot.agents.length === 0) {
-			canvas.drawText(memInner.ix, memInner.iy, "暂无成员消耗数据", palette.style("dim"), memInner.iw, true, palette.ascii);
+				pickLang(lang, bi(`Members & cost (${snapshot.agents.length})`, `成员用量与费用 (${snapshot.agents.length})`)),
+				palette,
+				snapshot.agents.length > 0 ? pickLang(lang, bi("2 for member detail", "2 切成员明细")) : undefined,
+			);
+			if (snapshot.agents.length === 0) {
+				canvas.drawText(memInner.ix, memInner.iy, pickLang(lang, bi("No member usage data yet", "暂无成员消耗数据")), palette.style("dim"), memInner.iw, true, palette.ascii);
 			return;
 		}
 		const visible = snapshot.agents.slice(0, memInner.ih);
@@ -551,7 +685,7 @@ function renderOverviewTab(
 
 		const tokTexts = visible.map((row) => `${Math.round(row.usage.total)} tok`);
 		const costTexts = visible.map((row) => fmtUsd(row.cost));
-		const naturalWhoW = Math.max(4, ...visible.map((row) => visibleWidth(formatAgentLabel(row))));
+		const naturalWhoW = Math.max(4, ...visible.map((row) => visibleWidth(formatAgentLabel(row, lang))));
 		const tokW = Math.min(16, Math.max(8, ...tokTexts.map((t) => visibleWidth(t))));
 		const costW = Math.min(10, Math.max(7, ...costTexts.map((c) => visibleWidth(c))));
 		const cacheW = 4;
@@ -585,7 +719,7 @@ function renderOverviewTab(
 		for (let i = 0; i < visible.length; i++) {
 			const row = visible[i]!;
 			const ry = memInner.iy + i;
-			const whoText = fitAgentLabel(row, whoW, palette.ascii);
+			const whoText = fitAgentLabel(row, whoW, palette.ascii, lang);
 			canvas.drawText(
 				whoX,
 				ry,
@@ -632,6 +766,7 @@ function renderAgentsTab(
 	bodyH: number,
 	palette: ViewPalette,
 	sortedAgents: readonly CostAgentRow[],
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const bottomRoleH = bodyH >= 16 && (snapshot.traceSummary.byRole.length > 0 || snapshot.traceSummary.byModel.length > 0) ? 6 : 0;
@@ -642,52 +777,100 @@ function renderAgentsTab(
 		top,
 		w,
 		tableH,
-		`成员明细与模型分布 (排序: ${sortKeyLabel(state.sortKey)})`,
+		pickLang(
+			lang,
+			bi(
+				`Member details & model split (sort: ${sortKeyLabel(state.sortKey, lang)})`,
+				`成员明细与模型分布 (排序: ${sortKeyLabel(state.sortKey, lang)})`,
+			),
+		),
 		palette,
-		sortedAgents.length > 0 ? `[${Math.min(state.cursor + 1, sortedAgents.length)}/${sortedAgents.length}] Enter 看详情` : undefined,
+		sortedAgents.length > 0
+			? `[${Math.min(state.cursor + 1, sortedAgents.length)}/${sortedAgents.length}] ${pickLang(lang, bi("Enter for detail", "Enter 看详情"))}`
+			: undefined,
 	);
 
 	if (sortedAgents.length === 0) {
-		canvas.drawText(inner.ix, inner.iy, "还没有人干过活：团队为空或尚未产生 Token 记录", palette.style("dim"), inner.iw, true, palette.ascii);
+		canvas.drawText(
+			inner.ix,
+			inner.iy,
+			pickLang(lang, bi("No one has worked yet: empty team or no token records", "还没有人干过活：团队为空或尚未产生 Token 记录")),
+			palette.style("dim"),
+			inner.iw,
+			true,
+			palette.ascii,
+		);
 	} else if (inner.ih >= 2) {
 		const hdrY = inner.iy;
-		// wide 档要求「费用」列至少剩 8 列（`$0.4200` 需 7 列）：费用列起点在 `inner.ix + 97 + wideDelta`，
-		// 故门槛必须 ≥ 105；96～104 一律落 mid 档完整显示金额（此前 ≥96 会让费用列整列消失或被截成 `$0…`）。
-		const WIDE_MIN_INNER_W = 105;
+		const header = {
+			member: bi("Member", "成员"),
+			role: bi("Role", "角色"),
+			model: bi("Model", "模型"),
+			turns: bi("Turns", "回合"),
+			inputMiss: bi("In-miss", "输入缺"),
+			output: bi("Out", "输出"),
+			cacheRead: bi("CacheR", "缓存读"),
+			cacheWrite: bi("CacheW", "缓存写"),
+			hit: bi("Hit", "命中"),
+			totalTok: bi("Total tok", "总Tok"),
+			cost: bi("Cost", "费用"),
+		};
+		/**
+		 * 列布局：列宽 = max(基准宽, 表头 `visibleWidth`)，相邻列留 1 空格；`$0.4200` 金额列最小 8 列（7 列正好装下）。
+		 * 基准宽沿用中文表头标定值，英文长表头（如 `In-miss`）自动撑开，绝不半行截断。
+		 */
+		const layout = (
+			base: ReadonlyArray<{ w: number; label: BilingualText }>,
+			costMin: number,
+		): Array<{ x: number; w: number; label: string }> => {
+			const cols: Array<{ x: number; w: number; label: string }> = [];
+			let x = inner.ix + 2;
+			for (const spec of base) {
+				const label = pickLang(lang, spec.label);
+				const colW = Math.max(spec.w, visibleWidth(label));
+				cols.push({ x, w: colW, label });
+				x += colW + 1;
+			}
+			const costLabel = pickLang(lang, header.cost);
+			cols.push({ x, w: Math.max(costMin, visibleWidth(costLabel), inner.iw - (x - inner.ix)), label: costLabel });
+			return cols;
+		};
+		const wideBase = (modelW: number): ReadonlyArray<{ w: number; label: BilingualText }> => [
+			{ w: 18, label: header.member },
+			{ w: 6, label: header.role },
+			{ w: modelW, label: header.model },
+			{ w: 6, label: header.turns },
+			{ w: 8, label: header.inputMiss },
+			{ w: 8, label: header.output },
+			{ w: 8, label: header.cacheRead },
+			{ w: 8, label: header.cacheWrite },
+			{ w: 6, label: header.hit },
+		];
+		const midBase: ReadonlyArray<{ w: number; label: BilingualText }> = [
+			{ w: 17, label: header.member },
+			{ w: 6, label: header.role },
+			{ w: 6, label: header.turns },
+			{ w: 9, label: header.output },
+			{ w: 9, label: header.totalTok },
+			{ w: 6, label: header.hit },
+		];
+		const narrowBase: ReadonlyArray<{ w: number; label: BilingualText }> = [
+			{ w: 16, label: header.member },
+			{ w: 9, label: header.totalTok },
+			{ w: 6, label: header.hit },
+		];
+		// 档位门槛按列宽标定：宽屏行「费用」列起点（中文表头 97）+ 金额最小 8 列；96～104 一律落 mid 档完整显示金额
+		// （此前硬编码 ≥96 会让费用列整列消失或被截成 `$0…`）。
+		const WIDE_MIN_INNER_W = (() => {
+			let x = inner.ix + 2;
+			for (const spec of wideBase(18)) x += Math.max(spec.w, visibleWidth(pickLang(lang, spec.label))) + 1;
+			return x - inner.ix + 8;
+		})();
 		const wide = inner.iw >= WIDE_MIN_INNER_W;
 		const mid = inner.iw >= 70;
 		// 宽屏富余宽度优先分配给「模型」列，避免 140+ 列时模型名仍被硬截在 18 列而费用列大片留白。
-		const wideModelW = wide ? 18 + Math.max(0, Math.min(28, inner.iw - 106)) : 18;
-		const wideDelta = wideModelW - 18;
-		const cols = wide
-			? [
-				{ x: inner.ix + 2, w: 18, label: "成员" },
-				{ x: inner.ix + 21, w: 6, label: "角色" },
-				{ x: inner.ix + 28, w: wideModelW, label: "模型" },
-				{ x: inner.ix + 47 + wideDelta, w: 6, label: "回合" },
-				{ x: inner.ix + 54 + wideDelta, w: 8, label: "输入缺" },
-				{ x: inner.ix + 63 + wideDelta, w: 8, label: "输出" },
-				{ x: inner.ix + 72 + wideDelta, w: 8, label: "缓存读" },
-				{ x: inner.ix + 81 + wideDelta, w: 8, label: "缓存写" },
-				{ x: inner.ix + 90 + wideDelta, w: 6, label: "命中" },
-				{ x: inner.ix + 97 + wideDelta, w: Math.max(8, inner.iw - (97 + wideDelta)), label: "费用" },
-			]
-			: mid
-				? [
-					{ x: inner.ix + 2, w: 17, label: "成员" },
-					{ x: inner.ix + 20, w: 6, label: "角色" },
-					{ x: inner.ix + 27, w: 6, label: "回合" },
-					{ x: inner.ix + 34, w: 9, label: "输出" },
-					{ x: inner.ix + 44, w: 9, label: "总Tok" },
-					{ x: inner.ix + 54, w: 6, label: "命中" },
-					{ x: inner.ix + 61, w: Math.max(8, inner.iw - 61), label: "费用" },
-				]
-				: [
-					{ x: inner.ix + 2, w: 16, label: "成员" },
-					{ x: inner.ix + 19, w: 9, label: "总Tok" },
-					{ x: inner.ix + 29, w: 6, label: "命中" },
-					{ x: inner.ix + 36, w: Math.max(7, inner.iw - 36), label: "费用" },
-				];
+		const wideModelW = wide ? 18 + Math.max(0, Math.min(28, inner.iw - (WIDE_MIN_INNER_W + 1))) : 18;
+		const cols = wide ? layout(wideBase(wideModelW), 8) : mid ? layout(midBase, 8) : layout(narrowBase, 7);
 		for (const col of cols) {
 			if (col.x < inner.ix + inner.iw) {
 				canvas.drawText(col.x, hdrY, col.label, palette.style("muted", { bold: true }), Math.min(col.w, inner.ix + inner.iw - col.x), false, palette.ascii);
@@ -713,10 +896,11 @@ function renderAgentsTab(
 				: row.isBoss
 					? palette.style("warning")
 					: palette.style("text");
+			const nameW = cols[0]!.w;
 			const vals = wide
 				? [
-					fitAgentLabel(row, 18, palette.ascii),
-					roleLabel(row.role),
+					fitAgentLabel(row, nameW, palette.ascii, lang),
+					roleLabel(row.role, lang),
 					row.topModel ? formatModelText(row.topModel, wideModelW, palette.ascii) : "-",
 					String(row.turns),
 					fmtTok(row.usage.input),
@@ -728,8 +912,8 @@ function renderAgentsTab(
 				]
 				: mid
 					? [
-						fitAgentLabel(row, 17, palette.ascii),
-						roleLabel(row.role),
+						fitAgentLabel(row, nameW, palette.ascii, lang),
+						roleLabel(row.role, lang),
 						String(row.turns),
 						fmtTok(row.usage.output),
 						fmtTok(row.usage.total),
@@ -737,7 +921,7 @@ function renderAgentsTab(
 						fmtUsd(row.cost),
 					]
 					: [
-						fitAgentLabel(row, 16, palette.ascii),
+						fitAgentLabel(row, nameW, palette.ascii, lang),
 						fmtTok(row.usage.total),
 						fmtRate(row.cacheHitRate),
 						fmtUsd(row.cost),
@@ -754,19 +938,31 @@ function renderAgentsTab(
 	if (bottomRoleH > 0) {
 		const y = top + tableH;
 		const halfW = w >= 88 ? Math.floor(w / 2) : w;
-		const roleInner = drawBoxSection(canvas, 0, y, halfW, bottomRoleH, "按角色汇总", palette);
+		const roleInner = drawBoxSection(canvas, 0, y, halfW, bottomRoleH, pickLang(lang, bi("By role", "按角色汇总")), palette);
 		const roles = snapshot.traceSummary.byRole;
 		for (let i = 0; i < roleInner.ih && i < roles.length; i++) {
 			const r = roles[i]!;
-			const line = `${roleLabel(r.role).padEnd(6)} ${r.agents}人 · ${r.turns}轮 · out ${fmtTok(r.usage.output)} · ${fmtUsd(r.cost)} · cache ${fmtRate(r.cacheHitRate)}`;
+			const line = pickLang(
+				lang,
+				bi(
+					`${padCols(roleLabel(r.role, lang), 6)} ${r.agents} agents · ${r.turns} turns · out ${fmtTok(r.usage.output)} · ${fmtUsd(r.cost)} · cache ${fmtRate(r.cacheHitRate)}`,
+					`${padCols(roleLabel(r.role, lang), 6)} ${r.agents}人 · ${r.turns}轮 · out ${fmtTok(r.usage.output)} · ${fmtUsd(r.cost)} · cache ${fmtRate(r.cacheHitRate)}`,
+				),
+			);
 			canvas.drawText(roleInner.ix, roleInner.iy + i, line, palette.style("text"), roleInner.iw, true, palette.ascii);
 		}
 		if (w >= 88) {
-			const modelInner = drawBoxSection(canvas, halfW, y, w - halfW, bottomRoleH, "按模型汇总", palette);
+			const modelInner = drawBoxSection(canvas, halfW, y, w - halfW, bottomRoleH, pickLang(lang, bi("By model", "按模型汇总")), palette);
 			const models = snapshot.traceSummary.byModel;
 			for (let i = 0; i < modelInner.ih && i < models.length; i++) {
 				const m = models[i]!;
-				const line = `${m.model}  ${m.turns}轮  均${m.avgDurationMs !== undefined ? formatDuration(m.avgDurationMs) : "-"}  ${fmtUsd(m.cost)}  ${fmtRate(m.cacheHitRate)}`;
+				const line = pickLang(
+					lang,
+					bi(
+						`${m.model}  ${m.turns} turns  avg${m.avgDurationMs !== undefined ? formatDuration(m.avgDurationMs) : "-"}  ${fmtUsd(m.cost)}  ${fmtRate(m.cacheHitRate)}`,
+						`${m.model}  ${m.turns}轮  均${m.avgDurationMs !== undefined ? formatDuration(m.avgDurationMs) : "-"}  ${fmtUsd(m.cost)}  ${fmtRate(m.cacheHitRate)}`,
+					),
+				);
 				canvas.drawText(modelInner.ix, modelInner.iy + i, line, palette.style("text"), modelInner.iw, true, palette.ascii);
 			}
 		}
@@ -781,16 +977,23 @@ function renderToolsTab(
 	bodyH: number,
 	palette: ViewPalette,
 	lookup: ReadonlyMap<string, string>,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const { byTool, byEdge, byTrigger } = snapshot.traceSummary;
 	if (!snapshot.hasTraces) {
 		state.scrollLimit = 0;
-		const inner = drawBoxSection(canvas, 0, top, w, bodyH, "工具、沟通拓扑与唤醒来源", palette);
+		const inner = drawBoxSection(canvas, 0, top, w, bodyH, pickLang(lang, bi("Tools, comm topology & trigger sources", "工具、沟通拓扑与唤醒来源")), palette);
 		canvas.drawText(
 			inner.ix,
 			inner.iy,
-			"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），仅支持通过 trace 统计工具输出与沟通边。",
+			pickLang(
+				lang,
+				bi(
+					"No turn-level traces yet (needs .pi/steward/logs/token-trace.jsonl); tool output & comm edges are summarized from traces only.",
+					"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），仅支持通过 trace 统计工具输出与沟通边。",
+				),
+			),
 			palette.style("muted"),
 			inner.iw,
 			true,
@@ -806,66 +1009,102 @@ function renderToolsTab(
 		const edgeH = Math.max(5, Math.floor(bodyH * 0.5));
 		const trigH = bodyH - edgeH;
 
-		const tInner = drawBoxSection(canvas, 0, top, leftW, bodyH, `热门工具输出消耗 (${byTool.length})`, palette, "按费用排序");
+		const tInner = drawBoxSection(canvas, 0, top, leftW, bodyH, pickLang(lang, bi(`Top tool output cost (${byTool.length})`, `热门工具输出消耗 (${byTool.length})`)), palette, pickLang(lang, bi("by cost", "按费用排序")));
 		const startT = Math.max(0, Math.min(state.scroll, Math.max(0, byTool.length - tInner.ih)));
 		state.scroll = startT;
 		state.scrollLimit = Math.max(0, byTool.length - tInner.ih);
 		for (let i = 0; i < tInner.ih && startT + i < byTool.length; i++) {
 			const t = byTool[startT + i]!;
-			const line = `${t.tool}  ${t.calls}次  均out ${fmtTok(t.avgOutputTokens)}  均参 ${fmtTok(t.avgArgsChars)}ch  ${fmtUsd(t.cost)}`;
+			const line = pickLang(
+				lang,
+				bi(
+					`${t.tool}  ${t.calls} calls  avg out ${fmtTok(t.avgOutputTokens)}  avg args ${fmtTok(t.avgArgsChars)}ch  ${fmtUsd(t.cost)}`,
+					`${t.tool}  ${t.calls}次  均out ${fmtTok(t.avgOutputTokens)}  均参 ${fmtTok(t.avgArgsChars)}ch  ${fmtUsd(t.cost)}`,
+				),
+			);
 			canvas.drawText(tInner.ix, tInner.iy + i, line, i === 0 && startT === 0 ? palette.style("warning") : palette.style("text"), tInner.iw, true, palette.ascii);
 		}
 		if (byTool.length === 0) {
-			canvas.drawText(tInner.ix, tInner.iy, "无工具调用记录", palette.style("dim"), tInner.iw, true, palette.ascii);
+			canvas.drawText(tInner.ix, tInner.iy, pickLang(lang, bi("No tool calls recorded", "无工具调用记录")), palette.style("dim"), tInner.iw, true, palette.ascii);
 		}
 
-		const eInner = drawBoxSection(canvas, leftW, top, rightW, edgeH, `成员沟通边 From → To (${byEdge.length})`, palette);
+		const eInner = drawBoxSection(canvas, leftW, top, rightW, edgeH, pickLang(lang, bi(`Member comm edges From → To (${byEdge.length})`, `成员沟通边 From → To (${byEdge.length})`)), palette);
 		const edgeNameCap = Math.max(10, Math.min(24, Math.floor((eInner.iw - 34) / 2)));
 		for (let i = 0; i < eInner.ih && i < byEdge.length; i++) {
 			const e = byEdge[i]!;
 			const from = clipByWidth(e.fromLabel, edgeNameCap, palette.ascii);
 			const to = clipByWidth(displayMemberRef(e.to, lookup), edgeNameCap, palette.ascii);
-			const line = `${from} -> ${to} [${e.kind}]  ${e.count}次  均${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`;
+			const line = pickLang(
+				lang,
+				bi(
+					`${from} -> ${to} [${e.kind}]  ${e.count} msgs  avg ${Math.round(e.avgChars)} chars  ${fmtUsd(e.cost)}`,
+					`${from} -> ${to} [${e.kind}]  ${e.count}次  均${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`,
+				),
+			);
 			canvas.drawText(eInner.ix, eInner.iy + i, line, palette.style("text"), eInner.iw, true, palette.ascii);
 		}
 		if (byEdge.length === 0) {
-			canvas.drawText(eInner.ix, eInner.iy, "无协作消息边 (talk/report/finish_task)", palette.style("dim"), eInner.iw, true, palette.ascii);
+			canvas.drawText(eInner.ix, eInner.iy, pickLang(lang, bi("No collaboration edges (talk/report/finish_task)", "无协作消息边 (talk/report/finish_task)")), palette.style("dim"), eInner.iw, true, palette.ascii);
 		}
 
-		const gInner = drawBoxSection(canvas, leftW, top + edgeH, rightW, trigH, `唤醒来源归因 Trigger (${byTrigger.length})`, palette);
+		const gInner = drawBoxSection(canvas, leftW, top + edgeH, rightW, trigH, pickLang(lang, bi(`Trigger attribution (${byTrigger.length})`, `唤醒来源归因 Trigger (${byTrigger.length})`)), palette);
 		for (let i = 0; i < gInner.ih && i < byTrigger.length; i++) {
 			const g = byTrigger[i]!;
-			const err = g.errors > 0 ? ` 错${g.errors}` : "";
-			const line = `${formatTriggerKey(g.triggerKey, lookup)}  ${g.turns}轮${err}  in ${fmtTok(g.usage.input)}  out ${fmtTok(g.usage.output)}  ${fmtUsd(g.cost)}`;
+			const err = g.errors > 0 ? pickLang(lang, bi(` err${g.errors}`, ` 错${g.errors}`)) : "";
+			const line = pickLang(
+				lang,
+				bi(
+					`${formatTriggerKey(g.triggerKey, lookup)}  ${g.turns} turns${err}  in ${fmtTok(g.usage.input)}  out ${fmtTok(g.usage.output)}  ${fmtUsd(g.cost)}`,
+					`${formatTriggerKey(g.triggerKey, lookup)}  ${g.turns}轮${err}  in ${fmtTok(g.usage.input)}  out ${fmtTok(g.usage.output)}  ${fmtUsd(g.cost)}`,
+				),
+			);
 			canvas.drawText(gInner.ix, gInner.iy + i, line, g.errors > 0 ? palette.style("warning") : palette.style("text"), gInner.iw, true, palette.ascii);
 		}
 		return;
 	}
 
 	// 窄屏按列表整合在一个可滚动容器里
-	const inner = drawBoxSection(canvas, 0, top, w, bodyH, "热门工具 / 沟通边 / 唤醒来源", palette);
+	const inner = drawBoxSection(canvas, 0, top, w, bodyH, pickLang(lang, bi("Top tools / comm edges / trigger sources", "热门工具 / 沟通边 / 唤醒来源")), palette);
 	const lines: Array<{ text: string; style: CellStyle }> = [];
-	lines.push({ text: `── 工具消耗 Top (${byTool.length}) ──`, style: palette.style("accent", { bold: true }) });
+	lines.push({ text: pickLang(lang, bi(`── Tool cost Top (${byTool.length}) ──`, `── 工具消耗 Top (${byTool.length}) ──`)), style: palette.style("accent", { bold: true }) });
 	for (const t of byTool.slice(0, 12)) {
 		lines.push({
-			text: `  ${t.tool} · ${t.calls}次 · 均out ${fmtTok(t.avgOutputTokens)} · ${fmtUsd(t.cost)}`,
+			text: pickLang(
+				lang,
+				bi(
+					`  ${t.tool} · ${t.calls} calls · avg out ${fmtTok(t.avgOutputTokens)} · ${fmtUsd(t.cost)}`,
+					`  ${t.tool} · ${t.calls}次 · 均out ${fmtTok(t.avgOutputTokens)} · ${fmtUsd(t.cost)}`,
+				),
+			),
 			style: palette.style("text"),
 		});
 	}
-	lines.push({ text: `── 沟通边 Top (${byEdge.length}) ──`, style: palette.style("accent", { bold: true }) });
+	lines.push({ text: pickLang(lang, bi(`── Comm edges Top (${byEdge.length}) ──`, `── 沟通边 Top (${byEdge.length}) ──`)), style: palette.style("accent", { bold: true }) });
 	const narrowEdgeNameCap = Math.max(10, Math.min(24, Math.floor((inner.iw - 28) / 2)));
 	for (const e of byEdge.slice(0, 10)) {
 		const from = clipByWidth(e.fromLabel, narrowEdgeNameCap, palette.ascii);
 		const to = clipByWidth(displayMemberRef(e.to, lookup), narrowEdgeNameCap, palette.ascii);
 		lines.push({
-			text: `  ${from} -> ${to} [${e.kind}] · ${e.count}次 · ${fmtUsd(e.cost)}`,
+			text: pickLang(
+				lang,
+				bi(
+					`  ${from} -> ${to} [${e.kind}] · ${e.count} msgs · ${fmtUsd(e.cost)}`,
+					`  ${from} -> ${to} [${e.kind}] · ${e.count}次 · ${fmtUsd(e.cost)}`,
+				),
+			),
 			style: palette.style("text"),
 		});
 	}
-	lines.push({ text: `── 唤醒来源 Top (${byTrigger.length}) ──`, style: palette.style("accent", { bold: true }) });
+	lines.push({ text: pickLang(lang, bi(`── Wake sources Top (${byTrigger.length}) ──`, `── 唤醒来源 Top (${byTrigger.length}) ──`)), style: palette.style("accent", { bold: true }) });
 	for (const g of byTrigger.slice(0, 10)) {
 		lines.push({
-			text: `  ${formatTriggerKey(g.triggerKey, lookup)} · ${g.turns}轮 · out ${fmtTok(g.usage.output)} · ${fmtUsd(g.cost)}`,
+			text: pickLang(
+				lang,
+				bi(
+					`  ${formatTriggerKey(g.triggerKey, lookup)} · ${g.turns} turns · out ${fmtTok(g.usage.output)} · ${fmtUsd(g.cost)}`,
+					`  ${formatTriggerKey(g.triggerKey, lookup)} · ${g.turns}轮 · out ${fmtTok(g.usage.output)} · ${fmtUsd(g.cost)}`,
+				),
+			),
 			style: palette.style("text"),
 		});
 	}
@@ -886,6 +1125,7 @@ function renderCacheTab(
 	bodyH: number,
 	palette: ViewPalette,
 	lookup: ReadonlyMap<string, string>,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const { bili, cacheHealth } = snapshot.traceSummary;
@@ -894,31 +1134,79 @@ function renderCacheTab(
 
 	if (topSplit) {
 		const halfW = Math.floor(w * 0.48);
-		const bInner = drawBoxSection(canvas, 0, top, halfW, upperH, "Bili 与 Pi 压缩开销", palette);
+		const bInner = drawBoxSection(canvas, 0, top, halfW, upperH, pickLang(lang, bi("Bili & Pi compaction overhead", "Bili 与 Pi 压缩开销")), palette);
 		const biliLines = [
-			`纯工具压缩 ${bili.toolOnlyTurns} 次 · 混合 ${bili.toolMixedTurns} 次 · 新建块 ${bili.blocksCreated}`,
-			`自动折叠 ${bili.autoFoldTurns} 次 · ACP 标记 ${bili.acpMarkerTurns} 次 · fold 后首轮 ${bili.postFoldTurns}`,
-			`Bili 工具直耗 ${fmtUsd(bili.totalToolTaxCost)} · 折叠后重写 ${fmtTok(bili.totalPostFoldCacheWrite)} (${fmtUsd(bili.totalPostFoldCost)})`,
-			`折叠平均降 Prompt: ${bili.avgPromptDrop !== undefined ? `-${fmtTok(bili.avgPromptDrop)} tok` : "-"}`,
-			`Pi 原生压缩+分支摘要: ${fmtUsd(snapshot.traceSummary.costSplit.piCompact.cost)} (${snapshot.traceSummary.costSplit.piCompact.count} 次)`,
+			pickLang(
+				lang,
+				bi(
+					`tool-only folds ${bili.toolOnlyTurns} · mixed ${bili.toolMixedTurns} · blocks created ${bili.blocksCreated}`,
+					`纯工具压缩 ${bili.toolOnlyTurns} 次 · 混合 ${bili.toolMixedTurns} 次 · 新建块 ${bili.blocksCreated}`,
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					`auto folds ${bili.autoFoldTurns} · ACP marks ${bili.acpMarkerTurns} · post-fold first turns ${bili.postFoldTurns}`,
+					`自动折叠 ${bili.autoFoldTurns} 次 · ACP 标记 ${bili.acpMarkerTurns} 次 · fold 后首轮 ${bili.postFoldTurns}`,
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					`Bili tool cost ${fmtUsd(bili.totalToolTaxCost)} · post-fold rewrite ${fmtTok(bili.totalPostFoldCacheWrite)} (${fmtUsd(bili.totalPostFoldCost)})`,
+					`Bili 工具直耗 ${fmtUsd(bili.totalToolTaxCost)} · 折叠后重写 ${fmtTok(bili.totalPostFoldCacheWrite)} (${fmtUsd(bili.totalPostFoldCost)})`,
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					`Avg prompt drop after fold: ${bili.avgPromptDrop !== undefined ? `-${fmtTok(bili.avgPromptDrop)} tok` : "-"}`,
+					`折叠平均降 Prompt: ${bili.avgPromptDrop !== undefined ? `-${fmtTok(bili.avgPromptDrop)} tok` : "-"}`,
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					`Pi native compaction + branch summary: ${fmtUsd(snapshot.traceSummary.costSplit.piCompact.cost)} (${snapshot.traceSummary.costSplit.piCompact.count} times)`,
+					`Pi 原生压缩+分支摘要: ${fmtUsd(snapshot.traceSummary.costSplit.piCompact.cost)} (${snapshot.traceSummary.costSplit.piCompact.count} 次)`,
+				),
+			),
 		];
 		for (let i = 0; i < bInner.ih && i < biliLines.length; i++) {
 			canvas.drawText(bInner.ix, bInner.iy + i, biliLines[i]!, palette.style("text"), bInner.iw, true, palette.ascii);
 		}
 
-		const cInner = drawBoxSection(canvas, halfW, top, w - halfW, upperH, "Cache Miss 归因分布", palette);
+		const cInner = drawBoxSection(canvas, halfW, top, w - halfW, upperH, pickLang(lang, bi("Cache Miss attribution", "Cache Miss 归因分布")), palette);
 		const causeKeys: CacheMissCause[] = ["ttlExpired", "stewardReanchor", "postCompression", "coldStart", "other"];
 		for (let i = 0; i < cInner.ih && i < causeKeys.length; i++) {
 			const key = causeKeys[i]!;
 			const b = cacheHealth.causes[key];
-			const line = `${causeLabel(key)}  ${b.count}次  miss ${fmtTok(b.missedTokens)}  cw ${fmtTok(b.cacheWriteTokens)}  ${fmtUsd(b.cost)}`;
+			const line = pickLang(
+				lang,
+				bi(
+					`${causeLabel(key, lang)}  ${b.count} times  miss ${fmtTok(b.missedTokens)}  cw ${fmtTok(b.cacheWriteTokens)}  ${fmtUsd(b.cost)}`,
+					`${causeLabel(key, lang)}  ${b.count}次  miss ${fmtTok(b.missedTokens)}  cw ${fmtTok(b.cacheWriteTokens)}  ${fmtUsd(b.cost)}`,
+				),
+			);
 			canvas.drawText(cInner.ix, cInner.iy + i, line, b.count > 0 ? palette.style("warning") : palette.style("dim"), cInner.iw, true, palette.ascii);
 		}
 	} else {
-		const cInner = drawBoxSection(canvas, 0, top, w, upperH, "压缩税与 Cache Miss 归因", palette);
+		const cInner = drawBoxSection(canvas, 0, top, w, upperH, pickLang(lang, bi("Compaction tax & cache miss attribution", "压缩税与 Cache Miss 归因")), palette);
 		const compactLines = [
-			`Bili: 工具 ${bili.toolOnlyTurns + bili.toolMixedTurns} 次 (${fmtUsd(bili.totalToolTaxCost)}) · 自动折叠 ${bili.autoFoldTurns} · fold 后 ${bili.postFoldTurns} (${fmtUsd(bili.totalPostFoldCost)})`,
-			`Cache Miss: TTL=${cacheHealth.causes.ttlExpired.count} · 重锚=${cacheHealth.causes.stewardReanchor.count} · 压缩=${cacheHealth.causes.postCompression.count} · 冷启=${cacheHealth.causes.coldStart.count} · 其它=${cacheHealth.causes.other.count}`,
+			pickLang(
+				lang,
+				bi(
+					`Bili: tool ${bili.toolOnlyTurns + bili.toolMixedTurns} times (${fmtUsd(bili.totalToolTaxCost)}) · auto fold ${bili.autoFoldTurns} · post-fold ${bili.postFoldTurns} (${fmtUsd(bili.totalPostFoldCost)})`,
+					`Bili: 工具 ${bili.toolOnlyTurns + bili.toolMixedTurns} 次 (${fmtUsd(bili.totalToolTaxCost)}) · 自动折叠 ${bili.autoFoldTurns} · fold 后 ${bili.postFoldTurns} (${fmtUsd(bili.totalPostFoldCost)})`,
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					`Cache Miss: TTL=${cacheHealth.causes.ttlExpired.count} · reanchor=${cacheHealth.causes.stewardReanchor.count} · compaction=${cacheHealth.causes.postCompression.count} · cold start=${cacheHealth.causes.coldStart.count} · other=${cacheHealth.causes.other.count}`,
+					`Cache Miss: TTL=${cacheHealth.causes.ttlExpired.count} · 重锚=${cacheHealth.causes.stewardReanchor.count} · 压缩=${cacheHealth.causes.postCompression.count} · 冷启=${cacheHealth.causes.coldStart.count} · 其它=${cacheHealth.causes.other.count}`,
+				),
+			),
 		];
 		for (let i = 0; i < cInner.ih && i < compactLines.length; i++) {
 			canvas.drawText(cInner.ix, cInner.iy + i, compactLines[i]!, palette.style("text"), cInner.iw, true, palette.ascii);
@@ -932,10 +1220,10 @@ function renderCacheTab(
 		return;
 	}
 	const misses = cacheHealth.topMisses;
-	const mInner = drawBoxSection(canvas, 0, lowerY, w, lowerH, `高代价缓存未命中 / 重写事件 (${misses.length})`, palette);
+	const mInner = drawBoxSection(canvas, 0, lowerY, w, lowerH, pickLang(lang, bi(`Expensive cache misses / rewrites (${misses.length})`, `高代价缓存未命中 / 重写事件 (${misses.length})`)), palette);
 	if (misses.length === 0) {
 		state.scrollLimit = 0;
-		canvas.drawText(mInner.ix, mInner.iy, "尚无高代价 Cache Miss / Cache Write 事件", palette.style("dim"), mInner.iw, true, palette.ascii);
+		canvas.drawText(mInner.ix, mInner.iy, pickLang(lang, bi("No expensive cache miss / cache write events yet", "尚无高代价 Cache Miss / Cache Write 事件")), palette.style("dim"), mInner.iw, true, palette.ascii);
 		return;
 	}
 	const start = Math.max(0, Math.min(state.scroll, Math.max(0, misses.length - mInner.ih)));
@@ -945,11 +1233,11 @@ function renderCacheTab(
 		const ev = misses[start + i]!;
 		const ry = mInner.iy + i;
 		const time = formatClock(ev.ts, true);
-		const who = fitAgentLabel({ name: ev.agentName, codename: ev.codename, isBoss: ev.agentName === "boss" }, 16, palette.ascii);
+		const who = fitAgentLabel({ name: ev.agentName, codename: ev.codename, isBoss: ev.agentName === "boss" }, 16, palette.ascii, lang);
 		const idle = ev.idleMs !== undefined ? ` idle ${(ev.idleMs / 1000).toFixed(0)}s` : "";
 		canvas.drawText(mInner.ix, ry, time, palette.style("dim"), 8, false, palette.ascii);
 		canvas.drawText(mInner.ix + 10, ry, who, palette.style("text"), 16, false, palette.ascii);
-		const tail = `${causeLabel(ev.cause)}  miss ${fmtTok(ev.missedTokens)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${formatTriggerKey(ev.triggerKey, lookup)}]`;
+		const tail = `${causeLabel(ev.cause, lang)}  miss ${fmtTok(ev.missedTokens)}  cw ${fmtTok(ev.cacheWrite)}${idle}  ${fmtUsd(ev.cost)}  [${formatTriggerKey(ev.triggerKey, lookup)}]`;
 		canvas.drawText(mInner.ix + 28, ry, tail, palette.style("text"), Math.max(0, mInner.iw - 28), true, palette.ascii);
 	}
 }
@@ -962,6 +1250,7 @@ function renderTurnsTab(
 	bodyH: number,
 	palette: ViewPalette,
 	lookup: ReadonlyMap<string, string>,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const turns = snapshot.recentTurns;
@@ -971,12 +1260,34 @@ function renderTurnsTab(
 		top,
 		w,
 		bodyH,
-		`最近回合流水 (${turns.length})`,
+		pickLang(lang, bi(`Recent turn traces (${turns.length})`, `最近回合流水 (${turns.length})`)),
 		palette,
-		turns.length > 0 ? `[${Math.min(state.cursor + 1, turns.length)}/${turns.length}] Enter 看完整归因` : undefined,
+		turns.length > 0
+			? pickLang(
+					lang,
+					bi(
+						`[${Math.min(state.cursor + 1, turns.length)}/${turns.length}] Enter for full attribution`,
+						`[${Math.min(state.cursor + 1, turns.length)}/${turns.length}] Enter 看完整归因`,
+					),
+				)
+			: undefined,
 	);
 	if (turns.length === 0) {
-		canvas.drawText(inner.ix, inner.iy, "尚无回合级追踪流水（请先运行一次任务，默认落盘到 .pi/steward/logs/token-trace.jsonl）", palette.style("dim"), inner.iw, true, palette.ascii);
+		canvas.drawText(
+			inner.ix,
+			inner.iy,
+			pickLang(
+				lang,
+				bi(
+					"No turn-level traces yet (run a task first; traces default to .pi/steward/logs/token-trace.jsonl)",
+					"尚无回合级追踪流水（请先运行一次任务，默认落盘到 .pi/steward/logs/token-trace.jsonl）",
+				),
+			),
+			palette.style("dim"),
+			inner.iw,
+			true,
+			palette.ascii,
+		);
 		return;
 	}
 
@@ -997,11 +1308,11 @@ function renderTurnsTab(
 		const time = formatClock(r.ts, true);
 		const whoRaw = r.agent.name === "boss" ? "boss" : r.agent.codename;
 		const who = clipByWidth(whoRaw, 10, palette.ascii);
-		const kindTag = r.kind === "turn" ? triggerLabel(r.trigger, lookup) : `[${r.kind}]`;
+		const kindTag = r.kind === "turn" ? triggerLabel(r.trigger, lookup, lang) : `[${r.kind}]`;
 		const tools = r.action.toolCalls.length > 0
 			? r.action.toolCalls.map((tc) => (tc.target ? `${tc.name}→${clipByWidth(displayMemberRef(tc.target, lookup), 10, palette.ascii)}` : tc.name)).join(",")
-			: `文本${r.action.textChars}字`;
-		const comp = compressionBadge(r.compression);
+			: pickLang(lang, bi(`text ${r.action.textChars} chars`, `文本${r.action.textChars}字`));
+		const comp = compressionBadge(r.compression, lang);
 		const cacheInfo = `hit ${fmtRate(cacheHitRate(r.usage))}`;
 		const st = selected
 			? palette.style("accent", { bold: true, inverse: true })
@@ -1033,14 +1344,38 @@ function renderTurnsTab(
 	}
 }
 
-function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow): string[] {
+function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang: StewardLanguage): string[] {
 	const lines: string[] = [
-		`成员: ${formatAgentWho(agent)}    角色: ${roleLabel(agent.role)}    部门: ${agent.department || "boss 直属"}`,
-		`常用模型: ${agent.topModel ?? "-"}    回合数: ${agent.turns}    旁路/压缩记录: ${agent.otherRecords}`,
-		`总费用: ${fmtUsd(agent.cost)}    总耗时: ${formatDuration(agent.durationMs)}    均耗: ${agent.avgDurationMs !== undefined ? formatDuration(agent.avgDurationMs) : "-"}`,
-		`缓存命中率: ${fmtRate(agent.cacheHitRate)}    重试: ${agent.retries}    错误触发: ${agent.errors}    Bili/折叠回合: ${agent.biliTurns}`,
+		pickLang(
+			lang,
+			bi(
+				`Member: ${formatAgentWho(agent, lang)}    Role: ${roleLabel(agent.role, lang)}    Department: ${agent.department || "boss direct"}`,
+				`成员: ${formatAgentWho(agent, lang)}    角色: ${roleLabel(agent.role, lang)}    部门: ${agent.department || "boss 直属"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Top model: ${agent.topModel ?? "-"}    Turns: ${agent.turns}    Side/compaction records: ${agent.otherRecords}`,
+				`常用模型: ${agent.topModel ?? "-"}    回合数: ${agent.turns}    旁路/压缩记录: ${agent.otherRecords}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Total cost: ${fmtUsd(agent.cost)}    Total time: ${formatDuration(agent.durationMs)}    Avg: ${agent.avgDurationMs !== undefined ? formatDuration(agent.avgDurationMs) : "-"}`,
+				`总费用: ${fmtUsd(agent.cost)}    总耗时: ${formatDuration(agent.durationMs)}    均耗: ${agent.avgDurationMs !== undefined ? formatDuration(agent.avgDurationMs) : "-"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Cache hit rate: ${fmtRate(agent.cacheHitRate)}    Retries: ${agent.retries}    Error triggers: ${agent.errors}    Bili/fold turns: ${agent.biliTurns}`,
+				`缓存命中率: ${fmtRate(agent.cacheHitRate)}    重试: ${agent.retries}    错误触发: ${agent.errors}    Bili/折叠回合: ${agent.biliTurns}`,
+			),
+		),
 		"",
-		"Token 明细（仅数值摘要）:",
+		pickLang(lang, bi("Token detail (numeric summary only):", "Token 明细（仅数值摘要）:")),
 		`  Input (CacheMiss): ${agent.usage.input}`,
 		`  Cache Read:        ${agent.usage.cacheRead}`,
 		`  Cache Write:       ${agent.usage.cacheWrite}${agent.usage.cacheWrite1h > 0 ? ` (1h: ${agent.usage.cacheWrite1h})` : ""}`,
@@ -1048,53 +1383,97 @@ function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow): str
 		`  Total:             ${agent.usage.total}`,
 	];
 	if (agent.runs !== undefined) {
-		lines.push(`任务统计: 共 ${agent.runs} 项（失败 ${agent.failed ?? 0} 项）`);
+		lines.push(
+			pickLang(
+				lang,
+				bi(`Task stats: ${agent.runs} total (${agent.failed ?? 0} failed)`, `任务统计: 共 ${agent.runs} 项（失败 ${agent.failed ?? 0} 项）`),
+			),
+		);
 	}
 	const agentTurns = snapshot.allTraces
 		.filter((r) => r.agent.name === agent.name)
 		.sort((a, b) => b.ts - a.ts)
 		.slice(0, 15);
 	if (agentTurns.length > 0) {
-		lines.push("", `最近回合 (${agentTurns.length}):`);
+		lines.push("", pickLang(lang, bi(`Recent turns (${agentTurns.length}):`, `最近回合 (${agentTurns.length}):`)));
 		for (const r of agentTurns) {
 			const tools = r.action.toolCalls.map((t) => t.name).join(",") || `text:${r.action.textChars}`;
 			lines.push(
-				`  ${formatClock(r.ts, true)}  ${triggerLabel(r.trigger)}  [${tools}]  out ${fmtTok(r.usage.output)}  miss ${fmtTok(r.usage.input)}  ${fmtUsd(r.usage.cost)} ${compressionBadge(r.compression)}`,
+				`  ${formatClock(r.ts, true)}  ${triggerLabel(r.trigger, undefined, lang)}  [${tools}]  out ${fmtTok(r.usage.output)}  miss ${fmtTok(r.usage.input)}  ${fmtUsd(r.usage.cost)} ${compressionBadge(r.compression, lang)}`,
 			);
 		}
 	}
 	return lines;
 }
 
-function buildTurnDetailLines(r: TokenTraceRecord): string[] {
+function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): string[] {
+	const yesNo = (v: boolean | undefined): string => pickLang(lang, bi(v ? "yes" : "no", v ? "是" : "否"));
 	const lines: string[] = [
-		`时间: ${formatClock(r.ts, true)}    类型: ${r.kind}    turnIndex: ${r.turnIndex ?? "-"}    任务ID: ${r.taskId ?? "-"}`,
-		`Agent: ${r.agent.codename}(${r.agent.name}) · ${roleLabel(r.agent.role)} · 部门: ${r.agent.department || "直属"}`,
-		`模型: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    thinking: ${r.model?.thinkingLevel ?? "-"}    stop: ${r.action.stopReason ?? "-"}`,
-		`耗时: ${formatDuration(r.durationMs)}    TTFT: ${r.ttftMs !== undefined ? `${Math.round(r.ttftMs)}ms` : "-"}    重试: ${r.isRetry ? "是" : "否"}`,
+		pickLang(
+			lang,
+			bi(
+				`Time: ${formatClock(r.ts, true)}    Kind: ${r.kind}    turnIndex: ${r.turnIndex ?? "-"}    Task: ${r.taskId ?? "-"}`,
+				`时间: ${formatClock(r.ts, true)}    类型: ${r.kind}    turnIndex: ${r.turnIndex ?? "-"}    任务ID: ${r.taskId ?? "-"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Agent: ${r.agent.codename}(${r.agent.name}) · ${roleLabel(r.agent.role, lang)} · Dept: ${r.agent.department || "direct"}`,
+				`Agent: ${r.agent.codename}(${r.agent.name}) · ${roleLabel(r.agent.role, lang)} · 部门: ${r.agent.department || "直属"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Model: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    thinking: ${r.model?.thinkingLevel ?? "-"}    stop: ${r.action.stopReason ?? "-"}`,
+				`模型: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    thinking: ${r.model?.thinkingLevel ?? "-"}    stop: ${r.action.stopReason ?? "-"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Duration: ${formatDuration(r.durationMs)}    TTFT: ${r.ttftMs !== undefined ? `${Math.round(r.ttftMs)}ms` : "-"}    Retry: ${yesNo(r.isRetry)}`,
+				`耗时: ${formatDuration(r.durationMs)}    TTFT: ${r.ttftMs !== undefined ? `${Math.round(r.ttftMs)}ms` : "-"}    重试: ${yesNo(r.isRetry)}`,
+			),
+		),
 		"",
-		"唤醒与输入特征（M13 脱敏摘要）:",
-		`  trigger: ${triggerLabel(r.trigger)}    error: ${r.trigger.isError ? "是" : "否"}    上一工具结果长度: ${r.trigger.prevToolResultChars ?? 0} 字符`,
-		`  输出长度: 正文 ${r.action.textChars} 字 / 思考 ${r.action.thinkingChars} 字`,
+		pickLang(lang, bi("Wake & input shape (M13 redacted summary):", "唤醒与输入特征（M13 脱敏摘要）:")),
+		pickLang(
+			lang,
+			bi(
+				`  trigger: ${triggerLabel(r.trigger, undefined, lang)}    error: ${yesNo(r.trigger.isError)}    prev tool result length: ${r.trigger.prevToolResultChars ?? 0} chars`,
+				`  trigger: ${triggerLabel(r.trigger, undefined, lang)}    error: ${yesNo(r.trigger.isError)}    上一工具结果长度: ${r.trigger.prevToolResultChars ?? 0} 字符`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`  output length: body ${r.action.textChars} chars / thinking ${r.action.thinkingChars} chars`,
+				`  输出长度: 正文 ${r.action.textChars} 字 / 思考 ${r.action.thinkingChars} 字`,
+			),
+		),
 	];
 	if (r.action.toolCalls.length > 0) {
-		lines.push("  工具调用:");
+		lines.push(pickLang(lang, bi("  Tool calls:", "  工具调用:")));
 		for (const tc of r.action.toolCalls) {
 			const extra = [tc.target ? `-> ${tc.target}` : "", tc.reportKind ? `kind=${tc.reportKind}` : "", tc.taskId ? `task=${tc.taskId}` : ""]
 				.filter(Boolean)
 				.join(" ");
-			lines.push(`    - ${tc.name} (args ${tc.argsChars} 字符) ${extra}`.trimEnd());
+			lines.push(
+				pickLang(lang, bi(`    - ${tc.name} (args ${tc.argsChars} chars) ${extra}`, `    - ${tc.name} (args ${tc.argsChars} 字符) ${extra}`)).trimEnd(),
+			);
 		}
 	}
 	lines.push(
 		"",
-		"Token 与费用分解:",
+		pickLang(lang, bi("Token & cost breakdown:", "Token 与费用分解:")),
 		`  input=${r.usage.input}  cacheRead=${r.usage.cacheRead}  cacheWrite=${r.usage.cacheWrite}  output=${r.usage.output}  total=${r.usage.total}`,
-		`  总费用=${fmtUsd(r.usage.cost)}${r.usage.costBreakdown ? `  [in ${fmtUsd(r.usage.costBreakdown.input)} · out ${fmtUsd(r.usage.costBreakdown.output)} · cr ${fmtUsd(r.usage.costBreakdown.cacheRead)} · cw ${fmtUsd(r.usage.costBreakdown.cacheWrite)}]` : ""}`,
+		`  ${pickLang(lang, bi("total cost", "总费用"))}=${fmtUsd(r.usage.cost)}${r.usage.costBreakdown ? `  [in ${fmtUsd(r.usage.costBreakdown.input)} · out ${fmtUsd(r.usage.costBreakdown.output)} · cr ${fmtUsd(r.usage.costBreakdown.cacheRead)} · cw ${fmtUsd(r.usage.costBreakdown.cacheWrite)}]` : ""}`,
 		"",
-		"缓存与压缩上下文:",
-		`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${r.cache?.stewardReanchored ? "是" : "否"}`,
-		`  compression=${r.compression.kind}  postFoldTurn=${r.compression.postFoldTurn ? "是" : "否"}  blocksCreated=${r.compression.blocksCreated ?? "-"}  outcome=${r.compression.outcome ?? "-"}`,
+		pickLang(lang, bi("Cache & compaction context:", "缓存与压缩上下文:")),
+		`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
+		`  compression=${r.compression.kind}  postFoldTurn=${yesNo(r.compression.postFoldTurn)}  blocksCreated=${r.compression.blocksCreated ?? "-"}  outcome=${r.compression.outcome ?? "-"}`,
 	);
 	return lines;
 }
@@ -1128,6 +1507,7 @@ function renderGoalsTab(
 	top: number,
 	height: number,
 	palette: ViewPalette,
+	lang: StewardLanguage,
 ): void {
 	const w = canvas.width;
 	const rows = snapshot.goalRows;
@@ -1137,12 +1517,40 @@ function renderGoalsTab(
 		top,
 		w,
 		height,
-		`按大目标归因任务树 (${snapshot.goalRootCount} 目标 · ${rows.length} 项)`,
+		pickLang(
+			lang,
+			bi(
+				`Goal-attributed task tree (${snapshot.goalRootCount} goals · ${rows.length} tasks)`,
+				`按大目标归因任务树 (${snapshot.goalRootCount} 目标 · ${rows.length} 项)`,
+			),
+		),
 		palette,
-		rows.length > 0 ? `[${Math.min(state.cursor + 1, rows.length)}/${rows.length}] Enter 看详情` : undefined,
+		rows.length > 0
+			? pickLang(
+					lang,
+					bi(
+						`[${Math.min(state.cursor + 1, rows.length)}/${rows.length}] Enter for detail`,
+						`[${Math.min(state.cursor + 1, rows.length)}/${rows.length}] Enter 看详情`,
+					),
+				)
+			: undefined,
 	);
 	if (rows.length === 0) {
-		canvas.drawText(ix, iy, "暂无可归因的任务树记录（立项或派活后将按根目标自动汇总）。", palette.style("muted"), iw, true, palette.ascii);
+		canvas.drawText(
+			ix,
+			iy,
+			pickLang(
+				lang,
+				bi(
+					"No attributable task tree yet (goals are rolled up automatically after create/assign).",
+					"暂无可归因的任务树记录（立项或派活后将按根目标自动汇总）。",
+				),
+			),
+			palette.style("muted"),
+			iw,
+			true,
+			palette.ascii,
+		);
 		return;
 	}
 	const listRows = Math.max(1, ih);
@@ -1167,7 +1575,7 @@ function renderGoalsTab(
 		}
 
 		const vis = goalStatusVisual(row, palette);
-		const liveTag = row.isLive ? "[在途] " : "";
+		const liveTag = row.isLive ? pickLang(lang, bi("[live] ", "[在途] ")) : "";
 		x += canvas.drawText(x, y, `${liveTag}${vis.icon} `, vis.style, maxX - x, false, palette.ascii);
 
 		const titleStyle = selected
@@ -1178,7 +1586,13 @@ function renderGoalsTab(
 		const ownerPart = `(${row.targetLabel})`;
 		const statText =
 			row.depth === 0 && row.treeTasks > 1
-				? `[${row.treeDone}/${row.treeTasks}完工${row.treeLive > 0 ? ` · ${row.treeLive}在途` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`
+				? pickLang(
+					lang,
+					bi(
+						`[${row.treeDone}/${row.treeTasks} done${row.treeLive > 0 ? ` · ${row.treeLive} live` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`,
+						`[${row.treeDone}/${row.treeTasks}完工${row.treeLive > 0 ? ` · ${row.treeLive}在途` : ""}] ${formatDuration(row.treeDurationMs)} · ${fmtTok(row.treeTokens)} · ${fmtUsd(row.treeCost)}`,
+					),
+				)
 				: `${formatDuration(row.ownDurationMs)} · ${fmtTok(row.ownTokens)} · ${fmtUsd(row.ownCost)}`;
 		const avail = Math.max(0, maxX - x);
 		const ownerW = visibleWidth(ownerPart);
@@ -1210,24 +1624,54 @@ function renderGoalsTab(
 	}
 }
 
-function buildGoalDetailLines(row: CostGoalRow): string[] {
+function buildGoalDetailLines(row: CostGoalRow, lang: StewardLanguage): string[] {
 	const lines: string[] = [
-		`标题: ${row.title}    工单: ${row.taskId}`,
-		`归属: 根目标 ${row.rootTaskId}${row.parentTaskId ? `    直属上级 ${row.parentTaskId}` : "（自身为根目标）"}`,
-		`负责人: ${row.targetLabel}(${row.target})    部门: ${row.department || "直属"}    状态: ${row.isLive ? `在途(${row.status})` : row.status}`,
+		pickLang(lang, bi(`Title: ${row.title}    Task: ${row.taskId}`, `标题: ${row.title}    工单: ${row.taskId}`)),
+		pickLang(
+			lang,
+			bi(
+				`Attribution: root goal ${row.rootTaskId}${row.parentTaskId ? `    direct parent ${row.parentTaskId}` : " (this is the root goal)"}`,
+				`归属: 根目标 ${row.rootTaskId}${row.parentTaskId ? `    直属上级 ${row.parentTaskId}` : "（自身为根目标）"}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`Owner: ${row.targetLabel}(${row.target})    Dept: ${row.department || "direct"}    Status: ${row.isLive ? `live(${row.status})` : row.status}`,
+				`负责人: ${row.targetLabel}(${row.target})    部门: ${row.department || "直属"}    状态: ${row.isLive ? `在途(${row.status})` : row.status}`,
+			),
+		),
 		"",
-		"自身消耗:",
-		`  耗时=${formatDuration(row.ownDurationMs)}    Token=${row.ownTokens}    费用=${fmtUsd(row.ownCost)}`,
+		pickLang(lang, bi("Own usage:", "自身消耗:")),
+		pickLang(
+			lang,
+			bi(
+				`  time=${formatDuration(row.ownDurationMs)}    Tokens=${row.ownTokens}    cost=${fmtUsd(row.ownCost)}`,
+				`  耗时=${formatDuration(row.ownDurationMs)}    Token=${row.ownTokens}    费用=${fmtUsd(row.ownCost)}`,
+			),
+		),
 		"",
-		"整棵子树汇总（含自身及全部后代任务）:",
-		`  任务数=${row.treeTasks}（完工 ${row.treeDone} / 在途 ${row.treeLive}）    总耗时=${formatDuration(row.treeDurationMs)}`,
-		`  总Token=${row.treeTokens}    总费用=${fmtUsd(row.treeCost)}`,
+		pickLang(lang, bi("Subtree rollup (this task and all descendants):", "整棵子树汇总（含自身及全部后代任务）:")),
+		pickLang(
+			lang,
+			bi(
+				`  tasks=${row.treeTasks} (done ${row.treeDone} / live ${row.treeLive})    total time=${formatDuration(row.treeDurationMs)}`,
+				`  任务数=${row.treeTasks}（完工 ${row.treeDone} / 在途 ${row.treeLive}）    总耗时=${formatDuration(row.treeDurationMs)}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`  total Tokens=${row.treeTokens}    total cost=${fmtUsd(row.treeCost)}`,
+				`  总Token=${row.treeTokens}    总费用=${fmtUsd(row.treeCost)}`,
+			),
+		),
 	];
 	if (row.text?.trim()) {
-		lines.push("", "任务正文:", ...row.text.trim().split(/\r?\n/).slice(0, 12).map((l) => `  ${l}`));
+		lines.push("", pickLang(lang, bi("Task text:", "任务正文:")), ...row.text.trim().split(/\r?\n/).slice(0, 12).map((l) => `  ${l}`));
 	}
 	if (row.summary?.trim()) {
-		lines.push("", "结单摘要:", ...row.summary.trim().split(/\r?\n/).slice(0, 8).map((l) => `  ${l}`));
+		lines.push("", pickLang(lang, bi("Completion summary:", "结单摘要:")), ...row.summary.trim().split(/\r?\n/).slice(0, 8).map((l) => `  ${l}`));
 	}
 	return lines;
 }
@@ -1272,45 +1716,48 @@ export function renderCostView(
 	height: number,
 	palette: ViewPalette,
 	sortedAgents: readonly CostAgentRow[] = snapshot.agents,
+	lang: StewardLanguage = "en",
 ): string[] {
 	const w = Math.max(20, Math.floor(width));
 	const h = Math.max(10, Math.floor(height));
 	const canvas = new Canvas(w, h);
 
-	renderChrome(canvas, snapshot, state, palette);
+	renderChrome(canvas, snapshot, state, palette, lang);
 
 	const bodyTop = 3;
 	const bodyH = Math.max(1, h - 4);
-	const nameLookup = buildNameLookup(snapshot);
+	const nameLookup = buildNameLookup(snapshot, lang);
 	switch (state.tab as CostTab) {
 		case "overview":
-			renderOverviewTab(canvas, snapshot, bodyTop, bodyH, palette);
+			renderOverviewTab(canvas, snapshot, bodyTop, bodyH, palette, lang);
 			break;
 		case "agents":
-			renderAgentsTab(canvas, snapshot, state, bodyTop, bodyH, palette, sortedAgents);
+			renderAgentsTab(canvas, snapshot, state, bodyTop, bodyH, palette, sortedAgents, lang);
 			break;
 		case "tools":
-			renderToolsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
+			renderToolsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup, lang);
 			break;
 		case "cache":
-			renderCacheTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
+			renderCacheTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup, lang);
 			break;
 		case "turns":
-			renderTurnsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup);
+			renderTurnsTab(canvas, snapshot, state, bodyTop, bodyH, palette, nameLookup, lang);
 			break;
 		case "goals":
-			renderGoalsTab(canvas, snapshot, state, bodyTop, bodyH, palette);
+			renderGoalsTab(canvas, snapshot, state, bodyTop, bodyH, palette, lang);
 			break;
 	}
+
+	const backHint = pickLang(lang, bi("↑↓ scroll · Esc back", "↑↓ 滚动 · Esc 返回"));
 
 	if (state.detailKind === "agent" && state.detailId) {
 		const target = sortedAgents.find((a) => a.name === state.detailId);
 		if (target) {
 			const modal = renderModalLines(
 				canvas,
-				`成员详情 · ${formatAgentWho(target)}`,
-				"↑↓ 滚动 · Esc 返回",
-				buildAgentDetailLines(snapshot, target),
+				pickLang(lang, bi(`Member detail · ${formatAgentWho(target, lang)}`, `成员详情 · ${formatAgentWho(target, lang)}`)),
+				backHint,
+				buildAgentDetailLines(snapshot, target, lang),
 				state.detailScroll,
 				palette,
 			);
@@ -1322,9 +1769,15 @@ export function renderCostView(
 		if (target) {
 			const modal = renderModalLines(
 				canvas,
-				`回合详情 · ${target.agent.codename}(${target.agent.name})`,
-				"↑↓ 滚动 · Esc 返回",
-				buildTurnDetailLines(target),
+				pickLang(
+					lang,
+					bi(
+						`Turn detail · ${target.agent.codename}(${target.agent.name})`,
+						`回合详情 · ${target.agent.codename}(${target.agent.name})`,
+					),
+				),
+				backHint,
+				buildTurnDetailLines(target, lang),
 				state.detailScroll,
 				palette,
 			);
@@ -1336,9 +1789,9 @@ export function renderCostView(
 		if (target) {
 			const modal = renderModalLines(
 				canvas,
-				`目标任务详情 · ${target.title}`,
-				"↑↓ 滚动 · Esc 返回",
-				buildGoalDetailLines(target),
+				pickLang(lang, bi(`Goal task detail · ${target.title}`, `目标任务详情 · ${target.title}`)),
+				backHint,
+				buildGoalDetailLines(target, lang),
 				state.detailScroll,
 				palette,
 			);
@@ -1350,21 +1803,63 @@ export function renderCostView(
 	if (state.showHelp) {
 		renderModalLines(
 			canvas,
-			"Cost 分析窗口快捷键",
-			"按任意关闭键退出帮助",
+			pickLang(lang, bi("Cost analysis window shortcuts", "Cost 分析窗口快捷键")),
+			pickLang(lang, bi("press any close key to leave help", "按任意关闭键退出帮助")),
 			[
-				"1 / 2 / 3 / 4 / 5 / 6  切换 总览 / 成员 / 工具 / 缓存 / 流水 / 目标树",
-				"Tab / Shift+Tab        循环切换标签页（← / → 同效）",
-				"↑ / ↓ / j / k          移动列表光标或滚动当前面板",
-				"PgUp / PgDn            快速翻页（每次 6 行）",
-				"Enter                  在「成员 / 流水 / 目标树」打开详细归因弹窗",
-				"s                      循环切换成员排序（费用 / 输出 / 总Token / 缓存命中 / 回合数）",
-				"r                      手动立即重新读取并刷新追踪快照",
-				"h / ?                  打开/关闭本快捷键说明",
-				"Esc                    关闭详情或帮助弹窗；在主页面则退出窗口",
-				"q / Ctrl+C             直接关闭成本分析窗口",
-				"",
-				"命令行补充: `/steward cost goals --plain` 输出目标树纯文本；`pnpm analyze:tokens` 离线分析",
+			pickLang(
+				lang,
+				bi(
+					"1 / 2 / 3 / 4 / 5 / 6  switch Overview / Members / Tools / Cache / Turns / Goal tree",
+					"1 / 2 / 3 / 4 / 5 / 6  切换 总览 / 成员 / 工具 / 缓存 / 流水 / 目标树",
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					"Tab / Shift+Tab        cycle tabs (← / → work too)",
+					"Tab / Shift+Tab        循环切换标签页（← / → 同效）",
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					"↑ / ↓ / j / k          move list cursor or scroll the current panel",
+					"↑ / ↓ / j / k          移动列表光标或滚动当前面板",
+				),
+			),
+			pickLang(lang, bi("PgUp / PgDn            page quickly (6 rows each)", "PgUp / PgDn            快速翻页（每次 6 行）")),
+			pickLang(
+				lang,
+				bi(
+					"Enter                  open detail attribution on Members / Turns / Goal tree",
+					"Enter                  在「成员 / 流水 / 目标树」打开详细归因弹窗",
+				),
+			),
+			pickLang(
+				lang,
+				bi(
+					"s                      cycle member sort (cost / output / total tokens / cache hit / turns)",
+					"s                      循环切换成员排序（费用 / 输出 / 总Token / 缓存命中 / 回合数）",
+				),
+			),
+			pickLang(lang, bi("r                      re-read and refresh the trace snapshot now", "r                      手动立即重新读取并刷新追踪快照")),
+			pickLang(lang, bi("h / ?                  toggle this shortcut help", "h / ?                  打开/关闭本快捷键说明")),
+			pickLang(
+				lang,
+				bi(
+					"Esc                    close detail or help; on the main page exit the window",
+					"Esc                    关闭详情或帮助弹窗；在主页面则退出窗口",
+				),
+			),
+			pickLang(lang, bi("q / Ctrl+C             close the cost analysis window", "q / Ctrl+C             直接关闭成本分析窗口")),
+			"",
+			pickLang(
+				lang,
+				bi(
+					"CLI extras: `/steward cost goals --plain` prints the goal tree as text; `pnpm analyze:tokens` for offline analysis",
+					"命令行补充: `/steward cost goals --plain` 输出目标树纯文本；`pnpm analyze:tokens` 离线分析",
+				),
+			),
 			],
 			0,
 			palette,

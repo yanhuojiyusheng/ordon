@@ -7,11 +7,12 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { createPalette, type ViewThemeLike } from "../view/palette.js";
 import type { ViewConfig } from "../view/types.js";
 import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, turnRecordKey } from "./model.js";
-import { renderCostView } from "./render.js";
+import { bi, renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
 
 const LIVE_THROTTLE_MS = 250;
@@ -22,6 +23,8 @@ export interface CostHostBridge {
 	getCtx(): ExtensionContext | undefined;
 	getSnapshotInput(): CostSnapshotInput;
 	getViewConfig(): ViewConfig | undefined;
+	/** 当前界面语言（每帧即时读取，热切换即可生效）；缺省按 `en` 渲染。 */
+	getLanguage?(): StewardLanguage;
 	subscribe?(onChange: () => void): () => void;
 }
 
@@ -170,7 +173,7 @@ export class CostOverlayComponent implements Component {
 
 	private snapshot: CostSnapshot | undefined;
 	private sortedAgents: CostAgentRow[] = [];
-	private loadError: string | undefined;
+	private loadError: unknown;
 	private readonly state: CostViewState;
 
 	constructor(
@@ -257,19 +260,24 @@ export class CostOverlayComponent implements Component {
 		} catch (error) {
 			this.snapshot = undefined;
 			this.clearDetail();
-			this.loadError = summarizeTuiError(error);
+			this.loadError = error;
 			this.dirty = true;
 			this.lastRefreshAt = Date.now();
 		}
 		return this.snapshot;
 	}
 
+	private get lang(): StewardLanguage {
+		return this.bridge.getLanguage?.() ?? "en";
+	}
+
 	private errorLines(width: number, height: number): string[] {
+		const lang = this.lang;
 		return errorScreenLines(
 			width,
 			height,
-			"steward 成本窗口读取用量数据失败 · 按 q 关闭",
-			`原因: ${summarizeTuiError(this.loadError, Math.max(20, width - 10))}`,
+			pickLang(lang, bi("Failed to read usage data · press q to close", "steward 成本窗口读取用量数据失败 · 按 q 关闭")),
+			`${pickLang(lang, bi("Reason: ", "原因: "))}${summarizeTuiError(this.loadError, Math.max(20, width - 10), lang)}`,
 		);
 	}
 
@@ -296,7 +304,7 @@ export class CostOverlayComponent implements Component {
 		}
 		const cfg = this.bridge.getViewConfig();
 		const palette = createPalette(this.theme, Boolean(cfg?.ascii));
-		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents);
+		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents, this.lang);
 	}
 
 	private pruneMissingDetail(snapshot: CostSnapshot): void {

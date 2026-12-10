@@ -32,7 +32,11 @@ function firstLine(text: string): string {
  * `lang` 与 `roleLabel`/`departmentLabel` 同口径默认 `zh` 保旧行为：调用方（`view/**`、
  * `cost/**`）在各自的迁移批次里显式传 `config.language` 后才会切到英文。
  */
-export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS, lang: StewardLanguage = "zh"): string {
+export function summarizeTuiError(
+	error: unknown,
+	maxCols = MAX_ERROR_COLS,
+	lang: StewardLanguage = "zh",
+): string {
 	// 非字符串一律走固定文案：`JSON.stringify(undefined)` 得到 undefined，
 	// 对象也可能序列化出多行或直接抛错，都不适合塞进渲染路径。
 	let head = "";
