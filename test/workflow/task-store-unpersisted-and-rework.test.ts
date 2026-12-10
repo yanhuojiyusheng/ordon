@@ -371,19 +371,19 @@ it("task-ledger-persist/I3-回执登记未落盘：正文照常投递、但无 d
 				`仍走 done 头：${text}`,
 			).toBeTruthy();
 			expect(
-				!text.includes("提交验收"),
+				!text.includes("submitted for acceptance"),
 				`未登记时不得再宣称「提交验收」：${text}`,
 			).toBeTruthy();
 			expect(
-				text.includes("交付未登记 · 未结算"),
+				text.includes("delivery unregistered · not settled"),
 				`未登记 header 必须三态化：${text}`,
 			).toBeTruthy();
 			expect(
-				text.includes("未登记") && text.includes("未结算"),
-				`正文必须说明未登记/未结算：${text}`,
+				text.includes("delivery unregistered · not settled"),
+				`正文必须带三态标注：交付未登记 / 未结算：${text}`,
 			).toBeTruthy();
 			expect(
-				text.includes("正文仅为交付内容"),
+				text.includes("body is only the delivery content"),
 				`正文必须点明「仅为交付内容」：${text}`,
 			).toBeTruthy();
 			expect(
@@ -645,7 +645,7 @@ it("task-ledger-persist/H3-结单 strict 写坏：public finishTask 返回 ok:fa
 			`严格写坏时结单必须返回 ok:false：${JSON.stringify(res)}`,
 		).toBe(false);
 		expect(
-			res.message.includes("结单失败") && res.message.includes("nothing was persisted this time"),
+			res.message.includes("Settlement failed") && res.message.includes("nothing was persisted this time"),
 			`文案要写清结单失败与未落盘：${res.message}`,
 		).toBeTruthy();
 		expect(
@@ -776,7 +776,7 @@ it("task-ledger-persist/I4a-他台已结单(行被删)：done 回执必须未登
 			text: "I4a 交卷正文",
 		});
 		assertUnregisteredDone(observations, {
-			extraText: "越级原因：数据损坏级风险",
+			extraText: "critical escalation reason: 数据损坏级风险",
 		});
 		assertNotSettled(observations);
 		// 回原派活人：assigner=boss ⇒ 仍然走 boss 直投分支。
@@ -1085,11 +1085,11 @@ it("task-ledger-persist/I6-登记成功但 reload 快照没这行（rework 重�
 		).text;
 		expect(text.includes("[report/done"), `仍走 done 头：${text}`).toBeTruthy();
 		expect(
-			text.includes("提交验收"),
+			text.includes("submitted for acceptance"),
 			`settled=true 时 header 必须写「提交验收」：${text}`,
 		).toBeTruthy();
 		expect(
-			!text.includes("交付未登记"),
+			!text.includes("delivery unregistered"),
 			`settled=true 时不得出现未登记说明：${text}`,
 		).toBeTruthy();
 		expect(

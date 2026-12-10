@@ -664,11 +664,11 @@ export function assertUnregisteredDone(
 	const text = delivered[0] ?? "";
 	expect(text.includes("[report/done"), `仍走 done 头：${text}`).toBeTruthy();
 	expect(
-		!text.includes("提交验收"),
+		!text.includes("submitted for acceptance"),
 		`未登记时不得宣称「提交验收」：${text}`,
 	).toBeTruthy();
 	expect(
-		text.includes("交付未登记 · 未结算"),
+		text.includes("delivery unregistered · not settled"),
 		`header 必须三态化：${text}`,
 	).toBeTruthy();
 	expect(
@@ -676,7 +676,7 @@ export function assertUnregisteredDone(
 		`说明里必须标明 reason=no-op：${text}`,
 	).toBeTruthy();
 	expect(
-		text.includes("正文仅为交付内容"),
+		text.includes("body is only the delivery content"),
 		`必须声明正文仅为交付内容：${text}`,
 	).toBeTruthy();
 	expect(

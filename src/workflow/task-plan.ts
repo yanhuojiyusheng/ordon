@@ -61,22 +61,22 @@ export function validatePlanInput(
 	options: { allowSingleStep?: boolean } = {},
 ): { ok: true; note?: string; taskId?: string; steps: PlanStep[] } | { ok: false; message: string } {
 	if (!isRecord(raw)) {
-		return { ok: false, message: "plan 参数必须是对象（包含 steps 数组）" };
+		return { ok: false, message: "plan argument must be an object (with a steps array)" };
 	}
 	const rawSteps = Array.isArray(raw.steps) ? raw.steps : Array.isArray(raw.plan) ? raw.plan : undefined;
 	if (!rawSteps) {
-		return { ok: false, message: "plan 的 steps 必须是数组（2～8 步，传 [] 清空）" };
+		return { ok: false, message: "plan steps must be an array (2-8 steps; pass [] to clear)" };
 	}
 	if (rawSteps.length === 1 && !options.allowSingleStep) {
 		return {
 			ok: false,
-			message: `琐碎或单步任务严禁调用 plan（有效多步清单需 ${PLAN_MIN_STEPS}～${PLAN_MAX_STEPS} 步，清空传 []）；请直接执行。`,
+			message: `plan is forbidden for trivial or single-step work (a real plan needs ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps; pass [] to clear); just do the work.`,
 		};
 	}
 	if (rawSteps.length > PLAN_MAX_STEPS) {
 		return {
 			ok: false,
-			message: `plan 最多允许 ${PLAN_MAX_STEPS} 步（当前传了 ${rawSteps.length} 步），请合并细碎步骤`,
+			message: `plan allows at most ${PLAN_MAX_STEPS} steps (received ${rawSteps.length}); merge the fine-grained steps`,
 		};
 	}
 
@@ -84,16 +84,16 @@ export function validatePlanInput(
 	let note: string | undefined;
 	if (rawNote !== undefined && rawNote !== null) {
 		if (typeof rawNote !== "string") {
-			return { ok: false, message: "plan 的 note 必须是字符串" };
+			return { ok: false, message: "plan note must be a string" };
 		}
 		if (LINE_BREAK_RE.test(rawNote)) {
-			return { ok: false, message: "plan 的 note 禁止包含换行符（限顶行一句话说明）" };
+			return { ok: false, message: "plan note must not contain line breaks (one short line at the top only)" };
 		}
 		const trimmedNote = rawNote.replace(/\s+/g, " ").trim();
 		if (trimmedNote.length > PLAN_NOTE_MAX_CHARS) {
 			return {
 				ok: false,
-				message: `plan 的 note 超过 ${PLAN_NOTE_MAX_CHARS} 字上限（当前 ${trimmedNote.length} 字）`,
+				message: `plan note exceeds the ${PLAN_NOTE_MAX_CHARS}-character limit (currently ${trimmedNote.length})`,
 			};
 		}
 		if (trimmedNote && hasVisible(trimmedNote)) {
@@ -104,7 +104,7 @@ export function validatePlanInput(
 	let taskId: string | undefined;
 	if (raw.taskId !== undefined && raw.taskId !== null) {
 		if (typeof raw.taskId !== "string") {
-			return { ok: false, message: "plan 的 taskId 必须是字符串" };
+			return { ok: false, message: "plan taskId must be a string" };
 		}
 		const trimmedId = raw.taskId.trim();
 		if (trimmedId) taskId = trimmedId;
@@ -123,25 +123,25 @@ export function validatePlanInput(
 					: undefined
 			: undefined;
 		if (!isRecord(item) || rawTitle === undefined) {
-			return { ok: false, message: `plan 第 ${i + 1} 步缺少有效的 title 字符串` };
+			return { ok: false, message: `plan step ${i + 1} is missing a valid title string` };
 		}
 		if (LINE_BREAK_RE.test(rawTitle)) {
-			return { ok: false, message: `plan 第 ${i + 1} 步 title 禁止包含换行或代码块` };
+			return { ok: false, message: `plan step ${i + 1} title must not contain line breaks or code blocks` };
 		}
 		const title = normalizeStepTitle(rawTitle);
 		if (!hasVisible(title)) {
-			return { ok: false, message: `plan 第 ${i + 1} 步 title 不能为空` };
+			return { ok: false, message: `plan step ${i + 1} title cannot be empty` };
 		}
 		if (title.length > PLAN_STEP_TITLE_MAX_CHARS) {
 			return {
 				ok: false,
-				message: `plan 第 ${i + 1} 步 title 超过 ${PLAN_STEP_TITLE_MAX_CHARS} 字上限（当前 ${title.length} 字），禁贴代码与长命令`,
+				message: `plan step ${i + 1} title exceeds the ${PLAN_STEP_TITLE_MAX_CHARS}-character limit (currently ${title.length}); no code or long commands`,
 			};
 		}
 		if (seenTitles.has(title)) {
 			return {
 				ok: false,
-				message: `plan 包含重复的步骤标题「${title}」，请合并重复步骤`,
+				message: `plan has a duplicate step title "${title}"; merge the duplicates`,
 			};
 		}
 		seenTitles.add(title);
@@ -150,7 +150,7 @@ export function validatePlanInput(
 		if (rawStatus !== "pending" && rawStatus !== "in_progress" && rawStatus !== "done") {
 			return {
 				ok: false,
-				message: `plan 第 ${i + 1} 步 status 非法（仅支持 pending / in_progress / done）`,
+				message: `plan step ${i + 1} has an invalid status (only pending / in_progress / done are supported)`,
 			};
 		}
 		if (rawStatus === "in_progress") inProgressCount += 1;
@@ -160,7 +160,7 @@ export function validatePlanInput(
 	if (inProgressCount > 1) {
 		return {
 			ok: false,
-			message: `plan 同时处于 in_progress 的步骤不能超过 1 项（当前有 ${inProgressCount} 项）`,
+			message: `plan cannot have more than 1 step in_progress (currently ${inProgressCount})`,
 		};
 	}
 

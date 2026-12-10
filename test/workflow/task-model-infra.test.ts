@@ -278,7 +278,7 @@ it("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后
 		expect(stuck.length === 1 && stuck[0]?.name === "w1", `应判 w1 卡死：${JSON.stringify(stuck)}`).toBeTruthy();
 		for (let i = 0; i < 8; i += 1) await Promise.resolve();
 
-		const stuckViz = vizEvents.filter((ev) => String(ev.summary).includes("可能卡住了"));
+		const stuckViz = vizEvents.filter((ev) => String(ev.summary).includes("may be stuck"));
 		const handover = handoverModule.readHandover(paths, "修复部");
 		expect(stuckViz.length, `卡死告警应只 emit 一次：${JSON.stringify(stuckViz)}`).toBe(1);
 		expect(stuckViz[0]?.landedAtEmit, `emit 必须发生在投递之后（旧码先 emit 再投递，此时本地落地数=0；同期交接簿已多 ${handover.length} 条同文）：${stuckViz[0]?.landedAtEmit}`).toBe(1);

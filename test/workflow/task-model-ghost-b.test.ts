@@ -66,7 +66,7 @@ it("task-model/r1-ghost-zero-side-effects：被拒派活不得在磁盘上新增
 		const before = tree(paths.root);
 		const longBody = `被拒派活（长正文）${"z".repeat(9000)}`;
 		const refusedId = "t-20261201000000-diskdiff";
-		await assertRejects(() => rtB.insert("w1", longBody, { taskId: refusedId }), /还有暂停的任务/);
+		await assertRejects(() => rtB.insert("w1", longBody, { taskId: refusedId }), /still has a paused task/);
 		await new Promise((resolve) => setTimeout(resolve, 800));
 
 		const after = tree(paths.root);

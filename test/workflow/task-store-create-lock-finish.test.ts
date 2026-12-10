@@ -411,7 +411,7 @@ it("task-ledger-persist/C2-结单等待期另一前台打回重激活：锁内�
 			`等待期被重激活后结单不得报成功：${JSON.stringify(res)}`,
 		).toBeTruthy();
 		expect(
-			res.message.includes("打回") && res.message.includes("重新激活"),
+			res.message.includes("sent back for rework") && res.message.includes("reactivated"),
 			`拒绝文案必须点明行已被另一前台改过：${res.message}`,
 		).toBeTruthy();
 		const row = readTaskLedger(fixture.paths).get(taskId);
@@ -476,11 +476,11 @@ it("task-ledger-persist/D1-锁忙返工：sendTalk 显式失败（不投递/不�
 				`失败文案必须带 taskId：${talk.message}`,
 			).toBeTruthy();
 			expect(
-				talk.message.includes("账本未落盘"),
+				talk.message.includes("ledger was not persisted"),
 				`失败文案必须写清账本未落盘：${talk.message}`,
 			).toBeTruthy();
 			expect(
-				talk.message.includes("未发出"),
+				talk.message.includes("was not sent"),
 				`失败文案必须写清消息未发出：${talk.message}`,
 			).toBeTruthy();
 			expect(

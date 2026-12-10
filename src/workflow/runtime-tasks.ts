@@ -549,13 +549,13 @@ export class TaskController {
 		}
 		for (const [owner, stoppedList] of byAssigner) {
 			const remainingCount = [...this.host.pending.values()].filter((job) => (job.assigner ?? "boss") === owner).length;
-			const label = options.kind === "done" ? "已结单" : "已停止/取消";
-			const reasonNote = options.reason ? `（${options.reason}）` : "";
+			const label = options.kind === "done" ? "settled" : "stopped/cancelled";
+			const reasonNote = options.reason ? ` (${options.reason})` : "";
 			const summary = stoppedList
-				.map((entry) => `${entry.taskId}（${this.host.codenameOf(entry.target)}）`)
-				.join("、");
-			const tail = remainingCount > 0 ? `当前仍有 ${remainingCount} 项在途任务，请决定是否调整或继续等待。` : "当前已无其他在途任务，请决定下一步动作。";
-			const notice = `[steward] 你派出的任务 ${summary} ${label}${reasonNote}。${tail}`;
+				.map((entry) => `${entry.taskId} (${this.host.codenameOf(entry.target)})`)
+				.join(", ");
+			const tail = remainingCount > 0 ? `${remainingCount} task(s) of yours are still in flight; decide whether to adjust or keep waiting.` : "No other in-flight tasks remain; decide the next action.";
+			const notice = `[steward] The task(s) ${summary} you dispatched are now ${label}${reasonNote}. ${tail}`;
 			if (owner === "boss") {
 				this.host.deliverBossDirect(notice, true);
 			} else {
@@ -584,7 +584,7 @@ export class TaskController {
 		if (interrupted.length > 0) {
 			this.notifyWaitersTaskEnded(interrupted, {
 				kind: "cancelled",
-				reason: "任务已停止",
+				reason: "task stopped",
 				skipBarrierOwners: targets,
 			});
 		}
@@ -641,7 +641,7 @@ export class TaskController {
 		if (interrupted.length > 0) {
 			this.notifyWaitersTaskEnded(interrupted, {
 				kind: "cancelled",
-				reason: "成员停活",
+				reason: "member paused",
 				skipOwners: stoppedTargets,
 			});
 		}
@@ -704,7 +704,7 @@ export class TaskController {
 		taskIdRaw?: string,
 		signal?: AbortSignal,
 	): Promise<SendTalkResult> {
-		if (signal?.aborted) return { ok: false, status: "blocked", message: "talk 已取消。" };
+		if (signal?.aborted) return { ok: false, status: "blocked", message: "talk was cancelled." };
 		this.host.reload();
 		const checkedText = validateTalkText(text);
 		if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
@@ -728,14 +728,14 @@ export class TaskController {
 			const taskTag = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
 			this.host.noteAwaitingReply(from, "boss");
 			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false);
-			return { ok: true, target: "boss", codename: "boss", message: "已将对话发送给 boss。" };
+			return { ok: true, target: "boss", codename: "boss", message: "Message sent to boss." };
 		}
 
 		const target = locate(this.host.team, targetRaw);
-		if (!target) return { ok: false, status: "error", message: `找不到成员 "${targetRaw}"` };
+		if (!target) return { ok: false, status: "error", message: `Member not found: "${targetRaw}"` };
 		this.host.assertOpen(target.name);
 		if (this.host.isPaused) {
-			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再向成员发消息。" };
+			return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before messaging members." };
 		}
 
 		this.reloadAssignedTasks();
@@ -750,7 +750,7 @@ export class TaskController {
 				return {
 					ok: false,
 					status: "blocked",
-					message: `任务 ${explicitTaskId} 的负责人是 ${this.host.codenameOf(recordById.target)}(${recordById.target})，与本次对话双方无关，消息未发出；若只是通用沟通请省略 taskId。`,
+					message: `Task ${explicitTaskId} is owned by ${this.host.codenameOf(recordById.target)}(${recordById.target}), which is unrelated to this conversation, so the message was not sent; omit taskId for general communication.`,
 				};
 			}
 		}
@@ -790,12 +790,12 @@ export class TaskController {
 				await raceAbort(this.host.pool.insert(target.name, talkMessage, undefined, talkStreaming), signal);
 			} catch (error) {
 				if (signal?.aborted) {
-					return { ok: false, status: "blocked", message: "talk 已取消。" };
+					return { ok: false, status: "blocked", message: "talk was cancelled." };
 				}
 				return {
 					ok: false,
 					status: "error",
-					message: `对话投递失败（成员会话不可用）：${(error as Error).message}`,
+					message: `Message delivery failed (member session unavailable): ${(error as Error).message}`,
 				};
 			} finally {
 				this.host.markTalkDeliveryInFlight(target.name, false);
@@ -816,13 +816,13 @@ export class TaskController {
 		});
 		const pendingReviewNotice =
 			pendingReviewIds.length > 0
-				? `\n[注意] ${target.codename} 当前工单（${pendingReviewIds.join("、")}）处于待验收态（pending_review，已脱离隔离 worktree）；talk 仅作事实询问且不会重挂工作树或重激活工单，若需修改代码或补测请务必调用 rework_task({ taskId: "${pendingReviewIds[0]}", text })。`
+				? `\n[NOTE] ${target.codename} has task(s) (${pendingReviewIds.join(", ")}) in pending review (pending_review, already detached from the isolated worktree); talk only asks factual questions and will not re-attach the worktree or reactivate the task — to change code or add tests, call rework_task({ taskId: "${pendingReviewIds[0]}", text }).`
 				: "";
 		return {
 			ok: true,
 			target: target.name,
 			codename: target.codename,
-			message: `已发送对话给 ${target.codename}(${target.name})。${pendingReviewNotice}`,
+			message: `Message sent to ${target.codename}(${target.name}).${pendingReviewNotice}`,
 		};
 	}
 
@@ -889,16 +889,16 @@ export class TaskController {
 		text: string,
 		signal?: AbortSignal,
 	): Promise<ReworkTaskResult> {
-		if (signal?.aborted) return { ok: false, status: "blocked", message: "rework_task 已取消。" };
+		if (signal?.aborted) return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 		this.host.reload();
 		const taskId = taskIdRaw.trim();
-		if (!taskId) return { ok: false, status: "blocked", message: "rework_task 的 taskId 不能为空。" };
+		if (!taskId) return { ok: false, status: "blocked", message: "rework_task requires a non-empty taskId." };
 		const checkedText = validateReworkText(text);
 		if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
 		const cleanText = checkedText.text;
 
 		if (this.host.isPaused) {
-			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再打回返工。" };
+			return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before sending work back for rework." };
 		}
 
 		this.reloadAssignedTasks();
@@ -907,14 +907,14 @@ export class TaskController {
 			return {
 				ok: false,
 				status: "blocked",
-				message: `任务 ${taskId} 不存在或已结单，返工未发出。`,
+				message: `Task ${taskId} does not exist or is already settled; rework was not sent.`,
 			};
 		}
 		if (initialRec.target === "boss") {
 			return {
 				ok: false,
 				status: "blocked",
-				message: `任务 ${taskId} 是 boss 根任务，无需打回返工；如需调整目标请用 update_task。`,
+				message: `Task ${taskId} is the boss root task; it cannot be sent back for rework — use update_task to adjust the goal.`,
 			};
 		}
 
@@ -928,7 +928,7 @@ export class TaskController {
 
 		const target = this.host.team.members[initialRec.target];
 		if (!target) {
-			return { ok: false, status: "error", message: `任务 ${taskId} 的负责人 "${initialRec.target}" 已不在当前花名册中，无法返工。` };
+			return { ok: false, status: "error", message: `Task ${taskId} is owned by "${initialRec.target}", who is no longer on the roster; rework is not possible.` };
 		}
 		this.host.assertOpen(target.name);
 
@@ -936,7 +936,7 @@ export class TaskController {
 			return {
 				ok: false,
 				status: "blocked",
-				message: `任务 ${taskId} 当前处于 ${initialRec.state} 状态，尚未开始执行；如需修改要求请调 update_task。`,
+				message: `Task ${taskId} is in state ${initialRec.state} and has not started; use update_task to change the requirements.`,
 			};
 		}
 
@@ -1016,7 +1016,7 @@ export class TaskController {
 		})();
 
 		if (signal?.aborted) {
-			return { ok: false, status: "blocked", message: "rework_task 已取消。" };
+			return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 		}
 		const sessionLockedHere = Boolean(sessionId && needsLedgerWrite && !this.host.releaseTaskSession);
 		if (sessionId && needsLedgerWrite) {
@@ -1201,7 +1201,7 @@ export class TaskController {
 		if (mutation && !mutation.applied) {
 			return {
 				ok: false,
-				message: `任务 ${taskId} 的返工未生效：${describeUnpersistedReason(mutation.reason)}，账本未落盘，消息未发出。请稍后重试。`,
+				message: `Rework for task ${taskId} did not take effect: ${describeUnpersistedReason(mutation.reason)}; the ledger was not persisted and the message was not sent. Retry later.`,
 			};
 		}
 
@@ -1212,7 +1212,7 @@ export class TaskController {
 		} catch (error) {
 			return {
 				ok: false,
-				message: `任务 ${taskId} 的返工正文未发出：账本读失败（${(error as Error).message}）。`,
+				message: `Rework body for task ${taskId} was not sent: ledger read failed (${(error as Error).message}).`,
 			};
 		}
 		// R5 投递后的补写以「投递前」这一版为 CAS 基准：投递期间另一条已接受返工可能先登记，
@@ -1237,10 +1237,10 @@ export class TaskController {
 				};
 
 		if (outcome.kind === "R6") {
-			const why = outcome.why === "mismatch" ? "归属已变、已改派" : "已被其他前台结单";
+			const why = outcome.why === "mismatch" ? "ownership changed / reassigned" : "already settled by another front-end";
 			return {
 				ok: false,
-				message: `任务 ${taskId} 未能在账本上激活返工（${why}），消息未发出。`,
+				message: `Could not activate rework for task ${taskId} on the ledger (${why}); the message was not sent.`,
 			};
 		}
 
@@ -1272,7 +1272,7 @@ export class TaskController {
 		if (outcome.delivery === "schedule" && !this.isIsolatedRework(outcome)) {
 			const ledgerReady = this.refreshReworkLedger(misses);
 			if (!ledgerReady) {
-				this.dropDelivery(outcome, `任务 ${outcome.id} 的返工未发出：账本读失败（无法确认工单仍有效）。`, misses);
+				this.dropDelivery(outcome, `Rework for task ${outcome.id} was not sent: ledger read failed (cannot confirm the task is still valid).`, misses);
 			} else if (this.host.taskQueues.has(target.name) && !this.host.isWriteTask(target.name)) {
 				if (this.mayDeliver(outcome, { sent: false, owner: true }, misses)) {
 					this.host.pending.set(outcome.id, outcome.plan.pending);
@@ -1288,7 +1288,7 @@ export class TaskController {
 					if (!refreshed) {
 						this.dropDelivery(
 							outcome,
-							`任务 ${outcome.id} 的返工未登记：账本读失败（${inserted ? "正文已送达" : "正文未发出"}）。`,
+							`Rework for task ${outcome.id} was not registered: ledger read failed (${inserted ? "body was delivered" : "body was not sent"}).`,
 							misses,
 						);
 					} else if (this.mayDeliver(outcome, { sent: inserted, owner: true }, misses)) {
@@ -1327,7 +1327,7 @@ export class TaskController {
 		if (outcome.delivery === "join" && !delivered) {
 			const joinFresh = this.refreshReworkLedger(misses);
 			if (!joinFresh) {
-				this.dropDelivery(outcome, `任务 ${outcome.id} 的返工未发出：账本读失败（无法确认工单仍有效）。`, misses);
+				this.dropDelivery(outcome, `Rework for task ${outcome.id} was not sent: ledger read failed (cannot confirm the task is still valid).`, misses);
 			} else if (this.mayDeliver(outcome, { sent: false }, misses)) {
 				let sent = false;
 				try {
@@ -1336,15 +1336,15 @@ export class TaskController {
 					sent = true;
 				} catch {
 					if (!mutation && signal?.aborted) {
-						return { ok: false, status: "blocked", message: "rework_task 已取消。" };
+						return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 					}
 					sent = false;
 				}
 				const refreshed = sent ? this.refreshReworkLedger(misses) : false;
 				if (!sent) {
-					this.dropDelivery(outcome, `任务 ${outcome.id} 的返工正文投递失败（成员会话不可用），返工正文未发出。`, misses);
+					this.dropDelivery(outcome, `Rework body for task ${outcome.id} could not be delivered (member session unavailable); the rework body was not sent.`, misses);
 				} else if (!refreshed) {
-					this.dropDelivery(outcome, `任务 ${outcome.id} 的返工未登记：账本读失败（正文已送达）。`, misses);
+					this.dropDelivery(outcome, `Rework for task ${outcome.id} was not registered: ledger read failed (body was delivered).`, misses);
 				} else {
 					this.mayDeliver(outcome, { sent: true }, misses);
 					if ((outcome.kind === "R3" || outcome.kind === "R4") && !misses.ids.has(outcome.id)) {
@@ -1375,7 +1375,7 @@ export class TaskController {
 		this.host.onChange();
 
 		if (misses.reasons.length > 0 && misses.ids.has(outcome.id)) {
-			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("；") };
+			return { ok: false, status: "error", message: [...new Set(misses.reasons)].join("; ") };
 		}
 
 		// R5 原地追加根本不进基础事务（锁忙绝不能拦住这一轮 steer，见 ReworkKind 表）：投递成功后
@@ -1406,14 +1406,14 @@ export class TaskController {
 		});
 		// 回执必须是账本上的真实状态：隔离返工接在别人队尾时是 `queued`，不能对派活人谎报「已 active」。
 		const finalState = authoritative.get(taskId)?.state;
-		const stateNote = finalState === "queued" ? "（已排队，等待该成员当前任务结束后自动切回工作树执行）" : "";
+		const stateNote = finalState === "queued" ? " (queued; it switches back to the worktree automatically once the member's current task finishes)" : "";
 		return {
 			ok: true,
 			taskId,
 			target: target.name,
 			codename: target.codename,
 			...(finalState ? { state: finalState } : {}),
-			message: `已打回 ${target.codename}(${target.name}) 返工任务 ${taskId}${stateNote}。${persistNote}`,
+			message: `Sent task ${taskId} back to ${target.codename}(${target.name}) for rework${stateNote}. ${persistNote}`,
 		};
 	}
 
@@ -1454,7 +1454,7 @@ export class TaskController {
 		try {
 			void this.queueTask(taskId, plan.pending, reportPath, { requireExistingRow: true }).catch(() => {});
 		} catch (error) {
-			return `任务 ${taskId} 返工入队失败：${error instanceof Error ? error.message : String(error)}，消息未发出。`;
+			return `Failed to enqueue rework for task ${taskId}: ${error instanceof Error ? error.message : String(error)}; the message was not sent.`;
 		}
 		return undefined;
 	}
@@ -1513,21 +1513,21 @@ export class TaskController {
 		ledger: Map<string, AssignedTaskRecord>,
 	): string | undefined {
 		const pending = plan.pending as PendingWithDir;
-		const suffix = state.sent ? "正文已送达，但返工未登记，请以最新指令为准。" : "返工正文未发出。";
-		if (pending.cancellation.signal.aborted) return `任务 ${taskId} 已被取消，${suffix}`;
+		const suffix = state.sent ? "body was delivered but rework was not registered; follow the latest instructions." : "rework body was not sent.";
+		if (pending.cancellation.signal.aborted) return `Task ${taskId} was cancelled; ${suffix}`;
 		// 登记身份：这条 talk 的登记对象必须还是内存里那一条。`owner` 只在「本条要入队/挂并发」的路径上要求，
 		// `join`/`steer` 用的本来就是那一轮活 pending，`plan.pending` 是这一轮新造的对象，身份不同是正常的。
 		const registered = this.host.pending.get(taskId) as PendingWithDir | undefined;
 		if (state.owner && registered !== undefined && registered !== pending) {
-			return `任务 ${taskId} 的返工登记已被另一条 talk 接手，${suffix}`;
+			return `Rework registration for task ${taskId} was taken over by another talk; ${suffix}`;
 		}
 		// 权威行只认盘上这份快照：`reloadAssignedTasks()` 读盘失败会沿用内存旧快照，那样「行还在、归属没变」
 		// 可能是假的，正文会发给盘上已结单/已改派的工单。快照由调用方整批读一次，读失败已统一 fail closed。
 		const rec = ledger.get(taskId);
-		if (!rec) return `任务 ${taskId} 已被结单（账本上已没有该工单），${suffix}`;
+		if (!rec) return `Task ${taskId} is already settled (no longer on the ledger); ${suffix}`;
 		// 归属也算账本：被改派/换了派活人的行，旧指令一律不能送到原成员手里。
 		if (rec.target !== pending.target || rec.assigner !== (pending.assigner ?? "boss")) {
-			return `任务 ${taskId} 的归属已变（已改派），${suffix}`;
+			return `Ownership of task ${taskId} changed (reassigned); ${suffix}`;
 		}
 		return undefined;
 	}
@@ -1559,7 +1559,7 @@ export class TaskController {
 		try {
 			row = readTaskLedger(this.host.paths).get(taskId);
 		} catch (error) {
-			return `账本读失败（${(error as Error).message}），无法确认归属`;
+			return `ledger read failed (${(error as Error).message}); cannot confirm ownership`;
 		}
 		return this.ownershipOfRow(row, pending, states, startedAt);
 	}
@@ -1576,20 +1576,20 @@ export class TaskController {
 		states: readonly TaskLifecycleState[] = START_STATES,
 		startedAt?: number,
 	): string | undefined {
-		if (!row) return "账本上已没有该工单（可能已被其他前台结单）";
-		if (row.target !== pending.target) return `归属已变（已改派给 ${row.target}）`;
-		if (row.assigner !== (pending.assigner ?? "boss")) return "派活人已变（已改派）";
+		if (!row) return "the task is no longer on the ledger (possibly settled by another front-end)";
+		if (row.target !== pending.target) return `ownership changed (reassigned to ${row.target})`;
+		if (row.assigner !== (pending.assigner ?? "boss")) return "assigner changed (reassigned)";
 		if (typeof row.generation === "number" && typeof pending.generation === "number" && row.generation !== pending.generation) {
-			return `成员代次已变（账本 ${row.generation}，本次 ${pending.generation}）`;
+			return `member generation changed (ledger ${row.generation}, this run ${pending.generation})`;
 		}
-		if (!states.includes(row.state)) return `账本状态是 ${row.state}，本轮已不属于这次调度`;
+		if (!states.includes(row.state)) return `ledger state is ${row.state}; this run no longer belongs to this dispatch`;
 		const runStarted = row.run?.started?.at;
 		if (startedAt !== undefined) {
 			if (this.host.options.sessionId && row.run?.sessionId && row.run.sessionId !== this.host.options.sessionId) {
-				return `该工单已由另一前台会话（${row.run.sessionId}）接管`;
+				return `the task was taken over by another front-end session (${row.run.sessionId})`;
 			}
 			if (runStarted !== undefined && runStarted !== startedAt) {
-				return "run 快照已被换成本轮以外的回合";
+				return "the run snapshot was replaced by a turn outside this run";
 			}
 		}
 		return undefined;
@@ -1752,7 +1752,7 @@ export class TaskController {
 				for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
 					const st = byStatus.get(member.name);
 					const state = st?.state ?? "idle";
-					const dept = member.department?.trim() || "直属";
+					const dept = member.department?.trim() || "direct";
 					const job = st?.taskId ? ` · ${st.taskId}` : "";
 					const activePlan = planByMember.get(member.name);
 					const planPart = activePlan
@@ -1821,7 +1821,7 @@ export class TaskController {
 		this.host.reload();
 		const cleanId = taskId.trim();
 		if (this.finishingTasks.has(cleanId)) {
-			return { ok: false, message: `任务 ${cleanId} 正在结单中，请稍候勿重复调用。` };
+			return { ok: false, message: `Task ${cleanId} is being settled; wait and do not call again.` };
 		}
 		this.finishingTasks.add(cleanId);
 		try {
@@ -1856,7 +1856,7 @@ export class TaskController {
 				results: [],
 				succeeded: 0,
 				failed: 0,
-				message: "finish_task 需要提供至少一个有效的 taskId。",
+				message: "finish_task requires at least one valid taskId.",
 			};
 		}
 
@@ -1887,17 +1887,17 @@ export class TaskController {
 			}
 		}
 
-		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
+		const actionLabel = outcome === "cancelled" ? "cancelled" : "settled";
 		const header =
 			failed === 0
-				? `已批量${actionLabel} ${succeeded} 项任务：`
+				? `${succeeded} task(s) ${actionLabel} in batch:`
 				: succeeded > 0
-					? `批量${actionLabel}部分完成（成功 ${succeeded} / 失败 ${failed}）：`
-					: `批量${actionLabel}失败（共 ${failed} 项）：`;
+					? `Batch partially ${actionLabel} (succeeded ${succeeded} / failed ${failed}):`
+					: `Batch ${actionLabel} failed (${failed} task(s) total):`;
 		const lines = results.map((item) => {
 			const mark = failed === 0 ? "-" : item.ok ? "✓" : "✗";
-			const who = item.codename ? `（${item.codename}）` : "";
-			return `${mark} ${item.taskId}${who}：${item.message}`;
+			const who = item.codename ? ` (${item.codename})` : "";
+			return `${mark} ${item.taskId}${who}: ${item.message}`;
 		});
 		return {
 			ok: failed === 0,
@@ -1965,7 +1965,7 @@ export class TaskController {
 		const record = this.host.assignedTasks.get(cleanId);
 		const pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
-			return { ok: false, message: `找不到在途或待验收的任务 ${cleanId}（可能已结单或编号有误）` };
+			return { ok: false, message: `No in-flight or pending-review task ${cleanId} (it may be settled already or the id is wrong)` };
 		}
 		const target = record?.target ?? pendingJob!.target;
 		const assigner = record?.assigner ?? pendingJob?.assigner ?? "boss";
@@ -1979,7 +1979,7 @@ export class TaskController {
 		if (this.host.closing) {
 			return {
 				ok: false,
-				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+				message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
 			};
 		}
 
@@ -1987,7 +1987,7 @@ export class TaskController {
 		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
 			if (outcome !== "done") return undefined;
 			if (liveTarget === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
-				return "首批雇佣申请仍在等用户批准，暂不能将根任务结单。";
+				return "The initial hiring request is still awaiting user approval; the root task cannot be settled yet.";
 			}
 			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
 			const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
@@ -2044,19 +2044,20 @@ export class TaskController {
 			const openDescendants = [...allOpen.values()].filter(isDescendant);
 			if (historyReadError) {
 				const detail = historyReadError instanceof Error ? historyReadError.message : String(historyReadError);
-				return `无法读取任务历史（${this.host.paths.taskHistory}：${detail}），为免放跑在途子单，暂不能结单；请修复该文件后重试。`;
+				return `Cannot read task history (${this.host.paths.taskHistory}: ${detail}); settlement is blocked to avoid losing in-flight child tasks — fix the file and retry.`;
 			}
 			if (openDescendants.length === 0) return undefined;
 			const describe = (r: AssignedTaskRecord): string => {
 				const m = this.host.team.members[r.target];
-				const dept = m?.department?.trim() || r.assignerDepartment?.trim() || "直属";
+				const dept = m?.department?.trim() || r.assignerDepartment?.trim() || "direct";
 				const owner = r.target === "boss" ? "boss" : this.host.codenameOf(r.target);
-				return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${r.assignerLabel}]`;
+				const assignerLabel = r.assignerLabel === "用户" ? "user" : r.assignerLabel === "你" ? "you" : r.assignerLabel;
+				return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${assignerLabel}]`;
 			};
 			if (liveTarget === "boss") {
-				return `该根任务名下还有 ${openDescendants.length} 条成员工单未结单（${openDescendants.map(describe).join("、")}），请先验收或取消子工单后再结单根任务（可按 taskId 调 get_task 查看详情或联系对应部门部长收口）。`;
+				return `This root task still has ${openDescendants.length} unsettled member task(s) (${openDescendants.map(describe).join(", ")}); accept or cancel the child tasks first (use get_task with a taskId for details, or contact the owning department head to close them out).`;
 			}
-			return `任务 ${cleanId} 名下还有 ${openDescendants.length} 条未结子工单（${openDescendants.map(describe).join("、")}），请先验收或取消下级子工单后再将本单结为 done（如需作废请传 outcome: "cancelled"）。`;
+			return `Task ${cleanId} still has ${openDescendants.length} unsettled child task(s) (${openDescendants.map(describe).join(", ")}); accept or cancel them before marking this one done (pass outcome: "cancelled" to void it).`;
 		};
 		const preCheckBlock = checkOpenDescendants(this.host.assignedTasks, target);
 		if (preCheckBlock) return { ok: false, message: preCheckBlock };
@@ -2090,7 +2091,7 @@ export class TaskController {
 			if (foreignRunning) {
 				return {
 					ok: false,
-					message: `无法取消任务 ${cleanId}：该任务正由另一个在线前台会话执行，当前前台无法跨进程中止；请回到原前台取消或使用 /steward stop。`,
+					message: `Cannot cancel task ${cleanId}: it is running in another live front-end session and cannot be aborted across processes; cancel it from that session or use /steward stop.`,
 				};
 			}
 		}
@@ -2121,14 +2122,14 @@ export class TaskController {
 			} catch (error) {
 				return {
 					ok: false,
-					message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+					message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
 				};
 			}
 			if (!stillPresent) {
 				this.host.reload();
 				return {
 					ok: false,
-					message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
+					message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
 				};
 			}
 			const taskPromise = this.host.taskPromises.get(cleanId);
@@ -2175,7 +2176,7 @@ export class TaskController {
 			rollbackPhase1Abort();
 			return {
 				ok: false,
-				message: `结单未执行：steward 正在退出，本次不会写入任务账本（磁盘保持原样，报告/历史也未落盘）；重启后任务仍在，请在重启后重新结单。`,
+				message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
 			};
 		}
 		try {
@@ -2185,7 +2186,7 @@ export class TaskController {
 				// 阶段 1→2 行身份复核：等待期被另一前台打回重激活/换轮/改写交付正文或返工正文时，
 				// 本前台的删除依据已失效（参照 persistAcceptedReworkText 的「锁内按快照比对」写法）。
 				if (finishSnapshot !== undefined && finishRowFingerprint(live) !== finishSnapshot) {
-					rejectedReason = `结单复核冲突：任务 ${cleanId} 在结单等待期已被另一个前台打回/重新激活或收到新报告（state、run 轮次或正文已变），本次结单未写入报告、历史与指标，请刷新后重新确认。`;
+					rejectedReason = `Settlement re-check conflict: task ${cleanId} was sent back for rework / reactivated by another front-end, or received a new report, during the settlement window (state, run turn or body changed); no report, history or metrics were written — refresh and re-confirm.`;
 					return undefined;
 				}
 				// 阶段 1→2 锁内二次复核权限与未结子单（防止 5s await 窗口内新派子单或换任导致的 TOCTOU）。
@@ -2213,7 +2214,7 @@ export class TaskController {
 				strict: true,
 				afterWrite: (snap) => {
 					if (!snap || this.host.closing) return;
-					const replyStr = [snap.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
+					const replyStr = [snap.lastReportText, options.summary ? `[accept & settle · ${actorLabel}] ${options.summary}` : ""]
 						.filter(Boolean)
 						.join("\n\n");
 					finalReply = replyStr;
@@ -2224,7 +2225,7 @@ export class TaskController {
 								taskId: cleanId,
 								member: target,
 								task: snap.text ?? pendingJob?.text ?? "",
-								reply: replyStr || (outcome === "cancelled" ? "任务已由上级取消。" : "任务已由上级验收结单。"),
+								reply: replyStr || (outcome === "cancelled" ? "The task was cancelled by the assigner." : "The task was accepted and settled by the assigner."),
 								delivery: snap.reportedDone === true ? snap.lastReportText?.trim() || undefined : undefined,
 								error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 								startedAt: snap.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
@@ -2312,7 +2313,7 @@ export class TaskController {
 			rollbackPhase1Abort();
 			return {
 				ok: false,
-				message: `结单失败：无法写入任务账本（${(error as Error).message}），请稍后重试。`,
+				message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
 			};
 		}
 		if (rejectedReason !== undefined) {
@@ -2326,7 +2327,7 @@ export class TaskController {
 			this.host.reload();
 			return {
 				ok: false,
-				message: `结单失败：任务 ${cleanId} 已被另一个前台结单或取消（盘上账本已无此行），本次未写入报告、历史与指标，请刷新后确认。`,
+				message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
 			};
 		}
 
@@ -2339,7 +2340,7 @@ export class TaskController {
 			}
 		}
 		if (!finalReply) {
-			finalReply = [finalRec.lastReportText, options.summary ? `[验收结单 · ${actorLabel}] ${options.summary}` : ""]
+			finalReply = [finalRec.lastReportText, options.summary ? `[accept & settle · ${actorLabel}] ${options.summary}` : ""]
 				.filter(Boolean)
 				.join("\n\n");
 		}
@@ -2357,7 +2358,7 @@ export class TaskController {
 		const kind = outcome === "cancelled" ? "cancelled" : "done";
 		this.notifyWaitersTaskEnded([{ taskId: cleanId, target, assigner }], {
 			kind,
-			reason: outcome === "cancelled" ? `由 ${actorLabel} 取消` : `由 ${actorLabel} 结单`,
+			reason: outcome === "cancelled" ? `cancelled by ${actorLabel}` : `settled by ${actorLabel}`,
 			skipOwners: new Set([actor]),
 		});
 
@@ -2423,8 +2424,8 @@ export class TaskController {
 			}
 		}
 
-		const summaryNote = options.summary ? `：${options.summary}` : "";
-		const actionLabel = outcome === "cancelled" ? "取消" : "验收结单";
+		const summaryNote = options.summary ? `: ${options.summary}` : "";
+		const actionLabel = outcome === "cancelled" ? "cancelled" : "settled";
 		if (target === "boss") {
 			const remainingBoss = this.assignedTasksOf("boss");
 			const nextBoss = remainingBoss.find((r) => r.state === "active") ?? remainingBoss[0];
@@ -2441,25 +2442,25 @@ export class TaskController {
 					const notes: string[] = [];
 					if (pruned.prunedIds.length > 0 || pruned.prunedBranches.length > 0) {
 						const cleaned: string[] = [];
-						if (pruned.prunedIds.length > 0) cleaned.push(`${pruned.prunedIds.length} 项失效 worktree`);
-						if (pruned.prunedBranches.length > 0) cleaned.push(`${pruned.prunedBranches.length} 条已合入临时分支`);
-						notes.push(`已自动清理 ${cleaned.join("、")}`);
+						if (pruned.prunedIds.length > 0) cleaned.push(`${pruned.prunedIds.length} invalid worktree(s)`);
+						if (pruned.prunedBranches.length > 0) cleaned.push(`${pruned.prunedBranches.length} merged temporary branch(es)`);
+						notes.push(`Auto-cleaned ${cleaned.join(", ")}`);
 					}
 					const orphanBranches = pruned.keptOrphanBranches ?? [];
 					if (pruned.kept.length > 0 || orphanBranches.length > 0) {
 						const remain: string[] = [];
 						if (pruned.kept.length > 0) {
-							const ids = pruned.kept.slice(0, 5).map((item) => item.taskId).join("、");
-							remain.push(`${pruned.kept.length} 项 worktree（${ids}${pruned.kept.length > 5 ? "…" : ""}）`);
+							const ids = pruned.kept.slice(0, 5).map((item) => item.taskId).join(", ");
+							remain.push(`${pruned.kept.length} worktree(s) (${ids}${pruned.kept.length > 5 ? "…" : ""})`);
 						}
 						if (orphanBranches.length > 0) {
 							const squashedCount = orphanBranches.filter((item) => item.squashed).length;
-							const sqHint = squashedCount > 0 ? `，其中 ${squashedCount} 条净改动已 squash 合入可传 includeSquashed: true 清理` : "";
-							remain.push(`${orphanBranches.length} 条孤儿临时分支${sqHint}`);
+							const sqHint = squashedCount > 0 ? `, of which ${squashedCount} with net changes were squash-merged; pass includeSquashed: true to clean` : "";
+							remain.push(`${orphanBranches.length} orphan temporary branch(es)${sqHint}`);
 						}
-						notes.push(`仍有未清理项：${remain.join("；")}（可用 worktree list/merge/drop/prune 处理）`);
+						notes.push(`Still not cleaned: ${remain.join("; ")} (handle them with worktree list/merge/drop/prune)`);
 					}
-					if (notes.length > 0) cleanupNote = `\n${notes.join("；")}。`;
+					if (notes.length > 0) cleanupNote = `\n${notes.join("; ")}.`;
 				} catch {
 					// 自动收尾清理失败不影响根任务结单。
 				}
@@ -2473,7 +2474,7 @@ export class TaskController {
 				messageKind: "finish",
 				ok: outcome === "done",
 				taskId: cleanId,
-				summary: `根任务${actionLabel}${summaryNote}`,
+				summary: `Root task ${actionLabel}${summaryNote}`,
 			});
 			this.host.onChange();
 			return {
@@ -2483,7 +2484,7 @@ export class TaskController {
 				codename: "boss",
 				outcome,
 				reportPath,
-				message: `已${actionLabel}根任务 ${cleanId}（报告：${reportPath}）。${cleanupNote}`,
+				message: `Root task ${cleanId} ${actionLabel} (report: ${reportPath}). ${cleanupNote}`,
 			};
 		}
 
@@ -2503,7 +2504,7 @@ export class TaskController {
 			messageKind: "finish",
 			ok: outcome === "done",
 			taskId: cleanId,
-			summary: `${actionLabel}（已移出任务目录）${summaryNote}`,
+			summary: `${actionLabel} (moved out of the task directory)${summaryNote}`,
 		});
 
 		const memberTracker = this.host.tracker.get(target);
@@ -2511,7 +2512,7 @@ export class TaskController {
 		const runningFinishedTask = memberTracker?.taskId === cleanId;
 		const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");
 		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
-		const notice = `[steward] 任务 ${cleanId} 已由 ${actorLabel} ${actionLabel}${summaryNote}。${remainingForTarget.length === 0 ? "当前已无剩余任务，可保持空闲。" : `当前仍有 ${remainingForTarget.length} 项在途任务（见最新状态块 [TASKS]）。`}`;
+		const notice = `[steward] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
 		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
 			// 常规验收结单（done）一律走静默 `pool.say` 只记历史不唤醒：成员已交卷，无需再拉起一轮空跑去回复“知道了”，
 			// 也不会打断正在并发执行的下一条任务；仅取消作废（cancelled）且成员仍在运行/等待其它活跃任务时才 `pool.insert` 叫停纠偏。
@@ -2533,15 +2534,15 @@ export class TaskController {
 			if (outcome === "cancelled") {
 				worktreeHint = validity.valid
 					? actor === "boss"
-						? `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请调用 worktree({ action: "drop", taskId: "${cleanId}", force: true }) 强制清理。`
-						: `\n[worktree] 任务已取消，关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有现场（${validity.reason}），确认无需保留请上报 boss 强制丢弃。`
-					: `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
+						? `\n[worktree] The task was cancelled but its isolated directory ${wt.path} (branch ${wt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, call worktree({ action: "drop", taskId: "${cleanId}", force: true }) to force a cleanup.`
+						: `\n[worktree] The task was cancelled but its isolated directory ${wt.path} (branch ${wt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, report to boss for a forced drop.`
+					: `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
 			} else if (!validity.valid) {
-				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）已无效（${validity.reason}），请调用 worktree({ action: "drop", taskId: "${cleanId}" }) 或 worktree({ action: "prune" }) 清理。`;
+				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
 			} else if (actor === "boss") {
-				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请用 worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) 处理（强制丢弃需传 force: true）。`;
+				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) has unmerged content (${validity.reason}); handle it with worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) (pass force: true for a forced drop).`;
 			} else {
-				worktreeHint = `\n[worktree] 关联隔离目录 ${wt.path}（分支 ${wt.branch || "无"}）仍有未合入内容（${validity.reason}），请上报 boss 验收合并或由 boss 强制丢弃。`;
+				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) has unmerged content (${validity.reason}); report to boss for acceptance/merge, or let boss force a drop.`;
 			}
 		}
 
@@ -2553,7 +2554,7 @@ export class TaskController {
 			codename,
 			outcome,
 			reportPath,
-			message: `已${actionLabel} ${codename} 的任务 ${cleanId}（已从其 [TASKS] 状态块移除，报告：${reportPath}）。${worktreeHint}`,
+			message: `Task ${cleanId} of ${codename} ${actionLabel} (removed from their [TASKS] status block; report: ${reportPath}). ${worktreeHint}`,
 		};
 	}
 
@@ -2565,11 +2566,11 @@ export class TaskController {
 		if (this.host.closing) {
 			// 关闭期是「只收尾、不落新账」：绝不能走 TaskStore.mutate(closing) 的回调+afterWrite，
 			// 否则长转短会删掉旧账本仍在引用的正文，长转长会写出账本未提交的错配正文却假报成功。
-			return { ok: false, status: "blocked", message: "团队正在关闭，update_task 已拒绝（关闭期不落新账本）。" };
+			return { ok: false, status: "blocked", message: "Team is shutting down; update_task was refused (no new ledger writes during shutdown)." };
 		}
 		this.host.reload();
 		const cleanId = taskIdRaw.trim();
-		if (!cleanId) return { ok: false, status: "blocked", message: "update_task 的 taskId 不能为空" };
+		if (!cleanId) return { ok: false, status: "blocked", message: "update_task requires a non-empty taskId" };
 		const hasAnyField =
 			patch.title !== undefined ||
 			patch.goal !== undefined ||
@@ -2578,16 +2579,16 @@ export class TaskController {
 			patch.boundaries !== undefined ||
 			patch.verify !== undefined;
 		if (!hasAnyField) {
-			return { ok: false, status: "blocked", message: "update_task 至少需要提供一项要修改的字段（title / goal / files / context / boundaries / verify）" };
+			return { ok: false, status: "blocked", message: "update_task needs at least one field to change (title / goal / files / context / boundaries / verify)" };
 		}
 		if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
-			return { ok: false, status: "blocked", message: "update_task 的 goal 不能为空" };
+			return { ok: false, status: "blocked", message: "update_task goal cannot be empty" };
 		}
 
 		this.reloadAssignedTasks();
 		const record = this.host.assignedTasks.get(cleanId);
 		if (!record) {
-			return { ok: false, status: "blocked", message: `找不到未结单的任务 ${cleanId}（可能已结单或编号有误）` };
+			return { ok: false, status: "blocked", message: `No unsettled task ${cleanId} (it may be settled already or the id is wrong)` };
 		}
 		const verdict = authorize(this.host.team, {
 			from: actor,
@@ -2599,7 +2600,7 @@ export class TaskController {
 			return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
 		}
 		if (record.target !== "boss" && this.host.isPaused) {
-			return { ok: false, status: "blocked", message: "团队当前已暂停，请先调用 resume 恢复工作后再修改成员任务。" };
+			return { ok: false, status: "blocked", message: "The team is paused; call resume before editing member tasks." };
 		}
 
 		// 锁内基于最新 `rec.text/rec.brief` 重算：锁外快照可能已被另一进程改写，
@@ -2622,7 +2623,7 @@ export class TaskController {
 		try {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
-				if (!rec) throw new Error(`任务 ${cleanId} 已不存在`);
+				if (!rec) throw new Error(`Task ${cleanId} no longer exists`);
 				prevState = rec.state;
 				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
 				nextText = merged.text;
@@ -2674,7 +2675,7 @@ export class TaskController {
 				},
 			});
 		} catch (error) {
-			return { ok: false, status: "error", message: `修改任务失败：${(error as Error).message}` };
+			return { ok: false, status: "error", message: `Failed to update the task: ${(error as Error).message}` };
 		}
 
 		const pendingJob = this.host.pending.get(cleanId);
@@ -2695,7 +2696,7 @@ export class TaskController {
 				toLabel: "boss",
 				messageKind: "assign",
 				taskId: cleanId,
-				summary: `更新根任务：${extractTaskGoal(nextText)}`,
+				summary: `Update root task: ${extractTaskGoal(nextText)}`,
 			});
 			this.host.onChange();
 			return {
@@ -2703,7 +2704,7 @@ export class TaskController {
 				taskId: cleanId,
 				target: "boss",
 				codename: "boss",
-				message: `已更新根任务 ${cleanId}（契约已保存到任务账本，下一轮 [TASKS] 会刷新）。`,
+				message: `Root task ${cleanId} updated (contract saved to the task ledger; [TASKS] refreshes next turn).`,
 			};
 		}
 
@@ -2725,7 +2726,7 @@ export class TaskController {
 				this.reworkTask(
 					actor,
 					cleanId,
-					`任务 ${cleanId} 契约已更新，请按最新状态块 [TASKS] 完成调整后重新提交验收。`,
+					`The contract of task ${cleanId} was updated; adjust per the latest [TASKS] status block, then resubmit for acceptance.`,
 				),
 			);
 			if (observation.status === "settled") {
@@ -2746,7 +2747,7 @@ export class TaskController {
 					reworkConfirmed = true;
 				} else if (!observation.result.ok && settledState === "pending_review") {
 					// 账本仍停在 pending_review：这是明确拒绝，不是投递异常。
-					reactivateError = observation.result.message ?? "返工未激活";
+					reactivateError = observation.result.message ?? "rework not activated";
 					void this.host.syncMemberContext(record.target, true).catch(() => {});
 				} else {
 					// reworkTask 已报错但账本已变成 active/queued，或成功却未见状态：不硬判成功/失败。
@@ -2764,7 +2765,7 @@ export class TaskController {
 				void this.host.pool
 					.insert(
 						record.target,
-						`[from ${actorLabel}]\n任务 ${cleanId} 契约已在账本更新，请调用 get_task({ taskId: "${cleanId}" }) 核对最新正文后按新契约推进。`,
+						`[from ${actorLabel}]\nThe contract of task ${cleanId} was updated on the ledger; call get_task({ taskId: "${cleanId}" }) to read the latest body, then proceed under the new contract.`,
 						undefined,
 						streaming,
 					)
@@ -2772,8 +2773,8 @@ export class TaskController {
 			}
 		}
 		const syncNote = prevState === "active"
-			? `[TASKS] 即时同步与活动回合唤醒均为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`
-			: `[TASKS] 即时同步为尽力而为，未确认送达时成员下一轮/重连或 get_task({ taskId: "${cleanId}" }) 会读到最新契约`;
+			? `[TASKS] live sync and mid-turn wake-ups are best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`
+			: `[TASKS] live sync is best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`;
 		const confirmedState = settledState === "queued" ? "queued" : "active";
 		this.host.emitViz({
 			kind: "message",
@@ -2783,7 +2784,7 @@ export class TaskController {
 			toLabel: codename,
 			messageKind: "assign",
 			taskId: cleanId,
-			summary: `更新任务：${extractTaskGoal(nextText)}`,
+			summary: `Update task: ${extractTaskGoal(nextText)}`,
 		});
 		this.host.onChange();
 		return {
@@ -2797,14 +2798,14 @@ export class TaskController {
 			...(warnings.length > 0 ? { warnings } : {}),
 			message:
 				prevState !== "pending_review"
-					? `已更新 ${codename} 的任务 ${cleanId}（状态：${prevState}）；契约已保存到任务账本，${syncNote}，无需重复调用 update_task。`
+					? `Task ${cleanId} of ${codename} updated (state: ${prevState}); the contract was saved to the task ledger, ${syncNote}, no need to call update_task again.`
 					: reworkConfirmed
-						? `已更新 ${codename} 的任务 ${cleanId}（状态：${confirmedState === "queued" ? "已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行" : "已重激活为 active"}）；契约已保存到任务账本，返工已确认。`
+						? `Task ${cleanId} of ${codename} updated (state: ${confirmedState === "queued" ? "requeued as queued; it switches back to the worktree automatically once the member's current task finishes" : "reactivated as active"}); the contract was saved to the task ledger and the rework was confirmed.`
 						: reworkUnconfirmed
 							? reloadError
-								? `已更新 ${codename} 的任务 ${cleanId}，契约已保存，但账本重读失败（${reloadError}），当前状态未知，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
-								: `已更新 ${codename} 的任务 ${cleanId}，契约已保存，返工结果未确认，请调用 get_task({ taskId: "${cleanId}" }) 核对，勿重复触发 rework_task。`
-							: `已更新 ${codename} 的任务 ${cleanId}，契约已保存到任务账本，但返工未激活（${reactivateError}）；如需继续，请核对原因后调用 rework_task 或改派，无需重复调用 update_task。`,
+								? `Task ${cleanId} of ${codename} updated; the contract was saved but the ledger re-read failed (${reloadError}), so the current state is unknown — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
+								: `Task ${cleanId} of ${codename} updated; the contract was saved but the rework result is unconfirmed — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
+							: `Task ${cleanId} of ${codename} updated; the contract was saved to the task ledger but the rework was not activated (${reactivateError}); to continue, check the cause and call rework_task or reassign — no need to call update_task again.`,
 		};
 	}
 
@@ -2820,10 +2821,10 @@ export class TaskController {
 		if (targetTaskId) {
 			const exact = this.host.assignedTasks.get(targetTaskId);
 			if (!exact) {
-				return { ok: false, message: `找不到未结单任务 ${targetTaskId}` };
+				return { ok: false, message: `No unsettled task ${targetTaskId}` };
 			}
 			if (exact.target !== actor) {
-				return { ok: false, message: `任务 ${targetTaskId} 不属于你，不能为其写入 plan` };
+				return { ok: false, message: `Task ${targetTaskId} is not yours, so you cannot write a plan for it` };
 			}
 		} else {
 			const activeOwn = ownOpen.filter((rec) => rec.state === "active");
@@ -2833,8 +2834,8 @@ export class TaskController {
 					ok: false,
 					message:
 						actor === "boss"
-							? '当前没有激活的根任务：请先调用 create_task({ target: "boss", goal: "..." }) 创建根任务后再制定 plan。'
-							: "你当前没有激活的任务，无需调用 plan。",
+							? 'No active root task: call create_task({ target: "boss", goal: "..." }) to create one before making a plan.'
+							: "You have no active task, so there is no need to call plan.",
 				};
 			}
 			if (candidates.length > 1) {
@@ -2845,7 +2846,7 @@ export class TaskController {
 				} else {
 					return {
 						ok: false,
-						message: `你当前有 ${candidates.length} 条并行任务（${candidates.map((r) => r.taskId).join("、")}），请在 plan 中显式传 taskId。`,
+						message: `You have ${candidates.length} parallel tasks (${candidates.map((r) => r.taskId).join(", ")}); pass taskId explicitly to plan.`,
 					};
 				}
 			} else {
@@ -2858,7 +2859,7 @@ export class TaskController {
 		const mutation = this.mutateAssignedTasks((tasks, markDirty): { ok: boolean; reason?: string } => {
 			const rec = tasks.get(resolvedId);
 			if (!rec || rec.target !== actor) {
-				return { ok: false, reason: `任务 ${resolvedId} 已不在你的未结单列表中` };
+				return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
 			}
 			if (checked.steps.length === 0) {
 				if (rec.plan) {
@@ -2892,10 +2893,10 @@ export class TaskController {
 		});
 
 		if (!mutation.applied) {
-			return { ok: false, message: `plan 未能写入任务账本（reason=${mutation.reason}），请稍后重试。` };
+			return { ok: false, message: `plan could not be written to the task ledger (reason=${mutation.reason}); retry later.` };
 		}
 		if (!mutation.value.ok) {
-			return { ok: false, message: mutation.value.reason ?? "plan 更新失败" };
+			return { ok: false, message: mutation.value.reason ?? "plan update failed" };
 		}
 
 		if (actor !== "boss") {
@@ -2935,11 +2936,11 @@ export class TaskController {
 		let parentId: string | undefined;
 		const rawExplicit = explicitParentId?.trim();
 		if (rawExplicit) {
-			if (rawExplicit === taskId) throw new Error("父任务不能指向自身");
+			if (rawExplicit === taskId) throw new Error("a task cannot be its own parent");
 			const found = lookup(rawExplicit);
-			if (!found) throw new Error(`找不到指定的父任务：${rawExplicit}`);
+			if (!found) throw new Error(`Parent task not found: ${rawExplicit}`);
 			if (assignerId !== "boss" && found.target !== assignerId) {
-				throw new Error(`指定的父任务 ${rawExplicit} 不属于你名下的任务，无法挂接子任务`);
+				throw new Error(`The given parent task ${rawExplicit} is not one of your tasks, so a child task cannot be attached to it`);
 			}
 			parentId = found.taskId;
 		} else if (!isUserDirect) {
@@ -2952,9 +2953,9 @@ export class TaskController {
 			const queuedCandidates = candidates.filter((rec) => rec.state === "queued");
 			const pool = activeCandidates.length > 0 ? activeCandidates : queuedCandidates;
 			if (pool.length > 1) {
-				const stateLabel = activeCandidates.length > 0 ? "活跃" : "排队";
+				const stateLabel = activeCandidates.length > 0 ? "active" : "queued";
 				throw new Error(
-					`发现多个${stateLabel}父任务（${pool.map((rec) => rec.taskId).join("、")}），必须显式指定 parentTaskId 才能挂接子任务。`,
+					`Found multiple ${stateLabel} parent tasks (${pool.map((rec) => rec.taskId).join(", ")}); parentTaskId must be specified explicitly to attach a child task.`,
 				);
 			}
 			parentId = pool[0]?.taskId;
@@ -2998,9 +2999,9 @@ export class TaskController {
 		} = {},
 	): Promise<TalkResult> {
 		this.host.reload();
-		if (!text.trim()) throw new Error("任务正文不能为空");
+		if (!text.trim()) throw new Error("task body cannot be empty");
 		if (opts.readOnly && opts.isolate) {
-			throw new Error("create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。");
+			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
 		// 与展示正文同源落盘：局部更新只改这一个字段，不再反解正文。
 		const storedBrief = toStoredBrief(opts.brief);
@@ -3010,12 +3011,12 @@ export class TaskController {
 		const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
 		if (isSelfBoss) {
 			if (opts.assigner && opts.assigner !== "boss") {
-				throw new Error("拒绝：不能给 boss 创建任务，向上级汇报请用 report");
+				throw new Error("Refused: tasks cannot be created for boss; use report to brief a superior");
 			}
 			const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 			const reportPath = reportFile(this.host.paths, taskId);
 			if (this.host.assignedTasks.has(taskId) || existsSync(reportPath)) {
-				throw new Error(`任务 ${taskId} 已存在`);
+				throw new Error(`Task ${taskId} already exists`);
 			}
 			let taskFile: string | undefined;
 			if (text.length > MEMBER_TASK_MAX_CHARS) {
@@ -3029,7 +3030,7 @@ export class TaskController {
 				}
 			}
 			this.mutateAssignedTasks((tasks, markDirty) => {
-				if (tasks.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
+				if (tasks.has(taskId)) throw new Error(`Task ${taskId} already exists`);
 				tasks.set(taskId, {
 					taskId,
 					target: "boss",
@@ -3053,7 +3054,7 @@ export class TaskController {
 			this.host.emitViz({
 				kind: "message",
 				from: "user",
-				fromLabel: "你",
+				fromLabel: "you",
 				to: "boss",
 				toLabel: "boss",
 				messageKind: "assign",
@@ -3079,21 +3080,21 @@ export class TaskController {
 		}
 		this.host.assertOpen(target);
 		if (this.host.isPaused) {
-			throw new Error("团队当前已暂停，请先调用 resume 或 /steward resume 恢复工作后再派活。");
+			throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
 		}
 		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 		const reportPath = reportFile(this.host.paths, taskId);
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
-			throw new Error(`任务 ${taskId} 已存在`);
+			throw new Error(`Task ${taskId} already exists`);
 		}
 		const warnings = this.collectFileOverlapWarnings(target, opts.files);
 		const isUserDirect = opts.sender === "user" && !opts.assigner;
 		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
-		const fromLabel = isUserDirect ? "你" : fromId === "boss" ? "boss" : this.host.codenameOf(fromId);
+		const fromLabel = isUserDirect ? "you" : fromId === "boss" ? "boss" : this.host.codenameOf(fromId);
 		const assignerMember = opts.assigner ? this.host.team.members[opts.assigner] : undefined;
 
 		// 第一轮预检：只读盘上账本，不构造 pendingTask、不写任何东西。
-		if (this.host.hasPausedTask(target)) throw new Error(`${target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+		if (this.host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
 		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
 		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files, opts.readOnly);
@@ -3131,9 +3132,9 @@ export class TaskController {
 					};
 					if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
 				}
-				if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
+				if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
 				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
-					throw new Error(`${pendingTask.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+					throw new Error(`${pendingTask.target} still has a paused task; go back to the original Pi session and say "continue".`);
 				}
 				resolvedLineage = this.resolveTaskLineage(
 					taskId,
@@ -3327,7 +3328,7 @@ export class TaskController {
 				files: task.files!,
 			}));
 		return findFileOverlaps(incomingFiles, activeScopes, target).map(
-			(overlap) => `与 ${overlap.codename}(${overlap.target}) 的在途任务 ${overlap.taskId} 在路径「${overlap.paths.join("、")}」上存在重叠，并行修改可能引发合并冲突。`,
+			(overlap) => `Overlaps with the in-flight task ${overlap.taskId} of ${overlap.codename}(${overlap.target}) on path(s) "${overlap.paths.join(", ")}"; parallel edits may cause merge conflicts.`,
 		);
 	}
 
@@ -3590,8 +3591,8 @@ export class TaskController {
 		// 恢复路线（`resume`）跳过重写与校验：快照已在盘上，重复/暂停拦的是本单自己。
 		if (!options?.resume) {
 			const verify = (tasks: readonly StoredTask[]) => {
-				if (tasks.some((task) => task.taskId === taskId)) throw new Error(`任务 ${taskId} 已存在`);
-				if (this.host.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} 还有暂停的任务，请回到原 Pi 会话说「继续」。`);
+				if (tasks.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
+				if (this.host.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} still has a paused task; go back to the original Pi session and say "continue".`);
 			};
 			if (sessionId) {
 				this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
@@ -3623,7 +3624,7 @@ export class TaskController {
 					const assigner = pending.assigner ?? "boss";
 					const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
 					const assignerLabel = pending.sender === "user" && !pending.assigner
-						? "你"
+						? "you"
 						: assigner === "boss"
 							? "boss"
 							: this.host.codenameOf(assigner);
@@ -3760,7 +3761,7 @@ export class TaskController {
 
 	async executeTask(taskId: string, target: string, text: string, reportPath: string, assigner?: string, sender?: string): Promise<void> {
 		this.host.assertOpen(target);
-		if (this.host.pending.has(taskId)) throw new Error(`任务 ${taskId} 已存在`);
+		if (this.host.pending.has(taskId)) throw new Error(`Task ${taskId} already exists`);
 		await this.acceptTask(taskId, this.newPendingTask(target, text, assigner, sender), reportPath);
 	}
 
@@ -3780,13 +3781,13 @@ export class TaskController {
 		if (options?.requireExistingRow && !this.host.assignedTasks.has(taskId)) {
 			// 只给返工入队用：缺行说明这一单已被另一个前台结单/取消，绝不能借 `rec` 旧快照把它重建回来。
 			this.releaseQueueSlot(taskId, pending);
-			throw new Error("账本上已没有该工单（可能已被其他前台结单），返工未入队");
+			throw new Error("the task is no longer on the ledger (possibly settled by another front-end); rework was not enqueued");
 		}
 		if (!this.host.assignedTasks.has(taskId) || pending.resuming) {
 			const assigner = pending.assigner ?? "boss";
 			const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
 			const assignerLabel = pending.sender === "user" && !pending.assigner
-				? "你"
+				? "you"
 				: assigner === "boss"
 					? "boss"
 					: this.host.codenameOf(assigner);
@@ -3914,11 +3915,11 @@ export class TaskController {
 				liveReworkWorktree.createdAt !== pending.reworkWorktree.createdAt ||
 				!existsSync(liveReworkWorktree.path))
 		) {
-			throw new Error(`无法恢复返工任务的 worktree：${pending.reworkWorktree.path}`);
+			throw new Error(`Cannot restore the rework task's worktree: ${pending.reworkWorktree.path}`);
 		}
 		const existing = liveReworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? this.host.worktreeOf(taskId) : undefined);
 		if (!pending.reworkWorktree && savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
-			throw new Error(`无法恢复原任务的 worktree：${savedCheckout.path}`);
+			throw new Error(`Cannot restore the original task's worktree: ${savedCheckout.path}`);
 		}
 		const startedAt = prior?.at ?? Date.now();
 		// 权威读第 1 处（只作「值不值得起跑」的早退凭据，**不作写入凭据**）：登记到现在跨了 `dispatchBatch`/
@@ -3961,7 +3962,7 @@ export class TaskController {
 					const mainPending = pendingGitState(verdict.repo);
 					if (mainPending) {
 						throw new Error(
-							`主目录处于未完成的 Git 操作现场（${mainPending.kind}），禁止让单写任务落入主目录。请先在主目录解决或中止该操作，或使用 isolate: true 在隔离 worktree 中执行。\n${mainPending.reason}`,
+							`The main directory has an unfinished Git operation in progress (${mainPending.kind}); a write task must not land there. Fix or abort it in the main directory first, or run with isolate: true inside an isolated worktree.\n${mainPending.reason}`,
 						);
 					}
 					this.host.mainWriterMember = target;
@@ -4324,8 +4325,8 @@ export class TaskController {
 				// 失败正文也会写进账本（tasks.json）永久落盘：上游 reason 可能带着未脱敏 headline，幂等再盖一遍。
 				if (!reported)
 					rec.lastReportText = timeoutDetail
-						? `失败：${redactCommandSecrets(error)}；${timeoutDetail}`
-						: `失败：${redactCommandSecrets(error)}`;
+						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
+						: `Failed: ${redactCommandSecrets(error)}`;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				markDirty();
@@ -4405,7 +4406,7 @@ export class TaskController {
 			);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
-				reason: `账本未落盘（reason=${mutation.reason}），交付未结算`,
+				reason: `ledger not persisted (reason=${mutation.reason}); delivery unsettled`,
 			});
 			this.host.onChange();
 			return;
@@ -4429,7 +4430,7 @@ export class TaskController {
 			// 不得把已结单/已取消的报告覆写成 done，也不得补发完工回执；只释放可能仍挂着的等待方。
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
-				reason: "工单已被结单或移除",
+				reason: "the task was settled or removed",
 			});
 			this.host.onChange();
 			return;
@@ -4463,18 +4464,18 @@ export class TaskController {
 				// 共享事实写入失败不阻断回执投递。
 			}
 		}
-		const reportNote = reportError ? `，报告未能落盘：${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
-		const routeNote = route === "boss" ? "" : `, 回执给你 ${this.host.codenameOf(route)}：汇总后上报 boss`;
+		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
+		const routeNote = route === "boss" ? "" : `, receipt goes to you ${this.host.codenameOf(route)}: summarize and report to boss`;
 		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote})`;
 		const isolationNote = record
 			? record.parentPath
-				? `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，部门基线 ${record.base}），验收后用 worktree({ action: "merge", taskId: "${taskId}" }) 合入部门主分支`
-				: `\n\n[worktree] 改动在 ${record.path}（分支 ${record.branch}，基线 ${record.base}），等 boss 验收后用 worktree 工具（taskId: "${taskId}"）或 /steward worktree merge ${taskId} 合并`
+				? `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, department base ${record.base}); after acceptance, merge them into the department main branch with worktree({ action: "merge", taskId: "${taskId}" })`
+				: `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, base ${record.base}); after boss accepts them, merge with the worktree tool (taskId: "${taskId}") or /steward worktree merge ${taskId}`
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
 		const finishReminder = !error && !alreadyReportedDone && assigned
-			? `\n\n[steward] 任务 ${taskId} 尚未结单，确认无误请调 finish_task({ taskId: "${taskId}" })，需修改请调 rework_task({ taskId: "${taskId}", text }) 打回返工。`
+			? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
 			: "";
 		if (!this.host.closing && !alreadyReportedDone) {
 			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
@@ -4487,7 +4488,7 @@ export class TaskController {
 				messageKind: "receipt",
 				ok: !error,
 				taskId,
-				summary: error ? `失败：${error}` : summary,
+				summary: error ? `Failed: ${error}` : summary,
 			});
 			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${finishReminder}`, {
 				from: this.host.codenameOf(target),
@@ -4751,7 +4752,7 @@ export class TaskController {
 				try {
 					cleanupWarning = await this.host.releaseWorktree(target);
 				} catch (error) {
-					cleanupWarning = `成员目录未能复位：${(error as Error).message}。隔离目录仍受保护，待成员离开后再验收。`;
+					cleanupWarning = `The member directory could not be restored: ${(error as Error).message}. The isolated directory stays protected; accept it after the member leaves.`;
 				}
 			}
 			if (pending.readOnly) {

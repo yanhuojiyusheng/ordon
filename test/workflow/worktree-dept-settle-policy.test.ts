@@ -260,7 +260,7 @@ it("P0 回归：驻留部长在途/等待时 settleWorktree 必须拒放且禁�
 
 			// 部长自己发 drop 本部门主分支：拒绝
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-self-drop", generation: 1, action: "drop", taskId: dept.record.taskId });
-			expect(replies.at(-1)?.includes("拒绝") && releaseCalls === 0, `部长不得自行 drop 本部门主分支：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("Refused:") && releaseCalls === 0, `部长不得自行 drop 本部门主分支：${replies.at(-1)}`).toBeTruthy();
 
 			// 部长空闲（idle）后：settleWorktree 才正常释放并清理
 			rt.tracker.finish("m1");

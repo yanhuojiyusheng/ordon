@@ -178,10 +178,10 @@ it("update_task 推送无确认/insert 永不完成：及时回已保存与尽�
 		expect(elapsed, `推送无确认+insert 永不完成时也必须及时返回，实际 ${elapsed}ms`).toBeLessThan(2000);
 		const memberText = memberRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 		expect(!memberRes.isError && memberRes.details?.status === "completed"
-				&& memberText.includes("契约已保存到任务账本")
-				&& memberText.includes("尽力而为")
+				&& memberText.includes("saved to the task ledger")
+				&& memberText.includes("best effort")
 				&& memberText.includes(`get_task({ taskId: "${task.taskId}" })`)
-				&& memberText.includes("无需重复调用 update_task"), `成员入口应返回已保存但同步未确认：${JSON.stringify(memberRes)}`).toBeTruthy();
+				&& memberText.includes("no need to call update_task again"), `成员入口应返回已保存但同步未确认：${JSON.stringify(memberRes)}`).toBeTruthy();
 		expect(emitted.length, `走同步 RPC 时不得回退单向事件：${JSON.stringify(emitted)}`).toBe(0);
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("推送未确认后的目标"), "账本正文必须已更新").toBeTruthy();
 
@@ -191,7 +191,7 @@ it("update_task 推送无确认/insert 永不完成：及时回已保存与尽�
 		const bossRes = await callTool(bossTool, "u-boss-hang", { taskId: task.taskId, goal: "boss 入口未确认后的目标" });
 		expect(Date.now() - bossStarted, "boss 入口也不得等待永不完成的 insert").toBeLessThan(2000);
 		const bossText = bossRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-		expect(!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("尽力而为") && bossText.includes("无需重复调用 update_task"), `boss 入口应返回尽力而为回执并透出真实 state：${bossText}`).toBeTruthy();
+		expect(!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("best effort") && bossText.includes("no need to call update_task again"), `boss 入口应返回尽力而为回执并透出真实 state：${bossText}`).toBeTruthy();
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("boss 入口未确认后的目标"), "账本正文必须已更新").toBeTruthy();
 
 		// 3) 恢复：不再挂起后，下一次同步能重建出账本里的最新契约。
@@ -246,10 +246,10 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		};
 		const thrown = await runMemberUpdate("异常拒绝");
 		expect(!thrown.res.isError && thrown.res.details?.status === "completed" && thrown.res.details?.reactivated === undefined
-				&& textOf(thrown.res).includes("契约已保存，返工结果未确认")
+				&& textOf(thrown.res).includes("contract was saved but the rework result is unconfirmed")
 				&& textOf(thrown.res).includes(`get_task({ taskId: "${task.taskId}" })`)
-				&& !textOf(thrown.res).includes("返工已确认")
-				&& !textOf(thrown.res).includes("重试"), `返工抛错应返回 updated 且只报未确认：${JSON.stringify(thrown.res)}`).toBeTruthy();
+				&& !textOf(thrown.res).includes("rework was confirmed")
+				&& !textOf(thrown.res).includes("Retry"), `返工抛错应返回 updated 且只报未确认：${JSON.stringify(thrown.res)}`).toBeTruthy();
 		expect(recOf()?.state, "返工抛错后账本已落盘的状态不应被回滚").toBe("active");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("异常拒绝 后的新契约"), "返工抛错时账本正文必须已更新").toBeTruthy();
 		// 为后续场景恢复待验收前置（抛错模拟本身已经落盘 active）。
@@ -266,8 +266,8 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		rt.tasks.reworkTask = async () => ({ ok: false, status: "blocked", message: "测试拒绝：归属已改派" });
 		const rejected = await runMemberUpdate("明确拒绝");
 		expect(!rejected.res.isError && rejected.res.details?.status === "completed" && rejected.res.details?.reactivated === undefined
-				&& textOf(rejected.res).includes("契约已保存到任务账本") && textOf(rejected.res).includes("返工未激活") && textOf(rejected.res).includes("测试拒绝：归属已改派")
-				&& !textOf(rejected.res).includes("返工结果未确认"), `明确拒绝应返回 updated 且保留原因：${JSON.stringify(rejected.res)}`).toBeTruthy();
+				&& textOf(rejected.res).includes("saved to the task ledger") && textOf(rejected.res).includes("rework was not activated") && textOf(rejected.res).includes("测试拒绝：归属已改派")
+				&& !textOf(rejected.res).includes("rework result is unconfirmed"), `明确拒绝应返回 updated 且保留原因：${JSON.stringify(rejected.res)}`).toBeTruthy();
 		expect(recOf()?.state, "明确拒绝后账本仍应 pending_review").toBe("pending_review");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("明确拒绝 后的新契约"), "明确拒绝时账本正文必须已更新").toBeTruthy();
 
@@ -276,11 +276,11 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		const hung = await runMemberUpdate("未确认");
 		expect(hung.elapsed, `reworkTask 永不返回时必须短等返回，实际 ${hung.elapsed}ms`).toBeLessThan(2500);
 		expect(!hung.res.isError && hung.res.details?.status === "completed"
-				&& textOf(hung.res).includes("契约已保存，返工结果未确认")
+				&& textOf(hung.res).includes("the contract was saved but the rework result is unconfirmed")
 				&& textOf(hung.res).includes(`get_task({ taskId: "${task.taskId}" })`)
-				&& textOf(hung.res).includes("勿重复触发 rework_task")
-				&& !textOf(hung.res).includes("重试")
-				&& !textOf(hung.res).includes("返工已确认"), `未确认返工应返回 updated 且不诱导重试：${JSON.stringify(hung.res)}`).toBeTruthy();
+				&& textOf(hung.res).includes("do not trigger rework_task again")
+				&& !textOf(hung.res).includes("do not retry")
+				&& !textOf(hung.res).includes("rework was confirmed"), `未确认返工应返回 updated 且不诱导重试：${JSON.stringify(hung.res)}`).toBeTruthy();
 		expect(recOf()?.state, "未确认时不得擅自改账本状态").toBe("pending_review");
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("未确认 后的新契约"), "未确认时账本正文必须已更新").toBeTruthy();
 
@@ -291,8 +291,8 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		const confirmedRec = recOf();
 		expect(!timely.res.isError && timely.res.details?.status === "completed" && timely.res.details?.reactivated === true
 				&& (confirmedRec?.state === "active" || confirmedRec?.state === "queued")
-				&& textOf(timely.res).includes("返工已确认")
-				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "已重新排队为 queued" : "已重激活为 active"), `正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`).toBeTruthy();
+				&& textOf(timely.res).includes("rework was confirmed")
+				&& textOf(timely.res).includes(confirmedRec?.state === "queued" ? "requeued as queued" : "reactivated as active"), `正常及时返工应返回真实 active/queued 与已确认：${JSON.stringify({ res: timely.res, state: confirmedRec?.state })}`).toBeTruthy();
 		expect(rt.getTaskText({ taskId: task.taskId }).includes("已确认 后的新契约"), "正常返工时账本正文必须已更新").toBeTruthy();
 		// 3b) 确认态为 queued（成员还有回合在跑，返工接在队尾）：回执必须带「已重新排队…自动切回」后缀，不能只报状态值；active 态不得误带该后缀。
 		expect(!textOf(timely.res).includes("自动切回"), `active 起跑回执不得带排队后缀：${textOf(timely.res)}`).toBeTruthy();
@@ -323,8 +323,8 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		expect(!queuedReentry.res.isError && queuedReentry.res.details?.status === "completed" && queuedReentry.res.details?.reactivated === true
 				&& queuedReentry.res.details?.state === "queued"
 				&& recOf()?.state === "queued"
-				&& textOf(queuedReentry.res).includes("状态：已重新排队为 queued，等待该成员当前任务结束后自动切回工作树执行")
-				&& textOf(queuedReentry.res).includes("返工已确认"), `queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`).toBeTruthy();
+				&& textOf(queuedReentry.res).includes("requeued as queued; it switches back to the worktree automatically once the member's current task finishes")
+				&& textOf(queuedReentry.res).includes("rework was confirmed"), `queued 确认回执必须带自动切回后缀：${JSON.stringify({ res: queuedReentry.res, state: recOf()?.state })}`).toBeTruthy();
 
 		// 4) 返工已落盘、但账本重读失败：回执必须显式标记 stateReloadFailed，不能只留一个缺席的 state 让人误读成「状态正常」。
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
@@ -349,9 +349,9 @@ it("pending_review 成员 update_task：返工拒绝/永不返回/正常及时�
 		try {
 			const reloadFailed = await rt.updateTask("m_fix", task.taskId, { goal: "重读失败 后的新契约" });
 			expect(reloadFailed.ok && reloadFailed.stateReloadFailed === true && reloadFailed.state === undefined
-					&& reloadFailed.message.includes("账本重读失败")
-					&& reloadFailed.message.includes("当前状态未知")
-					&& !reloadFailed.message.includes("返工已确认"), `重读失败必须与正常未确认可区分：${JSON.stringify(reloadFailed)}`).toBeTruthy();
+					&& reloadFailed.message.includes("ledger re-read failed")
+					&& reloadFailed.message.includes("current state is unknown")
+					&& !reloadFailed.message.includes("rework was confirmed"), `重读失败必须与正常未确认可区分：${JSON.stringify(reloadFailed)}`).toBeTruthy();
 		} finally {
 			rt.tasks.reloadAssignedTasks = originalReload;
 		}
@@ -596,13 +596,13 @@ it("talk 带 taskId 校验：放行发信人自身任务与接收人派出的任
 			// 5) 部长给阿舟发消息却错填小陆的 taskId：仍必须拦截并提示可省略 taskId
 			const wrongSub = await runtime.sendTalk("an", "zhou", "把测试补一下", luTask.taskId);
 			expect(wrongSub.ok).toBe(false);
-			expect(wrongSub.message).toContain("与本次对话双方无关");
-			expect(wrongSub.message).toContain("省略 taskId");
+			expect(wrongSub.message).toContain("unrelated to this conversation");
+			expect(wrongSub.message).toContain("omit taskId");
 
 			// 6) 同级阿舟找老陈却填了无关第三方小陆的 taskId：仍必须拦截
 			const wrongPeer = await runtime.sendTalk("zhou", "chen", "顺便看一眼", luTask.taskId);
 			expect(wrongPeer.ok).toBe(false);
-			expect(wrongPeer.message).toContain("与本次对话双方无关");
+			expect(wrongPeer.message).toContain("unrelated to this conversation");
 		} finally {
 			runtime.stop();
 		}

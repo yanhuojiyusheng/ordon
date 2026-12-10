@@ -222,7 +222,7 @@ it("task-ledger-persist/E24c-起跑前（prepare 副作用前）发现盘上已�
 				taskId,
 			) &&
 				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"改派",
+					"reassigned",
 				),
 			`告警必须带 id 与原因：${warnings[0]}`,
 		).toBeTruthy();
@@ -428,7 +428,7 @@ it("task-ledger-persist/E29-首轮 runTask 抛错、重试前发现已改派：�
 				taskId,
 			) &&
 				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"改派",
+					"reassigned",
 				),
 			`告警必须带 id 与原因：${warnings[0]}`,
 		).toBeTruthy();

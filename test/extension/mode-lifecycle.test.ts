@@ -119,13 +119,13 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 		try {
 			await runtime.createTask("w2", "暂停期间派活");
 		} catch (error) {
-			createBlocked = errorMessage(error).includes("已暂停");
+			createBlocked = errorMessage(error).includes("is paused");
 		}
 		expect(createBlocked, "暂停期间 createTask 应被拒绝").toBeTruthy();
 		const talkBlocked = await runtime.sendTalk("boss", "w2", "暂停期间发消息");
-		expect(!talkBlocked.ok && talkBlocked.message.includes("已暂停"), `暂停期间 sendTalk 应被拒绝：${JSON.stringify(talkBlocked)}`).toBeTruthy();
+		expect(!talkBlocked.ok && talkBlocked.message.includes("is paused"), `暂停期间 sendTalk 应被拒绝：${JSON.stringify(talkBlocked)}`).toBeTruthy();
 		const waitBlocked = runtime.checkBossWait({ mode: "any" }, false);
-		expect(!waitBlocked.allowed && waitBlocked.reason.includes("已暂停"), `暂停期间 wait 应被拒绝：${JSON.stringify(waitBlocked)}`).toBeTruthy();
+		expect(!waitBlocked.allowed && waitBlocked.reason.includes("is paused"), `暂停期间 wait 应被拒绝：${JSON.stringify(waitBlocked)}`).toBeTruthy();
 		const bossPaused = runtime.stewardState();
 		if (!bossPaused) throw new Error("暂停后 boss 状态块应存在");
 		expect(bossPaused && bossPaused.state.includes("paused=yes") && bossPaused.lazyScope !== bossBefore?.lazyScope, `暂停后 boss 状态块应标明 paused=yes 并变更 lazyScope：${JSON.stringify(bossPaused)}`).toBeTruthy();
@@ -858,7 +858,7 @@ it("pause / resume：暂停期间 finish_task 结单/取消后只复位已无在
 		const w1Status = runtime.tracker.get("w1");
 		expect(w1Status?.state, `恢复后 w1 应复位 idle，实际 ${JSON.stringify(w1Status)}`).toBe("idle");
 		expect(w1Status?.taskId, `恢复后 w1 的 taskId 应清空，实际 ${JSON.stringify(w1Status?.taskId)}`).toBe(undefined);
-		expect(!w1Status?.note?.includes("已暂停"), `恢复后 w1 的 note 不应残留暂停提示，实际 ${JSON.stringify(w1Status?.note)}`).toBeTruthy();
+		expect(!w1Status?.note?.includes("is paused"), `恢复后 w1 的 note 不应残留暂停提示，实际 ${JSON.stringify(w1Status?.note)}`).toBeTruthy();
 		expect(!resumed1.resumedMembers.includes("w1"), "w1 不应出现在 resumedMembers").toBeTruthy();
 		expect(!runCalls.some((c) => c.name === "w1"), `resume 阶段不应再跑 w1：${JSON.stringify(runCalls)}`).toBeTruthy();
 		expect(!insertCalls.some((c) => c.name === "w1"), `resume 阶段不应 insert w1：${JSON.stringify(insertCalls)}`).toBeTruthy();
@@ -909,7 +909,7 @@ it("pause / resume：暂停期间 finish_task 结单/取消后只复位已无在
 		const w2Cancelled = runtime.tracker.get("w2");
 		expect(w2Cancelled?.state, `取消后恢复 w2 应复位 idle，实际 ${JSON.stringify(w2Cancelled)}`).toBe("idle");
 		expect(w2Cancelled?.taskId, `取消后恢复 w2 的 taskId 应清空，实际 ${JSON.stringify(w2Cancelled?.taskId)}`).toBe(undefined);
-		expect(!w2Cancelled?.note?.includes("已暂停"), `取消后恢复 w2 的 note 不应残留暂停提示，实际 ${JSON.stringify(w2Cancelled?.note)}`).toBeTruthy();
+		expect(!w2Cancelled?.note?.includes("is paused"), `取消后恢复 w2 的 note 不应残留暂停提示，实际 ${JSON.stringify(w2Cancelled?.note)}`).toBeTruthy();
 		expect(!runCalls.some((c) => c.name === "w2"), `resume 阶段不应再跑 w2：${JSON.stringify(runCalls)}`).toBeTruthy();
 		expect(!insertCalls.some((c) => c.name === "w2"), `resume 阶段不应 insert w2：${JSON.stringify(insertCalls)}`).toBeTruthy();
 		expect(!abortedMembers.includes("w2"), `resume 阶段不应 abort w2：${JSON.stringify(abortedMembers)}`).toBeTruthy();
@@ -946,7 +946,7 @@ it("pause / resume：暂停期间 finish_task 结单/取消后只复位已无在
 		const w4After = runtime.tracker.get("w4");
 		expect(w4After?.state, `恢复后 w4 应为 idle，实际 ${JSON.stringify(w4After)}`).toBe("idle");
 		expect(w4After?.taskId, `恢复后 w4 的 taskId 应清空，实际 ${JSON.stringify(w4After?.taskId)}`).toBe(undefined);
-		expect(!w4After?.note?.includes("已暂停"), `恢复后 w4 的 note 不应残留暂停提示，实际 ${JSON.stringify(w4After?.note)}`).toBeTruthy();
+		expect(!w4After?.note?.includes("is paused"), `恢复后 w4 的 note 不应残留暂停提示，实际 ${JSON.stringify(w4After?.note)}`).toBeTruthy();
 		// 复位只改状态：待验收的那条原样留在账本里，state 仍是 pending_review。
 		const w4Ledger = runtime.assignedTasksOf("w4");
 		expect(w4Ledger.length === 1 && w4Ledger[0]?.taskId === tA.taskId && w4Ledger[0]?.state === "pending_review", `恢复后 w4 账本应只剩 tA 且仍为 pending_review：${JSON.stringify(w4Ledger)}`).toBeTruthy();

@@ -266,7 +266,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		handler("w1", emitted[0]!);
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(bossMsgs.some((m) => m.includes("数据损坏风险") && m.includes("部长失联且可能丢数据")), `boss 应收到紧急越级上报：${JSON.stringify(bossMsgs)}`).toBeTruthy();
-		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("抄送") && m.text.includes("数据损坏风险")), `本部门部长应收到抄送：${JSON.stringify(memberMsgs)}`).toBeTruthy();
+		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("[cc") && m.text.includes("数据损坏风险")), `本部门部长应收到抄送：${JSON.stringify(memberMsgs)}`).toBeTruthy();
 
 		// 部长侧 handleMemberReworkTask 桥接透传 taskId：传不存在的 taskId 应被拦截并回复给部长
 		memberMsgs.length = 0;
@@ -300,7 +300,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		const pendingCall = callTool(bossTalk, "bt4", { target: "m_fix", text: "等取消" }, { signal: abortCtrl.signal });
 		abortCtrl.abort();
 		const abortedRes = await pendingCall;
-		expect(abortedRes.isError && abortedRes.details?.status === "blocked" && textOf(abortedRes).includes("已取消"), `取消信号中断应返回 status=blocked：${JSON.stringify(abortedRes)}`).toBeTruthy();
+		expect(abortedRes.isError && abortedRes.details?.status === "blocked" && textOf(abortedRes).includes("was cancelled"), `取消信号中断应返回 status=blocked：${JSON.stringify(abortedRes)}`).toBeTruthy();
 
 		vizEvents.length = 0;
 		runtime.pool.insert = async () => { throw new Error("rack pipe broken"); };
@@ -408,8 +408,8 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(runtime.assignedTasksOf("m_fix").length, "finish_task 后老周的该任务应已移除").toBe(0);
 		expect(runtime.memberContextOf("m_fix")!.state.includes("No tasks for now; you may stay idle."), `老周结单后状态块应切回 idle：${runtime.memberContextOf("m_fix")!.state}`).toBeTruthy();
-		expect(said.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")), `老周应收到静默结单通知（pool.say 不唤醒空跑）：${JSON.stringify(said)}`).toBeTruthy();
-		expect(!inserted.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")), `done 结单通知不得通过 pool.insert 唤醒成员：${JSON.stringify(inserted)}`).toBeTruthy();
+		expect(said.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `老周应收到静默结单通知（pool.say 不唤醒空跑）：${JSON.stringify(said)}`).toBeTruthy();
+		expect(!inserted.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `done 结单通知不得通过 pool.insert 唤醒成员：${JSON.stringify(inserted)}`).toBeTruthy();
 
 		// 清理在途 mock 任务
 		expect(t1.taskId, "t1 有效").toBeTruthy();
@@ -433,7 +433,7 @@ it("task-model/fallback：成员未调 report(done) 结束回合时自动兜底�
 
 		const task = await runtime.createTask("w1", "修复一个小错字");
 		await runtime.settlePending(2000);
-		expect(bossMsgs.some((m) => m.includes(task.taskId) && m.includes("尚未结单") && m.includes(`finish_task({ taskId: "${task.taskId}" })`)), `兜底回执应提示 boss 调用 finish_task：${JSON.stringify(bossMsgs)}`).toBeTruthy();
+		expect(bossMsgs.some((m) => m.includes(task.taskId) && m.includes("is not settled yet") && m.includes(`finish_task({ taskId: "${task.taskId}" })`)), `兜底回执应提示 boss 调用 finish_task：${JSON.stringify(bossMsgs)}`).toBeTruthy();
 		const activeTasks = runtime.assignedTasksOf("w1");
 		expect(activeTasks.length === 1 && activeTasks[0]!.state === "pending_review", "兜底后任务应进入 pending_review 等待上级结单").toBeTruthy();
 		const fin = await runtime.finishTask("boss", task.taskId, { outcome: "done" });

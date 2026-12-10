@@ -29,7 +29,7 @@ it("task-model/r2-1-cross-foreground-cancel：跨前台取消在跑工单应被�
 		await enteredA.promise;
 
 		const cancelFromB = await rtB.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "B 尝试跨前台取消" });
-		expect(!cancelFromB.ok && cancelFromB.message.includes("另一个在线前台会话"), `在线跨前台取消应被拒绝：${JSON.stringify(cancelFromB)}`).toBeTruthy();
+		expect(!cancelFromB.ok && cancelFromB.message.includes("another live front-end session"), `在线跨前台取消应被拒绝：${JSON.stringify(cancelFromB)}`).toBeTruthy();
 		expect(rtA.assignedTasksOf("w1").some((r) => r.taskId === t1.taskId), "被拒后账本不应被破坏").toBeTruthy();
 
 		holdA.resolve();
@@ -187,7 +187,7 @@ it("task-model/r2-3-finish-task-lock-conflict：项目锁冲突时结单必须�
 		const releaseLock = acquireProjectLock(join(paths.locks, "state.sqlite"), "exclusive");
 		try {
 			const res = await rt1.finishTask("boss", t1.taskId, { outcome: "done", summary: "锁冲突时的验收结论" });
-			expect(!res.ok && res.message.includes("无法写入任务账本"), `锁冲突时结单必须返回失败：${JSON.stringify(res)}`).toBeTruthy();
+			expect(!res.ok && res.message.includes("could not write the task ledger"), `锁冲突时结单必须返回失败：${JSON.stringify(res)}`).toBeTruthy();
 		} finally {
 			releaseLock();
 		}

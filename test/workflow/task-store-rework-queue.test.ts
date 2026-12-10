@@ -100,7 +100,7 @@ it("task-ledger-persist/I5-成功路径回归：登记落盘时 header 仍是「
 			"前置：boss 必须收到一条消息",
 		);
 		expect(
-			text.includes("提交验收给 boss"),
+			text.includes("submitted for acceptance to boss"),
 			`成功路径 header 必须仍是「提交验收」：${text}`,
 		).toBeTruthy();
 		expect(
@@ -249,7 +249,7 @@ it("task-ledger-persist/D4-隔离返工真写失败：talk 显式失败、不切
 				`写盘失败时返工必须显式失败：${JSON.stringify(talk)}`,
 			).toBeTruthy();
 			expect(
-				talk.message.includes(taskId) && talk.message.includes("账本未落盘"),
+				talk.message.includes(taskId) && talk.message.includes("ledger was not persisted"),
 				`失败文案必须带 taskId 与「账本未落盘」：${talk.message}`,
 			).toBeTruthy();
 			expect(
@@ -349,7 +349,7 @@ it("task-ledger-persist/D5-非隔离返工真写失败：talk 显式失败、不
 				`写盘失败时返工必须显式失败：${JSON.stringify(talk)}`,
 			).toBeTruthy();
 			expect(
-				talk.message.includes(taskId) && talk.message.includes("账本未落盘"),
+				talk.message.includes(taskId) && talk.message.includes("ledger was not persisted"),
 				`失败文案必须带 taskId 与「账本未落盘」：${talk.message}`,
 			).toBeTruthy();
 			expect(
@@ -466,7 +466,7 @@ it("task-ledger-persist/A3-竞态：insert 等待期间该行被他台结单 →
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("已送达") && !result.message.includes("未发出"),
+			result.message.includes("body was delivered") && !result.message.includes("was not sent"),
 			`这条正文确实投出去了，文案不能说「未发出」：${result.message}`,
 		).toBeTruthy();
 		expect(
@@ -590,7 +590,7 @@ it("task-ledger-persist/I6b-锁内改派：reload 看到的旧派活人不作数
 			expectDefined(
 				doneInserts[0],
 				"前置：doneInserts[0] 必须存在",
-			).text.includes("提交验收"),
+			).text.includes("submitted for acceptance"),
 			`登记成功时 header 仍要宣称「提交验收」：${expectDefined(doneInserts[0], "前置：doneInserts[0] 必须存在").text}`,
 		).toBeTruthy();
 		expect(

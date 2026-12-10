@@ -400,7 +400,7 @@ it("task-model/task-tree-and-title：三级任务树自动继承、显式 parent
 			} catch (err) {
 				crossErr = (err as Error).message;
 			}
-			expect(crossErr.includes("不属于你名下"), `主管不得把子任务挂在非本人名下的父任务下：${crossErr}`).toBeTruthy();
+			expect(crossErr.includes("is not one of your tasks"), `主管不得把子任务挂在非本人名下的父任务下：${crossErr}`).toBeTruthy();
 
 			// 7) 结单后 history 与 metrics 均保留 title / parentTaskId / rootTaskId
 			await rt.settlePending(3000);
@@ -442,7 +442,7 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 			} catch (error) {
 				bossErr = (error as Error).message;
 			}
-			expect(/多个活跃父任务/.test(bossErr), `boss 多活跃根单应拒绝歧义，实际：${JSON.stringify(bossErr)}`).toBeTruthy();
+			expect(/Found multiple active parent tasks/.test(bossErr), `boss 多活跃根单应拒绝歧义，实际：${JSON.stringify(bossErr)}`).toBeTruthy();
 			expect(bossErr.includes(rootA.taskId) && bossErr.includes(rootB.taskId), `歧义报错应列出两个候选：${bossErr}`).toBeTruthy();
 			expect([...readTaskLedger(paths).keys()].sort().join("|"), "歧义拒绝不得写任务账本").toBe(ledgerBeforeBoss);
 			expect(rt.pending.size, "歧义拒绝不得留下 pending 回合").toBe(pendingBeforeBoss);
@@ -464,7 +464,7 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 			} catch (error) {
 				managerErr = (error as Error).message;
 			}
-			expect(/多个活跃父任务/.test(managerErr), `manager 多活跃父单应拒绝歧义，实际：${JSON.stringify(managerErr)}`).toBeTruthy();
+			expect(/Found multiple active parent tasks/.test(managerErr), `manager 多活跃父单应拒绝歧义，实际：${JSON.stringify(managerErr)}`).toBeTruthy();
 			expect(managerErr.includes(parentA.taskId) && managerErr.includes(parentB.taskId), `歧义报错应列出两个候选：${managerErr}`).toBeTruthy();
 			expect([...readTaskLedger(paths).keys()].sort().join("|") === ledgerBeforeManager && rt.pending.size === pendingBeforeManager, "manager 歧义拒绝不得写账本或 pending").toBeTruthy();
 			expect(rt.worktreeList().length, "manager 歧义拒绝不得分配 worktree").toBe(worktreesBeforeManager);
@@ -483,12 +483,12 @@ it("task-model/parent-default-ambiguity：多活跃父单必须显式指定，�
 			expect(lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]]), "a1").parentTaskId, "显式指定应越过活跃歧义按旧父链挂接").toBe("a1");
 			await assertRejects(
 				async () => lineage(new Map([["a1", row("a1", "active", 1)], ["a2", row("a2", "active", 2)]]), undefined),
-				/多个活跃父任务/,
+				/Found multiple active parent tasks/,
 				"两个活跃候选不得静默选最新（含旧父链模式）",
 			);
 			await assertRejects(
 				async () => lineage(new Map([["q1", row("q1", "queued", 1)], ["q2", row("q2", "queued", 2)]]), undefined),
-				/多个排队父任务/,
+				/multiple queued parent tasks/,
 				"没有活跃父单时多个排队候选也不得静默选最新",
 			);
 		} finally {
@@ -610,7 +610,7 @@ it("task-model/rework-task-decoupled：talk 纯净化绝不误激活单条 pendi
 		const bossTool = createReworkTaskTool(() => rt as unknown as StewardRuntime);
 		expect(bossTool.exposure, "boss rework_task 须声明 model-only").toBe("model-only");
 		const rootRefused = await callTool(bossTool, "rw-root", { taskId: bossRoot.taskId, text: "重做" });
-		expect(rootRefused.isError && (textOf(rootRefused)).includes("根任务"), `不得对 boss 根任务调 rework_task：${JSON.stringify(rootRefused)}`).toBeTruthy();
+		expect(rootRefused.isError && (textOf(rootRefused)).includes("is the boss root task"), `不得对 boss 根任务调 rework_task：${JSON.stringify(rootRefused)}`).toBeTruthy();
 
 		const rwRes = await callTool(bossTool, "rw-1", { taskId: t1.taskId, text: "补齐空数组边界单测" });
 		expect(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task 应成功打回：${JSON.stringify(rwRes)}`).toBeTruthy();
@@ -729,7 +729,7 @@ it("task-model/two-phase-finish：finishTask 先中止回合再删活账本（aw
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			sawLiveRowDuringAbort = readTaskLedger(paths).has(created.taskId);
 			const dup = await rt.finishTask("boss", created.taskId, { outcome: "cancelled" });
-			reentryRefused = !dup.ok && dup.message.includes("正在结单中");
+			reentryRefused = !dup.ok && dup.message.includes("is being settled");
 			allowAbortDone.resolve();
 
 			const done = await finishing;
@@ -798,7 +798,7 @@ it("task-model/ancestry-guard：超窗/压缩后/账本读失败恢复三类场�
 	};
 	const assertBlocked = async (rt: TestRuntime, m1: TalkResult, c: TalkResult, scene: string): Promise<void> => {
 		const fin = await rt.finishTask("boss", m1.taskId, { outcome: "done", summary: "顶层单收口" });
-		expect(!fin.ok && fin.message.includes("未结子工单"), `${scene}：孙单仍在途时顶层单必须被拦住：${JSON.stringify(fin)}`).toBeTruthy();
+		expect(!fin.ok && fin.message.includes("unsettled child task"), `${scene}：孙单仍在途时顶层单必须被拦住：${JSON.stringify(fin)}`).toBeTruthy();
 		expect(rt.assignedTasks.has(c.taskId), `${scene}：拦结单后孙单必须仍在活账本里`).toBeTruthy();
 	};
 	// 场景 1：历史 520 条（未达 600 压缩阈值），中间父单被挤出最近 500 条读取窗口
@@ -881,7 +881,7 @@ it("task-model/ancestry-guard-readfail：历史读失败不得放行结单、roo
 			writeFileSync(join(a.paths.taskHistory, "sentinel"), "x");
 			const fin = await a.rt.finishTask("boss", m1.taskId, { outcome: "done", summary: "顶层单收口" });
 			expect(!fin.ok, `历史读失败时结单必须被拒绝：${JSON.stringify(fin)}`).toBeTruthy();
-			expect(String(fin.message).includes("任务历史"), `读失败回执必须点明历史读取问题：${fin.message}`).toBeTruthy();
+			expect(String(fin.message).includes("task history"), `读失败回执必须点明历史读取问题：${fin.message}`).toBeTruthy();
 			expect(a.rt.assignedTasks.has(c.taskId), "读失败被拦后孙单必须仍在活账本里（不得误判结清）").toBeTruthy();
 		} finally {
 			a.rt.stop();
@@ -963,7 +963,7 @@ it("task-model/task-lineage-history-all：>200 条历史时显式挂旧父单成
 				} catch (err) {
 					crossErr = (err as Error).message;
 				}
-				expect(crossErr.includes("不属于你名下"), `跨人父单仍必须被拒：${crossErr}`).toBeTruthy();
+				expect(crossErr.includes("is not one of your tasks"), `跨人父单仍必须被拒：${crossErr}`).toBeTruthy();
 			} finally {
 				await rt.stopAndWait();
 				rt.stop();

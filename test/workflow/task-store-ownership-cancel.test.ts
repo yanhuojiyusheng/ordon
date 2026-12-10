@@ -512,7 +512,7 @@ it("task-ledger-persist/E24-执行期改派：开跑前发现盘上已改派 →
 				taskId,
 			) &&
 				expectDefined(warnings[0], "前置：warnings[0] 必须存在").includes(
-					"改派",
+					"reassigned",
 				),
 			`告警必须带任务 id 与原因：${warnings[0]}`,
 		).toBeTruthy();
@@ -796,7 +796,7 @@ it("task-ledger-persist/E26-返工权威读失败（账本坏了）：fail close
 			`账本读失败必须显式失败：${JSON.stringify(talk)}`,
 		).toBeTruthy();
 		expect(
-			talk.message.includes("未发出"),
+			talk.message.includes("was not sent"),
 			`文案必须说「未发出」：${talk.message}`,
 		).toBeTruthy();
 		expect(

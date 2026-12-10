@@ -1136,8 +1136,8 @@ it("子部门部长越级 report：要求 critical+reason 才可直达 boss 并�
 				reason: "父部长失联且存在数据损坏风险",
 			});
 			expect(bossMsgs.length === 1 && bossMsgs[0]?.urgent === "steer", `子部门部长紧急越级应立即 steer 送达 boss：${JSON.stringify(bossMsgs)}`).toBeTruthy();
-			expect(bossMsgs[0]?.text.includes("越级上报") && bossMsgs[0]?.text.includes("父部长失联"), `boss 消息应含越级标注与原因：${bossMsgs[0]?.text}`).toBeTruthy();
-			expect(inserts.some((x) => x.who === "l1" && x.text.includes("抄送") && x.text.includes("缓存写盘校验失败")), `应抄送在岗父部长 l1：${JSON.stringify(inserts)}`).toBeTruthy();
+			expect(bossMsgs[0]?.text.includes("critical escalation") && bossMsgs[0]?.text.includes("父部长失联"), `boss 消息应含越级标注与原因：${bossMsgs[0]?.text}`).toBeTruthy();
+			expect(inserts.some((x) => x.who === "l1" && x.text.includes("[cc") && x.text.includes("缓存写盘校验失败")), `应抄送在岗父部长 l1：${JSON.stringify(inserts)}`).toBeTruthy();
 
 			// 缺 reason/critical 时运行时兜底不越级，仍路由给父部长
 			bossMsgs.length = 0;

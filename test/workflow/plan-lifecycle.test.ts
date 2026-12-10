@@ -59,7 +59,7 @@ it("M4：先校验再落盘 —— 非法 plan 输入不污染账本，合法 pl
 				{ title: "步骤二", status: "pending" },
 			],
 		});
-		expect(!noRoot.ok && /没有激活的根任务/.test(noRoot.message), `无根任务时应拒绝：${JSON.stringify(noRoot)}`).toBeTruthy();
+		expect(!noRoot.ok && /No active root task/.test(noRoot.message), `无根任务时应拒绝：${JSON.stringify(noRoot)}`).toBeTruthy();
 
 		const rootTask = await runtime.createTask("boss", "重构计划系统", undefined, undefined, {
 			files: ["src/workflow/task-plan.ts"],
@@ -282,7 +282,7 @@ it("真实扩展钩子：Boss create_task + plan + update_task + reload 后完�
 		expect(!planned.isError && planned.content[0]?.text === "Plan updated", `plan 工具应返回零 Token 常量回执：${JSON.stringify(planned)}`).toBeTruthy();
 
 		const patched = await updateTaskTool.execute("u1", { taskId: rootId, goal: "完成登录改造 v2（支持 SSO）" }, undefined, undefined, ctx);
-		expect(!patched.isError && /已更新(?:根)?任务/.test(patched.content[0]?.text ?? ""), `update_task 应成功修订根任务：${JSON.stringify(patched)}`).toBeTruthy();
+		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_task 应成功修订根任务：${JSON.stringify(patched)}`).toBeTruthy();
 
 		// 触发 session reload：根任务与步骤树均不丢失
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
@@ -494,7 +494,7 @@ it("真实扩展钩子：create_task → 重载 → update_task 只改 goal，�
 			undefined,
 			ctx,
 		);
-		expect(!updated.isError && /已更新/.test(updated.content[0]?.text ?? ""), `update_task 应成功：${JSON.stringify(updated)}`).toBeTruthy();
+		expect(!updated.isError && /updated/.test(updated.content[0]?.text ?? ""), `update_task 应成功：${JSON.stringify(updated)}`).toBeTruthy();
 		const merged = ledgerRecord(rootId);
 		expect(merged.text.startsWith("迁移导出流水线 v2\n"), `只改 goal：\n${merged.text}`).toBeTruthy();
 		expect(JSON.stringify(merged.brief?.files), `文件名含「逗号+空格」不得被拆：${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));

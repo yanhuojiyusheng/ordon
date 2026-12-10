@@ -419,7 +419,7 @@ it("task-ledger-persist/E18-竞态二(投递前取消)：激活到 insert 之间
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("未发出"),
+			result.message.includes("was not sent"),
 			`失败文案必须写清未发出：${result.message}`,
 		).toBeTruthy();
 		// 取消本身会通知成员（`[steward] 任务 … 已由 boss 取消`），那条是取消的合法副作用；
@@ -524,7 +524,7 @@ it("task-ledger-persist/E19-竞态二(投递中取消)：insert 已开始、还�
 		).toBeTruthy();
 		// 三态里的第二态：正文已经交出去了，文案必须说「已送达」，不许说「未发出」。
 		expect(
-			result.message.includes("已送达") && !result.message.includes("未发出"),
+			result.message.includes("body was delivered") && !result.message.includes("was not sent"),
 			`已投出后被取消，文案不能说「未发出」：${result.message}`,
 		).toBeTruthy();
 		expect(!rt.pending.has(taskId), "取消后不得把 pending 挂回来").toBeTruthy();
@@ -601,8 +601,8 @@ it("task-ledger-persist/E22-join(R3 steer) 的 insert 也要复核：投递中�
 		).toBeTruthy();
 		expect(
 			result.message.includes(taskId) &&
-				result.message.includes("已送达") &&
-				!result.message.includes("未发出"),
+				result.message.includes("body was delivered") &&
+				!result.message.includes("was not sent"),
 			`join 的路上正文已经交出去了，文案必须说「已送达」：${result.message}`,
 		).toBeTruthy();
 		expect(!rt.pending.has(taskId), "取消后不得把 pending 挂回来").toBeTruthy();
@@ -965,11 +965,11 @@ it("task-ledger-persist/E23-join(R3 steer) 的 insert 抛错：必须显式报�
 			`失败文案必须带 taskId：${talk.message}`,
 		).toBeTruthy();
 		expect(
-			talk.message.includes("未发出"),
+			talk.message.includes("was not sent"),
 			`失败文案必须说「未发出」：${talk.message}`,
 		).toBeTruthy();
 		expect(
-			!talk.message.includes("已送达"),
+			!talk.message.includes("body was delivered"),
 			`没投出去就不许说「已送达」：${talk.message}`,
 		).toBeTruthy();
 		expect(

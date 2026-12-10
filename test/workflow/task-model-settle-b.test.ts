@@ -170,7 +170,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			const accepted = await rt.finishTask("boss", task.taskId, { outcome: "done", summary: "验收通过" });
 			expect(accepted.ok, `④ 验收应成功：${JSON.stringify(accepted)}`).toBeTruthy();
 			const body = reportBody(task);
-			const expected = `${DELIVERY}\n\n[验收结单 · boss] 验收通过`;
+			const expected = `${DELIVERY}\n\n[accept & settle · boss] 验收通过`;
 			console.log(`[④ done 验收 ## Result] ${JSON.stringify(resultSection(body))}`);
 			expect(resultSection(body), `④ done 验收的 ## Result 必须与改前逐字相同，实际 ${JSON.stringify(resultSection(body))}`).toBe(expected);
 			expect(!body.includes("## Warnings"), "④ done 验收不得新增 ## Warnings 段").toBeTruthy();
@@ -200,7 +200,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			expect(accepted.ok, `⑤ 验收应成功：${JSON.stringify(accepted)}`).toBeTruthy();
 			const body = reportBody(task);
 			console.log(`[⑤ 无正文验收 ## Result] ${JSON.stringify(resultSection(body))}`);
-			expect(resultSection(body), `⑤ 兜底串必须逐字不变，实际 ${JSON.stringify(resultSection(body))}`).toBe("任务已由上级验收结单。");
+			expect(resultSection(body), `⑤ 兜底串必须逐字不变，实际 ${JSON.stringify(resultSection(body))}`).toBe("The task was accepted and settled by the assigner.");
 			rt.stop();
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -215,7 +215,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			const task = await rt.createTask("w1", "改 release 脚本");
 			await rt.settlePending(2000);
 			const rec = rt.assignedTasks.get(task.taskId);
-			expect(rec?.lastReportText === "失败：boom" && rec.reportedDone !== true, `⑥ 前置：账本应是失败文案且未确认交付：${JSON.stringify(rec)}`).toBeTruthy();
+			expect(rec?.lastReportText === "Failed: boom" && rec.reportedDone !== true, `⑥ 前置：账本应是失败文案且未确认交付：${JSON.stringify(rec)}`).toBeTruthy();
 			rmSync(task.reportPath, { force: true });
 			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled" });
 			expect(cancelled.ok, `⑥ 取消应成功：${JSON.stringify(cancelled)}`).toBeTruthy();

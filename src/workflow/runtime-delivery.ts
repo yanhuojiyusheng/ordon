@@ -7,6 +7,7 @@ import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectC
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
 import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
+import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
 import { clipText } from "./report.js";
 import {
@@ -31,6 +32,14 @@ import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
 
 /** 回执实际去向：`delivered`=已交会话或已入缓冲，`handover`=收件人不可投递、已落部门交接簿，`unroutable`=连交接簿都写不进。 */
 export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
+
+/**
+ * 模型侧回执文案：runtime 组织调整/worktree 收口函数的返回值可能带 `messageZh`（人侧中文原文），
+ * 进工具 `execute()` 前必须先剥离，否则模型上下文会出现中英双份回执。
+ */
+function modelText(result: { message: string } & MessageZh): string {
+	return stripMessageZh(result).message;
+}
 
 interface ReceiptMeta {
 	from?: string;
@@ -259,7 +268,7 @@ export class DeliveryController {
 		if (this.host.isPaused) {
 			return {
 				allowed: false,
-				reason: "团队当前已暂停，无需 wait。需要继续工作时请调用 resume 或 /steward resume。",
+				reason: "The team is paused; no need to wait. Call resume (or /steward resume) to continue work.",
 			};
 		}
 		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
@@ -272,8 +281,8 @@ export class DeliveryController {
 				return {
 					allowed: false,
 					reason: stillInFlight
-						? "指定的任务仍在途，但并非由你派出、不在你的等待范围内，无需 wait。请等待自己派出的任务，或直接结束本轮。"
-						: "指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。",
+						? "The given task is still in flight but was not dispatched by you, so it is outside your wait scope; no need to wait. Wait for tasks you dispatched, or end this turn."
+						: "The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.",
 				};
 			}
 			return { allowed: true };
@@ -289,12 +298,12 @@ export class DeliveryController {
 		if (pendingReview.length > 0) {
 			return {
 				allowed: false,
-				reason: `当前没有在途或运行中的成员任务，无需 wait（仍有 ${pendingReview.length} 条待验收工单：${pendingReview.join("、")}）。请直接验收结单、继续推进，或直接结束本轮。`,
+				reason: `No member task is in flight or running, so there is nothing to wait for (${pendingReview.length} task(s) await acceptance: ${pendingReview.join(", ")}). Accept/settle them, keep going, or end this turn.`,
 			};
 		}
 		return {
 			allowed: false,
-			reason: "当前没有发出的在途任务或运行中的成员，无需 wait。如需等待用户输入，直接回复并结束本轮即可。",
+			reason: "No dispatched in-flight task or running member exists, so there is nothing to wait for. To wait for user input, just reply and end this turn.",
 		};
 	}
 
@@ -326,7 +335,7 @@ export class DeliveryController {
 			let payload = released.text;
 			if (reason === "timeout" && released.remaining.length > 0) {
 				const progress = this.formatActiveProgress(owner, new Set(released.remaining));
-				if (progress) payload = `${payload}\n\n[仍在途进度]\n${progress}`;
+				if (progress) payload = `${payload}\n\n[IN-FLIGHT PROGRESS]\n${progress}`;
 			}
 			if (owner === "boss") {
 				this.deliverBossDirect(payload, false);
@@ -357,12 +366,12 @@ export class DeliveryController {
 				if (!rec?.plan || rec.plan.steps.length === 0) return "";
 				const counts = planCounts(rec.plan);
 				const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
-				return ` · 计划 ${counts.done}/${counts.total}${counts.current ? `「${counts.current}」` : ""}（${age}前更新）`;
+				return ` · plan ${counts.done}/${counts.total}${counts.current ? ` ("${counts.current}")` : ""} (updated ${age} ago)`;
 			})();
-			const tool = status?.currentToolName ? ` · 工具 ${status.currentToolName}` : "";
+			const tool = status?.currentToolName ? ` · tool ${status.currentToolName}` : "";
 			const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
-			const tail = preview ? ` · 最近：${preview}` : "";
-			lines.push(`- ${who} · ${taskId} · ${state} · 已耗时 ${elapsed}${planPart}${tool}${tail}`);
+			const tail = preview ? ` · latest: ${preview}` : "";
+			lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${planPart}${tool}${tail}`);
 		}
 		return lines.join("\n");
 	}
@@ -419,8 +428,8 @@ export class DeliveryController {
 		if (!member) return;
 		const task = status.taskId ? this.host.pending.get(status.taskId) : undefined;
 		const route = task ? (task.assigner ?? "boss") : upOf(this.host.team, member);
-		const taskLabel = status.taskId ? `（任务 ${status.taskId}）` : "";
-		const text = `成员 ${member.codename} 可能卡住了${taskLabel}：${status.note ?? "长时间没有进展"}。请检查任务是否仍在执行。`;
+		const taskLabel = status.taskId ? ` (task ${status.taskId})` : "";
+		const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
 		if (route === "boss") this.host.planState.pushStall(text);
 		// 先投递（或先落交接簿）再 emit：部长的在岗/可投递性就是这次投递的依赖，检查必须发生在宣告
 		// 「回执已出」之前；投递抛错只留一条可诊断告警（`noteUndelivered`），不再补一份同文交接。
@@ -434,9 +443,9 @@ export class DeliveryController {
 		});
 		const routeNote =
 			delivered === "handover"
-				? `（${route} 当前不可投递，已存入交接簿）`
+				? ` (${route} is temporarily not deliverable; the receipt was saved to the handover book)`
 				: delivered === "unroutable"
-					? "（回执无处可投，未写入交接簿）"
+					? " (the receipt has no route and was not written to the handover book)"
 					: "";
 		this.host.emitViz({
 			kind: "message",
@@ -685,7 +694,7 @@ export class DeliveryController {
 		// 「没关联工单」的既有形态不再有例外：done + taskId 一律要真登记，否则就是未登记。
 		const unregistered = isDone && Boolean(event.taskId) && registeredRecord === undefined;
 		const unregisteredNote = unregistered
-			? `\n[steward] 本回合交付未登记（reason=${unregisteredReason ?? "unknown"}），本次 report/done 未结算，正文仅为交付内容。`
+			? `\n[steward] The delivery of this turn was not registered (reason=${unregisteredReason ?? "unknown"}), so this report/done was not settled; the body is only the delivery content.`
 			: "";
 
 		const directToBoss = !dept || (sender.role === "manager" && !parentDept);
@@ -717,7 +726,7 @@ export class DeliveryController {
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
 		const doneHint = settled
-			? `\n\n[steward] 对方已提交验收，确认无误请调 finish_task({ taskId: "${event.taskId}" }) 结单；如需修改请调 rework_task({ taskId: "${event.taskId}", text }) 打回返工。`
+			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
 
 		if (shouldGoBoss) {
@@ -732,14 +741,14 @@ export class DeliveryController {
 				department: dept || undefined,
 				summary: event.text,
 			});
-			const criticalNote = criticalEscalate ? ` · 紧急越级原因：${event.reason!.trim()}` : "";
+			const criticalNote = criticalEscalate ? ` · critical escalation reason: ${event.reason!.trim()}` : "";
 			const header = isDone
 				? unregistered
-					? `[report/done from ${from}]${taskTag} (交付未登记 · 未结算${criticalNote})`
-					: `[report/done from ${from}]${taskTag} (提交验收给 boss${criticalNote})`
+					? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled${criticalNote})`
+					: `[report/done from ${from}]${taskTag} (submitted for acceptance to boss${criticalNote})`
 				: isProgress
-					? `[progress from ${from}]${taskTag} (${escalate ? "越级阶段进展" : "阶段进展"} · 仍在执行中${criticalNote})`
-					: `[reply from ${from}]${taskTag} (${escalate ? "越级上报" : "上报给 boss"}${criticalNote})`;
+					? `[progress from ${from}]${taskTag} (${escalate ? "escalated stage progress" : "stage progress"} · still running${criticalNote})`
+					: `[reply from ${from}]${taskTag} (${escalate ? "critical escalation" : "reported to boss"}${criticalNote})`;
 			if (!isProgress && !isDone) {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
@@ -756,7 +765,7 @@ export class DeliveryController {
 				const mgrName = upOf(this.host.team, sender);
 				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
 				if (mgr && !this.host.pausedTarget(mgr.name)) {
-					const ccText = `[抄送 · 紧急越级上报 from ${from}] (已越级上报 boss · 原因：${event.reason!.trim()})\n${event.text}`;
+					const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${event.reason!.trim()})\n${event.text}`;
 					void this.host.pool.insert(mgr.name, ccText).catch(() => {});
 				}
 			}
@@ -775,20 +784,20 @@ export class DeliveryController {
 			from: sender.name,
 			fromLabel: from,
 			to: recipient?.name ?? (targetDept ? `dept:${targetDept}` : "boss"),
-			toLabel: recipient?.codename ?? (targetDept ? `${targetDept}收件箱` : "boss"),
+			toLabel: recipient?.codename ?? (targetDept ? `${targetDept} inbox` : "boss"),
 			messageKind: "report",
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			department: targetDept || undefined,
 			summary: event.text,
 		});
-		const recipientLabel = recipient?.codename ?? (targetDept ? `「${targetDept}」部长` : "boss");
+		const recipientLabel = recipient?.codename ?? (targetDept ? `the department head of "${targetDept}"` : "boss");
 		const header = isDone
 			? unregistered
-				? `[report/done from ${from}]${taskTag} (交付未登记 · 未结算)`
-				: `[report/done from ${from}]${taskTag} (提交验收给 ${recipientLabel})`
+				? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled)`
+				: `[report/done from ${from}]${taskTag} (submitted for acceptance to ${recipientLabel})`
 			: isProgress
-				? `[progress from ${from}]${taskTag} (阶段进展给 ${recipientLabel} · 仍在执行中)`
-				: `[reply from ${from}]${taskTag} (上报给 ${recipientLabel})`;
+				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
+				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
 		const fullText = `${header}\n${event.text}${doneHint}${unregisteredNote}`;
 		const item = {
 			kind: "report" as const,
@@ -845,7 +854,7 @@ export class DeliveryController {
 	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const result = await this.host.sendTalk(actor.name, event.target, event.text, event.taskId);
 		return {
@@ -868,7 +877,7 @@ export class DeliveryController {
 	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const result = await this.host.reworkTask(actor.name, event.taskId, event.text);
 		return {
@@ -889,7 +898,7 @@ export class DeliveryController {
 	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const ids: string[] = [];
 		const seen = new Set<string>();
@@ -900,7 +909,7 @@ export class DeliveryController {
 			ids.push(clean);
 		}
 		if (ids.length === 0) {
-			return { ok: false, text: "finish_task 需要提供 taskId 或非空的 taskIds 列表" };
+			return { ok: false, text: "finish_task requires a taskId or a non-empty taskIds list" };
 		}
 		if (ids.length === 1) {
 			const result = await this.host.finishTask(actor.name, ids[0]!, {
@@ -950,7 +959,7 @@ export class DeliveryController {
 	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const sender = this.host.reload().members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const result = await this.host.updateTask(actor.name, event.taskId, {
 			...(event.title !== undefined ? { title: event.title } : {}),
@@ -961,7 +970,7 @@ export class DeliveryController {
 			...(event.verify !== undefined ? { verify: event.verify } : {}),
 		});
 		const warnBlock = result.ok && result.warnings?.length
-			? `\n[注意 · 文件边界重叠]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+			? `\n[NOTE · file boundary overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
 		return {
 			ok: result.ok,
@@ -995,7 +1004,7 @@ export class DeliveryController {
 			steps: event.steps,
 		});
 		if (!result.ok) {
-			void this.replyToManager(actor, `plan 同步未生效：${result.message}`);
+			void this.replyToManager(actor, `plan sync did not take effect: ${result.message}`);
 		}
 	}
 
@@ -1006,7 +1015,7 @@ export class DeliveryController {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const targetDept = event.department?.trim() || departmentOf(sender);
 		const isWrite = event.content !== undefined;
@@ -1023,14 +1032,14 @@ export class DeliveryController {
 			const path = this.host.writeDepartmentBoard(targetDept, event.content ?? "");
 			return {
 				ok: true,
-				text: `已更新「${targetDept}」部门看板（${path}），已同步本部门及直属子部门成员。`,
+				text: `Updated the "${targetDept}" department board (${path}); members of this department and its direct child departments were notified.`,
 				details: { department: targetDept, path },
 			};
 		}
 		const text = this.host.readDepartmentBoard(targetDept);
 		return {
 			ok: true,
-			text: text.trim() ? `「${targetDept}」部门看板：\n${text}` : `(「${targetDept}」部门看板为空)`,
+			text: text.trim() ? `"${targetDept}" department board:\n${text}` : `(the "${targetDept}" department board is empty)`,
 			details: { department: targetDept, length: text.length },
 		};
 	}
@@ -1048,7 +1057,7 @@ export class DeliveryController {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const baseVerdict = authorize(team, {
 			from: actor.name,
@@ -1066,7 +1075,7 @@ export class DeliveryController {
 				if (staleWarn) {
 					return {
 						ok: false,
-						text: `部门「${dept}」主分支目录已失联，释放旧目录占用失败（若当前会话正在运行请先结束本轮后重试 worktree init）：${staleWarn}`,
+						text: `The department main-branch directory of "${dept}" is gone and its old hold could not be released (if this session is still running, end the turn and retry worktree init): ${staleWarn}`,
 					};
 				}
 			}
@@ -1081,8 +1090,8 @@ export class DeliveryController {
 					});
 				}
 				const note = alreadyBound
-					? "\n当前会话已驻留在本部门工作树中，可直接在部门主分支内操作。"
-					: "\n部门主分支已就绪（同轮可立即向本部门 worker 派发隔离写单；你自身会话的写目录将在本轮结束后自动切入部门工作树）。";
+					? "\nThis session already resides in its department worktree; you can operate on the department main branch directly."
+					: "\nThe department main branch is ready (you can dispatch isolated write tasks to this department's workers right away; your own session's write directory switches into the department worktree automatically after this turn).";
 				return {
 					ok: true,
 					text: `${ensured.message}${note}`,
@@ -1094,7 +1103,7 @@ export class DeliveryController {
 				};
 			}
 			const bindWarn = await this.host.bindMemberWorktree(actor.name, ensured.record);
-			const note = bindWarn ? `\n[提示] ${bindWarn}` : "\n已将你的会话目录切入本部门工作树，可在部门主分支内直接操作。";
+			const note = bindWarn ? `\n[NOTE] ${bindWarn}` : "\nYour session directory was switched into the department worktree; you can operate on the department main branch directly.";
 			return {
 				ok: true,
 				text: `${ensured.message}${note}`,
@@ -1108,12 +1117,12 @@ export class DeliveryController {
 				return {
 					ok: false,
 					text: targetId
-						? `未找到工作树 ${targetId}`
-						: `「${dept}」部门尚未建立部门主分支，无需 sync（如需改代码请先调 worktree({ action: "init" })）。`,
+						? `worktree not found: ${targetId}`
+						: `Department "${dept}" has no main branch yet, so there is nothing to sync (call worktree({ action: "init" }) first if you need to write code).`,
 				};
 			}
 			if (!isDepartmentWorktree(deptWt) || deptWt.department !== dept) {
-				return { ok: false, text: `拒绝：worktree sync 只能同步你所在的「${dept}」部门主分支。` };
+				return { ok: false, text: `Refused: worktree sync can only sync the main branch of your own department "${dept}".` };
 			}
 			const synced = this.host.syncWorktree(deptWt.taskId);
 			return { ok: synced.ok, text: synced.message };
@@ -1132,19 +1141,19 @@ export class DeliveryController {
 				return false;
 			});
 			if (own.length === 0) {
-				return { ok: true, text: `你所在的「${dept}」部门及直属子部门当前没有隔离中的 worktree。`, details: { count: 0 } };
+				return { ok: true, text: `Your department "${dept}" and its direct child departments currently have no isolated worktrees.`, details: { count: 0 } };
 			}
 			const lines = own.map((r) => {
 				const validity = inspectWorktreeValidity(r);
-				const tag = validity.valid ? `[有效：${validity.reason}]` : `[无效：${validity.reason}]`;
+				const tag = validity.valid ? `[valid: ${validity.reason}]` : `[invalid: ${validity.reason}]`;
 				const wtDept = this.host.resolveWorktreeDepartment(r);
-				const kindTag = isDepartmentWorktree(r) ? " [部门主分支]" : "";
+				const kindTag = isDepartmentWorktree(r) ? " [department main branch]" : "";
 				const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
-				return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${tag}  ${r.path}`;
+				return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${tag}  ${r.path}`;
 			});
 			return {
 				ok: true,
-				text: `「${dept}」部门隔离 worktree（共 ${own.length} 项）：\n${lines.join("\n")}`,
+				text: `Isolated worktrees of department "${dept}" (${own.length} total):\n${lines.join("\n")}`,
 				details: { count: own.length },
 			};
 		}
@@ -1158,15 +1167,15 @@ export class DeliveryController {
 				},
 				pruneOrphanBranches: false,
 			});
-			return { ok: result.ok, text: result.message };
+			return { ok: result.ok, text: modelText(result) };
 		}
 		const taskId = event.taskId?.trim();
 		if (!taskId) {
-			return { ok: false, text: `worktree ${event.action} 需要传入 taskId` };
+			return { ok: false, text: `worktree ${event.action} requires a taskId` };
 		}
 		const record = this.host.worktreeList().find((r) => r.taskId === taskId);
 		if (!record) {
-			return { ok: false, text: `任务 ${taskId} 没有隔离 checkout` };
+			return { ok: false, text: `Task ${taskId} has no isolated checkout` };
 		}
 		const wtDept = this.host.resolveWorktreeDepartment(record);
 		const targetVerdict = authorize(team, {
@@ -1190,34 +1199,34 @@ export class DeliveryController {
 			if (isDepartmentWorktree(record) && record.department === dept) {
 				return {
 					ok: false,
-					text: `拒绝：不能自行将本部门主分支 ${record.branch} 合入上级主分支；请保留现场并调 report(kind="done") 交由上级验收合并。`,
+					text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call report(kind="done") for the superior to accept and merge.`,
 				};
 			}
 			const deptWt = this.host.departmentWorktreeOf(dept);
 			if (!deptWt) {
 				return {
 					ok: false,
-					text: `拒绝：「${dept}」部门尚未建立部门主分支，无法在部门内合并 ${taskId}（若该任务基线为根主分支请交由上级合并）。`,
+					text: `Refused: department "${dept}" has no main branch yet, so ${taskId} cannot be merged inside the department (if its base is the root main branch, hand the merge to a superior).`,
 				};
 			}
 			if (record.base !== deptWt.branch) {
 				return {
 					ok: false,
-					text: `拒绝：${taskId} 的基线为 ${record.base || "未知"}，并非「${dept}」部门主分支 ${deptWt.branch}；为防止越权合并上级主分支已拒绝，请交由对应基线负责人合并。`,
+					text: `Refused: the base of ${taskId} is ${record.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so it was refused — hand it to the owner of that base.`,
 				};
 			}
 			// 统一走安全入口：预检（下级依赖等）通过后才释放子部门部长的驻留，失败自动重绑。
 			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path, requester: actor.name });
-			return { ok: merged.ok, text: merged.message };
+			return { ok: merged.ok, text: modelText(merged) };
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
 			return {
 				ok: false,
-				text: `拒绝：不能在自身会话运行期间自行丢弃本部门主分支工作树 ${record.taskId}；如需清理请结束本部门任务并交由上级验收合并或 drop。`,
+				text: `Refused: you cannot drop your own department main-branch worktree ${record.taskId} while your session is running; to clean up, finish this department's tasks and hand acceptance/merge or drop to a superior.`,
 			};
 		}
 		const dropped = await this.host.settleWorktree(taskId, "drop");
-		return { ok: dropped.ok, text: dropped.message };
+		return { ok: dropped.ok, text: modelText(dropped) };
 	}
 
 	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
@@ -1232,7 +1241,7 @@ export class DeliveryController {
 		const team = this.host.reload();
 		const sender = team.members[actor.name];
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		const verdict = authorize(team, { from: actor.name, action: "dept" });
 		if (!verdict.ok) {
@@ -1242,7 +1251,7 @@ export class DeliveryController {
 			const deptName = (event.name ?? event.department ?? "").trim();
 			const manager = (event.manager ?? "").trim();
 			if (!deptName || !manager) {
-				return { ok: false, text: "dept create 需要提供子部门名 name 和部长 manager" };
+				return { ok: false, text: "dept create requires a child department name (name) and a manager" };
 			}
 			const result = await this.host.createDepartment(deptName, manager, {
 				parent: sender.department,
@@ -1255,15 +1264,15 @@ export class DeliveryController {
 			const targetDept = (event.department ?? event.name ?? "").trim();
 			const members = Array.isArray(event.members) ? event.members : [];
 			if (!targetDept || members.length === 0) {
-				return { ok: false, text: "dept move 需要提供目标部门 department 和成员列表 members" };
+				return { ok: false, text: "dept move requires a target department (department) and a member list (members)" };
 			}
 			const result = await this.host.moveMembers(targetDept, members, { actor: actor.name });
-			return { ok: result.ok, text: result.message, ...(result.moved ? { details: { moved: result.moved } } : {}) };
+			return { ok: result.ok, text: modelText(result), ...(result.moved ? { details: { moved: result.moved } } : {}) };
 		}
 		if (event.action === "dissolve") {
 			const targetDept = (event.department ?? event.name ?? "").trim();
 			if (!targetDept) {
-				return { ok: false, text: "dept dissolve 需要提供要解散的直属空子部门名 department" };
+				return { ok: false, text: "dept dissolve requires the name (department) of a direct empty child department" };
 			}
 			const result = await this.host.dissolveEmptyDepartment(targetDept, { actor: actor.name });
 			return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
@@ -1271,7 +1280,7 @@ export class DeliveryController {
 		const targetDept = (event.department ?? event.name ?? "").trim();
 		const manager = (event.manager ?? "").trim();
 		if (!targetDept || !manager) {
-			return { ok: false, text: "dept lead 需要提供直属子部门 department 和新部长 manager" };
+			return { ok: false, text: "dept lead requires a direct child department (department) and a new manager" };
 		}
 		const result = await this.host.appointManager(targetDept, manager, { actor: actor.name });
 		return { ok: result.ok, text: result.message, details: { department: targetDept } };
@@ -1287,7 +1296,7 @@ export class DeliveryController {
 			const out = await this.executeDelegate(actor, event);
 			if (!out.stale) await this.replyToManager(actor, out.text);
 		} catch (error) {
-			await this.replyToManager(actor, `请求未完成：${(error as Error).message}`);
+			await this.replyToManager(actor, `Request failed: ${(error as Error).message}`);
 		}
 	}
 
@@ -1298,12 +1307,12 @@ export class DeliveryController {
 	): Promise<MemberRpcReply & { stale?: boolean }> {
 		const manager = this.host.team.members[actor.name];
 		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "成员会话已失效或代次已过期", stale: true };
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
 		// `hire: []` 是显式的空雇佣请求，不是「没传 hire」：旧实现按 length 判空后落到建单分支，
 		// 会把一次空 hire + task 静默建成任务。这里在语义分派前拒绝，RPC 与单向事件两条入口一致。
 		if (event.hire !== undefined && event.hire.length === 0) {
-			return { ok: false, text: "拒绝：hire 不能是空数组；请至少指定一名成员，或去掉 hire 改用 target + task 建任务。" };
+			return { ok: false, text: "Refused: hire cannot be an empty array; name at least one member, or drop hire and use target + task instead." };
 		}
 		if (event.hire?.length) {
 			const department = manager.department;
@@ -1353,7 +1362,7 @@ export class DeliveryController {
 			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
 		if (event.readOnly && event.isolate) {
-			return { ok: false, text: "create_task 不能同时指定 readOnly: true 与 isolate: true（只读分析单不建隔离 worktree，请二选一）。" };
+			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
 		}
 		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate || event.readOnly
 			? {
@@ -1369,14 +1378,14 @@ export class DeliveryController {
 			: undefined;
 		const goal = event.goal ?? event.task;
 		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief);
-		const warn = result.warnings?.length ? `\n注意：${result.warnings.join("；")}` : "";
+		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask
-			? `\n提示：你名下正有 ${target.codename} 派出的任务 ${reverseTask.taskId}；若本次是为了向对方交卷，下次直接调 report({ taskId: "${reverseTask.taskId}", kind: "done", text }) 即可。`
+			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call report({ taskId: "${reverseTask.taskId}", kind: "done", text }) directly next time.`
 			: "";
 		return {
 			ok: true,
-			text: `已为 ${target.codename} 创建任务（task ${result.taskId}）；对方提交验收后请调用 finish_task 结单。${warn}${loopHint}`,
+			text: `Created a task for ${target.codename} (task ${result.taskId}); call finish_task to settle it once they submit for acceptance.${warn}${loopHint}`,
 			details: {
 				taskId: result.taskId,
 				target: result.target,
@@ -1427,7 +1436,7 @@ export class DeliveryController {
 				}
 			}
 		} catch (error) {
-			return { ok: false, text: `请求未完成：${(error as Error).message}` };
+			return { ok: false, text: `Request failed: ${(error as Error).message}` };
 		}
 	}
 

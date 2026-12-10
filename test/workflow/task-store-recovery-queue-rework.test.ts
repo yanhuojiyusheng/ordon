@@ -90,7 +90,7 @@ it("task-ledger-persist/D11-update_task 打回排队：成员在 B 的 worktree 
 			`排队行必须仍挂原 A 的 worktree：${JSON.stringify(rowA?.run?.reworkWorktree)}`,
 		).toBe(expectDefined(parked.wtA, "前置：parked 必须存在").path);
 		expect(
-			rowA?.run?.reworkPrompt?.includes("契约已更新"),
+			rowA?.run?.reworkPrompt?.includes("contract of task"),
 			`返工正文必须随排队行落盘（重启恢复的凭据）：${JSON.stringify(rowA?.run?.reworkPrompt)}`,
 		).toBe(true);
 		expect(
@@ -220,7 +220,7 @@ it("task-ledger-persist/D12-rework_task 排队 + 重启恢复：有 sessionId �
 			`rework_task 回执必须是 queued：${JSON.stringify(talk)}`,
 		).toBe("queued");
 		expect(
-			talk.message.includes("排队") && !talk.message.includes("active"),
+			talk.message.includes("queued") && !talk.message.includes("active"),
 			`rework_task 不得谎报 active：${talk.message}`,
 		).toBeTruthy();
 		const rowA = readTaskLedger(fixture.paths).get(aId);

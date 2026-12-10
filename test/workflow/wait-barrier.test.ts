@@ -988,7 +988,7 @@ it("盲区 A（策略 A1）：mode=any 等待时下属单被 stopWork 或他人 
 			f.bossMsgs.length === 1 &&
 				f.bossMsgs[0]!.delivery === "steer" &&
 				f.bossMsgs[0]!.text.includes(a.taskId) &&
-				f.bossMsgs[0]!.text.includes("仍有 1 项在途任务"),
+				f.bossMsgs[0]!.text.includes("1 task(s) of yours are still in flight"),
 			`策略 A1：mode=any 下任一任务被强停应立刻唤醒一次 boss 并提示剩余在途：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 
@@ -1011,7 +1011,7 @@ it("盲区 A（策略 A1）：mode=any 等待时下属单被 stopWork 或他人 
 			(item) => item.name === "m1" && item.text.includes(mTask.taskId),
 		);
 		expect(
-			m1Wakes.length === 1 && m1Wakes[0]!.text.includes("已停止/取消"),
+			m1Wakes.length === 1 && m1Wakes[0]!.text.includes("stopped/cancelled"),
 			`部长在 mode=any 等待时被他人取消任务，应立刻唤醒一次部长：${JSON.stringify(m1Wakes)}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -2010,7 +2010,7 @@ it("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单�
 			`卡死告警应把 w2 保留在在途列表：${text}`,
 		).toBeTruthy();
 		expect(
-			text.includes("可能卡住") && text.includes("A 已修好"),
+			text.includes("may be stuck") && text.includes("A 已修好"),
 			`聚合回执应同时含告警与已缓冲的 done：${text}`,
 		).toBeTruthy();
 	} finally {

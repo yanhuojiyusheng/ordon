@@ -167,7 +167,7 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 
 		const a = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser" });
 		expect(a.ok, `账本行已被删掉时 A 必须明确失败，不能二次成功：${JSON.stringify(a)}`).toBe(false);
-		expect(/已被另一个前台结单或取消/.test(a.message), `A 的失败文案应指明已被别人结单：${a.message}`).toBeTruthy();
+		expect(/already settled or cancelled by another front-end/.test(a.message), `A 的失败文案应指明已被别人结单：${a.message}`).toBeTruthy();
 		const rows = readTaskHistory(paths).filter((r) => r.taskId === taskId);
 		expect(rows.length === 1 && rows[0]!.summary === "B winner", `历史必须恰一条且属 B：${JSON.stringify(rows.map((r) => r.summary))}`).toBeTruthy();
 		expect(!existsSync(reportPath), "A 不得替 B 写报告：窗口内报告缺失也不能补一份 loser 报告").toBeTruthy();
@@ -175,7 +175,7 @@ it("task-model/finish-race-claim：账本行已被另一前台删掉、报告尚
 		// 窗口的另一种切片：报告已由 B 落盘、账本行已删。此时 A 同样不能成功 —— 也不能靠「报告在不在」判抢功。
 		writeFileSync(reportPath, "# 报告由 B 写出\n\nB winner\n", "utf8");
 		const a2 = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser 2" });
-		expect(a2.ok === false && /已被另一个前台结单或取消/.test(a2.message), `报告已在盘上时 A 也必须明确失败：${JSON.stringify(a2)}`).toBeTruthy();
+		expect(a2.ok === false && /already settled or cancelled by another front-end/.test(a2.message), `报告已在盘上时 A 也必须明确失败：${JSON.stringify(a2)}`).toBeTruthy();
 		const rows2 = readTaskHistory(paths).filter((r) => r.taskId === taskId);
 		expect(rows2.length === 1 && rows2[0]!.summary === "B winner", `A 的第二次尝试也不得写历史：${JSON.stringify(rows2.map((r) => r.summary))}`).toBeTruthy();
 

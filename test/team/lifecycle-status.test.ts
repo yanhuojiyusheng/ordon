@@ -872,7 +872,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 			const result = await rt.finishTask("boss", task.taskId, { outcome, summary: "退出窗口结单" });
 			console.log(`[closing-finish ${outcome}] ok=${result.ok} ledger=${JSON.stringify(ledgerRows())} report=${existsSync(task.reportPath)} reports=${JSON.stringify(reports())}`);
 			expect(!result.ok, `closing 期结单不得对外回成功（账本没落盘）：${JSON.stringify(result)}`).toBeTruthy();
-			expect(result.message.includes("退出") || result.message.includes("未落盘"), `回执要明说退出期未落盘：${result.message}`).toBeTruthy();
+			expect(result.message.includes("shutting down") || result.message.includes("not written"), `回执要明说退出期未落盘：${result.message}`).toBeTruthy();
 			expect(ledgerRows().includes(task.taskId), `closing 期结单不得改变盘上账本：${JSON.stringify(ledgerRows())}`).toBeTruthy();
 			expect(!existsSync(task.reportPath), `closing 期结单不得落盘终版报告：${task.reportPath}`).toBeTruthy();
 			expect(JSON.stringify(reports()), `closing 期结单不得在报告目录留残留：${JSON.stringify(beforeReports)} → ${JSON.stringify(reports())}`).toBe(JSON.stringify(beforeReports));

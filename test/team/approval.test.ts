@@ -58,7 +58,7 @@ it("门禁：空团队待审批或仍有下属工单未结清时，Boss 根任�
 	await runtime.hire([{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
 	expect(runtime.pendingApproval(), "空团队首次雇佣应进入待审批").toBeTruthy();
 	const whilePending = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
-	expect(!whilePending.ok && /用户批准|审批/.test(whilePending.message), `待审批期间不能结掉根任务：${whilePending.message}`).toBeTruthy();
+	expect(!whilePending.ok && /user approval/.test(whilePending.message), `待审批期间不能结掉根任务：${whilePending.message}`).toBeTruthy();
 	await runtime.approveHire();
 	const closed = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
 	expect(closed.ok, `审批完成且无未结子单后应能结掉根任务：${closed.message}`).toBeTruthy();

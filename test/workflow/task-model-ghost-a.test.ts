@@ -52,7 +52,7 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 		const before = ledger().map((task) => task.taskId);
 		const vizBefore = viz.filter((event) => event.kind === "message" && event.messageKind === "assign").length;
 		// 硬断言：第二轮校验拒绝必须 reject 到调用方，绝不 return 成功形状。
-		await assertRejects(() => rt.insert("w1", "改 B", { taskId: ghostId }), /还有暂停的任务/);
+		await assertRejects(() => rt.insert("w1", "改 B", { taskId: ghostId }), /still has a paused task/);
 		expect(asked, `注入应恰好被调用两次（预检 + 校验）：${asked}`).toBe(2);
 
 		// (a) 账本零新增
@@ -66,7 +66,7 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 		expect(worktrees().length, `不得为被拒的工单新建 worktree：${JSON.stringify(wtBefore)} -> ${JSON.stringify(worktrees())}`).toBe(wtBefore.length);
 		// (d) 超长正文文件不存在（被拒的正文不落盘）
 		const longBody = `改 B 超长正文 ${"x".repeat(2000)}`;
-		await assertRejects(() => rt.insert("w1", longBody, { taskId: ghostId }), /还有暂停的任务/);
+		await assertRejects(() => rt.insert("w1", longBody, { taskId: ghostId }), /still has a paused task/);
 		expect(!existsSync(join(paths.root, "tasks", `${ghostId}.md`)), `被拒派活不得留下正文文件：tasks/${ghostId}.md`).toBeTruthy();
 		// (e) 没有 assign 型 viz 事件
 		expect(viz.filter((event) => event.kind === "message" && event.messageKind === "assign" && event.taskId === ghostId).length, `被拒派活不得发出 assign 事件：${JSON.stringify(viz.filter((event) => event.kind === "message" && event.taskId === ghostId))}`).toBe(0);
@@ -110,7 +110,7 @@ it("task-model/r1-ghost-async-rollback：第二轮校验拒绝时 insert 必须�
 			"utf8",
 		);
 		rt.reload();
-		await assertRejects(() => rt.insert("w1", "改 D", { taskId: dup }), new RegExp(`任务 ${dup} 已存在`));
+		await assertRejects(() => rt.insert("w1", "改 D", { taskId: dup }), new RegExp(`Task ${dup} already exists`));
 		expect(ledger().filter((task) => task.taskId === dup).length, `已进 tasks.json 的工单必须保留且不重复：${dup}`).toBe(1);
 		expect(ledger().some((task) => task.taskId === ok.taskId), "回滚不得误删别的在跑工单").toBeTruthy();
 

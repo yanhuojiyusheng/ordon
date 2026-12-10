@@ -279,7 +279,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		holdTurn2.resolve();
 		await rt.settlePending(3000);
 		const plain = rt.assignedTasks.get(t2.taskId);
-		expect(plain?.lastReportText, `纯失败应写失败文案，实际 ${JSON.stringify(plain?.lastReportText)}`).toBe("失败：rack rack-1 exited (code=7, signal=null)");
+		expect(plain?.lastReportText, `纯失败应写失败文案，实际 ${JSON.stringify(plain?.lastReportText)}`).toBe("Failed: rack rack-1 exited (code=7, signal=null)");
 		expect(plain?.reportedDone, "纯失败不应被记成已交卷").not.toBe(true);
 		const plainBody = readFileSync(t2.reportPath, "utf8");
 		expect(plainBody.includes("## Result\n\nerror: rack rack-1 exited (code=7, signal=null)"), `纯失败报告应保持旧 error 格式：\n${plainBody}`).toBeTruthy();
@@ -291,7 +291,7 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		expect(plainFin.ok, `纯失败工单也应能验收结单：${JSON.stringify(plainFin)}`).toBeTruthy();
 		const plainFinalBody = readFileSync(t2.reportPath, "utf8");
 		expect(plainFinalBody.includes("- status: done"), `结单后应标 done：\n${plainFinalBody}`).toBeTruthy();
-		expect(plainFinalBody.includes("失败：rack rack-1 exited (code=7, signal=null)"), `结单报告应保留失败文案：\n${plainFinalBody}`).toBeTruthy();
+		expect(plainFinalBody.includes("Failed: rack rack-1 exited (code=7, signal=null)"), `结单报告应保留失败文案：\n${plainFinalBody}`).toBeTruthy();
 		expect(!plainFinalBody.includes("## Warnings"), `没交过正式正文的工单结单时不得新增 Warnings：\n${plainFinalBody}`).toBeTruthy();
 
 		// ---- 取消路径守门：不许把取消总结从原 `## Result` 路径挪走 ----

@@ -177,7 +177,7 @@ it("回执路由：manager 派出的活完工后回执进主管会话，不进 b
 		expect(runtime.memberContextOf("w1").state.includes("改 README"), "成员状态块应带上主管派活原文").toBeTruthy();
 		runtime.tracker.tick(checkAt);
 		runtime.tracker.tick(checkAt + 5_000);
-		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("可能卡住") && r.text.includes(taskId));
+		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("may be stuck") && r.text.includes(taskId));
 		expect(alerts.length, "卡住时应只发一条能唤醒派活主管的消息").toBe(1);
 	} finally {
 		completion.resolve({ status: "done", text: "改完了，diff 一行" });
@@ -186,7 +186,7 @@ it("回执路由：manager 派出的活完工后回执进主管会话，不进 b
 	expect(toBoss.length, `manager 派的活不该直报 boss：${JSON.stringify(toBoss)}`).toBe(0);
 	const receipt = toMember.find((r) => r.name === "m1" && r.text.startsWith("[reply from 阿一]"));
 	expect(receipt, `回执应进主管会话：${JSON.stringify(toMember)}`).toBeTruthy();
-	expect(/汇总后上报 boss/.test(dev<{ text: string }>(receipt).text), "回执头行要提醒主管汇总上报；不越过它").toBeTruthy();
+	expect(/summarize and report to boss/.test(dev<{ text: string }>(receipt).text), "回执头行要提醒主管汇总上报；不越过它").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

@@ -132,7 +132,7 @@ it("汇聚等待：失败告警与到期立即刷出已缓冲回执，不丢消�
 		const flushed = runtime.releaseWaitBarrier("boss", "timeout", true);
 		expect(flushed.delivered && flushed.remaining.includes(t4.taskId), `到期应刷出缓冲并列出在途任务：${JSON.stringify(flushed)}`).toBeTruthy();
 		expect(delivered.length === 1 && delivered[0]?.text.includes(t3.taskId) && delivered[0]?.text.includes(t4.taskId), `到期消息应包含已收与在途：${delivered[0]?.text}`).toBeTruthy();
-		expect(delivered[0]?.text.includes("Handle/verify what has arrived first") && delivered[0]?.text.includes("[仍在途进度]"), `部分收齐到期时应提示先处理已收到的部分并附仍在途进度：${delivered[0]?.text}`).toBeTruthy();
+		expect(delivered[0]?.text.includes("Handle/verify what has arrived first") && delivered[0]?.text.includes("still in flight"), `部分收齐到期时应提示先处理已收到的部分并附仍在途进度：${delivered[0]?.text}`).toBeTruthy();
 		gates.get("w2").resolve();
 		await runtime.settlePending(2000);
 		expect(delivered.length === 2 && delivered[1]?.text.includes("w2 晚到完工"), "屏障解除后晚到回执照常投递").toBeTruthy();
@@ -257,12 +257,12 @@ it("流水线等待与阶段进展：wait 默认 mode=any 不隐式汇聚，repo
 		emit("w2", { kind: "report", generation: 1, text: "已改完核心逻辑，开始跑单测", escalate: false, reportKind: "progress" });
 		emit("w2", { kind: "report", generation: 1, text: "需要确认接口兼容策略", escalate: false, reportKind: "blocker" });
 		expect(toBoss.length, `应投递两条给 boss，实际 ${toBoss.length}`).toBe(2);
-		expect(toBoss[0]?.delivery === "queue" && toBoss[0]?.text.includes("[progress from 阿二]") && toBoss[0]?.text.includes("仍在执行中"), `阶段进展应走 queue 并带 progress 头：${JSON.stringify(toBoss[0])}`).toBeTruthy();
+		expect(toBoss[0]?.delivery === "queue" && toBoss[0]?.text.includes("[progress from 阿二]") && toBoss[0]?.text.includes("still running"), `阶段进展应走 queue 并带 progress 头：${JSON.stringify(toBoss[0])}`).toBeTruthy();
 		expect(toBoss[1]?.delivery === "steer" && toBoss[1]?.text.includes("[reply from 阿二]"), `阻塞汇报应走 steer：${JSON.stringify(toBoss[1])}`).toBeTruthy();
 
 		// 部门成员发 progress -> 直接送给主管，且不打破主管已开启的汇聚屏障。
 		emit("w1", { kind: "report", generation: 1, text: "调研完成，准备改 auth.ts", escalate: false, reportKind: "progress" });
-		expect(toManager.length === 1 && toManager[0]?.name === "m1" && toManager[0]?.text.includes("[progress from 阿一]") && toManager[0]?.text.includes("仍在执行中"), `部门成员阶段进展应送达主管：${JSON.stringify(toManager)}`).toBeTruthy();
+		expect(toManager.length === 1 && toManager[0]?.name === "m1" && toManager[0]?.text.includes("[progress from 阿一]") && toManager[0]?.text.includes("still running"), `部门成员阶段进展应送达主管：${JSON.stringify(toManager)}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -306,7 +306,7 @@ it("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在�
 		emit("w2", { kind: "tool_start", tool: "bash", generation: 1 });
 
 		const bossSnapshot = runtime.formatActiveProgress("boss");
-		expect(bossSnapshot.includes(r2.taskId) && bossSnapshot.includes("阿二(w2)") && bossSnapshot.includes("工具 bash") && !bossSnapshot.includes(r1.taskId), `boss 快照应只列直属在途任务与工具：${bossSnapshot}`).toBeTruthy();
+		expect(bossSnapshot.includes(r2.taskId) && bossSnapshot.includes("阿二(w2)") && bossSnapshot.includes("tool bash") && !bossSnapshot.includes(r1.taskId), `boss 快照应只列直属在途任务与工具：${bossSnapshot}`).toBeTruthy();
 
 		// 成员预览同样要截在预算内且不切出半个 emoji（裸 slice 会留下孤立代理对）：R-23。
 		emit("w2", { kind: "text_delta", text: `${"y".repeat(59)}👩‍💻尾巴`, generation: 1 });
@@ -327,7 +327,7 @@ it("等待到期快照：formatActiveProgress 与主管 wait_timeout 附带在�
 		expect(toManager[0]?.text.includes("当前在途进度")
 				&& toManager[0]?.text.includes(r1.taskId)
 				&& toManager[0]?.text.includes("阿一(w1)")
-				&& toManager[0]?.text.includes("工具 edit")
+				&& toManager[0]?.text.includes("tool edit")
 				&& toManager[0]?.text.includes("正在更新 runtime.ts")
 				&& !toManager[0]?.text.includes(r2.taskId), `主管到期唤醒应附带本部门在途任务进度且不混入其他任务：${toManager[0]?.text}`).toBeTruthy();
 
@@ -361,7 +361,7 @@ it("wait 门禁：无发出的在途任务或待回复事项时禁止 boss、man
 
 		// 1) Boss：无在途任务且无运行成员 → 禁止 wait。
 		const emptyBoss = runtime.checkBossWait({ mode: "any" }, false);
-		expect(!emptyBoss.allowed && emptyBoss.reason.includes("无需 wait"), `无在途事项时应拒绝 boss wait：${JSON.stringify(emptyBoss)}`).toBeTruthy();
+		expect(!emptyBoss.allowed && emptyBoss.reason.includes("nothing to wait for"), `无在途事项时应拒绝 boss wait：${JSON.stringify(emptyBoss)}`).toBeTruthy();
 		// 本轮刚发过 talk → 放行。
 		expect(runtime.checkBossWait({ mode: "any" }, true).allowed, "boss 本轮发过 talk 应允许 wait").toBe(true);
 
@@ -667,13 +667,13 @@ it("checkBossWait 显式 tasks 与 armWaitBarrier 同口径：跨部门混跑时
 		const foreignOnly = runtime.checkBossWait({ mode: "all", tasks: [foreign.taskId] });
 		expect(foreignOnly.allowed, "全他人在途单不应被放行").toBe(false);
 		const foreignReason = "reason" in foreignOnly ? foreignOnly.reason : "";
-		expect(foreignReason.includes("并非由你派出") && !foreignReason.includes("均已结束"), `理由应如实覆盖「非己方派出」：${foreignReason}`).toBeTruthy();
+		expect(foreignReason.includes("not dispatched by you") && !foreignReason.includes("均已结束"), `理由应如实覆盖「非己方派出」：${foreignReason}`).toBeTruthy();
 
 		// 4) 全己方已结束：仍拒绝，且沿用既有「已结束/不在途」文案。
 		expect(await waitFor(() => runtime.checkBossWait({ mode: "any", tasks: [own.taskId] }).allowed === false), "己方单结清后不应再放行").toBeTruthy();
 		const ended = runtime.checkBossWait({ mode: "any", tasks: [own.taskId] });
 		const endedReason = "reason" in ended ? ended.reason : "";
-		expect(endedReason, `己方已结束的文案应逐字不变：${endedReason}`).toBe("指定的任务均已结束或不在途，无需 wait。请直接验收结单、继续推进或结束本轮。");
+		expect(endedReason, `己方已结束的文案应逐字不变：${endedReason}`).toBe("The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.");
 
 		gates.get("w3").resolve();
 		runtime.stop();

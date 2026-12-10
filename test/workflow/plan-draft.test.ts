@@ -56,12 +56,12 @@ it("Plan 模型：同步校验不变量 —— 禁单步滥用、最多 8 步、
 	const singleStep = validatePlanInput({
 		steps: [{ title: "改一行配置", status: "in_progress" }],
 	});
-	expect(!singleStep.ok && /单步|严禁/.test(singleStep.message), `单步琐碎任务应拒绝建表：${JSON.stringify(singleStep)}`).toBeTruthy();
+	expect(!singleStep.ok && /trivial|single-step/.test(singleStep.message), `单步琐碎任务应拒绝建表：${JSON.stringify(singleStep)}`).toBeTruthy();
 
 	const tooMany = validatePlanInput({
 		steps: Array.from({ length: 9 }, (_, i) => ({ title: `步骤 ${i + 1}`, status: "pending" })),
 	});
-	expect(!tooMany.ok && /最多/.test(tooMany.message), `超过 8 步应拒绝：${JSON.stringify(tooMany)}`).toBeTruthy();
+	expect(!tooMany.ok && /at most 8 steps/.test(tooMany.message), `超过 8 步应拒绝：${JSON.stringify(tooMany)}`).toBeTruthy();
 
 	const twoActive = validatePlanInput({
 		steps: [
@@ -173,7 +173,7 @@ it("Plan 模型：对标 Codex 极简加固 —— completed/别名归一化、�
 			{ title: "- [ ] 定位根因", status: "in_progress" },
 		],
 	});
-	expect(!duplicate.ok && /重复/.test(duplicate.message), `剥离前缀后同名的重复步骤应拦截：${JSON.stringify(duplicate)}`).toBeTruthy();
+	expect(!duplicate.ok && /duplicate/.test(duplicate.message), `剥离前缀后同名的重复步骤应拦截：${JSON.stringify(duplicate)}`).toBeTruthy();
 
 	const { dir } = freshProject("plan-idempotent");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });

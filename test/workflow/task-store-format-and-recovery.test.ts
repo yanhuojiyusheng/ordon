@@ -109,10 +109,10 @@ it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已�
 		).toBe(1);
 		expect(
 			expectDefined(inserts[0], "前置：inserts[0] 必须存在").text.includes(
-				"修改任务失败",
+				"Failed to update the task",
 			) &&
 				!expectDefined(inserts[0], "前置：inserts[0] 必须存在").text.includes(
-					"已保存到任务账本",
+					"saved to the task ledger",
 				),
 			`写盘失败的回执必须说失败、不能说已保存：${expectDefined(inserts[0], "前置：inserts[0] 必须存在").text}`,
 		).toBeTruthy();
@@ -133,7 +133,7 @@ it("task-ledger-persist/F1-管理侧回执：账本写盘失败时不发「已�
 			"成功路径必须先把新契约写进账本",
 		).toBeTruthy();
 		const receipt = inserts.find((item) =>
-			item.text.includes("契约已保存到任务账本"),
+			item.text.includes("saved to the task ledger"),
 		);
 		expect(
 			receipt,
@@ -629,7 +629,7 @@ it("task-ledger-persist/E17-update_task 关闭期拒绝：长转短不删旧正�
 		expect(
 			closedShort.ok === false &&
 				closedLong.ok === false &&
-				String(closedShort.message).includes("关闭"),
+				String(closedShort.message).includes("shutting down"),
 			`关闭期 update_task 必须拒绝：${JSON.stringify({ closedShort, closedLong })}`,
 		).toBeTruthy();
 		expect(readFileSync(bodyPath, "utf8"), "关闭期拒绝不得删改旧正文").toBe(

@@ -322,7 +322,7 @@ it("worktree：主目录停在 MERGE_HEAD 冲突态时拒绝新单写任务落�
 		await runtime.talk("w1", "do single write");
 		await runtime.settlePending(3000);
 		expect(mainCalls, "MERGE_HEAD 冲突态下不得放行单写任务落入主目录").toBe(0);
-		expect(notices.some((n) => n.includes("禁止让单写任务落入主目录")), `应向 boss 报告单写被 MERGE_HEAD 拦下：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((n) => n.includes("must not land there")), `应向 boss 报告单写被 MERGE_HEAD 拦下：${JSON.stringify(notices)}`).toBeTruthy();
 
 		// 显式 isolate: true 任务不受主目录冲突影响，仍可在隔离 worktree 中运行。
 		const iso = await runtime.createTask("w1", "do isolated write", "boss", undefined, { isolate: true });
@@ -483,7 +483,7 @@ it("P1 回归：git rebase 冲突（detached HEAD）不得绕过 pendingGitState
 		await runtime.talk("w1", "edit during rebase");
 		await runtime.settlePending(3000);
 		expect(mainCalls, "git rebase detached HEAD 冲突态下绝不能放行单写落主目录").toBe(0);
-		expect(notices.some((n) => n.includes("rebase") && n.includes("禁止让单写任务落入主目录")), `应明确报告 rebase 现场拦截单写：${JSON.stringify(notices)}`).toBeTruthy();
+		expect(notices.some((n) => n.includes("rebase") && n.includes("must not land there")), `应明确报告 rebase 现场拦截单写：${JSON.stringify(notices)}`).toBeTruthy();
 	} finally {
 		wt.git(dir, ["rebase", "--abort"]);
 		runtime.stop();

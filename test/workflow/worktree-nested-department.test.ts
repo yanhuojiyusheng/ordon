@@ -177,7 +177,7 @@ it("nested-worktree 协调与部长工具：init/懒建部门主分支、部长 
 			expect(!existsSync(join(l1Wt.path, "ui.txt")) && !existsSync(join(dir, "ui.txt")), "未逐级上报合并前，上级与根仓不受影响").toBeTruthy();
 
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-self", generation: 1, action: "merge", taskId: l2Wt.taskId });
-			expect(replies.at(-1)?.text.includes("拒绝") && replies.at(-1)?.text.includes("report"), `部长严禁自行合入本部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("Refused:") && replies.at(-1)?.text.includes("report"), `部长严禁自行合入本部门主分支：${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 5) 研发部部长 m1 把前端组主分支合入研发部主分支，并拉齐根仓更新
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-merge-l2", generation: 1, action: "merge", taskId: l2Wt.taskId });

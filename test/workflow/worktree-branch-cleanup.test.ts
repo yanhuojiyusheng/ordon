@@ -116,10 +116,10 @@ it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 wo
 		expect(created.taskId, JSON.stringify(created)).toBeTruthy();
 		const finished = await runtime.finishTask("boss", created.taskId!, { summary: "全部验收完成" });
 		expect(finished.ok, finished.message).toBe(true);
-		expect(finished.message).toContain("已自动清理 1 项失效 worktree、1 条已合入临时分支");
-		expect(finished.message).toContain("仍有未清理项");
+		expect(finished.message).toContain("Auto-cleaned 1 invalid worktree(s), 1 merged temporary branch(es)");
+		expect(finished.message).toContain("Still not cleaned");
 		expect(finished.message).toContain("t-still-dirty");
-		expect(finished.message).toContain("1 条孤儿临时分支");
+		expect(finished.message).toContain("1 orphan temporary branch(es)");
 
 		expect(existsSync(wtEmpty.path)).toBe(false);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-orphan-done"]).ok).toBe(false);

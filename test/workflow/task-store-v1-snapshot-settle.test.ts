@@ -904,7 +904,7 @@ it("task-ledger-persist/L3-update_task 返工落地后账本读坏：识别 Task
 	try {
 		const updated = await rt.updateTask("boss", taskId, { goal: "修订后契约" });
 		expect(
-			updated.ok && updated.message.includes("账本重读失败"),
+			updated.ok && updated.message.includes("ledger re-read failed"),
 			`返工后账本损坏必须显式回报账本重读失败：${JSON.stringify(updated)}`,
 		).toBeTruthy();
 	} finally {

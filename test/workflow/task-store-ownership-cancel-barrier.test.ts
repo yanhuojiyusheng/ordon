@@ -118,7 +118,7 @@ it("task-ledger-persist/E33-跨 await 误投递(原回合在跑+真取消)：屏
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("未发出"),
+			result.message.includes("was not sent"),
 			`失败文案必须写清未发出：${result.message}`,
 		).toBeTruthy();
 		const talkInserts = observations.inserts.filter((item) =>
@@ -234,7 +234,7 @@ it("task-ledger-persist/E34-跨 await 误投递(忙碌主管+真结单)：屏障
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("未发出"),
+			result.message.includes("was not sent"),
 			`失败文案必须写清未发出：${result.message}`,
 		).toBeTruthy();
 		const talkInserts = observations.inserts.filter((item) =>
@@ -322,11 +322,11 @@ it("task-ledger-persist/E35-投前权威读失败：屏障期间账本被写坏 
 			`失败文案必须带 taskId：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("账本读失败"),
+			result.message.includes("ledger read failed"),
 			`失败文案必须说清读失败：${result.message}`,
 		).toBeTruthy();
 		expect(
-			result.message.includes("未发出"),
+			result.message.includes("was not sent"),
 			`失败文案必须写清未发出：${result.message}`,
 		).toBeTruthy();
 		expect(

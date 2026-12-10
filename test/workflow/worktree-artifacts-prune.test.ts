@@ -921,7 +921,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 			markDirty();
 		});
 		const emptyRes = await runtime.finishTask("m1", "t-fin-empty");
-		expect(emptyRes.ok && emptyRes.message.includes("已无效") && emptyRes.message.includes('action: "drop"') && emptyRes.message.includes('action: "prune"'), `失效 worktree 结单应提示清理：${JSON.stringify(emptyRes)}`).toBeTruthy();
+		expect(emptyRes.ok && emptyRes.message.includes("is invalid") && emptyRes.message.includes('action: "drop"') && emptyRes.message.includes('action: "prune"'), `失效 worktree 结单应提示清理：${JSON.stringify(emptyRes)}`).toBeTruthy();
 
 		// 2) 仍有未合入改动的 worktree：manager 结单提示上报 boss 合并或废弃清理；boss 结单提示 show/merge/drop
 		const validWt = wt.createWorktree({ root: dir, taskId: "t-fin-valid", owner: "w1", department: "core", assigner: "m1" });
@@ -942,7 +942,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 			markDirty();
 		});
 		const validMgrRes = await runtime.finishTask("m1", "t-fin-valid");
-		expect(validMgrRes.ok && validMgrRes.message.includes("仍有未合入内容") && validMgrRes.message.includes("boss"), `有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`).toBeTruthy();
+		expect(validMgrRes.ok && validMgrRes.message.includes("has unmerged content") && validMgrRes.message.includes("boss"), `有效 worktree 由部长结单应提示上报 boss 合并：${JSON.stringify(validMgrRes)}`).toBeTruthy();
 
 		// 3) 取消含有效改动的任务（boss 侧）：提示确认废弃后 drop 清理
 		const cancelWt = wt.createWorktree({ root: dir, taskId: "t-fin-cancel", owner: "w1", department: "core", assigner: "boss" });
@@ -962,7 +962,7 @@ it("worktree：finish_task 结单或取消后提示失效/未合入 worktree 的
 			markDirty();
 		});
 		const cancelRes = await runtime.finishTask("boss", "t-fin-cancel", { outcome: "cancelled" });
-		expect(cancelRes.ok && cancelRes.message.includes("任务已取消") && cancelRes.message.includes('action: "drop"'), `取消隔离任务应提示清理：${JSON.stringify(cancelRes)}`).toBeTruthy();
+		expect(cancelRes.ok && cancelRes.message.includes("was cancelled") && cancelRes.message.includes('action: "drop"'), `取消隔离任务应提示清理：${JSON.stringify(cancelRes)}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

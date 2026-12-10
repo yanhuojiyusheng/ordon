@@ -853,7 +853,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			expect(!okWrite.isError && emitted.length === 1 && emitted[0]?.kind === "board", "部长写本部门看板应产出 board 事件").toBeTruthy();
 			await inner(rt).delivery.handleMemberBoard({ name: "m1", generation: 1 }, must(emitted[0], "缺少 board 事件"));
 			expect(rt.readDepartmentBoard("研发部").includes("按期交付"), "handleMemberBoard 应落盘本部门看板").toBeTruthy();
-			expect(replies.at(-1)?.text.includes("已更新「研发部」部门看板"), `应回复写入成功：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes('Updated the "研发部" department board'), `应回复写入成功：${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 2) L2 部长写自己子部门看板，L1 父部长可只读查看，兄弟部长（质量部）无权查看
 			await inner(rt).delivery.handleMemberBoard({ name: "m2", generation: 1 }, { kind: "board", requestId: "r-m2", generation: 1, content: "# 前端排期\nUI 组件" });
