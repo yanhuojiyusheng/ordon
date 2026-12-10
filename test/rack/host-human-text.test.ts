@@ -1,23 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { ENV_HINT_BUILD, HOST_HUMAN_TEXT } from "../../src/rack/host.ts";
+import { ZH_ORIGINAL } from "./host-zh-original.ts";
 
-const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const CJK = /[\u4e00-\u9fff]/;
-
-/** The pre-migration original text: the single source of truth for `host.ts`'s human-visible Chinese (zh must take it verbatim). */
-const ORIGINAL = execFileSync("git", ["show", "e594474:src/rack/host.ts"], {
-	cwd: ROOT,
-	encoding: "utf8",
-	maxBuffer: 8 * 1024 * 1024,
-});
 
 interface Case {
 	/** Must map one-to-one onto `HOST_HUMAN_TEXT`'s keys, or "covered entry by entry" does not hold. */
 	name: keyof typeof HOST_HUMAN_TEXT;
 	run: (lang: "en" | "zh") => string;
-	/** The **static** Chinese fragments in the templates: each must exist verbatim in `ORIGINAL` and appear verbatim in the zh version. */
+	/** The **static** Chinese fragments in the templates: each must exist verbatim in `ZH_ORIGINAL` and appear verbatim in the zh version. */
 	static: readonly string[];
 	/** A complete zh sentence with parameters (the parameters are supplied by the case and take no part in the original-text comparison). */
 	render: readonly string[];
@@ -112,14 +103,14 @@ describe("host.ts 人类可见文案双语", () => {
 		// 2) The second wording of the build-time reason (`node_use_amaro=false`) must also exist verbatim in the original text.
 		const buildReason = HOST_HUMAN_TEXT.typeScriptEnvironmentHint(ENV_HINT_BUILD, "zh");
 		expect(buildReason.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）"), `构建期原因须取原文：${buildReason}`).toBe(true);
-		expect(ORIGINAL.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）")).toBe(true);
+		expect(ZH_ORIGINAL.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）")).toBe(true);
 
 		for (const entry of CASES) {
 			const zh = entry.run("zh");
 			const en = entry.run("en");
 			for (const fragment of entry.static) {
-				// A static fragment must first exist verbatim in the e594474 original, then appear verbatim in the zh copy: both ends hold the criterion.
-				expect(ORIGINAL.includes(fragment), `片段不在 e594474 原文里（说明 zh 是自创的）：${fragment}`).toBe(true);
+				// A static fragment must first exist verbatim in the e594474 snapshot, then appear verbatim in the zh copy: both ends hold the criterion.
+				expect(ZH_ORIGINAL.includes(fragment), `片段不在 e594474 原文快照里（说明 zh 是自创的）：${fragment}`).toBe(true);
 				expect(zh, `${entry.name} 的 zh 版丢了原文片段：${fragment}`).includes(fragment);
 			}
 			for (const rendered of entry.render) {
