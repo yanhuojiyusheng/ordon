@@ -9,6 +9,7 @@ import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
 import {
+	extractTaskGoal,
 	formatTaskBrief,
 	makeStoredBrief,
 	mergeTaskBrief,
@@ -467,6 +468,10 @@ it("task-ledger-persist/E1-契约合并：真实 format→merge 往返保留未�
 		Object.keys(oldParsed.brief).length,
 		`旧版字段名不得被误读成新字段：${JSON.stringify(oldParsed.brief)}`,
 	).toBe(0);
+	expect(
+		extractTaskGoal(oldStyle),
+		`旧版 [派活契约] 段必须整段剥掉（extractTaskGoal）：${JSON.stringify(extractTaskGoal(oldStyle))}`,
+	).toBe("旧正文");
 });
 it("task-ledger-persist/E2-真入口：boss 修订部长派出的 pending_review 单——账本翻 active 且不误伤他人的待验收单", async () => {
 	const fixture = freshProject("ledger-rework-manager");

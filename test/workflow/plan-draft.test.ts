@@ -140,7 +140,7 @@ it("Plan 模型：零 Token 常量回执、紧凑树形渲染、报告归档段�
 			tree.includes("  ○ 待执行步骤"), `树形渲染应符合三态布局：\n${tree}`).toBeTruthy();
 
 	const md = must(renderPlanMarkdownSection(snap), "报告归档段落应可渲染");
-	expect(md.includes("进度：1/3") && md.includes("- [x] 已完成步骤") && md.includes("- [-] 当前聚焦步骤") && md.includes("- [ ] 待执行步骤"), `报告归档 Markdown 格式应完整：\n${md}`).toBeTruthy();
+	expect(md.includes("Progress: 1/3") && md.includes("- [x] 已完成步骤") && md.includes("- [-] 当前聚焦步骤") && md.includes("- [ ] 待执行步骤"), `报告归档 Markdown 格式应完整：\n${md}`).toBeTruthy();
 
 	expect(normalizeStoredPlan({ steps: [] }), "空步骤落盘数据归一化为 undefined").toBe(undefined);
 	const restored = normalizeStoredPlan(snap);

@@ -246,7 +246,7 @@ export function renderPlanMarkdownSection(
 	if (plan.note?.trim()) {
 		lines.push(`> ${plan.note.trim()}`, "");
 	}
-	lines.push(`进度：${counts.done}/${counts.total}`, "");
+	lines.push(`Progress: ${counts.done}/${counts.total}`, "");
 	for (const step of plan.steps) {
 		const box = step.status === "done" ? "[x]" : step.status === "in_progress" ? "[-]" : "[ ]";
 		lines.push(`- ${box} ${step.title}`);

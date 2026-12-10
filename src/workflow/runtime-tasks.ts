@@ -14,6 +14,7 @@ import {
 	findFileOverlaps,
 	mergeTaskBrief,
 	normalizeTaskTitle,
+	REWORK_SECTION_MARKER,
 	toStoredBrief,
 	type TaskBrief,
 	type TaskPatchInput,
@@ -1658,7 +1659,7 @@ export class TaskController {
 							return `\n\n[PLAN ${counts.done}/${counts.total} · updated ${age} ago]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
 						})()
 					: "";
-				const reworkBlock = rec.lastReworkText ? `\n\n[最新返工要求]\n${rec.lastReworkText}` : "";
+				const reworkBlock = rec.lastReworkText ? `\n\n[${REWORK_SECTION_MARKER}]\n${rec.lastReworkText}` : "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
 				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${wt}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${planBlock}${last}`;

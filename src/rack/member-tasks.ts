@@ -10,7 +10,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { deriveTaskTitle, extractTaskGoal } from "../workflow/brief.ts";
+import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
 import { clipText } from "../workflow/report.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 
@@ -456,7 +456,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 			}
 			const reworkPart =
 				typeof found.lastReworkText === "string" && found.lastReworkText.trim()
-					? `\n\n[最新返工要求]\n${found.lastReworkText.trim()}`
+					? `\n\n[${REWORK_SECTION_MARKER}]\n${found.lastReworkText.trim()}`
 					: "";
 			const parsedPlan = normalizeStoredPlan(found.plan);
 			const planPart = parsedPlan
@@ -466,7 +466,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\n状态：${found.state ?? "active"}\n派活人：${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`,
 			);
 		}
 

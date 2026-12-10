@@ -148,10 +148,16 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 }
 
 /**
- * 契约段起始标记：新格式字段行与旧格式段标记（`[派活契约]`/`<steward-map>`）。要求前置换行，
+ * 契约段起始标记：新格式字段行与旧格式段标记（`[派活契约]`/`[Task brief]`/`<steward-map>`）。要求前置换行，
  * 所以第 0 行永远算正文 —— goal 至少留一行，否则 `update_task` 会把整段正文当契约吃掉。
  */
-const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)/;
+const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
+
+/**
+ * 返工段标记：注入块（`inject.ts`）、`getTaskText` 详情（`runtime-tasks.ts`）与成员读盘
+ * （`rack/member-tasks.ts`）三处共用同一字面量，改一处即三处同步。
+ */
+export const REWORK_SECTION_MARKER = "LATEST REWORK";
 
 /** 字段行开头（`- files:` 等）。 */
 const BRIEF_FIELD_HEAD_RE = /^- (files|context|boundaries|verify):/;
@@ -243,7 +249,7 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 			lines.push(line.slice(head[0].length).replace(/^ /, ""));
 			continue;
 		}
-		if (line.startsWith("[派活契约]") || line.startsWith("<steward-map>")) {
+		if (line.startsWith("[派活契约]") || line.startsWith("[Task brief]") || line.startsWith("<steward-map>")) {
 			// 旧版段标记：它不是任何字段的续行，后续旧式中文字段名也不在解析范围（兼容旧账本只需不损坏正文）。
 			flush();
 			field = undefined;

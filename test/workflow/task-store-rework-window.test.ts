@@ -423,12 +423,12 @@ it("task-ledger-persist/E10(R4 started)-活回合的 run 是它自己的凭据�
 			taskId,
 		);
 		expect(
-			bossView.includes(`[最新返工要求]\n${text}`) &&
+			bossView.includes(`[LATEST REWORK]\n${text}`) &&
 				!bossView.includes(oldRework),
 			`get_task 必须展示最新返工要求：${bossView}`,
 		).toBeTruthy();
 		expect(
-			memberView.includes(`[最新返工要求]\n${text}`) &&
+			memberView.includes(`[LATEST REWORK]\n${text}`) &&
 				!memberView.includes(oldRework),
 			`成员 [TASKS] 必须展示最新返工要求：${memberView}`,
 		).toBeTruthy();
@@ -531,12 +531,12 @@ it("task-ledger-persist/E10b(R5 started)-原地追加进已开跑的回合也必
 			taskId,
 		);
 		expect(
-			bossView.includes(`[最新返工要求]\n${text}`) &&
+			bossView.includes(`[LATEST REWORK]\n${text}`) &&
 				!bossView.includes(oldRework),
 			`get_task 必须展示最新返工要求：${bossView}`,
 		).toBeTruthy();
 		expect(
-			memberView.includes(`[最新返工要求]\n${text}`) &&
+			memberView.includes(`[LATEST REWORK]\n${text}`) &&
 				!memberView.includes(oldRework),
 			`成员 [TASKS] 必须展示最新返工要求：${memberView}`,
 		).toBeTruthy();

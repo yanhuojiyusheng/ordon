@@ -20,7 +20,7 @@ import {
 	siblingManagersOf,
 } from "../team/department.js";
 import type { Member, MemberStatus, Team } from "../team/types.js";
-import { extractTaskGoal } from "./brief.js";
+import { extractTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
@@ -751,9 +751,9 @@ function formatMemberTasks(
 				.split("\n")
 				.map((line) => `  ${line}`)
 				.join("\n");
-			lines.push(`  [最新返工要求]\n${rwIndented}`);
+			lines.push(`  [${REWORK_SECTION_MARKER}]\n${rwIndented}`);
 			if (rw.truncated) {
-				lines.push(`  … [已截断；完整返工要求：get_task({ taskId: "${current.taskId}" })]`);
+				lines.push(`  … [truncated; full rework request: get_task({ taskId: "${current.taskId}" })]`);
 			}
 		}
 		if (current.plan && current.plan.steps.length > 0) {

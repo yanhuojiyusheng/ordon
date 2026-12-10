@@ -127,9 +127,9 @@ it("rework_task 扩容至 2400 字（去掉 Schema maxLength 走友好中文报�
 
 			const memberCtx = rt.memberContextOf("w1")!;
 			expect(
-				memberCtx?.state.includes("[最新返工要求]") &&
+				memberCtx?.state.includes("[LATEST REWORK]") &&
 					memberCtx.state.includes("请修复空数组与并发锁边界") &&
-					memberCtx.state.includes(`… [已截断；完整返工要求：get_task({ taskId: "${t1.taskId}" })]`),
+					memberCtx.state.includes(`… [truncated; full rework request: get_task({ taskId: "${t1.taskId}" })]`),
 				`成员状态块 [TASKS] Current 应持久化注入 [最新返工要求]，超 1200 字时附 get_task 指路：${memberCtx?.state}`,
 			).toBeTruthy();
 			const bossTaskView = rt.getTaskText({ taskId: t1.taskId });

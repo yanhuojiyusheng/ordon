@@ -465,7 +465,7 @@ def display_width(text: str) -> int:
 #
 # 旧脚本读的是 `.pi/steward/plan.md` 的 `- 任务：` 行 —— 那个文件在 932386f 之后全仓没人写了，
 # 返回值恒为空串，于是「任务名仍然可见」永远判红。
-BRIEF_META_TAIL = re.compile(r"\n(?:- (?:files|context|boundaries|verify):|\[派活契约\]|<steward-map>)[\s\S]*$")
+BRIEF_META_TAIL = re.compile(r"\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)[\s\S]*$")
 
 
 def extract_task_goal(task_text: str) -> str:
