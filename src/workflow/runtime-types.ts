@@ -97,20 +97,20 @@ export interface ResumeResult {
 	message: string;
 }
 
-/** 一次 hire 请求里的一个人。 */
+/** /** One person in a single hire request. */
 export interface HireInput {
 	name: string;
 	codename?: string;
 	role?: Role;
 	department?: string;
-	/** 可选：新建嵌套子部门时的上级部门名（按部门整建制招募时传入）。 */
+	/** /** Optional: the parent department name when a nested sub-department is created (passed in when hiring a whole department at once). */
 	parentDepartment?: string;
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
-	/** 可选：克隆来源（`"boss"` / `"self"` 或已有成员名/代号），严格清洗后继承其只读调研与近期结论。 */
+	/** /** Optional: clone source (`"boss"` / `"self"`, or an existing member name/codename); after strict sanitization it inherits that source's read-only research and recent conclusions. */
 	cloneFrom?: string;
-	/** 可选：超 50k token 触发 Pi 压缩时的聚焦提示。 */
+	/** /** Optional: focus hint used when Pi compaction triggers above 50k tokens. */
 	cloneFocus?: string;
 }
 
@@ -128,10 +128,10 @@ export interface TalkResult {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
-	/** 保留旧调用兼容。结果稍后以 `[reply from …]` 的形式回给派活人。 */
+	/** /** Kept for old-call compatibility. The result is later returned to the assigner as `[reply from …]`. */
 	reply: string;
 	reportPath: string;
-	/** 派活时检测到的非阻断提醒（例如文件边界与其它在途写任务重叠）。 */
+	/** /** Non-blocking reminders detected at dispatch time (e.g. file boundaries overlapping another in-flight write task). */
 	warnings?: string[];
 }
 
@@ -139,11 +139,11 @@ export type QueuedTask = PendingTask &
 	Pick<StoredTask, "sender" | "generation" | "acceptedAt" | "started" | "reworkPrompt" | "reworkWorktree" | "priorReportKey"> & {
 	cancellation: AbortController;
 	resuming?: boolean;
-	/** 恢复入队那一刻尚未 `reportedDone`：排队期间若在队首回合内提前交卷，出队时走 `settleDeliveredReport` 而不是重跑。 */
+	/** /** Not yet `reportedDone` when this resume was enqueued: if the task submits early during a queue-head turn, dequeue goes through `settleDeliveredReport` instead of re-running. */
 	resumedBeforeDelivery?: boolean;
-	/** 上级已在原回合结束前调用 finish_task(done) 结单，收尾时不得覆写报告或补发回执。 */
+	/** /** The superior already called finish_task(done) before the original turn ended, so wrap-up must not overwrite the report or send an extra receipt. */
 	settledByFinish?: boolean;
-	/** 本次执行的指标基线，仅存内存，供提前 finish_task(done) 时补记 metrics。 */
+	/** /** Metric baseline for this run, memory only, used to record metrics when finish_task(done) arrives early. */
 	metricBaseline?: {
 		startedAt: number;
 		beforeUsage: { usage: MemberUsage; cost: number };
@@ -158,26 +158,26 @@ export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
 
 export interface StewardRuntimeOptions {
 	cwd: string;
-	/** 指定要加载的团队名（默认读 `PI_STEWARD_TEAM` / `active-team` / `"default"`）。 */
+	/** /** Team name to load (defaults to reading `PI_STEWARD_TEAM` / `active-team` / `"default"`). */
 	teamName?: string;
-	/** 持久化的前台 Pi 会话。一次性会话的任务只在进程内保留。 */
+	/** /** Persisted foreground Pi session. Tasks from one-off sessions live in-process only. */
 	sessionId?: string;
-	/** 审批申请写盘后调用。undefined 表示暂不处理。 */
+	/** /** Called after the approval request is written to disk. undefined means "handle it later". */
 	requestHireApproval?: (request: HireRequest, signal: AbortSignal) => Promise<boolean | undefined>;
-	/** 把一条消息塞回前台会话（boss 收到 worker 的回复）；第二参是投递方式。
-	 *  返回 `false` 表示前台已不可达（会话关闭/切换）；`void` 或 `true` 都按投出处理。 */
+	/** /** Push a message back into the foreground session (boss receiving a worker's reply); the second argument is the delivery mode.
+	 *  *  Returning `false` means the foreground is unreachable (session closed/switched); both `void` and `true` count as delivered. */
 	deliverToBoss: (text: string, delivery?: BossDelivery) => boolean | void;
-	/** 状态或团队发生变化时的钩子，用于刷面板。 */
+	/** /** Hook fired when state or team changes, used to refresh the panel. */
 	onChange?: () => void;
-	/** 可选：可视化事件回调（消息路由、成员活跃度与入职/暂离动画），runtime 不碰 UI。 */
+	/** /** Optional visualization event callback (message routing, member activity, join/leave animations); the runtime never touches the UI. */
 	onViz?: (event: VizEvent) => void;
-	/** 非阻断运行时告警（例如成员模型配置回退到默认模型）。 */
+	/** /** Non-blocking runtime warnings (e.g. a member's model config falling back to the default model). */
 	onWarning?: (message: string) => void;
-	/** 可选：读取前台 Boss 当前会话活跃条目（供 `hire(..., { cloneFrom: "boss" })` 提取只读调研与近期结论）。 */
+	/** /** Optional: read the foreground Boss session's active entries (used by `hire(..., { cloneFrom: "boss" })` to extract read-only research and recent conclusions). */
 	getBossSessionEntries?: () => readonly unknown[];
-	/** 可选：读取前台 Boss 当前会话文件路径（写入克隆会话的 `parentSession` 元数据）。 */
+	/** /** Optional: read the foreground Boss session file path (written into the cloned session's `parentSession` metadata). */
 	getBossSessionFile?: () => string | undefined;
-	/** 前台 boss 当前使用的模型与思考强度：未单独配置模型/思考的成员默认跟随此值。 */
+	/** /** The model and thinking level the foreground boss currently uses: members without their own model/thinking config follow this value by default. */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 }
 
@@ -186,11 +186,12 @@ export function messageFrom(sender: string, text: string): string {
 }
 
 /**
- * 这条活的回执该给谁（逐级权责的第一步）。
+ * * Who should receive this task's receipt (the first step of the accountability chain).
  *
- * - boss 派的（或没记派活人）→ `"boss"`：以 `[reply from X]` 回到老板对话；
- * - manager 派的 → 该 manager 的 name：回执回到主管会话，由它汇总后再上报。
- * - 派活人已经不在花名册里（被开除）→ 退回 boss：不留无处可去的回执。
+*
+ * * - dispatched by boss (or no assigner recorded) → `"boss"`: returns to the boss conversation as `[reply from X]`;
+ * * - dispatched by a manager → that manager's name: the receipt returns to the supervisor session, which summarizes it before reporting up.
+ * * - the assigner is no longer on the roster (fired) → falls back to boss: never leave a receipt with nowhere to go.
  */
 export function replyRoute(pending: PendingTask | undefined, team: Team): "boss" | string {
 	const assigner = pending?.assigner;
@@ -202,26 +203,27 @@ export function replyRoute(pending: PendingTask | undefined, team: Team): "boss"
 }
 
 /**
- * 零宽字符集合（正则字符类源码，不含方括号）：判空与状态块行首防伪共用同一口径，
- * 避免「判空认零宽、行首格式化不认」的字符集漂移。
+ * * Zero-width character set (regex character-class source, without the brackets): emptiness checks and status-block line-start guarding share one definition,
+ * * so the character set cannot drift between "emptiness counts zero width" and "line-start formatting does not".
  */
 export const INVISIBLE_CHARS = "\\u200b\\u200c\\u200d\\u2060";
 
-/** 零宽集合：U+200B 零宽空格、U+200C 零宽非连接符、U+200D 零宽连接符、U+2060 词连接符（BOM 已被 trim 剥掉）。 */
+/** /** Zero-width set: U+200B zero-width space, U+200C zero-width non-joiner, U+200D zero-width joiner, U+2060 word joiner (BOM has already been stripped by trim). */
 const INVISIBLE = new RegExp(`[${INVISIBLE_CHARS}]`, "gu");
 
 /**
- * 正文里有没有可见字符。
+ * * Whether the body contains any visible characters.
  *
- * `String.prototype.trim()` 只剥 Unicode 空白（空格、制表、换行…），零宽字符不在它的集合里：
- * `"\u200b".trim()` 仍是 `"\u200b"`。这里先剥零宽再 trim，**只用来判空**，不改正文本身
- * （夹杂零宽的合法正文落盘必须逐字节保留原字符）。
+*
+ * * `String.prototype.trim()` strips only Unicode whitespace (space, tab, newline…); zero-width characters are not in that set:
+ * * `"\\u200b".trim()` is still `"\\u200b"`. So we strip zero width first and then trim, and use this **only** for emptiness checks; the body itself is never altered
+ * * (a legitimate body that contains zero width must be persisted byte for byte).
  */
 export function hasVisibleText(text: string): boolean {
 	return text.replace(INVISIBLE, "").trim().length > 0;
 }
 
-/** 当前进程内仍活跃的 StewardRuntime 实例集合，供同进程 `worktreeClaim` 判活区分已停机实例。 */
+/** /** Set of StewardRuntime instances still alive in this process, so same-process `worktreeClaim` liveness checks can tell stopped instances apart. */
 const activeRuntimeInstances = new Set<string>();
 
 export function registerRuntimeInstance(instanceId: string): void {
@@ -238,9 +240,10 @@ export function isRuntimeInstanceActive(instanceId: string): boolean {
 
 
 /**
- * 运行时子控制器（Roster / Delivery / Tasks）与 `StewardRuntime` 主壳共享的受控上下文。
+ * * Controlled context shared by the runtime sub-controllers (Roster / Delivery / Tasks) and the `StewardRuntime` shell.
  *
- * 保持单一真相：所有可变状态仍驻留在 `StewardRuntime` 实例上，通过强类型宿主接口读写。
+*
+ * * Single source of truth: all mutable state still lives on the `StewardRuntime` instance and is read and written through strongly typed host interfaces.
  */
 export interface RuntimeHost {
 	readonly instanceId: string;
@@ -284,7 +287,7 @@ export interface RuntimeHost {
 
 	reload(): Team;
 	save(): void;
-	/** 花名册刚由 `saveTeamNow()` 写定：只刷新 stat 缓存，下一次 reload 不重复解析。 */
+	/** /** The roster was just written by `saveTeamNow()`: refresh only the stat cache, so the next reload does not parse it again. */
 	markRosterSaved(): void;
 	wire(member: Member): void;
 	rebind(name: string, roleDistill?: RoleDistillSpec): Promise<string>;
@@ -295,10 +298,11 @@ export interface RuntimeHost {
 	isCurrentTask(task: Pick<StoredTask, "target" | "generation">): boolean;
 	hasPausedTask(target: string, tasks?: readonly StoredTask[]): boolean;
 /**
- * 「本进程这一次暂停」的归属快照（投递闸门专用）。
+ * * Ownership snapshot for "this process's pause" (delivery gate only).
  *
- * 与 `hasPausedTask` 是两件事：后者读 journal / tasks.json 判断任务是否还在暂停中，工单在暂停期被
- * `finish_task` 结单后它立刻转 false；这里只回答「这个成员是不是被这次暂停挂起来的」。
+*
+ * * Two different questions from `hasPausedTask`: that one reads journal / tasks.json to decide whether a task is still paused, and flips to false as soon as a ticket is
+ * * closed by `finish_task` during the pause; this one only answers "was this member suspended by this pause".
  */
 	pausedTarget(name: string): boolean;
 	lockPausedSessions(tasks: readonly StoredTask[]): () => void;
@@ -307,13 +311,13 @@ export interface RuntimeHost {
 	memberContextOf(name: string, reanchor?: boolean): MemberContextBlock | null;
 	syncMemberContext(name: string, reanchor?: boolean): Promise<void>;
 	broadcastMemberContexts(reanchor?: boolean): void;
-	/** 标记非 Boss 主体触发了组织变更，推动 Boss 下轮立即重锚状态块（不误伤 Boss 自身工具缓存）。 */
+	/** /** Mark that a non-Boss principal triggered an org change, so Boss re-anchors its status block on the next turn (without disturbing Boss's own tool cache). */
 	markBossExternalStateChange(): void;
 	emitViz(event: VizEvent): void;
 	onChange(): void;
 	onWarning(message: string): void;
 
-	// 跨子控制器协作入口（通过 runtime 转发，保持单测对 runtime 方法的 spy 依然生效）。
+	// // Cross-sub-controller entry points (forwarded through the runtime so unit tests can still spy on runtime methods).
 	hire(
 		inputs: HireInput[],
 		applicant?: { name: string; generation: number; department: string },
@@ -353,15 +357,15 @@ export interface RuntimeHost {
 	): Promise<BatchFinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
-	/** 只掐结果通道（abort 信号 + 取消通知），按 taskId 精确，不摘 pending。 */
+	/** /** Cut only the result channel (abort signal + cancellation notice), keyed precisely by taskId; pending entries are left alone. */
 	quiesceTasks(taskIds: ReadonlySet<string>): number;
-	/** 复核失败后把同代任务恢复成可继续处理（按停活前的条目引用快照，新代不接管）。 */
+	/** /** After a failed review, restore same-generation tasks to a resumable state (from the entry snapshot taken before they were stopped; newer generations do not take over). */
 	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number;
-	/** 收口跨控制器对 pending/concurrentTasks 的写入：按 taskId 清理内存追踪条目。 */
+	/** /** Single choke point for cross-controller writes to pending/concurrentTasks: clear the in-memory tracking entry by taskId. */
 	dropTaskTracking(taskId: string): boolean;
-	/** 收口并发工单交卷：若 taskId 在 concurrentTasks 中则一并摘除 pending 并返回 true。 */
+	/** /** Settle a concurrent ticket: if taskId is in concurrentTasks, drop its pending entry as well and return true. */
 	completeConcurrentTask(taskId: string): boolean;
-	/** 换任过户时同步更新内存中在途 pending 条目的派活人元数据。 */
+	/** /** When a succession hands a ticket over, update the assigner metadata of the in-flight pending entry in memory. */
 	rebindPendingAssigner(
 		taskId: string,
 		next: { assigner?: string; sender: string; assignerDepartment?: string; assignerGeneration?: number },
@@ -369,7 +373,7 @@ export interface RuntimeHost {
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks<T>(
 		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
-		// `closing` 只能由 host 注入（进程关闭=不落盘也不告警），调用方不得覆盖。
+		// // `closing` may only be injected by the host (process shutdown = no persistence and no warnings); callers must not override it.
 		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T>;
 	assignedTasksOf(name: string): AssignedTaskRecord[];
@@ -413,10 +417,10 @@ export interface RuntimeHost {
 		assigner?: string,
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
 	deliverBossDirect(text: string, urgent: boolean): void;
-	/** 取出重放队列（供 `flushFollowUps` 合并投递）；失败时用 `restoreReplayedBoss` 原序回填。 */
+	/** /** Take the replay queue (so `flushFollowUps` can merge deliveries); on failure, put the entries back in original order with `restoreReplayedBoss`. */
 	takeReplayedBoss(): QueuedFollowUp[];
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
-	/** 确认已成功投递给 Boss 的缓冲条目，并从持久化 `boss-buffer.json` 中原子摘除对应记录。 */
+	/** /** Acknowledge buffer entries already delivered to Boss, and atomically remove the matching records from the persisted `boss-buffer.json`. */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void;
 	announceToBoss(text: string, urgent?: boolean): void;
 	deliverReceipt(
@@ -438,12 +442,12 @@ export interface RuntimeHost {
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void;
 	deliverHandover(department: string): Promise<number>;
 	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): void;
-	/** 记录 `from` 向 `target` 发出了等待回复的对话/阻塞上报，同时解除 `target` 对 `from` 的等待期待。 */
+	/** /** Record that `from` sent `target` a conversation/blocking report that awaits a reply, and clear `target`'s expectation of waiting on `from`. */
 	noteAwaitingReply(from: string, target: string): void;
-	/** 标记对 `target` 的 `talk` 投递正在进行中，避免 IPC 窗口期被误判为孤立空等。 */
+	/** /** Mark that a `talk` delivery to `target` is in flight, so the IPC window is not misjudged as an isolated idle wait. */
 	markTalkDeliveryInFlight(target: string, active: boolean): void;
-	/** 检查当前等待图中的死锁环与孤立空等，并即时唤醒打破；`justWoken` 里的节点刚被唤醒，跳过防重发。 */
+	/** /** Check the current wait graph for deadlock cycles and isolated idle waits, and wake them immediately to break the stall; nodes in `justWoken` were just woken, so skip duplicate sends. */
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void;
-	/** 向部门部长会话投递单条系统回执（用于异步审批拍板或兼容旧单向事件路径）。 */
+	/** /** Deliver a single system receipt into a department manager's session (for asynchronous approval decisions, or the legacy one-way event path). */
 	replyToManager(actor: MemberIdentity, text: string): Promise<void>;
 }
