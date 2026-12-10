@@ -64,6 +64,6 @@ it("trim 后同名的重复部门只保留先出现项并给出 warning", () => 
 	alignDepartments(team);
 
 	expect(team.departments.map((dept) => dept.name)).toEqual(["研发部"]);
-	expect(warnings.some((text) => text.includes("重复"))).toBe(true);
+	expect(warnings.some((text) => text.includes("duplicate"))).toBe(true);
 	expect(departmentBy(team, "研发部")?.manager).toBe("lead");
 });

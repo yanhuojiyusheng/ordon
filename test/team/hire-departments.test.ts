@@ -185,7 +185,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(deepRes.isError).toBe(true);
-			expect(textOf(deepRes)).toContain("部门层级超出上限");
+			expect(textOf(deepRes)).toContain("department nesting exceeds the limit");
 
 			// 先合法建立研发部，再尝试向已有在任部长的研发部再招 manager → 被拒
 			const okRes = await bossHire.execute(
@@ -220,7 +220,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(dupMgr.isError).toBe(true);
-			expect(textOf(dupMgr)).toContain("已有在任部长");
+			expect(textOf(dupMgr)).toContain("already has a serving manager");
 		} finally {
 			rt.stop();
 		}
@@ -412,7 +412,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(tooDeep.isError).toBe(true);
-			expect(textOf(tooDeep)).toContain("部门层级超出上限");
+			expect(textOf(tooDeep)).toContain("department nesting exceeds the limit");
 		} finally {
 			rt.stop();
 		}

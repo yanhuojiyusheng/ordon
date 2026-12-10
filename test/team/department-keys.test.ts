@@ -43,7 +43,7 @@ it("部门名原型键①：assertDepartmentName 对 13 个原型键逐个抛安
 		}
 		expect(thrown, `「${key}」应当被入口挡住，实际被原样放行（这会一路炸到交接簿的 items.push）`).toBeTruthy();
 		const thrownMessage = thrown instanceof Error ? thrown.message : String(thrown);
-		expect(thrownMessage.includes("原型"), `「${key}」的错误文案要明确说是原型上的键，实际：${thrownMessage}`).toBeTruthy();
+		expect(thrownMessage.includes("prototype"), `「${key}」的错误文案要明确说是原型上的键，实际：${thrownMessage}`).toBeTruthy();
 		expect(!thrownMessage.includes("Cannot read properties"), `「${key}」冒出了内部 TypeError，用户看不懂：${thrownMessage}`).toBeTruthy();
 		console.log(`  ① ${key} → ${thrownMessage}`);
 	}

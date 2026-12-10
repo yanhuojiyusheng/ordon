@@ -181,8 +181,8 @@ export function isEmptyTeam(memberCount: number): boolean {
  */
 export function firstBatchNotice(): string {
 	return [
-		"团队还没组建：首批成员需要用户批准。待批申请会自动打开审批框，可用 /steward status 再打开。",
-		"现在可以做的：只读调研、为根任务维护 plan、等用户处理审批；不要直接改文件、不要给成员派活、也不要提前结单根任务。",
+		"The team is not formed yet: first members need user approval. A pending request opens the approval panel automatically; reopen it with /steward status.",
+		"What you can do meanwhile: read-only research, keep the root task plan up to date, and wait for the user to handle the approval; do not edit files, do not assign work to members, and do not close the root task early.",
 	].join("\n");
 }
 

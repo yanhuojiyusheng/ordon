@@ -1081,8 +1081,8 @@ it("ensureDirs：看板路径被目录占用时报明确路径与原因，不删
 		expect(existsSync(board), "目录占位时 existsSync 仍应为 true（旧实现因此静默跳过）").toBeTruthy();
 		const warnings = ensureDirs(paths);
 		expect(warnings.length, `目录占位必须且只报一条降级：${JSON.stringify(warnings)}`).toBe(1);
-		expect(warnings[0]!.includes("共享黑板不可用") && warnings[0]!.includes(board), `告警须带「共享黑板不可用」与真实路径：${warnings[0]!}`).toBeTruthy();
-		expect(warnings[0]!.includes("目录"), `告警须说明是被目录占用：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("shared board unusable") && warnings[0]!.includes(board), `告警须带「共享黑板不可用」与真实路径：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("directory"), `告警须说明是被目录占用：${warnings[0]!}`).toBeTruthy();
 		expect(lstatSync(board).isDirectory(), "初始化不得删除或覆写占用路径的目录").toBeTruthy();
 		expect(readdirSync(board).length, "占用目录内容不得被改动").toBe(0);
 	} finally {
@@ -1104,8 +1104,8 @@ it("ensureDirs：看板路径是悬挂链接（POSIX）时报明确原因且不�
 		expect(!existsSync(board), "悬挂链接的 existsSync 应为 false（跟随目标失败）").toBeTruthy();
 		const warnings = ensureDirs(paths);
 		expect(warnings.length, `悬挂链接必须且只报一条降级：${JSON.stringify(warnings)}`).toBe(1);
-		expect(warnings[0]!.includes("共享黑板不可用") && warnings[0]!.includes(board), `告警须带路径：${warnings[0]!}`).toBeTruthy();
-		expect(warnings[0]!.includes("悬挂") && warnings[0]!.includes("不存在"), `告警须说明是悬挂链接：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("shared board unusable") && warnings[0]!.includes(board), `告警须带路径：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("dangling") && warnings[0]!.includes("missing"), `告警须说明是悬挂链接：${warnings[0]!}`).toBeTruthy();
 		expect(lstatSync(board).isSymbolicLink(), "悬挂链接不得被删除或改写").toBeTruthy();
 		expect(readlinkSync(board), `链接指向不得被改动：${readlinkSync(board)}`).toBe(missingTarget);
 	} finally {
@@ -1160,7 +1160,7 @@ it("ensureDirs：三态判定之后坏占位才抢进来时，EEXIST 复判仍�
 		}
 		expect(gated, `竞态闸门应恰好命中一次判型，实际 ${gated}`).toBe(1);
 		expect(warnings.length, `EEXIST 复判发现的坏占位必须报一条降级：${JSON.stringify(warnings)}`).toBe(1);
-		expect(warnings[0]!.includes("共享黑板不可用") && warnings[0]!.includes(board) && warnings[0]!.includes("目录"), `告警须带路径与占用原因：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("shared board unusable") && warnings[0]!.includes(board) && warnings[0]!.includes("directory"), `告警须带路径与占用原因：${warnings[0]!}`).toBeTruthy();
 		expect(lstatSync(board).isDirectory(), "复判只报不修：抢进来的目录不得被删除或覆写").toBeTruthy();
 	} finally {
 		fsFaults.lstatHook = null;
@@ -1205,7 +1205,7 @@ it("readBoard／readDepartmentBoard：FIFO 占位在真实读入口不阻塞，�
 		// 初始化：只报带路径与原因（特殊文件）的降级，FIFO 占位原样保留。
 		const warnings = ensureDirs(paths);
 		expect(warnings.length, `FIFO 占位必须且只报一条降级：${JSON.stringify(warnings)}`).toBe(1);
-		expect(warnings[0]!.includes("共享黑板不可用") && warnings[0]!.includes(paths.board) && warnings[0]!.includes("特殊文件"), `告警须带路径与原因：${warnings[0]!}`).toBeTruthy();
+		expect(warnings[0]!.includes("shared board unusable") && warnings[0]!.includes(paths.board) && warnings[0]!.includes("special file"), `告警须带路径与原因：${warnings[0]!}`).toBeTruthy();
 		expect(lstatSync(paths.board).isFIFO(), "初始化不得删除或改写 FIFO 占位").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

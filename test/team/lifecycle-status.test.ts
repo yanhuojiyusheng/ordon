@@ -912,8 +912,8 @@ it("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarn
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
 	try {
 		expect(degraded.length, `两条目录降级都必须上报：${JSON.stringify(degraded)}`).toBeGreaterThanOrEqual(2);
-		expect(degraded.some((message) => message.includes("成员状态目录不可用") && message.includes(paths.status)), `状态目录告警必须带路径：${JSON.stringify(degraded)}`).toBeTruthy();
-		expect(degraded.some((message) => message.includes("任务报告目录不可用") && message.includes(paths.reports)), `报告目录告警必须带路径：${JSON.stringify(degraded)}`).toBeTruthy();
+		expect(degraded.some((message) => message.includes("member status directory unusable") && message.includes(paths.status)), `状态目录告警必须带路径：${JSON.stringify(degraded)}`).toBeTruthy();
+		expect(degraded.some((message) => message.includes("task reports directory unusable") && message.includes(paths.reports)), `报告目录告警必须带路径：${JSON.stringify(degraded)}`).toBeTruthy();
 	} finally {
 		rt.stop();
 	}
@@ -942,7 +942,7 @@ it("startup-dirs：根看板被目录占用时构造期报明确路径与原因�
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => warned.push(message) });
 	try {
 		expect(warned.length, `看板被目录占用必须报一条降级：${JSON.stringify(warned)}`).toBe(1);
-		expect(warned[0]?.includes("共享黑板不可用") && warned[0]?.includes(paths.board) && warned[0]?.includes("目录"), `告警须同时带「共享黑板不可用」、真实路径与占用原因：${warned[0]}`).toBeTruthy();
+		expect(warned[0]?.includes("shared board unusable") && warned[0]?.includes(paths.board) && warned[0]?.includes("directory"), `告警须同时带「共享黑板不可用」、真实路径与占用原因：${warned[0]}`).toBeTruthy();
 		// 只降级：目录被占不影响启动与团队读取，占用目录本身也不得被清理。
 		expect(rt.paths.root, "看板降级时构造仍须完成").toBe(paths.root);
 		expect(rt.members().length, "看板降级时团队读取仍须可用").toBe(0);

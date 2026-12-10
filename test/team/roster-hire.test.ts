@@ -22,7 +22,7 @@ it("codename：岗位名被拒", () => {
 		try {
 			assertCodename(bad, "x");
 		} catch (error) {
-			threw = /岗位名/.test((error as Error).message);
+			threw = /role name/.test((error as Error).message);
 		}
 		expect(threw, `${bad} 应该被拒`).toBeTruthy();
 	}
@@ -65,7 +65,7 @@ it("批量雇佣：重名 codename 整批不落盘", () => {
 	} catch (error) {
 		threw = (error as Error).message;
 	}
-	expect(/已被 a1 占用/.test(threw), `应报 codename 冲突，实际: ${threw || "(无异常)"}`).toBeTruthy();
+	expect(/is taken by a1/.test(threw), `应报 codename 冲突，实际: ${threw || "(无异常)"}`).toBeTruthy();
 	expect(Object.keys(team.members).length, "整批失败时不该有人落盘").toBe(0);
 });
 
@@ -81,7 +81,7 @@ it("批量雇佣：暂离窗口内的同代号也算占用（同名重招除外�
 	} catch (error) {
 		threw = (error as Error).message;
 	}
-	expect(/暂离成员 w1/.test(threw), `同代号暂离者应拦住新招，实际: ${threw || "(无异常)"}`).toBeTruthy();
+	expect(/held by suspended member w1/.test(threw), `同代号暂离者应拦住新招，实际: ${threw || "(无异常)"}`).toBeTruthy();
 	expect(!team.members.w2, "被拒时 w2 不该落盘").toBeTruthy();
 	expect(Object.keys(team.members).length, "整批拒掉后花名册仍为空").toBe(0);
 	// 同名重招不属于冲突：这个槽位本来就会摘掉旧召回条目、换新代次。
@@ -175,7 +175,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(approvalBatchThreshold(10, tiny), `10×0.3000000000001 应向上取整为 4，实际 ${approvalBatchThreshold(10, tiny)}`).toBe(4);
 	expect(evaluateHire(mk(10), cfg(tiny), 3).needsApproval, `3 人 < 4 人门槛应免审，实际：${evaluateHire(mk(10), cfg(tiny), 3).reason}`).toBe(false);
 	expect(evaluateHire(mk(10), cfg(tiny), 4).needsApproval, `4 人已达门槛应审批，实际：${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBe(true);
-	expect(evaluateHire(mk(10), cfg(tiny), 4).reason.includes("审批门槛 4 人"), `门槛文案应印 4：${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBeTruthy();
+	expect(evaluateHire(mk(10), cfg(tiny), 4).reason.includes("approval threshold 4 people"), `门槛文案应印 4：${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBeTruthy();
 
 	// `11×0.36363636363636365 = 4.00000000000000015…`：4/11 严格小于该阈值，门槛必须是 5 人。
 	// 用 double 除法（`batch/current >= g`）会因舍入把 4 判成达标 —— 这里钉死不许退回浮点比较。
@@ -183,7 +183,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(approvalBatchThreshold(11, longRatio), `11×0.36363636363636365 应向上取整为 5，实际 ${approvalBatchThreshold(11, longRatio)}`).toBe(5);
 	expect(evaluateHire(mk(11), cfg(longRatio), 4).needsApproval, `4 人 < 5 人门槛应免审，实际：${evaluateHire(mk(11), cfg(longRatio), 4).reason}`).toBe(false);
 	expect(evaluateHire(mk(11), cfg(longRatio), 5).needsApproval, `5 人已达门槛应审批，实际：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBe(true);
-	expect(evaluateHire(mk(11), cfg(longRatio), 5).reason.includes("审批门槛 5 人"), `门槛文案应印 5：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBeTruthy();
+	expect(evaluateHire(mk(11), cfg(longRatio), 5).reason.includes("approval threshold 5 people"), `门槛文案应印 5：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBeTruthy();
 
 	// 反向对照：普通百分比不能被精确化改坏。
 	expect(approvalBatchThreshold(25, 0.28), `25×28% 应向上取整为 7，实际 ${approvalBatchThreshold(25, 0.28)}`).toBe(7);
@@ -198,7 +198,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(approvalBatchThreshold(10, 0), `增幅阈值 0 应回落最小批次 1，实际 ${approvalBatchThreshold(10, 0)}`).toBe(1);
 	const zeroVerdict = evaluateHire(mk(10), cfg(0), 1);
 	expect(zeroVerdict.needsApproval, `0 档 10 人招 1 人应审批，实际：${zeroVerdict.reason}`).toBe(true);
-	expect(zeroVerdict.reason.includes("审批门槛 1 人"), `0 档文案应说明按最小批次 1 执行：${zeroVerdict.reason}`).toBeTruthy();
+	expect(zeroVerdict.reason.includes("approval threshold 1 person"), `0 档文案应说明按最小批次 1 执行：${zeroVerdict.reason}`).toBeTruthy();
 	expect(!zeroVerdict.reason.includes("ceil(10×0%)"), `0 档文案不该印不成立的算式 ceil(10×0%)：${zeroVerdict.reason}`).toBeTruthy();
 
 	// 文案精度：阈值百分比按配置十进制字面量精确打印，`Math.round` 那版会把 30.1% 印成 30%。

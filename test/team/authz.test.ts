@@ -47,7 +47,7 @@ describe("授权：谁能对谁做什么", () => {
 		const team = fixtureTeam();
 		const worker = authorize(team, { from: "cw", action: "fire", target: "cr" });
 		expect(worker.ok, "worker 竟然能解雇人").toBe(false);
-		expect(worker.reason ?? "").toContain("没有管理权限");
+		expect(worker.reason ?? "").toContain("no management permission");
 		const ghost = authorize(team, { from: "gone", action: "note", target: "dw" });
 		expect(ghost.ok, "已解雇的成员仍能发号施令").toBe(false);
 		const boss = authorize(team, { from: "boss", action: "fire", target: "dm" });

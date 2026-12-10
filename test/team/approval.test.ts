@@ -302,8 +302,8 @@ it("审批：拒绝后继续拦截实施与派活，团队保持为空", async (
 
 	// 等审批期间：改文件、派活、收尾都要被拦（只读调研才放行）。
 	const blocked = runtime.blockedFromEditing() ?? "";
-	expect(/批准/.test(blocked), `等审批时应拦改文件并说明原因：${blocked}`).toBeTruthy();
-	expect(/first|首批|组队/.test(blocked) || /等用户批准/.test(blocked), `拦截文案要指向组队审批：${blocked}`).toBeTruthy();
+	expect(/user approval/i.test(blocked), `等审批时应拦改文件并说明原因：${blocked}`).toBeTruthy();
+	expect(/team is not formed|first members/i.test(blocked) || /等用户批准/.test(blocked), `拦截文案要指向组队审批：${blocked}`).toBeTruthy();
 	expect(runtime.blockedByDraft(), "等审批时 talk/hire 也要被拦").not.toBe(undefined);
 	let talked = false;
 	try {

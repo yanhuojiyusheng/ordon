@@ -220,7 +220,7 @@ it("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk
 	// 提交首批雇佣申请：落入审批，期间继续拦截
 	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	expect(!asked.ok && runtime.pendingApproval(), "空团队首批应先立申请").toBeTruthy();
-	expect(/用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时继续拦成员派活与 talk").toBeTruthy();
+	expect(/user approval|用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时继续拦成员派活与 talk").toBeTruthy();
 	expect(/已经有一份待批准的雇佣申请/.test(runtime.hireBlock() ?? ""), "已有待批申请时防重复提交").toBeTruthy();
 
 	// 用户批准后立即全面放行，后续新任务全程零门禁

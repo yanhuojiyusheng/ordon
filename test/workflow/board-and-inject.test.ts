@@ -124,7 +124,7 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 		clearBoard();
 		expect(readBoard(paths), "看板缺失应返回空串").toBe("");
 		const missing = buildStewardState({ task: "巡检", team: missingTeam, statuses: [], board: readBoard(paths) });
-		expect(missing && !missing.state.includes("看板存在但不可读"), "看板缺失不得产生不可读告警").toBeTruthy();
+		expect(missing && !missing.state.includes("board exists but is unreadable"), "看板缺失不得产生不可读告警").toBeTruthy();
 
 		// 直接 FIFO：读入口仍按空板处理（且不阻塞），不能升级成告警。
 		execFileSync("mkfifo", [paths.board]);
@@ -140,7 +140,7 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 		mkdirSync(`${paths.board}.target`, { recursive: true });
 		symlinkSync(`${paths.board}.target`, paths.board);
 		const symlinkWarning = readBoard(paths);
-		expect(symlinkWarning.includes("看板存在但不可读") && symlinkWarning.includes(paths.board), `软链指向目录必须告警且带路径：${symlinkWarning}`).toBeTruthy();
+		expect(symlinkWarning.includes("board exists but is unreadable") && symlinkWarning.includes(paths.board), `软链指向目录必须告警且带路径：${symlinkWarning}`).toBeTruthy();
 
 		// 0000 权限：已存在但读不动，告警必须带 EACCES 与路径，并能穿过 board 工具与状态块注入。
 		if (process.getuid?.() !== 0) {
@@ -148,7 +148,7 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 			writeFileSync(paths.board, "# 根看板\n", "utf8");
 			chmodSync(paths.board, 0o000);
 			const denied = readBoard(paths);
-			expect(denied.includes("看板存在但不可读") && denied.includes("EACCES") && denied.includes(paths.board), `0000 看板必须告警：${denied}`).toBeTruthy();
+			expect(denied.includes("board exists but is unreadable") && denied.includes("EACCES") && denied.includes(paths.board), `0000 看板必须告警：${denied}`).toBeTruthy();
 			const built = buildStewardState({ task: "巡检", team: missingTeam, statuses: [], board: denied });
 			expect(built && built.state.includes(denied), `注入块必须显示不可读告警：${built?.state}`).toBeTruthy();
 			const { createBoardTool } = __load1;
@@ -167,7 +167,7 @@ it("看板读取：0000／指向非普通文件的软链可见告警；缺失／
 		mkdirSync(`${deptBoard}.target`, { recursive: true });
 		symlinkSync(`${deptBoard}.target`, deptBoard);
 		const deptWarning = readDepartmentBoard(paths, "docs");
-		expect(deptWarning.includes("看板存在但不可读") && deptWarning.includes(deptBoard), `部门看板软链指向目录必须告警：${deptWarning}`).toBeTruthy();
+		expect(deptWarning.includes("board exists but is unreadable") && deptWarning.includes(deptBoard), `部门看板软链指向目录必须告警：${deptWarning}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

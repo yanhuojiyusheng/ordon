@@ -287,7 +287,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		const bossTalk = createBossTalkTool(() => runtime as unknown as StewardRuntime);
 
 		const selfBlocked = await callTool(bossTalk, "bt2", { target: "boss", text: "自言自语" });
-		expect(selfBlocked.isError && selfBlocked.details?.status === "blocked" && textOf(selfBlocked).includes("给自己"), `boss 自发自收必须返回 status=blocked：${JSON.stringify(selfBlocked)}`).toBeTruthy();
+		expect(selfBlocked.isError && selfBlocked.details?.status === "blocked" && textOf(selfBlocked).includes("to yourself"), `boss 自发自收必须返回 status=blocked：${JSON.stringify(selfBlocked)}`).toBeTruthy();
 
 		const overlongBlocked = await callTool(bossTalk, "bt3", { target: "w1", text: "超".repeat(401) });
 		expect(overlongBlocked.isError && overlongBlocked.details?.status === "blocked" && textOf(overlongBlocked).includes("过长"), `超长 talk 必须返回 status=blocked：${JSON.stringify(overlongBlocked)}`).toBeTruthy();

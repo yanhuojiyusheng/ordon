@@ -94,13 +94,13 @@ it("worktree：manager worktree 工具支持本部门 init/merge/sync/list/show/
 		expect(!listed.includes("t-docs-1") && !listed.includes("t-direct-1") && !listed.includes("t-unknown-1"), `本部门 list 不得泄漏其他部门/直属/未知条目：${listed}`).toBeTruthy();
 
 		const deniedDocs = await sendWt("m_core", { action: "drop", taskId: "t-docs-1" });
-		expect(deniedDocs.includes("拒绝") && existsSync(wtDocs.path), `跨部门 drop 必须拒绝并保留目录：${deniedDocs}`).toBeTruthy();
+		expect(deniedDocs.includes("Refused") && existsSync(wtDocs.path), `跨部门 drop 必须拒绝并保留目录：${deniedDocs}`).toBeTruthy();
 
 		const deniedDirect = await sendWt("m_core", { action: "show", taskId: "t-direct-1" });
-		expect(deniedDirect.includes("拒绝"), `直属 worktree show 必须拒绝：${deniedDirect}`).toBeTruthy();
+		expect(deniedDirect.includes("Refused"), `直属 worktree show 必须拒绝：${deniedDirect}`).toBeTruthy();
 
 		const deniedUnknown = await sendWt("m_core", { action: "drop", taskId: "t-unknown-1" });
-		expect(deniedUnknown.includes("拒绝") && existsSync(wtUnknown.path), `未知归属 drop 必须保守拒绝：${deniedUnknown}`).toBeTruthy();
+		expect(deniedUnknown.includes("Refused") && existsSync(wtUnknown.path), `未知归属 drop 必须保守拒绝：${deniedUnknown}`).toBeTruthy();
 
 		const pruned = await sendWt("m_core", { action: "prune" });
 		expect(pruned.includes("t-core-empty") && !existsSync(wtCoreEmpty.path), `本部门 prune 应清理本部门无效条目：${pruned}`).toBeTruthy();

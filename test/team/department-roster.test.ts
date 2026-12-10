@@ -82,7 +82,7 @@ it("部门：只有 boss 能建部，且建部必须带在岗部长", () => {
 	} catch (error) {
 		threw = (error as Error).message;
 	}
-	expect(/没有成员/.test(threw), `点了不在岗的人当部长应被拒：${threw}`).toBeTruthy();
+	expect(/no member/.test(threw), `点了不在岗的人当部长应被拒：${threw}`).toBeTruthy();
 	const dept = createDepartment(team, paths, { name: "docs", manager: "m1" });
 	expect(dept.name, "部门名不对").toBe("docs");
 	expect(dept.manager, "部长应是 m1").toBe("m1");
@@ -96,7 +96,7 @@ it("部门：只有 boss 能建部，且建部必须带在岗部长", () => {
 	} catch (error) {
 		threw = (error as Error).message;
 	}
-	expect(/已存在/.test(threw), `重复建部应被拒：${threw}`).toBeTruthy();
+	expect(/already exists/.test(threw), `重复建部应被拒：${threw}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -174,7 +174,7 @@ it("部门：多人进新部门必须带部长，单人可以先落位等补任"
 		{ name: "w2", role: "worker", department: "ops" },
 	]);
 	expect(!many.ok, "多人进新部门却没带部长应被拒").toBeTruthy();
-	expect(/部长/.test(reasonOf(many)), `拒绝理由要说清缺部长：${reasonOf(many)}`).toBeTruthy();
+	expect(/manager/.test(reasonOf(many)), `拒绝理由要说清缺部长：${reasonOf(many)}`).toBeTruthy();
 	expect(checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "单人进新部门应放行").toBeTruthy();
 	expect(checkDepartments(team, [{ name: "boss-up", role: "worker", department: "" }]).ok, "直属 boss 不受部门规则限制").toBeTruthy();
 	expect(!checkDepartments(team, [{ name: "w9", role: "worker", department: "general" }]).ok, "general 不再是合法部门名").toBeTruthy();
@@ -220,6 +220,33 @@ it("部门：跨任务保存，老数据里的 general 迁成「直属 boss」",
 	const again = loadTeam(paths);
 	expect(again.departments.some((d) => d.name === "docs" && d.manager === "g1"), "部门没存下来").toBeTruthy();
 	expect(memberOf(again, "g1").department, "归属没存下来").toBe("docs");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+it("部门：老数据的中文别名「全局／默认」同样迁成直属 boss（中文兼容不随英文化丢失）", () => {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-alias-")));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const legacy = {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root: dir,
+		departments: [
+			{ name: "全局", manager: "g1", members: ["g1"] },
+			{ name: "默认", manager: "g3", members: ["g3"] },
+		],
+		members: {
+			g1: { name: "g1", codename: "老一", role: "manager", department: "全局", hiredAt: "", sessionFile: "" },
+			g3: { name: "g3", codename: "老三", role: "worker", department: "默认", hiredAt: "", sessionFile: "" },
+		},
+	};
+	writeFileSync(paths.team, JSON.stringify(legacy));
+	const team = loadTeam(paths);
+	expect(migrateDirect(team), "中文别名老数据也应被迁移").toBeTruthy();
+	expect(team.departments.length, "「全局／默认」假部门应被删掉").toBe(0);
+	expect(departmentOf(memberOf(team, "g1")), "成员归属应清成直属 boss").toBe("");
+	expect(departmentOf(memberOf(team, "g3")), "「默认」上的成员同样清成直属 boss").toBe("");
+	expect(departmentLabel(memberOf(team, "g3")), "zh 缺省仍输出旧中文字面（下游面板依赖）").toBe("boss 直属");
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -492,7 +519,7 @@ it("多级部门树：parent 持久化、maxDepartmentDepth 校验、直属/祖�
 		} catch (error) {
 			depthErr = (error as Error).message;
 		}
-		expect(depthErr.includes("部门层级超出上限"), `超出默认 2 级必须拦截：${depthErr}`).toBeTruthy();
+		expect(depthErr.includes("department nesting exceeds the limit"), `超出默认 2 级必须拦截：${depthErr}`).toBeTruthy();
 
 		saveTeam(paths, team);
 		const reloaded = loadTeam(paths);
@@ -725,7 +752,7 @@ it("两级可见与汇报链：boss 与各级部长向下只看两级、底层�
 		expect(authorize(team, { from: "w_l1", action: "talk", target: "l2a1" }).ok, "一级部门直属员工（小陆）可对称 talk 本部二级部长（陈屿）").toBeTruthy();
 		expect(!authorize(team, { from: "w_l1", action: "create_task", target: "l2a1" }).ok, "非部长直属员工无 create_task 权").toBeTruthy();
 		const crossDenied = authorize(team, { from: "w_leaf1", action: "talk", target: "direct1" });
-		expect(!crossDenied.ok && reasonOf(crossDenied).includes("Boss 直属"), `跨分支拦截应点明目标真实归属：${reasonOf(crossDenied)}`).toBeTruthy();
+		expect(!crossDenied.ok && reasonOf(crossDenied).includes("Boss direct report"), `跨分支拦截应点明目标真实归属：${reasonOf(crossDenied)}`).toBeTruthy();
 		expect(!authorize(team, { from: "l2a1", action: "talk", target: "direct1" }).ok, "二级部长不可跨级联系 Boss 直属").toBeTruthy();
 		expect(!authorize(team, { from: "l2a1", action: "create_task", target: "direct1" }).ok, "二级部长不可跨级给 Boss 直属派单").toBeTruthy();
 
@@ -845,7 +872,7 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 			await inner(rt).delivery.handleMemberDept({ name: "w2", generation: 1 }, {
 				kind: "dept", requestId: "r-deep", generation: 1, action: "create", name: "l3", manager: "w3",
 			});
-			expect(replies.at(-1)?.includes("层级超出上限"), `二级部长再建子部应被 maxDepartmentDepth 拦截：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("nesting exceeds the limit"), `二级部长再建子部应被 maxDepartmentDepth 拦截：${replies.at(-1)}`).toBeTruthy();
 
 			await inner(rt).delivery.handleMemberDept({ name: "m1", generation: 1 }, {
 				kind: "dept", requestId: "r-out", generation: 1, action: "move", department: "eng", members: ["other"],
@@ -860,7 +887,7 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 			await inner(rt).delivery.handleMemberDept({ name: "w3", generation: 1 }, {
 				kind: "dept", requestId: "r-worker", generation: 1, action: "create", name: "bad", manager: "w1",
 			});
-			expect(replies.at(-1)?.includes("主管"), `普通员工不得调用 dept：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("department manager"), `普通员工不得调用 dept：${replies.at(-1)}`).toBeTruthy();
 
 			// 6) boss 可将成员调回直属 boss
 			const back = await runTool(bossDeptTool, "t3", { action: "move", department: "", members: ["w4"] }, undefined, undefined, {});

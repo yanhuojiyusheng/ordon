@@ -113,7 +113,7 @@ it("暂离：在岗成员占用同代号时拒绝召回，盘面保持原样", a
 	runtime.pool.abort = async () => {};
 	const denied = await runtime.recall("w1");
 	expect(!denied.ok, "同代号冲突必须拒绝召回").toBeTruthy();
-	expect(/占用/.test(denied.message) && /w2/.test(denied.message), `回执要指名冲突者：${denied.message}`).toBeTruthy();
+	expect(/is held by/.test(denied.message) && /w2/.test(denied.message), `回执要指名冲突者：${denied.message}`).toBeTruthy();
 	expect(!loadTeam(paths).members.w1, "被拒时不得把 w1 写回盘面").toBeTruthy();
 	expect(loadTeam(paths).members.w2?.codename, "在岗成员不受影响").toBe("阿一");
 	expect(runtime.recalls().some((r) => r.name === "w1"), "被拒后暂离记录保留").toBeTruthy();

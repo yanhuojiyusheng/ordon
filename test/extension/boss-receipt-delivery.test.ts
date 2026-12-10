@@ -95,7 +95,7 @@ it("M11：被拒的派活结论里不出现「已派给」", async () => {
 	await internals(runtime).handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "talk-42", generation: 1, target: "w1", task: "改 README" });
 	const reply = toManager.map((r) => r.text).join("\n");
 	expect(!reply.includes("已派给"), `被拒的派活回了「已派给」：${reply}`).toBeTruthy();
-	expect(reply.includes("拒绝"), `结论里应当说清拒绝理由：${reply}`).toBeTruthy();
+	expect(reply.includes("Refused"), `结论里应当说清拒绝理由：${reply}`).toBeTruthy();
 	expect(toManager.length === 1 && toManager[0]?.name === "m1", "应主动向发起人的会话投递一次结论").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });

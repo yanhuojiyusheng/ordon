@@ -54,8 +54,8 @@ function exactPercent(ratio: number): string {
  */
 function thresholdPhrase(current: number, growth: number): string {
 	const exact = decimalRatio(growth);
-	if (!exact || exact.num === BigInt(0)) return "审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）";
-	return `审批门槛 ${approvalBatchThreshold(current, growth)} 人（增幅 ${exactPercent(growth)}）`;
+	if (!exact || exact.num === BigInt(0)) return "approval threshold 1 person (growth threshold 0%, minimum batch of 1)";
+	return `approval threshold ${approvalBatchThreshold(current, growth)} people (growth ${exactPercent(growth)})`;
 }
 
 /** 达到 10 人后触发审批的单批最小人数：按配置里的十进制字面量精确向上取整（BigInt 整数算术，不下浮点噪声）。 */

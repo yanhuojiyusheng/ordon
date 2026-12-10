@@ -34,19 +34,19 @@ function inspectBoardPath(file: string): BoardPathState {
 			// 旧黑板可能是软链：能落到普通文件就算正常看板；悬挂/指向非普通文件的链接点名告警，不删不改。
 			const target = statSync(file, { throwIfNoEntry: false });
 			if (!target) {
-				return { kind: "abnormal", reason: "共享黑板是指向不存在目标的悬挂符号链接，不会自动删除或改写，请手工修复链接或目标文件" };
+				return { kind: "abnormal", reason: "the shared board is a dangling symlink to a missing target; it is never deleted or rewritten automatically, fix the link or the target file manually" };
 			}
-			return target.isFile() ? { kind: "file" } : { kind: "abnormal", reason: "共享黑板的符号链接指向的不是普通文件" };
+			return target.isFile() ? { kind: "file" } : { kind: "abnormal", reason: "the shared board symlink does not point at a regular file" };
 		}
 		if (entry.isFile()) return { kind: "file" };
 		return {
 			kind: "abnormal",
 			reason: entry.isDirectory()
-				? "共享黑板路径被目录占用，不是普通文件（不会自动删除该目录）"
-				: "共享黑板路径被特殊文件（管道/设备/套接字等）占用，不是普通文件",
+				? "the shared board path is occupied by a directory, not a regular file (that directory is never deleted)"
+				: "the shared board path is occupied by a special file (pipe/device/socket etc.), not a regular file",
 		};
 	} catch (error) {
-		return { kind: "abnormal", reason: `无法检查共享黑板路径（${(error as Error).message}）` };
+		return { kind: "abnormal", reason: `cannot inspect the shared board path (${(error as Error).message})` };
 	}
 }
 
@@ -64,20 +64,20 @@ export function ensureDirs(paths: StewardPaths): string[] {
 	// 状态目录致命：建不出来就直接抛。
 	mkdirSync(paths.root, { recursive: true });
 	const subdirs: Array<[string, string]> = [
-		[paths.agents, "角色提示词"],
-		[paths.status, "成员状态"],
-		[paths.reports, "任务报告"],
-		[paths.notes, "交接笔记"],
-		[paths.sessions, "成员会话"],
-		[paths.archive, "暂离归档"],
-		[paths.logs, "运行日志"],
-		[paths.tmp, "临时文件"],
+		[paths.agents, "role prompts"],
+		[paths.status, "member status"],
+		[paths.reports, "task reports"],
+		[paths.notes, "handover notes"],
+		[paths.sessions, "member sessions"],
+		[paths.archive, "suspension archive"],
+		[paths.logs, "runtime logs"],
+		[paths.tmp, "temp files"],
 	];
 	for (const [dir, what] of subdirs) {
 		try {
 			mkdirSync(dir, { recursive: true });
 		} catch (error) {
-			warnings.push(`${what}目录不可用：${dir}（受影响功能已降级：${(error as Error).message}）`);
+			warnings.push(`${what} directory unusable: ${dir} (affected features degraded: ${(error as Error).message})`);
 		}
 	}
 	// 共享黑板：空文件即可，boss 第一次写时再填内容。
@@ -89,7 +89,7 @@ export function ensureDirs(paths: StewardPaths): string[] {
 	const board = boardFile(paths);
 	const state = inspectBoardPath(board);
 	if (state.kind === "abnormal") {
-		warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${state.reason}）`);
+		warnings.push(`shared board unusable: ${board} (affected features degraded: ${state.reason})`);
 	} else if (state.kind === "missing") {
 		try {
 			writeFileSync(board, "", { flag: "wx" });
@@ -100,10 +100,10 @@ export function ensureDirs(paths: StewardPaths): string[] {
 				// 目录/悬挂链接/管道等异常占位必须报出来。
 				const raced = inspectBoardPath(board);
 				if (raced.kind === "abnormal") {
-					warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${raced.reason}）`);
+					warnings.push(`shared board unusable: ${board} (affected features degraded: ${raced.reason})`);
 				}
 			} else {
-				warnings.push(`共享黑板不可用：${board}（受影响功能已降级：${(error as Error).message}）`);
+				warnings.push(`shared board unusable: ${board} (affected features degraded: ${(error as Error).message})`);
 			}
 		}
 	}
@@ -213,36 +213,36 @@ function checkMember(
 	name: string,
 	value: unknown,
 ): { ok: true; member: Member; warn?: string } | { ok: false; reason: string } {
-	if (!isRecord(value)) return { ok: false, reason: "不是对象" };
-	if (typeof value.name !== "string" || !value.name) return { ok: false, reason: "缺少 name" };
+	if (!isRecord(value)) return { ok: false, reason: "not an object" };
+	if (typeof value.name !== "string" || !value.name) return { ok: false, reason: "missing name" };
 	// name 是 id，也是磁盘文件名与 `team.members[...]` 的键。两者不一致，从键查人就查不到。
-	if (value.name !== name) return { ok: false, reason: `name 「${value.name}」与键名「${name}」不一致` };
+	if (value.name !== name) return { ok: false, reason: `name "${value.name}" does not match the key "${name}"` };
 	try {
 		assertSafeName(value.name, "member name");
 	} catch (error) {
 		return { ok: false, reason: (error as Error).message };
 	}
 	// codename 是给人念的，中文/空格都合法，所以只要求非空字符串，不走 assertSafeName。
-	if (typeof value.codename !== "string" || !value.codename.trim()) return { ok: false, reason: "缺少 codename" };
+	if (typeof value.codename !== "string" || !value.codename.trim()) return { ok: false, reason: "missing codename" };
 	let role: Role;
 	let warn: string | undefined;
 	if (value.role === undefined) {
 		// 老数据里可能整份没写 role（那时还靠 `toolsForRole()` 的默认值兜）。
 		// 按 worker 补上，但**不静默**：默认值正是「笔误也拿到写权限」的来源。
 		role = "worker";
-		warn = "缺少岗位 role，按 worker 处理（老数据）";
+		warn = "missing role; treated as worker (legacy data)";
 	} else if (isRole(value.role)) {
 		role = value.role;
 	} else {
-		return { ok: false, reason: `未知岗位 role=${JSON.stringify(value.role)}（只认 ${KNOWN_ROLES.join("/")}）` };
+		return { ok: false, reason: `unknown role=${JSON.stringify(value.role)} (only ${KNOWN_ROLES.join("/")} accepted)` };
 	}
 	const department = typeof value.department === "string" ? value.department : warn ? "" : undefined;
-	if (department === undefined) return { ok: false, reason: "缺少 department" };
+	if (department === undefined) return { ok: false, reason: "missing department" };
 	// 老花名册里没有 generation 是正常的（那时还没有代次概念），当第 1 代补上；
 	// 全仓到处都在用 `generation ?? 1`，这里补上才和读取端一致。
 	const generation = value.generation === undefined ? 1 : value.generation;
 	if (typeof generation !== "number" || !Number.isInteger(generation) || generation < 1) {
-		return { ok: false, reason: `generation 应是正整数，实际 ${JSON.stringify(generation)}` };
+		return { ok: false, reason: `generation must be a positive integer, got ${JSON.stringify(generation)}` };
 	}
 	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : undefined;
 	const thinkingLevel = isThinkingLevel(value.thinkingLevel) ? value.thinkingLevel : undefined;
@@ -320,10 +320,10 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	for (const [name, value] of Object.entries(raw.members)) {
 		const checked = checkMember(name, value);
 		if (!checked.ok) {
-			warnings.push(`花名册里成员「${name}」不可用，已跳过：${checked.reason}`);
+			warnings.push(`unusable roster member "${name}", skipped: ${checked.reason}`);
 			continue;
 		}
-		if (checked.warn) warnings.push(`花名册里成员「${name}」：${checked.warn}`);
+		if (checked.warn) warnings.push(`roster member "${name}": ${checked.warn}`);
 		members[name] = checked.member;
 	}
 
@@ -331,14 +331,14 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	const seenDepartments = new Set<string>();
 	raw.departments.forEach((value, index) => {
 		if (!isRecord(value) || typeof value.name !== "string" || !value.name.trim()) {
-			warnings.push(`花名册里第 ${index + 1} 个部门不可用，已跳过：缺少 name`);
+			warnings.push(`unusable roster department #${index + 1}, skipped: missing name`);
 			return;
 		}
 		// 归一化：成员侧的 departmentOf() 会 trim，部门名若不 trim 会让 departmentBy()
 		// 的全等匹配失配（部长清空、成员挂空部门、上报直落 boss）。
 		const name = value.name.trim();
 		if (seenDepartments.has(name)) {
-			warnings.push(`花名册里第 ${index + 1} 个部门「${name}」重复，已保留先出现的同名片`);
+			warnings.push(`duplicate roster department "${name}" (#${index + 1}); the first card with that name is kept`);
 			return;
 		}
 		seenDepartments.add(name);
@@ -405,7 +405,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		raw.recalls.forEach((value, index) => {
 			const parsed = checkRecall(value);
 			if (parsed) recalls.push(parsed);
-			else warnings.push(`花名册里第 ${index + 1} 条暂离记录不可用，已跳过`);
+			else warnings.push(`unusable roster suspension record #${index + 1}, skipped`);
 		});
 		if (recalls.length) team.recalls = recalls;
 	}
@@ -414,13 +414,13 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		const value = raw[field];
 		if (value === undefined) continue;
 		if (!isRecord(value)) {
-			warnings.push(`花名册里 ${field} 形状不对，已忽略`);
+			warnings.push(`roster field ${field} has the wrong shape, ignored`);
 			continue;
 		}
 		const clean = bareRecord<number>(undefined);
 		for (const [key, entry] of Object.entries(value)) {
 			if (typeof entry !== "number" || !Number.isFinite(entry)) {
-				warnings.push(`花名册里 ${field}.${key} 不是数字，已跳过`);
+				warnings.push(`roster field ${field}.${key} is not a number, skipped`);
 				continue;
 			}
 			// 键必须跟成员名同规则：这几张表都是「按成员名索引」的，键写歪一个字符
@@ -430,7 +430,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 				try {
 					assertSafeName(key, "member name");
 				} catch (error) {
-					warnings.push(`花名册里 ${field}.${JSON.stringify(key)} 的名字不合法，已跳过：${(error as Error).message}`);
+					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(key)}, skipped: ${(error as Error).message}`);
 					continue;
 				}
 			}
@@ -494,7 +494,7 @@ export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurr
 	withStateLock(paths, () => {
 		const disk = loadTeam(paths);
 		if (options.requireCurrent && (disk.revision ?? 0) !== (team.revision ?? 0)) {
-			throw new TeamError("花名册刚刚更新，请重试", paths.team);
+			throw new TeamError("the roster was just updated, retry", paths.team);
 		}
 		const next = mergeTeam(team, disk);
 		writeJsonAtomic(paths.team, next);
@@ -741,21 +741,21 @@ export function validateHireMembers(
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
-		if (lowered === "boss") throw new TeamError("boss 是前台会话的保留名称", paths.team);
+		if (lowered === "boss") throw new TeamError("boss is the reserved name of the foreground session", paths.team);
 		if (RESERVED_ROLE_NAMES.has(lowered)) {
-			throw new TeamError(`「${name}」是内置角色保留名称，不能用作团队成员 id（请改用稳定成员 id 如 w1/r1）`, paths.team);
+			throw new TeamError(`"${name}" is a reserved built-in role name and cannot be a team member id (use a stable id such as w1/r1)`, paths.team);
 		}
 		if (input.role !== undefined && input.role !== "manager" && !isStaffRole(input.role)) {
-			throw new TeamError(`不能雇佣角色 ${input.role}`, paths.team);
+			throw new TeamError(`cannot hire role ${input.role}`, paths.team);
 		}
 		if (input.thinkingLevel !== undefined && !isThinkingLevel(input.thinkingLevel)) {
-			throw new TeamError(`不支持的 thinkingLevel：${input.thinkingLevel}（可选：${THINKING_LEVELS.join("/")}）`, paths.team);
+			throw new TeamError(`unsupported thinkingLevel: ${input.thinkingLevel} (available: ${THINKING_LEVELS.join("/")})`, paths.team);
 		}
 		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
-		if (clash) throw new TeamError(`codename 「${code}」已被 ${clash} 占用，换一个`, paths.team);
+		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
 		// 暂离窗口里的人不在 members 里，却随时可能被召回（还回原代号）：同代号新招会让
 		// findCodename/locate 同时命中两人、target 解析到错人。同名的重招不拦（hireMember 会
 		// 顺手摘掉这个人的旧召回条目，等于同一代次槽位换新）。
@@ -763,7 +763,7 @@ export function validateHireMembers(
 		if (recalled) {
 			const remainMinutes = Math.max(1, Math.ceil((recalled.deadline - Date.now()) / 60000));
 			throw new TeamError(
-				`codename 「${code}」已被暂离成员 ${recalled.name} 占用（${remainMinutes} 分钟内仍可召回），换一个或等窗口结束`,
+				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
 				paths.team,
 			);
 		}
@@ -863,7 +863,7 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	const codenameHolder = findCodename(team, entry.member.codename);
 	if (codenameHolder && codenameHolder !== entry.name) {
 		throw new TeamError(
-			`codename 「${entry.member.codename}」已被在岗成员 ${codenameHolder} 占用，无法召回 ${entry.name}：请先暂离对方或等其离职后再召回`,
+			`codename "${entry.member.codename}" is held by an on-duty member ${codenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
 			"",
 		);
 	}
@@ -1010,9 +1010,9 @@ export class CodenameError extends Error {
 export function assertCodename(value: string | undefined, fallback: string): string {
 	const raw = (value ?? "").trim();
 	if (!raw) return fallback;
-	if (/[\r\n\t]/.test(raw)) throw new CodenameError(`codename 不能包含换行或制表符: ${JSON.stringify(raw)}`);
+	if (/[\r\n\t]/.test(raw)) throw new CodenameError(`codename cannot contain newlines or tabs: ${JSON.stringify(raw)}`);
 	const flat = raw.replace(/\s+/g, "");
-	if (flat.length > 24) throw new CodenameError(`codename 太长（≤24 字符）: ${raw}`);
+	if (flat.length > 24) throw new CodenameError(`codename too long (≤24 characters): ${raw}`);
 	// 去掉尾随数字与常见后缀再比一次：worker1 / docs-bot / fixer_x 同样是岗位名。
 	const stripped = flat
 		.toLowerCase()
@@ -1020,7 +1020,7 @@ export function assertCodename(value: string | undefined, fallback: string): str
 		.replace(/[-_ .]/g, "");
 	if (POSITION_WORDS.has(flat.toLowerCase()) || POSITION_WORDS.has(stripped)) {
 		throw new CodenameError(
-			`codename 不能是岗位名（${raw}）：给它起个像人的名字，比如「阿岩」「小满」「老陈」，岗位写在 role/department 里。`,
+			`codename cannot be a role name (${raw}): give it a human-like name such as "阿岩"/"小满"/"老陈" and put the role in role/department.`,
 		);
 	}
 	return raw;
@@ -1047,7 +1047,7 @@ export function teamAt(root: string): { paths: StewardPaths; team: Team } {
 type BoardReadResult = { text: string; warning?: string };
 
 function unreadableBoard(file: string, reason: string): BoardReadResult {
-	return { text: "", warning: `看板存在但不可读（${reason}）：${file}` };
+	return { text: "", warning: `board exists but is unreadable (${reason}): ${file}` };
 }
 
 function readTextIfRegularFile(file: string): BoardReadResult {
@@ -1059,15 +1059,15 @@ function readTextIfRegularFile(file: string): BoardReadResult {
 			// 普通文件软链照常读；悬挂软链仍静默当缺失；指向非普通文件的软链要区别于直接 FIFO 占位，必须告警。
 			const target = statSync(file, { throwIfNoEntry: false });
 			if (!target) return { text: "" };
-			if (!target.isFile()) return unreadableBoard(file, "非普通文件");
+			if (!target.isFile()) return unreadableBoard(file, "not a regular file");
 		} else if (entry.isFIFO()) {
 			// 直接 FIFO 占位是读入口的正常空板语义（例如等待写端），不能把它升级成告警。
 			return { text: "" };
 		} else if (!entry.isFile()) {
-			return unreadableBoard(file, "非普通文件");
+			return unreadableBoard(file, "not a regular file");
 		}
 		fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-		if (!fstatSync(fd).isFile()) return unreadableBoard(file, "非普通文件");
+		if (!fstatSync(fd).isFile()) return unreadableBoard(file, "not a regular file");
 		return { text: readFileSync(fd, "utf8") };
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;

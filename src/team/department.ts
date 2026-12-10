@@ -343,14 +343,14 @@ export function vacancies(team: Team): string[] {
 /** 校验部门名：短、单行、不是兜底名。 */
 export function assertDepartmentName(raw: string | undefined): string {
 	const name = (raw ?? "").trim();
-	if (!name) throw new TeamError("部门名不能是空的（不需要部门的成员留空，表示直属 boss）", "");
-	if (/[\r\n\t]/.test(name)) throw new TeamError(`部门名不能包含换行或制表符: ${JSON.stringify(name)}`, "");
+	if (!name) throw new TeamError("department name cannot be empty (leave it blank for a boss direct report)", "");
+	if (/[\r\n\t]/.test(name)) throw new TeamError(`department name cannot contain newlines or tabs: ${JSON.stringify(name)}`, "");
 	if (PROTOTYPE_KEYS.has(name)) {
-		throw new TeamError(`部门名不能是 JavaScript 原型上的键：${name}`, "");
+		throw new TeamError(`department name cannot be a JavaScript prototype key: ${name}`, "");
 	}
-	if (name.length > 24) throw new TeamError(`部门名太长（≤24 字符）: ${name}`, "");
+	if (name.length > 24) throw new TeamError(`department name too long (≤24 characters): ${name}`, "");
 	if (LEGACY_DIRECT.has(name)) {
-		throw new TeamError(`「${name}」不是部门名：不需要部门的成员留空，直属 boss`, "");
+		throw new TeamError(`"${name}" is not a department name: leave it blank for a boss direct report`, "");
 	}
 	return name;
 }
@@ -402,17 +402,17 @@ export function createDepartment(
 	input: { name: string; manager: string; parent?: string; maxDepth?: number },
 ): Department {
 	const name = assertDepartmentName(input.name);
-	if (departmentBy(team, name)) throw new TeamError(`部门已存在：${name}`, paths.team);
+	if (departmentBy(team, name)) throw new TeamError(`department already exists: ${name}`, paths.team);
 	const rawParent = (input.parent ?? "").trim();
 	let parent: string | undefined;
 	const maxDepth = Math.max(1, Math.floor(input.maxDepth ?? DEFAULT_CONFIG.maxDepartmentDepth));
 	if (rawParent) {
 		const parentDept = departmentBy(team, rawParent);
-		if (!parentDept) throw new TeamError(`父部门不存在：${rawParent}`, paths.team);
+		if (!parentDept) throw new TeamError(`parent department does not exist: ${rawParent}`, paths.team);
 		const nextDepth = departmentDepth(team, parentDept.name) + 1;
 		if (nextDepth > maxDepth) {
 			throw new TeamError(
-				`部门层级超出上限：最多允许 ${maxDepth} 级部门（含 boss 共 ${maxDepth + 1} 级管理层），不能在「${parentDept.name}」下再建子部门`,
+				`department nesting exceeds the limit: at most ${maxDepth} department levels (${maxDepth + 1} management levels including boss); cannot nest a sub-department under "${parentDept.name}"`,
 				paths.team,
 			);
 		}
@@ -420,9 +420,9 @@ export function createDepartment(
 	}
 	const member = locateMember(team, input.manager);
 	if (!member) {
-		throw new TeamError(`没有成员「${input.manager}」：建部要先招募一名部长，部长必须是已在岗的成员`, paths.team);
+		throw new TeamError(`no member "${input.manager}": create the department after hiring a manager, and the manager must already be on duty`, paths.team);
 	}
-	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss 不能担任部门部长", paths.team);
+	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss cannot serve as a department manager", paths.team);
 	const dept: Department = {
 		name,
 		manager: member.name,
@@ -447,10 +447,10 @@ export function appointManager(
 	manager: string,
 ): { dept: Department; previous?: string } {
 	const dept = departmentBy(team, department);
-	if (!dept) throw new TeamError(`没有部门「${department || "(空)"}」`, paths.team);
+	if (!dept) throw new TeamError(`no department "${department || "(empty)"}"`, paths.team);
 	const member = locateMember(team, manager);
-	if (!member) throw new TeamError(`没有成员「${manager}」`, paths.team);
-	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss 不能担任部门部长", paths.team);
+	if (!member) throw new TeamError(`no member "${manager}"`, paths.team);
+	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss cannot serve as a department manager", paths.team);
 	const incumbent = team.members[dept.manager];
 	const previous = incumbent && departmentOf(incumbent) === dept.name ? incumbent : undefined;
 	if (previous && previous.name !== member.name && previous.role === "manager") previous.role = "worker";
@@ -484,7 +484,7 @@ export function checkDepartments(
 		const rawParent = (entry.parentDepartment ?? "").trim();
 		if (!raw) {
 			if (rawParent) {
-				return { ok: false, reason: "拒绝：未指定 department 时不能单独指定 parentDepartment" };
+				return { ok: false, reason: "Refused: parentDepartment cannot be set without department" };
 			}
 			continue;
 		}
@@ -500,7 +500,7 @@ export function checkDepartments(
 		if (entry.role === "manager") {
 			const count = (batchManagersByDept.get(dept) ?? 0) + 1;
 			if (count > 1) {
-				return { ok: false, reason: `部门「${dept}」只能指定一名部长（role: "manager"）` };
+				return { ok: false, reason: `department "${dept}" may only have one manager (role: "manager")` };
 			}
 			batchManagersByDept.set(dept, count);
 		}
@@ -510,13 +510,13 @@ export function checkDepartments(
 			if (rawParent && rawParent !== (existing.parent ?? "")) {
 				return {
 					ok: false,
-					reason: `部门「${dept}」已存在且隶属「${existing.parent ?? "boss 直属"}」，不能在 hire 中改挂到「${rawParent}」`,
+					reason: `department "${dept}" already exists and belongs to "${existing.parent ?? "boss direct reports"}"; it cannot be re-parented to "${rawParent}" in hire`,
 				};
 			}
 			if (entry.role === "manager" && existing.manager && team.members[existing.manager]) {
 				return {
 					ok: false,
-					reason: `部门「${dept}」已有在任部长（${existing.manager}），不能再招入新 manager；更换部长请调 dept({ action: "lead" })`,
+					reason: `department "${dept}" already has a serving manager (${existing.manager}); no new manager may be hired into it; use dept({ action: "lead" }) to change the manager`,
 				};
 			}
 			continue;
@@ -531,10 +531,10 @@ export function checkDepartments(
 				return { ok: false, reason: error.message.replace(/ \(\)$/, "") };
 			}
 			if (parentName === dept) {
-				return { ok: false, reason: `部门「${dept}」不能将自身设为上级部门` };
+				return { ok: false, reason: `department "${dept}" cannot be its own parent department` };
 			}
 			if (freshParents.has(dept) && freshParents.get(dept) !== parentName) {
-				return { ok: false, reason: `同一批次中部门「${dept}」的上级部门 parent 不一致` };
+				return { ok: false, reason: `the parent of department "${dept}" differs within the same batch` };
 			}
 			freshParents.set(dept, parentName);
 		} else if (!freshParents.has(dept)) {
@@ -553,7 +553,7 @@ export function checkDepartments(
 		if (!fresh.get(dept)) {
 			return {
 				ok: false,
-				reason: `新建部门「${dept}」必须同批带一名部长（role: "manager"）：没有部长的部门收不了汇报，也没人管它的事。或者先把 department 留空，让他直属 boss`,
+				reason: `new department "${dept}" must include a manager (role: "manager") in the same batch: a department without a manager cannot receive reports and nobody runs it; alternatively leave department blank so the member reports directly to boss`,
 			};
 		}
 	}
@@ -565,7 +565,7 @@ export function checkDepartments(
 		let cur: string | undefined = parentName;
 		while (cur) {
 			if (seen.has(cur)) {
-				return { ok: false, reason: `部门层级存在循环引用：${dept} → ${cur}` };
+				return { ok: false, reason: `department hierarchy has a cycle: ${dept} → ${cur}` };
 			}
 			seen.add(cur);
 			const existingParent = departmentBy(team, cur);
@@ -578,12 +578,12 @@ export function checkDepartments(
 				cur = freshParents.get(cur);
 				continue;
 			}
-			return { ok: false, reason: `父部门不存在：${cur}（新建子部门「${dept}」时父部门必须已存在或在同批中一并创建）` };
+			return { ok: false, reason: `parent department does not exist: ${cur} (when creating sub-department "${dept}" the parent must already exist or be created in the same batch)` };
 		}
 		if (depth > maxDepth) {
 			return {
 				ok: false,
-				reason: `部门层级超出上限：最多允许 ${maxDepth} 级部门（含 boss 共 ${maxDepth + 1} 级管理层），不能在「${parentName}」下再建子部门「${dept}」`,
+				reason: `department nesting exceeds the limit: at most ${maxDepth} department levels (${maxDepth + 1} management levels including boss); cannot nest sub-department "${dept}" under "${parentName}"`,
 			};
 		}
 	}

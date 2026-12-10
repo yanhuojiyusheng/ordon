@@ -436,7 +436,7 @@ it("成员管理工具同步 RPC：当轮返回真实 taskId/看板/diff/报错�
 
 			// 4) 越权操作当轮直接返回 isError: true；合法 update_task / rework_task / finish_task / fire 全程零 [from steward] 唤醒
 			const badCreate = await callTool(toolByName.get("create_task"), "rpc-c-bad", { target: "boss", goal: "反向派单" });
-			expect(badCreate.isError === true && textOf(badCreate).includes("拒绝"), `越权派单应当轮直接报错：${JSON.stringify(badCreate)}`).toBeTruthy();
+			expect(badCreate.isError === true && textOf(badCreate).includes("Refused"), `越权派单应当轮直接报错：${JSON.stringify(badCreate)}`).toBeTruthy();
 
 			const updRes = await callTool(toolByName.get("update_task"), "rpc-u1", { taskId: createdTaskId, verify: "补充锁检查" });
 			expect(!updRes.isError && updRes.details?.status === "completed", `update_task 应同步返回：${JSON.stringify(updRes)}`).toBeTruthy();

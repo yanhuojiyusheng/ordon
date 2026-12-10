@@ -861,7 +861,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			expect(replies.at(-1)?.text.includes("UI 组件"), `父部长应能只读查看直属子部门看板：${replies.at(-1)?.text}`).toBeTruthy();
 
 			await inner(rt).delivery.handleMemberBoard({ name: "m_qa", generation: 1 }, { kind: "board", requestId: "r-qa-read", generation: 1, department: "研发部" });
-			expect(replies.at(-1)?.text.includes("拒绝"), `兄弟部长不应查看外部门看板：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("Refused"), `兄弟部长不应查看外部门看板：${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 3) Boss 可只读查看一级部门看板，拒绝写部门看板，拒绝越级查看非空缺二级子部门看板
 			const bossBoardTool = createBoardTool(() => rt);
@@ -873,7 +873,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			expect(textOf(bossWriteL1).includes("不能同时传 content"), `同时传 department 与 content 应直接报参数互斥，而不是「看板应由该部门部长维护」这种权限文案：${textOf(bossWriteL1)}`).toBeTruthy();
 
 			const bossReadL2 = await runTool(bossBoardTool, "boss-r2", { department: "前端组" }, undefined, undefined, {});
-			expect(bossReadL2.isError && textOf(bossReadL2).includes("子部门"), `boss 不应越级查看在任二级子部门看板：${textOf(bossReadL2)}`).toBeTruthy();
+			expect(bossReadL2.isError && textOf(bossReadL2).includes("sub-department"), `boss 不应越级查看在任二级子部门看板：${textOf(bossReadL2)}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}
@@ -956,7 +956,7 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 			const [qaDeptTool] = createMemberTools(["dept"], 1, "manager", "质量部", (ev) => { emitted.push(ev); return true; }, () => {});
 			await runTool(qaDeptTool, "m-bad", { action: "dissolve", department: "前端组" });
 			await inner(rt).delivery.handleMemberDept({ name: "m_qa", generation: 1 }, emitted.at(-1));
-			expect(replies.at(-1)?.text.includes("无权操作"), `兄弟部长解散他人子部门必须被拒：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("Refused"), `兄弟部长解散他人子部门必须被拒：${replies.at(-1)?.text}`).toBeTruthy();
 
 			rt.writeDepartmentBoard("前端组", "# 历史看板");
 			const [m1DeptTool] = createMemberTools(["dept"], 1, "manager", "研发部", (ev) => { emitted.push(ev); return true; }, () => {});
@@ -1114,7 +1114,7 @@ it("部门解散：部门看板不可读时不得将告警文本存入召回快�
 	try {
 		const res = await rt.suspendDepartment("eng", "测试不可读看板解散");
 		expect(res.ok, `解散应成功：${JSON.stringify(res)}`).toBeTruthy();
-		expect(msgOf(res).includes("不可读"), `解散回执应显式告警看板不可读：${msgOf(res)}`).toBeTruthy();
+		expect(msgOf(res).includes("unreadable"), `解散回执应显式告警看板不可读：${msgOf(res)}`).toBeTruthy();
 		expect(existsSync(boardPath), "不可读占位路径不得在解散时被静默删除").toBeTruthy();
 		const snapshot = takeDepartmentBoardSnapshot(paths, "eng", Date.now());
 		expect(snapshot, `不可读告警文本不得被保存为部门看板召回快照：${JSON.stringify(snapshot)}`).toBe(undefined);
