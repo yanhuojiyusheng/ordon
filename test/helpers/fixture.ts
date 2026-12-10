@@ -65,7 +65,7 @@ afterEach(async () => {
 			runtime.stop();
 			await runtime.stopAndWait();
 		} catch (error) {
-			failures.push(`runtime 收尾失败：${error instanceof Error ? error.message : String(error)}`);
+			failures.push(`runtime teardown failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 	runtimes.clear();
@@ -87,7 +87,7 @@ afterEach(async () => {
 		try {
 			rmSync(dir, { recursive: true, force: true });
 		} catch (error) {
-			failures.push(`临时目录清理失败 ${dir}：${error instanceof Error ? error.message : String(error)}`);
+			failures.push(`temp dir cleanup failed ${dir}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 	tempDirs.clear();

@@ -3,16 +3,16 @@ import { pickLang, type BilingualText, type StewardLanguage } from "../../src/i1
 
 const SAMPLE: BilingualText = { en: "Manager", zh: "主管" };
 
-it("pickLang：未配置语言默认英文", () => {
+it("pickLang: unconfigured language defaults to English", () => {
 	expect(pickLang(undefined, SAMPLE)).toBe("Manager");
 });
 
-it("pickLang：en 取英文，zh 取中文", () => {
+it("pickLang: en yields English, zh yields Chinese", () => {
 	expect(pickLang("en", SAMPLE)).toBe("Manager");
 	expect(pickLang("zh", SAMPLE)).toBe("主管");
 });
 
-it("pickLang：语言联合类型只含 en/zh", () => {
+it("pickLang: language union only contains en/zh", () => {
 	const langs: StewardLanguage[] = ["en", "zh"];
 	expect(langs.map((lang) => pickLang(lang, SAMPLE))).toEqual(["Manager", "主管"]);
 });

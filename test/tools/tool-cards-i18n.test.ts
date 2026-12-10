@@ -46,29 +46,29 @@ function textResult(details: unknown): { isError: boolean; content: { type: "tex
 const bothLangs = (tool: Renderable, result: unknown, en: string, zh: string): void => {
 	setCardLang("en");
 	const enOut = render(tool, result);
-	expect(enOut.includes(en), `en 卡片应出现「${en}」：${enOut}`).toBeTruthy();
-	expect(/[\u4e00-\u9fff]/.test(enOut), `en 卡片不得含中文：${enOut}`).toBeFalsy();
+	expect(enOut.includes(en), `en card should include "${en}": ${enOut}`).toBeTruthy();
+	expect(/[\u4e00-\u9fff]/.test(enOut), `en card must not contain CJK: ${enOut}`).toBeFalsy();
 	setCardLang("zh");
 	const zhOut = render(tool, result);
-	expect(zhOut.includes(zh), `zh 卡片应出现「${zh}」：${zhOut}`).toBeTruthy();
-	expect(zhOut, "en/zh 两版不得逐字相同").not.toBe(enOut);
+	expect(zhOut.includes(zh), `zh card should include "${zh}": ${zhOut}`).toBeTruthy();
+	expect(zhOut, "en and zh renderings must not be identical").not.toBe(enOut);
 };
 
-it("卡片语种：execute 写入 config.language，render 按缓存取（未刷新时按 en）", async () => {
+it("card language: execute writes config.language and render reads the cache (falls back to en when unrefreshed)", async () => {
 	setCardLang(undefined);
-	expect(cardLang(), "未刷新时按 en").toBe("en");
+	expect(cardLang(), "falls back to en when unrefreshed").toBe("en");
 	setCardLang("zh");
-	expect(cardLang(), "execute 刷新后取 zh").toBe("zh");
+	expect(cardLang(), "zh is used after the execute refresh").toBe("zh");
 	// create_task's execute is the wiring sample for "runtime -> setCardLang": a fake runtime reporting zh makes the card render Chinese.
 	setCardLang("en");
 	const tool = stubbed(createCreateTaskTool(() => fakeRuntime));
 	await tool.execute("call-1", { target: "boss", goal: "x" } as never, undefined, undefined, {
 		cwd: "/tmp",
 	} as never);
-	expect(cardLang(), "execute 必须把 runtime.config.language 刷进卡片语种").toBe("zh");
+	expect(cardLang(), "execute must refresh runtime.config.language into the card language").toBe("zh");
 });
 
-it("卡片双语：create_task / plan(boss) / member plan", () => {
+it("bilingual cards: create_task / plan(boss) / member plan", () => {
 	bothLangs(
 		stubbed(createCreateTaskTool(getRuntime)),
 		textResult({ status: "accepted", codename: "w1", taskId: "t-1" }),
@@ -96,7 +96,7 @@ it("卡片双语：create_task / plan(boss) / member plan", () => {
 	expect(render(rackPlan, textResult({ status: "updated", taskId: "t-2", steps: [] }))).toContain("Plan cleared (t-2)");
 });
 
-it("卡片双语：rework_task / talk / update_task", () => {
+it("bilingual cards: rework_task / talk / update_task", () => {
 	const rework = stubbed(createReworkTaskTool(getRuntime));
 	bothLangs(
 		rework,
@@ -119,7 +119,7 @@ it("卡片双语：rework_task / talk / update_task", () => {
 	);
 });
 
-it("卡片双语：finish_task 单项/批量（含列表连接符）", () => {
+it("bilingual cards: finish_task single/batch (with list separator)", () => {
 	const finish = stubbed(createFinishTaskTool(getRuntime));
 	bothLangs(
 		finish,
@@ -147,7 +147,7 @@ it("卡片双语：finish_task 单项/批量（含列表连接符）", () => {
 	);
 });
 
-it("卡片双语：hire 入册/待审批/未获批（含列表连接符）", () => {
+it("bilingual cards: hire admitted/pending/rejected (with list separator)", () => {
 	const hire = stubbed(createHireTool(getRuntime));
 	bothLangs(
 		hire,
@@ -165,12 +165,12 @@ it("卡片双语：hire 入册/待审批/未获批（含列表连接符）", () 
 	bothLangs(hire, textResult({ status: "rejected" }), "Not approved", "未获批准");
 });
 
-it("卡片双语：fire 无中文标签（只回显模型文案），en/zh 均不产中文", () => {
+it("bilingual cards: fire has no Chinese label (only echoes model text); neither en nor zh produces Chinese", () => {
 	const fire = stubbed(createFireTool(getRuntime));
 	for (const lang of ["en", "zh"] as const) {
 		setCardLang(lang);
 		const out = render(fire, textResult(undefined));
-		expect(out.includes("model-side receipt"), `${lang}：fire 卡片应回显模型文案：${out}`).toBeTruthy();
-		expect(out, `${lang}：fire 卡片不得自造中文标签：${out}`).not.toMatch(/[\u4e00-\u9fff]/);
+		expect(out.includes("model-side receipt"), `${lang}: fire card should echo the model text: ${out}`).toBeTruthy();
+		expect(out, `${lang}: fire card must not invent a Chinese label: ${out}`).not.toMatch(/[\u4e00-\u9fff]/);
 	}
 });

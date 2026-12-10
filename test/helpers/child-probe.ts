@@ -56,7 +56,7 @@ export function spawnProbe(script: string, options: ProbeOptions = {}): Probe {
 	const done = new Promise<ProbeResult>((settle, fail) => {
 		const timer = setTimeout(() => {
 			child.kill("SIGKILL");
-			fail(new Error(`探针超时（> ${timeoutMs}ms）：${script}\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+			fail(new Error(`probe timed out (> ${timeoutMs}ms): ${script}\nstdout:\n${stdout}\nstderr:\n${stderr}`));
 		}, timeoutMs);
 		child.once("error", (error) => {
 			clearTimeout(timer);

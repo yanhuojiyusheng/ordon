@@ -32,11 +32,11 @@ export function fixtureTeam(): Team {
 			{ name: "core", manager: "cm", members: ["cm", "cw", "cr"] },
 		],
 		members: {
-			dm: { name: "dm", codename: "达摩", role: "manager", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
-			dw: { name: "dw", codename: "小武", role: "worker", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
-			cm: { name: "cm", codename: "查米", role: "manager", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
-			cw: { name: "cw", codename: "小查", role: "worker", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
-			cr: { name: "cr", codename: "审阅", role: "reviewer", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
+			dm: { name: "dm", codename: "Damo", role: "manager", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
+			dw: { name: "dw", codename: "Wu", role: "worker", department: "docs", hiredAt: "", sessionFile: "", generation: 1 },
+			cm: { name: "cm", codename: "Chami", role: "manager", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
+			cw: { name: "cw", codename: "Cha", role: "worker", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
+			cr: { name: "cr", codename: "Reviewer", role: "reviewer", department: "core", hiredAt: "", sessionFile: "", generation: 1 },
 		},
 	};
 }

@@ -20,7 +20,7 @@ export function childEnumMode(): ChildEnumMode {
 	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
 	if (forced === "none" || forced === "proc" || forced === "ps") return forced;
 	if (forced !== undefined && forced !== "" && forced !== "auto") {
-		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM 只支持 auto/proc/ps/none，实际 ${JSON.stringify(forced)}`);
+		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM only supports auto/proc/ps/none, got ${JSON.stringify(forced)}`);
 	}
 	if (process.platform === "linux") return "proc";
 	if (process.platform === "win32") return "none";
