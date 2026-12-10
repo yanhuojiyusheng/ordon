@@ -10,18 +10,18 @@ import {
 import { freshRepo } from "./_worktree-fixture.ts";
 
 /**
- * 未切入部门工作树的 `manager` 在 git 根仓内只能写 `.pi/steward/(patches|tmp)/**`。
+ * A `manager` that has not switched into the department worktree may only write `.pi/steward/(patches|tmp)/**` inside the git repo root.
  *
- * 旧版 `isManagerRootRepoWritePath` 只放行 `patches`，漏掉 `tmp`，而同一文件的
- * `isWorktreeOutOfBoundsWritePath` 与 `isReadOnlyTaskAllowedWritePath` 都已放行 `tmp` —— 三处兄弟判定不一致，
- * 结果 manager 连「临时日志/草稿写 `.pi/steward/tmp/`」这条提示词明确允许的事都被硬拦。
+ * The old `isManagerRootRepoWritePath` allowed only `patches` and missed `tmp`, while `isWorktreeOutOfBoundsWritePath` and
+ * `isReadOnlyTaskAllowedWritePath` in the same file both allowed `tmp` -- three sibling verdicts disagreed, so even
+ * "write temp logs/drafts into `.pi/steward/tmp/`", which the prompt explicitly allows, was blocked for managers.
  */
 const allowedPaths = (root: string) => [
 	join(root, ".pi/steward/tmp/run.log"),
 	join(root, ".pi/steward/tmp/nested/deep/notes.md"),
 	join(root, ".pi/steward/teams/fix/tmp/report.md"),
 	join(root, ".pi/steward/patches/fix.patch"),
-	// 子目录（子包）启动场景：状态目录跟着子包走。
+	// Sub-directory (sub-package) startup scene: the state dir follows the sub-package.
 	join(root, "pkg/.pi/steward/tmp/run.log"),
 	join(root, "pkg/.pi/steward/teams/fix/tmp/note.md"),
 ];
@@ -30,13 +30,13 @@ const blockedPaths = (root: string) => [
 	join(root, "README.md"),
 	join(root, "src/index.ts"),
 	join(root, "pkg/src/deep/file.ts"),
-	// 状态账本与团队门禁文件不是临时产物，仍须硬拦。
+	// The state ledger and team gate files are not temp artifacts, so they must still be blocked.
 	join(root, ".pi/steward/teams/fix/tasks.json"),
 	join(root, ".pi/steward/teams/fix/board.md"),
 	join(root, ".pi/steward/active-team"),
-	// 兄弟任务 worktree 也不能经根路径改写。
+	// A sibling task worktree must not be rewritten through the root path either.
 	join(root, ".pi/steward/teams/fix/worktrees/t-other/src/index.ts"),
-	// 只放行 tmp / patches 本身，同名前缀的兄弟目录不算。
+	// Only tmp / patches themselves are allowed; sibling dirs sharing that prefix do not count.
 	join(root, ".pi/steward/tmpx/run.log"),
 	join(root, ".pi/steward/patches-archive/old.patch"),
 ];
@@ -51,7 +51,7 @@ it("manager 未切入部门工作树：写 .pi/steward/tmp/** 与 teams/<team>/t
 				`checkWorktreeToolCall 不应拦临时产物：${path}`,
 			).toBe(undefined);
 		}
-		// 目录尚未创建时同样放行（canonical 化要能处理缺失的多级父目录）。
+		// Allowed likewise when the dir does not exist yet (canonicalisation must handle missing multi-level parents).
 		mkdirSync(join(repo, ".pi/steward/tmp"), { recursive: true });
 		writeFileSync(join(repo, ".pi/steward/tmp/run.log"), "日志\n");
 		expect(
@@ -88,7 +88,7 @@ it("manager 未切入部门工作树：显式 repoRoot 与从子包启动时 tmp
 	const repo = freshRepo("wt-mgr-tmp-subpkg");
 	try {
 		mkdirSync(join(repo, "pkg/src"), { recursive: true });
-		// 从子包目录启动：cwd 在子包里，仓库根由 repoRoot 传入。
+		// Start from the sub-package dir: cwd is inside the sub-package and the repo root comes in as repoRoot.
 		expect(
 			checkWorktreeToolCall({ toolName: "write", input: { path: join(repo, "pkg/.pi/steward/tmp/x.log") } }, join(repo, "pkg/src"), {
 				isolated: false,

@@ -6,16 +6,17 @@ import * as wt from "../../src/workflow/worktree.ts";
 import { freshRepo } from "./_worktree-fixture.ts";
 
 /**
- * 仓库 `.gitignore` 忽略 `.pi/`（本仓就是）时，隔离 worktree 里跑测试/写 tmp 产物会留下
- * `.pi/steward/**`。合并时必须照旧把状态目录排除在提交外，**且不能因为「显式点名了被忽略的路径」**
- * 让 `git add -A` 报 `The following paths are ignored by one of your .gitignore files: .pi` 而整次合并失败。
+ * When the repo `.gitignore` ignores `.pi/` (as this repo does), running tests or writing tmp artifacts inside an isolated worktree leaves
+ * `.pi/steward/**` behind. The merge must keep excluding the state dir from the commit as before, and must not let
+ * `git add -A` fail with "The following paths are ignored by one of your .gitignore files: .pi" merely because
+ * the ignored path was named explicitly, which would break the whole merge.
  */
 it("worktree：.gitignore 忽略 .pi/ 且隔离目录内有 .pi/steward 状态文件时，mergeWorktree 仍能提交并排除状态", async () => {
 	const dir = freshRepo("wt-gitignore-pi");
 	let runtime: StewardRuntime | undefined;
 	try {
 		writeFileSync(join(dir, ".gitignore"), ".pi/\nnode_modules/\n");
-		// 顶层状态文件即使被 .gitignore 忽略，也可能是历史上 force-add 过的 tracked 文件。
+		// Even when .gitignore ignores it, a top-level state file may have been force-added into the tracked set in the past.
 		mkdirSync(join(dir, ".pi", "steward"), { recursive: true });
 		writeFileSync(join(dir, ".pi", "steward", "team.json"), '{"revision":1}\n');
 		wt.git(dir, ["add", ".gitignore"], false);
@@ -25,7 +26,7 @@ it("worktree：.gitignore 忽略 .pi/ 且隔离目录内有 .pi/steward 状态�
 		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-state" });
 
-		// 真实交付物 + 状态目录变更（tracked 修改 / 未跟踪文件 / 嵌套同名目录 / 软链）混在一起。
+		// Real deliverables mixed with state-dir changes (tracked modification / untracked file / nested same-name dir / symlink).
 		writeFileSync(join(record.path, "README.md"), "隔离里改完\n");
 		writeFileSync(join(record.path, ".pi", "steward", "team.json"), '{"revision":2}\n');
 		mkdirSync(join(record.path, ".pi", "steward", "tmp"), { recursive: true });
@@ -38,7 +39,7 @@ it("worktree：.gitignore 忽略 .pi/ 且隔离目录内有 .pi/steward 状态�
 		const receipt = runtime.mergeWorktree("t-ignored-state");
 		expect(receipt.ok, `合并应成功（不得因 .pi/ 被忽略而失败）：${receipt.message}`).toBeTruthy();
 
-		// 交付物合回主目录，状态文件既不进提交也不落到主目录。
+		// Deliverables merge back into the main dir while state files neither enter the commit nor land in the main dir.
 		expect(readFileSync(join(dir, "README.md"), "utf8"), "tracked 交付物应合回主目录").toBe("隔离里改完\n");
 		expect(readFileSync(join(dir, ".pi", "steward", "team.json"), "utf8"), "状态文件不得被合并改写").toBe(
 			'{"revision":1}\n',
@@ -46,7 +47,7 @@ it("worktree：.gitignore 忽略 .pi/ 且隔离目录内有 .pi/steward 状态�
 		expect(!existsSync(join(dir, "pkg", ".pi", "steward", "marker.json")), "嵌套状态目录不得合回主目录").toBeTruthy();
 		expect(!existsSync(join(dir, ".pi", "steward", "tmp", "run.log")), "tmp 产物不得合回主目录").toBeTruthy();
 
-		// 提交内容只含真实交付物；`.pi/` 被 .gitignore 忽略，所以 `.pi/other` 这次也进不了提交。
+		// The commit contains only the real deliverables; since `.pi/` is ignored by .gitignore, `.pi/other` cannot enter the commit this time either.
 		const files = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout.trim().split("\n").filter(Boolean);
 		expect(files).toEqual(["README.md"]);
 	} finally {

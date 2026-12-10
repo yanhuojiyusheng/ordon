@@ -20,10 +20,10 @@ interface SeizeResult {
 	path?: string;
 }
 
-/** 子进程写出的结果文件（JSON）：父进程按 payload 断言，不靠退出码猜。 */
+/** The result file the child process writes (JSON): the parent asserts on the payload instead of guessing from the exit code. */
 const readJSON = <T>(file: string): T => JSON.parse(readFileSync(file, "utf8")) as T;
 
-/** 真死掉的 pid：spawn 一个空 node 等它退出，占位里就留下货真价实的残骸 pid。 */
+/** A genuinely dead pid: spawn an empty node and wait for it to exit, leaving a real leftover pid in the placeholder. */
 const deadPid = async (): Promise<number> => {
 	const dying = spawn(process.execPath, ["-e", ""]);
 	const pid = dying.pid;
@@ -33,8 +33,8 @@ const deadPid = async (): Promise<number> => {
 };
 
 it("worktree：陈旧占位回收走原子夺权，败者不得回滚赢家 checkout（R-24）", async () => {
-	// 双进程同一瞬间撞上同一个死 pid 残骸：回收若先 rmSync 再 wx，两边会互删对方的新占位、双双进 add，
-	// 败者撞 ref 锁后发现 stderr 不含路径，还会把赢家刚建好的 checkout 一起回滚掉。
+	// Two processes hit the same dead-pid debris at the same instant: if reclamation did rmSync then wx, both would delete each other's new placeholder and both would enter add,
+	// and the loser, after hitting the ref lock and finding no path in stderr, would roll back the checkout the winner had just built.
 	for (let round = 0; round < 6; round += 1) {
 		const raceDir = freshRepo(`wt-seize-${round}`);
 		try {
@@ -43,7 +43,7 @@ it("worktree：陈旧占位回收走原子夺权，败者不得回滚赢家 chec
 			writeFileSync(claimPath(raceDir, "t-seize"), String(await deadPid()));
 			const gated = (["a", "b"] as const).map((tag) => ({ tag, probe: spawnGatedCreateWorktreeProbe(raceDir, tag) }));
 			await Promise.all(gated.map(({ tag, probe }) => waitForChildFile(join(raceDir, `ready-${tag}`), probe.child, { label: "起跑线信号" })));
-			// 先等两边都站到起跑线，再放闸，让夺权窗口真正重叠。
+			// Wait until both are on the starting line, then open the gate so the takeover windows really overlap.
 			writeFileSync(join(raceDir, "go"), "");
 			await Promise.all(gated.map(({ probe }) => probe.done));
 			const results = ["a", "b"].map((tag) => readJSON<SeizeResult>(join(raceDir, `out-${tag}`)));
@@ -68,7 +68,7 @@ it("worktree：崩溃残骸撞 PID 复用不永久占住 taskId，prune 只回�
 		const old = staleClaimTime();
 		const taskPath = wt.worktreePath(dir, "t-pid");
 		mkdirSync(dirname(taskPath), { recursive: true });
-		// 占位里是我自己的活 pid，但其实是崩溃残骸被别的进程复用了 PID：只靠 kill(pid,0) 会永远判活。
+		// The placeholder holds my own live pid, but really the debris of a crash whose PID was reused by another process: kill(pid,0) alone would call it live forever.
 		writeFileSync(claimPath(dir, "t-pid"), String(process.pid));
 		utimesSync(claimPath(dir, "t-pid"), old, old);
 		const rebuilt = wt.createWorktree({ root: dir, taskId: "t-pid" });
@@ -98,14 +98,14 @@ it("worktree：判陈旧后占位被换手时，夺权者必须原样还回并�
 		const outFile = join(dir, "out.json");
 		const spawned = spawnSeizeChild(dir, { taskId: "t-handover", outFile });
 		const done = new Promise<void>((resolve) => spawned.child.on("close", () => resolve()));
-		// 等子进程报「已判陈旧、停在夺权窗口里」，再用活 pid 换掉占位：
-		// 残骸刚被回收、别人立刻抢到——夺权者不能把这份新占位一起搬走删掉。
-		// 换手写完后才 ack，子进程不会在换手落盘之前就动手（固定 sleep 会因父进程被卡而错过窗口）。
+		// Wait for the child to report "judged stale, stopped inside the takeover window", then swap in a live pid:
+		// the debris was just reclaimed and someone grabbed it at once -- the taker must not carry that new placeholder away with it.
+		// Ack only after the hand-off is written, so the child never acts before the swap lands (a fixed sleep would miss the window when the parent is blocked).
 		await waitForChildFile(spawned.signalFile, spawned.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "夺权窗口信号" });
 		writeFileSync(claim, String(process.pid));
 		ackSeize(spawned.ackFile);
-		// 第二段窗口：子进程已把「它判过的那份残骸」rename 走，停住等确认。这里什么都不改
-		// （占位已经是我们的活 pid），立即 ack 让它去还回——还回只能用 linkSync，撞 EEXIST 认输。
+		// Second window: the child has renamed away "the debris it judged" and stopped for confirmation. Nothing changes here
+		// (the placeholder is already our live pid), so ack at once and let it hand it back -- handing back can only use linkSync, and it concedes on EEXIST.
 		await waitForChildFile(spawned.restoreSignalFile, spawned.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "夺权还回窗口信号" });
 		ackSeize(spawned.restoreAckFile);
 		await done;
@@ -126,13 +126,13 @@ it("worktree：超龄占位按 /proc 复核 PID 复用，真长期持有者绝�
 	try {
 		const old = staleClaimTime();
 		const oldMs = old * 1000;
-		// 复用现场：占位里的活 pid 是测试进程自己，但它比占位晚出生 → 不该算活持有者。
+		// Reuse scene: the live pid in the placeholder is the test process itself, but it was born after the placeholder -> it must not count as a live holder.
 		const reuse = claimPath(dir, "t-reuse");
 		mkdirSync(dirname(reuse), { recursive: true });
 		writeFileSync(reuse, String(process.pid));
 		utimesSync(reuse, old, old);
-		// 容器/独立 PID 命名空间或刚开机的机器上 pid 1 可能比超龄阈值（10 分钟）更年轻，
-		// 先核对 pid 1 启动时刻是否确实早于占位；早于占位时同时测真长期持有者，否则先断言复用回收再显式 skip。
+		// On containers / isolated PID namespaces or a freshly booted machine pid 1 may be younger than the age threshold (10 minutes),
+		// so first check whether pid 1 started before the placeholder; when it did, test a real long-lived holder too, otherwise assert reuse reclamation first and then skip explicitly.
 		let pid1OlderThanClaim = false;
 		try {
 			const stat = readFileSync("/proc/1/stat", "utf8");
@@ -167,10 +167,10 @@ it("worktree：prune 遇 EACCES 占位跳过、目录残骸照常回收，都不
 	const denied = join(worktrees, "t-denied.claim");
 	try {
 		mkdirSync(worktrees, { recursive: true });
-		// EACCES：非 root 上 000 模式读不动。
+		// EACCES: a 000 mode is unreadable for a non-root user.
 		writeFileSync(denied, "999999");
 		chmodSync(denied, 0o000);
-		// EISDIR：占位名被占成目录，读出来是目录错误。
+		// EISDIR: the placeholder name is occupied by a directory, so reading it fails with a directory error.
 		const isDir = join(worktrees, "t-isdir.claim");
 		mkdirSync(isDir, { recursive: true });
 		const dead = join(worktrees, "t-dead.claim");
@@ -201,7 +201,7 @@ it("worktree：占位写 pid:starttimeTicks 指纹，读端直接比 ticks 判 P
 		const mine = ticksOf(process.pid);
 		expect(Number.isFinite(mine), "应能读到自己的 starttimeTicks").toBeTruthy();
 		mkdirSync(dirname(claim), { recursive: true });
-		// ① 指纹对得上：活占位，多新鲜都不许动。
+		// 1) Fingerprint matches: a live placeholder, no matter how fresh, must not be touched.
 		writeFileSync(claim, `${process.pid}:${mine}`);
 		let refused = "";
 		try {
@@ -210,13 +210,13 @@ it("worktree：占位写 pid:starttimeTicks 指纹，读端直接比 ticks 判 P
 			refused = (error as Error).message;
 		}
 		expect(/already awaiting review/.test(refused), `指纹匹配的活占位不该被夺：${refused}`).toBeTruthy();
-		// ② 指纹对不上：pid 已被系统复用给别的进程，没超龄也判陈旧。
+		// 2) Fingerprint does not match: the pid was reused by the system for another process, so it is stale even under the age threshold.
 		writeFileSync(claim, `${process.pid}:${mine + 999}`);
 		const rec = wt.createWorktree({ root: dir, taskId: "t-fp" });
 		expect(existsSync(rec.path), "指纹不符即 PID 复用，应判陈旧并重抢成功").toBeTruthy();
 		expect(!existsSync(claim), "建树成功后自己写的指纹占位要回收").toBeTruthy();
 		wt.removeWorktree(rec, { force: true });
-		// ③ 旧格式纯 pid：没有指纹可比，活得新鲜就还得判读成活占位。
+		// 3) Old-format plain pid: nothing to compare fingerprints with, so a fresh and live pid must still read as a live placeholder.
 		const legacy = claimPath(dir, "t-legacy");
 		mkdirSync(dirname(legacy), { recursive: true });
 		writeFileSync(legacy, String(process.pid));
@@ -240,7 +240,7 @@ it("worktree：占位被建成目录（EISDIR）按残骸回收，下次仍能�
 		const rec = wt.createWorktree({ root: dir, taskId: "t-dir" });
 		expect(existsSync(rec.path), "占位是目录也要能判陈旧清掉再建树").toBeTruthy();
 		wt.removeWorktree(rec, { force: true });
-		// prune 侧：目录形态的残骸同样要被回收，别把 taskId 永久挡死。
+		// prune side: directory-shaped debris must be reclaimed too, so a taskId is never blocked forever.
 		const stray = claimPath(dir, "t-dir2");
 		mkdirSync(stray, { recursive: true });
 		const pruned = wt.pruneStaleWorktreeArtifacts(dir);
@@ -252,7 +252,7 @@ it("worktree：占位被建成目录（EISDIR）按残骸回收，下次仍能�
 });
 
 it("worktree：夺权还回用 linkSync，第三方已重新占位时放弃而不覆盖（R-24/25 收口）", async () => {
-	// 正常启动与慢启动各跑一遍：等待必须由子进程的信号驱动，而不是固定 sleep 的运气。
+	// Run both the normal start and the slow start: the wait must be driven by the child's signals, not by the luck of a fixed sleep.
 	for (const [label, bootDelayMs] of [
 		["正常启动", 0],
 		["慢启动", 1800],
@@ -268,13 +268,13 @@ it("worktree：夺权还回用 linkSync，第三方已重新占位时放弃而�
 			const spawned = spawnSeizeChild(dir, { bootDelayMs, taskId: "t-restore", outFile });
 			child = spawned.child;
 			const done = new Promise<void>((resolve) => child?.on("close", () => resolve()));
-			// 第一段窗口（握手）：子进程已判陈旧并停住，这里用活 pid 抢到占位后才 ack 放行。
-			// 只发信号再睡固定时长的话，本进程被暂停/负载卡住就会错过窗口，用例会误判成别的失败。
+			// First window (handshake): the child has judged the placeholder stale and stopped, and here we ack only after a live pid has seized the placeholder.
+			// With a bare signal plus a fixed sleep, a paused or loaded process would miss the window and the case would misread it as some other failure.
 			await waitForChildFile(spawned.signalFile, spawned.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: `${label}时的夺权窗口信号` });
 			rmSync(claim, { force: true });
 			writeFileSync(claim, String(process.pid));
 			ackSeize(spawned.ackFile);
-			// 第二段窗口（握手）：子进程已把占位 rename 走并停住，这里用另一个活 pid 重新占回来后才 ack。
+			// Second window (handshake): the child has renamed the placeholder away and stopped, and here we ack only after another live pid has taken it back.
 			await waitForChildFile(spawned.restoreSignalFile, spawned.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: `${label}时的夺权还回窗口信号` });
 			writeFileSync(claim, String(sleeper.pid));
 			ackSeize(spawned.restoreAckFile);
@@ -296,8 +296,8 @@ it("worktree：夺权子进程早退时快速报错并带 stderr，不无限等�
 	const dir = freshRepo("wt-seize-early-exit");
 	try {
 		const outFile = join(dir, "out.json");
-		// 子进程在读模块前就炸（模拟脚本写错/import 失败）：父进程必须几百毫秒内就拿到诊断，
-		// 而不是卡在 `while (!existsSync(...))` 里干等到整轮用例超时。
+		// The child blows up before reading the module (simulating a typo/import failure): the parent must get the diagnostic within a few hundred milliseconds,
+		// not hang inside `while (!existsSync(...))` until the whole case times out.
 		const spawned = spawnSeizeChild(dir, { bootDelayMs: 0, mode: "crash", outFile });
 		const started = Date.now();
 		let message = "";
@@ -307,7 +307,7 @@ it("worktree：夺权子进程早退时快速报错并带 stderr，不无限等�
 			message = (error as Error).message;
 		}
 		const elapsed = Date.now() - started;
-		// 子进程可能在 waitForChildFile 抛错前就已 close：先看退出现场，别盲目等一个已经过去的 close 事件（会永远等不到）。
+		// The child may already have closed before waitForChildFile throws: check the exit scene first instead of blindly waiting for an exit event that already passed (which never comes).
 		if (spawned.child.exitCode === null && spawned.child.signalCode === null) {
 			await new Promise<void>((resolve) => spawned.child.once("close", () => resolve()));
 		}

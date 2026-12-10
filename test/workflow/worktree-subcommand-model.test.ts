@@ -27,7 +27,7 @@ it("worktree：/steward worktree 子命令能被解析（list/show/merge/drop）
 	const { parseStewardCommand } = __load0;
 	expect(parseStewardCommand("worktree").sub, "worktree 应识为子命令").toBe("worktree");
 	expect(parseStewardCommand("worktree merge t-1").rest.join(" "), "应把参数交给子命令").toBe("merge t-1");
-	// 整句不落在子命令里时仍然当任务。
+	// A whole sentence that does not fall inside a subcommand is still treated as a task.
 	expect(parseStewardCommand("修一下 worktree").sub, "首词不是子命令就当任务").toBe("");
 });
 
@@ -69,7 +69,7 @@ it("worktree：boss worktree 工具支持 list/show/merge/drop 与草案门禁�
 		const tool = createWorktreeTool(() => runtime);
 		const ctx = toolCtx(dir);
 
-		// 空团队首建期 list / show 可只读查阅，merge / drop 被门禁拦截
+		// During the empty-team first-build period, list / show may be read for consultation while merge / drop are stopped by the gate
 		const listDraft = await tool.execute("1", { action: "list" }, undefined, undefined, ctx);
 		expect(!listDraft.isError && contentText(listDraft).includes("t-wt-merge") && contentText(listDraft).includes("t-wt-drop"), "list 应列出待验收 worktree").toBeTruthy();
 		const showDraft = await tool.execute("2", { action: "show", taskId: "t-wt-merge" }, undefined, undefined, ctx);
@@ -79,7 +79,7 @@ it("worktree：boss worktree 工具支持 list/show/merge/drop 与草案门禁�
 		const blockedDrop = await tool.execute("4", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
 		expect(blockedDrop.isError && detailOf(blockedDrop).blocked === true, "空团队首建期应拦截 drop").toBeTruthy();
 
-		// 首批成员入册后 boss 可直接验收 merge 与 drop
+		// Once the first batch of members is on the roster boss may accept with merge and drop directly
 		const hired = await hireApproved(runtime, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
 		expect(hired.ok, `入册应成功：${hired.message}`).toBeTruthy();
 
@@ -242,13 +242,13 @@ it("模型跟随：未配置模型的成员默认跟随 boss 当前模型并在 
 		});
 		runtime.start();
 
-		// 1. 未配模型的 worker 跟随 boss 当前模型（boss-model-a），而非 settings-default；有角色配置的 reviewer 保持 pinned-reviewer。
+		// 1. A worker without a model follows boss's current model (boss-model-a), not settings-default; a reviewer with a role config stays pinned-reviewer.
 		const out1 = await runtime.pool.runTask("w1", "first", 15_000);
 		const outR = await runtime.pool.runTask("r1", "review", 15_000);
 		expect(out1.text.includes("from:boss-model-a"), `未配模型的成员应跟随 boss 当前模型：${JSON.stringify(out1)}`).toBeTruthy();
 		expect(outR.text.includes("from:pinned-reviewer"), `已配角色模型的成员应保持自身配置：${JSON.stringify(outR)}`).toBeTruthy();
 
-		// 2. boss 切换模型到 boss-model-b / low，未配模型的 worker 下次派活自动同步重绑。
+		// 2. When boss switches to boss-model-b / low, a worker without a model rebinds automatically on its next dispatch.
 		runtime.setDefaultModel({ model: "stub/boss-model-b", thinkingLevel: "low" });
 		const out2 = await runtime.pool.runTask("w1", "second", 15_000);
 		const rackW1 = await runtime.pool.ensureMember("w1");
@@ -274,24 +274,24 @@ it("worktree：惰性退出隔离目录走 release-dir 帧释放会话与锁，�
 			frames.push(cmd as { type: string; name?: string; cwd?: string });
 			return Promise.resolve({ ok: true });
 		};
-		// 已在隔离目录 spawn 过 → releaseDir 只发 release-dir，不发 cwd 重建主目录会话。
+		// Already spawned inside an isolated dir -> releaseDir only sends release-dir and never a cwd that rebuilds a main-dir session.
 		await rack.setDir("w1", join(dir, "wt-1"));
 		await rack.spawnMember("w1");
 		expect(frames.length === 1 && frames[0]?.type === "spawn", `首次应发 spawn：${JSON.stringify(frames)}`).toBeTruthy();
 		await rack.releaseDir("w1");
 		expect(frames.length === 2 && frames[1]?.type === "release-dir" && frames[1]?.name === "w1", `应发 release-dir 惰性释放：${JSON.stringify(frames)}`).toBeTruthy();
 		expect(rack.dirOf("w1") === dir && rack.spawnedNames.length === 0, "释放后应清掉目录与 spawned 标记，等待下次按目标目录惰性启动").toBeTruthy();
-		// 再次进入新隔离目录并 spawn，全程不需要主目录中转冷启。
+		// Entering another isolated dir and spawning again needs no cold start through the main dir.
 		await rack.setDir("w1", join(dir, "wt-2"));
 		expect(frames.length, "未 spawn 时 setDir 仅记目录不发 cwd 帧").toBe(2);
 		await rack.spawnMember("w1");
 		expect(frames.length === 3 && frames[2]?.type === "spawn" && frames[2]?.cwd === join(dir, "wt-2"), `下次直接在新隔离目录 spawn：${JSON.stringify(frames)}`).toBeTruthy();
-		// 处于主目录时调用 releaseDir 为空操作，不误释放暖会话。
+		// Calling releaseDir while in the main dir is a no-op and does not release the warm session by mistake.
 		rackInternals(rack).dirs.delete("w1");
 		await rack.releaseDir("w1");
 		expect(frames.length === 3 && rack.spawnedNames.includes("w1"), "已在主目录时 releaseDir 不应释放暖会话").toBeTruthy();
 
-		// RackPool.setMemberDir(member, undefined) 委派到 rack.releaseDir。
+		// RackPool.setMemberDir(member, undefined) delegates to rack.releaseDir.
 		const pool = new RackPool({ cwd: dir, rackSize: 4, sessionsDir: stewardPaths(dir).sessions });
 		const r = poolInternals(pool).rackFor("w1");
 		let released = 0;
@@ -331,12 +331,12 @@ it("worktree：talk 显式传 isolate=true 时跳过主目录写者排队并直�
 			}
 			return { status: "done", text: `done:${name}:${text.slice(-4)}` };
 		};
-		// 先单独派 w1 在主目录开工。
+		// First dispatch w1 alone to start in the main dir.
 		await runtime.talk("w1", "主目录单人任务");
 		await soloEntered.promise;
 		expect(seen.get("w1"), "首个单人写任务应在主目录执行").toBe(undefined);
 
-		// 随后跨轮交错派 w2，显式传 isolate: true —— 不必等 w1 收工，立刻在独立 worktree 启动并完成。
+		// Then dispatch w2 across turns with an explicit isolate: true -- without waiting for w1 to finish it starts and completes in its own worktree at once.
 		const isoTask = await runtime.talk("w2", "交错并行任务", false, undefined, undefined, { isolate: true });
 		await Promise.race([
 			isolatedEntered.promise,
@@ -374,19 +374,19 @@ it("派活预警：并行写任务声明重叠文件或父子目录时返回非�
 			await hold.promise;
 			return { status: "done", text: "ok" };
 		};
-		// w1 正在改 src/workflow/runtime.ts（带 file:line 行号）。
+		// w1 is editing src/workflow/runtime.ts (with a file:line reference).
 		const first = await runtime.createTask("w1", "修改运行时", undefined, undefined, { files: ["./src/workflow/runtime.ts:750-820"] });
 		expect(!first.warnings?.length, "首个写任务不应有重叠警告").toBeTruthy();
 
-		// 同一成员 w1 再排一单同文件：串行执行，不应误报。
+		// The same member w1 queues another task on the same file: serialised, so it must not be reported as a conflict.
 		const sameMember = await runtime.createTask("w1", "追加注释", undefined, undefined, { files: ["src/workflow/runtime.ts#L10-L20"] });
 		expect(!sameMember.warnings?.length, "同一成员串行任务不应误报重叠").toBeTruthy();
 
-		// 只读 reviewer 读同一文件：不改文件，不应误报。
+		// A read-only reviewer reads the same file: no file changes, so no false report.
 		const reader = await runtime.createTask("r1", "审查运行时", undefined, undefined, { files: ["src/workflow/runtime.ts:12"] });
 		expect(!reader.warnings?.length, "只读成员不应触发写重叠预警").toBeTruthy();
 
-		// 另一写成员 w2 声明父目录 src/workflow/（与剥离行号后的 src/workflow/runtime.ts 重叠）→ 返回非阻断预警。
+		// Another writing member w2 declares the parent dir src/workflow/ (overlapping the line-stripped src/workflow/runtime.ts) -> a non-blocking warning comes back.
 		const createTaskTool = createCreateTaskTool(() => runtime);
 		const toolRes = await createTaskTool.execute("t-ov", {
 			target: "w2",
@@ -400,7 +400,7 @@ it("派活预警：并行写任务声明重叠文件或父子目录时返回非�
 			&& contentText(toolRes).includes("src/workflow")
 			&& contentText(toolRes).includes(first.taskId), `工具返回应包含重叠路径与在途成员提示：${contentText(toolRes)}`).toBeTruthy();
 
-		// 另一写成员声明无关目录 docs/README.md → 无警告。
+		// Another writing member declares an unrelated path docs/README.md -> no warning.
 		const disjoint = await runtime.createTask("w2", "更新文档", undefined, undefined, { files: ["docs/README.md"] });
 		expect(!disjoint.warnings?.length, `无关路径不应预警：${JSON.stringify(disjoint.warnings)}`).toBeTruthy();
 	} finally {

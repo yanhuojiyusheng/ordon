@@ -22,7 +22,7 @@ it("dept-lazy-create：索引丢失（等同并发落败现场）时已就绪的
 		expect(first.created, `首次懒建应成功：${first.message}`).toBe(true);
 		const indexFile = deptIndexFile(paths);
 		expect(existsSync(indexFile), `部门主分支索引应落盘：${indexFile}`).toBeTruthy();
-		// 索引丢失 = 并发落败方最常看到的现场（赢家还没把登记写盘 / 索引被清理）；部门树是幂等资源，不能报失败。
+		// Index loss = the scene the losing side of a race most often sees (the winner has not persisted its registration yet / the index was cleaned); the department tree is an idempotent resource, so it must not be reported as a failure.
 		rmSync(indexFile, { force: true });
 		const again = deptEnsured(rt);
 		expect(again.created, `已存在的部门主分支不得重复创建：${JSON.stringify(again)}`).toBe(false);
@@ -106,7 +106,7 @@ it("dependents-guard：索引丢失的下级（基线未知）存在时，部门
 		execFileSync("git", ["add", "child.txt"], { cwd: iso.record.path });
 		execFileSync("git", ["commit", "-q", "-m", "child work"], { cwd: iso.record.path });
 		await internals(rt).worktrees.releaseWorktree("w1");
-		// 索引丢失：下级记录剩下的信息无法证明「它碰巧不是该部门的下级」。
+		// Index loss: what remains of the subordinate record cannot prove "it happens not to be a subordinate of that department".
 		rmSync(join(paths.root, "worktree-index", "t-child.json"), { force: true });
 		expect(internals(rt).worktrees.dependentWorktrees(deptWt.taskId).length, "索引丢失后依赖关系本就不可见（这是缺陷的成因）").toBe(0);
 		const dropped = rt.discardWorktree(deptWt.taskId);
@@ -136,7 +136,7 @@ it("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内�
 		expect(dropped.ok, `缺基线记录时必须拒绝丢弃：${dropped.message}`).toBe(false);
 		expect(dropped.message.includes("the baseline record is missing"), `拒绝文案必须点明缺基线：${dropped.message}`).toBeTruthy();
 		expect(dropped.message.includes("restore the baseline record"), `拒绝文案必须给出恢复基线记录的出路：${dropped.message}`).toBeTruthy();
-		// 目录仍在但缺基线记录时，结构化字段也必须置位（不只是 reason 文案）。
+		// When the dir still exists but the baseline record is missing, the structured fields must be set too (not just the reason text).
 		const unknownBaselineLive = wt.inspectWorktreeValidity({ ...deptWt, base: "", baseCommit: undefined });
 		expect(
 			unknownBaselineLive.exists === true && unknownBaselineLive.unknownBaseline === true,
@@ -158,7 +158,7 @@ it("dept-settle：零提交 squash 保留现场时不得静默释放驻留部长
 		const deptWt = deptEnsured(rt, "研发部", { owner: "m1" }).record;
 		const bound = await rt.bindMemberWorktree("m1", deptWt);
 		expect(bound === undefined && internals(rt).worktrees.isBound("m1"), `部长应驻留在部门主分支：${bound}`).toBeTruthy();
-		// 部门分支与根各留一条内容等价的空提交：squash 无差异 → 不产出新提交 → 现场（目录与分支）必须保留。
+		// Leave one content-equivalent empty commit on both the department branch and the root: squash has no diff -> no new commit -> the site (dir and branch) must be preserved.
 		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "root empty"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "dept empty"], { cwd: deptWt.path });
 		const merged = await internals(rt).worktrees.settleWorktree(deptWt.taskId, "merge", () => rt.mergeWorktree(deptWt.taskId), {

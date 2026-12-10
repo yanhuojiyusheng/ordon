@@ -23,7 +23,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 it("worktree：隔离目录停在未完成的 merge/rebase 时拒绝自动合并并给出收尾命令", () => {
 	const dir = freshRepo("wt-inner-pending");
 	try {
-		// 成员在隔离目录里 merge 到一半退出：索引里是 UU，MERGE_HEAD 还在。
+		// The member exits halfway through a merge in the isolated dir: the index holds UU and MERGE_HEAD is still there.
 		const mergeRec = wt.createWorktree({ root: dir, taskId: "t-inner-merge" });
 		wt.git(mergeRec.path, ["checkout", "-qb", "side-merge"], false);
 		writeFileSync(join(mergeRec.path, "README.md"), "side\n");
@@ -41,7 +41,7 @@ it("worktree：隔离目录停在未完成的 merge/rebase 时拒绝自动合并
 		expect(readFileSync(join(mergeRec.path, "README.md"), "utf8").includes("<<<<<<<"), "冲突标记应原样保留").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout === mainHead && readFileSync(join(dir, "README.md"), "utf8") === "hello\n", "主目录不应被触碰").toBeTruthy();
 
-		// 成员在隔离目录里 rebase 到一半退出：HEAD detached，REBASE_HEAD 还在。
+		// The member exits halfway through a rebase in the isolated dir: HEAD is detached and REBASE_HEAD is still there.
 		const rebaseRec = wt.createWorktree({ root: dir, taskId: "t-inner-rebase" });
 		wt.git(rebaseRec.path, ["checkout", "-qb", "side-rebase"], false);
 		writeFileSync(join(rebaseRec.path, "README.md"), "side\n");
@@ -111,9 +111,9 @@ it("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回�
 	]);
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	// 第一个写任务：不隔离（此刻没有别的写任务）。
+	// The first writing task: not isolated (no other writing task at this point).
 	expect(!internals(runtime).isolateFor("t-solo", "w1").isolation, "单人写不该隔离").toBeTruthy();
-	// 模拟另一个写任务在途：此刻再派就隔离。
+	// Simulate another writing task in flight: dispatching now isolates.
 	runtime.writers.set("t-other", "w2");
 	const isolated = internals(runtime).isolateFor("t-par", "w1");
 	const isolatedRec = isolated.isolation ? isolated.record : undefined;
@@ -124,7 +124,7 @@ it("worktree：runtime 只在并行写时建隔离，串行与非 git 都可回�
 	await internals(runtime).worktrees.releaseWorktree("w1");
 	const dropped = runtime.discardWorktree("t-par");
 	expect(dropped.ok && runtime.worktreeList().length === 0, `丢弃后应清理干净：${dropped.message}`).toBeTruthy();
-	// 非 git 仓库：回退主目录，不报错。
+	// A non-git repo: fall back to the main dir without erroring.
 	const plain = freshRepo("wt-runtime-plain", false);
 	const plainRuntime = new StewardRuntime({ cwd: plain, deliverToBoss: () => {}, onChange: () => {} });
 	plainRuntime.writers.set("t-other", "w1");
@@ -150,12 +150,12 @@ it("worktree：并行写时成员真的被放进隔离目录，跑完放回主�
 	const seen: Array<{ name: string; dir: string | undefined }> = [];
 	runtime.pool.runTask = async (name: string) => {
 		seen.push({ name, dir: runtime.pool.memberDir(name) });
-		// 成员「在隔离目录里改文件」：只有这样合并才有东西可验。
+		// The member "edits files inside the isolated dir": only then does the merge have something to verify.
 		const cwd = runtime.pool.memberDir(name);
 		if (cwd) writeFileSync(join(cwd, "README.md"), `改自 ${name}\n`);
 		return { status: "done", text: "ok" };
 	};
-	// 另一个人在途：这条写任务必须被隔离（判定按「另一个成员也在写」或「自己还有一单在跑」）。
+	// Someone else is in flight: this writing task must be isolated (the verdict keys off "another member is writing too" or "one of my own tasks is still running").
 	runtime.writers.set("t-busy", "w2");
 	await runtime.executeTask("t-wire", "w1", "改 README", join(paths.reports, "t-wire.md"));
 	expect(seen.length, "应只跑一轮").toBe(1);
@@ -189,7 +189,7 @@ it("worktree：成员目录复位失败仍保留任务结果和隔离锁", async
 	const releaseMemberDir = runtime.pool.releaseMemberDir.bind(runtime.pool);
 	try {
 		runtime.writers.set("other-writer", "w2");
-		// 复位 RPC 超时/失败：进程可能还活着，只能算未确认。
+		// Reset RPC timeout/failure: the process may still be alive, so it can only count as unconfirmed.
 		runtime.pool.releaseMemberDir = async () => ({ confirmed: false, reason: "reset failed" });
 		runtime.pool.runTask = async () => ({ status: "done", text: "已完成修改" });
 		const task = await runtime.talk("w1", "核对工作区");
@@ -215,8 +215,8 @@ it("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超�
 	mkdirSync(checkout, { recursive: true });
 	mkdirSync(freshDir, { recursive: true });
 	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: stewardPaths(dir).sessions });
-	// RackPool.releaseMemberDir 的签名是 `{confirmed, reason?} | void`（void 表示没走到登记判定），
-	// 用例断言的是返回值本身，这里把 void 当「实现异常」先炸出来，避免断言看着绿其实没跑。
+	// The signature of RackPool.releaseMemberDir is `{confirmed, reason?} | void` (void means the registration verdict was never reached),
+	// and the case asserts on the return value itself, so void blows up here as an implementation error instead of letting the assertion look green without running.
 	const releaseMemberDir = async (member: string, expectedDir?: string) => {
 		const result = await pool.releaseMemberDir(member, expectedDir);
 		if (!result) throw new Error(`releaseMemberDir(${member}) 未返回确认结果`);
@@ -224,7 +224,7 @@ it("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超�
 	};
 	try {
 		const rack = poolInternals(pool).rackFor("w1");
-		// 还没 spawn：child 不存在，进程就是已退出。
+		// Not spawned yet: there is no child, so the process has already exited.
 		poolInternals(pool).memberDirs.set("w1", { cwd: checkout });
 		rackInternals(rack).dirs.set("w1", { cwd: checkout });
 		const exited = await releaseMemberDir("w1", checkout);
@@ -232,14 +232,14 @@ it("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超�
 		expect(pool.memberDir("w1"), "确认退场要清掉池里的目录登记").toBe(undefined);
 		expect(rack.dirOf("w1"), "确认退场也要清掉 rack 侧登记，下次 spawn 才能回主目录").toBe(dir);
 
-		// 登记已被新绑定改走：旧 checkout 的复位只能确认，不许动新登记。
+		// The registration was moved by a new binding: resetting the old checkout may only confirm and must not touch the new registration.
 		poolInternals(pool).memberDirs.set("w1", { cwd: freshDir });
 		rackInternals(rack).dirs.set("w1", { cwd: freshDir });
 		const stale = await releaseMemberDir("w1", checkout);
 		expect(stale.confirmed, "旧 checkout 已不在登记里也应算确认").toBe(true);
 		expect(pool.memberDir("w1") === freshDir && rack.dirOf("w1") === freshDir, "不能把新绑定一起清掉").toBeTruthy();
 
-		// 进程还在、只是 release-dir 没回话：不能当死亡。
+		// The process is alive and only release-dir stayed silent: this must not count as dead.
 		Object.defineProperty(rack, "isUp", { value: true, configurable: true });
 		rack.releaseDir = async () => {
 			throw new Error("release-dir timed out");
@@ -248,12 +248,12 @@ it("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超�
 		rack.releaseDir = async () => {
 			releaseCalls += 1;
 		};
-		// 进程还活着、登记已指向新 checkout：旧复位必须直接确认返回，连 RPC 都不发。
+		// The process is alive and the registration points at a new checkout: the old reset must confirm and return directly without even sending the RPC.
 		const newBinding = await releaseMemberDir("w1", checkout);
 		expect(newBinding.confirmed === true && releaseCalls === 0, `新绑定不得为旧 checkout 发 release-dir：${JSON.stringify(newBinding)} calls=${releaseCalls}`).toBeTruthy();
 		expect(pool.memberDir("w1") === freshDir && rack.dirOf("w1") === freshDir, "新绑定登记与 rack 账都必须原样保留").toBeTruthy();
 
-		// 超时：进程还在，保留登记等重试。
+		// Timeout: the process is alive, so keep the registration and wait for a retry.
 		rack.releaseDir = async () => {
 			throw new Error("release-dir timed out");
 		};
@@ -261,7 +261,7 @@ it("worktree：releaseMemberDir 只把「进程已退出」当确认，RPC 超�
 		expect(timedOut.confirmed === false && timedOut.reason?.includes("timed out"), `RPC 超时必须算未确认：${JSON.stringify(timedOut)}`).toBeTruthy();
 		expect(pool.memberDir("w1"), "未确认时目录登记必须原样保留").toBe(freshDir);
 
-		// RPC 途中进程刚死：这次失败之后已没人能写，按确认处理并清登记。
+		// The process died during the RPC: after this failure nobody can write any more, so treat it as confirmed and clear the registration.
 		rack.releaseDir = async () => {
 			Object.defineProperty(rack, "isUp", { value: false, configurable: true });
 			throw new Error("release-dir failed");
@@ -287,7 +287,7 @@ it("worktree：真实 RuntimeHost 起跑前拒绝复位未确认的成员", asyn
 	let runs = 0;
 	try {
 		runtime.writers.set("other-writer", "w2");
-		// 模拟「进程还在、复位没回话」：锁保留，起跑必须被拒。
+		// Simulate "process alive, reset silent": keep the lock and refuse to start.
 		runtime.pool.releaseMemberDir = async () => ({ confirmed: false, reason: "release-dir timed out" });
 		runtime.pool.runTask = async () => {
 			runs += 1;
@@ -315,7 +315,7 @@ it("worktree：复位失败与新建绑定交错时只释放自己的锁", async
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	/** 复位 RPC 的可控挂起点：用例自己决定「确认退场」还是「复位未确认」。 */
+	/** A controllable suspension point for the reset RPC: the case decides between "exit confirmed" and "reset unconfirmed". */
 	let settleRelease: (result: { confirmed: boolean; reason?: string }) => void = () => {};
 	const pendingRelease = (): Promise<{ confirmed: boolean; reason?: string }> =>
 		new Promise((resolve) => {
@@ -328,7 +328,7 @@ it("worktree：复位失败与新建绑定交错时只释放自己的锁", async
 	const first = coord.isolateFor("t-first", "w1", team, verdict);
 	expect(first.isolation, `第一单应隔离：${JSON.stringify(first)}`).toBeTruthy();
 	const releasing = coord.releaseWorktree("w1");
-	// 复位 RPC 还没落地，同一成员已被新任务绑到另一份 checkout。
+	// The reset RPC has not landed yet while the same member was already bound to another checkout by a new task.
 	const second = coord.isolateFor("t-second", "w1", team, verdict);
 	expect(second.isolation && second.record.taskId === "t-second", `新绑定应换上新锁：${JSON.stringify(second)}`).toBeTruthy();
 	settleRelease({ confirmed: false, reason: "release-dir timed out" });
@@ -354,7 +354,7 @@ it("worktree：复位失败与新建绑定交错时只释放自己的锁", async
 		if (record) wt.removeWorktree(record, { force: true });
 	}
 
-	// 另一条交错：确认退场（进程已死）时，旧失败只释放自己的锁，新绑定原样保留。
+	// Another interleaving: on a confirmed exit (the process is dead) the old failure releases only its own lock and the new binding stays as it is.
 	const deadPool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
 	deadPool.releaseMemberDir = () => pendingRelease();
 	const dead = new WorktreeCoordinator(dir, paths, deadPool);

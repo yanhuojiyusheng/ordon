@@ -24,16 +24,16 @@ it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、�
 	try {
 		createTeamDir(dir, "live");
 
-		// 1) 当前团队真祖先分支
+		// 1) A real ancestor branch of the current team
 		git(dir, ["branch", "steward/t-merged", "HEAD"], false);
 
-		// 2) 已注销团队（无团队目录）的真祖先分支 + squash 分支
+		// 2) A real ancestor branch plus a squash branch of a decommissioned team (no team dir)
 		git(dir, ["branch", "steward-team/gone/t-merged", "HEAD"], false);
 
-		// 3) 另一活跃团队（目录存在）的真祖先分支：默认不碰，allTeams 才扫
+		// 3) A real ancestor branch of another live team (its dir exists): untouched by default, scanned only with allTeams
 		git(dir, ["branch", "steward-team/live/t-merged", "HEAD"], false);
 
-		// 4) 构造一条有非空改动并 squash 合入主干的孤儿分支（steward/t-squashed 与 steward-team/gone/t-squashed）
+		// 4) Build an orphan branch with non-empty changes squash-merged into the trunk (steward/t-squashed and steward-team/gone/t-squashed)
 		const wtSq = createWorktree({ root: dir, taskId: "t-sq-src", owner: "w1" });
 		writeFileSync(join(wtSq.path, "squashed.txt"), "real feature change\n");
 		git(wtSq.path, ["add", "squashed.txt"], false);
@@ -45,14 +45,14 @@ it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、�
 		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
 		git(dir, ["branch", "-D", wtSq.branch], false);
 
-		// 5) 构造一条空提交分支：树与基线完全相同，即使传 includeSquashed 也不得误判为已 squash
+		// 5) Build an empty-commit branch whose tree is identical to the baseline: it must not be misjudged as squashed even with includeSquashed
 		const wtEmpty = createWorktree({ root: dir, taskId: "t-empty-src", owner: "w1" });
 		git(wtEmpty.path, ["commit", "--allow-empty", "-m", "empty commit"], false);
 		git(dir, ["branch", "steward/t-empty-commit", wtEmpty.branch], false);
 		git(dir, ["worktree", "remove", "--force", wtEmpty.path], false);
 		git(dir, ["branch", "-D", wtEmpty.branch], false);
 
-		// 6) 构造一条真正未合入的分支
+		// 6) Build a genuinely unmerged branch
 		const wtUnmerged = createWorktree({ root: dir, taskId: "t-unmerged-src", owner: "w1" });
 		writeFileSync(join(wtUnmerged.path, "unmerged.txt"), "still pending\n");
 		git(wtUnmerged.path, ["add", "unmerged.txt"], false);
@@ -61,16 +61,16 @@ it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、�
 		git(dir, ["worktree", "remove", "--force", wtUnmerged.path], false);
 		git(dir, ["branch", "-D", wtUnmerged.branch], false);
 
-		// 7) 仍被 worktree 检出的分支：即使 allTeams + force 也不得被删
+		// 7) A branch still checked out by a worktree: it must not be deleted even with allTeams + force
 		const wtCheckedOut = createWorktree({ root: dir, taskId: "t-live-wt", owner: "w1" });
 
-		// 默认保守模式（dryRun 先预览）
+		// The default conservative mode (dryRun previews first)
 		const preview = pruneOrphanStewardBranches(dir, new Set(), "default", { dryRun: true });
 		expect(preview.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
 		expect(preview.prunedSquashed).toEqual([]);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-merged"]).ok).toBe(true);
 
-		// 默认保守执行：删当前 + 已注销团队的真祖先分支；保留 live 团队、squashed、empty、unmerged、checked-out
+		// Default conservative execution: delete real ancestor branches of the current and decommissioned teams; keep live teams, squashed, empty, unmerged and checked-out ones
 		const conservative = pruneOrphanStewardBranches(dir, new Set(), "default");
 		expect(conservative.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
 		expect(conservative.prunedSquashed).toEqual([]);
@@ -81,7 +81,7 @@ it("孤儿分支清理：默认回收当前与已注销团队真祖先分支、�
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/live/t-merged"]).ok).toBe(true);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-squashed"]).ok).toBe(true);
 
-		// 开启 includeSquashed + allTeams：清掉两个 squashed 分支与 live 团队真祖先分支；empty / unmerged / checked-out 仍保留
+		// With includeSquashed + allTeams: clear both squashed branches and the live team's real ancestor branch; empty / unmerged / checked-out ones stay
 		const aggressive = pruneOrphanStewardBranches(dir, new Set(), "default", {
 			allTeams: true,
 			includeSquashed: true,
@@ -101,14 +101,14 @@ it("Boss 结清最后一条根单（finish_task）时自动安全清理失效 wo
 	const dir = freshRepo("wt-finish-root-autoprune");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		// 1) 一个空的失效 worktree（可安全自动清理）
+		// 1) An empty invalid worktree (safe to clean up automatically)
 		const wtEmpty = createWorktree({ root: dir, taskId: "t-stale-empty", owner: "w1" });
-		// 2) 一个有未合入提交的有效 worktree（必须保留并提醒）
+		// 2) A valid worktree with unmerged commits (must be kept, with a reminder)
 		const wtPending = createWorktree({ root: dir, taskId: "t-still-dirty", owner: "w1" });
 		writeFileSync(join(wtPending.path, "keep.txt"), "must not be dropped\n");
 		git(wtPending.path, ["add", "keep.txt"], false);
 		git(wtPending.path, ["commit", "-m", "keep work"], false);
-		// 3) 一条已合入孤儿分支（可自动清理）与一条未合入孤儿分支（必须保留并提醒）
+		// 3) One merged orphan branch (safe to clean up) and one unmerged orphan branch (must be kept, with a reminder)
 		git(dir, ["branch", "steward/t-orphan-done", "HEAD"], false);
 		git(dir, ["branch", "steward/t-orphan-wip", wtPending.branch], false);
 
@@ -207,7 +207,7 @@ it("/steward team clear 与 team delete 级联清理团队孤儿分支（非 for
 		mkdirSync(pathsAlpha.logs, { recursive: true });
 		writeFileSync(join(pathsAlpha.root, "board.md"), "alpha board\n");
 
-		// 为 alpha 造：1 条真祖先分支、1 条 squash 分支、1 条未合入分支
+		// Built for alpha: 1 real ancestor branch, 1 squash branch, 1 unmerged branch
 		git(dir, ["branch", "steward-team/alpha/t-merged", "HEAD"], false);
 		const wtSq = createWorktree({ root: dir, taskId: "t-alpha-sq", teamName: "alpha" });
 		writeFileSync(join(wtSq.path, "alpha-sq.txt"), "alpha squash\n");
@@ -226,17 +226,17 @@ it("/steward team clear 与 team delete 级联清理团队孤儿分支（非 for
 		git(dir, ["branch", "steward-team/alpha/t-wip", wtWip.branch], false);
 		git(dir, ["worktree", "remove", "--force", wtWip.path], false);
 		git(dir, ["branch", "-D", wtWip.branch], false);
-		// 清空 worktree-index 以模拟孤儿分支（团队本身无残留 worktree）
+		// Clear worktree-index to simulate orphan branches (the team itself has no leftover worktree)
 		rmSync(join(pathsAlpha.root, "worktree-index"), { recursive: true, force: true });
 
-		// 1) 非 --force：清掉 merged + squashed，保留未合入
+		// 1) Without --force: clear merged + squashed and keep the unmerged one
 		const safeRes = pruneTeamOrphanBranches(dir, "alpha", { force: false });
 		expect(safeRes.prunedMerged).toEqual(["steward-team/alpha/t-merged"]);
 		expect(safeRes.prunedSquashed).toEqual(["steward-team/alpha/t-squashed"]);
 		expect(safeRes.kept.map((item) => item.branch)).toEqual(["steward-team/alpha/t-wip"]);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(true);
 
-		// 2) team delete alpha --force：通过命令入口级联强删剩余未合入分支
+		// 2) team delete alpha --force: cascade-force-delete the remaining unmerged branches through the command entry
 		const notes: Array<{ text: string; level?: string }> = [];
 		await runCmd("team delete alpha --force", {
 			runtime: {

@@ -12,7 +12,7 @@ import { freshProject, freshRepo, lastMessage, sseFrame, startStubModel, withRes
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
-/** 等 abort 信号：`runTask` 被真派活时必然带 signal，这里把它当成用例前提。 */
+/** Wait for the abort signal: `runTask` always carries a signal when really dispatched, so this is taken as the case's premise. */
 const untilAbort = (signal: AbortSignal | undefined): Promise<void> => {
 	if (!signal) throw new Error("runTask 未收到 abort signal");
 	return new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -294,7 +294,7 @@ it("wait：真 rack 拒绝空等，阻塞汇报后收到消息或到期才续跑
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "wait-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindRole("w1", "worker");
-		// 1) 未发任何待回复协作消息直接 wait：真 rack 同步拒绝，不进入 waiting。
+		// 1) wait directly without sending any collaboration message awaiting a reply: the real rack refuses synchronously and never enters waiting.
 		const emptyRes = await pool.runTask("w1", "空等", 2_000);
 		expect(emptyRes.status === "done" && emptyRes.text === "空等被拒", `空等应在真 rack 中被拒：${JSON.stringify(emptyRes)}`).toBeTruthy();
 		requests.length = 0;

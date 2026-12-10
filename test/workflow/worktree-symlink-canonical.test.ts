@@ -8,7 +8,7 @@ import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { freshRepo } from "./_worktree-fixture.ts";
 
-/** 软链入口放在独立的临时父目录里，避免与其它并行用例/历史残留撞名。 */
+/** The symlink entry lives in its own temp parent dir so it cannot collide with parallel cases or historical leftovers. */
 function symlinkAlias(target: string): string {
 	const parent = trackTempDir(mkdtempSync(join(tmpdir(), "steward-wt-alias-")));
 	const alias = join(parent, "worktree-alias");
@@ -17,23 +17,23 @@ function symlinkAlias(target: string): string {
 }
 
 /**
- * `removeWorktree` / `inspectWorktreeValidity` 里的 `repoRoot(record.path) !== record.path` 必须归一化后比较。
+ * `repoRoot(record.path) !== record.path` in `removeWorktree` / `inspectWorktreeValidity` must compare normalised paths.
  *
- * 真实触发场景：记录路径里带软链接成分（macOS 的 `/var` → `/private/var`、容器里挂载别名、
- * 用户把工作区指到软链入口）。此时 `git rev-parse --show-toplevel` 返回的是 realpath，
- * 与记录里的软链写法**字符串**不相等，但二者指向同一个 checkout：
- * - `removeWorktree` 误报「实际分支与记录不符」而拒删（隔离目录永久残留，分支也删不掉）；
- * - `inspectWorktreeValidity` 误判为「目录分支与记录不符」⇒ 恒 `valid: true`，永远不被清理。
+ * The real trigger: the recorded path contains a symlink component (macOS `/var` -> `/private/var`, a mount alias in a container,
+ * a user pointing the workspace at a symlink entry). Then `git rev-parse --show-toplevel` returns a realpath that is **string**-unequal
+ * to the symlink spelling in the record, while both point at the same checkout:
+ * - `removeWorktree` wrongly reports "the actual branch does not match the record" and refuses to delete (the isolated dir lingers forever and the branch cannot be deleted either);
+ * - `inspectWorktreeValidity` wrongly judges "the dir branch does not match the record" => always `valid: true`, never cleaned up.
  *
- * 用例把 `record.path` 换成指向同一目录的软链接来复现，并保留「真的换了目录/分支必须仍被拒」的反向断言，
- * 避免归一化把 guard 削成空转。
+ * The case reproduces this by pointing `record.path` at a symlink to the same dir, and keeps the reverse assertion
+ * "really switching dir/branch must still be refused" so normalisation cannot hollow the guard out.
  */
 it("worktree：record.path 为软链入口时 inspectWorktreeValidity 仍能正常判定脏/干净", async () => {
 	const repo = freshRepo("wt-symlink-inspect");
 	const record = wt.createWorktree({ root: repo, taskId: "t-symlink-inspect" });
 	const alias = symlinkAlias(record.path);
 	const aliased = { ...record, path: alias } as WorktreeRecord;
-	// 归一化前 `repoRoot(alias) !== alias`（realpath vs 软链写法）会直接判「不符」并恒保留。
+	// Before normalisation `repoRoot(alias) !== alias` (realpath vs symlink spelling) would judge "mismatch" and always keep it.
 	expect(wt.repoRoot(alias), "软链入口的 toplevel 是 realpath").toBe(record.path);
 
 	expect(wt.inspectWorktreeValidity(aliased).reason, "干净空 worktree 必须被识别为无残留").not.toMatch(/不符/);
