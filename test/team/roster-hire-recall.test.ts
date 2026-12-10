@@ -68,7 +68,7 @@ const withPatchedReads = async <T>(hook: (path: string) => string | undefined, b
 	}
 };
 
-it("配置降级：全局配置坏了仍能启动、只报一次，按项目配置取值", async () => {
+it("config fallback: a broken global config still boots, is reported once, and project values are used", async () => {
 	const { loadConfigForHost } = __load1;
 	const { saveApproval } = __load5;
 	const { dir, paths, team } = freshProject("global-fallback");
@@ -92,23 +92,23 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 		},
 		() => loadConfigForHost(paths, badGlobal),
 	);
-	expect(fallback.config.rackSize, `降级后应取项目值：${fallback.config.rackSize}`).toBe(3);
-	expect(fallback.globalError!.kind, `kind 应为 json：${JSON.stringify(fallback.globalError!)}`).toBe("json");
-	expect(resolve(fallback.globalError!.path), `notice.path 应是坏路径：${fallback.globalError!.path}`).toBe(resolve(badGlobal));
-	expect(/invalid JSON in config/.test(fallback.globalError!.message), `notice.message 应保留原文（路径已单独给出，去重）：${fallback.globalError!.message}`).toBeTruthy();
-	expect(!fallback.globalError!.message.includes(badGlobal), `message 不该再拼一遍路径：${fallback.globalError!.message}`).toBeTruthy();
+	expect(fallback.config.rackSize, `after fallback the project value should be used: ${fallback.config.rackSize}`).toBe(3);
+	expect(fallback.globalError!.kind, `kind should be json: ${JSON.stringify(fallback.globalError!)}`).toBe("json");
+	expect(resolve(fallback.globalError!.path), `notice.path should be the broken path: ${fallback.globalError!.path}`).toBe(resolve(badGlobal));
+	expect(/invalid JSON in config/.test(fallback.globalError!.message), `notice.message should keep the original text (the path is given separately and deduped): ${fallback.globalError!.message}`).toBeTruthy();
+	expect(!fallback.globalError!.message.includes(badGlobal), `message should not repeat the path: ${fallback.globalError!.message}`).toBeTruthy();
 // On degradation the second read must use `""` (explicitly no global), never re-read the broken file.
-	expect(globalReads, `同一启动只许读一次全局配置：globalReads=${globalReads}`).toBe(1);
+	expect(globalReads, `one boot may read the global config only once: globalReads=${globalReads}`).toBe(1);
 	expect(statSync(badGlobal).size === statBefore.size &&
 			statSync(badGlobal).mtimeMs === statBefore.mtimeMs &&
-			readFileSync(badGlobal, "utf8") === bytesBefore, "降级不得改写坏掉的全局配置文件").toBeTruthy();
+			readFileSync(badGlobal, "utf8") === bytesBefore, "a fallback must not rewrite the broken global config file").toBeTruthy();
 	for (const [globalPath, kind] of [
 		[badIo, "io"],
 		[badShape, "shape"],
 	]) {
 		const result = loadConfigForHost(paths, globalPath);
-		expect(result.globalError?.kind, `${globalPath} 的 kind 应为 ${kind}：${JSON.stringify(result.globalError)}`).toBe(kind);
-		expect(result.config.rackSize, `降级后仍应取项目值：${result.config.rackSize}`).toBe(3);
+		expect(result.globalError?.kind, `${globalPath} should give kind ${kind}: ${JSON.stringify(result.globalError)}`).toBe(kind);
+		expect(result.config.rackSize, `after fallback the project value should still be used: ${result.config.rackSize}`).toBe(3);
 	}
 
 // 2. With a stale first-batch approval but members already on the roster, startup must re-judge that approval.
@@ -141,11 +141,11 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 			}
 		},
 	);
-	expect(runtime.config.rackSize, `runtime 应能起来并取项目值：${runtime.config.rackSize}`).toBe(3);
-	expect(runtime.configNotice?.kind === "json" && resolve(runtime.configNotice.path) === resolve(badGlobal), `runtime 应留下 notice：${JSON.stringify(runtime.configNotice)}`).toBeTruthy();
-	expect(runtime.approval?.status === "pending" && runtime.approval.first === false, "启动应按当前名册重判待批申请为扩编").toBeTruthy();
+	expect(runtime.config.rackSize, `runtime should boot and use the project value: ${runtime.config.rackSize}`).toBe(3);
+	expect(runtime.configNotice?.kind === "json" && resolve(runtime.configNotice.path) === resolve(badGlobal), `runtime should leave a notice: ${JSON.stringify(runtime.configNotice)}`).toBeTruthy();
+	expect(runtime.approval?.status === "pending" && runtime.approval.first === false, "on boot a pending request should be re-judged against the current roster as a growth").toBeTruthy();
 	runtime.stop();
-	expect(globalReads, `runtime 构造也只许读一次全局配置（默认参数不许重读）：globalReads=${globalReads}`).toBe(1);
+	expect(globalReads, `runtime construction may also read the global config only once (defaults must not re-read it): globalReads=${globalReads}`).toBe(1);
 
 // 3. Broken global + no project: after degradation it falls back to defaults, and the extension can still be constructed.
 	const bare = freshProject("global-fallback-bare");
@@ -168,12 +168,12 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 			}
 		},
 	);
-	expect(bareRuntime.config.rackSize, `无项目配置时应回落到默认：${bareRuntime.config.rackSize}`).toBe(DEFAULT_CONFIG.rackSize);
-	expect(bareRuntime.configNotice, "无项目配置时仍要给出全局配置的 notice").not.toBe(undefined);
+	expect(bareRuntime.config.rackSize, `without a project config it should fall back to the default: ${bareRuntime.config.rackSize}`).toBe(DEFAULT_CONFIG.rackSize);
+	expect(bareRuntime.configNotice, "without a project config the global config notice should still be given").not.toBe(undefined);
 	bareRuntime.stop();
 });
 
-it("配置降级：项目级错误必须原样抛出、不得降级吞掉", async () => {
+it("config fallback: a project-level error must be thrown as-is instead of being swallowed by the fallback", async () => {
 	const { loadConfigForHost, ConfigError } = __load1;
 	const { dir, paths } = freshProject("global-fallback-project");
 
@@ -191,13 +191,13 @@ it("配置降级：项目级错误必须原样抛出、不得降级吞掉", asyn
 // 1. Good global + broken project: it throws, and path points at the project config (not masked by the global error, and no degradation).
 	writeFileSync(paths.config, "{ bad project json }");
 	const projectThrown = thrownOf(() => loadConfigForHost(paths, goodGlobal));
-	expect(projectThrown instanceof ConfigError && resolve(projectThrown.path) === resolve(paths.config), `项目坏必须原样抛且 path 指向项目：${projectThrown?.path}`).toBeTruthy();
+	expect(projectThrown instanceof ConfigError && resolve(projectThrown.path) === resolve(paths.config), `a broken project config must throw as-is with path pointing at the project: ${projectThrown?.path}`).toBeTruthy();
 
 // 2. Both broken: after degradation re-reading the project still crashes, so the error reported must be the project's.
 	const badGlobal = join(dir, "global-bad-json.json");
 	writeFileSync(badGlobal, '{ "rackSize": 4, }');
 	const bothThrown = thrownOf(() => loadConfigForHost(paths, badGlobal));
-	expect(bothThrown instanceof ConfigError && resolve(bothThrown.path) === resolve(paths.config), `两者都坏时必须报项目的错：${bothThrown?.path}`).toBeTruthy();
+	expect(bothThrown instanceof ConfigError && resolve(bothThrown.path) === resolve(paths.config), `when both are broken the project error must be reported: ${bothThrown?.path}`).toBeTruthy();
 
 // 3. The project file fails transiently (one-shot EACCES): still a project-level problem, must be rethrown as-is, not degraded into a global one.
 	writeFileSync(paths.config, JSON.stringify({ rackSize: 5 }));
@@ -213,8 +213,8 @@ it("配置降级：项目级错误必须原样抛出、不得降级吞掉", asyn
 		},
 		() => thrownOf(() => loadConfigForHost(paths, goodGlobal)),
 	);
-	expect(transient instanceof ConfigError && resolve(transient.path) === resolve(paths.config), `项目瞬时读失败必须原样抛、不得降级吞掉：${transient?.name}:${transient?.message}`).toBeTruthy();
-	expect(projectReads, `不得因降级而重读项目文件：projectReads=${projectReads}`).toBe(1);
+	expect(transient instanceof ConfigError && resolve(transient.path) === resolve(paths.config), `a transient project read failure must throw as-is instead of being swallowed by the fallback: ${transient?.name}:${transient?.message}`).toBeTruthy();
+	expect(projectReads, `the fallback must not re-read the project file: projectReads=${projectReads}`).toBe(1);
 });
 
 // hire's "new manager fills the vacant department in place": applyHire rewrites existing members' up, so publishHireResult must refresh them too.
@@ -237,8 +237,8 @@ const hireBindingProbe = (rt: StewardRuntime, sink: Array<Record<string, unknown
 const vacantHireFixture = async (tag: string) => {
 	const { dir, paths, team } = freshProject(tag);
 	hireMembers(team, paths, [
-		{ name: "w1", codename: "留守一", role: "worker", department: "d" },
-		{ name: "w2", codename: "空缺处成员", role: "worker", department: "c" },
+		{ name: "w1", codename: "Keeper", role: "worker", department: "d" },
+		{ name: "w2", codename: "Vacancy", role: "worker", department: "c" },
 	]);
 	team.departments = [
 		{ name: "d", manager: "", members: ["w1"] },
@@ -248,7 +248,7 @@ const vacantHireFixture = async (tag: string) => {
 	return { dir, paths };
 };
 
-it("hire：免审入册的新部长补任空缺部门后，留守成员与空缺子部门成员绑定跟随", async () => {
+it("hire: after an approval-free manager fills a vacant department, the bindings of remaining members and vacant sub-department members follow", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { dir } = await vacantHireFixture("hire-bind-auto");
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -256,24 +256,24 @@ it("hire：免审入册的新部长补任空缺部门后，留守成员与空缺
 	hireBindingProbe(rt, bound);
 	const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
 	try {
-		const result = await rt.hire([{ name: "m1", codename: "新部长", role: "manager", department: "d" }]);
-		expect(result.ok && result.status === "admitted", `免审应直接入册：${result.message}`).toBeTruthy();
-		expect(latest("w1")?.up, `新部长补任后 w1 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w1"))}`).toBe("m1");
-		expect(latest("w2")?.up, `新部长补任后空缺子部门 w2 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w2"))}`).toBe("m1");
+		const result = await rt.hire([{ name: "m1", codename: "NewLead", role: "manager", department: "d" }]);
+		expect(result.ok && result.status === "admitted", `an approval-free hire should join directly: ${result.message}`).toBeTruthy();
+		expect(latest("w1")?.up, `after the new manager fills it, w1's superior binding should be m1, got ${JSON.stringify(latest("w1"))}`).toBe("m1");
+		expect(latest("w2")?.up, `after the new manager fills it, the superior binding of the vacant sub-department member w2 should be m1, got ${JSON.stringify(latest("w2"))}`).toBe("m1");
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("hire：审批入册的新部长补任空缺部门后，同样刷新留守成员与空缺子部门成员", async () => {
+it("hire: after an approval-gated manager fills a vacant department, remaining members and vacant sub-department members are refreshed the same way", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { dir, paths } = await vacantHireFixture("hire-bind-approval");
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 // Only 10+ members fall under the growth threshold; 8 extra direct workers push the gate into the approval tier, and growthApprovalThreshold=0 forces approval.
 	const disk = loadTeam(paths);
-	hireMembers(disk, paths, Array.from({ length: 8 }, (_, i) => ({ name: `f${i}`, codename: `填充${i}`, role: "worker", department: "" })));
+	hireMembers(disk, paths, Array.from({ length: 8 }, (_, i) => ({ name: `f${i}`, codename: `Pad${i}`, role: "worker", department: "" })));
 	saveTeam(paths, disk);
 	writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -281,19 +281,19 @@ it("hire：审批入册的新部长补任空缺部门后，同样刷新留守成
 	hireBindingProbe(rt, bound);
 	const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
 	try {
-		const result = await rt.hire([{ name: "m1", codename: "新部长", role: "manager", department: "d" }]);
-		expect(!result.ok && result.status === "pending", `审批档应进入待批：${result.message}`).toBeTruthy();
+		const result = await rt.hire([{ name: "m1", codename: "NewLead", role: "manager", department: "d" }]);
+		expect(!result.ok && result.status === "pending", `the approval tier should go pending: ${result.message}`).toBeTruthy();
 		const approved = await rt.approveHire(result.requestId);
-		expect(approved.ok && approved.status === "admitted", `批准后应入册：${approved.message}`).toBeTruthy();
-		expect(latest("w1")?.up, `审批入册后 w1 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w1"))}`).toBe("m1");
-		expect(latest("w2")?.up, `审批入册后空缺子部门 w2 的上级绑定应为 m1，实际 ${JSON.stringify(latest("w2"))}`).toBe("m1");
+		expect(approved.ok && approved.status === "admitted", `after approval it should join: ${approved.message}`).toBeTruthy();
+		expect(latest("w1")?.up, `after the approval-gated hire, w1's superior binding should be m1, got ${JSON.stringify(latest("w1"))}`).toBe("m1");
+		expect(latest("w2")?.up, `after the approval-gated hire, the superior binding of the vacant sub-department member w2 should be m1, got ${JSON.stringify(latest("w2"))}`).toBe("m1");
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工具，保留去重只读结果、失效脏读与近期结论，超 50k 生成待压缩标记", async () => {
+it("clone-seed: user messages, thinking, injected blocks and special/bili tools are strictly stripped; deduped read-only results, stale reads and recent conclusions are kept, and over 50k emits a compaction marker", async () => {
 	const {
 		buildCompactedCloneSeed,
 		CLONE_PENDING_COMPACT_TYPE,
@@ -329,7 +329,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 			type: "message",
 			id: "e1",
 			parentId: null,
-			message: { role: "user", content: "SECRET_USER_PROMPT 请帮我重构成模块 B" },
+			message: { role: "user", content: "SECRET_USER_PROMPT please refactor this into module B" },
 		},
 		{
 			type: "custom_message",
@@ -442,7 +442,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 					{ type: "thinking", thinking: "MORE_SECRET_THINKING" },
 					{
 						type: "text",
-						text: "[STEWARD ACTIVE]\nSHOULD_BE_SCRUBBED\n[/STEWARD ACTIVE]\n<system-reminder>DROP_ME</system-reminder>\n📦 [ACP] folded #3\n核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入。",
+						text: "[STEWARD ACTIVE]\nSHOULD_BE_SCRUBBED\n[/STEWARD ACTIVE]\n<system-reminder>DROP_ME</system-reminder>\n📦 [ACP] folded #3\nCore conclusion: SteerBatcher and pendingSteers merge injections at the turn_end boundary.",
 					},
 				],
 			},
@@ -454,14 +454,14 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 		sourceCodename: "boss",
 		sourceRole: "boss",
 		targetName: "rev1",
-		targetCodename: "阿审",
+		targetCodename: "Reviewer",
 		targetRole: "reviewer",
 	};
 	const knowledge = extractCloneKnowledge(rawEntries, meta);
-	expect(!knowledge.empty && !knowledge.needsCompaction, `正常体量应直接内联继承：${JSON.stringify(knowledge)}`).toBeTruthy();
-	expect(knowledge.readCount, `去重并作废脏读后应剩 2 条只读结果（full core + grep），实际 ${knowledge.readCount}`).toBe(2);
-	expect(knowledge.conclusionCount, `应保留 1 条近期结论，实际 ${knowledge.conclusionCount}`).toBe(1);
-	expect(knowledge.mutatedPaths.includes("src/mutated.ts"), `应标记已修改路径：${JSON.stringify(knowledge.mutatedPaths)}`).toBeTruthy();
+	expect(!knowledge.empty && !knowledge.needsCompaction, `a normal size should be inherited inline: ${JSON.stringify(knowledge)}`).toBeTruthy();
+	expect(knowledge.readCount, `after dedupe and invalidating stale reads, 2 read-only results should remain (full core + grep), got ${knowledge.readCount}`).toBe(2);
+	expect(knowledge.conclusionCount, `1 recent conclusion should be kept, got ${knowledge.conclusionCount}`).toBe(1);
+	expect(knowledge.mutatedPaths.includes("src/mutated.ts"), `mutated paths should be marked: ${JSON.stringify(knowledge.mutatedPaths)}`).toBeTruthy();
 
 	for (const forbidden of [
 		"DEAD_BRANCH_CONTENT",
@@ -480,12 +480,12 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 		"DROP_ME",
 		"folded #3",
 	]) {
-		expect(!knowledge.seedText.includes(forbidden), `种子正文中绝不能泄漏「${forbidden}」：${knowledge.seedText}`).toBeTruthy();
+		expect(!knowledge.seedText.includes(forbidden), `the seed body must never leak "${forbidden}": ${knowledge.seedText}`).toBeTruthy();
 	}
 	expect(knowledge.seedText.includes("FULL_LATEST_CORE_CODE") &&
 		knowledge.seedText.includes("src/workflow/followup-batch.ts:98") &&
-		knowledge.seedText.includes("核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入") &&
-		knowledge.seedText.includes("[Independent review requirement]"), `种子正文缺少预期保留内容或 reviewer 独立审查声明：${knowledge.seedText}`).toBeTruthy();
+		knowledge.seedText.includes("Core conclusion: SteerBatcher and pendingSteers merge injections at the turn_end boundary.") &&
+		knowledge.seedText.includes("[Independent review requirement]"), `the seed body is missing expected content or the reviewer's independent-review statement: ${knowledge.seedText}`).toBeTruthy();
 
 // Verify that crossing inlineTokenLimit sets the pending-compaction mark and rewrites the final draft.
 	const bigEntries = [
@@ -514,35 +514,35 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 			message: { role: "toolResult", toolCallId: "r2", content: [{ type: "text", text: "N".repeat(20_000) }], isError: false },
 		},
 	];
-	const big = extractCloneKnowledge(bigEntries, { ...meta, targetRole: "worker", cloneFocus: "聚焦 newer.ts" }, {
+	const big = extractCloneKnowledge(bigEntries, { ...meta, targetRole: "worker", cloneFocus: "focus on newer.ts" }, {
 		inlineTokenLimit: 4_000,
 		summaryInputTokenCap: 7_000,
 	});
-	expect(big.needsCompaction === true && Boolean(big.compactionInputText), "超上限时应标记 needsCompaction 并提供压缩输入").toBeTruthy();
-	expect(big.overflowPaths.includes("read src/older.ts"), `50k 兜底种子应优先保留 newer 并折叠 older：${JSON.stringify(big.overflowPaths)}`).toBeTruthy();
-	expect(big.compactionOverflowPaths.includes("read src/older.ts"), `超 120k 入参封顶时也应折叠更早路径：${JSON.stringify(big.compactionOverflowPaths)}`).toBeTruthy();
+	expect(big.needsCompaction === true && Boolean(big.compactionInputText), "over the limit it should set needsCompaction and provide compaction input").toBeTruthy();
+	expect(big.overflowPaths.includes("read src/older.ts"), `the 50k fallback seed should prefer newer and fold older: ${JSON.stringify(big.overflowPaths)}`).toBeTruthy();
+	expect(big.compactionOverflowPaths.includes("read src/older.ts"), `when the 120k input cap is hit the older path should also be folded: ${JSON.stringify(big.compactionOverflowPaths)}`).toBeTruthy();
 
 	const targetFile = join(dir, "clone-big.jsonl");
-	writeCloneSeedSessionFile(targetFile, dir, undefined, big, { ...meta, targetRole: "worker", cloneFocus: "聚焦 newer.ts" });
+	writeCloneSeedSessionFile(targetFile, dir, undefined, big, { ...meta, targetRole: "worker", cloneFocus: "focus on newer.ts" });
 	const pending = readPendingCloneCompaction(targetFile);
-	expect(pending && pending!.meta.cloneFocus === "聚焦 newer.ts", `写入后应能读出待压缩标记：${JSON.stringify(pending)}`).toBeTruthy();
+	expect(pending && pending!.meta.cloneFocus === "focus on newer.ts", `the compaction marker should read back after writing: ${JSON.stringify(pending)}`).toBeTruthy();
 
-	const compactedSeed = buildCompactedCloneSeed("压缩后摘要：聚焦 newer.ts 的核心接口。", pending!.meta, pending!.overflowPaths);
+	const compactedSeed = buildCompactedCloneSeed("compacted summary: focus on newer.ts core interfaces.", pending!.meta, pending!.overflowPaths);
 	finalizeCloneSeedSessionFile(targetFile, dir, compactedSeed, pending!.meta, { compacted: true, estimatedTokens: pending!.estimatedTokens });
-	expect(readPendingCloneCompaction(targetFile), "压缩定稿后待压缩标记必须清除").toBe(undefined);
+	expect(readPendingCloneCompaction(targetFile), "the compaction marker must be cleared once compaction is finalized").toBe(undefined);
 	const finalEntries = asEntries(targetFile);
 	expect(finalEntries.length === 2 &&
 		finalEntries[0]!.type === "session" &&
 		finalEntries[1]!.type === "custom_message" &&
 		finalEntries[1]!.customType === CLONE_SEED_TYPE &&
 		finalEntries[1]!.details?.compacted === true &&
-		finalEntries[1]!.content!.includes("压缩后摘要：聚焦 newer.ts 的核心接口") &&
+		finalEntries[1]!.content!.includes("compacted summary: focus on newer.ts core interfaces") &&
 		!finalEntries.some((e) => e.type === "custom" && e.customType === CLONE_PENDING_COMPACT_TYPE) &&
-		!finalEntries.some((e) => e.type === "message" && e.message?.role === "assistant"), `定稿 JSONL 必须为干净 2 行且零 assistant usage：${JSON.stringify(finalEntries)}`).toBeTruthy();
+		!finalEntries.some((e) => e.type === "message" && e.message?.role === "assistant"), `the finalized JSONL must be 2 clean lines with zero assistant usage: ${JSON.stringify(finalEntries)}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审批落盘与源离岗降级", async () => {
+it("hire(cloneFrom): boss/member/chained clones work, manager authority boundaries hold, approval is persisted and a departed source degrades gracefully", async () => {
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { StewardRuntime } = runtimeModule;
@@ -581,15 +581,15 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 			type: "message",
 			id: "a2",
 			parentId: "r2",
-			message: { role: "assistant", content: [{ type: "text", text: "调研结论：src/app.ts 是应用主入口，导出 APP 常量。" }] },
+			message: { role: "assistant", content: [{ type: "text", text: "research conclusion: src/app.ts is the app entry, exporting the APP constant." }] },
 		},
 	];
 
 // Seed one member up front to skip first-batch approval and exercise the approval-free path.
 	const seedTeam = loadTeam(paths);
 	hireMembers(seedTeam, paths, [
-		{ name: "m1", codename: "阿管", role: "manager", department: "研发部" },
-		{ name: "other", codename: "阿外", role: "worker", department: "质量部" },
+		{ name: "m1", codename: "Lead", role: "manager", department: "dev" },
+		{ name: "other", codename: "Outer", role: "worker", department: "qa" },
 	]);
 	saveTeam(paths, seedTeam);
 
@@ -606,56 +606,56 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 	try {
 // 1) Boss clones itself as a worker (role switch + dropping user messages and hire tool history)
 		const fromBoss = await rt.hire([
-			{ name: "w1", codename: "阿一", role: "worker", department: "研发部", cloneFrom: "boss" },
+			{ name: "w1", codename: "Abe", role: "worker", department: "dev", cloneFrom: "boss" },
 		]);
-		expect(fromBoss.ok && fromBoss.status === "admitted" && fromBoss.message.includes("[clone inherit]"), `boss 克隆为 worker 应成功并写入种子：${fromBoss.message}`).toBeTruthy();
+		expect(fromBoss.ok && fromBoss.status === "admitted" && fromBoss.message.includes("[clone inherit]"), `a boss clone into a worker should succeed and write the seed: ${fromBoss.message}`).toBeTruthy();
 		const w1Entries = asEntries(fromBoss.members[0]!.sessionFile);
 		expect(w1Entries.length === 2 &&
 			w1Entries[1]!.customType === CLONE_SEED_TYPE &&
 			w1Entries[1]!.content!.includes("export const APP = 42;") &&
-			w1Entries[1]!.content!.includes("调研结论：src/app.ts 是应用主入口") &&
+			w1Entries[1]!.content!.includes("research conclusion: src/app.ts is the app entry") &&
 			!w1Entries[1]!.content!.includes("BOSS_PRIVATE_USER_CHAT") &&
-			!w1Entries[1]!.content!.includes("BOSS_HIRE_ONLY"), `w1 克隆种子应干净剔除用户消息与 boss 专属工具：${JSON.stringify(w1Entries)}`).toBeTruthy();
+			!w1Entries[1]!.content!.includes("BOSS_HIRE_ONLY"), `the w1 clone seed should cleanly strip user messages and boss-only tools: ${JSON.stringify(w1Entries)}`).toBeTruthy();
 
 // 2) Chained clone: manager m1 clones w2 from its own department's member w1 (should inherit w1's seed knowledge)
 		const chain = await rt.hire(
-			[{ name: "w2", codename: "阿二", role: "worker", department: "研发部", cloneFrom: "阿一" }],
-			{ name: "m1", generation: 1, department: "研发部" },
+			[{ name: "w2", codename: "Bo", role: "worker", department: "dev", cloneFrom: "Abe" }],
+			{ name: "m1", generation: 1, department: "dev" },
 		);
-		expect(chain.ok && chain.status === "admitted", `部长克隆本部门成员应成功：${chain.message}`).toBeTruthy();
+		expect(chain.ok && chain.status === "admitted", `a manager cloning a member of its own department should succeed: ${chain.message}`).toBeTruthy();
 		const w2Entries = asEntries(chain.members[0]!.sessionFile);
-		expect(w2Entries.length === 2 && w2Entries[1]!.content!.includes("export const APP = 42;"), `链式克隆应保留上游只读知识：${JSON.stringify(w2Entries)}`).toBeTruthy();
+		expect(w2Entries.length === 2 && w2Entries[1]!.content!.includes("export const APP = 42;"), `a chained clone should keep upstream read-only knowledge: ${JSON.stringify(w2Entries)}`).toBeTruthy();
 
 // 3) A manager cloning boss or a sibling department's member out of bounds must be rejected
 		const badBoss = await rt.hire(
-			[{ name: "w3", codename: "阿三", role: "worker", department: "研发部", cloneFrom: "boss" }],
-			{ name: "m1", generation: 1, department: "研发部" },
+			[{ name: "w3", codename: "Cy", role: "worker", department: "dev", cloneFrom: "boss" }],
+			{ name: "m1", generation: 1, department: "dev" },
 		);
-		expect(!badBoss.ok && badBoss.message.includes("not boss"), `部长克隆 boss 必须被拒：${badBoss.message}`).toBeTruthy();
+		expect(!badBoss.ok && badBoss.message.includes("not boss"), `a manager cloning boss must be refused: ${badBoss.message}`).toBeTruthy();
 		const badSibling = await rt.hire(
-			[{ name: "w4", codename: "阿四", role: "worker", department: "研发部", cloneFrom: "other" }],
-			{ name: "m1", generation: 1, department: "研发部" },
+			[{ name: "w4", codename: "Di", role: "worker", department: "dev", cloneFrom: "other" }],
+			{ name: "m1", generation: 1, department: "dev" },
 		);
-		expect(!badSibling.ok && badSibling.message.includes('is not under "研发部"'), `部长跨部门克隆必须被拒：${badSibling.message}`).toBeTruthy();
+		expect(!badSibling.ok && badSibling.message.includes('is not under "dev"'), `a cross-department clone by a manager must be refused: ${badSibling.message}`).toBeTruthy();
 
 // 4) Cloning a blank source member does not error: it creates a brand-new session with the note attached
 		const fromEmpty = await rt.hire([
-			{ name: "w5", codename: "阿五", role: "worker", department: "质量部", cloneFrom: "other" },
+			{ name: "w5", codename: "Ed", role: "worker", department: "qa", cloneFrom: "other" },
 		]);
-		expect(fromEmpty.ok && fromEmpty.message.includes("has no inherit-able read-only research yet"), `空白源应友好提示按新会话创建：${fromEmpty.message}`).toBeTruthy();
+		expect(fromEmpty.ok && fromEmpty.message.includes("has no inherit-able read-only research yet"), `a blank source should politely suggest creating a fresh session: ${fromEmpty.message}`).toBeTruthy();
 
 // 5) The approval flow persists cloneFrom + popup display + graceful degradation while the source is away
 		const disk = loadTeam(paths);
-		hireMembers(disk, paths, Array.from({ length: 6 }, (_, i) => ({ name: `pad${i}`, codename: `补${i}`, role: "worker", department: "" })));
+		hireMembers(disk, paths, Array.from({ length: 6 }, (_, i) => ({ name: `pad${i}`, codename: `Pad${i}`, role: "worker", department: "" })));
 		saveTeam(paths, disk);
 		writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
 		rt.config.growthApprovalThreshold = 0;
 		const pendingHire = await rt.hire([
-			{ name: "w6", codename: "阿六", role: "worker", department: "研发部", cloneFrom: "w1", cloneFocus: "聚焦 APP 入口" },
+			{ name: "w6", codename: "Fi", role: "worker", department: "dev", cloneFrom: "w1", cloneFocus: "focus on the APP entry" },
 		]);
-		expect(!pendingHire.ok && pendingHire.status === "pending", `超阈值克隆应进入审批：${pendingHire.message}`).toBeTruthy();
+		expect(!pendingHire.ok && pendingHire.status === "pending", `a clone over the threshold should go to approval: ${pendingHire.message}`).toBeTruthy();
 		const savedReq = loadApproval(paths);
-		expect(savedReq?.members[0]?.cloneFrom === "w1" && savedReq?.members[0]?.cloneFocus === "聚焦 APP 入口", `approval.json 必须持久化 cloneFrom/cloneFocus：${JSON.stringify(savedReq)}`).toBeTruthy();
+		expect(savedReq?.members[0]?.cloneFrom === "w1" && savedReq?.members[0]?.cloneFocus === "focus on the APP entry", `approval.json must persist cloneFrom/cloneFocus: ${JSON.stringify(savedReq)}`).toBeTruthy();
 		let dialogTitle = "";
 		await hireApprovalDialog(
 			{
@@ -671,19 +671,19 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 			new AbortController().signal,
 			"zh",
 		);
-		expect(dialogTitle.includes("克隆自 w1"), `审批弹窗应展示克隆来源：${dialogTitle}`).toBeTruthy();
+		expect(dialogTitle.includes("克隆自 w1"), `the approval dialog should show the clone source: ${dialogTitle}`).toBeTruthy();
 
 // Simulate the source member w1 leaving while approval is pending: after approval a blank session is created without blocking enrollment.
 		await rt.fire(["w1"]);
 		const approved = await rt.approveHire(pendingHire.requestId);
-		expect(approved.ok && approved.status === "admitted" && approved.message.includes("has left; created as a fresh blank session"), `源成员离岗后审批通过应降级为空白会话：${approved.message}`).toBeTruthy();
+		expect(approved.ok && approved.status === "admitted" && approved.message.includes("has left; created as a fresh blank session"), `after the source member leaves, an approved hire should degrade to a blank session: ${approved.message}`).toBeTruthy();
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原始错误都保留", async () => {
+it("clone-seed: when the session-file rename fails only this round's tmp is cleaned up, the old file and the original error are kept", async () => {
 	const { join } = await import("node:path");
 	const { mkdirSync, readdirSync, rmSync, statSync } = await import("node:fs");
 	const { writeCloneSeedSessionFile } = __load6;
@@ -691,7 +691,7 @@ it("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原
 	const knowledge = {
 		empty: false,
 		needsCompaction: false,
-		seedText: "克隆种子正文",
+		seedText: "clone seed body",
 		readCount: 2,
 		conclusionCount: 1,
 		estimatedTokens: 8,
@@ -701,10 +701,10 @@ it("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原
 	};
 	const meta = {
 		sourceName: "w1",
-		sourceCodename: "阿一",
+		sourceCodename: "Abe",
 		sourceRole: "worker",
 		targetName: "w2",
-		targetCodename: "阿二",
+		targetCodename: "Bo",
 		targetRole: "worker",
 	};
 	try {
@@ -719,39 +719,39 @@ it("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原
 		} catch (error) {
 			failed = error;
 		}
-		expect(failed, "目标被目录占住时写会话文件必须失败（旧码 rename 抛错但留下 tmp）").toBeTruthy();
-		expect(statSync(file).isDirectory(), "写失败不得动旧目标").toBeTruthy();
-		expect(!readdirSync(dir).some((name) => name.endsWith(".tmp")), `rename 失败不得残留 tmp：${JSON.stringify(readdirSync(dir))}`).toBeTruthy();
+		expect(failed, "writing the session file must fail when the target is occupied by a directory (the rename throws but leaves tmp behind)").toBeTruthy();
+		expect(statSync(file).isDirectory(), "a failed write must not touch the old target").toBeTruthy();
+		expect(!readdirSync(dir).some((name) => name.endsWith(".tmp")), `a failed rename must not leave tmp behind: ${JSON.stringify(readdirSync(dir))}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("cloneInlineTokenLimit：默认 50000、支持 config.json 配置与非法值回退", async () => {
+it("cloneInlineTokenLimit: defaults to 50000, honors config.json and falls back for invalid values", async () => {
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { loadConfig } = __load1;
 	const { DEFAULT_CONFIG } = __load8;
 	const { dir, paths } = freshProject("clone-inline-limit-config");
 	try {
-		expect(DEFAULT_CONFIG.cloneInlineTokenLimit, `默认阈值应为 50000，实际 ${DEFAULT_CONFIG.cloneInlineTokenLimit}`).toBe(50_000);
-		expect(loadConfig(paths).cloneInlineTokenLimit, "未配置时应沿用默认 50000").toBe(50_000);
+		expect(DEFAULT_CONFIG.cloneInlineTokenLimit, `the default threshold should be 50000, got ${DEFAULT_CONFIG.cloneInlineTokenLimit}`).toBe(50_000);
+		expect(loadConfig(paths).cloneInlineTokenLimit, "when unset it should keep the default 50000").toBe(50_000);
 
 		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: 12_000 }));
-		expect(loadConfig(paths).cloneInlineTokenLimit, `合法配置应生效：${loadConfig(paths).cloneInlineTokenLimit}`).toBe(12_000);
+		expect(loadConfig(paths).cloneInlineTokenLimit, `a valid setting should take effect: ${loadConfig(paths).cloneInlineTokenLimit}`).toBe(12_000);
 
 		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: 500 }));
-		expect(loadConfig(paths).cloneInlineTokenLimit, "低于最小下限 1000 应回退默认 50000").toBe(50_000);
+		expect(loadConfig(paths).cloneInlineTokenLimit, "below the minimum floor of 1000 it should fall back to 50000").toBe(50_000);
 
 		writeFileSync(paths.config, JSON.stringify({ cloneInlineTokenLimit: "bad" }));
-		expect(loadConfig(paths).cloneInlineTokenLimit, "非数字配置应回退默认 50000").toBe(50_000);
+		expect(loadConfig(paths).cloneInlineTokenLimit, "a non-numeric setting should fall back to 50000").toBe(50_000);
 		void join;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同时 100% 保留历史计费且支持超阈值压缩与零知识重置", async () => {
+it("role-switch distillation: a new root branch fully drops the old conversation/tools/thinking while keeping 100% of historical billing, and supports over-threshold compaction and a zero-knowledge reset", async () => {
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
@@ -831,7 +831,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 				timestamp: "2026-12-08T00:00:05.000Z",
 				message: {
 					role: "assistant",
-					content: [{ type: "text", text: "架构结论：src/core.ts 负责核心初始化并返回 42。" }],
+					content: [{ type: "text", text: "architecture conclusion: src/core.ts handles core init and returns 42." }],
 					usage: { input: 500, output: 150, cacheRead: 9000, cacheWrite: 0, totalTokens: 9650, cost: { input: 0.004, output: 0.01, cacheRead: 0.006, cacheWrite: 0, total: 0.02 } },
 					timestamp: 5,
 				},
@@ -842,58 +842,58 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 
 		const k1 = distillRoleSwitchSessionFile(file1, {
 			sourceName: "w1",
-			sourceCodename: "阿岩",
+			sourceCodename: "Yan",
 			sourceRole: "worker",
 			targetName: "w1",
-			targetCodename: "阿岩",
+			targetCodename: "Yan",
 			targetRole: "manager",
 		});
-		expect(k1 && !k1.empty && !k1.needsCompaction, `普通量级角色切换应产出直通种子：${JSON.stringify(k1)}`).toBeTruthy();
+		expect(k1 && !k1.empty && !k1.needsCompaction, `a normal-size role switch should yield a pass-through seed: ${JSON.stringify(k1)}`).toBeTruthy();
 
 		const mgr1 = SessionManager.open(file1, dir, dir);
 		const ctx1 = mgr1.buildSessionContext();
-		expect(ctx1.messages.length, `活跃分支应仅含 1 条蒸馏种子消息，实际 ${ctx1.messages.length} 条`).toBe(1);
+		expect(ctx1.messages.length, `the active branch should hold only 1 distilled seed message, got ${ctx1.messages.length}`).toBe(1);
 		const seedMsg = ctx1.messages[0] as unknown as { role?: string; customType?: string; content?: unknown };
 		const seedText = messageContent(seedMsg);
 		expect(seedMsg!.role === "custom" &&
 			seedMsg!.customType === CLONE_SEED_TYPE &&
 			seedText.includes("role-switch snapshot") &&
 			seedText.includes("coreInit") &&
-			seedText.includes("src/core.ts 负责核心初始化") &&
+			seedText.includes("src/core.ts handles core init") &&
 			!seedText.includes("SECRET_OLD_USER_PROMPT") &&
 			!seedText.includes("PRIVATE_THINKING_SHOULD_VANISH") &&
 			!seedText.includes("BASH_OUTPUT_MUST_NOT_LEAK") &&
-			!seedText.includes("[STEWARD ACTIVE]"), `蒸馏种子内容不合规：${seedText}`).toBeTruthy();
+			!seedText.includes("[STEWARD ACTIVE]"), `the distilled seed content is malformed: ${seedText}`).toBeTruthy();
 		const afterBilling1 = sumUsage(mgr1.getEntries());
 		expect(afterBilling1.input === beforeBilling1.input &&
 			afterBilling1.output === beforeBilling1.output &&
 			afterBilling1.cacheRead === beforeBilling1.cacheRead &&
-			Math.abs(afterBilling1.cost - beforeBilling1.cost) < 1e-9, `历史计费必须 100% 保留：before=${JSON.stringify(beforeBilling1)} after=${JSON.stringify(afterBilling1)}`).toBeTruthy();
+			Math.abs(afterBilling1.cost - beforeBilling1.cost) < 1e-9, `historical billing must be kept 100%: before=${JSON.stringify(beforeBilling1)} after=${JSON.stringify(afterBilling1)}`).toBeTruthy();
 
 // 1b) Chained second switch (manager -> worker): must reuse the core knowledge inside the previous distill seed, not be truncated by head text, and still preserve 100% of historical billing
 		const k1b = distillRoleSwitchSessionFile(file1, {
 			sourceName: "w1",
-			sourceCodename: "阿岩",
+			sourceCodename: "Yan",
 			sourceRole: "manager",
 			targetName: "w1",
-			targetCodename: "阿岩",
+			targetCodename: "Yan",
 			targetRole: "worker",
 		});
-		expect(k1b && !k1b.empty, "链式二次角色切换不应丢失既有蒸馏认知").toBeTruthy();
+		expect(k1b && !k1b.empty, "a chained second role switch should not lose existing distilled knowledge").toBeTruthy();
 		const mgr1b = SessionManager.open(file1, dir, dir);
 		const ctx1b = mgr1b.buildSessionContext();
 		expect(ctx1b.messages.length === 1 &&
 			messageContent(ctx1b.messages[0]).includes("coreInit") &&
-			messageContent(ctx1b.messages[0]).includes("manager → worker"), `链式二次切换应保留上游核心认知：${messageContent(ctx1b.messages[0])}`).toBeTruthy();
+			messageContent(ctx1b.messages[0]).includes("manager → worker"), `a chained second switch should keep upstream core knowledge: ${messageContent(ctx1b.messages[0])}`).toBeTruthy();
 		const afterBilling1b = sumUsage(mgr1b.getEntries());
 		expect(afterBilling1b.input === beforeBilling1.input &&
-			Math.abs(afterBilling1b.cost - beforeBilling1.cost) < 1e-9, "链式二次切换后历史计费仍须 100% 保留").toBeTruthy();
+			Math.abs(afterBilling1b.cost - beforeBilling1.cost) < 1e-9, "after a chained second switch the historical billing must still be kept 100%").toBeTruthy();
 
 // 2) A pure chit-chat session with no read-only research/conclusion: after distillation the active context is fully cleared (0 messages) while historical billing is still 100% preserved
 		const file2 = join(dir, "w2.jsonl");
 		const entries2 = [
 			{ type: "session", version: 3, id: "sess-w2", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
-			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "随便聊聊", timestamp: 1 } },
+			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "just chatting", timestamp: 1 } },
 			{
 				type: "message",
 				id: "a1",
@@ -901,7 +901,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 				timestamp: "2026-12-08T00:00:02.000Z",
 				message: {
 					role: "assistant",
-					content: [{ type: "text", text: "好的" }],
+					content: [{ type: "text", text: "ok" }],
 					usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 250, cost: { input: 0.002, output: 0.003, cacheRead: 0, cacheWrite: 0, total: 0.005 } },
 					timestamp: 2,
 				},
@@ -910,26 +910,26 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 		writeFileSync(file2, `${entries2.map((e) => JSON.stringify(e)).join("\n")}\n`);
 		const k2 = distillRoleSwitchSessionFile(file2, {
 			sourceName: "w2",
-			sourceCodename: "阿二",
+			sourceCodename: "Bo",
 			sourceRole: "worker",
 			targetName: "w2",
-			targetCodename: "阿二",
+			targetCodename: "Bo",
 			targetRole: "manager",
 		});
-		expect(k2 && k2.empty, "无有效只读调研/结论时应返回 empty").toBeTruthy();
+		expect(k2 && k2.empty, "without valid read-only research or conclusions it should return empty").toBeTruthy();
 		const raw2 = asEntries(file2);
-		expect(raw2.at(-1)?.customType === ROLE_RESET_TYPE && raw2.at(-1)?.parentId === null, "零知识重置应追加 parentId:null 的 role-reset 条目").toBeTruthy();
+		expect(raw2.at(-1)?.customType === ROLE_RESET_TYPE && raw2.at(-1)?.parentId === null, "a zero-knowledge reset should append a role-reset entry with parentId:null").toBeTruthy();
 		const mgr2 = SessionManager.open(file2, dir, dir);
-		expect(mgr2.buildSessionContext().messages.length, `零知识重置后活跃分支应为 0 条消息，实际 ${mgr2.buildSessionContext().messages.length}`).toBe(0);
+		expect(mgr2.buildSessionContext().messages.length, `after a zero-knowledge reset the active branch should hold 0 messages, got ${mgr2.buildSessionContext().messages.length}`).toBe(0);
 		const billing2 = sumUsage(mgr2.getEntries());
-		expect(billing2.input === 200 && billing2.output === 50 && Math.abs(billing2.cost - 0.005) < 1e-9, `零知识重置必须保留历史计费：${JSON.stringify(billing2)}`).toBeTruthy();
+		expect(billing2.input === 200 && billing2.output === 50 && Math.abs(billing2.cost - 0.005) < 1e-9, `a zero-knowledge reset must keep historical billing: ${JSON.stringify(billing2)}`).toBeTruthy();
 
 // 3) Above the custom threshold: generates a pending mark with preserveHistory=true; once finalized it only appends a new root, keeps billing, and clears the pending mark
 		const file3 = join(dir, "w3.jsonl");
 		const bigBody = "export const BIG = '" + "x".repeat(6000) + "';";
 		const entries3 = [
 			{ type: "session", version: 3, id: "sess-w3", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
-			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "读大文件", timestamp: 1 } },
+			{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "read a large file", timestamp: 1 } },
 			{
 				type: "message",
 				id: "a1",
@@ -953,30 +953,30 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 		writeFileSync(file3, `${entries3.map((e) => JSON.stringify(e)).join("\n")}\n`);
 		const k3 = distillRoleSwitchSessionFile(
 			file3,
-			{ sourceName: "w3", sourceCodename: "阿三", sourceRole: "manager", targetName: "w3", targetCodename: "阿三", targetRole: "worker" },
+			{ sourceName: "w3", sourceCodename: "Cy", sourceRole: "manager", targetName: "w3", targetCodename: "Cy", targetRole: "worker" },
 			{ inlineTokenLimit: 1_000 },
 		);
-		expect(k3 && k3.needsCompaction, "超过自定义阈值 1000 应触发 needsCompaction").toBeTruthy();
+		expect(k3 && k3.needsCompaction, "crossing the custom threshold of 1000 should trigger needsCompaction").toBeTruthy();
 		const pending = readPendingCloneCompaction(file3);
-		expect(pending && pending!.preserveHistory === true && pending!.meta.mode === "role_switch", `旧分支含历史消息时，新根分支上的待压缩标记必须可被读出：${JSON.stringify(pending)}`).toBeTruthy();
-		const compactedSeed = buildCompactedCloneSeed("压缩结论：src/big.ts 定义了 BIG 常量。", pending!.meta, pending!.overflowPaths);
+		expect(pending && pending!.preserveHistory === true && pending!.meta.mode === "role_switch", `when the old branch holds history, the compaction marker on the new root branch must read back: ${JSON.stringify(pending)}`).toBeTruthy();
+		const compactedSeed = buildCompactedCloneSeed("compacted conclusion: src/big.ts defines the BIG constant.", pending!.meta, pending!.overflowPaths);
 		finalizeCloneSeedSessionFile(file3, dir, compactedSeed, pending!.meta, {
 			compacted: true,
 			estimatedTokens: pending!.estimatedTokens,
 			preserveHistory: pending!.preserveHistory,
 		});
-		expect(readPendingCloneCompaction(file3), "定稿后 pending 标记应从新活跃分支消失").toBe(undefined);
+		expect(readPendingCloneCompaction(file3), "after finalizing the pending marker should disappear from the new active branch").toBe(undefined);
 		const mgr3 = SessionManager.open(file3, dir, dir);
 		const ctx3 = mgr3.buildSessionContext();
-		expect(ctx3.messages.length === 1 && messageContent(ctx3.messages[0]).includes("压缩结论：src/big.ts"), "定稿后活跃分支应仅含压缩后种子").toBeTruthy();
+		expect(ctx3.messages.length === 1 && messageContent(ctx3.messages[0]).includes("compacted conclusion: src/big.ts"), "after finalizing the active branch should hold only the compacted seed").toBeTruthy();
 		const billing3 = sumUsage(mgr3.getEntries());
-		expect(billing3.input === 3000 && Math.abs(billing3.cost - 0.041) < 1e-9, `定稿压缩后历史计费仍须 100% 保留：${JSON.stringify(billing3)}`).toBeTruthy();
+		expect(billing3.input === 3000 && Math.abs(billing3.cost - 0.041) < 1e-9, `after finalizing, historical billing must still be kept 100%: ${JSON.stringify(billing3)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话，同角色调动不蒸馏，运行中延后挂 pendingRoleDistill", async () => {
+it("cross-role distillation on org changes: department creation promotes and manager replacement demotes both distill the old session, a same-role move does not, and a running member defers via pendingRoleDistill", async () => {
 	const { writeFileSync } = await import("node:fs");
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const { StewardRuntime } = runtimeModule;
@@ -1019,9 +1019,9 @@ it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话�
 
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
-		{ name: "w1", codename: "林舟", role: "worker", department: "" },
-		{ name: "w2", codename: "阿岩", role: "worker", department: "" },
-		{ name: "w3", codename: "陈屿", role: "worker", department: "" },
+		{ name: "w1", codename: "LinZhou", role: "worker", department: "" },
+		{ name: "w2", codename: "Yan", role: "worker", department: "" },
+		{ name: "w3", codename: "ChenYu", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
 	writeMemberHistory(team.members.w1!.sessionFile, "w1", "OLD_W1_CHAT", "src/w1.ts", "export const W1 = 1;", 0.05);
@@ -1045,41 +1045,41 @@ it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话�
 	rt.pool.setContext = async () => {};
 	try {
 // 1) Building a department: w1 (worker -> manager) should be distilled; w2, enrolled in the same batch (worker -> worker), should not be
-		const created = await rt.createDepartment("研发部", "w1", { members: ["w2"] });
-		expect(created.ok, `建部应成功：${created.message}`).toBeTruthy();
+		const created = await rt.createDepartment("dev", "w1", { members: ["w2"] });
+		expect(created.ok, `creating the department should succeed: ${created.message}`).toBeTruthy();
 		const w1Call = rebindCalls.find((c) => c.name === "w1");
 		const w2Call = rebindCalls.find((c) => c.name === "w2");
-		expect(w1Call?.distill?.fromRole === "worker" && w1Call?.distill?.toRole === "manager", `w1 应带跨角色蒸馏参数：${JSON.stringify(w1Call)}`).toBeTruthy();
-		expect(w2Call && w2Call.distill === undefined, `同角色调动的 w2 不应触发蒸馏：${JSON.stringify(w2Call)}`).toBeTruthy();
+		expect(w1Call?.distill?.fromRole === "worker" && w1Call?.distill?.toRole === "manager", `w1 should carry cross-role distillation params: ${JSON.stringify(w1Call)}`).toBeTruthy();
+		expect(w2Call && w2Call.distill === undefined, `a same-role move (w2) should not trigger distillation: ${JSON.stringify(w2Call)}`).toBeTruthy();
 
 		const w1Mgr = SessionManager.open(team.members.w1!.sessionFile, dir, dir);
 		expect(w1Mgr.buildSessionContext().messages.length === 1 &&
 			firstMessage(w1Mgr.buildSessionContext()).customType === CLONE_SEED_TYPE &&
 			messageContent(firstMessage(w1Mgr.buildSessionContext())).includes("export const W1 = 1;") &&
-			!messageContent(firstMessage(w1Mgr.buildSessionContext())).includes("OLD_W1_CHAT"), "w1 升任部长后活跃上下文应已蒸馏为干净种子").toBeTruthy();
-		expect(asUsageEntries(w1Mgr.getEntries()).some((e) => e.type === "message" && e.message?.usage?.cost?.total === 0.05), "w1 升任部长后历史计费条目必须完整保留").toBeTruthy();
+			!messageContent(firstMessage(w1Mgr.buildSessionContext())).includes("OLD_W1_CHAT"), "after w1 is promoted the active context should be distilled to a clean seed").toBeTruthy();
+		expect(asUsageEntries(w1Mgr.getEntries()).some((e) => e.type === "message" && e.message?.usage?.cost?.total === 0.05), "after w1 is promoted every historical billing entry must be kept").toBeTruthy();
 		const w2Mgr = SessionManager.open(team.members.w2!.sessionFile, dir, dir);
-		expect(w2Mgr.buildSessionContext().messages.length, `同角色 w2 不应被清空对话，实际 ${w2Mgr.buildSessionContext().messages.length}`).toBe(3);
+		expect(w2Mgr.buildSessionContext().messages.length, `a same-role w2 should not have its conversation cleared, got ${w2Mgr.buildSessionContext().messages.length}`).toBe(3);
 
 // 2) Manager swap: assume w3 is running and w1 (manager -> worker) is idle
 // w1 must be distilled immediately (manager -> worker); a running w3 must not interrupt its turn and is registered via markRoleDirty for later distillation
 		rt.tracker.observe("w3", { kind: "agent_start" });
-		const appointed = await rt.appointManager("研发部", "w3");
-		expect(appointed.ok, `换帅应成功：${appointed.message}`).toBeTruthy();
+		const appointed = await rt.appointManager("dev", "w3");
+		expect(appointed.ok, `replacing the manager should succeed: ${appointed.message}`).toBeTruthy();
 		const w1Demote = rebindCalls.filter((c) => c.name === "w1").at(-1);
-		expect(w1Demote?.distill?.fromRole === "manager" && w1Demote?.distill?.toRole === "worker", `卸任部长 w1 应触发 manager->worker 蒸馏：${JSON.stringify(w1Demote)}`).toBeTruthy();
+		expect(w1Demote?.distill?.fromRole === "manager" && w1Demote?.distill?.toRole === "worker", `the demoted manager w1 should trigger manager->worker distillation: ${JSON.stringify(w1Demote)}`).toBeTruthy();
 		const w3Dirty = dirtyCalls.find((c) => c.name === "w3");
-		expect(w3Dirty?.distill?.fromRole === "worker" && w3Dirty?.distill?.toRole === "manager", `运行中成员 w3 应通过 markRoleDirty 延迟蒸馏：${JSON.stringify(w3Dirty)}`).toBeTruthy();
+		expect(w3Dirty?.distill?.fromRole === "worker" && w3Dirty?.distill?.toRole === "manager", `a running member w3 should defer distillation via markRoleDirty: ${JSON.stringify(w3Dirty)}`).toBeTruthy();
 // w3 has not switched branches mid-run, so its original session stays untouched without interruption
 		const w3Mgr = SessionManager.open(team.members.w3!.sessionFile, dir, dir);
-		expect(w3Mgr.buildSessionContext().messages.length, "运行中成员不应在回合中途改写会话文件").toBe(3);
+		expect(w3Mgr.buildSessionContext().messages.length, "a running member must not have its session file rewritten mid-turn").toBe(3);
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三层合并、关闭 bili、绝对上限与 Pi shouldCompact 联动", async () => {
+it("memberCompaction: defaults to bili on with a 70% native-compaction cap, supports three-layer merge, bili off, an absolute cap and Pi shouldCompact interplay", async () => {
 	const { mkdirSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { loadConfig, loadConfigForHost, pickConfig } = __load1;
@@ -1099,9 +1099,9 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 // 1) Default values
 		expect(DEFAULT_CONFIG.memberCompaction.bili === true &&
 			DEFAULT_CONFIG.memberCompaction.triggerRatio === 0.7 &&
-			DEFAULT_CONFIG.memberCompaction.maxTokens === undefined, `默认 memberCompaction 应为 { bili: true, triggerRatio: 0.7 }：${JSON.stringify(DEFAULT_CONFIG.memberCompaction)}`).toBeTruthy();
+			DEFAULT_CONFIG.memberCompaction.maxTokens === undefined, `the default memberCompaction should be { bili: true, triggerRatio: 0.7 }: ${JSON.stringify(DEFAULT_CONFIG.memberCompaction)}`).toBeTruthy();
 		const defLoaded = loadConfig(paths);
-		expect(defLoaded.memberCompaction.bili === true && defLoaded.memberCompaction.triggerRatio === 0.7, "未配置时应沿用默认值").toBeTruthy();
+		expect(defLoaded.memberCompaction.bili === true && defLoaded.memberCompaction.triggerRatio === 0.7, "when unset the defaults should be kept").toBeTruthy();
 
 // 2) Deep merge of global + project, fallback for illegal values, and null/0 clearing maxTokens
 		writeFileSync(globalConfigFile, JSON.stringify({
@@ -1113,7 +1113,7 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 		const merged = loadConfigForHost(paths, globalConfigFile).config;
 		expect(merged.memberCompaction.bili === false &&
 			merged.memberCompaction.triggerRatio === 0.8 &&
-			merged.memberCompaction.maxTokens === undefined, `合并结果应保留全局 bili=false、采用项目 triggerRatio=0.8 并清除 maxTokens：${JSON.stringify(merged.memberCompaction)}`).toBeTruthy();
+			merged.memberCompaction.maxTokens === undefined, `the merged result should keep the global bili=false, take the project triggerRatio=0.8 and clear maxTokens: ${JSON.stringify(merged.memberCompaction)}`).toBeTruthy();
 
 // Check that loadConfigForHost tolerates illegal project-level values (without clobbering valid values from the layer below)
 		writeFileSync(paths.config, JSON.stringify({
@@ -1122,54 +1122,54 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 		const loadedHost = loadConfigForHost(paths, globalConfigFile);
 		expect(loadedHost.config.memberCompaction.bili === false &&
 			loadedHost.config.memberCompaction.triggerRatio === 0.65 &&
-			loadedHost.config.memberCompaction.maxTokens === 140_000, `非法覆盖不得破坏全局有效配置：${JSON.stringify(loadedHost.config.memberCompaction)}`).toBeTruthy();
+			loadedHost.config.memberCompaction.maxTokens === 140_000, `an invalid override must not break the valid global config: ${JSON.stringify(loadedHost.config.memberCompaction)}`).toBeTruthy();
 
 // triggerRatio=0 explicitly disables the ratio cap
 		const disabled = pickConfig({ memberCompaction: { triggerRatio: 0 } }, paths.config);
-		expect(disabled.memberCompaction.triggerRatio, "triggerRatio=0 应合法关闭比例上限").toBe(0);
-		expect(normalizeMemberCompaction(undefined).triggerRatio === 0.7 && normalizeMemberCompaction(undefined).bili === true, "协议层默认归一化应一致").toBeTruthy();
+		expect(disabled.memberCompaction.triggerRatio, "triggerRatio=0 should legitimately disable the ratio cap").toBe(0);
+		expect(normalizeMemberCompaction(undefined).triggerRatio === 0.7 && normalizeMemberCompaction(undefined).bili === true, "the protocol-layer default normalization should agree").toBeTruthy();
 
 // 3) computeCompactionReserveTokens aligns exactly with Pi's native shouldCompact
 // 200k window + 70% → trigger at 140k → reserveTokens = 60k
 		const r200 = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7 });
-		expect(r200, `200k 窗口 70% 应换算 reserveTokens=60000，实际 ${r200}`).toBe(60_000);
-		expect(!shouldCompact(140_000, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "140k 临界点尚不触发").toBeTruthy();
-		expect(shouldCompact(140_001, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "超过 140k 应立刻触发 Pi 原生压缩").toBeTruthy();
+		expect(r200, `70% of a 200k window should convert to reserveTokens=60000, got ${r200}`).toBe(60_000);
+		expect(!shouldCompact(140_000, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "the 140k boundary should not trigger yet").toBeTruthy();
+		expect(shouldCompact(140_001, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "over 140k should trigger Pi native compaction immediately").toBeTruthy();
 
 // 1M window + 70% + maxTokens=140k → the tighter 140k cap wins (reserveTokens = 860k)
 		const r1mCap = computeCompactionReserveTokens(1_000_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 140_000 });
-		expect(r1mCap, `1M 窗口叠加 maxTokens=140k 应换算 reserveTokens=860000，实际 ${r1mCap}`).toBe(860_000);
-		expect(shouldCompact(140_001, 1_000_000, { enabled: true, reserveTokens: r1mCap, keepRecentTokens: 20_000 }), "1M 窗口超 maxTokens 应触发压缩").toBeTruthy();
+		expect(r1mCap, `a 1M window with maxTokens=140k should convert to reserveTokens=860000, got ${r1mCap}`).toBe(860_000);
+		expect(shouldCompact(140_001, 1_000_000, { enabled: true, reserveTokens: r1mCap, keepRecentTokens: 20_000 }), "a 1M window over maxTokens should trigger compaction").toBeTruthy();
 
 // When the user already configured something tighter in Pi settings.json (e.g. reserveTokens=80k → trigger at 120k), it must not be loosened
 		const rTight = computeCompactionReserveTokens(200_000, 80_000, 20_000, { triggerRatio: 0.7 });
-		expect(rTight, `不得放松用户更紧的 Pi reserveTokens，实际 ${rTight}`).toBe(80_000);
+		expect(rTight, `a tighter user-set Pi reserveTokens must not be relaxed, got ${rTight}`).toBe(80_000);
 
 // With triggerRatio=0 and no maxTokens, Pi's original reserveTokens is kept entirely
 		const rOff = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0 });
-		expect(rOff, `关闭比例上限时应原样返回 baseReserveTokens，实际 ${rOff}`).toBe(16_384);
+		expect(rOff, `with the ratio cap disabled baseReserveTokens should be returned as-is, got ${rOff}`).toBe(16_384);
 
 // A tiny maxTokens below keepRecentTokens + 4000 falls back to a safe floor, preventing a compaction dead loop
 		const rFloor = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 10_000 });
-		expect(rFloor, `应按 keepRecentTokens+4000=24000 托底防死循环（reserve=176000），实际 ${rFloor}`).toBe(176_000);
+		expect(rFloor, `it should floor at keepRecentTokens+4000=24000 to prevent a loop (reserve=176000), got ${rFloor}`).toBe(176_000);
 
 // 4) isBiliExtension detection (path match, signature-tool match, ordinary extensions untouched)
-		expect(isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/billion-context/index.ts" }), "标准目录名应命中 bili").toBeTruthy();
-		expect(isBiliExtension({ resolvedPath: "/custom/my-ctx.js", tools: new Map([["compress", {}], ["search_context", {}]]) }), "特征工具组合应命中 bili").toBeTruthy();
-		expect(isBiliExtension({ resolvedPath: "/custom/acp.js", tools: new Map([["acp_status", {}]]) }), "acp_status 应命中 bili").toBeTruthy();
-		expect(!isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/other/index.ts", tools: new Map([["read", {}]]) }), "普通扩展不得误判为 bili").toBeTruthy();
+		expect(isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/billion-context/index.ts" }), "the standard directory name should match bili").toBeTruthy();
+		expect(isBiliExtension({ resolvedPath: "/custom/my-ctx.js", tools: new Map([["compress", {}], ["search_context", {}]]) }), "the characteristic tool set should match bili").toBeTruthy();
+		expect(isBiliExtension({ resolvedPath: "/custom/acp.js", tools: new Map([["acp_status", {}]]) }), "acp_status should match bili").toBeTruthy();
+		expect(!isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/other/index.ts", tools: new Map([["read", {}]]) }), "an ordinary extension must not be mistaken for bili").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("team/clone-seed 种子头剥离：旧中文与新英文头部均剥离且保留 steward-handover 机器前缀", () => {
+it("team/clone-seed seed-header stripping: both legacy Chinese and new English headers are stripped while the steward-handover machine prefix is kept", () => {
 	const meta = {
 		sourceName: "w1",
-		sourceCodename: "阿岩",
+		sourceCodename: "Yan",
 		sourceRole: "manager" as const,
 		targetName: "w1",
-		targetCodename: "阿岩",
+		targetCodename: "Yan",
 		targetRole: "worker" as const,
 		mode: "role_switch" as const,
 	};
@@ -1186,21 +1186,21 @@ it("team/clone-seed 种子头剥离：旧中文与新英文头部均剥离且保
 		build(["[steward 继承认知快照 · 来源：boss]", "说明：仅继承事实。", "【独立审查要求】必须亲自核实。"], "ZH_INHERITED_CORE"),
 		meta,
 	);
-	expect(zh.seedText.includes("ZH_INHERITED_CORE"), "中文头之后的核心内容必须保留").toBeTruthy();
-	expect(zh.seedText.includes("[steward-handover h-42]"), "机器前缀 [steward-handover <id>] 绝不剥离").toBeTruthy();
-	expect(!zh.seedText.includes("[steward 继承认知快照"), "旧中文种子头应被剥离").toBeTruthy();
-	expect(!zh.seedText.includes("说明：仅继承事实。") && !zh.seedText.includes("【独立审查要求】"), "旧中文说明/审查头应被剥离").toBeTruthy();
+	expect(zh.seedText.includes("ZH_INHERITED_CORE"), "core content after the Chinese header must be kept").toBeTruthy();
+	expect(zh.seedText.includes("[steward-handover h-42]"), "the machine prefix [steward-handover <id>] is never stripped").toBeTruthy();
+	expect(!zh.seedText.includes("[steward 继承认知快照"), "the legacy Chinese seed header should be stripped").toBeTruthy();
+	expect(!zh.seedText.includes("说明：仅继承事实。") && !zh.seedText.includes("【独立审查要求】"), "the legacy Chinese note/review headers should be stripped").toBeTruthy();
 
 	const en = __load6.extractCloneKnowledge(
 		build([
-			"[steward role-switch snapshot · 阿岩(manager → worker)]",
+			"[steward role-switch snapshot · Yan(manager → worker)]",
 			"Note: inherited facts only.",
 			"[Independent review requirement] verify everything yourself.",
 		], "EN_INHERITED_CORE"),
 		meta,
 	);
-	expect(en.seedText.includes("EN_INHERITED_CORE"), "英文头之后的核心内容必须保留").toBeTruthy();
-	expect(en.seedText.includes("[steward-handover h-42]"), "机器前缀 [steward-handover <id>] 绝不剥离").toBeTruthy();
-	expect(!en.seedText.includes("· 阿岩(manager → worker)]"), "英文 role-switch 种子头应被剥离").toBeTruthy();
-	expect(!en.seedText.includes("Note: inherited facts only.") && !en.seedText.includes("[Independent review requirement]"), "英文 Note/审查头应被剥离").toBeTruthy();
+	expect(en.seedText.includes("EN_INHERITED_CORE"), "core content after the English header must be kept").toBeTruthy();
+	expect(en.seedText.includes("[steward-handover h-42]"), "the machine prefix [steward-handover <id>] is never stripped").toBeTruthy();
+	expect(!en.seedText.includes("· Yan(manager → worker)]"), "the English role-switch seed header should be stripped").toBeTruthy();
+	expect(!en.seedText.includes("Note: inherited facts only.") && !en.seedText.includes("[Independent review requirement]"), "the English Note/review headers should be stripped").toBeTruthy();
 });

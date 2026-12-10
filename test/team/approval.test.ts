@@ -29,10 +29,10 @@ async function waitForFile(path: string, child: ChildProcess): Promise<void> {
 	const deadline = Date.now() + 12_000;
 	while (Date.now() < deadline) {
 		if (existsSync(path)) return;
-		if (child.exitCode !== null || child.signalCode !== null) throw new Error(`子进程提前退出（${child.exitCode ?? child.signalCode}），没写出 ${path}`);
+		if (child.exitCode !== null || child.signalCode !== null) throw new Error(`child exited early (${child.exitCode ?? child.signalCode}) and never wrote ${path}`);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
-	throw new Error(`等待子进程写 ${path} 超时`);
+	throw new Error(`timed out waiting for the child process to write ${path}`);
 }
 
 /** The rest of this file's cases bring their own `try/finally`; these two miss it, so `afterEach` deletes them after registering. */
@@ -46,27 +46,27 @@ afterEach(() => {
 });
 
 
-it("门禁：空团队待审批或仍有下属工单未结清时，Boss 根任务 finish_task(done) 被拦", async () => {
+it("Gate: while an empty team is pending approval or unfinished subordinate tasks remain, the Boss root task finish_task(done) is blocked", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-fin-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const missing = await runtime.finishTask("boss", "t-missing", { outcome: "done" });
-	expect(!missing.ok, "不存在的根任务不能假结单").toBeTruthy();
-	const rootTask = await runtime.createTask("boss", "整理仓库文档");
-	await runtime.hire([{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
-	expect(runtime.pendingApproval(), "空团队首次雇佣应进入待审批").toBeTruthy();
+	expect(!missing.ok, "a non-existent root task must not be closed").toBeTruthy();
+	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
+	await runtime.hire([{ name: "w1", codename: "Sam", role: "worker", department: "" }]);
+	expect(runtime.pendingApproval(), "the first hire on an empty team should go pending approval").toBeTruthy();
 	const whilePending = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
-	expect(!whilePending.ok && /user approval/.test(whilePending.message), `待审批期间不能结掉根任务：${whilePending.message}`).toBeTruthy();
+	expect(!whilePending.ok && /user approval/.test(whilePending.message), `the root task must not be closed while approval is pending: ${whilePending.message}`).toBeTruthy();
 	await runtime.approveHire();
 	const closed = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
-	expect(closed.ok, `审批完成且无未结子单后应能结掉根任务：${closed.message}`).toBeTruthy();
+	expect(closed.ok, `after approval and with no open child tasks the root task should close: ${closed.message}`).toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("审批：首批申请落盘，重启后仍然待处理", async () => {
+it("Approval: the first batch is persisted and still pending after a restart", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
 	const paths = stewardPaths(dir);
@@ -79,15 +79,15 @@ it("审批：首批申请落盘，重启后仍然待处理", async () => {
 			return undefined;
 		},
 	});
-	const asked = await first.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
-	expect(!asked.ok && asked.status === "pending" && asked.requestId === shownId, `首批应返回待审批状态和编号：${asked.message}`).toBeTruthy();
+	const asked = await first.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(!asked.ok && asked.status === "pending" && asked.requestId === shownId, `the first batch should return a pending status and id: ${asked.message}`).toBeTruthy();
 	const pending = first.pendingApproval()!;
-	expect(pending && pending.first && pending.id === shownId, "Esc 应保留已打开的首批申请").toBeTruthy();
-	expect(pending.members.length === 1 && pending.members[0]!.name === "a1", "申请要带着完整名单").toBeTruthy();
+	expect(pending && pending.first && pending.id === shownId, "Esc should keep the already opened first-batch request").toBeTruthy();
+	expect(pending.members.length === 1 && pending.members[0]!.name === "a1", "the request must carry the full member list").toBeTruthy();
 	// Really written to disk (a restart trusts files only)
-	expect(existsSync(paths.approval), `申请应落盘到 ${paths.approval}`).toBeTruthy();
+	expect(existsSync(paths.approval), `the request should be persisted to ${paths.approval}`).toBeTruthy();
 	const raw = JSON.parse(readFileSync(paths.approval, "utf8"));
-	expect(raw.status, `落盘状态应是 pending，实际 ${raw.status}`).toBe("pending");
+	expect(raw.status, `the persisted status should be pending, got ${raw.status}`).toBe("pending");
 	first.stop();
 
 	const { default: install } = __load0;
@@ -116,14 +116,14 @@ it("审批：首批申请落盘，重启后仍然待处理", async () => {
 	};
 	await handlers.get("session_start")!({ type: "session_start", reason: "startup" }, ctx);
 	await new Promise((resolve) => setImmediate(resolve));
-	expect(restored.length === 1 && restored[0]!.includes(pending.id), "重启后应自动打开同一份申请").toBeTruthy();
-	expect(loadTeam(paths).members.a1, "批准后成员应入册").toBeTruthy();
-	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "落盘状态应更新成 approved").toBe("approved");
+	expect(restored.length === 1 && restored[0]!.includes(pending.id), "after restart the same request should open automatically").toBeTruthy();
+	expect(loadTeam(paths).members.a1, "after approval the member should be on the roster").toBeTruthy();
+	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "the persisted status should be updated to approved").toBe("approved");
 	await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("审批：跨进程提交和决定在同一批次上串行", async () => {
+it("Approval: cross-process submission and decision are serialized on the same batch", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-process-"));
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { paths } = runtime;
@@ -138,64 +138,64 @@ it("审批：跨进程提交和决定在同一批次上串行", async () => {
 			await contender();
 		} finally {
 			writeFileSync(release, "release");
-			expect((await probe.done).code, `子进程没有成功保存 ${action}`).toBe(0);
+			expect((await probe.done).code, `the child process failed to save ${action}`).toBe(0);
 		}
 	}
 	try {
 		await compete("submit", async () => {
 			await runtime.hire([{ name: "second", role: "worker" }]);
-			expect(!existsSync(paths.approval), "第一批写盘期间，另一进程不可新增申请").toBeTruthy();
+			expect(!existsSync(paths.approval), "while the first batch is being written, another process must not add a request").toBeTruthy();
 		});
 		const request = runtime.pendingApproval()!;
-		expect(request?.members[0]!.name, "第一批申请保存成功，成员名单保持原样").toBe("first");
+		expect(request?.members[0]!.name, "the first batch was saved with its member list intact").toBe("first");
 		await compete("reject", async () => {
-			expect(!(await runtime.approveHire(request.id)).ok, "拒绝写盘期间，另一进程不可批准同一批次").toBeTruthy();
+			expect(!(await runtime.approveHire(request.id)).ok, "while the rejection is being written, another process must not approve the same batch").toBeTruthy();
 		});
 		const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
-		expect(rejected.id === request.id && rejected.status === "rejected" && Object.keys(loadTeam(paths).members).length === 0, "终态必须与花名册一致").toBeTruthy();
+		expect(rejected.id === request.id && rejected.status === "rejected" && Object.keys(loadTeam(paths).members).length === 0, "the terminal state must match the roster").toBeTruthy();
 		await runtime.hire([{ name: "later", role: "worker" }]);
 		const next = runtime.pendingApproval()!;
-		expect(next && next.id !== request.id, "应生成新一批申请").toBeTruthy();
-		expect(!runtime.rejectHire("过期弹窗", request.id).ok && !(await runtime.approveHire(request.id)).ok, "过期的同意和拒绝都不能处理新申请").toBeTruthy();
-		expect(runtime.pendingApproval()?.id, "过期决定不影响新申请").toBe(next.id);
+		expect(next && next.id !== request.id, "a new batch request should be created").toBeTruthy();
+		expect(!runtime.rejectHire("stale dialog", request.id).ok && !(await runtime.approveHire(request.id)).ok, "neither a stale approval nor a stale rejection may act on the new request").toBeTruthy();
+		expect(runtime.pendingApproval()?.id, "a stale decision must not affect the new request").toBe(next.id);
 		await compete("approve", async () => {
-			expect(loadTeam(paths).members.later?.hireRequestId, "批准终态落盘之前，名册已提交批准的批次").toBe(next.id);
-			expect(!runtime.rejectHire("并发拒绝", next.id).ok, "名册已提交时，另一进程不可覆盖该批次终态").toBeTruthy();
+			expect(loadTeam(paths).members.later?.hireRequestId, "before the approved terminal state is persisted, the roster already records the approved batch").toBe(next.id);
+			expect(!runtime.rejectHire("concurrent rejection", next.id).ok, "once the roster is committed, another process must not overwrite that batch's terminal state").toBeTruthy();
 		});
-		expect(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && runtime.lastRequest?.id === next.id, "批准终态与入册批次一致").toBeTruthy();
+		expect(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && runtime.lastRequest?.id === next.id, "the approved terminal state matches the admitted batch").toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("审批：无 version 的旧申请按姓名+入职时间收敛，成员字段变更不再永久 pending", async () => {
+it("Approval: legacy requests without version converge by name + hire time, and member field changes no longer stay pending forever", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await runtime.hire([{ name: "legacy1", codename: "阿一", role: "worker", department: "docs" }]);
-	expect(!asked.ok && runtime.pendingApproval(), "首批应先进入待审批").toBeTruthy();
+	const asked = await runtime.hire([{ name: "legacy1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(!asked.ok && runtime.pendingApproval(), "the first batch should first go pending approval").toBeTruthy();
 	// Simulate a pre-upgrade old request: no version and no hireRequestId; the member is already on the roster, but codename/role/department were changed later.
 	const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 	delete legacy.version;
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "legacy1", codename: "阿一", role: "worker", department: "docs" }]);
-	team.members.legacy1!.codename = "阿甲";
+	hireMembers(team, paths, [{ name: "legacy1", codename: "Sam", role: "worker", department: "docs" }]);
+	team.members.legacy1!.codename = "Sam A";
 	team.members.legacy1!.role = "reviewer";
 	team.members.legacy1!.department = "quality";
 	saveTeam(paths, team);
 	writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
 	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	expect(restarted.pendingApproval(), "旧申请应在名册+入职时间对上后收敛，不能永久 pending").toBe(undefined);
-	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "收敛后应落盘 approved").toBe("approved");
+	expect(restarted.pendingApproval(), "a legacy request should converge once the roster and hire time match; it must not stay pending forever").toBe(undefined);
+	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "after convergence approved should be persisted").toBe("approved");
 	runtime.stop();
 	restarted.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("审批：旧申请对账不把同名成员在新批次重新入册误判为本批已入册", async () => {
+it("Approval: reconciling a legacy request does not mistake a same-name member re-hired into a new batch for this batch already admitted", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-rehire-"));
 	const paths = stewardPaths(dir);
@@ -203,22 +203,22 @@ it("审批：旧申请对账不把同名成员在新批次重新入册误判为�
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	let restarted;
 	try {
-		await runtime.hire([{ name: "rehire", codename: "阿复", role: "worker", department: "docs" }]);
+		await runtime.hire([{ name: "rehire", codename: "Rex", role: "worker", department: "docs" }]);
 		// A pre-upgrade old request: no version; the member with the same name in the roster was re-registered elsewhere (in a new batch).
 		const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 		delete legacy.version;
-		expect(legacy.status, "前置：应先将本批落成待审批申请").toBe("pending");
+		expect(legacy.status, "precondition: this batch should first be persisted as a pending request").toBe("pending");
 		const team = loadTeam(paths);
-		hireMembers(team, paths, [{ name: "rehire", codename: "阿别", role: "worker", department: "quality" }]);
+		hireMembers(team, paths, [{ name: "rehire", codename: "Ria", role: "worker", department: "quality" }]);
 		// The new code always writes a batch number when approving: the join time is later than this request, but the batch number belongs elsewhere.
 		team.members.rehire!.hireRequestId = "hire-other-batch";
 		saveTeam(paths, team);
 		writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
 		restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const pending = restarted.pendingApproval();
-		expect(pending, "别处重入册的同名成员不得让旧申请自动收敛为 approved").not.toBe(undefined);
-		expect(pending!.id === legacy.id && pending!.status === "pending", `本批仍应待审批：${JSON.stringify(pending)}`).toBeTruthy();
-		expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "盘上旧申请不得被自动改成 approved").toBe("pending");
+		expect(pending, "a same-name member re-admitted elsewhere must not make the legacy request converge to approved").not.toBe(undefined);
+		expect(pending!.id === legacy.id && pending!.status === "pending", `this batch should still be pending: ${JSON.stringify(pending)}`).toBeTruthy();
+		expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "the legacy request on disk must not be changed to approved automatically").toBe("pending");
 	} finally {
 		restarted?.stop();
 		runtime.stop();
@@ -226,22 +226,22 @@ it("审批：旧申请对账不把同名成员在新批次重新入册误判为�
 	}
 });
 
-it("审批：别的实例改过审批文件，本实例读盘就能看到；缺部门的申请按直属 boss 批准", async () => {
+it("Approval: changes another instance makes to the approval file are visible on disk read; a request with no department is approved as direct to boss", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-appr2-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await a.hire([{ name: "w1", codename: "阿岩", role: "worker" }]);
-	expect(asked.ok, "首批应落申请而不是直接入册").toBe(false);
+	const asked = await a.hire([{ name: "w1", codename: "Yan", role: "worker" }]);
+	expect(asked.ok, "the first batch should create a request instead of admitting members directly").toBe(false);
 	// Hand-edit the approval file to approved (simulating another instance or the user approving it): the old implementation only read the in-memory cache and hung forever.
 	const file = JSON.parse(readFileSync(paths.approval, "utf8"));
 	file.status = "approved";
 	file.decidedAt = Date.now();
 	writeFileSync(paths.approval, JSON.stringify(file, null, 2));
 	const b = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	expect(b.pendingApproval(), "磁盘已批准，本实例不该还认为有待处理申请").toBe(undefined);
-	expect(!/待批申请会自动打开审批框/.test(b.firstBatchBlock() ?? ""), "已批准后不应再提示待批审批框（但花名册仍空时继续要求入册）").toBeTruthy();
+	expect(b.pendingApproval(), "the disk says approved, so this instance must not still see a pending request").toBe(undefined);
+	expect(!/pending request opens the approval panel/i.test(b.firstBatchBlock() ?? ""), "after approval the pending-approval panel must not be mentioned again (but an empty roster still requires hiring)").toBeTruthy();
 	// When the persisted request has no department, approving falls back to "directly under boss" and must not be rejected wholesale by general.
 	const bare = JSON.parse(readFileSync(paths.approval, "utf8"));
 	for (const member of bare.members) delete member.department;
@@ -249,110 +249,110 @@ it("审批：别的实例改过审批文件，本实例读盘就能看到；缺�
 	writeFileSync(paths.approval, JSON.stringify(bare, null, 2));
 	const c = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const approved = await c.approveHire();
-	expect(approved.ok, `缺部门的申请应能批准：${approved.message}`).toBeTruthy();
-	expect(loadTeam(paths).members.w1!.department, "缺部门 = 直属 boss").toBe("");
-	expect(b.firstBatchBlock(), "另一实例批准入册后，本实例应自动刷新花名册并立即放行").toBe(undefined);
+	expect(approved.ok, `a request with no department should be approvable: ${approved.message}`).toBeTruthy();
+	expect(loadTeam(paths).members.w1!.department, "no department = direct to boss").toBe("");
+	expect(b.firstBatchBlock(), "after another instance approves and admits, this instance should refresh the roster and unblock immediately").toBe(undefined);
 	a.stop();
 	b.stop();
 	c.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("审批：按当前花名册复核首批标记并恢复批准终态", async () => {
+it("Approval: recheck the first-batch flag against the current roster and restore the approved terminal state", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-first-"));
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { paths } = runtime;
 	try {
 		await runtime.hire([{ name: "candidate" }]);
 		const original = runtime.pendingApproval()!;
-		expect(original?.first, "空团队提交时是首批").toBeTruthy();
+		expect(original?.first, "the request submitted on an empty team is the first batch").toBeTruthy();
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "prior", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 		const pending = runtime.pendingApproval();
-		expect(pending?.id === original!.id && !pending!.first && !pending.reason.includes("first hire"), "名单变动后应显示为非首批申请").toBeTruthy();
+		expect(pending?.id === original!.id && !pending!.first && !pending.reason.includes("first hire"), "after the roster changed the request should show as non-first-batch").toBeTruthy();
 
-		expect((await runtime.approveHire(original.id)).ok, "用户仍可批准已提交的同一批次").toBeTruthy();
+		expect((await runtime.approveHire(original.id)).ok, "the user can still approve the same submitted batch").toBeTruthy();
 		const approved = JSON.parse(readFileSync(paths.approval, "utf8"));
-		expect(approved.status === "approved" && !approved.first && !approved.reason.includes("first hire"), "批准时应按录入前的花名册保存首批标记和理由").toBeTruthy();
+		expect(approved.status === "approved" && !approved.first && !approved.reason.includes("first hire"), "approval should persist the first-batch flag and reason from the roster at submission time").toBeTruthy();
 		writeFileSync(paths.approval, JSON.stringify(original));
-		expect(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && !runtime.lastRequest?.first, "从名册恢复终态时同批成员不能让首批标记失真").toBeTruthy();
+		expect(runtime.pendingApproval() === undefined && runtime.lastRequest?.status === "approved" && !runtime.lastRequest?.first, "when restoring the terminal state from the roster, members from the same batch must not skew the first-batch flag").toBeTruthy();
 
 		delete approved.decidedAt;
 		writeFileSync(paths.approval, JSON.stringify(approved));
 		const { loadApproval } = __load1;
-		expect(loadApproval(paths), "缺决定时间的记录不应当作有效批准").toBe(undefined);
+		expect(loadApproval(paths), "a record missing the decision time must not count as a valid approval").toBe(undefined);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("审批：拒绝后继续拦截实施与派活，团队保持为空", async () => {
+it("Approval: after a rejection, implementation and dispatch stay blocked and the team stays empty", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-approval-b-")));
 	const paths = stewardPaths(dir);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
-	runtime.setTask("整理仓库文档");
-	const rootTask = await runtime.createTask("boss", "整理仓库文档");
-	expect(rootTask.taskId, "Boss 自建根任务应成功").toBeTruthy();
-	await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
-	expect(runtime.pendingApproval(), "应当有等批准的申请").toBeTruthy();
+	runtime.setTask("tidy up the repo docs");
+	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
+	expect(rootTask.taskId, "the Boss should be able to create its own root task").toBeTruthy();
+	await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(runtime.pendingApproval(), "there should be a request waiting for approval").toBeTruthy();
 
 	// While awaiting approval: file edits, dispatches and wrap-ups are all blocked (only read-only research is let through).
 	const blocked = runtime.blockedFromEditing() ?? "";
-	expect(/user approval/i.test(blocked), `等审批时应拦改文件并说明原因：${blocked}`).toBeTruthy();
-	expect(/team is not formed|first members/i.test(blocked) || /等用户批准/.test(blocked), `拦截文案要指向组队审批：${blocked}`).toBeTruthy();
-	expect(runtime.blockedByDraft(), "等审批时 talk/hire 也要被拦").not.toBe(undefined);
+	expect(/user approval/i.test(blocked), `while approval is pending, edits should be blocked with a reason: ${blocked}`).toBeTruthy();
+	expect(/team is not formed|first members/i.test(blocked) || /user to handle the approval/i.test(blocked), `the block message should point at team-formation approval: ${blocked}`).toBeTruthy();
+	expect(runtime.blockedByDraft(), "while approval is pending, talk/hire must be blocked too").not.toBe(undefined);
 	let talked = false;
 	try {
-		await runtime.talk("a1", "先干起来");
+		await runtime.talk("a1", "start working");
 		talked = true;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		expect(/unknown member/.test(message), `此时派活只会得到「没有这个成员」：${message}`).toBeTruthy();
+		expect(/unknown member/.test(message), `dispatching now only yields "no such member": ${message}`).toBeTruthy();
 	}
-	expect(!talked, "团队为空时派活不该成功").toBeTruthy();
+	expect(!talked, "dispatching into an empty team must not succeed").toBeTruthy();
 
 	// The user rejects: a terminal state, still blocking.
-	const rejected = runtime.rejectHire("这版编制不合适");
-	expect(rejected.ok, `应当能拒绝，实际：${rejected.message}`).toBeTruthy();
-	expect(runtime.pendingApproval(), "拒绝后不该再有待处理申请").toBe(undefined);
-	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "落盘状态应更新成 rejected").toBe("rejected");
-	expect(runtime.blockedFromEditing(), "拒绝之后仍然不许改文件").not.toBe(undefined);
-	const again = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
-	expect(!again.ok && runtime.pendingApproval(), "再提交只能重新立一份申请，不能自己入册").toBeTruthy();
-	expect(Object.keys(runtime.team.members).length, "拒绝后团队应当还是空的").toBe(0);
+	const rejected = runtime.rejectHire("this staffing plan does not fit");
+	expect(rejected.ok, `rejection should succeed, got: ${rejected.message}`).toBeTruthy();
+	expect(runtime.pendingApproval(), "after rejection there should be no pending request").toBe(undefined);
+	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "the persisted status should be updated to rejected").toBe("rejected");
+	expect(runtime.blockedFromEditing(), "edits must still be blocked after a rejection").not.toBe(undefined);
+	const again = await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(!again.ok && runtime.pendingApproval(), "submitting again can only create a new request; it must not admit members by itself").toBeTruthy();
+	expect(Object.keys(runtime.team.members).length, "after rejection the team should still be empty").toBe(0);
 	runtime.stop();
 });
 
-it("审批：批准入册后 boss 可以亲自执行计划里的任何环节", async () => {
+it("Approval: after approval and admission the boss can personally execute any step of the plan", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-approval-c-")));
 	const paths = stewardPaths(dir);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => runtime.lines() });
 	runtime.start();
-	runtime.setTask("整理仓库文档");
-	await runtime.createTask("boss", "整理仓库文档");
-	const asked = await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
-	expect(!asked.ok, "首批应当先立申请").toBeTruthy();
+	runtime.setTask("tidy up the repo docs");
+	await runtime.createTask("boss", "tidy up the repo docs");
+	const asked = await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(!asked.ok, "the first batch should create a request first").toBeTruthy();
 	const request = runtime.pendingApproval()!;
 	const approved = await runtime.approveHire();
-	expect(approved.ok, `批准应成功：${approved.message}`).toBeTruthy();
-	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "界面刷新不能覆盖本次批准终态").toBe("approved");
+	expect(approved.ok, `approval should succeed: ${approved.message}`).toBeTruthy();
+	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "a UI refresh must not overwrite this approval's terminal state").toBe("approved");
 	// Simulate exiting right after the roster was written but before the approval terminal state was written.
 	writeFileSync(paths.approval, JSON.stringify(request));
 	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	expect(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved" && restarted.lastRequest.first, "从已入册的首批恢复批准终态和首批标记").toBeTruthy();
+	expect(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved" && restarted.lastRequest.first, "the approved terminal state and first-batch flag are restored from the admitted first batch").toBeTruthy();
 	restarted.stop();
 	// After registration: file writes are no longer blocked, and the "acting without a plan" reminder no longer lights up.
-	expect(runtime.blockedFromEditing(), `批准后改文件应当放行：${runtime.blockedFromEditing()}`).toBe(undefined);
-	expect(!runtime.shouldWarnSelfEdit(), "计划已确认，自干不该再亮 selfEdit 警示").toBeTruthy();
-	expect(runtime.canEditFiles(), "批准后 boss 应当能亲自执行").toBeTruthy();
+	expect(runtime.blockedFromEditing(), `after approval, edits should be unblocked: ${runtime.blockedFromEditing()}`).toBe(undefined);
+	expect(!runtime.shouldWarnSelfEdit(), "with the plan confirmed, self-editing must not raise the selfEdit warning").toBeTruthy();
+	expect(runtime.canEditFiles(), "after approval the boss should be able to execute personally").toBeTruthy();
 	// Approving twice: no duplicate registration and no throw.
 	const twice = await runtime.approveHire();
-	expect(!twice.ok, "没有待处理申请时重复批准应被温和拒绝").toBeTruthy();
-	expect(Object.keys(runtime.team.members).length, "重复批准不该重复入册").toBe(1);
+	expect(!twice.ok, "approving again with no pending request should be gently rejected").toBeTruthy();
+	expect(Object.keys(runtime.team.members).length, "approving twice must not admit twice").toBe(1);
 	runtime.stop();
 });

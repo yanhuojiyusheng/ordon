@@ -134,17 +134,17 @@ export const must = <T,>(value: T | undefined, message: string): T => {
 };
 /** Get the department index by department name (the old code used `.departments.find(...)`; this types the possible emptiness). */
 /** Get the department index by position (the old code used `team.departments[0]`; this types the possible missing index). */
-export const deptAt = (team: Team, index: number): Department => must(team.departments[index], `缺少第 ${index} 个部门`);
+export const deptAt = (team: Team, index: number): Department => must(team.departments[index], `missing department at index ${index}`);
 /** Get the department index by department name (the old code used `.departments.find(...)`; this types the possible emptiness). */
 export const findDept = (team: Team, name: string): Department => {
 	const dept = team.departments.find((item) => item.name === name);
-	if (!dept) throw new Error(`花名册里没有部门 ${name}`);
+	if (!dept) throw new Error(`no department named ${name} in the roster`);
 	return dept;
 };
 /** Get the roster entry by member name (the old code used `memberOf(team, "x")`; this types the possible missing index). */
 export const memberOf = (team: Team, name: string): Member => {
 	const member = team.members[name];
-	if (!member) throw new Error(`花名册里没有成员 ${name}`);
+	if (!member) throw new Error(`no member named ${name} in the roster`);
 	return member;
 };
 export const __ctx = { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam };

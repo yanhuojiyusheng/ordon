@@ -27,12 +27,12 @@ function rawTeamFile(raw: unknown) {
 
 const member = (name: string, role: "manager" | "worker", department: string) => ({
 	name,
-	codename: name === "lead" ? "头儿" : name,
+	codename: name === "lead" ? "Lead" : name,
 	role,
 	department,
 });
 
-it("带首尾空格的部门名经 trim 后仍能匹配部长、成员与父部门", () => {
+it("department names with leading/trailing spaces still match the manager, members and parent after trim", () => {
 	const paths = rawTeamFile({
 		members: {
 			lead: member("lead", "manager", "  研发部  "),
@@ -54,7 +54,7 @@ it("带首尾空格的部门名经 trim 后仍能匹配部长、成员与父部�
 	expect(membersOf(team, " 研发部 ")).toEqual([]);
 });
 
-it("trim 后同名的重复部门只保留先出现项并给出 warning", () => {
+it("duplicate department names that collide after trim keep only the first occurrence and emit a warning", () => {
 	const paths = rawTeamFile({
 		members: { lead: member("lead", "manager", "研发部") },
 		departments: [{ name: "研发部" }, { name: " 研发部 " }],

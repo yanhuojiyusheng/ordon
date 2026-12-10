@@ -66,8 +66,8 @@ function makeRuntime(
 	return rt;
 }
 
-describe("按部门成组 hire 与直属 7 人软提醒", () => {
-	it("boss hire({ departments, members }) 一次建齐多部门、嵌套子部门与直属成员，且 parentDepartment 跨审批持久化", async () => {
+describe("Department-grouped hire and the soft reminder at 7 direct reports", () => {
+	it("boss hire({ departments, members }) creates multiple departments, nested sub-departments and direct members in one call, and parentDepartment persists across approval", async () => {
 		const dir = makeTempDir("steward-hire-depts-boss-");
 		const paths = stewardPaths(dir);
 
@@ -80,23 +80,23 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "研发部",
-							manager: { name: "rd_lead", codename: "老周" },
-							members: [{ name: "rd_w1", codename: "阿岩", role: "worker" }],
+							name: "research",
+							manager: { name: "rd_lead", codename: "Joel" },
+							members: [{ name: "rd_w1", codename: "Yan", role: "worker" }],
 						},
 						{
-							name: "前端部",
-							parent: "研发部",
-							manager: { name: "fe_lead", codename: "小安" },
-							members: [{ name: "fe_w1", codename: "小陆", role: "worker" }],
+							name: "frontend",
+							parent: "research",
+							manager: { name: "fe_lead", codename: "Ann" },
+							members: [{ name: "fe_w1", codename: "Luna", role: "worker" }],
 						},
 						{
-							name: "质量部",
-							manager: { name: "qa_lead", codename: "老陈" },
-							members: [{ name: "qa_r1", codename: "小满", role: "reviewer" }],
+							name: "quality",
+							manager: { name: "qa_lead", codename: "Cole" },
+							members: [{ name: "qa_r1", codename: "Mia", role: "reviewer" }],
 						},
 					],
-					members: [{ name: "arch", codename: "阿宁", role: "planner" }],
+					members: [{ name: "arch", codename: "Nina", role: "planner" }],
 				},
 				undefined,
 				undefined,
@@ -108,8 +108,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 
 			const savedApproval = loadApproval(paths);
 			expect(savedApproval?.status).toBe("pending");
-			expect(savedApproval?.members.find((m) => m.name === "fe_lead")?.parentDepartment).toBe("研发部");
-			expect(savedApproval?.members.find((m) => m.name === "fe_w1")?.parentDepartment).toBe("研发部");
+			expect(savedApproval?.members.find((m) => m.name === "fe_lead")?.parentDepartment).toBe("research");
+			expect(savedApproval?.members.find((m) => m.name === "fe_w1")?.parentDepartment).toBe("research");
 
 			const approved = await rt.approveHire(savedApproval?.id);
 			expect(approved.ok).toBe(true);
@@ -117,14 +117,14 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(approved.members).toHaveLength(7);
 
 			const team = loadTeam(paths);
-			expect(departmentBy(team, "研发部")?.manager).toBe("rd_lead");
-			expect(departmentBy(team, "研发部")?.parent).toBeUndefined();
-			expect(departmentBy(team, "前端部")?.manager).toBe("fe_lead");
-			expect(departmentBy(team, "前端部")?.parent).toBe("研发部");
-			expect(departmentBy(team, "质量部")?.manager).toBe("qa_lead");
+			expect(departmentBy(team, "research")?.manager).toBe("rd_lead");
+			expect(departmentBy(team, "research")?.parent).toBeUndefined();
+			expect(departmentBy(team, "frontend")?.manager).toBe("fe_lead");
+			expect(departmentBy(team, "frontend")?.parent).toBe("research");
+			expect(departmentBy(team, "quality")?.manager).toBe("qa_lead");
 			expect(team.members.rd_lead?.role).toBe("manager");
 			expect(team.members.fe_lead?.role).toBe("manager");
-			expect(team.members.fe_w1?.department).toBe("前端部");
+			expect(team.members.fe_w1?.department).toBe("frontend");
 			expect(team.members.qa_r1?.role).toBe("reviewer");
 			expect(team.members.arch?.department).toBe("");
 			expect(team.members.arch?.role).toBe("planner");
@@ -135,8 +135,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "前端部",
-							members: [{ name: "fe_w2", codename: "阿舟", role: "worker" }],
+							name: "frontend",
+							members: [{ name: "fe_w2", codename: "Dory", role: "worker" }],
 						},
 					],
 				},
@@ -146,14 +146,14 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(expandRes.isError).toBeFalsy();
 			expect(expandRes.details?.status).toBe("admitted");
-			expect(loadTeam(paths).members.fe_w2?.department).toBe("前端部");
-			expect(departmentBy(loadTeam(paths), "前端部")?.parent).toBe("研发部");
+			expect(loadTeam(paths).members.fe_w2?.department).toBe("frontend");
+			expect(departmentBy(loadTeam(paths), "frontend")?.parent).toBe("research");
 		} finally {
 			rt.stop();
 		}
 	});
 
-	it("boss hire 校验：拒绝空批、拒绝在已有在任部长部门再招 manager、拒绝 dept.members 放 manager、拒绝超最大层级深度", async () => {
+	it("boss hire validation: reject empty batches, a manager into a department that already has a sitting manager, a manager inside dept.members, and exceeding the maximum nesting depth", async () => {
 		const dir = makeTempDir("steward-hire-depts-guard-");
 		const rt = makeRuntime(dir, { approve: true });
 		try {
@@ -167,7 +167,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			// An empty department entry is rejected
 			const emptyDept = await bossHire.execute(
 				"c-empty-dept",
-				{ departments: [{ name: "研发部" }] },
+				{ departments: [{ name: "research" }] },
 				undefined,
 				undefined,
 				dummyCtx,
@@ -180,9 +180,9 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				"c-deep",
 				{
 					departments: [
-						{ name: "研发部", manager: { name: "m1", codename: "甲一" } },
-						{ name: "前端部", parent: "研发部", manager: { name: "m2", codename: "甲二" } },
-						{ name: "组件组", parent: "前端部", manager: { name: "m3", codename: "甲三" } },
+						{ name: "research", manager: { name: "m1", codename: "Adam" } },
+						{ name: "frontend", parent: "research", manager: { name: "m2", codename: "Bea" } },
+						{ name: "widgets", parent: "frontend", manager: { name: "m3", codename: "Cid" } },
 					],
 				},
 				undefined,
@@ -198,9 +198,9 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "研发部",
-							manager: { name: "m1", codename: "老周" },
-							members: [{ name: "w1", codename: "阿岩" }],
+							name: "research",
+							manager: { name: "m1", codename: "Joel" },
+							members: [{ name: "w1", codename: "Yan" }],
 						},
 					],
 				},
@@ -215,8 +215,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "研发部",
-							manager: { name: "m2", codename: "老李" },
+							name: "research",
+							manager: { name: "m2", codename: "Lee" },
 						},
 					],
 				},
@@ -231,16 +231,16 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		}
 	});
 
-	it("boss hire 工具直属软提醒阈值改为 7：6 人不提醒，第 7 人提醒但不拦截，按部门建制不误报", async () => {
+	it("boss hire tool direct-report soft reminder threshold is now 7: no reminder at 6, a reminder (non-blocking) at the 7th, and no false positive for department organization", async () => {
 		const dir = makeTempDir("steward-hire-span-7-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "w1", codename: "甲一", role: "worker", department: "" },
-			{ name: "w2", codename: "甲二", role: "worker", department: "" },
-			{ name: "w3", codename: "甲三", role: "worker", department: "" },
-			{ name: "w4", codename: "甲四", role: "worker", department: "" },
-			{ name: "w5", codename: "甲五", role: "worker", department: "" },
+			{ name: "w1", codename: "Adam", role: "worker", department: "" },
+			{ name: "w2", codename: "Bea", role: "worker", department: "" },
+			{ name: "w3", codename: "Cid", role: "worker", department: "" },
+			{ name: "w4", codename: "Dan", role: "worker", department: "" },
+			{ name: "w5", codename: "Eve", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -251,20 +251,20 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			// 6th direct member: the org span warning is not triggered
 			const res6 = await bossHire.execute(
 				"c-6",
-				{ members: [{ name: "w6", codename: "甲六", role: "worker" }] },
+				{ members: [{ name: "w6", codename: "Fay", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
 			expect(res6.isError).toBeFalsy();
 			expect(res6.details?.status).toBe("admitted");
-			expect(countOf(textOf(res6), "[org span warning]"), `直属 6 人不得出现 span warning：${textOf(res6)}`).toBe(0);
-			expect(countOf(textOf(res6), "[org suggestion]"), `直属 6 人不得出现 roster 层组织建议：${textOf(res6)}`).toBe(0);
+			expect(countOf(textOf(res6), "[org span warning]"), `6 direct reports must not raise a span warning: ${textOf(res6)}`).toBe(0);
+			expect(countOf(textOf(res6), "[org suggestion]"), `6 direct reports must not raise a roster-level org suggestion: ${textOf(res6)}`).toBe(0);
 
 			// 7th direct member: still enrolled normally (soft reminder), carrying the org span warning
 			const res7 = await bossHire.execute(
 				"c-7",
-				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
+				{ members: [{ name: "w7", codename: "Gus", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
@@ -280,9 +280,9 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "质量部",
-							manager: { name: "qa_lead", codename: "老陈" },
-							members: [{ name: "qa_r1", codename: "小满", role: "reviewer" }],
+							name: "quality",
+							manager: { name: "qa_lead", codename: "Cole" },
+							members: [{ name: "qa_r1", codename: "Mia", role: "reviewer" }],
 						},
 					],
 				},
@@ -298,17 +298,17 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		}
 	});
 
-	it("boss hire 去重：roster 层 [org suggestion] 被工具层就地改写为 [org span warning]，同一提醒不叠加两次", async () => {
+	it("boss hire dedup: a roster-level [org suggestion] is rewritten in place by the tool layer into an [org span warning], so the same reminder is not stacked twice", async () => {
 		const dir = makeTempDir("steward-hire-span-dedupe-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "w1", codename: "甲一", role: "worker", department: "" },
-			{ name: "w2", codename: "甲二", role: "worker", department: "" },
-			{ name: "w3", codename: "甲三", role: "worker", department: "" },
-			{ name: "w4", codename: "甲四", role: "worker", department: "" },
-			{ name: "w5", codename: "甲五", role: "worker", department: "" },
-			{ name: "w6", codename: "甲六", role: "worker", department: "" },
+			{ name: "w1", codename: "Adam", role: "worker", department: "" },
+			{ name: "w2", codename: "Bea", role: "worker", department: "" },
+			{ name: "w3", codename: "Cid", role: "worker", department: "" },
+			{ name: "w4", codename: "Dan", role: "worker", department: "" },
+			{ name: "w5", codename: "Eve", role: "worker", department: "" },
+			{ name: "w6", codename: "Fay", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -327,31 +327,31 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 
 			const res7 = await bossHire.execute(
 				"dedupe-7",
-				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
+				{ members: [{ name: "w7", codename: "Gus", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
 			expect(res7.isError).toBeFalsy();
 			expect(res7.details?.status).toBe("admitted");
-			expect(countOf(rosterMessage, "\n[org suggestion] "), `roster 层必须先产出组织建议（否则测的不是去重分支）：${rosterMessage}`).toBe(1);
+			expect(countOf(rosterMessage, "\n[org suggestion] "), `the roster layer must first produce an org suggestion (otherwise this is not testing the dedup branch): ${rosterMessage}`).toBe(1);
 			const toolText = textOf(res7);
-			expect(countOf(rosterMessage, "[org span warning]"), `名单层不得自留 span warning：${rosterMessage}`).toBe(0);
-			expect(countOf(toolText, "[org span warning]"), `工具层 span warning 必须恰好一次：${toolText}`).toBe(1);
-			expect(countOf(toolText, "[org suggestion]"), `被改写的 roster 行不得残留，否则模型看到两条提醒：${toolText}`).toBe(0);
-			expect(toolText.includes("have 7 direct members"), `保留下来的提醒必须仍是第 7 人阈值文案：${toolText}`).toBe(true);
+			expect(countOf(rosterMessage, "[org span warning]"), `the roster layer must not keep its own span warning: ${rosterMessage}`).toBe(0);
+			expect(countOf(toolText, "[org span warning]"), `the tool layer must emit exactly one span warning: ${toolText}`).toBe(1);
+			expect(countOf(toolText, "[org suggestion]"), `the rewritten roster line must not linger, otherwise the model sees two reminders: ${toolText}`).toBe(0);
+			expect(toolText.includes("have 7 direct members"), `the retained reminder must still use the 7th-member threshold wording: ${toolText}`).toBe(true);
 		} finally {
 			rt.stop();
 		}
 	});
 
-	it("manager hire({ departments, members })：L1 部长可一次新建/扩编直属子部门，越权跨部与超深度被拒", async () => {
+	it("manager hire({ departments, members }): an L1 manager can create or expand direct sub-departments in one call, while cross-department overreach and over-deep nesting are rejected", async () => {
 		const dir = makeTempDir("steward-hire-depts-mgr-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "rd_lead", codename: "老周", role: "manager", department: "研发部" },
-			{ name: "qa_lead", codename: "老陈", role: "manager", department: "质量部" },
+			{ name: "rd_lead", codename: "Joel", role: "manager", department: "research" },
+			{ name: "qa_lead", codename: "Cole", role: "manager", department: "quality" },
 		]);
 		saveTeam(paths, team);
 
@@ -390,12 +390,12 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			const res1 = await rdTool.execute(
 				"m-1",
 				{
-					members: [{ name: "rd_w1", codename: "阿岩", role: "worker" }],
+					members: [{ name: "rd_w1", codename: "Yan", role: "worker" }],
 					departments: [
 						{
-							name: "前端部",
-							manager: { name: "fe_lead", codename: "小安" },
-							members: [{ name: "fe_w1", codename: "小陆", role: "worker" }],
+							name: "frontend",
+							manager: { name: "fe_lead", codename: "Ann" },
+							members: [{ name: "fe_w1", codename: "Luna", role: "worker" }],
 						},
 					],
 				},
@@ -405,11 +405,11 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			);
 			expect(res1.isError, textOf(res1)).toBeFalsy();
 			const after1 = loadTeam(paths);
-			expect(after1.members.rd_w1?.department).toBe("研发部");
+			expect(after1.members.rd_w1?.department).toBe("research");
 			expect(after1.members.fe_lead?.role).toBe("manager");
-			expect(after1.members.fe_lead?.department).toBe("前端部");
-			expect(after1.members.fe_w1?.department).toBe("前端部");
-			expect(departmentBy(after1, "前端部")?.parent).toBe("研发部");
+			expect(after1.members.fe_lead?.department).toBe("frontend");
+			expect(after1.members.fe_w1?.department).toBe("frontend");
+			expect(departmentBy(after1, "frontend")?.parent).toBe("research");
 
 			// An L1 manager adds members to an existing direct sub-department (manager omitted)
 			const res2 = await rdTool.execute(
@@ -417,8 +417,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "前端部",
-							members: [{ name: "fe_r1", codename: "小满", role: "reviewer" }],
+							name: "frontend",
+							members: [{ name: "fe_r1", codename: "Mia", role: "reviewer" }],
 						},
 					],
 				},
@@ -427,7 +427,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(res2.isError).toBeFalsy();
-			expect(loadTeam(paths).members.fe_r1?.department).toBe("前端部");
+			expect(loadTeam(paths).members.fe_r1?.department).toBe("frontend");
 
 			// An L1 manager tries to hire into a sibling department (the quality dept) -> rejected
 			const crossDept = await rdTool.execute(
@@ -435,8 +435,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "质量部",
-							members: [{ name: "qa_x", codename: "阿七", role: "worker" }],
+							name: "quality",
+							members: [{ name: "qa_x", codename: "Hank", role: "worker" }],
 						},
 					],
 				},
@@ -454,8 +454,8 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				{
 					departments: [
 						{
-							name: "组件组",
-							manager: { name: "ui_lead", codename: "阿八" },
+							name: "widgets",
+							manager: { name: "ui_lead", codename: "Ivan" },
 						},
 					],
 				},
@@ -470,13 +470,13 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		}
 	});
 
-	it("directSpanRemindThreshold 可热配置：自定义阈值 4 提前提醒，设为 0 关闭全部直属提醒，建制指引同步反映", async () => {
+	it("directSpanRemindThreshold is hot-configurable: a custom threshold of 4 reminds earlier, 0 disables all direct-report reminders, and the org guidance reflects it in sync", async () => {
 		const dir = makeTempDir("steward-hire-span-config-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "w1", codename: "甲一", role: "worker", department: "" },
-			{ name: "w2", codename: "甲二", role: "worker", department: "" },
+			{ name: "w1", codename: "Adam", role: "worker", department: "" },
+			{ name: "w2", codename: "Bea", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -491,18 +491,18 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 
 			const res3 = await bossHire.execute(
 				"cfg-3",
-				{ members: [{ name: "w3", codename: "甲三", role: "worker" }] },
+				{ members: [{ name: "w3", codename: "Cid", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
 			expect(res3.isError).toBeFalsy();
-			expect(countOf(textOf(res3), "[org span warning]"), `阈值 4 下第 3 人不得出 span warning：${textOf(res3)}`).toBe(0);
-			expect(countOf(textOf(res3), "[org suggestion]"), `阈值 4 下第 3 人不得出 roster 层组织建议：${textOf(res3)}`).toBe(0);
+			expect(countOf(textOf(res3), "[org span warning]"), `with threshold 4 the 3rd member must not raise a span warning: ${textOf(res3)}`).toBe(0);
+			expect(countOf(textOf(res3), "[org suggestion]"), `with threshold 4 the 3rd member must not raise a roster-level org suggestion: ${textOf(res3)}`).toBe(0);
 
 			const res4 = await bossHire.execute(
 				"cfg-4",
-				{ members: [{ name: "w4", codename: "甲四", role: "worker" }] },
+				{ members: [{ name: "w4", codename: "Dan", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
@@ -518,14 +518,14 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 
 			const res5 = await bossHire.execute(
 				"cfg-5",
-				{ members: [{ name: "w5", codename: "甲五", role: "worker" }] },
+				{ members: [{ name: "w5", codename: "Eve", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
 			expect(res5.isError).toBeFalsy();
-			expect(countOf(textOf(res5), "[org span warning]"), `阈值 0 关闭全部提醒，不得出 span warning：${textOf(res5)}`).toBe(0);
-			expect(countOf(textOf(res5), "[org suggestion]"), `阈值 0 关闭全部提醒，不得出 roster 层组织建议：${textOf(res5)}`).toBe(0);
+			expect(countOf(textOf(res5), "[org span warning]"), `threshold 0 disables all reminders and must not raise a span warning: ${textOf(res5)}`).toBe(0);
+			expect(countOf(textOf(res5), "[org suggestion]"), `threshold 0 disables all reminders and must not raise a roster-level org suggestion: ${textOf(res5)}`).toBe(0);
 		} finally {
 			rt.stop();
 		}
