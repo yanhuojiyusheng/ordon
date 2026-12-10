@@ -96,7 +96,7 @@ const pkg = JSON.parse(read("package.json"));
 const index = read("src/extension/steward.ts");
 
 // H1 / L1: read-only is a convention, not a sandbox; that must be spelled out along with consequences and advice.
-check("H1：README 写明「只读是约定，不是沙箱」并列出后果", () => {
+check("H1: README states “read-only is a convention, not a sandbox” and lists the consequences", () => {
 	assert(
 		/read-only is a convention, not a sandbox/i.test(readme),
 		"README is missing the “read-only is a convention, not a sandbox” section (reviewer/manager have bash, so read-only is not enforced)",
@@ -112,8 +112,8 @@ check("H1：README 写明「只读是约定，不是沙箱」并列出后果", (
 	);
 });
 
-check("H1：docs/DESIGN.md 同样写明只读是约定", () => {
-	assert(design.includes("只读是约定，不是沙箱") || /read-only is a convention, not a sandbox/i.test(design), "DESIGN.md is missing the read-only risk note");
+check("H1: docs/DESIGN.md states the same read-only convention", () => {
+	assert(/Read-only is a convention, not a sandbox/i.test(design), "DESIGN.md is missing the read-only risk note");
 	assert(design.includes("bash"), "DESIGN.md must name bash as the gap in its note");
 });
 
@@ -163,16 +163,46 @@ check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime,
 // worktree node_modules is only a "shared symlink": write interception comes from worktree-guard, not filesystem read-only.
 check("H1: DESIGN describes worktree node_modules as a shared symlink plus a write-blocking guard, not a read-only symlink", () => {
 	const design = read("docs/DESIGN.md");
-	const worktreeIdx = design.search(/## (?:并行写与隔离|Parallel writes and isolation)/);
+	const worktreeIdx = design.indexOf("## Parallel writes and isolation");
 	assert(worktreeIdx >= 0, "DESIGN is missing the “Parallel writes and isolation” section");
 	const worktreeSection = design.slice(worktreeIdx);
-	assert(!worktreeSection.includes("只读软链") && !/read-only symlink/i.test(worktreeSection), "DESIGN must not call worktree node_modules a “read-only symlink” (it is a shared symlink plus a guard that blocks writes)");
+	assert(
+		!/只读软链/.test(worktreeSection) && !/read-only symlink/i.test(worktreeSection),
+		"DESIGN must not call worktree node_modules a “read-only symlink” (it is a shared symlink plus a guard that blocks writes)",
+	);
 	assert(/共享符号链接|共享软链|shared symlinks?/i.test(worktreeSection), "DESIGN must state that node_modules is a per-package / per `.bin` shared symlink");
 	assert(worktreeSection.includes("worktree-guard"), "DESIGN must state that writes are blocked by worktree-guard, not by filesystem read-only");
 });
 
+// The samples in README are quotes of live runtime strings: once the runtime text is English, stale Chinese
+// samples teach the reader a sentence the code no longer emits (the audit found four of them).
+check("Sample text: README quotes the live runtime strings instead of stale Chinese ones", () => {
+	const runtimeTasks = read("src/workflow/runtime-tasks.ts");
+	assert(
+		/New task \$\{taskId\}/.test(runtimeTasks) &&
+			readme.includes("New task <taskId> (details in the latest [TASKS] state block below)"),
+		"README's create_task sample must match the live trigger sentence",
+	);
+	const brief = read("src/workflow/brief.ts");
+	assert(
+		/REWORK_SECTION_MARKER = "LATEST REWORK"/.test(brief) && readme.includes("LATEST REWORK"),
+		"README's rework sample must match REWORK_SECTION_MARKER",
+	);
+	const roles = read("src/prompts/roles.ts");
+	assert(
+		/You are a member of the "\$\{dept\}" department\./.test(roles) &&
+			readme.includes('You are a member of the "研发部" department.'),
+		"README's affiliation sample must match the live prompt identity line",
+	);
+	assert(
+		roles.includes("You are a member directly reporting to boss.") &&
+			readme.includes("You are a member directly reporting to boss."),
+		"README must quote the direct-to-boss identity line",
+	);
+});
+
 // L1: the README version must agree in three places: package.json, src/extension/steward.ts and README.
-check("L1：README 版本号与 package.json / src/extension/steward.ts 一致", () => {
+check("L1: README version matches package.json / src/extension/steward.ts", () => {
 	const fromPkg = pkg.version;
 	const fromIndex = (index.match(/const VERSION = "([^"]+)"/) ?? [])[1];
 	assert(fromIndex === fromPkg, `src/extension/steward.ts has VERSION=${fromIndex} while package.json has ${fromPkg}`);
@@ -181,7 +211,7 @@ check("L1：README 版本号与 package.json / src/extension/steward.ts 一致",
 });
 
 // L1: the e2e assertion count quoted in README must match the actual count in the script.
-check("L1：README 写的 e2e 条数与脚本一致", () => {
+check("L1: the e2e case count in README matches the script", () => {
 	const declared = (readme.match(/asserts (\d+) behaviours/) ?? [])[1];
 	assert(declared !== undefined, "README does not state “asserts N behaviours” (the former “then assert N items” wording)");
 	const e2e = read("scripts/e2e-tui.py");
@@ -194,7 +224,7 @@ check("L1：README 写的 e2e 条数与脚本一致", () => {
 });
 
 // L2: engines.node must not fall below what the dependencies were measured against (22.19.0).
-check("L2：engines.node 不低于 22.19.0", () => {
+check("L2: engines.node is at least 22.19.0", () => {
 	const engines = pkg.engines?.node;
 	assert(typeof engines === "string", "package.json is missing engines.node");
 	const [, major, minor] = engines.match(/>=\s*(\d+)\.(\d+)/) ?? [];
@@ -204,7 +234,7 @@ check("L2：engines.node 不低于 22.19.0", () => {
 });
 
 // The other side of H1: doc promises must match the tool table in code, otherwise readers are misled.
-check("H1：文档里的角色工具表与 ROLE_TOOLS 一致（reviewer 只读含 bash，manager 同构含 write/edit/board/worktree 且带根仓守卫）", () => {
+check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-only includes bash; manager mirrors it with write/edit/board/worktree plus the root-repo guard)", () => {
 	const protocol = read("src/rack/rack-protocol.ts");
 	const guard = read("src/rack/worktree-guard.ts");
 	const roleLine = (role) => protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
@@ -228,7 +258,7 @@ check("H1：文档里的角色工具表与 ROLE_TOOLS 一致（reviewer 只读�
 });
 
 // M6/M7: roster concurrency semantics must be documented, otherwise nobody knows why revision/tombstones still exist.
-check("M6/M7：README 说明花名册并发语义（revision / tombstones）", () => {
+check("M6/M7: README explains the roster concurrency semantics (revision / tombstones)", () => {
 	for (const word of ["revision", "tombstones"]) {
 		assert(readme.includes(word), `README's .pi/steward layout must mention ${word}`);
 	}
@@ -331,7 +361,7 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 });
 
 // M4/M10: the Task + Plan decoupling and the inspection entry must be explained in docs.
-check("M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/steward plan」入口", () => {
+check("M4/M10: README states the “Task contract decoupled from Plan self-drive” and the “/steward plan” entry", () => {
 	assert(
 		/`Task`[^\n]*contracts[^\n]*`Plan`[^\n]*self-drive[^\n]*decoupled/i.test(readme),
 		"README must state the Task/Plan decoupling",
@@ -342,7 +372,7 @@ check("M4/M10：README 写明「Task 契约与 Plan 自驱解耦」与「/stewar
 });
 
 // M13/M9: redaction and the narrow terminal also have to land in docs.
-check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
+check("M13: README explains on-disk redaction (status keeps only the tool name)", () => {
 	for (const [label, pattern] of [
 		["currentToolName", /currentToolName/],
 		["redaction on disk", /Redaction on disk/i],
@@ -357,7 +387,7 @@ check("M13：README 说明落盘脱敏（status 只留工具名）", () => {
 });
 
 // M12: the three subcommand semantics (attach leaves the title alone / delivery uses the parsed mode / switch accepts codenames)
-check("M12：README 写清 attach、delivery、switch 的行为", () => {
+check("M12: README spells out the attach, delivery and switch behaviour", () => {
 	for (const [label, pattern] of [
 		["attach no longer clears the task title", /attach no longer clears the task title/i],
 		["a bad argument never leaves half a word", /never a half-written config/i],
@@ -376,7 +406,7 @@ check("M12：README 写清 attach、delivery、switch 的行为", () => {
 // M14: the test-infrastructure rules must be documented too, otherwise the next person who "adds a case without await /
 // without isolation" will not learn about it. During the two-track period this pinned the old runner's context.mjs;
 // after the single-track switch it pins the Vitest config and the README wording.
-check("M14：README 写清 Vitest 单测的隔离与失败口径", () => {
+check("M14: README spells out Vitest isolation and failure semantics", () => {
 	for (const [label, pattern] of [
 		["async failures are never swallowed", /Async failures are never swallowed/i],
 		["fork process isolation", /fork isolation/i],
@@ -397,7 +427,7 @@ check("M14：README 写清 Vitest 单测的隔离与失败口径", () => {
 // M14: approval "small quota / no time limit / hard cap" must be documented in full and agree with code.
 // The first approval used to be a 300s dialog (absent user = default reject, restart = gone); it is now an
 // on-disk pending request, so this check follows: docs must no longer promise "self-approve on timeout".
-check("M14：README 的审批说明与 approval.ts / hire.ts 的实际行为一致", () => {
+check("M14: the README approval notes match the real behaviour of approval.ts / hire.ts", () => {
 	const hire = read("src/team/hire.ts");
 	const approval = read("src/team/approval.ts");
 	const types = read("src/team/types.ts");
@@ -453,12 +483,26 @@ check("Resolution table: all 21 items present and every named assertion really e
 			}
 		})
 		.join("\n");
-	// Only take "assertion-name-like" entries: they contain a full-width colon and are not a command / file path / source symbol.
-	// Note: do not test for `/` (assertion names legitimately contain things like `/steward`).
-	const quoted = [...table.matchAll(/`([^`]+)`/g)]
-		.map((m) => m[1])
-		.filter((t) => t.includes("：") && !t.startsWith("pnpm ") && !/^[\w./-]+\.(ts|mjs|py|json|md)$/.test(t));
-	assert(quoted.length >= 30, `the resolution table names too few assertions (${quoted.length}), so the table is not really tracking the scripts`);
+	const commandTokens = ["pnpm ", "pnpm@", "git ", "npx ", "node ", "npm "];
+	// Only take "assertion-name-like" entries — either an older row naming a vitest / e2e case with a full-width `：`,
+	// or an English-ised row that starts with a finding id (`H1`, `M4/M10`, `UI`, `Furlough/recall`, …) followed by an
+	// ASCII `:`. Never a command, a file path or a source symbol. Note: do not test for `/` (assertion names
+	// legitimately contain things like `/steward`).
+	const findingId = /(?:^|[^\s])(?:H\d|M\d+(?:\/M\d+)?|L\d|UI|Furlough\/recall)[：:]/;
+	const isNameLike = (t) =>
+		(t.includes("：") || findingId.test(t)) &&
+		!commandTokens.some((prefix) => t.startsWith(prefix)) &&
+		!/^[\w./-]+\.(ts|mjs|py|json|md)$/.test(t);
+	const quoted = [...table.matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter(isNameLike);
+	// Both families must stay covered, each with its own floor: 75 unique Chinese case names and 14 English-ised
+	// finding-id rows. A filter regression (which silently drops one family) then shows up as a low count instead of
+	// a silent pass — which is exactly how the first version of this filter lost the Chinese family.
+	const unique = [...new Set(quoted)];
+	const chineseNames = unique.filter((t) => t.includes("：")).length;
+	const englishNames = unique.filter((t) => !t.includes("：") && findingId.test(t)).length;
+	assert(quoted.length >= 80, `the resolution table names too few assertions (${quoted.length}), so the table is not really tracking the scripts`);
+	assert(chineseNames >= 70, `the resolution table covers too few Chinese case names (${chineseNames}), so the probe filter dropped them`);
+	assert(englishNames >= 12, `the resolution table covers too few English finding-id rows (${englishNames}), so the probe filter dropped them`);
 	for (const name of new Set(quoted)) {
 		// Long assertion names are truncated to “…” to keep the table compact; truncated ones are only prefix-checked.
 		const probe = name.replace(/….*$/, "");
@@ -585,7 +629,7 @@ check("Handover: docs state that messages persist while the manager seat is vaca
 });
 
 // UI: the full-screen frame and setFooter were both removed (they covered pi's native footer); do not bring them back.
-check("界面：不画整屏框、不接管页脚，状态条写清对话对象/人数/运行数", () => {
+check("UI: no full-screen frame, no footer takeover; the status line states the counterpart, headcount and running count", () => {
 	const tui = read("src/tui/ui.ts");
 	const frame = read("src/tui/frame.ts");
 	assert(!/class StewardFooter/.test(tui), "StewardFooter is gone: taking over the footer would cover pi's native footer");
@@ -605,7 +649,7 @@ check("界面：不画整屏框、不接管页脚，状态条写清对话对象/
 
 // Furlough / recall: the traps of this mechanism all come from "a merged write brings back what was deleted",
 // so docs must spell out the reverse markers.
-check("暂离召回：归档内容、30 分钟窗口与合并写反向记号都写清了", () => {
+check("Furlough/recall: archived content, the 30-minute window and the merge-write reverse markers are all documented", () => {
 	const suspend = read("src/workflow/suspend.ts");
 	for (const sym of ["archiveFile", "departmentArchiveFile", "renderArchive", "writeArchive", "writeDepartmentArchive", "readReportDigest"]) {
 		assert(new RegExp(`export function ${sym}\\(`).test(suspend), `suspend.ts must export ${sym}()`);
