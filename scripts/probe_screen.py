@@ -14,14 +14,14 @@ import os
 import re
 import time
 
-# 与 src/tui/focus-log.ts:16 的 FOCUS_WINDOW_ROWS 一致；聚焦窗口固定补满 8 行。
+# Matches FOCUS_WINDOW_ROWS at src/tui/focus-log.ts:16; the focus window is always padded to 8 rows.
 FOCUS_WINDOW_ROWS = 8
 
-# `src/tui/ui.ts:544-559` focusBlock() 头部：`╭─ ` + 状态图标 + 代号 + ` · 角色/部门 · 状态`。
+# `src/tui/ui.ts:544-559` focusBlock() header: `╭─ ` + status icon + codename + ` · role/department · status`.
 FOCUS_HEAD = re.compile(r"^\s*╭─\s+[●◐!◌×○■?]\s+\S+\s+·\s+")
-# `src/tui/ui.ts:489`：有聚焦块时状态条以 `├─ ` 起头，否则是 `── `。
+# `src/tui/ui.ts:489`: with a focus block the status bar starts with `├─ `, otherwise `── `.
 STATUS_BAR = re.compile(r"^\s*(?:├─|──)\s*steward\s+·\s*对话对象\s")
-# 聚焦块头部里的状态词（`running` / `idle` / …）。
+# Status words inside the focus block header (`running` / `idle` / ...).
 FOCUS_STATE = re.compile(r"·\s+(running|waiting|idle|stuck|interrupted|dead|stopped)\s*(?:·|$)")
 def panel_window(text: str) -> list[str] | None:
     """取聚焦块正文（头部之后、状态条之前的 `│` 行），未聚焦时返回 None。"""
@@ -196,8 +196,8 @@ Esc 暂缓 · /steward status 可重新打开
   拒绝雇佣
 """
 
-# 与 test/tui/panel-render.test.ts 断言一致的真实渲染形状：成员视图，窗口内保留
-# 缩进、代码块和 `▸` 实时行。用于验证解析器能吃下产品实际输出，而不只是夹具。
+# The real render shape matching the test/tui/panel-render.test.ts assertions: member view, keeping
+# indentation, code blocks and the `▸` live line inside the window. Verifies the parser handles real product output, not just fixtures.
 REAL_FRAME = "\n".join(
     [
         "╭─ ○ 顾远 · worker/core · idle · 1/3",

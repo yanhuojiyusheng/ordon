@@ -104,7 +104,7 @@ def main() -> int:
         return self_test()
 
     deadline = time.time() + args.budget
-    # --keep 只当父目录：宁可多建一层夹具目录，也不让模型改到用户现有项目。
+    # --keep only acts as a parent directory: an extra fixture subdirectory beats letting the model touch the user's existing project.
     parent = None
     if args.keep:
         parent = os.path.abspath(os.path.expanduser(args.keep))
@@ -116,7 +116,7 @@ def main() -> int:
     print(f"tmux 会话：{SESSION}")
 
     tm("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "45", "-c", cwd, f"pi -ne -e {REPO}")
-    screen_text = lambda: screen(check=False)  # noqa: E731 - 只给轮询用，会话退出时返回空帧
+    screen_text = lambda: screen(check=False)  # noqa: E731 - polling only; returns an empty frame once the session exits
 
     def wait_stage(label: str, pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
         left = min(budget, max(0.0, deadline - time.time()))
@@ -171,11 +171,11 @@ def main() -> int:
         ok, _ = wait_stage("切到该成员", lambda t: panel_window(t) is not None, 20, 0.5)
         if not ok:
             return 2
-        # 直接发一段长回复（与 e2e 的正常流程一致），让文本持续吐几秒；
-        # 成员在忙时会排队，当前这一轮的流式输出同样能验证行数恒定。
+        # Send one long reply directly (same as e2e's normal flow) so the text keeps streaming for a few seconds;
+        # members queue while busy, and this round's streaming output verifies the constant row count just as well.
         tm("send-keys", "-t", SESSION, LONG_PROMPT, "C-m")
 
-        # 先实见流式（▸），再在流式期间采样；没有 ▸ 就是缺证据。
+        # See the streaming line (▸) first, then sample while streaming; no ▸ means no evidence.
         ok, _ = wait_stage("出现 ▸ 流式行", lambda t: bool(live_row(panel_window(t))), 120, 0.3)
         if not ok:
             print("实见流式：FAIL（预算内没看到 ▸）")

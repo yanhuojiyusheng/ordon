@@ -120,7 +120,7 @@ def main() -> int:
         return self_test()
 
     deadline = time.time() + args.budget
-    # --keep 只当父目录：宁可多建一层夹具目录，也不让模型改到用户现有项目。
+    # --keep only acts as a parent directory: an extra fixture subdirectory beats letting the model touch the user's existing project.
     parent = None
     if args.keep:
         parent = os.path.abspath(os.path.expanduser(args.keep))
@@ -133,7 +133,7 @@ def main() -> int:
 
     tm("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "45", "-c", cwd, f"pi -ne -e {REPO}")
     out: dict[str, object] = {}
-    screen_text = lambda: screen(check=False)  # noqa: E731 - 只给轮询用，会话退出时返回空帧
+    screen_text = lambda: screen(check=False)  # noqa: E731 - polling only; returns an empty frame once the session exits
 
     def wait_stage(label: str, pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
         left = min(budget, max(0.0, deadline - time.time()))
@@ -145,7 +145,7 @@ def main() -> int:
         nap(deadline, 9)
         tm("send-keys", "-t", SESSION, f"/steward {TASK}", "C-m")
 
-        # 当前流程没有「编制计划 · 待确认」：等自动弹窗和对应落盘申请同时出现。
+        # The current flow has no "plan · pending confirmation": wait for the automatic prompt and the matching on-disk request to appear together.
         request_id = ""
         while time.time() < deadline:
             text = screen_text()
@@ -154,7 +154,7 @@ def main() -> int:
             if pending.get("status") == "pending" and candidate and approval_prompt_visible(text, candidate):
                 request_id = candidate
                 out["approval"] = text
-                nap(deadline, 1.5)  # 弹窗异步挂载，等它渲染完整再按 Enter
+                nap(deadline, 1.5)  # The dialog mounts asynchronously: wait until it renders fully before pressing Enter
                 tm("send-keys", "-t", SESSION, "Enter")
                 break
             nap(deadline, 0.5)
@@ -196,11 +196,11 @@ def main() -> int:
         after_switch = screen_text()
         out["after_switch"] = after_switch
 
-        # 直接发话（与 e2e 的正常流程一致）：成员在忙时会排队，当前这一轮的
-        # 流式窗口同样是有效证据，所以不必先干等它 idle。
+        # Send directly (same as e2e's normal flow): members queue while busy, so this round's
+        # streaming window is equally valid evidence and there is no need to wait for idle first.
         tm("send-keys", "-t", SESSION, LONG_PROMPT, "C-m")
 
-        # 只认聚焦窗口里的 `▸`（编辑器焦点提示行也带 ▸，不能全局搜）。
+        # Only accept `▸` inside the focus window (the editor focus hint line carries ▸ too, so no global search).
         frames: list[list[str]] = []
         hit = None
         sample_deadline = min(time.time() + 150, deadline)
@@ -217,7 +217,7 @@ def main() -> int:
         out["frames"] = frames[-6:]
         if hit:
             out["first_ghost"] = hit
-            # 再抓几秒，证明这一句还在长（不是定格）。
+            # Sample a few more seconds to prove this sentence is still growing (not frozen).
             before = panel_window(hit) or []
             grown = False
             for _ in range(15):
