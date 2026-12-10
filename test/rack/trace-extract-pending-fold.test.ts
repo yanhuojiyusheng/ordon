@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { SessionTraceTracker, type TurnTracePayload } from "../../src/rack/trace-extract.ts";
+import { SessionTraceTracker, classifyTriggerFromMessages, type TurnTracePayload } from "../../src/rack/trace-extract.ts";
 
 /** 一个「干净的普通回合」：无 bili 工具、无 ACP 标记、token 平稳，只可能因 postFoldTurn 被标脏。 */
 function plainTurn(tracker: SessionTraceTracker, now: number): TurnTracePayload {
@@ -50,4 +50,30 @@ it("rack/trace-extract pendingPostFold：合法压缩（含 usage<=0）仍让下
 	).toBeUndefined();
 	expect(plainTurn(zeroUsage, 1_000).compression.postFoldTurn, "历史已改写的合法压缩仍要记账").toBe(true);
 	expect(plainTurn(zeroUsage, 2_000).compression.postFoldTurn, "记账仅一次").toBeUndefined();
+});
+
+it("rack/trace-extract 触发源锚点：旧中文与新英文双侧均命中", () => {
+	const trigger = (content: string) => classifyTriggerFromMessages([{ role: "user", content }]);
+	const cases: Array<{ input: string; kind: string; label: string }> = [
+		{ input: "[from boss]\n新增任务 t-1", kind: "task_assign", label: "中文新增任务" },
+		{ input: "[from boss]\nNew task t-1", kind: "task_assign", label: "英文 New task" },
+		{ input: "[from boss]\n继续原任务 t-1", kind: "task_assign", label: "中文继续原任务" },
+		{ input: "[from boss]\nResume task t-1", kind: "task_assign", label: "英文 Resume task" },
+		{ input: "新增任务 t-1", kind: "task_assign", label: "顶格中文新增任务" },
+		{ input: "New task t-1", kind: "task_assign", label: "顶格英文 New task" },
+		{ input: "继续原任务 t-1", kind: "task_assign", label: "顶格中文继续原任务" },
+		{ input: "Resume task t-1", kind: "task_assign", label: "顶格英文 Resume task" },
+		{ input: "[steward 批量回执] 全部完成", kind: "receipt", label: "中文批量回执" },
+		{ input: "[steward batch receipt] all done", kind: "receipt", label: "英文 batch receipt" },
+		{ input: "[steward 等待到期] 已收集 1/2", kind: "wait_timeout", label: "中文等待到期" },
+		{ input: "[steward] 等待到期 已收集 1/2", kind: "wait_timeout", label: "中文方括号等待到期" },
+		{ input: "[steward wait timeout] collected 1/2", kind: "wait_timeout", label: "英文 wait timeout" },
+		{ input: "[steward] Wait timeout collected 1/2", kind: "wait_timeout", label: "英文方括号 Wait timeout" },
+		{ input: "[steward-handover h-1]\n交接", kind: "handover", label: "机器前缀 steward-handover" },
+		{ input: "[补任交接 · 原部长离任]\n回执", kind: "handover", label: "中文补任交接" },
+		{ input: "[Handover · original manager left]\n回执", kind: "handover", label: "英文 Handover" },
+	];
+	for (const item of cases) {
+		expect(trigger(item.input).kind, `${item.label} 应识别为 ${item.kind}`).toBe(item.kind);
+	}
 });

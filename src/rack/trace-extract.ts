@@ -260,17 +260,30 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 	};
 }
 
+/** 任务派发正文前缀：旧中文 + 新英文双侧兼容。 */
+const TASK_ASSIGN_PREFIXES = ["新增任务 ", "继续原任务 ", "New task ", "Resume task "];
+
+function startsWithTaskAssignPrefix(text: string): boolean {
+	return TASK_ASSIGN_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+
 function classifyInboundText(text: string): TokenTraceTrigger {
 	const trimmed = text.trimStart();
 	if (!trimmed) return { kind: "unknown" };
 
-	if (trimmed.startsWith("[steward 批量回执")) {
+	if (trimmed.startsWith("[steward 批量回执") || trimmed.startsWith("[steward batch receipt")) {
 		return { kind: "receipt", from: "system" };
 	}
-	if (trimmed.startsWith("[steward 等待到期") || trimmed.startsWith("[steward] 等待到期")) {
+	if (
+		trimmed.startsWith("[steward 等待到期") ||
+		trimmed.startsWith("[steward] 等待到期") ||
+		trimmed.startsWith("[steward wait timeout") ||
+		trimmed.startsWith("[steward] Wait timeout")
+	) {
 		return { kind: "wait_timeout", from: "system" };
 	}
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接")) {
+	// 机器前缀 `[steward-handover <id>]` 优先，其次兼容中文与英文产出头。
+	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
 		return { kind: "handover", from: "system" };
 	}
 
@@ -288,7 +301,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
 		const body = (fromMatch[2] ?? "").trimStart();
-		if (body.startsWith("新增任务 ") || body.startsWith("继续原任务 ")) {
+		if (startsWithTaskAssignPrefix(body)) {
 			return { kind: "task_assign", from: sender };
 		}
 		if (body.startsWith("[talk from ")) {
@@ -305,7 +318,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 		return { kind: "user", from: sender };
 	}
 
-	if (trimmed.startsWith("[TASK ") || trimmed.startsWith("新增任务 ") || trimmed.startsWith("继续原任务 ")) {
+	if (trimmed.startsWith("[TASK ") || startsWithTaskAssignPrefix(trimmed)) {
 		return { kind: "task_assign" };
 	}
 
