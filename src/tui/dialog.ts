@@ -1,7 +1,8 @@
 /**
- * 审批弹窗与全屏视图冲突守卫。
+ * Conflict guard between approval dialogs and full-screen views.
  *
- * 仅用于需要用户人工拍板的雇佣审批（空团队首批组队、单批超阈值扩编）。
+ * Only used for hire approvals that need a human decision (first team build on an empty roster, a single batch
+ * exceeding the expansion threshold).
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -9,7 +10,7 @@ import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { HireRequest } from "../team/approval.js";
 import { departmentLabel } from "../team/department.js";
 
-/** 弹窗打开前后的外部界面钩子（例如全屏视图在弹窗期间自动收起，关闭后恢复）。 */
+/** External UI hooks around the dialog (e.g. the full-screen view collapses while the dialog is open and restores after). */
 export interface DialogGuard {
 	before(): void;
 	after(): void;
@@ -17,20 +18,20 @@ export interface DialogGuard {
 
 const dialogGuards = new Set<DialogGuard>();
 
-/** 注册弹窗守卫，返回注销函数。 */
+/** Register a dialog guard; returns the unregister function. */
 export function registerDialogGuard(guard: DialogGuard): () => void {
 	dialogGuards.add(guard);
 	return () => dialogGuards.delete(guard);
 }
 
-/** 用已注册守卫包裹交互弹窗。 */
+/** Wrap an interactive dialog with the registered guards. */
 export async function withDialogGuard<T>(run: () => Promise<T>): Promise<T> {
 	const active = [...dialogGuards];
 	for (const guard of active) {
 		try {
 			guard.before();
 		} catch {
-			// 守卫异常不得阻断审批弹窗。
+			// A throwing guard must never block the approval dialog.
 		}
 	}
 	try {
@@ -40,17 +41,17 @@ export async function withDialogGuard<T>(run: () => Promise<T>): Promise<T> {
 			try {
 				guard.after();
 			} catch {
-				// 同上。
+				// Same as above.
 			}
 		}
 	}
 }
 
 /**
- * Esc 只暂缓。待批申请由运行时保存，以便用户稍后继续。
+ * Esc only defers. The pending request is kept by the runtime so the user can continue later.
  *
- * `lang` 默认 `en`（与 `DEFAULT_CONFIG.language` 同口径）：未配置语言的线上路径也必须出英文，
- * 团队侧需要中文就显式传 `"zh"`。
+ * `lang` defaults to `en` (same convention as `DEFAULT_CONFIG.language`): production paths without a configured
+ * language must still emit English, while team-side code that needs Chinese passes `"zh"` explicitly.
  */
 export async function hireApprovalDialog(
 	ctx: ExtensionContext,

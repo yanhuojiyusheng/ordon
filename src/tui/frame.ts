@@ -1,32 +1,32 @@
 /**
- * steward 面板的排版工具：按显示列把若干段带颜色的文字排成一行。
+ * Layout helpers for the steward panel: pack several styled text segments into one row by display columns.
  *
- * 早先这里是整屏幕粗框（上沿 `┏ … ┓`、左右两条竖线、下沿 `┗ … ┛`），把聊天区、编辑器、
- * 成员面板全包进去。问题是它把 pi 自己的页脚（模式、模型、token 那一行）盖住了 ——
- * 用户失去的是「我现在在哪个模式、花了多少钱」这类全局信息，而边框本身不携带任何信息。
- * 现在只在编辑器上方保留一行状态条（以及挂在它上面的 boss 计划或聚焦日志），
- * 不带右侧竖线、不贴屏幕边缘，pi 的页脚照旧露出来。
+ * Earlier versions drew a full-screen box (top `┏ … ┓`, two vertical sides, bottom `┗ … ┛`) around the chat area,
+ * the editor and the member panel. It covered pi's own footer (the mode / model / token row) — users lost exactly the
+ * global information they need ("which mode am I in, how much have I spent"), while the box itself carried no information.
+ * Now only one status row stays above the editor (with the boss plan or focus log hanging off it),
+ * with no right-hand vertical line and no screen-edge hugging, so pi's footer stays visible.
  */
 
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-/** 一段带主题色的文字：`[颜色, 文字, 是否加粗]`。 */
+/** One themed text segment: `[color, text, bold?]`. */
 export type Seg = readonly [color: string, text: string, bold?: boolean];
 
-/** 给一段文字上色（主题拿不到某个颜色时应原样返回文字，不能抛）。 */
+/** Colorize one segment (if the theme lacks that color, return the text unchanged instead of throwing). */
 export type Painter = (color: string, text: string, bold?: boolean) => string;
 
-/** 面板左侧的竖线与拐角：状态条在最下方，计划框或聚焦日志挂在它上面。 */
+/** Vertical line and corners on the panel's left edge: the status row sits at the bottom, the plan box or focus log hangs above it. */
 export const GUTTER = { top: "╭─ ", side: "│ ", joint: "├─ ", plain: "── " } as const;
 
-/** 若干段文字的总显示宽度（汉字按 2 列）。 */
+/** Total display width of several segments (CJK characters count as 2 columns). */
 export function segWidth(segs: readonly Seg[]): number {
 	return segs.reduce((sum, [, text]) => sum + visibleWidth(text), 0);
 }
 
 /**
- * 从左往右排版，放不下的那段按显示列截断并带省略号，其后的段落丢弃。
- * 先裁再上色：ANSI 序列不计宽度，也不会被截成半截。
+ * Lay segments out left to right; the one that does not fit is clipped by display columns with an ellipsis and every
+ * segment after it is dropped. Truncate first, color later: ANSI sequences carry no width and never get cut in half.
  */
 export function segLine(segs: readonly Seg[], width: number, paint: Painter): string {
 	let room = width;

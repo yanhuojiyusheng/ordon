@@ -1,19 +1,25 @@
 # src/tui
 
-负责用户与 Steward 在终端中的所有前台交互：编辑框上方的单行状态条、Boss 计划框、成员聚焦实时窗、雇佣审批弹窗，以及 `/steward view` 与 `/steward cost` 两大只读全屏视图。
+Owns every terminal-side foreground interaction between the user and Steward: the single status row above the editor, the Boss plan box, the focused-member live log, the hire approval dialog, and the two read-only full-screen views `/steward view` and `/steward cost`.
 
-## 职责与入口
+## Responsibilities and entry points
 
-- [ui.ts](ui.ts)：管理编辑器与上方面板。底行恒为单行状态条（对话对象，Boss 有活跃计划时显示 `boss [k/N]`，以及人数、运行数、任务名、右侧 `⚠ N 异常` 与 `esc 中断/退出`）；Boss 有活跃计划时在状态条上方挂计划框（最多 9 行：标题 + 三态步骤），完整编号名单统一见 `/steward status`；聚焦成员时展示聚焦头、三态步骤树与固定 8 行实时日志（仅显示中文代号）；窄屏（< 60 列）仅留状态条。
-- [frame.ts](frame.ts)：`segLine()` 按真实显示列先裁后上色，`GUTTER` 定义左侧导轨字符。
-- [focus-log.ts](focus-log.ts)：成员日志按显示列折行并截取固定高度（`FOCUS_WINDOW_ROWS`），防止 alt-screen 逐帧重排闪烁。
-- [dialog.ts](dialog.ts)：无时限雇佣审批弹窗，并通过 `registerDialogGuard` / `withDialogGuard` 在弹窗期间挂起/恢复全屏视图（无交互界面时保持待批）。
-- [fault.ts](fault.ts)：将全屏视图读取异常压成可读摘要并渲染整屏错图兜底，数据恢复后下一帧自动自愈。
-- [view/](view/AGENTS.md)：`/steward view` 只读全屏可视化指挥室。
-- [cost/](cost/AGENTS.md)：`/steward cost` 只读全屏 6 页签成本与 Token 追踪分析窗口（`--plain` 与非交互终端回退纯文本）。
+- [ui.ts](ui.ts): manages the editor and the panel above it. The bottom line is always a single status row (the conversation target, `boss [k/N]` when Boss has an active plan, plus member/running counts, the task name, the right-hand `⚠ N alerts` and `esc interrupt/exit` hints); when Boss has an active plan, a plan box hangs above the status row (at most 9 rows: title + three-state steps), while the full numbered roster lives in `/steward status`; when a member is focused it shows the focus header, the three-state step tree and a fixed 8-row live log (member codenames only); on narrow terminals (< 60 columns) only the status row remains.
+- [frame.ts](frame.ts): `segLine()` truncates by real display columns before coloring, and `GUTTER` defines the left rail characters.
+- [focus-log.ts](focus-log.ts): member log lines are wrapped by display columns and clipped to a fixed height (`FOCUS_WINDOW_ROWS`) so alt-screen does not re-layout and flicker every frame.
+- [dialog.ts](dialog.ts): the untimed hire approval dialog, which uses `registerDialogGuard` / `withDialogGuard` to suspend and restore full-screen views while the dialog is open (it stays pending when no interactive UI is available).
+- [fault.ts](fault.ts): compresses full-screen view read exceptions into a readable summary and renders a whole-screen error fallback that self-heals on the next frame once the data is restored.
+- [view/](view/AGENTS.md): the read-only full-screen visual command room behind `/steward view`.
+- [cost/](cost/AGENTS.md): the read-only full-screen 6-tab cost and Token tracking window behind `/steward cost` (`--plain` and non-interactive terminals fall back to plain text).
 
-## 开发规范与硬约束
+## Development rules and hard constraints
 
-- **显示列与防闪烁**：所有文本截断必须按真实显示列处理（宽字符/emoji 计 2 列，先裁后上色），兼容窄终端；成员聚焦窗必须维持固定行数；绝不覆盖或隐藏 Pi 原生页脚。
-- **弹窗守卫与异常隔离**：所有 `ctx.ui.custom` 确认弹窗必须经 `withDialogGuard` 挂起全屏视图；全屏 `render` 读取失败必须用 `fault.ts` 兜底，严禁向 `pi-tui` 渲染循环抛未捕获异常导致宿主退出。
-- **M13 脱敏与退出清理**：工具参数只留内存不落盘；退出 steward 模式时必须卸载面板组件并恢复原生编辑器。
+- **Display columns and flicker avoidance**: every text truncation must work on real display columns (wide characters / emoji count as 2 columns, truncate before coloring) and tolerate narrow terminals; the focused-member window must keep a fixed row count; never cover or hide Pi's native footer.
+- **Dialog guards and exception isolation**: every `ctx.ui.custom` confirmation dialog must go through `withDialogGuard` to suspend full-screen views; failures while reading in a full-screen `render` must be caught by `fault.ts` — never let an uncaught exception reach the `pi-tui` render loop and take the host down.
+- **M13 redaction and teardown**: tool arguments stay in memory only and never hit disk; leaving steward mode must unmount the panel component and restore the native editor.
+
+## Contract anchors
+
+<!-- Asserted verbatim by scripts/check-docs.mjs; keep the Chinese wording, do not "translate" it away. -->
+
+- Contract anchor: 计划框最多 9 行；完整名单见 `/steward status`。

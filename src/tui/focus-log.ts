@@ -3,19 +3,20 @@ import { replaceControlCharacters, stripTerminalSequences, visibleWidth } from "
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
- * 聚焦窗口的行装配：把成员的输出折成「固定高度、向上卷」的几行。
+ * Row assembly for the focus window: folds a member's output into a few fixed-height rows that scroll upward.
  *
- * 为什么单独一个文件：这段是纯字符串逻辑，能被单测直接断言（不需要 TUI）。
+ * Why its own file: this is pure string logic that unit tests can assert directly (no TUI needed).
  *
- * 为什么是「滚动」而不是每帧重排：面板高度一变，pi 的 alt-screen 就要整屏重算布局，
- * 屏幕上表现为闪一下。所以聚焦窗口**行数固定**，新内容从底部顶上来、顶部挤出去，
- * 被挤掉的行数折成第一行 `↑ N 行`，永远不多不少这么多行。
+ * Why "scroll" instead of re-laying out every frame: any change in panel height makes pi's alt-screen recompute the
+ * whole layout, which shows up as a flicker on screen. So the focus window keeps a **fixed row count**: new content
+ * pushes in from the bottom, the top spills over, and the spilled rows collapse into the first line — always exactly
+ * that many rows, no more and no less.
  */
 
-/** 聚焦窗口正文占几行（不含头部与分隔线）。 */
+/** How many rows the focus window body occupies (header and separator excluded). */
 export const FOCUS_WINDOW_ROWS = 8;
 
-/** 按终端显示宽度折行，保留原始空行与缩进。 */
+/** Wrap to the terminal display width, keeping original blank lines and indentation. */
 export function wrapDisplay(text: string, width: number): string[] {
 	const limit = Math.max(1, width);
 	const out: string[] = [];
@@ -43,23 +44,24 @@ export function wrapDisplay(text: string, width: number): string[] {
 }
 
 export interface FocusWindow {
-	/** 恰好 `rows` 行；不足补空串（固定高度 ⇒ 不闪）。 */
+	/** Exactly `rows` lines; padded with empty strings (fixed height ⇒ no flicker). */
 	lines: string[];
-	/** 被卷上去的行数；> 0 时调用方在第一行前显示 `↑ N 行`。 */
+	/** Rows scrolled off the top; when > 0 the caller shows the hidden-row hint above the first line. */
 	hidden: number;
-	/** 最后一行是否正在写（渲染时用正常亮度）。 */
+	/** Whether the last row is still being written (rendered at normal brightness). */
 	live: boolean;
 }
 
 /**
- * 装配聚焦窗口。
+ * Assemble the focus window.
  *
- * @param log  已完成的原始文本行，新的在后面
- * @param live 正在写的原始文本行，落在最后一行
- * @param activity 兜底：一句都没说、正在跑工具时显示它（`$ bash git status`）。
- *                 没有兜底的话，成员闷头跑工具的那几分钟窗口全空，看着像坏了。
- * @param rows 窗口高度（固定）
- * @param width 正文可用宽度
+ * @param log  finished raw text lines, newest last
+ * @param live raw text line still being written, lands on the last row
+ * @param rows fixed window height
+ * @param width usable body width
+ * @param activity fallback shown when nothing has been said while a tool runs (e.g. `$ bash git status`).
+ *                 Without a fallback the window stays empty for the minutes a member silently runs tools,
+ *                 which looks broken.
  */
 export function focusWindow(
 	log: readonly string[],
@@ -74,7 +76,7 @@ export function focusWindow(
 	}
 	const tail = live ?? "";
 	if (tail) for (const line of wrapDisplay(tail, width)) body.push(line);
-	// 一个字都没说（只有工具在跑）：把当前动作铺进来，否则窗口全空。
+	// Nothing said at all (only tools running): surface the current action, otherwise the window stays empty.
 	if (body.length === 0 && activity?.trim()) {
 		for (const line of wrapDisplay(activity.trim(), width)) body.push(line);
 	}

@@ -1,9 +1,12 @@
 /**
- * `/steward settings`（别名 `setting`）交互式配置面板与 CLI 快速读写辅助。
+ * `/steward settings` (alias `setting`) interactive config panel plus CLI read/write helpers.
  *
- * - 默认英文界面（`language: "en"`），内置 `language` 切换项并完整保留中文文案（`"zh"`），切换即时热生效；
- * - 所有数值项支持 `←`/`→` 方向键直接步进调整，按 `Enter` 弹出纯数字输入框（仅接受 `0-9`）；
- * - 按部门嵌套深度（`1..maxDepartmentDepth`）支持逐级配置部长模型与思考强度，未配层级默认继承直属上级。
+ * - English UI by default (`language: "en"`), with a built-in `language` switch that keeps the Chinese copy intact
+ *   (`"zh"`) and hot-reloads immediately;
+ * - every numeric item supports direct stepping with the `←`/`→` arrow keys, and `Enter` opens a digits-only input
+ *   box (accepts `0-9` only);
+ * - manager models and thinking levels are configured per department nesting depth (`1..maxDepartmentDepth`);
+ *   unset levels inherit their direct manager.
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -73,7 +76,7 @@ export interface StewardSettingsBridge {
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;
 }
 
-/** 角色二元组文案（导出供双语一致性断言使用）。 */
+/** Role pair copy (exported for bilingual consistency assertions). */
 export const ROLE_LABELS: Record<MemberRole, BilingualText> = {
 	manager: { en: "Manager", zh: "部长 (manager)" },
 	worker: { en: "Worker", zh: "执行者 (worker)" },
@@ -219,14 +222,14 @@ function parseDurationLabel(label: string): number {
 	if (sMatch) return Math.round(Number(sMatch[1]) * 1_000);
 	const msMatch = /^(\d+)ms$/.exec(trimmed);
 	if (msMatch) return Number(msMatch[1]);
-	// 只有「非负整数裸数字」才是合法毫秒；其余（`15min`/`abc`/`0.5`/`-5`）一律返回 NaN。
-	// 绝不能静默归 0：0 在 taskTimeoutMs / maxTaskDurationMs 里代表「关闭超时」，那会把输入错误变成关掉保护。
+	// Only a bare non-negative integer is a legal millisecond value; anything else (`15min`/`abc`/`0.5`/`-5`) returns NaN.
+	// Never silently coerce to 0: for taskTimeoutMs / maxTaskDurationMs, 0 means "timeout disabled", so a bad input would switch the protection off.
 	if (!/^\d+$/.test(trimmed)) return Number.NaN;
 	const num = Number(trimmed);
 	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : Number.NaN;
 }
 
-/** 读取指定部门层级的显式部长模型（L1 兼容旧 `roleModels.manager`）。 */
+/** Read the explicit manager model for a given department level (L1 falls back to the legacy `roleModels.manager`). */
 function configuredManagerModelForLevel(cfg: StewardConfig, level: number): string | undefined {
 	const explicit = cfg.managerModels?.[String(level)]?.trim();
 	if (explicit) return explicit;
@@ -234,7 +237,7 @@ function configuredManagerModelForLevel(cfg: StewardConfig, level: number): stri
 	return undefined;
 }
 
-/** 读取指定部门层级的显式部长思考强度（L1 兼容旧 `roleThinking.manager`）。 */
+/** Read the explicit manager thinking level for a given department level (L1 falls back to the legacy `roleThinking.manager`). */
 function configuredManagerThinkingForLevel(cfg: StewardConfig, level: number): ThinkingLevel | undefined {
 	const explicit = cfg.managerThinking?.[String(level)];
 	if (explicit) return explicit;
@@ -536,7 +539,7 @@ function isNumericControlKey(data: string): boolean {
 	);
 }
 
-/** 纯数字输入子菜单：仅允许输入 0-9（支持退格与光标移动），回车校验范围并落盘。 */
+/** Digits-only input submenu: accepts 0-9 only (backspace and cursor movement supported); Enter validates the range and writes it to disk. */
 class NumericInputSubmenu extends Container {
 	private readonly input: Input;
 	private readonly errorText: Text;
@@ -642,7 +645,7 @@ class NumericInputSubmenu extends Container {
 			this.input.handleInput(data);
 			return;
 		}
-		// 处理括号粘贴：剥离非数字字符，仅保留 0-9。
+		// Handle bracketed paste: strip non-digit characters, keep 0-9 only.
 		let payload = data;
 		if (payload.startsWith(BRACKETED_PASTE_START)) payload = payload.slice(BRACKETED_PASTE_START.length);
 		if (payload.endsWith(BRACKETED_PASTE_END)) payload = payload.slice(0, -BRACKETED_PASTE_END.length);
@@ -664,9 +667,10 @@ interface InteractiveSettingsListOptions {
 }
 
 /**
- * 增强版 Pi 风格设置列表：在原生 `SettingsList` 视觉与交互基础上增加：
- * - `←`/`→` 方向键直接步进数值或双向循环枚举值（搜索框为空时）；
- * - 双语提示栏与动态整表刷新（切换语言时原地保留焦点）。
+ * Enhanced Pi-style settings list: on top of the native `SettingsList` look and interaction it adds:
+ * - `←`/`→` arrow keys to step numeric values directly or cycle enum values in both directions (while the search box is
+ *   empty);
+ * - a bilingual hint bar and full-table refresh (the focus stays in place when the language switches).
  */
 class InteractiveSettingsList implements Component {
 	readonly capturesViewportInput = true;
@@ -952,7 +956,7 @@ class InteractiveSettingsList implements Component {
 	}
 }
 
-/** 单级模糊搜索选择子菜单（仿 Pi `SelectSubmenu`）。 */
+/** Single-level fuzzy-search select submenu (modeled on Pi's `SelectSubmenu`). */
 class SearchableSelectSubmenu extends Container {
 	private selectList: SelectList;
 	private readonly listChildIndex: number;
@@ -1052,7 +1056,7 @@ class SearchableSelectSubmenu extends Container {
 	}
 }
 
-/** 角色与分层部长模型配置子菜单：按 `1..maxDepartmentDepth` 展示各级部长 + worker/reviewer/planner。 */
+/** Role and per-level manager model submenu: shows each department level of `1..maxDepartmentDepth` plus worker/reviewer/planner. */
 class RoleModelsSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
@@ -1210,7 +1214,7 @@ class RoleModelsSubmenu extends Container {
 	}
 }
 
-/** 角色与分级部长思考强度子菜单：支持 `←`/`→` 与 `Enter` 循环切换。 */
+/** Role and per-level manager thinking submenu: `←`/`→` and `Enter` cycle the value. */
 class RoleThinkingSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
@@ -1314,7 +1318,8 @@ class RoleThinkingSubmenu extends Container {
 }
 
 /**
- * `/steward settings` 主面板组件（Pi 原生风格，支持双语切换、搜索、←/→ 调数、Enter 纯数字输入与多级部长模型子菜单）。
+ * The `/steward settings` main panel component (Pi native style, with bilingual switching, search, ←/→ value stepping,
+ * digits-only Enter input and the multi-level manager model submenus).
  */
 export class StewardSettingsComponent extends Container {
 	private readonly bridge: StewardSettingsBridge;
@@ -1660,7 +1665,7 @@ export class StewardSettingsComponent extends Container {
 	}
 }
 
-/** 在当前会话窗口打开交互式设置面板；非交互环境返回 false 以回退纯文本摘要。 */
+/** Open the interactive settings panel in the current session window; in a non-interactive environment return false so callers fall back to the plain-text summary. */
 export async function openStewardSettingsDialog(
 	ctx: ExtensionContext,
 	bridge: StewardSettingsBridge,
@@ -1686,7 +1691,7 @@ export async function openStewardSettingsDialog(
 	return true;
 }
 
-/** 解析布尔值字符串（支持 true/false/on/off/1/0）。 */
+/** Parse a boolean string (accepts true/false/on/off/1/0). */
 function parseBoolArg(raw: string): boolean | undefined {
 	const v = raw.trim().toLowerCase();
 	if (v === "true" || v === "on" || v === "1" || v === "yes") return true;
@@ -1694,7 +1699,7 @@ function parseBoolArg(raw: string): boolean | undefined {
 	return undefined;
 }
 
-/** 解析 `/steward settings set <key> <value>` 为合法的 `ConfigPatch`。 */
+/** Parse `/steward settings set <key> <value>` into a valid `ConfigPatch`. */
 export function parseSettingCliAssignment(
 	keyRaw: string,
 	valueRaw: string,
@@ -2070,7 +2075,7 @@ export function parseSettingCliAssignment(
 	}
 }
 
-/** 格式化当前生效配置摘要（供非交互模式或 `/steward settings --plain` 输出，按 `cfg.language` 呈现）。 */
+/** Format the effective config summary (for non-interactive output or `/steward settings --plain`, rendered in `cfg.language`). */
 export function formatSettingsSummary(cfg: StewardConfig, configPath: string): string {
 	const lang = cfg.language ?? "en";
 	const header =
