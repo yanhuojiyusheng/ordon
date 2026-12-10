@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""终端探针共享的屏幕解析、审批读取与离线夹具。
+"""Shared screen parsing, approval reading and offline fixtures for the terminal probes.
 
-只认当前面板形状：聚焦块头部 `╭─ ● 阿岩 · worker/docs · running`，正文以
-`│ ` 起头，到状态条 `├─ steward · 对话对象 …` 结束。旧版 `┃` 整屏框已经删除，
-这里故意不兼容，避免把旧夹具当成“有窗口”。
+Only the current panel shape is recognized: the focus block header `╭─ ● Aria · worker/docs · running`,
+a body that starts with `│ ` and ends at the status bar `├─ steward · <dialog target> ...`. The legacy
+`┃` full-screen frame was removed and is deliberately unsupported here, so an old fixture is never
+mistaken for "a window".
 
-纯函数 + 只读文件读取，不发 prompt、不碰模型；探针的 `--self-test` 用下面的
-`focus_frame()` 夹具验证判据本身。
+Pure functions plus read-only file reads: no prompt is sent and no model is touched; the probes'
+`--self-test` validates the criteria themselves through the `focus_frame()` fixture below.
 """
 
 import json
@@ -24,7 +25,7 @@ STATUS_BAR = re.compile(r"^\s*(?:├─|──)\s*steward\s+·\s*对话对象\s"
 # Status words inside the focus block header (`running` / `idle` / ...).
 FOCUS_STATE = re.compile(r"·\s+(running|waiting|idle|stuck|interrupted|dead|stopped)\s*(?:·|$)")
 def panel_window(text: str) -> list[str] | None:
-    """取聚焦块正文（头部之后、状态条之前的 `│` 行），未聚焦时返回 None。"""
+    """Return the focus block body (`│` rows after the header and before the status bar); None when nothing is focused."""
     lines = text.splitlines()
     start = next((i for i, line in enumerate(lines) if FOCUS_HEAD.match(line)), None)
     if start is None:
@@ -42,7 +43,7 @@ def panel_window(text: str) -> list[str] | None:
 
 
 def live_row(rows: list[str] | None) -> str:
-    """窗口里正在写的那一句（`▸ ` 前缀）；没有则空串。"""
+    """The sentence being written inside the window (the `▸ ` prefix); an empty string when there is none."""
     for row in rows or []:
         if row.startswith("▸"):
             return row
@@ -50,9 +51,10 @@ def live_row(rows: list[str] | None) -> str:
 
 
 def live_grew(before: list[str] | None, after: list[str] | None) -> bool:
-    """两帧窗口是否仍在长；有 `▸` 行时优先比较它（光标闪烁/滚动提示不算增长）。
-
-    `▸` 消失表示这一句已经说完，不算「还在长」，避免把收尾误判成流式。
+    """Whether the window is still growing between two frames; with a `▸` row, compare that one first (cursor blink / scroll hints are not growth).
+    
+    A vanishing `▸` means the sentence already finished, which is not "still growing" -- this keeps the
+    wrap-up from being taken for streaming.
     """
     marked_before = live_row(before)
     marked_after = live_row(after)
@@ -64,7 +66,7 @@ def live_grew(before: list[str] | None, after: list[str] | None) -> bool:
 
 
 def focus_state(text: str) -> str | None:
-    """聚焦块头部里的状态词；没有聚焦块返回 None。"""
+    """The state word from the focus block header; None when there is no focus block."""
     for line in text.splitlines():
         if not FOCUS_HEAD.match(line):
             continue
@@ -74,7 +76,7 @@ def focus_state(text: str) -> str | None:
 
 
 def sees_running(text: str) -> bool:
-    """状态条里出现 `· N 运行`（N ≥ 1）才算成员在干活。"""
+    """A member only counts as working when the status bar shows the running counter (N >= 1); the Chinese literal stays frozen in the regex below."""
     for line in text.splitlines():
         if STATUS_BAR.match(line) and re.search(r"· [1-9]\d* 运行\b", line):
             return True
@@ -82,7 +84,7 @@ def sees_running(text: str) -> bool:
 
 
 def approval_prompt_visible(text: str, request_id: str) -> bool:
-    """当前审批弹窗是否已经渲染出这个申请（标题 + 同意项）。"""
+    """Whether the current approval dialog has already rendered this request (its title plus the agree entry)."""
     return f"雇佣审批 · {request_id}" in text and "同意雇佣" in text
 
 
@@ -113,21 +115,22 @@ def approved_batch(request_id: str, approval: dict, members: dict) -> bool:
 
 
 def switch_verdict(saw_live: bool, grew: bool) -> bool:
-    """切过去之后是否真的看到流式：`▸` 行和它的内容增长缺一不可。
-
-    只看到 `▸` 可能是定格在上一句；只看到窗口变化可能是兜底文案或滚动计数。
-    正式探针拿这个结论决定退出码，自检则断言两种缺证据都会 FAIL。
+    """Whether streaming was really seen after switching: both the `▸` row and growth of its content are required.
+    
+    Seeing only `▸` may be a frame frozen on the previous sentence; seeing only window changes may be a
+    fallback banner or a scroll counter. The real probe uses this verdict to pick its exit code, and the
+    self-test asserts that either piece of missing evidence FAILs.
     """
     return bool(saw_live) and bool(grew)
 
 
 def flicker_verdict(frames: list[list[str] | None], lives: list[str]) -> tuple[bool, str]:
-    """聚焦窗口是否「持续可解析 + 行数恒定 + 实见流式」。
-
-    - frames 每个采样一帧：`None` 表示那帧解析不出聚焦窗口（丢帧即失败）；
-    - 行数必须全程一致且不少于 8 行；
-    - lives 是各帧的 `▸` 行，必须出现至少两种不同内容才算真的在流式
-      （单帧、全静态、只看兜底文案都不算证据）。
+    """Whether the focus window is "continuously parseable + constant row count + streaming actually seen".
+    
+    - frames: one frame per sample; `None` means that frame did not parse into a focus window (a dropped frame fails);
+    - the row count must be identical throughout and never below 8 rows;
+    - lives holds each frame's `▸` row; at least two different contents must show up before it counts as
+    real streaming (a single frame, an all-static run or fallback banners alone are not evidence).
     """
     if len(frames) < 2:
         return False, f"采样帧不足（{len(frames)}）"
@@ -148,15 +151,15 @@ def flicker_verdict(frames: list[list[str] | None], lives: list[str]) -> tuple[b
 
 
 def nap(deadline: float, seconds: float) -> None:
-    """睡 seconds，但不超过 deadline —— 固定等待也计入整轮预算。"""
+    """Sleep for seconds but never past deadline -- a fixed wait counts against the whole-round budget too."""
     time.sleep(max(0.0, min(seconds, deadline - time.time())))
 
 
 def wait_for(capture, pred, budget: float, interval: float = 1.0) -> tuple[bool, str]:
-    """轮询抓屏直到 pred 为真；budget 到期返回 (False, 最后一帧)。
-
-    capture 由调用方传入（真探针传 tmux 抓屏，self-test 传夹具序列），
-    这样超时路径也能离线验证。
+    """Poll screen captures until pred is true; when the budget runs out return (False, last frame).
+    
+    capture comes from the caller (the real probe passes tmux captures, the self-test passes a fixture
+    sequence), which is what makes the timeout path offline-verifiable as well.
     """
     deadline = time.time() + max(0.0, budget)
     text = ""
@@ -169,9 +172,9 @@ def wait_for(capture, pred, budget: float, interval: float = 1.0) -> tuple[bool,
 
 
 def focus_frame(state: str = "running", live: str = "", steps: tuple[str, ...] = ()) -> str:
-    """离线夹具：当前产品形状的聚焦块（头部 + 计划行 + 固定 8 行窗口 + 状态条）。
-
-    steps 每项带自己的 `✓`/`●`/`○`；live 非空时窗口最后一行带 `▸ `。
+    """Offline fixture: a focus block in the current product shape (header + plan rows + fixed 8-row window + status bar).
+    
+    Each steps item carries its own `✓`/`●`/`○`; when live is non-empty, the window's last row carries `▸ `.
     """
     icon = "●" if state == "running" else "○"
     lines = [f"╭─ {icon} 阿岩 · worker/boss 直属 · {state}"]

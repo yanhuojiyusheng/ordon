@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""探针：真 TUI 里切到某成员后，面板能不能看到他**正在写的这一句**。
+"""Probe: after switching to a member in the real TUI, can the panel show the sentence they **are writing right now**.
 
-用法：
-    python3 scripts/probe-switch.py [--keep DIR] [--budget 秒]
-    python3 scripts/probe-switch.py --self-test   # 离线夹具，不启 pi / 不碰模型
+Usage:
+python3 scripts/probe-switch.py [--keep DIR] [--budget seconds]
+python3 scripts/probe-switch.py --self-test   # offline fixture: starts no pi / touches no model
 
-干什么：
-  1. tmux 里跑 `pi -ne -e <repo>`，`/steward <任务>` 后等**雇佣审批**弹窗，
-     确认申请已落盘再按 Enter；
-  2. 等审批入册、进入模式、状态条出现 `N 运行`，执行 `/steward switch <成员>`；
-  3. 之后每 0.3 秒抓一次屏，把**第一次看到聚焦窗口里有 `▸ `** 的画面存下来，
-     并在抓到后继续观察几秒，比较那行有没有继续长（= 真的是流式，不是定格）。
+What it does:
+1. run `pi -ne -e <repo>` inside tmux, send `/steward <task>`, wait for the **hire approval** dialog
+and press Enter only after the request is confirmed on disk;
+2. wait for the approval to enter the roster, for the mode switch, and for `N running` in the status
+bar, then run `/steward switch <member>`;
+3. capture the screen every 0.3 seconds afterwards, keep the **first frame whose focus window shows
+`▸ `**, and keep observing for a few more seconds to compare whether that row keeps growing
+(= really streaming, not frozen).
 
-证据缺一不可：`▸` 行必须出现，且它的内容必须在后续抓屏里继续增长。
-只有「看到 ▸」或只有「窗口变了」都判失败，不会假绿。
+Neither piece of evidence is optional: the `▸` row must appear, and its content must keep growing in
+later captures. "Saw a ▸" alone or "the window changed" alone both fail -- no false green.
 
-退出码：0 = 实见流式增长；1 = 缺证据（无 ▸ / 未增长）；2 = 前置条件缺失或等待超时。
+Exit codes: 0 = streaming growth actually seen; 1 = missing evidence (no ▸ / no growth); 2 = missing precondition or wait timeout.
 """
 
 import argparse
@@ -61,7 +63,7 @@ def screen(*, check: bool = True) -> str:
 
 
 def self_test() -> int:
-    """离线验证审批、聚焦窗口、流式与超时判据；不启动 pi。"""
+    """Validate the approval, focus-window, streaming and timeout criteria offline; starts no pi."""
     failed = 0
 
     def check(name: str, ok: bool, detail: str = "") -> None:

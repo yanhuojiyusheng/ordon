@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""探针：聚焦窗口在流式输出期间**行数是否恒定**（恒定 = 不闪）。
+"""Probe: is the focus window's **row count constant** while output streams (constant = no flicker).
 
-原理：pi 的 alt-screen 每次重绘都会重排整个布局；组件行数一变，屏幕上就是
-「闪一下」。所以判据——先实见 `▸` 流式行，再在流式期间高频抓屏：
-每一帧都必须能解析出 `╭─`/`│` 聚焦块、行数始终一致（且不少于 8 行窗口），
-并且 `▸` 行内容至少变过两种（单帧、全静态、丢帧一律失败）。
+Rationale: pi's alt-screen re-lays out the whole layout on every repaint; when the number of component
+rows changes the screen visibly "flickers". Hence the criterion -- first actually see the `▸` streaming
+row, then capture the screen at high frequency while it streams: every frame must parse into a
+`╭─`/`│` focus block with a row count that never differs (and is never below the 8-row window), and the
+`▸` row's content must take at least two different values (a single frame, an all-static run or a
+dropped frame all fail).
 
-用法：
-    python3 scripts/probe-flicker.py [--samples 40] [--budget 420] [--keep DIR]
-    python3 scripts/probe-flicker.py --self-test   # 离线夹具，不启 pi / 不碰模型
+Usage:
+python3 scripts/probe-flicker.py [--samples 40] [--budget 420] [--keep DIR]
+python3 scripts/probe-flicker.py --self-test   # offline fixture: starts no pi / touches no model
 
-退出码：0 = 行数恒定且实见流式；1 = 缺证据；2 = 前置条件缺失或等待超时。
+Exit codes: 0 = constant row count with streaming actually seen; 1 = missing evidence; 2 = missing precondition or wait timeout.
 """
 
 import argparse
@@ -54,7 +56,7 @@ def screen(*, check: bool = True) -> str:
 
 
 def self_test() -> int:
-    """离线验证审批、`╭─`/`│` 行数判据与超时；不启动 pi。"""
+    """Validate the approval, `╭─`/`│` row-count criteria and the timeouts offline; starts no pi."""
     failed = 0
 
     def check(name: str, ok: bool, detail: str = "") -> None:
