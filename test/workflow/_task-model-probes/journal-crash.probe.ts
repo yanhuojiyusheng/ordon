@@ -1,9 +1,9 @@
 /**
- * 崩溃残骸探针：rename 落地前把 `fs.renameSync` 换成「写 ready 后等 release」，
- * 让父进程能在「已写 tmp、未发布」这一刻 SIGKILL 掉本进程。
+ * Crash-leftover probe: before the rename lands, `fs.renameSync` is swapped for "write ready, then wait for release",
+ * so the parent can SIGKILL this process at the exact moment when the tmp file exists but was never published.
  *
- * 补丁必须在 import 被测模块**之前**打上：`syncBuiltinESMExports()` 才会把覆写同步成
- * `src/` 里命名导入的活绑定。argv：`<cwd> <ready> <release>`。
+ * The patch must be applied **before** importing the module under test: only then does `syncBuiltinESMExports()` sync
+ * the override into the live bindings of the named imports inside `src/`. argv: `<cwd> <ready> <release>`.
  */
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";

@@ -62,16 +62,16 @@ function makeTurnTrace(input: {
 it("aggregatePreCrashTraceUsage：按 sessionId / turnIndex 回绕分段累计活跃时长并严格过滤返工旧轮与旧代次", () => {
 	const t0 = 1_796_720_000_000;
 	const traces: TokenTraceRecord[] = [
-		// 返工前第 1 轮（ts <= afterTs，必须排除）
+		// Round 1 before the rework (ts <= afterTs, must be excluded)
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", turnIndex: 0, ts: t0 - 60_000, durationMs: 5_000, cacheRead: 999_000, cost: 0.5 }),
-		// 不同代次同名成员（generation=2，必须排除）
+		// Same-name member of a different generation (generation=2, must be excluded)
 		makeTurnTrace({ member: "yan", generation: 2, taskId: "t-wave2c", turnIndex: 0, ts: t0 + 10_000, durationMs: 5_000, cacheRead: 888_000, cost: 0.4 }),
-		// 崩溃前第 1 段（20 分钟活跃窗口：t0..t0+1_200_000）
+		// Segment 1 before the crash (20-minute active window: t0..t0+1_200_000)
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", turnIndex: 0, ts: t0 + 5_000, durationMs: 5_000, input: 10_000, output: 1_000, cacheRead: 1_000_000, cost: 0.05 }),
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", turnIndex: 1, ts: t0 + 1_200_000, durationMs: 10_000, input: 20_000, output: 2_000, cacheRead: 2_000_000, cost: 0.08 }),
-		// 旁路 side_usage 消耗（同段内）
+		// Bypass side_usage consumption (inside the same segment)
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", kind: "side_usage", turnIndex: 1, ts: t0 + 1_200_000, durationMs: 1_000, input: 5_000, output: 500, cacheRead: 0, cost: 0.01 }),
-		// 50 分钟 WSL 停机空窗后，第 2 次崩溃前又跑了 2 分钟（同 sessionId 但 turnIndex 回绕到 0）
+		// After the 50-minute WSL downtime gap, another 2 minutes ran before the second crash (same sessionId, but turnIndex wrapped back to 0)
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", turnIndex: 0, ts: t0 + 4_205_000, durationMs: 5_000, input: 5_000, output: 500, cacheRead: 500_000, cost: 0.02 }),
 		makeTurnTrace({ member: "yan", taskId: "t-wave2c", turnIndex: 1, ts: t0 + 4_320_000, durationMs: 8_000, input: 5_000, output: 500, cacheRead: 500_000, cost: 0.02 }),
 	];
@@ -89,7 +89,7 @@ it("aggregatePreCrashTraceUsage：按 sessionId / turnIndex 回绕分段累计�
 	expect(agg?.usage.output).toBe(4_500);
 	expect(agg?.usage.total).toBe(4_049_500);
 	expect(agg?.cost).toBeCloseTo(0.18, 6);
-	// 第 1 段 1_200_000ms + 第 2 段 120_000ms = 1_320_000ms，50 分钟（3_000_000ms）停机空窗被剔除！
+	// Segment 1 of 1_200_000ms + segment 2 of 120_000ms = 1_320_000ms — the 50-minute (3_000_000ms) downtime gap is excluded!
 	expect(agg?.activeDurationMs).toBe(1_320_000);
 });
 
@@ -101,12 +101,12 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 		rt1.stop();
 
 		const now = Date.now();
-		// 模拟 75 分钟前启动任务，前 20 分钟跑了 2 轮（合计 9_476_334 tok / $0.1347），随后崩溃停机 50 分钟，无 pause.json
+		// Simulate a task started 75 minutes ago: 2 rounds ran in the first 20 minutes (9_476_334 tok / $0.1347 in total), then a crash and 50 minutes of downtime, with no pause.json
 		const startTs = now - 75 * 60_000;
 		const crashLastTurnTs = startTs + 20 * 60_000;
 		const taskId = "t-wave2c-crash";
 
-		// 1) team.json 已落盘崩溃前累计用量（包含本任务前 20 分钟的 9.48M）
+		// 1) team.json already holds the pre-crash cumulative usage (including this task's 9.48M from the first 20 minutes)
 		const team = loadTeam(paths);
 		const member = team.members.yan!;
 		member.usage = { input: 200_000, output: 50_000, cacheRead: 9_226_334, cacheWrite: 0, total: 9_476_334 };
@@ -114,7 +114,7 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 		member.usageWatermark = { usage: { ...member.usage }, cost: 0.1347 };
 		saveTeam(paths, team);
 
-		// 2) tasks.json 仍有未结单的 active 任务（无 metricStatus）
+		// 2) tasks.json still has an unsettled active task (no metricStatus)
 		writeTaskLedger(
 			paths,
 			new Map([
@@ -135,7 +135,7 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 			]),
 		);
 
-		// 3) token-trace.jsonl 落盘了崩溃前的 2 轮流水
+		// 3) token-trace.jsonl persisted the two rounds of stream before the crash
 		mkdirSync(paths.logs, { recursive: true });
 		appendTokenTrace(
 			paths,
@@ -168,16 +168,16 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 			}),
 		);
 
-		// 4) 模拟重启：全新 StewardRuntime 冷启动（无 pause.json）
+		// 4) Simulate a restart: a brand-new StewardRuntime cold start (no pause.json)
 		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
-			// 重启后模拟续跑增量（新 session 又跑了 531_184 tok / $0.0146）
+			// After the restart simulate incremental usage (the new session ran another 531_184 tok / $0.0146)
 			const resumedAt = Date.now();
 			const afterUsage = {
 				usage: { input: 220_000, output: 61_184, cacheRead: 9_726_334, cacheWrite: 0, total: 10_007_518 },
 				cost: 0.1493,
 			};
-			// 更新盘上与内存用量（模拟重启后 absorbUsage 收到增量）
+			// Update disk and in-memory usage (simulating absorbUsage receiving the increment after a restart)
 			const team2 = loadTeam(paths);
 			team2.members.yan!.usage = afterUsage.usage;
 			team2.members.yan!.cost = afterUsage.cost;
@@ -185,7 +185,7 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 			saveTeam(paths, team2);
 			rt2.reload();
 
-			// 模拟重启后激活该任务并推入增量、再由 boss 结单
+			// Simulate activating that task after the restart, pushing the increment, then boss settling it
 			const tracker = (rt2 as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
 			tracker.activatePrimary(
 				taskId,
@@ -201,11 +201,11 @@ it("非优雅崩溃重启后自动从 token-trace 回填未结单消耗并在续
 			const metrics = readTaskMetrics(paths).filter((m) => m.taskId === taskId);
 			expect(metrics.length).toBe(1);
 			const row = metrics[0]!;
-			// 崩溃前 9_476_334 + 重启后 531_184 = 10_007_518，一 token 不丢！
+			// Before the crash 9_476_334 + 531_184 after the restart = 10_007_518: not one token lost!
 			expect(row.usage.total).toBe(10_007_518);
 			expect(row.usage.cacheRead).toBe(9_726_334);
 			expect(row.cost).toBeCloseTo(0.1493, 6);
-			// 真实活跃时长约 20 分钟（1_200_000ms），绝非 75 分钟（4_500_000ms）！
+			// The real active duration is about 20 minutes (1_200_000ms), nowhere near 75 minutes (4_500_000ms)!
 			expect(row.durationMs).toBeGreaterThanOrEqual(20 * 60_000);
 			expect(row.durationMs).toBeLessThan(25 * 60_000);
 		} finally {
@@ -228,7 +228,7 @@ it("suspended 回填桶不抢占其他新任务的用量，且不续跑直接结
 		{ priorDurationMs: 600_000, reportedDone: false, now: t0 + 3_600_000 },
 	);
 
-	// 另一新任务 t-other 先跑了 100K tok / $0.002：绝不能分给挂起中的 t-crashed
+	// Another new task t-other ran 100K tok / $0.002 first: it must never be attributed to the paused t-crashed
 	const tOtherStart = t0 + 3_610_000;
 	tracker.activatePrimary(
 		"t-other",
@@ -245,7 +245,7 @@ it("suspended 回填桶不抢占其他新任务的用量，且不续跑直接结
 	expect(settledOther?.cost).toBeCloseTo(0.002, 6);
 	expect(settledOther?.durationMs).toBeUndefined();
 
-	// t-crashed 随后不续跑、直接被 boss 结单：完整写出崩溃前 2_060_000 tok / $0.04 与 600_000ms（剔除 1 小时停机）
+	// t-crashed is then settled by boss without resuming: it writes the pre-crash 2_060_000 tok / $0.04 and 600_000ms in full (excluding the one-hour downtime)
 	const settledCrashed = tracker.consumeTask("lu", 1, "t-crashed", afterOther, t0 + 3_700_000);
 	expect(settledCrashed?.usage.total).toBe(2_060_000);
 	expect(settledCrashed?.cost).toBeCloseTo(0.04, 6);
@@ -265,7 +265,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 		const taskId = "t-rework-crash";
 		const doneTaskId = "t-already-settled";
 
-		// 1) metrics.jsonl 已有第 1 轮（t-rework-crash）与已结账任务（t-already-settled）
+		// 1) metrics.jsonl already holds round 1 (t-rework-crash) and an already-settled task (t-already-settled)
 		appendTaskMetric(paths, {
 			version: 1,
 			taskId,
@@ -299,7 +299,7 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 			retries: 0,
 		});
 
-		// 2) token-trace.jsonl 同时含第 1 轮（<= round1End）与返工第 2 轮（> round1End）
+		// 2) token-trace.jsonl holds both round 1 (<= round1End) and rework round 2 (> round1End)
 		mkdirSync(paths.logs, { recursive: true });
 		appendTokenTrace(
 			paths,
@@ -353,13 +353,13 @@ it("防双计：返工任务重启只回填上次 metrics.jsonl 落盘后的新�
 		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			const tracker = (rt2 as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
-			// doneTaskId 已有 metrics.jsonl 且无新 trace → 不得创建桶、finish_task 不写重复指标
+			// doneTaskId already has metrics.jsonl and no new trace => create no bucket, and finish_task writes no duplicate metrics
 			expect(tracker.hasUnsettledBucket("lu", 1, doneTaskId)).toBe(false);
 			const finDone = await rt2.finishTask("boss", doneTaskId, { summary: "验收" });
 			expect(finDone.ok, finDone.message).toBe(true);
 			expect(readTaskMetrics(paths).filter((m) => m.taskId === doneTaskId).length).toBe(1);
 
-			// taskId 仅回填返工第 2 轮（525_000 tok / $0.015），绝不把第 1 轮（1_060_000 / $0.05）再算一遍
+			// taskId backfills rework round 2 only (525_000 tok / $0.015), never counting round 1 (1_060_000 / $0.05) again
 			expect(tracker.hasUnsettledBucket("lu", 1, taskId)).toBe(true);
 			const finRework = await rt2.finishTask("boss", taskId, { summary: "返工验收" });
 			expect(finRework.ok, finRework.message).toBe(true);

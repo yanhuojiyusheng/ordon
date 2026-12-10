@@ -1,9 +1,10 @@
 /**
- * 另一进程用 `BEGIN EXCLUSIVE` 真正占住项目状态锁。
+ * Another process really holds the project state lock via `BEGIN EXCLUSIVE`.
  *
- * 只有别的进程持锁才会让 `acquireProjectLock(timeout: 0)` 立刻抛 `ProjectBusyError`；同进程内直接
- * `acquireProjectLock` 也会抛，但如果本进程已经持有同名锁（`heldStateLocks` 重入），`withStateLock`
- * 会直接放行而根本不触发锁忙。子进程方式才覆盖真实跨前台竞争。
+ * Only a lock held by another process makes `acquireProjectLock(timeout: 0)` throw `ProjectBusyError` immediately;
+ * calling `acquireProjectLock` directly inside the same process throws too, but if this process already holds the
+ * same-named lock (`heldStateLocks` re-entry) `withStateLock` lets it straight through without ever seeing it busy.
+ * Only the child-process route covers real cross-foreground contention.
  *
  * argv: [lockPath]
  */
@@ -19,7 +20,7 @@ process.on("SIGTERM", () => {
 	try {
 		db.close();
 	} catch {
-		// 已关闭或已被父进程杀掉：退出路径不需要再报错。
+		// Already closed or already killed by the parent: the exit path does not need to report anything.
 	}
 	process.exit(0);
 });

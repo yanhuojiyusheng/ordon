@@ -8,16 +8,16 @@ const must = <T,>(value: T | undefined, message: string): T => {
 	if (value === undefined) throw new Error(message);
 	return value;
 };
-/** 断言校验通过并按判别式收窄类型（等价于旧 assert(result.ok, …) 之后的可用性）。 */
+/** Assert the validation passed and narrow the type by its discriminant (equivalent to the usability after the old assert(result.ok, …)). */
 const okPlan = <T extends { ok: boolean },>(result: T, message: string): Extract<T, { ok: true }> => {
 	expect(result.ok, message).toBeTruthy();
 	if (!result.ok) throw new Error(message);
 	return result as Extract<T, { ok: true }>;
 };
-/** 取第 index 步（标题与断言文案不变，只补齐下标可能为空的类型）。 */
+/** Get step `index` (titles and assertion strings stay the same; only the possibly-empty index type is filled in). */
 const stepAt = (steps: PlanStep[], index: number): PlanStep => must(steps[index], `缺少第 ${index} 步`);
 
-// ---- 通用三态 Plan 模型（task-plan.ts） ----
+// ---- The generic tri-state Plan model (task-plan.ts) ----
 it("Plan 模型：全 pending 初建自动将首步置为 in_progress，传 [] 清空", () => {
 	const initial = validatePlanInput({
 		note: "  先摸清调用链  ",
@@ -206,7 +206,7 @@ it("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk
 	expect(/still empty|first batch/.test(runtime.blockedByDraft() ?? ""), "空团队立项后应拦成员派活与 talk").toBeTruthy();
 	expect(runtime.hireBlock(), "首批未提交时 hire 必须放行").toBe(undefined);
 
-	// 空团队下 Boss 可正常自建根任务并调用 plan
+	// With an empty team boss can create a root task and call plan normally
 	const rootTask = await runtime.createTask("boss", "修 README 的错字");
 	const planned = runtime.updatePlan("boss", {
 		note: "先调研再招人",
@@ -217,13 +217,13 @@ it("空团队首建门禁：自建根单/plan/hire 放行，对成员派活/talk
 	});
 	expect(planned.ok && planned.taskId === rootTask.taskId, `空团队下 Boss 自建根任务与 plan 应放行：${JSON.stringify(planned)}`).toBeTruthy();
 
-	// 提交首批雇佣申请：落入审批，期间继续拦截
+	// Submit the first-batch hire request: it lands in approval and stays blocked meanwhile
 	const asked = await runtime.hire([{ name: "w1", codename: "阿岩", role: "worker", department: "docs" }]);
 	expect(!asked.ok && runtime.pendingApproval(), "空团队首批应先立申请").toBeTruthy();
 	expect(/user approval|用户批准/.test(runtime.blockedByDraft() ?? ""), "等审批时继续拦成员派活与 talk").toBeTruthy();
 	expect(/already pending approval/.test(runtime.hireBlock() ?? ""), "已有待批申请时防重复提交").toBeTruthy();
 
-	// 用户批准后立即全面放行，后续新任务全程零门禁
+	// After the user approves, everything opens up immediately and later tasks face no gate at all
 	expect((await runtime.approveHire()).ok, "用户批准后应当入册").toBeTruthy();
 	expect(runtime.blockedByDraft(), "首批入册后应放行").toBe(undefined);
 	runtime.setTask("下一项新任务");

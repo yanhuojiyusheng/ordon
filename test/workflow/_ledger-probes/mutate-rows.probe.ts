@@ -1,8 +1,11 @@
 /**
- * 真多进程并发写：一个子进程往统一账本里插 `count` 行自己的前缀，父进程同时在改自己那一行。
+ * Real multi-process concurrent writing: one child inserts `count` rows with its own prefix into the shared ledger
+ * while the parent edits its own row at the same time.
  *
- * 每次只抢一次锁（`retry: { attempts: 1, intervalMs: 0 }`），抢不到就随机退避再抢：同步等锁在多方争抢时
- * 会活锁，卡死整条用例。写不出就退出码 3（done 文件写 "unapplied"），父进程据此判失败而不是干等超时。
+ * Each round takes the lock only once (`retry: { attempts: 1, intervalMs: 0 }`); if it fails, it backs off randomly
+ * and retries, because blocking synchronously on the lock under contention livelocks and hangs the whole case.
+ * If the write cannot happen it exits with code 3 (the done file says "unapplied"), and the parent treats that as a
+ * failure instead of waiting for a timeout.
  *
  * argv: [root, prefix, count, doneFile]
  */

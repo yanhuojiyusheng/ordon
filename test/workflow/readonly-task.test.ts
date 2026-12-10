@@ -31,7 +31,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 		expect(isReadOnlyTaskAllowedWritePath(".pi/steward/teams/default/board.md", dir, dir)).toBe(false);
 		expect(isReadOnlyTaskAllowedWritePath("/tmp/outside.txt", dir, dir)).toBe(false);
 
-		// 放行 .pi/steward/tmp/ 落设计稿
+		// Allow a design draft to land in .pi/steward/tmp/
 		expect(
 			checkWorktreeToolCall(
 				{ toolName: "write", input: { path: ".pi/steward/tmp/design.md", content: "# plan" } },
@@ -40,7 +40,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 			),
 		).toBeUndefined();
 
-		// 拦截仓库源码 write / edit 并给出明确只读任务提示
+		// Block writes / edits to repo sources and give an explicit read-only-task hint
 		const writeBlocked = checkWorktreeToolCall(
 			{ toolName: "write", input: { path: "src/app.ts", content: "bad" } },
 			dir,
@@ -58,7 +58,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 		expect(editBlocked?.block).toBe(true);
 		expect(editBlocked?.reason).toContain("read-only analysis ticket");
 
-		// 符号链接逃逸：.pi/steward/tmp/escape.ts -> src/app.ts 必须被 realpath 解析后硬拦
+		// Symlink escape: .pi/steward/tmp/escape.ts -> src/app.ts must be hard-blocked after realpath resolution
 		if (process.platform !== "win32") {
 			const linkPath = join(tmpDir, "escape.ts");
 			symlinkSync(join(dir, "src", "app.ts"), linkPath);
@@ -71,7 +71,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 			expect(symBlocked?.reason).toContain("read-only analysis ticket");
 		}
 
-		// 关闭 readOnlyTask 后（下一条写任务）恢复正常写入放行
+		// Once readOnlyTask is turned off (the next write task), normal write allowance is restored
 		expect(
 			checkWorktreeToolCall(
 				{ toolName: "write", input: { path: "src/app.ts", content: "ok" } },
@@ -80,7 +80,7 @@ it("只读分析单工具守卫：仅放行 .pi/steward/tmp/**，仓库源码/�
 			),
 		).toBeUndefined();
 
-		// bash 降级路径（无 bwrap 时依赖 isReadOnlyCommand）与提示文案核对
+		// bash fallback path (relies on isReadOnlyCommand when bwrap is absent) plus a check of the hint copy
 		expect(isReadOnlyCommand("git status && rg readOnly src/")).toBe(true);
 		expect(isReadOnlyCommand("echo bad > src/app.ts")).toBe(false);
 		expect(isReadOnlyCommand("rm -rf src/app.ts")).toBe(false);
@@ -100,7 +100,7 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 			{ name: "w2", codename: "小二", role: "worker", department: "巨域攻坚组" },
 		]);
 
-		// 验证成员工具 create_task 正确透传 readOnly: true 事件载荷
+		// Verify the member tool create_task passes the readOnly: true event payload through correctly
 		const emittedEvents: unknown[] = [];
 		const memberCreateTask = createMemberCreateTaskTool(1, (ev) => {
 			emittedEvents.push(ev);
@@ -115,12 +115,12 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 		);
 		expect(emittedEvents[0]).toMatchObject({ kind: "delegate", target: "w1", readOnly: true });
 
-		// 互斥校验：readOnly: true 与 isolate: true 同时传必须拒绝
+		// Mutual exclusion: passing readOnly: true together with isolate: true must be rejected
 		await expect(
 			runtime.createTask("w1", "冲突测试", "ning", undefined, { readOnly: true, isolate: true }),
 		).rejects.toThrow("cannot set both readOnly: true and isolate: true");
 
-		// 拦截 pool.runTask 与 setMemberTaskReadOnly 以验证并发执行与动态开关时序
+		// Intercept pool.runTask and setMemberTaskReadOnly to verify concurrent execution and the dynamic switch timing
 		const toggles: Array<{ member: string; readOnly: boolean }> = [];
 		const prompts: Array<{ member: string; text: string }> = [];
 		const gates = new Map<string, () => void>();
@@ -152,28 +152,28 @@ it("子部门部长派发 readOnly: true 分析单：不懒建部门/任务 work
 		const t1 = await runtime.createTask("w1", "调研 task-model 拆分", "ning", undefined, { readOnly: true });
 		const t2 = await runtime.createTask("w2", "调研 worktree 拆分", "ning", undefined, { readOnly: true });
 
-		// 两个同部门 worker 并发起跑（未卡主写锁）
+		// Two workers of the same department start concurrently (the main write lock is not held)
 		await bothStarted;
 		expect(started.sort()).toEqual(["w1", "w2"]);
-		// 零 worktree、零临时分支创建
+		// Zero worktrees, zero temporary branch creation
 		expect(runtime.worktreeList()).toEqual([]);
 		const stewardBranches = git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/steward/"]).stdout.trim();
 		expect(stewardBranches).toBe("");
-		// 账本持久化了 readOnly: true，提示词带只读提示
+		// The ledger persisted readOnly: true and the prompt carries the read-only notice
 		const ledger = readTaskLedger(runtime.paths);
 		expect(ledger.get(t1.taskId)?.readOnly).toBe(true);
 		expect(ledger.get(t2.taskId)?.readOnly).toBe(true);
 		expect(prompts.every((p) => p.text.includes("[Read-only analysis task]"))).toBe(true);
-		// 起跑前已为两位成员打开任务级只读守卫
+		// Before starting, both members got the task-level read-only guard switched on
 		expect(toggles).toContainEqual({ member: "w1", readOnly: true });
 		expect(toggles).toContainEqual({ member: "w2", readOnly: true });
 
-		// 放行两单结束
+		// Release both orders to finish
 		gates.get("w1")?.();
 		gates.get("w2")?.();
 		await runtime.settlePending();
 
-		// 结束后自动恢复只读守卫为 false，避免污染后续普通写任务
+		// After finishing, the read-only guard is restored to false automatically so later normal write tasks stay clean
 		expect(toggles).toContainEqual({ member: "w1", readOnly: false });
 		expect(toggles).toContainEqual({ member: "w2", readOnly: false });
 		expect(runtime.worktreeList()).toEqual([]);
@@ -217,7 +217,7 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 		pool.setMemberTaskReadOnly = async () => {};
 		pool.runTask = async () => ({ status: "done", text: "只读核对完成" });
 
-		// 先显式建好部门主分支 worktree
+		// Create the department main-branch worktree explicitly first
 		const initRes = await runtime.ensureDepartmentWorktree("巨域攻坚组", { owner: "ning", assigner: "boss" });
 		expect(initRes.ok, initRes.message).toBe(true);
 		if (!initRes.ok) throw new Error(initRes.message);
@@ -227,9 +227,9 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 		await runtime.createTask("w1", "只读检查部门分支代码", "ning", undefined, { readOnly: true });
 		await runtime.settlePending();
 
-		// 仍只有原来的 1 个部门 worktree，没多建任务 worktree
+		// Still only the one department worktree — no extra task worktree was created
 		expect(runtime.worktreeList().length).toBe(1);
-		// 执行期间绑定到了部门主分支目录，结束后自动释放共享绑定
+		// During execution it binds to the department main-branch directory, and the shared binding is released automatically afterwards
 		expect(boundDirs.some((entry) => entry.member === "w1" && entry.dir === deptWt.path)).toBe(true);
 		expect(releasedDirs).toContainEqual({ member: "w1", expectedDir: deptWt.path });
 		expect(curDir).toBe(dir);
@@ -242,41 +242,41 @@ it("部门已有主分支工作树时，readOnly: true 复用部门目录只读�
 it("只读分析单的 shell 守卫：先判原始命令再注入 pnpm 环境前缀，隔离 worktree 内不再跳过改写", () => {
 	const prefix = "export pnpm_config_verify_deps_before_run=false\n";
 
-	// 降级路径（无 bwrap）：只读命令放行且注入前缀——旧实现直接 return，前缀永远不会出现
+	// Degraded path (no bwrap): read-only commands pass and get the prefix — the old implementation returned early, so the prefix never appeared
 	const allowed = { toolName: "bash", input: { command: "git status" } };
 	expect(guardReadOnlyTaskBashCall(allowed, "/repo", { isolated: true, sandboxAvailable: () => false })).toBeUndefined();
 	expect(allowed.input?.command).toBe(`${prefix}git status`);
-	// 顺序证据：若先注入再判白名单，`export ...` 不是只读命令，会把只读调研全部误拦
+	// Ordering evidence: injecting before the allowlist check would block all read-only research, since `export ...` is not a read-only command
 	expect(isReadOnlyCommand(`${prefix}git status`)).toBe(false);
 
-	// 写命令仍然硬拦，且不改写原命令
+	// Write commands are still hard-blocked, and the original command is not rewritten
 	const blocked = { toolName: "bash", input: { command: "echo bad > src/app.ts" } };
 	expect(guardReadOnlyTaskBashCall(blocked, "/repo", { isolated: true, sandboxAvailable: () => false })?.reason).toBe(
 		READONLY_TASK_BASH_BLOCK_REASON,
 	);
 	expect(blocked.input?.command).toBe("echo bad > src/app.ts");
 
-	// 非隔离目录 + 非 steward worktree 命令：不注入、不改写
+	// Non-isolated directory + a command outside the steward worktrees: no injection, no rewrite
 	const plain = { toolName: "bash", input: { command: "rg readOnly src/" } };
 	expect(guardReadOnlyTaskBashCall(plain, "/repo", { isolated: false, sandboxAvailable: () => false })).toBeUndefined();
 	expect(plain.input?.command).toBe("rg readOnly src/");
 
-	// powershell 走同一套顺序，只是前缀变成 $env: 写法
+	// powershell follows the same ordering, only the prefix becomes the $env: form
 	const pwsh = { toolName: "powershell", input: { command: "git status" } };
 	expect(guardReadOnlyTaskBashCall(pwsh, "/repo", { isolated: true })).toBeUndefined();
 	expect(pwsh.input?.command).toBe("$env:pnpm_config_verify_deps_before_run = 'false'\ngit status");
 
-	// 空命令：既不拦也不注入
+	// Empty command: neither blocked nor injected
 	expect(guardReadOnlyTaskBashCall({ toolName: "bash", input: {} }, "/repo", { isolated: true })).toBeUndefined();
 });
 
 it("有 bwrap 时只读单命令走内核只读沙箱，且沙箱命令外层仍带 pnpm 环境前缀", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-sandbox-"));
 	try {
-		// 本机没有可用 bwrap（或容器不许建 user namespace）时降级路径由上一个用例覆盖
+		// When no usable bwrap exists on this machine (or the container forbids user namespaces), the degraded path is covered by the previous case
 		if (!sandboxAvailable(dir)) return;
 		const record = { toolName: "bash", input: { command: "python3 -c 'print(1)'" } };
-		// python3 不在只读白名单，能放行即证明走了沙箱
+		// python3 is not on the read-only allowlist, so it passing proves the sandbox path was taken
 		expect(isReadOnlyCommand("python3 -c 'print(1)'")).toBe(false);
 		expect(guardReadOnlyTaskBashCall(record, dir, { isolated: true })).toBeUndefined();
 		const rewritten = String(record.input?.command);

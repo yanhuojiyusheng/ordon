@@ -1,9 +1,10 @@
 /**
- * 锁外合并的跨进程对手：先抢占 `state.sqlite` 独占锁并阻塞一段时间，再读账本、把**自己那一半**契约字段
- * 合并进账本写回。
+ * The cross-process counterpart of merging outside the lock: it first grabs the `state.sqlite` exclusive lock and
+ * blocks for a while, then reads the ledger and merges **its own half** of the contract fields into it, writing back.
  *
- * 父进程随后走 `updateTask`：若它拿陈旧快照在锁内盲写，子进程已写的 `context`/`files` 会被回写抹掉；
- * 正确实现（锁内重读 + 局部合并）必须保住两边各自的字段。
+ * The parent then runs `updateTask`: if it blind-writes inside the lock from a stale snapshot, the `context`/`files`
+ * the child already wrote are wiped by that write-back; a correct implementation (re-read inside the lock + local
+ * merge) must preserve each side's own fields.
  *
  * argv: [root, taskId, mode("goal"|"title"), readyFile, doneFile]
  */
@@ -30,7 +31,7 @@ try {
 	writeFileSync(readyFile, "ready");
 	const until = Date.now() + 150;
 	while (Date.now() < until) {
-		// 同步忙等：持锁期间不能被 await 让出事件循环（锁是同步 API，跨 await 持锁是红线）。
+		// Synchronous busy-wait: the event loop must not be yielded to while holding the lock (the lock is a sync API, and holding it across an await is a red line).
 	}
 	const ledger = readTaskLedger(paths);
 	const rec = ledger.get(taskId);

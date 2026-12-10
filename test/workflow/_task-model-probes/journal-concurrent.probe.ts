@@ -1,7 +1,8 @@
 /**
- * 并发写 journal 的探针：两个进程各追加 8 条不同工单，验证「读改写都在同一把锁内」。
+ * Probe for concurrent journal writes: two processes each append 8 rows for different tasks, verifying that
+ * "reads and writes all happen inside the same lock".
  *
- * argv：`<cwd> <prefix> <count>`；由 `spawnProbe` 起，进程内失败即非零退出。
+ * argv: `<cwd> <prefix> <count>`; started by `spawnProbe`, and any in-process failure exits non-zero.
  */
 import { stewardPaths } from "../../../src/project/paths.ts";
 import { updateTasks } from "../../../src/workflow/task-journal.ts";
