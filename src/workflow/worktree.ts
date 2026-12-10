@@ -1488,7 +1488,7 @@ export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; m
 	const listed = git(dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...PROJECT_PATHS, ...DEPENDENCY_PATHSPECS]);
 	if (!listed.ok) return { ok: false, files: [], more: 0 };
 	const all = splitNul(listed.stdout)
-		.map((path) => path.replace(/\/+$/, "")) // 目录路径的旧规范化：去掉尾斜线再拼 lstat。
+		.map((path) => path.replace(/\/+$/, "")) // Legacy normalisation of directory paths: strip trailing slashes before the lstat join.
 		.filter((path) => !path.split("/").includes("node_modules") && listedPathMayExist(join(dir, path)))
 		.sort();
 	return { ok: true, files: all.slice(0, IGNORED_DELIVERY_LIMIT), more: Math.max(0, all.length - IGNORED_DELIVERY_LIMIT) };
