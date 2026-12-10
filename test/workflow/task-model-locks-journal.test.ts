@@ -3,7 +3,7 @@ import type { PlanEntry } from "../../src/extension/plan-entry.ts";
 import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
 import { buildSampleTeam, callTool, deferred, root, rtOf, textOf, waitForFile, type LedgerTask, type TestRuntime } from "./_task-model-fixture.ts";
 
-/** 测试要往账本里塞旧包形状的行：统一在这里收窄一次，调用点保持原样。 */
+/** The test stuffs old-package-shaped rows into the ledger: narrow the type once here so call sites stay as they are. */
 function setLoose(tasks: Map<string, AssignedTaskRecord>, id: string, record: object): void {
 	tasks.set(id, record as unknown as AssignedTaskRecord);
 }
@@ -79,14 +79,14 @@ it("journal：落盘 rename 前被 SIGKILL，账本保持上一版可读、锁�
 		const child = probe.child;
 		const exited = probe.done.then((result) => result.signal ?? result.code);
 		await waitForFile(ready, { child });
-		// 在 rename 落地前杀掉进程：模拟崩溃在「已写 tmp、未发布」这一刻。
+		// Kill the process before the rename lands: simulate a crash at the "tmp written, not yet published" instant.
 		child.kill("SIGKILL");
 		expect(await exited, "崩溃探针应被 SIGKILL 终止").toBe("SIGKILL");
 		expect(readFileSync(paths.tasks, "utf8"), "崩溃不得改变已提交的账本字节").toBe(before);
 		const ledger = readTaskLedger(paths);
 		expect(ledger.has("pre-1") && ledger.size === 1, `崩溃后账本应保持上一版可读（pre-1 单条），实际 ${[...ledger.keys()]}`).toBeTruthy();
 		expect(!ledger.has("crash-row"), "未发布的写入不得出现在账本里").toBeTruthy();
-		// 崩溃后锁必须已释放（sqlite 句柄随进程退出关闭），且回放同一份快照幂等。
+		// After the crash the lock must already be released (the sqlite handle closes with the process), and replaying the same snapshot is idempotent.
 		const replay = () => updateTasks(paths, (tasks) => tasks.map((task) => ({ ...task })));
 		replay();
 		const once = readFileSync(paths.tasks, "utf8");
@@ -102,8 +102,8 @@ it("journal：updateTasks 透传 legacyUnverified（无凭据孤儿不盖章、�
 	const { readTaskLedgerState } = __load0;
 	const { updateTasks } = __load1;
 	const { TaskStore } = __load0;
-	// 混合旧包 fixture：v2 账本已存在（哪怕只有一条）+ 旧包里的孤儿行（没在 v2、结单历史也认不出）。
-	// 这种行的迁移证据只能靠“不是无凭据”来证明，任何一次写盘都不许把它当已迁移。
+	// Mixed old-package fixture: a v2 ledger already exists (even with a single row) plus an orphan row from the old package (absent from v2 and unrecognisable from settle history).
+	// The migration evidence for such a row can only be "not unverified", so no write may ever mark it as migrated.
 	const makeFixture = (label: string) => {
 		const dir = mkdtempSync(join(tmpdir(), `steward-journal-unverified-${label}-`));
 		const paths = stewardPaths(dir);
@@ -137,7 +137,7 @@ it("journal：updateTasks 透传 legacyUnverified（无凭据孤儿不盖章、�
 		} finally {
 			rmSync(journalFixture.dir, { recursive: true, force: true });
 		}
-		// 同 fixture 走 TaskStore（小奚侧已传 legacyUnverified）：两路必须给出同一份头/同一条旧包去留。
+		// The same fixture through TaskStore (the other side already passes legacyUnverified): both paths must produce the same header and the same old-package verdict.
 		const storeFixture = makeFixture("store");
 		try {
 			const store = new TaskStore(storeFixture.paths);
@@ -156,7 +156,7 @@ it("lock：全仓 withStateLock 调用点不传 async 回调（跨 await 持锁�
 	for (const file of readdirSync(join(root, "src"), { recursive: true })) {
 		if (!String(file).endsWith(".ts")) continue;
 		const text = readFileSync(join(root, "src", String(file)), "utf8");
-		// 只认「锁调用后紧跟的实参里出现 async」：正常回调 `() => {...}`、带 await 的同步块都不会命中。
+		// Only `async` appearing in the arguments right after the lock call counts: a normal callback `() => {...}` and a sync block containing await never match.
 		const pattern = /with(?:StateLock|PathLock|FileLock)\([^;]{0,200}?async\s*(?:\(|function|\w+\s*=>)/g;
 		for (const match of text.matchAll(pattern)) {
 			offenders.push(`${file}: ${(match[0] ?? "").split("\n")[0]?.trim().slice(0, 80)}`);
@@ -171,7 +171,7 @@ it("report：笔记原子写 rename 失败只清理本次 tmp，旧笔记与原�
 	try {
 		const file = notesFile(stewardPaths(dir), "w1");
 		writeNoteFile(file, "旧笔记");
-		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+		// Aim the target at a dir: renaming a file onto a dir always fails, so the failure is reproducible.
 		rmSync(file);
 		mkdirSync(file, { recursive: true });
 		let failed;
@@ -192,11 +192,11 @@ it("task-model/claim：跨进程 worktreeClaim 以 owner pid 判活——活进�
 	const { readTaskLedger } = __load0;
 	const { dir, paths } = freshProject("claim-liveness");
 	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
-	// 死进程：能打印 pid 后正常退出，pid 已释放（ESRCH）。
+	// Dead process: prints its pid and exits normally, so the pid is released (ESRCH).
 	const dead = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
 	const deadPid = Number(String(dead.stdout).trim());
 	expect(Number.isInteger(deadPid) && deadPid > 0, `应取到已退出子进程的 pid：${JSON.stringify(dead.stdout)}`).toBeTruthy();
-	// 活进程：父进程持有 stdin 管道不放，子进程 `process.stdin.resume()` 就一直活着（不靠墙钟，慢机器也不到点退出）。
+	// Live process: the parent keeps holding the stdin pipe so the child's `process.stdin.resume()` stays alive (no wall clock, so it does not exit early on a slow machine).
 	const alive = spawn(process.execPath, ["-e", "process.stdin.resume();"], { stdio: ["pipe", "ignore", "ignore"] });
 	try {
 		expect(Number.isInteger(alive.pid) && alive.pid !== undefined && alive.pid > 0, "应取到活子进程 pid").toBeTruthy();
@@ -219,13 +219,13 @@ it("task-model/claim：跨进程 worktreeClaim 以 owner pid 判活——活进�
 		expect(!ledger.get("t-claim-legacy")?.worktreeClaim, `无 owner 字段的旧记录按旧语义清理：${JSON.stringify(ledger.get("t-claim-legacy"))}`).toBeTruthy();
 		expect(ledger.get("t-claim-self")?.worktreeClaim?.path, `本进程自己的 claim 必须保留：${JSON.stringify(ledger.get("t-claim-self"))}`).toBe("/claim/self");
 		expect(ledger.get("t-claim-dead")?.state === "active" && ledger.get("t-claim-alive")?.state === "active", "清理只动 claim，不得改任务状态").toBeTruthy();
-		// 兼容：`ownerPid` 必须随账本落盘往返（读盘对未知字段原样透传，不另改读写通路）。
+		// Compatibility: `ownerPid` must round-trip with the ledger on disk (reading passes unknown fields through untouched, no separate read/write path).
 		const raw = readFileSync(paths.tasks, "utf8");
 		expect(JSON.parse(raw).tasks.some((t: LedgerTask) => t.taskId === "t-claim-alive" && t.worktreeClaim?.ownerPid === alive.pid), `ownerPid 应原样落盘：${raw.slice(0, 200)}`).toBeTruthy();
 		const rtAgain: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		rtAgain.resumeTasks();
 		expect(readTaskLedger(paths).get("t-claim-alive")?.worktreeClaim?.ownerPid, "重新起进程再扫一轮，活进程的 claim 仍必须留着").toBe(alive.pid);
-		// 死进程的目录被释放后必须能重新认领（新登记带新 owner pid，不再被下一轮恢复清理误删）。
+		// Once a dead process's dir is released it must be claimable again (the new registration carries a new owner pid and is no longer swept by the next recovery).
 		rtAgain.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get("t-claim-dead") as unknown as { worktreeClaim?: object } | undefined;
 			expect(rec, "清理只该删 claim，不得删任务行").not.toBe(undefined);
@@ -278,18 +278,18 @@ it("task-model/claim-instance：同进程多实例按 ownerInstanceId 判活—�
 			return true;
 		});
 
-		// rt1 仍在运行时，rt2 的恢复不得误清 rt1 的认领，但必须清掉已注销实例的残留认领。
+		// While rt1 still runs, rt2's recovery must not clear rt1's claim, but it must clear residual claims of de-registered instances.
 		rt2.resumeTasks();
 		const during = readTaskLedger(paths);
 		expect(during.get("t-claim-rt1")?.worktreeClaim?.ownerInstanceId, `同进程活实例的认领必须保留：${JSON.stringify(during.get("t-claim-rt1"))}`).toBe(rt1.instanceId);
 		expect(!during.get("t-claim-dead-inst")?.worktreeClaim, `同进程已停机实例的残留认领必须清理：${JSON.stringify(during.get("t-claim-dead-inst"))}`).toBeTruthy();
 
-		// rt1 非暂停停机后，必须主动释放自己无 run 的认领。
+		// After rt1 shuts down while not paused it must actively release its own runless claim.
 		rt1.stop();
 		const afterStop = readTaskLedger(paths);
 		expect(!afterStop.get("t-claim-rt1")?.worktreeClaim, `实例非暂停停机时必须主动释放本实例 worktreeClaim：${JSON.stringify(afterStop.get("t-claim-rt1"))}`).toBeTruthy();
 
-		// 并发落败/join 失败调用 releaseAbandonedPending 时，若同实例仍有活 pending 占着该 taskId，不得误清其 worktreeClaim。
+		// When a lost race / failed join calls releaseAbandonedPending, a live pending of the same instance still holding that taskId must keep its worktreeClaim.
 		rt2.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			setLoose(tasks, "t-claim-rt2-live", {
 				taskId: "t-claim-rt2-live",
@@ -394,7 +394,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 		return { dir, paths };
 	};
 
-	// 场景 1：同进程内 4 条并行复审单在 pause 前产生 100k 用量，resume 后再产生 300k 并在恢复回合内全部 report(done) + finish_task。
+	// Scene 1: in one process 4 parallel review tasks burn 100k of usage before pause; after resume they burn another 300k and all report(done) + finish_task inside the recovery turn.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-same-proc");
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-same", deliverToBoss: () => {} }));
@@ -431,7 +431,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 			const t4 = await rt.createTask("alan", "复审单 f329a1");
 			const ids = [t1.taskId, t2.taskId, t3.taskId, t4.taskId];
 
-			// 暂停前 4 条同时活跃，消耗 100k / $0.20。
+			// 4 tasks active before the pause, consuming 100k / $0.20.
 			emit?.("alan", { kind: "usage", generation: 1, usage: makeUsage(100_000), cost: 0.2 });
 
 			const paused = await rt.pauseWork("临时暂停");
@@ -441,7 +441,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 			expect(resumed.ok && resumed.resumedTasks === 4, `应恢复全部 4 条复审单：${JSON.stringify(resumed)}`).toBeTruthy();
 			await resumedEntered.promise;
 
-			// 恢复后在队首回合内累计消耗到 400k / $0.80（新增 300k / $0.60），4 条陆续交卷。
+			// After resume they consume up to 400k / $0.80 inside the head-of-queue turn (+300k / $0.60) and finish one after another.
 			emit?.("alan", { kind: "usage", generation: 1, usage: makeUsage(400_000), cost: 0.8 });
 			for (const id of ids) {
 				emit?.("alan", { kind: "report", generation: 1, taskId: id, reportKind: "done", escalate: false, text: `复审完成 ${id}` });
@@ -475,7 +475,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 		}
 	}
 
-	// 场景 2：pause 期间发生 /reload 或重启（新 StewardRuntime 实例）——pause.json 必须无损恢复暂停前分摊桶并继续分摊恢复后消耗。
+	// Scene 2: /reload or a restart during pause (a new StewardRuntime instance) -- pause.json must restore the shared buckets losslessly and keep sharing post-resume consumption.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-reload");
 		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
@@ -512,7 +512,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 			rt1.stop();
 		}
 
-		// 重建全新 Runtime 模拟 /reload 或重启。
+		// Build a brand-new runtime to simulate /reload or a restart.
 		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
 		const resumedEntered = deferred<void>();
 		const allowResumedExit = deferred<void>();
@@ -530,7 +530,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 			const resumed = await rt2.resumeWork();
 			expect(resumed.ok && resumed.resumedTasks === 4, `重启后应恢复 4 条任务：${JSON.stringify(resumed)}`).toBeTruthy();
 			await resumedEntered.promise;
-			// 重启后新增 200k / $0.40（累计 400k / $0.80）。
+			// After the restart another 200k / $0.40 (400k / $0.80 cumulative).
 			emit2?.("alan", { kind: "usage", generation: 1, usage: makeUsage(400_000), cost: 0.8 });
 			for (const id of ids) {
 				emit2?.("alan", { kind: "report", generation: 1, taskId: id, reportKind: "done", escalate: false, text: `跨重载复审完成 ${id}` });
@@ -556,8 +556,8 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 		}
 	}
 
-	// 场景 3：全新进程无 pause.json，账本已有 4 条 active 复审单；此时单条新派/重激活任务启动或仅靠 usage 事件唤醒，
-	//         4 条兄弟复审单同样必须进入分摊集，不得被单条重激活任务独吞而全记 0。
+	// Scene 3: a fresh process with no pause.json while the ledger already holds 4 active review tasks; when one newly dispatched / reactivated task starts,
+	//         the 4 sibling review tasks must join the sharing set too instead of the single reactivated task swallowing it all and recording 0.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-sibling-reactivate");
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-sibling", deliverToBoss: () => {} }));
@@ -591,7 +591,7 @@ it("task-model/pause-resume-parallel-metrics：非写角色 4 条并行复审单
 				}
 				markDirty();
 			});
-			// 第 5 条新派任务进入 executeTaskBody：必须同时把 4 条存量 active 复审单纳入分摊集。
+			// The 5th newly dispatched task enters executeTaskBody: it must bring the 4 existing active review tasks into the sharing set as well.
 			const t5 = await rt.createTask("alan", "第 5 条触发任务");
 			await runEntered.promise;
 			emit?.("alan", { kind: "usage", generation: 1, usage: makeUsage(500_000), cost: 1.0 });
@@ -642,7 +642,7 @@ it("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一
 	rt.pool.insert = async () => "";
 	try {
 		const now = Date.now();
-		// 1) Boss 一次批量结单：故意把根任务 t-root 排在最前且重复传 t-sub1，应自动拓扑排序先结子单再结根单
+		// 1) One boss batch finish: put root task t-root first and repeat t-sub1, so it must topologically sort, finishing sub-tasks before the root task
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			setLoose(tasks, "t-root", {
 				taskId: "t-root",
@@ -693,7 +693,7 @@ it("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一
 		expect(rt.assignedTasks.size, `批量结单后账本应清空，实际剩余：${[...rt.assignedTasks.keys()].join(",")}`).toBe(0);
 		expect(clearedPlans.some((entry) => entry.taskId === "t-root" && entry.bossPlan === null), `批量结清含根单时应写入 bossPlan=null 快照：${JSON.stringify(clearedPlans)}`).toBeTruthy();
 
-		// 2) 部分失败不阻断：1 条待验收成功 + 1 条尚有未结子单的父任务拒 done + 1 条不存在
+		// 2) Partial failure does not block: one pending-review success + one parent with unsettled children refusing done + one missing task
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			setLoose(tasks, "t-ok", {
 				taskId: "t-ok",
@@ -739,7 +739,7 @@ it("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一
 		expect(partialRes.details?.status === "batch" && partialRes.details.succeeded === 1 && partialRes.details.failed === 2, `应精确统计 1 成功 2 失败：${JSON.stringify(partialRes.details)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-ok") && rt.assignedTasks.has("t-parent-blocked"), "成功的 t-ok 应已移除，失败的 t-parent-blocked 应保留").toBeTruthy();
 
-		// 3) 部长侧 finish_task 经 member_rpc 一次批量结清多条下属工单
+		// 3) A manager finishing multiple subordinate tasks in one batch through member_rpc
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			setLoose(tasks, "t-m1", {
 				taskId: "t-m1",
@@ -784,7 +784,7 @@ it("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一
 		expect(!mgrBatch.isError, `部长经 member_rpc 批量结单应成功：${textOf(mgrBatch)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-m1") && !rt.assignedTasks.has("t-m2"), "部长批量结单后两条下属工单均应移除").toBeTruthy();
 
-		// 4) 状态格式化兼容 taskIds
+		// 4) State formatting stays compatible with taskIds
 		const detail = describeTool("finish_task", { taskIds: ["t-m1", "t-m2"], outcome: "done" });
 		expect(detail, `describeTool 应展示批量任务号：${detail}`).toBe("finish_task t-m1、t-m2 done");
 	} finally {

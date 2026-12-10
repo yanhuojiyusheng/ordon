@@ -27,7 +27,7 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		const { paths, team } = buildSampleTeam(dir);
 		writeBoard(paths, "共享黑板：只改主题切换缓存，不改公共 API");
 
-		// 1) 部门普通成员：只见 boss + 本部门，不见外部门与 [PLAN]
+		// 1) Ordinary department member: sees boss + its own department, not other departments, not [PLAN]
 		const w1Vis = visibleTeamMembersFor(team.members.w1!, team);
 		const w1Team = [...w1Vis.peers, ...w1Vis.otherManagers].map((m) => m.name).sort();
 		expect(w1Team.join(","), `修复部成员可见团队错了：${w1Team.join(",")}`).toBe("m_fix,w1,w2");
@@ -45,7 +45,7 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		expect(!w1Idle.state.includes("老陈") && !w1Idle.state.includes("林清") && !w1Idle.state.includes("知微"), `普通部门成员不应看见外部门或直属成员：${w1Idle.state}`).toBeTruthy();
 		expect(w1Idle.state.includes("No tasks for now; you may stay idle."), `空任务应显式写明可 idle：${w1Idle.state}`).toBeTruthy();
 
-		// 2) 部门部长：见 boss + 本部门 + 其他所有部门现任部长（不含外部门普通成员与直属普通成员）
+		// 2) Department manager: sees boss + its department + every other department's sitting manager (not other departments' ordinary members, not its own direct reports)
 		const mFixVis = visibleTeamMembersFor(team.members.m_fix!, team);
 		const mFixTeam = [...mFixVis.peers, ...mFixVis.otherManagers].map((m) => m.name).sort();
 		expect(mFixTeam.join(","), `修复部部长可见团队错了：${mFixTeam.join(",")}`).toBe("m_fix,m_rev,w1,w2");
@@ -58,7 +58,7 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		});
 		expect(mFixState.state.includes("老陈") && !mFixState.state.includes("林清"), "部长应可见其他部长但不可见外部门普通成员").toBeTruthy();
 
-		// 3) 直属 boss 成员：见 boss + 其他直属同事 + 所有部门现任部长（不含各部门普通成员）
+		// 3) Member reporting to boss directly: sees boss + other direct colleagues + every department's sitting manager (no department ordinary members)
 		const d1Vis = visibleTeamMembersFor(team.members.d1!, team);
 		const d1Team = [...d1Vis.peers, ...d1Vis.otherManagers].map((m) => m.name).sort();
 		expect(d1Team.join(","), `直属成员可见团队错了：${d1Team.join(",")}`).toBe("d1,d2,m_fix,m_rev");
@@ -72,7 +72,7 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		expect(d1State.state.includes("老陈") && d1State.state.includes("老周") && d1State.state.includes("苏明"), "直属成员应看见各部长与直属同事").toBeTruthy();
 		expect(!d1State.state.includes("阿岩") && !d1State.state.includes("林清"), "直属成员不应看见部门内普通成员").toBeTruthy();
 
-		// 4) 超长任务正文落盘到 .pi/steward/tasks/<taskId>.md；active 时在 [TASKS] 截断指路，pending_review 后自动折叠为单行摘要
+		// 4) An over-long task body is persisted to .pi/steward/tasks/<taskId>.md; while active [TASKS] truncates and points there, and after pending_review it collapses to a one-line summary
 		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const hold = deferred<void>();
 		const entered = deferred<void>();
@@ -87,8 +87,8 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		const spilledPath = join(paths.root, "tasks", `${res.taskId}.md`);
 		expect(existsSync(spilledPath) && readFileSync(spilledPath, "utf8") === huge, "超长任务应完整落盘到 tasks/<taskId>.md").toBeTruthy();
 		const w1ActiveCtx = runtime.memberContextOf("w1")!.state;
-		// 指路必须指向**本团队**状态目录的真实绝对路径：隔离 checkout 里相对项目根的
-		// `.pi/steward/...` 读不到，命名团队下还会指到别的团队。
+		// The pointer must be the real absolute path of **this team's** state dir: a project-root-relative
+		// `.pi/steward/...` is unreadable inside an isolated checkout and, under a named team, would point at another team.
 		const spilledHint = taskBodyFile(paths, res.taskId);
 		expect(w1ActiveCtx.includes(`get_task({ taskId: "${res.taskId}" })`) && w1ActiveCtx.includes(`read ${spilledHint}`), `active 状态块应给出 get_task 与全文绝对路径 ${spilledHint}：${w1ActiveCtx}`).toBeTruthy();
 		hold.resolve();
@@ -116,7 +116,7 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		runtime.pool.runTask = async () => ({ status: "done", text: "已完成" });
 		runtime.pool.insert = async () => "";
 
-		// LiveContext 单块重锚验证：初始锚定 → run 内冻结 → reanchor 删老插新
+		// LiveContext single-block re-anchor: initial anchor -> frozen during the run -> reanchor deletes the old block and inserts a new one
 		const live = new LiveContext();
 		type ChatMsg = { role: "user" | "assistant"; content: string };
 		const blockOf = (m: ChatMsg | LiveMessage): string | undefined => (m as { customType?: string }).customType;
@@ -126,25 +126,25 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		expect(out1.filter((m) => blockOf(m) === "steward-context").length, "上下文中只准存在 1 个状态块").toBe(1);
 		expect(blockOf(out1.at(-1)!), "首次应锚定在最新消息尾部").toBe("steward-context");
 
-		// 同一轮工具调用期间不传 reanchor：旧位置冻结，不追尾，命中 prompt cache
+		// No reanchor during tool calls in the same turn: the old position stays frozen, nothing appended at the tail, so the prompt cache hits
 		const m2 = [...m1, msg("assistant", "reading"), msg("user", "next tool")];
 		const out2 = live.apply("w1", m2, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: false });
 		expect(out2.filter((m) => blockOf(m) === "steward-context").length, "冻结期间仍保持单块").toBe(1);
 		expect(blockOf(out2[1]!) === "steward-context" && blockOf(out2.at(-1)!) !== "steward-context", "同轮冻结应留在原锚点不追尾").toBeTruthy();
 
-		// 新任务到达 reanchor=true：删老块并在最新位置插入新块
+		// A new task arrives with reanchor=true: delete the old block and insert a new one at the latest position
 		const m3 = [...m2, msg("user", "[from boss]\nNew task t-2 (details in the latest [TASKS] state block below)")];
 		const out3 = live.apply("w1", m3, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1\n- t-2", scope: "s2", reanchor: true });
 		expect(out3.filter((m) => blockOf(m) === "steward-context").length, "重锚后旧块必须被删除，只留 1 个最新块").toBe(1);
 		expect(blockOf(out3.at(-1)!) === "steward-context" && (out3.at(-1) as LiveMessage).content.includes("t-2"), "新块必须落在最新尾部").toBeTruthy();
 
-		// boss 修改 board 自动广播给全员状态块（不强推 reanchor，由成员侧 lazyScope 搭便车或下次派活同步），无需在 create_task 里重复传 board
+		// A boss board edit is broadcast to every state block automatically (without forcing reanchor; members pick it up via lazyScope or the next dispatch), so board need not be repeated in create_task
 		runtime.writeBoard("黑板 v2：优先修 R38");
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(pushed.some((p) => p.member === "w1" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给修复部成员").toBeTruthy();
 		expect(pushed.some((p) => p.member === "m_rev" && !p.reanchor && p.state.includes("黑板 v2：优先修 R38")), "修改黑板应以非强重锚方式同步给审查部部长").toBeTruthy();
 
-		// 派活后 finish_task 移除任务并重锚为 idle 提示
+		// After dispatch, finish_task removes the task and re-anchors to the idle hint
 		const t = await runtime.createTask("w1", "修复 R38 palette 缓存");
 		await runtime.settlePending(2000);
 		expect(runtime.memberContextOf("w1")!.state.includes(t.taskId), "派活后任务应在 w1 状态块中").toBeTruthy();
@@ -165,7 +165,7 @@ it("task-model/authz：create_task / finish_task / talk 完整权限矩阵（含
 	try {
 		const { team } = buildSampleTeam(dir);
 
-		// 角色工具集检查：全角色均有 talk 与 get_task，只有 manager 有 create_task / finish_task
+		// Role tool-set check: every role has talk and get_task, only manager has create_task / finish_task
 		for (const role of ["worker", "reviewer", "planner", "manager"] as const) {
 			expect(ROLE_TOOLS[role].includes("talk"), `${role} 应拥有 talk 工具`).toBeTruthy();
 			expect(ROLE_TOOLS[role].includes("get_task"), `${role} 应拥有 get_task 工具`).toBeTruthy();
@@ -175,24 +175,24 @@ it("task-model/authz：create_task / finish_task / talk 完整权限矩阵（含
 			expect(!ROLE_TOOLS[role].includes("create_task") && !ROLE_TOOLS[role].includes("finish_task"), `${role} 不应拥有 create_task / finish_task`).toBeTruthy();
 		}
 
-		// talk 权限：boss → 全员
+		// talk permission: boss -> everyone
 		expect(authorize(team, { from: "boss", action: "talk", target: "w1" }).ok, "boss 可 talk 任意成员").toBeTruthy();
 		expect(authorize(team, { from: "boss", action: "talk", target: "d1" }).ok, "boss 可 talk 直属成员").toBeTruthy();
 
-		// talk 权限：部长 → boss + 本部门 + 其他部长；禁止外部门普通成员与直属普通成员
+		// talk permission: manager -> boss + its department + other managers; other departments' ordinary members and its own direct reports are forbidden
 		expect(authorize(team, { from: "m_rev", action: "talk", target: "boss" }).ok, "部长可 talk boss").toBeTruthy();
 		expect(authorize(team, { from: "m_rev", action: "talk", target: "r1" }).ok, "部长可 talk 本部门成员").toBeTruthy();
 		expect(authorize(team, { from: "m_rev", action: "talk", target: "m_fix" }).ok, "部长可 talk 其他部门部长").toBeTruthy();
 		expect(!authorize(team, { from: "m_rev", action: "talk", target: "w1" }).ok, "部长禁止 talk 外部门普通成员").toBeTruthy();
 
-		// talk 权限：直属 boss 成员 → boss + 所有部门现任部长 + 其他直属同事；禁止部门普通成员
+		// talk permission: a member reporting to boss directly -> boss + every department's sitting manager + other direct colleagues; department ordinary members are forbidden
 		expect(authorize(team, { from: "d1", action: "talk", target: "boss" }).ok, "直属成员可 talk boss").toBeTruthy();
 		expect(authorize(team, { from: "d1", action: "talk", target: "m_rev" }).ok, "直属成员可 talk 审查部部长").toBeTruthy();
 		expect(authorize(team, { from: "d1", action: "talk", target: "m_fix" }).ok, "直属成员可 talk 修复部部长").toBeTruthy();
 		expect(authorize(team, { from: "d1", action: "talk", target: "d2" }).ok, "直属成员可 talk 其他直属同事").toBeTruthy();
 		expect(!authorize(team, { from: "d1", action: "talk", target: "w1" }).ok, "直属成员禁止直接 talk 部门普通成员").toBeTruthy();
 
-		// talk 权限：部门普通成员 → 本部门同事 + 本部门部长；严禁 talk boss 与外部门
+		// talk permission: department ordinary member -> department colleagues + department manager; talking to boss and other departments is strictly forbidden
 		expect(authorize(team, { from: "w1", action: "talk", target: "w2" }).ok, "部门成员可 talk 本部门同事").toBeTruthy();
 		expect(authorize(team, { from: "w1", action: "talk", target: "m_fix" }).ok, "部门成员可 talk 本部门部长").toBeTruthy();
 		expect(!authorize(team, { from: "w1", action: "talk", target: "boss" }).ok, "部门成员严禁 talk boss").toBeTruthy();
@@ -200,7 +200,7 @@ it("task-model/authz：create_task / finish_task / talk 完整权限矩阵（含
 		expect(!authorize(team, { from: "w1", action: "talk", target: "m_rev" }).ok, "部门成员禁止 talk 外部门部长").toBeTruthy();
 		expect(!authorize(team, { from: "w1", action: "talk", target: "r1" }).ok, "部门成员禁止 talk 外部门普通成员").toBeTruthy();
 
-		// create_task 权限：boss → 全员；部长 → 本部门 + 其他现任部长；直属与普通成员一律拒绝
+		// create_task permission: boss -> everyone; manager -> its department + other sitting managers; direct reports and ordinary members are always refused
 		expect(authorize(team, { from: "boss", action: "create_task", target: "m_rev" }).ok, "boss 可给部长 create_task").toBeTruthy();
 		expect(authorize(team, { from: "m_rev", action: "create_task", target: "r1" }).ok, "部长可给本部门 create_task").toBeTruthy();
 		expect(authorize(team, { from: "m_rev", action: "create_task", target: "m_fix" }).ok, "部长可给其他部门现任部长 create_task").toBeTruthy();
@@ -209,7 +209,7 @@ it("task-model/authz：create_task / finish_task / talk 完整权限矩阵（含
 		expect(!authorize(team, { from: "d1", action: "create_task", target: "m_fix" }).ok, "直属成员暂时无 create_task 权限").toBeTruthy();
 		expect(!authorize(team, { from: "w1", action: "create_task", target: "w2" }).ok, "普通成员无 create_task 权限").toBeTruthy();
 
-		// finish_task 权限：boss 或派活本人可结单，其余拒绝
+		// finish_task permission: boss or the dispatcher may settle, everyone else is refused
 		expect(authorize(team, { from: "boss", action: "finish_task", assigner: "m_rev" }).ok, "boss 可结单任意任务").toBeTruthy();
 		expect(authorize(team, { from: "m_rev", action: "finish_task", assigner: "m_rev" }).ok, "派活部长可结单自己派出的任务").toBeTruthy();
 		expect(!authorize(team, { from: "m_fix", action: "finish_task", assigner: "m_rev" }).ok, "非派活部长不可结单他人派出的任务").toBeTruthy();
@@ -232,13 +232,13 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 	expect(/boss-direct members|boss 直属成员/.test(directTalk.description) && /sitting manager of a top-level department|一级部门现任部长/.test(directTalk.description), `直属 talk 描述应写明权限：${directTalk.description}`).toBeTruthy();
 	expect(deptTalk.description.includes("修复部") && /must never talk to boss directly|严禁直接 talk boss/.test(deptTalk.description), `部门成员 talk 描述应禁 talk boss：${deptTalk.description}`).toBeTruthy();
 
-	// member talk 长度与可见字符护栏
+	// member talk length and visible-character guard rails
 	const emptyMemberTalk = await callTool(deptTalk, "mt1", { target: "m_fix", text: "\u200b\u200d" });
 	expect(emptyMemberTalk.isError && talkEmitted.length === 0, "member talk 纯零宽字符必须拦截").toBeTruthy();
 	const longMemberTalk = await callTool(deptTalk, "mt2", { target: "m_fix", text: "长".repeat(401) });
 	expect(longMemberTalk.isError && talkEmitted.length === 0, "member talk 超过 400 字必须拦截").toBeTruthy();
 
-	// 部门普通 worker 越级 report 校验
+	// Escalated report validation for a department ordinary worker
 	const emitted: ReportEvent[] = [];
 	const workerReport = createReportTool(1, "worker", "修复部", (ev: RackEvent) => { emitted.push(ev as ReportEvent); return true; });
 	const refused1 = await callTool(workerReport, "c1", { text: "小问题", kind: "blocker", to: "boss" });
@@ -248,7 +248,7 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 	const okEsc = await callTool(workerReport, "c3", { text: "数据损坏风险", kind: "blocker", to: "boss", severity: "critical", reason: "部长失联且可能丢数据" });
 	expect(!okEsc.isError && emitted.length === 1 && emitted[0]!.escalate === true && emitted[0]!.severity === "critical", "critical+reason 越级应放行").toBeTruthy();
 
-	// runtime 投递：放行到 boss 并抄送本部门在岗部长 + boss talk 门禁/信号/错误分态
+	// Runtime delivery: allowed to boss with a copy to the on-duty department manager + boss talk gate/signal/error states
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-esc-"));
 	try {
 		buildSampleTeam(dir);
@@ -268,13 +268,13 @@ it("task-model/tool-docs：角色差异化 talk/report 描述与 worker 极端�
 		expect(bossMsgs.some((m) => m.includes("数据损坏风险") && m.includes("部长失联且可能丢数据")), `boss 应收到紧急越级上报：${JSON.stringify(bossMsgs)}`).toBeTruthy();
 		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("[cc") && m.text.includes("数据损坏风险")), `本部门部长应收到抄送：${JSON.stringify(memberMsgs)}`).toBeTruthy();
 
-		// 部长侧 handleMemberReworkTask 桥接透传 taskId：传不存在的 taskId 应被拦截并回复给部长
+		// The manager-side handleMemberReworkTask bridge passes taskId through: a non-existent taskId must be intercepted and answered to the manager
 		memberMsgs.length = 0;
 		handler("m_fix", { kind: "rework_task", requestId: "req-m-rework", generation: 1, taskId: "t-missing-mgr", text: "补改一处" });
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `部长 rework_task 的不存在 taskId 应透传并拦截：${JSON.stringify(memberMsgs)}`).toBeTruthy();
 
-		// boss talk：空团队首建期 blocked、自发自收 blocked、超长 blocked、取消信号 blocked、投递异常 error
+		// boss talk: blocked during the empty-team bootstrap, blocked for self-send, blocked when too long, blocked for a cancel signal, error on a delivery exception
 		const emptyDir = mkdtempSync(join(tmpdir(), "steward-talk-empty-"));
 		const emptyRt: TestRuntime = rtOf(new StewardRuntime({ cwd: emptyDir, deliverToBoss: () => {} }));
 		emptyRt.setTask("空团队首建期");
@@ -339,11 +339,11 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		runtime.start();
 		const handler = runtime.pool.eventHandlers[0]!;
 
-		// 1) boss 给审查部部长老陈建任务 t1（老陈进入 running/wait 状态，占住首单执行）
+		// 1) boss creates task t1 for the review department manager Lao Chen (Lao Chen goes into running/wait, occupying the head-of-queue slot)
 		const t1 = await runtime.createTask("m_rev", "审查主题切换问题并协调修复");
 		await new Promise((resolve) => setImmediate(resolve));
 
-		// 2) 老陈跨部门给修复部部长老周 create_task (R38)
+		// 2) Lao Chen cross-department create_task for the fix department manager Lao Zhou (R38)
 		handler("m_rev", {
 			kind: "delegate",
 			requestId: "create_task-1",
@@ -356,8 +356,8 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		expect(fixTasks.length === 1 && fixTasks[0]!.assigner === "m_rev", `修复部部长应收到老陈派出的任务：${JSON.stringify(fixTasks)}`).toBeTruthy();
 		const t2Id = fixTasks[0]!.taskId;
 
-		// 3) AB-BA 防死锁：老周也在 running 时，老周再反向给正在 running 的老陈 create_task
-		// 非写角色并行激活，绝不堵死在串行 taskQueues 上！
+		// 3) AB-BA deadlock prevention: with Lao Zhou also running, Lao Zhou create_tasks back to the running Lao Chen
+		// Non-writing roles activate in parallel, never wedged on the serial taskQueues!
 		handler("m_fix", {
 			kind: "delegate",
 			requestId: "create_task-2",
@@ -370,7 +370,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		expect(revTasks.length, `审查部部长作为非写角色应同时激活两条任务而非阻塞排队，实际：${revTasks.length}`).toBe(2);
 		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`New task ${revTasks[1]!.taskId}`)), `并行新任务应立刻通过 insert 唤醒老陈：${JSON.stringify(inserted)}`).toBeTruthy();
 
-		// 4) 老周通过 report(kind="done", taskId=t2Id) 提交验收：精准路由给老陈（不越级进 boss！）
+		// 4) Lao Zhou submits for review via report(kind="done", taskId=t2Id): routed precisely to Lao Chen (never escalated to boss!)
 		handler("m_fix", {
 			kind: "report",
 			generation: 1,
@@ -384,7 +384,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`[report/done from 老周] (task ${t2Id})`) && m.text.includes(`finish_task({ taskId: "${t2Id}" })`)), `老陈应收到带 finish_task 提示的交卷报告：${JSON.stringify(inserted)}`).toBeTruthy();
 		expect(runtime.memberContextOf("m_fix")!.state.includes("pending_review"), "交卷后老周状态块该任务应标为 pending_review").toBeTruthy();
 
-		// 5) 老陈先用 rework_task 打回修改（不结单、立刻唤醒老周）
+		// 5) Lao Chen first sends it back with rework_task (no settle, wakes Lao Zhou at once)
 		handler("m_rev", {
 			kind: "rework_task",
 			requestId: "rework-1",
@@ -396,7 +396,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		expect(inserted.some((m) => m.name === "m_fix" && m.text.includes("[rework from 老陈]") && m.text.includes("暗色模式切换断言")), `老陈 rework_task 应立即送达老周：${JSON.stringify(inserted)}`).toBeTruthy();
 		expect(runtime.assignedTasksOf("m_fix").some((t) => t.taskId === t2Id && t.state === "active"), "rework_task 打回应保留任务并重激活为 active").toBeTruthy();
 
-		// 6) 老陈确认无误，调用 finish_task 结单 t2Id → 从老周状态块删除并重锚为 idle
+		// 6) Lao Chen confirms it and calls finish_task t2Id -> removed from Lao Zhou's state block and re-anchored to idle
 		handler("m_rev", {
 			kind: "finish_task",
 			requestId: "finish_task-1",
@@ -411,7 +411,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		expect(said.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `老周应收到静默结单通知（pool.say 不唤醒空跑）：${JSON.stringify(said)}`).toBeTruthy();
 		expect(!inserted.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `done 结单通知不得通过 pool.insert 唤醒成员：${JSON.stringify(inserted)}`).toBeTruthy();
 
-		// 清理在途 mock 任务
+		// Clean up the in-flight mock task
 		expect(t1.taskId, "t1 有效").toBeTruthy();
 		holdRev.resolve();
 		holdFix.resolve();
@@ -449,7 +449,7 @@ it("task-model/redact：失败回合的 lastReportText 落盘前必须脱敏（�
 	buildSampleTeam(dir);
 	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const bearer = "ghp_abcdefghij1234567890";
-	// 失败结局的 error 从宿主侧一路流向账本：这里直接把未脱敏报错喂给执行管道，验证落盘兜底。
+	// A failing outcome's error flows from the host into the ledger: feed an unmasked error straight into the execution pipeline to verify the on-disk fallback.
 	rt.pool.runTask = async () => ({ status: "failed", text: "", error: `上游 401: Authorization: Bearer ${bearer}` });
 	rt.pool.insert = async () => "";
 	try {

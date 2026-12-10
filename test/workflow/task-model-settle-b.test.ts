@@ -39,7 +39,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 		started.push(rt);
 		return rt;
 	};
-	// 在回合里提交 report(done)：账本写下 reportedDone + lastReportText，正式交付就此确证。
+	// Submit report(done) inside the turn: the ledger writes reportedDone + lastReportText, which confirms the formal delivery.
 	const deliverDone = (rt: TestRuntime, task: { taskId: string }, text: string) =>
 		new Promise<void>((resolve) => {
 			rt.pool.eventHandlers[0]?.("w1", { kind: "report", generation: 1, escalate: false, taskId: task.taskId, reportKind: "done", text });
@@ -47,7 +47,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 		});
 
 	try {
-		// ---- ① 等待验收的取消：正式交付正文必须逐字留在 `## Result` ----
+		// ---- (1) Cancelling a pending review: the formal delivery body must stay verbatim in `## Result` ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
@@ -80,7 +80,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			rmSync(dir, { recursive: true, force: true });
 		}
 
-		// ---- ② 非正式取消：从没交过正文就不能拿验收/取消标记冒充正式结果 ----
+		// ---- (2) Informal cancel: never having submitted a body, a review/cancel marker must not impersonate a formal result ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
@@ -97,7 +97,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			await rt.settlePending(2000);
 			const rec = rt.assignedTasks.get(task.taskId);
 			expect(!rec?.lastReportText, `② 前置：账本不得有正式交付正文：${JSON.stringify(rec)}`).toBeTruthy();
-			// 让取消真的走到覆盖写：磁盘上没有旧报告时 `finishTask` 必须写一份，`## Result` 才可观测。
+			// Make the cancel really reach the overwrite: with no old report on disk `finishTask` must write one for `## Result` to be observable.
 			rmSync(task.reportPath, { force: true });
 			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled" });
 			expect(cancelled.ok, `② 取消应成功：${JSON.stringify(cancelled)}`).toBeTruthy();
@@ -110,7 +110,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			rmSync(dir, { recursive: true, force: true });
 		}
 
-		// ---- ③ 已落盘兼容：报告已存在且正文正确，取消的覆盖写不得替换正文 ----
+		// ---- (3) On-disk compatibility: the report already exists with the right body, so the cancel overwrite must not replace it ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
@@ -134,7 +134,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			await opened;
 			await deliverDone(rt, task, DELIVERY);
 			expect(rt.assignedTasks.get(task.taskId)?.reportedDone, "③ 前置：回合里应已提交正式交付").toBe(true);
-			// 模拟「报告已落盘且正文正确」：磁盘上先有正文。
+			// Simulate "the report is already on disk with the right body": put the body there first.
 			mkdirSync(join(stewardPaths(dir).reports), { recursive: true });
 			const seeded = ["# 预置报告", "", "## Result", "", DELIVERY, ""].join("\n");
 			writeFileSync(task.reportPath, seeded, "utf8");
@@ -151,7 +151,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			rmSync(dir, { recursive: true, force: true });
 		}
 
-		// ---- ④ 普通 done 验收不回归：正文 + `[验收结单 · …]` 尾注的原有形态 ----
+		// ---- (4) A normal done review does not regress: the original shape of body + `[review settle ...]` footnote ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
@@ -178,7 +178,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			rmSync(dir, { recursive: true, force: true });
 		}
 
-		// ---- ⑤ 无正式交付的普通验收：兜底串不变 ----
+		// ---- (5) A normal review without a formal delivery: the fallback string is unchanged ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
@@ -194,7 +194,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			gate.resolve();
 			await rt.settlePending(2000);
 			expect(!rt.assignedTasks.get(task.taskId)?.lastReportText, "⑤ 前置：账本不得有正式交付正文").toBeTruthy();
-			// 磁盘上没有旧报告时 `finishTask` 才写兜底报告，兜底串才可观测。
+			// `finishTask` writes the fallback report only when no old report exists on disk, which is when the fallback string is observable.
 			rmSync(task.reportPath, { force: true });
 			const accepted = await rt.finishTask("boss", task.taskId, { outcome: "done" });
 			expect(accepted.ok, `⑤ 验收应成功：${JSON.stringify(accepted)}`).toBeTruthy();
@@ -205,12 +205,12 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			rmSync(dir, { recursive: true, force: true });
 		}
 
-		// ---- ⑥ 未交卷、但账本里留着失败文案的取消：`delivery` 只有「正式交付正文」才算，
-		//       失败文案不是交付物，取消不该把 `失败：…` 抬成 `## Result` 冒充结果；诊断留在 `## Warnings`。 ----
+		// ---- (6) Cancelling an unsubmitted task that still has failure text in the ledger: `delivery` only counts a formal delivery body,
+		//        failure text is not a deliverable, so a cancel must not promote `failed: ...` into `## Result` posing as a result; the diagnostic stays in `## Warnings`. ----
 		{
 			const dir = freshDir();
 			const rt = mk(dir);
-			// 用真回合抛错造账本：`settleTaskOutcome` 的失败分支写 `lastReportText = "失败：boom"`，`reportedDone` 保持非 true。
+			// Use a real failing turn to build the ledger: `settleTaskOutcome`'s failure branch writes `lastReportText = "failed: boom"` while `reportedDone` stays non-true.
 			rt.pool.runTask = async () => ({ status: "failed", text: "", error: "boom" });
 			const task = await rt.createTask("w1", "改 release 脚本");
 			await rt.settlePending(2000);
@@ -223,12 +223,12 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			console.log(`[⑥ 取消后 ## Result] ${JSON.stringify(resultSection(body))}`);
 			console.log(`[⑥ ## Warnings] ${JSON.stringify(warningsSection(body))}`);
 			console.log(`[⑥ status 行] ${body.split("\n").find((line) => line.startsWith("- status:"))}`);
-			// 判据是「正式交付标志」而不是文案前缀：`reportedDone` 非 true 时失败文案不进 `## Result`，
-			// 普通 failed 回合不许伪造正文；取消诊断走 `## Warnings`。
+			// The criterion is the "formal delivery flag", not the text prefix: with `reportedDone` non-true the failure text stays out of `## Result`,
+			// a normal failed turn must not fabricate a body, and the cancel diagnostic goes to `## Warnings`.
 			expect(resultSection(body), `⑥ 未正式交卷的失败文案不得冒充正文，## Result 应为失败诊断，实际 ${JSON.stringify(resultSection(body))}`).toBe("error: cancelled");
 			expect(!resultSection(body).includes("失败：boom"), "⑥ 取消不得把失败文案抬进 ## Result").toBeTruthy();
 			expect(!warningsSection(body).includes("失败：boom"), `⑥ ## Warnings 也不该出现交付/失败正文：${JSON.stringify(warningsSection(body))}`).toBeTruthy();
-			// 无 delivery 时 `renderReport` 走旧的 `error:` 单段形态：取消原因写在 `## Result` 里，`## Warnings` 不出现。
+			// Without delivery `renderReport` takes the old single-section `error:` shape: the cancel reason sits in `## Result` and `## Warnings` does not appear.
 			expect(warningsSection(body), `⑥ 未传 delivery 时不得新增 Warnings 段：${JSON.stringify(warningsSection(body))}`).toBe("");
 			rt.stop();
 			rmSync(dir, { recursive: true, force: true });
@@ -238,7 +238,7 @@ it("task-model/cancel-keeps-delivery：finishTask(cancelled) 不得抹掉已确�
 			try {
 				rt.stop();
 			} catch {
-				/* 已停过 */
+				/* already stopped */
 			}
 		}
 	}

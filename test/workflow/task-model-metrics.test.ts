@@ -16,7 +16,7 @@ it("TaskStore：统一 tasks.json (v2) 合并迁移旧 assigned-tasks.json + v1 
 	const dir = mkdtempSync(join(tmpdir(), "steward-taskstore-migrate-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		// 模拟旧版双账本：v1 tasks.json 存有 t-run 的在途快照，assigned-tasks.json 存有 t-run + 已结算待验收的 t-review。
+		// Simulate the old dual ledger: v1 tasks.json holds t-run's in-flight snapshot, assigned-tasks.json holds t-run + the settled pending-review t-review.
 		writeFileSync(
 			paths.tasks,
 			`${JSON.stringify({
@@ -71,7 +71,7 @@ it("TaskStore：统一 tasks.json (v2) 合并迁移旧 assigned-tasks.json + v1 
 		const unfinished = readTasks(paths);
 		expect(unfinished.length === 1 && unfinished[0]?.taskId === "t-run", `readTasks 应只返回未结算的在途快照：${JSON.stringify(unfinished)}`).toBeTruthy();
 
-		// 原子写入 v2 并验证旧 assigned-tasks.json 被清理、之后即使有残留旧文件也不覆盖 v2 状态。
+		// Write v2 atomically and verify the old assigned-tasks.json is cleaned up, and that a leftover old file never overwrites v2 state afterwards.
 		writeTaskLedger(paths, merged);
 		expect(!existsSync(paths.assignedTasks), "写入 v2 后应自动删除旧 assigned-tasks.json").toBeTruthy();
 		const parsed = JSON.parse(readFileSync(paths.tasks, "utf8"));
@@ -86,7 +86,7 @@ it("TaskStore：统一 tasks.json (v2) 合并迁移旧 assigned-tasks.json + v1 
 				markDirty();
 			}
 		});
-		// 即使人工放回一份过时的旧 assigned-tasks.json，v2 统一账本也不允许被覆盖退回。
+		// Even when someone puts a stale assigned-tasks.json back by hand, the unified v2 ledger must not be overwritten and rolled back.
 		writeFileSync(
 			paths.assignedTasks,
 			JSON.stringify({ version: 1, tasks: [{ taskId: "t-review", target: "w2", assigner: "m1", assignerLabel: "老周", text: "旧", state: "active", reportPath: "x", createdAt: 1 }] }),
@@ -141,14 +141,14 @@ it("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done
 				return { status: "done", text: "t1 首轮完成" };
 			}
 			if (phase === "t1-rework") {
-				// 模拟成员在被 talk 重开的 t1 回合末尾调用 wait，挂起在 waiting 态。
+				// Simulate the member calling wait at the end of the t1 turn reopened by talk, so it suspends in the waiting state.
 				rt.tracker.observe(name, { kind: "waiting" });
 				reworkWaiting.resolve();
 				await reworkHold.promise;
 				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 				return { status: "done", text: "t1 返工结束" };
 			}
-			// t2 正规出队运行：记录收到的派活提示词并累计真实 Token 与费用。
+			// t2 dequeues normally: record the dispatch prompt it received and accumulate real tokens and cost.
 			t2Prompts.push(prompt);
 			currentUsage = { input: 150_000, output: 12_000, cacheRead: 600_000, cacheWrite: 0, total: 762_000 };
 			currentCost = 0.17;
@@ -156,12 +156,12 @@ it("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done
 			return { status: "done", text: "t2 编码与验证完成" };
 		};
 
-		// 1) t1 首轮在隔离 worktree 完成进入 pending_review。
+		// 1) t1's first turn completes in an isolated worktree and enters pending_review.
 		const t1 = await rt.createTask("w1", "修复 TUI 视图", undefined, undefined, { isolate: true });
 		await rt.settlePending(3000);
 		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "t1 应进入 pending_review").toBe("pending_review");
 
-		// 2) Boss 带单号 talk 重开 t1，w1 进入 waiting 挂起；10 秒内 Boss 派新单 t2（进入排队）。
+		// 2) Boss reopens t1 with a talk carrying the taskId, w1 suspends into waiting; within 10 seconds boss dispatches a new task t2 (it queues).
 		phase = "t1-rework";
 		const talkRes = await rt.reworkTask("boss", t1.taskId, "导出补丁路径");
 		expect(talkRes.ok, `reworkTask 重开 t1 应成功：${JSON.stringify(talkRes)}`).toBeTruthy();
@@ -171,8 +171,8 @@ it("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done
 		const t2 = await rt.createTask("w1", "修复 host.ts spawn 失败", undefined, undefined, { isolate: true });
 		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state, "t2 应先排在 t1 后面").toBe("queued");
 
-		// 3) Boss 调 finish_task(t1, done)：必须主动结束 t1 挂起的 wait，绝不用 pool.insert 唤醒僵尸回合；
-		//    t2 随即正规出队切进自己的独立 worktree 并完整记录真实 Token/Cost/worktree=true 指标。
+		// 3) Boss calls finish_task(t1, done): it must actively end t1's suspended wait, never wake a zombie turn with pool.insert;
+		//    t2 then dequeues normally into its own isolated worktree and records real Token/Cost/worktree=true metrics in full.
 		phase = "t2-run";
 		const fin1 = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "t1 补丁已验收" });
 		expect(fin1.ok, `finishTask(t1, done) 应成功：${JSON.stringify(fin1)}`).toBeTruthy();
@@ -191,7 +191,7 @@ it("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done
 				(t2Metrics[0]?.usage.total ?? 0) === 679_000 &&
 				Math.abs((t2Metrics[0]?.cost ?? 0) - 0.12) < 1e-6, `t2 必须完整记录真实 Token/Cost/worktree 指标而非 0-token 假指标：${JSON.stringify(t2Metrics[0])}`).toBeTruthy();
 
-		// 4) 兜底防线：若某条排队中的非返工新单 t3 在出队前已被成员提前 report(done)，出队时绝不再空转或写入 0-token 假指标。
+		// 4) Backstop: if a queued non-rework task t3 was already report(done)'d by the member before dequeueing, dequeueing must not spin or write 0-token fake metrics.
 		const holdBlock = deferred<void>();
 		const blockEntered = deferred<void>();
 		let t3Ran = false;
@@ -234,7 +234,7 @@ it("task-model/finish-wait-dequeue-metrics：前单在 wait 时 finish_task(done
 it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂多单（先后 report 或主单提前结单）双侧均记真实增量且总和守恒", async () => {
 	const { ZERO_USAGE } = __load3;
 	const { readTaskMetrics } = __load2;
-	// A) B 先于 A 调用 report(done) 被从 pending 摘除，再由上级分别 finish_task：B 不得记 0，A+B 总量守恒。
+	// A) B reports done and is removed from pending before A, then the supervisor finish_tasks each: B must not record 0 and the A+B total is conserved.
 	const dir1 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-1-"));
 	try {
 		const { paths } = buildSampleTeam(dir1);
@@ -248,12 +248,12 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 		rt.pool.say = async () => {};
 		rt.usageOf = () => ({ usage: { ...usage }, cost });
 		rt.pool.runTask = async () => {
-			// A 单独跑阶段：+100_000
+			// A runs alone: +100_000
 			usage = { input: 20_000, output: 5_000, cacheRead: 79_200, cacheWrite: 0, total: 104_200 };
 			cost = 0.11;
 			enteredA.resolve();
 			await allowFinishA.promise;
-			// A 结回前（仅 A 仍在 active）：在累计 304_200 基础上再增 +40_000 → 344_200
+			// Before A settles (only A still active): +40_000 on the 304_200 total -> 344_200
 			usage = { input: 68_000, output: 17_000, cacheRead: 259_200, cacheWrite: 0, total: 344_200 };
 			cost = 0.39;
 			return { status: "done", text: "A 完工" };
@@ -263,7 +263,7 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 
 		const tA = await rt.createTask("m_fix", "主单 A");
 		await enteredA.promise;
-		// B 并行加入时，前 100_000 独占归 A；随后两人共跑增加 200_000。
+		// When B joins in parallel the first 100_000 belongs to A alone; the two then add 200_000 together.
 		const tB = await rt.createTask("m_fix", "并发单 B");
 		usage = { input: 60_000, output: 15_000, cacheRead: 229_200, cacheWrite: 0, total: 304_200 };
 		cost = 0.35;
@@ -287,7 +287,7 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 		rmSync(dir1, { recursive: true, force: true });
 	}
 
-	// B) 主单 A 被提前 finish_task 结单后，B 仍在原共享回合内续跑消耗（类似林修 a657+aeda），后续消耗必须 100% 归入 B。
+	// B) After the main task A is finish_task'd early, B keeps consuming inside the same shared turn (like Lin Xiu a657+aeda), and the later usage must go 100% to B.
 	const dir2 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-2-"));
 	try {
 		const { paths } = buildSampleTeam(dir2);
@@ -305,7 +305,7 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 			cost = 0.05;
 			enteredA.resolve();
 			await allowFinishBAfterA.promise;
-			// A 已提前 finish_task，此时只剩 B 在 active：+180_000 必须全部归 B！
+			// A was already finish_task'd, so only B is active: the full +180_000 must go to B!
 			usage = { input: 50_000, output: 10_000, cacheRead: 270_000, cacheWrite: 0, total: 330_000 };
 			cost = 0.33;
 			return { status: "done", text: "回合收尾" };
@@ -316,7 +316,7 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 		const tA = await rt.createTask("m_fix", "主单 A");
 		await enteredA.promise;
 		const tB = await rt.createTask("m_fix", "并发单 B");
-		// 重叠期新增 100_000 -> A/B 各 50_000（此时 A 累计 100_000，B 累计 50_000）
+		// 100_000 added during the overlap -> 50_000 each to A/B (A at 100_000, B at 50_000)
 		usage = { input: 30_000, output: 6_000, cacheRead: 114_000, cacheWrite: 0, total: 150_000 };
 		cost = 0.15;
 		await rt.finishTask("boss", tA.taskId, { outcome: "done", summary: "A 先结单" });
@@ -343,7 +343,7 @@ it("task-model/concurrent-nonwrite-metrics-conservation：非写角色并行挂�
 it("task-model/worker-queued-early-finish-and-report-metrics：写者带排队单提前 finish_task 强制退场，未退场时偷跑交卷也能捕获真实用量（修陈砚 5761 归零）", async () => {
 	const { ZERO_USAGE } = __load3;
 	const { readTaskMetrics } = __load2;
-	// 场景 1：worker 已 report(done) t1 并处在 running，t2 正在排队时上级 finish_task(t1, done) → 立即 abort 释放旧回合，t2 正规跑并记账。
+	// Scene 1: worker already report(done)'d t1 and is running while t2 queues, then the supervisor calls finish_task(t1, done) -> abort the old turn at once, t2 runs normally and gets accounted.
 	const dir1 = initGitRepo("steward-worker-finish-running-");
 	try {
 		const { paths } = buildSampleTeam(dir1);
@@ -390,7 +390,7 @@ it("task-model/worker-queued-early-finish-and-report-metrics：写者带排队�
 		await new Promise((r) => setImmediate(r));
 		const t2 = await rt.createTask("w1", "排队单 5761", undefined, undefined, { isolate: true });
 
-		// w1 此时仍为 running（非 waiting），finish_task(t1, done) 仍须立即退场以放出排队单 t2。
+		// w1 is still running (not waiting) here, and finish_task(t1, done) must still exit at once so the queued task t2 can be released.
 		expect(rt.tracker.get("w1")?.state, "前置：w1 应处于 running 状态").toBe("running");
 		const fin1 = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "4799 验收" });
 		expect(fin1.ok && abortCalls === 1, `写者已 report(done) 且有排队单时 finish_task 应中止旧回合：abortCalls=${abortCalls}`).toBeTruthy();
@@ -405,8 +405,8 @@ it("task-model/worker-queued-early-finish-and-report-metrics：写者带排队�
 		rmSync(dir1, { recursive: true, force: true });
 	}
 
-	// 场景 2：成员在 t1 report(done) 后、退出前直接跑完了排队的 t2 并调用 report(done, t2)，
-	//         t2 出队走早退分支时仍须把真实 500k 增量记进 metrics.jsonl（不再写 0）。
+	// Scene 2: after report(done) on t1 the member finished the queued t2 and called report(done, t2) before exiting,
+	//         so t2's early-exit dequeue path must still record the real 500k increment into metrics.jsonl (no more 0).
 	const dir2 = mkdtempSync(join(tmpdir(), "steward-worker-steal-queue-"));
 	try {
 		const { paths } = buildSampleTeam(dir2);
@@ -439,7 +439,7 @@ it("task-model/worker-queued-early-finish-and-report-metrics：写者带排队�
 		emit?.("w1", { kind: "report", generation: 1, taskId: t1.taskId, reportKind: "done", escalate: false, text: "4799 交付" });
 		await new Promise((r) => setImmediate(r));
 
-		// 此时还在 t1 回合里：成员在 t1 交卷后多耗 500k 把 t2 做完并交卷。
+		// Still inside the t1 turn: after submitting t1 the member burns another 500k to finish t2 and submits it.
 		usage = { input: 140_000, output: 15_000, cacheRead: 545_000, cacheWrite: 0, total: 700_000 };
 		cost = 0.45;
 		emit?.("w1", { kind: "report", generation: 1, taskId: t2.taskId, reportKind: "done", escalate: false, text: "5761 提前交付" });

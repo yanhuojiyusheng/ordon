@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 
 it("task-model/模型桩资源失败：listen 与两处写入失败均退出、无残留、环境还原", async () => {
 	const saved = process.env.PI_CODING_AGENT_DIR;
-	// 本用例独占父目录：只检查自己创建的临时目录，异进程并行的同名前缀不会造成假红/掩盖泄漏。
+	// This case owns its parent dir: it only inspects temp dirs it created, so same-prefix dirs from parallel processes cannot cause false red or hide a leak.
 	const parentDir = mkdtempSync(join(tmpdir(), "steward-stub-resource-"));
 	const blocker = createServer(() => {});
 	await new Promise<void>((resolve) => {
@@ -46,9 +46,9 @@ it("task-model/模型桩资源失败：listen 与两处写入失败均退出、�
 	rmSync(parentDir, { recursive: true, force: true });
 });
 
-// 超时重试重复投递：rack 成员 RPC 的同一操作在重投后只能落盘/投递一次。三层共用同一入口
-// `handleMemberRpc`：同 requestId 回放已完成回执；换号但同形的重试并到仍在执行的第一次；
-// 第一次完成后再来的同形调用是真新请求，必须照常执行。
+// Duplicate delivery on timeout retry: one operation of a rack member RPC may persist/deliver only once. All three layers share one entry
+// `handleMemberRpc`: the same requestId replays the finished receipt; a retry with a new id but the same shape joins the still-running first one;
+// a same-shape call arriving after the first finished is a genuinely new request and must run as usual.
 it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模型凭据）", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
 	const gate = deferred<void>();
@@ -58,8 +58,8 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 		buildSampleTeam(dir);
 		runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} }));
 		const inserted: Array<Parameters<TestRuntime["pool"]["insert"]>> = [];
-		// 只验证 RPC 去重层：用假 insert 卡住投递即可，不 spawn 真成员会话。
-		// 旧码把真池塞进这个顶层块，无模型凭据时整域中止且不打印汇总。
+		// Only the RPC dedupe layer: block delivery with a fake insert, without spawning a real member session.
+		// The old code put the real pool inside this top-level block, so without model credentials the whole domain aborted and no summary was printed.
 		runtime.pool.insert = (...args) => {
 			inserted.push(args);
 			return gateOpen ? Promise.resolve("") : gate.promise.then(() => "");
@@ -69,7 +69,7 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 			for (let i = 0; i < 8; i += 1) await Promise.resolve();
 		};
 
-		// A) 同 requestId 的重复 note：第二次必须回放第一次回执，笔记只追加一次（不重复落盘）。
+		// A) Duplicate note with the same requestId: the second must replay the first receipt and the note is appended only once (no duplicate write).
 		const notePayload = { kind: "note", requestId: "note-dup-1", generation: 1, target: "w1", text: "同号重复笔记只能落一次" } as unknown as MemberRpcPayload;
 		const noteFirst = await runtime.handleMemberRpc("m_fix", notePayload);
 		expect(noteFirst.ok, `首条 note 应成功：${noteFirst.text}`).toBeTruthy();
@@ -78,7 +78,7 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 		const noteBody = readFileSync(notePath, "utf8");
 		expect(noteBody.split("同号重复笔记只能落一次").length - 1, `同 requestId 重投不得重复落盘：${noteBody}`).toBe(1);
 
-		// B) 换号同形 talk：第一次仍挂在投递闸门上时第二路到达，两路都必须拿到同一份成功回执，成员只收到一次。
+		// B) Same-shape talk under a new id: the second arrives while the first is still on the delivery gate, both must get the same success receipt and the member receives it once.
 		const talkPayload = { kind: "talk", target: "w1", text: "换号重试只投递一次" };
 		const talkFirst = runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-1" } as unknown as MemberRpcPayload);
 		await flush();
@@ -92,13 +92,13 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 		expect(second.text, `在途合并应回放同一回执：${first.text} / ${second.text}`).toBe(first.text);
 		expect(inserted.length, `同形在途重试只能投递一次：${inserted.length}`).toBe(1);
 
-		// C) 第一次完成之后再来的同形请求是真新请求：必须照常执行，不能被缓存吞掉。
+		// C) A same-shape request after the first finished is genuinely new: it must run as usual and not be swallowed by the cache.
 		const talkThird = await runtime.handleMemberRpc("m_fix", { ...talkPayload, requestId: "talk-3" } as unknown as MemberRpcPayload);
 		expect(talkThird.ok, `完成后同形新请求应正常执行：${talkThird.text}`).toBeTruthy();
 		expect(inserted.length, `完成后同形新请求必须再次投递：${inserted.length}`).toBe(2);
 		expect(String(inserted[1]?.[1]).includes("换号重试只投递一次"), `第二次投递应带原始文本：${String(inserted[1]?.[1])}`).toBeTruthy();
 
-		// D) 不同代次/失效成员仍走原有校验，不能被去重缓存绕过。
+		// D) Other generations / invalid members still go through the original validation and cannot bypass it via the dedupe cache.
 		const liveGen = runtime!.reload().members.m_fix?.generation ?? 1;
 		const stale = await runtime.handleMemberRpc("m_fix", { ...notePayload, generation: liveGen + 99 } as unknown as MemberRpcPayload);
 		expect(!stale.ok && stale.text.includes("generation is stale"), `代次不符必须拒绝：${stale.text}`).toBeTruthy();
@@ -111,7 +111,7 @@ it("task-model/rpc-dedupe：重投不重复落盘/投递（假池，不依赖模
 	}
 });
 
-// 真池覆盖：成员 rack 走本地模型桩（隔离 agentDir），不依赖本机真实凭据，也不因无关 *_API_KEY 假红。
+// Real-pool coverage: the member rack uses a local model stub (isolated agentDir), so it needs no real credentials and never false-reds on an unrelated *_API_KEY.
 it("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（本地模型桩）", async () => {
 	await withStubModelAgentDir(async (_agentDir, requests) => {
 		const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
@@ -148,8 +148,8 @@ it("task-model/rpc-dedupe-real-pool：真池上换号重试只投递一次（本
 			expect(talkThird.ok, `真池完成后同形新请求应正常执行：${talkThird.text}`).toBeTruthy();
 			expect(inserted.length, `真池完成后同形新请求必须再次投递：${inserted.length}`).toBe(2);
 			expect(String(inserted[1]?.[1]).includes("换号重试只投递一次"), `真池第二次投递应带原始文本：${String(inserted[1]?.[1])}`).toBeTruthy();
-			// 桩必须真收到模型请求，才证明覆盖走的是完整 rack 会话，而不是被内层短路。
-			// insert 只保证消息进了 rack 队列，模型回合异步启动，因此有界等一小会再断言。
+			// The stub must really receive a model request, which proves the coverage runs a full rack session instead of being short-circuited inside.
+			// insert only guarantees the message reached the rack queue and the model turn starts asynchronously, so wait a bounded moment before asserting.
 			const waitStartedAt = Date.now();
 			while (requests.length === 0 && Date.now() - waitStartedAt < 15_000) {
 				await new Promise((resolve) => setTimeout(resolve, 20));
@@ -177,7 +177,7 @@ it("task-model/delegate-empty-hire：空 hire 数组不得静默退回建单", a
 		};
 		const before = rt.assignedTasksOf("w1").length;
 
-		// 旧码红证：hire 空数组 + target + task 沿 `event.hire?.length` 判空落到建单分支，静默建单。
+		// Old-code red proof: hire with an empty array + target + task falls through the `event.hire?.length` emptiness check into the create-task branch and silently creates a task.
 		const rpcReply = await rt.handleMemberRpc("m_fix", {
 			kind: "delegate",
 			requestId: "hire-empty-rpc",
@@ -210,7 +210,7 @@ it("task-model/project-lock-unwritable：锁目录不可写时报可读错误", 
 	const { ProjectBusyError, acquireProjectLock } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-lock-ro-"));
 	try {
-		// a) 目录已存在但不可写：DatabaseSync 打开失败（旧码抛原始 SQLite 文本）。
+		// a) The dir exists but is not writable: DatabaseSync fails to open (the old code threw raw SQLite text).
 		const locks = join(dir, "locks");
 		mkdirSync(locks, { recursive: true });
 		chmodSync(locks, 0o555);
@@ -228,7 +228,7 @@ it("task-model/project-lock-unwritable：锁目录不可写时报可读错误", 
 		expect(sqliteErr.message.includes("lock file") && sqliteErr.message.includes("not permitted"), `应说明锁目录不可写或无权限：${sqliteErr.message}`).toBeTruthy();
 		expect(!(sqliteError instanceof ProjectBusyError), `权限问题不得误报为进程占用：${sqliteErr.message}`).toBeTruthy();
 
-		// b) 目录都建不出来（父目录不可写）：mkdirSync 的 EACCES 同样必须转可读错误。
+		// b) The dir cannot even be created (parent not writable): mkdirSync's EACCES must be turned into a readable error too.
 		const readonlyParent = join(dir, "readonly-parent");
 		mkdirSync(readonlyParent, { recursive: true });
 		chmodSync(readonlyParent, 0o555);
@@ -248,9 +248,9 @@ it("task-model/project-lock-unwritable：锁目录不可写时报可读错误", 
 	}
 });
 
-// 缺陷③：卡死提醒的「可投递性（部长在岗）」检查必须先于 emit，且 insert 抛错不得再往交接簿
-// 补一份同文（`insert` 已落地却抛错时，旧实现 `.catch(() => queueHandover(...))` 会让同一条回执
-// 在补任/重启回放时被投第二次）。
+// Defect 3: the "deliverability (manager on duty)" check of the stuck reminder must come before emit, and an insert throw must not go back to the handover
+// ledger with the same text (with `insert` already persisted but throwing, the old `.catch(() => queueHandover(...))` let the same receipt
+// be delivered a second time on backfill / restart replay).
 it("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后抛错不再补落交接（重启不二次投递）", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-stuck-route-"));
 	try {
@@ -268,7 +268,7 @@ it("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后
 		runtime.pool.insert = async () => "";
 		runtime.start();
 		const task = await runtime.createTask("w1", "修一处缓存，卡住要告警", "m_fix");
-		// 模拟「会话已落地但管道先断」：insert 先记录再抛错 —— 这正是旧实现重复投递的前提。
+		// Simulate "the session landed but the pipe broke first": insert records and then throws -- exactly the premise of the old duplicate delivery.
 		runtime.pool.insert = async (name, text) => {
 			landed.push({ name, text });
 			throw new Error("rack pipe broken after land");
@@ -293,9 +293,9 @@ it("task-model/f7-stuck-route：卡死提醒先投递后 emit，insert 落地后
 });
 
 /**
- * 建一个「report(done) 已登记、回合还没收尾」的现场：runTask 卡在闸门上，成员交卷后
- * 记账桶在 `reported` 里，而 `settleDeliveredReport` 永远不会先跑（只有放闸才会跑，
- * 且那时账本已被停活清掉、只能早退）。用来钉死 fire/stop 不得把这一轮用量静默丢掉。
+ * Build a scene where "report(done) is registered but the turn has not wrapped up": runTask is stuck on the gate, the member already
+ * reported and its accounting bucket sits in `reported`, while `settleDeliveredReport` never runs first (it only runs after the gate opens,
+ * and by then the ledger is dropped and it can only bail early). This pins down that fire/stop must not silently discard this turn's usage.
  */
 async function makeReportedDoneHold(tag: string) {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
@@ -313,7 +313,7 @@ async function makeReportedDoneHold(tag: string) {
 	rt.pool.say = async () => {};
 	rt.usageOf = () => ({ usage: { ...usage }, cost });
 	rt.pool.runTask = async () => {
-		// 本轮真实用量：只有交卷后才可能有增量，停活前的桶里必须已经记着它。
+		// This turn's real usage: an increment is only possible after submission, so the bucket must already hold it before the stop.
 		usage = { input: 900, output: 300, cacheRead: 2100, cacheWrite: 0, total: 3300 };
 		cost = 0.042;
 		entered.resolve();

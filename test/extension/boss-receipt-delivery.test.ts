@@ -28,7 +28,7 @@ it("M5：回执走追加（不触发模型）；答复切片只认 user 轮", as
 	expect(sayCase.length, "找不到 say 命令的实现").toBeGreaterThan(0);
 	expect(!sayCase.includes("sendUserMessage"), "say 还在用 sendUserMessage（会启动新一轮，M5 复发）").toBeTruthy();
 	expect(sayCase.includes("appendCustomMessageEntry"), "say 应当用 appendCustomMessageEntry 只追加不进循环").toBeTruthy();
-	// 答复切片必须只认真正的用户消息。
+	// The reply slice must only recognise real user messages.
 	expect(/isUserTurn|role === "user"/.test(rackSource), "drainAnswers 没有按 user 轮切片").toBeTruthy();
 	expect(!sayCase.includes("source: \"extension\""), "不该靠 source 字段猜（rack 里没有这个概念）").toBeTruthy();
 	const { withNotes } = runtimeModule;
@@ -87,7 +87,7 @@ it("M11：被拒的派活结论里不出现「已派给」", async () => {
 		deliverToBoss: () => {},
 		onChange: () => {},
 	});
-	// 主管想派给它管不到的部门成员（越权）→ 结论必须是拒绝，不能是「已派给」。
+	// A supervisor tries to dispatch to a member of a department it does not control (out of bounds) -> the verdict must be a refusal, never "dispatched to".
 	runtime.pool.insert = async (name, text) => {
 		toManager.push({ name, text });
 		return "";
@@ -301,7 +301,7 @@ it("共享事实：成员完工自动沉淀事实并在后续派活注入，开�
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
 		expect(w2State.includes("[FACTS]") && w2State.includes("[阿一 · t-fact-1]") && w2State.includes("verifyToken"), `后续成员状态块应自动带上共享事实：${w2State}`).toBeTruthy();
 
-		// 条数与闭合标签保护
+		// Entry-count and closing-tag protection
 		const many = Array.from({ length: 8 }, (_, idx) => ({
 			taskId: `t-${idx}`,
 			member: "w1",
@@ -315,7 +315,7 @@ it("共享事实：成员完工自动沉淀事实并在后续派活注入，开�
 		expect(!formatted.includes("t-0") && !formatted.includes("t-6") && formatted.includes("t-7"), `应仅保留最近条目并排除自身：${formatted}`).toBeTruthy();
 		expect(!formatted.includes("</steward-facts>"), `应中和闭合标签防止提前闭合：${formatted}`).toBeTruthy();
 
-		// 开启全新任务时清空旧任务共享事实
+		// Starting a brand-new task clears the previous task's shared facts
 		runtime.setTask("开启第二项任务");
 		expect(readFacts(paths).length, "setTask 开启新任务应清空旧任务的共享事实").toBe(0);
 		await runtime.executeTask("t-fact-3", "w2", "新任务步骤", join(paths.reports, "t-fact-3.md"));
@@ -358,28 +358,28 @@ it("去重注入：成员连续接活对未变黑板/笔记/事实使用轻量�
 			return { status: "done", text: "结论：已完成一轮改动" };
 		};
 
-		// 第 1 次派活：触发消息精简，board/notes 由动态状态块 [STEWARD ACTIVE] 承载。
+		// 1st dispatch: message slimming is triggered, board/notes are carried by the dynamic state block [STEWARD ACTIVE].
 		await runtime.executeTask("t-d1", "w1", "步骤 1", join(paths.reports, "t-d1.md"));
 		expect((sent[0] ?? "").includes("New task t-d1") && !(sent[0] ?? "").includes("黑板第一版"), `派活触发消息应保持精简：${sent[0]}`).toBeTruthy();
 		const state1 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state1.includes("黑板第一版：保持兼容") && state1.includes("笔记第一版：别动导出名"), `状态块应注入完整黑板与笔记：${state1}`).toBeTruthy();
 
-		// 第 2 次派活：t-d1 写入的新 fact 自动进入状态块 [FACTS]。
+		// 2nd dispatch: the new fact written by t-d1 enters the state block [FACTS] automatically.
 		await runtime.executeTask("t-d2", "w1", "步骤 2", join(paths.reports, "t-d2.md"));
 		const state2 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state2.includes("[FACTS]") && state2.includes("t-d1"), `新增事实应进入状态块 [FACTS]：${state2}`).toBeTruthy();
 
-		// 第 3 次派活：board 改动后动态状态块自动读取最新 board，无需在任务正文里重复夹带。
+		// 3rd dispatch: after a board change the dynamic state block reads the latest board, so it need not be repeated inside the task body.
 		writeFileSync(paths.board, "黑板第二版：新增限制", "utf8");
 		failNext = true;
 		await runtime.executeTask("t-d3", "w1", "步骤 3", join(paths.reports, "t-d3.md"));
 		expect(pushedContexts.some((c) => c.state.includes("黑板第二版：新增限制")), "黑板变更后状态块应同步最新黑板").toBeTruthy();
 
-		// 第 4 次派活：依然保持最新黑板。
+		// 4th dispatch: still carries the latest board.
 		await runtime.executeTask("t-d4", "w1", "步骤 4", join(paths.reports, "t-d4.md"));
 		expect(runtime.memberContextOf("w1")?.state ?? "".includes("黑板第二版：新增限制"), "后续状态块持续读取最新黑板").toBeTruthy();
 
-		// 纯函数直测：composeMemberContext 的去重占位与换代重注逻辑仍可用。
+		// Direct pure-function test: composeMemberContext's dedupe placeholder and generation re-injection logic still work.
 		const first = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 A", generation: 1 });
 		const second = composeMemberContext({ board: "B1", notes: "N1", facts: "F1", task: "任务 B", generation: 1, previous: first.next });
 		expect(second.text.includes(BOARD_UNCHANGED_MARKER) && second.text.includes(NOTES_UNCHANGED_MARKER), `未变黑板/笔记应使用轻量占位：${second.text}`).toBeTruthy();
@@ -425,12 +425,12 @@ it("共享事实：从 git 实测采集 worktree 与主目录真实改动文件�
 			return { status: "done", text: "收到" };
 		};
 
-		// 主目录单人写任务：自动采集到 git 实测改动文件 src/feature.ts。
+		// Single-writer task in the main dir: the git-measured changed file src/feature.ts is collected automatically.
 		await runtime.executeTask("t-git-main", "w1", "新增功能文件", join(paths.reports, "t-git-main.md"));
 		const mainFact = readFacts(paths).find((f) => f.taskId === "t-git-main");
 		expect(mainFact?.touchedFiles?.includes("src/feature.ts"), `主目录任务应记录真实改动文件：${JSON.stringify(mainFact)}`).toBeTruthy();
 
-		// 后续派活给 w2 时，成员动态状态块 [FACTS] 应直接带出改动文件清单。
+		// When the next task goes to w2, the member state block [FACTS] should carry the changed-file list directly.
 		await runtime.executeTask("t-git-next", "w2", "写测试", join(paths.reports, "t-git-next.md"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
 		expect(w2State.includes("Changed files: src/feature.ts"), `共享事实应向后续成员状态块注入改动文件清单：${w2State}`).toBeTruthy();
@@ -471,7 +471,7 @@ it("防静默丢历史：facts.json 损坏先备份再写，handover.json 损坏
 		const paths = stewardPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 
-		// 1. facts.json 损坏：readFacts 抛出；recordFact 隔离备份 .corrupt-* 后再写入，绝不静默销毁。
+		// 1. facts.json is corrupt: readFacts throws; recordFact backs it up to .corrupt-* and then writes, never silently destroying it.
 		writeFileSync(paths.facts, "{broken json", "utf8");
 		let factsThrew = false;
 		try { readFacts(paths); } catch { factsThrew = true; }
@@ -490,7 +490,7 @@ it("防静默丢历史：facts.json 损坏先备份再写，handover.json 损坏
 		expect(readFileSync(join(paths.root, mustIndex(backups, 0, "损坏备份")), "utf8"), "备份文件应保留原损坏内容").toBe("{broken json");
 		expect(readFacts(paths).length === 1 && readFacts(paths)[0]?.taskId === "t-new", "备份后新事实应正常写入").toBeTruthy();
 
-		// 2. handover.json 损坏：loadHandover 与 push 均抛错，绝不拿空簿覆盖原文件。
+		// 2. handover.json is corrupt: loadHandover and push both throw, never overwriting the original file with an empty ledger.
 		const hFile = handoverFile(paths);
 		writeFileSync(hFile, "{corrupt handover", "utf8");
 		let handoverLoadThrew = false;
@@ -501,7 +501,7 @@ it("防静默丢历史：facts.json 损坏先备份再写，handover.json 损坏
 		expect(handoverPushThrew, "损坏的 handover.json 调用 push 应抛错拒绝覆盖").toBeTruthy();
 		expect(readFileSync(hFile, "utf8"), "handover.json 原文件不得被静默覆写").toBe("{corrupt handover");
 
-		// 3. metrics.jsonl 非 ENOENT 读错误（如路径被目录占用）应抛出而非静默返回空。
+		// 3. A non-ENOENT read error on metrics.jsonl (e.g. the path is occupied by a directory) must throw instead of silently returning empty.
 		mkdirSync(paths.metrics, { recursive: true });
 		let metricsThrew = false;
 		try { readTaskMetrics(paths); } catch { metricsThrew = true; }
