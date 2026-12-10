@@ -22,7 +22,7 @@ it("handleRackCrash：原本 idle 且无在途工单的成员不标 dead，只�
 			{ name: "yan", codename: "阿岩", role: "worker" },
 		]);
 		runtime.start();
-		// 老陈已完成任务处于 idle；阿岩正在跑任务
+		// Lao Chen has finished its task and is idle; A-yan is running a task
 		runtime.tracker.finish("chen", undefined, true);
 		runtime.tracker.begin("yan", "t-yan-active");
 
@@ -55,10 +55,10 @@ it("resumeWork 与 resumeTasks：将无在途工单的崩溃遗留 interrupted �
 	}
 
 	const now = Date.now();
-	// 伪造崩溃重启前的遗留状态：
-	// - 老陈：无任何工单，状态为 interrupted
-	// - 小陆：仅有一条已交卷 pending_review 工单（不算在途），状态为 interrupted
-	// - 阿岩：有一条 active 在途工单（未绑定 sessionId），状态为 interrupted
+	// Forge the leftover state from before a crash restart:
+	// - Lao Chen: no tasks at all, state interrupted
+	// - Xiao Lu: only one submitted pending_review task (not in flight), state interrupted
+	// - A-yan: one active in-flight task (no sessionId bound), state interrupted
 	setStatus(paths, { name: "chen", state: "interrupted", lastEventAt: now - 60_000, note: "上一轮中断（进程重启，无法对账）" });
 	setStatus(paths, { name: "lu", state: "interrupted", lastEventAt: now - 60_000, note: "上一轮中断（进程重启，无法对账）" });
 	setStatus(paths, { name: "yan", state: "interrupted", taskId: "t-yan-run", lastEventAt: now - 60_000, note: "上一轮中断（进程重启，无法对账）" });
@@ -101,7 +101,7 @@ it("resumeWork 与 resumeTasks：将无在途工单的崩溃遗留 interrupted �
 	const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		rt2.start();
-		// 1) 无暂停任务早退路径的 resumeWork：老陈与小陆（无在途工单）应复位为 idle 且清空旧中断文案；阿岩仍有 active 工单保持 interrupted
+		// 1) resumeWork via the no-paused-task early-exit path: Lao Chen and Xiao Lu (no in-flight tasks) should reset to idle and clear the old interrupted copy; A-yan still has an active task and stays interrupted
 		const res = await rt2.resumeWork();
 		expect(res.ok).toBe(true);
 		expect(res.message).toContain("reset 2 leftover interrupted member(s) with no in-flight task back to idle");
@@ -117,7 +117,7 @@ it("resumeWork 与 resumeTasks：将无在途工单的崩溃遗留 interrupted �
 		expect(rt2.tracker.get("yan")?.state).toBe("interrupted");
 		expect(rt2.tracker.get("yan")?.note).toBe("上一轮中断（进程重启，无法对账）");
 
-		// 2) resumeTasks 自动恢复路径：若老陈再次落成无任务遗留 interrupted，调用 resumeTasks 也应复位为 idle
+		// 2) The resumeTasks auto-recovery path: if Lao Chen falls back into the task-less interrupted leftover again, calling resumeTasks should reset it to idle as well
 		setStatus(paths, { name: "chen", state: "interrupted", lastEventAt: now, note: "上一轮中断（进程重启，无法对账）" });
 		rt2.tracker.drop("chen");
 		rt2.tracker.hydrate();

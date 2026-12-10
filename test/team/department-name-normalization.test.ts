@@ -7,9 +7,9 @@ import { ensureDirs, loadTeam } from "../../src/team/team.js";
 import { stewardPaths } from "../../src/project/paths.js";
 
 /**
- * 部门名归一化：`departmentOf()` 会 trim 成员侧的 department，
- * 部门名若原样留空格，`departmentBy()` 的全等匹配就会失配
- * （部长被 alignDepartments 清空、成员挂空部门、上报直落 boss）。
+ * Department-name normalization: `departmentOf()` trims the member-side department,
+ * but if a department name keeps its extra spaces, `departmentBy()`'s exact-match lookup misses
+ * (the manager is cleared by alignDepartments, members land in an empty department, and reports go straight to boss).
  */
 const dirs: string[] = [];
 afterEach(() => {

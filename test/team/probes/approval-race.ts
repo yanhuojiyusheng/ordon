@@ -1,9 +1,9 @@
 /**
- * `approval` 跨进程探针剧本（由 `approval.test.ts` 经 `spawnProbe` 拉起）：
- * 在子进程顶层先给 `fs.renameSync` 打门闸（写 `ready` 后等 `release`），
- * 再把 `workflow/runtime.ts` 动态加载进来去写审批文件 —— 用来验证跨进程写盘串行。
+ * `approval` cross-process probe script (started by `approval.test.ts` through `spawnProbe`):
+ * at the child's top level `fs.renameSync` is gated first (write `ready` then wait for `release`),
+ * and only then is `workflow/runtime.ts` loaded dynamically to write the approval file — used to verify cross-process write serialization.
  *
- * 用法：approval-race.ts <cwd> <ready> <release> <submit|reject|approve>
+ * Usage: approval-race.ts <cwd> <ready> <release> <submit|reject|approve>
  */
 import fs from "node:fs";
 import { basename } from "node:path";

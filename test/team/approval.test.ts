@@ -23,8 +23,8 @@ import {
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// 首次组队审批的三条行为（契约：重启后可处理、拒绝后继续拦截、批准入册后放行）。
-/** 有界等待子进程写出 `ready`（12s 上限，与旧 runner 的 waitForChildFile 一致）。 */
+// Three behaviours of the first-time teaming approval (contract: processable after a restart, still blocking after a rejection, released once the hire is approved).
+/** Bounded wait for the child process to write `ready` (12s cap, matching the old runner's waitForChildFile). */
 async function waitForFile(path: string, child: ChildProcess): Promise<void> {
 	const deadline = Date.now() + 12_000;
 	while (Date.now() < deadline) {
@@ -35,7 +35,7 @@ async function waitForFile(path: string, child: ChildProcess): Promise<void> {
 	throw new Error(`等待子进程写 ${path} 超时`);
 }
 
-/** 本文件其余用例自带 `try/finally`；这两条漏了，登记后由 `afterEach` 兜底删除。 */
+/** The rest of this file's cases bring their own `try/finally`; these two miss it, so `afterEach` deletes them after registering. */
 const leftoverDirs: string[] = [];
 const trackTemp = (dir: string): string => {
 	leftoverDirs.push(dir);
@@ -84,7 +84,7 @@ it("审批：首批申请落盘，重启后仍然待处理", async () => {
 	const pending = first.pendingApproval()!;
 	expect(pending && pending.first && pending.id === shownId, "Esc 应保留已打开的首批申请").toBeTruthy();
 	expect(pending.members.length === 1 && pending.members[0]!.name === "a1", "申请要带着完整名单").toBeTruthy();
-	// 真的写到磁盘上了（重启只认文件）
+	// Really written to disk (a restart trusts files only)
 	expect(existsSync(paths.approval), `申请应落盘到 ${paths.approval}`).toBeTruthy();
 	const raw = JSON.parse(readFileSync(paths.approval, "utf8"));
 	expect(raw.status, `落盘状态应是 pending，实际 ${raw.status}`).toBe("pending");
@@ -177,7 +177,7 @@ it("审批：无 version 的旧申请按姓名+入职时间收敛，成员字段
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const asked = await runtime.hire([{ name: "legacy1", codename: "阿一", role: "worker", department: "docs" }]);
 	expect(!asked.ok && runtime.pendingApproval(), "首批应先进入待审批").toBeTruthy();
-	// 模拟升级前的旧申请：没有 version，也没有 hireRequestId；成员已入册，但 codename/role/部门后来被改过。
+	// Simulate a pre-upgrade old request: no version and no hireRequestId; the member is already on the roster, but codename/role/department were changed later.
 	const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 	delete legacy.version;
 	const team = loadTeam(paths);
@@ -204,13 +204,13 @@ it("审批：旧申请对账不把同名成员在新批次重新入册误判为�
 	let restarted;
 	try {
 		await runtime.hire([{ name: "rehire", codename: "阿复", role: "worker", department: "docs" }]);
-		// 升级前的旧申请：没有 version；名册里同名成员是在别处（新批次）重新入册的。
+		// A pre-upgrade old request: no version; the member with the same name in the roster was re-registered elsewhere (in a new batch).
 		const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 		delete legacy.version;
 		expect(legacy.status, "前置：应先将本批落成待审批申请").toBe("pending");
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "rehire", codename: "阿别", role: "worker", department: "quality" }]);
-		// 新代码批准时都会写批次号：入职时间已晚于本申请，但批次号是别处的。
+		// The new code always writes a batch number when approving: the join time is later than this request, but the batch number belongs elsewhere.
 		team.members.rehire!.hireRequestId = "hire-other-batch";
 		saveTeam(paths, team);
 		writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
@@ -234,7 +234,7 @@ it("审批：别的实例改过审批文件，本实例读盘就能看到；缺�
 	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const asked = await a.hire([{ name: "w1", codename: "阿岩", role: "worker" }]);
 	expect(asked.ok, "首批应落申请而不是直接入册").toBe(false);
-	// 手工把审批文件改成 approved（模拟另一个实例/用户自己批准）：旧实现只看内存缓存会一直卡住。
+	// Hand-edit the approval file to approved (simulating another instance or the user approving it): the old implementation only read the in-memory cache and hung forever.
 	const file = JSON.parse(readFileSync(paths.approval, "utf8"));
 	file.status = "approved";
 	file.decidedAt = Date.now();
@@ -242,7 +242,7 @@ it("审批：别的实例改过审批文件，本实例读盘就能看到；缺�
 	const b = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	expect(b.pendingApproval(), "磁盘已批准，本实例不该还认为有待处理申请").toBe(undefined);
 	expect(!/待批申请会自动打开审批框/.test(b.firstBatchBlock() ?? ""), "已批准后不应再提示待批审批框（但花名册仍空时继续要求入册）").toBeTruthy();
-	// 落盘的申请里没有 department 时，批准走的是「直属 boss」，不能被 general 整批拒掉。
+	// When the persisted request has no department, approving falls back to "directly under boss" and must not be rejected wholesale by general.
 	const bare = JSON.parse(readFileSync(paths.approval, "utf8"));
 	for (const member of bare.members) delete member.department;
 	bare.status = "pending";
@@ -300,7 +300,7 @@ it("审批：拒绝后继续拦截实施与派活，团队保持为空", async (
 	await runtime.hire([{ name: "a1", codename: "阿一", role: "worker", department: "docs" }]);
 	expect(runtime.pendingApproval(), "应当有等批准的申请").toBeTruthy();
 
-	// 等审批期间：改文件、派活、收尾都要被拦（只读调研才放行）。
+	// While awaiting approval: file edits, dispatches and wrap-ups are all blocked (only read-only research is let through).
 	const blocked = runtime.blockedFromEditing() ?? "";
 	expect(/user approval/i.test(blocked), `等审批时应拦改文件并说明原因：${blocked}`).toBeTruthy();
 	expect(/team is not formed|first members/i.test(blocked) || /等用户批准/.test(blocked), `拦截文案要指向组队审批：${blocked}`).toBeTruthy();
@@ -315,7 +315,7 @@ it("审批：拒绝后继续拦截实施与派活，团队保持为空", async (
 	}
 	expect(!talked, "团队为空时派活不该成功").toBeTruthy();
 
-	// 用户拒绝：终态，继续拦。
+	// The user rejects: a terminal state, still blocking.
 	const rejected = runtime.rejectHire("这版编制不合适");
 	expect(rejected.ok, `应当能拒绝，实际：${rejected.message}`).toBeTruthy();
 	expect(runtime.pendingApproval(), "拒绝后不该再有待处理申请").toBe(undefined);
@@ -341,16 +341,16 @@ it("审批：批准入册后 boss 可以亲自执行计划里的任何环节", a
 	const approved = await runtime.approveHire();
 	expect(approved.ok, `批准应成功：${approved.message}`).toBeTruthy();
 	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "界面刷新不能覆盖本次批准终态").toBe("approved");
-	// 模拟花名册已经写入、审批终态还没来得及写入就退出。
+	// Simulate exiting right after the roster was written but before the approval terminal state was written.
 	writeFileSync(paths.approval, JSON.stringify(request));
 	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	expect(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved" && restarted.lastRequest.first, "从已入册的首批恢复批准终态和首批标记").toBeTruthy();
 	restarted.stop();
-	// 入册之后：写文件不再被拦，也不再亮「没计划就自己动手」的提醒。
+	// After registration: file writes are no longer blocked, and the "acting without a plan" reminder no longer lights up.
 	expect(runtime.blockedFromEditing(), `批准后改文件应当放行：${runtime.blockedFromEditing()}`).toBe(undefined);
 	expect(!runtime.shouldWarnSelfEdit(), "计划已确认，自干不该再亮 selfEdit 警示").toBeTruthy();
 	expect(runtime.canEditFiles(), "批准后 boss 应当能亲自执行").toBeTruthy();
-	// 重复批准：不重复入册、不抛错。
+	// Approving twice: no duplicate registration and no throw.
 	const twice = await runtime.approveHire();
 	expect(!twice.ok, "没有待处理申请时重复批准应被温和拒绝").toBeTruthy();
 	expect(Object.keys(runtime.team.members).length, "重复批准不该重复入册").toBe(1);

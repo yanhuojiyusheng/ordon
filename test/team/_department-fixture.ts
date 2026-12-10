@@ -31,7 +31,7 @@ export type { AssignedTaskRecord };
 import { freshProject } from "../helpers/fixture.js";
 import { fixtureTeam, hireApproved } from "../helpers/team-factory.js";
 
-/** 用例里手工记录的回调事件/回执（字段按各用例实际读取的键放宽，只补类型不改断言）。 */
+/** Callback events/receipts recorded by hand in cases (field types are relaxed to the keys each case actually reads; only types, never assertions). */
 export type LoggedEvent = {
 	kind?: string;
 	requestId?: string;
@@ -55,9 +55,9 @@ export type LoggedEvent = {
 	urgent?: string;
 	delivery?: string;
 };
-/** 成员身份（bindRole 的第 4 个实参，用例只读这几个键）。 */
+/** Member identity (bindRole's 4th argument; cases read only these keys). */
 export type MemberIdentity = { codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string };
-/** runtime 的内部件在 TS 里标成 private，但用例按旧行为直接驱动它们：只放宽结构类型，不改行为。 */
+/** The runtime's internals are marked private in TS, but cases drive them directly as the old behaviour did: only the structural type is relaxed, never behaviour. */
 export type RuntimeInternals = {
 	delivery: {
 		replyToManager: (actor: Member | undefined, text: string) => Promise<void> | void;
@@ -82,7 +82,7 @@ export type RuntimeInternals = {
 		intercept(who: string, item: Record<string, unknown>): void;
 		has(who: string): boolean;
 	};
-	/** 用例既装桩也直接驱动这几个槽位（bindRole 的原始实现会被包一层再放回去）。 */
+	/** Cases both stub and directly drive these slots (bindRole's original implementation is wrapped and put back). */
 	pool: {
 		eventHandlers: Array<(member: string, event: Record<string, unknown>) => void>;
 		bindRole: (member: string, role: string, prompt?: string, identity?: MemberIdentity) => unknown;
@@ -112,36 +112,36 @@ export type RuntimeInternals = {
 	};
 };
 export const inner = (runtime: unknown): RuntimeInternals => runtime as unknown as RuntimeInternals;
-/** 工具调用的最小结果形状（断言只读 isError/details/content）。 */
+/** The minimal result shape of a tool call (assertions read only isError/details/content). */
 export type ToolCallResult = { isError?: boolean; details?: Record<string, unknown>; content?: unknown };
-/** 工具 execute 真实签名带 5 个位置参数（id/params/signal/onUpdate/ctx）；用例只关心前两个。 */
+/** The tool's real execute signature takes 5 positional arguments (id/params/signal/onUpdate/ctx); cases only care about the first two. */
 export const runTool = <T = ToolCallResult,>(
 	tool: unknown,
 	id: string,
 	params: unknown,
 	...extra: unknown[]
 ): Promise<T> => (tool as { execute: (...args: unknown[]) => Promise<T> }).execute(id, params, extra[0], extra[1], extra[2]);
-/** 取判定结果的失败原因（旧写法直接读 `.reason`，这里补 union 收窄）。 */
+/** Take the failure reason of a verdict (the old code read `.reason` directly; this adds union narrowing). */
 export const reasonOf = (result: { ok: boolean; reason?: string }): string => result.reason ?? "";
-/** 取判定结果的回执文案（旧写法直接读 `.message`）。 */
+/** Take a verdict's receipt copy (the old code read `.message` directly). */
 export const msgOf = (result: { ok: boolean; message?: string }): string => result.message ?? "";
-/** 取工具结果的文本内容（content 条目可能是图片块）。 */
+/** Take the text content of a tool result (a content entry may be an image block). */
 export const textOf = (result: { content?: unknown }): string =>
 	((result.content ?? []) as Array<{ text?: string }>).map((item) => item.text ?? "").join("");
 export const must = <T,>(value: T | undefined, message: string): T => {
 	if (value === undefined) throw new Error(message);
 	return value;
 };
-/** 按部门名取部门索引（旧用 `.departments.find(...)`，这里补齐可能为空的类型）。 */
-/** 按位置取部门索引（旧写法 `team.departments[0]`，这里补下标可能为空的类型）。 */
+/** Get the department index by department name (the old code used `.departments.find(...)`; this types the possible emptiness). */
+/** Get the department index by position (the old code used `team.departments[0]`; this types the possible missing index). */
 export const deptAt = (team: Team, index: number): Department => must(team.departments[index], `缺少第 ${index} 个部门`);
-/** 按部门名取部门索引（旧写法 `.departments.find(...)`，这里补可能为空的类型）。 */
+/** Get the department index by department name (the old code used `.departments.find(...)`; this types the possible emptiness). */
 export const findDept = (team: Team, name: string): Department => {
 	const dept = team.departments.find((item) => item.name === name);
 	if (!dept) throw new Error(`花名册里没有部门 ${name}`);
 	return dept;
 };
-/** 按成员名取花名册条目（旧用 `memberOf(team, "x")`，这里补齐下标可能为空的类型）。 */
+/** Get the roster entry by member name (the old code used `memberOf(team, "x")`; this types the possible missing index). */
 export const memberOf = (team: Team, name: string): Member => {
 	const member = team.members[name];
 	if (!member) throw new Error(`花名册里没有成员 ${name}`);

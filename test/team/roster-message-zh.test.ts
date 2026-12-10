@@ -7,7 +7,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { stripMessageZh } from "../../src/workflow/message-zh.ts";
 
-/** 回执 = 英文单语（可含中文人名/部门名等数据）+ messageZh 逐字中文原文。 */
+/** Receipt = English only (may embed data such as Chinese person/department names) plus messageZh, the verbatim Chinese original. */
 function expectBilingual(
 	result: { message: string; messageZh?: string },
 	enPrefix: string,
@@ -51,7 +51,7 @@ it("批3：建部/调人/任免/整部门暂离/召回回执走英文单语，me
 		expect(recalled.ok, `召回应成功：${recalled.message}`).toBe(true);
 		expectBilingual(recalled, "Recalled ", "已召回 ");
 
-		// 模型可见路径：剥离后不得残留 messageZh，且英文回执原样保留。
+		// Model-visible path: after stripping, no messageZh may remain, and the English receipt is kept as is.
 		const seenByModel = stripMessageZh(created as { messageZh?: string }) as Record<string, unknown>;
 		expect("messageZh" in seenByModel, "模型侧不得看到 messageZh").toBe(false);
 		expect(seenByModel.message, "英文回执不得被改动").toBe(created.message);

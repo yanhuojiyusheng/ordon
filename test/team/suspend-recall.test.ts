@@ -33,8 +33,8 @@ it("暂离：解雇会停活、归档现场并给出归档路径与召回窗口"
 	runtime.pool.abort = async (name) => {
 		aborts.push(name);
 	};
-	// 假装手上还有一条活（归档要把它写进去）。
-	runtime.pool.runTask = async () => new Promise(() => {}); // 挂住：模拟运行中被停
+	// Pretend there is still one open task in hand (the archive writes it down).
+	runtime.pool.runTask = async () => new Promise(() => {}); // Hang it: simulate being suspended while running
 	void runtime.talk("w1", "把 README 改完");
 	await new Promise((r) => setTimeout(r, 20));
 	const result = await runtime.fire(["w1"]);
@@ -48,7 +48,7 @@ it("暂离：解雇会停活、归档现场并给出归档路径与召回窗口"
 	expect(text.includes("Recall deadline"), "归档要写召回截止时间").toBeTruthy();
 	expect(text.includes("把 README 改完"), `归档要记下当时手上的活：${text.slice(0, 400)}`).toBeTruthy();
 	expect(readFileSync(archivePath!, "utf8").includes(paths.sessions.split("/").pop()!), "归档要记会话文件").toBeTruthy();
-	// 暂离记录留着，可以召回。
+	// The temporary-leave record is kept, so recall is possible.
 	expect(runtime.recalls().some((r) => r.name === "w1"), "暂离记录应可查").toBeTruthy();
 	const recall = await runtime.recall("w1");
 	expect(recall.ok, recall.message).toBeTruthy();
@@ -68,19 +68,19 @@ it("暂离：30 分钟窗口按实际时间算，逾期自动离职且召回被�
 	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const member = team.members.w1!;
-	// 暂离记录是「人已经离开花名册」之后的事：先真解雇，再记窗口。
+	// A temporary-leave record comes after "the person has left the roster": really fire first, then record the window.
 	fireMembers(team, paths, ["w1"]);
 	saveTeam(paths, team);
 	const entry = teamModule.addRecall(team, member!, "fire", { now: 1_000_000, windowMs: 30 * 60 * 1000 });
 	expect(entry.deadline, "截止点 = 暂离时刻 + 30 分钟").toBe(1_000_000 + 30 * 60 * 1000);
-	// 25 分钟时还能召回。
+	// Recall still works at 25 minutes.
 	expect(teamModule.recallsOf(team, 1_000_000 + 25 * 60 * 1000).length, "窗口内应可召回").toBe(1);
-	// 31 分钟时过期：自动离职。
+	// Expired at 31 minutes: leaves automatically.
 	const expired = teamModule.expireRecalls(team, 1_000_000 + 31 * 60 * 1000);
 	expect(expired.length === 1 && expired[0]!.name === "w1", "逾期应被清出暂离表").toBeTruthy();
 	expect(teamModule.recallsOf(team, 1_000_000 + 31 * 60 * 1000).length, "过期后不可召回").toBe(0);
 	expect(!team.members.w1, "逾期的人不该回到花名册").toBeTruthy();
-	// 落盘再读：窗口与截止点跨重启保留（换一个人来测，w1 已过期归档）。
+	// Persist then read back: the window and deadline survive a restart (a different person is used to test since w1 is already archived as expired).
 	hireMembers(team, paths, [{ name: "w2", codename: "阿二", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const w2 = loadTeam(paths).members.w2!;
@@ -91,7 +91,7 @@ it("暂离：30 分钟窗口按实际时间算，逾期自动离职且召回被�
 	expect(reloaded.recalls!.length, "暂离表要落盘").toBe(1);
 	expect(reloaded.recalls![0]!.name, "盘上应是 w2").toBe("w2");
 	expect(reloaded.recalls![0]!.deadline, "截止点要原样保存").toBe(2_000_000 + 30 * 60 * 1000);
-	// 已过期的 w1 不该被合并写带回来。
+	// The expired w1 must not be brought back by the merge write.
 	expect(!reloaded.recalls!.some((r) => r.name === "w1"), "过期归档的人不该重新出现在暂离表").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -106,7 +106,7 @@ it("暂离：在岗成员占用同代号时拒绝召回，盘面保持原样", a
 	const snapshot = team.members.w1!;
 	fireMembers(team, paths, ["w1"]);
 	teamModule.addRecall(team, snapshot, "fire");
-	// 旧版本绕过新招校验留下的盘面：同代号的人已经在岗（新招一侧已拦，这里直接造盘面）。
+	// Disk state left behind by an older version that bypassed the new-hire check: someone with the same codename is already on duty (the new-hire side already blocks it, so the state is built directly here).
 	team.members.w2 = { ...snapshot, name: "w2", generation: 1, sessionFile: join(paths.sessions, "w2.jsonl") };
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -117,7 +117,7 @@ it("暂离：在岗成员占用同代号时拒绝召回，盘面保持原样", a
 	expect(!loadTeam(paths).members.w1, "被拒时不得把 w1 写回盘面").toBeTruthy();
 	expect(loadTeam(paths).members.w2?.codename, "在岗成员不受影响").toBe("阿一");
 	expect(runtime.recalls().some((r) => r.name === "w1"), "被拒后暂离记录保留").toBeTruthy();
-	// 按代号召回命中同一条暂离记录，同样要拒。
+	// Recalling by codename hits the same temporary-leave record and must be refused just the same.
 	const deniedByCode = await runtime.recall("阿一");
 	expect(!deniedByCode.ok, "按代号召回同样要拒绝").toBeTruthy();
 	runtime.stop();
@@ -160,7 +160,7 @@ it("暂离：解散中文部门整批暂离并返回归档路径，整部门召�
 	expect(runtime.recalls().filter((r) => r.department === "研发").length, "两人都进暂离表").toBe(2);
 	const { departmentArchiveFile } = __load0;
 	expect(departmentArchiveFile(paths, "研发", 0), "不同中文部门不能归档到同一文件").not.toBe(departmentArchiveFile(paths, "测试", 0));
-	// 整部门召回：部门重建，部长补回。
+	// Whole-department recall: the department is rebuilt and its manager restored.
 	const recalled = await runtime.recall("研发", { department: true });
 	expect(recalled.ok, recalled.message).toBeTruthy();
 	const finalTeam = loadTeam(paths);
@@ -194,7 +194,7 @@ it("暂离：部门解散后单独召回普通成员，成员直属 boss，不�
 	const dissolved = await runtime.suspendDepartment("docs", "项目转向");
 	expect(dissolved.ok, dissolved.message).toBeTruthy();
 	expect(!loadTeam(paths).departments.some((d) => d.name === "docs"), "解散后部门不该还在").toBeTruthy();
-	// 只召回工人：原部门已解散，他应回「直属 boss」，而不是挂进一个没有部长的空部门。
+	// Recall the worker only: the original department is dissolved, so it should return to "directly under boss" instead of joining an empty department with no manager.
 	const recalled = await runtime.recall("w1");
 	expect(recalled.ok, recalled.message).toBeTruthy();
 	expect(/now boss direct/.test(recalled.message), `要说明他失业归 boss 直属：${recalled.message}`).toBeTruthy();
@@ -203,7 +203,7 @@ it("暂离：部门解散后单独召回普通成员，成员直属 boss，不�
 	expect(after.members.w1!.department, `原部门已解散时应直属 boss，实际「${after.members.w1!.department}」`).toBe("");
 	expect(!after.departments.some((d) => d.name === "docs"), "不该为一个普通成员重建空部门").toBeTruthy();
 	expect(upOfLike(after, after.members.w1!), "汇报对象应是 boss").toBe("boss");
-	// 结论要经得起重启：合并写不能把解散的部门或旧归属带回来。
+	// The conclusion must survive a restart: the merge write must not bring back the dissolved department or the old affiliation.
 	const again = loadTeam(paths);
 	expect(again.members.w1!.department === "" && !again.departments.some((d) => d.name === "docs"), "重启后仍是直属 boss").toBeTruthy();
 	runtime.stop();
@@ -233,12 +233,12 @@ it("暂离：部长召回后自动收下空缺期间的交接，不用再点补�
 		inserted.push({ name, text });
 		return "";
 	};
-	// 部长离任 → 工人发出的回执落进交接本（以前掉了就永久丢了）。
+	// The manager leaves -> the worker's receipts land in the handover book (previously they were lost for good).
 	await runtime.fire(["m1"]);
 	runtime.deliverReceipt("m1", "[reply from 阿一] 改完了");
 	const handoverFile = join(paths.root, "handover.json");
 	expect(readFileSync(handoverFile, "utf8").includes("改完了"), "暂离期间回执应进交接本").toBeTruthy();
-	// 召回原部长：恢复岗位，同时把积压交给他 —— 不必再等 boss 补任一次。
+	// Recall the former manager: the post is restored and the backlog is handed over at the same time — no need to wait for boss to appoint one again.
 	const recalled = await runtime.recall("m1");
 	expect(recalled.ok, recalled.message).toBeTruthy();
 	expect(recalled.message.includes("Handed over 1 item(s)."), `消息里要说已交接：${recalled.message}`).toBeTruthy();
@@ -266,7 +266,7 @@ it("暂离：召回只校验在岗硬上限（不重新走审批），超额直�
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	await runtime.fire(["w2"]);
-	// 硬上限压到 1：现在在岗 1 人，召回第 2 人必被拒。
+	// Pin the hard cap to 1: one person is on duty now, so recalling a second must be refused.
 	runtime.config.maxTeamSize = 1;
 	const denied = await runtime.recall("w2");
 	expect(!denied.ok && /hard active limit/.test(denied.message), `应被硬上限挡住：${denied.message}`).toBeTruthy();
@@ -284,7 +284,7 @@ it("暂离：重启后过期的暂离自动离职（start() 按实际时间清�
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "阿一", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	// 手工造一条「很久以前就过期」的暂离记录。
+	// Hand-build a temporary-leave record that "expired long ago".
 	const member = team.members.w1!;
 	fireMembers(team, paths, ["w1"]);
 	teamModule.addRecall(team, member!, "fire", { now: Date.now() - 40 * 60 * 1000 });

@@ -8,13 +8,13 @@ const { assertDepartmentName } = departmentModule;
 const { handoverFile, loadHandover, push, readHandover, backlog, vacate, departmentOfVacated } = handoverModule;
 
 /**
- * 为什么盯这 13 个名字：它们都是 `Object.prototype` 上现成的键，而交接簿与会话里的部门名会
- * 被拿去当字典键。普通 `{}` 上 `box["__proto__"] = x` 改的是原型（赋值静默失效），
- * `box["constructor"]` 拿到的是继承来的函数，于是 `found.items.push(...)` 直接抛
+ * Why these 13 names: they are all keys already present on `Object.prototype`, and department names from the handover book and sessions get
+ * used as dictionary keys. On a plain `{}` the assignment `box["__proto__"] = x` changes the prototype (silently failing).
+ * `box["constructor"]` yields an inherited function, so `found.items.push(...)` throws outright
  * `TypeError: Cannot read properties of undefined (reading 'push')`。
  *
- * 这里守两条线：入口（`assertDepartmentName`）把这类名字挡在新建部门之前；存储层
- * （`handover.ts` 的字典）改用 null 原型 + `Object.hasOwn`，让盘上已有的这类部门名继续可读可写。
+ * Two lines are guarded here: the entry point (`assertDepartmentName`) keeps such names out of new departments, and the storage layer
+ * (`handover.ts`'s dictionary) switches to a null prototype plus `Object.hasOwn`, so department names of this kind already on disk stay readable and writable.
  */
 const PROTO_KEYS = [
 	"__proto__",
@@ -32,7 +32,7 @@ const PROTO_KEYS = [
 	"__lookupSetter__",
 ];
 
-// ---------------------------------------------------------------- ① 入口挡
+// ---------------------------------------------------------------- (1) entry point blocks
 it("部门名原型键①：assertDepartmentName 对 13 个原型键逐个抛安全错误，不冒内部 TypeError", async () => {
 	for (const key of PROTO_KEYS) {
 		let thrown: unknown;
@@ -47,14 +47,14 @@ it("部门名原型键①：assertDepartmentName 对 13 个原型键逐个抛安
 		expect(!thrownMessage.includes("Cannot read properties"), `「${key}」冒出了内部 TypeError，用户看不懂：${thrownMessage}`).toBeTruthy();
 		console.log(`  ① ${key} → ${thrownMessage}`);
 	}
-	// 正向：合法部门名（含直属标记与中文部门名）不能被误挡。
+	// Positive: legitimate department names (including the direct-report marker and Chinese department names) must not be blocked by mistake.
 	for (const ok of ["docs", "@boss", "boss", "修复部"]) {
 		expect(assertDepartmentName(ok), `合法部门名「${ok}」被判非法`).toBe(ok);
 	}
 	console.log("  ① 合法名 docs/@boss/boss/修复部 全部放行");
 });
 
-// ---------------------------------------------------------------- ② 写入/读取路径不炸
+// ---------------------------------------------------------------- (2) write/read paths do not blow up
 it("部门名原型键②：13 个原型键的 push/read/backlog/vacate 全程不抛内部错误且落进自有属性", async () => {
 	for (const key of PROTO_KEYS) {
 		const tag = key.replace(/[^A-Za-z0-9_]/g, "_");
@@ -64,21 +64,21 @@ it("部门名原型键②：13 个原型键的 push/read/backlog/vacate 全程�
 			const pushed = push(project.paths, key, { kind: "report", from: "w1", to: "m1", text });
 			expect(pushed?.text, `push 到「${key}」应成功并返回条目，实际 ${JSON.stringify(pushed)}`).toBe(text);
 
-			// 读取路径永不抛。
+			// The read path never throws.
 			const read = readHandover(project.paths, key);
 			expect(read.length, `readHandover「${key}」应读到 1 条，实际 ${read.length}`).toBe(1);
 			const rows = backlog(project.paths);
 			expect(rows.length, `backlog 应列出 1 个部门，实际 ${JSON.stringify(rows)}`).toBe(1);
 			expect(rows[0]?.department === key && rows[0]?.count === 1, `backlog 条数/部门名不对：${JSON.stringify(rows[0])}`).toBeTruthy();
 
-			// vacate 要把 manager 写进 vacated（普通对象对原型键 manager 会被击穿）。
+			// vacate must write the manager into vacated (a plain object is pierced for the prototype key manager).
 			vacate(project.paths, key, "m1");
 			const after = backlog(project.paths);
 			expect(after[0]?.vacated.includes("m1"), `vacate 后「${key}」应记着 m1 离任：${JSON.stringify(after[0])}`).toBeTruthy();
 			expect(departmentOfVacated(loadHandover(project.paths), "m1"), "departmentOfVacated 应能找到这个部门").toBe(key);
 
-			// 部长名本身也可能是原型键（历史数据/异常输入）：`vacate` 入口先过字符集，抛的必须是安全文案。
-			// 不能用 `vacated["__proto__"] = at` 硬写：普通对象上那是改原型（静默假成功、重启即丢）。
+			// The manager name itself may also be a prototype key (historical data or abnormal input): `vacate`'s entry checks the character set first, so what it throws must be safe copy.
+			// Never force it with `vacated["__proto__"] = at`: on a plain object that changes the prototype (a silent fake success, lost on restart).
 			let vacateErr: unknown;
 			try {
 				vacate(project.paths, key, "__proto__");
@@ -90,7 +90,7 @@ it("部门名原型键②：13 个原型键的 push/read/backlog/vacate 全程�
 			expect(vacateMessage.includes("invalid handover key") || vacateMessage.includes("原型"), `挡部长名的文案必须安全明确，实际：${vacateMessage}`).toBeTruthy();
 			expect(!vacateMessage.includes("Cannot read properties"), `冒出了内部 TypeError：${vacateMessage}`).toBeTruthy();
 
-			// 落盘形态必须是自有键 —— 否则「写成功」只是改了原型，重启就丢。
+			// The persisted shape must use own keys — otherwise "written successfully" only changed the prototype and is lost on restart.
 			const raw = JSON.parse(readFileSync(handoverFile(project.paths), "utf8"));
 			expect(Object.hasOwn(raw.departments, key), `handover.json 里「${key}」应是自有键，实际键集 ${Object.keys(raw.departments)}`).toBeTruthy();
 			expect(Object.hasOwn(raw.departments[key].vacated, "m1"), `「${key}」的 vacated 里 m1 应是自有键`).toBeTruthy();
@@ -101,11 +101,11 @@ it("部门名原型键②：13 个原型键的 push/read/backlog/vacate 全程�
 	}
 });
 
-// ---------------------------------------------------------------- ③ 合法旧数据可读
+// ---------------------------------------------------------------- (3) legitimate old data stays readable
 it("部门名原型键③：盘上历史数据已有 __proto__/constructor 部门，必须原样可读、可续写、不删", async () => {
 	const project = freshProject("deptkey-legacy");
 	try {
-		// 手写 JSON 文本：对象字面量里的 `__proto__` 是设置原型，写不出「自有键」，所以只能用原始文本。
+		// Hand-written JSON text: a `__proto__` inside an object literal sets the prototype and cannot express an own key, so only raw text works.
 		const legacy = [
 			"{",
 			'  "version": 1,',
@@ -124,7 +124,7 @@ it("部门名原型键③：盘上历史数据已有 __proto__/constructor 部�
 		].join("\n");
 		writeFileSync(handoverFile(project.paths), legacy, "utf8");
 
-		// 读：不许抛、不许把这当成损坏，也不许把这些旧条目当不存在。
+		// Reading: must not throw, must not treat this as corruption, and must not treat these old entries as missing.
 		const book = loadHandover(project.paths);
 		expect(readHandover(project.paths, "__proto__").length, "readHandover 应列出 __proto__ 部门的 1 条旧消息").toBe(1);
 		expect(readHandover(project.paths, "constructor").length, "readHandover 应列出 constructor 部门的 1 条旧消息").toBe(1);
@@ -133,12 +133,12 @@ it("部门名原型键③：盘上历史数据已有 __proto__/constructor 部�
 		const ctorRow = rows.find((row) => row.department === "constructor");
 		expect(protoRow && protoRow.count === 1 && protoRow.vacated.includes("m1"), `backlog 里 __proto__ 的条数/离任记录不对：${JSON.stringify(protoRow)}`).toBeTruthy();
 		expect(ctorRow && ctorRow.count === 1, `backlog 里 constructor 的条数不对：${JSON.stringify(ctorRow)}`).toBeTruthy();
-		// 结构上也得对：承载对象必须是 null 原型、这两个部门必须是自有键。
+		// It must also be structurally right: the holder must have a null prototype and these two departments must be own keys.
 		expect(Object.getPrototypeOf(book.departments), "交接簿的 departments 必须是 null 原型，否则原型键会被原型链击穿").toBe(null);
 		expect(Object.hasOwn(book.departments, "__proto__"), "历史数据里的 __proto__ 部门应当被原样读成自有键").toBeTruthy();
 		expect(Object.hasOwn(book.departments, "constructor"), "历史数据里的 constructor 部门应当被原样读成自有键").toBeTruthy();
 
-		// 写：往旧部门再加一条，旧的两条一条都不能少。
+		// Writing: add one more entry to the old department without losing either of the two old ones.
 		const added = push(project.paths, "__proto__", { kind: "report", from: "w3", to: "m1", text: "新加的一条" });
 		expect(added, "往历史数据里的 __proto__ 部门 push 应当成功").toBeTruthy();
 		expect(readHandover(project.paths, "__proto__").length, "push 后 __proto__ 部门应有 2 条").toBe(2);
@@ -154,7 +154,7 @@ it("部门名原型键③：盘上历史数据已有 __proto__/constructor 部�
 	}
 });
 
-// ---------------------------------------------------------------- ④ 正向对照
+// ---------------------------------------------------------------- (4) positive control
 it("部门名原型键④：@boss/boss/normal/docs 四个正常部门名不回归（push 落盘 + backlog 读回）", async () => {
 	for (const department of ["@boss", "boss", "normal", "docs"]) {
 		const project = freshProject(`deptkey-ok-${department.replace(/[^A-Za-z0-9_]/g, "_")}`);

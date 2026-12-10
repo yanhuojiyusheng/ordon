@@ -6,7 +6,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { fixtureTeam } from "../helpers/team-factory.ts";
 
-/** 主管招人/解雇请求形状（`from` 是 handler 的 sender 参数，不在事件里）。 */
+/** The shape of a supervisor's hire/fire request (`from` is the handler's sender argument, not part of the event). */
 type DelegateHire = NonNullable<Extract<RackEvent, { kind: "delegate" }>["hire"]>;
 
 describe("授权：谁能对谁做什么", () => {
@@ -22,7 +22,7 @@ describe("授权：谁能对谁做什么", () => {
 	it("H2：主管不能给越权部门的人写交接笔记", () => {
 		const team = fixtureTeam();
 		const denied = authorize(team, { from: "cm", action: "note", target: "dw" });
-		// 跨部门写笔记：docm 的人被别的部门塞上下文是真实风险，必须拒。
+		// Cross-department note writing: letting someone from docm be stuffed with context by another department is a real risk and must be refused.
 		expect(denied.ok, "跨部门写笔记被放行了").toBe(false);
 		const self = authorize(team, { from: "dm", action: "note", target: "dw" });
 		expect(self.ok, `本部门写笔记应放行，实际：${self.reason ?? ""}`).toBe(true);
@@ -34,9 +34,9 @@ describe("授权：谁能对谁做什么", () => {
 		expect(denied.ok, "跨部门招人被放行了").toBe(false);
 		const allowed = authorize(team, { from: "dm", action: "hire", department: "docs" });
 		expect(allowed.ok, `本部门招人应放行，实际：${allowed.reason ?? ""}`).toBe(true);
-		// 省略部门时默认自己部门（模型经常不写）。
+		// An omitted department defaults to one's own department (models often omit it).
 		expect(hireDepartment(team, "dm", undefined), "缺省部门应是发起者的部门").toBe("docs");
-		// 部门留空的成员直属 boss：它们没有部门可给，也不能替部门招人。
+		// Members with an empty department report directly to boss: they have no department to give, and cannot hire on a department's behalf.
 		expect(hireDepartment(team, "boss", undefined), "boss 不写部门 = 不进部门（空串）").toBe("");
 		expect(hireDepartment(team, "boss", "core"), "boss 写部门就按写的来").toBe("core");
 		const direct = authorize(team, { from: "dm", action: "note", target: "free" });
@@ -71,7 +71,7 @@ describe("授权：谁能对谁做什么", () => {
 		]);
 		saveTeam(paths, team);
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		// 这条用例只走授权/审批状态机，不真的拉起 rack。
+		// This case only exercises the authorization/approval state machine and never really starts a rack.
 		runtime.pool.insert = async () => "";
 		const request = async (sender: string, members: DelegateHire, tag: string, generation = 1) => {
 			const event: RackEvent = { kind: "delegate", generation, requestId: `hire-${tag}`, target: "", task: "", hire: members };
@@ -86,7 +86,7 @@ describe("授权：谁能对谁做什么", () => {
 			await request("m1", [{ name: "bad", role: "boss" }], "bad");
 			await request("m1", [{ name: "bad2", role: "manager" }], "bad2");
 			expect(runtime.pendingApproval(), "主管不能招聘 boss 或另一名主管").toBeUndefined();
-			// 满 10 人后一次招 3 人达到 30%（向上取整）阈值，进入待批申请以验证重启后权限复核。
+			// Hiring 3 people at once after reaching 10 members hits the 30% (rounded up) threshold, producing a pending request that verifies permission re-checks after a restart.
 			await request(
 				"m1",
 				[
