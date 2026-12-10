@@ -74,7 +74,7 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 	const def = rolePrompt(team, team.members["w1"]!, paths);
 	const departmentLine = 'You are a member of the "core" department.\n';
 	expect(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门").toBeTruthy();
-	expect(def.includes("## 说话方式（硬要求）"), "应包含成员共用纪律").toBeTruthy();
+	expect(def.includes("## Speaking Style (Hard Requirement)"), "应包含成员共用纪律").toBeTruthy();
 	expect(def.includes(ROLE_PROMPTS.worker), "应包含统一的 worker 角色提示词").toBeTruthy();
 	expect(!def.includes("## Role Addendum") && !def.includes("## Member Addendum"), "无自定义文件时不应拼空补充段落").toBeTruthy();
 

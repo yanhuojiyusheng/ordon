@@ -317,7 +317,7 @@ it("部门：成员提示词首行写清部门归属或 boss 直属身份", () =
 	const direct = rolePrompt(team, memberOf(team, "f1"), paths);
 	expect(direct.startsWith("You are a member directly reporting to boss."), `首行应写直属：${direct.slice(0, 40)}`).toBeTruthy();
 	expect(!/general/.test(direct), "提示词里不该再出现 general").toBeTruthy();
-	expect(/直属上级 boss/.test(direct), "直属成员的上级应是 boss").toBeTruthy();
+	expect(/direct superior boss/.test(direct), "直属成员的上级应是 boss").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
