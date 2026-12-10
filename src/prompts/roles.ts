@@ -68,28 +68,28 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
 	const dept = departmentOf(member);
 	// 首行必须说清身份：在哪个部门，或者直属 boss（任务 2 的验收点）。
-	// 整句由代码拼，模板里只留占位：中文的「部门」「直属」前后空格很难统一，
-	// 让每个分支自己带空格就会拼出「你是boss 直属的成员。」这种句子。
-	const where = dept ? `「${dept}」部门` : "boss 直属";
-	const identity = dept ? `你是「${dept}」部门的成员。` : "你是 boss 直属的成员。";
+	// 整句由代码拼，模板里只留占位：引号、冠词与空格这类细节由每个分支自己带，
+	// 不能把拼装拆给模板（否则会拼出 `You are a member of the "docs"  department.` 这类双空格句）。
+	const where = dept ? `the "${dept}" department` : "the boss's direct staff";
+	const identity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
 	const up = upOf(team, member);
 	const parentDept = dept ? parentOf(team, dept) : undefined;
 	const upLabel = up === "boss" ? "boss" : (team.members[up]?.codename ? `${team.members[up]!.codename}(${up})` : up);
 	const talkScope = member.role === "manager"
 		? parentDept
-			? `你作为「${dept}」（隶属「${parentDept}」）子部门部长，talk 仅限对直属上级 ${upLabel}、本部门直属下属（含直接子部门部长）或同属「${parentDept}」的兄弟部长做纯沟通纠偏与事实澄清（限 400 字内，不动工单状态；打回返工用 rework_task，派活用 create_task，结单用 finish_task，汇报用 report）。`
-			: `你作为「${dept}」部长，talk 仅限对 boss、本部门直属下属（含直接子部门部长）或其他一级部门现任部长做纯沟通纠偏与事实澄清（限 400 字内，不动工单状态；打回返工用 rework_task，派活用 create_task，结单用 finish_task，汇报用 report）。`
+			? `As the manager of the "${dept}" sub-department (under "${parentDept}"), use talk only for pure clarification and fact-checking with your direct supervisor ${upLabel}, your direct reports in this department (including managers of your direct sub-departments), or sibling managers of the same "${parentDept}" (max 400 chars, no task-state changes; use rework_task for rework, create_task to assign work, finish_task to close a task, report to report).`
+			: `As the manager of the "${dept}" department, use talk only for pure clarification and fact-checking with boss, your direct reports in this department (including managers of your direct sub-departments), or the sitting manager of another top-level department (max 400 chars, no task-state changes; use rework_task for rework, create_task to assign work, finish_task to close a task, report to report).`
 		: !dept
-			? "你是 boss 直属成员，talk 仅限对 boss、各一级部门现任部长或其他直属同事做阻断性单点澄清（限 400 字内）；向 boss 汇报进展、阻塞或交卷一律用 report。"
-			: `你是「${dept}」部门成员，talk 仅限对本部门同事及本部门部长做阻断性单点澄清（严禁直接 talk boss，限 400 字内）；向部长汇报进展、阻塞或交卷一律用 report。`;
+			? "You are a member on the boss's direct staff; talk is limited to blocking single-point clarification with boss, sitting managers of top-level departments, or other directly-attached peers (max 400 chars); progress, blockers and handoffs to boss must always use report."
+			: `You are a member of the "${dept}" department; talk is limited to blocking single-point clarification with colleagues and your department manager in this department (never talk boss directly, max 400 chars); progress, blockers and handoffs to your manager must always use report.`;
 	const roleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
-		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "无")}\n`
+		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "none")}\n`
 		: "";
 	const values = {
 		name: member.name,
 		codename: member.codename,
 		role: member.role,
-		department: dept || "无",
+		department: dept || "none",
 		where,
 		identity,
 		up,
@@ -105,14 +105,14 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	if (member.role !== "boss") {
 		const roleExtra = readAgentPersona(paths, member.role);
 		if (roleExtra) {
-			lines.push("", "## 角色补充", "", roleExtra);
+			lines.push("", "## Role Addendum", "", roleExtra);
 		}
 	}
 
 	if (!RESERVED_ROLE_PROMPT_NAMES.has(member.name.trim().toLowerCase())) {
 		const memberExtra = readAgentPersona(paths, member.name);
 		if (memberExtra) {
-			lines.push("", "## 成员补充", "", memberExtra);
+			lines.push("", "## Member Addendum", "", memberExtra);
 		}
 	}
 

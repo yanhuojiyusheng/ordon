@@ -68,11 +68,11 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 	]);
 
 	const def = rolePrompt(team, team.members["w1"]!, paths);
-	const departmentLine = "你是「core」部门的成员。\n";
+	const departmentLine = 'You are a member of the "core" department.\n';
 	expect(def.startsWith(departmentLine), "成员提示词第一行应写明所属部门").toBeTruthy();
 	expect(def.includes("## 说话方式（硬要求）"), "应包含成员共用纪律").toBeTruthy();
 	expect(def.includes(ROLE_PROMPTS.worker), "应包含统一的 worker 角色提示词").toBeTruthy();
-	expect(!def.includes("## 角色补充") && !def.includes("## 成员补充"), "无自定义文件时不应拼空补充段落").toBeTruthy();
+	expect(!def.includes("## Role Addendum") && !def.includes("## Member Addendum"), "无自定义文件时不应拼空补充段落").toBeTruthy();
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "worker.md"), "偏爱小步提交和先写断言。", "utf8");
@@ -92,9 +92,9 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 	writeFileSync(join(paths.agents, "boss.md"), "这是 boss 补充，不应混入普通成员。", "utf8");
 	writeFileSync(join(paths.agents, "reviewer.md"), "这是 reviewer 角色补充。", "utf8");
 	const crossRole = rolePrompt(team, { ...(team.members["w1"] as Member), name: "reviewer", codename: "阿审" }, paths);
-	expect(!crossRole.includes("这是 reviewer 角色补充。") && !crossRole.includes("## 成员补充"), `worker 成员名撞 reviewer 时不应串读 reviewer.md：${crossRole}`).toBeTruthy();
+	expect(!crossRole.includes("这是 reviewer 角色补充。") && !crossRole.includes("## Member Addendum"), `worker 成员名撞 reviewer 时不应串读 reviewer.md：${crossRole}`).toBeTruthy();
 	const crossBoss = rolePrompt(team, { ...(team.members["w1"] as Member), name: "Boss", codename: "阿总" }, paths);
-	expect(!crossBoss.includes("这是 boss 补充") && !crossBoss.includes("## 成员补充"), `成员名撞 boss（含大写）时不应串读 boss.md：${crossBoss}`).toBeTruthy();
+	expect(!crossBoss.includes("这是 boss 补充") && !crossBoss.includes("## Member Addendum"), `成员名撞 boss（含大写）时不应串读 boss.md：${crossBoss}`).toBeTruthy();
 
 	// 写入守卫与 hire 校验同样必须拒绝保留角色名及 Boss 大小写变体，防止覆写共享角色/boss 提示词
 	const { validateHireMembers } = __load0;
@@ -217,7 +217,7 @@ it("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 
 	mkdirSync(join(runtime.paths.agents, "boss.md"));
 	expect(buildBossPrompt(runtime.paths), "boss.md 读取失败时应回退内置 boss 提示词").toBe(BOSS_PROMPT);
 	const fallback = rolePrompt(unreadableTeam, unreadableTeam.members["r1"]!, runtime.paths);
-	expect(fallback.includes(ROLE_PROMPTS.reviewer) && !fallback.includes("## 角色补充"), "角色/成员补充文件读取失败时应回退内置角色提示词").toBeTruthy();
+	expect(fallback.includes(ROLE_PROMPTS.reviewer) && !fallback.includes("## Role Addendum"), "角色/成员补充文件读取失败时应回退内置角色提示词").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

@@ -313,9 +313,9 @@ it("部门：成员提示词首行写清部门归属或 boss 直属身份", () =
 	);;
 	alignDepartments(team);
 	const inDept = rolePrompt(team, memberOf(team, "w1"), paths);
-	expect(inDept.startsWith("你是「docs」部门的成员。"), `首行应写部门：${inDept.slice(0, 40)}`).toBeTruthy();
+	expect(inDept.startsWith('You are a member of the "docs" department.'), `首行应写部门：${inDept.slice(0, 40)}`).toBeTruthy();
 	const direct = rolePrompt(team, memberOf(team, "f1"), paths);
-	expect(direct.startsWith("你是 boss 直属的成员。"), `首行应写直属：${direct.slice(0, 40)}`).toBeTruthy();
+	expect(direct.startsWith("You are a member directly reporting to boss."), `首行应写直属：${direct.slice(0, 40)}`).toBeTruthy();
 	expect(!/general/.test(direct), "提示词里不该再出现 general").toBeTruthy();
 	expect(/直属上级 boss/.test(direct), "直属成员的上级应是 boss").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
