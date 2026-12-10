@@ -112,7 +112,7 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 		},
 		members: [
 			{
-				who: "阿岩(w1)",
+				who: "Alex(w1)",
 				name: "w1",
 				role: "worker",
 				tokens: 1100,
@@ -127,7 +127,7 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 				model: "stub/fast-worker",
 			},
 			{
-				who: "周审(r1)",
+				who: "Sam(r1)",
 				name: "r1",
 				role: "reviewer",
 				tokens: 5000,
@@ -147,9 +147,9 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 				version: 1,
 				taskId: "t-ui-1",
 				member: "w1",
-				codename: "阿岩",
+				codename: "Alex",
 				role: "worker",
-				department: "核心",
+				department: "core",
 				status: "done",
 				startedAt: baseTs,
 				finishedAt: baseTs + 3000,
@@ -211,9 +211,9 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 				ts: baseTs + 2000,
 				agent: {
 					name: "w1",
-					codename: "阿岩",
+					codename: "Alex",
 					role: "worker",
-					department: "核心",
+					department: "core",
 				},
 				taskId: "t-ui-1",
 				model: { provider: "stub", id: "fast-worker" },
@@ -245,9 +245,9 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 				ts: baseTs + 4000,
 				agent: {
 					name: "r1",
-					codename: "周审",
+					codename: "Sam",
 					role: "reviewer",
-					department: "审查",
+					department: "review",
 				},
 				model: { provider: "stub", id: "smart-reviewer" },
 				trigger: { kind: "talk", from: "w1" },
@@ -288,9 +288,9 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 				ts: baseTs + 6000,
 				agent: {
 					name: "ghost",
-					codename: "旧工",
+					codename: "Veteran",
 					role: "worker",
-					department: "临时",
+					department: "temp",
 				},
 				model: { provider: "stub", id: "old-model" },
 				trigger: {
@@ -321,49 +321,49 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 	};
 }
 
-it("成本视图：parseCostArgs 解析 --plain / detail / 页签快捷词", async () => {
+it("cost view: parseCostArgs parses --plain / detail / tab shortcut words", async () => {
 	const dflt = parseCostArgs("");
 	expect(
 		dflt.mode === "window" && dflt.detail === false && dflt.tab === undefined,
-		`默认解析异常：${JSON.stringify(dflt)}`,
+		`default parse is wrong: ${JSON.stringify(dflt)}`,
 	).toBeTruthy();
 
 	const detailArg = parseCostArgs("detail");
 	expect(
 		detailArg.mode === "window" && detailArg.detail === true,
-		`detail 解析异常：${JSON.stringify(detailArg)}`,
+		`detail parse is wrong: ${JSON.stringify(detailArg)}`,
 	).toBeTruthy();
 
 	const plain = parseCostArgs("--plain -d");
 	expect(
 		plain.mode === "plain" && plain.detail === true,
-		`--plain 解析异常：${JSON.stringify(plain)}`,
+		`--plain parse is wrong: ${JSON.stringify(plain)}`,
 	).toBeTruthy();
 
-	expect(parseCostArgs("tools").tab, "tools 页签解析失败").toBe("tools");
-	expect(parseCostArgs("bili").tab, "bili/cache 页签解析失败").toBe("cache");
-	expect(parseCostArgs("turns").tab, "turns 页签解析失败").toBe("turns");
-	expect(parseCostArgs("5").tab, "数字 5 页签解析失败").toBe("turns");
+	expect(parseCostArgs("tools").tab, "tools tab failed to parse").toBe("tools");
+	expect(parseCostArgs("bili").tab, "bili/cache tab failed to parse").toBe("cache");
+	expect(parseCostArgs("turns").tab, "turns tab failed to parse").toBe("turns");
+	expect(parseCostArgs("5").tab, "numeric tab 5 failed to parse").toBe("turns");
 });
 
-it("成本视图：buildCostSnapshot 合并 boss/成员/历史 trace 并按多维排序", async () => {
+it("cost view: buildCostSnapshot merges boss/members/history traces and sorts by multiple dimensions", async () => {
 	const snap = buildCostSnapshot(makeRichSnapshotInput());
-	expect(snap.hasData && snap.hasTraces, "应识别有数据且有 trace").toBeTruthy();
+	expect(snap.hasData && snap.hasTraces, "should detect data and traces").toBeTruthy();
 	expect(
 		snap.agents.length,
-		`应合并 boss + w1 + r1 + 历史 ghost 共 4 人：${snap.agents.length}`,
+		`should merge boss + w1 + r1 + historical ghost into 4 people: ${snap.agents.length}`,
 	).toBe(4);
 	expect(
 		snap.agents[0]?.name,
-		`默认按费用降序首行应为 r1：${snap.agents[0]?.name}`,
+		`default cost-descending first row should be r1: ${snap.agents[0]?.name}`,
 	).toBe("r1");
 
 	const byOutput = sortCostAgents(snap.agents, "output");
-	expect(byOutput[0]?.name, "按 output 排序首行应为 r1").toBe("r1");
+	expect(byOutput[0]?.name, "output-sorted first row should be r1").toBe("r1");
 	const byCache = sortCostAgents(snap.agents, "cache");
 	expect(
 		byCache[0]?.name,
-		`按 cache 排序首行应为 w1(73%)：${byCache[0]?.name}`,
+		`cache-sorted first row should be w1 (73%): ${byCache[0]?.name}`,
 	).toBe("w1");
 
 	// Keep the larger cumulative value when live usage exceeds the trace
@@ -387,11 +387,11 @@ it("成本视图：buildCostSnapshot 合并 boss/成员/历史 trace 并按多�
 	const bossRow = liveHigher.agents.find((a) => a.name === "boss");
 	expect(
 		bossRow && bossRow.usage.total === 8000 && bossRow.cost === 0.25,
-		`live>trace 合并失败：${JSON.stringify(bossRow)}`,
+		`live>trace merge failed: ${JSON.stringify(bossRow)}`,
 	).toBeTruthy();
 });
 
-it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定高 + E2E 正则兼容", async () => {
+it("cost view: renderCostView five tabs/popups/empty state with fixed sizes across dimensions + E2E regex compatibility", async () => {
 	const snap = buildCostSnapshot(makeRichSnapshotInput());
 	const palette = createPalette(fakeTheme("dark"), false);
 	const asciiPalette = createPalette(fakeTheme("light"), true);
@@ -414,13 +414,13 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			const lines = renderCostView(snap, state, w, h, palette, undefined, "zh");
 			expect(
 				lines.length,
-				`${tabObj.key}@${w}x${h} 行数应为 ${h}，实际 ${lines.length}`,
+				`${tabObj.key}@${w}x${h} line count should be ${h}, actual ${lines.length}`,
 			).toBe(h);
 			for (let row = 0; row < lines.length; row++) {
 				const vw = visibleWidth(lines[row]!);
 				expect(
 					vw,
-					`${tabObj.key}@${w}x${h} 第 ${row} 行宽应为 ${w}，实际 ${vw}`,
+					`${tabObj.key}@${w}x${h} row ${row} width should be ${w}, actual ${vw}`,
 				).toBe(w);
 			}
 		}
@@ -443,13 +443,13 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 		"zh").join("\n"),
 	);
 	expect(
-		/阿岩\s+1100 tok/.test(overviewPlain) &&
-			!overviewPlain.includes("阿岩(w1)"),
-		`Overview 成员行应仅显示中文名字：${overviewPlain}`,
+		/Alex\s+1100 tok/.test(overviewPlain) &&
+			!overviewPlain.includes("Alex(w1)"),
+		`Overview member rows should show only the codename: ${overviewPlain}`,
 	).toBeTruthy();
 	expect(
 		/boss\(前台\)\s+2200 tok/.test(overviewPlain),
-		`Overview 应展示 boss(前台) tok：${overviewPlain}`,
+		`Overview should show boss(前台) tokens: ${overviewPlain}`,
 	).toBeTruthy();
 
 	// Member detail popup, turn detail popup, help popup, ASCII mode and empty state
@@ -472,9 +472,9 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 		"zh").join("\n"),
 	);
 	expect(
-		agentDetail.includes("成员详情 · 周审(r1)") &&
+		agentDetail.includes("成员详情 · Sam(r1)") &&
 			agentDetail.includes("Token 明细"),
-		"成员详情弹窗应保留英文 ID",
+		"member detail popup should keep the English ID",
 	).toBeTruthy();
 
 	const turnDetail = stripTerminalSequences(
@@ -500,9 +500,9 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 	expect(
 		turnDetail.includes("回合详情") &&
 			turnDetail.includes("任务ID: t-ui-1") &&
-			turnDetail.includes("阿岩(w1)") &&
+			turnDetail.includes("Alex(w1)") &&
 			turnDetail.includes("M13 脱敏摘要"),
-		"回合详情弹窗应保留任务ID与英文 ID",
+		"turn detail popup should keep the task ID and English ID",
 	).toBeTruthy();
 
 	const helpLines = renderCostView(
@@ -524,7 +524,7 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 			stripTerminalSequences(helpLines.join("\n")).includes(
 				"Cost 分析窗口快捷键",
 			),
-		"应渲染帮助弹窗",
+		"should render the help popup",
 	).toBeTruthy();
 
 	// Costly cache rows must show the actual miss count (prevPrompt - cacheRead), not this turn's input
@@ -533,7 +533,7 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 	);
 	expect(
 		missEvent && missEvent.missedTokens === 3000 && missEvent.input === 400,
-		`r1 缓存事件应漏命中 3000、input 400：${JSON.stringify(missEvent)}`,
+		`r1 cache event should report 3000 misses and input 400: ${JSON.stringify(missEvent)}`,
 	).toBeTruthy();
 	const cachePlain = stripTerminalSequences(
 		renderCostView(
@@ -553,11 +553,11 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 	);
 	expect(
 		/miss 3000\s+cw 500/.test(cachePlain),
-		`Cache 页应展示实际漏命中 3000：${cachePlain}`,
+		`Cache page should show the real 3000 misses: ${cachePlain}`,
 	).toBeTruthy();
 	expect(
 		!/miss 400\s+cw 500/.test(cachePlain),
-		"Cache 页不应把本轮 input 400 当作漏命中展示",
+		"Cache page should not show this turn's input 400 as misses",
 	).toBeTruthy();
 
 	const emptySnap = buildCostSnapshot({ members: [], metrics: [], traces: [] });
@@ -579,11 +579,11 @@ it("成本视图：renderCostView 五页签/弹窗/空态与多尺寸定宽定�
 	);
 	expect(
 		emptyText.includes("暂无成员消耗数据"),
-		"空态应给出清晰提示",
+		"empty state should show a clear hint",
 	).toBeTruthy();
 });
 
-it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController 非交互降级", async () => {
+it("cost view: CostOverlayComponent keyboard interaction and CostOverlayController non-interactive fallback", async () => {
 	let renders = 0;
 	let closed = 0;
 	const comp = new CostOverlayComponent(
@@ -602,39 +602,39 @@ it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController �
 		},
 	);
 
-	expect(comp.currentTab, "初始应在 overview 页").toBe("overview");
+	expect(comp.currentTab, "should start on the overview tab").toBe("overview");
 	comp.handleInput("2");
 	expect(
 		comp.currentTab === "agents" && renders === 1,
-		"按 2 应切到 agents",
+		"key 2 should switch to agents",
 	).toBeTruthy();
 	comp.handleInput("s");
 	comp.handleInput("\r");
 	let out = stripTerminalSequences(comp.render(100).join("\n"));
 	expect(
 		out.includes("成员详情 ·") && out.includes("Token 明细"),
-		"agents 按 Enter 应打开成员详情弹窗",
+		"Enter on agents should open the member detail popup",
 	).toBeTruthy();
 	comp.handleInput("\x1b");
 	out = stripTerminalSequences(comp.render(100).join("\n"));
 	expect(
 		!out.includes("Token 明细") && closed === 0,
-		"按 Esc 应关闭详情弹窗而非直接退出窗口",
+		"Esc should close the detail popup instead of the window",
 	).toBeTruthy();
 
 	comp.handleInput("?");
 	out = stripTerminalSequences(comp.render(100).join("\n"));
-	expect(out.includes("Cost 分析窗口快捷键"), "按 ? 应打开帮助").toBeTruthy();
+	expect(out.includes("Cost 分析窗口快捷键"), "? should open help").toBeTruthy();
 	comp.handleInput("\x1b");
 
 	comp.handleInput("\t");
-	expect(comp.currentTab, `Tab 应前进到 tools：${comp.currentTab}`).toBe(
+	expect(comp.currentTab, `Tab should advance to tools: ${comp.currentTab}`).toBe(
 		"tools",
 	);
 	comp.handleInput("5");
-	expect(comp.currentTab, "按 5 应切到 turns").toBe("turns");
+	expect(comp.currentTab, "key 5 should switch to turns").toBe("turns");
 	comp.handleInput("\x1b");
-	expect(closed, "在主页面按 Esc 应关闭窗口").toBe(1);
+	expect(closed, "Esc on the main page should close the window").toBe(1);
 	comp.dispose();
 
 	// Non-TUI ctx returns false silently so the command falls back to plain text
@@ -647,11 +647,11 @@ it("成本视图：CostOverlayComponent 键盘交互与 CostOverlayController �
 	});
 	expect(
 		ctrl.open() === false && !ctrl.isOpen,
-		"非 TUI 环境 open() 应返回 false",
+		"open() should return false outside TUI",
 	).toBeTruthy();
 });
 
-it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在修复后自动重试", () => {
+it("cost view: a snapshot read throw is contained by keys/wheel and render, and retries after repair", () => {
 	let broken = true;
 	let closed = 0;
 	const comp = new CostOverlayComponent(
@@ -662,7 +662,7 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 			getSnapshotInput: () => {
 				if (broken)
 					throw new Error(
-						"loadCostReport failed: /home/someone/secret/cost.json 读取失败",
+						"loadCostReport failed: /home/someone/secret/cost.json read failed",
 					);
 				return makeRichSnapshotInput();
 			},
@@ -679,27 +679,27 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 		expect(
 			errText.includes("读取用量数据失败") &&
 				errText.includes("loadCostReport failed"),
-			`应展示可读错误原因：${errText}`,
+			`should show a readable error reason: ${errText}`,
 		).toBeTruthy();
 		expect(
 			errText.includes("/home/someone/secret/cost.json"),
-			"错误行应保留原始 message 供排障",
+			"the error row should keep the original message for debugging",
 		).toBeTruthy();
-		expect(!/\n\s*at\s/.test(errText), "错误行不得包含堆栈").toBeTruthy();
+		expect(!/\n\s*at\s/.test(errText), "the error row must not include a stack trace").toBeTruthy();
 
 		// In the error state, keyboard selection, Tab page switching and the wheel must never throw.
 		comp.handleInput("\r");
 		comp.handleInput("\t");
 		comp.handleMouse(wheel(1));
 		comp.handleInput("\x1b");
-		expect(closed, "错误态下按 Esc 仍应能关闭窗口").toBe(1);
+		expect(closed, "Esc should still close the window in the error state").toBe(1);
 
 		// After the data is fixed the next render rebuilds the snapshot and returns to the normal screen automatically.
 		broken = false;
 		const okText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
-			!okText.includes("读取用量数据失败") && okText.includes("阿岩"),
-			`数据恢复后应渲染正常画面：${okText.slice(0, 200)}`,
+			!okText.includes("读取用量数据失败") && okText.includes("Alex"),
+			`the normal screen should return after data recovers: ${okText.slice(0, 200)}`,
 		).toBeTruthy();
 
 		// Refresh fails after a snapshot exists: never keep the stale dirty flag forever, so a later fix can still auto-retry.
@@ -708,20 +708,20 @@ it("成本视图：快照读取抛错时键盘/滚轮与 render 均兜住并在�
 		const staleText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			staleText.includes("读取用量数据失败"),
-			"刷新失败应转成可读错误画面而非保留旧数据",
+			"a refresh failure should become a readable error screen instead of keeping stale data",
 		).toBeTruthy();
 		broken = false;
 		const recovered = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			!recovered.includes("读取用量数据失败"),
-			"修复后 dirty 必须保留重试机会，下一帧应自动恢复",
+			"after repair the dirty flag must keep a retry chance and the next frame should recover automatically",
 		).toBeTruthy();
 	} finally {
 		comp.dispose();
 	}
 });
 
-it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自动恢复、关闭即撤定时器", () => {
+it("cost view: error screen retries at 500/1000/2000ms, auto-recovers without input, and clears timers on close", () => {
 	const clock = useMockTimers();
 	let broken = true;
 	let failedReads = 0;
@@ -739,7 +739,7 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 			getSnapshotInput: () => {
 				if (broken) {
 					failedReads += 1;
-					throw new Error("loadCostReport failed: cost.json 读取失败");
+					throw new Error("loadCostReport failed: cost.json read failed");
 				}
 				return makeRichSnapshotInput();
 			},
@@ -753,62 +753,62 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 		const errText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			errText.includes("读取用量数据失败"),
-			`初始失败应出错误画面：${errText.slice(0, 120)}`,
+			`initial failure should show the error screen: ${errText.slice(0, 120)}`,
 		).toBeTruthy();
 		expect(
 			frames === 0 && failedReads === 1,
-			`首次失败只应读盘一次、不递归渲染：frames=${frames} reads=${failedReads}`,
+			`the first failure should read once and not render recursively: frames=${frames} reads=${failedReads}`,
 		).toBeTruthy();
 		expect(
 			clock.scheduled.length === 1 && clock.scheduled[0]!.ms === 500,
-			`首次重试应在 500ms：${JSON.stringify(clock.scheduled)}`,
+			`the first retry should be at 500ms: ${JSON.stringify(clock.scheduled)}`,
 		).toBeTruthy();
 
 		// 2. Persistent failure: the interval doubles exactly 500 -> 1000 -> 2000 -> 2000 (rate limited); nothing retries before 500ms.
 		clock.tick(499);
-		expect(frames, `500ms 前不得重试，实际已渲染 ${frames} 次`).toBe(0);
+		expect(frames, `must not retry before 500ms; rendered ${frames} times`).toBe(0);
 		clock.tick(1);
 		expect(
 			frames === 1 &&
 				failedReads === 2 &&
 				lastText.includes("读取用量数据失败"),
-			"500ms 应重试一次并保持错误画面",
+			"500ms should retry once and keep the error screen",
 		).toBeTruthy();
 		expect(
 			clock.scheduled[1]?.ms,
-			`第二次重试应拉长到 1000ms：${JSON.stringify(clock.scheduled)}`,
+			`the second retry should stretch to 1000ms: ${JSON.stringify(clock.scheduled)}`,
 		).toBe(1000);
 		clock.tick(1000);
 		expect(
 			frames === 2 && failedReads === 3,
-			`1000ms 后应再次重试：frames=${frames}`,
+			`should retry again after 1000ms: frames=${frames}`,
 		).toBeTruthy();
 		expect(
 			clock.scheduled[2]?.ms,
-			`第三次重试应拉长到 2000ms：${JSON.stringify(clock.scheduled)}`,
+			`the third retry should stretch to 2000ms: ${JSON.stringify(clock.scheduled)}`,
 		).toBe(2000);
 		clock.tick(2000);
 		expect(
 			frames === 3 && failedReads === 4,
-			`2000ms 后应再次重试：frames=${frames}`,
+			`should retry again after 2000ms: frames=${frames}`,
 		).toBeTruthy();
 		clock.tick(2000);
 		expect(
 			frames === 4 && failedReads === 5,
-			`持续故障恒定 2000ms 上限：frames=${frames}`,
+			`persistent failure should cap at 2000ms: frames=${frames}`,
 		).toBeTruthy();
 		expect(
 			clock.scheduled[3]?.ms === 2000 && clock.scheduled[4]?.ms === 2000,
-			`上限后间隔应恒为 2000ms：${JSON.stringify(clock.scheduled)}`,
+			`the interval should stay at 2000ms after the cap: ${JSON.stringify(clock.scheduled)}`,
 		).toBeTruthy();
 
 		// 3. Recovery: with no keypress and no event, the next retry brings the screen back to normal by itself.
 		broken = false;
 		clock.tick(2000);
-		expect(frames, `恢复后应再重试一帧：frames=${frames}`).toBe(5);
+		expect(frames, `a recovery should retry one more frame: frames=${frames}`).toBe(5);
 		expect(
-			!lastText.includes("读取用量数据失败") && lastText.includes("阿岩"),
-			`自动恢复后应渲染正常画面：${lastText.slice(0, 200)}`,
+			!lastText.includes("读取用量数据失败") && lastText.includes("Alex"),
+			`the normal screen should return after auto-recovery: ${lastText.slice(0, 200)}`,
 		).toBeTruthy();
 
 		// 4. Failure again after recovery: the interval restarts at 500ms instead of reusing 2000ms.
@@ -817,21 +817,21 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 		const refailText = stripTerminalSequences(comp.render(100).join("\n"));
 		expect(
 			refailText.includes("读取用量数据失败"),
-			"恢复后再次失败应重新出错误画面",
+			"a failure after recovery should show the error screen again",
 		).toBeTruthy();
 		const framesAfterRefail = frames;
 		expect(
 			clock.scheduled.at(-1)!.ms,
-			`再次失败应从 500ms 起算：${JSON.stringify(clock.scheduled)}`,
+			`a repeated failure should restart at 500ms: ${JSON.stringify(clock.scheduled)}`,
 		).toBe(500);
 		clock.tick(499);
-		expect(frames, `再次失败后 500ms 前不得重试：frames=${frames}`).toBe(
+		expect(frames, `after a repeated failure, no retry before 500ms: frames=${frames}`).toBe(
 			framesAfterRefail,
 		);
 		clock.tick(1);
 		expect(
 			frames === framesAfterRefail + 1 && clock.scheduled.at(-1)!.ms === 1000,
-			`500ms 重试后下一间应为 1000ms：frames=${frames}`,
+			`after the 500ms retry the next interval should be 1000ms: frames=${frames}`,
 		).toBeTruthy();
 
 		// 5. dispose while an error-state timer is still armed: the handle must be cleared and advancing the clock produces no new frame.
@@ -840,12 +840,12 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 		comp.dispose();
 		expect(
 			clock.cleared.includes(pending),
-			"dispose 应清掉挂着的错误重试定时器",
+			"dispose should clear the pending error retry timer",
 		).toBeTruthy();
 		clock.tick(5000);
 		expect(
 			frames,
-			`dispose 后推进时钟不应再渲染：${frames - framesBeforeDispose} 次`,
+			`advancing the clock after dispose should not render: ${frames - framesBeforeDispose} times`,
 		).toBe(framesBeforeDispose);
 	} finally {
 		comp.dispose();
@@ -853,11 +853,11 @@ it("成本视图：错误画面按 500/1000/2000ms 限频重试、无输入自�
 	}
 });
 
-it("成本视图：runStewardCommand 默认调用 openCost，--plain 回退纯文本报表", async () => {
+it("cost view: runStewardCommand opens openCost by default and --plain falls back to a text report", async () => {
 	const { dir, paths } = freshProject("cost-cmd-window");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
-		{ name: "w1", codename: "阿岩", role: "worker", department: "docs" },
+		{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
 	]);
 	team.members.w1!.usage = {
 		input: 200,
@@ -899,19 +899,19 @@ it("成本视图：runStewardCommand 默认调用 openCost，--plain 回退纯�
 			openedTabs[0] === "default" &&
 			openedTabs[1] === "agents" &&
 			openedTabs[2] === "cache",
-		`openCost 接收页签异常：${JSON.stringify(openedTabs)}`,
+		`openCost received the wrong tab: ${JSON.stringify(openedTabs)}`,
 	).toBeTruthy();
-	expect(notices.length, "窗口打开成功时不应额外刷 notify 文本").toBe(0);
+	expect(notices.length, "opening the window should not emit extra notify text").toBe(0);
 
 	await runStewardCommand("cost --plain", deps);
 	expect(
-		notices.length === 1 && /阿岩\(w1\)\s+1100 tok/.test(notices[0]!),
-		`--plain 应回退文本报表：${notices[0]}`,
+		notices.length === 1 && /Alex\(w1\)\s+1100 tok/.test(notices[0]!),
+		`--plain should fall back to the text report: ${notices[0]}`,
 	).toBeTruthy();
 	runtime.stop();
 });
 
-it("成本视图：超长成员名保持列对齐、右侧进度条完整与中文名展示", async () => {
+it("cost view: long member names keep columns aligned, the right progress bar intact, and codenames visible", async () => {
 	const palette = createPalette(fakeTheme("dark"), false);
 	const fittedWho = fitAgentWho(
 		{ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false },
@@ -921,7 +921,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 	);
 	expect(
 		visibleWidth(fittedWho) <= 16 && fittedWho.endsWith("(pei)"),
-		`详情超长代号截断应保留 (pei)：${fittedWho}`,
+		`truncating a long detail codename should keep (pei): ${fittedWho}`,
 	).toBeTruthy();
 	const fittedLabel = fitAgentLabel(
 		{ codename: "{{PERSON_tqxij82t}}", name: "pei", isBoss: false },
@@ -931,7 +931,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 	);
 	expect(
 		visibleWidth(fittedLabel) <= 16 && !fittedLabel.includes("(pei)"),
-		`列表名应隐藏英文 ID：${fittedLabel}`,
+		`list labels should hide the English ID: ${fittedLabel}`,
 	).toBeTruthy();
 
 	const baseTs = 1_760_000_000_000;
@@ -948,7 +948,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		},
 		members: [
 			{
-				who: "顾远(gu)",
+				who: "Glen(gu)",
 				name: "gu",
 				role: "worker",
 				tokens: 128_105_089,
@@ -978,7 +978,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 				model: "magpie/grok-code-fast-1",
 			},
 			{
-				who: "韩沐(hanmu)",
+				who: "Hana(hanmu)",
 				name: "hanmu",
 				role: "reviewer",
 				tokens: 2_505_354,
@@ -1003,15 +1003,15 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 					name: "pei",
 					codename: "{{PERSON_tqxij82t}}",
 					role: "worker",
-					department: "核心",
+					department: "core",
 				},
 				model: { provider: "magpie", id: "grok-code-fast-1" },
-				trigger: { kind: "talk", from: "顾远" },
+				trigger: { kind: "talk", from: "Glen" },
 				action: {
 					stopReason: "toolUse",
 					textChars: 80,
 					thinkingChars: 0,
-					toolCalls: [{ name: "talk", argsChars: 120, target: "韩沐" }],
+					toolCalls: [{ name: "talk", argsChars: 120, target: "Hana" }],
 				},
 				usage: {
 					input: 200_000,
@@ -1049,13 +1049,13 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 				h,
 				palette, undefined,
 			"zh");
-			expect(lines.length, `超长名 ${tabObj.key}@${w}x${h} 行数应为 ${h}`).toBe(
+			expect(lines.length, `long name ${tabObj.key}@${w}x${h} line count should be ${h}`).toBe(
 				h,
 			);
 			for (let r = 0; r < lines.length; r++) {
 				expect(
 					visibleWidth(lines[r]!),
-					`超长名 ${tabObj.key}@${w}x${h} 第 ${r} 行宽应为 ${w}`,
+					`long name ${tabObj.key}@${w}x${h} row ${r} width should be ${w}`,
 				).toBe(w);
 			}
 		}
@@ -1080,11 +1080,11 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		expect(
 			/\{\{PERSON_tqx[^\s]*\s+11117580 tok/.test(joined) &&
 				!joined.includes("(pei)"),
-			`@${width} 超长中文名应截断且不显示 (pei)：${joined}`,
+			`@${width} long codename should truncate without (pei): ${joined}`,
 		).toBeTruthy();
 		expect(
-			/顾远\s+128105089 tok/.test(joined) && !joined.includes("顾远(gu)"),
-			`@${width} 必须仅展示顾远中文名：${joined}`,
+			/Glen\s+128105089 tok/.test(joined) && !joined.includes("Glen(gu)"),
+			`@${width} must show only Glen's codename: ${joined}`,
 		).toBeTruthy();
 
 		const memberLines = plainLines.filter(
@@ -1092,7 +1092,7 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		);
 		expect(
 			memberLines.length,
-			`@${width} 应渲染全部 4 个成员行，实际 ${memberLines.length}`,
+			`@${width} should render all 4 member rows, actual ${memberLines.length}`,
 		).toBe(4);
 
 		// Check that each member row's right-hand progress-bar start column, the tok column end and the closing bracket all line up with no dropped row.
@@ -1100,37 +1100,37 @@ it("成本视图：超长成员名保持列对齐、右侧进度条完整与中�
 		const tokEnds = new Set();
 		for (const ml of memberLines) {
 			const barMatch = /[█░]{6,8}\s*│$/.exec(ml);
-			if (!barMatch) throw new Error(`@${width} 成员行右侧进度条缺失：${ml}`);
+			if (!barMatch) throw new Error(`@${width} member row is missing its right progress bar: ${ml}`);
 			const barStartCol = visibleWidth(ml.slice(0, barMatch.index));
 			barStarts.add(barStartCol);
 			const tokIdx = ml.indexOf(" tok");
-			expect(tokIdx, `成员行缺少 tok：${ml}`).not.toBe(-1);
+			expect(tokIdx, `member row is missing tok: ${ml}`).not.toBe(-1);
 			tokEnds.add(visibleWidth(ml.slice(0, tokIdx)));
 			const openBracket = ml.indexOf("[");
 			if (openBracket !== -1) {
 				expect(
 					ml.indexOf("]", openBracket),
-					`模型标签方括号未闭合：${ml}`,
+					`model label bracket is unclosed: ${ml}`,
 				).toBeGreaterThan(openBracket);
 			}
 		}
 		expect(
 			barStarts.size,
-			`@${width} 所有成员行的进度条必须左端对齐，实际列：${JSON.stringify([...barStarts])}`,
+			`@${width} progress bars on all member rows must share a left edge; actual columns: ${JSON.stringify([...barStarts])}`,
 		).toBe(1);
 		expect(
 			tokEnds.size,
-			`@${width} 所有成员行的 tok 单位列必须对齐，实际列：${JSON.stringify([...tokEnds])}`,
+			`@${width} tok unit columns on all member rows must align; actual columns: ${JSON.stringify([...tokEnds])}`,
 		).toBe(1);
 	}
 });
 
-it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用、渲染弹窗并支持 --plain 输出", async () => {
+it("cost view: goal-tree tab aggregates subtree duration/tokens/cost by top-level goal, renders popups, and supports --plain", async () => {
 	const { renderGoalTreePlain } = costMod;
-	expect(parseCostArgs("goals").tab, "goals 参数应定位到目标树页签").toBe(
+	expect(parseCostArgs("goals").tab, "goals should select the goal tree tab").toBe(
 		"goals",
 	);
-	expect(parseCostArgs("6").tab, "数字 6 应定位到目标树页签").toBe("goals");
+	expect(parseCostArgs("6").tab, "number 6 should select the goal tree tab").toBe("goals");
 
 	const snap = buildCostSnapshot({
 		members: [],
@@ -1140,7 +1140,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 				version: 1,
 				taskId: "t-l2a",
 				member: "w1",
-				codename: "阿岩",
+				codename: "Alex",
 				role: "worker",
 				department: "eng",
 				status: "done",
@@ -1157,7 +1157,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 				cost: 0.042,
 				worktree: true,
 				retries: 0,
-				title: "实现分段锁LRU",
+				title: "Segment-lock LRU",
 				parentTaskId: "t-l1",
 				rootTaskId: "t-root",
 			},
@@ -1165,7 +1165,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 				version: 1,
 				taskId: "t-l1",
 				member: "m1",
-				codename: "林舟",
+				codename: "Lin",
 				role: "manager",
 				department: "eng",
 				status: "done",
@@ -1182,7 +1182,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 				cost: 0.018,
 				worktree: false,
 				retries: 0,
-				title: "缓存层拆分统筹",
+				title: "Cache layer split coordination",
 				parentTaskId: "t-root",
 				rootTaskId: "t-root",
 			},
@@ -1191,28 +1191,28 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 			{
 				taskId: "t-root",
 				assigner: "user",
-				assignerLabel: "用户",
+				assignerLabel: "user",
 				target: "boss",
 				targetLabel: "boss",
 				department: "",
 				state: "active",
-				title: "重构缓存引擎",
+				title: "Cache refactor",
 				rootTaskId: "t-root",
-				text: "完成全仓缓存重构",
+				text: "Complete repo-wide cache refactor",
 				createdAt: 1_000,
 			},
 			{
 				taskId: "t-l2b",
 				assigner: "m1",
-				assignerLabel: "林舟",
+				assignerLabel: "Lin",
 				target: "w2",
-				targetLabel: "何明",
+				targetLabel: "Ming",
 				department: "eng",
 				state: "active",
-				title: "补齐监控指标",
+				title: "Add metrics",
 				parentTaskId: "t-l1",
 				rootTaskId: "t-root",
-				text: "编写监控指标",
+				text: "Write metrics",
 				createdAt: 3_000,
 			},
 		],
@@ -1221,32 +1221,32 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 				version: 1,
 				taskId: "t-l2a",
 				assigner: "m1",
-				assignerLabel: "林舟",
+				assignerLabel: "Lin",
 				target: "w1",
-				targetLabel: "阿岩",
+				targetLabel: "Alex",
 				department: "eng",
-				title: "实现分段锁LRU",
+				title: "Segment-lock LRU",
 				parentTaskId: "t-l1",
 				rootTaskId: "t-root",
-				text: "实现分段锁 LRU 淘汰策略",
+				text: "Segment-lock LRU eviction",
 				outcome: "done",
 				createdAt: 2_000,
 				finishedAt: 12_000,
 				durationMs: 10_000,
 				closedBy: "m1",
-				closedByLabel: "林舟",
-				summary: "单测全绿",
+				closedByLabel: "Lin",
+				summary: "All unit tests green",
 			},
 		],
 	});
 
 	expect(
 		snap.goalRootCount === 1 && snap.goalRows.length === 4,
-		`应汇总为 1 个根目标共 4 个节点，实际 root=${snap.goalRootCount} rows=${snap.goalRows.length}`,
+		`should aggregate 1 root goal with 4 nodes, actual root=${snap.goalRootCount} rows=${snap.goalRows.length}`,
 	).toBeTruthy();
 	const rootRow = snap.goalRows[0];
 	if (!rootRow)
-		throw new Error(`应汇总出根目标行，实际 ${JSON.stringify(snap.goalRows)}`);
+		throw new Error(`should produce a root goal row, actual ${JSON.stringify(snap.goalRows)}`);
 	expect(
 		rootRow.taskId === "t-root" &&
 			rootRow.isLive === true &&
@@ -1255,7 +1255,7 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 			rootRow.treeLive === 2 &&
 			rootRow.treeTokens === 5000 &&
 			Math.abs(rootRow.treeCost - 0.06) < 1e-6,
-		`根目标子树汇总错误：${JSON.stringify(rootRow)}`,
+		`root goal subtree aggregation is wrong: ${JSON.stringify(rootRow)}`,
 	).toBeTruthy();
 
 	const palette = createPalette(undefined, false);
@@ -1279,14 +1279,14 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 		"zh");
 		expect(
 			lines.length === h && lines.every((l) => visibleWidth(l) === w),
-			`goals@${w}x${h} 尺寸应严格对齐`,
+			`goals@${w}x${h} size should align exactly`,
 		).toBeTruthy();
 		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
 		expect(
-			plain.includes("重构缓存引擎") &&
-				plain.includes("实现分段锁LRU") &&
+			plain.includes("Cache refactor") &&
+				plain.includes("Segment-lock LRU") &&
 				plain.includes("[在途]"),
-			`目标树页签应展示根目标、子任务与在途标记：\n${plain}`,
+			`goal tree tab should show the root goal, child task, and in-flight mark: \n${plain}`,
 		).toBeTruthy();
 
 		const modalLines = renderCostView(
@@ -1311,27 +1311,27 @@ it("成本视图：6 目标树页签按大目标汇总子树耗时/Token/费用�
 		expect(
 			modalPlain.includes("目标任务详情") &&
 				modalPlain.includes("总Token=5000"),
-			`目标树 Enter 详情应显示整棵子树统计：\n${modalPlain}`,
+			`Enter on the goal tree should show whole-subtree stats: \n${modalPlain}`,
 		).toBeTruthy();
 	}
 
 	const plainReport = renderGoalTreePlain(snap.goalRows, "zh").join("\n");
 	expect(
 		plainReport.includes("按大目标汇总（任务树）") &&
-			plainReport.includes("重构缓存引擎") &&
+			plainReport.includes("Cache refactor") &&
 			plainReport.includes("共 4 项（完工 2/在途 2）"),
-		`--plain 目标树文本输出不完整：\n${plainReport}`,
+		`--plain goal tree text output is incomplete: \n${plainReport}`,
 	).toBeTruthy();
 });
 
-it("成本视图：宽屏下目标树长标题、成员表长模型名与总览模型标签不再硬截断", () => {
+it("cost view: wide screens no longer hard-truncate long goal-tree titles, member-table model names, or overview model labels", () => {
 	const palette = createPalette(fakeTheme("dark"), false);
-	const longGoal = "对 HEAD dc3a500 的「rack-route 边界与重试策略」做独立复核";
+	const longGoal = "Independently review rack-route boundaries and retry policy at HEAD dc3a500";
 	const longModel = "anthropic/claude-sonnet-4-5-20250929";
 	const snap = buildCostSnapshot({
 		members: [
 			{
-				who: "阿岩(w1)",
+				who: "Alex(w1)",
 				name: "w1",
 				role: "worker",
 				tokens: 50_000,
@@ -1355,8 +1355,8 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 				assigner: "boss",
 				assignerLabel: "boss",
 				target: "w1",
-				targetLabel: "阿岩",
-				department: "修复部",
+				targetLabel: "Alex",
+				department: "fix",
 				text: longGoal,
 				outcome: "done",
 				createdAt: 1_000,
@@ -1364,7 +1364,7 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 				durationMs: 9_000,
 				closedBy: "boss",
 				closedByLabel: "boss",
-				summary: "复核完成",
+				summary: "Review complete",
 			},
 		],
 	});
@@ -1386,8 +1386,8 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
-		goalsPlain.includes(`${longGoal} (阿岩)`),
-		`goals@140 宽屏应完整展示无 title 的长目标：\n${goalsPlain}`,
+		goalsPlain.includes(`${longGoal} (Alex)`),
+		`goals@140 should show the full long goal without a title: \n${goalsPlain}`,
 	).toBeTruthy();
 
 	const agentsPlain = renderCostView(
@@ -1408,7 +1408,7 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 		.join("\n");
 	expect(
 		agentsPlain.includes(longModel),
-		`agents@140 宽屏应完整展示长模型名而非硬截 18 列：\n${agentsPlain}`,
+		`agents@140 should show the full model name instead of hard-cutting at 18 columns: \n${agentsPlain}`,
 	).toBeTruthy();
 
 	const overviewPlain = renderCostView(
@@ -1430,11 +1430,11 @@ it("成本视图：宽屏下目标树长标题、成员表长模型名与总览�
 	expect(
 		overviewPlain.includes(`[${longModel}]`) ||
 			overviewPlain.includes("claude-sonnet-4-5-20250929]"),
-		`overview@150 宽屏模型标签不应被硬截在 20 列：\n${overviewPlain}`,
+		`overview@150 model labels should not be hard-cut at 20 columns: \n${overviewPlain}`,
 	).toBeTruthy();
 });
 
-it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp 立刻生效", () => {
+it("cost view: scrolling past the list/detail bottom then one reverse pageUp takes effect immediately", () => {
 	const baseTs = 1_760_000_000_000;
 	const turnRecord = (
 		ts: number,
@@ -1447,9 +1447,9 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		ts,
 		agent: {
 			name: "w1",
-			codename: "阿岩",
+			codename: "Alex",
 			role: "worker",
-			department: "修复部",
+			department: "fix",
 		},
 		model: { provider: "magpie", id: "grok-code-fast-1" },
 		trigger: { kind: "talk", from: "boss" },
@@ -1513,8 +1513,8 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
 	const firstTool = (text: string): string => {
 		const match = /(?:tool|bulk)_\d\d/.exec(text);
-		expect(match, `工具页应出现工具名：\n${text.slice(0, 200)}`).toBeTruthy();
-		if (!match) throw new Error(`工具名未出现：${text.slice(0, 200)}`);
+		expect(match, `tool tab should show a tool name: \n${text.slice(0, 200)}`).toBeTruthy();
+		if (!match) throw new Error(`tool name did not appear: ${text.slice(0, 200)}`);
 		return match[0];
 	};
 	try {
@@ -1522,7 +1522,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		const topAtStart = firstTool(plainText());
 		expect(
 			topAtStart,
-			`工具列表顶部应为费用最高的 tool_00：${topAtStart}`,
+			`the tool list top should be the costliest tool_00: ${topAtStart}`,
 		).toBe("tool_00");
 		// Scroll to the bottom the render confirmed first (that frame hands the bound to the input side).
 		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
@@ -1533,7 +1533,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		const topAfterUp = firstTool(plainText());
 		expect(
 			topAfterUp,
-			`合并重绘前连按 PgDn 再 PgUp，最后一帧应已上移：仍停在 ${topAfterUp}（底部 ${topAtBottom}）`,
+			`press PgDn then PgUp before a merged repaint; the last frame should move up: still at ${topAfterUp} (bottom ${topAtBottom}）`,
 		).not.toBe(topAtBottom);
 
 		// Mouse wheel and keys share the same clamping path.
@@ -1544,7 +1544,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		const wheelAfterUp = firstTool(plainText());
 		expect(
 			wheelAfterUp,
-			`滚轮到底后继续下滚再上滚一格，最后一帧应已上移：仍停在 ${wheelAfterUp}（底部 ${wheelBottom}）`,
+			`after wheel-to-bottom, one more down then one up; the last frame should move up: still at ${wheelAfterUp} (bottom ${wheelBottom}）`,
 		).not.toBe(wheelBottom);
 
 		// The turn detail popup gets the same reverse-step check with no render in between.
@@ -1554,7 +1554,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		const opened = plainText();
 		expect(
 			opened.includes("回合详情"),
-			`turns 按 Enter 应打开回合详情：${opened.slice(0, 200)}`,
+			`Enter on turns should open turn detail: ${opened.slice(0, 200)}`,
 		).toBeTruthy();
 		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
 		const detailAtBottom = plainText();
@@ -1563,7 +1563,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		const detailAfterUp = plainText();
 		expect(
 			detailAfterUp,
-			"详情滚到底后连按 PgDn 再 PgUp，最后一帧应已上移",
+			"after detail scroll-to-bottom, PgDn then PgUp should move the last frame up",
 		).not.toBe(detailAtBottom);
 
 		// An empty-state frame must zero the tool/cache page input bound instead of inheriting the previous page's leftover bound.
@@ -1585,7 +1585,7 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		renderCostView(emptySnap, emptyToolsState, 100, 24, palette, undefined, "zh");
 		expect(
 			emptyToolsState.scrollLimit,
-			`无 trace 的工具页上限应归零：${emptyToolsState.scrollLimit}`,
+			`the tools tab limit should reset to zero without traces: ${emptyToolsState.scrollLimit}`,
 		).toBe(0);
 		const emptyCacheState: CostViewState = {
 			tab: "cache",
@@ -1599,20 +1599,20 @@ it("成本视图：列表与详情滚到底后继续下滚，反向一次 pageUp
 		renderCostView(emptySnap, emptyCacheState, 100, 24, palette, undefined, "zh");
 		expect(
 			emptyCacheState.scrollLimit,
-			`无 miss 的缓存页上限应归零：${emptyCacheState.scrollLimit}`,
+			`the cache tab limit should reset to zero without misses: ${emptyCacheState.scrollLimit}`,
 		).toBe(0);
 	} finally {
 		comp.dispose();
 	}
 });
 
-it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详情", () => {
+it("cost view: after a live list shrink, Enter opens the detail for the current highlighted valid row", () => {
 	const baseTs = 1_760_000_000_000;
 	const turn = (ts: number): TokenTraceRecord => ({
 		version: 1,
 		kind: "turn",
 		ts,
-		agent: { name: "boss", codename: "前台", role: "boss", department: "" },
+		agent: { name: "boss", codename: "Front desk", role: "boss", department: "" },
 		model: { provider: "magpie", id: "grok-code-fast-1" },
 		trigger: { kind: "talk", from: "boss" },
 		action: {
@@ -1641,9 +1641,9 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		version: 1,
 		taskId,
 		member: "w1",
-		codename: "阿岩",
+		codename: "Alex",
 		role: "worker",
-		department: "修复部",
+		department: "fix",
 		status: "done",
 		startedAt: baseTs,
 		finishedAt: baseTs + 1000,
@@ -1662,25 +1662,25 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 			cost: 0.05,
 		},
 		members: [
-			{ who: "甲(a1)", name: "a1", role: "worker", tokens: 100, cost: 0.3 },
-			{ who: "乙(a2)", name: "a2", role: "worker", tokens: 100, cost: 0.2 },
-			{ who: "丙(a3)", name: "a3", role: "worker", tokens: 100, cost: 0.1 },
+			{ who: "A(a1)", name: "a1", role: "worker", tokens: 100, cost: 0.3 },
+			{ who: "B(a2)", name: "a2", role: "worker", tokens: 100, cost: 0.2 },
+			{ who: "C(a3)", name: "a3", role: "worker", tokens: 100, cost: 0.1 },
 		],
 		metrics: [
-			metric("t-root", "根目标", 0.03),
-			metric("t-c1", "子任务一", 0.02),
-			metric("t-c2", "子任务二", 0.01),
+			metric("t-root", "Root goal", 0.03),
+			metric("t-c1", "Child one", 0.02),
+			metric("t-c2", "Child two", 0.01),
 		],
 		tasks: [
 			{
 				taskId: "t-root",
 				assigner: "user",
-				assignerLabel: "用户",
+				assignerLabel: "user",
 				target: "boss",
 				targetLabel: "boss",
 				department: "",
 				state: "active",
-				title: "根目标",
+				title: "Root goal",
 				rootTaskId: "t-root",
 				text: "",
 				createdAt: baseTs,
@@ -1718,8 +1718,8 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		comp.handleInput("\r");
 		const twoRowDetail = plainText();
 		expect(
-			twoRowDetail.includes("成员详情 · 甲(a1)"),
-			`缩为两行后第一次上键应选中前一行并 Enter 打开：${twoRowDetail.slice(0, 200)}`,
+			twoRowDetail.includes("成员详情 · A(a1)"),
+			`after shrinking to two rows, the first Up should select the previous row and Enter open it: ${twoRowDetail.slice(0, 200)}`,
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
@@ -1730,13 +1730,13 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		notifyChange();
 		expect(
 			plainText().includes("成员明细与模型分布"),
-			"成员页应已按缩短后的列表重绘",
+			"the members page should redraw with the shortened list",
 		).toBeTruthy();
 		comp.handleInput("\r");
 		const agentDetail = plainText();
 		expect(
 			agentDetail.includes("成员详情 · boss(前台)"),
-			`Enter 应按当前高亮行打开 boss 详情：${agentDetail.slice(0, 200)}`,
+			`Enter should open boss detail for the current highlighted row: ${agentDetail.slice(0, 200)}`,
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
@@ -1751,7 +1751,7 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		comp.handleInput("\r");
 		expect(
 			plainText().includes("回合详情"),
-			"回合页缩短列表后 Enter 应打开当前高亮回合",
+			"after the turns list shrinks, Enter should open the current highlighted turn",
 		).toBeTruthy();
 		comp.handleInput("\x1b");
 
@@ -1760,21 +1760,21 @@ it("成本视图：实时缩短列表后 Enter 按当前高亮合法行打开详
 		plainText();
 		comp.handleInput("\x1b[6~");
 		plainText();
-		input.metrics = [metric("t-root", "根目标", 0.03)];
+		input.metrics = [metric("t-root", "Root goal", 0.03)];
 		notifyChange();
 		plainText();
 		comp.handleInput("\r");
 		const goalDetail = plainText();
 		expect(
-			goalDetail.includes("目标任务详情 · 根目标"),
-			`目标树缩短后 Enter 应打开当前高亮根目标：${goalDetail.slice(0, 200)}`,
+			goalDetail.includes("目标任务详情 · Root goal"),
+			`after the goal tree shrinks, Enter should open the current highlighted root goal: ${goalDetail.slice(0, 200)}`,
 		).toBeTruthy();
 	} finally {
 		comp.dispose();
 	}
 });
 
-it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复，目标仍在时详情保留", () => {
+it("cost view: a live refresh removing the detail target closes the popup and restores keys; an existing target keeps the detail", () => {
 	const input: CostSnapshotInput = makeRichSnapshotInput();
 	input.traces = [];
 	let onChange = () => {};
@@ -1811,8 +1811,8 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	comp.handleInput("\r");
 	const opened = plainText();
 	expect(
-		opened.includes("成员详情 · 阿岩(w1)"),
-		`Enter 应打开阿岩详情：${opened.slice(0, 200)}`,
+		opened.includes("成员详情 · Alex(w1)"),
+		`Enter should open Alex detail: ${opened.slice(0, 200)}`,
 	).toBeTruthy();
 
 	// A live refresh removes the detail target: press keys without repainting first and the keyboard must already be restored.
@@ -1821,14 +1821,14 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	comp.handleInput("5");
 	expect(
 		comp.currentTab,
-		`详情目标消失后按 5 应切换回合流水，实际 ${comp.currentTab}`,
+		`after the detail target disappears, key 5 should switch to turns; actual ${comp.currentTab}`,
 	).toBe("turns");
 	const turnsPlain = plainText();
 	expect(
 		!turnsPlain.includes("成员详情 · ") && turnsPlain.includes("回合流水"),
-		`目标消失后不应再画详情弹窗，且应处于回合流水页：\n${turnsPlain}`,
+		`after the target disappears no detail popup should be drawn and the turns tab should be active: \n${turnsPlain}`,
 	).toBeTruthy();
-	expect(closed, "切页不应关闭窗口").toBe(0);
+	expect(closed, "switching tabs should not close the window").toBe(0);
 
 	// Refresh while the target still exists: the detail is kept and scroll / Esc behave as usual.
 	comp.handleInput("2");
@@ -1836,29 +1836,29 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	comp.handleInput("\r");
 	const keeper = plainText();
 	expect(
-		keeper.includes("成员详情 · 周审(r1)"),
-		`Enter 应打开周审详情：${keeper.slice(0, 200)}`,
+		keeper.includes("成员详情 · Sam(r1)"),
+		`Enter should open Sam detail: ${keeper.slice(0, 200)}`,
 	).toBeTruthy();
 	input.now = (input.now ?? 0) + 1;
 	onChange();
 	const afterRefresh = plainText();
 	expect(
-		afterRefresh.includes("成员详情 · 周审(r1)"),
-		`目标仍在时刷新应保留详情：${afterRefresh.slice(0, 200)}`,
+		afterRefresh.includes("成员详情 · Sam(r1)"),
+		`an existing target should keep its detail after refresh: ${afterRefresh.slice(0, 200)}`,
 	).toBeTruthy();
 	comp.handleInput("\x1b[A");
 	const afterScroll = plainText();
 	expect(
-		afterScroll.includes("成员详情 · 周审(r1)"),
-		"目标仍在时详情滚动应正常",
+		afterScroll.includes("成员详情 · Sam(r1)"),
+		"detail scrolling should work while the target exists",
 	).toBeTruthy();
 	comp.handleInput("\x1b");
 	const closedDetail = plainText();
 	expect(
 		!closedDetail.includes("成员详情 · "),
-		`Esc 应关闭详情：${closedDetail.slice(0, 200)}`,
+		`Esc should close the detail: ${closedDetail.slice(0, 200)}`,
 	).toBeTruthy();
-	expect(closed, "详情交互不应关闭窗口").toBe(0);
+	expect(closed, "detail interaction should not close the window").toBe(0);
 
 	// Turn detail matches on turnRecordKey; after the target is removed the number keys recover immediately too.
 	comp.handleInput("5");
@@ -1869,9 +1869,9 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 			ts: 5_000,
 			agent: {
 				name: "w1",
-				codename: "阿岩",
+				codename: "Alex",
 				role: "worker",
-				department: "核心",
+				department: "core",
 			},
 			model: { provider: "stub", id: "fast-worker" },
 			trigger: { kind: "user" },
@@ -1898,24 +1898,24 @@ it("成本视图：实时刷新移除详情目标后弹窗消失且键盘恢复�
 	comp.handleInput("\r");
 	const turnOpened = plainText();
 	expect(
-		turnOpened.includes("回合详情 · 阿岩(w1)"),
-		`Enter 应打开回合详情：${turnOpened.slice(0, 200)}`,
+		turnOpened.includes("回合详情 · Alex(w1)"),
+		`Enter should open turn detail: ${turnOpened.slice(0, 200)}`,
 	).toBeTruthy();
 	input.traces = [];
 	onChange();
 	comp.handleInput("1");
 	expect(
 		comp.currentTab,
-		`回合详情目标消失后按 1 应切总览，实际 ${comp.currentTab}`,
+		`after the turn detail target disappears, key 1 should switch to overview; actual ${comp.currentTab}`,
 	).toBe("overview");
 	const overviewPlain = plainText();
 	expect(
 		!overviewPlain.includes("回合详情 · "),
-		`回合目标消失后不应再画详情弹窗：\n${overviewPlain}`,
+		`after the turn target disappears no detail popup should be drawn: \n${overviewPlain}`,
 	).toBeTruthy();
 });
 
-it("成本视图：默认 en 语言下六页签 UI 文案全英文（zh 逐字保留另测）", () => {
+it("cost view: six-tab UI copy is all English in the default en locale (zh literals tested separately)", () => {
 	const palette = createPalette(fakeTheme("dark"), false);
 	const snap = buildCostSnapshot(makeRichSnapshotInput());
 	const zhUiTokens = [
@@ -1943,19 +1943,19 @@ it("成本视图：默认 en 语言下六页签 UI 文案全英文（zh 逐字�
 			.join("\n");
 	expect(
 		en("overview").includes("boss(front desk)"),
-		`en 总览应展示 boss(front desk)：\n${en("overview").slice(0, 120)}`,
+		`en overview should show boss(front desk): \n${en("overview").slice(0, 120)}`,
 	).toBeTruthy();
 	for (const tabObj of COST_TABS) {
 		const plain = en(tabObj.key);
 		for (const token of zhUiTokens) {
-			expect(plain.includes(token), `en ${tabObj.key} 不应残留中文 UI 文案 \`${token}\``).toBe(false);
+			expect(plain.includes(token), `en ${tabObj.key} must not retain zh UI copy \`${token}\``).toBe(false);
 		}
-		expect(plain.includes(pickCostTabLabelForTest(tabObj.key)), `en ${tabObj.key} 应出现英文页签名`).toBeTruthy();
+		expect(plain.includes(pickCostTabLabelForTest(tabObj.key)), `en ${tabObj.key} should show the English tab label`).toBeTruthy();
 	}
 	const helpPlain = en("overview", true, 130, 40);
-	expect(helpPlain.includes("Cost analysis window shortcuts"), `en 帮助弹窗标题：\n${helpPlain.slice(0, 200)}`).toBeTruthy();
+	expect(helpPlain.includes("Cost analysis window shortcuts"), `en help popup title: \n${helpPlain.slice(0, 200)}`).toBeTruthy();
 	for (const token of zhUiTokens) {
-		expect(helpPlain.includes(token), `en 帮助弹窗不应残留中文 UI 文案 \`${token}\``).toBe(false);
+		expect(helpPlain.includes(token), `en help dialog must not retain zh UI copy \`${token}\``).toBe(false);
 	}
 });
 
@@ -1972,7 +1972,7 @@ function pickCostTabLabelForTest(key: string): string {
 	return labels[key] ?? "";
 }
 
-it("成本视图：错误屏标题与原因随语言切换（en 默认 / zh 逐字保留）", () => {
+it("cost view: error screen title and reason follow the locale (en default / zh literals preserved)", () => {
 	const brokenInput = () => {
 		throw new Error("loadCostReport failed: /tmp/cost.json unreadable");
 	};
@@ -2001,18 +2001,18 @@ it("成本视图：错误屏标题与原因随语言切换（en 默认 / zh 逐�
 			enText.includes("loadCostReport failed") &&
 			!enText.includes("原因") &&
 			!enText.includes("成本窗口"),
-		`en 错误屏应为英文：[${enText.replace(/\s+/g, " ").slice(0, 400)}]`,
+		`en error screen should be English: [${enText.replace(/\s+/g, " ").slice(0, 400)}]`,
 	).toBeTruthy();
 	const zhText = renderError("zh");
 	expect(
 		zhText.includes("steward 成本窗口读取用量数据失败 · 按 q 关闭") &&
 			zhText.includes("原因:") &&
 			zhText.includes("loadCostReport failed"),
-		`zh 错误屏应逐字保留：[${zhText.replace(/\s+/g, " ").slice(0, 400)}]`,
+		`zh error screen should keep the exact wording: [${zhText.replace(/\s+/g, " ").slice(0, 400)}]`,
 	).toBeTruthy();
 });
 
-it("成本视图：triggerLabel 全 kind 双语（en 零 CJK、zh 逐字迁移前中文）", () => {
+it("cost view: triggerLabel is bilingual for all kinds (en has zero CJK, zh keeps pre-migration text)", () => {
 	const palette = createPalette(fakeTheme("dark"), false);
 	const baseTs = 1_760_000_000_000;
 	const triggers: { kind: string; from?: string; isError?: boolean }[] = [
@@ -2086,7 +2086,7 @@ it("成本视图：triggerLabel 全 kind 双语（en 零 CJK、zh 逐字迁移�
 	// Read the label back out of the turn detail page: `  trigger: <label>    error: <yes|no>`.
 	const segment = (lang: "en" | "zh", index: number): string => {
 		const record = snap.recentTurns.find((r) => r.ts === baseTs + index * 1000);
-		expect(record, `缺少第 ${index} 条 trace`).toBeTruthy();
+		expect(record, `missing trace at index ${index}`).toBeTruthy();
 		const text = stripTerminalSequences(
 			renderCostView(
 				snap,
@@ -2106,7 +2106,7 @@ it("成本视图：triggerLabel 全 kind 双语（en 零 CJK、zh 逐字迁移�
 				lang).join("\n"),
 		);
 		const hit = text.match(/trigger:\s*(.*?)\s{2,}error:/);
-		expect(hit, `${lang} 回合详情缺少 trigger 行：${text.replace(/\s+/g, " ").slice(0, 200)}`).toBeTruthy();
+		expect(hit, `${lang} turn detail is missing the trigger line: ${text.replace(/\s+/g, " ").slice(0, 200)}`).toBeTruthy();
 		return hit![1]!;
 	};
 
@@ -2115,9 +2115,9 @@ it("成本视图：triggerLabel 全 kind 双语（en 零 CJK、zh 逐字迁移�
 		const zh = segment("zh", i);
 		expect(
 			!/[\u4e00-\u9fff]/.test(en),
-			`en triggerLabel(${triggers[i]!.kind}) 泄漏中文：[${en}]`,
+			`en triggerLabel(${triggers[i]!.kind}) leaked Chinese: [${en}]`,
 		).toBeTruthy();
-		expect(en, `en triggerLabel(${triggers[i]!.kind}) 逐字：${en}`).toBe(expectedEn[i]!);
-		expect(zh, `zh triggerLabel(${triggers[i]!.kind}) 逐字：${zh}`).toBe(expectedZh[i]!);
+		expect(en, `en triggerLabel(${triggers[i]!.kind}) verbatim: ${en}`).toBe(expectedEn[i]!);
+		expect(zh, `zh triggerLabel(${triggers[i]!.kind}) verbatim: ${zh}`).toBe(expectedZh[i]!);
 	}
 });

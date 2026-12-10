@@ -15,7 +15,7 @@ import {
  * literal used before the migration (before commit 04da1b4) — so that later copy edits cannot quietly turn Chinese
  * into English or the other way round.
  */
-it("settings/i18n：角色标签 en/zh 取值不同且 zh 逐字保留", () => {
+it("settings/i18n: zh role labels differ from en and keep the legacy text verbatim", () => {
 	const expectedZh: Record<string, string> = {
 		manager: "部长 (manager)",
 		worker: "执行者 (worker)",
@@ -31,16 +31,16 @@ it("settings/i18n：角色标签 en/zh 取值不同且 zh 逐字保留", () => {
 	for (const role of ["manager", "worker", "reviewer", "planner"] as const) {
 		const text = ROLE_LABELS[role];
 		expect(pickLang("en", text), `${role} en`).toBe(expectedEn[role]);
-		expect(pickLang("zh", text), `${role} zh 必须逐字保持迁移前文案`).toBe(
+		expect(pickLang("zh", text), `${role} zh must keep the pre-migration text verbatim`).toBe(
 			expectedZh[role],
 		);
-		expect(pickLang("en", text), `${role} en/zh 不得取同值`).not.toBe(
+		expect(pickLang("en", text), `${role} en/zh must not share the same value`).not.toBe(
 			pickLang("zh", text),
 		);
 	}
 });
 
-it("settings/i18n：语言项与跟随/继承标签 en/zh 取值不同且 zh 逐字保留", () => {
+it("settings/i18n: language, follow and inherit labels differ between en/zh, with zh kept verbatim", () => {
 	expect(languageDisplayLabel("en")).toBe("en (English)");
 	expect(languageDisplayLabel("zh")).toBe("zh (中文)");
 
@@ -57,21 +57,21 @@ it("settings/i18n：语言项与跟随/继承标签 en/zh 取值不同且 zh 逐
 	expect(followLeaderLabel(1, "zh")).toBe(followBossLabel("zh"));
 });
 
-it("settings/i18n：生效配置摘要随 cfg.language 切换，默认（未配置）走英文", () => {
+it("settings/i18n: effective-config summary follows cfg.language and defaults to English when unset", () => {
 	const zhSummary = formatSettingsSummary(
 		{ ...DEFAULT_CONFIG, language: "zh" },
 		"/tmp/config.json",
 	);
 	const enSummary = formatSettingsSummary(DEFAULT_CONFIG, "/tmp/config.json");
-	expect(zhSummary, "zh 摘要应逐字保留中文表头").toContain(
+	expect(zhSummary, "zh summary keeps the Chinese header verbatim").toContain(
 		"Steward 当前生效配置（默认写入：/tmp/config.json）",
 	);
 	expect(zhSummary).toContain("zh (中文)");
-	expect(enSummary, "未配置 language 时默认英文").toContain(
+	expect(enSummary, "defaults to English when language is unset").toContain(
 		"Steward Active Settings (default write target: /tmp/config.json)",
 	);
 	expect(enSummary).toContain("en (English)");
-	expect(enSummary.includes("当前生效配置"), "en 摘要不得残留中文表头").toBe(
+	expect(enSummary.includes("当前生效配置"), "en summary must not retain the Chinese header").toBe(
 		false,
 	);
 });

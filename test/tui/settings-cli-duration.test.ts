@@ -10,18 +10,18 @@ function durationPatch(key: string, value: string): number | undefined {
 
 const DURATION_KEYS = ["taskTimeoutMs", "maxTaskDurationMs"] as const;
 
-it("settings/cli-duration：非法时长在 taskTimeoutMs/maxTaskDurationMs 下一律拒绝，绝不静默写 0 或 NaN", () => {
+it("settings/cli-duration: illegal durations are always rejected for taskTimeoutMs/maxTaskDurationMs, never silently written as 0 or NaN", () => {
 	for (const key of DURATION_KEYS) {
 		for (const bad of ["15min", "abc", "0.5", "-5", "1.5m²", "NaN", "Infinity"]) {
 			const res = parseSettingCliAssignment(key, bad);
-			expect(res.ok, `${key}=${bad} 必须拒绝`).toBe(false);
+			expect(res.ok, `${key}=${bad} must be rejected`).toBe(false);
 			if (!res.ok) {
-				expect(res.message.length, `${key}=${bad} 应给出可读报错`).toBeGreaterThan(0);
+				expect(res.message.length, `${key}=${bad} should produce a readable error`).toBeGreaterThan(0);
 			}
 		}
 		// An empty value goes to the usage hint and likewise must never be written.
 		const empty = parseSettingCliAssignment(key, "");
-		expect(empty.ok, `${key} 空值必须拒绝`).toBe(false);
+		expect(empty.ok, `${key} empty value must be rejected`).toBe(false);
 
 		// A legal spelling must still be writable, and NaN must never appear.
 		const cases: Array<[string, number]> = [
@@ -39,28 +39,28 @@ it("settings/cli-duration：非法时长在 taskTimeoutMs/maxTaskDurationMs 下�
 		];
 		for (const [value, expected] of cases) {
 			const got = durationPatch(key, value);
-			expect(Number.isNaN(got as number), `${key}=${value} 不得写出 NaN`).toBe(false);
-			expect(got, `${key}=${value} 应解析为 ${expected}`).toBe(expected);
+			expect(Number.isNaN(got as number), `${key}=${value} must not write NaN`).toBe(false);
+			expect(got, `${key}=${value} should parse to ${expected}`).toBe(expected);
 		}
 	}
 });
 
-it("settings/cli-duration：stallTimeoutMs 对非法输入（含 NaN 逃逸）报错，且仍要求 ≥ 1ms", () => {
+it("settings/cli-duration: stallTimeoutMs reports illegal input (including a NaN escape) and still requires >= 1ms", () => {
 	for (const bad of ["15min", "abc", "0.5", "-5", "0", "off", "none", "无"]) {
 		const res = parseSettingCliAssignment("stallTimeoutMs", bad);
-		expect(res.ok, `stallTimeoutMs=${bad} 必须拒绝`).toBe(false);
+		expect(res.ok, `stallTimeoutMs=${bad} must be rejected`).toBe(false);
 	}
 	// The old code only checked `ms < 1`; when parseDurationLabel returned NaN, `NaN < 1 === false` let NaN into the config.
 	const nanEscape = parseSettingCliAssignment("stallTimeoutMs", "abc");
-	expect(nanEscape.ok, "NaN 绝不能逃逸为合法配置").toBe(false);
+	expect(nanEscape.ok, "NaN must never escape as valid config").toBe(false);
 
-	expect(durationPatch("stallTimeoutMs", "120s"), "120s 应解析为 120000").toBe(120_000);
-	expect(durationPatch("stallTimeoutMs", "2m"), "2m 应解析为 120000").toBe(120_000);
-	expect(durationPatch("stallTimeoutMs", "900ms"), "900ms 应解析为 900").toBe(900);
+	expect(durationPatch("stallTimeoutMs", "120s"), "120s should parse to 120000").toBe(120_000);
+	expect(durationPatch("stallTimeoutMs", "2m"), "2m should parse to 120000").toBe(120_000);
+	expect(durationPatch("stallTimeoutMs", "900ms"), "900ms should parse to 900").toBe(900);
 	expect(Number.isNaN(durationPatch("stallTimeoutMs", "120s") as number)).toBe(false);
 });
 
-it("settings/cli-duration：其它数值分支同样不做 NaN 静默放行（回归护栏）", () => {
+it("settings/cli-duration: other numeric branches likewise never let NaN through silently (regression guard)", () => {
 	for (const [key, value] of [
 		["growthApprovalThreshold", "abc"],
 		["rackSize", "abc"],
@@ -74,7 +74,7 @@ it("settings/cli-duration：其它数值分支同样不做 NaN 静默放行（�
 		["cloneInlineTokenLimit", "abc"],
 	] as const) {
 		const res = parseSettingCliAssignment(key, value);
-		expect(res.ok, `${key}=${value} 必须拒绝`).toBe(false);
+		expect(res.ok, `${key}=${value} must be rejected`).toBe(false);
 	}
 	const validSpan = parseSettingCliAssignment("directSpanRemindThreshold", "9");
 	expect(validSpan.ok && validSpan.patch.directSpanRemindThreshold === 9).toBe(true);

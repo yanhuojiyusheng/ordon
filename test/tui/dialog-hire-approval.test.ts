@@ -39,29 +39,29 @@ const fakeCtx = (pick?: string) => {
 	return { ctx, seen };
 };
 
-it("审批弹窗：不传语言时全程英文（含默认 en 的线上路径）", async () => {
+it("hire dialog: fully English when no language is passed (including the default-en production path)", async () => {
 	const { ctx, seen } = fakeCtx();
 	const decision = await hireApprovalDialog(ctx, request(), new AbortController().signal);
-	expect(decision, "Esc 暂缓应返回 undefined").toBe(undefined);
+	expect(decision, "Esc defer should return undefined").toBe(undefined);
 	const lines = seen.title.split("\n");
-	expect(lines[0], `标题应为英文：${seen.title}`).toBe("Hire approval · req-7");
-	expect(lines[1], "审批理由原文照旧透传").toBe("single batch exceeds 30% of team size");
-	expect(lines[2], `成员行（ascii 括号 + 英文部门）：${lines[2]}`).toBe("阿岩 (w1) · worker · Member of \"核心组\"");
-	expect(lines[3], `嵌套部门 + 克隆来源：${lines[3]}`).toBe("w2 (w2) · manager · 核心组/Member of \"体验\" · cloned from w1");
-	expect(lines[4], `空部门写 Boss direct，不能留空：${lines[4]}`).toBe("w3 (w3) · reviewer · Boss direct");
-	expect(lines[5], `暂缓提示：${lines[5]}`).toBe("Esc to defer · reopen with /steward status");
-	expect(seen.options, `按钮也应英文：${JSON.stringify(seen.options)}`).toEqual(["Approve hire", "Refuse hire"]);
+	expect(lines[0], `title should be English: ${seen.title}`).toBe("Hire approval · req-7");
+	expect(lines[1], "approval reason passes through unchanged").toBe("single batch exceeds 30% of team size");
+	expect(lines[2], `member row (ascii parentheses + English department): ${lines[2]}`).toBe("阿岩 (w1) · worker · Member of \"核心组\"");
+	expect(lines[3], `nested department + clone source: ${lines[3]}`).toBe("w2 (w2) · manager · 核心组/Member of \"体验\" · cloned from w1");
+	expect(lines[4], `empty department reads Boss direct, never blank: ${lines[4]}`).toBe("w3 (w3) · reviewer · Boss direct");
+	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc to defer · reopen with /steward status");
+	expect(seen.options, `buttons should be English too: ${JSON.stringify(seen.options)}`).toEqual(["Approve hire", "Refuse hire"]);
 });
 
-it("审批弹窗：显式 zh 与迁移前逐字一致", async () => {
+it("hire dialog: explicit zh matches the pre-migration text verbatim", async () => {
 	const { ctx, seen } = fakeCtx("同意雇佣");
 	const decision = await hireApprovalDialog(ctx, request(), new AbortController().signal, "zh");
-	expect(decision, "点同意应返回 true").toBe(true);
+	expect(decision, "approving should return true").toBe(true);
 	const lines = seen.title.split("\n");
-	expect(lines[0], `标题：${seen.title}`).toBe("雇佣审批 · req-7");
-	expect(lines[2], `成员行（全角括号 + 中文部门）：${lines[2]}`).toBe("阿岩（w1） · worker · 「核心组」部门");
-	expect(lines[3], `嵌套部门 + 克隆来源：${lines[3]}`).toBe("w2（w2） · manager · 核心组/「体验」部门 · 克隆自 w1");
-	expect(lines[4], `空部门写 boss 直属：${lines[4]}`).toBe("w3（w3） · reviewer · boss 直属");
-	expect(lines[5], `暂缓提示：${lines[5]}`).toBe("Esc 暂缓 · /steward status 可重新打开");
-	expect(seen.options, `按钮：${JSON.stringify(seen.options)}`).toEqual(["同意雇佣", "拒绝雇佣"]);
+	expect(lines[0], `title: ${seen.title}`).toBe("雇佣审批 · req-7");
+	expect(lines[2], `member row (full-width parentheses + Chinese department): ${lines[2]}`).toBe("阿岩（w1） · worker · 「核心组」部门");
+	expect(lines[3], `nested department + clone source: ${lines[3]}`).toBe("w2（w2） · manager · 核心组/「体验」部门 · 克隆自 w1");
+	expect(lines[4], `empty department reads boss 直属: ${lines[4]}`).toBe("w3（w3） · reviewer · boss 直属");
+	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc 暂缓 · /steward status 可重新打开");
+	expect(seen.options, `buttons: ${JSON.stringify(seen.options)}`).toEqual(["同意雇佣", "拒绝雇佣"]);
 });

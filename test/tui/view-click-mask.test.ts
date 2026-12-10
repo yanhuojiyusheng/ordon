@@ -28,7 +28,7 @@ function mountView(): { comp: StewardViewComponent; feed: ViewFeed; inner: CompP
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
-			getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }),
+			getViewConfig: () => ({ motion: "off", ascii: false , language: "en" }),
 		}),
 		[],
 		() => {},
@@ -40,62 +40,62 @@ function mountView(): { comp: StewardViewComponent; feed: ViewFeed; inner: CompP
 /** Take a real member/manager card and its center coordinates (skipping the fixed user/boss/system nodes). */
 function pickCard(inner: CompPeek): { id: string; x: number; y: number } {
 	const layout = inner.lastLayout;
-	if (!layout) throw new Error("布局未生成");
+	if (!layout) throw new Error("layout was not produced");
 	const card = layout.cards.find((c) => !["user", "boss", "system"].includes(c.id) && c.rect.h > 1 && c.rect.w > 2);
-	if (!card) throw new Error("未找到可点击的成员卡");
+	if (!card) throw new Error("no clickable member card found");
 	return { id: card.id, x: card.rect.x + 1, y: card.rect.y + 1 };
 }
 
 const clickAt = (x: number, y: number, clickCount: number): MouseEvent =>
 	dev<MouseEvent>({ type: "click", button: "left", x, y, clickCount });
 
-it("view/click-mask：任务弹窗打开时双击底层卡片不再暗写 detailId，关闭弹窗后不冒出详情页", () => {
+it("view/click-mask: double-clicking an underlying card while the task dialog is open no longer silently writes detailId, and no detail page appears after closing", () => {
 	const { comp, inner } = mountView();
 	try {
 		comp.handleInput("k");
-		expect(inner.tasksOpen, "按 k 应打开任务弹窗").toBe(true);
+		expect(inner.tasksOpen, "pressing k should open the task dialog").toBe(true);
 
 		const card = pickCard(inner);
 		comp.handleMouse(clickAt(card.x, card.y, 2));
-		expect(inner.detailId, `遮罩下双击不得写入 detailId，实际 ${inner.detailId}`).toBe(undefined);
-		expect(inner.tasksOpen, "点击弹窗内部只吞掉事件，弹窗保持打开").toBe(true);
+		expect(inner.detailId, `double-clicking under the mask must not write detailId, actual ${inner.detailId}`).toBe(undefined);
+		expect(inner.tasksOpen, "clicks inside the dialog are swallowed and the dialog stays open").toBe(true);
 
 		comp.render(110);
 		const masked = stripTerminalSequences(comp.render(110).join("\n"));
-		expect(masked.includes("· 成员 ·"), "遮罩下画面不应出现成员详情页").toBeFalsy();
+		expect(masked.includes("Esc back"), "no member detail page should appear under the mask").toBeFalsy();
 
 		// After closing the dialog (k) the team view is still there, not an unexpected member detail.
 		comp.handleInput("k");
 		expect(inner.tasksOpen).toBe(false);
-		expect(inner.detailId, "关闭弹窗后 detailId 仍应为空").toBe(undefined);
+		expect(inner.detailId, "detailId should still be empty after closing the dialog").toBe(undefined);
 		const afterClose = stripTerminalSequences(comp.render(110).join("\n"));
-		expect(afterClose.includes("· 成员 ·"), `关闭弹窗后不应意外弹出详情页：\n${afterClose.slice(0, 200)}`).toBeFalsy();
+		expect(afterClose.includes("Esc back"), `no detail page should unexpectedly pop up after closing:\n${afterClose.slice(0, 200)}`).toBeFalsy();
 	} finally {
 		comp.dispose();
 	}
 });
 
-it("view/click-mask：任务弹窗外（顶栏）点击等价于关弹窗，且不穿透触发底层节点", () => {
+it("view/click-mask: clicking outside the task dialog (top bar) closes it without piercing through to underlying nodes", () => {
 	const { comp, inner } = mountView();
 	try {
 		comp.handleInput("k");
 		expect(inner.tasksOpen).toBe(true);
 		comp.handleMouse(clickAt(1, 0, 1));
-		expect(inner.tasksOpen, "点击弹窗外应关闭任务弹窗").toBe(false);
-		expect(inner.detailId, "关闭弹窗的这一击不得穿透到底层卡片").toBe(undefined);
+		expect(inner.tasksOpen, "clicking outside should close the task dialog").toBe(false);
+		expect(inner.detailId, "the closing click must not pierce through to the underlying card").toBe(undefined);
 	} finally {
 		comp.dispose();
 	}
 });
 
-it("view/click-mask：无遮罩时双击成员卡仍照常打开详情页（不过度拦截）", () => {
+it("view/click-mask: without a mask, double-clicking a member card still opens the detail page normally (no over-blocking)", () => {
 	const { comp, inner } = mountView();
 	try {
 		const card = pickCard(inner);
 		comp.handleMouse(clickAt(card.x, card.y, 2));
-		expect(inner.detailId, `正常态双击应打开 ${card.id} 的详情页`).toBe(card.id);
+		expect(inner.detailId, `a normal double-click should open the detail page for ${card.id}`).toBe(card.id);
 		const frame = stripTerminalSequences(comp.render(110).join("\n"));
-		expect(frame.includes("Esc 返回"), `正常态双击后应显示详情页（含 Esc 返回标题）：\n${frame.slice(0, 200)}`).toBeTruthy();
+		expect(frame.includes("Esc back"), `a normal double-click should show the detail page (with an Esc back title):\n${frame.slice(0, 200)}`).toBeTruthy();
 	} finally {
 		comp.dispose();
 	}

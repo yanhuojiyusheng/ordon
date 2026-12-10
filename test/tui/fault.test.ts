@@ -4,7 +4,7 @@ import { clipDisplay, displayWidth } from "../../src/workflow/status.ts";
 
 /** Build an Error with a multi-line stack, mimicking a real read failure's `error.stack`. */
 const stackedError = () => {
-	const err = new Error("loadHandover failed: /repo/.pi/steward/teams/1205/handover.json 解析失败");
+	const err = new Error("loadHandover failed: /repo/.pi/steward/teams/1205/handover.json parse failed");
 	err.stack = [
 		`${err.name}: ${err.message}`,
 		"    at loadHandover (/repo/src/team/handover.ts:42:11)",
@@ -22,78 +22,78 @@ const stackedError = () => {
 const inZh = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "zh");
 const inEn = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "en");
 
-describe("fault：错误摘要与错误屏", () => {
-	it("fault：不传 lang 时默认英文（未配置语言的线上路径）", () => {
+describe("fault: error summaries and error screen", () => {
+	it("fault: defaults to English when lang is omitted (the unconfigured production path)", () => {
 		// The default must match `DEFAULT_CONFIG.language`: when the language is `undefined`, the fixed fallback copy is English.
-		expect(summarizeTuiError(undefined), "默认应出英文兜底").toBe("unknown error");
-		expect(summarizeTuiError({ code: "EACCES" }), "对象同样走英文兜底").toBe("unknown error");
+		expect(summarizeTuiError(undefined), "default should fall back to English").toBe("unknown error");
+		expect(summarizeTuiError({ code: "EACCES" }), "objects should also fall back to English").toBe("unknown error");
 	});
 
-	it("fault：多行堆栈只留首行 message，不带 at 帧", () => {
+	it("fault: multi-line stacks keep only the first message line, without at-frames", () => {
 		const text = inZh(stackedError());
-		expect(text, `应为 name: message 单行，实际 ${text}`).toBe(`Error: ${stackedError().message}`);
-		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `堆栈不得混进摘要：${text}`).toBeTruthy();
+		expect(text, `should be a single name: message line, actual ${text}`).toBe(`Error: ${stackedError().message}`);
+		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `stack frames must not enter the summary: ${text}`).toBeTruthy();
 		// Keep the original message (including absolute paths) for troubleshooting; no redaction here.
-		expect(text.includes("/repo/.pi/steward/teams/1205/handover.json"), `应保留原始 message：${text}`).toBeTruthy();
+		expect(text.includes("/repo/.pi/steward/teams/1205/handover.json"), `should keep the original message: ${text}`).toBeTruthy();
 		// The summary itself must be text that is safe to write straight into a cell.
-		expect(!text.includes("\u001b") && !text.includes("\t"), `摘要不得含控制字符：${text}`).toBeTruthy();
+		expect(!text.includes("\u001b") && !text.includes("\t"), `summary must not contain control characters: ${text}`).toBeTruthy();
 	});
 
-	it("fault：纯字符串取原串，多行字符串同样只留首行", () => {
-		expect(inZh("磁盘已满"), "纯字符串应原样返回").toBe("磁盘已满");
+	it("fault: plain strings pass through, and multi-line strings keep only the first line", () => {
+		expect(inZh("磁盘已满"), "plain strings should pass through unchanged").toBe("磁盘已满");
 		const multi = "readState failed\n    at readState (/repo/src/team/state.ts:12:5)\n    at /repo/src/tui/view/view.ts:1:1";
-		expect(inZh(multi), `纯字符串也应只留首行：${inZh(multi)}`).toBe("readState failed");
+		expect(inZh(multi), `plain strings should also keep only the first line: ${inZh(multi)}`).toBe("readState failed");
 	});
 
-	it("fault：undefined / null / 对象与非空字符串不走 JSON.stringify，出固定兜底文案", () => {
+	it("fault: undefined / null / objects / non-empty strings never use JSON.stringify and yield fixed fallback copy", () => {
 		for (const value of [undefined, null, {}, { code: "EACCES" }, 42, true, Symbol("boom"), () => {}]) {
 			const text = inZh(value);
-			expect(text, `${String(value)} 应落到固定兜底文案，实际 ${text}`).toBe("未知错误");
+			expect(text, `${String(value)} should fall back to fixed copy, actual ${text}`).toBe("未知错误");
 		}
 		// An empty string, or a string of stack frames only, goes through the same fallback — never return an empty string (the error screen would be left with just the title).
-		expect(inZh(""), "空字符串应落到兜底文案").toBe("未知错误");
-		expect(inZh("   \n\t  "), "纯空白应落到兜底文案").toBe("未知错误");
-		expect(inZh(new Error("")), "Error 保留 name: message 形态").toBe("Error:");
+		expect(inZh(""), "empty strings should fall back to fixed copy").toBe("未知错误");
+		expect(inZh("   \n\t  "), "whitespace-only strings should fall back to fixed copy").toBe("未知错误");
+		expect(inZh(new Error("")), "Errors keep the name: message shape").toBe("Error:");
 	});
 
-	it("fault：en 下兜底文案走英文，message 原文不翻译", () => {
+	it("fault: English fallback copy under en, while message text is never translated", () => {
 		for (const value of [undefined, null, {}, 42]) {
 			const text = inEn(value);
-			expect(text, `${String(value)} 的英文兜底文案，实际 ${text}`).toBe("unknown error");
+			expect(text, `English fallback copy for ${String(value)}, actual ${text}`).toBe("unknown error");
 		}
-		expect(inEn(""), "空字符串同样走英文兜底").toBe("unknown error");
+		expect(inEn(""), "empty strings should also fall back to English").toBe("unknown error");
 		// The message is the user's own data (paths and Chinese errors included): pick copy, never translate it.
-		expect(inEn("磁盘已满"), "message 原样透传").toBe("磁盘已满");
-		expect(inEn(new Error("")), "Error 形态与语言无关").toBe("Error:");
+		expect(inEn("磁盘已满"), "message should pass through unchanged").toBe("磁盘已满");
+		expect(inEn(new Error("")), "Error shape is language-independent").toBe("Error:");
 	});
 
-	it("fault：超宽 message 用宽感知裁剪并带省略号，落在给定列宽内", () => {
-		const long = `读取失败：${"x".repeat(400)}`;
+	it("fault: over-wide messages clip width-aware with an ellipsis and stay within the given columns", () => {
+		const long = `read failed: ${"x".repeat(400)}`;
 		const clipped = inZh(long, 40);
-		expect(clipped.endsWith("…"), `超宽摘要应以省略号结尾：${clipped.slice(-8)}`).toBe(true);
-		expect(displayWidth(clipped), `裁剪后不得超过 40 列，实际 ${displayWidth(clipped)}`).toBeLessThanOrEqual(40);
-		expect(clipDisplay(long, 40), "应与 clipDisplay 结果一致（复用既有宽感知裁剪）").toBe(clipped);
+		expect(clipped.endsWith("…"), `over-wide summary should end with an ellipsis: ${clipped.slice(-8)}`).toBe(true);
+		expect(displayWidth(clipped), `clipped text must not exceed 40 columns, actual ${displayWidth(clipped)}`).toBeLessThanOrEqual(40);
+		expect(clipDisplay(long, 40), "should match clipDisplay (reuses the existing width-aware clipping)").toBe(clipped);
 		// Do not append escapes such as an ANSI reset on narrow terminals, so the text stays safe to write into a cell.
-		expect(clipped.includes("\u001b"), "裁剪结果不得含 ANSI 序列").toBe(false);
+		expect(clipped.includes("\u001b"), "clipped output must not contain ANSI sequences").toBe(false);
 		// When it does not overflow, keep it as-is instead of blindly appending an ellipsis.
-		expect(inZh("boom", 40), "未超宽不应被裁剪").toBe("boom");
+		expect(inZh("boom", 40), "non-overflowing text should not be clipped").toBe("boom");
 		// Wide characters (CJK) must be clipped by display column too, not by code point.
 		const cjk = "错".repeat(60);
 		const cjkClipped = inZh(cjk, 20);
-		expect(displayWidth(cjkClipped) <= 20 && cjkClipped.endsWith("…"), `宽字符裁剪应按显示列：${displayWidth(cjkClipped)}`).toBe(true);
+		expect(displayWidth(cjkClipped) <= 20 && cjkClipped.endsWith("…"), `wide-character clipping should count display columns: ${displayWidth(cjkClipped)}`).toBe(true);
 	});
 
-	it("fault：错误屏按终端尺寸铺满，标题/原因居中且不越界", () => {
-		const lines = errorScreenLines(80, 24, "steward 视图读取团队数据失败 · 按 Esc 关闭", "原因: boom");
-		expect(lines.length, `行数应等于终端高度，实际 ${lines.length}`).toBe(24);
-		expect(lines.every((line) => displayWidth(line) <= 80), "每行不得超过终端宽度").toBe(true);
+	it("fault: the error screen fills the terminal, centers title/reason, and never overflows", () => {
+		const lines = errorScreenLines(80, 24, "steward view failed to read team data · press Esc to close", "reason: boom");
+		expect(lines.length, `line count should equal terminal height, actual ${lines.length}`).toBe(24);
+		expect(lines.every((line) => displayWidth(line) <= 80), "every line must stay within terminal width").toBe(true);
 		const text = lines.join("\n");
-		expect(text.includes("steward 视图读取团队数据失败") && text.includes("原因: boom"), "标题与原因都应可见").toBe(true);
+		expect(text.includes("steward view failed to read team data") && text.includes("reason: boom"), "title and reason should both be visible").toBe(true);
 		// Degenerate input must not throw: 0/negative width and height, an over-wide title, a reason containing control characters.
-		const degenerate = errorScreenLines(0, 0, "标题", "原\t因\u0007");
-		expect(degenerate.length, "宽高为 0 时至少保留 1 行").toBe(1);
-		const wide = errorScreenLines(10, 3, "很长的标题很长的标题很长的标题", undefined);
-		expect(wide.length === 3 && wide.every((line) => displayWidth(line) <= 10), "超宽标题应被裁到列宽内").toBe(true);
-		expect(wide.some((line) => line.includes("…")), "超宽标题应带省略号").toBe(true);
+		const degenerate = errorScreenLines(0, 0, "title", "re\ta\son\u0007");
+		expect(degenerate.length, "zero width/height should keep at least 1 line").toBe(1);
+		const wide = errorScreenLines(10, 3, "a very long title that will not fit", undefined);
+		expect(wide.length === 3 && wide.every((line) => displayWidth(line) <= 10), "over-wide titles should clip to the column width").toBe(true);
+		expect(wide.some((line) => line.includes("…")), "over-wide titles should carry an ellipsis").toBe(true);
 	});
 });

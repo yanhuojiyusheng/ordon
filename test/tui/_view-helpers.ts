@@ -101,7 +101,7 @@ export function makeTeamFixture(deptCount = 3, perDept = 3): Team {
 	const members: Record<string, FakeMember> = {
 		d1: {
 			name: "d1",
-			codename: "小规",
+			codename: "Planner",
 			role: "planner",
 			department: "",
 			hiredAt: "2026-01-01",
@@ -112,14 +112,14 @@ export function makeTeamFixture(deptCount = 3, perDept = 3): Team {
 		},
 	};
 	const departments: FakeDepartment[] = [];
-	const deptNames = ["前端部", "后端部", "质量部", "平台部", "数据部", "安全部"];
+	const deptNames = ["Frontend", "Backend", "Quality", "Platform", "Data", "Security"];
 	for (let d = 0; d < deptCount; d++) {
-		const dName = deptNames[d] ?? `部门${d + 1}`;
+		const dName = deptNames[d] ?? `Department ${d + 1}`;
 		const mgrName = `m${d + 1}`;
 		const deptMemberNames = [mgrName];
 		members[mgrName] = {
 			name: mgrName,
-			codename: `部长${d + 1}`,
+			codename: `Manager ${d + 1}`,
 			role: "manager",
 			department: dName,
 			hiredAt: "2026-01-01",
@@ -133,7 +133,7 @@ export function makeTeamFixture(deptCount = 3, perDept = 3): Team {
 			deptMemberNames.push(wName);
 			members[wName] = {
 				name: wName,
-				codename: `员工${d + 1}-${w}`,
+				codename: `Member ${d + 1}-${w}`,
 				role: w === perDept - 1 && d === 2 ? "reviewer" : "worker",
 				department: dName,
 				hiredAt: "2026-01-01",
@@ -165,7 +165,7 @@ export function makeSnapshotSource(team: Team, overrides: SnapshotOverrides = {}
 		cwd: "/tmp/demo-proj",
 		team,
 		draftPhase: overrides.draftPhase ?? "confirmed",
-		currentTask: overrides.currentTask ?? "重构登录模块",
+		currentTask: overrides.currentTask ?? "Refactor the login module",
 		pendingApproval: () => overrides.pendingApproval,
 		statuses: () => statuses,
 		handoverCounts: () => overrides.handoverCounts ?? new Map(),

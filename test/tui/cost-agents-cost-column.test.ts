@@ -21,7 +21,7 @@ function snapshotInput(): CostSnapshotInput {
 		boss: { usage: { input: 500, output: 200, cacheRead: 1500, cacheWrite: 0, total: 2200 }, cost: 0.42 },
 		members: [
 			{
-				who: "阿岩(w1)",
+				who: "Alex(w1)",
 				name: "w1",
 				role: "worker",
 				tokens: 1100,
@@ -30,7 +30,7 @@ function snapshotInput(): CostSnapshotInput {
 				model: "stub/fast-worker",
 			},
 			{
-				who: "周审(r1)",
+				who: "Sam(r1)",
 				name: "r1",
 				role: "reviewer",
 				tokens: 900,
@@ -39,7 +39,7 @@ function snapshotInput(): CostSnapshotInput {
 				model: "stub/deep-reviewer",
 			},
 			{
-				who: "老周(w2)",
+				who: "Bob(w2)",
 				name: "w2",
 				role: "worker",
 				tokens: 800,
@@ -64,51 +64,51 @@ const agentsState: CostViewState = {
 
 function plainLines(width: number, height = 24): string[] {
 	const palette = createPalette(fakeTheme, false);
-	return renderCostView(buildCostSnapshot(snapshotInput()), agentsState, width, height, palette, undefined, "zh").map((line) =>
+	return renderCostView(buildCostSnapshot(snapshotInput()), agentsState, width, height, palette, undefined, "en").map((line) =>
 		stripTerminalSequences(line),
 	);
 }
 
-const COST_HEADER = "成员明细与模型分布";
-const NAMES = ["阿岩", "周审", "老周"] as const;
+const COST_HEADER = "Member details & model split (sort: Cost)";
+const NAMES = ["Alex", "Sam", "Bob"] as const;
 
-it("cost/agents 费用列：100/101/105/110/140 列下「费用」表头与美元金额完整显示", () => {
+it("cost/agents cost column: the Cost header and dollar amounts render fully at widths 100/101/105/110/140", () => {
 	for (const width of [100, 101, 105, 110, 140]) {
 		const lines = plainLines(width);
 		const header = lines.find((line) => line.includes(COST_HEADER));
-		expect(header, `${width} 列应画出成员表表头`).toBeDefined();
-		expect(header!.includes("费用"), `${width} 列「费用」表头不得被裁掉：${header}`).toBe(true);
-		expect(header!.includes("费…"), `${width} 列「费用」表头不得被省略号截断：${header}`).toBe(false);
+		expect(header, `width ${width} should draw the member table header`).toBeDefined();
+		expect(header!.includes("Cost"), `width ${width} must not clip the Cost header: ${header}`).toBe(true);
+		expect(header!.includes("Co…"), `width ${width} must not truncate the Cost header with an ellipsis: ${header}`).toBe(false);
 
 		// The member column shows de-identified short names (`fitAgentLabel`); select the three data rows by those short names here.
 		const dataRows = lines.filter((line) => NAMES.some((name) => line.includes(name) && !line.includes(COST_HEADER)));
-		expect(dataRows.length, `${width} 列应画出三名成员行`).toBeGreaterThanOrEqual(3);
+		expect(dataRows.length, `width ${width} should draw all three member rows`).toBeGreaterThanOrEqual(3);
 		for (const row of dataRows) {
-			expect(row.includes("$0.4200"), `${width} 列金额应完整可辨，实际行：${row}`).toBe(true);
-			expect(row.includes("$0…") || row.includes("$0.4…"), `${width} 列金额不得被截断：${row}`).toBe(false);
+			expect(row.includes("$0.4200"), `width ${width} amount should be fully legible, actual row: ${row}`).toBe(true);
+			expect(row.includes("$0…") || row.includes("$0.4…"), `width ${width} amount must not be truncated: ${row}`).toBe(false);
 		}
 	}
 });
 
-it("cost/agents 费用列：wide/mid 档切换阈值处（96/104/105/106）金额同样完整", () => {
+it("cost/agents cost column: amounts stay complete at the wide/mid switch thresholds (96/104/105/106)", () => {
 	// 96..104 now land in the mid tier (previously 96/97 lost the whole column and 98..104 kept only 1..7 columns); wide starts at 105.
 	for (const width of [96, 104, 105, 106]) {
 		const lines = plainLines(width);
 		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.4200/.test(line));
-		expect(amounts.length, `${width} 列三行成员金额都应完整`).toBeGreaterThanOrEqual(3);
+		expect(amounts.length, `width ${width} should show complete amounts for all three member rows`).toBeGreaterThanOrEqual(3);
 		const header = lines.find((line) => line.includes(COST_HEADER));
-		expect(header?.includes("费用"), `${width} 列「费用」表头应完整`).toBe(true);
+		expect(header?.includes("Cost"), `width ${width} should keep the Cost header complete`).toBe(true);
 	}
 });
 
-it("cost/agents 费用列：72～160 列全宽度扫描，窄/中/宽三档金额与表头都完整", () => {
+it("cost/agents cost column: full 72-160 width scan keeps amounts and header complete across narrow/mid/wide tiers", () => {
 	const failures: string[] = [];
 	for (let width = 72; width <= 160; width++) {
 		const lines = plainLines(width);
 		const header = lines.find((line) => line.includes(COST_HEADER));
-		if (!header?.includes("费用")) failures.push(`${width}:表头缺费用`);
+		if (!header?.includes("Cost")) failures.push(`${width}:missing Cost header`);
 		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.4200/.test(line));
-		if (amounts.length < 3) failures.push(`${width}:金额不全(${amounts.length})`);
+		if (amounts.length < 3) failures.push(`${width}:incomplete amounts (${amounts.length})`);
 	}
-	expect(failures, `下列宽度费用列仍有裁切：${failures.join(" / ")}`).toEqual([]);
+	expect(failures, `the Cost column is still clipped at these widths: ${failures.join(" / ")}`).toEqual([]);
 });
