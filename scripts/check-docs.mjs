@@ -305,8 +305,8 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 	// Injection-block examples and the default-delegation wording: neither README nor DESIGN may still show <team>/<next> or the old XML/talk gate.
 	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md"]) {
 		assert(
-			read(file).includes("默认委派") || /delegat\w*[^.]{0,80}by default/i.test(read(file)),
-			`${file} 要统一写清「默认委派」原则`,
+			/默认委派|\bdelegat\w*[^.]{0,80}\bby default/i.test(read(file)),
+			`${file} must state the "delegate by default" principle consistently`,
 		);
 	}
 	assert(
@@ -692,8 +692,14 @@ check("Recall: a solo recall leaves the member direct to the boss when the origi
 	// The restore order of a whole-department recall and the "recall = reappointment" handover were both found by audits;
 	// the mechanism must be written in DESIGN.
 	const design = read("docs/DESIGN.md");
-	assert(design.includes("部长先") || design.includes("部长先、") || /manager first/i.test(design), "DESIGN must state that a whole-department recall restores the manager first");
-	assert(design.includes("召回即复任") || /delivers the department backlog|hands over the backlog/i.test(design), "DESIGN must state that recalling a manager hands over the backlog on the spot");
+	assert(
+		design.includes("部长先") || design.includes("部长先、") || /manager first/i.test(design),
+		"DESIGN must state that a whole-department recall restores the manager first",
+	);
+	assert(
+		design.includes("召回即复任") || /recall[^.]{0,40}reinstatement/i.test(design),
+		"DESIGN must state that recalling a manager hands over the backlog on the spot",
+	);
 	// Docs are English now: recalling a manager also hands over (all three entries — appointment/recall/restore — retry the handover); same semantics, stricter wording.
 	assert(
 		/on appointment, recall and restore[^.]*retries the handover/.test(read("src/workflow/AGENTS.md")),
@@ -815,11 +821,11 @@ check("view: the four task-panel tabs in the key table match the README plan ent
 	const arrowsRow = row("←` / `→");
 	if (!arrowsRow) violations.push("missing the `←` / `→` row");
 	else {
-		if (!(arrowsRow.includes("四页签") || /four tabs/i.test(arrowsRow))) violations.push("the ←/→ row does not cover the four tabs");
+		if (!/four tabs|四页签/.test(arrowsRow)) violations.push("the ←/→ row does not cover the four tabs");
 		for (const tab of tabs) if (!arrowsRow.includes(tab)) violations.push(`the ←/→ row misses ${tab}`);
 	}
 	const pRow = row("p");
-	if (!pRow || !(pRow.includes("[3] 计划") || /\[3\] Plans/i.test(pRow))) violations.push("the p row does not point at [3] 计划");
+	if (!pRow || !/\[3\] (?:计划|Plans?)/.test(pRow)) violations.push("the p row does not point at [3] Plans");
 	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
 		violations.push("the key table must not still list the removed space-key relationship lines");
 	assert(violations.length === 0, `docs/VIEW.md key table does not match the four-tab contract: ${violations.join("; ")}`);
@@ -833,7 +839,7 @@ check("view: the four task-panel tabs in the key table match the README plan ent
 			!line.includes("[2] 执行计划") && !line.includes("「执行计划」页签") && !/\[2\] execution plan/i.test(line),
 			`the README plan entry must not keep the old tab: ${line}`,
 		);
-		assert(/\[3\] 计划|\[3\] Plans?/i.test(line), `the README plan entry must point at [3] 计划: ${line}`);
+		assert(/\[3\] 计划|\[3\] Plans?/i.test(line), `the README plan entry must point at [3] Plans: ${line}`);
 	}
 });
 
@@ -877,8 +883,8 @@ check("Resolution table: gate-table baselines do not exceed measured counts", ()
 		assert(match, `the gate table is missing the ${label} baseline row`);
 		return Number(match[1]);
 	};
-	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*(?:≥\s*)?(\d+)\s*(?:项|tests?)/, "pnpm unit");
-	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*(?:≥\s*)?(\d+)\s*(?:项|tests?|checks?)/, "pnpm check:docs");
+	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*≥\s*(\d+)\s*(?:项|tests)/i, "pnpm unit");
+	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*≥\s*(\d+)\s*(?:项|checks)/i, "pnpm check:docs");
 	const e2eBaseline = parseBaseline(/\|\s*`pnpm e2e --budget 340`\s*\|\s*(?:≥\s*)?(\d+)\s*PASS/, "pnpm e2e --budget 340");
 	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the gate-table baseline (${unitBaseline}); tests may have been deleted by mistake`);
 	assert(docsCount >= docsBaseline, `measured check:docs count (${docsCount}) is below the gate-table baseline (${docsBaseline}); doc assertions may have been deleted by mistake`);
@@ -1267,13 +1273,124 @@ check("Repository: conflict-marker gate self-test (a synthetic git repo hits wor
 	}
 });
 
-// Phase 5F anti-regression: `src/prompts/*.md` is the model-side prompt SSOT and stays English; Chinese may only go
-// through `src/i18n` or the human `renderResult` card track, never back into the prompt templates, otherwise the
-// EN/ZH tracks blend together again.
-check("Prompts: src/prompts/*.md stays English only (no Chinese regression)", () => {
+/**
+ * Where a `/` may legally begin a regex literal instead of being a division: an expression start. The previous
+ * non-blank character decides — one of `( = , : [ ! & | ? { } ; return` (plus the unary / operator siblings) or
+ * nothing at all — otherwise the `/` is division and scanning simply moves on.
+ */
+const REGEX_START_PUNCTUATION = new Set(["(", "=", ",", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
+const REGEX_START_KEYWORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await", "new"];
+const regexCanStartAt = (text, index) => {
+	let cursor = index - 1;
+	while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
+	if (cursor < 0) return true;
+	const previous = text[cursor];
+	if (REGEX_START_PUNCTUATION.has(previous)) return true;
+	if (/[A-Za-z_$]/.test(previous)) {
+		const word = /[A-Za-z_$][A-Za-z0-9_$]*$/.exec(text.slice(0, cursor + 1))?.[0];
+		return word !== undefined && REGEX_START_KEYWORDS.includes(word);
+	}
+	return false;
+};
+
+/**
+ * String literals of a TypeScript source, with comments skipped: only literals are judged (Chinese comments are
+ * comment-level drift, not model-facing text, so they must neither fail the gate nor be silently “cleaned” by it).
+ * Regex literals are recognised (`/` at an expression start is scanned to its unescaped closing `/`, with `\` escapes
+ * and `[...]` character classes handled), so a quote inside a regex (`/" /`) can no longer desynchronise the scan and
+ * turn the gate into a silent no-op.
+ * A literal that is the argument of `Error(...)` is developer-facing copy rather than model-facing prompt text, so it
+ * is skipped as well (that copy belongs to the human i18n track, not to the prompt SSOT). Only the literal `Error(`
+ * call is exempt: other helper wrappers — `fail("…")`, `new TypeError("…")`, `assert("…")` — are deliberately **not**
+ * exempt, so they surface as false positives instead of quietly loosening the gate.
+ * Fail-closed: a string / template / regex that does not close before EOF is pushed to `broken` (the caller asserts
+ * on it) rather than skipped, so a half-parsed file can never make the gate green.
+ */
+const stringLiteralsOf = (text) => {
+	const literals = [];
+	const broken = [];
+	let index = 0;
+	while (index < text.length) {
+		const char = text[index];
+		// Line and block comments win over `/` as a regex delimiter: `// …` never starts a regex.
+		if (char === "/" && text[index + 1] === "/") {
+			const newline = text.indexOf("\n", index);
+			index = newline === -1 ? text.length : newline + 1;
+			continue;
+		}
+		if (char === "/" && text[index + 1] === "*") {
+			const end = text.indexOf("*/", index + 2);
+			if (end === -1) {
+				broken.push({ kind: "unterminated block comment", start: index });
+				break;
+			}
+			index = end + 2;
+			continue;
+		}
+		if (char === '"' || char === "'" || char === "`") {
+			let cursor = index + 1;
+			let value = "";
+			while (cursor < text.length) {
+				const inner = text[cursor];
+				if (inner === "\\") {
+					value += text.slice(cursor, cursor + 2);
+					cursor += 2;
+					continue;
+				}
+				if (inner === char) break;
+				value += inner;
+				cursor += 1;
+			}
+			if (cursor >= text.length) {
+				broken.push({ kind: char === "`" ? "unterminated template literal" : "unterminated string literal", start: index });
+				break;
+			}
+			literals.push({ value, start: index });
+			index = cursor + 1;
+			continue;
+		}
+		if (char === "/" && regexCanStartAt(text, index)) {
+			let cursor = index + 1;
+			let inClass = false;
+			let closed = false;
+			while (cursor < text.length) {
+				const inner = text[cursor];
+				if (inner === "\\") {
+					cursor += 2;
+					continue;
+				}
+				if (inner === "[") inClass = true;
+				else if (inner === "]") inClass = false;
+				else if (inner === "/" && !inClass) {
+					closed = true;
+					break;
+				}
+				cursor += 1;
+			}
+			if (!closed) {
+				broken.push({ kind: "unterminated regex literal", start: index });
+				break;
+			}
+			index = cursor + 1;
+			while (index < text.length && /[A-Za-z]/.test(text[index])) index += 1;
+			continue;
+		}
+		index += 1;
+	}
+	return { literals, broken };
+};
+
+// Phase 5F anti-regression: `src/prompts/**` is the model-side prompt SSOT and stays English; Chinese may only go
+// through `src/i18n` or the human `renderResult` card track, never back into the prompt templates or the prompt
+// literals, otherwise the EN/ZH tracks blend together again. The `.md` templates are judged as raw text (they are
+// pure prose), while the prompt-assembly sources (`roles.ts` / `boss.ts` / `template.ts` …) are judged **only** by
+// their string literals, so Chinese comments there neither fail the gate nor get silently “cleaned” by it.
+check("Prompts: src/prompts/*.md text and prompt-assembly *.ts literals stay English (no Chinese regression)", () => {
 	const dir = join(root, "src/prompts");
 	const cjk = /[\u3400-\u9fff\uf900-\ufaff]/;
-	const files = readdirSync(dir).filter((file) => file.endsWith(".md"));
+	const files = readdirSync(dir, { withFileTypes: true })
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+		.map((entry) => entry.name);
 	assert(files.length > 0, "src/prompts/ should hold prompt templates");
 	for (const file of files) {
 		const hit = cjk.exec(readFileSync(join(dir, file), "utf8"));
@@ -1282,11 +1399,57 @@ check("Prompts: src/prompts/*.md stays English only (no Chinese regression)", ()
 			`src/prompts/${file} contains Chinese “${hit?.[0]}”: prompts are the model-side SSOT and must stay English (human copy goes through src/i18n or renderResult cards)`,
 		);
 	}
+	const sources = readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".ts"));
+	assert(sources.length >= 3, `src/prompts/ should hold the prompt-assembly sources (found ${sources.length})`);
+	const hits = [];
+	// Fail-closed report: a half-parsed file must never make the gate green, so the scanner's own location is named.
+	const scannerLine = read("scripts/check-docs.mjs")
+		.split("\n")
+		.findIndex((line) => line.includes("const stringLiteralsOf")) + 1;
+	for (const file of sources) {
+		const text = readFileSync(join(dir, file), "utf8");
+		const { literals, broken } = stringLiteralsOf(text);
+		for (const problem of broken) {
+			const line = text.slice(0, problem.start).split("\n").length;
+			assert(
+				false,
+				`${problem.kind} in src/prompts/${file}:${line} (offset ${problem.start}) never closes before EOF; scripts/check-docs.mjs:${scannerLine} refuses to skip it (fail-closed)`,
+			);
+		}
+		for (const literal of literals) {
+			// Developer-facing `Error(...)` copy is out of scope: it is human copy, not model-facing prompt text.
+			// Other helper wrappers stay in scope on purpose (see the scanner's doc comment).
+			if (/\bError\(\s*$/.test(text.slice(Math.max(0, literal.start - 40), literal.start))) continue;
+			const hit = cjk.exec(literal.value);
+			if (!hit) continue;
+			const line = text.slice(0, literal.start).split("\n").length;
+			hits.push(`src/prompts/${file}:${line} “${hit[0]}”`);
+		}
+	}
+	assert(
+			hits.length === 0,
+			`Chinese inside prompt literals (prompt text is the model-side SSOT and must stay English): ${hits.join(", ")}`,
+	);
+});
+
+// Self-check of this file's own contract comments: two lines pin real Chinese contracts (the `--部门` flag alias and
+// the `<部门名>` usage placeholders) that a later English-isation pass must not “translate away”, otherwise the
+// department-name gate above silently stops sampling those arguments.
+check("check:docs self-check: the two Chinese contract comments naming --部门 and <部门名> are still present", () => {
+	const self = read("scripts/check-docs.mjs");
+	const commentLines = self.split("\n").filter((line) => line.trimStart().startsWith("// "));
+	for (const needle of ["--部门/--dept arguments", "<部门名> / <部门名|direct> in usage lines"]) {
+		assert(
+			commentLines.some((line) => line.includes(needle)),
+			`scripts/check-docs.mjs lost its Chinese contract comment naming “${needle}” (it pins a real flag alias / usage placeholder and must stay verbatim)`,
+		);
+	}
 });
 
 if (verbose || failed > 0) console.log();
+const total = passed + failed;
 if (failed > 0) {
 	console.log(`check:docs: ${passed} passed, ${failed} failed`);
 	process.exit(1);
 }
-console.log(`check:docs: ${passed} of ${passed} checks passed`);
+console.log(`check:docs: ${passed} of ${total} checks passed`);
