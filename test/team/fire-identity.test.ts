@@ -7,13 +7,13 @@ import { renderArchive } from "../../src/workflow/suspend.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 /**
- * 迁移期用「结构化松类型」替代 JS 动态访问：只在这一处收口，不写显式 any（biome 禁）。
+ * Migration-period "loosely structured type" replacing JS dynamic access: consolidated here only, with no explicit any (biome forbids it).
  */
 function dev<T>(value: unknown): T {
 	return value as unknown as T;
 }
 
-/** 生产类把暂停快照与待重试名单声明成 `private`；这里按运行时视图读，不改 src 可见性。 */
+/** The production class declares the pause snapshot and retry list as `private`; this reads them through a runtime view without changing src visibility. */
 type RuntimeView = {
 	pending: Map<string, { taskId: string }>;
 	taskPromises: Map<string, Promise<void>>;
@@ -26,7 +26,7 @@ const view = (runtime: StewardRuntime): RuntimeView => runtime as unknown as Run
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** `String.prototype.isWellFormed` 属 ES2024，本仓 lib 未含；按规范语义自判孤立代理对。 */
+/** `String.prototype.isWellFormed` is ES2024 and this repo's lib does not include it; detect lone surrogate pairs per the spec semantics. */
 function wellFormed(text: string): boolean {
 	for (let i = 0; i < text.length; i += 1) {
 		const code = text.charCodeAt(i);
@@ -45,7 +45,7 @@ const sorted = (list: readonly string[]): string => [...list].sort().join(",");
 
 const last = <T,>(list: T[]): T => dev<T>(list.at(-1));
 
-/** `noUncheckedIndexedAccess` 下花名册下标可能为空；测试要的是「这个人一定在册」。 */
+/** Under `noUncheckedIndexedAccess` a roster index may be undefined; the test needs "this person is definitely on the roster". */
 function memberOf(team: Team, name: string): Team["members"][string] {
 	const found = team.members[name];
 	if (!found) throw new Error(`花名册里没有「${name}」：${Object.keys(team.members).join(",")}`);
@@ -53,12 +53,13 @@ function memberOf(team: Team, name: string): Team["members"][string] {
 }
 
 /**
- * 建一个真实运行时，但把子进程通道换成记录器（与 `pause-target` 同一套夹具形状）。
+ * Build a real runtime but swap the child-process channel for a recorder (same fixture shape as `pause-target`).
  *
- * 暂停态只活在内存里（`pausedTasks`/`pausedTalkMembers`/`retryMembers`），所以「暂停条目被谁摘掉」
- * 只能靠随后的 `resumeWork()` 唤醒了谁来判：`prunePausedMembers` 是纯内存操作，摘错了不会报错，
- * 只会让一个**还在册、仍在暂停**的成员此后永远唤不起来（`interrupted` 卡死）。落盘后同一份判据
- * 会升级成盘级错删，所以在身份传递这一处就把它钉死。
+ * Pause state lives only in memory (`pausedTasks`/`pausedTalkMembers`/`retryMembers`), so "who removed the paused entry"
+ * can only be judged by whom the following `resumeWork()` wakes: `prunePausedMembers` is a pure in-memory operation, a wrong
+ * removal raises no error, it just leaves a member that is **still on the roster and still paused** impossible to wake
+ * (`interrupted` stuck forever). Once persisted the same criterion escalates into disk-level wrongful deletion, so it is
+ * pinned down here at the identity handover.
  */
 const makeRuntime = (tag: string, hires: Parameters<typeof hireMembers>[2]) => {
 	const { dir, paths, team } = freshProject(`fireid-${tag}`);
@@ -86,20 +87,20 @@ const makeRuntime = (tag: string, hires: Parameters<typeof hireMembers>[2]) => {
 	return { dir, paths, runtime, inserts };
 };
 
-// ---------------------------------------------------------- ① 代号改派窗口
+// ---------------------------------------------------------- (1) codename reassignment window
 it("FIRE 身份①：暂停后把代号改派给别人再 fire，摘的必须是真正被摘出花名册的那一位", async () => {
 	const f = makeRuntime("swap", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
 		{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
 		{ name: "w2", codename: "阿贰", role: "worker", department: "core" },
 	]);
-	// 两个 talk-only 成员一起暂停：w1 是「阿岩」的原主，w2 是改派后的新主。
+// Pause two talk-only members together: w1 is the original holder of "Ayan", w2 the new holder after the swap.
 	f.runtime.tracker.begin("w1");
 	f.runtime.tracker.begin("w2");
 	const paused = await f.runtime.pauseWork("代号改派窗口");
 	expect(f.runtime.isPaused, `应当进入暂停态：${paused.message}`).toBeTruthy();
 
-	// 并发改派：直接写盘（走命令层会先自己 reload，把「内存旧、盘上新」这个窗口抹平）。
+// Concurrent reassignment: write to disk directly (going through the command layer would reload first and flatten the "old in memory, new on disk" window).
 	const disk = loadTeam(f.paths);
 	memberOf(disk, "w1").codename = "阿岩一";
 	memberOf(disk, "w2").codename = "阿岩";
@@ -123,14 +124,14 @@ it("FIRE 身份①：暂停后把代号改派给别人再 fire，摘的必须是
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------- ② 同名重招
+// ---------------------------------------------------------- (2) same-name rehire
 it("FIRE 身份②：同名重招拿到新代次后，旧代的暂停条目摘干净、新代不被误摘", async () => {
 	const f = makeRuntime("rehire", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
 		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
 		{ name: "w3", codename: "阿三", role: "worker", department: "core" },
 	]);
-	// 旧代：暂停后被 fire ⇒ 它那几条暂停记录必须一条不剩。
+// Old generation: paused then fired => none of its paused records may remain.
 	f.runtime.tracker.begin("w1");
 	await f.runtime.pauseWork("旧代暂停");
 	const first = await f.runtime.fire(["w1"]);
@@ -141,7 +142,7 @@ it("FIRE 身份②：同名重招拿到新代次后，旧代的暂停条目摘�
 		"旧代被摘出花名册后不该再留暂停条目（否则每次启动都会拿一条谁也对不上的快照去唤醒）",
 	).toBeTruthy();
 
-	// 归档里「任务」一行截到 400 字，且不得切出半个 emoji（裸 slice 会留孤立代理对）：R-23。
+// The archive's "tasks" line is truncated at 400 chars and must not split half an emoji (a naked slice leaves a lone surrogate): R-23.
 	const archiveMd = renderArchive({
 		version: 1,
 		name: "w1",
@@ -161,21 +162,21 @@ it("FIRE 身份②：同名重招拿到新代次后，旧代的暂停条目摘�
 	expect(wellFormed(taskText), `归档任务行不得切出孤立代理对：${JSON.stringify(taskLine)}`).toBeTruthy();
 	expect(taskText.length <= 400, `归档任务行预算不变：${taskText.length}`).toBeTruthy();
 
-	// 同名重招：`retired` 把代次推到 2。
+// Same-name rehire: `retired` pushes the generation to 2.
 	const disk = loadTeam(f.paths);
 	hireMembers(disk, f.paths, [{ name: "w1", codename: "阿一", role: "worker", department: "core" }]);
 	saveTeam(f.paths, disk);
 	const reborn = loadTeam(f.paths).members.w1;
 	expect(reborn?.generation === 2, `同名重招应拿第 2 代，实际 ${JSON.stringify(reborn?.generation)}`).toBeTruthy();
 	f.runtime.reload();
-	// 先复位暂停态：旧代条目已被摘空，这里应当一条也唤不起来。
+// Reset the pause state first: the old generation's entries have all been removed, so nothing should wake here.
 	const stale = await f.runtime.resumeWork();
 	expect(
 		stale.resumedMembers.length === 0,
 		`旧代被 fire 后不该还有可唤的暂停条目，实际 ${stale.resumedMembers.join(",")}（${stale.message}）`,
 	).toBeTruthy();
 
-	// 新代再暂停一次：这次摘别人时不能把它牵连进去。
+// The new generation pauses once more: removing someone else must not drag it in.
 	f.runtime.tracker.begin("w1");
 	await f.runtime.pauseWork("新代暂停");
 	const other = await f.runtime.fire(["w3"]);
@@ -188,7 +189,7 @@ it("FIRE 身份②：同名重招拿到新代次后，旧代的暂停条目摘�
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------- ③ 不误伤负对照
+// ---------------------------------------------------------- (3) negative control: no collateral damage
 it("FIRE 身份③：正常 fire 只摘自己那一位，其他暂停成员一条不落", async () => {
 	const f = makeRuntime("control", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
@@ -209,14 +210,14 @@ it("FIRE 身份③：正常 fire 只摘自己那一位，其他暂停成员一�
 	expect(!res.resumedMembers.includes("w1"), "w1 已被 fire，不该出现在恢复名单里").toBeTruthy();
 });
 
-// ---------------------------------------------------------- ④ 部门解散
+// ---------------------------------------------------------- (4) department dissolution
 it("FIRE 身份④：部门解散也要摘净暂停条目（三源全清），同名重招不被旧快照影响", async () => {
 	const f = makeRuntime("suspend", [
 		{ name: "m1", codename: "阿管", role: "manager", department: "core" },
 		{ name: "w1", codename: "阿一", role: "worker", department: "core" },
 		{ name: "w2", codename: "阿二", role: "worker", department: "core" },
 	]);
-	// w1 带一条在途工单（进 `pausedTasks`），w2 是 talk-only（进 `pausedTalkMembers`）。
+// w1 holds one in-flight order (goes into `pausedTasks`), w2 is talk-only (goes into `pausedTalkMembers`).
 	let aborted = false;
 	f.runtime.pool.runTask = async (_member, _text, _timeout, signal) => {
 		await new Promise<void>((resolve) => {
@@ -246,7 +247,7 @@ it("FIRE 身份④：部门解散也要摘净暂停条目（三源全清），�
 	expect(f.runtime.hasPausedTasks() === true, "暂停后应当有「待恢复的工作」").toBeTruthy();
 	expect(f.runtime.pausedTarget("w1") === true, "暂停后 w1 必须被判为暂停身份").toBeTruthy();
 
-	// 解散整个部门：成员整批摘出花名册，暂停条目必须跟着走。
+// Dissolve the whole department: members leave the roster as a batch, and paused entries must go with them.
 	const dissolved = await f.runtime.suspendDepartment("core");
 	expect(dissolved.ok, `解散部门应成功：${dissolved.message}`).toBeTruthy();
 	expect(f.runtime.members().length === 0, `core 成员应全部暂离：${f.runtime.members().join(",")}`).toBeTruthy();
@@ -272,7 +273,7 @@ it("FIRE 身份④：部门解散也要摘净暂停条目（三源全清），�
 	).toBeTruthy();
 	expect(f.runtime.pausedTarget("w1") === false, "部门解散后原成员不该再被判为暂停身份").toBeTruthy();
 
-	// 同名重招（第 2 代）：旧快照已摘净，新代不该被任何残留牵连。
+// Same-name rehire (generation 2): the old snapshot is fully removed, so the new generation must not be dragged in by any residue.
 	const disk = loadTeam(f.paths);
 	hireMembers(disk, f.paths, [{ name: "w1", codename: "阿一", role: "worker", department: "ops" }]);
 	saveTeam(f.paths, disk);
@@ -309,7 +310,7 @@ it("解雇保护：成员名下仍有非己方（如 boss）派出的未结工�
 	runtime.pool.say = async () => {};
 	runtime.pool.setContext = async () => {};
 
-	// 1) Boss 派给阿岩一张在途工单（active）：林舟解雇阿岩必须被拒并列出该 taskId，阿岩与工单均保持完好。
+// 1) Boss dispatched an in-flight order (active) to Ayan: Lin Zhou firing Ayan must be rejected with that taskId listed, and both Ayan and the order stay intact.
 	const bossTask = await runtime.createTask("w1", "修复核心缓存", "boss");
 	await bossTaskStarted;
 	const blockedActive = await runtime.fire(["w1"], "m1");
@@ -323,7 +324,7 @@ it("解雇保护：成员名下仍有非己方（如 boss）派出的未结工�
 		"解雇被拒后 boss 工单不得被摘除",
 	).toBeTruthy();
 
-	// 2) 工单交卷进入 pending_review（尚未由 boss 结单）：林舟解雇阿岩仍须被拒，防止产生孤儿单。
+// 2) The order was delivered and is pending_review (not yet settled by boss): firing Ayan is still rejected, preventing orphan tasks.
 	releaseBossTask?.();
 	await view(runtime).taskPromises.get(bossTask.taskId);
 	expect(
@@ -339,7 +340,7 @@ it("解雇保护：成员名下仍有非己方（如 boss）派出的未结工�
 	).toBeTruthy();
 	expect(Boolean(loadTeam(paths).members.w1), "pending_review 被拒后成员仍应在花名册内").toBeTruthy();
 
-	// 3) Boss 结清该单后，林舟即可正常解雇阿岩。
+// 3) After boss settles the order, Lin Zhou can fire Ayan normally.
 	const closed = await runtime.finishTask("boss", bossTask.taskId, { outcome: "done" });
 	expect(closed.ok, `boss 结单应成功：${JSON.stringify(closed)}`).toBeTruthy();
 	const allowed = await runtime.fire(["w1"], "m1");

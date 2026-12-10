@@ -36,7 +36,7 @@ import {
 	type LoggedEvent,
 } from "./_department-fixture.js";
 
-/** 用例自建的临时目录：断言中途抛错时也能在 afterEach 里收干净，别把 /tmp 留给下一个人。 */
+/** Temp directory created by the case itself: even when an assertion throws midway it gets cleaned up in afterEach, so /tmp is not left for the next person. */
 const leftoverDirs: string[] = [];
 const trackTemp = (dir: string): string => {
 	leftoverDirs.push(dir);
@@ -97,7 +97,7 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 			});
 			rt.reload();
 
-			// 空缺前：严格逐级隔离
+			// Before the vacancy: strict level-by-level isolation
 			let snap = loadTeam(paths);
 			expect(!authorize(snap, { from: "w_leaf", action: "talk", target: "l1" }).ok, "在岗时孙员工不得越级 talk 父部长").toBeTruthy();
 			expect(!authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "在岗时父部长不得越级 talk 孙员工").toBeTruthy();
@@ -105,12 +105,12 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 			expect(!authorize(snap, { from: "l1", action: "finish_task", assigner: "l2", assignerDepartment: "cache" }).ok, "在岗时父部长不得代结子部长工单").toBeTruthy();
 			expect(!readMemberTasksFromDisk(paths.root, "l1", "manager").includes("t-orphan-cache"), "在岗时父部长 get_task 不含子部门内部单").toBeTruthy();
 
-			// 制造 cache 部长空缺（将 l2 调回直属 boss）
+			// Stage a vacant cache manager (move l2 back to reporting to boss directly)
 			const vac = await rt.moveMembers("", ["l2"]);
 			expect(vac.ok, `制造空缺失败：${msgOf(vac)}`).toBeTruthy();
 			snap = loadTeam(paths);
 
-			// 1) 空缺期穿透：w_leaf <-> l1 互开 talk，l1 可对 w_leaf create_task / note，并可代管 cache 遗留单
+// 1) Vacancy-window penetration: w_leaf <-> l1 can talk to each other; l1 may create_task / note to w_leaf and act as custodian for cache's leftover orders
 			expect(authorize(snap, { from: "w_leaf", action: "talk", target: "l1" }).ok, "cache 空缺时 w_leaf 应可 talk 代理上级 l1").toBeTruthy();
 			expect(!authorize(snap, { from: "w_leaf", action: "talk", target: "boss" }).ok, "父部长 l1 在岗时 w_leaf 仍不得直接 talk boss").toBeTruthy();
 			expect(authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "cache 空缺时父部长 l1 应可 talk w_leaf").toBeTruthy();
@@ -120,7 +120,7 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 			const l1Tasks = readMemberTasksFromDisk(paths.root, "l1", "manager");
 			expect(l1Tasks.includes("t-orphan-cache"), `cache 空缺时父部长 get_task 应可见遗留工单：${l1Tasks}`).toBeTruthy();
 
-			// 2) 空缺期 w_leaf 交卷 report(done)：进 cache 交接簿 + 同步给父部长 l1 发空缺交接提醒
+// 2) During the vacancy w_leaf submits report(done): it lands in cache's handover book + a vacancy handover notice is synced to parent manager l1
 			inserts.length = 0;
 			inner(rt).delivery.deliverReport(memberOf(loadTeam(paths), "w_leaf"), {
 				kind: "report",
@@ -132,13 +132,13 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 			expect(readHandover(paths, "cache").some((h) => h.taskId === "t-orphan-cache"), "报告仍应存入 cache 交接簿").toBeTruthy();
 			expect(inserts.some((x) => x.who === "l1" && x.text.includes("vacant-department handover reminder") && x.text.includes("t-orphan-cache")), `代理上级 l1 应收到空缺部门交接提醒：${JSON.stringify(inserts)}`).toBeTruthy();
 
-			// 父部长 l1 可直接代为 update_task & finish_task 结掉该遗留单
+// Parent manager l1 may directly update_task & finish_task on that leftover order on its behalf
 			const upd = await rt.updateTask("l1", "t-orphan-cache", { verify: "pnpm check" });
 			expect(upd.ok, `代理上级应可 update_task 遗留单：${msgOf(upd)}`).toBeTruthy();
 			const fin = await rt.finishTask("l1", "t-orphan-cache");
 			expect(fin.ok, `代理上级应可 finish_task 遗留单：${msgOf(fin)}`).toBeTruthy();
 
-			// 3) 补任新部长 w_cand 后，空缺结束，代理穿透立即自动收回
+// 3) Once the manager candidate w_cand is appointed, the vacancy closes and the proxy penetration is withdrawn automatically
 			const fill = await rt.appointManager("cache", "w_cand", { actor: "l1" });
 			expect(fill.ok, `补任失败：${msgOf(fill)}`).toBeTruthy();
 			snap = loadTeam(paths);
@@ -146,7 +146,7 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 			expect(!authorize(snap, { from: "l1", action: "talk", target: "w_leaf" }).ok, "补任后 l1 不得再越级 talk w_leaf").toBeTruthy();
 			expect(!authorize(snap, { from: "l1", action: "create_task", target: "w_leaf" }).ok, "补任后 l1 不得再越级派活 w_leaf").toBeTruthy();
 
-			// 4) 若一级父部 eng 也空缺，二级部长 w_cand 可临时 talk boss；补任 eng 后自动收回
+// 4) If the level-1 parent dept eng is also vacant, the level-2 manager w_cand may temporarily talk to boss; withdrawn automatically once eng is staffed
 			await rt.moveMembers("", ["l1"]);
 			snap = loadTeam(paths);
 			expect(authorize(snap, { from: "w_cand", action: "talk", target: "boss" }).ok, "父部 eng 空缺时子部长应可临时 talk boss").toBeTruthy();
@@ -189,7 +189,7 @@ it("任务树逐级结单校验：多根任务与用户直派互不卡死、三�
 			await rt.createDepartment("cache", "l2", { parent: "eng", members: ["w_leaf"] });
 			const now = Date.now();
 			inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
-				// 根任务 A（无未结子单）
+// Root task A (no open child orders)
 				tasks.set("t-root-a", {
 					taskId: "t-root-a",
 					target: "boss",
@@ -201,7 +201,7 @@ it("任务树逐级结单校验：多根任务与用户直派互不卡死、三�
 					reportPath: join(paths.reports, "t-root-a.md"),
 					createdAt: now - 5000,
 				});
-				// 根任务 B → 一级部长单 → 二级部长单 → 三级孙工单（对 boss 默认两级不可见）
+// Root task B -> level-1 manager order -> level-2 manager order -> level-3 grandchild order (invisible to boss by default across two levels)
 				tasks.set("t-root-b", {
 					taskId: "t-root-b",
 					target: "boss",
@@ -251,7 +251,7 @@ it("任务树逐级结单校验：多根任务与用户直派互不卡死、三�
 					reportPath: join(paths.reports, "t-leaf.md"),
 					createdAt: now - 1000,
 				});
-				// 用户直派独立单（独立 rootTaskId === 自身）
+// A user-direct independent order (standalone rootTaskId === itself)
 				tasks.set("t-user-indep", {
 					taskId: "t-user-indep",
 					target: "w_direct",
@@ -267,15 +267,15 @@ it("任务树逐级结单校验：多根任务与用户直派互不卡死、三�
 			});
 			rt.reload();
 
-			// 1) 多根任务并行 & 用户直派独立单：根任务 A 无子单，可直接结单，不被 B 的子树或用户直派单卡死
+// 1) Multiple root tasks in parallel & the user-direct order: root A has no child, so it settles directly and is not blocked by B's subtree or the user-direct order
 			const finA = await rt.finishTask("boss", "t-root-a");
 			expect(finA.ok, `根任务 A 不应被根任务 B 或用户直派单阻塞：${msgOf(finA)}`).toBeTruthy();
 
-			// 2) 中间层逐级卡口：l1 试图在 t-leaf 未结前把 t-l2 结为 done → 被拦截并列出未结子单
+// 2) Per-level gate in the middle: l1 tries to settle t-l2 as done before t-leaf is finished -> blocked and the open child orders are listed
 			const finL2Early = await rt.finishTask("l1", "t-l2");
 			expect(!finL2Early.ok && msgOf(finL2Early).includes("t-leaf") && msgOf(finL2Early).includes("cache"), `t-l2 名下有未结子单 t-leaf 时不得结为 done：${msgOf(finL2Early)}`).toBeTruthy();
 
-			// 3) 即使 boss 试图结根任务 B，报错要暴露被两级隐藏的三级孙工单部门与派活人，且支持按 taskId 查详情
+// 3) Even when boss tries to finish root task B, the error must expose the two-level-hidden grandchild order's department and assigner, and support detail lookup by taskId
 			const finBEarly = await rt.finishTask("boss", "t-root-b");
 			expect(!finBEarly.ok &&
 				msgOf(finBEarly).includes("t-leaf") &&
@@ -285,14 +285,14 @@ it("任务树逐级结单校验：多根任务与用户直派互不卡死、三�
 			const leafDetail = rt.getTaskText({ taskId: "t-leaf" });
 			expect(leafDetail.includes("t-leaf") && leafDetail.includes("三级写锁实现"), `boss 按 taskId 应可穿透查孙工单详情：${leafDetail}`).toBeTruthy();
 
-			// 4) 按自底向上顺序逐级结清后，根任务 B 顺利结单（此时用户直派单 t-user-indep 仍在途，不卡 B）
+// 4) After settling level by level bottom-up, root task B finishes cleanly (the user-direct order t-user-indep is still in flight and does not block B)
 			expect((await rt.finishTask("l2", "t-leaf")).ok, "二级部长先结清三级孙工单").toBeTruthy();
 			expect((await rt.finishTask("l1", "t-l2")).ok, "一级部长随后结清二级部长工单").toBeTruthy();
 			expect((await rt.finishTask("boss", "t-l1")).ok, "boss 结清一级部长工单").toBeTruthy();
 			const finB = await rt.finishTask("boss", "t-root-b");
 			expect(finB.ok, `根任务 B 子树结清后应可顺利结单，不被用户直派单卡死：${msgOf(finB)}`).toBeTruthy();
 
-			// 5) outcome: "cancelled" 允许直接作废带未结子单的分支（防死锁）
+// 5) outcome: "cancelled" allows voiding a branch that still has open child orders (deadlock guard)
 			inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 				tasks.set("t-cancel-parent", {
 					taskId: "t-cancel-parent",
@@ -363,20 +363,20 @@ it("P1 回归：跨部调任部长重定向回执、换任抽取 followUpBatcher
 				rebound.push(who);
 			};
 
-			// 1) m_a 仍处于 running 态且在 followUpBatcher 中攒有 dept_a 回执；换任 w_a 为 dept_a 部长后：
-			//    - 旧部长 followUpBatcher 中的 dept_a 回执应被抽取进交接簿并由新部长 w_a 收到（即使旧部长仍在 running！）
-			//    - 本部门剩余下属/成员应被刷新绑定
+// 1) m_a is still running and holds dept_a receipts in followUpBatcher; after swapping w_a in as dept_a manager:
+//    - dept_a receipts still in the old manager's followUpBatcher must be extracted into the handover book and reach the new manager w_a (even though the old manager is still running!)
+//    - the remaining subordinates/members of this department must be re-bound
 			rt.tracker.begin("m_a", "t-ma-running");
 			inner(rt).followUpBatcher.enqueue("m_a", { from: "w_a", taskId: "t-old-a", department: "dept_a", text: "旧缓冲回执" });
 			const swap = await rt.appointManager("dept_a", "w_a");
 			expect(swap.ok, `换任应成功：${msgOf(swap)}`).toBeTruthy();
 			expect(inserts.some((x) => x.who === "w_a" && x.text.includes("旧缓冲回执")), `旧部长 running 不得阻止新部长接收抽出的 followUp 交接回执：${JSON.stringify(inserts)}`).toBeTruthy();
 
-			// 2) 若前部长 w_a 又被 dept lead 跨部任命为 dept_b 部长（仍是 manager 角色！），且 dept_a 尚有归其名下的旧回执，
-			//    deliverMemberDirect 必须识别 w_a 已不再是 dept_a 部长，重定向到 dept_a 现任部长或交接簿，而非误投到 dept_b。
+// 2) If former manager w_a is cross-dept appointed by the dept lead as dept_b manager (still the manager role!) while dept_a still has stale receipts under its name,
+//    deliverMemberDirect must recognize w_a is no longer dept_a's manager and redirect to dept_a's current manager or the handover book, instead of mis-delivering to dept_b.
 			const moveToB = await rt.appointManager("dept_b", "w_a");
 			expect(moveToB.ok, `跨部任免应成功：${msgOf(moveToB)}`).toBeTruthy();
-			// 造一条旧 dept_a 归属 w_a 的工单，并把 dept_a 部长置空以验证重定向至 dept_a 交接簿。
+// Create an old order attributed to w_a in dept_a and empty dept_a's manager slot to verify the redirect to dept_a's handover book.
 			const tBefore = loadTeam(paths);
 			const deptARec = findDept(tBefore, "dept_a");
 			if (deptARec) deptARec.manager = "";
@@ -405,7 +405,7 @@ it("P1 回归：跨部调任部长重定向回执、换任抽取 followUpBatcher
 			expect(!inserts.some((x) => x.who === "w_a"), `跨部调任他部部长后不得误收旧部门回执：${JSON.stringify(inserts)}`).toBeTruthy();
 			expect(readHandover(paths, "dept_a").some((h) => h.taskId === "t-cross-mgr"), "旧部门回执应转入 dept_a 交接簿").toBeTruthy();
 
-			// 3) dept move 直接把 dept_b 现任部长 w_a 调离为直属：必须释放 waitBarriers 并登记 dept_b 空缺。
+// 3) A dept move that reassigns dept_b's current manager w_a as a direct report must release waitBarriers and register dept_b as vacant.
 			rt.armWaitBarrier(
 				"w_a",
 				{ seconds: 60, mode: "all", tasks: ["t-b-1"] } as unknown as Parameters<typeof rt.armWaitBarrier>[1],
@@ -438,7 +438,7 @@ it("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 
 			{ name: "w2", codename: "二级员", role: "worker", department: "d2" },
 			{ name: "w3", codename: "三级员", role: "worker", department: "d3" },
 		]);
-		// 构造 3 级部门树：d1(l1在岗) -> d2(空缺) -> d3(空缺)
+// Build a 3-level department tree: d1 (l1 in office) -> d2 (vacant) -> d3 (vacant)
 		team.departments = [
 			{ name: "d1", manager: "l1", members: ["l1"] },
 			{ name: "d2", parent: "d1", manager: "", members: ["w2"] },
@@ -454,7 +454,7 @@ it("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 
 			inner(rt).pool.rebindRole = async () => true;
 			inner(rt).pool.setContext = async () => {};
 
-			// 1) 中间单 t-mid 取消进入历史后，仍活跃的孙单 t-grand 必须继续阻断祖父单 t-gp 结为 done
+// 1) After the middle order t-mid is cancelled into history, the still-active grandchild t-grand must keep blocking its grandfather t-gp from settling as done
 			inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 				tasks.set("t-gp", {
 					taskId: "t-gp",
@@ -501,16 +501,16 @@ it("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 
 			const gpBlocked = await rt.finishTask("boss", "t-gp", { outcome: "done" });
 			expect(!gpBlocked.ok && msgOf(gpBlocked).includes("t-grand"), `中间单取消后，在途孙单仍应阻断祖父单 done：${msgOf(gpBlocked)}`).toBeTruthy();
 
-			// 2) 多级空缺：d2 与 d3 均空缺时，l1 是 d2/d3 的代理上级
-			//    - actingVacantDeptsOf 含 d2 与 d3（供 rack wait 校验）
-			//    - authz worktree/dept 放行 l1 操作 d3
-			//    - l1 可通过 appointManager 直接任命 d3 部长
+// 2) Multi-level vacancy: with both d2 and d3 vacant, l1 is the proxy superior of d2/d3
+//    - actingVacantDeptsOf contains d2 and d3 (for rack wait validation)
+//    - authz worktree/dept lets l1 operate on d3
+//    - l1 may appoint d3's manager directly via appointManager
 			const acting = actingVacantDeptsOf(paths.root, "l1", "manager");
 			expect(acting.has("d2") && acting.has("d3"), `l1 应代理空缺 d2/d3：${JSON.stringify([...acting])}`).toBeTruthy();
 			expect(authorize(loadTeam(paths), { from: "l1", action: "worktree", department: "d3" }).ok, "l1 应有权操作多级空缺 d3 的 worktree").toBeTruthy();
 			expect(authorize(loadTeam(paths), { from: "l1", action: "dept", department: "d3" }).ok, "l1 应有权操作多级空缺 d3 的 dept").toBeTruthy();
 
-			// 3) 代理上级提前结清 d2 名下工单 t-grand 后，d2 交接簿中该工单陈旧回执应同步清理
+// 3) After the proxy superior settles d2's order t-grand early, that order's stale receipt in d2's handover book must be cleaned up too
 			pushHandover(paths, "d2", {
 				kind: "receipt",
 				from: "w3",
@@ -524,11 +524,11 @@ it("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 
 			expect(!readHandover(paths, "d2").some((h) => h.taskId === "t-grand"), "结单后应清除 d2 交接簿内该工单陈旧回执").toBeTruthy();
 			expect((await rt.finishTask("boss", "t-gp", { outcome: "done" })).ok, "孙单结清后祖父单应顺利结单").toBeTruthy();
 
-			// l1 任命 w3 为 d3 部长（跨空缺 d2）
+// l1 appoints w3 as d3's manager (across the vacant d2)
 			const apptD3 = await rt.appointManager("d3", "w3", { actor: "l1" });
 			expect(apptD3.ok && loadTeam(paths).departments.find((d) => d.name === "d3")?.manager === "w3", `l1 应可跨空缺 d2 任命 d3 部长：${msgOf(apptD3)}`).toBeTruthy();
 
-			// 4) soleBossRoot 场景下，用户直派（assigner="boss", assignerLabel="你", 无 rootTaskId）不得误卡 boss 根单
+// 4) In the soleBossRoot scenario, a user-direct assignment (assigner="boss", assignerLabel set to the user label, no rootTaskId) must not block the boss root order
 			inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 				tasks.set("t-boss-root", {
 					taskId: "t-boss-root",
@@ -557,7 +557,7 @@ it("P1 回归：中间单取消仍阻断祖父结单、用户直派单不误卡 
 			const finRoot = await rt.finishTask("boss", "t-boss-root", { outcome: "done" });
 			expect(finRoot.ok, `用户直派单（assignerLabel=你）不应误卡唯一 boss 根任务：${msgOf(finRoot)}`).toBeTruthy();
 
-			// 5) L1+L2 双重空缺时，boss 默认 get_task() 应穿透展示底层空缺部门成员与任务
+// 5) With both L1 and L2 vacant, boss's default get_task() should penetrate and show the members and tasks of the vacant departments underneath
 			const tVac = loadTeam(paths);
 			findDept(tVac, "d1").manager = "";
 			memberOf(tVac, "l1").role = "worker";
@@ -624,20 +624,20 @@ it("部门：建部/换任腾空原部门时，留守成员与直属子部长绑
 		inner(rt).pool.setContext = async () => {};
 		const latestUp = (name: string) => boundUps.filter((entry) => entry.name === name).at(-1)?.up;
 		try {
-			// 1) boss 建新部，把 src 现任部长 m1 调走：src 的留守 worker 和直属子部长都要改绑 boss。
+// 1) boss creates a new department and moves src's current manager m1 there: src's remaining workers and its direct sub-manager must be re-bound to boss.
 			const created = await rt.createDepartment("fresh", "m1");
 			expect(created.ok, `建部应成功：${msgOf(created)}`).toBeTruthy();
 			expect(latestUp("w1"), `建部调走 src 部长后 w1 的上级绑定应刷新为 boss，实际 ${latestUp("w1")}`).toBe("boss");
 			expect(latestUp("c1"), `建部调走 src 部长后子部长 c1 的上级绑定应刷新为 boss，实际 ${latestUp("c1")}`).toBe("boss");
 			expect(latestUp("w3"), `建部调走 src 部长后空缺子部门 gap 里 w3 的上级绑定应刷新为 boss，实际 ${latestUp("w3")}`).toBe("boss");
 
-			// 2) boss 把 src2 现任部长 m2 补任到本就空缺的 mid：src2 留守成员、隔一级的 leaf2 子部长，
-			//    以及 mid 下面经空缺 src 代管的 leaf 子部长 c1，实际直属上级都随空缺填/腾空改变。
+// 2) boss appoints src2's current manager m2 into the already-vacant mid: src2's remaining members, the one-level-down leaf2 sub-manager,
+//    and leaf's sub-manager c1 (custodied by mid through the vacant src) all see their real superior change as the vacancy is filled or opened.
 			const beforeAppoint = boundUps.length;
 			const appointed = await rt.appointManager("mid", "m2");
 			expect(appointed.ok, `补任应成功：${msgOf(appointed)}`).toBeTruthy();
 			expect(findDept(loadTeam(paths), "mid").manager, "mid 部长应为 m2").toBe("m2");
-			// w2/c2 的直属上级本来就一直是 m2（m2 只是本人换了部门），不应因这次变更重连；见下方 afterAppoint 断言。
+// w2/c2's real superior has always been m2 (m2 merely changed department), so they must not be re-wired by this change; see the afterAppoint assertions below.
 			expect(latestUp("c1"), `补任填上空缺 mid 后隔级子部长 c1 的上级绑定应刷新为 m2，实际 ${latestUp("c1")}`).toBe("m2");
 			expect(latestUp("w3"), `补任填上空缺 mid 后空缺 src 下 w3 的上级绑定应刷新为 m2，实际 ${latestUp("w3")}`).toBe("m2");
 			const afterAppoint = boundUps.slice(beforeAppoint).map((entry) => entry.name);
@@ -691,13 +691,13 @@ it("部门：解散有成员的父部门时，上挂子部门的部长与普通�
 			expect(after.departments.find((dept) => dept.name === "c")?.parent, "子部门 c 应上挂到一级").toBe(undefined);
 			expect(after.departments.find((dept) => dept.name === "v")?.parent, "子部门 v 应上挂到一级").toBe(undefined);
 
-			// 空缺子部门的普通成员 wv：up 由父部长 mp 变为 boss，parentDepartment 由 p 变为空。
+// Ordinary member wv of a vacant sub-department: up changes from parent manager mp to boss, parentDepartment goes from p to empty.
 			expect(latest("wv")?.up, `解散后 wv 的上级绑定应为 boss，实际 ${JSON.stringify(latest("wv"))}`).toBe("boss");
 			expect(latest("wv")?.parentDepartment, `解散后 wv 的父级绑定应为空，实际 ${JSON.stringify(latest("wv"))}`).toBe("");
-			// 有部长的子部门 mc：up 由 mp 变为 boss，parentDepartment 由 p 变为空。
+// Sub-department mc that has a manager: up changes from mp to boss, parentDepartment goes from p to empty.
 			expect(latest("mc")?.up, `解散后子部长 mc 的上级绑定应为 boss，实际 ${JSON.stringify(latest("mc"))}`).toBe("boss");
 			expect(latest("mc")?.parentDepartment, `解散后子部长 mc 的父级绑定应为空，实际 ${JSON.stringify(latest("mc"))}`).toBe("");
-			// wc 的直属上级始终是 mc，但父部门由 p 变为一级，也必须刷新 parentDepartment 闭包。
+// wc's real superior is always mc, but its parent department changes from p to the level-1 dept, so the parentDepartment closure must be refreshed too.
 			const wcRebound = bound.slice(beforeDissolve).filter((entry) => entry.name === "wc").at(-1);
 			expect(wcRebound?.up, `wc 的上级应保持 mc，实际 ${JSON.stringify(wcRebound)}`).toBe("mc");
 			expect(wcRebound?.parentDepartment, `wc 的父部门应刷新为空，实际 ${JSON.stringify(wcRebound)}`).toBe("");
@@ -840,7 +840,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			replies.push({ actor: actor?.name ?? "", text });
 		};
 		try {
-			// 1) 成员工具前端拦截跨部写，合法读写发出 board 事件
+// 1) The member tool front end blocks cross-department writes; legitimate reads and writes emit board events
 			const emitted: LoggedEvent[] = [];
 			const [m1BoardTool] = createMemberTools(["board"], 1, "manager", "研发部", (ev) => {
 				emitted.push(ev);
@@ -855,7 +855,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			expect(rt.readDepartmentBoard("研发部").includes("按期交付"), "handleMemberBoard 应落盘本部门看板").toBeTruthy();
 			expect(replies.at(-1)?.text.includes('Updated the "研发部" department board'), `应回复写入成功：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 2) L2 部长写自己子部门看板，L1 父部长可只读查看，兄弟部长（质量部）无权查看
+// 2) An L2 manager writes its own sub-department board; the L1 parent manager may view it read-only, while a sibling manager (quality dept) has no access
 			await inner(rt).delivery.handleMemberBoard({ name: "m2", generation: 1 }, { kind: "board", requestId: "r-m2", generation: 1, content: "# 前端排期\nUI 组件" });
 			await inner(rt).delivery.handleMemberBoard({ name: "m1", generation: 1 }, { kind: "board", requestId: "r-read-child", generation: 1, department: "前端组" });
 			expect(replies.at(-1)?.text.includes("UI 组件"), `父部长应能只读查看直属子部门看板：${replies.at(-1)?.text}`).toBeTruthy();
@@ -863,7 +863,7 @@ it("scoped-board 工具与权限：部长读写本部门看板、上级只读查
 			await inner(rt).delivery.handleMemberBoard({ name: "m_qa", generation: 1 }, { kind: "board", requestId: "r-qa-read", generation: 1, department: "研发部" });
 			expect(replies.at(-1)?.text.includes("Refused"), `兄弟部长不应查看外部门看板：${replies.at(-1)?.text}`).toBeTruthy();
 
-			// 3) Boss 可只读查看一级部门看板，拒绝写部门看板，拒绝越级查看非空缺二级子部门看板
+// 3) Boss may view the level-1 department board read-only, is refused writing it, and is refused jumping levels to view a non-vacant level-2 sub-department board
 			const bossBoardTool = createBoardTool(() => rt);
 			const bossReadL1 = await runTool(bossBoardTool, "boss-r1", { department: "研发部" }, undefined, undefined, {});
 			expect(!bossReadL1.isError && textOf(bossReadL1).includes("按期交付"), `boss 应能只读查看直属一级部门看板：${textOf(bossReadL1)}`).toBeTruthy();
@@ -923,26 +923,26 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 		try {
 			const bossDeptTool = createDeptTool(() => rt);
 
-			// 1) 仍有在岗成员时拒绝解散并提示 dept move 或 /steward dept suspend
+// 1) While members are still in office, dissolution is refused with a hint to use dept move or /steward dept suspend
 			const hasMember = await runTool(bossDeptTool, "d-1", { action: "dissolve", department: "质量部" }, undefined, undefined, {});
 			expect(hasMember.isError && textOf(hasMember).includes("active member") && textOf(hasMember).includes("dept suspend"), `有在岗成员时必须拒绝解散：${textOf(hasMember)}`).toBeTruthy();
 
-			// 2) 将 m2 调回父部门使「前端组」变空，但父部门「研发部」（把 m1 也临时调直属后）仍有子部门时仍拒绝解散父部门
+// 2) Moving m2 back to the parent empties the frontend group, but the parent R&D dept (after also moving m1 to a direct post temporarily) still has sub-departments, so dissolving the parent is still refused
 			await rt.moveMembers("研发部", ["m2"]);
 			await rt.moveMembers("", ["m1", "m2"]);
 			const hasChild = await runTool(bossDeptTool, "d-2", { action: "dissolve", department: "研发部" }, undefined, undefined, {});
 			expect(hasChild.isError && textOf(hasChild).includes("sub-department"), `仍有下属子部门时必须拒绝解散：${textOf(hasChild)}`).toBeTruthy();
-			// 把 m1 放回研发部任部长，验证部长解散直属空子部门
+// Put m1 back in the R&D dept as manager, verifying a manager may dissolve an empty direct sub-department
 			await rt.moveMembers("研发部", ["m1"]);
 			await rt.appointManager("研发部", "m1");
 
-			// 3) handover.json 有积压交接消息时拒绝解散
+// 3) Dissolution is refused while handover.json still has backlogged handover messages
 			const savedHo = pushHandover(paths, "前端组", { kind: "report", from: "w_old", to: "m2", text: "遗留报告" });
 			const hasHandover = await runTool(bossDeptTool, "d-3", { action: "dissolve", department: "前端组" }, undefined, undefined, {});
 			expect(hasHandover.isError && textOf(hasHandover).includes("undelivered handover message"), `存在积压交接消息时必须拒绝解散：${textOf(hasHandover)}`).toBeTruthy();
 			acknowledgeHandover(paths, "前端组", must(savedHo, "交接记录缺失").id);
 
-			// 4) 关联部门主分支 worktree 有未提交改动时拒绝解散；清理干净后由父部长用 dept(dissolve) 成功解散并自动删空部门 worktree
+// 4) Dissolution is refused while the department main-branch worktree has uncommitted changes; after cleaning up, the parent manager dissolves it via dept(dissolve) and the empty department worktree is removed automatically
 			const ensured = rt.ensureDepartmentWorktree("前端组", { owner: "m1" });
 			const ensuredRecord = must(ensured.ok ? ensured.record : undefined, "部门工作树没建起来");
 			expect(existsSync(ensuredRecord.path), "应能建立前端组部门工作树").toBeTruthy();
@@ -951,7 +951,7 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 			expect(dirtyWt.isError && textOf(dirtyWt).includes("unmerged content"), `部门工作树有未合入改动时必须拒绝解散：${textOf(dirtyWt)}`).toBeTruthy();
 			rmSync(join(ensuredRecord.path, "dirty.txt"), { force: true });
 
-			// 兄弟部长无权解散研发部下的前端组；研发部部长 m1 可解散空直属子部门前端组
+// A sibling manager may not dissolve the frontend group under R&D; R&D manager m1 may dissolve the empty direct sub-department frontend group
 			const emitted: LoggedEvent[] = [];
 			const [qaDeptTool] = createMemberTools(["dept"], 1, "manager", "质量部", (ev) => { emitted.push(ev); return true; }, () => {});
 			await runTool(qaDeptTool, "m-bad", { action: "dissolve", department: "前端组" });
@@ -1007,7 +1007,7 @@ it("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任部长越�
 			const bossTalk = createBossTalkTool(() => rt);
 			const ctx = { cwd: dir };
 
-			// 1) 直属成员与一级在任部长正常放行
+// 1) Direct members and the level-1 manager in office pass normally
 			const rootRes = await runTool(bossCreate, "c-root", { target: "boss", goal: "统筹架构修复" }, undefined, undefined, ctx);
 			expect(!rootRes.isError, `建根任务应放行：${JSON.stringify(rootRes)}`).toBeTruthy();
 			const dRes = await runTool(bossCreate, "c-direct", { target: "小直", goal: "查一行配置" }, undefined, undefined, ctx);
@@ -1015,7 +1015,7 @@ it("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任部长越�
 			const m1Res = await runTool(bossCreate, "c-m1", { target: "林舟", goal: "负责研发部改造" }, undefined, undefined, ctx);
 			expect(!m1Res.isError && m1Res.details?.status === "accepted", `派给一级在任部长应放行：${JSON.stringify(m1Res)}`).toBeTruthy();
 
-			// 2) 绕过一级在任部长林舟直接派给研发部员工小陆或二级子部长陈屿 → 默认硬拦并指路林舟(m1)
+// 2) Bypassing level-1 manager Lin Zhou to assign directly to R&D member Xiaolu or the level-2 sub-manager Chen Yu -> hard-blocked by default and pointed to Lin Zhou (m1)
 			const blockW1 = await runTool(bossCreate, "c-w1", { target: "小陆", goal: "越级派活" }, undefined, undefined, ctx);
 			expect(blockW1.isError && blockW1.details?.status === "blocked" && textOf(blockW1).includes("林舟(m1)"), `绕过在任部长派单给部门员工必须拦截并指路林舟(m1)：${JSON.stringify(blockW1)}`).toBeTruthy();
 			const blockM2 = await runTool(bossCreate, "c-m2", { target: "陈屿", goal: "越级派子部" }, undefined, undefined, ctx);
@@ -1023,11 +1023,11 @@ it("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任部长越�
 			const blockTalkW1 = await runTool(bossTalk, "t-w1", { target: "小陆", text: "越级对话" }, undefined, undefined, ctx);
 			expect(blockTalkW1.isError && blockTalkW1.details?.status === "blocked" && textOf(blockTalkW1).includes("林舟(m1)"), `绕过在任部长直接 talk 部门员工必须拦截：${JSON.stringify(blockTalkW1)}`).toBeTruthy();
 
-			// 3) 显式声明 overrideManager: true 时允许紧急越级介入
+// 3) An explicit overrideManager: true allows emergency cross-level intervention
 			const overrideOk = await runTool(bossTalk, "t-override", { target: "小陆", text: "紧急止损通知", overrideManager: true }, undefined, undefined, ctx);
 			expect(!overrideOk.isError && overrideOk.details?.status === "sent", `显式 overrideManager:true 应放行紧急越级：${JSON.stringify(overrideOk)}`).toBeTruthy();
 
-			// 4) 一级部长林舟调离导致「研发部」部长空缺后：[TEAM] 自动展开研发部成员，且 Boss 可免 override 直管小陆与陈屿，但仍不可越过在任陈屿直管阿岩
+// 4) After level-1 manager Lin Zhou is transferred away leaving the R&D dept manager slot vacant: [TEAM] auto-expands the R&D members, and Boss may manage Xiaolu and Chen Yu without override, but still may not bypass the incumbent Chen Yu to manage Ayan directly
 			await rt.settlePending(3000);
 			await rt.moveMembers("", ["m1"]);
 			const vacantState = must(
@@ -1065,7 +1065,7 @@ it("用量归集：成员任务执行中调离部门，结单指标不再归到�
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.start();
 	try {
-		// 真实时序：任务激活时用量桶按旧部门 eng 快照；执行中成员被调为直属（部门 ""），结单必须按新归属记账。
+// Real timeline: at activation the usage bucket snapshots the old department eng; mid-way the member is moved to a direct post (department ""), so settling must book under the new affiliation.
 		inner(runtime).pool.say = async () => {};
 		inner(runtime).pool.runTask = async () => {
 			const moved = await runtime.moveMembers("", ["w1"]);
@@ -1163,12 +1163,12 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 	inner(rt).pool.setContext = async () => {};
 	inner(rt).pool.rebind = async () => {};
 	try {
-		// 1) 预置多条未结单工单：
-		//    - t-m1-own: boss -> m1 (新部长本人名下工单，绝不过户给自己)
-		//    - t-w1-act: boss -> w1 (active，含内存 pending + waitBarrier + 用量桶，应过户给 m1)
-		//    - t-w2-rev: boss -> w2 (pending_review，应过户给 m1 并带待验收提示)
-		//    - t-w1-usr: user -> w1 (/steward focus 用户直派，不得劫持)
-		//    - t-w4-move: boss -> w4 (稍后测试两步 create + move 过户给 q1)
+// 1) Pre-seed several open orders:
+//    - t-m1-own: boss -> m1 (an order under the new manager itself; never transferred to itself)
+//    - t-w1-act: boss -> w1 (active, with in-memory pending + waitBarrier + usage bucket; must be transferred to m1)
+//    - t-w2-rev: boss -> w2 (pending_review; must be transferred to m1 with an acceptance-pending hint)
+//    - t-w1-usr: user -> w1 (a /steward focus user-direct order; must not be hijacked)
+//    - t-w4-move: boss -> w4 (later exercises the two-step create + move transfer to q1)
 		const now = Date.now();
 		inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.set("t-m1-own", {
@@ -1242,7 +1242,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 			acceptedAt: now,
 			cancellation: new AbortController(),
 		});
-		// 模拟 Boss 正挂着等待 t-w1-act 的汇聚屏障，以及 w1/m1 在途用量桶
+// Simulate Boss currently holding a convergence barrier waiting for t-w1-act, plus in-flight usage buckets for w1/m1
 		inner(rt).waitBarriers.arm("boss", ["t-w1-act"]);
 		const zeroSnap = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
 		inner(rt).usageTracker.activatePrimary("t-m1-own", { member: "m1", generation: 1, role: "worker", department: "", worktree: false, startedAt: now }, zeroSnap);
@@ -1253,7 +1253,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		expect(msgOf(created).includes("t-w1-act") && msgOf(created).includes("t-w2-rev"), `建部回执应列出移交工单：${msgOf(created)}`).toBeTruthy();
 		expect(!msgOf(created).includes("t-m1-own") && !msgOf(created).includes("t-w1-usr"), `不应误移交部长自单或用户直派单：${msgOf(created)}`).toBeTruthy();
 
-		// 核对账本与内存 pending
+// Check the ledger and the in-memory pending map
 		expect(rt.assignedTasks.get("t-m1-own")?.assigner, "新部长本人名下旧单仍由 boss 验收").toBe("boss");
 		expect(rt.assignedTasks.get("t-w1-usr")?.assigner, "用户直派工单不被劫持").toBe("user");
 		expect(rt.assignedTasks.get("t-w1-act")?.assigner === "m1" && rt.assignedTasks.get("t-w1-act")?.assignerDepartment === "研发部", `t-w1-act 应过户给 m1/研发部：${JSON.stringify(rt.assignedTasks.get("t-w1-act"))}`).toBeTruthy();
@@ -1262,23 +1262,23 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		expect(rt.assignedTasks.get("t-w2-rev")?.assigner === "m1" && rt.assignedTasks.get("t-w2-rev")?.assignerDepartment === "研发部", `t-w2-rev 应过户给 m1/研发部`).toBeTruthy();
 		expect(!inner(rt).waitBarriers.has("boss"), "t-w1-act 移交后，boss 等待该单的屏障应自动结算不再死等").toBeTruthy();
 
-		// 核对用量桶部门迁移（Bug A）
+// Check the usage-bucket department migration (Bug A)
 		const settledM1 = inner(rt).usageTracker.consumeTask("m1", 1, "t-m1-own", zeroSnap);
 		const settledW1 = inner(rt).usageTracker.consumeTask("w1", 1, "t-w1-act", zeroSnap);
 		expect(settledM1?.meta?.department, `新部长用量桶应迁移到研发部：${JSON.stringify(settledM1)}`).toBe("研发部");
 		expect(settledW1?.meta?.department, `调入成员用量桶应迁移到研发部：${JSON.stringify(settledW1)}`).toBe("研发部");
 
-		// 核对通知文案：m1 收到移交工单（含待验收标记），w1 收到汇报对象变更通知
+// Check the notification copy: m1 receives the transferred order (with the acceptance-pending marker), w1 receives the superior-change notice
 		const m1Notices = (notices.get("m1") ?? []).join("\n");
 		const w1Notices = (notices.get("w1") ?? []).join("\n");
 		expect(m1Notices.includes("t-w1-act") && m1Notices.includes("t-w2-rev(pending review)"), `新部长通知应列出接管的工单与待验收状态：${m1Notices}`).toBeTruthy();
 		expect(w1Notices.includes("t-w1-act") && w1Notices.includes("阿诚"), `调入成员通知应提示原工单改向新部长汇报：${w1Notices}`).toBeTruthy();
 
-		// 核对新部长 m1 可查看并结单已移交工单，且 w1 交卷回执路由到 m1 而非 boss
+// Check that the new manager m1 can view and settle the transferred order, and that w1's submission receipts route to m1 rather than boss
 		const m1View = readMemberTasksFromDisk(paths.root, "m1", "manager", "t-w2-rev");
 		expect(
 			m1View.includes("[TASK t-w2-rev]") &&
-				// 布局来自 runtime-tasks.ts（阿岩波 1 待英译）：中英双兼容，任一措辞都算通过。
+// The layout comes from runtime-tasks.ts (Ayan wave 1, translation pending): bilingual, so either phrasing passes.
 				(m1View.includes("负责人：w2") || m1View.includes("Owner: w2")), `新部长应能 get_task 查看移交单：${m1View}`).toBeTruthy();
 		const finishByNewMgr = await rt.finishTask("m1", "t-w2-rev", { outcome: "done", summary: "新部长验收通过" });
 		expect(finishByNewMgr.ok, `新部长应可直接 finish_task 结单移交单：${msgOf(finishByNewMgr)}`).toBeTruthy();
@@ -1291,7 +1291,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		const m1AfterReport = (notices.get("m1") ?? []).slice(m1NoticeBeforeReport).join("\n");
 		expect(m1AfterReport.includes("t-w1-act") && m1AfterReport.includes("w1 完工交卷"), `w1 交卷应路由给新部长 m1：${m1AfterReport}`).toBeTruthy();
 
-		// 2) 一级部长 m1 建子部门「前端组」（部长 m2，调入 w3），m1 派给 w3 的工单应过户给 m2，m2 自己的工单仍归 m1
+// 2) Level-1 manager m1 creates the sub-department "frontend group" (manager m2, moving in w3); m1's order for w3 must be transferred to m2, while m2's own order stays with m1
 		inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.set("t-m2-own", {
 				taskId: "t-m2-own",
@@ -1330,7 +1330,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		const finishBySubMgr = await rt.finishTask("m2", "t-w3-sub", { outcome: "done", summary: "子部长验收通过" });
 		expect(finishBySubMgr.ok, `子部长应可直接结单移交单：${msgOf(finishBySubMgr)}`).toBeTruthy();
 
-		// 3) 两步建部（先 create 无 members，再 move）也应将 Boss 派给 w4 的工单过户给 q1
+// 3) Two-step department creation (create without members first, then move) must also transfer Boss's order for w4 to q1
 		const qaCreated = await rt.createDepartment("质量部", "q1");
 		expect(qaCreated.ok, `建质量部应成功：${msgOf(qaCreated)}`).toBeTruthy();
 		const q1NoticeBeforeMove = (notices.get("q1") ?? []).length;
@@ -1341,7 +1341,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		expect(q1MoveNotice.includes("t-w4-move(pending review)"), `目标部长 q1 应收到移交工单通知：${q1MoveNotice}`).toBeTruthy();
 		expect((await rt.finishTask("q1", "t-w4-move", { outcome: "done" })).ok, "q1 应能结单 t-w4-move").toBeTruthy();
 
-		// 4) 抽走原部门部长建新部（Bug B）：旧部门交接簿应登记空缺且排空旧部门缓冲；随原部长同迁下属的原单更新 assignerDepartment
+// 4) Pulling the original department's manager away to build a new department (Bug B): the old department's handover book must register the vacancy and drain the old department's buffer; the original orders moving along with the manager update assignerDepartment
 		inner(rt).followUpBatcher.enqueue("q1", {
 			kind: "receipt",
 			from: "qa-legacy",

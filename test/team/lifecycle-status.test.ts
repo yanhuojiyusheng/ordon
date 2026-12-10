@@ -30,9 +30,9 @@ import {
 } from "node:path";
 
 /**
- * 旧 `lifecycle-status.mjs` 用 `(await import("node:fs")).default` + `syncBuiltinESMExports()`
- * 现场打补丁来注入读/stat 故障。迁移后统一改成文件内 `vi.mock("node:fs")`：
- * 只有这几个用例需要故障注入，且边界不允许改共享 helpers / vitest.config.ts，故自包含在本文件。
+ * The old `lifecycle-status.mjs` patched in place via `(await import("node:fs")).default` + `syncBuiltinESMExports()`
+ * to inject read/stat failures. After the migration this is uniformly a file-local `vi.mock("node:fs")`:
+ * only these few cases need failure injection, and the boundaries forbid touching shared helpers / vitest.config.ts, so it stays self-contained here.
  */
 const fsFaults = vi.hoisted(() => ({
 	reads: [] as string[],
@@ -74,14 +74,14 @@ const deferred = <T>() => {
 	return { promise, resolve };
 };
 
-/** `rackFor()` 在真实实现里是异步的，且 `send()` 是实例方法；这里只钉住用例实际用到的结构。 */
+/** `rackFor()` is async in the real implementation and `send()` is an instance method; this only pins the structure the case actually uses. */
 type LooseRack = {
 	listeners: Array<(name: string, event: unknown) => void>;
 	send: (cmd: { type?: string; promptId?: string }) => Promise<{ queued?: boolean; pid?: number }>;
 };
 const rackFor = (pool: unknown, name: string): Promise<LooseRack> => (pool as { rackFor(n: string): Promise<LooseRack> }).rackFor(name);
 
-/** 统计某个具体文件在 `body` 期间的 `readFileSync` 次数（替换旧的 `countReads` 全局打补丁）。 */
+/** Count `readFileSync` calls on one specific file during `body` (replacing the old global `countReads` patch). */
 const countReads = async (target: string, body: () => void | Promise<void>): Promise<number> => {
 	const count = () => fsFaults.reads.filter((one) => one === target).length;
 	const before = count();
@@ -90,7 +90,7 @@ const countReads = async (target: string, body: () => void | Promise<void>): Pro
 };
 
 
-// ---- H4 / M2 / M3：终态与生命周期 ----
+// ---- H4 / M2 / M3: terminal states and the lifecycle ----
 it("H4：报告三态 —— failed 有 error、unknown 不写 done、done 才算完成", async () => {
 	const { renderReport } = runtimeModule;
 	expect(typeof renderReport, "runtime 应导出 renderReport").toBe("function");
@@ -121,27 +121,27 @@ it("H4：报告三态 —— failed 有 error、unknown 不写 done、done 才�
 it("H4：宿主把「超时 / 报错 / 没正文」翻成三种结局（不折叠成 done）", async () => {
 	const { RackPool: Pool } = hostModule;
 	expect(typeof Pool, "host 应导出 RackPool").toBe("function");
-	// 不真起进程：直接验 runTask 的判定逻辑（把 ensureMember 与 prompt 换掉）。
+// No real process started: verify runTask's decision logic directly (ensureMember and prompt replaced).
 	const pool = Object.create(Pool.prototype);
 	pool.ensureMember = async () => ({ name: "rack-1", send: async () => ({}) });
 	pool.nextPromptId = () => "p1";
 	pool.waiterRack = new Map();
 	pool.promptWaiters = new Map();
-	// ① 超时
+// (1) timeout
 	pool.waitPrompt = async () => ({ timedOut: true });
 	let out = await pool.runTask("w1", "x");
 	expect(out.status, `超时应判 failed，实际 ${out.status}`).toBe("failed");
 	expect(/no settle/.test(out.error ?? ""), "超时要说明原因").toBeTruthy();
-	// ② rack 报错
+// (2) rack error
 	pool.waitPrompt = async () => ({ error: "model exploded" });
 	out = await pool.runTask("w1", "x");
 	expect(out.status === "failed" && out.error === "model exploded", "rack 报错要原样带出来").toBeTruthy();
-	// ③ 跑完但没正文
+// (3) finished but no body
 	pool.waitPrompt = async () => ({ text: "   " });
 	out = await pool.runTask("w1", "x");
 	expect(out.status, `没正文应判 unknown，实际 ${out.status}`).toBe("unknown");
 	expect(out.text, "unknown 不带正文").toBe("");
-	// ④ 真有正文
+// (4) it really produced a body
 	pool.waitPrompt = async () => ({ text: "做好了" });
 	out = await pool.runTask("w1", "x");
 	expect(out.status === "done" && out.text === "做好了", "有正文才算 done").toBeTruthy();
@@ -152,8 +152,8 @@ it("M3：重启后遗留的 running 标成 interrupted，不再被判 stuck", as
 	const { paths } = freshProject("interrupt");
 	const team0 = loadTeam(paths);
 	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
-	saveTeam(paths, team0); // hireMembers 只改内存，落盘是调用方的事
-	// 伪造「上一代进程留下的 running」。
+	saveTeam(paths, team0); // hireMembers only touches memory; persisting is the caller's job
+// Fake a "running" left behind by a previous generation's process.
 	setStatus(paths, { name: "w1", state: "running", lastEventAt: Date.now() - 600_000, runStartedAt: Date.now() - 600_000, currentTool: "bash" });
 	const tracker = new StatusTracker(
 		paths,
@@ -165,7 +165,7 @@ it("M3：重启后遗留的 running 标成 interrupted，不再被判 stuck", as
 	const state = tracker.all().find((s) => s.name === "w1");
 	expect(state?.state, `遗留 running 应变 interrupted，实际 ${state?.state}`).toBe("interrupted");
 	expect((getStatus(paths, "w1")?.state ?? ""), "修正后的状态要写回磁盘").toBe("interrupted");
-	// 再跑一次 tick：interrupted 不该被判 stuck（M3 的验收点）。
+// Run tick once more: an interrupted member must not be judged stuck (M3's acceptance point).
 	const stuck = tracker.tick(Date.now() + 10_000_000);
 	expect(stuck.length, `interrupted 不该被报 stuck，实际 ${stuck.map((s) => s.name).join(",")}`).toBe(0);
 });
@@ -180,12 +180,12 @@ it("卡死：慢网络下请求仍开着不算卡死，请求结束后的静默�
 	tracker.begin("w1", "t-slow");
 	tracker.observe("w1", { kind: "request_start" });
 	const start = requireOne(tracker.get("w1"), "w1").lastEventAt;
-	// 模型请求还开着（刚发请求、首包还没到）：超过静默阈值也不算卡死。
+// A model request is still open (just sent, no first packet yet): exceeding the silence threshold still does not count as stuck.
 	let stuck = tracker.tick(start + DEFAULT_CONFIG.stallTimeoutMs + 1);
 	expect(stuck.length === 0 && warnings.length === 0, "请求还在开时不能报卡死").toBeTruthy();
 	expect(requireOne(tracker.get("w1"), "w1").state, "请求开着仍应显示运行中").toBe("running");
 	tracker.observe("w1", { kind: "text_delta", text: "先想一想。" });
-	// 请求结束后的真静默才交给静默时钟。
+// Only real silence after the request ends is handed to the silence clock.
 	tracker.observe("w1", { kind: "request_end" });
 	const done = requireOne(tracker.get("w1"), "w1").lastEventAt;
 	stuck = tracker.tick(done + DEFAULT_CONFIG.stallTimeoutMs + 1);
@@ -277,11 +277,11 @@ it("M2：clear 取消在跑和排队的任务，等 rack 退出再清理", async
 });
 
 /**
- * 状态语义：失败是「这一轮的事」，死是「这个人现在没了」。
+ * State semantics: a failure is "this round's business", dead means "this person is gone now".
  *
- * 这两条守的是同一个用户可见现象：报告编辑连续超时后，面板上挂着红色 ×，
- * 既不能派活（canTakeUserInput 见 dead 就拒），重启也擦不掉（hydrate 只改
- * running/stuck/waiting）。
+ * Both guard the same user-visible symptom: after repeated report-edit timeouts the panel keeps a red x,
+ * work can no longer be dispatched (canTakeUserInput rejects dead) and a restart does not clear it either
+ * (hydrate only rewrites running/stuck/waiting).
  */
 it("状态：一轮失败之后成员回 idle（不是 dead），失败原因留在 note 里", async () => {
 	const { StewardRuntime: Runtime } = runtimeModule;
@@ -290,15 +290,15 @@ it("状态：一轮失败之后成员回 idle（不是 dead），失败原因留
 	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
 	saveTeam(paths, team0);
 	const runtime = new Runtime({ cwd: dir, deliverToBoss: () => {} });
-	// 超时 / rack 报错都走这条：runTask 返回 failed，而不是抛。
+// Timeouts and rack errors both take this path: runTask returns failed instead of throwing.
 	runtime.pool.runTask = async () => ({ status: "failed", text: "", error: "no settle within 900s" });
-	// 生产路径上 begin() 由 talk()/insert() 打；这里直接调 executeTask，得自己先开这一轮。
+// On the production path begin() is called by talk()/insert(); calling executeTask directly here means opening the round first.
 	runtime.tracker.begin("w1", "t-fail");
 	await runtime.executeTask("t-fail", "w1", "慢活", join(paths.reports, "t-fail.md"));
 	const state = runtime.tracker.get("w1");
 	expect(state?.state, `失败后应回 idle，实际 ${state?.state}`).toBe("idle");
 	expect(/last task failed: no settle within 900s/.test(state?.note ?? ""), `失败原因应进 note，实际 ${state?.note}`).toBeTruthy();
-	// 失败过的成员还能继续接活（以前 dead 会把用户的话退回 boss）。
+// A member that failed once can still take work (previously dead bounced the user's words back to boss).
 	runtime.focusOn("w1");
 	expect(runtime.canTakeUserInput(), "失败过的成员应能继续接活（dead 才该拒）").toBeTruthy();
 
@@ -319,7 +319,7 @@ it("状态：重启后遗留的 dead 归成 interrupted，不会一直挂着 ×"
 	const team0 = loadTeam(paths);
 	hireMembers(team0, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复" }]);
 	saveTeam(paths, team0);
-	// 伪造「上一代进程死时留下的 ×」。
+// Fake the x left behind when a previous generation's process died.
 	setStatus(paths, { name: "w1", state: "dead", lastEventAt: Date.now() - 600_000, note: "rack rack-1 exited (code=null, signal=SIGKILL)" });
 	const tracker = new StatusTracker(
 		paths,
@@ -359,7 +359,7 @@ it("超时续期：成员持续产生事件会刷新无活动计时，不因超�
 			await new Promise((resolve) => setTimeout(resolve, 45));
 			emit(event);
 		}
-		// 累计已运行 ~225ms，明显超过 120ms 的单次空闲阈值，但因持续活动不应超时。
+// Running for ~225ms cumulatively, clearly above the 120ms single-idle threshold, but continuous activity means no timeout.
 		emit({ kind: "settled", id: lastPromptId, text: "长任务圆满完成" });
 		const outcome = await task;
 		expect(outcome.status === "done" && outcome.text === "长任务圆满完成", `持续活动时不应被误杀：${JSON.stringify(outcome)}`).toBeTruthy();
@@ -388,12 +388,12 @@ it("超时兜底：无活动或超过 maxTaskDurationMs 时判失败并主动 ab
 		return { queued: true };
 	};
 	try {
-		// 1. 真正无活动超过空闲阈值 -> 判 idle 超时并主动 abort 后台会话。
+// 1. Truly no activity beyond the idle threshold -> judge an idle timeout and abort the background session proactively.
 		const idleOut = await pool.runTask("w1", "卡死任务", 70);
 		expect(idleOut.status === "failed" && /no settle \(idle /.test(idleOut.error ?? ""), `应报 idle 超时：${JSON.stringify(idleOut)}`).toBeTruthy();
 		expect(aborted.length === 1 && aborted[0] === "w1", `超时必须主动 abort 后台会话：${JSON.stringify(aborted)}`).toBeTruthy();
 
-		// 2. 持续活动但超过 maxTaskDurationMs 硬上限 -> 判 max duration 超时并 abort。
+// 2. Continuous activity but past the maxTaskDurationMs hard cap -> judge a max-duration timeout and abort.
 		const cappedTask = pool.runTask("w1", "无限循环任务", 120, undefined, 150);
 		const ticker = setInterval(() => emit({ kind: "text_delta", text: "loop" }), 35);
 		let cappedOut;
@@ -405,7 +405,7 @@ it("超时兜底：无活动或超过 maxTaskDurationMs 时判失败并主动 ab
 		expect(cappedOut.status === "failed" && /no settle \(max duration /.test(cappedOut.error ?? ""), `应触发总时长上限：${JSON.stringify(cappedOut)}`).toBeTruthy();
 		expect(aborted.length, "超过总时长上限同样应 abort 后台会话").toBe(2);
 
-		// 3. taskTimeoutMs=0 关闭空闲超时，配置解析也支持 0 与 maxTaskDurationMs。
+// 3. taskTimeoutMs=0 disables the idle timeout; config parsing also accepts 0 together with maxTaskDurationMs.
 		const cfg = pickConfig({ taskTimeoutMs: 0, maxTaskDurationMs: 3_600_000 }, "config.json");
 		expect(cfg.taskTimeoutMs === 0 && cfg.maxTaskDurationMs === 3_600_000, `配置应支持 0 与 maxTaskDurationMs：${JSON.stringify(cfg)}`).toBeTruthy();
 		const quietTask = pool.runTask("w1", "关闭空闲超时", 0);
@@ -414,7 +414,7 @@ it("超时兜底：无活动或超过 maxTaskDurationMs 时判失败并主动 ab
 		const quietOut = await quietTask;
 		expect(quietOut.status === "done" && quietOut.text === "慢但完成了", `taskTimeoutMs=0 不应触发空闲超时：${JSON.stringify(quietOut)}`).toBeTruthy();
 
-		// 4. safeStatusNote 放行新旧超时摘要。
+// 4. safeStatusNote lets both the new and old timeout summaries through.
 		expect(safeStatusNote("last task failed: no settle (idle 900s)"), "应放行 idle 超时摘要").toBe("last task failed: no settle (idle 900s)");
 		expect(safeStatusNote("last task failed: no settle (max duration 3600s)"), "应放行总时长上限摘要").toBe("last task failed: no settle (max duration 3600s)");
 		expect(safeStatusNote("last task failed: no settle within 900s"), "应兼容旧格式摘要").toBe("last task failed: no settle within 900s");
@@ -427,14 +427,14 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 	const { RackPool, formatTimeoutDiagnostic, redactCommandSecrets } = hostModule;
 	
 
-	// 1) 密钥脱敏保留测试路径与常规环境变量，遮蔽敏感令牌/密码/URL 凭据。
+// 1) Secret redaction keeps test paths and ordinary env vars while masking sensitive tokens, passwords and credentials.
 	const redacted = redactCommandSecrets(
 		"export API_TOKEN=sk-secret-999 PASSWORD='abc 123' STEWARD_UNIT_BUILD=/tmp/b26 && curl -H 'Authorization: Bearer eyJhbGci1234' https://alice:pass99@example.com/api && node scripts/unit.mjs worktree",
 	);
 	expect(!redacted.includes("sk-secret-999") && !redacted.includes("abc 123") && !redacted.includes("eyJhbGci1234") && !redacted.includes("pass99"), `密钥/密码/令牌必须脱敏：${redacted}`).toBeTruthy();
 	expect(redacted.includes("STEWARD_UNIT_BUILD=/tmp/b26") && redacted.includes("node scripts/unit.mjs worktree"), `普通路径与测试环境变量应保留：${redacted}`).toBeTruthy();
 
-	// 2) RackPool 在 abort() 清空状态前先抓拍正在执行的工具与命令摘要（剥离 worktree pnpm env 前缀）。
+// 2) RackPool snapshots the executing tool and command summary before abort() clears the state (stripping the worktree pnpm env prefix).
 	const { dir: poolDir } = freshProject("timeout-diag-pool");
 	const pool = new RackPool({ cwd: poolDir, rackSize: 4 } as unknown as hostModule.HostOptions);
 	const rack = await rackFor(pool, "w1");
@@ -443,7 +443,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 	};
 	pool.ensureMember = async () => rack as unknown as Awaited<ReturnType<typeof pool.ensureMember>>;
 	pool.abort = async () => {
-		// 模拟真实 abort 立刻触发 tool_end + settled 清空运行中状态。
+// Simulate a real abort firing tool_end + settled immediately, clearing the running state.
 		emit({ kind: "tool_end", tool: "bash" });
 		emit({ kind: "settled", id: "aborted", text: "" });
 	};
@@ -465,7 +465,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		const line1 = formatTimeoutDiagnostic(requireOne(out1.timeoutContext, "out1.timeoutContext"));
 		expect(line1.includes("Timeout scene: stuck in bash:") && line1.includes("do not rerun the same command unchanged"), `运行中工具诊断文案不符：${line1}`).toBeTruthy();
 
-		// 工具结束后才无活动超时：应标 toolActive=false 并提示「最后执行的工具为」。
+// Idle timeout only after the tool ended: toolActive must be false and the note mentions the last executed tool.
 		const p2 = pool.runTask("w1", "工具后挂起", 80);
 		setTimeout(() => {
 			emit({ kind: "tool_start", tool: "read", args: { path: "src/workflow/worktree.ts" } });
@@ -475,7 +475,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		expect(out2.timeoutContext?.toolActive === false && out2.timeoutContext.toolName === "read", `工具结束后超时应标 toolActive=false：${JSON.stringify(out2.timeoutContext)}`).toBeTruthy();
 		expect(formatTimeoutDiagnostic(requireOne(out2.timeoutContext, "out2.timeoutContext")).includes("Timeout scene: last executed tool was read: src/workflow/worktree.ts"), "工具后挂起文案不符").toBeTruthy();
 
-		// 从未调用工具就超时：明确说明未在执行工具。
+// Timeout without ever calling a tool: state explicitly that no tool was executing.
 		const out3 = await pool.runTask("w1", "纯等待超时", 60);
 		expect(out3.timeoutContext && out3.timeoutContext.toolName === undefined, `无工具超时不应伪造工具名：${JSON.stringify(out3.timeoutContext)}`).toBeTruthy();
 		expect(formatTimeoutDiagnostic(requireOne(out3.timeoutContext, "out3.timeoutContext")).includes("Timeout scene: no tool was running"), "无工具超时文案不符").toBeTruthy();
@@ -483,7 +483,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		pool.shutdown();
 	}
 
-	// 3) StewardRuntime 端到端：失败回执、报告与下轮续跑提示都带超时现场，消费一次即清且跨代次不串。
+// 3) StewardRuntime end to end: failure receipts, reports and the next-round resume hints all carry the timeout scene, consumed once and never leaking across generations.
 	const { dir } = freshProject("timeout-diag-rt");
 	const delivered: string[] = [];
 	const capturedPrompts: string[] = [];
@@ -516,7 +516,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 			return { status: "done", text: `第 ${runSeq} 轮完成` };
 		};
 
-		// 第 1 单超时失败：回执和报告都应带上卡住的命令现场，status.json 仍遵守 M13 不泄裸命令。
+// First order times out: both the receipt and the report carry the stuck-command scene, and status.json still honours M13 (no bare commands).
 		const t1 = await runtime.createTask("w1", "收口 R-24/25");
 		expect(t1.taskId, `第 1 单应派活成功：${JSON.stringify(t1)}`).toBeTruthy();
 		await runtime.settlePending();
@@ -529,7 +529,7 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 		const diskStatus = getStatus(runtime.paths, "w1");
 		expect(diskStatus?.note === "last task failed: no settle (idle 900s)" && !diskStatus.currentTool, `落盘 status.json 仍应遵守 M13 脱敏：${JSON.stringify(diskStatus)}`).toBeTruthy();
 
-		// 第 2 单续跑给同一成员：提示词自动附带上一轮超时现场，防止傻傻重跑同一死锁命令。
+// The second order resumes on the same member: the prompt automatically carries the previous timeout scene, preventing the same deadlocking command from being rerun blindly.
 		const t2 = await runtime.createTask("w1", "收口上一轮 WIP");
 		expect(t2.taskId, `第 2 单应派活成功：${JSON.stringify(t2)}`).toBeTruthy();
 		await runtime.settlePending();
@@ -537,13 +537,13 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 				capturedPrompts[1]?.includes(t1.taskId) &&
 				capturedPrompts[1]?.includes("node scripts/unit.mjs worktree --skip-build"), `续跑第 2 单必须自动附上上一轮超时现场：${capturedPrompts[1]}`).toBeTruthy();
 
-		// 第 3 单（前单已正常完成）：超时提醒仅消费一次，不再污染后续轮次。
+// Third order (the previous one completed normally): the timeout reminder is consumed once and no longer pollutes later rounds.
 		const t3 = await runtime.createTask("w1", "正常新任务");
 		expect(t3.taskId, `第 3 单应派活成功：${JSON.stringify(t3)}`).toBeTruthy();
 		await runtime.settlePending();
 		expect(!capturedPrompts[2]?.includes("[Previous-round timeout]"), `超时现场消费一次后不应重复注入：${capturedPrompts[2]}`).toBeTruthy();
 
-		// 第 4 单再次超时后换代次（模拟解雇重聘 generation+1）：新人不得继承旧代次的超时现场。
+// A fourth timeout, then the generation advances (simulating fire + rehire with generation+1): the newcomer must not inherit the old generation's timeout scene.
 		const t4 = await runtime.createTask("w1", "再次超时");
 		expect(t4.taskId, `第 4 单应派活成功：${JSON.stringify(t4)}`).toBeTruthy();
 		await runtime.settlePending();
@@ -559,20 +559,20 @@ it("超时现场：abort 前抓拍卡住的工具与脱敏命令，失败回执�
 });
 
 /**
- * 会话内新入册的成员**不进**本地状态表，面板重复渲染也不得反复读 status 文件。
+ * Members enrolled mid-session do **not** enter the local status table, and repeated panel renders must not re-read the status file.
  *
- * 现象：`hydrate()` 只在 `start()` 跑一次，`fire()` 又走 `drop()` 把条目删干净，于是会话中
- * 新招/召回/被另一个前台写进花名册的人没有内存条目 → `get()` 每帧回落 `getStatus()`
- * 读 `status/<name>.json`（实测本进程 `hire()` 后渲染 100 帧就是 100 次盘读）。
+ * Symptom: `hydrate()` only runs once in `start()`, and `fire()` goes through `drop()` which removes the entry entirely, so a member
+ * hired/recalled/written into the roster by another foreground mid-session has no in-memory entry -> `get()` falls back to `getStatus()`
+ * every frame, reading `status/<name>.json` (measured: 100 renders right after `hire()` in this process meant 100 disk reads).
  *
- * 修法：`get()` 回落分支改读一份按状态文件签名失效的**远端展示快照**，与本地 `states`
- * 严格隔开（不进表、不参与 tick、不落盘），`markAlive()`/`ensureIdle()` 原语义不动。
- * 这里用**真实入口**（`start()` → `hire()`/外部写花名册 → `lines()`/面板 `render()`）
- * 统计该成员状态文件的读次数，并核对展示快照与本地生命周期的边界。
+ * Fix: the `get()` fallback branch reads a **remote display snapshot** invalidated by the status file's signature, kept strictly apart
+ * from the local `states` (never enters the table, never ticks, never persists), leaving `markAlive()`/`ensureIdle()` semantics untouched.
+ * This drives the **real entry points** (`start()` -> `hire()`/external roster write -> `lines()`/panel `render()`), counts reads of that
+ * member's status file, and checks the boundary between the display snapshot and the local lifecycle.
  */
 it("状态：会话内新入册的空闲成员不进本地表，面板重复渲染不再读 status 文件", async () => {
 	const { paths, dir } = freshProject("hire-status-cache");
-	// 启动前就有一位在岗成员：他的条目由 `hydrate()` 建好，用作对照组。
+// One member is in office before startup: `hydrate()` builds his entry, serving as the control group.
 	const seeded = loadTeam(paths);
 	hireMembers(seeded, paths, [{ name: "old", codename: "老周", role: "worker", department: "复核" }]);
 	saveTeam(paths, seeded);
@@ -586,15 +586,15 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		runtime.start();
 		const hired = await hireApproved(runtime, [{ name: "fresh", codename: "小柯", role: "worker", department: "复核" }]);
 		expect(hired.ok, `招人应成功：${JSON.stringify(hired)}`).toBeTruthy();
-		// 本进程入册不改 `markAlive()` 的既有语义（有条目才动），这里只保证读盘被缓存挡住。
+// Enrolling in this process does not change `markAlive()`'s existing semantics (it only acts when an entry exists); here it only proves reads are stopped by the cache.
 		expect(!runtime.tracker.all().some((s) => s.name === "fresh"), "入册不得凭空写本地条目（保留 markAlive 原语义）").toBeTruthy();
 
 		const freshFile = statusFile(runtime.paths, "fresh");
 		const oldFile = statusFile(runtime.paths, "old");
-		// 首帧取一次快照（之后按文件签名失效，不再重读）。
+// Take one snapshot on the first frame (afterwards invalidation follows the file signature, with no re-reads).
 		runtime.lines();
 		const freshHits = await countReads(freshFile, () => {
-			// 面板挂在每帧渲染链上：`lines()` + 真面板 `render()` 各跑 50 帧。
+// The panel hangs off the per-frame render chain: `lines()` plus the real panel `render()` for 50 frames each.
 			const panel = new StewardPanel(runtime, theme as unknown as ConstructorParameters<typeof StewardPanel>[1], () => false, () => "zh");
 			for (let i = 0; i < 50; i += 1) {
 				runtime.lines();
@@ -606,14 +606,14 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		});
 		expect(freshHits, `新入册成员渲染 100 帧不得读 state 文件，实际 ${freshHits} 次：${freshFile}`).toBe(0);
 		expect(oldHits, `启动前已有的成员同样不得重复读，实际 ${oldHits} 次：${oldFile}`).toBe(0);
-		// `markAlive()` 原语义不改：本进程入册不写状态文件（没有条目就不落盘），
-		// 但「文件还不存在」这一情形同样要缓存住，否则每帧一次空读。
+// `markAlive()` keeps its semantics: enrolling in this process writes no status file (no entry means nothing is persisted),
+// but the "file does not exist yet" case must be cached too, or every frame costs an empty read.
 		expect(!existsSync(freshFile), "保留原语义：本进程入册不凭空落盘").toBeTruthy();
 		const row = runtime.lines().find((r) => r.name === "fresh");
 		expect(row?.state, `面板行应为 idle，实际 ${JSON.stringify(row)}`).toBe("idle");
 		expect(runtime.lines().find((r) => r.name === "fresh")?.codename, "面板行必须来自当前花名册").toBe("小柯");
 
-		// ---- 重聘代次：暂离后重招同名第 2 代，仍须立即入表、且不继承上一代痕迹 ----
+// ---- Rehire generation: after a recall, generation 2 of the same name must still enter the table immediately and not inherit traces of the previous generation ----
 		const fired = await runtime.fire(["fresh"]);
 		expect(fired.ok, `暂离应成功：${JSON.stringify(fired)}`).toBeTruthy();
 		const rehired = await hireApproved(runtime, [{ name: "fresh", codename: "小柯", role: "worker", department: "复核" }]);
@@ -622,7 +622,7 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		const rehiredRow = runtime.lines().find((r) => r.name === "fresh");
 		expect(rehiredRow?.state, `重招成员应立即入表并显示 idle，实际 ${JSON.stringify(rehiredRow)}`).toBe("idle");
 
-		// ---- 另一个前台正在带他跑：盘上 running 不得被我们改写成 idle ----
+// ---- Another foreground is running him: the on-disk running state must not be rewritten as idle by us ----
 		setStatus(runtime.paths, { name: "fresh", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" });
 		runtime.tracker.drop("fresh");
 		runtime.tracker.markAlive("fresh");
@@ -630,7 +630,7 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		expect(adopted?.state, `盘上正在跑的实时状态不得被改写为 idle，实际 ${JSON.stringify(adopted)}`).toBe("running");
 		expect(adopted?.currentTool, `读入的盘上状态仍须脱敏（不得带 currentTool），实际 ${JSON.stringify(adopted)}`).toBe(undefined);
 
-		// ---- 另一个前台在会话中入册：只改磁盘、不动本进程内存 ----
+// ---- Another foreground enrolls him mid-session: it only changes disk, never this process's memory ----
 		const external = loadTeam(runtime.paths);
 		hireMembers(external, runtime.paths, [{ name: "outside", codename: "小季", role: "worker", department: "复核" }]);
 		saveTeam(runtime.paths, external);
@@ -641,23 +641,23 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		});
 		expect(outsideHits, `外部入册的成员首帧之后不得再读 state 文件，实际 ${outsideHits} 次：${outsideFile}`).toBe(0);
 		expect(runtime.lines().find((r) => r.name === "outside")?.codename, "外部入册的成员必须出现在面板行里").toBe("小季");
-		// 展示缓存不得进本地状态表：进表就会被 tick 当成自己带的活在跑。
+// A display cache must not enter the local status table: once it does, tick treats it as work this process is running.
 		expect(!runtime.tracker.all().some((s) => s.name === "outside"), "远端展示快照不得混进本地状态表").toBeTruthy();
 
-		// ---- 回归1：外部成员先 idle，随后盘上变 running，面板必须跟上 ----
+// ---- Regression 1: an external member is idle first, then turns running on disk, and the panel must follow ----
 		setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" });
 		const busy = runtime.tracker.get("outside");
 		expect(busy?.state, `状态文件改成 running 后面板必须显示 running，实际 ${JSON.stringify(busy)}`).toBe("running");
 		expect(busy?.currentTool, "远端展示快照仍须脱敏（不得带 currentTool 原文）").toBe(undefined);
 		expect(busy?.currentToolName, "远端展示快照不得带工具参数细节").toBe(undefined);
 
-		// ---- 回归2：外部快照偏旧、对方其实已续跑，tick 不得误告警、不得把共享状态写成 stuck ----
+// ---- Regression 2: an external snapshot is stale and the other side has resumed; tick must not raise a false alarm nor write stuck into shared state ----
 		const staleAt = Date.now() - 600_000;
 		const stale = { name: "outside", state: "running", lastEventAt: staleAt, runStartedAt: staleAt - 100_000 };
 		setStatus(runtime.paths, stale as unknown as MemberStatus);
 		const viewed = runtime.tracker.get("outside");
 		expect(viewed?.state, "前置：偏旧的快照也要按 running 展示").toBe("running");
-		// 面板必须先看到文件里的**新**快照：展示缓存被本地状态表短路就会停在上一份。
+// The panel must see the **new** snapshot in the file first: a display cache short-circuited by the local table would stay on the previous one.
 		expect(viewed?.lastEventAt, `面板必须跟上状态文件的新内容，实际 ${viewed?.lastEventAt}`).toBe(staleAt);
 		const stuck = runtime.tracker.tick(Date.now());
 		expect(!stuck.some((one) => one.name === "outside"), `远端快照不得被判卡死，实际 ${JSON.stringify(stuck)}`).toBeTruthy();
@@ -665,9 +665,9 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		expect(onDisk?.state, `远端展示缓存不得写回共享状态，实际 ${JSON.stringify(onDisk)}`).toBe("running");
 		expect(onDisk?.lastEventAt, `远端展示缓存不得改共享状态时间戳，实际 ${onDisk?.lastEventAt}`).toBe(stale.lastEventAt);
 
-		// ---- 回归3：瞬时读失败不得把自己永久钉成「看不见」 ----
-		// 只靠 ino/mtime/size 三项做签名时，一次读失败会被一直复用：文件其实没变、内容也早就好了，
-		// 面板却永远看不到这个人。这里用「同签名下的读失败」直接打靶：先让读取抛错，再让它恢复。
+// ---- Regression 3: a transient read failure must not pin this process into "invisible" forever ----
+// Signing on ino/mtime/size alone means one failed read is reused indefinitely: the file did not change and the content is fine,
+// yet the panel never sees the person again. This targets "read failure under an unchanged signature" directly: first make the read throw, then let it recover.
 		const failReads = (on: boolean) => {
 			fsFaults.beforeRead = on
 				? (path) => {
@@ -675,19 +675,19 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 					}
 				: null;
 		};
-		// 清掉已有快照，模拟「这一刻第一次读到这个文件」。
+// Drop the existing snapshot to simulate "the first read of this file at this moment".
 		runtime.tracker.drop("outside");
 		try {
 			failReads(true);
-			// 文件与签名都没变，只是这一刻读不出来：必须回落到无条目，且不抛错。
+// Neither the file nor the signature changed; only this read fails: it must fall back to no entry and not throw.
 			expect(runtime.tracker.get("outside"), "读不出状态文件时应回落到无条目，而不是抛错").toBe(undefined);
 		} finally {
 			failReads(false);
 		}
-		// 签名未变（inode/mtime/size 全都没动）、读取已恢复：必须立刻重新读到 running。
+// Signature unchanged (inode/mtime/size all untouched) and reads recovered: running must be read again immediately.
 		expect(runtime.tracker.get("outside")?.state, `读取恢复后必须重新显示 running，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`).toBe("running");
-		// 权限位变化同样是「只改 mode、不动 inode/mtime/size」的故障：
-		// 此时手上已有 running 快照，签名不含 mode 就会一直拿它当「没变」继续展示。
+// Permission-bit changes are the same fault shape (only mode changes, inode/mtime/size do not):
+// with a running snapshot already held and mode missing from the signature, it keeps being treated as "unchanged" and displayed.
 		if (typeof process.getuid !== "function" || process.getuid() !== 0) {
 			chmodSync(outsideFile, 0o000);
 			try {
@@ -698,12 +698,12 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 			expect(runtime.tracker.get("outside")?.state, "权限恢复后必须重新读到 running").toBe("running");
 		}
 
-		// ---- 回归4：stat 先见 ENOENT、随后别的前台发布内容（读成功）不得污染负缓存 ----
-		// 交错细节：这一刻 stat 报「文件不在」，同一刻 `getStatus()` 却读到了 running。
-		// 若把这份 running 记到 `missing` 键上，等文件真被删掉后签名仍是 missing，
-		// 面板就会永远显示一个已经不存在的 running。
+// ---- Regression 4: stat sees ENOENT first and another foreground then publishes content (read succeeds) — that must not poison the negative cache ----
+// Interleaving detail: at this moment stat reports "file absent" while `getStatus()` does read running.
+// Recording that running under the `missing` key means the signature stays missing after the file is really deleted,
+// so the panel would forever show a running member that no longer exists.
 		{
-			// 先把文件与内容准备好，再装 stat 假件，只覆盖这一次 `get()`。
+// Prepare the file and its content first, then install the stat fake covering only this `get()`.
 			rmSync(outsideFile);
 			setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
 			runtime.tracker.drop("outside");
@@ -716,20 +716,20 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 				return undefined;
 			};
 			try {
-				// 文件其实在、内容也是 running：不能因为一次 ENOENT 就把人弄丢。
+// The file really exists and its content is running: one ENOENT must not make the person disappear.
 				expect(runtime.tracker.get("outside")?.state, "stat 见 ENOENT 但读到内容时必须照常展示").toBe("running");
 			} finally {
 				fsFaults.statFault = null;
 			}
 		}
-		// ---- 回归5：stat 报非 ENOENT 的错误（如 EACCES）不得当成「文件不存在」负缓存 ----
-		// 一次瞬时 stat 故障不该把成员永久钉成看不见：文件还在、权限恢复后必须重新显示。
+// ---- Regression 5: a non-ENOENT stat error (e.g. EACCES) must not be cached as "file does not exist" ----
+// One transient stat failure must not pin a member as invisible: the file is still there and must reappear once permissions recover.
 		setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
 		runtime.tracker.drop("outside");
 		{
 			fsFaults.statFault = (path) => (path === outsideFile ? "EACCES" : undefined);
 			try {
-				// 内容本身读得到：照常展示，但「签名不可信」不得被缓存成任何持久判定。
+// The content itself reads fine: display as usual, but "signature untrustworthy" must not be cached into any lasting verdict.
 				expect(runtime.tracker.get("outside")?.state, "stat 报 EACCES 但内容可读时仍须展示 running").toBe("running");
 				const hits = await countReads(outsideFile, () => {
 					for (let i = 0; i < 5; i += 1) runtime.lines();
@@ -741,9 +741,9 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		}
 		expect(runtime.tracker.get("outside")?.state, "stat 故障恢复后必须重新读到 running").toBe("running");
 
-		// ---- 回归6：读到旧 inode 内容后、读后 stat 前被原子替换为新 inode ----
-		// 发版顺序是 A(读前 stat) → read 返回 A 的内容 → B 原子落位 → 读后 stat 见到 B。
-		// 只校「读后文件仍在」就会把 A 的内容记到 B 的键上，此后 B 不再变就一直显示 A 的陈旧内容。
+// ---- Regression 6: after reading old-inode content, an atomic replacement to a new inode lands before the post-read stat ----
+// The publish order is A (pre-read stat) -> read returns A's content -> B lands atomically -> post-read stat sees B.
+// Checking only "the file still exists after the read" records A's content under B's key, and since B never changes again A's stale content is shown forever.
 		{
 			setStatus(runtime.paths, { name: "outside", state: "idle", lastEventAt: Date.now() });
 			runtime.tracker.drop("outside");
@@ -751,8 +751,8 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 			fsFaults.afterRead = (path) => {
 				if (path === outsideFile && !replaced) {
 					replaced = true;
-					// 读已返回旧内容，此刻别的前台把 B 原子落位（新 inode）。
-					// 走真实的原子发布路径（临时文件 + rename，换新 inode）。
+// The read already returned the old content; now another foreground publishes B atomically (a new inode).
+// Go through the real atomic publish path (temp file + rename, yielding a new inode).
 					setStatus(runtime.paths, { name: "outside", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now() });
 				}
 			};
@@ -762,30 +762,30 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 			} finally {
 				fsFaults.afterRead = null;
 			}
-			// 本次读取返回的是 A 的内容（旧 inode 的那份 idle），这是允许的：调用方只看当次真实读到的。
+// This read returned A's content (the old inode's idle), which is allowed: callers only see what this read really got.
 			expect(firstRead?.state, `A→B 交错当次应返回 A 的 idle，实际 ${JSON.stringify(firstRead)}`).toBe("idle");
-			// 但绝不能把它缓存成 B 的内容：下一个 get 必须看到 B。
+// But it must never be cached as B's content: the next get must see B.
 			expect(replaced, "前置：读取期间必须真的发生 A→B 替换").toBeTruthy();
 			const seen = runtime.tracker.get("outside");
 			expect(seen?.state, `A→B 交错后不得把旧内容缓存到新签名上，下一个 get 必须看到 B 的 running，实际 ${JSON.stringify(seen)}`).toBe("running");
 		}
 
-		// 现在文件被真删掉：面板必须立刻停止显示那个 running（不能复用被污染的快照）。
+// Now the file is really deleted: the panel must stop showing that running state at once (no polluted snapshot reuse).
 		rmSync(outsideFile);
 		expect(runtime.tracker.get("outside"), `文件删除后不得继续显示旧的 running，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`).toBe(undefined);
 
-		// ---- 真缺文件的负缓存仍要热命中（见开头 `fresh` 没有状态文件时的 100 帧 0 读） ----
-		// ---- 外部状态再变（对方收工回 idle），面板同样必须跟上 ----
+// ---- The negative cache for a genuinely missing file must still hit hot (see the 100-frame/0-read `fresh` case at the top) ----
+// ---- The external state changes again (the other side finishes and goes idle), and the panel must follow as well ----
 		setStatus(runtime.paths, { name: "outside", state: "idle", lastEventAt: Date.now() });
 		expect(runtime.tracker.get("outside")?.state, `状态文件回 idle 后面板必须显示 idle，实际 ${JSON.stringify(runtime.tracker.get("outside"))}`).toBe("idle");
 
-		// ---- 本进程真的开始带他跑之后，才轮到本地生命周期管他 ----
+// ---- Only once this process really starts running him does the local lifecycle take over ----
 		runtime.tracker.begin("outside");
 		expect(runtime.tracker.all().some((s) => s.name === "outside"), "本进程接手后必须进本地状态表").toBeTruthy();
 		const afterOwn = runtime.tracker.tick(Date.now());
 		expect(!afterOwn.some((one) => one.name === "outside"), "刚接手的人此刻不该被判卡死").toBeTruthy();
 
-		// ---- 已有条目绝不被覆盖：最近输出与当前状态都要留着 ----
+// ---- An existing entry is never overwritten: both the latest output and the current state are kept ----
 		runtime.tracker.observe("old", { kind: "text_delta", text: "上一句回复", generation: 1 });
 		const beforeAlive = runtime.tracker.get("old");
 		expect(beforeAlive?.lastText?.includes("上一句回复"), "前置：事件应写进最近输出").toBeTruthy();
@@ -804,7 +804,7 @@ it("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 落盘，
 	saveTeam(paths, team0);
 
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	// 让 w1 处于运行态并把起始时间拨早 2 秒
+// Put w1 into the running state and shift the start time 2 seconds earlier
 	const st = runtime.tracker.begin("w1", "t-run");
 	st.runStartedAt = Date.now() - 2_000;
 	runtime.stop();
@@ -812,14 +812,14 @@ it("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 落盘，
 	const afterStop = loadTeam(paths);
 	expect((afterStop.members.w1?.totalActiveMs ?? 0), `stop() 应在 closing 置位前结算并落盘 totalActiveMs，实际 ${afterStop.members.w1?.totalActiveMs}`).toBeGreaterThanOrEqual(1_500);
 
-	// 跨代校验：若磁盘上 w1 已被换代为 generation=2（totalActiveMs=0），旧代 generation=1 的延迟持久化不得污染新代。
+// Cross-generation check: if w1 on disk has been swapped to generation=2 (totalActiveMs=0), the old generation=1's delayed persist must not pollute the new one.
 	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const diskTeam = loadTeam(paths);
 		requireOne(diskTeam.members.w1, "members.w1").generation = 2;
 		requireOne(diskTeam.members.w1, "members.w1").totalActiveMs = 0;
 		saveTeam(paths, diskTeam);
-		// runtime2 内存里仍是 generation=1：尝试持久化旧代高时长必须被 generation 守卫拦截。
+// runtime2 still holds generation=1 in memory: persisting the old generation's high duration must be blocked by the generation guard.
 		const st2 = runtime2.tracker.begin("w1", "t-stale");
 		st2.runStartedAt = Date.now() - 5_000;
 		runtime2.tracker.flushActiveDurations();
@@ -830,8 +830,8 @@ it("P1 回归：stop() 关停前真正将运行中成员 totalActiveMs 落盘，
 	}
 });
 
-// closing 期结单（验收 done / 取消 cancelled）不得对外回「已结单/已持久化」：
-// TaskStore 的 closing 分支只改内存不落盘，若照常返回成功，重启后任务复活、报告/历史与账本撕开。
+// Settling during closing (done / cancelled acceptance) must not report "settled/persisted" outwards:
+// TaskStore's closing branch only changes memory without persisting, so reporting success as usual revives the task after a restart and tears reports/history away from the ledger.
 async function closingFinishBody(outcome: "done" | "cancelled") {
 	{
 		const { dir, paths } = freshProject(`closing-finish-${outcome}`);
@@ -842,7 +842,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
-			// 派活永不落定：工单停在 pending/active，可直接走 finish_task。
+// Dispatch never settles: the order stays pending/active and finish_task works directly.
 			rt.pool.runTask = async () => await new Promise(() => {});
 			rt.start();
 			return rt;
@@ -867,7 +867,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 			const task = await rt.createTask("w1", "改钩子防抖");
 			expect(ledgerRows().includes(task.taskId), `建单后盘上必须有活行：${JSON.stringify(ledgerRows())}`).toBeTruthy();
 			const beforeReports = reports();
-			// 进入退出窗口（等价 stop() 置位）：此后任何状态都不该再落盘。
+// Enter the exit window (equivalent to stop() setting the flag): nothing may be persisted from now on.
 			(rt as unknown as { closing: boolean }).closing = true;
 			const result = await rt.finishTask("boss", task.taskId, { outcome, summary: "退出窗口结单" });
 			console.log(`[closing-finish ${outcome}] ok=${result.ok} ledger=${JSON.stringify(ledgerRows())} report=${existsSync(task.reportPath)} reports=${JSON.stringify(reports())}`);
@@ -876,7 +876,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 			expect(ledgerRows().includes(task.taskId), `closing 期结单不得改变盘上账本：${JSON.stringify(ledgerRows())}`).toBeTruthy();
 			expect(!existsSync(task.reportPath), `closing 期结单不得落盘终版报告：${task.reportPath}`).toBeTruthy();
 			expect(JSON.stringify(reports()), `closing 期结单不得在报告目录留残留：${JSON.stringify(beforeReports)} → ${JSON.stringify(reports())}`).toBe(JSON.stringify(beforeReports));
-			// 重启等价：新 runtime 读到同一账本，任务仍在（不得假结单蒸发）。
+// Restart equivalence: a new runtime reading the same ledger still finds the task (no phantom settling).
 			const rt2 = buildRuntime();
 			try {
 				expect(rt2.assignedTasks.get(task.taskId), `重启后任务必须仍在：${JSON.stringify([...rt2.assignedTasks.keys()])}`).toBeTruthy();
@@ -893,7 +893,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 it("closing-finish：closing 期 done 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("done"));
 it("closing-finish：closing 期 cancelled 结单不得对外回成功（账本/报告不落盘、重启后任务仍在）", () => closingFinishBody("cancelled"));
 
-// ---------------------------------------------------------------- 启动目录降级
+// ---------------------------------------------------------------- startup directory degradation
 it("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarning 报路径与原因，正常目录不告警", () => {
 	const { dir, paths } = freshProject("startup-dirs-");
 	const normal: string[] = [];
@@ -903,7 +903,7 @@ it("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarn
 	} finally {
 		clean.stop();
 	}
-	// 合成坏环境：把 status / reports 目录换成普通文件，模拟单项初始化失败。
+// Synthesize a broken environment: replace the status / reports directories with plain files to simulate a single component failing to initialize.
 	for (const subdir of [paths.status, paths.reports]) {
 		rmSync(subdir, { recursive: true, force: true });
 		writeFileSync(subdir, "occupied", "utf8");
@@ -917,7 +917,7 @@ it("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarn
 	} finally {
 		rt.stop();
 	}
-	// 回调自己抛错只丢提示，不得让整个构造失败（否则一条坏回调就能把 steward 挡在门外）。
+// A throwing callback only loses its notification; the whole constructor must not fail (one bad callback would otherwise shut steward out entirely).
 	const throwing = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
@@ -935,7 +935,7 @@ it("startup-dirs：status/reports 被普通文件占用时构造期通过 onWarn
 
 it("startup-dirs：根看板被目录占用时构造期报明确路径与原因，启动照旧可用", () => {
 	const { dir, paths } = freshProject("startup-board-dir-");
-	// 先把初始化建好的空看板换成目录占位，模拟用户/别的东西把路径占错。
+// Replace the empty board created at init with a directory to simulate something else occupying that path.
 	rmSync(paths.board, { force: true });
 	mkdirSync(paths.board, { recursive: true });
 	const warned: string[] = [];
@@ -943,7 +943,7 @@ it("startup-dirs：根看板被目录占用时构造期报明确路径与原因�
 	try {
 		expect(warned.length, `看板被目录占用必须报一条降级：${JSON.stringify(warned)}`).toBe(1);
 		expect(warned[0]?.includes("shared board unusable") && warned[0]?.includes(paths.board) && warned[0]?.includes("directory"), `告警须同时带「共享黑板不可用」、真实路径与占用原因：${warned[0]}`).toBeTruthy();
-		// 只降级：目录被占不影响启动与团队读取，占用目录本身也不得被清理。
+// Degrade only: an occupied directory neither blocks startup nor roster reads, and must not be cleaned up either.
 		expect(rt.paths.root, "看板降级时构造仍须完成").toBe(paths.root);
 		expect(rt.members().length, "看板降级时团队读取仍须可用").toBe(0);
 		expect(lstatSync(paths.board).isDirectory(), "初始化不得删除或覆写占用看板路径的目录").toBeTruthy();
@@ -961,7 +961,7 @@ it("M13：失败回合 reportMd 的 error 段落盘前必须脱敏（幂等）�
 	expect(!md.includes(bearer), `报告 error 段不得带原文凭据：${md}`).toBeTruthy();
 	expect(md.includes("[REDACTED]"), `凭据位置应留脱敏标记：${md}`).toBeTruthy();
 	expect(md.includes("upstream failed") && md.includes("at fetchUpstream (/srv/app/x.ts:12)"), `真实原因与栈必须原样保留：${md}`).toBeTruthy();
-	// 幂等：已脱敏文本再过一遍不得二次变形。
+// Idempotent: an already-redacted text must not be transformed twice.
 	const twice = renderReport({ ...base, reply: "", error: md.match(/error: .*$/m)?.[0] ?? err, outcome: { status: "failed", text: "", error: md.match(/error: .*$/m)?.[0] ?? err } });
 	expect(twice.includes("[REDACTED]") && !twice.includes("[[REDACTED]]"), `二次脱敏应保持原样：${twice}`).toBeTruthy();
 });

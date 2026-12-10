@@ -44,13 +44,13 @@ const messageContent = (message: unknown): string => {
 	return typeof content === "string" ? content : JSON.stringify(content ?? "");
 };
 
-// ---- 全局配置损坏时的宿主降级（工单 t-20261202141107-bdd4d0015922） ----
-// 全局配置是用户级文件，坏了不该让整个扩展起不来；项目配置坏了必须照旧抛。
+// ---- Host degradation when the global config is corrupt (task t-20261202141107-bdd4d0015922) ----
+// The global config is a user-level file: corrupting it must not stop the whole extension from starting; a corrupt project config must still throw as before.
 const fsHook = vi.hoisted(() => ({
 	read: null as ((path: string) => string | undefined) | null,
 }));
-// 旧脚本靠 `syncBuiltinESMExports()` 改本进程的 node:fs；Vitest 下改成文件级 mock：
-// 未命中钩子时一律委托真实现（造坏配置、夹具与生产读路径都照常真读盘）。
+// The old script patched this process's node:fs via `syncBuiltinESMExports()`; under Vitest this becomes a file-level mock:
+// When no hook matches, always delegate to the real implementation (corrupt-config setup, fixtures and production read paths all still hit the real disk).
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
 	const hooked = ((...args: Parameters<typeof real.readFileSync>) => {
@@ -81,7 +81,7 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 	writeFileSync(badShape, "[]");
 	writeFileSync(paths.config, JSON.stringify({ rackSize: 3, bossDelivery: "steer" }));
 
-	// 1. kind 分类：语法错 → json、读不了 → io、不是对象 → shape，path 都指回坏文件。
+	// 1. kind classification: syntax error -> json, unreadable -> io, not an object -> shape, and every path points back to the corrupt file.
 	const statBefore = statSync(badGlobal);
 	const bytesBefore = readFileSync(badGlobal, "utf8");
 	let globalReads = 0;
@@ -97,7 +97,7 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 	expect(resolve(fallback.globalError!.path), `notice.path 应是坏路径：${fallback.globalError!.path}`).toBe(resolve(badGlobal));
 	expect(/invalid JSON in config/.test(fallback.globalError!.message), `notice.message 应保留原文（路径已单独给出，去重）：${fallback.globalError!.message}`).toBeTruthy();
 	expect(!fallback.globalError!.message.includes(badGlobal), `message 不该再拼一遍路径：${fallback.globalError!.message}`).toBeTruthy();
-	// 降级时第二次读必须走 `""`（显式无全局），不许再读一遍坏文件。
+// On degradation the second read must use `""` (explicitly no global), never re-read the broken file.
 	expect(globalReads, `同一启动只许读一次全局配置：globalReads=${globalReads}`).toBe(1);
 	expect(statSync(badGlobal).size === statBefore.size &&
 			statSync(badGlobal).mtimeMs === statBefore.mtimeMs &&
@@ -111,7 +111,7 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 		expect(result.config.rackSize, `降级后仍应取项目值：${result.config.rackSize}`).toBe(3);
 	}
 
-	// 2. 有旧的首批申请、但花名册已经有成员时，启动需要重新判定该申请。
+// 2. With a stale first-batch approval but members already on the roster, startup must re-judge that approval.
 	hireMembers(team, paths, [{ name: "existing", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	saveApproval(paths, {
@@ -147,9 +147,9 @@ it("配置降级：全局配置坏了仍能启动、只报一次，按项目配�
 	runtime.stop();
 	expect(globalReads, `runtime 构造也只许读一次全局配置（默认参数不许重读）：globalReads=${globalReads}`).toBe(1);
 
-	// 3. 坏全局 + 无项目：降级后走默认值，扩展照样能被构造出来。
+// 3. Broken global + no project: after degradation it falls back to defaults, and the extension can still be constructed.
 	const bare = freshProject("global-fallback-bare");
-	// freshProject 只建目录，这里再删掉项目配置，模拟「用户没写过项目配置」。
+// freshProject only creates the directory; the project config is deleted here to simulate "the user never wrote one".
 	rmSync(bare.paths.config, { force: true });
 	globalReads = 0;
 	const bareRuntime = await withPatchedReads(
@@ -188,18 +188,18 @@ it("配置降级：项目级错误必须原样抛出、不得降级吞掉", asyn
 		}
 	};
 
-	// 1. 全局好 + 项目坏：抛，且 path 指向项目配置（不许被全局的错遮蔽，也不许降级）。
+// 1. Good global + broken project: it throws, and path points at the project config (not masked by the global error, and no degradation).
 	writeFileSync(paths.config, "{ bad project json }");
 	const projectThrown = thrownOf(() => loadConfigForHost(paths, goodGlobal));
 	expect(projectThrown instanceof ConfigError && resolve(projectThrown.path) === resolve(paths.config), `项目坏必须原样抛且 path 指向项目：${projectThrown?.path}`).toBeTruthy();
 
-	// 2. 两者都坏：降级后重读项目仍然崩，所以报的必须是项目的错。
+// 2. Both broken: after degradation re-reading the project still crashes, so the error reported must be the project's.
 	const badGlobal = join(dir, "global-bad-json.json");
 	writeFileSync(badGlobal, '{ "rackSize": 4, }');
 	const bothThrown = thrownOf(() => loadConfigForHost(paths, badGlobal));
 	expect(bothThrown instanceof ConfigError && resolve(bothThrown.path) === resolve(paths.config), `两者都坏时必须报项目的错：${bothThrown?.path}`).toBeTruthy();
 
-	// 3. 项目文件瞬时读失败（一次性 EACCES）：同样是项目级问题，必须原样抛，不许当成全局问题降级。
+// 3. The project file fails transiently (one-shot EACCES): still a project-level problem, must be rethrown as-is, not degraded into a global one.
 	writeFileSync(paths.config, JSON.stringify({ rackSize: 5 }));
 	let projectReads = 0;
 	const transient = await withPatchedReads(
@@ -217,7 +217,7 @@ it("配置降级：项目级错误必须原样抛出、不得降级吞掉", asyn
 	expect(projectReads, `不得因降级而重读项目文件：projectReads=${projectReads}`).toBe(1);
 });
 
-// hire 的「新部长就地补任空缺部门」：applyHire 会改现有成员的 up，publishHireResult 必须一并刷新。
+// hire's "new manager fills the vacant department in place": applyHire rewrites existing members' up, so publishHireResult must refresh them too.
 const hireBindingProbe = (rt: StewardRuntime, sink: Array<Record<string, unknown>>) => {
 	const originalBindRole = rt.pool.bindRole.bind(rt.pool);
 	rt.pool.bindRole = (
@@ -271,7 +271,7 @@ it("hire：审批入册的新部长补任空缺部门后，同样刷新留守成
 	const { dir, paths } = await vacantHireFixture("hire-bind-approval");
 	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
-	// 10 人及以上才受增幅阈值管辖；补 8 名直属工人把门槛做进审批档，再由 growthApprovalThreshold=0 强制审批。
+// Only 10+ members fall under the growth threshold; 8 extra direct workers push the gate into the approval tier, and growthApprovalThreshold=0 forces approval.
 	const disk = loadTeam(paths);
 	hireMembers(disk, paths, Array.from({ length: 8 }, (_, i) => ({ name: `f${i}`, codename: `填充${i}`, role: "worker", department: "" })));
 	saveTeam(paths, disk);
@@ -308,7 +308,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 
 	const rawEntries = [
 		{ type: "session", version: 3, id: "sess-boss", timestamp: "2026-12-07T00:00:00Z", cwd: dir },
-		// 死分支（/tree 切走前的废弃读取，不应被继承）
+// Dead branch (legacy readout from before the /tree switch; should not be inherited)
 		{
 			type: "message",
 			id: "dead-1",
@@ -324,7 +324,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 			parentId: "dead-1",
 			message: { role: "toolResult", toolCallId: "c-dead", content: [{ type: "text", text: "DEAD_BRANCH_CONTENT" }], isError: false },
 		},
-		// 活跃分支开始：包含用户消息、各类注入块、特殊工具、bili 工具、thinking、重复读与脏读
+// Active branch starts: user messages, the various injected blocks, special tools, bili tools, thinking, repeated reads and dirty reads
 		{
 			type: "message",
 			id: "e1",
@@ -400,7 +400,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 			parentId: "e9",
 			message: { role: "toolResult", toolCallId: "c-read-dirty", content: [{ type: "text", text: "STALE_MUTATED_CONTENT" }], isError: false },
 		},
-		// 后续：修改 src/mutated.ts（应作废旧读）、整文件重读 src/core.ts（应覆盖旧分段读）、grep 成功、输出带注入残留的近期结论
+// Later: modify src/mutated.ts (should invalidate the old read), re-read src/core.ts wholesale (should override the earlier segmented read), a successful grep, a recent conclusion carrying injection residue
 		{
 			type: "message",
 			id: "e11",
@@ -487,7 +487,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 		knowledge.seedText.includes("核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入") &&
 		knowledge.seedText.includes("[Independent review requirement]"), `种子正文缺少预期保留内容或 reviewer 独立审查声明：${knowledge.seedText}`).toBeTruthy();
 
-	// 验证超过 inlineTokenLimit 时触发待压缩标记与最终定稿重写。
+// Verify that crossing inlineTokenLimit sets the pending-compaction mark and rewrites the final draft.
 	const bigEntries = [
 		{
 			type: "message",
@@ -585,7 +585,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		},
 	];
 
-	// 先预置 1 名成员，跳过首批审批方便测试免审路径。
+// Seed one member up front to skip first-batch approval and exercise the approval-free path.
 	const seedTeam = loadTeam(paths);
 	hireMembers(seedTeam, paths, [
 		{ name: "m1", codename: "阿管", role: "manager", department: "研发部" },
@@ -604,7 +604,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 	rt.pool.say = async () => {};
 	rt.pool.setContext = async () => {};
 	try {
-		// 1) Boss 从自身克隆为 worker（角色转换 + 剔除用户消息与 hire 工具历史）
+// 1) Boss clones itself as a worker (role switch + dropping user messages and hire tool history)
 		const fromBoss = await rt.hire([
 			{ name: "w1", codename: "阿一", role: "worker", department: "研发部", cloneFrom: "boss" },
 		]);
@@ -617,7 +617,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 			!w1Entries[1]!.content!.includes("BOSS_PRIVATE_USER_CHAT") &&
 			!w1Entries[1]!.content!.includes("BOSS_HIRE_ONLY"), `w1 克隆种子应干净剔除用户消息与 boss 专属工具：${JSON.stringify(w1Entries)}`).toBeTruthy();
 
-		// 2) 链式克隆：部长 m1 从本部门成员 w1 克隆 w2（应继承 w1 的种子知识）
+// 2) Chained clone: manager m1 clones w2 from its own department's member w1 (should inherit w1's seed knowledge)
 		const chain = await rt.hire(
 			[{ name: "w2", codename: "阿二", role: "worker", department: "研发部", cloneFrom: "阿一" }],
 			{ name: "m1", generation: 1, department: "研发部" },
@@ -626,7 +626,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		const w2Entries = asEntries(chain.members[0]!.sessionFile);
 		expect(w2Entries.length === 2 && w2Entries[1]!.content!.includes("export const APP = 42;"), `链式克隆应保留上游只读知识：${JSON.stringify(w2Entries)}`).toBeTruthy();
 
-		// 3) 部长越权克隆 boss 或兄弟部门成员必须被拒
+// 3) A manager cloning boss or a sibling department's member out of bounds must be rejected
 		const badBoss = await rt.hire(
 			[{ name: "w3", codename: "阿三", role: "worker", department: "研发部", cloneFrom: "boss" }],
 			{ name: "m1", generation: 1, department: "研发部" },
@@ -638,13 +638,13 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		);
 		expect(!badSibling.ok && badSibling.message.includes('is not under "研发部"'), `部长跨部门克隆必须被拒：${badSibling.message}`).toBeTruthy();
 
-		// 4) 克隆空白源成员不报错，按全新会话创建并附提示
+// 4) Cloning a blank source member does not error: it creates a brand-new session with the note attached
 		const fromEmpty = await rt.hire([
 			{ name: "w5", codename: "阿五", role: "worker", department: "质量部", cloneFrom: "other" },
 		]);
 		expect(fromEmpty.ok && fromEmpty.message.includes("has no inherit-able read-only research yet"), `空白源应友好提示按新会话创建：${fromEmpty.message}`).toBeTruthy();
 
-		// 5) 审批流持久化 cloneFrom + 弹窗展示 + 待批期间源离岗优雅降级
+// 5) The approval flow persists cloneFrom + popup display + graceful degradation while the source is away
 		const disk = loadTeam(paths);
 		hireMembers(disk, paths, Array.from({ length: 6 }, (_, i) => ({ name: `pad${i}`, codename: `补${i}`, role: "worker", department: "" })));
 		saveTeam(paths, disk);
@@ -673,7 +673,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		);
 		expect(dialogTitle.includes("克隆自 w1"), `审批弹窗应展示克隆来源：${dialogTitle}`).toBeTruthy();
 
-		// 模拟待批期间源成员 w1 离岗，审批通过后降级空白会话不阻塞入册。
+// Simulate the source member w1 leaving while approval is pending: after approval a blank session is created without blocking enrollment.
 		await rt.fire(["w1"]);
 		const approved = await rt.approveHire(pendingHire.requestId);
 		expect(approved.ok && approved.status === "admitted" && approved.message.includes("has left; created as a fresh blank session"), `源成员离岗后审批通过应降级为空白会话：${approved.message}`).toBeTruthy();
@@ -710,7 +710,7 @@ it("clone-seed：会话文件 rename 失败只清理本次 tmp，旧文件与原
 	try {
 		const file = join(dir, "clone-seed.jsonl");
 		writeCloneSeedSessionFile(file, dir, undefined, knowledge, meta);
-		// 目标换成目录：rename 文件→目录必失败，故障可重复。
+// Retarget onto a directory: renaming a file over a directory must fail, so the fault is reproducible.
 		rmSync(file);
 		mkdirSync(file, { recursive: true });
 		let failed;
@@ -782,7 +782,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 	};
 
 	try {
-		// 1) 含对话 + 只读调研 + bash/edit + 计费条目的会话：蒸馏后上下文只剩 1 条干净种子，历史计费 100% 保留
+// 1) A session with dialogue + read-only research + bash/edit + billing entries: after distillation the context holds one clean seed and historical billing is 100% preserved
 		const file1 = join(dir, "w1.jsonl");
 		const header = { type: "session", version: 3, id: "sess-w1", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir };
 		const entries1 = [
@@ -870,7 +870,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 			afterBilling1.cacheRead === beforeBilling1.cacheRead &&
 			Math.abs(afterBilling1.cost - beforeBilling1.cost) < 1e-9, `历史计费必须 100% 保留：before=${JSON.stringify(beforeBilling1)} after=${JSON.stringify(afterBilling1)}`).toBeTruthy();
 
-		// 1b) 链式二次切换（manager -> worker）：必须沿用上次蒸馏种子内的核心认知，不被头部文本误伤截断，且历史计费仍 100% 保留
+// 1b) Chained second switch (manager -> worker): must reuse the core knowledge inside the previous distill seed, not be truncated by head text, and still preserve 100% of historical billing
 		const k1b = distillRoleSwitchSessionFile(file1, {
 			sourceName: "w1",
 			sourceCodename: "阿岩",
@@ -889,7 +889,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 		expect(afterBilling1b.input === beforeBilling1.input &&
 			Math.abs(afterBilling1b.cost - beforeBilling1.cost) < 1e-9, "链式二次切换后历史计费仍须 100% 保留").toBeTruthy();
 
-		// 2) 零只读调研/结论的纯闲聊会话：蒸馏后活跃上下文彻底清空（0 条消息），历史计费依然 100% 保留
+// 2) A pure chit-chat session with no read-only research/conclusion: after distillation the active context is fully cleared (0 messages) while historical billing is still 100% preserved
 		const file2 = join(dir, "w2.jsonl");
 		const entries2 = [
 			{ type: "session", version: 3, id: "sess-w2", timestamp: "2026-12-08T00:00:00.000Z", cwd: dir },
@@ -924,7 +924,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 		const billing2 = sumUsage(mgr2.getEntries());
 		expect(billing2.input === 200 && billing2.output === 50 && Math.abs(billing2.cost - 0.005) < 1e-9, `零知识重置必须保留历史计费：${JSON.stringify(billing2)}`).toBeTruthy();
 
-		// 3) 超自定义阈值：生成 preserveHistory=true 的 pending 标记，定稿后只追加新根、不丢计费、清除 pending
+// 3) Above the custom threshold: generates a pending mark with preserveHistory=true; once finalized it only appends a new root, keeps billing, and clears the pending mark
 		const file3 = join(dir, "w3.jsonl");
 		const bigBody = "export const BIG = '" + "x".repeat(6000) + "';";
 		const entries3 = [
@@ -1044,7 +1044,7 @@ it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话�
 	rt.pool.say = async () => {};
 	rt.pool.setContext = async () => {};
 	try {
-		// 1) 建部：w1(worker -> manager) 应蒸馏；同批调入的 w2(worker -> worker) 不蒸馏
+// 1) Building a department: w1 (worker -> manager) should be distilled; w2, enrolled in the same batch (worker -> worker), should not be
 		const created = await rt.createDepartment("研发部", "w1", { members: ["w2"] });
 		expect(created.ok, `建部应成功：${created.message}`).toBeTruthy();
 		const w1Call = rebindCalls.find((c) => c.name === "w1");
@@ -1061,8 +1061,8 @@ it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话�
 		const w2Mgr = SessionManager.open(team.members.w2!.sessionFile, dir, dir);
 		expect(w2Mgr.buildSessionContext().messages.length, `同角色 w2 不应被清空对话，实际 ${w2Mgr.buildSessionContext().messages.length}`).toBe(3);
 
-		// 2) 换帅：假设 w3 正在 running，w1(manager -> worker) 空闲
-		// w1 应立刻蒸馏（manager -> worker）；running 中的 w3 不打断回合，而是经 markRoleDirty 登记待蒸馏
+// 2) Manager swap: assume w3 is running and w1 (manager -> worker) is idle
+// w1 must be distilled immediately (manager -> worker); a running w3 must not interrupt its turn and is registered via markRoleDirty for later distillation
 		rt.tracker.observe("w3", { kind: "agent_start" });
 		const appointed = await rt.appointManager("研发部", "w3");
 		expect(appointed.ok, `换帅应成功：${appointed.message}`).toBeTruthy();
@@ -1070,7 +1070,7 @@ it("组织变更跨角色蒸馏：建部升任与换帅降级均蒸馏原会话�
 		expect(w1Demote?.distill?.fromRole === "manager" && w1Demote?.distill?.toRole === "worker", `卸任部长 w1 应触发 manager->worker 蒸馏：${JSON.stringify(w1Demote)}`).toBeTruthy();
 		const w3Dirty = dirtyCalls.find((c) => c.name === "w3");
 		expect(w3Dirty?.distill?.fromRole === "worker" && w3Dirty?.distill?.toRole === "manager", `运行中成员 w3 应通过 markRoleDirty 延迟蒸馏：${JSON.stringify(w3Dirty)}`).toBeTruthy();
-		// w3 运行中尚未切分支，原会话保持原样不打断
+// w3 has not switched branches mid-run, so its original session stays untouched without interruption
 		const w3Mgr = SessionManager.open(team.members.w3!.sessionFile, dir, dir);
 		expect(w3Mgr.buildSessionContext().messages.length, "运行中成员不应在回合中途改写会话文件").toBe(3);
 	} finally {
@@ -1096,14 +1096,14 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 	const globalConfigFile = join(globalDir, "config.json");
 
 	try {
-		// 1) 默认值检查
+// 1) Default values
 		expect(DEFAULT_CONFIG.memberCompaction.bili === true &&
 			DEFAULT_CONFIG.memberCompaction.triggerRatio === 0.7 &&
 			DEFAULT_CONFIG.memberCompaction.maxTokens === undefined, `默认 memberCompaction 应为 { bili: true, triggerRatio: 0.7 }：${JSON.stringify(DEFAULT_CONFIG.memberCompaction)}`).toBeTruthy();
 		const defLoaded = loadConfig(paths);
 		expect(defLoaded.memberCompaction.bili === true && defLoaded.memberCompaction.triggerRatio === 0.7, "未配置时应沿用默认值").toBeTruthy();
 
-		// 2) 全局 + 项目深度合并 & 非法值回退 & null/0 清除 maxTokens
+// 2) Deep merge of global + project, fallback for illegal values, and null/0 clearing maxTokens
 		writeFileSync(globalConfigFile, JSON.stringify({
 			memberCompaction: { bili: false, triggerRatio: 0.65, maxTokens: 140_000 },
 		}));
@@ -1115,7 +1115,7 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 			merged.memberCompaction.triggerRatio === 0.8 &&
 			merged.memberCompaction.maxTokens === undefined, `合并结果应保留全局 bili=false、采用项目 triggerRatio=0.8 并清除 maxTokens：${JSON.stringify(merged.memberCompaction)}`).toBeTruthy();
 
-		// 校验 loadConfigForHost 对项目层非法值的容错（不覆盖上一层有效值）
+// Check that loadConfigForHost tolerates illegal project-level values (without clobbering valid values from the layer below)
 		writeFileSync(paths.config, JSON.stringify({
 			memberCompaction: { bili: "nope", triggerRatio: 1.5, maxTokens: 500 },
 		}));
@@ -1124,36 +1124,36 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 			loadedHost.config.memberCompaction.triggerRatio === 0.65 &&
 			loadedHost.config.memberCompaction.maxTokens === 140_000, `非法覆盖不得破坏全局有效配置：${JSON.stringify(loadedHost.config.memberCompaction)}`).toBeTruthy();
 
-		// triggerRatio=0 显式关闭比例上限
+// triggerRatio=0 explicitly disables the ratio cap
 		const disabled = pickConfig({ memberCompaction: { triggerRatio: 0 } }, paths.config);
 		expect(disabled.memberCompaction.triggerRatio, "triggerRatio=0 应合法关闭比例上限").toBe(0);
 		expect(normalizeMemberCompaction(undefined).triggerRatio === 0.7 && normalizeMemberCompaction(undefined).bili === true, "协议层默认归一化应一致").toBeTruthy();
 
-		// 3) computeCompactionReserveTokens 与 Pi 原生 shouldCompact 精确对齐
-		// 200k 窗口 + 70% → 触发点 140k → reserveTokens = 60k
+// 3) computeCompactionReserveTokens aligns exactly with Pi's native shouldCompact
+// 200k window + 70% → trigger at 140k → reserveTokens = 60k
 		const r200 = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7 });
 		expect(r200, `200k 窗口 70% 应换算 reserveTokens=60000，实际 ${r200}`).toBe(60_000);
 		expect(!shouldCompact(140_000, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "140k 临界点尚不触发").toBeTruthy();
 		expect(shouldCompact(140_001, 200_000, { enabled: true, reserveTokens: r200, keepRecentTokens: 20_000 }), "超过 140k 应立刻触发 Pi 原生压缩").toBeTruthy();
 
-		// 1M 窗口 + 70% + maxTokens=140k → 取更紧的 140k 上限（reserveTokens = 860k）
+// 1M window + 70% + maxTokens=140k → the tighter 140k cap wins (reserveTokens = 860k)
 		const r1mCap = computeCompactionReserveTokens(1_000_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 140_000 });
 		expect(r1mCap, `1M 窗口叠加 maxTokens=140k 应换算 reserveTokens=860000，实际 ${r1mCap}`).toBe(860_000);
 		expect(shouldCompact(140_001, 1_000_000, { enabled: true, reserveTokens: r1mCap, keepRecentTokens: 20_000 }), "1M 窗口超 maxTokens 应触发压缩").toBeTruthy();
 
-		// 用户在 Pi settings.json 已配得更紧（如 reserveTokens=80k → 120k 触发）时，不得放松
+// When the user already configured something tighter in Pi settings.json (e.g. reserveTokens=80k → trigger at 120k), it must not be loosened
 		const rTight = computeCompactionReserveTokens(200_000, 80_000, 20_000, { triggerRatio: 0.7 });
 		expect(rTight, `不得放松用户更紧的 Pi reserveTokens，实际 ${rTight}`).toBe(80_000);
 
-		// triggerRatio=0 且无 maxTokens 时完全沿用 Pi 原 reserveTokens
+// With triggerRatio=0 and no maxTokens, Pi's original reserveTokens is kept entirely
 		const rOff = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0 });
 		expect(rOff, `关闭比例上限时应原样返回 baseReserveTokens，实际 ${rOff}`).toBe(16_384);
 
-		// 极小 maxTokens 低于 keepRecentTokens + 4000 时安全托底，防止压缩死循环
+// A tiny maxTokens below keepRecentTokens + 4000 falls back to a safe floor, preventing a compaction dead loop
 		const rFloor = computeCompactionReserveTokens(200_000, 16_384, 20_000, { triggerRatio: 0.7, maxTokens: 10_000 });
 		expect(rFloor, `应按 keepRecentTokens+4000=24000 托底防死循环（reserve=176000），实际 ${rFloor}`).toBe(176_000);
 
-		// 4) isBiliExtension 识别（路径匹配、特征工具匹配、普通扩展不误伤）
+// 4) isBiliExtension detection (path match, signature-tool match, ordinary extensions untouched)
 		expect(isBiliExtension({ resolvedPath: "/home/u/.pi/agent/extensions/billion-context/index.ts" }), "标准目录名应命中 bili").toBeTruthy();
 		expect(isBiliExtension({ resolvedPath: "/custom/my-ctx.js", tools: new Map([["compress", {}], ["search_context", {}]]) }), "特征工具组合应命中 bili").toBeTruthy();
 		expect(isBiliExtension({ resolvedPath: "/custom/acp.js", tools: new Map([["acp_status", {}]]) }), "acp_status 应命中 bili").toBeTruthy();

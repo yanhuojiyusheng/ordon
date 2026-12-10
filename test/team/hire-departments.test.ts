@@ -66,7 +66,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		const dir = makeTempDir("steward-hire-depts-boss-");
 		const paths = stewardPaths(dir);
 
-		// 先不自动弹窗，验证待审批 JSON 正确持久化 parentDepartment，再批准入册
+		// No auto prompt first: verify the pending-approval JSON persists parentDepartment correctly, then approve into the roster
 		const rt = makeRuntime(dir, { autoApprove: false });
 		try {
 			const bossHire = createBossHireTool(() => rt);
@@ -124,7 +124,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(team.members.arch?.department).toBe("");
 			expect(team.members.arch?.role).toBe("planner");
 
-			// 向已有部门补员可省略 manager
+			// Adding members to an existing department may omit manager
 			const expandRes = await bossHire.execute(
 				"call-2",
 				{
@@ -154,12 +154,12 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 空批次被拒
+			// An empty batch is rejected
 			const emptyRes = await bossHire.execute("c-empty", {}, undefined, undefined, dummyCtx);
 			expect(emptyRes.isError).toBe(true);
 			expect(textOf(emptyRes)).toContain("at least");
 
-			// 空部门项被拒
+			// An empty department entry is rejected
 			const emptyDept = await bossHire.execute(
 				"c-empty-dept",
 				{ departments: [{ name: "研发部" }] },
@@ -170,7 +170,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(emptyDept.isError).toBe(true);
 			expect(textOf(emptyDept)).toContain("manager or members");
 
-			// 超过默认 maxDepartmentDepth=2（3 级部门）被拒
+			// Exceeding the default maxDepartmentDepth=2 (a 3-level department) is rejected
 			const deepRes = await bossHire.execute(
 				"c-deep",
 				{
@@ -187,7 +187,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(deepRes.isError).toBe(true);
 			expect(textOf(deepRes)).toContain("department nesting exceeds the limit");
 
-			// 先合法建立研发部，再尝试向已有在任部长的研发部再招 manager → 被拒
+			// First establish the R&D department legally, then try to hire another manager into it while a manager is in office -> rejected
 			const okRes = await bossHire.execute(
 				"c-ok",
 				{
@@ -243,7 +243,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 第 6 名直属成员：不触发org span warning
+			// 6th direct member: the org span warning is not triggered
 			const res6 = await bossHire.execute(
 				"c-6",
 				{ members: [{ name: "w6", codename: "甲六", role: "worker" }] },
@@ -256,7 +256,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(textOf(res6)).not.toContain("org span warning");
 			expect(textOf(res6)).not.toContain("组织建议");
 
-			// 第 7 名直属成员：仍正常入册（软提醒），并附带org span warning
+			// 7th direct member: still enrolled normally (soft reminder), carrying the org span warning
 			const res7 = await bossHire.execute(
 				"c-7",
 				{ members: [{ name: "w7", codename: "甲七", role: "worker" }] },
@@ -269,7 +269,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(textOf(res7)).toContain("org span warning");
 			expect(textOf(res7)).toContain("have 7 direct members");
 
-			// 按 departments 建部招人：没有招无部门直属成员，不追加工具侧直属跨度提醒
+			// Hiring by departments: no department-less direct member was hired, so no tool-side direct-span reminder is appended
 			const deptRes = await bossHire.execute(
 				"c-dept",
 				{
@@ -334,7 +334,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 
 			const rdTool = dispatchFor({ name: "rd_lead", generation: 1 });
 
-			// L1 部长同批招 1 名本部门直属 + 1 个直属子部门（含子部长和组员）
+			// An L1 manager hires, in the same batch, 1 direct member of its own department + 1 direct sub-department (with its sub-manager and members)
 			const res1 = await rdTool.execute(
 				"m-1",
 				{
@@ -359,7 +359,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(after1.members.fe_w1?.department).toBe("前端部");
 			expect(departmentBy(after1, "前端部")?.parent).toBe("研发部");
 
-			// L1 部长往已有直属子部门补员（不填 manager）
+			// An L1 manager adds members to an existing direct sub-department (manager omitted)
 			const res2 = await rdTool.execute(
 				"m-2",
 				{
@@ -377,7 +377,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(res2.isError).toBeFalsy();
 			expect(loadTeam(paths).members.fe_r1?.department).toBe("前端部");
 
-			// L1 部长试图往兄弟部门「质量部」招人 → 拒绝
+			// An L1 manager tries to hire into a sibling department (the quality dept) -> rejected
 			const crossDept = await rdTool.execute(
 				"m-cross",
 				{
@@ -395,7 +395,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(crossDept.isError).toBe(true);
 			expect(textOf(crossDept)).toContain("is not your direct sub-department");
 
-			// L2 子部长（前端部，已达默认 maxDepartmentDepth=2）试图再建三级子部门 → 拒绝
+			// An L2 sub-manager (frontend dept, already at the default maxDepartmentDepth=2) tries to create a third-level sub-department -> rejected
 			const feTool = dispatchFor({ name: "fe_lead", generation: 1 });
 			const tooDeep = await feTool.execute(
 				"m-deep",
@@ -432,7 +432,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 1) 热更新阈值为 4：第 3 人不提醒，第 4 人触发提醒
+			// 1) Hot-swapped threshold 4: the 3rd person triggers no reminder, the 4th does
 			rt.updateConfig({ directSpanRemindThreshold: 4 });
 			expect(rt.config.directSpanRemindThreshold).toBe(4);
 			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 4 })).toContain("4+ direct reports");
@@ -459,7 +459,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 			expect(textOf(res4)).toContain("org span warning");
 			expect(textOf(res4)).toContain("have 4 direct members");
 
-			// 2) 热更新阈值为 0（关闭提醒）：继续招到第 5 人不再出现任何组织提醒
+			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
 			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("7+ direct reports");

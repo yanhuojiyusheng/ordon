@@ -15,7 +15,7 @@ import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
-// ---- codename 校验 ----
+// ---- codename validation ----
 it("codename：岗位名被拒", () => {
 	for (const bad of ["docs", "worker", "fixer", "Dev", "docs-bot", "tester2", "文档", "主管"]) {
 		let threw = false;
@@ -36,7 +36,7 @@ it("codename：人名放行 + 空值回落", () => {
 	expect(assertCodename(undefined, "w2"), "undefined 要回落到 name").toBe("w2");
 });
 
-// ---- 批量雇佣 ----
+// ---- batch hiring ----
 it("批量雇佣：3 人一次落盘，codename 独立于 name", () => {
 	const { paths, team } = freshProject("hire");
 	const hired = hireMembers(team, paths, [
@@ -84,7 +84,7 @@ it("批量雇佣：暂离窗口内的同代号也算占用（同名重招除外�
 	expect(/held by suspended member w1/.test(threw), `同代号暂离者应拦住新招，实际: ${threw || "(无异常)"}`).toBeTruthy();
 	expect(!team.members.w2, "被拒时 w2 不该落盘").toBeTruthy();
 	expect(Object.keys(team.members).length, "整批拒掉后花名册仍为空").toBe(0);
-	// 同名重招不属于冲突：这个槽位本来就会摘掉旧召回条目、换新代次。
+// Same-name rehire is not a conflict: this slot naturally drops the stale recall entry and switches to a new generation.
 	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }])[0];
 	expect(rehired!.generation, `同名重招应为第 2 代，实际 ${rehired!.generation}`).toBe(2);
 	expect(!team.recalls?.some((entry) => entry.name === "w1"), "同名重招后旧召回条目应被摘掉").toBeTruthy();
@@ -109,8 +109,8 @@ it("批量解雇：3 人一次开掉", () => {
 	]);
 	fireMembers(team, paths, ["a", "b", "c"]);
 	expect(Object.keys(team.members).length, "应全部开除").toBe(0);
-	// 部门留着但部长空缺：解散是 boss 的显式决定（/steward dept、后续 suspend），
-	// 一次 fire 顺手把部门删掉会让「补任部长」变成无声建新部。
+// The department stays but the manager seat is empty: dissolving is boss's explicit decision (/steward dept, later suspend),
+// so firing someone must not delete the department as a side effect, which would turn "re-appointing a manager" into silently creating a new one.
 	expect(team.departments.length, "部门应保留（等补任或解散）").toBe(1);
 	expect(team.departments[0]!.manager, "人都走了，部长应为空缺").toBe("");
 	expect(team.departments[0]!.members.length, "部门成员索引应清空").toBe(0);
@@ -132,7 +132,7 @@ it("批量解雇：名单里有不存在的名字就整批不动", () => {
 	expect(Object.keys(team.members).length, "失败时不该开除任何人").toBe(2);
 });
 
-// ---- 批次阈值 ----
+// ---- batch threshold ----
 it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后按 30% 向上取整审批", async () => {
 	const { approvalBatchThreshold } = __load0;
 	const mk = (n: number): Team => {
@@ -151,7 +151,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 		}
 		return team;
 	};
-	// 阈值配置与硬上限一起给：c=25 时 7 人整批会到 32 人，必须把 maxTeamSize 放宽，否则先撞硬拒分支。
+// The threshold and the hard cap come together: with c=25 a batch of 7 hits 32 people, so maxTeamSize must be raised or the hard-reject branch trips first.
 	const cfg = (growthApprovalThreshold: number, maxTeamSize: number = DEFAULT_CONFIG.maxTeamSize) => ({ ...DEFAULT_CONFIG, growthApprovalThreshold, maxTeamSize });
 	const strict = { ...DEFAULT_CONFIG, growthApprovalThreshold: 0, absoluteApprovalThreshold: 1 };
 	expect(evaluateHire(mk(3), strict, 6).smallQuota, "一次从 3 人招到 9 人也应免审批").toBeTruthy();
@@ -161,7 +161,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "11 人时一次招 3 人（< ceil(11×30%)=4）应直接免审入册").toBeTruthy();
 	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "11 人时一次招 4 人（≥ ceil(11×30%)=4）应触发审批").toBeTruthy();
 
-	// 可配置 hireApprovalMinSize：将审批起始人数调整为 6 或 15 时按新阈值判定
+// Configurable hireApprovalMinSize: moving the approval start to 6 or 15 is judged by the new threshold
 	const min6 = { ...DEFAULT_CONFIG, hireApprovalMinSize: 6 };
 	expect(evaluateHire(mk(3), min6, 2).smallQuota, "阈值设为 6 时，3->5 (<6) 仍免审").toBe(true);
 	expect(evaluateHire(mk(3), min6, 3).needsApproval, "阈值设为 6 时，3->6 (>=6 且 batch=3 >= ceil(3*0.3)=1) 应触发审批").toBe(true);
@@ -169,39 +169,39 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	expect(evaluateHire(mk(10), min15, 4).smallQuota, "阈值设为 15 时，10->14 (<15) 免审直接入册").toBe(true);
 	expect(evaluateHire(mk(10), min15, 5).needsApproval, "阈值设为 15 时，10->15 (>=15 且 batch=5 >= ceil(10*0.3)=3) 应触发审批").toBe(true);
 
-	// ---- 阈值判定的十进制精确性 ----
-	// 旧实现 `toPrecision(12)` 把 3.000000000001 抹成 3，门槛少算 1 人。
+// ---- decimal exactness of the threshold judgement ----
+// The old `toPrecision(12)` flattened 3.000000000001 into 3, undercounting the gate by one person.
 	const tiny = 0.3000000000001;
 	expect(approvalBatchThreshold(10, tiny), `10×0.3000000000001 应向上取整为 4，实际 ${approvalBatchThreshold(10, tiny)}`).toBe(4);
 	expect(evaluateHire(mk(10), cfg(tiny), 3).needsApproval, `3 人 < 4 人门槛应免审，实际：${evaluateHire(mk(10), cfg(tiny), 3).reason}`).toBe(false);
 	expect(evaluateHire(mk(10), cfg(tiny), 4).needsApproval, `4 人已达门槛应审批，实际：${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBe(true);
 	expect(evaluateHire(mk(10), cfg(tiny), 4).reason.includes("approval threshold 4 people"), `门槛文案应印 4：${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBeTruthy();
 
-	// `11×0.36363636363636365 = 4.00000000000000015…`：4/11 严格小于该阈值，门槛必须是 5 人。
-	// 用 double 除法（`batch/current >= g`）会因舍入把 4 判成达标 —— 这里钉死不许退回浮点比较。
+// `11×0.36363636363636365 = 4.00000000000000015…`: 4/11 is strictly below that threshold, so the gate must be 5 people.
+// Double division (`batch/current >= g`) rounds 4 up to a pass — this pins down that it must never fall back to float comparison.
 	const longRatio = 0.36363636363636365;
 	expect(approvalBatchThreshold(11, longRatio), `11×0.36363636363636365 应向上取整为 5，实际 ${approvalBatchThreshold(11, longRatio)}`).toBe(5);
 	expect(evaluateHire(mk(11), cfg(longRatio), 4).needsApproval, `4 人 < 5 人门槛应免审，实际：${evaluateHire(mk(11), cfg(longRatio), 4).reason}`).toBe(false);
 	expect(evaluateHire(mk(11), cfg(longRatio), 5).needsApproval, `5 人已达门槛应审批，实际：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBe(true);
 	expect(evaluateHire(mk(11), cfg(longRatio), 5).reason.includes("approval threshold 5 people"), `门槛文案应印 5：${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBeTruthy();
 
-	// 反向对照：普通百分比不能被精确化改坏。
+// Control case: ordinary percentages must not be broken by the exactness fix.
 	expect(approvalBatchThreshold(25, 0.28), `25×28% 应向上取整为 7，实际 ${approvalBatchThreshold(25, 0.28)}`).toBe(7);
 	expect(evaluateHire(mk(25), cfg(0.28, 40), 6).needsApproval, `25 人招 6 人应免审，实际：${evaluateHire(mk(25), cfg(0.28, 40), 6).reason}`).toBe(false);
 	expect(evaluateHire(mk(25), cfg(0.28, 40), 7).needsApproval, `25 人招 7 人应审批，实际：${evaluateHire(mk(25), cfg(0.28, 40), 7).reason}`).toBe(true);
 
-	// 朴素 ceil 回归防线：`100×0.07` 在 double 里是 `7.000000000000001`，不能被顶成 8。
+// Naive-ceil regression guard: `100×0.07` is `7.000000000000001` in double, and must not be pushed up to 8.
 	expect(approvalBatchThreshold(100, 0.07), `100×7% 应向上取整为 7（朴素 ceil 会得 8），实际 ${approvalBatchThreshold(100, 0.07)}`).toBe(7);
 	expect(evaluateHire(mk(100), cfg(0.07, 200), 6).needsApproval, `100 人招 6 人应免审，实际：${evaluateHire(mk(100), cfg(0.07, 200), 6).reason}`).toBe(false);
 
-	// 0 档：门槛按最小批次 1 执行，但 `ceil(10×0%)=0 ≠ 1`，文案不能印那条例式。
+// Zero tier: the gate runs as a minimum batch of 1, but `ceil(10×0%)=0 ≠ 1`, so that formula must not be printed.
 	expect(approvalBatchThreshold(10, 0), `增幅阈值 0 应回落最小批次 1，实际 ${approvalBatchThreshold(10, 0)}`).toBe(1);
 	const zeroVerdict = evaluateHire(mk(10), cfg(0), 1);
 	expect(zeroVerdict.needsApproval, `0 档 10 人招 1 人应审批，实际：${zeroVerdict.reason}`).toBe(true);
 	expect(zeroVerdict.reason.includes("approval threshold 1 person"), `0 档文案应说明按最小批次 1 执行：${zeroVerdict.reason}`).toBeTruthy();
 	expect(!zeroVerdict.reason.includes("ceil(10×0%)"), `0 档文案不该印不成立的算式 ceil(10×0%)：${zeroVerdict.reason}`).toBeTruthy();
 
-	// 文案精度：阈值百分比按配置十进制字面量精确打印，`Math.round` 那版会把 30.1% 印成 30%。
+// Copy precision: the threshold percentage prints exactly from the configured decimal literal; the `Math.round` version turned 30.1% into 30%.
 	const p301 = evaluateHire(mk(10), cfg(0.301), 4);
 	expect(p301.reason.includes("30.1%"), `0.301 应印 30.1%：${p301.reason}`).toBeTruthy();
 	const pTiny = evaluateHire(mk(10), cfg(tiny), 4);
@@ -209,7 +209,7 @@ it("批次审批：已有团队招完少于 10 人直接入册，满 10 人后�
 	const pPlain = evaluateHire(mk(10), cfg(0.3), 3);
 	expect(pPlain.reason.includes("30%") && !pPlain.reason.includes("30.0%"), `0.3 应印 30% 而不是 30.0%：${pPlain.reason}`).toBeTruthy();
 
-	// 交卷要求的 reason 原文：跑 `node scripts/unit.mjs` 时一并落进输出。
+// The exact `reason` text the delivery requires: it lands in the output when running `node scripts/unit.mjs` too.
 	const thresholdSamples: Array<[number, number, number, number]> = [
 		[10, tiny, 3, 30],
 		[10, tiny, 4, 30],
@@ -296,7 +296,7 @@ it("模型分层：config 解析 roleModels/roleThinking，resolveConfiguredMode
 
 	const noAuth = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth);
 	expect(!noAuth.model && noAuth.thinkingLevel === "high" && /no provider credentials/.test(noAuth.warning ?? ""), `无凭证应回退默认并告警：${JSON.stringify(noAuth)}`).toBeTruthy();
-	// 历史兼容面：显式 lang="zh" 时告警文案与迁移前中文逐字一致。
+// Legacy-compat surface: with an explicit lang="zh" the warning copy is byte-identical to the pre-migration Chinese.
 	const noAuthZh = resolveConfiguredModel("anthropic/claude-opus-4-5", "high", catalog, auth, "zh");
 	expect(
 		!noAuthZh.model &&
@@ -325,7 +325,7 @@ it("模型分层：hire 支持单人 model/thinkingLevel 持久化并拒绝非�
 
 	let threw = "";
 	try {
-		// 故意塞一个非法 thinkingLevel：类型上先绕过去，运行时必须整批拒绝。
+// Deliberately inject an illegal thinkingLevel: route around the type first, and the whole batch must be rejected at runtime.
 		hireMembers(reloaded, paths, [
 			{ name: "w2", codename: "小满", role: "worker", department: "core", thinkingLevel: "turbo" },
 		] as unknown as Parameters<typeof hireMembers>[2]);
@@ -352,12 +352,12 @@ it("配置合并：~/.pi/steward/config.json 与项目 config.json 按字段和�
 		roleThinking: { worker: "low", reviewer: "high" },
 	}));
 
-	// 1. 仅有全局配置时，全局配置生效。
+// 1. With only a global config, the global config takes effect.
 	const onlyGlobal = loadConfig(paths, globalFile);
 	expect(onlyGlobal.rackSize === 8 && onlyGlobal.bossDelivery === "queue", `应继承全局标量配置：${JSON.stringify(onlyGlobal)}`).toBeTruthy();
 	expect(onlyGlobal.roleModels?.worker === "openai/gpt-5-mini" && onlyGlobal.roleModels?.reviewer === "anthropic/claude-opus-4-5", "应继承全局 roleModels").toBeTruthy();
 
-	// 2. 项目配置覆盖同名标量与单个角色，保留未覆盖的全局角色，且 "" / null 可清除全局角色覆盖。
+// 2. A project config overrides same-named scalars and single roles, keeps global roles it does not override, and "" / null clear a global role override.
 	mkdirSync(paths.root, { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({
 		bossDelivery: "auto",
@@ -372,7 +372,7 @@ it("配置合并：~/.pi/steward/config.json 与项目 config.json 按字段和�
 	expect(!merged.roleModels?.planner, "项目写空串应清除全局对应角色覆盖").toBeTruthy();
 	expect(merged.roleThinking?.worker === "low" && merged.roleThinking?.manager === "medium" && !merged.roleThinking?.reviewer, `roleThinking 合并与 null 清除结果不对：${JSON.stringify(merged.roleThinking)}`).toBeTruthy();
 
-	// 3. 跟随 boss 默认模型优先级：单人 > 合并后角色配置 > boss 当前模型。
+// 3. Follow boss's default-model priority: single member > merged role config > boss's current model.
 	const bossDefault = { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" as const };
 	const followBoss = resolveMemberModelConfig({ role: "planner" }, merged, bossDefault);
 	expect(followBoss.model === "anthropic/claude-sonnet-4-5" && followBoss.thinkingLevel === "high", `未配角色模型的成员应跟随 boss：${JSON.stringify(followBoss)}`).toBeTruthy();
@@ -396,7 +396,7 @@ it("配置合并：项目层非法角色值回退上级有效值，空串/null �
 		roleThinking: { worker: "medium", reviewer: "high" },
 	}));
 
-	// 项目层写非法类型与非法思考强度：不能把用户层两个有效值抹掉。
+// The project layer writes illegal types and thinking levels: the two valid values from the user layer must not be wiped.
 	mkdirSync(paths.root, { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({
 		roleModels: { worker: false },
@@ -408,7 +408,7 @@ it("配置合并：项目层非法角色值回退上级有效值，空串/null �
 	expect(inherited.roleModels?.reviewer === "provider/reviewer" && inherited.roleThinking?.reviewer === "high", "项目未写的角色应继续继承用户层").toBeTruthy();
 	expect(!inherited.roleModels?.manager && !inherited.roleThinking?.manager, "两层都没写的角色应保持缺失").toBeTruthy();
 
-	// 空串 / null 仍是显式清除，不能被回退逻辑当成非法值救回来。
+// "" / null still mean an explicit clear; the fallback logic must not rescue them as invalid values.
 	writeFileSync(paths.config, JSON.stringify({
 		roleModels: { worker: "" },
 		roleThinking: { worker: null },
@@ -418,10 +418,10 @@ it("配置合并：项目层非法角色值回退上级有效值，空串/null �
 	expect(cleared.roleModels?.reviewer === "provider/reviewer" && cleared.roleThinking?.reviewer === "high", "清除单个角色不应影响其它角色").toBeTruthy();
 });
 
-// ---- 会话文件名唯一性（工单 t-20261201120839-7f3c8c297501） ----
-// 旧扁平布局 `<name>.<代次>.jsonl` 与成员名共用命名空间：`a` 的第 2 代和成员 `a.2` 的第 1 代
-// 是同一个字符串。归属可证明才读旧文件，证不了就让位到 `sessions/<name>/<代次>.jsonl`；
-// 旧文件一律原处保留（不迁移、不改名、不删除）。
+// ---- session filename uniqueness (ticket t-20261201120839-7f3c8c297501) ----
+// The old flat layout `<name>.<generation>.jsonl` shares one namespace with member names: generation 2 of `a` and generation 1 of member `a.2`
+// are the same string. Read the old file only when ownership is provable; otherwise yield to `sessions/<name>/<generation>.jsonl`,
+// and always keep old files where they are (no migration, no rename, no delete).
 it("会话文件：存在成员 `a.2` 时，`a` 的第 2 代不得读共用的旧文件", async () => {
 	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
@@ -432,9 +432,9 @@ it("会话文件：存在成员 `a.2` 时，`a` 的第 2 代不得读共用的�
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	expect(second!.generation, `重招代次应为 2，实际 ${second!.generation}`).toBe(2);
 	expect(second!.sessionFile, `只有 a 且盘上无旧文件时第 2 代沿用旧扁平路径，实际 ${second!.sessionFile}`).toBe(legacy);
-	// `a` 的第 2 代跑过之后，这条旧文件就是它的会话（花名册里也登记着这路径）。
+// After generation 2 of `a` has run, that old file is its session (the roster records this path too).
 	writeFileSync(legacy, '{"type":"session","note":"a-gen2"}\n');
-	// 再写一个合法成员 `a.2`：它的自然第 1 代路径正好也是这一条。
+// Now add a legitimate member `a.2`: its natural generation-1 path is exactly that same file.
 	const dotted = hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }])[0];
 	expect(dotted!.sessionFile, `a.2 不能占用 a 旧代的文件，实际 ${dotted!.sessionFile}`).not.toBe(legacy);
 	saveTeam(paths, team);
@@ -468,7 +468,7 @@ it("会话文件：孤立旧文件（花名册里没人登记它）一律不回�
 	const { join } = await import("node:path");
 	const { memberSessionFile } = __load3;
 	const { paths, team } = freshProject("session-ns4");
-	// 盘上躺着一个旧扁平文件，但花名册里没有任何成员记录过它（比如手工拷进来的残留）。
+// An old flat file sits on disk but no roster entry ever recorded it (e.g. leftovers copied in by hand).
 	const legacy = join(paths.sessions, "a.2.jsonl");
 	const sentinel = '{"type":"session","note":"orphan-disk-file"}\n';
 	writeFileSync(legacy, sentinel);
@@ -489,7 +489,7 @@ it("会话文件：花名册自己登记过旧路径时仍沿用并续读（既�
 	const { memberSessionFile } = __load3;
 	const { paths, team } = freshProject("session-ns5");
 	const legacy = join(paths.sessions, "a.2.jsonl");
-	// 只有 `a`，且它是自己重招到第 2 代时登记的这条旧路径（retired.a = 1）。
+// Only `a` exists, and this old path is what it registered when it rehired itself into generation 2 (retired.a = 1).
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
@@ -518,18 +518,18 @@ it("会话文件：只有 a 时第 2 代继续读旧扁平文件（既有团队�
 	expect(!existsSync(join(paths.sessions, "a", "2.jsonl")), "归属可证明时不该另建分目录文件").toBeTruthy();
 });
 
-// ---- 分目录布局下的账本定位（工单 t-20261201141501-1fd853a31322） ----
-// 成员侧 `get_task` 靠 spawn 帧里的 `stewardRoot` 读 `.pi/steward/assigned-tasks.json`。
-// 前台必须显式下发；万一没下发，回退只能按 sessionFile 的布局形状推导（不读文件内容、不猜层级）：
-// 扁平 `sessions/<name>.jsonl` / `sessions/<name>.<代次>.jsonl` 上两层就是 `.pi/steward`，
-// 分目录 `sessions/<name>/<代次>.jsonl` 必须上三层，否则会错读成 `.pi/steward/sessions`。
+// ---- ledger lookup under the per-member directory layout (ticket t-20261201141501-1fd853a31322) ----
+// The member side's `get_task` reads `.pi/steward/assigned-tasks.json` via the `stewardRoot` in the spawn frame.
+// The foreground must deliver it explicitly; if it is missing, the fallback may only derive it from the shape of the sessionFile layout (no reading contents, no guessing levels):
+// flat `sessions/<name>.jsonl` / `sessions/<name>.<generation>.jsonl` needs two levels up to reach `.pi/steward`,
+// the per-member `sessions/<name>/<generation>.jsonl` needs three, or it resolves to `.pi/steward/sessions`.
 it("会话文件：分目录布局下成员仍能定位到真实账本（stewardRoot 下发 + 回退按布局推导）", async () => {
 	const { existsSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { resolveStewardRoot } = __load4;
 	const { RackPool } = hostModule;
 	const { dir, paths, team } = freshProject("session-ns6");
-	// 构造分目录布局：先有成员 `a.2`，`a` 重招到第 2 代就只能让位到 sessions/a/2.jsonl。
+// Build the per-member layout: member `a.2` exists first, so rehiring `a` into generation 2 must yield to sessions/a/2.jsonl.
 	hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }]);
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
@@ -538,14 +538,14 @@ it("会话文件：分目录布局下成员仍能定位到真实账本（steward
 	const memberFile = loadTeam(paths).members.a!.sessionFile;
 	expect(second!.generation, `重招代次应为 2，实际 ${second!.generation}`).toBe(2);
 	expect(memberFile.endsWith(join("a", "2.jsonl")), `a 的第 2 代应进分目录布局，实际 ${memberFile}`).toBeTruthy();
-	// 1) 前台不下发 stewardRoot 时，回退必须按布局形状推导到真实的 .pi/steward。
+// 1) Without stewardRoot from the foreground, the fallback must derive the real .pi/steward from the layout shape.
 	const derived = resolveStewardRoot({ sessionFile: memberFile, cwd: dir });
 	expect(derived, `分目录布局回退推导应为 ${paths.root}，实际 ${derived}`).toBe(paths.root);
 	expect(join(derived, "assigned-tasks.json"), `推导出的账本路径应指向真实账本，实际 ${join(derived, "assigned-tasks.json")}`).toBe(paths.assignedTasks);
-	// 2) 扁平布局（第 1 代 / 第 2 代沿用旧命名）仍推导到同一目录，不回归。
+// 2) Flat layouts (generation 1, and generation 2 keeping the old naming) still resolve to the same directory — no regression.
 	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.jsonl"), cwd: dir }), "扁平第 1 代回退推导错").toBe(paths.root);
 	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.2.jsonl"), cwd: dir }), "扁平第 2 代回退推导错").toBe(paths.root);
-	// 3) 显式下发的 stewardRoot 优先，且真的随 spawn 帧发给成员侧。
+// 3) An explicitly delivered stewardRoot wins, and is really sent to the member side in the spawn frame.
 	expect(resolveStewardRoot({ stewardRoot: paths.root, sessionFile: memberFile, cwd: dir }), "显式 stewardRoot 应优先").toBe(paths.root);
 	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions, stewardRoot: paths.root });
 	try {
@@ -555,14 +555,14 @@ it("会话文件：分目录布局下成员仍能定位到真实账本（steward
 			generation: 2,
 		} as unknown as Parameters<typeof pool.bindRole>[3]);
 		pool.bindSession("a", memberFile);
-		// `rackFor` / `spawned` 是 RackPool/RackProcess 的私有字段：按结构断言，别改生产可见性。
+// `rackFor` / `spawned` are private fields of RackPool/RackProcess: assert structurally rather than widening production visibility.
 		const rack = (pool as unknown as { rackFor(name: string): RackProcess }).rackFor("a");
 		const frames: Array<Record<string, unknown>> = [];
 		rack.send = (cmd) => {
 			frames.push(cmd);
 			return Promise.resolve({ ok: true });
 		};
-		// 伪造「已 spawn」以防真实拉起子进程，只为看帧内容。
+// Fake "already spawned" to avoid starting a real child process; only the frame contents matter here.
 		(rack as unknown as { spawned: Set<string> }).spawned.add("a");
 		rack.rememberSession("a", memberFile);
 		await rack.setDir("a", undefined);
@@ -571,7 +571,7 @@ it("会话文件：分目录布局下成员仍能定位到真实账本（steward
 		expect(frame.sessionFile, `帧里要带分目录 sessionFile，实际 ${frame.sessionFile}`).toBe(memberFile);
 		expect(frame.stewardRoot, `帧里必须下发 stewardRoot=${paths.root}，实际 ${frame.stewardRoot}`).toBe(paths.root);
 		expect(existsSync(paths.root), "账本目录应真实存在").toBeTruthy();
-	// 4) 真实账本就在推导出的目录里：写一条记录后，两条路径必须命中同一个文件。
+// 4) The real ledger lives in the derived directory: after writing one record, both paths must hit the same file.
 	writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [{ taskId: "t-probe", target: "a", state: "active", text: "分目录账本探针" }] })}\n`);
 	expect(existsSync(join(derived, "assigned-tasks.json")), `推导出的账本必须存在，实际 ${join(derived, "assigned-tasks.json")}`).toBeTruthy();
 	expect(join(derived, "assigned-tasks.json"), "推导出的账本路径必须与真实账本一致").toBe(paths.assignedTasks);
@@ -580,11 +580,11 @@ it("会话文件：分目录布局下成员仍能定位到真实账本（steward
 	}
 });
 
-// ---- 召回后的会话路径归属（工单 t-20261201173852-7db024992f94） ----
-// `restoreMember()` 原样继承召回条目里 fire 那一刻的 sessionFile（旧扁平布局），而重启走
-// `loadTeam()` → `normalizeSessionFiles()` 按现在的花名册重算归属。召回当轮必须先按同一判定
-// 重算一次，否则恢复当轮写的历史落在旧扁平文件、重启后却指向分目录（两轮读写断开）。
-// 这里只验证「当轮绑定 == 重启后绑定」，不搬旧文件、不按内容猜归属。
+// ---- session-path ownership after a recall (ticket t-20261201173852-7db024992f94) ----
+// `restoreMember()` inherits the sessionFile from the fire moment (old flat layout) verbatim, while a restart goes through
+// `loadTeam()` → `normalizeSessionFiles()`, which recomputes ownership from the current roster. The recall round must recompute once with that same rule,
+// otherwise history written in the restore round lands in the old flat file while the restart points at the per-member directory (the two rounds read and write different places).
+// This only verifies "current-round binding == binding after restart"; it does not move old files and does not guess ownership from content.
 const recallMember = (
 	name: string,
 	codename: string,
@@ -620,8 +620,8 @@ it("会话文件：旧扁平归属冲突时，召回当轮绑定与重启后一�
 	const sentinel = '{"type":"session","note":"ONLY-A-GEN2-HISTORY"}\n';
 	writeFileSync(clash, sentinel);
 	const now = Date.now();
-	// 历史数据：暂离记录里 a 的第 2 代登记着旧扁平 sessions/a.2.jsonl，同时花名册上已有成员
-	// a.2（它的自然第 1 代路径正是同一条）→ 归属已不可证明，召回当轮必须让位到分目录布局。
+// Legacy data: the recall entry records generation 2 of a at the old flat sessions/a.2.jsonl, while the roster already has member
+// a.2 (whose natural generation-1 path is that very same file) → ownership is no longer provable, so the recall round must yield to the per-member layout.
 	await seedRecallTeam(paths, dir, [
 		{ name: "a", member: recallMember("a", "甲", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
 	], { "a.2": recallMember("a.2", "点甲", 1, clash) });
@@ -764,7 +764,7 @@ it("hire reason：英文与 zh 原文并出，审批弹窗按语种取；英文�
 	const zero = evaluateHire(mk(10), { ...DEFAULT_CONFIG, growthApprovalThreshold: 0 }, 1);
 	expect(zero.reasonZh, `0 档 zh 原文应逐字保留：${zero.reasonZh}`).toBe("batch 1: 审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）, +10%");
 
-	// 弹窗消费侧：同一申请 zh 取 reasonZh、en 取 reason（改坏任一分支都会红）。
+// Approval-popup consumer side: the same request takes reasonZh for zh and reason for en (breaking either branch goes red).
 	const { hireApprovalDialog } = await import("../../src/tui/dialog.ts");
 	const request = {
 		id: "hire-reason-lang",
