@@ -1,3 +1,4 @@
+import type { StewardLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
 import { createMemberBoardTool } from "./board.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
@@ -26,6 +27,7 @@ export function createMemberTools(
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 	callHost?: CallHostRpc,
+	getLanguage?: () => StewardLanguage,
 ) {
 	const recentReportedDone = new Set<string>();
 	const recordReportedDone = (taskId: string): void => {
@@ -47,7 +49,7 @@ export function createMemberTools(
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("plan")
-			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone)]
+			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone, getLanguage)]
 			: []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit, callHost)] : []),

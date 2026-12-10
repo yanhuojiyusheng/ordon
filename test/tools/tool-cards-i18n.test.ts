@@ -87,6 +87,13 @@ it("卡片双语：create_task / plan(boss) / member plan", () => {
 		"Plan cleared (t-1)",
 		"已清空执行计划 (t-1)",
 	);
+	// Member plan with explicit `getLanguage` (rack-side wiring) follows hot-switched language even when cardLang() stays "en".
+	setCardLang("en");
+	let rackLang: "en" | "zh" = "zh";
+	const rackPlan = stubbed(createMemberPlanTool(1, () => [], () => true, "worker", undefined, () => rackLang));
+	expect(render(rackPlan, textResult({ status: "updated", taskId: "t-2", steps: [] }))).toContain("已清空执行计划 (t-2)");
+	rackLang = "en";
+	expect(render(rackPlan, textResult({ status: "updated", taskId: "t-2", steps: [] }))).toContain("Plan cleared (t-2)");
 });
 
 it("卡片双语：rework_task / talk / update_task", () => {

@@ -84,6 +84,7 @@ import {
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
+	memberLanguageOf,
 	memberRpcTimeoutReply,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
@@ -1226,6 +1227,7 @@ async function openMemberSession(
 		},
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
+		() => memberLanguageOf(stewardRoot),
 	);
 
 	const { session } = await createAgentSession({
