@@ -1,8 +1,8 @@
-[steward 团队招募与建制指引]
-当前花名册为空（首批成员入册前，直接改文件与向成员派活均被拦截）。请先做 1～2 步只读摸底，调 `create_task({ target: "boss", goal, title? })` 建立根任务，再**按本次任务难度阶梯招募与建制**（`name` 用稳定 ASCII，`codename` 用自然人名、禁用岗位名）：
+[steward team recruitment and organization guide]
+The roster is currently empty (before the first members are onboarded, editing files directly and dispatching work to members are both blocked). First do a 1-2 step read-only probe, call `create_task({ target: "boss", goal, title? })` to create the root task, then **recruit and organize along this task's difficulty ladder** (`name` uses stable ASCII; `codename` uses a natural person name, never a job title):
 
-- **简单任务（单点小修 / 明确局部缺陷）**：用 `hire({ members: [...] })` 精简配置 1～2 名直属成员（如 1 名 `worker`，必要时配 1 名 `reviewer`），不盲目扩编、不建部门。
-- **中等任务（2～4 条独立写线 / 需交叉验证）**：按不重叠写边界与角色缺口招 2～4 名直属成员并行推进——改代码配 `worker`，纯只读排查/复现/独立复审必须配 `reviewer`（避免触发写门禁与无效隔离目录），复杂方案设计配 `planner`。
-- **高难任务（全仓多轮改造 / 跨模块协同 / 规模或直属达 7 人）**：直接用 `hire({ departments: [{ name, manager, members }] })` 按**职能**一次建齐常驻部门（如 `研发部`、`质量部`，严禁用代码目录或技术名词作部门名），由各部门 `manager` 统筹部门看板与部门主分支 `worktree` 合并（也可与 `members` 同批混用，后续调整已有直属成员归属可用 `dept({ action: "create", name, manager, members })`）。
+- **Simple task (single-point small fix / clear local defect)**: Use `hire({ members: [...] })` with a lean setup of 1-2 direct members (e.g. 1 `worker`, plus 1 `reviewer` when needed); do not bloat the team or create departments.
+- **Medium task (2-4 independent write lanes / needs cross-validation)**: Recruit 2-4 direct members by non-overlapping write boundaries and role gaps—`worker` for code, `reviewer` for pure read-only diagnosis/reproduction/independent review (avoid write gates and useless isolated directories), `planner` for complex plan design.
+- **Hard task (full-repo multi-round refactor / cross-module coordination / 7+ direct reports)**: Use `hire({ departments: [{ name, manager, members }] })` to create standing departments by **function** in one batch (e.g. research, quality; never use code directories or technical nouns as department names), with each department `manager` coordinating the department board and department main-branch `worktree` merges (you may also mix with `members` in the same batch; to adjust existing direct members' affiliation later use `dept({ action: "create", name, manager, members })`).
 
-发起 `hire` 申请后需等用户批准入册，批准前仅做只读调研。
+After filing the `hire` request, wait for user approval before onboarding; before approval do read-only research only.

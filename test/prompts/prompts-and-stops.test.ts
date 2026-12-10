@@ -139,7 +139,7 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 		const emptyTeam = loadTeam(paths);
 		const emptyStaffing = buildTaskStaffingPrompt(emptyTeam);
 		expect(emptyStaffing === STAFFING_EMPTY_PROMPT && !/\{\{[^}]+\}\}/.test(emptyStaffing), "空团队建制指引不应有未展开占位符").toBeTruthy();
-		for (const keyword of ["简单任务", "中等任务", "高难任务", "常驻部门", 'dept({ action: "create"', "hire"]) {
+		for (const keyword of ["Simple task", "Medium task", "Hard task", "standing departments", 'dept({ action: "create"', "hire"]) {
 			expect(emptyStaffing.includes(keyword), `空团队招募指引应包含：${keyword}`).toBeTruthy();
 		}
 
@@ -456,9 +456,9 @@ it("prompts：/steward 下发任务时按花名册单次隐藏注入建制指引
 		const turn1Res = await beforeStart(turn1Ev, ctx);
 		expect(turn1Res?.message?.customType === "steward-staffing" &&
 				turn1Res.message.display === false &&
-				turn1Res.message.content.includes("当前花名册为空") &&
-				turn1Res!.message.content.includes("简单任务") &&
-				turn1Res.message.content.includes("高难任务"), `空团队首轮应隐藏注入三档招募指引：${JSON.stringify(turn1Res)}`).toBeTruthy();
+				turn1Res.message.content.includes("roster is currently empty") &&
+				turn1Res!.message.content.includes("Simple task") &&
+				turn1Res.message.content.includes("Hard task"), `空团队首轮应隐藏注入三档招募指引：${JSON.stringify(turn1Res)}`).toBeTruthy();
 		expect(turn1Res!.systemPrompt, "不应强制覆盖 systemPrompt 以保住前缀缓存").toBe(undefined);
 
 		// 下一轮不再重复注入（one-shot）
