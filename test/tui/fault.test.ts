@@ -14,9 +14,17 @@ const stackedError = () => {
 	return err;
 };
 
+/**
+ * 语言口径：`summarizeTuiError` 的 `lang` 入参默认 `zh`，只为兼容尚未迁移的调用点
+ * （`view/**`、`cost/**` 将在各自批次显式传 `config.language`）；
+ * 测试一律显式传语言，避免默认值一改就把断言变成假绿。
+ */
+const inZh = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "zh");
+const inEn = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "en");
+
 describe("fault：错误摘要与错误屏", () => {
 	it("fault：多行堆栈只留首行 message，不带 at 帧", () => {
-		const text = summarizeTuiError(stackedError());
+		const text = inZh(stackedError());
 		expect(text, `应为 name: message 单行，实际 ${text}`).toBe(`Error: ${stackedError().message}`);
 		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `堆栈不得混进摘要：${text}`).toBeTruthy();
 		// 保留原始 message（含绝对路径）供排障，不做脱敏。
@@ -26,20 +34,31 @@ describe("fault：错误摘要与错误屏", () => {
 	});
 
 	it("fault：纯字符串取原串，多行字符串同样只留首行", () => {
-		expect(summarizeTuiError("磁盘已满"), "纯字符串应原样返回").toBe("磁盘已满");
+		expect(inZh("磁盘已满"), "纯字符串应原样返回").toBe("磁盘已满");
 		const multi = "readState failed\n    at readState (/repo/src/team/state.ts:12:5)\n    at /repo/src/tui/view/view.ts:1:1";
 		expect(summarizeTuiError(multi), `纯字符串也应只留首行：${summarizeTuiError(multi)}`).toBe("readState failed");
 	});
 
 	it("fault：undefined / null / 对象与非空字符串不走 JSON.stringify，出固定兜底文案", () => {
 		for (const value of [undefined, null, {}, { code: "EACCES" }, 42, true, Symbol("boom"), () => {}]) {
-			const text = summarizeTuiError(value);
+			const text = inZh(value);
 			expect(text, `${String(value)} 应落到固定兜底文案，实际 ${text}`).toBe("未知错误");
 		}
 		// 空字符串 / 只有堆栈帧的字符串同样走兜底，不能返回空串（否则错误屏只剩标题）。
-		expect(summarizeTuiError(""), "空字符串应落到兜底文案").toBe("未知错误");
-		expect(summarizeTuiError("   \n\t  "), "纯空白应落到兜底文案").toBe("未知错误");
-		expect(summarizeTuiError(new Error("")), "Error 保留 name: message 形态").toBe("Error:");
+		expect(inZh(""), "空字符串应落到兜底文案").toBe("未知错误");
+		expect(inZh("   \n\t  "), "纯空白应落到兜底文案").toBe("未知错误");
+		expect(inZh(new Error("")), "Error 保留 name: message 形态").toBe("Error:");
+	});
+
+	it("fault：en 下兜底文案走英文，message 原文不翻译", () => {
+		for (const value of [undefined, null, {}, 42]) {
+			const text = inEn(value);
+			expect(text, `${String(value)} 的英文兜底文案，实际 ${text}`).toBe("unknown error");
+		}
+		expect(inEn(""), "空字符串同样走英文兜底").toBe("unknown error");
+		// message 是用户数据原文（含路径/中文错误），只挑文案、不翻译。
+		expect(inEn("磁盘已满"), "message 原样透传").toBe("磁盘已满");
+		expect(inEn(new Error("")), "Error 形态与语言无关").toBe("Error:");
 	});
 
 	it("fault：超宽 message 用宽感知裁剪并带省略号，落在给定列宽内", () => {

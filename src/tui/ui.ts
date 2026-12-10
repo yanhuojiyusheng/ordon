@@ -6,6 +6,7 @@ import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
+import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import { summarizeTuiError } from "./fault.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
@@ -17,6 +18,35 @@ const MIN_REASON_COLS = 16;
 const MAX_PANEL_ROWS = 9;
 /** 聚焦日志在窄窗口折叠、状态条丢掉任务名，只留对话对象与计数。 */
 const NARROW_COLUMNS = 60;
+
+/**
+ * 界面文案的语言来源：真实运行时恒有 `config`（`DEFAULT_CONFIG.language` 默认 `en`）。
+ *
+ * 每帧现读、不缓存：`/steward settings` 改语言后 `runtime.config` 原地刷新，下一帧即生效。
+ */
+function langOf(runtime: Pick<StewardRuntime, "config">): StewardLanguage {
+	return runtime.config.language;
+}
+
+/**
+ * 面板/提示行的常量文案（`zh` 侧与迁移前逐字一致）。
+ *
+ * 与 `roleLabel`/`departmentLabel` 同一口径：可选的 `lang` 入参默认 `zh` 保旧行为，
+ * 真实装配点（`StewardUI`）每帧显式传 `config.language`。
+ */
+const TEXT = {
+	/** 非交互模式下进入 steward 模式的提示。 */
+	needTui: { en: "steward UI requires interactive mode (remove -p)", zh: "steward 界面需要交互模式（去掉 -p）" },
+	escExit: { en: "esc exit", zh: "esc 退出" },
+	escInterrupt: { en: "esc interrupt", zh: "esc 中断" },
+	teamReadFailed: { en: "team data read failed", zh: "团队数据读取失败" },
+	talkingToLabel: { en: "talking to ", zh: "对话对象 " },
+	reasonPrefix: { en: " · reason: ", zh: " · 原因: " },
+	switchBackBoss: { en: "/steward switch boss back to boss", zh: "/steward switch boss 回到 boss" },
+	bossPlan: { en: "boss plan", zh: "boss 计划" },
+	bossDirect: { en: "Boss direct", zh: "boss 直属" },
+	thinking: { en: "… thinking (no output yet)", zh: "… 正在思考（还没有输出）" },
+} as const satisfies Record<string, BilingualText>;
 
 /**
  * 两次手动重绘的最小间隔（毫秒）。
@@ -278,7 +308,7 @@ export class StewardUI {
 		const ctx = this.getCtx();
 		if (!ctx) return;
 		if (ctx.mode !== "tui") {
-			ctx.ui.notify("steward 界面需要交互模式（去掉 -p）", "warning");
+			ctx.ui.notify(pickLang(langOf(this.runtime), TEXT.needTui), "warning");
 			return;
 		}
 
@@ -291,7 +321,7 @@ export class StewardUI {
 			this.editor = new StewardEditor(tui, theme, keybindings, {
 				escape,
 				themeOf,
-				prompt: () => focusPrompt(this.runtime),
+				prompt: () => focusPrompt(this.runtime, langOf(this.runtime)),
 			});
 			return this.editor;
 		});
@@ -301,11 +331,17 @@ export class StewardUI {
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(this.runtime, theme, () => {
-					// 面板每帧都会调它：stale ctx 上抛出的异常会直接炸掉渲染。
-					const ctx = this.getCtx();
-					return ctx ? this.safeBossBusy(ctx) : false;
-				});
+				return new StewardPanel(
+					this.runtime,
+					theme,
+					() => {
+						// 面板每帧都会调它：stale ctx 上抛出的异常会直接炸掉渲染。
+						const ctx = this.getCtx();
+						return ctx ? this.safeBossBusy(ctx) : false;
+					},
+					// 语言同理每帧现读：切语言后不必重建面板。
+					() => langOf(this.runtime),
+				);
 			},
 			{ placement: "aboveEditor" },
 		);
@@ -319,15 +355,24 @@ export class StewardUI {
  * pi-tui 的定时渲染链，宿主会直接退出。所以这里自己兜：读失败也照样说出「说给谁」，
  * 另起一栏提示团队数据坏了；文件修好后下一次渲染自动回到正常文案。
  */
-export function focusPrompt(runtime: Pick<StewardRuntime, "focus" | "lines">): string | undefined {
+export function focusPrompt(
+	runtime: Pick<StewardRuntime, "focus" | "lines">,
+	lang: StewardLanguage = "zh",
+): string | undefined {
 	const focus = runtime.focus;
 	if (!focus) return undefined;
 	try {
 		const row = runtime.lines().find((r) => r.name === focus);
-		return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
+		return pickLang(lang, {
+			en: `▸ Talking to ${row ? row.codename : focus} · /steward switch boss back to boss`,
+			zh: `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`,
+		});
 	} catch {
 		// 读盘失败，但「说给谁」和怎么切回 boss 照旧写出来：数据坏了也不该让用户卡在成员里。
-		return `▸ 正在和 ${focus} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`;
+		return pickLang(lang, {
+			en: `▸ Talking to ${focus} · team data read failed · /steward switch boss back to boss`,
+			zh: `▸ 正在和 ${focus} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`,
+		});
 	}
 }
 
@@ -480,11 +525,19 @@ export class StewardPanel implements Component {
 	private readonly theme: Theme;
 	/** boss 这一侧在不在干活：决定状态条右边写「esc 中断」还是「esc 退出」。 */
 	private readonly bossBusy: () => boolean;
+	/** 界面语言：每帧现调，热切换即时生效（不缓存全局语言）。 */
+	private readonly lang: () => StewardLanguage;
 
-	constructor(runtime: StewardRuntime, theme: Theme, bossBusy: () => boolean = () => false) {
+	constructor(
+		runtime: StewardRuntime,
+		theme: Theme,
+		bossBusy: () => boolean = () => false,
+		lang: () => StewardLanguage = () => "zh",
+	) {
 		this.runtime = runtime;
 		this.theme = theme;
 		this.bossBusy = bossBusy;
+		this.lang = lang;
 	}
 
 	private readonly paint = (color: string, text: string, bold = false): string => {
@@ -538,12 +591,13 @@ export class StewardPanel implements Component {
 	 * 让用户知道 TUI 没崩、键还能按；宽度够才把原因摘要接在后面。
 	 */
 	private failureBar(error: unknown, width: number): string {
+		const lang = this.lang();
 		let who = "";
-		let esc = "esc 退出";
+		let esc = pickLang(lang, TEXT.escExit);
 		try {
 			const focus = this.runtime.focus;
 			if (focus) who = focus;
-			esc = this.bossBusy() ? "esc 中断" : "esc 退出";
+			esc = pickLang(lang, this.bossBusy() ? TEXT.escInterrupt : TEXT.escExit);
 		} catch {
 			// 读焦点/忙闲也失败就按 boss + esc 退出画，绝不因为兜底再抛。
 		}
@@ -554,11 +608,11 @@ export class StewardPanel implements Component {
 			["accent", "steward", true],
 			["dim", " · "],
 		];
-		const core: Seg[] = [["warning", "团队数据读取失败", true]];
-		const whoPart: Seg[] = who ? [["dim", " · "], ["muted", `正在和 ${who} 说话`]] : [];
-		const reasonPrefix = " · 原因: ";
+		const core: Seg[] = [["warning", pickLang(lang, TEXT.teamReadFailed), true]];
+		const whoPart: Seg[] = who ? [["dim", " · "], ["muted", pickLang(lang, { en: `talking to ${who}`, zh: `正在和 ${who} 说话` })]] : [];
+		const reasonPrefix = pickLang(lang, TEXT.reasonPrefix);
 		const tail: Seg[] = [
-			["borderMuted", "/steward switch boss 回到 boss"],
+			["borderMuted", pickLang(lang, TEXT.switchBackBoss)],
 			["dim", " · "],
 			["muted", esc],
 			["borderMuted", " ─"],
@@ -575,9 +629,9 @@ export class StewardPanel implements Component {
 		// 先尝试带原因（依次省装饰 → 会话说明），再尝试省原因（依次省装饰 → 会话说明），严格兑现「原因最后才舍」。
 		for (const head of heads) {
 			// 预算先给填充分隔（≥1 列）与其两侧留白（各 1 列）、以及原因前缀的显示宽度
-			// （`原因: ` 里汉字占两列）留出来，剩下的才给原因。
+			// （中文 `原因: ` 里汉字占两列）留出来，剩下的才给原因。
 			const budget = width - segWidth(head) - segWidth(tail) - 3 - segWidth([["muted", reasonPrefix]]);
-			if (budget >= MIN_REASON_COLS) candidates.push([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget)}`], ...tail]);
+			if (budget >= MIN_REASON_COLS) candidates.push([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget, lang)}`], ...tail]);
 		}
 		for (const head of heads) {
 			candidates.push([...head, ...tail]);
@@ -617,6 +671,7 @@ export class StewardPanel implements Component {
 		boxed: boolean,
 	): string {
 		const running = rows.filter((row) => row.state === "running").length;
+		const lang = this.lang();
 		const alerts = rows.filter((row) => row.state === "stuck" || row.state === "dead").length;
 		const counts = bossPlan ? planCounts(bossPlan) : undefined;
 		const who = focused
@@ -639,17 +694,17 @@ export class StewardPanel implements Component {
 			["accent", "steward", true],
 			...teamSegs,
 			["dim", " · "],
-			["muted", "对话对象 "],
+			["muted", pickLang(lang, TEXT.talkingToLabel)],
 			[focused ? "success" : "accent", who, true],
 			["dim", " · "],
-			["text", `${rows.length} 人`],
+			["text", pickLang(lang, { en: `${rows.length} members`, zh: `${rows.length} 人` })],
 			["dim", " · "],
-			[running > 0 ? "accent" : "muted", `${running} 运行`],
+			[running > 0 ? "accent" : "muted", pickLang(lang, { en: `${running} running`, zh: `${running} 运行` })],
 		];
 		const taskSegs: Seg[] = task ? [["dim", " · "], ["muted", task]] : [];
 		// 右边那句要跟着行为走：boss 在干活时 esc 是「中断这一轮」，不是「退出」。
-		const escape: Seg[] = [["muted", this.bossBusy() ? "esc 中断" : "esc 退出"]];
-		const alert: Seg[] = alerts > 0 ? [["warning", `⚠ ${alerts} 异常`], ["dim", " · "]] : [];
+		const escape: Seg[] = [["muted", pickLang(lang, this.bossBusy() ? TEXT.escInterrupt : TEXT.escExit)]];
+		const alert: Seg[] = alerts > 0 ? [["warning", pickLang(lang, { en: `⚠ ${alerts} alerts`, zh: `⚠ ${alerts} 异常` })], ["dim", " · "]] : [];
 		// 放不下时按优先级逐级让位：先丢任务名，再丢异常数，最后丢右侧提示，左侧计数始终保留。
 		const candidates: Array<[Seg[], Seg[]]> = [
 			[[...head, ...taskSegs], [...alert, ...escape]],
@@ -670,7 +725,7 @@ export class StewardPanel implements Component {
 		const counts = planCounts(plan);
 		const title: Seg[] = [
 			["borderMuted", GUTTER.top],
-			["accent", "boss 计划", true],
+			["accent", pickLang(this.lang(), TEXT.bossPlan), true],
 			["dim", " · "],
 			["text", `${counts.done}/${counts.total}`],
 			...(plan.note ? ([["dim", " · "], ["muted", plan.note]] as Seg[]) : []),
@@ -689,6 +744,7 @@ export class StewardPanel implements Component {
 	/** 聚焦成员：聚焦头 + 步骤树（如有）+ 固定行数的实时日志。 */
 	private focusBlock(focused: PanelRow, width: number): string[] {
 		const out: string[] = [];
+		const lang = this.lang();
 		const { icon, color } = stateStyle(focused.state);
 		const planTag = focused.planTotal && focused.planTotal > 0 ? ` · ${focused.planDone ?? 0}/${focused.planTotal}` : "";
 		out.push(
@@ -697,7 +753,7 @@ export class StewardPanel implements Component {
 					["borderMuted", GUTTER.top],
 					[color, `${icon} `],
 					["success", focused.codename, true],
-					["muted", ` · ${focused.role}/${focused.department || "boss 直属"} · `],
+					["muted", ` · ${focused.role}/${focused.department || pickLang(lang, TEXT.bossDirect)} · `],
 					[color, focused.state],
 					["muted", planTag],
 				],
@@ -715,11 +771,16 @@ export class StewardPanel implements Component {
 			focused.lastText,
 			FOCUS_WINDOW_ROWS,
 			room,
-			focused.state === "running" ? "… 正在思考（还没有输出）" : undefined,
+			focused.state === "running" ? pickLang(lang, TEXT.thinking) : undefined,
 		);
 		win.lines.forEach((text, index) => {
 			const isLive = win.live && index === win.lines.length - 1;
-			const shown = index === 0 && win.hidden > 0 ? (text ? `↑ ${win.hidden} 行 · ${text}` : `↑ ${win.hidden} 行`) : text;
+			const shown =
+				index === 0 && win.hidden > 0
+					? text
+						? pickLang(lang, { en: `↑ ${win.hidden} lines · ${text}`, zh: `↑ ${win.hidden} 行 · ${text}` })
+						: pickLang(lang, { en: `↑ ${win.hidden} lines`, zh: `↑ ${win.hidden} 行` })
+					: text;
 			// 补位的空行只画竖线：行数固定（防闪），但不留一串尾随空格。
 			if (!shown && !isLive) {
 				out.push(this.paint("borderMuted", GUTTER.side.trimEnd()));

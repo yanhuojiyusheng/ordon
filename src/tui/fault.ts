@@ -1,4 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import { clipDisplay } from "../workflow/status.js";
 import { sanitizeCellText } from "./view/canvas.js";
 
@@ -6,7 +7,7 @@ import { sanitizeCellText } from "./view/canvas.js";
 const MAX_ERROR_COLS = 200;
 
 /** 拿不到任何文本（非字符串、空消息）时的固定兜底文案。 */
-const UNKNOWN_ERROR = "未知错误";
+const UNKNOWN_ERROR: BilingualText = { en: "unknown error", zh: "未知错误" };
 
 /**
  * 把异常消息拆成「首个有效行」：先按换行取首行，再跳过 `at ` 开的堆栈帧。
@@ -27,8 +28,11 @@ function firstLine(text: string): string {
  *
  * TUI 渲染在 pi-tui 的定时回调里执行，任何异常冒出去都会触发宿主 uncaughtException 退出，
  * 因此错误行必须自包含且可展示；同时保留原始 message（含路径）供排障，不做脱敏。
+ *
+ * `lang` 与 `roleLabel`/`departmentLabel` 同口径默认 `zh` 保旧行为：调用方（`view/**`、
+ * `cost/**`）在各自的迁移批次里显式传 `config.language` 后才会切到英文。
  */
-export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS): string {
+export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS, lang: StewardLanguage = "zh"): string {
 	// 非字符串一律走固定文案：`JSON.stringify(undefined)` 得到 undefined，
 	// 对象也可能序列化出多行或直接抛错，都不适合塞进渲染路径。
 	let head = "";
@@ -39,7 +43,7 @@ export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS): str
 	}
 	// 消毒可能把制表符等控制字符换成空格，裁宽前再压一遍空白。
 	head = sanitizeCellText(head).replace(/\s+/g, " ").trim();
-	if (!head) return UNKNOWN_ERROR;
+	if (!head) return pickLang(lang, UNKNOWN_ERROR);
 	// `clipDisplay` 是纯文本宽感知裁剪（自带省略号），不会像 `truncateToWidth` 那样补 ANSI reset。
 	return clipDisplay(head, maxCols);
 }

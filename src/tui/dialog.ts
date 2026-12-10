@@ -5,6 +5,7 @@
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { HireRequest } from "../team/approval.js";
 import { departmentLabel } from "../team/department.js";
 
@@ -50,22 +51,28 @@ export async function hireApprovalDialog(
 	ctx: ExtensionContext,
 	request: HireRequest,
 	signal: AbortSignal,
+	lang: StewardLanguage = "zh",
 ): Promise<boolean | undefined> {
 	if (!ctx.hasUI || signal.aborted) return undefined;
 	const title = [
-		`雇佣审批 · ${request.id}`,
+		pickLang(lang, { en: `Hire approval · ${request.id}`, zh: `雇佣审批 · ${request.id}` }),
 		request.reason,
 		...request.members.map((member) => {
 			const deptNote = member.parentDepartment
-				? `${member.parentDepartment}/${departmentLabel(member)}`
-				: departmentLabel(member);
-			const cloneNote = member.cloneFrom ? ` · 克隆自 ${member.cloneFrom}` : "";
-			return `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${deptNote}${cloneNote}`;
+				? `${member.parentDepartment}/${departmentLabel(member, lang)}`
+				: departmentLabel(member, lang);
+			const cloneNote = member.cloneFrom
+				? pickLang(lang, { en: ` · cloned from ${member.cloneFrom}`, zh: ` · 克隆自 ${member.cloneFrom}` })
+				: "";
+			return pickLang(lang, {
+				en: `${member.codename ?? member.name} (${member.name}) · ${member.role} · ${deptNote}${cloneNote}`,
+				zh: `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${deptNote}${cloneNote}`,
+			});
 		}),
-		"Esc 暂缓 · /steward status 可重新打开",
+		pickLang(lang, { en: "Esc to defer · reopen with /steward status", zh: "Esc 暂缓 · /steward status 可重新打开" }),
 	].join("\n");
-	const approve = "同意雇佣";
-	const refuse = "拒绝雇佣";
+	const approve = pickLang(lang, { en: "Approve hire", zh: "同意雇佣" });
+	const refuse = pickLang(lang, { en: "Refuse hire", zh: "拒绝雇佣" });
 	const decision = await withDialogGuard(() => ctx.ui.select(title, [approve, refuse], { signal }));
 	if (decision === approve) return true;
 	if (decision === refuse) return false;

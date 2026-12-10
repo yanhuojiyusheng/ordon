@@ -97,6 +97,27 @@ it("M9：40 列下面板每一行都不超宽", () => {
 	}
 });
 
+// ---------------------------------------------------------------- 双语：面板两种语言的布局约束
+it("6A：面板 zh 文案逐字不变，en 文案同样不超宽", () => {
+	const { StewardPanel } = uiModule;
+	const rows = [{ codename: "阿岩", name: "w1", role: "worker", department: "", state: "running" }];
+	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
+	const runtime = { lines: () => rows, focus: undefined } as unknown as ConstructorParameters<typeof StewardPanel>[0];
+	const zhPanel = new StewardPanel(runtime, theme, () => false, () => "zh");
+	const enPanel = new StewardPanel(runtime, theme, () => false, () => "en");
+
+	const zh = zhPanel.render(100).join("\n");
+	expect(zh.includes("对话对象 boss") && zh.includes("1 人") && zh.includes("1 运行"), `zh 状态条应逐字保留旧文案：${zh}`).toBeTruthy();
+	const en = enPanel.render(100).join("\n");
+	expect(en.includes("talking to ") && en.includes("1 members") && en.includes("1 running"), `en 状态条应换成英文文案：${en}`).toBeTruthy();
+	// 英文比中文长：窄窗口中只能靠既有的逐级让位，不得把行撑爆。
+	for (const width of [40, 60, 100]) {
+		for (const line of enPanel.render(width)) {
+			expect(visibleWidth(line), `${width} 列 en 状态条超宽（${visibleWidth(line)}）：${line}`).toBeLessThanOrEqual(width);
+		}
+	}
+});
+
 it("M9：编辑器提示行也按宽度裁（窄终端下不再撑出屏幕）", () => {
 	const { displayWidth, clipDisplay } = statusModule;
 	const hint = " ▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
