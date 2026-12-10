@@ -42,10 +42,10 @@ export function nextSortKey(current: CostSortKey): CostSortKey {
 }
 
 /**
- * 解析 `/steward cost` 的子参数：
- * - `--plain` / `-p` / `plain` / `text` → 纯文本通知输出（兼容无窗口 / E2E 文本核对）
- * - `detail` / `--detail` / `-d` → 在窗口中直达 `agents` 页，在 plain 模式下展开详情
- * - `overview` / `agents` / `tools` / `cache` / `turns`（或 `1`..`5`）→ 定位初始标签页
+  * Parse the sub-arguments of `/steward cost`:
+  * - `--plain` / `-p` / `plain` / `text` -> plain-text notify output (works without a window, and for E2E text checks)
+  * - `detail` / `--detail` / `-d` -> jump straight to the `agents` tab in the window, expand details in plain mode
+  * - `overview` / `agents` / `tools` / `cache` / `turns` (or `1`..`5`) -> initial tab
  */
 export function parseCostArgs(restText: string): CostArgResult {
 	const tokens = restText
@@ -88,7 +88,7 @@ export function parseCostArgs(restText: string): CostArgResult {
 	};
 }
 
-/** 为单条流水生成稳定索引键，避免实时刷入新流水时详情弹窗错行。 */
+/** Build a stable index key per row so detail popups do not shift when live rows stream in. */
 export function turnRecordKey(record: TokenTraceRecord): string {
 	return `${record.ts}:${record.agent.name}:${record.kind}:${record.turnIndex ?? -1}:${record.usage.total}`;
 }
@@ -121,7 +121,7 @@ function mergeUsageWithTrace(
 	if (!liveNorm || tr.usage.total >= liveNorm.total) {
 		return { ...tr.usage };
 	}
-	// 运行时间若先于追踪启用，保留更大的实时累计用量，同时附上 trace 里已采到的细项。
+	// If runtime started before tracing was enabled, keep the larger live cumulative usage and still attach the details captured by the trace.
 	return {
 		input: Math.max(liveNorm.input, tr.usage.input),
 		cacheRead: Math.max(liveNorm.cacheRead, tr.usage.cacheRead),
@@ -175,7 +175,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const metricsSummary = summarizeTaskMetrics(input.metrics);
 	const traceSummary = summarizeTokenTrace(input.traces);
 
-	// 按 taskId 去重统计各成员最终成功/失败数，与 summarizeTaskMetrics 口径一致。
+	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics.
 	const dedupTasks = new Map<string, { member: string; status: string }>();
 	for (const m of input.metrics) {
 		dedupTasks.set(m.taskId, { member: m.member, status: m.status });
@@ -230,7 +230,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		);
 	}
 
-	// 已被开除但追踪里留有消耗的历史成员也一并呈现。
+	// Historical members that were fired but still left consumption in the trace are shown too.
 	for (const tr of traceSummary.byAgent) {
 		if (agentMap.has(tr.name)) continue;
 		agentMap.set(
@@ -317,14 +317,14 @@ function makeCostTreePrefixes(ancestorsHasNext: readonly boolean[], isLast: bool
 	return { unicode, ascii };
 }
 
-/** 融合 metrics / taskHistory / inFlightTasks 构建按大目标归因的成本任务树。 */
+/** Merge metrics / taskHistory / inFlightTasks into a cost task tree attributed by top-level goal. */
 export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "tasks" | "taskHistory">): {
 	rows: CostGoalRow[];
 	rootCount: number;
 } {
 	const nodes = new Map<string, GoalDraftNode>();
 
-	// 1) metrics 累计每条任务自身的耗时、Token 与费用。
+	// 1) metrics accumulate each task's own duration, tokens and cost.
 	for (const m of input.metrics) {
 		const prev = nodes.get(m.taskId);
 		if (prev) {
@@ -356,7 +356,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		}
 	}
 
-	// 2) taskHistory 补齐标题、父子血缘、正文与结单摘要。
+	// 2) taskHistory fills in titles, parent/child lineage, body and completion summary.
 	for (const h of input.taskHistory ?? []) {
 		const prev = nodes.get(h.taskId);
 		const title = taskDisplayTitle(h.title, h.text) || h.taskId;
@@ -395,7 +395,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		}
 	}
 
-	// 3) 在途任务覆盖实时态（含 boss 根任务与尚未结单的父/子任务）。
+	// 3) in-flight tasks override live state (including the boss root task and any unclosed parent/child task).
 	for (const t of input.tasks ?? []) {
 		const prev = nodes.get(t.taskId);
 		const title = taskDisplayTitle(t.title, t.text) || t.taskId;
@@ -547,7 +547,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	return { rows, rootCount: roots.length };
 }
 
-/** 渲染纯文本版「按大目标任务树归因」（供 `/steward cost goals --plain` 与 `--plain -d` 使用）。 */
+/** Render the plain-text "cost attributed by top-level goal" tree (used by `/steward cost goals --plain` and `--plain -d`). */
 export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardLanguage = "en"): string[] {
 	if (rows.length === 0) return [];
 	const lines = [pickLang(lang, { en: "Cost by goal (task tree):", zh: "按大目标汇总（任务树）：" })];

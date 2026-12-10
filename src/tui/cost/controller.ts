@@ -16,24 +16,24 @@ import { bi, renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
 
 const LIVE_THROTTLE_MS = 250;
-const ERROR_RETRY_INITIAL_MS = 500; // 读盘失败后的首次自动重试间隔
-const ERROR_RETRY_MAX_MS = 2000; // 持续故障时的重试间隔上限（限频，避免空转读盘）
+const ERROR_RETRY_INITIAL_MS = 500; // first auto-retry delay after a failed read
+const ERROR_RETRY_MAX_MS = 2000; // retry interval cap while the failure persists (rate-limited, so we never busy-loop on disk)
 
 export interface CostHostBridge {
 	getCtx(): ExtensionContext | undefined;
 	getSnapshotInput(): CostSnapshotInput;
 	getViewConfig(): ViewConfig | undefined;
-	/** 当前界面语言（每帧即时读取，热切换即可生效）；缺省按 `en` 渲染。 */
+	/** Active UI language (read every frame so a hot switch take effect immediately); defaults to `en` rendering. */
 	getLanguage?(): StewardLanguage;
 	subscribe?(onChange: () => void): () => void;
 }
 
 /**
- * `/steward cost` 全屏可视化成本分析窗口控制器。
+  * Full-screen `/steward cost` visualization controller.
  *
- * 复用 `StewardViewController` 的 overlay + `registerDialogGuard` 生命周期约定：
- * - 非交互终端返回 `false` 以便命令处理器回退到纯文本成本摘要；
- * - 弹窗期间 `suspend()` 自动让位，`resume()` 自动恢复。
+  * Reuses `StewardViewController`'s overlay + `registerDialogGuard` lifecycle contract:
+  * - returns `false` on non-interactive terminals so the command handler falls back to the plain-text cost summary;
+  * - `suspend()` yields automatically while a dialog is up, and `resume()` restores automatically.
  */
 export class CostOverlayController {
 	private openPromise: Promise<void> | undefined;
@@ -51,12 +51,12 @@ export class CostOverlayController {
 		this.bridge = bridge;
 	}
 
-	/** 窗口是否处于打开或挂起待恢复状态。 */
+	/** Whether the window is open, or parked waiting to resume. */
 	get isOpen(): boolean {
 		return this.active || this.reopenAfterSuspend;
 	}
 
-	/** 打开全屏成本窗口；非交互环境静默返回 `false` 以回退文本输出。 */
+	/** Open the full-screen cost window; returns `false` silently in non-interactive environments so the caller falls back to text output. */
 	open(ctxOverride?: ExtensionContext, initialTab?: CostTab): boolean {
 		const ctx = ctxOverride ?? this.bridge.getCtx();
 		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
@@ -76,14 +76,14 @@ export class CostOverlayController {
 		return true;
 	}
 
-	/** 立即关闭成本窗口并清除挂起恢复标记。 */
+	/** Close the cost window immediately and clear the pending-resume marker. */
 	close(): void {
 		this.reopenAfterSuspend = false;
 		this.pendingTab = undefined;
 		this.closeActive?.();
 	}
 
-	/** 弹窗前临时收起；最外层 `resume()` 时若原本打开则自动恢复。 */
+	/** Temporarily stand down before a dialog; the outermost `resume()` restores the window if it was open. */
 	suspend(): void {
 		this.suspendDepth += 1;
 		if (this.suspendDepth === 1 && this.active) {
@@ -167,7 +167,7 @@ export class CostOverlayComponent implements Component {
 	private disposed = false;
 	private dirty = true;
 	private lastRefreshAt = 0;
-	/** 错误画面自动重试的当前间隔：失败一次翻倍，成功读盘后复位。 */
+	/** Current auto-retry interval for the error screen: doubles per failure and resets after a successful read. */
 	private errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 	private lastHeight = 24;
 
@@ -238,10 +238,10 @@ export class CostOverlayComponent implements Component {
 	}
 
 	/**
-	 * 读取快照；数据源抛错时返回 `undefined` 并记录可读原因。
+	  * Read the snapshot; returns `undefined` and records a readable reason when the data source throws.
 	 *
-	 * 关键：失败时保持 `dirty` 不清，下一帧（或任何重绘触发）会重新读取——冷启动失败也能出错误行，
-	 * 数据修好后自动恢复正常画面；异常不冒到 pi-tui 的定时渲染（宿主 uncaughtException 会退出）。
+	  * Key point: keep `dirty` set on failure so the next frame (or any repaint trigger) reads again — even a cold-start failure can show the error rows,
+	  * the normal screen returns once the data is fixed, and exceptions never escape into pi-tui's scheduled render (the host exits on uncaughtException).
 	 */
 	private ensureSnapshot(): CostSnapshot | undefined {
 		if (this.snapshot && !this.dirty) return this.snapshot;
@@ -249,13 +249,13 @@ export class CostOverlayComponent implements Component {
 			const next = buildCostSnapshot(this.bridge.getSnapshotInput());
 			this.snapshot = next;
 			this.sortedAgents = sortCostAgents(next.agents, this.state.sortKey);
-			// 列表缩短后，下一次移动和 Enter 都从当前可见行开始。
+			// After the list shrinks, the next move and Enter both start from the currently visible row.
 			this.state.cursor = Math.max(0, Math.min(this.state.cursor, this.currentSelectableCount(next) - 1));
 			this.pruneMissingDetail(next);
 			this.loadError = undefined;
 			this.dirty = false;
 			this.lastRefreshAt = Date.now();
-			// 读盘已恢复：重试间隔复位，避免下次偶发失败直接跳到上限。
+			// Disk read recovered: reset the retry interval so a later one-off failure does not jump straight to the cap.
 			this.errorRetryDelay = ERROR_RETRY_INITIAL_MS;
 		} catch (error) {
 			this.snapshot = undefined;
@@ -282,10 +282,10 @@ export class CostOverlayComponent implements Component {
 	}
 
 	/**
-	 * 错误画面的限频自动重试：失败一次把间隔翻倍（上限 ERROR_RETRY_MAX_MS）。
+	  * Rate-limited auto-retry for the error screen: each failure doubles the interval (capped at ERROR_RETRY_MAX_MS).
 	 *
-	 * 无按键、无订阅事件时也能在数据修好后自动恢复；复用 `scheduleRefresh` 的定时器句柄，
-	 * 已经排着刷新帧时不重复挂，`dispose()` 统一撤销。
+	  * Data therefore recovers without any keypress or subscription event; this reuses `scheduleRefresh`'s timer handle,
+	  * never stacks a second one while a refresh frame is already pending, and `dispose()` cancels it uniformly.
 	 */
 	private scheduleErrorRetry(): void {
 		if (this.disposed || this.timer) return;
@@ -327,7 +327,7 @@ export class CostOverlayComponent implements Component {
 
 	private hasCurrentDetail(): boolean {
 		if (!this.state.detailKind) return false;
-		// 实时更新可能在重绘前移除详情目标，按最新快照决定按键和滚轮的去向。
+		// Live updates may drop the detail target before the repaint; route keys and wheel by the latest snapshot.
 		this.ensureSnapshot();
 		if (this.state.detailKind) return true;
 		this.tui.requestRender();
@@ -459,8 +459,8 @@ export class CostOverlayComponent implements Component {
 	}
 
 	/**
-	 * 输入侧按最近可见帧给出的上界钳制滚动偏移：合并重绘前连按 PgDn 不会把超出量存进 state，
-	 * 随后第一下反向键就能生效；上界由下一次渲染继续钳并刷新（鼠标与按键共用此路径）。
+	  * Clamp the scroll offset on the input side using the upper bound from the most recent visible frame: repeated PgDn before a merged repaint never stores the overshoot,
+	  * so the first reverse keypress takes effect; the next render clamps again and refreshes the bound (mouse and keys share this path).
 	 */
 	private clampScroll(delta: number): number {
 		const limit = this.state.scrollLimit ?? Number.POSITIVE_INFINITY;
@@ -487,7 +487,7 @@ export class CostOverlayComponent implements Component {
 	}
 
 	private moveSelection(delta: number): void {
-		// 快照读失败时列表为空：任何移动都转成一次重绘请求，让数据修好后能立即重试。
+		// The list is empty when the snapshot read failed: any move becomes a repaint request so a fixed data source is retried immediately.
 		if (!this.snapshot) {
 			this.tui.requestRender();
 			return;
@@ -514,7 +514,7 @@ export class CostOverlayComponent implements Component {
 	private openSelectedDetail(): void {
 		const snap = this.ensureSnapshot();
 		if (!snap) {
-			// 数据读失败时当前只剩错误画面，Enter 不应打开详情；请求重绘让错误原因保持可见。
+			// A failed read leaves only the error screen: Enter must not open details, so request a repaint to keep the reason visible.
 			this.tui.requestRender();
 			return;
 		}

@@ -95,9 +95,9 @@ export interface CostViewState {
 	detailKind?: "agent" | "turn" | "goal";
 	detailId?: string;
 	detailScroll: number;
-	/** 最近一帧渲染给出的最大列表滚动偏移；输入侧据此钳制，渲染仍会钳并刷新此值。 */
+	/** Max list scroll offset reported by the last rendered frame; the input side clamps against it and rendering clamps again and refreshes it. */
 	scrollLimit?: number;
-	/** 最近一帧渲染给出的最大详情滚动偏移（同上，供输入侧钳制）。 */
+	/** Max detail scroll offset reported by the last rendered frame (same contract, for input-side clamping). */
 	detailScrollLimit?: number;
 	showHelp: boolean;
 }

@@ -43,15 +43,15 @@ function fmtPct(part: number, total: number): string {
 
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-/** `{en, zh}` 字面量的紧凑写法：所有人类可见文案统一经 `pickLang(lang, ...)` 取当前语言。 */
+/** Compact `{en, zh}` literal helper: every human-visible string is resolved through `pickLang(lang, ...)` to the active language. */
 export function bi(en: string, zh: string): BilingualText {
 	return { en, zh };
 }
 
-/** boss 的展示代号：中文沿用「前台」，英文用 `front desk`（成员代号是真实数据，两种语言都不译）。 */
+/** boss display codename: `zh` keeps the Chinese label, `en` shows `front desk` (member codenames are real data and are never translated). */
 const BOSS_CODENAME = bi("front desk", "前台");
 
-/** 按显示列补齐：`padEnd` 按码点算会把中文当 1 列，这里按 `visibleWidth` 对齐。 */
+/** Pad to display columns: `padEnd` counts code points, so CJK text would count as 1 column; align by `visibleWidth` instead. */
 function padCols(text: string, cols: number): string {
 	const gap = cols - visibleWidth(text);
 	return gap > 0 ? text + " ".repeat(gap) : text;
@@ -64,7 +64,7 @@ export function formatAgentWho(
 	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : `${row.codename}(${row.name})`;
 }
 
-/** 列表/排行展示名：boss 保留代号标注，成员仅展示名字（隐藏英文 ID）。 */
+/** List/ranking display name: boss keeps its codename tag, members show the bare name (English IDs hidden). */
 export function formatAgentLabel(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	lang: StewardLanguage = "en",
@@ -72,7 +72,7 @@ export function formatAgentLabel(
 	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : row.codename || row.name;
 }
 
-/** 按终端显示列安全截断单行文本（先清控制字符，再按字素累计显示列宽）。 */
+/** Safely truncate a single line to terminal display columns (strip control chars first, then accumulate grapheme widths). */
 function clipByWidth(text: string, maxCols: number, ascii: boolean): string {
 	const clean = sanitizeCellText(text).replace(/\r?\n/g, " ");
 	if (maxCols <= 0) return "";
@@ -92,7 +92,7 @@ function clipByWidth(text: string, maxCols: number, ascii: boolean): string {
 	return `${out}${ell}`;
 }
 
-/** 在限宽内优先保留 `(name)` 标识，仅截断过长代号以保持行对齐与 `\S+\(\S+\)` 可识别。 */
+/** Keep the `(name)` tag inside the width limit and truncate only over-long codenames, so rows stay aligned and `\S+\(\S+\)` stays matchable. */
 export function fitAgentWho(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
@@ -118,7 +118,7 @@ export function fitAgentWho(
 	return clipByWidth(full, maxCols, ascii);
 }
 
-/** 在限宽内截断仅含中文代号的列表显示名。 */
+/** Truncate a list display name that only carries a (possibly CJK) codename. */
 export function fitAgentLabel(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
@@ -167,7 +167,7 @@ function formatTriggerKey(key: string, lookup: ReadonlyMap<string, string>): str
 	return `${kind}:${displayMemberRef(from, lookup)}`;
 }
 
-/** 限宽展示模型名：超宽且带 provider 前缀时优先保留具体模型名。 */
+/** Width-limited model name: when over-wide and provider-prefixed, keep the concrete model name. */
 function formatModelText(model: string, maxCols: number, ascii: boolean): string {
 	if (maxCols <= 0) return "";
 	if (visibleWidth(model) <= maxCols) return model;
@@ -176,7 +176,7 @@ function formatModelText(model: string, maxCols: number, ascii: boolean): string
 	return clipByWidth(short, maxCols, ascii);
 }
 
-/** 方括号模型标签：超宽时截断内部名称并始终保留右括号 `]`。 */
+/** Bracket model tag: truncate the inner name when over-wide and always keep the closing `]`. */
 function formatModelTag(model: string, maxCols: number, ascii: boolean): string {
 	if (maxCols < 4) return "";
 	const full = `[${model}]`;
@@ -362,7 +362,7 @@ function renderChrome(
 	const h = canvas.height;
 	const hLine = palette.ascii ? "-" : "─";
 
-	// Row 0: 标题栏与实时全局指标
+	// Row 0: title bar plus live global metrics
 	const title = w >= 54
 		? pickLang(lang, bi(" Steward Cost & Token Analysis ", " Steward 成本与 Token 追踪分析 "))
 		: " Steward Cost ";
@@ -376,7 +376,7 @@ function renderChrome(
 		canvas.drawText(bx, 0, badge, badgeStyle, Math.max(0, w - bx - 1), true, palette.ascii);
 	}
 
-	// Row 1: 5 个标签页切换栏
+	// Row 1: 5-tab switch bar
 	let tx = 1;
 	const compact = w < 66;
 	for (const tab of COST_TABS) {
@@ -398,10 +398,10 @@ function renderChrome(
 		canvas.drawText(w - visibleWidth(traceMark) - 1, 1, traceMark, palette.style("dim"), Math.max(0, w - tx - 1), true, palette.ascii);
 	}
 
-	// Row 2: 分隔线
+	// Row 2: separator
 	canvas.drawHLine(0, 2, w, hLine, palette.style("borderMuted"));
 
-	// Row h - 1: 底部快捷键提示条
+	// Row h - 1: bottom shortcut hint bar
 	const fy = h - 1;
 	let footerText: string;
 	if (state.detailKind) {
@@ -493,7 +493,7 @@ function renderOverviewTab(
 	const { totals, costSplit, bili } = snapshot.traceSummary;
 	const ms = snapshot.metricsSummary;
 
-	// 1. 顶部 KPI 区（宽屏 4 卡片并排，中窄屏紧凑单盒）
+	// 1. Top KPI block (wide screens: 4 cards side by side; narrow screens: one compact box)
 	let curY = top;
 	const kpiH = w >= 88 && bodyH >= 14 ? 4 : bodyH >= 13 ? 3 : 2;
 	if (w >= 88 && kpiH === 4) {
@@ -582,7 +582,7 @@ function renderOverviewTab(
 	const remH = top + bodyH - curY;
 	if (remH < 4) return;
 
-	// 2. 下半区：左栏「Token 结构与钱花在哪」，右栏「成员用量排行」（窄屏上下堆叠，确保成员行 E2E 正则完整）
+	// 2. Lower half: left column is the token mix and where the money goes, right column is the member usage ranking (stacked vertically on narrow screens so the member-row E2E regex stays intact)
 	const sideBySide = w >= 100 && remH >= 8;
 	const splitRect = sideBySide
 		? { x: 0, y: curY, w: Math.floor(w * 0.48), h: remH }
@@ -591,7 +591,7 @@ function renderOverviewTab(
 		? { x: splitRect.w, y: curY, w: w - splitRect.w, h: remH }
 		: { x: 0, y: curY + splitRect.h, w, h: remH - splitRect.h };
 
-	// 左/上：Token 结构条 + 费用拆分
+	// Left/top: token mix bar + cost split
 	const leftInner = drawBoxSection(canvas, splitRect.x, splitRect.y, splitRect.w, splitRect.h, pickLang(lang, bi("Token composition & cost split", "Token 构成与花费拆解")), palette);
 	if (leftInner.ih >= 1 && leftInner.iw > 6) {
 		const u = snapshot.totalUsage;
@@ -641,7 +641,7 @@ function renderOverviewTab(
 					{ label: pickLang(lang, bi("Pi compaction", "Pi压缩")), cost: costSplit.piCompact.cost, count: costSplit.piCompact.count, style: palette.style("accent") },
 					{ label: pickLang(lang, bi("Tool sidepath", "工具旁路")), cost: costSplit.toolAndSideUsage.cost, count: costSplit.toolAndSideUsage.count, style: palette.style("muted") },
 				];
-				// 标签列宽按 `visibleWidth` 标定：中文恰好 10 列（保持原排版），英文长标签自动撑开，不与进度条抢位。
+				// Tab column width is calibrated by `visibleWidth`: CJK labels take exactly 10 columns (keeping the original layout) while long English labels expand instead of stealing space from the progress bar.
 				const labelW = Math.max(10, ...splitRows.map((item) => visibleWidth(`${item.label} `)));
 				const denom = Math.max(totals.cost, 0.000001);
 				for (const item of splitRows) {
@@ -663,7 +663,7 @@ function renderOverviewTab(
 		}
 	}
 
-	// 右/下：成员用量与费用榜（保持 `${who} ${total} tok` 兼容 E2E 正则 `r"\S+\(\S+\)\s+\d+ tok"`）
+	// Right/bottom: member usage and cost ranking (keeps `${who} ${total} tok` compatible with the E2E regex `r"\S+\(\S+\)\s+\d+ tok"`)
 	if (membersRect.h >= 3) {
 		const memInner = drawBoxSection(
 			canvas,
@@ -703,7 +703,7 @@ function renderOverviewTab(
 		let whoW = Math.min(avail, Math.min(20, naturalWhoW));
 		if (hasModels && avail >= 26) {
 			whoW = Math.min(16, naturalWhoW);
-			// 不再把模型标签硬截在 20 列，宽屏下尽量完整展示 `[provider/model]`。
+			// No longer hard-truncate the model tag at 20 columns; show the full `[provider/model]` on wide screens.
 			modelW = Math.max(0, avail - whoW - 2);
 		} else {
 			whoW = Math.min(avail, Math.max(12, Math.min(20, naturalWhoW)));
@@ -729,7 +729,7 @@ function renderOverviewTab(
 				false,
 				palette.ascii,
 			);
-			// 保持 `阿岩  1100 tok` / `boss(前台)  2200 tok` 列齐且进度条永不丢失。
+			// Keep `member  1100 tok` / `boss(tag)  2200 tok` columns aligned so the progress bar never disappears.
 			drawRightText(canvas, tokX, ry, tokW, tokTexts[i]!, palette.style("text"), palette.ascii);
 			if (showCost) {
 				drawRightText(canvas, costX, ry, costW, costTexts[i]!, palette.style("muted"), palette.ascii);
@@ -816,8 +816,8 @@ function renderAgentsTab(
 			cost: bi("Cost", "费用"),
 		};
 		/**
-		 * 列布局：列宽 = max(基准宽, 表头 `visibleWidth`)，相邻列留 1 空格；`$0.4200` 金额列最小 8 列（7 列正好装下）。
-		 * 基准宽沿用中文表头标定值，英文长表头（如 `In-miss`）自动撑开，绝不半行截断。
+		  * Column layout: width = max(base width, header `visibleWidth`), 1 space between columns; the `$0.4200` amount column needs at least 8 columns (7 just barely fits).
+		  * Base widths follow the CJK header calibration; long English headers (e.g. `In-miss`) expand automatically and are never half-truncated.
 		 */
 		const layout = (
 			base: ReadonlyArray<{ w: number; label: BilingualText }>,
@@ -859,8 +859,8 @@ function renderAgentsTab(
 			{ w: 9, label: header.totalTok },
 			{ w: 6, label: header.hit },
 		];
-		// 档位门槛按列宽标定：宽屏行「费用」列起点（中文表头 97）+ 金额最小 8 列；96～104 一律落 mid 档完整显示金额
-		// （此前硬编码 ≥96 会让费用列整列消失或被截成 `$0…`）。
+		// Tier thresholds are calibrated by column width: the wide-row `Cost` column starts at 97 (CJK header) plus the 8-column amount minimum; 96..104 all render the full amount in the mid tier
+		// (an earlier hardcoded >=96 made the whole cost column disappear or clip to `$0...`).
 		const WIDE_MIN_INNER_W = (() => {
 			let x = inner.ix + 2;
 			for (const spec of wideBase(18)) x += Math.max(spec.w, visibleWidth(pickLang(lang, spec.label))) + 1;
@@ -868,7 +868,7 @@ function renderAgentsTab(
 		})();
 		const wide = inner.iw >= WIDE_MIN_INNER_W;
 		const mid = inner.iw >= 70;
-		// 宽屏富余宽度优先分配给「模型」列，避免 140+ 列时模型名仍被硬截在 18 列而费用列大片留白。
+		// Spare wide-screen width goes to the `Model` column first, so model names are not stuck at 18 columns while the cost column is left half-empty at 140+ columns.
 		const wideModelW = wide ? 18 + Math.max(0, Math.min(28, inner.iw - (WIDE_MIN_INNER_W + 1))) : 18;
 		const cols = wide ? layout(wideBase(wideModelW), 8) : mid ? layout(midBase, 8) : layout(narrowBase, 7);
 		for (const col of cols) {
@@ -1063,7 +1063,7 @@ function renderToolsTab(
 		return;
 	}
 
-	// 窄屏按列表整合在一个可滚动容器里
+	// Narrow screens merge everything into one scrollable container
 	const inner = drawBoxSection(canvas, 0, top, w, bodyH, pickLang(lang, bi("Top tools / comm edges / trigger sources", "热门工具 / 沟通边 / 唤醒来源")), palette);
 	const lines: Array<{ text: string; style: CellStyle }> = [];
 	lines.push({ text: pickLang(lang, bi(`── Tool cost Top (${byTool.length}) ──`, `── 工具消耗 Top (${byTool.length}) ──`)), style: palette.style("accent", { bold: true }) });
@@ -1705,7 +1705,7 @@ function renderModalLines(
 		const text = lines[clamped + i]!;
 		canvas.drawText(mx + 2, my + 1 + i, text, palette.style("text"), innerW, true, palette.ascii);
 	}
-	// 返回钳回的偏移与上限，供调用方回写 state：输入侧按上限钳制，渲染侧不丢副本。
+	// Return the clamped offset and its cap so callers can write back to state: the input side clamps to the cap and rendering keeps no copy.
 	return { offset: clamped, max: maxOffset };
 }
 
