@@ -12,20 +12,20 @@ import {
 } from "./request.ts";
 
 const basePersonFields = {
-	name: Type.String({ description: "稳定 id" }),
-	codename: Type.Optional(Type.String({ description: "人名，不能是岗位名" })),
-	persona: Type.Optional(Type.String({ description: "可选：成员专属性格、风格或专长描述" })),
-	model: Type.Optional(Type.String({ description: "可选：该成员专属模型（如 provider/modelId），覆盖角色默认" })),
-	thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "可选：该成员专属思考强度" })),
+	name: Type.String({ description: "Stable id" }),
+	codename: Type.Optional(Type.String({ description: "Person name; cannot be a job title" })),
+	persona: Type.Optional(Type.String({ description: "Optional: personality, style or expertise specific to this member" })),
+	model: Type.Optional(Type.String({ description: "Optional: member-specific model (e.g. provider/modelId) overriding the role default" })),
+	thinkingLevel: Type.Optional(Type.Enum([...THINKING_LEVELS], { description: "Optional: member-specific thinking level" })),
 	cloneFrom: Type.Optional(
 		Type.String({
 			description:
-				'可选：克隆自己（"self"）或本部门/直属下辖子部门在岗成员（name/codename）的只读调研与近期结论（剔除用户消息、思考、注入块与管理/非只读工具历史，超 50k token 自动经 Pi 压缩）',
+				'Optional: clone the read-only research and recent conclusions of yourself ("self") or a serving member of your department or its direct sub-departments (name/codename); user messages, thinking, injected blocks and management or non-read-only tool history are stripped, and content over 50k tokens is compacted by Pi automatically',
 		}),
 	),
 	cloneFocus: Type.Optional(
 		Type.String({
-			description: "可选：配合 cloneFrom 使用，超 50k token 触发 Pi 压缩时的聚焦方向提示（≤300 字）",
+			description: "Optional: used with cloneFrom; focus hint (≤300 characters) when the clone exceeds 50k tokens and triggers Pi compaction",
 		}),
 	),
 };
@@ -35,23 +35,23 @@ const staffSchema = Type.Object({
 	role: Type.Optional(
 		Type.Enum(["worker", "reviewer", "planner"], {
 			description:
-				"默认 worker。写代码与改测试用 worker；纯只读审查、复现与独立复核必须用 reviewer（避免触发写门禁与空隔离目录）；复杂方案设计用 planner",
+				"Defaults to worker. Use worker to write code and change tests; pure read-only review, reproduction and independent re-checks must use reviewer (avoids tripping write gates and empty isolation dirs); complex design work uses planner",
 		}),
 	),
 });
 
 const subDepartmentSchema = Type.Object({
 	name: Type.String({
-		description: "常驻职能子部门名（自动挂在本部门下，如 前端部 / 移动端部；严禁用代码目录或技术名词）",
+		description: "Standing function sub-department name (attached under your department automatically, e.g. frontend / mobile; never use a code directory or technical term)",
 	}),
 	manager: Type.Optional(
 		Type.Object(basePersonFields, {
-			description: "该子部门部长（自动设为 role: manager；新建子部门必填，向已有直属子部门补员可省略）",
+			description: "Manager of this sub-department (automatically set to role: manager; required for a new sub-department, optional when adding members to an existing direct sub-department)",
 		}),
 	),
 	members: Type.Optional(
 		Type.Array(staffSchema, {
-			description: "可选：该子部门下属普通成员（worker/reviewer/planner；部长请填在 manager 字段）",
+			description: "Optional: ordinary members of this sub-department (worker/reviewer/planner; put the manager in the manager field)",
 		}),
 	),
 });
@@ -60,12 +60,12 @@ const parameters = Type.Object({
 	departments: Type.Optional(
 		Type.Array(subDepartmentSchema, {
 			description:
-				"可选：在本部门下按职能直接创建或扩编直属子部门（受 maxDepartmentDepth 限制，一次完成建子部、配子部长与组员）",
+				"Optional: create or extend direct sub-departments of your department by function (bounded by maxDepartmentDepth), setting up the sub-department, its manager and its members in one call",
 		}),
 	),
 	members: Type.Optional(
 		Type.Array(staffSchema, {
-			description: "可选：直接为本部门招募直属成员（worker/reviewer/planner）；可与 departments 同批混用",
+			description: "Optional: hire direct members for your department (worker/reviewer/planner); may be mixed with departments in one call",
 		}),
 	),
 });
@@ -123,8 +123,8 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"为本部门批量招人（members 招本部门直属 worker/reviewer/planner），或通过 departments 在本部门下直接新建/扩编直属子部门（一次配齐子部门部长与组员，受 maxDepartmentDepth 限制）。优先复用本部门已有空闲成员；遇角色缺口、独立子任务可并行加速但空闲 worker 不足、或跨子模块需隔离上下文时，应主动补员。全队招完少于 10 人免审直接入册；满 10 人后单批达到全队 30%（向上取整，如 10 人时一次招 3 人及以上）才需审批。",
-		promptSnippet: "为本部门批量招人，或通过 departments 一次新建/扩编直属子部门（支持 cloneFrom 克隆）。",
+			"Hire in bulk for your department (members hires direct worker/reviewer/planner), or create or extend direct sub-departments under your department via departments (sub-department manager and members in one call, bounded by maxDepartmentDepth). Reuse existing idle members of your department first; when there is a role gap, independent subtasks could run in parallel but idle workers are short, or cross-module work needs isolated context, actively hire. Hiring that keeps the whole team under 10 members needs no approval and joins the roster directly; once the team has 10 or more, a single batch reaching 30% of the whole team (rounded up, e.g. 3 or more at 10 members) requires approval.",
+		promptSnippet: "Hire in bulk for your department, or create or extend direct sub-departments in one call via departments (supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params) {
 			const flattened = flattenMemberHireParams(params);

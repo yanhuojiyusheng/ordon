@@ -5,12 +5,12 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 const parameters = Type.Object({
 	content: Type.Optional(
 		Type.String({
-			description: "要写入本部门看板的 markdown（传空串会清空本部门看板）；不传则只读返回看板内容",
+			description: "Markdown to write into your department board (an empty string clears the board); omit it to only read the board content",
 		}),
 	),
 	department: Type.Optional(
 		Type.String({
-			description: "可选：仅用于只读查看直属子部门看板（留空表示本部门看板）；传 department 时不得同时传 content 改写他人看板",
+			description: "Optional: read-only view of a direct sub-department board (leave empty for your own board); when department is passed you must not also pass content",
 		}),
 	),
 });
@@ -22,13 +22,14 @@ export function createMemberBoardTool(
 	callHost?: CallHostRpc,
 ) {
 	const deptLabel = department ? `「${department}」部门` : "本部门";
+	const deptLabelEn = department ? `the "${department}" department` : "this department";
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "board",
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`${deptLabel}看板工具：维护本部门的拆解目标、接口约定与禁区（不堆历史流水账）。写入后自动同步给本部门成员（本级全文，立即生效）与直属子部门（标题大纲，保缓存）。不传 content 返回当前看板；传 department 可只读查看直属子部门看板。`,
-		promptSnippet: "读写本部门看板，或只读查看直属子部门看板。",
+			`${deptLabelEn} board tool: maintain this department's breakdown goals, interface contracts and boundaries (no running history log). Writes sync immediately to the department members (full text, effective at once) and to direct sub-departments (heading outline only, keeps prompt cache). Omit content to read the current board; pass department for a read-only view of a direct sub-department board.`,
+		promptSnippet: "Read or write your department board, or read a direct sub-department board (read-only).",
 		parameters,
 		async execute(_id, params) {
 			const targetDept = params.department?.trim();

@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), { description: "要暂离（开除）的本部门普通成员名" }),
+	names: Type.Array(Type.String(), { description: "Names of ordinary members of your department to suspend (fire)" }),
 });
 
 export function createFireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -12,7 +12,7 @@ export function createFireTool(generation: number, emit: EmitMemberEvent, callHo
 		label: "Fire",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "暂离（开除）本部门的普通成员（用成员名，可一次多个）：立即停活并归档现场，30 分钟内可由 boss 召回；同名重招将开启新代次会话。",
+		description: "Suspend (fire) ordinary members of your department (by member name, several at once): stops them immediately and archives their workspace; boss can recall them within 30 minutes; re-hiring the same name opens a new generation session.",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("fire");

@@ -4,18 +4,18 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
-		description: "create 在本部门下建立直属子部门（从本部门直属非部长成员中任命子部长，可顺带调入同级成员）；move 在本部门与直属子部门之间调动非部长成员；lead 更换/补任直属子部门部长；dissolve 解散已无在岗成员与子部门的空壳直属子部门",
+		description: "create creates a direct sub-department under your department (appointing its manager from the department's non-manager direct members, optionally moving peer members in); move moves non-manager members between your department and its direct sub-departments; lead replaces or fills the manager of a direct sub-department; dissolve dissolves an empty-shell direct sub-department that has no serving members or sub-departments",
 	}),
 	name: Type.Optional(
 		Type.String({
-			description: "新建直属子部门名称（create 必填，≤24 字符）。用职能名（如「前端组」「质量组」），严禁用代码目录或技术名词",
+			description: "Name of the new direct sub-department (required for create, ≤24 characters). Use a function name (e.g. frontend team, quality team); never use a code directory or technical term",
 		}),
 	),
-	department: Type.Optional(Type.String({ description: "目标部门名称（move / lead / dissolve 必填，限本部门或直属子部门）" })),
-	manager: Type.Optional(Type.String({ description: "子部门部长成员名或代号（create / lead 必填）" })),
+	department: Type.Optional(Type.String({ description: "Target department name (required for move / lead / dissolve; limited to your department or its direct sub-departments)" })),
+	manager: Type.Optional(Type.String({ description: "Member name or codename of the sub-department manager (required for create / lead)" })),
 	members: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "要调动的现有非部长成员名或代号列表（move 必填；create 可选）",
+			description: "Names or codenames of existing non-manager members to move (required for move; optional for create)",
 		}),
 	),
 });
@@ -27,8 +27,8 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"部门主管专用的子部门组织调整工具：在本部门下建直属子部门（create，受最大层级上限约束）、在本部门与直属子部门间调动成员（move）、任免直属子部门部长（lead）、解散空壳直属子部门（dissolve）。调整后自动刷新受影响成员的编制与汇报链并静默通知；建子部门或调入子部门时，你派给调入成员的未结单工单会自动移交子部长收口。",
-		promptSnippet: "建直属子部门、调动成员、任免子部长或解散空壳子部门（create/move/lead/dissolve）。",
+			"Sub-department organization tool for department managers: create a direct sub-department under your department (create, bounded by the max depth limit), move members between your department and its direct sub-departments (move), appoint or replace a direct sub-department manager (lead), dissolve empty-shell direct sub-departments (dissolve). After the change the affected members' roster entries and reporting chains refresh automatically with a silent notice; when creating or filling a sub-department, unfinished tasks you assigned to moved-in members hand over to the sub-department manager automatically.",
+		promptSnippet: "Create direct sub-departments, move members, appoint sub-managers or dissolve empty-shell sub-departments (create/move/lead/dissolve).",
 		parameters,
 		async execute(_id, params) {
 			const action = params.action;
