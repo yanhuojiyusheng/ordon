@@ -4,10 +4,10 @@ import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.t
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "[必填] 要打回返工的任务编号（仅限你自己派出的任务）" }),
+	taskId: Type.String({ minLength: 1, description: "Required: task number to send back for rework (only tasks you assigned yourself)" }),
 	text: Type.String({
 		minLength: 1,
-		description: `[必填] 本轮增量修改要求或验收缺口（限 ${REWORK_MAX_CHARS} 字内，写清问题点、file:line 与回归判据；禁贴完整原始日志）`,
+		description: `Required: this round's incremental change requirements or acceptance gaps (within ${REWORK_MAX_CHARS} characters; name the problem, file:line and regression criteria; do not paste full raw logs)`,
 	}),
 });
 
@@ -18,8 +18,8 @@ export function createMemberReworkTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			`显式打回你自己派出的任务返工：将待验收工单重新激活、持久化最新返工要求至对方 [TASKS]、重挂原隔离 worktree 并入队执行（限 ${REWORK_MAX_CHARS} 字内）。对方空闲时立即重激活为 active；同一成员已有回合在跑时先落 queued 排队，轮到并切回原 worktree 后才执行。若仅需在验收前核实事实而不重跑，请用 talk；若需求契约变化请用 update_task。`,
-		promptSnippet: `打回你派出的 taskId 返工并重挂原 worktree（限 ${REWORK_MAX_CHARS} 字，持久化进对方 [TASKS]）。`,
+			`Explicitly send a task you assigned yourself back for rework: reactivate the pending-review ticket, persist the latest rework requirements into the recipient's [TASKS], reattach the original isolated worktree and queue it for execution (within ${REWORK_MAX_CHARS} characters). An idle recipient is reactivated to active immediately; when that member already has a turn running, the task is queued first and only executes once its turn comes and the original worktree is switched back. Use talk when you only need to verify facts before acceptance without rerunning, and update_task when the task contract changes.`,
+		promptSnippet: `Send an assigned taskId back for rework and reattach its original worktree (within ${REWORK_MAX_CHARS} characters, persisted into the recipient's [TASKS]).`,
 		parameters,
 		async execute(_id, params) {
 			const taskId = String(params.taskId ?? "").trim();

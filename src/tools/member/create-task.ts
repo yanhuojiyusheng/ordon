@@ -3,39 +3,39 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ description: "[必填] 接收人（name 或 codename）：仅限本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）" }),
+	target: Type.String({ description: "Required: recipient (name or codename) — only your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers)" }),
 	title: Type.Optional(
 		Type.String({
-			description: "[选填] ≤20 字的简短任务标题（便于任务树、等待树、统计与下级查看上级任务；省略时自动从 goal 提炼）",
+			description: "Optional: short task title of ≤20 characters (for the task tree, wait tree, stats and superior views of subordinate tasks; when omitted it is distilled from goal automatically)",
 		}),
 	),
 	goal: Type.String({
 		minLength: 1,
-		description: "[必填] 仅写本次要达成的目标、增量修改点或核查点（禁写背景、边界、测试命令与大段具体代码实现）",
+		description: "Required: only the goal, incremental change points or checks for this round (no background, boundaries, test commands or large chunks of concrete code)",
 	}),
 	parentTaskId: Type.Optional(
 		Type.String({
-			description: "[选填] 上级任务 taskId。省略时仅在你名下恰好 1 条活跃父任务（无活跃时仅 1 条排队）时自动挂载；多个候选会拒绝，必须显式指定。",
+			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[选填] 入口文件、file:line 或 worktree 路径" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "[Optional: entry files, file:line or worktree paths]" })),
 	context: Type.Optional(
 		Type.String({
-			description: "[选填] 仅补充接收人尚不知道的前置事实（已在 [BOARD]/[FACTS] 或该成员历史对话中的信息留空）",
+			description: "Optional: only facts the recipient does not know yet (leave empty for anything already in [BOARD]/[FACTS] or in that member's conversation history)",
 		}),
 	),
 	boundaries: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 禁改范围与必须守住的边界条件（短词条列表）；简单任务留空",
+			description: "Optional: forbidden areas and boundary conditions to hold (short item list); leave empty for simple tasks",
 		}),
 	),
-	verify: Type.Optional(Type.String({ description: "[选填] 验收命令或判据；纯查询/总结留空" })),
+	verify: Type.Optional(Type.String({ description: "Optional: acceptance command or criterion; leave empty for pure lookups/summaries" })),
 	isolate: Type.Optional(
-		Type.Boolean({ description: "[选填] 并行写隔离（设为 true 时为写任务强制分配独立 git worktree；与 readOnly: true 互斥）" }),
+		Type.Boolean({ description: "Optional: isolate parallel writes (true forces a dedicated git worktree for write tasks; mutually exclusive with readOnly: true)" }),
 	),
 	readOnly: Type.Optional(
 		Type.Boolean({
-			description: "[选填] 只读分析单（设为 true 时跳过子部门/并行 worktree 隔离与主写锁，运行期仅放行读仓库与写入 .pi/steward/tmp/；与 isolate: true 互斥）",
+			description: "Optional: read-only analysis task (true skips sub-department/parallel worktree isolation and the main write lock; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
 });
@@ -46,8 +46,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"给本部门直属下属（含直接子部门部长）或同级成员（同父级直属成员与兄弟部长）创建任务（生成 taskId 写入对方 [TASKS]）。禁派给 boss 或跨级/跨分支外部门普通成员。",
-		promptSnippet: "向本部门直属下属或同级成员（同父级直属成员与兄弟部长）下派任务契约。",
+			"Create a task for your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers); a new taskId is written into the recipient's [TASKS]. Never assign to boss, nor across levels or branches to ordinary members of other departments.",
+		promptSnippet: "Assign a task contract to a direct subordinate or a peer member (same-parent direct reports and sibling managers) of this department.",
 		parameters,
 		async execute(_id, params) {
 			const requestId = nextRequestId("create_task");

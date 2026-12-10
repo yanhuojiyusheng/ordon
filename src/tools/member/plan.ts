@@ -17,7 +17,7 @@ const stepSchema = Type.Object({
 	title: Type.String({
 		minLength: 1,
 		maxLength: PLAN_STEP_TITLE_MAX_CHARS,
-		description: `[必填] 单步简短动宾短句（≤ ${PLAN_STEP_TITLE_MAX_CHARS} 字，勿写序号、代码与长命令）`,
+		description: `Required: one short verb-object phrase for the step (≤ ${PLAN_STEP_TITLE_MAX_CHARS} characters; no numbers, code or long commands)`,
 	}),
 	status: Type.Union(
 		[
@@ -27,7 +27,7 @@ const stepSchema = Type.Object({
 			Type.Literal("completed"),
 		],
 		{
-			description: "[必填] 步骤状态：pending / in_progress（最多 1 项）/ done",
+			description: "Required: step status: pending / in_progress (at most 1) / done",
 		},
 	),
 });
@@ -35,13 +35,13 @@ const stepSchema = Type.Object({
 const noteSchema = Type.Optional(
 	Type.String({
 		maxLength: PLAN_NOTE_MAX_CHARS,
-		description: `[选填] 仅在调整计划结构或发现关键新事实时用一句话说明原因（≤ ${PLAN_NOTE_MAX_CHARS} 字，禁换行）；常规勾选步骤时留空`,
+		description: `Optional: a one-line reason only when restructuring the plan or finding a key new fact (≤ ${PLAN_NOTE_MAX_CHARS} characters, no line breaks); leave empty when just ticking steps`,
 	}),
 );
 
 const stepsArraySchema = Type.Array(stepSchema, {
 	maxItems: PLAN_MAX_STEPS,
-	description: `[必填] ${PLAN_MIN_STEPS}～${PLAN_MAX_STEPS} 步全量覆盖列表（传 [] 清空）；保留已 done 步骤，琐碎或单步任务严禁调用`,
+	description: `Required: a full-coverage list of ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps ([] clears it); keep steps already done, and never call this for trivial or single-step tasks`,
 });
 
 const singleTaskParameters = Type.Object({
@@ -53,7 +53,7 @@ const multiTaskParameters = Type.Object({
 	note: noteSchema,
 	taskId: Type.Optional(
 		Type.String({
-			description: "[选填] 同时持有多条活跃任务时显式指定目标 taskId；单活跃工单省略即可",
+			description: "Optional: explicitly name the target taskId when you hold several active tasks; omit it for a single active ticket",
 		}),
 	),
 	steps: stepsArraySchema,
@@ -85,8 +85,8 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"为当前激活任务维护 2～8 步三态个人清单（全量覆盖、零弹窗、不重锚状态块）。1～2 步或琐碎任务禁调；请在 report(done) 交卷之前更新完成，交卷后无需再调 plan。",
-		promptSnippet: "为当前激活任务维护 2～8 步三态清单（1～2 步禁调，交卷前更新，不重锚状态块）。",
+			"Maintain a 2-8 step three-state personal checklist for the currently active task (full coverage, no dialogs, no status-block re-anchor). Never call this for 1-2 steps or trivial tasks; update it to done before report(done) submission, after which no further plan call is needed.",
+		promptSnippet: "Maintain a 2-8 step three-state checklist for the currently active task (never for 1-2 steps, update before submitting, no status-block re-anchor).",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			const checked = validatePlanInput(params);

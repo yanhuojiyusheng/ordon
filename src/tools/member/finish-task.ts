@@ -4,21 +4,21 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
-		Type.String({ description: "单条结单时的任务编号（仅限你自己 create_task 派出或接管的任务）" }),
+		Type.String({ description: "Task number when finishing a single task (only tasks you assigned via create_task or took over)" }),
 	),
 	taskIds: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "批量结单的任务编号列表（一次结清多条你派出或接管的待验收任务，内部自动按子单优先于父单顺序执行）",
+			description: "List of task numbers to finish as a batch (clears several pending-review tasks you assigned or took over in one call; internally child tasks run before their parents)",
 		}),
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "结单状态：done（默认，验收通过）或 cancelled（取消作废；批量时作用于本次全部任务）",
+			description: "Finish state: done (default, accepted) or cancelled (voided; in a batch it applies to every task in this call)",
 		}),
 	),
 	summary: Type.Optional(
 		Type.String({
-			description: "[选填] 仅在 outcome=\"cancelled\" 时说明取消原因；常规 done 验收自动归档下属报告，请留空",
+			description: "Optional: explain the cancellation reason only when outcome=\"cancelled\"; a regular done acceptance archives subordinate reports automatically, so leave it empty",
 		}),
 	),
 });
@@ -30,8 +30,8 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"验收并正式结单一条或多条你派出/接管的任务（单条传 taskId，多条传 taskIds 一次批量结清）。结单后会落盘报告、从对方状态块 [TASKS] 删除该任务并重锚最新状态块。",
-		promptSnippet: "验收结单或取消单条（taskId）或多条（taskIds）你本人派出/接管的任务。",
+			"Accept and formally finish one or more tasks you assigned or took over (pass taskId for one, or taskIds to finish several at once). Finishing writes the report to disk, deletes the task from the recipient's [TASKS] status block and re-anchors the latest status block.",
+		promptSnippet: "Accept and finish, or cancel, a single task (taskId) or several tasks (taskIds) you assigned or took over.",
 		parameters,
 		async execute(_id, params) {
 			const ids: string[] = [];

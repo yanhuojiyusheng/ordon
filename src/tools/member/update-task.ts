@@ -3,36 +3,36 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "[必填] 你派出的未结单 taskId" }),
+	taskId: Type.String({ minLength: 1, description: "Required: an unfinished taskId you assigned" }),
 	title: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的 ≤20 字简短任务标题（传空串清空，不传保留原值）",
+			description: "Optional: updated short task title of ≤20 characters (an empty string clears it, omitting keeps the current value)",
 		}),
 	),
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "[选填] 更新后的核心目标或修改点（不传则保留原 goal）",
+			description: "Optional: updated core goal or change points (omitting it keeps the original goal)",
 		}),
 	),
 	files: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 更新后的入口文件、file:line 或 worktree 路径（传 [] 清空，不传保留）",
+			description: "Optional: updated entry files, file:line or worktree paths ([] clears, omitting keeps them)",
 		}),
 	),
 	context: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的前置事实（传空串清空，不传保留）",
+			description: "Optional: updated background facts (an empty string clears, omitting keeps them)",
 		}),
 	),
 	boundaries: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[选填] 更新后的边界条件词条（传 [] 清空，不传保留）",
+			description: "Optional: updated boundary condition items ([] clears, omitting keeps them)",
 		}),
 	),
 	verify: Type.Optional(
 		Type.String({
-			description: "[选填] 更新后的验收命令或判据（传空串清空，不传保留）",
+			description: "Optional: updated acceptance command or criterion (an empty string clears it, omitting keeps it)",
 		}),
 	),
 });
@@ -44,8 +44,8 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"局部修改由你本人派出的未结单任务契约；契约先写入任务账本，对方 [TASKS] 状态块同步仅为尽力而为，未确认送达时对方下一轮/重连或 get_task 仍可读到（若原处于 pending_review 会自动重激活并重挂原 worktree；返工只短时观察，未确认时回执以账本为准）。只传需要改的字段。",
-		promptSnippet: "局部修订你派出的未结单任务契约字段。",
+			"Partially revise task contracts you assigned that are still unfinished; the contract is written to the task ledger first, while syncing the recipient's [TASKS] block is best effort — when delivery is unconfirmed, the recipient's next turn, a reconnect or get_task can still read it (a task that was pending_review is reactivated automatically and reattached to its original worktree; the rework loop is only observed briefly and the ledger is authoritative until delivery is confirmed). Pass only the fields you want to change.",
+		promptSnippet: "Partially revise contract fields of an unfinished task you assigned.",
 		parameters,
 		async execute(_id, params) {
 			const cleanId = params.taskId.trim();
