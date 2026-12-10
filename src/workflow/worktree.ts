@@ -102,6 +102,13 @@ export interface WorktreeValidity {
 	exists: boolean;
 	dirty: boolean;
 	aheadCommits: number;
+	/**
+	 * `true` = 基线无法判定（缺基线记录或目录已不存在但基线未知），「无法确认」而非「确有未合入内容」。
+	 *
+	 * 调用方据此选文案时**必须读这个结构化字段**，不得再匹配 `reason` 里的自然语言：
+	 * 文案随时可能本地化/改写，字符串匹配会让判据静默失效。
+	 */
+	unknownBaseline?: boolean;
 }
 
 /**
@@ -2151,7 +2158,7 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		if (record.branch && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
 			const ahead = countAheadCommits(record.root, record, `refs/heads/${record.branch}`);
 			if (ahead === undefined) {
-				return { valid: true, reason: "目录已不存在但基线未知，保守保留分支", exists: false, dirty: false, aheadCommits: 0 };
+				return { valid: true, reason: "目录已不存在但基线未知，保守保留分支", exists: false, dirty: false, aheadCommits: 0, unknownBaseline: true };
 			}
 			if (ahead > 0) {
 				return { valid: true, reason: `目录已不存在但分支仍有 ${ahead} 个未合入提交`, exists: false, dirty: false, aheadCommits: ahead };
@@ -2174,7 +2181,7 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 	const dirty = status.stdout.length > 0;
 	const ahead = countAheadCommits(record.path, record, "HEAD");
 	if (ahead === undefined) {
-		return { valid: true, reason: "缺少基线记录，保守保留", exists: true, dirty, aheadCommits: 0 };
+		return { valid: true, reason: "缺少基线记录，保守保留", exists: true, dirty, aheadCommits: 0, unknownBaseline: true };
 	}
 	if (dirty) {
 		return { valid: true, reason: "存在未提交改动", exists: true, dirty: true, aheadCommits: ahead };

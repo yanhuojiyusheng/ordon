@@ -828,7 +828,17 @@ it("worktree：隔离目录被异常删除后仍能 drop/prune 收尾，不被 u
 		rmSync(bystander.path, { recursive: true, force: true });
 		rmSync(gone.path, { recursive: true, force: true });
 		expect(wt.inspectWorktreeValidity(gone).valid, "有未合入提交的残留分支仍应判有效").toBeTruthy();
+		// 结构化基线判据：目录不存在且基线未知时必须显式置 unknownBaseline，而非仅靠 reason 文案。
+		const unknownBaselineGone = wt.inspectWorktreeValidity({ ...gone, base: "", baseCommit: undefined });
+		expect(
+			unknownBaselineGone.exists === false && unknownBaselineGone.unknownBaseline === true,
+			`目录已消失且基线未知应置 unknownBaseline：${JSON.stringify(unknownBaselineGone)}`,
+		).toBeTruthy();
 		const dropped = wt.removeWorktree(gone);
+		expect(
+			!wt.inspectWorktreeValidity(gone).unknownBaseline && !wt.inspectWorktreeValidity(live).unknownBaseline,
+			"已知基线的有效/无效分支不得误置 unknownBaseline",
+		).toBeTruthy();
 		expect(dropped.ok, `目录消失后仍应能删分支收尾：${dropped.reason}`).toBeTruthy();
 		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${gone.branch}`]).ok, "残留的 steward 分支应已删除").toBeTruthy();
 		expect(!existsSync(join(dir, ".pi/steward/worktree-index/t-gone-direct.json")), "索引文件应被收回").toBeTruthy();

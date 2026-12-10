@@ -135,6 +135,13 @@ it("drop-refusal：基线未知时文案不得谎称「仍有未合入有效内�
 		const dropped = rt.discardWorktree(deptWt.taskId);
 		expect(dropped.ok, `缺基线记录时必须拒绝丢弃：${dropped.message}`).toBe(false);
 		expect(dropped.message.includes("缺少基线记录"), `拒绝文案必须点明缺基线：${dropped.message}`).toBeTruthy();
+		expect(dropped.message.includes("恢复基线记录"), `拒绝文案必须给出恢复基线记录的出路：${dropped.message}`).toBeTruthy();
+		// 目录仍在但缺基线记录时，结构化字段也必须置位（不只是 reason 文案）。
+		const unknownBaselineLive = wt.inspectWorktreeValidity({ ...deptWt, base: "", baseCommit: undefined });
+		expect(
+			unknownBaselineLive.exists === true && unknownBaselineLive.unknownBaseline === true,
+			`目录仍在但缺基线记录应置 unknownBaseline：${JSON.stringify(unknownBaselineLive)}`,
+		).toBeTruthy();
 		expect(!dropped.message.includes("仍有未合入有效内容"), `不得把「无法判定」说成「有未合入内容」：${dropped.message}`).toBeTruthy();
 		expect(existsSync(deptWt.path), "被拒时现场必须保留").toBeTruthy();
 	} finally {

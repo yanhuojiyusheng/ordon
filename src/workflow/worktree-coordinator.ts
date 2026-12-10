@@ -399,7 +399,7 @@ export class WorktreeCoordinator {
 		const validity = inspectWorktreeValidity(record);
 		if (!validity.valid) return undefined;
 		// 「缺少基线记录」是**无法判定**，不是「确有未合入内容」：把它说成后者会让人以为只能 force 硬删。
-		const unknownBaseline = record.base === "" || validity.reason.includes("缺少基线记录") || validity.reason.includes("基线未知");
+		const unknownBaseline = record.base === "" || validity.unknownBaseline === true;
 		const why = unknownBaseline
 			? `无法确认该目录是否还有未合入内容（${validity.reason}），恢复基线记录后可重新判定`
 			: `隔离目录仍有未合入有效内容（${validity.reason}）`;
