@@ -22,4 +22,4 @@ Owns every terminal-side foreground interaction between the user and Steward: th
 
 <!-- Asserted verbatim by scripts/check-docs.mjs; keep the Chinese wording, do not "translate" it away. -->
 
-- Contract anchor: 计划框最多 9 行；完整名单见 `/steward status`。
+- Contract anchor: the plan box holds at most 9 lines; the full roster is in `/steward status`.
