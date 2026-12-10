@@ -2011,3 +2011,113 @@ it("成本视图：错误屏标题与原因随语言切换（en 默认 / zh 逐�
 		`zh 错误屏应逐字保留：[${zhText.replace(/\s+/g, " ").slice(0, 400)}]`,
 	).toBeTruthy();
 });
+
+it("成本视图：triggerLabel 全 kind 双语（en 零 CJK、zh 逐字迁移前中文）", () => {
+	const palette = createPalette(fakeTheme("dark"), false);
+	const baseTs = 1_760_000_000_000;
+	const triggers: { kind: string; from?: string; isError?: boolean }[] = [
+		{ kind: "user" },
+		{ kind: "task_assign", from: "boss" },
+		{ kind: "talk", from: "boss" },
+		{ kind: "report", from: "boss" },
+		{ kind: "receipt", from: "boss" },
+		{ kind: "handover", from: "boss" },
+		{ kind: "wait_timeout" },
+		{ kind: "tool_result", from: "boss" },
+		{ kind: "tool_result", from: "boss", isError: true },
+		{ kind: "compaction" },
+		{ kind: "side", from: "boss" },
+		{ kind: "mystery", from: "boss" },
+		{ kind: "mystery" },
+	];
+	const expectedEn = [
+		"user input",
+		"assign boss",
+		"talk boss",
+		"report boss",
+		"receipt boss",
+		"handover boss",
+		"wait timeout",
+		"tool result boss",
+		"tool error boss",
+		"compaction",
+		"side boss",
+		"unknown boss",
+		"unknown",
+	];
+	const expectedZh = [
+		"用户输入",
+		"派活←boss",
+		"对话←boss",
+		"上报←boss",
+		"回执←boss",
+		"交接←boss",
+		"等待超时",
+		"工具结果←boss",
+		"工具报错←boss",
+		"会话压缩",
+		"旁路←boss",
+		"unknown←boss",
+		"未知",
+	];
+	const traces = triggers.map((t, i) => ({
+		version: 1,
+		kind: "turn",
+		ts: baseTs + i * 1000,
+		agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+		model: { provider: "stub", id: "boss-model" },
+		trigger: t,
+		action: { stopReason: "stop", textChars: 1, thinkingChars: 0, toolCalls: [] },
+		usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 10, total: 20, cost: 0.001 },
+		compression: { kind: "none" },
+		durationMs: 100,
+	})) as unknown as TokenTraceRecord[];
+	const snap = buildCostSnapshot({
+		now: baseTs + 60_000,
+		boss: {
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 },
+			cost: 0.001,
+		},
+		members: [],
+		metrics: [],
+		traces,
+	} satisfies CostSnapshotInput);
+
+	// Read the label back out of the turn detail page: `  trigger: <label>    error: <yes|no>`.
+	const segment = (lang: "en" | "zh", index: number): string => {
+		const record = snap.recentTurns.find((r) => r.ts === baseTs + index * 1000);
+		expect(record, `缺少第 ${index} 条 trace`).toBeTruthy();
+		const text = stripTerminalSequences(
+			renderCostView(
+				snap,
+				{
+					tab: "turns",
+					sortKey: "cost",
+					cursor: 0,
+					scroll: 0,
+					detailKind: "turn",
+					detailId: turnRecordKey(record as TokenTraceRecord),
+					detailScroll: 0,
+					showHelp: false,
+				},
+				120,
+				34,
+				palette, undefined,
+				lang).join("\n"),
+		);
+		const hit = text.match(/trigger:\s*(.*?)\s{2,}error:/);
+		expect(hit, `${lang} 回合详情缺少 trigger 行：${text.replace(/\s+/g, " ").slice(0, 200)}`).toBeTruthy();
+		return hit![1]!;
+	};
+
+	for (let i = 0; i < triggers.length; i++) {
+		const en = segment("en", i);
+		const zh = segment("zh", i);
+		expect(
+			!/[\u4e00-\u9fff]/.test(en),
+			`en triggerLabel(${triggers[i]!.kind}) 泄漏中文：[${en}]`,
+		).toBeTruthy();
+		expect(en, `en triggerLabel(${triggers[i]!.kind}) 逐字：${en}`).toBe(expectedEn[i]!);
+		expect(zh, `zh triggerLabel(${triggers[i]!.kind}) 逐字：${zh}`).toBe(expectedZh[i]!);
+	}
+});
