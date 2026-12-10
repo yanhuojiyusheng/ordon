@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * pi-steward 回合级 Token 消耗分析脚本（纯 Node ESM，零构建依赖）。
+ * pi-steward per-turn token consumption analysis script (plain Node ESM, zero build dependencies).
  *
- * 用法：
- *   pnpm analyze:tokens                                  # 分析当前团队 .pi/steward/teams/<name>/logs/token-trace.jsonl(.1)（默认 teams/default）
- *   pnpm analyze:tokens -- --team <name>                 # 指定命名团队（默认读 PI_STEWARD_TEAM / active-team / default）
- *   pnpm analyze:tokens -- --cwd /path/to/repo           # 指定项目目录
- *   pnpm analyze:tokens -- --file /path/to/trace.jsonl   # 指定追踪文件（自动合并同名 .1 轮转文件）
- *   pnpm analyze:tokens -- --sessions [dir-or-file]      # 离线直读 Pi session JSONL（无需预先埋点）
- *   pnpm analyze:tokens -- --top 15 --json               # 输出结构化 JSON 供脚本二次消费
+ * Usage:
+ *   pnpm analyze:tokens                                  # analyze the current team's .pi/steward/teams/<name>/logs/token-trace.jsonl(.1) (default teams/default)
+ *   pnpm analyze:tokens -- --team <name>                 # select a named team (defaults to PI_STEWARD_TEAM / active-team / default)
+ *   pnpm analyze:tokens -- --cwd /path/to/repo           # select the project directory
+ *   pnpm analyze:tokens -- --file /path/to/trace.jsonl   # select the trace file (same-name .1 rotation files are merged automatically)
+ *   pnpm analyze:tokens -- --sessions [dir-or-file]      # read Pi session JSONL offline (no instrumentation needed)
+ *   pnpm analyze:tokens -- --top 15 --json               # emit structured JSON for downstream scripts
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -375,7 +375,7 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 					team = raw;
 				}
 			} catch {
-				// 忽略损坏指针
+				// ignore broken pointers
 			}
 		}
 	}
@@ -408,7 +408,7 @@ function readJsonLines(filePath) {
 		try {
 			out.push(JSON.parse(trimmed));
 		} catch {
-			// 跳过损坏行
+			// skip broken lines
 		}
 	}
 	return out;

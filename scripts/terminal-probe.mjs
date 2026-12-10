@@ -1,10 +1,10 @@
 /**
- * H4 真子进程验证：成员这一轮失败时，报告必须是 failed，而不是 done。
+ * H4 real-subprocess verification: when a member's round fails, the report must be failed, not done.
  *
- * 为什么单测不够：单测只能证明「宿主把 error 帧翻成 failed」，而这个 error 帧
- * 是 rack 那一侧发的。这里让真 rack 里的 session.prompt 抛错，看两件事：
- *   1) rack 发出的终态帧带 error（不是「跑完了但没说话」）；
- *   2) 前台写出来的报告 `- status:` 是 failed，并且带 error 文本。
+ * Why unit tests are not enough: they can only prove "the host translates an error frame into failed", and that error frame
+ * is sent by the rack side. Here session.prompt inside a real rack throws, and two things are checked:
+ *   1) the terminal frame the rack emits carries error (not "finished but said nothing");
+ *   2) the report the frontend writes out has `- status:` failed and carries the error text.
  *
  *   pnpm probe:terminal
  */
@@ -54,13 +54,13 @@ try {
 	wire(pool);
 	await pool.ensureMember("w1");
 
-	// ① 正常一轮：必须 done。
+	// 1) Normal round: must be done.
 	const ok = await pool.runTask("w1", "只回一个字：好。");
 	check("正常一轮判 done", ok.status === "done" && ok.text.trim().length > 0, `${ok.status} / ${ok.text.trim().slice(0, 20)}`);
 	check("正常一轮不报错", ok.error === undefined, ok.error ?? "(none)");
 
-	// ② 让 rack 里的这一轮真的抛错（PI_STEWARD_DEBUG_BROKEN=1 是 rack 的调试钩子），
-	//    前台必须判 failed 并带上原因 —— 这条路径以前会被折叠成 done（报告 H4）。
+	// 2) Make this round inside the rack really throw (PI_STEWARD_DEBUG_BROKEN=1 is the rack's debug hook),
+	//    and the frontend must judge failed and carry the reason -- this path used to collapse into done (report H4).
 	pool.shutdown();
 	process.env.PI_STEWARD_DEBUG_BROKEN = "1";
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
@@ -71,7 +71,7 @@ try {
 	check("失败带上了错误原因", typeof bad.error === "string" && bad.error.length > 0, bad.error ?? "(none)");
 	delete process.env.PI_STEWARD_DEBUG_BROKEN;
 
-	// ③ 报告层面：failed / unknown 都不能写成 done。
+	// 3) At the report layer: neither failed nor unknown may be written as done.
 	const { renderReport } = await import(pathToFileURL(join(buildDir, "workflow/runtime.js")).href);
 	const md = renderReport({
 		taskId: "t-probe-failed",

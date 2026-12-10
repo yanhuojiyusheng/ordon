@@ -1,8 +1,8 @@
 /**
- * 真子进程验证「插入模式」：成员正在跑活时再塞一条，会不会被拒。
+ * Real-subprocess verification of "insert mode": if one more message is pushed while a member is already busy, is it rejected?
  *
- * 单测只能证明我们调了 `insertAndWait`；这里证明 pi 那边真的接受
- * `streamingBehavior:"followUp"` 并且两条活都能跑完。
+ * Unit tests can only prove we called `insertAndWait`; this proves pi really accepts
+ * `streamingBehavior:"followUp"` and that both jobs run to completion.
  *
  *   node scripts/insert-probe.mjs
  */
@@ -37,7 +37,7 @@ timeout.unref();
 
 const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: join(workdir, ".pi/steward/sessions") });
 try {
-	// 第一件事：慢活（数到 60），第二件：快活。第二条必须在第一条还在跑的时候就发。
+	// First job: slow work (count to 60); second: quick work. The second must be sent while the first is still running.
 	const first = pool.insertAndWait("w1", "从 1 数到 60，每行一个数字，不要省略。", 240_000);
 	await new Promise((r) => setTimeout(r, 1500));
 	const startedAt = Date.now();

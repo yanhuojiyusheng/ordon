@@ -1,8 +1,8 @@
 /**
- * 真跑一遍，数一数「一次任务里状态块被追加了几份」。
+ * Run it for real and count "how many copies of the status block get appended within one task".
  *
- * 判据：同一个 run 里（工具调用连环发生的那些请求）请求里的 `[STEWARD ACTIVE`
- * 只应该有一份 —— 块被钉在锚点重放，而不是每个请求都往尾部再贴一份。
+ * Criterion: within the same run (the requests produced by a chain of tool calls) the `[STEWARD ACTIVE` block
+ * should appear only once -- the block is pinned at its anchor and replayed, instead of being appended to the tail on every request.
  *
  *   node scripts/inject-probe.mjs
  */
@@ -45,9 +45,9 @@ const run = (args) =>
 	execFileSync("pi", args, { cwd: work, encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"] });
 
 try {
-	// 一次任务：boss 会连环调 hire / talk / finish，每个工具调用都触发一次请求。
-	// pi 的 -e 只认一次，所以嗅探器和 steward 一起塞进同一个临时扩展：目录里放 index.ts，
-	// 它 import 真正的扩展再注册一个观察钩子。
+	// One task: boss calls hire / talk / finish in a chain, and every tool call triggers a request.
+	// pi's -e only accepts one flag, so the sniffer and steward are packed into the same temp extension: index.ts in that directory
+	// imports the real extension and registers an observation hook.
 	const wrapper = join(work, "ext");
 	mkdirSync(wrapper, { recursive: true });
 	writeFileSync(

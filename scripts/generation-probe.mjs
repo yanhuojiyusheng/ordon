@@ -1,9 +1,9 @@
 /**
- * 代次（H3）真子进程验证：解雇同名重招时，rack 必须真的把旧会话 dispose 掉。
+ * Generation (H3) real-subprocess verification: when a member is fired and rehired under the same name, the rack must really dispose the old session.
  *
- * 单测只能证明「generation 变了、session 文件换了」；这里证明 rack 那一侧
- * 也照做：同名 spawn 两次、代次不同，第二次必须报 `resumed: false`
- * （= 新会话，而不是接旧账）。
+ * Unit tests can only prove "the generation changed and the session file was swapped"; this proves the rack side
+ * does the same: spawn the same name twice with different generations, and the second must report `resumed: false`
+ * (= a new session, not a continuation of the old account).
  *
  *   pnpm probe:generation
  */
@@ -40,7 +40,7 @@ timeout.unref();
 
 const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
 try {
-	// 第 1 代：正常上岗，说一句话，让 session 文件里留下痕迹。
+	// Generation 1: hire normally, say one sentence, and leave a trace in the session file.
 	pool.bindSession("lin", sessionFile(paths, "lin", 1));
 	pool.bindGeneration("lin", 1);
 	pool.bindRole("lin", "worker", "你是第一代小林。记住这个暗号：苹果。");
@@ -48,7 +48,7 @@ try {
 	const firstSession = pool.sessionOf("lin");
 	check("第 1 代会话已建立", Boolean(firstSession), firstSession ?? "(none)");
 
-	// 解雇 → 同名重招 = 第 2 代：会话文件换新，旧会话必须被 dispose。
+	// Fire -> rehire under the same name = generation 2: the session file is new, so the old session must be disposed.
 	pool.forget("lin");
 	pool.bindSession("lin", sessionFile(paths, "lin", 2));
 	pool.bindGeneration("lin", 2);
@@ -66,9 +66,9 @@ try {
 	const secondPath = join(paths.sessions, "lin.2.jsonl");
 	check("两代会话各写各的文件", firstPath !== secondPath && readFileSync(secondPath, "utf8").length > 0);
 
-	// 扩展必须被 bind：不然 `session_start` 永不触发，挂在它上面的扩展
-	// （Loom 把 provider 指到自己的代理就是这一类）对成员完全失效 ——
-	// 成员的请求会直连上游，外部观测里一条记录都没有。
+	// The extension must be bound: otherwise `session_start` never fires and any extension hanging off it
+	// (Loom pointing the provider at its own proxy is one such case) is completely ineffective for members --
+	// member requests go straight upstream and external observation records nothing at all.
 	const info = readFileSync(secondPath, "utf8")
 		.split("\n")
 		.filter((line) => line.includes("session_info"))

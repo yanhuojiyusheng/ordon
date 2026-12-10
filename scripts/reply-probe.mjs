@@ -1,10 +1,10 @@
 /**
- * M5 真子进程验证：回执只追加，不触发模型。
+ * M5 real-subprocess verification: receipts are append-only and never trigger the model.
  *
- * 单测只能断言「代码里用的是 appendCustomMessageEntry」，这里让真 rack 收一条 `say`，
- * 然后看两件在磁盘上能看见的事：
- *   1) 会话文件里多了一条 `customType: "steward-receipt"` 的 custom_message；
- *   2) 3 秒内**没有**新的 assistant 消息（= 没有多跑一轮模型，也没多花钱）。
+ * Unit tests can only assert "the code uses appendCustomMessageEntry"; this lets a real rack receive one `say`,
+ * then checks two things that are visible on disk:
+ *   1) the session file gained a custom_message with `customType: "steward-receipt"`;
+ *   2) within 3 seconds there is **no** new assistant message (= no extra model round, no extra money spent).
  *
  *   pnpm probe:reply
  */
@@ -69,20 +69,20 @@ try {
 	check("这一轮产生了 assistant 消息", before >= 1, `${before}`);
 	const receiptsBefore = receipts();
 
-	// 一条回执：以前这会启动一轮模型，现在只落一条 custom message。
+	// One receipt: this used to start a model round, and now only lands one custom message.
 	await pool.say("w1", "[reply from 阿管] 已派给 小满（task t-1）");
-	// 给它足够时间「犯错误」：如果 say 还会启动一轮，3 秒内一定会有新 assistant 消息。
+	// Give it enough time to "misbehave": if say still started a round, a new assistant message would appear within 3 seconds.
 	await new Promise((resolve) => setTimeout(resolve, 3000));
 
 	check("回执落成了 custom_message（steward-receipt）", receipts() > receiptsBefore, `${receiptsBefore} → ${receipts()}`);
 	check("回执没有触发新一轮模型调用（assistant 消息数不变）", assistants() === before, `${before} → ${assistants()}`);
 
-	// 追加之后，下一轮真的能看见那条回执（它是会话历史的一部分）。
+	// After the append, the next round really can see that receipt (it is part of the session history).
 	const second = await pool.runTask("w1", "上一条通知说的是什么？只回它提到的那句话。");
 	check("下一轮能看到回执内容", /已派给/.test(second.text), second.text.trim().slice(0, 40));
 	check("回执没有被当成新的活（这一轮仍然跑得通）", second.status === "done", second.status);
 
-	// 答复切片只认 user 轮：回执夹在两轮之间，不会把上一轮的答复算给下一轮。
+	// Reply slicing only counts user rounds: the receipt sits between two rounds and is not credited to the previous round.
 	const after = assistants();
 	check("两轮加起来只多了这一轮的 assistant 消息", after === before + 2 || after >= before + 1, `${before} → ${after}`);
 } catch (error) {

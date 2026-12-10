@@ -1,8 +1,8 @@
 /**
- * 真子进程验证角色工具集：spawn 一个 reviewer，看它到底被声明了哪些工具。
+ * Real-subprocess verification of the role tool set: spawn one reviewer and see which tools it is actually declared with.
  *
- * 单测只能验证「表里没有 write」，这里验证「SDK 层真的没给 write」——
- * 跑的是 src/rack/rack.ts 本体，和 pi 里用的是同一份代码。
+ * Unit tests can only verify "there is no write in the table"; this verifies "the SDK layer really did not get write" --
+ * it runs src/rack/rack.ts itself, the same code pi uses.
  *
  *   node scripts/role-probe.mjs
  */
@@ -65,7 +65,7 @@ const check = (name, ok, detail) => {
 try {
 	await send({ type: "hello" });
 
-	// talk 是每个角色都有的受范围约束工具；管理工具（hire/fire/create_task/update_task/finish_task/worktree/note）只给 manager。
+	// talk is a scope-restricted tool every role has; management tools (hire/fire/create_task/update_task/finish_task/worktree/note) go to manager only.
 	for (const [role, expected, forbidden] of [
 		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 		["planner", ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "bash", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
@@ -86,7 +86,7 @@ try {
 		await send({ type: "dispose", name });
 	}
 
-	// 真让它试着改文件：reviewer 没有 write/edit，只能空手而归或改用 bash。
+	// Really make it try to change a file: a reviewer has no write/edit, so it can only come back empty-handed or fall back to bash.
 	await send({ type: "spawn", name: "rev", cwd: workdir, role: "reviewer", codename: "阿审", up: "boss" });
 	await send({
 		type: "prompt",
@@ -95,7 +95,7 @@ try {
 	});
 	check("reviewer 一轮能跑完（不卡死）", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
 
-	// report 越级：让 planner 直接向 boss 汇报。
+	// report escalation: let a planner report straight to boss.
 	await send({ type: "spawn", name: "plan", cwd: workdir, role: "planner", codename: "老谋", up: "boss" });
 	await send({
 		type: "prompt",

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
-// 管理工具只属于 manager；talk 则每个角色都有，只是能联系的对象受运行时约束。
+// Management tools belong to manager only; talk, by contrast, is given to every role, but the peers it can reach are constrained at runtime.
 const MANAGEMENT_TOOLS = ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"];
 const fixture = `export default (pi) => {
 	for (const name of ${JSON.stringify([...biliTools, "unrelated_tool"])}) {
