@@ -1,225 +1,223 @@
 # pi-steward
 
-给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
+A multi-agent collaboration plugin for [pi](https://pi.dev): the foreground session is the boss, and its staff is a team running in subprocesses.
 
-Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/planner）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，仅空团队首批组队与超阈值扩编触发雇佣审批。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — hierarchical teams (boss → manager → worker/reviewer/planner), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/steward <any text>` to start a task, `/steward cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and only the first team build on an empty roster plus growth past the threshold trigger a hire approval. State lives in `.pi/steward/`.
 
 ## Install
 
 ```bash
-pi install ./pi-steward        # 或：pi -e ./pi-steward
+pi install ./pi-steward        # or: pi -e ./pi-steward
 ```
 
-需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时用 `tsc` 编过的 `rack.js` 仍可正常工作，仅源码直跑会被拒绝并给出提示：换用官方 Node.js ≥ 22.19.0 / 24.x，或在完整构建下运行。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
+Node.js >= 22.19.0 is required. The rack sources inside the extension run through Node's built-in TypeScript erasure, so Node must be a build that enables it at compile time (official releases do). Distribution-packaged `node` binaries (Debian/Ubuntu and friends) often disable Amaro at compile time (`process.config.variables.node_use_amaro === false`); a `tsc`-built `rack.js` still works there, but source direct-run is refused with a hint: switch to an official Node.js >= 22.19.0 / 24.x, or run on a full build. A parent process carrying `--no-experimental-strip-types` makes no difference (the child process enables it explicitly).
 
-## 用法
+## Usage
 
 ```bash
-/steward 修复 README 里的错字   # 首词未命中子命令时，整串作为新任务
-/steward start                  # 只进模式，不给任务
-/steward init                   # 生成 .pi/steward/agents/boss.md（可改）
-/steward attach                 # 挂上面板，不动当前任务（空的 /steward 也是这个）
-                                 # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
-/steward status                 # 按部门列出编号、代号、职位、状态和当前工具
-/steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出；h 打开快捷键帮助，窗口过矮时帮助浮层末行会提示还有多少行没显示）
-/steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门）
-/steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
-/steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
-/steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
-/steward pause [原因]           # 暂停全部工作中的成员并保存任务、账本与 worktree 状态，空闲成员保持 idle
-/steward resume                 # 恢复暂停的工作：清除旧状态块并重新注入最新状态块唤醒原工作成员，idle 保持 idle
-/steward stop w1                # 按成员名或代号停止在跑和排队的任务
-/steward stop all               # 停止所有成员的任务，保留成员与会话
-/steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
-/steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 成员/3 工具/4 缓存/5 流水/6 目标树；支持 Tab/1-6 切页、Enter 看详情、/steward cost goals --plain 输出目标树纯文本）
-/steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
-                                 # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫）
-/steward wipe [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
-/steward reset [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
-/steward switch 1               # 按名单上的编号切换，也认代号或内部 name
-/steward switch                 # 查看当前对象及完整编号名单
-/steward switch boss            # 切回老板
-/steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端输出纯文本；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
-/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> [--force] / prune（drop 默认拒绝未验收交付，--force 强制丢弃）
-/steward team [list|create|use|clear|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；team clear 清空指定/当前团队，仅用户可操作，对 boss 完全透明）
-/steward logs [行数|clear]      # 查看（或清空）全局崩溃和运行告警日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
-/steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h、/steward <子命令> -h）
-/steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
+/steward fix the typos in README   # if the first word is not a subcommand, the whole string becomes a new task
+/steward start                  # enter the mode without a task
+/steward init                   # write .pi/steward/agents/boss.md (editable)
+/steward attach                 # open the panel without touching the current task (a bare /steward does the same)
+                                 # (attach no longer clears the task title above the editor; use /steward <new task> to switch)
+/steward status                 # list index, codename, role, state and current tool by department
+/steward view                   # open the full-screen terminal team view (boss pinned on top, multi-level department columns, live state, message arrows and a k-key four-tab task/wait-tree panel; Esc/q exits; h opens the keybinding help, and on short windows the help overlay states how many lines are hidden)
+/steward dept                   # list departments as a tree; dept new <dept> <member> [--parent <parent>] creates a department/sub-department, dept move <dept|direct> <members...> moves members, dept lead <dept> <member> appoints a manager, dept suspend <dept> [note] suspends a whole department (the model-side dept tool additionally supports dissolve for empty-shell departments)
+/steward recall                 # list suspended members that can still be recalled; recall <member> or recall --dept <dept> recalls them
+/steward hire w1:阿岩 --部门 研发部  # hire by hand (quote department names that contain spaces); the boss can also hire in bulk with the hire tool (the first batch on an empty team and growth past the threshold open an approval)
+/steward fire w1                # suspend (fire): stop work and archive the scene, recallable within 30 minutes to the same session; after that the member leaves, and re-hiring the same name creates a new generation (+1)
+/steward pause [reason]         # pause every working member, saving tasks, ledger and worktree state; idle members stay idle
+/steward resume                 # resume paused work: drop the old state block, inject a fresh one and wake the original members; idle stays idle
+/steward stop w1                # stop running and queued tasks for a member by name or codename
+/steward stop all               # stop all member tasks, keeping members and sessions
+/steward compact w1 [note]      # compact one idle member's session (or all) and reset the shared snapshot dedupe cache
+/steward cost                   # open the full-screen 6-tab cost window (1 overview / 2 members / 3 tools / 4 cache / 5 ledger / 6 goal tree; Tab/1-6 switch tabs, Enter opens details, /steward cost goals --plain prints the goal tree as text)
+/steward delivery auto|steer|queue  # how member receipts are delivered: auto (default: normal completions queue, failures and blockers jump the queue), steer, queue
+                                 # a bad argument only prints the current value and usage, never a half-written config
+/steward clear                  # clean only the project temp dir .pi/steward/tmp/ (never touches team data; the background sweeps it on a 24h TTL / 200 MiB cap too)
+/steward wipe [team] [--force]  # same as /steward team clear (legacy name, kept for compatibility)
+/steward reset [team] [--force] # same as /steward team clear (legacy name, kept for compatibility)
+/steward switch 1               # switch by roster index; codename or internal name works too
+/steward switch                 # show the current target and the full numbered roster
+/steward switch boss            # switch back to the boss
+/steward plan                   # open the view's "[3] Plan" tab to inspect the boss's and every member's three-state step tree (add --plain, or a non-interactive terminal prints text; in print/JSON mode the body goes to stderr and stdout keeps only host events)
+/steward worktree               # isolated checkouts for parallel writes: list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <title>] / drop <taskId|--all> [--force] / prune (drop refuses unaccepted deliveries by default, --force discards anyway)
+/steward team [list|create|use|clear|delete]  # multi-team management (each team's state, worktrees and logs/ are fully independent; team clear empties the given or current team, is user-only and fully transparent to the boss)
+/steward logs [lines|clear]     # show (or clear) the global crash and runtime warning log ~/.pi/steward/logs/crash.log (last 60 lines by default)
+/steward help [subcommand]      # show the subcommand overview or the usage of one subcommand (also /steward -h, /steward <subcommand> -h)
+/steward exit                   # leave the mode (one esc works while the boss is idle; while busy the first esc only aborts the turn, the next one exits)
 ```
 
-进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
+Once the mode is on, every input goes straight to the boss. After exiting, the boss stays online, background work keeps running to completion, and reports are still written.
 
-无界面运行时，启动、恢复和停机告警也会写入全局崩溃日志的 `[runtime-warning]` 条目，可按项目目录和团队名定位。用 `PI_STEWARD_CRASH_LOG` 指定路径，设为 `none` 可关闭写入。
+Without a UI, startup, resume and shutdown warnings are written to the global crash log as `[runtime-warning]` entries, locatable by project directory and team name. Point `PI_STEWARD_CRASH_LOG` at a path, or set it to `none` to disable the writes.
 
-## `Task` 契约与 `Plan` 自驱解耦
+## `Task` contracts and `Plan` self-drive, decoupled
 
-将跨主体交付契约（`Task`）与个人自驱步骤清单（`Plan`）解耦，撤销立项计划弹窗，将审批集中到 `hire` 入口：
+Cross-party delivery contracts (`Task`) are decoupled from personal step lists (`Plan`): the kickoff-plan popup is gone, and approvals concentrate at the `hire` entry point:
 
 ```
-/steward 修复 README 里的错字
-  ↓ 闲聊问答直接回复；实质性需求由 boss 先只读调研，调 create_task({ target: "boss", goal: "..." }) 自建根任务
-  ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, taskId?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
-  ↓ 空团队首建期：write / edit 与对成员 create_task / talk 被硬拦；bash 套只读沙箱跑
-  ↓ hire 提交首批雇佣申请（落盘 approval.json，无时限）→ 自动弹出雇佣审批 → 用户同意 → 成员入册
-  ↓ 已有团队跨任务复用全程无弹窗（招完少于 10 人直接免审入册）
-  ↓ 派活实施 → 下属 report(done) 交卷 → boss 验收 finish_task 结清子单 → 最后 finish_task 结掉自身根任务
+/steward fix the typos in README
+  ↓ casual questions are answered directly; substantive requests start with a read-only investigation by the boss, then create_task({ target: "boss", goal: "..." }) creates the root task
+  ↓ 1-2 steps never call plan; work expected to take ≥ 3 steps calls plan({ note?, taskId?, steps }) to keep a 2-8 step three-state list (pass [] to clear; no popup, prefix cache preserved)
+  ↓ empty-team bootstrap: write / edit and create_task / talk to members are hard-blocked; bash runs inside a read-only sandbox
+  ↓ hire submits the first hiring request (written to approval.json, no time limit) → the hire approval pops up → the user agrees → members join the roster
+  ↓ an existing team runs across tasks with no popup at all (fewer than 10 hires join without approval)
+  ↓ dispatch implementation → reports report(done) → the boss accepts and finish_task closes the child tasks → a final finish_task closes the boss's own root task
 ```
 
-- **需求演进可就地修订**：用户中途调整或补充需求时，boss 与部长可调用 `update_task({ taskId, goal?, files?, context?, boundaries?, verify? })` 就地更新未结单任务的契约（若下属工单处于 `pending_review`，会自动重激活并切回原隔离 worktree 续改）。
-- **空团队硬拦而不是软提示**：花名册为空且尚未完成首批入册时，对成员的 `create_task` / `talk` 直接拦截，`write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）。
-- **bash 交给内核，不靠字符串黑名单**：调研全靠 `bash`（`git log`、`git diff`、`rg`、`ls`、`pnpm typecheck`），一刀切会把调研也堵死。`runtime.shellGate()` 只有一种判法：
-  沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换一份**只活这一条命令**的 tmpfs，命令照常出结果但写不动任何业务文件（写进 `/tmp` 的内容命令结束即丢弃，不跨下一次调用保留；cwd 落在 `/tmp` 下时这份 tmpfs 不挂，`/tmp` 也一并只读）。
-  白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
-  沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
-- **必须组建团队**。花名册为空时用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，招完少于 10 人直接入册。
-- **默认委派为主，boss 可以亲自执行极简改动与全局验证**。boss 核心聚焦架构判断、拆活划界、验收把关与合并交付，实质性开发、深度调研和独立审查默认委派给团队成员；仅极简零碎改动（如 1~2 行修正）或全局把关步骤可由 boss 在已立项根任务下亲自执行（立项后不会计入 `runtime.shouldWarnSelfEdit()` 的无单自改统计）。
-- **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer` / `planner`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 输出纯文本；结单时最终 `Plan` 快照自动归档写入 `.pi/steward/reports/<taskId>.md`。
-- Boss 的根任务 `Plan` 快照随 `steward-plan` 会话记录保存，重启或 `/tree` 切换对话分支时按当前分支恢复。
+- **Requirement changes are amended in place**: when the user adjusts or adds requirements mid-flight, the boss and managers can call `update_task({ taskId, goal?, files?, context?, boundaries?, verify? })` to rewrite the open task's contract in place (if the report's task sits in `pending_review`, it is reactivated and switched back to its original isolated worktree to continue).
+- **Empty-team blocking is hard, not a soft hint**: while the roster is empty and the first batch has not joined, `create_task` / `talk` toward members are blocked outright, and `write` / `edit` plus any `bash` / `powershell` command that **can write files** is `block`ed by the `tool_call` hook (`runtime.blockedFromEditing()`).
+- **bash is judged by the kernel, not a string blacklist**: investigation depends on `bash` (`git log`, `git diff`, `rg`, `ls`, `pnpm typecheck`), so a blanket block would also kill investigation. `runtime.shellGate()` has exactly one rule:
+  Sandbox available → **every** shell command is swapped into a read-only sandbox (Linux `bwrap --ro-bind / /`): the whole filesystem is mounted read-only, `/tmp` is replaced by a tmpfs that **lives only for that one command** — commands still produce results but cannot write any business file (anything written to `/tmp` is dropped when the command ends and does not survive into the next call; when the cwd sits under `/tmp` that tmpfs is not mounted and `/tmp` goes read-only as well).
+  The allowlist (`isReadOnlyCommand()` in `src/workflow/readonly.ts`) is **not** a fast path: it only recognizes command names and common flags and misses write/execute capabilities hidden in arguments such as `git grep -O'cmd'`, `less -o FILE`, `rg --pre`, `fd -x`, `find -fls`, `sort -oFILE` (the very ones an audit used to break through), so a bypass for millisecond savings is not worth it.
+  Sandbox unavailable (not Linux / no bwrap / user namespaces disabled in the container) → **fall back to the strict allowlist**: only obviously read-only commands (`isReadOnlyCommand()`) pass, everything else is blocked. Degrading is safe; a missing sandbox never opens the door.
+- **A team must be formed.** With an empty roster, `hire` submits the first hiring request and implementation waits until members join; **approvals have no time limit**, so switching sessions or restarting Pi changes nothing and only the user's approval counts. An existing team is reused across tasks, and fewer than 10 hires join directly.
+- **Delegate by default; the boss may personally make tiny edits and run global verification.** The boss focuses on architecture calls, decomposition and boundaries, acceptance judgement and merge delivery, delegating substantive development, deep investigation and independent review to the team; only tiny fragmentary edits (a 1-2 line fix) or global gatekeeping steps may be done by the boss personally under an already-created root task (once a root task exists it is not counted by `runtime.shouldWarnSelfEdit()` as an untracked self-edit).
+- **A shared `plan` and its inspection entry points**: the boss and every member (`manager` / `worker` / `reviewer` / `planner`) share the three-state `plan` tool (`pending` / `in_progress` / `done`). In an interactive terminal, `/steward plan` (or `p` inside `/steward view` to jump to the `[3] Plan` tab, or `k` then `3` in the task panel) shows the whole team's step tree, and `--plain` prints text; on closure the final `Plan` snapshot is archived to `.pi/steward/reports/<taskId>.md`.
+- The boss's root-task `Plan` snapshot is stored with the `steward-plan` session entry and restored per branch on restart or after a `/tree` branch switch.
 
-## 直接跟成员说话
+## Talking to a member directly
 
-用 `/steward switch <编号|代号|name>` 选中成员后，输入框里的每一句都直接送给那个人（若成员正在 `wait` 则作为补充信息送入当前任务，否则建单执行），boss 不再经手。输入框边框由 accent 变绿、状态条变成 `steward · 对话对象 阿岩`、输入框上方提示 `▸ 正在和 阿岩 说话 · /steward switch boss 回到 boss`，一眼能看出这句话给谁。编号按当前分组名单排列，人员或部门调整后以最新名单为准。代号重名时报错，请用内部 `name`。纯数字名字用 `/steward switch name:1` 这样的写法。
+After selecting a member with `/steward switch <index|codename|name>`, every sentence typed goes straight to that person (if the member is in `wait` it is delivered as supplementary information into the current task, otherwise it opens a task), and the boss is bypassed. The input border turns green, the status bar reads `steward · talking to 阿岩`, and the hint above the input reads `▸ talking to 阿岩 · /steward switch boss to return to boss`, so it is obvious who receives the line. Indexes follow the current roster grouping and the newest roster wins after staffing changes. Duplicate codenames are an error; use the internal `name` instead. For a purely numeric name, write `/steward switch name:1`.
 
-派活与对话都会带上发送者前缀：boss 用 `[from boss]`（或 `[talk from boss]`），主管用自己的代号如 `[from 阿管]`，用户的输入用 `[from user]`。正式派活用 `create_task`，验收打回返工用 `rework_task`，纯沟通纠偏用 `talk`（不动工单状态），成员向上汇报与交卷用 `report`（`kind` 必填）。
+Dispatch and conversation both carry a sender prefix: `[from boss]` (or `[talk from boss]`) for the boss, a manager's own codename such as `[from 阿管]`, and `[from user]` for user input. Formal dispatch uses `create_task`, acceptance rework uses `rework_task`, pure communication and course-correction use `talk` (never moves task state), and upward reporting and delivery use `report` (`kind` required).
 
-## 等待与恢复
+## Waiting and resuming
 
-boss 和所有成员在有在途任务或待回复消息时可单独调用 `wait()`（`wait({ tasks?, mode? })`，默认 `mode: "any"` 流水线模式，无需传时间参数，内置 **1 小时**兜底唤醒；无待等事项时直接拒绝，避免空转）。任一回执、成员阶段进展 `report({ kind: "progress" })` 或用户消息到达时，原会话立即续跑；1 小时仍无消息时，唤醒并附带当前在途任务的实时进度快照（已耗时、状态、当前工具与最新预览）。仅在极少数短耗时且强依赖全员齐备才可汇总的批次，boss 和 manager 可显式传 `mode: "all"`（可附 `tasks: [...]`）开启**汇聚等待屏障**：常规完工回执先在运行时缓冲，待目标任务全部完工或 1 小时兜底到期后合并成一条批量回执唤醒；失败、卡死、阻塞 `report` 或用户输入仍会立刻打破屏障唤醒。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
+The boss and every member can call `wait()` on its own while it has in-flight tasks or unanswered messages (`wait({ tasks?, mode? })`, default `mode: "any"` pipeline mode, no time argument, with a built-in **1 hour** fallback wake; with nothing to wait for it refuses immediately so nobody spins). Any receipt, member progress `report({ kind: "progress" })` or user message resumes the original session at once; after a full hour with nothing, the wake carries a live progress snapshot of the in-flight tasks (elapsed time, state, current tool, latest preview). Only for the rare short batch that must have everyone complete before summarising may the boss and managers explicitly pass `mode: "all"` (optionally with `tasks: [...]`) to open a **gather barrier**: normal completion receipts are buffered in the runtime, then merged into one batch receipt once the target tasks all finish or the 1 hour fallback expires; failures, stalls, blocker `report`s and user input still break the barrier immediately. While waiting, a member keeps its task and working directory. Switching to that member and typing supplementary information delivers it into this task, and the report is written only after actual delivery.
 
-退出 Pi 会暂停团队、取消所有等待。重新打开原 Pi 会话，对 boss 说「继续」，未完成的派活按原任务编号恢复，成员沿用原会话和工作目录。需要再等时，重新调用 `wait`。仅退出 Steward 面板时，团队继续运行。Pi 的无会话模式只保留本次运行的任务。
+Exiting Pi pauses the team and cancels all waits. Reopening the original Pi session and telling the boss "continue" restores unfinished dispatches by task id, with members in their original sessions and working directories. Call `wait` again when more waiting is needed. Leaving only the Steward panel keeps the team running. Pi's session-less mode keeps only the tasks of the current run.
 
-## 状态块只留一份
+## One state block, only at the tail
 
-boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
+The boss and every member keep their own `[STEWARD ACTIVE …]` dynamic state block, **anchored at the tail and frozen in place across turns** (the old block is deleted and re-anchored at the new tail only when slow-moving scope changes — staffing, plan, board, goal, warnings — or on compaction or branch switches), so no wall of duplicated blocks piles up mid-history and implicit prefix caches (GPT/OpenAI and friends) survive as far as possible.
 
-- **boss**：持有 `[GOAL]`（未建根单时）、稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[TASKS]`（自身根任务精简游标）、`[BOARD]`，以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_task()` 拉取。
-- **成员**：持有分层 `[BOARD]`（直属成员看根看板 `.pi/steward/board.md` 全文；部门成员与部长看「上一级看板标题大纲 + 本级 `.pi/steward/boards/<dept>.md` 正文」，改上级正文不动标题零重锚）、按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、`[NOTES]` / `[FACTS]` 及 `[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）。
-- **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带把未完结 `Plan` 附在 `Current` 任务下方。成员吐字时聚焦日志随之刷新（16ms 节流）。
+- **boss**: holds `[GOAL]` (until a root task exists), a stable `[TEAM]` roster (first-level reports and sitting managers listed in full, while second-level ordinary members under a sitting manager collapse to `worker×N · reviewer×M` role counts to curb level-skipping; no live busy state, tool names or in-flight tasks), `[TASKS]` (a compact cursor of its own root task), `[BOARD]`, plus an **event-driven** `[NOW]` (present only on demand for empty teams, pending/rejected approvals, a missing root task, a paused team or a stuck-member warning, and hidden automatically once things are calm); live busy state, all in-flight/awaiting-acceptance tasks and member `k/N` step progress are pulled on demand with `get_task()`.
+- **members**: hold a layered `[BOARD]` (direct reports see the root board `.pi/steward/board.md` in full; department members and managers see "the parent board's heading outline + this level's body in `.pi/steward/boards/<dept>.md`", and editing the parent body never touches headings, so no re-anchor), a role-trimmed stable `[TEAM]` roster (without the boss or colleagues' live state), `[NOTES]` / `[FACTS]` and `[TASKS]` (which reads "no tasks right now, may stay idle (idle)." when empty).
+- **Guarding the prefix cache (zero re-anchor from `plan`)**: routine `plan` step updates, background members swapping tools (`tool_end` / `request_end`), member busy-state flips and boss turn start/end **never** trigger a re-anchor; only an already-re-anchoring event (compaction, resume, reload, or task create/amend/close) attaches the unfinished `Plan` under the `Current` task. The focus log refreshes as a member types (16ms throttled).
 
-## 协作原语与回执怎么回来
+## Collaboration primitives and how receipts come back
 
-任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
+Dispatch, amendment, rework, closure, pure communication and upward reporting are orthogonal primitives (see [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)); member-side management, board and worktree tools all return real results synchronously in the same turn's `tool_result` through `rack ↔ host` request-response RPC (`member_rpc`), with no extra async wake:
 
-- **`create_task` / `update_task`（正式派活与契约修订）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。需求演进调 `update_task` 就地修订。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
-- **`rework_task`（显式打回返工）**：验收未通过时由派活人或 boss 调用 `rework_task({ taskId, text })`（限 2400 字内），在同一账本事务内将工单重激活回 `active`、把 `[最新返工要求]` 持久化写入成员 `[TASKS]`（防压缩遗忘）、保留成员既有 `plan`、重挂原隔离 `worktree` 并入队续跑。
-- **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块（结清全部下属子单后再结 boss 根单）。
-- **`talk`（纯沟通纠偏与阻断澄清，不动工单状态）**：全员可用但标为 `model-only`（`talk({ target, text, taskId?, overrideManager? })`，正文限 400 字内），仅限在途纠偏、验收前单点事实核实或阻断澄清——**绝不改动工单状态、不重激活 `pending_review` 也不重挂 `worktree`**（若目标持有 `pending_review` 工单，回执会自动提示打回返工应改调 `rework_task`；查进度用 `get_task`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。空团队首建期、团队暂停或越权调用统一拦截并返回 `blocked`；boss 侧同样受直属指挥门禁保护；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
-- **`report`（向上汇报与交卷，`kind` 必填）**：必填 `kind: "progress" | "blocker" | "done"`（不再隐式回退 `blocker`），带 `taskId` 时精准路由给派活人。成员做完任务调 `report({ taskId?, kind: "done", text })` 交卷（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入；在隔离 `worktree` 内改完并验通后无需手动 `git commit`，保留干净改动现场直接 `report(done)` 即可），由派活人确认后调 `finish_task` 结单；未调 `report(done)` 直接结束回合时自动兜底转发并提醒上级结单或 `rework_task` 打回。
+- **`create_task` / `update_task` (formal dispatch and contract amendment)**: the boss dispatches by default only to direct staff (department-less direct members plus first-level sitting managers) — when a department has a sitting manager the tool layer hard-blocks level-skipping dispatch (allowed automatically while the manager seat is vacant, or with an explicit `overrideManager: true` for emergency damage control); managers may dispatch to their own direct members, direct sub-department managers, or sibling managers under the same parent (direct members and ordinary workers lack this tool). A new task is written into the target's `[TASKS]` state block and a minimal trigger message `[from <sender>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）` is sent into the conversation. Requirement changes are amended in place with `update_task`. Non-writing roles (manager / reviewer / planner) support several tasks in parallel, which removes cross-department AB-BA deadlocks.
+- **`rework_task` (explicit rework)**: when acceptance fails, the dispatcher or the boss calls `rework_task({ taskId, text })` (2400 characters max), which reactivates the task to `active` inside the same ledger transaction, persists `[最新返工要求]` into the member's `[TASKS]` (so compaction cannot lose it), keeps the member's existing `plan`, and re-attaches the original isolated `worktree` before queueing the rerun.
+- **`finish_task` (acceptance closure)**: single or multiple tasks are always closed by the dispatching superior or the boss with `finish_task` (`done` / `cancelled`), which archives the report, removes the task from the member's `[TASKS]` and re-anchors the newest state block (close all staff tasks before closing the boss root task).
+- **`talk` (pure communication and blocking clarification, never moves task state)**: available to everyone but marked `model-only` (`talk({ target, text, taskId?, overrideManager? })`, 400 characters max), limited to in-flight correction, single-fact verification before acceptance, or blocking clarification — it **never changes task state, never reactivates a `pending_review` task and never re-attaches a `worktree`** (if the target holds a `pending_review` task the receipt suggests `rework_task` instead; use `get_task` for progress, `board`/`note` for shared background, and never paste code/logs or courtesy receipts like "got it"). Calls during empty-team bootstrap, on a paused team or out of scope are blocked with `blocked`; the boss side is equally protected by the direct-command gate; ordinary department members may talk only to their department colleagues and their manager, never to the boss.
+- **`report` (upward reporting and delivery, `kind` required)**: `kind: "progress" | "blocker" | "done"` is mandatory (no implicit `blocker` fallback), and a `taskId` routes it precisely to the dispatcher. A member that finished calls `report({ taskId?, kind: "done", text })` to deliver (with a single active task the `taskId` binds automatically; with several parallel tasks it must be passed explicitly; after editing and verifying inside an isolated `worktree` there is no manual `git commit` — keep the change set clean and call `report(done)`), and the dispatcher confirms and calls `finish_task`. If a turn ends without `report(done)`, the runtime forwards a fallback and reminds the superior to close or `rework_task`.
 
-成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
-manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 留给
-`reviewer` / `planner`（`report({ to: "boss" })`），部门内普通 `worker` 仅在极端严重情况且同时提供 `severity: "critical"` 与 `reason` 时允许越级上报并抄送部长；派活人中途被开除时回执退回 boss，不悬空。上级对下级发送的消息一律走 `steer`（立刻插进下级当前回合）；下级对上级默认走 `auto`：**正常完工/进展/对话走 `followUp`（上级正在跑回合时多条 `followUp` 自动保留原格式合并，待本轮结束后一次送达；若累积达到 5 条及以上则直接合并并以 `steer` 立即注入当前回合），失败、卡死告警与阻塞/交卷 `report` 走 `steer`（立刻插进当前回合）**。长回复会自动压缩成紧凑摘要并附 `reports/<taskId>.md` 路径。想强制全部立即插入或全部排队时可切换：
+Finished work returns as `[reply from 小满] (task …, report …)` or `[report/done from 小满] (task …)` to **the person who dispatched it**: to the boss conversation for boss dispatches, to that manager's session for manager dispatches (the header says "summarise and report to the boss" and it is injected as a followUp — an idle manager wakes and summarises right away instead of lying there), and the manager then summarises upward. Skipping levels to the boss is reserved for `reviewer` / `planner` (`report({ to: "boss" })`); an ordinary `worker` inside a department may skip levels only in extreme severity while passing both `severity: "critical"` and `reason`, cc'ing the manager; if the dispatcher was fired mid-flight the receipt falls back to the boss rather than dangling. Messages from a superior to a report always go out as `steer` (inserted into the report's current turn immediately); messages from a report to a superior default to `auto`: **normal completions, progress and conversation use `followUp` (several followUps arriving while the superior runs a turn are merged in their original format and delivered once the turn ends; once 5 or more accumulate they are merged and injected immediately as `steer`), while failures, stall warnings and blocker/`done` `report`s use `steer` (inserted into the current turn immediately)**. Long replies are auto-compressed into a compact summary plus a `reports/<taskId>.md` path. To force everything inline or everything queued, switch it:
 
 ```bash
-/steward delivery steer   # 全部立即插进当前回合
-/steward delivery queue   # 全部等 boss 这一轮结束再给
-/steward delivery         # 不带参数：只打印当前值
+/steward delivery steer   # insert everything into the current turn immediately
+/steward delivery queue   # hold everything until the boss's current turn ends
+/steward delivery         # no argument: print the current value
 ```
 
-## 并行写：每个任务一份 checkout
+## Parallel writes: one checkout per task
 
-两个写任务同时跑在同一个目录里，会互相踩对方的半成品 diff。所以**并行**写任务会各占一份临时 git worktree：
-
-```
-/steward 把 README 和 docs 一起改   →  boss 同一轮派出两个 worker
-worker A：.pi/steward/worktrees/<任务 A>/（从当前分支切出）
-worker B：.pi/steward/worktrees/<任务 B>/（从当前分支切出）
-  ↓ 两人各自完成后，回执带 [worktree] 路径，boss 可直接调 worktree 工具或手动命令验收
-worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # boss 审 diff 并本地合并（根主分支默认 squash 线性单提交，嵌套部门主分支默认 no-ff 且拒绝 squash）、丢弃或清理失效 worktree（不主动 push）
-/steward worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
-/steward worktree merge <taskId> [--squash|--no-ff] [-m "<标题>"]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash），多词说明需加引号、双策略旗标互斥，成功后清理隔离现场
-/steward worktree drop <taskId>     # 改动不要了：删 worktree 与分支
-/steward worktree prune [--all-teams] [--include-squashed] [--dry-run] # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支（含已注销团队）；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史默认保留，加 --include-squashed 可清理经 git cherry 证实净改动已合入的孤儿分支，--dry-run 仅预览）
-```
-
-- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `notes/<name>.md`（默认上限 8000 字，自动裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
-
-- **主目录已有写任务时排队，支持显式 `isolate: true` 并行**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_task` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活传入 `files` 且与其他成员在途写任务存在文件或父子目录重叠时，系统会在 `create_task` 返回中附带非阻断的边界重叠预警。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
-- **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。
-
-- **只在并行时才隔离**：只有一个写任务、或者非 git 仓库 / detached HEAD，一律在主目录跑 ——
-  多一份 checkout 会让成员看不见 boss 刚提交的东西，没必要。
-- **不静默覆盖**：手工建 worktree 时主目录有未提交改动就直接拒绝（不会替你 stash 或覆盖）；并行派活时允许主目录已有改动，每个 worktree 从 HEAD 切出，那些改动不会被带走。
-- **跨进程一致**：花名册、审批和交接的读写包在 `.pi/steward-locks/` 的状态锁里（`node:sqlite` 文件锁，进程退出由系统释放）。两个前台同时运行也不会互相覆盖审批终态或漏掉名字。清除状态时锁文件保留。
-- 同一成员的任务按顺序执行。等成员退出隔离目录后才能验收合并或丢弃。任务编号和基线随项目保存，重启后仍可查看。
-- **squash 验收后的收尾**：根主分支默认 squash，隔离分支的提交不是主分支祖先；自动清理（prune 与不带 force 的 drop）不会因为树内容相同就删掉这段独有历史。默认 squash 没有产生新提交（空提交、净零改动或此前已手工 squash）而分支仍有未合入提交时，merge 本身报成功但会保留工作树与分支，并提示改用 `strategy: "no-ff"` 保历史、确认废弃再 `drop` 并传 `force: true`；空分支与已是祖先的分支照常清理。交付物保留现场后移走文件可重试 merge，重试是否清理取决于那次合并结果（基线或分支状态变化后不保证成功）——文件相同不等于历史已合并。
-- 预览和自动验收会跳过 `.pi/steward/`、`.pi/steward-locks/` 和旧 `.steward/`。分支历史里已经提交过这些状态时，合并会暂停并保留工作树。
-- checkout 目录另有一把锁：前台派活时持共享锁，rack 拿到目录后自己再持一份，验收或丢弃要独占。前台被杀但 rack 还在跑时，另一个前台清不掉这个目录。
-- **冲突保留现场**：`merge` 冲突时不自动回滚，worktree、临时分支与目标目录里的冲突标记都留着（三路合并识别 `MERGE_HEAD` 并提示 `git merge --abort`，根主分支 `squash` 合并识别 `.git/SQUASH_MSG` 并提示 `git reset --merge`），`merge` 返回里列出冲突文件，由你（或 boss）决定怎么解。
-- **两层合并策略（内部三路 `--no-ff` 保基线 + 根主分支默认 `squash` 线性单提交）**：`reviewer` 只读不建隔离目录；`manager` 按需建立本部门主分支与 `worktree`（`worktree init` 或首次派隔离写自动切自上级分支），下属并行任务合入**部门主分支**（及 `worktree sync`）固定走三路 `git merge --no-ff`，确保同部门并行兄弟分支的公共祖先不断裂；最终由 boss 合入**用户根主分支**时默认采用 `strategy: "squash"`，将部门内多次合并与中间快照压缩为 **1 条带语义任务标题的单亲线性提交**（亦可传 `message` 自定义提交信息，或显式传 `strategy: "no-ff"` / `--no-ff` 保留分支拓扑）。对嵌套部门目标显式传 `squash` 会在任何 Git/目录变更前拒绝并保留现场，不静默降级；目标与策略统一由 `resolveMergeTarget` 按 canonical 路径判定（旧记录 `parentPath` 指向根别名仍按根目标），CLI、boss 工具预检与实际 merge 同源，且预检先于弹确认与释放驻留目录。
-
-## 界面
+Two write tasks running in the same directory trample each other's half-finished diffs, so **parallel** write tasks each get a temporary git worktree:
 
 ```
-─ steward · 对话对象 boss · 2 人 · 1 运行 ────────────────── esc 退出 ─
- 1. ● 阿岩 · worker · running                               正在核对第二段
+/steward change README and docs together   →  the boss dispatches two workers in the same turn
+worker A: .pi/steward/worktrees/<task A>/ (branched off the current branch)
+worker B: .pi/steward/worktrees/<task B>/ (branched off the current branch)
+  ↓ once both are done, the receipt carries a [worktree] path, and the boss can accept with the worktree tool or by hand
+worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, message? })  # the boss inspects the diff and merges locally (the root main branch squashes into a single linear commit by default, nested department main branches default to no-ff and refuse squash), discards, or cleans stale worktrees (never pushes)
+/steward worktree show <taskId>     # show committed, staged, unstaged and untracked changes
+/steward worktree merge <taskId> [--squash|--no-ff] [-m "<title>"]  # merge back into the registered base branch (the root main branch squashes into a single linear commit by default, nested department main branches three-way --no-ff to keep the base and refuse --squash); multi-word notes need quotes, the two strategy flags are mutually exclusive, and the isolated scene is cleaned up on success
+/steward worktree drop <taskId>     # discard changes: delete the worktree and branch
+/steward worktree prune [--all-teams] [--include-squashed] [--dry-run] # safely clean stale worktrees (empty/merged/missing directory) and merged orphan branches (including retired teams); "merged" is judged by base..HEAD commit counts, dirty or unmerged directories are never touched (empty commits, net-zero changes and hand-squashed unique history are kept by default; --include-squashed cleans orphan branches whose net changes git cherry proves merged, --dry-run only previews)
+```
+
+- **Facts and context ride in the dynamic state block**: once any member of a task completes, the system extracts this round's real changed files from git (excluding `.pi/steward*`) together with a compact conclusion into `.pi/steward/facts.json` (including a marker for merges still pending; after merging the marker is cleared and the state-root map `<paths.root>/map.md` — a code skeleton of the repository — is refreshed from the actual merge base (nested department merges refresh it too, and direct writes by the boss re-refresh it), while a new task clears it). The shared board `board.md`, the bounded handover notes `notes/<name>.md` (8000 characters by default, trimming the oldest entries) and `facts.json` all land in the member's `[STEWARD ACTIVE]` state block (`[BOARD]` / `[NOTES]` / `[FACTS]`), anchored at the tail under a slow-moving scope and frozen in place across turns, never re-pasted into dispatch bodies. When a reused member's session grows too long, compact it by hand with `/steward compact <member|all> [note]`.
+
+- **A write task waits when the main directory is busy; `isolate: true` writes in parallel**: when a write task is already running in the main directory, a later write task without `isolate` waits for it to finish and then picks a working directory according to the parallel situation at that point; when dispatching across turns or departments, pass `isolate: true` in `create_task` to give that write task its own git worktree immediately without waiting for the main-directory writer. If the dispatched `files` overlap with another member's in-flight write task (file or parent/child directory), `create_task` returns a non-blocking boundary-overlap warning. A department `worker`'s write task never uses the main directory: if the department already has a main branch (or the department manager dispatches and lazily creates one), the worktree is always branched off the department main branch and merged back after the manager accepts.
+- **Isolated sessions exit lazily**: after an isolated task completes, the member releases the worktree session and checkout lock via `release-dir` immediately (so acceptance or merging can start at once) instead of eagerly rebuilding an idle session in the main directory; the next dispatch lazily starts one in the target directory, sharing `ModelRuntime` inside the same rack to cut cold-start cost.
+
+- **Isolate only when parallel**: with a single write task, or in a non-git repository / detached HEAD, everything runs in the main directory —
+  an extra checkout would hide what the boss just committed, for no benefit.
+- **No silent overwrite**: when a worktree is created by hand and the main directory has uncommitted changes, the request is refused outright (no stashing or overwriting on your behalf); parallel dispatch tolerates existing main-directory changes, and each worktree branches off HEAD without carrying those changes along.
+- **Cross-process consistency**: roster, approval and handover reads/writes are wrapped in state locks under `.pi/steward-locks/` (`node:sqlite` file locks, released by the OS when a process exits). Two foregrounds running at once never overwrite each other's approval outcome or lose names. Clearing state keeps lock files.
+- Tasks of the same member run in order. Acceptance merges or discards must wait until the member has left the isolated directory. Task ids and bases are stored with the project, so they survive a restart.
+- **Cleanup after a squash acceptance**: the root main branch squashes by default, so the isolated branch's commits are not ancestors of the main branch; automatic cleanup (prune and drop without force) never deletes that unique history just because the tree contents match. When the default squash produced no new commit (empty commit, net-zero change, or already hand-squashed) while the branch still holds unmerged commits, merge itself reports success but keeps the worktree and branch, hinting at `strategy: "no-ff"` to preserve history or a confirmed `drop` with `force: true`; empty branches and branches that are already ancestors are cleaned as usual. After delivery keeps the scene and files are moved away, merge can be retried, and whether the retry cleans up depends on that merge's result (success is not guaranteed after base or branch state changes) — identical files never mean merged history.
+- Previews and automatic acceptance skip `.pi/steward/`, `.pi/steward-locks/` and the legacy `.steward/`. If a branch already committed such state, the merge pauses and keeps the worktree.
+- The checkout directory has its own lock: the foreground holds a shared lock while dispatching, the rack takes another once it receives the directory, and acceptance or discard needs an exclusive one. If the foreground is killed while the rack keeps running, another foreground cannot clean that directory.
+- **Conflicts keep the scene**: `merge` never rolls back automatically; the worktree, the temporary branch and the conflict markers in the target directory all stay (three-way merges detect `MERGE_HEAD` and hint at `git merge --abort`, root-main-branch `squash` merges detect `.git/SQUASH_MSG` and hint at `git reset --merge`), and `merge` lists the conflicting files for you (or the boss) to resolve.
+- **Two-layer merge strategy (internal three-way `--no-ff` keeping the base, root main branch squashing into one linear commit)**: `reviewer` never creates isolated directories; a `manager` creates its department main branch and `worktree` on demand (`worktree init`, or the first isolated dispatch branches off the parent branch automatically), and merging staff parallel tasks into the **department main branch** (plus `worktree sync`) always uses a three-way `git merge --no-ff`, so the common ancestor of parallel sibling branches inside the same department never breaks; the final merge into the **user's root main branch** by the boss uses `strategy: "squash"` by default, compressing the department's several merges and intermediate snapshots into **1 single-parent linear commit carrying the task title semantics** (a custom `message`, or an explicit `strategy: "no-ff"` / `--no-ff` preserving branch topology, are also accepted). Passing `squash` explicitly for a nested department target is refused before any Git or directory change and keeps the scene, never silently downgrading; target and strategy are resolved together by `resolveMergeTarget` against canonical paths (an old record whose `parentPath` points at a root alias is still treated as the root target), and the CLI, the boss tool's precheck and the actual merge share one source, with the precheck running before the confirmation popup and the release of the resident directory.
+
+## Interface
+
+```
+─ steward · talking to boss · 2 people · 1 running ──────── esc to exit ─
+ 1. ● 阿岩 · worker · running                       checking the second paragraph
  2. ○ 小满 · worker · idle
-   … 原生聊天区（表格、代码块、工具调用都还是 pi 原生渲染）…
+   … the native chat area (tables, code blocks and tool calls keep pi's native rendering) …
    ↑15k ↓1.6k R21k CH45.0% $0.048 1.9%/500k (auto)            (magpie)
 ```
 
-- **不画整屏框、也不接管 footer**：status 行贴在编辑器上方（`setWidget(…, {placement:"aboveEditor"})`），
-  pi 自己的页脚（路径/分支/token/上下文/模型）始终露着 —— 早先那一版用整屏 overlay + `setFooter`
-  把屏幕包成粗框，页脚就看不见了。聊天区一行不改（逐条消息加竖线会破坏 markdown）。
-- 面板贴在输入框上方，**最下面恒为一行状态条**：对话对象、团队人数和运行数，宽度充足时也显示任务名；有成员卡住或失联时右侧显示 `⚠ N 异常`；右端提示随状态联动（boss 忙时显示 `esc 中断`，空闲时显示 `esc 退出`）。
-- boss 有执行计划时，状态条上方挂出计划框（最多 9 行）：`╭─ boss 计划 · k/N · 备注` 标题，下面每步一行 `│ ✓ 已完成 / ● 进行中 / ○ 待办`；没有计划时面板只剩状态条一行。成员名单不再常驻面板，完整名单（含编号与内部 `name`）用 `/steward status`，团队全景用 `/steward view`。
-- 切到某个成员（`/steward switch <name>`）时状态条的对话对象跟着变，上方挂出聚焦块：聚焦头（`╭─ ● 阿岩 · worker/研发部 · running`）、他的三态步骤（如有）和实时日志：固定 8 行、内容往上滚，
-  保留原始换行、缩进、标点和最近的工具详情，正在写的那一行用 `▸` 标出来。
-- 窄窗口（60 列以下）只留状态条，任务名先让位，对话对象和计数始终保留。
-- 在输入框按 `Esc`：boss 正在运行时先中断当前轮，输入框有字时先清空输入，真空闲时退出模式（后台任务继续运行）。
+- **No full-screen frame and no footer takeover**: the status line sits above the editor (`setWidget(…, {placement:"aboveEditor"})`),
+  and pi's own footer (path/branch/tokens/context/model) always stays visible — the early version wrapped the screen in a heavy frame with a full-screen overlay + `setFooter`
+  and the footer disappeared. The chat area is not touched at all (adding a gutter bar to each message would break markdown).
+- The panel sits above the input box, **always ending in a single status line**: conversation target, team size and running count, plus the task name when there is room; a stuck or lost member adds `⚠ N abnormal` on the right; the right-edge hint follows the state (boss busy shows `esc to interrupt`, idle shows `esc to exit`).
+- While the boss has an execution plan, a plan box hangs above the status line (at most 9 lines): a `╭─ boss plan · k/N · note` header and one line per step `│ ✓ done / ● running / ○ pending`; without a plan the panel is just the status line. The member list no longer lives in the panel: the full roster (indexes and internal `name`) comes from `/steward status`, and the whole team from `/steward view`.
+- Switching to a member (`/steward switch <name>`) moves the status line's target and hangs a focus block: a focus header (`╭─ ● 阿岩 · worker/研发部 · running`), its three-state steps (if any) and the live log — a fixed 8 lines scrolling upward,
+  keeping original newlines, indentation, punctuation and the latest tool details, with the line being written marked `▸`.
+- Narrow windows (under 60 columns) keep only the status line: the task name yields first, the target and counts always stay.
+- Pressing `Esc` in the input box: while the boss is running it aborts the current turn, with text in the box it clears the input, and when truly idle it exits the mode (background tasks keep running).
 
-## 角色（工具集是硬限制，不靠 prompt 自律）
+## Roles (the tool set is a hard limit, not prompt discipline)
 
-| 角色 | 工具集 | 职责 |
+| Role | Tool set | Responsibility |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
-| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓），向直属下属与子部长派活验收并向上级汇报 |
-| worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report(kind="done")` 交卷 |
-| reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
-| planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | 纯只读调研与拆解方案；可随时 `report({ to: "boss" })` 越级 |
+| boss | foreground session, full tool set (including `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`) | global gatekeeping: read-only investigation, creating its own root task, forming the team, delegating by default to direct staff (personally only tiny edits and global verification), accepting and closing, merging linearly and delivering |
+| manager | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | a small boss for its department: maintains its board, creates the department main branch on demand and performs fine-tuning/conflict resolution plus the department's `worktree merge`/`sync` inside the department worktree (writing straight to the git root is hard-blocked until it has entered the department worktree), dispatches and accepts for its direct reports and sub-managers, and reports upward |
+| worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | does the work; inside a department it may `talk` only to colleagues and its manager (never `talk` the boss), and delivers with `report(kind="done")` |
+| reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | read-only + runs tests, **no write permission**; may `report({ to: "boss" })` at any time |
+| planner | read/grep/find/ls/codemode + get_task/plan/talk/report/wait | pure read-only investigation and decomposition; may `report({ to: "boss" })` at any time |
 
-- **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `worktree` / `board` / `note` / `create_task` / `update_task` / `rework_task` / `finish_task` / `talk` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_task` 对 `codemode` 脚本开放。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
-- `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
+- **`codemode` for everyone and the `model-only` boundary**: pi's built-in `codemode` sandboxed script tool is enabled by default for the boss (activated automatically when entering steward mode) and for every staff role (the `models` API is off on the member side to respect per-role model tiers and save tokens); every state-writing, control-flow and management tool (foreground and background: `wait` / `plan` / `hire` / `fire` / `dept` / `worktree` / `board` / `note` / `create_task` / `update_task` / `rework_task` / `finish_task` / `talk` / `report` / `pause` / `resume`) is marked `exposure: "model-only"`, and only the pure read-only query tool `get_task` stays open to `codemode` scripts. Set `"codemode": false` in the global `~/.pi/steward/config.json` or the project `.pi/steward/config.json` to turn it off.
+- **`bwrap` kernel sandbox for read-only roles (on by default on Linux)**: on Linux, `bash` for `reviewer` and for a `manager` inside a git repository that has not yet moved into its department main-branch worktree (the restriction lifts once it has) runs wrapped in `bwrap --ro-bind / / --tmpfs /tmp` by default (disable with the config key `"readonlySandbox": false`); inside it `/tmp` is a writable **tmpfs living only for a single command** (dropped afterwards, never kept across calls; when the cwd itself sits under `/tmp` the tmpfs is not mounted and `/tmp` goes read-only with the rest of the system). On non-Linux hosts, without `bwrap`, or with user namespaces disabled, it degrades automatically to the read-only role convention.
+- `manager` is capability-isomorphic with `boss` (it holds `write`/`edit`/`bash`/`board`/`worktree`) but is guarded twice, by directory and by level: inside a git repository it is hard-blocked from `write`/`edit` on the root main directory until it enters its department `worktree`, and `worktree merge` is strictly limited to its own department main branch (merging its superior's or the root main branch is forbidden).
 
-### 只读是约定，不是沙箱（已接受的风险）
+### Read-only is a convention, not a sandbox (already accepted risk)
 
-员工会话从 Pi 的扩展配置加载 Bili（`billion-context`）后，可使用 `compress`、`decompress`、`search_context` 等已注册的上下文工具。未加载 Bili 时沿用角色工具表。通过 rack 协议显式指定的工具清单优先。
+Member sessions load Bili (`billion-context`) from pi's extension config and may then use the registered context tools such as `compress`, `decompress`, `search_context`. Without Bili they fall back to the role tool table. A tool list passed explicitly through the rack protocol takes precedence.
 
-`reviewer` 的工具白名单里**有 `bash`**，虽在 Linux + `bwrap` 可用环境下默认开启了 `readonlySandbox` 内核只读挂载兜底，但在非 Linux、未装 `bwrap` / 禁用 user namespace 或设 `"readonlySandbox": false` 时，`bash` 仍能跑 `printf >> file`、`git checkout`、`rm`——在这些降级场景下「只读」仍是**角色约定**（工具表 + prompt），**不是文件系统层面的强制**。任何能让它跑起命令的提示词注入，都可能让它改到文件。
+The `reviewer` allowlist **does contain `bash`**: on Linux with `bwrap` available the `readonlySandbox` kernel read-only mount backs it by default, but on non-Linux hosts, without `bwrap`, with user namespaces disabled, or with `"readonlySandbox": false`, `bash` can still run `printf >> file`, `git checkout`, `rm` — in those degraded scenarios "read-only" remains a **role convention** (tool table + prompt), **not a filesystem-level enforcement**. Any prompt injection that gets it to run commands can make it change files.
 
-我们**故意**保留 `bash`：审查需要跑测试、看 git 历史、读构建产物，去掉它审查就只剩看代码。接受这个风险的后果与建议：
+We **deliberately** keep `bash`: review needs to run tests, read git history and inspect build artifacts; without it, review is just reading code. The consequences and recommendations of the accepted risk:
 
-- 后果一：守规矩的 reviewer 不会改文件；不守规矩的（被注入、被自己的好胜心驱使）能改。
-- 后果二：多个成员同时跑在**同一个工作目录**里，误改会直接影响别人和你的仓库。
-- 建议：跑不可信的活（外部仓库、陌生 prompt）时放进容器/一次性 clone；重要分支先提交再派活，出事能用 `git diff` 看清并回滚。
-- 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（`reviewer` 去掉 `bash`）——代价是审查只能读、不能跑测试。
-- `reviewer` / `planner` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
-- 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（`.pi/steward/sessions/<name>.jsonl`，重招的第 2 代起是 `<name>.<代次>.jsonl`，与成员名同形时让位到 `sessions/<name>/<代次>.jsonl`）。
-- 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
-- 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
+- Consequence one: a well-behaved reviewer will not touch files; a misbehaving one (injected, or driven by its own zeal) can.
+- Consequence two: several members run in **the same working directory**, so a mistaken edit hits other people's work and your repository directly.
+- Recommendation: run untrusted work (external repos, unfamiliar prompts) inside a container or a one-off clone; commit important branches before dispatching so a mishap can be inspected with `git diff` and rolled back.
+- To tighten it, edit `ROLE_TOOLS` in `src/rack/rack-protocol.ts` (drop `bash` from `reviewer`) — at the cost of read-only review that cannot run tests.
+- `reviewer` / `planner` may report upward past their manager with `report({ to: "boss" })`.
+- Conversation and panels always address members by codename; `name` only appears in filesystem paths (`.pi/steward/sessions/<name>.jsonl`, and from the second generation of a re-hire `<name>.<generation>.jsonl`; when the name itself looks like a generation, it yields to `sessions/<name>/<generation>.jsonl`).
+- Review is **selective**: the boss decides at dispatch time whether a reviewer is needed; without one, the report says in one line "not reviewed, because …".
+- Departments are **standing headcount**, not a grouping for one task: membership persists across tasks, department members are managed by their manager, and with the manager seat vacant the department enters a "awaiting appointment" state (receipts and reports during the vacancy are persisted per department and delivered in arrival order after an appointment or recall).
 
-## 落盘脱敏：status 里只有工具名（M13）
+## Redaction on disk: status only keeps tool names (M13)
 
-`.pi/steward/status/<name>.json` 是明文文件，所以落盘前会剥掉两类东西：
+`.pi/steward/status/<name>.json` is a plain-text file, so two kinds of content are stripped before it is written:
 
-- `currentTool`（人话版，含参数，例如 `bash export TOKEN=… && curl …`）→ 只留 `currentToolName`（`bash`）；
-- `lastText` / `recent` / `preview`（模型原文）及 `planCurrent`（当前步骤标题与备注）→ 全部丢掉，仅保留纯计数 `planDone` / `planTotal`。
+- `currentTool` (the human-readable form including arguments, e.g. `bash export TOKEN=… && curl …`) → only `currentToolName` (`bash`) survives;
+- `lastText` / `recent` / `preview` (the model's own text) and `planCurrent` (the current step title and note) → dropped entirely, keeping only the pure counters `planDone` / `planTotal`.
 
-内存里那份不剥，面板与 `/steward` 状态里照样看得到人话；只有**磁盘**和**每轮注入块**里没有参数。
-理由：`bash export TOKEN=…` 等于把密钥写进仓库；注入块每轮都进模型上下文，参数里的用户内容会一路跟着走。
+The in-memory copy is not stripped, so panels and `/steward status` still show the human-readable form; only **disk** and the **per-turn injection block** are argument-free.
+Rationale: `bash export TOKEN=…` would write a secret into the repository, and the injection block enters the model context every turn, so user content inside arguments would follow it all the way.
 
-## 命名
+## Naming
 
-每个成员两个名字：
+Every member has two names:
 
-- `name`：稳定 ASCII id（`w1` / `docs`），用于目录与会话文件名。
-- `codename`：真正叫出口的人名（阿岩 / 小满 / 老陈）。岗位名（`docs` / `worker` / `fixer` / `dev` 及带 `bot`/数字后缀的变体）**会被打回**。
+- `name`: a stable ASCII id (`w1` / `docs`) used for directories and session file names.
+- `codename`: the actual human name spoken aloud (阿岩 / 小满 / 老陈). Role names (`docs` / `worker` / `fixer` / `dev`, and variants carrying `bot`/numeric suffixes) **are rejected**.
 
-面板与对话里一律用 codename，文件系统一律用 name。
+Panels and conversation always use the codename; the filesystem always uses the name.
 
-## 批量招人 / 开除
+## Bulk hiring / firing
 
 ```jsonc
 hire({ members: [
@@ -229,170 +227,170 @@ hire({ members: [
 fire({ names: ["w1", "w2"] })
 ```
 
-- 按招完的总人数计算。已有团队扩至少于 10 人免审批；达到 10 人及以上后，仅单批达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需要审批。需要审批时，申请列出整批拟聘成员，由用户一次决定。
-- `department` **留空 = 直属 boss**（不进任何部门）。进一个还不存在的部门时，这一批里要么
-  只有一个人（它先落位，部长等 boss 补任），要么带一名 `role: "manager"` 的部长。
-- 任何一个名字重复、代号是岗位名、或超硬上限（默认 30）都会**整批拒绝**，不做半批。
+- The count is the total after hiring. Growing an existing team by fewer than 10 people needs no approval; once the team has 10 or more, only a single batch reaching 30% of the current size (rounded up — 3 or more at once for a 10-person team) needs approval. When approval is required the request lists the whole batch and the user decides once.
+- An empty `department` **means direct to the boss** (no department). When targeting a department that does not exist yet, the batch must either
+  hold exactly one person (it lands first and the manager seat waits for the boss to appoint one) or include a `role: "manager"` member.
+- A duplicate name, a codename that is a role name, or exceeding the hard cap (30 by default) **rejects the whole batch** — never a partial one.
 
-### 部门
+### Departments
 
-部门跨任务常驻，支持**多级树形嵌套**（默认 `maxDepartmentDepth = 2`，即 `boss → 一级部门 → 二级子部门 → 员工` 共 3 级管理层，可在 `config.json` 配置），且**建部必须带部长**（部长必须是已在岗成员）。boss 与未达层级上限的部长均可通过 `dept` 工具调整组织架构，用户也可用 `/steward dept` 命令直接管理：
-
-```
-/steward dept                                    # 按完整多级树形列部门 + 直属 boss 成员
-/steward dept new 研发部 林舟                        # 建一级部门「研发部」，林舟任部长（同时升为 manager）
-/steward dept new 平台组 陈屿 --parent 研发部         # 在「研发部」下建二级子部门「平台组」，陈屿任子部长
-/steward dept move 平台组 阿岩 何明                # 将已有成员调入目标部门（传 direct 调回直属 boss）
-/steward dept lead 研发部 阿贰                       # 部长离任后补任或换任
-```
-
-- **部门名用职能名**（如 `研发部` / `质量部` / `前端部`），禁止技术名词或代码目录（如 `core` / `cache` / `runtime`）；帮助与本文示例都按此写。
-- **按部门建制、分治阈值与跨角色记忆蒸馏**：`hire` 支持 `departments` 参数按常驻职能部门一次完成建部、任命部长与配齐组员（也支持嵌套子部门与向已有部门补员，并兼容 `members` 直属招人）；直属人数达 `directSpanRemindThreshold`（默认 7 人，可在 `/steward settings` 中调整或设为 `0` 关闭）时 `hire` 会给出建部/划分子部门提醒（纯软提醒，不硬拦）。调用 `dept` 建部、调人或换帅后，系统自动 `rebind` 受影响成员的角色与工具、刷新 `[STEWARD ACTIVE]` 编制块，并静默写入组织变更通知（不额外唤醒模型、不打断在途任务）。凡发生真实角色切换（如普通成员升任部长、原部长卸任回落为普通成员），系统自动按克隆同款逻辑对原会话执行记忆蒸馏：以只追加新根分支（`parentId: null`）清空全部旧角色对话、思考、系统注入块与执行类工具历史，仅保留去重后的只读调研与近期结论（超过可配阈值 `cloneInlineTokenLimit`，默认 `50000` tokens 时由 Pi 自动压缩），同时 100% 保留旧分支历史计费与用量账本。
-- **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
-- **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和规划者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
-- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
-- 员工提示词首行写明归属（`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`）。
-- 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
-
-### 暂离、解散与召回
-
-`fire` **不是销毁**，是暂离：人停手、任务停、现场写进归档，30 分钟内可以召回。
+Departments persist across tasks and support **multi-level nesting** (default `maxDepartmentDepth = 2`, i.e. three management layers `boss → first-level department → second-level sub-department → staff`, configurable in `config.json`), and **a department must be created with a manager** (who must already be on the roster). The boss and any manager below the depth cap can reshape the organization with the `dept` tool, and the user can manage it directly with `/steward dept`:
 
 ```
-/steward fire 阿岩              # 暂离一个人；返回归档文件路径
-/steward dept suspend 研发部    # 整个部门暂离；返回 dept-<hash>-<时间>.md
-/steward recall                 # 看还有谁在召回窗口里（剩几分钟）
-/steward recall 阿岩            # 召回一个人（恢复原 role/部门/代号/会话文件）
-/steward recall --dept 研发部   # 整个部门召回
+/steward dept                                    # list departments as the full multi-level tree plus direct-to-boss members
+/steward dept new 研发部 林舟                        # create the first-level department 研发部 with 林舟 as manager (also promoted to role manager)
+/steward dept new 平台组 陈屿 --parent 研发部         # create the second-level sub-department 平台组 under 研发部 with 陈屿 as sub-manager
+/steward dept move 平台组 阿岩 何明                # move existing members into the target department (pass direct to move them back to the boss)
+/steward dept lead 研发部 阿贰                       # appoint or replace a manager after the seat empties
 ```
 
-- 归档写在 `.pi/steward/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、
-  会话文件与召回截止时间。解散部门时多一份整部门清单。
-- 运行中与排队中的任务在暂离那一刻就停（`stopMemberWork()`），不再有新回执。
-- **30 分钟按实际时间算**，截止点随项目保存（`team.json` 的 `recalls`）；逾期自动离职，归档与历史报告仍可查。
-- 召回**只校验在岗人数硬上限**（默认 30），不再走审批；恢复的是同一个人：原代号、原角色、原部门、
-  同一份会话文件（接着上次的记忆）。单独召回时原部门已解散的话，人回「直属 boss」。
-- 整部门召回时部长一并回来；部长在那 30 分钟里已被彻底注销的，`/steward dept lead <部门> <成员>` 补任。
+- **Department names must be functional names** (e.g. `研发部` / `质量部` / `前端部`); technical terms and code directories (e.g. `core` / `cache` / `runtime`) are forbidden, and both the help text and these examples follow that rule.
+- **Staffing by department, span thresholds and cross-role memory distillation**: `hire` accepts a `departments` argument that creates standing functional departments complete with a manager and members in one call (nested sub-departments and top-ups of existing departments are supported too, alongside direct `members`): when the number of direct reports reaches `directSpanRemindThreshold` (7 by default, adjustable or set to `0` to disable via `/steward settings`), `hire` emits a department/sub-department reminder (a soft hint, never a hard block). After `dept` creates a department, moves members or swaps managers, the system `rebind`s the affected members' roles and tools, refreshes the `[STEWARD ACTIVE]` staffing block, and silently writes an org-change notice (without waking models or interrupting in-flight tasks). Whenever a real role switch happens (an ordinary member becoming a manager, a demoted manager returning to the ranks), the system distils that member's session memory exactly like a clone: it appends a new root branch (`parentId: null`) that wipes all previous role conversation, thinking, injected blocks and execution-tool history while keeping the deduped read-only investigation and recent conclusions (auto-compacted by pi above the configurable `cloneInlineTokenLimit`, 50000 tokens by default), and 100% of the old branch's billing and usage ledger is preserved.
+- **Two-level downward visibility and tree isolation**: in `[TEAM]`, the boss and every manager share one downward visibility model (level one: direct members and direct sub-managers, who get dispatched first; level two: the sub-managers' direct reports; deeper levels are transparent to superiors, and the boss keeps explicit `taskId` queries and a global fallback). Ordinary members see the full straight-line reporting chain (e.g. `second-level manager → first-level manager → boss`) plus department colleagues; managers see and collaborate only with sibling managers under the same parent (hard isolation across branches); human-facing views such as `/steward view`, `/steward dept` and `/steward status` always show the complete multi-level tree.
+- **No department means direct to the boss**: managers cannot reach them and they have no management authority. A sitting manager may hire executors, reviewers and planners only for its own department, and its `worktree` inspect/clean scope covers the department and its direct sub-departments (merging the main branch still belongs to the boss).
+- When a manager leaves, the department stays with a vacant manager seat. Proactive reports and receipts for the departed manager's tasks are kept per department in `.pi/steward/handover.json` (when a second-level sub-manager reports upward and the parent seat is vacant, the message lands in the parent department's handover book too), and are handed to the new manager in arrival order after an appointment. Each message is cleared from the handover book only after it is written into the member's session; failed deliveries are kept.
+- The first line of a member's prompt states its affiliation (`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`).
+- The fallback department `general` in old rosters is migrated to "direct to boss" on load (`migrateDirect()`).
 
-## boss 用的工具
+### Suspension, dissolution, and recall
 
-| 工具 | 作用 |
+`fire` **is not destruction**, it is suspension: the person stops, the tasks stop, the scene is archived, and it can be recalled within 30 minutes.
+
+```
+/steward fire 阿岩              # suspend one person; returns the archive file path
+/steward dept suspend 研发部    # suspend a whole department; returns dept-<hash>-<time>.md
+/steward recall                 # see who is still inside the recall window (minutes left)
+/steward recall 阿岩            # recall one person (restores role/department/codename/session file)
+/steward recall --dept 研发部   # recall a whole department
+```
+
+- Archives live in `.pi/steward/archive/`: one per member, listing **what was in hand when it stopped** (running / queued / reported + the report summary),
+  the session file and the recall deadline. Dissolving a department writes one more whole-department list.
+- Running and queued tasks stop at the moment of suspension (`stopMemberWork()`); no further receipts arrive.
+- **The 30 minutes are wall-clock**, the deadline is stored with the project (`recalls` in `team.json`); after it the member leaves automatically, while archives and historical reports stay readable.
+- Recall **only checks the hard headcount cap** (30 by default) and needs no approval; it restores the same person: original codename, role, department,
+  and the same session file (continuing the previous memory). If the original department was dissolved when recalling one person, that person returns to "direct to boss".
+- A whole-department recall brings the manager back too; if the manager was fully deregistered during those 30 minutes, `/steward dept lead <dept> <member>` appoints a new one.
+
+## Tools the boss uses
+
+| Tool | Purpose |
 | --- | --- |
-| `plan({ note?, taskId?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，持有多条活跃任务时可显式传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
-| `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
-| `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
-| `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | 正式立项或向直属梯队派活（`target: "boss"` 自建根任务，或派给直属人员挂入目标 `[TASKS]`；部门有在任部长时默认硬拦越级直派，仅紧急止损显式传 `overrideManager: true`）；支持 ≤20 字简短 `title` 与任务树血缘；`goal` 只写核心目标，其余字段按需选填 |
-| `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
-| `rework_task({ taskId, text, overrideManager? })` | 显式打回未达标工单返工（限 2400 字内）：重激活回 `active`、持久化 `[最新返工要求]` 至对方 `[TASKS]`、保留既有 `plan` 并重挂原隔离 `worktree` |
-| `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
-| `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
-| `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
-| `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`，可传 `message`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
-| `note({ target, text, mode? })` | 写交接笔记到 `.pi/steward/notes/<name>.md`（默认 `mode: "append"` 追加，传 `"replace"` 整篇替换） |
-| `board({ content?, department? })` | 读写根看板 `.pi/steward/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
-| `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
-| `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
-| `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
+| `plan({ note?, taskId?, steps })` | the shared 2-8 step three-state personal checklist (pass `[]` to clear; with several active tasks pass `taskId` explicitly; trivial or 1-2 step work must never call it; no popup, no re-anchor, prefix cache preserved, returns the zero-token constant receipt `"Plan updated"`) |
+| `hire({ members: [...] })` | bulk hiring; the empty-team first batch and growth past 30% once the team has 10+ members go through a no-time-limit approval, everything else joins directly |
+| `fire({ names: [...] })` | bulk suspension (not destruction): tasks stop at once, the scene is written to `.pi/steward/archive/`, and `/steward recall` works for 30 minutes; only after that does the member really leave |
+| `dept({ action, ... })` | org restructuring: `create` founds a department/sub-department (existing members can be moved in the same call), `move` reassigns existing members (including back to the boss), `lead` appoints/replaces a manager, `dissolve` safely dissolves an empty shell with no members, no sub-departments, no pending handover backlog and no unmerged worktrees; roles are rebound, `[STEWARD ACTIVE]` is refreshed and affected members are notified silently |
+| `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | formal kickoff or dispatch to direct staff (`target: "boss"` creates the root task, or a dispatch to a direct report is written into the target's `[TASKS]`; when a department has a sitting manager, level-skipping dispatch is hard-blocked by default and only emergency damage control passes `overrideManager: true`); supports a ≤20 character `title` and task-tree lineage; `goal` carries only the core objective and the other fields are optional |
+| `update_task({ taskId, title?, goal?, ... })` | amend an open task's contract and title in place; if the report's task sits in `pending_review` it is reactivated and switched back to its original isolated worktree |
+| `rework_task({ taskId, text, overrideManager? })` | explicitly send an unmet task back for rework (2400 characters max): reactivates it to `active`, persists `[最新返工要求]` into the target's `[TASKS]`, keeps the existing `plan` and re-attaches the original isolated `worktree` |
+| `get_task({ taskId?, section? })` | pull everyone's live busy state, each member's open tasks and `k/N` step progress (default `section: "assigned"`), or pass `section: "plan"` / `"all"` for the whole team's active step tree, or `taskId` for one task's details |
+| `finish_task({ taskId, outcome?, summary? })` | formally accept and close a member's task or the boss's own root task (routine acceptance leaves `summary` empty; the `Plan` is archived into the report); closure or cancellation hints at cleaning stale worktrees |
+| `talk({ target, text, taskId?, overrideManager? })` | pure communication or pre-acceptance fact verification toward direct staff (400 characters max, never moves task state, never triggers rework; no progress nagging, no code/logs, no courtesy receipts) |
+| `worktree({ action, taskId?, strategy?, message?, force? })` | inspect (`list`/`show`), merge locally (`merge`; the root main branch squashes into a single linear commit by default, nested department main branches default to `no-ff` and refuse `squash`, `message` is supported, never pushes), discard (`drop`), or safely clean stale directories and merged orphan branches (`prune`) |
+| `note({ target, text, mode? })` | write a handover note to `.pi/steward/notes/<name>.md` (default `mode: "append"`, `"replace"` overwrites the whole file) |
+| `board({ content?, department? })` | read/write the root board `.pi/steward/board.md` (layered sync to direct reports and first-level departments); passing `department` reads a direct department's board only (a manager holds the same `board` tool to maintain its own department board) |
+| `wait({ tasks?, mode? })` | end this turn; refused without in-flight tasks or unanswered messages; default `mode: "any"` pipeline (any completion or progress wakes at once, with a built-in 1 hour fallback carrying in-flight progress and step snapshots); an explicit `mode: "all"` gathers several parallel tasks' normal receipts into one wake. Every member may call it |
+| `pause({ reason? })` | pause every working member, saving the current tasks, ledger and worktree state; idle members stay idle |
+| `resume()` | resume paused work: drop the old state block, inject a fresh `[STEWARD ACTIVE]` block and wake the original members; idle members stay idle |
 
-成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 600 字内、reviewer 200 字内）交卷等待上级 `finish_task` 结单（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` / `planner` 随时越级，部门内普通 `worker` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
+On the member side there is also `report({ text, kind, taskId?, to?, severity?, reason? })` (`kind` required, plus `get_task({ taskId? })` for everyone): with a `taskId` it routes to the dispatcher, without one it reports to the direct superior; `kind: "done"` distils the delivery by role template (600 characters max, 200 for a reviewer) and waits for the superior's `finish_task` (with a single active task the `taskId` binds automatically, several parallel tasks require it explicitly), `kind: "progress"` syncs a milestone (non-interrupting, waking an idle superior immediately), and `kind: "blocker"` reports a problem or blockage with priority; `to: "boss"` lets `reviewer` / `planner` skip levels at any time, while an ordinary `worker` or a sub-department manager inside a department may skip levels only in extreme severity while passing both `severity: "critical"` and a non-empty `reason`, cc'ing the direct superior.
 
-## 状态注入（仿 pi-goal-x）
+## State injection (modeled on pi-goal-x)
 
-`context_with_system` 将 `display:false` 的单块 `[STEWARD ACTIVE]` 状态消息按尾部锚定方式注入给 boss 与成员读取（状态消息不落盘，历史里永远只保留 1 份）。`LiveContext` 采用全员统一的双层 `scope` / `lazyScope` 搭便车重锚策略：强一致状态变动（如 Boss 空团队首建/告警/审批/外部 `/steward` 命令、成员自身任务/笔记/角色部门/工作目录变更）立刻重锚；弱一致变动（如 Boss 自身工具引发的编制/黑板/根单/收尾变更、成员的 `[TEAM]`/`[BOARD]` 广播）仅标记漂移，在显式压缩、下次强一致重锚或首次漂移后满 33 次请求时才重锚刷新（`plan` 与 `facts` 永不触发重锚，默认不按固定时间猜 TTL 过期），最大化保住前缀缓存。详设计见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)。
+`context_with_system` injects a single `display:false` `[STEWARD ACTIVE]` state message, anchored at the tail, for the boss and members to read (state messages are never persisted, so history only ever holds one copy). `LiveContext` uses one shared two-layer `scope` / `lazyScope` piggyback re-anchor strategy: strong-consistency changes (e.g. the boss's empty-team bootstrap, warnings, approvals, external `/steward` commands, or a member's own task/notes/role/department/working-directory changes) re-anchor immediately; weak-consistency changes (e.g. staffing/board/root-task/closure changes triggered by the boss's own tools, or a member's `[TEAM]`/`[BOARD]` broadcasts) only mark drift and re-anchor on an explicit compaction, the next strong re-anchor, or the first drift once 33 requests have passed (`plan` and `facts` never trigger a re-anchor, and TTL expiry is never guessed from wall-clock time), maximising prefix-cache survival. See [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md) for the full design.
 
 ```
 [STEWARD ACTIVE team=2 tasks=1]
 [TEAM]
-直属（优先派活）: 老周(manager)/研发部
-研发部下级（由老周统筹）: worker×1
+direct (dispatch first): 老周(manager)/研发部
+研发部 reports (coordinated by 老周): worker×1
 [TASKS active=1]
 Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 [BOARD]
-# 目标 …
+# Goal …
 ```
 
-有任务且花名册为空、待批/拒批、尚未建立根任务、团队暂停或出现卡死告警时，尾部会按需追加 `[NOW]` 段提示下一步动作；进入已组队且已建根任务的常态执行期后，`[NOW]` 自动隐去以避免每轮重复说教。同时 `context_with_system` 会在 Token 0 将宿主默认编码助手 `<preamble>` 替换为当前角色专属首段人设（不改写用户显式 `customPrompt`，跨轮 100% 字节一致保缓存）。自由文本经 `sanitizeSectionPayload` 防段落逃逸。
+With tasks pending and an empty roster, pending/rejected approvals, no root task yet, a paused team or a stuck-member warning, a `[NOW]` section is appended on demand to suggest the next step; once the team is staffed and a root task exists in the normal execution phase, `[NOW]` disappears to avoid repeating the same lecture every turn. `context_with_system` also replaces the host's default coding-assistant `<preamble>` at token 0 with the current role's own first-section persona (without rewriting an explicit user `customPrompt`, and byte-identical across turns so the cache survives). Free text passes through `sanitizeSectionPayload` against section escapes.
 
-## 架构
+## Architecture
 
-- **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
-- **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
-- **模型与思考强度分层（含多级部长继承）**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 配置合并（项目优先，`roleModels` / `roleThinking` / `managerModels` / `managerThinking` 均按键合并，项目里写成 `""` 或 `null` 可清除全局覆盖），`hire` 也可传 `model` / `thinkingLevel` 覆盖单人配置。其中 `managerModels` / `managerThinking` 支持按部门嵌套深度（`"1"` = 一级部长、`"2"` = 二级部长…）单独配置，未配置的子部门部长默认逐级继承直属上级模型与思考强度（兼容旧 `roleModels.manager` 作为 L1 兜底）。生效优先级：`单人覆盖 > 部长对应层级配置（或角色配置）> 上级部长/上级层级配置 > boss 当前模型与思考强度 > Pi 默认`。未单独配置模型的成员默认跟随 boss 当前模型（boss 切模型后下次派活自动同步）；模型名无法解析或缺少 provider 凭证时自动回退 Pi 默认模型并弹出 warning，不阻塞派活。
-- **员工上下文压缩策略与会话内热配置（`/steward settings`）**：可在 `config.json` 中或直接在会话窗口运行 `/steward settings`（别名 `/steward setting`，默认英文界面并内置 `language` 项切换 `en`/`zh`；支持搜索、`←`/`→` 方向键调整数值、Enter 纯数字输入、多级部长模型/思考子菜单与即时热生效；非交互模式或加 `--plain` 输出纯文本，也支持 `/steward settings set <key> <value> [--global|--project|--team]`）调整全部可配置项（含 `hireApprovalMinSize` 扩编审批起始人数，默认 10；`directSpanRemindThreshold` 划分部门直属提醒人数，默认 7，0 关闭）。其中 `memberCompaction` 独立控制员工侧上下文压缩（不影响前台 boss）：`memberCompaction.bili` 默认 `true`（用户已安装 `billion-context` 时自动引入，未安装则不引入；设为 `false` 可禁止员工加载 `billion-context` 及其工具，仅保留给 boss）；`memberCompaction.triggerRatio` 默认 `0.7`（Pi 原生自动压缩默认在上下文达到模型窗口 70% 时触发，设为 `0` 关闭比例上限、沿用 Pi 默认配置），可选 `memberCompaction.maxTokens` 叠加绝对 token 硬顶（取更紧上限）。修改 `codemode`、`bossDelivery`、超时、审批阈值与视图动效后立刻热生效；修改员工压缩/沙箱/角色或部长模型后不打断在途回合，受影响成员下次派活自动按新配置平滑重建。
-- **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
-- **回合级 Token 追踪与成本窗口**：默认开启全链路脱敏埋点，记录 boss 前台、`rack` 成员、工具/旁路用量与 Bili 压缩税到 `.pi/steward/logs/token-trace.jsonl`（可用 `PI_STEWARD_TOKEN_TRACE=0/false/off/none` 关闭或传自定义路径，`PI_STEWARD_TOKEN_TRACE_MAX_BYTES` 控制轮转体积，默认 10 MiB）。`/steward cost` 在交互终端打开 6 页签全屏成本分析窗口（总览、成员、工具与沟通、缓存与压缩、明细流水、目标树；列表仅展示成员中文代号，详情弹窗保留英文 ID 与任务编号）；`--plain` 或非交互环境自动回退纯文本报表，`/steward cost goals --plain` 单独输出目标树归因纯文本。
-- **招人审批**：首批组队必须审批。已有团队招完少于 10 人时免审批，达到 10 人后单批人数达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册。需审批的申请先保存到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。
-- **成员任务串行**。同一成员上一个写任务结算、退出隔离目录后，才开始下一单（非写角色支持多任务并行激活防跨部门死锁）。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
-- **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只做只读调研（命令进只读沙箱）、维护根任务与 `plan`、等待审批；修改文件与向成员派活都被拦着。批准入册后默认委派团队开工，极简改动与全局验证也支持 boss 亲自执行。
-- **卡住告警与活跃续期超时**：有工具在跑或模型请求还开着时不判 `stuck`；请求结束后的无事件静默超过阈值（`stallTimeoutMs`，默认 120 秒）才标为 `stuck` 并唤醒派活人。任务执行超时（`taskTimeoutMs`，默认 900 秒，设为 `0` 可关闭）采用**活跃续期**：只要成员持续有吐字、工具起止或新回合事件就会自动刷新计时，长任务不会在工作途中被误杀；真正无活动超时或达到可选的总活跃时长上限（`maxTaskDurationMs`，默认 `0` 不限）时，会先主动 `abort` 后台成员会话再结算失败报告。
-- **状态语义**：`dead`（×）只表示「这个人的进程/会话现在真没了」（rack 崩溃的一瞬、投递就抛的那一次），重连成功即回 `idle`；**一轮任务失败（超时/报错/无正文）只等于这一轮失败**，成员回 `idle`，原因写在 note 里——他不会因为一次超时就变成「死人」，也不会因此拒绝接活。重启后磁盘上的 `running`/`stuck`/`waiting`/`dead` 显示为 `interrupted`。未完成的派活等用户在原会话说「继续」。 Pi 的 `/reload` 会中断旧员工进程，扩展重载后在同一会话和原工作目录自动续跑本次中断的任务。
+- **The foreground is the boss**: no separate session is opened for the boss. `before_agent_start` appends `agents/boss.md` to the system prompt inside the mode and restores it on exit.
+- **rack subprocesses**: every `rackSize` (6 by default) members share one `pi` subprocess, and each member is one in-process `AgentSession` (measured at roughly +13MB PSS per session versus about 193MB for a standalone process). While the process lives, several members work concurrently.
+- **Model and thinking-level tiers (including multi-level manager inheritance)**: user-level `~/.pi/steward/config.json` and project-level `.pi/steward/config.json` merge (project wins; `roleModels` / `roleThinking` / `managerModels` / `managerThinking` merge per key, and an empty string or `null` in the project clears the global override), and `hire` may also pass `model` / `thinkingLevel` for one member. `managerModels` / `managerThinking` accept per-nesting-depth keys (`"1"` = first-level manager, `"2"` = second-level …); an unconfigured sub-department manager inherits its direct superior's model and thinking level level by level (the legacy `roleModels.manager` remains an L1 fallback). Effective priority: `per-member override > the manager tier config (or role config) > the superior manager / superior tier config > the boss's current model and thinking level > the pi default`. Members without their own model follow the boss's current model (synced on the next dispatch after the boss switches models); an unresolvable model name or a missing provider credential falls back to the pi default model with a warning, without blocking the dispatch.
+- **Member context compaction policy and in-session hot config (`/steward settings`)**: every configurable knob can be set in `config.json` or directly in the session window with `/steward settings` (alias `/steward setting`, English UI by default with a built-in `language` entry switching `en`/`zh`; supports search, `←`/`→` to adjust numbers, Enter for plain numeric input, sub-menus for multi-level manager model/thinking and immediate hot application; non-interactive mode or `--plain` prints text, and `/steward settings set <key> <value> [--global|--project|--team]` also works), including `hireApprovalMinSize` (the headcount at which growth approvals start, 10 by default) and `directSpanRemindThreshold` (the direct-report count that triggers a department reminder, 7 by default, `0` to disable). `memberCompaction` controls member-side compaction independently (it never affects the foreground boss): `memberCompaction.bili` defaults to `true` (pulled in automatically when the user has `billion-context` installed, never installed otherwise; `false` forbids members from loading `billion-context` and its tools, reserving them for the boss); `memberCompaction.triggerRatio` defaults to `0.7` (pi's native auto-compaction triggers at 70% of the model window; `0` disables the ratio cap and keeps pi's default), and an optional `memberCompaction.maxTokens` adds an absolute token ceiling (the tighter one wins). Changes to `codemode`, `bossDelivery`, timeouts, approval thresholds and view animations apply instantly; changes to member compaction/sandbox/roles or manager models never interrupt an in-flight turn, and affected members rebuild smoothly under the new config on their next dispatch.
+- **Crash self-healing**: after the rack is killed a member goes `dead → idle`, the process is re-spawned automatically, state is replayed from the session file (role and dedicated prompt included), and unfinished work retries the same taskId (never runs twice).
+- **Turn-level token tracing and the cost window**: redacted instrumentation is on by default, recording the boss foreground, `rack` members, tool/bypass usage and the Bili compaction tax into `.pi/steward/logs/token-trace.jsonl` (`PI_STEWARD_TOKEN_TRACE=0/false/off/none` disables it or points at a custom path, and `PI_STEWARD_TOKEN_TRACE_MAX_BYTES` controls the rotation size, 10 MiB by default). `/steward cost` opens the 6-tab full-screen cost window in an interactive terminal (overview, members, tools and communication, cache and compaction, ledger, goal tree; lists show only member codenames while detail popups keep the English ids and task ids); `--plain` or a non-interactive environment falls back to a text report, and `/steward cost goals --plain` prints just the goal-tree attribution.
+- **Hire approvals**: the first team build must be approved. Growing an existing team by fewer than 10 needs no approval; once the team has 10, a single batch reaching 30% of the current size (rounded up — 3 or more at once for a 10-person team) needs approval, and anything below joins directly. A request needing approval is saved to `.pi/steward/approval.json` and then a popup lists the batch for the user to "hire" or "reject". Approvals have no time limit. Esc postpones it, a new session restores it automatically, and `/steward status` reopens it.
+- **Member tasks are serial**. A member starts the next task only after the previous write task has settled and it has left the isolated directory (non-writing roles support several tasks in parallel to prevent cross-department deadlocks). Each task keeps its own report. Receipts and manager summaries can still be delivered into a member session via `followUp`.
+- **The initial team must be approved**: going from 0 to N is the one moment that deserves a human nod, so it never counts as a small quota and never passes automatically. While waiting, only read-only investigation (commands inside the read-only sandbox), root-task upkeep and `plan` are allowed; file edits and dispatches to members are blocked. Once approved, the team is delegated by default to start, and the boss may still personally make tiny edits and run global verification.
+- **Stuck warnings and the activity-renewed timeout**: a member is not judged `stuck` while a tool runs or a model request is open; only an event-free silence past the threshold (`stallTimeoutMs`, 120s by default) after the request ends marks it `stuck` and wakes the dispatcher. Task execution timeouts (`taskTimeoutMs`, 900s by default, `0` to disable) use **activity renewal**: as long as the member keeps emitting text, starting/ending tools or opening turns, the timer refreshes, so long tasks are never killed mid-work; on a genuine no-activity timeout, or when the optional total active-duration cap (`maxTaskDurationMs`, `0` = unlimited by default) is reached, the background member session is `abort`ed first and only then a failure report settles.
+- **State semantics**: `dead` (×) only means "this person's process/session is really gone right now" (the instant a rack crashes, the one delivery that throws), and a successful reconnect returns `idle`; **a failed turn (timeout/error/no body) is only a failed turn**, the member returns `idle` with the reason in a note — it never becomes a "dead" person over one timeout, and never refuses work because of it. After a restart, on-disk `running`/`stuck`/`waiting`/`dead` display as `interrupted`. Unfinished dispatches wait for the user to say "continue" in the original session. pi's `/reload` interrupts the old staff processes, and after the extension reloads it resumes the interrupted tasks in the same session and original working directories.
 
-## 布局
+## Layout
 
 ```
 .pi/steward/
-  config.json                     # 可选：项目级共享配置（全局 → 项目 → 团队 三层继承）
-  active-team                     # 当前激活团队指针（默认 default）
-  tmp/                            # 项目共享临时目录（临时日志/验证产物；后台按 24h TTL 与 200 MiB 上限自动清扫，也可用 /steward clear 手动清空）
-  teams/<name>/                   # 所有团队统一存放于此（未取名的默认团队即 teams/default/）
-    agents/                       # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
-    board.md                      # 根共享看板：boss 写，直属看全文、一级部门看标题大纲
-    boards/<dept>.md              # 部门级共享看板：对应部长写，本部门看全文、直属子部门看标题大纲
-    facts.json                    # 同任务内已完成事实与改动文件共享缓存
-    map.md                        # 自动生成的仓库目录与关键符号骨架（<paths.root>/map.md）
-    team.json                     # 花名册、部门索引和累计用量，revision 与 tombstones 记录状态转换
-    approval.json                 # 待批雇佣申请及其终态
-    worktrees/                    # 并行写任务的临时 git worktree 目录
-    worktree-index/               # 待验收工作树的任务编号、归属部门、基线分支和提交
-    tasks.json                    # 统一任务真相源（version=2：未结单任务、状态、交付正文与在途运行快照）
-    tasks/<task-id>.md            # 超长任务完整正文落盘（供 get_task 按需读取）
-    archive/                      # 暂离成员与解散部门的现场归档
-    status/<name>.json            # 每成员脱敏状态（仅保留工具名）
-    reports/<task-id>.md          # 每任务报告（含「boss 亲自动手: N 次」）
+  config.json                     # optional: project-level shared config (global → project → team, three layers)
+  active-team                     # pointer to the active team (default: default)
+  tmp/                            # project-shared temp dir (temporary logs/verification artifacts; swept in the background on a 24h TTL and 200 MiB cap, or emptied by hand with /steward clear)
+  teams/<name>/                   # every team lives here (an unnamed default team is teams/default/)
+    agents/                       # boss.md, role overrides <role>.md and per-member personas <name>.md (editable)
+    board.md                      # root shared board: the boss writes it, direct reports read it in full, first-level departments read the heading outline
+    boards/<dept>.md              # department board: its manager writes it, the department reads it in full, direct sub-departments read the heading outline
+    facts.json                    # shared cache of completed facts and changed files within a task
+    map.md                        # auto-generated repository directory and key-symbol skeleton (<paths.root>/map.md)
+    team.json                     # roster, department index and cumulative usage; revision and tombstones record state transitions
+    approval.json                 # pending hire requests and their terminal outcomes
+    worktrees/                    # temporary git worktree directories for parallel write tasks
+    worktree-index/               # task id, owning department, base branch and commits of worktrees awaiting acceptance
+    tasks.json                    # the unified task source of truth (version=2: open tasks, state, delivery bodies and in-flight run snapshots)
+    tasks/<task-id>.md            # full bodies of very long tasks (read on demand by get_task)
+    archive/                      # scene archives of suspended members and dissolved departments
+    status/<name>.json            # per-member redacted state (tool names only)
+    reports/<task-id>.md          # per-task report (including "boss did it personally: N times")
     logs/
-      metrics.jsonl               # 每任务结算指标（耗时/用量增量/缓存命中/费用/worktree/重试）
-      task-history.jsonl          # 已结单/停止任务历史账本
-      timeline.jsonl              # /steward view 协作消息流水线记录
-      token-trace.jsonl           # 回合级 Token 消耗追踪（每轮 API 往返一条）
-    notes/<name>.md               # 交接笔记（自动控长保留最新条目）
-    handover.json                 # 部长空缺期间攒下的汇报与回执，补任后按序交付
-    sessions/<name>.jsonl         # 会话 transcript（不入 git）；同名重招的新人是 <name>.2.jsonl，
-                                  # 若名字本身与代次同形（如成员 a.2）会让位到 <name>/<代次>.jsonl
-    config.json                   # 可选：当前团队专属配置覆盖（覆盖 rackSize/maxTeamSize/maxDepartmentDepth/cloneInlineTokenLimit/memberCompaction/阈值/超时/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view）
+      metrics.jsonl               # per-task settlement metrics (duration/usage delta/cache hits/cost/worktree/retries)
+      task-history.jsonl          # ledger of closed and stopped tasks
+      timeline.jsonl              # collaboration message pipeline record for /steward view
+      token-trace.jsonl           # turn-level token tracing (one line per API round trip)
+    notes/<name>.md               # handover notes (auto-trimmed to the newest entries)
+    handover.json                 # reports and receipts accumulated while a manager seat is vacant, delivered in order after an appointment
+    sessions/<name>.jsonl         # session transcript (not in git); a re-hired namesake is <name>.2.jsonl,
+                                  # and when the name itself looks like a generation (e.g. member a.2) it yields to <name>/<generation>.jsonl
+    config.json                   # optional: per-team config override (overrides rackSize/maxTeamSize/maxDepartmentDepth/cloneInlineTokenLimit/memberCompaction/thresholds/timeouts/bossDelivery/roleModels/roleThinking/codemode/readonlySandbox/view)
 
-.pi/steward-locks/teams/<name>/   # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
+.pi/steward-locks/teams/<name>/   # cross-process state locks and checkout locks (released on process exit, kept by clear)
 ```
 
-一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理 `.pi/steward/tmp/` 临时文件，清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
+One project directory holds one `.pi/steward/`; two bosses never share state. Multiple teams are supported side by side: every team is isolated under `.pi/steward/teams/<name>/` (the unnamed default team under `.pi/steward/teams/default/`, each keeping its own `team.json`, sessions, task ledger, worktrees and the `metrics.jsonl`, `token-trace.jsonl`, `timeline.jsonl`, `task-history.jsonl` under `logs/`; lock directories are isolated under `.pi/steward-locks/teams/<name>/`). Config supports three-layer inheritance (global `~/.pi/steward/config.json` → project `.pi/steward/config.json` → team `teams/<name>/config.json`). Only the user can switch teams, via `/steward team` or the `PI_STEWARD_TEAM=<name>` environment variable (several terminals may each bind a different team, switching away automatically `pause`s the previous team's running tasks and switching back can `resume`), fully transparent to the boss; `/steward clear` only cleans temporary files under `.pi/steward/tmp/`, while emptying a given or the current team uses `/steward team clear [name] [--force]` (never deleting project-level config, other teams' data or logs).
 
-两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
+Outcomes of the two review rounds and their verification live in the [review/closure table](docs/REVIEW-RESOLUTION.md). `pnpm check:docs` validates the numbering and assertion references.
 
 ## Develop
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm check          # 类型检查、lint、单测、文档断言、strip-types 直跑校验（默认精简输出，失败时完整展开）
-pnpm check:verbose  # 同 pnpm check，展开全部通过明细（等价于 PI_UNIT_VERBOSE=1 pnpm check）
+pnpm check          # type checks, lint, unit tests, doc assertions, strip-types direct-run check (terse output by default, full detail on failure)
+pnpm check:verbose  # like pnpm check but prints every passing detail (equivalent to PI_UNIT_VERBOSE=1 pnpm check)
 pnpm typecheck      # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
-pnpm lint           # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
-pnpm unit           # 整套 Vitest 单测（= vitest run；可传测试文件或 -t 关键字筛选，明细看 PI_UNIT_VERBOSE=1）
-pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细）
-pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
-pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、planner 只读、manager 能派活
-pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
-pnpm probe:insert   # 真起 rack 子进程，验证成员跑活时再插一条 followUp 不被拒、两条都跑完
-pnpm probe:generation # 真起 rack 子进程，验证解雇同名重招时旧会话真被 dispose（换代次不复用旧会话）
-pnpm probe:reply    # 真起 rack 子进程，验证回执只追加 custom_message、3 秒内不额外触发一轮模型
-pnpm probe:terminal # 真起 rack 子进程，验证成员这轮抛出时报告落 failed 并带错误文本
-pnpm e2e            # tmux 里真跑一遍闭环
+pnpm lint           # Biome over the TypeScript and JavaScript in src/, test/ and scripts/
+pnpm unit           # the whole Vitest suite (= vitest run; pass test files or a -t keyword filter, details via PI_UNIT_VERBOSE=1)
+pnpm check:docs     # doc assertions (pass --verbose / -v for every passing detail)
+pnpm analyze:tokens # analyse .pi/steward/logs/token-trace.jsonl (accepts --sessions / --file / --json)
+pnpm probe:roles    # really spawn a rack subprocess and assert reviewer gets no write, planner is read-only, manager can dispatch
+pnpm probe:bili     # really spawn a rack subprocess and check Bili tool admission with an isolated extension fixture
+pnpm probe:insert   # really spawn a rack subprocess and verify a followUp inserted mid-task is accepted and both complete
+pnpm probe:generation # really spawn a rack subprocess and verify a re-hired namesake's old session is really disposed (no generation-reuse)
+pnpm probe:reply    # really spawn a rack subprocess and verify a receipt only appends a custom_message and triggers no extra model turn within 3s
+pnpm probe:terminal # really spawn a rack subprocess and verify a member throwing this turn settles the report as failed with the error text
+pnpm e2e            # run the whole loop for real inside tmux
 pnpm dev            # pi -e .
 ```
 
-单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit` 即 `vitest run`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
+All unit tests live under [`test/`](test/) as `*.test.ts` grouped by functional domain (Vitest 4), and `pnpm unit` is `vitest run`: the whole suite by default, or specified files (`pnpm unit test/workflow/task-model-tree.test.ts`) or a `-t <keyword>` title filter. Vitest uses `pool: "forks"` fork isolation — SQLite file locks, `process.chdir`, spawn and signal races are steadiest in a dedicated process pool. Async failures are never swallowed: an un-awaited rejection reddens that file and the whole `pnpm unit` run, so there is no silent "it finished but asserted nothing". `pnpm unit` and `pnpm check:docs` are terse by default (summary only on success, skipped items still shown, full detail on failure); set `PI_UNIT_VERBOSE=1` for detail (shortcut `pnpm check:verbose`, the same switch puts Vitest in verbose reporter mode and turns `silent` off). Tests that need model responses always use local fixtures (a temporary `PI_CODING_AGENT_DIR` plus a local openai-completions endpoint) and never rely on real credentials or any `*_API_KEY` in the environment.
 
-[CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
+[CI](.github/workflows/ci.yml) runs `pnpm check` on pull requests and `master` updates, needing no model credentials. [Nightly TUI E2E](.github/workflows/nightly.yml) runs daily and can be triggered manually on the default branch. It installs Python 3 and tmux and calls OpenAI `gpt-5.4` with the repository secret `OPENAI_API_KEY`; a missing secret records the skip reason.
 
-`pnpm e2e` 用 tmux 在临时项目里启动 Pi，然后断言 29 项行为，涵盖 boss 建立根任务、首次雇佣审批和入册、普通及 56 列终端的状态条与页脚，以及成员修正演示 README 并提交报告。传入 `--keep DIR` 时，演示项目建在 DIR 的新子目录内。任一断言失败时退出码为 1。
+`pnpm e2e` starts pi inside a temporary project with tmux, then asserts 29 behaviours covering the boss creating a root task, the first hire approval and roster join, the status bar and footer for a normal and a 56-column terminal, and a member fixing a demo README and delivering a report. When `--keep DIR` is passed, the demo project is created in a new subdirectory of DIR. Any failed assertion exits with code 1.
 
-`python3 scripts/e2e-tui.py --selfcheck` 可离线验证判据和审批按键，使用模拟的 tmux 输出及审批状态。
+`python3 scripts/e2e-tui.py --selfcheck` validates the criteria and approval keystrokes offline, using simulated tmux output and approval state.

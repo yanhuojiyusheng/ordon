@@ -24,7 +24,7 @@ it("L1：每个子命令都在 README 的用法表里，wipe/reset 写明是 cle
 		.map((match) => match[1])
 		.filter((sub) => !readme.includes(`/steward ${sub}`));
 	expectNot(missing.length, `README 缺这些子命令：${missing.join(", ")}`);
-	expect(readme.includes("/steward wipe") && readme.includes("旧名字"), "wipe/reset 要标成 clear 的兼容名").toBeTruthy();
+	expect(readme.includes("/steward wipe") && (readme.includes("旧名字") || /legacy name/i.test(readme)), "wipe/reset 要标成 clear 的兼容名").toBeTruthy();
 });
 
 it("L4：状态锁的回调必须是同步的（async 一 await 就提前解锁）", () => {

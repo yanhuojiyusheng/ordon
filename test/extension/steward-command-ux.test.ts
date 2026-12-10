@@ -134,8 +134,8 @@ it("文档口径：审批阈值的三要素与 README 描述一致", async () =>
 		expect(!(v.smallQuota && v.needsApproval), `${current}+${batch}：小额度与需要审批不能同时为真`).toBeTruthy();
 	}
 	const readme = readFileSync(join(root, "README.md"), "utf8");
-	expect(/首批[^\n]*审批/.test(readme), "README 要写明首批雇佣必须审批").toBeTruthy();
-	expect(/没有时限|等多久|无时限/.test(readme), "README 要写明审批没有时限").toBeTruthy();
+	expect(/首批[^\n]*审批|first (?:team build|batch)[^\n]*approv/i.test(readme), "README 要写明首批雇佣必须审批").toBeTruthy();
+	expect(/没有时限|等多久|无时限|no time limit/i.test(readme), "README 要写明审批没有时限").toBeTruthy();
 });
 
 
