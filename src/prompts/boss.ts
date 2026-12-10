@@ -5,16 +5,16 @@ import { departmentOf, membersOf } from "../team/department.js";
 import { DEFAULT_CONFIG, type Team } from "../team/types.js";
 import { readPromptTemplate } from "./template.js";
 
-/** boss 的内置系统提示词（聚焦团队控制与交付把关，始终由代码注入）。 */
+/** Built-in boss system prompt (focused on team control and delivery gating; always injected by code). */
 export const BOSS_PROMPT = readPromptTemplate("./boss.md");
 
-/** 空团队收到 `/steward <任务>` 时按需注入的招募与建制指引。 */
+/** Recruitment and staffing guidance injected on demand when an empty team receives `/steward <task>`. */
 export const STAFFING_EMPTY_PROMPT = readPromptTemplate("./staffing-empty.md");
 
-/** 已有团队收到 `/steward <任务>` 时按需注入的编制评估指引模板。 */
+/** Staffing-assessment guidance template injected on demand when an existing team receives `/steward <task>`. */
 export const STAFFING_EXISTING_TEMPLATE = readPromptTemplate("./staffing-existing.md");
 
-/** `/steward init` 写入 `.pi/steward/agents/boss.md` 的项目自定义补充模板。 */
+/** Project-specific addendum template written to `.pi/steward/agents/boss.md` by `/steward init`. */
 export const BOSS_CUSTOM_TEMPLATE = [
 	"# Boss Project Addendum (optional)",
 	"",
@@ -26,8 +26,8 @@ function readCustomPromptFile(filePath: string): string | undefined {
 		const content = readFileSync(filePath, "utf8").trim();
 		return content || undefined;
 	} catch {
-		// 文件是目录、不可读或被并发重写时忽略补充文件：
-		// buildBossPrompt 每轮 before_agent_start 都跑，不能因为补充文件读不到就整体抛错。
+		// A directory, unreadable file or concurrent rewrite makes the addendum unusable: ignore it.
+		// buildBossPrompt runs on every before_agent_start turn, so it must not throw just because the addendum cannot be read.
 		return undefined;
 	}
 }
@@ -43,7 +43,7 @@ function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
 }
 
 /**
- * 拼装 boss 的最终系统提示：内置控制提示词始终保留；若存在 `.pi/steward/agents/boss.md` 则追加其补充说明。
+ * Compose the boss's final system prompt: the built-in control prompt is always kept; when `.pi/steward/agents/boss.md` exists, its addendum is appended.
  */
 export function buildBossPrompt(paths?: StewardPaths): string {
 	const custom = readBossCustomPrompt(paths);
@@ -51,17 +51,17 @@ export function buildBossPrompt(paths?: StewardPaths): string {
 }
 
 /**
- * 直属规模提醒在模板里的**单一英文措辞**：模板（`staffing-*.md`）统一写成 `7+ direct reports`，
- * 于是可配置阈值只需一处数值替换（`7+` → `N+`）与一处「≤ 0 关闭」剔除。
- * 关闭时按模板里的两种句式整段剔除提醒，不留半句：
- * - `(… / 7+ direct reports)` → 剔除 ` / 7+ direct reports`；
- * - `7+ direct reports exist, … or …` → 剔除 `7+ direct reports exist, a large-scale multi-round refactor is planned, or `，余下条件仍成句。
+ * The direct-span reminder carries a **single English wording** across the templates: `staffing-*.md` always writes `7+ direct reports`,
+ * so a configurable threshold needs only one numeric substitution (`7+` → `N+`) and one `≤ 0 means off` cut.
+ * When off, the whole reminder is cut following the templates' two sentence shapes, never leaving half a sentence:
+ * - `(… / 7+ direct reports)` → drop ` / 7+ direct reports`;
+ * - `7+ direct reports exist, … or …` → drop `7+ direct reports exist, a large-scale multi-round refactor is planned, or `, and the remaining conditions still read as a sentence.
  */
 const DIRECT_SPAN_VALUE_RE = /7\+ direct reports/g;
 const DIRECT_SPAN_ZERO_CUT_RE =
 	/ \/ 7\+ direct reports|7\+ direct reports exist, a large-scale multi-round refactor is planned, or |7\+ direct reports exist or /g;
 
-/** 按配置的直属规模阈值改写建制指引（默认阈值原样返回）。 */
+/** Rewrite the staffing guidance per the configured direct-span threshold (the default threshold returns the text unchanged). */
 export function applyDirectSpanThreshold(text: string, threshold?: number): string {
 	if (threshold === undefined || threshold === DEFAULT_CONFIG.directSpanRemindThreshold) return text;
 	const span = Math.floor(threshold);
@@ -70,9 +70,9 @@ export function applyDirectSpanThreshold(text: string, threshold?: number): stri
 }
 
 /**
- * 按当前花名册生成 `/steward <任务>` 单次下发的团队建制指引：
- * - 花名册为空：注入按任务难度三档招募与按职能建部的完整指引；
- * - 已有成员：概括现有直属/部门编制，引导 boss 评估新增需求是否需复用、补员或建部。
+ * Generate the one-shot team staffing guidance delivered with `/steward <task>` from the current roster:
+ * - empty roster: inject the full guidance for three-tier hiring by task difficulty and functional department building;
+ * - existing members: summarize the current direct/department layout and steer boss to judge whether new demand reuses, adds to, or builds a department.
  */
 export function buildTaskStaffingPrompt(
 	team: Team,
@@ -109,5 +109,5 @@ export function buildTaskStaffingPrompt(
 	);
 }
 
-/** 默认完整 boss 提示词（未配置 `.pi/steward/agents/boss.md` 时的基线）。 */
+/** Default full boss prompt (the baseline when `.pi/steward/agents/boss.md` is not configured). */
 export const DEFAULT_BOSS_PROMPT = buildBossPrompt();

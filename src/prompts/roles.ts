@@ -8,10 +8,10 @@ import { readPromptTemplate } from "./template.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
-/** `.pi/steward/agents/<name>.md` 中归角色/boss 占用的保留文件名，不能被成员补充层跨角色误读。 */
+/** Reserved file names under `.pi/steward/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
 const RESERVED_ROLE_PROMPT_NAMES = new Set(["boss", "manager", "worker", "reviewer", "planner"]);
 
-/** 各角色的内置提示词（职责边界、协作约定与工作风格合一）。 */
+/** Built-in prompts for each role (responsibility boundary, collaboration conventions and working style in one). */
 export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 	worker: readPromptTemplate("./worker.md"),
 	reviewer: readPromptTemplate("./reviewer.md"),
@@ -20,12 +20,12 @@ export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 };
 
 /**
- * 成员的默认直属上级：
- * - 部门内非部长成员 → 本部门部长（空缺时向上找最近在岗祖先部长，直至 boss）；
- * - 现任子部门部长 → 父部门部长（空缺时继续向上找，直至 boss）；
- * - 一级部门部长或直属 boss 成员 → boss。
+ * The member's default direct superior:
+ * - non-manager member inside a department → that department's manager (when vacant, the nearest seated ancestor manager, up to boss);
+ * - the sitting manager of a sub-department → the parent department's manager (when vacant, keep going up to boss);
+ * - top-level department manager or a member attached directly to boss → boss.
  *
- * 部长空缺时 `deliverReport()` 会把面向该空缺部门的汇报落盘到交接簿，补任后按序交接。
+ * When a manager seat is vacant, `deliverReport()` persists reports for that vacant department to the handover book, and they are handed off in order once a manager is seated.
  */
 export function upOf(team: Team, member: Member): string {
 	if (member.role === "boss") return "boss";
@@ -35,41 +35,41 @@ export function upOf(team: Team, member: Member): string {
 	return "boss";
 }
 
-/** 读取 `.pi/steward/agents/<name>.md`；文件不存在、不可读或仅空白时返回 undefined。 */
+/** Read `.pi/steward/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
 export function readAgentPersona(paths: StewardPaths | undefined, name: string): string | undefined {
 	if (!paths) return undefined;
 	try {
 		const content = readFileSync(agentFile(paths, name), "utf8").trim();
 		return content || undefined;
 	} catch {
-		// 目录、权限不足或并发重写都会让读取抛错；提示词拼装是每轮热路径，忽略补充文件即可。
+		// A directory, insufficient permissions or a concurrent rewrite makes the read throw; prompt assembly is a per-turn hot path, so ignoring the addendum is enough.
 		return undefined;
 	}
 }
 
-/** 将成员专属补充落盘到 `.pi/steward/agents/<name>.md`（禁止覆写 boss 或内置角色保留文件）。 */
+/** Persist the member-specific addendum to `.pi/steward/agents/<name>.md` (refuses to overwrite boss or built-in role reserved files). */
 export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
 	if (RESERVED_ROLE_PROMPT_NAMES.has(name.trim().toLowerCase())) {
-		throw new Error(`拒绝写入保留角色提示词文件：${name}`);
+		throw new Error(`Refused to write a reserved role prompt file: ${name}`);
 	}
 	const file = agentFile(paths, name);
-	// 同目录临时文件 + rename：读者（每轮提示词拼装）不会读到写了一半的文件。
-	// 临时文件由 helper 独占创建并拥有，rename 失败时只清掉本次这份；沿用旧文件权限。
+	// Same-directory temp file + rename: readers (per-turn prompt assembly) never see a half-written file.
+	// The helper creates and owns the temp file exclusively; on rename failure only this run's file is removed; the old file's mode is preserved.
 	const tmp = `${file}.${process.pid}.tmp`;
 	replaceFileAtomic(tmp, file, (tmpPath) => writeTempFileKeepingMode(tmpPath, file, `${persona.trim()}\n`));
 	return file;
 }
 
 /**
- * 拼装成员系统提示（追加到宿主 system prompt 后面，不覆盖）：
- * 1. 内置角色提示词：成员共用纪律 + 对应角色完整提示词（不可被文件覆盖）；
- * 2. 可选项目补充：若 `.pi/steward/agents/<role>.md` 或 `.pi/steward/agents/<name>.md` 存在则按需追加（同名只加载一次）。
+ * Compose the member system prompt (appended after the host system prompt, never overriding):
+ * 1. built-in role prompt: shared member discipline + the full prompt of the matching role (cannot be overridden by files);
+ * 2. optional project addendum: when `.pi/steward/agents/<role>.md` or `.pi/steward/agents/<name>.md` exists, append on demand (a same-name file loads once).
  */
 export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
 	const dept = departmentOf(member);
-	// 首行必须说清身份：在哪个部门，或者直属 boss（任务 2 的验收点）。
-	// 整句由代码拼，模板里只留占位：引号、冠词与空格这类细节由每个分支自己带，
-	// 不能把拼装拆给模板（否则会拼出 `You are a member of the "docs"  department.` 这类双空格句）。
+	// The first line must state the identity: which department, or attached directly to boss (task 2's acceptance point).
+	// The whole sentence is assembled by code, leaving only placeholders in the template: quotes, articles and spacing are carried by each branch itself,
+	// and assembly must not be pushed into templates (otherwise it renders double-space sentences like `You are a member of the "docs"  department.`).
 	const where = dept ? `the "${dept}" department` : "the boss's direct staff";
 	const identity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
 	const up = upOf(team, member);

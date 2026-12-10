@@ -120,12 +120,16 @@ it("prompts：成员使用统一角色提示词，仅在存在 agents/<role|name
 		expect(hireRejected, `validateHireMembers 必须拒绝保留名 ${reserved}`).toBeTruthy();
 
 		let writeRejected = false;
+		let writeMessage = "";
 		try {
 			writeMemberPersona(paths, reserved, "恶意覆盖");
-		} catch {
+		} catch (error) {
 			writeRejected = true;
+			writeMessage = (error as Error).message;
 		}
 		expect(writeRejected, `writeMemberPersona 必须拒绝覆写保留文件 ${reserved}`).toBeTruthy();
+		// The refusal must be self-describing and carry the attempted name, not just throw any error.
+		expect(writeMessage.includes("Refused to write a reserved role prompt file") && writeMessage.includes(reserved), `拒写理由必须可读且回显保留名：${writeMessage}`).toBeTruthy();
 	}
 	expect(readFileSync(join(paths.agents, "boss.md"), "utf8").includes("这是 boss 补充"), "boss.md 不得被覆写").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
