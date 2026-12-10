@@ -151,39 +151,39 @@ export function readReportDigest(path: string): { status?: string; result?: stri
 
 /** 一条消息渲染成 markdown 小节。 */
 function renderTask(task: ArchiveTask, index: number): string {
-	const head = `### ${index + 1}. ${task.status === "running" ? "【跑着的时候被停下】" : task.status === "queued" ? "【排队中，没开始】" : task.status === "failed" ? "【已失败】" : "【已完成】"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
+	const head = `### ${index + 1}. ${task.status === "running" ? "[stopped while running]" : task.status === "queued" ? "[queued, not started]" : task.status === "failed" ? "[failed]" : "[completed]"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
 	const lines = [head, ""];
-	lines.push(`- 任务：${clipText(task.text.replace(/\n/g, " "), 400, "")}`);
-	if (task.report) lines.push(`- 报告：${task.report}`);
-	if (task.note) lines.push(`- 备注：${task.note}`);
+	lines.push(`- Task: ${clipText(task.text.replace(/\n/g, " "), 400, "")}`);
+	if (task.report) lines.push(`- Report: ${task.report}`);
+	if (task.note) lines.push(`- Note: ${task.note}`);
 	return lines.join("\n");
 }
 
 /** 把一份归档渲染成 markdown。 */
 export function renderArchive(file: ArchiveFile): string {
 	const lines: string[] = [];
-	lines.push(`# 暂离归档：${file.codename}（${file.name}）`);
+	lines.push(`# Suspension archive: ${file.codename} (${file.name})`);
 	lines.push("");
 	lines.push(
-		`- 角色：${file.role}｜部门：${file.department || "boss 直属"}`,
-		`- 原因：${file.reason === "suspend" ? "部门解散" : "个人解雇（暂离）"}`,
-		`- 暂离时间：${new Date(file.firedAt).toLocaleString()}`,
-		`- 召回截止：${new Date(file.deadline).toLocaleString()}（${Math.round((file.deadline - file.firedAt) / 60000)} 分钟内可召回，逾期自动离职）`,
-		`- 会话文件：${file.sessionFile}（召回后接着用）`,
+		`- Role: ${file.role} | Department: ${file.department || "boss direct"}`,
+		`- Reason: ${file.reason === "suspend" ? "department dissolved" : "individual dismissal (suspended)"}`,
+		`- Suspended at: ${new Date(file.firedAt).toLocaleString()}`,
+		`- Recall deadline: ${new Date(file.deadline).toLocaleString()} (recallable within ${Math.round((file.deadline - file.firedAt) / 60000)} minutes; auto-departure after that)`,
+		`- Session file: ${file.sessionFile} (reused after recall)`,
 	);
 	if (file.summary) {
-		lines.push("", "## 交接说明", "", file.summary);
+		lines.push("", "## Handover notes", "", file.summary);
 	}
 	if (file.tasks.length > 0) {
-		lines.push("", "## 停下时手上的活", "");
+		lines.push("", "## Work in hand at suspension", "");
 		file.tasks.forEach((task, index) => lines.push(renderTask(task, index), ""));
 	}
 	if (file.reports.length > 0) {
-		lines.push("## 已出的报告", "");
+		lines.push("## Reports produced", "");
 		for (const report of file.reports) lines.push(`- ${report}`);
 	}
 	lines.push("");
-	lines.push("> 召回：`/steward recall " + file.name + "`（或整部门 `/steward recall --dept " + (file.department || "…") + "`）。");
+	lines.push("> Recall: `/steward recall " + file.name + "` (or whole department `/steward recall --dept " + (file.department || "…") + "`).");
 	return lines.join("\n");
 }
 
@@ -206,20 +206,20 @@ export function writeDepartmentArchive(
 	mkdirSync(paths.archive, { recursive: true });
 	const now = entries[0]?.file.firedAt ?? Date.now();
 	const path = departmentArchiveFile(paths, department, now);
-	const lines: string[] = [`# 部门解散归档：「${department}」`, ""];
-	lines.push(`- 时间：${new Date(now).toLocaleString()}`);
-	lines.push(`- 人数：${entries.length}`);
-	if (reason) lines.push(`- 说明：${reason}`);
-	lines.push("", "## 成员归档", "");
+	const lines: string[] = [`# Department dissolution archive: ${department}`, ""];
+	lines.push(`- Time: ${new Date(now).toLocaleString()}`);
+	lines.push(`- Members: ${entries.length}`);
+	if (reason) lines.push(`- Note: ${reason}`);
+	lines.push("", "## Member archives", "");
 	for (const entry of entries) {
-		lines.push(`- ${entry.file.codename}（${entry.file.name}）→ ${entry.path}`);
+		lines.push(`- ${entry.file.codename} (${entry.file.name}) → ${entry.path}`);
 	}
 	const board = options?.board?.trim();
 	if (board) {
-		lines.push("", "## 部门看板快照", "", board);
+		lines.push("", "## Department board snapshot", "", board);
 	}
 	lines.push("");
-	lines.push(`> 整部门召回：\`/steward recall --dept ${department}\``);
+	lines.push(`> Recall whole department: \`/steward recall --dept ${department}\``);
 	writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
 	return path;
 }

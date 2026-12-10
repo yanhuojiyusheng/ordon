@@ -1104,7 +1104,7 @@ it("注入缓存：指纹与「实际渲染物」逐项对齐（Next 120 / 省�
 	// 行边界跨线：300 字整行不截断，多出一行即被丢弃 → 可见正文逐字相同、只多出「已截断」提示行。
 	const goalUnder = goalState("g".repeat(300));
 	const goalOver = goalState(`${"g".repeat(300)}\nh`);
-	expect(goalOver!.state.replace("… [已截断；完整目标：get_task()]\n", ""), "前置：跨线只新增「已截断」提示行，可见正文不变").toBe(goalUnder!.state);
+	expect(goalOver!.state.replace("… [truncated; full goal: get_task()]\n", ""), "前置：跨线只新增「已截断」提示行，可见正文不变").toBe(goalUnder!.state);
 	expect(goalUnder!.lazyScope, "跨过截断线新增「已截断」提示行，lazyScope 必须失效").not.toBe(goalOver!.lazyScope);
 
 	// 7) 成员 [NOTES]：提示同样只写「已截断」，跨线失效、同侧只忽略总字数。
@@ -1117,8 +1117,8 @@ it("注入缓存：指纹与「实际渲染物」逐项对齐（Next 120 / 省�
 	expect(notesOne.scope, `成员 scope 不该因同侧笔记总字数变化而变：${notesOne.scope} ≠ ${notesTwo.scope}`).toBe(notesTwo.scope);
 	const notesUnder = notesState("n".repeat(800));
 	const notesOver = notesState(`${"n".repeat(800)}\nz`);
-	expect(notesOver.state.includes("[已截断") && !notesUnder.state.includes("[已截断"), "前置：跨线只新增「已截断」提示行").toBeTruthy();
-	expect(notesOver.state.replace(/\n… \[已截断.*/, ""), "前置：跨线时笔记可见正文逐字相同").toBe(notesUnder.state);
+	expect(notesOver.state.includes("[truncated") && !notesUnder.state.includes("[truncated"), "前置：跨线只新增「已截断」提示行").toBeTruthy();
+	expect(notesOver.state.replace(/\n… \[truncated.*/, ""), "前置：跨线时笔记可见正文逐字相同").toBe(notesUnder.state);
 	expect(notesUnder.scope, "跨过截断线新增「已截断」提示行，scope 必须失效").not.toBe(notesOver.scope);
 	expect(notesLeft.scope, "前置：笔记正文本身必须仍在指纹里").not.toBe(notesOne.scope);
 });

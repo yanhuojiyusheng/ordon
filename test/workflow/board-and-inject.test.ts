@@ -243,7 +243,7 @@ it("注入：空团队提示立根任务并调 hire 提交首批雇佣申请", (
 	expect(!block.includes("task=修 README"), "头行不该再抄一遍任务（下面 [GOAL] 已经有了）").toBeTruthy();
 	expect(block.includes("[GOAL]\n修 README"), `应有纯 [GOAL] 段：${block}`).toBeTruthy();
 	expect(!block.includes("<objective>"), "不再使用 XML <objective> 标签").toBeTruthy();
-	expect(block.includes("hire") && block.includes("首批"), `空团队应指引调 hire 提交首批雇佣申请：${block}`).toBeTruthy();
+	expect(block.includes("hire") && block.includes("first employment request"), `空团队应指引调 hire 提交首批雇佣申请：${block}`).toBeTruthy();
 	expect(block.includes("create_task"), `空团队应提及自建根任务：${block}`).toBeTruthy();
 	expect(block.includes("[NOW]"), "应有 NOW 段").toBeTruthy();
 });
@@ -294,7 +294,7 @@ it("注入：已有团队全程无草案锁，未建根任务与已建根任务�
 		bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "用户", text: "巡检全仓", state: "active" }],
 		paused: true,
 	});
-	expect(pausedWithRoot!.state.includes("[NOW]") && pausedWithRoot!.state.includes("已暂停"), `暂停等异常事件时应按需注入 [NOW]：\n${pausedWithRoot!.state}`).toBeTruthy();
+	expect(pausedWithRoot!.state.includes("[NOW]") && pausedWithRoot!.state.includes("Team work is paused"), `暂停等异常事件时应按需注入 [NOW]：\n${pausedWithRoot!.state}`).toBeTruthy();
 });
 
 it("注入：零重锚红线 —— plan 更新不改变 Boss 与成员的 scope，重锚时顺带附在 Current 下方", async () => {
@@ -407,8 +407,8 @@ it("注入：有人有任务时只列稳定编制，不含实时工具与忙闲�
 	const block = built!.state;
 	expect(block.startsWith("[STEWARD ACTIVE team=2 tasks=1]"), `头行应只含慢变标记：${block.slice(0, 80)}`).toBeTruthy();
 	expect(!block.includes("running="), `头行不应带高频 running= 计数：${block}`).toBeTruthy();
-	expect(block.includes("一级部门（优先派活）: 老周(manager)/docs") &&
-			block.includes("docs下级（由老周统筹）: worker×1") &&
+	expect(block.includes("Departments (assign first): 老周(manager)/docs") &&
+			block.includes("docs reports (coordinated by 老周): worker×1") &&
 			!block.includes("阿岩"), `TEAM 行在部长在任时应将二级普通员工折叠为角色编制统计、不暴露下级代号：${block}`).toBeTruthy();
 	expect(!block.includes("正在 edit") && !block.includes("README.md"), `注入块不该含实时工具名或参数：${block}`).toBeTruthy();
 	expect(!block.includes("t-1(") && !block.includes("running"), `TEAM 行不应带实时忙闲与任务摘要：${block}`).toBeTruthy();
@@ -443,7 +443,7 @@ it("注入：黑板超长时截断并指路 board.md", async () => {
 	const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const long = "约束".repeat(1000);
 	const built = buildStewardState({ task: "审查", team, statuses: [], board: long, planned: true });
-	expect(built!.state.includes("已截断"), "应提示已截断").toBeTruthy();
+	expect(built!.state.includes("truncated"), "应提示已截断").toBeTruthy();
 	expect(built!.state.includes(".pi/steward/board.md"), "应指出完整内容在哪").toBeTruthy();
 	expect(built!.state.length, `块不该被黑板撑爆: ${built!.state.length}`).toBeLessThan(1400);
 

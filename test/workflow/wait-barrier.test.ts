@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -22,7 +22,11 @@ import {
 	loadTeam,
 	saveTeam,
 } from "../../src/team/team.ts";
-import { readHandover } from "../../src/workflow/handover.ts";
+import {
+	handoverFile,
+	renderHandover,
+	readHandover,
+} from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
 import {
@@ -187,7 +191,7 @@ it("屏障/F7-1：attributed done 进缓冲，全部到齐才合并唤醒 boss �
 			`收齐应合并为 1 条 queue，实际 ${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(
-			f.bossMsgs[0]!.text.includes("等待的 2 项任务已全部完成") &&
+			f.bossMsgs[0]!.text.includes("all 2 awaited tasks completed") &&
 				f.bossMsgs[0]!.text.includes("A 已修好") &&
 				f.bossMsgs[0]!.text.includes("B 已修好"),
 			`合并回执应含两段正文：${f.bossMsgs[0]!.text}`,
@@ -287,8 +291,8 @@ it("屏障/F7-3：显式 finishTask(done) 收缩 remaining 并聚合剩余回执
 			`显式结单应把 remaining 2 → 1，实际 ${entry?.remaining}`,
 		).toBe(1);
 		expect(
-			entry?.text.includes(`任务 ${a.taskId} 已验收结单`),
-			`缓冲应记「已验收结单」：${entry?.text}`,
+			entry?.text.includes(`task ${a.taskId} settled and accepted`),
+			`缓冲应记 settled and accepted：${entry?.text}`,
 		).toBeTruthy();
 		expect(
 			f.bossMsgs.length,
@@ -306,7 +310,7 @@ it("屏障/F7-3：显式 finishTask(done) 收缩 remaining 并聚合剩余回执
 			`收齐应合并投递 1 条 queue：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(
-			f.bossMsgs[0]!.text.includes("等待的 2 项任务已全部完成") &&
+			f.bossMsgs[0]!.text.includes("all 2 awaited tasks completed") &&
 				f.bossMsgs[0]!.text.includes(a.taskId) &&
 				f.bossMsgs[0]!.text.includes(b.taskId),
 			`合并回执应含两项工单：${f.bossMsgs[0]!.text}`,
@@ -334,8 +338,8 @@ it("屏障/F7-4：finishTask(cancelled) 同路结算，文案「已停止/取消
 			`取消应投递 1 条回执，实际 ${JSON.stringify(f.bossMsgs)}`,
 		).toBe(1);
 		expect(
-			f.bossMsgs[0]!.text.includes(`${a.taskId} 已停止/取消`) &&
-				f.bossMsgs[0]!.text.includes("等待提前结束"),
+			f.bossMsgs[0]!.text.includes(`${a.taskId} stopped/cancelled`) &&
+				f.bossMsgs[0]!.text.includes("wait ended early"),
 			`取消文案与 interrupted 头部应正确：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -385,7 +389,7 @@ it("屏障/F7-5：非本批工单的 done 不收缩不破屏障，仍按原语�
 		).toBeTruthy();
 		expect(
 			f.bossMsgs[1]!.text.includes(
-				"等待的 2 项任务已全部完成（合并 2 条回执）",
+				"all 2 awaited tasks completed (merged 2 receipts)",
 			),
 			`聚合头应只按本批计数：${f.bossMsgs[1]!.text}`,
 		).toBeTruthy();
@@ -432,7 +436,7 @@ it("屏障/F7-6：紧急回执立即打破屏障并带出在途工单，外来�
 			`紧急应走 steer：${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(
-			f.bossMsgs[0]!.text.includes("提前唤醒") &&
+			f.bossMsgs[0]!.text.includes("early wake") &&
 				f.bossMsgs[0]!.text.includes(b.taskId),
 			`提前唤醒应列出仍在途工单：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
@@ -543,7 +547,7 @@ it("屏障/F7-7：暂停中的部长收不到 insert 唤醒，结算聚合回执
 			handover.some(
 				(item) =>
 					item.to === "m1" &&
-					item.text.includes("全部完成") &&
+					item.text.includes("awaited tasks completed") &&
 					item.text.includes(a.taskId),
 			),
 			`结算回执应转部门交接簿：${JSON.stringify(handover)}`,
@@ -609,8 +613,8 @@ it("屏障/F7-8：同一 taskId 连续 settle 两次只记一条，collected 不
 			`应合并 1 条，实际 ${JSON.stringify(f.bossMsgs)}`,
 		).toBe(1);
 		expect(
-			!f.bossMsgs[0]!.text.includes("合并 3 条回执") &&
-				f.bossMsgs[0]!.text.includes("合并 2 条回执"),
+			!f.bossMsgs[0]!.text.includes("merged 3 receipts") &&
+				f.bossMsgs[0]!.text.includes("merged 2 receipts"),
 			`合并条数不得超过 targets：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -636,7 +640,7 @@ it("屏障/F7-9：单条 attributed done 收齐后原样交付正文，不套批
 		).toBe(1);
 		const text = f.bossMsgs[0]!.text;
 		expect(
-			!text.includes("批量回执") && !text.includes("已全部完成"),
+			!text.includes("batch receipt") && !text.includes("awaited tasks completed"),
 			`单条完工不得套批量头：${text}`,
 		).toBeTruthy();
 		expect(text.includes("A 已修好"), `正文应原样送达：${text}`).toBeTruthy();
@@ -667,7 +671,7 @@ it("屏障/F7-10：无屏障时完工回执仍按原语义 steer 直投，不被
 			`无屏障的 done 仍应 steer，实际 ${f.bossMsgs[0]!.delivery}`,
 		).toBe("steer");
 		expect(
-			!f.bossMsgs[0]!.text.includes("批量回执"),
+			!f.bossMsgs[0]!.text.includes("batch receipt"),
 			`无屏障不应出现批量头：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -876,7 +880,7 @@ it("屏障/F7-14：已终止任务的失败回执不错列在途，仍活跃的�
 		expect(!f.barrier("boss"), "失败回执应打破屏障").toBeTruthy();
 		const failed = f.bossMsgs[0]!.text;
 		expect(
-			!failed.includes("仍在途"),
+			!failed.includes("still in flight"),
 			`已终止任务不得错列在途：${failed}`,
 		).toBeTruthy();
 
@@ -903,7 +907,7 @@ it("屏障/F7-14：已终止任务的失败回执不错列在途，仍活跃的�
 		expect(!f.barrier("boss"), "阻塞回执应打破屏障").toBeTruthy();
 		const blocked = f.bossMsgs[0]!.text;
 		expect(
-			blocked.includes("仍在途") && blocked.includes(b.taskId),
+			blocked.includes("still in flight") && blocked.includes(b.taskId),
 			`阻塞任务应仍列为在途：${blocked}`,
 		).toBeTruthy();
 		await f.shutdown();
@@ -954,7 +958,7 @@ it("屏障/F7-15：他成员冒认本批 taskId 报 done 不得收缩屏障，�
 		).toBeTruthy();
 		expect(
 			f.bossMsgs[0]!.text.includes(
-				"等待的 2 项任务已全部完成（合并 2 条回执）",
+				"all 2 awaited tasks completed (merged 2 receipts)",
 			),
 			`聚合头应只按本批计数：${f.bossMsgs[0]!.text}`,
 		).toBeTruthy();
@@ -2002,12 +2006,57 @@ it("屏障/F7-16：已缓冲 done + 卡死告警不得把在途任务当结单�
 		).toBe(1);
 		const text = f.bossMsgs[0]!.text;
 		expect(
-			text.includes(`仍在途：${b.taskId}`),
+			text.includes(`still in flight: ${b.taskId}`),
 			`卡死告警应把 w2 保留在在途列表：${text}`,
 		).toBeTruthy();
 		expect(
 			text.includes("可能卡住") && text.includes("A 已修好"),
 			`聚合回执应同时含告警与已缓冲的 done：${text}`,
+		).toBeTruthy();
+	} finally {
+		await f.shutdown();
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("屏障/F7-17：旧版中文交接簿仍可读取、正文原样透传（中文锚点双兼容）", async () => {
+	const f = makeRuntime("17");
+	try {
+		// 旧版（中文文案时期）落盘的 handover.json：字段结构不变，正文是中文。
+		writeFileSync(
+			handoverFile(f.paths),
+			JSON.stringify({
+				version: 1,
+				departments: {
+					core: {
+						vacated: { m1: 1_700_000_000_000 },
+						items: [
+							{
+								id: "h-legacy",
+								kind: "receipt",
+								from: "阿一",
+								to: "m1",
+								taskId: "t-legacy",
+								text: "【阿一】任务 t-legacy 已验收结单。",
+								at: 1_700_000_000_000,
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+		const items = readHandover(f.paths, "core");
+		expect(
+			items.length === 1 && items[0]!.text.includes("已验收结单"),
+			`旧版中文交接条仍应可读：${JSON.stringify(items)}`,
+		).toBeTruthy();
+		const rendered = renderHandover(items[0]!);
+		expect(
+			rendered.includes("previous manager departed") &&
+				rendered.includes("receipt task t-legacy") &&
+				rendered.includes("已验收结单"),
+			`渲染头行英文化后正文必须原样透传：${rendered}`,
 		).toBeTruthy();
 	} finally {
 		await f.shutdown();

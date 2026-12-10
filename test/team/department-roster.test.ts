@@ -672,49 +672,49 @@ it("两级可见与汇报链：boss 与各级部长向下只看两级、底层�
 		expect(bossVis.join(","), `boss 可见名单应仅含两级（不含三级底层员工）：${bossVis.join(",")}`).toBe("direct1,l1a,l1b,l2a1,l2a2,l2b1,w_l1");
 		const bossState = buildStewardState({ team, statuses: [], task: "多级部门验收" });
 		const bossStateText = must(must(bossState, "状态块缺失").state, "状态块缺失");
-		expect(bossStateText.includes("Boss直属（优先派活）: 小直(worker)") &&
-				bossStateText.includes("一级部门（优先派活）: 林舟(manager)/eng · 周宁(manager)/qa"), `boss [TEAM] 应按分形拆清 Boss直属 与 一级部门：\n${bossStateText}`).toBeTruthy();
-		expect(bossStateText.includes("eng下级（由林舟统筹）: worker×1 · 子部门: cache、runtime") &&
+		expect(bossStateText.includes("Direct reports (assign first): 小直(worker)") &&
+				bossStateText.includes("Departments (assign first): 林舟(manager)/eng · 周宁(manager)/qa"), `boss [TEAM] 应按分形拆清 Boss直属 与 一级部门：\n${bossStateText}`).toBeTruthy();
+		expect(bossStateText.includes("eng reports (coordinated by 林舟): worker×1 · sub-departments: cache, runtime") &&
 				!bossStateText.includes("小陆") &&
 				!bossStateText.includes("陈屿"), `boss [TEAM] 在部长在任时应将二级折叠为角色编制与子部门概览，不暴露二级成员代号：\n${bossStateText}`).toBeTruthy();
 		expect(!bossStateText.includes("阿岩") && !bossStateText.includes("何明") && !bossStateText.includes("沈砚"), `boss [TEAM] 不得暴露第三级底层员工：\n${bossStateText}`).toBeTruthy();
 
 		// 1b) Boss 直属成员（小直）：上级 boss + 同级 Boss直属 + 同级 一级部门；看不到任何部门内部员工
 		const directState = buildMemberState({ member: memberOf(team, "direct1"), team, statuses: [], tasks: [], bossState: "idle" }).state;
-		expect(directState.includes("上级: boss") &&
-				directState.includes("同级 · Boss直属: 小直(worker,你)") &&
-				directState.includes("同级 · 一级部门: 林舟(manager)/eng · 周宁(manager)/qa"), `Boss 直属成员应见 boss、同级直属与一级部门部长：\n${directState}`).toBeTruthy();
+		expect(directState.includes("Manager: boss") &&
+				directState.includes("Peers · direct reports of Boss: 小直(worker,you)") &&
+				directState.includes("Peers · level-1 departments: 林舟(manager)/eng · 周宁(manager)/qa"), `Boss 直属成员应见 boss、同级直属与一级部门部长：\n${directState}`).toBeTruthy();
 		expect(!directState.includes("小陆") && !directState.includes("陈屿") && !directState.includes("阿岩"), `Boss 直属成员不得见各部门下属：\n${directState}`).toBeTruthy();
 
 		// 2) 一级部长（林舟/eng）：上级 boss + 同级 Boss直属（小直）+ 同级 一级部门（周宁/qa）+ 下级 eng直属（小陆）+ 下级 eng子部门（陈屿/cache、唐溪/runtime）+ 子部折叠编制；看不到 qa 下级（顾青、沈砚）
 		const l1State = buildMemberState({ member: memberOf(team, "l1a"), team, statuses: [], tasks: [], bossState: "idle" }).state;
-		expect(l1State.includes("上级: boss") &&
-				l1State.includes("同级 · Boss直属: 小直(worker)") &&
-				l1State.includes("同级 · 一级部门: 周宁(manager)/qa") &&
-				l1State.includes("下级 · eng直属（优先派活）: 小陆(worker)") &&
-				l1State.includes("下级 · eng子部门（优先派活）: 陈屿(manager)/cache · 唐溪(manager)/runtime"), `一级部长应按分形三层坐标展示上级/同级/下级：\n${l1State}`).toBeTruthy();
-		expect(l1State.includes("cache下级（由陈屿统筹）: worker×2") && !l1State.includes("阿岩") && !l1State.includes("何明"), `一级部长在子部长在任时应见二级子部角色编制统计而不暴露个体代号：\n${l1State}`).toBeTruthy();
+		expect(l1State.includes("Manager: boss") &&
+				l1State.includes("Peers · direct reports of Boss: 小直(worker)") &&
+				l1State.includes("Peers · level-1 departments: 周宁(manager)/qa") &&
+				l1State.includes("Reports · eng direct (assign first): 小陆(worker)") &&
+				l1State.includes("Reports · eng sub-departments (assign first): 陈屿(manager)/cache · 唐溪(manager)/runtime"), `一级部长应按分形三层坐标展示上级/同级/下级：\n${l1State}`).toBeTruthy();
+		expect(l1State.includes("cache reports (coordinated by 陈屿): worker×2") && !l1State.includes("阿岩") && !l1State.includes("何明"), `一级部长在子部长在任时应见二级子部角色编制统计而不暴露个体代号：\n${l1State}`).toBeTruthy();
 		expect(!l1State.includes("顾青") && !l1State.includes("沈砚"), `一级部长不得见外部门子部与下属：\n${l1State}`).toBeTruthy();
 
 		// 2b) 一级部门直属员工（小陆/eng）：上级 林舟/eng → boss + 同级 eng直属（自己）+ 同级 eng子部门（陈屿/cache、唐溪/runtime）；看不到小直/周宁/顾青/阿岩
 		const l1StaffState = buildMemberState({ member: memberOf(team, "w_l1"), team, statuses: [], tasks: [], bossState: "idle" }).state;
-		expect(l1StaffState.includes("上级: 林舟(manager)/eng → boss") &&
-				l1StaffState.includes("同级 · eng直属: 小陆(worker,你)") &&
-				l1StaffState.includes("同级 · eng子部门: 陈屿(manager)/cache · 唐溪(manager)/runtime"), `一级部门直属员工应见上级部长、同部直属同事与同部二级部长：\n${l1StaffState}`).toBeTruthy();
+		expect(l1StaffState.includes("Manager: 林舟(manager)/eng → boss") &&
+				l1StaffState.includes("Peers · direct reports of eng: 小陆(worker,you)") &&
+				l1StaffState.includes("Peers · sub-departments of eng: 陈屿(manager)/cache · 唐溪(manager)/runtime"), `一级部门直属员工应见上级部长、同部直属同事与同部二级部长：\n${l1StaffState}`).toBeTruthy();
 		expect(!l1StaffState.includes("小直") && !l1StaffState.includes("周宁") && !l1StaffState.includes("顾青") && !l1StaffState.includes("阿岩"), `一级部门员工不得见跨分支、Boss 直属或二级子部员工：\n${l1StaffState}`).toBeTruthy();
 
 		// 3) 二级部长（陈屿/cache）：上级 林舟/eng → boss + 同级 eng直属（小陆）+ 同级 eng子部门（唐溪/runtime）+ 下级 cache直属（阿岩、何明）；看不到周宁/顾青/沈砚/小直
 		const l2State = buildMemberState({ member: memberOf(team, "l2a1"), team, statuses: [], tasks: [], bossState: "idle" }).state;
-		expect(l2State.includes("上级: 林舟(manager)/eng → boss") &&
-				l2State.includes("同级 · eng直属: 小陆(worker)") &&
-				l2State.includes("同级 · eng子部门: 唐溪(manager)/runtime") &&
-				l2State.includes("下级 · cache直属: 阿岩(worker) · 何明(worker)"), `二级部长应按分形三层坐标展示上级/父部直属与兄弟部长/本组组员：\n${l2State}`).toBeTruthy();
+		expect(l2State.includes("Manager: 林舟(manager)/eng → boss") &&
+				l2State.includes("Peers · direct reports of eng: 小陆(worker)") &&
+				l2State.includes("Peers · sub-departments of eng: 唐溪(manager)/runtime") &&
+				l2State.includes("Reports · cache direct: 阿岩(worker) · 何明(worker)"), `二级部长应按分形三层坐标展示上级/父部直属与兄弟部长/本组组员：\n${l2State}`).toBeTruthy();
 		expect(!l2State.includes("顾青") && !l2State.includes("周宁") && !l2State.includes("沈砚") && !l2State.includes("小直"), `二级部长不得跨分支见外部门或 Boss 直属：\n${l2State}`).toBeTruthy();
 
 		// 4) 底层员工（阿岩/cache）：上级 陈屿/cache → 林舟/eng → boss + 同级 cache直属（阿岩、何明）；看不到唐溪/周宁/顾青/小陆/小直
 		const leafState = buildMemberState({ member: memberOf(team, "w_leaf1"), team, statuses: [], tasks: [], bossState: "idle" }).state;
-		expect(leafState.includes("上级: 陈屿(manager)/cache → 林舟(manager)/eng → boss"), `底层员工应见完整直线上级链：\n${leafState}`).toBeTruthy();
-		expect(leafState.includes("同级 · cache直属: 阿岩(worker,你) · 何明(worker)"), `底层员工应见本部门同级同事：\n${leafState}`).toBeTruthy();
+		expect(leafState.includes("Manager: 陈屿(manager)/cache → 林舟(manager)/eng → boss"), `底层员工应见完整直线上级链：\n${leafState}`).toBeTruthy();
+		expect(leafState.includes("Peers · direct reports of cache: 阿岩(worker,you) · 何明(worker)"), `底层员工应见本部门同级同事：\n${leafState}`).toBeTruthy();
 		expect(!leafState.includes("唐溪") && !leafState.includes("周宁") && !leafState.includes("顾青") && !leafState.includes("小陆") && !leafState.includes("小直"), `底层员工不得见其他部门或跨级非直系成员：\n${leafState}`).toBeTruthy();
 
 		// 4b) 分形权限矩阵校验（对称 talk + 部长对同级直属员工 create_task/note + 跨分支拦截带归属提示）

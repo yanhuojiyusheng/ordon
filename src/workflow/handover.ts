@@ -73,10 +73,10 @@ export function loadHandover(paths: StewardPaths): HandoverBook {
 	try {
 		parsed = JSON.parse(text);
 	} catch (error) {
-		throw new Error(`无法解析交接簿 ${file}：${(error as Error).message}`);
+		throw new Error(`cannot parse handover book ${file}: ${(error as Error).message}`);
 	}
 	if (!isRecord(parsed) || parsed.version !== 1 || (parsed.departments !== undefined && !isRecord(parsed.departments))) {
-		throw new Error(`交接簿格式无效：${file}`);
+		throw new Error(`invalid handover book format: ${file}`);
 	}
 	// 承载对象必须是 null 原型：`JSON.parse` 出来的 `"__proto__"` 是自有属性，逐项填进普通 `{}` 时
 	// `departments["__proto__"] = box` 会改原型而不是建键（历史数据就此读丢且被污染）。
@@ -215,10 +215,10 @@ export function removeHandoverByTaskId(paths: StewardPaths, department: string, 
 
 /** 把一条消息渲染成投给新部长的文本（头行说明它从哪来、为什么晚了）。 */
 export function renderHandover(item: HandoverItem): string {
-	const tag = item.kind === "receipt" ? "回执" : "汇报";
+	const tag = item.kind === "receipt" ? "receipt" : "report";
 	const task = item.taskId ? ` task ${item.taskId}` : "";
 	const when = new Date(item.at).toLocaleString();
-	return `[补任交接 · 原部长离任 ${when}] ${tag}${task}（发件人 ${item.from}）\n${item.text}`;
+	return `[Handover · previous manager departed ${when}] ${tag}${task} (from ${item.from})\n${item.text}`;
 }
 
 /**

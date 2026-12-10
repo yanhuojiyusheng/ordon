@@ -1037,7 +1037,7 @@ it("Boss 直属指挥门禁与空缺自动展开：拦截绕过在任部长越�
 				).state,
 				"状态块缺失",
 			);
-			expect(vacantState.includes("研发部下级（部长空缺，暂归直管）") &&
+			expect(vacantState.includes("研发部 reports (manager vacancy, managed directly): ") &&
 					vacantState.includes("小陆(worker)") &&
 					vacantState.includes("陈屿(manager)/缓存组") &&
 					!vacantState.includes("阿岩"), `部长空缺时 [TEAM] 应自动展开空缺部门成员、但仍折叠有在任子部长的缓存组员工：\n${vacantState}`).toBeTruthy();

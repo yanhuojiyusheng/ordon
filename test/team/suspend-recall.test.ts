@@ -45,7 +45,7 @@ it("暂离：解雇会停活、归档现场并给出归档路径与召回窗口"
 	expect(archivePath && archivePath.length > 0, `消息里要有归档路径：${result.message}`).toBeTruthy();
 	const text = readFileSync(archivePath!, "utf8");
 	expect(text.includes("阿一"), "归档要写明是谁").toBeTruthy();
-	expect(text.includes("召回截止"), "归档要写召回截止时间").toBeTruthy();
+	expect(text.includes("Recall deadline"), "归档要写召回截止时间").toBeTruthy();
 	expect(text.includes("把 README 改完"), `归档要记下当时手上的活：${text.slice(0, 400)}`).toBeTruthy();
 	expect(readFileSync(archivePath!, "utf8").includes(paths.sessions.split("/").pop()!), "归档要记会话文件").toBeTruthy();
 	// 暂离记录留着，可以召回。

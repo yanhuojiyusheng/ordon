@@ -409,13 +409,13 @@ it("task-model/bug7-stop-clears-tasks：/steward stop 清除已取消的 active/
 		const w1State = rt.memberContextOf("w1")?.state ?? "";
 		expect(!w1State.includes(t1.taskId) && !w1State.includes(t2.taskId) && w1State.includes(t0.taskId), `w1 状态块 [TASKS] 不应残留已取消任务：\n${w1State}`).toBeTruthy();
 
-		// 4) stop w2：无 pending_review，重锚后应恢复「暂时无任务，可保持空闲（idle）。」。
+		// 4) stop w2：无 pending_review，重锚后应恢复「No tasks for now; you may stay idle.」。
 		const stopW2 = await rt.stopWork("w2");
 		expect(stopW2.ok, `stop w2 应成功：${stopW2.message}`).toBeTruthy();
 		expect(rt.assignedTasksOf("w2").length, "w2 所有取消任务应清空").toBe(0);
 		const w2State = rt.memberContextOf("w2")?.state ?? "";
-		expect(!w2State.includes(t3.taskId) && !w2State.includes(t4.taskId) && w2State.includes("暂时无任务，可保持空闲（idle）。"), `w2 停止后状态块应恢复空闲提示：\n${w2State}`).toBeTruthy();
-		expect(pushed.some((p) => p.name === "w2" && p.state.includes("暂时无任务，可保持空闲（idle）。")), "stop 应主动重锚并推送最新状态块给成员").toBeTruthy();
+		expect(!w2State.includes(t3.taskId) && !w2State.includes(t4.taskId) && w2State.includes("No tasks for now; you may stay idle."), `w2 停止后状态块应恢复空闲提示：\n${w2State}`).toBeTruthy();
+		expect(pushed.some((p) => p.name === "w2" && p.state.includes("No tasks for now; you may stay idle.")), "stop 应主动重锚并推送最新状态块给成员").toBeTruthy();
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

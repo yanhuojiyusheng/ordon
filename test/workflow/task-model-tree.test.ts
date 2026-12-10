@@ -526,7 +526,7 @@ it("task-model/member-parent-visibility：成员注入块先己后父只露 1 �
 			// 1) 成员注入块：先展示自己的任务正文，再在下方附 1 行直属上级任务标题；不暴露祖父或兄弟任务
 			const w1Block = rt.memberContextOf("w1", false)?.state ?? "";
 			const ownIdx = w1Block.indexOf("实现分段锁 LRU 淘汰与并发测试");
-			const parentIdx = w1Block.indexOf(`上级任务: ${l1.taskId} · 缓存淘汰算法统筹`);
+			const parentIdx = w1Block.indexOf(`Parent task: ${l1.taskId} · 缓存淘汰算法统筹`);
 			expect(ownIdx > 0 && parentIdx > ownIdx, `成员块应先展示自己的任务再展示上级任务标题：\n${w1Block}`).toBeTruthy();
 			expect(!w1Block.includes(root.taskId) && !w1Block.includes("顶层战略目标"), `成员块不得泄露祖父根任务：\n${w1Block}`).toBeTruthy();
 			expect(!w1Block.includes(sibling.taskId) && !w1Block.includes("缓存监控指标"), `成员块不得泄露兄弟任务：\n${w1Block}`).toBeTruthy();

@@ -942,7 +942,7 @@ it("注入：已自建根任务的空团队仍需调 hire 组队", async () => {
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	await runtime.createTask("boss", "把 README 的错字改了");
 	const state = runtime.stewardState()?.state ?? "";
-	expect(state.includes("hire") && state.includes("首批"), `空团队应引导调 hire 组队：${state}`).toBeTruthy();
+	expect(state.includes("hire") && state.includes("first employment request"), `空团队应引导调 hire 组队：${state}`).toBeTruthy();
 	expect(!state.includes("直调 finish"), `空团队不应被提示直接收尾：${state}`).toBeTruthy();
 	runtime.stop();
 });

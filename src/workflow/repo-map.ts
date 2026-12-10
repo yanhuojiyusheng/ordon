@@ -310,7 +310,7 @@ export function buildRepoSkeleton(
 		const line = `${dir}/: ${items.join(" | ")}`;
 		const remaining = maxChars - total;
 		if (line.length > remaining) {
-			const notice = "…（仓库骨架已按上限截断，请用 rg/ls 查看其余目录）";
+			const notice = "… (repo skeleton truncated at size limit; use rg/ls for the remaining directories)";
 			if (remaining >= 1) lines.push(remaining >= notice.length ? notice : "…");
 			break;
 		}
@@ -327,9 +327,9 @@ export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot)
 		if (!skeleton) return undefined;
 		mkdirSync(paths.root, { recursive: true });
 		const body = [
-			"# 仓库代码骨架（自动生成）",
+			"# Repository code skeleton (auto-generated)",
 			"",
-			"先按此骨架定位目录与导出符号，再针对性读取文件；无需全仓泛读。",
+			"Locate directories and exported symbols in this skeleton first, then read files selectively; no need to scan the whole repo.",
 			"",
 			"```",
 			skeleton,

@@ -75,22 +75,22 @@ export function formatBarrierBatch(
 	if (options.reason === "completed" && collected.length === 1) {
 		return body;
 	}
-	const pendingNote = options.remaining?.length ? `（仍在途：${options.remaining.join("、")}）` : "";
+	const pendingNote = options.remaining?.length ? ` (still in flight: ${options.remaining.join(", ")})` : "";
 	let header: string;
 	switch (options.reason) {
 		case "completed":
-			header = `[steward 批量回执] 等待的 ${options.total} 项任务已全部完成（合并 ${collected.length} 条回执）：`;
+			header = `[steward batch receipt] all ${options.total} awaited tasks completed (merged ${collected.length} receipts):`;
 			break;
 		case "urgent":
-			header = `[steward 批量回执 · 提前唤醒] 收到紧急告警，以下一并交付已收集的 ${collected.length} 条回执${pendingNote}：`;
+			header = `[steward batch receipt · early wake] urgent alert received; delivering the ${collected.length} buffered receipts${pendingNote}:`;
 			break;
 		case "timeout":
 			header = options.remaining?.length
-				? `[steward 等待到期] 已收集 ${collected.length}/${options.total} 项回执${pendingNote}。请先处理/验收已收到的部分，其余在途任务可按需继续等待或跟进：`
-				: `[steward 等待到期] 已收集 ${collected.length}/${options.total} 项回执，请核对当前进度并继续：`;
+				? `[steward wait timeout] collected ${collected.length}/${options.total} receipts${pendingNote}. Handle/verify what has arrived first; keep waiting or follow up on the rest as needed:`
+				: `[steward wait timeout] collected ${collected.length}/${options.total} receipts; check current progress and continue:`;
 			break;
 		case "interrupted":
-			header = `[steward 批量回执] 等待提前结束，交付已缓冲的 ${collected.length} 条回执${pendingNote}：`;
+			header = `[steward batch receipt] wait ended early; delivering the ${collected.length} buffered receipts${pendingNote}:`;
 			break;
 	}
 	return body ? `${header}\n\n${body}` : header;
@@ -222,10 +222,10 @@ export class WaitBarrierManager {
 					from: "steward",
 					text:
 						kind === "done"
-							? `[steward] 任务 ${id} 已验收结单。`
+							? `[steward] task ${id} settled and accepted.`
 							: kind === "transferred"
-								? `[steward] 任务 ${id} 已随组织调整移交新部长收口。`
-								: `[steward] 任务 ${id} 已停止/取消。`,
+								? `[steward] task ${id} handed over to the new manager after an org change.`
+								: `[steward] task ${id} stopped/cancelled.`,
 				});
 			}
 			if (!touched || entry.remaining.size > 0) continue;

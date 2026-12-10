@@ -43,7 +43,7 @@ it("task-model/state：成员 [STEWARD ACTIVE] 按角色可见性隔离，空任
 		expect(!w1Idle.state.includes("[PLAN]"), "非 boss 成员状态块不应包含 [PLAN]").toBeTruthy();
 		expect(w1Idle.state.includes("boss") && w1Idle.state.includes("老周") && w1Idle.state.includes("阿青"), "修复部成员应看见 boss、本部长与本部门同事").toBeTruthy();
 		expect(!w1Idle.state.includes("老陈") && !w1Idle.state.includes("林清") && !w1Idle.state.includes("知微"), `普通部门成员不应看见外部门或直属成员：${w1Idle.state}`).toBeTruthy();
-		expect(w1Idle.state.includes("暂时无任务，可保持空闲（idle）。"), `空任务应显式写明可 idle：${w1Idle.state}`).toBeTruthy();
+		expect(w1Idle.state.includes("No tasks for now; you may stay idle."), `空任务应显式写明可 idle：${w1Idle.state}`).toBeTruthy();
 
 		// 2) 部门部长：见 boss + 本部门 + 其他所有部门现任部长（不含外部门普通成员与直属普通成员）
 		const mFixVis = visibleTeamMembersFor(team.members.m_fix!, team);
@@ -152,7 +152,7 @@ it("task-model/reanchor：状态块单块重锚、run 内冻结保缓存、写�
 		expect(fin.ok, `boss 结单应成功：${fin.message}`).toBeTruthy();
 		const afterFinish = runtime.memberContextOf("w1")!.state;
 		const tasksSection = afterFinish.split("[TASKS]")[1] ?? "";
-		expect(afterFinish.includes("tasks=0") && !tasksSection.includes(t.taskId) && tasksSection.includes("暂时无任务，可保持空闲（idle）。"), `结单后应从 [TASKS] 删除该任务并恢复 idle 提示：${afterFinish}`).toBeTruthy();
+		expect(afterFinish.includes("tasks=0") && !tasksSection.includes(t.taskId) && tasksSection.includes("No tasks for now; you may stay idle."), `结单后应从 [TASKS] 删除该任务并恢复 idle 提示：${afterFinish}`).toBeTruthy();
 		expect(existsSync(join(paths.reports, `${t.taskId}.md`)), "finish_task 应确保报告已落盘").toBeTruthy();
 		runtime.stop();
 	} finally {
@@ -407,7 +407,7 @@ it("task-model/lifecycle：审查部↔修复部跨部协作、并行激活防 A
 		});
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(runtime.assignedTasksOf("m_fix").length, "finish_task 后老周的该任务应已移除").toBe(0);
-		expect(runtime.memberContextOf("m_fix")!.state.includes("暂时无任务，可保持空闲（idle）。"), `老周结单后状态块应切回 idle：${runtime.memberContextOf("m_fix")!.state}`).toBeTruthy();
+		expect(runtime.memberContextOf("m_fix")!.state.includes("No tasks for now; you may stay idle."), `老周结单后状态块应切回 idle：${runtime.memberContextOf("m_fix")!.state}`).toBeTruthy();
 		expect(said.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")), `老周应收到静默结单通知（pool.say 不唤醒空跑）：${JSON.stringify(said)}`).toBeTruthy();
 		expect(!inserted.some((m) => m.name === "m_fix" && m.text.includes(`任务 ${t2Id}`) && m.text.includes("验收结单")), `done 结单通知不得通过 pool.insert 唤醒成员：${JSON.stringify(inserted)}`).toBeTruthy();
 

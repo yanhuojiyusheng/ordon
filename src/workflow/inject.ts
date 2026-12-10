@@ -257,7 +257,7 @@ function memberLabel(member: Member | undefined, fallbackName: string, dups: Rea
 	const parts: string[] = [];
 	if (dups.has(code)) parts.push(member.name);
 	parts.push(member.role);
-	if (selfName && member.name === selfName) parts.push("你");
+	if (selfName && member.name === selfName) parts.push("you");
 	return `${code}(${parts.join(",")})`;
 }
 
@@ -342,7 +342,7 @@ function formatSecondTierDepartmentLine(
 			const dept = departmentOf(m);
 			return dept && dept !== tier.department ? `${base}/${dept}` : base;
 		};
-		return `${tier.department}下级（部长空缺，暂归直管）: ${tier.members.map(formatSub).join(" · ")}`;
+		return `${tier.department} reports (manager vacancy, managed directly): ${tier.members.map(formatSub).join(" · ")}`;
 	}
 	const counts = new Map<string, number>();
 	for (const m of tier.members) {
@@ -356,10 +356,10 @@ function formatSecondTierDepartmentLine(
 	const parts: string[] = orderedRoles.map((r) => `${r}×${counts.get(r)}`);
 	const subDepts = childDepartments(team, tier.department).map((c) => c.name);
 	if (subDepts.length > 0) {
-		parts.push(`子部门: ${subDepts.join("、")}`);
+		parts.push(`sub-departments: ${subDepts.join(", ")}`);
 	}
 	const leadName = lead.codename.trim() || lead.name;
-	return `${tier.department}下级（由${leadName}统筹）: ${parts.join(" · ")}`;
+	return `${tier.department} reports (coordinated by ${leadName}): ${parts.join(" · ")}`;
 }
 
 /**
@@ -377,13 +377,13 @@ function formatBossTeam(team: Team): string {
 	if (direct.length > 0) {
 		const directStaff = direct.filter((m) => !departmentOf(m));
 		const l1Managers = direct.filter((m) => Boolean(departmentOf(m)));
-		const priority = secondTier.length > 0 ? "（优先派活）" : "";
+		const priority = secondTier.length > 0 ? " (assign first)" : "";
 		if (directStaff.length > 0) {
-			lines.push(`Boss直属${priority}: ${directStaff.map((m) => memberLabel(m, m.name, dups)).join(" · ")}`);
+			lines.push(`Direct reports${priority}: ${directStaff.map((m) => memberLabel(m, m.name, dups)).join(" · ")}`);
 		}
 		if (l1Managers.length > 0) {
 			lines.push(
-				`一级部门${priority}: ${l1Managers.map((m) => `${memberLabel(m, m.name, dups)}/${departmentOf(m)}`).join(" · ")}`,
+				`Departments${priority}: ${l1Managers.map((m) => `${memberLabel(m, m.name, dups)}/${departmentOf(m)}`).join(" · ")}`,
 			);
 		}
 	}
@@ -420,7 +420,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (!tasksFault && input.finished && bossTasks.length === 0) {
 		return {
-			state: "[STEWARD WRAPPING UP]\n当前根任务已结单收尾。只有用户提出新需求时再建立新任务。",
+			state: "[STEWARD WRAPPING UP]\nThe current root task is settled and wrapped up. Create a new task only when the user raises a new requirement.",
 			scope,
 			lazyScope: "finished",
 		};
@@ -430,37 +430,37 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (tasksFault) {
 		next.unshift(
 			staleSnapshot
-				? "任务账本损坏、当前读不到最新任务：下方任务区是上一次成功读取的旧快照（可能已过期）。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
+				? "Task ledger is corrupt and the latest tasks cannot be read: the task section below is the last successfully read snapshot (possibly stale). Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_task afterwards."
 				: ledgerLoadedOnce
-					? "任务账本损坏、当前无法确认任务列表：上一次成功读取时账本还是空的，但这之后可能有新任务。修复账本前不得据此判定空闲、零任务或已结单；修复后用 get_task 核对。"
-					: "任务账本损坏、无法读取任务列表：当前不宣称空闲或零任务；请先修复任务账本（任务目录下的 tasks.json），再用 get_task 核对。",
+					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw an empty ledger, but new tasks may exist since. Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_task afterwards."
+					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger (tasks.json under the task directory) first, then cross-check with get_task.",
 		);
 	}
 	if (members.length === 0) {
 		if (input.approval === "pending") {
 			next.push(
-				`首批雇佣申请已发起，正在等用户批准（${input.approvalWho ?? "见申请文件"}）。批准前仅做只读调研或用 plan 梳理步骤，不要直接改文件、不要给成员派活、也不要提前结单根任务。`,
+				`First employment request submitted; awaiting user approval (${input.approvalWho ?? "see the request file"}). Before approval, only do read-only research or draft steps with plan; do not modify files, assign work to members, or settle the root task early.`,
 			);
 		} else if (input.approval === "rejected") {
-			next.push("首批雇佣申请未获用户批准，团队仍为空。请与用户确认原因并调整名单后重新调用 hire，不要绕过审批直接改文件。");
+			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
 		} else if (taskText || bossTasks.length > 0) {
 			next.push(
-				"团队当前为空（直接改文件与向成员派活已拦截，bash 走只读沙箱）：有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（预计 ≥3 步调 plan），再调 hire 发起首批雇佣申请等用户批准入册。",
+				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to submit the first employment request and wait for user approval.",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
-			"团队已就绪但尚未建立根任务：闲聊直接回复；有实质需求请先调 create_task({ target: \"boss\", goal: \"...\" }) 建立根任务（需求变化用 update_task），再通过 create_task 委派直属梯队执行，全部子单验收结清后调 finish_task 结单。",
+			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (use update_task when requirements change), then delegate down the direct chain with create_task and settle with finish_task once all child tasks are accepted and closed.",
 		);
 	}
 	for (const stall of stalled) next.push(stall);
 	if (input.paused) {
 		const detailParts: string[] = [];
-		if (input.pausedMembers) detailParts.push(`${input.pausedMembers} 名工作成员`);
-		if (input.pausedTasks) detailParts.push(`${input.pausedTasks} 条在途任务`);
-		const detail = detailParts.length ? `（已保存 ${detailParts.join("、")} 的状态；空闲成员保持 idle）` : "（空闲成员保持 idle）";
-		const reason = input.pausedReason?.trim() ? `，原因：${input.pausedReason.trim()}` : "";
-		next.unshift(`团队工作已暂停${detail}${reason}。恢复前暂停派发新任务与 wait；需要继续时调用 resume 或输入 /steward resume。`);
+		if (input.pausedMembers) detailParts.push(`${input.pausedMembers} working members`);
+		if (input.pausedTasks) detailParts.push(`${input.pausedTasks} in-flight tasks`);
+		const detail = detailParts.length ? ` (saved the state of ${detailParts.join(", ")}; idle members stay idle)` : " (idle members stay idle)";
+		const reason = input.pausedReason?.trim() ? `, reason: ${input.pausedReason.trim()}` : "";
+		next.unshift(`Team work is paused${detail}${reason}. New task assignment and wait are suspended until resume; call resume or type /steward resume to continue.`);
 	}
 	if (next.length === 0 && members.length === 0 && !taskText && bossTasks.length === 0) return undefined;
 
@@ -476,7 +476,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (taskText && bossTasks.length === 0) {
 		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
-		const goalHint = goal.truncated ? "\n… [已截断；完整目标：get_task()]" : "";
+		const goalHint = goal.truncated ? "\n… [truncated; full goal: get_task()]" : "";
 		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
 	}
 
@@ -494,7 +494,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (board) {
 		const cut = truncateLines(board, BOARD_MAX_CHARS);
 		const hint = cut.truncated
-			? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：board() 或 read ${boardHintPath(input.paths)}]`
+			? `\n… [truncated, ${cut.totalChars} chars total; full content: board() or read ${boardHintPath(input.paths)}]`
 			: "";
 		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
@@ -702,7 +702,7 @@ function formatMemberTasks(
 	const stale = fault && ledger.stale === true;
 	const loadedOnce = fault && ledger.loadedOnce === true;
 	if (tasks.length === 0 && !fault) {
-		return "[TASKS]\n暂时无任务，可保持空闲（idle）。";
+		return "[TASKS]\nNo tasks for now; you may stay idle.";
 	}
 	const active = tasks.filter((t) => t.state === "active");
 	const queued = tasks.filter((t) => t.state === "queued");
@@ -718,10 +718,10 @@ function formatMemberTasks(
 	if (fault) {
 		lines.push(
 			stale
-				? "任务账本损坏，当前读不到最新任务：以下为上一次成功读取的旧快照（可能已过期），勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
+				? "Task ledger is corrupt and the latest tasks cannot be read: the following is the last successfully read snapshot (possibly stale); do not claim idle, zero tasks or settled based on it; cross-check with get_task after fixing the ledger."
 				: loadedOnce
-					? "任务账本损坏，当前无法确认任务列表：上一次成功读取时尚无任务，但这之后可能有新任务，勿据此宣称空闲、零任务或已结单；修复账本后用 get_task 核对。"
-					: "任务账本损坏，无法读取任何任务：不宣称空闲或零任务；请先修复任务账本，再用 get_task 核对。",
+					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw no tasks, but new tasks may exist since; do not claim idle, zero tasks or settled based on it; cross-check with get_task after fixing the ledger."
+					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger first, then cross-check with get_task.",
 		);
 		if (!stale) return lines.join("\n");
 	}
@@ -742,8 +742,8 @@ function formatMemberTasks(
 		lines.push(indented);
 		if (body.truncated) {
 			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile, current.text);
-			const fileHint = bodyPath ? ` 或 read ${bodyPath}` : "";
-			lines.push(`  … [已截断，共 ${body.totalChars} 字；完整正文：get_task({ taskId: "${current.taskId}" })${fileHint}]`);
+			const fileHint = bodyPath ? ` or read ${bodyPath}` : "";
+			lines.push(`  … [truncated, ${body.totalChars} chars total; full text: get_task({ taskId: "${current.taskId}" })${fileHint}]`);
 		}
 		if (current.lastReworkText) {
 			const rw = truncateLines(current.lastReworkText, MEMBER_TASK_MAX_CHARS);
@@ -766,8 +766,8 @@ function formatMemberTasks(
 		}
 		if (current.parentTaskId) {
 			const parentTitle = current.parentTitle ? ` · ${sanitizeSectionPayload(current.parentTitle)}` : "";
-			const parentFile = current.parentTaskFile ? ` 或 read ${current.parentTaskFile}` : "";
-			lines.push(`  上级任务: ${current.parentTaskId}${parentTitle}（详情：get_task({ taskId: "${current.parentTaskId}" })${parentFile}）`);
+			const parentFile = current.parentTaskFile ? ` or read ${current.parentTaskFile}` : "";
+			lines.push(`  Parent task: ${current.parentTaskId}${parentTitle} (details: get_task({ taskId: "${current.parentTaskId}" })${parentFile})`);
 		}
 	}
 
@@ -804,7 +804,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 
 	const headerFlags = [
 		`role=${member.role}`,
-		`dept=${dept || "直属"}`,
+		`dept=${dept || "direct"}`,
 		...(tasksFault ? ["ledger=corrupt"] : [`tasks=${activeCount}`]),
 		...(!tasksFault && queuedCount > 0 ? [`queued=${queuedCount}`] : []),
 		...(!tasksFault && reviewCount > 0 ? [`review=${reviewCount}`] : []),
@@ -832,12 +832,12 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		const chainParts = ancestors.map((item) =>
 			item.manager
 				? `${formatPeerInline(item.manager, member.name, dups)}/${item.department}`
-				: `(空缺)/${item.department}`,
+				: `(vacant)/${item.department}`,
 		);
 		chainParts.push("boss");
-		teamLines.push(`上级: ${chainParts.join(" → ")}`);
+		teamLines.push(`Manager: ${chainParts.join(" → ")}`);
 	} else {
-		teamLines.push("上级: boss");
+		teamLines.push("Manager: boss");
 	}
 	const parentScope = isHead ? parentOf(team, dept) : dept || undefined;
 	const parentLabel = parentScope || "Boss";
@@ -847,10 +847,10 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 			? peers.filter((p) => !(p.role === "manager" && departmentBy(team, dept)?.manager === p.name))
 			: peers;
 	if (peerDirectStaff.length > 0) {
-		teamLines.push(`同级 · ${parentLabel}直属: ${peerDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
+		teamLines.push(`Peers · direct reports of ${parentLabel}: ${peerDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
 	}
 	if (otherManagers.length > 0) {
-		const peerDeptLabel = parentScope ? `同级 · ${parentScope}子部门` : "同级 · 一级部门";
+		const peerDeptLabel = parentScope ? `Peers · sub-departments of ${parentScope}` : "Peers · level-1 departments";
 		teamLines.push(
 			`${peerDeptLabel}: ${otherManagers.map((m) => `${formatPeerInline(m, member.name, dups)}/${m.department}`).join(" · ")}`,
 		);
@@ -858,13 +858,13 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	if (isHead) {
 		const ownDirectStaff = directReports.filter((p) => departmentOf(p) === dept);
 		const ownChildManagers = directReports.filter((p) => departmentOf(p) !== dept);
-		const priority = secondTier.length > 0 ? "（优先派活）" : "";
+		const priority = secondTier.length > 0 ? " (assign first)" : "";
 		if (ownDirectStaff.length > 0) {
-			teamLines.push(`下级 · ${dept}直属${priority}: ${ownDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
+			teamLines.push(`Reports · ${dept} direct${priority}: ${ownDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
 		}
 		if (ownChildManagers.length > 0) {
 			teamLines.push(
-				`下级 · ${dept}子部门${priority}: ${ownChildManagers.map((p) => `${formatPeerInline(p, member.name, dups)}/${departmentOf(p)}`).join(" · ")}`,
+				`Reports · ${dept} sub-departments${priority}: ${ownChildManagers.map((p) => `${formatPeerInline(p, member.name, dups)}/${departmentOf(p)}`).join(" · ")}`,
 			);
 		}
 		for (const tier of secondTier) {
@@ -880,18 +880,18 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	if (parentOutline || board) {
 		const boardParts: string[] = [];
 		if (parentOutline) {
-			const parentLabel = input.parentBoardLabel || "上级看板";
+			const parentLabel = input.parentBoardLabel || "parent board";
 			const parentHint = input.parentBoardPath ?? boardHintPath(input.paths);
-			boardParts.push(`上级大纲（${parentLabel}，完整内容：read ${parentHint}）：\n${sanitizeSectionPayload(parentOutline)}`);
+			boardParts.push(`Parent outline (${parentLabel}, full content: read ${parentHint}):\n${sanitizeSectionPayload(parentOutline)}`);
 		}
 		if (board) {
 			const cut = truncateLines(board, BOARD_MAX_CHARS);
 			const hint = cut.truncated
-				? `\n… [已截断，共 ${cut.totalChars} 字；完整内容：read ${ownBoardHint}]`
+				? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${ownBoardHint}]`
 				: "";
 			if (parentOutline) {
-				const ownLabel = dept ? `本级「${dept}」看板` : "本级看板";
-				boardParts.push(`${ownLabel}：\n${sanitizeSectionPayload(cut.text)}${hint}`);
+				const ownLabel = dept ? `this department board (${dept})` : "this board";
+				boardParts.push(`${ownLabel}:\n${sanitizeSectionPayload(cut.text)}${hint}`);
 			} else {
 				boardParts.push(`${sanitizeSectionPayload(cut.text)}${hint}`);
 			}
@@ -902,7 +902,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const notes = (input.notes ?? "").trim();
 	if (notes) {
 		const cut = truncateLines(notes, MEMBER_NOTES_MAX_CHARS);
-		const hint = cut.truncated ? `\n… [已截断；完整笔记：read ${notesHintPath(input.paths, member.name)}]` : "";
+		const hint = cut.truncated ? `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name)}]` : "";
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 

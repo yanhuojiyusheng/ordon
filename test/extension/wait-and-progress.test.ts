@@ -72,7 +72,7 @@ it("汇聚等待：boss mode=all 合并多个并行常规回执，全部完工�
 		await runtime.settlePending(2000);
 		expect(delivered.length, `全部完工应合并为 1 条投递，实际 ${delivered.length}`).toBe(1);
 		expect(delivered[0]?.delivery, "常规批量回执在 auto 模式下仍走 queue").toBe("queue");
-		expect(delivered[0]?.text.includes("批量回执") && delivered[0]?.text.includes(r1.taskId) && delivered[0]?.text.includes(r2.taskId), `批量回执应包含两项任务内容：${delivered[0]?.text}`).toBeTruthy();
+		expect(delivered[0]?.text.includes("batch receipt") && delivered[0]?.text.includes(r1.taskId) && delivered[0]?.text.includes(r2.taskId), `批量回执应包含两项任务内容：${delivered[0]?.text}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -132,7 +132,7 @@ it("汇聚等待：失败告警与到期立即刷出已缓冲回执，不丢消�
 		const flushed = runtime.releaseWaitBarrier("boss", "timeout", true);
 		expect(flushed.delivered && flushed.remaining.includes(t4.taskId), `到期应刷出缓冲并列出在途任务：${JSON.stringify(flushed)}`).toBeTruthy();
 		expect(delivered.length === 1 && delivered[0]?.text.includes(t3.taskId) && delivered[0]?.text.includes(t4.taskId), `到期消息应包含已收与在途：${delivered[0]?.text}`).toBeTruthy();
-		expect(delivered[0]?.text.includes("先处理/验收已收到的部分") && delivered[0]?.text.includes("[仍在途进度]"), `部分收齐到期时应提示先处理已收到的部分并附仍在途进度：${delivered[0]?.text}`).toBeTruthy();
+		expect(delivered[0]?.text.includes("Handle/verify what has arrived first") && delivered[0]?.text.includes("[仍在途进度]"), `部分收齐到期时应提示先处理已收到的部分并附仍在途进度：${delivered[0]?.text}`).toBeTruthy();
 		gates.get("w2").resolve();
 		await runtime.settlePending(2000);
 		expect(delivered.length === 2 && delivered[1]?.text.includes("w2 晚到完工"), "屏障解除后晚到回执照常投递").toBeTruthy();

@@ -92,7 +92,7 @@ export class PlanState {
 				if (request.status === "pending") {
 					return {
 						approval: "pending" as const,
-						approvalWho: request.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、"),
+						approvalWho: request.members.map((m) => (m.codename ? `${m.name} (${m.codename})` : m.name)).join(", "),
 					};
 				}
 				if (request.status === "rejected") return { approval: "rejected" as const };

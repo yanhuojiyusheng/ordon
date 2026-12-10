@@ -353,7 +353,7 @@ it("交接：补任部长后按到达顺序交付，跨重启仍有效", async (
 	expect(toMember.every((m) => m.name === "m2"), "交给人应是新部长").toBeTruthy();
 	expect(idx(toMember, 0).text.includes("第一件事做完了"), `顺序被打乱：${toMember.map((m) => m.text).join(" | ")}`).toBeTruthy();
 	expect(idx(toMember, 1).text.includes("第二件事的回执"), "第二条顺序不对").toBeTruthy();
-	expect(/补任交接/.test(idx(toMember, 0).text), "交接消息要说明它是补任交接来的").toBeTruthy();
+	expect(/\[Handover · previous manager departed/.test(idx(toMember, 0).text), "交接消息要说明它是补任交接来的").toBeTruthy();
 	// 交完即清，不重复投递。
 	expect(deptOf(handoverOf(paths), "docs").items.length, "交付后应清空").toBe(0);
 	expect(runtime.handoverBacklog().length, "交付完不该还有积压").toBe(0);
@@ -520,7 +520,7 @@ it("F：关机时部长缓冲落进真部门交接簿，boss 缓冲只随同会�
 			expect(sent3.length, `reload 后无后续事件也必须投出恰好一次，实际 ${sent3.length}：${JSON.stringify(sent3)}`).toBe(1);
 			// 重放条目与常规条目走同一次合并交付（`followup-batch.ts` 的既有合并契约）。
 			expect(idx(sent3, 0), `重放必须按合并契约投原文：${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "待投回执：w1 已完成" }, { text: "待投回执：w2 已完成" }]));
-			expect(!/补任交接|原部长离任|发件人\s*[?？]/.test(idx(sent3, 0)), "boss 回放不得套用交接渲染头行").toBeTruthy();
+			expect(!/\[Handover|previous manager departed/.test(idx(sent3, 0)), "boss 回放不得套用交接渲染头行").toBeTruthy();
 			expect(rt3.followUpBatcher.count("boss"), "投出后常规缓冲应清空").toBe(0);
 			expect(rt3.takeReplayedBoss().length, "投出后重放队列应清空").toBe(0);
 			// 再补一次真实结算：两支队列都空就必须返回 false，不得重复投第二遍。

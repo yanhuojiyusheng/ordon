@@ -489,7 +489,7 @@ it("task-model/r2-5-truncated-goal-get-task：草案生成前新任务目标超�
 		rt.setTask(longGoal);
 
 		const state = rt.stewardState()?.state ?? "";
-		expect(state.includes("完整目标：get_task()") && !state.includes(tailMarker), `超长目标应在 [GOAL] 截断并提示 get_task()：\n${state}`).toBeTruthy();
+		expect(state.includes("full goal: get_task()") && !state.includes(tailMarker), `超长目标应在 [GOAL] 截断并提示 get_task()：\n${state}`).toBeTruthy();
 		const full = rt.getTaskText();
 		expect(full.includes("[GOAL]") && full.includes(tailMarker), `草案尚未生成时 get_task() 必须返回完整目标：\n${full}`).toBeTruthy();
 		const byGoalId = rt.getTaskText({ taskId: "goal" });

@@ -485,7 +485,7 @@ it("clone-seed：严格剔除用户消息、思考、注入块与特殊/bili 工
 	expect(knowledge.seedText.includes("FULL_LATEST_CORE_CODE") &&
 		knowledge.seedText.includes("src/workflow/followup-batch.ts:98") &&
 		knowledge.seedText.includes("核心结论：SteerBatcher 与 pendingSteers 负责在 turn_end 边界合并注入") &&
-		knowledge.seedText.includes("【独立审查要求】"), `种子正文缺少预期保留内容或 reviewer 独立审查声明：${knowledge.seedText}`).toBeTruthy();
+		knowledge.seedText.includes("[Independent review requirement]"), `种子正文缺少预期保留内容或 reviewer 独立审查声明：${knowledge.seedText}`).toBeTruthy();
 
 	// 验证超过 inlineTokenLimit 时触发待压缩标记与最终定稿重写。
 	const bigEntries = [
@@ -857,7 +857,7 @@ it("role-switch 蒸馏：新根分支彻底剔除旧对话/工具/思考，同�
 		const seedText = messageContent(seedMsg);
 		expect(seedMsg!.role === "custom" &&
 			seedMsg!.customType === CLONE_SEED_TYPE &&
-			seedText.includes("角色切换认知快照") &&
+			seedText.includes("role-switch snapshot") &&
 			seedText.includes("coreInit") &&
 			seedText.includes("src/core.ts 负责核心初始化") &&
 			!seedText.includes("SECRET_OLD_USER_PROMPT") &&
@@ -1201,6 +1201,6 @@ it("team/clone-seed 种子头剥离：旧中文与新英文头部均剥离且保
 	);
 	expect(en.seedText.includes("EN_INHERITED_CORE"), "英文头之后的核心内容必须保留").toBeTruthy();
 	expect(en.seedText.includes("[steward-handover h-42]"), "机器前缀 [steward-handover <id>] 绝不剥离").toBeTruthy();
-	expect(!en.seedText.includes("[steward role-switch snapshot"), "英文 role-switch 种子头应被剥离").toBeTruthy();
+	expect(!en.seedText.includes("· 阿岩(manager → worker)]"), "英文 role-switch 种子头应被剥离").toBeTruthy();
 	expect(!en.seedText.includes("Note: inherited facts only.") && !en.seedText.includes("[Independent review requirement]"), "英文 Note/审查头应被剥离").toBeTruthy();
 });

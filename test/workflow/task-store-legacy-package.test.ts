@@ -381,10 +381,10 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			`热态 header 必须标注：${hot?.state.split("\n")[0]}`,
 		).toBeTruthy();
 		expect(
-			hot.state.includes("任务账本损坏") && hot.state.includes("旧快照"),
+			hot.state.includes("Task ledger is corrupt") && hot.state.includes("possibly stale"),
 			"热态必须说明是旧快照",
 		).toBeTruthy();
-		expect(!hot.state.includes("暂时无任务"), "热态不得冒充空闲").toBeTruthy();
+		expect(!hot.state.includes("No tasks for now"), "热态不得冒充空闲").toBeTruthy();
 		const hotMember = expectDefined(
 			rt.memberContextOf("w1"),
 			"前置：hotMember 必须存在",
@@ -394,9 +394,9 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			"成员块 header 必须标注",
 		).toBeTruthy();
 		expect(
-			hotMember.state.includes("旧快照") &&
-				!hotMember.state.includes("暂时无任务"),
-			"成员块热态必须标旧快照",
+			hotMember.state.includes("Task ledger is corrupt") &&
+				!hotMember.state.includes("No tasks for now"),
+			"成员块热态必须标明账本损坏且不冒充空闲",
 		).toBeTruthy();
 		expect(
 			rt.getTaskText({ taskId: bossId }).includes("Task ledger is corrupt"),
@@ -461,12 +461,12 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 			"冷态 header 必须标注",
 		).toBeTruthy();
 		expect(
-			state.state.includes("任务账本损坏") &&
-				state.state.includes("不宣称空闲或零任务"),
+			state.state.includes("Task ledger is corrupt") &&
+				state.state.includes("zero tasks"),
 			"冷态必须明确不可读",
 		).toBeTruthy();
 		expect(
-			!state.state.includes("暂时无任务"),
+			!state.state.includes("No tasks for now"),
 			"冷态不得冒充空闲",
 		).toBeTruthy();
 		const member = expectDefined(
@@ -475,11 +475,11 @@ it("task-ledger-persist/G1-损坏账本必须显式标注：冷态不冒充空�
 		);
 		expect(
 			member?.state.includes("ledger=corrupt") &&
-				member.state.includes("无法读取任何任务"),
+				member.state.includes("Task ledger is corrupt"),
 			"冷态成员块必须明确不可读",
 		).toBeTruthy();
 		expect(
-			!member.state.includes("暂时无任务"),
+			!member.state.includes("No tasks for now"),
 			"冷态成员块不得冒充空闲",
 		).toBeTruthy();
 	} finally {
@@ -733,12 +733,12 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			`热态 header 必须标注：${hot?.state.split("\n")[0]}`,
 		).toBeTruthy();
 		expect(
-			expectDefined(hot.state, "前置：hot 必须存在").includes("任务账本损坏") &&
-				expectDefined(hot.state, "前置：hot 必须存在").includes("旧快照"),
+			expectDefined(hot.state, "前置：hot 必须存在").includes("Task ledger is corrupt") &&
+				expectDefined(hot.state, "前置：hot 必须存在").includes("possibly stale"),
 			"热态必须说明是旧快照",
 		).toBeTruthy();
 		expect(
-			!expectDefined(hot.state, "前置：hot 必须存在").includes("暂时无任务"),
+			!expectDefined(hot.state, "前置：hot 必须存在").includes("No tasks for now"),
 			"热态不得冒充空闲",
 		).toBeTruthy();
 		expect(
@@ -763,9 +763,9 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 		).toBeTruthy();
 		expect(
 			expectDefined(hotMember.state, "前置：hotMember 必须存在").includes(
-				"旧快照",
-			) && !hotMember.state.includes("暂时无任务"),
-			"成员块热态必须标旧快照",
+				"Task ledger is corrupt",
+			) && !hotMember.state.includes("No tasks for now"),
+			"成员块热态必须标明账本损坏且不冒充空闲",
 		).toBeTruthy();
 		let pushed: { name: string; ctx?: { state: string } | null } | undefined;
 		rb.pool.setContext = async (name, ctx) => {
@@ -817,13 +817,13 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"finish 后读坏也必须标注",
 		).toBeTruthy();
 		expect(
-			finishedFault.state.includes("任务账本损坏") &&
+			finishedFault.state.includes("Task ledger is corrupt") &&
 				!finishedFault.state.includes("WRAPPING UP"),
 			"收尾早退不得遮蔽损坏告警",
 		).toBeTruthy();
 		expect(
-			finishedFault.state.includes("上一次成功读取时账本还是空的") ||
-				finishedFault.state.includes("旧快照"),
+			finishedFault.state.includes("the last successful read saw no tasks") ||
+				finishedFault.state.includes("possibly stale"),
 			"收尾后读坏需给出明确旧态提示",
 		).toBeTruthy();
 		seedTwo();
@@ -869,12 +869,12 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"曾读空/热态也必须标注",
 		).toBeTruthy();
 		expect(
-			hotEmpty.state.includes("上一次成功读取时账本还是空的") &&
-				!hotEmpty.state.includes("无法读取任务列表"),
+			hotEmpty.state.includes("the last successful read saw no tasks") &&
+				!hotEmpty.state.includes("no task can be read"),
 			"曾读空不得误报冷启动",
 		).toBeTruthy();
 		expect(
-			!hotEmpty.state.includes("暂时无任务"),
+			!hotEmpty.state.includes("No tasks for now"),
 			"曾读空不得冒充空闲",
 		).toBeTruthy();
 		expect(
@@ -886,7 +886,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"前置：hotEmptyMember 必须存在",
 		);
 		expect(
-			hotEmptyMember?.state.includes("上一次成功读取时尚无任务"),
+			hotEmptyMember?.state.includes("the last successful read saw no tasks"),
 			"成员块曾读空不得误报冷启动",
 		).toBeTruthy();
 		expect(
@@ -899,7 +899,7 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 			"修复后 boss 块清提示",
 		).toBeTruthy();
 		expect(
-			re.memberContextOf("w1")?.state.includes("暂时无任务"),
+			re.memberContextOf("w1")?.state.includes("No tasks for now"),
 			"修复后成员块恢复空闲提示",
 		).toBeTruthy();
 	} finally {
@@ -923,15 +923,15 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 		).toBeTruthy();
 		expect(
 			expectDefined(state.state, "前置：state 必须存在").includes(
-				"任务账本损坏",
+				"Task ledger is corrupt",
 			) &&
 				expectDefined(state.state, "前置：state 必须存在").includes(
-					"不宣称空闲或零任务",
+					"zero tasks",
 				),
 			"冷态必须明确不可读",
 		).toBeTruthy();
 		expect(
-			!state.state.includes("暂时无任务"),
+			!state.state.includes("No tasks for now"),
 			"冷态不得冒充空闲",
 		).toBeTruthy();
 		const member = expectDefined(
@@ -940,11 +940,11 @@ it("task-ledger-persist/G2-损坏账本必须显式标注：冷态不冒充空�
 		);
 		expect(
 			member?.state.includes("ledger=corrupt") &&
-				member.state.includes("无法读取任何任务"),
+				member.state.includes("Task ledger is corrupt"),
 			"冷态成员块必须明确不可读",
 		).toBeTruthy();
 		expect(
-			!member.state.includes("暂时无任务"),
+			!member.state.includes("No tasks for now"),
 			"冷态成员块不得冒充空闲",
 		).toBeTruthy();
 	} finally {
