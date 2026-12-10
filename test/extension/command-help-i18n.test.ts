@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { formatAllCommandsHelp, formatSubcommandHelp, SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
+import { resolveCommandHelp } from "../../src/extension/steward.js";
 
 /** 取某子命令的帮助文本（不传 lang 即默认 `en`）。 */
 const helpOf = (name: string, lang?: "en" | "zh"): string => formatSubcommandHelp(name, lang) ?? "";
@@ -139,5 +140,32 @@ describe("command-help：双语帮助", () => {
 	it("未知子命令两种语言都返回 undefined", () => {
 		expect(formatSubcommandHelp("nope"), "未知子命令 en").toBe(undefined);
 		expect(formatSubcommandHelp("nope", "zh"), "未知子命令 zh").toBe(undefined);
+	});
+
+	/**
+	 * 7B 门禁：`-h` 出口（`resolveCommandHelp`）必须逐字等于帮助文本本体，两语种各自取自己那份。
+	 * 本用例锁死「文本本体 ↔ 回显出口」的同源关系：只在 `formatSubcommandHelp` /
+	 * `formatAllCommandsHelp` 里维护文案，任何在出口处另行拼接/翻译的回归都会红。
+	 */
+	it("7B：-h 出口文本与帮助文本本体逐字同源（help -h / <sub> -h / 未知子命令，两语种）", () => {
+		expect(resolveCommandHelp("help -h", "en")?.text, "help -h en 取 help 详情").toBe(helpOf("help"));
+		expect(resolveCommandHelp("help -h", "zh")?.text, "help -h zh 取 help 详情 zh").toBe(helpOf("help", "zh"));
+		for (const name of SUBCOMMAND_LIST) {
+			expect(resolveCommandHelp(`${name} -h`, "en")?.text, `${name} -h 应取该子命令 en 详情`).toBe(helpOf(name));
+			expect(resolveCommandHelp(`${name} -h`, "zh")?.text, `${name} -h 应取该子命令 zh 详情`).toBe(helpOf(name, "zh"));
+		}
+		// 不带子命令的 -h / help 走总览，同样逐字同源。
+		expect(resolveCommandHelp("-h", "en")?.text, "裸 -h en 取总览").toBe(formatAllCommandsHelp("en"));
+		expect(resolveCommandHelp("help", "zh")?.text, "裸 help zh 取总览").toBe(formatAllCommandsHelp("zh"));
+		// 未知子命令：前缀两语种各自逐字，正文仍接总览（级别固定 warning）。
+		const enUnknown = resolveCommandHelp("help nosuch", "en");
+		expect(enUnknown?.text, "en 未知子命令 = 英文前缀 + 空行 + en 总览").toBe(
+			`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`,
+		);
+		expect(enUnknown?.level, "未知子命令级别").toBe("warning");
+		expect(resolveCommandHelp("-h nosuch", "en")?.text, "-h nosuch 与 help nosuch 同文").toBe(enUnknown?.text);
+		expect(resolveCommandHelp("help nosuch", "zh")?.text, "zh 未知子命令 = 中文前缀 + 空行 + zh 总览").toBe(
+			`未知子命令：nosuch\n\n${formatAllCommandsHelp("zh")}`,
+		);
 	});
 });

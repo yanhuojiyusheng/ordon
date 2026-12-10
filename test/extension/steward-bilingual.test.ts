@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import stewardExtension, { runStewardCommand } from "../../src/index.js";
+import { formatAllCommandsHelp, formatSubcommandHelp } from "../../src/extension/command-help.js";
+import { resolveCommandHelp } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
 
 type Lang = "en" | "zh";
@@ -31,6 +33,10 @@ function makeDeps(dir: string, lang: Lang, notes: string[]): Deps {
 		focus: undefined,
 		planActive: false,
 		getTaskText: () => undefined as string | undefined,
+		// 未知首词按设计整串当任务交给 boss（`focusOn` + `setTask`）：本文件断言「
+		// runStewardCommand("nosuch") 不是回显口」时不能让这条路抛。
+		focusOn: () => {},
+		setTask: () => {},
 		paths: stewardPaths(dir),
 		config: { bossDelivery: "steer", language: lang },
 	};
@@ -148,4 +154,91 @@ it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 /
 	expect(zhUnknown.startsWith("未知子命令：nope"), `zh 配置下未知子命令前缀必须逐字为「未知子命令：」：${zhUnknown.slice(0, 40)}`).toBe(true);
 	expect(enUnknown.startsWith("Unknown subcommand: nope"), `en 配置下未知子命令前缀必须为英文：${enUnknown.slice(0, 40)}`).toBe(true);
 	expect(CJK.test(enUnknown), "en 配置下未知子命令正文不得含 CJK").toBe(false);
+});
+
+/** `en` 侧允许保留的中文 token（与 `command-help-i18n.test.ts` 同一份白名单）：`--部门` 别名与中文职能名部门示例。 */
+const ALLOWED_ZH_TOKENS: readonly string[] = ["--部门", "AI 平台部", "研发部", "平台组"];
+/** 去掉白名单 token 后仍能看出 en 漏中文（否则 `dept -h` 的英文会被示例名误判）。 */
+const stripAllowedZH = (text: string): string =>
+	ALLOWED_ZH_TOKENS.reduce((acc, token) => acc.split(token).join(""), text);
+
+/**
+ * 7B 门禁：`/steward -h` 三入口的语种链路实测。
+ * - 入口 1 `runStewardCommand("help -h")`：回显正文逐字等于 `formatSubcommandHelp("help", lang)`；
+ * - 入口 2 `resolveCommandHelp("dept -h", lang)`：逐字等于 `formatSubcommandHelp("dept", lang)`，en 仅剩白名单中文；
+ * - 入口 3 `runStewardCommand("nosuch")`：**不是回显口**——未知首词按设计整串当任务交给 boss（`steward.ts:500-506`），
+ *   故零回执；真正的「未知子命令」前缀出口是 help 请求（`help nosuch`/`-h nosuch`），两语种各自逐字。
+ */
+it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无中文、zh 逐字等于 7A 冻结文案", async () => {
+	// 入口 1：runStewardCommand("help -h")
+	for (const language of ["en", "zh"] as const) {
+		const notes: string[] = [];
+		await runStewardCommand("help -h", makeDeps(dir, language, notes));
+		expect(notes.length, `runStewardCommand("help -h")（${language}）应回一条`).toBe(1);
+		expect(
+			notes[0],
+			`help -h（${language}）必须逐字等于 formatSubcommandHelp("help", "${language}")`,
+		).toBe(formatSubcommandHelp("help", language));
+		if (language === "en") expect(CJK.test(notes[0] as string), "help -h en 不得含 CJK").toBe(false);
+	}
+
+	// 入口 2：resolveCommandHelp("dept -h", lang)
+	const enDept = resolveCommandHelp("dept -h", "en");
+	const zhDept = resolveCommandHelp("dept -h", "zh");
+	expect(enDept?.text, "dept -h en 逐字等于 formatSubcommandHelp(dept, en)").toBe(formatSubcommandHelp("dept", "en"));
+	expect(zhDept?.text, "dept -h zh 逐字等于 formatSubcommandHelp(dept, zh)").toBe(formatSubcommandHelp("dept", "zh"));
+	expect(enDept?.level, "dept -h 级别").toBe("info");
+	expect(
+		CJK.test(stripAllowedZH(enDept?.text ?? "")),
+		"dept -h en 除 --部门与中文部门名示例外不得有中文",
+	).toBe(false);
+
+	// 未知子命令：真实出口是 help 请求；前缀两语种各自逐字，en 正文零中文。
+	for (const raw of ["help nosuch", "-h nosuch"]) {
+		expect(resolveCommandHelp(raw, "en")?.text.startsWith("Unknown subcommand: nosuch"), `${raw} en 前缀`).toBe(true);
+		expect(resolveCommandHelp(raw, "zh")?.text.startsWith("未知子命令：nosuch"), `${raw} zh 前缀`).toBe(true);
+		expect(CJK.test(resolveCommandHelp(raw, "en")?.text ?? ""), `${raw} en 正文不得含 CJK`).toBe(false);
+	}
+
+	// 入口 3：runStewardCommand("nosuch") 零回执（未知首词整串当任务，不是「未知子命令」提示）。
+	for (const language of ["en", "zh"] as const) {
+		const notes: string[] = [];
+		await runStewardCommand("nosuch", makeDeps(dir, language, notes));
+		expect(notes, `runStewardCommand("nosuch")（${language}）不是回显口，不得回任何文案`).toEqual([]);
+	}
+});
+
+/**
+ * 7B 热切换门禁：同一 runtime 原地改 `config.language`，`-h` 回显必须跟着变（防回归到构建期静态语种）。
+ */
+it("7B：同一 runtime 原地 config.language en↔zh 切换后 -h 回显随之改变", async () => {
+	for (const from of ["en", "zh"] as const) {
+		const to: Lang = from === "en" ? "zh" : "en";
+		const notes: string[] = [];
+		const deps = makeDeps(dir, from, notes);
+		await runStewardCommand("help -h", deps);
+		const before = notes.at(-1) as string;
+		expect(CJK.test(before), `初始 ${from} 的语种判定`).toBe(from === "zh");
+		// 就地改语种（不重建 runtime、不落盘），模拟 `/steward settings` 的热生效。
+		(deps.runtime.config as { language: Lang }).language = to;
+		notes.length = 0;
+		await runStewardCommand("help -h", deps);
+		const after = notes.at(-1) as string;
+		expect(after, `原地 ${from}→${to} 后帮助正文必须随语种改变`).not.toBe(before);
+		expect(after, `原地切到 ${to} 后正文必须逐字等于该语种冻结文案`).toBe(formatSubcommandHelp("help", to));
+		expect(
+			CJK.test(stripAllowedZH(after)),
+			`原地切到 ${to} 后不得漏出另一语种中文`,
+		).toBe(to === "zh");
+		// 未知子命令前缀与总览同样跟随同一份 runtime 配置。
+		notes.length = 0;
+		await runStewardCommand("help nosuch", deps);
+		expect(
+			notes.at(-1)?.startsWith(to === "zh" ? "未知子命令：" : "Unknown subcommand: "),
+			`切到 ${to} 后未知子命令前缀必须跟随`,
+		).toBe(true);
+		notes.length = 0;
+		await runStewardCommand("-h", deps);
+		expect(notes.at(-1), `切到 ${to} 后总览必须跟随`).toBe(formatAllCommandsHelp(to));
+	}
 });
