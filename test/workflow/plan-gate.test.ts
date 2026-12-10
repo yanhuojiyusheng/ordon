@@ -596,7 +596,8 @@ it("门禁：真钩子端到端 —— 草案期 bash 被改写成沙箱命令�
 	let opened = 0;
 	ctx.ui.select = async (title: string, choices: string[], options?: { timeout?: number }) => {
 		opened++;
-		expect(title.includes("阿岩") && title.includes("雇佣审批"), `弹窗应显示待批成员：${title}`).toBeTruthy();
+		// 默认 `en`：未接 `config.language` 的线上路径就应是英文标题（或/中口径另有用例覆盖）。
+		expect(title.includes("阿岩") && title.includes("Hire approval"), `弹窗应显示待批成员：${title}`).toBeTruthy();
 		expect(options?.timeout, "雇佣审批不设超时").toBe(undefined);
 		expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "先保存申请再弹窗").toBe("pending");
 		expect(!loadTeam(paths).members.w1, "用户决定前不能入册").toBeTruthy();

@@ -88,7 +88,8 @@ it("M9：40 列下面板每一行都不超宽", () => {
 	// 两条渲染路径都要测：聚焦某人（实时窗口）和没聚焦（成员行 + 右侧虚影）。
 	for (const focus of ["project-survey-with-a-very-long-name", undefined]) {
 		const runtime = { lines: () => rows, focus } as unknown as ConstructorParameters<typeof StewardPanel>[0];
-		const panel = new StewardPanel(runtime, theme);
+		// 语言显式钉死，别让默认值一改就把布局断言变成假绿。
+		const panel = new StewardPanel(runtime, theme, () => false, () => "zh");
 		for (const width of [40, 60, 120]) {
 			for (const line of panel.render(width)) {
 				expect(visibleWidth(line), `${width} 列（focus=${focus ?? "无"}）下超宽（${visibleWidth(line)}）：${line}`).toBeLessThanOrEqual(width);

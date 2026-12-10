@@ -357,7 +357,7 @@ export class StewardUI {
  */
 export function focusPrompt(
 	runtime: Pick<StewardRuntime, "focus" | "lines">,
-	lang: StewardLanguage = "zh",
+	lang: StewardLanguage = "en",
 ): string | undefined {
 	const focus = runtime.focus;
 	if (!focus) return undefined;
@@ -532,7 +532,7 @@ export class StewardPanel implements Component {
 		runtime: StewardRuntime,
 		theme: Theme,
 		bossBusy: () => boolean = () => false,
-		lang: () => StewardLanguage = () => "zh",
+		lang: () => StewardLanguage = () => "en",
 	) {
 		this.runtime = runtime;
 		this.theme = theme;

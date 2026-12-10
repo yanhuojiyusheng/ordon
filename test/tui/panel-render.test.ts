@@ -891,8 +891,11 @@ it("en：聚焦成员时坏 team.json 仍保住切回指引，44 列退到最短
 	}
 });
 
-it("面板：不显式传语言时仍是 zh（合成桩无 config，真实链路 StewardUI 才传 config.language）", () => {
+it("面板：不显式传语言时按 en（与 DEFAULT_CONFIG.language 同口径）", () => {
 	const rows = [runRow("w1", "阿岩")];
 	const implicit = new PanelForTest({ lines: () => rows, focus: undefined } as unknown as PanelDeps, themeOfTest).render(100);
-	expect(last(implicit).includes("对话对象 boss") && last(implicit).includes("1 人"), `未接线时不得偷偷输出 en：${last(implicit)}`).toBeTruthy();
+	expect(last(implicit).includes("talking to boss"), `未传 lang 时必须是英文口径：${last(implicit)}`).toBeTruthy();
+	expect(!last(implicit).includes("对话对象"), `默认值不得再回中文：${last(implicit)}`).toBeTruthy();
+	const prompt = focusPrompt({ focus: "w1", lines: () => rows } as unknown as Parameters<typeof focusPrompt>[0]);
+	expect(prompt?.startsWith("▸ Talking to 阿岩"), `聚焦提示行默认也应是英文：${prompt}`).toBeTruthy();
 });

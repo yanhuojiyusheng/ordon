@@ -461,8 +461,8 @@ it("多团队：仅用户可通过 /steward team 切换，对 Boss 透明且各�
 		// 4) 用户侧 TUI 状态条展示 [perf]，default 团队不展示标签。
 		const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
 		const panelArgs = { lines: () => [], focus: undefined, currentTask: undefined };
-		const perfPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "perf" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme);
-		const defPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "default" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme);
+		const perfPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "perf" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme, () => false, () => "zh");
+		const defPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "default" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme, () => false, () => "zh");
 		expect(perfPanel.render(100).join("\n").includes("steward [perf]"), "非默认团队在用户状态条应显示 [perf]").toBeTruthy();
 		expect(!defPanel.render(100).join("\n").includes("[default]"), "默认团队状态条保持原样不加 [default]").toBeTruthy();
 

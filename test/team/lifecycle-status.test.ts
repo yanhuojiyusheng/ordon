@@ -595,7 +595,7 @@ it("状态：会话内新入册的空闲成员不进本地表，面板重复渲�
 		runtime.lines();
 		const freshHits = await countReads(freshFile, () => {
 			// 面板挂在每帧渲染链上：`lines()` + 真面板 `render()` 各跑 50 帧。
-			const panel = new StewardPanel(runtime, theme as unknown as ConstructorParameters<typeof StewardPanel>[1]);
+			const panel = new StewardPanel(runtime, theme as unknown as ConstructorParameters<typeof StewardPanel>[1], () => false, () => "zh");
 			for (let i = 0; i < 50; i += 1) {
 				runtime.lines();
 				panel.render(120);

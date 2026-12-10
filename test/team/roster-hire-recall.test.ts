@@ -669,6 +669,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 			} as unknown as Parameters<typeof hireApprovalDialog>[0],
 			savedReq as Parameters<typeof hireApprovalDialog>[1],
 			new AbortController().signal,
+			"zh",
 		);
 		expect(dialogTitle.includes("克隆自 w1"), `审批弹窗应展示克隆来源：${dialogTitle}`).toBeTruthy();
 

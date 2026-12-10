@@ -23,6 +23,12 @@ const inZh = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols
 const inEn = (error: unknown, maxCols = 200) => summarizeTuiError(error, maxCols, "en");
 
 describe("fault：错误摘要与错误屏", () => {
+	it("fault：不传 lang 时默认英文（未配置语言的线上路径）", () => {
+		// 默认值必须与 `DEFAULT_CONFIG.language` 同口径：`undefined` 落固定兜底文案时写英文。
+		expect(summarizeTuiError(undefined), "默认应出英文兜底").toBe("unknown error");
+		expect(summarizeTuiError({ code: "EACCES" }), "对象同样走英文兜底").toBe("unknown error");
+	});
+
 	it("fault：多行堆栈只留首行 message，不带 at 帧", () => {
 		const text = inZh(stackedError());
 		expect(text, `应为 name: message 单行，实际 ${text}`).toBe(`Error: ${stackedError().message}`);
@@ -36,7 +42,7 @@ describe("fault：错误摘要与错误屏", () => {
 	it("fault：纯字符串取原串，多行字符串同样只留首行", () => {
 		expect(inZh("磁盘已满"), "纯字符串应原样返回").toBe("磁盘已满");
 		const multi = "readState failed\n    at readState (/repo/src/team/state.ts:12:5)\n    at /repo/src/tui/view/view.ts:1:1";
-		expect(summarizeTuiError(multi), `纯字符串也应只留首行：${summarizeTuiError(multi)}`).toBe("readState failed");
+		expect(inZh(multi), `纯字符串也应只留首行：${inZh(multi)}`).toBe("readState failed");
 	});
 
 	it("fault：undefined / null / 对象与非空字符串不走 JSON.stringify，出固定兜底文案", () => {
@@ -63,17 +69,17 @@ describe("fault：错误摘要与错误屏", () => {
 
 	it("fault：超宽 message 用宽感知裁剪并带省略号，落在给定列宽内", () => {
 		const long = `读取失败：${"x".repeat(400)}`;
-		const clipped = summarizeTuiError(long, 40);
+		const clipped = inZh(long, 40);
 		expect(clipped.endsWith("…"), `超宽摘要应以省略号结尾：${clipped.slice(-8)}`).toBe(true);
 		expect(displayWidth(clipped), `裁剪后不得超过 40 列，实际 ${displayWidth(clipped)}`).toBeLessThanOrEqual(40);
 		expect(clipDisplay(long, 40), "应与 clipDisplay 结果一致（复用既有宽感知裁剪）").toBe(clipped);
 		// 窄终端下不补 ANSI reset 之类的转义，保证可直接写单元格。
 		expect(clipped.includes("\u001b"), "裁剪结果不得含 ANSI 序列").toBe(false);
 		// 未超宽时原样保留，不无脑加省略号。
-		expect(summarizeTuiError("boom", 40), "未超宽不应被裁剪").toBe("boom");
+		expect(inZh("boom", 40), "未超宽不应被裁剪").toBe("boom");
 		// 宽字符（CJK）也要按显示列裁，不能按码点裁。
 		const cjk = "错".repeat(60);
-		const cjkClipped = summarizeTuiError(cjk, 20);
+		const cjkClipped = inZh(cjk, 20);
 		expect(displayWidth(cjkClipped) <= 20 && cjkClipped.endsWith("…"), `宽字符裁剪应按显示列：${displayWidth(cjkClipped)}`).toBe(true);
 	});
 

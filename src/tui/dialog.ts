@@ -46,12 +46,17 @@ export async function withDialogGuard<T>(run: () => Promise<T>): Promise<T> {
 	}
 }
 
-/** Esc 只暂缓。待批申请由运行时保存，以便用户稍后继续。 */
+/**
+ * Esc 只暂缓。待批申请由运行时保存，以便用户稍后继续。
+ *
+ * `lang` 默认 `en`（与 `DEFAULT_CONFIG.language` 同口径）：未配置语言的线上路径也必须出英文，
+ * 团队侧需要中文就显式传 `"zh"`。
+ */
 export async function hireApprovalDialog(
 	ctx: ExtensionContext,
 	request: HireRequest,
 	signal: AbortSignal,
-	lang: StewardLanguage = "zh",
+	lang: StewardLanguage = "en",
 ): Promise<boolean | undefined> {
 	if (!ctx.hasUI || signal.aborted) return undefined;
 	const title = [

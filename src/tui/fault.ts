@@ -29,14 +29,10 @@ function firstLine(text: string): string {
  * TUI 渲染在 pi-tui 的定时回调里执行，任何异常冒出去都会触发宿主 uncaughtException 退出，
  * 因此错误行必须自包含且可展示；同时保留原始 message（含路径）供排障，不做脱敏。
  *
- * `lang` 与 `roleLabel`/`departmentLabel` 同口径默认 `zh` 保旧行为：调用方（`view/**`、
- * `cost/**`）在各自的迁移批次里显式传 `config.language` 后才会切到英文。
+ * `lang` 默认 `en`（与 `DEFAULT_CONFIG.language` 同口径）：未配置语言的线上路径也必须出英文；
+ * 现有调用方（`view/view.ts` 的错误屏、`cost/controller.ts`、`ui.ts` 的失败条）均已显式传 `config.language`。
  */
-export function summarizeTuiError(
-	error: unknown,
-	maxCols = MAX_ERROR_COLS,
-	lang: StewardLanguage = "zh",
-): string {
+export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS, lang: StewardLanguage = "en"): string {
 	// 非字符串一律走固定文案：`JSON.stringify(undefined)` 得到 undefined，
 	// 对象也可能序列化出多行或直接抛错，都不适合塞进渲染路径。
 	let head = "";
