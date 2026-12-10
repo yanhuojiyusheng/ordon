@@ -1,9 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ephemeralNodeModulesMounts, sandboxAvailable, sandboxCommand } from "../../src/workflow/readonly.js";
+import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
+import {
+	ephemeralNodeModulesMounts,
+	resolveSafeStewardTmpDir,
+	sandboxAvailable,
+	sandboxCommand,
+	stewardTmpMount,
+} from "../../src/workflow/readonly.js";
 
 it("ephemeralNodeModulesMounts：overlay 覆盖 cwd 与命令引用的 worktree node_modules；无 overlay 时仅对已存在缓存子目录挂 tmpfs", () => {
 	const root = mkdtempSync(join(tmpdir(), "steward-ro-nm-"));
@@ -81,6 +88,102 @@ it("只读 bwrap 沙箱内：允许 node_modules/.vite-temp 临时写（不落�
 		}
 		expect(failed, "沙箱内改写仓库源码仍必须失败").toBe(true);
 		expect(/read-only/i.test(output), `应报只读文件系统错误：${output}`).toBe(true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("stewardTmpMount: safely creates and bind-mounts .pi/steward/tmp while refusing symlinks and root /", () => {
+	const root = mkdtempSync(join(tmpdir(), "steward-ro-tmp-mount-"));
+	try {
+		// 1) Normal project root: creates real .pi/steward/tmp and returns --bind pair
+		const safeDir = resolveSafeStewardTmpDir(root);
+		const expected = join(realpathSync(root), ".pi", "steward", "tmp");
+		expect(safeDir).toBe(expected);
+		expect(existsSync(expected)).toBe(true);
+		expect(stewardTmpMount(root, { tmpfsCoversTmp: false })).toEqual(["--bind", expected, expected]);
+
+		// 2) Refuses `/` and non-existent directories
+		expect(resolveSafeStewardTmpDir("/")).toBeUndefined();
+		expect(resolveSafeStewardTmpDir(join(root, "does-not-exist"))).toBeUndefined();
+
+		// 3) Refuses symlinked `.pi/steward/tmp` (prevents symlink escape via --bind)
+		const symRoot = mkdtempSync(join(tmpdir(), "steward-ro-tmp-sym-"));
+		try {
+			const outside = join(symRoot, "outside");
+			mkdirSync(outside, { recursive: true });
+			mkdirSync(join(symRoot, ".pi", "steward"), { recursive: true });
+			symlinkSync(outside, join(symRoot, ".pi", "steward", "tmp"));
+			expect(resolveSafeStewardTmpDir(symRoot)).toBeUndefined();
+			expect(stewardTmpMount(symRoot, { tmpfsCoversTmp: false })).toEqual([]);
+		} finally {
+			rmSync(symRoot, { recursive: true, force: true });
+		}
+
+		// 4) guardReadOnlyTaskBashCall forwards repoRoot so bwrap args bind-mount .pi/steward/tmp
+		const record = { toolName: "bash", input: { command: "echo hi > .pi/steward/tmp/out.txt" } };
+		const blocked = guardReadOnlyTaskBashCall(record, root, {
+			enableReadonlySandbox: true,
+			sandboxAvailable: () => true,
+			repoRoot: root,
+		});
+		expect(blocked).toBeUndefined();
+		if (process.platform === "linux" && sandboxCommand("true", root)) {
+			expect(record.input.command).toContain("--bind");
+			expect(record.input.command).toContain(expected);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("read-only bwrap sandbox: .pi/steward/tmp is writable/deletable across calls while repo & .pi/steward state stay EROFS", (ctx) => {
+	const root = mkdtempSync(join(tmpdir(), "steward-ro-bwrap-tmp-"));
+	try {
+		if (!sandboxAvailable(root)) {
+			ctx.skip("Linux bwrap userns unavailable in this environment");
+		}
+		writeFileSync(join(root, "src.ts"), "export const v = 1;\n");
+		mkdirSync(join(root, ".pi", "steward"), { recursive: true });
+		writeFileSync(join(root, ".pi", "steward", "config.json"), "{}\n");
+
+		// 1) Call 1 writes into .pi/steward/tmp/probe.txt inside read-only bwrap
+		const argvWrite = sandboxCommand("printf 'hello-probe' > .pi/steward/tmp/probe.txt", root, { projectRoot: root });
+		expect(argvWrite).toBeTruthy();
+		execFileSync(argvWrite![0]!, argvWrite!.slice(1), { cwd: root, stdio: "pipe" });
+		const probePath = join(root, ".pi", "steward", "tmp", "probe.txt");
+		expect(existsSync(probePath)).toBe(true);
+		expect(readFileSync(probePath, "utf8")).toBe("hello-probe");
+
+		// 2) Call 2 reads it back across bash invocations and removes it cleanly
+		const argvReadDel = sandboxCommand("cat .pi/steward/tmp/probe.txt && rm .pi/steward/tmp/probe.txt", root, { projectRoot: root });
+		expect(argvReadDel).toBeTruthy();
+		const readOut = execFileSync(argvReadDel![0]!, argvReadDel!.slice(1), { cwd: root, encoding: "utf8" });
+		expect(readOut).toBe("hello-probe");
+		expect(existsSync(probePath)).toBe(false);
+
+		// 3) Writing to sibling .pi/steward/config.json or repo src.ts is still blocked with EROFS
+		for (const cmd of [
+			"echo bad > .pi/steward/config.json",
+			"echo bad > src.ts",
+			"ln -s ../../src.ts .pi/steward/tmp/escape && echo bad > .pi/steward/tmp/escape",
+		]) {
+			const argv = sandboxCommand(cmd, root, { projectRoot: root });
+			expect(argv).toBeTruthy();
+			let failed = false;
+			let errOut = "";
+			try {
+				execFileSync(argv![0]!, argv!.slice(1), { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+			} catch (error) {
+				failed = true;
+				const err = error as { stdout?: string; stderr?: string };
+				errOut = `${err.stdout ?? ""}${err.stderr ?? ""}`;
+			}
+			expect(failed, `expected EROFS for: ${cmd}`).toBe(true);
+			expect(/read-only/i.test(errOut), `expected Read-only error for ${cmd}, got: ${errOut}`).toBe(true);
+		}
+		expect(readFileSync(join(root, "src.ts"), "utf8")).toBe("export const v = 1;\n");
+		expect(readFileSync(join(root, ".pi", "steward", "config.json"), "utf8")).toBe("{}\n");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

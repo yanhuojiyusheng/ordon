@@ -426,14 +426,16 @@ function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolea
 	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock, projectRoot);
 }
 
-function createReadOnlySandboxExtension(cwd: string, enabled: boolean) {
+function createReadOnlySandboxExtension(name: string, cwd: string, enabled: boolean, projectRoot?: string) {
 	return (pi: ExtensionAPI): void => {
 		if (!enabled) return;
 		pi.on("tool_call", (event) => {
+			// Skip when `createWorktreeGuardExtension` already wrapped this command under a `readOnly: true` task, avoiding nested double-bwrap.
+			if (memberReadOnlyTasks.get(name) === true) return undefined;
 			rewriteReadOnlyBashToolCall(
 				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 				cwd,
-				{ enabled },
+				{ enabled, projectRoot: projectRoot ?? cwd },
 			);
 			return undefined;
 		});
@@ -472,7 +474,7 @@ function createWorktreeGuardExtension(
 			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
 				// Sandbox rewriting / whitelist checks work on the original command, and the isolation worktree's pnpm env vars must still be injected afterwards;
 				// the order must not be reversed: injecting the prefix first makes the degraded path treat the export itself as a non-whitelisted command and block it.
-				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox });
+				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox, repoRoot: projectRoot });
 			}
 			rewriteWorktreeBashEnv(record, cwd, { isolated });
 			return undefined;
@@ -1061,7 +1063,7 @@ async function openMemberSession(
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox),
 		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)
-			? [createReadOnlySandboxExtension(cwd, true)]
+			? [createReadOnlySandboxExtension(name, cwd, true, projectRoot)]
 			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];

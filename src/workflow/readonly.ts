@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -606,10 +606,82 @@ export function ephemeralNodeModulesMounts(
 	return args;
 }
 
+/**
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/tmp` for a writable bind mount inside the read-only bwrap sandbox.
+ *
+ * Security invariants (fail-closed):
+ * - refuses `/` and any non-existent or non-directory `projectRoot`;
+ * - walks `.pi`, `.pi/steward`, and `.pi/steward/tmp` one segment at a time and refuses if any segment is a symbolic link or non-directory,
+ *   preventing a pre-planted symlink from turning another repository or host directory writable via `bwrap --bind`;
+ * - returns the canonical real path only when `realpathSync(tmpDir) === tmpDir` under `realpathSync(projectRoot)`.
+ */
+export function resolveSafeStewardTmpDir(projectRoot: string): string | undefined {
+	const raw = projectRoot.trim();
+	if (!raw) return undefined;
+	let rootReal: string;
+	try {
+		const rootAbs = resolve(raw);
+		if (!statSync(rootAbs).isDirectory()) return undefined;
+		rootReal = realpathSync(rootAbs);
+	} catch {
+		return undefined;
+	}
+	if (rootReal === "/") return undefined;
+
+	let cur = rootReal;
+	for (const seg of [".pi", "steward", "tmp"] as const) {
+		const next = join(cur, seg);
+		try {
+			const st = lstatSync(next);
+			if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+			try {
+				mkdirSync(next);
+			} catch (mkErr) {
+				if ((mkErr as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+			}
+			try {
+				const st = lstatSync(next);
+				if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+			} catch {
+				return undefined;
+			}
+		}
+		cur = next;
+	}
+
+	try {
+		const finalStat = lstatSync(cur);
+		if (finalStat.isSymbolicLink() || !finalStat.isDirectory()) return undefined;
+		const finalReal = realpathSync(cur);
+		if (finalReal !== cur) return undefined;
+		return finalReal;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Generates a `--bind` mount for `<projectRoot>/.pi/steward/tmp` inside the Linux read-only sandbox so read-only tasks
+ * (`reviewer`, `readOnly: true` workers, unsettled managers, and empty-team boss) can write, reuse across bash calls,
+ * and clean up temporary logs/probes in `.pi/steward/tmp/` without hitting EROFS while keeping the entire repo and host read-only.
+ */
+export function stewardTmpMount(
+	projectRoot: string | undefined,
+	options: { tmpfsCoversTmp: boolean },
+): string[] {
+	if (!projectRoot) return [];
+	const safeTmp = resolveSafeStewardTmpDir(projectRoot);
+	if (!safeTmp) return [];
+	if (options.tmpfsCoversTmp && isCoveredByTmpfs(safeTmp)) return [];
+	return ["--bind", safeTmp, safeTmp];
+}
+
 export function sandboxCommand(
 	command: string,
 	cwd?: string,
-	options?: { useTmpOverlay?: boolean },
+	options?: { useTmpOverlay?: boolean; projectRoot?: string },
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
@@ -623,6 +695,7 @@ export function sandboxCommand(
 					tmpfsCoversTmp,
 					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 				});
+	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
 	return [
 		bwrap,
 		"--ro-bind", "/", "/",
@@ -637,6 +710,7 @@ export function sandboxCommand(
   // not just the `/tmp/` prefix: when the cwd happens to be `/tmp` itself the prefix check would cover it.
 		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
 		...nmMounts,
+		...tmpMounts,
 		"--chdir", target,
 		"--die-with-parent",
 		"--",
@@ -757,7 +831,7 @@ export function shellJoin(argv: string[]): string {
 export function rewriteReadOnlyBashToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean } = {},
+	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string } = {},
 ): boolean {
 	if (options.enabled === false) return false;
 	if (record.toolName !== "bash") return false;
@@ -766,7 +840,7 @@ export function rewriteReadOnlyBashToolCall(
 	if (!args || !command?.trim()) return false;
 	const checkSandbox = options.sandboxAvailable ?? sandboxAvailable;
 	if (!checkSandbox(cwd)) return false;
-	const argv = sandboxCommand(command, cwd);
+	const argv = sandboxCommand(command, cwd, options.projectRoot ? { projectRoot: options.projectRoot } : undefined);
 	if (!argv) return false;
 	args.command = shellJoin(argv);
 	return true;

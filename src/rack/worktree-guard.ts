@@ -901,17 +901,21 @@ export function guardReadOnlyTaskBashCall(
 		isolated?: boolean;
 		enableReadonlySandbox?: boolean;
 		sandboxAvailable?: (dir: string) => boolean;
+		repoRoot?: string;
 	} = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const command = typeof args?.command === "string" ? args.command : "";
-	// Shell commands in read-only tasks: prefer the Linux bwrap kernel-level read-only sandbox (allowing read-only python/node analysis),
-	// falling back when bwrap is absent or the sandbox is disabled to a static read-only whitelist that blocks write commands and states clearly that this is a read-only task.
+	const projectRoot = options.repoRoot ?? resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? cwd;
+	// Shell commands in read-only tasks: prefer the Linux bwrap kernel-level read-only sandbox (allowing read-only python/node analysis
+	// and writable `.pi/steward/tmp/` scratch artifacts), falling back when bwrap is absent or the sandbox is disabled to a static read-only whitelist
+	// that blocks write commands and states clearly that this is a read-only task.
 	const sandboxed =
 		record.toolName === "bash" &&
 		rewriteReadOnlyBashToolCall(record, cwd, {
 			enabled: options.enableReadonlySandbox !== false,
 			...(options.sandboxAvailable ? { sandboxAvailable: options.sandboxAvailable } : {}),
+			projectRoot,
 		});
 	if (!sandboxed && command.trim() && !isReadOnlyCommand(command)) {
 		return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
