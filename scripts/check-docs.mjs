@@ -482,28 +482,31 @@ check("Resolution table: all 21 items present and every named assertion really e
 				return "";
 			}
 		})
-		.join("\n");
-	const commandTokens = ["pnpm ", "pnpm@", "git ", "npx ", "node ", "npm "];
-	// Only take "assertion-name-like" entries — either an older row naming a vitest / e2e case with a full-width `：`,
-	// or an English-ised row that starts with a finding id (`H1`, `M4/M10`, `UI`, `Furlough/recall`, …) followed by an
-	// ASCII `:`. Never a command, a file path or a source symbol. Note: do not test for `/` (assertion names
-	// legitimately contain things like `/steward`).
-	const findingId = /(?:^|[^\s])(?:H\d|M\d+(?:\/M\d+)?|L\d|UI|Furlough\/recall)[：:]/;
-	const isNameLike = (t) =>
-		(t.includes("：") || findingId.test(t)) &&
-		!commandTokens.some((prefix) => t.startsWith(prefix)) &&
-		!/^[\w./-]+\.(ts|mjs|py|json|md)$/.test(t);
+		.join("\n")
+		// Test sources escape quotes (`\"`), so normalize before prefix-matching an English title against them.
+		.replace(/\\"/g, '"');
+	const commandTokens = ["pnpm ", "pnpm@", "git ", "npx ", "node ", "npm ", "python3 ", "--"];
+	// Only take "assertion-name-like" entries: a case title or doc-contract sentence, never a command, a file path,
+	// a source symbol, a code/config expression (`=`, `{}`) or a template sample whose first token is a single-letter
+	// variable (`N passed, M skipped (X total)`). Verdict vocabulary (`Accepted`, `Changes Required`) is two words and
+	// is excluded the same way. A name is at least four words, or a `…`-truncated prefix of one.
+	const isNameLike = (t) => {
+		if (commandTokens.some((prefix) => t.startsWith(prefix))) return false;
+		if (/[={}]/.test(t)) return false;
+		// Not the names of the harness functions themselves (`it(...)`, `test(...)`, `describe(...)`).
+		if (/^(?:it|test|describe)\(/.test(t)) return false;
+		return t.split(" ").filter(Boolean).length >= 4 || t.includes("…");
+	};
 	const quoted = [...table.matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter(isNameLike);
-	// Both families must stay covered, each with its own floor: 75 unique Chinese case names and 14 English-ised
-	// finding-id rows. A filter regression (which silently drops one family) then shows up as a low count instead of
-	// a silent pass — which is exactly how the first version of this filter lost the Chinese family.
 	const unique = [...new Set(quoted)];
-	const chineseNames = unique.filter((t) => t.includes("：")).length;
-	const englishNames = unique.filter((t) => !t.includes("：") && findingId.test(t)).length;
+	// Two floors keep the filter honest: the table must keep quoting plenty of names, and none of them may still be
+	// Chinese — every quoted title now has to match the migrated English `it(...)` / `add(...)` / `check(...)` title.
+	// A filter regression therefore shows up as a low count instead of a silent pass.
+	const chineseNames = unique.filter((t) => /[\u4e00-\u9fff]/u.test(t)).length;
 	assert(quoted.length >= 80, `the resolution table names too few assertions (${quoted.length}), so the table is not really tracking the scripts`);
-	assert(chineseNames >= 69, `the resolution table covers too few Chinese case names (${chineseNames}), so the probe filter dropped them`);
-	assert(englishNames >= 12, `the resolution table covers too few English finding-id rows (${englishNames}), so the probe filter dropped them`);
-	for (const name of new Set(quoted)) {
+	assert(unique.length >= 70, `the resolution table names too few distinct assertions (${unique.length})`);
+	assert(chineseNames === 0, `docs/REVIEW-RESOLUTION.md still quotes ${chineseNames} Chinese case name(s); every quoted title must match the migrated English one`);
+	for (const name of unique) {
 		// Long assertion names are truncated to “…” to keep the table compact; truncated ones are only prefix-checked.
 		const probe = name.replace(/….*$/, "");
 		assert(scripts.includes(probe), `the resolution table names an assertion that does not exist: ${name}`);
@@ -644,7 +647,10 @@ check("UI: no full-screen frame, no footer takeover; the status line states the 
 		"DESIGN must explain why the footer is not taken over",
 	);
 	const e2e = read("scripts/e2e-tui.py");
-	assert(e2e.includes("不再画整屏粗框") && e2e.includes("窄窗口"), "e2e must really test “no coarse frame” and the narrow window");
+	assert(
+		e2e.includes("no full-screen heavy frame any more") && e2e.includes("narrow (56-column) window"),
+		"e2e must really test “no full-screen heavy frame any more” and the narrow (56-column) window",
+	);
 });
 
 // Furlough / recall: the traps of this mechanism all come from "a merged write brings back what was deleted",
@@ -1444,6 +1450,184 @@ check("check:docs self-check: the two Chinese contract comments naming --部门 
 			`scripts/check-docs.mjs lost its Chinese contract comment naming “${needle}” (it pins a real flag alias / usage placeholder and must stay verbatim)`,
 		);
 	}
+});
+
+// Permanent anti-regression gate for the i18n migration: prompts, test titles, assertion messages, code comments and
+// the English docs are English now, so the only Chinese left in the tree is data that legitimately carries it
+// (bilingual UI payloads, CJK width / surrogate fixtures, non-ASCII department names and aliases, and the legacy
+// session/history compatibility parsers). Everything outside that allowlist fails closed.
+check("i18n: test titles, comments, English docs, and test CJK allowlist stay clean", () => {
+	const CJK = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/u;
+	const walkTree = (dir) =>
+		readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+			const rel = `${dir}/${entry.name}`;
+			return entry.isDirectory() ? walkTree(rel) : [rel];
+		});
+	// Comments only: quoted strings (including templates) are skipped, so bilingual payloads never look like comments.
+	const commentHits = (file, text, { hash = false, exempt = () => false } = {}) => {
+		const hits = [];
+		const n = text.length;
+		let i = 0;
+		let line = 1;
+		const record = (start, end) => {
+			const segment = text.slice(start, end);
+			if (!CJK.test(segment) || exempt(segment)) return;
+			hits.push(`${file}:${line} “${segment.trim().split("\n")[0].slice(0, 60)}”`);
+		};
+		while (i < n) {
+			const char = text[i];
+			if (char === "\n") {
+				line++;
+				i++;
+				continue;
+			}
+			if (char === '"' || char === "'" || char === "`") {
+				const quote = char;
+				i++;
+				while (i < n) {
+					if (text[i] === "\\") {
+						i += 2;
+						continue;
+					}
+					if (text[i] === "\n") line++;
+					if (text[i] === quote) {
+						i++;
+						break;
+					}
+					i++;
+				}
+				continue;
+			}
+			if (char === "/" && text[i + 1] === "/") {
+				const end = text.indexOf("\n", i);
+				record(i + 2, end === -1 ? n : end);
+				i = end === -1 ? n : end;
+				continue;
+			}
+			if (char === "/" && text[i + 1] === "*") {
+				const close = text.indexOf("*/", i + 2);
+				const end = close === -1 ? n : close;
+				record(i + 2, end);
+				line += (text.slice(i + 2, end).match(/\n/g) ?? []).length;
+				i = end + 2;
+				continue;
+			}
+			if (hash && char === "#") {
+				const end = text.indexOf("\n", i);
+				record(i + 1, end === -1 ? n : end);
+				i = end === -1 ? n : end;
+				continue;
+			}
+			i++;
+		}
+		return hits;
+	};
+
+	// (a) Every it / test / describe title under `test/**/*.test.ts` is English (the allowlisted files keep their
+	// Chinese in payloads, never in titles).
+	const titleHits = [];
+	const titleRe = /\b(?:it|test|describe)(?:[.\w]*)\s*\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g;
+	for (const file of testScripts) {
+		for (const match of read(file).matchAll(titleRe)) if (CJK.test(match[1])) titleHits.push(`${file}: ${match[1].slice(0, 60)}`);
+	}
+	assert(titleHits.length === 0, `it/test/describe titles must stay English: ${titleHits.join(" | ")}`);
+
+	// (b) Every `//`, `/* */` and `#` comment under `src/`, `test/` and `scripts/`. The one exemption is this file's own
+	// `--部门` / `<部门名>` contract comments: they pin a real flag alias and usage placeholder and must stay verbatim.
+	const exemption = (segment) => segment.includes("--部门") || segment.includes("<部门名>");
+	const commentCheckHits = [];
+	for (const dir of ["src", "test", "scripts"]) {
+		for (const file of walkTree(dir)) {
+			if (!/\.(ts|mjs|py)$/.test(file)) continue;
+			const exempt = file === "scripts/check-docs.mjs" ? exemption : () => false;
+			commentCheckHits.push(...commentHits(file, read(file), { hash: file.endsWith(".py"), exempt }));
+		}
+	}
+	assert(commentCheckHits.length === 0, `code comments must stay English: ${commentCheckHits.join(" | ")}`);
+
+	// (c) The English docs: every `docs/*.md` and every `src/**/AGENTS.md`.
+	const docHits = [
+		...walkTree("docs").filter((file) => file.endsWith(".md")),
+		...walkTree("src").filter((file) => /AGENTS\.md$/.test(file)),
+	].filter((file) => CJK.test(read(file)));
+	assert(docHits.length === 0, `English docs must not contain Chinese: ${docHits.join(", ")}`);
+
+	// (d) The explicit allowlist of files under `test/` allowed to keep Chinese string literals: bilingual i18n
+	// fixtures, CJK display-width / surrogate cases, non-ASCII department names, paths and CLI aliases, the
+	// legacy-compat parsers that must keep reading old Chinese data, and the shared helpers/fixtures those cases
+	// build on. Every `.ts` / `.js` / `.mjs` file under `test/` is scanned (not only `*.test.ts`), so any other file
+	// fails closed, and an allowlist entry that no longer carries Chinese fails too (otherwise the list rots into a
+	// blanket exemption).
+	const bilingualFixtures = new Set([
+		"test/extension/boss-receipt-delivery.test.ts",
+		"test/extension/command-help-i18n.test.ts",
+		"test/extension/dept-settings-clear.test.ts",
+		"test/extension/init-template.test.ts",
+		"test/extension/helpers/make-command-deps.ts",
+		"test/extension/lang-hot-switch.test.ts",
+		"test/extension/pause-target.test.ts",
+		"test/extension/reload-and-input.test.ts",
+		"test/extension/repo-map.test.ts",
+		"test/extension/steward-bilingual.test.ts",
+		"test/extension/steward-command-ux.test.ts",
+		"test/extension/worktree-commands.test.ts",
+		"test/i18n/pick-lang.test.ts",
+		"test/project/crash-log.test.ts",
+		"test/project/invariants.test.ts",
+		"test/project/paths-owner-file.test.ts",
+		"test/prompts/prompts-and-stops.test.ts",
+		"test/rack/host-human-text.test.ts",
+		"test/rack/host-zh-original.ts",
+		"test/rack/rack-routing.test.ts",
+		"test/rack/role-label-bilingual.test.ts",
+		"test/rack/trace-extract-pending-fold.test.ts",
+		"test/team/department-label-lang.test.ts",
+		"test/team/department-name-normalization.test.ts",
+		"test/team/department-roster.test.ts",
+		"test/team/roster-hire-recall.test.ts",
+		"test/team/roster-hire.test.ts",
+		"test/team/roster-message-zh.test.ts",
+		"test/team/suspend-recall.test.ts",
+		"test/tools/tool-cards-i18n.test.ts",
+		"test/tui/cost-view.test.ts",
+		"test/tui/dialog-hire-approval.test.ts",
+		"test/tui/fault.test.ts",
+		"test/tui/panel-render.test.ts",
+		"test/tui/redaction-width.test.ts",
+		"test/tui/settings-cli-duration.test.ts",
+		"test/tui/settings-i18n.test.ts",
+		"test/tui/view-i18n.test.ts",
+		"test/tui/view-panels.test.ts",
+		"test/tui/view-persistence.test.ts",
+		"test/tui/view-render.test.ts",
+		"test/workflow/board-and-inject-metrics.test.ts",
+		"test/workflow/message-zh-gate.test.ts",
+		"test/workflow/message-zh.test.ts",
+		"test/workflow/plan-draft.test.ts",
+		"test/workflow/plan-gate.test.ts",
+		"test/workflow/receipt-keys-bilingual.test.ts",
+		"test/workflow/rework-marker.test.ts",
+		"test/workflow/task-model-tree.test.ts",
+		"test/workflow/task-store-legacy-migration.test.ts",
+		"test/workflow/task-store-ownership-cancel-barrier.test.ts",
+		"test/workflow/worktree-a-class-english.test.ts",
+		"test/workflow/_worktree-fixture.ts",
+		"test/workflow/worktree-branch-cleanup.test.ts",
+		"test/workflow/worktree-create-isolate-merge.test.ts",
+		"test/workflow/worktree-dept-index-loss.test.ts",
+		"test/workflow/worktree-dept-settle-policy.test.ts",
+		"test/workflow/worktree-nested-department.test.ts",
+	]);
+	const testHits = walkTree("test")
+		.filter((file) => /\.(?:ts|js|mjs)$/.test(file))
+		.filter((file) => CJK.test(read(file)));
+	const unlisted = testHits.filter((file) => !bilingualFixtures.has(file));
+	assert(
+		unlisted.length === 0,
+		`these test files contain Chinese but are not on the bilingual/legacy-fixture allowlist: ${unlisted.join(", ")}`,
+	);
+	const stale = [...bilingualFixtures].filter((file) => !testHits.includes(file));
+	assert(stale.length === 0, `these allowlisted test files carry no Chinese any more and must leave the allowlist: ${stale.join(", ")}`);
 });
 
 if (verbose || failed > 0) console.log();
