@@ -110,7 +110,7 @@ it("6A：面板 zh 文案逐字不变，en 文案同样不超宽", () => {
 	const zh = zhPanel.render(100).join("\n");
 	expect(zh.includes("对话对象 boss") && zh.includes("1 人") && zh.includes("1 运行"), `zh 状态条应逐字保留旧文案：${zh}`).toBeTruthy();
 	const en = enPanel.render(100).join("\n");
-	expect(en.includes("talking to ") && en.includes("1 members") && en.includes("1 running"), `en 状态条应换成英文文案：${en}`).toBeTruthy();
+	expect(en.includes("talking to ") && en.includes("1 member") && en.includes("1 running"), `en 状态条应换成英文文案（成员单数）：${en}`).toBeTruthy();
 	// 英文比中文长：窄窗口中只能靠既有的逐级让位，不得把行撑爆。
 	for (const width of [40, 60, 100]) {
 		for (const line of enPanel.render(width)) {

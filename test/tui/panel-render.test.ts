@@ -771,6 +771,14 @@ it("en：状态条写 talking to / N members / N running，异常数与 esc 提�
 	expect(first(member), `en 聚焦头：${first(member)}`).toBe("╭─ ● 阿岩 · worker/core · running");
 	expect(at(member, member.length - 2), `en 聚焦日志贴着状态条：${at(member, member.length - 2)}`).toBe("│ ▸ 正在跑 pnpm test");
 	expect(last(member).includes("talking to 阿岩"), `en 状态条要说给谁：${last(member)}`).toBeTruthy();
+	// 单复数：0 / 1 / N 三态（中文侧保持逐字 `${n} 人`）。
+	const zero = stripAnsi(first(panelWith({ lines: () => [], focus: undefined }, "en").render(100)));
+	expect(zero.includes("no members") && !zero.includes("0 members"), `0 名成员应写 no members：${zero}`).toBeTruthy();
+	const single = stripAnsi(first(panelWith({ lines: () => [runRow("w1", "阿岩")], focus: undefined }, "en").render(100)));
+	expect(single.includes("1 member") && !single.includes("1 members"), `1 名成员应写 1 member：${single}`).toBeTruthy();
+	expect(head.includes("4 members") && !head.includes("4 member "), `N 名成员保持复数：${head}`).toBeTruthy();
+	expect(stripAnsi(first(panelWith({ lines: () => [], focus: undefined }, "zh").render(100))).includes("0 人"), "zh 侧仍逐字 0 人").toBeTruthy();
+	expect(stripAnsi(first(panelWith({ lines: () => [runRow("w1", "阿岩")], focus: undefined }, "zh").render(100))).includes("1 人"), "zh 侧仍逐字 1 人").toBeTruthy();
 	for (const width of [150, 100, 60]) {
 		expect(panelWith({ lines: () => rows, focus: undefined }, "en", () => true).render(width).every((line) => visibleWidth(line) <= width), `${width} 列 en 状态条超宽`).toBeTruthy();
 	}
@@ -861,7 +869,7 @@ it("en：坏 team.json 兜底行写 team data read failed + reason + 切回指�
 		fx.repair();
 		const recovered = stripAnsi(first(panel.render(100)));
 		expect(!recovered.includes("team data read failed"), `en 修复后不应粘住错误：${recovered}`).toBeTruthy();
-		expect(recovered.includes("talking to boss") && recovered.includes("members"), `en 修复后应恢复常规状态条：${recovered}`).toBeTruthy();
+		expect(recovered.includes("talking to boss") && recovered.includes("1 member"), `en 修复后应恢复常规状态条（单数）：${recovered}`).toBeTruthy();
 	} finally {
 		fx.stop();
 	}

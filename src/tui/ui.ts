@@ -697,7 +697,8 @@ export class StewardPanel implements Component {
 			["muted", pickLang(lang, TEXT.talkingToLabel)],
 			[focused ? "success" : "accent", who, true],
 			["dim", " · "],
-			["text", pickLang(lang, { en: `${rows.length} members`, zh: `${rows.length} 人` })],
+			// 英文绝非「1 members」：0/1/N 三态；中文保持逐字 `${n} 人`（量词无需变）。
+			["text", pickLang(lang, { en: `${rows.length === 0 ? "no" : rows.length} ${rows.length === 1 ? "member" : "members"}`, zh: `${rows.length} 人` })],
 			["dim", " · "],
 			[running > 0 ? "accent" : "muted", pickLang(lang, { en: `${running} running`, zh: `${running} 运行` })],
 		];
