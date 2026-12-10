@@ -11,26 +11,26 @@ const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
 		description:
-			"要汇报的内容（markdown；done 交卷控制在 300 字内，只按角色模板写结论、改动文件/风险、验证命令与结果、未决假设，禁贴原始日志、完整 diff 或无关统计；progress 用 1-2 句写里程碑）",
+			"Content to report (markdown; keep a done submission within 300 characters and write only, by the role template, the conclusion, changed files/risks, verification commands and results and open assumptions — never paste raw logs, full diffs or irrelevant statistics; for progress use 1-2 sentences on the milestone)",
 	}),
-	taskId: Type.Optional(Type.String({ description: "关联的任务编号（来自你状态块的 [TASKS]；名下仅有 1 条活跃工单时 done 交卷会自动绑定，有多条并行工单时必须显式传入）" })),
+	taskId: Type.Optional(Type.String({ description: "Related task number (from your [TASKS] status block; a done submission binds automatically when you have exactly 1 active ticket, and must be passed explicitly when you hold several parallel tickets)" })),
 	kind: Type.Enum(["progress", "blocker", "done"], {
 		description:
-			"[必填] 汇报类型：done 表示该 taskId 已完成、提请上级验收并调 finish_task 结单；progress 表示长任务途中的阶段进展；blocker 表示发现的阻断问题或需上级介入的异常。",
+			"Required kind: done means that taskId is finished and ready for superior acceptance, pending a finish_task call to close it; progress means a milestone update in the middle of a long task; blocker means a blocking problem found or an anomaly needing superior involvement.",
 	}),
 	to: Type.Optional(
 		Type.Enum(["up", "boss"], {
-			description: "默认 up（按 taskId 派活人或直属上级路由）；boss 仅用于审查/规划/直属成员越级，或子部门部长/部门 worker 遇到重大严重问题（需配合 severity=\"critical\" 与 reason）",
+			description: "Defaults to up (routed by taskId to the assigner or your direct superior); boss is only for review/planning/escalation by direct members, or for a sub-department manager / department worker facing a critical problem (requires severity=\"critical\" and reason)",
 		}),
 	),
 	severity: Type.Optional(
 		Type.Enum(["normal", "critical"], {
-			description: "严重级别：默认 normal；子部门部长或部门内普通 worker 越级 report 给 boss 时必须设为 critical 并填写 reason",
+			description: "Severity: defaults to normal; a sub-department manager or an ordinary worker in a department must set critical and fill in reason when reporting escalated to boss",
 		}),
 	),
 	reason: Type.Optional(
 		Type.String({
-			description: "越级原因：子部门部长或部门内普通 worker 设 to=\"boss\" + severity=\"critical\" 时必填，说明为何不能先走直属上级（如父部长/本部门部长失联、安全/数据损坏级风险或严重冲突）",
+			description: "Escalation reason: required when a sub-department manager or a worker in a department passes to=\"boss\" + severity=\"critical\"; explain why the direct superior cannot be used first (e.g. the parent manager / department manager is unreachable, a security or data-corruption level risk, or a critical conflict)",
 		}),
 	),
 });
@@ -45,34 +45,34 @@ function reportDocsFor(role: string | undefined, department: string | undefined,
 		if (parentDept) {
 			return {
 				description:
-					`向「${parentDept}」部长或任务派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则报父部长；kind 必填）。仅在父部长失联或重大严重风险时，才可传 to="boss" + severity="critical" + reason 越级上报（抄送父部长）。`,
-				promptSnippet: `向「${parentDept}」部长或派活人汇报进展/阻塞/交卷(done)。`,
+					`Report progress/problems/submission to the "${parentDept}" manager or the task assigner (a taskId routes it to the assigner, otherwise it goes to the parent manager; kind is required). Only when the parent manager is unreachable or there is a major serious risk may you pass to="boss" + severity="critical" + reason to escalate (the parent manager is cc'd).`,
+				promptSnippet: `Report progress/blockers/submission(done) to the "${parentDept}" manager or assigner.`,
 			};
 		}
 		return {
 			description:
-				"向上级或派活人汇报进展/问题/交卷（带 taskId 路由给派活人，不带则直报 boss；kind 必填）。",
-			promptSnippet: "向派活人或 boss 汇报进展(progress)、阻塞(blocker)或交卷(done)。",
+				"Report progress/problems/submission to your superior or the assigner (a taskId routes it to the assigner, otherwise it goes straight to boss; kind is required).",
+			promptSnippet: "Report progress(progress), blockers(blocker) or submission(done) to the assigner or boss.",
 		};
 	}
 	if (!dept) {
 		return {
 			description:
-				"向 boss 汇报进展(progress)、问题(blocker)或交卷验收(done + taskId)；kind 必填。",
-			promptSnippet: "向 boss 汇报进展(progress)、阻塞(blocker)或交卷(done)。",
+				"Report progress(progress), problems(blocker) or submission for acceptance(done + taskId) to boss; kind is required.",
+			promptSnippet: "Report progress(progress), blockers(blocker) or submission(done) to boss.",
 		};
 	}
 	if (role === "reviewer" || role === "planner") {
 		return {
 			description:
-				`向「${dept}」部长或派活人汇报进展/问题/交卷（kind 必填）；重大阻断或架构风险可传 to="boss" 越级。`,
-			promptSnippet: `向「${dept}」部长汇报进展/阻塞/交卷(done)，重大风险可 to="boss" 越级。`,
+				`Report progress/problems/submission to the "${dept}" manager or the assigner (kind is required); for a major blocker or architecture risk you may pass to="boss" to escalate.`,
+			promptSnippet: `Report progress/blockers/submission(done) to the "${dept}" manager; major risks may escalate with to="boss".`,
 		};
 	}
 	return {
 		description:
-			`向「${dept}」部长汇报进展/问题/交卷（kind 必填）；仅极端严重情况可传 to="boss" + severity="critical" + reason 越级（抄送部长）。`,
-		promptSnippet: `向「${dept}」部长汇报进展/阻塞/交卷(done)。`,
+			`Report progress/problems/submission to the "${dept}" manager (kind is required); only in extremely serious cases may you pass to="boss" + severity="critical" + reason to escalate (the department manager is cc'd).`,
+		promptSnippet: `Report progress/blockers/submission(done) to the "${dept}" manager.`,
 	};
 }
 

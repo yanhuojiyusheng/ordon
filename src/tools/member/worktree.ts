@@ -15,10 +15,10 @@ const parameters = Type.Object({
 		],
 		{
 			description:
-				"list 查看本部门及直属子部门工作树；show 看 diff；init 按需建立本部门主分支与工作树；merge 将本部门下属或直属子部门分支合入本部门主分支并清理；sync 将上级最新基线合入本部门主分支（冲突保留在本部门工作树自解）；drop 清理无效工作树；prune 批量清理本部门无效工作树",
+				"list lists the worktrees of this department and its direct sub-departments; show shows a diff; init creates this department's main branch and worktree on demand; merge merges a subordinate member's or a direct sub-department branch into this department's main branch and cleans up; sync merges the superior's latest baseline into this department's main branch (conflicts stay in this department's worktree for you to resolve); drop cleans up an invalid worktree; prune bulk-cleans invalid worktrees of this department",
 		},
 	),
-	taskId: Type.Optional(Type.String({ description: "目标任务或子部门主分支编号 taskId（show / merge / drop 必填；init / sync 留空作用于本部门主分支）" })),
+	taskId: Type.Optional(Type.String({ description: "Target task or sub-department main branch taskId (required for show / merge / drop; leave empty for init / sync to act on this department's main branch)" })),
 });
 
 export function createMemberWorktreeTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -28,10 +28,10 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"本部门主分支与隔离 git worktree 管理工具：按需建本部门主分支（init），查看 diff（show），将本部门下属/子部门分支合入本部门主分支（merge），拉齐上级基线自解冲突（sync），以及清理无效隔离目录（drop / prune）。严禁将本部门主分支自行合入上级主分支，最终合入由上级验收执行。",
-		promptSnippet: "管理本部门主分支与下属隔离 worktree（init/list/show/merge/sync/drop/prune）。",
+			"Tool for managing this department's main branch and isolated git worktrees: create the department main branch on demand (init), inspect diffs (show), merge subordinate or sub-department branches into the department main branch (merge), line up the superior baseline and resolve conflicts yourself (sync), and clean up invalid isolation dirs (drop / prune). Never merge this department's main branch into the superior main branch yourself — the final merge happens when the superior accepts.",
+		promptSnippet: "Manage this department's main branch and subordinate isolated worktrees (init/list/show/merge/sync/drop/prune).",
 		promptGuidelines: [
-			"验收达标用 merge 合入本部门主分支，基线冲突用 sync 拉齐上级分支；严禁对未合入有效改动执行 drop。",
+			"Once acceptance criteria are met, merge into the department main branch with merge, and use sync to line up the superior branch on a baseline conflict; never drop valid unmerged changes.",
 		],
 		parameters,
 		async execute(_id, params) {

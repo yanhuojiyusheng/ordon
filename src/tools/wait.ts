@@ -19,14 +19,14 @@ function makeWaitParameters(role: "boss" | "member") {
 			Type.Array(Type.String(), {
 				description:
 					role === "boss"
-						? '可选：限定关注的在途任务 taskId 列表——仅在显式传 mode="all" 时等待这些任务全齐再唤醒；默认 mode="any" 时仅校验所列任务仍在途'
-						: '可选（仅 manager 生效）：限定关注的下属任务 taskId 列表——仅在显式传 mode="all" 时等这些任务全齐再唤醒；默认 mode="any" 时仅校验它们仍在途；非 manager 角色传入会被忽略',
+						? 'Optional: taskId list of in-flight tasks to watch — only waits for all of them with an explicit mode="all"; with the default mode="any" it only verifies the listed tasks are still in flight'
+						: 'Optional (only applies to managers): taskId list of subordinate tasks to watch — only waits for all of them with an explicit mode="all"; with the default mode="any" it only verifies they are still in flight; non-manager roles that pass it are ignored',
 			}),
 		),
 		mode: Type.Optional(
 			Type.Enum(["any", "all"], {
 				description:
-					"等待策略：any（默认，推荐：任意成员完工、上报阶段进展或告警立刻唤醒）；all（仅用于极短且必须全齐的批次，缓冲常规完工回执直到全部结束或 1 小时兜底到期）",
+					"Wait strategy: any (default and recommended: wake immediately when any member finishes, reports a milestone or raises an alert); all (only for very short batches that must be fully complete, buffering regular completion receipts until everything ends or the 1-hour fallback expires)",
 			}),
 		),
 	});
@@ -45,9 +45,9 @@ export function createWaitTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description: role === "boss"
-			? "单独调用。挂起当前轮，默认 mode=\"any\"（任意任务返回/告警/用户消息立即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。"
-			: "单独调用。挂起当前轮并保留当前任务，默认 mode=\"any\"（任意下属返回或收到回复即唤醒）；仅极短且必须全齐的批次显式传 mode=\"all\"。内置 1 小时兜底唤醒。",
-		promptSnippet: "挂起当前轮等待在途任务返回或消息唤醒（默认 mode=\"any\"，内置 1 小时兜底）。",
+			? "Call it alone. Suspends the current turn, default mode=\"any\" (wakes immediately on any task return, alert or user message); pass mode=\"all\" explicitly only for very short batches that must be fully complete. A 1-hour fallback wake-up is built in."
+			: "Call it alone. Suspends the current turn and keeps the current task, default mode=\"any\" (wakes as soon as any in-flight task returns or a reply arrives); pass mode=\"all\" explicitly only for very short batches that must be fully complete. A 1-hour fallback wake-up is built in.",
+		promptSnippet: "Suspend the current turn until in-flight tasks return or a message wakes you (default mode=\"any\", 1-hour fallback built in).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();

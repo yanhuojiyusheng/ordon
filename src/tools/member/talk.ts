@@ -4,14 +4,14 @@ import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "[必填] 接收人（name、codename，或在允许时填 \"boss\"）" }),
+	target: Type.String({ minLength: 1, description: "Required: recipient (name, codename, or \"boss\" when allowed)" }),
 	text: Type.String({
 		minLength: 1,
-		description: `[必填] 短促对话、在途纠偏或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；严禁贴代码片段/原始日志、禁发「收到/好的」等礼貌回执）`,
+		description: `Required: a short message, in-flight correction or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; never paste code snippets or raw logs, and never send polite acknowledgements such as "got it" / "ok")`,
 	}),
 	taskId: Type.Optional(
 		Type.String({
-			description: "[选填] 仅作上下文标注关联的 taskId（关联己方或对方任务，通用沟通可省略；纯沟通不会重激活工单或重挂 worktree，打回返工请用 rework_task）",
+			description: "Optional: taskId used only as a context annotation (links your own or the other side's task; omit it for general communication; pure talk never reactivates a ticket or reattaches a worktree, use rework_task to send work back)",
 		}),
 	),
 });
@@ -24,21 +24,21 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 	if (role === "manager") {
 		return {
 			description:
-				`纯沟通工具：用于在途纠偏、验收前事实核实或阻断性单点澄清（限 ${TALK_MAX_CHARS} 字内；不动工单状态也不重挂 worktree）。可联系上级（boss 或父部门部长）、本部门直属下属（含直接子部门部长）及同级成员（同父级直属同事与兄弟部长）。打回返工请调 rework_task，正式派活调 create_task，查进度调 get_task，向上汇报调 report。`,
-			promptSnippet: `向授权范围内上级/下属/同级成员发送短促纯沟通（限 ${TALK_MAX_CHARS} 字，不动工单状态）。`,
+				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no ticket state and reattaches no worktree). You may contact your superiors (boss or the parent department manager), direct subordinates in this department (including direct sub-department managers) and peer members (same-parent direct colleagues and sibling managers). Send work back with rework_task, assign work with create_task, check progress with get_task, and report upward with report.`,
+			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates and peers (within ${TALK_MAX_CHARS} characters, changes no ticket state).`,
 		};
 	}
 	if (!dept) {
 		return {
 			description:
-				`仅限遇到跨角色阻断性单点疑问时做极简澄清（限 ${TALK_MAX_CHARS} 字内；每次 talk 都会唤醒对方消耗整轮上下文）。你是 boss 直属成员，可以 talk 给：boss、同级的一级部门现任部长以及其他 Boss 直属同事；禁止直接 talk 部门内的普通成员。汇报进展、阻塞或交卷一律用 report。`,
-			promptSnippet: `阻断澄清时向 boss、一级部门部长或同级直属同事发送短促沟通（限 ${TALK_MAX_CHARS} 字）。`,
+				`Only for minimal clarification of a cross-role blocking single-point question (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). As one of the boss-direct members you may talk to: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; you must never talk to ordinary members inside a department. Use report for progress, blockers or submission.`,
+			promptSnippet: `When blocked, send a short message to boss, a top-level department manager or a boss-direct colleague (within ${TALK_MAX_CHARS} characters).`,
 		};
 	}
 	return {
 		description:
-			`仅限本部门协作出现阻断性单点疑问时做极简澄清（限 ${TALK_MAX_CHARS} 字内；每次 talk 都会唤醒对方消耗整轮上下文）。你是「${dept}」部门成员，只能 talk 给本部门部长、本部门同事与本部门直接子部门的现任部长，严禁直接 talk boss（也不可跨分支 talk 外部门人员）。向上级汇报进展、问题或交卷一律用 report。`,
-		promptSnippet: `阻断澄清时向「${dept}」本部门部长、同事或直接子部长发送短促沟通（严禁 talk boss，限 ${TALK_MAX_CHARS} 字）。`,
+			`Only for minimal clarification when a blocking single-point question appears in this department's collaboration (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). You are a member of the "${dept}" department and may only talk to the manager of this department, colleagues in this department, or the sitting manager of a direct sub-department; you must never talk to boss directly (nor talk across branches to anyone outside this department). Use report for progress, problems or submission.`,
+		promptSnippet: `When blocked, send a short message to the "${dept}" department manager, colleagues or the direct sub-department manager (must never talk to boss, within ${TALK_MAX_CHARS} characters).`,
 	};
 }
 
