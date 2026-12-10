@@ -1,18 +1,18 @@
 # src/tui/view
 
-负责 `/steward view` 的只读全屏可视化指挥室：后台持续采集流式输出、消息拓扑与时间线持久化，前屏按四档分辨率完成卡片布局、正交避障走线、飞信动画与任务/等待树渲染。
+Read-only full-screen visualization command room for `/steward view`: it keeps collecting streaming output, message topology and timeline persistence in the background, while the front screen handles card layout, orthogonal obstacle-avoiding routing, message-flight animation and task/wait tree rendering across four resolution tiers.
 
-## 职责与入口
+## Responsibilities and entry points
 
-- [types.ts](types.ts) & [canvas.ts](canvas.ts) & [palette.ts](palette.ts)：视图类型与 `VizEvent`；定宽二维 `Canvas`（宽字符续格、覆盖清除、ANSI 差量合并）；按主题明暗分派部门色相与状态符。
-- [feed.ts](feed.ts) & [messages.ts](messages.ts) & [task-tree.ts](task-tree.ts)：`ViewFeed` 在视图关闭期间持续收集 boss 吐字、环形消息缓冲、抵达气泡与活跃度，并持久化至 `.pi/steward/logs/timeline.jsonl`；`messages.ts` 管摘要与过滤；`task-tree.ts` 构造 `k` 面板的在途任务树、等待阻塞树（标注死锁环）与历史交付树。
-- [snapshot.ts](snapshot.ts) & [layout.ts](layout.ts) & [route.ts](route.ts)：组装不可变快照；按四档终端宽度布局卡片与走廊；计算不穿卡片的正交总线走线与端口坐标。
-- [animator.ts](animator.ts) & [paths.ts](paths.ts)：`MessageAnimator` 管并发上限、300ms 合并与四阶段飞行时间轴（纯时钟可单测）；`paths.ts` 先画路径线与边框接口、后叠画飞信头与抵达箭头。
-- [render.ts](render.ts) & [view.ts](view.ts) & [index.ts](index.ts)：绘制主视图、详情页、四页签任务面板（`k` 打开、`p` 直达计划页签，`1` 任务树 / `2` 等待树 / `3` 计划 / `4` 历史树）与帮助浮层（`h`）；`StewardViewController` 挂接键鼠交互并响应弹窗挂起/恢复。
+- [types.ts](types.ts) & [canvas.ts](canvas.ts) & [palette.ts](palette.ts): view types and `VizEvent`; the fixed-width 2D `Canvas` (wide-glyph continuation cells, overwrite clearing, ANSI diff merging); per-theme (light/dark) department hue and state-glyph dispatch.
+- [feed.ts](feed.ts) & [messages.ts](messages.ts) & [task-tree.ts](task-tree.ts): `ViewFeed` keeps collecting boss output, a ring message buffer, arrival bubbles and activity while the view is closed, and persists them to `.pi/steward/logs/timeline.jsonl`; `messages.ts` owns summaries and filtering; `task-tree.ts` builds the in-flight task tree, the waiting/blocking tree (deadlock cycles flagged) and the history delivery tree of the `k` pane.
+- [snapshot.ts](snapshot.ts) & [layout.ts](layout.ts) & [route.ts](route.ts): assemble the immutable snapshot; lay out cards and corridors for the four terminal-width tiers; compute orthogonal bus routes that never cross a card, plus port coordinates.
+- [animator.ts](animator.ts) & [paths.ts](paths.ts): `MessageAnimator` owns the concurrency cap, 300ms merging and the four-phase flight timeline (pure clock, unit-testable); `paths.ts` draws route lines and border joints first, then overlays the flying head and arrival arrows.
+- [render.ts](render.ts) & [view.ts](view.ts) & [index.ts](index.ts): draw the main view, detail pages, the four-tab task pane (`k` opens it, `p` jumps straight to the plan tab, `1` tasks / `2` waiting / `3` plans / `4` history) and the help overlay (`h`); `StewardViewController` wires keyboard/mouse interaction and responds to dialog suspend/resume.
 
-## 开发规范与硬约束
+## Development rules and hard constraints
 
-- **脱敏与画布隔离**：`timeline.jsonl` 与 `ViewFeed` 严禁写入未脱敏命令或工具参数；所有绘制必须通过 `Canvas` 裁剪输出，禁止直写裸 ANSI 破坏 alt-screen。
-- **身份与时序口径**：主视图与列表仅展示成员中文代号并隐藏 `taskId`（详情页与任务面板保留完整 ID 与 `taskId`）；飞信未进入抵达阶段前必须抑制目标卡片弹气泡，保证路径与气泡时序一致。
-- **异常兜底**：快照构建或渲染异常必须由 `../fault.ts` 兜底，不得崩溃宿主终端。
-- **打开失败回执边界**：`StewardViewController.open()` 只返回布尔，不自行 `notify`；显式 `/steward view`（`notifyReport`，无 UI 落 stderr）、`plan`（warning + 文本回退）、reload 恢复（旧 warning）三处各提示一次，禁重复。
+- **Redaction and canvas isolation**: `timeline.jsonl` and `ViewFeed` must never receive unredacted commands or tool arguments; all drawing must go through `Canvas` clipping and must never write raw ANSI that breaks the alt-screen.
+- **Identity and timing**: the main view and list show only the member's Chinese codename and hide `taskId` (detail pages and the task pane keep full ids and `taskId`); before a message reaches the arrival phase its target card must not pop a bubble, keeping route and bubble timing consistent.
+- **Failure fallback**: snapshot-building or render failures must fall back to `../fault.ts` and never crash the host terminal.
+- **Open-failure receipt boundary**: `StewardViewController.open()` returns a boolean only and never calls `notify` itself; exactly one hint each is given at the three call sites — explicit `/steward view` (`notifyReport`, falling back to stderr without UI), `plan` (warning plus text fallback) and reload restore (legacy warning) — never duplicated.

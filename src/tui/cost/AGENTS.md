@@ -1,16 +1,17 @@
 # src/tui/cost
 
-负责 `/steward cost` 的只读全屏成本与 Token 追踪分析窗口：复用 `view/canvas.ts` 与 `view/palette.ts`，按 6 个页签展示团队花费、成员排行、工具与沟通边、缓存与压缩税、回合明细流水及目标树，非交互环境或传 `--plain` 时回退纯文本报表。
+Read-only full-screen cost and token-trace analysis window for `/steward cost`: it reuses `view/canvas.ts` and `view/palette.ts` to show team spend, member ranking, tool and communication edges, cache and compaction tax, per-turn detail flows and the goal tree across 6 tabs, and falls back to a plain-text report in non-interactive environments or when `--plain` is passed.
 
-## 职责与入口
+## Responsibilities and entry points
 
-- [types.ts](types.ts)：定义 6 页签（`overview`/`agents`/`tools`/`cache`/`turns`/`goals`）、排序键、参数解析与快照类型。
-- [model.ts](model.ts)：`parseCostArgs()`、`buildCostSnapshot()`（合并实时用量、`metrics.jsonl` 与 `token-trace.jsonl`，含已离职成员）、目标树归并 `buildCostGoalRows()`、`turnRecordKey()` 与纯文本渲染。
-- [render.ts](render.ts)：在 `Canvas` 绘制 6 个页签、详情弹窗与帮助浮层。
-- [controller.ts](controller.ts)：`CostOverlayController` 挂载全屏 overlay（键盘 `1`–`6`/`Tab`/`s`/`Enter`/`h` 与鼠标滚轮），响应 `dialog.ts` 挂起/恢复；非交互环境返回 `false` 退回纯文本。
-- [index.ts](index.ts)：汇总对外导出。
+- [types.ts](types.ts): defines the 6 tabs (`overview`/`agents`/`tools`/`cache`/`turns`/`goals`), sort keys, argument parsing and snapshot types.
+- [model.ts](model.ts): `parseCostArgs()`, `buildCostSnapshot()` (merges live usage, `metrics.jsonl` and `token-trace.jsonl`, including members who already left), the goal-tree merge `buildCostGoalRows()`, `turnRecordKey()` and plain-text rendering.
+- [render.ts](render.ts): draws the 6 tabs, detail dialogs and help overlay on the `Canvas`.
+- [controller.ts](controller.ts): `CostOverlayController` mounts the full-screen overlay (keys `1`–`6`/`Tab`/`s`/`Enter`/`h` plus mouse wheel) and responds to `dialog.ts` suspend/resume; returns `false` in non-interactive environments to fall back to plain text.
+- [index.ts](index.ts): aggregates the public exports.
 
-## 开发规范与硬约束
+## Development rules and hard constraints
 
-- **身份展示与 M13 脱敏口径**：主列表与排行仅展示成员**中文代号**（隐藏内部英文 ID 与 `taskId`，按显示列安全截断保对齐）；仅回车打开的详情弹窗保留完整 ID 与 `taskId`，且单回合详情严禁打印未脱敏工具参数或原始 shell 命令。
-- **只读与自愈**：数据读取异常必须交由 `../fault.ts` 兜底渲染并保持脏标等待下帧自愈，绝不向 `pi-tui` 抛异常。
+- **Terminology anchors (kept verbatim for `check-docs`)**: `中文代号` = the member's Chinese codename, `6 个页签` = the six tabs of this window.
+- **Identity display and M13 redaction**: the main list and ranking show only the member's Chinese codename (internal English id and `taskId` are hidden, truncated safely by display columns to keep alignment); only the detail dialog opened with Enter keeps the full id and `taskId`, and a per-turn detail must never print unredacted tool arguments or raw shell commands.
+- **Read-only and self-healing**: data read failures must fall back to `../fault.ts` rendering with the dirty flag kept until the next frame self-heals, and never throw into `pi-tui`.
