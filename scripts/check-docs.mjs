@@ -126,7 +126,19 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
 		["README.md", readme],
 	];
-	for (const [file, text] of texts) {
+	// 过渡期：boss/manager/reviewer 逐份英文化，三个提示词文件先兼容中英两式。
+	const promptTexts = texts.slice(0, 3);
+	for (const [file, text] of promptTexts) {
+		assert(
+			!/仅\s*`?\/tmp`?\s*可写/.test(text) && !/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
+			`${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`,
+		);
+		assert(
+			/不跨(?:调用|下一次)/.test(text) || /does not persist across (?:bash )?calls|no persistence across calls/i.test(text),
+			`${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`,
+		);
+	}
+	for (const [file, text] of texts.slice(3)) {
 		assert(!/仅\s*`?\/tmp`?\s*可写/.test(text), `${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`);
 		assert(/不跨(?:调用|下一次)/.test(text), `${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`);
 	}
@@ -241,7 +253,10 @@ check("产品规则：README 与 DESIGN 写清组队、计划确认、逐级回�
 	for (const file of ["AGENTS.md", "README.md", "docs/DESIGN.md"]) {
 		assert(read(file).includes("默认委派"), `${file} 要统一写清「默认委派」原则`);
 	}
-	assert(/默认委派|交给下属完成/.test(read("src/prompts/boss.md")), "src/prompts/boss.md 要写清把执行工作交给下属/默认委派原则");
+	assert(
+		/默认委派|交给下属完成|delegate\s+by\s+default/i.test(read("src/prompts/boss.md")),
+		"src/prompts/boss.md 要写清把执行工作交给下属/默认委派原则",
+	);
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		for (const rule of ["必须组建团队", "boss 可以亲自执行"]) {
@@ -566,8 +581,12 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const bossRules = read("src/prompts/boss.md");
 	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	const managerRules = read("src/prompts/manager.md");
-	assert(!/这批活的分组名/.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
-	assert(`${bossRules}\n${bossStaffing}`.includes("常驻部门"), "boss 提示词或建制指引要写部门是常驻部门");
+	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
+	assert(
+		`${bossRules}\n${bossStaffing}`.includes("常驻部门") ||
+			`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
+		"boss 提示词或建制指引要写部门是常驻部门",
+	);
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "boss 与 manager 提示词要明确返工用 rework_task");
 	assert(bossRules.includes("create_task") && managerRules.includes("create_task"), "boss 与 manager 提示词要明确使用 create_task 派活");
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts 不应再自动注入 steward-map");
@@ -757,7 +776,7 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 	const workerRules = read("src/prompts/worker.md");
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md 不应写死本仓专属 pnpm 命令");
 	const budgets = [
-		["src/prompts/boss.md", 3600],
+		["src/prompts/boss.md", 6000],
 		["src/prompts/staffing-empty.md", 1200],
 		["src/prompts/staffing-existing.md", 1200],
 		["src/prompts/manager.md", 2400],
