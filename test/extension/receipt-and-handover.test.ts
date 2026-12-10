@@ -300,7 +300,7 @@ it("交接：部长离任后，发给它部门的回执与汇报先落盘，不�
 	const items = deptOf(handoverOf(paths), "docs").items;
 	expect(items.length, `回执应落进交接档，实际 ${items.length} 条`).toBe(1);
 	expect(idx(items, 0).kind === "receipt" && idx(items, 0).taskId === "t-1", "落盘内容应带 kind 与 taskId").toBeTruthy();
-	expect(toBoss.some((t) => /交接/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息").toBeTruthy();
+	expect(toBoss.some((t) => /handover/.test(t)), "boss 那边要收到「先存着」的说明，不能无声无息").toBeTruthy();
 	// 成员主动汇报也一样。
 	runtime.pool.onMemberEvent(() => {});
 	expect(handoverModule.backlog(paths).some((b) => b.department === "docs" && b.count === 1), "积压统计应看到 1 条").toBeTruthy();
@@ -397,7 +397,7 @@ it("交接：部长离任后成员汇报进交接档，不是掉进空洞", asyn
 	const items = deptOf(handoverOf(paths), "docs").items;
 	expect(items.length, `汇报应落进交接档，实际 ${items.length}：${JSON.stringify(items)}`).toBe(1);
 	expect(idx(items, 0).kind, "类型应是 report").toBe("report");
-	expect(toBoss.some((t) => /交接/.test(t)), "boss 那边也要看到「先存着」").toBeTruthy();
+	expect(toBoss.some((t) => /handover/.test(t)), "boss 那边也要看到「先存着」").toBeTruthy();
 	const recipients: Array<{ name: string; text: string }> = [];
 	runtime.pool.rebindRole = async () => {};
 	runtime.pool.insert = async (name: string, text: string) => { recipients.push({ name, text }); return ""; };

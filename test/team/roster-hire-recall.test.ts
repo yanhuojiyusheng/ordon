@@ -608,7 +608,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		const fromBoss = await rt.hire([
 			{ name: "w1", codename: "阿一", role: "worker", department: "研发部", cloneFrom: "boss" },
 		]);
-		expect(fromBoss.ok && fromBoss.status === "admitted" && fromBoss.message.includes("克隆继承"), `boss 克隆为 worker 应成功并写入种子：${fromBoss.message}`).toBeTruthy();
+		expect(fromBoss.ok && fromBoss.status === "admitted" && fromBoss.message.includes("[clone inherit]"), `boss 克隆为 worker 应成功并写入种子：${fromBoss.message}`).toBeTruthy();
 		const w1Entries = asEntries(fromBoss.members[0]!.sessionFile);
 		expect(w1Entries.length === 2 &&
 			w1Entries[1]!.customType === CLONE_SEED_TYPE &&
@@ -631,18 +631,18 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 			[{ name: "w3", codename: "阿三", role: "worker", department: "研发部", cloneFrom: "boss" }],
 			{ name: "m1", generation: 1, department: "研发部" },
 		);
-		expect(!badBoss.ok && badBoss.message.includes("不能克隆 boss"), `部长克隆 boss 必须被拒：${badBoss.message}`).toBeTruthy();
+		expect(!badBoss.ok && badBoss.message.includes("not boss"), `部长克隆 boss 必须被拒：${badBoss.message}`).toBeTruthy();
 		const badSibling = await rt.hire(
 			[{ name: "w4", codename: "阿四", role: "worker", department: "研发部", cloneFrom: "other" }],
 			{ name: "m1", generation: 1, department: "研发部" },
 		);
-		expect(!badSibling.ok && badSibling.message.includes("不在「研发部」管辖范围内"), `部长跨部门克隆必须被拒：${badSibling.message}`).toBeTruthy();
+		expect(!badSibling.ok && badSibling.message.includes('is not under "研发部"'), `部长跨部门克隆必须被拒：${badSibling.message}`).toBeTruthy();
 
 		// 4) 克隆空白源成员不报错，按全新会话创建并附提示
 		const fromEmpty = await rt.hire([
 			{ name: "w5", codename: "阿五", role: "worker", department: "质量部", cloneFrom: "other" },
 		]);
-		expect(fromEmpty.ok && fromEmpty.message.includes("暂无可继承的只读调研记录"), `空白源应友好提示按新会话创建：${fromEmpty.message}`).toBeTruthy();
+		expect(fromEmpty.ok && fromEmpty.message.includes("has no inherit-able read-only research yet"), `空白源应友好提示按新会话创建：${fromEmpty.message}`).toBeTruthy();
 
 		// 5) 审批流持久化 cloneFrom + 弹窗展示 + 待批期间源离岗优雅降级
 		const disk = loadTeam(paths);
@@ -676,7 +676,7 @@ it("hire(cloneFrom)：支持 boss/成员/链式克隆、部长权限边界、审
 		// 模拟待批期间源成员 w1 离岗，审批通过后降级空白会话不阻塞入册。
 		await rt.fire(["w1"]);
 		const approved = await rt.approveHire(pendingHire.requestId);
-		expect(approved.ok && approved.status === "admitted" && approved.message.includes("已离岗，已按全新空白会话创建"), `源成员离岗后审批通过应降级为空白会话：${approved.message}`).toBeTruthy();
+		expect(approved.ok && approved.status === "admitted" && approved.message.includes("has left; created as a fresh blank session"), `源成员离岗后审批通过应降级为空白会话：${approved.message}`).toBeTruthy();
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });

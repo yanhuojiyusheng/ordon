@@ -130,7 +130,7 @@ it("部长空缺期代理穿透：upOf 与 authz 对齐、父部长可代管空�
 				text: "已完成遗留任务",
 			});
 			expect(readHandover(paths, "cache").some((h) => h.taskId === "t-orphan-cache"), "报告仍应存入 cache 交接簿").toBeTruthy();
-			expect(inserts.some((x) => x.who === "l1" && x.text.includes("空缺部门交接提醒") && x.text.includes("t-orphan-cache")), `代理上级 l1 应收到空缺部门交接提醒：${JSON.stringify(inserts)}`).toBeTruthy();
+			expect(inserts.some((x) => x.who === "l1" && x.text.includes("vacant-department handover reminder") && x.text.includes("t-orphan-cache")), `代理上级 l1 应收到空缺部门交接提醒：${JSON.stringify(inserts)}`).toBeTruthy();
 
 			// 父部长 l1 可直接代为 update_task & finish_task 结掉该遗留单
 			const upd = await rt.updateTask("l1", "t-orphan-cache", { verify: "pnpm check" });
@@ -925,13 +925,13 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 
 			// 1) 仍有在岗成员时拒绝解散并提示 dept move 或 /steward dept suspend
 			const hasMember = await runTool(bossDeptTool, "d-1", { action: "dissolve", department: "质量部" }, undefined, undefined, {});
-			expect(hasMember.isError && textOf(hasMember).includes("在岗成员") && textOf(hasMember).includes("dept suspend"), `有在岗成员时必须拒绝解散：${textOf(hasMember)}`).toBeTruthy();
+			expect(hasMember.isError && textOf(hasMember).includes("active member") && textOf(hasMember).includes("dept suspend"), `有在岗成员时必须拒绝解散：${textOf(hasMember)}`).toBeTruthy();
 
 			// 2) 将 m2 调回父部门使「前端组」变空，但父部门「研发部」（把 m1 也临时调直属后）仍有子部门时仍拒绝解散父部门
 			await rt.moveMembers("研发部", ["m2"]);
 			await rt.moveMembers("", ["m1", "m2"]);
 			const hasChild = await runTool(bossDeptTool, "d-2", { action: "dissolve", department: "研发部" }, undefined, undefined, {});
-			expect(hasChild.isError && textOf(hasChild).includes("子部门"), `仍有下属子部门时必须拒绝解散：${textOf(hasChild)}`).toBeTruthy();
+			expect(hasChild.isError && textOf(hasChild).includes("sub-department"), `仍有下属子部门时必须拒绝解散：${textOf(hasChild)}`).toBeTruthy();
 			// 把 m1 放回研发部任部长，验证部长解散直属空子部门
 			await rt.moveMembers("研发部", ["m1"]);
 			await rt.appointManager("研发部", "m1");
@@ -939,7 +939,7 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 			// 3) handover.json 有积压交接消息时拒绝解散
 			const savedHo = pushHandover(paths, "前端组", { kind: "report", from: "w_old", to: "m2", text: "遗留报告" });
 			const hasHandover = await runTool(bossDeptTool, "d-3", { action: "dissolve", department: "前端组" }, undefined, undefined, {});
-			expect(hasHandover.isError && textOf(hasHandover).includes("未投递交接消息"), `存在积压交接消息时必须拒绝解散：${textOf(hasHandover)}`).toBeTruthy();
+			expect(hasHandover.isError && textOf(hasHandover).includes("undelivered handover message"), `存在积压交接消息时必须拒绝解散：${textOf(hasHandover)}`).toBeTruthy();
 			acknowledgeHandover(paths, "前端组", must(savedHo, "交接记录缺失").id);
 
 			// 4) 关联部门主分支 worktree 有未提交改动时拒绝解散；清理干净后由父部长用 dept(dissolve) 成功解散并自动删空部门 worktree
@@ -948,7 +948,7 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 			expect(existsSync(ensuredRecord.path), "应能建立前端组部门工作树").toBeTruthy();
 			writeFileSync(join(ensuredRecord.path, "dirty.txt"), "unmerged\n", "utf8");
 			const dirtyWt = await runTool(bossDeptTool, "d-4", { action: "dissolve", department: "前端组" }, undefined, undefined, {});
-			expect(dirtyWt.isError && textOf(dirtyWt).includes("未合入内容"), `部门工作树有未合入改动时必须拒绝解散：${textOf(dirtyWt)}`).toBeTruthy();
+			expect(dirtyWt.isError && textOf(dirtyWt).includes("unmerged content"), `部门工作树有未合入改动时必须拒绝解散：${textOf(dirtyWt)}`).toBeTruthy();
 			rmSync(join(ensuredRecord.path, "dirty.txt"), { force: true });
 
 			// 兄弟部长无权解散研发部下的前端组；研发部部长 m1 可解散空直属子部门前端组
@@ -962,7 +962,7 @@ it("dept(dissolve)：仅允许解散无成员、无子部门、无积压交接�
 			const [m1DeptTool] = createMemberTools(["dept"], 1, "manager", "研发部", (ev) => { emitted.push(ev); return true; }, () => {});
 			await runTool(m1DeptTool, "m-ok", { action: "dissolve", department: "前端组" });
 			await inner(rt).delivery.handleMemberDept({ name: "m1", generation: 1 }, emitted.at(-1));
-			expect(replies.at(-1)?.text.includes("已解散空部门「前端组」") && replies.at(-1)?.text.includes("已自动清理空部门工作树"), `父部长应能解散空直属子部门并自动清理空部门工作树：${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes('Dissolved empty department "前端组"') && replies.at(-1)?.text.includes("auto-cleaned the empty-department worktree"), `父部长应能解散空直属子部门并自动清理空部门工作树：${replies.at(-1)?.text}`).toBeTruthy();
 			expect(!existsSync(ensuredRecord.path), "空部门工作树目录应已自动删除").toBeTruthy();
 			expect(!rt.team.departments.some((d) => d.name === "前端组"), "花名册应已移除前端组").toBeTruthy();
 			expect(rt.readDepartmentBoard("前端组"), "已解散部门的看板应同步清理").toBe("");
@@ -1271,7 +1271,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		// 核对通知文案：m1 收到移交工单（含待验收标记），w1 收到汇报对象变更通知
 		const m1Notices = (notices.get("m1") ?? []).join("\n");
 		const w1Notices = (notices.get("w1") ?? []).join("\n");
-		expect(m1Notices.includes("t-w1-act") && m1Notices.includes("t-w2-rev(待验收)"), `新部长通知应列出接管的工单与待验收状态：${m1Notices}`).toBeTruthy();
+		expect(m1Notices.includes("t-w1-act") && m1Notices.includes("t-w2-rev(pending review)"), `新部长通知应列出接管的工单与待验收状态：${m1Notices}`).toBeTruthy();
 		expect(w1Notices.includes("t-w1-act") && w1Notices.includes("阿诚"), `调入成员通知应提示原工单改向新部长汇报：${w1Notices}`).toBeTruthy();
 
 		// 核对新部长 m1 可查看并结单已移交工单，且 w1 交卷回执路由到 m1 而非 boss
@@ -1338,7 +1338,7 @@ it("建部与调入工单过户：Boss/部长建部与 move 均自动移交调�
 		expect(movedW4.ok && msgOf(movedW4).includes("t-w4-move"), `move 调入后应移交工单给目标部长：${msgOf(movedW4)}`).toBeTruthy();
 		expect(rt.assignedTasks.get("t-w4-move")?.assigner === "q1" && rt.assignedTasks.get("t-w4-move")?.assignerDepartment === "质量部", `t-w4-move 应过户给 q1/质量部`).toBeTruthy();
 		const q1MoveNotice = (notices.get("q1") ?? []).slice(q1NoticeBeforeMove).join("\n");
-		expect(q1MoveNotice.includes("t-w4-move(待验收)"), `目标部长 q1 应收到移交工单通知：${q1MoveNotice}`).toBeTruthy();
+		expect(q1MoveNotice.includes("t-w4-move(pending review)"), `目标部长 q1 应收到移交工单通知：${q1MoveNotice}`).toBeTruthy();
 		expect((await rt.finishTask("q1", "t-w4-move", { outcome: "done" })).ok, "q1 应能结单 t-w4-move").toBeTruthy();
 
 		// 4) 抽走原部门部长建新部（Bug B）：旧部门交接簿应登记空缺且排空旧部门缓冲；随原部长同迁下属的原单更新 assignerDepartment

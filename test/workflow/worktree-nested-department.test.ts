@@ -460,7 +460,7 @@ it("嵌套 worktree：解散仍有部门主分支的部门时保留现场并提�
 			expect(parent && child.record.parentTaskId === parent.taskId, "子部门主分支应挂在父部门主分支下").toBeTruthy();
 			const dissolved = await rt.suspendDepartment("e");
 			expect(dissolved.ok, `解散空父部门应成功：${dissolved.message}`).toBeTruthy();
-			expect(dissolved.message.includes("部门主分支工作树") && dissolved.message.includes(parent.taskId) && dissolved.message.includes(child.record.taskId), `解散提示应说明保留的部门主分支与下级依赖：${dissolved.message}`).toBeTruthy();
+			expect(dissolved.message.includes("Department main-branch worktree") && dissolved.message.includes(parent.taskId) && dissolved.message.includes(child.record.taskId), `解散提示应说明保留的部门主分支与下级依赖：${dissolved.message}`).toBeTruthy();
 			expect(existsSync(parent.path) && rt.worktreeOf(child.record.taskId), "解散不得自动删除部门主分支现场").toBeTruthy();
 		} finally {
 			rt.stop();

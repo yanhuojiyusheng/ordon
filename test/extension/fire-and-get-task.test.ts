@@ -51,9 +51,9 @@ it("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）
 	expect(aborted.length, `应当只 abort 一次，实际 ${aborted.length} 次`).toBe(1);
 	expect(!loadTeam(paths).members["w1"], "w1 应当被删掉").toBeTruthy();
 	// 产品上「解雇」= 暂离：消息说清停活、归档路径和 30 分钟召回窗口。
-	expect(/已暂离/.test(dup.message), dup.message).toBeTruthy();
-	expect(/归档/.test(dup.message), `要说清归档在哪：${dup.message}`).toBeTruthy();
-	expect(/30 分钟内可以召回/.test(dup.message), `要给召回窗口：${dup.message}`).toBeTruthy();
+	expect(/on temporary leave/.test(dup.message), dup.message).toBeTruthy();
+	expect(/Archived/.test(dup.message), `要说清归档在哪：${dup.message}`).toBeTruthy();
+	expect(/Can be recalled within 30 min/.test(dup.message), `要给召回窗口：${dup.message}`).toBeTruthy();
 	// 含未知名字时：整批不动，连 abort 都不发生。
 	hireMembers(loadTeam(paths), paths, []); // 空批只是为了让文件存在
 	const team2 = loadTeam(paths);

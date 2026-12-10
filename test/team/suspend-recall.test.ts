@@ -40,8 +40,8 @@ it("暂离：解雇会停活、归档现场并给出归档路径与召回窗口"
 	const result = await runtime.fire(["w1"]);
 	expect(result.ok, result.message).toBeTruthy();
 	expect(aborts.includes("w1"), "解雇必须先 abort 在跑的活").toBeTruthy();
-	expect(/已暂离/.test(result.message), result.message).toBeTruthy();
-	const archivePath = /归档：(.+)/.exec(result.message)?.[1]?.split("、")[0];
+	expect(/on temporary leave/.test(result.message), result.message).toBeTruthy();
+	const archivePath = /Archived: (.+)/.exec(result.message)?.[1]?.split(", ")[0];
 	expect(archivePath && archivePath.length > 0, `消息里要有归档路径：${result.message}`).toBeTruthy();
 	const text = readFileSync(archivePath!, "utf8");
 	expect(text.includes("阿一"), "归档要写明是谁").toBeTruthy();
@@ -197,7 +197,7 @@ it("暂离：部门解散后单独召回普通成员，成员直属 boss，不�
 	// 只召回工人：原部门已解散，他应回「直属 boss」，而不是挂进一个没有部长的空部门。
 	const recalled = await runtime.recall("w1");
 	expect(recalled.ok, recalled.message).toBeTruthy();
-	expect(/直属 boss/.test(recalled.message), `要说明他失业归 boss 直属：${recalled.message}`).toBeTruthy();
+	expect(/now boss direct/.test(recalled.message), `要说明他失业归 boss 直属：${recalled.message}`).toBeTruthy();
 	const after = loadTeam(paths);
 	expect(after.members.w1, "人被召回").toBeTruthy();
 	expect(after.members.w1!.department, `原部门已解散时应直属 boss，实际「${after.members.w1!.department}」`).toBe("");
@@ -269,7 +269,7 @@ it("暂离：召回只校验在岗硬上限（不重新走审批），超额直�
 	// 硬上限压到 1：现在在岗 1 人，召回第 2 人必被拒。
 	runtime.config.maxTeamSize = 1;
 	const denied = await runtime.recall("w2");
-	expect(!denied.ok && /硬上限/.test(denied.message), `应被硬上限挡住：${denied.message}`).toBeTruthy();
+	expect(!denied.ok && /hard active limit/.test(denied.message), `应被硬上限挡住：${denied.message}`).toBeTruthy();
 	expect(!loadTeam(paths).members.w2, "被拒时不该有人回到花名册").toBeTruthy();
 	expect(runtime.recalls().some((r) => r.name === "w2"), "被拒后仍在暂离表里").toBeTruthy();
 	runtime.stop();

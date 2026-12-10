@@ -619,7 +619,7 @@ it("锁加固：worktree-locks 注册表持久化防 POSIX 竞态、createWorktr
 		try {
 			const res = await rt.fire(["m1"]);
 			expect(res.ok, `花名册已提交后，vacateDepartment 失败不得谎报失败：${res.message}`).toBeTruthy();
-			expect(res.message.includes("交接簿登记"), `应附带交接簿告警：${res.message}`).toBeTruthy();
+			expect(res.message.includes("failed to register vacancy"), `应附带交接簿告警：${res.message}`).toBeTruthy();
 			expect(forgotten.includes("m1"), "仍必须完成 pool.forget 等内存清理").toBeTruthy();
 			expect(!loadTeam(paths3).members.m1, "m1 应已从花名册移除").toBeTruthy();
 		} finally {

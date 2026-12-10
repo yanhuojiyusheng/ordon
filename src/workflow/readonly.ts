@@ -465,7 +465,8 @@ export function isReadOnlyCommand(command: string): boolean {
 /**
  * 草案期拦截时给 model 看的原因：告诉它「只读的可以，写不行」，否则它只会一遍遍重试。
  */
-export const READ_ONLY_HINT = "空团队首建调研期仅放行只读命令（git log / git diff / rg / ls 等）；改文件的命令请先通过 hire 完成首批组队入册后再执行。";
+export const READ_ONLY_HINT =
+	"During the empty-team bootstrap research phase only read-only commands (git log / git diff / rg / ls, etc.) are allowed; run file-changing commands only after forming the first team via hire.";
 
 /**
  * 在只读沙箱里跑一条命令（Linux + bubblewrap）。

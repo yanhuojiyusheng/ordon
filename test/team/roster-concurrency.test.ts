@@ -89,7 +89,7 @@ it("M1：两批并发招聘不会一起越过硬上限", async () => {
 	expect(Object.keys(loadTeam(paths).members).length, "审批前不能入册").toBe(0);
 	const pending = runtime.pendingApproval();
 	expect(pending?.members.map((m) => m.name).join(","), "待批申请仍然是第一批").toBe("a1,a2");
-	expect(!a.ok && /申请已提交/.test(a.message), "首批已提交并等待用户决定").toBeTruthy();
+	expect(!a.ok && /request submitted/.test(a.message), "首批已提交并等待用户决定").toBeTruthy();
 	expect(!b.ok && b.message.includes(pending!.id), "第二批应指出已有申请").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -119,7 +119,7 @@ it("M1：申请期间队伍被改过，批准时按当时的花名册复核（�
 
 	const result = await runtime.approveHire();
 	expect(result.ok, `超出复核后的容量，批准时应当拒绝，实际：${result.message}`).toBe(false);
-	expect(/未通过/.test(result.message), `拒绝原因要写明复核没过：${result.message}`).toBeTruthy();
+	expect(/was not approved/.test(result.message), `拒绝原因要写明复核没过：${result.message}`).toBeTruthy();
 	expect(!loadTeam(paths).members["z1"], "被拒的人不该出现在花名册里").toBeTruthy();
 	expect(runtime.pendingApproval(), "复核失败后申请要落地成终态，不能一直挂着").toBe(undefined);
 	expect(runtime.lastRequest?.status, "申请应记成 rejected").toBe("rejected");
@@ -236,7 +236,7 @@ it("M6：旧花名册覆盖写入时，成员不会丢（合并 + revision）", 
 	try {
 		const out = await r2.fire(["w4"]);
 		expect(!out.ok, `锁内复核应明确失败，实际：${out.message}`).toBeTruthy();
-		expect(/花名册已变化/.test(out.message), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(/Roster changed/.test(out.message), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		expect(loadTeam(r2Paths).members["w4"]?.generation, "并发重招的新代次不能被这次解雇删掉").toBe(2);
 	} finally {
 		r2.stop();
@@ -377,7 +377,7 @@ it("停活：花名册已落盘但账本清理失败时，内存必须同步，�
 		// 花名册已经真的落盘了：回执必须是成功，但要明确告诉 boss 账本没清干净。
 		expect(out.ok, `花名册已落盘时回执不能报失败，实际：${out.message}`).toBeTruthy();
 		expect(cleanupError, "前置：清理阶段应当真的抛过错").not.toBe(undefined);
-		expect(out.message.includes("账本清理未完成"), `回执里必须露出清理失败，实际：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Ledger cleanup incomplete"), `回执里必须露出清理失败，实际：${out.message}`).toBeTruthy();
 		expect(out.message.includes("账本正在被别的进程重写"), `回执要带上原始错误，实际：${out.message}`).toBeTruthy();
 		// 盘上：成员已暂离、进了召回名单（这是「真发生了」的证据）。
 		const disk = loadTeam(paths);
@@ -429,7 +429,7 @@ it("停活：同名成员被重招成新代时复核失败，两份账本必须�
 		});
 		const out = await runtime.fire(["v5"]);
 		expect(!out.ok, `同名新代时停活必须明确失败，实际：${out.message}`).toBeTruthy();
-		expect(out.message.includes("花名册已变化"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Roster changed"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		const after = ledgerBytes(paths);
 		// 复核失败：花名册一个字没改，两份账本也必须与「并发改动刚落地时」逐字节一致。
 		expect(after.tasks, `复核失败后 tasks.json 被改写：${ledgerIds(concurrent!.tasks)} -> ${ledgerIds(after.tasks)}`).toBe(concurrent!.tasks);
@@ -467,7 +467,7 @@ it("停活：只改部门（代次不变）复核失败，成员仍在岗且两�
 		});
 		const out = await runtime.fire(["dw"]);
 		expect(!out.ok, `只改部门时停活必须明确失败，实际：${out.message}`).toBeTruthy();
-		expect(out.message.includes("花名册已变化"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Roster changed"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		// 成员还在岗：他的工单一条都不能少（旧代码在这里会留下「人在、活没了」）。
 		expect(loadTeam(paths).members.dw, "复核失败后成员必须还在花名册里").not.toBe(undefined);
 		const after = ledgerBytes(paths);
@@ -502,7 +502,7 @@ it("停活：部门整批暂离复核失败，成员仍在岗且两份账本逐�
 		});
 		const out = await runtime.suspendDepartment("丙部", "并发测试");
 		expect(!out.ok, `整批暂离时复核必须明确失败，实际：${out.message}`).toBeTruthy();
-		expect(out.message.includes("花名册已变化"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Roster changed"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		expect(loadTeam(paths).members.sw, "复核失败后被暂离的成员必须还在花名册里").not.toBe(undefined);
 		const after = ledgerBytes(paths);
 		expect(after.tasks, `成员在岗但 tasks.json 被删空：${ledgerIds(after.tasks)}`).toBe(before.tasks);
@@ -596,7 +596,7 @@ it("停活：复核失败后同代在跑的任务必须放回 pending 且取消�
 		};
 		const out = await runtime.fire(["w1"]);
 		expect(!out.ok, `abort 失败时停活必须明确失败：${out.message}`).toBeTruthy();
-		expect(out.message.includes("未能确认停活"), `失败原因要写明停活未确认：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Could not confirm all stopped"), `失败原因要写明停活未确认：${out.message}`).toBeTruthy();
 		// 关键判据：内存不许比盘上先空。
 		expect(pendingOf(runtime).has(created.taskId), `复核失败后同代任务必须放回 pending：${[...pendingOf(runtime).keys()]}`).toBeTruthy();
 		expect(!pendingOf(runtime).get(created.taskId)!.cancellation.signal.aborted, "放回 pending 的任务必须换新的取消信号（否则永远结算不了）").toBeTruthy();
@@ -782,7 +782,7 @@ it("停活：窗口内同名新代已挂 pending 时，按 id 精确停活，失
 		});
 		const out = await runtime.fire(["w1"]);
 		expect(!out.ok, `同名新代时停活必须明确失败：${out.message}`).toBeTruthy();
-		expect(out.message.includes("花名册已变化"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Roster changed"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		// 新代的 pending 一条都不许被按名字 abort（旧代码 cancelTasks(targets) 会误伤）。
 		expect(pendingOf(runtime).has("t-newgen"), `新代的 pending 被停活流程删掉了：${[...pendingOf(runtime).keys()]}`).toBeTruthy();
 		expect(!pendingOf(runtime).get("t-newgen")!.cancellation.signal.aborted, "新代任务不能被停活时掐掉结果通道").toBeTruthy();
@@ -844,7 +844,7 @@ it("停活：复核已通过、进入锁内提交之前的窗口里花名册被�
 		};
 		const out = await runtime.fire(["w9"]);
 		expect(!out.ok, `锁内最终校验必须拦住这次暂离：${out.message}`).toBeTruthy();
-		expect(out.message.includes("花名册已变化"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Roster changed"), `失败原因要写明花名册已变化：${out.message}`).toBeTruthy();
 		const after = ledgerBytes(paths);
 		// 花名册没定稿，账本一个字都不许动（旧代码在这一步之前就已经把账本删光了）。
 		expect(after.tasks, `锁内校验失败后 tasks.json 被改写：${ledgerIds(concurrent!.tasks)} -> ${ledgerIds(after.tasks)}`).toBe(concurrent!.tasks);
@@ -983,7 +983,7 @@ it("停活：晚到结算不写报告、不发回执、不写账本；同代复�
 		const before = ledgerBytes(paths);
 		const out = await rt.fire(["o1"]);
 		expect(!out.ok, `停活阶段报错时必须明确失败，实际：${out.message}`).toBeTruthy();
-		expect(out.message.includes("未能确认停活"), `失败原因要写明停活未确认：${out.message}`).toBeTruthy();
+		expect(out.message.includes("Could not confirm all stopped"), `失败原因要写明停活未确认：${out.message}`).toBeTruthy();
 		// 让旧回合的晚到答复真正交出来（此时账本早已复核失败、一个字未动）。
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		// 晚到答复：既不落盘报告、也不给 boss 发回执、账本里也不留任何新记录。
@@ -1047,7 +1047,7 @@ it("停活：花名册落盘失败时账本零删除，成员在盘与内存都�
 		const out = await runtime.fire(["k1"]);
 		// 花名册没落盘 = 停活整体失败，回执照旧报失败（和「已落盘但账本没清干净」是两种结局）。
 		expect(!out.ok, `花名册落盘失败时停活必须报失败，实际：${out.message}`).toBeTruthy();
-		expect(!out.message.includes("账本清理未完成"), `花名册都没落盘，不许谎称「已生效、账本没清干净」：${out.message}`).toBeTruthy();
+		expect(!out.message.includes("Ledger cleanup incomplete"), `花名册都没落盘，不许谎称「已生效、账本没清干净」：${out.message}`).toBeTruthy();
 		expect(/EEXIST|EISDIR|illegal operation on a directory/.test(out.message), `回执要带上落盘失败的原错，实际：${out.message}`).toBeTruthy();
 		// 靶心：两份账本与停活前逐字节一致（旧实现在此之前就把它们删光了）。
 		const after = ledgerBytes(paths);

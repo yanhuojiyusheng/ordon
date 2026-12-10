@@ -81,7 +81,7 @@ it("门禁：空团队首建期 write/edit 被拦，首批雇佣批准入册后�
 	runtime.setTask("修 README 的错字");
 	const blocked = runtime.blockedFromEditing() ?? "";
 	expect(/团队还是空的|首批/.test(blocked), `空团队接活后应拦改文件并引导组队：${blocked}`).toBeTruthy();
-	expect(/write \/ edit/.test(blocked) || /只读命令/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）").toBeTruthy();
+	expect(/write \/ edit/.test(blocked) || /read-only commands/.test(blocked), "拦截文案要点名怎么调研（否则 boss 只会重试 bash）").toBeTruthy();
 	expect(!runtime.canEditFiles(), "空团队未组队时 canEditFiles 必须是 false").toBeTruthy();
 
 	// Boss 自建根任务并调用 plan：允许立项自驱，但在首批成员入册前仍拦改文件。
@@ -1043,7 +1043,7 @@ it("dept 参数：引号形式的含空格部门名可以暂时解散/解散（�
 		const before = h.snap();
 		const msg = await h.run(must(args, "命令行参数缺失"));
 		expect(before, `${label} 应当真的改变花名册：${args} -> ${msg}`).not.toBe(h.snap());
-		expect(/已解散「AI Infra」/.test(msg), `${label} 应当明确解散的是 AI Infra：${msg}`).toBeTruthy();
+		expect(/Dissolved "AI Infra"/.test(msg), `${label} 应当明确解散的是 AI Infra：${msg}`).toBeTruthy();
 		expect(h.snap().includes("depts=[]"), `${label} 解散后不该再有部门：${h.snap()}`).toBeTruthy();
 		expect(h.resumeRecallable(), `${label} 三名成员都应进召回池：${h.snap()}`).toBe(3);
 		h.cleanup();
@@ -1060,12 +1060,12 @@ it("dept 参数：引号形式的含空格部门名可以暂时解散/解散（�
 it("dept 参数：`dept new/lead` 的引号部门名真生效，裸写多词报错且零写入", async () => {
 	const created = await deptHarness("dept-new-quote");
 	const msg = await created.run('dept new "AI Infra" w0');
-	expect(/已建部门「AI Infra」/.test(msg), `引号形式应当建部成功：${msg}`).toBeTruthy();
+	expect(/Created department "AI Infra"/.test(msg), `引号形式应当建部成功：${msg}`).toBeTruthy();
 	expect(loadTeam(created.paths).departments[0]?.name, `部门名必须逐字节是 AI Infra：${JSON.stringify(loadTeam(created.paths).departments)}`).toBe("AI Infra");
 	created.cleanup();
 	const listed = await deptHarness("dept-lead-quote", { department: "AI Infra" });
 	const lead = await listed.run('dept lead "AI Infra" d2');
-	expect(/部长已换成 丁二\(d2\)/.test(lead), `引号形式应当换部长成功：${lead}`).toBeTruthy();
+	expect(/Manager of "AI Infra" is now 丁二\(d2\)/.test(lead), `引号形式应当换部长成功：${lead}`).toBeTruthy();
 	expect(loadTeam(listed.paths).departments[0]?.manager, `盘上部长应变成 d2：${JSON.stringify(loadTeam(listed.paths).departments)}`).toBe("d2");
 	listed.cleanup();
 	// 裸写多词对 new/lead 是歧义（`Infra` 归属未知），必须报错并给引号写法，且零写入。
@@ -1099,7 +1099,7 @@ it("dept 参数：recall --dept 六种写法（分隔/等号 × 单双引号 × 
 		const before = h.snap();
 		const msg = await h.run(must(args, "命令行参数缺失"));
 		expect(before, `${label} 应当真的召回：${args} -> ${msg}`).not.toBe(h.snap());
-		expect(/已召回/.test(msg), `${label} 回执应当说已召回：${msg}`).toBeTruthy();
+		expect(/Recalled/.test(msg), `${label} 回执应当说已召回：${msg}`).toBeTruthy();
 		expect(h.snap().includes("members=[d1,d2,w0]"), `${label} 三名成员都应回到在岗：${h.snap()}`).toBeTruthy();
 		h.cleanup();
 	}
@@ -1108,7 +1108,7 @@ it("dept 参数：recall --dept 六种写法（分隔/等号 × 单双引号 × 
 	const spaced = await deptHarness("dept-recall-dblspace", { department: "AI  Infra" });
 	await spaced.runtime.suspendDepartment("AI  Infra");
 	const miss = await spaced.run('recall --dept="AI  Infra"');
-	expect(/没有可召回/.test(miss), `引号里的连续空格同样被折叠，只能如实报找不到：${miss}`).toBeTruthy();
+	expect(/No member to recall/.test(miss), `引号里的连续空格同样被折叠，只能如实报找不到：${miss}`).toBeTruthy();
 	expect(spaced.snap().includes("recalls=") && spaced.resumeRecallable() === 3, `找不到不得动召回池：${spaced.snap()}`).toBeTruthy();
 	spaced.cleanup();
 });
@@ -1133,14 +1133,14 @@ it("dept 参数：原有可用写法不回归（裸多词成员召回、单词�
 		const before = h.snap();
 		const msg = await h.run(must(args, "命令行参数缺失"));
 		expect(before, `单词部门${label}仍应可用：${args} -> ${msg}`).not.toBe(h.snap());
-		expect(/已解散「docs」/.test(msg), `单词部门${label}回执应点名 docs：${msg}`).toBeTruthy();
+		expect(/Dissolved "docs"/.test(msg), `单词部门${label}回执应点名 docs：${msg}`).toBeTruthy();
 		h.cleanup();
 	}
 	// ③ suspend 的说明：引号部门名后面剩余的词整段当说明。
 	const noteH = await deptHarness("dept-suspend-note", { department: "AI Infra" });
 	const noteBefore = noteH.snap();
 	const noteMsg = await noteH.run('dept suspend "AI Infra" 交接给二组 明天继续');
-	expect(/已解散「AI Infra」/.test(noteMsg), `带说明也要能解散：${noteMsg}`).toBeTruthy();
+	expect(/Dissolved "AI Infra"/.test(noteMsg), `带说明也要能解散：${noteMsg}`).toBeTruthy();
 	expect(noteBefore, `带说明的解散应当真的落盘：${noteMsg}`).not.toBe(noteH.snap());
 	const archive = (loadTeam(noteH.paths).recalls ?? []).length;
 	expect(archive, `带说明同样进召回池：${noteH.snap()}`).toBe(3);

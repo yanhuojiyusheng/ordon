@@ -650,7 +650,7 @@ it("多级权限与汇报路由：部长硬拦跨级与跨分支、二级部长�
 				handler("l2a1", { kind: "report", generation: 1, text: "空缺期汇总" });
 			}
 			await new Promise((r) => setTimeout(r, 20));
-			expect(bossMsgs.some((t) => t.includes("已保存到「eng」")), `父部空缺时应落入 eng 交接簿并通知 boss 补任：${JSON.stringify(bossMsgs)}`).toBeTruthy();
+			expect(bossMsgs.some((t) => t.includes('Message saved to "eng"')), `父部空缺时应落入 eng 交接簿并通知 boss 补任：${JSON.stringify(bossMsgs)}`).toBeTruthy();
 			const handoverItems = readHandover(paths, "eng");
 			expect(handoverItems.some((item) => item.text.includes("空缺期汇总")), `父部空缺时应落入父部 eng 交接簿：${JSON.stringify(handoverItems)}`).toBeTruthy();
 		} finally {
@@ -824,7 +824,7 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 			expect(memberOf(afterC1, "m1").role === "manager" && memberOf(afterC1, "m1").department === "eng", "m1 应升为 eng 部长").toBeTruthy();
 			expect(["w1", "w2", "w3"].every((n) => memberOf(afterC1, n).department === "eng"), "w1/w2/w3 应进入 eng").toBeTruthy();
 			expect(rebound.includes("m1") && rebound.includes("w1") && rebound.includes("w2") && rebound.includes("w3"), `全部受影响成员都应 rebind：${rebound}`).toBeTruthy();
-			expect(said.length === 4 && said.every((s) => s.opts?.spawn === false && s.text.includes("组织调整通知") && s.text.includes("汇报链")), `受影响成员应收到静默组织调整通知：${JSON.stringify(said)}`).toBeTruthy();
+			expect(said.length === 4 && said.every((s) => s.opts?.spawn === false && s.text.includes("Org change notice") && s.text.includes("chain")), `受影响成员应收到静默组织调整通知：${JSON.stringify(said)}`).toBeTruthy();
 			expect(inserted.length, `组织调整不得触发 pool.insert 唤醒模型：${inserted.length}`).toBe(0);
 			expect(contexts.get("w1")?.state?.includes("dept=eng") && contexts.get("w1")?.state?.includes("林舟(manager)"), `w1 的注入块应立即刷新所属部门与上级：${contexts.get("w1")?.state}`).toBeTruthy();
 
@@ -877,12 +877,12 @@ it("dept 工具与组织调整：boss 与部长建部/调人/换帅均静默通�
 			await inner(rt).delivery.handleMemberDept({ name: "m1", generation: 1 }, {
 				kind: "dept", requestId: "r-out", generation: 1, action: "move", department: "eng", members: ["other"],
 			});
-			expect(replies.at(-1)?.includes("不在") && memberOf(loadTeam(paths), "other").department === "", `一级部长不得跨界调外部门成员：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("is not under") && memberOf(loadTeam(paths), "other").department === "", `一级部长不得跨界调外部门成员：${replies.at(-1)}`).toBeTruthy();
 
 			await inner(rt).delivery.handleMemberDept({ name: "m1", generation: 1 }, {
 				kind: "dept", requestId: "r-direct", generation: 1, action: "move", department: "direct", members: ["w4"],
 			});
-			expect(replies.at(-1)?.includes("仅 boss") && memberOf(loadTeam(paths), "w4").department === "eng", `主管不得把成员调回直属：${replies.at(-1)}`).toBeTruthy();
+			expect(replies.at(-1)?.includes("only boss") && memberOf(loadTeam(paths), "w4").department === "eng", `主管不得把成员调回直属：${replies.at(-1)}`).toBeTruthy();
 
 			await inner(rt).delivery.handleMemberDept({ name: "w3", generation: 1 }, {
 				kind: "dept", requestId: "r-worker", generation: 1, action: "create", name: "bad", manager: "w1",
@@ -930,7 +930,7 @@ it("hire 超员提醒：直属人数达 7 人时提示建部门/子部门，已�
 			expect(h6.ok && !msgOf(h6).includes("组织建议"), `直属 6 人不应触发超员提醒：${msgOf(h6)}`).toBeTruthy();
 			// 第 7 人：达到 7 人阈值，触发 boss 建部建议
 			const h7 = await rt.hire([{ name: "d7", codename: "甲七", role: "worker", department: "" }]);
-			expect(h7.ok && msgOf(h7).includes("组织建议") && msgOf(h7).includes("dept"), `直属 7 人应提示用 dept 建部：${msgOf(h7)}`).toBeTruthy();
+			expect(h7.ok && msgOf(h7).includes("[org suggestion]") && msgOf(h7).includes("dept"), `直属 7 人应提示用 dept 建部：${msgOf(h7)}`).toBeTruthy();
 
 			// 建一级部 eng，L1 部长扩编到直属 7 人 → 触发子部门建议
 			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
@@ -938,7 +938,7 @@ it("hire 超员提醒：直属人数达 7 人时提示建部门/子部门，已�
 				[{ name: "e1", codename: "乙一", role: "worker", department: "eng" }],
 				{ name: "d1", generation: 1, department: "eng" },
 			);
-			expect(l1Hire.ok && msgOf(l1Hire).includes("组织建议") && msgOf(l1Hire).includes("子部门"), `一级部长直属达 7 人应提示划分子部门：${msgOf(l1Hire)}`).toBeTruthy();
+			expect(l1Hire.ok && msgOf(l1Hire).includes("[org suggestion]") && msgOf(l1Hire).includes("sub-department"), `一级部长直属达 7 人应提示划分子部门：${msgOf(l1Hire)}`).toBeTruthy();
 
 			// 建二级部 cache，L2 部长满 7 人（已达 maxDepartmentDepth=2）不误报划分子部门
 			await rt.createDepartment("cache", "d2", { parent: "eng" });
@@ -1008,9 +1008,9 @@ it("hire 超 6 名直属下属：以 [from steward] 系统身份向 boss 与未�
 			expect(bossDeliveries.length === 1 &&
 				bossDeliveries[0]?.delivery === "steer" &&
 				bossDeliveries[0]?.text.startsWith("[from steward]\n") &&
-				bossDeliveries[0]?.text.includes("超过 6 人") &&
-				bossDeliveries[0]?.text.includes("最好将全部成员纳入对应部门") &&
-				bossDeliveries[0]?.text.includes("如非有必要才保留部分直属下属") &&
+				bossDeliveries[0]?.text.includes("more than 6 member(s)") &&
+				bossDeliveries[0]?.text.includes("Preferably bring all members into their departments") &&
+				bossDeliveries[0]?.text.includes("keep direct reports only when truly necessary") &&
 				bossDeliveries[0]?.text.includes("甲七(d7, worker)"), `boss 系统提示词内容或投递方式不符：${JSON.stringify(bossDeliveries[0])}`).toBeTruthy();
 
 			// 3) 显式 notifyDirectSpan: false（模拟手工 /steward hire CLI）不触发自动系统唤醒。
@@ -1034,10 +1034,10 @@ it("hire 超 6 名直属下属：以 [from steward] 系统身份向 boss 与未�
 			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from steward]\n"));
 			expect(l1Prompt &&
 				l1Prompt.streaming === "steer" &&
-				l1Prompt.text.includes("超过 6 人") &&
-				l1Prompt.text.includes("子部门") &&
-				l1Prompt.text.includes("最好将全部成员纳入对应子部门") &&
-				l1Prompt.text.includes("如非有必要才保留部分直属下属"), `一级部长直属超 6 人应收到 [from steward] 子部门提醒：${JSON.stringify(memberInserts)}`).toBeTruthy();
+				l1Prompt.text.includes("more than 6 member(s)") &&
+				l1Prompt.text.includes("sub-department") &&
+				l1Prompt.text.includes("Preferably bring all members into their sub-departments") &&
+				l1Prompt.text.includes("keep direct reports only when truly necessary"), `一级部长直属超 6 人应收到 [from steward] 子部门提醒：${JSON.stringify(memberInserts)}`).toBeTruthy();
 
 			// 5) 二级部长 cache（已达 maxDepartmentDepth=2）直属 7 人不触发子部门提醒。
 			await rt.createDepartment("cache", "d2", { parent: "eng" });

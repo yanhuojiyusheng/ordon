@@ -130,7 +130,7 @@ export class RosterController {
 		const parts = ancestors.map((item) =>
 			item.manager
 				? `${item.manager.codename}(${item.manager.name})/${item.department}`
-				: `(空缺)/${item.department}`,
+				: `(vacant)/${item.department}`,
 		);
 		parts.push("boss");
 		return parts.join(" → ");
@@ -171,8 +171,8 @@ export class RosterController {
 				}
 				warnings.push(
 					roleDistill
-						? `（${member.codename} 正在执行任务，身份、工具与历史记忆蒸馏将在本轮结束后平滑切换）`
-						: `（${member.codename} 正在执行任务，身份与工具将在本轮结束后平滑切换）`,
+						? `(${member.codename} is running a task; identity, tools and distilled history switch after this round settles)`
+						: `(${member.codename} is running a task; identity and tools switch after this round settles)`,
 				);
 			} else {
 				const warning = await this.host.rebind(name, roleDistill);
@@ -186,7 +186,7 @@ export class RosterController {
 			const upMember = up !== "boss" ? this.host.team.members[up] : undefined;
 			const upLabel = up === "boss" ? "boss" : upMember ? `${upMember.codename}(${upMember.name})` : up;
 			const chain = this.formatMemberReportingChain(this.host.team, member);
-			const notice = `[steward] 组织调整通知：${reasonFor(member)}。你当前身份：${roleLabel(member.role)}（${member.role}），所属：${departmentLabel(member)}，直属上级：${upLabel}，汇报链：${chain}。你的 [STEWARD ACTIVE] 编制块已同步更新，请继续当前工作，后续协作与汇报按新编制执行。`;
+			const notice = `[steward] Org change notice: ${reasonFor(member)}. Current identity: ${roleLabel(member.role, "en")} (${member.role}), affiliation: ${departmentLabel(member, "en")}, direct lead: ${upLabel}, chain: ${chain}. Your [STEWARD ACTIVE] roster block has been updated; continue current work and follow the new structure for collaboration and reports.`;
 			if (typeof this.host.pool.say === "function") {
 				await this.host.pool.say(name, notice, { spawn: false }).catch(() => {});
 			}
@@ -300,7 +300,7 @@ export class RosterController {
 		name: string,
 		manager: string,
 		options: { parent?: string; members?: string[]; actor?: string } = {},
-	): Promise<{ ok: boolean; message: string; department?: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string; department?: string }> {
 		this.host.reload();
 		try {
 			const paths = this.host.paths;
@@ -329,23 +329,23 @@ export class RosterController {
 					let actorDept = "";
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
-						if (!verdict.ok) throw new Error(verdict.reason ?? "没有建部门权限");
+						if (!verdict.ok) throw new Error(verdict.reason ?? "no permission to create departments");
 						const actorMember = disk.members[actor];
 						actorDept = actorMember ? departmentOf(actorMember) : "";
-						if (!actorDept) throw new Error("未找到你所在的部门，无法建立子部门");
+						if (!actorDept) throw new Error("Cannot find your department; cannot create a sub-department");
 						if (effectiveParent && effectiveParent !== actorDept) {
-							throw new Error(`主管只能在本部门「${actorDept}」下建立直属子部门（不能指定父部门「${effectiveParent}」）`);
+							throw new Error(`A manager can only create a direct sub-department under "${actorDept}" (cannot set parent department "${effectiveParent}")`);
 						}
 						effectiveParent = actorDept;
 					}
 					const resolvedManager = locate(disk, manager);
 					if (!resolvedManager) {
-						throw new Error(`没有成员「${manager}」：建部要先指定一名已在岗的部长`);
+						throw new Error(`No member "${manager}": creating a department requires naming an active manager first`);
 					}
 					if (actor !== "boss") {
-						if (resolvedManager.name === actor) throw new Error("不能将自己任命为子部门部长");
+						if (resolvedManager.name === actor) throw new Error("You cannot appoint yourself as a sub-department manager");
 						if (departmentOf(resolvedManager) !== actorDept || resolvedManager.role === "manager") {
-							throw new Error(`主管只能从「${actorDept}」直属非部长成员中任命子部门部长（${resolvedManager.codename} 不在范围内）`);
+							throw new Error(`A manager can only appoint managers among direct non-manager members of "${actorDept}" (${resolvedManager.codename} is out of range)`);
 						}
 					}
 					const extraMembers: Member[] = [];
@@ -354,13 +354,13 @@ export class RosterController {
 						const token = raw.trim();
 						if (!token) continue;
 						const m = locate(disk, token);
-						if (!m) throw new Error(`没有成员「${token}」`);
-						if (m.name === "boss" || m.role === "boss") throw new Error("boss 不能调入部门");
+						if (!m) throw new Error(`No member "${token}"`);
+						if (m.name === "boss" || m.role === "boss") throw new Error("boss cannot be moved into a department");
 						if (seenExtra.has(m.name)) continue;
 						if (actor !== "boss") {
-							if (m.name === actor) throw new Error("不能将自己调入子部门");
+							if (m.name === actor) throw new Error("You cannot move yourself into a sub-department");
 							if (departmentOf(m) !== actorDept || m.role === "manager") {
-								throw new Error(`主管只能把「${actorDept}」直属非部长成员调入子部门（${m.codename} 不在范围内）`);
+								throw new Error(`A manager can only move direct non-manager members of "${actorDept}" into a sub-department (${m.codename} is out of range)`);
 							}
 						}
 						seenExtra.add(m.name);
@@ -425,14 +425,14 @@ export class RosterController {
 				affected,
 				(member) => {
 					if (member.name === deptManager) {
-						return `你已被任命为${deptParent ? `「${deptParent}」下属子部门` : "新部门"}「${deptName}」部长${transferNoticeForNew}`;
+						return `You have been appointed manager of ${deptParent ? `sub-department "${deptParent}"` : "the new department"} "${deptName}"${transferNoticeForNew}`;
 					}
 					const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
 					const memberTaskNote =
 						memberTasks.length > 0
-							? `，你在途工单 ${memberTasks.join("、")} 已移交新部长 ${newMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+							? `; your open task(s) ${memberTasks.join(", ")} have been handed over to the new manager ${newMgrCodename} for acceptance and closure; report progress and submit results to the new manager from now on`
 							: "";
-					return `你已调入${deptParent ? `「${deptParent}」下属子部门` : "部门"}「${deptName}」${memberTaskNote}`;
+					return `You have been moved into ${deptParent ? `sub-department "${deptParent}"` : "department"} "${deptName}"${memberTaskNote}`;
 				},
 				beforeRoles,
 			);
@@ -444,24 +444,33 @@ export class RosterController {
 				),
 			);
 			if (transferErr) {
-				warnings.push(`（建部工单过户未完全落盘：${transferErr.message}）`);
+				warnings.push(`(department creation task hand-over not fully persisted: ${transferErr.message})`);
 			}
 			if (drainedTransferred > 0 && !rebindFailed.has(deptManager)) {
 				await this.deliverHandover(deptName);
 			}
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
-			const parentNote = deptParent ? `（隶属「${deptParent}」）` : "";
+			const parentNote = deptParent ? ` (under "${deptParent}")` : "";
+			const zhParentNote = deptParent ? `（隶属「${deptParent}」）` : "";
 			const movedNote = movedNames.length > 0
+				? `, joined ${movedNames.map((n) => `${this.host.codenameOf(n)}(${n})`).join(", ")}`
+				: "";
+			const zhMovedNote = movedNames.length > 0
 				? `，同步调入 ${movedNames.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、")}`
 				: "";
 			const transferNote =
+				transferredToNew.length > 0
+					? `Handed over ${transferredToNew.length} open task(s) to the new manager for closure (${transferredToNew.map((t) => t.taskId).join(", ")}).`
+					: "";
+			const zhTransferNote =
 				transferredToNew.length > 0
 					? `已将 ${transferredToNew.length} 条未结单工单移交给新部长收口（${transferredToNew.map((t) => t.taskId).join("、")}）。`
 					: "";
 			return {
 				ok: true,
-				message: `已建部门「${deptName}」${parentNote}，部长 ${newMgrCodename}(${deptManager})${movedNote}。${transferNote}${warnings.join("")}`,
+				message: `Created department "${deptName}"${parentNote}, manager ${newMgrCodename}(${deptManager})${movedNote}.${transferNote}${warnings.join("")}`,
+				messageZh: `已建部门「${deptName}」${zhParentNote}，部长 ${newMgrCodename}(${deptManager})${zhMovedNote}。${zhTransferNote}${warnings.join("")}`,
 				department: deptName,
 			};
 		} catch (error) {
@@ -473,13 +482,13 @@ export class RosterController {
 		department: string,
 		members: string[],
 		options: { actor?: string } = {},
-	): Promise<{ ok: boolean; message: string; moved?: string[] }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string; moved?: string[] }> {
 		this.host.reload();
 		try {
 			const actor = options.actor ?? "boss";
 			const tokens = members.map((m) => m.trim()).filter(Boolean);
 			if (tokens.length === 0) {
-				return { ok: false, message: "请至少指定一名要调整的成员" };
+				return { ok: false, message: "Specify at least one member to move" };
 			}
 			const rawTarget = department.trim();
 			const toDirect = rawTarget === "" || rawTarget === "direct" || rawTarget === "直属";
@@ -502,35 +511,35 @@ export class RosterController {
 					let actorDept = "";
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
-						if (!verdict.ok) throw new Error(verdict.reason ?? "没有成员调动权限");
+						if (!verdict.ok) throw new Error(verdict.reason ?? "no permission to move members");
 						const actorMember = disk.members[actor];
 						actorDept = actorMember ? departmentOf(actorMember) : "";
-						if (!actorDept) throw new Error("未找到你所在的部门，无法调动成员");
-						if (toDirect) throw new Error("主管不能把成员调离本部门体系（仅 boss 可将成员调为直属）");
+						if (!actorDept) throw new Error("Cannot find your department; cannot move members");
+						if (toDirect) throw new Error("A manager cannot move members out of its department tree (only boss can make a member boss-direct)");
 					}
 					const targetDept = toDirect ? undefined : departmentBy(disk, rawTarget);
 					if (!toDirect && !targetDept) {
-						throw new Error(`没有部门「${rawTarget}」`);
+						throw new Error(`No department "${rawTarget}"`);
 					}
 					if (actor !== "boss" && targetDept && !isSameOrDirectChildDepartment(disk, targetDept.name, actorDept)) {
-						throw new Error(`主管只能在「${actorDept}」与直属子部门之间调动成员（目标「${targetDept.name}」超出范围）`);
+						throw new Error(`A manager can only move members between "${actorDept}" and its direct sub-departments (target "${targetDept.name}" is out of range)`);
 					}
 					targetName = targetDept ? targetDept.name : "";
 					const seen = new Set<string>();
 					const targets: Member[] = [];
 					for (const token of tokens) {
 						const member = locate(disk, token);
-						if (!member) throw new Error(`没有成员「${token}」`);
-						if (member.name === "boss" || member.role === "boss") throw new Error("不能调动 boss");
+						if (!member) throw new Error(`No member "${token}"`);
+						if (member.name === "boss" || member.role === "boss") throw new Error("boss cannot be moved");
 						if (seen.has(member.name)) continue;
 						if (actor !== "boss") {
-							if (member.name === actor) throw new Error("不能调动自己");
+							if (member.name === actor) throw new Error("You cannot move yourself");
 							if (member.role === "manager") {
-								throw new Error(`「${member.codename}」是部门部长，换任请使用 dept(action="lead")`);
+								throw new Error(`"${member.codename}" is a department manager; use dept(action="lead") to replace the manager`);
 							}
 							const curDept = departmentOf(member);
 							if (!curDept || !isSameOrDirectChildDepartment(disk, curDept, actorDept)) {
-								throw new Error(`「${member.codename}」不在「${actorDept}」及直属子部门范围内，不能调动`);
+								throw new Error(`"${member.codename}" is not under "${actorDept}" or its direct sub-departments; cannot move`);
 							}
 						}
 						seen.add(member.name);
@@ -570,7 +579,7 @@ export class RosterController {
 				},
 			);
 			if (moved.length === 0) {
-				return { ok: true, message: "所选成员已在目标归属中，无需调整。", moved: [] };
+				return { ok: true, message: "Selected members are already in the target affiliation; nothing to do.", messageZh: "所选成员已在目标归属中，无需调整。", moved: [] };
 			}
 			// 调动已落盘：把该成员仍在跑（或已交卷待结单）的用量桶迁到新部门。
 			// 桶的 `meta.department` 是任务激活时的快照，不迁移会让结单写进 metrics.jsonl 的消耗记到旧部门。
@@ -593,19 +602,19 @@ export class RosterController {
 			const { warnings } = await this.syncRestructuredMembers(
 				moved,
 				(member) => {
-					if (!targetName) return "你已调回直属 boss（无部门）";
+					if (!targetName) return "You are back to boss direct (no department)";
 					const memberTasks = transferredToNew.filter((item) => item.target === member.name).map((item) => item.taskId);
 					const memberTaskNote =
 						memberTasks.length > 0 && targetMgrCodename
-							? `，你在途工单 ${memberTasks.join("、")} 已移交部长 ${targetMgrCodename} 负责验收收口，后续进展与交卷请向新部长汇报`
+							? `; your open task(s) ${memberTasks.join(", ")} have been handed over to manager ${targetMgrCodename} for acceptance and closure; report progress and submit results to the new manager from now on`
 							: "";
-					return `你已调入部门「${targetName}」${memberTaskNote}`;
+					return `You have been moved into department "${targetName}"${memberTaskNote}`;
 				},
 				beforeRoles,
 			);
 			if (transferredToNew.length > 0 && targetName && targetManager) {
 				await this.host.syncMemberContext(targetManager, true).catch(() => {});
-				const mgrNotice = `[steward] 组织调整通知：成员已调入部门「${targetName}」${this.formatTransferredNoticeForManager(transferredToNew)}。`;
+				const mgrNotice = `[steward] Org change notice: members moved into department "${targetName}"${this.formatTransferredNoticeForManager(transferredToNew)}。`;
 				if (typeof this.host.pool.say === "function") {
 					await this.host.pool.say(targetManager, mgrNotice, { spawn: false }).catch(() => {});
 				}
@@ -614,22 +623,29 @@ export class RosterController {
 				}
 			}
 			if (transferErr) {
-				warnings.push(`（调动工单过户未完全落盘：${transferErr.message}）`);
+				warnings.push(`(member move task hand-over not fully persisted: ${transferErr.message})`);
 			}
 			await this.refreshSubordinateBindings(
 				this.changedBindingNames(vacatedManagers.map(({ department }) => department), beforeBindings, moved),
 			);
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
-			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
-			const dest = targetName ? `部门「${targetName}」` : "直属 boss";
+			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join(", ");
+			const whoZh = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
+			const dest = targetName ? `department "${targetName}"` : "boss direct";
+			const destZh = targetName ? `部门「${targetName}」` : "直属 boss";
 			const transferNote =
+				transferredToNew.length > 0
+					? `Handed over ${transferredToNew.length} open task(s) to the manager for closure (${transferredToNew.map((t) => t.taskId).join(", ")}).`
+					: "";
+			const zhTransferNote =
 				transferredToNew.length > 0
 					? `已将 ${transferredToNew.length} 条未结单工单移交给部长收口（${transferredToNew.map((t) => t.taskId).join("、")}）。`
 					: "";
 			return {
 				ok: true,
-				message: `已将 ${who} 调至 ${dest}。${transferNote}${warnings.join("")}`,
+				message: `Moved ${who} to ${dest}. ${transferNote}${warnings.join("")}`,
+				messageZh: `已将 ${whoZh} 调至 ${destZh}。${zhTransferNote}${warnings.join("")}`,
 				moved,
 			};
 		} catch (error) {
@@ -641,7 +657,7 @@ export class RosterController {
 		department: string,
 		manager: string,
 		options: { actor?: string } = {},
-	): Promise<{ ok: boolean; message: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		this.host.reload();
 		try {
 			const paths = this.host.paths;
@@ -661,31 +677,31 @@ export class RosterController {
 					beforeRoles = this.teamRoleMap(disk);
 					if (actor !== "boss") {
 						const verdict = authorize(disk, { from: actor, action: "dept" });
-						if (!verdict.ok) throw new Error(verdict.reason ?? "没有任免部长权限");
+						if (!verdict.ok) throw new Error(verdict.reason ?? "no permission to appoint managers");
 						const actorMember = disk.members[actor];
 						const actorDept = actorMember ? departmentOf(actorMember) : "";
 						const targetDept = departmentBy(disk, department);
-						if (!targetDept) throw new Error(`没有部门「${department || "(空)"}」`);
+						if (!targetDept) throw new Error(`No department "${department || "(empty)"}"`);
 						const canAppointTarget = Boolean(
 							actorDept &&
 								(parentOf(disk, targetDept.name) === actorDept || actingSuperiorOfDepartment(disk, targetDept.name) === actor),
 						);
 						if (!canAppointTarget) {
-							throw new Error(`主管只能任免「${actorDept}」直属或空缺代管子部门的部长（「${targetDept.name}」不在你的管辖范围内）`);
+							throw new Error(`A manager can only appoint managers for "${actorDept}" direct or acting-managed sub-departments ("${targetDept.name}" is out of your scope)`);
 						}
 						const cand = locate(disk, manager);
-						if (!cand) throw new Error(`没有成员「${manager}」`);
-						if (cand.name === actor) throw new Error("不能将自己任命为子部门部长");
+						if (!cand) throw new Error(`No member "${manager}"`);
+						if (cand.name === actor) throw new Error("You cannot appoint yourself as a sub-department manager");
 						const candDept = departmentOf(cand);
 						const candAllowed =
 							candDept === actorDept ||
 							candDept === targetDept.name ||
 							Boolean(candDept && actingSuperiorOfDepartment(disk, candDept) === actor);
 						if (!candAllowed) {
-							throw new Error(`只能从「${actorDept}」、「${targetDept.name}」或空缺代管子部门现有成员中任命部长（${cand.codename} 不在范围内）`);
+							throw new Error(`Managers can only be appointed from members of "${actorDept}", "${targetDept.name}", or acting-managed sub-departments (${cand.codename} is out of range)`);
 						}
 						if (cand.role === "manager" && candDept !== targetDept.name) {
-							throw new Error(`「${cand.codename}」已是其他部门部长，不能由主管跨部门调任`);
+							throw new Error(`"${cand.codename}" is already another department manager and cannot be cross-appointed by a manager`);
 						}
 					}
 					const resolvedManager = locate(disk, manager)?.name ?? manager;
@@ -707,14 +723,14 @@ export class RosterController {
 			const affected = [deptManager, previous].filter((name): name is string => Boolean(name));
 			const transferNoticeForNew =
 				transferredToNew.length > 0
-					? `，并已接管本部门 ${transferredToNew.length} 条未结单工单（${transferredToNew.join("、")}），可通过 get_task 查看并负责后续验收/返工/结单`
+					? `, and has taken over ${transferredToNew.length} open task(s) of this department (${transferredToNew.join(", ")}); use get_task to view them and own acceptance/rework/closure`
 					: "";
 			const { warnings, rebindFailed } = await this.syncRestructuredMembers(
 				affected,
 				(member) =>
 					member.name === deptManager
-						? `你已被任命为部门「${deptName}」部长${transferNoticeForNew}`
-						: `部门「${deptName}」已换任新部长，你的角色已调整为 ${roleLabel(member.role)}`,
+						? `You have been appointed manager of department "${deptName}"${transferNoticeForNew}`
+						: `Department "${deptName}" has a new manager; your role has been adjusted to ${roleLabel(member.role, "en")}`,
 				beforeRoles,
 			);
 			const subordinateNames = this.changedBindingNames(
@@ -724,17 +740,22 @@ export class RosterController {
 			);
 			await this.refreshSubordinateBindings(subordinateNames);
 			if (transferErr) {
-				warnings.push(`（职务工单过户未完全落盘：${transferErr.message}）`);
+				warnings.push(`(manager transfer task hand-over not fully persisted: ${transferErr.message})`);
 			}
 			// 仅当新部长自身重绑失败时跳过回放；旧部长仍在跑产生的提示不得阻止新部长接收交接簿！
 			const delivered = rebindFailed.has(deptManager) ? 0 : await this.deliverHandover(deptName);
 			const summary = this.handoverSummary(deptName, delivered);
 			const transferParts: string[] = [];
+			const transferPartsZh: string[] = [];
 			if (transferredToNew.length > 0) {
-				transferParts.push(`已过户 ${transferredToNew.length} 条未结单工单给新部长（${transferredToNew.join("、")}）。`);
+				transferParts.push(`Handed over ${transferredToNew.length} open task(s) to the new manager (${transferredToNew.join(", ")}).`);
+				transferPartsZh.push(`已过户 ${transferredToNew.length} 条未结单工单给新部长（${transferredToNew.join("、")}）。`);
 			}
 			if (transferredToSuperior.length > 0) {
 				transferParts.push(
+					`New manager's own ${transferredToSuperior.length} task(s) from the former department were moved to the superior for acceptance (${transferredToSuperior.map((x) => `${x.taskId}→${x.to}`).join(", ")}).`,
+				);
+				transferPartsZh.push(
 					`新部长本人名下 ${transferredToSuperior.length} 条原部门工单已转归上级验收（${transferredToSuperior.map((x) => `${x.taskId}→${x.to}`).join("、")}）。`,
 				);
 			}
@@ -742,7 +763,8 @@ export class RosterController {
 			this.host.onChange();
 			return {
 				ok: true,
-				message: `「${deptName}」的部长已换成 ${this.host.codenameOf(deptManager)}(${deptManager})。${transferParts.join("")}${warnings.join("")}${summary}`,
+				message: `Manager of "${deptName}" is now ${this.host.codenameOf(deptManager)}(${deptManager}).${transferParts.join("")}${warnings.join("")}${summary}`,
+				messageZh: `「${deptName}」的部长已换成 ${this.host.codenameOf(deptManager)}(${deptManager})。${transferPartsZh.join("")}${warnings.join("")}${summary}`,
 			};
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
@@ -997,13 +1019,13 @@ export class RosterController {
 		transferred: ReadonlyArray<{ taskId: string; state: UnifiedTaskRecord["state"] }>,
 	): string {
 		if (transferred.length === 0) return "";
-		const items = transferred.map((item) => (item.state === "pending_review" ? `${item.taskId}(待验收)` : item.taskId));
+		const items = transferred.map((item) => (item.state === "pending_review" ? `${item.taskId}(pending review)` : item.taskId));
 		const wtTasks = transferred.filter((item) => Boolean(this.host.worktreeOf(item.taskId))).map((item) => item.taskId);
 		const wtHint =
 			wtTasks.length > 0
-				? `（其中 ${wtTasks.join("、")} 为调入前已开启隔离的工作树，可调 worktree show 查看并负责验收/返工/结单，最终合并仍由原基线负责人处理）`
+				? `(${wtTasks.join(", ")} of them are isolated worktrees opened before the move; use worktree show to inspect and own acceptance/rework/closure, while the final merge stays with the original baseline owner)`
 				: "";
-		return `，并已接管调入成员的 ${transferred.length} 条未结单工单（${items.join("、")}），可通过 get_task 查看并负责后续验收/返工/结单${wtHint}`;
+		return `, and has taken over ${transferred.length} open task(s) from the moved-in members (${items.join(", ")}); use get_task to view them and own acceptance/rework/closure${wtHint}`;
 	}
 
 	private handoverSummary(department: string, delivered: number): string {
@@ -1059,7 +1081,7 @@ export class RosterController {
 						text: item.text,
 					});
 				} catch (error) {
-					this.host.onWarning(`停机时保存「${department}」的待交接消息失败：${(error as Error).message}`);
+					this.host.onWarning(`failed to save pending handover messages of "${department}" while stopping: ${(error as Error).message}`);
 				}
 			}
 		}
@@ -1070,7 +1092,7 @@ export class RosterController {
 		try {
 			entries = this.handoverBacklog();
 		} catch (error) {
-			this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+			this.host.onWarning(`handover book unreadable; original file kept: ${(error as Error).message}`);
 			return;
 		}
 		for (const { department, count } of entries) {
@@ -1088,7 +1110,7 @@ export class RosterController {
 				try {
 					[item] = readHandover(this.host.paths, department);
 				} catch (error) {
-					this.host.onWarning(`交接簿无法读取，已保留原文件：${(error as Error).message}`);
+					this.host.onWarning(`handover book unreadable; original file kept: ${(error as Error).message}`);
 					break;
 				}
 				if (!item) break;
@@ -1104,7 +1126,7 @@ export class RosterController {
 					this.host.emitViz({
 						kind: "message",
 						from: `dept:${department}`,
-						fromLabel: `${department}收件箱`,
+						fromLabel: `${department} inbox`,
 						to: manager.name,
 						toLabel: manager.codename,
 						messageKind: "handover",
@@ -1148,7 +1170,7 @@ export class RosterController {
 				]);
 				return;
 			}
-			this.host.announceToBoss(`${item.text}\n\n[交接] 「${department}」的交接框暂时打不开（${(error as Error).message}），这条消息先交给你处理。`);
+			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${department}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
 			return;
 		}
 		if (silent) {
@@ -1167,14 +1189,14 @@ export class RosterController {
 			messageKind: "system",
 			department,
 			summary: saved
-				? `交接入库「${department}」(${saved.id})：${item.from}`
-				: `收件人不可用，交接兜底转给 boss：${item.from}`,
+				? `handover stored "${department}" (${saved.id}): ${item.from}`
+				: `recipient unavailable; handover fallback to boss: ${item.from}`,
 		});
 		const actingSuperior = department && saved ? actingSuperiorOfDepartment(this.host.team, department) : undefined;
-		const bossHint = actingSuperior === "boss" ? "（空缺期间可调 dept(lead) 补任新部长，或直接代为处理）" : "";
+		const bossHint = actingSuperior === "boss" ? " (while vacant you can appoint a new manager via dept(lead), or handle it directly)" : "";
 		this.host.announceToBoss(saved
-			? `${item.text}\n\n[交接] 消息已保存到「${department}」（${saved.id}），将交给现任部长${bossHint}。`
-			: `${item.text}\n\n[交接] 收件人当前不可用，这条消息交给你处理。`);
+			? `${item.text}\n\n[handover] Message saved to "${department}" (${saved.id}) and will be delivered to the current manager${bossHint}.`
+			: `${item.text}\n\n[handover] Recipient currently unavailable; this message is passed to you.`);
 		if (
 			department &&
 			saved &&
@@ -1184,7 +1206,7 @@ export class RosterController {
 			!this.host.pausedTarget(actingSuperior) &&
 			this.host.team.members[actingSuperior]
 		) {
-			const notice = `[空缺部门交接提醒 · 「${department}」] 下属子部门「${department}」当前部长空缺，已收到来自 ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} 的消息并存入交接簿（${saved.id}）。你作为代理上级可调 dept({ action: "lead", department: "${department}", manager }) 补任新部长，或直接调 get_task / finish_task / rework_task 代为处理。\n${item.text}`;
+			const notice = `[vacant-department handover reminder · "${department}"] Sub-department "${department}" currently has no manager; a message from ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} was received and stored in the handover book (${saved.id}). As acting supervisor you can appoint a new manager via dept({ action: "lead", department: "${department}", manager }), or handle it yourself with get_task / finish_task / rework_task.\n${item.text}`;
 			void this.host.pool.insert(actingSuperior, notice).catch(() => {});
 		}
 		if (department && saved) void this.deliverHandover(department);
@@ -1207,7 +1229,7 @@ export class RosterController {
 			ok: false,
 			status: "pending",
 			requestId: staged.id,
-			message: `雇佣申请已提交，等用户批准（申请 ID ${staged.id}）。申请保存在 ${this.host.paths.approval}，可用 /steward status 重新打开审批框；用户拍板后结果会发回你的会话。`,
+			message: `Hire request submitted, waiting for user approval (request ID ${staged.id}). Saved at ${this.host.paths.approval}; reopen the approval box with /steward status; the result comes back to your session once the user decides.`,
 			members: [],
 		};
 		if (options?.nonBlockingApproval) {
@@ -1231,21 +1253,21 @@ export class RosterController {
 			if (lower === "boss" || lower === "self" || lower === "me") return "boss";
 			const source = locate(this.host.team, raw);
 			if (!source) {
-				throw new Error(`克隆来源「${raw}」不存在或尚未入册（cloneFrom 只能填 "boss" 或当前已在岗成员）`);
+				throw new Error(`Clone source "${raw}" does not exist or is not on the roster (cloneFrom must be "boss" or an active member)`);
 			}
 			return source.name;
 		}
 		if (lower === "self" || lower === "me" || raw === applicant.name) {
 			const selfMember = this.host.team.members[applicant.name];
-			if (!selfMember) throw new Error(`克隆来源「${applicant.name}」不存在或已离岗`);
+			if (!selfMember) throw new Error(`Clone source "${applicant.name}" does not exist or has left`);
 			return selfMember.name;
 		}
 		if (lower === "boss") {
-			throw new Error("拒绝：部长只能克隆自己或本部门/直属下辖子部门在岗成员，不能克隆 boss");
+			throw new Error("Rejected: a manager can only clone itself or active members of its own/direct sub-departments, not boss");
 		}
 		const source = locate(this.host.team, raw);
 		if (!source) {
-			throw new Error(`克隆来源「${raw}」不存在或尚未入册`);
+			throw new Error(`Clone source "${raw}" does not exist or is not on the roster`);
 		}
 		const sourceDept = departmentOf(source);
 		const inScope = Boolean(
@@ -1254,15 +1276,15 @@ export class RosterController {
 				departmentAncestors(this.host.team, sourceDept).some((anc) => anc.name === applicant.department)),
 		);
 		if (!inScope) {
-			throw new Error(`拒绝：部长只能克隆自己或本部门/直属下辖子部门在岗成员（${source.codename} 不在「${applicant.department}」管辖范围内）`);
+			throw new Error(`Rejected: a manager can only clone itself or active members of its own/direct sub-departments (${source.codename} is not under "${applicant.department}")`);
 		}
 		return source.name;
 	}
 
 	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
-		if (this.host.stopped) return { ok: false, status: "error", message: "steward 已关闭", members: [] };
+		if (this.host.stopped) return { ok: false, status: "error", message: "steward is closed", members: [] };
 		this.host.reload();
-		if (inputs.length === 0) return { ok: false, status: "error", message: "hire 需要至少一个人", members: [] };
+		if (inputs.length === 0) return { ok: false, status: "error", message: "hire needs at least one member", members: [] };
 		const existing = this.host.pendingHireBlock();
 		if (existing) return { ok: false, status: "error", message: existing, members: [] };
 
@@ -1325,7 +1347,7 @@ export class RosterController {
 			const decision = await prompt(request, dialog.signal);
 			if (decision === undefined || dialog.signal.aborted || this.host.closing) return undefined;
 			if (decision) return await this.approveHire(request.id, options);
-			const rejected = this.rejectHire("用户拒绝", request.id);
+			const rejected = this.rejectHire("user rejected", request.id);
 			return { ...rejected, ok: false, status: rejected.ok ? "rejected" : "error", requestId: request.id, members: [] };
 		} finally {
 			this.host.approvalDialog = undefined;
@@ -1335,43 +1357,43 @@ export class RosterController {
 	private managedHireBlock(applicant: HireApplicant, members: HireRequestMember[]): string | undefined {
 		const member = this.host.team.members[applicant.name];
 		if (!member || member.name === "boss" || (member.generation ?? 1) !== applicant.generation) {
-			return "拒绝：原申请人已离岗或身份已变";
+			return "Rejected: the original applicant has left or changed identity";
 		}
 		const verdict = authorize(this.host.team, { from: member.name, action: "hire", department: applicant.department });
-		if (!verdict.ok) return verdict.reason ?? "拒绝：原申请人无招聘权限";
+		if (!verdict.ok) return verdict.reason ?? "Rejected: the original applicant has no hiring permission";
 		for (const entry of members) {
 			const targetDept = (entry.department ?? "").trim();
 			const parentDept = (entry.parentDepartment ?? "").trim();
 			if (targetDept === applicant.department) {
 				if (parentDept) {
-					return `拒绝：本部门「${applicant.department}」直属招人不能指定 parentDepartment`;
+					return `Rejected: direct hiring in department "${applicant.department}" cannot specify parentDepartment`;
 				}
 				if (!isStaffRole(entry.role)) {
-					return "拒绝：现任主管只能为本部门招聘 worker、reviewer 或 planner";
+					return "Rejected: an incumbent manager can only hire worker, reviewer or planner for its own department";
 				}
 				continue;
 			}
 			if (!targetDept) {
-				return `拒绝：现任主管只能为本部门「${applicant.department}」或直属子部门招人`;
+				return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments`;
 			}
 			const existingSub = departmentBy(this.host.team, targetDept);
 			if (existingSub) {
 				if ((existingSub.parent ?? "") !== applicant.department) {
-					return `拒绝：现任主管只能为本部门「${applicant.department}」或直属子部门招人（「${targetDept}」不属于你的直属子部门）`;
+					return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments ("${targetDept}" is not your direct sub-department)`;
 				}
 				if (parentDept && parentDept !== applicant.department) {
-					return `拒绝：直属子部门「${targetDept}」的上级必须为「${applicant.department}」`;
+					return `Rejected: direct sub-department "${targetDept}" must have "${applicant.department}" as its parent`;
 				}
 				if (!isStaffRole(entry.role) && entry.role !== "manager") {
-					return "拒绝：子部门仅允许招聘 manager、worker、reviewer 或 planner";
+					return "Rejected: sub-departments can only hire manager, worker, reviewer or planner";
 				}
 				continue;
 			}
 			if (parentDept !== applicant.department) {
-				return `拒绝：现任主管新建子部门「${targetDept}」必须挂在本部门「${applicant.department}」下`;
+				return `Rejected: a sub-department "${targetDept}" created by an incumbent manager must hang under its own department "${applicant.department}"`;
 			}
 			if (!isStaffRole(entry.role) && entry.role !== "manager") {
-				return "拒绝：子部门仅允许招聘 manager、worker、reviewer 或 planner";
+				return "Rejected: sub-departments can only hire manager, worker, reviewer or planner";
 			}
 		}
 		return undefined;
@@ -1407,7 +1429,7 @@ export class RosterController {
 				this.host.reload();
 				const request = this.pendingApproval();
 				if (!request || (requestId && request.id !== requestId)) {
-					return { ok: false, status: "error", message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。", members: [] };
+					return { ok: false, status: "error", message: "This hire request is no longer pending; use /steward status to check the latest state.", members: [] };
 				}
 				applicant = request.applicant;
 				const permission = request.applicant && this.managedHireBlock(request.applicant, request.members);
@@ -1422,16 +1444,16 @@ export class RosterController {
 		return this.publishHireResult(result, applicant, options);
 	}
 
-	rejectHire(note = "用户拒绝", requestId?: string): { ok: boolean; message: string } {
+	rejectHire(note = "user rejected", requestId?: string): { ok: boolean; message: string } {
 		let result: { ok: boolean; message: string };
 		try {
 			result = withStateLock(this.host.paths, () => {
 				const request = this.pendingApproval();
 				if (!request || (requestId && request.id !== requestId)) {
-					return { ok: false, message: "这份雇佣申请已不再待批，请用 /steward status 查看最新状态。" };
+					return { ok: false, message: "This hire request is no longer pending; use /steward status to check the latest state." };
 				}
 				this.rejectRequest(request, note, "user");
-				return { ok: true, message: `已拒绝 ${request.id}：${note}。本批成员未入册。` };
+				return { ok: true, message: `Rejected ${request.id}: ${note}. No members from this batch were added.` };
 			});
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
@@ -1448,7 +1470,7 @@ export class RosterController {
 		const rejected: HireRequest = { ...request, status: "rejected", decidedAt: Date.now(), decidedBy, note };
 		saveApproval(this.host.paths, rejected);
 		this.host.approval = rejected;
-		return { ok: false, status: "rejected", requestId: request.id, message: `申请 ${request.id} 未通过：${note}`, members: [] };
+		return { ok: false, status: "rejected", requestId: request.id, message: `Request ${request.id} was not approved: ${note}`, members: [] };
 	}
 
 	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
@@ -1494,8 +1516,7 @@ export class RosterController {
 			}
 		}
 		const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
-		// 模型可见回执（hire 的 message）必须英文：`departmentLabel` 缺省是 zh，这里显式传 "en"。
-		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
+		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" })))];
 		const targetSummary = deptLabels.join(" / ");
 		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
 		const result: HireResult = {
@@ -1536,7 +1557,7 @@ export class RosterController {
 		} else {
 			const sourceMember = team.members[cloneFrom];
 			if (!sourceMember) {
-				return `[克隆提示] ${member.codename}(${member.name}) 的克隆源 ${cloneFrom} 已离岗，已按全新空白会话创建。`;
+				return `[clone hint] Clone source ${cloneFrom} of ${member.codename}(${member.name}) has left; created as a fresh blank session.`;
 			}
 			sourceEntries = parseSessionJsonlEntries(sourceMember.sessionFile);
 			parentSession = sourceMember.sessionFile;
@@ -1557,19 +1578,19 @@ export class RosterController {
 				inlineTokenLimit: this.host.config.cloneInlineTokenLimit,
 			});
 			if (knowledge.empty) {
-				return `[克隆提示] ${member.codename}(${member.name})：源 ${sourceLabel} 暂无可继承的只读调研记录，已按全新会话创建。`;
+				return `[clone hint] ${member.codename}(${member.name}): source ${sourceLabel} has no inherit-able read-only research yet; created as a fresh session.`;
 			}
 			writeCloneSeedSessionFile(member.sessionFile, this.host.cwd, parentSession, knowledge, meta);
 			const summaryParts: string[] = [];
-			if (knowledge.readCount > 0) summaryParts.push(`${knowledge.readCount} 条只读记录`);
-			if (knowledge.conclusionCount > 0) summaryParts.push(`${knowledge.conclusionCount} 条近期结论`);
-			if (summaryParts.length === 0) summaryParts.push("上游继承知识");
+			if (knowledge.readCount > 0) summaryParts.push(`${knowledge.readCount} read-only record(s)`);
+			if (knowledge.conclusionCount > 0) summaryParts.push(`${knowledge.conclusionCount} recent conclusion(s)`);
+			if (summaryParts.length === 0) summaryParts.push("inherited knowledge");
 			if (knowledge.needsCompaction) {
-				return `[克隆继承] ${member.codename}(${member.name}) 已从 ${sourceLabel} 蒸馏知识（${summaryParts.join(" + ")}，约 ${knowledge.estimatedTokens} tokens > 50k，首次启动时将由其自身模型经 Pi 压缩）。`;
+				return `[clone inherit] ${member.codename}(${member.name}) distilled knowledge from ${sourceLabel} (${summaryParts.join(" + ")}, ~${knowledge.estimatedTokens} tokens > 50k; compressed by its own model via Pi on first start).`;
 			}
-			return `[克隆继承] ${member.codename}(${member.name}) 已从 ${sourceLabel} 继承知识（${summaryParts.join(" + ")}，约 ${knowledge.estimatedTokens} tokens）。`;
+			return `[clone inherit] ${member.codename}(${member.name}) inherited knowledge from ${sourceLabel} (${summaryParts.join(" + ")}, ~${knowledge.estimatedTokens} tokens).`;
 		} catch (error) {
-			return `[克隆告警] ${member.codename}(${member.name}) 克隆知识写入失败，已降级为空白会话：${(error as Error).message}`;
+			return `[clone warning] Failed to write cloned knowledge for ${member.codename}(${member.name}); degraded to a blank session: ${(error as Error).message}`;
 		}
 	}
 
@@ -1611,7 +1632,7 @@ export class RosterController {
 					if (actor === "boss" && maxDepth >= 1) {
 						result = {
 							...result,
-							message: `${result.message}\n[组织建议] 你当前直属成员已达 ${directCount} 人（≥${remindThreshold}），建议按职能用 dept({ action: "create", name, manager, members }) 划分部门（或后续直接用 hire({ departments: [...] }) 按部门建制），再由各部长统筹本部门工作。`,
+							message: `${result.message}\n[org suggestion] You now have ${directCount} direct members (≥${remindThreshold}); consider splitting departments by function via dept({ action: "create", name, manager, members }) (or hiring by department directly via hire({ departments: [...] })), letting each manager coordinate its own department.`,
 						};
 					} else if (actor !== "boss") {
 						const actorMember = this.host.team.members[actor];
@@ -1619,7 +1640,7 @@ export class RosterController {
 						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
 							result = {
 								...result,
-								message: `${result.message}\n[组织建议] 你当前直属下属已达 ${directCount} 人（≥${remindThreshold}），可在「${actorDept}」下用 dept({ action: "create", name, manager, members }) 划分子部门（或后续用 hire({ departments: [...] }) 直接建子部门）以降低管理跨度。`,
+								message: `${result.message}\n[org suggestion] You now have ${directCount} direct reports (≥${remindThreshold}); within "${actorDept}" you can split sub-departments via dept({ action: "create", name, manager, members }) (or create sub-departments directly with hire({ departments: [...] })) to reduce your span of control.`,
 							};
 						}
 					}
@@ -1639,22 +1660,22 @@ export class RosterController {
 	 */
 	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number, remindThreshold: number): void {
 		if (this.host.stopped || this.host.closing) return;
-		const thresholdLabel = remindThreshold >= 2 ? `超过 ${remindThreshold - 1} 人` : "达到 1 人";
+		const thresholdLabel = remindThreshold >= 2 ? `more than ${remindThreshold - 1} member(s)` : "reached 1 member";
 		if (actor === "boss") {
 			if (maxDepth < 1) return;
 			const unassignedDirect = membersOf(this.host.team, "");
 			if (unassignedDirect.length === 0) return;
-			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
+			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 			const prompt =
-				`[组织跨度提醒] 本次 hire 后你的直属下属已${thresholdLabel}（共 ${directCount} 人，其中未划入部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
-				`请立即考虑将已有成员按常驻职能划分部门（使用 dept({ action: "create", name, manager, members }) 建部并任命部长，或用 dept({ action: "move", ... }) 归并至已有部门，禁用代码模块名作部门名）：` +
-				`最好将全部成员纳入对应部门统一管理，如非有必要才保留部分直属下属。`;
+				`[span reminder] After this hire your direct reports ${thresholdLabel} (${directCount} in total; ${unassignedDirect.length} not assigned to any department: ${directList}).` +
+				`Consider grouping members into departments by permanent function now (use dept({ action: "create", name, manager, members }) to create a department and appoint a manager, or dept({ action: "move", ... }) to consolidate into existing departments; do not use code module names as department names):` +
+				`Preferably bring all members into their departments; keep direct reports only when truly necessary.`;
 			this.host.emitViz({
 				kind: "message",
 				from: "system",
 				to: "boss",
 				messageKind: "system",
-				summary: `直属下属${thresholdLabel}（${directCount} 人），提醒划分部门`,
+				summary: `Direct reports ${thresholdLabel} (${directCount}); suggest department split`,
 			});
 			this.host.deliverBossDirect(messageFrom("steward", prompt), true);
 			return;
@@ -1665,18 +1686,18 @@ export class RosterController {
 		if (this.host.stoppingMembers.has(actor) || this.host.pausedTarget(actor)) return;
 		const unassignedDirect = membersOf(this.host.team, actorDept).filter((m) => m.name !== actor);
 		if (unassignedDirect.length === 0) return;
-		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join("、");
+		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 		const prompt =
-			`[组织跨度提醒] 本次 hire 后你在「${actorDept}」的直属下属已${thresholdLabel}（共 ${directCount} 人，其中未划入子部门的直属成员 ${unassignedDirect.length} 人：${directList}）。` +
-			`请立即考虑将已有成员按职能划分子部门（使用 dept({ action: "create", name, manager, members }) 建子部门并任命子部长，或用 dept({ action: "move", ... }) 归并至已有子部门）：` +
-			`最好将全部成员纳入对应子部门统一管理，如非有必要才保留部分直属下属。`;
+			`[span reminder] After this hire your direct reports in "${actorDept}" ${thresholdLabel} (${directCount} in total; ${unassignedDirect.length} not assigned to sub-departments: ${directList}).` +
+			`Consider splitting sub-departments by function now (use dept({ action: "create", name, manager, members }) to create a sub-department and appoint a sub-manager, or dept({ action: "move", ... }) to consolidate into existing sub-departments):` +
+			`Preferably bring all members into their sub-departments; keep direct reports only when truly necessary.`;
 		this.host.emitViz({
 			kind: "message",
 			from: "system",
 			to: actor,
 			messageKind: "system",
 			department: actorDept,
-			summary: `「${actorDept}」直属下属${thresholdLabel}（${directCount} 人），提醒划分子部门`,
+			summary: `Direct reports of "${actorDept}" ${thresholdLabel} (${directCount}); suggest sub-department split`,
 		});
 		void this.host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
 	}
@@ -1723,8 +1744,8 @@ export class RosterController {
 			reports,
 			summary:
 				reason === "suspend"
-					? `部门解散，${member.codename} 随部门一起暂离。`
-					: `${member.codename} 被解雇（暂离），${Math.round((deadline - firedAt) / 60000)} 分钟内可召回。`,
+					? `Department dissolved; ${member.codename} left along with the department.`
+					: `${member.codename} was fired (temporary leave); can be recalled within ${Math.round((deadline - firedAt) / 60000)} min.`,
 		};
 		return file;
 	}
@@ -1876,7 +1897,7 @@ export class RosterController {
 	}
 
 	/** 停活/暂离/解散后在主状态锁之外追加任务历史，避免 `task-history.sqlite` 自旋阻塞 `state.sqlite`。 */
-	private flushStoppedTaskHistory(removed: readonly UnifiedTaskRecord[], reason = "已停止"): void {
+	private flushStoppedTaskHistory(removed: readonly UnifiedTaskRecord[], reason = "stopped"): void {
 		if (this.host.closing || removed.length === 0) return;
 		const now = Date.now();
 		const seen = new Set<string>();
@@ -1888,7 +1909,7 @@ export class RosterController {
 					rec.assigner === "boss"
 						? "boss"
 						: rec.assigner === "user"
-							? "用户"
+							? "user"
 							: this.host.team.members[rec.assigner]
 								? this.host.codenameOf(rec.assigner)
 								: rec.assignerLabel || rec.assigner;
@@ -1980,18 +2001,18 @@ export class RosterController {
 					if (this.host.stopped) return;
 					await this.host.releaseWorktree(name);
 					const state = this.host.tracker.get(name)?.state;
-					if (state === "running" || state === "stuck" || state === "waiting") this.host.tracker.finish(name, "已停止", true);
+					if (state === "running" || state === "stuck" || state === "waiting") this.host.tracker.finish(name, "stopped", true);
 					await this.host.syncMemberContext(name, true).catch(() => {});
 				}));
-				if (this.host.stopped) throw new Error("steward 已关闭");
+				if (this.host.stopped) throw new Error("steward is closed");
 				const failures = results.flatMap((result, index) => result.status === "rejected"
 					? [`${names[index]}：${(result.reason as Error).message}`] : []);
-				if (failures.length) throw new Error(`未能确认停活：${failures.join("、")}`);
+				if (failures.length) throw new Error(`Could not confirm all stopped: ${failures.join(", ")}`);
 				const team = this.host.reload();
 				for (const snapshot of snapshots) {
 					const member = team.members[snapshot.name];
 					if (!member || member.generation !== snapshot.generation || member.department !== snapshot.department || member.role !== snapshot.role) {
-						throw new Error(`${snapshot.name} 的花名册已变化，请重新确认成员名单`);
+						throw new Error(`Roster changed for ${snapshot.name}; please re-confirm the member list`);
 					}
 				}
 				// 账本清理是**不可逆**的（tasks.json / assigned 账本删了就补不回来），所以它不能在这里做：
@@ -2044,13 +2065,13 @@ export class RosterController {
 		const selected = all ? undefined : this.host.memberTarget(target, "stop");
 		if (selected && "message" in selected) return { ok: false, message: selected.message };
 		const names = selected ? [selected.member.name] : Object.keys(this.host.team.members).filter((name) => name !== "boss");
-		if (!names.length) return { ok: true, message: "没有成员任务可停止" };
-		const who = selected ? selected.member.codename : "全体成员";
+		if (!names.length) return { ok: true, message: "no member tasks to stop" };
+		const who = selected ? selected.member.codename : "all members";
 		return this.stopMemberWork(names, (stopped, assigned, targets) => {
 			// `/steward stop` 的既有语义：真停机，成员仍在册，所以删完账本后什么都不用再提交。
 			const removed = this.clearStoppedLedger(stopped, assigned);
-			this.flushStoppedTaskHistory(removed, "任务已手动停止");
-			return { ok: true, message: `已停止${who}的工作（取消 ${stopped.size} 条任务）`, targets };
+			this.flushStoppedTaskHistory(removed, "task stopped manually");
+			return { ok: true, message: `Stopped work of ${who} (cancelled ${stopped.size} task(s))`, targets };
 		})
 			.catch((error: Error) => ({ ok: false, message: error.message }));
 	}
@@ -2061,7 +2082,7 @@ export class RosterController {
 		const selected = all ? undefined : this.host.memberTarget(target, "compact");
 		if (selected && "message" in selected) return { ok: false, message: selected.message };
 		const names = selected ? [selected.member.name] : Object.keys(this.host.team.members).filter((name) => name !== "boss");
-		if (!names.length) return { ok: true, message: "团队为空，没有可压缩的成员会话" };
+		if (!names.length) return { ok: true, message: "team is empty; no member sessions to compress" };
 
 		const results: string[] = [];
 		let failures = 0;
@@ -2070,17 +2091,17 @@ export class RosterController {
 			const state = this.host.tracker.get(name)?.state;
 			if (state === "running" || state === "waiting" || state === "stuck") {
 				failures += 1;
-				results.push(`${who}：正在 ${state}，请等完工或先 /steward stop ${name}`);
+				results.push(`${who}: currently ${state}; wait for completion or run /steward stop ${name} first`);
 				continue;
 			}
 			try {
 				const out = await this.host.pool.compact(name, instructions);
 				this.host.memberSnapshots.delete(name);
-				const before = typeof out.tokensBefore === "number" ? `（压缩前 ${out.tokensBefore} tok）` : "";
-				results.push(`${who}：已压缩${before}`);
+				const before = typeof out.tokensBefore === "number" ? ` (before ${out.tokensBefore} tok)` : "";
+				results.push(`${who}: compressed${before}`);
 			} catch (error) {
 				failures += 1;
-				results.push(`${who}：压缩失败（${(error as Error).message}）`);
+				results.push(`${who}: compression failed (${(error as Error).message})`);
 			}
 		}
 		return { ok: failures === 0, message: results.join("\n") };
@@ -2093,7 +2114,7 @@ export class RosterController {
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		this.host.reload();
-		if (names.length === 0) return { ok: false, message: "fire 需要至少一个名字" };
+		if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
 		const unique = [...new Set([...new Set(names)].map((raw) => locate(this.host.team, raw)?.name ?? raw))];
 		for (const name of unique) {
 			assertSafeName(name, "member name");
@@ -2114,11 +2135,11 @@ export class RosterController {
 						assigner === "boss"
 							? "boss"
 							: assigner === "user"
-								? "用户"
+								? "user"
 								: this.host.team.members[assigner]
 									? this.host.codenameOf(assigner)
 									: task.assignerLabel || assigner;
-					conflicts.push(`- ${this.host.codenameOf(name)}(${name})：${task.taskId}（状态 ${task.state}，派活人 ${assignerLabel}）`);
+					conflicts.push(`- ${this.host.codenameOf(name)}(${name}): ${task.taskId} (state ${task.state}, assigner ${assignerLabel})`);
 				}
 				for (const task of readTasks(this.host.paths)) {
 					if (task.target !== name || seen.has(task.taskId)) continue;
@@ -2129,17 +2150,17 @@ export class RosterController {
 						assigner === "boss"
 							? "boss"
 							: assigner === "user"
-								? "用户"
+								? "user"
 								: this.host.team.members[assigner]
 									? this.host.codenameOf(assigner)
 									: assigner;
-					conflicts.push(`- ${this.host.codenameOf(name)}(${name})：${task.taskId}（状态 active，派活人 ${assignerLabel}）`);
+					conflicts.push(`- ${this.host.codenameOf(name)}(${name}): ${task.taskId} (state active, assigner ${assignerLabel})`);
 				}
 			}
 			if (conflicts.length > 0) {
 				return {
 					ok: false,
-					message: `拒绝暂离：以下成员名下仍有非你派出的未结工单，不能由你直接解雇：\n${conflicts.join("\n")}\n请等待相关工单结清，或联系对应派活人 / boss 处理。`,
+					message: `Temporary leave rejected: the following members still hold open tasks not dispatched by you and cannot be fired directly:\n${conflicts.join("\n")}\nWait for those tasks to settle, or contact the respective assigner / boss.`,
 				};
 			}
 		}
@@ -2165,7 +2186,7 @@ export class RosterController {
 				for (const target of generations) {
 					const live = disk.members[target.name];
 					if (!live || (live.generation ?? 1) !== target.generation) {
-						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次暂离未执行`);
+						throw new Error(`Roster changed: ${target.name} is now a different generation; temporary leave was not executed`);
 					}
 				}
 				// 不可逆的账本清理不在这里：见下面的 afterSave（锁内、`saveTeamNow` 之后）。
@@ -2178,14 +2199,14 @@ export class RosterController {
 				// 锁内、`saveTeamNow` 之后：花名册已定稿才动账本。删账本不可逆，早一步都可能删掉别人的活。
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
-			this.flushStoppedTaskHistory(removedStopped, "成员暂离，任务停止");
+			this.flushStoppedTaskHistory(removedStopped, "member on temporary leave; task stopped");
 			const archived = this.flushArchives(archives);
 			const postCommitWarnings: string[] = [];
 			for (const dept of vacated) {
 				try {
 					vacateDepartment(this.host.paths, dept.name, dept.manager);
 				} catch (error) {
-					postCommitWarnings.push(`交接簿登记「${dept.name}」空缺失败：${(error as Error).message}`);
+					postCommitWarnings.push(`failed to register vacancy of "${dept.name}" in the handover book: ${(error as Error).message}`);
 				}
 			}
 			rebindNames = this.changedBindingNames(
@@ -2214,18 +2235,18 @@ export class RosterController {
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();
-			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
 			// 回交身份给调用方去摘暂停快照：调用方不能自己 `locate` 猜 —— 这里用的是 `reload()` 之后、
 			// 停活前那份花名册上真正下手的几位，两次定位在代号改派窗口里会分叉。
 			return {
 				ok: true,
 				targets,
 				message: [
-					`已暂离 ${list}（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
-					`归档：${archived.map((entry) => entry.path).join("、")}`,
-					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可以召回：${fired.map((member) => `/steward recall ${member.name}`).join("、")}；逾期自动离职。`,
+					`Put ${list} on temporary leave (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+					`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
+					`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/steward recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
 					// 花名册已落盘、账本清理或交接簿登记失败：必须让 boss 看见「人已暂离但善后有告警」，不能谎报失败或跳过内存清理。
-					...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+					...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 					...postCommitWarnings.map((w) => `⚠ ${w}`),
 				].join("\n"),
 			};
@@ -2263,9 +2284,9 @@ export class RosterController {
 			return undefined;
 		}
 		const dependentNote = dependents.length > 0
-			? `；仍有 ${dependents.length} 个下级工作树以它为基线（${dependents.map((entry) => entry.taskId).join("、")}），需先合入或丢弃这些下级`
+			? `; ${dependents.length} child worktree(s) still use it as baseline (${dependents.map((entry) => entry.taskId).join(", ")}); merge or drop them first`
 			: "";
-		return `「${department}」的部门主分支工作树 ${record.taskId}（分支 ${record.branch}，目录 ${record.path}）已原样保留，解散不会自动合并或删除${dependentNote}；请由 boss 用 worktree show 核对后 merge 或 drop。`;
+		return `Department main-branch worktree ${record.taskId} of "${department}" (branch ${record.branch}, dir ${record.path}) is kept as is; dissolving does not auto-merge or delete it${dependentNote}; boss should verify with worktree show, then merge or drop.`;
 	}
 
 	/**
@@ -2276,27 +2297,27 @@ export class RosterController {
 	async dissolveEmptyDepartment(
 		rawDepartment: string,
 		options: { actor?: string } = {},
-	): Promise<{ ok: boolean; message: string; department?: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string; department?: string }> {
 		this.host.reload();
 		const wanted = rawDepartment.trim();
 		if (!wanted) {
-			return { ok: false, message: "dept dissolve 需要提供目标部门名 department" };
+			return { ok: false, message: "dept dissolve needs the target department name" };
 		}
 		const actor = options.actor ?? "boss";
 		const snapDept = departmentBy(this.host.team, wanted);
 		if (!snapDept) {
-			return { ok: false, message: `没有部门「${wanted}」` };
+			return { ok: false, message: `No department "${wanted}"` };
 		}
 		const department = snapDept.name;
 		if (actor !== "boss") {
 			const verdict = authorize(this.host.team, { from: actor, action: "dept", department });
 			if (!verdict.ok) {
-				return { ok: false, message: verdict.reason ?? "没有部门解散权限" };
+				return { ok: false, message: verdict.reason ?? "no permission to dissolve departments" };
 			}
 			const actorMember = this.host.team.members[actor];
 			const actorDept = actorMember ? departmentOf(actorMember) : "";
 			if (!actorDept || department === actorDept) {
-				return { ok: false, message: `拒绝解散：不能解散你自己所在的部门「${department}」` };
+				return { ok: false, message: `Dissolve rejected: cannot dissolve your own department "${department}"` };
 			}
 		}
 
@@ -2305,26 +2326,26 @@ export class RosterController {
 			const who = snapMembers.map((m) => `${m.codename}(${m.name})`).join("、");
 			return {
 				ok: false,
-				message: `拒绝解散：部门「${department}」当前仍有 ${snapMembers.length} 名在岗成员（${who}）。dept dissolve 仅允许解散空壳部门；请先用 dept({ action: "move", ... }) 将成员调出（或用 fire 暂离），如需连人整部门暂离请由用户执行 /steward dept suspend ${department}。`,
+				message: `Dissolve rejected: department "${department}" still has ${snapMembers.length} active member(s) (${who}). dept dissolve only allows dissolving empty shells; move members out first with dept({ action: "move", ... }) (or put them on temporary leave with fire); to put the whole department on leave, use /steward dept suspend ${department}.`,
 			};
 		}
 		const snapChildren = childDepartments(this.host.team, department);
 		if (snapChildren.length > 0) {
 			return {
 				ok: false,
-				message: `拒绝解散：部门「${department}」下仍有 ${snapChildren.length} 个下属子部门（${snapChildren.map((c) => c.name).join("、")}），请先解散或处理下属子部门。`,
+				message: `Dissolve rejected: department "${department}" still has ${snapChildren.length} sub-department(s) (${snapChildren.map((c) => c.name).join(", ")}); dissolve or handle them first.`,
 			};
 		}
 		let snapBacklogCount = 0;
 		try {
 			snapBacklogCount = readHandover(this.host.paths, department).length;
 		} catch (error) {
-			return { ok: false, message: `拒绝解散：无法读取「${department}」的交接簿（${(error as Error).message}）` };
+			return { ok: false, message: `Dissolve rejected: cannot read the handover book of "${department}" (${(error as Error).message})` };
 		}
 		if (snapBacklogCount > 0) {
 			return {
 				ok: false,
-				message: `拒绝解散：部门「${department}」在 handover.json 中仍有 ${snapBacklogCount} 条未投递交接消息，请先用 dept({ action: "lead", department: "${department}", manager }) 补任部长处理后再解散。`,
+				message: `Dissolve rejected: department "${department}" still has ${snapBacklogCount} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
 			};
 		}
 
@@ -2337,21 +2358,21 @@ export class RosterController {
 			if (dependents.length > 0) {
 				return {
 					ok: false,
-					message: `拒绝解散：部门「${department}」主分支工作树 ${deptWt.taskId} 仍有 ${dependents.length} 个下级工作树依赖（${dependents.map((d) => d.taskId).join("、")}），请先合入或丢弃下级工作树。`,
+					message: `Dissolve rejected: main-branch worktree ${deptWt.taskId} of "${department}" still has ${dependents.length} child worktree(s) (${dependents.map((d) => d.taskId).join(", ")}); merge or drop them first.`,
 				};
 			}
 			const validity = inspectWorktreeValidity(deptWt);
 			if (validity.valid) {
 				return {
 					ok: false,
-					message: `拒绝解散：部门「${department}」主分支工作树 ${deptWt.taskId}（${deptWt.branch}）仍有未合入内容（${validity.reason}）。请先用 worktree show 核对并执行 worktree merge 或 drop 后再解散。`,
+					message: `Dissolve rejected: main-branch worktree ${deptWt.taskId} (${deptWt.branch}) of "${department}" still has unmerged content (${validity.reason}). Verify with worktree show and run worktree merge or drop before dissolving.`,
 				};
 			}
 			const dropped = await this.host.settleWorktree(deptWt.taskId, "drop");
 			if (!dropped.ok) {
 				return {
 					ok: false,
-					message: `拒绝解散：自动清理空部门工作树 ${deptWt.taskId} 失败：${dropped.message}`,
+					message: `Dissolve rejected: failed to auto-clean the empty-department worktree ${deptWt.taskId}: ${dropped.message}`,
 				};
 			}
 			cleanedWorktreeId = deptWt.taskId;
@@ -2361,27 +2382,27 @@ export class RosterController {
 			this.commitRosterChange((disk) => {
 				const target = departmentBy(disk, department);
 				if (!target) {
-					throw new Error(`没有部门「${department}」`);
+					throw new Error(`No department "${department}"`);
 				}
 				if (actor !== "boss") {
 					const verdict = authorize(disk, { from: actor, action: "dept", department: target.name });
-					if (!verdict.ok) throw new Error(verdict.reason ?? "没有部门解散权限");
+					if (!verdict.ok) throw new Error(verdict.reason ?? "no permission to dissolve departments");
 					const actorMember = disk.members[actor];
 					const actorDept = actorMember ? departmentOf(actorMember) : "";
 					if (!actorDept || target.name === actorDept) {
-						throw new Error(`拒绝解散：不能解散你自己所在的部门「${target.name}」`);
+						throw new Error(`Dissolve rejected: cannot dissolve your own department "${target.name}"`);
 					}
 				}
 				const liveMembers = membersOf(disk, target.name);
 				if (liveMembers.length > 0) {
-					throw new Error(`拒绝解散：部门「${target.name}」刚刚调入在岗成员（${liveMembers.map((m) => m.codename).join("、")}），已中止解散`);
+					throw new Error(`Dissolve rejected: department "${target.name}" just received active members (${liveMembers.map((m) => m.codename).join(", ")}); dissolve aborted`);
 				}
 				const liveChildren = childDepartments(disk, target.name);
 				if (liveChildren.length > 0) {
-					throw new Error(`拒绝解散：部门「${target.name}」下仍有子部门（${liveChildren.map((c) => c.name).join("、")}）`);
+					throw new Error(`Dissolve rejected: department "${target.name}" still has sub-departments (${liveChildren.map((c) => c.name).join(", ")})`);
 				}
 				if (readHandover(this.host.paths, target.name).length > 0) {
-					throw new Error(`拒绝解散：部门「${target.name}」存在未投递交接消息，请先补任部长处理`);
+					throw new Error(`Dissolve rejected: department "${target.name}" has undelivered handover messages; appoint a manager to handle them first`);
 				}
 				dissolveDepartment(disk, target.name);
 			});
@@ -2394,24 +2415,28 @@ export class RosterController {
 		if (actor !== "boss") this.host.markBossExternalStateChange();
 		this.host.broadcastMemberContexts(false);
 		this.host.onChange();
-		const wtSuffix = cleanedWorktreeId ? `（并已自动清理空部门工作树 ${cleanedWorktreeId}）` : "";
+		const wtSuffix = cleanedWorktreeId ? ` (and auto-cleaned the empty-department worktree ${cleanedWorktreeId})` : "";
+		const zhWtSuffix = cleanedWorktreeId ? `（并已自动清理空部门工作树 ${cleanedWorktreeId}）` : "";
 		return {
 			ok: true,
 			department,
-			message: `已解散空部门「${department}」${wtSuffix}。`,
+			message: `Dissolved empty department "${department}"${wtSuffix}.`,
+			messageZh: `已解散空部门「${department}」${zhWtSuffix}。`,
 		};
 	}
 
 	async suspendDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
+		/** 迁移前中文回执原文（仅供 CLI 人类可见面；模型侧经 `stripMessageZh` 剥离）。 */
+		messageZh?: string;
 		archive?: string;
 		/** 成功时带上**本次实际被摘出花名册**的那几位（`name` + 停活前那一刻的代次）；失败时没有。 */
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		this.host.reload();
 		const dept = this.host.team.departments.find((d) => d.name === department);
-		if (!dept) return { ok: false, message: `没有部门「${department}」` };
+		if (!dept) return { ok: false, message: `No department "${department}"` };
 		const names = membersOf(this.host.team, department).map((member) => member.name);
 		if (names.length === 0) {
 			// 外面这份「空着」的判断来自 `reload()` 那一刻的快照。并发窗口里别人可能刚把人塞进这个部门、
@@ -2423,10 +2448,10 @@ export class RosterController {
 				this.commitRosterChange((disk) => {
 					beforeBindings = this.teamBindingMap(disk);
 					if (!disk.departments.some((entry) => entry.name === department)) {
-						throw new Error(`没有部门「${department}」，花名册刚刚被并发改动，本次解散未执行`);
+						throw new Error(`No department "${department}"; the roster was just changed concurrently, so this dissolve did not run`);
 					}
 					if (membersOf(disk, department).length !== 0) {
-						throw new Error(`「${department}」的花名册刚刚被并发改动（里面已经有成员），本次解散未执行，请重新确认名单`);
+						throw new Error(`Roster of "${department}" was just changed concurrently (it already has members); this dissolve did not run, please re-confirm the roster`);
 					}
 					promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 					dissolveDepartment(disk, department);
@@ -2439,7 +2464,11 @@ export class RosterController {
 			removeDepartmentBoardSnapshot(this.host.paths, department);
 			this.host.onChange();
 			const worktreeNotice = this.dissolvedWorktreeNotice(department);
-			return { ok: true, message: `已解散空部门「${department}」${worktreeNotice ? `\n⚠ ${worktreeNotice}` : ""}` };
+			return {
+				ok: true,
+				message: `Dissolved empty department "${department}"${worktreeNotice ? `\n⚠ ${worktreeNotice}` : ""}`,
+				messageZh: `已解散空部门「${department}」${worktreeNotice ? `\n⚠ ${worktreeNotice}` : ""}`,
+			};
 		}
 		const firedAt = Date.now();
 		const deadline = firedAt + RECALL_WINDOW_MS;
@@ -2461,12 +2490,12 @@ export class RosterController {
 				beforeBindings = this.teamBindingMap(disk);
 				const current = membersOf(disk, department);
 				if (current.length !== names.length || current.some((member) => !names.includes(member.name))) {
-					throw new Error(`「${department}」的花名册已变化，请重新确认解散名单`);
+					throw new Error(`Roster of "${department}" changed; please re-confirm the dissolve list`);
 				}
 				for (const target of generations) {
 					const live = disk.members[target.name];
 					if (!live || (live.generation ?? 1) !== target.generation) {
-						throw new Error(`花名册已变化：${target.name} 已是别的代次，本次解散未执行`);
+						throw new Error(`Roster changed: ${target.name} is now a different generation; this dissolve did not run`);
 					}
 				}
 				// 同 fire：账本清理在 afterSave 里（锁内、`saveTeamNow` 之后）。
@@ -2478,14 +2507,14 @@ export class RosterController {
 			}, () => {
 				removedStopped = this.clearStoppedLedger(stopped, assigned);
 			});
-			this.flushStoppedTaskHistory(removedStopped, "部门解散，任务停止");
+			this.flushStoppedTaskHistory(removedStopped, "department dissolved; task stopped");
 			const boardRead = readDepartmentBoardResult(this.host.paths, department);
 			const boardContent = boardRead.warning ? "" : boardRead.text;
 			const archive = writeDepartmentArchive(
 				this.host.paths,
 				department,
 				this.flushArchives(archives),
-				note || "部门解散，成员整批暂离",
+				note || "department dissolved; all members on temporary leave",
 				{ board: boardRead.warning ?? boardContent },
 			);
 			if (boardContent.trim()) {
@@ -2506,7 +2535,7 @@ export class RosterController {
 				try {
 					vacateDepartment(this.host.paths, department, manager);
 				} catch (error) {
-					postCommitWarnings.push(`交接簿登记「${department}」空缺失败：${(error as Error).message}`);
+					postCommitWarnings.push(`failed to register vacancy of "${department}" in the handover book: ${(error as Error).message}`);
 				}
 			}
 			for (const member of fired) {
@@ -2523,26 +2552,33 @@ export class RosterController {
 				actor: "boss",
 				actorLabel: "boss",
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-				note: `解散「${department}」`,
+				note: `dissolve "${department}"`,
 			});
 			// 账本清理只在 `clearStoppedLedger` 里做（锁内、花名册提交之后、按快照 identity 精确删）：
 			// 这里若再按 target 名字扫一遍，停活窗口里被改写过的记录会被无条件抹掉（抹掉的还是别人的新活）。
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();
-			const list = fired.map((member) => `${member.codename}(${member.name})`).join("、");
+			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
 			// 同 fire：回交身份给调用方去摘暂停快照。三是「停活前那一份花名册上真正下手的几位」，
 			// 调用方若自己按部门名去 `locate`，两次定位在代号改派窗口里会分叉、摘掉别人的条目。
 			return {
 				ok: true,
 				targets,
 				message: [
-					`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
-					`归档：${archive}`,
-					`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
-					...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+					`Dissolved "${department}"; ${list} put on temporary leave together (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+					`Archived: ${archive}`,
+					`Whole department can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: /steward recall --dept ${department}; otherwise members leave automatically.`,
+					...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 					...postCommitWarnings.map((w) => `⚠ ${w}`),
 				].join("\n"),
+					messageZh: [
+						`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
+						`归档：${archive}`,
+						`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
+						...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
+						...postCommitWarnings.map((w) => `⚠ ${w}`),
+					].join("\n"),
 				archive,
 			};
 		}).catch((error: Error) => ({ ok: false, message: error.message }));
@@ -2571,7 +2607,12 @@ export class RosterController {
 		this.host.markRosterSaved();
 	}
 
-	async recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
+	async recall(target: string, options: { department?: boolean } = {}): Promise<{
+		ok: boolean;
+		message: string;
+		/** 迁移前中文回执原文（仅供 CLI 人类可见面；模型侧经 `stripMessageZh` 剥离）。 */
+		messageZh?: string;
+	}> {
 		this.host.reload();
 		const paths = this.host.paths;
 		const maxTeamSize = this.host.config.maxTeamSize;
@@ -2591,16 +2632,16 @@ export class RosterController {
 				if (wanted.length === 0) {
 					const why =
 						expired.length > 0
-							? `（${expired.map((e) => e.name).join("、")} 的 ${Math.round(RECALL_WINDOW_MS / 60000)} 分钟窗口已过，已自动离职）`
+							? ` (the ${Math.round(RECALL_WINDOW_MS / 60000)} min recall window has passed for ${expired.map((e) => e.name).join(", ")}; they left automatically)`
 							: "";
-					failure = `没有可召回的成员「${target}」${why}`;
+					failure = `No member to recall "${target}"${why}`;
 					// 逾期归档本身是真实变更：这次召回没成功也要落盘（原有行为）。
 					if (expired.length > 0) saveTeamNow(paths, disk);
 					return;
 				}
 				const active = Object.keys(disk.members).length;
 				if (active + wanted.length > maxTeamSize) {
-					failure = `召回会超过在岗硬上限 ${maxTeamSize}（现在 ${active}，要召回 ${wanted.length}）`;
+					failure = `Recall would exceed the hard active limit ${maxTeamSize} (currently ${active}, recalling ${wanted.length})`;
 					if (expired.length > 0) saveTeamNow(paths, disk);
 					return;
 				}
@@ -2660,11 +2701,19 @@ export class RosterController {
 		const direct = restored.filter((m) => !m.department).map((m) => m.codename);
 		const depts = [...new Set(restored.map((m) => m.department).filter(Boolean))] as string[];
 		const hints: string[] = [];
+		const hintsZh: string[] = [];
 		for (const name of depts) {
 			const dept = this.host.team.departments.find((d) => d.name === name);
-			if (dept && !dept.manager) hints.push(`「${name}」还没有部长：/steward dept lead ${name} <成员>`);
+			if (dept && !dept.manager) {
+				hints.push(`"${name}" has no manager yet: /steward dept lead ${name} <member>`);
+				hintsZh.push(`「${name}」还没有部长：/steward dept lead ${name} <成员>`);
+			}
 		}
 		const head =
+			direct.length > 0
+				? `Recalled ${who} (original codename and session; original department not restored, now boss direct)`
+				: `Recalled ${who} (original department, codename and session restored)`;
+		const headZh =
 			direct.length > 0
 				? `已召回 ${who}（原代号、原会话；原部门未恢复，现在直属 boss）`
 				: `已召回 ${who}（恢复原部门、原代号、原会话）`;
@@ -2675,7 +2724,10 @@ export class RosterController {
 			await this.host.reconcileHomeBinding(member.name);
 			const delivered = await this.deliverHandover(dept.name);
 			const summary = this.handoverSummary(dept.name, delivered);
-			if (summary) hints.push(`「${dept.name}」${summary}`);
+			if (summary) {
+				hints.push(`「${dept.name}」${summary}`);
+				hintsZh.push(`「${dept.name}」${summary}`);
+			}
 		}
 		if (restored.length > 0) {
 			const recalledDepartments = [...new Set(restored.map((member) => member.department).filter(Boolean))] as string[];
@@ -2687,6 +2739,6 @@ export class RosterController {
 				),
 			);
 		}
-		return { ok: true, message: [head, ...hints].join("\n") };
+		return { ok: true, message: [head, ...hints].join("\n"), messageZh: [headZh, ...hintsZh].join("\n") };
 	}
 }

@@ -393,7 +393,7 @@ describe("按部门成组 hire 与直属 7 人软提醒", () => {
 				dummyCtx,
 			);
 			expect(crossDept.isError).toBe(true);
-			expect(textOf(crossDept)).toContain("不属于你的直属子部门");
+			expect(textOf(crossDept)).toContain("is not your direct sub-department");
 
 			// L2 子部长（前端部，已达默认 maxDepartmentDepth=2）试图再建三级子部门 → 拒绝
 			const feTool = dispatchFor({ name: "fe_lead", generation: 1 });
