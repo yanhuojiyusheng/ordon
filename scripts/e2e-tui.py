@@ -1,32 +1,32 @@
 #!/usr/bin/env python3
-"""端到端验收：在真 TUI 里跑 `/steward 修复 README 里的错字`，检查闭环。
+"""End-to-end acceptance: run `TASK` (the demo "fix README typo" prompt) in the real TUI and check the full loop.
 
-用法：
-    python3 scripts/e2e-tui.py            # 临时目录里跑，跑完保留现场并打印路径
-    python3 scripts/e2e-tui.py --keep DIR # 在 DIR 下的全新子目录里跑，不碰 DIR 自身文件
-    python3 scripts/e2e-tui.py --selfcheck # 只跑离线确定性探针（不启 tmux/pi，不调用模型）
+Usage:
+    python3 scripts/e2e-tui.py            # run in a temp dir, keep the scene afterwards and print the path
+    python3 scripts/e2e-tui.py --keep DIR # run in a fresh subdirectory of DIR without touching DIR's own files
+    python3 scripts/e2e-tui.py --selfcheck # offline deterministic probes only (no tmux/pi, no model calls)
 
-`STEWARD_E2E_CLEANUP=1`（nightly workflow 用）：只在全部断言通过时清理运行目录；
-失败时保留运行目录原样，并（设了 `STEWARD_E2E_ARTIFACTS` 时）把脱敏后的
-screen.log 与 pi.stderr.log 副本写进该目录，由 workflow 上传。
+`STEWARD_E2E_CLEANUP=1` (used by the nightly workflow): clean the run directory only when every assertion passed;
+on failure the run directory is kept as-is and (when `STEWARD_E2E_ARTIFACTS` is set) redacted copies of
+screen.log and pi.stderr.log are written into that directory for the workflow to upload.
 
-为什么用 tmux 而不是裸 pty：
-  裸 pty 只能拿到「终端写入了什么」，退出模式后重绘的画面会混在历史输出里，
-  分不清某个边框是「现在还在」还是「刚刚被擦掉」。tmux capture-pane 拿的是
-  整个屏幕的当前快照，能真正断言「esc 之后壳没了」。
+Why tmux instead of a bare pty:
+  a bare pty only captures "what the terminal wrote", so repainted frames after leaving the mode blend into the
+  scrollback and a border can no longer be told apart as "still there" or "just erased". tmux capture-pane gives the
+  current snapshot of the whole screen, which really can assert "the shell is gone after esc".
 
-检查项（任一不满足则退出码非 0）：
-  1. 不带 start 也能进模式：编辑器上方出现 `steward · 对话对象 …` / `steward · talking to …` 状态条
-  2. Pi 原生页脚（路径 + token/上下文/模型）始终可见
-  3. 真实审批弹窗出现后才批准，审批终态与 `.pi/steward/team.json` 批次一致
-  4. 成员真的跑过工具（状态条出现过 `N 运行`，N ≥ 1）
-  5. boss 空闲时按 esc：模式退出（壳消失）且进程不退出；boss 忙时按 esc 只中断本轮
-     （src/tui/ui.ts:70-74 的 decideEscape 在 busy 时返回 let-host-handle），
-     故探针先记下按下那一刻状态条右侧是「esc 中断」还是「esc 退出」，再按
-  6. 退出后任务继续跑完：报告 status: done
-  7. 报告以 `[report/done from <codename>]`（历史为 `[reply from …]`）回到 boss 对话（不是内部 name）
-  8. README 演示文件的错字被改掉，且运行目录之外的 README 一个字节没动
-     （不需要模型凭证的判据可单独跑：`python3 scripts/e2e-tui.py --selfcheck`）
+Checks (any failure makes the exit code non-zero):
+  1. entering the mode without a bare `start` works: the `steward · talking to …` status bar appears above the editor
+  2. the native Pi footer (path + token/context/model) stays visible
+  3. the real approval dialog is approved only after it appears, and the approval end state matches the `.pi/steward/team.json` batch
+  4. members really ran tools (the status bar showed `N running`, N >= 1)
+  5. esc while boss is idle leaves the mode (shell disappears) without exiting the process; esc while busy only interrupts this turn
+     (decideEscape at src/tui/ui.ts:70-74 returns let-host-handle while busy),
+     so the probe first records whether the right side of the status bar said "esc interrupt" or "esc exit" at the moment of the press, then presses
+  6. after exit the task runs to completion: the report says status: done
+  7. the report comes back to the boss conversation as `[report/done from <codename>]` (historically `[reply from …]`), not as the internal name
+  8. the typo in the demo README is fixed and the README outside the run directory is unchanged byte for byte
+     (the model-credential-free part can also run alone: `python3 scripts/e2e-tui.py --selfcheck`)
 """
 
 import argparse
@@ -52,7 +52,7 @@ SWITCH_TASK = "用一大段连续的话说明你刚才对 README 做了什么，
 
 
 def strip_ansi(raw: str) -> str:
-    """把 TUI 的转义序列摊平成可读行：光标定位当换行，其余控制序列丢掉。"""
+    """Flatten TUI escape sequences into readable lines: cursor addressing becomes a newline, other control sequences are dropped."""
     s = re.sub(r"\x1b\[[0-9;]*[Hf]", "\n", raw)
     s = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", s)
     s = re.sub(r"\x1b\[[0-9;?<=>]*[a-zA-Z~]", "", s)
@@ -62,12 +62,12 @@ def strip_ansi(raw: str) -> str:
 
 TMUX_SESSION = f"steward-e2e-{uuid.uuid4().hex[:12]}"
 
-# `--keep` 与临时目录共用同一份演示现场：一个带错字的小 README。
+# `--keep` and the temp directory share the same demo scene: a small README containing a typo.
 DEMO_README = "# demo\n\nhelo wrld\n"
 
 
 def seed_workdir(cwd: str) -> tuple[bool, str]:
-    """在全新的运行目录里铺演示 README；已存在则不动。返回 (是否铺过, sha256)。"""
+    """Seed the demo README in a fresh run directory; leave it alone if it already exists. Returns (seeded, sha256)."""
     path = os.path.join(cwd, "README.md")
     if os.path.exists(path):
         return False, file_sha(path)
@@ -77,7 +77,7 @@ def seed_workdir(cwd: str) -> tuple[bool, str]:
 
 
 def file_sha(path: str | None) -> str | None:
-    """文件 sha256；不存在返回 None（用来断言目录外的文件一个字节没动）。"""
+    """sha256 of a file; returns None when it does not exist (used to assert files outside the directory are untouched)."""
     try:
         with open(path, "rb") as fh:
             return hashlib.sha256(fh.read()).hexdigest()
@@ -86,10 +86,10 @@ def file_sha(path: str | None) -> str | None:
 
 
 def pin_language(cwd: str, lang: str = "en") -> str:
-    """把运行目录的项目级配置钉成 `lang`（`.pi/steward/config.json`）。
+    """Pin the run directory's project-level config to `lang` (`.pi/steward/config.json`).
 
-    真实默认是 en（配置不写 `language` ⇒ `DEFAULT_CONFIG.language = "en"`）；
-    脚本显式钉死，判据语言才确定，也不会被机器上的全局 `~/.pi/steward/config.json` 带偏。
+    The real default is en (a config without `language` means `DEFAULT_CONFIG.language = "en"`);
+    the script pins it explicitly so the assertion language is deterministic and cannot be pulled off by a machine-wide `~/.pi/steward/config.json`.
     """
     path = os.path.join(cwd, ".pi/steward/config.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -104,22 +104,22 @@ def pin_language(cwd: str, lang: str = "en") -> str:
 
 
 def isolate_workdir(base: str) -> str:
-    """在 base 下开一个全新子目录跑：模型会改文件，绝不能落在用户目录上。"""
+    """Open a fresh subdirectory under base to run in: the model edits files, so it must never land on the user's directory."""
     cwd = os.path.join(base, f"steward-e2e-{uuid.uuid4().hex[:8]}")
     os.makedirs(cwd)
     pin_language(cwd, E2E_LANG)
     return cwd
 
 
-# SGR 序列（`\x1b[…m`）：`capture()` 用 `tmux capture-pane -p`（无 `-e`）本就不带，
-# 这里只用来抹掉夹具残留的内嵌 reset，避免它把代号与状态词割开。
+# SGR sequences (`\x1b[…m`): `capture()` uses `tmux capture-pane -p` (no `-e`) and never gets them,
+# so this only erases embedded resets left by fixtures that would otherwise split codenames from state words.
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-# ── 界面语言（本脚本唯一语言开关）────────────────────────────────────────
-# `config.json` 不写 language 时真实默认是 **en**（`DEFAULT_CONFIG.language = "en"`）。
-# 脚本在运行目录写项目级 `.pi/steward/config.json` 把语言钉成 `E2E_LANG`（默认 `en`，
-# 与真实默认一致；`--lang zh` 可整轮切回中文判据），判据语言因此确定、不受机器全局配置影响；
-# 同时所有「TUI 人类可见文案」判据都写成 en/zh 双语枚举 —— 两个方向都能判。
+# ── UI language (the only language switch of this script) ───────────────
+# when `config.json` has no language the real default is **en** (`DEFAULT_CONFIG.language = "en"`).
+# The script writes project-level `.pi/steward/config.json` in the run directory to pin the language to `E2E_LANG` (default `en`,
+# matching the real default; `--lang zh` switches the whole run back to the Chinese assertions), so the assertion language is fixed
+# and independent of machine-global config; every "human-visible TUI text" assertion is written as an en/zh dual enum, so both directions can pass.
 E2E_LANG = "en"
 TALKING_TO_LABELS = ("对话对象", "talking to")
 MEMBERS_UNIT = ("人", "members")
@@ -127,48 +127,48 @@ RUNNING_UNIT = ("运行", "running")
 ESC_HINTS = ("esc 中断", "esc interrupt", "esc 退出", "esc exit")
 HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
 APPROVE_HIRE = ("同意雇佣", "Approve hire")
-# cost 视图的 boss 展示代号（`src/tui/cost/render.ts` 的 `BOSS_CODENAME`）：zh 前台 / en front desk。
+# boss codename shown by the cost view (`BOSS_CODENAME` in `src/tui/cost/render.ts`): zh front desk / en front desk.
 BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
 _ALT = lambda labels: "|".join(re.escape(label) for label in labels)  # noqa: E731
 
-# 面板不再常驻成员名单：输入框上方最下面恒为一行状态条
-# zh: `── steward · 对话对象 … · N 人 · M 运行 · 任务 ──── esc 中断 ─`
+# the panel no longer keeps a member roster: the bottom line above the input is always one status bar
+# (en: `── steward · talking to … · N ppl · M running · task ──── esc interrupt ─`)
 # en: `── steward · talking to … · N members · M running · task ──── esc interrupt ─`
-# （boss 有计划或聚焦成员时左端是 `├─`），上面按需挂 boss 计划框或聚焦成员的实时日志。
+# (the left end is `├─` when boss has a plan or a focused member), and the boss plan box or the focused member's live log hangs above it.
 STATUS_BAR_LINE = re.compile(rf"^\s*(?:──|├─) steward · (?:{_ALT(TALKING_TO_LABELS)}) [^\n]*$", re.MULTILINE)
 STATUS_BAR_RUNNING = re.compile(rf"· [1-9]\d* (?:{_ALT(RUNNING_UNIT)})\b")
 STATUS_MEMBERS_COUNT = re.compile(rf"\d+ (?:{_ALT(MEMBERS_UNIT)})")
 STATUS_RUNNING_COUNT = re.compile(rf"\d+ (?:{_ALT(RUNNING_UNIT)})")
-# 旧版常驻名单的成员行（`1. ● 阿岩 · worker · running`）：新面板里**不该**再出现。
+# member rows of the old permanent roster (`1. ● <name> · worker · running`) must **not** appear in the new panel.
 ROW_ICONS = "[●◐!◌×○■?]"
 OLD_ROSTER_ROW = re.compile(
     rf"^\s*\d+\.\s*{ROW_ICONS}\s+\S+.*? · (?:manager|worker|reviewer|planner) · \w+", re.MULTILINE
 )
-# 聚焦块头部：`╭─ ● 阿岩 · worker/docs · running`。
+# focus block header: `╭─ ● <name> · worker/docs · running`.
 FOCUS_HEAD = re.compile(rf"^\s*╭─ {ROW_ICONS} \S+ · ")
 
 
 def status_bar_lines(text: str) -> list[str]:
-    """屏幕上所有状态条行（去掉 SGR 残留）。"""
+    """All status-bar lines on screen (SGR leftovers removed)."""
     return STATUS_BAR_LINE.findall(ANSI_RE.sub("", text))
 
 
 def sees_member_running(text: str) -> bool:
-    """状态条里出现 `· N 运行`（N ≥ 1）才算成员在干活。
+    """A member counts as working only when the status bar shows `· N running` (N >= 1).
 
-    只认以 `── steward · 对话对象|talking to` / `├─ steward · …` 起头的整行：
-    对话正文里提到「1 运行」不会被当成命中。本函数不读盘，纯字符串谓词。
+    Only whole lines starting with `── steward · talking to` / `├─ steward · …` count:
+    a message body mentioning "1 running" is not a hit. This function reads no disk, it is a pure string predicate.
     """
     return any(STATUS_BAR_RUNNING.search(line) for line in status_bar_lines(text))
 
 
 def has_talking_to(text: str) -> bool:
-    """屏幕上是否有状态条（`对话对象` / `talking to` 任一语言）。"""
+    """Whether the screen has a status bar (`talking to` in either language)."""
     return any(label in text for label in TALKING_TO_LABELS)
 
 
 def esc_hint_of(text: str) -> str:
-    """状态条右侧的 esc 提示原文（en/zh 任一）；都没有返回 `（未识别）`。"""
+    """Raw esc hint on the right side of the status bar (either language); returns `(unrecognized)` when neither matches."""
     return next((hint for hint in ESC_HINTS if hint in text), "（未识别）")
 
 
@@ -177,11 +177,11 @@ def tm(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 def capture(screen: str, check: bool = True) -> bool:
-    """把当前屏幕整屏快照写进 screen（不追加，覆盖式取最后一次）。
+    """Write a full-screen snapshot into screen (overwrite, keep only the last capture).
 
-    `check=False` 给「等成员吐字」这种长采样用：pi 可能已经自己退出
-    （进程崩溃或会话结束），那一刻 capture-pane 会返回非 0，
-    以前这会把整个 e2e 抛成 Traceback，真正该报的 FAIL 反而看不到。
+    `check=False` is for long samples such as "wait for members to speak": pi may already have exited on its own
+    (crash or session end), capture-pane then returns non-zero, and that used to turn the whole e2e into a Traceback
+    that hid the FAIL that actually mattered.
     """
     out = tm("capture-pane", "-p", "-t", TMUX_SESSION, check=check)
     if out.returncode != 0:
@@ -209,7 +209,7 @@ def approved_batch(request_id: str, approval: dict, members: dict[str, dict]) ->
 
 
 def hire_dialog_hit(text: str, request_id: str | None) -> bool:
-    """屏幕里是否有雇佣审批框（标题 `雇佣审批 · <id>` / `Hire approval · <id>` + 同意按钮）。"""
+    """Whether the screen shows a hire approval box (title `Hire approval · <id>` plus an approve button)."""
     if not request_id:
         return False
     title_hit = any(f"{label} · {request_id}" in text for label in HIRE_APPROVAL_TITLE)
@@ -218,16 +218,16 @@ def hire_dialog_hit(text: str, request_id: str | None) -> bool:
 
 
 def send_enter() -> None:
-    """审批框出现后发送 Enter：选择器默认停在「同意雇佣」。缺了这一步审批永远停在 pending。"""
-    time.sleep(APPROVAL_ENTER_DELAY)  # 弹框异步挂载，抓屏那一瞬可能只渲染了一半
+    """Send Enter once the approval box appeared: the selector defaults to "approve hire". Without this the approval stays pending forever."""
+    time.sleep(APPROVAL_ENTER_DELAY)  # the dialog mounts asynchronously, at capture time it may be half-rendered
     tm("send-keys", "-t", TMUX_SESSION, "Enter")
 
 
 def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
-    """等首批雇佣审批框 → 钉住根任务标题 → 发 Enter 选「同意雇佣」→ 等审批入册。
+    """Wait for the first hire approval box → pin the root task title → send Enter to pick "approve hire" → wait for the hire to be registered.
 
-    返回的快照带上 `approval`（命中帧）与 `approval_saved`（终态）；
-    没等到框或发了 Enter 仍未入册时带 `hire_wait_timeout` / `approval_timeout`，由 check 判红。
+    The returned snapshot carries `approval` (hit frame) and `approval_saved` (end state);
+    without a box, or without a registered hire after Enter, it carries `hire_wait_timeout` / `approval_timeout` for check to flag.
     """
     out: dict[str, str] = {}
     saw_plan_dialog = False
@@ -253,7 +253,7 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
         return out
     out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
     print("已直接进入首批雇佣审批（无计划确认框）", flush=True)
-    # 根任务标题在审批帧就钉住：结单后根任务归档，事后再读只能拿到归档后的样子。
+    # pin the root task title at the approval frame: the root task is archived after closing, later reads only see the archive.
     out["root_titles"] = json.dumps(boss_root_titles(cwd), ensure_ascii=False)
     send_enter()
     deadline = time.time() + APPROVAL_ADMIT_TIMEOUT
@@ -269,7 +269,7 @@ def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
 
 
 def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int) -> dict[str, str]:
-    """用独立 tmux 会话驱动真 Pi，保存关键屏幕和审批状态。"""
+    """Drive the real Pi through a dedicated tmux session, saving key screens and the approval state."""
     snapshots: dict[str, str] = {}
     command = shlex.join(["pi", "-ne", "-e", REPO, "--session-dir", session_dir])
     stderr = shlex.quote(os.path.join(cwd, "pi.stderr.log"))
@@ -284,17 +284,17 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         "45",
         "-c",
         cwd,
-        # 把 pi 的 stderr 留档：pi 若在切换视图时崩掉，tmux 会话会直接消失，
-        # 那时唯一的证据就是这里（不落档的话只剩一句 capture-pane 失败）。
+        # keep pi's stderr: when pi crashes while switching views the tmux session vanishes and
+        # this file is the only evidence left (otherwise all we get is a failed capture-pane).
         f"{command} 2>{stderr}",
     )
     try:
-        time.sleep(9)  # 等 pi 起来并完成首屏渲染
-        # 关键：不带 start。首词不是子命令就当任务。
+        time.sleep(9)  # wait for pi to boot and finish first-screen rendering
+        # key point: no bare `start`. A non-subcommand first word is treated as a task.
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}，请派一位执行者处理并验收。", "C-m")
 
-        # 新流程（932386f）：立项由 boss 自己 `create_task({ target: "boss" })` 完成，
-        # 没有前置的计划确认框；首批 hire 审批仍是必须人工点头的那一道。
+        # new flow (932386f): boss itself creates the root task via `create_task({ target: "boss" })`,
+        # so there is no upfront plan confirmation dialog; the first hire approval is still the human gate.
         approval_snap = await_hire_approval(cwd, screen)
         snapshots.update(approval_snap)
         if "approval" not in approval_snap:
@@ -311,12 +311,12 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
                 break
 
         snapshots["early"] = snapshots["entered"]
-        # 状态条这一帧再记一次标题：两处取并集，归档前后都不会漏。
+        # record the title again on the status-bar frame: taking the union of both places never misses it around archiving.
         titles.extend(boss_root_titles(cwd))
         snapshots["root_titles"] = json.dumps(list(dict.fromkeys(titles)), ensure_ascii=False)
-        # Pi 原生页脚那一帧：状态条出现时同时抓一次，后面断言它没被盖住。
+        # the native Pi footer frame: capture it together with the status bar and assert later it was not covered.
         snapshots["footer"] = snapshots["entered"]
-        # 真正缩窄窗格，验证 56 列时页脚、状态条的对话对象和计数仍可见。
+        # really shrink the pane to verify the footer, the talking-to label and the counters remain visible at 56 columns.
         tm("resize-window", "-t", TMUX_SESSION, "-x", "56", "-y", "40")
         time.sleep(3)
         capture(screen)
@@ -324,14 +324,14 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         tm("resize-window", "-t", TMUX_SESSION, "-x", "120", "-y", "45")
         time.sleep(2)
         capture(screen)
-        # 等成员实际开始接单：状态条行里出现 `· N 运行`（N ≥ 1）才算数。
-        # 窗口从「审批入册后」起算，与 `--budget` 的结算等待各自独立计，避免两份预算叠峰。
+        # wait for a member to actually pick up work: only `· N running` (N >= 1) on the status-bar line counts.
+        # the window starts after the hire is registered and is independent of the `--budget` settle wait, so the two budgets never stack.
         busy_since = time.time()
         deadline = busy_since + busy_budget
         frame = ""
         while time.time() < deadline:
-            # 先抓再判，避免拿上一轮的旧快照做判断。
-            # check=False：pi 崩掉或会话被杀时不该把整个 e2e 抛成 Traceback（同 capture 的 docstring）。
+            # capture first and decide afterwards, never judge on a stale snapshot of the previous round.
+            # check=False: when pi crashed or the session was killed this must not turn the whole e2e into a Traceback (same as capture's docstring).
             capture(screen, check=False)
             frame = open(screen, encoding="utf-8").read()
             if sees_member_running(frame):
@@ -341,8 +341,8 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
             time.sleep(1)
         snapshots["busy"] = frame  # 触发 break 的那一帧本身，不再重读文件
         snapshots["busy_at"] = str(time.time())
-        # 命中时刻的绝对毫秒：和 timeline.jsonl 的首单 assign ts 相减，就能报出
-        # 「派活到 running 实际用了多少秒」，不必只信本进程的相对计时。
+        # absolute milliseconds at hit time: subtracting the first assignment's ts in timeline.jsonl yields
+        # "seconds from dispatch to actually running", instead of trusting only this process's relative clock.
         snapshots["busy_at_ms"] = str(int(time.time() * 1000))
         snapshots["busy_wait"] = f"{time.time() - busy_since:.1f}s/{busy_budget}s"
         if not sees_member_running(frame):
@@ -354,8 +354,8 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
         probe_switch(cwd, screen, snapshots)
 
-        # 聚焦发言后读取真实成员用量。boss 可能还在跑上一轮，命令会排队：
-        # 保留到 20 秒，等到真正的用量行出现再继续。
+        # read real member usage after speaking in the focus view. boss may still be running a turn, so the command queues:
+        # keep polling for up to 20 seconds until the real usage line shows up.
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
         cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
         cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok")
@@ -366,22 +366,22 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
             snapshots["cost"] = open(screen, encoding="utf-8").read()
             if cost_pattern.search(snapshots["cost"]):
                 break
-        # 关闭全屏成本窗口后再回到主输入框。
+        # return to the main input box after closing the full-screen cost window.
         tm("send-keys", "-t", TMUX_SESSION, "q")
         time.sleep(0.5)
 
-        # 打个样张验证输入框不被竖线遮住，再清空。
+        # type a sample to verify the input box is not covered by the vertical line, then clear it.
         tm("send-keys", "-t", TMUX_SESSION, "abcdef")
         time.sleep(1.5)
         capture(screen)
         snapshots["typed"] = open(screen, encoding="utf-8").read()
         tm("send-keys", "-t", TMUX_SESSION, "C-u")
 
-        # 「有成员在跑时按 esc 立刻退模式」是错的期望：src/tui/ui.ts:70-74 的
-        # decideEscape 在 busy 时返回 let-host-handle（交给宿主中断这一轮，不退模式）。
-        # 所以这里先**等 boss 转空闲**（状态条右侧从「esc 中断」变回「esc 退出」），
-        # 再按 esc —— 断言的是「用户空下来能一键退出」这条真需求。
-        # 忙态那一刻的提示也记下来，红了才知道是探针口径还是真卡住。
+        # "esc leaves the mode immediately while a member is running" is the wrong expectation: decideEscape at src/tui/ui.ts:70-74
+        # returns let-host-handle while busy (the host interrupts this turn instead of leaving the mode).
+        # so first **wait for boss to go idle** (the right side of the status bar goes from "esc interrupt" back to "esc exit"),
+        # then press esc: the assertion is the real need "one key exits once the user is idle".
+        # the hint at the busy moment is recorded too, so a red run tells whether the probe criterion or a real hang is at fault.
         capture(screen)
         before = open(screen, encoding="utf-8").read()
 
@@ -393,12 +393,12 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         snapshots["before_esc"] = before
         hint = esc_hint_of(before)
         snapshots["before_esc_hint"] = hint
-        # 提示是 `esc 中断`/`esc interrupt` ⇒ boss 还忙；否则已空闲（只允许按一次）。
+        # a hint of `esc interrupt` means boss is still busy; otherwise idle (only one press allowed).
         snapshots["esc_idle_wait"] = "still-busy" if hint.endswith(("中断", "interrupt")) else "idle"
 
-        # 空闲状态下只允许按一次：第一次就被吞（不退模式）必须判红，
-        # 不能用补按掩盖「esc 第一下没生效」这种真缺陷。
-        # 只有一直等不到空闲（still-busy）时，才允许补按第二下。
+        # while idle only one press is allowed: a swallowed first press (no exit) must fail,
+        # never mask a real defect like "the first esc did nothing" with an extra press.
+        # a second press is allowed only when idle never came (still-busy).
         max_presses = 1 if snapshots["esc_idle_wait"] == "idle" else 2
         presses = 0
         gone_at = None
@@ -416,12 +416,12 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         snapshots["after_esc"] = open(screen, encoding="utf-8").read()
         snapshots["esc_presses"] = str(presses)
         snapshots["esc_gone_after"] = f"press#{gone_at}" if gone_at else "timeout"
-        # check() 只看 snapshots，拿不到 drive() 的 screen 局部变量；把帧路径随快照传过去，
-        # 否则判红分支里 `帧见 …` 会抛 NameError，把真回归变成探针崩溃。
+        # check() only sees snapshots and cannot read drive()'s local screen; pass the frame path along with the snapshot,
+        # otherwise the red branch's `frame see …` raises NameError and turns a real regression into a probe crash.
         snapshots["screen_path"] = screen
         snapshots["alive_after_esc"] = "true" if tm("has-session", "-t", TMUX_SESSION, check=False).returncode == 0 else "false"
 
-        # 等报告和对话回执都写入本轮文件，再退出 Pi。
+        # wait for both the report and the receipt to land in this turn's files before exiting Pi.
         snapshots["report_wait"] = f"{wait_for_report(cwd, session_dir, screen, budget):.1f}s/{budget}s"
     finally:
         tm("kill-session", "-t", TMUX_SESSION, check=False)
@@ -429,53 +429,53 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
 
 
-# 兜底文案：成员还没说话时窗口里就这一行。它不是「成员的输出」，
-# 用它来判「窗口有内容」等于断言恒真（审计就是这么驳回来的）。
-# 等首批雇佣审批框出现的上限（含 boss 立项调研与 hire 落盘的时间）。
+# fallback text: the only line in the window while a member has not spoken yet. It is not "member output",
+# so judging "the window has content" with it is a tautology (that is exactly how the audit rejected it).
+# upper bound for the first hire approval box (includes boss research and the hire write).
 HIRE_DIALOG_TIMEOUT = 120
-# 审批框出现后到发 Enter 的间隔：弹框是异步挂上去的，抓屏那一瞬可能只渲染了一半。
+# gap between the box appearing and sending Enter: the dialog mounts asynchronously and may be half-rendered at capture time.
 APPROVAL_ENTER_DELAY = 1.5
-# 发了 Enter 之后等审批转 approved、成员入册的上限。
+# upper bound after Enter for the approval to become approved and the member to be registered.
 APPROVAL_ADMIT_TIMEOUT = 30
-# 932386f 已移除的前置计划确认框。只用来断言它**没有**出现，不能拿来等。
+# the upfront plan confirmation dialog removed in 932386f. Only used to assert it does **not** appear, never to wait on it.
 REMOVED_PLAN_DIALOG = "编制计划 · 待确认"
-# 等 boss 转空闲的上限：等不到就照旧按 esc 并记为 still-busy（不让探针无限等）。
+# upper bound for boss going idle: on timeout press esc anyway and mark still-busy (never let the probe wait forever).
 ESC_IDLE_TIMEOUT = 10
-# 每次按下 esc 之后等模式消失的上限（含 renderTimer 的 16ms 重绘节流余量）。
+# upper bound for the mode to disappear after each esc press (includes the 16ms renderTimer throttle margin).
 ESC_EXIT_TIMEOUT = 4
 
 FALLBACK_LINE = "正在思考（还没有输出）"
 
 
 def display_width(text: str) -> int:
-    """显示宽度：CJK / 全角按 2 列（与 tui 的 `displayWidth` 同一口径）。
+    """Display width: CJK / full width counts as 2 columns (same rule as the tui's `displayWidth`).
 
-    用 `unicodedata.east_asian_width` 判宽字符，不去引第三方库：
-    这个脚本要能在裸机上跑，测试辅助不该带依赖。
+    Wide chars are decided with `unicodedata.east_asian_width`, no third-party library:
+    this script must run on a bare machine and test helpers should not carry dependencies.
     """
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
-# 状态条里的任务名不是用户原文，而是 boss 根任务的 goal
-# （`src/workflow/runtime.ts:2221 runtime.currentTask` → `assignedTasksOf("boss")` 里 active 那条的
-# `text`，再经 `src/workflow/brief.ts:113 extractTaskGoal` 剥掉 files/context/boundaries/verify 尾巴），
-# boss 会改写措辞（`修复 README 里的错字` 写成 `修复 README.md 里的错字`），
-# 所以判据不能拿固定的 `TASK` 去子串匹配，只能拿账本里的根任务 goal 核对屏幕上剩下什么；
-# 结单后根任务会归档，因此要在审批帧就把标题快照下来。
+# the task name in the status bar is not the user's text but the goal of boss's root task
+# (src/workflow/runtime.ts:2221 runtime.currentTask → the active `text` among `assignedTasksOf("boss")`,
+# then `src/workflow/brief.ts:113 extractTaskGoal` strips the files/context/boundaries/verify tail),
+# boss may reword it (writing "fix the typo in README.md" for "fix the typo in README"),
+# so the assertion cannot substring-match the fixed `TASK`; it compares the ledger's root goal with what remains on screen;
+# the root task is archived after closing, so snapshot the title at the approval frame.
 #
-# 旧脚本读的是 `.pi/steward/plan.md` 的 `- 任务：` 行 —— 那个文件在 932386f 之后全仓没人写了，
-# 返回值恒为空串，于是「任务名仍然可见」永远判红。
+# the old script read the `- task:` line of `.pi/steward/plan.md` — nobody writes that file since 932386f,
+# so the return value was always empty and "the task name is still visible" was permanently red.
 BRIEF_META_TAIL = re.compile(r"\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)[\s\S]*$")
 
 
 def extract_task_goal(task_text: str) -> str:
-    """与 `src/workflow/brief.ts:113 extractTaskGoal` 同口径：剥掉尾随契约字段后的纯 goal。"""
+    """Same rule as `src/workflow/brief.ts:113 extractTaskGoal`: the bare goal with trailing contract fields stripped."""
     stripped = BRIEF_META_TAIL.sub("", task_text).strip()
     return stripped or task_text.strip()
 
 
 def read_tasks(cwd: str) -> list[dict]:
-    """读 `.pi/steward/teams/default/tasks.json`（v1/v2 都含 `taskId`/`target`/`text`）；不在就是空表。"""
+    """Read `.pi/steward/teams/default/tasks.json` (v1/v2 both carry `taskId`/`target`/`text`); empty table when missing."""
     try:
         with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), encoding="utf-8") as fh:
             raw = json.load(fh)
@@ -488,30 +488,30 @@ def read_tasks(cwd: str) -> list[dict]:
 
 
 def boss_root_task(cwd: str) -> dict | None:
-    """boss 的根任务：与 `runtime.currentTask` 同序（active 优先，否则第一条）。"""
+    """boss's root task: same order as `runtime.currentTask` (active first, else the first entry)."""
     roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
     return next((task for task in roots if task.get("state") == "active"), roots[0] if roots else None)
 
 
 def boss_root_titles(cwd: str) -> list[str]:
-    """boss 根任务的 goal 列表（active 优先）；结单后 archived，所以要在审批帧就取。"""
+    """Goal list of boss's root task (active first); archived after closing, so read it at the approval frame."""
     roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
     roots.sort(key=lambda task: task.get("state") != "active")
     return [extract_task_goal(task["text"]) for task in roots]
 
 
 def boss_task_title(cwd: str) -> str:
-    """屏幕上应当出现的任务名：boss 根任务的 goal（没根任务就是空串，调用方判红）。"""
+    """Task name expected on screen: boss's root task goal (empty without a root task; the caller flags it)."""
     root = boss_root_task(cwd)
     return extract_task_goal(root["text"]) if root else ""
 
 
 def status_task_segment(frame: str) -> str | None:
-    """从帧里实测状态条的任务段：`N 运行` 之后、`─` 之前（`src/tui/ui.ts:456` 拼的那段）。
+    """Measure the task segment of the status bar from a frame: after `N running`, before `─` (assembled at `src/tui/ui.ts:456`).
 
-    剩多少列由 `ui.ts:15/455`（窄屏不拼任务名）+ `frame.ts:26 fitEnds`
-    + `status.ts:234 clipDisplay` 决定，这里不写死列数，直接读屏幕上真实剩下什么：
-    返回 None = 这一帧没有状态条；返回 "" = 状态条在但没拼任务段（窄屏就是这样）。
+    How many columns remain is decided by `ui.ts:15/455` (no task name on narrow screens) + `frame.ts:26 fitEnds`
+    + `status.ts:234 clipDisplay`; this never hardcodes columns, it reads what actually remains on screen:
+    None = no status bar in this frame; "" = status bar present without a task segment (that is the narrow screen).
     """
     for line in frame.splitlines():
         if not has_talking_to(line):
@@ -524,11 +524,11 @@ def status_task_segment(frame: str) -> str | None:
 
 
 def status_fill(frame: str) -> int | None:
-    """状态行 `N 运行` 与右侧提示之间那段填充横线的长度；拼了任务段时返回 None。
+    """Length of the filler line between `N running` and the right hint; None when a task segment was appended.
 
-    `src/tui/ui.ts:471-514` 的 statusBar 是 `left + " " + "─"*fill + " " + right + " ─"`，
-    任务段 ` · ` + 标题（3 + 标题宽）从这段 fill 里扣；产品放不下时**整段让位**而不是截断，
-    所以这段 fill 就是判「真放不下」的实测量。
+    statusBar in `src/tui/ui.ts:471-514` is `left + " " + "─"*fill + " " + right + " ─"`,
+    the task segment ` · ` + title (3 + title width) is deducted from this fill; when the product cannot fit it, the **whole segment yields**
+    instead of truncating, so this fill is the real measurement of "it genuinely does not fit".
     """
     for line in frame.splitlines():
         if not has_talking_to(line):
@@ -540,10 +540,10 @@ def status_fill(frame: str) -> int | None:
 
 
 def title_on_status(title: str, frames: dict[str, str]) -> tuple[bool, str]:
-    """标题是否真的在状态条上：完整/产品截断算命中；整段让位只在「确实放不下」时算通过。
+    """Whether the title really is on the status bar: full or product-truncated counts; a whole-segment yield passes only when it truly does not fit.
 
-    product 拼任务名时会从填充横线里扣 ` · `（3 列）+ 标题，所以「剩余横线 ≥ 需宽 + 1 却没拼任务名」
-    就是真回归；否则是宽屏放不下的正常降级（不算红，也不放弃这条断言）。
+    The product deducts ` · ` (3 columns) + title from the filler, so "filler remaining >= needed width + 1 yet no task name"
+    is a real regression; otherwise it is a normal downgrade on a wide screen (not red, but the assertion is not dropped either).
     """
     segments = {f"{name} 状态行": status_task_segment(frame) for name, frame in frames.items()}
     ok, note = title_visible(title, segments)
@@ -554,19 +554,19 @@ def title_on_status(title: str, frames: dict[str, str]) -> tuple[bool, str]:
     fills = [f for f in (status_fill(frame) for frame in frames.values()) if f is not None]
     if not fills:
         return False, f"{note}（既没任务段、也没可量的填充横线）"
-    need = 3 + display_width(title)  # ` · ` + 标题
+    need = 3 + display_width(title)  # ` · ` + title
     if min(fills) >= need + 1:
         return False, f"状态条还剩 {min(fills)} 列填充，标题只需 {need} 列却没拼任务名（{note}）"
     return True, f"标题需 {need} 列 > 状态条剩 {min(fills)} 列填充，产品整段让位"
 
 
 def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, str]:
-    """标题是否真的在屏幕上：任一状态条来源命中即可（entered / early 两帧）。
+    """Whether the title really is on screen: any status-bar source hitting is enough (entered / early frames).
 
-    **全等优先**：屏上写的就是标题（哪怕标题自身含 `…`）直接算看得见；
-    之后才判截断 —— 只认产品自己追加的 `…`（`src/workflow/status.ts:234 clipDisplay`）：
-    `…` 必须只出现在结尾，去掉它之后必须是标题的**严格前缀**。
-    不对宽度设任何阈值 —— 合法标题本来就可以很短。
+    **Exact match first**: what is on screen is the title (even if the title itself contains `…`) counts as visible;
+    only then judge truncation — accepting only the product's own `…` (`src/workflow/status.ts:234 clipDisplay`):
+    `…` must only appear at the end and removing it must leave a **strict prefix** of the title.
+    No width threshold at all — a legitimate title may well be very short.
     """
     seen = []
     for name, seg in segments.items():
@@ -590,20 +590,20 @@ def title_visible(title: str, segments: dict[str, str | None]) -> tuple[bool, st
     return False, "；".join(seen) or "屏幕上没有状态条"
 
 
-# 宿主页脚的用量行是**条件渲染**的：`dist/modes/interactive/components/footer.js:151-154`
-# 只在 `usageTotals.input/output` 非 0 时才 push `↑…`/`↓…`，而上下文段 `:185` 是无条件的
-# （`contextPercentDisplay` = `<p>%/<context>` 或 `?/<context>`，可能带 ` (auto)`）。
-# 所以「状态条刚出现」那一帧往往只有 `0.6%/960k`，只认 `↑…↓…` 会把这种正常帧判成没有页脚。
+# the host footer's usage line is **conditionally rendered**: `dist/modes/interactive/components/footer.js:151-154`
+# pushes `↑…`/`↓…` only when `usageTotals.input/output` is non-zero, while the context segment at `:185` is unconditional
+# (`contextPercentDisplay` = `<p>%/<context>` or `?/<context>`, possibly with ` (auto)`).
+# So the "status bar just appeared" frame often only has `0.6%/960k`; matching `↑…↓…` alone would fail such normal frames.
 _USAGE_UP_DOWN = re.compile(r"↑\S+.*↓\S+")
 _USAGE_CONTEXT = re.compile(r"(?:\d+(?:\.\d+)?%|\?)/\d+(?:\.\d+)?[kM]?(?: \(auto\))?")
 
 
 def usage_line_index(lines: list[str]) -> int | None:
-    """认出宿主页脚的用量行并返回下标，找不到返回 None（取最后一条：页脚贴在最下面）。
+    """Locate the host footer's usage line and return its index, None when absent (last one wins: the footer sits at the bottom).
 
-    认两种形态：有 token 时的 `↑… … ↓…`，和没 token 时仍会渲染的 `<p>%/<ctx>` / `?/<ctx>`
-    （`<ctx>` 走宿主 `formatTokens`，可能是裸数字、`9.6k`、`960k`、`1.5M`、`960M`）。
-    只负责「哪一行是用量行」，位置契约（紧邻上一行是 cwd）由调用方核。
+    Two shapes are recognized: `↑… … ↓…` with tokens, and `<p>%/<ctx>` / `?/<ctx>` still rendered without tokens
+    (`<ctx>` goes through the host `formatTokens`: bare number, `9.6k`, `960k`, `1.5M`, `960M`).
+    Only decides "which line is the usage line"; the positional contract (the previous line must be cwd) is checked by the caller.
     """
     for index in range(len(lines) - 1, -1, -1):
         line = lines[index]
@@ -613,11 +613,11 @@ def usage_line_index(lines: list[str]) -> int | None:
 
 
 def panel_window(text: str) -> list[str] | None:
-    """取面板聚焦窗口那几行：头部行之下、分隔线之上。
+    """Extract the panel focus window rows: below the header row, above the separator.
 
-    返回 None 表示屏幕上没有聚焦窗口（没切到某个成员，或模式没进）。
-    只认这一段是因为编辑器焦点提示行本身也是 `┃▸ 正在和 … 说话`，
-    全局搜 `┃▸` 会命中它，于是「窗口里没有输出」也能通过。
+    None means there is no focus window on screen (no member switched to, or the mode never entered).
+    This range only is used because the editor focus hint line itself is also `┃▸ talking to …`,
+    a global `┃▸` search would hit it and let "the window has no output" pass.
     """
     lines = text.splitlines()
     start = next((i for i, line in enumerate(lines) if FOCUS_HEAD.match(line)), None)
@@ -628,19 +628,19 @@ def panel_window(text: str) -> list[str] | None:
         return None
     out = []
     for i in range(start + 1, end):
-        # 聚焦块左侧是 `│ ` 竖线，其后是 `▸ ` 或两个空格的缩进。
+        # the focus block starts with a `│ ` bar, followed by `▸ ` or a two-space indent.
         out.append(lines[i].strip().strip("┃│").rstrip())
     return out
 
 
 def window_content(rows: list[str] | None) -> list[str]:
-    """窗口里的「真正文」：去掉空行、兜底文案、卷走计数前缀与 ▸ 标记。"""
+    """The window's real text: blank lines, fallback text, scroll counters and ▸ markers removed."""
     out: list[str] = []
     for row in rows or []:
         body = row.strip().strip("┃│")
         if not body or FALLBACK_LINE in body:
             continue
-        # 三态步骤行（`✓ / ● / ○ 步骤`）属于计划，不算成员输出。
+        # tri-state step rows (`✓ / ● / ○ step`) belong to the plan, not member output.
         if re.match(r"^[✓●○] ", body):
             continue
         body = re.sub(r"^↑ \d+ 行 · ", "", body)
@@ -651,10 +651,10 @@ def window_content(rows: list[str] | None) -> list[str]:
 
 
 def wait_for_report(cwd: str, session_dir: str, screen: str, budget: int) -> float:
-    """等待 boss 派发的任务结算，直到回执进入本轮会话记录。返回实际耗时（秒）。
+    """Wait for the task dispatched by boss to settle until the receipt enters this turn's session record. Returns elapsed seconds.
 
-    返回耗时的理由：只看 `done` 布尔值分不清「产品慢」和「采样窗不够」——
-    等满 budget 与在第 N 秒等到，detail 里必须能看出差别，否则下次再红又是一场空转。
+    Why return the duration: a `done` boolean alone cannot tell "the product is slow" from "the sample window was too short" —
+    waiting the full budget must be distinguishable from hitting it at second N in the detail text, or the next red run is another guess.
     """
     started = time.monotonic()
     deadline = started + budget
@@ -671,11 +671,11 @@ def wait_for_report(cwd: str, session_dir: str, screen: str, budget: int) -> flo
 
 
 def window_live_row(rows: list[str] | None) -> str:
-    """窗口里「正在写的那一句」那行（`▸ ` 前缀）。没有则返回空串。
+    """The "sentence being written right now" row in the window (`▸ ` prefix). Empty string when absent.
 
-    这是唯一能证明「喂进去的是流式尾句」的信号：`▸` 只在
-    `focusWindow(..., live)` 的 live 非空时才加；兜底文案（`$ 工具`、`… 正在思考`）
-    与已说完的句子都是两个空格前缀。所以把它喂空，这条断言就会变红。
+    This is the only signal proving "a streaming tail sentence was fed in": `▸` is added only when
+    `focusWindow(..., live)` has a non-empty live; fallback text (`$ tool`, `… thinking`)
+    and finished sentences all use a two-space prefix. Feed it empty and this assertion turns red.
     """
     for row in rows or []:
         body = row.lstrip("┃│ ")
@@ -685,7 +685,7 @@ def window_live_row(rows: list[str] | None) -> str:
 
 
 def read_members(cwd: str) -> dict[str, dict]:
-    """读花名册（文件不在就是空表）。"""
+    """Read the roster (empty table when the file is missing)."""
     path = os.path.join(cwd, ".pi/steward", "team.json")
     if not os.path.exists(path):
         return {}
@@ -696,7 +696,7 @@ def read_members(cwd: str) -> dict[str, dict]:
 
 
 def read_timeline(cwd: str) -> list[dict]:
-    """读 `.pi/steward/teams/default/logs/timeline.jsonl`，拿派活的绝对时刻。"""
+    """Read `.pi/steward/teams/default/logs/timeline.jsonl` for the absolute dispatch time."""
     for path in (
         os.path.join(cwd, ".pi/steward/teams/default/logs", "timeline.jsonl"),
         os.path.join(cwd, ".pi/steward/teams/default", "timeline.jsonl"),
@@ -712,10 +712,10 @@ def read_timeline(cwd: str) -> list[dict]:
 
 
 def first_assign_ms(cwd: str, task_id: str) -> int | None:
-    """首单 `assign` 的绝对毫秒（`{"id","ts","from","to","kind","taskId","summary"}`）。
+    """Absolute milliseconds of the first `assign` (`{"id","ts","from","to","kind","taskId","summary"}`).
 
-    只在超时诊断里调一次，按 `first_assignment()` 给出的精确 taskId 绑，不按收件人绑
-    ——成员被解雇/换代后收件人名可能已经不在花名册里。
+    Called once for timeout diagnostics; bound by the exact taskId from `first_assignment()`, not by recipient
+    (a member fired or regenerated may no longer be on the roster).
     """
     for event in read_timeline(cwd):
         if event.get("kind") == "assign" and event.get("taskId") == task_id:
@@ -726,18 +726,18 @@ def first_assign_ms(cwd: str, task_id: str) -> int | None:
 
 
 def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
-    """第一段到期时一句话说明卡在哪一步，复用会话既有事实，不按末帧做状态分类。
+    """Explain in one sentence where the first phase got stuck, reusing session facts, not classifying the last frame.
 
-    诊断基元就是现有两样东西：`read_session()` → `first_assignment()` 拿到精确 taskId，
-    再按 taskId 去 `timeline.jsonl` 找那一单 `assign` 的时刻，算「派活后过了多久还没 running」。
-    只分三档：会话死 / 还没派活 / 已派活但迟迟没 running。
-    只在忙等段超时后调用一次（会读盘），不进每 1s 的采样循环。
+    The diagnostic primitives are the existing two: `read_session()` → `first_assignment()` for the exact taskId,
+    then the `assign` moment of that task in `timeline.jsonl`, giving "how long since dispatch without running".
+    Three tiers only: session dead / not dispatched yet / dispatched but not running for long.
+    Called once after the busy-wait phase times out (it reads disk) and never inside the 1s sampling loop.
     """
     if not frame:
         return "会话已退出：一帧都没抓到"
     entries, note = read_session(session_dir, cwd)
     if not entries:
-        # `read_session()` 成功时第二项是会话文件路径，失败时是原因；空 entries 只能是失败。
+        # `read_session()` yields the session file path as the second item on success and the reason on failure; empty entries can only be a failure.
         return f"会话不可用：{note}"
     assignment = first_assignment(entries)
     if not assignment:
@@ -754,7 +754,7 @@ def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
 
 
 def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
-    """切到一个成员，抓标题与持续变化的窗口正文。"""
+    """Switch to a member and capture the title plus the continuously changing window text."""
     team_path = os.path.join(cwd, ".pi/steward", "team.json")
     members = {}
     if os.path.exists(team_path):
@@ -762,8 +762,8 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     if not members:
         return
     name, member = next(iter(members.items()))
-    # switch：换成直接跟某个成员说话，状态条的「对话对象」应变成该成员。
-    # 此刻还在模式里（没按过 esc），直接 switch 即可；万一不在就补一次 attach。
+    # switch: talk straight to a member, so the status bar's "talking to" must become that member.
+    # still in the mode here (esc never pressed), so a plain switch works; attach once if it somehow is not.
     capture(screen)
     if not has_talking_to(open(screen, encoding="utf-8").read()):
         tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
@@ -773,11 +773,11 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     capture(screen)
     snapshots["switch"] = open(screen, encoding="utf-8").read()
     snapshots["switch_who"] = f"{member.get('codename')}"
-    # 聚焦后那一格是「他的实时窗口」：头部行 + 8 行正文。
-    # 抓得到头部就说明真的换了视图，而不是还停在成员一览。
+    # after focusing, that cell is "his live window": a header row + 8 body rows.
+    # getting the header proves the view really changed instead of staying on the member overview.
     snapshots["switch_head"] = f"{member.get('codename')} · "
-    # 说一句，确认它进的是那个成员而不是 boss。
-    # 用一段长回复观察实时窗口在多个采样之间持续更新。
+    # say something to confirm the input goes to that member, not to boss.
+    # use a long reply to observe the live window updating across several samples.
     tm(
         "send-keys",
         "-t",
@@ -785,7 +785,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         SWITCH_TASK,
         "C-m",
     )
-    # 聚焦后的输入由通知确认；之前 boss 的派活结果不能当作这条输入的回执。
+    # the focused input is confirmed by notifications; boss's earlier dispatch result must not count as its receipt.
     notice = f"已送给 {member.get('codename')}（taskId="
     snapshots["switch_notice"] = notice
     snapshots["switch_member"] = name
@@ -800,24 +800,24 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         time.sleep(0.4)
     snapshots["switch_receipt"] = receipt
 
-    # 成员回话时，面板那格要能看到**正在长的这一句**。
-    # 判据两条，缺一不可：
-    #   ① 窗口里真有正文（不是兜底文案、不是编辑器提示行）；
-    #   ② 两次抓屏的正文不同 ⇒ 还在长，不是定格在上一句。
+    # while a member speaks, the panel cell must show **the sentence growing right now**.
+    # two criteria, both required:
+    #   ① the window really has text (not fallback text, not the editor hint line);
+    #   ② two captures differ ⇒ it is still growing, not frozen on the previous sentence.
     #
-    # 为什么把整句拼起来跟 `seen` 比，而不比“相邻两帧不同”：
-    # 一个字一个字吐的时候，下一帧只比上一帧多一个字——那是**最有力的**增长证据；
-    # 但如果模型一开口就是一大段，两帧可能字都变了却不是“同一句在长”。
-    # 两种都算增长，但必须**累计**比：只拿相邻两帧比，遇到光标闪烁、
-    # 滚动提示 `↑ N 行` 数字变化也会误判成“在长”。
+    # Why compare the whole joined sentence with `seen` instead of "two adjacent frames differ":
+    # while typing character by character the next frame has only one more character — the **strongest** growth evidence;
+    # but when the model starts with a long paragraph, both frames may differ without being "the same sentence growing".
+    # Both count as growth, but the comparison must be **cumulative**: adjacent-frame-only comparison also misreads
+    # cursor blinking and the scrolling `↑ N lines` counter changing as "growing".
     got_live = ""        # 第一次看到真正文的那一帧
     grown = ""           # 之后内容真的变长/变了的那一帧
     live_row = ""        # 第一次看到 `▸` 的那一帧整屏
     live_row_text = ""
-    trail: list[str] = []  # 每帧窗口底行正文（打印用）
-    # `▸` 行的时间序列：判「0.2 秒内内容就变了」= 真的在流，不是定格。
+    trail: list[str] = []  # body text of the window's bottom row per frame (for printing)
+    # time series of `▸` lines: "content changed within 0.2s" = really streaming, not frozen.
     live_samples: list[tuple[float, str]] = []
-    seen: list[str] = []  # 每帧的正文，用来判“变长”
+    seen: list[str] = []  # body text per frame, used to judge "getting longer"
     first_body: list[str] = []
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -841,16 +841,16 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
                 first_body = body
                 got_live = text
             else:
-                # 正文变长（逐字吐）或者整体换了（下一句开始）都算在长。
+                # longer text (char by char) or a completely different text (next sentence started) both mean growing.
                 if len(" ".join(body)) > len(" ".join(seen[-1])) or body != seen[-1]:
                     grown = text
             seen.append(body)
-        # 别一看到「内容变长」就收工：兜底的工具行（`$ bash …`）也会变长，
-        # 提前 break 就永远等不到 `▸`（实测：34 帧全在工具阶段，▸ 一次都没采到）。
-        # 收敛条件 = 已经看到 ▸ 行 + 至少两种不同的窗口正文。
+        # do not stop at the first "content got longer": the fallback tool lines (`$ bash …`) grow too,
+        # breaking early would never reach `▸` (measured: 34 frames all in the tool phase, ▸ never sampled).
+        # convergence = a ▸ line seen + at least two different window bodies.
         if live_row and grown:
             break
-        # 采样要密：模型吐字很快，0.5 秒一采会整句跳过，看到的是定格。
+        # sample densely: the model types fast and a 0.5s sample skips whole sentences, showing a frozen frame.
         time.sleep(0.1)
     snapshots["switch_grown"] = grown
     snapshots["switch_first_body"] = " / ".join(first_body)[:160]
@@ -858,7 +858,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     snapshots["switch_frames"] = str(len({tuple(body) for body in seen}))
     snapshots["switch_live_row"] = live_row_text[:120]
     snapshots["switch_trail"] = " | ".join(trail[-40:])
-    # 相邻两帧（间隔 ≤0.25s）的 ▸ 行内容不同 ⇒ 那一刻屏幕在流。
+    # adjacent frames (<=0.25s apart) with different ▸ content ⇒ the screen was streaming at that moment.
     fast: tuple[float, str, str] | None = None
     for t_prev, prev in live_samples:
         for t_next, nxt in live_samples:
@@ -882,7 +882,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     snapshots["switch_said"] = snapshots.get("switch_receipt", "") + got_live
 
 def read_session(session_dir: str, cwd: str) -> tuple[list[dict], str]:
-    """只读取本次启动指定的独立目录，核对唯一会话的项目路径。"""
+    """Read only the dedicated directory given at startup and verify the single session's project path."""
     files = sorted(name for name in os.listdir(session_dir) if name.endswith(".jsonl"))
     if len(files) != 1:
         return [], f"本轮会话应有一份 JSONL，实际有 {len(files)} 份：{session_dir}"
@@ -908,15 +908,15 @@ def message_texts(entry: dict, *roles: str) -> list[str]:
     return [part["text"] for part in content or [] if part.get("type") == "text"]
 
 
-# 派活工具白名单：现在走 `create_task`，历史路径是 talk（talk 只做对话/打回）。
-# 只按工具名筛，不按花名册筛目标 —— 首单收件人后来被解雇/换代，仍是首单。
+# dispatch tool whitelist: now `create_task`, the historical path was talk (talk is conversation/rework only).
+# filter by tool name only, not by roster target — the first recipient may be fired or regenerated later and is still the first.
 ASSIGN_TOOLS = {"talk", "create_task"}
-# 回执头 `from` 位置的代号：`[report/done from 小凛] …` / `[reply from 小凛] (task …)`。
+# codename at the `from` position of a receipt header: `[report/done from <codename>] …` / `[reply from <codename>] (task …)`.
 RECEIPT_LABEL = re.compile(r"^\[(?:report/done|reply) from ([^\n]+?)\]")
 
 
 def tool_calls(entry: dict) -> list[dict]:
-    """assistant 消息里的 toolCall 块（带 `id` 与 `arguments`）。"""
+    """toolCall blocks in assistant messages (with `id` and `arguments`)."""
     message = entry.get("message") or {}
     if message.get("role") != "assistant":
         return []
@@ -924,12 +924,12 @@ def tool_calls(entry: dict) -> list[dict]:
 
 
 def assignments(entries: list[dict]) -> list[dict]:
-    """会话里所有「派给成员」的工单，按派活顺序。
+    """Every task dispatched to a member in the session, in dispatch order.
 
-    必须 toolCall 与 toolResult 按 `toolCallId` 配对：真 Pi 的第一条 `create_task` 结果是
-    boss 自建的根任务（`target=boss`），只按 toolResult 顺序取第一条会把它当成派给成员的首单，
-    后续报告/回执/代号三连红。收件人是 boss/self 的一律不算派活。
-    只看工具结果是否成功，不要求报告已存在、不按花名册过滤。
+    toolCall and toolResult must be paired by `toolCallId`: the first `create_task` result in a real Pi is
+    the root task boss creates for itself (`target=boss`); taking the first toolResult blindly treats it as the first dispatch,
+    turning the following report/receipt/codename checks red three times over. Recipients of boss/self never count as a dispatch.
+    Only the tool result's success is inspected: no requirement that a report exists, no roster filtering.
     """
     calls: dict[str, dict] = {}
     out: list[dict] = []
@@ -956,17 +956,17 @@ def assignments(entries: list[dict]) -> list[dict]:
 
 
 def first_assignment(entries: list[dict]) -> dict | None:
-    """第一条真正派给**成员**的工单；boss 自建根任务不算。"""
+    """The first task really dispatched to a **member**; boss's self-created root task does not count."""
     found = assignments(entries)
     return found[0] if found else None
 
 
 def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
-    """(boss 回执, 历史回执)，都精确绑 taskId。
+    """(boss receipt, legacy receipt), both bound to the exact taskId.
 
-    只有「提交验收给 boss」的头算 boss 回执；`(提交验收给 <某成员>)` 只证明交给了那个成员，
-    不能当 boss 回执。历史 `[reply from …] (task <id>, report <id>.md)` 的 report 文件名必须
-    正好是 `<id>.md`。
+    Only a `submitted for acceptance to boss` header counts as a boss receipt; `(submitted for acceptance to <member>)` only proves
+    delivery to that member, not a boss receipt. Legacy `[reply from …] (task <id>, report <id>.md)` requires the report file name to be
+    exactly `<id>.md`.
     """
     tid = re.escape(task_id)
     boss = re.compile(rf"^\[report/done from [^\n]+?\] \(task {tid}\) \(提交验收给 boss\b[^\n)]*\)")
@@ -975,7 +975,7 @@ def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 
 def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
-    """返回成员首单的 ID、报告完成状态及收到的 boss 回执。"""
+    """Return the member's first task ID, the report's completion status and the boss receipt it got."""
     assignment = first_assignment(entries)
     if not assignment:
         return "", False, []
@@ -1000,7 +1000,7 @@ def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[st
 
 
 def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
-    """首单收件人的代号：`details.codename` 优先，其次按 name/代号反查花名册；查不到返回空。"""
+    """Codename of the first dispatch's recipient: `details.codename` first, else looked up by name/codename in the roster; empty when unknown."""
     recorded = assignment.get("codename") or ""
     if recorded:
         return recorded
@@ -1013,17 +1013,17 @@ def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
     for candidate in members.values():
         if candidate.get("codename") == target:
             return target
-    # 花名册里查不到这个人、工具结果也没记代号：没有证据就返回空，让断言判 FAIL，
-    # 不能拿收件人原文充当代号（那正好会把「回执漏出内部 name」放过）。
+    # The person is not on the roster and the tool result recorded no codename: without evidence return empty and let the assertion FAIL;
+    # never pass the raw recipient as the codename (that is exactly what lets an internal name leak through a receipt).
     return ""
 
 
-# 立项工具：`create_task({ target: "boss" })`（也兼容旧写法 self/me）。
+# Task-creation tool: `create_task({ target: "boss" })` (legacy spellings self/me are accepted too).
 SELF_TARGETS = {"boss", "self", "me"}
 
 
 def tool_call_target(block: dict) -> str:
-    """工具调用的 `target` 参数：会话里 `arguments` 可能是已解析的对象或 JSON 串。"""
+    """The `target` argument of a tool call: `arguments` in the session is either a parsed object or a JSON string."""
     raw = block.get("arguments") or block.get("args") or block.get("input")
     if isinstance(raw, str):
         try:
@@ -1037,11 +1037,11 @@ def tool_call_target(block: dict) -> str:
 
 
 def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
-    """核对「boss 先自建根任务，再提交首次招聘」的实际会话顺序。
+    """Verify the real session order of "boss creates the root task for itself, then submits the first hire".
 
-    932386f 把前置的计划确认框换成了 boss 自己 `create_task({ target: "boss" })`，
-    所以旧脚本的 `propose_plan` / `steward-plan` 确认条目已经无人写入（恒判红）。
-    这里只认会话里真实发生过的两次工具调用顺序。
+    932386f replaced the upfront plan confirmation box with boss's own `create_task({ target: "boss" })`,
+    so the old script's `propose_plan` / `steward-plan` confirmation entries are written by nobody (permanently red).
+    Only the order of the two tool calls that really happened in the session is checked here.
     """
     root = hire = None
     for line, entry in enumerate(entries, 1):
@@ -1066,9 +1066,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
-    # 932386f 移除了前置的计划确认弹窗：boss 自己 `create_task({ target: "boss" })` 立项后
-    # 直接进首批 hire 审批。这条断言因此换了口径 —— 证明「不弹框也能立项」。
-    # 根任务标题用 drive 在审批帧记下的快照：结单后根任务会归档，现读会假红。
+    # 932386f removed the upfront plan confirmation dialog: boss creates the root task via `create_task({ target: "boss" })`
+    # and goes straight to the first hire approval. This assertion therefore changed its criterion — proving "a root task without a dialog".
+    # The root task title comes from the snapshot drive took at the approval frame: the root task is archived after closing, a live read is falsely red.
     titles = json.loads(snapshots.get("root_titles", "[]"))
     no_dialog = snapshots.get("saw_plan_dialog") != "true"
     add(
@@ -1100,9 +1100,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         bool(head),
         head[:100] or "没找到 `steward · 对话对象 …` / `steward · talking to …` 状态条",
     )
-    # 任务名来自 boss 根任务的 goal（tasks.json），可以出现在宽屏状态条上。
-    # 判据拿审批帧记下的**当时**标题核对屏幕，允许产品用 `…` 截断（`status.ts:234`），
-    # 但不接受被改写成另一个标题（那等于用户看不见自己的任务）。
+    # The task name comes from boss's root task goal (tasks.json) and may appear on a wide status bar.
+    # The criterion checks the screen against the title **as it was** at the approval frame, accepting product truncation with `…` (`status.ts:234`),
+    # but never accepting a rewrite into another title (that would mean the user cannot see their own task).
     titled, title_note = False, "运行中没记下 boss 根任务标题（判红，不跳过）"
     for title in titles:
         titled, title_note = title_on_status(title, {"entered": entered, "early": early})
@@ -1114,17 +1114,17 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         titled,
         f"屏幕上能找到任务名（{title_note}）" if titled else f"屏幕上没有任务名：{title_note}；状态条={head[:100]}",
     )
-    # 状态条一旦出现就把这一帧存成基准（"entered" 供下面所有断言复用）。
+    # As soon as the status bar appears, store that frame as the baseline ("entered" reused by every assertion below).
     add(
         "状态条写清对话对象/人数/运行数",
         has_talking_to(head) and bool(STATUS_MEMBERS_COUNT.search(head)) and bool(STATUS_RUNNING_COUNT.search(head)),
         head[:120] or "状态条没写全",
     )
-    # 整屏粗框必须消失：它不仅没信息，还盖住了 pi 自己的页脚。
+    # The full-screen heavy border must be gone: it carries no information and covers pi's own footer.
     railed = [ln for ln in entered.splitlines() if ln.strip().startswith("┃")]
     add("不再画整屏粗框", not railed, "没有护栏" if not railed else f"{len(railed)} 行还带着护栏 `┃`")
-    # Pi 原生页脚：路径一行 + token/上下文/模型一行，必须始终可见。
-    # 窄窗口（56 列）：状态条和成员行保留，标题按显示宽度裁剪。
+    # The native Pi footer: a path line plus a token/context/model line, which must stay visible at all times.
+    # Narrow window (56 columns): the status bar and member rows survive, the title is clipped by display width.
     narrow = snapshots.get("narrow", "")
     narrow_head = next((ln for ln in narrow.splitlines() if has_talking_to(ln)), "")
     narrow_ok = (
@@ -1140,9 +1140,9 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"宽 {display_width(narrow_head)} 列：{narrow_head.strip()[:90]}" if narrow_head else "窄窗口里看不到状态条",
     )
     foot = snapshots.get("footer", "")
-    # 在两种宽度都找原生路径和用量行，并检查页脚附近没有 Steward 状态。
-    # 位置契约不放宽：用量行的**紧邻上一行**必须是 cwd 的 basename（不许向上任意找 pwd，
-    # 否则一个伪页脚也能混过）。只放宽「怎么认出用量行」——没有 token 的帧只有上下文段。
+    # Look for the native path and usage lines at both widths and check there is no Steward status near the footer.
+    # The positional contract is not relaxed: the line **immediately above** the usage line must be the cwd basename (no searching upwards for pwd,
+    # or a fake footer would slip through). Only "how the usage line is recognized" is relaxed — frames without tokens only have the context segment.
     footer_lines, footer_miss = [], []
     for label, frame in (("宽帧", foot), ("窄帧", narrow)):
         lines = [line.strip() for line in frame.splitlines() if line.strip()]
@@ -1165,7 +1165,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     steward = os.path.join(cwd, ".pi/steward")
     team_path = os.path.join(steward, "team.json")
 
-    # 使用运行中和收尾时的花名册检查名单与回执称呼。
+    # Check the roster and the receipt spelling both while running and when wrapping up.
     members: dict[str, dict] = {}
     seen_members = snapshots.get("members_seen", "{}")
     try:
@@ -1183,8 +1183,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"codename={named}" if members else "没有人",
     )
 
-    # 面板不再常驻成员名单：宽窄两帧里都不该出现旧版 `1. ● 阿岩 · worker · running` 成员行，
-    # 状态条仍是一行且落在宽度以内。
+    # The panel no longer keeps a member roster: no legacy `1. ● <name> · worker · running` member row in either width,
+    # and the status bar is still one line within the width.
     stale_rows = [m.group(0).strip() for frame in (foot, narrow) for m in OLD_ROSTER_ROW.finditer(ANSI_RE.sub("", frame))]
     bars = status_bar_lines(foot)
     add(
@@ -1207,8 +1207,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     after_esc = snapshots.get("after_esc", "")
     state_gone = not has_talking_to(after_esc)
-    # 显式回归判据（不靠「还允许按几次」的余数隐式兜住）：
-    # 按下前已等到空闲（提示「esc 退出」）就**只允许按一次**，第一下没退必须判红。
+    # Explicit regression criterion (not implicitly covered by the leftover "presses allowed" budget):
+    # when idle was already reached before the press (hint says "esc exit"), **only one press** is allowed and a first press that does not exit must be red.
     idle_first_press_missed = (
         snapshots.get("esc_idle_wait") == "idle" and snapshots.get("esc_gone_after") != "press#1"
     )
@@ -1256,18 +1256,18 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
     add("报告回到 boss 对话", bool(delivered), delivered[0].splitlines()[0] if delivered else f"本轮会话没有任务 {task_id} 的 boss 回执（给其他成员的头不算）：{session_path}")
 
-    # 仅检查实际回执首行，并允许代号恰好与内部名相同。
+    # Inspect only the receipt's actual first line, allowing a codename identical to the internal name.
     everyone = {n: m.get("codename") for n, m in members.items()}
-    # 两个头前缀都要认（`create_task` 时代是 `[report/done …]`，历史 talk 时代是 `[reply from …]`），
-    # 但代号/内部名的判据不放宽：头部 `from` 位置只能是成员的代号。
+    # Both header prefixes are accepted (`[report/done …]` in the create_task era, `[reply from …]` in the legacy talk era),
+    # but the codename/internal-name criterion is not relaxed: the `from` position may only hold a member's codename.
     prefixes = ("[report/done from", "[reply from")
     bad = [
         n
         for n, code in everyone.items()
         if code != n and any(text.startswith(f"{prefix} {n}]") for prefix in prefixes for text in delivered)
     ]
-    # 收件人绑定：首单是派给谁的，回执的 `from` 就必须是**那个人**的代号，
-    # 不能拿花名册里随便哪个成员的代号算通过（成员被解雇/换代后尤其如此）。
+    # Recipient binding: the receipt's `from` must be the codename of **that** member the first task went to,
+    # not any roster member's codename (especially after a member was fired or replaced).
     assignment = first_assignment(entries)
     wanted = recipient_codename(members, assignment) if assignment else ""
     heads = {m.group(1) for text in delivered if (m := RECEIPT_LABEL.match(text))}
@@ -1290,7 +1290,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     planned_ok, planned_detail = root_task_before_hire(entries)
     add("本轮先建根任务再首次招聘", planned_ok, planned_detail if entries else session_path)
 
-    # 输入的第一个字符不能被左侧竖线盖住（v0.4 的真 bug：输入 abcdef 只显示 bcdef）。
+    # The first typed character must not be covered by the left bar (a real v0.4 bug: typing abcdef showed only bcdef).
     typed = snapshots.get("typed", "")
     typed_ok = "abcdef" in typed
     add(
@@ -1300,8 +1300,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     cost = snapshots.get("cost", "")
-    # 成本总览成员列表仅显示中文名字或 boss(前台)，不再带英文 ID；
-    # 屏幕刚好没截到、但磁盘用量里能证明真的有记账时不误杀（在 detail 里说清）。
+    # The cost overview's member list shows only Chinese names or boss (front desk), without English IDs;
+    # when the screen simply missed the frame but the on-disk usage proves accounting really happened, do not fail it (say so in detail).
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
     cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
     cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
@@ -1313,7 +1313,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         else f"屏幕未截到，磁盘用量 {len(usage)} 名成员有 token 记录" if usage else "屏幕和磁盘都没有用量",
     )
 
-    # switch：标题要跟着换，而且这句话必须派给那个成员（不能还在 boss 手里）。
+    # switch: the title must follow, and this sentence must go to that member (no longer boss's).
     switch = snapshots.get("switch", "")
     who = snapshots.get("switch_who", "")
     titled = bool(who) and any(f"{label} {who}" in switch for label in TALKING_TO_LABELS)
@@ -1327,7 +1327,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     member = snapshots.get("switch_member", "")
     routed = bool(notice and notice in said)
     if not routed and member:
-        # 通知可能在两次抓屏之间消失，按派活原文和报告所属成员对账。
+        # The notification may vanish between two captures: reconcile by the dispatch text and the reporting member.
         for report in (Path(cwd) / ".pi/steward/teams/default/reports").glob("*.md"):
             body, _, _ = report.read_text(encoding="utf-8").partition("\n## Result\n")
             if f"\n- member: {member}\n" in body and f"\n## Task\n\n{SWITCH_TASK}\n" in body:
@@ -1339,10 +1339,10 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         "匹配到该成员的派活通知或对应报告" if routed else "未找到对应的派活通知和报告",
     )
 
-    # 聚焦视图：头部换成这个成员 + 下面是他的 **滚动窗口**。
-    # 注意判据不能用「全局搜 ┃▸」：编辑器焦点提示行本身就是 `┃▸ 正在和 … 说话`，
-    # 那样「窗口里一个字都没有」也会通过（审计据此驳回过一次）。下面三条都用
-    # `panel_window()` 把判定限制在「头部行之下、分隔线之上」这段真实窗口里。
+    # Focus view: the header switches to this member plus his **scroll window** underneath.
+    # The criterion must not be a global `┃▸` search: the editor focus hint line itself is `┃▸ talking to …`,
+    # which would let "not a single character in the window" pass (the audit rejected that once). All three checks below
+    # use `panel_window()` to confine the judgement to the real window between the header row and the separator.
     head = snapshots.get("switch_head", "")
     live = snapshots.get("switch_live", "")
     head_hit = bool(head) and head in live
@@ -1353,7 +1353,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"头部 `{head}` + 固定 8 行窗口" if head_hit and rows is not None and len(rows) == 8 else f"缺头部或窗口行数不对（head={head_hit}, rows={len(rows or [])}）",
     )
 
-    # 窗口里必须有**正文**：兜底文案（`… 正在思考（还没有输出）`）不算。
+    # The window must have **body text**: the fallback text (`… thinking (no output yet)`) does not count.
     first_body = snapshots.get("switch_first_body", "")
     add(
         "窗口里能看到成员的真正文（不是兜底文案/空白）",
@@ -1361,10 +1361,10 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         first_body if first_body else "窗口只有兜底文案或全空",
     )
 
-    # 决定性的一条：窗口里得出现过 `▸` 那一行。
-    # 为什么它比「两次抓屏不同」更硬：`▸` 只在 `focusWindow(live)` 的 live 非空时才有，
-    # 兜底文案（`$ 工具` / `… 正在思考`）与已说完的句子都是空格前缀。
-    # 把 live 喂成 undefined（实测做过），其它两条仍然绿，只有这条会红。
+    # The decisive one: a `▸` row must have appeared in the window.
+    # Why it is stronger than "two captures differ": `▸` exists only when `focusWindow(live)` has a non-empty live,
+    # while fallback text (`$ tool` / `… thinking`) and finished sentences all use a two-space prefix.
+    # Feeding live as undefined (measured) keeps the other two green and turns only this one red.
     live_row = snapshots.get("switch_live_row", "")
     add(
         "窗口里出现过「正在写」的那一行（▸）",
@@ -1372,21 +1372,21 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         live_row if live_row else "没抓到 ▸ 行（只有兜底文案或已说完的句子）",
     )
 
-    # 窗口内容在动（不是定格在一帧）：至少抓到过两个不同的正文版本。
-    # 这条与上一条互补：上一条证明「有正在写的行」，这条证明「屏幕在更新」。
+    # The window content moves (not frozen on one frame): at least two different body versions were captured.
+    # Complementary to the previous check: that one proves "a line is being written", this one proves "the screen updates".
     frames = int(snapshots.get("switch_frames", "0") or 0)
     add(
         "窗口内容在变（不是定格在一帧）",
         frames >= 2,
         f"抓到 {frames} 种不同窗口内容" if frames >= 2 else f"只抓到 {frames} 种，屏幕像停住了",
     )
-    # 加强证据（不进断言）：如果碰巧采到了 0.25 秒内 ▸ 行变化，打印出来。
+    # Stronger evidence (not part of the assertions): print it when a ▸ line happened to change within 0.25s.
     live_changed = snapshots.get("switch_live_changed", "")
     if live_changed:
         print(f"      （额外证据：▸ 行 {live_changed}）")
 
-    # 错字必须改掉，但「改写成什么样」不该绑死（模型可能写成 `Hello, World!`）。
-    # 同时核对运行目录外的 README 一个字节没动：--keep 指向用户项目时模型只能改子目录。
+    # The typo must be fixed, but "fixed into what" must not be pinned (the model may write `Hello, World!`).
+    # Also verify the README outside the run directory is untouched byte for byte: with --keep on a user project the model may only touch the subdirectory.
     readme = open(os.path.join(cwd, "README.md"), encoding="utf-8").read()
     low = readme.lower()
     fixed = "recieve" not in low and "helo" not in low and "hello" in low
@@ -1401,11 +1401,11 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
 
 def selfcheck() -> int:
-    """离线确定性探针：不启 pi、不碰 tmux、不调用任何模型。
+    """Offline deterministic probes: no pi, no tmux, no model call.
 
-    只覆盖易退化成「恒红/恒空转」的纯判据（目录隔离、根任务标题、会话顺序、成员首单、状态条宽度），
-    外加用假 tmux 跑真驱动函数的审批入册回归（含 Enter 无效的负控）。
-    真实模型链路（boss 是否先 `create_task` 再 `hire`、是否真去改 README）只能靠 `pnpm e2e` 验。
+    Covers only the pure criteria that easily degrade into "permanently red / permanently spinning" (directory isolation, root task title,
+    session order, member first task, status-bar width), plus a real-driver approval regression on fake tmux (including the negative control for an ignored Enter).
+    The real model path (whether boss calls `create_task` before `hire`, whether it really edits the README) can only be verified by `pnpm e2e`.
     """
     results: list[tuple[str, bool, str]] = []
 
@@ -1414,7 +1414,7 @@ def selfcheck() -> int:
 
     work = tempfile.mkdtemp(prefix="steward-e2e-selfcheck-")
     try:
-        # 1) --keep 指向用户项目：只能在它里面开全新子目录跑，外层 README 不许动。
+        # 1) --keep points at a user project: only a fresh subdirectory inside it may run, the outer README must not change.
         base_readme = os.path.join(work, "README.md")
         with open(base_readme, "w", encoding="utf-8") as fh:
             fh.write("# 我自己的项目\n\n别动我\n")
@@ -1427,7 +1427,7 @@ def selfcheck() -> int:
             f"cwd={os.path.relpath(cwd, work)} 铺了演示 README={seeded}",
         )
 
-        # 2) 任务名取 boss 根任务（active 那条）的 goal，剥掉 files/context/… 尾巴；v1 账本同样可读。
+        # 2) The task name comes from boss's root task (the active one) goal with the files/context/… tail stripped; v1 ledgers read the same.
         proj = os.path.join(work, "proj")
         os.makedirs(os.path.join(proj, ".pi/steward/teams/default"))
         with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
@@ -1475,14 +1475,14 @@ def selfcheck() -> int:
             call("hire", members=[{"name": "小满", "role": "worker"}]),
         ]
 
-        # 3) 新口径：自建根任务早于首次招聘；颠倒与 target=self 都各自判对。
+        # 3) New criterion: the self-created root task precedes the first hire; inverted order and target=self each fail on their own.
         expect("新流程判定：create_task 早于首次 hire", *root_task_before_hire(current_flow))
         relaxed = root_task_before_hire([call("create_task", target="self", goal="x"), call("hire", members=[])])
         expect("create_task(target=self) 也认作自建根任务", *relaxed)
         reversed_flow = root_task_before_hire([call("hire", members=[]), call("create_task", target="boss", goal="x")])
         expect("顺序颠倒判红", not reversed_flow[0], reversed_flow[1])
 
-        # 3') 真 Pi 的会话形状：先 create_task(target=boss) 立根单，再派给成员；首单不能被根单顶包。
+        # 3') Real Pi session shape: create_task(target=boss) creates the root task, then a dispatch to a member; the first task must not be shadowed by the root task.
         real_flow = [
             call("create_task", "c1", target="boss", goal="修复 README 里的错字"),
             result("create_task", "c1", taskId="t-root", target="boss"),
@@ -1507,7 +1507,7 @@ def selfcheck() -> int:
             repr(recipient_codename({"audit-member": {"codename": "小泉"}}, first or {})),
         )
 
-        # 4) 状态条判据：完整/截断算可见，改写判红，窄屏无任务段。
+        # 4) Status-bar criteria: full/truncated counts as visible, a rewrite fails, a narrow screen has no task segment.
         title = "修复 README 里的错字"
         wide = f"── steward · 对话对象 boss [1/3] · 3 人 · 1 运行 · {title} ──── esc 中断 ─"
         narrow = "── steward · 对话对象 boss [1/4] · 3 人 · 1 运行 ──── esc 中断 ─"
@@ -1517,8 +1517,8 @@ def selfcheck() -> int:
         expect("标题被改写判红", not title_visible(title, {"entered": "改一改别的"})[0], "换成别的标题不通过")
         expect("窄屏状态行没有任务段", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
 
-        # 4b) en 默认路径（`config.json` 不写 language ⇒ en）的最小覆盖：
-        #     状态条 / esc 提示 / 雇佣审批框 / cost 视图 boss 标签在两种语言下都判得动。
+        # 4b) Minimal coverage of the en default path (`config.json` without language ⇒ en):
+        #      status bar / esc hint / hire approval box / cost view boss label are all judgeable in both languages.
         en_title = "Fix the typo in README"
         en_wide = f"── steward · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
         en_narrow = "── steward · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
@@ -1554,8 +1554,8 @@ def selfcheck() -> int:
             bool(re.search(BOSS_COST_LABEL_RE, "boss(前台)")) and bool(re.search(BOSS_COST_LABEL_RE, "boss(front desk)")),
             BOSS_COST_LABEL_RE,
         )
-        # `/steward view` 与 `/steward cost` 的英文字面（`src/tui/view/text.ts` / `src/tui/cost/render.ts`）：
-        # 上面两条状态条/标签断言之外，这里再钉住 e2e 依赖的那几个 en 关键行不漂移。
+        # English literals of `/steward view` and `/steward cost` (`src/tui/view/text.ts` / `src/tui/cost/render.ts`):
+        # beyond the two status-bar/label assertions above, this pins the en key lines e2e relies on so they do not drift.
         en_cost_view = " Steward Cost & Token Analysis   $0.0000 · 0 tok · cache 0%"
         en_view = "● boss · thinking… · esc interrupt"
         expect(
@@ -1569,8 +1569,8 @@ def selfcheck() -> int:
             en_view,
         )
 
-        # 5) 填充横线按 src/tui/ui.ts:471-514 真实格式量：`left + " " + "─"*fill + " " + right + " ─"`，
-        #    任务分隔符 ` · ` 宽 3；真实标题宽度也要算对（emoji 不能按 1 列）。
+        # 5) The filler line is measured against the real format at src/tui/ui.ts:471-514: `left + " " + "─"*fill + " " + right + " ─"`,
+        #    the task separator ` · ` is 3 columns wide; the real title width must be computed correctly too (emoji are not 1 column).
         def bar(fill: int, right: str = "esc 中断") -> str:
             return "── steward · 对话对象 boss [1/3] · 3 人 · 1 运行" + " " + "─" * fill + f" {right} ─"
 
@@ -1581,11 +1581,11 @@ def selfcheck() -> int:
         roomy = title_on_status(title, {"entered": bar(40)})
         expect("放得下却没拼任务名判红", not roomy[0], roomy[1])
 
-        # 6) 收尾：失败保留可上传现场（含凭证遮盖），成功才按 STEWARD_E2E_CLEANUP 清理，
-        #    --keep 任何情况下都不删。
+        # 6) Wrap-up: on failure keep an uploadable scene (with secrets redacted), only success honours STEWARD_E2E_CLEANUP,
+        #    and --keep never deletes anything.
         retention_checks(expect, work)
 
-        # 7) 驱动层：假 tmux 跑真 `await_hire_approval`（不是只匹配屏幕文字）。
+        # 7) Driver layer: run the real `await_hire_approval` on fake tmux (not just matching screen text).
         driver_layer_checks(expect, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1598,10 +1598,10 @@ def selfcheck() -> int:
 
 
 def retention_checks(expect, work: str) -> None:
-    """用真实 `main()` 跑收尾三态：失败保留+脱敏证据、成功清理、`--keep` 不删。
+    """Run the three wrap-up states through the real `main()`: failure keeps redacted evidence, success cleans up, `--keep` never deletes.
 
-    夹具里真跑一遍 main（只把 drive/check 换成合成实现），断言的是端到端收尾行为，
-    不是对 workflow YAML 的字符串匹配。
+    The fixture really runs main (only drive/check are replaced by synthetic implementations); what is asserted is end-to-end wrap-up behaviour,
+    not string matching against the workflow YAML.
     """
     from unittest.mock import patch
 
@@ -1609,7 +1609,7 @@ def retention_checks(expect, work: str) -> None:
     root = os.path.join(work, "retain")
 
     def fake_drive(cwd, screen, session_dir, budget, busy_budget):
-        # 和真 drive 一样：屏幕快照落在 screen，stderr 落在 cwd/pi.stderr.log。
+        # Like the real drive: the screen snapshot lands in screen, stderr lands in cwd/pi.stderr.log.
         with open(screen, "w", encoding="utf-8") as fh:
             fh.write(f"FAIL 某断言\napi_key={secret}\n")
         with open(os.path.join(cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
@@ -1638,12 +1638,12 @@ def retention_checks(expect, work: str) -> None:
         base = os.path.join(root, tag) if keep_dir is None else keep_dir
         artifacts = os.path.join(root, f"{tag}-artifacts")
         environment = {"OPENAI_API_KEY": api_key, "STEWARD_E2E_CLEANUP": "1", "STEWARD_E2E_ARTIFACTS": artifacts}
-        # 失败/崩溃用 `--keep` 钉住目录便于断言现场；成功分支刻意不传 --keep，验证自动清理。
-        # `pin_keep` 可显式指定是否传 --keep：空结果用例要能不钉住，才能证明现场不会被清掉。
+        # Failure/crash pins the directory with `--keep` for assertions; the success branch deliberately omits --keep to verify automatic cleanup.
+        # `pin_keep` can force whether --keep is passed: the empty-result case must be able to not pin, to prove the scene is not deleted.
         pinned = (keep_dir is not None or check_impl is not passing) if pin_keep is None else pin_keep
         argv = ["e2e-tui.py", "--keep", base] if pinned else ["e2e-tui.py"]
-        # 嵌套跑的 main() 会把它自己的 PASS/FAIL 行印到 stdout：截进来当夹具噪声丢掉，
-        # 免得全绿的 selfcheck 输出里混进「故意判红」的合成断言；要断言诊断文案时再用 `capture` 收一份。
+        # A nested main() prints its own PASS/FAIL lines to stdout: capture them and drop them as fixture noise,
+        # so an all-green selfcheck output does not mix in the deliberately red synthetic assertions; capture again when asserting diagnostic text.
         sink = io.StringIO()
         code: int | None = None
         raised: BaseException | None = None
@@ -1655,11 +1655,11 @@ def retention_checks(expect, work: str) -> None:
                 contextlib.redirect_stdout(sink),
             ):
                 code = main()
-        except BaseException as err:  # noqa: BLE001 —— 夹具只收不乱接，用 error_sink 显式转手
+        except BaseException as err:  # noqa: BLE001 — the fixture only collects, never swallows; handed over explicitly via error_sink
             raised = err
         finally:
-            # 异常路径下 main() 里 `finish_run` 的「排障现场已保留」提示同样要收到 capture，
-            # 否则只能断言「异常仍上抛」，核不了「现场与副本都在」这句；故放 finally。
+            # On the exception path main()'s `finish_run` "debug scene kept" notice must be captured too,
+            # otherwise only "the exception still propagates" can be asserted, not "both the scene and the copy are there"; hence the finally.
             if capture is not None:
                 capture.append(sink.getvalue())
         if raised is not None:
@@ -1699,7 +1699,7 @@ def retention_checks(expect, work: str) -> None:
     )
     expect("成功分支不产生 artifact 目录", not os.path.exists(artifacts), f"残留={os.path.exists(artifacts)}")
 
-    # 未传 --keep 但开启 STEWARD_E2E_CLEANUP=1 时，失败也必须保留真实运行目录。
+    # Without --keep but with STEWARD_E2E_CLEANUP=1, a failure must still keep the real run directory.
     unpinned_fail_said: list[str] = []
     uf_code, _, uf_artifacts = run("unpinned-fail", failing, capture=unpinned_fail_said, pin_keep=False)
     uf_log = unpinned_fail_said[0] if unpinned_fail_said else ""
@@ -1715,11 +1715,11 @@ def retention_checks(expect, work: str) -> None:
         if uf_run and os.path.isdir(uf_run):
             shutil.rmtree(uf_run, ignore_errors=True)
 
-    # 一条断言都没执行：`all([])` 恒为 True，旧实现判绿、退出 0 并按成功清理，把唯一的失败现场删了，
-    # Nightly 也就没东西可上传。用替身 check 返回 [] 跑真 main()（同审查部的构造）。
-    # 这条刻意不传 --keep（pin_keep=False）且开着 STEWARD_E2E_CLEANUP=1：旧实现会把 mkdtemp 的运行目录
-    # 直接 rmtree 掉，新实现必须把现场留住。因为不传 --keep 时目录名由 mkdtemp 决定，
-    # 从 main() 自己的「工作目录」行取真实路径，而不是用 run() 拼的 base。
+    # No assertion ran: `all([])` is always True, so the old implementation went green, exited 0 and cleaned up as success, deleting the only failure scene,
+    # leaving Nightly nothing to upload. Runs the real main() with a stub check returning [] (same construction as the audit department).
+    # This one deliberately passes no --keep (pin_keep=False) and sets STEWARD_E2E_CLEANUP=1: the old implementation rmtree'd
+    # the mkdtemp run directory, the new one must keep the scene. Because without --keep the directory name is decided by mkdtemp,
+    # take the real path from main()'s own "working directory" line rather than the base assembled by run().
     empty = lambda *a, **k: []  # noqa: E731
     empty_said: list[str] = []
     code, empty_base, artifacts = run("empty", empty, capture=empty_said, pin_keep=False)
@@ -1742,16 +1742,16 @@ def retention_checks(expect, work: str) -> None:
         "一条断言都没有执行" in empty_log and "排障现场已保留" in empty_log,
         f"诊断={'有' if '一条断言都没有执行' in empty_log else '无'} 现场提示={'有' if '排障现场已保留' in empty_log else '无'}",
     )
-    # 这条刻意走 mkdtemp（不带 --keep），断言完自己把保留的现场删干净，
-    # 免得每次 --selfcheck 都在 /tmp 漏一个 steward-e2e-* 目录。
+    # This one deliberately goes through mkdtemp (no --keep) and deletes the kept scene afterwards,
+    # so every --selfcheck does not leak a steward-e2e-* directory into /tmp.
     if empty_run:
         shutil.rmtree(empty_run, ignore_errors=True)
 
-    # 结果处理阶段抛异常：旧实现把 gather 放在保护块之外，异常一冒就跳过 `finish_run`——
-    # 本地原始 screen.log / pi.stderr.log 虽因没走清理分支而仍在原地，但没人打印「排障现场已保留」，
-    # 也没有可下载的脱敏副本，Nightly 只剩一条无证据的 Traceback。
-    # 两个抛点各验一次：`list(results)` 不可遍历（读取阶段）与某条不是三元组（解包阶段）；
-    # 直用 `run()` 夹具（不是另建一套嵌套 patch），异常由 `error_sink` 接住。
+    # An exception during result handling: the old implementation had gather outside the protection block, so an exception skipped `finish_run` —
+    # local raw screen.log / pi.stderr.log stayed in place simply because the cleanup branch was skipped, but nobody printed "debug scene kept"
+    # and there was no downloadable redacted copy, leaving Nightly with an evidence-free Traceback.
+    # Both throw sites are checked once: `list(results)` not iterable (read phase) and an entry that is not a triple (unpack phase);
+    # the `run()` fixture is used directly (not another nested patch) and the exception is caught by `error_sink`.
     class Uniterable:
         def __iter__(self):
             raise TypeError("结果对象不可遍历")
@@ -1769,7 +1769,7 @@ def retention_checks(expect, work: str) -> None:
         run_cwd = os.path.join(raised_base, os.listdir(raised_base)[0]) if os.path.isdir(raised_base) and os.listdir(raised_base) else ""
         local = bool(run_cwd) and os.path.isfile(os.path.join(run_cwd, "screen.log")) and os.path.isfile(os.path.join(run_cwd, "pi.stderr.log"))
         uploaded = sorted(os.listdir(raised_artifacts)) if os.path.isdir(raised_artifacts) else []
-        # 两份副本必须真的脱过敏：只验「文件存在」会让空副本 / 未脱敏副本假绿。
+        # Both copies must really be redacted: only checking "the file exists" would green an empty or unredacted copy.
         copies = [open(os.path.join(raised_artifacts, n), encoding="utf-8", errors="replace").read() for n in uploaded]
         expect(
             f"结果{('读取' if case == 'uniterable' else '解包')}阶段抛异常：原异常仍上抛、现场与两份脱敏副本都在",
@@ -1786,11 +1786,11 @@ def retention_checks(expect, work: str) -> None:
     code, base, artifacts = run("keep", passing, keep_dir=os.path.join(root, "keep"))
     expect("成功且显式 --keep 时不清理", code == 0 and os.path.isdir(base), f"退出码={code}")
 
-    # 真实屏宽折行：80 列窗格里长凭证被终端软折成多段（此处 2 段），副本里不得留下任何残片。
+    # Real screen wrapping: in an 80-column pane a long credential is soft-wrapped by the terminal into several segments (2 here); no residue may remain in the copy.
     wide = "sk-proj-" + "".join(chr(0x30 + i % 10) + chr(0x61 + i % 26) for i in range(56))
 
     def wrap_drive(cwd, screen, session_dir, budget, busy_budget):
-        # 按 80 列折算：前缀 + 每行 38 字符，行间断行处是换行 + 续行缩进（终端折行的实际形态）。
+        # Wrapped at 80 columns: prefix + 38 characters per line, line breaks as newline + continuation indent (the actual shape of terminal wrapping).
         chunks = [wide[i : i + 38] for i in range(0, len(wide), 38)]
         with open(screen, "w", encoding="utf-8") as fh:
             fh.write("FAIL 抬手到网络层\n")
@@ -1804,12 +1804,12 @@ def retention_checks(expect, work: str) -> None:
     code, base, artifacts = run("wrap", failing, drive_impl=wrap_drive, api_key=wide)
     wrap_cwd = os.path.join(base, os.listdir(base)[0])
     wrap_screen = os.path.join(wrap_cwd, "screen.log")
-    # 期望值与归一化都由本用例手写：从生产函数 `_secret_fragments` / `_compact_for_match`
-    # 推导，会让实现坏掉时断言跟着一起坏（苏禾判过的 P1）。
+    # Expected values and normalization are hand-written in this case: deriving them from the production functions `_secret_fragments` / `_compact_for_match`
+    # would break the assertion together with the implementation (a P1 flagged by the audit department).
     probes = [wide[i : i + 8] for i in (0, 13, 27, 38, 44)]
 
     def unfold(body: str) -> str:
-        """测试自备的折行归一：去掉换行、行首缩进与框线字符（不调用生产 helper）。"""
+        """Test-local wrap normalization: strip newlines, line-indent and border characters (no production helper call)."""
         return "".join(ch for ch in body if ch not in "\r\n \u2500\u2501\u2502\u2503\u256d\u2570\u2571\u2572")
 
     uploaded = ["screen.log", "pi.stderr.log"]
@@ -1822,8 +1822,8 @@ def retention_checks(expect, work: str) -> None:
         body = open(path, encoding="utf-8").read()
         flat = unfold(body)
         residual += [f"{name}:{probe}" for probe in probes if probe in body or probe in flat]
-    # 夹具必须真折行（至少 3 行：抬头 + 首段 + 续段）；折行本身得看未脱敏的本地现场，
-    # 因为副本把跨行区间合成一个 `[redacted]`，折行痕迹在副本里自然消失了。
+    # The fixture must really wrap (at least 3 lines: header + first segment + continuation); wrapping itself needs the unredacted local scene,
+    # because the copy merges the cross-line range into one `[redacted]` and the wrap trace naturally disappears from it.
     local_body = open(wrap_screen, encoding="utf-8").read()
     local_stderr = open(os.path.join(wrap_cwd, "pi.stderr.log"), encoding="utf-8").read()
     wrapped_lines = max(len(local_body.splitlines()), len(local_stderr.splitlines())) >= 3
@@ -1841,7 +1841,7 @@ def retention_checks(expect, work: str) -> None:
         f"stderr401={'401' in local_stderr} 拼回={'是' if wide in _compact_for_match(local_body)[0] else '否'}",
     )
 
-    # 短合成凭证（<8 字符，比残片窗口还短）：只能整串遮盖，且不得改动周边文本。
+    # Short synthetic credential (<8 characters, shorter than the fragment window): the whole string must be masked, with surrounding text untouched.
     short_key = "s3cr37"
     short_body = f"OPENAI_API_KEY={short_key}\nreason=invalid_api_key ({short_key})\n"
 
@@ -1866,7 +1866,7 @@ def retention_checks(expect, work: str) -> None:
         "本地 screen.log 里的凭证被就地抹掉了",
     )
 
-    # 残片表就是手写的 8 字符窗口序列（期望值在本用例里写死，不由生产函数推导）。
+    # The fragment table is the hand-written sequence of 8-character windows (expected values hard-coded in this case, not derived from production).
     windowed = "abcdefghijklmnop"
     expected_windows = [
         "abcdefgh",
@@ -1886,7 +1886,7 @@ def retention_checks(expect, work: str) -> None:
         f"实际={len(actual_windows)} 项 期望={len(expected_windows)} 项",
     )
 
-    # 重复窗口去重：固定制凭证里同一 8 字符片段只入表一次，避免同一位置反复入表。
+    # Deduplicate repeated windows: the same 8-character fragment of a fixed credential enters the table only once, avoiding repeated entries at one position.
     repetitive = "abababab" * 4
     fragments_of = _secret_fragments(repetitive)
     expect(
@@ -1895,7 +1895,7 @@ def retention_checks(expect, work: str) -> None:
         f"入表={len(fragments_of)} 去重后={len(set(fragments_of))}",
     )
 
-    # 脱敏步骤本身抛错：上传目录里不得留任何原文（先复制再脱敏的旧写法会在此报红）。
+    # The redaction step itself throws: no plaintext may remain in the upload directory (the old copy-then-redact version fails here).
     raise_dir = os.path.join(root, "redact-raise")
     os.makedirs(raise_dir, exist_ok=True)
     raise_src = os.path.join(root, "raise-src")
@@ -1925,24 +1925,24 @@ def retention_checks(expect, work: str) -> None:
     def read_or_empty(path: str) -> str:
         return open(path, encoding="utf-8", errors="replace").read() if os.path.isfile(path) else ""
 
-    # 缺源分支清理旧副本时遇到「旧位置被目录占住」：IsADirectoryError 不得穿出 finish_run，
-    # 只报警、继续收集后面的 pi.stderr.log，且 E2E 原始失败信息仍在。
+    # Cleaning stale copies on the missing-source branch hits "old location occupied by a directory": IsADirectoryError must not escape finish_run,
+    # only warn, keep collecting the following pi.stderr.log, and the original E2E failure message must survive.
     run_occupied = os.path.join(root, "occupied")
     run_occupied_cwd = os.path.join(run_occupied, "run")
     os.makedirs(run_occupied_cwd, exist_ok=True)
     occupied_artifacts = os.path.join(run_occupied, "artifacts")
     os.makedirs(occupied_artifacts, exist_ok=True)
-    # 上一轮的 screen.log 副本位置被一个目录占住（unlink 它会抛 IsADirectoryError）。
+    # The previous round's screen.log copy location is occupied by a directory (unlinking it raises IsADirectoryError).
     os.makedirs(os.path.join(occupied_artifacts, "screen.log"))
     with open(os.path.join(occupied_artifacts, "screen.log", "旧内容"), "w", encoding="utf-8") as fh:
         fh.write("上一轮塞进去的东西\n")
-    # 本轮 screen.log 源缺失，但 pi.stderr.log 照常产出。
+    # This round's screen.log source is missing, but pi.stderr.log is produced as usual.
     occupied_stderr = os.path.join(run_occupied_cwd, "pi.stderr.log")
     with open(occupied_stderr, "w", encoding="utf-8") as fh:
         fh.write(f"原始失败: 脱手到网络层 api_key={secret}\n")
     warnings = io.StringIO()
     cleared: list[bool] = []
-    # 变异验证锚点：这里捕获异常并判红（不抛），确保「缺源分支被挪回 try 外」时报一条 FAIL。
+    # Mutation-verification anchor: catch the exception here and fail (do not raise), so moving the missing-source branch back outside the try reports a FAIL.
     try:
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": occupied_artifacts}),
@@ -1970,7 +1970,7 @@ def retention_checks(expect, work: str) -> None:
         and "排障现场已保留" in said,
         f"异常逃出={'是' if cleared != [True] else '否'} 上报={occupied_uploaded} 有告警={'::warning::' in said} 原始失败行={'排障现场已保留' in said}",
     )
-    # 上传副本照旧脱敏，原始 E2E 失败信息仍在（不被收集失败盖掉）。
+    # Upload copies are still redacted, and the original E2E failure message survives (not hidden by the collection failure).
     occupied_copy = read_or_empty(os.path.join(occupied_artifacts, "pi.stderr.log"))
     expect(
         "目录占用时 stderr 副本仍脱敏且原始失败信息在",
@@ -1978,8 +1978,8 @@ def retention_checks(expect, work: str) -> None:
         f"副本={'有' if occupied_copy else '无'} 原文混入={secret in occupied_copy} 失败信息={'原始失败' in occupied_copy}",
     )
 
-    # 空密钥（未配 secret 时脚本压根不跑，这里只保证脱敏路径不炸不改文本）：
-    # 无凭证可遮时 `redact_text` 原样返回，日志不被误改。
+    # Empty secret (the script does not run at all without a configured secret; this only guarantees the redaction path neither throws nor rewrites text):
+    # with nothing to mask `redact_text` returns the input unchanged, and the log is not altered by mistake.
     plain_text = "FAIL 演示失败\nTraceback ...\napi_key=<空>\n"
     expect(
         "空密钥时脱敏不改文本也不报错",
@@ -1987,8 +1987,8 @@ def retention_checks(expect, work: str) -> None:
         f"空串={redact_text(plain_text, secret='') == plain_text} None={redact_text(plain_text, secret=None) == plain_text}",
     )
 
-    # 同源分支只是防御：nightly.yml 每次运行都新开一个证据目录（带 run_id/run_attempt），
-    # 脚本的 mkdtemp / --keep 运行目录在另一棵树，正常流程永不走到同源分支。
+    # The same-source branch is only a defence: nightly.yml opens a new evidence directory per run (with run_id/run_attempt),
+    # and the script's mkdtemp / --keep run directory is a different tree, so the normal flow never reaches it.
     workflow_paths = _nightly_artifact_paths()
     e2e_artifacts_env = _nightly_env("STEWARD_E2E_ARTIFACTS")
     upload_root = os.path.join("/tmp/gha-runner-temp", "e2e-artifacts", "1001-1")
@@ -2014,7 +2014,7 @@ def retention_checks(expect, work: str) -> None:
         f"上传路径={len(workflow_paths)} 项 清单吻合={names_ok} 同根={len(under_root)} 重叠={overlaps or '无'} env={e2e_artifacts_env or '缺'}",
     )
 
-    # 两次 Nightly 运行（同一 runner.temp、不同 run_id/attempt）：新目录不得拾取上一轮的旧副本。
+    # Two Nightly runs (same runner.temp, different run_id/attempt): the new directory must not pick up the previous round's stale copies.
     first_run = _nightly_artifact_paths(run_id="1001", run_attempt="1")
     second_run = _nightly_artifact_paths(run_id="1002", run_attempt="1")
     rerun_same = _nightly_artifact_paths(run_id="1001", run_attempt="2")
@@ -2027,8 +2027,8 @@ def retention_checks(expect, work: str) -> None:
         and all(os.path.dirname(p) != os.path.dirname(q) for p in first_run for q in rerun_same),
         f"首轮目录={len(set(os.path.dirname(p) for p in first_run))} 次轮={os.path.dirname(second_run[0]) if second_run else '缺'} 重跑={os.path.dirname(rerun_same[0]) if rerun_same else '缺'}",
     )
-    # 真正的隔离：上一轮目录里留两份旧副本（含 `.part`），本轮在另一目录跑收尾，
-    # 不得把旧内容当本轮证据，旧目录也不得被本轮改写。
+    # Real isolation: the previous round's directory holds two stale copies (including `.part`), this round wraps up in another directory,
+    # so the old content must not be taken as this round's evidence and the old directory must not be rewritten.
     iso_root = os.path.join(root, "runs")
     iso_run1 = os.path.join(iso_root, "artifacts-1001-1")
     iso_run2 = os.path.join(iso_root, "artifacts-1002-1")
@@ -2057,7 +2057,7 @@ def retention_checks(expect, work: str) -> None:
         f"新目录={iso_fresh} 本轮内容={'在' if '本轮失败' in iso_fresh_body else '缺'} 上轮目录变动={sorted(os.listdir(iso_run1)) != iso_run1_before}",
     )
 
-    # 源本轮没产出：上一轮遗留的副本必须清掉，不能当本轮证据上传（整条收尾路径，不单测 helper）。
+    # The source produced nothing this round: the previous round's leftover copies must be removed, not uploaded as this round's evidence (the whole wrap-up path, not just the helper).
     stale_root = os.path.join(root, "stale")
     stale_cwd = os.path.join(stale_root, "run")
     os.makedirs(stale_cwd, exist_ok=True)
@@ -2068,7 +2068,7 @@ def retention_checks(expect, work: str) -> None:
         fh.write(f"上一轮的旧现场 api_key={secret}\n")
     with open(f"{stale_screen}.part", "w", encoding="utf-8") as fh:
         fh.write("半个旧副本\n")
-    # 本轮一个证据都没产出（源文件根本不存在）。
+    # This round produced no evidence at all (the source files do not exist).
     with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": stale_artifacts}):
         finish_run(stale_root, os.path.join(stale_cwd, "screen.log"), stale_cwd, passed=False, keep=True)
     leftovers = sorted(os.listdir(stale_artifacts))
@@ -2078,7 +2078,7 @@ def retention_checks(expect, work: str) -> None:
         f"遗留={leftovers or '无'}",
     )
 
-    # 源与上传目标同路径：绝不就地改写，只保留本地原日志并明确报告不上传。
+    # Source and upload target share a path: never rewrite in place, keep only the local raw log and report explicitly that nothing is uploaded.
     same_dir = os.path.join(root, "same-path")
     os.makedirs(same_dir, exist_ok=True)
     same_log = os.path.join(same_dir, "screen.log")
@@ -2093,8 +2093,8 @@ def retention_checks(expect, work: str) -> None:
         f"上报={written} 现场被改写={'是' if f'api_key={secret}' not in same_after else '否'}",
     )
 
-    # 软链别名：上传目录是运行目录的软链时，两条路径 abspath 不同但指向同一份原始日志。
-    # 旧实现按 abspath 判同源会把本地现场当「旧副本」删掉，必须按 realpath/samefile 认出来。
+    # Symlink alias: when the upload directory is a symlink to the run directory the two paths differ by abspath but point at the same raw log.
+    # Judging same-source by abspath made the old implementation delete the local scene as a "stale copy"; it must be recognized by realpath/samefile.
     alias_run = os.path.join(root, "alias", "run")
     os.makedirs(alias_run, exist_ok=True)
     alias_screen = os.path.join(alias_run, "screen.log")
@@ -2113,7 +2113,7 @@ def retention_checks(expect, work: str) -> None:
         alias_raised.append(True)
     except OSError:
         alias_raised.append(False)
-    # 变异锚点：旧「abspath 判同源」实现会把现场当旧副本删掉，这里不能直接抛 Traceback。
+    # Mutation anchor: the old "compare abspath" implementation deletes the scene as a stale copy; this must not surface as a bare Traceback.
     alias_exists = os.path.isfile(alias_screen)
     alias_after = (
         (os.path.getsize(alias_screen), hashlib.sha256(open(alias_screen, "rb").read()).hexdigest())
@@ -2130,7 +2130,7 @@ def retention_checks(expect, work: str) -> None:
         f"异常={'无' if alias_raised == [True] else '有'} 软链={'在' if os.path.islink(alias_artifacts) else '没了'} 现场={'在' if alias_exists else '被删'} 字节一致={alias_after == alias_before} 目录={alias_files}",
     )
 
-    # 探针自身崩溃（Traceback）同样按失败保留现场，而不是把目录连带证据一起丢掉。
+    # The probe crashing itself (Traceback) also keeps the scene on failure, instead of throwing the directory and its evidence away.
     with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_CLEANUP": "1"}):
         try:
             run("crash", failing, drive_impl=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
@@ -2144,8 +2144,8 @@ def retention_checks(expect, work: str) -> None:
         f"base={'在' if os.path.isdir(os.path.join(root, 'crash')) else '没了'}",
     )
 
-    # 脱敏落盘中途 I/O 失败：只报警、不抛（不掩盖 E2E 原始失败），且不留原文。
-    # 造一个「artifacts 路径被普通文件占住」的现场：目录建不出来，写入必然失败。
+    # I/O failure halfway through writing the redacted copy: warn only, do not raise (never hide the original E2E failure), and leave no plaintext.
+    # Build a scene where the artifacts path is occupied by a regular file: the directory cannot be created and the write must fail.
     broken = os.path.join(root, "broken-artifacts")
     with open(broken, "w", encoding="utf-8") as fh:
         fh.write("occupied\n")
@@ -2167,7 +2167,7 @@ def retention_checks(expect, work: str) -> None:
 
 
 def driver_layer_checks(expect, work: str) -> None:
-    """用假 tmux 验证发送 Enter 与审批入册。"""
+    """Verify sending Enter and the approval registration on fake tmux."""
     from unittest.mock import patch
 
     root = os.path.join(work, "drive")
@@ -2263,16 +2263,16 @@ def driver_layer_checks(expect, work: str) -> None:
     )
 
 
-# nightly 上传的证据清单：只有这两份（合成夹具的屏幕快照与 Pi stderr），
-# 凭证、会话账本、team.json 一律不拷进 artifact 目录。
+# The evidence list nightly uploads: only these two (the synthetic fixture's screen snapshot and Pi stderr);
+# credentials, the session ledger and team.json are never copied into the artifact directory.
 ARTIFACT_EVIDENCE = ("screen.log", "pi.stderr.log")
 
-# nightly.yml 里上传步骤的固定证据清单：脚本侧读回来做「上传目录与运行目录互不重叠」的断言。
+# The fixed evidence list of the upload step in nightly.yml: the script reads it back to assert "upload directory and run directory do not overlap".
 NIGHTLY_WORKFLOW = os.path.join(REPO, ".github", "workflows", "nightly.yml")
 
 
 def _nightly_env(name: str) -> str:
-    """读 nightly.yml E2E 步骤里某个 env 的表达式原文（找不到返回空串）。"""
+    """Read the raw expression of one env in nightly.yml's E2E step (empty string when missing)."""
     with open(NIGHTLY_WORKFLOW, encoding="utf-8") as fh:
         lines = fh.read().split("\n")
     for line in lines:
@@ -2285,7 +2285,7 @@ def _nightly_env(name: str) -> str:
 def _nightly_artifact_paths(
     runner_temp: str = "/tmp/gha-runner-temp", run_id: str = "1001", run_attempt: str = "1"
 ) -> list[str]:
-    """从 nightly.yml 上传步骤的 `path:` 块里提取证据清单（把 runner.temp 与 run 相关的表达式换成给定值）。"""
+    """Extract the evidence list from the `path:` block of the upload step in nightly.yml (runner.temp and run expressions replaced by given values)."""
     with open(NIGHTLY_WORKFLOW, encoding="utf-8") as fh:
         lines = fh.read().split("\n")
     in_upload = False
@@ -2302,7 +2302,7 @@ def _nightly_artifact_paths(
             if stripped == "path: |":
                 indent = len(line) - len(line.lstrip())
             continue
-        # `path:` 块只含比键更深缩进的行，遇到第一行等/更浅缩进就结束。
+        # The `path:` block only holds lines indented deeper than the key and ends at the first line with equal or shallower indentation.
         if not stripped:
             continue
         if len(line) - len(line.lstrip()) <= indent:
@@ -2315,16 +2315,16 @@ def _nightly_artifact_paths(
     return found
 
 
-# 终端把长凭证折行时只是插入换行，有的视图还会在续行前补 `│`/`─` 之类框线；
-# 归一化时把这些「拼接字符」和续行前的行首空格删掉，碎片才能重新拼回完整密钥再匹配。
+# When a terminal wraps a long credential it only inserts newlines, and some views add `│`/`─` border characters before the continuation;
+# normalization removes these "join characters" and the leading spaces before continuations, so fragments can be reassembled into the full secret before matching.
 WRAP_JOIN_CHARS = "\r\n\u2500\u2501\u2502\u2503\u2570\u256d\u2571\u2572"
-# 残片窗口长度：任意 ≥8 字符的折行残片必含一个 8 字符滑动窗口，扫这一档足够。
+# Fragment window length: any wrapped fragment of >=8 characters must contain an 8-character sliding window, so this one step is enough.
 FRAGMENT_MIN = 8
 REDACTED = "[redacted]"
 
 
 def _compact_for_match(text: str) -> tuple[str, list[int]]:
-    """删掉折行拼接字符（换行、框线、其后的行首空格），返回 (紧凑串, 每个字符在原文中的下标)。"""
+    """Remove wrap join characters (newlines, borders and the leading spaces after them); returns (compact string, index of each character in the original)."""
     parts: list[str] = []
     indices: list[int] = []
     strip_leading_space = False
@@ -2341,18 +2341,18 @@ def _compact_for_match(text: str) -> tuple[str, list[int]]:
 
 
 def _secret_fragments(secret: str) -> list[str]:
-    """密钥的 8 字符滑动窗口；重复窗口去重（固定制凭证的同一片段只入表一次）。"""
+    """The secret's 8-character sliding windows; repeated windows deduplicated (the same fragment of a fixed credential enters the table once)."""
     if len(secret) < FRAGMENT_MIN:
         return [secret]
     return list(dict.fromkeys(secret[i : i + FRAGMENT_MIN] for i in range(len(secret) - FRAGMENT_MIN + 1)))
 
 
 def redact_text(text: str, secret: str | None = None) -> str:
-    """把模型凭证原文从文本里抹掉，含被折行拆成多段的碎片。
+    """Strip the model credential from the text, including fragments split across wraps.
 
-    先把折行拼接字符剔掉得到紧凑串，在其中逐一查找凭证的 8 字符滑动窗口；
-    命中区间（含被剔掉的那几个拼接字符）合并后整段替换为 `[redacted]`，
-    其余日志（含正常报错文本）原样保留。不匹配完整密钥，短凭证按整串匹配。
+    First remove the wrap join characters to get a compact string and search the credential's 8-character sliding windows in it;
+    merge the hit ranges (including the removed join characters) and replace each merged range with `[redacted]`,
+    keeping all other log text (including normal error messages) as-is. The full secret is not required to match; short credentials match as a whole string.
     """
     secret = os.environ.get("OPENAI_API_KEY") if secret is None else secret
     if not secret:
@@ -2383,11 +2383,11 @@ def redact_text(text: str, secret: str | None = None) -> str:
 
 
 def _same_file(a: str, b: str) -> bool:
-    """两个路径是否指向同一份文件/同一位置。
+    """Whether two paths point at the same file/location.
 
-    先比对 `realpath`（消解软链别名：上传目录是运行目录的软链时，两条路径拼回来是同一份
-    原始日志），文件都存在时再叠一层 `samefile`（消解硬链等）。单看 `abspath` 会把软链
-    当成两份不同文件，进而把本地现场当「旧副本」删掉。
+    Compare `realpath` first (resolving symlink aliases: when the upload directory is a symlink to the run directory the two paths resolve to the same
+    raw log), then layer `samefile` when both files exist (resolving hard links etc.). abspath alone would treat a symlink as two different files
+    and delete the local scene as a "stale copy".
     """
     if os.path.realpath(a) == os.path.realpath(b):
         return True
@@ -2398,10 +2398,10 @@ def _same_file(a: str, b: str) -> bool:
 
 
 def _discard_stale(dst: str) -> bool:
-    """删掉上一轮遗留的上传副本（含 `.part` 残片），返回是否真的删掉了至少一个。
+    """Delete the previous round's leftover upload copies (including `.part` fragments); returns whether at least one was really deleted.
 
-    只忽略「本来就不存在」这一类；旧副本位置被目录占住等其余 OSError 向上报，
-    由调用方的逐文件 `try/except OSError` 处理（不静默当作「已清理」）。
+    Only "it did not exist anyway" is ignored; other OSErrors (e.g. a stale copy location occupied by a directory) propagate to the caller's
+    per-file `try/except OSError` (never silently treated as "already cleaned").
     """
     removed = False
     for path in (dst, f"{dst}.part"):
@@ -2412,16 +2412,16 @@ def _discard_stale(dst: str) -> bool:
 
 
 def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
-    """把屏幕快照与 Pi stderr 的**脱敏副本**写进 artifact 目录，返回实际写出的路径。
+    """Write **redacted copies** of the screen snapshot and Pi stderr into the artifact directory; returns the paths actually written.
 
-    先读进内存、脱敏后才落盘：任何一步 I/O 失败都不会把未脱敏的原文留在上传目录
-    （原先先 copyfile 再就地脱敏，脱敏写失败时原文已经躺在待上传目录里）。
-    源本轮没产出时清掉上一轮的旧副本，不留过期现场。
-    同源分支只是防御性兜底：源与本轮目标解析后是同一份文件（含软链别名）时不碰它，
-    只把该文件排除出返回列表、原文件一字不改；Nightly 的每次上传目录都是新开的，与
-    `mkdtemp`（或 `--keep`）的运行目录互不重叠，正常流程走不到这里。
-    收集是尽力而为：逐文件的任何 I/O 失败（含清理旧副本时遇到目录占用）只报警、不抛，
-    免得掩盖 E2E 本身的失败，也免得一个文件出错就跳过后面还没收集的证据。
+    Read into memory and redact before writing: an I/O failure at any step never leaves unredacted plaintext in the upload directory
+    (the old code did copyfile first and redacted in place, so a failed redaction write left the plaintext sitting in the upload directory).
+    When the source produced nothing this round, remove the previous round's stale copies so no expired scene is left behind.
+    The same-source branch is a defensive fallback only: when source and this round's target resolve to the same file (including symlink aliases) it is left alone —
+    the file is only excluded from the returned list and never modified; every Nightly upload directory is newly opened and never overlaps the
+    `mkdtemp` (or `--keep`) run directory, so the normal flow never reaches this point.
+    Collection is best effort: any per-file I/O failure (including a directory occupying a stale copy) only warns, never raises,
+    so the E2E's own failure is not hidden and one bad file does not skip the evidence still to be collected after it.
     """
     written: list[str] = []
     sources = {"screen.log": screen, "pi.stderr.log": stderr_log}
@@ -2434,24 +2434,24 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
         src = sources[name]
         dst = os.path.join(artifacts, name)
         tmp = f"{dst}.part"
-        # 防御性兜底：源与本轮要写的目标实际上是同一份文件时绝不脱敏、绝不清理，
-        # 只把该文件排除出返回列表（不上传），原文件一个字都不改。判定用 `_same_file`
-        # （realpath + samefile）：上传目录是运行目录的软链时 abspath 看不出来，
-        # 会通过软链把本地原始证据删掉。
-        # Nightly 的上传目录每次运行都是新开的（nightly.yml 带 `github.run_id`/`run_attempt`），
-        # 运行目录是 `mkdtemp`（或 `--keep`）另开的树，两者互不重叠 ⇒ 正常流程走不到这条分支。
+        # Defensive fallback: when source and this round's target really are the same file, never redact and never clean up,
+        # only exclude that file from the returned list (no upload) and leave it byte for byte. The decision uses `_same_file`
+        # (realpath + samefile): when the upload directory is a symlink to the run directory abspath cannot tell, and the local
+        # raw evidence would be deleted through the symlink.
+        # Every Nightly upload directory is newly opened (nightly.yml carries `github.run_id`/`run_attempt`), while the run directory is a separate
+        # tree from `mkdtemp` (or `--keep`); the two never overlap ⇒ the normal flow never reaches this branch.
         if _same_file(src, dst):
             print(f"::warning::证据 {name} 与上传目标同路径；保留本地原日志，不上传该文件")
             continue
         try:
-            # 本轮没产出该文件：不能留着上一轮的副本当本轮证据上传。
+            # This round produced no such file: the previous round's copy must not be kept and uploaded as this round's evidence.
             if not os.path.isfile(src):
                 stale = _discard_stale(dst)
                 print(
                     f"::warning::证据 {name} 本轮未生成（{src}）；{'已清理遗留副本' if stale else '无遗留副本'}，不上传"
                 )
                 continue
-            # 先清掉上一次可能残留的同名副本，免得本次失败时把旧原文留在待上传目录。
+            # Remove a same-named stale copy from the last attempt first, so a failure now does not leave old plaintext in the upload directory.
             _discard_stale(dst)
             with open(src, encoding="utf-8", errors="replace") as fh:
                 safe = redact_text(fh.read())
@@ -2459,8 +2459,8 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
                 fh.write(safe)
             os.replace(tmp, dst)
         except OSError as err:
-            # 清理旧副本也可能失败（例如旧位置被目录占住 → IsADirectoryError）：
-            # 一并落在这里，只报警并继续收集下一个文件。
+            # Cleaning the stale copy may fail too (e.g. the old location is occupied by a directory → IsADirectoryError):
+            # handled here as well, warning and continuing with the next file.
             print(f"::warning::证据 {name} 未能收集进 artifact 目录（{err}）；不上传未脱敏原文")
             continue
         finally:
@@ -2471,11 +2471,11 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
 
 
 def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> None:
-    """收尾：失败就地保留现场并打印可上传路径；成功才按 `STEWARD_E2E_CLEANUP=1` 清理。
+    """Wrap up: on failure keep the scene in place and print the uploadable path; only on success clean up per `STEWARD_E2E_CLEANUP=1`.
 
-    `--keep` 是用户指定的目录，任何情况下都不删。清理只在成功后做，避免断言失败时
-    把 screen.log 与 pi.stderr.log 这条唯一证据连同运行目录一起 rmtree 掉。
-    本地原始日志始终不动；设了 `STEWARD_E2E_ARTIFACTS` 时另行写出脱敏副本供上传。
+    `--keep` is a user-specified directory and is never deleted. Cleanup only happens after success, so a failed assertion does not
+    rmtree the run directory together with its only evidence, screen.log and pi.stderr.log.
+    The local raw logs are never touched; with `STEWARD_E2E_ARTIFACTS` set, redacted copies are additionally written for upload.
     """
     if not passed:
         stderr_log = os.path.join(cwd, "pi.stderr.log")
@@ -2536,23 +2536,23 @@ def main() -> int:
         snapshots["base_readme_sha"] = base_sha
         results = check(cwd, session_dir, snapshots)
         print()
-        # 结果处理与通过判定也在这同一个保护块里：`results` 不可遍历、或某一条不是三元组
-        # 而在打印解包时报错，异常若冒到 try 外，`finish_run` 就被整段跳过—本地原始
-        # screen.log / pi.stderr.log 虽因没走到清理分支而仍在原地，却没人打印「排障现场
-        # 已保留」，也没有任何可下载的脱敏副本，Nightly 只能看到一条无证据的 Traceback。
+        # Result handling and the pass decision live inside this same protection block too: `results` not iterable, or an entry that is not a triple
+        # failing while printing the unpack, would — if the exception escaped the try — skip `finish_run` entirely. The raw local
+        # screen.log / pi.stderr.log would still be in place because the cleanup branch was never reached, but nobody prints "debug scene
+        # kept" and there is no downloadable redacted copy, leaving Nightly with only an evidence-free Traceback.
         items = list(results)
         for name, ok, detail in items:
             print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
         passed = all(ok for _, ok, _ in items) if items else False
     except BaseException:
-        # 探针自己崩溃（或结果处理阶段抛错）时同样按失败收尾：就地保留现场并把脱敏
-        # 副本复制进 artifact 目录，然后照旧上抛，原始 Traceback 仍可见。
+        # When the probe crashes itself (or result handling throws), wrap up as a failure too: keep the scene in place, copy the redacted
+        # copies into the artifact directory, then re-raise as before so the original Traceback stays visible.
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
         raise
 
-    # 一条断言都没执行时 `all([])` 恒为 True：旧实现会判绿、退出 0 并按成功清理，
-    # 把唯一的失败现场连目录一起删掉，Nightly 也就没有证据可上传。
-    # 空结果本身说明探针失效（判据被替身或短路掉），必须按失败处理并保留现场。
+    # When not a single assertion ran, `all([])` is always True: the old implementation went green, exited 0 and cleaned up as success,
+    # deleting the only failure scene together with its directory and leaving Nightly no evidence to upload.
+    # An empty result itself means the probe is broken (criteria replaced or short-circuited) and must be handled as a failure with the scene kept.
     if not items:
         print("FAIL  一条断言都没有执行：探针判据缺失，按失败处理（不清理现场）")
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
