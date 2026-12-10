@@ -24,7 +24,7 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 			},
 		},
 		runtime: {
-			// 夹具显式 zh：本例断言的中文树形展示逐字回归（默认 en 另有覆盖）。
+			// Fixture pins zh explicitly: the Chinese tree rendering this case asserts is a verbatim regression (the en default is covered separately).
 			config: { bossDelivery: "auto", language: "zh" },
 			createDepartment: async (name: string, manager: string, opts?: { parent?: string }) => {
 				calls.push({ op: "create", name, manager, opts });
@@ -47,7 +47,7 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 		},
 	};
 
-	// 1) /steward dept 完整树形列表
+	// 1) The full `/steward dept` tree listing
 	await handleDeptCommand([], deps as unknown as CommandDeps);
 	const listOut = notices.at(-1)?.msg ?? "";
 	expect(listOut.includes("「eng」· 部长 林舟") && listOut.includes("  └─ 「cache」（隶属 eng）· 部长 陈屿") && listOut.includes("boss 直属 · 小直(d0)"), `dept 列表应按多级树形缩进展示：\n${listOut}`).toBeTruthy();
@@ -60,7 +60,7 @@ it("命令：/steward dept 支持 --parent 建子部门、move 调人与完整�
 	await handleDeptCommand(["move", "cache", "w1", "w2"], deps as unknown as CommandDeps);
 	expect(calls.at(-1)?.op === "move" && calls.at(-1)?.department === "cache" && calls.at(-1)?.members?.join(",") === "w1,w2", `dept move 应解析目标部门与成员列表：${JSON.stringify(calls.at(-1))}`).toBeTruthy();
 
-	// 4) renderRoster 树形缩进并保持顺序一致
+	// 4) renderRoster indents the tree and keeps the same order
 	const rows = [
 		{ name: "w1", codename: "阿岩", role: "worker", department: "cache", state: "idle" },
 		{ name: "l1a", codename: "林舟", role: "manager", department: "eng", state: "running" },
@@ -118,7 +118,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 		rt.pool.setContext = async () => {};
 
 		try {
-			// 1) runtime.updateConfig 原地热更新：保留 config 对象引用、写盘、同步池与标脏在岗成员
+			// 1) runtime.updateConfig hot-updates in place: keeps the config object reference, writes to disk, syncs the pool and marks on-roster members dirty
 			const r1 = rt.updateConfig(
 				{ memberCompaction: { bili: false, triggerRatio: 0.65, maxTokens: null }, stallTimeoutMs: 180_000 },
 				{ scope: "project", globalConfigPath: globalCfg },
@@ -133,7 +133,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			const diskCfg = JSON.parse(readFileSync(paths.projectConfig, "utf8"));
 			expect(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `项目 config.json 应落盘 null 哨兵清除全局值：${JSON.stringify(diskCfg)}`).toBeTruthy();
 
-			// 2) 通过 runStewardCommand 执行 `/steward setting set ...` 与 `--plain`
+			// 2) Run `/steward setting set ...` and `--plain` through runStewardCommand
 			const notices: Array<{ msg: string; level?: string }> = [];
 			const configEvents: Array<{ codemodeChanged?: boolean }> = [];
 			const deps = {
@@ -206,7 +206,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 				`默认英文 plain 摘要应列出关键配置项：${notices.at(-1)?.msg}`,
 			).toBeTruthy();
 
-			// 3) 交互式 StewardSettingsComponent：默认英文、切换中文保留全部中文文案、←/→ 调数、Enter 纯数字输入与分层部长子菜单
+			// 3) The interactive StewardSettingsComponent: English by default, keeping all Chinese copy after the switch, left/right stepping, Enter numeric input and the tiered manager submenu
 			let closed = false;
 			const comp = new StewardSettingsComponent(
 				{
@@ -235,7 +235,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 				`默认设置面板应为英文：${initialScreen}`,
 			).toBeTruthy();
 
-			// 第 0 项 scope，↓ 到第 1 项 language（当前 en），按 → 切到 zh：界面实时切为保留的中文文案
+			// Item 0 is scope; down to item 1 `language` (currently en) and right switches to zh: the panel re-renders with the preserved Chinese copy
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[C");
 			expect(rt.config.language, "language 应热切换为 zh").toBe("zh");
@@ -248,27 +248,27 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 				`切至 zh 后应完整呈现中文文案：${zhScreen}`,
 			).toBeTruthy();
 
-			// 再 ↓ 到第 2 项「员工启用 Bili 扩展」（当前 false），按 Enter 切回 true
+			// Down again to item 2, the "member Bili extension" toggle (currently false); Enter switches it back to true
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\r");
 			expect(rt.config.memberCompaction.bili, "交互面板 Enter 切换 bili 应立刻热生效").toBe(true);
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "底部状态行应展示热生效反馈").toBeTruthy();
 
-			// 切回英文，通过搜索定位到 Hire Approval Min Team Size（当前 15），先清空搜索再测 ←/→ 步进与 Enter 纯数字输入
-			// 直接按 ↓ 导航到 hireApprovalMinSize（从 index 2 移到 index 13，共 11 次 ↓）
+			// Back to English, then locate Hire Approval Min Team Size (currently 15) through search, clear the search first and exercise left/right stepping and Enter numeric input
+			// Navigate straight down to hireApprovalMinSize (index 2 -> index 13, eleven down presses)
 			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "光标应落在扩编审批起始人数项").toBeTruthy();
-			// 按 → 步进 +1（15 -> 16），按 ← 步进 -1（16 -> 15）
+			// Right steps +1 (15 -> 16), left steps -1 (16 -> 15)
 			comp.handleInput("\x1b[C");
 			expect(rt.config.hireApprovalMinSize, "右方向键应步进 +1").toBe(16);
 			comp.handleInput("\x1b[D");
 			expect(rt.config.hireApprovalMinSize, "左方向键应步进 -1").toBe(15);
 
-			// 按 Enter 打开纯数字输入框：输入非数字字母/符号必须被静默过滤，只接受数字 0-9
+			// Enter opens the numeric input: letters and symbols must be filtered out silently, only digits 0-9 are accepted
 			comp.handleInput("\r");
 			const numScreen = comp.render(100).join("\n");
 			expect(numScreen.includes("仅限输入数字 0–9"), `Enter 应弹出纯数字输入框：${numScreen}`).toBeTruthy();
-			comp.handleInput("\x15"); // Ctrl+U 清空当前 "15"
+			comp.handleInput("\x15"); // Ctrl+U clears the current "15"
 			comp.handleInput("a");
 			comp.handleInput("-");
 			comp.handleInput("2");
@@ -278,7 +278,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			comp.handleInput("\r");
 			expect(rt.config.hireApprovalMinSize, "纯数字输入应过滤非数字字符并提交 24").toBe(24);
 
-			// 再向下 2 格到「划分部门直属提醒人数」（index 13 -> index 15），测 ←/→ 步进
+			// Two rows further down to the department-direct-report reminder count (index 13 -> index 15), then exercise left/right stepping
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "光标应落在划分部门直属提醒人数项").toBeTruthy();
@@ -287,7 +287,7 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 			comp.handleInput("\x1b[D");
 			expect(rt.config.directSpanRemindThreshold, "左方向键应步进 -1 (8 -> 7)").toBe(7);
 
-			// 向上移到「角色与分级部长模型」（index 15 -> index 9，6 次 ↑），按 Enter 打开多级部长子菜单
+			// Up to the role and tiered-manager model (index 15 -> index 9, six up presses), Enter opens the multi-tier manager submenu
 			for (let i = 0; i < 6; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");
@@ -295,9 +295,9 @@ it("/steward settings：支持运行时原地热生效、CLI 快速读写、三�
 				roleSubScreen.includes("一级部长 (L1)") && roleSubScreen.includes("2 级部长 (L2)") && roleSubScreen.includes("继承 L1 部长"),
 				`多级部长模型子菜单应展示 L1 / L2 部长与继承提示：${roleSubScreen}`,
 			).toBeTruthy();
-			comp.handleInput("\x1b"); // 退出子菜单
+			comp.handleInput("\x1b"); // Leave the submenu
 
-			// 按 Esc 关闭面板
+			// Esc closes the panel
 			comp.handleInput("\x1b");
 			expect(closed, "Esc 应触发关闭回调").toBe(true);
 		} finally {
@@ -323,7 +323,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 		ensureDirs(defPaths);
 		expect(existsSync(defPaths.tmp) && defPaths.tmp === projectTmpDir(dir), `ensureDirs 应自动创建项目 tmp 目录：${defPaths.tmp}`).toBeTruthy();
 
-		// 1) 后台清扫：TTL 过期删旧、活跃嵌套文件保护、超体积按最旧淘汰且保护 1h 内活跃条目、不跟外部符号链接
+		// 1) Background sweep: TTL expiry deletes old files, active nested files are protected, an oversized dir evicts oldest while keeping entries active within 1h, and external symlinks are not followed
 		const outside = join(dir, "outside-secret.txt");
 		writeFileSync(outside, "KEEP_OUTSIDE", "utf8");
 		const now = 2_000_000_000_000;
@@ -358,7 +358,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 		expect(existsSync(nestedFreshDir), "内部有 10 分钟前活跃文件的目录绝不可被误删").toBeTruthy();
 		expect(swept.removed.length >= 2 && swept.freedBytes >= 800, `清扫统计应准确：${JSON.stringify(swept)}`).toBeTruthy();
 
-		// 2) `/steward clear` 仅清空 `.pi/steward/tmp/`，绝不动团队数据；传 `--force` 给出迁移提示
+		// 2) `/steward clear` empties `.pi/steward/tmp/` only and never touches team data; `--force` gives a migration hint
 		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
 		const alphaPaths = createTeamDir(dir, "alpha");
 		ensureDirs(alphaPaths);
@@ -418,16 +418,16 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 		expect(readFileSync(outside, "utf8"), "清理 tmp 里的符号链接绝不得删掉外部目标文件").toBe("KEEP_OUTSIDE");
 		expect(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/steward clear 绝不能触碰任何团队花名册或触发 resetAll").toBeTruthy();
 
-		// 二次 clear 返回空提示
+		// A second clear reports nothing to clear
 		await runStewardCommand("clear", deps as unknown as CommandDeps);
 		expect(notes.at(-1)?.text.includes("已是空的"), `空目录 clear 应友好提示：${notes.at(-1)?.text}`).toBeTruthy();
 
-		// 3) `/steward team clear alpha` 清空非当前团队（不停止当前团队、不触发 resetAll）
+		// 3) `/steward team clear alpha` empties a non-current team (without stopping the current team or triggering resetAll)
 		await runStewardCommand("team clear alpha", deps as unknown as CommandDeps);
 		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.team), "team clear alpha 应清空 alpha 数据并保留空目录").toBeTruthy();
 		expect(existsSync(defPaths.team) && resetCalls === 0, "清空非当前团队不应影响当前团队或触发 resetAll").toBeTruthy();
 
-		// 4) `/steward team clear` 清空当前团队（触发 resetAll，保留 tmp 目录本身）
+		// 4) `/steward team clear` empties the current team (triggering resetAll, keeping the tmp directory itself)
 		await runStewardCommand("team clear", deps as unknown as CommandDeps);
 		expect(!existsSync(defPaths.team) && resetCalls === 1, "team clear 应清空当前默认团队并复位").toBeTruthy();
 		expect(existsSync(defPaths.tmp), "team clear 不应破坏项目 tmp 目录").toBeTruthy();
@@ -440,7 +440,7 @@ it("/steward clear（纯 tmp 清理）与 /steward team clear（清空团队）�
 
 it("/steward dept / recall 回显接线：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
 	const { handleDeptCommand, handleRecallCommand } = __load8;
-	// 后端回执同时带 en `message` 与 zh `messageZh`（口径同 workflow 层），命令层按界面语言取其一。
+	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
 	const backend = {
 		move: { en: "Moved w1 to eng.", zh: "已将 w1 调至 eng。" },
 		dissolve: { en: "Disbanded empty department \"ops\"", zh: "已解散空部门「ops」" },

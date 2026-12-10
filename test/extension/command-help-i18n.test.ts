@@ -1,8 +1,8 @@
 /**
- * `command-help.ts` 全量双语门禁：`en` 默认、`zh` 逐字保留、两语言结构对齐。
+ * Full bilingual gate for `command-help.ts`: `en` by default, `zh` preserved verbatim, both languages structurally aligned.
  *
- * 迁移基线＝部门 tip `9f37d3c` 上未改动的 `command-help.ts`；`zh` 指纹由迁移前实测输出生成，
- * 任何 `zh` 改动都必须是有意为之并同步更新本文件。
+ * Migration baseline = the untouched `command-help.ts` at department tip `9f37d3c`; the `zh` fingerprint was generated from the pre-migration
+ * measured output, so any `zh` change must be intentional and update this file in the same commit.
  */
 
 import { createHash } from "node:crypto";
@@ -10,14 +10,15 @@ import { describe, expect, it } from "vitest";
 import { formatAllCommandsHelp, formatSubcommandHelp, SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
 import { resolveCommandHelp } from "../../src/extension/steward.js";
 
-/** 取某子命令的帮助文本（不传 lang 即默认 `en`）。 */
+/** Take the help text of one subcommand (defaults to `en` when lang is omitted). */
 const helpOf = (name: string, lang?: "en" | "zh"): string => formatSubcommandHelp(name, lang) ?? "";
 const cjk = /[\u4e00-\u9fff]/;
 /**
- * `en` 侧允许保留的中文 token：
- * - `--部门` 等中文别名（任务要求英文里也要写明别名及其英文等价写法）；
- * - 部门名示例仍用中文职能名：`scripts/check-docs.mjs` 的「部门名示例全是职能名」门禁要求
- *   `--部门` / `dept new|move|lead|suspend` 的示例名必须含中文且不含技术名词，故此处照门禁一致。
+ * Chinese tokens allowed on the `en` side:
+ * - Chinese aliases such as `--dept` (the task requires spelling the alias out even in English, together with its English equivalent);
+ * - department-name samples still use Chinese function names: the "department-name samples are all function names" gate in
+ *   `scripts/check-docs.mjs` requires the samples after `--dept` / `dept new|move|lead|suspend` to contain Chinese and no technical nouns,
+ *   so this file follows the gate.
  */
 const ALLOWED_ZH_TOKENS: readonly string[] = ["--部门", "AI 平台部", "研发部", "平台组"];
 
@@ -61,7 +62,7 @@ const ZH_OVERVIEW_LINES: readonly string[] = [
 	"提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /steward team -h、/steward worktree -h）。",
 ];
 
-/** 迁移前（`6A/6B/6C` 之后的部门 tip `9f37d3c`）`formatSubcommandHelp(name, "zh")` 的逐字指纹：任何改动都必须是有意为之。 */
+/** Verbatim fingerprint of `formatSubcommandHelp(name, "zh")` before the migration (department tip `9f37d3c` after `6A/6B/6C`): any change must be intentional. */
 const ZH_GOLDEN_SHA: Record<string, string> = {
 	start: "42c5f5e5907e7c6798729343005815d80a0d45414e34f7c3ce5e98d9aeb36710",
 	attach: "b1898b2d5256ddffd7e09f969ad36ed5c4f6c7a57aac8aa6f53031821d828bd6",
@@ -93,7 +94,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 };
 
 
-/** 按空行切段后，每段的数据行数（首段是标题行，不含）。 */
+/** After splitting on blank lines, the data-row count of each section (the first section is the title row and is excluded). */
 const blockRows = (text: string): number[] => text.split("\n\n").slice(1).map((block) => block.split("\n").length - 1);
 
 describe("command-help：双语帮助", () => {
@@ -102,7 +103,7 @@ describe("command-help：双语帮助", () => {
 		expect(cjk.test(en), `默认总览不得含中文：${en}`).toBe(false);
 		expect(en.includes("pi-steward command overview") && en.includes("Hint: append -h / --help"), `en 总览缺框架文案：${en}`).toBe(true);
 		expect(en.includes("[Session & modes]") && en.includes("[Teams & cleanup]"), `en 分组名：${en}`).toBe(true);
-		// zh 总览逐行快照：迁移前的原文，一行都不许动。
+		// The zh overview line-by-line snapshot: the pre-migration text, not one line of which may move.
 		expect(formatAllCommandsHelp("zh").split("\n"), "zh 总览必须逐行等于迁移前").toEqual(ZH_OVERVIEW_LINES);
 		for (const name of SUBCOMMAND_LIST) {
 			const actual = helpOf(name, "zh");
@@ -123,7 +124,7 @@ describe("command-help：双语帮助", () => {
 			for (const token of ALLOWED_ZH_TOKENS) stripped = stripped.split(token).join("");
 			expect(cjk.test(stripped), `${name} 的 en 详情残留中文：\n${en}`).toBe(false);
 		}
-		// 中文别名不能因为"要全英文"被删掉：`--部门` 必须保留并注明等价英文别名 `--dept`。
+		// The Chinese alias must not be deleted in the name of "all English": the `--dept` flag must stay and note its English equivalent.
 		expect(helpOf("hire").includes("--部门") && helpOf("hire").includes("--dept"), "en hire 必须保留 `--部门` 并注明 `--dept`").toBe(true);
 	});
 
@@ -133,7 +134,7 @@ describe("command-help：双语帮助", () => {
 			const zh = blockRows(helpOf(name, "zh"));
 			expect(en, `${name} 各段行数必须对齐：\nen=${JSON.stringify(en)}\nzh=${JSON.stringify(zh)}`).toEqual(zh);
 		}
-		// 总览也只换文案不换行数。
+		// The overview also only swaps the copy, never the line count.
 		expect(formatAllCommandsHelp().split("\n").length, "en 总览行数应与 zh 一致").toBe(ZH_OVERVIEW_LINES.length);
 	});
 
@@ -143,9 +144,9 @@ describe("command-help：双语帮助", () => {
 	});
 
 	/**
-	 * 7B 门禁：`-h` 出口（`resolveCommandHelp`）必须逐字等于帮助文本本体，两语种各自取自己那份。
-	 * 本用例锁死「文本本体 ↔ 回显出口」的同源关系：只在 `formatSubcommandHelp` /
-	 * `formatAllCommandsHelp` 里维护文案，任何在出口处另行拼接/翻译的回归都会红。
+	 * 7B gate: the `-h` outlet (`resolveCommandHelp`) must equal the help text body verbatim, each language taking its own copy.
+	 * This case locks the "text body <-> echo outlet" single-source relation: copy is maintained only in `formatSubcommandHelp` /
+	 * `formatAllCommandsHelp`, and any regression that re-assembles or re-translates at the outlet turns red.
 	 */
 	it("7B：-h 出口文本与帮助文本本体逐字同源（help -h / <sub> -h / 未知子命令，两语种）", () => {
 		expect(resolveCommandHelp("help -h", "en")?.text, "help -h en 取 help 详情").toBe(helpOf("help"));
@@ -154,10 +155,10 @@ describe("command-help：双语帮助", () => {
 			expect(resolveCommandHelp(`${name} -h`, "en")?.text, `${name} -h 应取该子命令 en 详情`).toBe(helpOf(name));
 			expect(resolveCommandHelp(`${name} -h`, "zh")?.text, `${name} -h 应取该子命令 zh 详情`).toBe(helpOf(name, "zh"));
 		}
-		// 不带子命令的 -h / help 走总览，同样逐字同源。
+		// -h / help without a subcommand goes to the overview and is likewise verbatim from the same source.
 		expect(resolveCommandHelp("-h", "en")?.text, "裸 -h en 取总览").toBe(formatAllCommandsHelp("en"));
 		expect(resolveCommandHelp("help", "zh")?.text, "裸 help zh 取总览").toBe(formatAllCommandsHelp("zh"));
-		// 未知子命令：前缀两语种各自逐字，正文仍接总览（级别固定 warning）。
+		// Unknown subcommand: both prefixes are verbatim per language and the body still appends the overview (the level is always warning).
 		const enUnknown = resolveCommandHelp("help nosuch", "en");
 		expect(enUnknown?.text, "en 未知子命令 = 英文前缀 + 空行 + en 总览").toBe(
 			`Unknown subcommand: nosuch\n\n${formatAllCommandsHelp("en")}`,

@@ -1,9 +1,9 @@
 /**
- * init 模板落盘：原子创建、不覆盖自定义模板、注入写失败不留半截。
+ * init template on disk: atomic creation, never overwriting a custom template, and no half-written file when the write is injected to fail.
  *
- * 故障注入用文件级 `vi.mock("node:fs")` + `vi.hoisted`：`src/team/team.ts` 与用例都拿同一份 fs，
- * 因此能只对 `.tmp` 写入注入「抛错 / 写一半再抛」，且每次注入都在 afterEach 复位。
- * 跨进程抢占走 `_receipt-probes/init-atomic-race.probe.ts`（真子进程，零编译）。
+ * Failure injection uses file-level `vi.mock("node:fs")` + `vi.hoisted`: `src/team/team.ts` and the cases share one fs, so "throw / write half
+ * then throw" can be injected for `.tmp` writes only, and every injection resets in afterEach. Cross-process contention runs through
+ * `_receipt-probes/init-atomic-race.probe.ts` (a real child process, zero compilation).
  */
 import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -16,9 +16,9 @@ import type { StewardCommandDeps } from "../../src/extension/steward.ts";
 import { runStewardCommand } from "../../src/extension/steward.ts";
 import { spawnProbe } from "./_receipt-fixture.ts";
 
-/** 注入开关与策略由 `vi.hoisted` 提供：mock 工厂被提升到导入之前，不能直接闭包用例内的变量。 */
+/** The injection switches and policy come from `vi.hoisted`: the mock factory is hoisted above the imports and cannot close over per-case variables. */
 const hoisted = vi.hoisted(() => ({
-	/** 只对 `.tmp` 路径生效；返回 `null` 表示照常写。 */
+	/** Applies to `.tmp` paths only; returning `null` means a normal write. */
 	failWrite: null as null | ((path: string) => "throw" | "partial" | null),
 }));
 
@@ -29,7 +29,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		const mode = hoisted.failWrite?.(path) ?? null;
 		if (mode === "throw") throw new Error("injected init write failure");
 		if (mode === "partial") {
-			// 先写下半截再抛：旧实现此时 wroteTmp 尚未置位，会把半截 tmp 留在盘上。
+			// Write half of it and throw: the old implementation had not set wroteTmp yet, so a half-written tmp stayed on disk.
 			realWrite(path, "半截模板");
 			throw new Error("injected init partial write failure");
 		}
@@ -39,7 +39,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	return { ...actual, writeFileSync: writeFileSyncWithFault, default: patched };
 });
 
-/** 仅 `init` 子命令用到的依赖子集；其余字段本用例不触达，故整体断言成 `StewardCommandDeps`。 */
+/** The deps subset used by the `init` subcommand only; this case never touches the other fields, so the whole object is asserted as `StewardCommandDeps`. */
 interface InitDepsDouble {
 	runtime: { paths: { teamName: string }; config: { language: "zh" | "en" } };
 	ui: { enter(): void; attach(): void; exit(): void; refresh(): void };
@@ -48,7 +48,7 @@ interface InitDepsDouble {
 	reviewPendingHire(): Promise<void>;
 }
 
-/** 造一份 init 用的最小依赖：通知收进 `notices`，UI 全为无副作用桩。 */
+/** Build the minimal deps for init: notices go to `notices`, every UI is a side-effect-free stub. */
 function initDeps(dir: string, notices: Array<{ text: string; level: string }>, language: "zh" | "en" = "zh"): StewardCommandDeps {
 	const double: InitDepsDouble = {
 		runtime: { paths: { teamName: "default" }, config: { language } },
@@ -68,7 +68,7 @@ function initDeps(dir: string, notices: Array<{ text: string; level: string }>, 
 	return double as unknown as StewardCommandDeps;
 }
 
-/** 每个用例结束都清掉注入，避免污染后续用例（mock 本身是文件级的，生命周期同文件）。 */
+/** Clear the injection after every case so later cases stay clean (the mock itself is file-level and lives as long as this file). */
 afterEach(() => {
 	hoisted.failWrite = null;
 });
@@ -85,20 +85,20 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		expect(existsSync(file), `init 应创建 ${file}`).toBeTruthy();
 		expect(!existsSync(`${file}.${process.pid}.tmp`), "init 成功后不得残留临时文件").toBeTruthy();
 
-		// 已有自定义模板：绝不覆盖，且后续 init 仍给 warning。
+		// A custom template already exists: never overwrite it, and later inits still warn.
 		writeFileSync(file, "自定义模板\n", "utf8");
 		await runStewardCommand("init", deps);
 		expect(readFileSync(file, "utf8"), "init 必须保留已有自定义模板").toBe("自定义模板\n");
 		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), `已存在时应告警：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
-		// 已存在且 0400：先只读 stat 直接回报已存在，不能继承 0400 的 tmp 再写 EACCES。
+		// Already exists with mode 0400: report "already exists" from a read-only stat first, never inherit the 0400 tmp and fail with EACCES.
 		chmodSync(file, 0o400);
 		await runStewardCommand("init", deps);
 		expect(readFileSync(file, "utf8"), "0400 模板必须原样保留").toBe("自定义模板\n");
 		expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.text.includes("没有覆盖"), "0400 已存在时应告警且不尝试写").toBeTruthy();
 		chmodSync(file, 0o600);
 
-		// 只读目录里已有模板：连 mkdir/临时文件都不应尝试。
+		// A template already exists in a read-only directory: not even mkdir or a temp file may be attempted.
 		if (process.platform !== "win32" && process.getuid?.() !== 0) {
 			chmodSync(paths.agents, 0o500);
 			try {
@@ -109,13 +109,13 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 			}
 		}
 
-		// 独占创建的 EEXIST 路径：后到者不能覆盖先到者。
+		// The exclusive-create EEXIST path: the later writer must not overwrite the earlier one.
 		rmSync(file, { force: true });
 		expect(writeTextAtomicIfAbsent(file, "先到\n"), "首个独占创建应成功").toBe(true);
 		expect(writeTextAtomicIfAbsent(file, "后到\n"), "目标已存在时独占创建必须失败").toBe(false);
 		expect(readFileSync(file, "utf8"), "后到者不得覆盖先到者的模板").toBe("先到\n");
 
-		// 新模板仍按 umask 建，不得偷用任何旧目标的权限。
+		// The new template is still created per umask and must not borrow permissions from any old target.
 		const oldUmask = process.umask(0o077);
 		try {
 			rmSync(file, { force: true });
@@ -125,7 +125,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 			process.umask(oldUmask);
 		}
 
-		// 同目录已有的同名普通 tmp 是别人的残片：本次创建改用私有随机 tmp，成功/失败都不能删它。
+		// A same-named ordinary tmp in the same directory belongs to someone else: this creation switches to a private random tmp and must not delete it on success or failure.
 		rmSync(file, { force: true });
 		const staleTmp = `${file}.${process.pid}.tmp`;
 		writeFileSync(staleTmp, "旧残片\n", "utf8");
@@ -135,7 +135,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		rmSync(file, { force: true });
 		rmSync(staleTmp, { force: true });
 
-		// 注入临时文件写失败：目标不出现、不残留 tmp；恢复后同一 init 可自然重试。
+		// Inject a temp-file write failure: the target never appears, no tmp is left behind, and the same init can retry once the injection is over.
 		rmSync(file, { force: true });
 		hoisted.failWrite = (path) => (path.endsWith(".tmp") ? "throw" : null);
 		let threw = false;
@@ -150,7 +150,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		expect(!existsSync(file), "写失败不得留下半截 boss.md").toBeTruthy();
 		expect(!existsSync(`${file}.${process.pid}.tmp`), "写失败后不得残留临时文件").toBeTruthy();
 
-		// 部分写入后再抛：旧实现 wroteTmp 尚未置位，会把半截 tmp 留在盘上。
+		// Throw after a partial write: the old implementation had not set wroteTmp yet, so a half-written tmp stayed on disk.
 		hoisted.failWrite = (path) => (path.endsWith(".tmp") ? "partial" : null);
 		let partialThrew = false;
 		try {
@@ -165,7 +165,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 		expect(!existsSync(`${file}.${process.pid}.tmp`), "部分写失败后不得残留临时文件").toBeTruthy();
 		expect(readdirSync(paths.agents).filter((name) => name.endsWith(".tmp")).length, "部分写失败后目录不得残留任何本次 tmp").toBe(0);
 
-		// umask 0222 下缺失目标 O_EXCL 得到 0444；必须用已打开的 fd 写入，不能按路径重开 EACCES。
+		// With umask 0222 a missing target opened O_EXCL gets 0444; it must be written through the already-open fd, never reopened by path and fail with EACCES.
 		rmSync(file, { force: true });
 		const oldInitUmask = process.umask(0o222);
 		try {
@@ -182,7 +182,7 @@ it("init 模板：原子创建、不覆盖自定义、注入失败不留半截�
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-	// 上面整段依赖 POSIX 权限位与「非 root 才能被拒」：这两类环境显式跳过而不是静默通过。
+	// The block above depends on POSIX permission bits and on "non-root is refused": these two environments are skipped explicitly, never silently passed.
 	if (process.platform === "win32" || process.getuid?.() === 0) {
 		ctx.skip("root 下 chmod 造不出 EPERM；win32 无 POSIX 权限位");
 	}
@@ -193,7 +193,7 @@ it("init 并发：同目标独占创建只成功一个，内容不混写", async
 	try {
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "boss.md");
-		// 两路探针都忙等到同一时刻起跑，才可能真的同时撞上 O_EXCL。
+		// Both probes busy-wait until the same instant before starting, which is the only way they can really collide on O_EXCL.
 		const start = Date.now() + 800;
 		const baseEnv = { PI_INIT_TARGET: target, PI_INIT_START: String(start) };
 		const { results, exits } = await runRaceProbes(baseEnv);
@@ -207,7 +207,7 @@ it("init 并发：同目标独占创建只成功一个，内容不混写", async
 	}
 });
 
-/** 起两路并发探针：数据不同，起跑时刻相同；返回各自 stdout 与退出码。 */
+/** Start two concurrent probes with different data and the same start instant; return each stdout and exit code. */
 async function runRaceProbes(env: Record<string, string>): Promise<{ results: string[]; exits: Array<number | null> }> {
 	const probeFile = fileURLToPath(new URL("./_receipt-probes/init-atomic-race.probe.ts", import.meta.url));
 	const first = spawnProbe(probeFile, { env: { ...env, PI_INIT_DATA: "先到者\n" } });
@@ -222,7 +222,7 @@ it("命令：默认语言（未配置 language）下 init 行为等价，且 en/
 		const paths = stewardPaths(dir);
 		const file = join(paths.agents, "boss.md");
 		const notices: Array<{ text: string; level: string }> = [];
-		// 未配置 language → 默认 en：提示词正文同源，回显走英文。
+		// No language configured -> en by default: the prompt body is the same source, and the echo comes back in English.
 		const deps = initDeps(dir, notices, "en");
 
 		await runStewardCommand("init", deps);
@@ -232,7 +232,7 @@ it("命令：默认语言（未配置 language）下 init 行为等价，且 en/
 		await runStewardCommand("init", deps);
 		expect(readFileSync(file, "utf8"), "en 默认下 init 仍必须保留已有自定义模板").toBe("自定义模板\n");
 		expect(notices.at(-1)?.level, `en 默认下已存在仍应告警：${JSON.stringify(notices.at(-1))}`).toBe("warning");
-		// 两路：zh 夹具必须逐字回显迁移前的中文，en 默认不得再输出中文。
+		// Both tracks: the zh fixture must echo the pre-migration Chinese verbatim, while the en default must no longer print Chinese.
 		expect(notices.at(-1)?.text, `en 默认下 init 告警应走英文：${notices.at(-1)?.text}`).toBe(`Already exists: ${file} — not overwritten`);
 		const zhNotices: Array<{ text: string; level: string }> = [];
 		const zhDeps = initDeps(dir, zhNotices, "zh");

@@ -14,22 +14,22 @@ import * as runtimeModule from "../../src/workflow/runtime.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
-/** pi-steward 仓库根（CLI 无 UI 时命令层用 cwd 定位）。 */
+/** pi-steward repo root (the command layer locates itself via cwd when the CLI has no UI). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
-/** 工具回执的最小形状（生产类型含更多字段，断言只看这几项）。 */
+/** The minimal shape of a tool receipt (the production type has more fields; assertions only look at these). */
 interface ToolResult {
 	isError?: boolean;
 	details?: { ok?: boolean };
 	content: Array<{ type?: string; text?: string }>;
 }
 
-/** 命令/工具入口的最小可断言形状（boss 5 参与 member 2 参都兼容）。 */
+/** The minimal assertable shape of a command/tool entry (both boss's 5-parameter and member's 2-parameter forms fit). */
 type Tool = {
 	execute: (id: string, params: Record<string, unknown>, ...rest: unknown[]) => Promise<ToolResult>;
 };
 
-// ---------------------------------------------------------------- M7：批量解雇零副作用
+// ---------------------------------------------------------------- M7: batch firing is side-effect free
 it("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-m7-"));
@@ -50,12 +50,12 @@ it("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）
 	expect(dup.ok, `重复目标应当去重后成功，实际：${dup.message}`).toBe(true);
 	expect(aborted.length, `应当只 abort 一次，实际 ${aborted.length} 次`).toBe(1);
 	expect(!loadTeam(paths).members["w1"], "w1 应当被删掉").toBeTruthy();
-	// 产品上「解雇」= 暂离：消息说清停活、归档路径和 30 分钟召回窗口。
+	// In the product, "fire" means a leave of absence: the message states that work stops, the archive path and the 30-minute recall window.
 	expect(/on temporary leave/.test(dup.message), dup.message).toBeTruthy();
 	expect(/Archived/.test(dup.message), `要说清归档在哪：${dup.message}`).toBeTruthy();
 	expect(/Can be recalled within 30 min/.test(dup.message), `要给召回窗口：${dup.message}`).toBeTruthy();
-	// 含未知名字时：整批不动，连 abort 都不发生。
-	hireMembers(loadTeam(paths), paths, []); // 空批只是为了让文件存在
+	// With an unknown name in the batch: the whole batch is untouched, not even abort happens.
+	hireMembers(loadTeam(paths), paths, []); // the empty batch only exists so the file is present
 	const team2 = loadTeam(paths);
 	hireMembers(team2, paths, [{ name: "w2", codename: "阿二", role: "worker", department: "docs" }]);
 	saveTeam(paths, team2);
@@ -68,9 +68,9 @@ it("M7：fire 目标重复时零副作用（不去重就只删一个 + 报错）
 	rmSync(dir, { recursive: true, force: true });
 });
 
-// ---------------------------------------------------------------- fire：未知开关必须当场拒绝
-// 旧码 `rest.filter((r) => !r.startsWith("--"))` 把任何开关静默吃掉：`fire --force w1`
-// 会当成普通暂离直接执行，用户以为「强制离职」已经生效——最坏的是丢人丢得莫名其妙。
+// ---------------------------------------------------------------- fire: unknown flags must be refused on the spot
+// The old code `rest.filter((r) => !r.startsWith("--"))` silently swallowed any flag: `fire --force w1`
+// ran as an ordinary leave of absence while the user believed "forced removal" had taken effect -- worst of all, people vanish for no reason.
 it("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
 	const notes: Array<{ text: string; level?: string }> = [];
 	const fired: string[][] = [];
@@ -90,7 +90,7 @@ it("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
 		notes.length === 1 && notes[0]?.level === "warning" && notes[0]?.text.includes("fire does not accept flags") && notes[0]?.text.includes("Usage:") && notes[0]?.text.includes("--force"),
 		`应提示不支持该开关并给出用法：${JSON.stringify(notes)}`,
 	).toBeTruthy();
-	// 正常路径不受影响：多目标照旧整批交给 runtime。
+	// The normal path is unaffected: multiple targets still go to the runtime as one batch.
 	await runStewardCommand("fire w1 w2", deps as unknown as CommandDeps);
 	expect(
 		fired.length === 1 && fired[0]?.length === 2 && fired[0]?.[0] === "w1" && fired[0]?.[1] === "w2",
@@ -98,9 +98,9 @@ it("M7c：/steward fire 未知开关当场拒绝且零副作用", async () => {
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- fire 失败回执的错误标记
-// 旧码 `fire({ names: ["不存在"] })` 只回 `details.ok=false`，工具层没有 isError：
-// 模型与界面会把这次失败回执当成成功回执。这里直接钉工具入口（含成功态回归）。
+// ---------------------------------------------------------------- error marking for failed fire receipts
+// The old code `fire({ names: ["missing"] })` only answered `details.ok=false`, and the tool layer had no isError:
+// so both the model and the UI treated that failed receipt as a success. This pins the tool entry directly (including the success regression).
 it("M7b：fire 失败回执带 isError，成功态不带", async () => {
 	const { createFireTool } = bossFire;
 	let seen: string[] = [];
@@ -124,13 +124,13 @@ it("M7b：fire 失败回执带 isError，成功态不带", async () => {
 	expect(okRes.content[0]?.text, "成功文案不变").toBe("已暂离 w1");
 });
 
-// ---------------------------------------------------------------- get_task 未命中的错误标记
-// 旧码传不存在/他人 taskId 只回「找不到任务：…」/「找不到你可以查看的未结单任务：…」，没有 isError：
-// 模型会把失败当成功。两侧只读入口都必须在未命中时标失败态，命中与列表态保持成功。
+// ---------------------------------------------------------------- error marking for get_task misses
+// The old code answered "task not found" / "no open task you can view" for a missing or someone else's taskId, with no isError:
+// the model took the failure as a success. Both read-only entries must mark a failure on a miss while hits and lists stay successful.
 it("M7c：get_task 未命中带 isError，命中与列表态不带", async () => {
 	const { createGetTaskTool } = bossGetTask;
 	const { createMemberGetTaskTool } = memberGetTask;
-	// 前缀取生产端导出的同一常量，文案漂移时用例与工具同步失效，而不是静默漏判。
+	// The prefix reuses the constant exported from production, so copy drift invalidates the case and the tool together instead of silently slipping through.
 	const { TASK_NOT_FOUND_PREFIX } = runtimeTasks;
 	const { MEMBER_TASK_NOT_FOUND_PREFIX } = memberTasks;
 	const bossMiss = `${TASK_NOT_FOUND_PREFIX}t-missing`;

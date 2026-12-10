@@ -1,13 +1,13 @@
 /**
- * Phase4-P0 双语门禁：`/steward` 的人类可见回执必须「en 默认 / zh 逐字保留」两路。
+ * Phase4-P0 bilingual gate: `/steward`'s human-visible receipts must be "English by default / Chinese preserved verbatim" on both tracks.
  *
- * 同一入口用同一份 deps 只切 `runtime.config.language`：
- * - en：正文不得出现任何 CJK（禁止英文语种漏出中文）；
- * - zh：正文必须逐字等于迁移前的中文原文（迁移不得改写人类可见中文）；
- * - 两路必须不同（防止 pickLang 写反或两路同源）。
+ * One entry, one deps object, switching only `runtime.config.language`:
+ * - en: the body must contain no CJK at all (an English locale must never leak Chinese);
+ * - zh: the body must equal the pre-migration Chinese text verbatim (migration must not rewrite human-visible Chinese);
+ * - the two tracks must differ (guards against a reversed pickLang or both sides sharing one source).
  *
- * 另有一条真实入口门禁：直接调 `pi.registerCommand("steward")` 的 handler（`/steward -h` 在 runtime
- * 建立前就回帮助，语种必须从盘上 config 取），而不是绕过入口只打 `runStewardCommand`。
+ * One more gate hits the real entry: calling the `pi.registerCommand("steward")` handler directly (`/steward -h` answers before the
+ * runtime exists, so the language must come from the on-disk config) instead of bypassing the entry with `runStewardCommand`.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ type Deps = Parameters<typeof runStewardCommand>[1];
 
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
-/** 造一份只够跑回执路径的 deps；`notes` 收集人类可见正文。 */
+/** Build a deps object just rich enough for the receipt path; `notes` collects the human-visible body. */
 function makeDeps(dir: string, lang: Lang, notes: string[]): Deps {
 	const runtime = {
 		members: () => [] as unknown[],
@@ -33,8 +33,8 @@ function makeDeps(dir: string, lang: Lang, notes: string[]): Deps {
 		focus: undefined,
 		planActive: false,
 		getTaskText: () => undefined as string | undefined,
-		// 未知首词按设计整串当任务交给 boss（`focusOn` + `setTask`）：本文件断言「
-		// runStewardCommand("nosuch") 不是回显口」时不能让这条路抛。
+		// An unknown first word is by design handed to boss as a whole task (`focusOn` + `setTask`): while this file asserts
+		// "runStewardCommand("nosuch") is not an echo path", that branch must not throw.
 		focusOn: () => {},
 		setTask: () => {},
 		paths: stewardPaths(dir),
@@ -64,7 +64,7 @@ afterEach(() => {
 	delete process.env.PI_STEWARD_CRASH_LOG;
 });
 
-/** 一个可双语回显的入口：跑一次拿最后一条正文。 */
+/** A bilingual-capable entry: run once and take the last body. */
 async function echo(command: string, lang: Lang, prepare: (dir: string) => void = () => {}): Promise<string> {
 	const notes: string[] = [];
 	prepare(dir);
@@ -113,7 +113,7 @@ it("双语门禁：每个人类可见入口 en 不含 CJK、zh 逐字等于迁�
 	expect(problems, problems.join("\n")).toEqual([]);
 });
 
-/** 真实入口门禁：注册 handler 先于 runtime 建立返回 `/steward -h`，语种必须按盘上 config 取。 */
+/** Real-entry gate: the registered handler answers `/steward -h` before the runtime exists, so the language must come from the on-disk config. */
 it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 / en 零 CJK / 两路不同）", async () => {
 	type Handler = (args: string, ctx: unknown) => Promise<void>;
 	const commands = new Map<string, { description: string; handler: Handler }>();
@@ -156,21 +156,22 @@ it("注册路径：/steward -h 按盘上 config 语种回显（zh 中文帮助 /
 	expect(CJK.test(enUnknown), "en 配置下未知子命令正文不得含 CJK").toBe(false);
 });
 
-/** `en` 侧允许保留的中文 token（与 `command-help-i18n.test.ts` 同一份白名单）：`--部门` 别名与中文职能名部门示例。 */
+/** Chinese tokens allowed on the `en` side (same whitelist as `command-help-i18n.test.ts`): the `--dept` alias and the function-name department samples. */
 const ALLOWED_ZH_TOKENS: readonly string[] = ["--部门", "AI 平台部", "研发部", "平台组"];
-/** 去掉白名单 token 后仍能看出 en 漏中文（否则 `dept -h` 的英文会被示例名误判）。 */
+/** Strip the whitelisted tokens to still catch Chinese leaking into en (otherwise the English in `dept -h` would be misjudged by the sample names). */
 const stripAllowedZH = (text: string): string =>
 	ALLOWED_ZH_TOKENS.reduce((acc, token) => acc.split(token).join(""), text);
 
 /**
- * 7B 门禁：`/steward -h` 三入口的语种链路实测。
- * - 入口 1 `runStewardCommand("help -h")`：回显正文逐字等于 `formatSubcommandHelp("help", lang)`；
- * - 入口 2 `resolveCommandHelp("dept -h", lang)`：逐字等于 `formatSubcommandHelp("dept", lang)`，en 仅剩白名单中文；
- * - 入口 3 `runStewardCommand("nosuch")`：**不是回显口**——未知首词按设计整串当任务交给 boss（`steward.ts:500-506`），
- *   故零回执；真正的「未知子命令」前缀出口是 help 请求（`help nosuch`/`-h nosuch`），两语种各自逐字。
+ * 7B gate: the language chain of `/steward -h`'s three entries, measured for real.
+ * - entry 1 `runStewardCommand("help -h")`: the echoed body equals `formatSubcommandHelp("help", lang)` verbatim;
+ * - entry 2 `resolveCommandHelp("dept -h", lang)`: equals `formatSubcommandHelp("dept", lang)` verbatim, en keeps only whitelisted Chinese;
+ * - entry 3 `runStewardCommand("nosuch")`: **not an echo path** -- an unknown first word is by design handed to boss as a whole task
+ *   (`steward.ts:500-506`), hence no receipt; the real "unknown subcommand" prefix comes out of help requests
+ *   (`help nosuch`/`-h nosuch`), verbatim per language.
  */
 it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无中文、zh 逐字等于 7A 冻结文案", async () => {
-	// 入口 1：runStewardCommand("help -h")
+	// Entry 1: runStewardCommand("help -h")
 	for (const language of ["en", "zh"] as const) {
 		const notes: string[] = [];
 		await runStewardCommand("help -h", makeDeps(dir, language, notes));
@@ -182,7 +183,7 @@ it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无
 		if (language === "en") expect(CJK.test(notes[0] as string), "help -h en 不得含 CJK").toBe(false);
 	}
 
-	// 入口 2：resolveCommandHelp("dept -h", lang)
+	// Entry 2: resolveCommandHelp("dept -h", lang)
 	const enDept = resolveCommandHelp("dept -h", "en");
 	const zhDept = resolveCommandHelp("dept -h", "zh");
 	expect(enDept?.text, "dept -h en 逐字等于 formatSubcommandHelp(dept, en)").toBe(formatSubcommandHelp("dept", "en"));
@@ -193,14 +194,14 @@ it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无
 		"dept -h en 除 --部门与中文部门名示例外不得有中文",
 	).toBe(false);
 
-	// 未知子命令：真实出口是 help 请求；前缀两语种各自逐字，en 正文零中文。
+	// Unknown subcommand: the real outlet is a help request; both prefixes are verbatim per language, and the en body has no Chinese.
 	for (const raw of ["help nosuch", "-h nosuch"]) {
 		expect(resolveCommandHelp(raw, "en")?.text.startsWith("Unknown subcommand: nosuch"), `${raw} en 前缀`).toBe(true);
 		expect(resolveCommandHelp(raw, "zh")?.text.startsWith("未知子命令：nosuch"), `${raw} zh 前缀`).toBe(true);
 		expect(CJK.test(resolveCommandHelp(raw, "en")?.text ?? ""), `${raw} en 正文不得含 CJK`).toBe(false);
 	}
 
-	// 入口 3：runStewardCommand("nosuch") 零回执（未知首词整串当任务，不是「未知子命令」提示）。
+	// Entry 3: runStewardCommand("nosuch") returns no receipt (an unknown first word becomes a task, not an "unknown subcommand" hint).
 	for (const language of ["en", "zh"] as const) {
 		const notes: string[] = [];
 		await runStewardCommand("nosuch", makeDeps(dir, language, notes));
@@ -209,7 +210,7 @@ it("7B：-h 三入口语种链路（help -h / dept -h / 未知子命令）en 无
 });
 
 /**
- * 7B 热切换门禁：同一 runtime 原地改 `config.language`，`-h` 回显必须跟着变（防回归到构建期静态语种）。
+ * 7B hot-switch gate: mutating `config.language` in place on the same runtime must change the `-h` echo (guards against a build-time static language).
  */
 it("7B：同一 runtime 原地 config.language en↔zh 切换后 -h 回显随之改变", async () => {
 	for (const from of ["en", "zh"] as const) {
@@ -219,7 +220,7 @@ it("7B：同一 runtime 原地 config.language en↔zh 切换后 -h 回显随之
 		await runStewardCommand("help -h", deps);
 		const before = notes.at(-1) as string;
 		expect(CJK.test(before), `初始 ${from} 的语种判定`).toBe(from === "zh");
-		// 就地改语种（不重建 runtime、不落盘），模拟 `/steward settings` 的热生效。
+		// Change the language in place (no runtime rebuild, nothing written to disk), mimicking the hot apply of `/steward settings`.
 		(deps.runtime.config as { language: Lang }).language = to;
 		notes.length = 0;
 		await runStewardCommand("help -h", deps);
@@ -230,7 +231,7 @@ it("7B：同一 runtime 原地 config.language en↔zh 切换后 -h 回显随之
 			CJK.test(stripAllowedZH(after)),
 			`原地切到 ${to} 后不得漏出另一语种中文`,
 		).toBe(to === "zh");
-		// 未知子命令前缀与总览同样跟随同一份 runtime 配置。
+		// The unknown-subcommand prefix and the overview follow the same runtime config.
 		notes.length = 0;
 		await runStewardCommand("help nosuch", deps);
 		expect(

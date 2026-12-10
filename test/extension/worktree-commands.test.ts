@@ -10,10 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** 命令层只读几处 mock 方法，测试里按需伪造 deps 的形状。 */
+/** The command layer only reads a handful of mocked methods; tests fake the deps shape on demand. */
 const runCmd = (args: string, deps: unknown): Promise<void> => runStewardCommand(args, deps as CommandDeps);
 
-/** pi-steward 仓库根（用例要读写 README/脚本等仓内文件）。 */
+/** pi-steward repo root (the cases read and write in-repo files such as README and scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 type Handler = (...args: unknown[]) => unknown;
@@ -59,8 +59,8 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 	expect(called.length === 1 && called[0]?.pruneOrphanBranches === true, `应传 pruneOrphanBranches: true：${JSON.stringify(called)}`).toBeTruthy();
 	expect(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `应通知清理结果：${JSON.stringify(notes)}`).toBeTruthy();
 
-	// R-01：stopAndWait() 已把 RackPool 标成 closed，丢弃隔离目录失败直接 return 也必须 resetAll，
-	// 否则 runtime 留在已关闭的池上，之后任何 /steward 命令都抛 rack pool is closed。
+	// R-01: stopAndWait() already marked RackPool closed, so even when dropping the isolated dir fails and returns early resetAll must still run,
+	// otherwise the runtime keeps a closed pool and every later /steward command throws rack pool is closed.
 	const clearDir = mkdtempSync(join(tmpdir(), "steward-clear-force-"));
 	const clearPaths = stewardPaths(clearDir);
 	mkdirSync(join(clearPaths.root, "worktrees", "t-1"), { recursive: true });
@@ -105,8 +105,8 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 		rmSync(clearDir, { recursive: true, force: true });
 	}
 
-	// R-02：rack 4s 未确认退出时 stopAndWait() 会 reject，handoff 必须已经先落盘，
-	// 否则 reload 会丢掉在途任务快照、暂停计划与 boss 待投缓冲。
+	// R-02: when the rack has not confirmed exit within 4s stopAndWait() rejects, and the handoff must already be on disk,
+	// otherwise reload loses the in-flight task snapshot, the pause plan and boss's pending delivery buffer.
 	const { default: install } = __load6;
 	const { StewardRuntime } = runtimeModule;
 	const handoffDir = mkdtempSync(join(tmpdir(), "steward-r02-handoff-"));
@@ -163,8 +163,8 @@ it("/steward worktree prune 安全清理汇总 + R-01 clear --force 失败复位
 		expect(handoff?.sessionId, `停机 reject 后仍必须落盘 handoff：${JSON.stringify(handoff)}`).toBe("sess-r02");
 		expect(handoff?.cwd === handoffDir && Array.isArray(handoff?.tasks), "handoff 应带上 cwd 与在途任务快照").toBeTruthy();
 
-		// R-02b：session_start 的 detach 分支同理——另一会话残留的 runtime 停机 reject 时，
-		// 不能因此跳过命中 handoff 的消费与回灌（在途任务快照与 boss 缓冲必须还在）。
+		// R-02b: same for session_start's detach branch -- when another session's leftover runtime rejects on shutdown,
+		// the handoff hit must still be consumed and fed back (the in-flight snapshot and boss buffer must survive).
 		const otherDir = mkdtempSync(join(tmpdir(), "steward-r02-other-"));
 		try {
 			const otherCtx = {
@@ -249,7 +249,7 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 		expect(confirms.length === 1 && confirms[0]?.body.includes(c.id), `${c.cmd} 确认文案应指向真实任务编号：${JSON.stringify(confirms)}`).toBeTruthy();
 	}
 
-	// 破坏性命令只接受一个目标：多目标、未知开关、--all 混目标都必须零副作用并回用法。
+	// Destructive commands accept exactly one target: multiple targets, an unknown flag or --all mixed with a target must all stay side-effect free and answer with usage.
 	for (const cmd of [
 		"worktree drop t-synth4 t-synth5",
 		"worktree drop --force t-synth4 t-synth5",
@@ -264,7 +264,7 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 		expect(invalid.notes.some((n) => n.text.includes("用法")), `${cmd} 应明确回用法：${JSON.stringify(invalid.notes)}`).toBeTruthy();
 	}
 
-	// 批量入口保持：drop --all 与旧别名 drop all 都走全量确认与批量丢弃，不误入单任务分支。
+	// Batch entries preserved: `drop --all` and the legacy alias `drop all` both go through full confirmation and the batch drop, never the single-task branch.
 	for (const cmd of ["worktree drop --all", "worktree drop all"]) {
 		const batch = makeDeps();
 		await runCmd(cmd, batch.deps);
@@ -272,7 +272,7 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 		expect(batch.confirms.length === 1 && batch.confirms[0]?.body.includes("全部"), `${cmd} 应保留批量确认门槛：${JSON.stringify(batch.confirms)}`).toBeTruthy();
 	}
 
-	// 无编号：不确认、不丢弃，只回用法。
+	// No id given: no confirmation, no drop, usage only.
 	const missing = makeDeps();
 	await runCmd("worktree drop --force", missing.deps);
 	expect(missing.dropped.length === 0 && missing.discardedAll.length === 0 && missing.confirms.length === 0, `无编号的 drop 不得产生任何丢弃动作：${JSON.stringify({ dropped: missing.dropped, all: missing.discardedAll, confirms: missing.confirms })}`).toBeTruthy();
@@ -282,7 +282,7 @@ it("/steward worktree drop 的 --force 前置或后置解析成同一任务，�
 
 it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () => {
 	const { parseWorktreeMergeArgs } = __load8;
-	// 旧码 `-m` 一路吞到下一个旗标：`-m msg t-xxx` 的 taskId 被吞进提交说明，合并目标丢失。
+	// Legacy `-m` swallowed everything up to the next flag: `-m msg t-xxx` ate the taskId into the commit message and lost the merge target.
 	const before = parseWorktreeMergeArgs(["-m", "msg", "t-123"]);
 	expect(before.taskId, `-m 后面的任务编号必须归位 taskId，实际 ${JSON.stringify(before)}`).toBe("t-123");
 	expect(before.message, `-m 只吃紧跟的一个词，实际 ${JSON.stringify(before)}`).toBe("msg");
@@ -297,7 +297,7 @@ it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () =>
 	const unclosed = parseWorktreeMergeArgs(["-m", '"fix', "--squash", "t-123"]);
 	expect(unclosed.error?.includes("引号未闭合"), `未闭合引号不能被当成消息吞掉旗标：${JSON.stringify(unclosed)}`).toBeTruthy();
 
-	// 端到端：`merge -m msg t-xxx` 必须进入确认并把 taskId 传给 settle，而不是只回用法。
+	// End to end: `merge -m msg t-xxx` must enter confirmation and pass the taskId to settle instead of only answering with usage.
 	const notices: MsgNotice[] = [];
 	const confirms: Confirm[] = [];
 	const settles: Settle[] = [];
@@ -329,7 +329,7 @@ it("命令：worktree merge 显式区分 -m 提交说明与 taskId", async () =>
 
 it("命令：worktree merge 双策略旗标冲突给出可读拒绝而不是静默选择", async () => {
 	const { parseWorktreeMergeArgs } = __load8;
-	// 旧码后写的静默胜出（用户以为拿到三路合并，实际可能被压成单条），新码整条拒绝。
+	// The old code let the later --squash win silently (users thought they got a three-way merge but could be squashed into one commit); the new code rejects the whole command.
 	for (const order of [["--squash", "--no-ff"], ["--no-ff", "--squash"]]) {
 		const conflict = parseWorktreeMergeArgs(["t-123", ...order]);
 		expect(conflict.error?.includes("二选一") && !conflict.strategy, `${order.join("/")} 应拒绝：${JSON.stringify(conflict)}`).toBeTruthy();
@@ -396,8 +396,8 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 	const notices: MsgNotice[] = [];
 	const confirms: Confirm[] = [];
 	const settles: Settle[] = [];
-	// 旧记录可能把 parentPath 写成根目录的别名（重复分隔符 / 软链接）：必须与实际 merge 同源按 canonical 目标判定为根，
-	// 不得因 parentPath 非空就误当嵌套部门而拒绝合法的 --squash。
+	// An old record may write parentPath as an alias of the root dir (doubled separators / symlink): the "root" verdict must be made from the same
+	// canonical target as the actual merge, and a non-empty parentPath must not be mistaken for a nested department and reject a legitimate --squash.
 	const aliasDir = mkdtempSync(join(tmpdir(), "st-root-alias-"));
 	const aliasPath = join(aliasDir, "repo");
 	symlinkSync(root, aliasPath);
@@ -429,35 +429,35 @@ it("命令：worktree merge 对嵌套部门目标拒绝 --squash，并让确认�
 		},
 	};
 
-	// 1) 嵌套部门目标 + 显式 --squash：必须在确认与任何合并动作之前就清楚拒绝。
+	// 1) Nested department target with explicit --squash: must be refused clearly before confirmation and before any merge action.
 	await runCmd("worktree merge t-sub --squash", deps);
 	expect(confirms.length === 0 && settles.length === 0, `嵌套 squash 不应弹确认或进入合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
 	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("are untouched"), `嵌套 squash 应给出清楚反馈并说明现场未改动：${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
-	// 2) 嵌套目标默认按三路 no-ff，确认文案不得再写成「默认 squash」。
+	// 2) Nested targets default to a three-way no-ff; the confirmation copy must no longer claim "default squash".
 	await runCmd("worktree merge t-sub", deps);
 	expect(confirms.length === 1 && settles.length === 1, `嵌套默认合并应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
 	expect(confirms[0]?.body.includes("--no-ff") && !confirms[0]?.body.includes("默认 squash"), `嵌套默认确认文案应写明 no-ff 而非 squash：${confirms[0]?.body}`).toBeTruthy();
 	expect(settles[0]?.options?.strategy === undefined && settles[0]?.options?.force === false, `未显式传策略时不应臆造 strategy：${JSON.stringify(settles[0]?.options)}`).toBeTruthy();
 
-	// 3) 根主分支默认仍为 squash 线性单提交。
+	// 3) The root main branch still defaults to a squashed linear single commit.
 	await runCmd("worktree merge t-root", deps);
 	expect(confirms.length === 2 && settles.length === 2, "根默认合并应正常进入确认与合并").toBeTruthy();
 	expect(confirms[1]?.body.includes("默认 squash"), `根默认确认文案应保留 squash：${confirms[1]?.body}`).toBeTruthy();
 
-	// 4) 根目标显式 --squash 仍然允许并标注为显式压缩。
+	// 4) A root target with explicit --squash is still allowed and labelled as an explicit squash.
 	await runCmd("worktree merge t-root --squash", deps);
 	expect(confirms.length === 3 && settles.length === 3, "根显式 squash 应正常进入确认与合并").toBeTruthy();
 	expect(confirms[2]?.body.includes("--squash"), `根显式 squash 确认文案应标注用户选择：${confirms[2]?.body}`).toBeTruthy();
 	expect(settles[2]?.options?.strategy, `根显式 squash 应把 strategy 传到运行时：${JSON.stringify(settles[2]?.options)}`).toBe("squash");
 
-	// 5) 旧记录 parentPath 为根别名（重复分隔符）：仍是根目标，--squash 必须放行。
+	// 5) Legacy record whose parentPath is a root alias (doubled separators): still a root target, so --squash must pass.
 	await runCmd("worktree merge t-root-alias --squash", deps);
 	expect(confirms.length === 4 && settles.length === 4, `根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
 	expect(confirms[3]?.body.includes("--squash"), `根别名确认文案应标注显式压缩：${confirms[3]?.body}`).toBeTruthy();
 	expect(settles[3]?.options?.strategy, `根别名 --squash 应传 strategy 且不按嵌套拒绝：${JSON.stringify(settles[3]?.options)}`).toBe("squash");
 
-	// 6) 旧记录 parentPath 为软链接指向根：canonical 后同源，同样必须放行。
+	// 6) Legacy record whose parentPath is a symlink to the root: same source after canonicalisation, so it must also pass.
 	await runCmd("worktree merge t-root-symlink --squash", deps);
 	expect(confirms.length === 5 && settles.length === 5, `软链接根别名 --squash 应正常进入确认与合并：${JSON.stringify({ confirms, settles })}`).toBeTruthy();
 	expect(settles[4]?.options?.strategy, `软链接根别名 --squash 应传 strategy：${JSON.stringify(settles[4]?.options)}`).toBe("squash");
@@ -498,12 +498,12 @@ it("命令：默认语言（未配置 language）下 worktree 自撰文案为英
 	};
 	const cjk = /[\u4e00-\u9fff]/;
 
-	// 参数报错与 usage：默认 en（未配置 language 即英文）。
+	// Argument errors and usage: en by default (English is the default when no language is configured).
 	await runCmd("worktree drop --bogus t-en", deps);
 	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("Usage:"), `默认 en 的 drop 用法应为英文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
 	expect(!cjk.test(notes.at(-1)?.text ?? ""), `默认 en 的用法文案不得残留中文：${JSON.stringify(notes.at(-1))}`).toBeTruthy();
 
-	// 批量丢弃确认与结果：确认文案英文、无中文残留。
+	// Batch drop confirmation and result: confirmation copy in English, no Chinese left behind.
 	await runCmd("worktree drop --all", deps);
 	expect(discardedAll === 1, "drop --all 应走批量丢弃").toBeTruthy();
 	expect(confirms.at(-1)?.body.includes("isolated worktree") && !cjk.test(confirms.at(-1)?.body ?? ""), `默认 en 的批量确认应为英文：${JSON.stringify(confirms.at(-1))}`).toBeTruthy();
@@ -513,7 +513,7 @@ it("命令：默认语言（未配置 language）下 worktree 自撰文案为英
 
 it("/steward worktree 五类命令回显：zh 逐字回显后端 messageZh、en 回显零 CJK", async () => {
 	const { handleWorktreeCommand } = __load8;
-	// 后端回执同时带 en `message` 与 zh `messageZh`；命令层按界面语言取其一，`show` 的 diff 仍拼在后面。
+	// The backend receipt carries both an en `message` and a zh `messageZh`; the command layer picks by UI language, and `show`'s diff is still appended.
 	const backend = {
 		prune: { en: "Pruned 1 stale worktree (t-1)", zh: "已清理 1 项无效 worktree（t-1）" },
 		dropAll: { en: "Discarded all 1 isolated worktree(s)", zh: "已丢弃全部 1 项隔离目录" },

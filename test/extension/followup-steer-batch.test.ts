@@ -39,15 +39,15 @@ it("投递规则：上级对下级发的消息全部走 steer，平级或下级�
 			return { status: "done", text: "ok" };
 		};
 
-		// 1) boss → 下级 talk 必须走 steer
+		// 1) boss -> subordinate talk must go through steer
 		await runtime.sendTalk("boss", "w1", "先改这里");
 		expect(inserts.at(-1)?.name === "w1" && inserts.at(-1)?.streaming === "steer", `boss→w1 应走 steer：${JSON.stringify(inserts.at(-1))}`).toBeTruthy();
 
-		// 2) 部长 → 本部门下级 talk 必须走 steer
+		// 2) manager -> own-department subordinate talk must go through steer
 		await runtime.sendTalk("m1", "w2", "把单测补上");
 		expect(inserts.at(-1)?.name === "w2" && inserts.at(-1)?.streaming === "steer", `m1→w2 应走 steer：${JSON.stringify(inserts.at(-1))}`).toBeTruthy();
 
-		// 3) 平级（worker→worker、部长→其他部长）与下级→上级 talk 保持 followUp
+		// 3) Peer and upward talk (worker->worker, manager->another manager, subordinate->superior) stays followUp
 		await runtime.sendTalk("w1", "w2", "接口已就绪");
 		expect(inserts.at(-1)?.name === "w2" && inserts.at(-1)?.streaming === "followUp", `w1→w2 应走 followUp：${JSON.stringify(inserts.at(-1))}`).toBeTruthy();
 		await runtime.sendTalk("m1", "m2", "跨部门同步");
@@ -55,7 +55,7 @@ it("投递规则：上级对下级发的消息全部走 steer，平级或下级�
 		await runtime.sendTalk("w1", "m1", "向部长汇报一下");
 		expect(inserts.at(-1)?.name === "m1" && inserts.at(-1)?.streaming === "followUp", `w1→m1 应走 followUp：${JSON.stringify(inserts.at(-1))}`).toBeTruthy();
 
-		// 4) 上级派活（boss→w1、m1→w2）执行 runTask 走 steer；平级跨部门派活（m1→m2）走 followUp
+		// 4) Superior dispatch (boss->w1, m1->w2) runs runTask through steer; peer cross-department dispatch (m1->m2) stays followUp
 		await runtime.createTask("w1", "boss 派的活");
 		await runtime.createTask("w2", "部长派的活", "m1");
 		await runtime.createTask("m2", "跨部门协作任务", "m1");
@@ -90,7 +90,7 @@ it("投递规则：boss 运行期间多条 follow-up 保留原格式合并投递
 		});
 		runtime.start();
 
-		// 1) boss running 期间发 3 条 follow-up：先暂存不逐条轰炸；回合结束 flush 合并成 1 条，保留原格式。
+		// 1) Three follow-ups sent while boss is running: buffered instead of fired one by one; the turn end flushes them into one merged item, keeping the original formatting.
 		runtime.setBossState("running");
 		await runtime.sendTalk("m1", "boss", "第一条同步");
 		for (const handler of runtime.pool.eventHandlers) {
@@ -99,7 +99,7 @@ it("投递规则：boss 运行期间多条 follow-up 保留原格式合并投递
 		runtime.announceToBoss("[reply from 阿一] (task t-1)\n第三条完工", false);
 		expect(delivered.length, `boss running 且不足 5 条时不应立即投递，实际 ${delivered.length}`).toBe(0);
 
-		// 紧急消息在 boss running 期间同样进入 steer 合并缓冲，在 turn_end（flushSteers）一次性注入，不破坏 follow-up 缓冲。
+		// Urgent messages also enter the steer merge buffer while boss is running and are injected once at turn_end (flushSteers), without breaking the follow-up buffer.
 		runtime.announceToBoss("[reply from 阿一] (上报给 boss)\n紧急阻塞", true);
 		expect(delivered.length, `boss running 期间 steer 应先暂存待 turn_end 合并，实际 ${delivered.length}`).toBe(0);
 		expect(runtime.flushSteers("boss"), "turn_end 应刷出暂存的 steer").toBe(true);
@@ -115,7 +115,7 @@ it("投递规则：boss 运行期间多条 follow-up 保留原格式合并投递
 			merged3.includes("[reply from 阿一] (task t-1)\n第三条完工") &&
 			merged3.split("\n\n---\n\n").length === 3, `3 条 follow-up 应保留原显示格式并用分隔符合并：${merged3}`).toBeTruthy();
 
-		// 2) boss running 期间累积达到 5 条（含 5 条）：立刻升级入 steer 缓冲，并在 turn_end 一次性合并注入。
+		// 2) The accumulation reaches 5 (inclusive) while boss is running: it escalates into the steer buffer immediately and is merged into one injection at turn_end.
 		delivered.length = 0;
 		runtime.setBossState("running");
 		for (let i = 1; i <= 4; i += 1) {
@@ -159,12 +159,12 @@ it("投递规则：boss 运行期间多人 steer 合并为一条并在 turn_end 
 		});
 		runtime.start();
 
-		// 1) boss idle 时 steer 仍零延迟立即投递。
+		// 1) steer is still delivered immediately with zero delay while boss is idle.
 		runtime.setBossState("idle");
 		runtime.announceToBoss("[blocker from 阿一]\n空闲态急报", true);
 		expect(delivered.length === 1 && delivered[0]?.delivery === "steer" && delivered[0]?.text.includes("空闲态急报"), `idle 态 steer 应立即投递：${JSON.stringify(delivered)}`).toBeTruthy();
 
-		// 2) boss running 期间多人并发发送 steer：暂存并在 turn_end 合并为 1 条，保留各自展示格式。
+		// 2) Several people send steer concurrently while boss is running: buffered and merged into one item at turn_end, keeping each display format.
 		delivered.length = 0;
 		runtime.setBossState("running");
 		runtime.announceToBoss("[blocker from 阿一]\n构建失败", true);
@@ -181,7 +181,7 @@ it("投递规则：boss 运行期间多人 steer 合并为一条并在 turn_end 
 			mergedSteer.includes("[reply from 阿管] (上报给 boss)\n需要拍板接口"), `3 人 steer 应按到达顺序保留原格式合并：${mergedSteer}`).toBeTruthy();
 		expect(runtime.flushSteers("boss"), "刷出后 steer 缓冲应已清空").toBe(false);
 
-		// 3) 同回合内既有紧急 steer 又有满 5 条 follow-up 升级：全部合并为 1 条 steer。
+		// 3) Both an urgent steer and a follow-up escalation at 5 in the same turn: all merged into one steer.
 		delivered.length = 0;
 		runtime.announceToBoss("[blocker from 阿一]\n先到急报", true);
 		for (let i = 1; i <= 5; i += 1) {
@@ -195,12 +195,12 @@ it("投递规则：boss 运行期间多人 steer 合并为一条并在 turn_end 
 			delivered[0]?.text.includes("先到急报") &&
 			delivered[0]?.text.includes("常规消息 5"), `6 条消息应合并为 1 条 steer：${JSON.stringify(delivered)}`).toBeTruthy();
 
-		// 4) reload/停机前 takeBossBuffer 必须带走未刷出的 steer 缓冲，避免丢失。
+		// 4) takeBossBuffer before a reload/shutdown must carry away the unflushed steer buffer so nothing is lost.
 		runtime.announceToBoss("[blocker from 阿二]\n重载前急报", true);
 		const taken = runtime.takeBossBuffer();
 		expect(taken.length === 1 && taken[0]?.text.includes("重载前急报") && !internals(runtime).steerBatcher.has("boss"), `takeBossBuffer 必须取出未刷出的 steer：${JSON.stringify(taken)}`).toBeTruthy();
 
-		// 5) 未赶上 turn_end 的 steer 在 agent_settled（flushFollowUps）兜底合并送达，投递失败按原序回填不丢件。
+		// 5) A steer that missed turn_end is delivered by the agent_settled (flushFollowUps) fallback, and a failed delivery is restored in original order so nothing is dropped.
 		delivered.length = 0;
 		runtime.announceToBoss("[blocker from 阿一]\n错过 turn_end 的急报", true);
 		runtime.announceToBoss("[reply from 阿二]\n常规回执", false);
@@ -234,7 +234,7 @@ it("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，
 	q.clear();
 	expect(q.size === 0 && q.drain() === undefined, "clear 后应清空").toBeTruthy();
 
-	// 验证 steward 扩展的 turn_end 钩子行为（正常回合冲刷，aborted 跳过）。
+	// Verify the steward extension's turn_end hook behaviour (flushed on a normal turn, skipped when aborted).
 	const dir = mkdtempSync(join(tmpdir(), "steward-turn-end-steer-"));
 	try {
 		const paths = stewardPaths(dir);
@@ -246,7 +246,7 @@ it("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，
 		const handlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
 		const tools = new Map<string, RegisteredTool>();
 		const userMsgs: Array<{ text: string; opts?: unknown }> = [];
-		/** 注册进 ExtensionAPI 的工具：本用例只调用 `get_task`，`execute` 的参数形状按 pi 的七参签名放宽。 */
+		/** Tools registered into ExtensionAPI: this case only calls `get_task`, and `execute`'s param shape is widened per pi's seven-parameter signature. */
 		type RegisteredTool = { name: string; execute(...args: unknown[]): Promise<unknown> };
 		const pi = {
 			registerCommand: () => {},
@@ -279,10 +279,10 @@ it("steer 合并：steward turn_end 钩子正常回合冲刷、aborted 跳过，
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			// 触发 runtime 初始化并进入 running 态。
+			// Trigger runtime initialisation and enter the running state.
 			await mustGet(tools, "get_task", "get_task 工具").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
 			await emitHook("turn_start", { type: "turn_start", turnIndex: 0, timestamp: Date.now() });
-			// 模拟两路紧急 steer 在回合进行中到达：通过 runtime 间接注入不方便，改验证 turn_end 钩子已注册且 aborted 不抛错。
+			// Simulate two urgent steers arriving mid-turn: injecting through the runtime is inconvenient here, so verify instead that the turn_end hook is registered and does not throw when aborted.
 			expect((handlers.get("turn_end")?.length ?? 0), "steward 必须注册 turn_end 钩子以冲刷 steer 缓冲").toBeGreaterThanOrEqual(1);
 			await emitHook("turn_end", { type: "turn_end", outcome: "aborted", message: { stopReason: "aborted" } });
 			expect(userMsgs.length, "aborted turn_end 不得触发投递").toBe(0);
@@ -317,7 +317,7 @@ it("投递规则：部长运行期间多条 follow-up 合并并在回合结束�
 		runtime.pool.abort = async () => {};
 		runtime.start();
 
-		// 1) 部长 running 期间收到 3 条下属 follow-up → 先缓冲，回合 settled 后合并为 1 条 followUp 投递。
+		// 1) Three subordinate follow-ups arrive while the manager is running -> buffered, merged into one followUp delivered after the turn settles.
 		runtime.tracker.begin("m1");
 		await runtime.sendTalk("w1", "m1", "消息A");
 		for (const handler of runtime.pool.eventHandlers) {
@@ -333,7 +333,7 @@ it("投递规则：部长运行期间多条 follow-up 合并并在回合结束�
 		expect(inserts[0]?.text.includes("消息A") && inserts[0]?.text.includes("进展B") && inserts[0]?.text.includes("完工C") &&
 			inserts[0]?.text.split("\n\n---\n\n").length === 3, `部长合并内容应保留全部 3 条原格式：${inserts[0]?.text}`).toBeTruthy();
 
-		// 2) 部长 running 期间达到 5 条 follow-up → 立刻合并并以 steer 注入。
+		// 2) Five follow-ups accumulate while the manager is running -> merged immediately and injected as a steer.
 		inserts.length = 0;
 		runtime.tracker.begin("m1");
 		for (let i = 1; i <= 4; i += 1) {
@@ -344,7 +344,7 @@ it("投递规则：部长运行期间多条 follow-up 合并并在回合结束�
 		expect(inserts.length === 1 && inserts[0]?.name === "m1" && inserts[0]?.streaming === "steer", `部长收到 5 条 follow-up 应立刻合并并 steer 注入：${JSON.stringify(inserts)}`).toBeTruthy();
 		expect(inserts[0]?.text.split("\n\n---\n\n").length, `应包含全部 5 条：${inserts[0]?.text}`).toBe(5);
 
-		// 3) 部长运行期间有 2 条缓冲未刷出时离任 → 全部转入部门交接簿，不丢消息。
+		// 3) The manager leaves office with two unflushed buffered messages -> all moved into the department handoff book, nothing lost.
 		inserts.length = 0;
 		runtime.tracker.begin("m1");
 		await runtime.sendTalk("w1", "m1", "离任前消息1");
