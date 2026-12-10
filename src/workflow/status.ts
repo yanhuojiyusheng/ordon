@@ -81,7 +81,7 @@ export function describeTool(tool: string, args: unknown): string {
 		case "create_task": {
 			const target = pick("target");
 			const body = pick("goal", "task", "text");
-			const isolate = a.isolate === true ? " [隔离]" : "";
+			const isolate = a.isolate === true ? " [isolated]" : "";
 			detail = [target ? `→ ${target}` : undefined, body].filter(Boolean).join(": ") + isolate;
 			detail = detail.trim() || undefined;
 			break;
@@ -137,7 +137,7 @@ export function describeTool(tool: string, args: unknown): string {
 			const batch = pickArray("taskIds").filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
 			const ids = [...new Set([...(single ? [single] : []), ...batch])];
 			const taskLabel = ids.length > 0 ? ids.join("、") : undefined;
-			const outcome = a.outcome === "cancelled" ? "取消" : a.outcome === "done" ? "结单" : undefined;
+			const outcome = a.outcome === "cancelled" ? "cancelled" : a.outcome === "done" ? "done" : undefined;
 			const summary = pick("summary");
 			detail = [taskLabel, outcome, summary].filter(Boolean).join(" ") || undefined;
 			break;
@@ -284,10 +284,52 @@ export function displayWidth(text: string): number {
 	return visibleWidth(text);
 }
 
-/** 状态摘要只接受本地生成的短消息。 */
+/**
+ * 状态备注白名单常量（模型侧英文）。
+ *
+ * 红线：白名单**只加不删**。下面四个 `LEGACY_NOTE_*` 是 Phase5 之前落盘的旧中文备注，
+ * 旧 status.json 里仍然会出现；删掉它们会让 `redactStatus` 静默丢 note。
+ */
+export const NOTE_STOPPED = "stopped";
+export const NOTE_PAUSED = "paused（waiting for resume）";
+export const NOTE_INTERRUPTED = "interrupted（process restarted, unreconciled）";
+export const NOTE_DEAD = "member process interrupted";
+/** `runtime-tasks.ts:2149/:4776` 在被取消的工单结算时写入的终局备注。 */
+export const NOTE_CANCELLED = "cancelled";
+export const LEGACY_NOTE_STOPPED = "已停止";
+export const LEGACY_NOTE_PAUSED = "已暂停（等待 resume 恢复）";
+export const LEGACY_NOTE_INTERRUPTED = "上一轮中断（进程重启，无法对账）";
+export const LEGACY_NOTE_DEAD = "成员进程已中断";
+
+/**
+ * 其它批可能写入的等价英文写法（ASCII 括号等）。只为「不静默丢 note」而放行，本文件不产出。
+ */
+export const NOTE_EN_ALIASES = [
+	"paused (waiting for resume)",
+	"interrupted (process restarted, unreconciled)",
+	"previous run interrupted (process restart, cannot reconcile)",
+	"member process lost",
+];
+
+/** 「interrupted 残留」类备注（finish 的 sessionStopped 分支看到它们就清掉，不分中英新旧）。 */
+const INTERRUPTED_RESIDUE_NOTES = new Set<string>([
+	NOTE_PAUSED,
+	NOTE_INTERRUPTED,
+	NOTE_DEAD,
+	NOTE_CANCELLED,
+	LEGACY_NOTE_PAUSED,
+	LEGACY_NOTE_INTERRUPTED,
+	LEGACY_NOTE_DEAD,
+	...NOTE_EN_ALIASES,
+]);
+
+/** 白名单全集：新英文常量 + 等价英文别名 + Phase5 前的旧中文条目（只加不删）。 */
+const SAFE_STATUS_NOTES: readonly string[] = [NOTE_STOPPED, ...INTERRUPTED_RESIDUE_NOTES, LEGACY_NOTE_STOPPED, "last task failed"];
+
+/** 状态摘要只接受本地生成的短消息（新英文常量 + Phase5 前的旧中文条目，后者仅作兼容读取）。 */
 export function safeStatusNote(note?: string): string | undefined {
 	if (typeof note !== "string") return undefined;
-	if (["已停止", "已暂停（等待 resume 恢复）", "上一轮中断（进程重启，无法对账）", "成员进程已中断", "last task failed"].includes(note)) return note;
+	if (SAFE_STATUS_NOTES.includes(note)) return note;
 	return /^(?:last task failed: no settle (?:within [0-9]+s|\((?:idle|max duration) [0-9]+s\))|no tokens or tools for [0-9]+s)$/.test(note)
 		? note
 		: undefined;
@@ -708,7 +750,7 @@ export class StatusTracker {
 						}
 					}
 					existing.state = "interrupted";
-					existing.note = "上一轮中断（进程重启，无法对账）";
+					existing.note = NOTE_INTERRUPTED;
 					existing.lastEventAt = now;
 					delete existing.runStartedAt;
 					delete existing.currentTool;
@@ -844,10 +886,10 @@ export class StatusTracker {
 				source: "status-persist",
 				cwd: this.paths.projectRoot,
 				members: [status.name],
-				summary: `状态落盘失败（${status.name}）：${(error as Error)?.message ?? String(error)}`,
+				summary: `status persist failed (${status.name}): ${(error as Error)?.message ?? String(error)}`,
 				error,
 			});
-			if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 状态落盘失败（${status.name}）:`, (error as Error)?.message);
+			if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] status persist failed (${status.name}):`, (error as Error)?.message);
 		}
 	}
 
@@ -1023,13 +1065,7 @@ export class StatusTracker {
 		if (note) status.note = safeStatusNote(note) ?? "last task failed";
 		if (sessionStopped || !this.activeSessions.has(name)) {
 			const now = Date.now();
-			if (
-				status.state === "interrupted" &&
-				!note &&
-				(status.note === "已暂停（等待 resume 恢复）" ||
-					status.note === "上一轮中断（进程重启，无法对账）" ||
-					status.note === "成员进程已中断")
-			) {
+			if (status.state === "interrupted" && !note && INTERRUPTED_RESIDUE_NOTES.has(status.note ?? "")) {
 				delete status.note;
 			}
 			finishFocusLine(status);
@@ -1052,7 +1088,7 @@ export class StatusTracker {
 		finishFocusLine(status);
 		this.settleRunSegment(status, now, true);
 		status.state = "dead";
-		status.note = "成员进程已中断";
+		status.note = NOTE_DEAD;
 		status.lastEventAt = now;
 		this.activeTools.set(name, 0);
 		this.activeSessions.delete(name);
@@ -1068,7 +1104,7 @@ export class StatusTracker {
 			...(existing ?? { name, state: "interrupted" as MemberState, lastEventAt: now }),
 			name,
 			state: "interrupted",
-			note: "已暂停（等待 resume 恢复）",
+			note: NOTE_PAUSED,
 			lastEventAt: now,
 		};
 		finishFocusLine(status);

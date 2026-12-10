@@ -1,4 +1,5 @@
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { NOTE_PAUSED, NOTE_STOPPED } from "../../src/workflow/status.ts";
 import type { TaskController } from "../../src/workflow/runtime-tasks.ts";
 import { expect, it } from "vitest";
 import { reportFile, statusFile, stewardPaths } from "../../src/project/paths.ts";
@@ -127,7 +128,7 @@ it("C10-b 路B：暂停/恢复窗口里换代，不得把新代写成 interrupte
 		runtime.pool.setContext = async () => {};
 		runtime.pool.insert = async () => "";
 
-		const pauseNote = "已暂停（等待 resume 恢复）";
+		const pauseNote = NOTE_PAUSED;
 		const assertNoPauseTrace = (label: string) => {
 			const status = runtime.tracker.get("w1");
 			// `fire` 的 `drop()` 已经把条目删了，换代分支的契约是「不留痕」：既不许写 interrupted，
@@ -312,7 +313,7 @@ it("C10-b 路A：唤醒等待期间换代，不得给新代投递旧代 wakeProm
 		const status = runtime.tracker.get("w1");
 		expect(status === null || status === undefined, `换代后新代在 tracker 里不得有条目（fire 已 drop，不得替他补），实际 ${JSON.stringify(status)}`).toBeTruthy();
 		expect(status === undefined || status.state !== "running", `新代不得被写成 running：${JSON.stringify(status)}`).toBeTruthy();
-		expect(status === undefined || !String(status.note ?? "").includes("已暂停（等待 resume 恢复）"), `新代不得带暂停 note：${JSON.stringify(status)}`).toBeTruthy();
+		expect(status === undefined || !String(status.note ?? "").includes(NOTE_PAUSED), `新代不得带暂停 note：${JSON.stringify(status)}`).toBeTruthy();
 		expect(internals(runtime).retryMembers.get("w1"), `不得留 w1 的旧代重试记录：${JSON.stringify([...internals(runtime).retryMembers])}`).toBe(undefined);
 		// 新代只能用它自己的会话文件，不能回落到旧代那条。
 		const newSession = loadTeam(paths).members.w1?.sessionFile;
@@ -499,7 +500,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			expect(stopped.ok, `① stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("w1");
 			expect(after?.state, `① stop 后 w1 必须复位成 idle，实际 ${JSON.stringify(after)}`).toBe("idle");
-			expect(after?.note, `① note 应为「已停止」，实际 ${JSON.stringify(after?.note)}`).toBe("已停止");
+			expect(after?.note, `① note 应为「已停止」，实际 ${JSON.stringify(after?.note)}`).toBe(NOTE_STOPPED);
 			expect(after && !("taskId" in after), `① taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 			expect(task.taskId.length, "① 前置：工单应已登记").toBeGreaterThan(0);
 			expect(s.runtime.hasPausedTasks(), "① 停完后不得再报「还有暂停的任务」").toBe(false);
@@ -520,7 +521,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			const stopped = await s.runtime.stopWork("m1");
 			expect(stopped.ok, `② stop m1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("m1");
-			expect(after?.state === "idle" && after?.note === "已停止", `② talk-only 停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
+			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `② talk-only 停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
 			expect(after && !("taskId" in after), `② taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 		} finally {
 			s.cleanup();
@@ -551,7 +552,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			const stopped = await s.runtime.stopWork("m1");
 			expect(stopped.ok, `③ stop m1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("m1");
-			expect(after?.state === "idle" && after?.note === "已停止", `③ 待重试成员停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
+			expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `③ 待重试成员停后应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
 			expect(internals(s.runtime).retryMembers.size, `③ 停后待重试记录必须清空，实际 ${JSON.stringify([...internals(s.runtime).retryMembers])}`).toBe(0);
 		} finally {
 			s.cleanup();
@@ -572,7 +573,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			expect(stopped.ok, `④ stop all 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			for (const name of ["w1", "w2"]) {
 				const after = s.runtime.tracker.get(name);
-				expect(after?.state === "idle" && after?.note === "已停止", `④ stop all 后 ${name} 应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
+				expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `④ stop all 后 ${name} 应 idle + 已停止，实际 ${JSON.stringify(after)}`).toBeTruthy();
 				expect(after && !("taskId" in after), `④ ${name} 的 taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 			}
 			// stop all 走的是另一条分支（不经 prunePausedMembers），收尾不能漏。
@@ -638,7 +639,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			const stopped = await s.runtime.stopWork("w2");
 			expect(stopped.ok, `⑦ stop w2 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			const w2 = s.runtime.tracker.get("w2");
-			expect(w2?.state === "idle" && w2?.note === "已停止", `⑦ 被 stop 的 w2 应复位，实际 ${JSON.stringify(w2)}`).toBeTruthy();
+			expect(w2?.state === "idle" && w2?.note === NOTE_STOPPED, `⑦ 被 stop 的 w2 应复位，实际 ${JSON.stringify(w2)}`).toBeTruthy();
 			// 停掉的工单会把报告摘掉（被上级取消时也一样）：报告还在盘上会被读成「已结算」，
 			// 这一步是重启会话来对账的真实前置，不删就等于让 w2 的残留把 w1 的恢复一起卡住。
 			rmSync(s.runtime.worktreeOf(t2.taskId)?.path ?? join(tmpdir(), "none"), { recursive: true, force: true });
@@ -746,7 +747,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			expect(stopped.ok, `⑨ stop w1 应成功：${JSON.stringify(stopped)}`).toBeTruthy();
 			const after = s.runtime.tracker.get("w1");
 			expect(after?.state, `⑨ 正常在途 stop 应回 idle，实际 ${JSON.stringify(after)}`).toBe("idle");
-			expect(after?.note, `⑨ 没被暂停过的成员不得留下暂停文案，实际 ${JSON.stringify(after?.note)}`).not.toBe("已暂停（等待 resume 恢复）");
+			expect(after?.note, `⑨ 没被暂停过的成员不得留下暂停文案，实际 ${JSON.stringify(after?.note)}`).not.toBe(NOTE_PAUSED);
 			expect(after && !("taskId" in after), `⑨ taskId 必须清空，实际 ${JSON.stringify(after?.taskId)}`).toBeTruthy();
 			expect(s.runtime.hasPausedTasks(), "⑨ 正常 stop 不得造出暂停快照").toBe(false);
 		} finally {
@@ -785,12 +786,12 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 
 			// 被停的 w1 复位成 idle，并从 talk-only 暂停名单里摘掉。
 			const w1After = s.runtime.tracker.get("w1");
-			expect(w1After?.state === "idle" && w1After?.note === "已停止", `⑫ 被停掉的 w1 应复位，实际 ${JSON.stringify(w1After)}`).toBeTruthy();
+			expect(w1After?.state === "idle" && w1After?.note === NOTE_STOPPED, `⑫ 被停掉的 w1 应复位，实际 ${JSON.stringify(w1After)}`).toBeTruthy();
 			expect(!internals(s.runtime).pausedTalkMembers.includes("w1"), `⑫ w1 应被摘出暂停名单，实际 ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
 			// 代号新主人 w2 根本没被停：必须原样停在暂停态、仍留在名单里，否则下一次 resume 唤不醒它。
 			const w2After = s.runtime.tracker.get("w2");
 			expect(w2After?.state, `⑫ 未被停的 w2 不得被误复位，实际 ${JSON.stringify(w2After)}`).toBe("interrupted");
-			expect(w2After?.note, `⑫ w2 的暂停文案必须原样，实际 ${JSON.stringify(w2After?.note)}`).toBe("已暂停（等待 resume 恢复）");
+			expect(w2After?.note, `⑫ w2 的暂停文案必须原样，实际 ${JSON.stringify(w2After?.note)}`).toBe(NOTE_PAUSED);
 			expect(internals(s.runtime).pausedTalkMembers.includes("w2"), `⑫ w2 必须仍在暂停名单里，实际 ${JSON.stringify(internals(s.runtime).pausedTalkMembers)}`).toBeTruthy();
 			const resumed = await s.runtime.resumeWork();
 			expect(resumed.resumedMembers.includes("w2"), `⑫ 下一次 resume 必须仍能拾起 w2，实际 ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();
@@ -831,12 +832,12 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			// 新代从没被暂停过：既不得被写成 interrupted，也不得被这次旧代的 stop 写成「已停止」。
 			const w1After = s.runtime.tracker.get("w1");
 			expect(w1After?.state, `⑩ 换代后的 w1 不得被这次 stop 复位成 idle，实际 ${JSON.stringify(w1After)}`).not.toBe("idle");
-			expect(w1After?.note, `⑩ 换代后的 w1 不得被写成「已停止」，实际 ${JSON.stringify(w1After?.note)}`).not.toBe("已停止");
+			expect(w1After?.note, `⑩ 换代后的 w1 不得被写成「已停止」，实际 ${JSON.stringify(w1After?.note)}`).not.toBe(NOTE_STOPPED);
 			// 注：`interrupted` 本身按名字落在 status 文件上，换代后新代读到的仍是旧名的暂态 —— 那是另一条
 			// 按名复用的既有语义（C10 域），不归本单；这里只钉「本次 stop 不得把新代认领成已停止」。
 			// 同批里没被点名、也没被换代的那位必须原样停在暂停态（stop 只作用于被点名的成员）。
 			const w2After = s.runtime.tracker.get("w2");
-			expect(w2After?.state === "interrupted" && w2After?.note === "已暂停（等待 resume 恢复）", `⑩ w2 应保持暂停态，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
+			expect(w2After?.state === "interrupted" && w2After?.note === NOTE_PAUSED, `⑩ w2 应保持暂停态，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
 			// 旧代那条快照必须仍标着第 1 代：被改写成第 2 代就等于把新代认领成「暂停过」，
 			// 下一次 resume 会照着它去唤醒一个从没被暂停的人。
 			const w1Snap = internals(s.runtime).pausedTasks.find((task) => task.target === "w1");
@@ -874,7 +875,7 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 			expect(s.runtime.team.members.w1?.generation, `⑬ 前置：盘上 w1 应是第 2 代，实际 ${JSON.stringify(s.runtime.team.members.w1?.generation)}`).toBe(2);
 			const fresh = s.runtime.tracker.get("w1");
 			expect(fresh?.state, `⑬ 同名第 2 代 w1 不得被旧代的暂停快照复位成 idle，实际 ${JSON.stringify(fresh)}`).not.toBe("idle");
-			expect(fresh?.note, `⑬ 同名第 2 代 w1 不得被写成「已停止」，实际 ${JSON.stringify(fresh?.note)}`).not.toBe("已停止");
+			expect(fresh?.note, `⑬ 同名第 2 代 w1 不得被写成「已停止」，实际 ${JSON.stringify(fresh?.note)}`).not.toBe(NOTE_STOPPED);
 		} finally {
 			s.cleanup();
 		}
@@ -911,12 +912,12 @@ it("E：暂停态 /steward stop 后凭暂停快照复位（正例 5 / 反例 9�
 
 			// 真被停活的是 w2：它必须复位成 idle + 「已停止」，且它的暂停快照被摘掉。
 			const w2After = s.runtime.tracker.get("w2");
-			expect(w2After?.state === "idle" && w2After?.note === "已停止", `⑪ 被停掉的 w2 应复位，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
+			expect(w2After?.state === "idle" && w2After?.note === NOTE_STOPPED, `⑪ 被停掉的 w2 应复位，实际 ${JSON.stringify(w2After)}`).toBeTruthy();
 			expect(!internals(s.runtime).pausedTasks.some((task) => task.target === "w2"), `⑪ w2 的暂停快照应被摘掉，实际 ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
 			// 代号新主人 w3 根本没被这次停活动过：状态与快照都必须原样留着，否则下一次 resume 唤不醒它。
 			const w3After = s.runtime.tracker.get("w3");
 			expect(w3After?.state, `⑪ 代号新主人 w3 不得被误复位，实际 ${JSON.stringify(w3After)}`).toBe("interrupted");
-			expect(w3After?.note, `⑪ w3 的暂停文案必须原样，实际 ${JSON.stringify(w3After?.note)}`).toBe("已暂停（等待 resume 恢复）");
+			expect(w3After?.note, `⑪ w3 的暂停文案必须原样，实际 ${JSON.stringify(w3After?.note)}`).toBe(NOTE_PAUSED);
 			expect(internals(s.runtime).pausedTasks.some((task) => task.target === "w3"), `⑪ w3 的暂停快照不得被删，实际 ${JSON.stringify(internals(s.runtime).pausedTasks.map((t) => t.target))}`).toBeTruthy();
 			const resumed = await s.runtime.resumeWork();
 			expect(resumed.resumedMembers.includes("w3"), `⑪ 下一次 resume 必须仍能拾起 w3，实际 ${JSON.stringify(resumed.resumedMembers)}`).toBeTruthy();

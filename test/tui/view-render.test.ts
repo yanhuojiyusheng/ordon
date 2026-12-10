@@ -852,7 +852,7 @@ it("view/persistence：流水线持久化到项目 timeline.jsonl，重启恢复
 			const after = restarted.get("w1");
 			expect(after?.totalActiveMs, `${label}() 重启后 totalActiveMs 必须仍是结算值，实际 ${JSON.stringify(after)}`).toBe(stopSegmentMs);
 			expect(after?.priorRunMs, `${label}() 重启后 priorRunMs 必须仍是结算值，实际 ${JSON.stringify(after)}`).toBe(stopSegmentMs);
-			expect(after?.state === "interrupted" && after?.note === "上一轮中断（进程重启，无法对账）", `${label}() 重启后 running 应折成 interrupted，实际 ${JSON.stringify(after)}`).toBeTruthy();
+			expect(after?.state === "interrupted" && after?.note === "interrupted（process restarted, unreconciled）", `${label}() 重启后 running 应折成 interrupted，实际 ${JSON.stringify(after)}`).toBeTruthy();
 			now -= 600_000;
 		}
 		// Direct flush control: the same segment must yield one identical exact value through both paths.
@@ -878,7 +878,7 @@ it("view/persistence：流水线持久化到项目 timeline.jsonl，重启恢复
 		pausedRt.stop();
 		const pausedDisk = getStatus(pausedProj.paths, "w1");
 		expect(pausedDisk?.state, `interrupted 成员关闸后必须仍是 interrupted，实际 ${JSON.stringify(pausedDisk)}`).toBe("interrupted");
-		expect(pausedDisk?.note, `interrupted 成员的暂停备注必须原样保留，实际 ${JSON.stringify(pausedDisk)}`).toBe("已暂停（等待 resume 恢复）");
+		expect(pausedDisk?.note, `interrupted 成员的暂停备注必须原样保留，实际 ${JSON.stringify(pausedDisk)}`).toBe("paused（waiting for resume）");
 		expect(pausedDisk?.taskId, `interrupted 成员的 taskId 必须原样保留，实际 ${JSON.stringify(pausedDisk)}`).toBe("T-paused");
 		expect(pausedDisk?.totalActiveMs === 45_000 && pausedDisk?.priorRunMs === 45_000, `interrupted 成员关闸后时长必须原值不变（不得再结算）：${JSON.stringify(pausedDisk)}`).toBeTruthy();
 	} finally {

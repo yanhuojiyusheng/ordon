@@ -786,7 +786,7 @@ it("task-model/batch-finish-task：Boss 与部长 finish_task 支持 taskIds 一
 
 		// 4) 状态格式化兼容 taskIds
 		const detail = describeTool("finish_task", { taskIds: ["t-m1", "t-m2"], outcome: "done" });
-		expect(detail, `describeTool 应展示批量任务号：${detail}`).toBe("finish_task t-m1、t-m2 结单");
+		expect(detail, `describeTool 应展示批量任务号：${detail}`).toBe("finish_task t-m1、t-m2 done");
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

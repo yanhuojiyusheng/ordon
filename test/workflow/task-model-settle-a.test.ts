@@ -524,7 +524,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			// 方向反转：补写之后这条必须**原样留着**（taskId + 当时代次都对得上）。
 			expect(rt.pausedTasks.some((entry) => entry.taskId === task.taskId && (entry.generation ?? 1) === 1), `补写报告后暂停记录必须原样保留（不许按 taskId 摘快照）：${JSON.stringify(rt.pausedTasks)}`).toBeTruthy();
 			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `本次执行完的 journal 行应删掉，实际 ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(0);
-			expect(rt.tracker.get("w1")?.note, `暂停 note 不得被覆盖：${JSON.stringify(rt.tracker.get("w1"))}`).toBe("已暂停（等待 resume 恢复）");
+			expect(rt.tracker.get("w1")?.note, `暂停 note 不得被覆盖：${JSON.stringify(rt.tracker.get("w1"))}`).toBe("paused（waiting for resume）");
 			const receipts = rt.inserts.filter((item) => item.text.includes("[reply from") && item.text.includes(task.taskId));
 			expect(receipts.length, `已发过的回执不得再发第二遍：${JSON.stringify(receipts)}`).toBe(0);
 			rt.stop();

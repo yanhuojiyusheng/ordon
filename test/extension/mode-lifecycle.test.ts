@@ -342,7 +342,7 @@ it("pause / resume：暂停保存任务与 worktree 状态、不动 idle；恢�
 			const firstResume = await retryRt.resumeWork();
 			const failedState = retryRt.tracker.get("m1");
 			expect(failedState?.state, `⑤ 首次唤醒失败后 m1 必须仍是 interrupted 等重试，实际 ${JSON.stringify(failedState)}`).toBe("interrupted");
-			expect(failedState?.note, `⑤ 失败后应保留暂停文案，实际 ${JSON.stringify(failedState?.note)}`).toBe("已暂停（等待 resume 恢复）");
+			expect(failedState?.note, `⑤ 失败后应保留暂停文案，实际 ${JSON.stringify(failedState?.note)}`).toBe("paused（waiting for resume）");
 			expect(failedState?.note, "⑤ 反向断言：失败待重试不得写成 last task failed").not.toBe("last task failed");
 			expect(internals(retryRt).retryMembers.has("m1"), `⑤ 失败后必须留下可重试记录，实际 ${JSON.stringify([...internals(retryRt).retryMembers.keys()])}`).toBeTruthy();
 			expect(internals(retryRt).retryMembers.get("m1"), `⑤ 可重试记录必须带上失败当时的成员代次，实际 ${JSON.stringify(internals(retryRt).retryMembers.get("m1"))} / ${mustOwn(retryTeam.members, "m1", "重试成员 m1").generation}`).toBe(mustOwn(retryTeam.members, "m1", "重试成员 m1").generation);

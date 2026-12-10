@@ -79,7 +79,7 @@ import {
 	type UpdateTaskResult,
 	type UsageEvent,
 } from "./runtime-types.js";
-import { StatusTracker } from "./status.js";
+import { NOTE_STOPPED, StatusTracker } from "./status.js";
 import {
 	readTaskHistory,
 	type InFlightTaskRecord,
@@ -360,10 +360,10 @@ export class StewardRuntime {
 						source: "runtime-stuck-notify",
 						cwd: this.cwd,
 						members: [status.name],
-						summary: `卡死提醒投递失败（${status.name}）：${(error as Error).message}`,
+						summary: `stuck-alert delivery failed (${status.name}): ${(error as Error).message}`,
 						error,
 					});
-					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] 卡死提醒投递失败（${status.name}）:`, (error as Error).message);
+					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] stuck-alert delivery failed (${status.name}):`, (error as Error).message);
 				}
 			},
 			(name, totalActiveMs) => {
@@ -679,10 +679,10 @@ export class StewardRuntime {
 						source: "runtime-usage",
 						cwd: this.cwd,
 						members: [member],
-						summary: `usage 落盘失败（${member}）：${(error as Error)?.message ?? String(error)}`,
+						summary: `usage persist failed (${member}): ${(error as Error)?.message ?? String(error)}`,
 						error,
 					});
-					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage 丢弃（${member}）:`, (error as Error)?.message);
+					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage dropped (${member}):`, (error as Error)?.message);
 				}
 				return;
 			}
@@ -1348,7 +1348,7 @@ export class StewardRuntime {
 				return recorded === undefined ? true : recorded === generation;
 			})) continue;
 			// `finish` 的 `sessionStopped` 分支会连 interrupted 的「已暂停」note 一起清掉，这里紧跟一句「已停止」。
-			this.tracker.finish(name, "已停止", true);
+			this.tracker.finish(name, NOTE_STOPPED, true);
 			settled.add(name);
 		}
 		return settled;
