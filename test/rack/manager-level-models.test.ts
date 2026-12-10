@@ -44,7 +44,7 @@ function sampleHierarchyTeam(overrides?: { l1Model?: string; l1Thinking?: "high"
 	};
 }
 
-it("多级部长模型与思考强度：按部门深度独立配置，未配层级逐级继承直属上级（含上级单人覆盖）→ Boss，并兼容旧 roleModels.manager", () => {
+it("multi-level manager models and thinking levels: configured independently per department depth, unconfigured levels inherit the direct supervisor step by step (including a single-member override upstream) up to Boss, and the legacy roleModels.manager stays compatible", () => {
 	const boss = { model: "anthropic/claude-opus-4-6", thinkingLevel: "high" as const };
 	const team = sampleHierarchyTeam();
 
@@ -114,7 +114,7 @@ it("多级部长模型与思考强度：按部门深度独立配置，未配层�
 	});
 });
 
-it("managerModels / managerThinking 三层合并清除与 runtime.updateConfig 热刷新", () => {
+it("managerModels / managerThinking three-layer merge clearing and runtime.updateConfig hot reload", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-models-"));
 	const globalDir = join(dir, "fake-global");
 	mkdirSync(globalDir, { recursive: true });
@@ -134,8 +134,8 @@ it("managerModels / managerThinking 三层合并清除与 runtime.updateConfig �
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "l1", codename: "一长", role: "manager", department: "eng" },
-			{ name: "l2", codename: "二长", role: "worker", department: "eng" },
+			{ name: "l1", codename: "Mgr One", role: "manager", department: "eng" },
+			{ name: "l2", codename: "Mgr Two", role: "worker", department: "eng" },
 		]);
 		createDepartment(team, paths, { name: "sub", manager: "l2", parent: "eng" });
 		saveTeam(paths, team);

@@ -95,14 +95,14 @@ const CASES: readonly Case[] = [
 	},
 ];
 
-describe("host.ts 人类可见文案双语", () => {
-	it("逐条覆盖：每个 HOST_HUMAN_TEXT 键都有用例，zh 逐字取 e594474 原文，en 零 CJK", () => {
+describe("host.ts human-visible copy is bilingual", () => {
+	it("entry-by-entry coverage: every HOST_HUMAN_TEXT key has a case, zh matches e594474 verbatim, en has zero CJK", () => {
 		// 1) Entry-by-entry coverage: the case set must match the copy table's key set exactly (forgetting to test a new line goes red here).
 		expect(new Set(CASES.map((entry) => entry.name))).toEqual(new Set(Object.keys(HOST_HUMAN_TEXT)));
 
 		// 2) The second wording of the build-time reason (`node_use_amaro=false`) must also exist verbatim in the original text.
 		const buildReason = HOST_HUMAN_TEXT.typeScriptEnvironmentHint(ENV_HINT_BUILD, "zh");
-		expect(buildReason.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）"), `构建期原因须取原文：${buildReason}`).toBe(true);
+		expect(buildReason.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）"), `build-time reason must use the original text: ${buildReason}`).toBe(true);
 		expect(ZH_ORIGINAL.includes("在编译期没有启用 TypeScript 擦除支持（node_use_amaro=false）")).toBe(true);
 
 		for (const entry of CASES) {
@@ -110,14 +110,14 @@ describe("host.ts 人类可见文案双语", () => {
 			const en = entry.run("en");
 			for (const fragment of entry.static) {
 				// A static fragment must first exist verbatim in the e594474 snapshot, then appear verbatim in the zh copy: both ends hold the criterion.
-				expect(ZH_ORIGINAL.includes(fragment), `片段不在 e594474 原文快照里（说明 zh 是自创的）：${fragment}`).toBe(true);
-				expect(zh, `${entry.name} 的 zh 版丢了原文片段：${fragment}`).includes(fragment);
+				expect(ZH_ORIGINAL.includes(fragment), `fragment is not in the e594474 original snapshot (so the zh copy would be self-invented): ${fragment}`).toBe(true);
+				expect(zh, `the zh version of ${entry.name} lost the original fragment: ${fragment}`).includes(fragment);
 			}
 			for (const rendered of entry.render) {
-				expect(zh, `${entry.name} 的 zh 版与原文口气不一致：${rendered}`).toContain(rendered);
+				expect(zh, `the zh version of ${entry.name} does not match the original wording: ${rendered}`).toContain(rendered);
 			}
-			expect(CJK.test(en), `${entry.name} 的 en 版不得含中文：${en}`).toBe(false);
-			expect(zh, `${entry.name} 的 zh/en 两版必须真的不同`).not.toBe(en);
+			expect(CJK.test(en), `the en version of ${entry.name} must not contain Chinese: ${en}`).toBe(false);
+			expect(zh, `the zh and en versions of ${entry.name} must really differ`).not.toBe(en);
 		}
 
 		// 3) The default language is en (with nothing configured the host shows English, not Chinese).

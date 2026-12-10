@@ -16,10 +16,10 @@ const PARENT = {
 	target: "m_fix",
 	assigner: "boss",
 	assignerLabel: "boss",
-	title: "统筹缓存改造并补单测",
-	text: "统筹缓存淘汰改造并补齐单测验证",
+	title: "Cache refactor plan",
+	text: "Coordinate cache eviction refactor and complete unit-test verification",
 	outcome: "done",
-	summary: "统筹阶段已收口",
+	summary: "Coordination phase closed",
 };
 const CHILD = {
 	taskId: "t-child",
@@ -28,8 +28,8 @@ const CHILD = {
 	target: "w1",
 	parentTaskId: "t-parent",
 	state: "active",
-	title: "实现分段锁LRU淘汰",
-	text: "实现分段锁 LRU 淘汰与并发测试",
+	title: "Sharded LRU eviction",
+	text: "Implement segmented-lock LRU eviction and concurrency tests",
 };
 
 /** Build a minimal team directory with only the ledger and the history log (without team.json the authorization helpers fall back to an empty set). */
@@ -43,45 +43,45 @@ function buildLedgerDir(historyLines: readonly string[]): { root: string; cleanu
 	return { root: paths.root, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-it("member-tasks：历史日志末尾是截断坏行时，仍能命中有效父任务与标题", () => {
+it("member-tasks: a truncated bad line at the end of the history log still yields the valid parent task and title", () => {
 	const { root, cleanup } = buildLedgerDir([
 		JSON.stringify(PARENT),
 		// Simulate a half-written crash: the whole line's JSON is incomplete (truncated at the end).
-		'{"taskId":"t-half","title":"半写记录',
+		'{"taskId":"t-half","title":"half-written record',
 	]);
 	try {
 		const ownDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-child");
 		expect(
 			ownDetail.includes(`Parent task: ${PARENT.taskId} · ${PARENT.title}`),
-			`末尾坏行不得遮住有效父任务标题（实际回执：\n${ownDetail}）`,
+			`a bad last line must not hide the valid parent task title (actual receipt:\n${ownDetail})`,
 		).toBeTruthy();
 		const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
 		expect(
 			parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) &&
 				parentDetail.includes("finished done") &&
 				parentDetail.includes(PARENT.summary),
-			`末尾坏行不得阻断 get_task(parentId) 命中历史父任务（实际回执：\n${parentDetail}）`,
+			`a bad last line must not block get_task(parentId) from hitting the historical parent task (actual receipt:\n${parentDetail})`,
 		).toBeTruthy();
 	} finally {
 		cleanup();
 	}
 });
 
-it("member-tasks：历史日志中间夹着坏行时，反向扫描继续向前命中有效父任务", () => {
+it("member-tasks: a bad line in the middle of the history log does not stop the reverse scan from reaching the valid parent task", () => {
 	const { root, cleanup } = buildLedgerDir([
 		JSON.stringify(PARENT),
 		"not-json-at-all{{{",
 		// Another valid record sits at the end (reverse scanning meets it first, then crosses the bad line to read the parent task).
-		JSON.stringify({ ...PARENT, taskId: "t-later", title: "后来的结单" }),
+		JSON.stringify({ ...PARENT, taskId: "t-later", title: "a later closure" }),
 	]);
 	try {
 		const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
 		expect(
 			parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) && parentDetail.includes("finished done"),
-			`中间坏行不得阻断历史父任务查询（实际回执：\n${parentDetail}）`,
+			`a bad line in the middle must not block a historical parent task lookup (actual receipt:\n${parentDetail})`,
 		).toBeTruthy();
 		const laterDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-later");
-		expect(laterDetail.includes("No unclosed tasks you can view"), "非直属父任务（无任何自身任务以其为 parent）不得被读到").toBeTruthy();
+		expect(laterDetail.includes("No unclosed tasks you can view"), "a non-direct parent task (no task of its own has it as parent) must not be readable here").toBeTruthy();
 	} finally {
 		cleanup();
 	}

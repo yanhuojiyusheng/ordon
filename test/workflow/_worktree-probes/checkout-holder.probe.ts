@@ -21,7 +21,7 @@ const runtime = new StewardRuntime({ cwd, deliverToBoss: () => {} });
 runtime.writers.set("other-task", "w2");
 runtime.pool.runTask = async (name: string): Promise<TaskOutcome> => {
 	const record = runtime.worktreeList()[0];
-	if (!record) throw new Error("拿去 checkout 记录却空了");
+	if (!record) throw new Error("checkout record expected but was empty");
 	publish(ready, JSON.stringify({ taskId: record.taskId, path: record.path }));
 	const deadline = Number(process.env.PI_STEWARD_TEST_HOLDER_DEADLINE_AT);
 	while (!existsSync(startRack) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));

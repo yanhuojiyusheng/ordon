@@ -29,7 +29,7 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 
 // The rack process's "go offline / respawn" routing: a spawn failure must report dead and back off to respawn, exactly like a crash.
 //
-// The defect Lao Chen measured: calling `RackProcess.send()` with a nonexistent cwd makes node emit only error + close
+// The defect measured earlier: calling `RackProcess.send()` with a nonexistent cwd makes node emit only error + close
 // (exitCode=-2, never exit), so the layer above never sees a single crash, the child stays in the pool, and the respawn backoff
 // never kicks in either (every send spawns once more). All three outcomes are pinned here:
 // cannot start, started then SIGKILLed, and an explicit shutdown.
@@ -40,14 +40,14 @@ const RACK_HANDSHAKE_MS = 20_000;
 
 /** The result of `Array.find` must be readable directly: a missing one means the fixture never reached the expected branch, and blowing up exposes it earlier than an assertion. */
 const must = <T>(value: T | undefined, what: string): T => {
-	if (!value) throw new Error(`夹具缺少 ${what}`);
+	if (!value) throw new Error(`fixture is missing ${what}`);
 	return value;
 };
 
 /** The private `child` only exists once the child process is up: crash/signal cases assert it is there first. */
 const childOf = (rack: InstanceType<typeof hostModule.RackProcess>) => {
 	const child = rackState(rack).child;
-	if (!child) throw new Error("rack 子进程必须已起来");
+	if (!child) throw new Error("the rack child process must be up");
 	return child;
 };
 
@@ -59,7 +59,7 @@ const flagHost = globalThis as { __piStewardInRack?: boolean };
 /** `server.address()` is a string for a unix socket: only TCP is listened on here, so the assertion takes the port directly. */
 const portOf = (server: ReturnType<typeof createServer>): number => {
 	const address = server.address();
-	if (address === null || typeof address === "string") throw new Error(`模型桩必须监听 TCP：${address}`);
+	if (address === null || typeof address === "string") throw new Error(`the model stub must listen on TCP: ${address}`);
 	return address.port;
 };
 
@@ -96,7 +96,7 @@ function crashScope() {
 	};
 }
 
-it("rack-routing：spawn 失败（cwd 不存在）要报下线并退避重拉，一次失败只发一次事件", async () => {
+it("rack-routing: a spawn failure (missing cwd) must report offline, back off and respawn, and one failure emits exactly one event", async () => {
 	const scope = crashScope();
 	const missing = join(tmpdir(), `steward-rack-missing-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-spawn-fail", missing);
@@ -106,26 +106,26 @@ it("rack-routing：spawn 失败（cwd 不存在）要报下线并退避重拉，
 		await rack.send({ type: "ping" }, 2000).catch(() => undefined);
 		// Leave enough of a window to observe later respawns: once the backoff is broken, this sees hundreds instead of a few.
 		await sleep(1400);
-		expect(crashes.length, `spawn 失败必须报下线、并且真的重拉过：实际 ${crashes.length} 次`).toBeGreaterThanOrEqual(2);
-		expect(crashes.length, `重拉必须按退避走（200ms→5s 封顶、上限 5 次），1.4s 内不该打满：实际 ${crashes.length} 次`).toBeLessThanOrEqual(6);
+		expect(crashes.length, `a spawn failure must report offline and really respawn: ${crashes.length} actually`).toBeGreaterThanOrEqual(2);
+		expect(crashes.length, `respawns must follow the backoff (200ms→5s cap, at most 5), so 1.4s must not exhaust it: ${crashes.length} actually`).toBeLessThanOrEqual(6);
 		expect(crashes.every(
 				(item) => item.reason.includes("spawn failed") && item.reason.includes("ENOENT") && item.reason.includes(missing),
-			), `下线原因要指到 spawn 失败本身并带上 cwd，而不是「exited (code=-2)」：${crashes[0]?.reason}`).toBeTruthy();
+			), `the offline reason must point at the spawn failure itself with the cwd, not "exited (code=-2)": ${crashes[0]?.reason}`).toBeTruthy();
 		// "One failure emits exactly one event": the spawn-failure crash log is written by the error handler, and the
 		// settle handler must reuse it; if both handlers reported, this would double.
 		const spawnErrors = scope.entries("rack-spawn-error");
-		expect(spawnErrors.length, `每次 spawn 失败应恰好一条日志与一次下线通知：日志 ${spawnErrors.length} 条 vs 通知 ${crashes.length} 次`).toBe(crashes.length);
-		expect(scope.entries("rack-exit").length, "spawn 失败不该被记成 rack-exit").toBe(0);
+		expect(spawnErrors.length, `each spawn failure yields exactly one log line and one offline notice: ${spawnErrors.length} logs vs ${crashes.length} notices`).toBe(crashes.length);
+		expect(scope.entries("rack-exit").length, "a spawn failure must not be logged as rack-exit").toBe(0);
 		const pool = rack;
-		expect(rackState(pool).dead, "结算后必须对外报「本代已死」").toBe(true);
-		expect(rackState(pool).child, "结算后池子里不能还挂着那个起不来的 child").toBe(undefined);
+		expect(rackState(pool).dead, "settling must report this generation dead outward").toBe(true);
+		expect(rackState(pool).child, "no unstartable child may stay attached to the pool after settling").toBe(undefined);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		scope.restore();
 	}
 });
 
-it("rack-routing：await 到失败后立即重试，两代各自都要报一次下线（临界）", async () => {
+it("rack-routing: retrying immediately after an await rejects still reports each generation offline once (edge)", async () => {
 	const scope = crashScope();
 	const missing = join(tmpdir(), `steward-rack-retry-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-retry", missing);
@@ -138,19 +138,19 @@ it("rack-routing：await 到失败后立即重试，两代各自都要报一次�
 		// Key: by the moment the await rejects the offline notice is already sent (settling happened in error),
 		// without waiting for that close which a newer generation may preempt. The old implementation saw 0 here.
 		const afterFirst = crashes.length;
-		expect(afterFirst, `await 到拒绝时下线通知应该已经发出（不等 close）：实际 ${afterFirst} 次`).toBeGreaterThanOrEqual(1);
+		expect(afterFirst, `the offline notice must already be sent when the await rejects (without waiting for close): ${afterFirst} actually`).toBeGreaterThanOrEqual(1);
 		await rack.send({ type: "ping" }, 2000).catch(() => undefined);
 		await sleep(200);
-		expect(crashes.length, `重试的那一代也要各报一次下线：${afterFirst} → ${crashes.length} 次`).toBeGreaterThan(afterFirst);
+		expect(crashes.length, `the retried generation must report offline as well: ${afterFirst} → ${crashes.length}`).toBeGreaterThan(afterFirst);
 		// The background backoff spawns a few more generations, so the log count must match the notification count one to one (one failure, one event).
-		expect(scope.entries("rack-spawn-error").length, `每次失败应恰好一条日志与一次通知：日志 ${scope.entries("rack-spawn-error").length} 条 vs 通知 ${crashes.length} 次`).toBe(crashes.length);
+		expect(scope.entries("rack-spawn-error").length, `each failure yields exactly one log line and one notice: ${scope.entries("rack-spawn-error").length} logs vs ${crashes.length} notices`).toBe(crashes.length);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		scope.restore();
 	}
 });
 
-it("rack-routing：spawn 失败之后把 cwd 修好，下一次派活能重新上线", async () => {
+it("rack-routing: fixing the cwd after a spawn failure brings the next dispatch back online", async () => {
 	const scope = crashScope();
 	const dir = join(tmpdir(), `steward-rack-recover-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-recover", dir);
@@ -158,16 +158,16 @@ it("rack-routing：spawn 失败之后把 cwd 修好，下一次派活能重新�
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		await rack.send({ type: "ping" }, 1500).catch(() => undefined);
-		expect(await until(() => crashes.length > 0, 1500), "cwd 不存在时应当先报一次下线").toBeTruthy();
-		expect(rack.isUp, "起不来的那几代都不该算在线").toBe(false);
+		expect(await until(() => crashes.length > 0, 1500), "a missing cwd must report offline first").toBeTruthy();
+		expect(rack.isUp, "generations that cannot start are never online").toBe(false);
 		// With cwd fixed: the previous generation is dead, and a real dispatch must not be blocked by the backoff (ensure only voids the old timer).
 		mkdirSync(dir, { recursive: true });
 		const crashedBefore = crashes.length;
 		// `isUp` alone is not enough: only a real reply from the child counts as "really alive".
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(typeof hello.pid, `修好 cwd 后 hello 应回真实 pid：${JSON.stringify(hello)}`).toBe("number");
+		expect(typeof hello.pid, `after fixing the cwd, hello should return a real pid: ${JSON.stringify(hello)}`).toBe("number");
 		await sleep(300);
-		expect(crashes.length, `成功拉起后不该再报下线：${crashes.length - crashedBefore} 次多余`).toBe(crashedBefore);
+		expect(crashes.length, `no extra offline notices after a successful start: ${crashes.length - crashedBefore} spurious`).toBe(crashedBefore);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
@@ -175,7 +175,7 @@ it("rack-routing：spawn 失败之后把 cwd 修好，下一次派活能重新�
 	}
 });
 
-it("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并重拉（exit 路径无回归）", async () => {
+it("rack-routing: a SIGKILL after a normal start still reports one crash and respawns (no exit-path regression)", async () => {
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-kill-"));
 	trackTempDir(dir);
@@ -184,15 +184,15 @@ it("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并重拉（e
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		void rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch(() => undefined);
-		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "rack 子进程应当能正常拉起").toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "the rack child process should start normally").toBeTruthy();
 		const pool = rack;
 		childOf(pool).kill("SIGKILL");
-		expect(await until(() => crashes.length > 0, 4000), "被杀后要报下线").toBeTruthy();
+		expect(await until(() => crashes.length > 0, 4000), "a kill must report offline").toBeTruthy();
 		await sleep(300);
-		expect(crashes.length, `exit 与 close 都会送达，但只该结算一次：实际 ${crashes.length} 次`).toBe(1);
-		expect(crashes[0]?.includes("signal=SIGKILL"), `下线原因要带上信号：${crashes[0]}`).toBeTruthy();
-		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "第一次崩溃应当立刻重拉，不等退避").toBeTruthy();
-		expect(scope.entries("rack-exit").length, "正常退出的崩溃日志也只该写一条").toBe(1);
+		expect(crashes.length, `both exit and close arrive but must settle once: ${crashes.length} actually`).toBe(1);
+		expect(crashes[0]?.includes("signal=SIGKILL"), `the offline reason must carry the signal: ${crashes[0]}`).toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "the first crash respawns immediately, without waiting for the backoff").toBeTruthy();
+		expect(scope.entries("rack-exit").length, "a normal exit writes exactly one crash log line").toBe(1);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
@@ -200,9 +200,9 @@ it("rack-routing：正常启动后被 SIGKILL 仍只报一次崩溃并重拉（e
 	}
 });
 
-it("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再继续写 worktree", async (ctx) => {
+it("rack-routing: an abnormal rack exit group-kills and reaps the grandchild, so no orphan keeps writing to the worktree", async (ctx) => {
 	if (process.platform === "win32") {
-		ctx.skip("Windows 没有 POSIX 进程组语义，测不了负 PID 组杀");
+		ctx.skip("Windows has no POSIX process-group semantics, so the negative-PID group kill cannot be tested");
 		return;
 	}
 	const scope = crashScope();
@@ -237,20 +237,20 @@ it("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再�
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		void rack.send({ type: "hello" }, 500).catch(() => undefined);
-		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "探针 rack 应当能拉起").toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "the probe rack should start").toBeTruthy();
 		const pidFile = `${heartbeat}.pid`;
-		expect(await until(() => existsSync(pidFile) && existsSync(heartbeat), RACK_HANDSHAKE_MS), "孙进程应当写出 pid 与心跳").toBeTruthy();
+		expect(await until(() => existsSync(pidFile) && existsSync(heartbeat), RACK_HANDSHAKE_MS), "the grandchild should write its pid and heartbeat").toBeTruthy();
 		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
-		expect(Number.isInteger(grandchildPid) && grandchildPid > 0, `孙进程 pid 非法：${grandchildPid}`).toBeTruthy();
+		expect(Number.isInteger(grandchildPid) && grandchildPid > 0, `invalid grandchild pid: ${grandchildPid}`).toBeTruthy();
 		await sleep(300);
 		// Kill only the leader (not the process group): the old implementation settled without a group kill, so the grandchild kept writing to the same worktree.
 		childOf(rack).kill("SIGKILL");
-		expect(await until(() => crashes.length > 0, RACK_HANDSHAKE_MS), "leader 应当先退出并结算一次").toBeTruthy();
+		expect(await until(() => crashes.length > 0, RACK_HANDSHAKE_MS), "the leader should exit first and settle once").toBeTruthy();
 		const before = readFileSync(heartbeat, "utf8").length;
 		await sleep(800);
 		const after = existsSync(heartbeat) ? readFileSync(heartbeat, "utf8").length : 0;
 		const alive = isProcessAlive(grandchildPid);
-		expect(after === before && !alive, `结算时组杀应回收孙进程且止写：before=${before} after=${after} alive=${alive}`).toBeTruthy();
+		expect(after === before && !alive, `the group kill on settling must reap the grandchild and stop writes: before=${before} after=${after} alive=${alive}`).toBeTruthy();
 	} finally {
 		const pidFile = `${heartbeat}.pid`;
 		if (existsSync(pidFile)) {
@@ -266,7 +266,7 @@ it("rack-routing：rack 非正常退出后组杀回收孙进程，孤儿不再�
 	}
 });
 
-it("rack-routing：进程已在跑时收到的 error 不冒充 spawn 失败，随后的 exit 日志保持干净", async () => {
+it("rack-routing: an error received while the process is already running is not passed off as a spawn failure, and the later exit log stays clean", async () => {
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-live-error-"));
 	trackTempDir(dir);
@@ -275,16 +275,16 @@ it("rack-routing：进程已在跑时收到的 error 不冒充 spawn 失败，�
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(typeof hello.pid, "rack 应当先正常起来").toBe("number");
+		expect(typeof hello.pid, "the rack should start normally first").toBe("number");
 		// An error carrying a pid (a failed kill, say) is not "never started", so it must not rewrite the settlement reason.
 		childOf(rack).emit?.("error", new Error("boom-while-running"));
 		childOf(rack).kill("SIGKILL");
-		expect(await until(() => crashes.length > 0, 4000), "被杀后仍要报下线").toBeTruthy();
+		expect(await until(() => crashes.length > 0, 4000), "a kill must still report offline").toBeTruthy();
 		await sleep(200);
-		expect(crashes.length, `一次退出只报一次：实际 ${crashes.length} 次`).toBe(1);
-		expect(!crashes[0]?.includes("spawn failed"), `有 pid 的 error 不能把退出写成 spawn failed：${crashes[0]}`).toBeTruthy();
-		expect(crashes[0]?.includes("signal=SIGKILL"), `exit 结算要保留真实信号：${crashes[0]}`).toBeTruthy();
-		expect(scope.entries("rack-exit").length, `exit 应自己写一条崩溃日志：${scope.entries("rack-exit").length} 条`).toBe(1);
+		expect(crashes.length, `one exit reports once: ${crashes.length} actually`).toBe(1);
+		expect(!crashes[0]?.includes("spawn failed"), `an error carrying a pid must not rewrite the exit as spawn failed: ${crashes[0]}`).toBeTruthy();
+		expect(crashes[0]?.includes("signal=SIGKILL"), `exit settlement must keep the real signal: ${crashes[0]}`).toBeTruthy();
+		expect(scope.entries("rack-exit").length, `exit should write its own crash log line: ${scope.entries("rack-exit").length}`).toBe(1);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
@@ -292,7 +292,7 @@ it("rack-routing：进程已在跑时收到的 error 不冒充 spawn 失败，�
 	}
 });
 
-it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接回的成员（真实回归）", async () => {
+it("rack-routing: a respawn after a crash that again hits a spawn failure must not drop not-yet-reattached members (real regression)", async () => {
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-pending-"));
 	trackTempDir(dir);
@@ -305,7 +305,7 @@ it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接
 	// Impersonate "w1 ran in this generation": exit settlement accounts by spawned.
 	rackState(rack).spawned.add("w1");
 	rack.rememberSession("w1", join(dir, "w1.jsonl"));
-	rack.rememberRole("w1", "worker", "你是工人");
+	rack.rememberRole("w1", "worker", "You are a worker");
 	const sent: Array<Record<string, unknown>> = [];
 	const originalSend = rack.send.bind(rack);
 	rack.send = (cmd, timeoutMs) => {
@@ -314,19 +314,19 @@ it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接
 	};
 	try {
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(typeof hello.pid, `rack 应当先正常起来：${JSON.stringify(hello)}`).toBe("number");
+		expect(typeof hello.pid, `the rack should start normally first: ${JSON.stringify(hello)}`).toBe("number");
 		const pool = rack;
 		// Lao Chen's site: the rack's cwd is renamed -> SIGKILL -> the first respawn hits ENOENT -> then the directory is renamed back.
 		renameSync(dir, moved);
 		childOf(pool).kill("SIGKILL");
-		expect(await until(() => crashes.length > 0, 4000), "被杀后要报下线").toBeTruthy();
-		expect(await until(() => crashes.some((reason) => reason.includes("spawn failed")), 4000), "cwd 不可用时重拉本身就该失败并报 spawn failed").toBeTruthy();
+		expect(await until(() => crashes.length > 0, 4000), "a kill must report offline").toBeTruthy();
+		expect(await until(() => crashes.some((reason) => reason.includes("spawn failed")), 4000), "with an unusable cwd the respawn itself must fail and report spawn failed").toBeTruthy();
 		// Key: the generation whose spawn failed never spawned anyone, so an empty roster must not overwrite "members not yet reattached".
-		expect(rackState(pool).pendingRecover.has("w1"), "重拉遇 spawn 失败后，待恢复名单不能被清空").toBeTruthy();
+		expect(rackState(pool).pendingRecover.has("w1"), "after a respawn spawn failure the pending-recovery list must not be emptied").toBeTruthy();
 		renameSync(moved, dir);
 		const again = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(typeof again.pid, `cwd 恢复后 hello 应正常：${JSON.stringify(again)}`).toBe("number");
-		expect(await until(() => sent.some((frame) => frame.type === "spawn" && frame.name === "w1"), 5000), `恢复后必须重放 w1 的会话，否则成员停在「进程活了、会话没了」：${JSON.stringify(sent.slice(-6))}`).toBeTruthy();
+		expect(typeof again.pid, `hello should work once the cwd is back: ${JSON.stringify(again)}`).toBe("number");
+		expect(await until(() => sent.some((frame) => frame.type === "spawn" && frame.name === "w1"), 5000), `the w1 session must be replayed after recovery, otherwise the member is stuck at "process alive, session gone": ${JSON.stringify(sent.slice(-6))}`).toBeTruthy();
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(moved, { recursive: true, force: true });
@@ -335,7 +335,7 @@ it("rack-routing：崩溃后重拉又遇 spawn 失败，也不能丢掉尚未接
 	}
 });
 
-it("rack-routing：主动 shutdown 不报崩溃、也不重拉", async () => {
+it("rack-routing: an explicit shutdown reports no crash and never respawns", async () => {
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-shutdown-"));
 	trackTempDir(dir);
@@ -344,13 +344,13 @@ it("rack-routing：主动 shutdown 不报崩溃、也不重拉", async () => {
 	rack.onCrash((reason) => crashes.push(reason));
 	try {
 		void rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch(() => undefined);
-		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "rack 子进程应当能正常拉起").toBeTruthy();
+		expect(await until(() => rack.isUp, RACK_HANDSHAKE_MS), "the rack child process should start normally").toBeTruthy();
 		await rack.shutdown();
 		await sleep(300);
-		expect(crashes.length, `主动关闭不算崩溃：实际报了 ${crashes.length} 次`).toBe(0);
+		expect(crashes.length, `an explicit shutdown is not a crash: ${crashes.length} reported`).toBe(0);
 		const pool = rack;
-		expect(rackState(pool).child === undefined && rackState(pool).respawnTimer === undefined, "关闭后不该留着 child 或退避定时器").toBeTruthy();
-		expect(rack.isUp, "关闭后必须报「不在线」").toBe(false);
+		expect(rackState(pool).child === undefined && rackState(pool).respawnTimer === undefined, "no child or backoff timer may remain after shutdown").toBeTruthy();
+		expect(rack.isUp, "shutdown must report offline").toBe(false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 		scope.restore();
@@ -383,42 +383,42 @@ function probeTypeScriptStrip(bin = process.execPath, flags = [TS_STRIP_FLAG]) {
 const localStrip = probeTypeScriptStrip();
 if (!localStrip.unsupported && !localStrip.ok) {
 	// No erase capability and no ERR_NO_TYPESCRIPT either: the environment has some other problem, so do not mix the conclusion into these two cases.
-	process.stderr.write(`rack-routing: 本机 Node 跑不了 TS 探针（${localStrip.stderr.split("\n")[0]}）\n`);
+	process.stderr.write(`rack-routing: this machine's Node cannot run the TS probe（${localStrip.stderr.split("\n")[0]}）\n`);
 }
 
-it("rack-routing：能力判定只看构建期 node_use_amaro，父进程禁用 strip-types 不算缺能力", () => {
+it("rack-routing: the capability verdict reads only the build-time node_use_amaro, and a parent with strip-types disabled does not count as missing capability", () => {
 	// With the official parent Node running --no-experimental-strip-types, process.features.typescript becomes false,
 	// yet a child explicitly passing --experimental-strip-types still runs; judging by features would misread a healthy environment as incompatible.
-	expect(rackRuntime.typescriptSupported({ variables: { node_use_amaro: true } }), "构建期启用 Amaro 时必须判定为支持（与父进程的 --no-experimental-strip-types 无关）").toBeTruthy();
-	expect(!rackRuntime.typescriptSupported({ variables: { node_use_amaro: false } }), "构建期关闭 Amaro 时必须判定为不支持").toBeTruthy();
-	expect(rackRuntime.typescriptSupported({ variables: {} }) && rackRuntime.typescriptSupported({}), "拿不到构建字段时不能预先拒绝（交给子进程自己报错，别误伤新版本 Node）").toBeTruthy();
+	expect(rackRuntime.typescriptSupported({ variables: { node_use_amaro: true } }), "with Amaro enabled at build time it must be judged supported (regardless of the parent's --no-experimental-strip-types)").toBeTruthy();
+	expect(!rackRuntime.typescriptSupported({ variables: { node_use_amaro: false } }), "with Amaro disabled at build time it must be judged unsupported").toBeTruthy();
+	expect(rackRuntime.typescriptSupported({ variables: {} }) && rackRuntime.typescriptSupported({}), "a missing build field must not pre-reject (let the child report it, so newer Node versions are not misjudged)").toBeTruthy();
 	const hint = typeScriptEnvironmentHint();
 	for (const word of ["22.19.0", "rack.js"]) {
-		expect(hint.includes(word), `修复提示必须能照做（缺「${word}」）：${hint}`).toBeTruthy();
+		expect(hint.includes(word), `the fix hint must be actionable (missing "${word}"): ${hint}`).toBeTruthy();
 	}
 	// A child's error line only proves "this Node cannot run it directly"; the field may never have been read, so the hint must not invent its value.
-	expect(!hint.includes("node_use_amaro"), `子进程判据的提示不得宣称 node_use_amaro 的取值：${hint}`).toBeTruthy();
+	expect(!hint.includes("node_use_amaro"), `a hint derived from the child's criterion must not claim the node_use_amaro value: ${hint}`).toBeTruthy();
 	// The field value may only be named outright when the build-time field really read false.
 	const buildHint = typeScriptEnvironmentHint(ENV_HINT_BUILD);
-	expect(buildHint.includes("node_use_amaro=false"), `构建期字段为 false 时提示应说清原因：${buildHint}`).toBeTruthy();
+	expect(buildHint.includes("node_use_amaro=false"), `a hint for a build-time false field must state the cause: ${buildHint}`).toBeTruthy();
 });
 
-it("rack-routing：源码入口判定看同目录有没有 rack.ts", () => {
+it("rack-routing: the source-entry verdict looks at whether rack.ts sits in the same directory", () => {
 	// Vitest loads `src/rack/host.ts` directly: the no-arg verdict looks at the module's own directory, and rack.ts sits right next to that source.
 	// (The old runner ran from the tsc output directory, which has no rack.ts, so the old assertion was false.)
-	expect(rackRuntime.isSourceEntry(), "Vitest 直跑源码，模块自身的入口判定必须认成源码直跑").toBe(true);
+	expect(rackRuntime.isSourceEntry(), "Vitest runs the source directly, so the module's own entry verdict must be source-direct").toBe(true);
 	const sourceDir = mkdtempSync(join(tmpdir(), "steward-rack-src-"));
 	trackTempDir(sourceDir);
 	try {
-		expect(!rackRuntime.isSourceEntry(sourceDir), "空目录不是源码入口").toBeTruthy();
+		expect(!rackRuntime.isSourceEntry(sourceDir), "an empty directory is not a source entry").toBeTruthy();
 		writeFileSync(join(sourceDir, "rack.ts"), "export {};\n");
-		expect(rackRuntime.isSourceEntry(sourceDir), "同目录有 rack.ts 就是源码直跑（只有源码才需要擦除能力）").toBeTruthy();
+		expect(rackRuntime.isSourceEntry(sourceDir), "rack.ts in the same directory means source-direct (only source needs erase capability)").toBeTruthy();
 	} finally {
 		rmSync(sourceDir, { recursive: true, force: true });
 	}
 });
 
-it("rack-routing：Node 缺 TypeScript 擦除时源码启动给可操作提示，且不空转重拉", async () => {
+it("rack-routing: when Node lacks TypeScript erase, starting a source rack gives an actionable hint with no pointless respawns", async () => {
 	// The capability verdict is taken over by the stand-in below, so the "missing capability" branch can be produced on any machine and no longer needs a capability-based skip.
 	const scope = crashScope();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-nots-"));
@@ -434,16 +434,16 @@ it("rack-routing：Node 缺 TypeScript 擦除时源码启动给可操作提示�
 		const error = await rack.send({ type: "hello" }, 3000).catch((err) => err);
 		// The precheck branch really read `node_use_amaro === false`, so the field value may be named here.
 		const hint = typeScriptEnvironmentHint(ENV_HINT_BUILD);
-		expect(error instanceof Error && error.message.includes(hint), `源码起不来时必须同步给出可操作提示：${error?.message ?? error}`).toBeTruthy();
-		expect((error as Error).message.includes("node_use_amaro=false"), `预检分支可说明是因为构建期字段为 false：${(error as Error).message}`).toBeTruthy();
-		expect(rackState(rack).child, "环境不兼容时不该 spawn（否则只会多刷一条 ERR_NO_TYPESCRIPT 崩溃）").toBe(undefined);
-		expect(rackState(rack).respawnTimer, "环境不兼容时不得排退避重拉").toBe(undefined);
+		expect(error instanceof Error && error.message.includes(hint), `a source rack that cannot start must give an actionable hint synchronously: ${error?.message ?? error}`).toBeTruthy();
+		expect((error as Error).message.includes("node_use_amaro=false"), `the precheck branch may state that the build-time field is false: ${(error as Error).message}`).toBeTruthy();
+		expect(rackState(rack).child, "an incompatible environment must not spawn (that only adds one more ERR_NO_TYPESCRIPT crash)").toBe(undefined);
+		expect(rackState(rack).respawnTimer, "an incompatible environment must not schedule a backoff respawn").toBe(undefined);
 		// Dispatch again: same hint, no fresh spawn, no repeated crash noise.
 		const again = await rack.send({ type: "hello" }, 3000).catch((err) => err);
-		expect(again instanceof Error && again.message.includes(hint), `重复派活要给同一条提示：${again?.message ?? again}`).toBeTruthy();
+		expect(again instanceof Error && again.message.includes(hint), `a repeated dispatch gives the same hint: ${again?.message ?? again}`).toBeTruthy();
 		await sleep(400);
-		expect(crashes.length, `环境不兼容不是崩溃，不该上报下线：${crashes.length} 次`).toBe(0);
-		expect(scope.entries("rack-exit").length, "环境不兼容不该写 rack-exit 崩溃日志").toBe(0);
+		expect(crashes.length, `an incompatible environment is not a crash and must not report offline: ${crashes.length}`).toBe(0);
+		expect(scope.entries("rack-exit").length, "an incompatible environment must not write a rack-exit crash log").toBe(0);
 	} finally {
 		rackRuntime.isSourceEntry = original.isSourceEntry;
 		rackRuntime.typescriptSupported = original.typescriptSupported;
@@ -453,9 +453,9 @@ it("rack-routing：Node 缺 TypeScript 擦除时源码启动给可操作提示�
 	}
 });
 
-it("rack-routing：父进程仅禁用 strip-types 时子进程仍能 hello（能力判定不误伤正常环境）", async (ctx) => {
+it("rack-routing: with only strip-types disabled in the parent, a child still says hello (the verdict does not misjudge healthy environments)", async (ctx) => {
 	if (!localStrip.ok || localStrip.unsupported) {
-		ctx.skip("本机 Node 缺少 TypeScript 擦除，跑不了这条正向对照");
+		ctx.skip("this machine's Node lacks TypeScript erase, so this positive control cannot run");
 		return;
 	}
 	const off = spawnSync(process.execPath, ["--no-experimental-strip-types", "-e", "console.log(JSON.stringify(process.features.typescript))"], {
@@ -463,14 +463,14 @@ it("rack-routing：父进程仅禁用 strip-types 时子进程仍能 hello（能
 		timeout: 15_000,
 	});
 	// Premise check: this flag only disables erasing in this process (features become false); build-time capability is still supported.
-	expect(off.status === 0 && off.stdout.trim() === "false", `--no-experimental-strip-types 应只影响本进程自身（features.typescript=false）：${off.stdout}${off.stderr}`).toBeTruthy();
-	expect(rackRuntime.typescriptSupported(), "父进程禁用 strip-types 不得影响构建期能力判定，否则会误伤正常环境").toBeTruthy();
+	expect(off.status === 0 && off.stdout.trim() === "false", `--no-experimental-strip-types should only affect this process itself (features.typescript=false): ${off.stdout}${off.stderr}`).toBeTruthy();
+	expect(rackRuntime.typescriptSupported(), "a parent with strip-types disabled must not affect the build-time capability verdict, or healthy environments get misjudged").toBeTruthy();
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-parent-flag-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-parent-flag", dir);
 	try {
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(typeof hello.pid, `子进程显式启用擦除后必须能起来：${JSON.stringify(hello)}`).toBe("number");
+		expect(typeof hello.pid, `with erase explicitly enabled the child must start: ${JSON.stringify(hello)}`).toBe("number");
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
@@ -496,7 +496,7 @@ function writeFakeNode(dir: string, stderrText: string, exitAfterMs = 0, exitCod
 	return file;
 }
 
-it("rack-routing：预检放行后子进程报 ERR_NO_TYPESCRIPT，只结算一次且不再重拉", async () => {
+it("rack-routing: after the precheck passes, a child reporting ERR_NO_TYPESCRIPT settles once and never respawns", async () => {
 	// Deterministic fixture: make the precheck pass, then let the child report ERR_NO_TYPESCRIPT itself (verbatim output of a source rack
 	// on a distribution Node), specifically to watch the two `environmentFailure` stop-respawn guards in settle / respawn.
 	// Negative-control measurement: the two guards are redundant belt and braces (each alone prevents the respawn), and only deleting **both** turns this case red
@@ -515,21 +515,21 @@ it("rack-routing：预检放行后子进程报 ERR_NO_TYPESCRIPT，只结算一�
 	try {
 		const error = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch((err) => err as Error);
 		const hint = typeScriptEnvironmentHint();
-		expect(error instanceof Error, `子进程报错后 send 必须 reject：${error}`).toBeTruthy();
-		expect((error as Error).message.includes(hint), `首次失败就要带可操作修法：${(error as Error).message}`).toBeTruthy();
-		expect(rackState(rack).child, "退出后不该留着 child").toBe(undefined);
-		expect(rackState(rack).respawnTimer, "ERR_NO_TYPESCRIPT 不是偶发崩溃，不得排退避重拉").toBe(undefined);
+		expect(error instanceof Error, `send must reject after the child reports an error: ${error}`).toBeTruthy();
+		expect((error as Error).message.includes(hint), `the first failure must carry the actionable fix: ${(error as Error).message}`).toBeTruthy();
+		expect(rackState(rack).child, "no child may remain after exit").toBe(undefined);
+		expect(rackState(rack).respawnTimer, "ERR_NO_TYPESCRIPT is not a flaky crash and must not schedule a backoff respawn").toBe(undefined);
 		await sleep(600);
-		expect(crashes.length, `这一代只结算一次崩溃（没重拉就不会有第二次）：${crashes.length} 次`).toBe(1);
-		expect(crashes[0]?.includes(hint), `崩溃原因要带可操作修法：${crashes[0]}`).toBeTruthy();
-		expect(scope.entries("rack-exit").length, `只该写一条 rack-exit 崩溃日志：${scope.entries("rack-exit").length} 条`).toBe(1);
+		expect(crashes.length, `this generation settles exactly one crash (no respawn means no second): ${crashes.length}`).toBe(1);
+		expect(crashes[0]?.includes(hint), `the crash reason must carry the actionable fix: ${crashes[0]}`).toBeTruthy();
+		expect(scope.entries("rack-exit").length, `exactly one rack-exit crash log line is written: ${scope.entries("rack-exit").length}`).toBe(1);
 		// Next dispatch: the same fix hint, and no pointless extra generation just because "it crashed last time".
 		const again = await rack.send({ type: "hello" }, 5000).catch((err) => err as Error);
-		expect(again instanceof Error && again.message.includes(hint), `下一次 send 必须给同一修法：${again?.message ?? again}`).toBeTruthy();
-		expect(rackState(rack).respawnTimer, "重试后同样不得排重拉").toBe(undefined);
+		expect(again instanceof Error && again.message.includes(hint), `the next send must give the same fix: ${again?.message ?? again}`).toBeTruthy();
+		expect(rackState(rack).respawnTimer, "a retry must not schedule a respawn either").toBe(undefined);
 		await sleep(400);
-		expect(crashes.length, `重试也不该再报崩溃：${crashes.length} 次`).toBe(1);
-		expect(scope.entries("rack-exit").length, `重试也不该再写崩溃日志：${scope.entries("rack-exit").length} 条`).toBe(1);
+		expect(crashes.length, `a retry must not report another crash: ${crashes.length}`).toBe(1);
+		expect(scope.entries("rack-exit").length, `a retry must not write another crash log line: ${scope.entries("rack-exit").length}`).toBe(1);
 	} finally {
 		rackRuntime.isSourceEntry = original.isSourceEntry;
 		rackRuntime.typescriptSupported = original.typescriptSupported;
@@ -539,7 +539,7 @@ it("rack-routing：预检放行后子进程报 ERR_NO_TYPESCRIPT，只结算一�
 	}
 });
 
-it("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」的 ERR_NO_TYPESCRIPT 字样都必须照常重拉", async () => {
+it("rack-routing: an ERR_NO_TYPESCRIPT marker that is not source-direct + non-zero exit + Node's full error line must still respawn as usual", async () => {
 	// Reply boundary (measured /tmp/steward-rack-marker.*, /tmp/steward-rack-exit0.*): mistaking an **ordinary runtime error**
 	// for "this machine lacks erase support" stops respawns for good — turning a one-restart-away flake into something that never comes up.
 	// Each of the three halves guards a different way to get it wrong, and each can be reddened by a negative control on its own:
@@ -550,10 +550,10 @@ it("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」�
 	const plainWordStderr = "Error: ENOENT: no such file or directory, open '/tmp/rack/ERR_NO_TYPESCRIPT'\n";
 	const hint = typeScriptEnvironmentHint();
 	const matrix: Array<{ label: string; sourceEntry: boolean; stderr: string; exitCode: number }> = [
-		{ label: "编译版（Node 报错形态）", sourceEntry: false, stderr: NO_TYPESCRIPT_STDERR, exitCode: 1 },
-		{ label: "源码版（普通方括号日志，非报告行）", sourceEntry: true, stderr: plainBracketStderr, exitCode: 1 },
-		{ label: "源码版（只有词，非报告形态）", sourceEntry: true, stderr: plainWordStderr, exitCode: 1 },
-		{ label: "源码版（原生形态但 exit=0）", sourceEntry: true, stderr: NO_TYPESCRIPT_STDERR, exitCode: 0 },
+		{ label: "compiled build (Node's error shape)", sourceEntry: false, stderr: NO_TYPESCRIPT_STDERR, exitCode: 1 },
+		{ label: "source build (ordinary bracketed log, not the report line)", sourceEntry: true, stderr: plainBracketStderr, exitCode: 1 },
+		{ label: "source build (word only, not the report shape)", sourceEntry: true, stderr: plainWordStderr, exitCode: 1 },
+		{ label: "source build (native shape but exit=0)", sourceEntry: true, stderr: NO_TYPESCRIPT_STDERR, exitCode: 0 },
 	];
 	for (const { label, sourceEntry, stderr, exitCode } of matrix) {
 		const scope = crashScope();
@@ -577,12 +577,12 @@ it("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」�
 		});
 		try {
 			const error = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS).catch((err) => err as Error);
-			expect(error instanceof Error, `${label}：子进程报普通错误后 send 必须 reject：${error}`).toBeTruthy();
-			expect(!(error as Error).message.includes(hint), `${label}：普通错误不得带环境不兼容修法：${(error as Error).message}`).toBeTruthy();
-			expect(await until(() => crashes.length >= 2, RACK_HANDSHAKE_MS), `${label}：必须照常重拉（实测 ${crashes.length} 次崩溃）`).toBeTruthy();
-			expect(rackState(rack).environmentFailure, `${label}：普通错误不得被标成环境不兼容：${rackState(rack).environmentFailure}`).toBe(undefined);
-			expect(crashes.every((reason) => !reason.includes("无法启动")), `${label}：崩溃原因不得写成环境不兼容：${JSON.stringify(crashes.slice(0, 2))}`).toBeTruthy();
-			expect(scope.entries("rack-exit").length, `${label}：每次崩溃都该有 rack-exit 日志：${scope.entries("rack-exit").length} 条`).toBeGreaterThanOrEqual(2);
+			expect(error instanceof Error, `${label}: send must reject after the child reports an ordinary error: ${error}`).toBeTruthy();
+			expect(!(error as Error).message.includes(hint), `${label}: an ordinary error must not carry the environment-incompatible fix: ${(error as Error).message}`).toBeTruthy();
+			expect(await until(() => crashes.length >= 2, RACK_HANDSHAKE_MS), `${label}: it must respawn as usual (measured ${crashes.length} crashes)`).toBeTruthy();
+			expect(rackState(rack).environmentFailure, `${label}: an ordinary error must not be flagged as an incompatible environment: ${rackState(rack).environmentFailure}`).toBe(undefined);
+			expect(crashes.every((reason) => !reason.includes("cannot start")), `${label}: the crash reason must not claim an incompatible environment: ${JSON.stringify(crashes.slice(0, 2))}`).toBeTruthy();
+			expect(scope.entries("rack-exit").length, `${label}: each crash should have a rack-exit log line: ${scope.entries("rack-exit").length}`).toBeGreaterThanOrEqual(2);
 		} finally {
 			rackRuntime.isSourceEntry = original.isSourceEntry;
 			rackRuntime.typescriptSupported = original.typescriptSupported;
@@ -593,11 +593,11 @@ it("rack-routing：非「源码直跑＋非零退出＋Node 完整报错行」�
 	}
 });
 
-it("rack-routing：编译版 rack 在发行版 Node 上继续成功 hello", async (ctx) => {
+it("rack-routing: the compiled rack still says hello successfully on a distribution Node", async (ctx) => {
 	// The distribution Node lacks erase support, but the compiled rack.js does not need it: environment incompatibility may only block running sources, never the compiled build.
 	const probe = existsSync(DISTRO_NODE) ? probeTypeScriptStrip(DISTRO_NODE) : undefined;
 	if (!probe?.unsupported) {
-		ctx.skip(`本机没有缺擦除能力的发行版 Node（${DISTRO_NODE}）`);
+		ctx.skip(`this machine has no distribution Node lacking erase capability (${DISTRO_NODE})`);
 		return;
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-distro-"));
@@ -612,23 +612,23 @@ it("rack-routing：编译版 rack 在发行版 Node 上继续成功 hello", asyn
 	try {
 		// Under a full parallel run the machine is busy and a distribution Node starts processes (SQLite warnings included) slower than the official one, so leave ample margin.
 		const hello = await rack.send({ type: "hello" }, 30_000);
-		expect(typeof hello.pid, `编译版 rack 在发行版 Node 上必须能起来：${JSON.stringify(hello)}`).toBe("number");
-		expect(rackState(rack).child?.exitCode === null, "发行版 Node 的子进程必须还活着（起来就退出说明编译版也要擦除能力）").toBeTruthy();
-		expect(rackState(rack).environmentFailure, `编译版不该被环境能力判定拦住：${rackState(rack).environmentFailure}`).toBe(undefined);
+		expect(typeof hello.pid, `the compiled rack must start on a distribution Node: ${JSON.stringify(hello)}`).toBe("number");
+		expect(rackState(rack).child?.exitCode === null, "the distribution Node child must still be alive (starting then exiting means the compiled build needs erase capability too)").toBeTruthy();
+		expect(rackState(rack).environmentFailure, `the compiled build must not be blocked by the capability verdict: ${rackState(rack).environmentFailure}`).toBe(undefined);
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通失败不重试，release-dir 超时强杀僵死 rack", async () => {
+it("rack-routing: a mid-run crash (crash:true) self-heals and reruns once, an ordinary failure is not retried, and a release-dir timeout hard-kills a zombie rack", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-retry-"));
 	trackTempDir(dir);
 	try {
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
-		hireMembers(team, paths, [{ name: "w1", codename: "小满", role: "worker", department: "" }]);
+		hireMembers(team, paths, [{ name: "w1", codename: "Mira", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -641,13 +641,13 @@ it("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通
 			rt.pool.runTask = async () => {
 				calls += 1;
 				if (calls === 1) return { status: "failed", text: "", error: "rack rack-1 exited (code=137)", crash: true };
-				return { status: "done", text: "结论：崩溃后自愈重跑成功" };
+				return { status: "done", text: "Conclusion: the rerun after the crash succeeded" };
 			};
-			const t1 = await rt.createTask("w1", "验证崩溃自愈重跑", "boss");
+			const t1 = await rt.createTask("w1", "verify the crash self-heal rerun", "boss");
 			await rt.settlePending(3000);
-			expect(calls, `rack 崩溃（crash:true）必须触发一次自动重跑，实际调用 ${calls} 次`).toBe(2);
+			expect(calls, `a rack crash (crash:true) must trigger one automatic rerun: ${calls} calls actually`).toBe(2);
 			const m1 = readTaskMetrics(paths).find((m) => m.taskId === t1.taskId);
-			expect(m1 && m1.status === "done" && m1.retries === 1, `指标应记录 done + retries=1：${JSON.stringify(m1)}`).toBeTruthy();
+			expect(m1 && m1.status === "done" && m1.retries === 1, `metrics must record done + retries=1: ${JSON.stringify(m1)}`).toBeTruthy();
 
 			// 2) A non-crash failure (an ordinary timeout/model error, no crash:true) does not trigger a rerun by mistake (retries=0)
 			let normalCalls = 0;
@@ -655,11 +655,11 @@ it("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通
 				normalCalls += 1;
 				return { status: "failed", text: "", error: "no settle (idle 120s)" };
 			};
-			const t2 = await rt.createTask("w1", "验证普通超时不重跑", "boss");
+			const t2 = await rt.createTask("w1", "verify an ordinary timeout is not rerun", "boss");
 			await rt.settlePending(3000);
-			expect(normalCalls, `非崩溃失败不应自动重跑，实际调用 ${normalCalls} 次`).toBe(1);
+			expect(normalCalls, `a non-crash failure must not trigger a rerun: ${normalCalls} calls actually`).toBe(1);
 			const m2 = readTaskMetrics(paths).find((m) => m.taskId === t2.taskId);
-			expect(m2 && m2.status === "failed" && m2.retries === 0, `非崩溃失败应记 retries=0：${JSON.stringify(m2)}`).toBeTruthy();
+			expect(m2 && m2.status === "failed" && m2.retries === 0, `a non-crash failure must record retries=0: ${JSON.stringify(m2)}`).toBeTruthy();
 
 			// 3) RackPool.releaseMemberDir on `timeout on release-dir` hard-kills the zombie rack and returns confirmed: true
 			const killed: string[] = [];
@@ -675,9 +675,9 @@ it("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通
 			poolState(rt.pool).memberRack.set("w1", "rack-hung");
 			poolState(rt.pool).memberDirs.set("w1", { cwd: "/tmp/wt-hung" });
 			const rel = await rt.pool.releaseMemberDir("w1", "/tmp/wt-hung");
-			expect(killed.includes("rack-hung"), "release-dir 超时必须强杀僵死 rack").toBeTruthy();
-			expect(rel?.confirmed, `强杀僵死 rack 后应返回 confirmed:true：${JSON.stringify(rel)}`).toBe(true);
-			expect(!poolState(rt.pool).memberDirs.has("w1"), "强杀后应清理 memberDirs 登记").toBeTruthy();
+			expect(killed.includes("rack-hung"), "a release-dir timeout must hard-kill a zombie rack").toBeTruthy();
+			expect(rel?.confirmed, `after hard-killing a zombie rack it must return confirmed:true: ${JSON.stringify(rel)}`).toBe(true);
+			expect(!poolState(rt.pool).memberDirs.has("w1"), "a hard kill must clean up the memberDirs entry").toBeTruthy();
 		} finally {
 			rt.stop();
 		}
@@ -686,12 +686,12 @@ it("rack-routing：盘中崩溃（crash:true）自动自愈重跑 1 次，普通
 	}
 });
 
-it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃日志而非静默吞掉", async () => {
+it("rack-routing: PI_STEWARD_IN_RACK blocks recursive loading, and a corrupt protocol frame writes a crash log instead of being swallowed silently", async () => {
 	const { rackSpawnEnv } = hostModule;
 
 	// 1) rackSpawnEnv injects PI_STEWARD_IN_RACK=1 automatically, and the extension entry point exits early on it instead of registering recursively
 	const env = rackSpawnEnv(6, {});
-	expect(env.PI_STEWARD_IN_RACK, `rackSpawnEnv 必须注入 PI_STEWARD_IN_RACK=1：${JSON.stringify(env)}`).toBe("1");
+	expect(env.PI_STEWARD_IN_RACK, `rackSpawnEnv must inject PI_STEWARD_IN_RACK=1: ${JSON.stringify(env)}`).toBe("1");
 	const prev = process.env.PI_STEWARD_IN_RACK;
 	let registered = 0;
 	process.env.PI_STEWARD_IN_RACK = "1";
@@ -706,7 +706,7 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 		if (prev === undefined) delete process.env.PI_STEWARD_IN_RACK;
 		else process.env.PI_STEWARD_IN_RACK = prev;
 	}
-	expect(registered, `PI_STEWARD_IN_RACK=1 时扩展不得递归注册任何命令/工具/钩子，实际 ${registered}`).toBe(0);
+	expect(registered, `with PI_STEWARD_IN_RACK=1 the extension must not register any command/tool/hook recursively: ${registered} actually`).toBe(0);
 
 	// 1a) At rack startup PI_STEWARD_IN_RACK is turned into the flagHost.__piStewardInRack flag and then cleared from process.env at once,
 	//     which keeps blocking same-process recursive loading while preventing member bash children from inheriting a polluted variable
@@ -725,11 +725,11 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 		else flagHost.__piStewardInRack = prevFlag;
 		if (prev !== undefined) process.env.PI_STEWARD_IN_RACK = prev;
 	}
-	expect(registered, `__piStewardInRack=true（且 process.env 已净化）时扩展仍不得递归注册，实际 ${registered}`).toBe(0);
+	expect(registered, `with __piStewardInRack=true (and process.env already cleaned) the extension must not register recursively either: ${registered} actually`).toBe(0);
 
 	// 1b) When the outer process carries PI_STEWARD_IN_RACK=1 (a member running pnpm test inside a Rack),
 	//     Vitest's global setup clears it before any case runs, so the extension entry point cannot exit early and cause a false red.
-	expect(process.env.PI_STEWARD_IN_RACK, `Vitest 全局 setup 必须先于用例清除继承来的 PI_STEWARD_IN_RACK：${process.env.PI_STEWARD_IN_RACK}`).toBe(undefined);
+	expect(process.env.PI_STEWARD_IN_RACK, `the Vitest global setup must clear the inherited PI_STEWARD_IN_RACK before any case runs: ${process.env.PI_STEWARD_IN_RACK}`).toBe(undefined);
 	const probeDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-in-rack-probe-")));
 	const probeScript = join(probeDir, "in-rack-probe.ts");
 	const setupUrl = pathToFileURL(join(root, "test/helpers/setup.ts")).href;
@@ -750,10 +750,10 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 		].join("\n"),
 	);
 	const polluted = await spawnProbe(probeScript, { env: { PI_STEWARD_IN_RACK: "1" } }).done;
-	expect(polluted.code, `污染环境下的探针必须正常退出：${polluted.stderr}`).toBe(0);
+	expect(polluted.code, `the probe under a polluted environment must exit cleanly: ${polluted.stderr}`).toBe(0);
 	const probeReport = JSON.parse(polluted.stdout || "{}");
-	expect(probeReport.inRack, `setup 必须清掉继承来的 PI_STEWARD_IN_RACK：${polluted.stdout}`).toBe(null);
-	expect(probeReport.registered, `PI_STEWARD_IN_RACK=1 下扩展仍必须照常注册（否则整轮假红）：${polluted.stdout}`).toBeGreaterThan(0);
+	expect(probeReport.inRack, `setup must clear the inherited PI_STEWARD_IN_RACK: ${polluted.stdout}`).toBe(null);
+	expect(probeReport.registered, `with PI_STEWARD_IN_RACK=1 the extension must still register as usual (otherwise a whole run turns falsely red): ${polluted.stdout}`).toBeGreaterThan(0);
 
 	// 2) On a corrupt protocol frame RackProcess must write a rack-protocol-corrupt crash log instead of swallowing it silently
 	const scope = crashScope();
@@ -762,10 +762,10 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 	const rack = new RackProcess("rack-corrupt", dir);
 	try {
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(hello.envClean, `真实 rack 子进程启动后必须立即从 process.env 清除 PI_STEWARD_IN_RACK：${JSON.stringify(hello)}`).toBe(true);
+		expect(hello.envClean, `a real rack child must clear PI_STEWARD_IN_RACK from process.env right after starting: ${JSON.stringify(hello)}`).toBe(true);
 		rackState(rack).handleLine("not-valid-json-from-rogue-extension");
 		const entries = scope.entries("rack-protocol-corrupt");
-		expect(entries.length === 1 && readFileSync(scope.file, "utf8").includes("not-valid-json"), `破损帧应记入崩溃日志：${JSON.stringify(entries)}`).toBeTruthy();
+		expect(entries.length === 1 && readFileSync(scope.file, "utf8").includes("not-valid-json"), `a corrupt frame must be recorded in the crash log: ${JSON.stringify(entries)}`).toBeTruthy();
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
@@ -773,15 +773,15 @@ it("rack-routing：PI_STEWARD_IN_RACK 防递归加载、破损协议帧记崩溃
 	}
 });
 
-it("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、deliverReport 紧急 blocker 向运行中部长传 steer", async () => {
+it("P1 regression: cross-session rework from another process triggers the ownershipOfRow refusal, and deliverReport steers an urgent blocker into a running manager", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-g3-"));
 	trackTempDir(dir);
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
-			{ name: "m1", codename: "老周", role: "manager", department: "core" },
-			{ name: "w1", codename: "阿岩", role: "worker", department: "core" },
+			{ name: "m1", codename: "Alex", role: "manager", department: "core" },
+			{ name: "w1", codename: "Sam", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 
@@ -804,7 +804,7 @@ it("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、deliverRe
 				["active", "pending_review"],
 				100,
 			);
-			expect(refused && refused.includes("sess-new"), `异会话接管后 ownershipOfRow 必须拒绝旧会话覆盖：${refused}`).toBeTruthy();
+			expect(refused && refused.includes("sess-new"), `after another session takes over, ownershipOfRow must refuse the old session overwriting it: ${refused}`).toBeTruthy();
 
 			rt.tracker.begin("m1", "t-m1-run");
 			rt.pool.insert = async (
@@ -818,9 +818,9 @@ it("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、deliverRe
 			};
 			runtimeState(rt).delivery.deliverReport(
 				rt.team.members.w1!,
-				{ kind: "report", generation: 1, reportKind: "blocker", text: "数据库迁移阻塞", escalate: false },
+				{ kind: "report", generation: 1, reportKind: "blocker", text: "blocked on the database migration", escalate: false },
 			);
-			expect(calls.some((c) => c.who === "m1" && c.streaming === "steer" && c.text.includes("数据库迁移阻塞")), `向运行中部长发紧急 blocker 汇报必须传 steer：${JSON.stringify(calls)}`).toBeTruthy();
+			expect(calls.some((c) => c.who === "m1" && c.streaming === "steer" && c.text.includes("blocked on the database migration")), `an urgent blocker report to a running manager must be delivered as steer: ${JSON.stringify(calls)}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}
@@ -829,7 +829,7 @@ it("P1 回归：异会话跨进程返工触发 ownershipOfRow 拒绝、deliverRe
 	}
 });
 
-it("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 stdin 回写 member_rpc_reply", async () => {
+it("rack-routing: RackProcess handles member_rpc frames both ways and writes member_rpc_reply back through stdin", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-mrpc-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-mrpc", dir);
@@ -855,19 +855,19 @@ it("rack-routing：RackProcess 双向处理 member_rpc 帧并通过 stdin 回写
 				request: { kind: "board", requestId: "board-1", generation: 1 },
 			}),
 		);
-		expect(await until(() => written.some((line) => line.includes('"member_rpc_reply"')), 2000), `RackProcess 应向子进程 stdin 回写 member_rpc_reply：${JSON.stringify(written)}`).toBeTruthy();
+		expect(await until(() => written.some((line) => line.includes('"member_rpc_reply"')), 2000), `RackProcess must write member_rpc_reply back to the child stdin: ${JSON.stringify(written)}`).toBeTruthy();
 		const replyFrame = JSON.parse(written.find((line) => line.includes('"member_rpc_reply"'))?.trim() ?? "{}");
 		expect(replyFrame.rpcId === "mrpc-42" &&
 				replyFrame.ok === true &&
 				replyFrame.text === "handled:m1:board" &&
-				replyFrame.details?.taskId === "t-rpc-ok", `回写帧内容必须完整匹配：${JSON.stringify(replyFrame)}`).toBeTruthy();
+				replyFrame.details?.taskId === "t-rpc-ok", `the written frame must match completely: ${JSON.stringify(replyFrame)}`).toBeTruthy();
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿主，并保留会话与目录登记", async () => {
+it("rack-routing: when an in-flight member refuses release-dir, the concrete reason is passed back to the host and the session and directory registration are kept", async () => {
 	// Defect site: the rack used to stuff rejection reasons into `data.error` while the host only read `frame.error`,
 	// so "the member still has an in-flight task" collapsed into `rack error` and the reset hint plus the report lost the reason entirely.
 	const { RackPool } = hostModule;
@@ -900,11 +900,11 @@ it("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿�
 		}));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
-		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/hang", thinkingLevel: "low" });
 		await pool.setMemberDir("w1", workdir);
 		const rack = await pool.ensureMember("w1");
-		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "busy-1" }, 10_000);
-		expect(ack.queued, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`).toBe(true);
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "long task", promptId: "busy-1" }, 10_000);
+		expect(ack.queued, `tracked dispatch must acknowledge immediately: ${JSON.stringify(ack)}`).toBe(true);
 		// Look directly at the failure frame the rack sent back: the reason must be in the protocol's `error` field, not `data.error`.
 		let frameError: string | undefined;
 		try {
@@ -912,10 +912,10 @@ it("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿�
 		} catch (error) {
 			frameError = (error as Error).message;
 		}
-		expect(frameError?.includes("refusing to release the directory") && frameError?.includes("in-flight tasks"), `release-dir 失败帧必须带具体原因：${JSON.stringify(frameError)}`).toBeTruthy();
+		expect(frameError?.includes("refusing to release the directory") && frameError?.includes("in-flight tasks"), `the release-dir failure frame must carry the concrete reason: ${JSON.stringify(frameError)}`).toBeTruthy();
 		const rel = await pool.releaseMemberDir("w1", workdir);
-		expect(rel && rel.confirmed === false && /refusing to release the directory/.test(rel.reason ?? ""), `拒绝原因必须原样到达宿主：${JSON.stringify(rel)}`).toBeTruthy();
-		expect(rack.spawnedNames.includes("w1") && rack.dirOf("w1") === workdir, "拒绝后必须保留成员会话与目录登记").toBeTruthy();
+		expect(rel && rel.confirmed === false && /refusing to release the directory/.test(rel.reason ?? ""), `the refusal reason must reach the host verbatim: ${JSON.stringify(rel)}`).toBeTruthy();
+		expect(rack.spawnedNames.includes("w1") && rack.dirOf("w1") === workdir, "a refusal keeps the member session and directory registration").toBeTruthy();
 	} finally {
 		await pool.abort("w1").catch(() => undefined);
 		pool.shutdown();
@@ -927,7 +927,7 @@ it("rack-routing：release-dir 被在途成员拒绝时把具体原因回传宿�
 	}
 });
 
-it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正常答复与失败只结算一次", async () => {
+it("rack-routing: a failed stdin write drops the pending entry immediately and clears the timer, and a normal reply or a failure settles exactly once", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-write-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-write", dir);
@@ -964,9 +964,9 @@ it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正�
 			() => null,
 			(error) => error,
 		);
-		expect(rejected, `同步写入错误必须原样拒绝：实际 ${rejected}`).toBe(syncError);
-		expect(rackState(rack).pending.size, `同步写入失败后不得留下 pending：${rackState(rack).pending.size} 项`).toBe(0);
-		expect(created.length > 0 && created.every((timer) => cleared.includes(timer)), `同步写入失败必须清掉超时计时器：created=${created.length} cleared=${cleared.length}`).toBeTruthy();
+		expect(rejected, `a synchronous write error must reject verbatim: ${rejected} actually`).toBe(syncError);
+		expect(rackState(rack).pending.size, `a failed synchronous write must leave no pending entry: ${rackState(rack).pending.size}`).toBe(0);
+		expect(created.length > 0 && created.every((timer) => cleared.includes(timer)), `a failed synchronous write must clear the timeout timer: created=${created.length} cleared=${cleared.length}`).toBeTruthy();
 
 		// 2) An async write error: an error delivered through the write callback must reject immediately too, never waiting out the timeout.
 		const asyncError = new Error("EPIPE (async)");
@@ -980,8 +980,8 @@ it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正�
 			() => null,
 			(error) => error,
 		);
-		expect(asyncRejected, `异步写入错误必须原样拒绝：实际 ${asyncRejected}`).toBe(asyncError);
-		expect(rackState(rack).pending.size, `异步写入错误后不得留下 pending：${rackState(rack).pending.size} 项`).toBe(0);
+		expect(asyncRejected, `an asynchronous write error must reject verbatim: ${asyncRejected} actually`).toBe(asyncError);
+		expect(rackState(rack).pending.size, `an asynchronous write error must leave no pending entry: ${rackState(rack).pending.size}`).toBe(0);
 
 		// 3) A normal reply arrives first: a late or duplicate write-failure callback must not reject an already successful request.
 		let lateCallback: ((error?: Error | null) => void) | undefined;
@@ -991,10 +991,10 @@ it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正�
 		const okPending = rack.send({ type: "hello" }, 60_000);
 		const okId = [...rackState(rack).pending.keys()][0];
 		rackState(rack).handleLine(JSON.stringify({ id: okId!, type: "reply", ok: true, data: { pid: 7 } }));
-		expect((await okPending).pid, "正常 reply 帧必须先结算成功").toBe(7);
+		expect((await okPending).pid, "a normal reply frame must settle success first").toBe(7);
 		lateCallback?.(new Error("late EPIPE"));
 		await sleep(10);
-		expect(rackState(rack).pending.size, `迟到的写失败回调不得重建 pending：${rackState(rack).pending.size} 项`).toBe(0);
+		expect(rackState(rack).pending.size, `a late write-failure callback must not recreate a pending entry: ${rackState(rack).pending.size}`).toBe(0);
 
 		// 4) Concurrent requests: only the failed one is cleared, the other still gets its reply normally.
 		const callbacks = new Map<string, (error?: Error | null) => void>();
@@ -1004,16 +1004,16 @@ it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正�
 		const first = rack.send({ type: "hello" }, 60_000);
 		const second = rack.send({ type: "hello" }, 60_000);
 		const ids = [...rackState(rack).pending.keys()];
-		expect(ids.length, `两个在途请求都应在册：${ids.length}`).toBe(2);
+		expect(ids.length, `both in-flight requests should be registered: ${ids.length}`).toBe(2);
 		callbacks.get(ids[0]!)?.(new Error("first EPIPE"));
 		const firstError = await first.then(
 			() => null,
 			(error) => error,
 		);
-		expect(firstError?.message, `第一项应以自身写入错误拒绝：${firstError?.message}`).toBe("first EPIPE");
-		expect(rackState(rack).pending.size, `并发请求只清失败的那一项：${rackState(rack).pending.size} 项`).toBe(1);
+		expect(firstError?.message, `the first should reject with its own write error: ${firstError?.message}`).toBe("first EPIPE");
+		expect(rackState(rack).pending.size, `of concurrent requests only the failed one is cleared: ${rackState(rack).pending.size}`).toBe(1);
 		rackState(rack).handleLine(JSON.stringify({ id: ids[1], type: "reply", ok: true, data: { pid: 8 } }));
-		expect((await second).pid, "未失败的另一项应照常结算").toBe(8);
+		expect((await second).pid, "the other, un-failed request settles as usual").toBe(8);
 	} finally {
 		rackState(rack).child = undefined;
 		rackState(rack).disposed = true;
@@ -1023,49 +1023,49 @@ it("rack-routing：stdin 写入失败立即撤销 pending 并清计时器，正�
 	}
 });
 
-it("rack-routing：成员 RPC 等待超时必须回 status:unknown + requestId，区别于明确拒绝与发送前失败", async () => {
+it("rack-routing: a member RPC wait timeout must reply status:unknown + requestId, distinct from an explicit refusal and a pre-send failure", async () => {
 	// The timeout receipt's shape is produced uniformly by the protocol side: the host may still be running or may already have persisted after 30s, so it must never collapse into a plain error.
-	expect(typeof memberRpcTimeoutReply, "协议侧必须导出 memberRpcTimeoutReply").toBe("function");
+	expect(typeof memberRpcTimeoutReply, "the protocol side must export memberRpcTimeoutReply").toBe("function");
 	const timeoutReply = memberRpcTimeoutReply(30_000, "board-timeout-1");
-	expect(timeoutReply.ok, `超时回执必须是失败态：${JSON.stringify(timeoutReply)}`).toBe(false);
-	expect(timeoutReply.details?.status, `超时必须带 status:unknown：${JSON.stringify(timeoutReply)}`).toBe("unknown");
-	expect(timeoutReply.details?.timeoutMs, `超时回执必须保留时限：${JSON.stringify(timeoutReply)}`).toBe(30_000);
-	expect(timeoutReply.text.includes("result unknown") && timeoutReply.text.includes("may still be running") && timeoutReply.text.includes("board-timeout-1"), `超时正文必须讲清结果未知、宿主可能仍在执行，并带上原请求编号：${timeoutReply.text}`).toBeTruthy();
+	expect(timeoutReply.ok, `the timeout receipt must be a failure state: ${JSON.stringify(timeoutReply)}`).toBe(false);
+	expect(timeoutReply.details?.status, `a timeout must carry status:unknown: ${JSON.stringify(timeoutReply)}`).toBe("unknown");
+	expect(timeoutReply.details?.timeoutMs, `the timeout receipt must keep the limit: ${JSON.stringify(timeoutReply)}`).toBe(30_000);
+	expect(timeoutReply.text.includes("result unknown") && timeoutReply.text.includes("may still be running") && timeoutReply.text.includes("board-timeout-1"), `the timeout text must state the result is unknown and the host may still be running, and keep the original request id: ${timeoutReply.text}`).toBeTruthy();
 	const fallback = {
-		disconnectedText: "前台没接住这条请求（连接已断），等它回来再试。",
-		submittedText: "已提交。",
+		disconnectedText: "The front desk did not pick up this request (connection lost); try again when it is back.",
+		submittedText: "Submitted.",
 		submittedDetails: {},
 	};
 	const emit = () => false;
 	const request = { kind: "board", requestId: "board-timeout-1", generation: 1 } as const;
 	const timedOut = await dispatchMemberRequest(request, emit, async () => timeoutReply, fallback);
-	expect(timedOut.isError, "超时仍是错误回执（不能假装成功）").toBe(true);
-	expect(timedOut.details?.status, `tool result 必须保留结果未知语义：${JSON.stringify(timedOut.details)}`).toBe("unknown");
-	expect(timedOut.details?.requestId, "tool result 必须保留请求编号").toBe("board-timeout-1");
+	expect(timedOut.isError, "a timeout is still an error receipt (it must not pretend success)").toBe(true);
+	expect(timedOut.details?.status, `the tool result must keep the unknown-result semantics: ${JSON.stringify(timedOut.details)}`).toBe("unknown");
+	expect(timedOut.details?.requestId, "the tool result must keep the request id").toBe("board-timeout-1");
 	expect(timedOut.content[0]?.text.includes("result unknown") &&
 			timedOut.content[0]?.text.includes("retrying") &&
-			timedOut.content[0]?.text.includes("board-timeout-1"), `超时正文必须提醒先核对状态、勿盲目重试，且模型可见正文也要带上请求编号：${timedOut.content[0]?.text}`).toBeTruthy();
+			timedOut.content[0]?.text.includes("board-timeout-1"), `the timeout text must remind to check the status first instead of blindly retrying, and the model-visible text must keep the request id: ${timedOut.content[0]?.text}`).toBeTruthy();
 
 	// An explicit rejection and a send-time failure keep the plain error receipt, so they are not confused with the unknown result a timeout implies.
-	const refusedReply = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "无权限执行该操作" }), fallback);
-	expect(refusedReply.details?.status === "error" && refusedReply.isError === true, "明确拒绝保持 status:error").toBeTruthy();
-	expect(refusedReply.details?.requestId, "明确拒绝保留请求编号").toBe("board-timeout-1");
-	const unsent = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "前台连接已断开，请求未执行。" }), fallback);
-	expect(unsent.details?.status === "error" && unsent.isError === true, "发送前失败保持 status:error").toBeTruthy();
+	const refusedReply = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "not allowed to perform this operation" }), fallback);
+	expect(refusedReply.details?.status === "error" && refusedReply.isError === true, "an explicit refusal keeps status:error").toBeTruthy();
+	expect(refusedReply.details?.requestId, "an explicit refusal keeps the request id").toBe("board-timeout-1");
+	const unsent = await dispatchMemberRequest(request, emit, async () => ({ ok: false, text: "The front desk connection is closed; the request was not executed." }), fallback);
+	expect(unsent.details?.status === "error" && unsent.isError === true, "a pre-send failure keeps status:error").toBeTruthy();
 
 	// Still a pending success state while under review (subsequent approval receipts keep their semantics).
 	const pendingReply = await dispatchMemberRequest(
 		request,
 		emit,
-		async () => ({ ok: false, text: "已提交审批", details: { status: "pending", requestId: "appr-1" } }),
+		async () => ({ ok: false, text: "Submitted for approval", details: { status: "pending", requestId: "appr-1" } }),
 		fallback,
 	);
-	expect(pendingReply.details?.status === "pending" && pendingReply.details?.ok === true, "审批中保持 pending 成功态").toBeTruthy();
+	expect(pendingReply.details?.status === "pending" && pendingReply.details?.ok === true, "a pending approval keeps the pending success state").toBeTruthy();
 	// Review in progress keeps the existing receipt semantics: details.requestId is the request id (reply.details overrides the fallback); do not change it.
-	expect(pendingReply.details?.requestId, "审批中保持既有审批编号语义").toBe("appr-1");
+	expect(pendingReply.details?.requestId, "a pending approval keeps the existing approval-id semantics").toBe("appr-1");
 });
 
-it("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误判在途（release-dir 可放行）", async () => {
+it("rack-routing: a throwing abort must reset busy first, so a member reconnecting after the failure is not misjudged in-flight (release-dir is allowed)", async () => {
 	// Defect site: `abortMember` only set `entry.busy = false` after the await, so when abort itself threw (broken pipe,
 	// session already released) the reset was skipped and deliveries to that member after a reconnect queued forever as "still has an in-flight task".
 	const { RackPool } = hostModule;
@@ -1101,11 +1101,11 @@ it("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误�
 		// Inject an abort failure: it must happen before ensureMember (children inherit the spawn-time environment).
 		process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = "1";
 		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
-		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/hang", thinkingLevel: "low" });
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/hang", thinkingLevel: "low" });
 		await pool.setMemberDir("w1", workdir);
 		const rack = await pool.ensureMember("w1");
-		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "abort-broken-1" }, 10_000);
-		expect(ack.queued, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`).toBe(true);
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "long task", promptId: "abort-broken-1" }, 10_000);
+		expect(ack.queued, `tracked dispatch must acknowledge immediately: ${JSON.stringify(ack)}`).toBe(true);
 
 		let abortError: string | undefined;
 		try {
@@ -1113,11 +1113,11 @@ it("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误�
 		} catch (error) {
 			abortError = (error as Error).message;
 		}
-		expect(abortError?.includes("simulated abort failure"), `abort 抛错必须原样回到宿主：${abortError}`).toBeTruthy();
+		expect(abortError?.includes("simulated abort failure"), `a throwing abort must reach the host verbatim: ${abortError}`).toBeTruthy();
 
 		// busy must be reset by now: otherwise release-dir refuses with "member w1 still has an in-flight task or awaits one".
 		const rel = await pool.releaseMemberDir("w1", workdir);
-		expect(rel?.confirmed, `abort 失败后 busy 必须已复位、release-dir 应放行：${JSON.stringify(rel)}`).toBe(true);
+		expect(rel?.confirmed, `after a failed abort busy must already be reset and release-dir must be allowed: ${JSON.stringify(rel)}`).toBe(true);
 	} finally {
 		// Remove the abort fault hook before wrapping up: otherwise the abort in finally throws too and the child never gets to exit.
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -1134,7 +1134,7 @@ it("rack-routing：abort 抛错必须先复位 busy，失败后重连不被误�
 	}
 });
 
-it("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘恰一次；真卡死仍按 900s 报错", async () => {
+it("rack-routing: with a busy member's remaining round >60s the handover is not a false failure and persists exactly once; a real deadlock still fails at 900s", async () => {
 	// Defect site: `receiveHandover` awaited `waitForIdle()` before persisting and only then acked, while the host only allows 60s; with a busy member holding >60s
 	// the handover was misjudged as timed out, the message then persisted as usual, and the handover book re-delivered thinking it never arrived.
 	const { RackPool } = hostModule;
@@ -1160,7 +1160,7 @@ it("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘�
 		if (holding) await new Promise((resolve) => waiters.push(resolve));
 		const frame = (data: Record<string, unknown>, finishReason: string | null): string => `data: ${JSON.stringify({ id: "handover-probe", object: "chat.completion.chunk", model: "handover-probe", choices: [{ index: 0, delta: data, finish_reason: finishReason }] })}\n\n`;
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
-		response.end(frame({ role: "assistant", content: "回合完成" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+		response.end(frame({ role: "assistant", content: "turn complete" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
 	});
 	const release = () => {
 		holding = false;
@@ -1181,12 +1181,12 @@ it("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘�
 		}));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindSession("w1", sessionFile);
-		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/gated", thinkingLevel: "low" });
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/gated", thinkingLevel: "low" });
 		await pool.setMemberDir("w1", workdir);
 		const rack = await pool.ensureMember("w1");
-		const ack = await rack.send({ type: "prompt", name: "w1", text: "长任务", promptId: "handover-slow-1" }, 10_000);
-		expect(ack.queued, `跟踪式派活应立刻回执：${JSON.stringify(ack)}`).toBe(true);
-		expect(await until(() => requests.length === 1, 10_000), "模型桩必须已收到首个回合请求（成员处于 busy）").toBeTruthy();
+		const ack = await rack.send({ type: "prompt", name: "w1", text: "long task", promptId: "handover-slow-1" }, 10_000);
+		expect(ack.queued, `tracked dispatch must acknowledge immediately: ${JSON.stringify(ack)}`).toBe(true);
+		expect(await until(() => requests.length === 1, 10_000), "the model stub must have received the first turn request (the member is busy)").toBeTruthy();
 		// Controllable clock: only RPC timers are recorded; advancing it 61 virtual seconds equals "the remaining round >60s and still not over".
 		const timers: FakeTimer[] = [];
 		timerHost.setTimeout = ((fn: (...args: unknown[]) => void, ms: number, ...args: unknown[]): FakeTimer => {
@@ -1216,38 +1216,38 @@ it("rack-routing：忙成员剩的回合 >60s 时交接不报假失败、落盘�
 		};
 
 		let outcome;
-		const first = pool.insert("w1", "交接正文一", "slow-d1");
+		const first = pool.insert("w1", "handover body one", "slow-d1");
 		first.then(() => { outcome = "resolved"; }, (error) => { outcome = `rejected:${(error as Error).message}`; });
-		expect(await waitForHandoverTimer(), "交接必须挂上单列的写盘预算计时器").toBeTruthy();
+		expect(await waitForHandoverTimer(), "the handover must attach its own write-budget timer").toBeTruthy();
 		advance(61_000);
 		await tick();
-		expect(outcome, `忙成员剩的回合 >60s 时交接不得报假失败：${outcome}`).toBe(undefined);
+		expect(outcome, `with a busy member's remaining round >60s the handover must not be a false failure: ${outcome}`).toBe(undefined);
 		release();
-		expect((await first), "交接写完盘后 ack 应正常返回").toBe("");
-		expect(outcome, "交接 ack 必须正常结算").toBe("resolved");
-		expect(markerCount("slow-d1"), `慢回合交接必须恰好落盘一次，实际 ${markerCount("slow-d1")} 条`).toBe(1);
+		expect((await first), "the ack should return normally once the handover is persisted").toBe("");
+		expect(outcome, "the handover ack must settle normally").toBe("resolved");
+		expect(markerCount("slow-d1"), `a slow-round handover must persist exactly once: ${markerCount("slow-d1")} actually`).toBe(1);
 
 		// The <60s idle path is unchanged: the member is idle, so the handover should persist quickly and still exactly once.
-		expect((await pool.insert("w1", "交接正文二", "slow-d2")), "空闲交接应正常回执").toBe("");
-		expect(markerCount("slow-d2"), `空闲交接必须恰好落盘一次，实际 ${markerCount("slow-d2")} 条`).toBe(1);
+		expect((await pool.insert("w1", "handover body two", "slow-d2")), "an idle handover should acknowledge normally").toBe("");
+		expect(markerCount("slow-d2"), `an idle handover must persist exactly once: ${markerCount("slow-d2")} actually`).toBe(1);
 
 		// A real deadlock: gate one more round, run the virtual clock a full 900s, and the handover must fail on time with a receipt naming the entry and the cap.
 		holding = true;
 		const before = requests.length;
-		const ack2 = await rack.send({ type: "prompt", name: "w1", text: "长任务二", promptId: "handover-slow-2" }, 10_000);
-		expect(ack2.queued, `第二次派活也应立刻回执：${JSON.stringify(ack2)}`).toBe(true);
+		const ack2 = await rack.send({ type: "prompt", name: "w1", text: "long task two", promptId: "handover-slow-2" }, 10_000);
+		expect(ack2.queued, `the second dispatch must acknowledge immediately too: ${JSON.stringify(ack2)}`).toBe(true);
 		for (let i = 0; i < 200 && requests.length === before; i += 1) {
 			await new Promise((resolve) => realSetTimeout(resolve, 25));
 		}
-		expect(requests.length, "第二次回合必须已打到模型桩").toBeGreaterThan(before);
-		const stuck = pool.insert("w1", "交接正文三", "slow-d3");
+		expect(requests.length, "the second turn must have reached the model stub").toBeGreaterThan(before);
+		const stuck = pool.insert("w1", "handover body three", "slow-d3");
 		stuck.catch(() => undefined);
-		expect(await waitForHandoverTimer(), "卡死交接也必须挂上写盘预算计时器").toBeTruthy();
+		expect(await waitForHandoverTimer(), "a deadlocked handover must attach its write-budget timer too").toBeTruthy();
 		advance(900_000);
 		const stuckError = await stuck.catch((error) => error);
-		expect(stuckError instanceof Error, `真卡死时交接必须按时超时：${stuckError}`).toBeTruthy();
-		expect(stuckError.message.includes("timeout on sendPrompt(handover)"), `超时回执要点名入口：${stuckError.message}`).toBeTruthy();
-		expect(stuckError.message.includes("after 900s"), `超时回执要写明当前上限：${stuckError.message}`).toBeTruthy();
+		expect(stuckError instanceof Error, `a real deadlock must make the handover time out on schedule: ${stuckError}`).toBeTruthy();
+		expect(stuckError.message.includes("timeout on sendPrompt(handover)"), `the timeout receipt must name the entry: ${stuckError.message}`).toBeTruthy();
+		expect(stuckError.message.includes("after 900s"), `the timeout receipt must state the current limit: ${stuckError.message}`).toBeTruthy();
 	} finally {
 		timerHost.setTimeout = realSetTimeout;
 		timerHost.clearTimeout = realClearTimeout;
@@ -1276,7 +1276,7 @@ async function silentRack(label: string) {
 	return { rack, dir };
 }
 
-it("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超时回执带入口名与当前上限", async () => {
+it("rack-routing: setDir/updateBinding/spawn each tighten their own limit, and a timeout receipt names the entry with the current cap", async () => {
 	const { rack, dir } = await silentRack("entry-timeouts");
 	const seen: Array<{ type?: string; timeoutMs?: number; timeoutLabel?: string }> = [];
 	const realSend = rack.send.bind(rack);
@@ -1290,16 +1290,16 @@ it("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超时回执�
 		await rack.setDir("m-entry", join(dir, "wt"));
 		await rack.updateBinding("m-entry");
 		const pick = (type: string) => seen.find((entry) => entry.type === type);
-		const spawn = must(pick("spawn"), "spawn 帧");
-		const cwd = must(pick("cwd"), "cwd 帧");
-		const rebind = must(pick("rebind"), "rebind 帧");
-		expect(spawn, "spawn 帧必须发出去").toBeTruthy();
-		expect(spawn.timeoutLabel, `spawn 超时回执要能认出入口：${spawn.timeoutLabel}`).toBe("spawnMember(spawn)");
-		expect(typeof spawn.timeoutMs === "number" && spawn.timeoutMs <= 60_000, `spawn 时限要收紧到 ≤60s：${spawn.timeoutMs}`).toBeTruthy();
-		expect(cwd.timeoutLabel, `cwd 超时回执要能认出入口：${cwd.timeoutLabel}`).toBe("setDir(cwd)");
-		expect(typeof cwd.timeoutMs === "number" && cwd.timeoutMs <= 30_000, `setDir 时限要收紧到 ≤30s：${cwd.timeoutMs}`).toBeTruthy();
-		expect(rebind.timeoutLabel, `rebind 超时回执要能认出入口：${rebind.timeoutLabel}`).toBe("updateBinding(rebind)");
-		expect(typeof rebind.timeoutMs === "number" && rebind.timeoutMs <= 15_000, `updateBinding 时限要收紧到 ≤15s：${rebind.timeoutMs}`).toBeTruthy();
+		const spawn = must(pick("spawn"), "spawn frame");
+		const cwd = must(pick("cwd"), "cwd frame");
+		const rebind = must(pick("rebind"), "rebind frame");
+		expect(spawn, "the spawn frame must be sent").toBeTruthy();
+		expect(spawn.timeoutLabel, `a spawn timeout receipt must identify the entry: ${spawn.timeoutLabel}`).toBe("spawnMember(spawn)");
+		expect(typeof spawn.timeoutMs === "number" && spawn.timeoutMs <= 60_000, `the spawn limit must be tightened to ≤60s: ${spawn.timeoutMs}`).toBeTruthy();
+		expect(cwd.timeoutLabel, `a cwd timeout receipt must identify the entry: ${cwd.timeoutLabel}`).toBe("setDir(cwd)");
+		expect(typeof cwd.timeoutMs === "number" && cwd.timeoutMs <= 30_000, `the setDir limit must be tightened to ≤30s: ${cwd.timeoutMs}`).toBeTruthy();
+		expect(rebind.timeoutLabel, `a rebind timeout receipt must identify the entry: ${rebind.timeoutLabel}`).toBe("updateBinding(rebind)");
+		expect(typeof rebind.timeoutMs === "number" && rebind.timeoutMs <= 15_000, `the updateBinding limit must be tightened to ≤15s: ${rebind.timeoutMs}`).toBeTruthy();
 	} finally {
 		rack.send = realSend;
 		await rack.shutdown().catch(() => undefined);
@@ -1307,20 +1307,20 @@ it("rack-routing：setDir/updateBinding/spawn 各自收紧时限，超时回执�
 	}
 });
 
-it("rack-routing：sendPrompt 投递超时回执点名入口并写明当前上限", async () => {
+it("rack-routing: a sendPrompt delivery timeout receipt names the entry and states the current limit", async () => {
 	const { rack, dir } = await silentRack("prompt-timeout");
 	try {
 		const error = await rack.send({ type: "hello" }, 1200, "sendPrompt(prompt result)").catch((err) => err);
-		expect(error instanceof Error, `假子进程不回帧时必须超时：${error}`).toBeTruthy();
-		expect((error as Error).message.includes("timeout on sendPrompt(prompt result)"), `回执要点名入口：${(error as Error).message}`).toBeTruthy();
-		expect((error as Error).message.includes("(limit 1200ms)"), `回执要写明当前上限：${(error as Error).message}`).toBeTruthy();
+		expect(error instanceof Error, `a fake child that never replies must time out: ${error}`).toBeTruthy();
+		expect((error as Error).message.includes("timeout on sendPrompt(prompt result)"), `the receipt must name the entry: ${(error as Error).message}`).toBeTruthy();
+		expect((error as Error).message.includes("(limit 1200ms)"), `the receipt must state the current limit: ${(error as Error).message}`).toBeTruthy();
 	} finally {
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("rack-routing：普通 prompt 保留结果预算，insert 仍短预算，交接等写盘凭证单列长预算", async () => {
+it("rack-routing: an ordinary prompt keeps the result budget, insert keeps the short budget, and the handover gives its write-through a separate long budget", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-budget-"));
 	trackTempDir(dir);
 	const { RackPool } = hostModule;
@@ -1334,25 +1334,25 @@ it("rack-routing：普通 prompt 保留结果预算，insert 仍短预算，交�
 		},
 	})) as unknown as typeof pool.ensureMember;
 	try {
-		expect((await pool.prompt("m", "等结果")), "普通 prompt 应取回整轮正文").toBe("prompt-ok");
-		expect((await pool.insert("m", "插队", undefined)), "insert 应取回投递确认回执").toBe("prompt-ok");
-		expect((await pool.insert("m", "交接", "d1")), "交接应取回 ack").toBe("handover-ok");
-		const result = must(seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(prompt result)"), "prompt 结果预算帧");
-		expect(result, `普通 prompt 必须带结果预算 label：${JSON.stringify(seen)}`).toBeTruthy();
-		expect(result.timeoutMs, `普通 prompt 结果预算必须保留 900s：${result.timeoutMs}`).toBe(900_000);
-		const insert = must(seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(insert)"), "insert 投递确认帧");
-		expect(insert, `insert 必须带投递确认 label：${JSON.stringify(seen)}`).toBeTruthy();
-		expect(insert.timeoutMs, `insert 投递确认必须仍是 60s：${insert.timeoutMs}`).toBe(60_000);
-		const handover = must(seen.find((entry) => entry.type === "handover"), "handover 帧");
-		expect(handover?.timeoutLabel, `交接必须带写盘凭证 label：${JSON.stringify(handover)}`).toBe("sendPrompt(handover)");
+		expect((await pool.prompt("m", "await the result")), "an ordinary prompt should return the whole turn text").toBe("prompt-ok");
+		expect((await pool.insert("m", "insert", undefined)), "insert should return the delivery acknowledge receipt").toBe("prompt-ok");
+		expect((await pool.insert("m", "handover", "d1")), "the handover should return the ack").toBe("handover-ok");
+		const result = must(seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(prompt result)"), "prompt result-budget frame");
+		expect(result, `an ordinary prompt must carry the result-budget label: ${JSON.stringify(seen)}`).toBeTruthy();
+		expect(result.timeoutMs, `the ordinary prompt result budget must stay 900s: ${result.timeoutMs}`).toBe(900_000);
+		const insert = must(seen.find((entry) => entry.type === "prompt" && entry.timeoutLabel === "sendPrompt(insert)"), "insert delivery-ack frame");
+		expect(insert, `insert must carry the delivery-ack label: ${JSON.stringify(seen)}`).toBeTruthy();
+		expect(insert.timeoutMs, `the insert delivery ack must still be 60s: ${insert.timeoutMs}`).toBe(60_000);
+		const handover = must(seen.find((entry) => entry.type === "handover"), "handover frame");
+		expect(handover?.timeoutLabel, `the handover must carry the write-through label: ${JSON.stringify(handover)}`).toBe("sendPrompt(handover)");
 		// The handover ack waits for the member to go idle before persisting, and a busy member's remaining round can exceed 60s: 60s would misjudge a legitimate handover as a false failure.
-		expect(handover.timeoutMs, `交接写盘预算必须与 insertAndWait/settled 的 900s 同量级：${handover.timeoutMs}`).toBe(900_000);
+		expect(handover.timeoutMs, `the handover write budget must be on the same 900s scale as insertAndWait/settled: ${handover.timeoutMs}`).toBe(900_000);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", async () => {
+it("rack-routing: an ordinary prompt still gets the whole turn result after 90 virtual seconds", async () => {
 	const { rack, dir } = await silentRack("prompt-long-turn");
 	const { RackPool } = hostModule;
 	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
@@ -1371,17 +1371,17 @@ it("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", asyn
 			if (timer && typeof timer === "object") (timer as FakeTimer).cleared = true;
 			else realClearTimeout(timer as NodeJS.Timeout);
 		}) as unknown;
-		const promise = pool.prompt("m", "长回合");
+		const promise = pool.prompt("m", "long turn");
 		// With the red proof (the old 60s budget) this rejects; catch it first so shutdown does not surface it as an unhandled rejection masking the assertion.
 		promise.catch(() => undefined);
 		// ensure() starts the child only in send's microtask: let the delivery really attach to the RPC first, then inspect the timer.
 		for (let tick = 0; tick < 20 && rackState(rack).pending.size === 0; tick += 1) await new Promise((resolve) => setImmediate(resolve));
 		const promptEntry = [...rackState(rack).pending.entries()].find(([, pending]) => pending.timer?.ms === 900_000 || pending.timer?._idleTimeout === 900_000);
-		if (!promptEntry) throw new Error("普通 prompt 必须挂起 900s 结果计时器");
+		if (!promptEntry) throw new Error("an ordinary prompt must attach the 900s result timer");
 		const [promptId, promptPending] = promptEntry;
 		const promptBudget = promptPending.timer?.ms ?? promptPending.timer?._idleTimeout ?? 0;
-		expect(promptEntry, `普通 prompt 必须挂起 900s 结果计时器：${JSON.stringify([...rackState(rack).pending.values()].map((p) => p.timer?.ms ?? p.timer?._idleTimeout))}`).toBeTruthy();
-		expect(promptBudget, "普通 prompt 不能被 60s 投递预算盯上：虚拟 90 秒内不得到期").toBeGreaterThan(90_000);
+		expect(promptEntry, `an ordinary prompt must attach the 900s result timer: ${JSON.stringify([...rackState(rack).pending.values()].map((p) => p.timer?.ms ?? p.timer?._idleTimeout))}`).toBeTruthy();
+		expect(promptBudget, "an ordinary prompt must not be judged by the 60s delivery budget: it must not expire within 90 virtual seconds").toBeGreaterThan(90_000);
 		// The virtual clock does not follow real time: run the recorded time budget past 90 seconds before delivering one more frame.
 		const elapsedVirtual = 90_000;
 		for (const timer of timers) {
@@ -1390,9 +1390,9 @@ it("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", asyn
 			if (timer.ms !== promptBudget) continue;
 			timer.fn?.(...(timer.args ?? []));
 		}
-		expect(rackState(rack).pending.has(promptId), "虚拟跑过 90 秒后普通 prompt 的 RPC 不能被判超时").toBeTruthy();
-		rackState(rack).handleLine(JSON.stringify({ type: "reply", id: promptId, ok: true, data: { text: "迟到但有效" } }));
-		expect((await promise), `长回合结果应原样取回：${await promise}`).toBe("迟到但有效");
+		expect(rackState(rack).pending.has(promptId), "after 90 virtual seconds the ordinary prompt RPC must not be judged timed out").toBeTruthy();
+		rackState(rack).handleLine(JSON.stringify({ type: "reply", id: promptId, ok: true, data: { text: "late but valid" } }));
+		expect((await promise), `a long-turn result should come back verbatim: ${await promise}`).toBe("late but valid");
 	} finally {
 		timerHost.setTimeout = realSetTimeout;
 		timerHost.clearTimeout = realClearTimeout;
@@ -1401,7 +1401,7 @@ it("rack-routing：普通 prompt 虚拟跑过 90 秒仍取到整轮结果", asyn
 	}
 });
 
-it("rack-routing：RPC 超时计时器 unref，不再替派活守住进程退出", async () => {
+it("rack-routing: the RPC timeout timer is unref'd so it no longer keeps the process alive for a dispatch", async () => {
 	const { rack, dir } = await silentRack("timer-unref");
 	try {
 		// A 900s dispatch: under the old code this timer was ref'd, so the process could not exit until it fired.
@@ -1409,8 +1409,8 @@ it("rack-routing：RPC 超时计时器 unref，不再替派活守住进程退出
 		// Attach a handler for the possible rejection first: shutdown -> failAll rejects it synchronously, and an unhandled one would become an unhandled rejection.
 		const settled = send.catch(() => undefined);
 		const pending = [...rackState(rack).pending.values()].at(-1);
-		expect(pending, "send 必须挂起一个 pending").toBeTruthy();
-		expect(pending?.timer?.hasRef?.(), "RPC 超时计时器必须 unref，否则没人回帧的派活会把前台进程拖到超时").toBe(false);
+		expect(pending, "send must leave one pending entry").toBeTruthy();
+		expect(pending?.timer?.hasRef?.(), "the RPC timeout timer must be unref'd, otherwise a dispatch nobody answers drags the foreground process to its timeout").toBe(false);
 		await rack.shutdown();
 		await settled;
 	} finally {
@@ -1419,7 +1419,7 @@ it("rack-routing：RPC 超时计时器 unref，不再替派活守住进程退出
 	}
 });
 
-it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主目录起会话，重建 worktree 后自动恢复", async () => {
+it("rack-routing: a lost member-registered directory must warn explicitly and refuse to start a session in the root main directory, and rebuilds recover automatically", async () => {
 	// Defect site: `ensureBoundMember` dropped a member from the Map as soon as its registered directory was missing, `memberDirOf` fell back to `options.cwd`,
 	// and the member silently started a session in the **root main directory** — the next write/bash changed the root main branch, while the front desk only saw "fell back".
 	// After the fix: keep the registration, warn naming the missing directory and the root main directory, and throw a rejection; `setMemberDir` to a new worktree restores it.
@@ -1428,8 +1428,8 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 	trackTempDir(dir);
 	// A real git repo: a member writing in the root main directory leaves a detectable dirty file, and the "not a git directory" branch can be compared against a real repository too.
 	const git = (...args: string[]) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
-	expect(git("init", "-q", "-b", "main").status, "临时仓要能初始化").toBe(0);
-	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "临时仓要有一个提交").toBe(0);
+	expect(git("init", "-q", "-b", "main").status, "the temporary repo must init").toBe(0);
+	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "the temporary repo needs one commit").toBe(0);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	const stale = join(dir, "wt-stale");
@@ -1441,10 +1441,10 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
 		const content = messages.at(-1)?.content as string | Array<{ text?: string }> | undefined;
 		const text = typeof content === "string" ? content : (content ?? []).map((part) => part?.text ?? "").join("\n");
-		const writing = text.includes("在目录里写");
+		const writing = text.includes("write into the directory");
 		const delta = writing
 			? { tool_calls: [{ index: 0, id: "stale-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf stale > who.txt" }) } }] }
-			: { content: "写入完成" };
+			: { content: "write complete" };
 		const frame = (data: Record<string, unknown>, finish: string | null): string => `data: ${JSON.stringify({ id: "stale-probe", object: "chat.completion.chunk", model: "stale-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
 		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
@@ -1460,7 +1460,7 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "stale-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
-		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/stale-probe", thinkingLevel: "low" });
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/stale-probe", thinkingLevel: "low" });
 		// The rack opens worktreeLock as SQLite (the shared-checkout release probe), so this must be a real database file.
 		const makeLock = (name: string): string => {
 			const file = join(dir, name);
@@ -1471,34 +1471,34 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 		await pool.setMemberDir("w1", stale, lockFile);
 		rmSync(stale, { recursive: true, force: true });
 		// 1. The dispatch must fail and name the problem: it must never quietly land in the root main directory.
-		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(refused instanceof Error, `目录失联时派活必须失败：${refused}`).toBeTruthy();
-		expect(refused.message.includes("refusing to fall back to the project root"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
-		expect(refused.message.includes(stale), `拒绝理由要点到失联目录：${refused.message}`).toBeTruthy();
-		expect(refused.message.includes(dir), `拒绝理由要点到项目主目录：${refused.message}`).toBeTruthy();
+		const refused = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(refused instanceof Error, `a lost directory must fail the dispatch: ${refused}`).toBeTruthy();
+		expect(refused.message.includes("refusing to fall back to the project root"), `the refusal reason must name the safety semantics: ${refused.message}`).toBeTruthy();
+		expect(refused.message.includes(stale), `the refusal reason must point at the lost directory: ${refused.message}`).toBeTruthy();
+		expect(refused.message.includes(dir), `the refusal reason must point at the project main directory: ${refused.message}`).toBeTruthy();
 		// The warning must really reach the host (it is silent only when RackPool injects no onWarning).
-		expect(warnings.some((message) => message.includes(stale) && message.includes("refusing")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
-		expect(!existsSync(join(dir, "who.txt")), "根主目录里不能出现成员写的文件").toBeTruthy();
-		expect(git("status", "--porcelain", "--untracked-files=no").stdout.trim(), "根主目录必须保持干净（已跟踪文件没有被误写）").toBe("");
+		expect(warnings.some((message) => message.includes(stale) && message.includes("refusing")), `a warning must be emitted explicitly: ${warnings.join(" | ")}`).toBeTruthy();
+		expect(!existsSync(join(dir, "who.txt")), "no file written by a member may appear in the root main directory").toBeTruthy();
+		expect(git("status", "--porcelain", "--untracked-files=no").stdout.trim(), "the root main directory must stay clean (no tracked file was miswritten)").toBe("");
 		// 2. The same dispatch is still refused before the registration is updated (not a one-off flake).
 		const stillRefused = await pool.ensureMember("w1").catch((error) => error);
-		expect(stillRefused instanceof Error && stillRefused.message.includes("refusing to fall back to the project root"), `登记未更新前必须持续拒绝：${stillRefused}`).toBeTruthy();
+		expect(stillRefused instanceof Error && stillRefused.message.includes("refusing to fall back to the project root"), `it must keep refusing until the registration is updated: ${stillRefused}`).toBeTruthy();
 		// 3. A registered directory that exists but is not a git worktree is refused the same way (otherwise edits land in a detached directory and are lost just the same).
 		const fakeWt = join(dir, "wt-not-git");
 		mkdirSync(fakeWt, { recursive: true });
 		const fakeLock = makeLock("wt-not-git.lock");
 		await pool.setMemberDir("w1", fakeWt, fakeLock);
 		const notGit = await pool.ensureMember("w1").catch((error) => error);
-		expect(notGit instanceof Error && notGit.message.includes("git worktree metadata is stale"), `非 git 目录必须拒绝：${notGit}`).toBeTruthy();
+		expect(notGit instanceof Error && notGit.message.includes("git worktree metadata is stale"), `a non-git directory must be refused: ${notGit}`).toBeTruthy();
 		// 4. After rebuilding the worktree and registering it again, dispatch recovers, with traces only in the isolated directory.
 		const wt = join(dir, "wt-rebuilt");
-		expect(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status, "重建 worktree 要成功").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status, "rebuilding the worktree must succeed").toBe(0);
 		const rebuiltLock = makeLock("wt-rebuilt.lock");
 		await pool.setMemberDir("w1", wt, rebuiltLock);
-		const reply = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof reply, `重建后派活必须恢复：${reply instanceof Error ? reply.message : reply}`).toBe("string");
-		expect(existsSync(join(wt, "who.txt")), "本次写入必须落在新建的 worktree 里").toBeTruthy();
-		expect(!existsSync(join(dir, "who.txt")), "根主目录里仍不能出现成员写的文件").toBeTruthy();
+		const reply = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof reply, `dispatch must recover after the rebuild: ${reply instanceof Error ? reply.message : reply}`).toBe("string");
+		expect(existsSync(join(wt, "who.txt")), "this write must land in the newly built worktree").toBeTruthy();
+		expect(!existsSync(join(dir, "who.txt")), "no file written by a member may appear in the root main directory either").toBeTruthy();
 	} finally {
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
@@ -1510,7 +1510,7 @@ it("rack-routing：成员登记目录失联必须显式告警并拒绝在根主�
 	}
 });
 
-it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝派活（不写无法合入的现场）", async () => {
+it("rack-routing: a directory that still exists but whose git worktree metadata is stale must refuse the dispatch (never write a scene that cannot be merged)", async () => {
 	// Defect site: after `git worktree prune` or deletion of the parent repo's `.git/worktrees/<name>`, the worktree directory and its `.git`
 	// pointer file still exist and `existsSync(.git)` is true -> the pool lets it through, members write into a directory git no longer recognizes,
 	// and only the merge reports "not a git repository". After the fix liveness is judged in three steps (pointer -> gitdir -> commondir), failing closed once broken.
@@ -1518,10 +1518,10 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-git-meta-"));
 	trackTempDir(dir);
 	const git = (...args: string[]) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
-	expect(git("init", "-q", "-b", "main").status, "临时仓要能初始化").toBe(0);
-	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "临时仓要有一个提交").toBe(0);
+	expect(git("init", "-q", "-b", "main").status, "the temporary repo must init").toBe(0);
+	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "the temporary repo needs one commit").toBe(0);
 	const wt = join(dir, "wt-meta");
-	expect(git("worktree", "add", "-q", "-b", "steward/meta", wt).status, "worktree 要能建出来").toBe(0);
+	expect(git("worktree", "add", "-q", "-b", "steward/meta", wt).status, "the worktree must build").toBe(0);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	const server = createServer(async (request, response) => {
@@ -1530,10 +1530,10 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		const { messages } = JSON.parse(Buffer.concat(chunks).toString());
 		const content = messages.at(-1)?.content as string | Array<{ text?: string }> | undefined;
 		const text = typeof content === "string" ? content : (content ?? []).map((part) => part?.text ?? "").join("\n");
-		const writing = text.includes("在目录里写");
+		const writing = text.includes("write into the directory");
 		const delta = writing
 			? { tool_calls: [{ index: 0, id: "meta-cwd", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "printf meta > who.txt" }) } }] }
-			: { content: "写入完成" };
+			: { content: "write complete" };
 		const frame = (data: Record<string, unknown>, finish: string | null): string => `data: ${JSON.stringify({ id: "meta-probe", object: "chat.completion.chunk", model: "meta-probe", choices: [{ index: 0, delta: data, finish_reason: finish }] })}\n\n`;
 		response.writeHead(200, { "Content-Type": "text/event-stream" });
 		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, writing ? "tool_calls" : "stop") + "data: [DONE]\n\n");
@@ -1551,29 +1551,29 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "meta-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
-		pool.bindRole("w1", "worker", undefined, { codename: "阿一", model: "stub/meta-probe", thinkingLevel: "low" });
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/meta-probe", thinkingLevel: "low" });
 		// 1. A healthy worktree must still be allowed (no false rejection).
 		await pool.setMemberDir("w1", wt, lockFile);
-		const ok = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof ok, `良好 worktree 必须照常派活：${ok instanceof Error ? ok.message : ok}`).toBe("string");
-		expect(existsSync(join(wt, "who.txt")), "写入必须落在 worktree 里").toBeTruthy();
+		const ok = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof ok, `a healthy worktree must still accept dispatches: ${ok instanceof Error ? ok.message : ok}`).toBe("string");
+		expect(existsSync(join(wt, "who.txt")), "the write must land in the worktree").toBeTruthy();
 		rmSync(join(wt, "who.txt"), { force: true });
 		// 2. Delete only `commondir` first: a linked worktree's gitdir depends on it by design, and git itself no longer recognizes the directory without it.
 		const gitDir = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: wt, encoding: "utf8" }).stdout.trim();
-		expect(gitDir.includes(".git/worktrees/"), `要能定位到 worktree 的 gitdir：${gitDir}`).toBeTruthy();
+		expect(gitDir.includes(".git/worktrees/"), `the worktree gitdir must be locatable: ${gitDir}`).toBeTruthy();
 		const commonFile = join(gitDir, "commondir");
 		const commonText = readFileSync(commonFile, "utf8");
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "删 commondir 前 git 必须认这个 worktree").toBe(0);
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "git must recognize this worktree before commondir is deleted").toBe(0);
 		rmSync(commonFile, { force: true });
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "删 commondir 后 git 自己必须拒绝该目录（实据）").not.toBe(0);
-		const noCommon = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(noCommon instanceof Error && noCommon.message.includes("git worktree metadata is stale"), `commondir 失效必须拒绝：${noCommon}`).toBeTruthy();
-		expect(!existsSync(join(wt, "who.txt")), "commondir 失效时不得写入").toBeTruthy();
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "git itself must refuse this directory after commondir is deleted (evidence)").not.toBe(0);
+		const noCommon = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(noCommon instanceof Error && noCommon.message.includes("git worktree metadata is stale"), `a stale commondir must be refused: ${noCommon}`).toBeTruthy();
+		expect(!existsSync(join(wt, "who.txt")), "no write may happen while commondir is stale").toBeTruthy();
 		// Once commondir is restored no re-registration is needed (every dispatch revalidates).
 		writeFileSync(commonFile, commonText);
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "写回 commondir 后 git 必须重新认识该 worktree").toBe(0);
-		const healed = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof healed, `写回 commondir 后必须放行：${healed instanceof Error ? healed.message : healed}`).toBe("string");
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: wt, encoding: "utf8" }).status, "git must recognize this worktree again once commondir is written back").toBe(0);
+		const healed = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof healed, `it must be allowed again once commondir is written back: ${healed instanceof Error ? healed.message : healed}`).toBe("string");
 		rmSync(join(wt, "who.txt"), { force: true });
 		// 3. A `.git` pointer occupied by a FIFO: it must be judged invalid at once, without blocking the front desk on a read (the old existsSync did not block; this is the regression guard).
 		const pointerFile = join(wt, ".git");
@@ -1582,41 +1582,41 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		const fifo = spawnSync("mkfifo", [pointerFile], { encoding: "utf8" });
 		if (fifo.status === 0) {
 			const started = Date.now();
-			const fifoRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+			const fifoRefused = await pool.prompt("w1", "write into the directory").catch((error) => error);
 			const elapsed = Date.now() - started;
-			expect(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree metadata is stale"), `FIFO 占位必须拒绝：${fifoRefused}`).toBeTruthy();
-			expect(elapsed, `FIFO 占位不得把派活阻塞住（耗时 ${elapsed}ms）`).toBeLessThan(5_000);
-			expect(!existsSync(join(wt, "who.txt")), "FIFO 占位时不得写入").toBeTruthy();
+			expect(fifoRefused instanceof Error && fifoRefused.message.includes("git worktree metadata is stale"), `a FIFO in place of the pointer must be refused: ${fifoRefused}`).toBeTruthy();
+			expect(elapsed, `a FIFO pointer must not block the dispatch (took ${elapsed}ms)`).toBeLessThan(5_000);
+			expect(!existsSync(join(wt, "who.txt")), "no write may happen while a FIFO occupies the pointer").toBeTruthy();
 			rmSync(pointerFile, { force: true });
 		}
 		writeFileSync(pointerFile, pointerText);
 		// 4. The whole gitdir is deleted (directory and `.git` pointer file both left behind) — the exact site of the previous regression.
 		rmSync(gitDir, { recursive: true, force: true });
-		expect(existsSync(join(wt, ".git")), "`.git` 指针文件必须还在（这才是真正的缺陷现场）").toBeTruthy();
+		expect(existsSync(join(wt, ".git")), "the `.git` pointer file must still exist (this is the real defect scene)").toBeTruthy();
 		rmSync(join(wt, "who.txt"), { force: true });
 		// 3. The dispatch must be refused, naming the invalid metadata.
-		const refused = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(refused instanceof Error, `元数据失效时派活必须失败：${refused}`).toBeTruthy();
-		expect(refused.message.includes("refusing to fall back to the project root"), `拒绝理由要点名安全语义：${refused.message}`).toBeTruthy();
-		expect(refused.message.includes("git worktree metadata is stale"), `拒绝理由要点到元数据失效：${refused.message}`).toBeTruthy();
-		expect(warnings.some((message) => message.includes("git worktree metadata is stale")), `必须显式告警：${warnings.join(" | ")}`).toBeTruthy();
-		expect(!existsSync(join(wt, "who.txt")), "元数据失效的目录里不能再有成员写入").toBeTruthy();
+		const refused = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(refused instanceof Error, `stale metadata must fail the dispatch: ${refused}`).toBeTruthy();
+		expect(refused.message.includes("refusing to fall back to the project root"), `the refusal reason must name the safety semantics: ${refused.message}`).toBeTruthy();
+		expect(refused.message.includes("git worktree metadata is stale"), `the refusal reason must point at the stale metadata: ${refused.message}`).toBeTruthy();
+		expect(warnings.some((message) => message.includes("git worktree metadata is stale")), `a warning must be emitted explicitly: ${warnings.join(" | ")}`).toBeTruthy();
+		expect(!existsSync(join(wt, "who.txt")), "no member write may happen in a directory with stale metadata").toBeTruthy();
 		// 4. The registration is kept: the same dispatch keeps being refused (not a one-off flake), and recovery comes from re-registering.
 		const again = await pool.ensureMember("w1").catch((error) => error);
-		expect(again instanceof Error && again.message.includes("git worktree metadata is stale"), `登记未更新前必须持续拒绝：${again}`).toBeTruthy();
+		expect(again instanceof Error && again.message.includes("git worktree metadata is stale"), `it must keep refusing until the registration is updated: ${again}`).toBeTruthy();
 		// 5. Rebuilding and re-registering restores it.
 		git("worktree", "prune");
 		const wt2 = join(dir, "wt-meta-2");
-		expect(git("worktree", "add", "-q", "-b", "steward/meta-2", wt2).status, "重建 worktree 要成功").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "steward/meta-2", wt2).status, "rebuilding the worktree must succeed").toBe(0);
 		const lock2 = join(dir, "wt-meta-2.lock");
 		new DatabaseSync(lock2).close();
 		await pool.setMemberDir("w1", wt2, lock2);
-		const recovered = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof recovered, `重新登记后必须恢复：${recovered instanceof Error ? recovered.message : recovered}`).toBe("string");
-		expect(existsSync(join(wt2, "who.txt")), "恢复后写入必须落在新 worktree 里").toBeTruthy();
+		const recovered = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof recovered, `re-registering must recover it: ${recovered instanceof Error ? recovered.message : recovered}`).toBe("string");
+		expect(existsSync(join(wt2, "who.txt")), "after recovery the write must land in the new worktree").toBeTruthy();
 		// 6. A legitimate symlink: with `.git` symlinked to a gitfile or a repository directory git works as usual (rc=0), so the gate must follow and not falsely refuse.
 		const soft = join(dir, "wt-soft");
-		expect(git("worktree", "add", "-q", "-b", "steward/soft", soft).status, "软链用例 worktree 要能建出来").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "steward/soft", soft).status, "the symlink case worktree must build").toBe(0);
 		const softLock = join(dir, "wt-soft.lock");
 		new DatabaseSync(softLock).close();
 		const softPointer = readFileSync(join(soft, ".git"), "utf8");
@@ -1624,29 +1624,29 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		writeFileSync(softLink, softPointer);
 		rmSync(join(soft, ".git"), { force: true });
 		symlinkSync(softLink, join(soft, ".git"));
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: soft, encoding: "utf8" }).status, "软链到 gitfile 时 Git 自己必须认（rc=0）").toBe(0);
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: soft, encoding: "utf8" }).status, "git itself must accept a symlink to a gitfile (rc=0)").toBe(0);
 		await pool.setMemberDir("w1", soft, softLock);
-		const viaLink = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof viaLink, `合法 gitfile 软链必须放行：${viaLink instanceof Error ? viaLink.message : viaLink}`).toBe("string");
-		expect(existsSync(join(soft, "who.txt")), "软链 worktree 里必须能写入").toBeTruthy();
+		const viaLink = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof viaLink, `a legitimate gitfile symlink must be allowed: ${viaLink instanceof Error ? viaLink.message : viaLink}`).toBe("string");
+		expect(existsSync(join(soft, "who.txt")), "a symlinked worktree must accept writes").toBeTruthy();
 		// A broken (dangling) link must be refused, citing git rc=128 as evidence.
 		rmSync(join(soft, ".git"), { force: true });
 		symlinkSync(join(dir, "does-not-exist"), join(soft, ".git"));
 		// Git searches upward for a parent repository: the temp repo is itself a repository, so a ceiling is required to see "dangling link = unusable".
 		const ceiling = { cwd: soft, encoding: "utf8" as const, env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } };
-		expect(spawnSync("git", ["status", "--porcelain"], ceiling).status, "悬垂软链时 Git 必须拒绝（实据）").not.toBe(0);
-		const dangling = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(dangling instanceof Error && dangling.message.includes("git worktree metadata is stale"), `悬垂软链必须拒绝：${dangling}`).toBeTruthy();
+		expect(spawnSync("git", ["status", "--porcelain"], ceiling).status, "git must refuse a dangling symlink (evidence)").not.toBe(0);
+		const dangling = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(dangling instanceof Error && dangling.message.includes("git worktree metadata is stale"), `a dangling symlink must be refused: ${dangling}`).toBeTruthy();
 		// 7. An unborn branch (HEAD pointing at a ref that does not exist yet) is a legitimate live repository: it must not be refused just because "the ref is missing".
 		const unborn = join(dir, "wt-unborn");
-		expect(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status, "未出生分支 worktree 要能建出来").toBe(0);
-		expect(spawnSync("git", ["symbolic-ref", "HEAD", "refs/heads/brand-new"], { cwd: unborn, encoding: "utf8" }).status, "要把 HEAD 指到未出生分支").toBe(0);
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: unborn, encoding: "utf8" }).status, "未出生分支下 Git status 必须 rc=0（实据）").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status, "the unborn-branch worktree must build").toBe(0);
+		expect(spawnSync("git", ["symbolic-ref", "HEAD", "refs/heads/brand-new"], { cwd: unborn, encoding: "utf8" }).status, "HEAD must point at the unborn branch").toBe(0);
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: unborn, encoding: "utf8" }).status, "git status must be rc=0 under an unborn branch (evidence)").toBe(0);
 		const unbornLock = join(dir, "wt-unborn.lock");
 		new DatabaseSync(unbornLock).close();
 		await pool.setMemberDir("w1", unborn, unbornLock);
-		const unbornOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof unbornOk, `未出生分支必须放行：${unbornOk instanceof Error ? unbornOk.message : unbornOk}`).toBe("string");
+		const unbornOk = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof unbornOk, `an unborn branch must be allowed: ${unbornOk instanceof Error ? unbornOk.message : unbornOk}`).toBe("string");
 		// 8. A "half gitdir" with HEAD+objects but no refs/: the structural criterion must refuse it consistently with git (evidence rc=128).
 		const half = join(dir, "wt-half");
 		mkdirSync(half, { recursive: true });
@@ -1655,36 +1655,36 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		writeFileSync(join(halfGitDir, "HEAD"), "ref: refs/heads/main\n");
 		mkdirSync(join(halfGitDir, "objects"), { recursive: true });
 		writeFileSync(join(half, ".git"), `gitdir: ${halfGitDir}\n`);
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: half, encoding: "utf8" }).status, "半截 gitdir 下 Git 必须报 not a git repository（实据）").not.toBe(0);
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: half, encoding: "utf8" }).status, "git must report not a git repository under a half gitdir (evidence)").not.toBe(0);
 		const halfLock = join(dir, "wt-half.lock");
 		new DatabaseSync(halfLock).close();
 		await pool.setMemberDir("w1", half, halfLock);
-		const halfRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(halfRefused instanceof Error && halfRefused.message.includes("git worktree metadata is stale"), `半截 gitdir 必须拒绝：${halfRefused}`).toBeTruthy();
-		expect(!existsSync(join(half, "who.txt")), "半截 gitdir 里不得写入").toBeTruthy();
+		const halfRefused = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(halfRefused instanceof Error && halfRefused.message.includes("git worktree metadata is stale"), `a half gitdir must be refused: ${halfRefused}`).toBeTruthy();
+		expect(!existsSync(join(half, "who.txt")), "no write may happen in a half gitdir").toBeTruthy();
 		// 9. A file-clean `git init` (the pointer-directory entry): when `.git` is a directory its metadata directory is itself, and it must be allowed as usual.
 		const fresh = join(dir, "wt-fresh");
-		expect(git("init", "-q", "-b", "main", fresh).status === 0 && !existsSync(join(fresh, ".git", "refs", "heads", "main")), "fresh 仓必须还没出生任何分支").toBeTruthy();
-		expect(spawnSync("git", ["status", "--porcelain"], { cwd: fresh, encoding: "utf8" }).status, "空 git init 目录 Git 必须认（实据）").toBe(0);
+		expect(git("init", "-q", "-b", "main", fresh).status === 0 && !existsSync(join(fresh, ".git", "refs", "heads", "main")), "the fresh repo must not have birthed any branch yet").toBeTruthy();
+		expect(spawnSync("git", ["status", "--porcelain"], { cwd: fresh, encoding: "utf8" }).status, "git must accept an empty git init directory (evidence)").toBe(0);
 		const freshLock = join(dir, "wt-fresh.lock");
 		new DatabaseSync(freshLock).close();
 		await pool.setMemberDir("w1", fresh, freshLock);
-		const freshOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof freshOk, `空 git init 目录必须放行：${freshOk instanceof Error ? freshOk.message : freshOk}`).toBe("string");
-		expect(existsSync(join(fresh, "who.txt")), "写入必须落在该目录").toBeTruthy();
+		const freshOk = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof freshOk, `an empty git init directory must be allowed: ${freshOk instanceof Error ? freshOk.message : freshOk}`).toBe("string");
+		expect(existsSync(join(fresh, "who.txt")), "the write must land in that directory").toBeTruthy();
 		// 10. `.git` symlinked to another repository's metadata directory: git rc=0, so the gate must follow and allow it.
 		const metaRepo = join(dir, "meta-repo");
-		expect(git("init", "-q", "-b", "main", metaRepo).status, "目标仓要能初始化").toBe(0);
+		expect(git("init", "-q", "-b", "main", metaRepo).status, "the target repo must init").toBe(0);
 		const linkDir = join(dir, "wt-linkdir");
 		mkdirSync(linkDir, { recursive: true });
 		symlinkSync(join(metaRepo, ".git"), join(linkDir, ".git"));
 		const ceilingOf = (target: string): SpawnSyncOptionsWithStringEncoding => ({ cwd: target, encoding: "utf8" as const, env: { ...process.env, GIT_CEILING_DIRECTORIES: dir } });
-		expect(spawnSync("git", ["status", "--porcelain"], ceilingOf(linkDir)).status, "软链到元数据目录时 Git 必须认（实据）").toBe(0);
+		expect(spawnSync("git", ["status", "--porcelain"], ceilingOf(linkDir)).status, "git must accept a symlink to a metadata directory (evidence)").toBe(0);
 		const linkLock = join(dir, "wt-linkdir.lock");
 		new DatabaseSync(linkLock).close();
 		await pool.setMemberDir("w1", linkDir, linkLock);
-		const linkOk = await pool.prompt("w1", "在目录里写").catch((error) => error);
-		expect(typeof linkOk, `软链目录必须放行：${linkOk instanceof Error ? linkOk.message : linkOk}`).toBe("string");
+		const linkOk = await pool.prompt("w1", "write into the directory").catch((error) => error);
+		expect(typeof linkOk, `a symlinked directory must be allowed: ${linkOk instanceof Error ? linkOk.message : linkOk}`).toBe("string");
 		// 11. A symlink cycle (ELOOP): refused without throwing an uncaught exception and without blocking.
 		const loopDir = join(dir, "wt-loop");
 		mkdirSync(loopDir, { recursive: true });
@@ -1693,10 +1693,10 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 		new DatabaseSync(loopLock).close();
 		// Switching directories may itself be blocked first by the rack's fail-closed check (`worktree is gone`), so the error must be visible rather than thrown through the host.
 		const loopSet = await pool.setMemberDir("w1", loopDir, loopLock).then(() => undefined, (error) => error);
-		const loopRefused = await pool.prompt("w1", "在目录里写").catch((error) => error);
+		const loopRefused = await pool.prompt("w1", "write into the directory").catch((error) => error);
 		const loopMessage = `${loopSet instanceof Error ? loopSet.message : ""}${loopRefused instanceof Error ? loopRefused.message : ""}`;
-		expect(loopMessage.includes("worktree missing") || loopMessage.includes("git worktree metadata is stale"), `链环必须可见地拒绝：${loopMessage || "没有任何错误"}`).toBeTruthy();
-		expect(!existsSync(join(loopDir, "who.txt")), "链环目录里不得写入").toBeTruthy();
+		expect(loopMessage.includes("worktree missing") || loopMessage.includes("git worktree metadata is stale"), `a symlink cycle must be refused visibly: ${loopMessage || "no error at all"}`).toBeTruthy();
+		expect(!existsSync(join(loopDir, "who.txt")), "no write may happen in a symlink-cycle directory").toBeTruthy();
 	} finally {
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
@@ -1708,7 +1708,7 @@ it("rack-routing：目录还在但 git worktree 元数据失效时必须拒绝�
 	}
 });
 
-it("成员模型降级告警按盘上 config 语种回显：zh 团队配置回中文，en 不含 CJK", () => {
+it("member model-degradation warnings echo the on-disk config language: a zh team config replies in Chinese, en contains no CJK", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-lang-"));
 	trackTempDir(dir);
 	const stewardRoot = join(dir, ".pi", "steward", "teams", "default");
@@ -1719,23 +1719,23 @@ it("成员模型降级告警按盘上 config 语种回显：zh 团队配置回�
 		resolveConfiguredModelForMember("nope/missing", undefined, [], () => false, stewardRoot);
 
 	// 1) No config: English by default, and no Chinese may leak.
-	expect(memberLanguageOf(stewardRoot), "没有 config 时语种按 en").toBe("en");
-	expect(cjk.test(resolve().warning ?? ""), `en 告警不得含中文：${resolve().warning}`).toBe(false);
+	expect(memberLanguageOf(stewardRoot), "with no config the language defaults to en").toBe("en");
+	expect(cjk.test(resolve().warning ?? ""), `an en warning must not contain Chinese: ${resolve().warning}`).toBe(false);
 
 	// 2) With zh in the team config: both the language and the warnings the real call site gets must be Chinese (the historical Chinese shape kept verbatim).
 	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-	expect(memberLanguageOf(stewardRoot), "团队 config 的 language 必须先被读到").toBe("zh");
+	expect(memberLanguageOf(stewardRoot), "the team config language must be read first").toBe("zh");
 	const zh = resolve().warning ?? "";
-	expect(zh.includes("模型配置回退"), `zh 配置下降级告警必须回中文：${zh}`).toBe(true);
+	expect(zh.includes("模型配置回退"), `a degradation warning under a zh config must reply in Chinese: ${zh}`).toBe(true);
 
 	// 3) A project-level config (with no language under the team) works too; an explicit en on the team overrides the project's zh.
 	rmSync(join(stewardRoot, "config.json"), { force: true });
 	writeFileSync(join(dir, ".pi", "steward", "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-	expect(memberLanguageOf(stewardRoot), "项目级 config 的 language 也要被读到").toBe("zh");
+	expect(memberLanguageOf(stewardRoot), "the project-level config language must be read too").toBe("zh");
 	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
 	const en = resolve().warning ?? "";
-	expect(memberLanguageOf(stewardRoot), "团队 en 应压过项目 zh").toBe("en");
-	expect(cjk.test(en), `en 告警不得含中文：${en}`).toBe(false);
+	expect(memberLanguageOf(stewardRoot), "the team en must override the project zh").toBe("en");
+	expect(cjk.test(en), `an en warning must not contain Chinese: ${en}`).toBe(false);
 	expect(en).not.toBe(zh);
 
 	// 4) Global fallback: when neither team nor project sets language, read the global config PI_STEWARD_GLOBAL_CONFIG points at; the team still wins.
@@ -1747,10 +1747,10 @@ it("成员模型降级告警按盘上 config 语种回显：zh 团队配置回�
 		}
 		writeFileSync(globalConfig, JSON.stringify({ language: "zh" }), "utf8");
 		process.env.PI_STEWARD_GLOBAL_CONFIG = globalConfig;
-		expect(memberLanguageOf(stewardRoot), "全局层 config 的 language 也要被读到").toBe("zh");
-		expect((resolve().warning ?? "").includes("模型配置回退"), "全局 zh 配置下降级告警应回中文").toBe(true);
+		expect(memberLanguageOf(stewardRoot), "the global config language must be read too").toBe("zh");
+		expect((resolve().warning ?? "").includes("模型配置回退"), "the degradation warning under a global zh config should reply in Chinese").toBe(true);
 		writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
-		expect(memberLanguageOf(stewardRoot), "团队 en 应压过全局 zh").toBe("en");
+		expect(memberLanguageOf(stewardRoot), "the team en must override the global zh").toBe("en");
 	} finally {
 		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
 		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;

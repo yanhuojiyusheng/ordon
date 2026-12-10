@@ -11,7 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 
 const lockPath = process.argv[2];
-if (!lockPath) throw new Error("缺少锁文件路径参数");
+if (!lockPath) throw new Error("missing lock file path argument");
 
 const db = new DatabaseSync(lockPath, { timeout: 0 });
 db.exec("BEGIN EXCLUSIVE");

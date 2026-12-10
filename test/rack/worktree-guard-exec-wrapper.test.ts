@@ -46,47 +46,47 @@ const harmless = [
 	"exec git status",
 ];
 
-it("worktree-guard：exec 透传包装不再绕过 git stash 拦截", () => {
+it("worktree-guard: exec pass-through wrappers no longer bypass the git stash block", () => {
 	for (const command of stashWrappers) {
-		expect(containsGitStashCommand(command), `必须拦截：${command}`).toBe(true);
+		expect(containsGitStashCommand(command), `must block: ${command}`).toBe(true);
 	}
 });
 
-it("worktree-guard：exec 透传包装不再绕过依赖安装拦截", () => {
+it("worktree-guard: exec pass-through wrappers no longer bypass the dependency-install block", () => {
 	for (const command of depWrappers) {
-		expect(containsWorktreeDepInstallCommand(command), `必须拦截：${command}`).toBe(true);
+		expect(containsWorktreeDepInstallCommand(command), `must block: ${command}`).toBe(true);
 	}
 });
 
-it("worktree-guard：exec 的 -c/-l/--/-a 解析不误伤正常命令", () => {
+it("worktree-guard: exec's -c/-l/--/-a parsing does not misfire on normal commands", () => {
 	for (const command of harmless) {
-		expect(containsGitStashCommand(command), `不得误拦 stash：${command}`).toBe(false);
-		expect(containsWorktreeDepInstallCommand(command), `不得误拦依赖安装：${command}`).toBe(false);
+		expect(containsGitStashCommand(command), `must not misblock stash: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `must not misblock dependency install: ${command}`).toBe(false);
 	}
 	// `-a` takes a value only for exec: a shared table would treat `git` as `-a`'s value and miss the real command behind it.
-	expect(containsGitStashCommand("time -a git stash"), "time 的 -a 不取值，后面的 git stash 仍须拦截").toBe(true);
-	expect(containsWorktreeDepInstallCommand("nice -n 5 pnpm install"), "nice -n 5 的取值仍须正确跳过").toBe(true);
+	expect(containsGitStashCommand("time -a git stash"), "time's -a takes no value, so the git stash behind it must still be blocked").toBe(true);
+	expect(containsWorktreeDepInstallCommand("nice -n 5 pnpm install"), "nice -n 5's value must still be skipped correctly").toBe(true);
 });
 
-it("worktree-guard：checkWorktreeToolCall 对 exec 前缀命令给出对应拦截理由", () => {
+it("worktree-guard: checkWorktreeToolCall gives the matching block reason for exec-prefixed commands", () => {
 	const stash = checkWorktreeToolCall(
 		{ toolName: "bash", input: { command: "exec -a probe git stash pop" } },
 		"/tmp/whatever",
 		{ isolated: true },
 	);
-	expect(stash?.block, "exec 前缀的 git stash 必须被拦").toBe(true);
-	expect(stash?.reason, "应复用 stash 拦截理由").toBe(WORKTREE_STASH_BLOCK_REASON);
+	expect(stash?.block, "an exec-prefixed git stash must be blocked").toBe(true);
+	expect(stash?.reason, "it should reuse the stash block reason").toBe(WORKTREE_STASH_BLOCK_REASON);
 
 	const install = checkWorktreeToolCall(
 		{ toolName: "bash", input: { command: "exec pnpm install" } },
 		"/tmp/whatever",
 		{ isolated: true },
 	);
-	expect(install?.block, "exec 前缀的 pnpm install 必须被拦").toBe(true);
-	expect(install?.reason, "应复用依赖安装拦截理由").toBe(WORKTREE_DEP_INSTALL_BLOCK_REASON);
+	expect(install?.block, "an exec-prefixed pnpm install must be blocked").toBe(true);
+	expect(install?.reason, "it should reuse the dependency-install block reason").toBe(WORKTREE_DEP_INSTALL_BLOCK_REASON);
 
 	expect(
 		checkWorktreeToolCall({ toolName: "bash", input: { command: "exec pnpm check" } }, "/tmp/whatever", { isolated: true }),
-		"exec pnpm check 属只读校验，必须放行",
+		"exec pnpm check is a read-only check, so it must be let through",
 	).toBe(undefined);
 });

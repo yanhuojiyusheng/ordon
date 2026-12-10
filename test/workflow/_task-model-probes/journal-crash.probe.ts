@@ -10,7 +10,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename } from "node:path";
 
 const [cwd, ready, release] = process.argv.slice(2);
-if (cwd === undefined || ready === undefined || release === undefined) throw new Error("journal-crash.probe：缺 argv");
+if (cwd === undefined || ready === undefined || release === undefined) throw new Error("journal-crash.probe: missing argv");
 let armed = true;
 const rename = fs.renameSync;
 const patched = (source: string, target: string): void => {
@@ -20,7 +20,7 @@ const patched = (source: string, target: string): void => {
 		const pause = new Int32Array(new SharedArrayBuffer(4));
 		const deadline = Date.now() + 15_000;
 		while (!fs.existsSync(release) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
-		if (!fs.existsSync(release)) throw new Error("crash 探针等待超时");
+		if (!fs.existsSync(release)) throw new Error("crash probe timed out waiting for release");
 	}
 	rename(source, target);
 };
@@ -36,7 +36,7 @@ updateTasks(stewardPaths(cwd), (tasks) => [
 		target: "w1",
 		text: "crash",
 		sessionId: "sess-crash",
-		sender: "阿岩",
+		sender: "Sam",
 		generation: 1,
 		acceptedAt: 1001,
 	},

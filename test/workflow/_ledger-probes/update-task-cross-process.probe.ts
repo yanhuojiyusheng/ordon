@@ -20,7 +20,7 @@ import {
 
 const [root, taskId, mode, readyFile, doneFile] = process.argv.slice(2);
 if (!root || !taskId || !mode || !readyFile || !doneFile)
-	throw new Error("参数不全");
+	throw new Error("missing arguments");
 
 const paths = stewardPaths(root);
 const release = acquireProjectLock(
@@ -41,7 +41,7 @@ try {
 	} else {
 		const patch =
 			mode === "goal"
-				? { context: "子进程补充的上下文" }
+				? { context: "context added by the child process" }
 				: { files: ["src/child-file.ts"] };
 		const merged = mergeTaskBrief(rec.text, patch, rec.brief);
 		rec.text = merged.text;

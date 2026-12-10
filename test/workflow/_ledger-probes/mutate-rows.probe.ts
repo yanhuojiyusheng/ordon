@@ -14,7 +14,7 @@ import { stewardPaths } from "../../../src/project/paths.ts";
 import { TaskStore } from "../../../src/workflow/task-store.ts";
 
 const [root, prefix, rawCount, doneFile] = process.argv.slice(2);
-if (!root || !prefix || !rawCount || !doneFile) throw new Error("参数不全");
+if (!root || !prefix || !rawCount || !doneFile) throw new Error("missing arguments");
 const count = Number(rawCount);
 
 const store = new TaskStore(stewardPaths(root));
@@ -33,7 +33,7 @@ for (let i = 0; i < count; i += 1) {
 					target: "w1",
 					assigner: "boss",
 					assignerLabel: "boss",
-					text: `${id} 的活`,
+					text: `work for ${id}`,
 					state: "active",
 					reportPath: "",
 					createdAt: 1000 + i,

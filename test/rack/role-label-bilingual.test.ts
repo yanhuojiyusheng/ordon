@@ -4,7 +4,7 @@ import type { StewardLanguage } from "../../src/i18n/index.js";
 
 const LANGUAGES: StewardLanguage[] = ["zh", "en"];
 
-it("roleLabel：lang 缺省与 zh 保持旧中文/小写字面", () => {
+it("roleLabel: a missing lang and zh keep the old Chinese/lower-case literals", () => {
 	expect(roleLabel("manager")).toBe("主管");
 	expect(roleLabel("reviewer")).toBe("审查");
 	expect(roleLabel("planner")).toBe("规划");
@@ -14,7 +14,7 @@ it("roleLabel：lang 缺省与 zh 保持旧中文/小写字面", () => {
 	expect(LANGUAGES.map((lang) => roleLabel("manager", lang))).toEqual(["主管", "Manager"]);
 });
 
-it("roleLabel：lang=en 输出英文角色名，未知角色归为 Worker", () => {
+it("roleLabel: lang=en outputs English role names, unknown roles fall back to Worker", () => {
 	expect(roleLabel("manager", "en")).toBe("Manager");
 	expect(roleLabel("reviewer", "en")).toBe("Reviewer");
 	expect(roleLabel("planner", "en")).toBe("Planner");

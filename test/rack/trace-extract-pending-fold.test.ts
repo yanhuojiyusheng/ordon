@@ -11,69 +11,69 @@ function plainTurn(tracker: SessionTraceTracker, now: number): TurnTracePayload 
 			provider: "openai",
 			model: "gpt-5.4",
 			stopReason: "stop",
-			content: [{ type: "text", text: "好的，我先看下仓库结构。" }],
+			content: [{ type: "text", text: "Sure, let me look at the repository structure first." }],
 			usage: { input: 900, cacheRead: 20_000, cacheWrite: 100, output: 60, totalTokens: 21_060 },
 		},
 		{ now: now + 500 },
 	);
-	expect(payload, "普通回合应产出 trace").toBeDefined();
+	expect(payload, "an ordinary turn should produce a trace").toBeDefined();
 	return payload!;
 }
 
-it("rack/trace-extract pendingPostFold：无效/undefined entry 不得污染后续正常回合的 postFoldTurn", () => {
+it("rack/trace-extract pendingPostFold: invalid/undefined entries must not pollute the postFoldTurn of later ordinary turns", () => {
 	const compaction = new SessionTraceTracker();
 	for (const bad of [undefined, null, 42, "oops", [], {}]) {
-		expect(compaction.onCompaction(bad), `无效 compaction entry (${String(bad)}) 不应产出 trace`).toBeUndefined();
+		expect(compaction.onCompaction(bad), `invalid compaction entry (${String(bad)}) should not produce a trace`).toBeUndefined();
 	}
-	expect(plainTurn(compaction, 1_000).compression, "无效 compaction 后普通回合不得被标 postFoldTurn").toEqual({ kind: "none" });
+	expect(plainTurn(compaction, 1_000).compression, "after an invalid compaction an ordinary turn must not be marked postFoldTurn").toEqual({ kind: "none" });
 
 	const branch = new SessionTraceTracker();
 	for (const bad of [undefined, null, true, "oops", []]) {
-		expect(branch.onBranchSummary(bad), `无效 branch summary entry (${String(bad)}) 不应产出 trace`).toBeUndefined();
+		expect(branch.onBranchSummary(bad), `invalid branch summary entry (${String(bad)}) should not produce a trace`).toBeUndefined();
 	}
-	expect(plainTurn(branch, 1_000).compression, "无效 branch summary 后普通回合不得被标 postFoldTurn").toEqual({ kind: "none" });
+	expect(plainTurn(branch, 1_000).compression, "after an invalid branch summary an ordinary turn must not be marked postFoldTurn").toEqual({ kind: "none" });
 });
 
-it("rack/trace-extract pendingPostFold：合法压缩（含 usage<=0）仍让下一回合记账为 postFoldTurn", () => {
+it("rack/trace-extract pendingPostFold: a valid compaction (even with usage<=0) still makes the next turn record as postFoldTurn", () => {
 	const withUsage = new SessionTraceTracker();
-	const entry = { summary: "压缩摘要", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 0, totalTokens: 100 } };
-	expect(withUsage.onCompaction(entry, { now: 10 })?.kind, "合法 compaction 应产出 trace").toBe("compaction");
+	const entry = { summary: "compaction summary", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 0, totalTokens: 100 } };
+	expect(withUsage.onCompaction(entry, { now: 10 })?.kind, "a valid compaction should produce a trace").toBe("compaction");
 	const afterCompaction = plainTurn(withUsage, 1_000);
-	expect(afterCompaction.compression.postFoldTurn, "紧随合法压缩的下一回合应标 postFoldTurn").toBe(true);
+	expect(afterCompaction.compression.postFoldTurn, "the turn right after a valid compaction should be marked postFoldTurn").toBe(true);
 	// It only affects the immediately following turn and resets itself afterwards.
-	expect(plainTurn(withUsage, 2_000).compression.postFoldTurn, "postFoldTurn 只作用于紧邻一回合").toBeUndefined();
+	expect(plainTurn(withUsage, 2_000).compression.postFoldTurn, "postFoldTurn only affects the immediately following turn").toBeUndefined();
 
 	const zeroUsage = new SessionTraceTracker();
 	expect(
-		zeroUsage.onBranchSummary({ summary: "分支摘要", usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, totalTokens: 0 } }),
-		"usage<=0 的合法 branch summary 不产出 trace",
+		zeroUsage.onBranchSummary({ summary: "branch summary", usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, totalTokens: 0 } }),
+		"a valid branch summary with usage<=0 produces no trace",
 	).toBeUndefined();
-	expect(plainTurn(zeroUsage, 1_000).compression.postFoldTurn, "历史已改写的合法压缩仍要记账").toBe(true);
-	expect(plainTurn(zeroUsage, 2_000).compression.postFoldTurn, "记账仅一次").toBeUndefined();
+	expect(plainTurn(zeroUsage, 1_000).compression.postFoldTurn, "a valid compaction over rewritten history still records").toBe(true);
+	expect(plainTurn(zeroUsage, 2_000).compression.postFoldTurn, "it records only once").toBeUndefined();
 });
 
-it("rack/trace-extract 触发源锚点：旧中文与新英文双侧均命中", () => {
+it("rack/trace-extract trigger anchors: both the legacy Chinese and the new English sides match", () => {
 	const trigger = (content: string) => classifyTriggerFromMessages([{ role: "user", content }]);
 	const cases: Array<{ input: string; kind: string; label: string }> = [
-		{ input: "[from boss]\n新增任务 t-1", kind: "task_assign", label: "中文新增任务" },
-		{ input: "[from boss]\nNew task t-1", kind: "task_assign", label: "英文 New task" },
-		{ input: "[from boss]\n继续原任务 t-1", kind: "task_assign", label: "中文继续原任务" },
-		{ input: "[from boss]\nResume task t-1", kind: "task_assign", label: "英文 Resume task" },
-		{ input: "新增任务 t-1", kind: "task_assign", label: "顶格中文新增任务" },
-		{ input: "New task t-1", kind: "task_assign", label: "顶格英文 New task" },
-		{ input: "继续原任务 t-1", kind: "task_assign", label: "顶格中文继续原任务" },
-		{ input: "Resume task t-1", kind: "task_assign", label: "顶格英文 Resume task" },
-		{ input: "[steward 批量回执] 全部完成", kind: "receipt", label: "中文批量回执" },
-		{ input: "[steward batch receipt] all done", kind: "receipt", label: "英文 batch receipt" },
-		{ input: "[steward 等待到期] 已收集 1/2", kind: "wait_timeout", label: "中文等待到期" },
-		{ input: "[steward] 等待到期 已收集 1/2", kind: "wait_timeout", label: "中文方括号等待到期" },
-		{ input: "[steward wait timeout] collected 1/2", kind: "wait_timeout", label: "英文 wait timeout" },
-		{ input: "[steward] Wait timeout collected 1/2", kind: "wait_timeout", label: "英文方括号 Wait timeout" },
-		{ input: "[steward-handover h-1]\n交接", kind: "handover", label: "机器前缀 steward-handover" },
-		{ input: "[补任交接 · 原部长离任]\n回执", kind: "handover", label: "中文补任交接" },
-		{ input: "[Handover · original manager left]\n回执", kind: "handover", label: "英文 Handover" },
+		{ input: "[from boss]\n新增任务 t-1", kind: "task_assign", label: "Chinese new task" },
+		{ input: "[from boss]\nNew task t-1", kind: "task_assign", label: "English new task" },
+		{ input: "[from boss]\n继续原任务 t-1", kind: "task_assign", label: "Chinese resume task" },
+		{ input: "[from boss]\nResume task t-1", kind: "task_assign", label: "English resume task" },
+		{ input: "新增任务 t-1", kind: "task_assign", label: "top-level Chinese new task" },
+		{ input: "New task t-1", kind: "task_assign", label: "top-level English new task" },
+		{ input: "继续原任务 t-1", kind: "task_assign", label: "top-level Chinese resume task" },
+		{ input: "Resume task t-1", kind: "task_assign", label: "top-level English resume task" },
+		{ input: "[steward 批量回执] 全部完成", kind: "receipt", label: "Chinese batch receipt" },
+		{ input: "[steward batch receipt] all done", kind: "receipt", label: "English batch receipt" },
+		{ input: "[steward 等待到期] 已收集 1/2", kind: "wait_timeout", label: "Chinese wait timeout" },
+		{ input: "[steward] 等待到期 已收集 1/2", kind: "wait_timeout", label: "bracketed Chinese wait timeout" },
+		{ input: "[steward wait timeout] collected 1/2", kind: "wait_timeout", label: "English wait timeout" },
+		{ input: "[steward] Wait timeout collected 1/2", kind: "wait_timeout", label: "bracketed English wait timeout" },
+		{ input: "[steward-handover h-1]\n交接", kind: "handover", label: "machine prefix steward-handover" },
+		{ input: "[补任交接 · 原部长离任]\n回执", kind: "handover", label: "Chinese replacement handover" },
+		{ input: "[Handover · original manager left]\n回执", kind: "handover", label: "English handover" },
 	];
 	for (const item of cases) {
-		expect(trigger(item.input).kind, `${item.label} 应识别为 ${item.kind}`).toBe(item.kind);
+		expect(trigger(item.input).kind, `${item.label} should be recognized as ${item.kind}`).toBe(item.kind);
 	}
 });
