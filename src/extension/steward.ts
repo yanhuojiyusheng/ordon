@@ -61,18 +61,18 @@ import { StewardUI } from "../tui/ui.js";
 export const VERSION = "0.5.0";
 
 /**
- * 运行期告警落盘：复用全局崩溃日志的 `appendCrashLog`（自带 2 MiB 轮转、短锁互斥与异常隔离，
- * 由 `/steward logs` 查看/清理，`PI_STEWARD_CRASH_LOG` 可改路径或设 `none` 关闭）。
- * 每条带项目目录与团队名，summary/detail/异常栈全部先过 M13 脱敏；
- * 写盘失败只丢本条日志（返回 undefined，不抛），绝不打断恢复、回放与会话关闭。
+ * Runtime warning persistence: reuses the global crash log's `appendCrashLog` (with its 2 MiB rotation, short-lock mutex and exception isolation,
+ * view/clear it with `/steward logs`; `PI_STEWARD_CRASH_LOG` can change the path or be set to `none` to turn it off).
+ * Every entry carries the project directory and team name, and summary/detail/exception stacks all pass M13 redaction first;
+ * a write failure only drops this one entry (returns undefined, never throws) and never interrupts recovery, replay or session shutdown.
  */
 export function logRuntimeWarning(
 	paths: Pick<StewardPaths, "projectRoot" | "teamName">,
 	message: string,
 	extra: { detail?: string; error?: unknown; path?: string; maxBytes?: number } = {},
 ): string | undefined {
-	// 先脱敏再限长折行：先 clip 会把 URL 凭据截在 `@` 前、把 quoted 值截成裸片段，
-	// 脱敏正则再也认不出来，反而把凭据前缀留在日志里。
+	// Redact before trimming/wrapping: clipping first would cut URL credentials before the `@` and turn quoted values into bare fragments,
+	// so the redaction regexes no longer recognise them and the credential prefix stays in the log instead.
 	const detailParts: string[] = [];
 	if (extra.detail) detailParts.push(clipText(redactCommandSecrets(extra.detail), 8000));
 	if (extra.error !== undefined) detailParts.push(redactCommandSecrets(formatErrorDetail(extra.error)));
@@ -93,7 +93,7 @@ export function logRuntimeWarning(
 	);
 }
 
-/** `/steward` 的子命令白名单：首词命中才当子命令，否则整串当任务。 */
+/** `/steward` subcommand allowlist: only a first-word hit counts as a subcommand, otherwise the whole string is a task. */
 const SUBCOMMANDS = new Set([
 	"start",
 	"init",
@@ -124,14 +124,14 @@ const SUBCOMMANDS = new Set([
 	"help",
 ]);
 
-/** 草案期会改仓库的三类工具（shell 另走沙箱判定）。 */
+/** The three tool classes that can modify the repository during the draft period (shell goes through the sandbox check separately). */
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 
 /**
- * 空团队首建期严格白名单：仅放行只读调研、Steward 团队控制、`codemode`（内部子调用仍会重进 `tool_call`）
- * 以及上下文管理工具；任何未列明的外部/第三方工具（不论是否以 `mcp__` 命名，如 `apply_patch`、`github_push`）
- * 在首批成员入册前一律拦截。
+ * Strict allowlist for the first team build on an empty roster: only read-only investigation, Steward team control, `codemode` (its inner sub-calls still re-enter `tool_call`)
+ * and the context-management tools are let through; any unlisted external/third-party tool (whether or not it is named `mcp__…`, e.g. `apply_patch`, `github_push`)
+ * is blocked before the first members are on the roster.
  */
 const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"read",
@@ -164,31 +164,31 @@ const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"acp_rule",
 ]);
 
-/** `tool_call` 事件里我们用到的最小形状（pi 的输入是 mutable 的，钩子会就地改写命令）。 */
+/** The minimal shape we use from the `tool_call` event (pi's input is mutable, and the hook rewrites commands in place). */
 export interface ToolCallRecord {
 	toolName?: string;
-	/** pi 的 `ToolCallEvent.input`：**可变**，就地改就能改掉这次调用的参数。 */
+	/** pi's `ToolCallEvent.input`: **mutable** — an in-place rewrite changes this call's arguments. */
 	input?: Record<string, unknown>;
-	/** 老版本/测试桩用的别名，只在 `input` 缺失时兜底。 */
+	/** Alias used by older versions/test doubles, a fallback only when `input` is missing. */
 	args?: Record<string, unknown>;
 }
 
-/** 草案期门禁的判定输入；抽成参数是为了让单测能打到真钩子的同一段逻辑。 */
+/** Input to the draft-period gate; extracted as a parameter so unit tests hit the same logic as the real hook. */
 export interface DraftGateDeps {
-	/** 非空 = 现在处在草案期/取消后，要拦改文件。 */
+	/** Non-empty = currently in the draft period/after a cancel, so file writes must be blocked. */
 	blocked?: string;
-	/** 这条 shell 命令能不能跑（`runtime.shellGate()`）；undefined 表示没接运行时。 */
+	/** Whether this shell command may run (`runtime.shellGate()`); undefined means no runtime is wired. */
 	shellGate?: (command: string | undefined) => { allow: boolean; argv?: string[] };
 }
 
 /**
- * 空团队首建期的 `tool_call` 门禁：返回 `{ block: true, reason }` 就拦，返回 `undefined` 就放行。
+ * `tool_call` gate for the first team build on an empty roster: return `{ block: true, reason }` to block, `undefined` to let it through.
  *
- * 三种结局：
- * - `write` / `edit` → 拦（返回 block，模型看到原因后会先调 `hire` 组建团队）；
- * - `bash` / `powershell` → 交给 `shellGate()`：沙箱可用时把命令改写成沙箱版本（就地改
- *   `record.args.command`）再放行；沙箱不可用时只有白名单命令放行；
- * - 团队已入册（或尚无任务） → 不拦（零散自改由调用方按 `shouldWarnSelfEdit()` 记录）。
+ * Three outcomes:
+ * - `write` / `edit` → block (return block; once the model sees the reason it calls `hire` first to form the team);
+ * - `bash` / `powershell` → handed to `shellGate()`: when a sandbox is available the command is rewritten into its sandboxed form (in place on
+ *   `record.args.command`) and let through; when no sandbox is available only allowlisted commands pass;
+ * - team already on the roster (or there is no task yet) → not blocked (stray self-edits are recorded by the caller via `shouldWarnSelfEdit()`).
  */
 export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
 	if (!deps.blocked) return undefined;
@@ -200,8 +200,8 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 		const gate = deps.shellGate?.(command) ?? { allow: false };
 		if (gate.allow) {
 			if (gate.argv && args) {
-				// 改写参数：模型写的命令不变，只是套进沙箱里跑（每个 argv 都单独转义，
-				// 否则命令里的引号/空格会被外层 shell 再解释一遍）。
+				// Rewrite the arguments: the model's command is unchanged, it is only wrapped to run inside the sandbox (each argv is escaped separately,
+				// otherwise quotes/spaces in the command would be interpreted a second time by the outer shell).
 				args.command = shellJoin(gate.argv);
 			}
 			return undefined;
@@ -218,10 +218,10 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 }
 
 /**
- * 将 Boss 硬规则与人设注入 Pi 1.6 结构化系统提示词：
- * - 优先写入 `event.systemPromptOptions.sections["steward-boss"]`，避免返回 `{ systemPrompt }`
- *   触发 `forceSystemPrompt` 将全部结构化 section diff 折叠回 `messages[0]`；
- * - 仅在不含 `systemPromptOptions` 的旧宿主/测试桩上回退返回 `{ systemPrompt }`。
+ * Inject the Boss hard rules and persona into Pi 1.6's structured system prompt:
+ * - prefer writing into `event.systemPromptOptions.sections["steward-boss"]`, to avoid returning `{ systemPrompt }` and
+ *   triggering `forceSystemPrompt`, which folds the whole structured section diff back into `messages[0]`;
+ * - fall back to returning `{ systemPrompt }` only on old hosts/test doubles without `systemPromptOptions`.
  */
 export function applyBossSystemPrompt(
 	event: { systemPrompt?: string; systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> } },
@@ -229,8 +229,8 @@ export function applyBossSystemPrompt(
 ): { systemPrompt: string } | undefined {
 	const options = event.systemPromptOptions;
 	if (options && typeof options === "object") {
-		// 若前置第三方扩展已返回 `{ systemPrompt }` 置位了 `forceSystemPrompt`，
-		// Pi SDK 会完全忽略 `sections`；此时必须将 `<steward-boss>` 追加到 `forceSystemPrompt`，防止 Boss 硬规则被静默吞掉。
+		// If a preceding third-party extension already returned `{ systemPrompt }` and set `forceSystemPrompt`,
+		// the Pi SDK ignores `sections` entirely; then `<steward-boss>` must be appended to `forceSystemPrompt` so the Boss hard rules are not silently swallowed.
 		if (options.forceSystemPrompt !== undefined) {
 			const next = `${options.forceSystemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`;
 			options.forceSystemPrompt = next;
@@ -247,17 +247,17 @@ export function applyBossSystemPrompt(
 	};
 }
 
-/** `tool_call` 事件里那个可变的参数对象：pi 1.6 起叫 `input`，老桩子可能是 `args`。 */
+/** That mutable argument object in the `tool_call` event: called `input` since pi 1.6, older doubles may use `args`. */
 export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | undefined {
 	return record.input ?? record.args;
 }
 
 /**
- * `/steward` 的全部子命令（报告 M12 之后抽出来，便于单测直接调）。
+ * All subcommands of `/steward` (extracted after report M12 so unit tests can call them directly).
  *
- * 为什么不是写在 handler 里：`attach / delivery / switch` 这三条的毛病
- * （改写标题、只取一个字符、不认代号）都是「解析参数」的问题，必须能直接测。
- * 这里只依赖一个很窄的接口（runtime + ui + ctx），生产与单测共用同一份代码。
+ * Why not inside the handler: the flaws of `attach / delivery / switch` (rewriting the title, taking only one character, not recognising codenames)
+ * are all "argument parsing" problems, which must be testable directly.
+ * Here only a very narrow interface is depended on (runtime + ui + ctx), and production and unit tests share the same code.
  */
 export interface StewardCommandDeps {
 	runtime: {
@@ -299,7 +299,7 @@ export interface StewardCommandDeps {
 		resumeWork?(): Promise<ResumeResult>;
 		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string }>;
 		pendingApproval(): HireRequest | undefined;
-		// 部门：boss 建部/子部门、调动成员、换部长（部长必须已在岗）。
+		// Departments: boss creates departments/sub-departments, transfers members, replaces the manager (the manager must already be seated).
 		createDepartment(
 			name: string,
 			manager: string,
@@ -308,14 +308,14 @@ export interface StewardCommandDeps {
 		moveMembers?(department: string, members: string[]): Promise<{ ok: boolean; message: string; moved?: string[] }>;
 		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
 		departmentLines(): Array<{ name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean }>;
-		// 暂离与召回：解散部门返回归档路径，召回只校验在岗硬上限。
+		// Leave and recall: dissolving a department returns an archive path; recall only checks the seated hard cap.
 		suspendDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
 		recall(target: string, options?: { department?: boolean }): Promise<{ ok: boolean; message: string }>;
 		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
 		directMembers(): string[];
 		codenameOf(name: string): string;
 		stopAndWait(): Promise<void>;
-		// 并行写任务的隔离 checkout（list / show / merge / drop / prune）。
+		// Isolated checkouts for parallel write tasks (list / show / merge / drop / prune).
 		inFlightTasks?(): import("../workflow/task-history.js").InFlightTaskRecord[];
 		taskHistory?(): import("../workflow/task-history.js").TaskHistoryRecord[];
 		worktreeList(): Array<import("../workflow/worktree.js").WorktreeRecord>;
@@ -351,7 +351,7 @@ export interface StewardCommandDeps {
 	ui: { enter(task?: string): void; attach(): void; exit(): void; refresh(): void };
 	ctx: {
 		cwd: string;
-		/** TUI/RPC 为 true；print（`-p`）与 JSON 模式为 false，此时 `ui.notify` 是 no-op。 */
+		/** True for TUI/RPC; false for print (`-p`) and JSON mode, where `ui.notify` is a no-op. */
 		hasUI?: boolean;
 		ui: { notify(text: string, level: "info" | "warning" | "error"): void; confirm(title: string, message: string): Promise<boolean> };
 		sessionManager?: { getEntries?: () => readonly unknown[]; getSessionFile?: () => string | undefined; getSessionId?: () => string };
@@ -359,31 +359,31 @@ export interface StewardCommandDeps {
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
-	/** 暂停工作前取消 boss 侧等待定时器。 */
+	/** Cancel the boss-side wait timers before pausing work. */
 	onPause?(): void;
-	/** 打开终端全屏团队可视化视图（可指定初始进入任务窗口页签，成功打开返回 true）。 */
+	/** Open the terminal full-screen team visualisation view (optionally choosing the initial task-window tab; returns true when it opened). */
 	openView?(initialTab?: TasksTab): boolean | void;
-	/** 打开终端全屏成本分析窗口；非交互环境返回 false 以便回退纯文本报表。 */
+	/** Open the terminal full-screen cost analysis window; returns false in a non-interactive environment so it can fall back to the plain-text report. */
 	openCost?(tab?: CostTab): boolean;
-	/** 把计划状态记录到当前会话分支。 */
+	/** Record plan state onto the current session branch. */
 	writePlanEntry?(entry: PlanEntry): void;
-	/** 用户通过 `/steward` 子命令直接改写外部状态时通知 Boss 下轮立即重锚。 */
+	/** Notify the Boss to re-anchor immediately next turn when the user rewrites external state via a `/steward` subcommand. */
 	onExternalStateChange?(): void;
-	/** `/steward settings` 热更新配置后通知宿主同步前台 Boss 工具集与 UI 状态。 */
+	/** After `/steward settings` hot-updates the config, notify the host to sync the foreground Boss toolset and UI state. */
 	onConfigUpdated?(info: { codemodeChanged: boolean }): void;
-	/** 用户经 `/steward <任务>` 或 `/steward start <任务>` 显式下发任务时，排定下轮单次注入团队招募/编制评估指引。 */
+	/** When the user explicitly dispatches a task via `/steward <task>` or `/steward start <task>`, schedule a one-shot injection of the team-recruitment/headcount guidance for the next turn. */
 	queueTaskStaffing?(): void;
-	/** 返回当前会话激活的团队名（默认 `"default"`）。 */
+	/** Return the team name active in the current session (defaults to `"default"`). */
 	currentTeam?(): string;
-	/** 仅由用户命令触发的热切换团队（对 Boss 完全透明，自动暂停原团队运行中任务并重锚动态状态块）。 */
+	/** Hot team switching triggered only by a user command (fully transparent to the Boss; auto-pauses running tasks of the old team and re-anchors the dynamic state block). */
 	switchTeam?(teamName: string, options?: { skipPause?: boolean }): Promise<{ ok: boolean; message: string }>;
 }
 
 /**
- * 拆 `/steward` 的一句话。
+ * Split a one-line `/steward` input.
  *
- * - 首词命中子命令 → `{ sub, restText }`
- * - 否则整串当任务（`{ sub: "", task }`）
+ * - a first-word subcommand hit → `{ sub, restText }`
+ * - otherwise the whole string is a task (`{ sub: "", task }`)
  */
 export function parseStewardCommand(raw: string): { sub: string; rest: string[]; restText: string; task: string } {
 	const text = raw.trim();
@@ -395,12 +395,12 @@ export function parseStewardCommand(raw: string): { sub: string; rest: string[];
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
 }
 
-/** 当前语种：与 `commands.ts` 的 `langOf` 同口径，未配置即英文（`language ?? "en"`）。 */
+/** Current language: same convention as `commands.ts`'s `langOf`, unset means English (`language ?? "en"`). */
 export function currentLang(config: { language?: StewardLanguage } | undefined): StewardLanguage {
 	return config?.language === "zh" ? "zh" : "en";
 }
 
-/** 若整条 `/steward` 输入是在请求 `-h` / `--help` / `help`，返回应展示的帮助文本与级别。 */
+/** If the whole `/steward` input is asking for `-h` / `--help` / `help`, return the help text and level to show. */
 export function resolveCommandHelp(
 	raw: string,
 	lang: StewardLanguage = "en",
@@ -424,17 +424,17 @@ export function resolveCommandHelp(
 	return undefined;
 }
 
-/** 视图无法打开时的统一文案：由三个真实调用口按各自边界决定是否/如何提示。 */
+/** Shared wording for when a view cannot be opened: the three real call sites decide per their own boundaries whether/how to surface it. */
 const VIEW_UNAVAILABLE_MESSAGE: BilingualText = {
 	en: "The visual view needs an interactive terminal (drop -p)",
 	zh: "可视化视图需要交互终端（去掉 -p）",
 };
 
 /**
- * 报表类命令（`plan` / `cost`）的统一出口：TUI/RPC 走 `ui.notify`（RPC 会转成 JSON 协议通知）；
- * print（`-p`）与 JSON 模式 `hasUI === false`、`notify` 是 no-op，报表正文必须显式写 stderr。
- * Pi 在非交互模式已把扩展 stdout 重定向到 stderr（`core/output-guard.ts` 的 takeOverStdout），
- * 这里显式用 stderr 而不是 stdout：即使宿主没接管也绝不污染 JSON 事件流（stdout 只归宿主/机器读流）。
+ * Single exit for report-style commands (`plan` / `cost`): TUI/RPC goes through `ui.notify` (RPC turns it into a JSON protocol notification);
+ * print (`-p`) and JSON mode have `hasUI === false` and `notify` is a no-op, so the report body must be written to stderr explicitly.
+ * In non-interactive mode Pi has already redirected the extension's stdout to stderr (`core/output-guard.ts`'s takeOverStdout),
+ * so stderr is used explicitly rather than stdout here: even if the host does not take over, it never pollutes the JSON event stream (stdout belongs only to the host/machine-readable stream).
  */
 function notifyReport(
 	ctx: StewardCommandDeps["ctx"],
@@ -446,8 +446,8 @@ function notifyReport(
 }
 
 /**
- * 语言透传垫片：界面部在 `src/tui/**` 的新签名（`renderGoalTreePlain` / `hireApprovalDialog` 的 `language?`
- * 参数与 `ViewConfig.language`）尚未合入本部门分支，这里先按可选参扩展接线，合流后收口。
+ * Language pass-through shim: the UI department's new signatures in `src/tui/**` (`renderGoalTreePlain` / `hireApprovalDialog`'s `language?`
+ * parameter and `ViewConfig.language`) are not merged into this department branch yet, so wiring is added here behind optional params and tightened after the merge.
  */
 const renderGoalTreePlainWithLang = renderGoalTreePlain as unknown as (
 	rows: Parameters<typeof renderGoalTreePlain>[0],
@@ -472,8 +472,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 	const { sub, rest, restText, task } = parseStewardCommand(args);
 	switch (sub) {
 		case "attach": {
-			// 报告 M12：attach 是「挂上已有的界面」，不该顺手把任务标题清掉
-			// （以前它先 setTask(undefined)，attach 一下标题就没了）。
+			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
+			// (it used to call setTask(undefined) first, so one attach and the title was gone).
 			ui.attach();
 			ctx.ui.notify(
 				t(
@@ -486,7 +486,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "": {
 			if (!task.trim()) {
-				// 不带任务的 /steward 清空当前任务，attach 则保留。
+				// A /steward without a task clears the current task, while attach keeps it.
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
 				ui.attach();
@@ -499,8 +499,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				);
 				return;
 			}
-			// 整串当任务：进入模式并把这句话交给 boss（焦点先回到 boss，
-			// 否则任务会被送进上次 switch 的那个成员）。
+			// Whole string as a task: enter the mode and hand this sentence to the boss (focus goes back to the boss first,
+			// otherwise the task would be delivered to whichever member the last switch selected).
 			runtime.focusOn(undefined);
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
@@ -560,9 +560,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				ctx.ui.notify(hireUsage(lang), "warning");
 				return;
 			}
-			// 参数写错（例如部门名带空格被拆成别人的名字）要在招人之前就拦住：
-			// 抛给 runtime.hire 只会得到一句难读的 `invalid member name`，花名册已经脏了。
-			// usage 只有 commands.ts 里那一份常量，这里不重复写。
+			// Argument mistakes (e.g. a department name with a space split into someone else's name) must be blocked before hiring:
+			// throwing to runtime.hire only yields a hard-to-read `invalid member name`, and the roster is already dirty by then.
+			// The usage text only exists as that one constant in commands.ts, so it is not duplicated here.
 			let inputs: ReturnType<typeof parseHireArgs>;
 			try {
 				inputs = parseHireArgs(rest);
@@ -576,7 +576,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "delivery": {
-			// 让用户能当场切换「回执是插进当前回合还是排队」。写进 config.json，重启也有效。
+			// Let the user switch on the spot between "receipts are inserted into the current turn" and "queued". Written to config.json so it survives a restart.
 			const want = restText.trim();
 			handleDeliveryCommand(want, deps);
 			return;
@@ -602,7 +602,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (opened === true) {
 				return;
 			}
-			// 保留原有提示边界：视图拒绝时只在有通知能力处补一条 warning，print 仍只落计划正文。
+			// Keep the original prompt boundary: on a view refusal add one warning only where notifications are available, while print still carries only the plan body.
 			if (opened === false) ctx.ui.notify(pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? t("No active execution plan.", "当前没有活跃的执行计划。");
 			notifyReport(ctx, text, "info");
@@ -732,7 +732,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "fire": {
-			// 未知开关不能静默丢弃：`fire --force` 会让人以为「强制离职」已生效，实际只做了普通暂离。
+			// Unknown switches must not be dropped silently: `fire --force` would look like "forced departure" took effect when only an ordinary leave happened.
 			const flags = rest.filter((tok) => tok.startsWith("--"));
 			if (flags.length > 0) {
 				ctx.ui.notify(
@@ -758,7 +758,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notifyReport(ctx, t("The current environment does not support the visual view", "当前环境不支持可视化视图"), "warning");
 				return;
 			}
-			// print/无 UI 宿主的 notify 是 no-op，失败回执必须走 notifyReport 落 stderr；成功则不多提示。
+			// notify is a no-op for print/hosts without UI, so failed receipts must go through notifyReport to stderr; on success nothing extra is printed.
 			if (deps.openView() === false) {
 				notifyReport(ctx, pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
@@ -782,7 +782,7 @@ const reloadState = globalThis as typeof globalThis & {
 		plan: PlanEntry;
 		viewOpen?: boolean;
 		bossTiming?: { totalActiveMs: number; lastEventAt: number; priorRunMs: number };
-		/** 关闸时还没投出的 boss follow-up 原始条目。 */
+		/** Boss follow-up entries not yet delivered when the gate closed. */
 		bossBuffer?: QueuedFollowUp[];
 	};
 };
@@ -790,25 +790,25 @@ const reloadState = globalThis as typeof globalThis & {
 const inRackState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
 
 export default function (pi: ExtensionAPI) {
-	// rack 子进程加载用户全局扩展时跳过 pi-steward 自身，防止递归嵌套加载。
+	// Skip pi-steward itself when the rack child process loads the user's global extensions, to prevent recursive nested loading.
 	if (inRackState.__piStewardInRack === true || process.env.PI_STEWARD_IN_RACK === "1") return;
 	let runtime: StewardRuntime | undefined;
 	let runtimeSessionId: string | undefined;
-	/** 当前会话绑定的团队名（支持同项目多终端各自跑不同团队，仅由用户命令切换）。 */
+	/** Team name bound to the current session (multiple terminals of one project can each run a different team; switched only by a user command). */
 	let activeTeamName: string | undefined;
 	let activeTeamCwd: string | undefined;
 	let ui: StewardUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 
 	/**
-	 * 当前语种：跟随 `runtime.config.language`（未配置/未初始化时按 `"en"`）。
-	 * A 类（模型可见文案）一律英文单语、不走这里；B 类（人类可见）经 `t()` 取 `{en, zh}`。
+	 * Current language: follows `runtime.config.language` (`"en"` when unset/uninitialised).
+	 * Class A (model-visible text) is always English only and never goes through here; class B (human-visible) goes through `t()`, which returns `{en, zh}`.
 	 */
 	const lang = (): StewardLanguage => currentLang(runtime?.config);
 	const t = (en: string, zh: string): string => pickLang(lang(), { en, zh });
 	/**
-	 * 命令 handler 的语种：`/steward -h` 在 runtime 建立前就要回帮助，
-	 * 故有 runtime 时直取 `runtime.config`，否则读盘取语种，读不到按 `en` 兜底。
+	 * Language for command handlers: `/steward -h` must answer help before the runtime exists,
+	 * so use `runtime.config` when a runtime exists, otherwise read the language from disk and fall back to `en` when it cannot be read.
 	 */
 	const langForHelp = (helpCtx: ExtensionContext): StewardLanguage => {
 		if (runtime) return currentLang(runtime.config);
@@ -832,9 +832,9 @@ export default function (pi: ExtensionAPI) {
 		return activeTeamName;
 	};
 	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
-	/** boss 本轮是否发出了尚未收回的 talk（允许同轮紧接 wait，避免成员尚未上报 agent_start 的竞态）。 */
+	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
-	/** 用户刚通过 `/steward <任务>` 或 `/steward start <任务>` 下发任务，待下轮 `before_agent_start` 单次注入建制指引。 */
+	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
 	let pendingTaskStaffing = false;
 	let activatedBossCodemode = false;
 	const viewFeed = new ViewFeed();
@@ -844,7 +844,7 @@ export default function (pi: ExtensionAPI) {
 	let unregisterCostDialogGuard: (() => void) | undefined;
 	const bossTrace = new SessionTraceTracker();
 	let bossTraceSessionKey: string | undefined;
-	/** 追踪锁超预算丢弃的告警节流：累计计数变化时才提示，且最多 30s 一次，避免刷屏。 */
+	/** Throttle for "trace lock over budget, record dropped" warnings: prompt only when the cumulative count changes, at most once per 30s, to avoid flooding. */
 	let seenTraceAppendTimeouts = 0;
 	let lastTraceTimeoutNoticeAt = 0;
 
@@ -861,8 +861,8 @@ export default function (pi: ExtensionAPI) {
 			viewFeed.poke();
 			return;
 		}
-		// 锁被长时间占用导致本次记录被丢弃：计数已累计在 tokenTraceLockStats()，这里再加节流告警，
-		// 让「追踪静默缺记录」在宿主界面可见，而不是只在 cost 视图里少一行。
+		// The lock was held too long and this record was dropped: the count is already accumulated in tokenTraceLockStats(), and this adds a throttled warning
+		// so "traces silently missing records" is visible in the host UI instead of just one missing line in the cost view.
 		const { appendTimeouts } = tokenTraceLockStats();
 		if (appendTimeouts <= seenTraceAppendTimeouts) return;
 		seenTraceAppendTimeouts = appendTimeouts;
@@ -910,7 +910,7 @@ export default function (pi: ExtensionAPI) {
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
 		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.(), target?.modelRegistry);
-		// 缺 ID 时只回退展示：拿上一次的 runtimeSessionId 冒充当前会话，会把别的会话的用量记到它名下。
+		// When the ID is missing, only fall back for display: faking the current session with the previous runtimeSessionId would record another session's usage under it.
 		const sid = liveSessionId(target);
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
 	};
@@ -942,8 +942,8 @@ export default function (pi: ExtensionAPI) {
 
 	const ensureCost = (): CostOverlayController => {
 		if (!costController) {
-			// `CostHostBridge.getLanguage?()` 的可选签名正由界面部在 `src/tui/cost/controller.ts:21-26` 补齐，
-			// 本分支基线尚未含该字段：先用交类型承接接线，控制器侧落地后无需返工，缺省仍由它 "en" 兜底。
+			// The optional `CostHostBridge.getLanguage?()` signature is being added by the UI department at `src/tui/cost/controller.ts:21-26`;
+			// this branch's baseline does not have that field yet: wire it with an intersection type so no rework is needed once the controller lands, and it still falls back to "en" by default.
 			const bridge: CostHostBridge & { getLanguage: () => StewardLanguage } = {
 				getCtx: () => lastCtx,
 				getSnapshotInput: () => {
@@ -971,7 +971,7 @@ export default function (pi: ExtensionAPI) {
 		return costController;
 	};
 
-	/** 进入 steward 模式且配置允许时为前台 boss 激活 codemode；退出或关闭时恢复原激活集合。 */
+	/** Activate codemode for the foreground boss when entering steward mode and the config allows it; restore the previous active set on exit or shutdown. */
 	const syncBossCodemode = (wantActive: boolean): void => {
 		try {
 			const active = pi.getActiveTools?.();
@@ -990,7 +990,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		} catch {
-			// 测试桩可能未完整实现 getAllTools/setActiveTools。
+			// Test doubles may not fully implement getAllTools/setActiveTools.
 		}
 	};
 
@@ -999,7 +999,7 @@ export default function (pi: ExtensionAPI) {
 			syncBossCodemode(inMode && active.config.codemode !== false);
 		});
 
-	/** 释放旧实例引用并恢复界面。旧实例停机由调用方在 detach 返回后收尾（含其失败诊断）。 */
+	/** Release the old instance's references and restore the UI. Stopping the old instance is wrapped up by the caller after detach returns (including its failure diagnostics). */
 	const detachRuntime = (): StewardRuntime | undefined => {
 		const previous = runtime;
 		const previousSessionId = runtimeSessionId;
@@ -1010,7 +1010,7 @@ export default function (pi: ExtensionAPI) {
 		const previousView = viewController;
 		const previousCost = costController;
 		const previousUi = ui;
-		// 先释放引用再拆界面：界面清理抛错时后续交接绝不能命中旧实例（否则会错绑身份、跳过停机）。
+		// Release references before tearing down the UI: if UI cleanup throws, later handoff must never hit the old instance (otherwise it would bind the wrong identity and skip shutdown).
 		viewController = undefined;
 		costController = undefined;
 		ui = undefined;
@@ -1020,8 +1020,8 @@ export default function (pi: ExtensionAPI) {
 		unregisterDialogGuard = undefined;
 		unregisterCostDialogGuard?.();
 		unregisterCostDialogGuard = undefined;
-		// 本函数只做两步：释放引用、拆界面。界面拆除失败只影响显示，留一条独立诊断后照常返回
-		// previous；停机由调用方接着做（成功与否由调用方的诊断决定），绝不能在这里预告。
+		// This function does only two things: release references, tear down the UI. A UI teardown failure only affects display, so leave an independent diagnostic and return
+		// previous as usual; shutdown is done by the caller next (its success or failure is judged by the caller's diagnostics), and must never be announced here.
 		const uiFailures: unknown[] = [];
 		try {
 			previousView?.close();
@@ -1072,7 +1072,7 @@ export default function (pi: ExtensionAPI) {
 			const level = pi.getThinkingLevel?.();
 			if (isThinkingLevel(level)) thinkingLevel = level;
 		} catch {
-			// 测试桩可能未提供 getThinkingLevel。
+			// Test doubles may not provide getThinkingLevel.
 		}
 		return {
 			...(model ? { model } : {}),
@@ -1084,7 +1084,7 @@ export default function (pi: ExtensionAPI) {
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
-			// 构造期就可能发告警（账本读坏等）：路径必须提前备好，不能等 runtime 赋值。
+			// Warnings may fire during construction (e.g. a corrupt ledger): paths must be prepared ahead of time, not only once runtime is assigned.
 			const warnPaths = stewardPaths(ctx.cwd, teamName);
 			runtime = new StewardRuntime({
 				cwd: ctx.cwd,
@@ -1094,13 +1094,13 @@ export default function (pi: ExtensionAPI) {
 				requestHireApproval: (request, signal) =>
 					hireApprovalDialogWithLang(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
-					// 以 role:"user" 落进 boss 会话，而不是自造一条 custom 消息——boss 下一轮就能接着干活。
-					// sendUserMessage 是同步投递；会话已换掉时它自己会抛，这里兜住异常即可。
+					// Land in the boss session as role:"user" instead of inventing a custom message — the boss can keep working next turn.
+					// sendUserMessage delivers synchronously and throws by itself when the session has been swapped; catching the exception here is enough.
 					try {
-						// steer = 立即插进当前回合；queue/auto 默认等本轮结束再给（紧急情况由运行时切 steer）。
+						// steer = insert into the current turn immediately; queue/auto wait for this turn to end by default (the runtime switches to steer for urgent cases).
 						pi.sendUserMessage(text, { deliverAs: delivery === "steer" ? "steer" : "followUp" });
 					} catch {
-						// 没有收件人（会话已关闭/切换）：不假装投出——运行时据此把这条退回缓冲，等下次能投时再试。
+						// No recipient (session closed/switched): do not pretend it was delivered — the runtime puts it back into the buffer accordingly and retries when delivery is possible.
 						return false;
 					}
 					return true;
@@ -1123,7 +1123,7 @@ export default function (pi: ExtensionAPI) {
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
-			// 全局配置读失败时继续启动，记录一次降级告警。
+			// Keep starting when reading the global config fails, and record one degraded warning.
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
 				const notice = t(
@@ -1180,18 +1180,18 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 			} catch {
-				// 暂停异常不阻断切团队，下面停机兜底收尾。
+				// A pause exception does not block the team switch; the shutdown below wraps it up as a fallback.
 			}
 		}
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
-		// 切换团队前持久化尚未投出的 boss 缓冲回执，切回原团队时自动恢复重放。
+		// Persist undelivered boss buffered receipts before switching teams, so they are restored and replayed automatically when switching back.
 		runtime?.persistBossBuffer();
 		const previous = detachRuntime();
 		try {
 			await previous?.stopAndWait();
 		} catch (error) {
-			// 停机超时不阻断切团队，但要留一条带上下文的告警，便于事后定位卡在哪个旧实例。
+			// A shutdown timeout does not block the team switch, but leave a warning with context so a stuck old instance can be located afterwards.
 			if (previous) {
 				logRuntimeWarning(
 					previous.paths,
@@ -1223,7 +1223,7 @@ export default function (pi: ExtensionAPI) {
 			try {
 				nextRuntime.flushReplayedBoss();
 			} catch {
-				// 切队后投递失败留在重放队列等待下次机会。
+				// A delivery failure after the switch stays in the replay queue awaiting the next chance.
 			}
 		});
 		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks()
@@ -1267,9 +1267,9 @@ export default function (pi: ExtensionAPI) {
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
 		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
-			// 摘实例会把 runtimeSessionId/cwd 清空：上下文与旧实例都必须先快照。
-			// detachRuntime 已把界面清理异常收口成独立诊断（不再外抛）；这里 catch 的是旧实例
-			// `stopAndWait()` 拒绝（rack 未确认退出），两类失败各自留报告、互不吞并。
+			// Detaching the instance clears runtimeSessionId/cwd: both the context and the old instance must be snapshotted first.
+			// detachRuntime already folds UI-cleanup exceptions into an independent diagnostic (no longer rethrows); what is caught here is the old instance's
+			// `stopAndWait()` rejection (rack did not confirm exit) — the two failures each keep their own report and never swallow each other.
 			const staleSessionId = runtimeSessionId;
 			const staleCwd = runtime.cwd;
 			const stale = runtime;
@@ -1277,7 +1277,7 @@ export default function (pi: ExtensionAPI) {
 				detachRuntime();
 				await stale?.stopAndWait();
 			} catch (error) {
-				// 摘离界面已由 detachRuntime 单独收口；这里只剩停机未确认退出。
+				// UI detachment is already handled separately by detachRuntime; only the unconfirmed shutdown remains here.
 				if (stale) {
 					logRuntimeWarning(stale.paths, t("Failed to clean up the old runtime on session/cwd switch; handoff continues.", "切换会话或目录时清理旧运行实例失败，已继续会话交接。"), {
 						detail: t(`Old session: ${staleSessionId ?? "(not recorded)"}; new session: ${sessionId ?? "(not recorded)"}; old cwd: ${staleCwd ?? "(not recorded)"}`, `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`),
@@ -1291,14 +1291,14 @@ export default function (pi: ExtensionAPI) {
 			activeTeamCwd = undefined;
 		}
 		lastCtx = ctx;
-		// 命中判定必须排在摘走之前：不匹配的前台（另一会话 / 另一 cwd）只要 `session_start` 就会把整包
-		// handoff 喝掉，原会话回来时已无东西可拿（在途任务快照与 boss 待投缓冲一起永久丢失）。
-		// 所以错配一律**原样保留**，等真正的主人回来；只有「同 cwd + 同 sessionId」这一种命中才消费。
+		// The hit test must come before detaching: any non-matching foreground (another session / another cwd) would swallow the whole
+		// handoff package on `session_start`, and when the original session returns there is nothing left to take (in-flight task snapshots and the boss's pending buffer lost for good).
+		// So a mismatch is always **preserved as-is**, awaiting its real owner; only "same cwd + same sessionId" consumes it.
 		//
-		// 为什么不会双投：`const handoff` → 判定 → `delete` → 下面整段回灌之间没有任何 `await`（临界区
-		// 之外的 `await detachRuntime()` 在上方已结算），而 JS 是单线程的，第二个 start 恢复执行时读到的
-		// 必然是 `undefined`，落进 else 分支。这里刻意不用 `withStateLock`（`src/project/lock.ts:41`）：它是
-		// 跨进程文件锁，包在中间反而引入新的 await 缝隙，正是要避免的东西。
+		// Why it cannot deliver twice: there is no `await` between `const handoff` → the check → `delete` → the whole backfill below (the
+		// `await detachRuntime()` outside the critical section has already settled above), and JS is single-threaded, so a second start resuming reads
+		// `undefined` necessarily and lands in the else branch. `withStateLock` is deliberately not used here (`src/project/lock.ts:41`): it is a
+		// cross-process file lock, and wrapping it in the middle introduces exactly the new await gap that must be avoided.
 		const handoff = reloadState.__piStewardReload;
 		if (
 			event?.reason === "reload" &&
@@ -1318,8 +1318,8 @@ export default function (pi: ExtensionAPI) {
 				if (handoff.focus) active.focusOn(handoff.focus);
 				ui.attach();
 			}
-			// 若 reload 前团队处于显式暂停态（pause-state.json 已恢复），绝不擅自自动续跑任务。
-			// 账本损坏时恢复只能降级：告警后继续回灌 boss 缓冲，别让一条坏账本把整轮 reload 打断。
+			// If the team was explicitly paused before reload (pause-state.json restored), never auto-resume tasks on our own.
+			// When the ledger is corrupt, recovery can only degrade: warn and still backfill the boss buffer, so one bad ledger does not interrupt the whole reload.
 			if (!active.isPaused) {
 				try {
 					active.resumeTasks(handoff.tasks);
@@ -1329,31 +1329,31 @@ export default function (pi: ExtensionAPI) {
 					if (ctx.hasUI) ctx.ui.notify(notice, "warning");
 				}
 			}
-			// 回灌必须在 resumeTasks 之后：先恢复任务才决定要不要再补回执，否则回执可能在任务真正恢复前就投给 boss。
+			// The backfill must come after resumeTasks: restore tasks first to decide whether receipts need topping up, otherwise a receipt may reach the boss before the task really resumes.
 			active.restoreBossBuffer(handoff.bossBuffer ?? []);
-			// reload 之后不会再有任何外部事件来触发结算，重放只能由扩展自己排一次：
-			// `queueMicrotask` 排在本轮钩子（含 resumeTasks 的回执写入）之后，不依赖外部再发
-			// 消息，也不用 `setTimeout` 那种不确定延迟（后者还会拖住单测进程）。
+			// After reload no external event will come to trigger settlement, so the replay must be scheduled once by the extension itself:
+			// `queueMicrotask` schedules it after this turn's hooks (including resumeTasks' receipt writes), depending on no further external
+			// message and without `setTimeout`'s nondeterministic delay (the latter would also hold the unit-test process).
 			queueMicrotask(() => {
 				try {
 					active.flushReplayedBoss();
 				} catch {
-					// 会话正被拆掉时投递失败属正常，条目仍在重放队列里等下一次机会。
+					// A delivery failure while the session is being torn down is normal; the entry stays in the replay queue for the next chance.
 				}
 			});
 			if (handoff.bossTiming) {
 				viewFeed.hydrateBossTiming(handoff.bossTiming);
 			}
 			if (handoff.viewOpen && ctx.hasUI) {
-				// reload 恢复旧提醒：仍用 notify（不在 print 落 stderr），失败时每次仅一条 warning。
+				// Reload restores the old reminder: still uses notify (not stderr in print), and on failure emits one warning at a time.
 				if (ensureView().open(ctx) === false) ctx.ui.notify(pickLang(lang(), VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
 		} else {
 			restoreSessionPlan(ctx);
-			// 冷重启且没有 PlanEntry 时，若磁盘存在未解除的 pause-state.json 或未投出的 boss-buffer.json，
-			// 仍必须初始化 runtime，确保恢复暂停提示、重放缓冲回执以及响应裸「继续」。
+			// On a cold restart without a PlanEntry, if an unreleased pause-state.json or an undelivered boss-buffer.json exists on disk,
+			// the runtime must still be initialised, to restore the pause prompt, replay buffered receipts and answer a bare "continue".
 			const coldPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
-			// 会话归属的停机缓冲（非 reload 退出时按原会话落盘）也要能触发冷启动，否则原会话回来时无人接住。
+			// The session-bound shutdown buffer (written per original session on a non-reload exit) must also trigger a cold start, otherwise nobody picks it up when the original session returns.
 			const coldOwnerBuffer = sessionId ? bossBufferOwnerFile(coldPaths, sessionId) : undefined;
 			if (
 				!runtime &&
@@ -1382,7 +1382,7 @@ export default function (pi: ExtensionAPI) {
 				try {
 					active.flushReplayedBoss();
 				} catch {
-					// 投递失败留在重放队列等待下次机会。
+					// A delivery failure stays in the replay queue awaiting the next chance.
 				}
 			});
 		}
@@ -1393,22 +1393,22 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// boss 有全部的权限（用户才是唯一权威），但「亲自动手」必须分两种情况：
-	// - 草案期（还没拿到用户确认）→ **硬拦写文件**：计划都没点头就改仓库，等于跳过了「先调研再计划」；
-	//   但调研本身走 bash（git log / rg / pnpm typecheck），那些只读命令要放行；
-	// - 计划已确认 → boss 可以亲自执行步骤，属于正常分工。
-	// 没人有权限的第三种：cancelled（用户取消了）同样拦写。
+	// The boss has every permission (the user is the only authority), but "acting personally" must be split into two cases:
+	// - draft period (no user confirmation yet) → **hard-block file writes**: modifying the repository before the plan is approved skips "investigate before planning";
+	//   but investigation itself goes through bash (git log / rg / pnpm typecheck), and those read-only commands must be let through;
+	// - plan confirmed → the boss may execute the steps personally, which is normal division of labour.
+	// The third case where nobody has permission: cancelled (the user cancelled) also blocks writes.
 	pi.on("tool_call", async (event) => {
 		if (!ui?.inMode) return;
-		// 不给 `as` 留口子：pi 哪天把 `input` 改名，这里直接编译不过（审计抓到过一次）。
+		// Leave no loophole with `as`: if pi ever renames `input`, this will simply fail to compile (the audit caught this once).
 		const record: ToolCallRecord = event;
 		const name = record.toolName ?? "";
-		// 空团队首建期：采用严格白名单，硬拦写文件与所有非白名单第三方/MCP 工具，只读 shell 套沙箱放行；
-		// 判定逻辑在 `draftToolGate()`（导出给单测，免得钩子本身没人测）。
+		// First team build on an empty roster: a strict allowlist hard-blocks file writes and every non-allowlisted third-party/MCP tool, while read-only shell runs inside a sandbox;
+		// the verdict logic lives in `draftToolGate()` (exported for unit tests, so the hook itself is not left untested).
 		const blocked = runtime?.blockedFromEditing();
 		if (blocked) {
-			// 沙箱只对 bash 有意义（`bwrap … -- sh -c`）：powershell 在 Windows 上，
-			// 那边既没 bwrap 也不能套 posix shell，所以只走白名单那一档。
+			// A sandbox is only meaningful for bash (`bwrap … -- sh -c`): powershell runs on Windows,
+			// which has neither bwrap nor a posix shell, so only the allowlist tier applies there.
 			const gate = draftToolGate(record, {
 				blocked,
 				shellGate: (command) => runtime?.shellGate(command, name === "bash" && runtime.sandboxed) ?? { allow: false },
@@ -1424,7 +1424,7 @@ export default function (pi: ExtensionAPI) {
 				: typeof fileArgs?.file_path === "string"
 					? fileArgs.file_path
 					: undefined;
-		// 记录没有已确认计划时发生的零散修改，供 boss 的运行状态使用。
+		// Record stray edits that happened without a confirmed plan, for the boss's run state.
 		if (runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
 		return undefined;
 	});
@@ -1444,23 +1444,23 @@ export default function (pi: ExtensionAPI) {
 			},
 			viewOpen: Boolean(viewController?.isOpen),
 			bossTiming,
-			// 缓冲里还没投出的 follow-up：取走并置空（不 flush），同会话重建时按原条目回灌，
-			// 这样「关闸后 boss 的缓冲」不会随 runtime 一起蒸发。
+			// Follow-ups not yet delivered in the buffer: take them out and clear (no flush), and backfill by original entry when the same session is rebuilt,
+			// so "the boss's buffer after the gate closes" does not evaporate with the runtime.
 			bossBuffer: runtime.takeBossBuffer(),
 		} : undefined;
-		// 非 reload 退出（如进程关闭）同样将未投出的 boss 缓冲落盘至本团队目录，避免重启丢失。
+		// A non-reload exit (e.g. process shutdown) likewise writes the undelivered boss buffer to this team's directory, so it survives a restart.
 		if (runtime && !handoff) {
 			runtime.persistBossBuffer();
 		}
 		const previous = detachRuntime();
 		lastCtx = undefined;
-		// handoff 先落盘再停机：`stopAndWait()` 在 rack 4s 未确认退出时会 reject，
-		// 放在后面会让整包快照（在途任务、暂停计划、boss 待投缓冲）随 reload 一起丢掉。
+		// Write the handoff to disk before shutting down: `stopAndWait()` rejects when rack does not confirm exit within 4s,
+		// and doing it after would lose the whole snapshot (in-flight tasks, paused plans, boss pending buffer) with the reload.
 		if (handoff) reloadState.__piStewardReload = handoff;
 		try {
 			await previous?.stopAndWait();
 		} catch (error) {
-			// 同上：停机未确认退出只影响进程回收，不该阻断会话关闭与 reload；但不能静默失声。
+			// Same as above: an unconfirmed shutdown only affects process reclamation and must not block session close/reload; but it must not be silent either.
 			if (previous) {
 				logRuntimeWarning(previous.paths, t("Runtime failed to stop; session close and reload continue.", "运行实例停机失败，会话关闭与 reload 继续。"), {
 					detail: t(`Close reason: ${event?.reason ?? "unknown"}; session: ${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(not recorded)"}`, `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`),
@@ -1472,7 +1472,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("steward", {
 		description:
-			// 注册期没有 runtime 可读语种（命令描述是静态字符串）：英中并列，zh 逐字保留，明细语种以 `/steward -h` 为准。
+			// At registration time there is no runtime to read the language from (command descriptions are static strings): English and Chinese are juxtaposed, zh kept verbatim, and `/steward -h` is the authority for detailed language.
 			"Enter steward mode / manage teams (-h for full usage): start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help; any other text is taken as the task" +
 			" · 进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
 		handler: async (args, ctx) => {
@@ -1535,8 +1535,8 @@ export default function (pi: ExtensionAPI) {
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
-				// bossState 不在工具执行期内提前切 "waiting"（回合尚未结算，提前切换易被误判成 orphan 空等），
-				// 统一由下方 agent_settled 在回合真正结算后再切 "waiting"。
+				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
+				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
@@ -1547,8 +1547,8 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait,
 	);
 
-	// 进入 steward 模式后，通过 Pi 1.6 结构化 section 注入 boss 控制提示词；退出即随 diff 移除。
-	// 若用户刚通过 `/steward <任务>` 显式下发任务，则在当轮以隐藏 custom 消息单次注入招募/编制评估指引（不扰动系统提示词缓存）。
+	// After entering steward mode, the boss control prompt is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
+	// If the user has just explicitly dispatched a task via `/steward <task>`, inject the recruitment/headcount guidance once in that turn as a hidden custom message (without disturbing the system prompt cache).
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		bossAwaitingReply = false;
@@ -1580,16 +1580,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	/**
-	 * 隐藏状态块（仿 pi-goal-x 的 one block / one position）。
+	 * Hidden state block (modelled on pi-goal-x's one block / one position).
 	 *
-	 * 块在首次锚定于历史尾部后保持原地冻结，跨轮继续复用以保住 GPT/OpenAI 前缀缓存；
-	 * 强一致 scope（首建切换/审批/卡死告警）与外部 `/steward` 命令（`requestReanchor`）立刻重锚，
-	 * 弱一致 lazyScope（Boss 自身工具引发的编制/黑板/根单/暂停/结单收尾变更）在显式压缩、TTL 过期、
-	 * 历史改写（`session_compact` / `session_tree`）或首次漂移后满 33 轮时搭便车/兜底重锚。
+	 * After first anchoring at the history tail, the block freezes in place and is reused across turns to preserve the GPT/OpenAI prefix cache;
+	 * strongly consistent scope (first-build switch/approval/stall warnings) and external `/steward` commands (`requestReanchor`) re-anchor immediately,
+	 * while weakly consistent lazyScope (headcount/board/root-task/pause/closure wrap-up changes caused by the Boss's own tools) re-anchors piggybacked/fallback after explicit compaction, TTL expiry,
+	 * history rewrites (`session_compact` / `session_tree`) or reaching 33 turns after the first drift.
 	 */
 	const live = new LiveContext();
 	const sessionKey = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
-		// 没有 session id 时退化成单键：块照样正确，只是重锚更频繁。
+		// With no session id it degrades to a single key: the block is still correct, only re-anchored more often.
 		try {
 			return ctx.sessionManager?.getSessionId?.() ?? "unidentified";
 		} catch {
@@ -1614,13 +1614,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	/**
-	 * 焦点是成员时，用户的话直接投给那个人，不进 boss 会话。
+	 * When the focus is a member, the user's words go straight to that person and never enter the boss session.
 	 *
-	 * `{ action: "handled" }` 会把这条输入从 pi 的默认流程里摘掉——不摘的话它同时
-	 * 触发 boss 一轮，用户会看到「同一句话被两个人回答」。
+	 * `{ action: "handled" }` removes this input from pi's default flow — without it, it would also
+	 * trigger a boss turn and the user would see "the same sentence answered by two people".
 	 */
 	pi.on("input", async (event, ctx) => {
-		// 回执和报告来自扩展，直接交给 boss，避免触发恢复或被转发给聚焦成员。
+		// Receipts and reports come from the extension and go straight to the boss, avoiding triggering recovery or being forwarded to the focused member.
 		if (event.source !== "interactive" && event.source !== "rpc") return;
 		if (event.text.trim() === "继续") {
 			const sessionId = savedSessionId(ctx);
@@ -1639,7 +1639,7 @@ export default function (pi: ExtensionAPI) {
 					const active = ensureRuntime(ctx);
 					if (!ui?.inMode) restoreSessionPlan(ctx);
 					let resumedCount = 0;
-					// 只剩待重试的成员/任务时 `isPaused` 已是 false，但裸「继续」仍必须走 resumeWork。
+					// With only members/tasks awaiting retry, `isPaused` is already false, but a bare "continue" must still go through resumeWork.
 					const pausedNow = active.isPaused || active.hasPausedTasks();
 					if (pausedNow) {
 						const res = await active.resumeWork();
@@ -1659,11 +1659,11 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
-		// 聚焦成员只重定向交互编辑器的输入。
+		// A focused member only redirects input from the interactive editor.
 		if (event.source !== "interactive" || !ui?.inMode) return;
 		const focus = runtime?.focus;
 		if (!focus) {
-			// Pi 先执行扩展命令，剩下的 / 输入在此钩子之后展开技能和提示词模板。
+			// Pi runs extension commands first, and remaining / input expands skills and prompt templates after this hook.
 			if (event.text.startsWith("/")) return;
 			viewFeed.pushMessage({
 				from: "user",
@@ -1675,7 +1675,7 @@ export default function (pi: ExtensionAPI) {
 			});
 			return { action: "transform", text: messageFrom("user", event.text) };
 		}
-		// 聚焦成员已不可用时，让这句话回到 boss。
+		// When the focused member is no longer available, send this sentence back to the boss.
 		if (runtime && !runtime.canTakeUserInput()) {
 			void (async () => {
 				try {
@@ -1698,7 +1698,7 @@ export default function (pi: ExtensionAPI) {
 		return { action: "handled" as const };
 	});
 
-	// 面板数据要新鲜，但顶层不能开定时器（扩展工厂阶段禁止启动后台资源）。
+	// Panel data must be fresh, but no timers may be started at the top level (background resources are forbidden during the extension factory phase).
 	pi.on("tool_execution_start", (event) => {
 		const rawArgs = event.args ?? (event as { input?: unknown }).input;
 		viewFeed.onBossToolStart(event.toolName, rawArgs);
@@ -1719,9 +1719,9 @@ export default function (pi: ExtensionAPI) {
 		if (event?.outcome === "aborted") return;
 		const msg = event?.message as { stopReason?: unknown } | undefined;
 		if (msg?.stopReason === "aborted") return;
-		// boss 回合进行中多路并发到达的 steer 统一在 turn_end 边界合并为一条注入；
-		// pi.sendUserMessage 内部走异步输入钩子再入 agent.steeringQueue，让出一拍确保 Pi 随后紧接的
-		// getSteeringMessages() 立刻读到这条合并后的 steer。
+		// Steers arriving concurrently while a boss turn is running are merged into one injection at the turn_end boundary;
+		// pi.sendUserMessage internally goes through the async input hook and re-enters agent.steeringQueue, yielding one tick so Pi's immediately following
+		// getSteeringMessages() reads this merged steer right away.
 		if (runtime?.flushSteers("boss")) {
 			await new Promise<void>((resolve) => setImmediate(resolve));
 		}
@@ -1732,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 			trace.sessionId = ctx?.sessionManager?.getSessionId?.();
 			emitBossTrace(ctx, trace);
 		}
-		// 写盘已生效后再刷骨架；`tool_call` 阶段写盘尚未发生，不能在那里刷。
+		// Refresh the skeleton only after the disk write has taken effect; the write has not happened yet during `tool_call`, so it must not be refreshed there.
 		if (ui?.inMode && !event.isError && (event.toolName === "write" || event.toolName === "edit")) runtime?.refreshRepoMap();
 	});
 	pi.on("agent_settled", (event, ctx) => {
@@ -1740,18 +1740,18 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 		const bossTiming = viewFeed.onBossSettled();
 		runtime?.persistBossTiming(bossTiming);
-		// 不在 agent_settled 无条件 live.clear()：状态块只含慢变结构，跨轮原地冻结保住前缀缓存；
-		// 仅在 scope 变化、告警 reanchor、压缩或切换会话树时才重锚。
-		// 先处理中断 / 待发输入 / 已缓冲回执，确认真正要进入等待态后再切 bossState="waiting"，
-		// 避免先置 waiting 同步触发 checkWaitStalls() 误判 orphan，或 aborted/pending 命中时遗留 waiting 态。
+		// Do not live.clear() unconditionally in agent_settled: the state block holds only slow-changing structure, and freezing in place across turns preserves the prefix cache;
+		// re-anchor only when scope changes, on a warning reanchor, on compaction or on a session-tree switch.
+		// Handle interruptions / queued input / buffered receipts first, and switch bossState="waiting" only once waiting is really the next state,
+		// avoiding setting waiting synchronously and tripping checkWaitStalls() as a false orphan, or leaving a waiting state behind when aborted/pending hits.
 		if (event.aborted || ctx.hasPendingMessages?.()) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			runtime?.setBossState("idle");
 			if (event.aborted) return;
 		}
-		// boss 运行期间暂存的多条 follow-up 在本轮结算时一次性合并投递（显示格式保持不变）。
-		// reload 带回来的重放条目已并在同一次 `flushFollowUps` 里，这里只有一条投递路径。
+		// Multiple follow-ups staged while the boss is running are merged and delivered in one go when this turn settles (the display format is unchanged).
+		// Replay entries brought back by reload are already folded into the same `flushFollowUps`, so there is only one delivery path here.
 		if (!event.aborted && runtime?.flushFollowUps("boss")) {
 			cancelBossWait();
 			runtime.releaseWaitBarrier("boss", "interrupted", true);
@@ -1774,7 +1774,7 @@ export default function (pi: ExtensionAPI) {
 					)
 				: "";
 			const progress = runtime?.formatActiveProgress("boss") ?? "";
-			// 唤醒正文进 boss 上下文：A 类英文单语。
+			// The wake-up body goes into the boss context: class A, English only.
 			const wakeMsg = progress
 				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.`
 				: `[steward] Wait timeout${suffix}. Check current progress and continue.`;
@@ -1791,7 +1791,7 @@ export default function (pi: ExtensionAPI) {
 		}, Math.max(0, wait.deadline - performance.now()));
 		wait.timer.unref();
 	});
-	// 历史被改写（压缩 / 切换会话树）后旧锚点失效，直接丢掉。
+	// After the history is rewritten (compaction / session-tree switch) the old anchor is invalid and is dropped outright.
 	pi.on("session_compact", (event, ctx) => {
 		live.clear(sessionKey(ctx));
 		const trace = bossTrace.onCompaction(event?.compactionEntry, {
@@ -1809,7 +1809,7 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (trace) emitBossTrace(ctx, trace);
 	});
-	// 成员吐字时面板右边的「虚影」要动，同时把 boss 实时流喂给可视化视图。
+	// The "ghost" on the right of the panel must animate while a member types, and the boss live stream is fed to the visualisation view at the same time.
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") {
 			bossTrace.onDelta();
@@ -1842,7 +1842,7 @@ export default function (pi: ExtensionAPI) {
 			ui?.refresh();
 		}
 	});
-	// boss 切换模型或思考强度时同步给运行时，未单独配置模型的成员自动跟随。
+	// When the boss switches model or thinking level, sync it to the runtime; members without their own model config follow automatically.
 	pi.on("model_select", (event, ctx) => {
 		lastCtx = ctx;
 		const model = `${event.model.provider}/${event.model.id}`;
