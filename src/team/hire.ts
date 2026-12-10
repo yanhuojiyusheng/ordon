@@ -1,24 +1,24 @@
 import type { BilingualText } from "../i18n/index.js";
 import type { StewardConfig, Team } from "./types.js";
 
-/** 一次招人请求的判定。 */
+/** Verdict for one hire request. */
 export interface HireVerdict {
-	/** 是否允许招（false = 硬拒，连审批都不用问）。 */
+	/** Whether hiring is allowed (false = hard refusal, not even approval is asked). */
 	allowed: boolean;
-	/** 是否需要人工审批。 */
+	/** Whether human approval is required. */
 	needsApproval: boolean;
-	/** 是否属于可直接入册的「小额度」。 */
+	/** Whether this is a "small amount" that joins the roster directly. */
 	smallQuota: boolean;
-	/** 给人和日志看的解释（英文）。 */
+	/** Explanation for humans and logs (English). */
 	reason: string;
-	/** 同一解释的中文原文（`reason` 的 zh 对位），供审批面板按语种取用。 */
+	/** The Chinese original of the same explanation (the zh counterpart of `reason`), for the approval panel to pick per language. */
 	reasonZh: string;
 }
 
 const HIRE_APPROVAL_MIN_SIZE = 10;
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
-/** `num/10^scale`：把配置里的十进制字面量还原成精确分数；非有限、非正或非法字面量返回 undefined。 */
+/** `num/10^scale`: restore a decimal literal from the config to an exact fraction; non-finite, non-positive or invalid literals return undefined. */
 function decimalRatio(ratio: number): { num: bigint; scale: number } | undefined {
 	if (!Number.isFinite(ratio) || ratio <= 0) return undefined;
 	const match = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(ratio));
@@ -35,11 +35,11 @@ function decimalRatio(ratio: number): { num: bigint; scale: number } | undefined
 }
 
 /**
- * 阈值的精确百分比文本（`0.3 → "30%"`、`0.301 → "30.1%"`、`0.3000000000001 → "30.00000000001%"`）。
+ * Exact percentage text of a threshold (`0.3 → "30%"`, `0.301 → "30.1%"`, `0.3000000000001 → "30.00000000001%"`).
  *
- * 不能复用 `pct()`：它是给「本次增幅」用的粗粒度展示（`Math.round`），
- * 拿来印阈值会把 `0.301` 印成 `30%` —— 读者按 30% 一算 `ceil(10×30%)=3`，
- * 却发现门槛是 4，看上去像实现算错。阈值必须按配置的字面量精确打印。
+ * `pct()` must not be reused: it is the coarse display for "this batch's growth" (`Math.round`); using it to print
+ * a threshold would show `0.301` as `30%` — a reader recomputing `ceil(10×30%)=3` would find the threshold is 4 and
+ * think the implementation is wrong. A threshold must be printed exactly from the configured literal.
  */
 function exactPercent(ratio: number): string {
 	const exact = decimalRatio(ratio);
@@ -53,7 +53,7 @@ function exactPercent(ratio: number): string {
 }
 
 /**
- * 阈值说明那一句。不写成等式：0 档的 `ceil(10×0%)` 算出来是 0，与门槛 1 不相等，印成等式读者只会以为算错。
+ * The threshold sentence. Do not write it as an equation: on the 0 step `ceil(10×0%)` yields 0, which differs from the threshold of 1, so an equation only makes readers think it is miscomputed.
  */
 function thresholdPhrase(current: number, growth: number): BilingualText {
 	const exact = decimalRatio(growth);
@@ -71,7 +71,7 @@ function thresholdPhrase(current: number, growth: number): BilingualText {
 	};
 }
 
-/** 达到 10 人后触发审批的单批最小人数：按配置里的十进制字面量精确向上取整（BigInt 整数算术，不下浮点噪声）。 */
+/** The minimum people per batch that triggers approval once the team has 10+: exactly rounded up from the decimal literal in the config (BigInt integer arithmetic, no float noise). */
 export function approvalBatchThreshold(current: number, growthApprovalThreshold: number): number {
 	const size = Math.max(0, Math.trunc(Number.isFinite(current) ? current : 0));
 	const ratio = decimalRatio(growthApprovalThreshold);
@@ -82,13 +82,13 @@ export function approvalBatchThreshold(current: number, growthApprovalThreshold:
 }
 
 /**
- * 按人数硬上限和增长额度判断是否能招、是否需要用户审批。
+ * Decide whether hiring is allowed and whether user approval is needed, by the hard member cap and the growth quota.
  *
- * - 空团队的第一批一定审批。
- * - 已有团队招完仍少于 10 人时免审批（直接入册）。
- * - 招完达到 10 人及以上后，单批人数达到现有规模的 growthApprovalThreshold（默认 30%，向上取整；
- *   例如 10 人时一次招 3 人及以上）需要审批，低于该批量直接入册。
- * - 总数超过 maxTeamSize → 硬拒，审批也不放行。
+ * - An empty team's first batch always needs approval.
+ * - While the team stays under 10 after hiring, no approval (joins directly).
+ * - Once hiring brings the team to 10+, a batch reaching growthApprovalThreshold of the current size (default 30%, rounded up;
+ *   e.g. 3 or more at once with 10 members) needs approval; below that it joins directly.
+ * - A total above maxTeamSize → hard refusal, approval cannot override it.
  */
 export function evaluateHire(team: Team, config: StewardConfig, batch = 1): HireVerdict {
 	const current = Object.keys(team.members).length;
@@ -155,15 +155,15 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 	};
 }
 
-/** 审批结果记录，用于面板/日志。用户拒绝与否不在这里——那是 `HireRequest.status`。 */
+/** Approval outcome record, for the panel/log. Whether the user rejected does not belong here — that is `HireRequest.status`. */
 export interface ApprovalRecord {
 	kind: "hire";
-	/** 本批次的成员名。 */
+	/** Member names in this batch. */
 	member: string;
-	/** 本批次全员，面板上列给人看。 */
+	/** The whole batch, listed for humans in the panel. */
 	batch: string[];
 	requestedAt: number;
-	/** `auto-approved` = 小额度免审；`approved` = 用户批准了持久化申请。 */
+	/** `auto-approved` = small amount, no approval; `approved` = the user approved a persisted request. */
 	outcome: "auto-approved" | "approved";
 	detail: string;
 }

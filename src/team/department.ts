@@ -4,31 +4,31 @@ import type { StewardLanguage } from "../i18n/index.js";
 import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
 
 /**
- * 部门：谁在哪个口子上干活、归谁管。
+ * Departments: who works where and who reports to whom.
  *
- * 三条硬规则（都由这里把关，runtime 只负责调用）：
- *  1) **部门必须有部长**。没有部长的部门是一块没人认领的招牌：成员上报会投给空气
- *     （旧实现里 `manager === ""` 时 `upOf()` 直接把人弹给 boss，层级在数据上就断了）。
- *     所以建部必须同时指定部长；部长离任后部门进入「空缺待补任」状态，报告先落盘（见 handover.ts）。
- *  2) **只有 boss 能建部、换部长**。部长的管理权只覆盖自己部门，不能凭空造部门来扩权。
- *  3) **不在任何部门里 = 直属 boss**。旧代码用 "general" 当兜底部门，于是「人人都属于
- *     general」和「谁都不属于」分不清，提示词首行也只能写「general 部门的员工」。
- *     现在空字符串就是「直属 boss」，不再有虚构部门。
+ * Three hard rules (all gated here; the runtime only calls in):
+ *  1) **A department must have a manager**. A department without one is an unclaimed signboard: member reports go into thin air
+ *     (in the old implementation `upOf()` bounced the person straight to boss when `manager === ""`, breaking the hierarchy in the data).
+ *     So creating a department must name a manager; after the manager leaves it enters a "vacant, awaiting replacement" state and reports are persisted first (see handover.ts).
+ *  2) **Only boss can create departments or change managers**. A manager's authority covers only its own department and cannot conjure departments to expand its power.
+ *  3) **Not being in any department = reporting directly to boss**. The old code used "general" as a fallback department, making "everyone belongs to
+ *     general" indistinguishable from "nobody belongs", and the prompt's first line could only say "a member of the general department".
+ *     Now an empty string means "reports directly to boss", and no fictional department exists.
  */
 
-/** 「直属 boss」在数据里的写法。 */
+/** How "reports directly to boss" is written in the data. */
 export const DIRECT = "";
 
-/** 旧的兜底部门名：现在只用来把老数据迁移干净。 */
+/** The old fallback department name: now only used to migrate old data cleanly. */
 const LEGACY_DIRECT = new Set(["general", "全局", "默认"]);
 
 /**
- * JavaScript 原型上的键（固定表，不用 `name in {}` 那种随原型链变化的判据）。
+ * Keys on the JavaScript prototype (a fixed table, not the prototype-chain-dependent check like `name in {}`).
  *
- * 为什么必须挡：部门名会被拿去当字典键（`handover.json` 的 `departments`、`vacated`），
- * 普通对象上 `box["__proto__"] = x` 改的是原型而不是建键、`box["constructor"]` 拿到的是
- * 继承来的函数 —— 用户看到的是 `TypeError: Cannot read properties of undefined (reading 'push')`。
- * 这些名字在业务上也没有任何意义，入口直接拒掉，同时把「谁是谁」留给白名单。
+ * Why it must be blocked: department names are used as dictionary keys (`departments`, `vacated` in `handover.json`),
+ * where on a plain object `box["__proto__"] = x` changes the prototype instead of creating a key and `box["constructor"]` yields the
+ * inherited function — the user sees `TypeError: Cannot read properties of undefined (reading 'push')`.
+ * These names are also meaningless in the domain, so the entry rejects them outright and leaves "who is who" to the allowlist.
  */
 const PROTOTYPE_KEYS = new Set([
 	"__proto__",
@@ -46,24 +46,24 @@ const PROTOTYPE_KEYS = new Set([
 	"__lookupSetter__",
 ]);
 
-/** 成员的部门名（空串 = 直属 boss）。 */
+/** A member's department name (empty string = reports directly to boss). */
 export function departmentOf(member: Pick<Member, "department">): string {
 	return (member.department ?? "").trim();
 }
 
-/** 是否直属 boss。 */
+/** Whether the member reports directly to boss. */
 export function isDirect(member: Pick<Member, "department">): boolean {
 	return departmentOf(member) === DIRECT;
 }
 
-/** 给人看的归属描述（提示词首行、面板、状态行共用）。`lang` 默认 `zh`，现有调用方输出不变。 */
+/** Human-facing placement description (shared by the prompt's first line, the panel and the status line). `lang` defaults to `zh`, so existing callers' output is unchanged. */
 export function departmentLabel(member: Pick<Member, "department">, lang: StewardLanguage = "zh"): string {
 	const dept = departmentOf(member);
 	if (lang !== "zh") return dept ? `Member of "${dept}"` : "Boss direct";
 	return dept ? `「${dept}」部门` : "boss 直属";
 }
 
-/** 按名单的既有顺序分组，部门内保留成员顺序。 */
+/** Group by the roster's existing order, keeping member order inside each department. */
 function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly T[]): Map<string, T[]> {
 	const groups = new Map<string, T[]>();
 	for (const row of rows) {
@@ -75,7 +75,7 @@ function groupByDepartment<T extends Pick<Member, "department">>(rows: readonly 
 	return groups;
 }
 
-/** 名单展示与数字切换使用相同的分组和顺序（可选传入树序部门名列表）。 */
+/** Roster display and numeric switching use the same grouping and order (an optional tree-ordered department name list may be passed in). */
 export function numberedRoster<T extends Pick<Member, "department">>(
 	rows: readonly T[],
 	departmentOrder?: readonly string[],
@@ -106,13 +106,13 @@ export function numberedRoster<T extends Pick<Member, "department">>(
 	]));
 }
 
-/** 找部门。 */
+/** Find a department. */
 export function departmentBy(team: Team, name: string): Department | undefined {
 	if (!name) return undefined;
 	return team.departments.find((d) => d.name === name);
 }
 
-/** 返回部门的有效父部门名（一级部门或父部门不存在时返回 undefined）。 */
+/** Return a department's effective parent name (undefined for a first-level department or when the parent does not exist). */
 export function parentOf(team: Team, deptName: string): string | undefined {
 	const dept = departmentBy(team, deptName);
 	const parent = dept?.parent?.trim();
@@ -120,7 +120,7 @@ export function parentOf(team: Team, deptName: string): string | undefined {
 	return departmentBy(team, parent) ? parent : undefined;
 }
 
-/** 计算部门嵌套深度：一级部门 = 1，二级子部门 = 2，不存在 = 0（防环保护）。 */
+/** Compute a department's nesting depth: first-level = 1, second-level sub-department = 2, missing = 0 (cycle protection). */
 export function departmentDepth(team: Team, deptName: string): number {
 	if (!departmentBy(team, deptName)) return 0;
 	let depth = 1;
@@ -134,7 +134,7 @@ export function departmentDepth(team: Team, deptName: string): number {
 	return depth;
 }
 
-/** 列出指定父部门下的直接子部门（`parentName` 为空时返回所有一级部门），按名称排序。 */
+/** List the direct sub-departments of a given parent (`parentName` empty returns all first-level departments), sorted by name. */
 export function childDepartments(team: Team, parentName?: string): Department[] {
 	const targetParent = (parentName ?? "").trim();
 	return team.departments
@@ -142,7 +142,7 @@ export function childDepartments(team: Team, parentName?: string): Department[] 
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** 判断 `candidate` 是否是 `ancestor` 的严格子孙部门（防环保护）。 */
+/** Whether `candidate` is a strict descendant department of `ancestor` (cycle protection). */
 export function isDescendantDepartment(team: Team, candidate: string, ancestor: string): boolean {
 	if (!candidate || !ancestor || candidate === ancestor) return false;
 	const seen = new Set<string>([candidate]);
@@ -155,13 +155,13 @@ export function isDescendantDepartment(team: Team, candidate: string, ancestor: 
 	return false;
 }
 
-/** 判断 `candidate` 是否等于 `deptName` 或其直接子部门（两级管理范围）。 */
+/** Whether `candidate` equals `deptName` or is one of its direct sub-departments (the two-level management scope). */
 export function isSameOrDirectChildDepartment(team: Team, candidate: string, deptName: string): boolean {
 	if (!candidate || !deptName) return false;
 	return candidate === deptName || parentOf(team, candidate) === deptName;
 }
 
-/** 返回 `deptName` 从直属父部门一路到一级根部门的祖先列表（不含自身，防环）。 */
+/** Return `deptName`'s ancestors from the direct parent up to the first-level root (excluding itself, cycle-safe). */
 export function departmentAncestors(team: Team, deptName: string): Department[] {
 	const out: Department[] = [];
 	const seen = new Set<string>([deptName]);
@@ -176,7 +176,7 @@ export function departmentAncestors(team: Team, deptName: string): Department[] 
 	return out;
 }
 
-/** 按部门树前序遍历输出全部部门（供人类 UI 缩进展示，保证同一父部下的子部门紧随其后）。 */
+/** Output all departments in department-tree preorder (for indented human UI, guaranteeing that a parent's sub-departments follow it immediately). */
 export function departmentTreeOrder(team: Team): Array<{ dept: Department; depth: number; path: string[] }> {
 	const out: Array<{ dept: Department; depth: number; path: string[] }> = [];
 	const visited = new Set<string>();
@@ -190,7 +190,7 @@ export function departmentTreeOrder(team: Team): Array<{ dept: Department; depth
 		}
 	};
 	visit(undefined, 1, []);
-	// 兜底：若有异常未挂到树上的孤立部门，仍补在尾部保证不丢人。
+	// Fallback: if any orphan department failed to attach to the tree, still append it at the end so nobody is lost.
 	for (const dept of team.departments) {
 		if (!visited.has(dept.name)) {
 			visited.add(dept.name);
@@ -201,10 +201,10 @@ export function departmentTreeOrder(team: Team): Array<{ dept: Department; depth
 }
 
 /**
- * 返回指定领导（`"boss"` 或现任部门部长）的**第一级直属下属**：
- * - `boss`：未进部门的直属成员 + 所有一级部门现任部长；
- * - `部门 D 的现任部长`：D 内非部长直属成员 + D 下所有直接子部门的现任部长；
- * - 其他角色：空数组。
+ * Return the **first-level direct subordinates** of a given leader (`"boss"` or the current department manager):
+ * - `boss`: direct members outside departments + every current first-level department manager;
+ * - `the current manager of department D`: non-manager direct members of D + the current managers of all D's direct sub-departments;
+ * - any other role: an empty array.
  */
 export function directReportsOf(team: Team, leaderName: string): Member[] {
 	if (leaderName === "boss") {
@@ -242,10 +242,10 @@ function dedupeSortMembers(list: readonly Member[]): Member[] {
 }
 
 /**
- * 返回成员的**直线上级部门链**（从直属上级部门一路向上到一级部门，不含 `boss` 本身）：
- * - 普通成员：从本部门开始向上（本部门部长 → 父部门部长 → …）；
- * - 现任部长：从父部门开始向上（父部门部长 → 祖父部门部长 → …）；
- * - 直属 boss 成员或一级部长：返回空数组（直属上级即为 boss）。
+ * Return a member's **line-of-report department chain** (from the direct superior department all the way up to the first level, excluding `boss` itself):
+ * - an ordinary member: starts from its own department and goes up (own manager → parent department manager → …);
+ * - the current manager: starts from the parent department and goes up (parent manager → grandparent manager → …);
+ * - a member reporting directly to boss, or a first-level manager: an empty array (the direct superior is boss).
  */
 export function ancestorManagersOf(
 	team: Team,
@@ -265,8 +265,8 @@ export function ancestorManagersOf(
 }
 
 /**
- * 若某部门当前**部长空缺**，返回其临时代理上级（沿祖先链最近在岗部长，全空缺或一级部则返回 `"boss"`）；
- * 若该部门已有在岗有效部长（未空缺），返回 `undefined`（不触发任何代理穿透）。
+ * If a department currently has a **vacant manager**, return its temporary acting superior (the nearest on-duty manager along the ancestor chain, or `"boss"` when all are vacant or it is first-level);
+ * if the department already has a valid on-duty manager (not vacant), return `undefined` (no acting penetration is triggered).
  */
 export function actingSuperiorOfDepartment(team: Team, deptName: string): string | undefined {
 	const clean = deptName.trim();
@@ -285,8 +285,8 @@ export function actingSuperiorOfDepartment(team: Team, deptName: string): string
 }
 
 /**
- * 若某成员的**直属上级岗位当前空缺**，返回其临时代理上级（最近在岗祖先部长或 `"boss"`）；
- * 若直属上级在岗（或该成员直属 boss），返回 `undefined`。
+ * If a member's **direct superior post is currently vacant**, return its temporary acting superior (the nearest on-duty ancestor manager or `"boss"`);
+ * if the direct superior is on duty (or the member reports directly to boss), return `undefined`.
  */
 export function actingSuperiorOfMember(team: Team, member: Member): string | undefined {
 	if (member.role === "boss") return undefined;
@@ -300,7 +300,7 @@ export function actingSuperiorOfMember(team: Team, member: Member): string | und
 	return parent ? actingSuperiorOfDepartment(team, parent) : undefined;
 }
 
-/** 返回现任部长的**同父部门兄弟部门现任部长**（树形同级隔离，不含自己，不含跨分支部门部长）。 */
+/** Return the current managers of the **sibling departments under the same parent** of the current manager (tree-level isolation: not itself, not managers of cross-branch departments). */
 export function siblingManagersOf(team: Team, member: Member): Member[] {
 	const deptName = departmentOf(member);
 	if (!deptName || member.role !== "manager") return [];
@@ -314,7 +314,7 @@ export function siblingManagersOf(team: Team, member: Member): Member[] {
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** 将成员迁出原部门并调回直属 boss（若原为部长，原部门留空缺且该成员降为 worker）。 */
+/** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
 	const from = departmentOf(member);
 	if (from) {
@@ -328,19 +328,19 @@ export function moveMemberToDirect(team: Team, member: Member): void {
 	if (member.role === "manager") member.role = "worker";
 }
 
-/** 某部门的成员（按名字排序，输出稳定）。 */
+/** Members of a department (sorted by name, stable output). */
 export function membersOf(team: Team, name: string): Member[] {
 	return Object.values(team.members)
 		.filter((m) => departmentOf(m) === name)
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** 部长空缺的部门名（补任与交接都要用）。 */
+/** Names of departments whose manager post is vacant (needed by both appointment and handover). */
 export function vacancies(team: Team): string[] {
 	return team.departments.filter((d) => !d.manager || !team.members[d.manager]).map((d) => d.name);
 }
 
-/** 校验部门名：短、单行、不是兜底名。 */
+/** Validate a department name: short, single-line, not a fallback name. */
 export function assertDepartmentName(raw: string | undefined): string {
 	const name = (raw ?? "").trim();
 	if (!name) throw new TeamError("department name cannot be empty (leave it blank for a boss direct report)", "");
@@ -355,11 +355,11 @@ export function assertDepartmentName(raw: string | undefined): string {
 	return name;
 }
 
-/** 按名字或代号找人。 */
+/** Find a person by name or codename. */
 export function locateMember(team: Team, who: string): Member | undefined {
-	// 必须先问 `Object.hasOwn`：`team.members` 是普通对象，`team.members["constructor"]`
-	// 拿到的是原型上的函数，`team.members["__proto__"]` 拿到的是原型对象 —— 当 Member 用
-	// 会把真部长降成 worker、把 lead 写成 `[object Object]`。只认自己表里的键。
+	// `Object.hasOwn` must be asked first: `team.members` is a plain object, `team.members["constructor"]`
+	// yields the function on the prototype and `team.members["__proto__"]` the prototype object — used as a Member it
+	// would demote a real manager to worker and write lead as `[object Object]`. Only keys in our own table count.
 	if (Object.hasOwn(team.members, who)) {
 		const own = team.members[who];
 		if (own) return own;
@@ -368,20 +368,20 @@ export function locateMember(team: Team, who: string): Member | undefined {
 }
 
 /**
- * 把成员放进部门（迁出原部门），并保证部门的 members 数组与成员表一致。
+ * Put a member into a department (moving them out of the old one) and keep the department's members array consistent with the member table.
  *
- * `role` 传了就一并改（建部/补任即任命，任命就是升职）。
+ * When `role` is passed it changes too (creating a department / filling a vacancy is an appointment, and an appointment is a promotion).
  */
 export function moveInto(team: Team, department: Department, member: Member, role?: Role): void {
-	// 部门对象必须已在 team.departments 里：先 push 再 move 是常见写法（本文件里就有一处），
-	// 但忘了 push 就会得到「人挂在部门上、部门却不存在」的幽灵状态。
+	// The department object must already be in team.departments: pushing to it before moving is a common pattern (used once in this file),
+	// but forgetting the push produces a ghost state where "the person hangs on a department that does not exist".
 	if (!team.departments.includes(department)) team.departments.push(department);
 	const from = departmentOf(member);
 	if (from && from !== department.name) {
 		const old = departmentBy(team, from);
 		if (old) {
 			old.members = old.members.filter((n) => n !== member.name);
-			// 原部门主管被调走：部门留着但暂时空缺，等 boss 补任或解散。
+			// The previous department's manager was moved away: the department stays but is vacant for now, awaiting boss to fill or dissolve it.
 			if (old.manager === member.name) old.manager = "";
 		}
 	}
@@ -391,10 +391,10 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 }
 
 /**
- * 建部：指定部门名、部长与可选父部门（留空 = 一级部门，非空 = 子部门）。
+ * Create a department: name, manager and an optional parent (empty = first-level, non-empty = sub-department).
  *
- * 部长必须是已在岗的成员（会被任命为 manager 并迁进这个部门）。不能是 boss 自己——
- * boss 不挂在部门里，它是用户这一侧的负责人。
+ * The manager must be an existing on-duty member (appointed as manager and moved into this department). It cannot be boss itself —
+ * boss does not sit in a department; it is the owner on the user's side.
  */
 export function createDepartment(
 	team: Team,
@@ -435,10 +435,10 @@ export function createDepartment(
 }
 
 /**
- * 补任部长：部门还在、部长空缺（原部长离任）时由 boss 指定一位。
+ * Fill a manager vacancy: when the department still exists but the manager post is vacant (the previous manager left), boss names one.
  *
- * 原部长若还留在部门里（降职而非离任），降回 worker —— 一个部门只能有一个部长，
- * 两个 manager 会让 `upOf()` 的结果取决于数组顺序。
+ * If the previous manager is still in the department (demoted rather than departed), demote it back to worker — a department has exactly one manager,
+ * and two managers would make `upOf()` depend on array order.
  */
 export function appointManager(
 	team: Team,
@@ -456,18 +456,18 @@ export function appointManager(
 	if (previous && previous.name !== member.name && previous.role === "manager") previous.role = "worker";
 	moveInto(team, dept, member, "manager");
 	dept.manager = member.name;
-	// 把被降回 worker 的旧部长也报上去：调用方要重绑它的会话身份，
-	// 否则它还挂着 manager 的工具集与旧的上报线（审计实测过这个洞）。
+	// Report the old manager demoted back to worker as well: the caller must rebind its session identity,
+	// otherwise it still carries the manager tool set and the old reporting line (the audit measured this hole).
 	return { dept, ...(previous && previous.name !== member.name ? { previous: previous.name } : {}) };
 }
 
 /**
- * 校验一批招聘不会造出「没有部长的部门」。
+ * Validate that a batch hire does not create "a department without a manager".
  *
- * 规则：要进一个**还不存在**的部门，这一批里必须带该部门的 manager；
- * 例外是「这一批只有一个人」——先招一个干活的、再由 boss 补任部长是正常路径，
- * 而这个部门在 boss 补任前没人管，正好对应「部长空缺」这个显式状态（`vacancies()`）。
- * 已存在的部门即使部长空缺也可以进人：那是离任待补任的部门，不是新建。
+ * Rule: to join a department that **does not exist yet**, the batch must include that department's manager;
+ * the exception is "this batch has a single member" — hiring a worker first and having boss fill the manager post afterwards is a normal path,
+ * and that department has nobody in charge until boss fills it, which is exactly the explicit "manager vacant" state (`vacancies()`).
+ * An existing department may receive people even with a vacant manager: that is a department awaiting a replacement, not a new one.
  */
 export function checkDepartments(
 	team: Team,
@@ -488,8 +488,8 @@ export function checkDepartments(
 			}
 			continue;
 		}
-		// 入册入口（runtime-roster / authz）只走这里，必须和建部共用同一套名字校验：
-		// 原型键会当字典键破坏 handover 数据；换行会截断 rolePrompt 身份行、把面板一行撑成两行。
+		// Entry points (runtime-roster / authz) only go through here, so they must share the same name validation as department creation:
+		// prototype keys corrupt handover data as dictionary keys, and newlines truncate the rolePrompt identity line and split a panel row in two.
 		let dept: string;
 		try {
 			dept = assertDepartmentName(raw);
@@ -542,10 +542,10 @@ export function checkDepartments(
 		}
 
 		const hasManager = pending.some((p) => (p.department ?? "").trim() === dept && p.role === "manager");
-		// 整批只招一个人、且它是工人：允许（他成为这个部门的第一位成员，部长等 boss 补任）。
-		// 为什么不用「必须同批带部长」一刀切：boss 常见的路径就是先招一个干活的人，
-		// 再招/任命部长；一刀切会把「先招工人」这条路堵死，却没换来任何安全——
-		// 建部本来就已经强制有部长（`createDepartment()`），这里只是允许先有人。
+		// A single worker in the whole batch: allowed (they become the department's first member and boss fills the manager post later).
+		// Why not blanket-require "the manager must be in the same batch": boss's common path is hiring a worker first and
+		// then hiring/appointing a manager; a blanket rule would block "hire the worker first" without buying any safety —
+		// creating a department already forces a manager (`createDepartment()`), and this only allows the person to exist first.
 		const solo = pending.length === 1;
 		fresh.set(dept, (fresh.get(dept) ?? false) || hasManager || solo);
 	}
@@ -557,7 +557,7 @@ export function checkDepartments(
 			};
 		}
 	}
-	// 校验新建子部门的父部门存在性、无环与最大层级深度。
+	// Validate the parent's existence, acyclicity and maximum depth for a newly created sub-department.
 	for (const [dept, parentName] of freshParents) {
 		if (!parentName) continue;
 		const seen = new Set<string>([dept]);
@@ -591,13 +591,13 @@ export function checkDepartments(
 }
 
 /**
- * 让 `department.members` 与成员表对齐（每次落盘前跑一次）。
+ * Align `department.members` with the member table (run once before every save).
  *
- * 为什么不手维护：add/remove 散落在招人、解雇、召回、调岗四处，只要有一处忘了同步，
- * `members` 就会永远留着幽灵名字或漏掉真人。以成员身上的 `department` 字段为准
- * （那是唯一真相），数组只是索引。
+ * Why not maintain it by hand: add/remove is scattered across hiring, firing, recall and transfer, and one missed sync
+ * would leave `members` forever holding ghost names or missing real people. The member's own `department` field is authoritative
+ * (the single source of truth); the array is only an index.
  *
- * 主管被解雇/调走 → `manager` 置空，部门留着等 boss 补任或解散（任务 3 的交接靠它认路）。
+ * A manager fired/moved away → `manager` emptied and the department kept, awaiting boss to fill or dissolve it (task 3's handover relies on this for routing).
  */
 export function alignDepartments(team: Team): void {
 	const distinct = new Map<string, Department>();
@@ -617,7 +617,7 @@ export function alignDepartments(team: Team): void {
 		}
 	}
 	team.departments = [...distinct.values()];
-	// 清理失效或成环的 parent 指针，确保部门树严格无环。
+	// Clean invalid or cyclic parent pointers so the department tree stays strictly acyclic.
 	for (const dept of team.departments) {
 		if (!dept.parent) continue;
 		if (dept.parent === dept.name || !distinct.has(dept.parent)) {
@@ -647,11 +647,11 @@ export function alignDepartments(team: Team): void {
 }
 
 /**
- * 把老数据里的兜底部门改成「直属 boss」。
+ * Turn old data's fallback department into "reports directly to boss".
  *
- * 老版本所有成员都挂在 "general" 上，于是 `upOf()` 把 general 的 manager 当上级；
- * 但 general 从来不是真部门（没人建过它）。迁移后这些人直属 boss，行为不会更差，
- * 却让「直属」这件事在数据上成立。
+ * In older versions every member hung on "general", so `upOf()` treated general's manager as the superior;
+ * but general was never a real department (nobody created it). After the migration these people report directly to boss, which is no worse behavior-wise,
+ * and makes "reports directly" true in the data.
  */
 export function migrateDirect(team: Team): boolean {
 	let changed = false;

@@ -1,16 +1,16 @@
 /**
- * 授权：谁能对谁做什么。
+ * Authorization: who may do what to whom.
  *
- * 为什么单独一个模块（而不是散在 runtime.handleDelegate 里）：
- * 报告 H2 指出前台缺统一授权——manager 的 hire/fire/note/talk 各自校验，
- * 有空子（能给别的部门招人、能解雇别的部门的人、能给越级成员写笔记）。
- * 现在所有管理动作都先过 `authorize()`，一处定义、一处测试。
+ * Why a separate module (instead of scattering it through runtime.handleDelegate):
+ * Report H2 pointed out that the foreground lacked unified authorization — a manager's hire/fire/note/talk were each validated separately,
+ * leaving gaps (hiring into other departments, firing other departments' people, writing notes to skipped-level members).
+ * Now every management action goes through `authorize()` first: defined once, tested once.
  *
- * 规则（有意保守：拿不准就拒绝）：
- *  - boss / 前台：`authorize()` 层拥有全局兜底权限；但 Boss 模型侧工具（`create_task`/`talk`）额外经 `checkBossDirectCommandGate()` 守卫直属指挥链（部门有在任部长时默认拦截越级直派/直聊，仅部长空缺自动放行或显式 `overrideManager: true` 紧急越级）。
- *  - manager：只能操作本部门与直属子部门（`dept` 支持建子部、调动非部长成员、换子部长及 `dissolve` 解散空壳直属子部）；招人一律进本部门；不能开除自己。
- *  - worker / reviewer / planner：不能做管理动作。
- *  - 找不到调用者（已被解雇）：一律拒绝，别让幽灵成员继续发号施令。
+ * Rules (deliberately conservative: when unsure, deny):
+ *  - boss / foreground: the `authorize()` layer has global fallback authority, but the Boss model-side tools (`create_task`/`talk`) additionally pass `checkBossDirectCommandGate()`, which guards the direct command chain (when a department has an incumbent manager, skipped-level assignment/chat is blocked by default; it passes automatically when the manager post is vacant, or explicitly with `overrideManager: true` for an emergency skip).
+ *  - manager: may operate only its own department and direct sub-departments (`dept` supports creating sub-departments, transferring non-manager members, replacing sub-department managers and `dissolve` for empty shell direct sub-departments); hiring always goes into its own department; cannot fire itself.
+ *  - worker / reviewer / planner: no management actions.
+ *  - caller not found (already fired): deny everything, so ghost members cannot keep issuing orders.
  */
 
 import type { Member, Role, Team, ThinkingLevel } from "./types.js";
@@ -30,32 +30,32 @@ import {
 	parentOf,
 } from "./department.js";
 
-/** 动作种类：管理类（hire/fire/note/board/dept/create_task/update_task/rework_task/finish_task/worktree）与对话类（talk）统一走授权。 */
+/** Action kinds: management actions (hire/fire/note/board/dept/create_task/update_task/rework_task/finish_task/worktree) and conversation (talk) all go through authorization. */
 export type Action = "hire" | "fire" | "note" | "board" | "dept" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
-	/** 发起者的成员名（前台发起时用 `"boss"`）。 */
+	/** The initiator's member name (the foreground passes `"boss"`). */
 	from: string;
 	action: Action;
-	/** 被作用的对象：hire 时是新成员要进的部门，其余是目标成员名或 `"boss"`。 */
+	/** The acted-on object: for hire, the department the new member joins; otherwise the target member name or `"boss"`. */
 	target?: string;
-	/** hire / worktree / dept / board 时目标部门名。 */
+	/** Target department name for hire / worktree / dept / board. */
 	department?: string;
-	/** board 动作的读写模式（默认 `"read"`）。 */
+	/** Read/write mode for the board action (default `"read"`). */
 	boardMode?: "read" | "write";
-	/** finish_task / update_task / rework_task 时该任务的原派活人（只有原派活人、空缺期代理上级或 boss 可操作）。 */
+	/** For finish_task / update_task / rework_task, the person who originally assigned the task (only that person, an acting superior while the post is vacant, or boss may act). */
 	assigner?: string;
-	/** 原派活人所属部门（用于原部长空缺时判定代理上级接管权限）。 */
+	/** Department of the original assigner (used to decide acting-superior takeover authority while that manager post is vacant). */
 	assignerDepartment?: string;
 }
 
 export interface Verdict {
 	ok: boolean;
-	/** 拒绝原因（直接回给发起者，所以要说人话）。 */
+	/** Rejection reason (returned straight to the initiator, so it must speak plainly). */
 	reason?: string;
 }
 
-/** 找人：先按 name，再按 codename（模型爱用代号称呼人）。 */
+/** Find a person: by name first, then by codename (models like to address people by codename). */
 export function locate(team: Team, who: string): Member | undefined {
 	return locateMember(team, who);
 }
@@ -66,10 +66,10 @@ function isCurrentManager(team: Team, member: Member): boolean {
 }
 
 /**
- * 判断 `from` 是否为 `target` 的上级（沿部门树祖先链判定）：
- * - `boss` / `user` 是所有团队成员的上级；
- * - 现任部门部长是本部门及全部下属子部门成员的上级；
- * - 同级（含同父部门兄弟部长）或下级对上级均返回 false。
+ * Whether `from` is the superior of `target` (judged along the department tree's ancestor chain):
+ * - `boss` / `user` is the superior of every team member;
+ * - a department's current manager is the superior of its own members and of all members in descendant sub-departments;
+ * - peers (including sibling managers under the same parent) or inferior → superior both return false.
  */
 export function isSuperiorOf(team: Team, from: string, target: Member): boolean {
 	if (from === "boss" || from === "user") return target.role !== "boss";
@@ -95,9 +95,9 @@ function isSiblingManager(team: Team, callerDept: string, target: Member): boole
 }
 
 /**
- * 成员在分形组织树中所属的直属上级作用域（同一父作用域下的直属员工与直属子部门部长互为同级）：
- * - 现任部门部长 → 其父部门名（一级部长为 undefined，即归属 boss 顶层）；
- * - 普通成员 → 其所在部门名（无部门直属成员为 undefined，即归属 boss 顶层）。
+ * The direct-superior scope a member belongs to in the fractal org tree (direct staff under the same parent scope and direct sub-department managers are peers):
+ * - current department manager → its parent department name (a first-level manager is undefined, i.e. under boss at the top level);
+ * - ordinary member → the name of its department (a member without a department is undefined, i.e. under boss at the top level).
  */
 function parentGroupOf(team: Team, member: Member): string | undefined {
 	const mDept = departmentOf(member);
@@ -110,19 +110,19 @@ function isFractalPeer(team: Team, caller: Member, target: Member): boolean {
 }
 
 /**
- * 判断一次管理或协作动作是否被允许。
+ * Decide whether a management or collaboration action is allowed.
  *
- * 纯函数：不读写文件、不改状态，所以单测里可以随便构造花名册。
+ * Pure function: reads and writes no files and changes no state, so unit tests can build any roster they like.
  *
- * 规则：
- * - `boss`：全权；
- * - `talk`（纯对话，全员可用）：
- *   - 现任部长 → `boss`、本部门全员、其他所有现任部长；
- *   - 直属 boss 成员（无部门）→ `boss`、其他直属 boss 成员、所有现任部长；
- *   - 部门内普通成员 → 本部门同事与本部门部长（严禁直接 `talk` boss）；
- * - `create_task`（正式派活）：仅 `boss` 与现任部长；部长可派给本部门成员或其他现任部长；
- * - `finish_task`（验收结单）：仅 `boss` 或该任务的原派活部长；
- * - `hire` / `fire` / `note`：仅 `boss` 与现任部长（限定本部门，note 允许联系其他现任部长）。
+ * Rules:
+ * - `boss`: full authority;
+ * - `talk` (pure conversation, available to everyone):
+ *   - a current manager → `boss`, everyone in its own department, and all other current managers;
+ *   - a member reporting directly to boss (no department) → `boss`, other direct-to-boss members, and all current managers;
+ *   - an ordinary member inside a department → peers in that department and that department's manager (talking to boss directly is forbidden);
+ * - `create_task` (formal assignment): only `boss` and current managers; a manager may assign to its own department's members or to other current managers;
+ * - `finish_task` (accept and close): only `boss` or the manager who originally assigned that task;
+ * - `hire` / `fire` / `note`: only `boss` and current managers (limited to their own department; `note` may also reach other current managers).
  */
 export function authorize(team: Team, request: Request): Verdict {
 	const from = request.from;
@@ -213,14 +213,14 @@ export function authorize(team: Team, request: Request): Verdict {
 			};
 		}
 		if (!dept) {
-			// 直属 boss 成员：可与 boss、一级部门现任部长、其他 Boss 直属成员对话。
+			// A member reporting directly to boss: may converse with boss, first-level current managers and other Boss-direct members.
 			if (peer) return { ok: true };
 			return {
 				ok: false,
 				reason: `Refused: as a Boss direct report you may only talk to boss, serving managers of top-level departments, or other direct peers, not members of "${targetDept}" such as ${target.codename} (${targetOwnerDesc})`,
 			};
 		}
-		// 部门内普通成员：本部门部长、本部门同事、本部门直接子部门现任部长（同级）；若本部门部长空缺，允许临时 talk 代理上级（父部长/boss）。
+		// An ordinary member inside a department: its manager, its peers and its direct sub-department managers (peers); when the department manager post is vacant, temporarily talking to the acting superior (parent manager/boss) is allowed.
 		if (targetDept === dept || peer || actingSuperiorOfMember(team, caller) === target.name) return { ok: true };
 		return {
 			ok: false,
@@ -325,7 +325,7 @@ export function authorize(team: Team, request: Request): Verdict {
 		if (departmentOf(target) !== dept) {
 			return { ok: false, reason: `Refused: ${target.codename} ${departmentOf(target) ? `is in "${departmentOf(target)}"` : "is a boss direct report"}, not in your "${dept}"` };
 		}
-		// 不能开除上级/同级主管：那是组织的层级，不是同事之间的私事。
+		// Superiors and peer managers cannot be fired: that is the organization's hierarchy, not a private matter between colleagues.
 		if (target.role === "boss" || target.role === "manager") {
 			return { ok: false, reason: `Refused: ${target.codename} is ${target.role}; only boss can move people` };
 		}
@@ -348,7 +348,7 @@ export function authorize(team: Team, request: Request): Verdict {
 		};
 	}
 
-	// `note`：部长可给本部门直属下属（含直接子部门部长）、同级成员（同父级直属成员与兄弟部长）或空缺下属子部门直属成员留笔记；与上级沟通走 talk/report。
+	// `note`: a manager may leave notes for its direct subordinates (including direct sub-department managers), peers (direct staff of the same parent and sibling managers) or staff of a vacant sub-department; communicating upward goes through talk/report.
 	if (target.role === "boss") return { ok: false, reason: "Refused: use talk or report to communicate with boss" };
 	if (
 		isDirectReportOfManager(team, dept, target) ||
@@ -364,10 +364,10 @@ export function authorize(team: Team, request: Request): Verdict {
 }
 
 /**
- * Boss 模型工具层（`boss/create-task.ts`、`boss/talk.ts`）的直属指挥门禁：
- * - 未入部门直属成员、一级部门现任部长、以及上级部长空缺期间由 Boss 临时代理直管的成员直接放行；
- * - 目标成员上方有在任部长管辖且未显式声明 `overrideManager: true` 时拒绝越级穿透，并指路负责该分支的在任部长；
- * - 人类前台命令（`/steward switch`）与底层编程接口（`runtime.createTask`）不走此门禁。
+ * Direct-command gate for the Boss model tool layer (`boss/create-task.ts`, `boss/talk.ts`):
+ * - members reporting directly to boss without a department, first-level current managers, and members temporarily under Boss's direct command while superior managers are vacant are allowed through;
+ * - when a target member has an incumbent manager above and `overrideManager: true` is not explicitly declared, skipped-level penetration is denied and the responsible manager for that branch is named;
+ * - human foreground commands (`/steward switch`) and low-level programmatic APIs (`runtime.createTask`) do not go through this gate.
  */
 export function checkBossDirectCommandGate(
 	team: Team,
@@ -399,17 +399,17 @@ export function checkBossDirectCommandGate(
 	return `Refused to skip levels (${action === "create_task" ? "assign work" : "talk"}): ${target.codename}(${target.name}) belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
 }
 
-/** 把一个 hire 请求的部门定下来（缺省 = 发起者的部门）。 */
+/** Fix the department of a hire request (default = the initiator's department). */
 export function hireDepartment(team: Team, from: string, requested: string | undefined): string {
 	return (requested ?? team.members[from]?.department ?? "").trim();
 }
 
 /**
- * 一批人真正上花名册（H2/M8 的落地点）。
+ * Put a batch of people really on the roster (H2/M8's landing point).
  *
- * 部门归属与部长由 `src/team/department.ts` 掌管，这里只做两件事：
- * 先落人，再把部门的 `members` 索引与「部长是否还在岗」对齐。
- * runtime 与单测调的是同一个函数，所以「招了人却没进部门」这类回归会被单测抓住。
+ * Department membership and managers are owned by `src/team/department.ts`; this does only two things:
+ * place the people first, then align the department's `members` index and "is the manager still on duty".
+ * runtime and unit tests call the same function, so a regression like "hired but not in a department" is caught by tests.
  */
 export function applyHire(
 	team: Team,
@@ -427,13 +427,13 @@ export function applyHire(
 	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
 	options?: { maxDepth?: number },
 ): Member[] {
-	// 落人之前先确认这批不会造出没部长的部门（在这之后抛错会留下半批人）。
-	// 调用方（runtime）通常已经先查过一次，这里兜住直接调用 applyHire 的场景。
+	// Confirm before placing that this batch cannot create a department without a manager (throwing after that would leave half a batch placed).
+	// Callers (runtime) usually checked once already; this covers direct applyHire callers.
 	const guard = checkDepartments(team, inputs, options);
 	if (!guard.ok) throw new TeamError(guard.reason, paths.team);
 	const added = hired(team, paths, inputs);
-	// 同一批里带了部长就就地任命：再要求 boss 走一次 /steward dept lead 是多余的一步，
-	// 而漏任命会让这个部门的汇报没人接（部长空缺）。
+	// When the same batch includes a manager, appoint it right here: making boss run /steward dept lead again is a needless extra step,
+	// and missing the appointment leaves that department's reports unclaimed (manager vacant).
 	for (const dept of team.departments) {
 		if (dept.manager) continue;
 		const lead = dept.members.map((n) => team.members[n]).find((m) => m?.role === "manager");

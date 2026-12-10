@@ -5,23 +5,23 @@ import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
 import { isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
 
-/** 审批申请的状态。`pending` 可以一直挂着（无时限），另两个是终态。 */
+/** Status of an approval request. `pending` may stay open forever (no time limit); the other two are terminal. */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
-/** 申请里的一条拟聘成员：够用来入册，也够在审批框里说清是谁。 */
+/** A proposed member inside a request: enough to join the roster, enough to say who it is in the approval box. */
 export interface HireRequestMember {
 	name: string;
 	codename?: string;
 	role: Role;
 	department: string;
-	/** 可选：新建嵌套子部门时的上级部门名（按部门整建制招募时携带）。 */
+	/** Optional: parent department name when creating a nested sub-department (carried for whole-department recruitment). */
 	parentDepartment?: string;
 	persona?: string;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
-	/** 可选：克隆来源（`"boss"` 或已有成员稳定 `name`），仅继承清洗后的只读调研与近期结论。 */
+	/** Optional: clone source (`"boss"` or an existing member's stable `name`); only the cleaned read-only research and recent conclusions are inherited. */
 	cloneFrom?: string;
-	/** 可选：超 50k token 触发 Pi 压缩时的聚焦方向提示。 */
+	/** Optional: focus hint for Pi's auto-compaction above 50k tokens. */
 	cloneFocus?: string;
 }
 
@@ -31,27 +31,27 @@ export interface HireApplicant {
 	department: string;
 }
 
-/** 首批组队或扩编的审批申请。先落盘，用户可以当场决定或暂缓。 */
+/** Approval request for the first batch and for expansion. Persisted first, so the user may decide on the spot or defer it. */
 export interface HireRequest {
-	/** 新申请入册时记录批次 ID。旧申请用名单和入职时间对账。 */
+	/** Batch ID recorded when a new request joins the roster. Old requests are reconciled by name list and hire time. */
 	version?: 1;
 	id: string;
 	kind: "hire";
 	status: ApprovalStatus;
 	requestedAt: number;
-	/** 为什么需要审批（阈值判定原文，英文），给人看。 */
+	/** Why approval is needed (the threshold verdict text, English), meant for humans. */
 	reason: string;
-	/** 同一阈值的 zh 原文，供审批面板按语种取用（旧申请无此字段时回落 `reason`）。 */
+	/** The zh original of the same threshold, for the approval panel to pick per language (old requests fall back to `reason`). */
 	reasonZh?: string;
-	/** 是否首批（团队为空）。首批一律要审批，且没有超时。 */
+	/** Whether this is the first batch (empty team). The first batch always needs approval and has no time limit. */
 	first: boolean;
 	members: HireRequestMember[];
-	/** 主管发起的申请在批准时需复核身份与任职。 */
+	/** A manager-initiated request must have its identity and appointment re-checked on approval. */
 	applicant?: HireApplicant;
 	decidedAt?: number;
-	/** 谁处理的：用户明确批准 / 用户拒绝 / 落地时复核失败（容量、重名）。 */
+	/** Who handled it: explicit user approval / user rejection / re-check failure at landing time (capacity, duplicate name). */
 	decidedBy?: "user" | "recheck";
-	/** 附注：拒绝理由、复核失败原因。 */
+	/** Footnote: rejection reason, re-check failure reason. */
 	note?: string;
 }
 
@@ -70,8 +70,8 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		name,
 		...(typeof raw.codename === "string" && raw.codename ? { codename: raw.codename } : {}),
 		role,
-		// 缺部门 = 直属 boss（空串）。这里不能填 "general"：那个兜底部门已经退役，
-		// 填它会让批准时被 `assertDepartmentName()` 当非法部门名整批拒掉。
+		//  A missing department = reports directly to boss (empty string). "general" must not be filled in here: that fallback
+		//  department is retired, and filling it would get the whole batch rejected by `assertDepartmentName()` as an invalid department name.
 		department: typeof raw.department === "string" ? raw.department.trim() : "",
 		...(typeof raw.parentDepartment === "string" && raw.parentDepartment.trim()
 			? { parentDepartment: raw.parentDepartment.trim() }
@@ -84,7 +84,7 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 	};
 }
 
-/** 把磁盘上那份读回来；坏文件当成「没有申请」，不该拦住整个扩展启动。 */
+/** Read back the copy on disk; a corrupt file counts as "no request" — it must not block the whole extension from starting. */
 export function parseApproval(raw: unknown): HireRequest | undefined {
 	if (!isRecord(raw)) return undefined;
 	if (typeof raw.kind !== "string" || !APPROVAL_KINDS.has(raw.kind)) return undefined;
@@ -116,7 +116,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	};
 }
 
-/** 读审批申请（不存在或损坏 → undefined）。 */
+/** Read the approval request (missing or corrupt → undefined). */
 export function loadApproval(paths: StewardPaths): HireRequest | undefined {
 	if (!existsSync(paths.approval)) return undefined;
 	try {
@@ -126,13 +126,13 @@ export function loadApproval(paths: StewardPaths): HireRequest | undefined {
 	}
 }
 
-/** 写审批申请（原子写：读的人不会看到半个 JSON）。 */
+/** Write the approval request (atomic write: readers never see half a JSON). */
 export function saveApproval(paths: StewardPaths, request: HireRequest): string {
 	writeJsonAtomic(paths.approval, request);
 	return paths.approval;
 }
 
-/** 修复花名册已提交、审批仍待处理的状态。 */
+/** Repair the state where the roster was already committed but the approval is still pending. */
 export function reconcileApproval(paths: StewardPaths, config: StewardConfig): HireRequest | undefined {
 	const current = loadApproval(paths);
 	if (current?.status !== "pending") return current;
@@ -145,20 +145,20 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig): H
 				const member = team.members[entry.name];
 				if (!member) return false;
 				if (request.version === 1) return member.hireRequestId === request.id;
-				// 旧版本没有批次 ID，但成员若带着别的批次号（新代码批准时都会写）就是以别处重入册的同名成员，
-				// 不能拿「入职时间晚于申请」把它算进本批，否则会误判本批已入册并自动 approved（还会删掉它的复核副本）。
+				//  Old versions carry no batch ID, but a member holding another batch id (new code always writes one on approval) was
+				//  it must not be counted into this batch by "hire time later than the request", otherwise the batch is falsely taken as joined and auto-approved (and its re-check copy deleted).
 				if (typeof member.hireRequestId === "string") return member.hireRequestId === request.id;
-				// 升级前的旧名册没有批次号；姓名 + 入职时间是与本批的唯一稳定证据。
-				// codename/role/部门在入册后本来就可能调整，不能再拿它们判「没入册」而永久卡住申请。
+				//  Rosters from before the upgrade carry no batch id; name + hire time is the only stable evidence for this batch.
+				//  codename/role/department can legitimately change after joining, so they must not judge "not joined yet" and block the request forever.
 				return Date.parse(member.hiredAt) >= request.requestedAt;
 			});
 			if (admitted) {
-				// 恢复批准时按这批入册前的名单复核，排除本批成员。
+				//  When restoring an approval, re-check against the roster as it was before this batch joined, excluding this batch's members.
 				for (const entry of request.members) delete team.members[entry.name];
 			}
 			const first = isEmptyTeam(Object.keys(team.members).length);
 			const verdict = evaluateHire(team, config, request.members.length);
-			// 无论首批标记是否变，都补齐 zh 对位，让审批面板在 zh 界面能取到中文原文。
+			//  Whether or not the first-batch flag changes, backfill the zh counterpart so the approval panel reads the Chinese original in a zh UI.
 			const refreshed = first === request.first && request.reasonZh === verdict.reasonZh
 				? request
 				: { ...request, first, reason: verdict.reason, reasonZh: verdict.reasonZh };
@@ -173,16 +173,16 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig): H
 	}
 }
 
-/** 团队是否还一个人都没有（= 首批）。 */
+/** Whether the team is still completely empty (= the first batch). */
 export function isEmptyTeam(memberCount: number): boolean {
 	return memberCount === 0;
 }
 
 /**
- * 首批门禁文案：团队为空且还没获批时，除只读调研与处理审批之外一概拦下。
+ * First-batch gate text: while the team is empty and not yet approved, everything except read-only research and handling approvals is blocked.
  *
- * 为什么不许在等审批时先动手：计划里写的就是「先组队再执行」，
- * 而模型的默认冲动是先干起来再说；拦不住就等于审批形同虚设。
+ * Why working ahead while awaiting approval is not allowed: the plan itself says "build the team first, then execute",
+ * and the model's default impulse is to start doing; a gate that cannot stop it makes approval meaningless.
  */
 export function firstBatchNotice(): string {
 	return [
@@ -191,7 +191,7 @@ export function firstBatchNotice(): string {
 	].join("\n");
 }
 
-/** 申请的一句话摘要（面板、notify、日志共用）。 */
+/** One-line summary of a request (shared by the panel, notify and logs). */
 export function describeRequest(request: HireRequest): string {
 	const who = request.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
 	const head = request.first ? "首批" : "扩张";
