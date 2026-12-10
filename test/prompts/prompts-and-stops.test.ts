@@ -191,6 +191,24 @@ it("prompts：全角色与 boss 模板无残留占位符，关键交付标题与
 	}
 });
 
+it("prompts：模板里反引号包裹的键（`Summary:`）也能被 summarizeReceipt 端到端抽取（P2-f）", () => {
+	const { summarizeReceipt } = __load2;
+	// 交付模板里键写作 `` `Summary:` ``：反引号未剥离时旧实现只剥粗斜体，端到端抽取整体 MISS。
+	const headers = ["Summary", "Changes", "Verification", "Risks", "Assumptions"];
+	const noise = Array.from({ length: 30 }, (_, i) => `verbose trace line ${i}: ${"x".repeat(25)}`);
+	const sample = [
+		...headers.map((h) => `- \`${h}:\` 示例内容-${h}`),
+		...noise,
+	].join("\n");
+	const summary = summarizeReceipt(sample, undefined, "t-backtick-keys", "t-backtick-keys.md", 300);
+	for (const h of headers) {
+		expect(summary.includes(`示例内容-${h}`), `反引号键「\`${h}:\`」应被精准抽取：${summary}`).toBeTruthy();
+	}
+	expect(!summary.includes("verbose trace line"), `非要点噪声行不应挤占摘要：${summary}`).toBeTruthy();
+	// 既有 KEY_EN_RE 白名单断言口径不变：五个模板键去装饰后仍命中。
+	for (const h of headers) expect(KEY_EN_RE.test(`${h}:`), `模板键「${h}:」应仍在 KEY_EN_RE 白名单内`).toBeTruthy();
+});
+
 it("prompts：hire 传入 persona 会落盘到 agents/<name>.md 并写入成员 prompt；落盘原子、读取故障回退默认", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
 	const runtime = new StewardRuntime({
@@ -543,19 +561,19 @@ it("Persona：rename 失败只清本次独占的 tmp，占位目标与临时哨�
 	}
 });
 
-it("回执摘要：失败回执与长答复都把「详见」后缀算进 600 上限，主文本与后缀仍可读", async () => {
+it("回执摘要：失败回执与长答复都把「(see …)」后缀算进 600 上限，主文本与后缀仍可读", async () => {
 	const { summarizeReceipt } = __load2;
 	const reportFileName = "t-report-limit.md";
 	const error = `E${"x".repeat(620)}`;
 	const failure = summarizeReceipt("", error, "t-error-limit", reportFileName, 600);
 	expect(failure.length, `失败回执不得超过 600，实际 ${failure.length}`).toBeLessThanOrEqual(600);
-	expect(failure.includes("详见") && failure.includes(reportFileName), `失败回执必须保留详见后缀：${failure}`).toBeTruthy();
+	expect(failure.includes("(see ") && failure.includes(reportFileName), `失败回执必须保留 (see …) 后缀：${failure}`).toBeTruthy();
 	expect(failure.startsWith(`[task t-error-limit failed] E`), `失败回执必须保留主文本开头：${failure}`).toBeTruthy();
 
 	const longReply = `结论：${"正文".repeat(305)}`;
 	const long = summarizeReceipt(longReply, undefined, "t-long-limit", reportFileName, 600);
 	expect(long.length, `长答复回执不得超过 600，实际 ${long.length}`).toBeLessThanOrEqual(600);
-	expect(long.includes("已摘要") && long.includes(reportFileName), `长答复回执必须保留详见后缀：${long}`).toBeTruthy();
+	expect(long.includes("summarized") && long.includes(reportFileName), `长答复回执必须保留 summarized 后缀：${long}`).toBeTruthy();
 	expect(long.startsWith("结论：正文"), `长答复回执必须保留主文本开头：${long}`).toBeTruthy();
 });
 

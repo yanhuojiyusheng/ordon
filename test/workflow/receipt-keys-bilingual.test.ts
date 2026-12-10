@@ -23,6 +23,44 @@ it("回执摘要：英文新增要点（verdict/findings/evidence/plan/approach/
 	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
 });
 
+it("回执摘要：英文模板回执（`Summary:`/`Changes:`/`Verification:`/`Risks:`/`Assumptions:` 反引号包裹）可抽取", () => {
+	const reply = [
+		NOISE,
+		"- `Summary:` Phase 3 wave 3 receipt layer localized",
+		"- `Changes:` src/workflow/report.ts key-line normalization",
+		"- `Verification:` pnpm check green with 1039 tests",
+		"- `Risks:` none, suffix text only",
+		"- `Assumptions:` timeout diagnostics and note markers left as-is",
+	].join("\n");
+	const summary = summarizeReceipt(reply, undefined, "t-en-template", "t-en-template.md", 600);
+	for (const marker of [
+		"receipt layer localized",
+		"key-line normalization",
+		"1039 tests",
+		"suffix text only",
+		"note markers left as-is",
+	]) {
+		expect(summary.includes(marker), `反引号英文要点「${marker}」应被抽取：${summary}`).toBeTruthy();
+	}
+	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
+});
+
+it("回执摘要：历史中文回执（粗体/列表前缀/无装饰混写）仍能双兼容抽取", () => {
+	const reply = [
+		NOISE,
+		"- **结论**：历史回执双兼容",
+		"**改动文件**：src/workflow/report.ts",
+		"验证：pnpm unit 全绿",
+		"风险：回执后缀已英译",
+		"未决假设：超时诊断保持原样",
+	].join("\n");
+	const summary = summarizeReceipt(reply, undefined, "t-zh-compat", "t-zh-compat.md", 600);
+	for (const marker of ["历史回执双兼容", "src/workflow/report.ts", "pnpm unit 全绿", "回执后缀已英译", "超时诊断保持原样"]) {
+		expect(summary.includes(marker), `历史中文要点「${marker}」应仍可抽取：${summary}`).toBeTruthy();
+	}
+	expect(!summary.includes("背景噪声"), `非要点行不应挤占摘要：${summary}`).toBeTruthy();
+});
+
 it("回执摘要：旧中文要点抽取不回归", () => {
 	const reply = [
 		NOISE,

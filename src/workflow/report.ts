@@ -11,9 +11,9 @@ export function makeTaskId(): string {
 	return `t-${stamp}-${randomBytes(6).toString("hex")}`;
 }
 
-export const BOARD_UNCHANGED_MARKER = "（共享黑板无变更，沿用本会话前文）";
-export const NOTES_UNCHANGED_MARKER = "（交接笔记无变更，沿用本会话前文）";
-export const FACTS_UNCHANGED_MARKER = "（共享事实无变更，沿用本会话前文）";
+export const BOARD_UNCHANGED_MARKER = "(shared board unchanged; reuse the earlier text in this session)";
+export const NOTES_UNCHANGED_MARKER = "(handover notes unchanged; reuse the earlier text in this session)";
+export const FACTS_UNCHANGED_MARKER = "(shared facts unchanged; reuse the earlier text in this session)";
 export const MAX_NOTES_CHARS = 8_000;
 
 /**
@@ -327,7 +327,7 @@ export function renderReport(input: {
 	const kept = input.delivery?.trim();
 	const result = input.outcome.status === "failed"
 		? (kept ?? (timeoutDetail ? `error: ${failedBody}\n\n${timeoutDetail}` : `error: ${failedBody}`))
-		: input.reply.trim() || "(这一轮没有任何正文输出：status=unknown)";
+		: input.reply.trim() || "(no body output this turn: status=unknown)";
 	const warnings = [
 		input.outcome.status === "failed" && kept ? `error: ${failedBody}` : "",
 		input.outcome.status === "failed" && kept && timeoutDetail ? timeoutDetail : "",
@@ -341,7 +341,7 @@ export function renderReport(input: {
 		`- finished: ${new Date(input.finishedAt).toISOString()} (${seconds}s)`,
 		`- session: ${input.sessionFile}`,
 		`- status: ${input.outcome.status}`,
-		`- boss 亲自动手: ${input.selfEdits} 次`,
+		`- boss self-edits: ${input.selfEdits}`,
 		"",
 		"## Task",
 		"",
@@ -360,15 +360,26 @@ const KEY_HEADING_RE = /^#{1,3}\s+\S/;
 const KEY_ZH_RE = /^(?:结论|总结|摘要|改动|改动文件|修改|变更|验证|测试|结果|未决|未决假设|假设|风险|阻塞|注意事项|下一步)\s*[:：]/;
 const KEY_EN_RE = /^(?:summary|conclusion|results?|verdict|findings?|evidence|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|approach|open\s+questions?|blockers?|next\s+steps?)\s*:/i;
 
+/**
+ * 剥掉「键行」外层的 Markdown 装饰：列表前缀、粗斜体包裹与反引号。
+ *
+ * 交付模板把键写成 `` `Summary:` ``（行内代码包裹），旧实现只剥粗斜体，
+ * 反引号留在键首导致 `KEY_*_RE` 端到端抽取整体 MISS（P2-f）。
+ */
+function stripKeyDecorations(line: string): string {
+	return line
+		.replace(/^(?:[-*+]\s+|\d+\.\s+)/, "")
+		.replace(/^(?:\*\*|__|[*_])([^*_]+?)(?:\*\*|__|[*_])/, "$1")
+		.replace(/`/g, "")
+		.trim();
+}
+
 function isKeySummaryLine(rawLine: string): boolean {
 	const trimmed = rawLine.trim();
 	if (!trimmed) return false;
 	if (KEY_HEADING_RE.test(trimmed)) return true;
-	// 剥离列表项前缀（- / * / 1.）与包裹标签的 Markdown 粗斜体（**结论**： / **Summary:**）。
-	const stripped = trimmed
-		.replace(/^(?:[-*+]\s+|\d+\.\s+)/, "")
-		.replace(/^(?:\*\*|__|[*_])([^*_]+?)(?:\*\*|__|[*_])/, "$1")
-		.trim();
+	// 先剥列表项前缀（- / * / 1.）、粗斜体（**结论**： / **Summary:**）与反引号，再匹配中英双白名单。
+	const stripped = stripKeyDecorations(trimmed);
 	return KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped);
 }
 
@@ -394,17 +405,17 @@ export function summarizeReceipt(
 	if (error) {
 		const base = `[task ${taskId} failed] ${redactCommandSecrets(error.trim())}`;
 		const raw = timeoutDetail ? `${base}\n${timeoutDetail}` : base;
-		return raw.length <= limit ? raw : withReceiptSuffix(raw, `（详见 ${reportFileName}）`, limit);
+		return raw.length <= limit ? raw : withReceiptSuffix(raw, ` (see ${reportFileName})`, limit);
 	}
 	const trimmed = reply.trim();
-	if (!trimmed) return `(无正文输出，详见 ${reportFileName})`;
+	if (!trimmed) return `(no body output; see ${reportFileName})`;
 	if (trimmed.length <= limit) return trimmed;
 
 	const lines = trimmed.split(/\r?\n/);
 	const picked = lines.filter((line) => isKeySummaryLine(line));
 	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
 	if (source.length <= limit) {
-		return withReceiptSuffix(source, `\n…（完整正文见 ${reportFileName}）`, limit);
+		return withReceiptSuffix(source, `\n… (full body in ${reportFileName})`, limit);
 	}
-	return withReceiptSuffix(source, `\n…（已摘要，完整正文见 ${reportFileName}）`, limit);
+	return withReceiptSuffix(source, `\n… (summarized; full body in ${reportFileName})`, limit);
 }
