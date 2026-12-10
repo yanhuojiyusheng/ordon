@@ -271,7 +271,11 @@ function stripExistingSeedHeader(raw: string): string {
 			line.startsWith("[steward 继承认知快照") ||
 			line.startsWith("[steward 角色切换认知快照") ||
 			line.startsWith("说明：") ||
-			line.startsWith("【独立审查要求】")
+			line.startsWith("【独立审查要求】") ||
+			line.startsWith("[steward inherited-context snapshot") ||
+			line.startsWith("[steward role-switch snapshot") ||
+			line.startsWith("Note:") ||
+			line.startsWith("[Independent review requirement]")
 		) {
 			start += 1;
 			continue;

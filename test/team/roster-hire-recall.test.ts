@@ -1161,3 +1161,45 @@ it("memberCompaction：默认开启 bili 与 70% 原生压缩上限，支持三�
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("team/clone-seed 种子头剥离：旧中文与新英文头部均剥离且保留 steward-handover 机器前缀", () => {
+	const meta = {
+		sourceName: "w1",
+		sourceCodename: "阿岩",
+		sourceRole: "manager" as const,
+		targetName: "w1",
+		targetCodename: "阿岩",
+		targetRole: "worker" as const,
+		mode: "role_switch" as const,
+	};
+	const build = (headers: readonly string[], core: string) => [
+		{
+			type: "custom_message",
+			id: "seed",
+			parentId: null,
+			customType: __load6.CLONE_SEED_TYPE,
+			content: [...headers, "[steward-handover h-42]", core].join("\n"),
+		},
+	];
+	const zh = __load6.extractCloneKnowledge(
+		build(["[steward 继承认知快照 · 来源：boss]", "说明：仅继承事实。", "【独立审查要求】必须亲自核实。"], "ZH_INHERITED_CORE"),
+		meta,
+	);
+	expect(zh.seedText.includes("ZH_INHERITED_CORE"), "中文头之后的核心内容必须保留").toBeTruthy();
+	expect(zh.seedText.includes("[steward-handover h-42]"), "机器前缀 [steward-handover <id>] 绝不剥离").toBeTruthy();
+	expect(!zh.seedText.includes("[steward 继承认知快照"), "旧中文种子头应被剥离").toBeTruthy();
+	expect(!zh.seedText.includes("说明：仅继承事实。") && !zh.seedText.includes("【独立审查要求】"), "旧中文说明/审查头应被剥离").toBeTruthy();
+
+	const en = __load6.extractCloneKnowledge(
+		build([
+			"[steward role-switch snapshot · 阿岩(manager → worker)]",
+			"Note: inherited facts only.",
+			"[Independent review requirement] verify everything yourself.",
+		], "EN_INHERITED_CORE"),
+		meta,
+	);
+	expect(en.seedText.includes("EN_INHERITED_CORE"), "英文头之后的核心内容必须保留").toBeTruthy();
+	expect(en.seedText.includes("[steward-handover h-42]"), "机器前缀 [steward-handover <id>] 绝不剥离").toBeTruthy();
+	expect(!en.seedText.includes("[steward role-switch snapshot"), "英文 role-switch 种子头应被剥离").toBeTruthy();
+	expect(!en.seedText.includes("Note: inherited facts only.") && !en.seedText.includes("[Independent review requirement]"), "英文 Note/审查头应被剥离").toBeTruthy();
+});
