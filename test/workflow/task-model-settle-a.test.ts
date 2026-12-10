@@ -7,6 +7,7 @@ import * as __load0 from "../../src/project/paths.ts";
 import { stewardPaths, } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { NOTE_PAUSED } from "../../src/workflow/status.ts";
 import * as __load2 from "../../src/workflow/suspend.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
 
@@ -14,7 +15,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿按「失败报告 + 无在途 + 无有效日志」判，且正常 pending_review 打回不受未结 pending 影响", async () => {
+it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pre-existing orphans are judged by a failed report plus no in-flight run and no valid journal, and a normal pending_review rework is unaffected by open pending entries", async () => {
 	const dir = initGitRepo("steward-g-unit-");
 	const { reportFile } = __load0;
 	const { readTasks, reportStatKey, updateTasks } = __load1;
@@ -22,7 +23,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 	const unique = () => `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 	const writeFailedReport = (path: string, error: string) => {
 		mkdirSync(join(path, ".."), { recursive: true });
-		writeFileSync(path, `# 报告\n\n- status: failed\n- error: ${error}\n\n## Result\n\n(这一轮失败)\n`);
+		writeFileSync(path, `# Report\n\n- status: failed\n- error: ${error}\n\n## Result\n\n(failed this round)\n`);
 	};
 	const seedOrphan = (rt: TestRuntime, taskId: string, path: string, extra?: Partial<AssignedTaskRecord>) => {
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
@@ -31,7 +32,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 				target: "w1",
 				assigner: "boss",
 				assignerLabel: "boss",
-				text: "写点东西",
+				text: "write something",
 				state: "active",
 				reportPath: path,
 				createdAt: Date.now() - 5000,
@@ -50,7 +51,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 	try {
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
-		hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" }]);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ash", role: "worker", department: "fix" }]);
 		saveTeam(paths, team);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-g-unit", deliverToBoss: () => {} }));
 		let runs = 0;
@@ -58,7 +59,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => {
 			runs += 1;
-			return { status: "done", text: "返工完成" };
+			return { status: "done", text: "rework done" };
 		};
 		rt.start();
 
@@ -71,18 +72,18 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			const priorKey = reportStatKey(path);
 			updateTasks(paths, (tasks) => [
 				...tasks,
-				{ sessionId: "other-fg", taskId, target: "w1", text: "写点东西", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\n请返工", priorReportKey: priorKey },
+				{ sessionId: "other-fg", taskId, target: "w1", text: "write something", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\nplease rework", priorReportKey: priorKey },
 			]);
-			expect(digest(path).status, `夹具失败报告应可读为 failed：${JSON.stringify(digest(path))}`).toBe("failed");
-			expect(readTasks(paths).some((t) => t.taskId === taskId), "有效 journal 必须在 readTasks 里可见（否则判据不可达）").toBeTruthy();
+			expect(digest(path).status, `the failure report fixture should read as failed: ${JSON.stringify(digest(path))}`).toBe("failed");
+			expect(readTasks(paths).some((t) => t.taskId === taskId), "the valid journal must be visible in readTasks (otherwise the predicate is unreachable)").toBeTruthy();
 			const before = runs;
-			const talk = await rt.reworkTask("boss", taskId, "请返工");
-			expect(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`).toBeTruthy();
+			const talk = await rt.reworkTask("boss", taskId, "please rework");
+			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
 			// Scheduling is asynchronous: wait for a possibly in-flight rework to finish before asserting "really not redispatched".
 			await rt.settlePending(2000);
-			expect(runs, `有未结 journal 的同 id 孤儿不得重派，runs ${before}→${runs}`).toBe(before);
+			expect(runs, `an orphan with the same id and open journal must not be redispatched, runs ${before}→${runs}`).toBe(before);
 			const kept = rt.assignedTasksOf("w1").find((rec) => rec.taskId === taskId);
-			expect(kept?.state, `不重派时账本必须原样停 active，实际 ${kept?.state}`).toBe("active");
+			expect(kept?.state, `when not redispatched the ledger must stay active as-is, actual ${kept?.state}`).toBe("active");
 			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
 			dropRecord(rt, taskId);
 		}
@@ -95,16 +96,16 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 			seedOrphan(rt, taskId, path);
 			updateTasks(paths, (tasks) => [
 				...tasks,
-				{ sessionId: "other-fg", taskId, target: "w1", text: "写点东西", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\n请返工", priorReportKey: "0:0:0" },
+				{ sessionId: "other-fg", taskId, target: "w1", text: "write something", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\nplease rework", priorReportKey: "0:0:0" },
 			]);
-			expect(!readTasks(paths).some((t) => t.taskId === taskId), "已结算的旧 journal 不得再算有效快照").toBeTruthy();
+			expect(!readTasks(paths).some((t) => t.taskId === taskId), "an already settled old journal must not count as a valid snapshot").toBeTruthy();
 			const before = runs;
-			const talk = await rt.reworkTask("boss", taskId, "请返工");
-			expect(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`).toBeTruthy();
+			const talk = await rt.reworkTask("boss", taskId, "please rework");
+			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
 			await rt.settlePending(5000);
-			expect(runs, `无有效 journal 的失败孤儿必须允许重派，runs ${before}→${runs}`).toBeGreaterThan(before);
+			expect(runs, `a failed orphan without a valid journal must be redispatched, runs ${before}→${runs}`).toBeGreaterThan(before);
 			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === taskId);
-			expect(rec?.state, `重派完工后应回 pending_review，实际 ${rec?.state}`).toBe("pending_review");
+			expect(rec?.state, `after redispatch completes it should return to pending_review, actual ${rec?.state}`).toBe("pending_review");
 			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
 			dropRecord(rt, taskId);
 		}
@@ -117,12 +118,12 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 				started.resolve();
 				return { status: "failed", text: "", error: "rack rack-1 exited" };
 			};
-			const task = await rt.createTask("w1", "写点东西");
+			const task = await rt.createTask("w1", "write something");
 			await started.promise;
 			await rt.settlePending(5000);
 			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
-			expect(rec?.state, `失败终局必须推进 pending_review，实际 ${rec?.state}`).toBe("pending_review");
-			expect(digest(rec!.reportPath).status, `失败报告必须落盘 failed：${JSON.stringify(digest(rec!.reportPath))}`).toBe("failed");
+			expect(rec?.state, `a failed outcome must advance to pending_review, actual ${rec?.state}`).toBe("pending_review");
+			expect(digest(rec!.reportPath).status, `the failure report must be written as failed: ${JSON.stringify(digest(rec!.reportPath))}`).toBe("failed");
 			dropRecord(rt, task.taskId);
 		}
 
@@ -135,24 +136,24 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 				started.resolve();
 				return settle.promise;
 			};
-			const live = await rt.createTask("w1", "在隔离目录里改造模块", undefined, undefined, { isolate: true });
+			const live = await rt.createTask("w1", "refactor a module in the isolated directory", undefined, undefined, { isolate: true });
 			await started.promise;
 			// The ambiguity criterion is propped up by "tasks with an isolated worktree" in scope: an active task without a worktree leaves scopeWts empty and the same case passes (a fake green).
 			const liveWorktree = rt.worktreeOf(live.taskId);
-			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `真 active 必须真带隔离 worktree（否则 scopeWts 为空，歧义保护走不到）：${JSON.stringify(liveWorktree)}`).toBeTruthy();
-			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `真 active 必须仍在账本里且是 active（歧义不能靠孤儿撑起），实际 ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`).toBe("active");
+			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `a truly active task must carry a real isolated worktree (otherwise scopeWts is empty and the ambiguity guard is unreachable): ${JSON.stringify(liveWorktree)}`).toBeTruthy();
+			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `the truly active task must still be in the ledger and active (ambiguity cannot rest on orphans), actual ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`).toBe("active");
 			const orphanId = unique();
 			const orphanPath = reportFile(paths, orphanId);
 			writeFailedReport(orphanPath, "rack rack-1 exited");
 			seedOrphan(rt, orphanId, orphanPath);
 			const doomed = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
-			expect(doomed?.state, `孤儿夹具应停在 active：${JSON.stringify(doomed)}`).toBe("active");
-			const talked = await rt.sendTalk("boss", "w1", "顺便问一下现在到哪步了");
-			expect(talked.ok, `纯 talk 不应误触发孤儿重排：${JSON.stringify(talked)}`).toBeTruthy();
+			expect(doomed?.state, `the orphan fixture should stay active: ${JSON.stringify(doomed)}`).toBe("active");
+			const talked = await rt.sendTalk("boss", "w1", "quick question, how far along are you?");
+			expect(talked.ok, `pure talk must not accidentally trigger orphan re-dispatch: ${JSON.stringify(talked)}`).toBeTruthy();
 			const keptOrphan = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
-			expect(keptOrphan?.state, `纯 talk 不得把孤儿悄悄改成别的状态：${JSON.stringify(keptOrphan)}`).toBe("active");
-			expect(!rt.pending.has(orphanId), "纯 talk 不得把孤儿偷偷入队").toBeTruthy();
-			settle.resolve({ status: "done", text: "隔离任务完工" });
+			expect(keptOrphan?.state, `pure talk must not silently change the orphan to another state: ${JSON.stringify(keptOrphan)}`).toBe("active");
+			expect(!rt.pending.has(orphanId), "pure talk must not secretly enqueue the orphan").toBeTruthy();
+			settle.resolve({ status: "done", text: "isolated task finished" });
 			await rt.settlePending(5000);
 		}
 
@@ -165,20 +166,20 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 				started.resolve();
 				return settle.promise;
 			};
-			const task = await rt.createTask("w1", "独立验证交付");
+			const task = await rt.createTask("w1", "independent verification delivery");
 			await started.promise;
 			rt.delivery.deliverReport(
 				rt.team.members.w1!,
-				{ kind: "report", generation: 1, reportKind: "done", escalate: false, taskId: task.taskId, text: "明确已经正式交付的正文" },
+				{ kind: "report", generation: 1, reportKind: "done", escalate: false, taskId: task.taskId, text: "explicitly delivered body" },
 			);
 			const before = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
-			expect(before?.state === "pending_review" && before.reportedDone === true, `report(done) 后应为待验收：${JSON.stringify(before)}`).toBeTruthy();
-			expect(rt.pending.has(task.taskId), "原轮未结束时 pending 里应仍有它").toBeTruthy();
-			const talk = await rt.reworkTask("boss", task.taskId, "请返工");
-			expect(talk.ok, `reworkTask 应返回 ok：${JSON.stringify(talk)}`).toBeTruthy();
+			expect(before?.state === "pending_review" && before.reportedDone === true, `after report(done) it should be pending review: ${JSON.stringify(before)}`).toBeTruthy();
+			expect(rt.pending.has(task.taskId), "while the original round is unfinished it should still be in pending").toBeTruthy();
+			const talk = await rt.reworkTask("boss", task.taskId, "please rework");
+			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
 			const after = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
-			expect(after?.state === "active" && after.reportedDone === false, `打回后必须回 active 且清 reportedDone，实际 ${JSON.stringify(after)}`).toBeTruthy();
-			settle.resolve({ status: "done", text: "返工后的交付" });
+			expect(after?.state === "active" && after.reportedDone === false, `after rework it must be active again with reportedDone cleared, actual ${JSON.stringify(after)}`).toBeTruthy();
+			settle.resolve({ status: "done", text: "delivery after rework" });
 		}
 
 		await rt.settlePending(5000);
@@ -188,7 +189,7 @@ it("task-model/g-unit：失败工单进 pending_review 可返工，存量孤儿�
 	}
 });
 
-it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文（报告文件也要保留）", async () => {
+it("Settle/H: a same-round failure after a formal report(done) must not overwrite the delivered body (and the report file must survive)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-h-delivery-"));
 	try {
 		buildSampleTeam(dir);
@@ -204,10 +205,10 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		};
 		rt.start();
 		const handler = rt.pool.eventHandlers[0]!;
-		const DELIVERY = "结论：已修好，见 lib/hooks.ts:347";
+		const DELIVERY = "Conclusion: fixed, see lib/hooks.ts:347";
 
 		// ---- positive: report(done) then the same turn fails ----
-		const t1 = await rt.createTask("w1", "修主题切换闪烁");
+		const t1 = await rt.createTask("w1", "fix the theme-switch flicker");
 		await entered.promise;
 		handler("w1", {
 			kind: "report",
@@ -219,19 +220,19 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 		});
 		await new Promise((resolve) => setImmediate(resolve));
 		const beforeFail = rt.assignedTasks.get(t1.taskId);
-		expect(beforeFail?.lastReportText, `交付正文应已落账：${JSON.stringify(beforeFail?.lastReportText)}`).toBe(DELIVERY);
-		expect(beforeFail?.reportedDone, "应记下已正式交卷").toBe(true);
+		expect(beforeFail?.lastReportText, `the delivered body should be in the ledger: ${JSON.stringify(beforeFail?.lastReportText)}`).toBe(DELIVERY);
+		expect(beforeFail?.reportedDone, "must record the formal delivery").toBe(true);
 
 		holdTurn.resolve();
 		await rt.settlePending(3000);
 		const afterFail = rt.assignedTasks.get(t1.taskId);
-		expect(afterFail?.lastReportText, `同回合失败不得覆盖交付正文，实际 ${JSON.stringify(afterFail?.lastReportText)}`).toBe(DELIVERY);
-		expect(afterFail?.reportedDone, "失败回合不得清掉已交卷标记").toBe(true);
-		expect(afterFail?.state, `失败后应停在 pending_review 等验收，实际 ${afterFail?.state}`).toBe("pending_review");
+		expect(afterFail?.lastReportText, `a same-round failure must not overwrite the delivered body, actual ${JSON.stringify(afterFail?.lastReportText)}`).toBe(DELIVERY);
+		expect(afterFail?.reportedDone, "a failed round must not clear the delivered flag").toBe(true);
+		expect(afterFail?.state, `after a failure it should wait in pending_review for acceptance, actual ${afterFail?.state}`).toBe("pending_review");
 
 		// Consumer 1: the [LAST REPORT] echoed in the state block must also be the delivered body.
 		const taskText = rt.getTaskText({ taskId: t1.taskId });
-		expect(taskText.includes(DELIVERY) && taskText.includes("[LAST REPORT]"), `状态块 [LAST REPORT] 应含交付正文：\n${taskText}`).toBeTruthy();
+		expect(taskText.includes(DELIVERY) && taskText.includes("[LAST REPORT]"), `the [LAST REPORT] block should carry the delivered body:\n${taskText}`).toBeTruthy();
 
 		// Consumer 2: a body appearing in the handover book must also appear in the report file (never "the body only lives in handover.json").
 		const handoverTexts: string[] = [];
@@ -252,19 +253,19 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 
 		// The automatic report (written by settleTaskOutcome): the body sits under `## Result`, diagnostics under the existing `## Warnings`, status is still failed.
 		const autoBody = readFileSync(t1.reportPath, "utf8");
-		expect(autoBody.includes("- status: failed"), `自动报告应标出失败：\n${autoBody}`).toBeTruthy();
-		expect(autoBody.includes(DELIVERY), `自动报告应保留正式交付正文：\n${autoBody}`).toBeTruthy();
-		expect(!autoBody.includes("> 本轮失败"), `诊断不得内联进正文段：\n${autoBody}`).toBeTruthy();
-		expect(autoBody.includes("## Warnings") && autoBody.includes("error: temporary rack failure"), `失败诊断应挪进 ## Warnings：\n${autoBody}`).toBeTruthy();
-		expect(handoverTexts.every((text) => autoBody.includes(text)), `交接簿里的正文报告文件里也必须有：${JSON.stringify(handoverTexts)}`).toBeTruthy();
+		expect(autoBody.includes("- status: failed"), `the automatic report should mark the failure:\n${autoBody}`).toBeTruthy();
+		expect(autoBody.includes(DELIVERY), `the automatic report should keep the formal delivered body:\n${autoBody}`).toBeTruthy();
+		expect(!autoBody.includes("> Round failed"), `diagnostics must not be inlined into the body section:\n${autoBody}`).toBeTruthy();
+		expect(autoBody.includes("## Warnings") && autoBody.includes("error: temporary rack failure"), `failure diagnostics should move into ## Warnings:\n${autoBody}`).toBeTruthy();
+		expect(handoverTexts.every((text) => autoBody.includes(text)), `handover entries must also appear in the report file: ${JSON.stringify(handoverTexts)}`).toBeTruthy();
 
 		// The final file (written by finish_task) must preserve the body as well.
-		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "验收通过" });
-		expect(fin.ok, `验收结单应成功：${JSON.stringify(fin)}`).toBeTruthy();
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "accepted" });
+		expect(fin.ok, `acceptance close should succeed: ${JSON.stringify(fin)}`).toBeTruthy();
 		const finalBody = readFileSync(t1.reportPath, "utf8");
-		expect(finalBody.includes(DELIVERY), `最终报告应保留交付正文：\n${finalBody}`).toBeTruthy();
-		expect(!finalBody.includes("error: temporary rack failure"), `最终报告不得把正文换成裸 error：\n${finalBody}`).toBeTruthy();
-		expect(!finalBody.includes("## Warnings"), `正常验收（status=done）不该凭空多出 Warnings 段：\n${finalBody}`).toBeTruthy();
+		expect(finalBody.includes(DELIVERY), `the final report should keep the delivered body:\n${finalBody}`).toBeTruthy();
+		expect(!finalBody.includes("error: temporary rack failure"), `the final report must not replace the body with a bare error:\n${finalBody}`).toBeTruthy();
+		expect(!finalBody.includes("## Warnings"), `a normal acceptance (status=done) should not invent a Warnings section:\n${finalBody}`).toBeTruthy();
 
 		// ---- reverse 1: a pure failure (no report(done)) still uses the old format ----
 		const entered2 = deferred<void>();
@@ -274,25 +275,25 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 			await holdTurn2.promise;
 			return { status: "failed", text: "", error: "rack rack-1 exited (code=7, signal=null)" };
 		};
-		const t2 = await rt.createTask("w2", "跑一次冒烟");
+		const t2 = await rt.createTask("w2", "run a smoke test");
 		await entered2.promise;
 		holdTurn2.resolve();
 		await rt.settlePending(3000);
 		const plain = rt.assignedTasks.get(t2.taskId);
-		expect(plain?.lastReportText, `纯失败应写失败文案，实际 ${JSON.stringify(plain?.lastReportText)}`).toBe("Failed: rack rack-1 exited (code=7, signal=null)");
-		expect(plain?.reportedDone, "纯失败不应被记成已交卷").not.toBe(true);
+		expect(plain?.lastReportText, `a pure failure should write the failure text, actual ${JSON.stringify(plain?.lastReportText)}`).toBe("Failed: rack rack-1 exited (code=7, signal=null)");
+		expect(plain?.reportedDone, "a pure failure must not be recorded as delivered").not.toBe(true);
 		const plainBody = readFileSync(t2.reportPath, "utf8");
-		expect(plainBody.includes("## Result\n\nerror: rack rack-1 exited (code=7, signal=null)"), `纯失败报告应保持旧 error 格式：\n${plainBody}`).toBeTruthy();
-		expect(!plainBody.includes("## Warnings"), `纯失败报告不得新增 Warnings 段：\n${plainBody}`).toBeTruthy();
+		expect(plainBody.includes("## Result\n\nerror: rack rack-1 exited (code=7, signal=null)"), `a pure-failure report should keep the legacy error format:\n${plainBody}`).toBeTruthy();
+		expect(!plainBody.includes("## Warnings"), `a pure-failure report must not add a Warnings section:\n${plainBody}`).toBeTruthy();
 
 		// A counter-example that must not regress: after a pure-failure task is closed by finish_task(done), the report keeps the old `failed ? ... : reply` shape,
 		// `- status` becomes done, `## Result` holds the member's body (here the failure copy), and no `## Warnings` may appear out of nowhere.
-		const plainFin = await rt.finishTask("boss", t2.taskId, { outcome: "done", summary: "验收：这轮确实没产出" });
-		expect(plainFin.ok, `纯失败工单也应能验收结单：${JSON.stringify(plainFin)}`).toBeTruthy();
+		const plainFin = await rt.finishTask("boss", t2.taskId, { outcome: "done", summary: "acceptance: this round indeed produced nothing" });
+		expect(plainFin.ok, `a pure-failure task should still be accepted and closed: ${JSON.stringify(plainFin)}`).toBeTruthy();
 		const plainFinalBody = readFileSync(t2.reportPath, "utf8");
-		expect(plainFinalBody.includes("- status: done"), `结单后应标 done：\n${plainFinalBody}`).toBeTruthy();
-		expect(plainFinalBody.includes("Failed: rack rack-1 exited (code=7, signal=null)"), `结单报告应保留失败文案：\n${plainFinalBody}`).toBeTruthy();
-		expect(!plainFinalBody.includes("## Warnings"), `没交过正式正文的工单结单时不得新增 Warnings：\n${plainFinalBody}`).toBeTruthy();
+		expect(plainFinalBody.includes("- status: done"), `after closing it should be marked done:\n${plainFinalBody}`).toBeTruthy();
+		expect(plainFinalBody.includes("Failed: rack rack-1 exited (code=7, signal=null)"), `the closing report should keep the failure text:\n${plainFinalBody}`).toBeTruthy();
+		expect(!plainFinalBody.includes("## Warnings"), `a task that never delivered a formal body must not gain a Warnings section on close:\n${plainFinalBody}`).toBeTruthy();
 
 		// ---- cancellation gate: the cancellation summary must not be moved off its original `## Result` path ----
 		const entered4 = deferred<void>();
@@ -311,22 +312,22 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 			]);
 			return { status: "failed", text: "", error: "temporary rack failure" };
 		};
-		const t4 = await rt.createTask("w1", "改默认并发数");
+		const t4 = await rt.createTask("w1", "change the default concurrency");
 		await entered4.promise;
-		handler("w1", { kind: "report", generation: 1, taskId: t4.taskId, reportKind: "done", escalate: false, text: "取消前交付" });
+		handler("w1", { kind: "report", generation: 1, taskId: t4.taskId, reportKind: "done", escalate: false, text: "delivered before cancel" });
 		await new Promise((resolve) => setImmediate(resolve));
 		const cancel = await rt.finishTask("boss", t4.taskId, { outcome: "cancelled" });
-		expect(cancel.ok, `取消应成功：${JSON.stringify(cancel)}`).toBeTruthy();
+		expect(cancel.ok, `cancel should succeed: ${JSON.stringify(cancel)}`).toBeTruthy();
 		holdTurn4.resolve();
 		await rt.settlePending(3000);
 		const cancelBody = readFileSync(t4.reportPath, "utf8");
 		// The cancellation criterion has flipped (boss 08:09): when a task with confirmed formal delivery is cancelled, `## Result` must keep the delivered body and
 		// the diagnostic (`error: cancelled`) moves into the existing `## Warnings` section — cancelling must not wipe what the member handed in.
 		const cancelResult = cancelBody.split("\n## Result\n\n")[1]?.split("\n\n##")[0]?.trim() ?? "";
-		expect(cancelResult, `取消报告的 ## Result 必须是正式交付正文：\n${cancelBody}`).toBe("取消前交付");
-		expect(!cancelResult.includes("[验收结单"), `取消报告不得带验收结单尾注：\n${cancelBody}`).toBeTruthy();
-		expect(cancelBody.includes("- status: failed"), `取消必须保留 failed 状态：\n${cancelBody}`).toBeTruthy();
-		expect(cancelBody.includes("## Warnings\n\nerror: cancelled"), `取消原因必须在 ## Warnings 里可见：\n${cancelBody}`).toBeTruthy();
+		expect(cancelResult, `the cancel report ## Result must be the formal delivered body:\n${cancelBody}`).toBe("delivered before cancel");
+		expect(!cancelResult.includes("[accept & settle"), `the cancel report must not carry an acceptance footer:\n${cancelBody}`).toBeTruthy();
+		expect(cancelBody.includes("- status: failed"), `cancel must keep the failed status:\n${cancelBody}`).toBeTruthy();
+		expect(cancelBody.includes("## Warnings\n\nerror: cancelled"), `the cancel reason must be visible in ## Warnings:\n${cancelBody}`).toBeTruthy();
 
 		// ---- reverse 2: report(done) twice, the last one wins (F8 does not regress) ----
 		const entered3 = deferred<void>();
@@ -336,27 +337,27 @@ it("结算/H：正式 report(done) 后同回合失败，不得覆盖交付正文
 			await holdTurn3.promise;
 			return { status: "failed", text: "", error: "boom" };
 		};
-		const t3 = await rt.createTask("w1", "改配置默认值");
+		const t3 = await rt.createTask("w1", "change the config default");
 		await entered3.promise;
-		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "第一版交付" });
+		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "first delivery" });
 		await new Promise((resolve) => setImmediate(resolve));
-		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "第二版交付（覆盖第一版）" });
+		handler("w1", { kind: "report", generation: 1, taskId: t3.taskId, reportKind: "done", escalate: false, text: "second delivery (overrides the first)" });
 		await new Promise((resolve) => setImmediate(resolve));
 		const rec3 = rt.assignedTasks.get(t3.taskId);
-		expect(rec3?.lastReportText, `重复交卷应以最后一次为准，实际 ${JSON.stringify(rec3?.lastReportText)}`).toBe("第二版交付（覆盖第一版）");
+		expect(rec3?.lastReportText, `a repeated delivery should keep the last one, actual ${JSON.stringify(rec3?.lastReportText)}`).toBe("second delivery (overrides the first)");
 		holdTurn3.resolve();
 		await rt.settlePending(3000);
 		const after3 = rt.assignedTasks.get(t3.taskId);
-		expect(after3?.lastReportText, `重复交卷后再失败仍应保留最后交付正文，实际 ${JSON.stringify(after3?.lastReportText)}`).toBe("第二版交付（覆盖第一版）");
+		expect(after3?.lastReportText, `a later failure after a repeated delivery should still keep the last delivered body, actual ${JSON.stringify(after3?.lastReportText)}`).toBe("second delivery (overrides the first)");
 		const body3 = readFileSync(t3.reportPath, "utf8");
-		expect(body3.includes("第二版交付（覆盖第一版）") && !body3.includes("第一版交付"), `报告只应保留最后交付正文：\n${body3}`).toBeTruthy();
+		expect(body3.includes("second delivery (overrides the first)") && !body3.includes("first delivery"), `the report should keep only the last delivered body:\n${body3}`).toBeTruthy();
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 恢复后只补报告、不整轮重跑（七节回归；/var/tmp 临时目录避开 /tmp inode 紧张）", async () => {
+it("task-model/p1-abort-settle: after report(done) → round aborted → recovery only backfills the report without re-running the whole round (seven-section regression; /var/tmp scratch dir avoids /tmp inode pressure)", async () => {
 	const writableTmpRoot = () => {
 		try {
 			accessSync("/var/tmp", constants.W_OK);
@@ -412,9 +413,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			if (predicate()) return true;
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
-		expect(false, `等待超时（${timeoutMs}ms）：${what}`).toBeTruthy();
+		expect(false, `timed out waiting (${timeoutMs}ms): ${what}`).toBeTruthy();
 	};
-	const DELIVERY = "结论：防抖改好了，见 lib/hooks.ts:347";
+	const DELIVERY = "Conclusion: debounce fixed, see lib/hooks.ts:347";
 	/**
 	 * Turn stub: `onRound` decides how this round ends — returning `true` means "submit first, then wait for this very task to be aborted"
 	 * (the correct observation window, boss's gate criterion); returning `false` means this round simply runs to completion.
@@ -440,7 +441,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			}
 			await new Promise((resolve) => setImmediate(resolve));
 			exit.resolve(runs);
-			return waitAbort ? { status: "failed", text: "", error: "cancelled" } : { status: "done", text: "正常跑完" };
+			return waitAbort ? { status: "failed", text: "", error: "cancelled" } : { status: "done", text: "ran to completion" };
 		};
 		return {
 			runTask,
@@ -451,7 +452,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			waitEnter: async (round: number) => {
 				const timeoutAt = Date.now() + 5_000;
 				while (entered.length < round) {
-					expect(Date.now(), `回合 ${round} 在 5s 内没有开跑（runs=${runs}）`).toBeLessThan(timeoutAt);
+					expect(Date.now(), `round ${round} did not start within 5s (runs=${runs})`).toBeLessThan(timeoutAt);
 					await new Promise((resolve) => setTimeout(resolve, 10));
 				}
 			},
@@ -479,7 +480,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 		const liveId = [...rt.pending.entries()].find(([, task]) => task.target === "w1")?.[0];
 		const recs = [...rt.assignedTasks.values()].filter((item) => item.target === "w1");
 		const taskId = liveId ?? recs.sort((a, b) => b.createdAt - a.createdAt)[0]?.taskId;
-		expect(taskId, "交卷前账本里必须有 w1 的工单").toBeTruthy();
+		expect(taskId, "the ledger must hold a w1 task before delivery").toBeTruthy();
 		rt.pool.eventHandlers[0]!("w1", { kind: "report", generation: 1, escalate: false, taskId, reportKind: "done", text });
 		await new Promise((resolve) => setImmediate(resolve));
 	};
@@ -506,27 +507,27 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			task = await rt.createTask("w1", "改 hooks 的防抖");
+			task = await rt.createTask("w1", "fix the hooks debounce");
 			await run.waitEnter(1);
-			expect(rt.assignedTasks.get(task.taskId)?.reportedDone, "report(done) 后账本应记已交卷").toBe(true);
-			const paused = await rt.pauseWork("P1 暂停");
+			expect(rt.assignedTasks.get(task.taskId)?.reportedDone, "after report(done) the ledger should record the delivery").toBe(true);
+			const paused = await rt.pauseWork("P1 pause");
 			await run.exited(1);
 			await waitReport(task);
-			console.log(`[1 交卷+暂停] pausedTasks=${paused.pausedTasks} report=${existsSync(task.reportPath)}`);
+			console.log(`[1 delivered+paused] pausedTasks=${paused.pausedTasks} report=${existsSync(task.reportPath)}`);
 			const result = resultSection(reportText(task));
-			console.log(`[1 abort 收尾后] report=${existsSync(task.reportPath)} result=${JSON.stringify(result)} runs=${run.runs()}`);
-			expect(run.runs(), `已交卷 + abort 不得整轮重跑，实际 runTask ${run.runs()} 次`).toBe(1);
-			expect(result.includes("结论：防抖改好了"), `## Result 必须是交付正文，实际 ${JSON.stringify(result)}`).toBeTruthy();
-			expect(!result.includes("这一轮没有任何正文输出"), `不得把交付正文丢成空正文：${JSON.stringify(result)}`).toBeTruthy();
-			expect(!result.includes("cancelled"), `abort 的运行状态不得写进 ## Result：${JSON.stringify(result)}`).toBeTruthy();
-			expect(rt.assignedTasks.get(task.taskId)?.state, `账本应停在待验收：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
+			console.log(`[1 after abort cleanup] report=${existsSync(task.reportPath)} result=${JSON.stringify(result)} runs=${run.runs()}`);
+			expect(run.runs(), `delivered + aborted must not re-run the whole round, actual runTask count ${run.runs()}`).toBe(1);
+			expect(result.includes("Conclusion: debounce fixed"), `## Result must be the delivered body, actual ${JSON.stringify(result)}`).toBeTruthy();
+			expect(!result.includes("(no body output this turn"), `must not drop the delivered body into an empty body: ${JSON.stringify(result)}`).toBeTruthy();
+			expect(!result.includes("cancelled"), `the abort run status must not land in ## Result: ${JSON.stringify(result)}`).toBeTruthy();
+			expect(rt.assignedTasks.get(task.taskId)?.state, `the ledger should wait for acceptance: ${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
 			// This version no longer strips pause snapshots by taskId: records are kept and tasks are filtered by the existing settled predicate, so a member's paused identity survives.
 			// Direction flipped: after the backfill this entry must be **kept as is** (the taskId and the generation both match).
-			expect(rt.pausedTasks.some((entry) => entry.taskId === task.taskId && (entry.generation ?? 1) === 1), `补写报告后暂停记录必须原样保留（不许按 taskId 摘快照）：${JSON.stringify(rt.pausedTasks)}`).toBeTruthy();
-			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `本次执行完的 journal 行应删掉，实际 ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(0);
-			expect(rt.tracker.get("w1")?.note, `暂停 note 不得被覆盖：${JSON.stringify(rt.tracker.get("w1"))}`).toBe("paused（waiting for resume）");
+			expect(rt.pausedTasks.some((entry) => entry.taskId === task.taskId && (entry.generation ?? 1) === 1), `pause records must be preserved as-is after backfilling the report (no snapshot removal by taskId): ${JSON.stringify(rt.pausedTasks)}`).toBeTruthy();
+			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `the current run journal row should be deleted, actual ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(0);
+			expect(rt.tracker.get("w1")?.note, `the pause note must not be overwritten: ${JSON.stringify(rt.tracker.get("w1"))}`).toBe(NOTE_PAUSED);
 			const receipts = rt.inserts.filter((item) => item.text.includes("[reply from") && item.text.includes(task.taskId));
-			expect(receipts.length, `已发过的回执不得再发第二遍：${JSON.stringify(receipts)}`).toBe(0);
+			expect(receipts.length, `receipts already sent must not be sent twice: ${JSON.stringify(receipts)}`).toBe(0);
 			rt.stop();
 		}
 
@@ -537,32 +538,32 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			startedRuntimes.push(rt);
 			let task;
 			const run = makeRuns(async () => {
-				await deliverDone(rt, "结论：默认值改好了");
+				await deliverDone(rt, "Conclusion: default fixed");
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			task = await rt.createTask("w1", "改 config 的默认值");
+			task = await rt.createTask("w1", "change the config default");
 			await run.waitEnter(1);
 			// Put a directory with the same name on the report path first: renaming onto an existing directory always fails with EISDIR. It must be in place before abort; one step late and the write succeeds.
 			mkdirSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true });
-			await rt.pauseWork("P1 暂停-写失败");
+			await rt.pauseWork("P1 pause - write failure");
 			await run.exited(1);
 			const failed = rt.assignedTasks.get(task.taskId);
-			console.log(`[2 写失败后] state=${failed?.state} rd=${failed?.reportedDone} journal=${rawRows().filter((r) => r.taskId === task.taskId).length} pausedTasks=${rt.pausedTasks.length}`);
-			expect(failed?.reportedDone, `写失败后已交卷记录不得被抹掉：${JSON.stringify(failed)}`).toBe(true);
-			expect(!existsSync(task.reportPath) || !statSync(task.reportPath).isFile(), `写失败不得留下半份报告：${task.reportPath}`).toBeTruthy();
-			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `写失败后 journal 行不得被删：${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(1);
-			expect(rt.pausedTasks.some((item) => item.taskId === task.taskId), "写失败后暂停快照不得被剔（否则摘要虚报已恢复、且无处再跑）").toBeTruthy();
+			console.log(`[2 after write failure] state=${failed?.state} rd=${failed?.reportedDone} journal=${rawRows().filter((r) => r.taskId === task.taskId).length} pausedTasks=${rt.pausedTasks.length}`);
+			expect(failed?.reportedDone, `the delivered record must survive a write failure: ${JSON.stringify(failed)}`).toBe(true);
+			expect(!existsSync(task.reportPath) || !statSync(task.reportPath).isFile(), `a write failure must not leave a half-written report: ${task.reportPath}`).toBeTruthy();
+			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `the journal row must not be deleted after a write failure: ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(1);
+			expect(rt.pausedTasks.some((item) => item.taskId === task.taskId), "the pause snapshot must not be dropped after a write failure (otherwise the summary falsely reports recovery and nothing can run)").toBeTruthy();
 			// Once disk writes are fixed, the resume path must be able to run once more and backfill the report (a failure is not silently swallowed work).
 			rmSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true, force: true });
-			console.log(`[2 故障排除后] path_exists=${existsSync(join(pathsNow().reports, `${task.taskId}.md`))}`);
+			console.log(`[2 after fault cleared] path_exists=${existsSync(join(pathsNow().reports, `${task.taskId}.md`))}`);
 			const retry = makeRuns(async () => {
-				await deliverDone(rt, "结论：重跑后补写的默认值");
+				await deliverDone(rt, "Conclusion: default backfilled by the rerun");
 				return false; // The fault is cleared: this rerun completes normally and settles (it must be able to write the report out)
 			});
 			rt.pool.runTask = retry.runTask;
 			const resumed = await rt.resumeWork();
-			expect(resumed.resumedTasks, `写失败后恢复必须把这 1 条重新跑起来，实际 ${JSON.stringify(resumed)}`).toBe(1);
+			expect(resumed.resumedTasks, `recovery after a write failure must re-run this one entry, actual ${JSON.stringify(resumed)}`).toBe(1);
 			await retry.waitEnter(1);
 			// The same round was cancelled once first: `executeTaskBody`'s entry guard exits right there and `armed` is void —
 			// only a second resume really reruns a round (attack surface: the resume path must not treat a "voided round" as settled).
@@ -571,9 +572,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			await waitReport(task);
 			for (let i = 0; i < 20 && rt.pending.size > 0; i += 1) await rt.settlePending(200);
 			await rt.settlePending(3000);
-			console.log(`[2 补写] report=${existsSync(task.reportPath)} result=${JSON.stringify(resultSection(reportText(task)))}`);
-			expect(existsSync(task.reportPath), `重跑后必须补写报告：${task.reportPath}`).toBeTruthy();
-			expect(resultSection(reportText(task)).includes("重跑后补写的默认值"), "补写的报告应是重跑那一轮的交卷正文").toBeTruthy();
+			console.log(`[2 backfill] report=${existsSync(task.reportPath)} result=${JSON.stringify(resultSection(reportText(task)))}`);
+			expect(existsSync(task.reportPath), `the report must be backfilled after the rerun: ${task.reportPath}`).toBeTruthy();
+			expect(resultSection(reportText(task)).includes("default backfilled by the rerun"), "the backfilled report should be the delivery body from the rerun round").toBeTruthy();
 			rt.stop();
 		}
 
@@ -584,35 +585,35 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			startedRuntimes.push(rt);
 			const run = makeRuns(async (round) => {
 				if (round > 1) return true; // Rework round: do not submit, wait for abort
-				await deliverDone(rt, "结论：第一版交付");
+				await deliverDone(rt, "Conclusion: first delivery");
 				return false;
 			});
 			rt.pool.runTask = run.runTask;
-			const task = await rt.createTask("w1", "写迁移脚本");
+			const task = await rt.createTask("w1", "write the migration script");
 			await run.waitEnter(1);
 			await run.exited(1);
 			// After the round returns `settleTaskOutcome` still has an async tail (write the report, then push the terminal state): wait for it to settle before reworking,
 			// otherwise the `active` written by the rework is overwritten back to `pending_review` by that round's tail.
 			await rt.settlePending(3000);
-			expect(rt.assignedTasks.get(task.taskId)?.state, "首轮正常结算应进待验收").toBe("pending_review");
-			const talk = await rt.reworkTask("boss", task.taskId, "报告不完整");
-			expect(talk.ok, `打回应成功：${JSON.stringify(talk)}`).toBeTruthy();
+			expect(rt.assignedTasks.get(task.taskId)?.state, "a normal first-round settle should enter pending review").toBe("pending_review");
+			const talk = await rt.reworkTask("boss", task.taskId, "report incomplete");
+			expect(talk.ok, `rework should succeed: ${JSON.stringify(talk)}`).toBeTruthy();
 			const reworked = rt.assignedTasks.get(task.taskId);
-			expect(reworked?.state === "active" && reworked.reportedDone === false, `打回后账本必须回 active 且清 reportedDone：${JSON.stringify(reworked)}`).toBeTruthy();
+			expect(reworked?.state === "active" && reworked.reportedDone === false, `after rework the ledger must return to active with reportedDone cleared: ${JSON.stringify(reworked)}`).toBeTruthy();
 			await run.waitEnter(2);
-			await rt.pauseWork("P1 暂停-返工");
+			await rt.pauseWork("P1 pause - rework");
 			await run.exited(2);
-			console.log(`[3 返工 abort 后] state=${rt.assignedTasks.get(task.taskId)?.state} rd=${rt.assignedTasks.get(task.taskId)?.reportedDone} runs=${run.runs()}`);
-			expect(rt.assignedTasks.get(task.taskId)?.state, `同 ID 真返工不得被推成待验收：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("active");
+			console.log(`[3 after rework abort] state=${rt.assignedTasks.get(task.taskId)?.state} rd=${rt.assignedTasks.get(task.taskId)?.reportedDone} runs=${run.runs()}`);
+			expect(rt.assignedTasks.get(task.taskId)?.state, `a true same-id rework must not be pushed into pending review: ${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("active");
 			const reworkRetry = makeRuns(async () => false);
 			rt.pool.runTask = reworkRetry.runTask;
 			const resumedRework = await rt.resumeWork();
 			// A rework that never submitted is written off as "settled" and its report gets written, so the resume path can never queue it again — this case first pins down "it was queued".
-			expect(resumedRework.resumedTasks, `同 ID 真返工必须被重新排上（未交卷不得被当成已结算），实际 ${JSON.stringify(resumedRework)}`).toBeGreaterThanOrEqual(1);
+			expect(resumedRework.resumedTasks, `a true same-id rework must be rescheduled (an undelivered task must not count as settled), actual ${JSON.stringify(resumedRework)}`).toBeGreaterThanOrEqual(1);
 			await reworkRetry.waitEnter(1);
 			await reworkRetry.exited(1);
-			console.log(`[3 恢复后重跑] runs=${run.runs() + reworkRetry.runs()}`);
-			expect(run.runs() + reworkRetry.runs(), `同 ID 真返工必须再重跑一轮，实际 runTask ${run.runs() + reworkRetry.runs()} 次`).toBeGreaterThanOrEqual(3);
+			console.log(`[3 rerun after recovery] runs=${run.runs() + reworkRetry.runs()}`);
+			expect(run.runs() + reworkRetry.runs(), `a true same-id rework must run another round, actual runTask count ${run.runs() + reworkRetry.runs()}`).toBeGreaterThanOrEqual(3);
 			rt.stop();
 		}
 
@@ -623,20 +624,20 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			startedRuntimes.push(rt);
 			let task;
 			const run = makeRuns(async () => {
-				await deliverDone(rt, "结论：无会话也交付了");
+				await deliverDone(rt, "Conclusion: delivered even without a session");
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			task = await rt.createTask("w1", "改临时脚本");
+			task = await rt.createTask("w1", "change the temporary script");
 			await run.waitEnter(1);
-			await rt.pauseWork("P1 暂停-无会话");
+			await rt.pauseWork("P1 pause - no session");
 			await run.exited(1);
-			console.log(`[4 无会话] report=${existsSync(task.reportPath)} tasksJson=${existsSync(pathsNow().tasks)} runs=${run.runs()}`);
-			expect(existsSync(task.reportPath), `无 sessionId 也必须把报告写出来：${task.reportPath}`).toBeTruthy();
-			expect(resultSection(reportText(task)).includes("无会话也交付了"), "无会话报告也要有交付正文").toBeTruthy();
+			console.log(`[4 no session] report=${existsSync(task.reportPath)} tasksJson=${existsSync(pathsNow().tasks)} runs=${run.runs()}`);
+			expect(existsSync(task.reportPath), `the report must be written even without a sessionId: ${task.reportPath}`).toBeTruthy();
+			expect(resultSection(reportText(task)).includes("delivered even without a session"), "a sessionless report must still carry the delivered body").toBeTruthy();
 			// Without a session the `updateTasks` branch is skipped entirely: that file must not contain a row for this task (earlier cases may already have created it).
-			expect(!rawRows().some((row) => row.taskId === task.taskId), `无 sessionId 时 tasks.json 不得写这条行：${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBeTruthy();
-			expect(run.runs(), `无会话下已交卷 + abort 同样不得重跑，实际 ${run.runs()} 次`).toBe(1);
+			expect(!rawRows().some((row) => row.taskId === task.taskId), `without a sessionId this row must not be written to tasks.json: ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBeTruthy();
+			expect(run.runs(), `delivered + aborted without a session must not rerun either, actual ${run.runs()}`).toBe(1);
 			rt.stop();
 		}
 
@@ -647,18 +648,18 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			startedRuntimes.push(rt);
 			let task;
 			const run = makeRuns(async () => {
-				await deliverDone(rt, "结论：取消前已交付");
+				await deliverDone(rt, "Conclusion: delivered before the cancel");
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			task = await rt.createTask("w1", "改 lint 规则");
+			task = await rt.createTask("w1", "change the lint rule");
 			await run.waitEnter(1);
 			rmSync(join(pathsNow().reports, `${task.taskId}.md`), { force: true });
-			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "派活人取消（已交卷）" });
-			expect(cancelled.ok, `取消应成功：${JSON.stringify(cancelled)}`).toBeTruthy();
+			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "assigner cancelled (already delivered)" });
+			expect(cancelled.ok, `cancel should succeed: ${JSON.stringify(cancelled)}`).toBeTruthy();
 			await run.exited(1);
-			console.log(`[5 取消后] state=${rt.assignedTasks.get(task.taskId)?.state} rd=${rt.assignedTasks.get(task.taskId)?.reportedDone} journal=${rawRows().filter((r) => r.taskId === task.taskId).length} pausedTasks=${rt.pausedTasks.length}`);
-			expect(run.runs(), `取消后不得再重跑一轮，实际 ${run.runs()} 次`).toBe(1);
+			console.log(`[5 after cancel] state=${rt.assignedTasks.get(task.taskId)?.state} rd=${rt.assignedTasks.get(task.taskId)?.reportedDone} journal=${rawRows().filter((r) => r.taskId === task.taskId).length} pausedTasks=${rt.pausedTasks.length}`);
+			expect(run.runs(), `a cancel must not trigger another round, actual ${run.runs()}`).toBe(1);
 			rt.stop();
 		}
 
@@ -669,28 +670,28 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			startedRuntimes.push(rt);
 			const run = makeRuns(async () => true);
 			rt.pool.runTask = run.runTask;
-			const task = await rt.createTask("w1", "改 merge 策略");
+			const task = await rt.createTask("w1", "change the merge strategy");
 			await run.waitEnter(1);
 			// Run the backfill entry point directly on the "not submitted" task: it must return unchanged — no report written, ledger untouched.
 			// This is the standalone red point for the `rec.reportedDone !== true` criterion (unsubmitted records on the abort path go through the same entry).
 			const livePending = rt.pending.get(task.taskId);
-			expect(livePending, "未交卷的工单此刻应在 pending 里").toBeTruthy();
+			expect(livePending, "the undelivered task should be in pending right now").toBeTruthy();
 			rt.tasks.settleDeliveredReport({ taskId: task.taskId, pending: livePending!, reportPath: task.reportPath, startedAt: livePending!.started?.at ?? Date.now(), cleanupWarning: undefined });
-			expect(!existsSync(task.reportPath), `未交卷的工单不得补写报告：${task.reportPath}`).toBeTruthy();
-			expect(rt.assignedTasks.get(task.taskId)?.state === "active" && !rt.assignedTasks.get(task.taskId)?.reportedDone, `未交卷的工单账本必须原样：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBeTruthy();
-			expect(rt.pending.has(task.taskId), "未交卷的工单不得被摘出 pending").toBeTruthy();
-			await rt.pauseWork("P1 暂停-未交卷");
+			expect(!existsSync(task.reportPath), `an undelivered task must not get a backfilled report: ${task.reportPath}`).toBeTruthy();
+			expect(rt.assignedTasks.get(task.taskId)?.state === "active" && !rt.assignedTasks.get(task.taskId)?.reportedDone, `the ledger of an undelivered task must stay as-is: ${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBeTruthy();
+			expect(rt.pending.has(task.taskId), "an undelivered task must not be removed from pending").toBeTruthy();
+			await rt.pauseWork("P1 pause - not delivered");
 			await run.exited(1);
 			const body = reportText(task);
-			console.log(`[6 未交卷 abort] report=${existsSync(task.reportPath)} 含交付=${body.includes("结论：")} runs=${run.runs()}`);
-			expect(!body.includes("结论："), "未交卷的工单不得凭空出现交付正文").toBeTruthy();
-			expect(!existsSync(task.reportPath), `未交卷的工单不得补写报告：${task.reportPath}`).toBeTruthy();
+			console.log(`[6 undelivered abort] report=${existsSync(task.reportPath)} hasDelivery=${body.includes("Conclusion:")} runs=${run.runs()}`);
+			expect(!body.includes("Conclusion:"), "an undelivered task must not gain a delivered body out of nowhere").toBeTruthy();
+			expect(!existsSync(task.reportPath), `an undelivered task must not get a backfilled report: ${task.reportPath}`).toBeTruthy();
 			const plain = makeRuns(async () => false);
 			rt.pool.runTask = plain.runTask;
 			await rt.resumeWork();
 			await plain.waitEnter(1);
 			await plain.exited(1);
-			expect(run.runs() + plain.runs(), `未交卷的工单必须重跑，实际 ${run.runs() + plain.runs()} 次`).toBeGreaterThanOrEqual(2);
+			expect(run.runs() + plain.runs(), `an undelivered task must rerun, actual ${run.runs() + plain.runs()}`).toBeGreaterThanOrEqual(2);
 			rt.stop();
 		}
 
@@ -701,8 +702,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			ensureDirs(cp);
 			const team = loadTeam(cp);
 			hireMembers(team, cp, [
-				{ name: "m_fix", codename: "老周", role: "manager", department: "修复部" },
-				{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" },
+				{ name: "m_fix", codename: "Wade", role: "manager", department: "fix" },
+				{ name: "w1", codename: "Ash", role: "worker", department: "fix" },
 			]);
 			saveTeam(cp, team);
 			const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
@@ -716,7 +717,7 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			});
 			rtA.pool.runTask = runA.runTask;
 			rtA.start();
-			task = await rtA.createTask("w1", "改 hooks 防抖（关机窗口）");
+			task = await rtA.createTask("w1", "fix the hooks debounce (shutdown window)");
 			await runA.waitEnter(1);
 			await rtA.stopAndWait();
 			const cpRows = (): LedgerTask[] => {
@@ -730,9 +731,9 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			};
 			const cpReport = () =>
 				existsSync(task.reportPath) && statSync(task.reportPath).isFile() ? readFileSync(task.reportPath, "utf8") : "";
-			console.log(`[7 关机窗口] report=${cpReport().length > 0} journal=${JSON.stringify(cpRows().map((r) => r.taskId))} runs=${runA.runs()}`);
-			expect(cpReport(), "关机窗口（closing）报告不补写：这是本单显式保留的已知边界").toBe("");
-			expect(cpRows().filter((row) => row.taskId === task.taskId).length, `关机窗口必须保留 journal 行（重开后靠它恢复）：${JSON.stringify(cpRows())}`).toBe(1);
+			console.log(`[7 shutdown window] report=${cpReport().length > 0} journal=${JSON.stringify(cpRows().map((r) => r.taskId))} runs=${runA.runs()}`);
+			expect(cpReport(), "no report backfill during the shutdown window (closing): an explicitly retained known boundary").toBe("");
+			expect(cpRows().filter((row) => row.taskId === task.taskId).length, `the shutdown window must keep the journal row (restart recovery depends on it): ${JSON.stringify(cpRows())}`).toBe(1);
 			// Reopen: same cwd + same sessionId, relying on the existing resume to redo a round — "the rerun must happen", it is not that reload was fixed.
 			const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
 			startedRuntimes.push(rtB);
@@ -741,21 +742,21 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			let runsB = 0;
 			rtB.pool.runTask = async () => {
 				runsB += 1;
-				await deliverDone(rtB, "结论：重开后第二轮交付");
-				return { status: "done", text: "结论：重开后第二轮交付" };
+				await deliverDone(rtB, "Conclusion: second-round delivery after restart");
+				return { status: "done", text: "Conclusion: second-round delivery after restart" };
 			};
 			rtB.start();
 			const resumed = await rtB.resumeWork();
 			await rtB.settlePending(3000);
 			const bodyB = cpReport();
 			const metrics = metricLines(stewardPaths(closingDir));
-			console.log(`[7 重开] resumed=${JSON.stringify(resumed)} runsB=${runsB} report=${bodyB.length > 0} metrics=${metrics} result=${JSON.stringify(resultSection(bodyB))}`);
-			expect(resumed.resumedTasks, `重开后必须把这条重做一轮（已知边界，不是修好）：${JSON.stringify(resumed)}`).toBeGreaterThanOrEqual(1);
-			expect(runsB, `重跑必须发生，实际 ${runsB} 次`).toBeGreaterThanOrEqual(1);
-			expect(resultSection(bodyB).includes("结论："), `报告被覆盖一次后内容仍必须是交付正文：${JSON.stringify(resultSection(bodyB))}`).toBeTruthy();
+			console.log(`[7 restart] resumed=${JSON.stringify(resumed)} runsB=${runsB} report=${bodyB.length > 0} metrics=${metrics} result=${JSON.stringify(resultSection(bodyB))}`);
+			expect(resumed.resumedTasks, `after restart this entry must be redone once (a known boundary, not a fix): ${JSON.stringify(resumed)}`).toBeGreaterThanOrEqual(1);
+			expect(runsB, `the rerun must happen, actual ${runsB}`).toBeGreaterThanOrEqual(1);
+			expect(resultSection(bodyB).includes("Conclusion:"), `even after one overwrite the content must still be the delivered body: ${JSON.stringify(resultSection(bodyB))}`).toBeTruthy();
 			// During the shutdown round `settleTaskOutcome` never ran at all (`closing` exits early), writing no report and no metrics;
 			// so after reopening there is only 1 metrics entry — the real reading for this "ledger kept, reopen redoes a round" boundary.
-			expect(metrics, `关机窗口的回合不写 metrics，重开那一轮写 1 条，实际 ${metrics}`).toBe(1);
+			expect(metrics, `the shutdown-window round writes no metrics and the restart round writes one, actual ${metrics}`).toBe(1);
 			rmSync(closingDir, { recursive: true, force: true });
 		}
 		// ---- (8) negative control: a single pause (no second pause stacked) -> the backfill happens as usual and the pause record is kept as is ----
@@ -764,24 +765,24 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			const rt = mkRuntime("sess-p1n");
 			startedRuntimes.push(rt);
 			const run = makeRuns(async () => {
-				await deliverDone(rt, "结论：单次暂停也是正规交付");
+				await deliverDone(rt, "Conclusion: a single pause still counts as a formal delivery");
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			const task = await rt.createTask("w1", "改 hooks 防抖（单次暂停）");
+			const task = await rt.createTask("w1", "fix the hooks debounce (single pause)");
 			await run.waitEnter(1);
 			const live = rt.pending.get(task.taskId);
-			expect(live, "暂停前这条工单应在 pending 里").toBeTruthy();
-			const paused = await rt.pauseWork("P1 暂停-单次");
-			expect(paused.pausedTasks, `暂停必须保住这一条：${JSON.stringify(paused)}`).toBe(1);
+			expect(live, "this task should be in pending before the pause").toBeTruthy();
+			const paused = await rt.pauseWork("P1 pause - single");
+			expect(paused.pausedTasks, `the pause must preserve this entry: ${JSON.stringify(paused)}`).toBe(1);
 			await run.exited(1);
 			await waitReport(task);
 			const resumed = await rt.resumeWork();
-			console.log(`[8 单次暂停] resumed=${JSON.stringify(resumed)} pausedTasks=${rt.pausedTasks.length} hasPausedTask=${rt.hasPausedTask("w1")}`);
+			console.log(`[8 single pause] resumed=${JSON.stringify(resumed)} pausedTasks=${rt.pausedTasks.length} hasPausedTask=${rt.hasPausedTask("w1")}`);
 			// This version does not strip records by taskId: `resume` filters tasks by the existing settled predicate, so the member's paused identity survives.
-			expect(rt.hasPausedTask("w1"), "报告已落盘后 hasPausedTask 必须转 false（既有落盘过滤起作用）").toBe(false);
-			expect(run.runs(), `单次暂停的 A 不得再重跑，实际 ${run.runs()} 次`).toBe(1);
-			expect(rt.assignedTasks.get(task.taskId)?.state, `补写后应是待验收：${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
+			expect(rt.hasPausedTask("w1"), "once the report is on disk hasPausedTask must turn false (the existing on-disk filter applies)").toBe(false);
+			expect(run.runs(), `A must not rerun after a single pause, actual ${run.runs()}`).toBe(1);
+			expect(rt.assignedTasks.get(task.taskId)?.state, `after backfill it should be pending review: ${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("pending_review");
 			rt.stop();
 		}
 
@@ -799,25 +800,25 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				return true;
 			});
 			rt.pool.runTask = run.runTask;
-			const taskA = await rt.createTask("w1", "改 hooks 防抖（重复暂停）");
+			const taskA = await rt.createTask("w1", "fix the hooks debounce (repeated pause)");
 			await run.waitEnter(1);
 			const aPending = rt.pending.get(taskA.taskId);
-			expect(aPending, "暂停前 A 应在 pending 里").toBeTruthy();
-			const pause1 = await rt.pauseWork("P1 暂停一");
-			expect(pause1.pausedTasks, `第一次暂停必须保住 A：${JSON.stringify(pause1)}`).toBe(1);
+			expect(aPending, "A should be in pending before the pause").toBeTruthy();
+			const pause1 = await rt.pauseWork("P1 pause one");
+			expect(pause1.pausedTasks, `the first pause must preserve A: ${JSON.stringify(pause1)}`).toBe(1);
 			await run.exited(1);
 			await waitReport(taskA);
 			const resume1 = await rt.resumeWork();
 			// B uses another member: rounds of the same target are strictly serial, and A's presence would block B from starting.
 			const bRun = makeRuns(async () => true);
 			rt.pool.runTask = bRun.runTask;
-			void rt.createTask("w2", "改 lint 规则（重复暂停）");
-			await waitFor(() => [...rt.pending.values()].some((item) => item.target === "w2"), "⑨ B 必须排进 pending");
+			void rt.createTask("w2", "change the lint rule (repeated pause)");
+			await waitFor(() => [...rt.pending.values()].some((item) => item.target === "w2"), "⑨ B must be queued into pending");
 			const taskBId = [...rt.pending.entries()].find(([, item]) => item.target === "w2")![0];
-			const pause2 = await rt.pauseWork("P1 暂停二");
+			const pause2 = await rt.pauseWork("P1 pause two");
 			const keptB = rt.pausedTasks.filter((item) => item.taskId === taskBId);
 			console.log(`[9 pause2] paused=${JSON.stringify(pause2.pausedTasks)} pausedTasks=${JSON.stringify(rt.pausedTasks.map((item) => [item.taskId, item.target]))} B=${keptB.length}`);
-			expect(keptB.length, `第二次暂停必须保住 B 的快照：${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
+			expect(keptB.length, `the second pause must preserve B's snapshot: ${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
 			// A returns late: this backfill happens exactly when "B's pause snapshot is in effect".
 			rt.tasks.settleDeliveredReport({
 				taskId: taskA.taskId,
@@ -827,16 +828,16 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				cleanupWarning: undefined,
 			});
 			const keptBAfter = rt.pausedTasks.filter((item) => item.taskId === taskBId);
-			console.log(`[9 A 晚返后] pausedTasks=${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))} B=${keptBAfter.length} aRuns=${run.runs()}`);
-			expect(keptBAfter.length, `A 的晚到补写不得摘掉 B 的暂停记录：${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
-			expect(keptBAfter[0]?.started?.at, "B 的暂停记录必须原样（同一 started 时刻）").toBe(keptB[0]?.started?.at);
+			console.log(`[9 after A returns late] pausedTasks=${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))} B=${keptBAfter.length} aRuns=${run.runs()}`);
+			expect(keptBAfter.length, `A's late backfill must not drop B's pause record: ${JSON.stringify(rt.pausedTasks.map((item) => item.taskId))}`).toBe(1);
+			expect(keptBAfter[0]?.started?.at, "B's pause record must be unchanged (same started time)").toBe(keptB[0]?.started?.at);
 			// A's entry was already consumed normally by resume1 when pause1 wrapped up; pause2's merge only takes the current snapshot and carried sources,
 			// so it should not be required to appear in pausedTasks any more (requiring it would mean requiring the snapshot to be "kept forever").
-			expect(run.runs(), `已交卷的 A 不得被重跑，实际 ${run.runs()} 次`).toBe(1);
+			expect(run.runs(), `the delivered A must not rerun, actual ${run.runs()}`).toBe(1);
 			const resume2 = await rt.resumeWork();
 			console.log(`[9 resume1] ${JSON.stringify(resume1)}\n[9 resume2] ${JSON.stringify(resume2)} aRunsAfter=${run.runs()}`);
 			// A already submitted and its report landed => `isTaskReportSettled` filters it out, so no extra A round is ever backfilled.
-			expect(run.runs(), `恢复不得让已交卷的 A 重跑，实际 ${run.runs()} 次`).toBe(1);
+			expect(run.runs(), `recovery must not rerun the delivered A, actual ${run.runs()}`).toBe(1);
 			rt.stop();
 		}
 
@@ -857,11 +858,11 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				});
 				return { status: "failed", text: "", error: "cancelled" };
 			};
-			const task = await rt.createTask("w1", "改 merge 策略（重入 pending）");
-			await waitFor(() => runs >= 1, "⑩ 首轮必须开跑");
+			const task = await rt.createTask("w1", "change the merge strategy (re-enter pending)");
+			await waitFor(() => runs >= 1, "⑩ the first round must start");
 			const oldPending = rt.pending.get(task.taskId);
-			expect(oldPending, "暂停前这条工单应在 pending 里").toBeTruthy();
-			await rt.pauseWork("P1 暂停-重入");
+			expect(oldPending, "this task should be in pending before the pause").toBeTruthy();
+			await rt.pauseWork("P1 pause - re-entry");
 			await waitReport(task);
 			rmSync(task.reportPath, { force: true });
 			rt.pool.runTask = async (_n, _t, _to, signal) => {
@@ -873,14 +874,14 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 				return { status: "failed", text: "", error: "cancelled" };
 			};
 			const resume = await rt.resumeWork();
-			await waitFor(() => rt.pending.has(task.taskId), "⑩ 恢复必须把这条重新排上 pending");
+			await waitFor(() => rt.pending.has(task.taskId), "⑩ recovery must requeue this entry into pending");
 			const newPending = rt.pending.get(task.taskId);
 			const current = rt.pending.get(task.taskId);
 			const guardOpen = current !== undefined && current !== oldPending ? false : true;
-			console.log(`[10 重入 pending] resumed=${JSON.stringify(resume)} old=${Boolean(oldPending)} new=${Boolean(newPending)} 同一记录=${newPending === oldPending} 入口守卫条件=${guardOpen} runs=${runs}`);
-			expect(newPending && newPending !== oldPending, "新一轮必须是另一条 pending 记录（否则本段没走到「同 ID 重入」这一态）").toBeTruthy();
-			expect(guardOpen, "同 ID 已被另一条 pending 占用时入口守卫必须是假的（补写分支进不去）").toBe(false);
-			expect(existsSync(task.reportPath), `这一态下报告必须仍是缺的（等新一轮自己写）：${task.reportPath}`).toBe(false);
+			console.log(`[10 re-enter pending] resumed=${JSON.stringify(resume)} old=${Boolean(oldPending)} new=${Boolean(newPending)} sameRecord=${newPending === oldPending} entryGuardOpen=${guardOpen} runs=${runs}`);
+			expect(newPending && newPending !== oldPending, "the new round must be a different pending record (otherwise this block never reaches the same-id re-entry state)").toBeTruthy();
+			expect(guardOpen, "when the same id is held by another pending record the entry guard must be falsy (the backfill branch cannot run)").toBe(false);
+			expect(existsSync(task.reportPath), `in this state the report must still be missing (the new round writes it): ${task.reportPath}`).toBe(false);
 			rt.stop();
 		}
 
@@ -893,8 +894,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			ensureDirs(gatePaths);
 			const gateTeam = loadTeam(gatePaths);
 			hireMembers(gateTeam, gatePaths, [
-				{ name: "m1", codename: "阿曼", role: "manager", department: "core" },
-				{ name: "w1", codename: "阿万", role: "worker", department: "core" } as unknown as Member,
+				{ name: "m1", codename: "Aman", role: "manager", department: "core" },
+				{ name: "w1", codename: "Awan", role: "worker", department: "core" } as unknown as Member,
 			]);
 			saveTeam(gatePaths, gateTeam);
 			const gateInserts: Array<{ name: string; text: string }> = [];
@@ -915,15 +916,15 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			try {
 				gateRt.tracker.begin("w1");
 				await new Promise((resolve) => setTimeout(resolve, 20));
-				const gatePause = await gateRt.pauseWork("证据用暂停");
-				expect(gatePause.ok, `暂停应成功：${JSON.stringify(gatePause)}`).toBe(true);
+				const gatePause = await gateRt.pauseWork("pause for evidence");
+				expect(gatePause.ok, `pause should succeed: ${JSON.stringify(gatePause)}`).toBe(true);
 				gateInserts.length = 0;
 				gateHandovers.length = 0;
-				gateRt.delivery.deliverReceipt("w1", "[from steward] 暂停期回执：请稍后继续", { from: "m1", department: "core" });
+				gateRt.delivery.deliverReceipt("w1", "[from steward] paused-period receipt: please continue later", { from: "m1", department: "core" });
 				await new Promise((resolve) => setTimeout(resolve, 40));
-				console.log(`[E1 暂停态回执] pausedTarget(w1)=${gateRt.pausedTarget("w1")} state=${gateRt.tracker.get("w1")?.state} note=${JSON.stringify(gateRt.tracker.get("w1")?.note)} inserts=${JSON.stringify(gateInserts)} handovers=${JSON.stringify(gateHandovers)}`);
-				expect(gateInserts.every((entry) => entry.name !== "w1"), `暂停中的成员不得被真实回执唤醒，实际 ${JSON.stringify(gateInserts)}`).toBeTruthy();
-				expect(gateHandovers.some((entry) => entry.to === "w1"), `被挡的回执必须转交交接簿，实际 ${JSON.stringify(gateHandovers)}`).toBeTruthy();
+				console.log(`[E1 paused receipt] pausedTarget(w1)=${gateRt.pausedTarget("w1")} state=${gateRt.tracker.get("w1")?.state} note=${JSON.stringify(gateRt.tracker.get("w1")?.note)} inserts=${JSON.stringify(gateInserts)} handovers=${JSON.stringify(gateHandovers)}`);
+				expect(gateInserts.every((entry) => entry.name !== "w1"), `a paused member must not be woken by a real receipt, actual ${JSON.stringify(gateInserts)}`).toBeTruthy();
+				expect(gateHandovers.some((entry) => entry.to === "w1"), `blocked receipts must be handed to the handover book, actual ${JSON.stringify(gateHandovers)}`).toBeTruthy();
 			} finally {
 				try {
 					gateRt.stop();
@@ -940,8 +941,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			ensureDirs(livePaths);
 			const liveTeam = loadTeam(livePaths);
 			hireMembers(liveTeam, livePaths, [
-				{ name: "m1", codename: "阿曼", role: "manager", department: "core" },
-				{ name: "w1", codename: "阿万", role: "worker", department: "core" },
+				{ name: "m1", codename: "Aman", role: "manager", department: "core" },
+				{ name: "w1", codename: "Awan", role: "worker", department: "core" },
 			]);
 			saveTeam(livePaths, liveTeam);
 			const liveInserts: Array<{ name: string; text: string }> = [];
@@ -956,10 +957,10 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			try {
 				liveRt.tracker.begin("w1");
 				await new Promise((resolve) => setTimeout(resolve, 20));
-				liveRt.delivery.deliverReceipt("w1", "[from steward] 正常回执：跑起来", { from: "m1", department: "core" });
+				liveRt.delivery.deliverReceipt("w1", "[from steward] normal receipt: run it", { from: "m1", department: "core" });
 				await new Promise((resolve) => setTimeout(resolve, 40));
-				console.log(`[E2 未暂停对照] pausedTarget(w1)=${liveRt.pausedTarget("w1")} state=${liveRt.tracker.get("w1")?.state} inserts=${JSON.stringify(liveInserts)}`);
-				expect(liveInserts.some((entry) => entry.name === "w1"), `未暂停时回执必须直投（闸门不是恒真），实际 ${JSON.stringify(liveInserts)}`).toBeTruthy();
+				console.log(`[E2 not-paused control] pausedTarget(w1)=${liveRt.pausedTarget("w1")} state=${liveRt.tracker.get("w1")?.state} inserts=${JSON.stringify(liveInserts)}`);
+				expect(liveInserts.some((entry) => entry.name === "w1"), `when not paused the receipt must be injected directly (the gate is not always true), actual ${JSON.stringify(liveInserts)}`).toBeTruthy();
 			} finally {
 				try {
 					liveRt.stop();
@@ -976,8 +977,8 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			ensureDirs(mgrPaths);
 			const mgrTeam = loadTeam(mgrPaths);
 			hireMembers(mgrTeam, mgrPaths, [
-				{ name: "m1", codename: "阿曼", role: "manager", department: "core" },
-				{ name: "w1", codename: "阿万", role: "worker", department: "core" },
+				{ name: "m1", codename: "Aman", role: "manager", department: "core" },
+				{ name: "w1", codename: "Awan", role: "worker", department: "core" },
 			]);
 			saveTeam(mgrPaths, mgrTeam);
 			const mgrInserts: Array<{ name: string; text: string }> = [];
@@ -998,18 +999,18 @@ it("task-model/p1-abort-settle：report(done) 已交卷 → 回合被 abort → 
 			try {
 				mgrRt.tracker.begin("m1");
 				await new Promise((resolve) => setTimeout(resolve, 20));
-				const mgrPause = await mgrRt.pauseWork("部长暂停");
-				expect(mgrPause.ok, `部长暂停应成功：${JSON.stringify(mgrPause)}`).toBe(true);
+				const mgrPause = await mgrRt.pauseWork("manager pause");
+				expect(mgrPause.ok, `manager pause should succeed: ${JSON.stringify(mgrPause)}`).toBe(true);
 				mgrInserts.length = 0;
 				mgrHandovers.length = 0;
 				mgrRt.delivery.deliverReport(
-					{ name: "w1", codename: "阿万", role: "worker", department: "core" } as unknown as Member,
-					{ kind: "report", generation: 1, reportKind: "progress", text: "阶段进展：暂停期不该递给暂停中的部长", escalate: false },
+					{ name: "w1", codename: "Awan", role: "worker", department: "core" } as unknown as Member,
+					{ kind: "report", generation: 1, reportKind: "progress", text: "milestone: this must not reach the paused manager", escalate: false },
 				);
 				await new Promise((resolve) => setTimeout(resolve, 40));
-				console.log(`[E3 暂停态上报] pausedTarget(m1)=${mgrRt.pausedTarget("m1")} state=${mgrRt.tracker.get("m1")?.state} inserts=${JSON.stringify(mgrInserts)} handovers=${JSON.stringify(mgrHandovers)}`);
-				expect(mgrInserts.every((entry) => entry.name !== "m1"), `暂停中的部长不得被上报唤醒，实际 ${JSON.stringify(mgrInserts)}`).toBeTruthy();
-				expect(mgrHandovers.some((entry) => entry.to === "m1"), `被挡的上报必须转交交接簿，实际 ${JSON.stringify(mgrHandovers)}`).toBeTruthy();
+				console.log(`[E3 paused report] pausedTarget(m1)=${mgrRt.pausedTarget("m1")} state=${mgrRt.tracker.get("m1")?.state} inserts=${JSON.stringify(mgrInserts)} handovers=${JSON.stringify(mgrHandovers)}`);
+				expect(mgrInserts.every((entry) => entry.name !== "m1"), `a paused manager must not be woken by a report, actual ${JSON.stringify(mgrInserts)}`).toBeTruthy();
+				expect(mgrHandovers.some((entry) => entry.to === "m1"), `blocked reports must be handed to the handover book, actual ${JSON.stringify(mgrHandovers)}`).toBeTruthy();
 			} finally {
 				try {
 					mgrRt.stop();

@@ -3,7 +3,7 @@
  *
  * Only what this domain needs; nothing spills into `test/helpers/**` (those four files are Phase 0's shared surface and this domain leaves them alone).
  * Shared capabilities are always reused: `freshProject`/`trackTempDir`/`trackChild` (`helpers/fixture.ts`),
- * `buildSampleTeam`/`hireApproved`（`helpers/team-factory.ts`）、`spawnProbe`（`helpers/child-probe.ts`）。
+ * `buildSampleTeam`/`hireApproved` (`helpers/team-factory.ts`) and `spawnProbe` (`helpers/child-probe.ts`).
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -88,13 +88,13 @@ export interface LedgerTask {
 
 /** The legacy domain's seven-person roster (a review department, a fix department, two direct reports); 90-odd call sites in this domain rely on it. */
 const SEED_MEMBERS: SampleMemberInput[] = [
-	{ name: "m_rev", codename: "老陈", role: "manager", department: "审查部" },
-	{ name: "r1", codename: "林清", role: "reviewer", department: "审查部" },
-	{ name: "m_fix", codename: "老周", role: "manager", department: "修复部" },
-	{ name: "w1", codename: "阿岩", role: "worker", department: "修复部" },
-	{ name: "w2", codename: "阿青", role: "worker", department: "修复部" },
-	{ name: "d1", codename: "知微", role: "planner", department: "" },
-	{ name: "d2", codename: "苏明", role: "worker", department: "" },
+	{ name: "m_rev", codename: "Reed", role: "manager", department: "review" },
+	{ name: "r1", codename: "Lena", role: "reviewer", department: "review" },
+	{ name: "m_fix", codename: "Wade", role: "manager", department: "fix" },
+	{ name: "w1", codename: "Ash", role: "worker", department: "fix" },
+	{ name: "w2", codename: "Quinn", role: "worker", department: "fix" },
+	{ name: "d1", codename: "Dee", role: "planner", department: "" },
+	{ name: "d2", codename: "Sam", role: "worker", department: "" },
 ];
 
 /** Create the directory and persist the seven-person roster; returns this directory's paths/team. */
@@ -132,9 +132,9 @@ export async function assertRejects(
 	} catch (caught) {
 		error = caught;
 	}
-	if (!(error instanceof Error)) throw new Error(message ?? `应抛出 ${pattern.toString()}，实际没有抛错（拒绝被吞掉了）`);
+	if (!(error instanceof Error)) throw new Error(message ?? `expected to throw ${pattern.toString()}, but nothing was thrown (the rejection was swallowed)`);
 	if (!pattern.test(error.message)) {
-		throw new Error(`报错文案不符，期望 ${pattern.toString()}，实际 ${JSON.stringify(error.message)}`);
+		throw new Error(`error text mismatch, expected ${pattern.toString()}, actual ${JSON.stringify(error.message)}`);
 	}
 }
 
@@ -162,7 +162,7 @@ export function initGitRepo(prefix: string): string {
 export function typeScriptStripUnsupported(): string | undefined {
 	const amaro = (process.config as { variables?: Record<string, unknown> }).variables?.["node_use_amaro"];
 	if (amaro === true) return undefined;
-	if (amaro === false) return "编译期未启用 TypeScript 擦除（node_use_amaro=false）";
+	if (amaro === false) return "TypeScript erasure is not enabled at build time (node_use_amaro=false)";
 	const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "-e", "const answer: number = 1;"], {
 		encoding: "utf8",
 		timeout: 15_000,
@@ -170,9 +170,9 @@ export function typeScriptStripUnsupported(): string | undefined {
 	// A null status (killed by a signal / timed out) means this is not "missing erase support", so it is never a skip reason.
 	if (probe.status === null || probe.status === 0) return undefined;
 	// Match Node's **full error line**: on distro v22.22.1 it measured as
-	// `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`。
+	// `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`.
 	if (!/^Error \[ERR_NO_TYPESCRIPT\]: Node\.js is not compiled with TypeScript support$/m.test(probe.stderr ?? "")) return undefined;
-	return `构建字段 node_use_amaro 缺失，且子进程以 exit=${probe.status} 报 Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`;
+	return `build field node_use_amaro missing, and the child process exited with exit=${probe.status} reporting Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`;
 }
 
 /**
@@ -326,11 +326,11 @@ export async function waitForFile(
 			const exited = child && (child.exitCode !== null || child.signalCode !== null);
 			if (exited) {
 				throw new Error(
-					`子进程先退出了（code=${child?.exitCode ?? "null"}, signal=${child?.signalCode ?? "null"}），没写出 ${label}；stderr 尾行：${stderrTail()}`,
+					`the child process exited first (code=${child?.exitCode ?? "null"}, signal=${child?.signalCode ?? "null"}) without writing ${label}; stderr tail: ${stderrTail()}`,
 				);
 			}
 			const left = deadline - Date.now();
-			if (left <= 0) throw new Error(`等 ${label} 超时（${timeoutMs}ms）；stderr 尾行：${stderrTail()}`);
+			if (left <= 0) throw new Error(`timed out waiting for ${label} (${timeoutMs}ms); stderr tail: ${stderrTail()}`);
 			await new Promise((resolve) => setTimeout(resolve, Math.min(20, left)));
 		}
 		return readFileSync(path, "utf8");
@@ -374,7 +374,7 @@ export async function withStubModelAgentDir<T>(
 					choices: [{ index: 0, delta, finish_reason: finish }],
 				})}\n\n`;
 			res.writeHead(200, { "Content-Type": "text/event-stream" });
-			res.end(frame({ role: "assistant", content: "桩已收到" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
+			res.end(frame({ role: "assistant", content: "stub received it" }, null) + frame({}, "stop") + "data: [DONE]\n\n");
 		});
 		server = httpServer;
 		await new Promise<void>((resolve, reject) => {
@@ -391,7 +391,7 @@ export async function withStubModelAgentDir<T>(
 			});
 		});
 		const address = httpServer.address();
-		if (address === null || typeof address === "string") throw new Error("模型桩监听地址缺失");
+		if (address === null || typeof address === "string") throw new Error("model stub listen address missing");
 		// A deterministic write-failure injection (passed by tests only): throw before the corresponding write to verify both failures take the same cleanup path.
 		if (inject.failWrite === "models") throw new Error("injected stub write failure: models");
 		writeFileSync(
@@ -430,10 +430,10 @@ export async function withStubModelAgentDir<T>(
 }
 
 /** Poll until a process state that may linger after `stop()` settles (used by cases judging an idle instance alive). */
-export async function waitFor(check: () => boolean, timeoutMs = 5_000, label = "条件"): Promise<void> {
+export async function waitFor(check: () => boolean, timeoutMs = 5_000, label = "condition"): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (!check()) {
-		if (Date.now() > deadline) throw new Error(`等 ${label} 超时（${timeoutMs}ms）`);
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${label} (${timeoutMs}ms)`);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 }
