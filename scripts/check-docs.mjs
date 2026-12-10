@@ -582,7 +582,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 	const bossRules = read("src/prompts/boss.md");
 	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	const managerRules = read("src/prompts/manager.md");
-	assert(!/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
+	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "boss 提示词不该再把部门说成「这批活的分组名」");
 	assert(
 		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
 		"boss 提示词或建制指引要写部门是常驻部门",
@@ -628,7 +628,7 @@ check("口径：常驻部门与状态条界面在 README、AGENTS.md、提示词
 		"文档的 rework_task 正文上限要写 2400 字（不得再留作废的 1200）",
 	);
 	const hireTool = read("src/tools/boss/hire.ts");
-	assert(!/batch group name/i.test(hireTool), "hire 工具描述不该再把部门说成分组名");
+	assert(!/分组名，按任务内容起/.test(hireTool) && !/batch group name/i.test(hireTool), "hire 工具描述不该再把部门说成分组名");
 	assert(/standing (?:functional )?department name/.test(hireTool), "hire 的 department 描述要写常驻职能部门名");
 	assert(
 		!read("src/tools/boss/fire.ts").includes("same generation continues"),
@@ -847,7 +847,7 @@ check("防漂移：返工持久化、成员同步 RPC、直属门禁、空壳解
 	assert(readme.includes("squash") && design.includes("squash"), "README 与 DESIGN 应写明根主分支默认 squash 线性单提交策略");
 	assert(readme.includes("dissolve") && design.includes("dissolve"), "README 与 DESIGN 应写明 dept(dissolve) 空壳部门解散能力");
 	assert(
-		!/create_task[^.\n]*open[^.\n]*codemode/i.test(toolsAgents),
+		!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放") && !/create_task[^.\n]*open[^.\n]*codemode/i.test(toolsAgents),
 		"src/tools/AGENTS.md 不得再写 create_task/board/note 对 codemode 脚本开放",
 	);
 
