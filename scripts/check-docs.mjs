@@ -126,15 +126,15 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
 		["README.md", readme],
 	];
-	// 过渡期：boss/manager/reviewer 逐份英文化，三个提示词文件先兼容中英两式。
+	// 三个提示词文件均已英文化：只接受英文口径。
 	const promptTexts = texts.slice(0, 3);
 	for (const [file, text] of promptTexts) {
 		assert(
-			!/仅\s*`?\/tmp`?\s*可写/.test(text) && !/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
+			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
 			`${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`,
 		);
 		assert(
-			/不跨(?:调用|下一次)/.test(text) || /does not persist across (?:bash )?calls|no persistence across calls/i.test(text),
+			/does not persist across (?:bash )?calls|no persistence across calls/i.test(text),
 			`${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`,
 		);
 	}
@@ -782,7 +782,7 @@ check("防漂移：规则字数在 SSOT 预算内且不回退已清理的历史�
 		["src/prompts/manager.md", 5400],
 		["src/prompts/member.md", 3500],
 		["src/prompts/worker.md", 2800],
-		["src/prompts/reviewer.md", 1100],
+		["src/prompts/reviewer.md", 2600],
 		["src/prompts/planner.md", 900],
 	];
 	for (const [file, maxChars] of budgets) {
