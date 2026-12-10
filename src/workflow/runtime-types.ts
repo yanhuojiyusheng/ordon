@@ -324,17 +324,17 @@ export interface RuntimeHost {
 		name: string,
 		manager: string,
 		options?: { parent?: string; members?: string[]; actor?: string },
-	): Promise<{ ok: boolean; message: string; department?: string }>;
+	): Promise<{ ok: boolean; message: string; messageZh?: string; department?: string }>;
 	moveMembers(
 		department: string,
 		members: string[],
 		options?: { actor?: string },
-	): Promise<{ ok: boolean; message: string; moved?: string[] }>;
+	): Promise<{ ok: boolean; message: string; messageZh?: string; moved?: string[] }>;
 	appointManager(
 		department: string,
 		manager: string,
 		options?: { actor?: string },
-	): Promise<{ ok: boolean; message: string }>;
+	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	dissolveEmptyDepartment(
 		department: string,
 		options?: { actor?: string },
@@ -384,7 +384,7 @@ export interface RuntimeHost {
 		taskId: string,
 		action: "merge" | "drop",
 		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string },
-	): Promise<{ ok: boolean; message: string }>;
+	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
 	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string };
@@ -396,12 +396,12 @@ export interface RuntimeHost {
 	mergeWorktree(
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
-	): { ok: boolean; message: string };
+	): { ok: boolean; message: string; messageZh?: string };
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
-	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string };
-	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string };
+	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string };
+	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string };
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;
 	isolationVerdict(target: string, forceIsolate?: boolean): ReturnType<WorktreeCoordinator["isolationVerdict"]>;

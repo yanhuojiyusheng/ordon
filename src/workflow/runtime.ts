@@ -1748,6 +1748,7 @@ export class StewardRuntime {
 	async suspendDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
+		messageZh?: string;
 		archive?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
@@ -1759,7 +1760,7 @@ export class StewardRuntime {
 		return result;
 	}
 
-	recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
+	recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		return this.roster.recall(target, options);
 	}
 
@@ -2889,7 +2890,7 @@ export class StewardRuntime {
 		taskId: string,
 		action: "merge" | "drop",
 		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string } = {},
-	): Promise<{ ok: boolean; message: string }> {
+	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
 		const message = action === "merge" ? options.message : undefined;
@@ -2932,7 +2933,7 @@ export class StewardRuntime {
 		);
 	}
 
-	inspectWorktree(taskId: string): { ok: boolean; message: string; diff?: string } {
+	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string } {
 		return this.worktrees.inspectWorktree(taskId);
 	}
 
@@ -2969,7 +2970,7 @@ export class StewardRuntime {
 	mergeWorktree(
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
-	): { ok: boolean; message: string } {
+	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `任务 ${taskId} 没有隔离 checkout` };
 		// 目标判定必须与实际合并同源：旧记录 `parentPath` 指向根别名（重复分隔符、软链）时仍是根目标，
@@ -3005,7 +3006,7 @@ export class StewardRuntime {
 		return result;
 	}
 
-	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string } {
+	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string } {
 		const result = this.worktrees.discardWorktree(taskId, options);
 		if (result.ok) {
 			try {
@@ -3029,7 +3030,9 @@ export class StewardRuntime {
 		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
 	}
 
-	async settleAllWorktrees(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }> {
+	async settleAllWorktrees(
+		options?: { force?: boolean },
+	): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string; messageZh?: string }> {
 		const force = options?.force === true;
 		const result = await this.worktrees.settleAllWorktrees(
 			(taskId) => this.settleWorktree(taskId, "drop", { force }),

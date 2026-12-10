@@ -1493,8 +1493,9 @@ export class RosterController {
 				if (note) cloneNotes.push(note);
 			}
 		}
-		const who = hired.map((m) => `${m.codename}(${m.name})`).join("、");
-		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" })))];
+		const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
+		// 模型可见回执（hire 的 message）必须英文：`departmentLabel` 缺省是 zh，这里显式传 "en"。
+		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
 		const targetSummary = deptLabels.join(" / ");
 		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
 		const result: HireResult = {
