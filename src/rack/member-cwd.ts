@@ -1,14 +1,14 @@
 /**
- * 成员会话工作目录解耦：将易变的 worktree 路径移出顶部系统提示词，转由尾部 `[STEWARD ACTIVE]` 承载。
+ * Member session cwd decoupling: move volatile worktree paths out of the top system prompt and carry them in the trailing `[STEWARD ACTIVE]` block instead.
  *
- * 为什么必须把 `<cwd>` 与 worktree 下的绝对路径从系统提示词里摘出来：
- * - Pi 构造系统提示词时，会把 `cwd` 与 `<project_instructions path=".../AGENTS.md">` 放在顶部（约第 2,048 token 处）；
- * - 成员跨工单切换隔离 worktree（`.pi/steward/worktrees/<taskId>`）时，这两处路径一变就会触发 `role: "system"` 补丁，
- *   并在不支持 mid-convo system message 的 provider 上折叠回 `message[0]`，导致整段历史缓存瞬间跌回 ~2,048 tokens；
- * - 将 `cwd` 移到 `[STEWARD ACTIVE]` 的 `[CWD]` 段并纳入强一致 `scope` 后：
- *   1) 系统提示词跨主目录与所有 worktree 100% 字节一致，不再击穿系统提示词与旧锚点前的对话前缀缓存；
- *   2) 工具（read/write/edit/bash/grep/find/ls/codemode）仍真实绑定在当前 worktree，零行为变化；
- *   3) 一旦工作目录发生切换，`scope` 中的 `cwd=` 立刻变化，触发 `LiveContext` 当轮重锚尾部状态块，保证成员第一时间拿到新路径。
+ * Why `<cwd>` and absolute worktree paths must be pulled out of the system prompt:
+ * - Pi puts `cwd` and `<project_instructions path=".../AGENTS.md">` near the top of the system prompt (around token 2,048);
+ * - when a member switches isolation worktree (`.pi/steward/worktrees/<taskId>`) between tasks, a change in either path triggers a `role: "system"` patch,
+ *   and on providers without mid-convo system message support that patch collapses back into `message[0]`, dropping the whole history cache to ~2,048 tokens at once;
+ * - once `cwd` moves into the `[CWD]` section of `[STEWARD ACTIVE]` and joins the strictly consistent `scope`:
+ *   1) the system prompt stays 100% byte-identical across the main directory and all worktrees, so neither the system prompt nor the conversation prefix cache before the old anchor is ever invalidated;
+ *   2) tools (read/write/edit/bash/grep/find/ls/codemode) still bind for real to the current worktree, with zero behavior change;
+ *   3) as soon as the working directory changes, `cwd=` in `scope` changes immediately and `LiveContext` re-anchors the trailing status block within the same turn, so members get the new path right away.
  */
 
 import { realpathSync } from "node:fs";
@@ -62,11 +62,11 @@ export function inferWorktreeProjectRoot(cwd: string | undefined): string | unde
 }
 
 /**
- * 在 `before_agent_start` 中将系统提示词里随 worktree 变化的路径稳定化：
- * - `options.cwd` 置为固定空串，防止 `diffSystemPromptSections` 在切换目录时向 `.jsonl` 追加 `role: "system"` 补丁；
- * - `contextFiles[].path` 与 `skills[].filePath` 若位于当前 `cwd` 下则转为相对路径；
- *   若因主仓存在未跟踪 `AGENTS.md` 而在 worktree 中命中了主仓祖先文件，则回退按 `projectRoot` 转为相同相对路径，
- *   避免主目录（`AGENTS.md`）与 worktree（`/repo/AGENTS.md`）间路径跳变击穿系统提示词缓存。
+ * Stabilize paths that vary with the worktree inside the system prompt during `before_agent_start`:
+ * - set `options.cwd` to a fixed empty string so `diffSystemPromptSections` never appends a `role: "system"` patch to the `.jsonl` when the directory changes;
+ * - if `contextFiles[].path` or `skills[].filePath` sits under the current `cwd`, rewrite it as a relative path;
+ *   if an untracked `AGENTS.md` in the main repo makes a worktree hit an ancestor file of the main repo, fall back to the same relative path computed from `projectRoot`,
+ *   so path jumps between the main directory (`AGENTS.md`) and the worktree (`/repo/AGENTS.md`) never break the system prompt cache.
  */
 export function stabilizeMemberSystemPromptOptions(
 	options: MutableMemberSystemPromptOptions | undefined,
@@ -101,15 +101,15 @@ export function stabilizeMemberSystemPromptOptions(
 			const relToCwd = baseDir ? toRelativeIfInside(file.path, baseDir) : file.path;
 			let normalized = relToCwd;
 			if (normalized === file.path && rootDir && isWorktree) {
-				// 仅在隔离 worktree 中才把主仓祖先未跟踪指令文件（如未跟踪的 AGENTS.md / AGENTS.override.md）
-				// 归一化到主项目相对路径；普通子目录启动不把父目录 AGENTS.md 强行折叠成与当前子目录同名的路径。
+				// Normalize untracked instruction files inherited from main-repo ancestors (e.g. untracked AGENTS.md / AGENTS.override.md)
+				// to main-project-relative paths only inside an isolation worktree; plain subdirectory startup must not fold a parent AGENTS.md into a path named after the current subdirectory.
 				const relToRoot = toRelativeIfInside(file.path, rootDir);
 				if (relToRoot !== file.path) normalized = relToRoot;
 			}
 			file.path = normalized;
 			const existingIdx = seenIndex.get(normalized);
 			if (existingIdx !== undefined) {
-				// 同一相对路径同时命中祖先主仓与 worktree 本地文件时，以后者（更近工作树副本）覆盖前者，避免重复与缓存抖动。
+				// When the same relative path hits both the ancestor main repo and a worktree-local file, let the latter (the closer worktree copy) override the former to avoid duplicates and cache churn.
 				deduped[existingIdx] = file;
 			} else {
 				seenIndex.set(normalized, deduped.length);
@@ -128,8 +128,8 @@ export function stabilizeMemberSystemPromptOptions(
 }
 
 /**
- * 在 `context_with_system` 中彻底移除所有 `role: "system"` 消息的 `sections.cwd`，
- * 让发给模型的系统提示词中完全不再出现 `<cwd>` 段（不修改调用方原对象）。
+ * Remove `sections.cwd` from every `role: "system"` message during `context_with_system`,
+ * so the system prompt sent to the model no longer contains a `<cwd>` section at all (the caller's original object is not mutated).
  */
 export function stripSystemCwdSections<T extends Record<string, unknown>>(messages: T[]): T[] {
 	let changed = false;
@@ -162,9 +162,9 @@ export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" |
 };
 
 /**
- * 在 `context_with_system` 中将 `role: "system"` 消息的默认 `sections.preamble` 替换为角色专属首段人设：
- * - 不触碰用户显式配置的 `customPrompt`，也不向缺少 `preamble` 的中段系统补丁注入额外键；
- * - 不原地修改原始消息对象，跨轮次输出 100% 字节一致以保持系统提示词前缀缓存稳定。
+ * During `context_with_system`, replace the default `sections.preamble` of `role: "system"` messages with the role-specific opening persona:
+ * - never touch a user-configured `customPrompt`, and never inject extra keys into mid-position system patches that lack `preamble`;
+ * - never mutate the original message objects in place, so output stays 100% byte-identical across turns and the system prompt prefix cache stays stable.
  */
 export function overrideSystemPreambleSections<T extends Record<string, unknown>>(
 	messages: T[],
@@ -192,9 +192,9 @@ function normalizeDisplayCwd(cwd: string | undefined): string {
 }
 
 /**
- * 将成员会话当前真实 `cwd` 注入尾部 `[STEWARD ACTIVE]` 状态块的 `[CWD]` 段，
- * 并将其拼入强一致 `scope` —— 只要工作目录变化，下一轮 `LiveContext.apply()` 必然立刻重锚。
- * 若当前会话未启用 Steward 状态块（`fresh === null`），保持返回 `null`，不凭空注入块。
+ * Inject the member session's real current `cwd` into the `[CWD]` section of the trailing `[STEWARD ACTIVE]` status block,
+ * and fold it into the strictly consistent `scope` — any working-directory change forces the next turn's `LiveContext.apply()` to re-anchor immediately.
+ * If the current session has no Steward status block (`fresh === null`), return `null` and do not invent a block.
  */
 export function attachMemberCwdBlock(fresh: FreshBlock | null, cwd: string | undefined): FreshBlock | null {
 	if (!fresh) return null;

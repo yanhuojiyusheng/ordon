@@ -1,16 +1,16 @@
 /**
- * 模型单价表解析与费用对账器（纯 TS，零外部运行时依赖，strip-types 安全）。
+ * Model price-table parsing and cost reconciliation (pure TS, zero external runtime dependencies, strip-types safe).
  *
- * 背景：
- * 1. OpenAI-compatible 网关/分组虚拟模型（如 `magpie/group/sol`）在服务端动态路由或降级到其他具体模型
- *    （如 `responseModel = "opendesign/deepseek-v4.1-flash-eco"`）时，上游 `openai-completions` 流解析器
- *    只拿到请求时的 `model` 对象，按请求模型的单价表调用 `calculateCost`，导致账面费用与真实执行模型偏差
- *    10~30 倍以上；
- * 2. 若会话内模型热切或动态刷新 `models.json` 期间上游复用了旧 `Model` 对象引用，同样会出现按旧单价表计费。
+ * Background:
+ * 1. When an OpenAI-compatible gateway or virtual group model (e.g. `magpie/group/sol`) is dynamically routed or downgraded server-side
+ *    (e.g. `responseModel = "opendesign/deepseek-v4.1-flash-eco"`), the upstream `openai-completions` stream parser
+ *    only sees the `model` object from the request and calls `calculateCost` with the requested model's price table, so the billed cost
+ *    can deviate from the model that actually ran by 10-30x or more;
+ * 2. If the model is hot-switched mid-session or `models.json` is refreshed dynamically while upstream reuses the old `Model` reference, the stale price table is billed as well.
  *
- * 本模块在 `totalFromProvider !== true` 时，从当前活 `ModelRegistry` / `ModelRuntime` 动态查找真实执行模型
- * （优先 `responseModel`，其次 `model`）的最新单价表并按与 Pi 完全一致的分层计费公式重算 `cost` 与分项费用；
- * 当供应商已返回权威计费（`totalFromProvider === true`）或注册表中找不到有效单价表时，原样保留既有费用。
+ * When `totalFromProvider !== true`, this module dynamically looks up the price table of the model that actually ran from the live
+ * `ModelRegistry` / `ModelRuntime` (preferring `responseModel`, then `model`) and recomputes `cost` and its breakdown with the exact tiered formula Pi uses;
+ * when the provider already returned authoritative billing (`totalFromProvider === true`) or no valid price table exists in the registry, existing costs are kept as-is.
  */
 
 export interface ModelCostTier {
@@ -125,12 +125,12 @@ function allFromRegistry(registry: ModelCostRegistry): readonly ModelLikeForCost
 }
 
 /**
- * 从当前活注册表中解析真实执行模型的单价表（始终实时查询，不缓存会话初始模型）：
- * 1. 若发生路由/降级（`responseModel !== requestedModel`），先查请求模型的 `compat.allowedFallbackModels`；
- * 2. 查 `registry.find(provider, effectiveModel)` 精确匹配；
- * 3. 若 `effectiveModel` 带上游前缀（如 `opendesign/deepseek-v4.1-flash-eco`），依次尝试
- *    `(upstream, bare)` 与 `(provider, bare)`；
- * 4. 路由/降级场景下若仍未命中，扫描注册表中同 `id` / `bare` 且价格一致的无歧义条目。
+ * Resolve the price table of the model that actually ran from the live registry (always queried live; the session's initial model is never cached):
+ * 1. on routing/downgrade (`responseModel !== requestedModel`), first consult the requested model's `compat.allowedFallbackModels`;
+ * 2. exact-match `registry.find(provider, effectiveModel)`;
+ * 3. if `effectiveModel` carries an upstream prefix (e.g. `opendesign/deepseek-v4.1-flash-eco`), try
+ *    `(upstream, bare)` and `(provider, bare)` in order;
+ * 4. in routing/downgrade scenarios, if still unresolved, scan the registry for unambiguous entries with the same `id` / `bare` and identical pricing.
  */
 export function resolveModelCostRates(
 	registry: ModelCostRegistry | undefined,
@@ -227,8 +227,8 @@ export function calculateCostFromRates(
 }
 
 /**
- * 从原始 usage 中提取 token 与费用；若传入活 `registry` 且非供应商权威计费（`totalFromProvider !== true`），
- * 按真实执行模型（`responseModel ?? model`）的最新单价表重算费用。
+ * Extract tokens and cost from raw usage; if a live `registry` is supplied and billing is not provider-authoritative (`totalFromProvider !== true`),
+ * recompute the cost with the latest price table of the model that actually ran (`responseModel ?? model`).
  */
 export function reconcileUsageCost(
 	rawUsage: unknown,
@@ -308,8 +308,8 @@ export function reconcileUsageCost(
 }
 
 /**
- * 汇总一份 Pi 会话条目的全量 Token 与对账后费用（供前台 Boss 与 Rack 成员共用）。
- * 对每条 `assistant` 消息与带 `provider`/`model` 的 `usage` 条目均按活单价表对账。
+ * Aggregate full token counts and reconciled cost for one Pi session entry (shared by the foreground boss and rack members).
+ * Every `assistant` message and every `usage` entry carrying `provider`/`model` is reconciled against the live price table.
  */
 export function summarizeSessionUsage(
 	entries: readonly unknown[] | undefined,

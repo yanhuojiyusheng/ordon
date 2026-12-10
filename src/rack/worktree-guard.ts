@@ -1,10 +1,10 @@
 /**
- * 隔离 worktree 内的工具守卫：
- * 1. 禁止运行 `git stash`（多 worktree 共用 `.git/refs/stash` 栈，并发会串改他人目录）；
- * 2. 禁止运行包管理器安装/改写依赖命令（`pnpm install`/`add`/`npm install`/`yarn`/`bun install` 等）；
- * 3. 禁止把主仓 `node_modules` 整目录软链进当前 worktree（`ln -s .../node_modules node_modules`）；
- * 4. 自动注入 `pnpm_config_verify_deps_before_run=false`，避免 pnpm 12+ 在 `pnpm check`/`pnpm unit` 等
- *    脚本执行前因 `.pnpm-workspace-state-v1.json` 路径不匹配而隐式触发依赖重装。
+ * Tool guard inside isolation worktrees:
+ * 1. forbid `git stash` (multiple worktrees share one `.git/refs/stash` stack, so concurrency rewrites each other's directories);
+ * 2. forbid package-manager install/dependency-rewriting commands (`pnpm install`/`add`/`npm install`/`yarn`/`bun install` etc.);
+ * 3. forbid symlinking the main repo's whole `node_modules` directory into the current worktree (`ln -s .../node_modules node_modules`);
+ * 4. auto-inject `pnpm_config_verify_deps_before_run=false` so pnpm 12+ running `pnpm check`/`pnpm unit` and similar
+ *    scripts does not implicitly reinstall dependencies over a mismatched `.pnpm-workspace-state-v1.json` path.
  */
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
@@ -59,8 +59,8 @@ function canonicalExistingPath(target: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
-		// 目标文件及其多级父目录尚未创建时，逐级向上找到最近存在的祖先目录做 realpathSync，
-		// 再拼回缺失的相对段，防止在符号链接根路径（如 macOS /tmp、/var/folders）下写深层新目录绕过前缀守卫。
+		// When the target file and its multi-level parents do not exist yet, walk upward to the nearest existing ancestor and realpathSync it,
+		// then append the missing relative segments, so deep new directories under symlinked roots (e.g. macOS /tmp, /var/folders) cannot bypass the prefix guard.
 		const missing: string[] = [];
 		let current = abs;
 		while (true) {
@@ -72,7 +72,7 @@ function canonicalExistingPath(target: string): string {
 				const resolvedAncestor = realpathSync(current);
 				return missing.length > 0 ? join(resolvedAncestor, ...missing) : resolvedAncestor;
 			} catch {
-				// 继续向上查找最近存在的祖先目录。
+				// Keep walking up to the nearest existing ancestor.
 			}
 		}
 	}
@@ -99,7 +99,7 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 			}
 		}
 	} catch {
-		// 忽略读 `.git` 失败，回退路径正则。
+		// Ignore a failed `.git` read and fall back to the path regex.
 	}
 	const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
 	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
@@ -139,16 +139,16 @@ const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
 ]);
 
 /** 常见透传包装命令（不改变后续被执行命令本身）。 */
-// `exec` 也是纯透传：POSIX `exec [-cl] [-a name] [command [arg...]]` 只是用命令替换当前 shell 进程，
-// 后续 `git stash pop`/`pnpm install` 照旧真的被执行，漏了它等于给出 `exec git stash pop` 这类一行绕过。
+// `exec` is a pure passthrough too: POSIX `exec [-cl] [-a name] [command [arg...]]` merely replaces the current shell process with the command,
+// so `git stash pop`/`pnpm install` after it still really runs; missing it means handing out a one-line bypass like `exec git stash pop`.
 const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice", "nohup", "timeout", "exec"]);
 
 /**
- * 透传包装命令中会消费下一个独立参数的短/长选项。
+ * Short/long options of passthrough wrapper commands that consume the next standalone argument.
  *
- * 按包装命令分别维护，不用一张共享表：各命令的短选项语义互不相同（`exec -a name` 取值，
- * `nice -n`/`timeout -s` 也各有取值项），共享表会把 `-a` 误当成其它包装命令的取值项，
- * 从而吞掉真正的命令名（`time -a git stash` 会被错读成执行 `stash`）。
+ * Maintained per wrapper command instead of one shared table: short-option semantics differ across commands (`exec -a name` takes a value,
+ * `nice -n`/`timeout -s` also take values), and a shared table would treat `-a` as a value-taking option of other wrappers,
+ * swallowing the real command name (`time -a git stash` would be misread as running `stash`).
  */
 const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 	env: new Set(["-u", "--unset", "-C", "--chdir"]),
@@ -158,7 +158,7 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 	nice: new Set(["-n"]),
 	nohup: new Set<string>(),
 	timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
-	// `exec -a name` 消费下一个参数作为 argv[0]；`-c`/`-l`/`--` 只开关行为，不消费参数。
+	// `exec -a name` consumes the next argument as argv[0]; `-c`/`-l`/`--` only toggle behavior and consume nothing.
 	exec: new Set(["-a"]),
 };
 
@@ -294,7 +294,7 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// 反引号命令替换（引号外与双引号内都会被 shell 执行）。
+		// Backtick command substitution (executed by the shell both outside quotes and inside double quotes).
 		if (ch === "`") {
 			let j = i + 1;
 			let inner = "";
@@ -316,7 +316,7 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// `$(...)` 命令替换（引号外与双引号内都会被 shell 执行）。
+		// `$(...)` command substitution (executed by the shell both outside quotes and inside double quotes).
 		if (ch === "$" && next === "(") {
 			let depth = 1;
 			let j = i + 2;
@@ -389,7 +389,7 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// 引号外词首 `#` 注释到行尾。
+		// `#` at a word start outside quotes comments out the rest of the line.
 		if (ch === "#" && atWordStart) {
 			while (i < command.length && command[i] !== "\n") i++;
 			if (current.trim()) segments.push(current.trim());
@@ -480,12 +480,12 @@ function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } 
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
-		// 跳过前置环境变量赋值（如 `GIT_PAGER=cat git stash`）。
+		// Skip leading environment-variable assignments (e.g. `GIT_PAGER=cat git stash`).
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
 			idx++;
 			continue;
 		}
-		// 跳过 shell 关键字（if / then / else / do / !）。
+		// Skip shell keywords (if / then / else / do / !).
 		if (tok === "!" || tok === "if" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
 			idx++;
 			continue;
@@ -493,7 +493,7 @@ function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } 
 		const base = commandBasename(tok);
 		if (TRANSPARENT_WRAPPERS.has(base)) {
 			idx++;
-			// 跳过包装命令自带选项（以及 timeout 的时长参数）。
+			// Skip the wrapper command's own options (plus timeout's duration argument).
 			while (idx < tokens.length) {
 				const opt = tokens[idx]!;
 				if (opt === "--") {
@@ -535,7 +535,7 @@ function inspectShellCommand(
 		const unwrapped = unwrapCommandTokens(tokens);
 		if (!unwrapped) continue;
 		const { cmd, rest } = unwrapped;
-		// 递归检查 `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`。
+		// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 		if (SHELL_BINARIES.has(cmd) && depth < 4) {
 			for (let i = 0; i < rest.length - 1; i++) {
 				const flag = rest[i]!;
@@ -588,7 +588,7 @@ function tokensInvokePkgInstall(cmd: string, rest: string[]): boolean {
 	if (YARN_BINARIES.has(cmd)) {
 		const { sub, flags } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE);
 		if (sub) return YARN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase());
-		// 裸 `yarn`（不含 `--version`/`-v`/`--help`/`-h`）等价于 `yarn install`。
+		// A bare `yarn` (without `--version`/`-v`/`--help`/`-h`) is equivalent to `yarn install`.
 		const infoFlag = flags.some((flag) => flag === "--version" || flag === "-v" || flag === "-V" || flag === "--help" || flag === "-h");
 		return !infoFlag;
 	}
@@ -653,7 +653,7 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 				i++;
 				continue;
 			}
-			// 短选项组合（如 `-sfn`、`-sf`）：不是长选项且含 `s` 即表示创建符号链接。
+			// Combined short options (e.g. `-sfn`, `-sf`): not a long option but containing `s` means symlink creation.
 			if (!arg.startsWith("--") && arg.includes("s")) {
 				symbolic = true;
 			}
@@ -677,7 +677,7 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 /** 检查一条 shell 命令是否包含对 `git stash` 的调用（不误拦注释、引号普通文本与其他 git 子命令）。 */
 export function containsGitStashCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
-	// 快速路径：整条命令里连 `stash` 词元都没有时直接放行。
+	// Fast path: pass immediately when the command does not even contain the `stash` token.
 	if (!/\bstash\b/i.test(command)) return false;
 	return inspectShellCommand(command, depth, tokensInvokeGitStash);
 }
@@ -711,12 +711,12 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 }
 
 /**
- * 判断隔离 worktree 内的 `write`/`edit` 目标路径是否越界指向主仓库根目录或其他任务 worktree。
+ * Decide whether a `write`/`edit` target path inside an isolation worktree escapes to the main repo root or another task's worktree.
  *
- * 放行范围：
- * - 当前隔离 worktree 目录内（`node_modules/**` 另由 `isWorktreeNodeModulesWritePath` 拦截）；
- * - `/tmp`、`/var/tmp`、`$TMPDIR` 临时目录；
- * - 主仓 `.pi/steward/**`（或 `.steward/**`）中非 `worktrees/` 的团队状态目录（如共享 `patches/` 归档）。
+ * Allowed:
+ * - inside the current isolation worktree directory (`node_modules/**` is separately blocked by `isWorktreeNodeModulesWritePath`);
+ * - `/tmp`, `/var/tmp`, `$TMPDIR` temporary directories;
+ * - team state directories under the main repo's `.pi/steward/**` (or `.steward/**`) that are not `worktrees/` (e.g. the shared `patches/` archive).
  */
 export function isWorktreeOutOfBoundsWritePath(
 	rawPath: string,
@@ -728,8 +728,8 @@ export function isWorktreeOutOfBoundsWritePath(
 	const trimmed = rawPath.trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	// 仅对未展开的 `$TMPDIR` 临时目录表达式直接放行；实际路径（含 `/tmp`）须先判定是否落入当前仓库 `mainRoot`，
-	// 避免项目本身位于 `/tmp/...` 时整条越界写保护被绕过（仓库之外的 `/tmp/...` 会在下方 `mainRoot` 判定中自然放行）。
+	// Pass only the unexpanded `$TMPDIR` temporary-directory expression directly; real paths (including `/tmp`) must first be checked against the current repo's `mainRoot`,
+	// so a project living under `/tmp/...` cannot bypass the whole escape guard (paths outside the repo under `/tmp/...` are naturally allowed by the `mainRoot` check below).
 	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
 	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
@@ -742,7 +742,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	if (!mainRoot) return false;
 	if (abs !== mainRoot && !abs.startsWith(`${mainRoot}/`)) return false;
 	const rel = abs.slice(mainRoot.length + 1);
-	// 仅放行团队共享冻结补丁归档目录与项目临时目录（含子目录启动场景 `<subpkg>/.pi/steward[/teams/<team>]/(patches|tmp)/**`），主仓源码、兄弟包、状态账本及其他 worktree 一律硬拦。
+	// Allow only the team-shared frozen patch archive and the project temp directory (including subpackage startup `<subpkg>/.pi/steward[/teams/<team>]/(patches|tmp)/**`); main-repo sources, sibling packages, state ledgers and other worktrees are all hard-blocked.
 	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
 	return true;
 }
@@ -763,10 +763,10 @@ function findNearestGitRoot(cwd: string): string | undefined {
 }
 
 /**
- * 尚未驻留部门工作树（或其他隔离 worktree）的 `manager` 是否需要只读 `bash` 沙箱：
- * 仅 git 仓库内生效，与 `write`/`edit` 的根主目录守卫对齐，防止经 `bash`（`sed -i`、`git commit`、
- * `git merge` 等）绕过守卫改写根主目录或自行合入上级分支；驻留部门工作树后会话按新目录重建，自动解除。
- * 非 git 仓库没有部门主分支可切，部长照常在主目录工作。
+ * Whether a `manager` who does not yet reside in the department worktree (or another isolation worktree) needs a read-only `bash` sandbox:
+ * only effective inside a git repo, aligned with the root-main-directory guard of `write`/`edit`, preventing bypasses through `bash` (`sed -i`, `git commit`,
+ * `git merge` etc.) that rewrite the root main directory or merge into superior branches on their own; once resident in the department worktree the session is rebuilt on the new directory and the sandbox lifts automatically.
+ * A non-git repo has no department main branch to switch to, so managers keep working in the main directory as usual.
  */
 export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false, projectRoot?: string): boolean {
 	if (isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot)) return false;
@@ -810,13 +810,13 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 }
 
 /**
- * 隔离 worktree 与依赖安全的 `tool_call` 守卫：
- * - `write` / `edit`：硬拦只读分析单（`readOnlyTask: true`）越界写非 `.pi/steward/tmp/**` 路径、
- *   目标落入隔离 worktree `node_modules/**`、隔离会话内越界改写主仓根路径或其他任务 worktree，
- *   以及 git 仓库中尚未切入部门 worktree 的 `manager` 直接改写根主目录；
+ * `tool_call` guard for isolation worktrees and dependency safety:
+ * - `write` / `edit`: hard-block out-of-bounds writes to paths outside `.pi/steward/tmp/**` in read-only analysis tasks (`readOnlyTask: true`),
+ *   targets landing in an isolation worktree's `node_modules/**`, out-of-bounds rewrites of the main repo root or other task worktrees from an isolation session,
+ *   and direct rewrites of the root main directory by a `manager` who has not yet entered the department worktree in a git repo;
  * - `bash` / `powershell`：
- *   - 任意成员会话硬拦整目录软链 `node_modules` / `.pnpm`（含指向 `/tmp` 的整目录软链，防反向改写主仓 `.pnpm`）；
- *   - 隔离 worktree（或命令显式指向 steward worktree）硬拦 `git stash` 与包管理器安装/改写依赖命令。
+ *   - hard-block whole-directory symlinks of `node_modules` / `.pnpm` in any member session (including `/tmp`-pointing whole-directory links, to prevent reverse rewrites of the main repo's `.pnpm`);
+ *   - hard-block `git stash` and package-manager install/dependency-rewriting commands inside an isolation worktree (or when a command explicitly points at a steward worktree).
  */
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -865,9 +865,9 @@ export function checkWorktreeToolCall(
 }
 
 /**
- * 在隔离 worktree 内、命令显式指向 steward worktree 路径、或在 `/tmp` 临时目录中调用 `pnpm` 时，
- * 为 shell 命令注入 `pnpm_config_verify_deps_before_run=false`，防止 pnpm 12+ 在校验脚本前
- * 自动触发隐式 `install` 改写主仓 `.pnpm` 软链或在只读沙箱里报锁错误。
+ * When `pnpm` is invoked inside an isolation worktree, in a command explicitly pointing at a steward worktree path, or in a `/tmp` temp directory,
+ * inject `pnpm_config_verify_deps_before_run=false` into the shell command so pnpm 12+ does not
+ * auto-trigger an implicit `install` that rewrites the main repo's `.pnpm` links, or report lock errors inside a read-only sandbox.
  */
 export function rewriteWorktreeBashEnv(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -888,11 +888,11 @@ export function rewriteWorktreeBashEnv(
 }
 
 /**
- * 只读分析单里 `bash`/`powershell` 命令的完整判定 + 改写（`createWorktreeGuardExtension` 的只读分支）。
+ * Full judgment + rewriting of `bash`/`powershell` commands in read-only analysis tasks (the read-only branch of `createWorktreeGuardExtension`).
  *
- * 顺序是这段的要害：**先**针对原始命令做沙箱改写或静态白名单校验，**再**注入 pnpm 环境变量前缀。
- * 反过来的话，降级路径（无 bwrap）会把注入后的 `export pnpm_config_verify_deps_before_run=false` 当成
- * 非白名单命令而拦下所有只读调研。bwrap 默认透传环境变量，前置 `export` 能穿过 `--` 进到沙箱内的 shell。
+ * Order is the crux of this section: **first** sandbox-rewrite or statically whitelist-check the original command, **then** prepend the pnpm environment prefix.
+ * Reversed, the degraded path (no bwrap) would treat the injected `export pnpm_config_verify_deps_before_run=false` as a
+ * non-whitelisted command and block all read-only research. bwrap passes env vars through by default, and a leading `export` crosses `--` into the shell inside the sandbox.
  */
 export function guardReadOnlyTaskBashCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -905,8 +905,8 @@ export function guardReadOnlyTaskBashCall(
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const command = typeof args?.command === "string" ? args.command : "";
-	// 只读单的 shell 命令：优先用 Linux bwrap 内核级只读沙箱（允许只读跑 python/node 分析），
-	// 无 bwrap 或关闭沙箱时降级为静态只读白名单拦截写命令并明确告知当前为只读任务。
+	// Shell commands in read-only tasks: prefer the Linux bwrap kernel-level read-only sandbox (allowing read-only python/node analysis),
+	// falling back when bwrap is absent or the sandbox is disabled to a static read-only whitelist that blocks write commands and states clearly that this is a read-only task.
 	const sandboxed =
 		record.toolName === "bash" &&
 		rewriteReadOnlyBashToolCall(record, cwd, {

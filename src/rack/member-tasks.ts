@@ -1,11 +1,11 @@
 /**
- * 成员侧 `get_task` 读盘逻辑（由 rack 子进程调用，独立导出以便单测直接验证）。
+ * Member-side `get_task` ledger reading (called by the rack subprocess and exported standalone so unit tests can verify it directly).
  *
- * 权限边界：
- * - 自己的未结单任务（`own`）
- * - 主管自己派出的未结单任务（`delegated`）
- * - 自己未结单任务的**直属上一级父任务**（严格限向上 1 层只读，含已结单的历史父任务兜底；
- *   严禁穿透查看祖父任务、兄弟子任务或其他部门任务）。
+ * Access boundaries:
+ * - the member's own open tasks (`own`)
+ * - open tasks the member's manager delegated (`delegated`)
+ * - the **direct parent task** of a member's open task (strictly one level up, read-only; settled historical parents included as a fallback;
+ *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -44,25 +44,25 @@ interface DiskHistoryParent {
 }
 
 /**
- * 账本合法状态：与 `src/workflow/task-store.ts` 的 `TASK_LEDGER_STATES` 同一集合。
+ * Legal ledger states: the same set as `TASK_LEDGER_STATES` in `src/workflow/task-store.ts`.
  *
- * rack 子进程钩 `--experimental-strip-types`，只能值导入带 `.ts` 后缀的模块，`task-store.ts` 的值导入
- * 全带 `.js` 后缀，导不进来；两处各置一份字面量，由 `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` 的 F 系列用例
- * 锁住「同一账本两侧判定一致」。
+ * The rack subprocess runs under `--experimental-strip-types` and can only value-import modules with a `.ts` suffix, while `task-store.ts` value-imports
+ * all carry `.js` suffixes and cannot be imported; so a literal copy lives here, and the F-series cases in `test/workflow/task-store-format-and-recovery.test.ts` /
+ * `task-store-legacy-package.test.ts` lock in that "both sides judge the same ledger identically".
  */
 const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_review"];
 
 /**
- * 账本读取结果。判定按**文件角色**，不按 version 分支：
+ * Ledger read result. Judging is by **file role**, never by version branch:
  *
- * - 主账本 `tasks.json` 严格：坏 JSON / 未知版本 / `tasks` 非数组 / 单条记录缺 `taskId`·`target` / `state` 值非法
- *   → `ok:false`（整份报坏，调用方必须显式呈现，绝不当空表；丢一条会让下一次写盘把它永久抹掉）。
- * - 旧包 `assigned-tasks.json` 容错（与前台 `readLegacyAssigned` 同一口径）：解析不出结构只记一条
- *   「读不出来」诊断、记录级非法只记一条「未能完整合并」诊断，**有效行照旧合并**，诊断绝不遮住有效工单；
- *   但合并受 v2 头 `legacyMigrated` 权威边界约束 —— 已迁入过、随后被结单/停活从主表删掉的行，旧包再留着
- *   也不得复活（与前台 `readTaskLedgerState` 的 `migrated` 过滤同一口径），旧包只补「从未迁入」的行。
+ * - main ledger `tasks.json` is strict: bad JSON / unknown version / non-array `tasks` / a record missing `taskId`·`target` / an illegal `state` value
+ *   → `ok:false` (report the whole file as broken; the caller must surface it explicitly and never treat it as an empty table — dropping one record lets the next write erase it forever).
+ * - legacy package `assigned-tasks.json` is lenient (same policy as the foreground `readLegacyAssigned`): an unparseable structure yields a single
+ *   "unreadable" diagnostic, an illegal record yields a single "merged incompletely" diagnostic, **valid rows are merged as usual**, and diagnostics never hide valid tasks;
+ *   merging is still bounded by the v2 header's `legacyMigrated` authority — rows already migrated and later removed from the main table by settlement/stop
+ *   must not resurrect even if the legacy package still holds them (same `migrated` filter as the foreground `readTaskLedgerState`); the legacy package only backfills rows that were never migrated.
  *
- * `diagnostics` 非空时必须随回执一起呈现（前台走 `onLegacyFault` 告警，rack 侧走 `get_task` 回执末段）。
+ * When `diagnostics` is non-empty it must be presented together with the receipt (the foreground warns via `onLegacyFault`, the rack side appends it to the `get_task` receipt).
  */
 export type DiskLedgerRead =
 	| { ok: true; tasks: DiskTaskRecord[]; diagnostics: string[] }
@@ -98,8 +98,8 @@ function readStrictTaskLedger(path: string):
 		return { ok: false, path, reason: "Invalid top-level structure (version must be 1/2 and tasks must be an array)" };
 	}
 	const version = envelope.version as 1 | 2;
-	// v2 头 `legacyMigrated` = 「这些旧包编号迁入过」的持久证据：主表里没有它们只可能是结单/停活删掉的，
-	// 旧包不得再补位（否则前台 finish 掉的任务会在 rack 侧复活）。头里写了垃圾只忽略，不报坏主账本。
+	// v2 header `legacyMigrated` is persistent proof of "these legacy ids were migrated": they can only be missing from the main table because settlement/stop removed them,
+	// so the legacy package must not backfill them again (otherwise a task finished in the foreground would come back to life on the rack side). Garbage in the header is ignored, not reported as a broken main ledger.
 	const migrated: string[] = [];
 	const rawMigrated = (envelope as { legacyMigrated?: unknown }).legacyMigrated;
 	if (version === 2 && Array.isArray(rawMigrated)) {
@@ -120,9 +120,9 @@ function readStrictTaskLedger(path: string):
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
 			return { ok: false, path, reason: `${where} (taskId=${taskId}) is missing target` };
 		}
-		// 旧快照与旧包迁移残留行天然没有 state：归一成 `active`，否则状态块与列表会把它整条隐去。
-		// v1 写了非法值属手改/迁移残留：按迁移兼容只跳该行 + 一条诊断（与前台 v1 分支同口径）；
-		// v2 是唯一真相源，一条非法就整份报坏 —— 丢一行会让下一次写盘把它永久抹掉。
+		// Legacy snapshots and leftover migrated rows naturally have no state: normalize to `active`, or the status block and lists would hide the whole record.
+		// An illegal value written by v1 is a manual edit or migration leftover: migration compatibility skips only that row plus one diagnostic (same policy as the foreground v1 branch);
+		// v2 is the single source of truth, so one illegal row breaks the whole file — dropping a row lets the next write erase it forever.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
 			const detail = `${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`;
@@ -174,7 +174,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 			invalid.push(`${where} (taskId=${taskId}) is missing target`);
 			continue;
 		}
-		// 旧包行天然没有 state：归一 active；显式写坏了只让这一条非法，不连累整包。
+		// Legacy package rows naturally have no state: normalize to active; an explicitly broken value invalidates only that row, not the whole package.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
 			invalid.push(`${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`);
@@ -186,12 +186,12 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 }
 
 /**
- * 已结单/停止的任务历史（`task-history.jsonl`，兼容旧位置文件）里的 taskId 集合。
+ * The taskId set from settled/stopped task history (`task-history.jsonl`, plus the legacy location).
  *
- * 前台 `settledTaskIds()`（`src/workflow/task-store.ts`）的镜像：rack 子进程走 strip-types 不能值导入重逻辑，
- * 只能自解析，由 `test/workflow/task-store-v1-snapshot-settle.test.ts` 的两侧断言锁一致。
- * 证据边界：只认**终结态**（`done`/`cancelled`/`stopped`）；普通/非终结历史行不得把有效旧单隐去；
- * 历史缺失或读不出 = 没有证据，按「从未迁入」照常补位。taskId 全仓唯一不回收，角色/target 不参与判定。
+ * Mirror of the foreground `settledTaskIds()` (`src/workflow/task-store.ts`): the rack subprocess runs strip-types and cannot value-import heavy logic,
+ * so it parses on its own, with both sides locked together by assertions in `test/workflow/task-store-v1-snapshot-settle.test.ts`. Evidence boundaries: only **terminal states** are honored
+ * (`done`/`cancelled`/`stopped`); normal/non-terminal history rows must not hide valid legacy tasks; a missing or unreadable history is no evidence
+ * and backfills as "never migrated" as usual. taskIds are globally unique and never recycled, and role/target play no part in the judgment.
  */
 function settledHistoryTaskIds(stewardRoot: string): Set<string> {
 	const ids = new Set<string>();
@@ -203,7 +203,7 @@ function settledHistoryTaskIds(stewardRoot: string): Set<string> {
 		} catch {
 			continue;
 		}
-		// 与前台 `settledTaskIds` 同口径：文件首个字符是 BOM 就剥掉，否则首行那条终结证据会被 JSON.parse 丢光。
+		// Same policy as the foreground `settledTaskIds`: strip a leading BOM, or JSON.parse would lose the first line's terminal evidence entirely.
 		const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
 		for (const line of text.split(/\r?\n/)) {
 			if (!line.trim()) continue;
@@ -253,12 +253,12 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const diagnostics: string[] = [...primaryDiagnostics];
 	const legacy = readLegacyTaskLedger(legacyPath);
 	if (legacy.status === "broken") {
-		// 旧包结构坏：只诊断不报坏 —— 主账本有效工单要照常可见（与前台 `legacyBrokenMessage` 同一条路）。
+		// Legacy package structure broken: diagnostic only, never report the ledger as broken — valid main-ledger tasks must stay visible (same path as the foreground `legacyBrokenMessage`).
 		diagnostics.push(legacyBrokenMessage(legacyPath, legacy.reason));
 	} else if (legacy.status === "parsed") {
 		const merged = new Map(tasks.map((rec) => [rec.taskId as string, rec]));
-		// 升级首读（旧版本写的 v2 头没有 `legacyMigrated`）：旧包里已结单/停止、v2 已删掉的行，
-		// 靠结单历史认出「迁入过且已终结」，与前台 `readTaskLedgerState` 同口径；只在有孤儿行时才读历史。
+		// First read after upgrade (a v2 header written by an older version has no `legacyMigrated`): rows already settled/stopped and dropped from v2
+		// are identified as "migrated and terminal" via settlement history, same policy as the foreground `readTaskLedgerState`; history is read only when orphan rows exist.
 		const orphans = legacy.records.filter((rec) => !merged.has(rec.taskId as string) && !migrated.has(rec.taskId as string));
 		if (orphans.length > 0) {
 			const settled = settledHistoryTaskIds(stewardRoot);
@@ -269,12 +269,12 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		for (const rec of legacy.records) {
 			const existing = merged.get(rec.taskId as string);
 			if (!existing) {
-				// 权威边界：主表没有、但 v2 头记着「迁入过」→ 那是结单/停活后有意删掉的，保留的旧包不得复活。
+				// Authority boundary: absent from the main table but recorded as "migrated" in the v2 header → it was deliberately deleted after settlement/stop, so the legacy package must not resurrect it.
 				if (migrated.has(rec.taskId as string)) continue;
 				merged.set(rec.taskId as string, rec);
 				continue;
 			}
-			// 主账本 v2 是统一真相源，不被旧包覆盖；主账本缺失或旧快照时才由旧包补位（保留 generation/run）。
+			// Main ledger v2 is the unified source of truth and is never overwritten by the legacy package; the legacy package backfills only when the main ledger is missing or a legacy snapshot (keeping generation/run).
 			if (version === 2) continue;
 			merged.set(rec.taskId as string, {
 				...rec,
@@ -291,9 +291,9 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 }
 
 /**
- * 兼容旧调用方的薄包装：`undefined` = 主账本 `tasks.json` 存在但读不出来（真损坏）。
+ * Thin wrapper kept for older callers: `undefined` means `tasks.json` exists but cannot be read (truly corrupt).
  *
- * 新代码请直接用 [`readDiskTaskLedger`]：这里既丢掉「哪坏了」，也丢掉旧包诊断。
+ * New code should use [`readDiskTaskLedger`] directly: this wrapper loses both "what broke" and the legacy diagnostics.
  */
 export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
 	const read = readDiskTaskLedger(stewardRoot);
@@ -301,8 +301,8 @@ export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | und
 }
 
 /**
- * 逐个 JSONL 行解析：截断/半写的坏行只当「这一行没有证据」，不得让整份历史扫描提前跳出。
- * 历史日志是崩溃现场最容易留下半行的地方（进程被杀/磁盘满），一行坏行不该把更早的有效父任务记录全部遮死。
+ * Parse JSONL line by line: a truncated/half-written line is simply "no evidence on this line" and must never abort the whole history scan;
+ * crash scenes (process killed, disk full) most often leave a half line, and one bad line must not bury earlier valid parent-task records.
  */
 function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
 	try {
@@ -337,15 +337,15 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 				}
 			}
 		} catch {
-			// 历史日志读取失败不阻断。
+			// A failed history read is non-blocking.
 		}
 	}
 	return undefined;
 }
 
 /**
- * 计算某位在岗部长当前代理兜底的所有空缺子部门（支持多级连环空缺）。
- * 供子进程侧 `get_task` 与 `wait({ tasks })` 校验复用，避免代理上级拿到工单号却被本地 wait 拒拦。
+ * Compute every vacant child department currently backstopped by an in-post manager (multi-level chains included).
+ * Reused by the subprocess-side `get_task` and `wait({ tasks })` checks so an acting superior is not rejected by a local wait after receiving a taskId.
  */
 export function actingVacantDeptsOf(stewardRoot: string, memberName: string, role: string): Set<string> {
 	const actingVacantDepts = new Set<string>();
@@ -383,36 +383,36 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 			if (acting === memberName) actingVacantDepts.add(d.name);
 		}
 	} catch {
-		// team.json 读取失败不阻断基本 get_task / wait。
+		// A failed team.json read does not block basic get_task / wait.
 	}
 	return actingVacantDepts;
 }
 
 /**
- * 成员侧 `get_task` 显式 taskId 未命中时回执的唯一前缀。
+ * Sole prefix of the member-side `get_task` receipt when an explicit taskId does not match.
  *
- * 工具入口（`src/tools/member/get-task.ts`）据此把回执标为失败态（`isError`）：
- * 只有纯文本「找不到你可以查看的未结单任务」而没有错误标记时，模型会把查不到当成成功返回。
+ * The tool entry (`src/tools/member/get-task.ts`) marks the receipt as failed (`isError`) based on this prefix:
+ * without an error marker the model would treat "no open task you can view" as a success.
  */
 export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
 /**
- * 成员侧账本文件存在但读不出来（0 字节/坏 JSON）时回执的前缀。
+ * Prefix for the receipt when the member-side ledger exists but cannot be read (zero bytes / bad JSON).
  *
- * 工具入口（`src/tools/member/get-task.ts`）据此标 `isError`：读坏不能当成「暂无任务」，
- * 否则成员会把账本损坏误认为上游没给自己派活。
+ * The tool entry (`src/tools/member/get-task.ts`) marks `isError` based on it: a corrupt read must not be reported as "no tasks",
+ * or members would mistake a broken ledger for upstream never having assigned them work.
  */
 export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 
 export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
-		// 与前台 `TaskLedgerCorruptError` 同一判定与同一原因文案：坏 JSON / 未知版本 / tasks 非数组 /
-		// 缺 taskId·target / state 非法都不能读成「暂无任务」，否则成员会把账本损坏当成上游没派活。
+		// Same judgment and same reason text as the foreground `TaskLedgerCorruptError`: bad JSON / unknown version / non-array tasks /
+		// missing taskId·target / illegal state must never read as "no tasks", or members would treat a corrupt ledger as upstream not assigning work.
 		return `${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${read.reason}): ${read.path}. The original file was left untouched; fix it and retry.`;
 	}
 	const all = read.tasks;
-	// 旧包诊断（解析不出结构 / 有非法行）随回执一起给出：**有效工单照常列出，诊断只追加在末尾**，
-	// 绝不替换或遮住有效单 —— 与前台 `onLegacyFault` 的一次告警同一口径。
+	// Legacy-package diagnostics (unparseable structure / illegal rows) come with the receipt: **valid tasks are still listed, diagnostics are appended at the end**;
+	// they never replace or hide valid tasks — same policy as the foreground's single `onLegacyFault` warning.
 	const withDiagnostics = (text: string): string =>
 		read.diagnostics.length > 0 ? `${text}\n\n[LEDGER DIAGNOSTICS]\n${read.diagnostics.join("\n")}` : text;
 	const byId = new Map<string, DiskTaskRecord>();
@@ -470,13 +470,13 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 			);
 		}
 
-		// 允许按 taskId 只读查看自己未结单任务的直属上一级父任务（严格限 1 层，禁止越级或跨分支）。
+		// Allow read-only lookup of the direct parent task of one's own open task by taskId (strictly 1 level up; no skipping levels or crossing branches).
 		if (directParentIds.has(taskId)) {
 			const pLive = byId.get(taskId);
 			if (pLive) {
 				const pTitle = deriveTaskTitle(pLive.title, String(pLive.text ?? ""));
-				// 直属父任务指路必须按当前团队目录派生，且正文与账本逐字节一致才提示。
-				// 不读 `pLive.taskFile`：旧账本可能记着默认团队/绝对路径，跨队 read 会把成员引到错的契约。
+				// A pointer to the direct parent task must be derived from the current team directory, and only offered when its body matches the ledger byte-for-byte.
+				// Do not use `pLive.taskFile`: legacy ledgers may record the default team or an absolute path, and a cross-team read would point members at the wrong contract.
 				const pText = String(pLive.text ?? "");
 				const pBody = join(stewardRoot, "tasks", `${pLive.taskId}.md`);
 				let fileLine = "";
@@ -484,7 +484,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 					try {
 						if (readFileSync(pBody, "utf8") === pText) fileLine = `\nTask file: ${pBody}`;
 					} catch {
-						// 读不到正文文件时只保留 get_task 指路。
+						// If the body file cannot be read, keep only the get_task pointer.
 					}
 				}
 				return withDiagnostics(

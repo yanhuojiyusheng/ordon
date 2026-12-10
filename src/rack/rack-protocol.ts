@@ -1,5 +1,5 @@
 /**
- * 前台与 rack 共用的 JSONL 协议和角色工具列表。
+ * JSONL protocol and role tool lists shared by the foreground and rack.
  */
 
 import { readFileSync } from "node:fs";
@@ -12,18 +12,18 @@ import type { StewardLanguage } from "../i18n/index.js";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
 /**
- * 由 spawn 帧推导成员侧的 `.pi/steward` 路径（`get_task` 读账本的根）。
+ * Derive the member-side `.pi/steward` path from the spawn frame (the root `get_task` reads the ledger from).
  *
- * 优先用前台显式下发的 `stewardRoot`；缺失时只按 `sessionFile` 的**布局形状**反推，
- * 不去读文件内容、也不猜测其它层级：
- * - `sessions/<name>.jsonl`、`sessions/<name>.<代次>.jsonl`（扁平布局）→ 上两层；
- * - `sessions/<name>/<代次>.jsonl`（分目录布局）→ 上三层。
+ * Prefer the `stewardRoot` the foreground explicitly sends; when missing, infer from the **layout shape** of `sessionFile` only,
+ * without reading file contents and without guessing other levels:
+ * - `sessions/<name>.jsonl`, `sessions/<name>.<generation>.jsonl` (flat layout) → two levels up;
+ * - `sessions/<name>/<generation>.jsonl` (per-directory layout) → three levels up.
  */
 /**
- * 成员侧界面语种：子进程拿不到宿主 runtime 配置，只能读盘（与 `loadConfig` 同序：
- * 团队 `config.json` → 项目 `.pi/steward/config.json` → 用户级全局 `~/.pi/steward/config.json`，
- * 前者覆盖后者；`PI_STEWARD_GLOBAL_CONFIG` 与环境覆盖一致，设为空串或 `none` 即禁用全局层）。
- * 只影响人类可见文案（如模型降级告警），读不到就当英文，不当成异常。
+ * Member-side UI language: the subprocess cannot reach the host runtime config, so it reads from disk (same order as `loadConfig`:
+ * team `config.json` → project `.pi/steward/config.json` → user-global `~/.pi/steward/config.json`,
+ * the former overriding the latter; `PI_STEWARD_GLOBAL_CONFIG` matches the environment override, and an empty string or `none` disables the global layer).
+ * It only affects human-visible text (e.g. model fallback warnings); an unreadable config counts as English and is not treated as an error.
  */
 export function memberLanguageOf(stewardRoot: string): StewardLanguage {
 	const candidates = [
@@ -37,14 +37,14 @@ export function memberLanguageOf(stewardRoot: string): StewardLanguage {
 			const raw = JSON.parse(readFileSync(candidate, "utf8")) as { language?: unknown };
 			if (raw.language === "zh" || raw.language === "en") return raw.language;
 		} catch {
-			// 文件不存在或不是合法 JSON：继续看下一层，最后按 en。
+			// File missing or not valid JSON: continue to the next layer and finally default to en.
 		}
 	}
 	return "en";
 }
 
 /**
- * 全局配置路径（同 `globalConfigPath`，但不值导入 `paths.ts`：rack 子进程的 strip-types 链不拉 SQLite 锁等重依赖）。
+ * Global config path (same as `globalConfigPath`, but without value-importing `paths.ts`: the rack subprocess's strip-types chain must not pull in SQLite locks or other heavy dependencies).
  */
 function globalConfigCandidate(): string | undefined {
 	const override = process.env.PI_STEWARD_GLOBAL_CONFIG;
@@ -57,8 +57,8 @@ function globalConfigCandidate(): string | undefined {
 }
 
 /**
- * 成员侧模型解析（rack 子进程的真实调用点）：语种由成员自己 `.pi/steward` 下读到的配置决定，
- * 让 zh 用户的降级告警仍是中文；读不到按 en（见 `memberLanguageOf`）。
+ * Member-side model resolution (the real call site in the rack subprocess): the language is decided by the config the member reads from its own `.pi/steward`,
+ * so a zh user's fallback warning stays Chinese; unreadable configs default to en (see `memberLanguageOf`).
  */
 export function resolveConfiguredModelForMember<T extends ModelLike>(
 	spec: string | undefined,
@@ -83,15 +83,15 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 }
 
 /**
- * 成员侧同步判定是否允许调用 `wait`。
+ * Member-side synchronous check of whether a `wait` call is allowed.
  *
- * 规则：
- * - `manager`：名下有发出的 `active`/`queued` 下属任务，或本轮刚发过 `create_task`/`talk`/`report(blocker)`；
- *   显式传入的 `requestedTasks` 在这里校验是否仍在途，`mode="all"` 时 rack 还会原样透传给
- *   `wait_barrier` 作为汇聚目标（见 `waitBarrierTasks`）；其他角色两处都不使用；
- * - 其他角色（worker/reviewer/planner）：仅本轮刚发过 `talk` 或 `report(blocker)` 等待回复时允许；
- *   `requestedTasks` 一律忽略——他们没有下属任务，按在途任务过滤只会误拒；
- * - 刚调过 `report(done)` 或没有任何待等事项时一律拒绝，避免空挂定时器与占住 worktree 锁。
+ * Rules:
+ * - `manager`: has issued `active`/`queued` subordinate tasks, or issued `create_task`/`talk`/`report(blocker)` this turn;
+ *   the explicitly passed `requestedTasks` are checked here for being still in flight, and with `mode="all"` rack also forwards them as-is to
+ *   `wait_barrier` as convergence targets (see `waitBarrierTasks`); other roles use neither;
+ * - other roles (worker/reviewer/planner): allowed only when they just issued `talk` or `report(blocker)` and await a reply;
+ *   `requestedTasks` is always ignored — they have no subordinate tasks, so filtering by in-flight tasks would only cause false rejections;
+ * - rejected whenever `report(done)` was just called or nothing is being awaited, avoiding dangling timers and holding the worktree lock for nothing.
  */
 export function checkMemberWait(input: {
 	role: string | undefined;
@@ -106,8 +106,8 @@ export function checkMemberWait(input: {
 	const outgoingReview = isManager
 		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
 		: [];
-	// `tasks` 是「校验我派出的下属任务是否仍在途」，只有 manager 有这个视角；
-	// 非 manager 带 tasks 时忽略该参数，落到下面的 awaitingReply 判定。
+	// `tasks` means "check whether the subordinate tasks I issued are still in flight", a view only managers have;
+	// non-managers carrying tasks have the parameter ignored and fall through to the awaitingReply judgment below.
 	const wanted = isManager
 		? input.requestedTasks?.map((id) => id.trim()).filter(Boolean)
 		: undefined;
@@ -143,11 +143,11 @@ export function checkMemberWait(input: {
 }
 
 /**
- * rack 下发 `wait_barrier` 时按角色裁剪汇聚目标 `tasks`。
+ * When rack sends `wait_barrier`, convergence targets `tasks` are trimmed by role.
  *
- * 只有 manager 有「按 taskId 汇聚下属回执」的视角，原样透传；其他角色传入的 `tasks` 一律丢弃，
- * 让 `mode="all"` 与「不传 tasks」等价（只按 owner 名下在途任务兜底），
- * 避免非 manager 借用他人 taskId 被别人任务结单唤醒。
+ * Only a manager has the "converge subordinate receipts by taskId" view, so it is forwarded as-is; `tasks` passed by other roles is always dropped,
+ * making `mode="all"` equivalent to "no tasks" (falling back only to in-flight tasks owned by the caller),
+ * and preventing non-managers from borrowing someone else's taskId and being woken by another's settlement.
  */
 export function waitBarrierTasks(
 	role: string | undefined,
@@ -159,23 +159,23 @@ export function waitBarrierTasks(
 }
 
 /**
- * `armed.skipped`（空汇聚 / 无在途任务）时是否回插 followUp 提示发起方。
+ * Whether a followUp hint is injected back to the initiator when `armed.skipped` fires (empty convergence / no in-flight tasks).
  *
- * 只有 manager 需要这条提示：它发出 `wait_barrier` 后等的是下属回执，空汇聚时须显式收口；
- * worker/reviewer/planner 没有汇总之说，真回执到达时由 rack 投递触发的 `cancelWait` 自然唤醒，
- * 插一条「任务均已结束」会瞬间打断它们的 wait 并给出误导文案。
- * boss 的 skipped 由前台 `src/extension/steward.ts` 直接返回给 wait 工具，不经此处。
+ * Only managers need this hint: after sending `wait_barrier` they await subordinate receipts and must explicitly close out on an empty convergence;
+ * worker/reviewer/planner have no convergence notion — a real receipt arriving naturally wakes them via the rack-delivery `cancelWait`,
+ * so injecting "all tasks finished" would instantly interrupt their wait with misleading text.
+ * Boss's skipped path is returned straight to the wait tool by the foreground `src/extension/steward.ts` and never passes through here.
  */
 export function waitSkippedNotice(role: string | undefined): boolean {
 	return role === "manager";
 }
 
 /**
- * 屏障汇聚目标是否归发起方所有（显式 `tasks` 与无 `tasks` 兜底两个分支同口径）。
+ * Whether the barrier's convergence targets belong to the initiator (explicit `tasks` and the no-tasks fallback follow the same policy).
  *
- * manager 只认自己派出的在途单；boss 例外——派活人未记或就是 boss 的算自己的，
- * 避免前台在历史账本上因 `assigner` 缺省而等不到。非本人派出的单一律剔除：
- * 否则 `remaining` 里混进他人的在途单，己方单结清后仍要空等满 1 小时兜底。
+ * A manager only honors in-flight tasks it issued; boss is the exception — tasks whose assigner is unrecorded or is boss count as its own,
+ * so the foreground never waits forever on a historical ledger with a missing `assigner`. Tasks issued by anyone else are always dropped:
+ * otherwise other people's in-flight tasks leak into `remaining` and the caller still idles until the 1-hour fallback after its own tasks are settled.
  */
 export function waitBarrierOwnedBy(owner: string, task: { assigner?: string } | undefined): boolean {
 	if (!task) return false;
@@ -406,8 +406,8 @@ export type MemberRpcPayload = Extract<
 
 /** 前台同步执行成员 RPC 后的返回载荷。
  *
- * `ok:false` 时 `details.status` 区分失败语义：`pending` 为审批中（宿主已受理）；`unknown` 为等待超时、
- * 宿主可能仍在执行或已落盘（结果未知，不能当成明确拒绝直接重试）；缺省为明确拒绝或发送前失败。
+ * On `ok:false`, `details.status` distinguishes the failure semantics: `pending` means still awaiting approval (the host accepted it); `unknown` means a wait timeout,
+ * where the host may still be running or may already have persisted (result unknown, so it must not be treated as an explicit rejection to retry); absent means an explicit rejection or a pre-send failure.
  */
 export interface MemberRpcReply {
 	ok: boolean;
@@ -416,7 +416,7 @@ export interface MemberRpcReply {
 }
 
 /** 成员 RPC 等待超时的统一回执：只删本地等待项，宿主仍可能继续执行或已落盘，语义必须是「结果未知」。
- * 正文带上原请求编号（模型可见的 `content` 也要能关联请求），与 `details` 一致；时限口径保持 30s。
+ * The body carries the original request id (so the model-visible `content` can be correlated with the request too), consistent with `details`; the timeout stays 30s.
  */
 export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): MemberRpcReply {
 	const seconds = Math.round(timeoutMs / 1000);
@@ -436,14 +436,14 @@ export type RackFrame =
 	| { type: "fatal"; error: string };
 
 /**
- * 角色 → 工具集。
+ * Role → tool set.
  *
- * 角色不是靠 prompt 立规矩，而是从 SDK 层就不给工具：
- * - `manager` 额外拿到 hire/fire/talk/note/report，所以它真能拆活派人（但只能派给本部门）；
- * - `reviewer` 只读 + 跑测试，`write`/`edit` 根本不在允许列表里；
- * - `planner` 纯只读，只擅长出计划。
+ * Roles are not disciplined by prompts; the SDK simply withholds tools:
+ * - `manager` additionally gets hire/fire/talk/note/report, so it really can split work and assign people (within its own department only);
+ * - `reviewer` is read-only plus test runs; `write`/`edit` are simply not in its allow list;
+ * - `planner` is purely read-only and good only at producing plans.
  *
- * 这些工具由 rack 在子进程里自己注册（见 src/rack/rack.ts），前台不参与。
+ * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
 	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
@@ -471,9 +471,9 @@ export function isMcpToolName(name: string): boolean {
 const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "planner"]);
 
 /**
- * 只读角色（reviewer / planner）的 `tool_call` 工具边界守卫：
- * - 防止经 `codemode`（deferred 工具透传）绕过 `ROLE_TOOLS` 调用外部 `mcp__*` 或写文件/执行工具；
- * - `manager` 与 `worker` 遵循 Pi 信任风格放行（`manager` 的根主目录防踩踏由 `worktree-guard.ts` 按目录守卫）。
+ * `tool_call` boundary guard for read-only roles (reviewer / planner):
+ * - prevents bypassing `ROLE_TOOLS` through `codemode` (deferred tool passthrough) to call external `mcp__*` or file-writing/executing tools;
+ * - `manager` and `worker` follow Pi's trust model and are allowed (root-main-directory protection for `manager` is a directory guard in `worktree-guard.ts`).
  */
 export function checkReadOnlyRoleToolCall(
 	role: string | undefined,
@@ -530,16 +530,16 @@ function userTurnText(message: Record<string, unknown>): string {
 }
 
 /**
- * 按投递区间切出本轮所有跟踪式派活的答复与终态错误。
+ * Slice every tracked assignment in this turn into its replies and terminal error by delivery range.
  *
- * - 只认真正的 `role === "user"` 消息作为任务边界（`steward-receipt` 等 `role === "custom"` 不切段）；
- * - 若起始偏移之后混入了未跟踪的 `user` 通知（例如无 `promptId` 的 `insert`），且后续存在与当前任务原文一致的
- *   `user` 消息，则跳到对应那条 `user` 轮，避免张冠李戴；
- * - 若该任务区间内最后一条 `assistant` 消息以 `stopReason === "error"` 结束（例如上游流中断
- *   `upstream_stream_interrupted`），透传 `errorMessage`（或兜底文案）为 `error`，避免被伪装成
- *   `status: "unknown"` / `(无正文输出)`；
- * - 非空正文找不到原文一致的 `user` 轮（会话被压缩重建、模板展开改写正文、投递被清队等）时，
- *   不借用邻近未跟踪区间的答复，回空正文并保持游标，后续正文匹配的任务仍能准确对齐。
+ * - only genuine `role === "user"` messages count as task boundaries (`steward-receipt` and other `role === "custom"` messages do not split ranges);
+ * - if untracked `user` notifications are interleaved after the start offset (e.g. an `insert` without `promptId`) and a later `user` message matches the current task's original text,
+ *   jump to that `user` turn to avoid attributing the wrong reply;
+ * - if the last `assistant` message inside that task range ended with `stopReason === "error"` (e.g. an upstream stream cut,
+ *   `upstream_stream_interrupted`), pass through `errorMessage` (or a fallback text) as `error`, so it is not disguised as
+ *   `status: "unknown"` / `(no text output)`;
+ * - when a non-empty body has no `user` turn with matching original text (session compacted and rebuilt, template expansion rewrote the body, delivery was dequeued, etc.),
+ *   do not borrow replies from the adjacent untracked range; return an empty body, keep the cursor, and later tasks with matching bodies still align accurately.
  */
 export function sliceInflightAnswers(
 	messages: ReadonlyArray<Record<string, unknown>>,
@@ -562,9 +562,9 @@ export function sliceInflightAnswers(
 				}
 			}
 			if (!matched) {
-				// 已追踪的任务在会话里找不到它自己那条 user 轮（压缩重建历史、模板展开改写正文、
-				// 投递被清队等）：绝不能把旁边未跟踪通知的答复当成它的结果（张冠李戴），
-				// 如实回空；cursor 原地不动，后续真正匹配的任务仍能准确对齐。
+				// A tracked task cannot find its own user turn in the session (compaction rebuilt history, template expansion rewrote the body,
+				// delivery was dequeued, etc.): never mistake the reply of a neighbouring untracked notification for its result (wrong attribution),
+				// report an empty body truthfully; the cursor stays put so later genuinely matching tasks still align accurately.
 				out.push({ id, text: "" });
 				continue;
 			}
@@ -595,15 +595,15 @@ export function sliceInflightAnswers(
 }
 
 /**
- * 串行化同一会话的预检入口（`prompt` 与 `sendCustomMessage` 共用）。
+ * Serialize the pre-check entry of the same session (shared by `prompt` and `sendCustomMessage`).
  *
- * Pi 的 `AgentSession.prompt()` 在 `_preparePrompt()` 期间仍是异步的，`_isAgentRunActive`
- * 直到进入 `_startRun()` 才置 `true`。若两条输入同时穿过 `_preparePrompt()`，两者都会判成空闲并
- * 并发进入 `_startRun()`，第二条在 `agent.prompt()` 抛 `already processing` 时还会经 `finally`
- * 的 `_emitAgentSettled()` 把 `_isAgentRunActive` 覆写成 `false`，引发后续多单连续崩塌。
+ * Pi's `AgentSession.prompt()` is still asynchronous during `_preparePrompt()`, and `_isAgentRunActive`
+ * only becomes `true` once `_startRun()` is entered. If two inputs pass `_preparePrompt()` concurrently, both judge the session as idle and
+ * enter `_startRun()` concurrently; when the second one throws `already processing` in `agent.prompt()`, the `finally`
+ * `_emitAgentSettled()` overwrites `_isAgentRunActive` with `false`, collapsing many later turns in a row.
  *
- * 通过该门控保证：后一条输入必须等前一条预检落地（进入 `started`/`queued`/`handled` 或异常退出）后
- * 才调用底层会话入口，同时保留 `pending` 集合供 `abortMember` 统一等待。
+ * This gate guarantees that the later input must wait until the earlier pre-check lands (entering `started`/`queued`/`handled` or exiting with an error)
+ * before calling the underlying session entry, while the `pending` set is kept so `abortMember` can await them uniformly.
  */
 export function createPromptGate(): {
 	readonly pending: Set<Promise<void>>;
@@ -637,8 +637,8 @@ export function createPromptGate(): {
 }
 
 /**
- * 成员侧 `steer` 合并队列：当成员正在执行当前回合时暂存多路并发到达的 `steer` 文本，
- * 在 `turn_end`（或兜底 `agent_settled` / 空闲收尾）按到达顺序以 `\n\n---\n\n` 合并为一条注入。
+ * Member-side `steer` merge queue: while a member is executing the current turn, multiple concurrent `steer` texts are buffered
+ * and merged into one injected message in arrival order with `\n\n---\n\n` at `turn_end` (or the `agent_settled` / idle fallbacks).
  */
 export function createSteerQueue(): {
 	readonly size: number;
@@ -760,7 +760,7 @@ export function isBiliExtension(ext: { path?: string; resolvedPath?: string; too
 }
 
 /**
- * 归一化成员压缩配置（协议层容错解析，默认值与 `DEFAULT_CONFIG.memberCompaction` 一致）。
+ * Normalize member compaction config (lenient protocol-level parsing; defaults match `DEFAULT_CONFIG.memberCompaction`).
  */
 export function normalizeMemberCompaction(raw: unknown): { bili: boolean; triggerRatio: number; maxTokens?: number } {
 	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
@@ -783,12 +783,12 @@ export function normalizeMemberCompaction(raw: unknown): { bili: boolean; trigge
 }
 
 /**
- * 计算 Pi 原生自动压缩生效的 `reserveTokens`。
+ * Compute the `reserveTokens` that Pi's native auto-compaction uses.
  *
- * Pi 原生触发条件为 `contextTokens > contextWindow - reserveTokens`。
- * 本函数综合 `triggerRatio`（如 0.7 → 70% 上下文窗口）与可选 `maxTokens`，取更紧的触发上限，
- * 同时尊重用户已在 Pi `settings.json` 配得更紧的 `baseReserveTokens`，并用 `keepRecentTokens + 4000`
- * 托底防止压缩后立刻再次越线死循环。
+ * Pi's native trigger is `contextTokens > contextWindow - reserveTokens`.
+ * This function combines `triggerRatio` (e.g. 0.7 → 70% of the context window) with the optional `maxTokens`, taking the tighter trigger ceiling,
+ * while honoring a tighter `baseReserveTokens` the user already configured in Pi `settings.json`, and using `keepRecentTokens + 4000`
+ * as a floor so compaction does not immediately re-trigger in a loop.
  */
 export function computeCompactionReserveTokens(
 	contextWindow: number | undefined,

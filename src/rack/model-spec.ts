@@ -1,5 +1,5 @@
 /**
- * 成员级与角色级模型及思考强度解析（纯函数模块，供前台与 rack 共用）。
+ * Per-member and per-role model and thinking-level resolution (pure-function module, shared by the foreground and rack).
  */
 
 import { pickLang, type StewardLanguage } from "../i18n/index.ts";
@@ -41,7 +41,7 @@ function findMatchingModel<T extends ModelLike>(
 		const iLower = id.toLowerCase();
 		const ci = models.find((m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === iLower);
 		if (ci) return ci;
-		// 未按 provider/id 命中时继续回退到裸 modelId 匹配（支持本身带 `/` 的模型 id，如 `group/general`、`qwen/qwen3-coder`）。
+		// When provider/id does not match, fall back to a bare modelId match (supports model ids that already contain `/`, e.g. `group/general`, `qwen/qwen3-coder`).
 	}
 	const exactMatches = models.filter((m) => m.id === text);
 	if (exactMatches.length > 0) {
@@ -56,10 +56,10 @@ function findMatchingModel<T extends ModelLike>(
 }
 
 /**
- * 解析成员配置的模型与思考强度：
- * - 支持 `provider/modelId`、`modelId` 以及尾部 `:thinking`（如 `openai/gpt-5-mini:low`）；
- * - 显式 `explicitThinking` 优先级高于模型字符串里的 `:thinking` 后缀；
- * - 找不到模型或对应 provider 无凭证时，不抛错，返回 `model: undefined` + `warning` 供回退 Pi 默认模型。
+ * Resolve a member's configured model and thinking level:
+ * - supports `provider/modelId`, bare `modelId`, and a trailing `:thinking` (e.g. `openai/gpt-5-mini:low`);
+ * - an explicit `explicitThinking` outranks the `:thinking` suffix inside the model string;
+ * - a missing model or a provider without credentials never throws: it returns `model: undefined` plus a `warning` so the caller can fall back to Pi's default model.
  */
 export function resolveConfiguredModel<T extends ModelLike>(
 	spec: string | undefined,
@@ -147,12 +147,12 @@ function departmentChainOf(
 }
 
 /**
- * 按「成员单人覆盖 > 本级/角色配置（部长按部门深度 L1..Ln 逐级继承直属上级）> boss 当前模型 > Pi 默认」计算应传给 rack 的配置。
+ * Compute the config to hand to rack, using the precedence: per-member override > level/role config (managers inherit from their direct superior up the department depth L1..Ln) > boss's current model > Pi default.
  *
- * 部长层级继承规则：
- * - L1 部长：`member.model` > `managerModels["1"]` > 兼容旧 `roleModels.manager` > `boss`
- * - L2+ 部长：`member.model` > `managerModels[d]` > 上级在任部长单人覆盖 > `managerModels[d-1]` > … > L1 > `boss`
- * - 思考强度沿同链继承；仅当全链均未配置模型（跟随 boss）且未配置思考强度时才继承 boss 当前思考强度，避免覆盖 `:thinking` 后缀。
+ * Manager inheritance rules:
+ * - L1 manager: `member.model` > `managerModels["1"]` > legacy `roleModels.manager` > `boss`
+ * - L2+ manager: `member.model` > `managerModels[d]` > the superior manager's per-member override > `managerModels[d-1]` > … > L1 > `boss`
+ * - the thinking level inherits along the same chain; boss's current thinking level is inherited only when no model is configured anywhere on the chain (i.e. everyone follows boss) and no thinking level is configured, so a `:thinking` suffix is never overridden.
  */
 export function resolveMemberModelConfig(
 	member: { name?: string; role: string; department?: string; model?: string; thinkingLevel?: ThinkingLevel },

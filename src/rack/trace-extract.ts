@@ -1,11 +1,11 @@
 /**
- * 回合级 Token 追踪提取器（纯 TS，零 `.js` 相对运行时依赖）。
+ * Turn-level token trace extractor (pure TS, zero relative runtime `.js` imports).
  *
- * 刻意只使用类型与纯语法，另加一个 `.ts` 后缀导入的 `workflow/report.ts`（同样 strip-types 安全），以便 `src/rack/rack.ts` 在 Node `--experimental-strip-types`
- * 直跑模式与 `tsc` 编译后的前台宿主页之间共用同一套提取、触发归因与 Bili 压缩识别逻辑。
+ * Deliberately limited to types and pure syntax, plus one `.ts`-suffixed import of `workflow/report.ts` (also strip-types safe), so `src/rack/rack.ts`
+ * can share one implementation of extraction, trigger attribution and Bili-compression detection between Node `--experimental-strip-types` direct runs and the tsc-compiled foreground host page.
  *
- * 严守 M13 脱敏口径：只提取数值、字符长度、工具名、协作对象与归因标签，
- * 绝不落盘原始消息正文、thinking 原文、shell 命令或工具参数内容。
+ * Strictly follows the M13 redaction policy: only numbers, character lengths, tool names, collaboration targets and attribution labels are extracted;
+ * raw message bodies, thinking text, shell commands and tool arguments are never persisted.
  */
 
 import { clipText } from "../workflow/report.ts";
@@ -282,7 +282,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	) {
 		return { kind: "wait_timeout", from: "system" };
 	}
-	// 机器前缀 `[steward-handover <id>]` 优先，其次兼容中文与英文产出头。
+	// Prefer the machine prefix `[steward-handover <id>]`, then fall back to the legacy Chinese and English receipt heads.
 	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
 		return { kind: "handover", from: "system" };
 	}
@@ -468,7 +468,7 @@ function isCompactionPayload(rec: Record<string, unknown> | undefined): rec is R
 }
 
 /**
- * 单会话的回合追踪状态机（供 boss 前台与 rack 成员会话共同复用）。
+ * Per-session turn-trace state machine (shared by the boss foreground session and rack member sessions).
  */
 export class SessionTraceTracker {
 	private turnIndex = 0;
@@ -660,9 +660,9 @@ export class SessionTraceTracker {
 
 	onCompaction(entry: unknown, opts: { sessionId?: string; now?: number } = {}): TurnTracePayload | undefined {
 		const rec = asRecord(entry);
-		// 空/残缺 entry（取消或异常回调）没发生过真实压缩，绝不能污染后续正常回合的 postFoldTurn。
+		// An empty/partial entry (cancelled or errored callback) never means a real compaction happened, so it must never pollute a later normal turn's postFoldTurn.
 		if (!isCompactionPayload(rec)) return undefined;
-		// 合法压缩即历史已被改写：即使 usage<=0 不产出 trace，下一轮仍须按 postFoldTurn 记账。
+		// A legitimate compaction means history was rewritten: even if usage<=0 yields no trace, the next turn must still account via postFoldTurn.
 		this.pendingPostFold = true;
 		const usage = extractRawUsage(rec.usage);
 		if (usage.total <= 0 && usage.cost <= 0) return undefined;
