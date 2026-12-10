@@ -127,8 +127,9 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 		["README.md", readme],
 	];
 	// 三个提示词文件均已英文化：只接受英文口径。
-	const promptTexts = texts.slice(0, 3);
-	for (const [file, text] of promptTexts) {
+	// 按文件名分组而非按位置硬切：后续插文件不会把英文/中文断言错位。
+	const promptFiles = ["src/prompts/reviewer.md", "src/prompts/manager.md", "src/prompts/boss.md"];
+	for (const [file, text] of texts.filter(([name]) => promptFiles.includes(name))) {
 		assert(
 			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
 			`${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`,
@@ -138,7 +139,7 @@ check("H1：提示词与 DESIGN 的 /tmp 语义写明单条命令生命周期、
 			`${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`,
 		);
 	}
-	for (const [file, text] of texts.slice(3)) {
+	for (const [file, text] of texts.filter(([name]) => !promptFiles.includes(name))) {
 		assert(!/仅\s*`?\/tmp`?\s*可写/.test(text), `${file} 不能再写成「仅 /tmp 可写」（tmpfs 只活单条命令、cwd 在 /tmp 下连它也只读）`);
 		assert(/不跨(?:调用|下一次)/.test(text), `${file} 要写明 /tmp 的临时写入不跨 bash 调用保留`);
 	}
