@@ -1020,7 +1020,7 @@ export function assertCodename(value: string | undefined, fallback: string): str
 		.replace(/[-_ .]/g, "");
 	if (POSITION_WORDS.has(flat.toLowerCase()) || POSITION_WORDS.has(stripped)) {
 		throw new CodenameError(
-			`codename cannot be a role name (${raw}): give it a human-like name such as "阿岩"/"小满"/"老陈" and put the role in role/department.`,
+			`codename cannot be a role name (${raw}): give it a human-like name such as "Ada"/"Max"/"Chen" and put the role in role/department.`,
 		);
 	}
 	return raw;

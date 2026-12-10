@@ -193,7 +193,7 @@ export function firstBatchNotice(): string {
 
 /** One-line summary of a request (shared by the panel, notify and logs). */
 export function describeRequest(request: HireRequest): string {
-	const who = request.members.map((m) => (m.codename ? `${m.name}（${m.codename}）` : m.name)).join("、");
-	const head = request.first ? "首批" : "扩张";
-	return `${head}雇佣申请 ${request.id}：${who}${request.reason ? ` · ${request.reason}` : ""}`;
+	const who = request.members.map((m) => (m.codename ? `${m.name} (${m.codename})` : m.name)).join(", ");
+	const head = request.first ? "first-batch" : "expansion";
+	return `${head} hire request ${request.id}: ${who}${request.reason ? ` · ${request.reason}` : ""}`;
 }
