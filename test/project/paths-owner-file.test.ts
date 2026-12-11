@@ -45,15 +45,18 @@ it("paths/bossBufferOwnerFile: distinct long sessionIds sharing the first 120 ch
 	expect(ownerName(a), "owner file for session A").not.toBe(ownerName(b));
 	expect(bossBufferOwnerFile(paths, a)).not.toBe(bossBufferOwnerFile(paths, b));
 
-	// The first 120 encoded chars are identical and only the tails differ (the old implementation collapsed them into one file).
+	// Negative control: the legacy `encodeURIComponent(id).slice(0, 120)` really does collapse c and d onto one file,
+	// so the assertion below cannot pass vacuously (it compares two different inputs that the old code made equal).
 	const prefix = "p".repeat(120);
 	const c = `${prefix}z`;
 	const d = `${prefix}Z`;
-	expect(encodeURIComponent(c).slice(0, 120)).toBe(encodeURIComponent(d).slice(0, 120));
-	expect(ownerName(c)).not.toBe(ownerName(d));
+	const legacyOwnerName = (id: string) => `boss-buffer.owner-${encodeURIComponent(id).slice(0, 120)}.json`;
+	expect(legacyOwnerName(c), "negative control: the legacy truncation must collide on these two ids").toBe(legacyOwnerName(d));
+	expect(ownerName(c), `the fix must keep distinct ids apart: ${c.slice(-1)} vs ${d.slice(-1)}`).not.toBe(ownerName(d));
 
-	// The same input must be stable and reproducible (otherwise a restart cannot find its own owner file).
-	expect(bossBufferOwnerFile(paths, a)).toBe(bossBufferOwnerFile(paths, a));
+	// Stable across a fresh paths object (a restart must find the same owner file): two different inputs, same result.
+	const freshPaths = stewardPaths("/tmp/steward-owner-file-probe");
+	expect(bossBufferOwnerFile(freshPaths, a), "the name must not depend on the paths object identity").toBe(bossBufferOwnerFile(paths, a));
 });
 
 it("paths/bossBufferOwnerFile: file name length is bounded and stays under the per-component limit", () => {

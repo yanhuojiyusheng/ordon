@@ -1,11 +1,40 @@
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { expect, it } from "vitest";
+import { SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
 import { clipDisplay, displayWidth } from "../../src/workflow/status.js";
+import { scanLockCallbacks } from "../helpers/lock-callback-guard.js";
+import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
 
-/** Assert "does not contain": the equivalent of Node's `assert(!cond, msg)`. */
-const expectNot = (cond: unknown, message: string): void => {
-	expect(!cond, message).toBeTruthy();
+/** Repository root (this file lives in `test/project/`). */
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+/**
+ * Fail-closed registry of every `with*Lock` call site (file → call count). Adding or removing a call site without
+ * updating this table turns the gate red; each registered callback is then proven synchronous by `scanLockCallbacks`.
+ */
+const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
+	"extension/commands.ts": 1,
+	"project/config.ts": 1,
+	"project/crash-log.ts": 1,
+	"project/paths.ts": 2,
+	"project/tmp-cleanup.ts": 1,
+	"team/approval.ts": 1,
+	"team/team.ts": 1,
+	"tui/view/feed.ts": 3,
+	"workflow/facts.ts": 2,
+	"workflow/handover.ts": 4,
+	"workflow/metrics.ts": 1,
+	"workflow/report.ts": 1,
+	"workflow/runtime-roster.ts": 5,
+	"workflow/runtime.ts": 10,
+	"workflow/task-history.ts": 2,
+	"workflow/task-journal.ts": 1,
+	"workflow/task-store.ts": 1,
+	"workflow/token-trace.ts": 1,
+	"workflow/worktree.ts": 3,
 };
 
 it("L3: display width matches pi-tui (emoji, variation selectors, and ANSI are not counted separately)", () => {
@@ -17,32 +46,31 @@ it("L3: display width matches pi-tui (emoji, variation selectors, and ANSI are n
 });
 
 it("L1: every subcommand appears in the README usage table, and wipe/reset are documented as legacy names for clear", () => {
-	const source = readFileSync(new URL("../../src/extension/steward.ts", import.meta.url), "utf8");
-	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(source)?.[1] ?? "";
-	const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-	const missing = [...block.matchAll(/"([a-z]+)"/g)]
-		.map((match) => match[1])
-		.filter((sub) => !readme.includes(`/steward ${sub}`));
-	expectNot(missing.length, `README is missing these subcommands: ${missing.join(", ")}`);
+	// Fail-closed extraction: a missing/renamed constant or an empty list throws here instead of vacuously passing.
+	const subcommands = readStewardSubcommands(join(ROOT, "src"));
+	expect(subcommands.length, "SUBCOMMANDS must not shrink below the current value").toBeGreaterThanOrEqual(27);
+	// The dispatch registry must stay identical to the help table's SSOT (a drift means a command that dispatches but
+	// has no help entry, or a help entry that does not dispatch).
+	expect([...subcommands].sort(), "SUBCOMMANDS (dispatch) must equal SUBCOMMAND_LIST (help registry)").toEqual([...SUBCOMMAND_LIST].sort());
+	const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+	const missing = subcommands.filter((sub) => !readme.includes(`/steward ${sub}`));
+	expect(missing, `README is missing these subcommands: ${missing.join(", ")}`).toEqual([]);
 	expect(readme.includes("/steward wipe") && /legacy name/i.test(readme), "wipe/reset must be marked as legacy names for clear").toBeTruthy();
 });
 
-it("L4: the state lock callback must be synchronous (an async callback unlocks early at the first await)", () => {
-	const source = readFileSync(new URL("../../src/project/lock.ts", import.meta.url), "utf8");
-	expect(source.includes("run: () => T & NotPromise<T>"), "the signature should use NotPromise to reject async callbacks").toBeTruthy();
-	expect(source.includes("type NotPromise<T>"), "there must be a type utility that rejects thenables").toBeTruthy();
-	const files = [
-		"team/team.ts",
-		"team/approval.ts",
-		"workflow/runtime.ts",
-		"workflow/handover.ts",
-		"workflow/worktree.ts",
-		"project/paths.ts",
-	];
-	for (const file of files) {
-		const text = readFileSync(new URL(`../../src/${file}`, import.meta.url), "utf8");
-		for (const match of text.matchAll(/withStateLock\([^,]+,\s*(async\s*)?\(\)\s*=>/g)) {
-			expectNot(match[1], `must not pass an async callback to withStateLock in ${file}`);
-		}
-	}
+it("L4: every with*Lock call site passes a synchronous callback (fail-closed registry + AST scan)", () => {
+	const lockSource = readFileSync(join(ROOT, "src/project/lock.ts"), "utf8");
+	expect(lockSource.includes("run: () => T & NotPromise<T>"), "the signature should use NotPromise to reject async callbacks").toBeTruthy();
+	expect(lockSource.includes("type NotPromise<T>"), "there must be a type utility that rejects thenables").toBeTruthy();
+
+	const sites = scanLockCallbacks(join(ROOT, "src"));
+	const perFile: Record<string, number> = {};
+	for (const site of sites) perFile[site.file] = (perFile[site.file] ?? 0) + 1;
+	// Fail-closed: the audit found 16 files / 42 call sites; anything the registry does not list must be registered
+	// explicitly instead of silently dropping out of the guard.
+	expect(perFile, "every with*Lock call site must be listed in REGISTERED_LOCK_CALL_SITES").toEqual(REGISTERED_LOCK_CALL_SITES);
+	const problems = sites
+		.filter((site) => site.problem)
+		.map((site) => `${site.file}:${site.line} ${site.helper}(${site.callback}) → ${site.problem}`);
+	expect(problems, `these lock callbacks are not provably synchronous: ${problems.join("; ")}`).toEqual([]);
 });

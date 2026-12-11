@@ -12,11 +12,16 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import stewardExtension, { runStewardCommand } from "../../src/index.js";
 import { formatAllCommandsHelp, formatSubcommandHelp } from "../../src/extension/command-help.js";
 import { resolveCommandHelp } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
+import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
+
+/** Repository root (this file lives in `test/extension/`). */
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 type Lang = "en" | "zh";
 type Deps = Parameters<typeof runStewardCommand>[1];
@@ -109,6 +114,31 @@ it("bilingual gate: every human-visible entry has no CJK in en, equals the pre-m
 		if (CJK.test(en)) problems.push(`en leaks Chinese: ${entry.command} → ${JSON.stringify(en)}`);
 		if (zh !== entry.zh(dir)) problems.push(`zh differs from the pre-migration text: ${entry.command} → ${JSON.stringify(zh)}`);
 		if (zh === en) problems.push(`en/zh are not differentiated: ${entry.command}`);
+	}
+	expect(problems, problems.join("\n")).toEqual([]);
+});
+
+/**
+ * Registry-derived coverage gate: the case list above is hand-maintained and does not grow with new subcommands. This
+ * gate derives one bilingual case per `SUBCOMMANDS` entry (fail-closed extraction), so a newly registered subcommand
+ * without a bilingual help entry, or one whose en copy leaks Chinese, turns red without anyone touching this test.
+ */
+it("bilingual gate: every registered subcommand has a bilingual -h entry (derived from the src registry)", () => {
+	const subcommands = readStewardSubcommands(join(ROOT, "src"));
+	const problems: string[] = [];
+	for (const sub of subcommands) {
+		const enHelp = formatSubcommandHelp(sub, "en");
+		const zhHelp = formatSubcommandHelp(sub, "zh");
+		if (!enHelp || !zhHelp) {
+			problems.push(`/steward ${sub} is registered but has no help entry (expected bilingual -h copy)`);
+			continue;
+		}
+		if (CJK.test(stripAllowedZH(enHelp))) problems.push(`/steward ${sub} -h leaks Chinese into en: ${CJK.exec(stripAllowedZH(enHelp))?.[0]}`);
+		if (!CJK.test(zhHelp)) problems.push(`/steward ${sub} -h zh must contain the Chinese copy`);
+		if (enHelp === zhHelp) problems.push(`/steward ${sub} -h en/zh are not differentiated`);
+		// The real dispatch path must hand back the same registered detail body in both languages.
+		if (resolveCommandHelp(`${sub} -h`, "en")?.text !== enHelp) problems.push(`/steward ${sub} -h en does not reach formatSubcommandHelp`);
+		if (resolveCommandHelp(`${sub} -h`, "zh")?.text !== zhHelp) problems.push(`/steward ${sub} -h zh does not reach formatSubcommandHelp`);
 	}
 	expect(problems, problems.join("\n")).toEqual([]);
 });
