@@ -10,6 +10,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import { replaceFileAtomic } from "./atomic-file.js";
+import { withFileLock } from "./lock.js";
 import { globalConfigPath, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
@@ -399,13 +400,34 @@ export function resolveConfigScopePath(
 }
 
 /**
+ * Lock file guarding one config layer's read-merge-write cycle. Derived from the config path itself, so the global,
+ * project and named-team layers each contend only with writers of their own file.
+ */
+export function configLockPath(targetPath: string): string {
+	return `${targetPath}.lock`;
+}
+
+/**
  * Read the target `config.json`, merge the patch and write atomically (unmodified user fields are not lost).
  *
  * When `clearWithNull` is true (project/team layer overriding an upper layer), explicitly cleared optional fields are
  * written as `null` to override an existing global value; the global layer deletes the keys instead to keep the file
  * tidy.
+ *
+ * The whole read-merge-write runs under [`withFileLock`]: `replaceFileAtomic` alone only keeps each write well-formed,
+ * so two foreground writers patching different keys would both read the same snapshot and the later write would silently
+ * drop the other one.
  */
 export function patchConfigFile(
+	targetPath: string,
+	patch: ConfigPatch,
+	options?: { clearWithNull?: boolean },
+): Record<string, unknown> {
+	return withFileLock(configLockPath(targetPath), () => applyConfigPatch(targetPath, patch, options));
+}
+
+/** Lock-free merge-and-write body of [`patchConfigFile`]; callers must hold [`configLockPath`]. */
+function applyConfigPatch(
 	targetPath: string,
 	patch: ConfigPatch,
 	options?: { clearWithNull?: boolean },
