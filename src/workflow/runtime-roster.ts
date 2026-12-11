@@ -53,6 +53,7 @@ import {
 	writeDepartmentBoard,
 } from "../team/team.js";
 import { isStaffRole, type Member, type Team } from "../team/types.js";
+import { isUserDirectDispatch } from "./user-origin.js";
 import {
 	extractCloneKnowledge,
 	parseSessionJsonlEntries,
@@ -905,11 +906,7 @@ export class RosterController {
 		this.host.mutateAssignedTasks((tasks, markDirty) => {
 			for (const rec of tasks.values()) {
 				if (!movedSet.has(rec.target) || rec.target === targetManagerName) continue;
-				const isUserDirect =
-					rec.assigner === "user" ||
-					rec.assignerLabel === "你" ||
-					rec.assignerLabel === "用户" ||
-					rec.assignerLabel === "user";
+				const isUserDirect = isUserDirectDispatch(rec);
 				if (isUserDirect) continue;
 				if (rec.assigner === targetManagerName) {
 					const changed =

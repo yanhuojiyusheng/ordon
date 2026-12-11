@@ -44,6 +44,7 @@ import {
 	type UpdateTaskResult,
 } from "./runtime-types.js";
 import { safeStatusNote } from "./status.js";
+import { isUserDirectDispatch } from "./user-origin.js";
 import { readReportDigest } from "./suspend.js";
 import {
 	formatPlanReceipt,
@@ -2047,12 +2048,8 @@ export class TaskController {
 					cursor = lookupParentId(cursor);
 				}
 				// Compatible with historical ledger records lacking rootTaskId/parentTaskId: intercept old non-user-dispatched tickets only when there is a single boss root task.
-				// Note that user-dispatched tickets such as sayFocused persist assigner as "boss" and assignerLabel as one of the user-label literals (see src/i18n zh/en labels), and must not be intercepted by mistake.
-				const isUserDirect =
-					rec.assigner === "user" ||
-					rec.assignerLabel === "你" ||
-					rec.assignerLabel === "用户" ||
-					rec.assignerLabel === "user";
+				// Note that user-dispatched tickets such as sayFocused persist assigner as "boss" and assignerLabel as one of the user-label literals (see src/i18n zh/en labels), and must not be intercepted by mistake; the shared helper covers every such literal ("you" / "user" and both zh renderings) so none is left out.
+				const isUserDirect = isUserDirectDispatch(rec);
 				if (soleBossRoot && !rec.rootTaskId && !rec.parentTaskId && !isUserDirect) {
 					return true;
 				}
