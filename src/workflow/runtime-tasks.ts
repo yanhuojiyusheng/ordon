@@ -428,6 +428,12 @@ export class TaskController {
 	private lastTimeoutByMember = new Map<string, { taskId: string; generation: number; error: string; detail: string }>();
 	/** Same-process finish re-entry set: blocks a concurrent second finish_task for the same task during two-phase finish (stop the turn first, then delete the live ledger row). */
 	private readonly finishingTasks = new Set<string>();
+	/**
+	 * Ticket ids whose latest `resumeOne` failed: their ledger row stays `active` for the next recovery, but they have not been
+	 * enqueued in this process, so every backfill entry (`resumeTasks`, task-body activation, reload) must skip them or an empty
+	 * bucket would dilute the surviving tickets. Cleared once any later enqueue/resume succeeds (or the ticket settles).
+	 */
+	private readonly unresumedTaskIds = new Set<string>();
 	/** Cumulative foreground Boss usage watermark already written to `metrics.jsonl` by previous root task settlements. */
 	private bossMetricWatermark: { usage: MemberUsage; cost: number } | undefined;
 
@@ -463,6 +469,9 @@ export class TaskController {
 			if (rec.target !== memberName) continue;
 			if (rec.state !== "active" || rec.reportedDone === true) continue;
 			if (rec.generation !== undefined && rec.generation !== generation) continue;
+			// A failed recovery keeps the row active for a retry but never enqueued it: skip it here, whichever entry (resume backfill
+			// or a sibling's task-body activation) triggers the backfill, so it cannot come back as an empty apportionment bucket.
+			if (this.unresumedTaskIds.has(rec.taskId)) continue;
 			entries.push({
 				taskId: rec.taskId,
 				meta: {
@@ -1851,7 +1860,9 @@ export class TaskController {
 		}
 		this.finishingTasks.add(cleanId);
 		try {
-			return await this.finishTaskLocked(actor, cleanId, options);
+			const result = await this.finishTaskLocked(actor, cleanId, options);
+			if (result.ok) this.unresumedTaskIds.delete(cleanId);
+			return result;
 		} finally {
 			this.finishingTasks.delete(cleanId);
 		}
@@ -3550,17 +3561,17 @@ export class TaskController {
 				}
 			});
 		}
-		// When a non-writing role resumes several concurrent active tickets, first sync all active apportionment buckets at once, so a tail ticket submitted during the head round is not recorded as 0 for not being dequeued yet.
-		const activatedTargets = new Set<string>();
+		// When a non-writing role resumes several concurrent active tickets, all their apportionment buckets must exist before any resumed
+		// body runs, so a tail ticket submitted during the head round is not recorded as 0 for not being dequeued yet. Registration is
+		// synchronous (queueTask only schedules its body as a microtask), so collecting the targets and backfilling once after the loop is
+		// still ahead of every body. A failed resumeOne is remembered in `unresumedTaskIds`, so all later backfills skip it too.
+		const backfillTargets = new Map<string, { target: string; generation: number }>();
 		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
 			if (!this.host.isWriteTask(task.target)) {
 				const key = `${task.target}\0${task.generation}`;
-				if (!activatedTargets.has(key)) {
-					activatedTargets.add(key);
-					this.ensureActiveUsageBuckets(task.target, task.generation, this.host.usageOf(task.target));
-				}
+				if (!backfillTargets.has(key)) backfillTargets.set(key, { target: task.target, generation: task.generation });
 			}
 			const alreadyReportedAtResume = this.host.assignedTasks.get(taskId)?.reportedDone === true;
 			const resumingPending: QueuedTask = {
@@ -3572,7 +3583,10 @@ export class TaskController {
 			// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
 			// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
 			// A disk failure here must not fake success, nor merge n errors into one count.
-			resumed += this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId));
+			if (this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId))) resumed += 1;
+		}
+		for (const { target, generation } of backfillTargets.values()) {
+			this.ensureActiveUsageBuckets(target, generation, this.host.usageOf(target));
 		}
 		return resumed;
 	}
@@ -3705,6 +3719,7 @@ export class TaskController {
 			// The snapshot is already on disk (it is what woke us up), so here only re-validate and placehold.
 			this.registerTask(taskId, pending, { resume: true });
 		} catch (error) {
+			this.unresumedTaskIds.add(taskId);
 			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
 			return 0;
 		}
@@ -3713,9 +3728,11 @@ export class TaskController {
 		} catch (error) {
 			// No ledger write means no start: drop this registration's in-memory placeholder and leave the snapshot as it is for the next recovery.
 			this.releaseQueueSlot(taskId, pending);
+			this.unresumedTaskIds.add(taskId);
 			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
 			return 0;
 		}
+		this.unresumedTaskIds.delete(taskId);
 		return 1;
 	}
 
@@ -3987,6 +4004,8 @@ export class TaskController {
 		this.host.draining.add(tracked);
 		this.host.taskPromises.set(taskId, tracked);
 		this.host.taskQueues.set(target, tracked);
+		// A later successful enqueue (recovery retry, talkOnly wake, rework) makes this ticket a real participant again.
+		this.unresumedTaskIds.delete(taskId);
 		return tracked;
 	}
 
