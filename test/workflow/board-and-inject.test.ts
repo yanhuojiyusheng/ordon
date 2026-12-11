@@ -1043,7 +1043,7 @@ it("cache: the state block anchors at the tail by default, and member live state
 		pendingReview: new Map([["w1", ["t-1"]]]),
 	});
 	expect(first && second, "must produce a state block").toBeTruthy();
-	expect(first!.pinned, "default anchoring is at the tail (not pinned) so the head is not rewritten and the whole history cache survives").not.toBe(true);
+	expect("pinned" in first!, "there is no front-pinned mode: the block always anchors at the tail, so the head is never rewritten and the whole history cache survives").toBe(false);
 	expect(!first!.state.includes("reading") && !second!.state.includes("editing"), "the block body no longer carries live tool names").toBeTruthy();
 	expect(first!.scope === second!.scope && first!.state === second!.state, "member tools/busy state/pending review changing must not alter the boss scope or body").toBeTruthy();
 

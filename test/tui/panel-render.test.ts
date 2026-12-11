@@ -76,20 +76,32 @@ it("focus: streaming output splits only at real newlines and hides the live mark
 	expect(last(st(tracker, "w1").recent) === "  - Second item." && !st(tracker, "w1").lastText, "after finishing, only completed lines are shown").toBeTruthy();
 });
 
-it("retention: the block stays pinned at the head (not appended each turn) and appears once in the conversation", () => {
+it("retention: the block anchors at the tail of the first request and is replayed in place (one copy, not appended each turn)", () => {
 	const live = new LiveContext();
 	const base = [{ role: "user", content: "hi" }];
-	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1", pinned: true };
+	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1" };
 	const once = live.apply("k", base, fresh);
 	expect(once.length, "one block should be inserted").toBe(base.length + 1);
-	expect(once[0]?.role, `block should be first: ${JSON.stringify(once[0])?.slice(0, 60)}`).toBe("custom");
-	// After the history grows (assistant replies arrive) there is still exactly one entry, and it is still first.
+	expect(once[once.length - 1]?.role, `the block anchors at the tail of the first request: ${JSON.stringify(once)?.slice(0, 80)}`).toBe("custom");
+	// After the history grows (assistant replies arrive) there is still exactly one entry, replayed at the same anchor index:
+	// moving it to the new tail would rewrite the prefix and pierce the implicit prompt cache.
 	const grown = [...base, { role: "assistant", content: "ok" }, { role: "user", content: "next" }];
 	const twice = live.apply("k", grown, fresh);
 	const blocks = twice.filter((m) => m.role === "custom");
 	expect(blocks.length, `exactly one block, actual ${blocks.length}`).toBe(1);
-	expect(twice[0]?.role, "the second turn block must also be first").toBe("custom");
+	expect(twice[base.length]?.role, "the block freezes at its anchor slot, never before the user message that preceded it").toBe("custom");
 	expect(twice.length, "must not insert twice").toBe(grown.length + 1);
+});
+
+it("retention: a block anchored on empty history moves to the tail once real history arrives", () => {
+	const live = new LiveContext();
+	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1" };
+	const empty = live.apply("k", [], fresh);
+	expect(empty.length === 1 && empty[0]?.role === "custom", "an empty history anchors the block at index 0").toBeTruthy();
+	const base = [{ role: "user", content: "hi" }];
+	const afterHistory = live.apply("k", base, fresh);
+	expect(afterHistory[0]?.role === "user", "the block must not stay stuck in front of the first real message").toBeTruthy();
+	expect(afterHistory[afterHistory.length - 1]?.role === "custom" && afterHistory.length === base.length + 1, "it re-anchors exactly once at the tail").toBeTruthy();
 });
 
 it("switch: focus routes the next turn to the new target, and returning to boss needs an explicit switch", async () => {

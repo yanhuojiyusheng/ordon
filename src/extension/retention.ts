@@ -60,16 +60,6 @@ export interface FreshBlock {
 	 * so such a reminder cannot work by rewriting text — it can only re-anchor once.
 	 */
 	reanchor?: boolean;
-	/**
-	 * Put the block **at the very front** (right after the system prompt) instead of the tail.
-	 *
-	 * The tail block's problem: every request leaves "the previous block" in the middle of the conversation, so a user scrolling the transcript
-	 * sees a wall of duplicated `[STEWARD ACTIVE …]`. With it at the front the block content is still replayed each run,
-	 * but the whole conversation always holds "one" fixed-position system-level status, giving a history-reading experience consistent with goal.
-	 * Cost: whenever the block changes, all preceding messages are recomputed — so everything that can change is deduplicated through scope,
-	 * and text is never changed within a run.
-	 */
-	pinned?: boolean;
 }
 
 /** Default fallback request rounds before a dirty slow-changing `lazyScope` re-anchors on its own without a free window. */
@@ -219,18 +209,6 @@ function splitsToolBatch(next: unknown): boolean {
 		}
 	}
 	return false;
-}
-
-/**
- * The system message must stay at index 0.
- *
- * The host validates that "the handler must not remove the leading system message", and inserting the block at 0 is judged as
- * `Handler removed the leading system message` (measured blowing up once in e2e).
- * So a front-pinned block lands in the slot right after system.
- */
-function pinnedSlot(base: readonly unknown[]): number {
-	const first = base[0] as { role?: unknown } | undefined;
-	return first?.role === "system" ? 1 : 0;
 }
 
 /**
@@ -406,7 +384,6 @@ export class LiveContext {
 
 	/** Replay (or first anchor) the injected block and return the message array to hand to the model. */
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshBlock | null): Array<T | LiveMessage> {
-		const pinned = fresh?.pinned === true;
 		if (fresh === null) {
 			this.sessions.delete(sessionKey);
 			return [...base];
@@ -463,10 +440,7 @@ export class LiveContext {
 			}
 		}
 		// A block anchored on empty history would stay stuck at the front once real history arrives, so reset once to let it land at the tail.
-		// A front-pinned block is already at the front, so this does not apply.
-		if (!pinned && session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
-		// A system message appearing/disappearing moves "the slot right after the front": recompute the slot and re-anchor on a mismatch.
-		if (pinned && session.retained !== undefined && session.retained.anchorIndex !== pinnedSlot(base)) reset();
+		if (session.retained !== undefined && session.retained.anchorIndex === 0 && base.length > 0) reset();
 
 		// Only verify the history prefix `0 .. anchorIndex - 1`: rewriting messages after the anchor does not break the pre-anchor cache,
 		// and forcing an anchor reset along with it would only widen the invalidation range.
@@ -551,7 +525,7 @@ export class LiveContext {
 		session.scannedBaseLen = base.length;
 		session.lastReanchored = (hadRetained || (hadDetached && base.length > 0)) && session.retained === undefined;
 		if (session.retained === undefined) {
-			const slot = pinned ? pinnedSlot(base) : base.length;
+			const slot = base.length;
 			// Snapshot only the prefix before the anchor (`0 .. slot - 1`), never taking pointless full snapshots of later rounds' messages after the anchor.
 			const snapshots: Snapshot[] = [];
 			for (let i = 0; i < slot; i++) snapshots.push(snapshotMessage(base[i]));

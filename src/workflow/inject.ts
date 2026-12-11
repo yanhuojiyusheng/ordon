@@ -86,7 +86,6 @@ export interface StewardState {
 	taskScopeBase?: string;
 	taskScopeEntries?: Record<string, string>;
 	reanchor?: boolean;
-	pinned?: boolean;
 }
 
 /* Compatibility with old call sites: XML angle-bracket escaping. */

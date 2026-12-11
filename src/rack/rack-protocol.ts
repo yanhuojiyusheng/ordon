@@ -525,6 +525,13 @@ export function checkReadOnlyRoleToolCall(
  * - Guarantees final turn usage (both the report turn and closing stop turn) reaches the host BEFORE
  *   the superior is woken to run `worktree(merge)` / `finish_task(done)`,
  * - Leaves concurrent multi-task turns and critical escalations immediate.
+ *
+ * The steer deliberately **overrides** the seal: `src/rack/rack.ts` clears this state on every new push
+ * (`flushPendingSteers`: `doneSealedTaskId = undefined` + `flushDeferredDoneReports`, and the prompt path before
+ * `submitPrompt`). A seal is only valid for the closing tail of the turn the member submitted in — a steer arriving
+ * mid-turn is a new instruction from the superior: its tool calls must not be swallowed by a guard aimed at the previous
+ * submission, and the deferred `report(done)` frame is flushed first so the superior receives the receipt before the new
+ * turn starts.
  */
 export function shouldDeferAndSealDoneReport(input: {
 	busy: boolean;
