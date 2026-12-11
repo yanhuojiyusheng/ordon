@@ -24,6 +24,11 @@ const MAX_MESSAGES = 500;
  * the per-message pending spool instead (#32), which is durable and can never land in the inode compaction is renaming away.
  */
 const TIMELINE_APPEND_LOCK_MS = 200;
+/**
+ * Age past which a private `.tmp` write inside the spool is an orphan, not a write still in flight: `writeFileSync` + `renameSync`
+ * of one line take milliseconds, so a minute-old temp file can only be left over from a writer that crashed in between (#49).
+ */
+const STALE_PENDING_TMP_MS = 60_000;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
 /** Bubble lifetime: start + 4.8s (the credited ts, or now when replayed with `r`); with `motion: on` nothing is drawn while the target is taking off or in flight (see render), so a single instant message stays visible about 3.1–4.0s after arrival; a later message overrides the same card's bubble and resets the deadline; with `motion: off` no arrows fly and the bubble is always drawn until the deadline; closing the view does not clear bubbles. */
@@ -85,10 +90,49 @@ function pendingTimelineDir(file: string): string {
 function writePendingTimelineLine(file: string, line: string): void {
 	const dir = pendingTimelineDir(file);
 	mkdirSync(dir, { recursive: true });
+	// Also sweep here: spools drained by a locked writer are tidy, but a project whose lock stays unusable never drains, and
+	// then only the next spool write can clean up after an earlier crash.
+	sweepPendingTimelineTmp(file);
 	const base = `${Date.now()}-${process.pid}-${randomUUID()}`;
 	const tmp = join(dir, `${base}.tmp`);
-	writeFileSync(tmp, line, "utf8");
-	renameSync(tmp, join(dir, `${base}.jsonl`));
+	try {
+		writeFileSync(tmp, line, "utf8");
+		renameSync(tmp, join(dir, `${base}.jsonl`));
+	} catch (error) {
+		// A failure between the private write and its rename (crash-free but throwing sync call: full disk, permission, target
+		// vanished) must not leave this call's temp file behind — the spool is drained by name, so it would never be collected.
+		// Only this call's own tmp is removed; a concurrent writer's temp belongs to that writer.
+		try {
+			unlinkSync(tmp);
+		} catch {
+			// Already gone (the rename half-succeeded) or unremovable: nothing left to do here.
+		}
+		throw error;
+	}
+}
+
+/**
+ * Remove spool `.tmp` files older than {@link STALE_PENDING_TMP_MS}; anything younger may belong to a writer that is
+ * between its private write and its rename right now (other processes spool without holding the timeline lock) and is kept.
+ * Never throws: an unreadable or vanished entry simply means the sweep had nothing to do there.
+ */
+function sweepPendingTimelineTmp(file: string, now = Date.now()): void {
+	const dir = pendingTimelineDir(file);
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".tmp")) continue;
+		const path = join(dir, name);
+		try {
+			if (now - statSync(path).mtimeMs >= STALE_PENDING_TMP_MS) unlinkSync(path);
+		} catch {
+			// Another process swept it first, or it is unreadable/unremovable: keep going.
+		}
+	}
 }
 
 /** Complete sidecar files in creation-name order; missing directory or unreadable entries simply yield none. */
@@ -110,6 +154,8 @@ function pendingTimelineFiles(file: string): string[] {
  * dedupes by message identity, never lose one.
  */
 function drainPendingTimeline(file: string): void {
+	// Sweep first: an orphaned `.tmp` from a crashed writer is garbage, while a fresh one may be a live writer's private write.
+	sweepPendingTimelineTmp(file);
 	for (const pending of pendingTimelineFiles(file)) {
 		try {
 			const raw = readFileSync(pending, "utf8");
@@ -286,6 +332,8 @@ export class ViewFeed {
 			return { messages: loaded, lineCount: lines.length };
 		};
 		try {
+			// Sweep the spool's orphaned `.tmp` files even when the timeline lock is unavailable (the drain below then never runs).
+			sweepPendingTimelineTmp(filePath);
 			// Fold completed sidecar appends back before loading, whenever the lock is free right now (non-blocking: a concurrent
 			// compaction keeps them in the spool, where they are still loaded below and drained by the next locked writer).
 			try {
@@ -642,12 +690,18 @@ export class ViewFeed {
 							// A sidecar write failure must not affect the main flow or in-memory display.
 						}
 					} else {
-						// The lock path itself is unusable (directory / read-only / missing): startup compaction cannot run either,
-						// so there is no rename to race and a best-effort direct append still preserves the line as before.
+						// The lock path itself is unusable (directory / read-only / missing): startup compaction cannot run here, but a
+						// compaction in *another* process may still be renaming the timeline, so the direct append is the last resort and
+						// not the first choice (#49). Spool the line like the timeout path does; only when the spool itself is unusable do
+						// we fall back to the old best-effort append (that write has no safe alternative left).
 						try {
-							appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
+							writePendingTimelineLine(file, line);
 						} catch {
-							// A failed pipeline write does not affect the main flow or in-memory display.
+							try {
+								appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
+							} catch {
+								// A failed pipeline write does not affect the main flow or in-memory display.
+							}
 						}
 					}
 				}

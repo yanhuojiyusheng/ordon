@@ -23,7 +23,7 @@ function renderViewLines(snap: RenderViewArgs[0], layout: RenderViewArgs[1], pal
 
 const runtimeInner = (target: unknown) => peek<RuntimeInternals>(target);
 const feedInner = (target: unknown) => peek<FeedInternals>(target);
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { UUID_RE, fakeTheme, makeTeamFixture, makeSnapshotSource } from "./_view-helpers.js";
@@ -1031,18 +1031,69 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 	}
 });
 
-it("view/timeline-compact: messages still persist when the timeline lock path is occupied by a directory (fallback direct write)", () => {
+it("view/timeline-compact: with an unusable lock path the push spools into the sidecar first and still persists (draining once the lock works again)", () => {
 	const { paths } = freshProject("view-timeline-lock-degraded");
 	// Turn the lock path into a directory: SQLite cannot open it (errcode is not 5/6) and withFileLock must throw,
-	// which conveniently forces pushMessage's degraded direct-write branch.
+	// which forces pushMessage's degraded branch. It spools first now (#49): a compaction in *another* process may still be
+	// renaming the timeline, so a direct append is no longer the first choice.
 	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
+	const pendingDir = `${paths.timeline}.pending`;
 	const feed = new ViewFeed();
 	feed.attachTimeline(paths.timeline);
 	const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "persist even when lock is unavailable", ts: 1 }));
-	const lines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
-	expect(lines.length, `messages should persist when the lock path is a directory, actual ${lines.length} rows`).toBe(1);
-	expect(JSON.parse(nth(lines, 0)).id, `persisted content should be the just-pushed message, actual ${nth(lines, 0)}`).toBe(pushed.id);
+	const spooled = readdirSync(pendingDir).filter((name) => name.endsWith(".jsonl"));
+	expect(spooled.length, `the degraded branch must spool the line first, actual spool: ${JSON.stringify(readdirSync(pendingDir))}`).toBe(1);
+	expect(spooled.some((name) => !name.endsWith(".tmp")), "a completed spool write leaves no temp file behind").toBeTruthy();
+	expect(readdirSync(pendingDir).filter((name) => name.endsWith(".tmp")).length, "the successful spool write must clean up its `.tmp` name").toBe(0);
+	expect(feed.allMessages().some((one) => one.id === pushed.id), "the message stays visible in memory").toBeTruthy();
 	expect(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "the placeholder directory must stay as-is, not rewritten or removed").toBeTruthy();
+
+	// The spooled line is not lost: a fresh feed still sees it while the lock is unusable (recovery reads the sidecar).
+	const restarted = new ViewFeed();
+	restarted.attachTimeline(paths.timeline);
+	expect(restarted.allMessages().some((one) => one.id === pushed.id), "recovery must surface the spooled line even before a drain").toBeTruthy();
+
+	// Once the lock path is usable again, the next locked append drains the spool into the timeline in order.
+	rmSync(`${paths.timeline}.lock`, { recursive: true, force: true });
+	restarted.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "after the lock recovered", ts: 2 }));
+	const lines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	expect(lines.length, `the drained sidecar plus the new line must both persist, actual ${lines.length} rows`).toBe(2);
+	expect(JSON.parse(nth(lines, 0)).id, "the drained sidecar line comes first").toBe(pushed.id);
+	expect(readdirSync(pendingDir).filter((name) => name.endsWith(".jsonl")).length, "the drained sidecar is removed").toBe(0);
+});
+
+it("view/timeline-compact: a spool `.tmp` older than the staleness window is collected while a fresh one (live writer) is kept", () => {
+	const { paths } = freshProject("view-timeline-orphan-tmp");
+	const pendingDir = `${paths.timeline}.pending`;
+	mkdirSync(pendingDir, { recursive: true });
+	const feed = new ViewFeed();
+	// A writer that crashed between its private write and its rename left this behind; another process is writing one right now.
+	const orphan = join(pendingDir, "1700000000-111-orphan.tmp");
+	const inFlight = join(pendingDir, "1700000000-222-inflight.tmp");
+	writeFileSync(orphan, "orphaned line", "utf8");
+	writeFileSync(inFlight, "live line", "utf8");
+	const old = new Date(Date.now() - 120_000);
+	utimesSync(orphan, old, old);
+	const mutimeOfOrphan = statSync(orphan).mtimeMs;
+	// attachTimeline sweeps even when it cannot take the lock (this fixture keeps the lock free, so draining also runs).
+	feed.attachTimeline(paths.timeline);
+	expect(existsSync(orphan), `a tmp file older than the staleness window must be collected (mtime ${mutimeOfOrphan})`).toBe(false);
+	expect(existsSync(inFlight), "a fresh tmp file may be a live writer's private write and must be kept").toBe(true);
+});
+
+it("view/timeline-compact: when the spool itself is unusable the degraded branch still falls back to the direct append (no line lost)", () => {
+	const { paths } = freshProject("view-timeline-degraded-direct");
+	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
+	mkdirSync(dirname(paths.timeline), { recursive: true });
+	// The spool directory path is occupied by a regular file: `mkdirSync(pendingDir)` fails, so the spool cannot take the line.
+	writeFileSync(`${paths.timeline}.pending`, "not a directory", "utf8");
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "direct fallback only when the spool is unusable", ts: 1 }));
+	const lines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	expect(lines.length, `the direct append must still persist the line, actual ${lines.length} rows`).toBe(1);
+	expect(JSON.parse(nth(lines, 0)).id, "persisted content is the just-pushed message").toBe(pushed.id);
+	expect(feed.allMessages().some((one) => one.id === pushed.id), "the message stays visible in memory too").toBeTruthy();
 });
 
 it("view/pipeline-append: pushMessage does not stall the TUI main thread while another process holds the timeline lock (bounded wait + sidecar spool)", async () => {
