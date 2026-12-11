@@ -4,7 +4,7 @@ import { replaceFileAtomic } from "../project/atomic-file.js";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
-import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
+import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 
 /** Observability metrics of one settled task, appended line by line to `.pi/steward/logs/metrics.jsonl`. */
@@ -134,6 +134,8 @@ const METRICS_LOCK_RETRY_BUDGET_MS = 500;
 const METRICS_LOCK_RETRY_INTERVAL_MS = 5;
 /** Lower bound for the retry interval: `Atomics.wait(..., 0)` spins and burns CPU on the lock. */
 const METRICS_LOCK_MIN_RETRY_INTERVAL_MS = 1;
+/** How long a read waits for the metrics lock before degrading to the unlocked (best-effort) read: a status/cost refresh must never stall on a busy writer. */
+const METRICS_READ_LOCK_TIMEOUT_MS = 100;
 
 /** Aggregated stand-in for every folded row of one task (the rollup keeps no per-round detail). */
 interface RollupTask {
@@ -233,7 +235,7 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 				taskId: row.taskId,
 				member: typeof row.member === "string" ? row.member : "",
 				codename: typeof row.codename === "string" && row.codename ? row.codename : typeof row.member === "string" ? row.member : "",
-				role: typeof row.role === "string" ? (row.role as Role) : "worker",
+				role: isRole(row.role) ? row.role : "worker",
 				department: typeof row.department === "string" ? row.department : "",
 				status: row.status === "done" || row.status === "failed" ? row.status : "unknown",
 				startedAt,
@@ -331,8 +333,10 @@ function countMetricNewlines(filePath: string): number {
  * The append and the fold share the metrics lock, so a compaction's read-trim-rename can never swallow a concurrent append
  * (a rename outside the lock is exactly how appends used to land on the replaced inode and vanish).
  *
- * Write order is "trim the detail file, then publish the rollup": a crash in the tiny window between the two atomic renames
- * can only drop the freshly folded rows, never count them twice, so the cumulative accounting stays monotone.
+ * Write order is "trim the detail file, then publish the rollup": in that order a reader can never count a folded row twice
+ * (the rollup only gains rows that just left the detail file), and a crash between the two renames can only drop the freshly
+ * folded rows. Readers therefore take the *same* metrics lock (`readTaskMetrics`), so the window between the two renames is
+ * invisible to them; cumulative accounting stays monotone only as long as no crash lands inside that window.
  */
 export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
@@ -520,9 +524,9 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 			const status = parsed.status === "done" || parsed.status === "failed" || parsed.status === "unknown"
 				? parsed.status
 				: "unknown";
-			// role only accepts strings: malformed values such as objects/arrays are normalized to "worker", and a foreign object reference must never enter the record
-			// (otherwise the caller mutating `role.label` in place would dirty the cache while a cold read still shows the original).
-			const role: Role = typeof parsed.role === "string" ? (parsed.role as Role) : "worker";
+			// role only accepts a known role: malformed values such as objects/arrays, or a typo/foreign string, are normalized to "worker"
+			// (otherwise the string would become a role key and `summarizeTaskMetrics` would build a phantom byRole bucket for it).
+			const role: Role = isRole(parsed.role) ? parsed.role : "worker";
 			const startedAt = num(parsed.startedAt);
 			const finishedAt = Math.max(startedAt, num(parsed.finishedAt));
 			out.push({
@@ -610,7 +614,22 @@ function metricRecordKey(r: TaskMetricRecord): string {
 }
 
 /** Read recorded task metrics (merging the legacy location `.pi/steward/metrics.jsonl` automatically); a missing file returns empty, a corrupt JSON line is skipped, and non-ENOENT read errors throw. */
-export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "logs" | "metrics">): TaskMetricRecord[] {
+export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "logs" | "metrics" | "locks">): TaskMetricRecord[] {
+	// The detail file and the rollup are one logical ledger, but compaction publishes them in two renames (trim, then rollup).
+	// Reading them without the metrics lock can therefore observe "old rollup + already-trimmed detail" and lose the rows folded
+	// in between, so the pair is read under the very lock the writers use. A busy lock (a writer is folding right now) degrades to
+	// `readTaskMetricsUnlocked` instead of stalling the caller: that fallback is worth exactly the old lock-free read, so the worst
+	// case is no regression, and the common case is a torn-pair-free snapshot.
+	try {
+		return withPathLock(paths, METRICS_LOCK_FILE, () => readTaskMetricsUnlocked(paths), { timeoutMs: METRICS_READ_LOCK_TIMEOUT_MS });
+	} catch (error) {
+		if (!(error instanceof ProjectBusyError)) throw error;
+		return readTaskMetricsUnlocked(paths);
+	}
+}
+
+/** Merge the rollup, the legacy file and the current detail file (see `readTaskMetrics`, which guards it with the metrics lock). */
+function readTaskMetricsUnlocked(paths: Pick<StewardPaths, "root" | "logs" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
 	// Folded rows are the oldest rows by construction: they lead the merge, so the newest detail row still wins the task status.

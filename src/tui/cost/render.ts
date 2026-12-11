@@ -356,7 +356,7 @@ function renderChrome(
 		canvas.drawText(bx, 0, badge, badgeStyle, Math.max(0, w - bx - 1), true, palette.ascii);
 	}
 
-	// Row 1: 5-tab switch bar
+	// Row 1: tab switch bar — one entry per COST_TABS, and the `1-N` hint range below is derived from its length
 	let tx = 1;
 	const compact = w < 66;
 	for (const tab of COST_TABS) {
@@ -382,6 +382,7 @@ function renderChrome(
 	canvas.drawHLine(0, 2, w, hLine, palette.style("borderMuted"));
 
 	// Row h - 1: bottom shortcut hint bar
+	const tabRange = `1-${COST_TABS.length}`;
 	const fy = h - 1;
 	let footerText: string;
 	if (state.detailKind) {
@@ -396,40 +397,40 @@ function renderChrome(
 		footerText = pickLang(
 			lang,
 			bi(
-				` [↑↓] select   [Enter] member detail   [s] sort(${sortKeyLabel(state.sortKey, lang)})   [1-6/Tab] tabs   [?] help   [q/Esc] close`,
-				` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey, lang)})   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
+				` [↑↓] select   [Enter] member detail   [s] sort(${sortKeyLabel(state.sortKey, lang)})   [${tabRange}/Tab] tabs   [?] help   [q/Esc] close`,
+				` [↑↓] 选择   [Enter] 成员详情   [s] 排序(${sortKeyLabel(state.sortKey, lang)})   [${tabRange}/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
 			),
 		);
 	} else if (state.tab === "turns") {
 		footerText = pickLang(
 			lang,
 			bi(
-				" [↑↓/PgUp/PgDn] select turn   [Enter] turn detail   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
-				" [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+				` [↑↓/PgUp/PgDn] select turn   [Enter] turn detail   [r] refresh   [${tabRange}/Tab] tabs   [?] help   [q/Esc] close`,
+				` [↑↓/PgUp/PgDn] 选流水   [Enter] 回合详情   [r] 刷新   [${tabRange}/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
 			),
 		);
 	} else if (state.tab === "goals") {
 		footerText = pickLang(
 			lang,
 			bi(
-				" [↑↓/PgUp/PgDn] select task   [Enter] goal detail   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
-				" [↑↓/PgUp/PgDn] 选任务   [Enter] 目标详情   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+				` [↑↓/PgUp/PgDn] select task   [Enter] goal detail   [r] refresh   [${tabRange}/Tab] tabs   [?] help   [q/Esc] close`,
+				` [↑↓/PgUp/PgDn] 选任务   [Enter] 目标详情   [r] 刷新   [${tabRange}/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
 			),
 		);
 	} else if (state.tab === "tools" || state.tab === "cache") {
 		footerText = pickLang(
 			lang,
 			bi(
-				" [↑↓/PgUp/PgDn] scroll   [r] refresh   [1-6/Tab] tabs   [?] help   [q/Esc] close",
-				" [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [1-6/Tab] 切页   [?] 帮助   [q/Esc] 关闭",
+				` [↑↓/PgUp/PgDn] scroll   [r] refresh   [${tabRange}/Tab] tabs   [?] help   [q/Esc] close`,
+				` [↑↓/PgUp/PgDn] 滚动   [r] 刷新   [${tabRange}/Tab] 切页   [?] 帮助   [q/Esc] 关闭`,
 			),
 		);
 	} else {
 		footerText = pickLang(
 			lang,
 			bi(
-				" [1-6/Tab] tabs   [r] refresh   [?] help   [--plain] text report   [q/Esc] close",
-				" [1-6/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭",
+				` [${tabRange}/Tab] tabs   [r] refresh   [?] help   [--plain] text report   [q/Esc] close`,
+				` [${tabRange}/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭`,
 			),
 		);
 	}

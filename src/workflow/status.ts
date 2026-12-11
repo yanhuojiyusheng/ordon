@@ -318,7 +318,7 @@ export const NOTE_EN_ALIASES = [
 	"member process lost",
 ];
 
-/* "interrupted leftover" style notes (finish's sessionStopped branch clears them on sight, regardless of language or age). */
+/* "interrupted left-over" style notes (the finish path clears them on sight, regardless of language or age). */
 const INTERRUPTED_RESIDUE_NOTES = new Set<string>([
 	NOTE_PAUSED,
 	NOTE_INTERRUPTED,
@@ -330,6 +330,11 @@ const INTERRUPTED_RESIDUE_NOTES = new Set<string>([
 	...NOTE_EN_ALIASES,
 ]);
 
+/* A stall note describes the silence of the round that just ended: it is transient by nature and must not outlive the run. */
+const STALL_NOTE_RE = /^no tokens or tools for [0-9]+s$/;
+/* A settle failure names the timeout that was hit (turn/lift bound in either unit); same shape as a stall note, different source. */
+const SETTLE_FAILED_NOTE_RE = /^last task failed: no settle (?:within [0-9]+s|\((?:idle|max duration) [0-9]+s\))$/;
+
 /* Full allowlist: new English constants + equivalent English aliases + pre-Phase5 Chinese entries (only grows, never shrinks). */
 const SAFE_STATUS_NOTES: readonly string[] = [NOTE_STOPPED, ...INTERRUPTED_RESIDUE_NOTES, LEGACY_NOTE_STOPPED, "last task failed"];
 
@@ -337,9 +342,10 @@ const SAFE_STATUS_NOTES: readonly string[] = [NOTE_STOPPED, ...INTERRUPTED_RESID
 export function safeStatusNote(note?: string): string | undefined {
 	if (typeof note !== "string") return undefined;
 	if (SAFE_STATUS_NOTES.includes(note)) return note;
-	return /^(?:last task failed: no settle (?:within [0-9]+s|\((?:idle|max duration) [0-9]+s\))|no tokens or tools for [0-9]+s)$/.test(note)
-		? note
-		: undefined;
+	// One source per note family: the stall pattern above is reused by the finish path, never re-spelled here.
+	if (STALL_NOTE_RE.test(note)) return note;
+	if (SETTLE_FAILED_NOTE_RE.test(note)) return note;
+	return undefined;
 }
 
 /**
@@ -1144,6 +1150,8 @@ export class StatusTracker {
 				delete status.note;
 			}
 			finishFocusLine(status);
+			// An idle member must not keep the previous round's stall warning ("idle · no tokens or tools for 42s" reads like a live problem).
+			if (!note && STALL_NOTE_RE.test(status.note ?? "")) delete status.note;
 			status.state = "idle";
 			status.lastEventAt = now;
 			this.settleRunSegment(status, now, false);

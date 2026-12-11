@@ -2,14 +2,14 @@ import { readFileSync } from "node:fs";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
-import type { Member, Role, Team } from "../team/types.js";
+import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
 /** Reserved file names under `.pi/steward/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
-const RESERVED_ROLE_PROMPT_NAMES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
+const RESERVED_ROLE_PROMPT_NAMES = new Set<string>(ROLES);
 
 /** Built-in prompts for each role (responsibility boundary, collaboration conventions and working style in one). */
 export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {

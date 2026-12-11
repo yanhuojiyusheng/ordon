@@ -15,7 +15,7 @@ import {
 	type TokenTraceUsage,
 	type TurnTracePayload,
 } from "../rack/trace-extract.js";
-import type { Role } from "../team/types.js";
+import { isRole, type Role } from "../team/types.js";
 import { cacheHitRate } from "./metrics.js";
 
 export {
@@ -55,7 +55,6 @@ const VALID_COMPRESSION_KINDS = new Set<TokenTraceCompressionKind>([
 	"bili_acp_marker",
 	"pi_compact",
 ]);
-const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer", "explorer"]);
 
 export interface TokenTraceAgent {
 	name: string;
@@ -424,7 +423,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 	if (!rawAgent || typeof rawAgent !== "object") return undefined;
 	const agentName = typeof rawAgent.name === "string" && rawAgent.name ? rawAgent.name : "";
 	if (!agentName) return undefined;
-	const role = VALID_ROLES.has(rawAgent.role as Role) ? (rawAgent.role as Role) : "worker";
+	const role = isRole(rawAgent.role) ? rawAgent.role : "worker";
 	const agent: TokenTraceAgent = {
 		name: agentName,
 		codename: typeof rawAgent.codename === "string" && rawAgent.codename ? rawAgent.codename : agentName,

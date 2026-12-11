@@ -1,4 +1,4 @@
-import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
+import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { usageDelta } from "./metrics.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 
@@ -198,8 +198,6 @@ export function aggregatePreCrashTraceUsage(
 	};
 }
 
-const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer", "explorer"]);
-
 function sanitizeUsageSnapshot(raw: unknown): UsageSnapshot {
 	const rec = raw && typeof raw === "object" ? (raw as { usage?: Partial<MemberUsage>; cost?: unknown }) : {};
 	const u = rec.usage && typeof rec.usage === "object" ? rec.usage : {};
@@ -219,7 +217,7 @@ function sanitizeUsageSnapshot(raw: unknown): UsageSnapshot {
 function sanitizeTaskMetricMeta(raw: unknown, fallbackMember: string, fallbackGen: number): TaskMetricMeta | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
 	const rec = raw as Record<string, unknown>;
-	const role = typeof rec.role === "string" && VALID_ROLES.has(rec.role as Role) ? (rec.role as Role) : "worker";
+	const role = isRole(rec.role) ? rec.role : "worker";
 	const startedAt = typeof rec.startedAt === "number" && Number.isFinite(rec.startedAt) && rec.startedAt > 0 ? rec.startedAt : Date.now();
 	return {
 		member: typeof rec.member === "string" && rec.member.trim() ? rec.member.trim() : fallbackMember,

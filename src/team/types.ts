@@ -21,6 +21,14 @@ export const USER_ORIGIN_LABELS: ReadonlySet<string> = new Set(["user", "you", "
  */
 export type Role = "boss" | "manager" | "worker" | "reviewer" | "explorer";
 
+/** Runtime source of truth for `Role`: every whitelist (metrics, task usage, roster parsing) must read this array instead of its own literal copy. */
+export const ROLES: readonly Role[] = ["boss", "manager", "worker", "reviewer", "explorer"];
+
+/** Narrow an unknown value to a known `Role` (a foreign string must never leak in as a role). */
+export function isRole(value: unknown): value is Role {
+	return typeof value === "string" && (ROLES as readonly string[]).includes(value);
+}
+
 /** Non-boss roles that can run inside the rack. */
 export type MemberRole = Exclude<Role, "boss">;
 

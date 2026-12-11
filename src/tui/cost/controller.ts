@@ -11,7 +11,7 @@ import { pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { createPalette, type ViewThemeLike } from "../view/palette.js";
 import type { ViewConfig } from "../view/types.js";
-import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, turnRecordKey } from "./model.js";
+import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, tabIndexForDigit, turnRecordKey } from "./model.js";
 import { bi, renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
 
@@ -382,7 +382,7 @@ export class CostOverlayComponent implements Component {
 			return;
 		}
 
-		const tabIdx = ["1", "2", "3", "4", "5", "6"].indexOf(data);
+		const tabIdx = tabIndexForDigit(data);
 		if (tabIdx !== -1) {
 			const target = COST_TABS[tabIdx];
 			if (target) this.setTab(target.key);

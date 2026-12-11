@@ -22,6 +22,11 @@ export const COST_TABS: readonly { key: CostTab; num: string; label: BilingualTe
 
 export const COST_SORT_ORDER: readonly CostSortKey[] = ["cost", "output", "total", "cache", "turns"];
 
+/** Digit hotkey (the `num` of a tab) → tab index, derived from the tab list so adding a tab needs no second edit. */
+export function tabIndexForDigit(data: string, tabs: readonly { num: string }[] = COST_TABS): number {
+	return tabs.findIndex((tab) => tab.num === data);
+}
+
 export function sortKeyLabel(key: CostSortKey, lang: StewardLanguage = "en"): string {
 	switch (key) {
 		case "cost":

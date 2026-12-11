@@ -3,7 +3,7 @@ import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoard
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
-import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
+import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** Thrown when the team.json structure is invalid. */
 export class TeamError extends Error {
@@ -183,15 +183,11 @@ function emptyTeam(root: string): Team {
 }
 
 /**
- * Known role set. When `role` is free text, `toolsForRole()` (`src/rack/rack-protocol.ts`)
- * silently degrades to worker — and worker has write / edit. A typo like `role: "review"` then **gains write access**,
- * while the role-rules section assembled by `rolePrompt()` is empty. This is a security-facing hole and must be stopped at read time.
+ * Roster parsing validates every role through the shared `isRole`. When `role` is free text, `toolsForRole()`
+ * (`src/rack/rack-protocol.ts`) silently degrades to worker — and worker has write / edit. A typo like `role: "review"`
+ * then **gains write access**, while the role-rules section assembled by `rolePrompt()` is empty. This is a
+ * security-facing hole and must be stopped at read time, which is why there is exactly one role whitelist (`ROLES`).
  */
-const KNOWN_ROLES: readonly Role[] = ["boss", "manager", "worker", "reviewer", "explorer"];
-
-function isRole(value: unknown): value is Role {
-	return typeof value === "string" && (KNOWN_ROLES as readonly string[]).includes(value);
-}
 
 function parseUsage(value: unknown): MemberUsage | undefined {
 	if (!isRecord(value)) return undefined;
@@ -234,7 +230,7 @@ function checkMember(
 	} else if (isRole(value.role)) {
 		role = value.role;
 	} else {
-		return { ok: false, reason: `unknown role=${JSON.stringify(value.role)} (only ${KNOWN_ROLES.join("/")} accepted)` };
+		return { ok: false, reason: `unknown role=${JSON.stringify(value.role)} (only ${ROLES.join("/")} accepted)` };
 	}
 	const department = typeof value.department === "string" ? value.department : warn ? "" : undefined;
 	if (department === undefined) return { ok: false, reason: "missing department" };
@@ -760,7 +756,7 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
  * Batch hire. The whole batch is validated first (duplicate names/codename conflicts) and nothing is written if any entry is invalid —
  * half a batch on the roster is harder to clean up than a whole-batch failure.
  */
-const RESERVED_ROLE_NAMES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
+const RESERVED_ROLE_NAMES = new Set<string>(ROLES);
 
 /**
  * True when `label` would be read as "the user dispatched this directly" (`USER_ORIGIN_LABELS`: the English `user` / `you` and their
