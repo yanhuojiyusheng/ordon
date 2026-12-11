@@ -262,6 +262,20 @@ class OwnershipRefused extends Error {
 	}
 }
 
+/**
+ * Raised when the locked write finds the row gone although the caller demanded one (`requireExistingRow`): another front-end
+ * settled this ticket between the caller's filter and this write, so the snapshot must never be rebuilt into a ghost row.
+ */
+class RowVanished extends Error {
+	readonly taskId: string;
+
+	constructor(taskId: string) {
+		super(`the task is no longer on the ledger (possibly settled by another front-end); ${taskId} was not enqueued`);
+		this.taskId = taskId;
+		this.name = "RowVanished";
+	}
+}
+
 /** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
 export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
 /**
@@ -3724,12 +3738,16 @@ export class TaskController {
 			return 0;
 		}
 		try {
-			void this.queueTask(taskId, pending, reportPath).catch(() => {});
+			// A session-scoped replay must not rebuild a row that another front-end settled after the filter collected it: the ticket is skipped
+			// (the snapshot stays untouched, so a later genuine recovery can still pick it up), and rework/talk re-enqueues keep their existing contract.
+			void this.queueTask(taskId, pending, reportPath, this.host.options.sessionId ? { requireExistingRow: true } : undefined).catch(() => {});
 		} catch (error) {
 			// No ledger write means no start: drop this registration's in-memory placeholder and leave the snapshot as it is for the next recovery.
 			this.releaseQueueSlot(taskId, pending);
 			this.unresumedTaskIds.add(taskId);
-			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
+			this.host.onWarning(error instanceof RowVanished
+				? `Restore task ${taskId} skipped: ${error.message}; its snapshot is left as is`
+				: `Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
 			return 0;
 		}
 		this.unresumedTaskIds.delete(taskId);
@@ -3942,9 +3960,9 @@ export class TaskController {
 		const previous = this.host.taskQueues.get(target);
 		this.reloadAssignedTasks();
 		if (options?.requireExistingRow && !this.host.assignedTasks.has(taskId)) {
-			// Only for the rework enqueue path: a missing row means this ticket was already finished/cancelled by another foreground, and `rec`'s old snapshot must never rebuild it.
+			// Only for the rework and recovery enqueue paths: a missing row means this ticket was already finished/cancelled by another foreground, and `rec`'s old snapshot must never rebuild it.
 			this.releaseQueueSlot(taskId, pending);
-			throw new Error("the task is no longer on the ledger (possibly settled by another front-end); rework was not enqueued");
+			throw new RowVanished(taskId);
 		}
 		if (!this.host.assignedTasks.has(taskId) || pending.resuming) {
 			const assigner = pending.assigner ?? "boss";
@@ -3957,8 +3975,16 @@ export class TaskController {
 			// strict: this row is the only on-disk credential for restart recovery, and it must really land in the unified `tasks.json` ledger.
 			try {
 				const isolatedRework = pending.reworkPrompt !== undefined && pending.reworkWorktree !== undefined;
+				let rowVanished = false;
 				this.mutateAssignedTasks((tasks, markDirty) => {
 					const existing = tasks.get(taskId);
+					if (!existing && options?.requireExistingRow) {
+						// Re-check inside the write lock: the row may have left the ledger after the caller's filter (a close deletes the row
+						// and only then publishes its report, so the settled-report filter still saw this ticket as unsettled).
+						// Rebuilding it from the snapshot here would resurrect a settled ticket and let it run one more round.
+						rowVanished = true;
+						return;
+					}
 					if (existing) {
 						// Isolated rework must also wait for the real directory switch on recovery; until then it stays queued, so a restart does not flash active first.
 						if (isolatedRework && pending.resuming && existing.state === "active") {
@@ -3985,6 +4011,7 @@ export class TaskController {
 					});
 					markDirty();
 				}, { strict: true });
+				if (rowVanished) throw new RowVanished(taskId);
 			} catch (error) {
 				// No ledger write means no "started", so this item's in-memory placeholder must be dropped, otherwise it becomes an
 				// aborted, undriven zombie that also blocks a retry for the same taskId. The `tasks.json` snapshot is **not** touched:
