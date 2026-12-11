@@ -1404,13 +1404,15 @@ export function createWorktree(input: {
 			throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 		}
 		rollbackFailedWorktreeAdd(repo, branch, path, start);
-		// A leftover branch/registration from an earlier crashed run is the only failure the rollback cannot clear by itself: git refuses
-		// `-b <branch>` while `refs/heads/<branch>` exists, and the plain stderr leaves the user with no way out, so name the exact probes
-		// and cleanup commands (both languages), instead of only echoing git's "already exists".
+		// A leftover branch from an earlier crashed run is the only failure the rollback cannot clear by itself: git refuses
+		// `-b <branch>` while `refs/heads/<branch>` exists. This case always has no worktree record (a record fails fast above),
+		// so neither `worktree merge` (no checkout to merge) nor `worktree prune` (only clears merged/orphan artifacts) can clear it:
+		// name the manual, actually-executable order (inspect -> merge what is worth keeping -> `branch -d` -> `-D` only as a last
+		// resort), in both languages, instead of pointing at commands that silently leave the branch in place.
 		const leftover = /already exists/i.test(failure) && git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
 		throw new WorktreeError(
-			`failed to create worktree: ${failure || path}${leftover ? `; the leftover branch ${branch} is in the way: inspect it with \`git -C ${repo} show-ref refs/heads/${branch}\`, then clear it safely with /steward worktree prune, or merge what it carries and \`git -C ${repo} branch -d ${branch}\`; delete it with \`git -C ${repo} branch -D ${branch}\` only after confirming it holds no commits worth keeping, then retry the same task` : ""}`,
-			`建 worktree 失败：${failure || path}${leftover ? `；残留分支 ${branch} 挡住了创建：先用 \`git -C ${repo} show-ref refs/heads/${branch}\` 检查，优先用 /steward worktree prune 清理，或把其上的提交合并后执行 \`git -C ${repo} branch -d ${branch}\`；仅在确认该分支没有需要保留的提交后，才用 \`git -C ${repo} branch -D ${branch}\` 强删，然后重试同一任务` : ""}`,
+			`failed to create worktree: ${failure || path}${leftover ? `; the leftover branch ${branch} has no worktree record, so /steward worktree merge and prune cannot clear it: inspect it with \`git -C ${repo} show-ref refs/heads/${branch}\`, merge or cherry-pick its commits into ${base} first if they are worth keeping, then delete it with \`git -C ${repo} branch -d ${branch}\`; use \`git -C ${repo} branch -D ${branch}\` only after confirming nothing in it is worth keeping, then retry the same task` : ""}`,
+			`建 worktree 失败：${failure || path}${leftover ? `；残留分支 ${branch} 没有 worktree 记录，/steward worktree merge 与 prune 都清不掉它：先用 \`git -C ${repo} show-ref refs/heads/${branch}\` 检查，其中若有需要保留的提交，先合并或 cherry-pick 到 ${base}，再执行 \`git -C ${repo} branch -d ${branch}\` 删除；仅在确认该分支没有需要保留的提交后，才用 \`git -C ${repo} branch -D ${branch}\` 强删，然后重试同一任务` : ""}`,
 		);
 	}
 	const record: WorktreeRecord = {
