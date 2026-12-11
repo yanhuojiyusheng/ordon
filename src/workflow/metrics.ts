@@ -1,5 +1,7 @@
-import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { replaceFileAtomic } from "../project/atomic-file.js";
+import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
 import { ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
@@ -29,6 +31,10 @@ export interface TaskMetricRecord {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	/** Threshold compaction only: rework rounds already folded into this synthesized stand-in row (the row stands in for them). */
+	foldedReworkRounds?: number;
+	/** Threshold compaction only: exact merged active intervals of the rounds this synthesized row stands in for. */
+	foldedIntervals?: Array<[number, number]>;
 }
 
 export interface CostReportRow {
@@ -117,10 +123,324 @@ export function formatDuration(ms: number): string {
 	return `${mins}m${secs}s`;
 }
 
-/** Append one task metric to `.pi/steward/logs/metrics.jsonl` (single-line JSONL, best-effort side channel). */
+/** Fold an older prefix into the rollup once the detail file passes this line count. */
+const METRICS_COMPACT_THRESHOLD_LINES = 2_000;
+/** Number of newest metric rows kept as per-round detail (cost detail, task lookups, trace backfill anchors). */
+const MAX_METRIC_RECORDS = 1_500;
+/** The append and the fold share one short lock guarding the metrics files only (it never competes with `state.sqlite`). */
+const METRICS_LOCK_FILE = "metrics.sqlite";
+/** Synchronous retry budget while the metrics lock is busy: 5ms interval, at most 500ms in total. */
+const METRICS_LOCK_RETRY_BUDGET_MS = 500;
+const METRICS_LOCK_RETRY_INTERVAL_MS = 5;
+/** Lower bound for the retry interval: `Atomics.wait(..., 0)` spins and burns CPU on the lock. */
+const METRICS_LOCK_MIN_RETRY_INTERVAL_MS = 1;
+
+/** Aggregated stand-in for every folded row of one task (the rollup keeps no per-round detail). */
+interface RollupTask {
+	taskId: string;
+	member: string;
+	codename: string;
+	role: Role;
+	department: string;
+	status: "done" | "unknown" | "failed";
+	startedAt: number;
+	finishedAt: number;
+	/** Sum of the folded rows' `durationMs`, matching `summarizeTaskMetrics`'s per-task accumulation. */
+	durationMs: number;
+	usage: MemberUsage;
+	cost: number;
+	retries: number;
+	/** How many detail rows this entry stands for. */
+	rows: number;
+	/** How many of those rows were rework rounds. */
+	reworkRounds: number;
+	/** Exact merged active intervals of the folded rows, so parallelism never counts intra-task gaps as active time. */
+	intervals: Array<[number, number]>;
+}
+
+/** Cumulative rollup of the detail rows already folded out of `metrics.jsonl`. */
+export interface MetricsRollup {
+	version: 1;
+	tasks: RollupTask[];
+}
+
+/* Synchronous sleep on the main thread (Node allows `Atomics.wait` on a SharedArrayBuffer). */
+const metricsRetrySleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+/** Path of the rollup sidecar: it lives next to the detail file, so moving or clearing the logs path moves both together. */
+export function metricsRollupFile(paths: Pick<StewardPaths, "logs">): string {
+	return join(paths.logs, "metrics-rollup.json");
+}
+
+/** Merge one interval into an already merged list (the result stays sorted and non-overlapping). */
+function mergeInterval(intervals: Array<[number, number]>, next: [number, number]): Array<[number, number]> {
+	const out: Array<[number, number]> = [];
+	let [start, end] = next;
+	let placed = false;
+	for (const [s, e] of intervals) {
+		if (e < start) {
+			out.push([s, e]);
+			continue;
+		}
+		if (s > end) {
+			if (!placed) {
+				out.push([start, end]);
+				placed = true;
+			}
+			out.push([s, e]);
+			continue;
+		}
+		start = Math.min(start, s);
+		end = Math.max(end, e);
+	}
+	if (!placed) out.push([start, end]);
+	return out;
+}
+
+/** Normalize an interval list read back from disk (drop non-finite pairs and re-merge, so order does not matter). */
+function sanitizeIntervals(raw: unknown): Array<[number, number]> {
+	if (!Array.isArray(raw)) return [];
+	let out: Array<[number, number]> = [];
+	for (const pair of raw) {
+		if (!Array.isArray(pair) || pair.length !== 2) continue;
+		const start = num(pair[0]);
+		const end = num(pair[1]);
+		if (end < start) continue;
+		out = mergeInterval(out, [start, end]);
+	}
+	return out;
+}
+
+/** Read the rollup tolerantly: a missing, truncated or malformed sidecar degrades to "no folded rows" instead of throwing. */
+export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRollup | undefined {
+	let raw: string;
+	try {
+		raw = readFileSync(metricsRollupFile(paths), "utf8");
+	} catch {
+		return undefined;
+	}
+	try {
+		const parsed = JSON.parse(raw) as Partial<MetricsRollup>;
+		if (parsed.version !== 1 || !Array.isArray(parsed.tasks)) return undefined;
+		const tasks: RollupTask[] = [];
+		for (const item of parsed.tasks) {
+			if (!item || typeof item !== "object") continue;
+			const row = item as Partial<RollupTask>;
+			if (typeof row.taskId !== "string" || !row.taskId) continue;
+			const startedAt = num(row.startedAt);
+			const finishedAt = Math.max(startedAt, num(row.finishedAt));
+			tasks.push({
+				taskId: row.taskId,
+				member: typeof row.member === "string" ? row.member : "",
+				codename: typeof row.codename === "string" && row.codename ? row.codename : typeof row.member === "string" ? row.member : "",
+				role: typeof row.role === "string" ? (row.role as Role) : "worker",
+				department: typeof row.department === "string" ? row.department : "",
+				status: row.status === "done" || row.status === "failed" ? row.status : "unknown",
+				startedAt,
+				finishedAt,
+				durationMs: num(row.durationMs),
+				usage: normalizeUsage(row.usage),
+				cost: num(row.cost),
+				retries: num(row.retries),
+				rows: num(row.rows),
+				reworkRounds: num(row.reworkRounds),
+				intervals: sanitizeIntervals(row.intervals),
+			});
+		}
+		return { version: 1, tasks };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Materialize folded tasks as one synthetic detail row each, so `summarizeTaskMetrics` and cost reporting consume them unchanged. */
+export function rollupRows(paths: Pick<StewardPaths, "logs">): TaskMetricRecord[] {
+	const rollup = readMetricsRollup(paths);
+	if (!rollup) return [];
+	return rollup.tasks.map(
+		(task): TaskMetricRecord => ({
+			version: 1,
+			taskId: task.taskId,
+			member: task.member,
+			codename: task.codename || task.member,
+			role: task.role,
+			department: task.department,
+			status: task.status,
+			startedAt: task.startedAt,
+			finishedAt: task.finishedAt,
+			durationMs: task.durationMs || Math.max(0, task.finishedAt - task.startedAt),
+			usage: task.usage,
+			cost: task.cost,
+			worktree: false,
+			retries: task.retries,
+			...(task.reworkRounds > 0 ? { foldedReworkRounds: task.reworkRounds } : {}),
+			...(task.intervals.length > 0 ? { foldedIntervals: task.intervals.map(([s, e]) => [s, e] as [number, number]) } : {}),
+		}),
+	);
+}
+
+/** Whether a non-empty file ends with `\n`: only ENOENT or a 0-byte file say yes; anything unreadable says no (one extra blank line beats gluing a record). */
+function metricFileEndsWithNewline(filePath: string): boolean {
+	let size = 0;
+	try {
+		size = statSync(filePath).size;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	if (size <= 0) return true;
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(1);
+		const read = readSync(fd, buf, 0, 1, size - 1);
+		return read === 1 && buf[0] === 0x0a;
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Ignore close-handle errors.
+			}
+		}
+	}
+}
+
+/** Count newline bytes only (stopping past the threshold): the compaction decision must not decode and split the whole file. */
+function countMetricNewlines(filePath: string): number {
+	const fd = openSync(filePath, "r");
+	try {
+		const chunk = Buffer.allocUnsafe(64 * 1024);
+		let count = 0;
+		for (;;) {
+			const read = readSync(fd, chunk, 0, chunk.length, null);
+			if (read <= 0) return count;
+			for (let i = 0; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
+			if (count > METRICS_COMPACT_THRESHOLD_LINES) return count;
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Append one task metric to `.pi/steward/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
+ * prefix into the rollup once the detail file passes its line threshold.
+ *
+ * The append and the fold share the metrics lock, so a compaction's read-trim-rename can never swallow a concurrent append
+ * (a rename outside the lock is exactly how appends used to land on the replaced inode and vanish).
+ *
+ * Write order is "trim the detail file, then publish the rollup": a crash in the tiny window between the two atomic renames
+ * can only drop the freshly folded rows, never count them twice, so the cumulative accounting stays monotone.
+ */
 export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
-	appendFileSync(paths.metrics, `${JSON.stringify(record)}\n`, "utf8");
+	const line = `${JSON.stringify(record)}\n`;
+	const intervalMs = Math.max(METRICS_LOCK_MIN_RETRY_INTERVAL_MS, METRICS_LOCK_RETRY_INTERVAL_MS);
+	const deadline = Date.now() + METRICS_LOCK_RETRY_BUDGET_MS;
+	let busy: ProjectBusyError | undefined;
+	for (;;) {
+		try {
+			// The caller may already hold the state lock (closeout writes metrics inside it): the metrics lock is always acquired after it and
+			// never takes the state lock back, so the lock order stays one-directional and cannot cycle.
+			withPathLock(
+				paths,
+				METRICS_LOCK_FILE,
+				() => {
+					appendFileSync(paths.metrics, metricFileEndsWithNewline(paths.metrics) ? line : `\n${line}`, "utf8");
+					compactTaskMetrics(paths);
+				},
+				{ timeoutMs: 0 },
+			);
+			return;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			busy = error;
+		}
+		if (Date.now() >= deadline) break;
+		Atomics.wait(metricsRetrySleepCell, 0, 0, intervalMs);
+	}
+	console.warn(
+		`[pi-steward] task metric of ${record.taskId} could not be written to ${paths.metrics} (gave up after retrying ${METRICS_LOCK_RETRY_BUDGET_MS}ms for the metrics lock): ${busy?.message ?? "lock is held by another process"}`,
+	);
+}
+
+/** Threshold compaction (the caller already holds the metrics lock); a failure only skips this round and never breaks the append. */
+function compactTaskMetrics(paths: StewardPaths): void {
+	try {
+		if (countMetricNewlines(paths.metrics) <= METRICS_COMPACT_THRESHOLD_LINES) return;
+		const records = parseMetricText(readFileSync(paths.metrics, "utf8"));
+		if (records.length <= MAX_METRIC_RECORDS) return;
+		const cut = records.length - MAX_METRIC_RECORDS;
+		const folded = records.slice(0, cut);
+		const kept = records.slice(cut);
+		const byTask = new Map<string, RollupTask>();
+		for (const task of readMetricsRollup(paths)?.tasks ?? []) {
+			byTask.set(task.taskId, {
+				...task,
+				usage: { ...task.usage },
+				intervals: task.intervals.map(([s, e]) => [s, e] as [number, number]),
+			});
+		}
+		for (const r of folded) {
+			const usage = normalizeUsage(r.usage);
+			const start = num(r.startedAt);
+			const end = Math.max(start, num(r.finishedAt) || start + num(r.durationMs));
+			const prev = byTask.get(r.taskId);
+			// Same rework-round semantics as `summarizeTaskMetrics`: an explicit marker/round, or any row after the task's first one.
+			const rework = r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined;
+			if (!prev) {
+				byTask.set(r.taskId, {
+					taskId: r.taskId,
+					member: r.member,
+					codename: r.codename,
+					role: r.role,
+					department: r.department,
+					status: r.status,
+					startedAt: start,
+					finishedAt: end,
+					durationMs: num(r.durationMs),
+					usage,
+					cost: num(r.cost),
+					retries: num(r.retries),
+					rows: 1,
+					reworkRounds: rework ? 1 : 0,
+					intervals: [[start, end]],
+				});
+				continue;
+			}
+			prev.member = r.member;
+			prev.codename = r.codename;
+			prev.role = r.role;
+			prev.department = r.department;
+			prev.status = r.status;
+			prev.startedAt = Math.min(prev.startedAt, start);
+			prev.finishedAt = Math.max(prev.finishedAt, end);
+			prev.durationMs += num(r.durationMs);
+			prev.retries += num(r.retries);
+			prev.cost += num(r.cost);
+			prev.usage.input += usage.input;
+			prev.usage.output += usage.output;
+			prev.usage.cacheRead += usage.cacheRead;
+			prev.usage.cacheWrite += usage.cacheWrite;
+			prev.usage.total += usage.total;
+			prev.rows += 1;
+			if (rework) prev.reworkRounds += 1;
+			prev.intervals = mergeInterval(prev.intervals, [start, end]);
+		}
+		const detail = `${kept.map((r) => JSON.stringify(r)).join("\n")}\n`;
+		replaceFileAtomic(`${paths.metrics}.${process.pid}.tmp`, paths.metrics, (tmp) => {
+			writeFileSync(tmp, detail, "utf8");
+		});
+		const rollup: MetricsRollup = { version: 1, tasks: [...byTask.values()] };
+		const rollupPath = metricsRollupFile(paths);
+		replaceFileAtomic(`${rollupPath}.${process.pid}.tmp`, rollupPath, (tmp) => {
+			writeFileSync(tmp, `${JSON.stringify(rollup)}\n`, "utf8");
+		});
+	} catch {
+		// A failed compaction only skips this round: the row is already appended and the next append retries the fold.
+	}
 }
 
 /**
@@ -181,7 +501,11 @@ function rememberMetricFile(filePath: string, entry: MetricFileCache): void {
  * Records are plain JSON trees, so rebuilding each layer of objects is far cheaper than re-reading and re-parsing everything.
  */
 function cloneMetricRecord(r: TaskMetricRecord): TaskMetricRecord {
-	return { ...r, usage: { ...r.usage } };
+	return {
+		...r,
+		usage: { ...r.usage },
+		...(r.foldedIntervals ? { foldedIntervals: r.foldedIntervals.map(([start, end]) => [start, end] as [number, number]) } : {}),
+	};
 }
 
 /** Parse the raw text of one metrics file (bad lines and truncated half-lines are skipped, order preserved). */
@@ -286,13 +610,15 @@ function metricRecordKey(r: TaskMetricRecord): string {
 }
 
 /** Read recorded task metrics (merging the legacy location `.pi/steward/metrics.jsonl` automatically); a missing file returns empty, a corrupt JSON line is skipped, and non-ENOENT read errors throw. */
-export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): TaskMetricRecord[] {
+export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "logs" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
+	// Folded rows are the oldest rows by construction: they lead the merge, so the newest detail row still wins the task status.
+	const foldedRecords = rollupRows(paths);
 	const currentRecords = readMetricFile(paths.metrics);
 	// The only isolation exit: everything is delivered as a fresh copy, so objects inside cache entries never reach the caller.
-	// Merge semantics and order are unchanged (legacy first, concatenated only when legacy has records); push one by one avoids the argument limit.
-	const merged = legacyRecords.length > 0 ? [legacyRecords, currentRecords] : [currentRecords];
+	// Merge semantics and order are unchanged (folded/legacy first, concatenated only when non-empty); push one by one avoids the argument limit.
+	const merged = [...(foldedRecords.length > 0 ? [foldedRecords] : []), ...(legacyRecords.length > 0 ? [legacyRecords] : []), currentRecords];
 	const out: TaskMetricRecord[] = [];
 	const seen = new Set<string>();
 	for (const records of merged) {
@@ -307,12 +633,19 @@ export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "metrics">): 
 }
 
 /** Compute the total duration of the union of overlapping intervals (active wall-clock time), so idle gaps between tasks do not drag the parallelism down. */
-export function mergedActiveWallClockMs(records: ReadonlyArray<{ startedAt: number; finishedAt: number; durationMs?: number }>): number {
+export function mergedActiveWallClockMs(
+	records: ReadonlyArray<{ startedAt: number; finishedAt: number; durationMs?: number; foldedIntervals?: ReadonlyArray<[number, number]> }>,
+): number {
+	// Folded stand-in rows carry the exact merged intervals of the rounds they replaced: expanding them keeps the union exact and
+	// never turns an idle gap between that task's rework rounds into active wall-clock time.
 	const intervals = records
-		.map((r) => {
+		.flatMap((r) => {
+			if (r.foldedIntervals && r.foldedIntervals.length > 0) {
+				return r.foldedIntervals.map(([start, end]) => [num(start), num(end)] as const);
+			}
 			const start = num(r.startedAt);
 			const end = Math.max(start, num(r.finishedAt) || start + num(r.durationMs));
-			return [start, end] as const;
+			return [[start, end] as const];
 		})
 		.filter(([start, end]) => end > start)
 		.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -356,6 +689,12 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		const isReworkRow = r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined;
 		if (isReworkRow) {
 			reworkRounds += 1;
+			reworkedTaskIds.add(r.taskId);
+		}
+		// A folded stand-in row reports the rework rounds it replaced, so compaction never makes rework stats shrink.
+		const foldedRework = num(r.foldedReworkRounds);
+		if (foldedRework > 0) {
+			reworkRounds += foldedRework;
 			reworkedTaskIds.add(r.taskId);
 		}
 		if (!prev) {

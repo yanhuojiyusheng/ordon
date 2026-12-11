@@ -351,7 +351,8 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
     status/<name>.json            # per-member redacted state (tool names only)
     reports/<task-id>.md          # per-task report (including "boss did it personally: N times")
     logs/
-      metrics.jsonl               # per-task settlement metrics (duration/usage delta/cache hits/cost/worktree/retries)
+      metrics.jsonl               # per-task settlement metrics (duration/usage delta/cache hits/cost/worktree/retries; threshold-compacted)
+      metrics-rollup.json         # aggregate of the folded-out metric rows (cumulative usage/cost per task)
       task-history.jsonl          # ledger of closed and stopped tasks
       timeline.jsonl              # collaboration message pipeline record for /steward view
       token-trace.jsonl           # turn-level token tracing (one line per API round trip)
