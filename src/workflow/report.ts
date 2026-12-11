@@ -508,6 +508,15 @@ function withReceiptSuffix(text: string, suffix: string, limit: number): string 
 	return `${clipText(text, budget, "").trimEnd()}${suffix}`;
 }
 
+/** Done-submission budget shared by the report tool and receipt clipping: 600 characters, 200 for a reviewer. */
+export const DONE_REPORT_MAX_CHARS = 600;
+export const REVIEWER_DONE_REPORT_MAX_CHARS = 200;
+
+/** Role-aware done budget: a reviewer gets the tight 200-character limit, every other member 600. */
+export function doneReportMaxChars(role: string | undefined): number {
+	return role === "reviewer" ? REVIEWER_DONE_REPORT_MAX_CHARS : DONE_REPORT_MAX_CHARS;
+}
+
 /**
  * Extract a compact receipt summary: short replies or failure errors are returned as-is; long replies prefer structured key
  * points (Chinese/English and Markdown bold compatible); beyond the limit they are clipped and point to
@@ -518,7 +527,7 @@ export function summarizeReceipt(
 	error: string | undefined,
 	taskId: string,
 	reportFileName: string,
-	limit = 600,
+	limit = DONE_REPORT_MAX_CHARS,
 	timeoutDetail?: string,
 ): string {
 	if (error) {

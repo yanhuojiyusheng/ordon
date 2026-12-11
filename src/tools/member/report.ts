@@ -2,6 +2,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { refused, type EmitMemberEvent } from "./request.ts";
+import { doneReportMaxChars } from "../../workflow/report.ts";
 
 type ReportDetails =
 	| { status: "submitted"; escalate: boolean; reportKind: "progress" | "blocker" | "done"; taskId?: string }
@@ -108,6 +109,14 @@ export function createReportTool(
 				return refused('report must set kind explicitly ("done" submit for review / "progress" milestone / "blocker" blocking issue); it no longer defaults to blocker.');
 			}
 			const reportKind = rawKind;
+			if (reportKind === "done") {
+				const maxChars = doneReportMaxChars(role);
+				if (text.length > maxChars) {
+					return refused(
+						`report(done) body is ${text.length} characters, over the ${maxChars}-character ${role === "reviewer" ? "reviewer" : "done"} limit; distil it to the fixed delivery template (conclusion, changed files/risks, verification, assumptions) and resubmit; progress/blocker reports are not capped.`,
+					);
+				}
+			}
 			if (reportKind === "done" && !taskId && listOwnOpenTasks) {
 				const allOpen = listOwnOpenTasks().filter((t) => Boolean(t.taskId?.trim()));
 				const active = allOpen.filter((t) => (t.state ?? "active") === "active");

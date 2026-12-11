@@ -767,6 +767,17 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		memberReport.includes("≤600 characters") && memberReport.includes("≤200 for reviewer") && !/within 300 characters/.test(memberReport),
 		"the member report done-length rule must match the prompt templates (≤600, reviewer ≤200)",
 	);
+	// The rule must also hold at runtime: the workflow source owns the constants, the report tool refuses over-budget done bodies,
+	// and the reviewer template states the hard limit instead of a soft "when clean" budget.
+	const workflowReport = read("src/workflow/report.ts");
+	assert(
+		workflowReport.includes("DONE_REPORT_MAX_CHARS = 600") &&
+			workflowReport.includes("REVIEWER_DONE_REPORT_MAX_CHARS = 200") &&
+			memberReport.includes("doneReportMaxChars") &&
+			/text.length > maxChars/.test(memberReport) &&
+			read("src/prompts/reviewer.md").includes("≤200 characters hard limit"),
+		"the done budget must be enforced at runtime (workflow constants + report-tool refusal + reviewer hard-limit prompt)",
+	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget.
 	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
 		.trim()
