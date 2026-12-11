@@ -18,6 +18,7 @@ import {
 	worktreeArtifacts,
 	writeActiveTeam,
 } from "../project/paths.js";
+import { withFileLock } from "../project/lock.js";
 import { clearProjectTmpDir } from "../project/tmp-cleanup.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
@@ -630,27 +631,50 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 		return;
 	}
 	const path = runtime.paths.config;
-	let raw: Record<string, unknown> = {};
+	let outcome: { ok: true } | { ok: false; message: string };
+	// Concurrency: `/steward settings` patches the same file through `patchConfigFile`, and `#24` gave that writer its own
+	// `${targetPath}.lock`. This read → merge → write must take the very same lock, otherwise a delivery write made from a
+	// stale read silently drops a config patch that landed in between (and vice versa). The whole read-validate-merge-write
+	// runs inside the lock; the lock file path is the config path plus `.lock`, so both writers exclude each other.
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(tr(lang, "the config must be a JSON object", "配置必须是 JSON 对象"));
-		raw = parsed as Record<string, unknown>;
+		outcome = withFileLock(`${path}.lock`, () => {
+			let raw: Record<string, unknown> = {};
+			try {
+				const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new Error(tr(lang, "the config must be a JSON object", "配置必须是 JSON 对象"));
+				}
+				raw = parsed as Record<string, unknown>;
+			} catch (error) {
+				// A missing config is the normal case (first write); anything else (corrupt JSON, unreadable file) stays an
+				// explicit error and is never overwritten with a half-understood document.
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+					return {
+						ok: false as const,
+						message: tr(lang, `Cannot read ${path}: ${(error as Error).message}`, `无法读取 ${path}：${(error as Error).message}`),
+					};
+				}
+			}
+			try {
+				writeJsonAtomic(path, { ...raw, bossDelivery: want });
+				return { ok: true as const };
+			} catch (error) {
+				return {
+					ok: false as const,
+					message: tr(lang, `Failed to write the delivery mode: ${(error as Error).message}`, `回执方式写入失败：${(error as Error).message}`),
+				};
+			}
+		});
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			ctx.ui.notify(
-				tr(lang, `Cannot read ${path}: ${(error as Error).message}`, `无法读取 ${path}：${(error as Error).message}`),
-				"error",
-			);
-			return;
-		}
-	}
-	try {
-		writeJsonAtomic(path, { ...raw, bossDelivery: want });
-	} catch (error) {
+		// Lock contention that outlived the wait (e.g. a long config patch in another session): report it, never write unlocked.
 		ctx.ui.notify(
 			tr(lang, `Failed to write the delivery mode: ${(error as Error).message}`, `回执方式写入失败：${(error as Error).message}`),
 			"error",
 		);
+		return;
+	}
+	if (!outcome.ok) {
+		ctx.ui.notify(outcome.message, "error");
 		return;
 	}
 	(runtime.config as { bossDelivery: string }).bossDelivery = want;
