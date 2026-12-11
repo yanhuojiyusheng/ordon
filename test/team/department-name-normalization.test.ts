@@ -38,7 +38,7 @@ it("department names with leading/trailing spaces still match the manager, membe
 			lead: member("lead", "manager", "  研发部  "),
 			w1: member("w1", "worker", " 研发部 "),
 		},
-		departments: [{ name: "  研发部  ", parent: " 平台 " }, { name: " 平台 " }],
+		departments: [{ name: "  研发部  ", manager: "lead", parent: " 平台 " }, { name: " 平台 " }],
 	});
 	const warnings: string[] = [];
 	const team = loadTeam(paths, warnings);
@@ -57,7 +57,7 @@ it("department names with leading/trailing spaces still match the manager, membe
 it("duplicate department names that collide after trim keep only the first occurrence and emit a warning", () => {
 	const paths = rawTeamFile({
 		members: { lead: member("lead", "manager", "研发部") },
-		departments: [{ name: "研发部" }, { name: " 研发部 " }],
+		departments: [{ name: "研发部", manager: "lead" }, { name: " 研发部 " }],
 	});
 	const warnings: string[] = [];
 	const team = loadTeam(paths, warnings);

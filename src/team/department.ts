@@ -598,8 +598,13 @@ export function checkDepartments(
  * (the single source of truth); the array is only an index.
  *
  * A manager fired/moved away → `manager` emptied and the department kept, awaiting boss to fill or dissolve it (task 3's handover relies on this for routing).
+ *
+ * Two anomalies are fixed here instead of being left to look healthy (`warnings` is optional: save paths pass nothing, the load path reports them):
+ * - a member whose department card no longer exists is detached to boss-direct; nothing else in the record is touched;
+ * - a vacant department with exactly one manager-role member is **not** self-appointed: that would bypass `appointManager()`'s
+ *   previous-manager demotion, session rebind and notification, so the post stays vacant and the warning names the person to re-appoint.
  */
-export function alignDepartments(team: Team): void {
+export function alignDepartments(team: Team, warnings?: string[]): void {
 	const distinct = new Map<string, Department>();
 	for (const dept of team.departments) {
 		const lead = team.members[dept.manager];
@@ -617,6 +622,15 @@ export function alignDepartments(team: Team): void {
 		}
 	}
 	team.departments = [...distinct.values()];
+	// A member on a dropped department (invalid/duplicate roster card) would be neither boss-direct nor in any department:
+	// `directReportsOf(boss)` skips it, `upOf()` falls back to boss while `talk` to boss is denied, so it is effectively unreachable.
+	const kept = new Set(team.departments.map((dept) => dept.name));
+	for (const member of Object.values(team.members)) {
+		const deptName = departmentOf(member);
+		if (!deptName || kept.has(deptName)) continue;
+		warnings?.push(`roster member "${member.name}" points at missing department "${deptName}"; detached to boss direct`);
+		member.department = DIRECT;
+	}
 	// Clean invalid or cyclic parent pointers so the department tree stays strictly acyclic.
 	for (const dept of team.departments) {
 		if (!dept.parent) continue;
@@ -642,7 +656,11 @@ export function alignDepartments(team: Team): void {
 		dept.members = members.map((member) => member.name);
 		if (dept.manager) continue;
 		const leads = members.filter((member) => member.role === "manager" && member.name !== "boss");
-		if (leads.length === 1) dept.manager = leads[0]!.name;
+		if (leads.length === 1) {
+			warnings?.push(
+				`department "${dept.name}": "${leads[0]!.name}" has the manager role but no seated manager; the post stays vacant instead of being self-appointed (re-appoint through the lead chain)`,
+			);
+		}
 	}
 }
 

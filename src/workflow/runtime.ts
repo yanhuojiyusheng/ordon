@@ -335,7 +335,7 @@ export class StewardRuntime {
 				// // A broken warning callback only drops this one notice; startup continues.
 			}
 		}
-		this.team = loadTeam(this.paths);
+		this.team = this.loadRoster();
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
 		this.approval = reconcileApproval(this.paths, this.config);
@@ -1599,11 +1599,25 @@ export class StewardRuntime {
 		}
 	}
 
+	/** Re-read the roster, forwarding load-time anomalies (dropped roster entries, dangling departments, unseated managers) as warnings. */
+	private loadRoster(): Team {
+		const warnings: string[] = [];
+		const team = loadTeam(this.paths, warnings);
+		for (const warning of warnings) {
+			try {
+				this.options.onWarning?.(warning);
+			} catch {
+				// // A broken warning callback only drops this one notice; the roster still loads.
+			}
+		}
+		return team;
+	}
+
 	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */
 	reload(): Team {
 		const nextTeamKey = fileStatKey(this.paths.team);
 		if (nextTeamKey !== this.teamStatKey) {
-			this.team = loadTeam(this.paths);
+			this.team = this.loadRoster();
 			if (migrateDirect(this.team)) alignDepartments(this.team);
 			this.teamStatKey = nextTeamKey;
 		}

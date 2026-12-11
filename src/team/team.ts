@@ -473,15 +473,16 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	} catch (error) {
 		throw new TeamError(`invalid JSON in team.json: ${(error as Error).message}`, paths.team);
 	}
-	// Causes for skipped entries are passed back to the caller (an optional parameter: omitting it means you do not care, so existing call sites need no change).
-	const team = parseTeam(parsed, paths.team, warnings ?? []);
+	// Causes for skipped entries and roster anomalies are passed back to the caller (an optional parameter: omitting it means you do not care, so existing call sites need no change).
+	const collected = warnings ?? [];
+	const team = parseTeam(parsed, paths.team, collected);
 	// Same watermark rule as the missing-file branch: a roster that is on disk never reports a revision older than the stamp,
 	// even if a stale writer managed to land it after the wipe.
 	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName));
 	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.steward`,
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
-	alignDepartments(team);
+	alignDepartments(team, collected);
 	normalizeSessionFiles(team, paths);
 	return team;
 }
@@ -698,6 +699,9 @@ export function hireMember(
 		}
 		if (!dept.members.includes(name)) dept.members.push(name);
 		if (input.manager) dept.manager = input.manager;
+		// A batch that brings a manager-role member to a vacant post seats it here, explicitly: `alignDepartments()` no longer
+		// self-appoints (that silent path bypassed the lead chain's rebind/notification and left the seat ambiguous).
+		else if (input.role === "manager" && !dept.manager) dept.manager = name;
 	}
 
 	return member;
