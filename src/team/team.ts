@@ -3,7 +3,7 @@ import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoard
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
-import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
+import { isStaffRole, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** Thrown when the team.json structure is invalid. */
 export class TeamError extends Error {
@@ -243,6 +243,17 @@ function checkMember(
 	const generation = value.generation === undefined ? 1 : value.generation;
 	if (typeof generation !== "number" || !Number.isInteger(generation) || generation < 1) {
 		return { ok: false, reason: `generation must be a positive integer, got ${JSON.stringify(generation)}` };
+	}
+	// Legacy rosters may already hold a name/codename the ledger reads as "the user dispatched this directly" (the hire
+	// side refuses them today, but disk is not re-validated on load). Skipping the member would lock the person out, so it
+	// still loads; the warning makes the silent impersonation visible and points at the one-line fix.
+	if (isUserOriginReserved(value.name)) {
+		const note = `its id reads as a user-origin sender label, so every dispatch from it looks user-direct (skipping the rebind sweep and the settlement guard); rename the member to a stable id such as w1`;
+		warn = warn ? `${warn}; ${note}` : note;
+	}
+	if (isUserOriginReserved(value.codename)) {
+		const note = `its codename reads as a user-origin sender label, so every dispatch from it looks user-direct (skipping the rebind sweep and the settlement guard); rename the codename to a human-like name such as "Ada"`;
+		warn = warn ? `${warn}; ${note}` : note;
 	}
 	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : undefined;
 	const thinkingLevel = isThinkingLevel(value.thinkingLevel) ? value.thinkingLevel : undefined;
@@ -751,6 +762,18 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
  */
 const RESERVED_ROLE_NAMES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
 
+/**
+ * True when `label` would be read as "the user dispatched this directly" (`USER_ORIGIN_LABELS`: the English `user` / `you` and their
+ * Chinese renderings, matched case-insensitively as `user-origin.ts` does and with all whitespace removed as the codename
+ * role-word guard does).
+ * Such a member id would become `assigner` and such a codename would become `assignerLabel`, so the member's own dispatches
+ * would skip runtime-roster's rebind sweep and be exempted by runtime-tasks' settlement guard.
+ */
+export function isUserOriginReserved(label: string): boolean {
+	const normalized = label.replace(/\s+/g, "").toLowerCase();
+	return USER_ORIGIN_LABELS.has(normalized) || USER_ORIGIN_LABELS.has(label.trim().toLowerCase());
+}
+
 export function validateHireMembers(
 	team: Team,
 	paths: StewardPaths,
@@ -764,6 +787,12 @@ export function validateHireMembers(
 		if (lowered === "boss") throw new TeamError("boss is the reserved name of the foreground session", paths.team);
 		if (RESERVED_ROLE_NAMES.has(lowered)) {
 			throw new TeamError(`"${name}" is a reserved built-in role name and cannot be a team member id (use a stable id such as w1/r1)`, paths.team);
+		}
+		if (isUserOriginReserved(name)) {
+			throw new TeamError(
+				`"${name}" is a user-origin sender label the ledger reads as a user-direct dispatch, so it cannot be a team member id (use a stable id such as w1/r1)`,
+				paths.team,
+			);
 		}
 		if (input.role !== undefined && input.role !== "manager" && !isStaffRole(input.role)) {
 			throw new TeamError(`cannot hire role ${input.role}`, paths.team);
@@ -878,6 +907,21 @@ function liveRecalls(team: Team, now = Date.now()): RecallEntry[] {
 export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// No path passed: this is only a semantic conflict of "the name is already on the roster", so TeamError's second argument may be empty.
 	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
+	// The hiring side refuses these labels, but the recall snapshot was written before that check existed: putting it back
+	// would restore a member whose dispatches the ledger reads as user-direct (rebind sweep and settlement guard skipped).
+	// Refusing here is the only safe outcome — the caller must fix the archived entry (rename the id/codename) before recalling.
+	if (isUserOriginReserved(entry.name)) {
+		throw new TeamError(
+			`cannot recall ${entry.name}: its id reads as a user-origin sender label, so every dispatch from it would look user-direct (skipping the rebind sweep and the settlement guard); rename the archived entry to a stable id such as w1 before recalling`,
+			"",
+		);
+	}
+	if (isUserOriginReserved(entry.member.codename)) {
+		throw new TeamError(
+			`cannot recall ${entry.name}: its codename "${entry.member.codename}" reads as a user-origin sender label, so every dispatch from it would look user-direct (skipping the rebind sweep and the settlement guard); rename the archived codename to a human-like name such as "Ada" before recalling`,
+			"",
+		);
+	}
 	// The recall path must re-check codenames too: the hiring side (validateHireMembers) already blocks duplicate codenames, but disk may hold
 	// rosters written by older versions where a leave-taker and an active member share a codename, and a direct recall would put two people in place and misresolve target.
 	const codenameHolder = findCodename(team, entry.member.codename);
@@ -1049,6 +1093,14 @@ export function assertCodename(value: string | undefined, fallback: string): str
 	if (POSITION_WORDS.has(flat.toLowerCase()) || POSITION_WORDS.has(stripped)) {
 		throw new CodenameError(
 			`codename cannot be a role name (${raw}): give it a human-like name such as "Ada"/"Max"/"Chen" and put the role in role/department.`,
+		);
+	}
+	// A codename becomes the `assignerLabel` of the member's dispatches, and the ledger reads the user-origin labels off that
+	// label as "the user dispatched this directly": such a codename would exempt its tasks from the rebind sweep and the settlement
+	// guard. The id side is guarded separately in `validateHireMembers` (`assigner` carries the name).
+	if (isUserOriginReserved(flat)) {
+		throw new CodenameError(
+			`codename cannot be a user-origin sender label (${raw}): it would make this member's dispatches look user-direct; pick a human-like name such as "Ada".`,
 		);
 	}
 	return raw;

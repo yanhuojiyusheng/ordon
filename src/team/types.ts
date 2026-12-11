@@ -3,6 +3,14 @@ import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../rack/mo
 export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
 
 /**
+ * Sender labels the ledger reads as "the user dispatched this directly" (`src/workflow/user-origin.ts`): `assigner === "user"`
+ * plus the foreground labels `you` / `user` and their Chinese renderings. They live here, next to `Role`, because the roster forbids them as
+ * member ids and codenames: a member carrying one would make its own dispatches impersonate the user (skip the rebind sweep in
+ * `runtime-roster.ts` and the settlement guard in `runtime-tasks.ts`). Matched after trimming and lowercasing.
+ */
+export const USER_ORIGIN_LABELS: ReadonlySet<string> = new Set(["user", "you", "\u4f60", "\u7528\u6237"]);
+
+/**
  * Role of a team member.
  *
  * - `boss`     — the foreground session itself, the only one answerable to the user

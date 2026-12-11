@@ -136,8 +136,9 @@ export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive
 /**
  * Extract a handover trace from an existing report file (how far the suspended person's work got).
  *
- * Read only the first lines: the report is for humans, and extracting the summary does not need the whole body; it also
- * avoids pouring a large output into the archive (the archive is meant to be read by people).
+ * Reads the file once (the handover trace is worth one read) but keeps only two derived fields: the `- status:` line and
+ * at most the first 400 characters of the `## Result` section, so a large report never pours its body into the archive
+ * (the archive is meant to be read by people).
  */
 export function readReportDigest(path: string): { status?: string; result?: string } {
 	try {
