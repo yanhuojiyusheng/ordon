@@ -951,7 +951,9 @@ export class RackProcess {
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
-			...(this.readOnlyTasks.get(name) ? { readOnlyTask: true } : {}),
+			// Always carry the flag explicitly (true or false): the rack side keeps its own copy across sessions, and an omitted
+			// field on a relaunch would leave a stale read-only guard that blocks the next write task.
+			readOnlyTask: this.readOnlyTasks.get(name) === true,
 			...(roleDistill ? { roleDistill } : {}),
 		};
 	}
@@ -1772,8 +1774,13 @@ export class RackPool implements Host {
 		if (this.memberContexts.has(member)) {
 			void rack.pushContext(member, this.memberContexts.get(member) ?? null).catch(() => {});
 		}
-		if (this.memberReadOnlyTasks.get(member)) {
-			void rack.pushTaskReadOnly(member, true).catch(() => {});
+		// Replay the latest read-only task mode in **both** directions (true and false). A false frame lost while the child was
+		// respawning/exiting used to be swallowed, leaving the rack-side guard stuck at true and blocking the next write task;
+		// the pool is the authority, so every ensure re-syncs it (awaited, so the following prompt cannot overtake the frame).
+		try {
+			await rack.pushTaskReadOnly(member, this.memberReadOnlyTasks.get(member) === true);
+		} catch {
+			// Child is respawning/exiting: the next spawn frame carries the latest flag again.
 		}
 		if (this.rolesToRefresh.has(member)) {
 			const distill = this.pendingRoleDistill.get(member);
