@@ -274,9 +274,16 @@ function collapseWhitespace(text: string): string {
  * push the right-hand preview off screen.
  */
 export function clipDisplay(text: string, width: number): string {
-	const limit = Math.max(1, Math.floor(width));
+	const limit = Math.floor(width);
+	// A zero/negative column budget cannot hold a single column, not even the ellipsis: return "" so the
+	// `visibleWidth(clipDisplay(text, n)) <= Math.max(0, n)` invariant also holds at the extreme edge.
+	if (!(limit >= 1)) return "";
 	if (displayWidth(text) <= limit) return text;
-	return `${sliceByColumn(text, 0, Math.max(1, limit - 1), true)}…`;
+	// One column has no room for "content + …" (the ellipsis alone takes the whole budget): clip to that single
+	// column and drop the ellipsis, and a wide character that needs two columns therefore yields "" rather than
+	// a 2-column overflow like the old `p…`.
+	if (limit === 1) return sliceByColumn(text, 0, 1, true);
+	return `${sliceByColumn(text, 0, limit - 1, true)}…`;
 }
 
 /* Display width of a piece of text (newlines excluded). */
