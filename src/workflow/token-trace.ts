@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { tryFileLock } from "../project/lock.js";
+import { tryFileLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	extractRawUsage,
@@ -337,19 +337,25 @@ function traceLockFile(file: string): string {
 	return `${resolve(file)}.lock`;
 }
 
-/** Acquire the trace file's short lock within budget to run; `undefined` means still held past the budget. */
-function tryTraceLock<T>(
+/**
+ * Acquire the trace file's short lock within budget to run; `undefined` means still held past the budget.
+ *
+ * The `{ value: run() }` wrapper keeps "lock busy" distinguishable from a sync `run` that legitimately returns `undefined`/`void`:
+ * a `tryFileLock` result of `undefined` can only be contention, never a successful falsy return.
+ */
+export function tryTraceLock<T>(
 	file: string,
 	opts: TraceLockOptions,
-	run: () => T,
+	run: () => T & NotPromise<T>,
 	onTimeout?: () => void,
-): { value: T } | undefined {
+): T | undefined {
 	const budgetMs = Math.max(0, opts.lockBudgetMs ?? TRACE_LOCK_RETRY_BUDGET_MS);
 	const intervalMs = Math.max(1, opts.lockIntervalMs ?? TRACE_LOCK_RETRY_INTERVAL_MS);
 	const startedAt = traceClockNow();
 	for (;;) {
+		// The wrapper result is always an object, so its truthiness (unlike `run`'s own return) strictly means "lock acquired".
 		const locked = tryFileLock(traceLockFile(file), () => ({ value: run() }));
-		if (locked) return locked;
+		if (locked) return locked.value;
 		const remaining = budgetMs - (traceClockNow() - startedAt);
 		if (remaining <= 0) {
 			onTimeout?.();
@@ -400,7 +406,7 @@ export function appendTokenTrace(
 				traceLockTimeouts.append += 1;
 			},
 		);
-		return written?.value === true;
+		return written === true;
 	} catch {
 		return false;
 	}
@@ -728,7 +734,7 @@ export function readTokenTrace(
 	try {
 		out = tryTraceLock(file, opts, collect, () => {
 			traceLockTimeouts.read += 1;
-		})?.value;
+		});
 	} catch {
 		out = collect();
 	}

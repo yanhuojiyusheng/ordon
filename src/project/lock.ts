@@ -117,12 +117,28 @@ const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;
 const heldPathLocks = new Set<string>();
 
 /**
+ * A value carrying a callable `then`: branded `PromiseLike`s plus plain thenables (an `async` result widened by a union is the
+ * case a key-set check misses). Shape-based on purpose: `"then" extends keyof T` also matches `Record<string, unknown>`
+ * (every string is a key), while an `unknown`-typed property is not assignable to a function type.
+ */
+type ShapeThenable = PromiseLike<unknown> | { then: (...args: never[]) => unknown };
+
+/** Whether **any** union constituent is thenable: `keyof` intersects the constituents' keys, so the check must distribute. */
+type IsThenable<T> = T extends unknown ? (T extends ShapeThenable ? true : false) : never;
+
+/** `any` widens every key set (`keyof any` contains `"then"`), so it needs its own guard before the thenable check. */
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+/**
  * Reject thenables: an async callback here should be a compile error, not a runtime early unlock.
+ *
+ * Detects thenability per union constituent, so `number | Promise<number>` and `void | Promise<void>` collapse to `never`
+ * as well; a thenable hidden inside a union is exactly how an async callback slipped past the plain key-set check.
  *
  * Exported so transaction wrappers that forward a callback into `withStateLock` (e.g. `TaskStore.mutate`) can carry
  * the same constraint instead of narrowing the in-lock result to `unknown` and casting it back.
  */
-export type NotPromise<T> = "then" extends keyof T ? never : unknown;
+export type NotPromise<T> = true extends IsAny<T> ? unknown : true extends IsThenable<T> ? never : unknown;
 
 /** Default wait for `withFileLock`: compacting a lock takes only a few synchronous syscalls, so 5s is plenty and will not stall the main flow too long. */
 const FILE_LOCK_TIMEOUT_MS = 5_000;

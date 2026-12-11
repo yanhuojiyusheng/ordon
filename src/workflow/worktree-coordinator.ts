@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { ProjectBusyError } from "../project/lock.js";
+import { type NotPromise, ProjectBusyError } from "../project/lock.js";
 import { reportFile, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
@@ -519,7 +519,7 @@ export class WorktreeCoordinator {
 	withReusedWorktree<T>(
 		taskId: string,
 		expected: WorktreeRecord,
-		run: () => T,
+		run: () => T & NotPromise<T>,
 	): { ok: true; value: T } | { ok: false; reason: string; reasonZh: string } {
 		const lockPath = worktreeLockFile(expected.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: () => void;

@@ -10,7 +10,7 @@ import {
 	type GlobalConfigNotice,
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
+import { type NotPromise, ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, reportFile, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
@@ -512,7 +512,7 @@ export class StewardRuntime {
 			settleWorktree: (taskId, action, options) => rt.settleWorktree(taskId, action, options),
 			worktreeList: () => rt.worktreeList(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
-			withReusedWorktree: <T>(taskId: string, expected: WorktreeRecord, run: () => T) => rt.withReusedWorktree(taskId, expected, run),
+			withReusedWorktree: <T>(taskId: string, expected: WorktreeRecord, run: () => T & NotPromise<T>) => rt.withReusedWorktree<T>(taskId, expected, run),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
 			ensureDepartmentWorktree: (department, options) => rt.ensureDepartmentWorktree(department, options),
 			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
@@ -2898,8 +2898,8 @@ export class StewardRuntime {
 		return this.worktrees.worktreeOf(taskId);
 	}
 
-	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T): { ok: true; value: T } | { ok: false; reason: string } {
-		return this.worktrees.withReusedWorktree(taskId, expected, run);
+	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T & NotPromise<T>): { ok: true; value: T } | { ok: false; reason: string } {
+		return this.worktrees.withReusedWorktree<T>(taskId, expected, run);
 	}
 
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined {
