@@ -1,5 +1,5 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, type StewardPaths } from "../project/paths.js";
+import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, rosterStampRevision, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
@@ -457,7 +457,14 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	try {
 		text = readFileSync(paths.team, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyTeam(paths.projectRoot);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			const empty = emptyTeam(paths.projectRoot);
+			// A `/steward team clear` removes `team.json` but leaves a project-level version stamp: the empty roster continues
+			// from that watermark, so a session still holding the pre-wipe snapshot is *older* and `saveTeam()` merging it loses
+			// to the empty roster instead of writing the wiped members back (t-20261211064047).
+			empty.revision = rosterStampRevision(paths.projectRoot, paths.teamName);
+			return empty;
+		}
 		throw new TeamError(`cannot read team.json: ${(error as Error).message}`, paths.team);
 	}
 	let parsed: unknown;
@@ -468,6 +475,9 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	}
 	// Causes for skipped entries are passed back to the caller (an optional parameter: omitting it means you do not care, so existing call sites need no change).
 	const team = parseTeam(parsed, paths.team, warnings ?? []);
+	// Same watermark rule as the missing-file branch: a roster that is on disk never reports a revision older than the stamp,
+	// even if a stale writer managed to land it after the wipe.
+	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName));
 	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.steward`,
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
@@ -490,13 +500,15 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths): void {
 }
 
 /** Atomically write the merged roster. A whole hire batch may require committing on top of the current version. */
+// After a `/steward team clear`, the on-disk roster is missing but its version stamp survives: `loadTeam` reports that
+// watermark, so a snapshot taken before the wipe merges as the *older* side and can never resurrect the wiped members.
 export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurrent?: boolean } = {}): void {
 	withStateLock(paths, () => {
 		const disk = loadTeam(paths);
 		if (options.requireCurrent && (disk.revision ?? 0) !== (team.revision ?? 0)) {
 			throw new TeamError("the roster was just updated, retry", paths.team);
 		}
-		const next = mergeTeam(team, disk);
+		const next = mergeTeam(team, disk, { supersede: (team.revision ?? 0) < rosterStampRevision(paths.projectRoot, paths.teamName) });
 		writeJsonAtomic(paths.team, next);
 		Object.assign(team, next);
 	});
@@ -510,7 +522,7 @@ export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurr
  * (it silently stops working with an out-of-process lock). revision is incremented here so other processes/readers can see the file changed.
  */
 export function saveTeamNow(paths: StewardPaths, team: Team): void {
-	team.revision = Math.max(team.revision ?? 0, 0) + 1;
+	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName)) + 1;
 	alignDepartments(team);
 	writeJsonAtomic(paths.team, team);
 }
@@ -540,11 +552,13 @@ function mergeBossSessions(
 }
 
 /** The role and on-duty state of known identities are decided by the newest version; an old snapshot may contribute independently added members. */
-export function mergeTeam(memory: Team, disk: Team | undefined): Team {
+export function mergeTeam(memory: Team, disk: Team | undefined, options: { supersede?: boolean } = {}): Team {
 	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;
-	const stale = disk !== undefined && (memory.revision ?? 0) < (disk.revision ?? 0);
+	// `supersede`: the caller's snapshot predates a `/steward team clear` (its revision is below the project-level version
+	// stamp), so nothing of it may survive — including the union merge below that normally keeps independently added members.
+	const stale = disk !== undefined && (options.supersede === true || (memory.revision ?? 0) < (disk.revision ?? 0));
 	const current = stale ? disk : memory;
-	const older = stale ? memory : disk;
+	const older = stale ? (options.supersede === true ? undefined : memory) : disk;
 	// Null prototype: `{ ...obj }` spreads the null prototype back into `Object.prototype`,
 	// so `members["constructor"]` returns a function again (T-02z's problems came from these direct-access spots).
 	const members = bareRecord(current.members);
@@ -574,7 +588,9 @@ export function mergeTeam(memory: Team, disk: Team | undefined): Team {
 	}
 	const recalls = current.recalls?.filter((entry) => !members[entry.name] && !current.archived?.[entry.name]);
 	const departments = current.departments.map((dept) => ({ ...dept }));
-	for (const dept of stale ? memory.departments : []) {
+	// `supersede` also drops the memory-side departments: a pre-wipe snapshot may carry departments that no longer exist in
+	// the cleared roster, and union-merging them back would resurrect the department tree under an emptied member table.
+	for (const dept of stale && options.supersede !== true ? memory.departments : []) {
 		if (!current.dissolvedDep?.[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
 	}
 	const bestBossUsage =

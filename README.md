@@ -334,6 +334,7 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
 .pi/steward/
   config.json                     # optional: project-level shared config (global → project → team, three layers)
   active-team                     # pointer to the active team (default: default)
+  roster-version/<name>.json      # monotonic roster version stamp per team: survives `team clear` and blocks a pre-wipe session from writing its stale roster back (revision-only watermark, kept out of the team dir so `team.json` still disappears)
   tmp/                            # project-shared temp dir (temporary logs/verification artifacts; swept in the background on a 24h TTL and 200 MiB cap with live Steward lock protection, or emptied by hand with /steward clear)
   teams/<name>/                   # every team lives here (an unnamed default team is teams/default/)
     agents/                       # boss.md, role overrides <role>.md and per-member personas <name>.md (editable)

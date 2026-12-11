@@ -170,6 +170,59 @@ export function projectTmpDir(root: string): string {
 	return join(projectStewardRoot(root), "tmp");
 }
 
+/** Directory holding the per-team roster version stamps, at the project level (`.pi/steward/roster-version/`). */
+const ROSTER_VERSION_DIR = "roster-version";
+
+/**
+ * Path of the monotonic roster version stamp of a team: `{ "revision": n, "clearedAt": iso }`.
+ *
+ * It lives at the **project level** (next to `config.json`), never inside the team state directory, so `wipeStewardState` /
+ * `deleteTeamState` can remove the roster (`team.json`) without losing the version watermark: a session that took its roster
+ * snapshot before the wipe must never write that snapshot back (the stamp makes its revision older than an empty roster's).
+ */
+export function rosterStampFile(root: string, teamName?: string): string {
+	return join(projectStewardRoot(root), ROSTER_VERSION_DIR, `${normalizeTeamName(teamName)}.json`);
+}
+
+/** Read a JSON document's `revision` field as a sane non-negative number (anything else counts as 0). */
+function revisionOf(raw: unknown): number {
+	if (typeof raw !== "object" || raw === null) return 0;
+	const revision = (raw as { revision?: unknown }).revision;
+	return typeof revision === "number" && Number.isFinite(revision) && revision > 0 ? revision : 0;
+}
+
+/** Highest roster revision this team ever reached, as recorded by a wipe/delete; a missing or corrupt stamp reads as 0 and never throws. */
+export function rosterStampRevision(root: string, teamName?: string): number {
+	try {
+		return revisionOf(JSON.parse(readFileSync(rosterStampFile(root, teamName), "utf8")));
+	} catch {
+		return 0;
+	}
+}
+
+/** Highest revision written into any on-disk `team.json` of this team (tolerant: a missing or corrupt roster only contributes 0). */
+function rosterRevisionOnDisk(root: string, teamName: string): number {
+	let max = 0;
+	for (const dir of teamStateDirs(root, teamName)) {
+		try {
+			const revision = revisionOf(JSON.parse(readFileSync(join(dir, "team.json"), "utf8")));
+			if (revision > max) max = revision;
+		} catch {
+			// Missing or corrupt roster: the stamp only has to dominate revisions that are readable.
+		}
+	}
+	return max;
+}
+
+/** Publish the version stamp of `teamName`; called inside the state lock that removed the roster. */
+function writeRosterStamp(root: string, teamName: string, revision: number): void {
+	const file = rosterStampFile(root, teamName);
+	const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+	replaceFileAtomic(tmp, file, (tmpPath) => {
+		writeFileSync(tmpPath, `${JSON.stringify({ revision, clearedAt: new Date().toISOString() })}\n`, "utf8");
+	});
+}
+
 /** Project default active-team pointer file path (`.pi/steward/active-team`). */
 export function activeTeamFile(root: string): string {
 	return join(projectStewardRoot(root), ACTIVE_TEAM_FILE);
@@ -357,6 +410,9 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 	const resolved = resolveTeamName(root, teamName);
 	const paths = stewardPaths(root, resolved);
 	return withStateLock(paths, () => {
+		// Capture the version watermark before the roster disappears: the stamp must dominate every revision any live
+		// session may still be holding in memory, otherwise its `saveTeam()` would resurrect the wiped roster.
+		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`Accept or drop the pending worktrees first:\n${worktrees.join("\n")}`);
 		const removed: string[] = [];
@@ -367,10 +423,13 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 					rmSync(join(dir, entry), { recursive: true, force: true });
 				}
 			} else {
-				rmSync(dir, { recursive: true, force: true });
+					rmSync(dir, { recursive: true, force: true });
 			}
 			removed.push(dir);
 		}
+		// The team directory and `team.json` stay gone (existing contracts); only this project-level stamp remains, so
+		// `loadTeam()` continues the empty roster from a revision newer than anything a pre-wipe session holds.
+		writeRosterStamp(root, resolved, previousRevision + 1);
 		return { removed };
 	});
 }
@@ -380,6 +439,7 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 	const resolved = assertNamedTeam(teamName);
 	const paths = stewardPaths(root, resolved);
 	const removed = withStateLock(paths, () => {
+		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`Team "${resolved}" has pending worktrees — accept or drop them first:\n${worktrees.join("\n")}`);
 		const dirs: string[] = [];
@@ -391,6 +451,9 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		if (readActiveTeam(root) === resolved) {
 			writeActiveTeam(root, DEFAULT_TEAM);
 		}
+		// Same version watermark as `wipeStewardState`: the deleted team's roster may only come back empty, never from
+		// a session that still holds the pre-delete snapshot.
+		writeRosterStamp(root, resolved, previousRevision + 1);
 		return dirs;
 	});
 	// The lock directory (`paths.locks`) is kept as a whole and neither read nor deleted here: the lifecycle of the
