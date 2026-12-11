@@ -26,6 +26,13 @@ const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
+/**
+ * Upper bound for the timeline append's lock wait. `pushMessage` runs on the TUI main thread, and the wait is a synchronous
+ * SQLite busy-wait, so the 5s default (`withFileLock`) froze the whole UI whenever another process held the lock during
+ * startup compaction. A real compaction holds it only for a few synchronous syscalls, so 200ms already absorbs every transient
+ * collision; an append that cannot get in by then takes the existing lockless fallback instead of stalling the main loop.
+ */
+const TIMELINE_APPEND_LOCK_TIMEOUT_MS = 200;
 /** Allowlist of non-shell tools whose argument summary may safely be restored during history replay (strict M13: bash/codemode and the like never restore historical arguments). */
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"create_task",
@@ -522,12 +529,18 @@ export class ViewFeed {
 				const line = `${JSON.stringify(msg)}\n`;
 				// Appends and startup compaction share one `<timeline>.lock`: while compaction holds it, this side waits for it to let go,
 				// so lines never land in the old inode that rename is about to replace (the 6th hardening round measured 7 of 16 lines lost across 8 concurrent writers).
-				// If the lock cannot be acquired (which should not happen: compaction holds it only for a few synchronous syscalls), write directly — better a tiny window risk
-				// than silently dropping the line.
+				// The wait is bounded by `TIMELINE_APPEND_LOCK_TIMEOUT_MS` (not `withFileLock`'s 5s default): this runs on the TUI main thread,
+				// where a multi-second synchronous wait freezes the whole view. A real compaction keeps the lock for a few syscalls only, so the
+				// short bound still covers it; anything longer means the lock is stuck (or a foreign holder), and writing directly is better
+				// than blocking the main loop - a tiny window risk beats a frozen UI and a silently dropped line.
 				try {
-					withFileLock(`${file}.lock`, () => {
-						appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
-					});
+					withFileLock(
+						`${file}.lock`,
+						() => {
+							appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
+						},
+						{ timeoutMs: TIMELINE_APPEND_LOCK_TIMEOUT_MS },
+					);
 				} catch {
 					appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
 				}

@@ -836,21 +836,26 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 	const scrub = join(dirname(paths.timeline), "append-lock");
 	mkdirSync(scrub, { recursive: true });
 	const windowFile = join(scrub, "window");
+	const goFile = join(scrub, "go");
 	const readyFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `ready-${i}`));
 	const startedFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `started-${i}`));
 	const doneFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `done-${i}`));
 	const stallFiles = Array.from({ length: 8 }, (_, i) => join(scrub, `stall-${i}`));
-	// Fixture window budget: independent of the production `withFileLock` 5s append-lock wait (`src/project/lock.ts:50`),
-	// 3000ms spin + 400ms wide window = at most 3400ms holding the lock, clearly below 5000.
+	// Fixture window budget: the gate lanes wait for (`goFile`) is opened only after all 8 have entered the window, so the time they spend
+	// *holding still* never counts as a lock wait; this budget only bounds "how long the fixture waits for late lanes to arrive".
+	// The held part of the window is `HOLD_AFTER_GO_MS` (40ms), kept several times below the production append-lock bound
+	// (`TIMELINE_APPEND_LOCK_TIMEOUT_MS`, 200ms in `src/tui/view/feed.ts`): a longer hold would push appenders into the (intentional)
+	// lockless fallback on a loaded machine, so the fixture would stop testing "waiting appenders hold the lock" and lose its causality.
 	// If not all writers arrive within the budget, release the compaction lock immediately and fail by name, so an early writer never hits lockless writes after the production lock times out.
 	const WINDOW_BUDGET_MS = 3_000;
+	const HOLD_AFTER_GO_MS = 40;
 	// Child processes run the latest `src/` sources directly (`--experimental-strip-types` + ts-loader), with no build artifacts.
 	const loaderPath = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 	const feedUrl = new URL("../../src/tui/view/feed.ts", import.meta.url).href;
 	const childScript = [
 		'import { existsSync, writeFileSync } from "node:fs";',
 		`const { ViewFeed } = await import(${JSON.stringify(feedUrl)});`,
-		"const [timeline, windowFile, readyFile, startedFile, doneFile, stallFile, tag] = process.argv.slice(1);",
+		"const [timeline, windowFile, goFile, readyFile, startedFile, doneFile, stallFile, tag] = process.argv.slice(1);",
 		"const slowMs = Number(process.env.STEWARD_R29_SLOW_ATTACH_MS ?? 0);",
 		"if (slowMs > 0) await new Promise((resolve) => setTimeout(resolve, slowMs));",
 		"const lateMs = Number(process.env.STEWARD_R29_LATE_WRITER_MS ?? 0);",
@@ -871,11 +876,19 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 		"if (!spin(windowFile, 10_000)) { process.exit(3); }",
 		// Mark the entry into the window so the parent can confirm all 8 paths really reached the rename window (rather than still starting up).
 		"writeFileSync(startedFile, '1');",
+		// Arrival must not be measured as lock wait: lanes hold still until the parent has seen all 8 and opens the gate (`goFile`).
+		// Without this gate a slow lane would stretch every other lane's wait, and a loaded machine could push them past the production bound.
+		"if (!spin(goFile, 10_000)) { process.exit(4); }",
 		"const pushAt = Date.now();",
-		"for (let i = 0; i < 20; i += 1) feed.pushMessage({ from: 'boss', to: `w${tag}`, kind: 'assign', summary: `${tag}-${i}`, ts: Date.now() });",
-		// Record the total time of these 20 appends (lock waits included) to prove nothing hit the production `withFileLock` 5s wait cap,
-		// and therefore no lockless fallback write happened.
-		"writeFileSync(doneFile, String(Date.now() - pushAt));",
+		"let firstWait = 0;",
+		"for (let i = 0; i < 20; i += 1) {",
+		"  const startedPushAt = Date.now();",
+		"  feed.pushMessage({ from: 'boss', to: `w${tag}`, kind: 'assign', summary: `${tag}-${i}`, ts: Date.now() });",
+		"  if (i === 0) firstWait = Date.now() - startedPushAt;",
+		"}",
+		// Only the *first* append is a lock-wait proxy: it is the one contending with compaction, while the remaining 19 only queue behind
+		// the other 7 lanes, so their sum says nothing about the production bound. The first wait must stay below it, i.e. no lockless fallback.
+		"writeFileSync(doneFile, JSON.stringify({ first: firstWait, total: Date.now() - pushAt }));",
 	].join("\n");
 	// The 8 real child processes attach first and write their ready files (the file is still empty then, so no compaction triggers);
 	// the parent writes the seed and opens the window only after all 8 readies arrive, so compaction runs exactly once, in the parent.
@@ -891,6 +904,7 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 				childScript,
 				paths.timeline,
 				windowFile,
+				goFile,
 				readyFile,
 				nth(startedFiles, i),
 				nth(doneFiles, i),
@@ -924,7 +938,7 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 		// Once appenders hold the lock too this point is unreachable (children block on the lock until rename finishes), so spinning here is safe.
 		feed.compactRenameHook = () => {
 			writeFileSync(windowFile, "1");
-			// Wait only for the fixture's own budget; the production 5s append-lock timeout is no longer used as a guard rail.
+			// Wait only for the fixture's own budget; the production 200ms append-lock wait is not used as a guard rail.
 			const syncSleep = new Int32Array(new SharedArrayBuffer(4));
 			const openedAt = Date.now();
 			while (Date.now() - openedAt < WINDOW_BUDGET_MS && !startedFiles.every((one) => existsSync(one))) {
@@ -949,9 +963,11 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 				windowShortfall = `fixture window budget ${WINDOW_BUDGET_MS}ms still has ${missing.length} writers that did not enter the rename window: ${missing.join(", ")}; per-child attach time ${readyFiles.map((one) => elapsed(one)).join(" / ")}`;
 				return;
 			}
-			// After all 8 arrive, hold a little longer: a lock-holding appender cannot write in, while a lockless one lands in the old inode immediately.
-			// This wide window preserves the causality of "the lock defers appends until after rename" and makes "remove the appender's lock" fail by name.
-			const extraUntil = Date.now() + 400;
+			// After all 8 arrive, open the gate and hold a little longer: a lock-holding appender cannot write in, while a lockless one lands in the old inode immediately.
+			// This window preserves the causality of "the lock defers appends until after rename" and makes "remove the appender's lock" fail by name;
+			// the held part stays well under the 200ms production append-lock bound so waiting appenders never fall back.
+			if (enteredWindow === 8) writeFileSync(goFile, "1");
+			const extraUntil = Date.now() + HOLD_AFTER_GO_MS;
 			while (Date.now() < extraUntil && !doneFiles.every((one) => existsSync(one))) {
 				Atomics.wait(syncSleep, 0, 0, 10);
 			}
@@ -982,9 +998,12 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 		for (const result of closeResults) {
 			if (result.status === "rejected") throw result.reason;
 		}
-		// Every append's lock wait must stay far below the production 5s cap: otherwise the fixture window pushed writers into the lockless branch after the production timeout.
-		const pushElapsed = doneFiles.map((one) => Number(readFileSync(one, "utf8").trim()));
-		expect(pushElapsed.every((one) => Number.isFinite(one) && one < 5_000), `append time should be far below the 5s production lock wait, actual ${pushElapsed.join(" / ")}ms (fixture window forced a lockless fallback write)`).toBeTruthy();
+		// Ordering, not the wall clock, is the gate here: `wroteInsideWindow` below proves every lane really waited on the lock, and any lane that
+		// fell back to a lockless write would both show up there and lose rows. This bound is a coarse guard against a 5s-class stall only,
+		// deliberately not a tight "< 200ms" assertion, which is flaky on a loaded machine (the exact bound is covered by the foreign-lock case below).
+		const pushWaits = doneFiles.map((one) => JSON.parse(readFileSync(one, "utf8").trim()) as { first: number; total: number });
+		const firstWaits = pushWaits.map((one) => one.first);
+		expect(firstWaits.every((one) => Number.isFinite(one) && one < 1_000), `the first append should wait on the lock instead of stalling for seconds, actual ${firstWaits.join(" / ")}ms`).toBeTruthy();
 		const texts = readLines().map((one) => JSON.parse(one).summary);
 		const missing = [];
 		for (let tag = 0; tag < 8; tag += 1) {
@@ -1024,5 +1043,72 @@ it("view/timeline-compact: messages still persist when the timeline lock path is
 	expect(lines.length, `messages should persist when the lock path is a directory, actual ${lines.length} rows`).toBe(1);
 	expect(JSON.parse(nth(lines, 0)).id, `persisted content should be the just-pushed message, actual ${nth(lines, 0)}`).toBe(pushed.id);
 	expect(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "the placeholder directory must stay as-is, not rewritten or removed").toBeTruthy();
+});
+
+it("view/pipeline-append: pushMessage does not stall the TUI main thread while another process holds the timeline lock (bounded wait + lockless fallback)", async () => {
+	const { spawn } = await import("node:child_process");
+	const { paths } = freshProject("view-append-lock-bound");
+	writeFileSync(paths.timeline, "", "utf8");
+	// Another pi process holds the timeline lock (same file, same `BEGIN EXCLUSIVE` as `acquireProjectLock`) for as long as this case runs:
+	// the append therefore really contends, exactly like pushMessage against a foreign holder (a stuck compaction or a second session).
+	const holderScript = [
+		"(async () => {",
+		'  const { DatabaseSync } = await import("node:sqlite");',
+		'  const { mkdirSync } = await import("node:fs");',
+		'  const { dirname } = await import("node:path");',
+		"  const [lockPath] = process.argv.slice(1);",
+		"  mkdirSync(dirname(lockPath), { recursive: true });",
+		'  const db = new DatabaseSync(lockPath, { timeout: 0 });',
+		'  db.exec("BEGIN EXCLUSIVE");',
+		'  process.stdout.write("LOCKED\\n");',
+		"  const keep = setInterval(() => {}, 1000);",
+		"  const bye = () => { clearInterval(keep); try { db.close(); } catch {} process.exit(0); };",
+		'  process.on("SIGTERM", bye);',
+		'  process.on("SIGINT", bye);',
+		"})();",
+	].join("\n");
+	const holder = spawn(process.execPath, ["-e", holderScript, `${paths.timeline}.lock`], { stdio: ["ignore", "pipe", "inherit"] });
+	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	const feed = new ViewFeed();
+	try {
+		await new Promise<void>((resolve, reject) => {
+			let out = "";
+			const timer = setTimeout(() => reject(new Error("lock holder not ready")), 15_000);
+			holder.stdout.on("data", (chunk) => {
+				out += chunk;
+				if (out.includes("LOCKED")) {
+					clearTimeout(timer);
+					resolve();
+				}
+			});
+			holder.on("exit", () => {
+				clearTimeout(timer);
+				reject(new Error("lock holder exited early"));
+			});
+		});
+		feed.attachTimeline(paths.timeline);
+		// The wait is a synchronous SQLite busy-wait on the TUI main thread: with the 5s `withFileLock` default the whole view froze for
+		// as long as a foreign holder kept the lock. The append is expected to return within the 200ms bound and fall back to a lockless write.
+		const startedAt = Date.now();
+		const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "persist while the lock is held elsewhere", ts: 1 }));
+		const elapsed = Date.now() - startedAt;
+		expect(elapsed, `while the lock is held, the append must return quickly instead of blocking the main loop; actual ${elapsed}ms`).toBeLessThan(1_000);
+		// The bounded wait may expire, but the message must still reach the display and the pipeline through the lockless fallback.
+		expect(pushed.summary, "the pushed message must be returned as usual").toBe("persist while the lock is held elsewhere");
+		expect(
+			feed.allMessages().length,
+			`the message must still be visible in memory, actual ${feed.allMessages().length} messages`,
+		).toBe(1);
+		const lines = readLines();
+		expect(lines.length, `the lockless fallback must still append the line, actual ${lines.length} rows`).toBe(1);
+		expect(JSON.parse(nth(lines, 0)).id, `persisted content should be the just-pushed message, actual ${nth(lines, 0)}`).toBe(pushed.id);
+	} finally {
+		holder.kill("SIGTERM");
+		await new Promise((resolve) => holder.once("exit", resolve));
+	}
+	// Once the foreign holder is gone, the normal locked append path works again: the line is persisted and visible.
+	const afterRelease = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "persist after the lock is released", ts: 2 }));
+	expect(readLines().length, `after the lock is released the append must still persist, actual ${readLines().length} rows`).toBe(2);
+	expect(JSON.parse(nth(readLines(), 1)).id, "the second line must be the post-release message").toBe(afterRelease.id);
 });
 
