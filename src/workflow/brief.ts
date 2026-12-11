@@ -155,8 +155,10 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
  * Contract-section start markers: new-format field lines and old-format section markers (the Chinese contract marker /
  * `[Task brief]` / `<steward-map>`). A leading newline is required, so line 0 always counts as body — the goal always
  * keeps at least one line; otherwise `update_task` would eat the whole body as contract.
+ * Exported because the fact summary (`facts.ts` normalizeGoal) must cut the goal at exactly the same marker; a copied
+ * literal would drift as soon as this format changes.
  */
-const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
+export const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
 
 /**
  * Rework-section marker: the injection block (`inject.ts`), `getTaskText` details (`runtime-tasks.ts`) and member-on-disk

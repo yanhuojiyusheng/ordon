@@ -56,6 +56,13 @@ export interface FreshBlock {
 	taskScopeBase?: string;
 	taskScopeEntries?: Readonly<Record<string, string>>;
 	/**
+	 * Fingerprint of the project-notes fragment that actually reaches the rendered `[NOTES]` budget. With task notes
+	 * present the visible project notes only live inside `scope`'s `combinedNotesSig`, so `isPureTaskDrain` must compare
+	 * this separately: an edit inside the rendered fragment re-anchors at once, while an edit beyond the 800-char cut-off
+	 * (empty fragment on both sides) still qualifies as a pure task drain.
+	 */
+	notesSig?: string;
+	/**
 	 * The block carries a one-off reminder (the model must see it "this round"). The block is frozen within a run,
 	 * so such a reminder cannot work by rewriting text — it can only re-anchor once.
 	 */
@@ -94,6 +101,7 @@ interface Retained {
 	lazyScope: string;
 	taskScopeBase?: string;
 	taskScopeEntries?: Readonly<Record<string, string>>;
+	notesSig?: string;
 	/** Whether there is a not-yet-refreshed slow change (`lazyScope` drift, a pure task drain, or a silent `PROMPT_DROP` downgrade marker). */
 	lazyDirty: boolean;
 	/** The dirty marker caused by a silent `PROMPT_DROP` (not cleared automatically when `lazyScope` returns to its old value). */
@@ -425,6 +433,7 @@ export class LiveContext {
 				session.retained.taskScopeBase !== undefined &&
 				fresh.taskScopeBase !== undefined &&
 				session.retained.taskScopeBase === fresh.taskScopeBase &&
+				(session.retained.notesSig ?? "") === (fresh.notesSig ?? "") &&
 				session.retained.taskScopeEntries !== undefined &&
 				fresh.taskScopeEntries !== undefined &&
 				Object.entries(fresh.taskScopeEntries).every(
@@ -538,6 +547,7 @@ export class LiveContext {
 				lazyScope: nextLazyScope,
 				...(fresh.taskScopeBase !== undefined ? { taskScopeBase: fresh.taskScopeBase } : {}),
 				...(fresh.taskScopeEntries !== undefined ? { taskScopeEntries: { ...fresh.taskScopeEntries } } : {}),
+				...(fresh.notesSig !== undefined ? { notesSig: fresh.notesSig } : {}),
 				lazyDirty: false,
 				dropDirty: false,
 				dirtyTurns: 0,

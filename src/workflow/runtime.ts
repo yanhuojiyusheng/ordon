@@ -2729,6 +2729,7 @@ export class StewardRuntime {
 			// // A pure task-drain fingerprint must be passed through verbatim: downstream `attachMemberCwdBlock` / `isPureTaskDrain` rely on these two fields to decide in-place cache preservation.
 			...(built.taskScopeBase !== undefined ? { taskScopeBase: built.taskScopeBase } : {}),
 			...(built.taskScopeEntries !== undefined ? { taskScopeEntries: built.taskScopeEntries } : {}),
+			...(built.notesSig !== undefined ? { notesSig: built.notesSig } : {}),
 			...(built.reanchor ? { reanchor: true } : {}),
 		};
 	}

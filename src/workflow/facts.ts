@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { BRIEF_TAIL_START_RE } from "./brief.js";
 import { clipText, summarizeReceipt } from "./report.js";
 
 /** Shared fact of a single completed task, automatically provided as reference to members doing parallel or later work. */
@@ -26,7 +27,7 @@ const GOAL_MAX_CHARS = 72;
 const FACT_SUMMARY_MAX_CHARS = 280;
 
 function normalizeGoal(taskText: string): string {
-	const beforeContract = taskText.split(/\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/)[0] ?? taskText;
+	const beforeContract = taskText.split(BRIEF_TAIL_START_RE)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
 	if (!flat) return "(no goal provided)";
 	return flat.length <= GOAL_MAX_CHARS ? flat : clipText(flat, GOAL_MAX_CHARS);

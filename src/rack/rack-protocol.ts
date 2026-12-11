@@ -204,6 +204,8 @@ export interface MemberContextBlock {
 	lazyScope?: string;
 	taskScopeBase?: string;
 	taskScopeEntries?: Record<string, string>;
+	/** Visible project-notes fragment inside the `[NOTES]` budget (see `StewardState.notesSig`). */
+	notesSig?: string;
 	reanchor?: boolean;
 }
 

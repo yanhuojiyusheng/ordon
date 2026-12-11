@@ -85,6 +85,13 @@ export interface StewardState {
 	lazyScope?: string;
 	taskScopeBase?: string;
 	taskScopeEntries?: Record<string, string>;
+	/**
+  * Fingerprint of the project-notes fragment that actually reaches the rendered `[NOTES]` budget (empty when task
+  * notes alone already fill it). `taskScopeBase` cannot carry this: with task notes present the project-notes part only
+  * lives inside `combinedNotesSig` (which rides in `scope`), so `retention.ts` `isPureTaskDrain` would mistake a visible
+  * project-notes edit for a `report(done)` task drain and keep the stale `[NOTES]` for up to 33 rounds.
+  */
+	notesSig?: string;
 	reanchor?: boolean;
 }
 
@@ -504,7 +511,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 /**
  * Injection fingerprint rule: fingerprint only the part that is actually rendered into the block.
  *
- * `scope`/`lazyScope` re-anchor immediately on any drift, while the block itself only renders the truncated first characters (goal 300 / board 600 /
+ * `scope`/`lazyScope` re-anchor immediately on any drift, while the block itself only renders the truncated first characters (goal 300 / board 800 /
  * task body 1200 / notes 800). Fingerprinting the untruncated full text would make changes beyond the cut-off look like a "strong-consistency change"
  * and re-anchor - even though not a byte in the block changed (not even the "N characters total" hint), wasting a prefix cache for nothing.
  * The truncated visible text plus the total count in the truncation hint are "what can be seen in the block", so the fingerprint follows only those two.
@@ -902,8 +909,19 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	} else if (projectNotes) {
 		combinedNotes = projectNotes;
 	}
-	if (combinedNotes) {
-		const cut = truncateLines(combinedNotes, MEMBER_NOTES_MAX_CHARS);
+	// Prefix that the task sections (plus the `Project notes:` header) occupy inside `combinedNotes`; everything after it
+	// is the project-notes text that the 800-char budget can still show.
+	const notesPrefix = taskNoteSections.length > 0 && projectNotes
+		? `${taskNoteSections.join("\n\n")}\n\nProject notes:\n`
+		: taskNoteSections.join("\n\n");
+	const notesCut = combinedNotes ? truncateLines(combinedNotes, MEMBER_NOTES_MAX_CHARS) : undefined;
+	// Visible project-notes fragment: empty when task notes already fill the budget; otherwise the part of the rendered
+	// (already truncated) notes that lies past the task prefix. Hashing it without any total count keeps changes beyond the
+	// cut-off invisible, while any edit inside the rendered fragment moves the fingerprint.
+	const visibleProjectNotes = notesCut && notesCut.text.length > notesPrefix.length ? notesCut.text.slice(notesPrefix.length) : "";
+	const notesSig = visibleProjectNotes ? shortHash(visibleProjectNotes) : "";
+	if (notesCut) {
+		const cut = notesCut;
 		let hint = "";
 		if (cut.truncated) {
 			if (taskNoteSections.length > 0 && projectNotes) {
@@ -946,12 +964,16 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		? renderedSignature(superiorBoard, BOARD_MAX_CHARS)
 		: renderedSignature(board, BOARD_MAX_CHARS);
 	const lazyOwnBoardSig = isHead ? renderedSignature(board, MANAGER_OWN_BOARD_MAX_CHARS) : "";
+	// Project [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
+	// With task notes present the block renders the truncated `combinedNotes` (task sections first), so the project-notes part
+	// is already covered by `combinedNotesSig`. Fingerprinting it separately would re-anchor on project-notes changes beyond
+	// the 800-char cut-off even though not a single rendered character changed (the full-notes task case).
+	const projectNotesSig = taskNoteSections.length > 0 ? "" : visibleBodySignature(projectNotes, MEMBER_NOTES_MAX_CHARS);
 	const taskScopeBase = [
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
-  // Project [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
-		visibleBodySignature(projectNotes, MEMBER_NOTES_MAX_CHARS),
+		projectNotesSig,
 		strongBoardSig,
 	].join("|");
 	const taskScopeEntries: Record<string, string> = {};
@@ -988,6 +1010,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lazyScope,
 		taskScopeBase,
 		taskScopeEntries,
+		...(notesSig ? { notesSig } : {}),
 		...(input.reanchor ? { reanchor: true } : {}),
 	};
 }

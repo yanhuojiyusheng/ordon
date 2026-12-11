@@ -415,6 +415,7 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 		...(typeof rec.lazyScope === "string" ? { lazyScope: rec.lazyScope } : {}),
 		...(typeof rec.taskScopeBase === "string" ? { taskScopeBase: rec.taskScopeBase } : {}),
 		...(taskScopeEntries !== undefined ? { taskScopeEntries } : {}),
+		...(typeof rec.notesSig === "string" ? { notesSig: rec.notesSig } : {}),
 		...(rec.reanchor === true ? { reanchor: true } : {}),
 	};
 }
@@ -456,6 +457,7 @@ function createMemberContextExtension(
 					...(rawFresh.lazyScope !== undefined ? { lazyScope: rawFresh.lazyScope } : {}),
 					...(rawFresh.taskScopeBase !== undefined ? { taskScopeBase: rawFresh.taskScopeBase } : {}),
 					...(rawFresh.taskScopeEntries !== undefined ? { taskScopeEntries: rawFresh.taskScopeEntries } : {}),
+					...(rawFresh.notesSig !== undefined ? { notesSig: rawFresh.notesSig } : {}),
 				});
 			}
 			return { messages: messages as typeof event.messages };
