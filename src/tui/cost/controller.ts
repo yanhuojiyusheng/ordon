@@ -15,7 +15,8 @@ import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, turnRecordKe
 import { bi, renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
 
-const LIVE_THROTTLE_MS = 250;
+/** Live refresh coalescing floor: streaming members notify far more often than the eye can read; a ≥1s floor keeps the disk/lock work at ~1/s while opening the window and pressing `r` still read immediately (they bypass this timer). */
+const LIVE_THROTTLE_MS = 1000;
 const ERROR_RETRY_INITIAL_MS = 500; // first auto-retry delay after a failed read
 const ERROR_RETRY_MAX_MS = 2000; // retry interval cap while the failure persists (rate-limited, so we never busy-loop on disk)
 

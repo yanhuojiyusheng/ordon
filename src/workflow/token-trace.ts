@@ -571,6 +571,14 @@ const TRACE_FILE_CACHE_MAX_ENTRIES = 32;
 const TRACE_FILE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 let traceFileCacheBytes = 0;
 
+/** Cumulative parse-cache counters: a regression test (and live diagnosis) can tell a real cache hit from a coincidental re-read. */
+const traceCacheCounters = { hits: 0, misses: 0, lockSkips: 0 };
+
+/** Snapshot of the cumulative parse-cache counters (`lockSkips` = a fully fresh two-file snapshot was served without acquiring the trace lock). */
+export function tokenTraceCacheStats(): { hits: number; misses: number; lockSkips: number } {
+	return { ...traceCacheCounters };
+}
+
 /** File fingerprint: `ino:mtimeMs:ctimeMs:size`; a failing stat returns `undefined` (equivalent to the old implementation's "cannot read"). */
 function traceFingerprint(filePath: string): { key: string; size: number } | undefined {
 	try {
@@ -660,13 +668,19 @@ function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
 	}
 	const cached = traceFileCache.get(cacheKey);
 	if (cached && cached.key === before.key) {
+		traceCacheCounters.hits += 1;
 		// Push one by one (not `out.push(...cached.records)`): with hundreds of thousands of records the spread hits V8's argument limit and throws RangeError.
 		// This still hands out the same objects inside the cache entry; deep-copy isolation happens at the single exit of `readTokenTrace`.
 		for (const r of cached.records) out.push(r);
 		return;
 	}
+	traceCacheCounters.misses += 1;
 	forgetTraceFile(cacheKey);
-	if (before.size === 0) return;
+	if (before.size === 0) {
+		// Cache an empty file too: the 250ms/1s refresh path must not keep hitting the disk for a rotation window with no records.
+		rememberTraceFile(cacheKey, { key: before.key, bytes: 0, records: [] });
+		return;
+	}
 	let buffer: Buffer;
 	try {
 		buffer = readFileSync(filePath);
@@ -699,14 +713,50 @@ function readTraceGeneration(filePath: string, rotatedPath: string, includeRotat
 }
 
 /**
+ * Serve a fully cached snapshot without acquiring the trace lock when both involved files still match their cached fingerprints.
+ *
+ * The lock exists to keep `.1` and the main file from two different rotation generations; if neither file changed since the
+ * cached read, the cached pair is exactly that same-generation snapshot, so skipping the lock is observationally equivalent.
+ * Only cache entries are read here (never a stale file): any missing/stale required file returns `undefined` and the normal
+ * locked path runs. A writer that rotates after the check can only make the returned (pre-rotation) pair stale, never mixed.
+ */
+function traceFreshCache(filePath: string): TokenTraceRecord[] | undefined {
+	const fp = traceFingerprint(filePath);
+	if (!fp) return undefined;
+	const cached = traceFileCache.get(resolve(filePath));
+	if (!cached || cached.key !== fp.key) return undefined;
+	traceCacheCounters.hits += 1;
+	return cached.records;
+}
+
+/** Both files that the snapshot would merge must be fingerprint-fresh; otherwise `undefined` hands control to the locked path. */
+function readFreshSnapshot(filePath: string, rotatedPath: string, includeRotated: boolean): TokenTraceRecord[] | undefined {
+	const out: TokenTraceRecord[] = [];
+	const rotatedExists = includeRotated && existsSync(rotatedPath);
+	const mainExists = existsSync(filePath);
+	if (!mainExists && !rotatedExists) return [];
+	if (rotatedExists) {
+		const records = traceFreshCache(rotatedPath);
+		if (!records) return undefined;
+		for (const r of records) out.push(r);
+	}
+	if (mainExists) {
+		const records = traceFreshCache(filePath);
+		if (!records) return undefined;
+		for (const r of records) out.push(r);
+	}
+	return out;
+}
+
+/**
  * Read persisted turn-level trace records (by default merging the `.1` rotation backup and returning them in time order).
  *
  * Performance: `/steward cost` calls this on every frame refresh, and the original implementation re-read and re-parsed
  * the whole history (possibly 4~22MB) each time. Now each file caches its parse result keyed by identity+version
  * fingerprint via `readTraceFile`, doing a single stat while the fingerprint is unchanged; any change (append, in-place
  * rewrite of the same inode, rotation changing the inode) triggers a full re-read and re-parse, never incremental splicing.
- * External semantics are unchanged: return value, order, `limit` cutting, and the lock/degraded paths all match the old
- * implementation.
+ * External semantics are unchanged: return value, order, `limit` cutting, and the lock/degraded paths keep their old
+ * semantics; a fully fingerprint-fresh pair is served straight from the cache without taking the trace lock.
  */
 export function readTokenTrace(
 	paths: Pick<StewardPaths, "tokenTrace">,
@@ -723,22 +773,27 @@ export function readTokenTrace(
 		readTraceFile(file, out);
 		return out;
 	};
-	// Read under the same lock as rotation/append: `.1` and the main file must come from the same instant snapshot, or
-	// pre- and post-rotation streams would be spliced into a mixed result with missing records. Lock unavailability falls
-	// into two kinds with different degraded semantics:
-	// - the lock file cannot be created/written (read-only history, insufficient permissions): such a directory has no
-	//   concurrent writer, so reading the whole range without a lock is safe;
-	// - the lock is busy past budget (a process is rotating/appending): read only the most recent generation, never splice
-	//   two generations without a lock.
-	let out: TokenTraceRecord[] | undefined;
-	try {
-		out = tryTraceLock(file, opts, collect, () => {
-			traceLockTimeouts.read += 1;
-		});
-	} catch {
-		out = collect();
+	// Fast path first: a fully cached same-generation pair needs neither the lock nor a re-read (the dominant `/steward cost` refresh case).
+	let out: TokenTraceRecord[] | undefined = readFreshSnapshot(file, rotated, includeRotated);
+	if (out) {
+		traceCacheCounters.lockSkips += 1;
+	} else {
+		// Read under the same lock as rotation/append: `.1` and the main file must come from the same instant snapshot, or
+		// pre- and post-rotation streams would be spliced into a mixed result with missing records. Lock unavailability falls
+		// into two kinds with different degraded semantics:
+		// - the lock file cannot be created/written (read-only history, insufficient permissions): such a directory has no
+		//   concurrent writer, so reading the whole range without a lock is safe;
+		// - the lock is busy past budget (a process is rotating/appending): read only the most recent generation, never splice
+		//   two generations without a lock.
+		try {
+			out = tryTraceLock(file, opts, collect, () => {
+				traceLockTimeouts.read += 1;
+			});
+		} catch {
+			out = collect();
+		}
+		out ??= readTraceGeneration(file, rotated, includeRotated);
 	}
-	out ??= readTraceGeneration(file, rotated, includeRotated);
 	// The only isolation exit: fix the selected generation and `limit` first, then deep-copy every delivered record (loop one
 	// by one, never spread). Objects inside cache entries never reach the caller, and any rewrite (including repeat reads
 	// across generations with a limit) never writes back into the cache.

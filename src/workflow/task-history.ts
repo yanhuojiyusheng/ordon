@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
@@ -82,6 +82,80 @@ function clipHistory(value: string, maxChars: number): string {
 
 function isValidOutcome(value: unknown): value is TaskHistoryOutcome {
 	return value === "done" || value === "cancelled" || value === "stopped";
+}
+
+/**
+ * Parse-cache entry for one history file: identity+version fingerprint plus the parsed records.
+ *
+ * `/steward cost` (via `runtime.taskHistory()`) calls this on every refresh; the original implementation re-read and re-parsed
+ * the whole ~1.2MB file each time. The fingerprint is `ino + mtimeMs + ctimeMs + size`, so an append (size), an in-place
+ * rewrite of the same inode (mtime/ctime) and an atomic replacement/compaction (inode) all invalidate the entry; an external
+ * test or editor rewriting the file is visible on the very next read.
+ */
+interface HistoryFileCache {
+	key: string;
+	/** The file's byte count when cached, used for resident-byte accounting. */
+	bytes: number;
+	records: TaskHistoryRecord[];
+}
+
+/** Keyed by absolute path: different teams/custom paths stay independent, and switching paths cannot get crossed. */
+const historyFileCache = new Map<string, HistoryFileCache>();
+const HISTORY_FILE_CACHE_MAX_ENTRIES = 16;
+/** Resident-byte ceiling: a few teams holding their legacy+current history fit comfortably. */
+const HISTORY_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+let historyFileCacheBytes = 0;
+
+/** Cumulative cache counters (available for alerts and test assertions). */
+const historyCacheCounters = { hits: 0, misses: 0 };
+
+/** Snapshot of the cumulative history parse-cache counters. */
+export function taskHistoryCacheStats(): { hits: number; misses: number } {
+	return { ...historyCacheCounters };
+}
+
+/** File fingerprint: `ino:mtimeMs:ctimeMs:size`; a failing stat returns `undefined` (same as "cannot read"). */
+function historyFingerprint(filePath: string): { key: string; size: number } | undefined {
+	try {
+		const stat = statSync(filePath);
+		return { key: `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`, size: stat.size };
+	} catch {
+		return undefined;
+	}
+}
+
+function forgetHistoryFile(filePath: string): void {
+	const entry = historyFileCache.get(filePath);
+	if (!entry) return;
+	historyFileCache.delete(filePath);
+	historyFileCacheBytes -= entry.bytes;
+}
+
+function rememberHistoryFile(filePath: string, entry: HistoryFileCache): void {
+	forgetHistoryFile(filePath);
+	historyFileCache.set(filePath, entry);
+	historyFileCacheBytes += entry.bytes;
+	while (historyFileCache.size > HISTORY_FILE_CACHE_MAX_ENTRIES || historyFileCacheBytes > HISTORY_FILE_CACHE_MAX_BYTES) {
+		const oldest = historyFileCache.keys().next();
+		if (oldest.done) break;
+		forgetHistoryFile(oldest.value);
+	}
+}
+
+/** Copy the flat records out of the cache entry: callers never receive the cached objects themselves, so mutations cannot dirty a later hit. */
+function cloneHistoryRecords(records: readonly TaskHistoryRecord[]): TaskHistoryRecord[] {
+	const out: TaskHistoryRecord[] = [];
+	for (const r of records) out.push({ ...r });
+	return out;
+}
+
+function parseHistoryText(raw: string): TaskHistoryRecord[] {
+	const out: TaskHistoryRecord[] = [];
+	for (const line of raw.split(/\r?\n/)) {
+		const parsed = parseHistoryLine(line);
+		if (parsed) out.push(parsed);
+	}
+	return out;
 }
 
 function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
@@ -354,20 +428,44 @@ function compactTaskHistoryLocked(paths: StewardPaths): void {
  * - the default lenient mode serves display paths and falls back to an empty array on read failure without disturbing the TUI.
  */
 function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] {
-	if (!existsSync(filePath)) return [];
-	let raw = "";
+	const cacheKey = resolve(filePath);
+	let before: ReturnType<typeof statSync> | undefined;
 	try {
-		raw = readFileSync(filePath, "utf8");
+		before = statSync(cacheKey);
+	} catch (error) {
+		forgetHistoryFile(cacheKey);
+		// A missing file (including the unmigrated legacy location) is normal; any other stat failure follows the strict/lenient contract.
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && strict) throw error;
+		return [];
+	}
+	const fingerprint = `${before.ino}:${before.mtimeMs}:${before.ctimeMs}:${before.size}`;
+	const cached = historyFileCache.get(cacheKey);
+	if (cached && cached.key === fingerprint) {
+		historyCacheCounters.hits += 1;
+		return cloneHistoryRecords(cached.records);
+	}
+	historyCacheCounters.misses += 1;
+	forgetHistoryFile(cacheKey);
+	if (before.size === 0) {
+		// Cache an empty file too: a refresh loop must not keep re-reading a legitimately empty history.
+		rememberHistoryFile(cacheKey, { key: fingerprint, bytes: 0, records: [] });
+		return [];
+	}
+	let buffer: Buffer;
+	try {
+		buffer = readFileSync(cacheKey);
 	} catch (error) {
 		if (strict) throw error;
 		return [];
 	}
-	const out: TaskHistoryRecord[] = [];
-	for (const line of raw.split(/\r?\n/)) {
-		const parsed = parseHistoryLine(line);
-		if (parsed) out.push(parsed);
+	const records = parseHistoryText(buffer.toString("utf8"));
+	// Re-stat after reading: the entry is only stored when the file did not change in between and the size matches the bytes read,
+	// so a parse result from a window in which compaction/replacement happened can never be attached to a newer signature.
+	const after = historyFingerprint(cacheKey);
+	if (after && after.key === fingerprint && after.size === buffer.length) {
+		rememberHistoryFile(cacheKey, { key: after.key, bytes: buffer.length, records });
 	}
-	return out;
+	return cloneHistoryRecords(records);
 }
 
 /* Reads every line of both history files (legacy location first, current file second, preserving old -> new order; `strict` is forwarded to the single-file reader). */
