@@ -1026,11 +1026,19 @@ export class CodenameError extends Error {
  *
  * Only two hard errors are blocked: role names (docs / worker / fixer …) and empty strings/newlines. Whether a codename such as "Ada" is person-like enough
  * is left to boss's judgment — the prompt already requires it, and code need not pretend to be the referee.
+ *
+ * C0/C1 control characters are rejected as well: a codename is spliced into terminal text (focus hint, approval dialog, notices),
+ * so an ESC/OSC/C1 payload would otherwise be written straight to the terminal (clear the screen, rewrite the window title).
+ * Printable unicode (CJK, emoji) stays legal.
  */
 export function assertCodename(value: string | undefined, fallback: string): string {
 	const raw = (value ?? "").trim();
 	if (!raw) return fallback;
 	if (/[\r\n\t]/.test(raw)) throw new CodenameError(`codename cannot contain newlines or tabs: ${JSON.stringify(raw)}`);
+	// C0 (\u0000-\u001f) and C1 (\u007f-\u009f): DEL is included in the C1 range on purpose.
+	if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) {
+		throw new CodenameError(`codename cannot contain control characters (ESC/OSC/C0/C1): ${JSON.stringify(raw)}`);
+	}
 	const flat = raw.replace(/\s+/g, "");
 	if (flat.length > 24) throw new CodenameError(`codename too long (≤24 characters): ${raw}`);
 	// Strip trailing digits and common suffixes and compare again: worker1 / docs-bot / fixer_x are role names too.

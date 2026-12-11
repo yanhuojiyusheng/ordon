@@ -4,6 +4,7 @@ import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
 import { isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
+import { sanitizeCellText } from "../tui/view/canvas.js";
 
 /** Status of an approval request. `pending` may stay open forever (no time limit); the other two are terminal. */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -191,9 +192,14 @@ export function firstBatchNotice(): string {
 	].join("\n");
 }
 
-/** One-line summary of a request (shared by the panel, notify and logs). */
+/** One-line summary of a request (shared by the panel, notify and logs).
+ * `name` / `codename` / `reason` are model- and user-authored (and a hand-edited team.json bypasses the hire checks), while this line
+ * ends up in the `/steward status` notify body, so each dynamic value is sanitized before it is spliced in. */
 export function describeRequest(request: HireRequest): string {
-	const who = request.members.map((m) => (m.codename ? `${m.name} (${m.codename})` : m.name)).join(", ");
+	const who = request.members
+		.map((m) => (m.codename ? `${sanitizeCellText(m.name)} (${sanitizeCellText(m.codename)})` : sanitizeCellText(m.name)))
+		.join(", ");
 	const head = request.first ? "first-batch" : "expansion";
-	return `${head} hire request ${request.id}: ${who}${request.reason ? ` · ${request.reason}` : ""}`;
+	const reason = request.reason ? ` · ${sanitizeCellText(request.reason)}` : "";
+	return `${head} hire request ${sanitizeCellText(request.id)}: ${who}${reason}`;
 }

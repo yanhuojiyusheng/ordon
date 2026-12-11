@@ -9,6 +9,7 @@ import {
 	type TraceUsageTotals,
 } from "../../workflow/token-trace.js";
 import type { CostAgentRow, CostArgResult, CostGoalRow, CostSnapshot, CostSnapshotInput, CostSortKey, CostTab } from "./types.js";
+import { sanitizeCellText } from "../view/canvas.js";
 
 export const COST_TABS: readonly { key: CostTab; num: string; label: BilingualText; shortLabel: BilingualText }[] = [
 	{ key: "overview", num: "1", label: { en: "Overview", zh: "总览" }, shortLabel: { en: "Sum", zh: "总览" } },
@@ -569,7 +570,9 @@ export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardL
 						zh: `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
 					})
 					: `${formatDuration(row.ownDurationMs)}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
-			lines.push(`  ${row.branchPrefix}${statusMark} ${row.title} (${row.targetLabel})  ${metricsText}`);
+		// Task titles, targets and statuses are model-authored and this plain tree is spliced straight into `/steward cost --detail`
+		// notify text, so each dynamic value is sanitized before it is joined into the line.
+		lines.push(`  ${row.branchPrefix}${sanitizeCellText(statusMark)} ${sanitizeCellText(row.title)} (${sanitizeCellText(row.targetLabel)})  ${metricsText}`);
 	}
 	return lines;
 }

@@ -47,6 +47,7 @@ import {
 	hireUsage,
 	parseHireArgs,
 	renderRoster,
+	sanitizeNotifyText,
 } from "./commands.js";
 import {
 	formatAllCommandsHelp,
@@ -58,6 +59,7 @@ import { pickLang, type BilingualText } from "../i18n/index.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
+import { sanitizeCellText } from "../tui/view/canvas.js";
 
 export const VERSION = "0.5.0";
 
@@ -473,19 +475,27 @@ const VIEW_UNAVAILABLE_MESSAGE: BilingualText = {
 	zh: "可视化视图需要交互终端（去掉 -p）",
 };
 
+/** The extension's single notify choke point (commands.ts `sanitizeNotifyText`): the notify sink is plain text, so every body is
+ * sanitized line by line before it is handed over. */
+function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "warning" | "error" = "info"): void {
+	ctx.ui.notify(sanitizeNotifyText(text), level);
+}
+
 /**
  * Single exit for report-style commands (`plan` / `cost`): TUI/RPC goes through `ui.notify` (RPC turns it into a JSON protocol notification);
  * print (`-p`) and JSON mode have `hasUI === false` and `notify` is a no-op, so the report body must be written to stderr explicitly.
  * In non-interactive mode Pi has already redirected the extension's stdout to stderr (`core/output-guard.ts`'s takeOverStdout),
  * so stderr is used explicitly rather than stdout here: even if the host does not take over, it never pollutes the JSON event stream (stdout belongs only to the host/machine-readable stream).
+ * `notifyReport` sanitizes once and writes the same body to both exits, so stderr never carries more than the TUI does.
  */
 function notifyReport(
 	ctx: StewardCommandDeps["ctx"],
 	text: string,
 	level: "info" | "warning" | "error" = "info",
 ): void {
-	ctx.ui.notify(text, level);
-	if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
+	const body = sanitizeNotifyText(text);
+	ctx.ui.notify(body, level);
+	if (ctx.hasUI === false) process.stderr.write(`${body}\n`);
 }
 
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
@@ -494,7 +504,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
 	const help = resolveCommandHelp(args, lang);
 	if (help) {
-		ctx.ui.notify(help.text, help.level);
+		notify(ctx, help.text, help.level);
 		return;
 	}
 	const { sub, rest, restText, task } = parseStewardCommand(args);
@@ -503,7 +513,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
 			// (it used to call setTask(undefined) first, so one attach and the title was gone).
 			ui.attach();
-			ctx.ui.notify(
+			notify(ctx, 
 				t(
 					`steward: ${runtime.members().length} member(s) online; your input goes straight to boss`,
 					`steward: ${runtime.members().length} 名成员在线；输入直接给 boss`,
@@ -518,7 +528,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
 				ui.attach();
-				ctx.ui.notify(
+				notify(ctx, 
 					t(
 						`steward: ${runtime.members().length} member(s) online; usage /steward <task>`,
 						`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`,
@@ -553,10 +563,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
 			if (!writeTextAtomicIfAbsent(file, `${BOSS_CUSTOM_TEMPLATE}\n`)) {
-				ctx.ui.notify(t(`Already exists: ${file} — not overwritten`, `已存在 ${file}，没有覆盖`), "warning");
+				notify(ctx, t(`Already exists: ${file} — not overwritten`, `已存在 ${file}，没有覆盖`), "warning");
 				return;
 			}
-			ctx.ui.notify(t(`Wrote ${file}`, `写入 ${file}`), "info");
+			notify(ctx, t(`Wrote ${file}`, `写入 ${file}`), "info");
 			return;
 		}
 		case "exit": {
@@ -566,13 +576,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "status": {
 			await deps.reviewPendingHire();
 			const pending = runtime.pendingApproval();
-			if (pending) ctx.ui.notify(t(`Pending approval: ${describeRequest(pending)}`, `待审批：${describeRequest(pending)}`), "warning");
+			if (pending) notify(ctx, t(`Pending approval: ${describeRequest(pending)}`, `待审批：${describeRequest(pending)}`), "warning");
 			const rows = runtime.lines();
 			if (rows.length === 0) {
-				if (!pending) ctx.ui.notify(t("Team is empty", "团队为空"), "info");
+				if (!pending) notify(ctx, t("Team is empty", "团队为空"), "info");
 				return;
 			}
-			ctx.ui.notify(renderRoster(rows, undefined, runtime.departmentLines?.()).join("\n"), "info");
+			notify(ctx, renderRoster(rows, undefined, runtime.departmentLines?.()).join("\n"), "info");
 			return;
 		}
 		case "dept":
@@ -585,7 +595,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "hire": {
 			if (!rest[0]) {
-				ctx.ui.notify(hireUsage(lang), "warning");
+				notify(ctx, hireUsage(lang), "warning");
 				return;
 			}
 			// Argument mistakes (e.g. a department name with a space split into someone else's name) must be blocked before hiring:
@@ -595,12 +605,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			try {
 				inputs = parseHireArgs(rest);
 			} catch (error) {
-				ctx.ui.notify(`${(error as Error).message}\n${hireUsage(lang)}`, "warning");
+				notify(ctx, `${(error as Error).message}\n${hireUsage(lang)}`, "warning");
 				return;
 			}
 			const result = await runtime.hire(inputs, undefined, { notifyDirectSpan: false });
 			if (result.ok) deps.onExternalStateChange?.();
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "delivery": {
@@ -631,7 +641,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			// Keep the original prompt boundary: on a view refusal add one warning only where notifications are available, while print still carries only the plan body.
-			if (opened === false) ctx.ui.notify(pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
+			if (opened === false) notify(ctx, pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? t("No active execution plan.", "当前没有活跃的执行计划。");
 			notifyReport(ctx, text, "info");
 			return;
@@ -679,7 +689,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "logs": {
 			if (rest[0] === "clear") {
 				const cleared = clearCrashLog();
-				ctx.ui.notify(
+				notify(ctx, 
 					cleared ? t(`Crash log cleared: ${cleared}`, `已清空崩溃日志：${cleared}`) : t("No crash log to clear", "当前没有崩溃日志可清空"),
 					"info",
 				);
@@ -689,17 +699,17 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const maxLines = Number.isFinite(parsedLines) && parsedLines > 0 ? Math.min(parsedLines, 500) : 60;
 			const tail = readCrashLogTail(maxLines);
 			if (!tail.path) {
-				ctx.ui.notify(
+				notify(ctx, 
 					t("Global crash log disabled (PI_STEWARD_CRASH_LOG=none)", "全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）"),
 					"warning",
 				);
 				return;
 			}
 			if (!tail.text) {
-				ctx.ui.notify(t(`No crash log yet (path: ${tail.path})`, `暂无崩溃日志（路径：${tail.path}）`), "info");
+				notify(ctx, t(`No crash log yet (path: ${tail.path})`, `暂无崩溃日志（路径：${tail.path}）`), "info");
 				return;
 			}
-			ctx.ui.notify(
+			notify(ctx, 
 				t(
 					`Crash log (${tail.path}, last ${maxLines} line(s)):\n${tail.text}`,
 					`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`,
@@ -710,38 +720,38 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "pause": {
 			if (!runtime.pauseWork) {
-				ctx.ui.notify(t("Current runtime does not support pause", "当前运行时不支持 pause"), "error");
+				notify(ctx, t("Current runtime does not support pause", "当前运行时不支持 pause"), "error");
 				return;
 			}
 			deps.onPause?.();
 			const result = await runtime.pauseWork(restText || undefined);
 			if (result.ok) deps.onExternalStateChange?.();
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "resume": {
 			if (!runtime.resumeWork) {
-				ctx.ui.notify(t("Current runtime does not support resume", "当前运行时不支持 resume"), "error");
+				notify(ctx, t("Current runtime does not support resume", "当前运行时不支持 resume"), "error");
 				return;
 			}
 			const result = await runtime.resumeWork();
 			if (result.ok) deps.onExternalStateChange?.();
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "stop": {
 			if (!restText) {
-				ctx.ui.notify(t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
+				notify(ctx, t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
 				return;
 			}
 			const result = await runtime.stopWork(restText);
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "compact": {
 			const target = rest[0]?.trim();
 			if (!target) {
-				ctx.ui.notify(
+				notify(ctx, 
 					t(
 						"Usage: /steward compact <name|codename|all> [compaction instructions]",
 						"用法：/steward compact <成员名|代号|all> [压缩说明]",
@@ -751,19 +761,19 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			if (!runtime.compactWork) {
-				ctx.ui.notify(t("Current runtime does not support compact", "当前运行时不支持 compact"), "error");
+				notify(ctx, t("Current runtime does not support compact", "当前运行时不支持 compact"), "error");
 				return;
 			}
 			const instructions = rest.slice(1).join(" ").trim() || undefined;
 			const result = await runtime.compactWork(target, instructions);
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "fire": {
 			// Unknown switches must not be dropped silently: `fire --force` would look like "forced departure" took effect when only an ordinary leave happened.
 			const flags = rest.filter((tok) => tok.startsWith("--"));
 			if (flags.length > 0) {
-				ctx.ui.notify(
+				notify(ctx, 
 					t(
 						`fire does not accept flags ${flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
 						`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
@@ -773,12 +783,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			if (!rest[0]) {
-				ctx.ui.notify(t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
+				notify(ctx, t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
 				return;
 			}
 			const result = await runtime.fire(rest);
 			if (result.ok) deps.onExternalStateChange?.();
-			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+			notify(ctx, result.message, result.ok ? "info" : "error");
 			return;
 		}
 		case "view": {
@@ -1175,7 +1185,7 @@ export default function (pi: ExtensionAPI) {
 				},
 				onWarning: (message) => {
 					logRuntimeWarning(warnPaths, message);
-					if (lastCtx?.hasUI) lastCtx.ui.notify(message, "warning");
+					if (lastCtx?.hasUI) notify(lastCtx, message, "warning");
 				},
 				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
 				getBossSessionFile: () => (lastCtx ?? ctx).sessionManager?.getSessionFile?.(),
@@ -1202,7 +1212,7 @@ export default function (pi: ExtensionAPI) {
 					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
 				);
 				logRuntimeWarning(runtime.paths, notice);
-				if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+				if (ctx.hasUI) notify(ctx, notice, "warning");
 			}
 		}
 		return runtime;
@@ -1315,7 +1325,7 @@ export default function (pi: ExtensionAPI) {
 	const reviewPendingHire = async (activeRuntime: StewardRuntime, ctx: ExtensionContext): Promise<void> => {
 		const result = await activeRuntime.reviewHireApproval();
 		if (!result) return;
-		ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+		notify(ctx, result.message, result.ok ? "info" : "warning");
 		if (activeRuntime === runtime && ui?.inMode && Object.keys(activeRuntime.team.members).length > 0) {
 			activeRuntime.announceToBoss(messageFrom("steward", `[Hire approval] ${result.message}`));
 		}
@@ -1397,7 +1407,7 @@ export default function (pi: ExtensionAPI) {
 				} catch (error) {
 					const notice = t(`Task ledger unreadable; interrupted-work recovery skipped: ${(error as Error).message}`, `任务账本不可读，中断恢复已跳过：${(error as Error).message}`);
 					logRuntimeWarning(active.paths, notice);
-					if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+					if (ctx.hasUI) notify(ctx, notice, "warning");
 				}
 			}
 			// The backfill must come after resumeTasks: restore tasks first to decide whether receipts need topping up, otherwise a receipt may reach the boss before the task really resumes.
@@ -1417,7 +1427,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (handoff.viewOpen && ctx.hasUI) {
 				// Reload restores the old reminder: still uses notify (not stderr in print), and on failure emits one warning at a time.
-				if (ensureView().open(ctx) === false) ctx.ui.notify(pickLang(lang(), VIEW_UNAVAILABLE_MESSAGE), "warning");
+				if (ensureView().open(ctx) === false) notify(ctx, pickLang(lang(), VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
 		} else {
 			restoreSessionPlan(ctx);
@@ -1445,7 +1455,7 @@ export default function (pi: ExtensionAPI) {
 				(existsSync(pauseStateFile(teamPaths)) ||
 					Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
 		if (ctx.hasUI && hasPaused) {
-			ctx.ui.notify(t("This session still has paused work. Say \"continue\" to boss to resume.", "本会话还有暂停的任务。对 boss 说「继续」即可恢复。"), "info");
+			notify(ctx, t("This session still has paused work. Say \"continue\" to boss to resume.", "本会话还有暂停的任务。对 boss 说「继续」即可恢复。"), "info");
 		}
 		if (runtime) {
 			const active = runtime;
@@ -1459,7 +1469,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (ctx.hasUI && loadApproval(teamPaths)?.status === "pending") {
 			void reviewPendingHire(ensureRuntime(ctx), ctx).catch((error) => {
-				ctx.ui.notify(t(`Failed to open hire approval: ${(error as Error).message}`, `打开雇佣审批失败：${(error as Error).message}`), "error");
+				notify(ctx, t(`Failed to open hire approval: ${(error as Error).message}`, `打开雇佣审批失败：${(error as Error).message}`), "error");
 			});
 		}
 	});
@@ -1546,7 +1556,7 @@ export default function (pi: ExtensionAPI) {
 			lastCtx = ctx;
 			const help = resolveCommandHelp(args, langForHelp(ctx));
 			if (help) {
-				ctx.ui.notify(help.text, help.level);
+				notify(ctx, help.text, help.level);
 				return;
 			}
 			const runtime = ensureRuntime(ctx);
@@ -1722,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 					const note = resumedCount ? `\n\n[steward] Resumed ${resumedCount} paused work item(s).` : "";
 					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
 				} catch (error) {
-					ctx.ui.notify(t(`Failed to resume work: ${(error as Error).message}`, `恢复任务失败：${(error as Error).message}`), "error");
+					notify(ctx, t(`Failed to resume work: ${(error as Error).message}`, `恢复任务失败：${(error as Error).message}`), "error");
 					return { action: "handled" };
 				}
 			}
@@ -1748,9 +1758,9 @@ export default function (pi: ExtensionAPI) {
 			void (async () => {
 				try {
 					await runtime.forwardToBoss(event.text);
-					ctx.ui.notify(t("No member can take work right now (wrapping up or not running); this line was forwarded to boss", "当前没有可接活的成员（在收尾或没在跑），这条已转给 boss"), "warning");
+					notify(ctx, t("No member can take work right now (wrapping up or not running); this line was forwarded to boss", "当前没有可接活的成员（在收尾或没在跑），这条已转给 boss"), "warning");
 				} catch (error) {
-					ctx.ui.notify(t(`Failed to forward to boss: ${(error as Error).message}`, `转给 boss 失败：${(error as Error).message}`), "error");
+					notify(ctx, t(`Failed to forward to boss: ${(error as Error).message}`, `转给 boss 失败：${(error as Error).message}`), "error");
 				}
 			})();
 			return { action: "handled" as const };
@@ -1758,9 +1768,12 @@ export default function (pi: ExtensionAPI) {
 		void (async () => {
 			try {
 				const result = await runtime!.sayFocused(event.text);
-				ctx.ui.notify(t(`Delivered to ${runtime!.codenameOf(focus)} (taskId=${result.taskId}); the report will come back when done`, `已送给 ${runtime!.codenameOf(focus)}（taskId=${result.taskId}），完工后报告会回来`), "info");
+				// `ui.notify` renders straight into the terminal (pi wraps it in ThemedText, but the message body is not re-sanitized):
+				// a forged codename must not reach it as a live ESC/OSC sequence.
+				const who = sanitizeCellText(runtime!.codenameOf(focus));
+				notify(ctx, t(`Delivered to ${who} (taskId=${result.taskId}); the report will come back when done`, `已送给 ${who}（taskId=${result.taskId}），完工后报告会回来`), "info");
 			} catch (error) {
-				ctx.ui.notify(t(`Failed to assign to ${focus}: ${(error as Error).message}`, `派给 ${focus} 失败：${(error as Error).message}`), "error");
+				notify(ctx, t(`Failed to assign to ${focus}: ${(error as Error).message}`, `派给 ${focus} 失败：${(error as Error).message}`), "error");
 			}
 		})();
 		return { action: "handled" as const };

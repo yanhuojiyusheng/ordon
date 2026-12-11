@@ -9,6 +9,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { HireRequest } from "../team/approval.js";
 import { departmentLabel } from "../team/department.js";
+import { sanitizeCellText } from "./view/canvas.js";
 
 /** External UI hooks around the dialog (e.g. the full-screen view collapses while the dialog is open and restores after). */
 export interface DialogGuard {
@@ -60,9 +61,12 @@ export async function hireApprovalDialog(
 	lang: StewardLanguage = "en",
 ): Promise<boolean | undefined> {
 	if (!ctx.hasUI || signal.aborted) return undefined;
+	// The title is rendered straight into the terminal, so each dynamic field (request id/reason, member codename/name/role/department) is
+	// stripped of C0/C1 control characters and ANSI escapes before it is joined: a forged `team.json` or an old pending request could
+	// otherwise carry ESC/OSC into the approval dialog. Only fields are sanitized, never the joined copy, so the dialog's newlines survive.
 	const title = [
-		pickLang(lang, { en: `Hire approval · ${request.id}`, zh: `雇佣审批 · ${request.id}` }),
-		pickLang(lang, { en: request.reason, zh: request.reasonZh ?? request.reason }),
+		pickLang(lang, { en: `Hire approval · ${sanitizeCellText(request.id)}`, zh: `雇佣审批 · ${sanitizeCellText(request.id)}` }),
+		pickLang(lang, { en: sanitizeCellText(request.reason), zh: sanitizeCellText(request.reasonZh ?? request.reason) }),
 		...request.members.map((member) => {
 			const deptNote = member.parentDepartment
 				? `${member.parentDepartment}/${departmentLabel(member, lang)}`
@@ -70,9 +74,15 @@ export async function hireApprovalDialog(
 			const cloneNote = member.cloneFrom
 				? pickLang(lang, { en: ` · cloned from ${member.cloneFrom}`, zh: ` · 克隆自 ${member.cloneFrom}` })
 				: "";
+			// Per-field, not per-line: the three separators and the parentheses are literal copy and must stay untouched.
+			const code = sanitizeCellText(member.codename ?? member.name);
+			const name = sanitizeCellText(member.name);
+			const role = sanitizeCellText(member.role);
+			const dept = sanitizeCellText(deptNote);
+			const clone = sanitizeCellText(cloneNote);
 			return pickLang(lang, {
-				en: `${member.codename ?? member.name} (${member.name}) · ${member.role} · ${deptNote}${cloneNote}`,
-				zh: `${member.codename ?? member.name}（${member.name}） · ${member.role} · ${deptNote}${cloneNote}`,
+				en: `${code} (${name}) · ${role} · ${dept}${clone}`,
+				zh: `${code}（${name}） · ${role} · ${dept}${clone}`,
 			});
 		}),
 		pickLang(lang, { en: "Esc to defer · reopen with /steward status", zh: "Esc 暂缓 · /steward status 可重新打开" }),

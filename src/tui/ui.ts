@@ -8,6 +8,7 @@ import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import { summarizeTuiError } from "./fault.js";
+import { sanitizeCellText } from "./view/canvas.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
@@ -364,17 +365,22 @@ export function focusPrompt(
 ): string | undefined {
 	const focus = runtime.focus;
 	if (!focus) return undefined;
+	// The hint is spliced into terminal text inside the editor, so every dynamic field (the codename from team.json, and the focus name the
+	// user typed after `/steward switch`) is stripped of C0/C1 control characters and ANSI escapes first: a forged `team.json` could otherwise
+	// clear the screen or rewrite the window title from here. Only whole lines get clipped; this text is a single line by construction.
 	try {
 		const row = runtime.lines().find((r) => r.name === focus);
+		const who = sanitizeCellText(row ? row.codename : focus);
 		return pickLang(lang, {
-			en: `▸ Talking to ${row ? row.codename : focus} · /steward switch boss back to boss`,
-			zh: `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`,
+			en: `▸ Talking to ${who} · /steward switch boss back to boss`,
+			zh: `▸ 正在和 ${who} 说话 · /steward switch boss 回到 boss`,
 		});
 	} catch {
 		// The read failed, but "who you are talking to" and how to switch back to boss are still printed: broken data must not trap the user inside a member view.
+		const who = sanitizeCellText(focus);
 		return pickLang(lang, {
-			en: `▸ Talking to ${focus} · team data read failed · /steward switch boss back to boss`,
-			zh: `▸ 正在和 ${focus} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`,
+			en: `▸ Talking to ${who} · team data read failed · /steward switch boss back to boss`,
+			zh: `▸ 正在和 ${who} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`,
 		});
 	}
 }

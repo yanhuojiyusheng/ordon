@@ -35,6 +35,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
+import { sanitizeCellText } from "../tui/view/canvas.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
@@ -1039,7 +1040,8 @@ export class StewardRuntime {
 
 		// // The summary only reports names whose pause state was really written, otherwise it would say "2 paused" while the tracker holds one interrupted.
 		const pausedList = pausedNow;
-		const who = pausedList.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
+		// Same notify path as the other summaries: codenames may come from a hand-edited team.json, so both halves are sanitized.
+		const who = pausedList.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
 		const whoText = pausedList.length > 0 ? ` (${who})` : "";
 		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
 		// // The count reports the merged full set (this round's in-flight plus last round's retry leftovers): all of them will be picked up on resume,
@@ -1230,7 +1232,7 @@ export class StewardRuntime {
 		if (resumedTasks === 0) this.roster.replayHandovers();
 
 		const resumedMembers = [...resumedMemberSet];
-		const who = resumedMembers.map((name) => `${this.codenameOf(name)}(${name})`).join(", ");
+		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
 		const pendingRetry = [...this.retryMembers.keys()];
 		// // The retry task count uses the set actually attempted this round (not `pausedTasks.length`, which is always 0 with a sessionId).
 		const retryTaskCount = retryTasks.length;
@@ -3575,7 +3577,9 @@ export class StewardRuntime {
 				const { usage, cost } = this.usageOf(member.name);
 				const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
 				return {
-					who: `${member.codename}(${member.name})`,
+					// The report row is rendered straight into `/steward cost` notify text, and a hand-edited team.json can put ESC/C1 in either field,
+					// so both halves are sanitized here, the same way every other dynamic value is.
+					who: `${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)})`,
 					name: member.name,
 					role: member.role,
 					tokens: usage.total,
