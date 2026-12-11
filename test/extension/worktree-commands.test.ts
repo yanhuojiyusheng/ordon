@@ -432,7 +432,7 @@ it("command: worktree merge rejects --squash for nested department targets and m
 	// 1) Nested department target with explicit --squash: must be refused clearly before confirmation and before any merge action.
 	await runCmd("worktree merge t-sub --squash", deps);
 	expect(confirms.length === 0 && settles.length === 0, `nested squash must neither prompt nor merge: ${JSON.stringify({ confirms, settles })}`).toBeTruthy();
-	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("are untouched"), `nested squash must give clear feedback and say the scene is untouched: ${JSON.stringify(notices.at(-1))}`).toBeTruthy();
+	expect(notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("no-ff") && notices.at(-1)?.msg.includes("\u5747\u672a\u6539\u52a8"), `nested squash must give clear feedback and say the scene is untouched: ${JSON.stringify(notices.at(-1))}`).toBeTruthy();
 
 	// 2) Nested targets default to a three-way no-ff; the confirmation copy must no longer claim "default squash".
 	await runCmd("worktree merge t-sub", deps);

@@ -2914,7 +2914,7 @@ export class StewardRuntime {
 		return this.worktrees.ensureDepartmentWorktree(department, this.team, options);
 	}
 
-	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string } {
+	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
 		return this.worktrees.syncWorktree(taskId, options);
 	}
 
@@ -3070,14 +3070,15 @@ export class StewardRuntime {
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
-		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout` };
+		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout`, messageZh: `任务 ${taskId} 没有隔离 checkout` };
 		// // Target detection must come from the same source as the actual merge: when an old record's `parentPath` points at a root alias (duplicate separators, symlink) it is still a root target,
 		// // so neither the default commit subject nor the map.md refresh may be skipped; nested squash is also rejected before any git/directory change.
 		const resolved = resolveMergeTarget(record, {
 			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
 			...(options?.strategy ? { strategy: options.strategy } : {}),
 		});
-		if (!resolved.ok) return { ok: false, message: resolved.reason };
+		// Keep `resolveMergeTarget`'s Chinese original: dropping it here is what degraded the Chinese command path to English.
+		if (!resolved.ok) return { ok: false, message: resolved.reason, messageZh: resolved.reasonZh };
 		const mergesIntoRoot = !resolved.plan.isNested;
 		const resolvedMessage =
 			options?.message?.trim() || (mergesIntoRoot ? this.defaultMergeCommitMessage(taskId, record) : undefined);
@@ -3116,7 +3117,15 @@ export class StewardRuntime {
 		return result;
 	}
 
-	discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string } {
+	discardAllWorktrees(options?: { force?: boolean }): {
+		ok: boolean;
+		dropped: number;
+		failed: string[];
+		/** The pre-migration Chinese original of `failed` (the model side takes only `failed`). */
+		failedZh?: string[];
+		message: string;
+		messageZh?: string;
+	} {
 		const result = this.worktrees.discardAllWorktrees(options);
 		for (const taskId of result.droppedIds) {
 			try {
@@ -3125,7 +3134,15 @@ export class StewardRuntime {
 				// ignore
 			}
 		}
-		return { ok: result.ok, dropped: result.dropped, failed: result.failed, message: result.message };
+		return {
+			ok: result.ok,
+			dropped: result.dropped,
+			failed: result.failed,
+			// Both bilingual halves come straight from the coordinator: dropping them made the Chinese cleanup receipt fall back to English.
+			...(result.failedZh ? { failedZh: result.failedZh } : {}),
+			message: result.message,
+			...(result.messageZh ? { messageZh: result.messageZh } : {}),
+		};
 	}
 
 	async settleAllWorktrees(

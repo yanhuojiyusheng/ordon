@@ -356,7 +356,15 @@ export interface StewardCommandDeps {
 			options?: { force?: boolean; targetDir?: string; strategy?: "squash" | "no-ff"; message?: string },
 		): Promise<{ ok: boolean; message: string }>;
 		settleAllWorktrees?(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }>;
-		discardAllWorktrees(options?: { force?: boolean }): { ok: boolean; dropped: number; failed: string[]; message: string };
+		discardAllWorktrees(options?: { force?: boolean }): {
+			ok: boolean;
+			dropped: number;
+			failed: string[];
+			/** The pre-migration Chinese original of `failed`. */
+			failedZh?: string[];
+			message: string;
+			messageZh?: string;
+		};
 		pruneWorktrees?(options?: {
 			pruneOrphanBranches?: boolean;
 			includeDeletedTeams?: boolean;

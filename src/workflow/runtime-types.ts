@@ -408,7 +408,7 @@ export interface RuntimeHost {
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
 	): { ok: boolean; message: string; messageZh?: string };
-	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string };
+	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string };

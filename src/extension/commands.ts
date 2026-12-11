@@ -981,7 +981,10 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
 				const dropped = runtime.discardAllWorktrees({ force: true });
 				if (!dropped.ok) {
-					ctx.ui.notify(tr(lang, `Cleanup failed: ${dropped.message}`, `清理失败：${dropped.message}`), "error");
+					ctx.ui.notify(
+						tr(lang, `Cleanup failed: ${dropped.message}`, `清理失败：${dropped.messageZh ?? dropped.message}`),
+						"error",
+					);
 					return;
 				}
 				if (dropped.dropped > 0) {
@@ -1023,7 +1026,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 						tr(
 							lang,
 							`Cleanup failed: could not remove isolated worktree ${record.taskId} (${rm.reason ?? "unknown error"})`,
-							`清理失败：移除隔离目录 ${record.taskId} 失败（${rm.reason ?? "未知错误"}）`,
+							`清理失败：移除隔离目录 ${record.taskId} 失败（${rm.reasonZh ?? rm.reason ?? "未知错误"}）`,
 						),
 						"error",
 					);
@@ -1294,7 +1297,11 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 					const dropped = runtime.discardAllWorktrees({ force: true });
 					if (!dropped.ok) {
 						ctx.ui.notify(
-							tr(lang, `Failed to force-clean isolated worktrees: ${dropped.message}`, `强制清理隔离目录失败：${dropped.message}`),
+							tr(
+								lang,
+								`Failed to force-clean isolated worktrees: ${dropped.message}`,
+								`强制清理隔离目录失败：${dropped.messageZh ?? dropped.message}`,
+							),
 							"error",
 						);
 						return;
@@ -1309,7 +1316,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 							tr(
 								lang,
 								`Failed to force-clean isolated worktree ${record.taskId}: ${removed.reason ?? "unknown error"}`,
-								`强制清理隔离目录 ${record.taskId} 失败：${removed.reason ?? "未知错误"}`,
+								`强制清理隔离目录 ${record.taskId} 失败：${removed.reasonZh ?? removed.reason ?? "未知错误"}`,
 							),
 							"error",
 						);
@@ -1642,7 +1649,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const mergeRecord = action === "merge" ? runtime.worktreeList().find((record) => record.taskId === taskId) : undefined;
 		const targetPlan = mergeRecord ? resolveMergeTarget(mergeRecord, strategy ? { strategy } : {}) : undefined;
 		if (targetPlan && !targetPlan.ok) {
-			ctx.ui.notify(targetPlan.reason, "warning");
+			ctx.ui.notify(pickLang(lang, { en: targetPlan.reason, zh: targetPlan.reasonZh ?? targetPlan.reason }), "warning");
 			return;
 		}
 		const nestedTarget = targetPlan?.ok === true && targetPlan.plan.isNested;
@@ -1740,7 +1747,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 	}
 	const result = runtime.focusOn(target);
 	if (!result.ok) {
-		ctx.ui.notify(result.message, "error");
+		ctx.ui.notify(humanText(lang, result), "error");
 		return;
 	}
 	ui.refresh();

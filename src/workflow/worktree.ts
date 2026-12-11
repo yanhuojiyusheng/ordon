@@ -1641,7 +1641,9 @@ export function mergeWorktree(
 		...(options.targetDir ? { targetDir: options.targetDir } : {}),
 		...(options.strategy ? { strategy: options.strategy } : {}),
 	});
-	if (!resolved.ok) return { ok: false, reason: resolved.reason };
+	// `resolveMergeTarget` already carries the pre-migration Chinese original: pass it through so the `/steward` command
+	// path and manual triage do not degrade to English on this target-resolution failure.
+	if (!resolved.ok) return { ok: false, reason: resolved.reason, reasonZh: resolved.reasonZh };
 	const targetDir = resolved.plan.targetDir;
 	const isNestedTarget = resolved.plan.isNested;
 	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
