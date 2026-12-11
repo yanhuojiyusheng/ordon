@@ -760,23 +760,22 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "the boss and member talk tools must be marked model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the length guard");
 	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task must default to assigned");
-	// The single source of truth for the per-role length rule is src/prompts/*.md (worker/manager/member ≤600, reviewer ≤200);
-	// tool descriptions must agree and must not keep the retired 300.
+	// The single source of truth for the done-report length rule is src/prompts/*.md (all roles ≤600);
+	// tool descriptions must agree and must not keep the retired 300 or a narrower reviewer 200 cap.
 	const memberReport = read("src/tools/member/report.ts");
 	assert(
-		memberReport.includes("≤600 characters") && memberReport.includes("≤200 for reviewer") && !/within 300 characters/.test(memberReport),
-		"the member report done-length rule must match the prompt templates (≤600, reviewer ≤200)",
+		memberReport.includes("≤600 characters") && !memberReport.includes("≤200 for reviewer") && !/within 300 characters/.test(memberReport),
+		"the member report done-length rule must match the prompt templates (unified ≤600)",
 	);
-	// The rule must also hold at runtime: the workflow source owns the constants, the report tool refuses over-budget done bodies,
-	// and the reviewer template states the hard limit instead of a soft "when clean" budget.
+	// The rule must also hold at runtime: the workflow source owns DONE_REPORT_MAX_CHARS = 600,
+	// the report tool refuses over-budget done bodies, and the reviewer template states the unified hard limit.
 	const workflowReport = read("src/workflow/report.ts");
 	assert(
 		workflowReport.includes("DONE_REPORT_MAX_CHARS = 600") &&
-			workflowReport.includes("REVIEWER_DONE_REPORT_MAX_CHARS = 200") &&
-			memberReport.includes("doneReportMaxChars") &&
-			/text.length > maxChars/.test(memberReport) &&
-			read("src/prompts/reviewer.md").includes("≤200 characters hard limit"),
-		"the done budget must be enforced at runtime (workflow constants + report-tool refusal + reviewer hard-limit prompt)",
+			memberReport.includes("DONE_REPORT_MAX_CHARS") &&
+			/text.length > DONE_REPORT_MAX_CHARS/.test(memberReport) &&
+			read("src/prompts/reviewer.md").includes("≤600 characters hard limit"),
+		"the done budget must be enforced at runtime (workflow constant + report-tool refusal + reviewer hard-limit prompt)",
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget.
 	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
@@ -786,7 +785,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	const docScopeText = docScope.map(read).join("\n");
 	assert(
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
-		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget (it is 600 characters, reviewer 200)",
+		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget (it is 600 characters)",
 	);
 	const doneBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
 	assert(

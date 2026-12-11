@@ -297,7 +297,7 @@ fire({ names: ["w1", "w2"] })
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
 
-成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 300 字内）交卷等待上级 `finish_task` 结单（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` / `planner` 随时越级，部门内普通 `worker` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
+成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 600 字内）交卷等待上级 `finish_task` 结单（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` / `planner` 随时越级，部门内普通 `worker` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
 
 ## 状态注入（仿 pi-goal-x）
 
