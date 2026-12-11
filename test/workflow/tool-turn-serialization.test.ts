@@ -168,3 +168,76 @@ it("in-flight settleWorktree serialization and new-task start waiting: a new tas
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("settleWorktree(merge) waits for an already-reported task's in-flight wrap-up to release the worktree lock, while still refusing unfinished tasks immediately", async () => {
+	const dir = freshRepo("settle-wait-delivered-wrapup");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let finishTurnGate: (() => void) | undefined;
+	try {
+		await hireApproved(runtime, [
+			{ name: "w1", codename: "Yu", role: "worker", department: "" },
+		]);
+
+		let turnStartedResolve: (() => void) | undefined;
+		const turnStarted = new Promise<void>((resolve) => {
+			turnStartedResolve = resolve;
+		});
+		let boundDir = "";
+		const pool = runtime.pool as unknown as {
+			setContext: () => Promise<void>;
+			setMemberDir: (member: string, nextDir: string | undefined) => Promise<void>;
+			releaseMemberDir: (member: string, expectedDir: string) => Promise<{ confirmed: boolean }>;
+			runTask: (member: string) => Promise<{ status: "done"; text: string }>;
+		};
+		pool.setContext = async () => {};
+		pool.setMemberDir = async (_member, nextDir) => {
+			boundDir = nextDir ?? "";
+		};
+		pool.releaseMemberDir = async () => {
+			boundDir = "";
+			return { confirmed: true };
+		};
+		pool.runTask = async () => {
+			writeFileSync(join(boundDir, "deliverable.txt"), "translated\n");
+			turnStartedResolve?.();
+			await new Promise<void>((resolve) => {
+				finishTurnGate = resolve;
+			});
+			return { status: "done", text: "Submitted for acceptance." };
+		};
+
+		const task = await runtime.createTask("w1", "translate hints", "boss", undefined, {
+			isolate: true,
+		});
+		await turnStarted;
+
+		// 1) Before report(done): merge must refuse immediately without waiting for the task turn.
+		const earlyStart = Date.now();
+		const earlyMerge = await runtime.settleWorktree(task.taskId, "merge", { wrapUpWaitMs: 5_000 });
+		expect(earlyMerge.ok).toBe(false);
+		expect(Date.now() - earlyStart).toBeLessThan(1_000);
+		expect(earlyMerge.message).toMatch(/not finished yet|in use or under review/);
+
+		// 2) Member calls report(done) while its turn is still emitting its closing sentence (runTask not yet resolved).
+		const w1 = runtime.team.members.w1!;
+		(runtime as unknown as { delivery: { deliverReport: (m: unknown, e: unknown) => void } }).delivery.deliverReport(w1, {
+			kind: "report",
+			generation: w1.generation ?? 1,
+			reportKind: "done",
+			taskId: task.taskId,
+			escalate: false,
+			text: "Conclusion: done.",
+		});
+
+		// Boss calls worktree(merge) immediately while Yu's closing sentence finishes 40ms later.
+		const mergePromise = runtime.settleWorktree(task.taskId, "merge", { wrapUpWaitMs: 5_000 });
+		setTimeout(() => finishTurnGate?.(), 40);
+		const merged = await mergePromise;
+		expect(merged.ok, `merge should wait for wrap-up and succeed in one shot: ${merged.message}`).toBe(true);
+		expect(git(dir, ["show", "HEAD:deliverable.txt"]).stdout.trim()).toBe("translated");
+	} finally {
+		finishTurnGate?.();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

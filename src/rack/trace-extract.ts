@@ -531,7 +531,11 @@ export class SessionTraceTracker {
 						...(outcome ? { outcome } : {}),
 					};
 				}
-				if ((blocksCreated !== undefined && blocksCreated > 0) || BILI_FOLD_TOOLS.has(toolName.toLowerCase())) {
+				const noOpText = /(?:\[Compression no-op:|folded nothing)/i.test(textStringOfContent(rec.content));
+				const didFold = blocksCreated !== undefined
+					? blocksCreated > 0
+					: (!noOpText && BILI_FOLD_TOOLS.has(toolName.toLowerCase()));
+				if (didFold) {
 					this.pendingPostFold = true;
 				}
 			}

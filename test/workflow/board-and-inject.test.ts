@@ -609,13 +609,16 @@ it("retention: tolerates third-party transparent compaction (billion-context too
 		toolCaller,
 		{ role: "toolResult", toolName: "compress", isError: true, content: [{ type: "text", text: "failed" }] },
 		{ role: "toolResult", toolName: "compress", isError: false, details: { outcome: "noop", blocksCreated: 0 }, content: [{ type: "text", text: "nothing" }] },
+		{ role: "toolResult", toolName: "compress", isError: false, details: { outcome: "applied", blocksCreated: 0 }, content: [{ type: "text", text: "[Compression no-op: nothing was folded and nothing failed — Range m00606..m00663 folded nothing]" }] },
+		{ role: "toolResult", toolName: "compress", isError: false, content: [{ type: "text", text: "[Compression no-op: nothing was folded and nothing failed]" }] },
 		{ role: "toolResult", toolName: "decompress", isError: false, content: [{ type: "text", text: "restored" }] },
 		{ role: "toolResult", toolName: "acp_status", isError: false, content: [{ type: "text", text: "ok" }] },
 		{ role: "toolResult", toolName: "search_context", isError: false, content: [{ type: "text", text: "hits" }] },
 		msg(2),
 	];
 	const keptAfterSafe = liveSafe.apply("k", safeSeq, { state: "NEW-IGNORED", scope: "s1" });
-	expect(keptAfterSafe[1]?.content, "failed/noop/read-only tool results must not trigger a reanchor").toBe("KEEP");
+	expect(keptAfterSafe[1]?.content, "failed/noop/blocksCreated=0/read-only tool results must not trigger a reanchor").toBe("KEEP");
+	expect(liveSafe.didReanchor("k"), "zero-fold compress must keep didReanchor=false").toBe(false);
 
 	// 3) Proxy/wire-mode marker: re-anchor when a 📦/🫧 [ACP] success marker starts a visible assistant body line; ❌/📊 or indented quoted text must not trigger it.
 	const liveMarker = new LiveContext();

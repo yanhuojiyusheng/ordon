@@ -258,6 +258,21 @@ function finiteNonNegative(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
+const NOOP_COMPRESSION_TEXT_RE = /(?:\[Compression no-op:|folded nothing)/i;
+
+function hasNoOpCompressionText(content: unknown): boolean {
+	if (typeof content === "string") return NOOP_COMPRESSION_TEXT_RE.test(content);
+	if (!Array.isArray(content)) return false;
+	for (const block of content) {
+		if (block === null || typeof block !== "object") continue;
+		const entry = block as Record<string, unknown>;
+		if (entry.type === "text" && typeof entry.text === "string" && NOOP_COMPRESSION_TEXT_RE.test(entry.text)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** Signal 1: detect the result message of a successful third-party compression tool run (e.g. `compress` / `absorb` / `blocksCreated > 0`). */
 function isExternalCompressionToolResult(message: unknown): boolean {
 	if (message === null || typeof message !== "object") return false;
@@ -271,9 +286,13 @@ function isExternalCompressionToolResult(message: unknown): boolean {
 		if (det.outcome === "failure" || det.outcome === "refused" || det.outcome === "noop") {
 			return false;
 		}
-		if (typeof det.blocksCreated === "number" && Number.isFinite(det.blocksCreated) && det.blocksCreated > 0) {
-			return true;
+		// Trust an explicit numeric `blocksCreated`: 0 means nothing was folded (no-op) and must not re-anchor and pierce the cache.
+		if (typeof det.blocksCreated === "number" && Number.isFinite(det.blocksCreated)) {
+			return det.blocksCreated > 0;
 		}
+	}
+	if (hasNoOpCompressionText(rec.content)) {
+		return false;
 	}
 
 	const rawToolName = typeof rec.toolName === "string" ? rec.toolName : typeof rec.name === "string" ? rec.name : "";

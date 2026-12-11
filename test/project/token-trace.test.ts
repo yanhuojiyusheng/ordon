@@ -498,6 +498,27 @@ it("token-trace: trigger source and Bili compression detection (tool_only / mixe
 		`the turn after compress must automatically set postFoldTurn=true and keep blocksCreated: ${JSON.stringify(afterFold?.compression)}`,
 	).toBeTruthy();
 
+	// Zero-block compress (`outcome: "applied", blocksCreated: 0`) must keep blocksCreated=0 for telemetry without setting postFoldTurn=true.
+	tracker.onToolResult({
+		toolName: "compress",
+		isError: false,
+		details: { outcome: "applied", blocksCreated: 0 },
+		content: [{ type: "text", text: "[Compression no-op: nothing was folded and nothing failed]" }],
+	});
+	tracker.onTurnStart(false, 450);
+	const afterNoOp = tracker.onAssistantMessageEnd(
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "continuing" }],
+			usage: { input: 50, cacheRead: 7_000, cacheWrite: 0, output: 20, cost: { total: 0.001 } },
+		},
+		{ now: 500 },
+	);
+	expect(
+		afterNoOp?.compression.kind === "none" && afterNoOp?.compression.postFoldTurn === undefined,
+		`zero-block compress must not mark the next turn as postFoldTurn: ${JSON.stringify(afterNoOp?.compression)}`,
+	).toBeTruthy();
+
 	const entries = [
 		{
 			type: "usage",

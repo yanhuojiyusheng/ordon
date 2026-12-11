@@ -86,7 +86,7 @@ import {
 	type TaskHistoryRecord,
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
-import { TaskStore } from "./task-store.js";
+import { readTaskLedger, TaskStore } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -2938,8 +2938,32 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string } = {},
+		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string; wrapUpWaitMs?: number } = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
+		const inFlight = this.taskPromises.get(taskId);
+		if (inFlight) {
+			const row = readTaskLedger(this.paths).get(taskId);
+			if (row && (row.reportedDone === true || row.state === "pending_review")) {
+				// The member already called `report(done)` and notified the superior, while its turn is still finishing its
+				// closing sentence and releasing the worktree lock (`releaseWorktree` + `settleDeliveredReport`). Wait briefly
+				// for that wrap-up to land so an immediate `worktree(merge)` / `worktree(drop)` succeeds in one shot.
+				const waitMs = typeof options.wrapUpWaitMs === "number" && options.wrapUpWaitMs >= 0 ? options.wrapUpWaitMs : 15_000;
+				if (waitMs > 0) {
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					try {
+						await Promise.race([
+							inFlight.catch(() => {}),
+							new Promise<void>((resolve) => {
+								timer = setTimeout(resolve, waitMs);
+								timer.unref?.();
+							}),
+						]);
+					} finally {
+						if (timer) clearTimeout(timer);
+					}
+				}
+			}
+		}
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
 		const message = action === "merge" ? options.message : undefined;
