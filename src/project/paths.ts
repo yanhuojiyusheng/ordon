@@ -738,10 +738,18 @@ export function bossBufferOwnerFile(paths: Pick<StewardPaths, "root">, sessionId
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** Thrown by `assertSafeName`; callers that turn a rejected name into a user-facing card should check this type, not the message text. */
+export class InvalidNameError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "InvalidNameError";
+	}
+}
+
 /** Validate member/task names to prevent path traversal. */
 export function assertSafeName(name: string, what = "name"): string {
 	if (!NAME_RE.test(name)) {
-		throw new Error(`invalid ${what}: ${JSON.stringify(name)} (allowed: A-Z a-z 0-9 . _ -)`);
+		throw new InvalidNameError(`invalid ${what}: ${JSON.stringify(name)} (allowed: A-Z a-z 0-9 . _ -)`);
 	}
 	return name;
 }

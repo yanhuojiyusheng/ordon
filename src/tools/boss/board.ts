@@ -51,7 +51,22 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
-			const targetDept = params.department?.trim();
+			const rawDepartment = params.department;
+			const targetDept = rawDepartment?.trim();
+			if (rawDepartment !== undefined && rawDepartment !== "" && !targetDept) {
+				// A whitespace-only department is a typo, not "no department": silently reading (or writing) the root board while
+				// the caller asked for a department board hides the mistake. Refuse before any read or write happens.
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Refused: department ${JSON.stringify(rawDepartment)} is blank after trimming; pass a department name, or omit department to read/write the root board`,
+						},
+					],
+					details: { ok: false, department: rawDepartment },
+					isError: true,
+				};
+			}
 			const isWrite = hasBoardWriteArgs(params);
 			if (targetDept && isWrite) {
 				// The read-only department selector and write arguments are mutually exclusive.
