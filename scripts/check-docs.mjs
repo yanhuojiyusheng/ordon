@@ -1648,6 +1648,60 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 	assert(stale.length === 0, `these allowlisted test files carry no Chinese any more and must leave the allowlist: ${stale.join(", ")}`);
 });
 
+const RACK_ENTRY = "src/rack/rack.ts";
+// A statement-level matcher anchored at column 0 (`src/` keeps every import at column 0, and an indented dynamic `import()` is
+// matched separately); `[\s\S]*?` spans a multi-line `import { ... }` block without crossing into the next statement.
+const STRIP_STATIC_IMPORT_RE = /^(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm;
+const STRIP_DYNAMIC_IMPORT_RE = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
+/** Value imports of a source file: `import type` / `export type` are erased by the compiler and must never enter the runtime graph. */
+const stripTypesValueImports = (text) => [
+	...[...text.matchAll(STRIP_STATIC_IMPORT_RE)].filter((hit) => !/^(?:import|export)\s+type\b/.test(hit[0])).map((hit) => hit[1]),
+	...[...text.matchAll(STRIP_DYNAMIC_IMPORT_RE)].map((hit) => hit[1]),
+];
+
+/**
+ * Direct-run gate linkage.
+ *
+ * `check:strip-types` is a static warm-up list, while the real gate is whatever Node loads when it imports `src/rack/rack.ts`;
+ * the two drifted (a new value dependency such as `src/tools/member/report.ts -> src/workflow/report.ts` reached the runtime
+ * graph without entering the list). The list is therefore derived from the entry file instead of maintained by hand: walk
+ * rack.ts's relative **value** imports, require the `.ts` suffix rule on every edge, and assert the static list equals the closure.
+ */
+check("strip-types: package.json's check:strip-types list matches rack.ts's real .ts value-import closure", () => {
+	const command = pkg.scripts?.["check:strip-types"] ?? "";
+	const listed = [...command.matchAll(/import\(\s*'\.\/([^']+)'\s*\)/g)].map((hit) => hit[1]);
+	assert(listed.length > 0, "check:strip-types must stay a static import list rather than a bare exit-code command");
+	assert(listed.length === new Set(listed).size, `check:strip-types lists a file twice: ${listed.join(", ")}`);
+
+	const suffixViolations = [];
+	const unreachable = [];
+	const closure = [RACK_ENTRY];
+	for (let index = 0; index < closure.length; index += 1) {
+		for (const spec of stripTypesValueImports(read(closure[index]))) {
+			if (!spec.startsWith(".")) continue;
+			// `.ts` is the only legal relative value import: Node's erasure needs the explicit extension, and a bare or `.js` spec
+			// resolves to nothing (or to a stale copy), which is exactly the failure mode this gate exists to catch.
+			if (!spec.endsWith(".ts")) suffixViolations.push(`${closure[index]}: ${spec}`);
+			const target = join(dirname(closure[index]), spec);
+			if (!spec.endsWith(".ts") || !existsSync(join(root, target))) {
+				unreachable.push(`${closure[index]}: ${spec}`);
+				continue;
+			}
+			if (!closure.includes(target)) closure.push(target);
+		}
+	}
+	assert(suffixViolations.length === 0, `relative value imports must keep the .ts suffix: ${suffixViolations.join(", ")}`);
+	assert(unreachable.length === 0, `these relative value imports resolve to no file: ${unreachable.join(", ")}`);
+
+	const stale = listed.filter((file) => !closure.includes(file));
+	const absent = closure.filter((file) => !listed.includes(file));
+	assert(stale.length === 0, `check:strip-types lists files outside rack.ts's value-import graph: ${stale.join(", ")}`);
+	assert(
+		absent.length === 0,
+		`check:strip-types misses files in rack.ts's value-import graph (a new direct dependency would slip past the gate): ${absent.join(", ")}`,
+	);
+});
+
 if (verbose || failed > 0) console.log();
 const total = passed + failed;
 if (failed > 0) {
