@@ -85,6 +85,23 @@ it("board-edit: supports overwrite, prepend-at-top, targeted edit/delete, and en
 	expect(formatBoardWriteNote(1200)).toContain("first 800 chars");
 });
 
+it("board-edit: deletion normalizes only the seam and preserves fenced code blocks and edge blank lines", () => {
+	// Regression: the old delete path ran replace(/\n{3,}/g, "\n\n").trim() over the whole board, collapsing
+	// consecutive blank lines inside fenced code blocks and stripping leading/trailing blank lines.
+	const board = "\n\n# Board\n\n```ts\nfunc a\n\n\nfunc b\n```\n\n- obsolete\n\n## Tail\n\n";
+	const deleted = applyBoardMutation(board, { oldText: "- obsolete", newText: "" });
+	const expected = "\n\n# Board\n\n```ts\nfunc a\n\n\nfunc b\n```\n\n## Tail\n\n";
+	expect(deleted.ok && deleted.next === expected, `delete must keep the code block byte-identical: ${JSON.stringify(deleted)}`).toBe(
+		true,
+	);
+
+	// A seam without any blank line must not gain one, and an inline deletion must not introduce newlines.
+	const tightSeam = applyBoardMutation("# Top\n- old\n# Bottom", { oldText: "- old\n", newText: "" });
+	expect(tightSeam.ok && tightSeam.next === "# Top\n# Bottom").toBe(true);
+	const inline = applyBoardMutation("baaab", { oldText: "aaa", newText: "" });
+	expect(inline.ok && inline.next === "bb").toBe(true);
+});
+
 it("boss board tool: supports prepend, partial edit, 2000-char refusal, and department read-only guard", async () => {
 	const { dir, paths } = freshProject("boss-board-modes");
 	const team = loadTeam(paths);

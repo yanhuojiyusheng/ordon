@@ -82,6 +82,22 @@ function countOccurrences(haystack: string, needle: string): { count: number; fi
 	return { count, firstIndex };
 }
 
+/**
+ * Deletion seam normalization: a deletion can leave stacked blank lines at the splice point (e.g. `\n\n` before and
+ * `\n\n` after the removed text). Collapse only that junction to at most one blank line and drop blank lines that end up
+ * at the board's leading/trailing edge, leaving every other byte (including fenced code blocks) untouched.
+ */
+function normalizeDeletionSeam(current: string, start: number, end: number): string {
+	const before = current.slice(0, start);
+	const after = current.slice(end);
+	const leftBody = before.replace(/\n+$/, "");
+	const rightBody = after.replace(/^\n+/, "");
+	// A side that is empty once blank lines are stripped means the splice sits at the board edge: keep no padding.
+	if (!leftBody || !rightBody) return `${leftBody}${rightBody}`;
+	const seamNewlines = Math.min(before.length - leftBody.length + (after.length - rightBody.length), 2);
+	return `${leftBody}${"\n".repeat(seamNewlines)}${rightBody}`;
+}
+
 export function applyBoardMutation(
 	currentRaw: string,
 	input: BoardMutationInput,
@@ -119,7 +135,7 @@ export function applyBoardMutation(
 			};
 		}
 		const replaced = current.slice(0, firstIndex) + repl + current.slice(firstIndex + needle.length);
-		next = repl === "" ? replaced.replace(/\n{3,}/g, "\n\n").trim() : replaced;
+		next = repl === "" ? normalizeDeletionSeam(current, firstIndex, firstIndex + needle.length) : replaced;
 	}
 
 	if (next.length > BOARD_WRITE_MAX_CHARS) {
