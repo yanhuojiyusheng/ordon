@@ -677,8 +677,10 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 /** Check whether a shell command invokes `git stash` (without false positives on comments, plain quoted text or other git subcommands). */
 export function containsGitStashCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
-	// Fast path: pass immediately when the command does not even contain the `stash` token.
-	if (!/\bstash\b/i.test(command)) return false;
+	// No cheap substring gate here: the shell can split the subcommand across adjacent quoted/escaped fragments
+	// (`git 'st'ash`, `git "st"ash`, `git st\ash`), which a plain /\bstash\b/ pre-check misses. The tokenizer below
+	// merges those fragments before the matcher runs and still rejects quoting that keeps `stash` as one unrelated token
+	// (e.g. `echo 'git stash'`, `rg "git stash"`, `# git stash`).
 	return inspectShellCommand(command, depth, tokensInvokeGitStash);
 }
 

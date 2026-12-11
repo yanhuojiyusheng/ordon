@@ -220,6 +220,12 @@ it("worktree: git stash is hard-blocked inside the isolated directory (including
 		'bash -c "git stash pop"',
 		"sh -lc 'git -C . stash'",
 		'(git stash)',
+		// Quoted fragments split the subcommand text; the shell still executes `git stash`, so these must be blocked too.
+		"git 'st'ash",
+		'git "st"ash',
+		"git st'ash'",
+		"git st\"a\"sh pop",
+		"git st\\ash",
 	];
 	for (const cmd of blocked) {
 		expect(containsGitStashCommand(cmd), `a git stash command must be blocked: ${cmd}`).toBe(true);
@@ -238,6 +244,9 @@ it("worktree: git stash is hard-blocked inside the isolated directory (including
 		'rg "git stash" src/',
 		"# git stash is forbidden\ngit status",
 		"pnpm check",
+		// Stash split into separate shell words or only inside quotes is not a git stash invocation.
+		"git 'st' 'ash'",
+		"echo 'git st'ash'",
 	];
 	for (const cmd of allowed) {
 		expect(containsGitStashCommand(cmd), `a safe command should not be false-blocked: ${cmd}`).toBe(false);

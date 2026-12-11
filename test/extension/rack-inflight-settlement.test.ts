@@ -94,6 +94,21 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 		["k2", { text: "rerun", from: 2 }],
 	]);
 	expect(k1?.text === "first result" && k2?.text === "second result", `consecutive tasks with identical text should each be attributed correctly: ${JSON.stringify([k1, k2])}`).toBeTruthy();
+
+	// 8) An empty-body sentinel whose `from` is later than the previous job's range must start at its own `from`, never
+	//    slice the reply of an earlier user turn that happens to sit between the cursor and that offset.
+	const laterSentinelMessages = [
+		{ role: "user", content: [{ type: "text", text: "task alpha" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "alpha result" }] },
+		{ role: "user", content: [{ type: "text", text: "untracked notice" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "notice result" }] },
+	];
+	const [alpha, sentinel] = sliceInflightAnswers(laterSentinelMessages, [
+		["alpha", { text: "task alpha", from: 0 }],
+		["sentinel", { text: "", from: 3 }],
+	]);
+	expect(alpha?.text === "alpha result", `the first job still slices its own range: ${JSON.stringify(alpha)}`).toBeTruthy();
+	expect(sentinel?.text === "" && sentinel?.error === undefined, `a later empty-body sentinel must not borrow the preceding reply: ${JSON.stringify(sentinel)}`).toBeTruthy();
 });
 
 it("rack preflight gating: concurrent prompts pass preflight serially so they never hit _startRun and trigger already processing; the gate never deadlocks after an exception", async () => {

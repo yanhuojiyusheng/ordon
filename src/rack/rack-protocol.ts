@@ -626,9 +626,12 @@ export function sliceInflightAnswers(
 	jobs: ReadonlyArray<readonly [string, InflightPrompt]>,
 ): SlicedPromptAnswer[] {
 	if (jobs.length === 0) return [];
-	let cursor = Math.max(0, jobs[0]![1].from);
+	let cursor = 0;
 	const out: SlicedPromptAnswer[] = [];
 	for (const [id, job] of jobs) {
+		// Each job owns its own delivery offset: an empty-body job must start scanning at `from`, never at a stale cursor that
+		// still sits before it, otherwise it slices the reply of an earlier user turn as its own result.
+		cursor = Math.max(cursor, job.from);
 		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
 		if (job.text) {
 			let matched = cursor < messages.length && userTurnText(messages[cursor]!) === job.text;
