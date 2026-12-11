@@ -1095,6 +1095,9 @@ export class TaskController {
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
+							// A rework reopens accounting: the previous round's "done" marker must not suppress this round's metric,
+							// or an aborted/cancelled rework round would lose its whole increment (the metric gate reads this marker).
+							rec.metricStatus = undefined;
 							rec.lastReworkText = cleanText;
 							rec.reworkCount = nextReworkCount;
 							markDirty();
@@ -1107,6 +1110,7 @@ export class TaskController {
 							plan.prompt = appendReworkPrompt(pending.reworkPrompt, reworkMessage);
 							rec.state = "active";
 							rec.reportedDone = false;
+							rec.metricStatus = undefined;
 							rec.lastReworkText = cleanText;
 							rec.reworkCount = nextReworkCount;
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
@@ -1119,6 +1123,7 @@ export class TaskController {
 							plan.merge = true;
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
+							rec.metricStatus = undefined;
 							rec.lastReworkText = cleanText;
 							rec.reworkCount = nextReworkCount;
 							rec.run.reworkPrompt = plan.prompt;
@@ -1132,6 +1137,7 @@ export class TaskController {
 							plan.merge = true;
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
+							rec.metricStatus = undefined;
 							rec.lastReworkText = cleanText;
 							rec.reworkCount = nextReworkCount;
 							markDirty();
@@ -1139,6 +1145,7 @@ export class TaskController {
 						}
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
+						rec.metricStatus = undefined;
 						rec.lastReworkText = cleanText;
 						rec.reworkCount = nextReworkCount;
 						rec.generation = plan.pending.generation;
@@ -1149,6 +1156,7 @@ export class TaskController {
 					if (activeOrphan) {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
+						rec.metricStatus = undefined;
 						rec.lastReworkText = cleanText;
 						rec.reworkCount = (rec.reworkCount ?? 0) + 1;
 						rec.generation = plan.pending.generation;
@@ -4669,10 +4677,22 @@ export class TaskController {
 		}
 	}
 
+	/**
+	 * Symmetric cleanup of the usage bucket `activatePrimary` bound, for a round that abandons before real delivery (ownership refusal
+	 * or crash retry): leaving it behind keeps a ghost `active` bucket that absorbs later tasks' usage, blocks the watermark alignment
+	 * and rides into the pause snapshot, while a stale `metricBaseline` would book the wrong window into a later round.
+	 */
+	private dropActivatedUsage(taskId: string, pending: QueuedTask): void {
+		this.host.usageTracker.cancelTask(pending.target, pending.generation, taskId, this.host.usageOf(pending.target));
+		pending.metricBaseline = undefined;
+	}
+
 	/** Before the run starts, the ledger ownership is found changed: warn, drop this entry's placeholder and notify the waiters; never write a result. */
 	private abandonScheduledRun(taskId: string, pending: QueuedTask, reason: string): void {
 		const target = pending.target;
 		this.host.onWarning(`Task ${taskId} did not run in this round: ${reason}`);
+		// `activatePrimary` already ran for this round, so the bucket has to be dropped in the same place the round is abandoned.
+		this.dropActivatedUsage(taskId, pending);
 		this.releaseQueueSlot(taskId, pending);
 		this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 			kind: "cancelled",
@@ -4873,6 +4893,8 @@ export class TaskController {
 				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
 				if (beforeRetry) {
 					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${beforeRetry}`);
+					// The crashed first round already activated its bucket; the abandoned retry must not leave it behind.
+					this.dropActivatedUsage(taskId, pending);
 					this.releaseQueueSlot(taskId, pending);
 					this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 						kind: "cancelled",
