@@ -10,6 +10,7 @@ import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -759,6 +760,199 @@ it("task-ledger-persist/H4-Callback misses markDirty: memory and disk must still
 		store.records.get("t-forgot-dirty")?.text,
 		`memory must not stay at the old value: ${JSON.stringify(store.records.get("t-forgot-dirty")?.text)}`,
 	).toBe("Modified body");
+});
+it("task-ledger-persist/H4b-Forgot markDirty on nested fields/array members: the write is still detected and persisted", () => {
+	const fixture = freshProject("ledger-mutation-tracked-nested");
+	const paths = stewardPaths(fixture.dir);
+	seedLedger(paths, [
+		{
+			taskId: "t-forgot-nested",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "seed body",
+			state: "pending_review",
+			createdAt: 1,
+			notes: ["first note"],
+			plan: {
+				steps: [
+					{ title: "step a", status: "pending" },
+					{ title: "step b", status: "pending" },
+				],
+				updatedAt: 1,
+				revision: 1,
+			},
+		},
+	]);
+	const store = new TaskStore(paths, { retry: NO_RETRY });
+	store.load();
+	// Only nested objects/arrays are touched and markDirty is forgotten: an in-place comparison of the record's top-level fields would see nothing.
+	const res = store.mutate((tasks) => {
+		const rec = expectDefined(tasks.get("t-forgot-nested"), "seeded record");
+		rec.notes?.push("second note");
+		const secondStep = rec.plan?.steps[1];
+		if (secondStep) secondStep.status = "done";
+		return "nested changed";
+	});
+	expect(
+		res.applied,
+		`A nested change must still count as applied: ${JSON.stringify(res)}`,
+	).toBe(true);
+	const onDisk = readTaskLedger(paths).get("t-forgot-nested");
+	expect(
+		onDisk?.notes,
+		`An array member appended without markDirty must be persisted: ${JSON.stringify(onDisk?.notes)}`,
+	).toEqual(["first note", "second note"]);
+	expect(
+		onDisk?.plan?.steps[1]?.status,
+		`A nested field written without markDirty must be persisted: ${JSON.stringify(onDisk?.plan)}`,
+	).toBe("done");
+	expect(
+		store.records.get("t-forgot-nested")?.notes,
+		`memory must not stay at the old value either: ${JSON.stringify(store.records.get("t-forgot-nested")?.notes)}`,
+	).toEqual(["first note", "second note"]);
+});
+it("task-ledger-persist/H4c-Forgot markDirty on map-level set/delete: the row move is still persisted", () => {
+	const fixture = freshProject("ledger-mutation-tracked-map");
+	const paths = stewardPaths(fixture.dir);
+	seedLedger(paths, [
+		{
+			taskId: "t-moved-from",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "seed body",
+			state: "pending_review",
+			createdAt: 1,
+		},
+	]);
+	const store = new TaskStore(paths, { retry: NO_RETRY });
+	store.load();
+	const res = store.mutate((tasks) => {
+		const rec = expectDefined(tasks.get("t-moved-from"), "seeded record");
+		tasks.delete("t-moved-from");
+		tasks.set("t-moved-to", { ...rec, taskId: "t-moved-to" });
+		return "moved";
+	});
+	expect(
+		res.applied,
+		`A map-level move must still count as applied: ${JSON.stringify(res)}`,
+	).toBe(true);
+	expect(
+		[...ledgerIds(paths)].sort(),
+		`delete/set without markDirty must be persisted: ${JSON.stringify(ledgerIds(paths))}`,
+	).toEqual(["t-moved-to"]);
+	expect(
+		readTaskLedger(paths).get("t-moved-to")?.text,
+		"the moved row must keep its body",
+	).toBe("seed body");
+	expect(
+		[store.records.has("t-moved-from"), store.records.has("t-moved-to")],
+		`memory must follow the move: ${JSON.stringify([...store.records.keys()])}`,
+	).toEqual([false, true]);
+});
+it("task-ledger-persist/H4d-Read-only callback: no ledger rewrite, and iteration/mutation views stay consistent with disk", () => {
+	const fixture = freshProject("ledger-mutation-readonly-callback");
+	const paths = stewardPaths(fixture.dir);
+	seedLedger(paths, [
+		{
+			taskId: "t-read-a",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "a",
+			state: "pending_review",
+			createdAt: 1,
+		},
+		{
+			taskId: "t-read-b",
+			target: "w2",
+			assigner: "w1",
+			assignerLabel: "w1",
+			text: "b",
+			state: "queued",
+			createdAt: 2,
+		},
+	]);
+	const store = new TaskStore(paths, { retry: NO_RETRY });
+	store.load();
+	const before = ledgerBytes(paths);
+	const inodeBefore = statSync(paths.tasks).ino;
+	// Walking every read view (`size`/`has`/`get`/`keys`/`values`/`entries`/`for..of`/`forEach`) must not look like a change: no write, and memory is refreshed from disk.
+	const res = store.mutate((tasks) => {
+		const ids = [...tasks.keys()];
+		const iterated = [...tasks];
+		const values = [...tasks.values()];
+		const visited: string[] = [];
+		tasks.forEach((rec, taskId) => visited.push(`${taskId}:${rec.text}`));
+		expect(tasks.size).toBe(2);
+		expect(tasks.has("t-read-missing")).toBe(false);
+		expect(tasks.get("t-read-missing")).toBe(undefined);
+		expect(ids.sort()).toEqual(["t-read-a", "t-read-b"]);
+		expect(iterated.map(([taskId]) => taskId).sort()).toEqual(["t-read-a", "t-read-b"]);
+		expect(values.map((rec) => rec.text).sort()).toEqual(["a", "b"]);
+		expect(visited.sort()).toEqual(["t-read-a:a", "t-read-b:b"]);
+		return iterated.length;
+	});
+	expect(res.applied, `a read-only callback must still be applied: ${JSON.stringify(res)}`).toBe(true);
+	expect(
+		sameBytes(before, ledgerBytes(paths)),
+		"a callback that changed nothing must not rewrite the ledger",
+	).toBeTruthy();
+	expect(
+		statSync(paths.tasks).ino,
+		"a callback that changed nothing must not re-create the file (atomic write renames a new inode in)",
+	).toBe(inodeBefore);
+	expect(
+		store.records.size,
+		"memory is still refreshed from the ledger read inside the lock",
+	).toBe(2);
+});
+it("task-ledger-persist/H4e-Callback throws after mutating: nothing is persisted, memory is not half-updated, and the next mutation stays consistent", () => {
+	const fixture = freshProject("ledger-mutation-rollback");
+	const paths = stewardPaths(fixture.dir);
+	seedLedger(paths, [
+		{
+			taskId: "t-rollback",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "original",
+			state: "pending_review",
+			createdAt: 1,
+			notes: ["kept"],
+		},
+	]);
+	const store = new TaskStore(paths, { retry: NO_RETRY });
+	store.load();
+	const before = ledgerBytes(paths);
+	expect(() =>
+		store.mutate((tasks) => {
+			const rec = expectDefined(tasks.get("t-rollback"), "seeded record");
+			rec.text = "half-written";
+			rec.notes?.push("lost");
+			throw new Error("boom");
+		}),
+		"a business failure inside the callback must reach the caller unchanged",
+	).toThrowError("boom");
+	expect(
+		sameBytes(before, ledgerBytes(paths)),
+		"a failed callback must leave the ledger bytes untouched (no half-applied write)",
+	).toBeTruthy();
+	expect(
+		store.records.get("t-rollback")?.text,
+		`memory must not be half-updated: ${JSON.stringify(store.records.get("t-rollback")?.text)}`,
+	).toBe("original");
+	// The next mutation re-reads the ledger inside the lock: it must build on the disk state, not on the discarded in-callback edits.
+	const retried = store.mutate((tasks) => {
+		const rec = expectDefined(tasks.get("t-rollback"), "record after rollback");
+		expect(rec.text, "a rolled-back edit must not leak into the next callback").toBe("original");
+		expect(rec.notes).toEqual(["kept"]);
+		rec.text = "recovered";
+		return "ok";
+	});
+	expect(retried.applied, `the next clean mutation must be applied: ${JSON.stringify(retried)}`).toBe(true);
+	expect(readTaskLedger(paths).get("t-rollback")?.text).toBe("recovered");
 });
 it("task-ledger-persist/I4a-Other terminal already finished (row deleted): done receipt must not be registered, and still returns to original dispatcher (boss / original minister)", async () => {
 	// Scene A1: the original dispatcher is boss (carrying the cross-level critical too, proving "an unregistered header must not drop the escalation reason").

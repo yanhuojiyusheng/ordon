@@ -598,6 +598,141 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	return { tasks: map, legacyMigrated: [...migrated], legacyUnverified: [...unverified] };
 }
 
+interface LedgerChangeTracker {
+	/** Set by every write observed through the tracked view (and by `markDirty`). */
+	dirty: boolean;
+	/** tracked object -> proxy: one record always maps to the same proxy inside a callback, so `get` twice yields the same `===` value. */
+	proxies: WeakMap<object, object>;
+	/** proxy -> raw target: values written back through the view are stored as plain data, never as a proxy. */
+	targets: WeakMap<object, object>;
+}
+
+function isTrackableObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+function untrackValue(value: unknown, tracker: LedgerChangeTracker): unknown {
+	return isTrackableObject(value) ? (tracker.targets.get(value) ?? value) : value;
+}
+
+/**
+ * Tracked view of one record (nested objects and arrays are wrapped lazily on access, so `rec.run.sender = x` or `rec.notes.push(x)` is seen too).
+ *
+ * The wrapper exists only for the duration of a `TaskStore.mutate` callback: `syncMemory` and the write side always receive the raw
+ * ledger objects, so no proxy ever lands in a state file or in this process's in-memory ledger.
+ *
+ * Known limit of a proxy: it is not `structuredClone`-able (the clone algorithm rejects proxies). Nothing inside a callback clones the
+ * record it is handed (the only `structuredClone` there clones `entry.bossPlan`, an outside value); clone a raw record outside the
+ * callback, or JSON round-trip it, if that ever changes.
+ */
+function trackObject<T extends object>(target: T, tracker: LedgerChangeTracker): T {
+	const tracked = tracker.proxies.get(target);
+	if (tracked) return tracked as T;
+	const proxy = new Proxy(target, {
+		get(source, key) {
+			const value = Reflect.get(source, key, source);
+			if (typeof value === "function") {
+				/* Methods run against the tracked view: `push`/`sort`/`splice` on a nested array still trip the write traps. */
+				return (...args: unknown[]) => Reflect.apply(value, proxy, args.map((arg) => untrackValue(arg, tracker)));
+			}
+			return isTrackableObject(value) ? trackObject(value, tracker) : value;
+		},
+		/* A write through the view is exactly what used to be discovered by comparing the serialized ledger before/after: now it is the trigger itself. */
+		set(source, key, value) {
+			tracker.dirty = true;
+			return Reflect.set(source, key, untrackValue(value, tracker), source);
+		},
+		defineProperty(source, key, descriptor) {
+			tracker.dirty = true;
+			const next = "value" in descriptor ? { ...descriptor, value: untrackValue(descriptor.value, tracker) } : descriptor;
+			return Reflect.defineProperty(source, key, next);
+		},
+		deleteProperty(source, key) {
+			tracker.dirty = true;
+			return Reflect.deleteProperty(source, key);
+		},
+	});
+	tracker.proxies.set(target, proxy);
+	tracker.targets.set(proxy, target);
+	return proxy;
+}
+
+function* trackedRecords(values: IterableIterator<UnifiedTaskRecord>, tracker: LedgerChangeTracker): IterableIterator<UnifiedTaskRecord> {
+	for (const record of values) yield trackObject(record, tracker);
+}
+
+function* trackedEntries(
+	entries: IterableIterator<[string, UnifiedTaskRecord]>,
+	tracker: LedgerChangeTracker,
+): IterableIterator<[string, UnifiedTaskRecord]> {
+	for (const [taskId, record] of entries) yield [taskId, trackObject(record, tracker)];
+}
+
+/**
+ * Tracked view of the freshly parsed ledger map for one `mutate` callback: `get`/`values`/`entries`/`for...of`/`forEach` hand out tracked
+ * records, and `set`/`delete`/`clear` store raw values.
+ *
+ * Completeness of this safety net (why the old full-ledger `JSON.stringify` comparison could go): `commitOnce` re-parses `tasks.json`
+ * on every mutation, so the *only* objects that can be written back to disk are the ones reachable from this map - every route to them
+ * is a callback handle listed above, and a reference captured in an earlier commit points at an older parse, not at this map.
+ */
+function trackLedgerMap(
+	disk: Map<string, UnifiedTaskRecord>,
+	tracker: LedgerChangeTracker,
+): Map<string, UnifiedTaskRecord> {
+	const asRecord = (record: UnifiedTaskRecord): UnifiedTaskRecord => trackObject(record, tracker);
+	const proxy: Map<string, UnifiedTaskRecord> = new Proxy(disk, {
+		get(source, key) {
+			switch (key) {
+				case "size":
+					return source.size;
+				case "has":
+					return (taskId: string) => source.has(taskId);
+				case "keys":
+					return () => source.keys();
+				case "get":
+					return (taskId: string) => {
+						const record = source.get(taskId);
+						return record === undefined ? undefined : asRecord(record);
+					};
+				case "set":
+					return (taskId: string, record: UnifiedTaskRecord) => {
+						tracker.dirty = true;
+						source.set(taskId, untrackValue(record, tracker) as UnifiedTaskRecord);
+						return proxy;
+					};
+				case "delete":
+					return (taskId: string) => {
+						tracker.dirty = true;
+						return source.delete(taskId);
+					};
+				case "clear":
+					return () => {
+						tracker.dirty = true;
+						source.clear();
+					};
+				case "values":
+					return () => trackedRecords(source.values(), tracker);
+				case "entries":
+				case Symbol.iterator:
+					return () => trackedEntries(source.entries(), tracker);
+				case "forEach":
+					return (
+						visit: (record: UnifiedTaskRecord, taskId: string, map: Map<string, UnifiedTaskRecord>) => void,
+						thisArg?: unknown,
+					) => {
+						source.forEach((record, taskId) => visit.call(thisArg, asRecord(record), taskId, proxy));
+					};
+				default: {
+					const value = Reflect.get(source, key, source);
+					return typeof value === "function" ? value.bind(source) : value;
+				}
+			}
+		},
+	});
+	return proxy;
+}
+
 /* Entry point for callers that only need the task table (the migrated legacy list is back-read/passed through on demand by the write side, see `TaskLedgerWriteOptions.legacyMigrated`). */
 export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
 	return readTaskLedgerState(paths, options).tasks;
@@ -985,16 +1120,16 @@ export class TaskStore {
 					error,
 				);
 			}
-			let dirty = false;
-   // A callback may change records yet forget markDirty (71 call sites rely on manual discipline, and multi-row edits are where it is missed most).
-   // When missed, the old implementation still did syncMemory(disk) and returned applied:true: memory stayed at the old disk value, nothing was written,
-   // yet the caller carried on believing it had taken effect. So `dirty` is only a speed hint for "probably needs a write",
-   // not the semantic switch for "whether to persist" - as soon as the snapshot differs before and after the callback, it writes as usual.
-			const before = JSON.stringify([...disk.entries()]);
+			// A callback may change records yet forget markDirty (71 call sites rely on manual discipline, and multi-row edits are where it is missed most).
+			// When missed, the old implementation still did syncMemory(disk) and returned applied:true: memory stayed at the old disk value, nothing was written,
+			// yet the caller carried on believing it had taken effect. The callback therefore edits a *tracked view* of the freshly parsed ledger
+			// (`trackLedgerMap`): any write that can reach disk - a record field, a nested object/array, or `set`/`delete`/`clear` -
+			// marks `dirty` itself, so a forgotten `markDirty` still persists, and no `JSON.stringify` snapshot is needed to find out.
+			const tracker: LedgerChangeTracker = { dirty: false, proxies: new WeakMap(), targets: new WeakMap() };
 			let result: T;
 			try {
-				result = mutate(disk, () => {
-					dirty = true;
+				result = mutate(trackLedgerMap(disk, tracker), () => {
+					tracker.dirty = true;
 				});
 			} catch (error) {
     // The callback must run **exactly once**: a busy lock raised from inside the callback must never be mistaken by the outer loop for "lock not acquired"
@@ -1015,8 +1150,7 @@ export class TaskStore {
     // business failure and is thrown as-is in both modes - wrapping it as a persistence failure would be swallowed into silence by the degraded path.
 				throw error;
 			}
-			if (!dirty && JSON.stringify([...disk.entries()]) !== before) dirty = true;
-			if (dirty) {
+			if (tracker.dirty) {
 				try {
 					writeTaskLedger(this.paths, disk, {
 						onLegacyFault: (message) => this.reportLegacyFault(message),
