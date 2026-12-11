@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import type { NotPromise } from "../project/lock.js";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
@@ -491,9 +492,12 @@ export class TaskController {
 	 *   async main flow of member processes and receipts, where throwing would break the dispatch/submission main chain.
 	 *
 	 * Returns `TaskStoreMutation<T>`: `applied: false` means this change was **not persisted**, and the caller must not treat it as success.
+	 *
+	 * The callback is a passthrough into `TaskStore.mutate`'s `withStateLock` transaction, so it keeps the same
+	 * `T & NotPromise<T>` constraint: an async/thenable callback must stay a compile error at this boundary too.
 	 */
 	mutateAssignedTasks<T>(
-		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
+		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
 		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T> {
 		return this.host.taskStore.mutate(mutate, {

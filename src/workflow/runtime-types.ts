@@ -1,3 +1,4 @@
+import type { NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { MemberContextBlock, RackEvent, RoleDistillSpec } from "../rack/rack-protocol.js";
@@ -378,7 +379,7 @@ export interface RuntimeHost {
 	): void;
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks<T>(
-		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T,
+		mutate: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
 		// // `closing` may only be injected by the host (process shutdown = no persistence and no warnings); callers must not override it.
 		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T>;

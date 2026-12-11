@@ -116,8 +116,13 @@ const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;
  */
 const heldPathLocks = new Set<string>();
 
-/** Reject thenables: an async callback here should be a compile error, not a runtime early unlock. */
-type NotPromise<T> = "then" extends keyof T ? never : unknown;
+/**
+ * Reject thenables: an async callback here should be a compile error, not a runtime early unlock.
+ *
+ * Exported so transaction wrappers that forward a callback into `withStateLock` (e.g. `TaskStore.mutate`) can carry
+ * the same constraint instead of narrowing the in-lock result to `unknown` and casting it back.
+ */
+export type NotPromise<T> = "then" extends keyof T ? never : unknown;
 
 /** Default wait for `withFileLock`: compacting a lock takes only a few synchronous syscalls, so 5s is plenty and will not stall the main flow too long. */
 const FILE_LOCK_TIMEOUT_MS = 5_000;
@@ -126,8 +131,8 @@ const FILE_LOCK_TIMEOUT_MS = 5_000;
 const LOCK_BUSY = Symbol("lock-busy");
 
 /**
- * Take/release one lock file (re-entrancy table above); the generic is not constrained by `NotPromise`, so the three
- * public helpers can reuse it.
+ * Take/release one lock file (re-entrancy table above); the generic itself is not constrained by `NotPromise` (the
+ * public helpers add it to their own `run` parameter), so the three public helpers can reuse it.
  *
  * When `busy` is set, lock contention does not throw `ProjectBusyError` but returns the marker, leaving the caller to
  * decide.

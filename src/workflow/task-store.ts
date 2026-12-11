@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { ProjectBusyError, withStateLock } from "../project/lock.js";
+import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
 import { legacyLogFile, reportFile, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
@@ -905,8 +905,13 @@ export class TaskStore {
 		}
 	}
 
+	/**
+  * The callback runs inside `withStateLock`, so it must be synchronous: `T & NotPromise<T>` makes an `async`,
+  * promise-returning or thenable callback a compile error (as `pnpm typecheck`), never a silent early unlock followed by
+  * a read-then-write continuing outside the transaction.
+  */
 	mutate<T>(
-		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
+		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
 		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
 		if (options?.closing) {
@@ -947,12 +952,13 @@ export class TaskStore {
 
  /* One complete commit after taking the lock: read disk -> callback once -> write disk -> sync memory only after the write succeeded. */
 	private commitOnce<T>(
-		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T,
+		mutate: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
 		options?: TaskStoreMutateOptions<T>,
 	): TaskStoreMutation<T> {
-  // `withStateLock`'s generic requires a synchronous, non-thenable callback; the in-lock result is narrowed as unknown and then asserted back to `T`.
+  // The callback's non-thenable constraint is checked at the `mutate` boundary above, so the in-lock result keeps its full
+  // `TaskStoreMutation<T>` type instead of being narrowed to `unknown` and cast back (a cast would hide a future regression).
   // TaskStore.mutate already has its own configurable retry loop, so a single attempt passes timeoutMs: 0 explicitly to stop retries stacking onto busy_timeout.
-		const committed = withStateLock(this.paths, (): unknown => {
+		const committed = withStateLock(this.paths, (): TaskStoreMutation<T> => {
 			let disk: Map<string, UnifiedTaskRecord>;
 			let legacyRead: LegacyAssignedRead | undefined;
 			let legacyMigrated: string[] | undefined;
@@ -1049,7 +1055,7 @@ export class TaskStore {
 			}
 			return { applied: true, value: result };
 		}, { timeoutMs: 0 });
-		return committed as TaskStoreMutation<T>;
+		return committed;
 	}
 
  /* One not-persisted warning: the same text is printed once per 5 seconds to avoid flooding. */
