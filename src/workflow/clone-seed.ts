@@ -102,11 +102,14 @@ function shortEntryId(): string {
 	return randomBytes(4).toString("hex");
 }
 
-/** Strip residual Steward injection blocks, `<system-reminder>` and `bili [ACP]` marker lines from the text. */
+/**
+ * Strip residual Steward injection blocks, `<system-reminder>` and `bili [ACP]` marker lines from the text.
+ * The injection header is only recognized at a line start: a body that merely mentions `[STEWARD ACTIVE` inline must survive.
+ */
 export function scrubInjectedText(raw: string): string {
 	let text = raw;
-	text = text.replace(/\[STEWARD ACTIVE[^\]]*\][\s\S]*?\[\/STEWARD ACTIVE\]/gi, "");
-	text = text.replace(/\[STEWARD ACTIVE[^\]]*\][\s\S]*$/gi, "");
+	text = text.replace(/^\[STEWARD ACTIVE[^\]]*\][\s\S]*?\[\/STEWARD ACTIVE\]/gim, "");
+	text = text.replace(/^\[STEWARD ACTIVE[^\]]*\][\s\S]*$/gim, "");
 	text = text.replace(/<steward-(?:active|context)\b[^>]*>[\s\S]*?<\/steward-(?:active|context)>/gi, "");
 	text = text.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, "");
 	text = text.replace(/^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\][^\n]*$/gmu, "");
