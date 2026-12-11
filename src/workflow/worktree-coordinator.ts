@@ -28,9 +28,9 @@ import {
 	removeHeldLockFile,
 	removeWorktree,
 	repoRoot,
-	ROOT_WORKTREE_GIT_LOCK_ID,
 	resolveMergeTarget,
 	reviewBaseOf,
+	rootWorktreeGitLockFile,
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
@@ -1145,11 +1145,11 @@ export class WorktreeCoordinator {
 			} else {
 				// Root target: no managed worktree exists, so concurrent front-ends merging into the same root main directory
 				// would otherwise run `git add`/`commit`/`merge` and cleanup at the same time (index.lock collisions or staging
-				// from the wrong scene). One fixed root-level git write mutex serializes them across processes. It is acquired
+				// from the wrong scene). One project-level git write mutex serializes them across teams and processes. It is acquired
 				// after the source worktree's exclusive lock, keeps the existing source → target git-write lock order, and is
 				// non-blocking: a competing merge reports a friendly retry instead of waiting (so no cross-process deadlock).
 				try {
-					releaseTargetGit = acquireWorktreeLock(worktreeGitLockFile(record.root, ROOT_WORKTREE_GIT_LOCK_ID, this.paths.teamName), "exclusive");
+					releaseTargetGit = acquireWorktreeLock(rootWorktreeGitLockFile(record.root), "exclusive");
 				} catch (error) {
 					if (error instanceof ProjectBusyError) {
 						return {

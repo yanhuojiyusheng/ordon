@@ -1,7 +1,8 @@
 import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
+import { STEWARD_LOCK_DIR } from "../../src/project/paths.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { freshRepo, spawnBusyLockProbe, waitForChildFile } from "./_worktree-fixture.ts";
@@ -14,9 +15,15 @@ it("root-merge lock: a concurrent root merge is refused with a friendly busy mes
 		const record = wt.createWorktree({ root: dir, taskId: "t-root-merge" });
 		writeFileSync(join(record.path, "root-merge.txt"), "from task\n", "utf8");
 
-		// The root git write mutex has one fixed cross-process key: every merge into the root main directory uses it.
-		const rootGitLock = wt.worktreeGitLockFile(dir, wt.ROOT_WORKTREE_GIT_LOCK_ID, rt.paths.teamName);
-		expect(rootGitLock.includes("worktree-git-__root__.sqlite"), `the root mutex must use a stable fixed key, actual ${rootGitLock}`).toBeTruthy();
+		// The root git write mutex has one fixed cross-process key and lives in the project lock directory: every team merging
+		// into the same root main directory must serialize on the very same file, so a team-scoped path would let two teams merge at once.
+		const rootGitLock = wt.rootWorktreeGitLockFile(dir);
+		expect(rootGitLock, `the root mutex must use a stable fixed key in the project lock directory, actual ${rootGitLock}`).toBe(
+			join(dir, STEWARD_LOCK_DIR, "worktree-git-__root__.sqlite"),
+		);
+		// Regression guard: the old team-scoped path stayed under `.pi/steward-locks/teams/<team>/`, invisible to another team's merge.
+		expect(rootGitLock.includes(`${join(STEWARD_LOCK_DIR, "teams")}`), `the root mutex must not be team-scoped: ${rootGitLock}`).toBe(false);
+		expect(dirname(rootGitLock), "the root mutex must sit directly in the project lock directory").toBe(join(dir, STEWARD_LOCK_DIR));
 		const signal = join(dir, "root-git-signal");
 		const ack = join(dir, "root-git-ack");
 		const holder = spawnBusyLockProbe(rootGitLock, signal, ack);

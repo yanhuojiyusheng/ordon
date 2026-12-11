@@ -45,12 +45,25 @@ describe("fault: error summaries and error screen", () => {
 		expect(inZh(multi), `plain strings should also keep only the first line: ${inZh(multi)}`).toBe("readState failed");
 	});
 
+	it("fault: a thrown string whose first line looks like a stack frame is still shown instead of 'unknown error'", () => {
+		// A string exception may itself begin with `at ` (e.g. a tool error quoting a frame); skipping it would degrade the summary to the fixed copy.
+		const frameLike = "at parseJunit (/repo/src/team/junit.ts:42:11): unexpected token";
+		expect(inZh(frameLike), `a frame-looking thrown string must keep its text: ${inZh(frameLike)}`).toBe(frameLike);
+		expect(inEn(frameLike), "the same text passes through under en").toBe(frameLike);
+		// A pure stack text (nothing but frames) falls back to its first frame rather than the fixed copy: it is the only information there is.
+		const framesOnly = "    at a (/repo/a.ts:1:1)\n    at b (/repo/b.ts:2:2)";
+		expect(inZh(framesOnly), `all-frame input must keep its first frame: ${inZh(framesOnly)}`).toBe("at a (/repo/a.ts:1:1)");
+		// When a real message line exists after frames, the message still wins: ordinary stacks must not surface a frame.
+		const frameThenMessage = "at a (/repo/a.ts:1:1)\nreadState failed";
+		expect(inZh(frameThenMessage), `a message after frames must win: ${inZh(frameThenMessage)}`).toBe("readState failed");
+	});
+
 	it("fault: undefined / null / objects / non-empty strings never use JSON.stringify and yield fixed fallback copy", () => {
 		for (const value of [undefined, null, {}, { code: "EACCES" }, 42, true, Symbol("boom"), () => {}]) {
 			const text = inZh(value);
 			expect(text, `${String(value)} should fall back to fixed copy, actual ${text}`).toBe("未知错误");
 		}
-		// An empty string, or a string of stack frames only, goes through the same fallback — never return an empty string (the error screen would be left with just the title).
+		// An empty (or whitespace-only) message goes through the same fallback — never return an empty string (the error screen would be left with just the title).
 		expect(inZh(""), "empty strings should fall back to fixed copy").toBe("未知错误");
 		expect(inZh("   \n\t  "), "whitespace-only strings should fall back to fixed copy").toBe("未知错误");
 		expect(inZh(new Error("")), "Errors keep the name: message shape").toBe("Error:");
@@ -95,5 +108,18 @@ describe("fault: error summaries and error screen", () => {
 		const wide = errorScreenLines(10, 3, "a very long title that will not fit", undefined);
 		expect(wide.length === 3 && wide.every((line) => displayWidth(line) <= 10), "over-wide titles should clip to the column width").toBe(true);
 		expect(wide.some((line) => line.includes("…")), "over-wide titles should carry an ellipsis").toBe(true);
+	});
+
+	it("fault: a single-row error screen keeps the title (the reason is the part that gives way)", () => {
+		// `height=1` used to place the reason into row 0 and pushed the title off-screen: the user saw the detail without what failed.
+		const oneRow = errorScreenLines(40, 1, "steward view failed", "reason: boom");
+		expect(oneRow.length, "line count should equal terminal height").toBe(1);
+		expect(oneRow[0]?.includes("steward view failed"), `the title must survive height=1: ${oneRow[0]}`).toBe(true);
+		expect(oneRow[0]?.includes("reason: boom"), "one row cannot show both; the reason gives way").toBe(false);
+		// With two rows both still fit, so the normal title/reason pairing must not regress.
+		const twoRows = errorScreenLines(40, 2, "steward view failed", "reason: boom");
+		expect(twoRows.length).toBe(2);
+		expect(twoRows.some((line) => line.includes("steward view failed")), `title on two rows: ${twoRows.join("|")}`).toBe(true);
+		expect(twoRows.some((line) => line.includes("reason: boom")), `reason on two rows: ${twoRows.join("|")}`).toBe(true);
 	});
 });

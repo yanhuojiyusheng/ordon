@@ -10,18 +10,21 @@ const MAX_ERROR_COLS = 200;
 const UNKNOWN_ERROR: BilingualText = { en: "unknown error", zh: "未知错误" };
 
 /**
- * Split an exception message into its first meaningful line: take the first line by newline, then skip stack
- * frames that start with `at `.
+ * Split an exception message into its first meaningful line: take the first non-stack line by newline.
  *
  * Order matters: `sanitizeCellText` collapses newlines into spaces (`replaceControlCharacters`), so sanitizing
  * before splitting by newline would glue a multi-line stack into one line inside the summary — split first.
+ *
+ * A thrown string may itself start with `at ` (e.g. `throw "at parse failed"`), so frames are skipped only when a
+ * later real line exists: all-frame input falls back to its first line instead of the fixed "unknown error" copy.
  */
 function firstLine(text: string): string {
-	for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
-		const line = raw.trim();
-		if (line && !/^at\s/.test(line)) return line;
-	}
-	return "";
+	const lines = text
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((raw) => raw.trim())
+		.filter(Boolean);
+	return lines.find((line) => !/^at\s/.test(line)) ?? lines[0] ?? "";
 }
 
 /**
@@ -70,7 +73,9 @@ export function errorScreenLines(width: number, height: number, title: string, d
 		out[row] = " ".repeat(pad) + clipped;
 	};
 	const mid = Math.floor(h / 2);
-	place(mid - (detail ? 1 : 0), title);
-	if (detail) place(mid, detail);
+	// With a single row the title is the only thing that fits: showing the reason instead would lose what failed.
+	const showDetail = Boolean(detail) && h >= 2;
+	place(mid - (showDetail ? 1 : 0), title);
+	if (detail && showDetail) place(mid, detail);
 	return out;
 }

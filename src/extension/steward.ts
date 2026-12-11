@@ -480,21 +480,6 @@ function notifyReport(
 	if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 }
 
-/**
- * Language pass-through shim: the UI department's new signatures in `src/tui/**` (`renderGoalTreePlain` / `hireApprovalDialog`'s `language?`
- * parameter and `ViewConfig.language`) are not merged into this department branch yet, so wiring is added here behind optional params and tightened after the merge.
- */
-const renderGoalTreePlainWithLang = renderGoalTreePlain as unknown as (
-	rows: Parameters<typeof renderGoalTreePlain>[0],
-	language?: StewardLanguage,
-) => ReturnType<typeof renderGoalTreePlain>;
-const hireApprovalDialogWithLang = hireApprovalDialog as unknown as (
-	ctx: Parameters<typeof hireApprovalDialog>[0],
-	request: Parameters<typeof hireApprovalDialog>[1],
-	signal: Parameters<typeof hireApprovalDialog>[2],
-	language?: StewardLanguage,
-) => ReturnType<typeof hireApprovalDialog>;
-
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const lang = currentLang(runtime.config);
@@ -660,7 +645,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const taskHistory = runtime.taskHistory?.() ?? [];
 			if (parsed.tab === "goals") {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
-				const goalLines = renderGoalTreePlainWithLang(goalRows, runtime.config.language ?? "en");
+				const goalLines = renderGoalTreePlain(goalRows, runtime.config.language ?? "en");
 				notifyReport(
 					ctx,
 					goalLines.length > 0
@@ -673,7 +658,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail, lang });
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
-				const goalLines = renderGoalTreePlainWithLang(goalRows, lang);
+				const goalLines = renderGoalTreePlain(goalRows, lang);
 				if (goalLines.length > 0) lines.push("", ...goalLines);
 			}
 			if (lines.length === 0) {
@@ -1127,7 +1112,7 @@ export default function (pi: ExtensionAPI) {
 				sessionId: runtimeSessionId,
 				defaultModel: bossModelOf(ctx),
 				requestHireApproval: (request, signal) =>
-					hireApprovalDialogWithLang(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
+					hireApprovalDialog(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// Land in the boss session as role:"user" instead of inventing a custom message — the boss can keep working next turn.
 					// sendUserMessage delivers synchronously and throws by itself when the session has been swapped; catching the exception here is enough.

@@ -357,6 +357,16 @@ export function worktreeGitLockFile(root: string, taskId: string, teamName: stri
 	return join(stewardPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
 }
 
+/**
+ * The repository-level git write mutex for merges into the root main directory.
+ *
+ * It must live in the project lock directory, not a team-private one: the root main directory is shared by every team,
+ * so a team-scoped path would let two teams merge the same repository at once (index.lock collisions, staging from the wrong scene).
+ */
+export function rootWorktreeGitLockFile(root: string): string {
+	return join(root, STEWARD_LOCK_DIR, `worktree-git-${ROOT_WORKTREE_GIT_LOCK_ID}.sqlite`);
+}
+
 const LOCK_SIDECAR_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
 
 /**
