@@ -389,7 +389,10 @@ export function checkBossDirectCommandGate(
 	if (actingSuperiorOfMember(team, target) === "boss") return undefined;
 
 	const ancestors = ancestorManagersOf(team, target);
-	const responsible = [...ancestors].reverse().find((item) => Boolean(item.manager));
+	// `ancestorManagersOf` lists departments near-first (own department, then its parents), so the nearest on-duty
+	// manager is the first entry whose seat is filled. Reversing this chain would name the farthest ancestor instead
+	// of the target's direct superior, e.g. reporting boss→d1(m1)→d2(m2)→member as m1 rather than m2.
+	const responsible = ancestors.find((item) => Boolean(item.manager));
 	if (!responsible?.manager) return undefined;
 	const lead = responsible.manager;
 	const actionHint =
