@@ -341,12 +341,18 @@ export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM):
 	return `${worktreeBranchPrefix(teamName)}${slug(taskId)}`;
 }
 
+/**
+ * Fixed lock id for the repository root's git write mutex: merges into the root main directory have no managed worktree
+ * to key the lock by, so every front-end/process uses this same key and they serialize on one file.
+ */
+export const ROOT_WORKTREE_GIT_LOCK_ID = "__root__";
+
 /** The corresponding team's worktree lock file; reclaimable by the caller once checkout and index are cleaned. */
 export function worktreeLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return join(stewardPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
 }
 
-/** Short-lived git write mutex for the corresponding worktree (serializes cross-process concurrent merge / sync, without conflicting with long-lived members' shared lock). */
+/** Short-lived git write mutex for the corresponding worktree (serializes cross-process concurrent merge / sync, without conflicting with long-lived members' shared lock); the root main directory uses `ROOT_WORKTREE_GIT_LOCK_ID`. */
 export function worktreeGitLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return join(stewardPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
 }

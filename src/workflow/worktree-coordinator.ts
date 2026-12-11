@@ -28,6 +28,7 @@ import {
 	removeHeldLockFile,
 	removeWorktree,
 	repoRoot,
+	ROOT_WORKTREE_GIT_LOCK_ID,
 	resolveMergeTarget,
 	reviewBaseOf,
 	shouldIsolateTask,
@@ -1073,7 +1074,8 @@ export class WorktreeCoordinator {
 
 	/** Find the managed worktree corresponding to the merge target (undefined when merging into the root repository). */
 	private targetWorktreeFor(record: WorktreeRecord, plan: MergeTargetPlan, explicitTarget: boolean): WorktreeRecord | undefined {
-		// Lock only the canonical target actually in effect: a root target (including a parentPath pointing at a root alias) has no managed worktree to lock.
+		// Lock only the canonical target actually in effect. A root target (including a parentPath pointing at a root alias) has
+		// no managed worktree, but mergeWorktree still takes the root-level git write mutex below.
 		if (!plan.isNested) return undefined;
 		const records = this.worktreeList();
 		// Record paths are already canonicalDir-normalized at creation; compare with the normalized target directly, avoiding a second realpath jitter.
@@ -1139,6 +1141,26 @@ export class WorktreeCoordinator {
 							`合并目标工作树 ${targetRecord.taskId} 记录已变化或已清理，请刷新后重试。`,
 						),
 					};
+				}
+			} else {
+				// Root target: no managed worktree exists, so concurrent front-ends merging into the same root main directory
+				// would otherwise run `git add`/`commit`/`merge` and cleanup at the same time (index.lock collisions or staging
+				// from the wrong scene). One fixed root-level git write mutex serializes them across processes. It is acquired
+				// after the source worktree's exclusive lock, keeps the existing source → target git-write lock order, and is
+				// non-blocking: a competing merge reports a friendly retry instead of waiting (so no cross-process deadlock).
+				try {
+					releaseTargetGit = acquireWorktreeLock(worktreeGitLockFile(record.root, ROOT_WORKTREE_GIT_LOCK_ID, this.paths.teamName), "exclusive");
+				} catch (error) {
+					if (error instanceof ProjectBusyError) {
+						return {
+							ok: false,
+							...msg(
+								"the root main directory is busy: another process is merging, syncing or cleaning it up; retry later.",
+								"根主目录正被另一进程合并、同步或清理，稍后再试。",
+							),
+						};
+					}
+					throw error;
 				}
 			}
 			try {
