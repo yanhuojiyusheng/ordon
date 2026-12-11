@@ -139,7 +139,7 @@ export const TXT = {
 		noRecentOutput: { en: "(no recent output)", zh: "（暂无近期输出）" },
 		normalMode: { en: "normal", zh: "普通" },
 		defaultValue: { en: "default", zh: "默认" },
-		planHead: { en: "Plan: {done}/{total} steps", zh: "执行计划：{done}/{total} steps" },
+		planHead: { en: "Plan: {done}/{total} steps{note}", zh: "执行计划：{done}/{total} steps{note}" },
 	},
 	inflight: {
 		running: { en: "running", zh: "运行" },

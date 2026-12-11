@@ -9,6 +9,7 @@
  */
 
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizeCellText } from "./view/canvas.js";
 
 /** One themed text segment: `[color, text, bold?]`. */
 export type Seg = readonly [color: string, text: string, bold?: boolean];
@@ -21,7 +22,7 @@ export const GUTTER = { top: "╭─ ", side: "│ ", joint: "├─ ", plain: "
 
 /** Total display width of several segments (CJK characters count as 2 columns). */
 export function segWidth(segs: readonly Seg[]): number {
-	return segs.reduce((sum, [, text]) => sum + visibleWidth(text), 0);
+	return segs.reduce((sum, [, text]) => sum + visibleWidth(sanitizeCellText(text)), 0);
 }
 
 /**
@@ -31,8 +32,12 @@ export function segWidth(segs: readonly Seg[]): number {
 export function segLine(segs: readonly Seg[], width: number, paint: Painter): string {
 	let room = width;
 	let out = "";
-	for (const [color, text, bold] of segs) {
-		if (room <= 0 || !text) continue;
+	for (const [color, raw, bold] of segs) {
+		if (room <= 0) continue;
+		// Foreign output (task names, codenames, plan notes) may carry terminal escapes: strip them before measuring
+		// width, otherwise an injected `\x1b[2J` reaches the terminal and widths are computed on the wrong text.
+		const text = sanitizeCellText(raw);
+		if (!text) continue;
 		const w = visibleWidth(text);
 		if (w <= room) {
 			out += paint(color, text, bold);

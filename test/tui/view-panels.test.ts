@@ -869,3 +869,80 @@ it("view/tasks-panel: once the detail target is cleared live, navigation input i
 	comp.handleInput("\t");
 	expect(panel(comp).tasksTab, `after the detail target disappears, Tab should keep switching tabs: ${panel(comp).tasksTab}`).toBe("plans");
 });
+
+it("view/detail-plan: member, in-flight task and waiting-node detail pages all show the plan note", () => {
+	const team = dev<Team>({
+		version: 1,
+		createdAt: "",
+		root: "/tmp/detail-plan-view",
+		departments: [{ name: "eng", manager: "m1", members: ["m1", "w1"] }],
+		members: {
+			m1: { name: "m1", codename: "Lin", role: "manager", department: "eng", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "Alex", role: "worker", department: "eng", hiredAt: "", sessionFile: "" },
+		},
+	});
+	const feed = new ViewFeed();
+	const statuses = new Map([["w1", { name: "w1", state: "waiting", lastEventAt: 4_000, taskId: "t-plan" }]]);
+	const plan = {
+		note: "分三步走",
+		steps: [
+			{ title: "第一步", status: "done" as const },
+			{ title: "第二步", status: "in_progress" as const },
+		],
+		updatedAt: 2_000,
+		revision: 1,
+	};
+	const source = dev<SnapshotSource>({
+		...makeSnapshotSource(team, { statuses }),
+		waitingTargets: () => new Map([["boss", ["w1"]]]),
+		inFlightTasks: () => [
+			{
+				taskId: "t-plan",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Alex",
+				department: "eng",
+				state: "active",
+				title: "Plan rendering",
+				text: "Render the plan note on every detail page",
+				createdAt: 1_000,
+				plan,
+			},
+		],
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 5_000, lang: "zh" });
+	const layout = computeLayout(snap, 130, 40, { page: 0, scrollY: 0, timelineMode: "hidden" });
+	const palette = createPalette(undefined, false, "zh");
+	const plain = (state: Record<string, unknown>): string =>
+		renderViewLines(snap, layout, palette, dev<RenderState>({ lang: "zh", now: 5_000,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: false,
+			tasksTab: "inflight",
+			tasksCursor: 0,
+			tasksDetailOpen: false,
+			tasksDetailScroll: 0,
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+			...state,
+		}))
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+
+	// Member detail page (render.ts `drawMemberDetail`).
+	const memberDetail = plain({ detailId: "w1" });
+	expect(memberDetail.includes("执行计划：1/2 steps · 分三步走") && memberDetail.includes("第二步"), `member detail dropped the plan note: \n${memberDetail}`).toBeTruthy();
+
+	// In-flight task detail page.
+	const taskDetail = plain({ tasksOpen: true, tasksTab: "inflight", tasksCursor: 0, tasksDetailOpen: true });
+	expect(taskDetail.includes("执行计划：1/2 steps · 分三步走"), `task detail dropped the plan note: \n${taskDetail}`).toBeTruthy();
+
+	// Waiting-node detail page (the node's related task carries the same plan).
+	const waitingDetail = plain({ tasksOpen: true, tasksTab: "waiting", tasksCursor: 1, tasksDetailOpen: true });
+	expect(waitingDetail.includes("执行计划：1/2 steps · 分三步走"), `waiting-node detail dropped the plan note: \n${waitingDetail}`).toBeTruthy();
+});

@@ -923,3 +923,37 @@ it("panel: defaults to en when no language is passed (same as DEFAULT_CONFIG.lan
 	const prompt = focusPrompt({ focus: "w1", lines: () => rows } as unknown as Parameters<typeof focusPrompt>[0]);
 	expect(prompt?.startsWith("▸ Talking to Alex"), `focus hint row defaults to English too: ${prompt}`).toBeTruthy();
 });
+
+it("panel: terminal control sequences in codename, task name and plan note are stripped before width is measured", () => {
+	const plan = {
+		note: "阶段\u001b[31m二\u001b[0m",
+		steps: [{ title: "核对", status: "in_progress" as const }],
+		updatedAt: 1,
+		revision: 1,
+	};
+	const rows = [runRow("w1", "阿\u001b[2J岩", { plan, planDone: 0, planTotal: 1, recent: ["ok"] })];
+	const panel = panelWith({ lines: () => rows, focus: "w1", currentTask: "修 \u001b[2J文档" }, "zh");
+	for (const width of [80, 120]) {
+		for (const line of panel.render(width)) {
+			expect(!line.includes("\u001b"), `panel row leaked a terminal escape at ${width} columns: ${JSON.stringify(line)}`).toBeTruthy();
+			expect(visibleWidth(line), `panel row with escapes measured wrong at ${width} columns (${visibleWidth(line)}): ${JSON.stringify(line)}`).toBeLessThanOrEqual(width);
+		}
+	}
+	const text = panel.render(120).join("\n");
+	expect(text.includes("阿岩"), `stripped codename should keep its visible characters: ${text}`).toBeTruthy();
+	expect(text.includes("阶段二"), `stripped plan note should keep its visible characters: ${text}`).toBeTruthy();
+	expect(text.includes("修 文档"), `stripped task name should keep its visible characters: ${text}`).toBeTruthy();
+});
+
+it("panel: a focused member's plan and log stay within the 9-row panel cap, with a hint for truncated steps", () => {
+	const steps = Array.from({ length: 30 }, (_, i) => ({ title: `步骤${i + 1}`, status: "pending" as const }));
+	const plan = { note: "批注", steps, updatedAt: 1, revision: 1 };
+	const recent = Array.from({ length: 20 }, (_, i) => `输出 ${i + 1}`);
+	const rows = [runRow("w1", "阿岩", { plan, recent, planDone: 0, planTotal: 30 })];
+	const lines = panelOf(rows, "w1").render(120);
+	// `MAX_PANEL_ROWS` (ui.ts) is 9; the status row is the only row outside it.
+	expect(lines.length, `focused panel grew to ${lines.length} rows (cap 9 + status): ${JSON.stringify(lines)}`).toBeLessThanOrEqual(10);
+	const text = lines.join("\n");
+	expect(text.includes("另有"), `truncated plan steps must show a hint: ${text}`).toBeTruthy();
+	expect(text.includes("输出 20"), `the live log tail must remain visible: ${text}`).toBeTruthy();
+});

@@ -772,16 +772,40 @@ export class StewardPanel implements Component {
 				width,
 			),
 		);
-		if (focused.plan?.steps.length) {
-			if (focused.plan.note) out.push(this.line([["borderMuted", GUTTER.side], ["muted", focused.plan.note]], width));
-			for (const step of focused.plan.steps) out.push(this.line([["borderMuted", GUTTER.side], ...this.stepSegs(step)], width));
+		// Everything below the header shares the MAX_PANEL_ROWS cap: the plan comes first, and one log row is always
+		// kept so the member's live output never disappears behind a long step tree.
+		const bodyBudget = MAX_PANEL_ROWS - 1;
+		const steps = focused.plan?.steps ?? [];
+		const note = focused.plan?.note ?? "";
+		let planRows = 0;
+		if (steps.length) {
+			const noteRows = note ? 1 : 0;
+			const planBudget = Math.max(1, bodyBudget - 1);
+			const want = noteRows + steps.length;
+			if (want <= planBudget) {
+				if (noteRows) out.push(this.line([["borderMuted", GUTTER.side], ["muted", note]], width));
+				for (const step of steps) out.push(this.line([["borderMuted", GUTTER.side], ...this.stepSegs(step)], width));
+				planRows = want;
+			} else {
+				// Reserve one row of the plan budget for the truncation hint itself.
+				const shown = Math.max(0, planBudget - noteRows - 1);
+				if (noteRows) out.push(this.line([["borderMuted", GUTTER.side], ["muted", note]], width));
+				for (const step of steps.slice(0, shown)) out.push(this.line([["borderMuted", GUTTER.side], ...this.stepSegs(step)], width));
+				out.push(
+					this.line(
+						[ ["borderMuted", GUTTER.side], ["dim", pickLang(lang, { en: `… +${steps.length - shown} steps`, zh: `… 另有 ${steps.length - shown} 步` })] ],
+						width,
+					),
+				);
+				planRows = planBudget;
+			}
 		}
 		const marker = "  ";
 		const room = Math.max(1, width - GUTTER.side.length - marker.length);
 		const win = focusWindow(
 			focused.recent ?? [],
 			focused.lastText,
-			FOCUS_WINDOW_ROWS,
+			Math.max(1, Math.min(FOCUS_WINDOW_ROWS, bodyBudget - planRows)),
 			room,
 			focused.state === "running" ? pickLang(lang, TEXT.thinking) : undefined,
 		);
