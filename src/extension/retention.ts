@@ -82,7 +82,7 @@ export const SIGNAL3_REANCHOR_TURNS = 8;
 export const DEFAULT_CACHE_TTL_MS = Number.POSITIVE_INFINITY;
 
 export interface LiveContextOptions {
-	/** How many consecutive requests without a free window, counted from the first dirty moment, trigger a self-initiated re-anchor (default 12; <= 1 means re-anchor at once). */
+	/** How many consecutive requests without a free window, counted from the first dirty moment, trigger a self-initiated re-anchor (default 33; <= 1 means re-anchor at once). */
 	lazyReanchorTurns?: number;
 	/** Optional: how many idle milliseconds count as cache TTL expiry for piggybacking (default `Infinity`, i.e. disabled; <= 0 or `Infinity` also disables it). */
 	cacheTtlMs?: number;

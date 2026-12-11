@@ -95,13 +95,13 @@ Cross-checked item by item against `pi-steward-review-df68bb6.md`. Unit tests in
 | E2E-1 | Fixed. Each test specifies an independent `--session-dir` and collects only this project's JSONL. Receipts must correspond to the task ID returned by the `talk` tool and the completion report. |
 | E2E-2 | Fixed. Compares the position of the first `propose_plan`, the `steward-plan` record after user confirmation, and the first `hire`. In this actual session they are at lines 16, 18 and 20. |
 
-## This Round's Closing Gates (measured 2026-11-28)
+## This Round's Closing Gates (measured 2026-12-11)
 
 | Command or scenario | Result |
 | --- | --- |
 | `pnpm typecheck` | passed |
-| `pnpm unit` | ≥ 954 tests all passing (normal environment; live counts per `pnpm unit` output) |
-| `pnpm check:docs` | ≥ 23 checks all passing (live counts per `pnpm check:docs` output) |
+| `pnpm unit` | ≥ 1280 tests all passing (normal environment; live counts per `pnpm unit` output) |
+| `pnpm check:docs` | ≥ 41 checks all passing (live counts per `pnpm check:docs` output) |
 | `pnpm e2e --budget 340` | ≥ 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 checks passed |
 | `git diff --check` | passed |

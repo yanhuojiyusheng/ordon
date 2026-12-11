@@ -36,6 +36,9 @@ const listTestFiles = (dir, prefix = "test") =>
 		return entry.isFile() && entry.name.endsWith(".test.ts") ? [rel] : [];
 	});
 const testScripts = listTestFiles("test");
+// Count real `it(...)` registrations. Conditional/skipped variants (`it.skip`, `it.skipIf`, `it.todo`) never run
+// as written cases, so they must not inflate the gate-table baseline; `it.each(...)` still counts once.
+const countItRegistrations = (text) => (text.match(/^\s*it(?:\.(?!skip|todo)[\w$]+[^(\n]*)?\s*\(/gm) ?? []).length;
 /**
  * Legacy-domain exit list: a domain migrated into `test/` must drop its old `.mjs` and keep every original
  * case name, so a migration cannot quietly drop or rename cases.
@@ -249,12 +252,25 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 		const line = roleLine(role);
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} must include get_task`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} must include plan`);
+		// Bidirectional exactness: the doc row must list precisely the code set, so a stale extra tool
+		// (e.g. worktree on worker, board on reviewer) is caught as well as a missing one.
+		const codeTools = new Set((line.match(/"[^"]+"/g) ?? []).map((s) => s.slice(1, -1)));
 		for (const [label, doc] of [["README", readme], ["DESIGN", design]]) {
 			const row = doc.split("\n").find((ln) => new RegExp(`^\\|\\s*${role}\\b`).test(ln)) ?? "";
-			assert(row.includes("get_task"), `${label}'s ${role} role-tool table misses get_task`);
-			assert(row.includes("plan"), `${label}'s ${role} role-tool table misses plan`);
+			assert(row !== "", `${label} is missing the ${role} role-tool table row`);
+			const docTools = new Set((row.split("|")[2] ?? "").split(/[+/]/).map((s) => s.trim()).filter(Boolean));
+			const missing = [...codeTools].filter((tool) => !docTools.has(tool));
+			const extra = [...docTools].filter((tool) => !codeTools.has(tool));
+			assert(missing.length === 0, `${label}'s ${role} role-tool table misses: ${missing.join(", ")}`);
+			assert(extra.length === 0, `${label}'s ${role} role-tool table lists tools absent from ROLE_TOOLS: ${extra.join(", ")}`);
 		}
 	}
+});
+
+// The registration counter itself must ignore skipped/todo tests, otherwise a parked case would silently satisfy the gate.
+check("Gate counter: it.skip / it.skipIf / it.todo are not counted as registered cases", () => {
+	const fixture = ["it(\"a\", fn);", "it.each([1])(\"b\", fn);", "it.skip(\"c\", fn);", "it.skipIf(true)(\"d\", fn);", "it.todo(\"e\");"].join("\n");
+	assert(countItRegistrations(fixture) === 2, `counter must count only the two runnable registrations, got ${countItRegistrations(fixture)}`);
 });
 
 // M6/M7: roster concurrency semantics must be documented, otherwise nobody knows why revision/tombstones still exist.
@@ -873,8 +889,8 @@ check("Migration: migrated domains left the legacy runner and every case name is
 	for (const domain of migratedDomains) {
 		assert(existsSync(join(root, domain.file)), `migrated domain file is missing: ${domain.file}`);
 		const text = read(domain.file);
-		// The count must accept `it(...)` plus variants such as `it.skipIf(...)(...)` / `it.each(...)(...)`, counted as one registration each.
-		const registered = (text.match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
+		// The count accepts `it(...)` plus `it.each(...)(...)` (one registration each) but ignores `it.skip` / `it.skipIf` / `it.todo`.
+		const registered = countItRegistrations(text);
 		assert(
 			registered === domain.cases.length,
 			`${domain.file} registers ${registered} cases while the migration list has ${domain.cases.length}`,
@@ -883,13 +899,13 @@ check("Migration: migrated domains left the legacy runner and every case name is
 	}
 });
 
-// The closing gate table only verifies "measured count >= documented baseline", so parallel worktrees adding unit
-// tests do not keep colliding on the same row; real dropped / unregistered cases are caught by Vitest's own execution
-// report (the passed/failed summary of `pnpm unit`).
+// The closing gate table verifies "measured count >= documented baseline", so parallel worktrees adding unit tests do
+// not keep colliding on the same row; the baseline is pinned to the measured count, so dropping any unreferenced case
+// pushes the count below it and fails here (rather than only showing up in an ad-hoc Vitest run).
 check("Resolution table: gate-table baselines do not exceed measured counts", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
 	// Single track: the measured count only counts `it(...)` registrations in `test/**/*.test.ts`.
-	const unitCount = testScripts.flatMap((file) => read(file).match(/^\s*it(?:\.\w+[^(\n]*)?\s*\(/gm) ?? []).length;
+	const unitCount = testScripts.reduce((sum, file) => sum + countItRegistrations(read(file)), 0);
 	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	const latestIdx = table.lastIndexOf("## This Round's Closing Gates");
