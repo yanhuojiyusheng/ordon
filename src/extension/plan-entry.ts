@@ -79,7 +79,8 @@ export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string):
 							: undefined;
 				return { teamName: entryTeam, task: legacyTask };
 			}
-			return undefined;
+			// An unknown version may come from a newer host: skip it instead of letting it hide an older valid snapshot on the same branch.
+			continue;
 		}
 	} catch {
 		// Old sessions / non-interactive hosts lack the full sessionManager API: treat it as having no snapshot.

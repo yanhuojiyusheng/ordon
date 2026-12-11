@@ -1875,13 +1875,13 @@ export function parseSettingCliAssignment(
 		case "growthApprovalThreshold": {
 			const lower = val.toLowerCase();
 			const num = lower.endsWith("%") ? Number(lower.slice(0, -1)) / 100 : Number(lower);
-			if (!Number.isFinite(num) || num < 0) {
+			if (!Number.isFinite(num) || num < 0 || num > 1) {
 				return {
 					ok: false,
 					message:
 						pickLang(lang, {
-							en: "growthApprovalThreshold must be a number or percentage >= 0 (e.g. 0.3 / 30%)",
-							zh: "growthApprovalThreshold 必须为 ≥ 0 的数字或百分比（如 0.3 / 30%）",
+							en: "growthApprovalThreshold must be a number or percentage between 0 and 1 (e.g. 0.3 / 30%, max 100%)",
+							zh: "growthApprovalThreshold 必须为 0～1 之间的数字或百分比（如 0.3 / 30%，上限 100%）",
 						}),
 				};
 			}

@@ -60,6 +60,25 @@ it("settings/cli-duration: stallTimeoutMs reports illegal input (including a NaN
 	expect(Number.isNaN(durationPatch("stallTimeoutMs", "120s") as number)).toBe(false);
 });
 
+it("settings/cli-duration: growthApprovalThreshold stays within the panel's 0–1 (0–100%) range so approval cannot be silently disabled", () => {
+	// The panel caps this ratio at 100%; a CLI value above 1 never triggers the expansion-approval gate at all.
+	for (const bad of ["1.5", "2", "101%", "150%", "-0.1", "-10%"]) {
+		const res = parseSettingCliAssignment("growthApprovalThreshold", bad);
+		expect(res.ok, `growthApprovalThreshold=${bad} must be rejected`).toBe(false);
+	}
+	for (const [value, expected] of [
+		["0", 0],
+		["0.3", 0.3],
+		["30%", 0.3],
+		["1", 1],
+		["100%", 1],
+	] as const) {
+		const res = parseSettingCliAssignment("growthApprovalThreshold", value);
+		expect(res.ok, `growthApprovalThreshold=${value} is in range and must be accepted`).toBe(true);
+		if (res.ok) expect(res.patch.growthApprovalThreshold, `growthApprovalThreshold=${value} should parse to ${expected}`).toBe(expected);
+	}
+});
+
 it("settings/cli-duration: other numeric branches likewise never let NaN through silently (regression guard)", () => {
 	for (const [key, value] of [
 		["growthApprovalThreshold", "abc"],

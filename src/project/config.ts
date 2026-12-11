@@ -138,11 +138,11 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		[K in keyof StewardConfig]-?: StewardConfig[K] extends number ? K : never;
 	}[keyof StewardConfig];
 
-	const pickNumber = (key: NumberKey, min: number, int = false): number => {
+	const pickNumber = (key: NumberKey, min: number, int = false, max?: number): number => {
 		const value = raw[key];
 		const fallback = base[key];
 		if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-		if (value < min) return fallback;
+		if (value < min || (max !== undefined && value > max)) return fallback;
 		return int ? Math.floor(value) : value;
 	};
 
@@ -233,7 +233,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		maxDepartmentDepth: pickNumber("maxDepartmentDepth", 1, true),
 		directSpanRemindThreshold: pickNumber("directSpanRemindThreshold", 0, true),
 		hireApprovalMinSize: pickNumber("hireApprovalMinSize", 1, true),
-		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0),
+		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0, false, 1),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
 		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
 		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 0, true), 2_147_483_647),

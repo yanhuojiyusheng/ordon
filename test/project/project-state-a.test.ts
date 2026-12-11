@@ -233,6 +233,12 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	expect(rackSpawnEnv(6, { PI_CODEMODE_MAX_WORKERS: "12" }).PI_CODEMODE_MAX_WORKERS, "an explicit user PI_CODEMODE_MAX_WORKERS must not be overridden").toBe("12");
 	expect(pickConfig({}, "config.json").codemode, "codemode should be enabled by default").toBe(true);
 	expect(pickConfig({ codemode: false }, "config.json").codemode, "config should support disabling codemode").toBe(false);
+	// The panel allows 0–100%; a config ratio >1 would silently disable the growth approval gate, so out-of-range values must fall back.
+	expect(pickConfig({ growthApprovalThreshold: 1 }, "config.json").growthApprovalThreshold, "a 100% ratio is still legal").toBe(1);
+	expect(
+		pickConfig({ growthApprovalThreshold: 1.5 }, "config.json").growthApprovalThreshold,
+		"a >1 ratio must fall back to the default instead of silently disabling approval",
+	).toBe(__load6.DEFAULT_CONFIG.growthApprovalThreshold);
 	const preview = statusModule.describeTool("codemode", {
 		code: "// @options: {\"timeout_ms\": 5000}\n\nconst out = await tools.ls({});\nreturn out;",
 	});
