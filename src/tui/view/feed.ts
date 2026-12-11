@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { tryFileLock, withFileLock } from "../../project/lock.js";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { ProjectBusyError, tryFileLock, withFileLock } from "../../project/lock.js";
 import { replaceFileAtomic } from "../../project/atomic-file.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
@@ -18,6 +18,12 @@ import type {
 } from "./types.js";
 
 const MAX_MESSAGES = 500;
+/**
+ * Bound for a timeline append waiting on the shared `<timeline>.lock`. Startup compaction can hold it while it reads and
+ * rewrites a large log, so an append must never wait unbounded on the TUI's main thread (#15); past this bound it goes to
+ * the per-message pending spool instead (#32), which is durable and can never land in the inode compaction is renaming away.
+ */
+const TIMELINE_APPEND_LOCK_MS = 200;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
 /** Bubble lifetime: start + 4.8s (the credited ts, or now when replayed with `r`); with `motion: on` nothing is drawn while the target is taking off or in flight (see render), so a single instant message stays visible about 3.1–4.0s after arrival; a later message overrides the same card's bubble and resets the deadline; with `motion: off` no arrows fly and the bubble is always drawn until the deadline; closing the view does not clear bubbles. */
@@ -26,13 +32,6 @@ const BUBBLE_TEXT_MAX_COLS = 420;
 const ACTIVITY_BUCKETS = 12;
 const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
-/**
- * Upper bound for the timeline append's lock wait. `pushMessage` runs on the TUI main thread, and the wait is a synchronous
- * SQLite busy-wait, so the 5s default (`withFileLock`) froze the whole UI whenever another process held the lock during
- * startup compaction. A real compaction holds it only for a few synchronous syscalls, so 200ms already absorbs every transient
- * collision; an append that cannot get in by then takes the existing lockless fallback instead of stalling the main loop.
- */
-const TIMELINE_APPEND_LOCK_TIMEOUT_MS = 200;
 /** Allowlist of non-shell tools whose argument summary may safely be restored during history replay (strict M13: bash/codemode and the like never restore historical arguments). */
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"create_task",
@@ -70,6 +69,74 @@ const VALID_MESSAGE_KINDS = new Set<ViewMessageKind>([
 	"user",
 	"system",
 ]);
+
+/** Directory holding one complete sidecar file per timeline append that could not take the shared lock in time. */
+function pendingTimelineDir(file: string): string {
+	return `${file}.pending`;
+}
+
+/**
+ * Publish one append line into the sidecar spool without touching the shared timeline.
+ *
+ * The write goes to a private `.tmp` name first and is renamed to its final `.jsonl` name only once complete, so a reader
+ * draining the spool can never observe a half-written line; the final name is unique per append, so draining never has to
+ * truncate a file another process may still be appending to.
+ */
+function writePendingTimelineLine(file: string, line: string): void {
+	const dir = pendingTimelineDir(file);
+	mkdirSync(dir, { recursive: true });
+	const base = `${Date.now()}-${process.pid}-${randomUUID()}`;
+	const tmp = join(dir, `${base}.tmp`);
+	writeFileSync(tmp, line, "utf8");
+	renameSync(tmp, join(dir, `${base}.jsonl`));
+}
+
+/** Complete sidecar files in creation-name order; missing directory or unreadable entries simply yield none. */
+function pendingTimelineFiles(file: string): string[] {
+	try {
+		return readdirSync(pendingTimelineDir(file))
+			.filter((name) => name.endsWith(".jsonl"))
+			.sort()
+			.map((name) => join(pendingTimelineDir(file), name));
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Fold the sidecar spool back into the timeline. Callers must hold `<timeline>.lock`: this is the only writer allowed to
+ * append to the timeline besides pushMessage's own locked append, so a compaction rename can never race these lines.
+ * Each file is removed only after its line was appended; a crash in between can at worst duplicate a line, which recovery
+ * dedupes by message identity, never lose one.
+ */
+function drainPendingTimeline(file: string): void {
+	for (const pending of pendingTimelineFiles(file)) {
+		try {
+			const raw = readFileSync(pending, "utf8");
+			if (raw.trim().length > 0) {
+				appendFileSync(file, `${fileEndsWithNewline(file) ? "" : "\n"}${raw.trim()}\n`, "utf8");
+			}
+			unlinkSync(pending);
+		} catch {
+			// Keep this sidecar for the next drain instead of dropping the line.
+		}
+	}
+}
+
+/** Lines still sitting in the spool (for recovery, even when the lock was unavailable at attach time). */
+function readPendingTimelineLines(file: string): string[] {
+	const lines: string[] = [];
+	for (const pending of pendingTimelineFiles(file)) {
+		try {
+			for (const line of readFileSync(pending, "utf8").split(/\r?\n/)) {
+				if (line.trim().length > 0) lines.push(line);
+			}
+		} catch {
+			// An unreadable sidecar will be retried by the next drain.
+		}
+	}
+	return lines;
+}
 
 interface ActivitySeries {
 	bucketId: number;
@@ -219,8 +286,24 @@ export class ViewFeed {
 			return { messages: loaded, lineCount: lines.length };
 		};
 		try {
+			// Fold completed sidecar appends back before loading, whenever the lock is free right now (non-blocking: a concurrent
+			// compaction keeps them in the spool, where they are still loaded below and drained by the next locked writer).
+			try {
+				tryFileLock(`${filePath}.lock`, () => {
+					drainPendingTimeline(filePath);
+					return true;
+				});
+			} catch {
+				// A spool/drain failure must not block startup; the closed sidecars stay put and are retried later.
+			}
 			const legacy = legacyFilePath && legacyFilePath !== filePath ? loadFile(legacyFilePath) : { messages: [], lineCount: 0 };
 			const current = loadFile(filePath);
+			// Sidecars still in the spool belong to the current timeline: merge them into the in-memory history even when they
+			// could not be drained above, so a late append is visible immediately and is not re-ordered behind a restart.
+			for (const line of readPendingTimelineLines(filePath)) {
+				const parsed = parseTimelineMessage(line, this.lang);
+				if (parsed) current.messages.push(parsed);
+			}
 			const currentTrimmed = current.messages.length > MAX_MESSAGES ? current.messages.slice(-MAX_MESSAGES) : current.messages;
 			// If the on-disk total exceeds the cap, compact it back to the latest MAX_MESSAGES entries at startup to avoid unbounded growth (legacy-path files are never rewritten).
 			// Compaction must re-read inside the lock before writing: what we read before taking the lock may already lag behind appends from other processes,
@@ -229,6 +312,9 @@ export class ViewFeed {
 			if (current.lineCount > MAX_MESSAGES) {
 				try {
 					tryFileLock(`${filePath}.lock`, () => {
+						// Spooled appends are legal timeline lines: merge them before the fresh read so the trim decision and the
+						// retained window below see the complete latest content.
+						drainPendingTimeline(filePath);
 						const fresh = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
 						const lines = fresh.split(/\r?\n/).filter((line) => line.trim().length > 0);
 						if (lines.length <= MAX_MESSAGES) return true;
@@ -529,20 +615,41 @@ export class ViewFeed {
 				const line = `${JSON.stringify(msg)}\n`;
 				// Appends and startup compaction share one `<timeline>.lock`: while compaction holds it, this side waits for it to let go,
 				// so lines never land in the old inode that rename is about to replace (the 6th hardening round measured 7 of 16 lines lost across 8 concurrent writers).
-				// The wait is bounded by `TIMELINE_APPEND_LOCK_TIMEOUT_MS` (not `withFileLock`'s 5s default): this runs on the TUI main thread,
-				// where a multi-second synchronous wait freezes the whole view. A real compaction keeps the lock for a few syscalls only, so the
-				// short bound still covers it; anything longer means the lock is stuck (or a foreign holder), and writing directly is better
-				// than blocking the main loop - a tiny window risk beats a frozen UI and a silently dropped line.
+				// The wait is bounded (#15): a large compaction may hold the lock longer than a frame can afford, and a direct fallback
+				// append would race exactly that rename. So on timeout the complete line goes to a private sidecar instead (#32);
+				// the next locked append/compaction drains it into the timeline, and recovery reads it even before a drain.
+				let entered = false;
 				try {
 					withFileLock(
 						`${file}.lock`,
 						() => {
+							entered = true;
+							drainPendingTimeline(file);
 							appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
 						},
-						{ timeoutMs: TIMELINE_APPEND_LOCK_TIMEOUT_MS },
+						{ timeoutMs: TIMELINE_APPEND_LOCK_MS },
 					);
-				} catch {
-					appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
+				} catch (error) {
+					if (entered) {
+						// The lock was taken and the callback itself failed (e.g. the disk refused the append): retrying outside the lock
+						// would round the same failure; the message still lives in memory, so just give up on this persistence attempt.
+					} else if (error instanceof ProjectBusyError) {
+						// Timeout: a concurrent compaction may rename the timeline at any moment, so a direct append could land in the
+						// old inode and vanish. Spool the complete line instead; the next locked writer or attach drains it (#32).
+						try {
+							writePendingTimelineLine(file, line);
+						} catch {
+							// A sidecar write failure must not affect the main flow or in-memory display.
+						}
+					} else {
+						// The lock path itself is unusable (directory / read-only / missing): startup compaction cannot run either,
+						// so there is no rename to race and a best-effort direct append still preserves the line as before.
+						try {
+							appendFileSync(file, fileEndsWithNewline(file) ? line : `\n${line}`, "utf8");
+						} catch {
+							// A failed pipeline write does not affect the main flow or in-memory display.
+						}
+					}
 				}
 			} catch {
 				// A failed pipeline write does not affect the main flow or in-memory display.

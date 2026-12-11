@@ -1045,7 +1045,7 @@ it("view/timeline-compact: messages still persist when the timeline lock path is
 	expect(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "the placeholder directory must stay as-is, not rewritten or removed").toBeTruthy();
 });
 
-it("view/pipeline-append: pushMessage does not stall the TUI main thread while another process holds the timeline lock (bounded wait + lockless fallback)", async () => {
+it("view/pipeline-append: pushMessage does not stall the TUI main thread while another process holds the timeline lock (bounded wait + sidecar spool)", async () => {
 	const { spawn } = await import("node:child_process");
 	const { paths } = freshProject("view-append-lock-bound");
 	writeFileSync(paths.timeline, "", "utf8");
@@ -1070,6 +1070,7 @@ it("view/pipeline-append: pushMessage does not stall the TUI main thread while a
 	const holder = spawn(process.execPath, ["-e", holderScript, `${paths.timeline}.lock`], { stdio: ["ignore", "pipe", "inherit"] });
 	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
 	const feed = new ViewFeed();
+	let pushedId = "";
 	try {
 		await new Promise<void>((resolve, reject) => {
 			let out = "";
@@ -1088,27 +1089,126 @@ it("view/pipeline-append: pushMessage does not stall the TUI main thread while a
 		});
 		feed.attachTimeline(paths.timeline);
 		// The wait is a synchronous SQLite busy-wait on the TUI main thread: with the 5s `withFileLock` default the whole view froze for
-		// as long as a foreign holder kept the lock. The append is expected to return within the 200ms bound and fall back to a lockless write.
+		// as long as a foreign holder kept the lock. The append is expected to return within the 200ms bound and spool to sidecar.
 		const startedAt = Date.now();
 		const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "persist while the lock is held elsewhere", ts: 1 }));
 		const elapsed = Date.now() - startedAt;
+		pushedId = pushed.id;
 		expect(elapsed, `while the lock is held, the append must return quickly instead of blocking the main loop; actual ${elapsed}ms`).toBeLessThan(1_000);
-		// The bounded wait may expire, but the message must still reach the display and the pipeline through the lockless fallback.
 		expect(pushed.summary, "the pushed message must be returned as usual").toBe("persist while the lock is held elsewhere");
 		expect(
 			feed.allMessages().length,
 			`the message must still be visible in memory, actual ${feed.allMessages().length} messages`,
 		).toBe(1);
-		const lines = readLines();
-		expect(lines.length, `the lockless fallback must still append the line, actual ${lines.length} rows`).toBe(1);
-		expect(JSON.parse(nth(lines, 0)).id, `persisted content should be the just-pushed message, actual ${nth(lines, 0)}`).toBe(pushed.id);
+		expect(readdirSync(`${paths.timeline}.pending`).filter((name) => name.endsWith(".jsonl")).length, "lock-busy push spools into pending sidecar").toBe(1);
 	} finally {
 		holder.kill("SIGTERM");
 		await new Promise((resolve) => holder.once("exit", resolve));
 	}
-	// Once the foreign holder is gone, the normal locked append path works again: the line is persisted and visible.
+	// Once the foreign holder is gone, the next locked append drains the spooled sidecar and appends the new line in order.
 	const afterRelease = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "persist after the lock is released", ts: 2 }));
-	expect(readLines().length, `after the lock is released the append must still persist, actual ${readLines().length} rows`).toBe(2);
-	expect(JSON.parse(nth(readLines(), 1)).id, "the second line must be the post-release message").toBe(afterRelease.id);
+	const finalRows = readLines();
+	expect(finalRows.length, `after the lock is released, sidecar + new line must both persist, actual ${finalRows.length} rows`).toBe(2);
+	expect(JSON.parse(nth(finalRows, 0)).id, "the first line must be the drained sidecar message").toBe(pushedId);
+	expect(JSON.parse(nth(finalRows, 1)).id, "the second line must be the post-release message").toBe(afterRelease.id);
 });
 
+it("view/timeline-compact: a push that times out on the lock spools its line and survives a concurrent compaction rename", async () => {
+	const { spawn } = await import("node:child_process");
+	const { paths } = freshProject("view-timeline-shortlock-spool");
+	const line = (i: number) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `Entry ${i}` });
+	const pendingDir = `${paths.timeline}.pending`;
+	const releasePath = `${paths.timeline}.release`;
+	const feed = new ViewFeed();
+	// Bind before the file exists so this fixture's setup does not itself trigger a compaction.
+	feed.attachTimeline(paths.timeline);
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => line(i + 1)).join("\n")}\n`, "utf8");
+
+	// Another process holds the timeline lock (as startup compaction does while it rewrites a large log), takes its read
+	// snapshot, then renames only after the main thread pushed: a lockless fallback would land in the old inode and vanish.
+	const holderScript = [
+		"(async () => {",
+		'  const { DatabaseSync } = await import("node:sqlite");',
+		'  const fs = await import("node:fs");',
+		'  const { dirname } = await import("node:path");',
+		"  const [timeline, release] = process.argv.slice(1);",
+		"  fs.mkdirSync(dirname(`${timeline}.lock`), { recursive: true });",
+		'  const db = new DatabaseSync(`${timeline}.lock`, { timeout: 0 });',
+		'  db.exec("BEGIN EXCLUSIVE");',
+		'  process.stdout.write("LOCKED\\n");',
+		'  const lines = fs.readFileSync(timeline, "utf8").split(/\\r?\\n/).filter((one) => one.trim().length > 0);',
+		'  process.stdout.write("READ\\n");',
+		"  const deadline = Date.now() + 10000;",
+		"  while (!fs.existsSync(release)) if (Date.now() > deadline) process.exit(2);",
+		"  const kept = lines.slice(-500).map((one) => JSON.stringify(JSON.parse(one)));",
+		"  const tmp = `${timeline}.tmp.${process.pid}`;",
+		'  fs.writeFileSync(tmp, `${kept.join("\\n")}\\n`, "utf8");',
+		"  fs.renameSync(tmp, timeline);",
+		'  process.stdout.write("RENAMED\\n");',
+		"  try { db.close(); } catch {}",
+		"  process.exit(0);",
+		"})();",
+	].join("\n");
+	const holder = spawn(process.execPath, ["-e", holderScript, paths.timeline, releasePath], { stdio: ["ignore", "pipe", "inherit"] });
+	try {
+		await new Promise<void>((resolve, reject) => {
+			let out = "";
+			const timer = setTimeout(() => reject(new Error("lock holder not ready")), 15_000);
+			holder.stdout.on("data", (chunk) => {
+				out += chunk;
+				if (out.includes("READ")) {
+					clearTimeout(timer);
+					resolve();
+				}
+			});
+			holder.on("exit", (code) => {
+				clearTimeout(timer);
+				reject(new Error(`lock holder exited early with ${code}`));
+			});
+		});
+
+		// The lock is held by the compaction side: the push must give up after the short bound and spool the line instead of
+		// appending locklessly into the inode that rename is about to replace.
+		const startedAt = Date.now();
+		const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "talk", summary: "spooled while compacting", ts: 2000 }));
+		const elapsed = Date.now() - startedAt;
+		expect(elapsed, `a push blocked by compaction must return within the short bound, actual ${elapsed}ms`).toBeLessThan(1_000);
+		const pendingFiles = readdirSync(pendingDir).filter((name) => name.endsWith(".jsonl"));
+		expect(pendingFiles.length, `the timed-out push should leave one sidecar, actual ${JSON.stringify(readdirSync(pendingDir))}`).toBe(1);
+		const beforeRename = readFileSync(paths.timeline, "utf8");
+		expect(beforeRename.includes(pushed.id), "the pushed line must not be appended into the inode compaction is replacing").toBe(false);
+
+		writeFileSync(releasePath, "", "utf8");
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("lock holder did not finish")), 10_000);
+			const onExit = (code: number | null) => {
+				clearTimeout(timer);
+				if (code === 0) resolve();
+				else reject(new Error(`lock holder exited with ${code}`));
+			};
+			if (holder.exitCode !== null) onExit(holder.exitCode);
+			else holder.once("exit", onExit);
+		});
+
+		// Rename happened after the push: the sidecar still holds the line, and attach folds it back once the lock is free.
+		const compacted = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+		expect(compacted.length, `the concurrent compaction should trim to 500 rows, actual ${compacted.length}`).toBe(500);
+		expect(compacted.join("\n").includes(pushed.id), "the pushed line is still only in the sidecar before attach").toBe(false);
+
+		const restored = new ViewFeed();
+		restored.attachTimeline(paths.timeline);
+		const finalLines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+		const ids = finalLines.map((one) => JSON.parse(one).id);
+		expect(ids.length, `attach should drain the sidecar and keep the latest 500 rows, actual ${ids.length} rows`).toBe(500);
+		expect(ids.at(-1), `the drained sidecar line must be last, actual ${ids.at(-1)}`).toBe(pushed.id);
+		expect(readdirSync(pendingDir).filter((name) => name.endsWith(".jsonl")).length, "the drained sidecar should be removed").toBe(0);
+		expect(restored.allMessages().some((one) => one.id === pushed.id), "recovery must still show the spooled message").toBeTruthy();
+		expect(restored.allMessages().length, "recovery keeps the latest 500 rows").toBe(500);
+	} finally {
+		if (holder.exitCode === null && holder.signalCode === null) {
+			holder.kill("SIGKILL");
+			await new Promise((resolve) => holder.once("exit", resolve));
+		}
+		rmSync(releasePath, { force: true });
+	}
+});
