@@ -398,11 +398,14 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
-	if (action === "suspend" || action === "dissolve") {
+	// Only `suspend` lives on the CLI. The old `dissolve` alias was removed: it ran the same whole-department
+	// temporary leave as `suspend`, while the model-side `dept({ action: "dissolve" })` only retires empty shells.
+	// Keeping the alias made one word mean two different things across the CLI and the tools.
+	if (action === "suspend") {
 		const usage = tr(
 			lang,
-			`Usage: /steward dept ${action} <dept> [note] (quote department names that contain spaces: /steward dept ${action} "AI Infra" [note])`,
-			`用法：/steward dept ${action} <部门名> [说明]（带空格的部门名请用引号：/steward dept ${action} "AI Infra" [说明]）`,
+			'Usage: /steward dept suspend <dept> [note] (quote department names that contain spaces: /steward dept suspend "AI Infra" [note])',
+			'用法：/steward dept suspend <部门名> [说明]（带空格的部门名请用引号：/steward dept suspend "AI Infra" [说明]）',
 		);
 		// Space-bearing department names require quotes: a bare second word cannot be told apart from a note vs the name's tail;
 		// the old implementation took only the first token, so `dept suspend AI Infra` looked for a department named `AI`
@@ -410,7 +413,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		let name: string;
 		let note: string;
 		try {
-			const read = readQuotedDeptName(action, rest, 1, lang);
+			const read = readQuotedDeptName("suspend", rest, 1, lang);
 			name = read.value;
 			note = rest.slice(read.next).join(" ").trim();
 		} catch (error) {
@@ -421,14 +424,36 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			ctx.ui.notify(usage, "warning");
 			return;
 		}
-		const ok = await ctx.ui.confirm(
-			tr(lang, `Dissolve "${name}"`, `解散「${name}」`),
-			tr(
+		// A memberless department is not put on leave: `runtime.suspendDepartment` collapses that case into an irreversible
+		// dissolve (roster record, live board and board snapshot removed, no archive and no recall). Read the same tree the
+		// list view uses so the confirm copy cannot promise a recall that will never exist; `?.` keeps command stubs and
+		// older runtimes on the generic copy. The same tree tells us whether suspending changed the child hierarchy for good.
+		const deptLines = runtime.departmentLines?.();
+		const target = deptLines?.find((d) => d.name === name);
+		const empty = target !== undefined && target.members.length === 0;
+		const children = deptLines?.filter((d) => d.parent === name).length ?? 0;
+		const childrenNote = children > 0
+			? tr(
 				lang,
-				"Every member of this department steps away together (their current work pauses and their workspaces are archived); the whole department can be recalled within 30 minutes. Continue?",
-				"整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。继续？",
-			),
-		);
+				` Its ${children} sub-department(s) will move up to the nearest surviving parent; a later recall will not restore the original hierarchy.`,
+				` 它的 ${children} 个子部门将上挂到最近的上级部门，后续召回不会恢复原层级。`,
+			)
+			: "";
+		const confirmTitle = empty
+			? tr(lang, `Dissolve empty department "${name}"`, `解散空部门「${name}」`)
+			: tr(lang, `Suspend "${name}"`, `暂离「${name}」`);
+		const confirmBody = empty
+			? tr(
+				lang,
+				`"${name}" has no members: this permanently dissolves the department (no recall, and its department board is deleted).${childrenNote} Continue?`,
+				`「${name}」没有成员：本次会直接解散该部门（不可召回，部门看板会被删除）。${childrenNote}继续？`,
+			)
+			: tr(
+				lang,
+				`Every member of this department steps away together (their current work pauses and their workspaces are archived); the whole department can be recalled within 30 minutes.${childrenNote} Continue?`,
+				`整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。${childrenNote}继续？`,
+			);
+		const ok = await ctx.ui.confirm(confirmTitle, confirmBody);
 		if (!ok) {
 			ctx.ui.notify(tr(lang, "Cancelled", "已取消"), "info");
 			return;
@@ -501,6 +526,19 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			? await runtime.createDepartment(name, who, parent ? { parent } : undefined)
 			: await runtime.appointManager(name, who);
 		ctx.ui.notify(humanText(lang, result), result.ok ? "info" : "error");
+		return;
+	}
+	if (action === "dissolve") {
+		// `dissolve` is model-side only: it retires an empty-shell department. The CLI keeps `suspend` for
+		// putting a whole department on temporary leave; never silently map this word onto that other action.
+		ctx.ui.notify(
+			tr(
+				lang,
+				"The CLI has no `dept dissolve`: to put a whole live department on temporary leave use /steward dept suspend <dept> [note] (30-minute recall; a department with no members is permanently dissolved instead). Empty-shell dissolution is also available model-side: the boss/manager `dept({ action: \"dissolve\" })` tool retires a department that has no members and no sub-departments.",
+				"CLI 没有 `dept dissolve`：整部门暂离用 /steward dept suspend <部门名> [说明]（30 分钟内可召回；没有成员的部门会直接解散、不可召回）。空壳部门解散也可在模型侧用 `dept({ action: \"dissolve\" })` 工具安全解散无成员、无子部门的空部门。",
+			),
+			"warning",
+		);
 		return;
 	}
 	ctx.ui.notify(

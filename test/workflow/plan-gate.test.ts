@@ -1035,12 +1035,11 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 	return { runtime, paths, run, snap, resumeRecallable, cleanup, heard };
 }
 
-it("dept params: a quoted department name with a space can be suspended/dissolved (real entry point, on-disk change as expected)", async () => {
-	// One project per spelling: dissolving is irreversible (running again only reports "no such department").
+it("dept params: a quoted department name with a space can be suspended (real entry point, on-disk change as expected)", async () => {
+	// One project per spelling: suspension is irreversible in this fixture (the members leave the roster and enter the recall pool).
 	for (const [label, args, tag] of [
 		["double-quoted suspend", 'dept suspend "AI Infra"', "quote"],
-		["single-quoted dissolve", "dept dissolve 'AI Infra'", "single"],
-		["double-quoted dissolve", 'dept dissolve "AI Infra"', "double"],
+		["single-quoted suspend", "dept suspend 'AI Infra'", "single"],
 	]) {
 		const h = await deptHarness(`dept-quote-${tag}`, { department: "AI Infra" });
 		const before = h.snap();
@@ -1051,6 +1050,14 @@ it("dept params: a quoted department name with a space can be suspended/dissolve
 		expect(h.resumeRecallable(), `${label} all three members must enter the recall pool: ${h.snap()}`).toBe(3);
 		h.cleanup();
 	}
+	// The removed CLI spelling must be a zero-write warning at the real entry point too (not just at the command-handler unit level).
+	const dissolved = await deptHarness("dept-dissolve-cli", { department: "AI Infra" });
+	const beforeDissolve = dissolved.snap();
+	const dissolveMsg = await dissolved.run('dept dissolve "AI Infra"');
+	expect(beforeDissolve, `dept dissolve must change nobody: ${dissolveMsg} / ${dissolved.snap()}`).toBe(dissolved.snap());
+	expect(dissolved.resumeRecallable(), `dept dissolve must not populate the recall pool: ${dissolved.snap()}`).toBe(0);
+	expect(dissolveMsg.includes("没有 `dept dissolve`") && dissolveMsg.includes("/steward dept suspend"), `dept dissolve must warn and point at suspend: ${dissolveMsg}`).toBeTruthy();
+	dissolved.cleanup();
 	const h = await deptHarness("dept-bare-suspend", { department: "AI Infra" });
 	// Unquoted: in department commands everything from the second word on is the description, so this looks for a department named AI (which does not exist) —
 	// the point is that it **issues no write**, not splitting the real department apart.

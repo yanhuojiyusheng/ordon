@@ -443,7 +443,7 @@ it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim
 	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
 	const backend = {
 		move: { en: "Moved w1 to eng.", zh: "已将 w1 调至 eng。" },
-		dissolve: { en: "Disbanded empty department \"ops\"", zh: "已解散空部门「ops」" },
+		suspend: { en: "Sent department \"ops\" on temporary leave", zh: "已将部门「ops」整批暂离" },
 		create: { en: "Created department \"eng\" under l1", zh: "已建部门「eng」，部长 l1" },
 		lead: { en: "Manager of \"eng\" is now l2", zh: "「eng」的部长已换成 l2" },
 		recallDept: { en: "Recalled department \"eng\"", zh: "已整部门召回「eng」" },
@@ -460,7 +460,7 @@ it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim
 			runtime: {
 				config: { bossDelivery: "auto", language },
 				moveMembers: async () => reply("move"),
-				suspendDepartment: async () => reply("dissolve"),
+				suspendDepartment: async () => reply("suspend"),
 				createDepartment: async () => reply("create"),
 				appointManager: async () => reply("lead"),
 				recall: async (_target: string, opts?: { department?: boolean }) => reply(opts?.department ? "recallDept" : "recallMember"),
@@ -471,7 +471,7 @@ it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim
 	};
 	const cases: Array<{ key: keyof typeof backend; run: (deps: CommandDeps) => Promise<void> }> = [
 		{ key: "move", run: (d) => handleDeptCommand(["move", "eng", "w1"], d) },
-		{ key: "dissolve", run: (d) => handleDeptCommand(["dissolve", "ops"], d) },
+		{ key: "suspend", run: (d) => handleDeptCommand(["suspend", "ops"], d) },
 		{ key: "create", run: (d) => handleDeptCommand(["new", "eng", "l1"], d) },
 		{ key: "lead", run: (d) => handleDeptCommand(["lead", "eng", "l2"], d) },
 		{ key: "recallDept", run: (d) => handleRecallCommand(["--dept", "eng"], "", d) },

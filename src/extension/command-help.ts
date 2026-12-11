@@ -203,7 +203,7 @@ const HELP_ENTRIES = {
 	},
 	dept: {
 		group: "team",
-		summary: h("Manage multi-level department trees (list, create, move members, appoint leads, dissolve)", "管理多级树形部门（列表、建部/子部门、调人、补任部长、解散）"),
+		summary: h("Manage multi-level department trees (list, create, move members, appoint leads, suspend a department)", "管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离）"),
 		usage: [
 			h(
 				"/steward dept                                          list every department and boss-direct member as a tree",
@@ -222,8 +222,8 @@ const HELP_ENTRIES = {
 				"/steward dept lead <部门名> <成员名>                    部长空缺时补任或更换部门部长",
 			),
 			h(
-				"/steward dept suspend <department> [note]                   dissolve a department and suspend all its members (alias dissolve)",
-				"/steward dept suspend <部门名> [说明]                   解散部门并整批暂离（别名 dissolve）",
+				"/steward dept suspend <department> [note]                   put a whole department on temporary leave (every member steps away and can be recalled within 30 minutes; a department with no members is permanently dissolved instead)",
+				"/steward dept suspend <部门名> [说明]                     整部门暂离（成员一起暂离，30 分钟内可整部门召回；没有成员的部门会直接解散，不可召回）",
 			),
 		],
 		details: [
@@ -234,6 +234,14 @@ const HELP_ENTRIES = {
 			h(
 				'Department names with spaces must be wrapped in double quotes, e.g. `"AI 平台部"`.',
 				"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
+			),
+			h(
+				"`/steward dept suspend` is temporary whole-department leave; a department with no members cannot be put on leave, so the CLI dissolves it permanently instead (no recall; its department board is deleted). The CLI has no `dissolve` subcommand: the model-side boss/manager `dept({ action: \"dissolve\" })` also retires empty shells, and additionally refuses any with sub-departments, pending handover or unmerged worktrees.",
+				"`/steward dept suspend` 是整部门暂离；没有成员的部门无法暂离，CLI 会直接永久解散它（不可召回，部门看板会被删除）。CLI 没有 `dissolve` 子命令：模型侧 boss/部长用 `dept({ action: \"dissolve\" })` 也能退掉空壳部门，并额外拒绝仍有子部门、待交接积压或未合入工作树的部门。",
+			),
+			h(
+				"Suspending a department that still has sub-departments re-parents them to the nearest surviving parent; a later recall brings members back but does not restore the original hierarchy.",
+				"暂离仍有子部门的部门时，子部门会上挂到最近的上级部门；后续召回只恢复成员，不恢复原层级。",
 			),
 			h(
 				"After department changes the affected members' identity and staffing blocks are refreshed with silent notifications; while a lead seat is vacant receipts and reports go to the handover ledger and are delivered in order once a lead is appointed.",

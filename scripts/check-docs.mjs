@@ -1567,6 +1567,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 	const bilingualFixtures = new Set([
 		"test/extension/boss-receipt-delivery.test.ts",
 		"test/extension/command-help-i18n.test.ts",
+		"test/extension/dept-dissolve-semantics.test.ts",
 		"test/extension/dept-settings-clear.test.ts",
 		"test/extension/init-template.test.ts",
 		"test/extension/helpers/make-command-deps.ts",

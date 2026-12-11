@@ -6,7 +6,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
 		description:
-			"create builds a department or sub-department (appoints an existing member as its manager; recommended to batch members in via members); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve safely dissolves an empty-shell department with no seated members, no sub-departments, and no unmerged changes",
+			"create builds a department or sub-department (appoints an existing member as its manager; recommended to batch members in via members); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve retires only an empty-shell department with no seated members, no sub-departments, and no unmerged changes (it never puts a live department on leave; that is the CLI-only /steward dept suspend, and on a department with no members the CLI dissolves it permanently without recall)",
 	}),
 	name: Type.Optional(
 		Type.String({

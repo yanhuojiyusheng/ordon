@@ -4,7 +4,7 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
-		description: "create creates a direct sub-department under your department (appointing its manager from the department's non-manager direct members, optionally moving peer members in); move moves non-manager members between your department and its direct sub-departments; lead replaces or fills the manager of a direct sub-department; dissolve dissolves an empty-shell direct sub-department that has no serving members or sub-departments",
+		description: "create creates a direct sub-department under your department (appointing its manager from the department's non-manager direct members, optionally moving peer members in); move moves non-manager members between your department and its direct sub-departments; lead replaces or fills the manager of a direct sub-department; dissolve dissolves an empty-shell direct sub-department that has no serving members or sub-departments (it never puts a live department on leave; that is the CLI-only /steward dept suspend, and on a department with no members the CLI dissolves it permanently without recall)",
 	}),
 	name: Type.Optional(
 		Type.String({
