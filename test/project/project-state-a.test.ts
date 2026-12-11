@@ -412,6 +412,11 @@ it("read-only sandbox: reviewer rewrites bash through bwrap by default, degradin
 	}
 });
 
+it("markManagedTempDir: rejects a non-absolute path instead of creating a relative dir under cwd", () => {
+	const { markManagedTempDir } = __load8;
+	expect(() => markManagedTempDir("steward-relative-prefix-"), "a relative marker path must fail loudly").toThrow(/requires an absolute path/);
+});
+
 it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no active writes, no lock, and not excluded, subject to a budget", async () => {
 	
 	const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir } = __load8;

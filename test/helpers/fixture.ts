@@ -11,7 +11,7 @@
 import type { ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { afterEach } from "vitest";
 import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
@@ -28,6 +28,9 @@ const children = new Set<ChildProcess>();
  * ends (the site is preserved when `PI_UNIT_KEEP_TMP=1`).
  */
 export function trackTempDir(dir: string): string {
+	// Reject a relative path up front: `rmSync(dir)` in teardown would otherwise delete a same-named directory under the
+	// test process cwd, and the marker would be stamped there instead of in the temp dir the caller created.
+	if (!isAbsolute(dir)) throw new Error(`trackTempDir requires an absolute path, got: ${dir}`);
 	markManagedTempDir(dir);
 	tempDirs.add(dir);
 	return dir;

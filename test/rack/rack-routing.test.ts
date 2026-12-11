@@ -1762,7 +1762,7 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	expect(isRackEvent({ kind: "tool_update", tool: "bash", generation: 1 })).toBe(true);
 
 	// 2) StatusTracker updates lastEventAt without bumping revisionCount (zero prompt-cache churn)
-	const dir = trackTempDir("steward-tool-update-");
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-tool-update-")));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});

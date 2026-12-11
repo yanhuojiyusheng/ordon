@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { acquireProjectLock } from "./lock.js";
 import { STEWARD_LOCK_DIR } from "./paths.js";
 
@@ -68,6 +68,9 @@ function isExcludedPath(candidate: string, excludedResolved: readonly string[]):
 
 /** Write the ownership marker; only marked temp directories are ever swept automatically. */
 export function markManagedTempDir(dir: string): void {
+	// A relative path would silently create/stamp the directory under process.cwd() instead of /tmp, leaving an
+	// unmanaged stray behind and failing to reclaim what the caller created. Require an absolute path explicitly.
+	if (!isAbsolute(dir)) throw new Error(`markManagedTempDir requires an absolute path, got: ${dir}`);
 	const marker: TempOwnerMarker = {
 		version: 1,
 		tool: "pi-steward",
