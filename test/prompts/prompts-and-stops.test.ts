@@ -16,7 +16,9 @@ import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import * as __load0 from "../../src/team/team.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createHireTool as createBossHireTool } from "../../src/tools/boss/hire.ts";
 import { createPlanTool } from "../../src/tools/boss/plan.ts";
+import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPlanTool } from "../../src/tools/member/plan.ts";
 import * as __load4 from "../../src/workflow/inject.ts";
 import * as __load2 from "../../src/workflow/report.ts";
@@ -718,6 +720,33 @@ it("prompts: direct-span threshold defaults to 7 with no rewrite, 0 removes the 
 		`threshold 4.9 should floor to 4: ${fourExisting}`,
 	).toBeTruthy();
 	expect(!fourEmpty.includes("7+") && !fourExisting.includes("7+"), "the default threshold literal must not remain after replacement").toBeTruthy();
+});
+
+it("prompts & tools: audits go to reviewers and explorers stay capped at one per department or tier", () => {
+	const managerTemplate = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
+	const bossHire = JSON.stringify(
+		createBossHireTool(() => {
+			throw new Error("unused");
+		}).parameters,
+	);
+	const memberHire = JSON.stringify(createMemberHireTool(1, () => true).parameters);
+	for (const [label, text] of [
+		["staffing-empty.md", STAFFING_EMPTY_PROMPT],
+		["staffing-existing.md", STAFFING_EXISTING_TEMPLATE],
+		["boss.md", BOSS_PROMPT],
+		["manager.md", managerTemplate],
+	] as const) {
+		expect(/≤1 `explorer`|at most 1 `explorer`|at most 1 per department/.test(text), `${label} must cap explorers at one per department or tier`).toBeTruthy();
+		expect(/audit[^\n]*`reviewer`/.test(text), `${label} must route audits to reviewers`).toBeTruthy();
+	}
+	for (const [label, text] of [
+		["boss hire tool", bossHire],
+		["member hire tool", memberHire],
+	] as const) {
+		expect(text.includes("audit") && text.includes("must use reviewer"), `${label} must route audits to reviewer`).toBeTruthy();
+		expect(text.includes("at most 1 per department") && text.includes("instead of hiring more"), `${label} must cap explorers and queue questions instead`).toBeTruthy();
+		expect(!text.includes("isolated deep root-cause"), `${label} must not keep the old explorer wording that invites one explorer per shard`).toBeTruthy();
+	}
 });
 
 it("prompts & tools: plan guides the model to update alongside the next tool at phase switches, and tool descriptions contain no host-internal jargon", () => {

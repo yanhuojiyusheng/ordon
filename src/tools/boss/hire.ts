@@ -31,7 +31,7 @@ const basePersonFields = {
 const staffRoleField = Type.Optional(
 	Type.Enum(["worker", "reviewer", "explorer"], {
 		description:
-			"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer for isolated deep root-cause investigations that reset context cleanly between tasks",
+			"Defaults to worker. Use worker for writing code and changing tests; all read-only review, audit, defect hunting, reproduction, and acceptance re-checks (including module-sharded broad audits) must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer only for open-ended unknown-root-cause research that would pollute the caller's context—usually at most 1 per department (or boss-direct tier): it resets context per task and keeps distilled project memory, so queue further questions to the same explorer instead of hiring more",
 	}),
 );
 
@@ -65,7 +65,7 @@ const flatMemberSchema = Type.Object({
 	role: Type.Optional(
 		Type.Enum(["manager", "worker", "reviewer", "explorer"], {
 			description:
-				"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer for isolated deep root-cause investigations; use manager for department coordination",
+				"Defaults to worker. Use worker for writing code and changing tests; all read-only review, audit, defect hunting, reproduction, and acceptance re-checks (including module-sharded broad audits) must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer only for open-ended unknown-root-cause research—usually at most 1 per department (or boss-direct tier), queuing further questions to it instead of hiring more; use manager for department coordination",
 		}),
 	),
 	department: Type.Optional(
