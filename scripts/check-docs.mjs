@@ -1651,11 +1651,15 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 const RACK_ENTRY = "src/rack/rack.ts";
 // A statement-level matcher anchored at column 0 (`src/` keeps every import at column 0, and an indented dynamic `import()` is
 // matched separately); `[\s\S]*?` spans a multi-line `import { ... }` block without crossing into the next statement.
-const STRIP_STATIC_IMPORT_RE = /^(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm;
+const STRIP_STATIC_IMPORT_RE = /^(?:import|export)\s+(?!["'])(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm;
+// Bare side-effect value imports (`import "./x.ts"`, no `from` keyword) still load at runtime, so they belong to the graph too;
+// the literal after `import` is the whole specifier. `import type` is erased and never matches this form.
+const STRIP_SIDE_EFFECT_IMPORT_RE = /^import\s*["']([^"']+)["']/gm;
 const STRIP_DYNAMIC_IMPORT_RE = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
 /** Value imports of a source file: `import type` / `export type` are erased by the compiler and must never enter the runtime graph. */
 const stripTypesValueImports = (text) => [
 	...[...text.matchAll(STRIP_STATIC_IMPORT_RE)].filter((hit) => !/^(?:import|export)\s+type\b/.test(hit[0])).map((hit) => hit[1]),
+	...[...text.matchAll(STRIP_SIDE_EFFECT_IMPORT_RE)].map((hit) => hit[1]),
 	...[...text.matchAll(STRIP_DYNAMIC_IMPORT_RE)].map((hit) => hit[1]),
 ];
 

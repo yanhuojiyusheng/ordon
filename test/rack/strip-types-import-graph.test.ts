@@ -11,15 +11,21 @@ const ENTRY = "src/rack/rack.ts";
  * The relative value imports of one source file.
  *
  * `import type` / `export type` are erased by the compiler and therefore carry no runtime dependency; everything else is
- * matched at statement level (`import ... from "..."`, `export ... from "..."`, and dynamic `import("...")`).
+ * matched at statement level (`import ... from "..."`, `export ... from "..."`, bare side-effect `import "..."`, and
+ * dynamic `import("...")`).
  */
-function valueImportsOf(file: string): string[] {
-	const text = readFileSync(join(root, file), "utf8");
-	const staticHits = [...text.matchAll(/^(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm)]
+function valueImportSpecsOf(text: string): string[] {
+	const fromHits = [...text.matchAll(/^(?:import|export)\s+(?!["'])(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm)]
 		.filter((hit) => !/^(?:import|export)\s+type\b/.test(hit[0]))
 		.map((hit) => hit[1] as string);
+	// Bare side-effect imports (`import "./x.ts"`) carry no `from` keyword but still load at runtime, so they are value edges.
+	const sideEffectHits = [...text.matchAll(/^import\s*["']([^"']+)["']/gm)].map((hit) => hit[1] as string);
 	const dynamicHits = [...text.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)].map((hit) => hit[1] as string);
-	return [...staticHits, ...dynamicHits];
+	return [...fromHits, ...sideEffectHits, ...dynamicHits];
+}
+
+function valueImportsOf(file: string): string[] {
+	return valueImportSpecsOf(readFileSync(join(root, file), "utf8"));
 }
 
 function valueImportClosure(): { closure: string[]; suffixViolations: string[] } {
@@ -65,4 +71,36 @@ it("strip-types: the check:strip-types list equals rack.ts's whole value-import 
 		absent,
 		`check:strip-types misses files in rack.ts's value-import graph (a new direct dependency would slip past the gate): ${absent.join(", ")}`,
 	).toEqual([]);
+});
+
+/**
+ * #45: the matcher used to require a `from` keyword, so bare side-effect imports (`import "./x.ts"`) — a legal direct-run
+ * value edge — never entered the graph, and a missing-`.ts` variant could not raise a suffix violation either.
+ */
+it("strip-types: the value-import matcher also sees bare side-effect imports, skipping comments and import type", () => {
+	const text = [
+		'import "./sibling.ts";',
+		'import "./dep.ts";',
+		'// import "./commented-out.ts";',
+		'/* import "./in-block-comment.ts"; */',
+		'import type { Shape } from "./types.ts";',
+		'import { value } from "./named.ts";',
+		'export * from "./reexported.ts";',
+		'const lazy = () => import("./dynamic.ts");',
+	].join("\n");
+	expect(valueImportSpecsOf(text), "from-imports, then bare side-effect imports, then dynamic imports").toEqual([
+		"./named.ts",
+		"./reexported.ts",
+		"./sibling.ts",
+		"./dep.ts",
+		"./dynamic.ts",
+	]);
+});
+
+it("strip-types: a bare side-effect import without the .ts suffix surfaces as a suffix violation", () => {
+	const specs = valueImportSpecsOf(['import "./legal.ts";', 'import "./missing-suffix";'].join("\n"));
+	expect(specs, "both bare side-effect imports must reach the graph matcher").toEqual(["./legal.ts", "./missing-suffix"]);
+	expect(specs.filter((spec) => spec.startsWith(".") && !spec.endsWith(".ts")), "the missing suffix must be reportable").toEqual([
+		"./missing-suffix",
+	]);
 });
