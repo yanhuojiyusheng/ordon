@@ -499,7 +499,7 @@ function createWorktreeGuardExtension(
 				// the order must not be reversed: injecting the prefix first makes the degraded path treat the export itself as a non-whitelisted command and block it.
 				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox, repoRoot: projectRoot });
 			}
-			rewriteWorktreeBashEnv(record, cwd, { isolated });
+			rewriteWorktreeBashEnv(record, cwd, { isolated, ...(projectRoot ? { repoRoot: projectRoot } : {}) });
 			return undefined;
 		});
 	};

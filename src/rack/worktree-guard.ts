@@ -865,14 +865,48 @@ export function checkWorktreeToolCall(
 }
 
 /**
- * When `pnpm` is invoked inside an isolation worktree, in a command explicitly pointing at a steward worktree path, or in a `/tmp` temp directory,
- * inject `pnpm_config_verify_deps_before_run=false` into the shell command so pnpm 12+ does not
- * auto-trigger an implicit `install` that rewrites the main repo's `.pnpm` links, or report lock errors inside a read-only sandbox.
+ * Locate the project-local `node_modules/.bin` directory for a worktree shell command:
+ * prefer `<cwd>/node_modules/.bin` (the isolated worktree's projected `.bin`, or main repo `.bin` when running from root),
+ * falling back to `<mainRepo>/node_modules/.bin` when the worktree has no projection yet.
+ */
+export function resolveWorktreeBinDir(cwd: string, repoRoot?: string): string | undefined {
+	const candidates: string[] = [];
+	const trimmed = cwd.trim();
+	if (trimmed) candidates.push(join(resolve(trimmed), "node_modules", ".bin"));
+	const mainRoot = repoRoot?.trim() || (trimmed ? resolveWorktreeMainRoot(trimmed) : undefined);
+	if (mainRoot) {
+		const mainBin = join(resolve(mainRoot), "node_modules", ".bin");
+		if (!candidates.includes(mainBin)) candidates.push(mainBin);
+	}
+	for (const candidate of candidates) {
+		try {
+			if (statSync(candidate).isDirectory()) return candidate;
+		} catch {
+			// Skip nonexistent or inaccessible directories.
+		}
+	}
+	return undefined;
+}
+
+function worktreePathEnvPrefix(toolName: "bash" | "powershell", binDir: string): string {
+	if (toolName === "powershell") {
+		const escaped = binDir.replace(/'/g, "''");
+		return `$env:PATH = '${escaped};' + $env:PATH\n`;
+	}
+	const escaped = binDir.replace(/'/g, "'\\''");
+	return `export PATH='${escaped}':"$PATH"\n`;
+}
+
+/**
+ * When commands run inside an isolation worktree, target a steward worktree path, or run `pnpm` in a `/tmp` temp directory:
+ * 1. inject `pnpm_config_verify_deps_before_run=false` so pnpm 12+ does not auto-trigger an implicit `install` that rewrites main-repo `.pnpm` links;
+ * 2. prepend `<worktree>/node_modules/.bin` (falling back to `<mainRepo>/node_modules/.bin`) to `PATH` when present so local project binaries
+ *    (`tsc`, `biome`, `vitest`, etc.) always win over broken or mismatched host/global shims.
  */
 export function rewriteWorktreeBashEnv(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean } = {},
+	options: { isolated?: boolean; repoRoot?: string } = {},
 ): boolean {
 	if (record.toolName !== "bash" && record.toolName !== "powershell") return false;
 	const args = record.input ?? record.args;
@@ -881,9 +915,11 @@ export function rewriteWorktreeBashEnv(
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
 	const scratchPnpm = TOUCHES_SCRATCH_DIR.test(command) && /\b(?:pnpm|pn)(?:\.(?:exe|cmd))?\b/i.test(command);
 	if (!isolated && !STEWARD_WORKTREE_PATH.test(command) && !scratchPnpm) return false;
-	const prefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
-	if (command.startsWith(prefix)) return false;
-	args.command = `${prefix}${command}`;
+	const pnpmPrefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
+	if (command.startsWith(pnpmPrefix)) return false;
+	const binDir = resolveWorktreeBinDir(cwd, options.repoRoot);
+	const pathPrefix = binDir ? worktreePathEnvPrefix(record.toolName, binDir) : "";
+	args.command = `${pnpmPrefix}${pathPrefix}${command}`;
 	return true;
 }
 
@@ -920,6 +956,9 @@ export function guardReadOnlyTaskBashCall(
 	if (!sandboxed && command.trim() && !isReadOnlyCommand(command)) {
 		return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
 	}
-	rewriteWorktreeBashEnv(record, cwd, options.isolated === undefined ? {} : { isolated: options.isolated });
+	rewriteWorktreeBashEnv(record, cwd, {
+		...(options.isolated === undefined ? {} : { isolated: options.isolated }),
+		repoRoot: projectRoot,
+	});
 	return undefined;
 }

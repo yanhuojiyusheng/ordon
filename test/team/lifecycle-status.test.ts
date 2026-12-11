@@ -451,6 +451,7 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 	try {
 		const stuckCmd =
 			"export pnpm_config_verify_deps_before_run=false\n" +
+			"export PATH='/repo/.pi/steward/worktrees/t-1/node_modules/.bin':\"$PATH\"\n" +
 			"export TOKEN=sk-secret-888 && cd /repo/.pi/steward/worktrees/t-1 && STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build 2>&1 | tail -30";
 		const p1 = pool.runTask("w1", "run the unit tests", 80);
 		setTimeout(() => emit({ kind: "tool_start", tool: "bash", args: { command: stuckCmd } }), 15);
@@ -461,6 +462,7 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 		expect(summary1.includes("node scripts/unit.mjs worktree --skip-build") &&
 				!summary1.includes("sk-secret-888") &&
 				!summary1.includes("pnpm_config_verify_deps_before_run") &&
+				!summary1.includes("export PATH=") &&
 				summary1.includes("[REDACTED]"), `the command summary should keep the real command, strip the injected prefix and mask the key: ${summary1}`).toBeTruthy();
 		const line1 = formatTimeoutDiagnostic(requireOne(out1.timeoutContext, "out1.timeoutContext"));
 		expect(line1.includes("Timeout scene: stuck in bash:") && line1.includes("do not rerun the same command unchanged"), `the running-tool diagnostic wording does not match: ${line1}`).toBeTruthy();

@@ -610,3 +610,49 @@ it("bossBashGuard: blocks foreground Boss from symlinking whole node_modules/.pn
 	}
 	expect(bossBashGuard({ toolName: "read", input: { path: "node_modules/foo" } })).toBeUndefined();
 });
+
+it("worktree PATH injection prepends worktree or main-repo node_modules/.bin and pnpm 12 shims remap $basedir_abs", () => {
+	const { resolveWorktreeBinDir, rewriteWorktreeBashEnv } = __load1;
+	const dir = freshRepo("wt-path-prepend");
+	try {
+		const mainBin = join(dir, "node_modules", ".bin");
+		const wtDir = join(dir, ".pi", "steward", "teams", "alpha", "worktrees", "t-path");
+		const wtBin = join(wtDir, "node_modules", ".bin");
+		mkdirSync(mainBin, { recursive: true });
+		mkdirSync(wtDir, { recursive: true });
+
+		// 1) When worktree lacks node_modules/.bin, fall back to main repo node_modules/.bin.
+		expect(resolveWorktreeBinDir(wtDir, dir)).toBe(mainBin);
+		const fallbackBash = { toolName: "bash", input: { command: "tsc --noEmit" } };
+		expect(rewriteWorktreeBashEnv(fallbackBash, wtDir, { isolated: true, repoRoot: dir })).toBe(true);
+		expect(fallbackBash.input.command).toBe(
+			`export pnpm_config_verify_deps_before_run=false\nexport PATH='${mainBin}':"$PATH"\ntsc --noEmit`,
+		);
+		// Idempotent on repeat calls.
+		expect(rewriteWorktreeBashEnv(fallbackBash, wtDir, { isolated: true, repoRoot: dir })).toBe(false);
+
+		// 2) Once worktree has its own projected node_modules/.bin, prefer the worktree .bin over main repo.
+		mkdirSync(wtBin, { recursive: true });
+		expect(resolveWorktreeBinDir(wtDir, dir)).toBe(wtBin);
+		const wtBash = { toolName: "bash", input: { command: "biome lint src" } };
+		expect(rewriteWorktreeBashEnv(wtBash, wtDir, { isolated: true, repoRoot: dir })).toBe(true);
+		expect(wtBash.input.command).toBe(
+			`export pnpm_config_verify_deps_before_run=false\nexport PATH='${wtBin}':"$PATH"\nbiome lint src`,
+		);
+
+		const wtPwsh = { toolName: "powershell", args: { command: "tsc --noEmit" } };
+		expect(rewriteWorktreeBashEnv(wtPwsh, wtDir, { isolated: true, repoRoot: dir })).toBe(true);
+		expect(wtPwsh.args.command).toBe(
+			`$env:pnpm_config_verify_deps_before_run = 'false'\n$env:PATH = '${wtBin};' + $env:PATH\ntsc --noEmit`,
+		);
+
+		// 3) pnpm 12 POSIX shims using "$basedir_abs"/'../.pnpm/...' remap to main repo .pnpm.
+		const pnpm12Shim =
+			'export NODE_PATH="$basedir_abs"/\'../.pnpm/node_modules\'\nexec node "$basedir_abs"/\'../.pnpm/typescript@5.9.3/node_modules/typescript/bin/tsc\' "$@"';
+		const rewritten12 = wt.rewriteCopiedBinShim(pnpm12Shim, "/repo/node_modules/.bin");
+		expect(rewritten12).toContain("export NODE_PATH='/repo/node_modules/.pnpm/node_modules'");
+		expect(rewritten12).toContain("exec node '/repo/node_modules/.pnpm/typescript@5.9.3/node_modules/typescript/bin/tsc' \"$@\"");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

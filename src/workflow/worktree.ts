@@ -1071,6 +1071,10 @@ export function rewriteCopiedBinShim(content: string, srcBinDir: string): string
 			(_m, relPart: string) => resolvePnpmTarget(relPart),
 		)
 		.replace(
+			/"\$(?:\{)?basedir(?:_abs|_win)?(?:\})?"\/'((?:\.\.\/)+(?:node_modules\/)?\.pnpm)(?=[/'\s]|$)/gi,
+			(_m, relPart: string) => `'${resolvePnpmTarget(`/${relPart}`).replace(/'/g, "'\\''")}`,
+		)
+		.replace(
 			/\$(?:\{)?basedir(?:\})?((?:[\\/]\.\.)+(?:[\\/]node_modules)?[\\/]\.pnpm)(?=[\\/;"'\s]|$)/gi,
 			(_m, relPart: string) => resolvePnpmTarget(relPart),
 		);

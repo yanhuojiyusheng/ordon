@@ -50,7 +50,8 @@ export function clipText(text: string, budget: number, suffix = "…"): string {
 }
 
 const TIMEOUT_DETAIL_MAX = 240;
-const WORKTREE_PNPM_ENV_PREFIX_RE = /^(?:export pnpm_config_verify_deps_before_run=false|\$env:pnpm_config_verify_deps_before_run = 'false')\r?\n/;
+const WORKTREE_PNPM_ENV_PREFIX_RE =
+	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
 	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
