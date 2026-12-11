@@ -942,7 +942,7 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 });
 
 // Tool-contract symmetry and anti-misuse guards: rework_task / report.kind / note / wait / boss plan.
-check("Tool contracts: standalone rework_task, required report.kind, note appends by default, wait and boss plan aligned", () => {
+check("Tool contracts: standalone rework_task, required report.kind, note prepends by default with taskId, wait and boss plan aligned", () => {
 	const bossRules = read("src/prompts/boss.md");
 	const managerRules = read("src/prompts/manager.md");
 	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "the boss and manager rules must both require rework_task for rework");
@@ -965,9 +965,15 @@ check("Tool contracts: standalone rework_task, required report.kind, note append
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts must not default back to blocker");
 	const bossNote = read("src/tools/boss/note.ts");
 	const memberNote = read("src/tools/member/note.ts");
-	assert(bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("mode:"), "boss/note.ts must use the { target, text, mode } parameters uniformly");
+	assert(
+		bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("taskId:") && bossNote.includes("mode:") && bossNote.includes('"prepend"'),
+		"boss/note.ts must use the { target, text, taskId?, mode?: \"prepend\" | \"replace\" } parameters uniformly",
+	);
 	assert(!/\bcontent:\s*Type\.String/.test(bossNote), "boss/note.ts must not keep the old content parameter");
-	assert(memberNote.includes("target:") && memberNote.includes("text:"), "member/note.ts must use the { target, text } parameters uniformly");
+	assert(
+		memberNote.includes("target:") && memberNote.includes("text:") && memberNote.includes("taskId:"),
+		"member/note.ts must use the { target, text, taskId? } parameters uniformly",
+	);
 	const waitSrc = read("src/tools/wait.ts");
 	assert(waitSrc.includes('role === "boss"') && waitSrc.includes('mode="all"'), "wait.ts must explain the tasks / mode=\"all\" relationship correctly for boss and member");
 	const bossPlan = read("src/tools/boss/plan.ts");

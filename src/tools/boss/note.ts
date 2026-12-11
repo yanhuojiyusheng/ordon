@@ -4,10 +4,18 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	target: Type.String({ minLength: 1, description: "[required] Member name or codename" }),
-	text: Type.String({ minLength: 1, description: "[required] Handover note body (markdown)" }),
+	text: Type.String({ minLength: 1, description: "[required] Concise tip or handover note body (markdown)" }),
+	taskId: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"[optional] Open task ID belonging to target. When set, stores a task-scoped note shown first in [NOTES] (preserved across rework_task and auto-cleaned when finish_task closes the task). Omit to store a persistent project-scoped note that stays across tasks.",
+		}),
+	),
 	mode: Type.Optional(
-		Type.Enum(["append", "replace"], {
-			description: "[optional] Write mode: append (default, signed append that never overwrites existing notes) or replace (overwrites the whole handover note)",
+		Type.Enum(["prepend", "replace"], {
+			description:
+				"[optional] Write mode: prepend (default — inserts at the top as numbered item 1., newest first, 4,000-char cap with oldest trimmed from the tail) or replace (overwrites all notes in the chosen scope; must be <= 4,000 chars)",
 		}),
 	),
 });
@@ -18,21 +26,22 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Note",
 		exposure: "model-only",
 		description:
-			"Write background or handover points into the member's handover note .pi/steward/notes/<name>.md (mode=\"append\" by default, signed append; mode=\"replace\" overwrites the whole file); the recipient sees it automatically the next time they take a task.",
+			"Leave a silent handover tip in a member's [NOTES] block (never wakes or interrupts the member, unlike talk; does not rewrite task contract fields, unlike update_task). Pass taskId to attach a task-scoped tip to an open task (rendered first in [NOTES], kept across rework_task, auto-cleaned on finish_task). Omit taskId for a persistent project-scoped note in .pi/steward/notes/<name>.md. Default mode=\"prepend\" inserts at the top as item 1. (4,000-char cap, oldest trimmed from the tail); mode=\"replace\" overwrites the chosen scope.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const blocked = runtime.blockedFromEditing();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
 			try {
-				const mode = params.mode === "replace" ? "replace" : "append";
-				const path =
+				const mode = params.mode === "replace" ? "replace" : "prepend";
+				const taskId = params.taskId?.trim() || undefined;
+				const dest =
 					mode === "replace"
-						? runtime.writeNotes(params.target, params.text)
-						: runtime.appendNotes(params.target, params.text, "boss");
+						? runtime.writeNotes(params.target, params.text, taskId)
+						: runtime.prependNotes(params.target, params.text, "boss", taskId);
 				return {
-					content: [{ type: "text", text: `${mode === "replace" ? "overwrote" : "appended"} ${path}` }],
-					details: { path, mode },
+					content: [{ type: "text", text: `${mode === "replace" ? "replaced" : "prepended"} ${dest}` }],
+					details: { path: dest, mode, ...(taskId ? { taskId } : {}) },
 				};
 			} catch (error) {
 				return {

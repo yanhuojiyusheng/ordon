@@ -632,7 +632,7 @@ it("task-model/rework-task-decoupled: pure talk never wrongly reactivates a sing
 	}
 });
 
-it("task-model/contracts-symmetry: note appends by default, wait descriptions are accurate on both sides, and boss plan supports taskId with multiple roots", async () => {
+it("task-model/contracts-symmetry: note prepends by default, wait descriptions are accurate on both sides, and boss plan supports taskId with multiple roots", async () => {
 	const { createNoteTool: createBossNoteTool } = __load8;
 	const { createNoteTool: createMemberNoteTool } = __load9;
 	const { createWaitTool } = __load10;
@@ -646,7 +646,7 @@ it("task-model/contracts-symmetry: note appends by default, wait descriptions ar
 	expect(!/only applies to managers/.test(bossTasksDesc) && bossTasksDesc.includes('mode="all"'), `the boss wait tasks description should be accurate: ${bossTasksDesc}`).toBeTruthy();
 	expect(/only applies to managers/.test(memberTasksDesc) && memberTasksDesc.includes('mode="all"'), `the member wait tasks description should be accurate: ${memberTasksDesc}`).toBeTruthy();
 
-	// 2) note tool: core parameters are target/text on both sides, Boss appends by default instead of overwriting, and only replace overwrites the whole file
+	// 2) note tool: core parameters are target/text/taskId on both sides, Boss prepends numbered tips by default instead of overwriting, and only replace overwrites the chosen scope
 	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));
 	try {
 		buildSampleTeam(dir);
@@ -654,14 +654,17 @@ it("task-model/contracts-symmetry: note appends by default, wait descriptions ar
 		rt.pool.setContext = async () => {};
 		const bossNote = createBossNoteTool(() => rt as unknown as StewardRuntime);
 		const memberNote = createMemberNoteTool(1, () => true);
-		expect("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note parameters should be target/text/mode").toBeTruthy();
-		expect("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties, "member note parameters should be target/text").toBeTruthy();
+		expect("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "taskId" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note parameters should be target/text/taskId/mode").toBeTruthy();
+		expect("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties && "taskId" in memberNote.parameters.properties, "member note parameters should be target/text/taskId").toBeTruthy();
 
 		const n1 = await callTool(bossNote, "n1", { target: "w1", text: "first handover background" });
 		const n2 = await callTool(bossNote, "n2", { target: "w1", text: "second supplementary risk" });
-		expect(!n1.isError && !n2.isError, `boss note default append should succeed: ${JSON.stringify([n1, n2])}`).toBeTruthy();
-		const appended = rt.readNotes("w1") ?? "";
-		expect(appended.includes("first handover background") && appended.includes("second supplementary risk") && appended.includes("—— boss"), `boss note should append with a signature, not overwrite:\n${appended}`).toBeTruthy();
+		expect(!n1.isError && !n2.isError, `boss note default prepend should succeed: ${JSON.stringify([n1, n2])}`).toBeTruthy();
+		const prepended = rt.readNotes("w1") ?? "";
+		expect(
+			prepended === "1. [boss] second supplementary risk\n2. [boss] first handover background\n",
+			`boss note should prepend newest-first as numbered 1. 2. with [boss] attribution:\n${prepended}`,
+		).toBeTruthy();
 
 		const n3 = await callTool(bossNote, "n3", { target: "w1", text: "brand-new overwritten body", mode: "replace" });
 		expect(!n3.isError, `boss note replace should succeed: ${JSON.stringify(n3)}`).toBeTruthy();

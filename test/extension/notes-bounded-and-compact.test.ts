@@ -5,6 +5,8 @@ import { expect, it } from "vitest";
 import * as __load1 from "../../src/extension/steward.ts";
 import * as __load2 from "../../src/project/paths.ts";
 import * as __load3 from "../../src/tools/member/index.ts";
+import * as __load4 from "../../src/workflow/inject.ts";
+import * as __load5 from "../../src/rack/member-tasks.ts";
 import * as __load0 from "../../src/workflow/report.ts";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,23 +15,24 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 
 
-it("note cap: appendBoundedNote trims the earliest entries and keeps the newest note when over the char cap", async () => {
-	const { appendBoundedNote } = __load0;
+it("note cap: prependBoundedNote puts newest at 1. and trims the oldest entries from the tail when over the char cap", async () => {
+	const { prependBoundedNote } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-"));
 	try {
 		const file = join(dir, "w1.md");
 		for (let i = 1; i <= 10; i++) {
-			appendBoundedNote(file, `2026-11-30 #${i}\nNote ${i}: ${"A".repeat(40)}`, 220);
+			prependBoundedNote(file, `2026-11-30 #${i}\nNote ${i}: ${"A".repeat(40)}`, 240);
 		}
 		const content = readFileSync(file, "utf8");
-		expect(content.length, `the notes file must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(220);
-		expect(content.includes("#10") && content.includes("Note 10:"), `the newest entry must survive: ${content}`).toBeTruthy();
+		expect(content.length, `the notes file must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(240);
+		expect(content.startsWith("1. 2026-11-30 #10\n"), `the newest entry must sit at 1.: ${content}`).toBeTruthy();
+		expect(content.includes("Note 10:") && content.includes("2. 2026-11-30 #9\n"), `second newest must sit at 2.: ${content}`).toBeTruthy();
 		expect(!content.includes("#1\n") && !content.includes("Note 1: "), `the earliest entry must be trimmed: ${content}`).toBeTruthy();
-		expect(content.includes("(earlier handover notes were trimmed to the cap)"), `a trimming hint header must be kept: ${content}`).toBeTruthy();
+		expect(content.trimEnd().endsWith("(earlier handover notes were trimmed to the cap)"), `a trailing trimming hint must be kept at the bottom: ${content}`).toBeTruthy();
 		// R-19: the "hard cut from the start" fallback must not split a surrogate pair either, even when the budget cannot fit the middle marker
 		// (writing UTF-8 turns a lone surrogate into U+FFFD, so the absence of replacement chars proves the pair stayed intact).
 		const tight = join(dir, "w2.md");
-		appendBoundedNote(tight, `${"x".repeat(17)}😀`, 19);
+		prependBoundedNote(tight, `${"x".repeat(17)}😀`, 19);
 		const tightContent = readFileSync(tight, "utf8");
 		expect(tightContent.length <= 19 && isWellFormed(tightContent) && !tightContent.includes("\uFFFD"), `a tight-budget fallback cut must not split an emoji: ${JSON.stringify(tightContent)}`).toBeTruthy();
 	} finally {
@@ -37,73 +40,71 @@ it("note cap: appendBoundedNote trims the earliest entries and keeps the newest 
 	}
 });
 
-it("note cap: with one oversized note next to old entries the final text including the trimming hint stays within the cap", async () => {
-	const { appendBoundedNote } = __load0;
+it("note cap: with one oversized note next to old entries the final text stays within the 4000-char cap", async () => {
+	const { prependBoundedNote, MAX_NOTES_CHARS } = __load0;
+	expect(MAX_NOTES_CHARS, "default note cap must be 4000").toBe(4_000);
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-long-"));
 	try {
 		const file = join(dir, "w1.md");
-		// Old plain entry plus a new 8080-char entry: the old implementation truncated the new entry at maxChars-1 and still measured 8021 chars once the hint header was added.
-		appendBoundedNote(file, "2026-11-30 old entry: do not touch exported names", 8000);
-		appendBoundedNote(file, `2026-12-01 new entry\n${"B".repeat(8080)}`, 8000);
+		prependBoundedNote(file, "2026-11-30 old entry: do not touch exported names", 4_000);
+		prependBoundedNote(file, `2026-12-01 new entry\n${"B".repeat(4_080)}`, 4_000);
 		const content = readFileSync(file, "utf8");
-		expect(content.length, `the notes with the hint header must also stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(8000);
-		expect(content.includes("B".repeat(100)) && !content.includes("old entry: do not touch"), `the newest entry must be kept and the old one trimmed`).toBeTruthy();
-		// When a single entry cannot fit at all only its head is trimmed and no older entry survives, so the output must not claim that early notes were trimmed.
-		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `trimming only one entry must not write a hint header`).toBeTruthy();
+		expect(content.length, `the notes must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(4_000);
+		expect(content.startsWith("1. 2026-12-01 new entry\n") && content.includes("B".repeat(100)) && !content.includes("old entry: do not touch"), `the newest entry must be kept at 1. and the old one trimmed`).toBeTruthy();
+		// When a single entry fills the entire cap after clipping, no room remains for the notice.
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `trimming only one entry must not write a hint footer`).toBeTruthy();
 		// R-19: both cut points of the head+tail split can break surrogate pairs — the head ends on the high half of one emoji and the tail starts on the low half of another.
 		const wide = join(dir, "w2.md");
-		const entry = `${"x".repeat(3990)}😀${"y".repeat(100)}😀${"z".repeat(3990)}`;
-		appendBoundedNote(wide, entry, 8000);
+		const entry = `${"x".repeat(1990)}😀${"y".repeat(100)}😀${"z".repeat(1990)}`;
+		prependBoundedNote(wide, entry, 4_000);
 		const clipped = readFileSync(wide, "utf8");
-		expect(clipped.length <= 8000 && isWellFormed(clipped) && !clipped.includes("\uFFFD") && clipped.includes("the middle was elided")
-				&& clipped.startsWith("x".repeat(20)) && clipped.trimEnd().endsWith("z".repeat(20)), `head+tail trimming must not split a surrogate pair and must keep the head, tail and elision marker: len=${clipped.length}`).toBeTruthy();
+		expect(clipped.length <= 4_000 && isWellFormed(clipped) && !clipped.includes("\uFFFD") && clipped.includes("the middle was elided")
+				&& clipped.startsWith(`1. ${"x".repeat(20)}`) && clipped.trimEnd().endsWith("z".repeat(20)), `head+tail trimming must not split a surrogate pair and must keep 1. head, tail and elision marker: len=${clipped.length}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("note cap: when everything fits already, no old entry may be dropped to reserve room for the hint header", async () => {
-	const { appendBoundedNote } = __load0;
+it("note cap: when everything fits already, no old entry may be dropped to reserve room for the hint footer", async () => {
+	const { prependBoundedNote } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-fit-"));
 	try {
 		const file = join(dir, "w1.md");
-		// Two entries of about 87 chars render to 182 chars; the old implementation added the 22-char hint header, hit 203 > 200 and trimmed wrongly.
 		const first = "A".repeat(87);
 		const second = "B".repeat(87);
-		appendBoundedNote(file, first, 200);
-		appendBoundedNote(file, second, 200);
+		prependBoundedNote(file, first, 200);
+		prependBoundedNote(file, second, 200);
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `the cap must hold even without trimming, actual ${content.length}`).toBeLessThanOrEqual(200);
-		expect(content.includes(first) && content.includes(second), `when both fit, both must be kept: ${content.length}`).toBeTruthy();
-		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `no hint header may be written when nothing was really trimmed`).toBeTruthy();
+		expect(content, `newest must be 1. and older must be 2.`).toBe(`1. ${second}\n2. ${first}\n`);
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `no hint footer may be written when nothing was really trimmed`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("note cap: when maxChars is shorter than the hint header, skip the header rather than exceed the cap", async () => {
-	const { appendBoundedNote } = __load0;
+it("note cap: when maxChars is shorter than the hint footer, skip the footer rather than exceed the cap", async () => {
+	const { prependBoundedNote } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-tiny-"));
 	try {
 		const file = join(dir, "w1.md");
-		// The hint header plus separator plus newline already exceeds 20 chars, yet the old logic still appended it and overflowed.
-		appendBoundedNote(file, "2026-11-30 old entry", 20);
-		appendBoundedNote(file, "ABCDEFGHIJK", 20);
+		prependBoundedNote(file, "2026-11-30 old entry", 20);
+		prependBoundedNote(file, "ABCDEFGHIJK", 20);
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `a tiny cap must still be a hard cap, actual ${content.length}`).toBeLessThanOrEqual(20);
-		expect(content.trim().includes("CDEFGHIJK"), `the tail of the newest entry must survive: ${content}`).toBeTruthy();
-		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `the hint header must be omitted when it does not fit: ${content}`).toBeTruthy();
+		expect(content, `the newest entry must survive as 1.`).toBe("1. ABCDEFGHIJK\n");
+		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `the hint footer must be omitted when it does not fit: ${content}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("note cap: an explicit maxChars=0 writes nothing and never degrades to a newline or drops history", async () => {
-	const { appendBoundedNote } = __load0;
+	const { prependBoundedNote } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-zero-"));
 	try {
 		const file = join(dir, "w1.md");
-		appendBoundedNote(file, "2026-11-30 old entry", 0);
+		prependBoundedNote(file, "2026-11-30 old entry", 0);
 		const content = readFileSync(file, "utf8");
 		expect(content, `maxChars=0 must produce an empty file, actual ${JSON.stringify(content)}`).toBe("");
 	} finally {
@@ -111,21 +112,22 @@ it("note cap: an explicit maxChars=0 writes nothing and never degrades to a newl
 	}
 });
 
-it("note cap: when old entries are really trimmed the text starts with the hint header and the header counts against the cap", async () => {
-	const { appendBoundedNote } = __load0;
+it("note cap: when old entries are really trimmed the text ends with the hint footer and the footer counts against the cap", async () => {
+	const { prependBoundedNote } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-notice-"));
 	try {
 		const file = join(dir, "w1.md");
-		// 60 chars per entry: three entries (192 chars, no hint header) just fit; a fourth one triggers trimming.
+		// 60 chars per entry ("N. " + 60 = 63 chars/line): three entries (192 chars, no footer) fit in 200; a fourth triggers trimming.
 		const body = (tag: string) => `${tag}${"C".repeat(56)}`;
-		for (let i = 1; i <= 4; i++) appendBoundedNote(file, body(`#${i} `), 200);
+		for (let i = 1; i <= 4; i++) prependBoundedNote(file, body(`#${i} `), 200);
 		const content = readFileSync(file, "utf8");
-		expect(content.length, `the hint header plus kept entries must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(200);
-		expect(content.startsWith("(earlier handover notes were trimmed to the cap)"), `once an old entry is dropped the text must start with the hint header: ${content.slice(0, 40)}`).toBeTruthy();
-		expect(content.includes("#4 "), `the newest entry must survive`).toBeTruthy();
+		expect(content.length, `the kept entries plus footer must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(200);
+		expect(content.startsWith("1. #4 "), `newest entry #4 must be 1.: ${content.slice(0, 40)}`).toBeTruthy();
+		expect(content.includes("\n2. #3 "), `second newest #3 must be 2.: ${content}`).toBeTruthy();
+		expect(content.trimEnd().endsWith("(earlier handover notes were trimmed to the cap)"), `once an old entry is dropped the text must end with the hint footer: ${content}`).toBeTruthy();
 		expect(!content.includes("#1 "), `the earliest entry must be trimmed`).toBeTruthy();
-		// The hint header really eats the budget: 192 (three entries, no header) fits, but 192+21 overflows, so only two entries survive.
-		expect(!content.includes("#2 "), `an uncounted header budget would wrongly keep one extra entry: ${content}`).toBeTruthy();
+		// The hint footer really eats the budget: 3 entries fit without footer, but 3 entries + footer > 200, so only 2 entries survive.
+		expect(!content.includes("#2 "), `an uncounted footer budget would wrongly keep one extra entry: ${content}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -246,14 +248,14 @@ it("M11: whitespace-only manager notes are not persisted and emit no note event,
 			const [noteTool] = createMemberTools(["note"], 1, "manager", "docs", () => true, () => {});
 			expect(noteTool?.parameters.properties.text.minLength, "the member note tool text must carry minLength: 1").toBe(1);
 
-			// b) Valid content (inner blank lines and preserved spaces included) plus a signature line: byte-for-byte identical, with only the signature and a trailing newline added.
+			// b) Valid content (inner blank lines and preserved spaces included) prepended as numbered item 1. with compact `[codename]` attribution;
+			// parsing back recovers the exact multiline entry byte-for-byte.
 			const legal = "first line: do not touch exported names\n\n  indented line keeps two spaces\ntrailing spaces kept  ";
 			const sentLegal = await note(legal);
 			expect(existsSync(file), "a valid note must be persisted").toBeTruthy();
 			const written = readFileSync(file, "utf8");
-			expect(written.startsWith(legal), `the legal note body must be preserved byte for byte, actual: ${JSON.stringify(written)}`).toBeTruthy();
-			const signature = written.slice(legal.length);
-			expect(/^\n\n—— Mia · \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\n$/.test(signature), `the signature line must keep the "—— <codename> · <ISO>" shape, actual: ${JSON.stringify(signature)}`).toBeTruthy();
+			expect(written.startsWith("1. [Mia] first line: do not touch exported names\n"), `the legal note must be numbered with inline author: ${JSON.stringify(written)}`).toBeTruthy();
+			expect(__load0.parseNoteEntries(written), "parseNoteEntries must round-trip multiline note whitespace byte-for-byte").toEqual([`[Mia] ${legal}`]);
 			expect(sentLegal.viz.length === 1 && sentLegal.viz[0]?.kind === "message" && sentLegal.viz[0].to === "w2", "a legal note must emit one note event").toBeTruthy();
 			expect(sentLegal.reply.includes("Note recorded"), `the legal-note reply must say it was recorded, actual: ${sentLegal.reply}`).toBeTruthy();
 
@@ -404,7 +406,7 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 			expect(readFileSync(join(paths.notes, "w1.md"), "utf8"), `a note with interspersed zero-width characters must persist byte for byte, actual ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`).toBe(mixedNote);
 			const sentMixed = await note(mixedNote);
 			expect(sentMixed.viz.length === 1 && sentMixed.viz[0]?.kind === "message" && sentMixed.viz[0].to === "w2", "a note with interspersed zero-width characters must emit one note event").toBeTruthy();
-			expect(readFileSync(notePath, "utf8").startsWith(mixedNote), `the delegate note body must also keep the zero-width bytes, actual ${JSON.stringify(readFileSync(notePath, "utf8"))}`).toBeTruthy();
+			expect(readFileSync(notePath, "utf8"), `the delegate note body must also keep the zero-width bytes, actual ${JSON.stringify(readFileSync(notePath, "utf8"))}`).toBe(`1. [Mia] ${mixedNote}\n`);
 
 			// f) sendTalk and sayFocused (waiting state included) also judge emptiness by visible characters, so no zero-width-only message reaches a member.
 			let inserted = 0;
@@ -431,4 +433,194 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("notes two-tier lifecycle: task notes render ahead of project notes as numbered 1. 2. 3., survive rework, and auto-clean on finish_task", async () => {
+	const { readMemberTasksFromDisk } = __load5;
+	const { MAX_NOTES_CHARS } = __load0;
+	const dir = mkdtempSync(join(tmpdir(), "steward-task-notes-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Sam", role: "worker", department: "eng" },
+			{ name: "m2", codename: "Leo", role: "manager", department: "ops" },
+		]);
+		saveTeam(paths, team);
+
+		const replies: MemberMessage[] = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+		});
+		let releaseRun: (() => void) | undefined;
+		let runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		rt.pool.runTask = async () => {
+			await runGate;
+			return { status: "done", text: "done" };
+		};
+		rt.pool.insert = async (name, text) => {
+			replies.push({ name, text });
+			return "";
+		};
+		rt.start();
+		try {
+			const created = await rt.createTask("w1", "Implement parser", undefined, undefined, { title: "Parser" });
+			const otherTask = await rt.createTask("w2", "Update docs");
+
+			// Validation: missing/closed taskId, wrong target owner, and over-cap replace are rejected.
+			expect(() => rt.prependNotes("w1", "orphan", "boss", "t-nonexistent")).toThrow(/not found or already closed/);
+			expect(() => rt.prependNotes("w1", "wrong owner", "boss", otherTask.taskId)).toThrow(/belongs to w2, not w1/);
+			expect(() => rt.writeNotes("w1", "x".repeat(MAX_NOTES_CHARS + 1))).toThrow(/exceeds the 4000-character cap/);
+			expect(() => rt.writeNotes("w1", "x".repeat(MAX_NOTES_CHARS + 1), created.taskId)).toThrow(/exceeds the 4000-character cap/);
+
+			// Independent prepend per category: project notes (no taskId) and task notes (with taskId).
+			rt.prependNotes("w1", "project tip old", "boss");
+			rt.prependNotes("w1", "project tip new", "boss");
+			rt.prependNotes("w1", "task tip old", "boss", created.taskId);
+			rt.prependNotes("w1", "task tip new", "boss", created.taskId);
+
+			// Manager in same dept can prepend task note to subordinate's task; other dept manager is denied.
+			const emitNote = async (from: string, target: string, text: string, taskId?: string) => {
+				replies.length = 0;
+				for (const handler of rt.pool.eventHandlers) {
+					handler(from, { kind: "note", requestId: "note-t", generation: 1, target, text, ...(taskId ? { taskId } : {}) });
+				}
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				return replies.map((r) => r.text).join("\n");
+			};
+			const mgrOk = await emitNote("m1", "w1", "manager task tip", created.taskId);
+			expect(mgrOk.includes("Note recorded on task"), `same-dept manager task note must succeed: ${mgrOk}`).toBeTruthy();
+			const crossDeptDenied = await emitNote("m2", "w1", "unauthorized tip", created.taskId);
+			expect(!crossDeptDenied.includes("Note recorded"), `cross-dept manager task note must be denied: ${crossDeptDenied}`).toBeTruthy();
+
+			// [NOTES] in member state block shows task notes FIRST (1. 2. 3.), then project notes (1. 2. 3.) while task is active.
+			const ctx = rt.memberContextOf("w1");
+			expect(ctx, "memberContextOf must return a context block").toBeTruthy();
+			const state = ctx!.state;
+			const taskHdrIdx = state.indexOf(`Task notes (${created.taskId} · Parser):`);
+			const projHdrIdx = state.indexOf("Project notes:");
+			expect(taskHdrIdx > 0 && projHdrIdx > taskHdrIdx, `Task notes must render before Project notes:\n${state}`).toBeTruthy();
+			expect(
+				state.includes("1. [Mia] manager task tip\n2. [boss] task tip new\n3. [boss] task tip old"),
+				`task notes must be prepended newest-first as 1. 2. 3.:\n${state}`,
+			).toBeTruthy();
+			expect(
+				state.includes("Project notes:\n1. [boss] project tip new\n2. [boss] project tip old"),
+				`project notes must be prepended newest-first as 1. 2. 3.:\n${state}`,
+			).toBeTruthy();
+
+			// Both Boss getTaskText and Member readMemberTasksFromDisk expose full [TASK NOTES].
+			const bossDetail = rt.getTaskText({ taskId: created.taskId });
+			expect(
+				bossDetail.includes("[TASK NOTES]\n1. [Mia] manager task tip\n2. [boss] task tip new\n3. [boss] task tip old"),
+				`boss get_task must show full numbered [TASK NOTES]:\n${bossDetail}`,
+			).toBeTruthy();
+			const memberDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", created.taskId);
+			expect(
+				memberDetail.includes("[TASK NOTES]\n1. [Mia] manager task tip\n2. [boss] task tip new\n3. [boss] task tip old"),
+				`member get_task must show full numbered [TASK NOTES]:\n${memberDetail}`,
+			).toBeTruthy();
+
+			// Release first run to enter pending_review, then rework and verify task notes survive and reappear in [NOTES].
+			releaseRun?.();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			runGate = new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+			const reworked = await rt.reworkTask("boss", created.taskId, "Fix edge case in tokenizer");
+			expect(reworked.ok, `reworkTask should succeed: ${JSON.stringify(reworked)}`).toBeTruthy();
+			const afterRework = rt.getTaskText({ taskId: created.taskId });
+			expect(
+				afterRework.includes("[TASK NOTES]\n1. [Mia] manager task tip"),
+				`rework_task must preserve existing task notes:\n${afterRework}`,
+			).toBeTruthy();
+
+			// Mode "replace" on taskId replaces task notes cleanly.
+			rt.writeNotes("w1", "1. [boss] condensed task tip", created.taskId);
+			const afterReplace = rt.getTaskText({ taskId: created.taskId });
+			expect(
+				afterReplace.includes("[TASK NOTES]\n1. [boss] condensed task tip") && !afterReplace.includes("task tip old"),
+				`writeNotes with taskId should replace task notes:\n${afterReplace}`,
+			).toBeTruthy();
+
+			// finish_task removes the task and auto-cleans task notes, while project notes stay intact.
+			releaseRun?.();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const finished = await rt.finishTask("boss", created.taskId, { outcome: "done", summary: "accepted" });
+			expect(finished.ok, `finishTask should succeed: ${JSON.stringify(finished)}`).toBeTruthy();
+			const afterFinish = rt.memberContextOf("w1")!.state;
+			expect(!afterFinish.includes("condensed task tip") && !afterFinish.includes("Task notes ("), `finished task notes must be auto-cleaned:\n${afterFinish}`).toBeTruthy();
+			expect(
+				afterFinish.includes("[NOTES]\n1. [boss] project tip new\n2. [boss] project tip old"),
+				`project notes must persist after finish_task:\n${afterFinish}`,
+			).toBeTruthy();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("notes injection truncation: task notes + project notes cap at 800 chars with get_task and read pointers, and prepending invalidates scope", () => {
+	const { buildMemberState } = __load4;
+	const team = {
+		version: 1 as const,
+		createdAt: "",
+		root: "/tmp/proj",
+		departments: [],
+		members: {
+			w1: { name: "w1", codename: "Alex", role: "worker" as const, department: "", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const longTaskNote = `[boss] ${"T".repeat(600)}`;
+	const longProjectNote = `1. [boss] ${"P".repeat(500)}`;
+	const base = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [],
+		notes: longProjectNote,
+		tasks: [
+			{
+				taskId: "t-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				state: "active",
+				text: "do work",
+				notes: [longTaskNote],
+			},
+		],
+	});
+	expect(
+		base.state.includes("Task notes (t-1):") && base.state.includes("get_task({ taskId }) / read "),
+		`truncated combined [NOTES] must point to both get_task and read:\n${base.state}`,
+	).toBeTruthy();
+
+	// Prepending a fresh task note changes the head inside the 800-char window and invalidates scope.
+	const updated = buildMemberState({
+		member: team.members.w1,
+		team,
+		statuses: [],
+		notes: longProjectNote,
+		tasks: [
+			{
+				taskId: "t-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				state: "active",
+				text: "do work",
+				notes: ["[boss] urgent fresh tip", longTaskNote],
+			},
+		],
+	});
+	expect(updated.state.includes("1. [boss] urgent fresh tip"), `fresh prepended task note must appear at 1.:\n${updated.state}`).toBeTruthy();
+	expect(updated.scope, "prepending a fresh task note must invalidate scope").not.toBe(base.scope);
+	expect(updated.taskScopeEntries?.["t-1"], "prepending a task note must update taskScopeEntries").not.toBe(base.taskScopeEntries?.["t-1"]);
 });

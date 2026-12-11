@@ -608,14 +608,15 @@ it("task-model/empty-body: empty or whitespace-only bodies must not create tasks
 			expect(briefStored!.text.includes(line), `contract is missing "${line}」：${briefStored!.text}`).toBeTruthy();
 		}
 
-		// 6) Note cap and lock: an over-long single note must keep the leading signature; writeNotes and member note appends share one path lock.
-		const { appendBoundedNote, MAX_NOTES_CHARS, notesLockName } = __load3;
+		// 6) Note cap and lock: an over-long single note must keep the leading signature; writeNotes and member note prepends share one path lock.
+		const { prependBoundedNote, MAX_NOTES_CHARS, notesLockName } = __load3;
 		const { ProjectBusyError, acquireProjectLock } = __load1;
-		const heading = "--- Ash · 2026-12-04T00:00:00.000Z";
-		appendBoundedNote(notePath, `${heading}\n${"A".repeat(MAX_NOTES_CHARS + 500)}`, MAX_NOTES_CHARS, paths.locks);
+		expect(MAX_NOTES_CHARS, "MAX_NOTES_CHARS must be tightened to 4000").toBe(4_000);
+		const heading = "[Ash] check entry";
+		prependBoundedNote(notePath, `${heading}\n${"A".repeat(MAX_NOTES_CHARS + 500)}`, MAX_NOTES_CHARS, paths.locks);
 		const clipped = readFileSync(notePath, "utf8");
 		expect(clipped.length, `the note length should be bounded, actual ${clipped.length}`).toBeLessThanOrEqual(MAX_NOTES_CHARS);
-		expect(clipped.includes(heading), `an overlong note must keep the head signature, actual head ${JSON.stringify(clipped.slice(0, 60))}`).toBeTruthy();
+		expect(clipped.startsWith(`1. ${heading}`), `an overlong note must keep the leading numbered heading, actual head ${JSON.stringify(clipped.slice(0, 60))}`).toBeTruthy();
 		expect(clipped.includes("this note is too long"), "an overlong note should mark the middle as elided").toBeTruthy();
 		const release = acquireProjectLock(join(paths.locks, notesLockName(notePath)), "exclusive");
 		try {
@@ -626,21 +627,22 @@ it("task-model/empty-body: empty or whitespace-only bodies must not create tasks
 				writeError = error;
 			}
 			expect(writeError instanceof ProjectBusyError, `writeNotes should throw ProjectBusyError when the lock is held, actual ${String(writeError)}`).toBeTruthy();
-			let appendError;
+			let prependError;
 			try {
-				appendBoundedNote(notePath, "a member appends one note", MAX_NOTES_CHARS, paths.locks);
+				prependBoundedNote(notePath, "a member prepends one note", MAX_NOTES_CHARS, paths.locks);
 			} catch (error) {
-				appendError = error;
+				prependError = error;
 			}
-			expect(appendError instanceof ProjectBusyError, `the member note append should throw ProjectBusyError when the lock is held, actual ${String(appendError)}`).toBeTruthy();
+			expect(prependError instanceof ProjectBusyError, `the member note prepend should throw ProjectBusyError when the lock is held, actual ${String(prependError)}`).toBeTruthy();
 		} finally {
 			release();
 		}
 		expect(readFileSync(notePath, "utf8"), "neither path may rewrite the file during a lock conflict").toBe(clipped);
 		rt.writeNotes("w1", "new body");
 		expect(readFileSync(notePath, "utf8"), "writeNotes should overwrite the whole file").toBe("new body");
-		appendBoundedNote(notePath, "append", MAX_NOTES_CHARS, paths.locks);
-		expect(readFileSync(notePath, "utf8").includes("append"), "the append takes effect after the lock is released").toBeTruthy();
+		prependBoundedNote(notePath, "prepended tip", MAX_NOTES_CHARS, paths.locks);
+		const afterPrepend = readFileSync(notePath, "utf8");
+		expect(afterPrepend.startsWith("1. prepended tip\n2. new body"), `prepend should become 1. ahead of existing body: ${JSON.stringify(afterPrepend)}`).toBeTruthy();
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

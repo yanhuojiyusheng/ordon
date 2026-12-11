@@ -47,7 +47,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { writeRepoSkeleton } from "./repo-map.js";
-import { appendBoundedNote, notesLockName, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController } from "./runtime-tasks.js";
@@ -2221,15 +2221,26 @@ export class StewardRuntime {
 			// // the test and wording are the same as writeNotes().
 			return { ok: false, text: "note content cannot be empty" };
 		}
+		if (event.taskId !== undefined && typeof event.taskId !== "string") {
+			return { ok: false, text: "taskId must be a string" };
+		}
+		const cleanTaskId = event.taskId?.trim() || undefined;
 		try {
-			// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
-			const path = notesFile(this.paths, target.name);
-			appendBoundedNote(
-				path,
-				`${event.text}\n\n—— ${sender.codename} · ${new Date().toISOString()}`,
-				undefined,
-				this.paths.locks,
-			);
+			let destPath: string;
+			if (cleanTaskId) {
+				this.saveTaskNote(target.name, cleanTaskId, event.text, "prepend", sender.codename);
+				destPath = `task:${cleanTaskId}`;
+			} else {
+				// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
+				destPath = notesFile(this.paths, target.name);
+				prependBoundedNote(
+					destPath,
+					`[${sender.codename}] ${event.text}`,
+					MAX_NOTES_CHARS,
+					this.paths.locks,
+				);
+			}
+			void this.syncMemberContext(target.name, true).catch(() => {});
 			this.emitViz({
 				kind: "message",
 				from: sender.name,
@@ -2241,8 +2252,10 @@ export class StewardRuntime {
 			});
 			return {
 				ok: true,
-				text: `Note recorded; it will be carried along with the next task for ${target.name}.`,
-				details: { target: target.name, path },
+				text: cleanTaskId
+					? `Note recorded on task ${cleanTaskId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_task).`
+					: `Note recorded; it will be carried along in [NOTES] for ${target.name}.`,
+				details: { target: target.name, path: destPath, ...(cleanTaskId ? { taskId: cleanTaskId } : {}) },
 			};
 		} catch (error) {
 			return { ok: false, text: `Cannot save the note: ${(error as Error).message}` };
@@ -2676,6 +2689,7 @@ export class StewardRuntime {
 				...parentMeta,
 				text: rec.text,
 				...(rec.lastReworkText ? { lastReworkText: rec.lastReworkText } : {}),
+				...(rec.notes?.length ? { notes: rec.notes } : {}),
 				state: rec.state,
 				...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 				...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
@@ -3158,14 +3172,53 @@ export class StewardRuntime {
 		return member?.codename?.trim() || name;
 	}
 
-	writeNotes(name: string, content: string): string {
+	private saveTaskNote(
+		targetName: string,
+		taskId: string,
+		text: string,
+		mode: "prepend" | "replace",
+		authorLabel?: string,
+	): void {
+		const cleanTaskId = taskId.trim();
+		if (!cleanTaskId) throw new Error("taskId cannot be empty");
+		this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(cleanTaskId);
+			if (!rec) {
+				throw new Error(`Task ${cleanTaskId} not found or already closed (omit taskId for a persistent project note)`);
+			}
+			if (rec.target !== targetName) {
+				throw new Error(`Task ${cleanTaskId} belongs to ${rec.target}, not ${targetName} (target must match the task owner)`);
+			}
+			if (mode === "replace") {
+				const parsed = parseNoteEntries(text);
+				rec.notes = parsed.length > 0 ? parsed : [text];
+			} else {
+				const entry = authorLabel ? `[${authorLabel}] ${text}` : text;
+				const result = prependBoundedNoteEntries(rec.notes ?? [], entry, MAX_NOTES_CHARS);
+				rec.notes = result.entries;
+			}
+			markDirty();
+		});
+	}
+
+	writeNotes(name: string, content: string, taskId?: string): string {
 		this.reload();
 		if (!hasVisibleText(content)) throw new Error("note content cannot be empty");
+		if (content.length > MAX_NOTES_CHARS) {
+			throw new Error(`note content exceeds the ${MAX_NOTES_CHARS}-character cap (${content.length} chars); condense it before replacing`);
+		}
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
-		const path = notesFile(this.paths, resolved);
-		// // Atomic write + path lock: shares the same lock as appendBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
-		withPathLock({ locks: this.paths.locks }, notesLockName(path), () => writeNoteFile(path, content));
+		const cleanTaskId = taskId?.trim() || undefined;
+		let dest: string;
+		if (cleanTaskId) {
+			this.saveTaskNote(resolved, cleanTaskId, content, "replace");
+			dest = `task:${cleanTaskId}`;
+		} else {
+			dest = notesFile(this.paths, resolved);
+			// // Atomic write + path lock: shares the same lock as prependBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
+			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, content));
+		}
 		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
 			kind: "message",
@@ -3176,22 +3229,29 @@ export class StewardRuntime {
 			messageKind: "note",
 			summary: content,
 		});
-		return path;
+		return dest;
 	}
 
-	/** /** Append a handover note (with signature and timestamp) sharing the same path lock as `writeNotes`, so concurrent writes cannot overwrite each other. */
-	appendNotes(name: string, text: string, authorLabel = "boss"): string {
+	/** /** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or an open task's notes. */
+	prependNotes(name: string, text: string, authorLabel = "boss", taskId?: string): string {
 		this.reload();
 		if (!hasVisibleText(text)) throw new Error("note content cannot be empty");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
-		const path = notesFile(this.paths, resolved);
-		appendBoundedNote(
-			path,
-			`${text}\n\n—— ${authorLabel} · ${new Date().toISOString()}`,
-			undefined,
-			this.paths.locks,
-		);
+		const cleanTaskId = taskId?.trim() || undefined;
+		let dest: string;
+		if (cleanTaskId) {
+			this.saveTaskNote(resolved, cleanTaskId, text, "prepend", authorLabel);
+			dest = `task:${cleanTaskId}`;
+		} else {
+			dest = notesFile(this.paths, resolved);
+			prependBoundedNote(
+				dest,
+				`[${authorLabel}] ${text}`,
+				MAX_NOTES_CHARS,
+				this.paths.locks,
+			);
+		}
 		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
 			kind: "message",
@@ -3202,7 +3262,7 @@ export class StewardRuntime {
 			messageKind: "note",
 			summary: text,
 		});
-		return path;
+		return dest;
 	}
 
 	/**

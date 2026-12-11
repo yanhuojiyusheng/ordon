@@ -11,7 +11,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
-import { clipText } from "../workflow/report.ts";
+import { clipText, formatNumberedNotes } from "../workflow/report.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 
 export interface DiskTaskRecord {
@@ -26,6 +26,7 @@ export interface DiskTaskRecord {
 	rootTaskId?: string;
 	text?: string;
 	lastReworkText?: string;
+	notes?: unknown;
 	taskFile?: string;
 	worktreeBranch?: string;
 	reportPath?: string;
@@ -458,6 +459,12 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 				typeof found.lastReworkText === "string" && found.lastReworkText.trim()
 					? `\n\n[${REWORK_SECTION_MARKER}]\n${found.lastReworkText.trim()}`
 					: "";
+			const cleanTaskNotes = Array.isArray(found.notes)
+				? found.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+				: [];
+			const taskNotesPart = cleanTaskNotes.length > 0
+				? `\n\n[TASK NOTES]\n${formatNumberedNotes(cleanTaskNotes)}`
+				: "";
 			const parsedPlan = normalizeStoredPlan(found.plan);
 			const planPart = parsedPlan
 				? (() => {
@@ -466,7 +473,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 

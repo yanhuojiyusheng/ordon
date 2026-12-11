@@ -22,7 +22,7 @@ import {
 import type { Member, MemberStatus, Team } from "../team/types.js";
 import { extractTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
-import { clipText } from "./report.js";
+import { clipText, formatNumberedNotes } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 
 /**
@@ -146,6 +146,8 @@ export interface MemberTaskEntry {
 	text: string;
  /* Most recent rework_task demand (shown right after the Current task body so a compressed session does not forget it). */
 	lastReworkText?: string;
+ /* Task-scoped handover notes (newest-first; rendered before project notes in [NOTES] and auto-cleaned when finish_task closes the task). */
+	notes?: readonly string[];
 	taskFile?: string;
 	worktreeBranch?: string;
  /* Personal plan snapshot (not part of scope computation; unfinished steps ride along when re-anchoring). */
@@ -884,10 +886,37 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
-	const notes = (input.notes ?? "").trim();
-	if (notes) {
-		const cut = truncateLines(notes, MEMBER_NOTES_MAX_CHARS);
-		const hint = cut.truncated ? `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name)}]` : "";
+	const projectNotes = (input.notes ?? "").trim();
+	const actionableForNotes = [
+		...tasks.filter((t) => t.state === "active"),
+		...tasks.filter((t) => t.state === "queued"),
+	].filter((t) => Array.isArray(t.notes) && t.notes.some((item) => item.trim().length > 0));
+	const taskNoteSections = actionableForNotes.map((t) => {
+		const header = `Task notes (${t.taskId}${t.title ? ` · ${t.title}` : ""}):`;
+		return `${header}\n${formatNumberedNotes(t.notes!)}`;
+	});
+	let combinedNotes = "";
+	if (taskNoteSections.length > 0 && projectNotes) {
+		combinedNotes = `${taskNoteSections.join("\n\n")}\n\nProject notes:\n${projectNotes}`;
+	} else if (taskNoteSections.length > 0) {
+		combinedNotes = taskNoteSections.join("\n\n");
+	} else if (projectNotes) {
+		combinedNotes = projectNotes;
+	}
+	if (combinedNotes) {
+		const cut = truncateLines(combinedNotes, MEMBER_NOTES_MAX_CHARS);
+		let hint = "";
+		if (cut.truncated) {
+			if (taskNoteSections.length > 0 && projectNotes) {
+				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name)}]`;
+			} else if (taskNoteSections.length === 1) {
+				hint = `\n… [truncated; full task notes: get_task({ taskId: "${actionableForNotes[0]!.taskId}" })]`;
+			} else if (taskNoteSections.length > 1) {
+				hint = "\n… [truncated; full task notes: get_task({ taskId })]";
+			} else {
+				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name)}]`;
+			}
+		}
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
@@ -922,8 +951,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		member.role,
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
-  // [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
-		visibleBodySignature(notes, MEMBER_NOTES_MAX_CHARS),
+  // Project [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
+		visibleBodySignature(projectNotes, MEMBER_NOTES_MAX_CHARS),
 		strongBoardSig,
 	].join("|");
 	const taskScopeEntries: Record<string, string> = {};
@@ -932,13 +961,18 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 			t.state,
 			shortHash(t.text),
 			shortHash(t.lastReworkText ?? ""),
+			shortHash(t.notes?.join("\n") ?? ""),
 			t.worktreeBranch ?? "",
 			t.title ?? "",
 			t.parentTaskId ?? "",
 		].join(":");
 	}
+	const combinedNotesSig = taskNoteSections.length > 0
+		? visibleBodySignature(combinedNotes, MEMBER_NOTES_MAX_CHARS)
+		: "";
 	const scope = [
 		taskScopeBase,
+		...(combinedNotesSig ? [combinedNotesSig] : []),
 		actionableTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
 	].join("|");
 	const lazyScope = [

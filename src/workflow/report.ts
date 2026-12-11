@@ -14,7 +14,8 @@ export function makeTaskId(): string {
 export const BOARD_UNCHANGED_MARKER = "(shared board unchanged; reuse the earlier text in this session)";
 export const NOTES_UNCHANGED_MARKER = "(handover notes unchanged; reuse the earlier text in this session)";
 export const FACTS_UNCHANGED_MARKER = "(shared facts unchanged; reuse the earlier text in this session)";
-export const MAX_NOTES_CHARS = 8_000;
+export const MAX_NOTES_CHARS = 4_000;
+export const NOTES_TRIM_NOTICE = "(earlier handover notes were trimmed to the cap)";
 
 /**
  * Drop the trailing lone high surrogate (its low half was cut away) so no half emoji is produced.
@@ -198,7 +199,7 @@ function clipNoteEntry(entry: string, budget: number): string {
 	return `${trimHighSurrogateTail(entry.slice(0, head))}${NOTE_CLIP_MARKER}${trimLowSurrogateHead(entry.slice(-(rest - head)))}`;
 }
 
-/** Path lock name for handover notes: `writeNotes` and `appendBoundedNote` share one lock so read-modify-write cannot overwrite each other. */
+/** Path lock name for handover notes: `writeNotes` and `prependBoundedNote` share one lock so read-modify-write cannot overwrite each other. */
 export function notesLockName(filePath: string): string {
 	return `notes-${basename(filePath)}.sqlite`;
 }
@@ -212,58 +213,165 @@ export function writeNoteFile(filePath: string, content: string): void {
 	});
 }
 
+const NUMBERED_NOTE_ITEM_RE = /^(\d+)\. (.*)$/;
+
+/** Format one numbered note item (`1. ...`), indenting continuation lines so embedded sub-lists never collide with top-level numbering. */
+function formatSingleNumberedNote(index: number, entry: string): string {
+	const prefix = `${index}. `;
+	if (!entry.includes("\n")) return `${prefix}${entry}`;
+	const indent = " ".repeat(prefix.length);
+	const lines = entry.split("\n");
+	return `${prefix}${lines[0]}\n${lines.slice(1).map((line) => (line.length > 0 ? `${indent}${line}` : "")).join("\n")}`;
+}
+
+/** Render note entries as a clean `1. 2. 3.` numbered list (with an optional trailing trim notice). */
+export function formatNumberedNotes(entries: readonly string[], trimmed = false): string {
+	const clean = entries.filter((item) => item.trim().length > 0);
+	if (clean.length === 0) return "";
+	const body = clean.map((entry, idx) => formatSingleNumberedNote(idx + 1, entry)).join("\n");
+	return trimmed ? `${body}\n${NOTES_TRIM_NOTICE}` : body;
+}
+
 /**
- * Append a handover note and keep only the newest entries under the total character cap, so a long-lived member's
- * `notes/<name>.md` cannot grow without bound.
+ * Parse stored note text into individual entries (newest-first).
+ * Supports:
+ * 1) Numbered `1. ...` / `2. ...` format (lossless round-trip, including multiline entries and preserved whitespace),
+ * 2) Legacy `---`-separated append format (reversed to newest-first when migrating on next prepend),
+ * 3) Plain unnumbered text (e.g. written by `mode: "replace"`), treated as a single entry.
+ */
+export function parseNoteEntries(raw: string): string[] {
+	const normalized = raw.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+	if (!normalized.trim()) return [];
+	const lines = normalized.split("\n");
+	while (lines.length > 0 && lines[0]!.trim() === NOTES_TRIM_NOTICE) lines.shift();
+	while (lines.length > 0 && lines[lines.length - 1]!.trim() === NOTES_TRIM_NOTICE) lines.pop();
+	const cleaned = lines.join("\n").replace(/^\n+|\n+$/g, "");
+	if (!cleaned.trim()) return [];
+
+	// Numbered format: sequential top-level `1. `, `2. `, ... entries.
+	const firstMatch = NUMBERED_NOTE_ITEM_RE.exec(lines[0] ?? "");
+	if (firstMatch && Number(firstMatch[1]) === 1) {
+		const entries: string[] = [];
+		let expected = 1;
+		let currentLines: string[] | undefined;
+		let currentIndent = "";
+		for (const line of lines) {
+			const match = NUMBERED_NOTE_ITEM_RE.exec(line);
+			if (match && Number(match[1]) === expected) {
+				if (currentLines !== undefined) entries.push(currentLines.join("\n"));
+				currentLines = [match[2] ?? ""];
+				currentIndent = " ".repeat(match[1]!.length + 2);
+				expected += 1;
+			} else if (currentLines !== undefined) {
+				currentLines.push(currentIndent && line.startsWith(currentIndent) ? line.slice(currentIndent.length) : line);
+			}
+		}
+		if (currentLines !== undefined) entries.push(currentLines.join("\n"));
+		return entries.filter((item) => item.trim().length > 0);
+	}
+
+	// Legacy `---`-separated format (old entries were oldest-first; reverse so newest stays first).
+	if (cleaned.includes("\n\n---\n\n")) {
+		return cleaned
+			.split(/\n\n---\n\n/)
+			.map((part) => part.replace(/^\n+|\n+$/g, ""))
+			.filter((part) => part.trim().length > 0 && part.trim() !== NOTES_TRIM_NOTICE)
+			.reverse();
+	}
+
+	return [cleaned];
+}
+
+/** Clip the single newest entry so its numbered rendering (`1. ...` + trailing `\n`) stays within `maxChars`. */
+function clipFirstNumberedEntry(entry: string, maxChars: number): string {
+	const rawBudget = Math.max(1, maxChars - 4);
+	let budget = rawBudget;
+	let clipped = clipNoteEntry(entry, budget);
+	while (formatSingleNumberedNote(1, clipped).length + 1 > maxChars && budget > 1) {
+		const overflow = formatSingleNumberedNote(1, clipped).length + 1 - maxChars;
+		budget = Math.max(1, budget - overflow);
+		clipped = clipNoteEntry(entry, budget);
+	}
+	return clipped;
+}
+
+/**
+ * Prepend a note entry to an existing newest-first entry list under the total character cap.
+ * Newest entries stay at the top (`1.`, `2.`, ...); oldest entries are trimmed from the tail.
+ * Returns the surviving entries, whether older entries were trimmed, and the rendered text (with trailing newline when non-empty).
+ */
+export function prependBoundedNoteEntries(
+	existing: readonly string[],
+	entry: string,
+	maxChars = MAX_NOTES_CHARS,
+): { entries: string[]; trimmed: boolean; text: string } {
+	const cleanedEntry = entry.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+	if (maxChars <= 0 || !cleanedEntry.trim()) {
+		return { entries: [], trimmed: false, text: "" };
+	}
+	if (maxChars <= 4) {
+		if (maxChars <= 1) return { entries: [], trimmed: false, text: "" };
+		const hard = clipNoteEntry(cleanedEntry, maxChars - 1);
+		return { entries: hard ? [hard] : [], trimmed: false, text: hard ? `${hard}\n` : "" };
+	}
+
+	let newest = cleanedEntry;
+	let clippedNewest = false;
+	if (formatSingleNumberedNote(1, newest).length + 1 > maxChars) {
+		newest = clipFirstNumberedEntry(newest, maxChars);
+		clippedNewest = true;
+	}
+
+	const candidates = [newest, ...existing.filter((item) => item.trim().length > 0)];
+	const renderWithNewline = (slice: readonly string[], withNotice: boolean): string => {
+		const body = formatNumberedNotes(slice, withNotice);
+		return body ? `${body}\n` : "";
+	};
+
+	if (clippedNewest) {
+		const kept = [newest];
+		return { entries: kept, trimmed: false, text: renderWithNewline(kept, false) };
+	}
+
+	const fitPrefixCount = (withNotice: boolean): number => {
+		let count = 0;
+		for (let i = 0; i < candidates.length; i += 1) {
+			const rendered = renderWithNewline(candidates.slice(0, i + 1), withNotice);
+			if (rendered.length > maxChars) break;
+			count = i + 1;
+		}
+		return count;
+	};
+
+	// First check without notice so nothing is dropped just to reserve room for the notice.
+	const fullCount = fitPrefixCount(false);
+	if (fullCount === candidates.length) {
+		return { entries: candidates, trimmed: false, text: renderWithNewline(candidates, false) };
+	}
+
+	// Older entries must be trimmed from the tail: prefer keeping the trailing notice if at least 1 entry still fits.
+	const countWithNotice = fitPrefixCount(true);
+	if (countWithNotice > 0) {
+		const kept = candidates.slice(0, countWithNotice);
+		return { entries: kept, trimmed: true, text: renderWithNewline(kept, true) };
+	}
+
+	const kept = candidates.slice(0, Math.max(1, fullCount));
+	return { entries: kept, trimmed: false, text: renderWithNewline(kept, false) };
+}
+
+/**
+ * Prepend a handover note as numbered item `1.` and keep only the newest entries under the total character cap,
+ * trimming oldest entries from the tail so a long-lived member's `notes/<name>.md` cannot grow without bound.
  *
  * Passing `locksDir` performs the read-modify-write inside the path lock; production callers (`writeNotes`) must pass the
  * same `paths.locks`, so both write paths share the lock from `notesLockName(filePath)`.
  */
-export function appendBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS, locksDir?: string): void {
+export function prependBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS, locksDir?: string): void {
 	const write = (): void => {
-		const sep = "\n\n---\n\n";
-		const notice = "(earlier handover notes were trimmed to the cap)";
-		const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
-		const existingParts = existing
-			? existing.split(/\n\n---\n\n/).map((part) => part.trim()).filter((part) => part && part !== notice)
-			: [];
-		// When a single entry does not fit on its own, clip it first (keeping head and tail); never silently drop the whole
-		// signature/opening (R-09).
-		const trimmedEntry = entry.trim();
-		const newest = maxChars > 0 && trimmedEntry.length > maxChars - 1
-			? clipNoteEntry(trimmedEntry, maxChars - 1)
-			: trimmedEntry;
-		const parts = [...existingParts, newest].filter(Boolean);
-		const last = parts.length - 1;
-
-		// Roll back linearly from the tail, accumulating lengths without joining: return the earliest index fitting
-		// parts[start..]; parts.length means even the newest entry does not fit (budget headLen is used by the notice head).
-		const fitFromTail = (headLen: number): number => {
-			let start = parts.length;
-			let suffix = 0;
-			for (let i = last; i >= 0; i -= 1) {
-				suffix += parts[i]!.length + (i < last ? sep.length : 0);
-				if (headLen + suffix + 1 > maxChars) break;
-				start = i;
-			}
-			return start;
-		};
-
-		let start = parts.length;
-		let withNotice = false;
-		if (maxChars > 1 && parts.length > 0) {
-			start = fitFromTail(0);
-			if (start > 0) {
-				// Truly does not fit: the notice head takes budget first, then take the trailing contiguous entries; if even the
-				// notice head does not fit, degrade to no notice head.
-				start = fitFromTail(notice.length + sep.length);
-				withNotice = start < parts.length;
-				if (start === parts.length) start = fitFromTail(0);
-			}
-		}
-		const body = start < parts.length ? parts.slice(start).join(sep) : "";
-		const finalText = body ? `${withNotice ? notice + sep : ""}${body}\n` : "";
-		writeNoteFile(filePath, finalText);
+		const existing = existsSync(filePath) ? parseNoteEntries(readFileSync(filePath, "utf8")) : [];
+		const result = prependBoundedNoteEntries(existing, entry, maxChars);
+		writeNoteFile(filePath, result.text);
 	};
 	if (locksDir) withPathLock({ locks: locksDir }, notesLockName(filePath), write);
 	else write();

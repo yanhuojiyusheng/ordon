@@ -53,6 +53,8 @@ export interface UnifiedTaskRecord {
 	lastReportText?: string;
  /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
+ /* Task-scoped handover notes (newest-first, bounded to MAX_NOTES_CHARS; preserved across rework and auto-cleaned when finish_task removes the task). */
+	notes?: string[];
 	reportedDone?: boolean;
 	createdAt: number;
  /* Roster generation of the executor (avoids cross-file joins). */
@@ -493,6 +495,13 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.lastReworkText = entry.lastReworkText.trim();
 				} else {
 					delete rec.lastReworkText;
+				}
+				if (Array.isArray(entry.notes)) {
+					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+					if (cleanNotes.length > 0) rec.notes = cleanNotes;
+					else delete rec.notes;
+				} else {
+					delete rec.notes;
 				}
 				map.set(rec.taskId, rec);
 			}
