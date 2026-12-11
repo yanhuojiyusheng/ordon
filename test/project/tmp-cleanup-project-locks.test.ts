@@ -1,4 +1,5 @@
 /** Regression cover for the project-level `.pi/steward/tmp` sweep: TTL and size eviction must both honour live Steward locks. */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +69,37 @@ it("project tmp TTL sweep keeps an expired entry named by a live per-resource lo
 		expect(swept.skippedActive, `skippedLocked must not inflate skippedActive: ${JSON.stringify(swept)}`).toBe(1);
 	} finally {
 		stopProbes(probes);
+		for (const release of releases) release();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("resident metrics/session/notes locks never shield an unrelated expired tmp entry", () => {
+	const root = mkdtempSync(join(tmpdir(), "project-tmp-resident-"));
+	const tmpDir = projectTmpDir(root);
+	const locks = stewardPaths(root, "default").locks;
+	mkdirSync(tmpDir, { recursive: true });
+	mkdirSync(locks, { recursive: true });
+	const releases: Array<() => void> = [];
+
+	try {
+		// Every entry name below embeds the identity a prefix-parsed lock would report, so a per-resource reading would shield it.
+		const sessionKey = createHash("sha256").update("session-under-test").digest("hex");
+		const metricsEntry = ageFile(tmpDir, "steward-metrics-rollup.log", "m".repeat(200), 30 * HOUR);
+		const sessionEntry = ageFile(tmpDir, `steward-${sessionKey}.log`, "s".repeat(200), 30 * HOUR);
+		const notesEntry = ageFile(tmpDir, "steward-notes-alice.md-draft.log", "n".repeat(200), 30 * HOUR);
+
+		releases.push(acquireProjectLock(join(locks, "metrics.sqlite"), "exclusive"));
+		releases.push(acquireProjectLock(join(locks, `session-${sessionKey}.sqlite`), "exclusive"));
+		releases.push(acquireProjectLock(join(locks, "notes-alice.md.sqlite"), "exclusive"));
+
+		const swept = sweepProjectTmpDir(tmpDir, { now: NOW, maxAgeMs: 24 * HOUR, maxBytes: 0, maxDurationMs: 5_000 });
+		expect(!existsSync(metricsEntry), `a live team-wide metrics lock must never shield an entry: ${JSON.stringify(swept)}`).toBeTruthy();
+		expect(!existsSync(sessionEntry), `a live session lock keyed by a digest must never shield an entry: ${JSON.stringify(swept)}`).toBeTruthy();
+		expect(!existsSync(notesEntry), `a live notes lock must never shield an entry (notes files live under the team dir): ${JSON.stringify(swept)}`).toBeTruthy();
+		expect(swept.removed.length, `all three expired entries are removed: ${JSON.stringify(swept)}`).toBe(3);
+		expect(swept.skippedLocked, `no entry may be counted as locked: ${JSON.stringify(swept)}`).toBe(0);
+	} finally {
 		for (const release of releases) release();
 		rmSync(root, { recursive: true, force: true });
 	}

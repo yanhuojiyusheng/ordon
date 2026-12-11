@@ -329,12 +329,19 @@ export const DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS = 60 * 60 * 1000;
 const PROJECT_TMP_SCAN_MAX_DEPTH = 6;
 const PROJECT_TMP_SCAN_NODE_BUDGET = 500;
 /**
- * Resident global locks (`state.sqlite` / `worktree-locks.sqlite` / `task-history.sqlite`) guard the whole team rather than
- * one entry, so they must never protect (or block) an unrelated temp entry.
+ * Resident global locks (`state.sqlite` / `worktree-locks.sqlite` / `task-history.sqlite` / `metrics.sqlite`) guard the whole team
+ * rather than one entry, so they must never protect (or block) an unrelated temp entry.
  */
-const RESIDENT_PROJECT_LOCKS = new Set(["state.sqlite", "worktree-locks.sqlite", "task-history.sqlite"]);
+const RESIDENT_PROJECT_LOCKS = new Set(["state.sqlite", "worktree-locks.sqlite", "task-history.sqlite", "metrics.sqlite"]);
+/**
+ * Resident locks whose name varies per resource but still guards team-wide state: `session-<sha256(sessionId)>.sqlite` (foreground
+ * session takeover, keyed by a digest no temp entry name can legitimately carry) and `notes-<basename>.sqlite` (handover notes for
+ * `notes/<name>.md`, see `notesLockName`; the file lives under the team directory, never under `tmp/`). Neither can name a temp
+ * entry, so both must stay out of the per-resource prefixes below instead of shielding one by accident.
+ */
+const RESIDENT_PROJECT_LOCK_PREFIXES = ["session-", "notes-"] as const;
 /** Known per-resource lock name prefixes; whatever remains in front of `.sqlite` identifies the locked resource. */
-const PROJECT_LOCK_PREFIXES = ["session-", "worktree-git-", "worktree-", "notes-"] as const;
+const PROJECT_LOCK_PREFIXES = ["worktree-git-", "worktree-"] as const;
 /** Shorter identities cannot be related to an entry name without matching everything (false protection). */
 const PROJECT_LOCK_MIN_IDENTITY = 4;
 
@@ -373,9 +380,10 @@ interface ProjectTmpEntryMeta {
 	isDirectory: boolean;
 }
 
-/** Identity of a per-resource lock (`worktree-<id>.sqlite` → `<id>`, `session-<key>.sqlite` → `<key>`); `undefined` for non-locks and resident global locks. */
+/** Identity of a per-resource lock (`worktree-<id>.sqlite` → `<id>`); `undefined` for non-locks and resident global locks. */
 function projectLockIdentity(lockName: string): string | undefined {
 	if (!lockName.endsWith(".sqlite") || RESIDENT_PROJECT_LOCKS.has(lockName)) return undefined;
+	if (RESIDENT_PROJECT_LOCK_PREFIXES.some((prefix) => lockName.startsWith(prefix))) return undefined;
 	let identity = lockName.slice(0, -".sqlite".length);
 	for (const prefix of PROJECT_LOCK_PREFIXES) {
 		if (identity.startsWith(prefix)) {
