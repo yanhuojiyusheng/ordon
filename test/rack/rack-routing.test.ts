@@ -1346,7 +1346,7 @@ it("rack-routing: an ordinary prompt keeps the result budget, insert keeps the s
 		const handover = must(seen.find((entry) => entry.type === "handover"), "handover frame");
 		expect(handover?.timeoutLabel, `the handover must carry the write-through label: ${JSON.stringify(handover)}`).toBe("sendPrompt(handover)");
 		// The handover ack waits for the member to go idle before persisting, and a busy member's remaining round can exceed 60s: 60s would misjudge a legitimate handover as a false failure.
-		expect(handover.timeoutMs, `the handover write budget must be on the same 900s scale as insertAndWait/settled: ${handover.timeoutMs}`).toBe(900_000);
+		expect(handover.timeoutMs, `the handover write budget must be on the same 900s scale as the insertAndWait wait: ${handover.timeoutMs}`).toBe(900_000);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

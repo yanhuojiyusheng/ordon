@@ -32,8 +32,6 @@ export interface Host {
 	insertAndWait(name: string, text: string, timeoutMs?: number): Promise<string>;
 	/** Same as above, but separates "success / failure / no text" (report H4). */
 	runTask(name: string, text: string, timeoutMs?: number): Promise<TaskOutcome>;
-	/** Wait for the member's current turn to end and return its text. */
-	settled(name: string, timeoutMs?: number): Promise<string>;
 	/** Abort the member's current turn. */
 	abort(name: string): Promise<void>;
 	/** Whether the member is still alive right now (its session is still in the rack). */
@@ -1379,7 +1377,7 @@ const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
 /**
  * The handover ack is not pure delivery confirmation: `receiveHandover` waits for the member to be idle and only acks after the handover message is really written into the session JSONL
  * (the handover book uses this receipt for deduplication, and acking early loses the message if the process crashes). So the handover gets its own budget of the same order as
- * the 15-minute default wait of `insertAndWait`/`settled`; a busy turn exceeding that limit is already clamped by the 900s elsewhere.
+ * the 15-minute default wait of `insertAndWait`; a busy turn exceeding that limit is already clamped by the 900s elsewhere.
  */
 const HANDOVER_TIMEOUT_MS = 900_000;
 
@@ -2091,7 +2089,7 @@ export class RackPool implements Host {
 		}
 		const rack = await this.ensureMember(name, permit.signal);
 		permit.signal.throwIfAborted();
-		// The three contracts must not be mixed up: handover waits for the write-to-disk receipt (long wait, 900s, the same order as the insertAndWait/settled default);
+		// The three contracts must not be mixed up: handover waits for the write-to-disk receipt (long wait, 900s, the same order as the insertAndWait default);
 		// insert waits only for delivery confirmation (a short 60s budget); an ordinary prompt replies with the body only after the whole turn, so it must keep the model-result budget.
 		const delivery = Boolean(streaming);
 		const timeoutMs = deliveryId ? HANDOVER_TIMEOUT_MS : delivery ? PROMPT_DELIVERY_TIMEOUT_MS : PROMPT_RESULT_TIMEOUT_MS;
@@ -2124,8 +2122,8 @@ export class RackPool implements Host {
 	/**
 	 * Insert a message and wait for the turn it lands in to finish.
 	 *
-	 * Order matters: **attach the settled wait first, then send the prompt**. Reversed, a small task that answers quickly
-	 * would finish before `settled()` is attached, and the foreground could only wait out the 15-minute timeout.
+	 * Order matters: **arm the settlement wait through `runTask` first, then send the prompt**. Reversed, a small task that answers quickly
+	 * would finish before the wait is attached, and the foreground could only wait out the 15-minute timeout.
 	 */
 	async insertAndWait(name: string, text: string, timeoutMs = 15 * 60_000): Promise<string> {
 		const outcome = await this.runTask(name, text, timeoutMs);
@@ -2240,29 +2238,6 @@ export class RackPool implements Host {
 		if (answer.trim().length > 0) return { status: "done", text: answer };
 		// Success without a body: record `unknown` truthfully rather than fetching the session's last message as success (H4).
 		return { status: "unknown", text: "" };
-	}
-
-	/**
-	 * Wait for a member's turn to really end (`agent_settled`).
-	 *
-	 * `insert()` only pushes the message into the queue and returns, and a report must state "this assignment's reply",
-	 * so `session.getLastAssistantText()` may only be read after settled.
-	 */
-	async settled(name: string, timeoutMs = 15 * 60_000): Promise<string> {
-		const rack = await this.ensureMember(name);
-		// Delivers nothing, only registers an id; if the member is busy right now, wait for the turn to finish.
-		const promptId = this.nextPromptId();
-		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name);
-		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
-		try {
-			await rack.send({ type: "wait-settled", name, promptId }, ackTimeoutMs);
-		} catch (error) {
-			this.releasePrompt(promptId, undefined, (error as Error).message);
-		}
-		const outcome = await wait;
-		if (outcome.timedOut || outcome.error) return "";
-		const data = await rack.send({ type: "status", name }, 30_000);
-		return String(data.text ?? "");
 	}
 
 	async abort(name: string): Promise<void> {
