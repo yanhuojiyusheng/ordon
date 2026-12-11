@@ -1,7 +1,9 @@
 import { expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { RackPool } from "../../src/rack/host.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { isProcessAlive } from "../helpers/process-tree.ts";
@@ -112,6 +114,67 @@ it("rack-subprocess: release-dir detaches a real child's session so a later stat
 		// `spawn: false` must not resurrect a released member: it is a silent no-op instead of a spawn.
 		await pool.say("w1", "[steward-receipt] after release", { spawn: false });
 		expect(rackState(rack).child?.exitCode, "the released member must not spawn a second child").toBe(null);
+	} finally {
+		await close();
+	}
+});
+
+it("rack-subprocess: SIGTERM releases the live session's worktree checkout lock and exits 0, a second SIGTERM changing nothing", async () => {
+	const { pool, rack, close } = await bootMember("sigterm");
+	// A real git worktree: `spawnSession` opens the checkout lock only when `<cwd>/.git` really exists, so a plain directory would pass the check vacuously.
+	const repo = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-subprocess-sigterm-repo-")));
+	const git = (...args: string[]) =>
+		spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo, encoding: "utf8" });
+	expect(git("init", "-q", "-b", "main").status, "the temporary repo must init").toBe(0);
+	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "the temporary repo needs one commit").toBe(0);
+	const worktree = join(repo, "wt");
+	expect(git("worktree", "add", "-q", "-b", "steward/sigterm", worktree).status, "the isolated worktree must build").toBe(0);
+	// The rack opens the checkout lock as SQLite, so the file must really be a database or the child's `new DatabaseSync` fails.
+	const lockFile = join(
+		trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-subprocess-sigterm-lock-"))),
+		"worktree-t-sigterm.sqlite",
+	);
+	new DatabaseSync(lockFile).close();
+	/** Whether some process still holds a shared lock on the checkout file: an exclusive transaction on it must be refused (`BEGIN IMMEDIATE` would not conflict with a reader). */
+	const lockStillHeld = (): boolean => {
+		const db = new DatabaseSync(lockFile);
+		try {
+			db.exec("PRAGMA busy_timeout = 0");
+			db.exec("BEGIN EXCLUSIVE");
+			db.exec("ROLLBACK");
+			return false;
+		} catch {
+			return true;
+		} finally {
+			db.close();
+		}
+	};
+	try {
+		await pool.setMemberDir("w1", worktree, lockFile);
+		expect(await until(lockStillHeld, 15_000), "the spawned session must hold the checkout shared lock before SIGTERM").toBe(true);
+		const child = rackState(rack).child;
+		const pid = child?.pid;
+		if (!child || typeof pid !== "number") throw new Error("the rack child process must be up with a pid");
+		// The host treats an unsolicited child exit as a crash and relaunches it at once (`settle` → `respawn` in src/rack/host.ts):
+		// mark this generation unsupervised so the assertions observe the SIGTERM outcome itself, not a freshly respawned child.
+		rackState(rack).disposed = true;
+		// Twice: a repeated SIGTERM must join the same close instead of opening a second exit path (idempotent handler).
+		const signal = (): void => {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {
+				// already gone: the second delivery raced a fully exited process
+			}
+		};
+		signal();
+		signal();
+		expect(
+			await until(() => child.exitCode !== null || child.signalCode !== null, 10_000),
+			"SIGTERM must end the child on its own",
+		).toBe(true);
+		expect(child.exitCode, "the SIGTERM handler must exit with a clean 0").toBe(0);
+		expect(child.signalCode, "the process must not die of the signal itself (that would mean no handler ran)").toBe(null);
+		expect(await until(() => !lockStillHeld(), 5_000), "SIGTERM must release the worktree checkout shared lock").toBe(true);
 	} finally {
 		await close();
 	}

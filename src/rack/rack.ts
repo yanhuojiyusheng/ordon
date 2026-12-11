@@ -2092,6 +2092,28 @@ process.on("unhandledRejection", (reason) => {
 	process.stderr.write(`UnhandledPromiseRejection: ${reason instanceof Error ? (reason.stack || reason.message) : String(reason)}\n`);
 });
 
+/**
+ * SIGTERM entry: reuse `closeSessions` so every session and the worktree checkout shared lock are released, then exit.
+ *
+ * Idempotent: a repeated SIGTERM, or a SIGTERM racing the foreground `shutdown` frame, only joins the same memoized close
+ * and never exits twice. The deadline is a fallback only, so a session stuck inside a provider call cannot keep the process
+ * (and its checkout shared lock) alive forever; the normal path exits 0 with a clean code before the timeout fires.
+ */
+const SIGTERM_CLOSE_DEADLINE_MS = 5_000;
+let terminating = false;
+function terminateOnSigterm(): void {
+	if (terminating) return;
+	terminating = true;
+	const deadline = setTimeout(() => process.exit(1), SIGTERM_CLOSE_DEADLINE_MS);
+	deadline.unref();
+	closeSessions().then(
+		() => process.exit(0),
+		() => process.exit(1),
+	);
+}
+
+process.on("SIGTERM", terminateOnSigterm);
+
 process.stdin.on("end", () => {
 	inputClosed = true;
 	cancelPendingHostRpcs(undefined, "the foreground input pipe is closed");
