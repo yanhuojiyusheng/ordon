@@ -386,6 +386,24 @@ export function rackSpawnEnv(
 		? parsed
 		: Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
 	const hostSdk = resolveHostCodingAgentEntry(entryScript, baseEnv);
+	const hasProxyEnv = Boolean(
+		baseEnv.HTTP_PROXY?.trim() ||
+		baseEnv.http_proxy?.trim() ||
+		baseEnv.HTTPS_PROXY?.trim() ||
+		baseEnv.https_proxy?.trim(),
+	);
+	const enableNodeEnvProxy = hasProxyEnv && baseEnv.NODE_USE_ENV_PROXY === undefined;
+	const normalizedNoProxy = hasProxyEnv
+		? (() => {
+				const raw = baseEnv.no_proxy?.trim() || baseEnv.NO_PROXY?.trim() || "";
+				const parts = raw ? raw.split(",").map((p) => p.trim()).filter(Boolean) : [];
+				const lower = new Set(parts.map((p) => p.toLowerCase()));
+				for (const host of ["127.0.0.1", "localhost", "::1"]) {
+					if (!lower.has(host)) parts.push(host);
+				}
+				return parts.join(",");
+			})()
+		: undefined;
 	return {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
@@ -393,6 +411,10 @@ export function rackSpawnEnv(
 		PI_STEWARD_IN_RACK: "1",
 		// Forward the host `pi` process's SDK entry so member racks stay version-aligned with Boss.
 		...(hostSdk ? { PI_STEWARD_HOST_SDK: hostSdk } : {}),
+		// Fallback for Node 24+ native fetch when HTTP(S)_PROXY is set (complementing Pi's configureHttpDispatcher in rack.ts).
+		...(enableNodeEnvProxy ? { NODE_USE_ENV_PROXY: "1" } : {}),
+		// Undici's EnvHttpProxyAgent does not expand Clash-style `127.*` wildcards; ensure explicit loopback entries bypass the proxy.
+		...(normalizedNoProxy !== undefined ? { NO_PROXY: normalizedNoProxy, no_proxy: normalizedNoProxy } : {}),
 	};
 }
 

@@ -1846,6 +1846,12 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 		expect(resolveHostCodingAgentEntry(symlinkBin, { PI_STEWARD_HOST_SDK: "file:///override/index.js" })).toBe(
 			"file:///override/index.js",
 		);
+		expect(rackSpawnEnv(4, {}, symlinkBin).NODE_USE_ENV_PROXY).toBeUndefined();
+		const proxiedEnv = rackSpawnEnv(4, { HTTPS_PROXY: "http://127.0.0.1:10810", NO_PROXY: "127.*,localhost" }, symlinkBin);
+		expect(proxiedEnv.NODE_USE_ENV_PROXY).toBe("1");
+		expect(proxiedEnv.NO_PROXY?.split(",")).toContain("127.0.0.1");
+		expect(proxiedEnv.no_proxy?.split(",")).toContain("127.0.0.1");
+		expect(rackSpawnEnv(4, { https_proxy: "http://127.0.0.1:10810", NODE_USE_ENV_PROXY: "0" }, symlinkBin).NODE_USE_ENV_PROXY).toBe("0");
 
 		const unrelatedScript = join(dir, "other.js");
 		writeFileSync(unrelatedScript, "// unrelated\n", "utf8");

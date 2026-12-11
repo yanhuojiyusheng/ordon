@@ -29,7 +29,7 @@ import type {
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
@@ -49,17 +49,30 @@ delete process.env.PI_STEWARD_IN_RACK;
 // package-local resolution. Delete the env var immediately so member bash subprocesses do not inherit it.
 const hostSdkSpec = process.env.PI_STEWARD_HOST_SDK?.trim();
 delete process.env.PI_STEWARD_HOST_SDK;
-async function loadPiCodingAgent(): Promise<typeof import("@earendil-works/pi-coding-agent")> {
+async function loadPiCodingAgent(): Promise<{
+	sdk: typeof import("@earendil-works/pi-coding-agent");
+	sdkEntryPath?: string;
+}> {
 	if (hostSdkSpec) {
 		try {
 			const target = hostSdkSpec.startsWith("file://") ? hostSdkSpec : pathToFileURL(hostSdkSpec).href;
-			return (await import(target)) as typeof import("@earendil-works/pi-coding-agent");
+			const sdk = (await import(target)) as typeof import("@earendil-works/pi-coding-agent");
+			const sdkEntryPath = target.startsWith("file://") ? fileURLToPath(target) : hostSdkSpec;
+			return { sdk, sdkEntryPath };
 		} catch {
 			// Fall back to package-local SDK if the host entry cannot be imported.
 		}
 	}
-	return await import("@earendil-works/pi-coding-agent");
+	let localEntryPath: string | undefined;
+	try {
+		const resolved = import.meta.resolve("@earendil-works/pi-coding-agent");
+		if (resolved.startsWith("file://")) localEntryPath = fileURLToPath(resolved);
+	} catch {
+		// Ignore resolution error; fallback still loads the package normally.
+	}
+	return { sdk: await import("@earendil-works/pi-coding-agent"), sdkEntryPath: localEntryPath };
 }
+const { sdk: piCodingAgentSdk, sdkEntryPath } = await loadPiCodingAgent();
 const {
 	createAgentSession,
 	createCodemodeExtension,
@@ -69,7 +82,60 @@ const {
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
-} = await loadPiCodingAgent();
+} = piCodingAgentSdk;
+
+/**
+ * Mirror Pi CLI's HTTP dispatcher bootstrap inside the rack subprocess:
+ * `rack.ts` spawns directly via `node` and calls `createAgentSession()` without passing through `pi`'s CLI entry,
+ * so without calling `configureHttpDispatcher()` here, Node's global `fetch()` ignores `HTTP_PROXY`/`HTTPS_PROXY`
+ * and Pi's `httpProxy`/`httpIdleTimeoutMs` settings (failing with `AggregateError (ETIMEDOUT)` on proxied providers).
+ */
+async function initRackHttpDispatcher(entryPath: string | undefined): Promise<void> {
+	if (!entryPath) return;
+	const dispatcherPath = join(dirname(entryPath), "core", "http-dispatcher.js");
+	if (!existsSync(dispatcherPath)) return;
+	try {
+		const mod = (await import(pathToFileURL(dispatcherPath).href)) as {
+			applyHttpProxySettings?: (httpProxy?: string) => void;
+			configureHttpDispatcher?: (timeoutMs?: number) => void;
+		};
+		let httpProxy: string | undefined;
+		let httpIdleTimeoutMs: number | undefined;
+		try {
+			const settings = SettingsManager.create(process.cwd(), getAgentDir()) as {
+				getHttpProxy?: () => string | undefined;
+				getHttpIdleTimeoutMs?: () => number | undefined;
+			};
+			httpProxy = settings.getHttpProxy?.();
+			httpIdleTimeoutMs = settings.getHttpIdleTimeoutMs?.();
+		} catch {
+			// Unreadable Pi settings still configure the EnvHttpProxyAgent dispatcher with default timeout.
+		}
+		mod.applyHttpProxySettings?.(httpProxy);
+		// Undici's EnvHttpProxyAgent does not expand wildcard entries like `127.*` in NO_PROXY; ensure explicit loopback
+		// hosts (`127.0.0.1`, `localhost`, `::1`) always bypass HTTP(S)_PROXY so local providers/mocks stay directly reachable.
+		if (
+			process.env.HTTP_PROXY?.trim() ||
+			process.env.http_proxy?.trim() ||
+			process.env.HTTPS_PROXY?.trim() ||
+			process.env.https_proxy?.trim()
+		) {
+			const rawNoProxy = process.env.no_proxy?.trim() || process.env.NO_PROXY?.trim() || "";
+			const parts = rawNoProxy ? rawNoProxy.split(",").map((p) => p.trim()).filter(Boolean) : [];
+			const lower = new Set(parts.map((p) => p.toLowerCase()));
+			for (const host of ["127.0.0.1", "localhost", "::1"]) {
+				if (!lower.has(host)) parts.push(host);
+			}
+			const joined = parts.join(",");
+			process.env.NO_PROXY = joined;
+			process.env.no_proxy = joined;
+		}
+		mod.configureHttpDispatcher?.(httpIdleTimeoutMs);
+	} catch {
+		// Keep running if an older or custom Pi SDK does not ship core/http-dispatcher.js.
+	}
+}
+await initRackHttpDispatcher(sdkEntryPath);
 import { createMemberTools } from "../tools/member/index.ts";
 import {
 	buildCompactedCloneSeed,
