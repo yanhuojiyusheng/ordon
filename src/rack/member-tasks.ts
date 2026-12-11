@@ -48,10 +48,15 @@ interface DiskHistoryParent {
  * Legal ledger states: the same set as `TASK_LEDGER_STATES` in `src/workflow/task-store.ts`.
  *
  * The rack subprocess runs under `--experimental-strip-types` and can only value-import modules with a `.ts` suffix, while `task-store.ts` value-imports
- * all carry `.js` suffixes and cannot be imported; so a literal copy lives here, and the F-series cases in `test/workflow/task-store-format-and-recovery.test.ts` /
- * `task-store-legacy-package.test.ts` lock in that "both sides judge the same ledger identically".
+ * all carry `.js` suffixes and cannot be imported; so a literal copy lives here. `test/workflow/task-store-state-set-drift.test.ts` (F10) statically imports both
+ * constants and pins "both sides judge the same ledger identically" in both directions, and `DISK_LEDGER_STATES` is exported only so that guard can see it —
+ * this module must never import `task-store.ts`, not even type-only.
  */
-const DISK_LEDGER_STATES: readonly string[] = ["active", "queued", "pending_review"];
+export const DISK_LEDGER_STATES = ["active", "queued", "pending_review"] as const;
+
+/** String-form check over the literal tuple, with no import added (the rack module must keep its strip-types one-way boundary). */
+const isDiskLedgerState = (state: unknown): state is (typeof DISK_LEDGER_STATES)[number] =>
+	typeof state === "string" && DISK_LEDGER_STATES.some((valid) => valid === state);
 
 /**
  * Ledger read result. Judging is by **file role**, never by version branch:
@@ -125,7 +130,7 @@ function readStrictTaskLedger(path: string):
 		// An illegal value written by v1 is a manual edit or migration leftover: migration compatibility skips only that row plus one diagnostic (same policy as the foreground v1 branch);
 		// v2 is the single source of truth, so one illegal row breaks the whole file — dropping a row lets the next write erase it forever.
 		const state = rec.state === undefined ? "active" : rec.state;
-		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
+		if (typeof state !== "string" || !state.trim() || !isDiskLedgerState(state)) {
 			const detail = `${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`;
 			if (version === 2) return { ok: false, path, reason: `${detail} (valid values: ${DISK_LEDGER_STATES.join("/")})` };
 			snapshotInvalid.push(detail);
@@ -177,7 +182,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 		}
 		// Legacy package rows naturally have no state: normalize to active; an explicitly broken value invalidates only that row, not the whole package.
 		const state = rec.state === undefined ? "active" : rec.state;
-		if (typeof state !== "string" || !state.trim() || !DISK_LEDGER_STATES.includes(state)) {
+		if (typeof state !== "string" || !state.trim() || !isDiskLedgerState(state)) {
 			invalid.push(`${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`);
 			continue;
 		}

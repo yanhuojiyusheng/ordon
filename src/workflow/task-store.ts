@@ -97,10 +97,23 @@ type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
  * Legal ledger states: the same set as `inject.ts`'s `TaskLifecycleState`.
  *
  * The disk validation in `src/rack/member-tasks.ts` carries the same literals: the rack child process runs with `--experimental-strip-types`,
- * so it can only value-import `.ts`-suffixed modules and cannot import the constant here; both copies exist and are held together by
- * the F-series cases in `test/workflow/task-store-format-and-recovery.test.ts` / `task-store-legacy-package.test.ts` / `task-store-v1-snapshot-settle.test.ts`, which pin "both sides judge the same broken ledger identically".
+ * so it can only value-import `.ts`-suffixed modules and cannot import the constant here; both copies are held together by
+ * `test/workflow/task-store-state-set-drift.test.ts` (F10), which statically imports the rack copy and pins "both sides judge the same broken ledger identically".
+ * `TaskLedgerStatesCoverLifecycle` makes a future state added to `TaskLifecycleState` fail typecheck unless `TASK_LEDGER_STATES` grows with it.
  */
-export const TASK_LEDGER_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
+export const TASK_LEDGER_STATES = ["active", "queued", "pending_review"] as const satisfies readonly TaskLifecycleState[];
+
+/** Widened string-form check: the constant above is a literal tuple, so disk values must be narrowed before `.some` sees them. */
+const isTaskLedgerState = (state: unknown): state is TaskLifecycleState =>
+	typeof state === "string" && TASK_LEDGER_STATES.some((valid) => valid === state);
+
+/** `true` only while `TASK_LEDGER_STATES` covers every `TaskLifecycleState` member; the drift guard test asserts this is `true`. */
+export type TaskLedgerStatesCoverLifecycle = Exclude<
+	TaskLifecycleState,
+	(typeof TASK_LEDGER_STATES)[number]
+> extends never
+	? true
+	: false;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -246,7 +259,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			continue;
 		}
   // The legacy package naturally allows a missing `state` (normalised to active during migration); an explicitly broken value is legal to reject for that one entry and goes into invalid rather than failing the whole package.
-		if (entry.state !== undefined && !TASK_LEDGER_STATES.includes(entry.state as TaskLifecycleState)) {
+		if (entry.state !== undefined && !isTaskLedgerState(entry.state)) {
 			invalid.push(`record #${index + 1} (taskId=${taskId}) has invalid state: ${String(entry.state)}`);
 			continue;
 		}
@@ -362,7 +375,7 @@ function mergeLegacyAssigned(
   // The legacy package (v1 `assigned-tasks.json`, the old `tasks.json` snapshot) naturally has no `state`: normalising it to `active` keeps the status block
   // and lists from treating it as an illegal state and hiding the whole entry. A file that carries a state outside the legal set is genuinely corrupt and must fail explicitly.
 		const state = rec.state === undefined ? "active" : rec.state;
-		if (!TASK_LEDGER_STATES.includes(state)) {
+		if (!isTaskLedgerState(state)) {
 			throw new TaskLedgerCorruptError(path, `legacy ledger record (taskId=${rec.taskId}) has invalid state: ${String(state)}`);
 		}
 		const existing = tasks.get(rec.taskId);
@@ -462,7 +475,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
     // "disappear" from every view at once while `finish_task` cannot close it - a permanent zombie - so the whole read fails exactly like a missing taskId/target.
     // Rows migrated from the legacy package (v1 assigned-tasks.json) naturally have no state: a compatible default field, normalised to active.
 				const state = entry.state === undefined ? "active" : entry.state;
-				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
+				if (typeof state !== "string" || !state.trim() || !isTaskLedgerState(state)) {
 					throw new TaskLedgerCorruptError(
 						paths.tasks,
 						`record #${index + 1} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)} (allowed: ${TASK_LEDGER_STATES.join("/")})`,
@@ -529,7 +542,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
 				const state = entry.state === undefined ? "active" : entry.state;
-				if (typeof state !== "string" || !state.trim() || !TASK_LEDGER_STATES.includes(state as TaskLifecycleState)) {
+				if (typeof state !== "string" || !state.trim() || !isTaskLedgerState(state)) {
 					snapshotInvalid.push(
 						`record #${index + 1} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`,
 					);

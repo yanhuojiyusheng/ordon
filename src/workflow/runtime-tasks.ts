@@ -263,7 +263,7 @@ class OwnershipRefused extends Error {
 }
 
 /** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
-const START_STATES: readonly TaskLifecycleState[] = ["active", "queued"];
+export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
 /**
  * Sole prefix of a `getTaskText` receipt when an explicit taskId does not match.
  *
@@ -279,7 +279,7 @@ export const TASK_NOT_FOUND_PREFIX = "Task not found: ";
  */
 export const TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 /** Row states allowed in a wrap-up window: a member calling `report(done)` flips the row to `pending_review`, which is also a legal end state for this turn. */
-const SETTLE_STATES: readonly TaskLifecycleState[] = ["active", "queued", "pending_review"];
+export const SETTLE_STATES = ["active", "queued", "pending_review"] as const satisfies readonly TaskLifecycleState[];
 
 type ReworkOutcome = {
 	id: string;
