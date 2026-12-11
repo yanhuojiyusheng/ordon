@@ -240,7 +240,7 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 	const roleLine = (role) => protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
 	assert(roleLine("reviewer").includes('"bash"'), "ROLE_TOOLS.reviewer has no bash (docs say bash stays so it can run tests)");
 	assert(!roleLine("reviewer").includes('"write"') && !roleLine("reviewer").includes('"edit"'), "ROLE_TOOLS.reviewer must not include write/edit");
-	assert(!roleLine("planner").includes('"write"') && !roleLine("planner").includes('"edit"') && !roleLine("planner").includes('"bash"'), "ROLE_TOOLS.planner must stay a pure read-only planning role");
+	assert(!roleLine("planner").includes('"write"') && !roleLine("planner").includes('"edit"') && !roleLine("planner").includes('"bash"') && !roleLine("planner").includes('"powershell"'), "ROLE_TOOLS.planner must stay a pure read-only planning role (no write/edit/bash/powershell: the runtime guard blocks them all, so registering one only burns a model turn)");
 	for (const tool of ['"write"', '"edit"', '"bash"', '"board"', '"worktree"']) {
 		assert(roleLine("manager").includes(tool), `ROLE_TOOLS.manager must include ${tool}`);
 	}
