@@ -419,6 +419,9 @@ export function hireDepartment(team: Team, from: string, requested: string | und
  *
  * Department membership and managers are owned by `src/team/department.ts`; this does only two things:
  * place the people first, then align the department's `members` index and "is the manager still on duty".
+ * Seating is explicit (`hireMember`'s manager / manager-role path, or `appointManager()`): a batch that merely hires
+ * ordinary members into a department whose lead is vacant must not re-seat the manager-role member left there —
+ * that would bypass `appointManager()`'s previous-manager demotion, session rebind and notification.
  * runtime and unit tests call the same function, so a regression like "hired but not in a department" is caught by tests.
  */
 export function applyHire(
@@ -435,20 +438,15 @@ export function applyHire(
 		thinkingLevel?: ThinkingLevel;
 	}>,
 	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
-	options?: { maxDepth?: number },
+	options?: { maxDepth?: number; warnings?: string[] },
 ): Member[] {
 	// Confirm before placing that this batch cannot create a department without a manager (throwing after that would leave half a batch placed).
 	// Callers (runtime) usually checked once already; this covers direct applyHire callers.
-	const guard = checkDepartments(team, inputs, options);
+	const guard = checkDepartments(team, inputs, { maxDepth: options?.maxDepth });
 	if (!guard.ok) throw new TeamError(guard.reason, paths.team);
 	const added = hired(team, paths, inputs);
-	// When the same batch includes a manager, appoint it right here: making boss run /steward dept lead again is a needless extra step,
-	// and missing the appointment leaves that department's reports unclaimed (manager vacant).
-	for (const dept of team.departments) {
-		if (dept.manager) continue;
-		const lead = dept.members.map((n) => team.members[n]).find((m) => m?.role === "manager");
-		if (lead) dept.manager = lead.name;
-	}
-	alignDepartments(team);
+	// No post-batch seating scan here: `alignDepartments()` reports a still-unseated manager-role member instead of
+	// appointing it (the warnings are forwarded by the runtime), and the explicit paths above keep doing the real seating.
+	alignDepartments(team, options?.warnings);
 	return added;
 }

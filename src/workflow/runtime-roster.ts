@@ -1473,13 +1473,16 @@ export class RosterController {
 	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
 		const team = structuredClone(this.host.team);
 		const beforeBindings = this.teamBindingMap(team);
+		const warnings: string[] = [];
 		let added: Member[];
 		try {
-			added = applyHire(team, this.host.paths, pending, hireMembers, { maxDepth: this.host.config.maxDepartmentDepth });
+			added = applyHire(team, this.host.paths, pending, hireMembers, { maxDepth: this.host.config.maxDepartmentDepth, warnings });
 		} catch (error) {
 			const reason = (error as Error).message;
 			return request ? this.rejectRequest(request, reason) : { ok: false, status: "error", message: reason, members: [] };
 		}
+		// A vacant seat left unseated (manager-role member without an explicit appointment) is reported, not filled silently.
+		for (const warning of warnings) this.host.onWarning(warning);
 		if (request) for (const member of added) member.hireRequestId = request.id;
 		try {
 			saveTeam(this.host.paths, team, { requireCurrent: true });
