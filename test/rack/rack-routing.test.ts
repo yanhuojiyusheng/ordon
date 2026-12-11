@@ -1206,13 +1206,18 @@ it("rack-routing: with a busy member's remaining round >60s the handover is not 
 				timer.fn?.(...(timer.args ?? []));
 			}
 		};
+		// Real-time bounded poll (P1, review 7): the 900s write-budget timer only appears once the handover's IPC round-trip lands,
+		// which under a 12-fork full `pnpm unit` run costs real milliseconds, while a bare `setImmediate` loop waits ≈0ms (run1/3 red
+		// at the assertions below). Poll on the real clock with a ≤5s deadline and return as soon as the timer shows up (never sleeps
+		// the whole budget, so the happy path stays fast), without weakening the assertion. `realSetTimeout` is the unpatched timer.
 		const waitForHandoverTimer = async () => {
-			for (let i = 0; i < 200; i += 1) {
+			const deadline = Date.now() + 5_000;
+			for (;;) {
 				const entry = [...rackState(rack).pending.values()].find((pending) => (pending.timer?.ms ?? pending.timer?._idleTimeout) === 900_000);
 				if (entry) return entry;
-				await tick();
+				if (Date.now() >= deadline) return undefined;
+				await new Promise((resolve) => realSetTimeout(resolve, 5));
 			}
-			return undefined;
 		};
 
 		let outcome;
