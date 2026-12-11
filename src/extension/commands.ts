@@ -1064,9 +1064,6 @@ function teamUsage(lang: StewardLanguage): string {
 	return pickLang(lang, { en: TEAM_USAGE_EN, zh: TEAM_USAGE_ZH });
 }
 
-/** Legacy no-argument reference (Chinese usage) kept until other modules finish wiring their serial batches. */
-export const TEAM_USAGE = TEAM_USAGE_ZH;
-
 function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLanguage = "en"): string {
 	let bytes = 0;
 	let files = 0;
