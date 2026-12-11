@@ -99,7 +99,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			needsApproval: false,
 			smallQuota: false,
 			reason: `hard cap reached: ${current}+${batch}=${next} > ${config.maxTeamSize}`,
-			reasonZh: `hard cap reached: ${current}+${batch}=${next} > ${config.maxTeamSize}`,
+			reasonZh: `已达团队人数硬上限：${current}+${batch}=${next} > ${config.maxTeamSize}`,
 		};
 	}
 
@@ -109,7 +109,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			needsApproval: true,
 			smallQuota: false,
 			reason: `batch ${batch}: first hire: team is empty`,
-			reasonZh: `batch ${batch}: first hire: team is empty`,
+			reasonZh: `本批 ${batch} 人：团队为空，属首次招聘`,
 		};
 	}
 
@@ -124,7 +124,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			needsApproval: false,
 			smallQuota: true,
 			reason: `small team: ${current}→${next} (< ${approvalMinSize})`,
-			reasonZh: `small team: ${current}→${next} (< ${approvalMinSize})`,
+			reasonZh: `小团队：${current}→${next}（< ${approvalMinSize}）`,
 		};
 	}
 
@@ -142,7 +142,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 			needsApproval: false,
 			smallQuota: true,
 			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}, ${threshold.en}, +${growthText})`,
-			reasonZh: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}，${threshold.zh}，+${growthText})`,
+			reasonZh: `小幅增长：${current}→${next}（本批 ${batch} 人 < ${thresholdBatch}，${threshold.zh}，+${growthText}）`,
 		};
 	}
 
@@ -151,7 +151,7 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		needsApproval: true,
 		smallQuota,
 		reason: `batch ${batch}: ${threshold.en}, +${growthText}`,
-		reasonZh: `batch ${batch}: ${threshold.zh}, +${growthText}`,
+		reasonZh: `本批 ${batch} 人：${threshold.zh}，+${growthText}`,
 	};
 }
 

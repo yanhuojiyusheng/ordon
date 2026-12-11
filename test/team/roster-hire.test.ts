@@ -760,9 +760,9 @@ it("hire reason: English and the zh original come out together, the approval dia
 	const smallGrowth = evaluateHire(mk(11), DEFAULT_CONFIG, 2);
 	expect(smallGrowth.needsApproval, `hiring 2 at 11 should skip approval: ${smallGrowth.reason}`).toBe(false);
 	expect(/，/.test(smallGrowth.reason), `the English small-growth reason must not keep a Chinese comma: ${smallGrowth.reason}`).toBe(false);
-	expect(smallGrowth.reasonZh.includes("，") && smallGrowth.reasonZh.includes("审批门槛 4 人（增幅 30%）"), `the zh small-growth reason should keep e594474's Chinese comma and threshold verbatim: ${smallGrowth.reasonZh}`).toBe(true);
+	expect(smallGrowth.reasonZh.includes("小幅增长") && smallGrowth.reasonZh.includes("（本批 2 人 < 4，审批门槛 4 人（增幅 30%）") && smallGrowth.reasonZh.includes("），+18%"), `the zh small-growth reason should keep the threshold wording and Chinese punctuation: ${smallGrowth.reasonZh}`).toBe(true);
 	const zero = evaluateHire(mk(10), { ...DEFAULT_CONFIG, growthApprovalThreshold: 0 }, 1);
-	expect(zero.reasonZh, `the tier-0 zh original should be preserved verbatim: ${zero.reasonZh}`).toBe("batch 1: 审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行）, +10%");
+	expect(zero.reasonZh, `the tier-0 zh original should be preserved verbatim: ${zero.reasonZh}`).toBe("本批 1 人：审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行），+10%");
 
 // Approval-popup consumer side: the same request takes reasonZh for zh and reason for en (breaking either branch goes red).
 	const { hireApprovalDialog } = await import("../../src/tui/dialog.ts");
@@ -783,4 +783,30 @@ it("hire reason: English and the zh original come out together, the approval dia
 	expect(titles[0]?.includes(verdict.reasonZh), `the zh dialog should take reasonZh: ${titles[0]}`).toBe(true);
 	expect(titles[1]?.includes(verdict.reason), `the en dialog should take reason: ${titles[1]}`).toBe(true);
 	expect(titles[0]?.includes(verdict.reason), `the zh dialog must not render the English reason too: ${titles[0]}`).toBe(false);
+});
+
+it("hire reason: every branch's zh original is real Chinese, never the English sentence copied over", () => {
+	const mk = (n: number): Team => {
+		const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
+		for (let i = 0; i < n; i++) {
+			const name = `m${i}`;
+			team.members[name] = { name, codename: name, role: "worker", department: "d", hiredAt: "", sessionFile: "", generation: 1 };
+		}
+		return team;
+	};
+	// One scenario per verdict branch, with the exact Chinese phrase each branch must carry.
+	const scenarios = [
+		{ verdict: evaluateHire(mk(2), { ...DEFAULT_CONFIG, maxTeamSize: 2 }, 1), phrase: "已达团队人数硬上限" },
+		{ verdict: evaluateHire(mk(0), DEFAULT_CONFIG, 3), phrase: "团队为空，属首次招聘" },
+		{ verdict: evaluateHire(mk(3), DEFAULT_CONFIG, 2), phrase: "小团队" },
+		{ verdict: evaluateHire(mk(11), DEFAULT_CONFIG, 2), phrase: "小幅增长" },
+		{ verdict: evaluateHire(mk(11), DEFAULT_CONFIG, 4), phrase: "审批门槛 4 人（增幅 30%）" },
+	];
+	for (const { verdict, phrase } of scenarios) {
+		expect(verdict.reasonZh.includes(phrase), `zh original missing "${phrase}": ${verdict.reasonZh}`).toBe(true);
+		// The English branch words leaking into reasonZh is exactly the reported bug; keep it pinned for every branch.
+		expect(/hard cap|first hire|small team|small growth|batch/i.test(verdict.reasonZh), `zh original still contains an English branch phrase: ${verdict.reasonZh}`).toBe(false);
+		expect(/[\u4e00-\u9fff]/.test(verdict.reasonZh), `zh original must contain Chinese: ${verdict.reasonZh}`).toBe(true);
+		expect(verdict.reasonZh === verdict.reason, `zh original must differ from the English reason: ${verdict.reasonZh}`).toBe(false);
+	}
 });
