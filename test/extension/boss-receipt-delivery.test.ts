@@ -13,10 +13,10 @@ import * as __load9 from "../../src/workflow/handover.ts";
 import * as __load10 from "../../src/workflow/metrics.ts";
 import * as __load5 from "../../src/workflow/report.ts";
 import { BossDeliveryRecord, MemberMessage, SentEntry, TOOL_CTX, eventOfKind, firstTool, hireStaff, internals, mustIndex, mustOwn, lastRequest, stripComments, toolText, toolViews } from "./_receipt-fixture.ts";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferFile, stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
@@ -262,6 +262,48 @@ it("tiered delivery: auto mode sends normal completions via queue while failures
 		await runStewardCommand("delivery auto", cmdDeps);
 		expect(runtime.config.bossDelivery === "auto" && notices.at(-1)?.includes("auto"), "delivery auto should take effect").toBeTruthy();
 		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("boss-buffer persistence: persisted receipts really land in boss-buffer.json and a fresh runtime replays them from disk exactly once", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-buffer-disk-"));
+	try {
+		const paths = stewardPaths(dir);
+		const bufferFile = bossBufferFile(paths);
+
+		// Persist: the buffered receipt must become a real JSON file on disk, not stay only in replayedBoss memory.
+		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		rt1.restoreBossBuffer([{ text: "disk-persisted receipt", kind: "receipt", from: "w1", taskId: "t-disk" }]);
+		expect(rt1.persistBossBuffer(), "the buffered receipt should be persisted").toBe(1);
+		rt1.stop();
+		expect(existsSync(bufferFile), `boss-buffer.json should exist on disk: ${bufferFile}`).toBeTruthy();
+		const onDisk = JSON.parse(readFileSync(bufferFile, "utf8")) as { version?: number; updatedAt?: number; items?: Array<{ text?: string; persistedId?: string }> };
+		expect(onDisk.version === 1 && typeof onDisk.updatedAt === "number" && Array.isArray(onDisk.items) && onDisk.items.length === 1, `the file should carry the versioned buffer envelope: ${readFileSync(bufferFile, "utf8")}`).toBeTruthy();
+		expect(onDisk.items?.[0]?.text, "the persisted entry should keep its text").toBe("disk-persisted receipt");
+		expect(typeof onDisk.items?.[0]?.persistedId === "string" && (onDisk.items?.[0]?.persistedId?.length ?? 0) > 0, "each persisted entry needs a stable persistedId for acknowledgement").toBeTruthy();
+
+		// A failed replay keeps the file intact (crash safety) and puts the entry back into the in-memory queue without duplicating it.
+		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		expect(rt2.flushReplayedBoss(), "delivery returning false must report failure").toBe(false);
+		expect(existsSync(bufferFile), "a failed delivery must never delete the persisted buffer").toBeTruthy();
+		expect(rt2.takeBossBuffer().some((i) => i.text === "disk-persisted receipt"), "a failed replay must return the entry to the in-memory queue").toBeTruthy();
+		rt2.stop();
+
+		// A brand-new runtime hydrates from the disk file (no handoff in memory), delivers exactly once and acknowledges by removing the file.
+		const delivered: string[] = [];
+		const rt3 = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				delivered.push(text);
+				return true;
+			},
+		});
+		expect(rt3.flushReplayedBoss(), `a fresh runtime should replay the receipt loaded from disk: ${JSON.stringify(delivered)}`).toBe(true);
+		expect(delivered.length === 1 && delivered[0]?.includes("disk-persisted receipt"), `the disk receipt should be delivered exactly once: ${JSON.stringify(delivered)}`).toBeTruthy();
+		expect(!existsSync(bufferFile), "after the acknowledged delivery the persisted buffer file should be removed").toBeTruthy();
+		rt3.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
