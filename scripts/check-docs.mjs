@@ -945,11 +945,15 @@ check("Migration: migrated domains left the legacy runner and every case name is
 	}
 });
 
-// The closing gate table verifies "measured count >= documented baseline". The unit baseline is pinned to the measured
-// total, so deleting any single case or a whole test file immediately drops the count below it and fails this gate.
-// The `>=` (instead of `==`) only keeps parallel worktrees that *add* cases green: their count sits above the floor,
-// while a worktree that only deletes cases still fails. This row is therefore a deletion alarm, not a per-file
-// integrity guarantee — that job belongs to the single-track rule and the migrated-domain case-name check above.
+// The closing gate table verifies "measured count >= documented baseline", and the unit row is the *latest measured
+// count* ("baseline = the latest measured floor"). Be precise about what `>=` does and does not enforce:
+// - additions may exceed the row and still pass; bumping the row in the same change (`pnpm unit` prints the live count)
+//   is a review convention, not something this check can enforce — a forgotten bump stays green;
+// - deletions always drop the count below the pinned floor and fail `pnpm check:docs` right away, so lowering the row is
+//   always a deliberate, reviewed edit paired with a reconciliation of what disappeared.
+// `>=` (instead of `==`) is exactly what keeps parallel worktrees that only *add* cases green before their bump lands;
+// a worktree that only deletes cases always fails. This row is a deletion alarm, not a per-file integrity guarantee —
+// that job belongs to the single-track rule and the migrated-domain case-name check above.
 check("Resolution table: gate-table baselines do not exceed measured counts", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
 	// Single track: the measured count only counts `it(...)` registrations in `test/**/*.test.ts`.
@@ -967,7 +971,7 @@ check("Resolution table: gate-table baselines do not exceed measured counts", ()
 	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*≥\s*(\d+)\s*(?:项|tests)/i, "pnpm unit");
 	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*≥\s*(\d+)\s*(?:项|checks)/i, "pnpm check:docs");
 	const e2eBaseline = parseBaseline(/\|\s*`pnpm e2e --budget 340`\s*\|\s*(?:≥\s*)?(\d+)\s*PASS/, "pnpm e2e --budget 340");
-	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the pinned gate-table baseline (${unitBaseline}); a case or a test file may have been deleted`);
+	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the pinned gate-table baseline (${unitBaseline}): deletions must be reconciled and the row lowered in the same change (additions may sit above it until their bump lands)`);
 	assert(docsCount >= docsBaseline, `measured check:docs count (${docsCount}) is below the gate-table baseline (${docsBaseline}); doc assertions may have been deleted by mistake`);
 	assert(e2eCount >= e2eBaseline, `measured e2e count (${e2eCount}) is below the gate-table baseline (${e2eBaseline}); end-to-end cases may have been deleted by mistake`);
 });
