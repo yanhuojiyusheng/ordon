@@ -76,7 +76,8 @@ it("M12: /steward switch recognises codenames; a duplicated codename errors inst
 	expect(calls.notify.some((t) => t.includes("Alex")), `the notice must mention switching to Alex, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
 	await runStewardCommand("switch duplicate", deps);
 	expect(runtime.focus, `a duplicate codename must not switch members (and never guess), actual: ${runtime.focus}`).toBe("w1");
-	expect(calls.notify.some((t) => t.includes("is used by 2 member(s)") && t.includes("switch w2")), `a duplicate codename must error and point the way, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
+	// #46: focusOn now carries `messageZh`, so under zh config the refusal must arrive in Chinese while still pointing at the internal name.
+	expect(calls.notify.some((t) => t.includes("\u4ee3\u53f7") && t.includes("\u4ee3\u53f7\u300cduplicate\u300d\u88ab 2 \u540d\u6210\u5458\u4f7f\u7528") && t.includes("switch w2")), `a duplicate codename must error in zh and point the way, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
 	// The internal name still works.
 	await runStewardCommand("switch w3", deps);
 	expect(runtime.focus, `the internal name must still work, actual: ${runtime.focus}`).toBe("w3");

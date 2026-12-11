@@ -1404,7 +1404,14 @@ export function createWorktree(input: {
 			throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 		}
 		rollbackFailedWorktreeAdd(repo, branch, path, start);
-		throw new WorktreeError(`failed to create worktree: ${failure || path}`, `建 worktree 失败：${failure || path}`);
+		// A leftover branch/registration from an earlier crashed run is the only failure the rollback cannot clear by itself: git refuses
+		// `-b <branch>` while `refs/heads/<branch>` exists, and the plain stderr leaves the user with no way out, so name the exact probes
+		// and cleanup commands (both languages), instead of only echoing git's "already exists".
+		const leftover = /already exists/i.test(failure) && git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+		throw new WorktreeError(
+			`failed to create worktree: ${failure || path}${leftover ? `; the leftover branch ${branch} is in the way: inspect it with \`git -C ${repo} show-ref refs/heads/${branch}\`, then clear it safely with /steward worktree prune, or merge what it carries and \`git -C ${repo} branch -d ${branch}\`; delete it with \`git -C ${repo} branch -D ${branch}\` only after confirming it holds no commits worth keeping, then retry the same task` : ""}`,
+			`建 worktree 失败：${failure || path}${leftover ? `；残留分支 ${branch} 挡住了创建：先用 \`git -C ${repo} show-ref refs/heads/${branch}\` 检查，优先用 /steward worktree prune 清理，或把其上的提交合并后执行 \`git -C ${repo} branch -d ${branch}\`；仅在确认该分支没有需要保留的提交后，才用 \`git -C ${repo} branch -D ${branch}\` 强删，然后重试同一任务` : ""}`,
+		);
 	}
 	const record: WorktreeRecord = {
 		taskId: input.taskId,

@@ -298,7 +298,7 @@ export interface StewardCommandDeps {
 		taskMetrics?(): TaskMetricRecord[];
 		tokenTraces?(): TokenTraceRecord[];
 		focus: string | undefined;
-		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string };
+		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string };
 		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
 		paths: { config: string; projectConfig?: string; plan: string; planDraft: string; root: string; teamName?: string };
 		updateConfig?(
@@ -355,7 +355,15 @@ export interface StewardCommandDeps {
 			action: "merge" | "drop",
 			options?: { force?: boolean; targetDir?: string; strategy?: "squash" | "no-ff"; message?: string },
 		): Promise<{ ok: boolean; message: string }>;
-		settleAllWorktrees?(options?: { force?: boolean }): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string }>;
+		settleAllWorktrees?(options?: { force?: boolean }): Promise<{
+			ok: boolean;
+			dropped: number;
+			failed: string[];
+			/** The pre-migration Chinese original of `failed`. */
+			failedZh?: string[];
+			message: string;
+			messageZh?: string;
+		}>;
 		discardAllWorktrees(options?: { force?: boolean }): {
 			ok: boolean;
 			dropped: number;

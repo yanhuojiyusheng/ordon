@@ -310,7 +310,7 @@ export interface RuntimeHost {
 	pausedTarget(name: string): boolean;
 	lockPausedSessions(tasks: readonly StoredTask[]): () => void;
 	pendingHireBlock(): string | undefined;
-	memberTarget(input: string, command: string): { member: Member } | { message: string };
+	memberTarget(input: string, command: string): { member: Member } | { message: string; messageZh?: string };
 	memberContextOf(name: string, reanchor?: boolean): MemberContextBlock | null;
 	syncMemberContext(name: string, reanchor?: boolean): Promise<void>;
 	broadcastMemberContexts(reanchor?: boolean): void;

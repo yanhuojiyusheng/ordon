@@ -3147,7 +3147,7 @@ export class StewardRuntime {
 
 	async settleAllWorktrees(
 		options?: { force?: boolean },
-	): Promise<{ ok: boolean; dropped: number; failed: string[]; message: string; messageZh?: string }> {
+	): Promise<{ ok: boolean; dropped: number; failed: string[]; failedZh?: string[]; message: string; messageZh?: string }> {
 		const force = options?.force === true;
 		const result = await this.worktrees.settleAllWorktrees(
 			(taskId) => this.settleWorktree(taskId, "drop", { force }),
@@ -3164,6 +3164,7 @@ export class StewardRuntime {
 			ok: result.ok,
 			dropped: result.dropped,
 			failed: result.failed,
+			...(result.failedZh ? { failedZh: result.failedZh } : {}),
 			message: result.message,
 			...(result.messageZh ? { messageZh: result.messageZh } : {}),
 		};
@@ -3661,7 +3662,7 @@ export class StewardRuntime {
 		return this.target;
 	}
 
-	focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string } {
+	focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string } {
 		const want = name?.trim();
 		if (!want || want === "boss") {
 			this.target = undefined;
@@ -3670,24 +3671,30 @@ export class StewardRuntime {
 		}
 		this.reload();
 		const result = this.memberTarget(want, "switch");
-		if ("message" in result) return { ok: false, message: result.message };
+		if ("message" in result) return { ok: false, message: result.message, ...(result.messageZh ? { messageZh: result.messageZh } : {}) };
 		this.target = result.member.name;
 		this.options.onChange?.();
 		return { ok: true, who: result.member.codename };
 	}
 
-	private memberTarget(want: string, command: "switch" | "stop" | "compact"): { member: Member } | { message: string } {
+	private memberTarget(
+		want: string,
+		command: "switch" | "stop" | "compact",
+	): { member: Member } | { message: string; messageZh?: string } {
 		const byName = this.team.members[want];
 		if (byName) return { member: byName };
 		const byCodename = Object.values(this.team.members).filter((member) => member.codename === want);
 		if (byCodename.length > 1) {
 			const names = byCodename.map((member) => member.name).join(", ");
-			return { message: `Codename "${want}" is used by ${byCodename.length} member(s) (${names}); please use the internal name, e.g. /steward ${command} ${byCodename[0]?.name}` };
+			return {
+				message: `Codename "${want}" is used by ${byCodename.length} member(s) (${names}); please use the internal name, e.g. /steward ${command} ${byCodename[0]?.name}`,
+				messageZh: `代号「${want}」被 ${byCodename.length} 名成员使用（${names}）；请改用内部名，例如 /steward ${command} ${byCodename[0]?.name}`,
+			};
 		}
 		const [member] = byCodename;
 		if (member) return { member };
 		const known = Object.keys(this.team.members).join(", ") || "(none)";
-		return { message: `No such member: ${want} (existing: ${known})` };
+		return { message: `No such member: ${want} (existing: ${known})`, messageZh: `没有这个成员：${want}（现有：${known}）` };
 	}
 
 	blockedByDraft(): string | undefined {
