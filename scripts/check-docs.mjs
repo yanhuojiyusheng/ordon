@@ -213,16 +213,38 @@ check("L1: README version matches package.json / src/extension/steward.ts", () =
 	assert(fromReadme === fromPkg, `README says v${fromReadme} while package.json has ${fromPkg}`);
 });
 
-// L1: the e2e assertion count quoted in README must match the actual count in the script.
-check("L1: the e2e case count in README matches the script", () => {
+// L1: the e2e assertion count quoted in README must match the script's runtime registry, not a raw `add(` text count.
+// `--preflight` executes the script's own registry check (registration points vs EXPECTED_CHECKS plus no literal-True
+// predicate), so a deleted registration or a const-True predicate fails here instead of only at full e2e time.
+check("L1: the e2e case count in README matches the script registry", () => {
 	const declared = (readme.match(/asserts (\d+) behaviours/) ?? [])[1];
 	assert(declared !== undefined, "README does not state “asserts N behaviours” (the former “then assert N items” wording)");
-	const e2e = read("scripts/e2e-tui.py");
-	// Every assertion registers through add("…", …); count the add( occurrences (a local function inside check).
-	const actual = (e2e.match(/\n\s+add\(/g) ?? []).length;
+	let preflight;
+	try {
+		preflight = execFileSync("python3", [join(root, "scripts/e2e-tui.py"), "--preflight"], {
+			cwd: root,
+			encoding: "utf8",
+		});
+	} catch (error) {
+		const missingPython = error?.code === "ENOENT";
+		if (missingPython) {
+			assert(
+				false,
+				"python3 was not found: the e2e registry check needs Python 3. Install it (for example `apt install python3`) " +
+					"or run in an image that ships it; this gate is fail-closed and has no skip switch.",
+			);
+			return;
+		}
+		const status = error?.status ?? "?";
+		const output = `${error?.stdout ?? ""}${error?.stderr ?? ""}`.trim();
+		assert(false, `scripts/e2e-tui.py --preflight failed (exit ${status}): ${output || "no output"}`);
+		return;
+	}
+	const registered = (preflight.match(/registered (\d+) checks/) ?? [])[1];
+	assert(registered !== undefined, `--preflight did not report a registered count: ${preflight.trim()}`);
 	assert(
-		Number(declared) === actual,
-		`README claims ${declared} checks while scripts/e2e-tui.py actually registers ${actual} add(...) calls`,
+		Number(declared) === Number(registered),
+		`README claims ${declared} checks while the e2e-tui.py registry reports ${registered}`,
 	);
 });
 

@@ -30,6 +30,7 @@ Checks (any failure makes the exit code non-zero):
 """
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import io
@@ -1057,6 +1058,65 @@ def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
     return ordered, f"create_task(target=boss) at line {root}, first hire at line {hire}"
 
 
+# Every assertion must register exactly once through `add(...)`. The runtime result count and this registry are compared
+# both in `main()` (executed results) and in `preflight()` (source registration points), so deleting a registration or
+# short-circuiting the list cannot silently shrink the gate.
+EXPECTED_CHECKS = 29
+
+
+def registry_problems(source: str) -> tuple[int, list[str]]:
+    r"""Count `add(...)` registration points through the AST and reject non-derivable predicates.
+
+    AST counting (not a `\n\s+add(` text regex) means a docstring or string literal that merely mentions `add(` cannot
+    inflate the count and red the suite. Every `add(...)` call is checked structurally: its predicate may not be a literal
+    `True`, a bare lambda, or a call whose callee is a constant/lambda (so `(lambda *a, **k: True)()` is rejected too).
+    """
+    tree = ast.parse(source)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "add"
+    ]
+    problems: list[str] = []
+    for call in calls:
+        predicate = call.args[1] if len(call.args) > 1 else next(
+            (kw.value for kw in call.keywords if kw.arg == "ok"), None
+        )
+        if predicate is not None:
+            if isinstance(predicate, ast.Constant) and predicate.value is True:
+                problems.append(f"literal True predicate: {ast.unparse(call)[:120]}")
+            elif isinstance(predicate, ast.Lambda):
+                problems.append(f"lambda predicate is not derived from output: {ast.unparse(call)[:120]}")
+            elif isinstance(predicate, ast.Call) and isinstance(predicate.func, (ast.Lambda, ast.Constant)):
+                problems.append(f"lambda/constant call predicate is not derived from output: {ast.unparse(predicate)[:120]}")
+        for arg in [*call.args, *(kw.value for kw in call.keywords)]:
+            if isinstance(arg, ast.Constant) and arg.value is True:
+                problems.append(f"literal True argument: {ast.unparse(call)[:120]}")
+                break
+    return len(calls), problems
+
+
+def preflight(source: str | None = None) -> int:
+    """Verify the assertion registry without tmux/pi/model calls (used by check-docs for the README count).
+
+    Prints the registered count so the docs check compares prose against the script's registry rather than against a raw
+    `add(` text count. A registration whose predicate is not derived from the observed output is rejected, otherwise a
+    permanently green check could be planted.
+    """
+    source = open(os.path.abspath(__file__), encoding="utf-8").read() if source is None else source
+    registrations, problems = registry_problems(source)
+    print(f"e2e preflight: registered {registrations} checks (expected {EXPECTED_CHECKS})")
+    if registrations != EXPECTED_CHECKS:
+        print(f"FAIL  assertion registry mismatch: {registrations} add(...) registration points, expected {EXPECTED_CHECKS}")
+        return 1
+    if problems:
+        print(f"FAIL  {len(problems)} assertion(s) use a non-derived predicate; pass/fail must derive from the observed output")
+        for problem in problems:
+            print(f"      {problem}")
+        return 1
+    return 0
+
+
 def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[str, bool, str]]:
     results: list[tuple[str, bool, str]] = []
 
@@ -1394,6 +1454,41 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     return results
 
 
+def registry_checks(expect) -> None:
+    """Selfcheck the AST registry guard itself: normal 29 green, docstring `add(` text not counted, lambda-True red.
+
+    These are mutation tests for the gate: they inject synthetic source into `registry_problems` so the guard's own
+    failure modes stay pinned without needing a full tmux/model run.
+    """
+    source = open(os.path.abspath(__file__), encoding="utf-8").read()
+    registrations, problems = registry_problems(source)
+    expect(
+        "the real registry has 29 derived add(...) checks",
+        registrations == EXPECTED_CHECKS and not problems,
+        f"registered={registrations} problems={problems[:1]}",
+    )
+
+    with_docstring = source + '\n"""\nadd("fake", True, "documented example")\n"""\n'
+    doc_registrations, doc_problems = registry_problems(with_docstring)
+    expect(
+        "a docstring mentioning add(...) does not inflate the count",
+        doc_registrations == EXPECTED_CHECKS and not doc_problems,
+        f"registered={doc_registrations} problems={doc_problems[:1]}",
+    )
+
+    mutated = source.replace(
+        'add("boss hired members", bool(members),',
+        'add("boss hired members", (lambda *a, **k: True)(),',
+    )
+    assert mutated != source, "the mutation anchor for the lambda-True predicate is missing"
+    mutated_registrations, mutated_problems = registry_problems(mutated)
+    expect(
+        "a lambda-True predicate is rejected as non-derived",
+        mutated_registrations == EXPECTED_CHECKS and bool(mutated_problems),
+        f"registered={mutated_registrations} problems={mutated_problems[:1]}",
+    )
+
+
 def selfcheck() -> int:
     """Offline deterministic probes: no pi, no tmux, no model call.
 
@@ -1577,6 +1672,7 @@ def selfcheck() -> int:
 
         # 6) Wrap-up: on failure keep an uploadable scene (with secrets redacted), only success honours STEWARD_E2E_CLEANUP,
         #    and --keep never deletes anything.
+        registry_checks(expect)
         retention_checks(expect, work)
 
         # 7) Driver layer: run the real `await_hire_approval` on fake tmux (not just matching screen text).
@@ -1616,8 +1712,13 @@ def retention_checks(expect, work: str) -> None:
             fh.write("{}\n")
         return {"screen_path": screen}
 
-    failing = lambda *a, **k: [("synthetic assertion", False, "deliberately red")]  # noqa: E731
-    passing = lambda *a, **k: [("synthetic assertion", True, "deliberately green")]  # noqa: E731
+    # The synthetic results must still satisfy main()'s executed-count gate (EXPECTED_CHECKS), otherwise every fixture run would be
+    # rejected for "results fewer than registered checks" instead of exercising the wrap-up branch it is meant to pin.
+    failing = lambda *a, **k: [  # noqa: E731
+        ("synthetic assertion", i != 0, "deliberately red" if i == 0 else "deliberately green")
+        for i in range(EXPECTED_CHECKS)
+    ]
+    passing = lambda *a, **k: [("synthetic assertion", True, "deliberately green")] * EXPECTED_CHECKS  # noqa: E731
 
     def run(
         tag: str,
@@ -1740,6 +1841,21 @@ def retention_checks(expect, work: str) -> None:
     # so every --selfcheck does not leak a steward-e2e-* directory into /tmp.
     if empty_run:
         shutil.rmtree(empty_run, ignore_errors=True)
+    # One result fewer than the registry: the executed-vs-registered gate must reject it instead of letting a short-circuit
+    # shrink the check list (the failure branch keeps the scene for evidence, so it is removed here too).
+    short = lambda *a, **k: [("synthetic assertion", True, "deliberately green")] * (EXPECTED_CHECKS - 1)  # noqa: E731
+    short_said: list[str] = []
+    short_code, _, _ = run("short", short, capture=short_said, pin_keep=False)
+    short_log = short_said[0] if short_said else ""
+    short_field = next((line.split(":", 1)[1].strip() for line in short_log.splitlines() if line.startswith("working directory:")), "")
+    short_run = os.path.dirname(short_field) if short_field else ""
+    expect(
+        "fewer executed results than registered checks must be red with a count diagnostic",
+        short_code == 1 and "assertion count mismatch" in short_log and "registered 29" in short_log,
+        f"exit={short_code} has_diagnostic={'assertion count mismatch' in short_log}",
+    )
+    if short_run:
+        shutil.rmtree(short_run, ignore_errors=True)
 
     # An exception during result handling: the old implementation had gather outside the protection block, so an exception skipped `finish_run` —
     # local raw screen.log / pi.stderr.log stayed in place simply because the cleanup branch was skipped, but nobody printed "debug scene kept"
@@ -2499,6 +2615,11 @@ def main() -> int:
     ap.add_argument("--screen", metavar="FILE", help="write the raw TUI output to this file")
     ap.add_argument("--selfcheck", action="store_true", help="run only the offline deterministic probes (no tmux/pi, no model calls)")
     ap.add_argument(
+        "--preflight",
+        action="store_true",
+        help="verify the assertion registry (count + literal-True predicates) and print the registered count, no tmux/pi/model calls",
+    )
+    ap.add_argument(
         "--lang",
         choices=("zh", "en"),
         default="zh",
@@ -2506,8 +2627,16 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.preflight:
+        return preflight()
+
     if args.selfcheck:
         return selfcheck()
+
+    # A full run also refuses to start when the assertion registry is inconsistent (deleted registration or a literal-True
+    # predicate), so `pnpm e2e` cannot go green on a weakened check list either.
+    if preflight() != 0:
+        return 1
 
     global E2E_LANG
     E2E_LANG = args.lang
@@ -2549,6 +2678,16 @@ def main() -> int:
     # An empty result itself means the probe is broken (criteria replaced or short-circuited) and must be handled as a failure with the scene kept.
     if not items:
         print("FAIL  no assertion was executed: probe criteria missing, treated as failure (scene kept)")
+        finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
+        return 1
+
+    # The executed results must cover every registered assertion: a deleted `add(...)` call (or a results list that was
+    # replaced/short-circuited) would otherwise leave the gate green with fewer checks than the README and registry claim.
+    if len(items) != EXPECTED_CHECKS:
+        print(
+            f"FAIL  assertion count mismatch: executed {len(items)} results, registered {EXPECTED_CHECKS} checks "
+            f"({len(items) - EXPECTED_CHECKS:+d}); probe criteria were removed or short-circuited (scene kept)"
+        )
         finish_run(base, screen, cwd, passed=False, keep=bool(args.keep))
         return 1
 
