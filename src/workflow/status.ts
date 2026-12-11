@@ -561,6 +561,17 @@ type StatusFileSignature = { present: boolean; key: string };
 
 const MAX_REMOTE_STATUS_CACHE = 128;
 
+/**
+ * Minimum gap between two disk writes for one member's `tool_update` heartbeats.
+ *
+ * A long-running tool streams a heartbeat every 5 seconds (about 12 per member-minute). Each heartbeat refreshes the
+ * in-memory liveness timestamp, but persisting it every time would mean 12 atomic `status/<name>.json` rewrites per
+ * minute per member, every one of them carrying the same "running tool" state. The write is therefore throttled to at
+ * most one per window: a remote foreground reading the file still sees a liveness timestamp at most this old, far
+ * below the 120s stall threshold, while the write amplification drops ~12x.
+ */
+const TOOL_UPDATE_PERSIST_INTERVAL_MS = 30_000;
+
 function statusSignature(path: string): StatusFileSignature {
 	try {
 		const stat = statSync(path);
@@ -597,6 +608,8 @@ export class StatusTracker {
  /* A member streaming over the network live: judged by the SDK stream lifecycle, not by silent seconds. */
 	private streaming = new Set<string>();
 	private timer: NodeJS.Timeout | undefined;
+	/** Per-member timestamp of the last status write, used to throttle `tool_update` heartbeats (see TOOL_UPDATE_PERSIST_INTERVAL_MS). */
+	private lastPersistAt = new Map<string, number>();
  /* Number of events since the injected block last consumed one (the injection layer uses it to decide whether to re-anchor). */
 	private revision = 0;
 
@@ -1090,12 +1103,29 @@ export class StatusTracker {
 		this.states.set(name, status);
   // Token streaming is **not persisted**: one writeFileSync per token would stall the whole foreground.
   // Only state events such as tool start/finish are written; the panel reads the latest in-memory content.
+  // `tool_update` liveness heartbeats are written on a throttle (TOOL_UPDATE_PERSIST_INTERVAL_MS): the in-memory timestamp
+  // always moves, while a remote reader still gets a reasonably fresh one without one atomic rewrite per heartbeat.
   // Persisting goes through redactStatus: tool name only, raw model text dropped (report M13).
-		if (event.kind !== "text_delta") this.persist(redactStatus(status));
+		if (event.kind !== "text_delta" && this.shouldPersist(name, event.kind, now)) this.persist(redactStatus(status));
 		this.onChange();
 	}
 
- /* One task completed. While a background receipt is still running, the session's active state is kept. */
+	/**
+  * Write gate for the event tail of `observe`.
+  *
+  * Every non-token event refreshes the per-member write stamp; `tool_update` heartbeats additionally need the throttle
+  * window to have elapsed, because otherwise a long tool would rewrite the same status file ~12 times a minute.
+  * A suppressed heartbeat changes nothing on disk, yet `lastEventAt` in memory keeps moving (that is what `tick()`
+  * and the local panel use), and the next real state event writes the fresh timestamp anyway.
+  */
+	private shouldPersist(name: string, kind: RackEvent["kind"], now: number): boolean {
+		const last = this.lastPersistAt.get(name) ?? 0;
+		if (kind === "tool_update" && now - last < TOOL_UPDATE_PERSIST_INTERVAL_MS) return false;
+		this.lastPersistAt.set(name, now);
+		return true;
+	}
+
+	/* One task completed. While a background receipt is still running, the session's active state is kept. */
 	finish(name: string, note?: string, sessionStopped = false): void {
 		const status = this.states.get(name);
 		if (!status) return;
