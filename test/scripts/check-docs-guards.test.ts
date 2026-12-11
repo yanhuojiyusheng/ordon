@@ -1,0 +1,126 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+	MEMBER_ROLES,
+	blankCommentsAndStrings,
+	countItRegistrations,
+	docToolsOfRow,
+	parseRoleTools,
+	roleRowOf,
+	toolSetDiff,
+} from "../../scripts/check-docs-lib.mjs";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const read = (file: string) => readFileSync(join(root, file), "utf8");
+
+describe("check:docs guards are fail-closed", () => {
+	it("the case counter ignores commented-out it(...) as well as skip/todo variants", () => {
+		const fixture = [
+			'it("a", fn);',
+			'it.each([1])("b", fn);',
+			'it.skip("c", fn);',
+			'it.skipIf(true)("d", fn);',
+			'it.todo("e");',
+			'/* it("ghost", fn); */',
+			'/*\n\tit("ghost-2", fn);\n*/',
+			'// it("ghost-3", fn);',
+			'const label = "it( with a // slash and /* star */ inside a string";',
+			'const url = "https://example.invalid/a";',
+		].join("\n");
+		expect(countItRegistrations(fixture), "only the two runnable registrations may count").toBe(2);
+		expect(blankCommentsAndStrings(fixture).includes("ghost"), "comments must be removed before counting").toBe(false);
+		expect(blankCommentsAndStrings(fixture).includes("https://"), "a // inside a string is not a comment").toBe(false);
+	});
+
+	it("it( written inside a string or template literal is blanked, and a real case keeps counting", () => {
+		// Failure-first: each literal below held a fake registration on its own line under the old comment-only stripper.
+		const inTemplate = ["const tpl = `x", 'it("ghost-template", fn)', "y", "`;"].join("\n");
+		const inString = 'const text = "escaped \\nit( ghost )";';
+		const inComment = '/*\nit("ghost-block", fn)\n*/';
+		const real = 'it("real", fn);';
+		expect(countItRegistrations(inTemplate), "a template literal's lines are not registrations").toBe(0);
+		expect(countItRegistrations(inString), "a string literal's `it(` is not a registration").toBe(0);
+		expect(countItRegistrations(inComment), "a block comment's `it(` is not a registration").toBe(0);
+		expect(countItRegistrations(`${inTemplate}\n${real}`), "a real case after a template still counts").toBe(1);
+		expect(countItRegistrations(`${inString}\n${real}`), "a real case after a string still counts").toBe(1);
+		// A `${...}` interpolation is code again: its strings are blanked, its line breaks survive, and the template
+		// resumes after the closing brace instead of swallowing the rest of the file.
+		const interpolated = [
+			"const tpl = `head",
+			'${ "it( ghost-interp )" }',
+			'it("ghost-in-template", fn)',
+			"tail`;",
+			real,
+		].join("\n");
+		expect(countItRegistrations(interpolated), "interpolation strings must not leak a registration").toBe(1);
+		expect(countItRegistrations("const n = `${1} ${2} ok `${`x`} it(`;"), "nested templates stay balanced").toBe(0);
+	});
+
+	it("regex literals are their own context: quoted characters inside them never swallow a real case", () => {
+		// Failure-first: without a regex frame the `"` inside `/^(?!["'])/` opened a string that blanked the rest of the
+		// file, so a real `it(...)` below it counted 0 (this fixture mirrors test/rack/strip-types-import-graph.test.ts).
+		const quoted = ['const matcher = /^(?!["\'])(?:[^"\']*)from/gm;', 'it("real", fn);'].join("\n");
+		expect(countItRegistrations(quoted), "the quote inside a regex must not blank a following real case").toBe(1);
+		// A character class holding quotes is still regex, not a string.
+		const cls = ['const cls = /["\']/;', 'it("real", fn);'].join("\n");
+		expect(countItRegistrations(cls), "a [\"'] character class stays inside the regex").toBe(1);
+		// Division must not be mistaken for a regex (that would blank everything up to the next `/`).
+		const division = ['const ratio = total / count;', 'it("real", fn);'].join("\n");
+		expect(countItRegistrations(division), "a division must not open a regex frame").toBe(1);
+		// After an operand the slash is still division, including a call result.
+		expect(countItRegistrations(['const half = f(x) / 2;', 'it("real", fn);'].join("\n"))).toBe(1);
+		// Only a regex at expression position opens the frame: `return /re/` and a line-start regex both count as regex.
+		expect(countItRegistrations(['return /"x"/;', 'it("real", fn);'].join("\n"))).toBe(1);
+		// The mask no longer drifts with the parity of quotes: the same source below counts 2 both before and after a
+		// regex, which was impossible while a lone quote in the regex swallowed half the file.
+		const both = ['const a = /["\']/g;', 'it("one", fn);', 'const b = /[\'"]/g;', 'it("two", fn);'].join("\n");
+		expect(countItRegistrations(both)).toBe(2);
+	});
+
+	it("a commented-out it plus a renamed real case cannot net out to the same measured total", () => {
+		// The old counter counted the commented `it(` (+1) exactly as much as the real one, so the pair below stayed
+		// at the measured total; the stripped counter must only see the renamed (non-`it`) registration.
+		const before = 'it("real", fn);\n/*\n it("ghost", fn);\n*/';
+		const after = 'test("real", fn);\n/*\n it("ghost", fn);\n*/';
+		expect(countItRegistrations(before)).toBe(1);
+		expect(countItRegistrations(after), "renaming a case while adding a commented ghost must drop the count").toBe(0);
+	});
+
+	it("ROLE_TOOLS parses exactly the four member roles, and a missing role row fails the exact-set gate", () => {
+		const protocol = read("src/rack/rack-protocol.ts");
+		const roles = parseRoleTools(protocol);
+		expect([...roles.keys()].sort(), "the canonical four member roles must all be present").toEqual([...MEMBER_ROLES].sort());
+		// Mutation proof: deleting one role row must leave the parsed set short, which the script compares for equality.
+		const withoutWorker = protocol
+			.split("\n")
+			.filter((line) => !line.trim().startsWith("worker: ["))
+			.join("\n");
+		expect([...parseRoleTools(withoutWorker).keys()].sort(), "a deleted role row must shrink the parsed role set").toEqual(
+			[...MEMBER_ROLES].filter((role) => role !== "worker").sort(),
+		);
+		for (const [role, tools] of roles) {
+			expect(tools.has("get_task") && tools.has("plan"), `ROLE_TOOLS.${role} must keep get_task/plan`).toBe(true);
+		}
+	});
+
+	it("the README/DESIGN role rows exactly match ROLE_TOOLS in both directions", () => {
+		const roles = parseRoleTools(read("src/rack/rack-protocol.ts"));
+		for (const file of ["README.md", "docs/DESIGN.md"]) {
+			const doc = read(file);
+			for (const [role, tools] of roles) {
+				const row = roleRowOf(doc, role);
+				expect(row, `${file} must keep the ${role} role row`).not.toBe("");
+				const diff = toolSetDiff(tools, docToolsOfRow(row));
+				expect(diff, `${file}'s ${role} row must match ROLE_TOOLS exactly`).toEqual({ missing: [], extra: [] });
+			}
+			// Mutation proof: dropping a tool from the cell or the whole row must be visible to the diff gate.
+			const workerRow = roleRowOf(doc, "worker");
+			const trimmed = workerRow.split("|").map((cell, index) => (index === 2 ? " get_task/plan " : cell)).join("|");
+			const trimmedDiff = toolSetDiff(roles.get("worker") ?? new Set(), docToolsOfRow(trimmed));
+			expect(trimmedDiff.missing.length, "removing tools from the doc cell must be reported as missing").toBeGreaterThan(0);
+			expect(roleRowOf(doc, "auditor"), "a role with no row must be detectable as empty").toBe("");
+		}
+	});
+});

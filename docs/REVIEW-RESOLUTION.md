@@ -100,7 +100,7 @@ Cross-checked item by item against `pi-steward-review-df68bb6.md`. Unit tests in
 | Command or scenario | Result |
 | --- | --- |
 | `pnpm typecheck` | passed |
-| `pnpm unit` | ≥ 1280 tests all passing (normal environment; live counts per `pnpm unit` output) |
+| `pnpm unit` | ≥ 1324 tests all passing (normal environment; the baseline is pinned to the measured count, so deleting a case or a whole file fails `pnpm check:docs`) |
 | `pnpm check:docs` | ≥ 41 checks all passing (live counts per `pnpm check:docs` output) |
 | `pnpm e2e --budget 340` | ≥ 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 checks passed |

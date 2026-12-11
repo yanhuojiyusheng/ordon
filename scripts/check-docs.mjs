@@ -19,6 +19,8 @@ import { dirname, join } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
+import { MEMBER_ROLES, countItRegistrations, docToolsOfRow, parseRoleTools, roleRowOf, toolSetDiff } from "./check-docs-lib.mjs";
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
 const readRuntimeBundle = () => [
@@ -36,9 +38,8 @@ const listTestFiles = (dir, prefix = "test") =>
 		return entry.isFile() && entry.name.endsWith(".test.ts") ? [rel] : [];
 	});
 const testScripts = listTestFiles("test");
-// Count real `it(...)` registrations. Conditional/skipped variants (`it.skip`, `it.skipIf`, `it.todo`) never run
-// as written cases, so they must not inflate the gate-table baseline; `it.each(...)` still counts once.
-const countItRegistrations = (text) => (text.match(/^\s*it(?:\.(?!skip|todo)[\w$]+[^(\n]*)?\s*\(/gm) ?? []).length;
+// Counting lives in `check-docs-lib.mjs` so it can be self-tested (`test/scripts/check-docs-guards.test.ts`): comments are
+// stripped first and skipped/todo variants (`it.skip`, `it.skipIf`, `it.todo`) never inflate the gate-table baseline.
 /**
  * Legacy-domain exit list: a domain migrated into `test/` must drop its old `.mjs` and keep every original
  * case name, so a migration cannot quietly drop or rename cases.
@@ -270,28 +271,51 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 		assert(roleLine("manager").includes(tool), `ROLE_TOOLS.manager must include ${tool}`);
 	}
 	assert(guard.includes("MANAGER_ROOT_WRITE_BLOCK_REASON"), "worktree-guard.ts must block a manager that never entered its department worktree from touching the git root main directory");
-	for (const role of ["manager", "worker", "reviewer", "explorer"]) {
+	// The loop iterates the roles parsed out of ROLE_TOOLS and requires that set to equal the canonical four, so the
+	// role table cannot silently shrink: deleting a role row (or a role from the parsed array) fails here instead of
+	// being skipped by a hand-maintained loop variable.
+	const roleTools = parseRoleTools(protocol);
+	const codeRoles = [...roleTools.keys()];
+	assert(
+		JSON.stringify([...codeRoles].sort()) === JSON.stringify([...MEMBER_ROLES].sort()),
+		`ROLE_TOOLS must define exactly ${MEMBER_ROLES.join("/")}, got ${codeRoles.length > 0 ? codeRoles.join("/") : "(none)"}`,
+	);
+	for (const role of codeRoles) {
 		const line = roleLine(role);
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} must include get_task`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} must include plan`);
 		// Bidirectional exactness: the doc row must list precisely the code set, so a stale extra tool
 		// (e.g. worktree on worker, board on reviewer) is caught as well as a missing one.
-		const codeTools = new Set((line.match(/"[^"]+"/g) ?? []).map((s) => s.slice(1, -1)));
+		const codeTools = roleTools.get(role);
 		for (const [label, doc] of [["README", readme], ["DESIGN", design]]) {
-			const row = doc.split("\n").find((ln) => new RegExp(`^\\|\\s*${role}\\b`).test(ln)) ?? "";
+			const row = roleRowOf(doc, role);
 			assert(row !== "", `${label} is missing the ${role} role-tool table row`);
-			const docTools = new Set((row.split("|")[2] ?? "").split(/[+/]/).map((s) => s.trim()).filter(Boolean));
-			const missing = [...codeTools].filter((tool) => !docTools.has(tool));
-			const extra = [...docTools].filter((tool) => !codeTools.has(tool));
-			assert(missing.length === 0, `${label}'s ${role} role-tool table misses: ${missing.join(", ")}`);
-			assert(extra.length === 0, `${label}'s ${role} role-tool table lists tools absent from ROLE_TOOLS: ${extra.join(", ")}`);
+			const diff = toolSetDiff(codeTools, docToolsOfRow(row));
+			assert(diff.missing.length === 0, `${label}'s ${role} role-tool table misses: ${diff.missing.join(", ")}`);
+			assert(diff.extra.length === 0, `${label}'s ${role} role-tool table lists tools absent from ROLE_TOOLS: ${diff.extra.join(", ")}`);
 		}
 	}
 });
 
-// The registration counter itself must ignore skipped/todo tests, otherwise a parked case would silently satisfy the gate.
-check("Gate counter: it.skip / it.skipIf / it.todo are not counted as registered cases", () => {
-	const fixture = ["it(\"a\", fn);", "it.each([1])(\"b\", fn);", "it.skip(\"c\", fn);", "it.skipIf(true)(\"d\", fn);", "it.todo(\"e\");"].join("\n");
+// The registration counter itself must ignore skipped/todo tests and parked cases written inside comments or literals
+// (including a template literal's own lines), otherwise a parked case would silently satisfy the gate.
+check("Gate counter: it.skip / it.skipIf / it.todo and commented-out or quoted it(...) are not counted as registered cases", () => {
+	const fixture = [
+		'it("a", fn);',
+		'it.each([1])("b", fn);',
+		'it.skip("c", fn);',
+		'it.skipIf(true)("d", fn);',
+		'it.todo("e");',
+		'/* it("f", fn); */',
+		"/*\n\tit(\"g\", fn);\n*/",
+		'// it("h", fn);',
+		'const note = "it(\\"i\\") // not code";',
+		"const tpl = `head",
+		'it("j", fn)',
+		'${ "it( \"k\" )" }',
+		'it("l", fn)',
+		"tail`;",
+	].join("\n");
 	assert(countItRegistrations(fixture) === 2, `counter must count only the two runnable registrations, got ${countItRegistrations(fixture)}`);
 });
 
@@ -921,9 +945,11 @@ check("Migration: migrated domains left the legacy runner and every case name is
 	}
 });
 
-// The closing gate table verifies "measured count >= documented baseline", so parallel worktrees adding unit tests do
-// not keep colliding on the same row; the baseline is pinned to the measured count, so dropping any unreferenced case
-// pushes the count below it and fails here (rather than only showing up in an ad-hoc Vitest run).
+// The closing gate table verifies "measured count >= documented baseline". The unit baseline is pinned to the measured
+// total, so deleting any single case or a whole test file immediately drops the count below it and fails this gate.
+// The `>=` (instead of `==`) only keeps parallel worktrees that *add* cases green: their count sits above the floor,
+// while a worktree that only deletes cases still fails. This row is therefore a deletion alarm, not a per-file
+// integrity guarantee — that job belongs to the single-track rule and the migrated-domain case-name check above.
 check("Resolution table: gate-table baselines do not exceed measured counts", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
 	// Single track: the measured count only counts `it(...)` registrations in `test/**/*.test.ts`.
@@ -941,7 +967,7 @@ check("Resolution table: gate-table baselines do not exceed measured counts", ()
 	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*≥\s*(\d+)\s*(?:项|tests)/i, "pnpm unit");
 	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*≥\s*(\d+)\s*(?:项|checks)/i, "pnpm check:docs");
 	const e2eBaseline = parseBaseline(/\|\s*`pnpm e2e --budget 340`\s*\|\s*(?:≥\s*)?(\d+)\s*PASS/, "pnpm e2e --budget 340");
-	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the gate-table baseline (${unitBaseline}); tests may have been deleted by mistake`);
+	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the pinned gate-table baseline (${unitBaseline}); a case or a test file may have been deleted`);
 	assert(docsCount >= docsBaseline, `measured check:docs count (${docsCount}) is below the gate-table baseline (${docsBaseline}); doc assertions may have been deleted by mistake`);
 	assert(e2eCount >= e2eBaseline, `measured e2e count (${e2eCount}) is below the gate-table baseline (${e2eBaseline}); end-to-end cases may have been deleted by mistake`);
 });
