@@ -21,6 +21,10 @@ export interface TaskMetricRecord {
 	cost: number;
 	worktree: boolean;
 	retries: number;
+	/** Execution round number of this task (`1` for initial run, `2+` for rework rounds). */
+	round?: number;
+	/** `true` when this metric row comes from a `rework_task` round rather than the initial execution. */
+	rework?: boolean;
 	model?: string;
 	title?: string;
 	parentTaskId?: string;
@@ -58,6 +62,10 @@ export interface MetricsSummary {
 	parallelism: number | undefined;
 	avgDurationMs: number | undefined;
 	totalRetries: number;
+	/** Total number of rework rounds recorded across all tasks. */
+	reworkRounds: number;
+	/** Number of distinct tasks that went through at least one rework round. */
+	reworkedTasks: number;
 	byRole: RoleMetricSummary[];
 }
 
@@ -208,6 +216,10 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 				cost: num(parsed.cost),
 				worktree: parsed.worktree === true,
 				retries: num(parsed.retries),
+				...(typeof parsed.round === "number" && Number.isFinite(parsed.round) && parsed.round >= 1
+					? { round: Math.floor(parsed.round) }
+					: {}),
+				...(parsed.rework === true ? { rework: true } : {}),
 				...(typeof parsed.model === "string" && parsed.model ? { model: parsed.model } : {}),
 				...(typeof parsed.title === "string" && parsed.title.trim() ? { title: parsed.title.trim() } : {}),
 				...(typeof parsed.parentTaskId === "string" && parsed.parentTaskId.trim() ? { parentTaskId: parsed.parentTaskId.trim() } : {}),
@@ -268,6 +280,7 @@ function metricRecordKey(r: TaskMetricRecord): string {
 		r.startedAt, r.finishedAt, r.durationMs,
 		r.usage.input, r.usage.output, r.usage.cacheRead, r.usage.cacheWrite, r.usage.total,
 		r.cost, r.retries ? 1 : 0, r.worktree ? 1 : 0,
+		r.round ?? 1, r.rework ? 1 : 0,
 		r.model ?? "", r.title ?? "", r.parentTaskId ?? "", r.rootTaskId ?? "",
 	].join("\0");
 }
@@ -332,12 +345,19 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	}
 	const aggregated = new Map<string, AggregatedTask>();
 	const seen = new Set<string>();
+	let reworkRounds = 0;
+	const reworkedTaskIds = new Set<string>();
 	for (const r of records) {
 		// Direct callers (tests/future call sites) may also pass the same round twice; the summary layer dedups precisely once more.
 		const key = metricRecordKey(r);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		const prev = aggregated.get(r.taskId);
+		const isReworkRow = r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined;
+		if (isReworkRow) {
+			reworkRounds += 1;
+			reworkedTaskIds.add(r.taskId);
+		}
 		if (!prev) {
 			aggregated.set(r.taskId, {
 				role: r.role,
@@ -421,6 +441,8 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		parallelism: wallClockMs > 0 ? totalWorkMs / wallClockMs : undefined,
 		avgDurationMs: totalTasks > 0 ? totalWorkMs / totalTasks : undefined,
 		totalRetries,
+		reworkRounds,
+		reworkedTasks: reworkedTaskIds.size,
 		byRole: [...byRoleMap.values()].sort((a, b) => b.cost - a.cost || b.tasks - a.tasks),
 	};
 }

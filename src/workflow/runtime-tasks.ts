@@ -426,6 +426,8 @@ export class TaskController {
 	private lastTimeoutByMember = new Map<string, { taskId: string; generation: number; error: string; detail: string }>();
 	/** Same-process finish re-entry set: blocks a concurrent second finish_task for the same task during two-phase finish (stop the turn first, then delete the live ledger row). */
 	private readonly finishingTasks = new Set<string>();
+	/** Cumulative foreground Boss usage watermark already written to `metrics.jsonl` by previous root task settlements. */
+	private bossMetricWatermark: { usage: MemberUsage; cost: number } | undefined;
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
@@ -1084,10 +1086,12 @@ export class TaskController {
 						return { id: taskId, kind: "R5", plan, delivery: "defer" };
 					}
 					if (rec.state === "pending_review") {
+						const nextReworkCount = (rec.reworkCount ?? 0) + 1;
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
+							rec.reworkCount = nextReworkCount;
 							markDirty();
 							return { id: taskId, kind: "R3", plan, delivery };
 						}
@@ -1099,6 +1103,7 @@ export class TaskController {
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
+							rec.reworkCount = nextReworkCount;
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
 							this.backfillPriorReportKey(rec);
 							markDirty();
@@ -1110,6 +1115,7 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
+							rec.reworkCount = nextReworkCount;
 							rec.run.reworkPrompt = plan.prompt;
 							if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
 							this.backfillPriorReportKey(rec);
@@ -1122,12 +1128,14 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.lastReworkText = cleanText;
+							rec.reworkCount = nextReworkCount;
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
 						}
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
+						rec.reworkCount = nextReworkCount;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
@@ -1137,6 +1145,7 @@ export class TaskController {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.lastReworkText = cleanText;
+						rec.reworkCount = (rec.reworkCount ?? 0) + 1;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
@@ -2371,6 +2380,7 @@ export class TaskController {
 										cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
 									}
 								}
+								const round = Math.max(1, (snap.reworkCount ?? 0) + 1, pendingJob?.reworkPrompt !== undefined ? 2 : 1);
 								appendTaskMetric(this.host.paths, {
 									version: 1,
 									taskId: cleanId,
@@ -2386,6 +2396,8 @@ export class TaskController {
 									cost,
 									worktree: settled?.meta.worktree ?? baseline?.worktree ?? Boolean(snap.worktreeBranch || wt),
 									retries: 0,
+									round,
+									...(round >= 2 ? { rework: true } : {}),
 									...(model ? { model } : {}),
 									...(snap.title ? { title: snap.title } : {}),
 									...(snap.parentTaskId ? { parentTaskId: snap.parentTaskId } : {}),
@@ -2394,6 +2406,41 @@ export class TaskController {
 							}
 						} catch {
 							// A failed metrics persist does not block finish.
+						}
+					} else if (target === "boss") {
+						try {
+							const bossAfter = this.host.options.getBossUsage?.();
+							if (bossAfter) {
+								const before = this.bossMetricWatermark ?? { usage: { ...ZERO_USAGE }, cost: 0 };
+								const deltaUsage = usageDelta(before.usage, bossAfter.usage);
+								const deltaCost = Math.max(0, bossAfter.cost - before.cost);
+								this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
+								if (deltaUsage.total > 0 || deltaCost > 0) {
+									const startedAt = snap.createdAt ?? finishedAt;
+									appendTaskMetric(this.host.paths, {
+										version: 1,
+										taskId: cleanId,
+										member: "boss",
+										codename: "boss",
+										role: "boss",
+										department: "",
+										status: outcome === "cancelled" ? "failed" : "done",
+										startedAt,
+										finishedAt,
+										durationMs: Math.max(0, finishedAt - startedAt),
+										usage: deltaUsage,
+										cost: deltaCost,
+										worktree: false,
+										retries: 0,
+										round: 1,
+										...(bossAfter.model ? { model: bossAfter.model } : {}),
+										...(snap.title ? { title: snap.title } : {}),
+										...(snap.rootTaskId ? { rootTaskId: snap.rootTaskId } : {}),
+									});
+								}
+							}
+						} catch {
+							// A failed Boss metrics persist does not block finish.
 						}
 					}
 				},
@@ -4274,6 +4321,7 @@ export class TaskController {
 							const settled = this.host.usageTracker.consumeIfNonZero(target, metricGen, taskId, this.host.usageOf(target), finishedAt);
 							if (settled) {
 								const metricStart = Math.min(settled.meta.startedAt, finishedAt);
+								const round = Math.max(1, (res.recSnap.reworkCount ?? 0) + 1, pending.reworkPrompt !== undefined ? 2 : 1);
 								appendTaskMetric(this.host.paths, {
 									version: 1,
 									taskId,
@@ -4289,6 +4337,8 @@ export class TaskController {
 									cost: settled.cost,
 									worktree: settled.meta.worktree,
 									retries: 0,
+									round,
+									...(round >= 2 ? { rework: true } : {}),
 									...(settled.meta.model ? { model: settled.meta.model } : {}),
 									...(res.recSnap.title ? { title: res.recSnap.title } : {}),
 									...(res.recSnap.parentTaskId ? { parentTaskId: res.recSnap.parentTaskId } : {}),
@@ -4461,6 +4511,7 @@ export class TaskController {
 					const afterUsage = this.host.usageOf(target);
 					const tracked = this.host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
 					const metricStart = tracked ? Math.min(tracked.meta.startedAt, finishedAt) : startedAt;
+					const round = Math.max(1, (res.record.reworkCount ?? 0) + 1, input.pending.reworkPrompt !== undefined ? 2 : 1);
 					appendTaskMetric(this.host.paths, {
 						version: 1,
 						taskId,
@@ -4476,6 +4527,8 @@ export class TaskController {
 						cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
 						worktree: Boolean(record),
 						retries: input.retries,
+						round,
+						...(round >= 2 ? { rework: true } : {}),
 						...(input.memberModel ? { model: input.memberModel } : {}),
 						...(res.record.title ? { title: res.record.title } : {}),
 						...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),

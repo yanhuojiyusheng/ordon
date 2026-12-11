@@ -297,7 +297,7 @@ function classifyTrigger(messages) {
 	let idx = messages.length - 1;
 	while (idx >= 0) {
 		const rec = asObj(messages[idx]);
-		if (!rec || rec.customType === "steward-context") {
+		if (!rec || rec.customType === "steward-context" || (rec.role === "system" && idx > 0)) {
 			idx -= 1;
 			continue;
 		}
@@ -308,22 +308,22 @@ function classifyTrigger(messages) {
 	if (!tail) return { kind: "unknown" };
 	if (tail.role === "toolResult" || tail.role === "tool") {
 		let prevToolResultChars = 0;
-		let isError = false;
+		const errorTools = [];
 		let lastTool = "";
 		for (let i = idx; i >= 0; i -= 1) {
 			const item = asObj(messages[i]);
-			if (!item || item.customType === "steward-context") continue;
+			if (!item || item.customType === "steward-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
 			prevToolResultChars += textLenOfContent(item.content);
-			if (item.isError === true) isError = true;
-			if (!lastTool) {
-				const name = typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "";
-				if (name.trim()) lastTool = name.trim();
-			}
+			const name = (typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "").trim();
+			if (!lastTool && name) lastTool = name;
+			if (item.isError === true) errorTools.push(name || "tool");
 		}
+		const isError = errorTools.length > 0;
+		const failedFrom = isError ? [...new Set(errorTools.reverse())].join(",") : "";
 		return {
 			kind: "tool_result",
-			from: lastTool || "tool",
+			from: isError ? failedFrom : (lastTool || "tool"),
 			...(isError ? { isError: true } : {}),
 			prevToolResultChars,
 		};

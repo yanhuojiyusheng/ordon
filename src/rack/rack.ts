@@ -1871,7 +1871,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
-					memberLive.clear(name);
+					memberLive.markDetached(name);
 				});
 				if (busyReason) {
 					// The failure reason must go through reply's `error` field: the host restores the rejection reason from `frame.error`,

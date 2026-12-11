@@ -2336,3 +2336,69 @@ it("model-cost: on route fallback and hot model switch, reconcile against the ne
 		`with a registry the session total should reconcile to ~$0.0251: ${JSON.stringify(reconciledSum)}`,
 	).toBeTruthy();
 });
+
+it("token-trace: multi-tool error attributes the failing tool (not the last tool), skips mid-conversation system patches, and preserves stewardReanchored across worktree release-dir", () => {
+	const { LiveContext } = __load0;
+	const { classifyTriggerFromMessages } = __load4;
+	// 1) Multi-tool turn where an earlier tool errored and the final tool succeeded: must attribute the failing tool.
+	const bossBatch = classifyTriggerFromMessages([
+		{ role: "system", content: "base system" },
+		{ role: "user", content: "dispatch" },
+		{ role: "assistant", content: "calling tools" },
+		{ role: "toolResult", toolName: "create_task", isError: false, content: "ok" },
+		{ role: "toolResult", toolName: "board", isError: true, content: "board too long" },
+		{ role: "toolResult", toolName: "hire", isError: false, content: "hired" },
+		{ role: "custom", customType: "steward-context", content: "[STEWARD ACTIVE]" },
+	]);
+	expect(bossBatch).toEqual({
+		kind: "tool_result",
+		from: "board",
+		isError: true,
+		prevToolResultChars: 2 + 14 + 5,
+	});
+
+	// Multiple failing tools are joined in chronological order without duplicates.
+	const multiErr = classifyTriggerFromMessages([
+		{ role: "system", content: "base" },
+		{ role: "toolResult", toolName: "worktree", isError: true, content: "conflict" },
+		{ role: "toolResult", toolName: "worktree", isError: true, content: "conflict 2" },
+		{ role: "toolResult", toolName: "finish_task", isError: true, content: "unmerged" },
+	]);
+	expect(multiErr.from).toBe("worktree,finish_task");
+	expect(multiErr.isError).toBe(true);
+
+	// 2) Mid-conversation `role: "system"` delta patch (e.g. toolsAdded: [compress]) must not mask preceding toolResult as unknown.
+	const withMidSystemPatch = classifyTriggerFromMessages([
+		{ role: "system", content: "base system" },
+		{ role: "user", content: "[from boss]\nNew task t-1" },
+		{ role: "assistant", content: "running bash" },
+		{ role: "toolResult", toolName: "bash", isError: false, content: "ok 1" },
+		{ role: "toolResult", toolName: "bash", isError: false, content: "ok 2" },
+		{ role: "system", content: "", toolsAdded: [{ name: "compress" }] },
+		{ role: "custom", customType: "steward-context", content: "[STEWARD ACTIVE]" },
+	]);
+	expect(withMidSystemPatch).toEqual({
+		kind: "tool_result",
+		from: "bash",
+		prevToolResultChars: 8,
+	});
+
+	// 3) LiveContext.markDetached (called on worktree release-dir) keeps stewardReanchored: true when the same non-empty session reopens for the next task.
+	const live = new LiveContext();
+	const msg1 = [{ role: "user", content: "[from boss]\nNew task t-1" }];
+	live.apply("w1", msg1, { state: "[STEWARD ACTIVE t-1]", scope: "s1" });
+	expect(live.didReanchor("w1"), "first anchor on cold start is not a re-anchor").toBe(false);
+
+	live.markDetached("w1");
+	const msg2 = [
+		...msg1,
+		{ role: "assistant", content: "finished t-1" },
+		{ role: "user", content: "[from boss]\nNew task t-2" },
+	];
+	live.apply("w1", msg2, { state: "[STEWARD ACTIVE t-2]", scope: "s2", reanchor: true });
+	expect(live.didReanchor("w1"), "re-anchoring after worktree release-dir must report stewardReanchored: true").toBe(true);
+
+	// Subsequent same-scope turn stays frozen and does not report reanchor.
+	live.apply("w1", [...msg2, { role: "assistant", content: "working" }], { state: "[STEWARD ACTIVE t-2]", scope: "s2" });
+	expect(live.didReanchor("w1")).toBe(false);
+});

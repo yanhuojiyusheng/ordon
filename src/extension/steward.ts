@@ -1138,6 +1138,16 @@ export default function (pi: ExtensionAPI) {
 				},
 				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
 				getBossSessionFile: () => (lastCtx ?? ctx).sessionManager?.getSessionFile?.(),
+				getBossUsage: () => {
+					const synced = resolveBossUsage();
+					if (!synced) return undefined;
+					const model = bossModelOf(lastCtx ?? ctx).model;
+					return {
+						usage: synced.usage,
+						cost: synced.cost,
+						...(model ? { model } : {}),
+					};
+				},
 			});
 			viewFeed.attachTimeline(runtime.paths.timeline, legacyLogFile(runtime.paths, "timeline.jsonl"));
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());

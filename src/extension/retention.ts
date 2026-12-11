@@ -126,6 +126,8 @@ interface SessionRetention {
 	lastReanchored?: boolean;
 	/** An external instruction (e.g. a user typing a `/steward` subcommand) asks the next request to re-anchor immediately. */
 	pendingReanchor?: boolean;
+	/** Set when a member session is detached across a worktree release (`release-dir`): frees retained snapshots while preserving `stewardReanchored: true` telemetry when the same non-empty session re-anchors on the next task. */
+	detachedReanchor?: boolean;
 }
 
 /** Strings longer than this keep only length + hash. */
@@ -424,6 +426,8 @@ export class LiveContext {
 			this.sessions.set(sessionKey, session);
 		}
 		const hadRetained = session.retained !== undefined;
+		const hadDetached = session.detachedReanchor === true;
+		session.detachedReanchor = false;
 		const reset = (): void => {
 			session!.retained = undefined;
 			session!.baseSnapshots = [];
@@ -545,7 +549,7 @@ export class LiveContext {
 		}
 
 		session.scannedBaseLen = base.length;
-		session.lastReanchored = hadRetained && session.retained === undefined;
+		session.lastReanchored = (hadRetained || (hadDetached && base.length > 0)) && session.retained === undefined;
 		if (session.retained === undefined) {
 			const slot = pinned ? pinnedSlot(base) : base.length;
 			// Snapshot only the prefix before the anchor (`0 .. slot - 1`), never taking pointless full snapshots of later rounds' messages after the anchor.
@@ -593,6 +597,23 @@ export class LiveContext {
 	/** Whether the latest `apply()` re-anchored the status block due to a preceding change, a reanchor, transparent compression or a fallback refresh. */
 	didReanchor(sessionKey: string): boolean {
 		return this.sessions.get(sessionKey)?.lastReanchored === true;
+	}
+
+	/**
+	 * Release retained snapshots when a member session detaches from an isolated worktree (`release-dir`),
+	 * while remembering that this session already had a live anchor so reopening the same non-empty session
+	 * on the next task or rework still reports `didReanchor() === true` (`stewardReanchored: true`).
+	 */
+	markDetached(sessionKey: string): void {
+		const session = this.sessions.get(sessionKey);
+		if (!session) return;
+		const wasAnchored = session.retained !== undefined || session.detachedReanchor === true;
+		session.retained = undefined;
+		session.baseSnapshots = [];
+		session.scannedBaseLen = 0;
+		session.lastReanchored = false;
+		session.pendingReanchor = false;
+		session.detachedReanchor = wasAnchored;
 	}
 
 	/** Drop the retained copy: the next request anchors again from the latest state. */

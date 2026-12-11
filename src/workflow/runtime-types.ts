@@ -177,6 +177,8 @@ export interface StewardRuntimeOptions {
 	getBossSessionEntries?: () => readonly unknown[];
 	/** /** Optional: read the foreground Boss session file path (written into the cloned session's `parentSession` metadata). */
 	getBossSessionFile?: () => string | undefined;
+	/** /** Optional: read cumulative foreground Boss usage and cost (used to record Boss root-task metrics into `metrics.jsonl`). */
+	getBossUsage?: () => { usage: MemberUsage; cost: number; model?: string } | undefined;
 	/** /** The model and thinking level the foreground boss currently uses: members without their own model/thinking config follow this value by default. */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 }

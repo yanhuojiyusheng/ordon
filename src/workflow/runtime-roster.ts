@@ -1871,6 +1871,7 @@ export class RosterController {
 		if (!settled || (settled.usage.total <= 0 && settled.cost <= 0)) return;
 		const finishedAt = Date.now();
 		const startedAt = Math.min(settled.meta.startedAt, finishedAt);
+		const round = Math.max(1, (rec.reworkCount ?? 0) + 1);
 		try {
 			appendTaskMetric(this.host.paths, {
 				version: 1,
@@ -1887,6 +1888,8 @@ export class RosterController {
 				cost: settled.cost,
 				worktree: settled.meta.worktree,
 				retries: 0,
+				round,
+				...(round >= 2 ? { rework: true } : {}),
 				...(settled.meta.model ? { model: settled.meta.model } : {}),
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),

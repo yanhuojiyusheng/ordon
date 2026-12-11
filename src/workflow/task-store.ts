@@ -53,6 +53,8 @@ export interface UnifiedTaskRecord {
 	lastReportText?: string;
  /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
+ /* Number of rework rounds triggered via rework_task (0/omitted for the initial run; 1+ for rework rounds). */
+	reworkCount?: number;
  /* Task-scoped handover notes (newest-first, bounded to MAX_NOTES_CHARS; preserved across rework and auto-cleaned when finish_task removes the task). */
 	notes?: string[];
 	reportedDone?: boolean;
@@ -495,6 +497,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.lastReworkText = entry.lastReworkText.trim();
 				} else {
 					delete rec.lastReworkText;
+				}
+				if (typeof entry.reworkCount === "number" && Number.isFinite(entry.reworkCount) && entry.reworkCount >= 1) {
+					rec.reworkCount = Math.floor(entry.reworkCount);
+				} else {
+					delete rec.reworkCount;
 				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

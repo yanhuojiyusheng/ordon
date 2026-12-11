@@ -340,6 +340,12 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 			index -= 1;
 			continue;
 		}
+		// Skip mid-conversation `role: "system"` delta patches (e.g. dynamic `toolsAdded`/`toolsRemoved` or section updates)
+		// so they do not mask the real preceding `toolResult` or `user` trigger as `unknown`.
+		if (rec.role === "system" && index > 0) {
+			index -= 1;
+			continue;
+		}
 		if (rec.role === "system" && index === 0) break;
 		break;
 	}
@@ -350,23 +356,25 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 
 	if (tail.role === "toolResult" || tail.role === "tool") {
 		let prevToolResultChars = 0;
-		let anyError = false;
+		const errorTools: string[] = [];
 		let lastToolName = "";
 		for (let i = index; i >= 0; i -= 1) {
 			const item = asRecord(messages[i]);
 			if (!item) continue;
-			if (item.customType === "steward-context") continue;
+			if (item.customType === "steward-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
 			prevToolResultChars += textLengthOfContent(item.content);
-			if (item.isError === true) anyError = true;
-			if (!lastToolName) {
-				const name = typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "";
-				if (name.trim()) lastToolName = name.trim();
+			const name = (typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "").trim();
+			if (!lastToolName && name) lastToolName = name;
+			if (item.isError === true) {
+				errorTools.push(name || "tool");
 			}
 		}
+		const anyError = errorTools.length > 0;
+		const failedFrom = anyError ? [...new Set(errorTools.reverse())].join(",") : "";
 		return {
 			kind: "tool_result",
-			from: lastToolName || "tool",
+			from: anyError ? failedFrom : (lastToolName || "tool"),
 			...(anyError ? { isError: true } : {}),
 			prevToolResultChars,
 		};

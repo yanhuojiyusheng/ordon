@@ -509,7 +509,63 @@ it("task-model/rework-early-finish-metrics: with metricStatus=done from the firs
 		const rows = readTaskMetrics(paths).filter((m) => m.taskId === t1.taskId);
 		const sum = summarizeTaskMetrics(rows);
 		expect(rows.length === 2 && rows[0]?.usage.total === 50_000 && rows[1]?.usage.total === 400_000, `the two rounds should record 50k and 400k: ${JSON.stringify(rows)}`).toBeTruthy();
+		expect(rows[0]?.round === 1 && rows[0]?.rework !== true, `initial round should be round=1 without rework flag: ${JSON.stringify(rows[0])}`).toBeTruthy();
+		expect(rows[1]?.round === 2 && rows[1]?.rework === true, `rework round should carry round=2 and rework=true: ${JSON.stringify(rows[1])}`).toBeTruthy();
+		expect(sum.totalTasks === 1 && sum.reworkRounds === 1 && sum.reworkedTasks === 1, `summary must report 1 unique task and 1 rework round: ${JSON.stringify(sum)}`).toBeTruthy();
 		expect(sum.byRole[0]?.usage.total, `the aggregated total should be 450k: ${JSON.stringify(sum)}`).toBe(450_000);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("task-model/boss-metrics: finishing Boss root tasks writes incremental role=boss rows into metrics.jsonl without double-counting", async () => {
+	const { ZERO_USAGE } = __load3;
+	const { readTaskMetrics, summarizeTaskMetrics } = __load2;
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-metrics-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		let bossUsage = { ...ZERO_USAGE };
+		let bossCost = 0;
+		const rt: TestRuntime = rtOf(
+			new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-boss-metrics",
+				deliverToBoss: () => {},
+				getBossUsage: () => ({ usage: { ...bossUsage }, cost: bossCost, model: "google/gemini-pro" }),
+			}),
+		);
+		rt.start();
+
+		// First root task: includes research tokens accumulated before create_task("boss").
+		bossUsage = { input: 20_000, output: 2_000, cacheRead: 100_000, cacheWrite: 0, total: 122_000 };
+		bossCost = 0.05;
+		const r1 = await rt.createTask("boss", "Coordinate Wave 1", "boss", undefined, { title: "Wave 1" });
+		bossUsage = { input: 50_000, output: 5_000, cacheRead: 400_000, cacheWrite: 0, total: 455_000 };
+		bossCost = 0.18;
+		const fin1 = await rt.finishTask("boss", r1.taskId, { outcome: "done", summary: "Wave 1 delivered" });
+		expect(fin1.ok, fin1.message).toBe(true);
+
+		// Second root task: only the delta after r1 is recorded.
+		const r2 = await rt.createTask("boss", "Coordinate Wave 2", "boss", undefined, { title: "Wave 2" });
+		bossUsage = { input: 70_000, output: 7_000, cacheRead: 600_000, cacheWrite: 0, total: 677_000 };
+		bossCost = 0.25;
+		const fin2 = await rt.finishTask("boss", r2.taskId, { outcome: "done", summary: "Wave 2 delivered" });
+		expect(fin2.ok, fin2.message).toBe(true);
+
+		const rows = readTaskMetrics(paths).filter((m) => m.role === "boss");
+		expect(rows.length, `expected 2 boss metric rows: ${JSON.stringify(rows)}`).toBe(2);
+		expect(rows[0]?.taskId).toBe(r1.taskId);
+		expect(rows[0]?.usage.total).toBe(455_000);
+		expect(Math.abs((rows[0]?.cost ?? 0) - 0.18)).toBeLessThan(1e-6);
+		expect(rows[0]?.model).toBe("google/gemini-pro");
+		expect(rows[1]?.taskId).toBe(r2.taskId);
+		expect(rows[1]?.usage.total).toBe(222_000);
+		expect(Math.abs((rows[1]?.cost ?? 0) - 0.07)).toBeLessThan(1e-6);
+
+		const sum = summarizeTaskMetrics(rows);
+		expect(sum.totalTasks).toBe(2);
+		expect(sum.byRole.find((r) => r.role === "boss")?.usage.total).toBe(677_000);
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
