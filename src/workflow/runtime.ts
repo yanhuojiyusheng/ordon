@@ -46,7 +46,7 @@ import { PlanState } from "./plan-state.js";
 import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
-import { writeRepoSkeleton } from "./repo-map.js";
+import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
 import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -3583,14 +3583,14 @@ export class StewardRuntime {
 
 	noteSelfEdit(tool: string, path?: string): void {
 		this.planState.noteSelfEdit(tool, path);
-		// // Boss writing to disk directly does not go through a task contract change; refresh the skeleton immediately so the map does not stop at the previous snapshot.
-		this.refreshRepoMap();
+		// // Boss writing to disk directly does not go through a task contract change; keep the skeleton fresh, but only when this path can really change it (the post-write tool_result refresh covers new files).
+		this.refreshRepoMap(path);
 	}
 
-	/** /** Refresh the repository skeleton against the current project root; called by the tool_result hook after a boss direct write and by tests. */
-	refreshRepoMap(): void {
+	/** Refresh the repository skeleton against the current project root; called from the self-edit hooks and by tests. `hintPath` lets the dirty check skip the full rebuild when a write/edit cannot change the map. */
+	refreshRepoMap(hintPath?: string): void {
 		try {
-			writeRepoSkeleton(this.paths);
+			refreshRepoSkeleton(this.paths, this.paths.projectRoot, { hintPath });
 		} catch {
 			// ignore
 		}

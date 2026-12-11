@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { extname, join, relative, sep } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 
 const IGNORED_DIRS = new Set([
@@ -271,33 +271,53 @@ function collectFiles(
 	}
 }
 
-/**
- * Build a compact repository skeleton (directories + files + key exported symbol names) at zero model token cost.
- */
-export function buildRepoSkeleton(
-	root: string,
-	options: { maxFiles?: number; maxDepth?: number; maxChars?: number } = {},
-): string {
-	const maxFiles = options.maxFiles ?? 200;
-	const maxDepth = options.maxDepth ?? 6;
-	const maxChars = options.maxChars ?? 3000;
-	const gitFiles = collectGitFiles(root, maxDepth, maxFiles);
-	const files = gitFiles ?? (() => {
-		const collected: string[] = [];
-		collectFiles(root, root, maxDepth, maxFiles, collected);
-		return collected;
-	})();
-	if (files.length === 0) return "";
+const DEFAULT_MAX_FILES = 200;
+const DEFAULT_MAX_DEPTH = 6;
+const DEFAULT_MAX_CHARS = 3000;
+const SKELETON_SYMBOL_LIMIT = 5;
 
+/** Minimum interval between throttled rebuilds for plain content edits; structural changes always rebuild immediately. */
+export const DEFAULT_REPO_MAP_THROTTLE_MS = 2_000;
+
+interface RepoSkeletonSnapshot {
+	text: string;
+	files: string[];
+	symbols: Map<string, string[]>;
+}
+
+interface RepoMapCache {
+	root: string;
+	files: Set<string>;
+	symbols: Map<string, string[]>;
+	builtAt: number;
+}
+
+/** Last written skeleton per `map.md` target, so a write/edit that cannot change the map skips the full rebuild. */
+const repoMapCache = new Map<string, RepoMapCache>();
+
+function collectSkeletonFiles(root: string, maxDepth: number, maxFiles: number): string[] {
+	const gitFiles = collectGitFiles(root, maxDepth, maxFiles);
+	if (gitFiles) return gitFiles;
+	const collected: string[] = [];
+	collectFiles(root, root, maxDepth, maxFiles, collected);
+	return collected;
+}
+
+function skeletonSymbols(rel: string, content: string): string[] {
+	return extractSymbols(rel, content, SKELETON_SYMBOL_LIMIT).map((s) => s.label.split(/\s+/).at(-1) ?? s.label);
+}
+
+/** Render the skeleton text and remember each file's symbol labels, so a later hint can detect a symbol-skeleton change without re-listing the repo. */
+function compileSkeleton(root: string, files: string[], maxChars: number): RepoSkeletonSnapshot {
 	const byDir = new Map<string, string[]>();
+	const symbolsByFile = new Map<string, string[]>();
 	for (const rel of files) {
 		const slash = rel.lastIndexOf("/");
 		const dir = slash >= 0 ? rel.slice(0, slash) : ".";
 		const name = slash >= 0 ? rel.slice(slash + 1) : rel;
 		const content = readTextBounded(join(root, rel));
-		const symbols = content
-			? extractSymbols(rel, content, 5).map((s) => s.label.split(/\s+/).at(-1) ?? s.label)
-			: [];
+		const symbols = content ? skeletonSymbols(rel, content) : [];
+		symbolsByFile.set(rel, symbols);
 		const item = symbols.length ? `${name} (${symbols.join(", ")})` : name;
 		const group = byDir.get(dir);
 		if (group) group.push(item);
@@ -317,14 +337,31 @@ export function buildRepoSkeleton(
 		lines.push(line);
 		total += line.length + 1;
 	}
-	return lines.join("\n");
+	return { text: lines.join("\n"), files, symbols: symbolsByFile };
+}
+
+/**
+ * Build a compact repository skeleton (directories + files + key exported symbol names) at zero model token cost.
+ */
+export function buildRepoSkeleton(
+	root: string,
+	options: { maxFiles?: number; maxDepth?: number; maxChars?: number } = {},
+): string {
+	const files = collectSkeletonFiles(root, options.maxDepth ?? DEFAULT_MAX_DEPTH, options.maxFiles ?? DEFAULT_MAX_FILES);
+	if (files.length === 0) return "";
+	return compileSkeleton(root, files, options.maxChars ?? DEFAULT_MAX_CHARS).text;
 }
 
 /** Write the global repository skeleton to the state root `map.md` (default team `.pi/steward/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
 export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot): string | undefined {
 	try {
-		const skeleton = buildRepoSkeleton(root);
-		if (!skeleton) return undefined;
+		const files = collectSkeletonFiles(root, DEFAULT_MAX_DEPTH, DEFAULT_MAX_FILES);
+		if (files.length === 0) {
+			repoMapCache.delete(join(paths.root, "map.md"));
+			return undefined;
+		}
+		const snapshot = compileSkeleton(root, files, DEFAULT_MAX_CHARS);
+		const skeleton = snapshot.text;
 		mkdirSync(paths.root, { recursive: true });
 		const body = [
 			"# Repository code skeleton (auto-generated)",
@@ -349,8 +386,54 @@ export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot)
 			}
 			throw error;
 		}
+		repoMapCache.set(target, { root, files: new Set(files), symbols: snapshot.symbols, builtAt: Date.now() });
 		return target;
 	} catch {
 		return undefined;
 	}
+}
+
+/** Map a written path back to a repo-relative source path; undefined means the write cannot affect the skeleton (outside the root or an ignored path). */
+function toRepoRelevantPath(root: string, hintPath: string): string | undefined {
+	const abs = isAbsolute(hintPath) ? hintPath : resolve(root, hintPath);
+	const rel = relative(root, abs).split(sep).join("/");
+	if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+	if (isIgnoredRelPath(rel, DEFAULT_MAX_DEPTH)) return undefined;
+	return rel;
+}
+
+/**
+ * Refresh `map.md` only when a write/edit can actually change it: a new or deleted file, a changed symbol skeleton,
+ * or a plain content edit past the throttle window. Content-only churn inside the window is skipped instead of
+ * re-running `git ls-files` plus the per-file scan on every single tool result.
+ */
+export function refreshRepoSkeleton(
+	paths: StewardPaths,
+	root = paths.projectRoot,
+	options: { hintPath?: string; now?: number; throttleMs?: number } = {},
+): string | undefined {
+	const throttleMs = options.throttleMs ?? DEFAULT_REPO_MAP_THROTTLE_MS;
+	const now = options.now ?? Date.now();
+	const target = join(paths.root, "map.md");
+	const rel = options.hintPath === undefined ? undefined : toRepoRelevantPath(root, options.hintPath);
+	if (options.hintPath !== undefined && rel === undefined) return undefined;
+	const cached = repoMapCache.get(target);
+	if (cached && cached.root === root) {
+		if (rel !== undefined) {
+			const file = join(root, rel);
+			if (!cached.files.has(rel)) {
+				// The tool_call hook runs before the write: a not-yet-created path is deferred to the post-write refresh.
+				if (!existsSync(file)) return undefined;
+				return writeRepoSkeleton(paths, root);
+			}
+			const content = readTextBounded(file);
+			const symbols = content === undefined ? undefined : skeletonSymbols(rel, content);
+			const previous = cached.symbols.get(rel) ?? [];
+			if (symbols === undefined || symbols.length !== previous.length || symbols.some((label, i) => label !== previous[i])) {
+				return writeRepoSkeleton(paths, root);
+			}
+		}
+		if (now - cached.builtAt < throttleMs) return undefined;
+	}
+	return writeRepoSkeleton(paths, root);
 }

@@ -2,7 +2,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/workflow/repo-map.ts";
 import * as __load1 from "../../src/workflow/worktree.ts";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -169,6 +169,73 @@ it("repo map: extracts TS/Python/Rust classes and impl methods, prefers BFS in g
 		runtime.noteSelfEdit("write", join(dir, "src/boss-direct.ts"));
 		const directMap = readFileSync(join(paths.root, "map.md"), "utf8");
 		expect(directMap.includes("bossDirect"), `map.md must be refreshed after a direct boss edit: ${directMap}`).toBeTruthy();
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("repo map: a write/edit hint refreshes only on structural or symbol changes, and throttles pure content edits", async () => {
+	const { writeRepoSkeleton, refreshRepoSkeleton, DEFAULT_REPO_MAP_THROTTLE_MS } = __load0;
+	const dir = mkdtempSync(join(tmpdir(), "steward-map-dirty-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		const core = join(dir, "src", "core.ts");
+		writeFileSync(core, "export function coreEntry() {}\n", "utf8");
+		const paths = stewardPaths(dir);
+		const target = writeRepoSkeleton(paths);
+		expect(target && existsSync(target), `the first build must write map.md: ${target}`).toBeTruthy();
+		const builtAt = Date.now();
+		const inode = () => statSync(target as string).ino;
+		let lastInode = inode();
+
+		// 1. A pure content edit inside the throttle window is a cache hit: the map file is not rewritten at all.
+		writeFileSync(core, "export function coreEntry() {}\n// a comment keeps the symbol skeleton unchanged\n", "utf8");
+		expect(refreshRepoSkeleton(paths, dir, { hintPath: core, now: builtAt + 10 }), "a content-only edit inside the window must skip the rebuild").toBeUndefined();
+		expect(inode(), "a cache hit must leave map.md untouched").toBe(lastInode);
+
+		// 2. A newly created file is structural and refreshes immediately, even inside the throttle window.
+		const added = join(dir, "src", "added.ts");
+		writeFileSync(added, "export function addedEntry() {}\n", "utf8");
+		const written = refreshRepoSkeleton(paths, dir, { hintPath: added, now: builtAt + 20 });
+		expect(written === target, "a structural change must rewrite the same map.md target").toBeTruthy();
+		expect(readFileSync(target as string, "utf8").includes("addedEntry"), "a new file must appear without waiting for the throttle").toBeTruthy();
+		expect(inode(), "a structural change must atomically rewrite map.md").not.toBe(lastInode);
+		lastInode = inode();
+
+		// 3. A changed symbol skeleton also refreshes immediately (one file is re-read, the repo is not re-listed).
+		writeFileSync(core, "export function coreEntry() {}\nexport function coreExtra() {}\n", "utf8");
+		expect(refreshRepoSkeleton(paths, dir, { hintPath: core, now: builtAt + 30 }), "a symbol-skeleton change must rebuild immediately").toBe(target);
+		expect(readFileSync(target as string, "utf8").includes("coreExtra"), "the changed symbol must land in the map").toBeTruthy();
+		expect(inode()).not.toBe(lastInode);
+		lastInode = inode();
+
+		// 4. After the throttle window even a content-only edit rebuilds, which also picks up deletions.
+		writeFileSync(core, "export function coreEntry() {}\nexport function coreExtra() {}\n// another comment\n", "utf8");
+		const expired = refreshRepoSkeleton(paths, dir, { hintPath: core, now: Date.now() + DEFAULT_REPO_MAP_THROTTLE_MS + 1 });
+		expect(expired === target, `a content edit past the throttle window must rebuild: ${String(expired)}`).toBeTruthy();
+		expect(inode()).not.toBe(lastInode);
+		lastInode = inode();
+
+		// 5. Writes outside the repo or into ignored directories cannot change the skeleton and must not rebuild.
+		expect(refreshRepoSkeleton(paths, dir, { hintPath: join(dir, ".pi", "steward", "note.ts"), now: Date.now() + 10 }), "an ignored path must not rebuild").toBeUndefined();
+		expect(refreshRepoSkeleton(paths, dir, { hintPath: join(tmpdir(), "outside-repo.ts"), now: Date.now() + 10 }), "a path outside the root must not rebuild").toBeUndefined();
+		expect(inode()).toBe(lastInode);
+
+		// 6. A deleted cached file is detected from the hint (its content is gone) and disappears from the map.
+		unlinkSync(added);
+		expect(refreshRepoSkeleton(paths, dir, { hintPath: added, now: Date.now() + 10 }), "a deleted file must rebuild immediately").toBe(target);
+		expect(!readFileSync(target as string, "utf8").includes("addedEntry"), "a deleted file must disappear from the map").toBeTruthy();
+		lastInode = inode();
+
+		// 7. The pre-write self-edit hook defers a not-yet-created file, and the post-write hook then refreshes it once.
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const pending = join(dir, "src", "later.ts");
+		runtime.noteSelfEdit("write", pending);
+		expect(inode(), "the pre-write hook must not rebuild for a file that does not exist yet").toBe(lastInode);
+		writeFileSync(pending, "export function laterEntry() {}\n", "utf8");
+		runtime.refreshRepoMap(pending);
+		expect(readFileSync(target as string, "utf8").includes("laterEntry"), "the post-write hook must pick up the new file").toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

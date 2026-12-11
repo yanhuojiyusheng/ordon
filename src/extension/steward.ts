@@ -272,6 +272,13 @@ export function toolCallArgs(record: ToolCallRecord): Record<string, unknown> | 
 	return record.input ?? record.args;
 }
 
+/** The file a `write`/`edit` call targets, read from either the tool-call input or the tool-result event payload. */
+export function toolArgsPath(args: Record<string, unknown> | undefined): string | undefined {
+	if (!args) return undefined;
+	if (typeof args.path === "string") return args.path;
+	return typeof args.file_path === "string" ? args.file_path : undefined;
+}
+
 /**
  * All subcommands of `/steward` (extracted after report M12 so unit tests can call them directly).
  *
@@ -1449,13 +1456,7 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 		if (!SELF_EDIT_TOOLS.has(name)) return undefined;
-		const fileArgs = toolCallArgs(record);
-		const path =
-			typeof fileArgs?.path === "string"
-				? fileArgs.path
-				: typeof fileArgs?.file_path === "string"
-					? fileArgs.file_path
-					: undefined;
+		const path = toolArgsPath(toolCallArgs(record));
 		// Record stray edits that happened without a confirmed plan, for the boss's run state.
 		if (runtime?.shouldWarnSelfEdit()) runtime.noteSelfEdit(name, path);
 		return undefined;
@@ -1765,7 +1766,11 @@ export default function (pi: ExtensionAPI) {
 			emitBossTrace(ctx, trace);
 		}
 		// Refresh the skeleton only after the disk write has taken effect; the write has not happened yet during `tool_call`, so it must not be refreshed there.
-		if (ui?.inMode && !event.isError && (event.toolName === "write" || event.toolName === "edit")) runtime?.refreshRepoMap();
+		// The written path is passed as a hint so plain content edits inside the throttle window skip the full rebuild.
+		if (ui?.inMode && !event.isError && (event.toolName === "write" || event.toolName === "edit")) {
+			const raw = event as { args?: unknown; input?: unknown };
+			runtime?.refreshRepoMap(toolArgsPath((raw.args ?? raw.input) as Record<string, unknown> | undefined));
+		}
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
