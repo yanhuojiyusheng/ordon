@@ -1,8 +1,8 @@
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
-import { acquireProjectLock } from "./lock.js";
-import { STEWARD_LOCK_DIR } from "./paths.js";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { acquireProjectLock, ProjectBusyError, withWorktreeLockRegistry } from "./lock.js";
+import { LEGACY_STEWARD_DIR, STEWARD_LOCK_DIR } from "./paths.js";
 
 /** Default idle threshold: a directory may be cleaned only after 30 minutes without any file change. */
 export const DEFAULT_STALE_TMP_MS = 30 * 60 * 1000;
@@ -209,13 +209,10 @@ function hasActiveStewardLock(dir: string): boolean {
 	}
 	for (const name of entries) {
 		if (!name.endsWith(".sqlite")) continue;
+		// Never treat the resident worktree registry itself as an active checkout lock.
+		if (name === "worktree-locks.sqlite") continue;
 		const lockPath = join(lockDir, name);
-		try {
-			const release = acquireProjectLock(lockPath, "exclusive");
-			release();
-		} catch {
-			return true;
-		}
+		if (isProjectLockHeld(lockPath)) return true;
 	}
 	return false;
 }
@@ -331,6 +328,15 @@ export const DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS = 60 * 60 * 1000;
 
 const PROJECT_TMP_SCAN_MAX_DEPTH = 6;
 const PROJECT_TMP_SCAN_NODE_BUDGET = 500;
+/**
+ * Resident global locks (`state.sqlite` / `worktree-locks.sqlite` / `task-history.sqlite`) guard the whole team rather than
+ * one entry, so they must never protect (or block) an unrelated temp entry.
+ */
+const RESIDENT_PROJECT_LOCKS = new Set(["state.sqlite", "worktree-locks.sqlite", "task-history.sqlite"]);
+/** Known per-resource lock name prefixes; whatever remains in front of `.sqlite` identifies the locked resource. */
+const PROJECT_LOCK_PREFIXES = ["session-", "worktree-git-", "worktree-", "notes-"] as const;
+/** Shorter identities cannot be related to an entry name without matching everything (false protection). */
+const PROJECT_LOCK_MIN_IDENTITY = 4;
 
 export interface SweepProjectTmpOptions {
 	/** Entries not changed for this many milliseconds are removed by TTL (default 24 hours). */
@@ -345,12 +351,16 @@ export interface SweepProjectTmpOptions {
 	maxDelete?: number;
 	/** Time budget in milliseconds per sweep (default 100ms). */
 	maxDurationMs?: number;
+	/** Explicit Steward lock root directory (e.g. `<projectRoot>/.pi/steward-locks`); overrides path-based detection. */
+	lockRoot?: string;
 }
 
 export interface SweepProjectTmpResult {
 	removed: string[];
 	freedBytes: number;
 	skippedActive: number;
+	/** Entries kept because a live per-resource Steward lock names them (TTL and size-eviction branches alike). */
+	skippedLocked: number;
 	skippedBudget: number;
 	errors: number;
 }
@@ -359,6 +369,122 @@ interface ProjectTmpEntryMeta {
 	path: string;
 	latestMtimeMs: number;
 	bytes: number;
+	/** Whether the entry itself is a directory (only then can it hold its own `.pi/steward-locks/*.sqlite`). */
+	isDirectory: boolean;
+}
+
+/** Identity of a per-resource lock (`worktree-<id>.sqlite` → `<id>`, `session-<key>.sqlite` → `<key>`); `undefined` for non-locks and resident global locks. */
+function projectLockIdentity(lockName: string): string | undefined {
+	if (!lockName.endsWith(".sqlite") || RESIDENT_PROJECT_LOCKS.has(lockName)) return undefined;
+	let identity = lockName.slice(0, -".sqlite".length);
+	for (const prefix of PROJECT_LOCK_PREFIXES) {
+		if (identity.startsWith(prefix)) {
+			identity = identity.slice(prefix.length);
+			break;
+		}
+	}
+	return identity.length >= PROJECT_LOCK_MIN_IDENTITY ? identity.toLowerCase() : undefined;
+}
+
+/** Whether a temp entry name identifies the same resource as a lock identity (equal or containing the lock identity). */
+function entryMatchesLockIdentity(entryName: string, identity: string): boolean {
+	const name = entryName.toLowerCase();
+	// `steward-verify-t-2026...` style names embed the task id, so containment (not only a prefix) counts as the same resource;
+	// do not match `identity.startsWith(name)`, which would shield an unrelated short entry like `work` under `worktree-workflow-...`.
+	return name.length >= PROJECT_LOCK_MIN_IDENTITY && (name === identity || name.includes(identity));
+}
+
+/** Whether a lock file is a per-worktree checkout lock serialized by `worktree-locks.sqlite`. */
+function isWorktreeLockFile(lockName: string): boolean {
+	return /^worktree-(?:git-)?.*\.sqlite$/.test(lockName) && lockName !== "worktree-locks.sqlite";
+}
+
+/** Probe a single already-existing lock file without resurrecting unlinked paths or bypassing `worktree-locks.sqlite`. */
+function probeExistingLockHeld(lockPath: string): boolean {
+	try {
+		acquireProjectLock(lockPath, "exclusive")();
+		return false;
+	} catch (error) {
+		if (error instanceof ProjectBusyError) return true;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		// Permission/IO/SQLite trouble: conservatively treat the lock as held and keep the entry.
+		return true;
+	}
+}
+
+/** Whether a live process (including another connection of this process) holds this lock file. */
+function isProjectLockHeld(lockPath: string): boolean {
+	if (!existsSync(lockPath)) return false;
+	if (isWorktreeLockFile(basename(lockPath))) {
+		// Serialize with `acquireWorktreeLock` and `removeHeldLockFile` via `worktree-locks.sqlite`, so an unlinked lock
+		// file is never reopened as 0 bytes and concurrent `shared` zero-timeout acquisitions wait for the registry mutex
+		// instead of colliding with our exclusive probe.
+		try {
+			return withWorktreeLockRegistry(lockPath, () => {
+				if (!existsSync(lockPath)) return false;
+				return probeExistingLockHeld(lockPath);
+			});
+		} catch (error) {
+			if (error instanceof ProjectBusyError) return true;
+			return true;
+		}
+	}
+	return probeExistingLockHeld(lockPath);
+}
+
+/**
+ * Derive `<projectRoot>/.pi/steward-locks` from either `.pi/steward/tmp` (3 levels up) or legacy `.steward/tmp`
+ * (2 levels up). Returns `undefined` for non-Steward directories so we never climb into a parent project's locks.
+ */
+function resolveProjectLockRoot(tmpDir: string): string | undefined {
+	const normalized = resolve(tmpDir);
+	if (basename(normalized) !== "tmp") return undefined;
+	const stewardBase = dirname(normalized);
+	const baseName = basename(stewardBase);
+	if (baseName === LEGACY_STEWARD_DIR) {
+		return join(dirname(stewardBase), STEWARD_LOCK_DIR);
+	}
+	if (baseName === "steward" && basename(dirname(stewardBase)) === ".pi") {
+		return join(dirname(dirname(stewardBase)), STEWARD_LOCK_DIR);
+	}
+	return undefined;
+}
+
+/**
+ * Collect the identities of every per-resource lock a live process holds in the project lock tree (`options.lockRoot` or
+ * derived from `.pi/steward/tmp` / legacy `.steward/tmp`, scanning `*.sqlite` at the root and up to `teams/<name>/*.sqlite`).
+ */
+function activeProjectLockIdentities(tmpDir: string, explicitLockRoot?: string): Set<string> {
+	const identities = new Set<string>();
+	const lockRoot = explicitLockRoot ? resolve(explicitLockRoot) : resolveProjectLockRoot(tmpDir);
+	if (!lockRoot) return identities;
+	const walk = (dir: string, depth: number): void => {
+		let names: string[];
+		try {
+			names = readdirSync(dir);
+		} catch {
+			return;
+		}
+		for (const name of names) {
+			const full = join(dir, name);
+			let st: ReturnType<typeof lstatSync>;
+			try {
+				st = lstatSync(full);
+			} catch {
+				continue;
+			}
+			if (st.isSymbolicLink()) continue;
+			if (st.isDirectory()) {
+				if (depth < 2) walk(full, depth + 1);
+				continue;
+			}
+			if (!st.isFile()) continue;
+			const identity = projectLockIdentity(name);
+			if (identity !== undefined && isProjectLockHeld(full)) identities.add(identity);
+		}
+	};
+	walk(lockRoot, 0);
+	return identities;
 }
 
 function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefined {
@@ -373,6 +499,7 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 			path: entryPath,
 			latestMtimeMs: rootStat.mtimeMs,
 			bytes: rootStat.isSymbolicLink() ? 0 : Math.max(0, rootStat.size),
+			isDirectory: false,
 		};
 	}
 
@@ -394,7 +521,7 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 			scanned += 1;
 			if (scanned > PROJECT_TMP_SCAN_NODE_BUDGET) {
 				// Do not dig further into a huge subtree; estimate from the latest observed mtime and the accumulated size.
-				return { path: entryPath, latestMtimeMs, bytes };
+				return { path: entryPath, latestMtimeMs, bytes, isDirectory: true };
 			}
 			const child = join(current.dir, name);
 			let st: ReturnType<typeof lstatSync>;
@@ -414,15 +541,16 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 			}
 		}
 	}
-	return { path: entryPath, latestMtimeMs, bytes };
+	return { path: entryPath, latestMtimeMs, bytes, isDirectory: true };
 }
 
 /**
  * Background sweep of the project-shared temp directory `.pi/steward/tmp/`:
  * 1. first delete first-level files/subdirectories idle beyond the TTL (default 24h, checking the latest nested mtime
- *    recursively, never deleting in-use logs by mistake);
+ *    recursively, never deleting in-use logs by mistake); an entry is never TTL-swept or size-evicted while a live
+ *    per-resource lock names it (a long-running member whose early artifacts went untouched for over 24h);
  * 2. when the remaining size is still over the cap (default 200 MiB), evict entries older than the active-protection
- *    window (default 1h) by oldest mtime;
+ *    window (default 1h) by oldest mtime; locked entries are skipped by both branches and counted into `skippedLocked`;
  * 3. `lstat` never follows symlinks, and the sweep is guarded by entry-count and 100ms time budgets.
  */
 export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptions = {}): SweepProjectTmpResult {
@@ -430,6 +558,7 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 		removed: [],
 		freedBytes: 0,
 		skippedActive: 0,
+		skippedLocked: 0,
 		skippedBudget: 0,
 		errors: 0,
 	};
@@ -459,7 +588,17 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 		return result;
 	}
 
-	const survivors: ProjectTmpEntryMeta[] = [];
+	const survivors: Array<ProjectTmpEntryMeta & { locked: boolean }> = [];
+	// Live per-resource locks are probed once per sweep (never once per entry), and resident global locks are excluded by
+	// `projectLockIdentity`, so a busy `state.sqlite` can never block cleanup of an unrelated expired entry.
+	const lockIdentities = names.length > 0 ? activeProjectLockIdentities(tmpDir, options.lockRoot) : new Set<string>();
+	/** Paths already counted into `skippedLocked` (the TTL and size-eviction branches never count the same entry twice). */
+	const lockedCounted = new Set<string>();
+	const isEntryLocked = (fullPath: string, name: string, meta: ProjectTmpEntryMeta): boolean =>
+		// Only a directory can carry its own flat `.pi/steward-locks/*.sqlite` (a file path would make that probe see
+		// ENOTDIR and report every stale file as locked).
+		(meta.isDirectory && hasActiveStewardLock(fullPath)) ||
+		[...lockIdentities].some((identity) => entryMatchesLockIdentity(name, identity));
 	const budgetHit = (): boolean =>
 		result.removed.length >= maxDelete || performance.now() - startedAt >= maxDurationMs;
 
@@ -474,7 +613,15 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 			result.errors += 1;
 			continue;
 		}
+		const locked = isEntryLocked(fullPath, name, meta);
 		if (meta.latestMtimeMs <= ttlCutoff) {
+			if (locked) {
+				// Counted once here; the size-eviction branch below only adds entries it skips on its own.
+				result.skippedLocked += 1;
+				lockedCounted.add(meta.path);
+				survivors.push({ ...meta, locked: true });
+				continue;
+			}
 			try {
 				rmSync(fullPath, { recursive: true, force: true });
 				result.removed.push(fullPath);
@@ -482,9 +629,9 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 			} catch {
 				result.errors += 1;
 			}
-		} else {
-			survivors.push(meta);
+			continue;
 		}
+		survivors.push({ ...meta, locked });
 	}
 
 	if (maxBytes > 0) {
@@ -493,6 +640,14 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 			survivors.sort((a, b) => a.latestMtimeMs - b.latestMtimeMs);
 			for (const item of survivors) {
 				if (totalBytes <= maxBytes) break;
+				// Never evict a locked entry; the capacity branch counts each one exactly once itself.
+				if (item.locked) {
+					if (!lockedCounted.has(item.path)) {
+						lockedCounted.add(item.path);
+						result.skippedLocked += 1;
+					}
+					continue;
+				}
 				if (item.latestMtimeMs > protectCutoff) {
 					result.skippedActive += 1;
 					continue;
@@ -512,14 +667,16 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 			}
 		}
 	}
+	// Only entries actually retained due to a live lock (`lockedCounted`) are reported via `skippedLocked`; fresh entries
+	// that happened to carry a lock identity still count under `skippedActive`.
 	result.skippedActive = Math.max(
 		result.skippedActive,
-		survivors.filter((item) => !result.removed.includes(item.path)).length,
+		survivors.filter((item) => !lockedCounted.has(item.path) && !result.removed.includes(item.path)).length,
 	);
 	return result;
 }
 
-/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). */
+/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). Lock protection is deliberately absent: this is the user's explicit destructive `/steward clear --tmp`, unlike the silent background sweep. */
 export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
 	const out = { removed: [] as string[], freedBytes: 0, errors: 0 };
 	let dirStat: ReturnType<typeof lstatSync>;

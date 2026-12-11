@@ -36,7 +36,7 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 /steward cost                   # open the full-screen 6-tab cost window (1 overview / 2 members / 3 tools / 4 cache / 5 ledger / 6 goal tree; Tab/1-6 switch tabs, Enter opens details, /steward cost goals --plain prints the goal tree as text)
 /steward delivery auto|steer|queue  # how member receipts are delivered: auto (default: normal completions queue, failures and blockers jump the queue), steer, queue
                                  # a bad argument only prints the current value and usage, never a half-written config
-/steward clear                  # clean only the project temp dir .pi/steward/tmp/ (never touches team data; the background sweeps it on a 24h TTL / 200 MiB cap too)
+/steward clear                  # clean only the project temp dir .pi/steward/tmp/ (never touches team data; the background sweeps it on a 24h TTL / 200 MiB cap while sparing entries with live Steward locks)
 /steward wipe [team] [--force]  # same as /steward team clear (legacy name, kept for compatibility)
 /steward reset [team] [--force] # same as /steward team clear (legacy name, kept for compatibility)
 /steward switch 1               # switch by roster index; codename or internal name works too
@@ -334,7 +334,7 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
 .pi/steward/
   config.json                     # optional: project-level shared config (global → project → team, three layers)
   active-team                     # pointer to the active team (default: default)
-  tmp/                            # project-shared temp dir (temporary logs/verification artifacts; swept in the background on a 24h TTL and 200 MiB cap, or emptied by hand with /steward clear)
+  tmp/                            # project-shared temp dir (temporary logs/verification artifacts; swept in the background on a 24h TTL and 200 MiB cap with live Steward lock protection, or emptied by hand with /steward clear)
   teams/<name>/                   # every team lives here (an unnamed default team is teams/default/)
     agents/                       # boss.md, role overrides <role>.md and per-member personas <name>.md (editable)
     board.md                      # root shared board: the boss writes it; direct reports and top-level managers read it (truncated past 800 chars)

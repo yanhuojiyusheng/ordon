@@ -36,7 +36,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 成员/3 工具/4 缓存/5 流水/6 目标树；支持 Tab/1-6 切页、Enter 看详情、/steward cost goals --plain 输出目标树纯文本）
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫）
+/steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫并跳过持有活跃 Steward 锁的条目）
 /steward wipe [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
 /steward reset [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
@@ -336,7 +336,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 .pi/steward/
   config.json                     # 可选：项目级共享配置（全局 → 项目 → 团队 三层继承）
   active-team                     # 当前激活团队指针（默认 default）
-  tmp/                            # 项目共享临时目录（临时日志/验证产物；后台按 24h TTL 与 200 MiB 上限自动清扫，也可用 /steward clear 手动清空）
+  tmp/                            # 项目共享临时目录（临时日志/验证产物；后台按 24h TTL 与 200 MiB 上限自动清扫并保护活锁条目，也可用 /steward clear 手动清空）
   teams/<name>/                   # 所有团队统一存放于此（未取名的默认团队即 teams/default/）
     agents/                       # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
     board.md                      # 根共享看板：boss 写，直属成员与一级部长看（超 800 字截断）
