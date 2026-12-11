@@ -20,13 +20,15 @@ it("settings/i18n: zh role labels differ from en and keep the legacy text verbat
 		manager: "部长 (manager)",
 		worker: "执行者 (worker)",
 		reviewer: "审查者 (reviewer)",
+		explorer: "探索者 (explorer)",
 	};
 	const expectedEn: Record<string, string> = {
 		manager: "Manager",
 		worker: "Worker",
 		reviewer: "Reviewer",
+		explorer: "Explorer",
 	};
-	for (const role of ["manager", "worker", "reviewer"] as const) {
+	for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
 		const text = ROLE_LABELS[role];
 		expect(pickLang("en", text), `${role} en`).toBe(expectedEn[role]);
 		expect(pickLang("zh", text), `${role} zh must keep the pre-migration text verbatim`).toBe(

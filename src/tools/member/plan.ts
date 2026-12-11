@@ -61,7 +61,7 @@ const multiTaskParameters = Type.Object({
 	steps: stepsArraySchema,
 });
 
-const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer"]);
+const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer", "explorer"]);
 
 type MemberPlanDetails =
 	| { status: "updated"; taskId: string; note?: string; steps: PlanStep[] }

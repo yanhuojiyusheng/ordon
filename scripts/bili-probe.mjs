@@ -70,7 +70,7 @@ async function probe(label, extension, verify) {
 
 try {
 	await probe("bili-loaded", "billion-context", async (listTools) => {
-		for (const role of ["worker", "reviewer", "manager"]) {
+		for (const role of ["worker", "reviewer", "explorer", "manager"]) {
 			const tools = await listTools(role);
 			assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
 			assert(tools.includes("wait"), role);
@@ -79,7 +79,7 @@ try {
 			const management = MANAGEMENT_TOOLS.filter((name) => tools.includes(name));
 			if (role === "manager") assert.deepEqual(management, MANAGEMENT_TOOLS, role);
 			else assert.deepEqual(management, [], `${role} must not receive management tools: ${management.join(",")}`);
-			if (role === "reviewer") assert(!tools.includes("write") && !tools.includes("edit"), role);
+			if (role === "reviewer" || role === "explorer") assert(!tools.includes("write") && !tools.includes("edit"), role);
 		}
 		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);
 	});

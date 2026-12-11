@@ -13,7 +13,7 @@
  *    and the boss-side tool is boss-only, so it skips both the direct-command gate and `authorize()` (the write path only
  *    validates name safety and task ownership); the member-side `member/note.ts` is the path that runs `authorize()`.
  *  - manager: may operate only its own department and direct sub-departments (`dept` supports creating sub-departments, transferring non-manager members, replacing sub-department managers and `dissolve` for empty shell direct sub-departments); hiring always goes into its own department; cannot fire itself.
- *  - worker / reviewer: no management actions.
+ *  - worker / reviewer / explorer: no management actions.
  *  - caller not found (already fired): deny everything, so ghost members cannot keep issuing orders.
  */
 

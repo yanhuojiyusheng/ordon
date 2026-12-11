@@ -2,7 +2,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { refused, type EmitMemberEvent } from "./request.ts";
-import { DONE_REPORT_MAX_CHARS } from "../../workflow/report.ts";
+import { DONE_REPORT_MAX_CHARS, doneReportMaxChars } from "../../workflow/report.ts";
 
 type ReportDetails =
 	| { status: "submitted"; escalate: boolean; reportKind: "progress" | "blocker" | "done"; taskId?: string }
@@ -12,7 +12,7 @@ const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
 		description:
-			"Content to report (markdown; keep a done submission within the length limit your role template states — ≤600 characters — and write only, by the role template, the conclusion, changed files/risks, verification commands and results and open assumptions; never paste raw logs, full diffs or irrelevant statistics; for progress use 1-2 sentences on the milestone)",
+			"Content to report (markdown; keep a done submission within the length limit your role template states — ≤600 characters, ≤6000 for explorer investigation reports — and write only, by the role template, the conclusion, changed files/risks, verification commands and results and open assumptions; never paste raw logs, full diffs or irrelevant statistics; for progress use 1-2 sentences on the milestone)",
 	}),
 	taskId: Type.Optional(Type.String({ description: "Related task number (from your [TASKS] status block; a done submission binds automatically when you have exactly 1 active ticket, and must be passed explicitly when you hold several parallel tickets)" })),
 	kind: Type.Enum(["progress", "blocker", "done"], {
@@ -109,9 +109,11 @@ export function createReportTool(
 				return refused('report must set kind explicitly ("done" submit for review / "progress" milestone / "blocker" blocking issue); it no longer defaults to blocker.');
 			}
 			const reportKind = rawKind;
-			if (reportKind === "done" && text.length > DONE_REPORT_MAX_CHARS) {
+			const maxChars = doneReportMaxChars(role);
+			if (reportKind === "done" && text.length > maxChars) {
+				const limitLabel = maxChars === DONE_REPORT_MAX_CHARS ? "done" : `${role ?? "done"}`;
 				return refused(
-					`report(done) body is ${text.length} characters, over the ${DONE_REPORT_MAX_CHARS}-character done limit; distil it to the fixed delivery template (conclusion, changed files/risks, verification, assumptions) and resubmit; progress/blocker reports are not capped.`,
+					`report(done) body is ${text.length} characters, over the ${maxChars}-character ${limitLabel} limit; distil it to the fixed delivery template (conclusion, changed files/risks, verification, assumptions) and resubmit; progress/blocker reports are not capped.`,
 				);
 			}
 			if (reportKind === "done" && !taskId && listOwnOpenTasks) {

@@ -179,6 +179,8 @@ export function createPalette(
 				return style("accent", { bold: true });
 			case "reviewer":
 				return style("success");
+			case "explorer":
+				return { fg: fg("mdLink") || fg("accent") || undefined };
 			default:
 				return style("text");
 		}

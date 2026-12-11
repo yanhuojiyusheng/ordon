@@ -9,12 +9,13 @@ import { readPromptTemplate } from "./template.js";
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
 /** Reserved file names under `.pi/steward/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
-const RESERVED_ROLE_PROMPT_NAMES = new Set(["boss", "manager", "worker", "reviewer"]);
+const RESERVED_ROLE_PROMPT_NAMES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
 
 /** Built-in prompts for each role (responsibility boundary, collaboration conventions and working style in one). */
 export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 	worker: readPromptTemplate("./worker.md"),
 	reviewer: readPromptTemplate("./reviewer.md"),
+	explorer: readPromptTemplate("./explorer.md"),
 	manager: readPromptTemplate("./manager.md"),
 };
 

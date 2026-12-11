@@ -4,7 +4,7 @@
 
 给 [pi](https://pi.dev) 用的多智能体协同插件：前台会话就是 boss，手下是一支跑在子进程里的团队。
 
-Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，仅空团队首批组队与超阈值扩编触发雇佣审批。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/explorer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，仅空团队首批组队与超阈值扩编触发雇佣审批。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -76,7 +76,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只放行明显只读命令（`isReadOnlyCommand()`），其余一律拦。降级是安全的，不会因为没沙箱就敞开门。
 - **必须组建团队**。花名册为空时用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，招完少于 10 人直接入册。
 - **默认委派为主，boss 可以亲自执行极简改动与全局验证**。boss 核心聚焦架构判断、拆活划界、验收把关与合并交付，实质性开发、深度调研和独立审查默认委派给团队成员；仅极简零碎改动（如 1~2 行修正）或全局把关步骤可由 boss 在已立项根任务下亲自执行（立项后不会计入 `runtime.shouldWarnSelfEdit()` 的无单自改统计）。
-- **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 输出纯文本；结单时最终 `Plan` 快照自动归档写入 `.pi/steward/reports/<taskId>.md`。
+- **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer` / `explorer`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 输出纯文本；结单时最终 `Plan` 快照自动归档写入 `.pi/steward/reports/<taskId>.md`。
 - Boss 的根任务 `Plan` 快照随 `steward-plan` 会话记录保存，重启或 `/tree` 切换对话分支时按当前分支恢复。
 
 ## 直接跟成员说话
@@ -179,9 +179,10 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 | manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓），向直属下属与子部长派活验收并向上级汇报 |
 | worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `report(kind="done")` 交卷 |
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读 + 跑测试，**没有写权限**；可随时 `report({ to: "boss" })` 越级 |
+| explorer | read/grep/find/ls/bash/codemode + get_task/plan/talk/report/wait | 只读专项调查员（禁 `write`/`edit`、禁 `bili`）；串行单任务纯净上下文（隐藏排队单），`report(done)` 放宽至 6000 字并自动结单，随后趁热缓存蒸馏项目理解（≤5000 字）并切新根分支清空上下文；若该次重置被跳过（成员离线 / rack 重启、团队暂停、本轮被中断），会在下一张新任务开始前自愈补做，续跑与返工则保留原上下文 |
 
 - **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `worktree` / `board` / `note` / `create_task` / `update_task` / `rework_task` / `finish_task` / `talk` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_task` 对 `codemode` 脚本开放。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
-- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
+- **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` / `explorer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
 
 ### 只读是约定，不是沙箱（已接受的风险）
@@ -250,7 +251,7 @@ fire({ names: ["w1", "w2"] })
 - **部门名用职能名**（如 `研发部` / `质量部` / `前端部`），禁止技术名词或代码目录（如 `core` / `cache` / `runtime`）；帮助与本文示例都按此写。
 - **按部门建制、分治阈值与跨角色记忆蒸馏**：`hire` 支持 `departments` 参数按常驻职能部门一次完成建部、任命部长与配齐组员（也支持嵌套子部门与向已有部门补员，并兼容 `members` 直属招人）；直属人数达 `directSpanRemindThreshold`（默认 7 人，可在 `/steward settings` 中调整或设为 `0` 关闭）时 `hire` 会给出建部/划分子部门提醒（纯软提醒，不硬拦）。调用 `dept` 建部、调人或换帅后，系统自动 `rebind` 受影响成员的角色与工具、刷新 `[STEWARD ACTIVE]` 编制块，并静默写入组织变更通知（不额外唤醒模型、不打断在途任务）。凡发生真实角色切换（如普通成员升任部长、原部长卸任回落为普通成员），系统自动按克隆同款逻辑对原会话执行记忆蒸馏：以只追加新根分支（`parentId: null`）清空全部旧角色对话、思考、系统注入块与执行类工具历史，仅保留去重后的只读调研与近期结论（超过可配阈值 `cloneInlineTokenLimit`，默认 `50000` tokens 时由 Pi 自动压缩），同时 100% 保留旧分支历史计费与用量账本。
 - **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
-- **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者和审查者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
+- **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和探索者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
 - 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
 - 员工提示词首行写明归属（`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
@@ -296,7 +297,7 @@ fire({ names: ["w1", "w2"] })
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
 
-成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 600 字内）交卷等待上级 `finish_task` 结单（名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` 随时越级，部门内普通 `worker` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
+成员侧另有 `report({ text, kind, taskId?, to?, severity?, reason? })`（`kind` 必填，以及全员可用的 `get_task({ taskId? })`）：带 `taskId` 时路由给派活人，不带时报给直属上级；`kind: "done"` 按角色模板精炼（控制在 600 字内）交卷等待上级 `finish_task` 结单（`explorer` 调查报告放宽至 6000 字且交卷即自动结单；名下仅 1 条活跃工单时自动绑定 `taskId`，多单并行必须显式传入），`kind: "progress"` 同步阶段里程碑（非打断投递、空闲立即唤醒），`kind: "blocker"` 高优上报问题或阻塞；`to: "boss"` 对 `reviewer` 随时越级，部门内普通 `worker` / `explorer` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级。
 
 ## 状态注入（仿 pi-goal-x）
 

@@ -29,9 +29,9 @@ const basePersonFields = {
 };
 
 const staffRoleField = Type.Optional(
-	Type.Enum(["worker", "reviewer"], {
+	Type.Enum(["worker", "reviewer", "explorer"], {
 		description:
-			"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs)",
+			"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer for isolated deep root-cause investigations that reset context cleanly between tasks",
 	}),
 );
 
@@ -55,7 +55,7 @@ const departmentSchema = Type.Object({
 				...basePersonFields,
 				role: staffRoleField,
 			}),
-			{ description: "Optional: ordinary members under this department (worker/reviewer; put the manager in the manager field)" },
+			{ description: "Optional: ordinary members under this department (worker/reviewer/explorer; put the manager in the manager field)" },
 		),
 	),
 });
@@ -63,9 +63,9 @@ const departmentSchema = Type.Object({
 const flatMemberSchema = Type.Object({
 	...basePersonFields,
 	role: Type.Optional(
-		Type.Enum(["manager", "worker", "reviewer"], {
+		Type.Enum(["manager", "worker", "reviewer", "explorer"], {
 			description:
-				"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use manager for department coordination",
+				"Defaults to worker. Use worker for writing code and changing tests; read-only review, reproduction, and independent re-checks must use reviewer (avoids tripping the write gate and empty isolation dirs); use explorer for isolated deep root-cause investigations; use manager for department coordination",
 		}),
 	),
 	department: Type.Optional(

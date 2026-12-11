@@ -4,7 +4,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { NotPromise } from "../project/lock.js";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import { validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
+import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, isSuperiorOf, locate } from "../team/authz.js";
 import { writeTextAtomic } from "../team/team.js";
@@ -461,7 +461,7 @@ export class TaskController {
 		const member = this.host.team.members[memberName];
 		if (!member || (member.generation ?? 1) !== generation) return;
 		const hasActive = this.host.usageTracker.hasActiveBuckets(memberName, generation);
-		if (hasActive && (options?.onlyIfEmpty || this.host.isWriteTask(memberName))) return;
+		if (hasActive && (options?.onlyIfEmpty || this.host.isSerialTask(memberName))) return;
 		const now = options?.now ?? Date.now();
 		const model = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model;
 		const entries: Array<{ taskId: string; meta: TaskMetricMeta }> = [];
@@ -1305,7 +1305,7 @@ export class TaskController {
 			const ledgerReady = this.refreshReworkLedger(misses);
 			if (!ledgerReady) {
 				this.dropDelivery(outcome, `Rework for task ${outcome.id} was not sent: ledger read failed (cannot confirm the task is still valid).`, misses);
-			} else if (this.host.taskQueues.has(target.name) && !this.host.isWriteTask(target.name)) {
+			} else if (this.host.taskQueues.has(target.name) && !this.host.isSerialTask(target.name)) {
 				if (this.mayDeliver(outcome, { sent: false, owner: true }, misses)) {
 					this.host.pending.set(outcome.id, outcome.plan.pending);
 					let inserted = false;
@@ -1341,7 +1341,7 @@ export class TaskController {
 								},
 								usageNow,
 							);
-							if (!this.host.isWriteTask(target.name)) {
+							if (!this.host.isSerialTask(target.name)) {
 								this.ensureActiveUsageBuckets(target.name, outcome.plan.pending.generation, usageNow);
 							}
 						} else {
@@ -1395,7 +1395,7 @@ export class TaskController {
 							},
 							usageNow,
 						);
-						if (!this.host.isWriteTask(target.name)) {
+						if (!this.host.isSerialTask(target.name)) {
 							this.ensureActiveUsageBuckets(target.name, outcome.plan.pending.generation, usageNow);
 						}
 					}
@@ -2156,7 +2156,7 @@ export class TaskController {
 				(outcome === "cancelled" ||
 					(initialRunningThisTask &&
 						(initialMemberState === "waiting" ||
-							(this.host.isWriteTask(target) && record?.reportedDone === true && initialHasNextQueued)))),
+							(this.host.isSerialTask(target) && record?.reportedDone === true && initialHasNextQueued)))),
 		);
 		if (outcome === "done" && initialRunningThisTask && !initialNeedsAbort && record?.reportedDone === true) {
 			const inFlightWrapUp = this.host.taskPromises.get(cleanId);
@@ -2221,7 +2221,7 @@ export class TaskController {
 		const needsAbort = Boolean(
 			pendingJob &&
 				(outcome === "cancelled" ||
-					(runningThisTask && (memberState === "waiting" || (this.host.isWriteTask(target) && record?.reportedDone === true && hasNextQueued)))),
+					(runningThisTask && (memberState === "waiting" || (this.host.isSerialTask(target) && record?.reportedDone === true && hasNextQueued)))),
 		);
 
 		let abortedFinishedTurn = false;
@@ -3252,8 +3252,8 @@ export class TaskController {
 
 		// First-round pre-check: only reads the on-disk ledger, constructs no pendingTask and writes nothing.
 		if (this.host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
-		const concurrentNonWrite = !this.host.isWriteTask(target) && this.host.taskQueues.has(target);
-		const initialState: TaskLifecycleState = this.host.isWriteTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
+		const concurrentNonWrite = !this.host.isSerialTask(target) && this.host.taskQueues.has(target);
+		const initialState: TaskLifecycleState = this.host.isSerialTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
 		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files, opts.readOnly);
 
 		let running: Promise<void> | undefined;
@@ -3569,7 +3569,7 @@ export class TaskController {
 		let resumed = 0;
 		for (const { taskId, ...task } of pending) {
 			if (invalid.has(taskId)) continue;
-			if (!this.host.isWriteTask(task.target)) {
+			if (!this.host.isSerialTask(task.target)) {
 				const key = `${task.target}\0${task.generation}`;
 				if (!backfillTargets.has(key)) backfillTargets.set(key, { target: task.target, generation: task.generation });
 			}
@@ -3977,7 +3977,7 @@ export class TaskController {
 						assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
 						assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
 						text: pending.text,
-						state: previous && this.host.isWriteTask(target) ? "queued" : "active",
+						state: previous && this.host.isSerialTask(target) ? "queued" : "active",
 						reportPath,
 						createdAt: Date.now(),
 						generation: pending.generation,
@@ -4265,6 +4265,10 @@ export class TaskController {
 		let refused: string | undefined;
 		let published = false;
 		let wroteMetricDone = false;
+		// An explorer ticket closes itself on delivery (its upstream receipt already said "auto-closed"): once the report is published
+		// the row leaves the ledger and is archived to task-history, instead of lingering in `pending_review` after a pause/cancel abort.
+		const explorerAutoClose = this.host.team.members[target]?.role === "explorer";
+		let autoClosedSnapshot: AssignedTaskRecord | undefined;
 		// Inside a single `state.sqlite` exclusive lock, first verify ownership and atomically publish the report (`renameSync`), then advance
 		// `tasks.json` to `pending_review` and clear `run`; metrics still stay in `afterWrite`.
 		// This way, being killed between the two steps only leaves "report present, run not cleared", which self-heals on the next start from the report's mtime.
@@ -4310,6 +4314,17 @@ export class TaskController {
 						unlinkSync(tmp);
 					} catch {}
 					return undefined;
+				}
+				if (explorerAutoClose) {
+					if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
+						rec.metricStatus = "done";
+						wroteMetricDone = true;
+					}
+					const closed = { ...rec };
+					tasks.delete(taskId);
+					markDirty();
+					autoClosedSnapshot = closed;
+					return { recSnap: closed };
 				}
 				// Only after staging succeeds is the terminal state pushed: `pending_review` (= awaiting the dispatcher's decision), with this round's own run snapshot dropped by **this round's** `run.started.at`.
 				if (rec.state !== "pending_review") {
@@ -4381,6 +4396,35 @@ export class TaskController {
 							// A failed metrics write does not block delivery settlement.
 						}
 					}
+					const closed = autoClosedSnapshot;
+					if (closed) {
+						const finishedAt = Date.now();
+						try {
+							appendTaskHistory(this.host.paths, {
+								version: 1,
+								taskId,
+								assigner: closed.assigner,
+								assignerLabel: closed.assignerLabel,
+								target,
+								targetLabel: this.host.codenameOf(target),
+								department: this.host.team.members[target]?.department ?? closed.assignerDepartment ?? "",
+								...(closed.title ? { title: closed.title } : {}),
+								...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
+								...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
+								text: closed.text,
+								outcome: "done",
+								createdAt: closed.createdAt,
+								finishedAt,
+								durationMs: Math.max(0, finishedAt - closed.createdAt),
+								closedBy: target,
+								closedByLabel: this.host.codenameOf(target),
+								reportPath,
+								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(reportPath)),
+							});
+						} catch {
+							// Best-effort history append.
+						}
+					}
 				},
 			},
 		);
@@ -4399,6 +4443,10 @@ export class TaskController {
 			this.host.onWarning(`Task ${taskId} ledger advanced to pending review, but publishing the report file failed: ${reportPath}`);
 		}
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
+		if (mutation.applied && autoClosedSnapshot) {
+			// The closed ticket disappears from the explorer's [TASKS] without a forced re-anchor (pure convergence, like a done finish).
+			void this.host.syncMemberContext(target, false).catch(() => {});
+		}
 		// The paused record is **not** dropped here: it is the only credential for "this ticket is waiting during the pause", and dropping it would make the summary falsely report
 		// "restored 0" and let the member out of the pause gate. Wrap-up is left uniformly to the next `resume`'s existing on-disk filter
 		// (report already on disk ⇒ `isTaskReportSettled` is true ⇒ it will not be scheduled again).
@@ -4477,16 +4525,27 @@ export class TaskController {
 			// Zero writes — no `pending_review` push, no `lastReportText` write, no clearing someone else's `run`; only this entry's own pending is dropped,
 			// and the caller emits one warning. Both terminal outcomes, "success" and "failure", go through this single guard.
 			const refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, startedAt);
-			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, refused };
+			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, autoClosed: false, refused };
 			const reported = rec?.reportedDone === true;
 			// When the member already submitted a real deliverable with report(done), the polite closing reply at the end of the original round must not overwrite the delivery body.
 			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : reply;
 			const metricStatus = reported ? "done" as const : outcome.status;
-			if (rec && !error) {
-				rec.state = "pending_review";
+			// Explorer tickets close themselves on delivery: a clean round, or a round whose `report(done)` was already registered
+			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
+			if (rec && input.memberRole === "explorer" && (!error || reported)) {
 				if (!reported && reply.trim()) rec.lastReportText = reply;
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
+				const closedSnapshot = { ...rec };
+				tasks.delete(taskId);
+				markDirty();
+				return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, refused: undefined };
+			}
+			if (rec && !error) {
+				if (!reported && reply.trim()) rec.lastReportText = reply;
+				if (!this.host.closing) rec.metricStatus = metricStatus;
+				clearTaskRun(rec);
+				rec.state = "pending_review";
 				markDirty();
 			} else if (rec && error) {
 				// The failure outcome also enters `pending_review` (= awaiting the dispatcher's decision), so a `rework_task` send-back for the same taskId can really rework it,
@@ -4503,7 +4562,7 @@ export class TaskController {
 				clearTaskRun(rec);
 				markDirty();
 			}
-			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, refused: undefined };
+			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, refused: undefined };
 		};
 		let reportError: string | undefined;
 		// `TaskStore.mutate` already retried synchronously once internally (~500ms by default); this is a synchronous wrap-up function and adds no more waiting.
@@ -4514,6 +4573,8 @@ export class TaskController {
 			onUnpersisted: () => {},
 			afterWrite: (res) => {
 				if (this.host.closing || res.refused !== undefined || !res.record) return;
+				// An auto-closed explorer ticket whose `report(done)` was registered is archived as delivered even when the closing turn failed afterwards.
+				const archivedAsDelivered = res.autoClosed && res.reported;
 				const body = renderReport({
 					taskId,
 					member: target,
@@ -4521,12 +4582,14 @@ export class TaskController {
 					reply: res.text,
 					// Only the confirmed official delivery body counts: `res.text` has been replaced by the last-segment body within this round, which is exactly the failure's fragmentary output.
 					delivery: res.reported ? res.record.lastReportText?.trim() || undefined : undefined,
-					error,
+					error: archivedAsDelivered ? undefined : error,
 					startedAt,
 					finishedAt,
 					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
 					selfEdits: this.host.planState.selfEditCount,
-					outcome: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
+					outcome: archivedAsDelivered
+						? { status: "done", text: res.text }
+						: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
 					cleanupWarning,
 				});
 				try {
@@ -4569,6 +4632,33 @@ export class TaskController {
 				} catch {
 					// A failed metrics write does not block receipt delivery.
 				}
+				if (res.autoClosed) {
+					try {
+						appendTaskHistory(this.host.paths, {
+							version: 1,
+							taskId,
+							assigner: res.record.assigner,
+							assignerLabel: res.record.assignerLabel,
+							target,
+							targetLabel: this.host.codenameOf(target),
+							department: this.host.team.members[target]?.department ?? res.record.assignerDepartment ?? "",
+							...(res.record.title ? { title: res.record.title } : {}),
+							...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
+							...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+							text: res.record.text,
+							outcome: "done",
+							createdAt: res.record.createdAt,
+							finishedAt,
+							durationMs: Math.max(0, finishedAt - res.record.createdAt),
+							closedBy: target,
+							closedByLabel: this.host.codenameOf(target),
+							reportPath,
+							summary: summarizeReceipt(res.text, undefined, taskId, basename(reportPath)),
+						});
+					} catch {
+						// Best-effort history append.
+					}
+				}
 			},
 		});
 		if (!mutation.applied) {
@@ -4586,7 +4676,7 @@ export class TaskController {
 			this.host.onChange();
 			return;
 		}
-		const { record: assigned, reported: alreadyReportedDone, refused } = mutation.value;
+		const { record: assigned, reported: alreadyReportedDone, autoClosed, refused } = mutation.value;
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (refused !== undefined) {
 			// In-lock verdict: this row no longer belongs to this round (finished/reassigned by another foreground, or the member's generation changed). The wrap-up writes nothing,
@@ -4641,7 +4731,8 @@ export class TaskController {
 		}
 		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
 		const routeNote = route === "boss" ? "" : `, receipt goes to you ${this.host.codenameOf(route)}: summarize and report to boss`;
-		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote})`;
+		const autoClosedTag = autoClosed ? " · investigation complete · auto-closed" : "";
+		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote}${autoClosedTag})`;
 		const isolationNote = record
 			? record.parentPath
 				? `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, department base ${record.base}); after acceptance, merge them into the department main branch with worktree({ action: "merge", taskId: "${taskId}" })`
@@ -4649,7 +4740,7 @@ export class TaskController {
 			: isolation.reason
 				? `\n\n[worktree] ${isolation.reason}`
 				: "";
-		const finishReminder = !error && !alreadyReportedDone && assigned
+		const finishReminder = !error && !alreadyReportedDone && assigned && !autoClosed
 			? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
 			: "";
 		if (!this.host.closing && !alreadyReportedDone) {
@@ -4782,6 +4873,19 @@ export class TaskController {
 			memberRole = member.role;
 			memberDepartment = member.department;
 			memberModel = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model;
+			// Explorer self-heal: a fresh (never-started, non-rework) investigation must begin on a clean root branch. The post-task
+			// reset may have been skipped (member offline / rack restarted, team paused, round aborted, member busy); retrying here is
+			// cheap because the rack skips when nothing was explored since the last seed. A resumed run (`prior`) or a rework keeps its context.
+			// Done before `beforeUsage`/`activatePrimary`, so distillation spend is never booked onto the new task.
+			if (memberRole === "explorer" && !prior && pending.reworkPrompt === undefined) {
+				await this.host.pool
+					.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS, ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
+					.catch(() => undefined);
+				if (!active()) {
+					if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
+					return;
+				}
+			}
 			beforeUsage = this.host.usageOf(target);
 			pending.metricBaseline = {
 				startedAt,
@@ -4806,7 +4910,7 @@ export class TaskController {
 				beforeUsage,
 				activatedAt,
 			);
-			if (!this.host.isWriteTask(target)) {
+			if (!this.host.isSerialTask(target)) {
 				this.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: activatedAt });
 			}
 
@@ -4981,6 +5085,20 @@ export class TaskController {
 				cleanupWarning,
 				retries,
 			});
+			// Explorer runs per-task clean context: while the prompt cache is still hot right after finishing a task,
+			// distill reusable project understanding (<= 5000 chars) and reset to a fresh root branch before the next queued task starts.
+			// Only once the ticket really left the ledger (auto-closed): a failed round awaiting rework keeps its context, and a
+			// paused team must not spend tokens on a turn that `pause` cannot interrupt.
+			if (
+				memberRole === "explorer" &&
+				!this.host.assignedTasks.has(taskId) &&
+				!this.host.stopped &&
+				!this.host.closing &&
+				!this.host.isPaused &&
+				!cancellation.signal.aborted
+			) {
+				await this.host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
+			}
 		} else if (
 			!pending.settledByFinish &&
 			cancellation.signal.aborted &&

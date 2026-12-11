@@ -55,7 +55,7 @@ const VALID_COMPRESSION_KINDS = new Set<TokenTraceCompressionKind>([
 	"bili_acp_marker",
 	"pi_compact",
 ]);
-const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer"]);
+const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer", "explorer"]);
 
 export interface TokenTraceAgent {
 	name: string;

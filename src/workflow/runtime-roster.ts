@@ -1366,7 +1366,7 @@ export class RosterController {
 					return `Rejected: direct hiring in department "${applicant.department}" cannot specify parentDepartment`;
 				}
 				if (!isStaffRole(entry.role)) {
-					return "Rejected: an incumbent manager can only hire worker or reviewer for its own department";
+					return "Rejected: an incumbent manager can only hire worker, reviewer or explorer for its own department";
 				}
 				continue;
 			}
@@ -1382,7 +1382,7 @@ export class RosterController {
 					return `Rejected: direct sub-department "${targetDept}" must have "${applicant.department}" as its parent`;
 				}
 				if (!isStaffRole(entry.role) && entry.role !== "manager") {
-					return "Rejected: sub-departments can only hire manager, worker or reviewer";
+					return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
 				}
 				continue;
 			}
@@ -1390,7 +1390,7 @@ export class RosterController {
 				return `Rejected: a sub-department "${targetDept}" created by an incumbent manager must hang under its own department "${applicant.department}"`;
 			}
 			if (!isStaffRole(entry.role) && entry.role !== "manager") {
-				return "Rejected: sub-departments can only hire manager, worker or reviewer";
+				return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
 			}
 		}
 		return undefined;

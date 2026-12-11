@@ -112,7 +112,7 @@ it("prompts: members use the unified role prompt, appending a supplement only wh
 	// The write guard and hire validation must likewise reject reserved role names and boss case variants, so shared role/boss prompts cannot be overwritten
 	const { validateHireMembers } = __load0;
 	const { writeMemberPersona } = __load1;
-	for (const reserved of ["boss", "Boss", "reviewer", "Manager", "worker"]) {
+	for (const reserved of ["boss", "Boss", "reviewer", "Manager", "worker", "explorer", "Explorer"]) {
 		let hireRejected = false;
 		try {
 			validateHireMembers(team, paths, [{ name: reserved, codename: `test-${reserved}`, role: "worker" }]);
@@ -161,15 +161,16 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 			{ name: "r1", codename: "Riley", role: "reviewer", department: "core" },
+			{ name: "e1", codename: "Echo", role: "explorer", department: "core" },
 		]);
 		const existingStaffing = buildTaskStaffingPrompt(team);
 		expect(!/\{\{[^}]+\}\}/.test(existingStaffing), "existing-team staffing assessment guidance should have no unexpanded placeholders").toBeTruthy();
 				expect(
-					existingStaffing.includes("currently has 3 members") &&
+					existingStaffing.includes("currently has 4 members") &&
 						existingStaffing.includes("Reuse idle members first"),
 					`existing-team staffing guidance should include the current state and reuse assessment: ${existingStaffing}`,
 				).toBeTruthy();
-		for (const name of ["m1", "w1", "r1"]) {
+		for (const name of ["m1", "w1", "r1", "e1"]) {
 			const prompt = rolePrompt(team, team.members[name]!, paths);
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} prompt should contain no unexpanded placeholders`).toBeTruthy();
 			expect(prompt.includes("[STEWARD ACTIVE]"), `${name} prompt should explain the dynamic [STEWARD ACTIVE] state block`).toBeTruthy();

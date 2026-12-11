@@ -240,11 +240,12 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 	const roleLine = (role) => protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
 	assert(roleLine("reviewer").includes('"bash"'), "ROLE_TOOLS.reviewer has no bash (docs say bash stays so it can run tests)");
 	assert(!roleLine("reviewer").includes('"write"') && !roleLine("reviewer").includes('"edit"'), "ROLE_TOOLS.reviewer must not include write/edit");
+	assert(roleLine("explorer").includes('"bash"') && !roleLine("explorer").includes('"write"') && !roleLine("explorer").includes('"edit"'), "ROLE_TOOLS.explorer must stay read-only with sandboxed bash (no write/edit)");
 	for (const tool of ['"write"', '"edit"', '"bash"', '"board"', '"worktree"']) {
 		assert(roleLine("manager").includes(tool), `ROLE_TOOLS.manager must include ${tool}`);
 	}
 	assert(guard.includes("MANAGER_ROOT_WRITE_BLOCK_REASON"), "worktree-guard.ts must block a manager that never entered its department worktree from touching the git root main directory");
-	for (const role of ["manager", "worker", "reviewer"]) {
+	for (const role of ["manager", "worker", "reviewer", "explorer"]) {
 		const line = roleLine(role);
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} must include get_task`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} must include plan`);
@@ -771,10 +772,11 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	const workflowReport = read("src/workflow/report.ts");
 	assert(
 		workflowReport.includes("DONE_REPORT_MAX_CHARS = 600") &&
-			memberReport.includes("DONE_REPORT_MAX_CHARS") &&
-			/text.length > DONE_REPORT_MAX_CHARS/.test(memberReport) &&
+			workflowReport.includes("EXPLORER_DONE_REPORT_MAX_CHARS = 6000") &&
+			memberReport.includes("doneReportMaxChars") &&
+			/text.length > maxChars/.test(memberReport) &&
 			read("src/prompts/reviewer.md").includes("≤600 characters hard limit"),
-		"the done budget must be enforced at runtime (workflow constant + report-tool refusal + reviewer hard-limit prompt)",
+		"the done budget must be enforced at runtime (workflow constants + report-tool refusal + reviewer hard-limit prompt)",
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget.
 	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
@@ -1010,6 +1012,7 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		["src/prompts/member.md", 4200],
 		["src/prompts/worker.md", 4200],
 		["src/prompts/reviewer.md", 4500],
+		["src/prompts/explorer.md", 3200],
 	];
 	for (const [file, maxChars] of budgets) {
 		const len = read(file).length;

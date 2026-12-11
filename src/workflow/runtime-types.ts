@@ -302,6 +302,7 @@ export interface RuntimeHost {
 	codenameOf(name: string): string;
 	usageOf(name: string): { usage: MemberUsage; cost: number };
 	isWriteTask(target: string): boolean;
+	isSerialTask(target: string): boolean;
 	isCurrentTask(task: Pick<StoredTask, "target" | "generation">): boolean;
 	hasPausedTask(target: string, tasks?: readonly StoredTask[]): boolean;
 /**

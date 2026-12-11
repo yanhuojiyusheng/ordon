@@ -508,8 +508,16 @@ function withReceiptSuffix(text: string, suffix: string, limit: number): string 
 	return `${clipText(text, budget, "").trimEnd()}${suffix}`;
 }
 
-/** Done-submission budget shared by the report tool and receipt clipping across all roles: 600 characters. */
+/** Done-submission budget shared by the report tool and receipt clipping for regular roles: 600 characters. */
 export const DONE_REPORT_MAX_CHARS = 600;
+
+/** Done-submission budget for an explorer's full investigation report (archived in full to reports/<taskId>.md while superiors receive a compact summary): 6000 characters. */
+export const EXPLORER_DONE_REPORT_MAX_CHARS = 6000;
+
+/** Role-aware done-report character cap: explorer gets 6000 for full investigation reports, every other role 600. */
+export function doneReportMaxChars(role: string | undefined): number {
+	return role === "explorer" ? EXPLORER_DONE_REPORT_MAX_CHARS : DONE_REPORT_MAX_CHARS;
+}
 
 /**
  * Extract a compact receipt summary: short replies or failure errors are returned as-is; long replies prefer structured key

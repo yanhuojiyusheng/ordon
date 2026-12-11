@@ -21,6 +21,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
+import { EXPLORER_DISTILL_PROMPT, EXPLORER_RESET_TYPE, EXPLORER_SEED_TYPE } from "../rack/rack-protocol.ts";
+import { clipText } from "./report.ts";
 
 /** Message type of the inherited-knowledge seed written into a new member's JSONL. */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
@@ -885,4 +887,145 @@ export function finalizeCloneSeedSessionFile(
 		},
 	};
 	atomicWriteLines(sessionFile, [JSON.stringify(header), JSON.stringify(seedEntry)]);
+}
+
+export const EXPLORER_SEED_HEADER = "[Project understanding carried across clean explorer sessions — verify against actual files]";
+
+export function extractExplorerMessageText(content: unknown): string {
+	if (typeof content === "string") return content.trim();
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as { type?: unknown; text?: unknown };
+		if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+			parts.push(rec.text.trim());
+		}
+	}
+	return parts.join("\n").trim();
+}
+
+export function stripExplorerSeedHeader(text: string): string {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith(EXPLORER_SEED_HEADER)) return trimmed;
+	return trimmed.slice(EXPLORER_SEED_HEADER.length).trim();
+}
+
+export interface ExplorerSessionManagerLike {
+	buildSessionContext(): { messages: unknown[] };
+	resetLeaf(): void;
+	appendCustomMessageEntry(customType: string, content: string, display: boolean, details?: Record<string, unknown>): unknown;
+	appendCustomEntry(customType: string, data?: Record<string, unknown>): unknown;
+}
+
+export interface ExplorerDistillResetInput {
+	manager: ExplorerSessionManagerLike;
+	getMessages: () => ReadonlyArray<unknown>;
+	prompt: (text: string) => Promise<void>;
+	abort: () => Promise<void>;
+	syncMessages: (messages: unknown[]) => void;
+	maxChars: number;
+	timeoutMs: number;
+	isCancelled?: () => boolean;
+	onDistillStart?: () => void;
+	onDistillEnd?: () => void;
+}
+
+export interface ExplorerDistillResetResult {
+	ok: boolean;
+	chars: number;
+	fellBack: boolean;
+	skipped?: boolean;
+	reason?: string;
+}
+
+/**
+ * Run one in-cache plain-text distillation turn on an explorer session while the prompt cache is still hot,
+ * then reset the live `SessionManager` to a fresh root branch (`parentId: null`) seeded only with the distilled
+ * reusable project understanding (<= `maxChars`). Prior branches — including every historical `usage`/`cost`
+ * entry — stay intact in the same JSONL file.
+ */
+export async function runExplorerDistillReset(input: ExplorerDistillResetInput): Promise<ExplorerDistillResetResult> {
+	const currentMessages = input.manager.buildSessionContext().messages as Array<Record<string, unknown>>;
+	let priorSeed = "";
+	let hasExploration = false;
+	for (const msg of currentMessages) {
+		if (msg.role === "custom" && msg.customType === EXPLORER_SEED_TYPE) {
+			const raw = extractExplorerMessageText(msg.content);
+			if (raw) priorSeed = stripExplorerSeedHeader(raw);
+			continue;
+		}
+		if (msg.role === "assistant" || msg.role === "toolResult" || msg.role === "user") {
+			hasExploration = true;
+		}
+	}
+	if (!hasExploration) {
+		return { ok: true, chars: priorSeed.length, fellBack: false, skipped: true };
+	}
+
+	let distilled = "";
+	let distillError: string | undefined;
+	const beforeCount = input.getMessages().length;
+	input.onDistillStart?.();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const promptRun = input.prompt(EXPLORER_DISTILL_PROMPT);
+		const timedOut = await Promise.race([
+			promptRun.then(() => false),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(true), input.timeoutMs);
+				timer.unref?.();
+			}),
+		]);
+		if (timedOut) {
+			distillError = `distillation timed out after ${Math.round(input.timeoutMs / 1000)}s`;
+			await input.abort().catch(() => {});
+			await promptRun.catch(() => {});
+		} else {
+			const added = (input.getMessages() as Array<Record<string, unknown>>).slice(beforeCount);
+			// Keep only the final assistant answer: earlier assistant messages in the same run are blocked tool-call
+			// attempts or preambles, and concatenating them would leak "I cannot call tools" chatter into the seed.
+			let finalText = "";
+			for (const msg of added) {
+				if (msg.role !== "assistant") continue;
+				const stopReason = msg.stopReason;
+				if (stopReason === "error" || stopReason === "aborted") {
+					if (typeof msg.errorMessage === "string" && msg.errorMessage.trim()) {
+						distillError = msg.errorMessage.trim();
+					}
+					continue;
+				}
+				const text = extractExplorerMessageText(msg.content);
+				if (text) finalText = text;
+			}
+			distilled = stripExplorerSeedHeader(finalText);
+		}
+	} catch (error) {
+		distillError = (error as Error).message;
+	} finally {
+		if (timer) clearTimeout(timer);
+		input.onDistillEnd?.();
+	}
+
+	if (input.isCancelled?.()) {
+		return { ok: false, chars: 0, fellBack: true, skipped: true, reason: "session stopped during distillation" };
+	}
+
+	const fellBack = !distilled;
+	const rawSeed = distilled || priorSeed;
+	const finalSeed = rawSeed ? clipText(rawSeed, input.maxChars, "\n… [truncated]") : "";
+
+	input.manager.resetLeaf();
+	if (finalSeed) {
+		input.manager.appendCustomMessageEntry(
+			EXPLORER_SEED_TYPE,
+			`${EXPLORER_SEED_HEADER}\n\n${finalSeed}`,
+			true,
+			{ explorerDistill: true, chars: finalSeed.length, fellBack },
+		);
+	} else {
+		input.manager.appendCustomEntry(EXPLORER_RESET_TYPE, { reason: distillError ?? "empty", fellBack });
+	}
+	input.syncMessages(input.manager.buildSessionContext().messages);
+	return { ok: true, chars: finalSeed.length, fellBack, ...(distillError ? { reason: distillError } : {}) };
 }

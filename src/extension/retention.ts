@@ -563,6 +563,24 @@ export class LiveContext {
 		return messages;
 	}
 
+	/**
+	 * Replay the currently retained `[STEWARD ACTIVE]` block verbatim at its frozen `anchorIndex` without
+	 * checking scope drift, `pendingReanchor`, or lazy-dirty turn counters. Used during internal in-cache
+	 * explorer distillation so concurrent `syncMemberContext` / board updates never pierce the hot prefix cache.
+	 * Returns `null` when no compatible retained anchor exists.
+	 */
+	replayFrozen<T>(sessionKey: string, base: readonly T[]): Array<T | LiveMessage> | null {
+		const session = this.sessions.get(sessionKey);
+		const retained = session?.retained;
+		if (!session || !retained) return null;
+		if (retained.anchorIndex > base.length) return null;
+		if (retained.anchorIndex > 0 && splitsToolBatch(base[retained.anchorIndex])) return null;
+		session.lastReanchored = false;
+		const messages: Array<T | LiveMessage> = [...base];
+		messages.splice(retained.anchorIndex, 0, makeLiveMessage(retained.state));
+		return messages;
+	}
+
 	/** Mark the next `apply()` to re-anchor immediately (for external user CLI state changes; keeps the `didReanchor` telemetry semantics). */
 	requestReanchor(sessionKey?: string): void {
 		if (sessionKey === undefined) {

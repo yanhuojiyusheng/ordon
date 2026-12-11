@@ -292,7 +292,7 @@ export function bossVisibleMembers(team: Team): LeaderVisibility {
 	return { direct, secondTier, allVisible };
 }
 
-const ROLE_COUNT_ORDER = ["worker", "reviewer", "manager"];
+const ROLE_COUNT_ORDER = ["worker", "reviewer", "explorer", "manager"];
 
 function activeDepartmentLead(team: Team, deptName: string): Member | undefined {
 	const dept = departmentBy(team, deptName);
@@ -780,10 +780,19 @@ function formatMemberTasks(
  * Builds the `[STEWARD ACTIVE]` dynamic status block for a non-boss member (pure `[SECTION]` + a Current/Next cursor).
  */
 export function buildMemberState(input: MemberInjectInput): StewardState {
-	const { member, team, tasks } = input;
+	const { member, team } = input;
 	const dept = (member.department ?? "").trim();
 	const tasksFault = input.tasksReadFault === true;
 	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	// Explorer keeps a single-task clean context: hide queued backlog and review rows so only the current active investigation
+	// enters [TASKS], [NOTES], and scope (queuing future investigations never disturbs explorer's active prompt cache).
+	const tasks = member.role === "explorer"
+		? (() => {
+			const activeOnly = input.tasks.filter((t) => t.state === "active");
+			if (activeOnly.length > 0) return [activeOnly[0]!];
+			return tasksFault && input.tasks.length > 0 ? [input.tasks[0]!] : [];
+		})()
+		: input.tasks;
 	const staleSnapshot = tasksFault && tasks.length > 0;
 	const activeCount = tasks.filter((t) => t.state === "active").length;
 	const queuedCount = tasks.filter((t) => t.state === "queued").length;

@@ -44,8 +44,8 @@ import {
 } from "../team/types.js";
 import { withDialogGuard } from "./dialog.js";
 
-const ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer"];
-const NON_MANAGER_ROLES: readonly Exclude<MemberRole, "manager">[] = ["worker", "reviewer"];
+const ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
+const NON_MANAGER_ROLES: readonly Exclude<MemberRole, "manager">[] = ["worker", "reviewer", "explorer"];
 const CLEAR_VALUE = "__clear__";
 const LEVEL_KEY_RE = /^[1-9]\d*$/;
 const BRACKETED_PASTE_START = "\x1b[200~";
@@ -81,6 +81,7 @@ export const ROLE_LABELS: Record<MemberRole, BilingualText> = {
 	manager: { en: "Manager", zh: "部长 (manager)" },
 	worker: { en: "Worker", zh: "执行者 (worker)" },
 	reviewer: { en: "Reviewer", zh: "审查者 (reviewer)" },
+	explorer: { en: "Explorer", zh: "探索者 (explorer)" },
 };
 
 export function languageDisplayLabel(lang: StewardLanguage): string {
@@ -1055,7 +1056,7 @@ class SearchableSelectSubmenu extends Container {
 	}
 }
 
-/** Role and per-level manager model submenu: shows each department level of `1..maxDepartmentDepth` plus worker/reviewer. */
+/** Role and per-level manager model submenu: shows each department level of `1..maxDepartmentDepth` plus worker/reviewer/explorer. */
 class RoleModelsSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
@@ -1524,8 +1525,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "Role & Manager Models", zh: "角色与分级部长模型" }),
 				description:
 					pickLang(lang, {
-						en: "Configure per-level Manager models (L1..Ln inherit direct leader) and Worker / Reviewer models",
-						zh: "按部门层级单独配置各级部长模型（默认继承直属上级）及 worker / reviewer 默认模型",
+						en: "Configure per-level Manager models (L1..Ln inherit direct leader) and Worker / Reviewer / Explorer models",
+						zh: "按部门层级单独配置各级部长模型（默认继承直属上级）及 worker / reviewer / explorer 默认模型",
 					}),
 				currentValue: summarizeModelOverrides(cfg, lang),
 				submenu: (_cur, done) =>
@@ -1548,8 +1549,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "Role & Manager Thinking", zh: "角色与分级部长思考强度" }),
 				description:
 					pickLang(lang, {
-						en: "Configure per-level Manager thinking (L1..Ln inherit direct leader) and Worker / Reviewer thinking",
-						zh: "按部门层级单独配置各级部长思考强度（默认继承直属上级）及 worker / reviewer 思考强度",
+						en: "Configure per-level Manager thinking (L1..Ln inherit direct leader) and Worker / Reviewer / Explorer thinking",
+						zh: "按部门层级单独配置各级部长思考强度（默认继承直属上级）及 worker / reviewer / explorer 思考强度",
 					}),
 				currentValue: summarizeThinkingOverrides(cfg, lang),
 				submenu: (_cur, done) =>

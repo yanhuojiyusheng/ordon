@@ -2076,6 +2076,51 @@ export class RackPool implements Host {
 		await rack.send({ type: "say", name, text }, 30_000);
 	}
 
+	/**
+	 * Run an in-cache project-understanding distillation turn on an explorer session right after a task completes,
+	 * then reset the session to a fresh root branch (`parentId: null`) containing only the distilled seed while
+	 * preserving all historical billing entries on disk.
+	 *
+	 * `ensure: true` is the pre-task self-heal path: it brings the member online first (a restarted rack restores the
+	 * old branch from JSONL) and lets the rack wait up to `waitIdleMs` for an in-progress turn, so a reset that was
+	 * skipped after the previous task (offline, paused, aborted, busy) still happens before the next task starts.
+	 * The rack skips cheaply when nothing was explored since the last seed.
+	 */
+	async resetExplorerContext(
+		name: string,
+		options?: { maxChars?: number; timeoutMs?: number; ensure?: boolean; waitIdleMs?: number; signal?: AbortSignal },
+	): Promise<{ ok: boolean; chars?: number; fellBack?: boolean; skipped?: boolean; reason?: string }> {
+		let rack: RackProcess | undefined;
+		if (options?.ensure) {
+			rack = await this.ensureMember(name, options.signal);
+		} else {
+			const rackName = this.memberRack.get(name);
+			rack = rackName ? this.racks.get(rackName) : undefined;
+		}
+		if (!rack?.hasMember(name)) return { ok: false, skipped: true, reason: "session not online" };
+		const timeoutMs = options?.timeoutMs ?? 60_000;
+		const waitIdleMs = Math.max(0, options?.waitIdleMs ?? 0);
+		const res = await rack.sendIfUp(
+			{
+				type: "reset-explorer-context",
+				name,
+				...(options?.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
+				timeoutMs,
+				...(waitIdleMs > 0 ? { waitIdleMs } : {}),
+			},
+			timeoutMs + waitIdleMs + 15_000,
+		);
+		// `dispatch` resolves with the reply payload itself (like `compact`), not a `{ data }` envelope.
+		const data = res as { ok?: boolean; chars?: number; fellBack?: boolean; skipped?: boolean; reason?: string } | undefined;
+		return {
+			ok: data?.ok === true,
+			...(typeof data?.chars === "number" ? { chars: data.chars } : {}),
+			...(data?.fellBack !== undefined ? { fellBack: data.fellBack } : {}),
+			...(data?.skipped !== undefined ? { skipped: data.skipped } : {}),
+			...(data?.reason ? { reason: data.reason } : {}),
+		};
+	}
+
 	private async sendPrompt(
 		name: string,
 		text: string,

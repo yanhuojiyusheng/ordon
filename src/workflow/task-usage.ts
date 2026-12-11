@@ -198,7 +198,7 @@ export function aggregatePreCrashTraceUsage(
 	};
 }
 
-const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer"]);
+const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer", "explorer"]);
 
 function sanitizeUsageSnapshot(raw: unknown): UsageSnapshot {
 	const rec = raw && typeof raw === "object" ? (raw as { usage?: Partial<MemberUsage>; cost?: unknown }) : {};

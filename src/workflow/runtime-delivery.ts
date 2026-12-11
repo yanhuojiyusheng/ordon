@@ -1,4 +1,6 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
@@ -10,7 +12,8 @@ import { departmentOfVacated, loadHandover } from "./handover.js";
 import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
-import { clipText } from "./report.js";
+import { clipText, renderReport, summarizeReceipt } from "./report.js";
+import { appendTaskHistory } from "./task-history.js";
 import {
 	messageFrom,
 	type BoardEvent,
@@ -693,7 +696,7 @@ export class DeliveryController {
 		const roleCanAlwaysEscalate = sender.role === "reviewer";
 		const workerCriticalEscalate =
 			event.escalate &&
-			sender.role === "worker" &&
+			(sender.role === "worker" || sender.role === "explorer") &&
 			event.severity === "critical" &&
 			Boolean(event.reason?.trim());
 		const subManagerCriticalEscalate =
@@ -724,20 +727,97 @@ export class DeliveryController {
 		let registeredRecord: { assigner: string; assignerDepartment?: string } | undefined;
 		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
+		const isExplorerDone = isDone && sender.role === "explorer";
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
 		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
 			const doneTaskId = event.taskId;
+			const standaloneExplorerAutoClose = isExplorerDone && !this.host.pending.has(doneTaskId);
+			let closedExplorerSnapshot: {
+				assigner: string;
+				assignerLabel: string;
+				assignerDepartment?: string;
+				title?: string;
+				parentTaskId?: string;
+				rootTaskId?: string;
+				text: string;
+				createdAt: number;
+			} | undefined;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
 				// no-op (row gone from disk / target mismatch): nothing was written, so it must never count as "registered".
 				if (!rec || rec.target !== sender.name) return { registered: false };
-				rec.state = "pending_review";
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
+				if (standaloneExplorerAutoClose) {
+					closedExplorerSnapshot = {
+						assigner: rec.assigner,
+						assignerLabel: rec.assignerLabel,
+						assignerDepartment: rec.assignerDepartment,
+						title: rec.title,
+						parentTaskId: rec.parentTaskId,
+						rootTaskId: rec.rootTaskId,
+						text: rec.text,
+						createdAt: rec.createdAt,
+					};
+					tasks.delete(doneTaskId);
+				} else {
+					rec.state = "pending_review";
+				}
 				markDirty();
 				// Pass the in-lock snapshot: another front end may have changed assigner/reassigned the task inside the lock, so the pre-reload `routeTask` cannot be reused.
 				return { registered: true, record: { assigner: rec.assigner, assignerDepartment: rec.assignerDepartment } };
+			}, {
+				afterWrite: (res) => {
+					if (!standaloneExplorerAutoClose || !res.registered || !closedExplorerSnapshot || this.host.closing) return;
+					const now = Date.now();
+					const reportPath = reportFile(this.host.paths, doneTaskId);
+					const reportBody = renderReport({
+						taskId: doneTaskId,
+						member: sender.name,
+						task: closedExplorerSnapshot.text,
+						reply: event.text,
+						delivery: event.text,
+						startedAt: closedExplorerSnapshot.createdAt,
+						finishedAt: now,
+						sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name),
+						selfEdits: this.host.planState.selfEditCount,
+						outcome: { status: "done", text: event.text },
+					});
+					try {
+						mkdirSync(this.host.paths.reports, { recursive: true });
+						const tmp = `${reportPath}.${process.pid}.tmp`;
+						writeFileSync(tmp, reportBody, "utf8");
+						renameSync(tmp, reportPath);
+					} catch {
+						// Report file write failure must not block archiving or delivery.
+					}
+					try {
+						appendTaskHistory(this.host.paths, {
+							version: 1,
+							taskId: doneTaskId,
+							assigner: closedExplorerSnapshot.assigner,
+							assignerLabel: closedExplorerSnapshot.assignerLabel,
+							target: sender.name,
+							targetLabel: from,
+							department: sender.department ?? closedExplorerSnapshot.assignerDepartment ?? "",
+							...(closedExplorerSnapshot.title ? { title: closedExplorerSnapshot.title } : {}),
+							...(closedExplorerSnapshot.parentTaskId ? { parentTaskId: closedExplorerSnapshot.parentTaskId } : {}),
+							...(closedExplorerSnapshot.rootTaskId ? { rootTaskId: closedExplorerSnapshot.rootTaskId } : {}),
+							text: closedExplorerSnapshot.text,
+							outcome: "done",
+							createdAt: closedExplorerSnapshot.createdAt,
+							finishedAt: now,
+							durationMs: Math.max(0, now - closedExplorerSnapshot.createdAt),
+							closedBy: sender.name,
+							closedByLabel: from,
+							reportPath,
+							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
+						});
+					} catch {
+						// Best-effort history append.
+					}
+				},
 			});
 			if (!mutation.applied) {
 				// Ledger not persisted: the body is still delivered (delivery must not be swallowed), but "pending review" must not be claimed —
@@ -835,7 +915,11 @@ export class DeliveryController {
 		}
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
-		const doneHint = settled
+		const explorerReportFile = isExplorerDone && event.taskId ? `${event.taskId}.md` : "";
+		const deliveredBody = explorerReportFile
+			? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
+			: event.text;
+		const doneHint = settled && !isExplorerDone
 			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
 
@@ -849,20 +933,22 @@ export class DeliveryController {
 				messageKind: escalate ? "escalate" : "report",
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				department: dept || undefined,
-				summary: event.text,
+				summary: deliveredBody,
 			});
 			const criticalNote = criticalEscalate ? ` · critical escalation reason: ${event.reason!.trim()}` : "";
 			const header = isDone
 				? unregistered
 					? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled${criticalNote})`
-					: `[report/done from ${from}]${taskTag} (submitted for acceptance to boss${criticalNote})`
+					: isExplorerDone
+						? `[report/done from ${from}]${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
+						: `[report/done from ${from}]${taskTag} (submitted for acceptance to boss${criticalNote})`
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "escalated stage progress" : "stage progress"} · still running${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "critical escalation" : "reported to boss"}${criticalNote})`;
 			if (!isProgress && !isDone) {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
-			this.announceToBoss(`${header}\n${event.text}${doneHint}${unregisteredNote}`, urgent, {
+			this.announceToBoss(`${header}\n${deliveredBody}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 				settlesTask: settled,
@@ -875,7 +961,7 @@ export class DeliveryController {
 				const mgrName = upOf(this.host.team, sender);
 				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
 				if (mgr && !this.host.pausedTarget(mgr.name)) {
-					const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${event.reason!.trim()})\n${event.text}`;
+					const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${event.reason!.trim()})\n${deliveredBody}`;
 					void this.host.pool.insert(mgr.name, ccText).catch(() => {});
 				}
 			}
@@ -898,17 +984,19 @@ export class DeliveryController {
 			messageKind: "report",
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			department: targetDept || undefined,
-			summary: event.text,
+			summary: deliveredBody,
 		});
 		const recipientLabel = recipient?.codename ?? (targetDept ? `the department head of "${targetDept}"` : "boss");
 		const header = isDone
 			? unregistered
 				? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled)`
-				: `[report/done from ${from}]${taskTag} (submitted for acceptance to ${recipientLabel})`
+				: isExplorerDone
+					? `[report/done from ${from}]${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
+					: `[report/done from ${from}]${taskTag} (submitted for acceptance to ${recipientLabel})`
 			: isProgress
 				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
-		const fullText = `${header}\n${event.text}${doneHint}${unregisteredNote}`;
+		const fullText = `${header}\n${deliveredBody}${doneHint}${unregisteredNote}`;
 		const item = {
 			kind: "report" as const,
 			from,

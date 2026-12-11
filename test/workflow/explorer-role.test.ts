@@ -1,0 +1,720 @@
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { expect, it } from "vitest";
+import { LiveContext } from "../../src/extension/retention.ts";
+import { reportFile, sessionFile, stewardPaths } from "../../src/project/paths.ts";
+import { ROLE_PREAMBLES } from "../../src/rack/member-cwd.ts";
+import { summarizeSessionUsage } from "../../src/rack/model-cost.ts";
+import {
+	EXPLORER_DISTILL_PROMPT,
+	EXPLORER_SEED_MAX_CHARS,
+	EXPLORER_SEED_TYPE,
+	ROLE_TOOLS,
+	toolsForRole,
+} from "../../src/rack/rack-protocol.ts";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import type { Team } from "../../src/team/types.ts";
+import {
+	EXPLORER_SEED_HEADER,
+	runExplorerDistillReset,
+} from "../../src/workflow/clone-seed.ts";
+import { buildMemberState } from "../../src/workflow/inject.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { loadWorktrees } from "../../src/workflow/worktree.ts";
+import { freshProject } from "../helpers/fixture.ts";
+import { deferred, drainPending, initGitRepo, rtOf } from "./_task-model-fixture.ts";
+
+it("explorer/inject: shows only the single active task and hides queued backlog + queued-task notes without changing scope", () => {
+	const team: Team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [],
+		members: {
+			e1: { name: "e1", codename: "Echo", role: "explorer", department: "", hiredAt: "", sessionFile: "", generation: 1 },
+			w1: { name: "w1", codename: "Ash", role: "worker", department: "", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const activeTask = {
+		taskId: "t-exp-1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "investigate root cause A",
+		state: "active" as const,
+		notes: ["focus on lock ordering"],
+	};
+	const queuedTask1 = {
+		taskId: "t-exp-2",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "investigate root cause B",
+		state: "queued" as const,
+		notes: ["secret future note"],
+	};
+	const queuedTask2 = {
+		taskId: "t-exp-3",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "investigate root cause C",
+		state: "queued" as const,
+	};
+	const projectNotes = "1. repo uses vitest";
+
+	const oneTask = buildMemberState({
+		member: team.members["e1"]!,
+		team,
+		statuses: [],
+		tasks: [activeTask],
+		notes: projectNotes,
+	});
+	const withQueued = buildMemberState({
+		member: team.members["e1"]!,
+		team,
+		statuses: [],
+		tasks: [activeTask, queuedTask1, queuedTask2],
+		notes: projectNotes,
+	});
+
+	expect(withQueued.state).toContain("Current: t-exp-1");
+	expect(withQueued.state).not.toContain("t-exp-2");
+	expect(withQueued.state).not.toContain("t-exp-3");
+	expect(withQueued.state).not.toContain("Next:");
+	expect(withQueued.state).toContain("focus on lock ordering");
+	expect(withQueued.state).toContain("repo uses vitest");
+	expect(withQueued.state).not.toContain("secret future note");
+	expect(withQueued.state, "queuing additional explorer tasks must not mutate the active explorer state block").toBe(oneTask.state);
+	expect(withQueued.scope, "queuing additional explorer tasks must not change explorer scope (preserves prompt cache)").toBe(oneTask.scope);
+
+	// Worker keeps seeing its queued tasks normally.
+	const workerBlock = buildMemberState({
+		member: team.members["w1"]!,
+		team,
+		statuses: [],
+		tasks: [activeTask, queuedTask1],
+	});
+	expect(workerBlock.state).toContain("Next:");
+	expect(workerBlock.state).toContain("t-exp-2");
+});
+
+it("explorer/runtime: serial queue, never creates worktrees, auto-closes on done, resets context before next task, and unblocks boss root closure", async () => {
+	const dir = initGitRepo("steward-explorer-rt-");
+	const bossReceipts: Array<{ text: string; delivery?: string }> = [];
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = rtOf(
+			new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-explorer-rt",
+				deliverToBoss: (text, delivery) => {
+					bossReceipts.push({ text, delivery });
+				},
+			}),
+		);
+
+		const order: string[] = [];
+		const resetCalls: Array<{ name: string; maxChars?: number }> = [];
+		const preResetCalls: Array<{ name: string; waitIdleMs?: number }> = [];
+		const gate1 = deferred<void>();
+		const gate2 = deferred<void>();
+		const seenTaskIds: string[] = [];
+
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async (name, options) => {
+			if (options?.ensure) {
+				// Pre-task self-heal call (nothing explored since the last seed in this fixture).
+				order.push(`pre-reset:${name}`);
+				preResetCalls.push({ name, waitIdleMs: options.waitIdleMs });
+				return { ok: true, chars: 0, fellBack: false, skipped: true };
+			}
+			order.push(`reset:${name}`);
+			resetCalls.push({ name, maxChars: options?.maxChars });
+			return { ok: true, chars: 120, fellBack: false };
+		};
+		rt.pool.runTask = async (_name, promptText) => {
+			const id = promptText.match(/\b(t-[a-z0-9-]+)\b/i)?.[1] ?? "unknown";
+			seenTaskIds.push(id);
+			order.push(`run-start:${id}`);
+			if (seenTaskIds.length === 1) {
+				await gate1.promise;
+				order.push(`run-end:${id}`);
+				return {
+					status: "done",
+					text: `Conclusion: Root cause A isolated (${"a".repeat(2500)}).\nFiles: src/a.ts:10\nVerification: read src/a.ts`,
+				};
+			}
+			await gate2.promise;
+			order.push(`run-end:${id}`);
+			return {
+				status: "done",
+				text: "Conclusion: Root cause B isolated.\nFiles: src/b.ts:20\nVerification: read src/b.ts",
+			};
+		};
+		rt.start();
+
+		const rootTask = await rt.createTask("boss", "Investigate A and B");
+		expect(rootTask.taskId).toBeTruthy();
+
+		// Dispatch two tasks to explorer, even passing isolate: true — must stay serial and never create a worktree.
+		const d1 = await rt.createTask("e1", "Investigate A", "boss", undefined, { isolate: true });
+		expect(d1.taskId).toBeTruthy();
+		const d2 = await rt.createTask("e1", "Investigate B", "boss", undefined, { isolate: true });
+		expect(d2.taskId).toBeTruthy();
+		const taskId1 = d1.taskId!;
+		const taskId2 = d2.taskId!;
+
+		// Wait a tick for task 1 to start running; task 2 must still be queued (serial, not concurrent).
+		await new Promise((r) => setTimeout(r, 30));
+		expect(seenTaskIds).toEqual([taskId1]);
+		expect(rt.concurrentTasks.has("e1")).toBe(false);
+		expect(loadWorktrees(dir).length, "explorer must never allocate an isolated worktree").toBe(0);
+
+		const ledgerDuring1 = readTaskLedger(paths);
+		expect(ledgerDuring1.get(taskId1)?.state).toBe("active");
+		expect(ledgerDuring1.get(taskId2)?.state).toBe("queued");
+
+		// Complete task 1 -> must auto-close, write full 2500+ char report, append task-history, reset explorer context, THEN start task 2.
+		gate1.resolve();
+		for (let i = 0; i < 40 && seenTaskIds.length < 2; i += 1) {
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		expect(seenTaskIds).toEqual([taskId1, taskId2]);
+		expect(order).toEqual([
+			"pre-reset:e1",
+			`run-start:${taskId1}`,
+			`run-end:${taskId1}`,
+			"reset:e1",
+			"pre-reset:e1",
+			`run-start:${taskId2}`,
+		]);
+		expect(resetCalls).toEqual([{ name: "e1", maxChars: EXPLORER_SEED_MAX_CHARS }]);
+		expect(preResetCalls.every((call) => call.name === "e1" && (call.waitIdleMs ?? 0) > 0), "every fresh explorer task self-heals its context first").toBe(true);
+
+		// Task 1 must be gone from live tasks.json (auto-closed, no pending_review) and archived in task-history.jsonl + reports/<id>.md.
+		const ledgerAfter1 = readTaskLedger(paths);
+		expect(ledgerAfter1.get(taskId1)).toBeUndefined();
+		const report1Path = reportFile(paths, taskId1);
+		expect(existsSync(report1Path)).toBe(true);
+		expect(readFileSync(report1Path, "utf8")).toContain("a".repeat(2500));
+
+		const history1 = readTaskHistory(paths).find((h) => h.taskId === taskId1);
+		expect(history1?.outcome).toBe("done");
+		expect(history1?.reportPath).toBe(report1Path);
+
+		const receipt1 = bossReceipts.find((r) => r.text.includes(taskId1));
+		expect(receipt1?.text).toContain("investigation complete · auto-closed");
+		expect(receipt1?.text).not.toContain("finish_task");
+
+		// Complete task 2 -> auto-closes and resets context again.
+		gate2.resolve();
+		await drainPending(rt);
+		expect(resetCalls.length).toBe(2);
+		expect([...readTaskLedger(paths).values()].filter((t) => t.target === "e1")).toEqual([]);
+
+		// Boss can immediately close root task without calling finish_task on any explorer task.
+		const finishRoot = await rt.finishTask("boss", rootTask.taskId!, { outcome: "done" });
+		expect(finishRoot.ok, `boss root closure must succeed without manual finish_task on explorer tasks: ${JSON.stringify(finishRoot)}`).toBe(true);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explorer/runtime: failed explorer task stays pending_review, keeps its context, and a rework continues without a pre-task reset", async () => {
+	const dir = initGitRepo("steward-explorer-fail-");
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-fail", deliverToBoss: () => {} }));
+		const order: string[] = [];
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async (_name, options) => {
+			order.push(options?.ensure ? "pre-reset" : "reset");
+			return { ok: true, chars: 0, fellBack: false };
+		};
+		let runs = 0;
+		rt.pool.runTask = async () => {
+			runs += 1;
+			order.push(`run-${runs}`);
+			return runs === 1
+				? { status: "failed", text: "", error: "provider 503" }
+				: { status: "done", text: "Conclusion: crash in src/c.ts:3" };
+		};
+		rt.start();
+
+		const d = await rt.createTask("e1", "Investigate crash", "boss");
+		expect(d.taskId).toBeTruthy();
+		await drainPending(rt);
+
+		expect(order, "a failed explorer task must not wipe context after the round").toEqual(["pre-reset", "run-1"]);
+		const row = readTaskLedger(paths).get(d.taskId!);
+		expect(row?.state).toBe("pending_review");
+
+		// Rework continues the same investigation: its context must survive (no pre-task reset), then it auto-closes and resets.
+		const rework = await rt.reworkTask("boss", d.taskId!, "retry and dig into src/c.ts");
+		expect(rework.ok, JSON.stringify(rework)).toBe(true);
+		await drainPending(rt);
+		expect(order).toEqual(["pre-reset", "run-1", "run-2", "reset"]);
+		expect(readTaskLedger(paths).get(d.taskId!)).toBeUndefined();
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explorer/runtime: a paused team skips the post-task distillation (pause cannot interrupt it)", async () => {
+	const dir = initGitRepo("steward-explorer-paused-");
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-paused", deliverToBoss: () => {} }));
+		const order: string[] = [];
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async (_name, options) => {
+			order.push(options?.ensure ? "pre-reset" : "reset");
+			return { ok: true, chars: 0, fellBack: false };
+		};
+		const pausedFlag = rt as unknown as { paused: boolean };
+		rt.pool.runTask = async () => {
+			order.push("run");
+			// The user pauses the team right as the investigation finishes.
+			pausedFlag.paused = true;
+			return { status: "done", text: "Conclusion: done" };
+		};
+		rt.start();
+
+		const d = await rt.createTask("e1", "Investigate pause", "boss");
+		await drainPending(rt);
+		expect(readTaskLedger(paths).get(d.taskId!), "the ticket still auto-closes").toBeUndefined();
+		expect(order, "no distillation while paused; the next fresh task self-heals instead").toEqual(["pre-reset", "run"]);
+		pausedFlag.paused = false;
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explorer/runtime: a queued ticket already delivered via report(done) before dequeue auto-closes instead of lingering in pending_review", async () => {
+	const dir = initGitRepo("steward-explorer-delivered-early-");
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-early", idleCoalesceMs: 0, deliverToBoss: () => {} }));
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false });
+		const sender = team.members["e1"]!;
+		const ran: string[] = [];
+		let secondId = "";
+		const gate = deferred<void>();
+		rt.pool.runTask = async (_name, promptText) => {
+			const id = promptText.match(/\b(t-[a-z0-9-]+)\b/i)?.[1] ?? "unknown";
+			ran.push(id);
+			await gate.promise;
+			// While working on the first ticket the explorer also answers the queued second one.
+			(rt.delivery as unknown as { deliverReport: (m: typeof sender, e: unknown) => void }).deliverReport(sender, {
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: secondId,
+				text: "Conclusion: second question answered (src/s.ts:2)",
+			});
+			return { status: "done", text: "Conclusion: first question answered" };
+		};
+		rt.start();
+
+		const d1 = await rt.createTask("e1", "Question one", "boss");
+		const d2 = await rt.createTask("e1", "Question two", "boss");
+		secondId = d2.taskId!;
+		gate.resolve();
+		await drainPending(rt);
+
+		expect(ran, "the already-delivered queued ticket is never re-run").toEqual([d1.taskId]);
+		expect(readTaskLedger(paths).get(secondId), "the delivered queued ticket must auto-close").toBeUndefined();
+		expect(readTaskHistory(paths).find((h) => h.taskId === secondId)?.outcome).toBe("done");
+		expect(readFileSync(reportFile(paths, secondId), "utf8")).toContain("second question answered");
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explorer/runtime: a registered report(done) followed by a failed closing turn still auto-closes (receipt already said so) and resets context", async () => {
+	const dir = initGitRepo("steward-explorer-done-then-fail-");
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const bossReceipts: string[] = [];
+		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-done-fail", idleCoalesceMs: 0, deliverToBoss: (text) => { bossReceipts.push(text); } }));
+		let resetCount = 0;
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async (_name, options) => {
+			if (!options?.ensure) resetCount += 1;
+			return { ok: true, chars: 10, fellBack: false };
+		};
+		const sender = team.members["e1"]!;
+		rt.pool.runTask = async (_name, promptText) => {
+			const id = promptText.match(/\b(t-[a-z0-9-]+)\b/i)?.[1] ?? "unknown";
+			(rt.delivery as unknown as { deliverReport: (m: typeof sender, e: unknown) => void }).deliverReport(sender, {
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: id,
+				text: "Conclusion: race in src/q.ts:7\nVerification: traced",
+			});
+			return { status: "failed", text: "", error: "provider 503 on closing turn" };
+		};
+		rt.start();
+
+		const d = await rt.createTask("e1", "Investigate queue race", "boss");
+		expect(d.taskId).toBeTruthy();
+		await drainPending(rt);
+
+		expect(readTaskLedger(paths).get(d.taskId!), "a registered done must not be stranded in pending_review").toBeUndefined();
+		expect(readTaskHistory(paths).find((h) => h.taskId === d.taskId)?.outcome).toBe("done");
+		const report = readFileSync(reportFile(paths, d.taskId!), "utf8");
+		expect(report).toContain("race in src/q.ts:7");
+		expect(resetCount, "an auto-closed explorer ticket resets context even after a failed closing turn").toBe(1);
+		expect(bossReceipts.some((t) => t.includes("auto-closed"))).toBe(true);
+		expect(bossReceipts.some((t) => t.includes("finish_task"))).toBe(false);
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explorer/delivery: standalone report(done) auto-closes and department explorer preserves command chain + critical escalation", async () => {
+	const { dir } = freshProject("steward-explorer-delivery-");
+	const bossReceipts: string[] = [];
+	const memberInserts: Array<{ name: string; text: string }> = [];
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+		{ name: "e1", codename: "Echo", role: "explorer", department: "core" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = rtOf(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-explorer-delivery",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossReceipts.push(text);
+			},
+		}),
+	);
+	rt.pool.insert = async (name, text) => {
+		memberInserts.push({ name, text });
+		return "";
+	};
+	rt.pool.say = async () => {};
+	rt.start();
+	try {
+		// Seed an active task assigned by department manager m1 (standalone — not in rt.pending).
+		const taskId = "t-exp-standalone";
+		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set(taskId, {
+				taskId,
+				target: "e1",
+				assigner: "m1",
+				assignerLabel: "Mia",
+				assignerDepartment: "core",
+				text: "Investigate lock leak",
+				state: "active",
+				reportPath: reportFile(paths, taskId),
+				createdAt: Date.now() - 1000,
+			});
+			markDirty();
+		});
+
+		const sender = team.members["e1"]!;
+		(rt.delivery as unknown as { deliverReport: (m: typeof sender, e: unknown) => void }).deliverReport(sender, {
+			kind: "report",
+			generation: 1,
+			reportKind: "done",
+			taskId,
+			text: "Conclusion: Lock released on error path.\nFiles: src/lock.ts:44\nVerification: traced callers",
+		});
+
+		// Wait a tick for async manager insert.
+		await new Promise((r) => setTimeout(r, 20));
+		expect(readTaskLedger(paths).get(taskId), "standalone explorer report(done) must auto-close").toBeUndefined();
+		expect(existsSync(reportFile(paths, taskId))).toBe(true);
+		expect(readTaskHistory(paths).find((h) => h.taskId === taskId)?.outcome).toBe("done");
+		expect(memberInserts.some((m) => m.name === "m1" && m.text.includes("investigation complete · auto-closed") && !m.text.includes("finish_task"))).toBe(true);
+		expect(bossReceipts.length, "non-critical department explorer report stays with manager").toBe(0);
+
+		// Critical escalation to boss succeeds with reason and cc's manager.
+		(rt.delivery as unknown as { deliverReport: (m: typeof sender, e: unknown) => void }).deliverReport(sender, {
+			kind: "report",
+			generation: 1,
+			escalate: true,
+			reportKind: "blocker",
+			severity: "critical",
+			reason: "data corruption risk",
+			text: "Critical finding on disk lock",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		expect(bossReceipts.some((t) => t.includes("Critical finding on disk lock"))).toBe(true);
+		expect(memberInserts.some((m) => m.name === "m1" && m.text.includes("Critical finding on disk lock"))).toBe(true);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("explorer/distill: runs in-cache distillation, caps seed at 5000 chars, resets SessionManager to fresh root branch, preserves historical usage/cost, and falls back to prior seed on failure", async () => {
+	const { dir } = freshProject("steward-explorer-distill-");
+	const paths = stewardPaths(dir);
+	const file = sessionFile(paths, "e1");
+	mkdirSync(paths.sessions, { recursive: true });
+	const manager = SessionManager.open(file, paths.sessions, dir);
+
+	// Task 1 exploration history with billing usage on the assistant turn.
+	manager.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "Investigate module X" }],
+		timestamp: 1000,
+	});
+	manager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "Inspected src/x.ts and traced lock flow." }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 1200,
+			output: 300,
+			cacheRead: 800,
+			cacheWrite: 100,
+			totalTokens: 2400,
+			cost: { input: 0.003, output: 0.004, cacheRead: 0.001, cacheWrite: 0.0005, total: 0.0085 },
+		},
+		stopReason: "stop",
+		timestamp: 1001,
+	});
+
+	let syncedMessages: unknown[] = manager.buildSessionContext().messages;
+	const liveMessages = () => syncedMessages;
+	const flags: string[] = [];
+	let receivedPrompt = "";
+
+	// 1) Successful distillation with output > 5000 chars -> clipped to <= 5000, root branch reset, historical usage preserved.
+	const overLimitOutput = `Architecture:\n- Module X owns locking\n${"k".repeat(6500)}`;
+	const res1 = await runExplorerDistillReset({
+		manager,
+		getMessages: liveMessages,
+		prompt: async (text) => {
+			receivedPrompt = text;
+			const msg = {
+				role: "assistant" as const,
+				content: [{ type: "text" as const, text: overLimitOutput }],
+				api: "anthropic-messages" as const,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 50,
+					output: 200,
+					cacheRead: 2000,
+					cacheWrite: 0,
+					totalTokens: 2250,
+					cost: { input: 0.0002, output: 0.001, cacheRead: 0.0005, cacheWrite: 0, total: 0.0017 },
+				},
+				stopReason: "stop" as const,
+				timestamp: 1002,
+			};
+			manager.appendMessage(msg);
+			syncedMessages = [...syncedMessages, msg];
+		},
+		abort: async () => {},
+		syncMessages: (msgs) => {
+			syncedMessages = msgs;
+		},
+		maxChars: EXPLORER_SEED_MAX_CHARS,
+		timeoutMs: 5000,
+		onDistillStart: () => flags.push("start"),
+		onDistillEnd: () => flags.push("end"),
+	});
+
+	expect(receivedPrompt).toBe(EXPLORER_DISTILL_PROMPT);
+	expect(flags).toEqual(["start", "end"]);
+	expect(res1.ok).toBe(true);
+	expect(res1.fellBack).toBe(false);
+	expect(res1.chars).toBeLessThanOrEqual(EXPLORER_SEED_MAX_CHARS);
+	expect(res1.chars).toBeGreaterThan(4500);
+
+	// Active branch must now hold ONLY the single explorer seed custom message (all old task messages gone).
+	const after1 = manager.buildSessionContext().messages as Array<Record<string, unknown>>;
+	expect(after1.length).toBe(1);
+	expect(after1[0]?.role).toBe("custom");
+	expect(after1[0]?.customType).toBe(EXPLORER_SEED_TYPE);
+	expect(String(after1[0]?.content)).toContain(EXPLORER_SEED_HEADER);
+	expect(String(after1[0]?.content)).toContain("Module X owns locking");
+
+	// The seed entry must sit on a fresh root branch (`parentId: null`).
+	const leaf1 = manager.getLeafEntry();
+	expect(leaf1?.parentId).toBeNull();
+
+	// All historical billing usage (task 1 + distillation turn) stays intact across branches in the JSONL!
+	const summary = summarizeSessionUsage(manager.getEntries());
+	expect(summary).toBeDefined();
+	expect(summary!.usage.input).toBe(1250);
+	expect(summary!.usage.output).toBe(500);
+	expect(summary!.usage.cacheRead).toBe(2800);
+	expect(summary!.cost).toBeCloseTo(0.0102, 6);
+
+	// Re-opening from disk (simulated restart) recovers the clean root branch with only the seed.
+	const reopened = SessionManager.open(file, paths.sessions, dir);
+	const reopenedMsgs = reopened.buildSessionContext().messages as Array<Record<string, unknown>>;
+	expect(reopenedMsgs.length).toBe(1);
+	expect(reopenedMsgs[0]?.customType).toBe(EXPLORER_SEED_TYPE);
+
+	// 2) Calling reset again when no new exploration happened skips distillation cleanly.
+	let promptCalled = false;
+	const skipped = await runExplorerDistillReset({
+		manager: reopened,
+		getMessages: () => reopened.buildSessionContext().messages,
+		prompt: async () => {
+			promptCalled = true;
+		},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: EXPLORER_SEED_MAX_CHARS,
+		timeoutMs: 5000,
+	});
+	expect(skipped.skipped).toBe(true);
+	expect(promptCalled).toBe(false);
+
+	// 3) Task 2 runs, then distillation throws -> falls back cleanly to Task 1's prior seed and still resets to a clean root branch.
+	reopened.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "Investigate module Y" }],
+		timestamp: 2000,
+	});
+	reopened.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "Inspected src/y.ts" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 100,
+			output: 50,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 150,
+			cost: { input: 0.0001, output: 0.0001, cacheRead: 0, cacheWrite: 0, total: 0.0002 },
+		},
+		stopReason: "stop",
+		timestamp: 2001,
+	});
+	let syncedAfterFail: unknown[] = [];
+	const resFail = await runExplorerDistillReset({
+		manager: reopened,
+		getMessages: () => reopened.buildSessionContext().messages,
+		prompt: async () => {
+			throw new Error("transient upstream error");
+		},
+		abort: async () => {},
+		syncMessages: (msgs) => {
+			syncedAfterFail = msgs;
+		},
+		maxChars: EXPLORER_SEED_MAX_CHARS,
+		timeoutMs: 5000,
+	});
+	expect(resFail.ok).toBe(true);
+	expect(resFail.fellBack).toBe(true);
+	expect(resFail.reason).toContain("transient upstream error");
+	expect(syncedAfterFail.length).toBe(1);
+	expect(String((syncedAfterFail[0] as Record<string, unknown>).content)).toContain("Module X owns locking");
+	expect(reopened.getLeafEntry()?.parentId).toBeNull();
+
+	// 4) Blocked tool-call chatter earlier in the distillation run never leaks into the seed: only the final answer is kept.
+	reopened.appendMessage({ role: "user", content: [{ type: "text", text: "Investigate module Z" }], timestamp: 3000 });
+	const chatter = async (text: string, ts: number) => {
+		reopened.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: ts,
+		});
+	};
+	const resLast = await runExplorerDistillReset({
+		manager: reopened,
+		getMessages: () => reopened.buildSessionContext().messages,
+		prompt: async () => {
+			await chatter("Let me re-read src/z.ts first (tool call blocked).", 3001);
+			await chatter("Architecture:\n- Module Z owns caching", 3002);
+		},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: EXPLORER_SEED_MAX_CHARS,
+		timeoutMs: 5000,
+	});
+	expect(resLast.fellBack).toBe(false);
+	const seedText = String((reopened.buildSessionContext().messages[0] as Record<string, unknown>).content);
+	expect(seedText).toContain("Module Z owns caching");
+	expect(seedText).not.toContain("tool call blocked");
+});
+
+it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor during distillation, preamble & tools exclude bili compress", () => {
+	const live = new LiveContext();
+	const m1 = { role: "user", content: "task 1" };
+	const m2 = { role: "assistant", content: "findings" };
+	const m3 = { role: "user", content: EXPLORER_DISTILL_PROMPT };
+
+	const turn1 = live.apply("e1", [m1], { state: "[STEWARD ACTIVE]\nCurrent: t-1", scope: "t-1" });
+	expect(turn1.length).toBe(2);
+	const frozenBlock = turn1[1];
+
+	// Even if a concurrent syncMemberContext armed reanchor + changed scope, replayFrozen must replay the exact frozen block at index 1.
+	live.requestReanchor("e1");
+	const distillTurn = live.replayFrozen("e1", [m1, m2, m3]);
+	expect(distillTurn).not.toBeNull();
+	expect(distillTurn![0]).toBe(m1);
+	expect((distillTurn![1] as { content: string }).content).toBe((frozenBlock as { content: string }).content);
+	expect(distillTurn![2]).toBe(m2);
+	expect(distillTurn![3]).toBe(m3);
+	expect(live.didReanchor("e1")).toBe(false);
+
+	// Preamble & tool surface checks (including bili exclusion).
+	expect(ROLE_PREAMBLES.explorer).toContain("read-only");
+	expect(ROLE_PREAMBLES.explorer).toContain("investigator");
+	const tools = toolsForRole("explorer");
+	expect(tools).toEqual([...ROLE_TOOLS.explorer]);
+	expect(tools).not.toContain("write");
+	expect(tools).not.toContain("edit");
+	expect(tools).not.toContain("compress");
+
+	// Verify rack.ts explicitly strips bili for explorer even when memberCompaction.bili is enabled.
+	const rackSrc = readFileSync(join(process.cwd(), "src/rack/rack.ts"), "utf8");
+	expect(rackSrc).toContain('memberCompaction.bili && role !== "explorer"');
+	expect(rackSrc).toContain('role === "explorer"');
+});

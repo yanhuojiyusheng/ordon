@@ -30,9 +30,9 @@ const basePersonFields = {
 const staffSchema = Type.Object({
 	...basePersonFields,
 	role: Type.Optional(
-		Type.Enum(["worker", "reviewer"], {
+		Type.Enum(["worker", "reviewer", "explorer"], {
 			description:
-				"Defaults to worker. Use worker to write code and change tests; pure read-only review, reproduction and independent re-checks must use reviewer (avoids tripping write gates and empty isolation dirs)",
+				"Defaults to worker. Use worker to write code and change tests; pure read-only review, reproduction and independent re-checks must use reviewer (avoids tripping write gates and empty isolation dirs); isolated deep root-cause investigations use explorer",
 		}),
 	),
 });
@@ -48,7 +48,7 @@ const subDepartmentSchema = Type.Object({
 	),
 	members: Type.Optional(
 		Type.Array(staffSchema, {
-			description: "Optional: ordinary members of this sub-department (worker/reviewer; put the manager in the manager field)",
+			description: "Optional: ordinary members of this sub-department (worker/reviewer/explorer; put the manager in the manager field)",
 		}),
 	),
 });
@@ -62,7 +62,7 @@ const parameters = Type.Object({
 	),
 	members: Type.Optional(
 		Type.Array(staffSchema, {
-			description: "Optional: hire direct members for your department (worker/reviewer); may be mixed with departments in one call",
+			description: "Optional: hire direct members for your department (worker/reviewer/explorer); may be mixed with departments in one call",
 		}),
 	),
 });
@@ -132,7 +132,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Hire in bulk for your department (members hires direct worker/reviewer), or create or extend direct sub-departments under your department via departments (sub-department manager and members in one call, bounded by maxDepartmentDepth). Reuse existing idle members of your department first; when there is a role gap, independent subtasks could run in parallel but idle workers are short, or cross-module work needs isolated context, actively hire. Hiring that keeps the whole team under 10 members needs no approval and joins the roster directly; once the team has 10 or more, a single batch reaching 30% of the whole team (rounded up, e.g. 3 or more at 10 members) requires approval.",
+			"Hire in bulk for your department (members hires direct worker/reviewer/explorer), or create or extend direct sub-departments under your department via departments (sub-department manager and members in one call, bounded by maxDepartmentDepth). Reuse existing idle members of your department first; when there is a role gap, independent subtasks could run in parallel but idle workers are short, or cross-module work needs isolated context, actively hire. Hiring that keeps the whole team under 10 members needs no approval and joins the roster directly; once the team has 10 or more, a single batch reaching 30% of the whole team (rounded up, e.g. 3 or more at 10 members) requires approval.",
 		promptSnippet: "Hire in bulk for your department, or create or extend direct sub-departments in one call via departments (supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params) {

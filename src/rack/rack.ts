@@ -147,6 +147,7 @@ import {
 	finalizeCloneSeedSessionFile,
 	readPendingCloneCompaction,
 	ROLE_RESET_TYPE,
+	runExplorerDistillReset,
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
@@ -173,6 +174,7 @@ import {
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
+	EXPLORER_SEED_MAX_CHARS,
 	memberLanguageOf,
 	memberRpcTimeoutReply,
 	shouldDeferAndSealDoneReport,
@@ -282,6 +284,14 @@ interface SessionEntry {
 	drainingSteer?: boolean;
 	/** Set when the member submits `report(kind="done")` on its sole active task: blocks further tool calls during the closing turn until `agent_settled` or a new steer/prompt. */
 	doneSealedTaskId?: string;
+	/** True during an internal explorer post-task context distillation turn (suppresses tool calls, re-anchor, and normal task events while preserving usage). */
+	distilling?: boolean;
+	/** Resolves once an in-flight explorer distillation has reset the session and replayed every parked delivery. */
+	distillDone?: Promise<void>;
+	/** `say` notifications received during an explorer distillation, appended to the clean root branch after the reset. */
+	distillParkedSays?: string[];
+	/** Role bound to this session (e.g. manager, worker, reviewer, explorer). */
+	role: string;
 	/** Non-escalated sole-task `report(done)` events held until `agent_settled` (emitted right after final `usage` and before `settled`). */
 	deferredDoneReports: RackEvent[];
 	/**
@@ -439,6 +449,7 @@ function createMemberContextExtension(
 		});
 		pi.on("context_with_system", (event, ctx) => {
 			const rawFresh = memberContexts.get(name) ?? null;
+			const isDistilling = sessions.get(name)?.distilling === true;
 			let baseMessages = event.messages as Array<Record<string, unknown>>;
 			if (rawFresh) {
 				baseMessages = stripSystemCwdSections(baseMessages);
@@ -446,11 +457,15 @@ function createMemberContextExtension(
 			if (rolePreamble) {
 				baseMessages = overrideSystemPreambleSections(baseMessages, rolePreamble);
 			}
-			const fresh = attachMemberCwdBlock(rawFresh, ctx?.cwd || sessionCwd);
-			const messages = memberLive.apply(name, baseMessages, fresh);
-			trace.onContext(baseMessages, memberLive.didReanchor(name));
+			const fresh = attachMemberCwdBlock(
+				isDistilling && rawFresh ? { ...rawFresh, reanchor: false } : rawFresh,
+				ctx?.cwd || sessionCwd,
+			);
+			const frozen = isDistilling ? memberLive.replayFrozen(name, baseMessages) : null;
+			const messages = frozen ?? memberLive.apply(name, baseMessages, fresh);
+			trace.onContext(baseMessages, frozen ? false : memberLive.didReanchor(name));
 			// reanchor is a one-shot signal: reset right after the first consumption, while lazyScope and the pure task-convergence metadata are kept so the next turn is not misjudged as dirty.
-			if (rawFresh?.reanchor) {
+			if (!isDistilling && rawFresh?.reanchor) {
 				memberContexts.set(name, {
 					state: rawFresh.state,
 					scope: rawFresh.scope,
@@ -465,6 +480,12 @@ function createMemberContextExtension(
 		pi.on("tool_call", (event) => {
 			const entry = sessions.get(name);
 			if (!entry || entry.generation !== generation) return undefined;
+			if (entry.distilling) {
+				return {
+					block: true,
+					reason: "Context distillation turn: reply in plain text only, do not call any tools.",
+				};
+			}
 			return checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
 		});
 		pi.on("tool_result", (event, ctx) => {
@@ -480,11 +501,15 @@ function createMemberContextExtension(
 			if (msg?.stopReason === "aborted") return;
 			const entry = sessions.get(name);
 			if (!entry || entry.generation !== generation) return;
+			// Steers parked during an explorer distillation are relayed only after the reset (never into the distillation turn).
+			if (entry.distilling) return;
 			flushPendingSteers(entry, "turn_end");
 		});
 		pi.on("agent_settled", (event) => {
 			const entry = sessions.get(name);
 			if (!entry || entry.generation !== generation) return;
+			// A distillation turn (including its timeout abort) must neither relay nor drop parked steers.
+			if (entry.distilling) return;
 			if (event?.aborted) {
 				entry.pendingSteers.clear();
 				entry.drainingSteer = false;
@@ -525,7 +550,7 @@ function createRoleToolGateExtension(role: string) {
  * (degrading when bwrap is unavailable or the setting disables it). Once the manager settles in the department worktree the session is rebuilt on the new directory and the sandbox lifts itself.
  */
 function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean, projectRoot?: string): boolean {
-	if (role === "reviewer") return true;
+	if (role === "reviewer" || role === "explorer") return true;
 	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock, projectRoot);
 }
 
@@ -706,6 +731,19 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const kind = record.type;
 	// Every event carries a generation so the foreground can tell "the current name" from a previous generation (H3).
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
+	const distillingEntry = sessions.get(name);
+	if (distillingEntry?.distilling) {
+		// During internal explorer context distillation, only keep cumulative billing usage in sync; do not emit task lifecycle/preview events.
+		if (kind === "message_end" && (record.message as { role?: string } | undefined)?.role === "assistant") {
+			try {
+				const stats = reconciledUsageOf(distillingEntry);
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
+			} catch {
+				// Best-effort usage sync.
+			}
+		}
+		return;
+	}
 	if (kind === "agent_start") {
 		const entry = sessions.get(name);
 		if (entry) {
@@ -843,6 +881,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const name = String(cmd.name ?? "");
 	const cwd = String(cmd.cwd ?? process.cwd());
 	const generation = typeof cmd.generation === "number" ? cmd.generation : 1;
+	const role = typeof cmd.role === "string" && cmd.role.trim() ? cmd.role.trim() : "worker";
 	const lockFile = typeof cmd.worktreeLock === "string" ? cmd.worktreeLock : undefined;
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
@@ -853,6 +892,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	if (existing) {
 		if (
 			existing.generation === generation &&
+			existing.role === role &&
 			existing.cwd === cwd &&
 			existing.checkout?.lockFile === lockFile &&
 			existing.modelSpec === modelSpec &&
@@ -914,7 +954,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 		const trace = traceFor(name, generation);
 		trace.seedSeenUsageEntries(session.sessionManager.getEntries());
 		const entry: SessionEntry = {
-			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, codemode, readonlySandbox, compactionKey, checkout,
+			name, role, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, codemode, readonlySandbox, compactionKey, checkout,
 			trace,
 			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
 			deferredDoneReports: previousSession && existing ? existing.deferredDoneReports : [],
@@ -1098,6 +1138,90 @@ async function compactRoleSwitchSeedInManager(
 	});
 }
 
+/**
+ * Run an in-cache distillation turn on an `explorer` session right after a task completes (while the prompt cache
+ * is still hot), then reset the live `SessionManager` to a fresh root branch (`parentId: null`) seeded only with
+ * the distilled reusable project understanding (<= `maxChars`, default 5000). All historical billing entries stay
+ * intact on the old branches of the same JSONL file.
+ */
+async function resetExplorerContextInSession(
+	entry: SessionEntry,
+	maxChars: number,
+	timeoutMs: number,
+): Promise<{ ok: boolean; chars: number; fellBack: boolean; skipped?: boolean; reason?: string }> {
+	// Every delivery arriving while the distillation turn runs is parked (see the `prompt` / `say` commands, the
+	// `turn_end` / `agent_settled` hooks and `receiveHandover`) and replayed only after the clean root branch is in place,
+	// so the distillation turn never consumes a real message whose reply would then be wiped by the reset.
+	let releaseDistill!: () => void;
+	entry.distillDone = new Promise<void>((resolve) => {
+		releaseDistill = resolve;
+	});
+	let started = false;
+	let result: Awaited<ReturnType<typeof runExplorerDistillReset>> | undefined;
+	try {
+		result = await runExplorerDistillReset({
+			manager: entry.session.sessionManager,
+			getMessages: () => entry.session.messages,
+			prompt: (text) => entry.session.prompt(text),
+			abort: () => entry.session.abort(),
+			syncMessages: (messages) => {
+				entry.session.agent.state.messages = messages as typeof entry.session.agent.state.messages;
+			},
+			maxChars,
+			timeoutMs,
+			isCancelled: () => Boolean(closingSessions || entry.stopping || sessions.get(entry.name) !== entry),
+			onDistillStart: () => {
+				started = true;
+				entry.distilling = true;
+				entry.busy = true;
+			},
+		});
+	} finally {
+		entry.distilling = false;
+		entry.distillDone = undefined;
+		if (result?.ok && !result.skipped) memberLive.clear(entry.name);
+		releaseDistillParked(entry, started);
+		releaseDistill();
+	}
+	if (result.skipped || !result.ok) return result;
+	send({
+		type: "event",
+		name: entry.name,
+		event: {
+			kind: "log",
+			generation: entry.generation,
+			level: result.fellBack && result.reason ? "warning" : "info",
+			text: result.fellBack
+				? `Explorer context reset to clean root branch (fallback seed: ${result.chars} chars${result.reason ? `; ${result.reason}` : ""})`
+				: `Explorer context distilled and reset to clean root branch (seed: ${result.chars} chars)`,
+		},
+	});
+	return result;
+}
+
+/**
+ * Replay deliveries parked during an explorer distillation onto the (now clean) active branch: notifications (`say`) are
+ * appended silently first, then parked prompts/steers are merged and submitted once through the regular idle steer relay.
+ */
+function releaseDistillParked(entry: SessionEntry, started: boolean): void {
+	const says = entry.distillParkedSays?.splice(0) ?? [];
+	entry.distillParkedSays = undefined;
+	const live = !closingSessions && sessions.get(entry.name) === entry;
+	if (live) {
+		for (const text of says) {
+			entry.session.sessionManager.appendCustomMessageEntry("steward-receipt", [{ type: "text", text }], true, { from: "steward" });
+		}
+	}
+	// Deliveries are parked only while `distilling` is set, which implies the distillation took `busy`.
+	if (!started) return;
+	if (!flushPendingSteers(entry, "idle")) entry.busy = false;
+}
+
+/** Wait until an in-flight explorer distillation (if any) has finished resetting the session. */
+async function awaitDistill(entry: SessionEntry): Promise<void> {
+	while (entry.distillDone) await entry.distillDone;
+}
+
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
 ): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntimeType }> {
@@ -1173,8 +1297,11 @@ async function openMemberSession(
 	const enableCodemode = cmd.codemode !== false;
 	const enableReadonlySandbox = cmd.readonlySandbox !== false;
 	const memberCompaction = normalizeMemberCompaction(cmd.memberCompaction);
+	// Explorer explicitly disables bili (billion-context) and its compress tool so context stays pure per task and resets cleanly via in-cache distillation.
+	const allowBili = memberCompaction.bili && role !== "explorer";
+	const effectiveCompaction = allowBili === memberCompaction.bili ? memberCompaction : { ...memberCompaction, bili: false };
 	const agentDir = getAgentDir();
-	const settingsManager = createMemberSettingsManager(cwd, agentDir, memberCompaction);
+	const settingsManager = createMemberSettingsManager(cwd, agentDir, effectiveCompaction);
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
@@ -1203,7 +1330,7 @@ async function openMemberSession(
 		// Order the Steward inline extension before all user global extensions so that `before_agent_start` path stabilization and
 		// `tool_call` role/worktree gates take effect before any third-party global extension; if member-side bili is disabled by config, the extension is filtered out entirely.
 		extensionsOverride: (result) => {
-			const allowed = memberCompaction.bili
+			const allowed = allowBili
 				? result.extensions
 				: result.extensions.filter((ext) => !isBiliExtension(ext));
 			return {
@@ -1221,7 +1348,7 @@ async function openMemberSession(
 			: {}),
 	});
 	await loader.reload();
-	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode, memberCompaction.bili);
+	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode, allowBili);
 
 	const modelSpec = typeof cmd.model === "string" && cmd.model.trim() ? cmd.model.trim() : undefined;
 	const explicitThinking = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
@@ -1666,6 +1793,11 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 			: content?.some((part) => part.type === "text" && part.text.startsWith(marker));
 	});
 	await session.waitForIdle();
+	// A handover must land on the explorer's clean root branch, never inside (and then wiped with) a distillation turn.
+	while (entry.distillDone) {
+		await awaitDistill(entry);
+		await session.waitForIdle();
+	}
 	if (closingSessions) throw new Error("rack is shutting down");
 	if (sessions.get(name) !== entry) throw new Error(`session changed: ${name}`);
 	if (entry.stopVersion !== stopVersion || entry.stopping) throw new Error(`${name}'s task has stopped`);
@@ -1796,8 +1928,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				await sessionChanges.get(name);
 				if (closingSessions) throw new Error("rack is shutting down");
 				if (previous?.stopVersion !== stopVersion) throw new Error(`${name}'s task has stopped`);
-				const entry = requireSession(name);
+				let entry = requireSession(name);
 				if (entry.stopping) throw new Error(`${name} is stopping`);
+				if (entry.distilling) {
+					if (typeof cmd.promptId !== "string" || !cmd.promptId) {
+						// Park non-task deliveries (talk, receipts, follow-ups) until the explorer's clean root branch is in place:
+						// the distillation turn must never consume a real message whose reply the reset would then wipe.
+						entry.pendingSteers.push(String(cmd.text ?? ""));
+						reply(id, true, { disposition: "queued" });
+						return;
+					}
+					await awaitDistill(entry);
+					if (closingSessions) throw new Error("rack is shutting down");
+					if (previous?.stopVersion !== stopVersion) throw new Error(`${name}'s task has stopped`);
+					entry = requireSession(name);
+					if (entry.stopping) throw new Error(`${name} is stopping`);
+				}
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				entry.doneSealedTaskId = undefined;
@@ -1968,6 +2114,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				// but never triggers a new turn and never occupies a user-message range.
 				const entry = requireSession(String(cmd.name));
 				const text = String(cmd.text ?? "");
+				if (entry.distilling) {
+					// Appending now would land on the branch the explorer reset is about to abandon; replay it onto the clean root branch.
+					(entry.distillParkedSays ??= []).push(text);
+					reply(id, true, { messages: entry.session.messages.length, appended: true, deferred: true });
+					return;
+				}
 				entry.session.sessionManager.appendCustomMessageEntry(
 					"steward-receipt",
 					[{ type: "text", text }],
@@ -2011,6 +2163,47 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					// In insert mode the foreground uses it to get "what this turn said".
 					text: entry.session.getLastAssistantText(),
 				});
+				return;
+			}
+			case "reset-explorer-context": {
+				const name = String(cmd.name ?? "");
+				let entry = sessions.get(name);
+				if (!entry || entry.stopping || closingSessions) {
+					reply(id, true, { ok: false, skipped: true, reason: "session unavailable" });
+					return;
+				}
+				if (entry.role !== "explorer") {
+					reply(id, true, { ok: false, skipped: true, reason: "not an explorer session" });
+					return;
+				}
+				// Pre-task self-heal: wait (bounded) for an in-progress turn, e.g. a replayed parked talk, instead of skipping the reset.
+				const waitIdleMs =
+					typeof cmd.waitIdleMs === "number" && Number.isFinite(cmd.waitIdleMs) && cmd.waitIdleMs > 0 ? Math.floor(cmd.waitIdleMs) : 0;
+				const idleDeadline = Date.now() + waitIdleMs;
+				const isBusy = (e: SessionEntry) => e.busy || e.distilling === true || e.session.isStreaming || e.pendingSteers.size > 0;
+				while (isBusy(entry) && Date.now() < idleDeadline) {
+					await new Promise((resolve) => setTimeout(resolve, 100));
+					const current = sessions.get(name);
+					if (!current || current !== entry || current.stopping || closingSessions) {
+						reply(id, true, { ok: false, skipped: true, reason: "session unavailable" });
+						return;
+					}
+					entry = current;
+				}
+				if (isBusy(entry)) {
+					reply(id, true, { ok: false, skipped: true, reason: "session busy" });
+					return;
+				}
+				const maxChars =
+					typeof cmd.maxChars === "number" && Number.isFinite(cmd.maxChars) && cmd.maxChars >= 200
+						? Math.floor(cmd.maxChars)
+						: EXPLORER_SEED_MAX_CHARS;
+				const timeoutMs =
+					typeof cmd.timeoutMs === "number" && Number.isFinite(cmd.timeoutMs) && cmd.timeoutMs >= 1_000
+						? Math.floor(cmd.timeoutMs)
+						: 60_000;
+				const result = await resetExplorerContextInSession(entry, maxChars, timeoutMs);
+				reply(id, true, result);
 				return;
 			}
 			case "dispose": {

@@ -450,6 +450,7 @@ export class StewardRuntime {
 			codenameOf: (name) => rt.codenameOf(name),
 			usageOf: (name) => rt.usageOf(name),
 			isWriteTask: (target) => rt.isWriteTask(target),
+			isSerialTask: (target) => rt.isSerialTask(target),
 			isCurrentTask: (task) => rt.isCurrentTask(task),
 			hasPausedTask: (target, tasks) => rt.hasPausedTask(target, tasks),
 			pausedTarget: (name) => rt.pausedTarget(name),
@@ -2896,6 +2897,11 @@ export class StewardRuntime {
 
 	private isWriteTask(target: string): boolean {
 		return this.team.members[target]?.role === "worker";
+	}
+
+	private isSerialTask(target: string): boolean {
+		const role = this.team.members[target]?.role;
+		return role === "worker" || role === "explorer";
 	}
 
 	worktreeList(): WorktreeRecord[] {

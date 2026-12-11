@@ -9,15 +9,16 @@ export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
  * - `manager`  — department head: takes work from boss, splits it among the department, reports upward
  * - `worker`   — the one doing the work
  * - `reviewer` — read-only reviewer that runs tests, cannot modify files
+ * - `explorer` — read-only investigator with per-task clean context and distilled project memory
  */
-export type Role = "boss" | "manager" | "worker" | "reviewer";
+export type Role = "boss" | "manager" | "worker" | "reviewer" | "explorer";
 
 /** Non-boss roles that can run inside the rack. */
 export type MemberRole = Exclude<Role, "boss">;
 
 /** Posts a manager may recruit into its own department. */
 export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
-	return role === "worker" || role === "reviewer";
+	return role === "worker" || role === "reviewer" || role === "explorer";
 }
 
 /**
