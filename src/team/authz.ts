@@ -4,10 +4,14 @@
  * Why a separate module (instead of scattering it through runtime.handleDelegate):
  * Report H2 pointed out that the foreground lacked unified authorization — a manager's hire/fire/note/talk were each validated separately,
  * leaving gaps (hiring into other departments, firing other departments' people, writing notes to skipped-level members).
- * Now every management action goes through `authorize()` first: defined once, tested once.
+ * Now management actions go through `authorize()` first: defined once, tested once — with one deliberate exception,
+ * the boss-only `boss/note.ts` silent hint (see the rule below).
  *
  * Rules (deliberately conservative: when unsure, deny):
  *  - boss / foreground: the `authorize()` layer has global fallback authority, but the Boss model-side tools (`create_task`/`talk`) additionally pass `checkBossDirectCommandGate()`, which guards the direct command chain (when a department has an incumbent manager, skipped-level assignment/chat is blocked by default; it passes automatically when the manager post is vacant, or explicitly with `overrideManager: true` for an emergency skip).
+ *    `note` is the one deliberate exception: it is a silent, non-waking handover hint (it assigns nothing and starts no turn),
+ *    and the boss-side tool is boss-only, so it skips both the direct-command gate and `authorize()` (the write path only
+ *    validates name safety and task ownership); the member-side `member/note.ts` is the path that runs `authorize()`.
  *  - manager: may operate only its own department and direct sub-departments (`dept` supports creating sub-departments, transferring non-manager members, replacing sub-department managers and `dissolve` for empty shell direct sub-departments); hiring always goes into its own department; cannot fire itself.
  *  - worker / reviewer / planner: no management actions.
  *  - caller not found (already fired): deny everything, so ghost members cannot keep issuing orders.
@@ -365,6 +369,9 @@ export function authorize(team: Team, request: Request): Verdict {
 
 /**
  * Direct-command gate for the Boss model tool layer (`boss/create-task.ts`, `boss/talk.ts`):
+ * - `note` (`boss/note.ts`) is deliberately NOT wired to this gate: a silent non-waking handover hint assigns no work and
+ *   wakes no member, so it is exempt from this gate and from `authorize()` (boss-only tool; the member-side
+ *   `member/note.ts` keeps its own `authorize()` scope);
  * - members reporting directly to boss without a department, first-level current managers, and members temporarily under Boss's direct command while superior managers are vacant are allowed through;
  * - when a target member has an incumbent manager above and `overrideManager: true` is not explicitly declared, skipped-level penetration is denied and the responsible manager for that branch is named;
  * - human foreground commands (`/steward switch`) and low-level programmatic APIs (`runtime.createTask`) do not go through this gate.

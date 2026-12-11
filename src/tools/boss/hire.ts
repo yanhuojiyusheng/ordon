@@ -179,7 +179,11 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		promptSnippet: "Batch-recruit direct members by task difficulty, or staff standing departments in one departments call (supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			signal?.throwIfAborted();
+			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
+			// (plain `throwIfAborted` would surface as an uncaught AbortError error card instead).
+			if (signal?.aborted) {
+				return { content: [{ type: "text", text: "hire cancelled." }], details: { ok: false, status: "blocked", members: [] }, isError: true };
+			}
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
 			const blocked = runtime.hireBlock();

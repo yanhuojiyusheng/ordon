@@ -45,7 +45,11 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		promptSnippet: "Create departments by function, move members, change managers, or dissolve empty-shell departments (create/move/lead/dissolve).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			signal?.throwIfAborted();
+			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
+			// (plain `throwIfAborted` would surface as an uncaught AbortError error card instead).
+			if (signal?.aborted) {
+				return { content: [{ type: "text", text: "dept cancelled." }], details: { ok: false, status: "blocked" }, isError: true };
+			}
 			const runtime = getRuntime(ctx);
 
 			if (params.action === "create") {

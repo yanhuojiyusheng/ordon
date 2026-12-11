@@ -28,6 +28,14 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		description:
 			"Leave a silent handover tip in a member's [NOTES] block (never wakes or interrupts the member, unlike talk; does not rewrite task contract fields, unlike update_task). Pass taskId to attach a task-scoped tip to an open task (rendered first in [NOTES], kept across rework_task, auto-cleaned on finish_task). Omit taskId for a persistent project-scoped note in .pi/steward/notes/<name>.md. Default mode=\"prepend\" inserts at the top as item 1. (4,000-char cap, oldest trimmed from the tail); mode=\"replace\" overwrites the chosen scope.",
 		parameters,
+		/**
+		 * Deliberately outside both `checkBossDirectCommandGate` and `authorize()`: `note` is boss-only (this tool is
+		 * registered for the boss session alone), and it is a silent, non-waking handover hint, so skipping the gate
+		 * cannot bypass a sitting manager's authority (nothing is assigned, no turn is started).
+		 * `runtime.writeNotes` / `runtime.prependNotes` take the target name as-is and validate only name safety and
+		 * task ownership, so no scope check happens on this path; the member-side `member/note.ts` is the path that
+		 * runs `authorize()` (its note scope: own direct reports and peers).
+		 */
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const blocked = runtime.blockedFromEditing();
