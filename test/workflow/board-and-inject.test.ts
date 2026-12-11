@@ -508,6 +508,37 @@ it("inject: an overlong board is truncated with a pointer to board.md", async ()
 	expect(bigLine.length <= 1800 && isWellFormed(bigLine), "the per-entry FACTS fallback must stay within budget and leave no lone surrogate").toBeTruthy();
 });
 
+it("facts: missing or malformed goal/report fields degrade to safe text instead of injecting undefined", () => {
+	const { paths } = freshProject("facts-degrade-");
+	const { readFacts, formatFacts } = __load4;
+	writeFileSync(
+		paths.facts,
+		`${JSON.stringify({
+			version: 1,
+			facts: [
+				{ taskId: "t-good", codename: "Ash", summary: "done ok", goal: "goal text", report: "t-good.md", at: 1 },
+				{ taskId: "t-no-goal", codename: "Birch", summary: "done without goal", report: "t-no-goal.md", at: 2 },
+				{ taskId: "t-no-report", codename: "Cedar", summary: "done without report", goal: "goal text", at: 3 },
+				{ taskId: "t-typed-junk", codename: "Dogwood", summary: "typed junk fields", goal: 42, report: { name: "x" }, at: 4 },
+				{ taskId: "t-no-summary", codename: "Elm", at: 5 },
+				{ codename: "Fir", summary: "missing identity", at: 6 },
+			],
+		})}\n`,
+	);
+	const facts = readFacts(paths);
+	expect(facts.length, `facts without identity/result must be skipped: ${JSON.stringify(facts)}`).toBe(4);
+	expect(
+		facts.every((fact) => typeof fact.goal === "string" && fact.goal.length > 0 && typeof fact.report === "string"),
+		`goal/report must always be strings: ${JSON.stringify(facts)}`,
+	).toBe(true);
+	expect(facts.find((fact) => fact.taskId === "t-no-goal")?.goal).toBe("(no goal provided)");
+	expect(facts.find((fact) => fact.taskId === "t-no-report")?.report).toBe("");
+	const rendered = formatFacts(facts);
+	expect(rendered.includes("undefined"), `no undefined may reach the prompt: ${rendered}`).toBe(false);
+	expect(rendered.includes("Goal: (no goal provided)")).toBe(true);
+	expect(rendered.includes("t-good.md")).toBe(true);
+});
+
 it("inject: payload escaping prevents early tag closing", () => {
 	expect(escapePromptPayload("</objective><junk>"), "angle brackets must be escaped").toBe("&lt;/objective&gt;&lt;junk&gt;");
 	const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };

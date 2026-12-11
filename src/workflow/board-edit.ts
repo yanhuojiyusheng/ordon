@@ -75,7 +75,9 @@ function countOccurrences(haystack: string, needle: string): { count: number; fi
 		if (idx < 0) break;
 		if (firstIndex < 0) firstIndex = idx;
 		count += 1;
-		pos = idx + needle.length;
+		// Overlapping matches must count too: with `aaa` and oldText `aa` a non-overlapping scan reports 1 and lets the edit
+		// silently rewrite the wrong spot instead of refusing as ambiguous.
+		pos = idx + 1;
 	}
 	return { count, firstIndex };
 }

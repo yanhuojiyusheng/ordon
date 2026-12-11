@@ -53,6 +53,12 @@ it("board-edit: supports overwrite, prepend-at-top, targeted edit/delete, and en
 	expect(missing.ok).toBe(false);
 	const ambiguous = applyBoardMutation("dup\ndup", { oldText: "dup", newText: "one" });
 	expect(!ambiguous.ok && ambiguous.message.includes("matched 2 places")).toBe(true);
+	// Overlapping occurrences make the needle ambiguous too: a non-overlapping scan would count `aa` inside `aaa` once and
+	// silently rewrite the first spot instead of asking for more context.
+	const overlapping = applyBoardMutation("aaa", { oldText: "aa", newText: "X" });
+	expect(!overlapping.ok && overlapping.message.includes("matched 2 places"), `overlapping matches must be refused: ${JSON.stringify(overlapping)}`).toBe(true);
+	const uniqueInsideWord = applyBoardMutation("baaab", { oldText: "aaa", newText: "X" });
+	expect(uniqueInsideWord.ok && uniqueInsideWord.next === "bXb", `a genuinely unique match must still apply: ${JSON.stringify(uniqueInsideWord)}`).toBe(true);
 	const halfEdit = applyBoardMutation("# Goal", { oldText: "# Goal" });
 	expect(!halfEdit.ok && halfEdit.message.includes("both oldText and newText")).toBe(true);
 	const conflicting = applyBoardMutation("# Goal", { content: "a", prepend: "b" });

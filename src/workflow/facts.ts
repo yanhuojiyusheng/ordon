@@ -25,11 +25,13 @@ const MAX_INJECTED_FACTS = 6;
 const FACTS_MAX_CHARS = 1800;
 const GOAL_MAX_CHARS = 72;
 const FACT_SUMMARY_MAX_CHARS = 280;
+/** Replacement for a fact whose goal was never recorded, so no `Goal: undefined` ever reaches the prompt. */
+const NO_GOAL_TEXT = "(no goal provided)";
 
 function normalizeGoal(taskText: string): string {
 	const beforeContract = taskText.split(BRIEF_TAIL_START_RE)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
-	if (!flat) return "(no goal provided)";
+	if (!flat) return NO_GOAL_TEXT;
 	return flat.length <= GOAL_MAX_CHARS ? flat : clipText(flat, GOAL_MAX_CHARS);
 }
 
@@ -73,6 +75,42 @@ class CorruptFactsError extends Error {
 	}
 }
 
+/** A trimmed non-empty string, or undefined for any other shape (numbers, objects, blank strings). */
+function factText(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * Normalizes one stored fact: identity and result text are mandatory (a fact without them is skipped), while `goal`/`report`
+ * degrade to safe text instead of injecting `Goal: undefined` / `(see undefined)` into the prompt.
+ */
+function sanitizeStoredFact(value: unknown): SharedFact | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const raw = value as Record<string, unknown>;
+	const taskId = factText(raw.taskId);
+	const codename = factText(raw.codename);
+	const summary = factText(raw.summary);
+	if (!taskId || !codename || !summary) return undefined;
+	const touchedFiles = Array.isArray(raw.touchedFiles)
+		? raw.touchedFiles
+				.map((file) => factText(file))
+				.filter((file): file is string => file !== undefined)
+				.slice(0, 12)
+		: undefined;
+	const worktreeBranch = factText(raw.worktreeBranch);
+	return {
+		taskId,
+		member: factText(raw.member) ?? codename,
+		codename,
+		goal: factText(raw.goal) ?? NO_GOAL_TEXT,
+		summary,
+		report: factText(raw.report) ?? "",
+		at: typeof raw.at === "number" && Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : 0,
+		...(worktreeBranch ? { worktreeBranch } : {}),
+		...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
+	};
+}
+
 /** Read the recorded shared facts; only a missing file (ENOENT) returns empty, while corruption or other read errors throw. */
 export function readFacts(paths: StewardPaths): SharedFact[] {
 	let text: string;
@@ -91,14 +129,12 @@ export function readFacts(paths: StewardPaths): SharedFact[] {
 	if (raw?.version !== 1 || !Array.isArray(raw.facts)) {
 		throw new CorruptFactsError(`Invalid shared facts format: ${paths.facts}`);
 	}
-	return raw.facts.filter(
-		(item): item is SharedFact =>
-			Boolean(item) &&
-			typeof item === "object" &&
-			typeof (item as SharedFact).taskId === "string" &&
-			typeof (item as SharedFact).codename === "string" &&
-			typeof (item as SharedFact).summary === "string",
-	);
+	const facts: SharedFact[] = [];
+	for (const item of raw.facts) {
+		const fact = sanitizeStoredFact(item);
+		if (fact) facts.push(fact);
+	}
+	return facts;
 }
 
 /** Update facts.json inside the state lock; a corrupted original is first quarantined as `.corrupt-<ts>`, never silently overwritten. */
@@ -162,7 +198,7 @@ export function formatFacts(facts: SharedFact[], excludeTaskId?: string): string
 			? `\n  Changed files: ${fact.touchedFiles.slice(0, 6).join(", ")}${fact.touchedFiles.length > 6 ? ` (+${fact.touchedFiles.length - 6} more, ${fact.touchedFiles.length} total)` : ""}`
 			: "";
 		const line = escapeFactsClosingTag(
-			`- [${fact.codename} · ${fact.taskId}${wt}] Goal: ${fact.goal}${filesLine}\n  Result: ${fact.summary} (see ${fact.report})`,
+			`- [${fact.codename} · ${fact.taskId}${wt}] Goal: ${fact.goal}${filesLine}\n  Result: ${fact.summary}${fact.report ? ` (see ${fact.report})` : ""}`,
 		);
 		const cost = line.length + (selected.length > 0 ? 1 : 0);
 		if (selected.length > 0 && totalChars + cost > FACTS_MAX_CHARS) break;
