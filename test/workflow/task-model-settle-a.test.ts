@@ -9,6 +9,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam, } from "../../src/team/tea
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { NOTE_PAUSED } from "../../src/workflow/status.ts";
 import * as __load2 from "../../src/workflow/suspend.ts";
+import * as __load3 from "../../src/workflow/task-store.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
 
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -1031,5 +1032,42 @@ it("task-model/p1-abort-settle: after report(done) → round aborted → recover
 		for (const d of createdDirs) {
 			rmSync(d, { recursive: true, force: true });
 		}
+	}
+});
+
+// P3: `updateTasks` rewrites the whole ledger and used to delete any active row that never reached pending_review, was not reported and had no
+// delivery text - even when that round's report was already on disk (a member may write `reports/<id>.md` itself before `report(done)` registers it).
+// The ticket then vanished for good: no task-history, no metric, nothing left for `finish_task`. The crash window must instead advance it to
+// pending_review and release only the credential, so recovery (which filters the same way) neither re-runs the round nor sends a second receipt.
+it("task-model/journal-keep-settled-active: updateTasks keeps an active row whose report already landed and advances it to pending_review", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-journal-keep-"));
+	try {
+		const { reportFile } = __load0;
+		const { isTaskReportSettled, readTasks, updateTasks } = __load1;
+		const { readTaskLedger } = __load3;
+		const paths = stewardPaths(dir);
+		buildSampleTeam(dir);
+		const taskId = "t-kept-active";
+		updateTasks(paths, (tasks) => [
+			...tasks,
+			{ sessionId: "sess-keep", taskId, target: "w1", text: "write something", sender: "boss", generation: 1, acceptedAt: Date.now() },
+		]);
+		// The round is still running (run credential present) while its report is already on disk.
+		const before = readTaskLedger(paths).get(taskId);
+		expect(before?.state, `precondition: the row must be active, actual ${before?.state}`).toBe("active");
+		expect(before?.run?.sessionId, "precondition: the row must still hold its run credential").toBe("sess-keep");
+		const path = reportFile(paths, taskId);
+		mkdirSync(join(path, ".."), { recursive: true });
+		writeFileSync(path, "# Report\n\n- status: done\n\n## Result\n\nfinished, awaiting acceptance\n");
+		expect(isTaskReportSettled(paths, { taskId, acceptedAt: Date.now() }), "the report fixture must count as landed").toBeTruthy();
+		// Exactly the production trigger: a concurrent ticket's completion removes that id only, yet every row whose report is on disk has
+		// already fallen out of `current` and is re-handed here.
+		updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== "t-unrelated"));
+		const after = readTaskLedger(paths).get(taskId);
+		expect(after?.state, `the row must survive as pending_review (the old code deleted it outright), actual ${after?.state}`).toBe("pending_review");
+		expect(after?.run, "the credential must be released so prune/merge/drop are not blocked").toBeUndefined();
+		expect(!readTasks(paths).some((t) => t.taskId === taskId), "recovery must not re-run a settled round (a second receipt would follow)").toBeTruthy();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

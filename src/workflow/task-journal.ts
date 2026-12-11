@@ -205,10 +205,20 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		for (const [taskId, rec] of [...ledger]) {
 			if (!rec.run?.sessionId) continue;
 			if (nextMap.has(taskId)) continue;
-   // If the record never reached pending_review, was not reported and has no formal delivery result, keep the old "drop the snapshot outright" semantics and delete the whole row;
+   // A row that never reached pending_review, was not reported and has no delivery text is kept when this round's report already landed (see below), otherwise the snapshot is dropped outright;
    // otherwise clear only the run snapshot and keep the pending-review task.
 			if (rec.state !== "pending_review" && !rec.reportedDone && !rec.lastReportText) {
-				ledger.delete(taskId);
+				// Crash window: this round's report is already on disk, yet the ledger never recorded the submission (a member may write `reports/<id>.md`
+				// itself before `report(done)` lands). Deleting the row drops the ticket for good - no task-history, no metric, nothing left for
+				// `finish_task` to accept - so keep it visible as pending_review and drop only the credential. `readTasks` filters the same way
+				// (`isTaskReportSettled`), so recovery never re-runs the round and never delivers a second receipt.
+				const stored = toStoredTask(rec);
+				if (stored && isTaskReportSettled(paths, stored)) {
+					rec.state = "pending_review";
+					clearTaskRun(rec);
+				} else {
+					ledger.delete(taskId);
+				}
 			} else {
 				clearTaskRun(rec);
 			}

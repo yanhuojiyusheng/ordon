@@ -292,6 +292,47 @@ it("task-model/f7-stuck-route: the stuck reminder delivers before emit, and an e
 	}
 });
 
+// P2: `flushFollowUps`'s non-boss branch handed a rejected insert straight back to the handover book (`catch(toHandover)`). A reject only says "the
+// promise failed", not "the member never saw it", so the same receipts were delivered again on a handover backfill / restart replay - exactly the
+// duplicate `noteUndelivered` (:520) exists to prevent (routeReceipt, flushManagerIdleSteers and deliverSuperiorFollowUp already follow that rule).
+it("task-model/flush-followups-reject: a rejected follow-up insert leaves one warning and no handover copy (no second delivery after restart)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tm-flush-fu-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const warnings: string[] = [];
+		const landed: Array<{ name: string; text: string }> = [];
+		const runtime: TestRuntime = rtOf(new StewardRuntime({
+			cwd: dir,
+			sessionId: "flush-fu",
+			deliverToBoss: () => {},
+			onWarning: (msg) => warnings.push(msg),
+		}));
+		runtime.pool.insert = async () => "";
+		runtime.start();
+		const batcher = (runtime as unknown as {
+			followUpBatcher: { enqueue(owner: string, item: { text: string; kind?: string; from?: string; taskId?: string }): unknown };
+		}).followUpBatcher;
+		batcher.enqueue("w1", { text: "a report that must not be persisted twice", kind: "report", from: "w1", taskId: "t-double" });
+		// "The session landed, then the pipe broke": insert records and throws - the premise of the old duplicate handover copy.
+		runtime.pool.insert = async (name, text) => {
+			landed.push({ name, text });
+			throw new Error("rack pipe broken after land");
+		};
+		expect(runtime.flushFollowUps("w1"), "the flush must still report the delivery as attempted").toBe(true);
+		for (let i = 0; i < 8; i += 1) await Promise.resolve();
+		const handover = handoverModule.readHandover(paths, "fix");
+		expect(landed.length === 1 && landed[0]?.name === "w1" && landed[0]?.text.includes("must not be persisted twice"), `the follow-up should be attempted once: ${JSON.stringify(landed)}`).toBeTruthy();
+		expect(warnings.some((m) => m.includes("not confirmed delivered to w1") && m.includes("t-double")), `a rejected insert must leave one diagnosable warning: ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(handover.length, `a rejected insert must not add a handover copy (restart replay would deliver it twice): ${JSON.stringify(handover)}`).toBe(0);
+		// The buffer was really consumed by the flush (a failure must not keep a phantom copy behind that the next turn delivers again).
+		expect((runtime as unknown as { followUpBatcher: { has(owner: string): boolean } }).followUpBatcher.has("w1"), "the flushed buffer must be empty").toBe(false);
+		runtime.stopAndWait?.();
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 /**
  * Build a scene where "report(done) is registered but the turn has not wrapped up": runTask is stuck on the gate, the member already
  * reported and its accounting bucket sits in `reported`, while `settleDeliveredReport` never runs first (it only runs after the gate opens,

@@ -329,7 +329,12 @@ export class DeliveryController {
 			toHandover();
 			return false;
 		}
-		void this.host.pool.insert(owner, flushed.text, undefined, "followUp").catch(toHandover);
+		// A reject does not mean "not delivered": the member session may have landed the payload already and only the pipe broke, so writing the same
+		// receipts back into the handover book (`toHandover`) delivers them a second time once a backfill or restart replay runs. Same rule as every
+		// other insert site in this file: leave one diagnosable warning (`noteUndelivered`) instead of a duplicate copy.
+		void this.host.pool.insert(owner, flushed.text, undefined, "followUp").catch(() => {
+			this.noteUndelivered(flushed.items.length > 1 ? "aggregated receipt" : "receipt", owner, flushed.items[0]?.taskId);
+		});
 		return true;
 	}
 
