@@ -1,5 +1,5 @@
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as __load1 from "../../src/extension/steward.ts";
 import * as __load0 from "../../src/rack/rack-protocol.ts";
@@ -353,6 +353,235 @@ it("delivery rules: while a manager runs, multiple follow-ups merge and deliver 
 		const handover = readHandover(paths, "core");
 		expect(handover.some((h) => h.text.includes("pre-departure message 1")) && handover.some((h) => h.text.includes("pre-departure message 2")), `on manager departure all buffered follow-ups should move to the handover book: ${JSON.stringify(handover)}`).toBeTruthy();
 		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("idle steer coalescing: boss merges back-to-back report bursts within the debounce window, caps at maxWaitMs, cancels on running, and preserves buffer on reload", async () => {
+	vi.useFakeTimers();
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-idle-coalesce-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const delivered: BossDeliveryRecord[] = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			idleCoalesceMs: 120,
+			idleCoalesceMaxMs: 300,
+			deliverToBoss: (text, delivery) => {
+				delivered.push({ text, delivery });
+				// Simulate steward.ts synchronously marking boss running once sendUserMessage fires.
+				runtime.setBossState("running");
+				return true;
+			},
+		});
+		runtime.start();
+
+		// 1) Three back-to-back reports (2 done steers + 1 progress followUp) 40ms apart while boss is waiting on running members -> coalesce into ONE steer wake-up.
+		runtime.tracker.begin("m1");
+		runtime.setBossState("waiting");
+		runtime.announceToBoss("[report/done from Ada] (task t-1)\nfirst done", true);
+		vi.advanceTimersByTime(40);
+		runtime.announceToBoss("[progress from Ada] (task t-2)\nmid progress", false);
+		vi.advanceTimersByTime(40);
+		runtime.announceToBoss("[report/done from Ada] (task t-3)\nthird done", true);
+		expect(delivered.length, "reports inside the debounce window must wait to coalesce").toBe(0);
+
+		vi.advanceTimersByTime(119);
+		expect(delivered.length, "debounce timer should not fire early").toBe(0);
+		vi.advanceTimersByTime(1);
+		expect(delivered.length === 1 && delivered[0]?.delivery === "steer", `all 3 should merge into 1 steer delivery: ${JSON.stringify(delivered)}`).toBeTruthy();
+		expect(
+			delivered[0]!.text.split("\n\n---\n\n").length === 3 &&
+				delivered[0]!.text.includes("first done") &&
+				delivered[0]!.text.includes("mid progress") &&
+				delivered[0]!.text.includes("third done"),
+			`merged payload must preserve all 3 reports: ${delivered[0]!.text}`,
+		).toBeTruthy();
+
+		// 2) Because deliverToBoss synchronously marked boss running, an immediate follow-on report enters steerBatcher instead of bypassing it.
+		delivered.length = 0;
+		runtime.announceToBoss("[report/done from Ada] (task t-4)\nfourth done while waking", true);
+		expect(delivered.length === 0 && internals(runtime).steerBatcher.count("boss") === 1, "report arriving during waking/running must buffer in steerBatcher").toBeTruthy();
+		expect(runtime.flushSteers("boss"), "turn_end flush should deliver the buffered steer").toBe(true);
+		expect(delivered.length === 1 && delivered[0]?.text.includes("fourth done while waking"), `expected 1 flushed steer: ${JSON.stringify(delivered)}`).toBeTruthy();
+
+		// 3) Continuous burst arriving every 80ms hits maxWaitMs (300ms) instead of starving forever.
+		delivered.length = 0;
+		runtime.setBossState("waiting");
+		runtime.announceToBoss("[report/done from Ada] burst 1", true);
+		vi.advanceTimersByTime(80);
+		runtime.announceToBoss("[report/done from Ada] burst 2", true);
+		vi.advanceTimersByTime(80);
+		runtime.announceToBoss("[report/done from Ada] burst 3", true);
+		vi.advanceTimersByTime(80);
+		runtime.announceToBoss("[report/done from Ada] burst 4", true);
+		expect(delivered.length, "still under 300ms maxWaitMs cap").toBe(0);
+		vi.advanceTimersByTime(60);
+		expect(delivered.length === 1 && delivered[0]!.text.split("\n\n---\n\n").length === 4, `maxWaitMs cap must flush all 4 merged items: ${JSON.stringify(delivered)}`).toBeTruthy();
+
+		// 4) Boss starts running on its own before the debounce timer fires -> timer cancels and items stay in steerBatcher for turn_end.
+		delivered.length = 0;
+		runtime.setBossState("idle");
+		runtime.announceToBoss("[report/done from Ada] pre-user-turn", true);
+		vi.advanceTimersByTime(40);
+		runtime.setBossState("running");
+		vi.advanceTimersByTime(500);
+		expect(delivered.length, "cancelled idle coalesce timer must not fire while boss is running").toBe(0);
+		expect(internals(runtime).steerBatcher.count("boss"), "item must remain in steerBatcher for turn_end").toBe(1);
+
+		// 5) takeBossBuffer during an active idle coalesce window cancels the timer and returns the buffered entry intact.
+		const taken = runtime.takeBossBuffer();
+		expect(taken.length === 1 && taken[0]?.text.includes("pre-user-turn"), "takeBossBuffer must carry out buffered steer").toBeTruthy();
+		runtime.setBossState("idle");
+		runtime.announceToBoss("[report/done from Ada] pre-reload-coalesce", true);
+		const takenIdle = runtime.takeBossBuffer();
+		expect(takenIdle.length === 1 && takenIdle[0]?.text.includes("pre-reload-coalesce"), "takeBossBuffer must drain pending idle-coalesce entry").toBeTruthy();
+		vi.advanceTimersByTime(500);
+		expect(delivered.length, "no stale timer may fire after takeBossBuffer").toBe(0);
+
+		runtime.stop();
+	} finally {
+		vi.useRealTimers();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("idle steer coalescing: manager merges back-to-back subordinate done reports into one steer and hands them over on departure", async () => {
+	vi.useFakeTimers();
+	const { readHandover } = __load2;
+	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-idle-coalesce-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			idleCoalesceMs: 120,
+			idleCoalesceMaxMs: 300,
+			deliverToBoss: () => {},
+		});
+		const inserts: InsertRecord[] = [];
+		runtime.pool.insert = async (name, text, deliveryId, streaming) => {
+			inserts.push({ name, text, deliveryId, streaming });
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+
+		// 1) Manager is idle (not running); two workers submit report(done) plus one progress within 80ms -> merged into ONE steer insert.
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w1", { kind: "report", escalate: false, reportKind: "done", generation: 1, text: "w1 done body" });
+		}
+		vi.advanceTimersByTime(40);
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w2", { kind: "report", escalate: false, reportKind: "progress", generation: 1, text: "w2 progress body" });
+		}
+		vi.advanceTimersByTime(40);
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w2", { kind: "report", escalate: false, reportKind: "done", generation: 1, text: "w2 done body" });
+		}
+		expect(inserts.length, "manager idle reports inside debounce window should not insert yet").toBe(0);
+		vi.advanceTimersByTime(120);
+		expect(inserts.length === 1 && inserts[0]?.name === "m1" && inserts[0]?.streaming === "steer", `manager should receive 1 merged steer: ${JSON.stringify(inserts)}`).toBeTruthy();
+		expect(
+			inserts[0]!.text.split("\n\n---\n\n").length === 3 &&
+				inserts[0]!.text.includes("w1 done body") &&
+				inserts[0]!.text.includes("w2 done body") &&
+				inserts[0]!.text.includes("w2 progress body"),
+			`all 3 subordinate reports should merge for manager: ${inserts[0]!.text}`,
+		).toBeTruthy();
+
+		// 2) Manager departs before the idle coalesce timer fires -> buffered steers move into the department handover book and timer never fires.
+		inserts.length = 0;
+		for (const handler of runtime.pool.eventHandlers) {
+			handler("w1", { kind: "report", escalate: false, reportKind: "done", generation: 1, text: "pre-fire done report" });
+		}
+		expect(inserts.length).toBe(0);
+		await runtime.fire(["m1"]);
+		vi.advanceTimersByTime(500);
+		expect(inserts.length, "fired manager must not receive stale coalesced insert").toBe(0);
+		const handover = readHandover(paths, "core");
+		expect(handover.some((h) => h.text.includes("pre-fire done report")), `buffered steer must move to handover book on manager fire: ${JSON.stringify(handover)}`).toBeTruthy();
+
+		runtime.stop();
+	} finally {
+		vi.useRealTimers();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("steward boss hooks: agent_settled keeps boss running while Pi has pending messages and turn_end waits for async steer enqueue", async () => {
+	const { default: registerSteward } = __load1;
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-waking-hooks-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+		const tools = new Map<string, { name: string; execute(...args: unknown[]): Promise<unknown> }>();
+		let pending = false;
+		const userMsgs: Array<{ text: string; opts: unknown }> = [];
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def: { name: string; execute(...args: unknown[]): Promise<unknown> }) => {
+				tools.set(def.name, def);
+			},
+			on: (ev: string, fn: (payload: unknown, ctx: unknown) => unknown) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: () => {},
+			sendUserMessage: (text: string, opts?: unknown) => {
+				userMsgs.push({ text, opts });
+				// Simulate async input-hook preflight taking 2 ticks before landing in Pi's steeringQueue.
+				setImmediate(() => {
+					setImmediate(() => {
+						pending = true;
+					});
+				});
+			},
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi as unknown as ExtensionAPI);
+		const ctx = {
+			cwd: dir,
+			isIdle: () => !pending,
+			hasPendingMessages: () => pending,
+			sessionManager: { getSessionId: () => "sess-waking-hooks", getBranch: () => [] },
+			ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+		};
+		const emitHook = async (ev: string, payload: unknown) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		try {
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			await mustGet(tools, "get_task", "the get_task tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
+			// Settling while Pi still has pending messages must not regress into waiting or drop the queued turn.
+			pending = true;
+			await emitHook("agent_settled", { aborted: false });
+			expect(userMsgs.length, "settling with hasPendingMessages=true must not fire an extra duplicate delivery").toBe(0);
+		} finally {
+			await emitHook("session_shutdown", { reason: "exit" });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

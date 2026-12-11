@@ -7,7 +7,7 @@ import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectC
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import { departmentOfVacated, loadHandover } from "./handover.js";
-import { mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
+import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
 import { clipText } from "./report.js";
@@ -60,9 +60,81 @@ type DoneRegistration = { registered: false } | { registered: true; record: { as
  */
 export class DeliveryController {
 	private readonly host: RuntimeHost;
+	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
+	}
+
+	private coalesceConfig(): { delayMs: number; maxWaitMs: number } {
+		const rawDelay = this.host.options.idleCoalesceMs ?? 0;
+		const delayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.floor(rawDelay) : 0;
+		const rawMax = this.host.options.idleCoalesceMaxMs ?? IDLE_COALESCE_MAX_MS;
+		const maxWaitMs = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(delayMs, Math.floor(rawMax)) : delayMs;
+		return { delayMs, maxWaitMs };
+	}
+
+	cancelIdleCoalesce(owner?: string): void {
+		if (owner !== undefined) {
+			const entry = this.idleCoalesceTimers.get(owner);
+			if (!entry) return;
+			clearTimeout(entry.timer);
+			this.idleCoalesceTimers.delete(owner);
+			return;
+		}
+		for (const entry of this.idleCoalesceTimers.values()) {
+			clearTimeout(entry.timer);
+		}
+		this.idleCoalesceTimers.clear();
+	}
+
+	private scheduleIdleCoalesce(owner: string, onFlush: () => void): void {
+		const { delayMs, maxWaitMs } = this.coalesceConfig();
+		if (delayMs <= 0) {
+			onFlush();
+			return;
+		}
+		const now = Date.now();
+		const existing = this.idleCoalesceTimers.get(owner);
+		const firstAt = existing?.firstAt ?? now;
+		if (existing) clearTimeout(existing.timer);
+		const remaining = Math.max(0, firstAt + maxWaitMs - now);
+		const waitMs = Math.min(delayMs, remaining);
+		const timer = setTimeout(() => {
+			this.idleCoalesceTimers.delete(owner);
+			onFlush();
+		}, waitMs);
+		timer.unref();
+		this.idleCoalesceTimers.set(owner, { timer, firstAt });
+	}
+
+	private flushManagerIdleSteers(owner: string): void {
+		if (this.host.closing || this.host.stopped) return;
+		const steers = this.host.steerBatcher.flush(owner);
+		const followUps = this.host.followUpBatcher.flush(owner);
+		if (!steers && !followUps) return;
+		const items = [...(steers?.items ?? []), ...(followUps?.items ?? [])];
+		const payload = mergeFollowUpTexts(items);
+		const recipient = this.host.reload().members[owner];
+		const department = recipient?.department ?? items[0]?.department;
+		const toHandover = () => {
+			for (const entry of items) {
+				this.host.queueHandover(entry.department ?? department, {
+					kind: entry.kind ?? "receipt",
+					from: entry.from ?? "?",
+					to: owner,
+					taskId: entry.taskId,
+					text: entry.text,
+				});
+			}
+		};
+		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
+			toHandover();
+			return;
+		}
+		void this.host.pool.insert(owner, payload, undefined, "steer").catch(() => {
+			this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, items[0]?.taskId);
+		});
 	}
 
 	/**
@@ -94,6 +166,15 @@ export class DeliveryController {
 				this.host.steerBatcher.enqueue("boss", { text });
 				return;
 			}
+			if (this.coalesceConfig().delayMs > 0) {
+				// While boss is idle/waiting, coalesce back-to-back report/steer bursts inside a short micro-window so they wake boss in one merged message.
+				this.host.steerBatcher.enqueue("boss", { text });
+				this.scheduleIdleCoalesce("boss", () => {
+					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+					this.flushFollowUps("boss");
+				});
+				return;
+			}
 			const existing = this.host.steerBatcher.flush("boss");
 			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
@@ -113,6 +194,14 @@ export class DeliveryController {
 					this.host.steerBatcher.enqueue("boss", entry);
 				}
 			}
+			return;
+		}
+		if (this.coalesceConfig().delayMs > 0) {
+			this.host.followUpBatcher.enqueue("boss", { text }, { allowSteer: false });
+			this.scheduleIdleCoalesce("boss", () => {
+				if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+				this.flushFollowUps("boss");
+			});
 			return;
 		}
 		const existingSteer = this.host.steerBatcher.flush("boss");
@@ -166,6 +255,11 @@ export class DeliveryController {
 			}
 			return;
 		}
+		if (this.idleCoalesceTimers.has(owner)) {
+			// An idle steer wake-up burst is already coalescing for this manager; fold this follow-up into the same batch.
+			this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
+			return;
+		}
 		const existing = this.host.followUpBatcher.flush(owner);
 		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
 		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => {
@@ -176,6 +270,7 @@ export class DeliveryController {
 
 	flushSteers(owner: string): boolean {
 		if (owner !== "boss") return false;
+		this.cancelIdleCoalesce("boss");
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
 		if (this.host.options.deliverToBoss(flushed.text, "steer") === false) {
@@ -188,6 +283,7 @@ export class DeliveryController {
 	}
 
 	flushFollowUps(owner: string): boolean {
+		this.cancelIdleCoalesce(owner);
 		if (owner === "boss") {
 			// The boss side has three sources: the replay queue brought back by reload (first), steer buffered past turn_end (middle), and the regular follow-up buffer (last).
 			// All three must merge into **one** delivery: the merge contract of the regular queue (`\n\n---\n\n` joining, single delivery)
@@ -378,6 +474,7 @@ export class DeliveryController {
 	}
 
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void {
+		this.cancelIdleCoalesce(owner);
 		const released = this.host.waitBarriers.release(owner, "interrupted");
 		if (released?.collected.length) {
 			for (const item of released.collected) {
@@ -394,7 +491,7 @@ export class DeliveryController {
 				);
 			}
 		}
-		for (const item of this.host.followUpBatcher.take(owner)) {
+		for (const item of [...this.host.steerBatcher.take(owner), ...this.host.followUpBatcher.take(owner)]) {
 			this.host.queueHandover(
 				item.department ?? department,
 				{
@@ -535,6 +632,18 @@ export class DeliveryController {
 		) {
 			if (recipient.role === "manager") {
 				if (meta.urgent === true) {
+					const isRunning = this.host.tracker.get(effectiveRoute)?.state === "running";
+					if (!isRunning && this.coalesceConfig().delayMs > 0) {
+						this.host.steerBatcher.enqueue(effectiveRoute, {
+							text,
+							kind: "receipt",
+							from: meta.from,
+							taskId: meta.taskId,
+							department,
+						});
+						this.scheduleIdleCoalesce(effectiveRoute, () => this.flushManagerIdleSteers(effectiveRoute));
+						return "delivered";
+					}
 					const existing = this.host.followUpBatcher.flush(effectiveRoute);
 					const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
 					const fallbackItems = existing
@@ -839,6 +948,20 @@ export class DeliveryController {
 				: undefined;
 			if (intercepted?.action === "buffered") return;
 			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
+			if (urgent && recipient.role === "manager") {
+				const isRunning = this.host.tracker.get(recipient.name)?.state === "running";
+				if (!isRunning && this.coalesceConfig().delayMs > 0) {
+					this.host.steerBatcher.enqueue(recipient.name, {
+						text: payload,
+						kind: "report",
+						from,
+						taskId: event.taskId,
+						department: targetDept,
+					});
+					this.scheduleIdleCoalesce(recipient.name, () => this.flushManagerIdleSteers(recipient.name));
+					return;
+				}
+			}
 			// An urgent blocker / critical report to a running manager must steer-interrupt immediately, never be queued into the regular followUp buffer.
 			const deliveryMode = urgent ? "steer" : undefined;
 			void this.host.pool.insert(recipient.name, payload, undefined, deliveryMode).catch(() =>

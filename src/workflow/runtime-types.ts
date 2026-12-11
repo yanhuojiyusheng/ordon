@@ -168,6 +168,10 @@ export interface StewardRuntimeOptions {
 	/** /** Push a message back into the foreground session (boss receiving a worker's reply); the second argument is the delivery mode.
 	 *  *  Returning `false` means the foreground is unreachable (session closed/switched); both `void` and `true` count as delivered. */
 	deliverToBoss: (text: string, delivery?: BossDelivery) => boolean | void;
+	/** Optional idle/waiting coalescing debounce window (ms) for merging back-to-back report/steer bursts before waking an idle superior (0 disables; foreground uses IDLE_COALESCE_MS). */
+	idleCoalesceMs?: number;
+	/** Hard cap (ms) from the first buffered item in an idle coalescing burst before forcing delivery (defaults to IDLE_COALESCE_MAX_MS). */
+	idleCoalesceMaxMs?: number;
 	/** /** Hook fired when state or team changes, used to refresh the panel. */
 	onChange?: () => void;
 	/** /** Optional visualization event callback (message routing, member activity, join/leave animations); the runtime never touches the UI. */

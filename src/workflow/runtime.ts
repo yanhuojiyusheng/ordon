@@ -823,6 +823,7 @@ export class StewardRuntime {
 		this.awaitingReplyTargets.clear();
 		this.talkDeliveriesInFlight.clear();
 		this.wakingWaiters.clear();
+		this.delivery.cancelIdleCoalesce();
 		this.followUpBatcher.clear();
 		this.steerBatcher.clear();
 		// // The replay queue is **not** cleared: the regular queue has `preserveFollowUps()` to move entries into the handover ledger, this one has no equivalent,
@@ -2147,6 +2148,7 @@ export class StewardRuntime {
 
 	/** /** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
 	takeBossBuffer(): QueuedFollowUp[] {
+		this.delivery.cancelIdleCoalesce("boss");
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
 		return [
@@ -2499,6 +2501,7 @@ export class StewardRuntime {
 	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----
 
 	setBossState(state: string): void {
+		if (state === "running") this.delivery.cancelIdleCoalesce("boss");
 		if (this.bossLiveState === state) return;
 		const prev = this.bossLiveState;
 		this.bossLiveState = state;
@@ -2565,7 +2568,9 @@ export class StewardRuntime {
 				st.state === "waiting" &&
 				this.team.members[st.name] &&
 				!this.stoppingMembers.has(st.name) &&
-				!this.pausedTarget(st.name)
+				!this.pausedTarget(st.name) &&
+				!this.steerBatcher.has(st.name) &&
+				!this.followUpBatcher.has(st.name)
 			) {
 				waiters.add(st.name);
 			}
@@ -2573,7 +2578,9 @@ export class StewardRuntime {
 		if (waiters.size === 0) return;
 
 		const activeNodes = new Set<string>();
-		if (this.bossLiveState === "running") activeNodes.add("boss");
+		if (this.bossLiveState === "running" || this.steerBatcher.has("boss") || this.followUpBatcher.has("boss")) {
+			activeNodes.add("boss");
+		}
 		for (const st of this.tracker.all()) {
 			if (st.state === "running" && this.team.members[st.name]) activeNodes.add(st.name);
 		}
@@ -2584,7 +2591,7 @@ export class StewardRuntime {
 			if (count > 0 && (target === "boss" || this.team.members[target])) activeNodes.add(target);
 		}
 		for (const name of Object.keys(this.team.members)) {
-			if (this.followUpBatcher.has(name)) activeNodes.add(name);
+			if (this.followUpBatcher.has(name) || this.steerBatcher.has(name)) activeNodes.add(name);
 		}
 
 		const edges = new Map<string, string[]>();

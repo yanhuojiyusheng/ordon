@@ -31,7 +31,7 @@ import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type Turn
 import { shellJoin } from "../workflow/readonly.js";
 import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
-import type { QueuedFollowUp } from "../workflow/followup-batch.js";
+import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
@@ -911,6 +911,33 @@ export default function (pi: ExtensionAPI) {
 		bossWait = undefined;
 	};
 
+	let bossWakingTimer: ReturnType<typeof setTimeout> | undefined;
+	const clearBossWakingGuard = (): void => {
+		if (bossWakingTimer) {
+			clearTimeout(bossWakingTimer);
+			bossWakingTimer = undefined;
+		}
+	};
+	/**
+	 * Immediately mark boss as running when a wake-up/steer delivery is handed to Pi, closing the async preflight
+	 * window before `before_agent_start` / `turn_start` so subsequent reports enter `steerBatcher` instead of
+	 * bypassing into Pi's one-at-a-time steering queue. A 3s unref'd safety net recovers back to idle if Pi ever
+	 * rejects `sendUserMessage` asynchronously before starting a run.
+	 */
+	const markBossWaking = (): void => {
+		cancelBossWait();
+		runtime?.setBossState("running");
+		clearBossWakingGuard();
+		bossWakingTimer = setTimeout(() => {
+			bossWakingTimer = undefined;
+			if (lastCtx?.isIdle?.() && !lastCtx?.hasPendingMessages?.()) {
+				runtime?.setBossState("idle");
+				runtime?.flushFollowUps("boss");
+			}
+		}, 3_000);
+		bossWakingTimer.unref();
+	};
+
 	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
 		cwd: rt.cwd,
 		get team() {
@@ -1033,6 +1060,7 @@ export default function (pi: ExtensionAPI) {
 		const previousSessionId = runtimeSessionId;
 		const previousCwd = previous?.cwd;
 		cancelBossWait();
+		clearBossWakingGuard();
 		pendingTaskStaffing = false;
 		syncBossCodemode(false);
 		const previousView = viewController;
@@ -1121,6 +1149,8 @@ export default function (pi: ExtensionAPI) {
 				defaultModel: bossModelOf(ctx),
 				requestHireApproval: (request, signal) =>
 					hireApprovalDialog(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
+				idleCoalesceMs: IDLE_COALESCE_MS,
+				idleCoalesceMaxMs: IDLE_COALESCE_MAX_MS,
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// Land in the boss session as role:"user" instead of inventing a custom message — the boss can keep working next turn.
 					// sendUserMessage delivers synchronously and throws by itself when the session has been swapped; catching the exception here is enough.
@@ -1131,6 +1161,9 @@ export default function (pi: ExtensionAPI) {
 						// No recipient (session closed/switched): do not pretend it was delivered — the runtime puts it back into the buffer accordingly and retries when delivery is possible.
 						return false;
 					}
+					// Synchronously flip bossState="running" so back-to-back reports arriving during Pi's async sendUserMessage preflight
+					// are buffered into steerBatcher instead of bypassing into separate one-at-a-time steers.
+					markBossWaking();
 					return true;
 				},
 				onChange: () => {
@@ -1585,6 +1618,7 @@ export default function (pi: ExtensionAPI) {
 	// If the user has just explicitly dispatched a task via `/steward <task>`, inject the recruitment/headcount guidance once in that turn as a hidden custom message (without disturbing the system prompt cache).
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
+		clearBossWakingGuard();
 		bossAwaitingReply = false;
 		runtime?.setBossState("running");
 		const activeInMode = Boolean(ui?.inMode);
@@ -1745,19 +1779,29 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_start", () => {
 		bossTrace.onTurnStart(false);
 		cancelBossWait();
+		clearBossWakingGuard();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		runtime?.setBossState("running");
 		viewFeed.onBossTurnStart();
 	});
-	pi.on("turn_end", async (event) => {
+	pi.on("turn_end", async (event, ctx) => {
 		if (event?.outcome === "aborted") return;
 		const msg = event?.message as { stopReason?: unknown } | undefined;
 		if (msg?.stopReason === "aborted") return;
 		// Steers arriving concurrently while a boss turn is running are merged into one injection at the turn_end boundary;
-		// pi.sendUserMessage internally goes through the async input hook and re-enters agent.steeringQueue, yielding one tick so Pi's immediately following
-		// getSteeringMessages() reads this merged steer right away.
+		// pi.sendUserMessage runs async input-hook preflight before pushing into agent.steeringQueue, so wait (bounded)
+		// until Pi reports a pending message so the immediately following getSteeringMessages() picks up this merged steer.
 		if (runtime?.flushSteers("boss")) {
-			await new Promise<void>((resolve) => setImmediate(resolve));
+			const checkPending = ctx?.hasPendingMessages;
+			if (typeof checkPending === "function") {
+				const deadline = Date.now() + 50;
+				for (let i = 0; i < 16; i += 1) {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					if (checkPending.call(ctx) || Date.now() >= deadline) break;
+				}
+			} else {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+			}
 		}
 	});
 	pi.on("tool_result", (event, ctx) => {
@@ -1780,20 +1824,29 @@ export default function (pi: ExtensionAPI) {
 		runtime?.persistBossTiming(bossTiming);
 		// Do not live.clear() unconditionally in agent_settled: the state block holds only slow-changing structure, and freezing in place across turns preserves the prefix cache;
 		// re-anchor only when scope changes, on a warning reanchor, on compaction or on a session-tree switch.
+		clearBossWakingGuard();
 		// Handle interruptions / queued input / buffered receipts first, and switch bossState="waiting" only once waiting is really the next state,
 		// avoiding setting waiting synchronously and tripping checkWaitStalls() as a false orphan, or leaving a waiting state behind when aborted/pending hits.
-		if (event.aborted || ctx.hasPendingMessages?.()) {
+		if (event.aborted) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			runtime?.setBossState("idle");
-			if (event.aborted) return;
+			return;
+		}
+		if (ctx.hasPendingMessages?.()) {
+			cancelBossWait();
+			runtime?.releaseWaitBarrier("boss", "interrupted", true);
+			// Pi already has a pending message and is starting the next turn immediately: keep bossState="running" so arriving
+			// steers merge in steerBatcher instead of bypassing into separate one-at-a-time steers.
+			markBossWaking();
+			return;
 		}
 		// Multiple follow-ups staged while the boss is running are merged and delivered in one go when this turn settles (the display format is unchanged).
 		// Replay entries brought back by reload are already folded into the same `flushFollowUps`, so there is only one delivery path here.
-		if (!event.aborted && runtime?.flushFollowUps("boss")) {
+		if (runtime?.flushFollowUps("boss")) {
 			cancelBossWait();
 			runtime.releaseWaitBarrier("boss", "interrupted", true);
-			runtime.setBossState("idle");
+			// flushFollowUps already triggered deliverToBoss → markBossWaking() which keeps bossState="running" until the new turn starts.
 			return;
 		}
 		runtime?.setBossState(bossWait ? "waiting" : "idle");
@@ -1839,6 +1892,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_tree", (event, ctx) => {
 		cancelBossWait();
+		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);

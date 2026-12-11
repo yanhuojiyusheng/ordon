@@ -19,6 +19,12 @@
 /** Follow-up count threshold (inclusive) that triggers immediate merged injection (steer). */
 export const FOLLOWUP_STEER_THRESHOLD = 5;
 
+/** Default idle/waiting coalescing debounce window (ms) for merging back-to-back report/steer bursts before waking an idle superior. */
+export const IDLE_COALESCE_MS = 120;
+
+/** Hard cap (ms) from the first item in an idle coalescing burst so continuous traffic never starves wake-up. */
+export const IDLE_COALESCE_MAX_MS = 500;
+
 export interface QueuedFollowUp {
 	text: string;
 	kind?: "report" | "receipt";
