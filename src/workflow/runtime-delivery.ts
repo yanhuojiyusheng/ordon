@@ -1091,7 +1091,18 @@ export class DeliveryController {
 				if (!alreadyBound) {
 					setImmediate(() => {
 						if (this.host.stopped || this.host.closing) return;
-						void this.host.bindMemberWorktree(actor.name, ensured.record);
+						// Fire-and-forget keeps the RPC reply off the child's idle wait, but the outcome must not disappear: a timed-out cwd switch is exactly the
+						// case where the member keeps a ghost shared lock on the new department worktree, so surface it instead of silently dropping the promise.
+						void this.host
+							.bindMemberWorktree(actor.name, ensured.record)
+							.then((warn) => {
+								if (warn) this.host.onWarning(`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${warn}`);
+							})
+							.catch((error: Error) => {
+								this.host.onWarning(
+									`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${error.message}. Run worktree({ action: "init" }) again to retry the switch and release any stale hold.`,
+								);
+							});
 					});
 				}
 				const note = alreadyBound

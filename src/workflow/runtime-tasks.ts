@@ -4019,7 +4019,11 @@ export class TaskController {
 					: undefined);
 		const homeWarning = home ? await this.host.bindMemberWorktree(target, home) : undefined;
 		if (homeWarning) this.host.onWarning(`${target} could not settle into the department worktree: ${homeWarning}`);
-		if ((!home || homeWarning) && this.host.worktrees.isBound(target)) await this.host.releaseWorktree(target, { requireConfirmed: true });
+		// The fallback must cover a binding that was rolled back after a timed-out cwd switch: `isBound` is false then, but the pool still registers the
+		// directory (and the child may hold its lock), so `hasRegisteredDir` decides instead of the in-memory binding alone.
+		if ((!home || homeWarning) && this.host.worktrees.hasRegisteredDir(target, home?.path)) {
+			await this.host.releaseWorktree(target, { requireConfirmed: true });
+		}
 		// Read-only analysis ticket (`readOnly: true`): skip sub-department/parallel worktree isolation and the main write lock, allowing several workers of the same department to research read-only in parallel,
 		// with the rack-side read-only guard hard-blocking repository file rewrites (only `.pi/steward/tmp/` design drafts are let through).
 		const effectiveWriteTask = this.host.isWriteTask(target) && pending.readOnly !== true;

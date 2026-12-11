@@ -561,7 +561,17 @@ export class StewardRuntime {
 		// // After a restart a binding kept only in memory is lost: incumbent managers of an existing department main branch become resident again automatically (unstarted sessions only register the directory, effective at startup).
 		for (const member of Object.values(this.team.members)) {
 			if (member.role !== "manager") continue;
-			void this.ensureHomeWorktree(member.name).catch(() => {});
+			// Fire-and-forget must not hide a failed residency: a timed-out cwd switch leaves a ghost hold on the department worktree, so report it and let the
+			// next `worktree({ action: "init" })` / settle re-release it instead of leaving the failure to a silent catch.
+			void this.ensureHomeWorktree(member.name)
+				.then((result) => {
+					if (result.warning) {
+						this.options.onWarning?.(`${member.name} could not become resident in the department worktree at startup: ${result.warning}`);
+					}
+				})
+				.catch((error: Error) => {
+					this.options.onWarning?.(`${member.name}: restoring the department worktree residency failed: ${error.message}`);
+				});
 		}
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;

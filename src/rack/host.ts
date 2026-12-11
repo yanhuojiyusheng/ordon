@@ -468,11 +468,13 @@ export class RackProcess {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
 		const want = { cwd: dir ?? this.cwd, worktreeLock };
+		// Register the wanted directory **before** sending the frame: a `setDir(cwd)` timeout leaves the child possibly already moved into (and
+		// holding the checkout lock of) the new directory, so the registration must survive the rejection to keep that ghost lock traceable and releasable.
+		if (dir) this.dirs.set(member, want);
+		else this.dirs.delete(member);
 		if (this.spawned.has(member)) {
 			await this.send(this.spawnFrame(member, "cwd", want), SET_DIR_TIMEOUT_MS, "setDir(cwd)");
 		}
-		if (dir) this.dirs.set(member, want);
-		else this.dirs.delete(member);
 	}
 
 	/** Lazily leave the isolation directory: release only the isolated session and checkout lock, no eager cold start in the main directory (the next assignment creates by target directory). */
@@ -1832,12 +1834,14 @@ export class RackPool implements Host {
 	setMemberDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
 		return this.changeBinding(member, async () => {
 			const rack = this.racks.get(this.memberRack.get(member) ?? "");
+			// Same ordering as `setDir`: a timed-out cwd switch must still leave the directory registration behind, otherwise the ghost shared
+			// lock held by the child process becomes invisible and every later merge/drop of that checkout hits an unsettleable ProjectBusyError.
+			if (dir) this.memberDirs.set(member, { cwd: dir, worktreeLock });
 			if (rack) {
 				if (dir) await rack.setDir(member, dir, worktreeLock);
 				else await rack.releaseDir(member);
 			}
-			if (dir) this.memberDirs.set(member, { cwd: dir, worktreeLock });
-			else this.memberDirs.delete(member);
+			if (!dir) this.memberDirs.delete(member);
 		});
 	}
 
@@ -1914,6 +1918,13 @@ export class RackPool implements Host {
 	/** Working directory the member currently points at (the project's main directory by default). */
 	memberDir(member: string): string | undefined {
 		return this.memberDirs.get(member)?.cwd;
+	}
+
+	/** Every registered member directory binding (`member` → directory), including registrations whose cwd frame timed out. */
+	memberDirRegistrations(): Iterable<[string, string]> {
+		const entries: Array<[string, string]> = [];
+		for (const [member, dir] of this.memberDirs) entries.push([member, dir.cwd]);
+		return entries;
 	}
 
 	/** The member's role, dedicated prompt, codename, superior and model config are remembered with the session and rebuilt as-is after a process relaunch. */

@@ -244,12 +244,16 @@ export class WorktreeCoordinator {
 	 */
 	async releaseWorktree(member: string, options: { requireConfirmed?: boolean } = {}): Promise<string | undefined> {
 		const current = this.boundWorktrees.get(member);
-		if (!current) return undefined;
+		// No in-memory binding is not the same as "no holder": a timed-out/rolled-back cwd switch leaves only the pool registration, and the
+		// child process may still hold the checkout's shared lock. That ghost registration must be releasable, otherwise merge/drop can never win the exclusive lock.
+		const ghostDir = current ? undefined : this.ghostDirOf(member);
+		if (!current && !ghostDir) return undefined;
+		const dir = current?.dir ?? (ghostDir as string);
 		let confirmed = false;
 		let reason = "reset of the member directory is not confirmed";
 		let reasonZh = "成员目录复位未确认";
 		try {
-			const result = await this.pool.releaseMemberDir(member, current.dir);
+			const result = await this.pool.releaseMemberDir(member, dir);
 			// Old fake-pool/stub returning void is treated as a successful reset (`setMemberDir` not throwing means confirmed).
 			confirmed = result?.confirmed !== false;
 			if (result && result.confirmed === false && result.reason) {
@@ -262,6 +266,12 @@ export class WorktreeCoordinator {
 		}
 		// A new binding (new task/new worktree) may have been installed during the reset: that lock is not ours, never release it.
 		const replaced = this.boundWorktrees.get(member) !== current;
+		if (!current) {
+			// Ghost registration: no in-memory lock belongs to this process; the pool-side release already cleared (confirmed) or kept (unconfirmed) the directory trace.
+			if (confirmed) return undefined;
+			if (options.requireConfirmed) throw new WorktreeError(reason, reasonZh);
+			return `the member directory could not be reset: ${reason}. The isolation directory stays protected; review it after the member leaves.`;
+		}
 		if (!replaced && confirmed) {
 			this.boundWorktrees.delete(member);
 			current.release();
@@ -362,7 +372,28 @@ export class WorktreeCoordinator {
 		for (const [member, bound] of this.boundWorktrees) {
 			if (bound.dir === dir) holders.push(member);
 		}
+		// A timed-out cwd switch can leave the child holding the shared lock while the in-memory binding was rolled back: the pool registration is
+		// the remaining evidence of that residency, so it joins the holder set instead of letting the ghost lock block merge/drop forever.
+		for (const [member, registered] of this.pool.memberDirRegistrations()) {
+			if (registered === dir && !holders.includes(member)) holders.push(member);
+		}
 		return holders;
+	}
+
+	/** Registered directory of a member whose in-memory binding was rolled back, but still owned by a known worktree record. */
+	private ghostDirOf(member: string): string | undefined {
+		const dir = this.pool.memberDir(member);
+		if (!dir || dir === this.cwd) return undefined;
+		// Only a directory a worktree record still claims counts: resetting a stray registration in the main directory would drop an unrelated live session.
+		return this.worktreeList().some((record) => record.path === dir) ? dir : undefined;
+	}
+
+	/** Whether the member is bound to, or still registered at, the given directory (ghost registrations included); `dir` defaults to any binding/registration. */
+	hasRegisteredDir(member: string, dir?: string): boolean {
+		const bound = this.boundWorktrees.get(member)?.dir;
+		const registered = this.pool.memberDir(member);
+		if (dir === undefined) return bound !== undefined || registered !== undefined;
+		return bound === dir || registered === dir;
 	}
 
 	/**
@@ -1617,7 +1648,10 @@ export class WorktreeCoordinator {
 			if (error instanceof ProjectBusyError) {
 				return {
 					ok: false,
-					...msg(`the isolation directory of task ${taskId} is in use or under review; retry later.`, `任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。`),
+					...msg(
+						`the isolation directory of task ${taskId} is in use or under review; retry later. If it stays busy after every member turn ended, a member session may still hold the directory after a timed-out switch: run worktree({ action: "init" }) again to re-release that hold.`,
+						`任务 ${taskId} 的隔离目录正在使用或验收，稍后再试。若所有成员回合已结束仍持续占用，可能是 cwd 切换超时后遗留的成员会话仍持旧目录：请再次执行 worktree({ action: "init" }) 以重新释放该占用。`,
+					),
 				};
 			}
 			return { ok: false, message: (error as Error).message };
