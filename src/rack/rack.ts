@@ -103,11 +103,13 @@ import {
 } from "./member-tasks.ts";
 import {
 	checkMemberWait,
+	checkPostDoneToolCall,
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
 	memberLanguageOf,
 	memberRpcTimeoutReply,
+	shouldDeferAndSealDoneReport,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
@@ -117,6 +119,7 @@ import {
 	type MemberRpcPayload,
 	resolveConfiguredModelForMember,
 	type MemberRpcReply,
+	type RackEvent,
 	normalizeMemberCompaction,
 	resolveStewardRoot,
 	sliceInflightAnswers,
@@ -211,6 +214,10 @@ interface SessionEntry {
 	pendingSteers: ReturnType<typeof createSteerQueue>;
 	/** The `agent_settled` hook already queued the fallback steer continuation, so this `forwardEvent` must not close the task early or emit settled. */
 	drainingSteer?: boolean;
+	/** Set when the member submits `report(kind="done")` on its sole active task: blocks further tool calls during the closing turn until `agent_settled` or a new steer/prompt. */
+	doneSealedTaskId?: string;
+	/** Non-escalated sole-task `report(done)` events held until `agent_settled` (emitted right after final `usage` and before `settled`). */
+	deferredDoneReports: RackEvent[];
 	/**
 	 * Assignments without a receipt yet: promptId → its original text and the message index at delivery time.
 	 *
@@ -386,6 +393,11 @@ function createMemberContextExtension(
 				});
 			}
 			return { messages: messages as typeof event.messages };
+		});
+		pi.on("tool_call", (event) => {
+			const entry = sessions.get(name);
+			if (!entry || entry.generation !== generation) return undefined;
+			return checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
 		});
 		pi.on("tool_result", (event, ctx) => {
 			const payload = trace.onToolResult(event);
@@ -734,6 +746,8 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			}
 			// agent_end may still have queued messages; only the final settled decides whether to park or deliver.
 			if (kind === "agent_settled") {
+				entry.doneSealedTaskId = undefined;
+				flushDeferredDoneReports(entry);
 				if (entry.drainingSteer) {
 					// The `agent_settled` extension hook already queued the fallback steer into Pi's `_deferredSettledActions`,
 					// which continues the next turn automatically right after, so settle and idle switching are skipped here.
@@ -835,6 +849,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 			name, session, modelRuntime: opened.modelRuntime, busy: false, promptGate: createPromptGate(), generation, cwd, modelSpec, thinkingSpec, codemode, readonlySandbox, compactionKey, checkout,
 			trace,
 			pendingSteers: previousSession && existing ? existing.pendingSteers : createSteerQueue(),
+			deferredDoneReports: previousSession && existing ? existing.deferredDoneReports : [],
 			inflight: previousSession && existing ? existing.inflight : new Map(),
 			wait: previousSession ? existing?.wait : undefined,
 		};
@@ -1161,6 +1176,21 @@ async function openMemberSession(
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
 	const parentDepartment = typeof cmd.parentDepartment === "string" ? cmd.parentDepartment : "";
+	const listOwnOpenTasks = () => {
+		// Both `plan` task binding and `report(done)` auto-binding rely on this list: an unreadable ledger must not silently return an empty table,
+		// but throw a recognizable error instead, preventing "bound to the wrong task" or "thought there was nothing to do".
+		const disk = readDiskTaskLedger(stewardRoot);
+		if (!disk.ok) {
+			throw new Error(
+				`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
+			);
+		}
+		return disk.tasks.flatMap((r) =>
+			r.target === name && typeof r.taskId === "string" && r.taskId
+				? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
+				: [],
+		);
+	};
 	const customTools = createMemberTools(
 		tools,
 		generation,
@@ -1177,7 +1207,27 @@ async function openMemberSession(
 					entry.awaitingReply = true;
 				} else if (event.kind === "report") {
 					if (event.reportKind === "blocker") entry.awaitingReply = true;
-					else if (event.reportKind === "done") entry.awaitingReply = false;
+					else if (event.reportKind === "done") {
+						entry.awaitingReply = false;
+						let openTasks: Array<{ taskId: string; state?: string }> = [];
+						try {
+							openTasks = listOwnOpenTasks();
+						} catch {
+							openTasks = [];
+						}
+						if (
+							shouldDeferAndSealDoneReport({
+								busy: entry.busy,
+								escalate: event.escalate,
+								taskId: event.taskId,
+								openTasks,
+							})
+						) {
+							entry.doneSealedTaskId = event.taskId;
+							entry.deferredDoneReports.push(event);
+							return true;
+						}
+					}
 				}
 			}
 			return send({ type: "event", name, event });
@@ -1233,21 +1283,7 @@ async function openMemberSession(
 			return undefined;
 		},
 		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
-		() => {
-			// Both `plan` task binding and `report(done)` auto-binding rely on this list: an unreadable ledger must not silently return an empty table,
-			// but throw a recognizable error instead, preventing "bound to the wrong task" or "thought there was nothing to do".
-			const disk = readDiskTaskLedger(stewardRoot);
-			if (!disk.ok) {
-				throw new Error(
-					`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
-				);
-			}
-			return disk.tasks.flatMap((r) =>
-				r.target === name && typeof r.taskId === "string" && r.taskId
-					? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
-					: [],
-			);
-		},
+		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
 		() => memberLanguageOf(stewardRoot),
@@ -1438,10 +1474,20 @@ function submitCustomMessage(
  *   continues the next turn, and `drainingSteer` keeps this turn's `forwardEvent` from settling early;
  * - `idle`: fallback relay for an earlier `prompt` that failed during pre-check and never entered `agent_start`, so queued steers do not linger.
  */
+function flushDeferredDoneReports(entry: SessionEntry): void {
+	if (entry.deferredDoneReports.length === 0) return;
+	const queued = entry.deferredDoneReports.splice(0);
+	for (const event of queued) {
+		send({ type: "event", name: entry.name, event });
+	}
+}
+
 function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" | "idle"): boolean {
 	if (closingSessions || entry.stopping || sessions.get(entry.name) !== entry) return false;
 	const merged = entry.pendingSteers.drain();
 	if (merged === undefined) return false;
+	entry.doneSealedTaskId = undefined;
+	flushDeferredDoneReports(entry);
 	const message = { customType: "steward-receipt", content: merged, display: true };
 	const options = { triggerTurn: true, deliverAs: "steer" as const };
 	if (phase === "turn_end") {
@@ -1524,6 +1570,14 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 		// and a lingering busy would make every delivery after reconnect queue as "still in flight", never reaching settlement.
 		entry.busy = false;
 		entry.stopping = false;
+		entry.doneSealedTaskId = undefined;
+		try {
+			const stats = reconciledUsageOf(entry);
+			send({ type: "event", name: entry.name, event: { kind: "usage", generation: entry.generation, usage: stats.tokens, cost: stats.cost } });
+		} catch {
+			// Best-effort usage push before flushing deferred reports and abort settled.
+		}
+		flushDeferredDoneReports(entry);
 		for (const id of cancelledIds) {
 			send({ type: "event", name: entry.name, event: { kind: "settled", generation: entry.generation, id, error: "task stopped" } });
 		}
@@ -1678,6 +1732,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				if (entry.stopping) throw new Error(`${name} is stopping`);
 				const wasBusy = entry.busy;
 				entry.busy = true;
+				entry.doneSealedTaskId = undefined;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {
@@ -1770,6 +1825,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					} catch (error) {
 						// The tracked assignment has already been acked, so only the failure can be reported here.
 						// The error must be carried: without it, it reads as "finished but said nothing" and the foreground records unknown/success (H4).
+						entry.doneSealedTaskId = undefined;
+						flushDeferredDoneReports(entry);
 						if (promptId) {
 							if (!entry.inflight.delete(promptId)) return;
 							send({

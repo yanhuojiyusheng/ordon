@@ -515,6 +515,51 @@ export function checkReadOnlyRoleToolCall(
 	return undefined;
 }
 
+/**
+ * Decide whether a member's `report(kind="done")` should seal the remainder of the current turn
+ * and defer emitting the `report` frame until `agent_settled` (after final `usage` has been pushed).
+ *
+ * Deferring & sealing applies only to a non-escalated `report(done)` on the member's sole remaining
+ * active/queued task while the member is mid-turn (`busy`):
+ * - Prevents post-done tool sprees (e.g. extra `bash`/`plan` calls mutating an already-submitted worktree),
+ * - Guarantees final turn usage (both the report turn and closing stop turn) reaches the host BEFORE
+ *   the superior is woken to run `worktree(merge)` / `finish_task(done)`,
+ * - Leaves concurrent multi-task turns and critical escalations immediate.
+ */
+export function shouldDeferAndSealDoneReport(input: {
+	busy: boolean;
+	escalate: boolean;
+	taskId?: string;
+	openTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
+}): boolean {
+	if (!input.busy || input.escalate) return false;
+	const submittedId = input.taskId?.trim();
+	if (!submittedId) return false;
+	const otherActionable = input.openTasks.some((t) => {
+		const id = t.taskId?.trim();
+		if (!id || id === submittedId) return false;
+		return t.state === undefined || t.state === "active" || t.state === "queued";
+	});
+	return !otherActionable;
+}
+
+/**
+ * `tool_call` guard active after a member has submitted `report(kind="done")` on its sole active task:
+ * blocks any further tool calls in the closing turn so the worktree stays frozen and the turn finishes
+ * immediately for superior review and merge.
+ */
+export function checkPostDoneToolCall(
+	sealedTaskId: string | undefined,
+	record: { toolName?: string },
+): { block: true; reason: string } | undefined {
+	if (!sealedTaskId) return undefined;
+	const toolName = record.toolName?.trim() || "more tools";
+	return {
+		block: true,
+		reason: `Task ${sealedTaskId} was already submitted via report(kind="done"); do not call ${toolName} — end this turn now with a brief closing line so your superior can review and merge.`,
+	};
+}
+
 export interface InflightPrompt {
 	text: string;
 	from: number;

@@ -2375,7 +2375,7 @@ export class StewardRuntime {
 	finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
 	}

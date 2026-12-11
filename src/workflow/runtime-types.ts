@@ -349,7 +349,11 @@ export interface RuntimeHost {
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
 	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
-	finishTask(actor: string, taskId: string, opts?: { outcome?: "done" | "cancelled"; summary?: string }): Promise<FinishTaskResult>;
+	finishTask(
+		actor: string,
+		taskId: string,
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number },
+	): Promise<FinishTaskResult>;
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],

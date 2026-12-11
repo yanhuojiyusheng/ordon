@@ -2,8 +2,11 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
+import { checkPostDoneToolCall, shouldDeferAndSealDoneReport } from "../../src/rack/rack-protocol.js";
+import { ZERO_USAGE, type MemberUsage } from "../../src/team/types.js";
 import { registerBossTools } from "../../src/tools/boss/index.js";
 import { createMemberTools } from "../../src/tools/member/index.js";
+import { readTaskMetrics } from "../../src/workflow/metrics.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
@@ -235,6 +238,202 @@ it("settleWorktree(merge) waits for an already-reported task's in-flight wrap-up
 		const merged = await mergePromise;
 		expect(merged.ok, `merge should wait for wrap-up and succeed in one shot: ${merged.message}`).toBe(true);
 		expect(git(dir, ["show", "HEAD:deliverable.txt"]).stdout.trim()).toBe("translated");
+	} finally {
+		finishTurnGate?.();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("rack post-done seal: non-escalated sole-task report(done) defers emission and blocks trailing tool calls; multi-task and escalations stay unsealed", () => {
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: true,
+			escalate: false,
+			taskId: "t-1",
+			openTasks: [{ taskId: "t-1", state: "active" }],
+		}),
+	).toBe(true);
+
+	// Another already-pending_review task does not prevent sealing the sole active task.
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: true,
+			escalate: false,
+			taskId: "t-2",
+			openTasks: [
+				{ taskId: "t-1", state: "pending_review" },
+				{ taskId: "t-2", state: "active" },
+			],
+		}),
+	).toBe(true);
+
+	// Another active or queued task must NOT seal so the member can continue working on it.
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: true,
+			escalate: false,
+			taskId: "t-1",
+			openTasks: [
+				{ taskId: "t-1", state: "active" },
+				{ taskId: "t-2", state: "queued" },
+			],
+		}),
+	).toBe(false);
+
+	// Escalations and idle calls must deliver immediately.
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: true,
+			escalate: true,
+			taskId: "t-1",
+			openTasks: [{ taskId: "t-1", state: "active" }],
+		}),
+	).toBe(false);
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: false,
+			escalate: false,
+			taskId: "t-1",
+			openTasks: [{ taskId: "t-1", state: "active" }],
+		}),
+	).toBe(false);
+
+	expect(checkPostDoneToolCall(undefined, { toolName: "bash" })).toBeUndefined();
+	const blocked = checkPostDoneToolCall("t-1", { toolName: "bash" });
+	expect(blocked?.block).toBe(true);
+	expect(blocked?.reason).toContain("t-1");
+	expect(blocked?.reason).toContain("bash");
+});
+
+it("finish_task(done) refuses to close a task whose isolated worktree still holds unmerged changes, succeeds after merge, and still allows cancel", async () => {
+	const dir = freshRepo("finish-blocks-unmerged-wt");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		await hireApproved(runtime, [
+			{ name: "w1", codename: "Yu", role: "worker", department: "" },
+			{ name: "w2", codename: "Zhou", role: "worker", department: "" },
+		]);
+
+		const boundDirs = new Map<string, string>();
+		const pool = runtime.pool as unknown as {
+			setContext: () => Promise<void>;
+			setMemberDir: (member: string, nextDir: string | undefined) => Promise<void>;
+			releaseMemberDir: (member: string) => Promise<{ confirmed: boolean }>;
+			runTask: (member: string) => Promise<{ status: "done"; text: string }>;
+		};
+		pool.setContext = async () => {};
+		pool.setMemberDir = async (member, nextDir) => {
+			if (nextDir) boundDirs.set(member, nextDir);
+			else boundDirs.delete(member);
+		};
+		pool.releaseMemberDir = async (member) => {
+			boundDirs.delete(member);
+			return { confirmed: true };
+		};
+		pool.runTask = async (member) => {
+			const wtDir = boundDirs.get(member);
+			if (wtDir) writeFileSync(join(wtDir, `${member}.txt`), `change by ${member}\n`);
+			return { status: "done", text: "finished edits" };
+		};
+
+		const t1 = await runtime.createTask("w1", "implement feature A", "boss", undefined, { isolate: true });
+		const t2 = await runtime.createTask("w2", "implement feature B", "boss", undefined, { isolate: true });
+		await runtime.settlePending(5_000);
+
+		// 1) Attempting finish_task(done) before merging must be refused (prevents silent code loss when merge failed).
+		const blocked = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "premature close" });
+		expect(blocked.ok).toBe(false);
+		expect(blocked.message).toContain("unsettled changes");
+		expect(blocked.message).toContain('action: "merge"');
+		expect(runtime.assignedTasksOf("w1").some((r) => r.taskId === t1.taskId)).toBe(true);
+
+		// 2) Once merged, finish_task(done) succeeds and code is safely on HEAD.
+		const merged = await runtime.settleWorktree(t1.taskId, "merge");
+		expect(merged.ok, merged.message).toBe(true);
+		const closed = await runtime.finishTask("boss", t1.taskId, { outcome: "done", summary: "merged and accepted" });
+		expect(closed.ok, closed.message).toBe(true);
+		expect(git(dir, ["show", "HEAD:w1.txt"]).stdout.trim()).toBe("change by w1");
+
+		// 3) Cancelling (outcome: "cancelled") is still allowed even when the worktree is unmerged.
+		const cancelled = await runtime.finishTask("boss", t2.taskId, { outcome: "cancelled", summary: "discarded" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("finish_task(done) waits for an already-reported task's closing stop turn so final turn usage is not truncated from metrics.jsonl", async () => {
+	const dir = freshRepo("finish-waits-tail-metrics");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	let finishTurnGate: (() => void) | undefined;
+	try {
+		await hireApproved(runtime, [
+			{ name: "w1", codename: "Yu", role: "worker", department: "" },
+		]);
+
+		let usage: MemberUsage = { ...ZERO_USAGE };
+		let cost = 0;
+		let turnStartedResolve: (() => void) | undefined;
+		const turnStarted = new Promise<void>((resolve) => {
+			turnStartedResolve = resolve;
+		});
+		const rt = runtime as unknown as {
+			usageOf: () => { usage: MemberUsage; cost: number };
+			delivery: { deliverReport: (m: unknown, e: unknown) => void };
+			paths: StewardRuntime["paths"];
+		};
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		const pool = runtime.pool as unknown as {
+			setContext: () => Promise<void>;
+			say: () => Promise<void>;
+			runTask: () => Promise<{ status: "done"; text: string }>;
+		};
+		pool.setContext = async () => {};
+		pool.say = async () => {};
+		pool.runTask = async () => {
+			// Usage accumulated up to report(done) (T307..T311).
+			usage = { input: 8_360, output: 1_522, cacheRead: 440_960, cacheWrite: 0, total: 450_842 };
+			cost = 0.00349;
+			turnStartedResolve?.();
+			await new Promise<void>((resolve) => {
+				finishTurnGate = resolve;
+			});
+			// Usage after T312 (report turn) + T313 (closing stop turn) land before agent_settled.
+			usage = { input: 10_200, output: 1_950, cacheRead: 624_960, cacheWrite: 0, total: 637_110 };
+			cost = 0.00447;
+			return { status: "done", text: "Done." };
+		};
+
+		const task = await runtime.createTask("w1", "audit i18n messages", "boss", undefined, { readOnly: true });
+		await turnStarted;
+
+		const w1 = runtime.team.members.w1!;
+		rt.delivery.deliverReport(w1, {
+			kind: "report",
+			generation: w1.generation ?? 1,
+			reportKind: "done",
+			taskId: task.taskId,
+			escalate: false,
+			text: "Conclusion: audited.",
+		});
+
+		// Boss calls finish_task(done) immediately while T312+T313 is still wrapping up 50ms later.
+		const finishPromise = runtime.finishTask("boss", task.taskId, {
+			outcome: "done",
+			summary: "accepted",
+			wrapUpWaitMs: 5_000,
+		});
+		setTimeout(() => finishTurnGate?.(), 50);
+		const finished = await finishPromise;
+		expect(finished.ok, finished.message).toBe(true);
+
+		const rows = readTaskMetrics(rt.paths).filter((m) => m.taskId === task.taskId);
+		expect(rows.length, `must write exactly 1 complete metrics row, actual ${JSON.stringify(rows)}`).toBe(1);
+		expect(rows[0]!.usage.cacheRead).toBe(624_960);
+		expect(rows[0]!.usage.total).toBe(637_110);
+		expect(Math.abs(rows[0]!.cost - 0.00447)).toBeLessThan(1e-6);
 	} finally {
 		finishTurnGate?.();
 		runtime.stop();

@@ -75,6 +75,7 @@ import type { TaskMetricMeta, UsageSnapshot } from "./task-usage.js";
 import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
+	isDepartmentWorktree,
 	listChangedFiles,
 	reviewBaseOf,
 	pendingGitState,
@@ -1819,7 +1820,7 @@ export class TaskController {
 	async finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
 	): Promise<FinishTaskResult> {
 		this.host.reload();
 		const cleanId = taskId.trim();
@@ -1963,10 +1964,10 @@ export class TaskController {
 	private async finishTaskLocked(
 		actor: string,
 		cleanId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
 	): Promise<FinishTaskResult> {
-		const record = this.host.assignedTasks.get(cleanId);
-		const pendingJob = this.host.pending.get(cleanId);
+		let record = this.host.assignedTasks.get(cleanId);
+		let pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
 			return { ok: false, message: `No in-flight or pending-review task ${cleanId} (it may be settled already or the id is wrong)` };
 		}
@@ -2065,13 +2066,21 @@ export class TaskController {
 		const preCheckBlock = checkOpenDescendants(this.host.assignedTasks, target);
 		if (preCheckBlock) return { ok: false, message: preCheckBlock };
 
+		const checkUnsettledWorktree = (liveTarget: string): string | undefined => {
+			if (outcome !== "done" || liveTarget === "boss") return undefined;
+			const liveWt = this.host.worktreeOf(cleanId);
+			if (!liveWt || isDepartmentWorktree(liveWt)) return undefined;
+			// A manager cannot merge a root-based worktree (no `parentTaskId`); only Boss can merge into root main.
+			// Block whenever the caller CAN settle the worktree itself (Boss for any worktree, or a manager for a department-branch child worktree).
+			if (actor !== "boss" && !liveWt.parentTaskId) return undefined;
+			const validity = inspectWorktreeValidity(liveWt);
+			if (!validity.valid) return undefined;
+			return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge it first with worktree({ action: "merge", taskId: "${cleanId}" }) — or discard it with worktree({ action: "drop", taskId: "${cleanId}" }) — before calling finish_task.`;
+		};
+
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
-		// Stage 1 snapshot: the in-lock recheck in phase 2 must confirm "this row is still the row that existed when finish started".
-		// During the 5s abort window another foreground may have `rework_task`-reactivated it (state/run/rework body changed) or received a new report;
-		// only checking whether the row exists would delete a freshly reactivated row as if it were the old one (two foregrounds: A finishes while B's rework is lost).
-		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 		// Cross-foreground cancellation protection: if the ticket is running in another foreground session that is still online, this foreground cannot abort its turn, so refuse directly instead of faking a successful cancellation.
 		if (outcome === "cancelled" && !pendingJob) {
@@ -2098,6 +2107,79 @@ export class TaskController {
 				};
 			}
 		}
+
+		// If the member already called `report(kind="done")` and is only finishing its closing stop turn (no next queued
+		// write task forcing an abort, not waiting), wait briefly for `taskPromise` to settle naturally BEFORE snapshotting
+		// and consuming metrics: this lets the rack emit final turn usage (avoiding truncated metrics.jsonl) and release the
+		// worktree lock cleanly.
+		const initialConcurrent = this.host.concurrentTasks.has(cleanId);
+		const initialRunningThisTask = Boolean(
+			pendingJob &&
+				!initialConcurrent &&
+				(this.host.tracker.get(target)?.taskId === cleanId || this.host.worktrees.writers.get(cleanId) === target),
+		);
+		const initialMemberState = this.host.tracker.get(target)?.state;
+		const initialHasNextQueued = Boolean(
+			pendingJob && [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target),
+		);
+		const initialNeedsAbort = Boolean(
+			pendingJob &&
+				(outcome === "cancelled" ||
+					(initialRunningThisTask &&
+						(initialMemberState === "waiting" ||
+							(this.host.isWriteTask(target) && record?.reportedDone === true && initialHasNextQueued)))),
+		);
+		if (outcome === "done" && initialRunningThisTask && !initialNeedsAbort && record?.reportedDone === true) {
+			const inFlightWrapUp = this.host.taskPromises.get(cleanId);
+			const waitMs = typeof options.wrapUpWaitMs === "number" && options.wrapUpWaitMs >= 0 ? options.wrapUpWaitMs : 15_000;
+			if (inFlightWrapUp && waitMs > 0) {
+				const priorReportText = record.lastReportText ?? "";
+				const priorReworkText = record.lastReworkText ?? "";
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						inFlightWrapUp.catch(() => {}),
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, waitMs);
+							timer.unref?.();
+						}),
+					]);
+				} finally {
+					if (timer) clearTimeout(timer);
+				}
+				this.host.reload();
+				const refreshed = this.host.assignedTasks.get(cleanId);
+				if (!refreshed) {
+					return {
+						ok: false,
+						message: `Settlement skipped: task ${cleanId} was already settled or removed while awaiting wrap-up.`,
+					};
+				}
+				if (
+					refreshed.state !== "pending_review" ||
+					refreshed.reportedDone !== true ||
+					(refreshed.lastReworkText ?? "") !== priorReworkText ||
+					(refreshed.lastReportText ?? "") !== priorReportText
+				) {
+					return {
+						ok: false,
+						message: `Settlement re-check conflict: task ${cleanId} was reworked or updated while awaiting wrap-up; refresh and re-confirm.`,
+					};
+				}
+				record = refreshed;
+				pendingJob = this.host.pending.get(cleanId);
+			}
+		}
+
+		// Hard gate for `outcome === "done"`: never close a task whose isolated worktree still holds unmerged changes
+		// (e.g. when a same-turn `worktree(merge)` failed due to a conflict or lock contention).
+		const preWorktreeBlock = checkUnsettledWorktree(target);
+		if (preWorktreeBlock) return { ok: false, message: preWorktreeBlock };
+
+		// Stage 1 snapshot: the in-lock recheck in phase 2 must confirm "this row is still the row that existed when finish started".
+		// During the 5s abort window another foreground may have `rework_task`-reactivated it (state/run/rework body changed) or received a new report;
+		// only checking whether the row exists would delete a freshly reactivated row as if it were the old one (two foregrounds: A finishes while B's rework is lost).
+		const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 		const isConcurrent = this.host.concurrentTasks.has(cleanId);
 		const runningThisTask = Boolean(
@@ -2207,6 +2289,11 @@ export class TaskController {
 				const liveDescendantBlock = checkOpenDescendants(tasks, live.target);
 				if (liveDescendantBlock) {
 					rejectedReason = liveDescendantBlock;
+					return undefined;
+				}
+				const liveWorktreeBlock = checkUnsettledWorktree(live.target);
+				if (liveWorktreeBlock) {
+					rejectedReason = liveWorktreeBlock;
 					return undefined;
 				}
 				const snap: AssignedTaskRecord = { ...live };
