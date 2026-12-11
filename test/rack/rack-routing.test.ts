@@ -1775,7 +1775,7 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	expect(tracker.revisionCount).toBe(revBefore);
 	expect(tracker.get("w1")?.lastEventAt ?? 0).toBeGreaterThanOrEqual(tsBefore);
 
-	// 3) RackPool idle watchdog renews on `tool_update`: emit tool_update every 40ms across 240ms
+	// 3) RackPool idle watchdog renews on `tool_update`: heartbeats spaced 30 virtual ms apart across 180 virtual ms,
 	//    with a 110ms idle timeout — the task must survive and settle cleanly instead of hitting `no settle (idle)`.
 	const pool = new hostModule.RackPool({
 		rackSize: 2,
@@ -1794,24 +1794,60 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	}) as unknown as typeof allocated.send;
 	pool.ensureMember = (async () => allocated) as unknown as typeof pool.ensureMember;
 
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const perfHost = performance as unknown as { now: () => number };
+	const realPerfNow = performance.now.bind(performance);
+	type ClockTimer = FakeTimer & { dueAt: number };
+	let virtualNow = 0;
+	const virtualTimers: ClockTimer[] = [];
+	const realSleep = (ms: number) => new Promise<void>((resolve) => realSetTimeout(resolve, ms));
+	// Controllable clock: the idle watchdog arms setTimeout only; time is advanced explicitly, so the test never races a real 110ms wall-clock window.
+	timerHost.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): ClockTimer => {
+		const timer: ClockTimer = { fn, ms, args, cleared: false, dueAt: virtualNow + Number(ms ?? 0), unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+		virtualTimers.push(timer);
+		return timer;
+	}) as unknown;
+	timerHost.clearTimeout = ((timer?: unknown): void => {
+		if (timer && typeof timer === "object" && "dueAt" in timer) (timer as ClockTimer).cleared = true;
+		else realClearTimeout(timer as NodeJS.Timeout);
+	}) as unknown;
+	perfHost.now = () => virtualNow;
+
 	try {
 		const runPromise = pool.runTask("w1", "run long check", 110, undefined, 0);
-		expect(await until(() => activePromptId.length > 0, 2_000)).toBe(true);
+		for (let i = 0; i < 200 && activePromptId.length === 0; i += 1) await realSleep(5);
+		expect(activePromptId.length, "the dispatch must be acknowledged before the clock is driven").toBeGreaterThan(0);
 		const pushEvent = (event: Record<string, unknown>) => {
 			rackState(allocated).handleLine(JSON.stringify({ type: "event", name: "w1", event }));
 		};
+		const idleTimers = () => virtualTimers.filter((timer) => timer.ms === 110);
+		const liveIdleTimer = () => idleTimers().find((timer) => !timer.cleared);
+
 		pushEvent({ kind: "tool_start", tool: "bash" });
+		expect(liveIdleTimer(), "tool_start must arm the idle watchdog").toBeTruthy();
 		for (let i = 0; i < 6; i += 1) {
-			await sleep(40);
+			virtualNow += 30;
 			pushEvent({ kind: "tool_update", tool: "bash" });
+			const live = liveIdleTimer();
+			expect(live, `heartbeat ${i + 1} must keep exactly one idle timer armed`).toBeTruthy();
+			expect((live?.dueAt ?? 0) > virtualNow, `heartbeat ${i + 1} must rearm the watchdog: due ${live?.dueAt} vs now ${virtualNow} virtual ms`).toBe(true);
 		}
+		// Six heartbeats span 180 virtual ms > the 110ms cap, so surviving proves the timer was renewed; the initial timer must have been replaced, not fired.
+		expect(virtualNow, "the heartbeats must span longer than the idle timeout").toBeGreaterThan(110);
+		expect(idleTimers().length, "the initial arm plus one rearm per heartbeat").toBe(7);
+		expect(idleTimers().filter((timer) => !timer.cleared).length, "stale idle timers must be cleared on rearm, only the newest stays live").toBe(1);
 		pushEvent({ kind: "tool_end", tool: "bash", isError: false });
 		pushEvent({ kind: "settled", id: activePromptId, text: "heartbeat-ok" });
 
 		const outcome = await runPromise;
 		expect(outcome.status, `tool_update heartbeats should prevent idle timeout: ${JSON.stringify(outcome)}`).toBe("done");
 		expect(outcome.text).toBe("heartbeat-ok");
+		expect(idleTimers().filter((timer) => !timer.cleared).length, "settling must clear the last idle timer").toBe(0);
 	} finally {
+		timerHost.setTimeout = realSetTimeout;
+		timerHost.clearTimeout = realClearTimeout;
+		perfHost.now = realPerfNow;
 		await pool.shutdownAndWait().catch(() => undefined);
 	}
 });
