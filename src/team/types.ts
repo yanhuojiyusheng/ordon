@@ -9,16 +9,15 @@ export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
  * - `manager`  — department head: takes work from boss, splits it among the department, reports upward
  * - `worker`   — the one doing the work
  * - `reviewer` — read-only reviewer that runs tests, cannot modify files
- * - `planner`  — read-only planner that may report to boss across levels
  */
-export type Role = "boss" | "manager" | "worker" | "reviewer" | "planner";
+export type Role = "boss" | "manager" | "worker" | "reviewer";
 
 /** Non-boss roles that can run inside the rack. */
 export type MemberRole = Exclude<Role, "boss">;
 
 /** Posts a manager may recruit into its own department. */
 export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
-	return role === "worker" || role === "reviewer" || role === "planner";
+	return role === "worker" || role === "reviewer";
 }
 
 /**
@@ -276,7 +275,7 @@ export interface StewardConfig {
 	bossDelivery: BossDelivery;
 	/** Default model configured per role (e.g. `{ worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5" }`). */
 	roleModels?: Partial<Record<MemberRole, string>>;
-	/** Default thinking level configured per role (e.g. `{ worker: "low", planner: "high" }`). */
+	/** Default thinking level configured per role (e.g. `{ worker: "low", reviewer: "high" }`). */
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel>>;
 	/** Default model configured per department level (`"1"` = first-level manager, `"2"` = second-level manager…); a level without its own config inherits its direct superior's model. */
 	managerModels?: Record<string, string>;

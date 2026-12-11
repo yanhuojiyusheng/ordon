@@ -310,14 +310,14 @@ it("multi-team: three-layer config inheritance (global → project → team) and
 	try {
 		writeFileSync(
 			globalFile,
-			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev", planner: "g-plan", manager: "g-manager" }, roleThinking: { worker: "medium", reviewer: "high", manager: "high" } }),
+			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev", manager: "g-manager" }, roleThinking: { worker: "medium", reviewer: "high", manager: "high" } }),
 			"utf8",
 		);
 		const defPaths = stewardPaths(dir, "default");
 		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
 		writeFileSync(
 			defPaths.projectConfig,
-			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker", planner: false, manager: "" }, roleThinking: { worker: "medum", manager: null } }),
+			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker", reviewer: false, manager: "" }, roleThinking: { worker: "medum", manager: null } }),
 			"utf8",
 		);
 		const fastPaths = createTeamDir(dir, "fast");
@@ -333,7 +333,6 @@ it("multi-team: three-layer config inheritance (global → project → team) and
 				defCfg.bossDelivery === "steer" &&
 				defCfg.roleModels?.worker === "p-worker" &&
 				defCfg.roleModels?.reviewer === "g-rev" &&
-				defCfg.roleModels?.planner === "g-plan" &&
 				defCfg.roleThinking?.worker === "medium" &&
 				defCfg.roleThinking?.reviewer === "high" &&
 				!defCfg.roleModels?.manager &&
@@ -343,7 +342,6 @@ it("multi-team: three-layer config inheritance (global → project → team) and
 				fastCfg.maxTeamSize === 12 &&
 				fastCfg.roleModels?.worker === "t-worker" &&
 				fastCfg.roleModels?.reviewer === "g-rev" &&
-				fastCfg.roleModels?.planner === "g-plan" &&
 				fastCfg.roleThinking?.worker === "medium" &&
 				fastCfg.roleThinking?.reviewer === "high" &&
 				!fastCfg.roleModels?.manager &&

@@ -89,7 +89,7 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
  * - `manager`: has issued `active`/`queued` subordinate tasks, or issued `create_task`/`talk`/`report(blocker)` this turn;
  *   the explicitly passed `requestedTasks` are checked here for being still in flight, and with `mode="all"` rack also forwards them as-is to
  *   `wait_barrier` as convergence targets (see `waitBarrierTasks`); other roles use neither;
- * - other roles (worker/reviewer/planner): allowed only when they just issued `talk` or `report(blocker)` and await a reply;
+ * - other roles (worker/reviewer): allowed only when they just issued `talk` or `report(blocker)` and await a reply;
  *   `requestedTasks` is always ignored — they have no subordinate tasks, so filtering by in-flight tasks would only cause false rejections;
  * - rejected whenever `report(done)` was just called or nothing is being awaited, avoiding dangling timers and holding the worktree lock for nothing.
  */
@@ -162,7 +162,7 @@ export function waitBarrierTasks(
  * Whether a followUp hint is injected back to the initiator when `armed.skipped` fires (empty convergence / no in-flight tasks).
  *
  * Only managers need this hint: after sending `wait_barrier` they await subordinate receipts and must explicitly close out on an empty convergence;
- * worker/reviewer/planner have no convergence notion — a real receipt arriving naturally wakes them via the rack-delivery `cancelWait`,
+ * worker/reviewer have no convergence notion — a real receipt arriving naturally wakes them via the rack-delivery `cancelWait`,
  * so injecting "all tasks finished" would instantly interrupt their wait with misleading text.
  * Boss's skipped path is returned straight to the wait tool by the foreground `src/extension/steward.ts` and never passes through here.
  */
@@ -454,8 +454,7 @@ export type RackFrame =
  *
  * Roles are not disciplined by prompts; the SDK simply withholds tools:
  * - `manager` additionally gets hire/fire/talk/note/report, so it really can split work and assign people (within its own department only);
- * - `reviewer` is read-only plus test runs; `write`/`edit` are simply not in its allow list;
- * - `planner` is purely read-only and good only at producing plans.
+ * - `reviewer` is read-only plus test runs; `write`/`edit` are simply not in its allow list.
  *
  * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
@@ -463,7 +462,6 @@ export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
 	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
-	planner: ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
 };
 
 /** Backwards-compatible name: worker's tool set is the default tool set. */
@@ -471,7 +469,7 @@ export const WORKER_TOOLS = ROLE_TOOLS.worker;
 
 /** Return the tool set of a role; unknown roles fall back to worker (role is a free-form field on the roster). */
 export function toolsForRole(role: string | undefined): string[] {
-	if (role === "manager" || role === "reviewer" || role === "planner" || role === "worker") {
+	if (role === "manager" || role === "reviewer" || role === "worker") {
 		return [...ROLE_TOOLS[role]];
 	}
 	return [...ROLE_TOOLS.worker];
@@ -482,10 +480,10 @@ export function isMcpToolName(name: string): boolean {
 	return /^mcp__/i.test(name);
 }
 
-const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "planner"]);
+const READ_ONLY_MEMBER_ROLES = new Set(["reviewer"]);
 
 /**
- * `tool_call` boundary guard for read-only roles (reviewer / planner):
+ * `tool_call` boundary guard for read-only roles (reviewer):
  * - prevents bypassing `ROLE_TOOLS` through `codemode` (deferred tool passthrough) to call external `mcp__*` or file-writing/executing tools;
  * - `manager` and `worker` follow Pi's trust model and are allowed (root-main-directory protection for `manager` is a directory guard in `worktree-guard.ts`).
  */
@@ -506,12 +504,6 @@ export function checkReadOnlyRoleToolCall(
 		return {
 			block: true,
 			reason: `Role ${role} may not call ${name} to modify files directly; delegate code changes to a worker.`,
-		};
-	}
-	if (role === "planner" && (name === "bash" || name === "powershell")) {
-		return {
-			block: true,
-			reason: `Role planner is a purely read-only planning role: calling ${name} directly or via codemode is forbidden.`,
 		};
 	}
 	return undefined;
@@ -739,8 +731,6 @@ export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
 				return "Manager";
 			case "reviewer":
 				return "Reviewer";
-			case "planner":
-				return "Planner";
 			case "boss":
 				return "Boss";
 			default:
@@ -752,8 +742,6 @@ export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
 			return "主管";
 		case "reviewer":
 			return "审查";
-		case "planner":
-			return "规划";
 		case "boss":
 			return "boss";
 		default:

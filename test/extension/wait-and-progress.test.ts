@@ -378,7 +378,7 @@ it("wait gating: with no dispatched in-flight task or pending reply, boss, manag
 		expect(!onlyReview.allowed && onlyReview.reason.includes(task.taskId), `with only tickets awaiting acceptance a wait should be rejected and the taskId named: ${JSON.stringify(onlyReview)}`).toBeTruthy();
 		runtime.stop();
 
-		// 4) Member side (worker/reviewer/planner): no talk/blocker sent (or cleared by a fresh report(done)) -> refused; after talk/blocker -> allowed.
+		// 4) Member side (worker/reviewer): no talk/blocker sent (or cleared by a fresh report(done)) -> refused; after talk/blocker -> allowed.
 		const workerIdle = checkMemberWait({ role: "worker", awaitingReply: false, delegatedTasks: [] });
 		expect(!workerIdle.allowed && workerIdle.reason.includes("report(done)"), `a worker without a pending reply should have its wait rejected: ${JSON.stringify(workerIdle)}`).toBeTruthy();
 		expect(checkMemberWait({ role: "worker", awaitingReply: true, delegatedTasks: [] }).allowed, "a worker wait is allowed after it sent a talk/blocker").toBe(true);
@@ -412,8 +412,8 @@ it("wait gating: with no dispatched in-flight task or pending reply, boss, manag
 				delegatedTasks: [{ taskId: "t-sub-2", state: "queued" }],
 			}).allowed, "a manager's explicitly named subordinate task in flight should allow the wait").toBe(true);
 
-		// 6) Non-manager (worker/reviewer/planner): the tasks argument is always ignored, so the "is a subordinate task in flight" filter cannot refuse wrongly.
-		for (const role of ["worker", "reviewer", "planner"]) {
+		// 6) Non-manager (worker/reviewer): the tasks argument is always ignored, so the "is a subordinate task in flight" filter cannot refuse wrongly.
+		for (const role of ["worker", "reviewer"]) {
 			const withReply = checkMemberWait({
 				role,
 				awaitingReply: true,
@@ -441,7 +441,7 @@ it("mode=all target: tasks passed by a non-manager are ignored so nobody is woke
 	// 1) The rack trims the wait_barrier payload by role before dispatch: non-managers never carry tasks, managers pass it through untouched.
 	expect(waitBarrierTasks("worker", ["t-other"]), "a worker's tasks should be discarded").toBe(undefined);
 	expect(waitBarrierTasks("reviewer", ["t-other"]), "a reviewer's tasks should be discarded").toBe(undefined);
-	expect(waitBarrierTasks("planner", ["t-other"]), "a planner's tasks should be discarded").toBe(undefined);
+	expect(waitBarrierTasks("reviewer", ["t-other"]), "a reviewer's tasks should be discarded").toBe(undefined);
 	expect(waitBarrierTasks(undefined, ["t-other"]), "with a missing role the tasks should be discarded").toBe(undefined);
 	expect(JSON.stringify(waitBarrierTasks("manager", ["t-1", "t-2"])), "a manager's tasks should pass through unchanged").toBe(JSON.stringify(["t-1", "t-2"]));
 	expect(waitBarrierTasks("manager", []), "a manager without tasks should not send that field").toBe(undefined);
@@ -487,9 +487,9 @@ it("mode=all target: tasks passed by a non-manager are ignored so nobody is woke
 
 it("armed.skipped receipts go to managers only: an empty mode=all aggregation from a non-manager stays waiting silently and the manager text is unchanged", async () => {
 	const { waitSkippedNotice } = __load5;
-	// 1) Role matrix: only the manager gets a skipped receipt; worker/reviewer/planner keep waiting silently.
+	// 1) Role matrix: only the manager gets a skipped receipt; worker/reviewer keep waiting silently.
 	expect(waitSkippedNotice("manager"), "the manager skipped receipt should be kept").toBe(true);
-	for (const role of ["worker", "reviewer", "planner", undefined]) {
+	for (const role of ["worker", "reviewer", undefined]) {
 		expect(waitSkippedNotice(role), `non-managers (${role ?? "missing role"}) should not receive a skipped receipt`).toBe(false);
 	}
 	// Boss's skipped path leaves through the extension's own exit (steward.ts returns { skipped: true } directly) and never the member-event branch.

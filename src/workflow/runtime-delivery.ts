@@ -690,7 +690,7 @@ export class DeliveryController {
 		const dept = sender.department;
 		const parentDept = dept ? parentOf(this.host.team, dept) : undefined;
 
-		const roleCanAlwaysEscalate = sender.role === "reviewer" || sender.role === "planner";
+		const roleCanAlwaysEscalate = sender.role === "reviewer";
 		const workerCriticalEscalate =
 			event.escalate &&
 			sender.role === "worker" &&

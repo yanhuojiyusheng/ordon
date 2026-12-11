@@ -72,7 +72,7 @@ Cross-checked item by item against `pi-steward-review-df68bb6.md`. Unit tests in
 
 | ID | Conclusion and acceptance evidence |
 | --- | --- |
-| P1-1 | Fixed. Only the sitting manager may hire executors, reviewers or planners for this department. Applicant identity, generation and role are re-checked before approval. See `Authorization: only the sitting manager's ordinary-member hires are accepted, and the requester is rechecked before approval`. |
+| P1-1 | Fixed. Only the sitting manager may hire executors or reviewers for this department. Applicant identity, generation and role are re-checked before approval. See `Authorization: only the sitting manager's ordinary-member hires are accepted, and the requester is rechecked before approval`. |
 | P1-2 | Fixed. Re-hiring the same name clears the old conversion record and creates a new generation and session, and the enrolment reply uses the saved roster. Re-checked by re-reading from disk; see `roster: after same-name rehire and repeated suspension only one live identity remains`. |
 | P1-3 | Fixed. Recall and repeated temporary leave are adjudicated by roster revision, the monotonic generation counter is preserved, and a stale snapshot cannot add a member back to the active roster. See the same-name rehire and repeated-leave unit tests. |
 | P1-4 | Fixed. Approval saves the roster and terminal state under this application's ID, then refreshes the UI. On startup, terminal state can be completed from the batch marker. Unit tests simulate interruption during persistence and refresh; real terminal runs verify that the application and enrolment batch agree. |

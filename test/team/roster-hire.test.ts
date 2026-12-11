@@ -42,7 +42,7 @@ it("batch hire: 3 members are persisted at once, codename stays independent of n
 	const hired = hireMembers(team, paths, [
 		{ name: "w1", codename: "阿岩", role: "worker", department: "repair" },
 		{ name: "rev", codename: "小满", role: "reviewer", department: "repair" },
-		{ name: "plan", codename: "老陈", role: "planner", department: "repair" },
+		{ name: "plan", codename: "老陈", role: "reviewer", department: "repair" },
 	]);
 	saveTeam(paths, team);
 	const back = loadTeam(paths);
@@ -257,14 +257,14 @@ it("model tiers: config parses roleModels/roleThinking, and resolveConfiguredMod
 
 	const cfg = pickConfig(
 		{
-			roleModels: { worker: "openai/gpt-5-mini:low", reviewer: "anthropic/claude-opus-4-5", boss: "ignored", planner: "   " },
-			roleThinking: { worker: "low", planner: "high", reviewer: "invalid-level" },
+			roleModels: { worker: "openai/gpt-5-mini:low", reviewer: "anthropic/claude-opus-4-5", boss: "ignored", manager: "   " },
+			roleThinking: { worker: "low", manager: "high", reviewer: "invalid-level" },
 		},
 		"config.json",
 	);
 	expect(cfg.roleModels?.worker === "openai/gpt-5-mini:low" && cfg.roleModels?.reviewer === "anthropic/claude-opus-4-5", `valid roleModels should be kept: ${JSON.stringify(cfg.roleModels)}`).toBeTruthy();
-	expect(!cfg.roleModels?.planner && !("boss" in (cfg.roleModels ?? {})), "blank entries and the boss role should be ignored").toBeTruthy();
-	expect(cfg.roleThinking?.worker === "low" && cfg.roleThinking?.planner === "high" && !cfg.roleThinking?.reviewer, `invalid thinkingLevel should be dropped: ${JSON.stringify(cfg.roleThinking)}`).toBeTruthy();
+	expect(!cfg.roleModels?.manager && !("boss" in (cfg.roleModels ?? {})), "blank entries and the boss role should be ignored").toBeTruthy();
+	expect(cfg.roleThinking?.worker === "low" && cfg.roleThinking?.manager === "high" && !cfg.roleThinking?.reviewer, `invalid thinkingLevel should be dropped: ${JSON.stringify(cfg.roleThinking)}`).toBeTruthy();
 
 	const overridden = resolveMemberModelConfig({ role: "worker", model: "openai/gpt-5.4", thinkingLevel: "high" }, cfg);
 	expect(overridden.model === "openai/gpt-5.4" && overridden.thinkingLevel === "high", "a per-member config should override the role default").toBeTruthy();
@@ -348,7 +348,7 @@ it("config merge: ~/.pi/steward/config.json and the project config.json merge pe
 	writeFileSync(globalFile, JSON.stringify({
 		rackSize: 8,
 		bossDelivery: "queue",
-		roleModels: { worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5", planner: "openai/o3" },
+		roleModels: { worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5", manager: "openai/o3" },
 		roleThinking: { worker: "low", reviewer: "high" },
 	}));
 
@@ -361,7 +361,7 @@ it("config merge: ~/.pi/steward/config.json and the project config.json merge pe
 	mkdirSync(paths.root, { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({
 		bossDelivery: "auto",
-		roleModels: { worker: "openai/gpt-5.4", planner: "" },
+		roleModels: { worker: "openai/gpt-5.4", manager: "" },
 		roleThinking: { reviewer: null, manager: "medium" },
 	}));
 	const merged = loadConfig(paths, globalFile);
@@ -369,12 +369,12 @@ it("config merge: ~/.pi/steward/config.json and the project config.json merge pe
 	expect(merged.bossDelivery, "the project scalar should override the global value").toBe("auto");
 	expect(merged.roleModels?.worker, "the project role model should override the global value").toBe("openai/gpt-5.4");
 	expect(merged.roleModels?.reviewer, "an unwritten role should keep the global value").toBe("anthropic/claude-opus-4-5");
-	expect(!merged.roleModels?.planner, "an empty string in the project should clear the global override for that role").toBeTruthy();
+	expect(!merged.roleModels?.manager, "an empty string in the project should clear the global override for that role").toBeTruthy();
 	expect(merged.roleThinking?.worker === "low" && merged.roleThinking?.manager === "medium" && !merged.roleThinking?.reviewer, `roleThinking merge and null clearing produced a wrong result: ${JSON.stringify(merged.roleThinking)}`).toBeTruthy();
 
 // 3. Follow boss's default-model priority: single member > merged role config > boss's current model.
 	const bossDefault = { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" as const };
-	const followBoss = resolveMemberModelConfig({ role: "planner" }, merged, bossDefault);
+	const followBoss = resolveMemberModelConfig({ role: "reviewer" }, { ...merged, roleModels: { worker: "openai/gpt-5.4" } }, bossDefault);
 	expect(followBoss.model === "anthropic/claude-sonnet-4-5" && followBoss.thinkingLevel === "high", `a member without a role model should follow boss: ${JSON.stringify(followBoss)}`).toBeTruthy();
 	const keepRole = resolveMemberModelConfig({ role: "worker" }, merged, bossDefault);
 	expect(keepRole.model === "openai/gpt-5.4" && keepRole.thinkingLevel === "low", `a member with a role model should not be overridden by boss: ${JSON.stringify(keepRole)}`).toBeTruthy();

@@ -240,12 +240,11 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 	const roleLine = (role) => protocol.split("\n").find((ln) => ln.trim().startsWith(`${role}:`)) ?? "";
 	assert(roleLine("reviewer").includes('"bash"'), "ROLE_TOOLS.reviewer has no bash (docs say bash stays so it can run tests)");
 	assert(!roleLine("reviewer").includes('"write"') && !roleLine("reviewer").includes('"edit"'), "ROLE_TOOLS.reviewer must not include write/edit");
-	assert(!roleLine("planner").includes('"write"') && !roleLine("planner").includes('"edit"') && !roleLine("planner").includes('"bash"') && !roleLine("planner").includes('"powershell"'), "ROLE_TOOLS.planner must stay a pure read-only planning role (no write/edit/bash/powershell: the runtime guard blocks them all, so registering one only burns a model turn)");
 	for (const tool of ['"write"', '"edit"', '"bash"', '"board"', '"worktree"']) {
 		assert(roleLine("manager").includes(tool), `ROLE_TOOLS.manager must include ${tool}`);
 	}
 	assert(guard.includes("MANAGER_ROOT_WRITE_BLOCK_REASON"), "worktree-guard.ts must block a manager that never entered its department worktree from touching the git root main directory");
-	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+	for (const role of ["manager", "worker", "reviewer"]) {
 		const line = roleLine(role);
 		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} must include get_task`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} must include plan`);
@@ -1011,7 +1010,6 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		["src/prompts/member.md", 4200],
 		["src/prompts/worker.md", 4200],
 		["src/prompts/reviewer.md", 4500],
-		["src/prompts/planner.md", 2200],
 	];
 	for (const [file, maxChars] of budgets) {
 		const len = read(file).length;
@@ -1052,7 +1050,7 @@ check("Anti-drift: rework persistence, member sync RPC, direct-command gate, emp
 });
 
 // The repo map really lives at the state root `paths.root/map.md` (default team `.pi/steward/`, named team `teams/<name>/`):
-// hardcoding `.pi/steward/map.md` sends planner/members to the wrong file inside a named team, so this pins the rule.
+// hardcoding `.pi/steward/map.md` sends members to the wrong file inside a named team, so this pins the rule.
 check("Repo map: docs must point at the state root `<paths.root>/map.md` and must not hardcode `.pi/steward/map.md`", () => {
 	const promptFiles = readdirSync(join(root, "src/prompts"), { withFileTypes: true })
 		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
@@ -1063,7 +1061,7 @@ check("Repo map: docs must point at the state root `<paths.root>/map.md` and mus
 			`${file} still hardcodes the repo map as \`.pi/steward/map.md\` (it lives under the state root paths.root; a named team uses teams/<name>/)`,
 		);
 	}
-	for (const file of ["README.md", "docs/DESIGN.md", "src/prompts/planner.md"]) {
+	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		assert(read(file).includes("<paths.root>/map.md"), `${file} must state that the repo map lives at the state root: <paths.root>/map.md`);
 	}
 });

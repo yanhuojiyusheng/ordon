@@ -80,17 +80,17 @@ it("codemode: with the real rack every role activates codemode by default and ca
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "cm-probe" }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 
-		// 1. On by default: planner gets codemode, the script can call tools.ls, but it gets neither write nor the model-only wait.
-		poolOn.bindRole("p1", "planner");
-		const rackOn = await poolOn.ensureMember("p1");
-		const toolsOn = toolNames(await rackOn.send({ type: "status", name: "p1" }, 15_000));
-		expect(toolsOn.includes("codemode"), `planner should activate codemode: ${JSON.stringify(toolsOn)}`).toBeTruthy();
-		expect(!toolsOn.includes("write") && !toolsOn.includes("bash"), `planner must stay fully read-only: ${JSON.stringify(toolsOn)}`).toBeTruthy();
-		const outcome = await poolOn.runTask("p1", "run-codemode", 30_000);
+		// 1. On by default: reviewer gets codemode, the script can call tools.ls, but it gets neither write nor the model-only wait.
+		poolOn.bindRole("r1", "reviewer");
+		const rackOn = await poolOn.ensureMember("r1");
+		const toolsOn = toolNames(await rackOn.send({ type: "status", name: "r1" }, 15_000));
+		expect(toolsOn.includes("codemode"), `reviewer should activate codemode: ${JSON.stringify(toolsOn)}`).toBeTruthy();
+		expect(!toolsOn.includes("write") && !toolsOn.includes("edit"), `reviewer must stay read-only without write/edit: ${JSON.stringify(toolsOn)}`).toBeTruthy();
+		const outcome = await poolOn.runTask("r1", "run-codemode", 30_000);
 		expect(outcome.status, `the codemode script task should finish: ${JSON.stringify(outcome)}`).toBe("done");
 		const joined = toolResults.join("\n");
 		expect(joined.includes('"hasHello":true'), `the script should see hello.txt through tools.ls: ${joined}`).toBeTruthy();
-		expect(joined.includes('"hasWrite":false'), `planner's codemode must not expose write: ${joined}`).toBeTruthy();
+		expect(joined.includes('"hasWrite":false'), `reviewer's codemode must not expose write: ${joined}`).toBeTruthy();
 		expect(joined.includes('"hasWait":false'), `model-only wait must not be exposed to codemode scripts: ${joined}`).toBeTruthy();
 
 		// 2. codemode: false turns it off: worker neither registers nor activates codemode.

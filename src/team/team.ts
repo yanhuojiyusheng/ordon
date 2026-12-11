@@ -187,7 +187,7 @@ function emptyTeam(root: string): Team {
  * silently degrades to worker — and worker has write / edit. A typo like `role: "review"` then **gains write access**,
  * while the role-rules section assembled by `rolePrompt()` is empty. This is a security-facing hole and must be stopped at read time.
  */
-const KNOWN_ROLES: readonly Role[] = ["boss", "manager", "worker", "reviewer", "planner"];
+const KNOWN_ROLES: readonly Role[] = ["boss", "manager", "worker", "reviewer"];
 
 function isRole(value: unknown): value is Role {
 	return typeof value === "string" && (KNOWN_ROLES as readonly string[]).includes(value);
@@ -745,7 +745,7 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
  * Batch hire. The whole batch is validated first (duplicate names/codename conflicts) and nothing is written if any entry is invalid —
  * half a batch on the roster is harder to clean up than a whole-batch failure.
  */
-const RESERVED_ROLE_NAMES = new Set(["boss", "manager", "worker", "reviewer", "planner"]);
+const RESERVED_ROLE_NAMES = new Set(["boss", "manager", "worker", "reviewer"]);
 
 export function validateHireMembers(
 	team: Team,
@@ -980,7 +980,6 @@ const POSITION_WORDS = new Set([
 	"workers",
 	"manager",
 	"reviewer",
-	"planner",
 	"boss",
 	"agent",
 	"assistant",

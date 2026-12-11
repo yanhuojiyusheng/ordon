@@ -21,7 +21,7 @@ const parameters = Type.Object({
 	}),
 	to: Type.Optional(
 		Type.Enum(["up", "boss"], {
-			description: "Defaults to up (routed by taskId to the assigner or your direct superior); boss is only for review/planning/escalation by direct members, or for a sub-department manager / department worker facing a critical problem (requires severity=\"critical\" and reason)",
+			description: "Defaults to up (routed by taskId to the assigner or your direct superior); boss is only for reviewer/direct-member escalation, or for a sub-department manager / department worker facing a critical problem (requires severity=\"critical\" and reason)",
 		}),
 	),
 	severity: Type.Optional(
@@ -63,7 +63,7 @@ function reportDocsFor(role: string | undefined, department: string | undefined,
 			promptSnippet: "Report progress(progress), blockers(blocker) or submission(done) to boss.",
 		};
 	}
-	if (role === "reviewer" || role === "planner") {
+	if (role === "reviewer") {
 		return {
 			description:
 				`Report progress/problems/submission to the "${dept}" manager or the assigner (kind is required); for a major blocker or architecture risk you may pass to="boss" to escalate.`,
@@ -90,7 +90,7 @@ export function createReportTool(
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : maybeEmit!;
 	const dept = (department ?? "").trim();
 	const parentDept = (parentDepartment ?? "").trim();
-	const canAlwaysEscalate = role === "reviewer" || role === "planner" || !dept;
+	const canAlwaysEscalate = role === "reviewer" || !dept;
 	const docs = reportDocsFor(role, department, parentDept);
 	return defineTool<typeof parameters, ReportDetails>({
 		name: "report",
@@ -164,7 +164,7 @@ export function createReportTool(
 						);
 					}
 				} else if (canAlwaysEscalate) {
-					escalate = role === "reviewer" || role === "planner";
+					escalate = role === "reviewer";
 				} else if (severity === "critical" && reason) {
 					escalate = true;
 				} else {

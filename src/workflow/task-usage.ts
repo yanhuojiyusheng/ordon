@@ -198,7 +198,7 @@ export function aggregatePreCrashTraceUsage(
 	};
 }
 
-const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer", "planner"]);
+const VALID_ROLES = new Set<Role>(["boss", "manager", "worker", "reviewer"]);
 
 function sanitizeUsageSnapshot(raw: unknown): UsageSnapshot {
 	const rec = raw && typeof raw === "object" ? (raw as { usage?: Partial<MemberUsage>; cost?: unknown }) : {};
@@ -285,7 +285,7 @@ function memberKey(member: string, generation: number): string {
  * Per-member-session task metrics accountant (keeps tokens conserved and prevents zeroing in parallel, queued and early-report scenarios).
  *
  * Fixes three kinds of distortion:
- * 1. when a non-writing role (manager/reviewer/planner) mounts several `concurrentTasks` at once,
+ * 1. when a non-writing role (manager/reviewer) mounts several `concurrentTasks` at once,
  * the old implementation sampled only the head task's baseline, so concurrent tasks closed out with 0, the main task absorbed everything, or later tasks lost their accounting;
  * 2. when a concurrent task removed the in-memory `pending` entry early via `deliverReport(done)`, `finishTask` found no baseline and wrote `0`;
  * 3. increments left ownerless when a `worker` ran a `queued` task early or an earlier task closed out early no longer evaporate silently but are

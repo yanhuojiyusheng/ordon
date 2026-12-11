@@ -170,12 +170,12 @@ it("task-model/authz: the full create_task / finish_task / talk permission matri
 		const { team } = buildSampleTeam(dir);
 
 		// Role tool-set check: every role has talk and get_task, only manager has create_task / finish_task
-		for (const role of ["worker", "reviewer", "planner", "manager"] as const) {
+		for (const role of ["worker", "reviewer", "manager"] as const) {
 			expect(ROLE_TOOLS[role].includes("talk"), `${role} should have the talk tool`).toBeTruthy();
 			expect(ROLE_TOOLS[role].includes("get_task"), `${role} should have the get_task tool`).toBeTruthy();
 		}
 		expect(ROLE_TOOLS.manager.includes("create_task") && ROLE_TOOLS.manager.includes("finish_task"), "a manager should have create_task and finish_task").toBeTruthy();
-		for (const role of ["worker", "reviewer", "planner"] as const) {
+		for (const role of ["worker", "reviewer"] as const) {
 			expect(!ROLE_TOOLS[role].includes("create_task") && !ROLE_TOOLS[role].includes("finish_task"), `${role} must not have create_task / finish_task`).toBeTruthy();
 		}
 
@@ -229,7 +229,7 @@ it("task-model/tool-docs: role-specific talk/report descriptions and a worker\'s
 	const { createReportTool } = __load2;
 
 	const mgrTalk = createTalkTool(1, "manager", "review", () => true);
-	const directTalk = createTalkTool(1, "planner", "", () => true);
+	const directTalk = createTalkTool(1, "reviewer", "", () => true);
 	const talkEmitted: RackEvent[] = [];
 	const deptTalk = createTalkTool(1, "worker", "fix", (ev: RackEvent) => { talkEmitted.push(ev); return true; });
 	expect(/direct sub-department managers/.test(mgrTalk.description) && /sibling managers/.test(mgrTalk.description), `a manager\'s talk description should state the tree-shaped department contact scope: ${mgrTalk.description}`).toBeTruthy();

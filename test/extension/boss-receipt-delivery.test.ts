@@ -57,7 +57,7 @@ it("M11: a rejected delegation only replies \"submitted\"; management requests c
 		expect(event.generation === 3 && event.requestId.startsWith(`${tool.name}-`), `${tool.name} should submit a request id and the member generation`).toBeTruthy();
 		expect(result.details?.status === "submitted" && result.details.requestId === event.requestId, `${tool.name} should return the submitted status and the same request id`).toBeTruthy();
 		if (tool.name === "hire") {
-			expect(mustOwn(mustOwn(tool.parameters.properties, "members", "hire.members").items.properties, "role", "hire.members.role").enum?.join(), "a manager's hire only exposes staff roles").toBe("worker,reviewer,planner");
+			expect(mustOwn(mustOwn(tool.parameters.properties, "members", "hire.members").items.properties, "role", "hire.members.role").enum?.join(), "a manager's hire only exposes staff roles").toBe("worker,reviewer");
 		}
 		if (tool.name === "create_task") {
 			const text = toolText(result, tool.name);

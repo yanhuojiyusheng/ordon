@@ -3102,7 +3102,7 @@ export class StewardRuntime {
 				// ignore
 			}
 			// // The merge target may be the root repo or a nested department worktree: refresh the map by the directory actually merged into,
-			// // so new files on department main branches do not stay out of the planner skeleton forever because only the root repo is refreshed.
+			// // so new files on department main branches do not stay out of the repo map skeleton forever because only the root repo is refreshed.
 			try {
 				writeRepoSkeleton(this.paths, resolved.plan.targetDir);
 			} catch {

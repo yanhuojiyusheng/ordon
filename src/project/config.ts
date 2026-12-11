@@ -13,7 +13,7 @@ import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
 import { globalConfigPath, type StewardPaths } from "./paths.js";
 
-const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "planner"];
+const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer"];
 const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
 
 /** Thrown when config reading fails; the message carries the offending path for easier diagnosis. */

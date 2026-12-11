@@ -68,7 +68,6 @@ try {
 	// talk is a scope-restricted tool every role has; management tools (hire/fire/create_task/update_task/finish_task/worktree/note) go to manager only.
 	for (const [role, expected, forbidden] of [
 		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
-		["planner", ["read", "grep", "find", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "bash", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"], ["write", "edit"]],
 		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 	]) {
@@ -95,20 +94,20 @@ try {
 	});
 	check("a reviewer round completes (does not hang)", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
 
-	// report escalation: let a planner report straight to boss.
-	await send({ type: "spawn", name: "plan", cwd: workdir, role: "planner", codename: "Whit", up: "boss" });
+	// report escalation: let a reviewer report straight to boss.
+	await send({ type: "spawn", name: "rev-esc", cwd: workdir, role: "reviewer", codename: "Whit", up: "boss" });
 	await send({
 		type: "prompt",
-		name: "plan",
-		text: 'Use the report tool to report one sentence upward: to = "boss", text = "planner escalation probe".',
+		name: "rev-esc",
+		text: 'Use the report tool to report one sentence upward: to = "boss", text = "reviewer escalation probe".',
 	});
 	const escalated = events.find((e) => e.event?.kind === "report" && e.event.escalate === true);
 	check(
-		"the planner escalation event reaches the front desk",
+		"the reviewer escalation event reaches the front desk",
 		Boolean(escalated),
 		escalated ? `member=${escalated.name} generation=${escalated.event.generation}` : "no escalate event received",
 	);
-	check("the report event binds the member identity", escalated?.name === "plan" && escalated?.event.generation === 1);
+	check("the report event binds the member identity", escalated?.name === "rev-esc" && escalated?.event.generation === 1);
 
 	await send({ type: "shutdown" });
 } finally {

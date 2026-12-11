@@ -142,7 +142,7 @@ STATUS_RUNNING_COUNT = re.compile(rf"\d+ (?:{_ALT(RUNNING_UNIT)})")
 # member rows of the old permanent roster (`1. ● <name> · worker · running`) must **not** appear in the new panel.
 ROW_ICONS = "[●◐!◌×○■?]"
 OLD_ROSTER_ROW = re.compile(
-    rf"^\s*\d+\.\s*{ROW_ICONS}\s+\S+.*? · (?:manager|worker|reviewer|planner) · \w+", re.MULTILINE
+    rf"^\s*\d+\.\s*{ROW_ICONS}\s+\S+.*? · (?:manager|worker|reviewer) · \w+", re.MULTILINE
 )
 # focus block header: `╭─ ● <name> · worker/docs · running`.
 FOCUS_HEAD = re.compile(rf"^\s*╭─ {ROW_ICONS} \S+ · ")

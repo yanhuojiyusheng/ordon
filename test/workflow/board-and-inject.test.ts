@@ -947,7 +947,7 @@ it("cache optimization: entering boss mode syncs codemode and injects it via a s
 
 	// 5) Token 0 first-segment <preamble> role alignment: overrides the host's default coding-assistant persona without modifying the original message, overriding the user customPrompt, or polluting the mid-section delta patch.
 	const { overrideSystemPreambleSections, ROLE_PREAMBLES } = __load6;
-	for (const role of ["boss", "manager", "worker", "reviewer", "planner"]) {
+	for (const role of ["boss", "manager", "worker", "reviewer"]) {
 		const rawSystem = { role: "system", content: "", sections: buildSystemPromptSections(makeBossOptions() as unknown as Parameters<typeof buildSystemPromptSections>[0]), timestamp: 1 };
 		const midPatch = { role: "system", content: "", sections: { tools: "<tools>\n- read\n</tools>" }, timestamp: 2 };
 		const replaced = overrideSystemPreambleSections([rawSystem, msg(1), midPatch] as unknown as Parameters<typeof overrideSystemPreambleSections>[0], ROLE_PREAMBLES[role as keyof typeof ROLE_PREAMBLES]);

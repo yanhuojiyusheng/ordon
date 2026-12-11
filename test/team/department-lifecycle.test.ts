@@ -811,7 +811,7 @@ it("scoped-board tools and permissions: a manager reads and writes its own depar
 	const { createBoardTool } = __load14;
 	const { createMemberTools } = __load10;
 	expect(ROLE_TOOLS.manager.includes("board"), "A manager should have the board tool").toBeTruthy();
-	for (const role of ["worker", "reviewer", "planner"]) {
+	for (const role of ["worker", "reviewer"]) {
 		expect(!((ROLE_TOOLS as Record<string, readonly string[]>)[role] ?? []).includes("board"), `${role} must not have the board tool`).toBeTruthy();
 	}
 

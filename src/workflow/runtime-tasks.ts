@@ -449,7 +449,7 @@ export class TaskController {
 	 * Backfill this member's same-generation tickets still in an active execution state (`state === "active"` and not `reportedDone`)
 	 * into the `usageTracker.active` apportionment set, so that after pause/resume, a reload or a single rework reactivation the other parallel active tickets are not recorded as 0.
 	 *
-	 * - Non-writing roles (manager/reviewer/planner): all active tickets are visible in parallel in the same turn, so always backfill every missing active sibling ticket;
+	 * - Non-writing roles (manager/reviewer): all active tickets are visible in parallel in the same turn, so always backfill every missing active sibling ticket;
 	 * - Writing roles (worker): serial execution, so backfill only when there is still no active bucket (e.g. woken by talkOnly or the first usage after a crash/pause).
 	 */
 	ensureActiveUsageBuckets(

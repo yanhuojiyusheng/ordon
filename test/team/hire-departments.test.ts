@@ -96,7 +96,7 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 							members: [{ name: "qa_r1", codename: "Mia", role: "reviewer" }],
 						},
 					],
-					members: [{ name: "arch", codename: "Nina", role: "planner" }],
+					members: [{ name: "arch", codename: "Nina", role: "reviewer" }],
 				},
 				undefined,
 				undefined,
@@ -127,7 +127,7 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 			expect(team.members.fe_w1?.department).toBe("frontend");
 			expect(team.members.qa_r1?.role).toBe("reviewer");
 			expect(team.members.arch?.department).toBe("");
-			expect(team.members.arch?.role).toBe("planner");
+			expect(team.members.arch?.role).toBe("reviewer");
 
 			// Adding members to an existing department may omit manager
 			const expandRes = await bossHire.execute(

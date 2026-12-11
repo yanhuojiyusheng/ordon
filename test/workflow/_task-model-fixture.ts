@@ -93,7 +93,7 @@ const SEED_MEMBERS: SampleMemberInput[] = [
 	{ name: "m_fix", codename: "Wade", role: "manager", department: "fix" },
 	{ name: "w1", codename: "Ash", role: "worker", department: "fix" },
 	{ name: "w2", codename: "Quinn", role: "worker", department: "fix" },
-	{ name: "d1", codename: "Dee", role: "planner", department: "" },
+	{ name: "d1", codename: "Dee", role: "reviewer", department: "" },
 	{ name: "d2", codename: "Sam", role: "worker", department: "" },
 ];
 

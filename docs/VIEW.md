@@ -27,7 +27,7 @@
 │ ┄ Direct boss ┄┄┄  ┄ Frontend dept 3 ●2 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  ┄ QA dept 2 ┄┄┄┄┄┄┄┄┄┄┄ │
 │ ┌────────────┐   ┌★ Ali · Lead ──────────────┐   ┌★ Old Zhou · Lead ─────────┐   │
 │ │Xiao Gui ·   │   │● running 01:02  🔧 create_task │   │◌ waiting 2 receipts        │   │
-│ │  Planner    │   │Split into two: form and     │   │                           │   │
+│ │  Reviewer   │   │Split into two: form and     │   │                           │   │
 │ │○ idle 5m    │   │validation, first…           │   │                           │   │
 │ └────────────┘   │🌿 isolated · $0.21  ▁▂▅▇▅▂       │   └───────────────────────────┘   │
 │                  └──────────────────────────────┘                                  │
@@ -51,7 +51,7 @@
 
 | Row | Content |
 | --- | --- |
-| Title | Chinese codename (the main view and lists hide the internal English id, the detail page keeps `codename (name)`), role badge (manager, member, reviewer, planner) |
+| Title | Chinese codename (the main view and lists hide the internal English id, the detail page keeps `codename (name)`), role badge (manager, member, reviewer) |
 | Status | Status symbol, status text, this round's elapsed time or idle duration, current tool |
 | Output | Latest output (1 line at standard size, 3 lines on wide screens). Replaced temporarily by a bubble `📨 boss: summary…` when a message arrives or `r` is pressed; the expiry is the start point + 4.8s (bookkeeping time for real messages, press time for `r`). Nothing is drawn between the start point and the arrow's arrival — bubbles of targets are hidden while their passing arrow is launching or flying (220ms takeoff + 550–1500ms flight), so a single immediate message stays visible for about 3.1–4.0s. Messages between the same sender/receiver pair with the same type merge into the active arrow within 300ms (only the newest body is kept, `×N` is shown, the arrival time does not move); a later message overrides the same card's bubble and resets its expiry. `motion: off` flies no arrows, bubbles are never hidden and always shown until they expire. The body is first squashed to one line by 420 display columns, then truncated to the card's inner width and line count when drawn. When the view closes, bubbles keep expiring, stay invisible but are not cleared; reopening only replays the latest 3 unread messages as arrows (without restarting their clocks or lighting their bubbles), and bubbles that are not hidden are drawn as usual; pressing `r` restarts the clock and lights them |
 | Bottom row | worktree isolation marker, cumulative cost, activity sparkline (wide screens); the main view and lists hide `taskId`, the detail page shows it |
@@ -91,7 +91,7 @@
 | Close | assigner or boss → a member | `finishTask()` | `success` on success, `muted` when cancelled | `─` | `✓`/`×` |
 | Receipt | member → assigner | `deliverReceipt()` | `success` on success, `error` on failure | `─` | `✔`/`✘` |
 | Report | member → superior | `deliverReport()` | `warning` | `─` | `▲` |
-| Escalation | reviewer / planner / emergency worker → boss | `deliverReport()` (escalate) | `error` | `╌` | `⇈` |
+| Escalation | reviewer / emergency worker → boss | `deliverReport()` (escalate) | `error` | `╌` | `⇈` |
 | Note | boss or a manager → a member | `writeNotes()` / note event | `muted` | `┄` | `✎` |
 | Handover | department inbox → new manager | `deliverHandover()` | `mdLink` | `─` | `⇄` |
 | System | ⚙ ↔ boss or a member | wait expiry, handover fallback, alerts, rack re-dispatch | `customMessageLabel`, italic | `┈` | `⚙` |

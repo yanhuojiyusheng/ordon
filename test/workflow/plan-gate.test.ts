@@ -407,16 +407,15 @@ it("gate: tool_call hook decisions (draftToolGate) — writes blocked, shell goe
 	const mcpBlocked = draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked });
 	expect(mcpBlocked?.block === true && mcpBlocked.reason.includes("mcp__github__create_issue"), `MCP tools must be blocked during bootstrap: ${JSON.stringify(mcpBlocked)}`).toBeTruthy();
 	expect(!draftToolGate({ toolName: "mcp__github__create_issue", input: {} }, { blocked: undefined }), "after registration the Boss may call MCP tools").toBeTruthy();
-	// 7. Member-side role gate: read-only roles (reviewer/planner) may not use MCP or write tools beyond their rights; manager and worker follow Pi's trust style (the manager's root-directory stomp protection is guarded per directory by worktree-guard).
+	// 7. Member-side role gate: read-only roles (reviewer) may not use MCP or write tools beyond their rights; manager and worker follow Pi's trust style (the manager's root-directory stomp protection is guarded per directory by worktree-guard).
 	const { checkReadOnlyRoleToolCall } = __load2;
-	for (const role of ["reviewer", "planner"]) {
+	for (const role of ["reviewer"]) {
 		const res = checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" });
 		expect(res?.block === true && res.reason.includes(role), `${role} must have MCP tools blocked: ${JSON.stringify(res)}`).toBeTruthy();
 		const writeRes = checkReadOnlyRoleToolCall(role, { toolName: "write" });
 		expect(writeRes?.block, `${role} must have write blocked`).toBe(true);
 		expect(!checkReadOnlyRoleToolCall(role, { toolName: "read" }), `${role} must have read allowed`).toBeTruthy();
 	}
-	expect(checkReadOnlyRoleToolCall("planner", { toolName: "bash" })?.block, "planner must have bash blocked").toBe(true);
 	expect(!checkReadOnlyRoleToolCall("reviewer", { toolName: "bash" }), "the reviewer bash goes through the read-only sandbox and is not hard-blocked here").toBeTruthy();
 	for (const role of ["worker", "manager"]) {
 		expect(!checkReadOnlyRoleToolCall(role, { toolName: "mcp__github__push_files" }), `${role} follows the Pi trust style and must allow MCP tools`).toBeTruthy();

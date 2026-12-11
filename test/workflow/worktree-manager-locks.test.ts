@@ -21,7 +21,7 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 
 	// 1) Tool list and parameter-schema guard: only a manager has worktree, supporting init/merge/sync/list/show/drop/prune.
 	expect(toolsForRole("manager").includes("worktree"), "a manager should own the worktree tool").toBeTruthy();
-	for (const role of ["worker", "reviewer", "planner"] as const) {
+	for (const role of ["worker", "reviewer"] as const) {
 		expect(!ROLE_TOOLS[role].includes("worktree"), `${role} should not own the worktree tool`).toBeTruthy();
 	}
 	const emitted: RackEvent[] = [];

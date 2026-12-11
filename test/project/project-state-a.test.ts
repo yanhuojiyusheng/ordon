@@ -140,12 +140,11 @@ it("insert mode: new work is injected into the current turn when a member is bus
 });
 
 // ---- Role tool sets ----
-it("role tool sets: reviewer has no write permission and planner is purely read-only", () => {
+it("role tool sets: reviewer has no write permission", () => {
 	expect(!toolsForRole("reviewer").includes("write"), "reviewer should not have write").toBeTruthy();
 	expect(!toolsForRole("reviewer").includes("edit"), "reviewer should not have edit").toBeTruthy();
 	expect(toolsForRole("reviewer").includes("bash"), "reviewer must be able to run tests").toBeTruthy();
-	expect(!toolsForRole("planner").includes("bash"), "planner should not be able to run commands").toBeTruthy();
-	expect(!toolsForRole("planner").includes("write"), "planner should not be able to write files").toBeTruthy();
+	expect(!toolsForRole("reviewer").includes("write"), "reviewer should not be able to write files").toBeTruthy();
 	expect(toolsForRole("worker").includes("write"), "worker must be able to write").toBeTruthy();
 	expect(toolsForRole("manager").includes("talk"), "manager must be able to delegate").toBeTruthy();
 	expect(!toolsForRole("worker").includes("hire"), "worker should not be able to hire").toBeTruthy();
@@ -158,7 +157,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	const { createMemberTools } = __load2;
 	const { createMemberPlanTool } = __load3;
 	const { rackSpawnEnv } = __load4;
-	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+	for (const role of ["manager", "worker", "reviewer"]) {
 		expect(toolsForRole(role).includes("codemode"), `${role} default tool set should include codemode`).toBeTruthy();
 		expect(toolsForRole(role).includes("plan"), `${role} default tool set should include plan`).toBeTruthy();
 	}
@@ -222,7 +221,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	expect(workerPlanTool.exposure, "member plan should be marked model-only").toBe("model-only");
-	for (const multiRole of ["manager", "worker", "reviewer", "planner"]) {
+	for (const multiRole of ["manager", "worker", "reviewer"]) {
 		const multiPlanTool = createMemberPlanTool(1, () => [], () => true, multiRole);
 		expect("taskId" in multiPlanTool.parameters.properties, `plan for ${multiRole} (multi-active/restorable) should expose an optional taskId`).toBeTruthy();
 	}

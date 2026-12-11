@@ -205,7 +205,7 @@ it("panel: the member roster is no longer permanent; abnormal members count on t
 		runRow("w1", "Alex", { currentTool: "bash", preview: { text: "Checking", start: 0 } }),
 		runRow("w2", "Mia", { department: "Experience", role: "manager", state: "idle" }),
 		runRow("w3", "Zhou", { currentTool: "read", role: "reviewer", state: "stuck" }),
-		runRow("w4", "Rae", { department: "", role: "planner", state: "dead" }),
+		runRow("w4", "Rae", { department: "", role: "reviewer", state: "dead" }),
 	];
 	const colors: Array<[string, string]> = [];
 	const panel = new PanelForTest({ lines: () => rows } as unknown as PanelDeps, { fg(color: string, text: string) { colors.push([color, text]); return text; } } as unknown as PanelTheme, () => true, () => "zh");

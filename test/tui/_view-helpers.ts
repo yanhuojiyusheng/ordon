@@ -101,8 +101,8 @@ export function makeTeamFixture(deptCount = 3, perDept = 3): Team {
 	const members: Record<string, FakeMember> = {
 		d1: {
 			name: "d1",
-			codename: "Planner",
-			role: "planner",
+			codename: "Reviewer",
+			role: "reviewer",
 			department: "",
 			hiredAt: "2026-01-01",
 			sessionFile: "s0",

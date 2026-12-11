@@ -292,7 +292,7 @@ export function bossVisibleMembers(team: Team): LeaderVisibility {
 	return { direct, secondTier, allVisible };
 }
 
-const ROLE_COUNT_ORDER = ["worker", "reviewer", "planner", "manager"];
+const ROLE_COUNT_ORDER = ["worker", "reviewer", "manager"];
 
 function activeDepartmentLead(team: Team, deptName: string): Member | undefined {
 	const dept = departmentBy(team, deptName);

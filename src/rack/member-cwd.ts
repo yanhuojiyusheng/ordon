@@ -149,7 +149,7 @@ export function stripSystemCwdSections<T extends Record<string, unknown>>(messag
 export const DEFAULT_PI_PREAMBLE_PREFIX = "You are a coding assistant running inside pi";
 
 /** Role-specific `<preamble>` identity at Token 0 for each role (removing the top-level conflict between the default "hands-on coding assistant" and management/read-only roles). */
-export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" | "planner", string> = {
+export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer", string> = {
 	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Coordinate architecture, delegate execution and verification through your direct team, and guard final delivery quality.",
 	manager:
 		"You are a department manager in pi-steward, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and branch, and deliver verified outcomes upstream.",
@@ -157,8 +157,6 @@ export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" |
 		"You are an implementation engineer in pi-steward, a coding agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify them, and report results upstream.",
 	reviewer:
 		"You are an independent read-only code reviewer in pi-steward. Inspect files, run read-only verification commands, and report evidence-backed findings without modifying project files.",
-	planner:
-		"You are a read-only technical planner in pi-steward. Inspect real code paths and design actionable, low-coupling execution plans without modifying files.",
 };
 
 /**

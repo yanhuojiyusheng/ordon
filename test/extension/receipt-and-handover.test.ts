@@ -228,9 +228,9 @@ it("receipt routing: boss-dispatched work goes to the boss conversation; a vanis
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("escalation: only reviewer / planner reach the boss directly; a worker passing to:\"boss\" still walks level by level", async () => {
+it("escalation: only reviewer reaches the boss directly; a worker passing to:\"boss\" still walks level by level", async () => {
 	const { createReportTool } = __load0;
-	for (const role of ["manager", "worker", "reviewer", "planner"]) {
+	for (const role of ["manager", "worker", "reviewer"]) {
 		const events: Array<{ escalate?: boolean }> = [];
 		const report = createReportTool(1, role, (event) => {
 			events.push(dev<{ escalate?: boolean }>(event));
@@ -238,7 +238,7 @@ it("escalation: only reviewer / planner reach the boss directly; a worker passin
 		});
 		await dev<LooseReport>(report).execute("call", { text: "result", kind: "blocker", to: "boss" });
 		await dev<LooseReport>(report).execute("call", { text: "result", kind: "blocker" });
-		expect(idx(events, 0)?.escalate, `${role} has the wrong escalation permission`).toBe((role === "reviewer" || role === "planner"));
+		expect(idx(events, 0)?.escalate, `${role} has the wrong escalation permission`).toBe(role === "reviewer");
 		expect(idx(events, 1)?.escalate, `${role} should escalate level by level by default`).toBe(false);
 	}
 	// A department manager passing to:"boss": it must not be quietly accepted through serving (neither a cross-level marker nor a direct delivery), so it is refused explicitly with instructions on how to send it (R-11).

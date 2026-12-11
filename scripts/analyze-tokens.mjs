@@ -867,7 +867,7 @@ function summarize(records, topN = 10) {
 				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
 					edgeTarget = tc.target;
 				} else if (tc.name === "report") {
-					edgeTarget = r.agent.department && r.agent.role !== "manager" && r.agent.role !== "planner" ? "dept-up" : "boss";
+					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
 					edgeKind = tc.reportKind ? `report:${tc.reportKind}` : "report";
 				}
 				if (edgeTarget) {

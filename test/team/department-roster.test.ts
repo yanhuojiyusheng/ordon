@@ -783,7 +783,7 @@ it("dept tool and organization changes: boss and managers create departments/mov
 	const { createDeptTool } = __load9;
 	const { createMemberTools } = __load10;
 	expect(ROLE_TOOLS.manager.includes("dept"), "manager should own the dept tool").toBeTruthy();
-	for (const role of ["worker", "reviewer", "planner"]) {
+	for (const role of ["worker", "reviewer"]) {
 		expect(!((ROLE_TOOLS as Record<string, readonly string[]>)[role] ?? []).includes("dept"), `${role} should not own the dept tool`).toBeTruthy();
 	}
 
