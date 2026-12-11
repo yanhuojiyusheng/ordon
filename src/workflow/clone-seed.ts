@@ -20,6 +20,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { posix } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { EXPLORER_DISTILL_PROMPT, EXPLORER_RESET_TYPE, EXPLORER_SEED_TYPE } from "../rack/rack-protocol.ts";
 import { clipText } from "./report.ts";
@@ -58,7 +59,10 @@ export interface CloneReadRecord {
 	key: string;
 	tool: string;
 	label: string;
+	/** Display spelling of the path (repo-relative inside the session base, absolute outside). */
 	filePath?: string;
+	/** Canonical absolute comparison key; `filePath` and `pairPath` are the same file when these match. */
+	pairPath?: string;
 	isFullFile?: boolean;
 	content: string;
 }
@@ -207,20 +211,134 @@ function contentToPlainText(content: unknown): string {
 	return parts.join("\n");
 }
 
-function normalizePathArg(args: Record<string, unknown> | undefined): string {
+/**
+ * Canonicalize an absolute-ish spelling: normalize separators/`.`/`..`/trailing slash and keep the UNC marker `//host/...`
+ * (posix.normalize would collapse it to `/host/...`, which would stop an UNC session from pairing with its own relative
+ * paths). The same function is applied to the session base and to tool path arguments.
+ */
+function canonicalizePath(raw: string): string {
+	const normalized = posix.normalize(raw.replaceAll("\\", "/"));
+	if (normalized.length <= 1) return normalized;
+	const trimmed = normalized.replace(/\/+$/, "");
+	if (raw.startsWith("//") && trimmed.startsWith("/") && !trimmed.startsWith("//")) return `//${trimmed.slice(1)}`;
+	return trimmed;
+}
+
+/** Join a relative path onto the base while preserving a UNC base marker across `posix.join`. */
+function joinPathWithBase(base: string, relative: string): string {
+	const joined = posix.join(base, relative);
+	if (base.startsWith("//") && joined.startsWith("/") && !joined.startsWith("//")) return `//${joined.slice(1)}`;
+	return joined;
+}
+
+/**
+ * Base directory of the source session (its JSONL `session` header `cwd`).
+ * Members spawned inside an isolated worktree carry that worktree directory as their cwd, so absolute paths under either the
+ * repository or its worktree can be rewritten to the same repository-relative spelling.
+ * Limitation: a source whose entries carry no `session` cwd header cannot be paired here at all (reads and writes stay
+ * unnormalized and an old read may leak into the seed); such paths are left exactly as the source passed them.
+ */
+function sessionBaseFromCwd(rawCwd: unknown): string | undefined {
+	if (typeof rawCwd !== "string" || !rawCwd.trim()) return undefined;
+	const normalized = canonicalizePath(rawCwd.trim());
+	return normalized;
+}
+
+/**
+ * Base directory in effect for every record: each `session` header's `cwd` applies from that header onward, so a source that
+ * was resumed under a different cwd (/a then /b) resolves each later read/write against its then-current base.
+ */
+function clonePathBases(rawEntries: readonly unknown[]): Map<Record<string, unknown>, string | undefined> {
+	const bases = new Map<Record<string, unknown>, string | undefined>();
+	let current: string | undefined;
+	for (const item of rawEntries) {
+		const rec = asRecord(item);
+		if (!rec) continue;
+		if (rec.type === "session") current = sessionBaseFromCwd(rec.cwd) ?? current;
+		bases.set(rec, current);
+	}
+	return bases;
+}
+
+interface NormalizedToolPath {
+	/** Repo-relative when the resolved path is inside the session base, absolute otherwise. */
+	display: string;
+	/** Canonical absolute comparison key: resolve against the base, normalize separators/`..`/trailing slash, fold drive case. */
+	pairKey: string;
+}
+
+/** Raw path argument text, used for the human-readable `read <path>` label exactly as the source member passed it. */
+function rawPathText(args: Record<string, unknown> | undefined): string {
 	if (!args) return "";
 	const raw = args.path ?? args.file ?? args.file_path ?? args.filePath ?? args.dir ?? "";
-	if (typeof raw !== "string") return "";
-	return raw.trim().replaceAll("\\", "/");
+	return typeof raw === "string" ? raw.trim() : "";
+}
+
+function canonicalPairKey(collapsed: string, base?: string): string {
+	const absolute = collapsed.startsWith("/") || /^[A-Za-z]:\//.test(collapsed);
+	const resolved = !absolute && base ? joinPathWithBase(base, collapsed) : collapsed;
+	let key = resolved.replace(/\/+$/, "") || "/";
+	// Under a POSIX base, `//repo/src/a.ts` names the same file as `/repo/src/a.ts`; strip the doubled slash when it is
+	// actually inside the base, so both spellings pair and share one display. Outside-base UNC stays marked `//host/...`.
+	if (key.startsWith("//") && base && !base.startsWith("//")) {
+		const stripped = key.slice(1);
+		const inside = base === "/" ? stripped.startsWith("/") : stripped === base || stripped.startsWith(`${base}/`);
+		if (inside) key = stripped;
+	}
+	// Windows drive-letter prefixes compare case-insensitively; POSIX paths stay case-sensitive.
+	return /^[A-Za-z]:/.test(key) ? key.toLowerCase() : key;
+}
+
+/** Canonical display for a comparison key: repo-relative inside the base, normalized absolute outside it (same key, same label).
+ * A path equal to the base itself falls back to the canonical absolute spelling so the display is never empty (a blank
+ * `- ` seed line would say nothing). Windows drive-letter spellings are rendered lowercase because the comparison key folds
+ * drive case by convention; POSIX display preserves case.
+ */
+function displayFromPairKey(pairKey: string, base?: string): string {
+	if (!base) return pairKey;
+	const caseFold = /^[A-Za-z]:/.test(pairKey) || /^[A-Za-z]:/.test(base);
+	const candidate = caseFold ? pairKey.toLowerCase() : pairKey;
+	const baseCandidate = caseFold ? base.toLowerCase() : base;
+	if (candidate === baseCandidate) return pairKey;
+	if (base === "/") {
+		const relative = pairKey.startsWith("/") ? pairKey.slice(1) : pairKey;
+		return relative || pairKey;
+	}
+	if (candidate.startsWith(`${baseCandidate}/`)) return pairKey.slice(base.length + 1);
+	return pairKey;
+}
+
+/**
+ * Normalize a tool path argument for pairing. The comparison key is always a canonical absolute path resolved against the
+ * source session base, so `../other/x.ts`, `/other/x.ts` and absolute in-base spellings of the same file match on both the
+ * read and the write side. The display spelling stays repo-relative inside the base (absolute outside it). Labels are
+ * rendered from the raw argument separately, so an in-base absolute read keeps its original `### read /abs/...` text when
+ * the seed is inherited by a member with a different cwd/worktree. `bash` is intentionally not a mutating tool here, so
+ * writes made through it remain invisible.
+ * Only paths under a known `session` cwd base are normalized; entries without any base keep their raw spelling and cannot
+ * pair an old read with a later write (see `sessionBaseFromCwd`). UNC bases and paths keep their `//host/...` marker so a
+ * UNC session's relative and absolute spellings share one canonical key; under a POSIX base a doubled-slash spelling that
+ * is actually inside the base collapses to the single-slash key.
+ */
+function normalizePathArg(args: Record<string, unknown> | undefined, base?: string): NormalizedToolPath | undefined {
+	const raw = rawPathText(args).replaceAll("\\", "/");
+	if (!raw) return undefined;
+	const collapsed = canonicalizePath(raw);
+	const pairKey = canonicalPairKey(collapsed, base);
+	return { display: displayFromPairKey(pairKey, base), pairKey };
 }
 
 function extractReadDescriptor(
 	tool: string,
 	rawArgs: unknown,
-): { key: string; label: string; filePath?: string; isFullFile?: boolean } {
+	base?: string,
+): { key: string; label: string; filePath?: string; pairPath?: string; isFullFile?: boolean } {
 	const args = asRecord(rawArgs);
 	if (tool === "read") {
-		const filePath = normalizePathArg(args) || "<unknown>";
+		const pathInfo = normalizePathArg(args, base);
+		const filePath = pathInfo?.display ?? "<unknown>";
+		const pairPath = pathInfo?.pairKey ?? "<unknown>";
+		const labelPath = rawPathText(args) || "<unknown>";
 		const offset = typeof args?.offset === "number" && Number.isFinite(args.offset) ? args.offset : undefined;
 		const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
 		const startLine = typeof args?.startLine === "number" && Number.isFinite(args.startLine) ? args.startLine : offset;
@@ -238,15 +356,16 @@ function extractReadDescriptor(
 				: "";
 		const isFullFile = startLine === undefined && limit === undefined && endLine === undefined;
 		return {
-			key: `read:${filePath}:${startLine ?? ""}:${endLine ?? limit ?? ""}`,
-			label: `read ${filePath}${range}`,
+			key: `read:${pairPath}:${startLine ?? ""}:${endLine ?? limit ?? ""}`,
+			label: `read ${labelPath}${range}`,
 			filePath,
+			pairPath,
 			isFullFile,
 		};
 	}
 	if (tool === "grep") {
 		const pattern = typeof args?.pattern === "string" ? args.pattern : typeof args?.query === "string" ? args.query : "";
-		const target = normalizePathArg(args) || ".";
+		const target = normalizePathArg(args, base)?.display ?? ".";
 		const glob = typeof args?.glob === "string" ? args.glob : "";
 		return {
 			key: `grep:${pattern}:${target}:${glob}`,
@@ -255,13 +374,13 @@ function extractReadDescriptor(
 	}
 	if (tool === "find") {
 		const pattern = typeof args?.pattern === "string" ? args.pattern : "*";
-		const target = normalizePathArg(args) || ".";
+		const target = normalizePathArg(args, base)?.display ?? ".";
 		return {
 			key: `find:${pattern}:${target}`,
 			label: `find ${pattern} in ${target}`,
 		};
 	}
-	const target = normalizePathArg(args) || ".";
+	const target = normalizePathArg(args, base)?.display ?? ".";
 	return {
 		key: `ls:${target}`,
 		label: `ls ${target}`,
@@ -401,13 +520,18 @@ export function extractCloneKnowledge(
 	const inlineLimit = Math.max(1_000, options?.inlineTokenLimit ?? CLONE_INLINE_TOKEN_LIMIT);
 	const summaryCap = Math.max(inlineLimit, options?.summaryInputTokenCap ?? CLONE_SUMMARY_INPUT_TOKEN_CAP);
 	const branch = resolveActiveBranchEntries(rawEntries);
+	// One canonical path spelling per record's then-current session base, so `/abs/src/a.ts`, `../repo/src/a.ts` and
+	// `src/a.ts` all pair on the read and write side even when the source session was resumed under a different cwd.
+	const pathBases = clonePathBases(rawEntries);
+	const initialBase = pathBases.values().next().value as string | undefined;
 
 	let priorSummary: string | undefined;
 	let inheritedSeed: string | undefined;
-	const pendingReads = new Map<string, { tool: string; args: unknown }>();
-	const pendingMutations = new Map<string, string>();
+	const pendingReads = new Map<string, { tool: string; args: unknown; base?: string }>();
+	const pendingMutations = new Map<string, NormalizedToolPath>();
 	const reads: CloneReadRecord[] = [];
-	const mutatedPaths = new Set<string>();
+	// Keyed by canonical path so an outside-base `../x.ts` read and an `/x.ts` write are the same file.
+	const mutatedPaths = new Map<string, string>();
 	const rawConclusions: string[] = [];
 
 	const upsertRead = (record: CloneReadRecord): void => {
@@ -418,22 +542,22 @@ export function extractCloneKnowledge(
 				continue;
 			}
 			// A whole-file re-read supersedes this file's earlier chunked reads.
-			if (record.tool === "read" && record.isFullFile && record.filePath && existing.tool === "read" && existing.filePath === record.filePath) {
+			if (record.tool === "read" && record.isFullFile && record.pairPath && existing.tool === "read" && existing.pairPath === record.pairPath) {
 				reads.splice(i, 1);
 			}
 		}
-		if (record.filePath) mutatedPaths.delete(record.filePath);
+		if (record.pairPath) mutatedPaths.delete(record.pairPath);
 		reads.push(record);
 	};
 
-	const invalidateReadsForPath = (filePath: string): void => {
-		if (!filePath) return;
+	const invalidateReadsForPath = (pathInfo: NormalizedToolPath): void => {
+		if (!pathInfo.pairKey) return;
 		for (let i = reads.length - 1; i >= 0; i -= 1) {
-			if (reads[i]!.tool === "read" && reads[i]!.filePath === filePath) {
+			if (reads[i]!.tool === "read" && reads[i]!.pairPath === pathInfo.pairKey) {
 				reads.splice(i, 1);
 			}
 		}
-		mutatedPaths.add(filePath);
+		mutatedPaths.set(pathInfo.pairKey, pathInfo.display);
 	};
 
 	for (const item of branch) {
@@ -500,9 +624,9 @@ export function extractCloneKnowledge(
 					const args = block.arguments ?? block.input;
 					if (!callId) continue;
 					if (READ_ONLY_CLONE_TOOLS.has(toolName)) {
-						pendingReads.set(callId, { tool: toolName, args });
+						pendingReads.set(callId, { tool: toolName, args, base: pathBases.get(entry) ?? initialBase });
 					} else if (MUTATING_FILE_TOOLS.has(toolName)) {
-						const path = normalizePathArg(asRecord(args));
+						const path = normalizePathArg(asRecord(args), pathBases.get(entry) ?? initialBase);
 						if (path) pendingMutations.set(callId, path);
 					}
 				}
@@ -531,7 +655,7 @@ export function extractCloneKnowledge(
 
 			const resultText = contentToPlainText(message.content).trim();
 			if (!resultText) continue;
-			const desc = extractReadDescriptor(readCall.tool, readCall.args);
+			const desc = extractReadDescriptor(readCall.tool, readCall.args, readCall.base);
 			upsertRead({
 				...desc,
 				tool: readCall.tool,
@@ -553,7 +677,7 @@ export function extractCloneKnowledge(
 	}
 	conclusions.reverse();
 
-	const mutatedList = [...mutatedPaths];
+	const mutatedList = [...mutatedPaths.values()];
 	if (!priorSummary && !inheritedSeed && conclusions.length === 0 && reads.length === 0 && mutatedList.length === 0) {
 		return {
 			empty: true,
