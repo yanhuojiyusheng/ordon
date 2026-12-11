@@ -75,4 +75,4 @@ export type {
 	ViewTaskItem,
 	VizEvent,
 } from "./types.js";
-export { StewardViewComponent, StewardViewController, type ViewHostBridge } from "./view.js";
+export { emptyScreen, StewardViewComponent, StewardViewController, type ViewHostBridge } from "./view.js";

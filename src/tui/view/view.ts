@@ -6,8 +6,11 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { errorScreenLines, summarizeTuiError } from "../fault.js";
+import { clipDisplay } from "../../workflow/status.js";
+import { sanitizeCellText } from "./canvas.js";
 import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
@@ -822,10 +825,14 @@ function hitTestCard(layout: ViewLayout, col: number, row: number): string | und
 	return undefined;
 }
 
-function emptyScreen(width: number, height: number, message: string): string[] {
-	const out = new Array<string>(height).fill(" ".repeat(Math.max(1, width)));
-	const mid = Math.floor(height / 2);
-	const pad = Math.max(0, Math.floor((width - message.length) / 2));
-	out[mid] = " ".repeat(pad) + message;
+export function emptyScreen(width: number, height: number, message: string): string[] {
+	const w = Math.max(1, Math.floor(width));
+	const h = Math.max(1, Math.floor(height));
+	const out = new Array<string>(h).fill(" ".repeat(w));
+	const mid = Math.floor(h / 2);
+	// Center by terminal display columns, not UTF-16 length: CJK and emoji occupy two columns per code point.
+	const clean = clipDisplay(sanitizeCellText(message).replace(/\r?\n/g, " "), w);
+	const pad = Math.max(0, Math.floor((w - visibleWidth(clean)) / 2));
+	out[mid] = " ".repeat(pad) + clean;
 	return out;
 }
