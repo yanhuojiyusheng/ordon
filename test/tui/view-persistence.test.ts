@@ -757,6 +757,30 @@ it("view/timeline-compact: concurrent appends arriving after the compaction read
 	expect(!existsSync(`${paths.timeline}.tmp.${process.pid}`), "the compaction temp file should be consumed by rename").toBeTruthy();
 });
 
+it("view/timeline-compact: an all-corrupt timeline is still capped by its physical line count", () => {
+	const { paths } = freshProject("view-timeline-compact-all-corrupt");
+	const corrupt = (i: number) => `{"broken":${i}`;
+	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
+	// 600 physical lines that all fail to parse: before the fix, "loaded nothing" returned early and the file was never compacted.
+	writeFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => corrupt(i + 1)).join("\n")}\n`, "utf8");
+	expect(readLines().length, "fixture premise: 600 physical lines on disk").toBe(600);
+	const feed = new ViewFeed();
+	feed.attachTimeline(paths.timeline);
+	expect(feed.allMessages().length, "corrupt lines must surface as zero messages").toBe(0);
+	expect(readLines(), `an all-corrupt over-cap file must be compacted away, actual ${readLines().length} lines`).toStrictEqual([]);
+	// A second growth cycle must be capped too: no unbounded growth across attaches.
+	appendFileSync(paths.timeline, `${Array.from({ length: 600 }, (_, i) => corrupt(i + 1)).join("\n")}\n`, "utf8");
+	const feed2 = new ViewFeed();
+	feed2.attachTimeline(paths.timeline);
+	expect(readLines(), `the second all-corrupt over-cap file must be compacted too, actual ${readLines().length} lines`).toStrictEqual([]);
+	// Under the cap a small corrupt file must keep its bytes: the fix only adds compaction, it does not rewrite healthy-size files.
+	const smallFile = `${paths.timeline}.small`;
+	writeFileSync(smallFile, `${corrupt(1)}\n`, "utf8");
+	const before = readFileSync(smallFile, "utf8");
+	new ViewFeed().attachTimeline(smallFile);
+	expect(readFileSync(smallFile, "utf8"), "a small all-corrupt file must not be rewritten").toBe(before);
+});
+
 it("view/timeline-compact: a failed rename only cleans this tmp, leaves the target intact, and does not block startup", () => {
 	const { paths } = freshProject("view-timeline-compact-rename-fail");
 	const line = (i: number) => JSON.stringify({ id: `m-${i}`, ts: 1000 + i, from: "boss", to: "w1", kind: "assign", summary: `Entry ${i}` });

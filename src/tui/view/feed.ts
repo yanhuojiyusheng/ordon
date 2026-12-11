@@ -214,7 +214,6 @@ export class ViewFeed {
 		try {
 			const legacy = legacyFilePath && legacyFilePath !== filePath ? loadFile(legacyFilePath) : { messages: [], lineCount: 0 };
 			const current = loadFile(filePath);
-			if (legacy.messages.length === 0 && current.messages.length === 0) return;
 			const currentTrimmed = current.messages.length > MAX_MESSAGES ? current.messages.slice(-MAX_MESSAGES) : current.messages;
 			// If the on-disk total exceeds the cap, compact it back to the latest MAX_MESSAGES entries at startup to avoid unbounded growth (legacy-path files are never rewritten).
 			// Compaction must re-read inside the lock before writing: what we read before taking the lock may already lag behind appends from other processes,
@@ -255,6 +254,9 @@ export class ViewFeed {
 					// A failed compaction does not affect this restore.
 				}
 			}
+			// The early return must come after compaction: a file with zero parseable records (all-corrupt lines) still has to be
+			// capped by its physical line count, otherwise it grows without bound.
+			if (legacy.messages.length === 0 && current.messages.length === 0) return;
 			const combined: ViewMessage[] = [];
 			const seenLoaded = new Set<string>();
 			for (const item of [...legacy.messages, ...currentTrimmed]) {
