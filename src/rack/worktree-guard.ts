@@ -276,8 +276,75 @@ interface SplitResult {
 	substitutions: string[];
 }
 
+/**
+ * Decode the C-style escapes of a bash `$'…'` ANSI-C quoted string (e.g. `\x73` -> `s`, `\n` -> newline).
+ * Only used for guard matching; unknown escapes keep their literal tail exactly like bash.
+ */
+function decodeAnsiCEscapes(content: string): string {
+	let out = "";
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i]!;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const next = content[i + 1];
+		if (next === undefined) {
+			out += "\\";
+			break;
+		}
+		const simple: Record<string, string> = {
+			a: "\x07",
+			b: "\b",
+			e: "\x1b",
+			E: "\x1b",
+			f: "\f",
+			n: "\n",
+			r: "\r",
+			t: "\t",
+			v: "\v",
+			"\\": "\\",
+			"'": "'",
+			'"': '"',
+			"?": "?",
+		};
+		if (simple[next] !== undefined) {
+			out += simple[next];
+			i += 1;
+			continue;
+		}
+		if (next === "x" || next === "u" || next === "U") {
+			const max = next === "x" ? 2 : next === "u" ? 4 : 8;
+			const digits = content.slice(i + 2).match(/^[0-9a-fA-F]+/)?.[0].slice(0, max);
+			if (digits) {
+				const code = Number.parseInt(digits, 16);
+				if (code <= 0x10ffff) {
+					out += String.fromCodePoint(code);
+					i += 1 + digits.length;
+					continue;
+				}
+			}
+			out += next;
+			i += 1;
+			continue;
+		}
+		if (/[0-7]/.test(next)) {
+			const digits = content.slice(i + 1).match(/^[0-7]+/)?.[0].slice(0, 3) ?? "";
+			out += String.fromCodePoint(Number.parseInt(digits, 8));
+			i += digits.length;
+			continue;
+		}
+		// Unknown escape: bash keeps both bytes, but for matching the escaped character alone is enough.
+		out += next;
+		i += 1;
+	}
+	return out;
+}
+
 /** Split a shell command into segments with quote awareness, skipping `#` comments outside quotes and collecting nested scripts inside `$()` and backticks. */
 function splitShellSegments(command: string): SplitResult {
+	// Heredoc bodies are deliberately NOT parsed: each body line is treated as a potential command, so text that looks like
+	// `git stash` / `pnpm install` / a node_modules symlink inside a heredoc is conservatively blocked (see the tokenizer tests).
 	const segments: string[] = [];
 	const substitutions: string[] = [];
 	let current = "";
@@ -291,6 +358,26 @@ function splitShellSegments(command: string): SplitResult {
 		if (quote === 1) {
 			current += ch;
 			if (ch === "'") quote = 0;
+			continue;
+		}
+
+		// `${…}` expansion: shell does not split braces/`;` inside it, so keep it in the segment and let the tokenizer drop it.
+		if (ch === "$" && next === "{") {
+			let braces = 1;
+			let j = i + 2;
+			while (j < command.length && braces > 0) {
+				const c = command[j]!;
+				if (c === "\\" && j + 1 < command.length) {
+					j += 2;
+					continue;
+				}
+				if (c === "{") braces++;
+				else if (c === "}") braces--;
+				j++;
+			}
+			current += command.slice(i, j);
+			i = j - 1;
+			atWordStart = false;
 			continue;
 		}
 
@@ -413,7 +500,37 @@ function splitShellSegments(command: string): SplitResult {
 	return { segments, substitutions };
 }
 
-/** Split one command segment into words by shell quoting and escaping (stripping the outer quotes). */
+/** Index of the closing `}` of a `${…}` expansion starting at `$`, or -1 when unterminated. */
+function braceExpansionEnd(text: string, start: number): number {
+	let braces = 1;
+	let j = start + 2;
+	while (j < text.length && braces > 0) {
+		const c = text[j]!;
+		if (c === "\\" && j + 1 < text.length) {
+			j += 2;
+			continue;
+		}
+		if (c === "{") braces++;
+		else if (c === "}") braces--;
+		j++;
+	}
+	return braces === 0 ? j - 1 : -1;
+}
+
+/** Index of the last character of a bare `$NAME` / `$9` / `$?` variable reference starting at `$`, or -1 if none. */
+function variableReferenceEnd(text: string, start: number): number {
+	const first = text[start + 1];
+	if (first === undefined) return -1;
+	if (/[A-Za-z0-9_]/.test(first)) {
+		let j = start + 2;
+		while (j < text.length && /[A-Za-z0-9_]/.test(text[j]!)) j++;
+		return j - 1;
+	}
+	if ("@*#?$!-".includes(first)) return start + 1;
+	return -1;
+}
+
+/** Split one command segment into words by shell quoting and escaping (stripping the outer quotes, merging adjacent fragments). */
 function tokenizeSegment(segment: string): string[] {
 	const tokens: string[] = [];
 	let cur = "";
@@ -430,6 +547,26 @@ function tokenizeSegment(segment: string): string[] {
 			continue;
 		}
 		if (quote === 2) {
+			// `${…}` still expands inside double quotes; remove it while staying in quote state so `"${x}stash"` folds to `stash`.
+			if (ch === "$" && next === "{") {
+				const end = braceExpansionEnd(segment, i);
+				if (end >= 0) {
+					// Only an already-started word keeps its token: a bare `${…}` at a word boundary must not create an empty
+					// token that shifts the command head (`git ${X} stash` must still tokenize as `git` + `stash`).
+					if (cur !== "") hasToken = true;
+					i = end;
+					continue;
+				}
+			}
+			// Bare `$NAME` expands inside double quotes too; fold it to nothing like `${NAME}`, keeping the word boundary.
+			if (ch === "$") {
+				const end = variableReferenceEnd(segment, i);
+				if (end >= 0) {
+					if (cur !== "") hasToken = true;
+					i = end;
+					continue;
+				}
+			}
 			if (ch === "\\" && next !== undefined) {
 				cur += next;
 				i++;
@@ -446,6 +583,57 @@ function tokenizeSegment(segment: string): string[] {
 			i++;
 			hasToken = true;
 			continue;
+		}
+		// Bash locale strings `$"…"` are ordinary double quotes with a translation layer; drop the `$` and open the quote,
+		// so `$"st"ash` merges like `"st"ash` (translations are not evaluated here, matching the other expansion handling).
+		if (ch === "$" && next === '"') {
+			quote = 2;
+			hasToken = true;
+			i++;
+			continue;
+		}
+		// Parameter/command expansions cannot be statically evaluated; drop the expansion segment so `st${x}ash` folds to
+		// `stash`. This is intentionally conservative: text that merely *looks* like a protected command also stays blocked.
+		if (ch === "$" && next === "{") {
+			const end = braceExpansionEnd(segment, i);
+			if (end >= 0) {
+				// Drop the expansion without changing the word boundary: `x${Y}z` stays one token, a bare `${X}` adds none.
+				if (cur !== "") hasToken = true;
+				i = end;
+				continue;
+			}
+		}
+		// Bare `$NAME` / `$9` / `$?` references cannot be statically evaluated either; fold them to nothing so `pnpm $FLAGS
+		// install` and `git $X stash` read as their protected form (`${NAME}` handling above does the same).
+		if (ch === "$") {
+			const end = variableReferenceEnd(segment, i);
+			if (end >= 0) {
+				if (cur !== "") hasToken = true;
+				i = end;
+				continue;
+			}
+		}
+		// ANSI-C quoting `$'…'` is concatenated with the surrounding word, so `sta$'sh'` is the single token `stash`.
+		if (ch === "$" && next === "'") {
+			let j = i + 2;
+			let content = "";
+			while (j < segment.length) {
+				const c = segment[j]!;
+				if (c === "\\" && j + 1 < segment.length) {
+					content += c + segment[j + 1]!;
+					j += 2;
+					continue;
+				}
+				if (c === "'") break;
+				content += c;
+				j++;
+			}
+			if (j < segment.length) {
+				cur += decodeAnsiCEscapes(content);
+				hasToken = true;
+				i = j;
+				continue;
+			}
 		}
 		if (ch === "'") {
 			quote = 1;
@@ -472,11 +660,35 @@ function tokenizeSegment(segment: string): string[] {
 	return tokens;
 }
 
+/** Env options that consume the following token as their value (so the value must not be mistaken for the command head). */
+const ENV_OPTS_WITH_VALUE = new Set(["-u", "--unset", "-C", "--chdir", "-a", "--argv0"]);
+
+/** Returns the payload of `env -S/--split-string <payload>` (also `--split-string=<payload>`) starting at the `env` token. */
+function envSplitStringPayload(tokens: string[], envIdx: number): string | undefined {
+	for (let j = envIdx + 1; j < tokens.length; j++) {
+		const tok = tokens[j]!;
+		if (tok === "-S" || tok === "--split-string") return tokens[j + 1];
+		if (tok.startsWith("--split-string=")) return tok.slice("--split-string=".length);
+		if (tok.startsWith("-S") && tok.length > 2) return tok.slice(2);
+		if (tok === "--") return undefined;
+		if (ENV_OPTS_WITH_VALUE.has(tok)) {
+			j++; // skip the option's value (`-u FOO`, `-C DIR`)
+			continue;
+		}
+		if (tok.startsWith("--unset=") || tok.startsWith("--chdir=")) continue;
+		if (tok.startsWith("-")) continue;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+		return undefined; // reached the command head without any split-string payload
+	}
+	return undefined;
+}
+
 function commandBasename(token: string): string {
 	return (token.split(/[\\/]/).pop() ?? token).toLowerCase();
 }
 
-function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } | undefined {
+/** Index of the command head after skipping assignments/keywords/transparent wrappers; `stopAtEnv` keeps `env` as a head. */
+function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
@@ -491,6 +703,7 @@ function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } 
 			continue;
 		}
 		const base = commandBasename(tok);
+		if (stopAtEnv && base === "env") return idx;
 		if (TRANSPARENT_WRAPPERS.has(base)) {
 			idx++;
 			// Skip the wrapper command's own options (plus timeout's duration argument).
@@ -518,6 +731,11 @@ function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } 
 		}
 		break;
 	}
+	return idx;
+}
+
+function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } | undefined {
+	const idx = commandHeadIndex(tokens, false);
 	if (idx >= tokens.length) return undefined;
 	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1) };
 }
@@ -532,6 +750,13 @@ function inspectShellCommand(
 	for (const seg of segments) {
 		const tokens = tokenizeSegment(seg);
 		if (tokens.length === 0) continue;
+		// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
+		// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
+		const headIdx = commandHeadIndex(tokens, true);
+		if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
+			const splitPayload = envSplitStringPayload(tokens, headIdx);
+			if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher)) return true;
+		}
 		const unwrapped = unwrapCommandTokens(tokens);
 		if (!unwrapped) continue;
 		const { cmd, rest } = unwrapped;
@@ -687,14 +912,16 @@ export function containsGitStashCommand(command: string, depth = 0): boolean {
 /** Check whether a shell command installs or rewrites dependencies through a package manager (allowing `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). */
 export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
-	if (!/\b(?:pnpm|pn|npm|yarn|bun)(?:\.(?:exe|cmd))?\b/i.test(command)) return false;
+	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
+	// before the tokenizer (which merges those fragments) gets a chance to run.
 	return inspectShellCommand(command, depth, tokensInvokePkgInstall);
 }
 
 /** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
 export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
-	if (!/\bln(?:\.exe)?\b/i.test(command) || !/node_modules/i.test(command)) return false;
+	// Same reasoning as the install check: `l'n'` / `l\n` spell `ln`, and `node_'modules'` spells the protected target, so the
+	// cheap substring pre-gate would answer false before tokenization could merge the fragments.
 	return inspectShellCommand(command, depth, tokensLinkWorktreeNodeModules);
 }
 
