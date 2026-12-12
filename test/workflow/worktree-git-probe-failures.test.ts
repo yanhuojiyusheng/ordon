@@ -6,7 +6,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { freshRepo } from "./_worktree-fixture.ts";
+import { freshRepo, internals } from "./_worktree-fixture.ts";
 
 function indexFile(dir: string, record: wt.WorktreeRecord): string {
 	return join(stewardPaths(dir).root, "worktree-index", `${basename(record.path)}.json`);
@@ -29,6 +29,23 @@ function installShowRefFailure(dir: string): () => void {
 	writeFileSync(
 		join(binDir, "git"),
 		`#!/bin/sh\nif [ "$1" = "show-ref" ]; then printf '%s\\n' "injected show-ref failure" >&2; exit 3; fi\nexec "${realGit}" "$@"\n`,
+	);
+	chmodSync(join(binDir, "git"), 0o755);
+	const previousPath = process.env.PATH;
+	process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+	return () => {
+		process.env.PATH = previousPath;
+	};
+}
+
+/** Put a PATH shim first that breaks only the listed Git command, leaving every other probe working. */
+function installGitCommandFailure(dir: string, condition: string): () => void {
+	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	const binDir = join(dir, ".git-command-failure-bin");
+	mkdirSync(binDir, { recursive: true });
+	writeFileSync(
+		join(binDir, "git"),
+		`#!/bin/sh\nif ${condition}; then printf '%s\\n' "injected git failure" >&2; exit 3; fi\nexec "${realGit}" "$@"\n`,
 	);
 	chmodSync(join(binDir, "git"), 0o755);
 	const previousPath = process.env.PATH;
@@ -208,6 +225,149 @@ it("worktree: a failed repo probe reports 'cannot verify', not a misleading bran
 		expect(removal.reason, "removeWorktree must not blame a branch mismatch").not.toContain("does not match");
 	} finally {
 		process.env.PATH = previousPath;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a failed worktree-list probe is a structured failure, not an empty list", async () => {
+	const dir = freshRepo("wt-list-probe-failure");
+	const record = wt.createWorktree({ root: dir, taskId: "t-list-probe", owner: "w1" });
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "worktree" ] && [ "$2" = "list" ]');
+	try {
+		const listed = wt.loadWorktreesDetailed(dir);
+		expect(listed.records.some((entry) => entry.taskId === "t-list-probe"), "the index records must still load").toBeTruthy();
+		expect(listed.probeFailures.length, `a failed worktree list must be reported: ${JSON.stringify(listed)}`).toBeGreaterThan(0);
+		expect(listed.probeFailures[0]?.subject, "a probe failure must carry a subject").toBe("worktree-list");
+		expect(listed.probeFailures[0]?.detail, "the failure must say the registered worktrees are unverified").toContain("cannot verify the registered worktrees");
+		const artifacts = wt.pruneStaleWorktreeArtifactsDetailed(dir);
+		expect(artifacts.probeFailures.some((failure) => failure.detail.includes("pruning stale artifacts")), "artifact pruning must report the failed list probe").toBeTruthy();
+		const branches = wt.pruneOrphanStewardBranches(dir, new Set());
+		expect(branches.probeFailures.some((failure) => failure.detail.includes("checked out")), "orphan cleanup must report an unverifiable checked-out set").toBeTruthy();
+		expect(existsSync(record.path), "a list probe failure must not delete the live checkout").toBeTruthy();
+	} finally {
+		restorePath();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a failed temporary-branch list probe is reported instead of acting like no branches", async () => {
+	const dir = freshRepo("wt-branch-list-probe-failure");
+	const branch = "steward/alpha/t-branch-list-probe";
+	expect(wt.git(dir, ["branch", branch, "HEAD"]).ok, "the orphan branch should be created").toBeTruthy();
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "for-each-ref" ]');
+	try {
+		const result = wt.pruneOrphanStewardBranches(dir, new Set(), "default");
+		expect(result.probeFailures.length, `a failed branch list must be reported: ${JSON.stringify(result)}`).toBeGreaterThan(0);
+		expect(result.probeFailures[0]?.subject).toBe("temporary-branch-list");
+		expect(result.probeFailures[0]?.detail).toContain("cannot verify the temporary-branch list");
+		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok, "the branch must survive an unverifiable list").toBeTruthy();
+	} finally {
+		restorePath();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a detached HEAD is reported as 'detached', not as an unverifiable branch", async () => {
+	const dir = freshRepo("wt-detached-wording");
+	const record = wt.createWorktree({ root: dir, taskId: "t-detached-wording", owner: "w1" });
+	expect(wt.git(record.path, ["checkout", "--detach"]).ok, "detaching the worktree should succeed").toBeTruthy();
+	try {
+		const validity = wt.inspectWorktreeValidity(record);
+		expect(validity.reason, `a detached HEAD must be named as such: ${JSON.stringify(validity)}`).toContain("detached HEAD");
+		expect(validity.reason, "a detached HEAD is not an unverifiable probe").not.toContain("cannot verify");
+		expect(validity.reasonZh).toContain("已脱离分支");
+		expect(validity.reasonZh).not.toContain("无法确认");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("coordinator: an unverifiable Git state is not misreported as a non-repository", async () => {
+	const dir = freshRepo("wt-coordinator-probe-wording");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const previousPath = process.env.PATH;
+	process.env.PATH = join(dir, ".empty-path");
+	mkdirSync(process.env.PATH, { recursive: true });
+	try {
+		expect(
+			() => internals(runtime).worktrees.requiresDepartmentIsolation("w1", runtime.team, "m1"),
+			"an unknown repo probe must fail closed instead of silently skipping department isolation",
+		).toThrow(/cannot verify/);
+		const ensured = internals(runtime).worktrees.ensureDepartmentWorktree("core", runtime.team);
+		expect(ensured.ok).toBe(false);
+		expect(ensured.message, `an unknown probe must not be called 'not a git repository': ${JSON.stringify(ensured)}`).toContain("cannot verify");
+		expect(ensured.message).not.toContain("not a git repository");
+	} finally {
+		process.env.PATH = previousPath;
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("coordinator: an unreadable department-worktree HEAD rejects isolation instead of pretending it is detached", async () => {
+	const dir = freshRepo("wt-dept-head-unknown");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const ensured = internals(runtime).worktrees.ensureDepartmentWorktree("core", runtime.team);
+	expect(ensured.ok, `the department worktree must be ready before probing: ${JSON.stringify(ensured)}`).toBeTruthy();
+	if (!ensured.ok) throw new Error(ensured.message);
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "symbolic-ref" ]');
+	try {
+		let rejection: Error | undefined;
+		try {
+			internals(runtime).worktrees.requiresDepartmentIsolation("w1", runtime.team, "m1");
+		} catch (error) {
+			rejection = error as Error;
+		}
+		expect(rejection, "an unreadable HEAD must reject department isolation, not return false").toBeDefined();
+		expect(rejection?.message, `the rejection must say the probe is unverified: ${rejection?.message}`).toContain("cannot verify");
+		expect(rejection?.message, "an unreadable HEAD must not be reported as detached").not.toContain("detached HEAD");
+	} finally {
+		restorePath();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("coordinator: an unreadable main-repository HEAD rejects isolation instead of silently skipping it", async () => {
+	const dir = freshRepo("wt-main-head-unknown");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "symbolic-ref" ]');
+	try {
+		let rejection: Error | undefined;
+		try {
+			internals(runtime).worktrees.requiresDepartmentIsolation("w1", runtime.team, "m1");
+		} catch (error) {
+			rejection = error as Error;
+		}
+		expect(rejection, "an unreadable main HEAD must reject department isolation, not return false").toBeDefined();
+		expect(rejection?.message, `the rejection must say the probe is unverified: ${rejection?.message}`).toContain("cannot verify");
+		expect(rejection?.message, "an unreadable HEAD must not be reported as detached").not.toContain("detached HEAD");
+	} finally {
+		restorePath();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("coordinator: a real detached department worktree keeps the original 'no isolation' semantics", async () => {
+	const dir = freshRepo("wt-dept-head-detached");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const ensured = internals(runtime).worktrees.ensureDepartmentWorktree("core", runtime.team);
+	expect(ensured.ok, `the department worktree must be ready before detaching: ${JSON.stringify(ensured)}`).toBeTruthy();
+	if (!ensured.ok) throw new Error(ensured.message);
+	const detached = wt.git(ensured.record.path, ["checkout", "--detach"]);
+	if (!detached.ok) throw new Error(detached.stderr);
+	try {
+		expect(
+			internals(runtime).worktrees.requiresDepartmentIsolation("w1", runtime.team, "m1"),
+			"a genuinely detached department worktree keeps returning false",
+		).toBe(false);
+	} finally {
+		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

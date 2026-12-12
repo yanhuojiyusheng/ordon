@@ -1705,6 +1705,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/worktree-create-isolate-merge.test.ts",
 		"test/workflow/worktree-dept-index-loss.test.ts",
 		"test/workflow/worktree-dept-settle-policy.test.ts",
+		"test/workflow/worktree-git-probe-failures.test.ts",
 		"test/workflow/worktree-nested-department.test.ts",
 	]);
 	const testHits = walkTree("test")

@@ -11,23 +11,23 @@ import {
 	type BilingualMessage,
 	acquireWorktreeLock,
 	createWorktree,
-	currentBranch,
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
-	loadWorktrees,
+	loadWorktreesDetailed,
 	mergeStat,
 	mergeWorktree,
 	needsIsolation,
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
+	probeRepo,
+	probeWorktreeBranch,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
 	removeWorktree,
-	repoRoot,
 	resolveMergeTarget,
 	reviewBaseOf,
 	rootWorktreeGitLockFile,
@@ -37,6 +37,7 @@ import {
 	worktreeGitLockFile,
 	worktreeLockFile,
 	type MergeTargetPlan,
+	type WorktreeListResult,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "./worktree.js";
@@ -334,11 +335,36 @@ export class WorktreeCoordinator {
 		const member = team.members[target];
 		if (member?.role !== "worker") return false;
 		const dept = member.department?.trim();
-		const repo = dept ? repoRoot(this.cwd) : undefined;
-		if (!dept || !repo) return false;
+		if (!dept) return false;
+		const repoProbe = probeRepo(this.cwd);
+		if (repoProbe.state === "not-git") return false;
+		if (repoProbe.state === "unknown") {
+			throw new WorktreeError(
+				`cannot verify the Git state of ${this.cwd}; refusing to decide department isolation without it (${repoProbe.detail})`,
+				`无法确认 ${this.cwd} 的 Git 状态，拒绝在未确认时决定部门隔离（${repoProbe.detail}）`,
+			);
+		}
+		const repo = repoProbe.root;
 		const record = this.departmentWorktreeOf(dept);
-		if (record && existsSync(record.path)) return Boolean(currentBranch(record.path));
-		if (!currentBranch(repo)) return false;
+		if (record && existsSync(record.path)) {
+			const branch = probeWorktreeBranch(record.path);
+			if (branch.state === "unknown") {
+				throw new WorktreeError(
+					`cannot verify the branch of the department worktree ${record.path}; refusing to decide department isolation without it (${branch.detail})`,
+					`无法确认部门工作树 ${record.path} 的分支状态，拒绝在未确认时决定部门隔离（${branch.detailZh}）`,
+				);
+			}
+			// A real detached HEAD keeps the old semantics: that worktree is not a usable department baseline.
+			return branch.state === "branch";
+		}
+		const mainBranch = probeWorktreeBranch(repo);
+		if (mainBranch.state === "unknown") {
+			throw new WorktreeError(
+				`cannot verify the main repository branch ${repo}; refusing to decide department isolation without it (${mainBranch.detail})`,
+				`无法确认主仓库 ${repo} 的分支状态，拒绝在未确认时决定部门隔离（${mainBranch.detailZh}）`,
+			);
+		}
+		if (mainBranch.state === "detached") return false;
 		const lead = departmentBy(team, dept)?.manager;
 		return Boolean(assigner && assigner !== "boss" && assigner === lead);
 	}
@@ -764,8 +790,14 @@ export class WorktreeCoordinator {
 			: { en: "", zh: "" };
 	}
 
+	/** Structured list: callers that act on an empty-looking list must inspect `probeFailures` instead of assuming there are no worktrees. */
+	worktreeListDetailed(): WorktreeListResult {
+		return loadWorktreesDetailed(this.cwd, this.paths.teamName);
+	}
+
+	/** Array compatibility wrapper for read-only lookups; cleanup paths use `worktreeListDetailed` so probe failures are reported. */
 	worktreeList(): WorktreeRecord[] {
-		return loadWorktrees(this.cwd, this.paths.teamName);
+		return this.worktreeListDetailed().records;
 	}
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
@@ -790,7 +822,16 @@ export class WorktreeCoordinator {
 		const deadline = Date.now() + DEPARTMENT_CREATE_WAIT_MS;
 		for (;;) {
 			const record = this.worktreeOf(taskId);
-			if (record && existsSync(record.path) && (!record.branch || currentBranch(record.path) === record.branch)) return record;
+			if (record && existsSync(record.path)) {
+				const branch = probeWorktreeBranch(record.path);
+				if (branch.state === "unknown") {
+					throw new WorktreeError(
+						`cannot verify the branch of the department worktree ${record.path} while waiting for a concurrent winner (${branch.detail})`,
+						`在等待并发创建结果时无法确认部门工作树 ${record.path} 的分支状态（${branch.detailZh}）`,
+					);
+				}
+				if (!record.branch || (branch.state === "branch" && branch.branch === record.branch)) return record;
+			}
 			if (Date.now() >= deadline) return undefined;
 			sleepMs(DEPARTMENT_CREATE_POLL_MS);
 		}
@@ -812,8 +853,17 @@ export class WorktreeCoordinator {
 		if (!name) {
 			return { ok: false, ...msg("the department name is empty; cannot create a department main branch.", "部门名不能为空，无法建立部门主分支。") };
 		}
-		const repo = repoRoot(this.cwd);
-		if (!repo) {
+		const repoProbe = probeRepo(this.cwd);
+		if (repoProbe.state === "unknown") {
+			return {
+				ok: false,
+				...msg(
+					`cannot verify the Git state of ${this.cwd}; refusing to treat it as a non-repository (${repoProbe.detail})`,
+					`无法确认 ${this.cwd} 的 Git 状态，拒绝把它当作非仓库处理（${repoProbe.detail}）`,
+				),
+			};
+		}
+		if (repoProbe.state === "not-git") {
 			return { ok: false, ...msg("the current directory is not a git repository; no department main branch is needed.", "当前目录不是 git 仓库，无需建立部门主分支。") };
 		}
 		const existing = this.departmentWorktreeOf(name);
@@ -1485,14 +1535,15 @@ export class WorktreeCoordinator {
 	} {
 		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
+		const listed = this.worktreeListDetailed();
 		// Deepest first: once subordinates are cleaned, an empty parent worktree can be safely reclaimed in the same round.
-		const records = deepestFirst(this.worktreeList());
+		const records = deepestFirst(listed.records);
 		const prunedIds: string[] = [];
 		const prunedIdSet = new Set<string>();
 		let prunedLocks: string[] = [];
 		const kept: Array<{ taskId: string; reason: string; reasonZh?: string }> = [];
-		const failed: string[] = [];
-		const failedZh: string[] = [];
+		const failed: string[] = listed.probeFailures.map((failure) => `${failure.subject ? `${failure.subject}: ` : ""}${failure.detail}`);
+		const failedZh: string[] = listed.probeFailures.map((failure) => `${failure.subject ? `${failure.subject}：` : ""}${failure.detailZh ?? failure.detail}`);
 
 		for (const record of records) {
 			if (options.filter && !options.filter(record)) continue;
@@ -1575,6 +1626,12 @@ export class WorktreeCoordinator {
 			});
 			prunedBranches = [...branchRes.prunedMerged, ...branchRes.prunedSquashed];
 			keptOrphanBranches = branchRes.kept;
+			for (const failure of branchRes.probeFailures) {
+				const subject = failure.subject ? `${failure.subject}: ` : "temporary branches: ";
+				const subjectZh = failure.subject ? `${failure.subject}：` : "临时分支：";
+				failed.push(`${subject}${failure.detail}`);
+				failedZh.push(`${subjectZh}${failure.detailZh ?? failure.detail}`);
+			}
 			if (!dryRun) {
 				const artifacts = pruneStaleWorktreeArtifactsDetailed(this.cwd, this.paths.teamName);
 				for (const failure of artifacts.probeFailures) {
