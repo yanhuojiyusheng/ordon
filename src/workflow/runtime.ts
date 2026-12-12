@@ -377,6 +377,8 @@ export class StewardRuntime {
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
 			onWarning: (message) => this.options.onWarning?.(message),
+			// A repaired sessions link must restore dispatch in the same process: the pool re-asks the roster right before it starts a marked member.
+			refreshMemberAvailability: (member) => this.revalidateMemberSessionAvailability(member),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
@@ -401,6 +403,8 @@ export class StewardRuntime {
 			(name, totalActiveMs) => {
 				this.persistMemberActiveMs(name, totalActiveMs);
 			},
+			// Roster notices from the status hydrate reach the same user-visible channel as every other runtime warning (once, not per poll).
+			(message) => this.notifyWarning(message),
 		);
 
 		const host = this.createHostBridge();
@@ -1657,7 +1661,7 @@ export class StewardRuntime {
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
 		});
-		this.pool.bindSession(member.name, member.sessionFile);
+		this.pool.bindSession(member.name, member.sessionFile, member.sessionFileUnavailable);
 		const ctx = this.memberContextOf(member.name, false);
 		if (ctx) void this.pool.setContext(member.name, ctx).catch(() => {});
 	}
@@ -1697,14 +1701,42 @@ export class StewardRuntime {
 	private loadRoster(): Team {
 		const warnings: string[] = [];
 		const team = loadTeam(this.paths, warnings);
-		for (const warning of warnings) {
-			try {
-				this.options.onWarning?.(warning);
-			} catch {
-				// // A broken warning callback only drops this one notice; the roster still loads.
-			}
-		}
+		for (const warning of warnings) this.notifyWarning(warning);
 		return team;
+	}
+
+	/** Notices the user has already been shown; the same roster anomaly is re-detected by every load, yet belongs in the channel once. */
+	private readonly warnedOnce = new Set<string>();
+
+	private notifyWarning(message: string): void {
+		if (this.warnedOnce.has(message)) return;
+		if (this.warnedOnce.size >= 32) this.warnedOnce.delete(this.warnedOnce.values().next().value as string);
+		this.warnedOnce.add(message);
+		try {
+			this.options.onWarning?.(message);
+		} catch {
+			// A broken warning callback only drops this one notice.
+		}
+	}
+
+	/**
+	 * Answer whether a roster member's session path is usable *now* (the pool asks right before it starts a member marked unavailable).
+	 *
+	 * Re-reads the roster so a repaired `sessions` link clears the refusal in the running process instead of waiting for a restart; the healed
+	 * path is adopted into the live roster so prompts and relaunches use it too. Nothing is written back to disk: the marker is derived data.
+	 */
+	private revalidateMemberSessionAvailability(name: string): { sessionFile?: string; unavailable?: string } | undefined {
+		const fresh = this.loadRoster();
+		const freshMember = fresh.members[name];
+		if (!freshMember) return undefined;
+		const live = this.team.members[name];
+		if (live && !freshMember.sessionFileUnavailable) {
+			live.sessionFile = freshMember.sessionFile;
+			delete live.sessionFileUnavailable;
+		}
+		return freshMember.sessionFileUnavailable
+			? { sessionFile: freshMember.sessionFile || undefined, unavailable: freshMember.sessionFileUnavailable }
+			: { sessionFile: freshMember.sessionFile || undefined };
 	}
 
 	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */

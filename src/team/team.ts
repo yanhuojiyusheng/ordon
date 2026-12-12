@@ -301,6 +301,9 @@ function checkMember(
 		generation,
 		...(typeof value.hireRequestId === "string" ? { hireRequestId: value.hireRequestId } : {}),
 		...(typeof value.rack === "string" ? { rack: value.rack } : {}),
+		...(typeof value.sessionFileUnavailable === "string" && value.sessionFileUnavailable
+			? { sessionFileUnavailable: value.sessionFileUnavailable }
+			: {}),
 		...(model ? { model } : {}),
 		...(thinkingLevel ? { thinkingLevel } : {}),
 		...(usage ? { usage } : {}),
@@ -532,15 +535,32 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
  */
 export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
 	for (const member of Object.values(team.members)) {
-		member.sessionFile = memberSessionFile(
-			paths,
-			team,
-			member.name,
-			member.generation ?? 1,
-			member.sessionFile || undefined,
-			warnings,
-		);
+		try {
+			member.sessionFile = memberSessionFile(
+				paths,
+				team,
+				member.name,
+				member.generation ?? 1,
+				member.sessionFile || undefined,
+				warnings,
+			);
+			// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
+			if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
+		} catch (error) {
+			//  One member's unusable path (e.g. the whole `sessions` root is an outside symlink) must not make the roster unloadable: everything else loads,
+			//  this member is marked unavailable (empty path, so no later call can derive a plausible-looking one from it) and the reason is reported.
+			//  The member stays in the roster on purpose: dropping it would silently remove a teammate from the team because of a filesystem problem.
+			member.sessionFile = "";
+			member.sessionFileUnavailable = (error as Error).message;
+			notifySessionUnavailable(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
+		}
 	}
+}
+
+/** Report one per-member session-path failure: to the caller's warning sink, or to stderr when no sink was supplied (a swallowed warning hides a broken teammate). */
+function notifySessionUnavailable(warnings: string[] | undefined, message: string): void {
+	if (warnings) warnings.push(message);
+	else console.warn(`[pi-steward] ${message}`);
 }
 
 /** Atomically write the merged roster. A whole hire batch may require committing on top of the current version. */

@@ -573,6 +573,8 @@ function finishFocusLine(status: MemberStatus): void {
 type StatusFileSignature = { present: boolean; key: string };
 
 const MAX_REMOTE_STATUS_CACHE = 128;
+/** Bound on the "already warned" memory: roster notices are few, but a pathological root churns a message per member. */
+const MAX_WARNED = 32;
 
 /**
  * Minimum gap between two disk writes for one member's `tool_update` heartbeats.
@@ -631,6 +633,10 @@ export class StatusTracker {
 	private readonly onChange: () => void;
 	private readonly onStuck: (status: MemberStatus) => void;
 	private readonly onActiveMs?: (name: string, totalActiveMs: number) => void;
+	/** Roster load-time notices (e.g. a member marked unavailable): forwarded to the host's notification channel instead of a console-only warning. */
+	private readonly onWarning?: (message: string) => void;
+	/** Warnings already shown once; a failing sessions root is re-checked on every hydrate, and the user needs the notice once, not on every poll. */
+	private readonly warned = new Set<string>();
 
 	constructor(
 		paths: StewardPaths,
@@ -638,12 +644,26 @@ export class StatusTracker {
 		onChange: () => void,
 		onStuck: (status: MemberStatus) => void,
 		onActiveMs?: (name: string, totalActiveMs: number) => void,
+		onWarning?: (message: string) => void,
 	) {
 		this.paths = paths;
 		this.config = config;
 		this.onChange = onChange;
 		this.onStuck = onStuck;
 		this.onActiveMs = onActiveMs;
+		this.onWarning = onWarning;
+	}
+
+	/** Forward one roster notice to the host channel, once per message (the poll re-checks the same broken root every round). */
+	private warnOnce(message: string): void {
+		if (this.warned.has(message)) return;
+		if (this.warned.size >= MAX_WARNED) this.warned.delete(this.warned.values().next().value as string);
+		this.warned.add(message);
+		try {
+			this.onWarning?.(message);
+		} catch {
+			// A broken warning callback must not break the status refresh.
+		}
 	}
 
 	start(): void {
@@ -745,7 +765,9 @@ export class StatusTracker {
 	hydrate(): void {
   // Process restart: all remote snapshots from the previous round are void and everything is re-read from what is on disk now.
 		this.remote.clear();
-		const team = loadTeam(this.paths);
+		const warnings: string[] = [];
+		const team = loadTeam(this.paths, warnings);
+		for (const warning of warnings) this.warnOnce(warning);
 		const now = Date.now();
 		for (const [name, member] of Object.entries(team.members)) {
 			if (this.states.has(name)) continue;
@@ -797,11 +819,17 @@ export class StatusTracker {
 			}
    // Restores only the member's previous output and single-line preview into memory (writes nothing back to status/<name>.json, honouring M13).
    // The path a member recorded may have been yielded by the ownership decision (per-directory layout), so it is re-checked against the roster here.
-			const recovered = hydrateMemberOutputFromSession(
-				memberSessionFile(this.paths, team, member.name, member.generation, member.sessionFile || undefined),
-			);
-			if (recovered.recent) status.recent = recovered.recent;
-			if (recovered.preview) status.preview = recovered.preview;
+   // One member's unusable path (an outside `sessions` symlink, a broken root) degrades to "this member's output was not replayed": it must never
+   // abort the whole refresh and leave every other member's state unreconciled.
+			try {
+				const recovered = hydrateMemberOutputFromSession(
+					memberSessionFile(this.paths, team, member.name, member.generation, member.sessionFile || undefined),
+				);
+				if (recovered.recent) status.recent = recovered.recent;
+				if (recovered.preview) status.preview = recovered.preview;
+			} catch {
+				// Keep the status as persisted; the roster already reports the unusable path on load.
+			}
 			this.remote.delete(name);
 			this.states.set(name, status);
 		}

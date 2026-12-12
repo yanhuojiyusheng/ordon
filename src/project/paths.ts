@@ -638,6 +638,15 @@ function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boole
 		if ((error as { code?: string }).code !== "ENOENT") return false;
 		return realPathOfExistingAncestor(sessionsRoot) !== undefined;
 	}
+	//  The sessions root itself must live inside the team's state directory: a `sessions` symlink pointing at another
+	//  location would make every accepted path (legacy and canonical alike) resolve outside the team's storage.
+	let teamReal: string;
+	try {
+		teamReal = realpathSync(resolve(paths.root));
+	} catch {
+		return false;
+	}
+	if (!strictlyWithin(teamReal, sessionsReal)) return false;
 	let leafExists = false;
 	try {
 		lstatSync(candidate);
@@ -654,6 +663,22 @@ function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boole
 		return candidateReal !== sessionsReal && strictlyWithin(sessionsReal, candidateReal);
 	} catch {
 		return false;
+	}
+}
+
+/** One recorded or default session path resolves outside the team's `sessions` root, so it must never be opened. */
+export class SessionFileEscapeError extends Error {
+	readonly member: string;
+	readonly file: string;
+	readonly sessionsRoot: string;
+	constructor(member: string, file: string, sessionsRoot: string) {
+		super(
+			`session file ${JSON.stringify(file)} for member "${member}" resolves outside the team's sessions root ${JSON.stringify(sessionsRoot)}; refusing to read or write it (fix the roster record or the sessions directory)`,
+		);
+		this.name = "SessionFileEscapeError";
+		this.member = member;
+		this.file = file;
+		this.sessionsRoot = sessionsRoot;
 	}
 }
 
@@ -674,6 +699,9 @@ function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boole
  * 4. the legacy file exists but no member in the roster registered it (orphan legacy file) → use the per-directory
  *    layout and **do not read it**: we never guess on disk who a file belongs to.
  * 5. the legacy file always stays where it is: no migration, no rename, no deletion.
+ * 6. the path that is actually returned (including the canonical fallback) must itself resolve inside `sessions/`; a
+ *    fallback that also escapes (for example `sessions/<name>` being an outside symlink) raises `SessionFileEscapeError`
+ *    instead of handing back an unsafe path nobody could open safely.
  *
  * `recorded` is the path already recorded in the roster:
  * - already in the per-directory layout → use it as-is, never recompute;
@@ -691,24 +719,27 @@ export function memberSessionFile(
 ): string {
 	const legacy = legacySessionFile(paths, name, generation);
 	const canonical = canonicalSessionFile(paths, name, generation);
+	let chosen = canonical;
 	// A recorded path outside `sessions/` is not trusted: history may only point at this team's session storage, and an
 	// escaped or absolute path would let a copied roster write somewhere else on this machine. Fall back to canonical.
 	if (recorded && !sessionFileWithinSessions(paths, recorded)) {
 		warnings?.push(
 			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the sessions root; using the canonical path ${canonical}`,
 		);
-		return canonical;
+	} else if (recorded && recorded !== legacy) {
+		// Already in the per-directory layout: use it as-is, never roll back.
+		chosen = resolve(paths.root, recorded);
+	} else if (legacySessionOwned(owners, name, generation, recorded === undefined)) {
+		// On-disk evidence 1: this member itself registered this legacy path in the roster.
+		// On-disk evidence 2: the legacy file does not exist, so a fresh file keeps the legacy shape (existing teams keep
+		// their path shape). Otherwise it is an orphan legacy file: do not read it, do not guess ownership.
+		if (recorded === legacy || !existsSync(legacy)) chosen = legacy;
 	}
-	// Already in the per-directory layout: use it as-is, never roll back.
-	if (recorded && recorded !== legacy) return resolve(paths.root, recorded);
-	if (!legacySessionOwned(owners, name, generation, recorded === undefined)) return canonical;
-	// On-disk evidence 1: this member itself registered this legacy path in the roster.
-	if (recorded === legacy) return legacy;
-	// On-disk evidence 2: the legacy file does not exist, so a fresh file keeps the legacy shape (existing teams keep
-	// their path shape).
-	if (!existsSync(legacy)) return legacy;
-	// The legacy file exists but nobody registered it: orphan legacy file, do not read it, do not guess ownership.
-	return canonical;
+	// The canonical fallback goes through the target, too: when `sessions/<name>` (or the whole sessions root) is itself a
+	// symlink pointing outside, the fallback is exactly as unsafe as the recorded path. There is nothing safe to hand back
+	// then, so fail loudly instead of opening a file outside the team's storage.
+	if (!sessionFileWithinSessions(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.sessions));
+	return chosen;
 }
 
 /** Task report path. */

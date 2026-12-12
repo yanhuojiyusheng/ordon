@@ -220,6 +220,8 @@ export type RackCommand =
 			stewardRoot?: string;
 			worktreeLock?: string;
 			sessionFile?: string;
+			/** The foreground marked this member unusable (its recorded session path cannot be used); the rack must refuse to start it. */
+			sessionFileUnavailable?: string;
 			role?: Role;
 			tools?: string[];
 			systemPrompt?: string;
