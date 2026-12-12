@@ -24,6 +24,7 @@ import {
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
 	pruneStaleWorktreeArtifacts,
+	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
 	removeWorktree,
@@ -1558,7 +1559,13 @@ export class WorktreeCoordinator {
 			prunedBranches = [...branchRes.prunedMerged, ...branchRes.prunedSquashed];
 			keptOrphanBranches = branchRes.kept;
 			if (!dryRun) {
-				pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName);
+				const artifacts = pruneStaleWorktreeArtifactsDetailed(this.cwd, this.paths.teamName);
+				for (const failure of artifacts.probeFailures) {
+					const subject = failure.subject ? `${failure.subject}: ` : "worktree artifacts: ";
+					const subjectZh = failure.subject ? `${failure.subject}：` : "工作树产物：";
+					failed.push(`${subject}${failure.detail}`);
+					failedZh.push(`${subjectZh}${failure.detailZh ?? failure.detail}`);
+				}
 			}
 		}
 		if (!options.filter && !dryRun) {
