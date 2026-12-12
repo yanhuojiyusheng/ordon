@@ -1603,11 +1603,13 @@ export default function (pi: ExtensionAPI) {
 				logRuntimeWarning(runtime.paths, notice);
 				notify(ctx, notice, "warning");
 			}
-			ui ??= createStewardUi(runtime);
+			// Never bind the session-level `ui` to a short-lived recovery runtime that is stopped in `finally`:
+			// otherwise subsequent normal commands (after manual repair or `/steward team list`) stay stuck on the dead empty-roster runtime.
+			const commandUi = degradedError ? createStewardUi(runtime) : (ui ??= createStewardUi(runtime));
 			try {
 				await runStewardCommand(args, {
 					runtime,
-					ui,
+					ui: commandUi,
 					ctx,
 					resetAll,
 					reviewPendingHire: () => reviewPendingHire(runtime, ctx),
@@ -1625,8 +1627,8 @@ export default function (pi: ExtensionAPI) {
 					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
-						if (codemodeChanged) syncBossCodemode(Boolean(ui?.inMode) && runtime.config.codemode !== false);
-						ui?.refresh();
+						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
+						commandUi.refresh();
 					},
 					queueTaskStaffing: () => {
 						pendingTaskStaffing = true;

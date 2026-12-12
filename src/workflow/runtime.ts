@@ -301,8 +301,10 @@ export class StewardRuntime {
 	private approvalStatKey: string | undefined;
 	/** Stat key of the shared `pause.json` last read, so `reload()` can notice another foreground's pause/resume without re-parsing on every call. */
 	private pauseStatKey: string | undefined;
-	/** Last failed attempt to write the shared pause file: the pause is then only in memory, so the next entry check retries the write instead of trusting a stale/missing file, and pause/resume report it. */
+	/** Last failed attempt to write the shared pause file: the pause is then only in memory, so the next entry check retries the write via compare-and-write against the failure baseline instead of blindly resurrecting a pause another foreground already resumed. */
 	private pausePersistFailure: string | undefined;
+	/** Baseline snapshot of `(pause.json, pause.json.resumed)` captured when `persistPauseState()` failed; a retry only writes when both still match verbatim under the state lock. */
+	private pausePersistBaseline: { pauseContent: string | undefined; tombstoneContent: string | undefined } | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
@@ -1784,13 +1786,17 @@ export class StewardRuntime {
 	private reloadPauseState(): void {
 		const file = pauseStateFile(this.paths);
 		const key = fileStatKey(file);
-		// * The last write failed, so the file is stale or missing while this session really holds a pause: retrying the write is the only way to
-		// * make memory and file agree. Loading that stale/missing file here would silently drop a pause the user just asked for, and the stat key
-		// * deliberately did not move, so this retry must not be gated on "the key changed".
+		// * The last write failed, so the file is stale or missing while this session really holds a pause: retry via compare-and-write
+		// * against the failure baseline so we persist when nobody else touched the shared pause state, and abandon the stale retry
+		// * (adopting disk truth) if another foreground paused or resumed in the meantime.
 		const needsRetry = Boolean(this.pausePersistFailure) && (this.paused || this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0);
 		if (key === this.pauseStatKey && !needsRetry) return;
 		if (needsRetry) {
-			this.persistPauseState();
+			const retried = this.persistPauseState(false, this.pausePersistBaseline);
+			if (retried.ok && retried.abandoned) {
+				this.pauseStatKey = fileStatKey(file);
+				this.loadPauseState();
+			}
 			return;
 		}
 		this.pauseStatKey = key;
@@ -2068,16 +2074,45 @@ export class StewardRuntime {
 		return this.delivery.flushSteers(owner);
 	}
 
-	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
-	private persistPauseState(clearWholeFile = false): { ok: true } | { ok: false; error: string } {
-		const file = pauseStateFile(this.paths);
+	private readOptionalPauseFile(path: string): string | undefined {
 		try {
+			return readFileSync(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+			return undefined;
+		}
+	}
+
+	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
+	private persistPauseState(
+		clearWholeFile = false,
+		expectedBaseline?: { pauseContent: string | undefined; tombstoneContent: string | undefined },
+	): { ok: true; abandoned?: boolean } | { ok: false; error: string } {
+		const file = pauseStateFile(this.paths);
+		const tombstone = `${file}.resumed`;
+		try {
+			let abandoned = false;
 			withStateLock(this.paths, () => {
-				// * Resume is a team-wide switch (there is one boolean, not a per-owner set): clearing it removes the file for every foreground,
-				// * which is exactly what their next `reload` reads.
+				// * Resume is a team-wide switch (there is one boolean, not a per-owner set): clearing it removes the file for every foreground
+				// * and stamps a unique resume-generation tombstone so another foreground's failed pause write cannot replay and resurrect the pause.
 				if (clearWholeFile) {
 					rmSync(file, { force: true });
+					try {
+						writeJsonAtomic(tombstone, { version: 1, generation: randomUUID(), resumedAt: Date.now() });
+					} catch {
+						// Best-effort tombstone: pause.json is already deleted.
+					}
 					return;
+				}
+				// * Compare-and-write for failed-write replays: if another foreground modified `pause.json` or stamped a newer resume tombstone
+				// * since our failure baseline, drop this stale replay and let the caller adopt the newer shared disk truth.
+				if (expectedBaseline !== undefined) {
+					const currentPause = this.readOptionalPauseFile(file);
+					const currentTombstone = this.readOptionalPauseFile(tombstone);
+					if (currentPause !== expectedBaseline.pauseContent || currentTombstone !== expectedBaseline.tombstoneContent) {
+						abandoned = true;
+						return;
+					}
 				}
 				// * Pause merges with what the other foregrounds already wrote under the same lock instead of replacing it: two instances pausing
 				// * different members at the same time must both end up in the file, otherwise the later write silently drops the earlier members
@@ -2114,10 +2149,17 @@ export class StewardRuntime {
 			// * missing) file as "already read" and leave the in-memory pause with nothing on disk behind it.
 			this.pauseStatKey = fileStatKey(file);
 			this.pausePersistFailure = undefined;
-			return { ok: true };
+			this.pausePersistBaseline = undefined;
+			return abandoned ? { ok: true, abandoned: true } : { ok: true };
 		} catch (error) {
 			// // The in-memory pause/resume flow still works without the file, but the caller must tell the user: this state dies with the session.
 			this.pausePersistFailure = pausePersistMessage(error);
+			if (!clearWholeFile && expectedBaseline === undefined) {
+				this.pausePersistBaseline = {
+					pauseContent: this.readOptionalPauseFile(file),
+					tombstoneContent: this.readOptionalPauseFile(tombstone),
+				};
+			}
 			return { ok: false, error: this.pausePersistFailure };
 		}
 	}
@@ -2240,15 +2282,13 @@ export class StewardRuntime {
 			}
 			// * The team-wide switch is `paused` alone: a file that only carries member entries (a member's own talk-only/retry pause) must not turn
 			// * the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
-			// * fresh instance can resume everything the file lists.
-			if (raw.paused === true || tasks.length > 0 || talkMembers.length > 0) {
-				this.paused = raw.paused === true;
-				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
-				this.pausedTasks = tasks;
-				this.pausedTalkMembers = talkMembers;
-				this.pausedTalkOwners.clear();
-				for (const entry of talkEntries) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
-			}
+			// * fresh instance can resume everything the file lists. An explicit `paused: false` with empty live entries also clears stale in-memory state.
+			this.paused = raw.paused === true;
+			this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
+			this.pausedTasks = tasks;
+			this.pausedTalkMembers = talkMembers;
+			this.pausedTalkOwners.clear();
+			for (const entry of talkEntries) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
 		} catch {
 			// // A corrupted pause-state file does not affect normal startup.
 		}

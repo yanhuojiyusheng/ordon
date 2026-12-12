@@ -197,3 +197,57 @@ fs.writeFileSync(${JSON.stringify(statusPath)}, JSON.stringify({
 		tracker.stop();
 	}
 });
+
+it("status: local observe(tool_start) stays running instead of being clobbered to idle when taking over a foreign mirror", () => {
+	const { dir } = projectWithWorker("status-foreign-observe");
+	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	trackRuntime(runtime1);
+	trackRuntime(runtime2);
+	try {
+		runtime1.start();
+		runtime1.tracker.begin("w1", "t-foreign");
+		runtime2.start();
+		expect(runtime2.tracker.get("w1")?.state).toBe("running");
+		expect(runtime2.tracker.isForeignRun("w1")).toBe(true);
+
+		// A local observe(tool_start) without a prior agent_start must take over as running with tool info,
+		// not be wiped back to idle by releaseForeign().
+		runtime2.tracker.observe("w1", { kind: "tool_start", generation: 1, tool: "read", args: { path: "README.md" } });
+		const after = runtime2.tracker.get("w1");
+		expect(after?.state).toBe("running");
+		expect(after?.currentToolName).toBe("read");
+		expect(after?.runStartedAt).toBeTypeOf("number");
+		expect(runtime2.tracker.isForeignRun("w1")).toBe(false);
+	} finally {
+		runtime2.stop();
+	}
+});
+
+it("status: idle foreign member leaves foreignRuns so local persist writes succeed", () => {
+	const { dir, paths } = projectWithWorker("status-foreign-idle-release");
+	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	trackRuntime(runtime1);
+	trackRuntime(runtime2);
+	try {
+		runtime1.start();
+		runtime1.tracker.begin("w1", "t-foreign");
+		runtime2.start();
+		expect(runtime2.tracker.isForeignRun("w1")).toBe(true);
+
+		// Owner finishes normally (idle while owner process is still alive): mirror must drop foreignRuns.
+		runtime1.tracker.finish("w1");
+		runtime2.tracker.tick(Date.now() + DEFAULT_CONFIG.stallTimeoutMs * 3);
+		expect(runtime2.tracker.get("w1")?.state).toBe("idle");
+		expect(runtime2.tracker.isForeignRun("w1"), "an idle foreign member must not stay pinned in foreignRuns").toBe(false);
+
+		// Local persist must now land on disk instead of silently returning early.
+		runtime2.tracker.setPlan("w1", { done: 1, total: 2, current: "step 2" });
+		const persisted = readStatus(paths.status, "w1");
+		expect(persisted.planDone).toBe(1);
+		expect(persisted.planTotal).toBe(2);
+	} finally {
+		runtime2.stop();
+	}
+});

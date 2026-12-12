@@ -213,6 +213,12 @@ const PASSIVE_HEADS = new Set([	"echo", "printf", "cat", "head", "tail", "wc", "
 	// directories; without this they would look like a launcher handing `git stash` over).
 	"mkdir", "touch", "rm", "rmdir", "cp", "mv", "chmod", "chown", "chgrp", "test", "[", "cd", "pushd", "popd",
 	"sleep", "true", "false", "mktemp", "mkfifo", "install", "rsync", "unset", "export", "ln",
+	// Common dev/build/test/search CLIs whose positional args and quoted filter strings are files/patterns, not shell launchers
+	// (`node src/yarn.js`, `tsc src/yarn.js`, `find . -name yarn`, `vitest run -t "git stash"`). Dynamic code execution
+	// inside these runtimes is already explicitly documented out of scope (L2).
+	"node", "tsc", "tsx", "vitest", "jest", "mocha", "biome", "eslint", "prettier", "oxlint",
+	"find", "fd", "ag", "ack", "curl", "wget", "tar", "gzip", "gunzip", "zip", "unzip",
+	"python", "python3", "awk", "gawk", "mawk", "patch", "cargo", "go", "rustc", "gcc", "clang",
 ]);
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell", "powershell.exe"]);
@@ -1027,7 +1033,7 @@ function scanLauncherWordStarts(
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i]!;
 		if (!word) continue;
-		if (detect(commandBasename(word), rest.slice(i + 1), raw?.slice(i))) return true;
+		if (detect(commandBasename(word), rest.slice(i + 1), raw?.slice(i + 1))) return true;
 		// A separate word carrying whitespace was quoted (`setsid 'git stash'`, `script -qc 'git stash' /dev/null`).
 		if (/\s/.test(word) && asShellCommand(word)) return true;
 	}
@@ -1543,7 +1549,7 @@ function gitAliasLookup(
 const SED_SCRIPT_BINARIES = new Set(["sed", "gsed", "ed", "ex", "red"]);
 
 /** A sed script command that hands its text to the shell: a standalone `e` command (optionally with an address). */
-const SED_EXEC_COMMAND = /^[ \t]*(?:(?:[0-9]+|\\$)(?:,(?:[0-9]+|\\$))?)?[ \t]*e(?:[ \t]|;|$)/;
+const SED_EXEC_COMMAND = /^[ \t]*(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?)?[ \t]*e(?:[ \t]|;|$)/;
 
 /** One sed script word split on command separators; any segment that is an `e` command executes shell text. */
 function sedScriptRunsCommandText(script: string): boolean {
@@ -1631,16 +1637,20 @@ function tokensInvokeGitStash(
 	// `!command` aliases run through the shell (`alias.x=!git stash`); plain aliases are git command lines (`alias.x=stash -m`).
 	if (value.startsWith("!")) {
 		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
-		return inspectShellCommand(payload, 1, (inner, innerRest, innerEnv, innerCwd, innerRaw) =>
-			tokensInvokeGitStash(
-				inner,
-				innerRest,
-				innerCwd ?? cwd,
-				hops + 1,
-				mergePrefixEnv(env, innerEnv),
-				innerRaw,
-				nested,
-			),
+		return inspectShellCommand(
+			payload,
+			1,
+			(inner, innerRest, innerEnv, innerCwd, innerRaw) =>
+				tokensInvokeGitStash(
+					inner,
+					innerRest,
+					innerCwd ?? cwd,
+					hops + 1,
+					mergePrefixEnv(env, innerEnv),
+					innerRaw,
+					nested,
+				),
+			cwd,
 		);
 	}
 	// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion

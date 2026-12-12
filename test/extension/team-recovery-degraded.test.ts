@@ -11,10 +11,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleTeamCommand } from "../../src/extension/commands.js";
-import { isRecoveryTeamCommand } from "../../src/extension/steward.js";
+import stewardExtension, { isRecoveryTeamCommand } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import { saveApproval } from "../../src/team/approval.js";
-import { loadTeam, saveTeam } from "../../src/team/team.js";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { makeCmdDeps } from "./helpers/make-command-deps.js";
 
@@ -152,6 +152,85 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 				await runtime.stopAndWait().catch(() => {});
 			}
 		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("running a recovery command never binds session ui permanently to the stopped empty-roster recovery runtime", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-ui-rebind-"));
+		const broken = validTeam(dir, "default");
+		writeFileSync(broken.team, "{ broken roster", "utf8");
+
+		let commandHandler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+		let shutdownHandler: ((event: unknown, ctx: unknown) => Promise<void>) | undefined;
+		const pi = {
+			on: (event: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => {
+				if (event === "session_shutdown") shutdownHandler = fn;
+			},
+			registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+				if (name === "steward") commandHandler = def.handler;
+			},
+			registerTool: () => {},
+			registerShortcut: () => {},
+			registerFlag: () => {},
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+			sendMessage: () => {},
+			sendUserMessage: () => {},
+		};
+		stewardExtension(pi as never);
+
+		const footerLines: string[] = [];
+		const notifications: string[] = [];
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			mode: "tui",
+			isIdle: () => true,
+			sessionManager: { getSessionFile: () => join(dir, "boss.jsonl"), getSessionId: () => "sess-recovery-ui", getBranch: () => [] },
+			ui: {
+				theme: { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+				notify: (text: string) => notifications.push(text),
+				getEditorComponent: () => undefined,
+				setEditorComponent: () => {},
+				setWidget: (_id: string, content: unknown) => {
+					if (Array.isArray(content)) footerLines.push(...content.map(String));
+					else if (typeof content === "function") {
+						const comp = (content as (tui: unknown, theme: unknown) => { render: (w: number) => string[] })(
+							{ requestRender: () => {} },
+							{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+						);
+						footerLines.push(...comp.render(120));
+					}
+				},
+				setFooter: () => {},
+				setStatus: () => {},
+				setHeader: () => {},
+				setWorkingMessage: () => {},
+				custom: async () => undefined,
+			},
+		};
+
+		try {
+			// 1) Recovery command on corrupt team.json succeeds.
+			await commandHandler!("team list", ctx);
+			expect(notifications.join("\n")).toContain("invalid JSON in team.json");
+
+			// 2) Manually repair team.json with a real member, then start steward mode without switching teams.
+			rmSync(broken.team, { force: true });
+			const repaired = loadTeam(broken);
+			hireMembers(repaired, broken, [{ name: "w1", codename: "Ash", role: "worker", department: "" }]);
+			saveTeam(broken, repaired);
+
+			footerLines.length = 0;
+			await commandHandler!("start", ctx);
+			expect(
+				footerLines.join("\n"),
+				"after repairing team.json, session ui must bind to the live repaired runtime (1 member), not the stopped empty-roster recovery runtime",
+			).toMatch(/1\s*(?:member|名成员)/i);
+		} finally {
+			await shutdownHandler?.({}, ctx).catch(() => {});
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

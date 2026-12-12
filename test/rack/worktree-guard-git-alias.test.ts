@@ -454,3 +454,16 @@ it("worktree guard: value-taking shell options and glued redirections really run
 	expect(stashCount(), "a script operand behind -O never stashes").toBe(0);
 	expect(containsGitStashCommand(`bash -O extglob ${join(dir, "noop.sh")}`), "a script operand stays allowed").toBe(false);
 });
+
+it("worktree guard: wrapped expansion tokens and sed $e are caught while common dev/test CLIs never false-positive", () => {
+	// Wrapped expansion tokens must keep `raw` aligned with `rest` (`raw.slice(i + 1)`).
+	expect(containsGitStashCommand("flock /tmp/l git $SUB"), "flock-wrapped git $SUB must be blocked").toBe(true);
+	expect(containsWorktreeDepInstallCommand("setsid pnpm $SUB"), "setsid-wrapped pnpm $SUB must be blocked").toBe(true);
+	expect(containsGitStashCommand("sed '$e git stash' f"), "sed last-line $e command must be blocked").toBe(true);
+
+	// Ordinary dev/test/search CLIs must not be treated as shell launchers or bare yarn installs.
+	expect(containsWorktreeDepInstallCommand("node src/yarn.js"), "node running a local yarn.js file must stay allowed").toBe(false);
+	expect(containsWorktreeDepInstallCommand("tsc src/yarn.js"), "tsc checking yarn.js must stay allowed").toBe(false);
+	expect(containsWorktreeDepInstallCommand("find . -name yarn"), "find searching for yarn must stay allowed").toBe(false);
+	expect(containsGitStashCommand('vitest run -t "git stash"'), "vitest -t filter mentioning git stash must stay allowed").toBe(false);
+});

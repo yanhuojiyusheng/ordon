@@ -363,3 +363,37 @@ it("single instance: pause refuses talk and resume restores it", async () => {
 	expect(after.ok, `talk works again after resume: ${JSON.stringify(after)}`).toBe(true);
 	a.release();
 });
+
+it("failed pause write does not resurrect a pause after another foreground pauses and resumes", async () => {
+	const fixture = freshGitProject("pause-retry-no-resurrect");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-retry-a", "work in A");
+	const b = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-retry-b", deliverToBoss: () => {} });
+	b.start();
+	const teamDir = fixture.paths.root;
+	chmodSync(teamDir, 0o500);
+	try {
+		const pausedA = await a.runtime.pauseWork("A pause fails to persist");
+		expect(pausedA.ok).toBe(true);
+		expect(pausedA.message).toMatch(/could not be written to disk/);
+		expect(existsSync(pauseStateFile(fixture.paths))).toBe(false);
+	} finally {
+		chmodSync(teamDir, 0o700);
+	}
+
+	// Instance B pauses and then resumes while A's failed pause write is still pending retry.
+	expect((await b.pauseWork("B pauses")).ok).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths))).toBe(true);
+	expect((await b.resumeWork()).ok).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths))).toBe(false);
+
+	// A's next reload must abandon its stale retry (seeing B's resume tombstone) and adopt unpaused truth,
+	// rather than rewriting pause.json and re-pausing B.
+	a.runtime.reload();
+	expect(existsSync(pauseStateFile(fixture.paths)), "stale retry must not rewrite pause.json after B resumed").toBe(false);
+	expect(a.runtime.isPaused, "A must adopt B's newer resumed state").toBe(false);
+	b.reload();
+	expect(b.isPaused, "B must remain unpaused").toBe(false);
+	b.stop();
+	a.release();
+});

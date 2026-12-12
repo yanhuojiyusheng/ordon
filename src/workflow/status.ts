@@ -928,7 +928,24 @@ export class StatusTracker {
 		// Re-read the owner's file every tick; the signature cache only skips unchanged files, never freezes a mirrored state.
 		const saved = this.remoteStatus(name);
 		if (!saved) {
+			const mirrored = this.foreignRuns.has(name);
 			this.releaseForeign(name);
+			if (mirrored && !this.activeSessions.has(name)) {
+				// The owner's file disappeared while it mirrored a live segment. That segment belongs to the vanished
+				// owner, so drop it here: settling it would bill another foreground's time to this instance,
+				// and persisting would write a status file this instance does not own.
+				const status = this.states.get(name);
+				if (status && status.runStartedAt !== undefined) {
+					delete status.runStartedAt;
+					delete status.runOwner;
+					delete status.currentTool;
+					delete status.currentToolName;
+					status.state = "idle";
+					status.lastEventAt = now;
+					this.revision += 1;
+					this.onChange();
+				}
+			}
 			return;
 		}
 		const owner = saved.runOwner ?? this.foreignOwners.get(name);
@@ -940,6 +957,9 @@ export class StatusTracker {
 			this.releaseForeign(name);
 			this.states.set(name, recovered);
 			this.persist(redactStatus(recovered));
+			if (recovered.totalActiveMs && recovered.totalActiveMs > 0) {
+				this.onActiveMs?.(recovered.name, recovered.totalActiveMs);
+			}
 			this.remote.delete(name);
 			this.revision += 1;
 			this.onChange();
@@ -949,7 +969,7 @@ export class StatusTracker {
 		if (!next.recent && previous?.recent) next.recent = previous.recent;
 		if (!next.preview && previous?.preview) next.preview = previous.preview;
 		this.states.set(name, next);
-		if (ownerLive) {
+		if (active && ownerLive) {
 			this.foreignRuns.add(name);
 			if (owner) this.foreignOwners.set(name, owner);
 		} else {
@@ -972,23 +992,10 @@ export class StatusTracker {
 		}
 	}
 
-	/** Forget an external run mirror without touching the owner's file. */
+	/** Forget an external run mirror without touching the owner's file or clobbering active local state. */
 	private releaseForeign(name: string): void {
-		const mirrored = this.foreignRuns.has(name);
 		this.foreignRuns.delete(name);
 		this.foreignOwners.delete(name);
-		if (!mirrored || this.activeSessions.has(name)) return;
-		// The owner's file disappeared while it mirrored a live segment. That segment belongs to the vanished
-		// owner, so drop it here: settling it would bill another foreground's time to this instance,
-		// and persisting would write a status file this instance does not own.
-		const status = this.states.get(name);
-		if (!status || status.runStartedAt === undefined) return;
-		delete status.runStartedAt;
-		delete status.runOwner;
-		delete status.currentTool;
-		delete status.currentToolName;
-		status.state = "idle";
-		status.lastEventAt = Date.now();
 	}
 
 	/** Whether this instance owns the status row (active session or a persisted run stamped with this tracker identity). */
