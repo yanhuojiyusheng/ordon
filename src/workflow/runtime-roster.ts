@@ -1821,22 +1821,24 @@ export class RosterController {
 		// In-memory registration is only removed here (the early phase just aborts signals; task identity must live until the re-validation result); still precise by id.
 		this.dropPendingStopped(stopped);
 		// Single source of truth (tasks.json v2): clear the old ledger records plus journal/pending side records by full identity inside the same state lock.
-		const removed: UnifiedTaskRecord[] = [];
-		this.host.mutateAssignedTasks((tasks, markDirty) => {
+		const mutation = this.host.mutateAssignedTasks((tasks, markDirty): UnifiedTaskRecord[] => {
+			const batch: UnifiedTaskRecord[] = [];
 			for (const snap of assigned) {
 				const live = tasks.get(snap.id);
 				if (!live) continue;
 				if (live.target !== snap.target || live.text !== snap.text || live.createdAt !== snap.createdAt || live.assigner !== snap.assigner) continue;
-				removed.push({ ...live });
+				batch.push({ ...live });
 				tasks.delete(snap.id);
 				markDirty();
 			}
 			for (const id of stopped) {
 				const live = tasks.get(id);
-				if (live) removed.push({ ...live });
+				if (live) batch.push({ ...live });
 				if (tasks.delete(id)) markDirty();
 			}
+			return batch;
 		}, { strict: true });
+		const removed = mutation.applied ? mutation.value : [];
 
 		const seenCancelledIds = new Set<string>();
 		for (const rec of removed) {

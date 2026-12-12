@@ -624,19 +624,72 @@ function isTrackableObject(value: unknown): value is object {
 	return typeof value === "object" && value !== null;
 }
 
-function untrackValue(value: unknown, tracker: LedgerChangeTracker): unknown {
-	return isTrackableObject(value) ? (tracker.targets.get(value) ?? value) : value;
+function isPlainObject(value: object): boolean {
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively unwrap any `trackObject` proxies produced for this `tracker` — both direct proxies (`rec`, `rec.plan`)
+ * and nested proxies captured by shallow spreads (`{ ...rec }`, `[...rec.notes]`). Non-proxy plain values take a
+ * zero-allocation fast path and return unchanged.
+ */
+function untrackValue<T>(value: T, tracker: LedgerChangeTracker, seen?: Map<object, unknown>): T {
+	if (!isTrackableObject(value)) return value;
+	const raw = tracker.targets.get(value);
+	if (raw !== undefined) return raw as T;
+	if (seen?.has(value)) return seen.get(value) as T;
+	if (Array.isArray(value)) {
+		const nextSeen = seen ?? new Map<object, unknown>();
+		let copy: unknown[] | undefined;
+		for (let i = 0; i < value.length; i += 1) {
+			const item = value[i];
+			const unwrapped = untrackValue(item, tracker, nextSeen);
+			if (copy) {
+				copy[i] = unwrapped;
+			} else if (unwrapped !== item) {
+				copy = value.slice(0, i);
+				nextSeen.set(value, copy);
+				copy[i] = unwrapped;
+			}
+		}
+		return (copy ?? value) as T;
+	}
+	if (isPlainObject(value)) {
+		const nextSeen = seen ?? new Map<object, unknown>();
+		const record = value as Record<string, unknown>;
+		const keys = Object.keys(record);
+		let copy: Record<string, unknown> | undefined;
+		for (let i = 0; i < keys.length; i += 1) {
+			const key = keys[i]!;
+			const prop = record[key];
+			const unwrapped = untrackValue(prop, tracker, nextSeen);
+			if (copy) {
+				copy[key] = unwrapped;
+			} else if (unwrapped !== prop) {
+				copy = Object.getPrototypeOf(value) === null ? (Object.create(null) as Record<string, unknown>) : {};
+				nextSeen.set(value, copy);
+				for (let j = 0; j < i; j += 1) {
+					const prevKey = keys[j]!;
+					copy[prevKey] = record[prevKey];
+				}
+				copy[key] = unwrapped;
+			}
+		}
+		return (copy ?? value) as T;
+	}
+	return value;
 }
 
 /**
  * Tracked view of one record (nested objects and arrays are wrapped lazily on access, so `rec.run.sender = x` or `rec.notes.push(x)` is seen too).
  *
- * The wrapper exists only for the duration of a `TaskStore.mutate` callback: `syncMemory` and the write side always receive the raw
- * ledger objects, so no proxy ever lands in a state file or in this process's in-memory ledger.
+ * The wrapper exists only for the duration of a `TaskStore.mutate` callback: every write (`set`/`defineProperty`/array mutations/`tasks.set`)
+ * and every callback return value is recursively unwrapped through `untrackValue`, so no proxy ever lands in disk files, in-memory ledger
+ * records, `afterWrite`, or `mutation.value` (even when a callback shallow-spreads `{ ...rec }` or returns `rec.plan`).
  *
- * Known limit of a proxy: it is not `structuredClone`-able (the clone algorithm rejects proxies). Nothing inside a callback clones the
- * record it is handed (the only `structuredClone` there clones `entry.bossPlan`, an outside value); clone a raw record outside the
- * callback, or JSON round-trip it, if that ever changes.
+ * Known limit of a proxy: it is not `structuredClone`-able (the clone algorithm rejects proxies). Never assign a tracked object to an outer
+ * closure variable — return values from the `mutate` callback so `commitOnce` unwraps them automatically.
  */
 function trackObject<T extends object>(target: T, tracker: LedgerChangeTracker): T {
 	const tracked = tracker.proxies.get(target);
@@ -1141,9 +1194,12 @@ export class TaskStore {
 			const tracker: LedgerChangeTracker = { dirty: false, proxies: new WeakMap(), targets: new WeakMap() };
 			let result: T;
 			try {
-				result = mutate(trackLedgerMap(disk, tracker), () => {
-					tracker.dirty = true;
-				});
+				result = untrackValue(
+					mutate(trackLedgerMap(disk, tracker), () => {
+						tracker.dirty = true;
+					}),
+					tracker,
+				);
 			} catch (error) {
     // The callback must run **exactly once**: a busy lock raised from inside the callback must never be mistaken by the outer loop for "lock not acquired"
     // and re-run the callback after a sleep (that would run it again with half a change). It is always classified as a non-retryable callback failure.

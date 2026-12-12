@@ -3031,8 +3031,7 @@ export class TaskController {
 		}
 
 		const resolvedId = targetTaskId;
-		let savedPlan: TaskPlanSnapshot | undefined;
-		const mutation = this.mutateAssignedTasks((tasks, markDirty): { ok: boolean; reason?: string } => {
+		const mutation = this.mutateAssignedTasks((tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot } => {
 			const rec = tasks.get(resolvedId);
 			if (!rec || rec.target !== actor) {
 				return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
@@ -3042,8 +3041,7 @@ export class TaskController {
 					delete rec.plan;
 					markDirty();
 				}
-				savedPlan = undefined;
-				return { ok: true };
+				return { ok: true, plan: undefined };
 			}
 			const unchanged =
 				rec.plan !== undefined &&
@@ -3053,8 +3051,7 @@ export class TaskController {
 					(step, idx) => step.title === checked.steps[idx]?.title && step.status === checked.steps[idx]?.status,
 				);
 			if (unchanged) {
-				savedPlan = rec.plan;
-				return { ok: true };
+				return { ok: true, plan: rec.plan };
 			}
 			const nextPlan: TaskPlanSnapshot = {
 				...(checked.note ? { note: checked.note } : {}),
@@ -3063,9 +3060,8 @@ export class TaskController {
 				revision: (rec.plan?.revision ?? 0) + 1,
 			};
 			rec.plan = nextPlan;
-			savedPlan = nextPlan;
 			markDirty();
-			return { ok: true };
+			return { ok: true, plan: nextPlan };
 		});
 
 		if (!mutation.applied) {
@@ -3074,6 +3070,8 @@ export class TaskController {
 		if (!mutation.value.ok) {
 			return { ok: false, message: mutation.value.reason ?? "plan update failed" };
 		}
+		// Detached plain snapshot: safe for `structuredClone` (Pi `emitContext` / `writePlanEntry`) and immune to later ledger mutations.
+		const savedPlan = mutation.value.plan ? structuredClone(mutation.value.plan) : undefined;
 
 		if (actor !== "boss") {
 			this.host.refreshMemberPlanStatus(actor, savedPlan ? renderPlanTreeLines(savedPlan) : undefined);

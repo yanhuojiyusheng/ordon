@@ -13,6 +13,8 @@ import { rmSync } from "node:fs";
 import { types } from "node:util";
 import { expect, it } from "vitest";
 import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { createPlanTool } from "../../src/tools/boss/plan.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import {
 	readTaskLedger,
 	TaskStore,
@@ -212,6 +214,89 @@ it("task-store-tracker/C7: a throwing callback propagates its error and persists
 			`memory must not advance past disk: ${JSON.stringify(store.all())}`,
 		).toEqual(["seed note"]);
 	} finally {
+		rmSync(fixture.dir, { recursive: true, force: true });
+	}
+});
+
+it("task-store-tracker/C8: spread set rewrites and returned tracked objects/spreads never leak proxies into memory, afterWrite, or mutation.value", () => {
+	const fixture = freshProject("store-tracker-untrack-deep");
+	try {
+		const paths = stewardPaths(fixture.dir);
+		seedLedger(paths, [buildRecord(paths, "t-1")]);
+		const store = new TaskStore(paths, { retry: NO_RETRY });
+
+		let afterWriteSnapshot: { record: UnifiedTaskRecord; plan: UnifiedTaskRecord["plan"] } | undefined;
+		const res = store.mutate(
+			(tasks) => {
+				const rec = tasks.get("t-1")!;
+				// Shallow spread back into the map used to leave nested proxies (`plan`, `notes`, `run`) inside disk/store.records.
+				tasks.set("t-1", { ...rec, state: "pending_review" });
+				return { record: { ...rec }, plan: rec.plan };
+			},
+			{
+				afterWrite: (val) => {
+					afterWriteSnapshot = val;
+				},
+			},
+		);
+
+		expect(res.applied).toBe(true);
+		if (!res.applied) return;
+
+		const memory = store.records.get("t-1")!;
+		expect(types.isProxy(memory)).toBe(false);
+		expect(types.isProxy(memory.plan)).toBe(false);
+		expect(types.isProxy(memory.notes)).toBe(false);
+		expect(types.isProxy(memory.run)).toBe(false);
+		expect(() => structuredClone(memory)).not.toThrow();
+
+		expect(afterWriteSnapshot).toBeDefined();
+		expect(types.isProxy(afterWriteSnapshot!.record.plan)).toBe(false);
+		expect(types.isProxy(afterWriteSnapshot!.plan)).toBe(false);
+		expect(() => structuredClone(afterWriteSnapshot)).not.toThrow();
+
+		expect(types.isProxy(res.value.record.plan)).toBe(false);
+		expect(types.isProxy(res.value.plan)).toBe(false);
+		expect(() => structuredClone(res.value)).not.toThrow();
+	} finally {
+		rmSync(fixture.dir, { recursive: true, force: true });
+	}
+});
+
+it("task-store-tracker/C9: repeated unchanged boss plan calls return structuredClone-able details (regression for DataCloneError in Pi emitContext)", async () => {
+	const fixture = freshProject("store-tracker-plan-unchanged-clone");
+	const runtime = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-plan-clone", deliverToBoss: () => {} });
+	try {
+		runtime.start();
+		const root = await runtime.createTask("boss", "Audit and fix proxy leaks");
+		expect(root.taskId).toBeTruthy();
+
+		const planEntries: Array<Record<string, unknown>> = [];
+		const planTool = createPlanTool(
+			() => runtime,
+			(entry) => {
+				// Mirrors `writePlanEntry`'s `structuredClone(entry.bossPlan)` without swallowing errors.
+				planEntries.push(structuredClone(entry) as Record<string, unknown>);
+			},
+		);
+
+		const steps = [
+			{ title: "Reproduce proxy leak", status: "done" as const },
+			{ title: "Unwrap tracked values", status: "in_progress" as const },
+			{ title: "Verify structuredClone", status: "pending" as const },
+		];
+		const first = await planTool.execute("call-1", { steps }, undefined, undefined, {} as never);
+		expect(first.isError).toBeFalsy();
+		expect(() => structuredClone(first.details)).not.toThrow();
+
+		// Second identical call hits the `unchanged` branch in `updatePlan` — must not leak a tracking Proxy into `details.plan`.
+		const second = await planTool.execute("call-2", { steps }, undefined, undefined, {} as never);
+		expect(second.isError).toBeFalsy();
+		expect(types.isProxy(second.details && "plan" in second.details ? second.details.plan : undefined)).toBe(false);
+		expect(() => structuredClone(second.details)).not.toThrow();
+		expect(planEntries.length).toBe(2);
+	} finally {
+		runtime.stop();
 		rmSync(fixture.dir, { recursive: true, force: true });
 	}
 });
