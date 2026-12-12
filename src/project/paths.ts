@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withStateLock } from "./lock.js";
 
@@ -581,6 +581,15 @@ export function legacySessionOwned(owners: SessionOwners, name: string, generati
 	return !stemTaken(owners, name, legacySessionStem(name, generation), strict);
 }
 
+/** Whether a recorded session path resolves inside the team's `sessions` root (absolute or root-relative values are accepted). */
+function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boolean {
+	const sessionsRoot = resolve(paths.sessions);
+	const candidate = resolve(paths.root, recorded);
+	if (candidate === sessionsRoot) return false;
+	const rel = relative(sessionsRoot, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 /**
  * Member session file path (uniqueness first): the legacy flat path is read only when both "roster ownership is
  * provable" and "on-disk evidence" hold.
@@ -611,9 +620,18 @@ export function memberSessionFile(
 	name: string,
 	generation = 1,
 	recorded?: string,
+	warnings?: string[],
 ): string {
 	const legacy = legacySessionFile(paths, name, generation);
 	const canonical = canonicalSessionFile(paths, name, generation);
+	// A recorded path outside `sessions/` is not trusted: history may only point at this team's session storage, and an
+	// escaped or absolute path would let a copied roster write somewhere else on this machine. Fall back to canonical.
+	if (recorded && !sessionFileWithinSessions(paths, recorded)) {
+		warnings?.push(
+			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the sessions root; using the canonical path ${canonical}`,
+		);
+		return canonical;
+	}
 	// Already in the per-directory layout: use it as-is, never roll back.
 	if (recorded && recorded !== legacy) return recorded;
 	if (!legacySessionOwned(owners, name, generation, recorded === undefined)) return canonical;

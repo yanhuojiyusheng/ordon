@@ -519,7 +519,7 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
 	alignDepartments(team, collected);
-	normalizeSessionFiles(team, paths);
+	normalizeSessionFiles(team, paths, collected);
 	return team;
 }
 
@@ -530,9 +530,16 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
  * `sessions/a.2.jsonl`, task t-20261201120839-7f3c8c297501): after reading from disk it is recomputed against the current roster,
  * keeping the old path when ownership can be proven and yielding to the split-directory layout when it cannot. Old files stay in place, never moved, changed or deleted.
  */
-export function normalizeSessionFiles(team: Team, paths: StewardPaths): void {
+export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
 	for (const member of Object.values(team.members)) {
-		member.sessionFile = memberSessionFile(paths, team, member.name, member.generation ?? 1, member.sessionFile || undefined);
+		member.sessionFile = memberSessionFile(
+			paths,
+			team,
+			member.name,
+			member.generation ?? 1,
+			member.sessionFile || undefined,
+			warnings,
+		);
 	}
 }
 

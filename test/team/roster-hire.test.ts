@@ -810,3 +810,26 @@ it("hire reason: every branch's zh original is real Chinese, never the English s
 		expect(verdict.reasonZh === verdict.reason, `zh original must differ from the English reason: ${verdict.reasonZh}`).toBe(false);
 	}
 });
+
+it("session files: an out-of-root recorded path falls back to canonical with a visible warning, while a legacy path still loads", async () => {
+	const { readFileSync, writeFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { paths, team } = freshProject("session-containment");
+	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const persisted = JSON.parse(readFileSync(paths.team, "utf8")) as Team;
+	const canonical = join(paths.sessions, "w1", "1.jsonl");
+	for (const escaped of ["/tmp/evil-session.jsonl", "sessions/../../evil-session.jsonl"]) {
+		persisted.members.w1!.sessionFile = escaped;
+		writeFileSync(paths.team, JSON.stringify(persisted));
+		const warnings: string[] = [];
+		const loaded = loadTeam(paths, warnings);
+		expect(loaded.members.w1!.sessionFile, `${escaped} must not be trusted`).toBe(canonical);
+		expect(warnings.join("\n"), "the containment fallback must be observable").toContain("escapes the sessions root");
+	}
+	// Migration compatibility: a legacy path the roster recorded inside sessions/ is still accepted as-is.
+	persisted.members.w1!.sessionFile = "sessions/w1.jsonl";
+	writeFileSync(paths.team, JSON.stringify(persisted));
+	const legacy = loadTeam(paths);
+	expect(legacy.members.w1!.sessionFile, "a legacy in-root path must still load").toBe("sessions/w1.jsonl");
+});

@@ -1395,87 +1395,161 @@ const regexCanStartAt = (text, index) => {
  * Regex literals are recognised (`/` at an expression start is scanned to its unescaped closing `/`, with `\` escapes
  * and `[...]` character classes handled), so a quote inside a regex (`/" /`) can no longer desynchronise the scan and
  * turn the gate into a silent no-op.
+ * Templates use a code/template frame stack: `` `outer ${`inner`} tail` `` enters code at `${`, opens a nested
+ * template for the inner literal, and resumes the outer template at the matching `}`. The old single-pass scan closed
+ * the outer template at the first backtick it met, so Chinese inside a nested template was read as code and the gate
+ * missed it. Interpolation is still code (strings/comments inside it are handled normally), so the stack is the
+ * context truth rather than a quote/backtick parity guess.
  * A literal that is the argument of `Error(...)` is developer-facing copy rather than model-facing prompt text, so it
  * is skipped as well (that copy belongs to the human i18n track, not to the prompt SSOT). Only the literal `Error(`
  * call is exempt: other helper wrappers — `fail("…")`, `new TypeError("…")`, `assert("…")` — are deliberately **not**
  * exempt, so they surface as false positives instead of quietly loosening the gate.
- * Fail-closed: a string / template / regex that does not close before EOF is pushed to `broken` (the caller asserts
- * on it) rather than skipped, so a half-parsed file can never make the gate green.
+ * Fail-closed: a string / template / regex / comment / interpolation that does not close before EOF is pushed to
+ * `broken` (the caller asserts on it) rather than skipped, so a half-parsed file can never make the gate green.
  */
 const stringLiteralsOf = (text) => {
 	const literals = [];
 	const broken = [];
+	/** `code` frames carry the brace depth of an ongoing `${...}` interpolation; the root code frame has depth 0. */
+	const stack = [{ kind: "code", braces: 0, start: 0 }];
 	let index = 0;
+	const closeLiteral = (frame) => literals.push({ value: frame.value, start: frame.start });
 	while (index < text.length) {
+		const top = stack[stack.length - 1];
 		const char = text[index];
-		// Line and block comments win over `/` as a regex delimiter: `// …` never starts a regex.
-		if (char === "/" && text[index + 1] === "/") {
-			const newline = text.indexOf("\n", index);
-			index = newline === -1 ? text.length : newline + 1;
-			continue;
-		}
-		if (char === "/" && text[index + 1] === "*") {
-			const end = text.indexOf("*/", index + 2);
-			if (end === -1) {
-				broken.push({ kind: "unterminated block comment", start: index });
-				break;
+		const next = text[index + 1];
+		if (top.kind === "code") {
+			// Line and block comments win over `/` as a regex delimiter: `// …` never starts a regex.
+			if (char === "/" && next === "/") {
+				stack.push({ kind: "line", start: index });
+				index += 2;
+				continue;
 			}
-			index = end + 2;
-			continue;
-		}
-		if (char === '"' || char === "'" || char === "`") {
-			let cursor = index + 1;
-			let value = "";
-			while (cursor < text.length) {
-				const inner = text[cursor];
-				if (inner === "\\") {
-					value += text.slice(cursor, cursor + 2);
-					cursor += 2;
-					continue;
+			if (char === "/" && next === "*") {
+				stack.push({ kind: "block", start: index });
+				index += 2;
+				continue;
+			}
+			if (char === '"' || char === "'") {
+				stack.push({ kind: "string", quote: char, start: index, value: "" });
+				index += 1;
+				continue;
+			}
+			if (char === "`") {
+				stack.push({ kind: "template", start: index, value: "" });
+				index += 1;
+				continue;
+			}
+			if (char === "/" && regexCanStartAt(text, index)) {
+				stack.push({ kind: "regex", start: index, cls: false });
+				index += 1;
+				continue;
+			}
+			if (top.braces > 0) {
+				if (char === "{") top.braces += 1;
+				else if (char === "}") {
+					top.braces -= 1;
+					if (top.braces === 0) {
+						stack.pop();
+						// The interpolation is over: the template it belonged to resumes after this brace.
+						stack.push({ kind: "template", start: index + 1, value: "" });
+						index += 1;
+						continue;
+					}
 				}
-				if (inner === char) break;
-				value += inner;
-				cursor += 1;
 			}
-			if (cursor >= text.length) {
-				broken.push({ kind: char === "`" ? "unterminated template literal" : "unterminated string literal", start: index });
-				break;
-			}
-			literals.push({ value, start: index });
-			index = cursor + 1;
+			index += 1;
 			continue;
 		}
-		if (char === "/" && regexCanStartAt(text, index)) {
-			let cursor = index + 1;
-			let inClass = false;
-			let closed = false;
-			while (cursor < text.length) {
-				const inner = text[cursor];
-				if (inner === "\\") {
-					cursor += 2;
-					continue;
-				}
-				if (inner === "[") inClass = true;
-				else if (inner === "]") inClass = false;
-				else if (inner === "/" && !inClass) {
-					closed = true;
-					break;
-				}
-				cursor += 1;
-			}
-			if (!closed) {
-				broken.push({ kind: "unterminated regex literal", start: index });
-				break;
-			}
-			index = cursor + 1;
-			while (index < text.length && /[A-Za-z]/.test(text[index])) index += 1;
+		if (top.kind === "line") {
+			if (char === "\n") stack.pop();
+			index += 1;
 			continue;
 		}
+		if (top.kind === "block") {
+			if (char === "*" && next === "/") {
+				stack.pop();
+				index += 2;
+				continue;
+			}
+			index += 1;
+			continue;
+		}
+		if (top.kind === "string") {
+			if (char === "\\") {
+				top.value += text.slice(index, index + 2);
+				index += 2;
+				continue;
+			}
+			if (char === top.quote) {
+				closeLiteral(top);
+				stack.pop();
+				index += 1;
+				continue;
+			}
+			top.value += char;
+			index += 1;
+			continue;
+		}
+		if (top.kind === "template") {
+			if (char === "\\") {
+				top.value += text.slice(index, index + 2);
+				index += 2;
+				continue;
+			}
+			if (char === "`") {
+				closeLiteral(top);
+				stack.pop();
+				index += 1;
+				continue;
+			}
+			if (char === "$" && next === "{") {
+				// The segment before `${` is a literal and the template pauses; interpolation code resumes the
+				// template only after its matching brace, so the paused frame must be popped (not left underneath).
+				closeLiteral(top);
+				stack.pop();
+				stack.push({ kind: "code", braces: 1, start: index + 2, resumeTemplate: true });
+				index += 2;
+				continue;
+			}
+			top.value += char;
+			index += 1;
+			continue;
+		}
+		// Regex literal body: quotes and backticks inside it never open a literal.
+		if (char === "\n") {
+			// A regex literal cannot span lines; a stray opener (or a mis-detected division) ends at the newline.
+			stack.pop();
+			index += 1;
+			continue;
+		}
+		if (char === "\\") {
+			index += 2;
+			continue;
+		}
+		if (char === "[") top.cls = true;
+		else if (char === "]") top.cls = false;
+		else if (char === "/" && !top.cls) stack.pop();
 		index += 1;
+		continue;
+	}
+	for (const frame of stack) {
+		if (frame.kind === "code") {
+			if (frame.braces > 0) broken.push({ kind: "unterminated template interpolation", start: frame.start });
+			continue;
+		}
+		const kind =
+			frame.kind === "string"
+				? "unterminated string literal"
+				: frame.kind === "template"
+					? "unterminated template literal"
+					: frame.kind === "regex"
+						? "unterminated regex literal"
+						: "unterminated block comment";
+		broken.push({ kind, start: frame.start });
 	}
 	return { literals, broken };
 };
-
 // Phase 5F anti-regression: `src/prompts/**` is the model-side prompt SSOT and stays English; Chinese may only go
 // through `src/i18n` or the human `renderResult` card track, never back into the prompt templates or the prompt
 // literals, otherwise the EN/ZH tracks blend together again. The `.md` templates are judged as raw text (they are
