@@ -1836,10 +1836,38 @@ export class StewardRuntime {
 
 	canTakeUserInput(): boolean {
 		if (this.closing) return false;
+		// Re-read the roster *before* taking the state lock: another foreground may have fired the focused member
+		// since this session's last reload, and the stale copy would still list it as available.
+		try {
+			this.reload();
+		} catch {
+			// A failed re-read must fail closed: guessing availability could steer the user's line to a dead end.
+			return false;
+		}
+		let available = false;
+		try {
+			withStateLock(this.paths, () => {
+				// Pause-state written by another foreground (including a single member's own pause) is only visible after re-reading the file.
+				this.loadPauseState();
+				available = this.targetTakesUserInput();
+			});
+		} catch {
+			return false;
+		}
+		return available;
+	}
+
+	/**
+	 *  * Whether the focused member may receive the user's line: a paused team refuses dispatch (see the task dispatcher's paused guard), and a
+	 *  * paused member (talk-only / retry / formal paused ticket) refuses it too, so neither may be advertised as available; interactive input then
+	 *  * resumes instead of being steered to a dead end. Callers must re-read the roster and pause state first (see `canTakeUserInput`).
+	 */
+	private targetTakesUserInput(): boolean {
+		if (this.paused) return false;
 		const target = this.target;
 		if (!target || this.stoppingMembers.has(target)) return false;
-		const member = this.team.members[target];
-		if (!member) return false;
+		if (!this.team.members[target]) return false;
+		if (this.pausedTarget(target)) return false;
 		const state = this.tracker.get(target)?.state;
 		return state !== "dead";
 	}

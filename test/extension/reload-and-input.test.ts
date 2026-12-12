@@ -13,7 +13,7 @@ import * as __load4 from "../../src/extension/steward.js";
 import * as __load3 from "../../src/project/lock.js";
 import * as __load0 from "../../src/project/paths.js";
 import { stewardPaths } from "../../src/project/paths.js";
-import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
+import { hireMembers, loadTeam, saveTeam, saveTeamNow } from "../../src/team/team.js";
 import * as __load1 from "../../src/workflow/handover.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import * as __load2 from "../../src/workflow/task-history.js";
@@ -526,6 +526,317 @@ it("P1 regression: while a focusable member owns the input box, a bare \"continu
 			expect(!rt.isPaused, "the input must not enter the boss resume branch").toBe(true);
 			expect(existsSync(pauseStateFile(paths)), "w2's resumable record must stay untouched").toBe(true);
 		}
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// The pause control must win over focus: a paused team cannot take work, so the resume trigger has to resume instead of being dispatched to an idle-looking member.
+it("P1 regression: while the team is globally paused a focused member never swallows resume input, and other lines still reach the boss instead of vanishing", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-paused-focus-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		const writePaused = (): void => {
+			writeFileSync(
+				pauseStateFile(paths),
+				JSON.stringify({ version: 1, paused: true, reason: "paused", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+			);
+		};
+
+		const delivered: string[] = [];
+		const sentToBoss: string[] = [];
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentToBoss.push(text);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctxOf = (sessionId: string): HookCtx & { cwd: string } => ({
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => sessionId,
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		});
+		let sessionNo = 0;
+		const openPausedSession = async (): Promise<{ ctx: HookCtx & { cwd: string }; rt: InstanceType<typeof StewardRuntime> }> => {
+			sessionNo += 1;
+			const ctx = ctxOf(`sess-paused-focus-${sessionNo}`);
+			// Written before every start: the case must observe the pause state loaded from disk, not a leftover in-memory flag.
+			writePaused();
+			await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+			await new Promise((r) => setTimeout(r, 20));
+			const rt = must(captured.at(-1), "the session should have created a runtime");
+			(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
+				delivered.push(text);
+				return { taskId: "t-focus" };
+			};
+			await commands.get("steward")?.handler("attach", ctx);
+			rt.focusOn("w1");
+			expect(rt.isPaused, "setup: the seeded pause state must load as paused").toBe(true);
+			expect(rt.focus, "setup: w1 should own the input box").toBe("w1");
+			// A paused team cannot take work: the focused member must not look available merely because it is alive.
+			expect(rt.canTakeUserInput(), "a paused team must not advertise its focused member as able to take input").toBe(false);
+			return { ctx, rt };
+		};
+
+		// 1) Chinese trigger: it must resume the team, clear the focus and keep the user's line as the boss's input.
+		const first = await openPausedSession();
+		const firstResult = (await hookOf(handlers, "input")({ source: "interactive", text: "继续" }, first.ctx)) as
+			| { action?: string; text?: string }
+			| undefined;
+		await new Promise((r) => setTimeout(r, 0));
+		expect(firstResult?.action, `a paused team must resume instead of dispatching: ${JSON.stringify(firstResult)}`).toBe("transform");
+		expect(String(firstResult?.text ?? "").startsWith("[from user]\n继续"), `the resumed line keeps the user text: ${JSON.stringify(firstResult)}`).toBe(true);
+		expect(delivered.length, "the paused focused member must not receive the resume line").toBe(0);
+		expect(!first.rt.isPaused, "the trigger must clear the paused state").toBe(true);
+		expect(first.rt.focus, "the trigger must clear the focus").toBe(undefined);
+		expect(existsSync(pauseStateFile(paths)), "a successful resume must delete the pause-state file").toBe(false);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, first.ctx);
+
+		// 2) English trigger and an ordinary line in a paused session.
+		const second = await openPausedSession();
+		const chat = (await hookOf(handlers, "input")({ source: "interactive", text: "please review the README" }, second.ctx)) as
+			| { action?: string }
+			| undefined;
+		await new Promise((r) => setTimeout(r, 20));
+		expect(chat?.action, `an ordinary paused line must not be dispatched: ${JSON.stringify(chat)}`).toBe("handled");
+		expect(
+			sentToBoss.some((text) => text.includes("[from user]\nplease review the README")),
+			`an ordinary paused line must still reach the boss instead of vanishing: ${JSON.stringify(sentToBoss)}`,
+		).toBe(true);
+		expect(delivered.length, "no paused line may be dispatched to the focused member").toBe(0);
+		expect(second.rt.isPaused, "an ordinary line must not silently resume the team").toBe(true);
+		expect(second.rt.focus, "an ordinary line must not clear the focus").toBe("w1");
+		expect(existsSync(pauseStateFile(paths)), "an ordinary line must not delete the pause state").toBe(true);
+
+		const secondResult = (await hookOf(handlers, "input")({ source: "interactive", text: "continue" }, second.ctx)) as
+			| { action?: string; text?: string }
+			| undefined;
+		await new Promise((r) => setTimeout(r, 0));
+		expect(secondResult?.action, `a paused team must resume for "continue": ${JSON.stringify(secondResult)}`).toBe("transform");
+		expect(String(secondResult?.text ?? "").startsWith("[from user]\ncontinue"), "the resumed line keeps the user text").toBe(true);
+		expect(!second.rt.isPaused, "the trigger must clear the paused state").toBe(true);
+		expect(second.rt.focus, "the trigger must clear the focus").toBe(undefined);
+		expect(existsSync(pauseStateFile(paths)), "a successful resume must delete the pause-state file").toBe(false);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, second.ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// A member can be paused without the team-wide pause: the team still refuses its work, so focus must not hide that.
+it("P1 regression: a focused member with its own paused work (no team-wide pause) must not swallow the resume trigger", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-member-paused-focus-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w2", codename: "Bo", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		// Team-wide pause stays off: only w2 is held, so a naive focus check would still dispatch to it.
+		writeFileSync(
+			pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: false, reason: "member-pause", tasks: [], talkMembers: ["w2"], updatedAt: Date.now() }),
+		);
+
+		const delivered: string[] = [];
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-member-paused",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		} as HookCtx & { cwd: string };
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
+			delivered.push(text);
+			return { taskId: "t-member-paused" };
+		};
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w2");
+		expect(rt.isPaused, "setup: the team-wide pause stays off").toBe(false);
+		expect(rt.hasPausedTasks(), "setup: w2's own pause record must load").toBe(true);
+		expect(rt.focus, "setup: w2 should own the input box").toBe("w2");
+		expect(rt.canTakeUserInput(), "a member with its own paused work must not take input just because it is alive").toBe(false);
+
+		const result = (await hookOf(handlers, "input")({ source: "interactive", text: "继续" }, ctx)) as
+			| { action?: string; text?: string }
+			| undefined;
+		await new Promise((r) => setTimeout(r, 0));
+		expect(result?.action, `a member-paused team must resume instead of dispatching: ${JSON.stringify(result)}`).toBe("transform");
+		expect(delivered.length, "the member-paused focused member must not receive the resume line").toBe(0);
+		expect(rt.focus, "the resume trigger must clear the focus").toBe(undefined);
+		expect(rt.hasPausedTasks(), "the resume trigger must clear w2's pause record").toBe(false);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// Another foreground may fire the focused member while this session still holds a stale roster copy.
+it("P1 regression: a focused member fired by another foreground is not offered as the input owner and the line falls back to the boss", async () => {
+	const { default: install } = __load4;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-fired-focus-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const delivered: string[] = [];
+		const sentToBoss: string[] = [];
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentToBoss.push(text);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-fired-focus",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		} as HookCtx & { cwd: string };
+
+		// A cold start only creates a runtime when some on-disk state exists; an empty pause record is enough and keeps the team unpaused.
+		writeFileSync(
+			__load0.pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: false, reason: "", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
+			delivered.push(text);
+			return { taskId: "t-fired-focus" };
+		};
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w1");
+		expect(rt.canTakeUserInput(), "setup: a live focused member takes input").toBe(true);
+
+		// Simulate another foreground firing w1: this session's copy still lists w1, so only a re-read can see it.
+		const live = loadTeam(paths);
+		const members = Object.fromEntries(Object.entries(live.members).filter(([name]) => name !== "w1")) as typeof live.members;
+		// Fire commits the latest roster verbatim under the lock (`saveTeam` would merge the old copy back in).
+		saveTeamNow(paths, { ...live, members });
+
+		expect(rt.canTakeUserInput(), "a fired focused member must not take input from a stale roster copy").toBe(false);
+		const result = (await hookOf(handlers, "input")({ source: "interactive", text: "please review the README" }, ctx)) as
+			| { action?: string }
+			| undefined;
+		await new Promise((r) => setTimeout(r, 20));
+		expect(result?.action, `the line must not be dispatched to a fired member: ${JSON.stringify(result)}`).toBe("handled");
+		expect(delivered.length, "the fired member must not receive a dispatch").toBe(0);
+		expect(
+			sentToBoss.some((text) => text.includes("[from user]\nplease review the README")),
+			`the line must reach the boss instead of failing with an unknown member: ${JSON.stringify(sentToBoss)}`,
+		).toBe(true);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
 		StewardRuntime.prototype.start = origStart;
