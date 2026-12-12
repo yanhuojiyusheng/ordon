@@ -18,6 +18,7 @@ import {
 import {
 	existsSync,
 	mkdtempSync,
+	mkdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -188,6 +189,30 @@ it("gate: during the draft phase read-only commands pass while write commands st
 		"find . -fls out",
 		"find . -fprintf out '%p'",
 		"sort -oREADME.md f",
+		// `sort` can run a compressor program and place temporaries in an arbitrary directory: both are write/execute capabilities hidden in arguments.
+		"sort --compress-program=./x.sh f",
+		"sort --compress-program ./x.sh f",
+		// getopt_long accepts any unique prefix, so the shortened spellings must be blocked just like the full ones.
+		"sort --compress=./x.sh f",
+		"sort --compress-prog=./x.sh f",
+		"sort --compress ./x.sh f",
+		"sort --com=./x.sh f",
+		"sort --comp=./x.sh f",
+		"sort --compres=./x.sh f",
+		"sort --com ./x.sh f",
+		"sort --temp=. f",
+		"sort --temporar=. f",
+		"sort --temp . f",
+		"sort --tem=. f",
+		"sort --t=. f",
+		"sort --tem . f",
+		"sort --outpu=out f",
+		"sort --outpu out f",
+		"sort --o=out f",
+		"sort --out=out f",
+		"sort -T . f",
+		"sort -T. f",
+		"sort --temporary-directory=. f",
 		"uniq input.txt output.txt",
 		// man hands its content to an external command given via -P/--pager, or to the browser given via -H (R-08).
 		"man ls",
@@ -218,6 +243,43 @@ it("gate: during the draft phase read-only commands pass while write commands st
 		"pnpm run run",
 	];
 	for (const command of blocked) expect(!isReadOnlyCommand(command), `must be blocked: ${command}`).toBeTruthy();
+	// Real run of what the new blocks prevent: the very same switches really do execute an external program (`--compress-program` gets invoked on the
+	// temporaries produced once the input exceeds `-S`) and really do write into the directory given to `-T`. The gate must refuse both before any spawn.
+	if (process.platform !== "win32") {
+		const sortProbeDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-sort-probe-")));
+		const probeScript = join(sortProbeDir, "compress-probe.sh");
+		writeFileSync(probeScript, "#!/bin/sh\ntouch \"$(dirname \"$0\")/EXECUTED\"\n", { mode: 0o755 });
+		const bigInput = join(sortProbeDir, "input.txt");
+		writeFileSync(bigInput, Array.from({ length: 50000 }, (_, i) => String((i * 7919) % 50000)).join("\n"));
+		const runSort = (args: string[]): number => {
+			try {
+				execFileSync("sort", args, { cwd: sortProbeDir, stdio: "ignore" });
+				return 0;
+			} catch (error) {
+				const status = (error as { status?: number | null }).status;
+				return typeof status === "number" ? status : 1;
+			}
+		};
+		expect(runSort(["-S", "1K", "--compress-program=./compress-probe.sh", "input.txt"]), "the probe compressor must not fail for an unrelated reason").toBe(0);
+		expect(existsSync(join(sortProbeDir, "EXECUTED")), "`--compress-program` really executes an external program").toBeTruthy();
+		// The same capability is reachable through every unique long-option prefix (here the shortest, `--com`), and it must be refused before anything spawns.
+		rmSync(join(sortProbeDir, "EXECUTED"), { force: true });
+		const abbreviated = "sort -S 1K --com=./compress-probe.sh input.txt";
+		expect(runSort(["-S", "1K", "--com=./compress-probe.sh", "input.txt"]), "the shortest unique prefix is accepted and really executes the program").toBe(0);
+		expect(existsSync(join(sortProbeDir, "EXECUTED")), "`--com=` (a getopt_long prefix) really executes an external program").toBeTruthy();
+		rmSync(join(sortProbeDir, "EXECUTED"), { force: true });
+		expect(!isReadOnlyCommand(abbreviated), "the gate refuses the shortest-prefix form before any spawn").toBeTruthy();
+		expect(!existsSync(join(sortProbeDir, "EXECUTED")), "judging the command must not run the probe script").toBeTruthy();
+		// The same inverted-prefix hole applies to the temp directory: `--tem` / `--t` write where they point, and both must be refused.
+		for (const option of ["--tem", "--t"]) {
+			expect(runSort(["-S", "1K", `${option}=not-a-dir`, "input.txt"]), `\`${option}\` really writes temporaries into the directory it names`).not.toBe(0);
+			expect(!isReadOnlyCommand(`sort -S 1K ${option}=not-a-dir input.txt`), `the gate refuses \`${option}\``).toBeTruthy();
+		}
+		mkdirSync(join(sortProbeDir, "chosen-temp"));
+		expect(runSort(["-S", "1K", "-T", "chosen-temp", "input.txt"]), "`-T` can write temporaries into the directory it names").toBe(0);
+		writeFileSync(join(sortProbeDir, "not-a-dir"), "");
+		expect(runSort(["-S", "1K", "-T", "not-a-dir", "input.txt"]), "`-T` writes into exactly the directory it is given, so a non-directory target fails").not.toBe(0);
+	}
 	// Confirm that legitimate read-only git config and package-manager commands are still allowed.
 	for (const okCmd of ["git config -l", "git config --list --show-origin", "git config --get-all user.name", "pnpm lint", "pnpm test"]) {
 		expect(isReadOnlyCommand(okCmd), `a valid read-only command must pass: ${okCmd}`).toBeTruthy();

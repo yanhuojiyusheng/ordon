@@ -286,6 +286,15 @@ function hasShortFlag(token: string, flagChar: string): boolean {
 	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
 }
 
+/* The canonical `sort` long options that write files or run programs; getopt_long accepts any unique prefix of these (`--o` / `--com` / `--tem` …), so match by prefix. */
+const SORT_WRITE_OPTIONS = ["--output", "--compress-program", "--temporary-directory"];
+
+/* Whether a long option is a spelling (full or unique prefix, with or without `=value`) of a `sort` write/execute option. */
+function isSortWriteOption(token: string): boolean {
+	const option = token.split("=")[0] ?? token;
+	return option.startsWith("--") && option.length >= 3 && SORT_WRITE_OPTIONS.some((name) => name.startsWith(option));
+}
+
 /* Whether a single subcommand is read-only (redirects/command substitutions outside quotes are already blocked in `scanCommands`). */
 function isReadOnlySegment(segment: string): boolean {
 	const text = segment.trim();
@@ -305,13 +314,16 @@ function isReadOnlySegment(segment: string): boolean {
 	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`
  // - `fd`: `-x` / `-X` (including attached short clusters) / `--exec` / `--exec-batch`
 	// - `rg`：`--pre` / `--pre-glob` / `--hostname-bin`
- // - `sort`: `-o` / `-uo` (attached short clusters) / `-oFILE` / `--output=...`
+ // - `sort`: `-o` / `-uo` (attached short clusters) / `-oFILE` / `-T` / `--output` / `--compress-program` (runs the named program) / `--temporary-directory` (writes temporaries anywhere) — long forms matched by any unique prefix
 	// - `tree`：`-o` / `-ao` / `--output`
 	// - `file`：`-C` / `--compile`
 	if (cmd === "find" && args.some((w) => /^-(?:delete|exec|execdir|execbatch|ok|okdir|fprint|fprintf|fls)/.test(w))) return false;
 	if (cmd === "fd" && args.some((w) => hasShortFlag(w, "x") || hasShortFlag(w, "X") || w.startsWith("--exec"))) return false;
 	if (cmd === "rg" && args.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w.startsWith("--pre-glob=") || w === "--hostname-bin" || w.startsWith("--hostname-bin="))) return false;
-	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
+	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || hasShortFlag(w, "T")
+		// Any unique prefix of `--output` / `--compress-program` / `--temporary-directory` is accepted by getopt_long: the compressor runs the
+		// named program on every temporary, and the temporary directory is written into wherever it points.
+		|| w === "--output" || w.startsWith("--output=") || isSortWriteOption(w))) return false;
 	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
 	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || w === "--compile")) return false;
  // Generic "write output to a file" switches: `--output`, `--out` and the like are dangerous across tools.
