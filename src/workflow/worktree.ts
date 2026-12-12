@@ -252,22 +252,44 @@ export function repoRoot(dir: string): string | undefined {
 
 /** Current branch name; undefined on detached HEAD or outside a repo (no baseline means no merge back). */
 export type WorktreeBranchProbe =
-	| { state: "branch"; branch: string }
+	/** `commit` is the resolved HEAD commit: probing it here saves `createWorktree` a second `rev-parse` hop. */
+	| { state: "branch"; branch: string; commit: string }
 	| { state: "detached" }
+	/** The branch ref does not exist yet (an empty/unborn repository): there is no commit to cut a baseline from. */
+	| { state: "unborn"; branch: string; detail: string; detailZh: string }
 	| { state: "unknown"; detail: string; detailZh: string };
 
 /**
- * Three-state HEAD probe: a readable branch, a real detached HEAD, or an unverifiable probe.
+ * Four-state HEAD probe: a readable branch (with its resolved commit), a real detached HEAD, an unborn branch (HEAD names a ref that does not exist yet), or an unverifiable probe.
  *
  * `symbolic-ref` exits 1 without stderr only for a detached HEAD; missing Git, permission failures and nested-repository errors must not be
  * collapsed into the detached case, because callers treat detached as a legitimate no-branch answer and unknown as a hard refusal.
+ * Unborn is distinct from unknown: it is a confirmed "no commit yet", not a failed query, so callers can explain it and single writers can still use the main directory.
  */
 export function probeWorktreeBranch(dir: string): WorktreeBranchProbe {
 	const result = git(dir, ["symbolic-ref", "--quiet", "HEAD"]);
 	if (result.ok) {
 		const ref = result.stdout.trim();
 		if (ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length) {
-			return { state: "branch", branch: ref.slice("refs/heads/".length) };
+			const branch = ref.slice("refs/heads/".length);
+			// Resolve the commit in the same probe: callers need both a branch name and a usable baseline object, and a second `rev-parse` in
+			// createWorktree would only repeat this hop. A missing ref (unborn) or an unresolvable one (corrupt) has no commit to isolate from.
+			const resolved = git(dir, ["rev-parse", "--verify", "--quiet", ref]);
+			if (resolved.ok) return { state: "branch", branch, commit: resolved.stdout.trim() };
+			const refState = probeRef(dir, ref);
+			if (refState === "absent") {
+				return {
+					state: "unborn",
+					branch,
+					detail: `HEAD names ${ref} but that branch does not exist (unborn branch); commit first before isolating`,
+					detailZh: `HEAD 指向 ${ref}，但该分支不存在（unborn 分支）；请先提交，再创建隔离工作树`,
+				};
+			}
+			return {
+				state: "unknown",
+				detail: `cannot resolve the commit of ${ref}${refState === "unknown" ? " (git show-ref also failed)" : " (the ref exists but its object is missing)"}`,
+				detailZh: `无法解析 ${ref} 的提交${refState === "unknown" ? "（git show-ref 也失败）" : "（分支存在但对象缺失）"}`,
+			};
 		}
 		return {
 			state: "unknown",
@@ -318,16 +340,45 @@ export function needsIsolation(input: {
 	/** Whether another member's write task is about to start or is running. */
 	hasWriter?: boolean;
 }): { isolation: boolean; reason: string; reasonZh?: string; repo?: string; branch?: string } {
-	const repo = repoRoot(input.root);
-	if (!repo) {
+	const repoProbe = probeRepo(input.root);
+	if (repoProbe.state === "unknown") {
+		throw new WorktreeError(
+			`cannot verify the Git state of ${input.root}; refusing to decide isolation without it (${repoProbe.detail})`,
+			`无法确认 ${input.root} 的 Git 状态，拒绝在未确认时决定隔离（${repoProbe.detail}）`,
+		);
+	}
+	if (repoProbe.state === "not-git") {
 		return {
 			isolation: false,
 			reason: "not a git repository: write tasks stay in the main directory (isolation costs a checkout, and a non-git repo has no baseline to merge back)",
 			reasonZh: "不是 git 仓库：写任务照旧在主目录跑（隔离有代价，非 git 仓库没有基线可合）",
 		};
 	}
-	const branch = currentBranch(repo);
-	if (!branch) {
+	const repo = repoProbe.root;
+	const branchProbe = probeWorktreeBranch(repo);
+	if (branchProbe.state === "unknown" || branchProbe.state === "unborn") {
+		// A single writer never needs an extra checkout: keep the historical fallback to the main directory even in an empty repository,
+		// so a normal first task still starts. Only parallel writers need a real baseline and must be rejected with a distinguishable reason.
+		if (!input.hasWriter) {
+			return {
+				isolation: false,
+				reason: "only one write task right now: run it in the main directory instead of opening an extra checkout",
+				reasonZh: "当前只有一个写任务：直接在 main 目录跑，不必多开一份 checkout",
+				repo,
+			};
+		}
+		if (branchProbe.state === "unborn") {
+			throw new WorktreeError(
+				`the repository has no commit yet on ${branchProbe.branch}; commit first before assigning isolated work`,
+				`仓库在 ${branchProbe.branch} 上尚无可提交的基线：请先提交，再派需要隔离的活`,
+			);
+		}
+		throw new WorktreeError(
+			`cannot verify the branch of ${repo}; refusing to decide isolation without it (${branchProbe.detail})`,
+			`无法确认 ${repo} 的分支状态，拒绝在未确认时决定隔离（${branchProbe.detailZh}）`,
+		);
+	}
+	if (branchProbe.state === "detached") {
 		return {
 			isolation: false,
 			reason: "HEAD is detached: there is no branch to merge back to, so write tasks stay in the main directory",
@@ -335,6 +386,7 @@ export function needsIsolation(input: {
 			repo,
 		};
 	}
+	const branch = branchProbe.branch;
 	if (!input.hasWriter) {
 		return {
 			isolation: false,
@@ -548,7 +600,7 @@ function worktreeIdentityIssue(path: string, expectedBranch?: string): { reason:
 			reasonZh: `工作树已脱离分支（detached HEAD），当前不在任何分支上：${path}${expectedBranch ? `（记录为 ${expectedBranch}）` : ""}`,
 		};
 	}
-	if (branchProbe.state === "unknown") {
+	if (branchProbe.state === "unknown" || branchProbe.state === "unborn") {
 		return {
 			reason: `cannot verify the actual branch of the worktree (the Git probe failed): ${path}${expectedBranch ? ` (expected ${expectedBranch})` : ""} (${branchProbe.detail})`,
 			reasonZh: `无法确认工作树实际分支（Git 探测失败）：${path}${expectedBranch ? `（预期 ${expectedBranch}）` : ""}（${branchProbe.detailZh}）`,
@@ -1527,13 +1579,26 @@ export function createWorktree(input: {
 	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
 	// which the user sees as "cannot write the task ledger… please retry later" with an unbounded window.
 	// Only the occupancy re-check and registration persist stay inside the lock, both microsecond-scale local reads/writes.
-	const base = currentBranch(baseTarget);
-	if (!base) {
+	const baseProbe = probeWorktreeBranch(baseTarget);
+	if (baseProbe.state === "unknown") {
+		throw new WorktreeError(
+			`cannot verify the branch of ${baseTarget}; refusing to create an isolated checkout without it (${baseProbe.detail})`,
+			`无法确认 ${baseTarget} 的分支状态，拒绝在未确认时创建隔离工作树（${baseProbe.detailZh}）`,
+		);
+	}
+	if (baseProbe.state === "unborn") {
+		throw new WorktreeError(
+			`the repository has no commit yet on ${baseProbe.branch}; commit first before creating an isolated checkout`,
+			`仓库在 ${baseProbe.branch} 上尚无提交：请先提交，再创建隔离工作树`,
+		);
+	}
+	if (baseProbe.state === "detached") {
 		throw new WorktreeError(
 			"detached HEAD: no branch to use as a baseline, cannot isolate",
 			"detached HEAD：没有分支可作基线，无法隔离",
 		);
 	}
+	const base = baseProbe.branch;
 	if (!input.allowDirty && isDirty(baseTarget)) {
 		const where = isNestedBase ? "the parent department worktree" : "the main directory";
 		const whereZh = isNestedBase ? "上级部门工作树" : "主目录";
@@ -1546,8 +1611,15 @@ export function createWorktree(input: {
 	if (existsSync(path) || existsSync(recordFile(path))) {
 		throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 	}
-	const start = git(baseTarget, ["rev-parse", "--verify", "HEAD"], false).stdout;
-	mkdirSync(dirname(path), { recursive: true });
+	const start = baseProbe.commit;
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+	} catch (error) {
+		throw new WorktreeError(
+			`cannot create the isolation directory ${dirname(path)} (${(error as Error).message}); check that the repository directory is writable`,
+			`无法创建隔离目录 ${dirname(path)}（${(error as Error).message}）；请检查仓库目录是否可写`,
+		);
+	}
 	if (!claimWorktree(path)) {
 		throw new WorktreeError(`worktree already awaiting review: ${path} (claim file: ${path}.claim)`, `已有待验收 worktree：${path}（占位文件：${path}.claim）`);
 	}
@@ -1847,12 +1919,33 @@ export function mergeWorktree(
 		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
 		return { ok: false, reason: reason.en, reasonZh: reason.zh, conflicting: pending.conflicting };
 	}
-	const active = currentBranch(targetDir);
-	if (active !== record.base) {
+	const activeProbe = probeWorktreeBranch(targetDir);
+	if (activeProbe.state === "unknown") {
 		return {
 			ok: false,
-			reason: `the baseline is ${record.base} but ${targetLabel} is on ${active ?? "detached HEAD"}; switch back to ${record.base} before merging.`,
-			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。`,
+			reason: `cannot verify the branch of ${targetLabel} (${activeProbe.detail}); refusing to merge into a baseline I cannot read.`,
+			reasonZh: `无法确认${targetLabelZh}的分支状态（${activeProbe.detailZh}），拒绝合并到无法读取的基线。`,
+		};
+	}
+	if (activeProbe.state === "unborn") {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} has no commit yet on ${activeProbe.branch}; commit first before merging.`,
+			reasonZh: `基线是 ${record.base}，但${targetLabelZh}在 ${activeProbe.branch} 上尚无提交；请先提交再合并。`,
+		};
+	}
+	if (activeProbe.state === "detached") {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} is on detached HEAD; switch back to ${record.base} before merging.`,
+			reasonZh: `基线是 ${record.base}，${targetLabelZh}已脱离分支（detached HEAD）；切回 ${record.base} 后再合并。`,
+		};
+	}
+	if (activeProbe.branch !== record.base) {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} is on ${activeProbe.branch}; switch back to ${record.base} before merging.`,
+			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${activeProbe.branch}；切回 ${record.base} 后再合并。`,
 		};
 	}
 	if (!options.allowDirtyMain) {
@@ -2477,7 +2570,7 @@ export function removeWorktree(
 }
 
 /** A Git probe that failed to answer (not a confirmed non-git state or absent branch); callers must surface it as a failed cleanup step, never as success. */
-export type WorktreeProbeScope = "repository" | "worktree-index";
+export type WorktreeProbeScope = "repository" | "worktree-index" | "worktree-artifacts";
 
 export interface WorktreeProbeFailure {
 	scope: WorktreeProbeScope;
@@ -2544,8 +2637,13 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 				try {
 					rmSync(join(indexDir, entry), { recursive: true, force: true });
 					pruned += 1;
-				} catch {
-					// Left to the caller's worktreeArtifacts re-check.
+				} catch (error) {
+					probeFailures.push({
+						scope: "worktree-artifacts",
+						subject: stem,
+						detail: `cannot remove stale worktree index ${join(indexDir, entry)} (${(error as Error).message})`,
+						detailZh: `无法删除陈旧工作树索引 ${join(indexDir, entry)}（${(error as Error).message}）`,
+					});
 				}
 			}
 		}
@@ -2563,8 +2661,13 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 					try {
 						rmSync(target, { force: true });
 						pruned += 1;
-					} catch {
-						// Left to the caller's worktreeArtifacts re-check.
+					} catch (error) {
+						probeFailures.push({
+							scope: "worktree-artifacts",
+							subject: entry,
+							detail: `cannot remove stale worktree artifact ${target} (${(error as Error).message})`,
+							detailZh: `无法删除陈旧工作树产物 ${target}（${(error as Error).message}）`,
+						});
 					}
 					continue;
 				}
@@ -2609,16 +2712,26 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 					try {
 						rmSync(seized, { recursive: true, force: true });
 						pruned += 1;
-					} catch {
-						// Left to the caller's re-check.
+					} catch (error) {
+						probeFailures.push({
+							scope: "worktree-artifacts",
+							subject: entry,
+							detail: `cannot remove stale worktree claim ${seized} (${(error as Error).message})`,
+							detailZh: `无法删除陈旧工作树占位 ${seized}（${(error as Error).message}）`,
+						});
 					}
 					continue;
 				}
 				try {
 					rmSync(target, { recursive: true, force: true });
 					pruned += 1;
-				} catch {
-						// Left to the caller's re-check.
+				} catch (error) {
+					probeFailures.push({
+						scope: "worktree-artifacts",
+						subject: entry,
+						detail: `cannot remove stale worktree directory ${target} (${(error as Error).message})`,
+						detailZh: `无法删除陈旧工作树目录 ${target}（${(error as Error).message}）`,
+					});
 				}
 			}
 		}

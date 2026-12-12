@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -396,6 +396,153 @@ it("worktree: a failed `git worktree list` probe is reported as a failed batch i
 	} finally {
 		restorePath();
 		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: an unknown repository probe refuses to decide isolation instead of silently falling back to the main directory", () => {
+	const dir = freshRepo("wt-needs-isolation-unknown");
+	const previousPath = process.env.PATH;
+	process.env.PATH = join(dir, ".empty-path");
+	mkdirSync(process.env.PATH, { recursive: true });
+	try {
+		let rejection: Error | undefined;
+		try {
+			wt.needsIsolation({ root: dir, hasWriter: true });
+		} catch (error) {
+			rejection = error as Error;
+		}
+		expect(rejection, "an unknown Git state must not silently answer 'not a git repository'").toBeDefined();
+		expect(rejection?.message, `the refusal must carry the probe detail: ${rejection?.message}`).toContain("cannot verify the Git state");
+		expect(rejection?.message, "an unknown probe must not be described as a non-repository").not.toContain("not a git repository");
+	} finally {
+		process.env.PATH = previousPath;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: an unverifiable branch probe refuses isolation instead of treating HEAD as usable", () => {
+	const dir = freshRepo("wt-needs-isolation-branch-unknown");
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "rev-parse" ] && [ "$2" = "--verify" ]');
+	try {
+		expect(() => wt.needsIsolation({ root: dir, hasWriter: true }), "a failed ref query must fail closed").toThrow(/cannot verify the branch/);
+	} finally {
+		restorePath();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("coordinator: an unborn repository lets a single writer create_task fall back to the main directory, while parallel writers are rejected", async () => {
+	const dir = freshRepo("wt-unborn-single-writer", false);
+	writeFileSync(join(dir, "README.md"), "hello\n");
+	expect(wt.git(dir, ["init", "-q", "-b", "main"]).ok, "the fixture should be a git repository without a commit").toBeTruthy();
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		const created = await runtime.createTask("w1", "single writer in an unborn repository");
+		expect(created.taskId, `create_task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
+		let single: ReturnType<ReturnType<typeof internals>["isolateFor"]> | undefined;
+		let rejection: Error | undefined;
+		try {
+			single = internals(runtime).isolateFor("t-unborn-solo", "w1");
+		} catch (error) {
+			rejection = error as Error;
+		}
+		expect(rejection, `a single writer must fall back after create_task, not throw: ${rejection?.message}`).toBeUndefined();
+		expect(single?.isolation, "single-writer work stays in the main directory even when the repository is unborn").toBe(false);
+		// Once another writer exists, the same repository cannot supply a baseline and must be rejected explicitly.
+		runtime.writers.set("t-unborn-other", "w2");
+		expect(() => internals(runtime).isolateFor("t-unborn-par", "w1"), "a parallel writer needs a real baseline").toThrow(/no commit yet/);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: an unborn branch is rejected before isolation with an explicit refusal, not a native git revision error", () => {
+	const dir = freshRepo("wt-unborn-branch");
+	expect(wt.git(dir, ["symbolic-ref", "HEAD", "refs/heads/ghost"]).ok, "the fixture should point HEAD at an unborn branch").toBeTruthy();
+	const probe = wt.probeWorktreeBranch(dir);
+	expect(probe.state, `HEAD naming a missing ref must be unborn: ${JSON.stringify(probe)}`).toBe("unborn");
+	expect(() => wt.needsIsolation({ root: dir, hasWriter: true }), "isolation must refuse an unborn baseline").toThrow(/no commit yet/);
+	let rejection: Error | undefined;
+	try {
+		wt.createWorktree({ root: dir, taskId: "t-unborn" });
+	} catch (error) {
+		rejection = error as Error;
+	}
+	expect(rejection, "creating a checkout from an unborn branch must be refused").toBeDefined();
+	expect(rejection?.message, `the refusal must name the unborn baseline: ${rejection?.message}`).toContain("no commit yet");
+	expect(rejection?.message, "the raw git revision error must not leak through").not.toContain("Needed a single revision");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+it("worktree: a failed artifact deletion is reported as a probe failure and the coordinator refuses to claim success", (ctx) => {
+	if (process.platform === "win32") ctx.skip("permission-based deletion failures are POSIX-only");
+	const dir = freshRepo("wt-artifact-rm-failure");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = stewardPaths(dir);
+	const indexDir = join(paths.root, "worktree-index");
+	mkdirSync(indexDir, { recursive: true });
+	const staleIndex = join(indexDir, "t-stale-rm.json");
+	writeFileSync(staleIndex, JSON.stringify({ taskId: "t-stale-rm", base: "main", createdAt: 0 }));
+	chmodSync(indexDir, 0o555);
+	try {
+		const direct = wt.pruneStaleWorktreeArtifactsDetailed(dir);
+		expect(direct.removed, "a failed rm must not be counted as removed").toBe(0);
+		expect(direct.probeFailures.length, `a failed rm must be surfaced: ${JSON.stringify(direct)}`).toBeGreaterThan(0);
+		expect(direct.probeFailures[0]?.scope, "the failure belongs to artifact deletion, not a branch probe").toBe("worktree-artifacts");
+		expect(direct.probeFailures[0]?.subject).toBe("t-stale-rm");
+		expect(direct.probeFailures[0]?.detail).toContain("cannot remove stale worktree index");
+		expect(existsSync(staleIndex), "the artifact still on disk must be kept").toBeTruthy();
+		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
+		expect(pruned.ok, "the coordinator must not report success while an artifact remains on disk").toBe(false);
+		expect(pruned.failed.join("\n"), "the coordinator must carry the artifact failure").toContain("cannot remove stale worktree index");
+		expect((pruned.failedZh ?? []).join("\n")).toContain("无法删除陈旧工作树索引");
+	} finally {
+		chmodSync(indexDir, 0o755);
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a detached merge target is reported as detached, not as an unverifiable branch", () => {
+	const dir = freshRepo("wt-merge-detached-wording");
+	const record = wt.createWorktree({ root: dir, taskId: "t-merge-detached", owner: "w1" });
+	const detached = wt.git(dir, ["checkout", "--detach"]);
+	if (!detached.ok) throw new Error(detached.stderr);
+	try {
+		const merged = wt.mergeWorktree(record);
+		expect(merged.ok, `a detached target must not merge: ${JSON.stringify(merged)}`).toBe(false);
+		expect(merged.reason, `a detached target must be named as such: ${merged.reason}`).toContain("detached HEAD");
+		expect(merged.reason, "a detached target is not a probe failure").not.toContain("cannot verify");
+		expect(merged.reasonZh).toContain("已脱离分支");
+		expect(merged.reasonZh).not.toContain("无法确认");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a failed isolation-directory mkdir is wrapped with an actionable error instead of a raw filesystem message", (ctx) => {
+	if (process.platform === "win32") ctx.skip("permission-based mkdir failures are POSIX-only");
+	const dir = freshRepo("wt-mkdir-failure");
+	const stateRoot = dirname(dirname(wt.worktreePath(dir, "t-mkdir")));
+	mkdirSync(stateRoot, { recursive: true });
+	chmodSync(stateRoot, 0o555);
+	try {
+		let rejection: Error | undefined;
+		try {
+			wt.createWorktree({ root: dir, taskId: "t-mkdir" });
+		} catch (error) {
+			rejection = error as Error;
+		}
+		expect(rejection, "an unwritable isolation directory must be refused").toBeDefined();
+		expect(rejection?.message, `the error must explain the isolation directory: ${rejection?.message}`).toContain("cannot create the isolation directory");
+		expect(rejection?.message, "the error must tell the caller what to check").toContain("check that the repository directory is writable");
+		expect(rejection?.message).toContain("EACCES");
+	} finally {
+		chmodSync(stateRoot, 0o755);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
