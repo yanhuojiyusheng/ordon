@@ -76,6 +76,19 @@ export function bossCloneEntries(manager?: { getHeader?: () => unknown; getEntri
  * Every entry carries the project directory and team name, and summary/detail/exception stacks all pass M13 redaction first;
  * a write failure only drops this one entry (returns undefined, never throws) and never interrupts recovery, replay or session shutdown.
  */
+/**
+ * Recovery-class `/steward team …` subcommands: the only ones reachable while the on-disk team state or project config is unreadable.
+ * Listing, switching, deleting and clearing are all team-level file operations, so an empty-roster runtime can still serve them.
+ */
+const RECOVERY_TEAM_ACTIONS = new Set(["list", "ls", "use", "switch", "delete", "rm", "remove", "clear", "wipe", "reset"]);
+
+export function isRecoveryTeamCommand(args: string): boolean {
+	const tokens = args.trim().split(/\s+/).filter(Boolean);
+	if (tokens[0] !== "team") return false;
+	// A bare `/steward team` is the listing.
+	return RECOVERY_TEAM_ACTIONS.has((tokens[1] ?? "list").toLowerCase());
+}
+
 export function logRuntimeWarning(
 	paths: Pick<StewardPaths, "projectRoot" | "teamName">,
 	message: string,
@@ -1566,37 +1579,65 @@ export default function (pi: ExtensionAPI) {
 				notify(ctx, help.text, help.level);
 				return;
 			}
-			const runtime = ensureRuntime(ctx);
+			let runtime: StewardRuntime;
+			let degradedError: Error | undefined;
+			try {
+				runtime = ensureRuntime(ctx);
+			} catch (error) {
+				// Recovery lane: only the recovery-class team subcommands survive an unreadable state (corrupt `team.json` or project config).
+				// They build an empty-roster runtime that reads neither file, which is the one path that can then delete/clear/switch the broken
+				// team. Every other command — and every tool, which calls `ensureRuntime` itself — still rethrows, so writes stay fail-closed.
+				if (!isRecoveryTeamCommand(args)) throw error;
+				degradedError = error as Error;
+				runtime = new StewardRuntime({
+					cwd: ctx.cwd,
+					teamName: resolveSessionTeam(ctx.cwd),
+					recovery: true,
+					// A recovery runtime never runs a turn, so there is nothing to deliver back to the boss.
+					deliverToBoss: () => false,
+				});
+				const notice = t(
+					`Team state is unreadable (${degradedError.message}): right now only /steward team list|use|delete|clear work. Fix or delete the broken team, then retry.`,
+					`团队状态无法读取（${degradedError.message}）：当前仅 /steward team list|use|delete|clear 可用。请修复或删除该团队后重试。`,
+				);
+				logRuntimeWarning(runtime.paths, notice);
+				notify(ctx, notice, "warning");
+			}
 			ui ??= createStewardUi(runtime);
-			await runStewardCommand(args, {
-				runtime,
-				ui,
-				ctx,
-				resetAll,
-				reviewPendingHire: () => reviewPendingHire(runtime, ctx),
-				onPause: cancelBossWait,
-				openView: (initialTab) => {
-					costController?.close();
-					const bossModel = bossModelOf(ctx);
-					viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
-					return ensureView().open(ctx, initialTab);
-				},
-				openCost: (tab) => {
-					viewController?.close();
-					return ensureCost().open(ctx, tab);
-				},
-				writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
-				onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
-				onConfigUpdated: ({ codemodeChanged }) => {
-					if (codemodeChanged) syncBossCodemode(Boolean(ui?.inMode) && runtime.config.codemode !== false);
-					ui?.refresh();
-				},
-				queueTaskStaffing: () => {
-					pendingTaskStaffing = true;
-				},
-				currentTeam: () => resolveSessionTeam(ctx.cwd),
-				switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
-			});
+			try {
+				await runStewardCommand(args, {
+					runtime,
+					ui,
+					ctx,
+					resetAll,
+					reviewPendingHire: () => reviewPendingHire(runtime, ctx),
+					onPause: cancelBossWait,
+					openView: (initialTab) => {
+						costController?.close();
+						const bossModel = bossModelOf(ctx);
+						viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
+						return ensureView().open(ctx, initialTab);
+					},
+					openCost: (tab) => {
+						viewController?.close();
+						return ensureCost().open(ctx, tab);
+					},
+					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
+					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
+					onConfigUpdated: ({ codemodeChanged }) => {
+						if (codemodeChanged) syncBossCodemode(Boolean(ui?.inMode) && runtime.config.codemode !== false);
+						ui?.refresh();
+					},
+					queueTaskStaffing: () => {
+						pendingTaskStaffing = true;
+					},
+					currentTeam: () => resolveSessionTeam(ctx.cwd),
+					switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
+				});
+			} finally {
+				// The recovery runtime is local (never registered as the session runtime): close its pool so a degraded command leaves nothing latched behind.
+				if (degradedError) await runtime.stopAndWait().catch(() => {});
+			}
 		},
 	});
 

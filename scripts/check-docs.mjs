@@ -1734,6 +1734,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/extension/reload-and-input.test.ts",
 		"test/extension/repo-map.test.ts",
 		"test/extension/steward-bilingual.test.ts",
+		"test/extension/team-recovery-degraded.test.ts",
 		"test/extension/steward-command-ux.test.ts",
 		"test/extension/worktree-commands.test.ts",
 		"test/extension/worktree-probe-reporting.test.ts",

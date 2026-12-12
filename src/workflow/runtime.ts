@@ -23,6 +23,7 @@ import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, memb
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
+	DEFAULT_CONFIG,
 	ZERO_COST,
 	ZERO_USAGE,
 	maxUsage,
@@ -233,6 +234,11 @@ export function sweepStaleBossOwnerBuffers(
  *  * - `delivery` ([runtime-delivery.ts](runtime-delivery.ts)): receipt routing, wait barriers, reports and manager delegation
  *  * - `tasks` ([runtime-tasks.ts](runtime-tasks.ts)): task ledger, dispatch, isolated rework, cancellation, finish and the execution pipeline
  */
+/** Empty roster placeholder for recovery mode: no members, no departments, nothing the recovery commands could accidentally write back. */
+function recoveryRoster(paths: StewardPaths): Team {
+	return { version: 1, createdAt: new Date().toISOString(), root: paths.projectRoot, departments: [], members: {} };
+}
+
 export class StewardRuntime {
 	readonly paths: StewardPaths;
 	/** /** The project root this runtime is bound to: switching directories requires a rebuild, otherwise writes land in the previous project's team. */
@@ -327,23 +333,30 @@ export class StewardRuntime {
 		this.options = options;
 		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd, options.teamName);
-		const loaded = loadConfigForHost(this.paths);
+		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
-		this.configNotice = loaded.globalError;
+		this.configNotice = options.recovery ? undefined : (loaded as { globalError?: GlobalConfigNotice }).globalError;
 		this.defaultModel = options.defaultModel;
 		// // A degraded directory layout (status/reports taken over by a regular file, etc.) is not fatal: each problem is handed to the foreground as a
 		// // warning, otherwise startup looks fine while features silently go missing. A callback that throws must also be isolated per item; it must never block construction.
-		for (const warning of ensureDirs(this.paths)) {
-			try {
-				this.options.onWarning?.(warning);
-			} catch {
-				// // A broken warning callback only drops this one notice; startup continues.
+		// Recovery mode never touches the broken team directory: it must not create the directory scaffolding or an empty `board.md`, so the state
+		// it cannot parse stays exactly as the user left it (and deleting/clearing then works on whatever is really there).
+		if (!options.recovery) {
+			for (const warning of ensureDirs(this.paths)) {
+				try {
+					this.options.onWarning?.(warning);
+				} catch {
+					// // A broken warning callback only drops this one notice; startup continues.
+				}
 			}
 		}
-		this.team = this.loadRoster();
+		// Recovery mode never reads the roster: a corrupt `team.json` is exactly the thing the recovery commands have to survive.
+		this.team = options.recovery ? recoveryRoster(this.paths) : this.loadRoster();
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
-		this.approval = reconcileApproval(this.paths, this.config);
+		// Recovery mode also skips `reconcileApproval`: its lock-protected body reloads `team.json` (approval.ts:144) and would rethrow TeamError for exactly
+		// the corrupt roster this lane exists to survive (a pending approval plus a broken roster used to make list/use/delete/clear unreachable).
+		this.approval = options.recovery ? undefined : reconcileApproval(this.paths, this.config);
 		this.approvalStatKey = fileStatKey(this.paths.approval);
 		this.pool = new RackPool({
 			cwd: options.cwd,

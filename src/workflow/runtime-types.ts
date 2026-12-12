@@ -189,6 +189,12 @@ export interface StewardRuntimeOptions {
 	getBossUsage?: () => { usage: MemberUsage; cost: number; model?: string } | undefined;
 	/** /** The model and thinking level the foreground boss currently uses: members without their own model/thinking config follow this value by default. */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
+	/**
+	 * Recovery mode: build with an empty roster and the default config instead of reading `team.json` / the project config.
+	 * Only the recovery-class `/steward team list|use|delete|clear` handler constructs such a runtime, precisely when the on-disk roster or
+	 * config is what broke; every other command and every tool still goes through `ensureRuntime`, which rethrows, so writes stay fail-closed.
+	 */
+	recovery?: boolean;
 }
 
 export function messageFrom(sender: string, text: string): string {

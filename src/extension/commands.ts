@@ -1193,13 +1193,19 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		const names = listTeamNames(ctx.cwd);
 		const lines = names.map((name) => {
 			const paths = stewardPaths(ctx.cwd, name);
-			const memberCount = existsSync(paths.team) ? Object.keys(loadTeam(paths).members).length : 0;
-			const paused = readTasks(paths).length;
 			const mark = name === current ? "*" : " ";
-			const pausedTag = paused > 0
-				? tr(lang, ` · ${paused} resumable`, ` · ${paused} 待恢复`)
-				: "";
-			return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
+			// One unreadable team must never hide the others: the broken entry is marked `!` with its reason and every other team keeps listing.
+			// This is the listing a user needs *before* they can delete/clear the bad team, so it must not throw on corrupt `team.json` or a corrupt task ledger.
+			try {
+				const memberCount = existsSync(paths.team) ? Object.keys(loadTeam(paths).members).length : 0;
+				const paused = readTasks(paths).length;
+				const pausedTag = paused > 0
+					? tr(lang, ` · ${paused} resumable`, ` · ${paused} 待恢复`)
+					: "";
+				return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
+			} catch (error) {
+				return `${mark} ${name}  (! ${tr(lang, "state unreadable", "状态无法读取")}: ${(error as Error).message})  logs: ${paths.logs}`;
+			}
 		});
 		notify(ctx,
 			[
