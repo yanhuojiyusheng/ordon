@@ -2787,6 +2787,9 @@ export class TaskController {
 		let warnings: string[] = [];
 		let bodyRollback: { path: string; previous: string | undefined } | undefined;
 		let oldBodyPath: string | undefined;
+		// The verdict above is computed from a lock-free snapshot: a concurrent hand-over (manager demoted, task moved to the new manager) can
+		// rewrite both the roster and the row before this lock is taken, and then the old identity would still edit a task it no longer owns.
+		let refusedMessage: string | undefined;
 		const restoreBody = (): void => {
 			if (!bodyRollback) return;
 			try {
@@ -2800,6 +2803,18 @@ export class TaskController {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
 				if (!rec) throw new Error(`Task ${cleanId} no longer exists`);
+				// Re-authorize against the live roster and the live row inside the same lock (first line of defence is the lock-free check above,
+				// this is the authoritative one): the assigner/role the snapshot authorized may already belong to a different manager.
+				const liveVerdict = authorize(this.host.reload(), {
+					from: actor,
+					action: "update_task",
+					assigner: rec.assigner,
+					assignerDepartment: rec.assignerDepartment,
+				});
+				if (!liveVerdict.ok) {
+					refusedMessage = liveVerdict.reason ?? "update_task refused";
+					throw new Error(refusedMessage);
+				}
 				prevState = rec.state;
 				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
 				nextText = merged.text;
@@ -2851,6 +2866,7 @@ export class TaskController {
 				},
 			});
 		} catch (error) {
+			if (refusedMessage) return { ok: false, status: "blocked", message: refusedMessage };
 			return { ok: false, status: "error", message: `Failed to update the task: ${(error as Error).message}` };
 		}
 

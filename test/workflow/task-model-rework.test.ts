@@ -336,15 +336,16 @@ it("pending_review member update_task: a rejected / never-returning / promptly c
 			}
 		});
 		const originalReload = rt.tasks.reloadAssignedTasks.bind(rt.tasks);
-		rt.tasks.reworkTask = async () => ({ ok: true, taskId: task.taskId, target: "w1", codename: "Ash", message: "rework recorded" });
-		let reloadCalls = 0;
-		rt.tasks.reloadAssignedTasks = () => {
-			// The direct updateTask entry chain does two "successful" re-reads first (host.reload + entry reload); only the post-rework terminal re-read is failed.
-			if (reloadCalls++ < 2) {
-				originalReload();
-				return;
-			}
-			throw new Error("test re-read failure: the ledger is temporarily unreadable");
+		// The re-read failure is keyed on "the simulated rework already happened", never on a call count: the update entry path re-reads the
+		// ledger several times (the in-lock roster refresh included), and how many times is not part of the behaviour under test.
+		let reworkDone = false;
+		rt.tasks.reworkTask = async () => {
+			reworkDone = true;
+			return { ok: true, taskId: task.taskId, target: "w1", codename: "Ash", message: "rework recorded" };
+		};
+		rt.tasks.reloadAssignedTasks = (force = false) => {
+			if (reworkDone) throw new Error("test re-read failure: the ledger is temporarily unreadable");
+			originalReload(force);
 		};
 		try {
 			const reloadFailed = await rt.updateTask("m_fix", task.taskId, { goal: "new contract after re-read failure" });
