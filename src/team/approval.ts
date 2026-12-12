@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, renameSync } from "node:fs";
 import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -117,14 +117,52 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	};
 }
 
-/** Read the approval request (missing or corrupt → undefined). */
-export function loadApproval(paths: StewardPaths): HireRequest | undefined {
+/** Read the approval request (missing or corrupt → undefined). A corrupt file is quarantined beside the original and reported; when no warning sink is supplied the notice still reaches stderr. */
+export function loadApproval(paths: StewardPaths, warnings?: string[]): HireRequest | undefined {
 	if (!existsSync(paths.approval)) return undefined;
+	let text: string;
 	try {
-		return parseApproval(JSON.parse(readFileSync(paths.approval, "utf8")));
-	} catch {
+		text = readFileSync(paths.approval, "utf8");
+	} catch (error) {
+		//  A file removed between the existence check and the read is simply absent, not corruption.
+		if ((error as { code?: string }).code === "ENOENT") return undefined;
+		reportUnreadableApproval(paths, error, warnings);
 		return undefined;
 	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		reportUnreadableApproval(paths, error, warnings);
+		return undefined;
+	}
+	return parseApproval(raw);
+}
+
+/** Move a corrupt approval file aside so its evidence survives, then report the event (never swallow it silently). */
+function reportUnreadableApproval(paths: StewardPaths, error: unknown, warnings?: string[]): void {
+	const reason = error instanceof Error ? error.message : String(error);
+	let quarantined: string | undefined;
+	let renameError: string | undefined;
+	try {
+		//  Only a regular file is renamed: a directory or special file in this place is an unrelated occupant and must stay put.
+		if (!lstatSync(paths.approval).isFile()) {
+			renameError = "not a regular file";
+		} else {
+			const stamp = Date.now();
+			let target = `${paths.approval}.corrupt-${stamp}`;
+			for (let suffix = 1; existsSync(target); suffix += 1) target = `${paths.approval}.corrupt-${stamp}-${suffix}`;
+			renameSync(paths.approval, target);
+			quarantined = target;
+		}
+	} catch (moveError) {
+		renameError = moveError instanceof Error ? moveError.message : String(moveError);
+	}
+	const message = quarantined
+		? `approval request unreadable; original kept at ${quarantined} (${reason})`
+		: `approval request unreadable (${reason}); original left at ${paths.approval}: cannot quarantine (${renameError})`;
+	if (warnings) warnings.push(message);
+	else console.warn(`[pi-steward] ${message}`);
 }
 
 /** Write the approval request (atomic write: readers never see half a JSON). */
@@ -134,12 +172,12 @@ export function saveApproval(paths: StewardPaths, request: HireRequest): string 
 }
 
 /** Repair the state where the roster was already committed but the approval is still pending. */
-export function reconcileApproval(paths: StewardPaths, config: StewardConfig): HireRequest | undefined {
-	const current = loadApproval(paths);
+export function reconcileApproval(paths: StewardPaths, config: StewardConfig, warnings?: string[]): HireRequest | undefined {
+	const current = loadApproval(paths, warnings);
 	if (current?.status !== "pending") return current;
 	try {
 		return withStateLock(paths, () => {
-			const request = loadApproval(paths);
+			const request = loadApproval(paths, warnings);
 			if (request?.status !== "pending") return request;
 			const team = loadTeam(paths);
 			const admitted = request.members.every((entry) => {
@@ -169,7 +207,7 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig): H
 			return approved;
 		});
 	} catch (error) {
-		if (error instanceof ProjectBusyError) return loadApproval(paths);
+		if (error instanceof ProjectBusyError) return loadApproval(paths, warnings);
 		throw error;
 	}
 }
