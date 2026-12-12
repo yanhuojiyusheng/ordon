@@ -1,9 +1,35 @@
 import { expect, it } from "vitest";
 import {
+	checkWorktreeToolCall,
 	containsGitStashCommand,
 	containsWorktreeDepInstallCommand,
 	containsWorktreeNodeModulesSymlinkCommand,
 } from "../../src/rack/worktree-guard.ts";
+
+it("worktree guard: option values and optional flags can both be variables", () => {
+	for (const command of [
+		"git -C $PWD stash",
+		"pnpm --dir $PWD install",
+		"pnpm --dir ${PWD} install",
+		"env -C $PWD git $FLAGS -C $DIR stash",
+		'git -C "$PWD" stash',
+		"ln -s -t $DIR /repo/node_modules",
+		"git -C $EMPTY . stash",
+		"git -C $(pwd) stash",
+	]) {
+		expect(checkWorktreeToolCall({ toolName: "bash", input: { command } }, "/repo", { isolated: true })?.block, command).toBe(true);
+	}
+	expect(containsGitStashCommand("git -C $PWD status")).toBe(false);
+	expect(containsGitStashCommand('git -C "" status stash')).toBe(false);
+});
+
+it("worktree guard: inspect command substitutions nested inside parameter expansions", () => {
+	for (const command of ['echo "${hint:-$(git stash)}"', "echo ${x:-${y:-`pnpm install`}}", 'echo "${x:-$(echo "}"; git stash)}"']) {
+		expect(checkWorktreeToolCall({ toolName: "bash", input: { command } }, "/repo", { isolated: true })?.block, command).toBe(true);
+	}
+	expect(containsGitStashCommand("echo '${hint:-$(git stash)}'")).toBe(false);
+	expect(containsGitStashCommand('echo "${hint:-git stash}"')).toBe(false);
+});
 
 it("worktree guard tokenizer: ANSI-C quoting can no longer split `git stash` fragments", () => {
 	const blocked = [

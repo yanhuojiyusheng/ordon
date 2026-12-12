@@ -151,7 +151,7 @@ const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice
  * swallowing the real command name (`time -a git stash` would be misread as running `stash`).
  */
 const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
-	env: new Set(["-u", "--unset", "-C", "--chdir"]),
+	env: new Set(["-u", "--unset", "-C", "--chdir", "-a", "--argv0"]),
 	command: new Set<string>(),
 	builtin: new Set<string>(),
 	time: new Set<string>(),
@@ -350,6 +350,7 @@ function splitShellSegments(command: string): SplitResult {
 	let current = "";
 	let quote = 0; // 0 = outside, 1 = single quote, 2 = double quote
 	let atWordStart = true;
+	const parameterQuotes: number[] = [];
 
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i]!;
@@ -361,23 +362,17 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// `${…}` expansion: shell does not split braces/`;` inside it, so keep it in the segment and let the tokenizer drop it.
+		// Keep parameter expansions in the same word while scanning their executable substitutions.
 		if (ch === "$" && next === "{") {
-			let braces = 1;
-			let j = i + 2;
-			while (j < command.length && braces > 0) {
-				const c = command[j]!;
-				if (c === "\\" && j + 1 < command.length) {
-					j += 2;
-					continue;
-				}
-				if (c === "{") braces++;
-				else if (c === "}") braces--;
-				j++;
-			}
-			current += command.slice(i, j);
-			i = j - 1;
+			parameterQuotes.push(quote);
+			current += "${";
+			i++;
 			atWordStart = false;
+			continue;
+		}
+		if (parameterQuotes.length && ch === "}") {
+			quote = parameterQuotes.pop()!;
+			current += ch;
 			continue;
 		}
 
@@ -397,7 +392,7 @@ function splitShellSegments(command: string): SplitResult {
 				j++;
 			}
 			if (inner.trim()) substitutions.push(inner);
-			current += " ";
+			current += "${_}"; // Preserve the substitution as an unknown word for option parsing.
 			i = j;
 			atWordStart = false;
 			continue;
@@ -439,7 +434,7 @@ function splitShellSegments(command: string): SplitResult {
 				j++;
 			}
 			if (inner.trim()) substitutions.push(inner);
-			current += " ";
+			current += "${_}"; // Preserve the substitution as an unknown word for option parsing.
 			i = j;
 			atWordStart = false;
 			continue;
@@ -473,6 +468,11 @@ function splitShellSegments(command: string): SplitResult {
 			quote = 2;
 			current += ch;
 			atWordStart = false;
+			continue;
+		}
+
+		if (parameterQuotes.length) {
+			current += ch;
 			continue;
 		}
 
@@ -531,11 +531,21 @@ function variableReferenceEnd(text: string, start: number): number {
 }
 
 /** Split one command segment into words by shell quoting and escaping (stripping the outer quotes, merging adjacent fragments). */
-function tokenizeSegment(segment: string): string[] {
+function tokenizeSegment(segment: string): string[][] {
 	const tokens: string[] = [];
+	const folded: string[] = [];
 	let cur = "";
 	let hasToken = false;
+	let unquotedExpansion = false;
 	let quote = 0;
+
+	const finishWord = () => {
+		if (hasToken || unquotedExpansion) tokens.push(cur);
+		if (hasToken) folded.push(cur);
+		cur = "";
+		hasToken = false;
+		unquotedExpansion = false;
+	};
 
 	for (let i = 0; i < segment.length; i++) {
 		const ch = segment[i]!;
@@ -547,22 +557,9 @@ function tokenizeSegment(segment: string): string[] {
 			continue;
 		}
 		if (quote === 2) {
-			// `${…}` still expands inside double quotes; remove it while staying in quote state so `"${x}stash"` folds to `stash`.
-			if (ch === "$" && next === "{") {
-				const end = braceExpansionEnd(segment, i);
-				if (end >= 0) {
-					// Only an already-started word keeps its token: a bare `${…}` at a word boundary must not create an empty
-					// token that shifts the command head (`git ${X} stash` must still tokenize as `git` + `stash`).
-					if (cur !== "") hasToken = true;
-					i = end;
-					continue;
-				}
-			}
-			// Bare `$NAME` expands inside double quotes too; fold it to nothing like `${NAME}`, keeping the word boundary.
 			if (ch === "$") {
-				const end = variableReferenceEnd(segment, i);
+				const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 				if (end >= 0) {
-					if (cur !== "") hasToken = true;
 					i = end;
 					continue;
 				}
@@ -592,23 +589,12 @@ function tokenizeSegment(segment: string): string[] {
 			i++;
 			continue;
 		}
-		// Parameter/command expansions cannot be statically evaluated; drop the expansion segment so `st${x}ash` folds to
-		// `stash`. This is intentionally conservative: text that merely *looks* like a protected command also stays blocked.
-		if (ch === "$" && next === "{") {
-			const end = braceExpansionEnd(segment, i);
-			if (end >= 0) {
-				// Drop the expansion without changing the word boundary: `x${Y}z` stays one token, a bare `${X}` adds none.
-				if (cur !== "") hasToken = true;
-				i = end;
-				continue;
-			}
-		}
-		// Bare `$NAME` / `$9` / `$?` references cannot be statically evaluated either; fold them to nothing so `pnpm $FLAGS
-		// install` and `git $X stash` read as their protected form (`${NAME}` handling above does the same).
+		// Fold fragments (st${x}ash), retaining a standalone expansion as an empty word.
+		// Value-taking options consume the slot. At command and flag positions it may disappear.
 		if (ch === "$") {
-			const end = variableReferenceEnd(segment, i);
+			const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 			if (end >= 0) {
-				if (cur !== "") hasToken = true;
+				unquotedExpansion = true;
 				i = end;
 				continue;
 			}
@@ -646,27 +632,25 @@ function tokenizeSegment(segment: string): string[] {
 			continue;
 		}
 		if (/\s/.test(ch)) {
-			if (hasToken) {
-				tokens.push(cur);
-				cur = "";
-				hasToken = false;
-			}
+			finishWord();
 			continue;
 		}
 		cur += ch;
 		hasToken = true;
 	}
-	if (hasToken) tokens.push(cur);
-	return tokens;
+	finishWord();
+	// An unquoted expansion can disappear altogether, shifting the next word into an option's value slot.
+	return tokens.length === folded.length ? [tokens] : [tokens, folded];
 }
 
 /** Env options that consume the following token as their value (so the value must not be mistaken for the command head). */
-const ENV_OPTS_WITH_VALUE = new Set(["-u", "--unset", "-C", "--chdir", "-a", "--argv0"]);
+const ENV_OPTS_WITH_VALUE = WRAPPER_OPTS_WITH_VALUE.env!;
 
 /** Returns the payload of `env -S/--split-string <payload>` (also `--split-string=<payload>`) starting at the `env` token. */
 function envSplitStringPayload(tokens: string[], envIdx: number): string | undefined {
 	for (let j = envIdx + 1; j < tokens.length; j++) {
 		const tok = tokens[j]!;
+		if (!tok) continue;
 		if (tok === "-S" || tok === "--split-string") return tokens[j + 1];
 		if (tok.startsWith("--split-string=")) return tok.slice("--split-string=".length);
 		if (tok.startsWith("-S") && tok.length > 2) return tok.slice(2);
@@ -693,7 +677,7 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
 		// Skip leading environment-variable assignments (e.g. `GIT_PAGER=cat git stash`).
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
 			idx++;
 			continue;
 		}
@@ -713,7 +697,7 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 					idx++;
 					break;
 				}
-				if (opt.startsWith("-")) {
+				if (!opt || opt.startsWith("-")) {
 					idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
 					continue;
 				}
@@ -747,8 +731,7 @@ function inspectShellCommand(
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
-	for (const seg of segments) {
-		const tokens = tokenizeSegment(seg);
+	for (const tokens of segments.flatMap(tokenizeSegment)) {
 		if (tokens.length === 0) continue;
 		// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
 		// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
@@ -783,6 +766,10 @@ function firstPositionalSubcommand(rest: string[], optsWithValue: Set<string>): 
 	let i = 0;
 	while (i < rest.length) {
 		const arg = rest[i]!;
+		if (!arg) {
+			i++;
+			continue;
+		}
 		if (arg === "--") return { flags };
 		if (!arg.startsWith("-")) return { sub: arg, flags };
 		flags.push(arg);

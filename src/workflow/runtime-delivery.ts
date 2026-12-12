@@ -2,13 +2,14 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
+import { RackNotSentError } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
-import { departmentOfVacated, loadHandover } from "./handover.js";
+import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
@@ -117,26 +118,41 @@ export class DeliveryController {
 		const followUps = this.host.followUpBatcher.flush(owner);
 		if (!steers && !followUps) return;
 		const items = [...(steers?.items ?? []), ...(followUps?.items ?? [])];
-		const payload = mergeFollowUpTexts(items);
 		const recipient = this.host.reload().members[owner];
 		const department = recipient?.department ?? items[0]?.department;
-		const toHandover = () => {
-			for (const entry of items) {
-				this.host.queueHandover(entry.department ?? department, {
-					kind: entry.kind ?? "receipt",
-					from: entry.from ?? "?",
-					to: owner,
-					taskId: entry.taskId,
-					text: entry.text,
-				});
-			}
-		};
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			toHandover();
+			this.handoverFollowUps(owner, items, department);
 			return;
 		}
-		void this.host.pool.insert(owner, payload, undefined, "steer").catch(() => {
-			this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, items[0]?.taskId);
+		this.insertFollowUps(owner, items, "steer", department);
+	}
+
+	private handoverFollowUps(owner: string, items: readonly QueuedFollowUp[], department?: string): void {
+		for (const entry of items) {
+			const dept = entry.department ?? department;
+			const item = { kind: entry.kind ?? "receipt", from: entry.from ?? "?", to: owner, taskId: entry.taskId, text: entry.text };
+			if (this.host.closing || this.host.stopped) {
+				// A pending startup can fail after shutdown has already drained the buffers. Persist without waking anyone.
+				if (!dept) continue;
+				try {
+					pushHandover(this.host.paths, dept, item);
+				} catch (error) {
+					this.host.onWarning(`failed to save unsent receipt for ${owner}: ${String(error)}`);
+				}
+			} else {
+				this.host.queueHandover(dept, item);
+			}
+		}
+	}
+
+	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
+		void this.host.pool.insert(owner, mergeFollowUpTexts(items), undefined, mode).catch((error: unknown) => {
+			if (error instanceof RackNotSentError) {
+				this.handoverFollowUps(owner, items, department);
+				return;
+			}
+			const ids = items.flatMap((entry) => entry.taskId ? [entry.taskId] : []);
+			this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
 		});
 	}
 
@@ -232,29 +248,15 @@ export class DeliveryController {
 		}
 		const recipient = this.host.reload().members[owner];
 		const department = item.department || recipient?.department;
-		const toHandover = (items: readonly QueuedFollowUp[]) => {
-			for (const entry of items) {
-				this.host.queueHandover(entry.department ?? department, {
-					kind: entry.kind ?? "receipt",
-					from: entry.from ?? "?",
-					to: owner,
-					taskId: entry.taskId,
-					text: entry.text,
-				});
-			}
-		};
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			toHandover([item]);
+			this.handoverFollowUps(owner, [item], department);
 			return;
 		}
 		const isRunning = this.host.tracker.get(owner)?.state === "running";
 		if (isRunning) {
 			const outcome = this.host.followUpBatcher.enqueue(owner, item);
 			if (outcome.action === "steer") {
-				void this.host.pool.insert(owner, outcome.text, undefined, "steer").catch(() => {
-					// The `steer` payload may already have landed (a reject does not guarantee non-delivery), and writing it again to the handover book would replay it twice after restart. Warn only.
-					this.noteUndelivered("manager follow-up", owner, item.taskId);
-				});
+				this.insertFollowUps(owner, outcome.items, "steer", department);
 			}
 			return;
 		}
@@ -264,11 +266,7 @@ export class DeliveryController {
 			return;
 		}
 		const existing = this.host.followUpBatcher.flush(owner);
-		const payload = existing ? `${existing.text}\n\n---\n\n${item.text}` : item.text;
-		void this.host.pool.insert(owner, payload, undefined, "followUp").catch(() => {
-			// Same as above: leave only one diagnosable warning, do not write a duplicate handover.
-			this.noteUndelivered("manager follow-up", owner, item.taskId);
-		});
+		this.insertFollowUps(owner, [...(existing?.items ?? []), item], "followUp", department);
 	}
 
 	flushSteers(owner: string): boolean {
@@ -314,27 +312,11 @@ export class DeliveryController {
 		if (!flushed) return false;
 		const recipient = this.host.reload().members[owner];
 		const department = recipient?.department ?? flushed.items[0]?.department;
-		const toHandover = () => {
-			for (const entry of flushed.items) {
-				this.host.queueHandover(entry.department ?? department, {
-					kind: entry.kind ?? "receipt",
-					from: entry.from ?? "?",
-					to: owner,
-					taskId: entry.taskId,
-					text: entry.text,
-				});
-			}
-		};
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			toHandover();
+			this.handoverFollowUps(owner, flushed.items, department);
 			return false;
 		}
-		// A reject does not mean "not delivered": the member session may have landed the payload already and only the pipe broke, so writing the same
-		// receipts back into the handover book (`toHandover`) delivers them a second time once a backfill or restart replay runs. Same rule as every
-		// other insert site in this file: leave one diagnosable warning (`noteUndelivered`) instead of a duplicate copy.
-		void this.host.pool.insert(owner, flushed.text, undefined, "followUp").catch(() => {
-			this.noteUndelivered(flushed.items.length > 1 ? "aggregated receipt" : "receipt", owner, flushed.items[0]?.taskId);
-		});
+		this.insertFollowUps(owner, flushed.items, "followUp", department);
 		return true;
 	}
 
@@ -514,14 +496,7 @@ export class DeliveryController {
 		}
 	}
 
-	/**
-	 * Sole handling for a rejected delivery promise: leave one diagnosable warning and **do not write a second copy into the handover book**.
-	 *
-	 * A reject from `pool.insert` does not guarantee "not delivered" (the session may have received it and only the receipt timed out or the pipe broke). The old
-	 * `insert(...).catch(() => queueHandover(...))` left the same receipt in the handover book as well, so a manager backfill or restart replay delivered it a second
-	 * time. Whether it landed cannot be told from the reject, so this neither claims "delivered" nor creates a duplicate: it leaves one warning naming the recipient
-	 * and the task, with the actual session message and the ledger as the source of truth.
-	 */
+	/** After dispatch a lost acknowledgement can mean the session already accepted the message. Never replay blindly. */
 	private noteUndelivered(what: string, route: string, taskId?: string): void {
 		this.host.onWarning(
 			`${what} not confirmed delivered to ${route}${taskId ? ` (task ${taskId})` : ""}: insert threw (it may have landed or not been delivered); not written to the handover book a second time.`,
@@ -538,7 +513,7 @@ export class DeliveryController {
 		const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
 		if (route === "boss") this.host.planState.pushStall(text);
 		// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
-		// before announcing "receipt out"; a delivery exception leaves only one diagnosable warning (`noteUndelivered`) and no duplicate handover.
+		// before announcing "receipt out". An ambiguous delivery failure only warns to prevent duplicate handover.
 		const delivered = this.routeReceipt(route, messageFrom("steward", text), {
 			from: "steward",
 			taskId: status.taskId,
@@ -653,24 +628,7 @@ export class DeliveryController {
 						return "delivered";
 					}
 					const existing = this.host.followUpBatcher.flush(effectiveRoute);
-					const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
-					const fallbackItems = existing
-						? [
-								...existing.items.map((entry) => ({
-									kind: (entry.kind ?? "receipt") as "report" | "receipt",
-									from: entry.from ?? "?",
-									to: effectiveRoute,
-									taskId: entry.taskId,
-									text: entry.text,
-									department: entry.department ?? department,
-								})),
-								{ ...item, department },
-							]
-						: [{ ...item, department }];
-					void this.host.pool.insert(effectiveRoute, payload, undefined, "steer").catch(() => {
-						// The same aggregated payload may already have landed: queueing it again in the handover book means a second delivery after restart. Warn only.
-						this.noteUndelivered(fallbackItems.length > 1 ? "aggregated receipt" : "receipt", effectiveRoute, meta.taskId);
-					});
+					this.insertFollowUps(effectiveRoute, [...(existing?.items ?? []), item], "steer", department ?? recipient.department);
 					return "delivered";
 				}
 				this.deliverSuperiorFollowUp(effectiveRoute, {

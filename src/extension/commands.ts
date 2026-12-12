@@ -561,7 +561,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	if (action === "dissolve") {
 		// `dissolve` is model-side only: it retires an empty-shell department. The CLI keeps `suspend` for
 		// putting a whole department on temporary leave; never silently map this word onto that other action.
-		notify(ctx, 
+		notify(ctx,
 			tr(
 				lang,
 				"The CLI has no `dept dissolve`: to put a whole live department on temporary leave use /steward dept suspend <dept> [note] (30-minute recall; a department with no members is permanently dissolved instead). Empty-shell dissolution is also available model-side: the boss/manager `dept({ action: \"dissolve\" })` tool retires a department that has no members and no sub-departments.",
@@ -571,7 +571,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		);
 		return;
 	}
-	notify(ctx, 
+	notify(ctx,
 		tr(
 			lang,
 			`Unknown subcommand: dept ${action} (use new / move / lead / suspend, or no argument for the list)`,
@@ -610,7 +610,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 	if (!target) {
 		const list = runtime.recalls();
 		if (list.length === 0) {
-			notify(ctx, 
+			notify(ctx,
 				tr(
 					lang,
 					"No members to recall (the away window is 30 minutes; expired ones have already left)",
@@ -621,7 +621,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 			return;
 		}
 		const now = Date.now();
-		notify(ctx, 
+		notify(ctx,
 			list
 				.map((entry) => {
 					const left = Math.max(0, Math.round((entry.deadline - now) / 60000));
@@ -649,7 +649,7 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	const lang = langOf(deps);
 	if (want !== "auto" && want !== "steer" && want !== "queue") {
 		const bad = want ? tr(lang, `"${want}" is not a valid mode; `, `「${want}」不是合法模式；`) : "";
-		notify(ctx, 
+		notify(ctx,
 			tr(
 				lang,
 				`${bad}current delivery mode: ${runtime.config.bossDelivery} (usage: /steward delivery auto|steer|queue)`,
@@ -696,7 +696,7 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 		});
 	} catch (error) {
 		// Lock contention that outlived the wait (e.g. a long config patch in another session): report it, never write unlocked.
-		notify(ctx, 
+		notify(ctx,
 			tr(lang, `Failed to write the delivery mode: ${(error as Error).message}`, `回执方式写入失败：${(error as Error).message}`),
 			"error",
 		);
@@ -707,7 +707,7 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 		return;
 	}
 	(runtime.config as { bossDelivery: string }).bossDelivery = want;
-	notify(ctx, 
+	notify(ctx,
 		want === "auto"
 			? tr(lang, "Delivery set to auto: normal completions queue into a summary; failures and blockers are injected immediately", "回执改成 auto：正常完工排队汇总，失败与阻塞告警立刻插入")
 			: want === "steer"
@@ -834,7 +834,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 
 	if (rest.length > 0) {
 		const lang = currentLang();
-		notify(ctx, 
+		notify(ctx,
 			lang === "zh"
 				? "用法：/steward settings（交互面板）| /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]"
 				: "Usage: /steward settings (interactive) | /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]",
@@ -887,7 +887,7 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 	const lang = langOf(deps);
 	const extra = rest.filter((arg) => arg !== "tmp" && arg !== "--tmp");
 	if (extra.length > 0) {
-		notify(ctx, 
+		notify(ctx,
 			tr(
 				lang,
 				"/steward clear only cleans the project temp directory .pi/steward/tmp/ (no team data is touched); to wipe a team use /steward team clear [name] [--force]",
@@ -906,7 +906,7 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 	const errNote = result.errors > 0
 		? tr(lang, ` (${result.errors} item(s) failed to clean)`, `（另有 ${result.errors} 项清理失败）`)
 		: "";
-	notify(ctx, 
+	notify(ctx,
 		tr(
 			lang,
 			`Cleaned temp directory ${tmpDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
@@ -955,7 +955,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		if (force) return false;
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
 		if (!artifacts.length) return false;
-		notify(ctx, 
+		notify(ctx,
 			tr(
 				lang,
 				`Isolated worktrees awaiting review (${artifacts.length} total):\n${previewArtifacts(artifacts)}\n\nInspect them with /steward worktree list, drop them in bulk with /steward worktree drop --all, or force-clean them together with ${clearCmdHint}.`,
@@ -1010,7 +1010,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
 				const dropped = runtime.discardAllWorktrees({ force: true });
 				if (!dropped.ok) {
-					notify(ctx, 
+					notify(ctx,
 						tr(lang, `Cleanup failed: ${dropped.message}`, `清理失败：${dropped.messageZh ?? dropped.message}`),
 						"error",
 					);
@@ -1024,7 +1024,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 			deps.writePlanEntry?.({ task: undefined, bossPlan: null });
-			notify(ctx, 
+			notify(ctx,
 				removed.length > 0 || branchNote
 					? tr(
 						lang,
@@ -1051,7 +1051,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			for (const record of records) {
 				const rm = removeWorktree(record, { force: true, teamName });
 				if (!rm.ok) {
-					notify(ctx, 
+					notify(ctx,
 						tr(
 							lang,
 							`Cleanup failed: could not remove isolated worktree ${record.taskId} (${rm.reason ?? "unknown error"})`,
@@ -1071,7 +1071,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		const { removed } = wipeStewardState(ctx.cwd, teamName);
 		const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 		const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
-		notify(ctx, 
+		notify(ctx,
 			removed.length > 0 || branchNote
 				? tr(
 					lang,
@@ -1155,7 +1155,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				: "";
 			return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
 		});
-		notify(ctx, 
+		notify(ctx,
 			[
 				...lines,
 				"",
@@ -1194,7 +1194,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		if (stay) {
-			notify(ctx, 
+			notify(ctx,
 				tr(
 					lang,
 					`Created team "${createdName}" (logs: ${createdPaths.logs}); still on "${current}"`,
@@ -1206,7 +1206,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		if (deps.switchTeam) {
 			const res = await deps.switchTeam(createdName);
-			notify(ctx, 
+			notify(ctx,
 				res.ok
 					? tr(lang, `Created team "${createdName}"; ${res.message}`, `已创建团队「${createdName}」；${res.message}`)
 					: tr(lang, `Created team "${createdName}" but the switch failed: ${res.message}`, `已创建团队「${createdName}」，但切换失败：${res.message}`),
@@ -1215,7 +1215,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		writeActiveTeam(ctx.cwd, createdName);
-		notify(ctx, 
+		notify(ctx,
 			tr(lang, `Created and switched to team "${createdName}" (logs: ${createdPaths.logs})`, `已创建并切换到团队「${createdName}」（日志目录：${createdPaths.logs}）`),
 			"info",
 		);
@@ -1236,7 +1236,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		if (!teamExists(ctx.cwd, target)) {
-			notify(ctx, 
+			notify(ctx,
 			tr(lang, `Team "${target}" does not exist; create it with /steward team create ${target}`, `团队「${target}」不存在，可先用 /steward team create ${target} 创建`),
 			"warning",
 		);
@@ -1264,7 +1264,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		try {
 			target = assertNamedTeam(rawName);
 		} catch (error) {
-			notify(ctx, 
+			notify(ctx,
 				tr(
 					lang,
 					`${(error as Error).message} (to wipe default use /steward team clear default)`,
@@ -1280,7 +1280,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		const artifacts = worktreeArtifacts(ctx.cwd, target);
 		if (!force && artifacts.length > 0) {
-			notify(ctx, 
+			notify(ctx,
 				tr(
 					lang,
 					`Team "${target}" has ${artifacts.length} isolated worktree item(s) awaiting review; switch to that team to settle them first, or add --force.`,
@@ -1325,7 +1325,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				if (force && artifacts.length > 0) {
 					const dropped = runtime.discardAllWorktrees({ force: true });
 					if (!dropped.ok) {
-						notify(ctx, 
+						notify(ctx,
 							tr(
 								lang,
 								`Failed to force-clean isolated worktrees: ${dropped.message}`,
@@ -1341,7 +1341,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				for (const record of records) {
 					const removed = removeWorktree(record, { force: true, teamName: target });
 					if (!removed.ok) {
-						notify(ctx, 
+						notify(ctx,
 							tr(
 								lang,
 								`Failed to force-clean isolated worktree ${record.taskId}: ${removed.reason ?? "unknown error"}`,
@@ -1358,7 +1358,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			deleteTeamState(ctx.cwd, target);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, target, { force });
 			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
-			notify(ctx, 
+			notify(ctx,
 				target === current
 					? tr(lang, `Deleted team "${target}"${branchNote}; switched back to "${DEFAULT_TEAM}"`, `已删除团队「${target}」${branchNote}，当前已切回「${DEFAULT_TEAM}」`)
 					: tr(lang, `Deleted team "${target}"${branchNote}`, `已删除团队「${target}」${branchNote}`),
@@ -1581,7 +1581,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
-		notify(ctx, 
+		notify(ctx,
 			records.length === 0
 				? tr(
 					lang,
@@ -1647,7 +1647,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		return;
 	}
 	if (!taskId) {
-		notify(ctx, 
+		notify(ctx,
 			action === "merge"
 				? tr(
 					lang,
@@ -1729,7 +1729,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "warning");
 		return;
 	}
-	notify(ctx, 
+	notify(ctx,
 		tr(lang, `Unknown subcommand: worktree ${action}`, `不认识的子命令：worktree ${action}`),
 		"warning",
 	);
@@ -1745,7 +1745,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		const current = runtime.focus;
 		const who = sanitizeCellText(rows.find((row) => row.name === current)?.codename ?? current ?? "boss");
 		const body = renderRoster(rows, current, runtime.departmentLines?.(), lang);
-		notify(ctx, 
+		notify(ctx,
 			[
 				tr(lang, `Talking to: ${who}`, `对话对象：${who}`),
 				...body,
@@ -1764,7 +1764,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		const exact = want.startsWith("name:");
 		const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
 		if (!selected) {
-			notify(ctx, 
+			notify(ctx,
 				exact
 					? tr(lang, `No such member: ${sanitizeCellText(want.slice(5))}`, `没有这个成员：${sanitizeCellText(want.slice(5))}`)
 					: tr(lang, `No member with number ${want}; run /steward status to see the current numbers.`, `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`),
@@ -1780,7 +1780,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		return;
 	}
 	ui.refresh();
-	notify(ctx, 
+	notify(ctx,
 		result.who === "boss"
 			? tr(lang, "Back to boss: your input now goes straight to the boss", "回到 boss：之后输入直接给老板")
 			: tr(

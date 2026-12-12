@@ -1,4 +1,6 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
+import { bossCloneEntries } from "../../src/extension/steward.ts";
 import { extractCloneKnowledge } from "../../src/workflow/clone-seed.ts";
 
 type Entry = Record<string, unknown>;
@@ -42,6 +44,22 @@ function toolResult(id: string, parentId: string, callId: string, text: string, 
 		message: { role: "toolResult", toolCallId: `c-${callId}`, content: [{ type: "text", text }], isError },
 	};
 }
+
+it("clone-seed/paths: the boss adapter joins Pi's separate header and entries before invalidating reads", () => {
+	const entries = [
+		toolCall("e1", null, "read", { path: "/repo/src/a.ts" }),
+		toolResult("e2", "e1", "e1", "STALE_BOSS_READ"),
+		toolCall("e3", "e2", "edit", { path: "src/a.ts" }),
+		toolResult("e4", "e3", "e3", "edited ok"),
+	];
+	const manager = SessionManager.inMemory("/repo");
+	for (const entry of entries) manager.appendMessage(entry.message as Parameters<SessionManager["appendMessage"]>[0]);
+	expect(extractCloneKnowledge(manager.getEntries(), meta).readCount).toBe(1);
+	const knowledge = extractCloneKnowledge(bossCloneEntries(manager), meta);
+	expect(knowledge.readCount).toBe(0);
+	expect(knowledge.seedText).not.toContain("STALE_BOSS_READ");
+	expect(bossCloneEntries({ getEntries: () => entries })).toEqual(entries);
+});
 
 it("clone-seed/paths: an absolute read and a repository-relative write of the same file pair up", () => {
 	const entries: Entry[] = [

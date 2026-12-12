@@ -134,7 +134,7 @@ const METRICS_LOCK_RETRY_BUDGET_MS = 500;
 const METRICS_LOCK_RETRY_INTERVAL_MS = 5;
 /** Lower bound for the retry interval: `Atomics.wait(..., 0)` spins and burns CPU on the lock. */
 const METRICS_LOCK_MIN_RETRY_INTERVAL_MS = 1;
-/** How long a read waits for the metrics lock before degrading to the unlocked (best-effort) read: a status/cost refresh must never stall on a busy writer. */
+/** Keep cost refreshes responsive during compaction. */
 const METRICS_READ_LOCK_TIMEOUT_MS = 100;
 
 /** Aggregated stand-in for every folded row of one task (the rollup keeps no per-round detail). */
@@ -613,19 +613,23 @@ function metricRecordKey(r: TaskMetricRecord): string {
 	].join("\0");
 }
 
-/** Read recorded task metrics (merging the legacy location `.pi/steward/metrics.jsonl` automatically); a missing file returns empty, a corrupt JSON line is skipped, and non-ENOENT read errors throw. */
-export function readTaskMetrics(paths: Pick<StewardPaths, "root" | "logs" | "metrics" | "locks">): TaskMetricRecord[] {
-	// The detail file and the rollup are one logical ledger, but compaction publishes them in two renames (trim, then rollup).
-	// Reading them without the metrics lock can therefore observe "old rollup + already-trimmed detail" and lose the rows folded
-	// in between, so the pair is read under the very lock the writers use. A busy lock (a writer is folding right now) degrades to
-	// `readTaskMetricsUnlocked` instead of stalling the caller: that fallback is worth exactly the old lock-free read, so the worst
-	// case is no regression, and the common case is a torn-pair-free snapshot.
+type MetricPaths = Pick<StewardPaths, "root" | "logs" | "metrics" | "locks">;
+
+// Keep the last complete view only for the lifetime of its runtime's paths. Never expose its records to callers.
+const lastMetricSnapshot = new WeakMap<MetricPaths, TaskMetricRecord[]>();
+
+/** Compaction publishes detail and rollup separately. On contention reuse a complete view or let the caller retry a cold read. */
+export function readTaskMetrics(paths: MetricPaths): TaskMetricRecord[] {
+	let records: TaskMetricRecord[];
 	try {
-		return withPathLock(paths, METRICS_LOCK_FILE, () => readTaskMetricsUnlocked(paths), { timeoutMs: METRICS_READ_LOCK_TIMEOUT_MS });
+		records = withPathLock(paths, METRICS_LOCK_FILE, () => readTaskMetricsUnlocked(paths), { timeoutMs: METRICS_READ_LOCK_TIMEOUT_MS });
+		lastMetricSnapshot.set(paths, records);
 	} catch (error) {
-		if (!(error instanceof ProjectBusyError)) throw error;
-		return readTaskMetricsUnlocked(paths);
+		const previous = lastMetricSnapshot.get(paths);
+		if (!(error instanceof ProjectBusyError) || !previous) throw error;
+		records = previous;
 	}
+	return records.map(cloneMetricRecord);
 }
 
 /** Merge the rollup, the legacy file and the current detail file (see `readTaskMetrics`, which guards it with the metrics lock). */
@@ -635,7 +639,7 @@ function readTaskMetricsUnlocked(paths: Pick<StewardPaths, "root" | "logs" | "me
 	// Folded rows are the oldest rows by construction: they lead the merge, so the newest detail row still wins the task status.
 	const foldedRecords = rollupRows(paths);
 	const currentRecords = readMetricFile(paths.metrics);
-	// The only isolation exit: everything is delivered as a fresh copy, so objects inside cache entries never reach the caller.
+	// Keep references private until readTaskMetrics copies the completed snapshot.
 	// Merge semantics and order are unchanged (folded/legacy first, concatenated only when non-empty); push one by one avoids the argument limit.
 	const merged = [...(foldedRecords.length > 0 ? [foldedRecords] : []), ...(legacyRecords.length > 0 ? [legacyRecords] : []), currentRecords];
 	const out: TaskMetricRecord[] = [];
@@ -645,7 +649,7 @@ function readTaskMetricsUnlocked(paths: Pick<StewardPaths, "root" | "logs" | "me
 			const key = metricRecordKey(r);
 			if (seen.has(key)) continue;
 			seen.add(key);
-			out.push(cloneMetricRecord(r));
+			out.push(r);
 		}
 	}
 	return out;

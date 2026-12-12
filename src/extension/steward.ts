@@ -63,6 +63,13 @@ import { sanitizeCellText } from "../tui/view/canvas.js";
 
 export const VERSION = "0.5.0";
 
+/** Pi returns the session cwd in a separate header. Clone extraction expects the JSONL order. */
+export function bossCloneEntries(manager?: { getHeader?: () => unknown; getEntries?: () => readonly unknown[] }): readonly unknown[] {
+	const header = manager?.getHeader?.();
+	const entries = manager?.getEntries?.() ?? [];
+	return header ? [header, ...entries] : entries;
+}
+
 /**
  * Runtime warning persistence: reuses the global crash log's `appendCrashLog` (with its 2 MiB rotation, short-lock mutex and exception isolation,
  * view/clear it with `/steward logs`; `PI_STEWARD_CRASH_LOG` can change the path or be set to `none` to turn it off).
@@ -513,7 +520,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
 			// (it used to call setTask(undefined) first, so one attach and the title was gone).
 			ui.attach();
-			notify(ctx, 
+			notify(ctx,
 				t(
 					`steward: ${runtime.members().length} member(s) online; your input goes straight to boss`,
 					`steward: ${runtime.members().length} 名成员在线；输入直接给 boss`,
@@ -528,7 +535,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
 				ui.attach();
-				notify(ctx, 
+				notify(ctx,
 					t(
 						`steward: ${runtime.members().length} member(s) online; usage /steward <task>`,
 						`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`,
@@ -689,7 +696,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "logs": {
 			if (rest[0] === "clear") {
 				const cleared = clearCrashLog();
-				notify(ctx, 
+				notify(ctx,
 					cleared ? t(`Crash log cleared: ${cleared}`, `已清空崩溃日志：${cleared}`) : t("No crash log to clear", "当前没有崩溃日志可清空"),
 					"info",
 				);
@@ -699,7 +706,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const maxLines = Number.isFinite(parsedLines) && parsedLines > 0 ? Math.min(parsedLines, 500) : 60;
 			const tail = readCrashLogTail(maxLines);
 			if (!tail.path) {
-				notify(ctx, 
+				notify(ctx,
 					t("Global crash log disabled (PI_STEWARD_CRASH_LOG=none)", "全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）"),
 					"warning",
 				);
@@ -709,7 +716,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t(`No crash log yet (path: ${tail.path})`, `暂无崩溃日志（路径：${tail.path}）`), "info");
 				return;
 			}
-			notify(ctx, 
+			notify(ctx,
 				t(
 					`Crash log (${tail.path}, last ${maxLines} line(s)):\n${tail.text}`,
 					`崩溃日志（${tail.path}，最近 ${maxLines} 行）：\n${tail.text}`,
@@ -751,7 +758,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "compact": {
 			const target = rest[0]?.trim();
 			if (!target) {
-				notify(ctx, 
+				notify(ctx,
 					t(
 						"Usage: /steward compact <name|codename|all> [compaction instructions]",
 						"用法：/steward compact <成员名|代号|all> [压缩说明]",
@@ -773,7 +780,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// Unknown switches must not be dropped silently: `fire --force` would look like "forced departure" took effect when only an ordinary leave happened.
 			const flags = rest.filter((tok) => tok.startsWith("--"));
 			if (flags.length > 0) {
-				notify(ctx, 
+				notify(ctx,
 					t(
 						`fire does not accept flags ${flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
 						`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
@@ -1187,7 +1194,7 @@ export default function (pi: ExtensionAPI) {
 					logRuntimeWarning(warnPaths, message);
 					if (lastCtx?.hasUI) notify(lastCtx, message, "warning");
 				},
-				getBossSessionEntries: () => (lastCtx ?? ctx).sessionManager?.getEntries?.() ?? [],
+				getBossSessionEntries: () => bossCloneEntries((lastCtx ?? ctx).sessionManager),
 				getBossSessionFile: () => (lastCtx ?? ctx).sessionManager?.getSessionFile?.(),
 				getBossUsage: () => {
 					const synced = resolveBossUsage();

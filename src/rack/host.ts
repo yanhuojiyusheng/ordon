@@ -416,6 +416,14 @@ export function rackSpawnEnv(
 	};
 }
 
+/** The request failed before dispatch. Only this failure is safe to replay without a delivery id. */
+export class RackNotSentError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "RackNotSentError";
+	}
+}
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -1165,7 +1173,7 @@ export class RackProcess {
 		try {
 			this.ensure();
 		} catch (error) {
-			return Promise.reject(error);
+			return Promise.reject(new RackNotSentError(error));
 		}
 		return this.dispatch(cmd, timeoutMs, timeoutLabel);
 	}
@@ -1173,7 +1181,7 @@ export class RackProcess {
 	private dispatch(cmd: Record<string, unknown>, timeoutMs: number, timeoutLabel?: string): Promise<Record<string, unknown>> {
 		const child = this.child;
 		const stdin = child?.stdin;
-		if (!child || !stdin) return Promise.reject(new Error(`rack ${this.name} is not running`));
+		if (!child || !stdin) return Promise.reject(new RackNotSentError(`rack ${this.name} is not running`));
 		const id = `c${++this.seq}`;
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
 		// label prefers the caller-provided entry name (a timeout receipt must show which step timed out), falling back to cmd.type.
@@ -2132,8 +2140,13 @@ export class RackPool implements Host {
 			permit = new AbortController();
 			this.promptPermits.set(name, permit);
 		}
-		const rack = await this.ensureMember(name, permit.signal);
-		permit.signal.throwIfAborted();
+		let rack: RackProcess;
+		try {
+			rack = await this.ensureMember(name, permit.signal);
+			permit.signal.throwIfAborted();
+		} catch (error) {
+			throw new RackNotSentError(error);
+		}
 		// The three contracts must not be mixed up: handover waits for the write-to-disk receipt (long wait, 900s, the same order as the insertAndWait default);
 		// insert waits only for delivery confirmation (a short 60s budget); an ordinary prompt replies with the body only after the whole turn, so it must keep the model-result budget.
 		const delivery = Boolean(streaming);

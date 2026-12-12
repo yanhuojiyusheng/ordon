@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { metricsRollupFile, readTaskMetrics, summarizeTaskMetrics } from "../../src/workflow/metrics.ts";
+import { acquireProjectLock, ProjectBusyError } from "../../src/project/lock.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ROLES } from "../../src/team/types.ts";
 
@@ -87,6 +88,32 @@ it("metrics detail: an unknown role in metrics.jsonl is normalized to worker, so
 		expect(rows.map((row) => row.role)).toEqual(["worker"]);
 		const summary = summarizeTaskMetrics(rows);
 		expect(summary.byRole.map((row) => row.role)).toEqual(["worker"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("metrics read: a busy compactor exposes only the last complete snapshot for this team", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-busy-"));
+	try {
+		const paths = stewardPaths(dir);
+		writeRollup(paths, "worker");
+		writeFileSync(paths.metrics, `${JSON.stringify({ version: 1, taskId: "t-detail", member: "w1", usage: USAGE })}\n`);
+		const first = readTaskMetrics(paths);
+		expect(first.map((row) => row.taskId)).toEqual(["t-phantom", "t-detail"]);
+		first[0]!.usage.total = 0;
+		const release = acquireProjectLock(join(paths.locks, "metrics.sqlite"), "exclusive");
+		try {
+			// The writer trimmed the detail file and has yet to publish the corresponding rollup.
+			writeFileSync(paths.metrics, "");
+			const snapshot = readTaskMetrics(paths);
+			expect(snapshot.map((row) => row.taskId)).toEqual(["t-phantom", "t-detail"]);
+			expect(snapshot[0]!.usage.total).toBe(1_625);
+			expect(() => readTaskMetrics(stewardPaths(dir))).toThrow(ProjectBusyError);
+		} finally {
+			release();
+		}
+		expect(readTaskMetrics(paths).map((row) => row.taskId)).toEqual(["t-phantom"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

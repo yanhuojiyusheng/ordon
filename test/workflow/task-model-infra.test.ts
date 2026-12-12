@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import type { FollowUpBatcher } from "../../src/workflow/followup-batch.ts";
 import type { Member } from "../../src/team/types.ts";
 import type { MemberRpcPayload } from "../../src/rack/rack-protocol.ts";
 import { buildSampleTeam, deferred, rtOf, withStubModelAgentDir, type TestRuntime } from "./_task-model-fixture.ts";
@@ -292,9 +293,47 @@ it("task-model/f7-stuck-route: the stuck reminder delivers before emit, and an e
 	}
 });
 
-// P2: `flushFollowUps`'s non-boss branch handed a rejected insert straight back to the handover book (`catch(toHandover)`). A reject only says "the
-// promise failed", not "the member never saw it", so the same receipts were delivered again on a handover backfill / restart replay - exactly the
-// duplicate `noteUndelivered` (:520) exists to prevent (routeReceipt, flushManagerIdleSteers and deliverSuperiorFollowUp already follow that rule).
+it("task-model/flush-followups: a failed member startup preserves every unsent receipt in order", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-flush-startup-"));
+	const { paths } = buildSampleTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "startup", deliverToBoss: () => {} });
+	try {
+		runtime.pool.ensureMember = async () => { throw new Error("member startup failed"); };
+		const { followUpBatcher } = runtime as unknown as { followUpBatcher: FollowUpBatcher };
+		for (const taskId of ["t-one", "t-two"]) {
+			followUpBatcher.enqueue("m_fix", { text: taskId, taskId, from: "w1", kind: "receipt" });
+		}
+		expect(runtime.flushFollowUps("m_fix")).toBe(true);
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(handoverModule.readHandover(paths, "fix").map((item) => item.taskId)).toEqual(["t-one", "t-two"]);
+		expect(runtime.flushFollowUps("m_fix")).toBe(false);
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("task-model/flush-followups: shutdown during startup saves an unsent receipt without waking anyone", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-flush-shutdown-"));
+	const { paths } = buildSampleTeam(dir);
+	const sent: string[] = [];
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "shutdown", deliverToBoss: (text) => { sent.push(text); } });
+	try {
+		const startup = deferred<never>();
+		runtime.pool.ensureMember = () => startup.promise;
+		const { followUpBatcher } = runtime as unknown as { followUpBatcher: FollowUpBatcher };
+		followUpBatcher.enqueue("m_fix", { text: "pending", taskId: "t-stop", from: "w1", kind: "receipt" });
+		expect(runtime.flushFollowUps("m_fix")).toBe(true);
+		runtime.stop();
+		startup.reject(new Error("stopped"));
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(handoverModule.readHandover(paths, "fix").map((item) => item.taskId)).toEqual(["t-stop"]);
+		expect(sent).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("task-model/flush-followups-reject: a rejected follow-up insert leaves one warning and no handover copy (no second delivery after restart)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-flush-fu-"));
 	try {
@@ -313,7 +352,8 @@ it("task-model/flush-followups-reject: a rejected follow-up insert leaves one wa
 			followUpBatcher: { enqueue(owner: string, item: { text: string; kind?: string; from?: string; taskId?: string }): unknown };
 		}).followUpBatcher;
 		batcher.enqueue("w1", { text: "a report that must not be persisted twice", kind: "report", from: "w1", taskId: "t-double" });
-		// "The session landed, then the pipe broke": insert records and throws - the premise of the old duplicate handover copy.
+		batcher.enqueue("w1", { text: "second report", kind: "report", from: "w1", taskId: "t-second" });
+		// The session accepted the batch before the pipe broke.
 		runtime.pool.insert = async (name, text) => {
 			landed.push({ name, text });
 			throw new Error("rack pipe broken after land");
@@ -322,7 +362,7 @@ it("task-model/flush-followups-reject: a rejected follow-up insert leaves one wa
 		for (let i = 0; i < 8; i += 1) await Promise.resolve();
 		const handover = handoverModule.readHandover(paths, "fix");
 		expect(landed.length === 1 && landed[0]?.name === "w1" && landed[0]?.text.includes("must not be persisted twice"), `the follow-up should be attempted once: ${JSON.stringify(landed)}`).toBeTruthy();
-		expect(warnings.some((m) => m.includes("not confirmed delivered to w1") && m.includes("t-double")), `a rejected insert must leave one diagnosable warning: ${JSON.stringify(warnings)}`).toBeTruthy();
+		expect(warnings.some((m) => m.includes("not confirmed delivered to w1") && m.includes("t-double") && m.includes("t-second")), `a rejected insert must leave one diagnosable warning: ${JSON.stringify(warnings)}`).toBeTruthy();
 		expect(handover.length, `a rejected insert must not add a handover copy (restart replay would deliver it twice): ${JSON.stringify(handover)}`).toBe(0);
 		// The buffer was really consumed by the flush (a failure must not keep a phantom copy behind that the next turn delivers again).
 		expect((runtime as unknown as { followUpBatcher: { has(owner: string): boolean } }).followUpBatcher.has("w1"), "the flushed buffer must be empty").toBe(false);
