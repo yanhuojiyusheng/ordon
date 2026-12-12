@@ -1054,7 +1054,7 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
-		const result = await this.host.reworkTask(actor.name, event.taskId, event.text);
+		const result = await this.host.reworkTask(actor.name, event.taskId, event.text, undefined, actor.generation);
 		return {
 			ok: result.ok,
 			text: result.message,
@@ -1090,6 +1090,7 @@ export class DeliveryController {
 			const result = await this.host.finishTask(actor.name, ids[0]!, {
 				outcome: event.outcome,
 				summary: event.summary,
+				actorGeneration: actor.generation,
 			});
 			return {
 				ok: result.ok,
@@ -1110,6 +1111,7 @@ export class DeliveryController {
 		const batch = await this.host.finishTasks(actor.name, ids, {
 			outcome: event.outcome,
 			summary: event.summary,
+			actorGeneration: actor.generation,
 		});
 		return {
 			ok: batch.ok,
@@ -1143,7 +1145,7 @@ export class DeliveryController {
 			...(event.context !== undefined ? { context: event.context } : {}),
 			...(event.boundaries !== undefined ? { boundaries: event.boundaries } : {}),
 			...(event.verify !== undefined ? { verify: event.verify } : {}),
-		});
+		}, actor.generation);
 		const warnBlock = result.ok && result.warnings?.length
 			? `\n[NOTE · file boundary overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
@@ -1527,7 +1529,10 @@ export class DeliveryController {
 		event: DelegateEvent,
 		options?: { fromRpc?: boolean },
 	): Promise<MemberRpcReply & { stale?: boolean }> {
-		const manager = this.host.team.members[actor.name];
+		// One roster read for the whole delegate: authorization, target lookup and the ledger write must all see the same generation (a same-name
+		// rehire between two reads would let the old session dispatch on behalf of a member that no longer exists).
+		const team = this.host.reload();
+		const manager = team.members[actor.name];
 		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
@@ -1571,9 +1576,9 @@ export class DeliveryController {
 			};
 		}
 		if (event.fire?.length) {
-			const targets = event.fire.map((name) => locate(this.host.team, name));
+			const targets = event.fire.map((name) => locate(team, name));
 			for (const name of event.fire) {
-				const verdict = authorize(this.host.team, { from: actor.name, action: "fire", target: name });
+				const verdict = authorize(team, { from: actor.name, action: "fire", target: name });
 				if (!verdict.ok) {
 					return { ok: false, text: verdict.reason ?? "fire refused" };
 				}
@@ -1582,8 +1587,8 @@ export class DeliveryController {
 			return { ok: result.ok, text: result.message };
 		}
 
-		const verdict = authorize(this.host.team, { from: actor.name, action: "create_task", target: event.target });
-		const target = verdict.ok ? locate(this.host.team, event.target) : undefined;
+		const verdict = authorize(team, { from: actor.name, action: "create_task", target: event.target });
+		const target = verdict.ok ? locate(team, event.target) : undefined;
 		if (!target) {
 			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
@@ -1603,7 +1608,7 @@ export class DeliveryController {
 			}
 			: undefined;
 		const goal = event.goal ?? event.task;
-		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief);
+		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask

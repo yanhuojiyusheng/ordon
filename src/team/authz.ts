@@ -59,6 +59,24 @@ export interface Verdict {
 	reason?: string;
 }
 
+/**
+ * Session-generation check for a caller that writes the ledger: a foreground passes the generation it spawned the member session with, and the check must
+ * run against the **team read inside this turn's lock** (`host.reload()` returns a fresh object), because a same-name rehire between the out-of-lock
+ * entry check and the lock replaces the member with a new generation while the old session keeps issuing orders.
+ * `generation` is optional: internal call sites that never carry a session (stop/reset/cleanup, and the boss foreground itself) keep their old behavior.
+ */
+export function verifyActorGeneration(team: Team, from: string, generation?: number): Verdict {
+	if (generation === undefined) return { ok: true };
+	// `boss` is the foreground principal itself (there is no roster row for it), so it is never generation-checked.
+	if (from === "boss") return { ok: true };
+	const live = team.members[from];
+	if (!live) return { ok: false, reason: `Refused: ${from} is no longer on the roster` };
+	if ((live.generation ?? 1) !== generation) {
+		return { ok: false, reason: `Refused: the session of ${from} belongs to a previous generation; refresh the roster and retry` };
+	}
+	return { ok: true };
+}
+
 /** Find a person: by name first, then by codename (models like to address people by codename). */
 export function locate(team: Team, who: string): Member | undefined {
 	return locateMember(team, who);

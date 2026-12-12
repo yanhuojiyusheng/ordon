@@ -139,7 +139,7 @@ const INPUT_LOCK_TIMEOUT_MS = 100;
  *  * first request, still executing, absorb the second. It only merges in-flight calls and never caches a completed same-shape request: a
  *  * same-shape call arriving after completion still runs as a genuinely new request.
  */
-function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
+function memberRpcShapeKey(member: string, generation: number, request: MemberRpcPayload): string {
 	const canonical = (value: unknown, depth: number): unknown => {
 		if (depth > 3 || value === null || typeof value !== "object") return value;
 		if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
@@ -151,7 +151,8 @@ function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
 		}
 		return out;
 	};
-	return `${member}\u0000${JSON.stringify(canonical(request, 0))}`;
+	// The key carries the sender's generation: after a same-name rehire the old session's in-flight shape must not absorb (nor reply for) the new member's call.
+	return `${member}#${generation}\u0000${JSON.stringify(canonical(request, 0))}`;
 }
 
 /**
@@ -475,12 +476,12 @@ export class StewardRuntime {
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
 			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
 			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
-			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
-			updateTask: (actor, taskId, patch) => rt.updateTask(actor, taskId, patch),
+			createTask: (target, text, assigner, source, brief, actorGeneration) => rt.createTask(target, text, assigner, source, brief, actorGeneration),
+			updateTask: (actor, taskId, patch, actorGeneration) => rt.updateTask(actor, taskId, patch, actorGeneration),
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
-			reworkTask: (from, taskId, text, signal) => rt.reworkTask(from, taskId, text, signal),
+			reworkTask: (from, taskId, text, signal, actorGeneration) => rt.reworkTask(from, taskId, text, signal, actorGeneration),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
 			pendingApproval: () => rt.pendingApproval(),
@@ -2339,8 +2340,9 @@ export class StewardRuntime {
 		// // Redelivery dedup does exactly two things: replay a completed reply for the same requestId; merge a retry with a new id but the same shape into the still-running first call.
 		// // A late reply frame is still handed back to the caller normally: nothing is swallowed here, and the generation/permission check order is unchanged.
 		const requestId = typeof request.requestId === "string" ? request.requestId : "";
-		const shape = memberRpcShapeKey(member, request);
-		const replyKey = `${member}\u0000${requestId}`;
+		const generation = sender.generation ?? 1;
+		const shape = memberRpcShapeKey(member, generation, request);
+		const replyKey = `${member}#${generation}\u0000${requestId}`;
 		if (requestId) {
 			const cached = this.memberRpcReplies.get(replyKey);
 			if (cached && cached.shape === shape) return cached.reply;
@@ -2392,6 +2394,7 @@ export class StewardRuntime {
 		assigner?: string,
 		source?: "user",
 		brief?: TaskBrief,
+		actorGeneration?: number,
 	): Promise<TalkResult> {
 		// // Check emptiness on the original body first, then compose the contract: `formatTaskBrief()` already produces non-empty text as soon as one contract field exists,
 		// // so a blank body would only be judged at `insert()` and effectively be "revived" by the contract into a ticket. Emptiness is judged by **visible characters**:
@@ -2414,6 +2417,7 @@ export class StewardRuntime {
 			...(brief?.isolate ? { isolate: true } : {}),
 			...(brief?.readOnly ? { readOnly: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
+			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
 	}
 
@@ -2433,14 +2437,20 @@ export class StewardRuntime {
 		return this.tasks.sendTalk(from, targetRaw, text, taskId, signal);
 	}
 
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult> {
-		return this.tasks.reworkTask(from, taskId, text, signal);
+	reworkTask(
+		from: string,
+		taskId: string,
+		text: string,
+		signal?: AbortSignal,
+		actorGeneration?: number,
+	): Promise<ReworkTaskResult> {
+		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration);
 	}
 
 	finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
 	}
@@ -2448,7 +2458,7 @@ export class StewardRuntime {
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number } = {},
 	): Promise<BatchFinishTaskResult> {
 		return this.tasks.finishTasks(actor, taskIds, options);
 	}
@@ -2457,8 +2467,9 @@ export class StewardRuntime {
 		actor: string,
 		taskId: string,
 		patch: TaskPatchInput,
+		actorGeneration?: number,
 	): Promise<UpdateTaskResult> {
-		return this.tasks.updateTask(actor, taskId, patch).then((result) => {
+		return this.tasks.updateTask(actor, taskId, patch, actorGeneration).then((result) => {
 			// // A boss contract change may carry a direct write to disk: refresh the skeleton from the latest worktree once it succeeds.
 			if (result.ok && actor === "boss") {
 				try {
@@ -2505,6 +2516,7 @@ export class StewardRuntime {
 			readOnly?: boolean;
 			files?: string[];
 			brief?: TaskBrief;
+			actorGeneration?: number;
 		} = {},
 	): Promise<TalkResult> {
 		return this.tasks.insert(target, text, opts);

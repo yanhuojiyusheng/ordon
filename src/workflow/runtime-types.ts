@@ -351,21 +351,22 @@ export interface RuntimeHost {
 		department: string,
 		options?: { actor?: string },
 	): Promise<{ ok: boolean; message: string; department?: string }>;
-	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
-	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
+	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief, actorGeneration?: number): Promise<TalkResult>;
+	/** `actorGeneration` is the caller session generation: the ledger write re-checks it against the roster read inside the lock (same-name rehire). */
+	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
+	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal, actorGeneration?: number): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number },
 	): Promise<FinishTaskResult>;
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		opts?: { outcome?: "done" | "cancelled"; summary?: string },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number },
 	): Promise<BatchFinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
