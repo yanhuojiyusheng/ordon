@@ -27,10 +27,11 @@ const parameters = Type.Object({
 	),
 });
 
+/** `messageZh` rides along only for the card (a zh UI shows the Chinese refusal); the model-facing content text stays English. */
 type FinishTaskDetails =
 	| { status: "finished"; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string }
-	| { status: "batch"; taskIds: string[]; outcome: "done" | "cancelled"; succeeded: number; failed: number }
-	| { status: "error"; ok: false };
+	| { status: "batch"; taskIds: string[]; outcome: "done" | "cancelled"; succeeded: number; failed: number; messageZh?: string }
+	| { status: "error"; ok: false; messageZh?: string };
 
 function collectFinishTaskIds(taskId?: string, taskIds?: readonly string[]): string[] {
 	const out: string[] = [];
@@ -78,7 +79,7 @@ export function createFinishTaskTool(
 					if (!result.ok) {
 						return {
 							content: [{ type: "text", text: result.message }],
-							details: { ok: false, status: "error" },
+							details: { ok: false, status: "error", ...(result.messageZh ? { messageZh: result.messageZh } : {}) },
 							isError: true,
 						};
 					}
@@ -123,6 +124,7 @@ export function createFinishTaskTool(
 						outcome,
 						succeeded: batch.succeeded,
 						failed: batch.failed,
+						...(batch.messageZh ? { messageZh: batch.messageZh } : {}),
 					},
 					...(batch.ok ? {} : { isError: true }),
 				};
@@ -164,7 +166,10 @@ export function createFinishTaskTool(
 				);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			// A refusal that carries a Chinese original is rendered in the UI language: the model-facing content text above stays English.
+			const messageZh = details && "messageZh" in details ? details.messageZh : undefined;
+			const shown = result.isError ? pickLang(cardLang(), { en: text, zh: messageZh ?? text }) : text;
+			return new Text(result.isError ? theme.fg("error", shown) : shown, outputPad, 0);
 		},
 	};
 }

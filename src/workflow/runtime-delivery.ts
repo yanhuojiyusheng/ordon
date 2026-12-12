@@ -33,7 +33,7 @@ import {
 import { planCounts } from "./task-plan.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
+import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
@@ -1054,7 +1054,7 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
-		const result = await this.host.reworkTask(actor.name, event.taskId, event.text);
+		const result = await this.host.reworkTask(actor.name, event.taskId, event.text, undefined, actor.generation);
 		return {
 			ok: result.ok,
 			text: result.message,
@@ -1090,6 +1090,7 @@ export class DeliveryController {
 			const result = await this.host.finishTask(actor.name, ids[0]!, {
 				outcome: event.outcome,
 				summary: event.summary,
+				actorGeneration: actor.generation,
 			});
 			return {
 				ok: result.ok,
@@ -1110,6 +1111,7 @@ export class DeliveryController {
 		const batch = await this.host.finishTasks(actor.name, ids, {
 			outcome: event.outcome,
 			summary: event.summary,
+			actorGeneration: actor.generation,
 		});
 		return {
 			ok: batch.ok,
@@ -1143,7 +1145,7 @@ export class DeliveryController {
 			...(event.context !== undefined ? { context: event.context } : {}),
 			...(event.boundaries !== undefined ? { boundaries: event.boundaries } : {}),
 			...(event.verify !== undefined ? { verify: event.verify } : {}),
-		});
+		}, actor.generation);
 		const warnBlock = result.ok && result.warnings?.length
 			? `\n[NOTE · file boundary overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
@@ -1267,16 +1269,11 @@ export class DeliveryController {
 						if (this.host.stopped || this.host.closing) return;
 						// Fire-and-forget keeps the RPC reply off the child's idle wait, but the outcome must not disappear: a timed-out cwd switch is exactly the
 						// case where the member keeps a ghost shared lock on the new department worktree, so surface it instead of silently dropping the promise.
-						void this.host
-							.bindMemberWorktree(actor.name, ensured.record)
-							.then((warn) => {
-								if (warn) this.host.onWarning(`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${warn}`);
-							})
-							.catch((error: Error) => {
-								this.host.onWarning(
-									`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${error.message}. Run worktree({ action: "init" }) again to retry the switch and release any stale hold.`,
-								);
-							});
+						void this.bindDeferredHome(actor, ensured.record, dept).catch((error: Error) => {
+							this.host.onWarning(
+								`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${error.message}. Run worktree({ action: "init" }) again to retry the switch and release any stale hold.`,
+							);
+						});
 					});
 				}
 				const note = alreadyBound
@@ -1419,6 +1416,43 @@ export class DeliveryController {
 		return { ok: dropped.ok, text: modelText(dropped) };
 	}
 
+	/**
+	 * Apply a deferred `worktree init` residency only if the reply window did not restructure the member away.
+	 *
+	 * The `setImmediate` gap can span an org change (`appointManager` demoting the starter while the new manager takes the department). A stale
+	 * record must not outlive that: bind only when the same generation is still the incumbent manager of that very department main branch, otherwise
+	 * the latest roster's own rebind/residency owns the binding (the old checkout is released by `reconcileHomeBinding`).
+	 */
+	private async bindDeferredHome(actor: MemberIdentity, record: WorktreeRecord, dept: string): Promise<void> {
+		if (!this.deferredHomeCurrent(actor, record, dept)) return;
+		// The coordinator resets an older binding before switching in; an org change landing inside that await is exactly the stale window,
+		// so carry the same check across the boundary and let it re-verify before taking the new lock.
+		const guarded = { ...record, stillCurrent: (): boolean => this.deferredHomeCurrent(actor, record, dept) };
+		const warn = await this.host.bindMemberWorktree(actor.name, guarded);
+		if (warn) this.host.onWarning(`${actor.name} could not switch into the department worktree (${record.path}): ${warn}`);
+	}
+
+	/** Whether the deferred reply is still the incumbent manager of that very department main branch (fresh disk snapshot, never a stale snapshot). */
+	private deferredHomeCurrent(actor: MemberIdentity, record: WorktreeRecord, dept: string): boolean {
+		// A disk read failure keeps only an in-memory snapshot that may already be outdated: skip rather than bind on an unverified position.
+		try {
+			this.host.reload();
+		} catch {
+			return false;
+		}
+		const latest = this.host.team.members[actor.name];
+		const home = this.host.homeWorktreeOf(actor.name);
+		return Boolean(
+			latest &&
+				latest.name !== "boss" &&
+				(latest.generation ?? 1) === actor.generation &&
+				latest.department?.trim() === dept &&
+				home &&
+				home.taskId === record.taskId &&
+				home.path === record.path,
+		);
+	}
+
 	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
 		const out = await this.executeMemberWorktree(actor, event);
 		if (!out.stale) await this.replyToManager(actor, out.text);
@@ -1495,7 +1529,10 @@ export class DeliveryController {
 		event: DelegateEvent,
 		options?: { fromRpc?: boolean },
 	): Promise<MemberRpcReply & { stale?: boolean }> {
-		const manager = this.host.team.members[actor.name];
+		// One roster read for the whole delegate: authorization, target lookup and the ledger write must all see the same generation (a same-name
+		// rehire between two reads would let the old session dispatch on behalf of a member that no longer exists).
+		const team = this.host.reload();
+		const manager = team.members[actor.name];
 		if (!manager || manager.name === "boss" || (manager.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
@@ -1539,9 +1576,9 @@ export class DeliveryController {
 			};
 		}
 		if (event.fire?.length) {
-			const targets = event.fire.map((name) => locate(this.host.team, name));
+			const targets = event.fire.map((name) => locate(team, name));
 			for (const name of event.fire) {
-				const verdict = authorize(this.host.team, { from: actor.name, action: "fire", target: name });
+				const verdict = authorize(team, { from: actor.name, action: "fire", target: name });
 				if (!verdict.ok) {
 					return { ok: false, text: verdict.reason ?? "fire refused" };
 				}
@@ -1550,8 +1587,8 @@ export class DeliveryController {
 			return { ok: result.ok, text: result.message };
 		}
 
-		const verdict = authorize(this.host.team, { from: actor.name, action: "create_task", target: event.target });
-		const target = verdict.ok ? locate(this.host.team, event.target) : undefined;
+		const verdict = authorize(team, { from: actor.name, action: "create_task", target: event.target });
+		const target = verdict.ok ? locate(team, event.target) : undefined;
 		if (!target) {
 			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
@@ -1571,7 +1608,7 @@ export class DeliveryController {
 			}
 			: undefined;
 		const goal = event.goal ?? event.task;
-		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief);
+		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask

@@ -1,10 +1,11 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import * as __load0 from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import * as __load1 from "../../src/team/approval.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 
 import type { ChildProcess } from "node:child_process";
@@ -12,6 +13,7 @@ import {
 	existsSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -19,6 +21,7 @@ import {
 	tmpdir,
 } from "node:os";
 import {
+	dirname,
 	join,
 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +67,48 @@ it("Gate: while an empty team is pending approval or unfinished subordinate task
 	expect(closed.ok, `after approval and with no open child tasks the root task should close: ${closed.message}`).toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
+});
+
+it("Approval: a corrupt file is reported, its bytes are backed up, and a later hire replaces it with a fresh request", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-approval-corrupt-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const corrupt = '{"kind":"hire","status":"pending",';
+	writeFileSync(paths.approval, corrupt);
+	const warnings: string[] = [];
+	const { loadApproval, reconcileApproval } = __load1;
+	try {
+		expect(reconcileApproval(paths, DEFAULT_CONFIG, warnings), "a corrupt request must be treated as no request").toBe(undefined);
+		expect(warnings.length, `the corruption must be reported: ${warnings.join(" | ")}`).toBe(1);
+		expect(warnings[0], "the warning must name the backup copy").toMatch(/approval request unreadable; bad bytes backed up at .*approval\.json\.corrupt-/);
+		const quarantined = readdirSync(dirname(paths.approval)).filter((name) => name.startsWith("approval.json.corrupt-"));
+		expect(quarantined.length, "exactly one backup copy should be kept").toBe(1);
+		expect(quarantined[0], "the copy is named after the content hash").toMatch(/approval\.json\.corrupt-[0-9a-f]{8}$/);
+		expect(readFileSync(join(dirname(paths.approval), quarantined[0]!), "utf8"), "the corrupt bytes must survive for diagnosis").toBe(corrupt);
+		expect(existsSync(paths.approval), "the original is never moved, so a concurrent writer's request cannot be stolen").toBe(true);
+		expect(readFileSync(paths.approval, "utf8"), "the unreadable bytes stay at the original path until a writer replaces them").toBe(corrupt);
+
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			writeFileSync(paths.approval, '{"broken":');
+			expect(loadApproval(paths), "a caller without a warning sink still gets no request").toBe(undefined);
+			expect(warn, "the default path must not swallow the warning").toHaveBeenCalledTimes(1);
+			expect(String(warn.mock.calls[0]?.[0]), "the stderr fallback names the corruption").toMatch(/approval request unreadable/);
+		} finally {
+			warn.mockRestore();
+		}
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			const hired = await runtime.hire([{ name: "after-corrupt", role: "worker", department: "" }]);
+			expect(hired.status, `a later hire must create a new pending request: ${hired.message}`).toBe("pending");
+			expect(runtime.pendingApproval()?.members[0]?.name, "the fresh request carries the new member").toBe("after-corrupt");
+		} finally {
+			runtime.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 it("Approval: the first batch is persisted and still pending after a restart", async () => {

@@ -36,6 +36,7 @@ import {
 import { evaluateHire } from "../team/hire.js";
 import {
 	addRecall,
+	cloneTeam,
 	dissolveDepartment,
 	expireRecalls,
 	fireMembers,
@@ -1054,14 +1055,20 @@ export class RosterController {
 				return undefined;
 			}
 		})();
-		for (const owner of this.host.followUpBatcher.owners()) {
-			const items = this.host.followUpBatcher.take(owner);
-			if (items.length === 0) continue;
+		// Steer batches go through the same storage path: an idle manager's urgent message lives there while the coalesce timer runs,
+		// and the timer dies with the runtime, so a steer left out here would be lost on shutdown / reload / team switch.
+		const owners = new Set([...this.host.followUpBatcher.owners(), ...this.host.steerBatcher.owners()]);
+		for (const owner of owners) {
+			const steers = this.host.steerBatcher.take(owner);
+			const followUps = this.host.followUpBatcher.take(owner);
+			if (steers.length === 0 && followUps.length === 0) continue;
 			// Boss buffers have a dedicated channel (cwd + sessionId exact match for reload handoff) and are not persisted here.
 			if (owner === "boss") {
-				for (const item of items) this.host.followUpBatcher.enqueue(owner, item);
+				for (const item of steers) this.host.steerBatcher.enqueue(owner, item);
+				for (const item of followUps) this.host.followUpBatcher.enqueue(owner, item);
 				continue;
 			}
+			const items = [...steers, ...followUps];
 			const department = this.host.team.members[owner]?.department
 				|| items[0]?.department
 				|| (book ? departmentOfVacated(book, owner) : undefined);
@@ -1471,7 +1478,9 @@ export class RosterController {
 	}
 
 	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
-		const team = structuredClone(this.host.team);
+		// Not a bare `structuredClone`: staging the batch on a deep copy must keep every name-keyed table null-prototype, or a prototype-key
+		// member name reads as an inherited function and the validator rejects a whole batch as "member already exists".
+		const team = cloneTeam(this.host.team);
 		const beforeBindings = this.teamBindingMap(team);
 		const warnings: string[] = [];
 		let added: Member[];

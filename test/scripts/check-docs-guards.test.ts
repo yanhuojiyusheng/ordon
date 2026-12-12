@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -121,6 +122,33 @@ describe("check:docs guards are fail-closed", () => {
 			const trimmedDiff = toolSetDiff(roles.get("worker") ?? new Set(), docToolsOfRow(trimmed));
 			expect(trimmedDiff.missing.length, "removing tools from the doc cell must be reported as missing").toBeGreaterThan(0);
 			expect(roleRowOf(doc, "auditor"), "a role with no row must be detectable as empty").toBe("");
+		}
+	});
+
+	it("the real check:docs prompt scan catches Chinese nested inside a template literal", () => {
+		const run = () => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], { cwd: root, encoding: "utf8", stdio: "pipe" });
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return { ok: false, output: `${failed.stdout ?? ""}${failed.stderr ?? ""}` };
+			}
+		};
+		// Baseline first: the gate is green before the probe, so a failing probe is this scanner's finding, not pre-existing drift.
+		expect(run().ok, "check:docs must be green before the nested-template probe").toBe(true);
+		const probe = join(root, "src/prompts", "__nested-scan-probe.ts");
+		// Build the Chinese at runtime so this test source carries no CJK of its own; the old scanner stopped at the first
+		// backtick and treated the inner template as code, so it never looked at this literal at all.
+		const chinese = String.fromCharCode(0x4e2d, 0x6587);
+		writeFileSync(probe, `const nested = \`outer \${\`${chinese}\`} tail\`;\n`);
+		try {
+			const failed = run();
+			expect(failed.ok, "the prompt gate must reject Chinese inside a nested template").toBe(false);
+			expect(failed.output, "the failure must name the nested literal, not an unrelated check").toContain("Chinese inside prompt literals");
+			expect(failed.output, "the failure must point at the probe file").toContain("__nested-scan-probe.ts");
+		} finally {
+			rmSync(probe, { force: true });
 		}
 	});
 });

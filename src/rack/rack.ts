@@ -26,8 +26,8 @@ import type {
 	SessionManager as SessionManagerType,
 	SettingsManager as SettingsManagerType,
 } from "@earendil-works/pi-coding-agent";
-import { dirname, join } from "node:path";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1222,12 +1222,88 @@ async function awaitDistill(entry: SessionEntry): Promise<void> {
 	while (entry.distillDone) await entry.distillDone;
 }
 
+/** Strictly inside a directory (the directory itself does not count). */
+function strictlyWithin(root: string, candidate: string): boolean {
+	if (candidate === root) return false;
+	const rel = relative(root, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Nearest existing ancestor's real path; undefined when a component is unresolvable (a dangling symlink must not be climbed past). */
+function realPathOfExisting(file: string): string | undefined {
+	let probe = file;
+	while (true) {
+		try {
+			return realpathSync(probe);
+		} catch (error) {
+			if ((error as { code?: string }).code !== "ENOENT") return undefined;
+			try {
+				lstatSync(probe);
+				return undefined;
+			} catch (lstatError) {
+				if ((lstatError as { code?: string }).code !== "ENOENT") return undefined;
+			}
+			const parent = dirname(probe);
+			if (parent === probe) return undefined;
+			probe = parent;
+		}
+	}
+}
+
+/**
+ * Refuse a session file that does not really live under the team's `sessions` root.
+ *
+ * The foreground already filters the path it hands over (`memberSessionFile()` in `src/project/paths.ts`, which canonicalizes, follows symlinks and
+ * throws `SessionFileEscapeError`), but the rack must not trust its input: an older roster entry, a clone-seed or a crafted frame can still name a path
+ * through an outside symlink, and `mkdirSync` + `SessionManager.open` would then create and write files outside the team's storage. This check runs
+ * before anything touches the filesystem and compares the *real* locations (a `sessions/<name>` symlink pointing outside is rejected exactly like a
+ * `..` escape). The spawn frame carries the **actual** sessions root (`sessionsRoot`, a custom `sessionsDir` is legal); only a frame without it falls
+ * back to ``join(stewardRoot, "sessions")`` for older callers, and a frame with neither skips the check (the root is unknown).
+ */
+function sessionFileEscapesSessions(sessionsRoot: string, file: string): boolean {
+	const root = resolve(sessionsRoot);
+	const candidate = resolve(file);
+	if (!strictlyWithin(root, candidate)) return true;
+	//  The sessions root must itself live inside the steward team root: a `sessions` symlink pointing elsewhere is rejected even though every path
+	//  below it then consistently resolves "inside its own root". `realPathOfExisting()` climbs missing components to the deepest existing ancestor
+	//  (and refuses to climb past a dangling symlink), so a not-yet-created sessions root is checked against that ancestor instead of being trusted blindly.
+	const teamRoot = dirname(root);
+	const teamReal = realPathOfExisting(teamRoot);
+	const rootReal = realPathOfExisting(root);
+	if (!teamReal || !rootReal) return true;
+	if (!(strictlyWithin(teamReal, rootReal) || (!existsSync(root) && rootReal === teamReal))) return true;
+	const candidateReal = realPathOfExisting(candidate);
+	if (!candidateReal) return true;
+	//  A not-yet-existing file climbs to the same existing ancestor as the root itself; equality therefore means "inside, but not created yet", while a
+	//  path that really leaves the root (a `sessions/<name>` symlink, a `..` escape) lands strictly outside and is rejected.
+	return !(candidateReal === rootReal || strictlyWithin(rootReal, candidateReal));
+}
+
 async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
 ): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntimeType }> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
 	const role = typeof cmd.role === "string" ? cmd.role : "worker";
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
+	const sessionsRoot =
+		typeof cmd.sessionsRoot === "string" && cmd.sessionsRoot.trim()
+			? resolve(cmd.sessionsRoot.trim())
+			: typeof cmd.stewardRoot === "string" && cmd.stewardRoot.trim()
+				? join(cmd.stewardRoot.trim(), "sessions")
+				: undefined;
+	const unavailable = typeof cmd.sessionFileUnavailable === "string" ? cmd.sessionFileUnavailable.trim() : "";
+	if (unavailable) {
+		//  The foreground could not resolve a safe session path for this member (it is marked unavailable in the roster). Refuse to start it rather than
+		//  silently falling back to an empty in-memory session: an empty transcript looks like "works, but remembers nothing" and loses every earlier turn.
+		throw new Error(
+			`member "${name}" cannot start: its recorded session file is unavailable (${unavailable}); fix the recorded session path or the team's sessions directory, then retry`,
+		);
+	}
+	if (sessionFile && sessionsRoot && sessionFileEscapesSessions(sessionsRoot, sessionFile)) {
+		throw new Error(
+			`refusing session file ${JSON.stringify(sessionFile)} for member "${name}": it resolves outside ${JSON.stringify(sessionsRoot)}; fix the roster record or the sessions directory instead of writing outside`,
+		);
+	}
 	// Debug hook: with `PI_STEWARD_DEBUG_BROKEN=1` this turn's prompt throws immediately,
 	// to exercise the "failure → report failed" path (used by scripts/terminal-probe.mjs).
 	const broken = process.env.PI_STEWARD_DEBUG_BROKEN === "1";

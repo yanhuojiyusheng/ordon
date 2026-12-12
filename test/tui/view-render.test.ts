@@ -928,9 +928,10 @@ it("view/hydrate-member: restart restores recent output and preview from member 
 		"utf8",
 	);
 
-	// Simulate a restart hydrating after the previous process exited while still running.
+	// Simulate a restart hydrating after the previous tracker stopped while still running.
 	const tracker1 = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	tracker1.begin("w1", "t-prev");
+	tracker1.stop();
 
 	const tracker2 = new statusModule.StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	tracker2.hydrate();

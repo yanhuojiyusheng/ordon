@@ -332,6 +332,11 @@ it("task-model/lifecycle: cross-department review↔fix collaboration, parallel 
 			if (name === "m_fix") await holdFix.promise;
 			return { status: "done", text: "turn ended" };
 		};
+		// Aborting a turn really ends it: the settlement waits for the aborted round to settle its usage, so the mock must resolve its gate on abort.
+		runtime.pool.abort = async (name: string) => {
+			if (name === "m_fix") holdFix.resolve();
+			else holdRev.resolve();
+		};
 		const said: Array<{ name: string; text: string }> = [];
 		runtime.pool.insert = async (name, text) => {
 			inserted.push({ name, text });

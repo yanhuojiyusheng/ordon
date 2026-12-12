@@ -23,6 +23,7 @@ import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, memb
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
+	DEFAULT_CONFIG,
 	ZERO_COST,
 	ZERO_USAGE,
 	maxUsage,
@@ -111,6 +112,12 @@ export type { PendingTask } from "./task-journal.js";
 export { isRuntimeInstanceActive, messageFrom, replyRoute };
 
 /** /** Lightweight metadata signature of a file (inode + mtime + size); writeJsonAtomic swaps in a new inode each time, so cross-process changes are seen instantly. */
+/** Readable one-liner for a failed pause-file write (the lock's `ProjectBusyError` and filesystem errors already carry their own message). */
+function pausePersistMessage(error: unknown): string {
+	const text = error instanceof Error ? error.message.trim() : String(error).trim();
+	return text.length > 0 ? text : "unknown error";
+}
+
 function fileStatKey(path: string): string {
 	try {
 		const stat = statSync(path);
@@ -127,6 +134,9 @@ const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
 /** /** Cap of the completed member RPC reply cache: only enough to cover the redelivery window; overflow evicts in insertion order, never persisted. */
 const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
 
+/** /** Busy timeout for the input-availability judgment: it runs inside the synchronous input hook, so waiting the full 500ms cross-process lock timeout would visibly stall the user's line. */
+const INPUT_LOCK_TIMEOUT_MS = 100;
+
 /**
  *  * "Same-shape request" key for member RPC: member + the full payload minus `requestId` (key order normalized).
  *
@@ -136,7 +146,7 @@ const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
  *  * first request, still executing, absorb the second. It only merges in-flight calls and never caches a completed same-shape request: a
  *  * same-shape call arriving after completion still runs as a genuinely new request.
  */
-function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
+function memberRpcShapeKey(member: string, generation: number, request: MemberRpcPayload): string {
 	const canonical = (value: unknown, depth: number): unknown => {
 		if (depth > 3 || value === null || typeof value !== "object") return value;
 		if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
@@ -148,7 +158,8 @@ function memberRpcShapeKey(member: string, request: MemberRpcPayload): string {
 		}
 		return out;
 	};
-	return `${member}\u0000${JSON.stringify(canonical(request, 0))}`;
+	// The key carries the sender's generation: after a same-name rehire the old session's in-flight shape must not absorb (nor reply for) the new member's call.
+	return `${member}#${generation}\u0000${JSON.stringify(canonical(request, 0))}`;
 }
 
 /**
@@ -229,6 +240,11 @@ export function sweepStaleBossOwnerBuffers(
  *  * - `delivery` ([runtime-delivery.ts](runtime-delivery.ts)): receipt routing, wait barriers, reports and manager delegation
  *  * - `tasks` ([runtime-tasks.ts](runtime-tasks.ts)): task ledger, dispatch, isolated rework, cancellation, finish and the execution pipeline
  */
+/** Empty roster placeholder for recovery mode: no members, no departments, nothing the recovery commands could accidentally write back. */
+function recoveryRoster(paths: StewardPaths): Team {
+	return { version: 1, createdAt: new Date().toISOString(), root: paths.projectRoot, departments: [], members: {} };
+}
+
 export class StewardRuntime {
 	readonly paths: StewardPaths;
 	/** /** The project root this runtime is bound to: switching directories requires a rebuild, otherwise writes land in the previous project's team. */
@@ -283,6 +299,12 @@ export class StewardRuntime {
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private teamStatKey: string | undefined;
 	private approvalStatKey: string | undefined;
+	/** Stat key of the shared `pause.json` last read, so `reload()` can notice another foreground's pause/resume without re-parsing on every call. */
+	private pauseStatKey: string | undefined;
+	/** Last failed attempt to write the shared pause file: the pause is then only in memory, so the next entry check retries the write via compare-and-write against the failure baseline instead of blindly resurrecting a pause another foreground already resumed. */
+	private pausePersistFailure: string | undefined;
+	/** Baseline snapshot of `(pause.json, pause.json.resumed)` captured when `persistPauseState()` failed; a retry only writes when both still match verbatim under the state lock. */
+	private pausePersistBaseline: { pauseContent: string | undefined; tombstoneContent: string | undefined } | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
@@ -300,6 +322,8 @@ export class StewardRuntime {
 	private pausedReason: string | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
+	// * Owner tag of each talk-only pause entry as loaded from or written to `pause.json`; a name absent here is the legacy untagged form.
+	private pausedTalkOwners = new Map<string, string>();
 	/**
 	 *  * talk members whose wake-up failed and are waiting for the next `resume` to retry (name → member generation at the moment of failure).
 	 *  * A failure must not collapse into "stopped" semantics: the state stays interrupted with the paused wording, and only "this person has not been woken yet" is recorded.
@@ -323,23 +347,30 @@ export class StewardRuntime {
 		this.options = options;
 		this.cwd = options.cwd;
 		this.paths = stewardPaths(options.cwd, options.teamName);
-		const loaded = loadConfigForHost(this.paths);
+		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
-		this.configNotice = loaded.globalError;
+		this.configNotice = options.recovery ? undefined : (loaded as { globalError?: GlobalConfigNotice }).globalError;
 		this.defaultModel = options.defaultModel;
 		// // A degraded directory layout (status/reports taken over by a regular file, etc.) is not fatal: each problem is handed to the foreground as a
 		// // warning, otherwise startup looks fine while features silently go missing. A callback that throws must also be isolated per item; it must never block construction.
-		for (const warning of ensureDirs(this.paths)) {
-			try {
-				this.options.onWarning?.(warning);
-			} catch {
-				// // A broken warning callback only drops this one notice; startup continues.
+		// Recovery mode never touches the broken team directory: it must not create the directory scaffolding or an empty `board.md`, so the state
+		// it cannot parse stays exactly as the user left it (and deleting/clearing then works on whatever is really there).
+		if (!options.recovery) {
+			for (const warning of ensureDirs(this.paths)) {
+				try {
+					this.options.onWarning?.(warning);
+				} catch {
+					// // A broken warning callback only drops this one notice; startup continues.
+				}
 			}
 		}
-		this.team = this.loadRoster();
+		// Recovery mode never reads the roster: a corrupt `team.json` is exactly the thing the recovery commands have to survive.
+		this.team = options.recovery ? recoveryRoster(this.paths) : this.loadRoster();
 		if (migrateDirect(this.team)) alignDepartments(this.team);
 		this.teamStatKey = fileStatKey(this.paths.team);
-		this.approval = reconcileApproval(this.paths, this.config);
+		// Recovery mode also skips `reconcileApproval`: its lock-protected body reloads `team.json` (approval.ts:144) and would rethrow TeamError for exactly
+		// the corrupt roster this lane exists to survive (a pending approval plus a broken roster used to make list/use/delete/clear unreachable).
+		this.approval = options.recovery ? undefined : reconcileApproval(this.paths, this.config);
 		this.approvalStatKey = fileStatKey(this.paths.approval);
 		this.pool = new RackPool({
 			cwd: options.cwd,
@@ -350,6 +381,8 @@ export class StewardRuntime {
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
 			onWarning: (message) => this.options.onWarning?.(message),
+			// A repaired sessions link must restore dispatch in the same process: the pool re-asks the roster right before it starts a marked member.
+			refreshMemberAvailability: (member) => this.revalidateMemberSessionAvailability(member),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
@@ -374,6 +407,8 @@ export class StewardRuntime {
 			(name, totalActiveMs) => {
 				this.persistMemberActiveMs(name, totalActiveMs);
 			},
+			// Roster notices from the status hydrate reach the same user-visible channel as every other runtime warning (once, not per poll).
+			(message) => this.notifyWarning(message),
 		);
 
 		const host = this.createHostBridge();
@@ -472,12 +507,12 @@ export class StewardRuntime {
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
 			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
 			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
-			createTask: (target, text, assigner, source, brief) => rt.createTask(target, text, assigner, source, brief),
-			updateTask: (actor, taskId, patch) => rt.updateTask(actor, taskId, patch),
+			createTask: (target, text, assigner, source, brief, actorGeneration) => rt.createTask(target, text, assigner, source, brief, actorGeneration),
+			updateTask: (actor, taskId, patch, actorGeneration) => rt.updateTask(actor, taskId, patch, actorGeneration),
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
-			reworkTask: (from, taskId, text, signal) => rt.reworkTask(from, taskId, text, signal),
+			reworkTask: (from, taskId, text, signal, actorGeneration) => rt.reworkTask(from, taskId, text, signal, actorGeneration),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
 			pendingApproval: () => rt.pendingApproval(),
@@ -819,6 +854,7 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
+		this.pausedTalkOwners.clear();
 		this.retryMembers.clear();
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
@@ -898,7 +934,19 @@ export class StewardRuntime {
 		if (this.closing || this.stopped) {
 			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward is shut down or shutting down; cannot pause." };
 		}
-		if (this.paused) {
+		// * The "already paused" answer must be checked against the file, not against memory: another foreground may have resumed meanwhile
+		// * (its resume removes `pause.json`), and answering "already paused" without writing anything would silently lose this pause request.
+		this.reloadPauseState();
+		// * A pause recorded elsewhere does not excuse skipping our own in-flight work: the full flow below re-pauses it and merges both snapshots.
+		const localWork =
+			this.pending.size > 0 ||
+			this.retryMembers.size > 0 ||
+			Object.keys(this.team.members).some((name) => {
+				const status = this.tracker.get(name);
+				const state = status?.state;
+				return (state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name);
+			});
+		if (this.paused && !localWork) {
 			const members = this.pausedMemberNames();
 			return {
 				ok: true,
@@ -928,7 +976,7 @@ export class StewardRuntime {
 			const member = this.team.members[name];
 			if (!member) continue;
 			const state = this.tracker.get(name)?.state;
-			if (state === "running" || state === "waiting" || state === "stuck") {
+			if ((state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name)) {
 				workingMembers.add(name);
 				if (!workingGenerations.has(name)) workingGenerations.set(name, member.generation ?? 1);
 			}
@@ -937,12 +985,22 @@ export class StewardRuntime {
 		// // The retry snapshot left over from a previous round must not be overwritten wholesale this round: `taskSnapshot` only holds what is currently in flight (`pending`),
 		// // while the tasks awaiting retry are precisely no longer in `pending` (their registration failed or pause emptied them). Compute it once: the merge below and the early return both use it.
 		const carried = this.carriedRetryTasks();
+		// // Work that lives in *another* foreground: its ledger rows are `active`/`queued` while nothing in this process's `pending`/tracker owns them.
+		// // Since `pause` is a team-wide switch, this instance must still record the pause instead of answering "all members are idle"; the turns
+		// // themselves cannot be aborted from here, so they are named in the message and left to their owning foreground.
+		const foreignRunning = this.foreignRunningMembers(workingMembers);
 		// // The early-return test must include "only leftover retry items remain": that means somebody still waits to be picked up by the next resume,
 		// // so we must not answer "nothing to pause" and discard the snapshot.
 		// // With only retry members (`retryMembers`) we also cannot return early: `hasPausedTasks()` is already true, and answering "nothing to pause" would
 		// // create a contradictory "isPaused=false yet something still waits to resume" state. Filter candidates by generation/roster first; old-generation leftovers do not count as "work to recover".
 		this.pruneRetryMembers();
-		if (taskSnapshot.length === 0 && workingMembers.size === 0 && carried.length === 0 && this.retryMembers.size === 0) {
+		if (
+			taskSnapshot.length === 0 &&
+			workingMembers.size === 0 &&
+			carried.length === 0 &&
+			this.retryMembers.size === 0 &&
+			foreignRunning.length === 0
+		) {
 			return {
 				ok: true,
 				pausedTasks: 0,
@@ -966,6 +1024,8 @@ export class StewardRuntime {
 		const savedCount = merged.size;
 		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
+		this.pausedTalkOwners.clear();
+		if (this.options.sessionId) for (const name of talkOnlyMembers) this.pausedTalkOwners.set(name, this.options.sessionId);
 
 		// // Release active waitBarriers so barriers neither linger during the pause nor swallow buffered receipts:
 		// // - Boss-side barrier receipts are persisted synchronously to `boss-buffer.json` (kept in the in-memory replay queue and only cleared from disk after successful delivery), so a crash during the pause cannot lose them;
@@ -982,7 +1042,7 @@ export class StewardRuntime {
 		}
 		for (const owner of Object.keys(this.team.members)) {
 			if (owner === "boss") continue;
-			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner)) {
+			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner) || this.steerBatcher.has(owner)) {
 				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
 			}
 		}
@@ -992,6 +1052,12 @@ export class StewardRuntime {
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
 		}
 		this.persistPauseState();
+
+		// // Reported as part of the pause result: those turns keep running in their own foreground until it sees the shared pause.
+		const foreignNote =
+			foreignRunning.length > 0
+				? ` ${foreignRunning.length} task(s) (${foreignRunning.join(", ")}) are running in another foreground; they cannot be aborted from here and keep running until that foreground notices the pause.`
+				: "";
 
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
 		const waitRunning = runningPromises.length > 0
@@ -1015,8 +1081,10 @@ export class StewardRuntime {
 			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
 		}
+		let persistFailure: string | undefined;
 		if (this.paused && !this.stopped && !this.closing) {
-			this.persistPauseState();
+			const persisted = this.persistPauseState();
+			if (!persisted.ok) persistFailure = persisted.error;
 		}
 		await Promise.allSettled(
 			[...workingMembers]
@@ -1050,21 +1118,55 @@ export class StewardRuntime {
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
-					: `Paused (no member is running or waiting${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+					: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+		// * A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
+		const persistNote = persistFailure
+			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
+			: "";
+		const finalSummary = `${summary}${foreignNote}${persistNote}`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
 			to: "boss",
 			messageKind: "system",
-			summary,
+			summary: finalSummary,
 		});
 		this.options.onChange?.();
 		return {
 			ok: true,
 			pausedTasks: savedCount,
 			pausedMembers: pausedList,
-			message: summary,
+			message: finalSummary,
 		};
+	}
+
+	/**
+	 * Members whose ledger row is `active`/`queued` while nothing in this process owns them: their turn runs in another foreground.
+	 *
+	 * The local `pending` snapshot and the tracker both reflect only this process (a stale local `idle` is exactly the false "all members are idle"
+	 * pause used to answer), so the ledger is the one cross-process evidence of running work. An unreadable ledger or a generation mismatch proves
+	 * nothing and counts as idle.
+	 */
+	private foreignRunningMembers(locallyWorking: ReadonlySet<string>): string[] {
+		const names: string[] = [];
+		for (const name of Object.keys(this.team.members)) {
+			if (locallyWorking.has(name) || !this.tracker.isForeignRun(name)) continue;
+			const state = this.tracker.get(name)?.state;
+			if (state === "running" || state === "waiting" || state === "stuck") names.push(name);
+		}
+		if (this.taskStore.readFault !== undefined) return names;
+		const locallyPaused = new Set(this.pausedTasks.map((task) => task.taskId));
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.state !== "active" && rec.state !== "queued") continue;
+			// * A task this foreground already paused/aborted, or a run whose session id is ours, is local even when the tracker row has
+			// * already gone idle: it must not be reported back as another foreground's in-flight work.
+			if (locallyPaused.has(rec.taskId) || (this.options.sessionId !== undefined && rec.run?.sessionId === this.options.sessionId)) continue;
+			const member = this.team.members[rec.target];
+			if (!member || locallyWorking.has(rec.target) || names.includes(rec.target)) continue;
+			if (rec.generation !== undefined && rec.generation !== (member.generation ?? 1)) continue;
+			names.push(rec.target);
+		}
+		return names;
 	}
 
 	/** /** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
@@ -1103,11 +1205,23 @@ export class StewardRuntime {
 			};
 		}
 
+		// * A resume clears the team-wide switch for every foreground: the whole file goes, not only our own entries. It must succeed **before**
+		// * anything is resumed: returning ok while the file is still on disk would leave the next foreground paused over work this session already
+		// * woke up. Nothing is cleared in memory until the deletion is confirmed.
+		const cleared = this.persistPauseState(true);
+		if (!cleared.ok) {
+			return {
+				ok: false,
+				resumedTasks: 0,
+				resumedMembers: [],
+				message: `Could not resume: the shared pause file could not be removed (${cleared.error}); the team stays paused and nothing was resumed.`,
+			};
+		}
 		this.paused = false;
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
-		this.persistPauseState();
+		this.pausedTalkOwners.clear();
 
 		const beforePending = new Set(this.pending.keys());
 		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
@@ -1300,6 +1414,7 @@ export class StewardRuntime {
 		};
 		this.pausedTasks = this.pausedTasks.filter((task) => !hit(task.target, task.generation));
 		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !exact.has(name));
+		for (const name of [...this.pausedTalkOwners.keys()]) if (!this.pausedTalkMembers.includes(name)) this.pausedTalkOwners.delete(name);
 		for (const name of exact.keys()) {
 			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
 		}
@@ -1565,7 +1680,7 @@ export class StewardRuntime {
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
 		});
-		this.pool.bindSession(member.name, member.sessionFile);
+		this.pool.bindSession(member.name, member.sessionFile, member.sessionFileUnavailable);
 		const ctx = this.memberContextOf(member.name, false);
 		if (ctx) void this.pool.setContext(member.name, ctx).catch(() => {});
 	}
@@ -1605,14 +1720,42 @@ export class StewardRuntime {
 	private loadRoster(): Team {
 		const warnings: string[] = [];
 		const team = loadTeam(this.paths, warnings);
-		for (const warning of warnings) {
-			try {
-				this.options.onWarning?.(warning);
-			} catch {
-				// // A broken warning callback only drops this one notice; the roster still loads.
-			}
-		}
+		for (const warning of warnings) this.notifyWarning(warning);
 		return team;
+	}
+
+	/** Notices the user has already been shown; the same roster anomaly is re-detected by every load, yet belongs in the channel once. */
+	private readonly warnedOnce = new Set<string>();
+
+	private notifyWarning(message: string): void {
+		if (this.warnedOnce.has(message)) return;
+		if (this.warnedOnce.size >= 32) this.warnedOnce.delete(this.warnedOnce.values().next().value as string);
+		this.warnedOnce.add(message);
+		try {
+			this.options.onWarning?.(message);
+		} catch {
+			// A broken warning callback only drops this one notice.
+		}
+	}
+
+	/**
+	 * Answer whether a roster member's session path is usable *now* (the pool asks right before it starts a member marked unavailable).
+	 *
+	 * Re-reads the roster so a repaired `sessions` link clears the refusal in the running process instead of waiting for a restart; the healed
+	 * path is adopted into the live roster so prompts and relaunches use it too. Nothing is written back to disk: the marker is derived data.
+	 */
+	private revalidateMemberSessionAvailability(name: string): { sessionFile?: string; unavailable?: string } | undefined {
+		const fresh = this.loadRoster();
+		const freshMember = fresh.members[name];
+		if (!freshMember) return undefined;
+		const live = this.team.members[name];
+		if (live && !freshMember.sessionFileUnavailable) {
+			live.sessionFile = freshMember.sessionFile;
+			delete live.sessionFileUnavailable;
+		}
+		return freshMember.sessionFileUnavailable
+			? { sessionFile: freshMember.sessionFile || undefined, unavailable: freshMember.sessionFileUnavailable }
+			: { sessionFile: freshMember.sessionFile || undefined };
 	}
 
 	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */
@@ -1629,7 +1772,35 @@ export class StewardRuntime {
 			this.approvalStatKey = nextApprovalKey;
 		}
 		this.tasks.reloadAssignedTasks();
+		this.reloadPauseState();
 		return this.team;
+	}
+
+	/**
+	 * * Re-read the shared pause snapshot when another foreground changed it.
+	 *
+	 * `pause.json` is the team's only pause truth: this process's memory is a snapshot of it, so a resume done elsewhere must drop it here too
+	 * (otherwise this session refuses dispatch/talk forever with nothing on disk backing it), and a pause done elsewhere must become visible here
+	 * at the next entry check rather than only after a restart.
+	 */
+	private reloadPauseState(): void {
+		const file = pauseStateFile(this.paths);
+		const key = fileStatKey(file);
+		// * The last write failed, so the file is stale or missing while this session really holds a pause: retry via compare-and-write
+		// * against the failure baseline so we persist when nobody else touched the shared pause state, and abandon the stale retry
+		// * (adopting disk truth) if another foreground paused or resumed in the meantime.
+		const needsRetry = Boolean(this.pausePersistFailure) && (this.paused || this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0);
+		if (key === this.pauseStatKey && !needsRetry) return;
+		if (needsRetry) {
+			const retried = this.persistPauseState(false, this.pausePersistBaseline);
+			if (retried.ok && retried.abandoned) {
+				this.pauseStatKey = fileStatKey(file);
+				this.loadPauseState();
+			}
+			return;
+		}
+		this.pauseStatKey = key;
+		this.loadPauseState();
 	}
 
 	/**
@@ -1784,7 +1955,17 @@ export class StewardRuntime {
 			if (all) {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
+				this.pausedTalkOwners.clear();
 				this.retryMembers.clear();
+				// * Clearing the snapshot in memory alone leaves the shared file listing tasks that no longer exist: the next foreground reads it as
+				// * "paused with N task(s) to resume" and wakes work that was just cancelled. The pause flag itself is kept - the team is still paused.
+				const persisted = this.persistPauseState();
+				if (!persisted.ok) {
+					return {
+						ok: result.ok,
+						message: `${result.message} Warning: the pause state could not be updated on disk (${persisted.error}); a new foreground may still try to resume the cancelled work.`,
+					};
+				}
 			} else {
 				// // Drop the pause snapshot only for "the one really reset to idle": entries that still have in-flight work (and may still need resume),
 				// // or that were re-hired/reassigned meanwhile, are left untouched — the snapshot is the only wake-up list for the next resume.
@@ -1836,10 +2017,43 @@ export class StewardRuntime {
 
 	canTakeUserInput(): boolean {
 		if (this.closing) return false;
+		// Re-read the roster *before* taking the state lock: another foreground may have fired the focused member
+		// since this session's last reload, and the stale copy would still list it as available.
+		try {
+			this.reload();
+		} catch {
+			// A failed re-read must fail closed: guessing availability could steer the user's line to a dead end.
+			return false;
+		}
+		let available = false;
+		try {
+			withStateLock(
+				this.paths,
+				() => {
+					// Pause-state written by another foreground (including a single member's own pause) is only visible after re-reading the file.
+					this.loadPauseState();
+					available = this.targetTakesUserInput();
+				},
+				// Fail closed fast when another process holds the state lock: the user is waiting on this keystroke, not on a retry loop.
+				{ timeoutMs: INPUT_LOCK_TIMEOUT_MS },
+			);
+		} catch {
+			return false;
+		}
+		return available;
+	}
+
+	/**
+	 *  * Whether the focused member may receive the user's line: a paused team refuses dispatch (see the task dispatcher's paused guard), and a
+	 *  * paused member (talk-only / retry / formal paused ticket) refuses it too, so neither may be advertised as available; interactive input then
+	 *  * resumes instead of being steered to a dead end. Callers must re-read the roster and pause state first (see `canTakeUserInput`).
+	 */
+	private targetTakesUserInput(): boolean {
+		if (this.paused) return false;
 		const target = this.target;
 		if (!target || this.stoppingMembers.has(target)) return false;
-		const member = this.team.members[target];
-		if (!member) return false;
+		if (!this.team.members[target]) return false;
+		if (this.pausedTarget(target)) return false;
 		const state = this.tracker.get(target)?.state;
 		return state !== "dead";
 	}
@@ -1860,12 +2074,54 @@ export class StewardRuntime {
 		return this.delivery.flushSteers(owner);
 	}
 
-	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
-	private persistPauseState(): void {
-		const file = pauseStateFile(this.paths);
+	private readOptionalPauseFile(path: string): string | undefined {
 		try {
+			return readFileSync(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+			return undefined;
+		}
+	}
+
+	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
+	private persistPauseState(
+		clearWholeFile = false,
+		expectedBaseline?: { pauseContent: string | undefined; tombstoneContent: string | undefined },
+	): { ok: true; abandoned?: boolean } | { ok: false; error: string } {
+		const file = pauseStateFile(this.paths);
+		const tombstone = `${file}.resumed`;
+		try {
+			let abandoned = false;
 			withStateLock(this.paths, () => {
-				if (!this.paused && this.pausedTasks.length === 0 && this.pausedTalkMembers.length === 0) {
+				// * Resume is a team-wide switch (there is one boolean, not a per-owner set): clearing it removes the file for every foreground
+				// * and stamps a unique resume-generation tombstone so another foreground's failed pause write cannot replay and resurrect the pause.
+				if (clearWholeFile) {
+					rmSync(file, { force: true });
+					try {
+						writeJsonAtomic(tombstone, { version: 1, generation: randomUUID(), resumedAt: Date.now() });
+					} catch {
+						// Best-effort tombstone: pause.json is already deleted.
+					}
+					return;
+				}
+				// * Compare-and-write for failed-write replays: if another foreground modified `pause.json` or stamped a newer resume tombstone
+				// * since our failure baseline, drop this stale replay and let the caller adopt the newer shared disk truth.
+				if (expectedBaseline !== undefined) {
+					const currentPause = this.readOptionalPauseFile(file);
+					const currentTombstone = this.readOptionalPauseFile(tombstone);
+					if (currentPause !== expectedBaseline.pauseContent || currentTombstone !== expectedBaseline.tombstoneContent) {
+						abandoned = true;
+						return;
+					}
+				}
+				// * Pause merges with what the other foregrounds already wrote under the same lock instead of replacing it: two instances pausing
+				// * different members at the same time must both end up in the file, otherwise the later write silently drops the earlier members
+				// * and a new runtime can only resume the survivor.
+				const merged = this.mergeForeignPauseEntries();
+				// * Anything that is not a resume must only drop the entries of the members it pruned: with the team-wide flag off and our own
+				// * snapshot empty, the file can still carry another foreground's entries or a legacy `talkMembers` list, and deleting the whole
+				// * file would erase them. Only a truly empty union removes the file.
+				if (!this.paused && merged.tasks.length === 0 && merged.talkMembers.length === 0) {
 					rmSync(file, { force: true });
 					return;
 				}
@@ -1874,21 +2130,117 @@ export class StewardRuntime {
 					version: 1,
 					paused: this.paused,
 					...(this.pausedReason ? { reason: this.pausedReason } : {}),
-					tasks: this.pausedTasks,
-					talkMembers: this.pausedTalkMembers,
+					tasks: merged.tasks,
+					// * Preserve the owner tag each entry already carries: a legacy untagged talk member must stay untagged, and an entry written by another foreground keeps its own `by` instead of being re-labelled as ours.
+					talkMembers: merged.talkMembers,
 					...(usageSnapshot.members.length > 0 ? { usageSnapshot } : {}),
 					updatedAt: Date.now(),
 				});
+				// * Later decisions (resume, `hasPausedTasks`) must see the same union that was just written, otherwise our own snapshot and the
+				// * shared file disagree about who is paused.
+				if (merged.added) {
+					this.pausedTasks = merged.tasks;
+					this.pausedTalkMembers = merged.talkMembers.map((entry) => entry.name);
+					this.pausedTalkOwners.clear();
+					for (const entry of merged.talkMembers) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
+				}
 			});
-		} catch {
-			// // Failure to persist the pause state does not block the in-memory pause/resume flow.
+			// * The key may only move on a real write: advancing it after a failed attempt would make `reloadPauseState` treat the stale (or
+			// * missing) file as "already read" and leave the in-memory pause with nothing on disk behind it.
+			this.pauseStatKey = fileStatKey(file);
+			this.pausePersistFailure = undefined;
+			this.pausePersistBaseline = undefined;
+			return abandoned ? { ok: true, abandoned: true } : { ok: true };
+		} catch (error) {
+			// // The in-memory pause/resume flow still works without the file, but the caller must tell the user: this state dies with the session.
+			this.pausePersistFailure = pausePersistMessage(error);
+			if (!clearWholeFile && expectedBaseline === undefined) {
+				this.pausePersistBaseline = {
+					pauseContent: this.readOptionalPauseFile(file),
+					tombstoneContent: this.readOptionalPauseFile(tombstone),
+				};
+			}
+			return { ok: false, error: this.pausePersistFailure };
 		}
+	}
+
+	/** Tag one pause entry with the foreground that owns it; entries from the shared file keep the `by` they were written with. */
+	private pauseEntryBy<T extends { by?: string }>(entry: T): T {
+		const sessionId = this.options.sessionId;
+		if (entry.by !== undefined || !sessionId) return entry;
+		return { ...entry, by: sessionId };
+	}
+
+	/**
+	 * Merge the entries this foreground paused with the ones already in `pause.json` (read inside the state lock by the caller).
+	 *
+	 * Ownership is "same task / same member name + generation": our snapshot wins for entries we own, the other foregrounds' entries are kept as-is.
+	 * A corrupted or unreadable file is treated as empty - failing to persist the union must not turn a pause into an error.
+	 */
+	private mergeForeignPauseEntries(): { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[]; added: boolean } {
+		const ours = this.pausedTasks.map((task) => this.pauseEntryBy(task as ReloadTask & { by?: string })) as ReloadTask[];
+		const talk: { name: string; by?: string }[] = this.pausedTalkMembers.map((name) => {
+			const by = this.pausedTalkOwners.get(name);
+			return by !== undefined ? { name, by } : { name };
+		});
+		let foreign: { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[] } = { tasks: [], talkMembers: [] };
+		try {
+			const raw = JSON.parse(readFileSync(pauseStateFile(this.paths), "utf8")) as { version?: unknown; tasks?: unknown; talkMembers?: unknown };
+			if (raw?.version === 1) {
+				const other = (task: ReloadTask & { by?: string }): boolean =>
+					typeof task?.taskId === "string" && typeof task?.target === "string" && Boolean(this.team.members[task.target]) && task.by !== this.options.sessionId;
+				const talkName = (n: unknown): { name: string; by?: string } | undefined =>
+					typeof n === "string"
+						? { name: n }
+						: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
+							? { name: (n as { name: string }).name, by: (n as { by?: string }).by }
+							: undefined;
+				foreign = {
+					tasks: Array.isArray(raw.tasks) ? (raw.tasks as ReloadTask[]).filter(other) : [],
+					// * Same owner rule as the tasks: entries this foreground wrote are not re-merged (a fired member must stay dropped),
+					// * entries from another foreground (or the legacy untagged form) are preserved.
+					talkMembers: Array.isArray(raw.talkMembers)
+						? (raw.talkMembers as unknown[])
+								.map(talkName)
+								.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name] && e.by !== this.options.sessionId))
+						: [],
+				};
+			}
+		} catch {
+			// // Unreadable shared file: keep our own snapshot only.
+		}
+		const taskById = new Map<string, ReloadTask>();
+		for (const task of ours) taskById.set(task.taskId, task);
+		const talkByName = new Map<string, { name: string; by?: string }>();
+		for (const entry of talk) talkByName.set(entry.name, entry);
+		let added = false;
+		for (const task of foreign.tasks) {
+			if (taskById.has(task.taskId)) continue;
+			taskById.set(task.taskId, task);
+			added = true;
+		}
+		for (const entry of foreign.talkMembers) {
+			if (!talkByName.has(entry.name)) {
+				talkByName.set(entry.name, entry);
+				added = true;
+			}
+		}
+		return { tasks: [...taskById.values()], talkMembers: [...talkByName.values()], added };
 	}
 
 	/** /** Restore this team's unresolved pause state at startup or reload. */
 	private loadPauseState(): void {
 		const file = pauseStateFile(this.paths);
-		if (!existsSync(file)) return;
+		// * A missing file is the truth "nothing is paused": keeping the old snapshot would leave this session paused forever after another
+		// * foreground resumed (its resume removes the file), and a fresh pause would be overwritten by that stale snapshot.
+		if (!existsSync(file)) {
+			this.paused = false;
+			this.pausedReason = undefined;
+			this.pausedTasks = [];
+			this.pausedTalkMembers = [];
+			this.pausedTalkOwners.clear();
+			return;
+		}
 		try {
 			const raw = JSON.parse(readFileSync(file, "utf8")) as {
 				version?: number;
@@ -1908,9 +2260,19 @@ export class StewardRuntime {
 							Boolean(this.team.members[t.target]),
 					)
 				: [];
-			const talkMembers = Array.isArray(raw.talkMembers)
-				? raw.talkMembers.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
+			// * Talk-only pause entries carry the foreground that wrote them (`{ name, by }`); plain strings are the legacy single-instance form.
+			const talkEntries = Array.isArray(raw.talkMembers)
+				? (raw.talkMembers as unknown[])
+						.map((n): { name: string; by?: string } | undefined =>
+							typeof n === "string"
+								? { name: n }
+								: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
+									? { name: (n as { name: string }).name, ...(typeof (n as { by?: unknown }).by === "string" ? { by: (n as { by: string }).by } : {}) }
+									: undefined,
+						)
+						.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name]))
 				: [];
+			const talkMembers = talkEntries.map((entry) => entry.name);
 			if (raw.usageSnapshot !== undefined) {
 				this.usageTracker.importSnapshot(raw.usageSnapshot, (taskId) => {
 					if (this.taskStore.readFault !== undefined) return true;
@@ -1918,12 +2280,15 @@ export class StewardRuntime {
 					return Boolean(rec && rec.metricStatus !== "done");
 				});
 			}
-			if (raw.paused === true || tasks.length > 0 || talkMembers.length > 0) {
-				this.paused = raw.paused === true;
-				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
-				this.pausedTasks = tasks;
-				this.pausedTalkMembers = talkMembers;
-			}
+			// * The team-wide switch is `paused` alone: a file that only carries member entries (a member's own talk-only/retry pause) must not turn
+			// * the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
+			// * fresh instance can resume everything the file lists. An explicit `paused: false` with empty live entries also clears stale in-memory state.
+			this.paused = raw.paused === true;
+			this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
+			this.pausedTasks = tasks;
+			this.pausedTalkMembers = talkMembers;
+			this.pausedTalkOwners.clear();
+			for (const entry of talkEntries) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
 		} catch {
 			// // A corrupted pause-state file does not affect normal startup.
 		}
@@ -2303,8 +2668,9 @@ export class StewardRuntime {
 		// // Redelivery dedup does exactly two things: replay a completed reply for the same requestId; merge a retry with a new id but the same shape into the still-running first call.
 		// // A late reply frame is still handed back to the caller normally: nothing is swallowed here, and the generation/permission check order is unchanged.
 		const requestId = typeof request.requestId === "string" ? request.requestId : "";
-		const shape = memberRpcShapeKey(member, request);
-		const replyKey = `${member}\u0000${requestId}`;
+		const generation = sender.generation ?? 1;
+		const shape = memberRpcShapeKey(member, generation, request);
+		const replyKey = `${member}#${generation}\u0000${requestId}`;
 		if (requestId) {
 			const cached = this.memberRpcReplies.get(replyKey);
 			if (cached && cached.shape === shape) return cached.reply;
@@ -2356,6 +2722,7 @@ export class StewardRuntime {
 		assigner?: string,
 		source?: "user",
 		brief?: TaskBrief,
+		actorGeneration?: number,
 	): Promise<TalkResult> {
 		// // Check emptiness on the original body first, then compose the contract: `formatTaskBrief()` already produces non-empty text as soon as one contract field exists,
 		// // so a blank body would only be judged at `insert()` and effectively be "revived" by the contract into a ticket. Emptiness is judged by **visible characters**:
@@ -2378,6 +2745,7 @@ export class StewardRuntime {
 			...(brief?.isolate ? { isolate: true } : {}),
 			...(brief?.readOnly ? { readOnly: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
+			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
 	}
 
@@ -2397,14 +2765,20 @@ export class StewardRuntime {
 		return this.tasks.sendTalk(from, targetRaw, text, taskId, signal);
 	}
 
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult> {
-		return this.tasks.reworkTask(from, taskId, text, signal);
+	reworkTask(
+		from: string,
+		taskId: string,
+		text: string,
+		signal?: AbortSignal,
+		actorGeneration?: number,
+	): Promise<ReworkTaskResult> {
+		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration);
 	}
 
 	finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
 	}
@@ -2412,7 +2786,7 @@ export class StewardRuntime {
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number } = {},
 	): Promise<BatchFinishTaskResult> {
 		return this.tasks.finishTasks(actor, taskIds, options);
 	}
@@ -2421,8 +2795,9 @@ export class StewardRuntime {
 		actor: string,
 		taskId: string,
 		patch: TaskPatchInput,
+		actorGeneration?: number,
 	): Promise<UpdateTaskResult> {
-		return this.tasks.updateTask(actor, taskId, patch).then((result) => {
+		return this.tasks.updateTask(actor, taskId, patch, actorGeneration).then((result) => {
 			// // A boss contract change may carry a direct write to disk: refresh the skeleton from the latest worktree once it succeeds.
 			if (result.ok && actor === "boss") {
 				try {
@@ -2469,6 +2844,7 @@ export class StewardRuntime {
 			readOnly?: boolean;
 			files?: string[];
 			brief?: TaskBrief;
+			actorGeneration?: number;
 		} = {},
 	): Promise<TalkResult> {
 		return this.tasks.insert(target, text, opts);

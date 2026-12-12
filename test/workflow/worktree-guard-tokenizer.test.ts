@@ -246,3 +246,543 @@ it("worktree guard tokenizer: expansion/locale/split-string handling adds no fal
 		).toBe(false);
 	}
 });
+
+it("worktree guard tokenizer: git aliases (`-c alias.*`, `--config-env` and configured aliases) cannot smuggle the stash subcommand", () => {
+	// `git -c alias.x=stash x` runs a real stash while the literal subcommand is just `x`.
+	const blockedAliases = [
+		"git -c alias.x=stash x",
+		"git -c alias.x=stash x pop",
+		"git -c alias.q=stash q",
+		"git -c alias.x=stash -C /repo x",
+		"git --config-env=alias.x=STASH_ENV x",
+		"git -c alias.x=!git stash x",
+		"git -c 'alias.x=!git stash' x",
+		"git -c alias.a=x -c alias.x=stash a",
+		"git -c alias.s=stash s stash",
+	];
+	for (const cmd of blockedAliases) {
+		expect(containsGitStashCommand(cmd), `a git alias smuggling stash must be blocked: ${cmd}`).toBe(true);
+	}
+	// A non-stash alias, an unrelated override and a plain `git config` write stay allowed (writing the alias is not the dangerous action).
+	const allowedAliases = [
+		"git -c alias.x=status x",
+		"git -c alias.x=log -c user.name=x x",
+		"git -c user.name=foo status",
+		"git config alias.q stash",
+		"git log --grep=alias.x=stash",
+		"echo 'git -c alias.x=stash x'",
+	];
+	for (const cmd of allowedAliases) {
+		expect(containsGitStashCommand(cmd), `a command that does not run the stash subcommand must pass: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: command-prefix environment cannot redefine aliases; a comment inside a plain alias value cannot run stash", () => {
+	// git resolves `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n`, `GIT_CONFIG_GLOBAL` and `env`-prefixed assignments *before* it
+	// looks at any config file, so a prefix can define `alias.e=stash` without the guard's own environment seeing it.
+	const blockedPrefixes = [
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e GIT_CONFIG_VALUE_0=stash git e",
+		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e GIT_CONFIG_VALUE_0=stash git e",
+		"GIT_CONFIG_GLOBAL=/x.cfg git q",
+		"env GIT_CONFIG_GLOBAL=/x.cfg git q",
+		"GIT_CONFIG_SYSTEM=/x.cfg git q",
+	];
+	for (const cmd of blockedPrefixes) {
+		expect(containsGitStashCommand(cmd), `a prefix environment must not hide an alias: ${cmd}`).toBe(true);
+	}
+	// A resolvable injected alias and a harmless prefix stay allowed, builtin git subcommands keep working under an opaque prefix.
+	const allowedPrefixes = [
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e GIT_CONFIG_VALUE_0=log git e",
+		"GIT_CONFIG_NOSYSTEM=1 git status",
+		"env GIT_CONFIG_GLOBAL=/x.cfg git status",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x git status",
+	];
+	for (const cmd of allowedPrefixes) {
+		expect(containsGitStashCommand(cmd), `a prefix that cannot reach stash must pass: ${cmd}`).toBe(false);
+	}
+	// git refuses to run a plain (non-`!`) alias value carrying a `#`/`;` token: `git -c 'alias.x=stash # c' x`
+	// dies with "fatal: subcommand wasn't specified" instead of stashing, so this is not a bypass.
+	for (const cmd of [
+		"git -c 'alias.x=stash # c' x",
+		"git -c 'alias.x=stash #c' x",
+		"git -c 'alias.x=stash #' x",
+		"git -c 'alias.x=stash # c' y",
+	]) {
+		expect(containsGitStashCommand(cmd), `a plain alias value that git refuses to expand must not block: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: a folded shell expansion in a `-c` value (or an empty value) is unknown, while literal quotes still pass", () => {
+	// Round 4: the tokenizer drops `$(...)`/`$V`/backticks, so `alias.z=$(echo stash)` folds to the empty value `alias.z=` and
+	// used to look harmless. Every such word is marked and treated as unknown instead of being guessed back to text.
+	const blocked = [
+		'git -c "alias.z=$(echo stash)" z',
+		'git -c "alias.z=`echo stash`" z',
+		'git -c "alias.z=$V" z',
+		'git -c "alias.z=${V:-stash}" z',
+		"git -c 'alias.z=$(echo stash)' z",
+		"git -c alias.z= z",
+		'git "$SUB" stash',
+	];
+	for (const cmd of blocked) {
+		expect(containsGitStashCommand(cmd), `a value the shell may still expand must block: ${cmd}`).toBe(true);
+	}
+	const allowed = [
+		"git -c 'alias.x=stash # c' x",
+		'git -c "alias.z=log" z',
+		"git -c alias.z=log z",
+		'echo "$HOME"',
+		"npx tsc --noEmit",
+		"git status",
+	];
+	for (const cmd of allowed) {
+		expect(containsGitStashCommand(cmd), `a literal value or a non-git command must pass: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: an expansion in the command position of git or a package-manager launcher fails closed", () => {
+	// `git $(echo stash)` / `SUB=stash; git $SUB` run stash in a real shell; the folded word may also vanish and shift the
+	// next word into the command slot, so an expansion-built command position is never read as harmless.
+	for (const cmd of ["git $(echo stash)", "SUB=stash; git $SUB", 'git "$SUB"', "git $(true) stash", "git $E"]) {
+		expect(containsGitStashCommand(cmd), `an expansion at the git subcommand position must block: ${cmd}`).toBe(true);
+	}
+	for (const cmd of [
+		"npx $(echo pnpm) install",
+		"corepack $(echo pnpm) install",
+		"pnpm $(echo add)",
+		"pnpm $(echo dlx) tsc",
+		"npm $(echo exec) -- pnpm install",
+	]) {
+		expect(
+			containsWorktreeDepInstallCommand(cmd),
+			`an expansion at a launcher/manager command position must block: ${cmd}`,
+		).toBe(true);
+	}
+	// Ordinary argument expansions must keep working: only command positions are treated as unknown.
+	for (const cmd of [
+		"git log $RANGE",
+		'git commit -m "$MSG"',
+		"git diff --stat $BASE",
+		"git merge-base $A $B",
+		"git ls-tree HEAD",
+		"npx tsc --noEmit",
+		"pnpm run build",
+		"pnpm test $SPEC",
+		'echo "$HOME"',
+	]) {
+		expect(containsGitStashCommand(cmd), `argument expansion must stay allowed: ${cmd}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(cmd), `argument expansion must stay allowed: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: an unresolvable alias table does not block builtin and plumbing subcommands", () => {
+	// `GIT_CONFIG_PARAMETERS` makes the whole alias table unknown; git still runs a builtin before any `alias.<name>`,
+	// so ordinary work such as `git merge-base` or `git ls-tree` must not be refused.
+	const unknownTable = 'GIT_CONFIG_PARAMETERS="\'x\'=\'y\'" ';
+	for (const cmd of [
+		"git merge-base HEAD~1 HEAD",
+		"git ls-tree HEAD",
+		"git hash-object -w notes.md",
+		"git merge-tree a b",
+		"git rev-parse HEAD",
+		"git write-tree",
+	]) {
+		expect(
+			containsGitStashCommand(unknownTable + cmd),
+			`a builtin must stay allowed with an unknown alias table: ${cmd}`,
+		).toBe(false);
+	}
+	// A non-builtin word may be a hidden stash alias, so it stays refused.
+	for (const cmd of ["git q", "git deploy"]) {
+		expect(containsGitStashCommand(unknownTable + cmd), `a non-builtin word must stay blocked: ${cmd}`).toBe(true);
+	}
+});
+
+it("worktree guard tokenizer: scope-redirecting env, non-literal `-c` values and `GIT_CONFIG_PARAMETERS` fail closed", () => {
+	// Round 3 P1: a prefix may move the repository (`GIT_DIR`), expand a `-c` value, or define an alias through
+	// `GIT_CONFIG_PARAMETERS`; when the guard cannot mirror the source it must block, not guess.
+	const blocked = [
+		"GIT_DIR=/tmp/other/.git git q",
+		"GIT_WORK_TREE=/tmp/other git q",
+		"GIT_INDEX_FILE=/tmp/x git q",
+		"GIT_OBJECT_DIRECTORY=/tmp/x git q",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=/tmp/x git q",
+		"GIT_NAMESPACE=ns git q",
+		"env GIT_DIR=/tmp/other/.git git q",
+		"git -c 'alias.x=$V' x",
+		"git -c 'alias.x=`id`' x",
+		"git -c 'alias.x=a\\b' x",
+		"GIT_CONFIG_PARAMETERS=\"'alias.e'='stash'\" git e",
+		"GIT_CONFIG_PARAMETERS=\"'alias.e'='stash'\" env git e",
+		"GIT_CONFIG_PARAMETERS=\"'alias.e'='it'\\''s'\" git e",
+		// An unbounded GIT_CONFIG_COUNT would make the guard walk millions of entries; the cap fails closed instead.
+		"GIT_CONFIG_COUNT=50000000 GIT_CONFIG_KEY_0=alias.e GIT_CONFIG_VALUE_0=stash git e",
+		// A prefix PATH can shadow `git` itself with a fake git-q shim.
+		"PATH=/tmp/fake git q",
+	];
+	for (const cmd of blocked) {
+		expect(containsGitStashCommand(cmd), `an unresolvable prefix source must block: ${cmd}`).toBe(true);
+	}
+	const allowed = [
+		"GIT_DIR=/tmp/other/.git git status",
+		"git -c alias.x=status x",
+		"GIT_CONFIG_PARAMETERS=\"'alias.e'='log'\" git e",
+		"GIT_CONFIG_PARAMETERS=\"'alias.e'='stash'\" git status",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e GIT_CONFIG_VALUE_0=log git e",
+		"PATH=/tmp/fake git status",
+		"git status",
+	];
+	for (const cmd of allowed) {
+		expect(containsGitStashCommand(cmd), `a prefix the guard fully understands must pass: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: package-manager launchers (npx, corepack, yarn dlx, pnpm dlx/exec) resolve to the target binary", () => {
+	const blockedLaunchers = [
+		"npx -y pnpm install",
+		"npx --yes pnpm install",
+		"npx pnpm@9 install",
+		"npx -p pnpm pnpm add -D foo",
+		"pnpx pnpm install",
+		"corepack pnpm install",
+		"corepack pnpm@8 install",
+		"corepack pnpm add -D foo",
+		"yarn dlx pnpm install",
+		"yarn exec pnpm install",
+		"pnpm dlx pnpm install",
+		"pnpm exec pnpm install",
+		"pnpm x pnpm install",
+		"./node_modules/.bin/pnpm.cjs install",
+		"pnpm.cjs install",
+		"npx --yes corepack pnpm install",
+		"npm exec -- pnpm install",
+		"npm x pnpm install",
+		"bunx pnpm install",
+	];
+	for (const cmd of blockedLaunchers) {
+		expect(containsWorktreeDepInstallCommand(cmd), `a launcher reaching a real install must be blocked: ${cmd}`).toBe(true);
+	}
+	// Launchers that end up running a non package-manager binary, or a read-only manager subcommand, stay allowed.
+	const allowedLaunchers = [
+		"npx tsc --noEmit",
+		"npx vitest run test/workflow",
+		"npx biome check src",
+		"npx pnpm check",
+		"corepack enable",
+		"corepack use pnpm@9",
+		"yarn dlx tsc",
+		"yarn test",
+		"pnpm dlx tsc",
+		"pnpm exec tsc",
+		"pnpm check && npx tsc",
+		"npm exec -- tsc --noEmit",
+		"npx pnpm test",
+	];
+	for (const cmd of allowedLaunchers) {
+		expect(containsWorktreeDepInstallCommand(cmd), `a launcher that does not mutate dependencies must pass: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard: alias and launcher bypasses reach the blocker with a reason", () => {
+	for (const command of ["git -c alias.x=stash x", "npx -y pnpm install", "corepack pnpm install"]) {
+		const blocked = checkWorktreeToolCall({ toolName: "bash", input: { command } }, "/repo", { isolated: true });
+		expect(blocked?.block, command).toBe(true);
+		expect(blocked?.reason.length, command).toBeGreaterThan(0);
+	}
+});
+
+it("worktree guard tokenizer: an outer `-c` alias table survives a nested `!` alias and keeps blocking stash", () => {
+	// git keeps the outer `-c` values for the child process the `!` alias runs, so `git x` inside `!git x` still resolves the
+	// outer `alias.x`; losing that context in the recursion is a real one-line bypass.
+	for (const cmd of [
+		"git -c alias.x=stash -c 'alias.s=!git x' s",
+		"git -c alias.x=stash -c 'alias.s=!git x -q' s",
+		"git -c alias.q=stash -c 'alias.s=!git q' s",
+		'git -c alias.x=stash -c "alias.s=!git x" s',
+		"git -c alias.s='!git stash' s",
+		"git -c alias.s='!sh -c \"git stash\"' s",
+	]) {
+		expect(containsGitStashCommand(cmd), `a nested ! alias must keep the outer -c table: ${cmd}`).toBe(true);
+	}
+	// A nested alias whose target is a builtin or an unrelated command stays allowed.
+	for (const cmd of ["git -c alias.s='!git status' s", "git -c alias.s='!git log' s", "git -c alias.s='!echo hi' s"]) {
+		expect(containsGitStashCommand(cmd), `a benign nested ! alias must stay allowed: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: xargs and the other transparent wrappers hand over the inner command head", () => {
+	for (const cmd of [
+		"xargs -a /dev/null git stash",
+		"xargs -I {} git stash",
+		"xargs -n1 -P2 -- git stash",
+		"xargs -0 git stash",
+		"xargs -L 4 -s 512 git stash",
+		"sudo git stash",
+		"sudo -u root git stash",
+		"doas -u root git stash",
+		"ionice -c3 git stash",
+		"stdbuf -oL git stash",
+		"watch -n 2 git stash",
+		"env -i ionice -c 3 git stash",
+		"timeout 5 xargs -a /dev/null git stash",
+		"xargs -a /dev/null pnpm install",
+		// `xargs` without `-a` appends words read from stdin (`printf stash | xargs git` becomes `git stash`), so a guarded
+		// inner head is unknown rather than allowed, even when its visible arguments look benign.
+		"xargs -I {} pnpm test",
+		"sudo npx -y pnpm install",
+	]) {
+		const blocked = containsGitStashCommand(cmd) || containsWorktreeDepInstallCommand(cmd);
+		expect(blocked, `a wrapper must not hide the inner command: ${cmd}`).toBe(true);
+	}
+	// Wrapper options must not swallow an ordinary command into a false positive.
+	for (const cmd of [
+		"xargs -n1 echo",
+		"xargs -a list.txt wc -l",
+		"sudo -u root git status",
+		"watch -n 5 git status",
+		"ionice -c 3 git log --oneline",
+		"stdbuf -oL git log",
+		"timeout 5 git log",
+	]) {
+		expect(containsGitStashCommand(cmd), `wrapper + benign command must stay allowed: ${cmd}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(cmd), `wrapper + benign command must stay allowed: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: a builtin subcommand wins over an alias of the same name", () => {
+	// git resolves `alias.<name>` only when `<name>` is not a builtin, so `git -c alias.log=stash log` still runs `log`.
+	for (const cmd of [
+		"git -c alias.log=stash log",
+		"git -c alias.status=stash status",
+		"git -c alias.diff=stash diff",
+		"git -c alias.show=stash show HEAD",
+		"git config alias.log stash && git log",
+	]) {
+		expect(containsGitStashCommand(cmd), `a builtin name must stay allowed: ${cmd}`).toBe(false);
+	}
+	// A non-builtin name configured as a stash alias still blocks.
+	for (const cmd of ["git -c alias.q=stash q", "git -c alias.deploy=stash deploy"]) {
+		expect(containsGitStashCommand(cmd), `a non-builtin alias must still block: ${cmd}`).toBe(true);
+	}
+});
+
+it("worktree guard tokenizer: an unknown launcher cannot run the command sitting in its arguments (R1)", () => {
+	// These programs are not in `TRANSPARENT_WRAPPERS`; each one really executes the command it is given, so the generic
+	// word-start scan has to catch them without a per-program table entry.
+	for (const cmd of [
+		"flock /tmp/lock git stash",
+		"flock -c /tmp/lock git stash",
+		"setsid git stash",
+		"chrt -f 1 git stash",
+		"taskset -c 0 git stash",
+		"script -qc 'git stash' /dev/null",
+		"nsenter -t 1 -m git stash",
+		"strace -f git stash",
+		"docker exec c git stash",
+		"nohup setsid git stash",
+		"env -i setsid git stash",
+		"watch -n 0.1 'git stash'",
+		"watch 'git stash'",
+		"npx -c 'git stash'",
+	]) {
+		expect(containsGitStashCommand(cmd), `an unknown launcher must be caught: ${cmd}`).toBe(true);
+	}
+	// The same rule must not block commands whose head cannot execute its arguments.
+	for (const cmd of [
+		"rg git stash",
+		"rg 'git stash' src",
+		"grep -rn 'git stash' docs",
+		"echo git stash",
+		"git commit -m 'git stash'",
+		"git log --grep 'git stash'",
+		"node --test test/x.test.ts",
+		"sed -n 'git stash' file",
+		"ls node_modules/regex",
+	]) {
+		expect(containsGitStashCommand(cmd), `a passive head must stay allowed: ${cmd}`).toBe(false);
+	}
+	// The generic scan applies to the install guard too (`flock /tmp/lock pnpm install` really installs).
+	for (const cmd of ["flock /tmp/lock pnpm install", "setsid pnpm install", "script -qc 'pnpm install' /dev/null"]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `an unknown launcher must be caught: ${cmd}`).toBe(true);
+	}
+	expect(containsWorktreeDepInstallCommand("rg 'pnpm install' docs"), "a passive head stays allowed").toBe(false);
+});
+
+it("worktree guard tokenizer: a builtin name is case-sensitive, so `alias.LOG=stash LOG` really stashes", () => {
+	// git dispatches the typed spelling: `LOG` is not the builtin `log`, so the alias wins and runs stash.
+	for (const cmd of ["git -c alias.LOG=stash LOG", "git -c alias.Log=stash Log", "git -c alias.STASH=stash STASH"]) {
+		expect(containsGitStashCommand(cmd), `a differently-cased builtin name still runs the alias: ${cmd}`).toBe(true);
+	}
+	// The real builtin spelling always wins over an alias of the same name.
+	for (const cmd of ["git -c alias.log=stash log", "git -c alias.status=stash status"]) {
+		expect(containsGitStashCommand(cmd), `an exact builtin name must stay allowed: ${cmd}`).toBe(false);
+	}
+	// `git STASH` without any alias is not a command at all (git errors out), so it is not a stash.
+	expect(containsGitStashCommand("git STASH")).toBe(false);
+});
+
+it("worktree guard tokenizer: `xargs` reading stdin cannot be read statically, so a guarded inner head fails closed", () => {
+	// `printf stash | xargs git` appends the stdin words to the command line and really runs `git stash`.
+	for (const cmd of [
+		"printf stash | xargs git",
+		"printf 'stash\\n' | xargs git",
+		"xargs git",
+		"xargs sh -c",
+		"cat list | xargs sh -c 'git stash'",
+		"xargs -n1 -P2 git",
+	]) {
+		expect(containsGitStashCommand(cmd), `stdin-fed xargs must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["printf install | xargs pnpm", "cat list | xargs pnpm"]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `stdin-fed xargs must fail closed: ${cmd}`).toBe(true);
+	}
+	// A passive inner head cannot execute the stdin words, and `-a` supplies them from a file instead of stdin.
+	for (const cmd of ["ls | xargs -n1 echo", "echo x | xargs -n1 echo", "xargs -a /dev/null echo hi"]) {
+		expect(containsGitStashCommand(cmd), `a passive inner head stays allowed: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: manager shell payloads, stdin-fed shells and passive name-taking heads", () => {
+	// `npm x -c "git stash"` really stashes: the payload of `-c`/`--call` (and everything after `--`) is a shell command.
+	for (const cmd of [
+		"npm exec -c 'git stash'",
+		"npm exec --call 'git stash'",
+		"npm x -c 'git stash'",
+		"pnpm exec -c 'git stash'",
+		"yarn exec -c 'git stash'",
+		"bun x -c 'git stash'",
+		"npm exec -- sh -c 'git stash'",
+		"env -i npm x -c 'git stash'",
+	]) {
+		expect(containsGitStashCommand(cmd), `a manager shell payload must be caught: ${cmd}`).toBe(true);
+	}
+	// A shell reading its payload from stdin (pipe, here-string, heredoc) hides the command, so it fails closed.
+	for (const cmd of [
+		"printf 'git stash' | sh",
+		"printf 'git stash' | bash",
+		"cat script | sh -s",
+		"bash -s <<< 'git stash'",
+		"sh <<'EOF'\ngit stash\nEOF",
+		"sh <<< \"git stash\"",
+	]) {
+		expect(containsGitStashCommand(cmd), `a stdin-fed shell must fail closed: ${cmd}`).toBe(true);
+	}
+	// Same for the install guard: the manager payload and the stdin feed both reach the inner command.
+	for (const cmd of ["npm x -c 'pnpm install'", "npm exec -c 'pnpm install'", "printf 'pnpm install' | sh"]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `an install payload must be caught: ${cmd}`).toBe(true);
+	}
+	// Commands whose arguments are names, not programs, stay allowed (`mkdir -p git stash` creates two directories).
+	for (const cmd of [
+		"mkdir -p git stash",
+		"touch git stash",
+		"rm -rf git stash",
+		"cp git stash /tmp/",
+		"test -d git stash",
+		"chmod +x git stash",
+		"ls git stash",
+		"install git stash /tmp/",
+	]) {
+		expect(containsGitStashCommand(cmd), `a name-taking head must stay allowed: ${cmd}`).toBe(false);
+	}
+	// A manager that is not launching a shell command and a shell handed a script file stay allowed.
+	for (const cmd of [
+		"npm exec vitest run test/x.test.ts",
+		"npm run build",
+		"npm exec -- pnpm test",
+		"bash scripts/unit.mjs",
+		"bash -lc 'git status'",
+		"printf 'git stash'",
+	]) {
+		expect(containsGitStashCommand(cmd), `an ordinary manager/shell invocation stays allowed: ${cmd}`).toBe(false);
+	}
+});
+
+it("worktree guard tokenizer: a stdin script device and a shell payload built at run time are unknown", () => {
+	// A shell whose script operand is the stdin device reads a payload the guard cannot see.
+	for (const cmd of [
+		"bash /dev/stdin <<< 'git stash'",
+		"printf 'git stash' | bash /dev/stdin",
+		"sh /dev/fd/0",
+		"sh /proc/self/fd/0 <<< 'git stash'",
+		"bash /dev/stdin",
+	]) {
+		expect(containsGitStashCommand(cmd), `a stdin script device must fail closed: ${cmd}`).toBe(true);
+	}
+	// `bash -c "$(…)"` / `bash -c '`cmd`'` executes text produced at run time.
+	for (const cmd of [
+		"bash -c \"$(printf 'git stash')\"",
+		"bash -c '`git stash`'",
+		"sh -c \"`git stash -q`\"",
+		"bash -lc \"$(cat script)\"",
+	]) {
+		expect(containsGitStashCommand(cmd), `a run-time built -c payload must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["printf 'pnpm install' | bash /dev/stdin", "bash -c \"$(printf 'pnpm install')\""]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `the install guard must fail closed too: ${cmd}`).toBe(true);
+	}
+	// A static `-c` payload and a real script file are still read normally.
+	for (const cmd of ["bash -c 'git status'", "bash -c \"pnpm test\"", "bash scripts/unit.mjs", "sh ./run.sh --verbose"]) {
+		expect(containsGitStashCommand(cmd), `a static shell invocation stays allowed: ${cmd}`).toBe(false);
+	}
+	expect(containsWorktreeDepInstallCommand("bash -c 'pnpm test'"), "a static install-free payload stays allowed").toBe(false);
+});
+
+it("worktree guard tokenizer: sed/ed `e` scripts and stdin redirects hand over text the guard cannot read", () => {
+	// `sed 'e cmd' f` / `printf … | sed e`: every input line is executed as a shell command.
+	for (const cmd of [
+		"sed 'e git stash' f",
+		"sed -n '1e git stash -q' f",
+		"sed 'e pnpm install' f",
+		"printf 'git stash' | sed e",
+		"printf 'pnpm install' | gsed -e 'e'",
+		"printf 'e git stash' | ed",
+		"ed notes.txt",
+		"printf 'git stash' | ex",
+	]) {
+		expect(containsGitStashCommand(cmd), `a dynamic sed/ed script must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["sed 'e pnpm install' f", "printf 'pnpm install' | sed e", "printf 'e pnpm install' | ed"]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `the install guard must fail closed too: ${cmd}`).toBe(true);
+	}
+
+	// `bash < f` / `bash < <(…)`: stdin carries the script, and no operand names a script file.
+	for (const cmd of ["bash < f", "bash < <(printf 'git stash')", "sh < ./run.sh", "bash -cl 'git stash'"]) {
+		expect(containsGitStashCommand(cmd), `a stdin-redirected shell must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["bash < ./script.sh", "sh < ./run.sh <<< 'git stash'"]) {
+		expect(containsGitStashCommand(cmd), `a stdin-redirected script file is unknown: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["bash script.sh", "bash -c 'git status'"]) {
+		expect(containsGitStashCommand(cmd), `a script file stays readable: ${cmd}`).toBe(false);
+	}
+
+	// An ordinary sed script, a bare/`-l` shell and a script operand never run shell text.
+	for (const cmd of ["sed -i 's/one/two/' f", "sed -n 'p' f", "grep -l git f", "bash -l", "bash -cl bash", "sh run.sh < input"]) {
+		expect(containsGitStashCommand(cmd), `a static command stays allowed: ${cmd}`).toBe(false);
+	}
+	expect(containsWorktreeDepInstallCommand("sed -i 's/one/two/' f"), "an ordinary in-place sed stays allowed").toBe(false);
+});
+
+it("worktree guard tokenizer: value-taking shell options and glued redirections keep the stdin form unknown", () => {
+	// `bash -O extglob` / `bash --rcfile r`: the option value must not be mistaken for a script operand, so the redirection
+	// still stands for stdin.
+	for (const cmd of [
+		"bash -O extglob < f",
+		"bash -O extglob -- < f",
+		"bash --rcfile r < f",
+		"bash --init-file r < f",
+		"sh -o posix < f",
+		"bash --rcfile=r < f",
+		"bash -O extglob <<< 'git stash'",
+	]) {
+		expect(containsGitStashCommand(cmd), `a redirected stdin behind a value-taking option must fail closed: ${cmd}`).toBe(true);
+	}
+	// Redirection operators glued to the head word (`bash<f`, `bash<<<'git stash'`) are split before matching.
+	for (const cmd of ["bash<f", "bash<<<'git stash'", "sh<./run.sh", "bash -O extglob<f"]) {
+		expect(containsGitStashCommand(cmd), `a glued redirection must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["bash -O extglob run.sh", "bash --rcfile r script.sh", "sh -o posix run.sh", "ls 2>/dev/null", "bash run.sh > out.txt"]) {
+		expect(containsGitStashCommand(cmd), `a script operand behind a value-taking option stays allowed: ${cmd}`).toBe(false);
+	}
+	expect(containsWorktreeDepInstallCommand("bash<<<'pnpm install'"), "the install guard splits the same glue").toBe(true);
+});

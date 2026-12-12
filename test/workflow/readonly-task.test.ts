@@ -270,6 +270,91 @@ it("shell guard for read-only analysis tasks: judge the raw command before injec
 	expect(guardReadOnlyTaskBashCall({ toolName: "bash", input: {} }, "/repo", { isolated: true })).toBeUndefined();
 });
 
+it("degraded allowlist (no bwrap) blocks tsc and package-script options that still write files, while plain read-only checks keep passing", () => {
+	const guarded = (command: string): string | undefined =>
+		guardReadOnlyTaskBashCall({ toolName: "bash", input: { command } }, "/repo", {
+			isolated: true,
+			sandboxAvailable: () => false,
+		})?.reason;
+
+	// Reviewer-verified bypasses: both really write files, so the allowlist tier must refuse them before spawning.
+	expect(guarded("tsc --noEmit false --outDir dist -p tsconfig.json")).toBe(READONLY_TASK_BASH_BLOCK_REASON);
+	expect(guarded("pnpm unit --reporter=junit --outputFile=x.xml")).toBe(READONLY_TASK_BASH_BLOCK_REASON);
+
+	// Equivalent spellings of "emit anyway": explicit boolean values, emit/build-info/trace switches, build/watch/init modes.
+	const blocked = [
+		"tsc --noEmit false -p tsconfig.json",
+		"tsc -p tsconfig.json --noEmit 0",
+		"tsc --noEmit=FALSE -p tsconfig.json",
+		"tsc --noEmit --outDir dist -p tsconfig.json",
+		"tsc --noEmit --outFile bundle.js -p tsconfig.json",
+		"tsc --noEmit --declarationDir types -p tsconfig.json",
+		"tsc --noEmit --incremental -p tsconfig.json",
+		"tsc --noEmit --tsBuildInfoFile .tsbuildinfo -p tsconfig.json",
+		"tsc --noEmit --generateTrace trace -p tsconfig.json",
+		"tsc --build tsconfig.json",
+		"tsc -b tsconfig.json",
+		"tsc --watch -p tsconfig.json",
+		"tsc --init",
+		// Package-script flags that write reports/coverage or load executable config files.
+		"pnpm unit --reporter=junit",
+		"pnpm test --reporter junit --outputFile=x.xml",
+		"pnpm unit --reporters=json",
+		"pnpm test --output-file report.txt",
+		"pnpm test --outputDirectory out",
+		"pnpm test --coverage",
+		"pnpm unit --coverage.reporters=json",
+		// Biome `--suppress` rewrites files in place (reviewer-verified bypass), and cache flags persist their cache files.
+		"pnpm lint --suppress --only=style",
+		"pnpm lint --suppress",
+		"pnpm test --cache",
+		"pnpm unit --cacheDir .cache",
+		"pnpm test --config ./vitest.config.ts",
+		"pnpm lint --config eslint.config.ts",
+		// Reporters still write or execute code unless they are the built-in `verbose`; any config loader but `native` bundles/executes.
+		"pnpm unit --reporter=./custom-reporter.js",
+		"pnpm unit --reporter verbose --outputFile=x.xml",
+		"pnpm unit --configLoader bundle",
+		"pnpm unit --configLoader=./loader.js",
+		// `pnpm <script>` forwards its arguments to the script (`typecheck` is `tsc --noEmit && tsc -p tsconfig.test.json --noEmit`),
+		// so the same tsc emission switches reach `tsc` through the package manager (reviewer-verified emit/tsbuildinfo writes).
+		"pnpm typecheck --noEmit false",
+		"pnpm typecheck --noEmit=false",
+		"pnpm typecheck --noEmit 0",
+		"pnpm typecheck --incremental",
+		"pnpm typecheck --tsBuildInfoFile .tsbuildinfo",
+		"pnpm typecheck --outDir dist",
+		"pnpm typecheck --emitDeclarationOnly",
+		"pnpm run typecheck --noEmit false --outDir dist",
+		"pnpm check --noEmit false",
+	];
+	for (const command of blocked) expect(guarded(command), `must be blocked: ${command}`).toBe(READONLY_TASK_BASH_BLOCK_REASON);
+
+	// Safe read-only research must keep passing: a bare --noEmit check, plain script runs and npm's read-only queries.
+	const allowed = [
+		"tsc --noEmit",
+		"tsc --noEmit -p tsconfig.json",
+		"tsc --noEmit --pretty false src/a.ts",
+		"pnpm unit",
+		"pnpm test",
+		"pnpm lint",
+		"pnpm run check:docs",
+		"pnpm list --outdated",
+		"pnpm lint --only=style",
+		"pnpm test --no-cache",
+		"pnpm typecheck",
+		"pnpm typecheck --noEmit",
+		"pnpm typecheck --pretty false",
+		"pnpm unit --reporter=verbose",
+		"pnpm unit --reporter verbose",
+		"pnpm unit --configLoader native",
+		"pnpm unit --configLoader=native",
+		"pnpm unit --reporter=verbose --configLoader native",
+		"git status",
+	];
+	for (const command of allowed) expect(guarded(command), `must pass: ${command}`).toBeUndefined();
+});
+
 it("with bwrap the read-only task command runs in the kernel read-only sandbox and the sandbox command still carries the pnpm env prefix", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-sandbox-"));
 	try {

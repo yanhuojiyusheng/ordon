@@ -1,0 +1,162 @@
+import { expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { alignDepartments } from "../../src/team/department.ts";
+import { ensureDirs, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { loadHandover } from "../../src/workflow/handover.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { hireStaff, internals } from "../extension/_receipt-fixture.ts";
+import type { InsertRecord } from "../extension/_receipt-fixture.ts";
+
+type Handler = (...args: unknown[]) => unknown;
+
+// The report channel is the real pool event channel the runtime subscribes to at `start()`; the sender is resolved by codename.
+const eventHandlerOf = (runtime: StewardRuntime): Handler => {
+	const handler = runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2);
+	if (!handler) throw new Error("runtime should subscribe to member events");
+	return handler as Handler;
+};
+
+const sendReport = (handler: Handler, reportKind: "blocker" | "progress", text: string): void => {
+	handler("w1", {
+		kind: "report",
+		generation: 1,
+		from: "Alex",
+		to: "m1",
+		text,
+		escalate: false,
+		department: "docs",
+		reportKind,
+	});
+};
+
+const pendingInDocs = (paths: ReturnType<typeof stewardPaths>): Array<{ text: string; kind?: string; from?: string; to?: string }> => {
+	const book = loadHandover(paths);
+	return book?.departments.docs?.items ?? [];
+};
+
+const tick = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- Shutdown: the idle coalesce window must not drop a manager steer
+it("shutdown: an idle manager's buffered steer and follow-up both land in the department handover book and replay exactly once", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-shutdown-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		const inserts: InsertRecord[] = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text } as InsertRecord);
+			return "";
+		};
+		runtime.start();
+		const handler = eventHandlerOf(runtime);
+
+		// An idle manager first gets an urgent blocker: it enters the steer batch and starts the idle coalesce timer.
+		sendReport(handler, "blocker", "urgent blocker");
+		await tick();
+		// A second message inside the same window goes to the follow-up batch (steering is disabled while coalescing).
+		sendReport(handler, "progress", "progress note");
+		await tick();
+		expect(internals(runtime).steerBatcher.count("m1"), "the blocker should sit in the steer batch").toBe(1);
+		expect(internals(runtime).followUpBatcher.count("m1"), "the progress should sit in the follow-up batch").toBe(1);
+
+		// Shutdown before the 120ms coalesce timer fires: both queued messages must be persisted, not dropped with the timer.
+		runtime.stop();
+		const items = pendingInDocs(paths);
+		const texts = items.map((item) => item.text);
+		expect(texts.length, `both queued messages should land in the handover book, actual ${JSON.stringify(items)}`).toBe(2);
+		expect(texts[0]?.includes("urgent blocker"), `the steer must be preserved first: ${JSON.stringify(items)}`).toBeTruthy();
+		expect(texts[1]?.includes("progress note"), `the follow-up must be preserved second: ${JSON.stringify(items)}`).toBeTruthy();
+		expect(items[0]?.from === "Alex" && items[0]?.to === "m1", `sender and recipient must be kept: ${JSON.stringify(items[0])}`).toBeTruthy();
+
+		// A fresh runtime replays the book exactly once to the incumbent manager.
+		const replayed: InsertRecord[] = [];
+		const next = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		next.tracker.hydrate();
+		next.pool.setContext = async () => {};
+		next.pool.insert = async (name, text) => {
+			replayed.push({ name, text } as InsertRecord);
+			return "";
+		};
+		next.start();
+		await tick(50);
+		const delivered = replayed.map((item) => item.text);
+		expect(delivered.length, `each preserved message should be delivered once, actual ${JSON.stringify(replayed)}`).toBe(2);
+		expect(delivered.filter((text) => text.includes("urgent blocker")).length, "the preserved steer should not duplicate").toBe(1);
+		expect(delivered.filter((text) => text.includes("progress note")).length, "the preserved follow-up should not duplicate").toBe(1);
+		expect(pendingInDocs(paths).length, "acknowledged replay should empty the handover book").toBe(0);
+		next.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- Pause: a pure steer queue must be handed over, never delivered
+it("pause: a manager holding only steers is handed over silently and the idle coalesce timer never wakes it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-pause-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		const inserts: InsertRecord[] = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text } as InsertRecord);
+			return "";
+		};
+		runtime.pool.abort = async () => {};
+		runtime.start();
+		// Another member is working, so the pause is accepted instead of short-circuiting as "nothing to pause".
+		runtime.tracker.begin("w2");
+		const handler = eventHandlerOf(runtime);
+
+		sendReport(handler, "blocker", "urgent blocker");
+		await tick();
+		expect(internals(runtime).steerBatcher.count("m1"), "the blocker should sit in the steer batch").toBe(1);
+
+		const paused = await runtime.pauseWork();
+		expect(paused.ok, `the pause should succeed: ${JSON.stringify(paused)}`).toBeTruthy();
+		expect(internals(runtime).steerBatcher.count("m1"), "the steer must leave the batch on pause").toBe(0);
+		expect(pendingInDocs(paths).some((item) => item.text.includes("urgent blocker")), "the pure steer must be stored in the handover book").toBeTruthy();
+		expect(inserts.some((item) => item.name === "m1"), `nothing should be delivered to the idle manager while paused: ${JSON.stringify(inserts)}`).toBe(false);
+
+		// The cancelled coalesce timer must not fire later and wake the idle manager.
+		await tick(250);
+		expect(inserts.some((item) => item.name === "m1"), `the stale timer must not deliver after pause: ${JSON.stringify(inserts)}`).toBeFalsy();
+
+		// A regular resume replays the stored steer exactly once to the manager; the message is neither lost nor duplicated.
+		const resumed = await runtime.resumeWork();
+		expect(resumed.ok, `the resume should succeed: ${JSON.stringify(resumed)}`).toBeTruthy();
+		await tick(50);
+		const toManager = inserts.filter((item) => item.name === "m1");
+		expect(toManager.length, `the preserved steer should be delivered once on resume, actual ${JSON.stringify(toManager)}`).toBe(1);
+		expect(toManager[0]?.text.includes("urgent blocker"), "the resumed delivery should carry the preserved steer").toBeTruthy();
+		expect(pendingInDocs(paths).length, "the acknowledged resume replay should empty the handover book").toBe(0);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

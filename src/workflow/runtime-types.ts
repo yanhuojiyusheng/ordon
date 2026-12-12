@@ -48,7 +48,8 @@ export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
-	| { ok: false; message: string };
+	/** `messageZh` is the Chinese original of a refusal the human-facing card may show; the model side only ever reads `message`. */
+	| { ok: false; message: string; messageZh?: string };
 
 export interface BatchFinishTaskItem {
 	taskId: string;
@@ -57,6 +58,7 @@ export interface BatchFinishTaskItem {
 	codename?: string;
 	reportPath?: string;
 	message: string;
+	messageZh?: string;
 }
 
 export interface BatchFinishTaskResult {
@@ -66,6 +68,7 @@ export interface BatchFinishTaskResult {
 	succeeded: number;
 	failed: number;
 	message: string;
+	messageZh?: string;
 }
 
 export type UpdateTaskResult =
@@ -186,6 +189,12 @@ export interface StewardRuntimeOptions {
 	getBossUsage?: () => { usage: MemberUsage; cost: number; model?: string } | undefined;
 	/** /** The model and thinking level the foreground boss currently uses: members without their own model/thinking config follow this value by default. */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
+	/**
+	 * Recovery mode: build with an empty roster and the default config instead of reading `team.json` / the project config.
+	 * Only the recovery-class `/steward team list|use|delete|clear` handler constructs such a runtime, precisely when the on-disk roster or
+	 * config is what broke; every other command and every tool still goes through `ensureRuntime`, which rethrows, so writes stay fail-closed.
+	 */
+	recovery?: boolean;
 }
 
 export function messageFrom(sender: string, text: string): string {
@@ -351,21 +360,22 @@ export interface RuntimeHost {
 		department: string,
 		options?: { actor?: string },
 	): Promise<{ ok: boolean; message: string; department?: string }>;
-	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief): Promise<TalkResult>;
-	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
+	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief, actorGeneration?: number): Promise<TalkResult>;
+	/** `actorGeneration` is the caller session generation: the ledger write re-checks it against the roster read inside the lock (same-name rehire). */
+	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
+	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal, actorGeneration?: number): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number },
 	): Promise<FinishTaskResult>;
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		opts?: { outcome?: "done" | "cancelled"; summary?: string },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number },
 	): Promise<BatchFinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;

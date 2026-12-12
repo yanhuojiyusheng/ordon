@@ -91,7 +91,8 @@ export function renderViewToCanvas(
 		if (arrow.phase === "launch" || arrow.phase === "fly") inFlightTargets.add(arrow.msg.to);
 	}
 	if (inFlightTargets.size > 0) {
-		const bubbles = { ...snapshot.bubbles };
+		// Preserve the snapshot's null-prototype bubble table while filtering (a plain `{ ...snapshot.bubbles }` would reset it).
+		const bubbles = Object.assign(Object.create(null) as Record<string, CardBubble>, snapshot.bubbles);
 		for (const id of inFlightTargets) delete bubbles[id];
 		snapshot = { ...snapshot, bubbles };
 	}

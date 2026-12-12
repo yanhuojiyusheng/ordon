@@ -244,6 +244,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	if (!Array.isArray(parsed.tasks)) return { status: "broken", reason: "tasks is not an array", fingerprint };
 	const records: LegacyAssignedRecord[] = [];
 	const invalid: string[] = [];
+	const seen = new Set<string>();
 	for (const [index, entry] of parsed.tasks.entries()) {
 		if (!isRecord(entry)) {
 			invalid.push(`record #${index + 1} is not an object`);
@@ -263,6 +264,12 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			invalid.push(`record #${index + 1} (taskId=${taskId}) has invalid state: ${String(entry.state)}`);
 			continue;
 		}
+  // The package is kept for manual confirmation anyway: keep the first copy and name the collision, so the merge cannot overwrite one order with another.
+		if (seen.has(taskId)) {
+			invalid.push(`record #${index + 1} (taskId=${taskId}) duplicates the taskId of an earlier record`);
+			continue;
+		}
+		seen.add(taskId);
 		records.push({ ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() });
 	}
 	return { status: "parsed", records, invalid, fingerprint };
@@ -523,6 +530,16 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				} else {
 					delete rec.notes;
 				}
+    // One taskId is one work order. `Map.set` would keep the later entry and the earlier row would disappear from the next write onward,
+				// so two entries under one id are corruption exactly like a missing target: fail the whole read and leave the bytes for manual repair.
+				// Key on the trimmed id: `entry.taskId` itself may still carry surrounding blanks, and `" t-1 "` + `"t-1"` is the same work order.
+				rec.taskId = taskId;
+				if (map.has(rec.taskId)) {
+					throw new TaskLedgerCorruptError(
+						paths.tasks,
+						`record #${index + 1} (taskId=${taskId}) duplicates the taskId of an earlier record; loading both is impossible and one row would be silently dropped on the next write`,
+					);
+				}
 				map.set(rec.taskId, rec);
 			}
 		} else {
@@ -549,7 +566,14 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					continue;
 				}
 				const lifted = liftLegacyJournal(paths, entry as unknown as StoredTask);
-				map.set(lifted.taskId, { ...lifted, state: state as TaskLifecycleState });
+				const liftedTaskId = taskId;
+				if (map.has(liftedTaskId)) {
+					throw new TaskLedgerCorruptError(
+						paths.tasks,
+						`legacy snapshot record #${index + 1} (taskId=${liftedTaskId}) duplicates the taskId of an earlier record; loading both is impossible and one row would be silently dropped on the next write`,
+					);
+				}
+				map.set(liftedTaskId, { ...lifted, taskId: liftedTaskId, state: state as TaskLifecycleState });
 			}
 			if (snapshotInvalid.length > 0) options.onSnapshotFault?.(snapshotUnmergedMessage(paths, snapshotInvalid));
 		}

@@ -57,12 +57,31 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
 }
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
-import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
+import {
+	loadWorktreesDetailed,
+	pruneStaleWorktreeArtifactsDetailed,
+	pruneStaleWorktreeLocks,
+	pruneTeamOrphanBranches,
+	removeWorktree,
+	resolveMergeTarget,
+	type WorktreeProbeFailure,
+} from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
 /** Command-layer copy: one variant per current UI language; the zh side keeps its existing Chinese verbatim and en is the default. */
 function tr(lang: StewardLanguage, en: string, zh: string): string {
 	return pickLang(lang, { en, zh });
+}
+
+/** One failure per line, keeping the subject prefix so a probe failure is attributable instead of looking like a generic cleanup error. */
+function formatProbeFailureDetails(lang: StewardLanguage, failures: WorktreeProbeFailure[]): string {
+	return failures
+		.map((failure) => tr(
+			lang,
+			`${failure.subject ? `${failure.subject}: ` : ""}${failure.detail}`,
+			`${failure.subject ? `${failure.subject}：` : ""}${failure.detailZh ?? failure.detail}`,
+		))
+		.join("\n");
 }
 
 /** Command echo copy: when the backend receipt carries `messageZh` (the human-facing Chinese source), the zh UI echoes it verbatim; en (or a receipt without it) echoes `message`.
@@ -1047,7 +1066,21 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 	try {
 		let droppedNote = "";
 		if (force && worktreeArtifacts(ctx.cwd, teamName).length > 0) {
-			const records = loadWorktrees(ctx.cwd, teamName);
+			const listed = loadWorktreesDetailed(ctx.cwd, teamName);
+			if (listed.probeFailures.length > 0) {
+				notify(ctx,
+					tr(
+						lang,
+						`Cleanup failed: could not verify the worktree list; no isolated worktree was removed and the team state was not cleared:
+${formatProbeFailureDetails(lang, listed.probeFailures)}`,
+						`清理失败：工作树列表无法确认，未移除任何隔离目录，团队状态未清空：
+${formatProbeFailureDetails(lang, listed.probeFailures)}`,
+					),
+					"error",
+				);
+				return;
+			}
+			const records = listed.records;
 			for (const record of records) {
 				const rm = removeWorktree(record, { force: true, teamName });
 				if (!rm.ok) {
@@ -1062,7 +1095,19 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 					return;
 				}
 			}
-			pruneStaleWorktreeArtifacts(ctx.cwd, teamName);
+			const artifacts = pruneStaleWorktreeArtifactsDetailed(ctx.cwd, teamName);
+			if (artifacts.probeFailures.length > 0) {
+				const details = formatProbeFailureDetails(lang, artifacts.probeFailures);
+				notify(ctx,
+					tr(
+						lang,
+						`Cleanup failed: could not verify ${artifacts.probeFailures.length} worktree artifact item(s); the team state was not cleared:\n${details}`,
+						`清理失败：有 ${artifacts.probeFailures.length} 项工作树产物无法确认，团队状态未清空：\n${details}`,
+					),
+					"error",
+				);
+				return;
+			}
 			pruneStaleWorktreeLocks(ctx.cwd, { teamName });
 			if (records.length > 0) {
 				droppedNote = tr(lang, ` (including ${records.length} isolated worktree(s))`, `（含 ${records.length} 项隔离目录）`);
@@ -1094,6 +1139,7 @@ function formatTeamBranchCleanupNote(
 	const parts: string[] = [];
 	if (prunedCount > 0) parts.push(tr(lang, `pruned ${prunedCount} temp branch(es)`, `已清 ${prunedCount} 条临时分支`));
 	if (res.kept.length > 0) parts.push(tr(lang, `kept ${res.kept.length} unmerged temp branch(es)`, `保留 ${res.kept.length} 条未合入临时分支`));
+	if (res.probeFailures.length > 0) parts.push(tr(lang, `could not verify ${res.probeFailures.length} temp branch cleanup(s)`, `有 ${res.probeFailures.length} 项临时分支清理无法确认`));
 	return parts.length > 0 ? ` (${parts.join(pickLang(lang, { en: ", ", zh: "，" }))})` : "";
 }
 
@@ -1147,13 +1193,19 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		const names = listTeamNames(ctx.cwd);
 		const lines = names.map((name) => {
 			const paths = stewardPaths(ctx.cwd, name);
-			const memberCount = existsSync(paths.team) ? Object.keys(loadTeam(paths).members).length : 0;
-			const paused = readTasks(paths).length;
 			const mark = name === current ? "*" : " ";
-			const pausedTag = paused > 0
-				? tr(lang, ` · ${paused} resumable`, ` · ${paused} 待恢复`)
-				: "";
-			return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
+			// One unreadable team must never hide the others: the broken entry is marked `!` with its reason and every other team keeps listing.
+			// This is the listing a user needs *before* they can delete/clear the bad team, so it must not throw on corrupt `team.json` or a corrupt task ledger.
+			try {
+				const memberCount = existsSync(paths.team) ? Object.keys(loadTeam(paths).members).length : 0;
+				const paused = readTasks(paths).length;
+				const pausedTag = paused > 0
+					? tr(lang, ` · ${paused} resumable`, ` · ${paused} 待恢复`)
+					: "";
+				return `${mark} ${name}  (${tr(lang, `${memberCount} member(s)`, `${memberCount} 人`)}${pausedTag} · ${teamLogSummary(paths, lang)})  logs: ${paths.logs}`;
+			} catch (error) {
+				return `${mark} ${name}  (! ${tr(lang, "state unreadable", "状态无法读取")}: ${(error as Error).message})  logs: ${paths.logs}`;
+			}
 		});
 		notify(ctx,
 			[
@@ -1337,7 +1389,21 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 					}
 				}
 			} else if (force && artifacts.length > 0) {
-				const records = loadWorktrees(ctx.cwd, target);
+				const listed = loadWorktreesDetailed(ctx.cwd, target);
+				if (listed.probeFailures.length > 0) {
+					notify(ctx,
+						tr(
+							lang,
+							`Failed to delete the team: could not verify the worktree list; no isolated worktree was removed and the team state was not deleted:
+${formatProbeFailureDetails(lang, listed.probeFailures)}`,
+							`删除团队失败：工作树列表无法确认，未移除任何隔离目录，团队状态未删除：
+${formatProbeFailureDetails(lang, listed.probeFailures)}`,
+						),
+						"error",
+					);
+					return;
+				}
+				const records = listed.records;
 				for (const record of records) {
 					const removed = removeWorktree(record, { force: true, teamName: target });
 					if (!removed.ok) {
@@ -1352,7 +1418,19 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 						return;
 					}
 				}
-				pruneStaleWorktreeArtifacts(ctx.cwd, target);
+				const pruned = pruneStaleWorktreeArtifactsDetailed(ctx.cwd, target);
+				if (pruned.probeFailures.length > 0) {
+					const details = formatProbeFailureDetails(lang, pruned.probeFailures);
+					notify(ctx,
+						tr(
+							lang,
+							`Failed to delete the team: could not verify ${pruned.probeFailures.length} worktree artifact item(s); the team state was not deleted:\n${details}`,
+							`删除团队失败：有 ${pruned.probeFailures.length} 项工作树产物无法确认，团队状态未删除：\n${details}`,
+						),
+						"error",
+					);
+					return;
+				}
 				pruneStaleWorktreeLocks(ctx.cwd, { teamName: target });
 			}
 			deleteTeamState(ctx.cwd, target);

@@ -63,6 +63,13 @@ export interface Member {
 	/** Session file that carries this member's transcript across runs. */
 	sessionFile: string;
 	/**
+	 * Set when the recorded session path could not be used: the reason (the path resolves outside the team's sessions root, or its root is unusable).
+	 *
+	 * An unavailable member is refused at dispatch time (fail-closed) instead of silently running on an empty in-memory session, and the marker
+	 * clears automatically once the path becomes usable again on the next roster load.
+	 */
+	sessionFileUnavailable?: string;
+	/**
 	 * How many times this "name" has been hired (report H3).
 	 *
 	 * The name is the id and may be rehired; sessions cannot be inherited. The generation keeps the old session's events out of the new member:
@@ -177,6 +184,11 @@ export interface MemberStatus {
 	lastEventAt: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
+	/**
+	 * Identity of the process/tracker that owns the open run (persisted with the status file).
+	 * Legacy statuses written before this field existed have no owner and are recovered as abandoned.
+	 */
+	runOwner?: { pid: number; startTicks?: number; instanceId?: string };
 	/** Active time already accumulated for the current open task before a pause/restart (ms; counting resumes on continuation and resets once the task is closed). */
 	priorRunMs?: number;
 	/** Member's historical accumulated active runtime (ms, persisted across restarts/reloads/pauses). */

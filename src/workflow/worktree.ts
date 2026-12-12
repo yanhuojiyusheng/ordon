@@ -64,6 +64,10 @@ export interface GitOutcome {
 	ok: boolean;
 	stdout: string;
 	stderr: string;
+	/** Exit status of the failed command; undefined means the command could not run at all (e.g. git is missing). */
+	status?: number;
+	/** System error code when the command could not run at all (`ENOENT`, `EACCES`, ...). */
+	errorCode?: string;
 }
 
 export interface WorktreeRecord {
@@ -182,10 +186,62 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {
-		const e = error as { stdout?: string; stderr?: string; message?: string };
+		const e = error as { stdout?: string; stderr?: string; message?: string; status?: number | null; code?: string };
 		if (!allowFail) throw new Error(`git ${args.join(" ")} failed: ${(e.stderr ?? e.message ?? "").trim()}`);
-		return { ok: false, stdout: stripFinalNewline(e.stdout ?? ""), stderr: (e.stderr ?? e.message ?? "").trim() };
+		return {
+			ok: false,
+			stdout: stripFinalNewline(e.stdout ?? ""),
+			stderr: (e.stderr ?? e.message ?? "").trim(),
+			status: typeof e.status === "number" ? e.status : undefined,
+			errorCode: typeof e.code === "string" ? e.code : undefined,
+		};
 	}
+}
+
+/**
+ * Distinguish "the ref is definitely absent" from "the query itself failed".
+ *
+ * `git show-ref --verify --quiet` exits 1 only when the ref is absent; any other failure (git missing, dubious ownership,
+ * a broken repository, an injected shim) means the ref may still exist. Treating the latter as absent deletes live branches
+ * and indexes, so every cleanup decision must use this probe instead of `git(...).ok`.
+ */
+type RefProbe = "present" | "absent" | "unknown";
+
+function probeRef(root: string, ref: string): RefProbe {
+	const res = git(root, ["show-ref", "--verify", "--quiet", ref]);
+	if (res.ok) return "present";
+	return res.status === 1 ? "absent" : "unknown";
+}
+
+/** Does an ancestor directory carry a `.git` entry (directory or linked-worktree file)? */
+function hasGitMarker(dir: string): boolean {
+	let current = resolve(dir);
+	while (true) {
+		if (existsSync(join(current, ".git"))) return true;
+		const parent = dirname(current);
+		if (parent === current) return false;
+		current = parent;
+	}
+}
+
+/**
+ * Classify the repository state without conflating "not a git repo" with "git could not answer".
+ *
+ * `repoRoot` returns undefined for both, and prune used to fall back to "non-git" semantics (deleting every artifact directory).
+ * When a `.git` marker exists but the probe failed, the state is `unknown`: keep everything and report, never delete.
+ */
+export type RepoProbe =
+	| { state: "repo"; root: string }
+	| { state: "not-git" }
+	| { state: "unknown"; detail: string };
+
+export function probeRepo(dir: string): RepoProbe {
+	const res = git(dir, ["rev-parse", "--show-toplevel"]);
+	if (res.ok) return { state: "repo", root: res.stdout || resolve(dir) };
+	// Only Git's own "this is not a repository" answer (without a `.git` marker above) confirms non-git semantics.
+	// A missing git binary, a permission problem or any other failure is unknown: keep every artifact instead of deleting it.
+	if (!hasGitMarker(dir) && /not a git repository/i.test(res.stderr)) return { state: "not-git" };
+	return { state: "unknown", detail: res.stderr || res.errorCode || "git rev-parse failed" };
 }
 
 /** Is this directory the worktree root of a git repo (works from a sub-directory too, returning `--show-toplevel`). */
@@ -195,9 +251,63 @@ export function repoRoot(dir: string): string | undefined {
 }
 
 /** Current branch name; undefined on detached HEAD or outside a repo (no baseline means no merge back). */
+export type WorktreeBranchProbe =
+	/** `commit` is the resolved HEAD commit: probing it here saves `createWorktree` a second `rev-parse` hop. */
+	| { state: "branch"; branch: string; commit: string }
+	| { state: "detached" }
+	/** The branch ref does not exist yet (an empty/unborn repository): there is no commit to cut a baseline from. */
+	| { state: "unborn"; branch: string; detail: string; detailZh: string }
+	| { state: "unknown"; detail: string; detailZh: string };
+
+/**
+ * Four-state HEAD probe: a readable branch (with its resolved commit), a real detached HEAD, an unborn branch (HEAD names a ref that does not exist yet), or an unverifiable probe.
+ *
+ * `symbolic-ref` exits 1 without stderr only for a detached HEAD; missing Git, permission failures and nested-repository errors must not be
+ * collapsed into the detached case, because callers treat detached as a legitimate no-branch answer and unknown as a hard refusal.
+ * Unborn is distinct from unknown: it is a confirmed "no commit yet", not a failed query, so callers can explain it and single writers can still use the main directory.
+ */
+export function probeWorktreeBranch(dir: string): WorktreeBranchProbe {
+	const result = git(dir, ["symbolic-ref", "--quiet", "HEAD"]);
+	if (result.ok) {
+		const ref = result.stdout.trim();
+		if (ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length) {
+			const branch = ref.slice("refs/heads/".length);
+			// Resolve the commit in the same probe: callers need both a branch name and a usable baseline object, and a second `rev-parse` in
+			// createWorktree would only repeat this hop. A missing ref (unborn) or an unresolvable one (corrupt) has no commit to isolate from.
+			const resolved = git(dir, ["rev-parse", "--verify", "--quiet", ref]);
+			if (resolved.ok) return { state: "branch", branch, commit: resolved.stdout.trim() };
+			const refState = probeRef(dir, ref);
+			if (refState === "absent") {
+				return {
+					state: "unborn",
+					branch,
+					detail: `HEAD names ${ref} but that branch does not exist (unborn branch); commit first before isolating`,
+					detailZh: `HEAD 指向 ${ref}，但该分支不存在（unborn 分支）；请先提交，再创建隔离工作树`,
+				};
+			}
+			return {
+				state: "unknown",
+				detail: `cannot resolve the commit of ${ref}${refState === "unknown" ? " (git show-ref also failed)" : " (the ref exists but its object is missing)"}`,
+				detailZh: `无法解析 ${ref} 的提交${refState === "unknown" ? "（git show-ref 也失败）" : "（分支存在但对象缺失）"}`,
+			};
+		}
+		return {
+			state: "unknown",
+			detail: `cannot verify HEAD of ${dir}: git symbolic-ref returned an unexpected reference (${ref || "empty"})`,
+			detailZh: `无法确认 ${dir} 的 HEAD：git symbolic-ref 返回了非预期引用（${ref || "空"}）`,
+		};
+	}
+	if (result.status === 1 && !result.stderr) return { state: "detached" };
+	return {
+		state: "unknown",
+		detail: `cannot verify HEAD of ${dir} (${result.stderr || "git symbolic-ref failed"})`,
+		detailZh: `无法确认 ${dir} 的 HEAD（${result.stderr || "git symbolic-ref 失败"}）`,
+	};
+}
+
 export function currentBranch(dir: string): string | undefined {
-	const result = git(dir, ["symbolic-ref", "HEAD"]);
-	return result.ok && result.stdout.startsWith("refs/heads/") ? result.stdout.slice("refs/heads/".length) : undefined;
+	const probe = probeWorktreeBranch(dir);
+	return probe.state === "branch" ? probe.branch : undefined;
 }
 
 /**
@@ -230,16 +340,45 @@ export function needsIsolation(input: {
 	/** Whether another member's write task is about to start or is running. */
 	hasWriter?: boolean;
 }): { isolation: boolean; reason: string; reasonZh?: string; repo?: string; branch?: string } {
-	const repo = repoRoot(input.root);
-	if (!repo) {
+	const repoProbe = probeRepo(input.root);
+	if (repoProbe.state === "unknown") {
+		throw new WorktreeError(
+			`cannot verify the Git state of ${input.root}; refusing to decide isolation without it (${repoProbe.detail})`,
+			`无法确认 ${input.root} 的 Git 状态，拒绝在未确认时决定隔离（${repoProbe.detail}）`,
+		);
+	}
+	if (repoProbe.state === "not-git") {
 		return {
 			isolation: false,
 			reason: "not a git repository: write tasks stay in the main directory (isolation costs a checkout, and a non-git repo has no baseline to merge back)",
 			reasonZh: "不是 git 仓库：写任务照旧在主目录跑（隔离有代价，非 git 仓库没有基线可合）",
 		};
 	}
-	const branch = currentBranch(repo);
-	if (!branch) {
+	const repo = repoProbe.root;
+	const branchProbe = probeWorktreeBranch(repo);
+	if (branchProbe.state === "unknown" || branchProbe.state === "unborn") {
+		// A single writer never needs an extra checkout: keep the historical fallback to the main directory even in an empty repository,
+		// so a normal first task still starts. Only parallel writers need a real baseline and must be rejected with a distinguishable reason.
+		if (!input.hasWriter) {
+			return {
+				isolation: false,
+				reason: "only one write task right now: run it in the main directory instead of opening an extra checkout",
+				reasonZh: "当前只有一个写任务：直接在 main 目录跑，不必多开一份 checkout",
+				repo,
+			};
+		}
+		if (branchProbe.state === "unborn") {
+			throw new WorktreeError(
+				`the repository has no commit yet on ${branchProbe.branch}; commit first before assigning isolated work`,
+				`仓库在 ${branchProbe.branch} 上尚无可提交的基线：请先提交，再派需要隔离的活`,
+			);
+		}
+		throw new WorktreeError(
+			`cannot verify the branch of ${repo}; refusing to decide isolation without it (${branchProbe.detail})`,
+			`无法确认 ${repo} 的分支状态，拒绝在未确认时决定隔离（${branchProbe.detailZh}）`,
+		);
+	}
+	if (branchProbe.state === "detached") {
 		return {
 			isolation: false,
 			reason: "HEAD is detached: there is no branch to merge back to, so write tasks stay in the main directory",
@@ -247,6 +386,7 @@ export function needsIsolation(input: {
 			repo,
 		};
 	}
+	const branch = branchProbe.branch;
 	if (!input.hasWriter) {
 		return {
 			isolation: false,
@@ -439,6 +579,43 @@ function canonicalDir(dir: string): string {
 	}
 }
 
+/**
+ * Explain why a worktree's repository/branch identity cannot be confirmed.
+ *
+ * A failed `repoRoot`/`symbolic-ref` probe must not be reported as "the branch does not match": that wording hides a probe failure
+ * and pushes the user toward manual branch surgery. Only a successfully read branch that truly differs keeps the mismatch wording.
+ */
+function worktreeIdentityIssue(path: string, expectedBranch?: string): { reason: string; reasonZh: string } | undefined {
+	const actualRepo = repoRoot(path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(path)) {
+		return {
+			reason: `cannot verify the worktree's Git repository (the probe failed, or it is not a repository/same repository): ${path}`,
+			reasonZh: `无法确认工作树的 Git 仓库（探测失败，或不是仓库/同一仓库）：${path}`,
+		};
+	}
+	const branchProbe = probeWorktreeBranch(path);
+	if (branchProbe.state === "detached") {
+		return {
+			reason: `the worktree is on a detached HEAD and is not on any branch: ${path}${expectedBranch ? ` (recorded ${expectedBranch})` : ""}`,
+			reasonZh: `工作树已脱离分支（detached HEAD），当前不在任何分支上：${path}${expectedBranch ? `（记录为 ${expectedBranch}）` : ""}`,
+		};
+	}
+	if (branchProbe.state === "unknown" || branchProbe.state === "unborn") {
+		return {
+			reason: `cannot verify the actual branch of the worktree (the Git probe failed): ${path}${expectedBranch ? ` (expected ${expectedBranch})` : ""} (${branchProbe.detail})`,
+			reasonZh: `无法确认工作树实际分支（Git 探测失败）：${path}${expectedBranch ? `（预期 ${expectedBranch}）` : ""}（${branchProbe.detailZh}）`,
+		};
+	}
+	const actualBranch = branchProbe.branch;
+	if (expectedBranch && actualBranch !== expectedBranch) {
+		return {
+			reason: `the actual branch of the worktree does not match the record: ${path} (expected ${expectedBranch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${path}（预期 ${expectedBranch}）`,
+		};
+	}
+	return undefined;
+}
+
 type RootSnapshot = {
 	/** canonical path of the repository toplevel; undefined outside a git repo. */
 	root?: string;
@@ -551,12 +728,37 @@ function recordFile(path: string): string {
 	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
 }
 
-/** Restore the acceptance entry point from the persisted index, tolerating old git worktrees without a baseline record. */
-export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
-	const snapshot = rootSnapshot(dir);
-	const root = snapshot.root;
-	if (!root) return [];
+export interface WorktreeListResult {
+	records: WorktreeRecord[];
+	probeFailures: WorktreeProbeFailure[];
+}
+
+/**
+ * Restore the acceptance entry point from the persisted index, tolerating old git worktrees without a baseline record.
+ *
+ * A failed repository/worktree-list probe is returned as a structured failure instead of silently looking like an empty list:
+ * callers that gate deletion on an empty list must refuse to guess when `probeFailures` is non-empty.
+ */
+export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TEAM): WorktreeListResult {
+	const repo = probeRepo(dir);
+	if (repo.state === "unknown") {
+		return {
+			records: [],
+			probeFailures: [{
+				scope: "repository",
+				subject: "worktree-list",
+				detail: `cannot verify the Git state of ${dir}; refusing to treat the worktree list as empty (${repo.detail})`,
+				detailZh: `无法确认 ${dir} 的 Git 状态，拒绝把工作树列表当作空结果（${repo.detail}）`,
+			}],
+		};
+	}
+	const root = repo.state === "repo" ? canonicalDir(repo.root) : undefined;
+	if (!root) return { records: [], probeFailures: [] };
+	// Reuse the already-probed root: a single load must not run `rev-parse --show-toplevel` twice (callers count probes).
+	const anchor = canonicalDir(dir);
+	const snapshot = { root, roots: root !== anchor ? [anchor, root] : [anchor] };
 	const records = new Map<string, WorktreeRecord>();
+	const probeFailures: WorktreeProbeFailure[] = [];
 	const states: string[] = [];
 	const stateRoots = new Map<string, string>();
 	for (const r of snapshot.roots) {
@@ -600,6 +802,14 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 		}
 	}
 	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+	if (!listed.ok) {
+		probeFailures.push({
+			scope: "repository",
+			subject: "worktree-list",
+			detail: `cannot verify the registered worktrees while loading the worktree list (${listed.stderr || "git worktree list failed"})`,
+			detailZh: `加载工作树列表时无法确认已注册的工作树（${listed.stderr || "git worktree list 失败"}）`,
+		});
+	}
 	for (const entry of listed.stdout.split("\0\0")) {
 		const parts = entry.split("\0");
 		const location = parts[0];
@@ -648,7 +858,12 @@ export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): Wor
 			});
 		}
 	}
-	return [...records.values()];
+	return { records: [...records.values()], probeFailures };
+}
+
+/** Number-only compatibility wrapper; report list-probe failures through `loadWorktreesDetailed`. */
+export function loadWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
+	return loadWorktreesDetailed(dir, teamName).records;
 }
 
 /**
@@ -1364,13 +1579,26 @@ export function createWorktree(input: {
 	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
 	// which the user sees as "cannot write the task ledger… please retry later" with an unbounded window.
 	// Only the occupancy re-check and registration persist stay inside the lock, both microsecond-scale local reads/writes.
-	const base = currentBranch(baseTarget);
-	if (!base) {
+	const baseProbe = probeWorktreeBranch(baseTarget);
+	if (baseProbe.state === "unknown") {
+		throw new WorktreeError(
+			`cannot verify the branch of ${baseTarget}; refusing to create an isolated checkout without it (${baseProbe.detail})`,
+			`无法确认 ${baseTarget} 的分支状态，拒绝在未确认时创建隔离工作树（${baseProbe.detailZh}）`,
+		);
+	}
+	if (baseProbe.state === "unborn") {
+		throw new WorktreeError(
+			`the repository has no commit yet on ${baseProbe.branch}; commit first before creating an isolated checkout`,
+			`仓库在 ${baseProbe.branch} 上尚无提交：请先提交，再创建隔离工作树`,
+		);
+	}
+	if (baseProbe.state === "detached") {
 		throw new WorktreeError(
 			"detached HEAD: no branch to use as a baseline, cannot isolate",
 			"detached HEAD：没有分支可作基线，无法隔离",
 		);
 	}
+	const base = baseProbe.branch;
 	if (!input.allowDirty && isDirty(baseTarget)) {
 		const where = isNestedBase ? "the parent department worktree" : "the main directory";
 		const whereZh = isNestedBase ? "上级部门工作树" : "主目录";
@@ -1383,8 +1611,15 @@ export function createWorktree(input: {
 	if (existsSync(path) || existsSync(recordFile(path))) {
 		throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 	}
-	const start = git(baseTarget, ["rev-parse", "--verify", "HEAD"], false).stdout;
-	mkdirSync(dirname(path), { recursive: true });
+	const start = baseProbe.commit;
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+	} catch (error) {
+		throw new WorktreeError(
+			`cannot create the isolation directory ${dirname(path)} (${(error as Error).message}); check that the repository directory is writable`,
+			`无法创建隔离目录 ${dirname(path)}（${(error as Error).message}）；请检查仓库目录是否可写`,
+		);
+	}
 	if (!claimWorktree(path)) {
 		throw new WorktreeError(`worktree already awaiting review: ${path} (claim file: ${path}.claim)`, `已有待验收 worktree：${path}（占位文件：${path}.claim）`);
 	}
@@ -1462,7 +1697,7 @@ export function createWorktree(input: {
 export function reviewBaseOf(record: WorktreeRecord): string | undefined {
 	if (record.base && existsSync(record.path)) {
 		const ref = `refs/heads/${record.base}`;
-		if (git(record.root, ["show-ref", "--verify", "--quiet", ref]).ok) {
+		if (probeRef(record.root, ref) === "present") {
 			const mergeBase = git(record.path, ["merge-base", ref, "HEAD"]);
 			const sha = mergeBase.ok ? mergeBase.stdout.trim() : "";
 			if (sha) return sha;
@@ -1684,12 +1919,33 @@ export function mergeWorktree(
 		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
 		return { ok: false, reason: reason.en, reasonZh: reason.zh, conflicting: pending.conflicting };
 	}
-	const active = currentBranch(targetDir);
-	if (active !== record.base) {
+	const activeProbe = probeWorktreeBranch(targetDir);
+	if (activeProbe.state === "unknown") {
 		return {
 			ok: false,
-			reason: `the baseline is ${record.base} but ${targetLabel} is on ${active ?? "detached HEAD"}; switch back to ${record.base} before merging.`,
-			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${active ?? "detached HEAD"}；切回 ${record.base} 后再合并。`,
+			reason: `cannot verify the branch of ${targetLabel} (${activeProbe.detail}); refusing to merge into a baseline I cannot read.`,
+			reasonZh: `无法确认${targetLabelZh}的分支状态（${activeProbe.detailZh}），拒绝合并到无法读取的基线。`,
+		};
+	}
+	if (activeProbe.state === "unborn") {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} has no commit yet on ${activeProbe.branch}; commit first before merging.`,
+			reasonZh: `基线是 ${record.base}，但${targetLabelZh}在 ${activeProbe.branch} 上尚无提交；请先提交再合并。`,
+		};
+	}
+	if (activeProbe.state === "detached") {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} is on detached HEAD; switch back to ${record.base} before merging.`,
+			reasonZh: `基线是 ${record.base}，${targetLabelZh}已脱离分支（detached HEAD）；切回 ${record.base} 后再合并。`,
+		};
+	}
+	if (activeProbe.branch !== record.base) {
+		return {
+			ok: false,
+			reason: `the baseline is ${record.base} but ${targetLabel} is on ${activeProbe.branch}; switch back to ${record.base} before merging.`,
+			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${activeProbe.branch}；切回 ${record.base} 后再合并。`,
 		};
 	}
 	if (!options.allowDirtyMain) {
@@ -1727,14 +1983,8 @@ export function mergeWorktree(
 		});
 		return { ok: false, reason: reason.en, reasonZh: reason.zh };
 	}
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
-		return {
-			ok: false,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
-	}
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+	if (identityIssue) return { ok: false, ...identityIssue };
 	// --no-ff drags in the branch history even if the state file was deleted later.
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) {
@@ -1923,21 +2173,21 @@ export function syncWorktree(
 			conflicting: innerPending.conflicting,
 		};
 	}
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+	if (identityIssue) return { ok: false, fromBranch, ...identityIssue };
+	const fromProbe = probeRef(record.root, `refs/heads/${fromBranch}`);
+	if (fromProbe !== "present") {
 		return {
 			ok: false,
 			fromBranch,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
-	}
-	if (!git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${fromBranch}`]).ok) {
-		return {
-			ok: false,
-			fromBranch,
-			reason: `the upstream baseline branch does not exist: ${fromBranch}`,
-			reasonZh: `上级基线分支不存在：${fromBranch}`,
+			reason:
+				fromProbe === "absent"
+					? `the upstream baseline branch does not exist: ${fromBranch}`
+					: `cannot verify the upstream baseline branch (the Git query failed): ${fromBranch}`,
+			reasonZh:
+				fromProbe === "absent"
+					? `上级基线分支不存在：${fromBranch}`
+					: `无法确认上级基线分支（Git 查询失败）：${fromBranch}`,
 		};
 	}
 	if (!options.allowDirty) {
@@ -2235,7 +2485,15 @@ function deleteWorktreeBranch(
 	branch: string,
 	checkoutPath: string,
 ): { ok: boolean; reason?: string; reasonZh?: string } {
-	if (!git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok) return { ok: true };
+	const branchProbe = probeRef(root, `refs/heads/${branch}`);
+	if (branchProbe === "absent") return { ok: true };
+	if (branchProbe === "unknown") {
+		return {
+			ok: false,
+			reason: `cannot verify whether branch ${branch} still exists; keeping it (the Git query failed)`,
+			reasonZh: `无法确认分支 ${branch} 是否仍存在（Git 查询失败），保守保留`,
+		};
+	}
 	const deleted = git(root, ["branch", "-D", branch]);
 	if (deleted.ok) return { ok: true };
 		// Remove the registration only for a target that is **really missing**; while the directory exists, report the occupancy to the caller and never delete a live worktree.
@@ -2256,18 +2514,9 @@ export function removeWorktree(
 	// and a bare comparison would report a normal worktree as "actual branch differs from the record" and refuse deletion. Same criterion as mergeWorktree/dropWorktree.
 	// Take realpath first (resolvable only while the directory still exists); it is still needed afterwards to derive the task index file.
 	const canonicalPath = canonicalDir(record.path);
-	const actualRepo = repoRoot(record.path);
-	if (
-		!force &&
-		record.branch &&
-		existsSync(record.path) &&
-		(!actualRepo || canonicalDir(actualRepo) !== canonicalPath || currentBranch(record.path) !== record.branch)
-	) {
-		return {
-			ok: false,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
+	if (!force && record.branch && existsSync(record.path)) {
+		const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+		if (identityIssue) return { ok: false, ...identityIssue };
 	}
 	if (existsSync(record.path)) {
 		const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
@@ -2320,11 +2569,46 @@ export function removeWorktree(
 	}
 }
 
-/** Clean up leftover worktree-index files that are corrupt or lost their checkout (also cleans orphan directories outside a git repo). */
-export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFAULT_TEAM): number {
-	const root = repoRoot(dir) ?? dir;
-	const isGit = Boolean(repoRoot(dir));
+/** A Git probe that failed to answer (not a confirmed non-git state or absent branch); callers must surface it as a failed cleanup step, never as success. */
+export type WorktreeProbeScope = "repository" | "worktree-index" | "worktree-artifacts";
+
+export interface WorktreeProbeFailure {
+	scope: WorktreeProbeScope;
+	/** The affected index stem for `worktree-index` failures, or a stable probe label (worktree-list/temporary-branch-list/checked-out-branches). */
+	subject?: string;
+	detail: string;
+	detailZh?: string;
+}
+
+export interface WorktreeArtifactPruneResult {
+	removed: number;
+	probeFailures: WorktreeProbeFailure[];
+}
+
+/**
+ * Clean up leftover worktree-index files that are corrupt or lost their checkout, plus orphan directories outside a git repo.
+ *
+ * Every failed Git probe keeps the affected artifact and is returned as a structured `probeFailures` entry: this function never deletes data it could not verify,
+ * but it also does not abort here, so the coordinator can decide how to report the failure through its public result.
+ */
+export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: string = DEFAULT_TEAM): WorktreeArtifactPruneResult {
+	const repo = probeRepo(dir);
+	if (repo.state === "unknown") {
+		return {
+			removed: 0,
+			probeFailures: [
+				{
+					scope: "repository",
+					detail: `cannot verify the Git state of ${dir}; keeping every worktree artifact (${repo.detail})`,
+					detailZh: `无法确认 ${dir} 的 Git 状态，已保守保留全部工作树产物（${repo.detail}）`,
+				},
+			],
+		};
+	}
+	const root = repo.state === "repo" ? repo.root : dir;
+	const isGit = repo.state === "repo";
 	let pruned = 0;
+	const probeFailures: WorktreeProbeFailure[] = [];
 	const states = candidateStateDirs(dir, teamName);
 	for (const state of states) {
 		const indexDir = join(state, "worktree-index");
@@ -2336,12 +2620,30 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 				// The checkout is gone but the temporary branch remains: the index is the only clue between taskId/baseline and the leftover branch, and deleting it turns
 				// unmerged commits into orphan branches invisible to list/show/drop (and rebuilding the same name hits the branch again). Only once the branch is really deleted
 				// (drop/merge wrap-up) does the next cleanup reclaim the index.
-				if (isGit && git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${worktreeBranch(stem, teamName)}`]).ok) continue;
+				if (isGit) {
+					const refState = probeRef(root, `refs/heads/${worktreeBranch(stem, teamName)}`);
+					// A failed query means the branch may still exist: keep the index (it is the only clue to the unmerged commits) and report, never delete it.
+					if (refState === "unknown") {
+						probeFailures.push({
+							scope: "worktree-index",
+							subject: stem,
+							detail: `cannot verify refs/heads/${worktreeBranch(stem, teamName)}; kept its index because the Git query failed`,
+							detailZh: `无法确认 refs/heads/${worktreeBranch(stem, teamName)}，Git 查询失败，已保守保留其索引`,
+						});
+						continue;
+					}
+					if (refState === "present") continue;
+				}
 				try {
 					rmSync(join(indexDir, entry), { recursive: true, force: true });
 					pruned += 1;
-				} catch {
-					// Left to the caller's worktreeArtifacts re-check.
+				} catch (error) {
+					probeFailures.push({
+						scope: "worktree-artifacts",
+						subject: stem,
+						detail: `cannot remove stale worktree index ${join(indexDir, entry)} (${(error as Error).message})`,
+						detailZh: `无法删除陈旧工作树索引 ${join(indexDir, entry)}（${(error as Error).message}）`,
+					});
 				}
 			}
 		}
@@ -2359,8 +2661,13 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 					try {
 						rmSync(target, { force: true });
 						pruned += 1;
-					} catch {
-						// Left to the caller's worktreeArtifacts re-check.
+					} catch (error) {
+						probeFailures.push({
+							scope: "worktree-artifacts",
+							subject: entry,
+							detail: `cannot remove stale worktree artifact ${target} (${(error as Error).message})`,
+							detailZh: `无法删除陈旧工作树产物 ${target}（${(error as Error).message}）`,
+						});
 					}
 					continue;
 				}
@@ -2405,16 +2712,26 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 					try {
 						rmSync(seized, { recursive: true, force: true });
 						pruned += 1;
-					} catch {
-						// Left to the caller's re-check.
+					} catch (error) {
+						probeFailures.push({
+							scope: "worktree-artifacts",
+							subject: entry,
+							detail: `cannot remove stale worktree claim ${seized} (${(error as Error).message})`,
+							detailZh: `无法删除陈旧工作树占位 ${seized}（${(error as Error).message}）`,
+						});
 					}
 					continue;
 				}
 				try {
 					rmSync(target, { recursive: true, force: true });
 					pruned += 1;
-				} catch {
-						// Left to the caller's re-check.
+				} catch (error) {
+					probeFailures.push({
+						scope: "worktree-artifacts",
+						subject: entry,
+						detail: `cannot remove stale worktree directory ${target} (${(error as Error).message})`,
+						detailZh: `无法删除陈旧工作树目录 ${target}（${(error as Error).message}）`,
+					});
 				}
 			}
 		}
@@ -2424,7 +2741,14 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 		// clear registrations of ordinary worktrees the user moved away, and a public prune/clear must never cause that side effect.
 		const ownedDirs = states.map((state) => join(state, "worktrees"));
 		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
-		if (listed.ok) {
+		if (!listed.ok) {
+			probeFailures.push({
+				scope: "repository",
+				subject: "worktree-list",
+				detail: `cannot verify the registered worktrees while pruning stale artifacts (${listed.stderr || "git worktree list failed"})`,
+				detailZh: `清理工作树产物时无法确认已注册的工作树（${listed.stderr || "git worktree list 失败"}）`,
+			});
+		} else {
 			for (const entry of listed.stdout.split("\0\0")) {
 				const line = entry.split("\0")[0] ?? "";
 				if (!line.startsWith("worktree ")) continue;
@@ -2434,7 +2758,12 @@ export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFA
 			}
 		}
 	}
-	return pruned;
+	return { removed: pruned, probeFailures };
+}
+
+/** Number-only compatibility wrapper; report probe failures through `pruneStaleWorktreeArtifactsDetailed`. */
+export function pruneStaleWorktreeArtifacts(dir: string, teamName: string = DEFAULT_TEAM): number {
+	return pruneStaleWorktreeArtifactsDetailed(dir, teamName).removed;
 }
 
 function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: string): number | undefined {
@@ -2447,7 +2776,7 @@ function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: strin
 		}
 	}
 	let baselineRef: string | undefined;
-	if (record.base && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.base}`]).ok) {
+	if (record.base && probeRef(record.root, `refs/heads/${record.base}`) === "present") {
 		baselineRef = `refs/heads/${record.base}`;
 	} else if (record.baseCommit && git(record.root, ["rev-parse", "--verify", "--quiet", record.baseCommit]).ok) {
 		baselineRef = record.baseCommit;
@@ -2467,7 +2796,19 @@ function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: strin
 export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidity {
 	const dirExists = existsSync(record.path);
 	if (!dirExists) {
-		if (record.branch && git(record.root, ["show-ref", "--verify", "--quiet", `refs/heads/${record.branch}`]).ok) {
+		const branchProbe = record.branch ? probeRef(record.root, `refs/heads/${record.branch}`) : "absent";
+		if (branchProbe === "unknown") {
+			return {
+				valid: true,
+				reason: "the directory is gone but the branch state cannot be verified; keeping the branch conservatively",
+				reasonZh: "目录已不存在但无法确认分支状态，保守保留分支",
+				exists: false,
+				dirty: false,
+				aheadCommits: 0,
+				unknownBaseline: true,
+			};
+		}
+		if (branchProbe === "present") {
 			const ahead = countAheadCommits(record.root, record, `refs/heads/${record.branch}`);
 			if (ahead === undefined) {
 				return {
@@ -2503,12 +2844,12 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 
 	// As above: repoRoot(record.path) and record.path must be compared after normalization, otherwise symlink/case/separator differences are misjudged as a mismatch,
 	// and an isolated directory still holding deliverables is treated as a "never cleanable" leftover (inspect yields valid: true).
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || (record.branch && currentBranch(record.path) !== record.branch)) {
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch || undefined);
+	if (identityIssue) {
 		return {
 			valid: true,
-			reason: "the directory branch does not match the record; check it manually before clean-up",
-			reasonZh: "目录分支与记录不符，请人工核对后处理",
+			reason: identityIssue.reason,
+			reasonZh: identityIssue.reasonZh,
 			exists: true,
 			dirty: false,
 			aheadCommits: 0,
@@ -2596,6 +2937,8 @@ export interface OrphanBranchPruneOptions {
 }
 
 export interface OrphanBranchPruneResult {
+	/** List probes that could not answer; the branch cleanup must be treated as unverified, not as "no branches". */
+	probeFailures: WorktreeProbeFailure[];
 	/** Orphan branches deleted (or planned under dryRun) whose ancestors were already merged. */
 	prunedMerged: string[];
 	/** Orphan branches deleted (or planned under dryRun) whose net changes were squashed in. */
@@ -2607,12 +2950,23 @@ export interface OrphanBranchPruneResult {
 }
 
 /** Collect every local branch currently checked out by a registered worktree (main repo included) in this repository, so orphan cleanup never touches an active branch. */
-function checkedOutBranches(root: string): Set<string> {
+function checkedOutBranches(root: string): { branches: Set<string>; probeFailure?: WorktreeProbeFailure } {
 	const out = new Set<string>();
 	const head = currentBranch(root);
 	if (head) out.add(head);
 	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
-	if (!listed.ok || !listed.stdout) return out;
+	if (!listed.ok) {
+		return {
+			branches: out,
+			probeFailure: {
+				scope: "repository",
+				subject: "checked-out-branches",
+				detail: `cannot verify which branches are checked out in registered worktrees (${listed.stderr || "git worktree list failed"})`,
+				detailZh: `无法确认已注册工作树中检出了哪些分支（${listed.stderr || "git worktree list 失败"}）`,
+			},
+		};
+	}
+	if (!listed.stdout) return { branches: out };
 	for (const entry of listed.stdout.split("\0\0")) {
 		for (const field of entry.split("\0")) {
 			if (field.startsWith("branch refs/heads/")) {
@@ -2621,7 +2975,7 @@ function checkedOutBranches(root: string): Set<string> {
 			}
 		}
 	}
-	return out;
+	return { branches: out };
 }
 
 /**
@@ -2661,10 +3015,24 @@ export function pruneOrphanStewardBranches(
 	teamName: string = DEFAULT_TEAM,
 	options: OrphanBranchPruneOptions = {},
 ): OrphanBranchPruneResult {
-	const empty: OrphanBranchPruneResult = { prunedMerged: [], prunedSquashed: [], prunedForced: [], kept: [] };
-	const root = repoRoot(dir);
-	if (!root) return empty;
-	const protectedBranches = new Set<string>([...activeBranches, ...checkedOutBranches(root)]);
+	const empty: OrphanBranchPruneResult = { prunedMerged: [], prunedSquashed: [], prunedForced: [], kept: [], probeFailures: [] };
+	const repo = probeRepo(dir);
+	if (repo.state === "unknown") {
+		return {
+			...empty,
+			probeFailures: [{
+				scope: "repository",
+				subject: "temporary-branch-list",
+				detail: `cannot verify the Git state of ${dir}; refusing to treat the temporary-branch list as empty (${repo.detail})`,
+				detailZh: `无法确认 ${dir} 的 Git 状态，拒绝把临时分支列表当作空结果（${repo.detail}）`,
+			}],
+		};
+	}
+	if (repo.state !== "repo") return empty;
+	const root = repo.root;
+	const checkedOut = checkedOutBranches(root);
+	if (checkedOut.probeFailure) return { ...empty, probeFailures: [checkedOut.probeFailure] };
+	const protectedBranches = new Set<string>([...activeBranches, ...checkedOut.branches]);
 	const currentPrefix = worktreeBranchPrefix(teamName);
 	const includeDeletedTeams = options.includeDeletedTeams ?? true;
 	const allTeams = options.allTeams ?? false;
@@ -2673,7 +3041,18 @@ export function pruneOrphanStewardBranches(
 	const force = options.force ?? false;
 
 	const listed = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads/steward/", "refs/heads/steward-team/"]);
-	if (!listed.ok || !listed.stdout) return empty;
+	if (!listed.ok) {
+		return {
+			...empty,
+			probeFailures: [{
+				scope: "repository",
+				subject: "temporary-branch-list",
+				detail: `cannot verify the temporary-branch list (${listed.stderr || "git for-each-ref failed"})`,
+				detailZh: `无法确认临时分支列表（${listed.stderr || "git for-each-ref 失败"}）`,
+			}],
+		};
+	}
+	if (!listed.stdout) return empty;
 
 	const prunedMerged: string[] = [];
 	const prunedSquashed: string[] = [];
@@ -2730,7 +3109,7 @@ export function pruneOrphanStewardBranches(
 		}
 		kept.push({ branch, squashed });
 	}
-	return { prunedMerged, prunedSquashed, prunedForced, kept };
+	return { prunedMerged, prunedSquashed, prunedForced, kept, probeFailures: [] };
 }
 
 /** Clean orphan temporary branches merged into current HEAD and no longer associated with any active worktree (compatible with old callers: current team prefix only). */

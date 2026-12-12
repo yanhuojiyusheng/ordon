@@ -68,6 +68,23 @@ const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].
 
 /* Dangerous flags on read-only package-manager subcommands that trigger file writes, snapshot changes or install side effects. */
 const PACKAGE_WRITE_FLAGS = /^--(?:fix|fix-type|write|update|update-snapshots|updatesnapshot|autofix|apply|save|save-dev|save-optional|global|unsafe)(?:=|$)/i;
+/* Package-script flags whose names start with these stems write report/coverage/cache files, rewrite files in place (`biome lint --suppress`) or load (and therefore execute) a config file. */
+const PACKAGE_EXEC_OR_WRITE_FLAGS = /^--(?:report|config|output|coverage|cache|suppress)/i;
+
+/*
+ * Value-checked package-script options: these are safe only in their known non-writing forms.
+ * A reporter path executes arbitrary code and a file reporter pairs with `--outputFile`; any `--configLoader` but `native` bundles/executes the config.
+ */
+const PACKAGE_SAFE_OPTION_VALUES = new Map<string, readonly string[]>([
+	["--reporter", ["verbose"]],
+	["--reporters", ["verbose"]],
+	["--configloader", ["native"]],
+]);
+
+/* `tsc` switches that emit output, write a build-info file or a trace, or enter build/watch/init mode: a bare `--noEmit` says nothing about them. */
+const TSC_WRITE_OPTIONS = /^-{1,2}(?:outdir|outfile|out|declarationdir|tsbuildinfofile|incremental|composite|emitdeclarationonly|generatetrace|generatetracedirectory|build|b|watch|w|init)(?:=|$)/i;
+/* TypeScript 5.9 accepts an explicit boolean value (`--noEmit false`), which silently re-enables emission. */
+const TSC_BOOLEAN_VALUE = /^(?:true|false|0|1|yes|no|on|off|t|f)$/i;
 const PACKAGE_WRITE_SHORT_CHARS = ["w", "u", "D", "S", "g"] as const;
 
 /* Pure read-only global flags allowed before a `git` subcommand (strictly rejects `-c`/`--config-env`/`--exec-path` and other options that execute or change config). */
@@ -300,6 +317,33 @@ function isLongOptionSpelling(token: string, names: readonly string[]): boolean 
 	return option.startsWith("--") && option.length >= 3 && names.some((name) => name.startsWith(option));
 }
 
+/* Whether `args[i]` is a `--noEmit` switch carrying an explicit boolean value (`--noEmit=false` / `--noEmit false`): that sets the value instead of just asserting it. */
+function isNoEmitWithValue(args: readonly string[], i: number): boolean {
+	const arg = args[i]!;
+	if (arg.toLowerCase().split("=")[0] !== "--noemit") return false;
+	if (arg.includes("=")) return true;
+	const next = args[i + 1];
+	return next !== undefined && !next.startsWith("-") && TSC_BOOLEAN_VALUE.test(next);
+}
+
+/*
+ * Whether an argument list forwarded to `tsc` carries an emission/bypass switch: an emit/build/trace switch, or an explicit `--noEmit` value.
+ * The read-only package-script tier needs this too, because a script such as `typecheck` (`tsc --noEmit && …`) forwards its arguments to `tsc`.
+ */
+function hasTscEmitBypass(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		if (TSC_WRITE_OPTIONS.test(args[i]!)) return true;
+		if (isNoEmitWithValue(args, i)) return true;
+	}
+	return false;
+}
+
+/* Whether a `tsc` invocation is a pure `--noEmit` check: the flag must be bare (no explicit boolean value) and no emit/build/trace switch may appear. */
+function isTscNoEmitCheck(args: readonly string[]): boolean {
+	if (hasTscEmitBypass(args)) return false;
+	return args.some((arg) => arg.toLowerCase() === "--noemit");
+}
+
 /* Whether a single subcommand is read-only (redirects/command substitutions outside quotes are already blocked in `scanCommands`). */
 function isReadOnlySegment(segment: string): boolean {
 	const text = segment.trim();
@@ -338,8 +382,9 @@ function isReadOnlySegment(segment: string): boolean {
  // The downgraded mode must also block Git commands that explicitly enable external diff / textconv / an external pager, in every getopt
  // unique-prefix spelling (`--op` for `--open-files-in-pager`).
 	if (cmd === "git" && args.some((w) => /^--(?:output|out)(?:=|$)/.test(w) || isLongOptionSpelling(w, GIT_EXEC_LONG_OPTIONS))) return false;
- // For `tsc` only --noEmit is a pure check; a bare `tsc` may write files as configured by tsconfig's outDir.
-	if (cmd === "tsc" && !args.includes("--noEmit")) return false;
+ // For `tsc` only a bare `--noEmit` is a pure check: `tsc --noEmit false --outDir dist` writes files,
+ // and `--incremental` / `--tsBuildInfoFile` / `--generateTrace` / `--build` write even with `--noEmit` set.
+	if (cmd === "tsc" && !isTscNoEmitCheck(args)) return false;
  // Switches hidden in arguments that "execute an external command / write a file" are blocked in the allowlist tier too (the sandbox tier needs no such check):
 	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
 	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
@@ -452,7 +497,23 @@ function isReadOnlySegment(segment: string): boolean {
 		const restArgs = isRun ? args.slice(idx + 2) : args.slice(idx + 1);
   // Blocks calls carrying write-side-effect flags such as `pnpm lint --fix`, `pnpm check --write`, `npm test -- -u`, `npm test -- -vu` (attached short clusters).
 		const hasPkgWriteShort = (w: string): boolean => PACKAGE_WRITE_SHORT_CHARS.some((c) => hasShortFlag(w, c));
-		if (restArgs.some((w) => PACKAGE_WRITE_FLAGS.test(w) || hasPkgWriteShort(w))) return false;
+		for (let i = 0; i < restArgs.length; i++) {
+			const raw = restArgs[i]!;
+			const name = raw.toLowerCase().split("=")[0] ?? raw.toLowerCase();
+			if (PACKAGE_WRITE_FLAGS.test(raw) || hasPkgWriteShort(raw)) return false;
+			// Value-checked options: only the built-in non-writing form passes (`--reporter=verbose`, `--configLoader native`), in either spelling.
+			const safeValues = PACKAGE_SAFE_OPTION_VALUES.get(name);
+			if (safeValues) {
+				const eq = raw.indexOf("=");
+				const value = eq >= 0 ? raw.slice(eq + 1) : restArgs[i + 1];
+				if (value === undefined || !safeValues.includes(value.toLowerCase())) return false;
+				if (eq < 0) i += 1;
+				continue;
+			}
+			if (PACKAGE_EXEC_OR_WRITE_FLAGS.test(raw)) return false;
+		}
+		// `pnpm typecheck --noEmit false` / `--incremental` / `--tsBuildInfoFile …` forward to `tsc` and write files just like a direct call.
+		if (hasTscEmitBypass(restArgs)) return false;
 		return true;
 	}
  // `node` / `npx` / `env` can execute anything: they are not on this allowlist and never pass.

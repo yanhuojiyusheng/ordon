@@ -378,6 +378,11 @@ interface ProjectTmpEntryMeta {
 	bytes: number;
 	/** Whether the entry itself is a directory (only then can it hold its own `.pi/steward-locks/*.sqlite`). */
 	isDirectory: boolean;
+	/**
+	 * Whether every descendant was inspected. A scan cut short by the node budget or the depth limit cannot prove the entry
+	 * is stale (the unseen tail may hold a fresh file), so such an entry is never deleted.
+	 */
+	scanComplete: boolean;
 }
 
 /** Identity of a per-resource lock (`worktree-<id>.sqlite` → `<id>`); `undefined` for non-locks and resident global locks. */
@@ -508,12 +513,14 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 			latestMtimeMs: rootStat.mtimeMs,
 			bytes: rootStat.isSymbolicLink() ? 0 : Math.max(0, rootStat.size),
 			isDirectory: false,
+			scanComplete: true,
 		};
 	}
 
 	let latestMtimeMs = rootStat.mtimeMs;
 	let bytes = 0;
 	let scanned = 0;
+	let scanComplete = true;
 	const stack: Array<{ dir: string; depth: number }> = [{ dir: entryPath, depth: 0 }];
 	while (stack.length > 0) {
 		const current = stack.pop()!;
@@ -521,21 +528,27 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 		try {
 			names = readdirSync(current.dir);
 		} catch {
-			// When the directory is unreadable, conservatively treat it as active to avoid deleting it by mistake.
+			// When the directory is unreadable, conservatively treat it as active to avoid deleting it by mistake. The
+			// subtree was not inspected either (EACCES, ESTALE, EIO), so the entry is kept as an incomplete scan and retried.
 			latestMtimeMs = Number.POSITIVE_INFINITY;
+			scanComplete = false;
 			continue;
 		}
 		for (const name of names) {
 			scanned += 1;
 			if (scanned > PROJECT_TMP_SCAN_NODE_BUDGET) {
 				// Do not dig further into a huge subtree; estimate from the latest observed mtime and the accumulated size.
-				return { path: entryPath, latestMtimeMs, bytes, isDirectory: true };
+				// The estimate is only a lower bound, so the entry stays protected instead of being deleted as stale.
+				return { path: entryPath, latestMtimeMs, bytes, isDirectory: true, scanComplete: false };
 			}
 			const child = join(current.dir, name);
 			let st: ReturnType<typeof lstatSync>;
 			try {
 				st = lstatSync(child);
 			} catch {
+				// A failed child stat (EACCES, ESTALE, EIO) hides a file we cannot judge: its mtime and size are unknown, so the
+				// subtree is not fully inspected and the entry must be kept and re-inspected instead of deleted on a partial view.
+				scanComplete = false;
 				continue;
 			}
 			if (st.mtimeMs > latestMtimeMs) latestMtimeMs = st.mtimeMs;
@@ -543,13 +556,16 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 			if (st.isDirectory()) {
 				if (current.depth < PROJECT_TMP_SCAN_MAX_DEPTH) {
 					stack.push({ dir: child, depth: current.depth + 1 });
+				} else {
+					// Beyond the depth limit the subtree is never inspected: a fresh file down there would stay invisible.
+					scanComplete = false;
 				}
 			} else {
 				bytes += Math.max(0, st.size);
 			}
 		}
 	}
-	return { path: entryPath, latestMtimeMs, bytes, isDirectory: true };
+	return { path: entryPath, latestMtimeMs, bytes, isDirectory: true, scanComplete };
 }
 
 /**
@@ -559,7 +575,11 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
  *    per-resource lock names it (a long-running member whose early artifacts went untouched for over 24h);
  * 2. when the remaining size is still over the cap (default 200 MiB), evict entries older than the active-protection
  *    window (default 1h) by oldest mtime; locked entries are skipped by both branches and counted into `skippedLocked`;
- * 3. `lstat` never follows symlinks, and the sweep is guarded by entry-count and 100ms time budgets.
+ * 3. an entry whose subtree the scan could not inspect in full (node budget, depth limit, or a failed `readdir`/`lstat` on
+ *    a child, e.g. EACCES/ESTALE/EIO) is kept by both branches: its accumulated mtime/bytes are only a lower bound, so
+ *    "stale" cannot be proven and deletion could drop fresh files; such an entry is counted into `skippedActive` exactly
+ *    once even when both branches protect it, and it is re-inspected on the next sweep;
+ * 4. `lstat` never follows symlinks, and the sweep is guarded by entry-count and 100ms time budgets.
  */
 export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptions = {}): SweepProjectTmpResult {
 	const result: SweepProjectTmpResult = {
@@ -601,7 +621,16 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 	// `projectLockIdentity`, so a busy `state.sqlite` can never block cleanup of an unrelated expired entry.
 	const lockIdentities = names.length > 0 ? activeProjectLockIdentities(tmpDir, options.lockRoot) : new Set<string>();
 	/** Paths already counted into `skippedLocked` (the TTL and size-eviction branches never count the same entry twice). */
+	/** Paths already counted into `skippedLocked` (the TTL and size-eviction branches never count the same entry twice). */
 	const lockedCounted = new Set<string>();
+	/** Paths already counted into `skippedActive` because their scan was incomplete (both branches must count each one once). */
+	const incompleteCounted = new Set<string>();
+	/** Count an unprovable (incomplete-scan) entry as active exactly once, whichever branch protects it. */
+	const countIncomplete = (entryPath: string): void => {
+		if (incompleteCounted.has(entryPath)) return;
+		incompleteCounted.add(entryPath);
+		result.skippedActive += 1;
+	};
 	const isEntryLocked = (fullPath: string, name: string, meta: ProjectTmpEntryMeta): boolean =>
 		// Only a directory can carry its own flat `.pi/steward-locks/*.sqlite` (a file path would make that probe see
 		// ENOTDIR and report every stale file as locked).
@@ -622,6 +651,13 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 			continue;
 		}
 		const locked = isEntryLocked(fullPath, name, meta);
+		if (!meta.scanComplete) {
+			// A truncated scan cannot prove the entry is stale, so it is never TTL-swept or size-evicted (both branches only
+			// delete entries they saw in full). The entry is re-inspected on the next sweep.
+			countIncomplete(meta.path);
+			survivors.push({ ...meta, locked });
+			continue;
+		}
 		if (meta.latestMtimeMs <= ttlCutoff) {
 			if (locked) {
 				// Counted once here; the size-eviction branch below only adds entries it skips on its own.
@@ -654,6 +690,11 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 						lockedCounted.add(item.path);
 						result.skippedLocked += 1;
 					}
+					continue;
+				}
+				if (!item.scanComplete) {
+					// Same rule as the TTL branch: an incomplete scan is a lower bound on age and size, never a deletion proof.
+					countIncomplete(item.path);
 					continue;
 				}
 				if (item.latestMtimeMs > protectCutoff) {

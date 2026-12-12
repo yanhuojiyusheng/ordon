@@ -169,6 +169,35 @@ export function bareRecord<T>(source: Record<string, T> | undefined): Record<str
 	return Object.assign(Object.create(null) as Record<string, T>, source ?? {});
 }
 
+/**
+ * Write one name-keyed entry without losing the null prototype: `{ ...record, [key]: value }` resets the prototype to
+ * `Object.prototype` (the inherited-key hole `bareRecord()` exists to close), so every table update goes through here.
+ */
+export function withEntry<T>(source: Record<string, T> | undefined, key: string, value: T): Record<string, T> {
+	const out = bareRecord(source);
+	out[key] = value;
+	return out;
+}
+
+/**
+ * Deep copy of a whole roster with the name-keyed tables still null-prototype.
+ *
+ * `structuredClone()` is the only deep copy whose result is a plain object again, so every caller cloning a Team goes through
+ * here; reading `members["constructor"]` on the plain copy returns the `Object` function and the batch validator then reports
+ * "member already exists" for a name nobody hired.
+ */
+export function cloneTeam(team: Team): Team {
+	const copy = structuredClone(team);
+	copy.members = bareRecord(copy.members);
+	if (copy.retired) copy.retired = bareRecord(copy.retired);
+	if (copy.tombstones) copy.tombstones = bareRecord(copy.tombstones);
+	if (copy.revived) copy.revived = bareRecord(copy.revived);
+	if (copy.archived) copy.archived = bareRecord(copy.archived);
+	if (copy.dissolvedDep) copy.dissolvedDep = bareRecord(copy.dissolvedDep);
+	if (copy.bossSessions) copy.bossSessions = bareRecord(copy.bossSessions);
+	return copy;
+}
+
 function emptyTeam(root: string): Team {
 	return {
 		version: 1,
@@ -176,8 +205,8 @@ function emptyTeam(root: string): Team {
 		root,
 		departments: [],
 		members: Object.create(null) as Record<string, Member>,
-		retired: {},
-		tombstones: {},
+		retired: bareRecord<number>(undefined),
+		tombstones: bareRecord<number>(undefined),
 		revision: 0,
 	};
 }
@@ -272,6 +301,9 @@ function checkMember(
 		generation,
 		...(typeof value.hireRequestId === "string" ? { hireRequestId: value.hireRequestId } : {}),
 		...(typeof value.rack === "string" ? { rack: value.rack } : {}),
+		...(typeof value.sessionFileUnavailable === "string" && value.sessionFileUnavailable
+			? { sessionFileUnavailable: value.sessionFileUnavailable }
+			: {}),
 		...(model ? { model } : {}),
 		...(thinkingLevel ? { thinkingLevel } : {}),
 		...(usage ? { usage } : {}),
@@ -490,7 +522,7 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
 	alignDepartments(team, collected);
-	normalizeSessionFiles(team, paths);
+	normalizeSessionFiles(team, paths, collected);
 	return team;
 }
 
@@ -501,10 +533,34 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
  * `sessions/a.2.jsonl`, task t-20261201120839-7f3c8c297501): after reading from disk it is recomputed against the current roster,
  * keeping the old path when ownership can be proven and yielding to the split-directory layout when it cannot. Old files stay in place, never moved, changed or deleted.
  */
-export function normalizeSessionFiles(team: Team, paths: StewardPaths): void {
+export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
 	for (const member of Object.values(team.members)) {
-		member.sessionFile = memberSessionFile(paths, team, member.name, member.generation ?? 1, member.sessionFile || undefined);
+		try {
+			member.sessionFile = memberSessionFile(
+				paths,
+				team,
+				member.name,
+				member.generation ?? 1,
+				member.sessionFile || undefined,
+				warnings,
+			);
+			// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
+			if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
+		} catch (error) {
+			//  One member's unusable path (e.g. the whole `sessions` root is an outside symlink) must not make the roster unloadable: everything else loads,
+			//  this member is marked unavailable (empty path, so no later call can derive a plausible-looking one from it) and the reason is reported.
+			//  The member stays in the roster on purpose: dropping it would silently remove a teammate from the team because of a filesystem problem.
+			member.sessionFile = "";
+			member.sessionFileUnavailable = (error as Error).message;
+			notifySessionUnavailable(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
+		}
 	}
+}
+
+/** Report one per-member session-path failure: to the caller's warning sink, or to stderr when no sink was supplied (a swallowed warning hides a broken teammate). */
+function notifySessionUnavailable(warnings: string[] | undefined, message: string): void {
+	if (warnings) warnings.push(message);
+	else console.warn(`[pi-steward] ${message}`);
 }
 
 /** Atomically write the merged roster. A whole hire batch may require committing on top of the current version. */
@@ -570,7 +626,13 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 	// Null prototype: `{ ...obj }` spreads the null prototype back into `Object.prototype`,
 	// so `members["constructor"]` returns a function again (T-02z's problems came from these direct-access spots).
 	const members = bareRecord(current.members);
-	for (const name of Object.keys(current.tombstones ?? {})) delete members[name];
+	// Normalized up front: a snapshot written by a pre-fix process may still carry a plain table, whose inherited keys would read as
+	// "this name was tombstoned" and silently drop a member the older side added independently.
+	const tombstones = bareRecord(current.tombstones);
+	const retiredTable = bareRecord(current.retired);
+	const archivedTable = bareRecord(current.archived);
+	const dissolvedTable = bareRecord(current.dissolvedDep);
+	for (const name of Object.keys(tombstones)) delete members[name];
 	for (const [name, previous] of Object.entries(older?.members ?? {})) {
 		const member = members[name];
 		if (member) {
@@ -587,19 +649,18 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 			}
 			continue;
 		}
-		if (current.tombstones?.[name] || current.retired?.[name] || current.recalls?.some((entry) => entry.name === name)) continue;
+		if (tombstones[name] || retiredTable[name] || current.recalls?.some((entry) => entry.name === name)) continue;
 		members[name] = previous;
 	}
-	const retired = bareRecord(current.retired);
 	for (const [name, count] of Object.entries(older?.retired ?? {})) {
-		retired[name] = Math.max(retired[name] ?? 0, count);
+		retiredTable[name] = Math.max(retiredTable[name] ?? 0, count);
 	}
-	const recalls = current.recalls?.filter((entry) => !members[entry.name] && !current.archived?.[entry.name]);
+	const recalls = current.recalls?.filter((entry) => !members[entry.name] && !archivedTable[entry.name]);
 	const departments = current.departments.map((dept) => ({ ...dept }));
 	// `supersede` also drops the memory-side departments: a pre-wipe snapshot may carry departments that no longer exist in
 	// the cleared roster, and union-merging them back would resurrect the department tree under an emptied member table.
 	for (const dept of stale && options.supersede !== true ? memory.departments : []) {
-		if (!current.dissolvedDep?.[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
+		if (!dissolvedTable[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
 	}
 	const bestBossUsage =
 		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossUsage : current.bossUsage;
@@ -617,7 +678,13 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 		...current,
 		revision,
 		members,
-		retired,
+		retired: retiredTable,
+		tombstones,
+		// The marker tables are handed back too, not just filtered through: a snapshot written by a pre-fix process still carries a plain
+		// table, and `...current` would spread that plain prototype straight into the merged roster.
+		...(current.revived ? { revived: bareRecord(current.revived) } : {}),
+		...(current.dissolvedDep ? { dissolvedDep: dissolvedTable } : {}),
+		...(current.archived ? { archived: archivedTable } : {}),
 		departments,
 		recalls: recalls?.length ? recalls : undefined,
 		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
@@ -665,7 +732,9 @@ export function hireMember(
 	},
 ): Member {
 	const name = assertSafeName(input.name, "member name");
-	if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
+	// Own-key presence: on a table that lost its null prototype an inherited key (`constructor`, `toString`, …) would read as an
+	// existing member even though nobody hired that name.
+	if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
 	const member: Member = {
@@ -729,8 +798,8 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	if (!member) throw new TeamError(`unknown member: ${name}`, paths.team);
 	delete team.members[name];
 	// The name stays in retired: a rehire uses it to know a fresh session is needed rather than continuing the old account.
-	team.retired = { ...team.retired, [name]: Math.max((team.retired?.[name] ?? 0) + 1, member.generation ?? 1) };
-	team.tombstones = { ...team.tombstones, [name]: Date.now() };
+	team.retired = withEntry(team.retired, name, Math.max((team.retired?.[name] ?? 0) + 1, member.generation ?? 1));
+	team.tombstones = withEntry(team.tombstones, name, Date.now());
 	if (team.revived) delete team.revived[name];
 	if (team.archived) delete team.archived[name];
 
@@ -796,7 +865,7 @@ export function validateHireMembers(
 		if (input.thinkingLevel !== undefined && !isThinkingLevel(input.thinkingLevel)) {
 			throw new TeamError(`unsupported thinkingLevel: ${input.thinkingLevel} (available: ${THINKING_LEVELS.join("/")})`, paths.team);
 		}
-		if (team.members[name]) throw new TeamError(`member already exists: ${name}`, paths.team);
+		if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
@@ -902,7 +971,7 @@ function liveRecalls(team: Team, now = Date.now()): RecallEntry[] {
 /** Recall: put the member snapshot back into the roster, restore its department, then remove it from the departure table. */
 export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// No path passed: this is only a semantic conflict of "the name is already on the roster", so TeamError's second argument may be empty.
-	if (team.members[entry.name]) throw new TeamError(`member already active: ${entry.name}`, "");
+	if (Object.hasOwn(team.members, entry.name)) throw new TeamError(`member already active: ${entry.name}`, "");
 	// The hiring side refuses these labels, but the recall snapshot was written before that check existed: putting it back
 	// would restore a member whose dispatches the ledger reads as user-direct (rebind sweep and settlement guard skipped).
 	// Refusing here is the only safe outcome — the caller must fix the archived entry (rename the id/codename) before recalling.
@@ -931,7 +1000,7 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	team.members[member.name] = member;
 	if (team.tombstones) delete team.tombstones[member.name];
 	if (team.archived) delete team.archived[member.name];
-	team.revived = { ...team.revived, [member.name]: Date.now() };
+	team.revived = withEntry(team.revived, member.name, Date.now());
 	if (member.department) {
 		const dept = team.departments.find((d) => d.name === member.department);
 		if (dept) {
@@ -965,7 +1034,7 @@ export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
 	}
 	team.recalls = alive.length > 0 ? alive : undefined;
 	if (expired.length > 0) {
-		const archived = { ...(team.archived ?? {}) };
+		const archived = bareRecord(team.archived);
 		for (const entry of expired) archived[entry.name] = now;
 		team.archived = archived;
 	}
@@ -984,7 +1053,7 @@ export function dissolveDepartment(team: Team, name: string, now = Date.now()): 
 			else delete dept.parent;
 		}
 	}
-	team.dissolvedDep = { ...(team.dissolvedDep ?? {}), [name]: now };
+	team.dissolvedDep = withEntry(team.dissolvedDep, name, now);
 }
 
 /** Clear the dissolve marker when creating a department or rebuilding one on recall. */

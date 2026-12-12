@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type RackEvent } from "../../src/rack/rack-protocol.ts";
-import { authorize, hireDepartment } from "../../src/team/authz.ts";
+import { authorize, hireDepartment, verifyActorGeneration } from "../../src/team/authz.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
@@ -115,5 +115,47 @@ describe("Authorization: who may do what to whom", () => {
 		} finally {
 			runtime.stop();
 		}
+	});
+});
+
+describe("Session-generation guard: the optional default is an explicit convention, not a free pass", () => {
+	// `verifyActorGeneration`'s `generation` parameter is required at the type level, so a call site that omits it no longer compiles; passing
+	// `undefined` is the explicit "wears no session" marker. These cases pin what each convention branch actually means at runtime.
+	it("passes only for the two documented undefined callers: internal host paths and the boss foreground", () => {
+		const team = fixtureTeam();
+		expect(verifyActorGeneration(team, "dw", undefined)).toEqual({ ok: true });
+		expect(verifyActorGeneration(team, "dm", undefined)).toEqual({ ok: true });
+		// The boss has no roster row, so it must stay allowed even when it passes a real generation.
+		expect(verifyActorGeneration(team, "boss", undefined)).toEqual({ ok: true });
+		expect(verifyActorGeneration(team, "boss", 7)).toEqual({ ok: true });
+	});
+
+	it("accepts the live generation and rejects every other one for a session-bearing caller", () => {
+		const team = fixtureTeam();
+		expect(verifyActorGeneration(team, "dw", 1)).toEqual({ ok: true });
+		expect(verifyActorGeneration(team, "cw", 1)).toEqual({ ok: true });
+		const stale = verifyActorGeneration(team, "dw", 2);
+		expect(stale.ok).toBe(false);
+		expect(stale.reason).toMatch(/previous generation/);
+		expect(stale.reasonZh ?? "").toContain("上一代");
+	});
+
+	it("treats a generation bump as a same-name rehire: the old session is refused", () => {
+		const team = fixtureTeam();
+		// Simulate the rehire that the guard exists for: `dw` keeps the name but the roster row is a new generation.
+		const live = team.members.dw;
+		if (!live) throw new Error("fixture precondition: dw must be on the roster");
+		team.members.dw = { ...live, generation: 3 };
+		expect(verifyActorGeneration(team, "dw", 2)).toMatchObject({ ok: false });
+		expect(verifyActorGeneration(team, "dw", 3)).toEqual({ ok: true });
+	});
+
+	it("refuses a member that left the roster even when the generation looks plausible", () => {
+		const team = fixtureTeam();
+		delete team.members.dw;
+		const gone = verifyActorGeneration(team, "dw", 1);
+		expect(gone.ok).toBe(false);
+		expect(gone.reason).toMatch(/no longer on the roster/);
+		expect(gone.reasonZh ?? "").toContain("已不在名册上");
 	});
 });

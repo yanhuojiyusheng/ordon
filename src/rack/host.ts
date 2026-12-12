@@ -92,6 +92,14 @@ export interface HostOptions {
 	memberCompaction?: MemberCompactionSpec;
 	/** Non-fatal state warnings (e.g. a member's old isolation directory became invalid and was fallen back from), forwarded by the host to the foreground. */
 	onWarning?: (message: string) => void;
+	/**
+	 * Re-check a marked member's session path right before it starts.
+	 *
+	 * The marker is computed at roster load, so a member whose `sessions` link was repaired afterwards would otherwise stay refused for the whole
+	 * process lifetime (`runtime.reload()` only re-reads the roster when `team.json` changed). The host answers from a fresh roster read: a usable
+	 * path clears the refusal and is adopted, an unusable one refreshes the reason.
+	 */
+	refreshMemberAvailability?: (member: string) => { sessionFile?: string; unavailable?: string } | undefined;
 }
 
 interface Pending {
@@ -432,6 +440,8 @@ export class RackProcess {
 	private pending = new Map<string, Pending>();
 	/** Member → session file (must survive a cross-process relaunch). */
 	private sessions = new Map<string, string>();
+	/** Member → why its recorded session file is unusable (the foreground marked it unavailable; the rack must refuse to start it). */
+	private sessionUnavailable = new Map<string, string>();
 	/** Member → role name (decides the tool set; rebuilt as-is after a relaunch). */
 	private roles = new Map<string, string>();
 	/** Member → role system prompt (if any). */
@@ -561,6 +571,8 @@ export class RackProcess {
 	private readonly entryOverride: string | undefined;
 	/** Real path of `.pi/steward` (issued by the pool; the member side reads its ledger through get_task). */
 	private readonly stewardRoot: string | undefined;
+	/** The pool's actual sessions root (it may be custom); handed to the child for its session-file guard. */
+	private readonly sessionsDir: string | undefined;
 	/** Language of human-visible text (spawn frames and warnings are read by humans): follows the task's on-disk config, en when unreadable. */
 	private get lang(): StewardLanguage {
 		return langAt(this.stewardRoot, this.cwd);
@@ -593,7 +605,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -603,6 +615,7 @@ export class RackProcess {
 		this.execPath = options.execPath ?? process.execPath;
 		this.entryOverride = options.entry;
 		this.rackSize = options.rackSize ?? 6;
+		this.sessionsDir = options.sessionsDir;
 		this.memberCompaction = options.memberCompaction;
 	}
 
@@ -921,14 +934,34 @@ export class RackProcess {
 			this.dropping.delete(name);
 			const next = dropping.catch(() => undefined).then(() => {
 				// Detach itself from `spawning` before the recursive call, or it would receive the very promise it is waiting on.
-				this.spawning.delete(name);
+				this.detachSpawn(name, next);
+				// A crash during the drop clears `spawning` synchronously and the crash replay may have already registered a fresh spawn:
+				// attach to that registration instead of launching a second spawn round (the frame would be sent twice and could bind
+				// another `sessionFile`). `next` was just detached, so this can never be a self-wait.
+				const current = this.spawning.get(name);
+				if (current) return current;
 				return this.#spawnNow(name);
 			});
 			this.spawning.set(name, next);
-			void next.finally(() => this.spawning.delete(name));
+			// Bookkeeping only: give the cleanup a rejection handler instead of `void next.finally(...)`, whose derived promise would
+			// otherwise reject as unhandled whenever the spawn fails.
+			void next.then(
+				() => this.detachSpawn(name, next),
+				() => this.detachSpawn(name, next),
+			);
 			return next;
 		}
 		return this.#spawnNow(name);
+	}
+
+	/**
+	 * Unregister a spawn task, but only while it is still the one registered under that name.
+	 *
+	 * An old generation's task settles late (crash replay / `failAll()`); an unconditional delete would then wipe the **new**
+	 * registration, so the next `spawnMember()` finds nothing, sends a duplicate spawn frame and can bind another `sessionFile`.
+	 */
+	private detachSpawn(name: string, task: Promise<void>): void {
+		if (this.spawning.get(name) === task) this.spawning.delete(name);
 	}
 
 	private spawnFrame(
@@ -945,6 +978,7 @@ export class RackProcess {
 			cwd: dir?.cwd ?? this.cwd,
 			worktreeLock: dir?.worktreeLock,
 			sessionFile: this.sessions.get(name),
+			...(this.sessionUnavailable.get(name) ? { sessionFileUnavailable: this.sessionUnavailable.get(name) } : {}),
 			role: this.roles.get(name) ?? "worker",
 			systemPrompt: this.prompts.get(name),
 			codename: this.codenames.get(name) ?? name,
@@ -956,6 +990,9 @@ export class RackProcess {
 			readonlySandbox: this.readonlySandbox,
 			...(this.memberCompaction ? { memberCompaction: this.memberCompaction } : {}),
 			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
+			// The pool owns the sessions root (`options.sessionsDir` may be custom); the rack validates the session file against the real one instead of
+			// deriving `join(stewardRoot, "sessions")` and wrongly refusing a legal custom layout.
+			sessionsRoot: this.sessionsDir,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
@@ -979,7 +1016,7 @@ export class RackProcess {
 				for (const listener of this.recoverListeners) listener(name);
 			})
 			.finally(() => {
-				this.spawning.delete(name);
+				this.detachSpawn(name, task);
 			});
 		this.spawning.set(name, task);
 		return task;
@@ -1212,6 +1249,16 @@ export class RackProcess {
 				failWrite(error instanceof Error ? error : new Error(String(error)));
 			}
 		});
+	}
+
+	/** Record why a member's session file is unusable, so its next spawn frame is refused (cleared when a usable path is bound again). */
+	markSessionUnavailable(name: string, reason: string): void {
+		this.sessionUnavailable.set(name, reason);
+	}
+
+	/** Drop the "unusable" marker (a repaired path / a rehire). */
+	clearSessionUnavailable(name: string): void {
+		this.sessionUnavailable.delete(name);
 	}
 
 	rememberSession(name: string, sessionFile: string): void {
@@ -1486,6 +1533,8 @@ export class RackPool implements Host {
 	private racks = new Map<string, RackProcess>();
 	private memberRack = new Map<string, string>();
 	private memberSession = new Map<string, string>();
+	/** Member → reason its session file is unusable; carried into every spawn frame so a marked member is refused instead of run on an empty session. */
+	private memberSessionUnavailable = new Map<string, string>();
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
 	/** Member → generation (H3). Bumping a generation first makes the rack dispose the old session, so a new person does not inherit the old account. */
 	private generations = new Map<string, number>();
@@ -1514,9 +1563,11 @@ export class RackPool implements Host {
 	private seq = 0;
 
 	private readonly options: HostOptions;
+	private readonly refreshMemberAvailability?: HostOptions["refreshMemberAvailability"];
 
 	constructor(options: HostOptions) {
 		this.options = options;
+		this.refreshMemberAvailability = options.refreshMemberAvailability;
 	}
 
 	/**
@@ -1688,7 +1739,7 @@ export class RackPool implements Host {
 			this.options.codemode ?? true,
 			this.options.stewardRoot,
 			this.options.readonlySandbox ?? true,
-			{ rackSize: this.options.rackSize, memberCompaction: this.options.memberCompaction },
+			{ rackSize: this.options.rackSize, memberCompaction: this.options.memberCompaction, sessionsDir: this.options.sessionsDir },
 		);
 		rack.onMemberRpc((session, request) => {
 			for (const waiter of this.promptWaiters.values()) {
@@ -1767,6 +1818,28 @@ export class RackPool implements Host {
 		// old registration, yet the pool is the truth (both session file and generation change after a rehire).
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
+		const unavailable = this.memberSessionUnavailable.get(member);
+		if (unavailable && this.refreshMemberAvailability) {
+			let refreshed: { sessionFile?: string; unavailable?: string } | undefined;
+			try {
+				refreshed = this.refreshMemberAvailability(member);
+			} catch {
+				refreshed = undefined;
+			}
+			if (refreshed && !refreshed.unavailable) {
+				this.memberSessionUnavailable.delete(member);
+				rack.clearSessionUnavailable(member);
+				if (refreshed.sessionFile) {
+					this.memberSession.set(member, refreshed.sessionFile);
+					// The healed path must reach the spawn frame, not only the pool's memory (an empty path would start an in-memory session).
+					rack.rememberSession(member, refreshed.sessionFile);
+				}
+			} else if (refreshed?.unavailable) {
+				this.memberSessionUnavailable.set(member, refreshed.unavailable);
+				rack.markSessionUnavailable(member, refreshed.unavailable);
+			}
+		}
+		if (this.memberSessionUnavailable.get(member)) rack.markSessionUnavailable(member, this.memberSessionUnavailable.get(member) as string);
 		const role = this.memberRole.get(member);
 		if (role) {
 			rack.rememberRole(member, role.role, role.systemPrompt, {
@@ -2009,10 +2082,14 @@ export class RackPool implements Host {
 	}
 
 	/** Bind the member's session file (the member knows its own file path when hired). */
-	bindSession(member: string, sessionFile: string): void {
+	bindSession(member: string, sessionFile: string, unavailable?: string): void {
 		if (this.closed) return;
 		this.memberSession.set(member, sessionFile);
-		this.rackFor(member);
+		if (unavailable) this.memberSessionUnavailable.set(member, unavailable);
+		else this.memberSessionUnavailable.delete(member);
+		const rack = this.rackFor(member);
+		if (unavailable) rack.markSessionUnavailable(member, unavailable);
+		else rack.clearSessionUnavailable(member);
 	}
 
 	/**

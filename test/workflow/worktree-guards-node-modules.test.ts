@@ -450,6 +450,42 @@ it("P1 regression: a worktree started from a subdirectory blocks out-of-boundary
 	}
 });
 
+it("H3c regression: a sub-package `repoRoot` (production value) must not widen out-of-bounds writes, and the steward tmp/patches whitelist stays", async () => {
+	const { checkWorktreeToolCall, resolveWorktreeMainRoot } = __load1;
+	const dir = freshRepo("wt-subpkg-repo-root");
+	const outside = freshRepo("wt-subpkg-outside", false);
+	try {
+		mkdirSync(join(dir, "packages/app"), { recursive: true });
+		mkdirSync(join(dir, "packages/sibling"), { recursive: true });
+		writeFileSync(join(dir, "package.json"), '{"name":"mono"}\n');
+		writeFileSync(join(dir, "packages/app/index.ts"), "export const app = 1;\n");
+		writeFileSync(join(dir, "packages/sibling/index.ts"), "export const sib = 1;\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "mono"], false);
+		const appDir = join(dir, "packages/app");
+		// Mirrors how the runtime starts a worktree member: the project root is the sub-package it was launched from.
+		const subRec = wt.createWorktree({ root: appDir, taskId: "t-subpkg-root-guard" });
+		try {
+			const opts = { repoRoot: appDir };
+			expect(opts.repoRoot, "the production repoRoot is the sub-package root, not the git root").toBe(appDir);
+			expect(resolveWorktreeMainRoot(subRec.path), "the git root still resolves through the .git pointer").toBe(subRec.root);
+			// The narrow repoRoot must not make sibling packages / repo-root files look like an allowed outside write.
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, "package.json") } }, subRec.path, opts)?.block, "writing the main repo root package.json from a sub-package worktree must be blocked").toBe(true);
+			expect(checkWorktreeToolCall({ toolName: "edit", input: { path: join(dir, "packages/sibling/index.ts") } }, subRec.path, opts)?.block, "writing a sibling package must be blocked").toBe(true);
+			// A path outside every repo root stays allowed (temporary build dirs), and the steward tmp/patches whitelist survives.
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(outside, "notes.md") } }, subRec.path, opts), "a path outside the repo must stay allowed").toBe(undefined);
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/steward/tmp/h3c.log") } }, subRec.path, opts), "the team tmp directory under the main repo must stay allowed").toBe(undefined);
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/steward/patches/h3c.patch") } }, subRec.path, opts), "the team patches archive must stay allowed").toBe(undefined);
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(subRec.path, "packages/app/index.ts") } }, subRec.path, opts), "writing inside the isolated worktree stays allowed").toBe(undefined);
+		} finally {
+			wt.removeWorktree(subRec, { force: true });
+		}
+	} finally {
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("P1 regression: a git rebase conflict (detached HEAD) must not bypass the pendingGitState guard, and a single writer must be refused the main directory", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = freshRepo("wt-rebase-single-writer");

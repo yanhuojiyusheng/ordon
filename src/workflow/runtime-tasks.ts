@@ -6,10 +6,10 @@ import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../projec
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
-import { authorize, isSuperiorOf, locate } from "../team/authz.js";
+import { authorize, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
 import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
-import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
+import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
 	extractTaskGoal,
 	findFileOverlaps,
@@ -279,6 +279,12 @@ class RowVanished extends Error {
 /** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
 export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
 /**
+ * Verdict of the pre-start ledger credential: `delivered` means the row already carries `report(done)` (the member's own live turn reported
+ * before this round dequeued). The dispatch must not re-run it — the delivered body settles through the delivery path — while a `stale` row
+ * means another front-end settled or reassigned the ticket and this round must not start at all.
+ */
+export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" } | undefined;
+/**
  * Sole prefix of a `getTaskText` receipt when an explicit taskId does not match.
  *
  * The tool entry (`src/tools/boss/get-task.ts`) marks the receipt as failed (`isError`) based on it:
@@ -301,6 +307,8 @@ type ReworkOutcome = {
 	plan: ReworkPlan;
 	delivery: ReworkDelivery;
 	why?: string;
+	/** Extra detail for the refusal wording (e.g. the generation refusal returned by `verifyActorGeneration`). */
+	detail?: string;
 };
 
 /** Translate an unpersisted English reason into human wording: the caller must see an actionable conclusion, not a bare code. */
@@ -329,6 +337,8 @@ type AcceptedReworkPersist =
 	| { status: "unchanged" }
 	| { status: "conflict"; registered: string }
 	| { status: "stale" }
+	/** The caller's session generation or its incumbent-manager right no longer holds (same-name rehire / hand-over during the delivery wait). */
+	| { status: "rejected"; reason: string }
 	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
 
 /** Stable identity of this round's in-flight turn: reuse the run snapshot already in the ledger (without a run only an old-body CAS prevents stale overwrites). */
@@ -383,6 +393,8 @@ function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred =
 		}
 		case "stale":
 			return ` (${deliveredLabel}; but this task changed run, state or owner, so this ledger write-back was not registered; cross-check get_task/[TASKS] before handling.)`;
+		case "rejected":
+			return ` (${deliveredLabel}; but this ledger write-back was refused: ${result.reason}; cross-check get_task/[TASKS] before handling.)`;
 		case "unpersisted":
 			return ` (${deliveredLabel}; but the ledger write-back was not registered (${describeUnpersistedReason(result.reason)}); the latest rework requirement was not persisted — cross-check get_task/[TASKS] and do not blindly resend the same request.)`;
 	}
@@ -793,7 +805,8 @@ export class TaskController {
 
 		const talkTaskHeader = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
 		const talkMessage = `[talk from ${fromLabel}]${talkTaskHeader}\n${cleanText}`;
-		const superior = isSuperiorOf(this.host.team, from, target);
+		// The delivery style is decided on a fresh roster: the team snapshot from before the lock may already show another manager as incumbent.
+		const superior = isSuperiorOf(this.host.reload(), from, target);
 		const pendingReviewIds: string[] = [];
 		if (superior) {
 			if (explicitTaskId) {
@@ -893,6 +906,8 @@ export class TaskController {
 		text: string,
 		round: ReworkRoundIdentity,
 		owner: string | undefined,
+		from: string,
+		actorGeneration?: number,
 	): AcceptedReworkPersist {
 		const mutation = this.mutateAssignedTasks<AcceptedReworkPersist>(
 			(tasks, markDirty) => {
@@ -902,6 +917,13 @@ export class TaskController {
 				// and still claiming registered would book the new ownership's registration onto the old dispatcher.
 				if (owner !== undefined && reworkOwnerOf(rec) !== owner) return { status: "stale" };
 				if (reworkRoundIdentityOf(rec) !== round) return { status: "stale" };
+				// Same-name rehire / manager hand-over during the delivery wait: the requirement must not land on behalf of an identity that no longer owns it.
+				const liveTeam = this.host.reload();
+				const liveActor = verifyActorGeneration(liveTeam, from, actorGeneration);
+				if (!liveActor.ok) return { status: "rejected", reason: liveActor.reason ?? "rework_task refused" };
+				if (rec.target !== target || !this.canReworkRow(liveTeam, from, rec, true)) {
+					return { status: "rejected", reason: `the ownership of task ${taskId} changed` };
+				}
 				// Identical text must not short-circuit outside the transaction either: during the wait someone may have written different text, so the transaction must re-check with the CAS on the old value.
 				if (rec.lastReworkText === text) return { status: "unchanged" };
 				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
@@ -924,6 +946,7 @@ export class TaskController {
 		taskIdRaw: string,
 		text: string,
 		signal?: AbortSignal,
+		actorGeneration?: number,
 	): Promise<ReworkTaskResult> {
 		if (signal?.aborted) return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 		this.host.reload();
@@ -936,6 +959,11 @@ export class TaskController {
 		if (this.host.isPaused) {
 			return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before sending work back for rework." };
 		}
+
+		// A caller whose session belongs to a previous generation (same-name rehire) must never rework: this is the lock-free first line of defence,
+		// the authoritative one runs against the roster read inside the ledger lock (see `writeMutation` / `persistAcceptedReworkText`).
+		const actorVerdict = verifyActorGeneration(this.host.team, from, actorGeneration);
+		if (!actorVerdict.ok) return { ok: false, status: "blocked", message: actorVerdict.reason ?? "rework_task refused" };
 
 		this.reloadAssignedTasks();
 		const initialRec = this.host.assignedTasks.get(taskId);
@@ -1071,7 +1099,17 @@ export class TaskController {
 					if (!rec) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "missing" };
 					}
-					if (rec.target !== target.name || !this.canReworkRow(from, rec, true)) {
+					// The lock-internal authoritative recheck: the roster is re-read here (a hand-over or a same-name rehire may have happened between the
+					// entry check above and this write), so neither a stale generation nor a demoted manager can activate a rework.
+					const liveTeam = this.host.reload();
+					const liveActor = verifyActorGeneration(liveTeam, from, actorGeneration);
+					if (!liveActor.ok) {
+						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "stale-actor", detail: liveActor.reason };
+					}
+					if (rec.target !== target.name) {
+						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "target-gone" };
+					}
+					if (!this.canReworkRow(liveTeam, from, rec, true)) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "mismatch" };
 					}
 					// Execution credential: a rework registration without a sessionId cannot write `run` (`toStoredTask` only reads rows with sessionId),
@@ -1287,8 +1325,34 @@ export class TaskController {
 					}),
 				};
 
+		// The "append only" rerun path (`needsLedgerWrite === false`, the round is already running) performs no ledger transaction, so it cannot be rechecked
+		// atomically. The best available guard runs here, right before delivery, against a roster read outside the lock: a same-name rehire or a manager
+		// hand-over during the up-to-N ms between entry and delivery still refuses the body (the window is small, but it is not zero — this is best effort, not atomic).
+		if (!needsLedgerWrite) {
+			const liveTeam = this.host.reload();
+			const liveActor = verifyActorGeneration(liveTeam, from, actorGeneration);
+			if (!liveActor.ok) {
+				return { ok: false, status: "blocked", message: `${liveActor.reason ?? "rework_task refused"}; the rework body was not sent.` };
+			}
+			const liveRow = this.host.assignedTasks.get(taskId);
+			if (!liveRow || liveRow.target !== target.name || !this.canReworkRow(liveTeam, from, liveRow, true)) {
+				return {
+					ok: false,
+					status: "blocked",
+					message: `Rework for task ${taskId} was not sent: its ownership changed (or the task is gone) between the entry check and delivery.`,
+				};
+			}
+		}
+
 		if (outcome.kind === "R6") {
-			const why = outcome.why === "mismatch" ? "ownership changed / reassigned" : "already settled by another front-end";
+			const why =
+				outcome.why === "mismatch"
+					? "ownership changed / reassigned"
+					: outcome.why === "target-gone"
+						? `the task no longer belongs to ${target.name}`
+						: outcome.why === "stale-actor"
+							? (outcome.detail ?? "the caller's session belongs to a previous generation")
+							: "already settled by another front-end";
 			return {
 				ok: false,
 				message: `Could not activate rework for task ${taskId} on the ledger (${why}); the message was not sent.`,
@@ -1441,6 +1505,8 @@ export class TaskController {
 				cleanText,
 				persistRound,
 				persistBase ? reworkOwnerOf(persistBase) : undefined,
+				from,
+				actorGeneration,
 			);
 			persistNote = describeAcceptedReworkPersist(persisted, outcome.delivery === "defer");
 		}
@@ -1477,10 +1543,14 @@ export class TaskController {
 	 * revision of a manager's ticket as pure conversation — the ledger stayed `pending_review` (the member saw no executable ticket) while `updateTask` replied
 	 * "reactivated as active"; and a body containing a taskId could not match a rework candidate either, falling into the "all pending_review" fallback branch and activating **another** ticket.
 	 */
-	private canReworkRow(from: string, rec: AssignedTaskRecord, explicit: boolean): boolean {
+	/**
+	 * Ownership check for a rework row. `team` must be the roster read **inside the caller's lock** (`host.reload()`), never the snapshot taken before it:
+	 * a manager hand-over (or a same-name rehire that makes someone else the incumbent) inside the lock must not let the old identity rework the row.
+	 */
+	private canReworkRow(team: Team, from: string, rec: AssignedTaskRecord, explicit: boolean): boolean {
 		if (rec.assigner === from || (from === "boss" && explicit)) return true;
 		return Boolean(
-			rec.assignerDepartment && actingSuperiorOfDepartment(this.host.team, rec.assignerDepartment) === from,
+			rec.assignerDepartment && actingSuperiorOfDepartment(team, rec.assignerDepartment) === from,
 		);
 	}
 
@@ -1594,6 +1664,49 @@ export class TaskController {
 	private isIsolatedRework(item: ReworkOutcome): boolean {
 		const live = this.host.pending.get(item.id) as QueuedTask | undefined;
 		return item.plan.pending.reworkWorktree !== undefined || live?.reworkWorktree !== undefined;
+	}
+
+	/**
+	 * The credential a real delivery must hold before the body is handed to the member: a rework keeps its strict ownership gate, a first
+	 * dispatch or crash retry uses `startCredential`, and a recovery re-run (`resume`/`recoverQuiesced`) keeps the old compatibility — its row
+	 * may legitimately be `pending_review` with `reportedDone` (exactly why the rerun is allowed to backfill the report).
+	 */
+	private startRefusal(
+		taskId: string,
+		pending: QueuedTask,
+		states: readonly TaskLifecycleState[],
+		options: { allowReportedDone?: boolean } = {},
+	): StartGate {
+		if (pending.reworkPrompt !== undefined) {
+			const refusal = this.ledgerOwnership(taskId, pending, states);
+			return refusal === undefined ? undefined : { kind: "stale", reason: refusal };
+		}
+		if (pending.resuming === true) return undefined;
+		return this.startCredential(taskId, pending, options.allowReportedDone !== false);
+	}
+
+	/**
+	 * The credential a **first** dispatch (and a crash retry) must hold on the on-disk ledger: the row still exists, still belongs to this member,
+	 * is still dispatchable, and — when the member already delivered `report(done)` — settles that delivery instead of running or dropping it.
+	 * Only those four checks are made on purpose: a full `ownershipOfRow` would refuse a legitimate first run
+	 * (user-direct rows store `assigner: "user"` while `pending.assigner` is undefined) and old ledgers lack `generation`/`run` snapshots.
+	 * Read failures fail closed, exactly like `ledgerOwnership`.
+	 */
+	private startCredential(taskId: string, pending: QueuedTask, allowReportedDone: boolean): StartGate {
+		let row: AssignedTaskRecord | undefined;
+		try {
+			row = readTaskLedger(this.host.paths).get(taskId);
+		} catch (error) {
+			return { kind: "stale", reason: `ledger read failed (${(error as Error).message}); cannot confirm ownership` };
+		}
+		if (!row) return { kind: "stale", reason: "the task is no longer on the ledger (possibly settled by another front-end); this dispatch is stale" };
+		if (row.target !== pending.target) return { kind: "stale", reason: `ownership changed (reassigned to ${row.target})` };
+		// A report on the row is the member's own delivery (`report(done)` from its live turn, possibly before this round dequeued), not a foreign
+		// settlement: the ticket is delivered, so a first dispatch keeps the old compatibility and lets the delivery settle it (the same result the
+		// in-memory `deliveredBeforeStart` path reaches), while a crash retry must not run the turn again at all.
+		if (row.reportedDone === true) return allowReportedDone ? undefined : { kind: "delivered" };
+		if (!(START_STATES as readonly TaskLifecycleState[]).includes(row.state)) return { kind: "stale", reason: `ledger state is ${row.state}; this dispatch is stale` };
+		return undefined;
 	}
 
 	/**
@@ -1870,7 +1983,7 @@ export class TaskController {
 	async finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
 	): Promise<FinishTaskResult> {
 		this.host.reload();
 		const cleanId = taskId.trim();
@@ -1894,7 +2007,7 @@ export class TaskController {
 	async finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number } = {},
 	): Promise<BatchFinishTaskResult> {
 		const outcome: "done" | "cancelled" = options.outcome === "cancelled" ? "cancelled" : "done";
 		const unique: string[] = [];
@@ -1939,6 +2052,7 @@ export class TaskController {
 					taskId: id,
 					ok: false,
 					message: res.message,
+					...(res.messageZh ? { messageZh: res.messageZh } : {}),
 				});
 			}
 		}
@@ -1955,6 +2069,18 @@ export class TaskController {
 			const who = item.codename ? ` (${item.codename})` : "";
 			return `${mark} ${item.taskId}${who}: ${item.message}`;
 		});
+		// Chinese counterpart of the whole receipt, built only when a failed item actually carries a refusal copy (the human card picks it on a zh UI).
+		const linesZh = results.map((item) => {
+			const mark = failed === 0 ? "-" : item.ok ? "✓" : "✗";
+			const who = item.codename ? ` (${item.codename})` : "";
+			return `${mark} ${item.taskId}${who}: ${item.messageZh ?? item.message}`;
+		});
+		const headerZh =
+			failed === 0
+				? `本批 ${outcome === "cancelled" ? "已取消" : "已结单"} ${succeeded} 项：`
+				: succeeded > 0
+					? `本批部分${outcome === "cancelled" ? "取消" : "结单"}（成功 ${succeeded} / 失败 ${failed}）：`
+					: `本批${outcome === "cancelled" ? "取消" : "结单"}失败（共 ${failed} 项）：`;
 		return {
 			ok: failed === 0,
 			outcome,
@@ -1962,6 +2088,7 @@ export class TaskController {
 			succeeded,
 			failed,
 			message: `${header}\n${lines.join("\n")}`,
+			...(results.some((item) => item.messageZh !== undefined) ? { messageZh: `${headerZh}\n${linesZh.join("\n")}` } : {}),
 		};
 	}
 
@@ -2016,7 +2143,7 @@ export class TaskController {
 	private async finishTaskLocked(
 		actor: string,
 		cleanId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
 	): Promise<FinishTaskResult> {
 		let record = this.host.assignedTasks.get(cleanId);
 		let pendingJob = this.host.pending.get(cleanId);
@@ -2028,6 +2155,10 @@ export class TaskController {
 		const assignerDepartment = record?.assignerDepartment ?? pendingJob?.assignerDepartment;
 		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
 		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+		// Stage 0 generation check (lock-free snapshot, first line of defence): the authoritative recheck runs inside the stage-2 lock, right before the row
+		// is deleted, so a same-name rehire during the up-to-5s abort wait cannot let the old session settle the new member's ticket.
+		const actorVerdict = verifyActorGeneration(this.host.team, actor, options.actorGeneration);
+		if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_task refused" };
 
 		// Gate closed (process exiting): TaskStore's closing branch only changes memory and persists nothing, so going through two-phase finish as usual
 		// would reply "finished/persisted" while the tasks remain on disk and revive after a reopen, tearing reports/history apart from the ledger.
@@ -2237,22 +2368,73 @@ export class TaskController {
 		);
 		const memberState = this.host.tracker.get(target)?.state;
 		const hasNextQueued = Boolean(pendingJob && [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target));
+		// `outcome === "done"` on a turn that is still executing this ticket and has not reported yet: the close is legitimate (an "early close" backfills the
+		// done metric), but the turn must be stopped in the same settlement — otherwise stage 2 deletes the row and `pending` while the member keeps running
+		// into a vanished ticket. Only a **lone** turn is aborted: a turn shared with concurrent siblings keeps running for them and its later usage keeps
+		// going to them (the existing "settle the main task early" behavior), which is why an unreported concurrent ticket is refused above instead.
+		const liveRunState = memberState === "running" || memberState === "stuck";
+		// The "shared turn" test is **per member**: a concurrent ticket held by another member's turn must never suppress this member's abort —
+		// otherwise the settlement of a lone unreported turn passes the guard untouched (row deleted, turn still running).
+		const sharedTurnByTarget = [...this.host.pending.entries()].some(
+			([id, p]) => id !== cleanId && p.target === target && this.host.concurrentTasks.has(id),
+		);
+		const loneRunningTurn = runningThisTask && liveRunState && !sharedTurnByTarget;
+		const unreportedLiveRun = Boolean(
+			record?.reportedDone !== true &&
+				pendingJob &&
+				!pendingJob.cancellation.signal.aborted &&
+				!pendingJob.settledByFinish &&
+				loneRunningTurn,
+		);
+		// A concurrent ticket riding in a shared turn has delivered nothing yet: closing it would delete its credential while the turn keeps running
+		// for its siblings (that turn cannot be aborted without killing them), so it is refused instead — cancel it once the member reports.
+		const unreportedConcurrent = Boolean(
+			record?.reportedDone !== true &&
+				pendingJob &&
+				!pendingJob.cancellation.signal.aborted &&
+				!pendingJob.settledByFinish &&
+				isConcurrent,
+		);
+		if (outcome === "done" && unreportedConcurrent) {
+			return {
+				ok: false,
+				message: `Cannot mark task ${cleanId} done: ${codename} is still running it in the shared turn and has not reported done yet. Wait for the report (then settle it), or stop it with outcome: "cancelled".`,
+			};
+		}
 		const needsAbort = Boolean(
 			pendingJob &&
 				(outcome === "cancelled" ||
+					(outcome === "done" && unreportedLiveRun) ||
 					(runningThisTask && (memberState === "waiting" || (this.host.isSerialTask(target) && record?.reportedDone === true && hasNextQueued)))),
 		);
-
 		let abortedFinishedTurn = false;
 		// Two-phase termination · stage 1: if a running turn must be aborted (up to 5 seconds of await), it must finish **before** the tasks.json live row is deleted,
 		// so a crash during the await cannot make the ticket vanish from the live ledger and lose the report/history/metrics.
 		// Before aborting, quickly check inside the state lock that the ledger is writable and the row still exists, so a busy/corrupted ledger or an already finished ticket does not kill a running turn by mistake.
 		if (needsAbort && pendingJob) {
 			let stillPresent = false;
+			// A generation refusal is not a busy/corrupted ledger: "retry later" would tell a stale session to retry a check it can never pass,
+			// so the refusal text is echoed back verbatim instead (both languages: the boss card shows the zh copy on a zh UI).
+			let generationRefusal: { message: string; messageZh?: string } | undefined;
 			try {
-				const probe = this.mutateAssignedTasks((tasks) => tasks.has(cleanId), { strict: true });
+				const probe = this.mutateAssignedTasks(
+					(tasks) => {
+						// Stage 1 sits inside the ledger lock, so the generation is re-read here as well (the probe is the first write after the abort wait).
+						const probeGeneration = verifyActorGeneration(this.host.reload(), actor, options.actorGeneration);
+						if (!probeGeneration.ok) {
+							generationRefusal = {
+								message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
+								...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
+							};
+							throw new Error(generationRefusal.message);
+						}
+						return tasks.has(cleanId);
+					},
+					{ strict: true },
+				);
 				stillPresent = probe.applied && probe.value === true;
 			} catch (error) {
+				if (generationRefusal) return { ok: false, ...generationRefusal };
 				return {
 					ok: false,
 					message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
@@ -2265,6 +2447,9 @@ export class TaskController {
 					message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
 				};
 			}
+			// The abort is waited on (up to 5 seconds) even for an early `done` close: the aborted turn settles its own usage bucket after the abort lands,
+			// and settling the ticket before that write would book its metrics as an empty ("done", 0, 0) bucket while `settledByFinish` then blocks the
+			// turn's later backfill, permanently truncating the member's usage.
 			const taskPromise = this.host.taskPromises.get(cleanId);
 			pendingJob.settledByFinish = true;
 			pendingJob.cancellation.abort();
@@ -2324,6 +2509,12 @@ export class TaskController {
 				}
 				// Second in-lock recheck of permissions and open child tickets between stage 1 and 2 (to prevent TOCTOU from a child dispatched or a manager changed within the 5s await window).
 				const liveTeam = this.host.reload();
+				// Stage 1→2 generation recheck: the caller's session may have been replaced by a same-name rehire during the abort wait.
+				const liveGeneration = verifyActorGeneration(liveTeam, actor, options.actorGeneration);
+				if (!liveGeneration.ok) {
+					rejectedReason = liveGeneration.reason ?? "finish_task refused";
+					return undefined;
+				}
 				const liveVerdict = authorize(liveTeam, {
 					from: actor,
 					action: "finish_task",
@@ -2616,13 +2807,26 @@ export class TaskController {
 				try {
 					const pruned = this.host.pruneWorktrees({ pruneOrphanBranches: true });
 					const notes: string[] = [];
-					if (pruned.prunedIds.length > 0 || pruned.prunedBranches.length > 0) {
+					// `Auto-cleaned` is a claim about the whole wrap-up: when any item failed (`ok === false`) the receipt must not read as "the cleanup was done".
+					if (pruned.ok && (pruned.prunedIds.length > 0 || pruned.prunedBranches.length > 0)) {
 						const cleaned: string[] = [];
 						if (pruned.prunedIds.length > 0) cleaned.push(`${pruned.prunedIds.length} invalid worktree(s)`);
 						if (pruned.prunedBranches.length > 0) cleaned.push(`${pruned.prunedBranches.length} merged temporary branch(es)`);
 						notes.push(`Auto-cleaned ${cleaned.join(", ")}`);
 					}
 					const orphanBranches = pruned.keptOrphanBranches ?? [];
+					// `ok === false` means at least one cleanup item was skipped or failed (a lock, a git query/probe failure, a still-occupied worktree): the receipt must
+					// never claim "Auto-cleaned ..." as if the wrap-up was complete, and silence is worse than a warning — the leftovers stay on disk.
+					const failedItems = pruned.failed ?? [];
+					if (!pruned.ok && failedItems.length > 0) {
+						const preview = failedItems.slice(0, 3).join("; ");
+						notes.push(
+							`Wrap-up cleanup could not be completed for ${failedItems.length} item(s) (nothing was force-deleted): ${preview}${failedItems.length > 3 ? "…" : ""}. Handle them with worktree list/merge/drop/prune`,
+						);
+						this.host.onWarning(
+							`Automatic wrap-up cleanup could not be completed (${failedItems.length} item(s) left in place): ${preview}`,
+						);
+					}
 					if (pruned.kept.length > 0 || orphanBranches.length > 0) {
 						const remain: string[] = [];
 						if (pruned.kept.length > 0) {
@@ -2637,8 +2841,10 @@ export class TaskController {
 						notes.push(`Still not cleaned: ${remain.join("; ")} (handle them with worktree list/merge/drop/prune)`);
 					}
 					if (notes.length > 0) cleanupNote = `\n${notes.join("; ")}.`;
-				} catch {
-					// A failed automatic wrap-up cleanup does not affect the root ticket's finish.
+				} catch (error) {
+					// A failed automatic wrap-up cleanup does not affect the root ticket's finish, but it must not disappear either: the leftovers are still on disk.
+					cleanupNote = `\nWrap-up cleanup failed: ${error instanceof Error ? error.message : String(error)} (nothing was force-deleted; run worktree list/prune by hand).`;
+					this.host.onWarning(`Automatic wrap-up cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
 				}
 			}
 			this.host.emitViz({
@@ -2738,6 +2944,7 @@ export class TaskController {
 		actor: string,
 		taskIdRaw: string,
 		patch: TaskPatchInput,
+		actorGeneration?: number,
 	): Promise<UpdateTaskResult> {
 		if (this.host.closing) {
 			// The closing period is "wrap up only, no new ledger entries": it must never go through TaskStore.mutate(closing)'s callback+afterWrite,
@@ -2775,6 +2982,11 @@ export class TaskController {
 		if (!verdict.ok) {
 			return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
 		}
+		// Lock-free first line of defence against a same-name rehire; the authoritative check runs against the roster read inside the ledger lock below.
+		const actorVerdict = verifyActorGeneration(this.host.team, actor, actorGeneration);
+		if (!actorVerdict.ok) {
+			return { ok: false, status: "blocked", message: actorVerdict.reason ?? "update_task refused" };
+		}
 		if (record.target !== "boss" && this.host.isPaused) {
 			return { ok: false, status: "blocked", message: "The team is paused; call resume before editing member tasks." };
 		}
@@ -2787,6 +2999,9 @@ export class TaskController {
 		let warnings: string[] = [];
 		let bodyRollback: { path: string; previous: string | undefined } | undefined;
 		let oldBodyPath: string | undefined;
+		// The verdict above is computed from a lock-free snapshot: a concurrent hand-over (manager demoted, task moved to the new manager) can
+		// rewrite both the roster and the row before this lock is taken, and then the old identity would still edit a task it no longer owns.
+		let refusedMessage: string | undefined;
 		const restoreBody = (): void => {
 			if (!bodyRollback) return;
 			try {
@@ -2800,6 +3015,24 @@ export class TaskController {
 			this.mutateAssignedTasks((tasks, markDirty) => {
 				const rec = tasks.get(cleanId);
 				if (!rec) throw new Error(`Task ${cleanId} no longer exists`);
+				// Re-authorize against the live roster and the live row inside the same lock (first line of defence is the lock-free check above,
+				// this is the authoritative one): the assigner/role the snapshot authorized may already belong to a different manager.
+				const liveTeam = this.host.reload();
+				const liveGeneration = verifyActorGeneration(liveTeam, actor, actorGeneration);
+				if (!liveGeneration.ok) {
+					refusedMessage = liveGeneration.reason ?? "update_task refused";
+					throw new Error(refusedMessage);
+				}
+				const liveVerdict = authorize(liveTeam, {
+					from: actor,
+					action: "update_task",
+					assigner: rec.assigner,
+					assignerDepartment: rec.assignerDepartment,
+				});
+				if (!liveVerdict.ok) {
+					refusedMessage = liveVerdict.reason ?? "update_task refused";
+					throw new Error(refusedMessage);
+				}
 				prevState = rec.state;
 				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
 				nextText = merged.text;
@@ -2851,6 +3084,7 @@ export class TaskController {
 				},
 			});
 		} catch (error) {
+			if (refusedMessage) return { ok: false, status: "blocked", message: refusedMessage };
 			return { ok: false, status: "error", message: `Failed to update the task: ${(error as Error).message}` };
 		}
 
@@ -3170,6 +3404,8 @@ export class TaskController {
 			readOnly?: boolean;
 			files?: string[];
 			brief?: TaskBrief;
+			/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
+			actorGeneration?: number;
 		} = {},
 	): Promise<TalkResult> {
 		this.host.reload();
@@ -3306,6 +3542,9 @@ export class TaskController {
 					};
 					if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
 				}
+				// Same-name rehire guard: the roster is re-read inside the ledger write, so a dispatch composed by the previous generation cannot land.
+				const liveActor = verifyActorGeneration(this.host.reload(), opts.assigner ?? "boss", opts.actorGeneration);
+				if (!liveActor.ok) throw new Error(liveActor.reason ?? "create_task refused");
 				if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
 				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
 					throw new Error(`${pendingTask.target} still has a paused task; go back to the original Pi session and say "continue".`);
@@ -4959,10 +5198,10 @@ export class TaskController {
 			// the real write of active moves to after the directory switch completes, so isolated rework does not turn active early while the worktree has not switched yet.
 			// Only the "rework" mode is blocked: `createTask`'s first run, `resume`/`recoverQuiesced` recovery and normal tasks keep the old compatibility
 			// (the rework marker is `reworkPrompt`: rework always carries a body, while first-run and recovery pendings do not).
-			const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
-			if (earlyRefusal !== undefined) {
+			const earlyGate = this.startRefusal(taskId, pending, SETTLE_STATES);
+			if (earlyGate?.kind === "stale") {
 				if (!active()) return;
-				this.abandonScheduledRun(taskId, pending, earlyRefusal);
+				this.abandonScheduledRun(taskId, pending, earlyGate.reason);
 				return;
 			}
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
@@ -5017,10 +5256,10 @@ export class TaskController {
 			// Third place (and the last) authoritative read: one per **real delivery** (here + the retry after the first-round exception).
 			// It is separated from the earlier "pre-read before side effects" by `setMemberDir`/`syncMemberContext`, exactly the execution window Shen Lan reproduced;
 			// only the rework mode is blocked (only a `reworkPrompt` counts as rework), while `createTask`'s first run / `resume` / `recoverQuiesced` keep the old compatibility.
-			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
-			if (beforeRun) {
+			const beforeRun = this.startRefusal(taskId, pending, START_STATES);
+			if (beforeRun?.kind === "stale") {
 				if (!active()) return;
-				this.abandonScheduledRun(taskId, pending, beforeRun);
+				this.abandonScheduledRun(taskId, pending, beforeRun.reason);
 				return;
 			}
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
@@ -5050,15 +5289,19 @@ export class TaskController {
 				retries += 1;
 				this.host.tracker.markDead(target);
 				// A retry is the second real delivery: during the first round's crash another foreground may well have finished/reassigned this ticket, so read once more.
-				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
-				if (beforeRetry) {
-					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${beforeRetry}`);
+				const beforeRetry = this.startRefusal(taskId, pending, START_STATES, { allowReportedDone: false });
+				if (beforeRetry !== undefined) {
+					const retryRefusal =
+						beforeRetry.kind === "delivered"
+							? "the task was reported done while the first round was crashing; the report is on the ledger"
+							: beforeRetry.reason;
+					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${retryRefusal}`);
 					// The crashed first round already activated its bucket; the abandoned retry must not leave it behind.
 					this.dropActivatedUsage(taskId, pending);
 					this.releaseQueueSlot(taskId, pending);
 					this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 						kind: "cancelled",
-						reason: beforeRetry,
+						reason: retryRefusal,
 					});
 					this.host.onChange();
 					return;
