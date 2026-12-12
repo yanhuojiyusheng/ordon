@@ -653,6 +653,10 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 		members,
 		retired: retiredTable,
 		tombstones,
+		// The marker tables are handed back too, not just filtered through: a snapshot written by a pre-fix process still carries a plain
+		// table, and `...current` would spread that plain prototype straight into the merged roster.
+		...(current.revived ? { revived: bareRecord(current.revived) } : {}),
+		...(current.dissolvedDep ? { dissolvedDep: dissolvedTable } : {}),
 		...(current.archived ? { archived: archivedTable } : {}),
 		departments,
 		recalls: recalls?.length ? recalls : undefined,

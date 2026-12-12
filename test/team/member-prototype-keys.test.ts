@@ -17,10 +17,9 @@ import { join } from "node:path";
  */
 const PROTO_NAMES = ["prototype", "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"];
 
-const isPlainObject = (value: unknown): boolean => {
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
-};
+// Strict null prototype: accepting `Object.prototype` here would make every "must stay null-prototype" assertion vacuous, and the
+// inherited-key hole is exactly what a plain `{}` brings back.
+const isLiteralNullPrototype = (value: unknown): boolean => Object.getPrototypeOf(value) === null;
 
 // Reads a name-keyed table with a `string`-typed key: a `table["toString"]` literal would narrow to the prototype method's type.
 const lookup = <T>(table: Record<string, T>, name: string): T | undefined =>
@@ -28,8 +27,8 @@ const lookup = <T>(table: Record<string, T>, name: string): T | undefined =>
 
 it("prototype keys: a fresh empty team hires each name at generation 1 and keeps it across a disk round-trip", () => {
 	const { paths, team } = freshProject("proto-empty");
-	expect(isPlainObject(team.retired), "the empty roster's retired table must already be a null-prototype record").toBe(true);
-	expect(isPlainObject(team.tombstones), "the empty roster's tombstone table must already be a null-prototype record").toBe(true);
+	expect(isLiteralNullPrototype(team.retired), "the empty roster's retired table must already be a null-prototype record").toBe(true);
+	expect(isLiteralNullPrototype(team.tombstones), "the empty roster's tombstone table must already be a null-prototype record").toBe(true);
 	const hired = hireMembers(team, paths, PROTO_NAMES.map((name) => ({ name, role: "worker" as const, department: "" })));
 	expect(hired.length, "every legal prototype-key name must be hireable in one batch").toBe(PROTO_NAMES.length);
 	for (const member of hired) {
@@ -40,7 +39,7 @@ it("prototype keys: a fresh empty team hires each name at generation 1 and keeps
 	expect(Object.keys(back.members).sort(), "no prototype-key member may be dropped on reload").toEqual([...PROTO_NAMES].sort());
 	expect(lookup(back.members, "toString")!.generation, "the rehire generation must still be a number on disk").toBe(1);
 	expect(back.members.constructor!.name, "the inherited key must read back as the hired member").toBe("constructor");
-	expect(isPlainObject(back.members), "members read from disk stay null-prototype").toBe(true);
+	expect(isLiteralNullPrototype(back.members), "members read from disk stay null-prototype").toBe(true);
 });
 
 it("prototype keys: a whole-team clone keeps the dictionaries null-prototype, so an absent name is not 'already hired'", () => {
@@ -48,8 +47,8 @@ it("prototype keys: a whole-team clone keeps the dictionaries null-prototype, so
 	hireMembers(team, paths, [{ name: "constructor", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const copy = cloneTeam(loadTeam(paths));
-	expect(isPlainObject(copy.members), "cloneTeam must not degrade the member table to Object.prototype").toBe(true);
-	expect(isPlainObject(copy.retired), "cloneTeam must keep the retired table null-prototype").toBe(true);
+	expect(isLiteralNullPrototype(copy.members), "cloneTeam must not degrade the member table to Object.prototype").toBe(true);
+	expect(isLiteralNullPrototype(copy.retired), "cloneTeam must keep the retired table null-prototype").toBe(true);
 	expect(lookup(copy.members, "toString"), "an unhired prototype-key name must not resolve to an inherited function").toBe(undefined);
 	validateHireMembers(copy, paths, [{ name: "toString", role: "worker" }]);
 	hireMembers(copy, paths, [{ name: "toString", role: "worker", department: "" }]);
@@ -64,8 +63,8 @@ it("prototype keys: fire then rehire increments the generation and keeps both ma
 		{ name: "hasOwnProperty", role: "worker", department: "" },
 	]);
 	fireMembers(team, paths, ["valueOf"]);
-	expect(isPlainObject(team.retired), "fireMember must not spread the retired table back to Object.prototype").toBe(true);
-	expect(isPlainObject(team.tombstones), "fireMember must not spread the tombstone table back to Object.prototype").toBe(true);
+	expect(isLiteralNullPrototype(team.retired), "fireMember must not spread the retired table back to Object.prototype").toBe(true);
+	expect(isLiteralNullPrototype(team.tombstones), "fireMember must not spread the tombstone table back to Object.prototype").toBe(true);
 	expect(Object.getOwnPropertyNames(team.tombstones), "only the fired name may be tombstoned").toEqual(["valueOf"]);
 	const rehired = hireMembers(team, paths, [{ name: "valueOf", role: "worker", department: "" }]);
 	expect(rehired[0]!.generation, `rehire must bump the generation to 2, got ${JSON.stringify(rehired[0]!.generation)}`).toBe(2);
@@ -86,9 +85,27 @@ it("prototype keys: mergeTeam keeps an older member whose name is inherited from
 	memory.revision = (older.revision ?? 0) + 1;
 	const merged = mergeTeam(memory, older);
 	expect(lookup(merged.members, "valueOf"), "an independently added member must not be dropped by an inherited tombstone key").toBeTruthy();
-	expect(isPlainObject(merged.tombstones), "mergeTeam must hand back a null-prototype tombstone table").toBe(true);
-	expect(isPlainObject(merged.members), "mergeTeam must hand back a null-prototype member table").toBe(true);
+	expect(isLiteralNullPrototype(merged.tombstones), "mergeTeam must hand back a null-prototype tombstone table").toBe(true);
+	expect(isLiteralNullPrototype(merged.members), "mergeTeam must hand back a null-prototype member table").toBe(true);
 	expect(merged.members.toString, "no inherited key may leak into the merged roster").toBe(undefined);
+});
+
+it("prototype keys: mergeTeam returns null-prototype revival and dissolve tables even when the newer snapshot is plain", () => {
+	const { paths, team } = freshProject("proto-merge-marks");
+	hireMembers(team, paths, [{ name: "constructor", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const older = loadTeam(paths);
+	const memory = loadTeam(paths);
+	// A pre-fix in-memory snapshot: the marker tables were rebuilt with object spreads, so their prototype is `Object.prototype`.
+	memory.revived = { constructor: Date.now() } as Record<string, number>;
+	memory.dissolvedDep = { toString: Date.now() } as Record<string, number>;
+	memory.revision = (older.revision ?? 0) + 1;
+	const merged = mergeTeam(memory, older);
+	expect(merged.revived, "the revival table must survive the merge").toBeTruthy();
+	expect(isLiteralNullPrototype(merged.revived), "mergeTeam must hand back a null-prototype revival table").toBe(true);
+	expect(isLiteralNullPrototype(merged.dissolvedDep), "mergeTeam must hand back a null-prototype dissolve table").toBe(true);
+	expect(merged.revived!.valueOf, "an unhired name must not read as revived through the prototype chain").toBe(undefined);
+	expect(Object.getOwnPropertyNames(merged.revived), "only the revived name may be present").toEqual(["constructor"]);
 });
 
 it("prototype keys: the recall sweep and dissolve marker keep null-prototype tables", () => {
@@ -98,9 +115,9 @@ it("prototype keys: the recall sweep and dissolve marker keep null-prototype tab
 	const entry = addRecall(team, fired[0]!, "fire");
 	expireRecalls(team, entry.deadline + 1);
 	expect(Object.getOwnPropertyNames(team.archived ?? {}), "only the expired name may be archived").toEqual(["constructor"]);
-	expect(isPlainObject(team.archived), "expireRecalls must not spread the archive table back to Object.prototype").toBe(true);
+	expect(isLiteralNullPrototype(team.archived), "expireRecalls must not spread the archive table back to Object.prototype").toBe(true);
 	dissolveDepartment(team, "constructor");
-	expect(isPlainObject(team.dissolvedDep), "dissolveDepartment must keep the dissolve table null-prototype").toBe(true);
+	expect(isLiteralNullPrototype(team.dissolvedDep), "dissolveDepartment must keep the dissolve table null-prototype").toBe(true);
 	expect(lookup(team.dissolvedDep!, "toString"), "an undissolved prototype-key department must not read as dissolved").toBe(undefined);
 });
 
@@ -153,8 +170,8 @@ it("prototype keys: the TUI feed hands out null-prototype bubble and transition 
 	feed.markDeadTransition("toString", now);
 	const bubbles = feed.activeBubbles(now);
 	const transitions = feed.activeTransitions(now);
-	expect(isPlainObject(bubbles), "activeBubbles must not return a plain object keyed by member name").toBe(true);
-	expect(isPlainObject(transitions), "activeTransitions must not return a plain object keyed by member name").toBe(true);
+	expect(isLiteralNullPrototype(bubbles), "activeBubbles must not return a plain object keyed by member name").toBe(true);
+	expect(isLiteralNullPrototype(transitions), "activeTransitions must not return a plain object keyed by member name").toBe(true);
 	expect(lookup(bubbles, "constructor")!.msg.to, "the hired bubble is reachable under its own key").toBe("constructor");
 	expect(lookup(bubbles, "toString"), "an unannounced prototype-key name must not read as an inherited bubble").toBe(undefined);
 	expect(lookup(transitions, "constructor"), "an unmarked prototype-key name must not read as an inherited transition").toBe(undefined);
