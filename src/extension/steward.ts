@@ -1707,7 +1707,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		// Receipts and reports come from the extension and go straight to the boss, avoiding triggering recovery or being forwarded to the focused member.
 		if (event.source !== "interactive" && event.source !== "rpc") return;
-		if (event.text.trim() === "继续") {
+		if (event.text.trim() === "继续" || event.text.trim().toLowerCase() === "continue") {
 			const sessionId = savedSessionId(ctx);
 			const teamName = resolveSessionTeam(ctx.cwd);
 			const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, teamName);

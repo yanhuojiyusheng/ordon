@@ -335,6 +335,107 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 	}
 });
 
+// The help text promises users may type "continue" to resume; the Chinese trigger must keep working too.
+it("P1 regression: the English \"continue\" trigger resumes paused work exactly like its Chinese counterpart, while ordinary chat containing the word is never intercepted", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	// Capture the runtimes the real input hook acts on, so the case can assert the pause state actually cleared (not just that a branch returned).
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-continue-en-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		const writePaused = (): void => {
+			writeFileSync(
+				pauseStateFile(paths),
+				JSON.stringify({ version: 1, paused: true, reason: "paused", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+			);
+		};
+
+		const handlers = new Map<string, Handler>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = (sessionId: string): HookCtx & { cwd: string; hasUI: boolean } => ({
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => sessionId,
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		});
+
+		// 1) A normal sentence that merely contains the trigger word must not be swallowed by the resume branch
+		writePaused();
+		const chatCtx = ctx("sess-en-chat");
+		await hookOf(handlers, "session_start")({ reason: "startup" }, chatCtx);
+		await new Promise((r) => setTimeout(r, 20));
+		const chatRuntime = must(captured.at(-1), "the chat session should have created a runtime");
+		expect(chatRuntime.isPaused, "a seeded pause-state file must load the runtime as paused").toBe(true);
+		expect(existsSync(pauseStateFile(paths)), "the seeded pause state must still be persisted before the trigger").toBe(true);
+		for (const text of ["continue the refactor", "继续吧", "please continue"]) {
+			const result = (await hookOf(handlers, "input")({ source: "interactive", text }, chatCtx)) as { action?: string } | undefined;
+			expect(
+				result?.action,
+				`ordinary chat ${JSON.stringify(text)} must not be intercepted by the resume trigger: ${JSON.stringify(result)}`,
+			).toBeUndefined();
+			expect(chatRuntime.isPaused, `ordinary chat ${JSON.stringify(text)} must not clear the pause state`).toBe(true);
+		}
+		expect(existsSync(pauseStateFile(paths)), "ordinary chat must leave the persisted pause state untouched").toBe(true);
+
+		// 2) The Chinese trigger still resumes from a real paused state, clearing runtime and persisted pause state
+		const chinese = (await hookOf(handlers, "input")({ source: "interactive", text: "继续" }, chatCtx)) as { action?: string } | undefined;
+		expect(chinese?.action, `「继续」 should resume paused work: ${JSON.stringify(chinese)}`).toBe("transform");
+		expect(chatRuntime.isPaused, "typing 「继续」 must clear the runtime pause flag").toBe(false);
+		expect(chatRuntime.hasPausedTasks(), "typing 「继续」 must leave no work awaiting resume").toBe(false);
+		expect(!existsSync(pauseStateFile(paths)), "typing 「继续」 must delete the persisted pause state").toBe(true);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, chatCtx);
+
+		// 3) A fresh session recognises the English trigger the help text advertises (case/whitespace tolerant), with the same real resume effect
+		writePaused();
+		const enCtx = ctx("sess-en-continue");
+		await hookOf(handlers, "session_start")({ reason: "startup" }, enCtx);
+		await new Promise((r) => setTimeout(r, 20));
+		const enRuntime = must(captured.at(-1), "the English-trigger session should have created its own runtime");
+		expect(enRuntime.isPaused, "the fresh session must load the seeded pause state").toBe(true);
+		const english = (await hookOf(handlers, "input")({ source: "interactive", text: "  Continue\n" }, enCtx)) as { action?: string } | undefined;
+		expect(english?.action, `typing "continue" should resume paused work: ${JSON.stringify(english)}`).toBe("transform");
+		expect(enRuntime.isPaused, "typing \"continue\" must clear the runtime pause flag").toBe(false);
+		expect(enRuntime.hasPausedTasks(), "typing \"continue\" must leave no work awaiting resume").toBe(false);
+		expect(!existsSync(pauseStateFile(paths)), "typing \"continue\" must delete the persisted pause state").toBe(true);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, enCtx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("P1 regression: under the real shutdown(new)→start sequence an undelivered old-session receipt returns to the original session only (never the new one)", async () => {
 	const { default: install } = __load4;
 	const { StewardRuntime } = runtimeModule;
