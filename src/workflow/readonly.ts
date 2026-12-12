@@ -286,13 +286,18 @@ function hasShortFlag(token: string, flagChar: string): boolean {
 	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
 }
 
-/* The canonical `sort` long options that write files or run programs; getopt_long accepts any unique prefix of these (`--o` / `--com` / `--tem` …), so match by prefix. */
+/* The canonical `sort` long options that write files or run programs. */
 const SORT_WRITE_OPTIONS = ["--output", "--compress-program", "--temporary-directory"];
 
-/* Whether a long option is a spelling (full or unique prefix, with or without `=value`) of a `sort` write/execute option. */
-function isSortWriteOption(token: string): boolean {
+/* The `git` options that run an external command or re-enable external diff/textconv, and `file`'s option that writes a `*.mgc` file. */
+const GIT_EXEC_LONG_OPTIONS = ["--open-files-in-pager", "--ext-diff", "--textconv", "--output"];
+const FILE_COMPILE_OPTIONS = ["--compile"];
+
+/* getopt_long accepts any unique prefix of a long option (`--o` for `--output`, `--com` for `--compress-program` …), with or without an `=value`,
+ * so a spelling test must go through a prefix set instead of comparing the full name. `--` alone or a token shorter than `--x` is not a long option. */
+function isLongOptionSpelling(token: string, names: readonly string[]): boolean {
 	const option = token.split("=")[0] ?? token;
-	return option.startsWith("--") && option.length >= 3 && SORT_WRITE_OPTIONS.some((name) => name.startsWith(option));
+	return option.startsWith("--") && option.length >= 3 && names.some((name) => name.startsWith(option));
 }
 
 /* Whether a single subcommand is read-only (redirects/command substitutions outside quotes are already blocked in `scanCommands`). */
@@ -321,19 +326,18 @@ function isReadOnlySegment(segment: string): boolean {
 	if (cmd === "fd" && args.some((w) => hasShortFlag(w, "x") || hasShortFlag(w, "X") || w.startsWith("--exec"))) return false;
 	if (cmd === "rg" && args.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w.startsWith("--pre-glob=") || w === "--hostname-bin" || w.startsWith("--hostname-bin="))) return false;
 	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || hasShortFlag(w, "T")
-		// Any unique prefix of `--output` / `--compress-program` / `--temporary-directory` is accepted by getopt_long: the compressor runs the
-		// named program on every temporary, and the temporary directory is written into wherever it points.
-		|| w === "--output" || w.startsWith("--output=") || isSortWriteOption(w))) return false;
+		|| isLongOptionSpelling(w, SORT_WRITE_OPTIONS))) return false;
 	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
-	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || w === "--compile")) return false;
+	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || isLongOptionSpelling(w, FILE_COMPILE_OPTIONS))) return false;
  // Generic "write output to a file" switches: `--output`, `--out` and the like are dangerous across tools.
 	if (args.some((w) => /^--(?:output|out)(?:=|$)/.test(w))) return false;
 	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
  // `--in-place` / `--inplace` write files in place across tools and stay globally blocked;
  // the short flag `-i` is blocked only for in-place rewrite tools (`yq`; `sed`/`perl`/`python` are already blocked outright), which keeps `grep -i` / `rg -i` / `git grep -i` working.
 	if (args.some((w) => w === "--in-place" || w === "--inplace" || w.startsWith("--in-place=") || w.startsWith("--inplace="))) return false;
- // The downgraded mode must also block Git commands that explicitly enable external diff / textconv.
-	if (cmd === "git" && args.some((w) => /^--(?:output|ext-diff|textconv)(?:=|$)/.test(w))) return false;
+ // The downgraded mode must also block Git commands that explicitly enable external diff / textconv / an external pager, in every getopt
+ // unique-prefix spelling (`--op` for `--open-files-in-pager`).
+	if (cmd === "git" && args.some((w) => /^--(?:output|out)(?:=|$)/.test(w) || isLongOptionSpelling(w, GIT_EXEC_LONG_OPTIONS))) return false;
  // For `tsc` only --noEmit is a pure check; a bare `tsc` may write files as configured by tsconfig's outDir.
 	if (cmd === "tsc" && !args.includes("--noEmit")) return false;
  // Switches hidden in arguments that "execute an external command / write a file" are blocked in the allowlist tier too (the sandbox tier needs no such check):

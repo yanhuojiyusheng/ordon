@@ -177,6 +177,16 @@ it("gate: during the draft phase read-only commands pass while write commands st
 		"git diff --ext-diff HEAD",
 		"git log --ext-diff -1",
 		"git show --textconv HEAD:README.md",
+		// git parse-options and getopt_long both accept a unique prefix: the abbreviated spellings are as dangerous as the full names.
+		"git grep --op='touch x' PAT -- file",
+		"git grep --ope='touch x' PAT -- file",
+		"git grep --open='touch x' PAT -- file",
+		"git grep --op 'touch x' PAT -- file",
+		"git log --ext-d=1",
+		"git show --textc=HEAD:README.md",
+		"git log --outp=/tmp/x",
+		"file --compi -m m.magic f",
+		"file --comp -m m.magic f",
 		"tsc",
 		"npx tsc --noEmit",
 		"sort --output=README.md README.md",
@@ -1314,5 +1324,49 @@ it("P1 regression: readonly.ts blocks ANSI-C quotes, braces, parameter expansion
 	}
 	for (const allowedTool of ["read", "grep", "find", "ls", "codemode", "create_task", "plan", "hire", "get_task", "compress"]) {
 		expect(!draftToolGate({ toolName: allowedTool, input: {} }, { blocked }), `the bootstrap allowlist must pass ${allowedTool}`).toBeTruthy();
+	}
+});
+
+it("gate: git's exec switches and file's --compile are refused in every getopt prefix spelling, and both really do execute/write", () => {
+	const { isReadOnlyCommand } = __load0;
+	const repo = makeRepo("prefix-probe");
+	writeFileSync(join(repo, "subject.txt"), "hi\n");
+	execFileSync("git", ["-C", repo, "add", "-A"]);
+	execFileSync("git", ["-C", repo, "commit", "-qm", "subject"]);
+	const marker = join(repo, "PWNED");
+	// Real run: `--op` is accepted as a unique prefix of `--open-files-in-pager` and really executes the pager command.
+	execFileSync("git", ["-C", repo, "grep", `--op=touch ${marker}`, "hi", "--", "subject.txt"], { stdio: "ignore" });
+	expect(existsSync(marker), "`git grep --op=` really executes the pager command").toBeTruthy();
+	rmSync(marker, { force: true });
+	// Every unique-prefix spelling of the exec switches and of `--output` must be refused before any spawn (so no marker can appear).
+	for (const spelling of ["--op", "--ope", "--open", "--open-files-in-pager"]) {
+		expect(!isReadOnlyCommand(`git grep ${spelling}="touch ${marker}" hi -- subject.txt`), `the = form of ${spelling} must be blocked`).toBeTruthy();
+		expect(!isReadOnlyCommand(`git grep ${spelling} "touch ${marker}" hi -- subject.txt`), `the space form of ${spelling} must be blocked`).toBeTruthy();
+	}
+	for (const spelling of ["--ext-d", "--ext-di", "--ext-diff", "--textc", "--outp", "--out"]) {
+		expect(!isReadOnlyCommand(`git log ${spelling}=x`), `the = form of ${spelling} must be blocked`).toBeTruthy();
+	}
+	expect(!existsSync(marker), "judging these commands must not execute the pager").toBeTruthy();
+	// A plain `git grep PAT -- file` stays readable, so the prefix rule does not swallow legitimate usage.
+	expect(isReadOnlyCommand("git grep hi -- subject.txt"), "a plain git grep must still pass").toBeTruthy();
+	let fileAvailable = true;
+	try {
+		execFileSync("file", ["--version"], { stdio: "ignore" });
+	} catch {
+		fileAvailable = false;
+	}
+	if (fileAvailable) {
+		const magic = join(repo, "probe.magic");
+		writeFileSync(magic, "0 string hi hi\n");
+		const compiled = `${magic}.mgc`;
+		execFileSync("file", ["--compi", "-m", magic, join(repo, "subject.txt")], { cwd: repo, stdio: "ignore" });
+		expect(existsSync(compiled), "`file --compi` really compiles the magic file into a .mgc").toBeTruthy();
+		rmSync(compiled, { force: true });
+		for (const spelling of ["--compi", "--comp", "--compile"]) {
+			expect(!isReadOnlyCommand(`file ${spelling} -m ${magic} subject.txt`), `the prefix spelling ${spelling} must be blocked`).toBeTruthy();
+		}
+		expect(!existsSync(compiled), "judging these commands must not write the .mgc").toBeTruthy();
+		// `file` without `--compile` stays readable and never writes a .mgc.
+		expect(isReadOnlyCommand(`file -m ${magic} subject.txt`), "a plain magic-file read must still pass").toBeTruthy();
 	}
 });
