@@ -293,6 +293,8 @@ export class StewardRuntime {
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private teamStatKey: string | undefined;
 	private approvalStatKey: string | undefined;
+	/** Stat key of the shared `pause.json` last read, so `reload()` can notice another foreground's pause/resume without re-parsing on every call. */
+	private pauseStatKey: string | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
@@ -915,7 +917,18 @@ export class StewardRuntime {
 		if (this.closing || this.stopped) {
 			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward is shut down or shutting down; cannot pause." };
 		}
-		if (this.paused) {
+		// * The "already paused" answer must be checked against the file, not against memory: another foreground may have resumed meanwhile
+		// * (its resume removes `pause.json`), and answering "already paused" without writing anything would silently lose this pause request.
+		this.reloadPauseState();
+		// * A pause recorded elsewhere does not excuse skipping our own in-flight work: the full flow below re-pauses it and merges both snapshots.
+		const localWork =
+			this.pending.size > 0 ||
+			this.retryMembers.size > 0 ||
+			Object.keys(this.team.members).some((name) => {
+				const state = this.tracker.get(name)?.state;
+				return state === "running" || state === "waiting" || state === "stuck";
+			});
+		if (this.paused && !localWork) {
 			const members = this.pausedMemberNames();
 			return {
 				ok: true,
@@ -954,12 +967,22 @@ export class StewardRuntime {
 		// // The retry snapshot left over from a previous round must not be overwritten wholesale this round: `taskSnapshot` only holds what is currently in flight (`pending`),
 		// // while the tasks awaiting retry are precisely no longer in `pending` (their registration failed or pause emptied them). Compute it once: the merge below and the early return both use it.
 		const carried = this.carriedRetryTasks();
+		// // Work that lives in *another* foreground: its ledger rows are `active`/`queued` while nothing in this process's `pending`/tracker owns them.
+		// // Since `pause` is a team-wide switch, this instance must still record the pause instead of answering "all members are idle"; the turns
+		// // themselves cannot be aborted from here, so they are named in the message and left to their owning foreground.
+		const foreignRunning = this.foreignRunningMembers(workingMembers);
 		// // The early-return test must include "only leftover retry items remain": that means somebody still waits to be picked up by the next resume,
 		// // so we must not answer "nothing to pause" and discard the snapshot.
 		// // With only retry members (`retryMembers`) we also cannot return early: `hasPausedTasks()` is already true, and answering "nothing to pause" would
 		// // create a contradictory "isPaused=false yet something still waits to resume" state. Filter candidates by generation/roster first; old-generation leftovers do not count as "work to recover".
 		this.pruneRetryMembers();
-		if (taskSnapshot.length === 0 && workingMembers.size === 0 && carried.length === 0 && this.retryMembers.size === 0) {
+		if (
+			taskSnapshot.length === 0 &&
+			workingMembers.size === 0 &&
+			carried.length === 0 &&
+			this.retryMembers.size === 0 &&
+			foreignRunning.length === 0
+		) {
 			return {
 				ok: true,
 				pausedTasks: 0,
@@ -1009,6 +1032,12 @@ export class StewardRuntime {
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
 		}
 		this.persistPauseState();
+
+		// // Reported as part of the pause result: those turns keep running in their own foreground until it sees the shared pause.
+		const foreignNote =
+			foreignRunning.length > 0
+				? ` ${foreignRunning.length} task(s) (${foreignRunning.join(", ")}) are running in another foreground; they cannot be aborted from here and keep running until that foreground notices the pause.`
+				: "";
 
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
 		const waitRunning = runningPromises.length > 0
@@ -1067,21 +1096,42 @@ export class StewardRuntime {
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
-					: `Paused (no member is running or waiting${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+					: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+		const finalSummary = `${summary}${foreignNote}`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
 			to: "boss",
 			messageKind: "system",
-			summary,
+			summary: finalSummary,
 		});
 		this.options.onChange?.();
 		return {
 			ok: true,
 			pausedTasks: savedCount,
 			pausedMembers: pausedList,
-			message: summary,
+			message: finalSummary,
 		};
+	}
+
+	/**
+	 * Members whose ledger row is `active`/`queued` while nothing in this process owns them: their turn runs in another foreground.
+	 *
+	 * The local `pending` snapshot and the tracker both reflect only this process (a stale local `idle` is exactly the false "all members are idle"
+	 * pause used to answer), so the ledger is the one cross-process evidence of running work. An unreadable ledger or a generation mismatch proves
+	 * nothing and counts as idle.
+	 */
+	private foreignRunningMembers(locallyWorking: ReadonlySet<string>): string[] {
+		if (this.taskStore.readFault !== undefined) return [];
+		const names: string[] = [];
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.state !== "active" && rec.state !== "queued") continue;
+			const member = this.team.members[rec.target];
+			if (!member || locallyWorking.has(rec.target)) continue;
+			if (rec.generation !== undefined && rec.generation !== (member.generation ?? 1)) continue;
+			if (!names.includes(rec.target)) names.push(rec.target);
+		}
+		return names;
 	}
 
 	/** /** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
@@ -1124,7 +1174,8 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
-		this.persistPauseState();
+		// * A resume clears the team-wide switch for every foreground: the whole file goes, not only our own entries.
+		this.persistPauseState(true);
 
 		const beforePending = new Set(this.pending.keys());
 		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
@@ -1646,7 +1697,23 @@ export class StewardRuntime {
 			this.approvalStatKey = nextApprovalKey;
 		}
 		this.tasks.reloadAssignedTasks();
+		this.reloadPauseState();
 		return this.team;
+	}
+
+	/**
+	 * * Re-read the shared pause snapshot when another foreground changed it.
+	 *
+	 * `pause.json` is the team's only pause truth: this process's memory is a snapshot of it, so a resume done elsewhere must drop it here too
+	 * (otherwise this session refuses dispatch/talk forever with nothing on disk backing it), and a pause done elsewhere must become visible here
+	 * at the next entry check rather than only after a restart.
+	 */
+	private reloadPauseState(): void {
+		const file = pauseStateFile(this.paths);
+		const key = fileStatKey(file);
+		if (key === this.pauseStatKey) return;
+		this.pauseStatKey = key;
+		this.loadPauseState();
 	}
 
 	/**
@@ -1911,11 +1978,24 @@ export class StewardRuntime {
 	}
 
 	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
-	private persistPauseState(): void {
+	private persistPauseState(clearWholeFile = false): void {
 		const file = pauseStateFile(this.paths);
 		try {
 			withStateLock(this.paths, () => {
-				if (!this.paused && this.pausedTasks.length === 0 && this.pausedTalkMembers.length === 0) {
+				// * Resume is a team-wide switch (there is one boolean, not a per-owner set): clearing it removes the file for every foreground,
+				// * which is exactly what their next `reload` reads.
+				if (clearWholeFile) {
+					rmSync(file, { force: true });
+					return;
+				}
+				// * Pause merges with what the other foregrounds already wrote under the same lock instead of replacing it: two instances pausing
+				// * different members at the same time must both end up in the file, otherwise the later write silently drops the earlier members
+				// * and a new runtime can only resume the survivor.
+				const merged = this.mergeForeignPauseEntries();
+				// * Anything that is not a resume must only drop the entries of the members it pruned: with the team-wide flag off and our own
+				// * snapshot empty, the file can still carry another foreground's entries or a legacy `talkMembers` list, and deleting the whole
+				// * file would erase them. Only a truly empty union removes the file.
+				if (!this.paused && merged.tasks.length === 0 && merged.talkMembers.length === 0) {
 					rmSync(file, { force: true });
 					return;
 				}
@@ -1924,21 +2004,97 @@ export class StewardRuntime {
 					version: 1,
 					paused: this.paused,
 					...(this.pausedReason ? { reason: this.pausedReason } : {}),
-					tasks: this.pausedTasks,
-					talkMembers: this.pausedTalkMembers,
+					tasks: merged.tasks,
+					talkMembers: merged.talkMembers.map((name) => (this.options.sessionId ? { name, by: this.options.sessionId } : { name })),
 					...(usageSnapshot.members.length > 0 ? { usageSnapshot } : {}),
 					updatedAt: Date.now(),
 				});
+				// * Later decisions (resume, `hasPausedTasks`) must see the same union that was just written, otherwise our own snapshot and the
+				// * shared file disagree about who is paused.
+				if (merged.added) {
+					this.pausedTasks = merged.tasks;
+					this.pausedTalkMembers = merged.talkMembers;
+				}
 			});
+			this.pauseStatKey = fileStatKey(file);
 		} catch {
 			// // Failure to persist the pause state does not block the in-memory pause/resume flow.
 		}
 	}
 
+	/** Tag one pause entry with the foreground that owns it; entries from the shared file keep the `by` they were written with. */
+	private pauseEntryBy<T extends { by?: string }>(entry: T): T {
+		const sessionId = this.options.sessionId;
+		if (entry.by !== undefined || !sessionId) return entry;
+		return { ...entry, by: sessionId };
+	}
+
+	/**
+	 * Merge the entries this foreground paused with the ones already in `pause.json` (read inside the state lock by the caller).
+	 *
+	 * Ownership is "same task / same member name + generation": our snapshot wins for entries we own, the other foregrounds' entries are kept as-is.
+	 * A corrupted or unreadable file is treated as empty - failing to persist the union must not turn a pause into an error.
+	 */
+	private mergeForeignPauseEntries(): { tasks: ReloadTask[]; talkMembers: string[]; added: boolean } {
+		const ours = this.pausedTasks.map((task) => this.pauseEntryBy(task as ReloadTask & { by?: string })) as ReloadTask[];
+		const talk = [...this.pausedTalkMembers];
+		let foreign: { tasks: ReloadTask[]; talkMembers: string[] } = { tasks: [], talkMembers: [] };
+		try {
+			const raw = JSON.parse(readFileSync(pauseStateFile(this.paths), "utf8")) as { version?: unknown; tasks?: unknown; talkMembers?: unknown };
+			if (raw?.version === 1) {
+				const other = (task: ReloadTask & { by?: string }): boolean =>
+					typeof task?.taskId === "string" && typeof task?.target === "string" && Boolean(this.team.members[task.target]) && task.by !== this.options.sessionId;
+				const talkName = (n: unknown): { name: string; by?: string } | undefined =>
+					typeof n === "string"
+						? { name: n }
+						: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
+							? { name: (n as { name: string }).name, by: (n as { by?: string }).by }
+							: undefined;
+				foreign = {
+					tasks: Array.isArray(raw.tasks) ? (raw.tasks as ReloadTask[]).filter(other) : [],
+					// * Same owner rule as the tasks: entries this foreground wrote are not re-merged (a fired member must stay dropped),
+					// * entries from another foreground (or the legacy untagged form) are preserved.
+					talkMembers: Array.isArray(raw.talkMembers)
+						? (raw.talkMembers as unknown[])
+								.map(talkName)
+								.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name] && e.by !== this.options.sessionId))
+								.map((e) => e.name)
+						: [],
+				};
+			}
+		} catch {
+			// // Unreadable shared file: keep our own snapshot only.
+		}
+		const taskById = new Map<string, ReloadTask>();
+		for (const task of ours) taskById.set(task.taskId, task);
+		let added = false;
+		for (const task of foreign.tasks) {
+			if (taskById.has(task.taskId)) continue;
+			taskById.set(task.taskId, task);
+			added = true;
+		}
+		const nameSet = new Set(talk);
+		for (const name of foreign.talkMembers) {
+			if (!nameSet.has(name)) {
+				nameSet.add(name);
+				added = true;
+			}
+		}
+		return { tasks: [...taskById.values()], talkMembers: [...nameSet], added };
+	}
+
 	/** /** Restore this team's unresolved pause state at startup or reload. */
 	private loadPauseState(): void {
 		const file = pauseStateFile(this.paths);
-		if (!existsSync(file)) return;
+		// * A missing file is the truth "nothing is paused": keeping the old snapshot would leave this session paused forever after another
+		// * foreground resumed (its resume removes the file), and a fresh pause would be overwritten by that stale snapshot.
+		if (!existsSync(file)) {
+			this.paused = false;
+			this.pausedReason = undefined;
+			this.pausedTasks = [];
+			this.pausedTalkMembers = [];
+			return;
+		}
 		try {
 			const raw = JSON.parse(readFileSync(file, "utf8")) as {
 				version?: number;
@@ -1958,8 +2114,17 @@ export class StewardRuntime {
 							Boolean(this.team.members[t.target]),
 					)
 				: [];
+			// * Talk-only pause entries carry the foreground that wrote them (`{ name, by }`); plain strings are the legacy single-instance form.
 			const talkMembers = Array.isArray(raw.talkMembers)
-				? raw.talkMembers.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
+				? (raw.talkMembers as unknown[])
+						.map((n): string | undefined =>
+							typeof n === "string"
+								? n
+								: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
+									? (n as { name: string }).name
+									: undefined,
+						)
+						.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
 				: [];
 			if (raw.usageSnapshot !== undefined) {
 				this.usageTracker.importSnapshot(raw.usageSnapshot, (taskId) => {
@@ -1968,6 +2133,9 @@ export class StewardRuntime {
 					return Boolean(rec && rec.metricStatus !== "done");
 				});
 			}
+			// * The team-wide switch is `paused` alone: a file that only carries member entries (a member's own talk-only/retry pause) must not turn
+			// * the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
+			// * fresh instance can resume everything the file lists.
 			if (raw.paused === true || tasks.length > 0 || talkMembers.length > 0) {
 				this.paused = raw.paused === true;
 				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;

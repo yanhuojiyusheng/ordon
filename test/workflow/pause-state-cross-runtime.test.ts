@@ -1,0 +1,219 @@
+/**
+ * Cross-foreground pause state: `pause.json` is the single source of truth, never this process's memory.
+ *
+ * Two runtimes on one project stand in for two foregrounds: the one that was not asked to pause must still see a pause the other performed
+ * (and refuse talk with a readable reason), and must drop the snapshot as soon as the other resumes - keeping `paused=true` after the file is
+ * gone leaves a session refusing work forever.
+ */
+
+import { expect, it } from "vitest";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pauseStateFile } from "../../src/project/paths.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { buildTeam, freshGitProject, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
+
+/** A runtime whose member turn stays "running" until `release()` is called, so the team has real work to pause. */
+function makeBusyRuntime(dir: string, sessionId: string) {
+	const runtime = runtimeInternals(new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} }));
+	stubPool(runtime);
+	let release = () => {};
+	const hold = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let startedRunTask = false;
+	let runningTurn = false;
+	runtime.pool.runTask = async () => {
+		startedRunTask = true;
+		runningTurn = true;
+		await hold;
+		runningTurn = false;
+		return { status: "done", text: "finished after the pause window" };
+	};
+	runtime.start();
+	return { runtime, release: () => release(), started: () => startedRunTask, isRunning: () => runningTurn };
+}
+
+async function busyTeam(dir: string, sessionId: string, prompt: string) {
+	const entry = makeBusyRuntime(dir, sessionId);
+	const runtime = entry.runtime;
+	const task = await runtime.createTask("w1", prompt);
+	// Wait until the turn really runs (otherwise pauseWork would answer "all members are idle, nothing to pause").
+	for (let i = 0; i < 2_000 && !entry.started(); i += 1) await new Promise((r) => setImmediate(r));
+	return { runtime, release: entry.release, isRunning: entry.isRunning, taskId: task.taskId };
+}
+
+it("a foreground that read a pause drops it once the owning foreground resumes (the file is the truth, memory is only a snapshot)", async () => {
+	const fixture = freshGitProject("pause-cross-resume");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-pause-a", "long work to pause");
+	const paused = await a.runtime.pauseWork("cross-foreground resume probe");
+	expect(paused.ok && a.runtime.isPaused, `precondition: the owning foreground pauses: ${JSON.stringify(paused)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is shared through the file").toBe(true);
+
+	// The second foreground reads the shared state (exactly what a fresh start or `canTakeUserInput` does).
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	b.start();
+	expect(b.isPaused, "precondition: the second foreground must see the shared pause").toBe(true);
+
+	const resumed = await a.runtime.resumeWork();
+	expect(resumed.ok, `the owning foreground resumes: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "resume removes the shared pause file").toBe(false);
+
+	// A plain reload must re-read the shared file: keeping the old snapshot would leave B paused forever with no file on disk saying so.
+	b.reload();
+	expect(b.isPaused, "after the owning foreground resumed, the stale pause snapshot must be dropped").toBe(false);
+	expect(a.runtime.isPaused, "clearing B's snapshot must not touch A's own state").toBe(false);
+	a.release();
+});
+
+it("a foreground that never paused refuses talk as soon as another foreground pauses", async () => {
+	const fixture = freshGitProject("pause-cross-talk");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-pause-talk-a", "work the other foreground pauses");
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-talk-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	b.start();
+	expect(b.isPaused, "precondition: nothing is paused yet").toBe(false);
+	const before = await b.sendTalk("m_fix", "w1", "a general note before the pause");
+	expect(before.ok, `precondition: talk works while the team is running: ${JSON.stringify(before)}`).toBe(true);
+
+	const paused = await a.runtime.pauseWork("pause from the other foreground");
+	expect(paused.ok && a.runtime.isPaused, `the other foreground pauses: ${JSON.stringify(paused)}`).toBe(true);
+
+	// The talk entry reloads the roster before deciding: that reload must also pick up the shared pause state.
+	const during = await b.sendTalk("m_fix", "w1", "a note that must be refused while paused");
+	expect(during.ok, `talk must be refused while the team is paused: ${JSON.stringify(during)}`).toBe(false);
+	expect(during.message, "the refusal must say the team is paused and how to resume").toMatch(/paused/);
+	expect(during.message).toMatch(/resume/);
+
+	await a.runtime.resumeWork();
+	b.reload();
+	expect(b.isPaused, "after resume the second foreground is no longer paused").toBe(false);
+	const after = await b.sendTalk("m_fix", "w1", "a note after the resume");
+	expect(after.ok, `talk resumes once the team is resumed: ${JSON.stringify(after)}`).toBe(true);
+	a.release();
+});
+
+it("an instance whose local pending/tracker say idle still pauses when another foreground is really running work", async () => {
+	const fixture = freshGitProject("pause-foreign-running");
+	buildTeam(fixture);
+	const b = await busyTeam(fixture.dir, "sess-running-b", "work running in the other foreground");
+	const a = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-idle-a", deliverToBoss: () => {} }));
+	stubPool(a);
+	a.start();
+	expect(a.isPaused, "precondition: this instance is not paused and owns nothing").toBe(false);
+
+	const paused = await a.pauseWork("pause while the other foreground runs a task");
+	expect(paused.ok && a.isPaused, `the pause must be recorded, not answered as "all idle": ${JSON.stringify(paused)}`).toBe(
+		true,
+	);
+	expect(paused.message, "the summary must name the work running in the other foreground").toMatch(/another foreground/);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the pause is shared through the file").toBe(true);
+	// The task itself belongs to the other foreground: this instance can only report it, never abort it, so its turn is still running here.
+	expect(b.isRunning(), "the other foreground's turn must not be aborted from this instance").toBe(true);
+
+	await a.resumeWork();
+	b.release();
+});
+
+it("two foregrounds pausing different members merge into one shared pause file instead of overwriting each other", async () => {
+	const fixture = freshGitProject("pause-merge-owners");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-merge-a", "turn running under foreground a");
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-merge-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	let releaseB = () => {};
+	const holdB = new Promise<void>((resolve) => {
+		releaseB = resolve;
+	});
+	let startedB = false;
+	b.pool.runTask = async () => {
+		startedB = true;
+		await holdB;
+		return { status: "done", text: "turn running under foreground b" };
+	};
+	b.start();
+	await b.createTask("w2", "turn running under foreground b");
+	for (let i = 0; i < 2_000 && !startedB; i += 1) await new Promise((r) => setImmediate(r));
+
+	expect((await a.runtime.pauseWork("a pauses its member")).ok).toBe(true);
+	expect((await b.pauseWork("b pauses its member")).ok, "the second pause succeeds").toBe(true);
+
+	const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { tasks?: Array<{ target?: string }> };
+	const targets = (shared.tasks ?? []).map((t) => t.target).sort();
+	expect(targets, `both foregrounds' members must survive the merge: ${JSON.stringify(shared.tasks)}`).toEqual(["w1", "w2"]);
+
+	// A fresh runtime (the fourth foreground after a restart) reads the union and can resume both.
+	const c = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-merge-c", deliverToBoss: () => {} }));
+	stubPool(c);
+	c.start();
+	expect(c.isPaused, "a fresh runtime sees the merged pause").toBe(true);
+	const resumed = await c.resumeWork();
+	expect(resumed.ok, `the merged pause resumes: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "resume clears the shared file").toBe(false);
+	a.release();
+	releaseB();
+});
+
+it("a pause request after another foreground resumed is written again instead of answered from a stale in-memory pause", async () => {
+	const fixture = freshGitProject("pause-after-foreign-resume");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-repause-a", "work that is paused twice");
+	expect((await a.runtime.pauseWork("first pause")).ok).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the first pause is on disk").toBe(true);
+
+	// Another foreground resumes: it owns no work, so it just clears the shared switch and removes the file.
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-repause-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	b.start();
+	const resumed = await b.resumeWork();
+	expect(resumed.ok, `the other foreground resumes: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: its resume removed the shared file").toBe(false);
+
+	// The first foreground still remembers "paused"; its next pause must not answer "already paused" and drop the request.
+	const again = await a.runtime.pauseWork("second pause after the foreign resume");
+	expect(a.runtime.isPaused, `the pause must be a live pause again: ${JSON.stringify(again)}`).toBe(true);
+	expect(again.message, "the message must not claim the team is already paused").not.toMatch(/already paused/);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the pause is written back to the shared file").toBe(true);
+	a.release();
+});
+
+it("firing a member keeps the other legacy talk-only pause entries instead of deleting the whole pause state", async () => {
+	const fixture = freshGitProject("pause-fire-legacy-talk");
+	buildTeam(fixture);
+	// A pause state from an older single-instance version: no owner tags, only plain talk-only names, team-wide flag off.
+	writeFileSync(
+		pauseStateFile(fixture.paths),
+		JSON.stringify({ version: 1, paused: false, talkMembers: ["w1", "w2"], updatedAt: Date.now() }),
+		"utf8",
+	);
+	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-fire-legacy", deliverToBoss: () => {} }));
+	stubPool(rt);
+	rt.start();
+	expect(rt.hasPausedTasks(), "precondition: the legacy talk-only pause record is loaded").toBe(true);
+	expect(rt.isPaused, "precondition: the team-wide flag stays off").toBe(false);
+
+	await rt.fire(["w1"]);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the fire must not delete the whole shared pause state").toBe(true);
+	const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as {
+		talkMembers?: Array<string | { name?: string }>;
+	};
+	const names = (shared.talkMembers ?? []).map((n) => (typeof n === "string" ? n : (n.name ?? "")));
+	expect(names, `the surviving legacy entry must stay: ${JSON.stringify(shared.talkMembers)}`).toEqual(["w2"]);
+});
+
+it("single instance: pause refuses talk and resume restores it", async () => {
+	const fixture = freshGitProject("pause-single");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-pause-single", "work to pause in one instance");
+	const paused = await a.runtime.pauseWork("single-instance pause");
+	expect(paused.ok && a.runtime.isPaused, `pause works: ${JSON.stringify(paused)}`).toBe(true);
+	const refused = await a.runtime.sendTalk("m_fix", "w1", "talk while paused");
+	expect(refused.ok, `a paused team refuses talk: ${JSON.stringify(refused)}`).toBe(false);
+	const resumed = await a.runtime.resumeWork();
+	expect(resumed.ok && !a.runtime.isPaused, `resume works: ${JSON.stringify(resumed)}`).toBe(true);
+	const after = await a.runtime.sendTalk("m_fix", "w1", "talk after resume");
+	expect(after.ok, `talk works again after resume: ${JSON.stringify(after)}`).toBe(true);
+	a.release();
+});
