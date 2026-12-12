@@ -66,7 +66,7 @@ function makeRuntime(
 	return rt;
 }
 
-describe("Department-grouped hire and the soft reminder at 7 direct reports", () => {
+describe("Department-grouped hire and the soft reminder at 9 direct reports", () => {
 	it("boss hire({ departments, members }) creates multiple departments, nested sub-departments and direct members in one call, and parentDepartment persists across approval", async () => {
 		const dir = makeTempDir("steward-hire-depts-boss-");
 		const paths = stewardPaths(dir);
@@ -231,8 +231,8 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 		}
 	});
 
-	it("boss hire tool direct-report soft reminder threshold is now 7: no reminder at 6, a reminder (non-blocking) at the 7th, and no false positive for department organization", async () => {
-		const dir = makeTempDir("steward-hire-span-7-");
+	it("boss hire tool direct-report soft reminder threshold: no reminder at 8, a reminder (non-blocking) at the 9th, and no false positive for department organization", async () => {
+		const dir = makeTempDir("steward-hire-span-9-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -241,6 +241,8 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 			{ name: "w3", codename: "Cid", role: "worker", department: "" },
 			{ name: "w4", codename: "Dan", role: "worker", department: "" },
 			{ name: "w5", codename: "Eve", role: "worker", department: "" },
+			{ name: "w6", codename: "Hana", role: "worker", department: "" },
+			{ name: "w7", codename: "Ian", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -248,31 +250,36 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 6th direct member: the org span warning is not triggered
-			const res6 = await bossHire.execute(
-				"c-6",
-				{ members: [{ name: "w6", codename: "Fay", role: "worker" }] },
+			// 8th direct member: the org span warning is not triggered
+			const res8 = await bossHire.execute(
+				"c-8",
+				{ members: [{ name: "w8", codename: "Fay", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
-			expect(res6.isError).toBeFalsy();
-			expect(res6.details?.status).toBe("admitted");
-			expect(countOf(textOf(res6), "[org span warning]"), `6 direct reports must not raise a span warning: ${textOf(res6)}`).toBe(0);
-			expect(countOf(textOf(res6), "[org suggestion]"), `6 direct reports must not raise a roster-level org suggestion: ${textOf(res6)}`).toBe(0);
+			expect(res8.isError).toBeFalsy();
+			expect(res8.details?.status).toBe("admitted");
+			expect(countOf(textOf(res8), "[org span warning]"), `8 direct reports must not raise a span warning: ${textOf(res8)}`).toBe(0);
+			expect(countOf(textOf(res8), "[org suggestion]"), `8 direct reports must not raise a roster-level org suggestion: ${textOf(res8)}`).toBe(0);
 
-			// 7th direct member: still enrolled normally (soft reminder), carrying the org span warning
-			const res7 = await bossHire.execute(
-				"c-7",
-				{ members: [{ name: "w7", codename: "Gus", role: "worker" }] },
+			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
+
+			// 9th direct member: still enrolled normally (soft reminder), carrying the org span warning
+			const res9 = await bossHire.execute(
+				"c-9",
+				{ members: [{ name: "w9", codename: "Gus", role: "worker" }] },
 				undefined,
 				undefined,
 				dummyCtx,
 			);
-			expect(res7.isError).toBeFalsy();
-			expect(res7.details?.status).toBe("admitted");
-			expect(textOf(res7)).toContain("org span warning");
-			expect(textOf(res7)).toContain("have 7 direct members");
+			expect(res9.isError).toBeFalsy();
+			expect(res9.details?.status).toBe("admitted");
+			expect(textOf(res9)).toContain("org span warning");
+			expect(textOf(res9)).toContain("have 9 direct members");
+			expect(textOf(res9)).toContain("Before dispatch");
+			expect(rt.stewardState()?.state).toContain("9 direct reports");
+			expect(rt.stewardState()?.state).toContain("Before dispatch");
 
 			// Hiring by departments: no department-less direct member was hired, so no tool-side direct-span reminder is appended
 			const deptRes = await bossHire.execute(
@@ -315,6 +322,7 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 		const rt = makeRuntime(dir, { approve: true });
 		try {
 			const bossHire = createBossHireTool(() => rt);
+			rt.updateConfig({ directSpanRemindThreshold: 7 });
 			// Capture the runtime-level message: the roster layer really appends `[org suggestion] …` before the tool sees it,
 			// so the dedupe branch (not the append branch) is the one under test.
 			let rosterMessage = "";
@@ -511,10 +519,12 @@ describe("Department-grouped hire and the soft reminder at 7 direct reports", ()
 			expect(textOf(res4)).toContain("org span warning");
 			expect(textOf(res4)).toContain("have 4 direct members");
 
+			expect(rt.stewardState()?.state).toContain("Before dispatch");
 			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
-			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("7+ direct reports");
+			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("9+ direct reports");
+			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
 
 			const res5 = await bossHire.execute(
 				"cfg-5",

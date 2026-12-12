@@ -2731,6 +2731,7 @@ export class StewardRuntime {
 			};
 		});
 		const built = buildMemberState({
+			spanConfig: this.config,
 			member,
 			team: this.team,
 			statuses: this.tracker.all(),
@@ -3833,6 +3834,7 @@ export class StewardRuntime {
 			...(rec.plan ? { plan: rec.plan } : {}),
 		}));
 		return this.planState.buildState({
+			spanConfig: this.config,
 			team: this.team,
 			statuses: this.tracker.all(),
 			paths: this.paths,

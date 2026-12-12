@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentFile, projectStewardRoot, type StewardPaths } from "../project/paths.js";
-import { departmentOf, membersOf } from "../team/department.js";
+import { directReportsOf, membersOf } from "../team/department.js";
 import { DEFAULT_CONFIG, type Team } from "../team/types.js";
 import { readPromptTemplate } from "./template.js";
 
@@ -50,23 +50,11 @@ export function buildBossPrompt(paths?: StewardPaths): string {
 	return custom ? `${BOSS_PROMPT}\n\n## Project Addendum\n\n${custom}` : BOSS_PROMPT;
 }
 
-/**
- * The direct-span reminder carries a **single English wording** across the templates: `staffing-*.md` always writes `7+ direct reports`,
- * so a configurable threshold needs only one numeric substitution (`7+` → `N+`) and one `≤ 0 means off` cut.
- * When off, the whole reminder is cut following the templates' two sentence shapes, never leaving half a sentence:
- * - `(… / 7+ direct reports)` → drop ` / 7+ direct reports`;
- * - `7+ direct reports exist, … or …` → drop `7+ direct reports exist, a large-scale multi-round refactor is planned, or `, and the remaining conditions still read as a sentence.
- */
-const DIRECT_SPAN_VALUE_RE = /7\+ direct reports/g;
-const DIRECT_SPAN_ZERO_CUT_RE =
-	/ \/ 7\+ direct reports|7\+ direct reports exist, a large-scale multi-round refactor is planned, or |7\+ direct reports exist or /g;
-
-/** Rewrite the staffing guidance per the configured direct-span threshold (the default threshold returns the text unchanged). */
-export function applyDirectSpanThreshold(text: string, threshold?: number): string {
-	if (threshold === undefined || threshold === DEFAULT_CONFIG.directSpanRemindThreshold) return text;
+/** Each staffing guide keeps the configurable span rule on its own line so disabling it preserves all other guidance. */
+export function applyDirectSpanThreshold(text: string, threshold = DEFAULT_CONFIG.directSpanRemindThreshold): string {
 	const span = Math.floor(threshold);
-	if (span <= 0) return text.replace(DIRECT_SPAN_ZERO_CUT_RE, "");
-	return text.replace(DIRECT_SPAN_VALUE_RE, `${span}+ direct reports`);
+	if (span <= 0) return text.replace(/^- \*\*Before hiring or dispatching\*\*:[^\n]*\n?/m, "");
+	return text.replace(/\d+\+ direct reports/, `${span}+ direct reports`);
 }
 
 /**
@@ -81,7 +69,7 @@ export function buildTaskStaffingPrompt(
 	const members = Object.values(team.members);
 	if (members.length === 0) return applyDirectSpanThreshold(STAFFING_EMPTY_PROMPT, options?.directSpanRemindThreshold);
 
-	const directMembers = members.filter((m) => !departmentOf(m));
+	const directMembers = directReportsOf(team, "boss");
 	const roleCounts = new Map<string, number>();
 	for (const m of members) {
 		roleCounts.set(m.role, (roleCounts.get(m.role) ?? 0) + 1);
@@ -100,13 +88,13 @@ export function buildTaskStaffingPrompt(
 			const mgrLabel = mgr ? `manager ${mgr.codename}` : "manager vacant";
 			return `${d.name} ${count} members / ${mgrLabel}`;
 		});
-		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct, ${team.departments.length} standing departments: ${deptBriefs.join(", ")})`;
+		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${team.departments.length} standing departments: ${deptBriefs.join(", ")})`;
 	}
 
 	return applyDirectSpanThreshold(
-		STAFFING_EXISTING_TEMPLATE.replace("{{rosterSummary}}", () => summary),
+		STAFFING_EXISTING_TEMPLATE,
 		options?.directSpanRemindThreshold,
-	);
+	).replace("{{rosterSummary}}", () => summary);
 }
 
 /** Default full boss prompt (the baseline when `.pi/steward/agents/boss.md` is not configured). */

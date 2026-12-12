@@ -13,13 +13,14 @@ import {
 	ancestorManagersOf,
 	childDepartments,
 	departmentBy,
+	departmentDepth,
 	departmentOf,
 	directReportsOf,
 	membersOf,
 	parentOf,
 	siblingManagersOf,
 } from "../team/department.js";
-import type { Member, MemberStatus, Team } from "../team/types.js";
+import { DEFAULT_CONFIG, type Member, type MemberStatus, type StewardConfig, type Team } from "../team/types.js";
 import { extractTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText, formatNumberedNotes } from "./report.js";
@@ -36,6 +37,7 @@ export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "
 
 /* Team snapshot shown in the block. */
 export interface InjectInput {
+	spanConfig?: Pick<StewardConfig, "directSpanRemindThreshold" | "maxDepartmentDepth"> | undefined;
 	task?: string;
  /* Compatibility field: no longer rendered into `[TEAM]`; in-flight tasks are fetched on demand via `get_task()`. */
 	tasks?: Map<string, string>;
@@ -161,6 +163,7 @@ export interface MemberTaskEntry {
 }
 
 export interface MemberInjectInput {
+	spanConfig?: InjectInput["spanConfig"];
 	member: Member;
 	team: Team;
 	statuses: MemberStatus[];
@@ -339,6 +342,19 @@ function formatSecondTierDepartmentLine(
 	return `${tier.department} reports (coordinated by ${leadName}): ${parts.join(" · ")}`;
 }
 
+function directSpanHint(
+	team: Team,
+	reports: readonly Member[],
+	dept: string,
+	config: InjectInput["spanConfig"] = DEFAULT_CONFIG,
+): string {
+	const { directSpanRemindThreshold: threshold, maxDepartmentDepth } = config;
+	if (threshold <= 0 || reports.length < threshold) return "";
+	if ((dept ? departmentDepth(team, dept) : 0) >= maxDepartmentDepth) return "";
+	if (!reports.some((member) => departmentOf(member) === dept)) return "";
+	return `${reports.length} direct reports. Before dispatch, use dept to group idle staff by function into ${dept ? "sub-departments" : "departments"} and delegate through managers.`;
+}
+
 /**
  * Renders boss's stable `[TEAM]` roster (two levels down only, explicitly highlighting "direct reports are assigned first").
  *
@@ -346,8 +362,7 @@ function formatSecondTierDepartmentLine(
  * high-frequency live state inside a resident injected block re-anchors every round and breaks the GPT/OpenAI prefix cache; live progress is carried by
  * `create_task` / `report` messages in the conversation stream and by `get_task()` calls on demand.
  */
-function formatBossTeam(team: Team): string {
-	const { direct, secondTier, allVisible } = bossVisibleMembers(team);
+function formatBossTeam(team: Team, { direct, secondTier, allVisible }: LeaderVisibility): string {
 	if (allVisible.length === 0) return "";
 	const dups = duplicateCodenames(allVisible);
 	const lines: string[] = [];
@@ -379,6 +394,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	const stalled = (input.stalls ?? []).filter(Boolean);
 	const bossTasks = input.bossTasks ?? [];
 	const taskText = (input.task ?? "").trim();
+	const visible = bossVisibleMembers(team);
+	const spanHint = directSpanHint(team, visible.direct, "", input.spanConfig);
 
 	const tasksFault = input.tasksReadFault === true;
 	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
@@ -389,6 +406,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
  // A broken ledger read is also part of scope: the warning must appear in this round and cannot wait for the lazy fallback (a recovered ledger returns to the normal block immediately as well).
 	const scope = [
 		members.length === 0 ? "empty" : "has-team",
+		...(spanHint ? ["span:high"] : []),
 		stalled.length > 0 ? `stall:${stalled.length}` : "",
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		input.approval ?? "-",
@@ -452,7 +470,8 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
 
 	if (members.length > 0) {
-		lines.push(`[TEAM]\n${formatBossTeam(team)}`);
+		lines.push(`[TEAM]\n${formatBossTeam(team, visible)}`);
+		if (spanHint) lines.push(spanHint);
 	}
 
 	const board = (input.board ?? "").trim();
@@ -824,6 +843,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
  // The member-side `[TEAM]` shows the stable roster by fractal three-layer coordinates (superior / peers / subordinates) and carries no live state, preserving the cache.
 	const teamLines: string[] = [];
 	const isHead = Boolean(dept && member.role === "manager" && departmentBy(team, dept)?.manager === member.name);
+	const spanHint = isHead ? directSpanHint(team, directReports, dept, input.spanConfig) : "";
 	if (ancestors.length > 0) {
 		const chainParts = ancestors.map((item) =>
 			item.manager
@@ -867,6 +887,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 			teamLines.push(formatSecondTierDepartmentLine(team, tier, dups, member.name));
 		}
 	}
+	if (spanHint) teamLines.push(spanHint);
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
 	const board = (input.board ?? "").trim();
@@ -980,6 +1001,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const projectNotesSig = taskNoteSections.length > 0 ? "" : visibleBodySignature(projectNotes, MEMBER_NOTES_MAX_CHARS);
 	const taskScopeBase = [
 		member.role,
+		...(spanHint ? ["span:high"] : []),
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		projectNotesSig,

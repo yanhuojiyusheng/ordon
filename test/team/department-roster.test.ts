@@ -930,6 +930,7 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 			deliverToBoss: () => {},
 			onChange: () => {},
 		});
+		rt.updateConfig({ directSpanRemindThreshold: 7 });
 		inner(rt).pool.rebindRole = async () => true;
 		inner(rt).pool.say = async () => true;
 		inner(rt).pool.setContext = async () => {};
@@ -963,6 +964,7 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);
+			expect(rt.memberContextOf("d2")?.state).not.toContain("Before dispatch");
 			expect(l2Hire.ok && countOf(msgOf(l2Hire), "[org suggestion]") === 0 && countOf(msgOf(l2Hire), "[org span warning]") === 0, `a level-2 manager already at the maximum department depth must not be advised to build sub-departments: ${msgOf(l2Hire)}`).toBeTruthy();
 		} finally {
 			rt.stop();
@@ -997,6 +999,7 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 			},
 			onChange: () => {},
 		});
+		rt.updateConfig({ directSpanRemindThreshold: 7 });
 		inner(rt).pool.rebindRole = async () => true;
 		inner(rt).pool.say = async () => true;
 		inner(rt).pool.setContext = async () => {};
@@ -1018,8 +1021,8 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 				bossDeliveries[0]?.delivery === "steer" &&
 				bossDeliveries[0]?.text.startsWith("[from steward]\n") &&
 				bossDeliveries[0]?.text.includes("more than 6 member(s)") &&
-				bossDeliveries[0]?.text.includes("Preferably bring all members into their departments") &&
-				bossDeliveries[0]?.text.includes("keep direct reports only when truly necessary") &&
+				bossDeliveries[0]?.text.includes("Before dispatch") &&
+				bossDeliveries[0]?.text.includes("by function") &&
 				bossDeliveries[0]?.text.includes("Gi(d7, worker)"), `the boss system reminder content or delivery mode does not match: ${JSON.stringify(bossDeliveries[0])}`).toBeTruthy();
 
 // 3) Explicit notifyDirectSpan: false (simulating a manual /steward hire CLI) triggers no automatic system wake.
@@ -1041,12 +1044,14 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 			);
 			expect(l1Hire.ok, `a level-1 manager expanding should succeed: ${msgOf(l1Hire)}`).toBeTruthy();
 			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from steward]\n"));
+			expect(rt.memberContextOf("d1")?.state).toContain("Before dispatch");
+			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
 			expect(l1Prompt &&
 				l1Prompt.streaming === "steer" &&
 				l1Prompt.text.includes("more than 6 member(s)") &&
 				l1Prompt.text.includes("sub-department") &&
-				l1Prompt.text.includes("Preferably bring all members into their sub-departments") &&
-				l1Prompt.text.includes("keep direct reports only when truly necessary"), `a level-1 manager beyond 6 direct reports should receive the [from steward] sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
+				l1Prompt.text.includes("Before dispatch") &&
+				l1Prompt.text.includes("by function"), `a level-1 manager beyond 6 direct reports should receive the [from steward] sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
 
 // 5) Level-2 manager cache (already at maxDepartmentDepth=2) with 7 direct reports triggers no sub-department reminder.
 			await rt.createDepartment("cache", "d2", { parent: "eng" });

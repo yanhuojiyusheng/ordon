@@ -1,7 +1,7 @@
 import type { StewardPaths } from "../project/paths.js";
 import type { HireRequest } from "../team/approval.js";
 import type { MemberStatus, Team } from "../team/types.js";
-import { buildStewardState, type MemberTaskEntry, type StewardState, type StatePaths } from "./inject.js";
+import { buildStewardState, type InjectInput, type MemberTaskEntry, type StewardState, type StatePaths } from "./inject.js";
 
 /**
  * Assembles the front-desk Boss's task title, self-edit counters, stall reminders and the `[STEWARD ACTIVE]` state block.
@@ -43,6 +43,7 @@ export class PlanState {
 
 	/** Assemble this round's boss-injected state block, consuming a stall reminder once it is actually injected. */
 	buildState(input: {
+		spanConfig?: InjectInput["spanConfig"];
 		team: Team;
 		statuses: MemberStatus[];
 		/** Layout of the current team's state directory: truncation pointers derive from it (named teams live under `teams/<name>/`). */
@@ -65,6 +66,7 @@ export class PlanState {
 	}): StewardState | undefined {
 		const state = buildStewardState({
 			task: this.task,
+			spanConfig: input.spanConfig,
 			team: input.team,
 			statuses: input.statuses,
 			...(input.paths ? { paths: input.paths } : {}),

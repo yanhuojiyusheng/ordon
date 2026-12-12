@@ -1633,7 +1633,7 @@ export class RosterController {
 					if (actor === "boss" && maxDepth >= 1) {
 						result = {
 							...result,
-							message: `${result.message}\n[org suggestion] You now have ${directCount} direct members (≥${remindThreshold}); consider splitting departments by function via dept({ action: "create", name, manager, members }) (or hiring by department directly via hire({ departments: [...] })), letting each manager coordinate its own department.`,
+							message: `${result.message}\n[org suggestion] You now have ${directCount} direct members (≥${remindThreshold}); Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (or hiring by department directly via hire({ departments: [...] })), letting each manager coordinate its own department.`,
 						};
 					} else if (actor !== "boss") {
 						const actorMember = this.host.team.members[actor];
@@ -1641,7 +1641,7 @@ export class RosterController {
 						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
 							result = {
 								...result,
-								message: `${result.message}\n[org suggestion] You now have ${directCount} direct reports (≥${remindThreshold}); within "${actorDept}" you can split sub-departments via dept({ action: "create", name, manager, members }) (or create sub-departments directly with hire({ departments: [...] })) to reduce your span of control.`,
+								message: `${result.message}\n[org suggestion] You now have ${directCount} direct reports (≥${remindThreshold}); Before dispatch, group idle staff within "${actorDept}" into sub-departments by function via dept({ action: "create", name, manager, members }) (or create sub-departments directly with hire({ departments: [...] })) to reduce your span of control.`,
 							};
 						}
 					}
@@ -1656,7 +1656,7 @@ export class RosterController {
 	}
 
 	/**
-	 * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire (7 by default) and still has direct members not placed in any department,
+	 * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire and still has direct members not placed in any department,
 	 * deliver a department-splitting reminder to that model as the steward system (prefer placing all in departments and keeping some direct subordinates only when really necessary).
 	 */
 	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number, remindThreshold: number): void {
@@ -1668,9 +1668,9 @@ export class RosterController {
 			if (unassignedDirect.length === 0) return;
 			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 			const prompt =
-				`[span reminder] After this hire your direct reports ${thresholdLabel} (${directCount} in total; ${unassignedDirect.length} not assigned to any department: ${directList}).` +
-				`Consider grouping members into departments by permanent function now (use dept({ action: "create", name, manager, members }) to create a department and appoint a manager, or dept({ action: "move", ... }) to consolidate into existing departments; do not use code module names as department names):` +
-				`Preferably bring all members into their departments; keep direct reports only when truly necessary.`;
+				`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${directCount} in total; ${unassignedDirect.length} not assigned to any department: ${directList}). ` +
+				`Before dispatch, group idle staff into departments by function (use dept({ action: "create", name, manager, members }) to create a department and appoint a manager, or dept({ action: "move", ... }) to consolidate into existing departments; do not use code module names as department names). ` +
+				`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
 			this.host.emitViz({
 				kind: "message",
 				from: "system",
@@ -1689,9 +1689,9 @@ export class RosterController {
 		if (unassignedDirect.length === 0) return;
 		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 		const prompt =
-			`[span reminder] After this hire your direct reports in "${actorDept}" ${thresholdLabel} (${directCount} in total; ${unassignedDirect.length} not assigned to sub-departments: ${directList}).` +
-			`Consider splitting sub-departments by function now (use dept({ action: "create", name, manager, members }) to create a sub-department and appoint a sub-manager, or dept({ action: "move", ... }) to consolidate into existing sub-departments):` +
-			`Preferably bring all members into their sub-departments; keep direct reports only when truly necessary.`;
+			`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${directCount} in total; ${unassignedDirect.length} not assigned to sub-departments: ${directList}). ` +
+			`Before dispatch, group idle staff into sub-departments by function (use dept({ action: "create", name, manager, members }) to create a sub-department and appoint a sub-manager, or dept({ action: "move", ... }) to consolidate into existing sub-departments). ` +
+			`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
 		this.host.emitViz({
 			kind: "message",
 			from: "system",

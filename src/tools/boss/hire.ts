@@ -207,7 +207,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ");
 					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of
 					// appending a second reminder: the model must see exactly one span reminder (same prefix on both sides).
-					const reminder = `[org span warning] You now have ${directMembers.length} direct members without a department (${list}). Consider dept({ action: "create", name, manager, members }) to build a department by function (e.g. development / quality; never name it after a code module), appoint a manager, and move these same-function direct members in; or hire by department directly with hire({ departments: [...] }).`;
+					const reminder = `[org span warning] You now have ${directMembers.length} direct members without a department (${list}). Before dispatch, use dept({ action: "create", name, manager, members }) to build a department by function (e.g. development / quality; never name it after a code module), appoint a manager, and move idle staff with related work under that manager; route new work through managers.`;
 					text = text.includes("\n[org suggestion] ")
 						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
 						: `${text}\n${reminder}`;

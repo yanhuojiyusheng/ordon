@@ -678,48 +678,22 @@ it("M13: receipts, tracker and timeline.jsonl from failed task settlement are al
 	}
 });
 
-it("prompts: direct-span threshold defaults to 7 with no rewrite, 0 removes the whole reminder, and non-default values only swap the number", () => {
-	// Template contract: the translated staffing-*.md all say `7+ direct reports`.
-	const enEmpty = "- **High difficulty**: multi-round rework / cross-module coordination / 7+ direct reports) use `hire`.";
-	const enExisting = "- **Dept setup**: When 7+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear, directly use `hire`.";
-
-	// 1) Default 7 (or unconfigured): byte-for-byte unchanged.
-	expect(applyDirectSpanThreshold(enEmpty)).toBe(enEmpty);
-	expect(applyDirectSpanThreshold(enEmpty, 7)).toBe(enEmpty);
-
-	// 2) Set to 0 to disable: the whole reminder sentence is removed, with no half sentence left.
-	const zeroEmpty = applyDirectSpanThreshold(enEmpty, 0);
-	const zeroExisting = applyDirectSpanThreshold(enExisting, 0);
-	expect(!zeroEmpty.includes("direct reports") && zeroEmpty.includes("cross-module coordination)"), `threshold 0 should only remove the reminder: ${zeroEmpty}`).toBeTruthy();
-	expect(
-		!zeroExisting.includes("7+ direct reports") && zeroExisting.includes("When multiple independent function lines appear, "),
-		`threshold 0 should only remove the reminder and keep the rest of the sentence intact: ${zeroExisting}`,
-	).toBeTruthy();
-	expect(
-		!zeroEmpty.includes("At or") && !zeroExisting.includes("At or"),
-		`threshold 0 must not leave the broken half-sentence "At or": ${zeroEmpty} | ${zeroExisting}`,
-	).toBeTruthy();
-	expect(!/ or ,/g.test(zeroEmpty) && !/ or ,/g.test(zeroExisting), `threshold 0 must not leave " or ,": ${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
-	expect(!/\/\s*\)/.test(zeroEmpty) && !/ or\b.*call for/.test(zeroExisting), `threshold 0 must not leave a half sentence: ${zeroEmpty} | ${zeroExisting}`).toBeTruthy();
-
-	// Regression: applied to both real templates, turning it off at 0 leaves the syntax complete and no default threshold behind.
-	const zeroRealEmpty = applyDirectSpanThreshold(STAFFING_EMPTY_PROMPT, 0);
-	const zeroRealExisting = applyDirectSpanThreshold(STAFFING_EXISTING_TEMPLATE, 0);
-	for (const out of [zeroEmpty, zeroExisting, zeroRealEmpty, zeroRealExisting]) {
-		expect(!out.includes("7+ direct reports"), `threshold 0 must not leave the default threshold: ${out}`).toBeTruthy();
-		expect(!out.includes("At or") && !/ or ,/.test(out), `threshold 0 must not leave broken English: ${out}`).toBeTruthy();
+it("staffing checks the projected span before hiring and groups independent reviews by function", () => {
+	for (const template of [STAFFING_EMPTY_PROMPT, STAFFING_EXISTING_TEMPLATE]) {
+		expect(template).toContain("9+ direct reports");
+		expect(template).toContain("Before hiring");
+		expect(applyDirectSpanThreshold(template, 9)).toBe(template);
+		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("9+ direct reports", "4+ direct reports"));
+		const off = applyDirectSpanThreshold(template, 0);
+		expect(off).not.toContain("9+ direct reports");
+		expect(off).not.toContain("Before hiring");
+		expect(off).toContain("standing departments");
 	}
-	expect(zeroRealExisting.includes("When multiple independent function lines appear, ")).toBeTruthy();
-
-	// 3) Non-default threshold: only the number is replaced and the remaining wording stays put.
-	const fourEmpty = applyDirectSpanThreshold(enEmpty, 4);
-	const fourExisting = applyDirectSpanThreshold(enExisting, 4.9);
-	expect(fourEmpty.includes("cross-module coordination / 4+ direct reports) use `hire`."), `threshold 4 should only swap the number: ${fourEmpty}`).toBeTruthy();
-	expect(
-		fourExisting.includes("When 4+ direct reports exist, a large-scale multi-round refactor is planned, or multiple independent function lines appear"),
-		`threshold 4.9 should floor to 4: ${fourExisting}`,
-	).toBeTruthy();
-	expect(!fourEmpty.includes("7+") && !fourExisting.includes("7+"), "the default threshold literal must not remain after replacement").toBeTruthy();
+	expect(BOSS_PROMPT).toContain("independent reviewers");
+	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
+		expect(prompt).not.toContain("Flat-first");
+		expect(prompt).toContain("Before dispatch");
+	}
 });
 
 it("prompts & tools: audits go to reviewers and explorers stay capped at one per department or tier", () => {
