@@ -1701,7 +1701,6 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/worktree-a-class-english.test.ts",
 		"test/workflow/_worktree-fixture.ts",
 		"test/workflow/worktree-branch-cleanup.test.ts",
-		"test/workflow/worktree-git-probe-failures.test.ts",
 		"test/workflow/worktree-create-isolate-merge.test.ts",
 		"test/workflow/worktree-dept-index-loss.test.ts",
 		"test/workflow/worktree-dept-settle-policy.test.ts",
