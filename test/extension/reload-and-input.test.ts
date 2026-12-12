@@ -436,6 +436,103 @@ it("P1 regression: the English \"continue\" trigger resumes paused work exactly 
 	}
 });
 
+// README: with a member selected every sentence goes straight to that person, while natural-language resume belongs to the boss focus.
+it("P1 regression: while a focusable member owns the input box, a bare \"continue\" is delivered to that member and never triggers the boss resume branch", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-focus-continue-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Blair", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		// A resumable talk-only record for w2: `isPaused` stays false while `hasPausedTasks()` is true, the exact shape that used to steal the focused input.
+		const writeResumable = (): void => {
+			writeFileSync(
+				pauseStateFile(paths),
+				JSON.stringify({ version: 1, paused: false, reason: "talk-only", tasks: [], talkMembers: ["w2"], updatedAt: Date.now() }),
+			);
+		};
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-focus-continue",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+
+		writeResumable();
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		const delivered: string[] = [];
+		(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
+			delivered.push(text);
+			return { taskId: "t-focus" };
+		};
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w1");
+		expect(rt.focus, "setup: w1 should own the input box").toBe("w1");
+		expect(
+			!rt.isPaused && rt.hasPausedTasks() && rt.canTakeUserInput(),
+			"setup: a talk-only resumable record exists while the focused member can still take input",
+		).toBe(true);
+
+		for (const text of ["继续", "continue"]) {
+			// Rewritten before each case: delivery must not be what clears it, and the file must survive the whole loop.
+			writeResumable();
+			const result = (await hookOf(handlers, "input")({ source: "interactive", text }, ctx)) as { action?: string } | undefined;
+			await new Promise((r) => setTimeout(r, 0));
+			expect(result?.action, `a focused member owns ${JSON.stringify(text)}: ${JSON.stringify(result)}`).toBe("handled");
+			expect(delivered.includes(text), `the line must reach the focused member instead of the boss resume branch: ${JSON.stringify(delivered)}`).toBe(true);
+			expect(rt.focus, `focus must stay on w1 after ${JSON.stringify(text)}`).toBe("w1");
+			expect(!rt.isPaused, "the input must not enter the boss resume branch").toBe(true);
+			expect(existsSync(pauseStateFile(paths)), "w2's resumable record must stay untouched").toBe(true);
+		}
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("P1 regression: under the real shutdown(new)→start sequence an undelivered old-session receipt returns to the original session only (never the new one)", async () => {
 	const { default: install } = __load4;
 	const { StewardRuntime } = runtimeModule;

@@ -1707,7 +1707,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		// Receipts and reports come from the extension and go straight to the boss, avoiding triggering recovery or being forwarded to the focused member.
 		if (event.source !== "interactive" && event.source !== "rpc") return;
-		if (event.text.trim() === "继续" || event.text.trim().toLowerCase() === "continue") {
+		// README "Talking to a member directly": while a focused member can take work, every sentence (including a bare "continue") is ordinary talk to that member;
+		// the natural-language resume trigger belongs to the boss focus, otherwise resume would silently reset the focus and wake an unrelated paused task.
+		const focusedMemberOwnsInput =
+			event.source === "interactive" &&
+			Boolean(ui?.inMode) &&
+			Boolean(runtime?.focus) &&
+			Boolean(runtime?.canTakeUserInput());
+		if (!focusedMemberOwnsInput && (event.text.trim() === "继续" || event.text.trim().toLowerCase() === "continue")) {
 			const sessionId = savedSessionId(ctx);
 			const teamName = resolveSessionTeam(ctx.cwd);
 			const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, teamName);
