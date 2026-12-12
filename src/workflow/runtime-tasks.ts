@@ -2357,9 +2357,6 @@ export class TaskController {
 				abortedFinishedTurn = true;
 				await this.host.pool.abort(target).catch(() => {});
 			}
-			// The abort is waited on (up to 5 seconds) even for an early `done` close: the aborted turn settles its own usage bucket after the abort lands,
-			// and settling the ticket before that write would book its metrics as an empty ("done", 0, 0) bucket while `settledByFinish` then blocks the
-			// turn's later backfill, permanently truncating the member's usage.
 			if (taskPromise) {
 				await Promise.race([
 					taskPromise.catch(() => {}),
