@@ -8,6 +8,7 @@
  */
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
@@ -141,7 +142,15 @@ const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
 /** Common pass-through wrapper commands (they do not change the command that is actually executed). */
 // `exec` is a pure passthrough too: POSIX `exec [-cl] [-a name] [command [arg...]]` merely replaces the current shell process with the command,
 // so `git stash pop`/`pnpm install` after it still really runs; missing it means handing out a one-line bypass like `exec git stash pop`.
-const TRANSPARENT_WRAPPERS = new Set(["env", "command", "builtin", "time", "nice", "nohup", "timeout", "exec"]);
+const TRANSPARENT_WRAPPERS = new Set([
+	"env", "command", "builtin", "time", "nice", "nohup", "timeout", "exec",
+	// Privilege and I/O wrappers run their argument as the real command (`sudo git stash`, `ionice -c 3 git stash`).
+	"sudo", "doas", "ionice", "stdbuf",
+	// `xargs … git stash` runs one git per input line, so it hands over exactly the command it is given.
+	"xargs",
+	// `watch [options] git stash` re-runs the command on a timer.
+	"watch",
+]);
 
 /**
  * Short/long options of passthrough wrapper commands that consume the next standalone argument.
@@ -160,7 +169,51 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 	timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
 	// `exec -a name` consumes the next argument as argv[0]; `-c`/`-l`/`--` only toggle behavior and consume nothing.
 	exec: new Set(["-a"]),
+	// `sudo -u user git stash`, `sudo -H git stash`: only the options below consume a separate value word.
+	sudo: new Set(["-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-h", "--host", "-U", "--other-user", "-D", "--chdir", "-r", "--role", "-t", "--type", "-T", "--command-timeout"]),
+	doas: new Set(["-u", "-C"]),
+	ionice: new Set(["-c", "--class", "-n", "--classdata", "-t", "--ignore", "-p", "--pid", "-P", "--process"]),
+	stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+	// xargs reads its command from the tail; every option below takes a value, so the command head is not mistaken for one.
+	xargs: new Set([
+		"-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L", "--max-lines",
+		"-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
+	]),
+	watch: new Set(["-n", "--interval"]),
 };
+
+/**
+ * Passive heads: commands that only read, filter or print their arguments and never run another program from them.
+ *
+ * R1 (`scanLauncherWordStarts`) treats every head outside this set (and outside guarded/shell heads) as a possible
+ * launcher, so this list is the single knob that trades false positives against fail-closed coverage: `rg git stash`,
+ * `grep 'git stash'`, `echo git stash` stay allowed because the head cannot execute them, while an unlisted program
+ * (`flock`, `setsid`, `chrt`, `taskset`, `script`, or anything a future tool installs) is assumed to maybe run its argv.
+ */
+/**
+ * Script operands that are stdin rather than a file: `bash /dev/stdin <<< 'git stash'` and `printf … | sh /dev/fd/0` run a
+ * payload the guard cannot see, exactly like a shell with no operand at all.
+ */
+const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
+
+/**
+ * Short-option cluster that hands a shell its payload (`-c`, and combined forms such as `-lc`/`-cl`): the next word is a command
+ * line, not an operand. Long options (`--noprofile`) never match because of the leading dash.
+ */
+const SHELL_COMMAND_FLAG = /^-[a-zA-Z]*c[a-zA-Z]*$/;
+
+/** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`); the value is not a script. */
+const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt"]);
+
+const PASSIVE_HEADS = new Set([	"echo", "printf", "cat", "head", "tail", "wc", "rg", "grep", "diff", "ls", "stat", "du", "df", "sort",
+	"uniq", "jq", "pwd", "file", "which", "type", "tree", "sed", "rev", "cut", "tr", "tee", "xxd", "od", "nl",
+	"basename", "dirname", "realpath", "readlink", "column", "date", "cal", "tac", "join", "paste", "fold", "fmt",
+	"comm", "cmp", "md5sum", "sha1sum", "sha256sum", "wc.exe", "more", "less", "zless", "bzcat", "zcat",
+	// Names-only commands: their operands are paths/labels, never a program to run (`mkdir -p git stash` creates two
+	// directories; without this they would look like a launcher handing `git stash` over).
+	"mkdir", "touch", "rm", "rmdir", "cp", "mv", "chmod", "chown", "chgrp", "test", "[", "cd", "pushd", "popd",
+	"sleep", "true", "false", "mktemp", "mkfifo", "install", "rsync", "unset", "export", "ln",
+]);
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell", "powershell.exe"]);
 
@@ -267,6 +320,18 @@ const YARN_MUTATE_SUBCOMMANDS = new Set([
 const BUN_BINARIES = new Set(["bun", "bun.exe"]);
 const BUN_OPTS_WITH_VALUE = new Set(["--cwd", "-c", "--config"]);
 const BUN_MUTATE_SUBCOMMANDS = new Set(["install", "i", "add", "a", "remove", "rm", "update", "link", "unlink"]);
+
+const BUNX_BINARIES = new Set(["bunx", "bunx.exe", "bunx.cmd"]);
+
+/** Launchers that download and run a package binary (`npx -y pnpm`, `pnpx`) and the manager names they can reach. */
+const NPX_LIKE_BINARIES = new Set(["npx", "npx.exe", "npx.cmd", "npx.cjs", "pnpx", "pnpx.exe", "pnpx.cmd", "pnpx.cjs"]);
+const COREPACK_BINARIES = new Set(["corepack", "corepack.exe", "corepack.cmd", "corepack.cjs"]);
+const PACKAGE_MANAGER_NAMES = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);
+/** Launcher options that consume the following token (`npx -p pkg <bin>`, `npm exec --package pkg <bin>`). */
+const LAUNCHER_OPTS_WITH_VALUE = new Set(["-p", "--package", "--prefix", "-c", "--call"]);
+/** `<manager> <sub> <binary>` forms that forward to another binary instead of running the manager itself (`pnpm dlx tsc`). */
+const LAUNCH_SUBCOMMANDS = new Set(["dlx", "exec", "x"]);
+const COREPACK_OPTS_WITH_VALUE = new Set(["--cache", "--install-directory", "--bin"]);
 
 const LN_BINARIES = new Set(["ln", "ln.exe"]);
 const LN_OPTS_WITH_VALUE = new Set(["-t", "--target-directory", "-S", "--suffix"]);
@@ -531,17 +596,25 @@ function variableReferenceEnd(text: string, start: number): number {
 }
 
 /** Split one command segment into words by shell quoting and escaping (stripping the outer quotes, merging adjacent fragments). */
-function tokenizeSegment(segment: string): string[][] {
-	const tokens: string[] = [];
-	const folded: string[] = [];
+/** One shell word: its folded text, plus whether an unexpanded `$var`/`$(…)`/backtick was dropped while folding it. */
+interface ShellWord {
+	text: string;
+	expanded: boolean;
+}
+
+function tokenizeSegment(segment: string): ShellWord[][] {
+	const words: ShellWord[] = [];
+	const folded: ShellWord[] = [];
 	let cur = "";
 	let hasToken = false;
 	let unquotedExpansion = false;
 	let quote = 0;
 
 	const finishWord = () => {
-		if (hasToken || unquotedExpansion) tokens.push(cur);
-		if (hasToken) folded.push(cur);
+		// `expanded` marks a word whose literal text is shorter than what the shell would run: `alias.z=$(echo stash)` folds to
+		// `alias.z=` and would otherwise look like an empty (harmless) value, so the alias parser must treat it as unknown.
+		if (hasToken || unquotedExpansion) words.push({ text: cur, expanded: unquotedExpansion });
+		if (hasToken) folded.push({ text: cur, expanded: false });
 		cur = "";
 		hasToken = false;
 		unquotedExpansion = false;
@@ -560,6 +633,7 @@ function tokenizeSegment(segment: string): string[][] {
 			if (ch === "$") {
 				const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 				if (end >= 0) {
+					unquotedExpansion = true;
 					i = end;
 					continue;
 				}
@@ -640,7 +714,7 @@ function tokenizeSegment(segment: string): string[][] {
 	}
 	finishWord();
 	// An unquoted expansion can disappear altogether, shifting the next word into an option's value slot.
-	return tokens.length === folded.length ? [tokens] : [tokens, folded];
+	return words.length === folded.length ? [words] : [words, folded];
 }
 
 /** Env options that consume the following token as their value (so the value must not be mistaken for the command head). */
@@ -718,55 +792,391 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 	return idx;
 }
 
+/**
+ * Collect the environment assignments placed before the command head (`FOO=1 git …`, `env FOO=1 git …`).
+ * The guard itself only sees its own environment, so a command can redirect git's config discovery
+ * (`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e … git e`, `env GIT_CONFIG_GLOBAL=… git q`) without
+ * the guard noticing unless the prefix is parsed here.
+ */
+function commandPrefixEnv(tokens: string[]): Map<string, string> | undefined {
+	const env = new Map<string, string>();
+	let idx = 0;
+	while (idx < tokens.length) {
+		const tok = tokens[idx]!;
+		const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok ?? "");
+		if (assign) {
+			env.set(assign[1]!, assign[2]!);
+			idx++;
+			continue;
+		}
+		if (!tok || tok === "!" || tok === "if" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
+			idx++;
+			continue;
+		}
+		const base = commandBasename(tok);
+		if (!TRANSPARENT_WRAPPERS.has(base)) break;
+		idx++;
+		while (idx < tokens.length) {
+			const opt = tokens[idx]!;
+			if (opt === "--") {
+				idx++;
+				break;
+			}
+			if (!opt || opt.startsWith("-")) {
+				idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
+				continue;
+			}
+			const inner = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(opt);
+			if (base === "env" && inner) {
+				env.set(inner[1]!, inner[2]!);
+				idx++;
+				continue;
+			}
+			if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(opt)) {
+				idx++;
+				continue;
+			}
+			break;
+		}
+	}
+	return env.size > 0 ? env : undefined;
+}
+
+/** Merge a wrapper's environment override into the outer prefix environment (inner assignments win). */
+function mergePrefixEnv(
+	outer: Map<string, string> | undefined,
+	inner: Map<string, string> | undefined,
+): Map<string, string> | undefined {
+	if (!inner) return outer;
+	if (!outer) return inner;
+	return new Map([...outer, ...inner]);
+}
+
 function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } | undefined {
 	const idx = commandHeadIndex(tokens, false);
 	if (idx >= tokens.length) return undefined;
 	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1) };
 }
 
+/**
+ * `bash<f` / `bash<<<'git stash'` glue the redirection operator onto the head word, so the tokenizer hands over one blob and
+ * neither the shell branch nor the redirect scan ever sees an operator. Split the glue back apart when the prefix is a real
+ * command head (a quoted `a<b` argument keeps its single word).
+ */
+function splitRedirectGlue(words: ShellWord[]): ShellWord[] {
+	const out: ShellWord[] = [];
+	for (const word of words) {
+		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(word.text);
+		if (!glue?.[1] || !glue[2] || !isKnownCommandHead(glue[1])) {
+			out.push(word);
+			continue;
+		}
+		out.push({ text: glue[1], expanded: word.expanded });
+		out.push({ text: glue[2], expanded: false });
+		if (glue[3]) out.push({ text: glue[3], expanded: word.expanded });
+	}
+	return out;
+}
+
+/** Sentinel cwd: a `cd` target the guard cannot statically resolve (shell expansion), so alias sources are unknown. */
+const CWD_UNKNOWN = "\u0000unknown-cwd";
+
 function inspectShellCommand(
 	command: string,
 	depth: number,
-	matcher: (cmd: string, rest: string[]) => boolean,
+	matcher: (
+		cmd: string,
+		rest: string[],
+		env: Map<string, string> | undefined,
+		cwd: string | undefined,
+		raw?: readonly ShellWord[],
+	) => boolean,
+	baseCwd?: string,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
-	for (const tokens of segments.flatMap(tokenizeSegment)) {
+	let cwd = baseCwd;
+	for (const rawWords of segments.flatMap(tokenizeSegment)) {
+		const words = splitRedirectGlue(rawWords);
+		const tokens = words.map((word) => word.text);
 		if (tokens.length === 0) continue;
+		// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
+		if (xargsStdinUnknown(tokens)) return true;
 		// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
 		// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
 		const headIdx = commandHeadIndex(tokens, true);
 		if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 			const splitPayload = envSplitStringPayload(tokens, headIdx);
-			if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher)) return true;
+			if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, cwd)) return true;
 		}
 		const unwrapped = unwrapCommandTokens(tokens);
 		if (!unwrapped) continue;
 		const { cmd, rest } = unwrapped;
+		// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
+		const raw = words.slice(words.length - rest.length);
+
+		// A leading `cd <dir>` moves the rest of the command: alias lookup has to follow it (`cd B && git q`).
+		if (cmd === "cd" || cmd === "pushd") {
+			const target = rest.find((arg) => arg && !arg.startsWith("-"));
+			cwd =
+				target === undefined || /[$`*?]/.test(target) || target === "~" || target.startsWith("~")
+					? CWD_UNKNOWN
+					: resolve(cwd ?? process.cwd(), target);
+			continue;
+		}
 		// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 		if (SHELL_BINARIES.has(cmd) && depth < 4) {
+			let sawCommandFlag = false;
 			for (let i = 0; i < rest.length - 1; i++) {
 				const flag = rest[i]!;
-				if (/^-[a-zA-Z]*c$/.test(flag) || flag.toLowerCase() === "-command") {
-					if (inspectShellCommand(rest[i + 1]!, depth + 1, matcher)) return true;
+				// `-c` and combined short options (`bash -cl 'git stash'`, `sh -lc '…'`): the payload follows the flag cluster.
+				if (SHELL_COMMAND_FLAG.test(flag) || flag.toLowerCase() === "-command") {
+					sawCommandFlag = true;
+					const payload = rest[i + 1]!;
+					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
+					// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
+					const payloadWord = raw?.[i + 1];
+					if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
+					if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
 				}
+			}
+			// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
+			// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
+			// device (`bash /dev/stdin <<< …`, `sh /dev/fd/0`) is the same as no operand at all.
+			let scriptOperand = false;
+			let redirectTarget = false;
+			let stdinSource = false;
+			for (let i = 0; i < rest.length; i++) {
+				const word = rest[i]!;
+				if (!word) continue;
+				if (redirectTarget) {
+					redirectTarget = false;
+					continue;
+				}
+				if (STDIN_SCRIPT_PATHS.test(word)) {
+					stdinSource = true;
+					continue;
+				}
+				if (/^\d*[<>]/.test(word)) {
+					// `bash < f` / `bash < <(…)`: the redirect target is a stream, not a script operand.
+					stdinSource = true;
+					redirectTarget = /^\d*[<>]+$/.test(word);
+					continue;
+				}
+				// Value-taking shell options (`bash -O extglob < f`, `bash --rcfile r < f`): the value is not a script operand.
+				const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+				if (SHELL_OPTS_WITH_VALUE.has(optionName)) {
+					if (!word.includes("=")) i++;
+					continue;
+				}
+				if (/^[-]/.test(word) || /\s/.test(word)) continue;
+				scriptOperand = true;
+			}
+			// `bash -s` / `printf 'git stash' | sh` / `bash < f` / `bash /dev/stdin`: stdin carries the payload, which is exactly
+			// the text the guard cannot read. A bare `bash` (no pipe, no redirect, no `-s`, no stdin device) inherits the caller's
+			// terminal instead, so it stays readable as "no payload handed over".
+			const pipedIn = /[|<>]/.test(command);
+			if (!sawCommandFlag && !scriptOperand && (stdinSource || pipedIn || rest.includes("-s") || rest.includes("--stdin"))) {
+				return true;
 			}
 			continue;
 		}
-		if (matcher(cmd, rest)) return true;
+		if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw)) return true;
 	}
 	for (const sub of substitutions) {
-		if (inspectShellCommand(sub, depth + 1, matcher)) return true;
+		if (inspectShellCommand(sub, depth + 1, matcher, cwd)) return true;
 	}
 	return false;
 }
 
-function firstPositionalSubcommand(rest: string[], optsWithValue: Set<string>): { sub?: string; flags: string[] } {
+/**
+ * R1: a head the guard knows nothing about may run the command sitting in its argument list
+ * (`flock /tmp/l git stash`, `setsid git stash`, `chrt -f 1 git stash`, `taskset -c 0 git stash`, `script -qc 'git stash' /dev/null`).
+ *
+ * Instead of growing `TRANSPARENT_WRAPPERS` one program at a time (each new launcher on the system is a new bypass), every head
+ * that is neither guarded nor passive is treated as a possible launcher: each word start of its arguments is re-tested as a
+ * command, and an argument that looks like shell text (a quoted word with whitespace in it, `script -qc 'git stash'`) is parsed
+ * recursively with the normal shell rules. The precise wrapper table above stays as a fast path for known programs.
+ *
+ * Out of scope (documented, not a boundary): L2, a command assembled inside a string at run time — `awk 'BEGIN{system("…")}'`,
+ * `python -c …`, `find -exec`, `make`, `package.json` scripts, `ssh host '…'` fed by variables. No static word analysis can
+ * see those, so merge-time invariants (a saved main-worktree snapshot and a stash-count check) are the real backstop.
+ */
+function scanLauncherWordStarts(
+	cmd: string,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	cwd: string | undefined,
+	depth: number,
+	detect: (cmd: string, rest: string[], raw?: readonly ShellWord[]) => boolean,
+): boolean {
+	// A quoted payload handed to a launcher as a shell command (`npx -c 'git stash'`) is text, not a command word.
+	const asShellCommand = (text: string): boolean =>
+		depth < 4 && inspectShellCommand(text, depth + 1, (_c, r, _e, _w, rr) => detect(_c, r, rr), cwd);
+	const launcherPayload = launcherShellPayload(cmd, rest);
+	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
+	// Everything after `--` is the command line the launcher runs (`npm exec -- git stash`), tokens included.
+	const trailing = launcherTrailingTokens(cmd, rest);
+	if (trailing && trailing.length > 0) {
+		if (detect(commandBasename(trailing[0]!), trailing.slice(1))) return true;
+		if (asShellCommand(trailing.join(" "))) return true;
+	}
+	if (isKnownCommandHead(cmd)) return false;
+	// `watch 'git stash'` folds the quoted command into the head itself, so the head can be a whole command line.
+	if (/\s/.test(cmd) && asShellCommand(cmd)) return true;
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		if (!word) continue;
+		if (detect(commandBasename(word), rest.slice(i + 1), raw?.slice(i))) return true;
+		// A separate word carrying whitespace was quoted (`setsid 'git stash'`, `script -qc 'git stash' /dev/null`).
+		if (/\s/.test(word) && asShellCommand(word)) return true;
+	}
+	return false;
+}
+
+/**
+ * `npx -c "…"` / `--call "…"` hands a shell command to the launcher instead of naming a binary, so the payload runs through
+ * a real shell (`npx -c 'git stash'` stashes). Return the payload text so the caller can inspect it as shell input.
+ */
+/** Options table of a package manager, used to find its subcommand (`npm exec …`). */
+function managerOptsOf(cmd: string): ReadonlySet<string> | undefined {
+	if (PNPM_BINARIES.has(cmd)) return PNPM_OPTS_WITH_VALUE;
+	if (NPM_BINARIES.has(cmd)) return NPM_OPTS_WITH_VALUE;
+	if (YARN_BINARIES.has(cmd)) return YARN_OPTS_WITH_VALUE;
+	if (BUN_BINARIES.has(cmd)) return BUN_OPTS_WITH_VALUE;
+	return undefined;
+}
+
+/**
+ * Arguments handed to a launching subcommand (`npm exec`/`dlx`/`x`), or undefined when the command is not launching anything.
+ * (`yarn dlx` runs a package binary, `pnpm exec` runs a local one — both take the rest of the line as the target command.)
+ */
+function launchRestOf(cmd: string, rest: string[]): string[] | undefined {
+	const managerOpts = managerOptsOf(cmd);
+	if (!managerOpts) return undefined;
+	const subIdx = firstPositionalIndex(rest, managerOpts);
+	if (subIdx < 0) return undefined;
+	if (!LAUNCH_SUBCOMMANDS.has(rest[subIdx]!.toLowerCase())) return undefined;
+	return rest.slice(subIdx + 1);
+}
+
+/** Words after `--` in a launcher: `npm exec -- git stash` runs exactly those words. */
+function launcherTrailingTokens(cmd: string, rest: string[]): string[] | undefined {
+	const launchRest = launchRestOf(cmd, rest);
+	if (!launchRest) return undefined;
+	const separator = launchRest.indexOf("--");
+	if (separator < 0) return undefined;
+	const tail = launchRest.slice(separator + 1).filter(Boolean);
+	return tail.length > 0 ? tail : undefined;
+}
+
+function launcherShellPayload(cmd: string, rest: string[]): string | undefined {
+	// `npx -c "…"` / `npx --call "…"`.
+	const candidates = NPX_LIKE_BINARIES.has(cmd) ? rest : launchRestOf(cmd, rest);
+	if (!candidates) return undefined;
+	for (let i = 0; i < candidates.length - 1; i++) {
+		const flag = candidates[i]!;
+		if (flag === "-c" || flag === "--call") return candidates[i + 1];
+	}
+	return undefined;
+}
+
+/** Heads the precise path already analyses (git/managers/launchers), plus shells and passive text tools. */
+function isKnownCommandHead(cmd: string): boolean {
+	return (
+		cmd === "git" ||
+		cmd === "git.exe" ||
+		PASSIVE_HEADS.has(cmd) ||
+		SHELL_BINARIES.has(cmd) ||
+		PNPM_BINARIES.has(cmd) ||
+		NPM_BINARIES.has(cmd) ||
+		YARN_BINARIES.has(cmd) ||
+		BUN_BINARIES.has(cmd) ||
+		NPX_LIKE_BINARIES.has(cmd) ||
+		BUNX_BINARIES.has(cmd) ||
+		COREPACK_BINARIES.has(cmd)
+	);
+}
+
+/**
+ * `xargs` without `-a/--arg-file` reads the words it appends from stdin (`printf stash | xargs git` becomes `git stash`),
+ * so its command line is only known statically up to the inner head. When that head is guarded (`git`, a manager, a shell)
+ * the missing words decide whether a stash/install happens: report it as unknown so the caller fails closed.
+ */
+function xargsStdinUnknown(tokens: string[]): boolean {
+	let idx = 0;
+	let sawXargs = false;
+	while (idx < tokens.length) {
+		const tok = tokens[idx]!;
+		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok) || tok === "!" || tok === "if" || tok === "then" || tok === "do") {
+			idx++;
+			continue;
+		}
+		const base = commandBasename(tok);
+		if (base === "xargs") {
+				sawXargs = true;
+				break;
+			}
+		if (!TRANSPARENT_WRAPPERS.has(base)) return false;
+		idx++;
+		while (idx < tokens.length) {
+			const opt = tokens[idx]!;
+			if (opt === "--") {
+				idx++;
+				break;
+			}
+			if (!opt || opt.startsWith("-")) {
+				idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
+				continue;
+			}
+			break;
+		}
+	}
+	if (!sawXargs) return false;
+	// Walk xargs' own options: `-a FILE`/`--arg-file FILE` supplies the words instead of stdin.
+	let hasArgFile = false;
+	let inner = tokens.length;
+	for (let i = idx + 1; i < tokens.length; i++) {
+		const opt = tokens[i]!;
+		if (opt === "--") {
+			inner = i + 1;
+			break;
+		}
+		if (opt === "-a" || opt === "--arg-file") {
+			hasArgFile = true;
+			i++;
+			continue;
+		}
+		if (opt.startsWith("--arg-file=")) {
+			hasArgFile = true;
+			continue;
+		}
+		if (opt.startsWith("-") && opt.length > 1) {
+			i += WRAPPER_OPTS_WITH_VALUE.xargs?.has(opt) ? 1 : 0;
+			continue;
+		}
+		inner = i;
+		break;
+	}
+	if (hasArgFile) return false;
+	if (inner >= tokens.length) return true; // the command itself may still arrive on stdin
+	const innerBase = commandBasename(tokens[inner]!);
+	// Only a head that could turn those extra words into a guarded act needs the conservative answer; `xargs echo` stays allowed.
+	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase);
+}
+
+function firstPositionalSubcommand(
+	rest: string[],
+	optsWithValue: Set<string>,
+	raw?: readonly ShellWord[],
+): { sub?: string; flags: string[]; unknown?: boolean } {
 	const flags: string[] = [];
 	let i = 0;
 	while (i < rest.length) {
 		const arg = rest[i]!;
 		if (!arg) {
+			// The subcommand slot holds a folded expansion: it may be `add`/`install`, so the caller has to fail closed.
+			if (raw?.[i]?.expanded) return { flags, unknown: true };
 			i++;
 			continue;
 		}
@@ -782,30 +1192,541 @@ function firstPositionalSubcommand(rest: string[], optsWithValue: Set<string>): 
 	return { flags };
 }
 
-function tokensInvokeGitStash(cmd: string, rest: string[]): boolean {
-	if (cmd !== "git" && cmd !== "git.exe") return false;
-	const { sub } = firstPositionalSubcommand(rest, GIT_GLOBAL_OPTS_WITH_VALUE);
-	return sub?.toLowerCase() === "stash";
+/** Longest git alias chain and launcher chain we follow before giving up (a self-referencing alias must not spin). */
+const ALIAS_MAX_HOPS = 8;
+const LAUNCHER_MAX_HOPS = 6;
+
+/**
+ * Git builtin subcommands: builtins always win over `alias.<name>`, so when the alias table cannot be resolved a
+ * builtin name is still safe while any other word may be a hidden stash alias. Keep the plumbing and applied commands
+ * complete, otherwise an unknown config (an injected `GIT_CONFIG_*`, an unreadable global file) blocks ordinary work such
+ * as `git merge-base` or `git ls-tree`.
+ */
+const GIT_BUILTIN_SUBCOMMANDS = new Set([
+	"add", "am", "annotate", "apply", "archive", "bisect", "blame", "branch", "bugreport", "bundle",
+	"cat-file", "check-attr", "check-ignore", "check-ref-format", "checkout", "cherry", "cherry-pick", "citool", "clean", "clone",
+	"column", "commit", "commit-tree", "config", "count-objects", "credential", "describe", "diff", "diff-files",
+	"diff-index", "diff-tree", "difftool", "fast-export", "fast-import", "fetch", "filter-branch", "for-each-ref",
+	"format-patch", "fsck", "gc", "gitk", "grep", "gui", "hash-object", "help", "hook", "http-backend", "index-pack",
+	"init", "instaweb", "interpret-trailers", "log", "ls-files", "ls-remote", "ls-tree", "mailinfo", "mailsplit",
+	"maintenance", "merge", "merge-base", "merge-file", "merge-tree", "mergetool", "mktag", "mktree", "mv", "notes",
+	"pack-objects", "pack-redundant", "pack-refs", "patch-id", "prune", "prune-packed", "pull", "push", "range-diff",
+	"read-tree", "rebase", "receive-pack", "reflog", "remote", "repack", "replace", "request-pull", "rerere", "reset",
+	"restore", "revert", "rev-list", "rev-parse", "rm", "scalar", "send-pack", "shortlog", "show", "show-branch",
+	"show-ref", "sparse-checkout", "stash", "status", "stripspace", "submodule", "switch", "symbolic-ref", "tag",
+	"unpack-objects", "update-index", "update-ref", "update-server-info", "upload-pack", "var", "verify-commit",
+	"verify-pack", "verify-tag", "version", "whatchanged", "worktree", "write-tree",
+	// Compiled-in but rarely typed; they still resolve before an `alias.<name>` of the same spelling.
+	"backfill", "check-mailmap", "checkout-index", "commit-graph", "credential-cache", "credential-store", "daemon",
+	"diagnose", "diff-pairs", "fetch-pack", "fmt-merge-msg", "for-each-repo", "fsck-objects", "get-tar-commit-id",
+	"http-fetch", "http-push", "imap-send", "init-db", "last-modified", "merge-index", "merge-octopus", "merge-one-file",
+	"merge-ours", "merge-recursive", "merge-recursive-ours", "merge-recursive-theirs", "merge-resolve", "merge-subtree",
+	"multi-pack-index", "name-rev", "pickaxe", "quiltimport", "refs", "remote-ext", "remote-fd", "remote-ftp", "remote-ftps",
+	"remote-http", "remote-https", "replay", "repo", "shell", "show-index", "stage", "subtree", "unpack-file", "upload-archive",
+]);
+
+/** Index of the first positional argument, skipping options (and their values, plus an explicit `--` separator). */
+function firstPositionalIndex(rest: string[], optsWithValue: ReadonlySet<string>, raw?: readonly ShellWord[]): number {
+	let i = 0;
+	while (i < rest.length) {
+		const arg = rest[i]!;
+		if (!arg) {
+			// A word folded down to nothing may still expand into the command the shell runs (or vanish and shift the next
+			// word into this slot), so it is reported as the positional instead of being skipped.
+			if (raw?.[i]?.expanded) return i;
+			i++;
+			continue;
+		}
+		if (arg === "--") return i + 1 < rest.length ? i + 1 : -1;
+		if (!arg.startsWith("-") || arg === "-") return i;
+		i += optsWithValue.has(arg) ? 2 : 1;
+	}
+	return -1;
 }
 
-function tokensInvokePkgInstall(cmd: string, rest: string[]): boolean {
-	if (PNPM_BINARIES.has(cmd)) {
-		const { sub } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE);
+/**
+ * Environment variables that redirect which repository/config `git` actually reads (or which binary `git` runs). The guard
+ * cannot mirror those sources, so any non-builtin subcommand becomes a possible hidden alias.
+ */
+const GIT_SCOPE_ENV_KEYS = new Set([
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE",
+	"GIT_COMMON_DIR",
+	"GIT_CONFIG_PARAMETERS",
+	"PATH",
+]);
+
+/** Upper bound on injected `GIT_CONFIG_COUNT` entries a command may carry before the guard stops trusting the injection. */
+const MAX_INJECTED_CONFIG_ENTRIES = 16;
+
+/** A config value the guard can follow only when it is plain text: `$`, backticks and backslashes may expand or re-quote. */
+function isLiteralConfigValue(value: string): boolean {
+	return !/[$`\\]/.test(value);
+}
+
+/**
+ * Parse the shell-quoted `GIT_CONFIG_PARAMETERS` encoding (`'alias.e'='stash' ') into config pairs; `false` when the encoding
+ * carries anything the guard cannot read (escaped quotes, unbalanced quoting), which makes every unseen alias possible.
+ */
+function collectConfigParameters(raw: string, values: Map<string, string>, unresolvedAliases: Set<string>): boolean {
+	const pattern = /(?:'[^']*'|[^\s=]+)=(?:'[^']*'|[^\s]+)/g;
+	let rest = raw;
+	const unquote = (token: string) => (token.startsWith("'") && token.endsWith("'") ? token.slice(1, -1) : token);
+	for (const match of raw.matchAll(pattern)) {
+		const pair = match[0];
+		rest = rest.replace(pair, "");
+		const eq = pair.indexOf("=");
+		const key = unquote(pair.slice(0, eq)).trim().toLowerCase();
+		const value = unquote(pair.slice(eq + 1));
+		if (key.startsWith("alias.") && !isLiteralConfigValue(value)) unresolvedAliases.add(key);
+		else values.set(key, value);
+	}
+	return rest.replace(/\s+/g, "") === "";
+}
+
+/**
+ * Merge the config pairs injected through the command prefix (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`,
+ * plus `GIT_CONFIG_PARAMETERS`). `configUnknown` reports a prefix git would resolve in ways the guard cannot mirror, so any
+ * unseen alias stays possible.
+ */
+function collectInjectedConfig(
+	env: Map<string, string> | undefined,
+	values: Map<string, string>,
+	unresolvedAliases: Set<string>,
+): { configUnknown: boolean } {
+	if (!env) return { configUnknown: false };
+	let configUnknown = false;
+	const count = env.get("GIT_CONFIG_COUNT")?.trim();
+	if (count !== undefined) {
+		if (!/^\d+$/.test(count)) configUnknown = true;
+		else if (Number(count) > MAX_INJECTED_CONFIG_ENTRIES) configUnknown = true;
+		else {
+			for (let i = 0; i < Number(count); i++) {
+				const key = env.get(`GIT_CONFIG_KEY_${i}`);
+				const value = env.get(`GIT_CONFIG_VALUE_${i}`);
+				if (key === undefined || value === undefined) {
+					configUnknown = true;
+					continue;
+				}
+				const normalized = key.trim().toLowerCase();
+				if (normalized.startsWith("alias.") && !isLiteralConfigValue(value)) unresolvedAliases.add(normalized);
+				else values.set(normalized, value);
+			}
+		}
+	}
+	const parameters = env.get("GIT_CONFIG_PARAMETERS");
+	if (parameters !== undefined && !collectConfigParameters(parameters, values, unresolvedAliases)) configUnknown = true;
+	// A redirected system/global config can define aliases the guard never reads: fail closed instead of guessing.
+	if (env.has("GIT_CONFIG_GLOBAL") || env.has("GIT_CONFIG_SYSTEM")) configUnknown = true;
+	// `GIT_DIR`/`GIT_WORK_TREE`/`GIT_CONFIG_PARAMETERS`/`PATH` move the repository, the config source or the binary itself.
+	for (const key of GIT_SCOPE_ENV_KEYS) {
+		if (env.has(key)) {
+			configUnknown = true;
+			break;
+		}
+	}
+	return { configUnknown };
+}
+
+/** Alias/config context inherited across a `!`-alias recursion (git keeps the outer `-c` overrides for the inner command). */
+interface InheritedGitConfig {
+	readonly values: ReadonlyMap<string, string>;
+	readonly unresolvedAliases: ReadonlySet<string>;
+	readonly configUnknown: boolean;
+}
+
+/** Collect the `-c key=value` / `--config-env key=ENV_VAR` overrides that precede the git subcommand. */
+function gitConfigOverrides(
+	rest: string[],
+	env?: Map<string, string>,
+	raw?: readonly ShellWord[],
+	inherited?: InheritedGitConfig,
+): { values: Map<string, string>; unresolvedAliases: Set<string>; configUnknown: boolean } {
+	const values = new Map<string, string>();
+	const unresolvedAliases = new Set<string>();
+	let configUnknown = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg || arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") break;
+		const configEnv = arg === "--config-env" || arg.startsWith("--config-env=");
+		const inline = configEnv ? /^--config-env=(.+)$/.exec(arg)?.[1] : undefined;
+		const pair = arg === "-c" || arg === "--config-env" ? rest[i + 1] : inline;
+		if (pair !== undefined && pair !== arg) {
+			// A word the tokenizer had to fold (`git -c "alias.z=$(echo stash)" z`) is only a prefix in the text it returns.
+			const pairIdx = inline === undefined ? i + 1 : i;
+			const marked = raw?.[i]?.expanded === true || (pair !== arg && raw?.[pairIdx]?.expanded === true);
+			const eq = pair.indexOf("=");
+			if (eq > 0) {
+				const key = pair.slice(0, eq).trim().toLowerCase();
+				const rawValue = pair.slice(eq + 1);
+				// `--config-env` names an environment variable instead of carrying the value: resolve it when we can.
+				const resolved = configEnv ? (env?.get(rawValue.trim()) ?? process.env[rawValue.trim()]) : rawValue;
+				// An empty value has no legitimate use for `alias.*`/`config.*`, and a value the shell may still expand is unknown.
+				if (
+					key.startsWith("alias.") &&
+					(resolved === undefined || marked || resolved.trim() === "" || !isLiteralConfigValue(resolved))
+				) {
+					unresolvedAliases.add(key);
+				} else if ((key.startsWith("alias.") || key.startsWith("config.")) && (marked || resolved === undefined || resolved.trim() === "")) {
+					configUnknown = true;
+				} else if (marked) {
+					configUnknown = true;
+				} else {
+					values.set(key, resolved ?? rawValue);
+				}
+			} else if (marked) {
+				// `git -c "$KEY=v"`-style: the key itself came from an expansion the guard cannot read.
+				configUnknown = true;
+			}
+		}
+		if (arg === "-c" || arg === "--config-env") {
+			i++;
+			continue;
+		}
+		if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i++;
+	}
+	const injected = collectInjectedConfig(env, values, unresolvedAliases);
+	const own = { values, unresolvedAliases, configUnknown: injected.configUnknown || configUnknown };
+	if (!inherited) return own;
+	// The outer invocation's `-c` values stay in force inside a `!` alias, so an inner `git x` resolves `alias.x` from them
+	// even though its own argument list never repeats the outer `-c`. The inner (later) override wins, as in git.
+	return {
+		values: new Map([...inherited.values, ...own.values]),
+		unresolvedAliases: new Set([...inherited.unresolvedAliases, ...own.unresolvedAliases]),
+		configUnknown: own.configUnknown || inherited.configUnknown,
+	};
+}
+
+/** Strip a `#`/`;` comment that is not inside a double-quoted git config value. */
+function stripGitConfigComment(line: string): string {
+	let quoted = false;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i]!;
+		if (ch === "\\" && quoted) {
+			i++;
+			continue;
+		}
+		if (ch === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (!quoted && (ch === "#" || ch === ";")) return line.slice(0, i);
+	}
+	return line;
+}
+
+/** Decode the value part of one git config entry (`"!git stash"` → `!git stash`). */
+function decodeGitConfigValue(raw: string): string {
+	const trimmed = raw.trim();
+	if (!(trimmed.startsWith('"') && trimmed.endsWith('"')) || trimmed.length < 2) return trimmed;
+	return trimmed
+		.slice(1, -1)
+		.replace(/\\(\"|\\|n|t)/g, (_match, esc: string) => (esc === "n" ? "\n" : esc === "t" ? "\t" : esc));
+}
+
+/** Merge the `alias.*` entries of one git config file (higher-precedence files are read later and overwrite). */
+function collectGitAliases(text: string, into: Map<string, string>): void {
+	let section = "";
+	let pending = "";
+	for (const rawLine of text.split(/\r?\n/)) {
+		const line = pending + rawLine;
+		const continued = line.trimEnd().endsWith("\\") && !line.trimEnd().endsWith("\\\\");
+		pending = continued ? line.trimEnd().slice(0, -1) : "";
+		if (continued) continue;
+		const trimmed = stripGitConfigComment(line).trim();
+		if (!trimmed) continue;
+		const header = /^[\s\t]*\[\s*([A-Za-z0-9.\-]+)/.exec(trimmed);
+		if (header) {
+			section = header[1]!.toLowerCase();
+			continue;
+		}
+		if (section !== "alias") continue;
+		const eq = trimmed.indexOf("=");
+		if (eq <= 0) continue;
+		into.set(trimmed.slice(0, eq).trim().toLowerCase(), decodeGitConfigValue(trimmed.slice(eq + 1)));
+	}
+}
+
+/** Paths of the git config chain (system < global < local < worktree), lowest precedence first. */
+function gitConfigPaths(cwd: string | undefined, env?: Map<string, string>): string[] {
+	// Config discovery honours the environment the *command* runs with (prefix assignments), not just the guard's own.
+	const get = (name: string) => env?.get(name) ?? process.env[name];
+	const paths: string[] = [];
+	if (!get("GIT_CONFIG_NOSYSTEM")) paths.push(get("GIT_CONFIG_SYSTEM") ?? "/etc/gitconfig");
+	const global = get("GIT_CONFIG_GLOBAL");
+	if (global) paths.push(global);
+	else {
+		const xdg = get("XDG_CONFIG_HOME") ? join(get("XDG_CONFIG_HOME")!, "git", "config") : undefined;
+		if (xdg) paths.push(xdg);
+		paths.push(join(homedir(), ".config", "git", "config"), join(homedir(), ".gitconfig"));
+	}
+	if (!cwd?.trim() || cwd === CWD_UNKNOWN) return paths;
+	const root = findNearestGitRoot(cwd);
+	if (!root) return paths;
+	paths.push(join(root, ".git", "config"));
+	try {
+		// A linked worktree keeps a `.git` pointer file; the shared aliases live in the main repository's git dir.
+		const pointer = readFileSync(join(root, ".git"), "utf8");
+		const line = pointer.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith("gitdir:"));
+		if (line) {
+			const raw = line.slice(line.indexOf(":") + 1).trim();
+			const absGitDir = (isAbsolute(raw) ? raw : resolve(root, raw)).replace(/\\/g, "/").replace(/\/+$/, "");
+			const mainGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir)?.[1];
+			if (mainGitDir) paths.push(join(mainGitDir, ".git", "config"));
+			paths.push(join(absGitDir, "config"));
+		}
+	} catch {
+		// An unreadable `.git` pointer just drops the worktree-level config from the chain.
+	}
+	return paths;
+}
+
+/** The repository `-C <dir>` / `--git-dir <dir>` options point git at, plus any explicit git-dir config files. */
+function gitAliasScope(
+	rest: string[],
+	stop: number,
+	cwd: string | undefined,
+): { cwd: string | undefined; files: string[] } {
+	let base = cwd;
+	const files: string[] = [];
+	const baseDir = () => (base === CWD_UNKNOWN ? undefined : (base ?? process.cwd()));
+	for (let i = 0; i < stop; i++) {
+		const arg = rest[i]!;
+		const cd = arg === "-C" ? rest[(i += 1)] : arg.startsWith("-C") && arg.length > 2 ? arg.slice(2) : undefined;
+		if (cd !== undefined && cd !== "") {
+			base = base === CWD_UNKNOWN ? CWD_UNKNOWN : resolve(baseDir()!, cd);
+			continue;
+		}
+		const gitDir =
+			arg === "--git-dir" ? rest[(i += 1)] : arg.startsWith("--git-dir=") ? arg.slice("--git-dir=".length) : undefined;
+		if (gitDir !== undefined && gitDir !== "") {
+			const dir = baseDir();
+			if (dir === undefined) continue;
+			files.push(join(resolve(dir, gitDir), "config"));
+		}
+	}
+	return { cwd: base, files };
+}
+
+/** Resolve `alias.<name>` from the `-c` overrides first, then from the git config chain (system/global/local/worktree). */
+function gitAliasLookup(
+	name: string,
+	scope: { cwd: string | undefined; files: string[] },
+	overrides: { values: Map<string, string>; unresolvedAliases: Set<string>; configUnknown: boolean },
+	env?: Map<string, string>,
+): { value: string } | { unknown: true } | undefined {
+	const key = `alias.${name.toLowerCase()}`;
+	const override = overrides.values.get(key);
+	if (override !== undefined) return { value: override };
+	// An alias supplied through `--config-env` with an unset variable cannot be resolved statically: treat it as a possible stash alias.
+	if (overrides.unresolvedAliases.has(key)) return { unknown: true };
+	const aliases = new Map<string, string>();
+	for (const path of [...gitConfigPaths(scope.cwd, env), ...scope.files]) {
+		try {
+			collectGitAliases(readFileSync(path, "utf8"), aliases);
+		} catch {
+			// Missing or unreadable config files simply contribute no aliases.
+		}
+	}
+	const configured = aliases.get(name.toLowerCase());
+	if (configured !== undefined) return { value: configured };
+	// A `cd` target or config source the guard cannot mirror may still define this alias: fail closed instead of guessing.
+	return overrides.configUnknown || scope.cwd === CWD_UNKNOWN ? { unknown: true } : undefined;
+}
+
+/** Script binaries whose script can execute another shell command (`sed 'e git stash' f`, `printf … | sed e`). */
+const SED_SCRIPT_BINARIES = new Set(["sed", "gsed", "ed", "ex", "red"]);
+
+/** A sed script command that hands its text to the shell: a standalone `e` command (optionally with an address). */
+const SED_EXEC_COMMAND = /^[ \t]*(?:(?:[0-9]+|\\$)(?:,(?:[0-9]+|\\$))?)?[ \t]*e(?:[ \t]|;|$)/;
+
+/** One sed script word split on command separators; any segment that is an `e` command executes shell text. */
+function sedScriptRunsCommandText(script: string): boolean {
+	for (const part of script.split(/[;\n]/)) {
+		if (SED_EXEC_COMMAND.test(part)) return true;
+	}
+	return false;
+}
+
+/**
+ * `sed`/`ed` scripts can run shell commands: `sed 'e git stash' f` executes `git stash` once per input line, and `printf …
+ * | sed e` hands every line to the shell. `ed`/`ex`/`red` read their whole script from stdin, and `sed -f script` reads a file
+ * the guard cannot see, so all of those are treated as dynamic text the same way a stdin-fed shell is.
+ */
+function tokensRunDynamicScript(cmd: string, rest: string[]): boolean {
+	if (!SED_SCRIPT_BINARIES.has(cmd)) return false;
+	if (cmd !== "sed" && cmd !== "gsed") return true;
+	let sawExpression = false;
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		if (!word) continue;
+		if (word === "-f" || word === "--file" || (word.startsWith("-f") && word.length > 2)) return true;
+		if (word === "-e" || word === "--expression") {
+			// `;`/`\n` inside one word are sed command separators; the tokenizer keeps the script as a single word.
+			const script = rest[i + 1];
+			i++;
+			if (script && sedScriptRunsCommandText(script)) return true;
+			sawExpression = true;
+			continue;
+		}
+		if (word.startsWith("-e") && word.length > 2) {
+			if (sedScriptRunsCommandText(word.slice(2))) return true;
+			sawExpression = true;
+			continue;
+		}
+		if (word.startsWith("-")) continue; // -i, -n, -E, -r …
+		// The first positional operand is the script itself unless `-e`/`-f` already supplied one.
+		if (!sawExpression && sedScriptRunsCommandText(word)) return true;
+		return false;
+	}
+	return false;
+}
+
+function tokensInvokeGitStash(
+	cmd: string,
+	rest: string[],
+	cwd?: string,
+	hops = 0,
+	env?: Map<string, string>,
+	raw?: readonly ShellWord[],
+	inherited?: InheritedGitConfig,
+): boolean {
+	if (cmd !== "git" && cmd !== "git.exe") return false;
+	const idx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	if (idx < 0) return false;
+	const sub = rest[idx]!;
+	// `git $(echo stash)` / `git $SUB`: the subcommand word was folded from an expansion, so it can only be read as unknown.
+	if (!sub || raw?.[idx]?.expanded === true) return true;
+	if (sub === "stash") return true;
+	// A builtin always wins over `alias.<name>` (`git -c alias.log=stash log` still runs the builtin `log`), so an alias
+	// configured under a builtin name never executes and must not block ordinary work.
+	// The builtin test is case-sensitive on purpose: git dispatches the typed spelling, and `LOG` is not the builtin `log`,
+	// so `git -c alias.LOG=stash LOG` really stashes (config keys are case-insensitive, which is why the alias lookup below
+	// still lowercases the name).
+	if (GIT_BUILTIN_SUBCOMMANDS.has(sub)) return false;
+	if (hops >= ALIAS_MAX_HOPS || sub.includes("/")) return false;
+	const overrides = gitConfigOverrides(rest, env, raw, inherited);
+	const alias = gitAliasLookup(sub, gitAliasScope(rest, idx, cwd), overrides, env);
+	if (alias === undefined) return false;
+	// A `--config-env` alias whose variable is unset, or a config source the guard cannot mirror, cannot be resolved: stay
+	// conservative and treat every non-builtin subcommand as a possible stash alias (builtins always win over aliases in git).
+	if ("unknown" in alias) return !GIT_BUILTIN_SUBCOMMANDS.has(sub);
+	const trailing = rest.slice(idx + 1);
+	// `-c` overrides stay in force for the rest of the invocation, so the expanded chain needs the leading option tokens again.
+	const globalOpts = rest.slice(0, idx);
+	const value = alias.value.trim();
+	if (!value) return false;
+	// The effective alias table travels into the expansion: an inner `git x` sees the outer `-c`/`--config-env` values
+	// exactly as the real child process does, so a nested `!` alias cannot hide a stash behind a missing context.
+	const nested: InheritedGitConfig = {
+		values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+		unresolvedAliases: overrides.unresolvedAliases,
+		configUnknown: overrides.configUnknown,
+	};
+	// `!command` aliases run through the shell (`alias.x=!git stash`); plain aliases are git command lines (`alias.x=stash -m`).
+	if (value.startsWith("!")) {
+		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
+		return inspectShellCommand(payload, 1, (inner, innerRest, innerEnv, innerCwd, innerRaw) =>
+			tokensInvokeGitStash(
+				inner,
+				innerRest,
+				innerCwd ?? cwd,
+				hops + 1,
+				mergePrefixEnv(env, innerEnv),
+				innerRaw,
+				nested,
+			),
+		);
+	}
+	// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion
+	// (`git -c 'alias.x=stash # c' x` → "fatal: subcommand wasn't specified"), so no stash happens.
+	if (stripGitConfigComment(value) !== value) return false;
+	const expanded = tokenizeSegment(value)[0] ?? [];
+	const words = expanded.map((word) => word.text);
+	const head = words[0];
+	if (!head) return false;
+	return tokensInvokeGitStash("git", [...globalOpts, head, ...words.slice(1), ...trailing], cwd, hops + 1, env, undefined, nested);
+}
+
+/** Canonical binary name: path prefix, version suffix (`pnpm@9`) and script extension (`.cjs`) removed. */
+function canonicalPackageBinary(token: string): string {
+	return commandBasename(token)
+		.replace(/@[^/]*$/, "")
+		.replace(/\.(?:exe|cmd|cjs|mjs|js|bat|ps1)$/i, "");
+}
+
+/** Resolve a launcher (`npx`, `pnpx`, `bunx`, `corepack`, `<manager> dlx/exec`) to the binary it actually runs. */
+function resolveLauncherTarget(
+	cmd: string,
+	rest: string[],
+	raw?: readonly ShellWord[],
+): { cmd: string; rest: string[] } | "unknown" | undefined {
+	if (NPX_LIKE_BINARIES.has(cmd) || BUNX_BINARIES.has(cmd)) {
+		const idx = firstPositionalIndex(rest, LAUNCHER_OPTS_WITH_VALUE, raw);
+		if (idx < 0) return undefined;
+		// `npx $(echo pnpm) install`: the launched binary is only known at run time, so it may well be a package manager.
+		if (raw?.[idx]?.expanded) return "unknown";
+		return { cmd: canonicalPackageBinary(rest[idx]!), rest: rest.slice(idx + 1) };
+	}
+	if (COREPACK_BINARIES.has(cmd)) {
+		const idx = firstPositionalIndex(rest, COREPACK_OPTS_WITH_VALUE, raw);
+		if (idx < 0) return undefined;
+		if (raw?.[idx]?.expanded) return "unknown";
+		const name = canonicalPackageBinary(rest[idx]!);
+		// `corepack enable` / `corepack use pnpm@9` only manage shims; only `corepack pnpm …` forwards to a manager.
+		return PACKAGE_MANAGER_NAMES.has(name) ? { cmd: name, rest: rest.slice(idx + 1) } : undefined;
+	}
+	const manager = canonicalPackageBinary(cmd);
+	const opts = manager === "pnpm" || manager === "pn" ? PNPM_OPTS_WITH_VALUE : manager === "npm" ? NPM_OPTS_WITH_VALUE : manager === "yarn" ? YARN_OPTS_WITH_VALUE : manager === "bun" ? BUN_OPTS_WITH_VALUE : undefined;
+	if (!opts) return undefined;
+	const subIdx = firstPositionalIndex(rest, opts, raw);
+	if (subIdx < 0) return undefined;
+	if (raw?.[subIdx]?.expanded) return "unknown";
+	const sub = rest[subIdx]!.toLowerCase();
+	// `npm x` is the documented alias of `npm exec`; pnpm/yarn/bun only carry dlx/exec.
+	if (!LAUNCH_SUBCOMMANDS.has(sub) || (sub === "x" && manager !== "npm" && manager !== "bun" && manager !== "pnpm")) return undefined;
+	const launchRest = rest.slice(subIdx + 1);
+	const launchRaw = raw?.slice(subIdx + 1);
+	const idx = firstPositionalIndex(launchRest, LAUNCHER_OPTS_WITH_VALUE, launchRaw);
+	if (idx < 0) return undefined;
+	if (launchRaw?.[idx]?.expanded) return "unknown";
+	return { cmd: canonicalPackageBinary(launchRest[idx]!), rest: launchRest.slice(idx + 1) };
+}
+
+function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: readonly ShellWord[]): boolean {
+	if (hops < LAUNCHER_MAX_HOPS) {
+		const launched = resolveLauncherTarget(cmd, rest, raw);
+		// An expansion-built launcher target or manager subcommand cannot be resolved: treat it as a possible `install`.
+		if (launched === "unknown") return true;
+		if (launched) return tokensInvokePkgInstall(launched.cmd, launched.rest, hops + 1);
+	}
+	const bin = canonicalPackageBinary(cmd);
+	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
 		return Boolean(sub && PNPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}
-	if (NPM_BINARIES.has(cmd)) {
-		const { sub } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE);
+	if (NPM_BINARIES.has(cmd) || NPM_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
 		return Boolean(sub && NPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}
-	if (YARN_BINARIES.has(cmd)) {
-		const { sub, flags } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE);
+	if (YARN_BINARIES.has(cmd) || YARN_BINARIES.has(bin)) {
+		const { sub, flags, unknown } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
 		if (sub) return YARN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase());
 		// A bare `yarn` (without `--version`/`-v`/`--help`/`-h`) is equivalent to `yarn install`.
 		const infoFlag = flags.some((flag) => flag === "--version" || flag === "-v" || flag === "-V" || flag === "--help" || flag === "-h");
 		return !infoFlag;
 	}
-	if (BUN_BINARIES.has(cmd)) {
-		const { sub } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE);
+	if (BUN_BINARIES.has(cmd) || BUN_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
 		return Boolean(sub && BUN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}
 	return false;
@@ -886,22 +1807,48 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
 	return srcs.some((src) => isNodeModulesPath(src));
 }
 
-/** Check whether a shell command invokes `git stash` (without false positives on comments, plain quoted text or other git subcommands). */
-export function containsGitStashCommand(command: string, depth = 0): boolean {
+/**
+ * Check whether a shell command invokes `git stash` (without false positives on comments, plain quoted text or other git
+ * subcommands). A command position built by an expansion (`git $(echo stash)`, `SUB=stash; git $SUB`) fails closed: the
+ * shell may fold it into the real word or drop it and shift the next word into that slot.
+ */
+export function containsGitStashCommand(command: string, depth = 0, cwd?: string): boolean {
 	if (!command || depth > 4) return false;
 	// No cheap substring gate here: the shell can split the subcommand across adjacent quoted/escaped fragments
 	// (`git 'st'ash`, `git "st"ash`, `git st\ash`), which a plain /\bstash\b/ pre-check misses. The tokenizer below
 	// merges those fragments before the matcher runs and still rejects quoting that keeps `stash` as one unrelated token
 	// (e.g. `echo 'git stash'`, `rg "git stash"`, `# git stash`).
-	return inspectShellCommand(command, depth, tokensInvokeGitStash);
+	// `cwd` lets the matcher resolve `alias.*` entries from the repository's own git config (`git config alias.q stash` then `git q`).
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, env, cwd, raw) => {
+			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
+			if (tokensRunDynamicScript(cmd, rest)) return true;
+			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, (inner, innerRest, innerRaw) =>
+				tokensInvokeGitStash(inner, innerRest, cwd, 0, env, innerRaw),
+			);
+		},
+		cwd,
+	);
 }
 
-/** Check whether a shell command installs or rewrites dependencies through a package manager (allowing `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). */
+/**
+ * Check whether a shell command installs or rewrites dependencies through a package manager (allowing
+ * `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). Launchers (`npx`, `bunx`, `corepack`, `<manager> dlx|exec`) are
+ * followed to their target binary, and an expansion-built command position fails closed for the same reason as `git`.
+ */
 export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
 	// before the tokenizer (which merges those fragments) gets a chance to run.
-	return inspectShellCommand(command, depth, tokensInvokePkgInstall);
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw) => {
+		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
+		if (tokensRunDynamicScript(cmd, rest)) return true;
+		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>
+			tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
+		);
+	});
 }
 
 /** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
@@ -1036,7 +1983,9 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
  *   and direct rewrites of the root main directory by a `manager` who has not yet entered the department worktree in a git repo;
  * - `bash` / `powershell`：
  *   - hard-block whole-directory symlinks of `node_modules` / `.pnpm` in any member session (including `/tmp`-pointing whole-directory links, to prevent reverse rewrites of the main repo's `.pnpm`);
- *   - hard-block `git stash` and package-manager install/dependency-rewriting commands inside an isolation worktree (or when a command explicitly points at a steward worktree).
+ *   - hard-block `git stash` (including spellings through git aliases: `git -c alias.x=stash x` or a configured `git config alias.q stash` + `git q`) and
+ *     package-manager install/dependency-rewriting commands inside an isolation worktree (or when a command explicitly points at a steward worktree), resolving
+ *     launchers such as `npx`/`pnpx`/`corepack`/`yarn dlx` to the binary they actually run.
  */
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -1079,7 +2028,7 @@ export function checkWorktreeToolCall(
 	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
-	if (containsGitStashCommand(command)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
+	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
 	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
 	return undefined;
 }
