@@ -495,6 +495,36 @@ function canonicalDir(dir: string): string {
 	}
 }
 
+/**
+ * Explain why a worktree's repository/branch identity cannot be confirmed.
+ *
+ * A failed `repoRoot`/`symbolic-ref` probe must not be reported as "the branch does not match": that wording hides a probe failure
+ * and pushes the user toward manual branch surgery. Only a successfully read branch that truly differs keeps the mismatch wording.
+ */
+function worktreeIdentityIssue(path: string, expectedBranch?: string): { reason: string; reasonZh: string } | undefined {
+	const actualRepo = repoRoot(path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(path)) {
+		return {
+			reason: `cannot verify the worktree's Git repository (the probe failed, or it is not a repository/same repository): ${path}`,
+			reasonZh: `无法确认工作树的 Git 仓库（探测失败，或不是仓库/同一仓库）：${path}`,
+		};
+	}
+	const actualBranch = currentBranch(path);
+	if (!actualBranch) {
+		return {
+			reason: `cannot verify the actual branch of the worktree (the Git probe failed): ${path}${expectedBranch ? ` (expected ${expectedBranch})` : ""}`,
+			reasonZh: `无法确认工作树实际分支（Git 探测失败）：${path}${expectedBranch ? `（预期 ${expectedBranch}）` : ""}`,
+		};
+	}
+	if (expectedBranch && actualBranch !== expectedBranch) {
+		return {
+			reason: `the actual branch of the worktree does not match the record: ${path} (expected ${expectedBranch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${path}（预期 ${expectedBranch}）`,
+		};
+	}
+	return undefined;
+}
+
 type RootSnapshot = {
 	/** canonical path of the repository toplevel; undefined outside a git repo. */
 	root?: string;
@@ -1783,14 +1813,8 @@ export function mergeWorktree(
 		});
 		return { ok: false, reason: reason.en, reasonZh: reason.zh };
 	}
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
-		return {
-			ok: false,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
-	}
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+	if (identityIssue) return { ok: false, ...identityIssue };
 	// --no-ff drags in the branch history even if the state file was deleted later.
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) {
@@ -1979,15 +2003,8 @@ export function syncWorktree(
 			conflicting: innerPending.conflicting,
 		};
 	}
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || currentBranch(record.path) !== record.branch) {
-		return {
-			ok: false,
-			fromBranch,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
-	}
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+	if (identityIssue) return { ok: false, fromBranch, ...identityIssue };
 	const fromProbe = probeRef(record.root, `refs/heads/${fromBranch}`);
 	if (fromProbe !== "present") {
 		return {
@@ -2327,18 +2344,9 @@ export function removeWorktree(
 	// and a bare comparison would report a normal worktree as "actual branch differs from the record" and refuse deletion. Same criterion as mergeWorktree/dropWorktree.
 	// Take realpath first (resolvable only while the directory still exists); it is still needed afterwards to derive the task index file.
 	const canonicalPath = canonicalDir(record.path);
-	const actualRepo = repoRoot(record.path);
-	if (
-		!force &&
-		record.branch &&
-		existsSync(record.path) &&
-		(!actualRepo || canonicalDir(actualRepo) !== canonicalPath || currentBranch(record.path) !== record.branch)
-	) {
-		return {
-			ok: false,
-			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}）`,
-		};
+	if (!force && record.branch && existsSync(record.path)) {
+		const identityIssue = worktreeIdentityIssue(record.path, record.branch);
+		if (identityIssue) return { ok: false, ...identityIssue };
 	}
 	if (existsSync(record.path)) {
 		const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
@@ -2639,12 +2647,12 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 
 	// As above: repoRoot(record.path) and record.path must be compared after normalization, otherwise symlink/case/separator differences are misjudged as a mismatch,
 	// and an isolated directory still holding deliverables is treated as a "never cleanable" leftover (inspect yields valid: true).
-	const actualRepo = repoRoot(record.path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path) || (record.branch && currentBranch(record.path) !== record.branch)) {
+	const identityIssue = worktreeIdentityIssue(record.path, record.branch || undefined);
+	if (identityIssue) {
 		return {
 			valid: true,
-			reason: "the directory branch does not match the record; check it manually before clean-up",
-			reasonZh: "目录分支与记录不符，请人工核对后处理",
+			reason: identityIssue.reason,
+			reasonZh: identityIssue.reasonZh,
 			exists: true,
 			dirty: false,
 			aheadCommits: 0,

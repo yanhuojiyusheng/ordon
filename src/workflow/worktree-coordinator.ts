@@ -23,7 +23,6 @@ import {
 	needsIsolation,
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
-	pruneStaleWorktreeArtifacts,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
@@ -1347,7 +1346,16 @@ export class WorktreeCoordinator {
 				failedZh.push(`${record.taskId}：${res.messageZh ?? res.message}`);
 			}
 		}
-		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
+		const artifacts = options.force ? pruneStaleWorktreeArtifactsDetailed(this.cwd, this.paths.teamName) : undefined;
+		const pruned = artifacts?.removed ?? 0;
+		if (artifacts) {
+			for (const failure of artifacts.probeFailures) {
+				const subject = failure.subject ? `${failure.subject}: ` : "worktree artifacts: ";
+				const subjectZh = failure.subject ? `${failure.subject}：` : "工作树产物：";
+				failed.push(`${subject}${failure.detail}`);
+				failedZh.push(`${subjectZh}${failure.detailZh ?? failure.detail}`);
+			}
+		}
 		if (options.force) {
 			pruneStaleWorktreeLocks(this.cwd, {
 				activeTaskIds: new Set(readTasks(this.paths).map((task) => task.taskId)),
@@ -1406,7 +1414,16 @@ export class WorktreeCoordinator {
 				failedZh.push(`${record.taskId}：${res.messageZh ?? res.message}`);
 			}
 		}
-		const pruned = options.force ? pruneStaleWorktreeArtifacts(this.cwd, this.paths.teamName) : 0;
+		const artifacts = options.force ? pruneStaleWorktreeArtifactsDetailed(this.cwd, this.paths.teamName) : undefined;
+		const pruned = artifacts?.removed ?? 0;
+		if (artifacts) {
+			for (const failure of artifacts.probeFailures) {
+				const subject = failure.subject ? `${failure.subject}: ` : "worktree artifacts: ";
+				const subjectZh = failure.subject ? `${failure.subject}：` : "工作树产物：";
+				failed.push(`${subject}${failure.detail}`);
+				failedZh.push(`${subjectZh}${failure.detailZh ?? failure.detail}`);
+			}
+		}
 		if (options.force) {
 			pruneStaleWorktreeLocks(this.cwd, {
 				activeTaskIds: new Set(readTasks(this.paths).map((task) => task.taskId)),

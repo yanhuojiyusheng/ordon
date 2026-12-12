@@ -167,3 +167,47 @@ it("worktree: the root finish_task wrap-up keeps a dirty worktree and its index 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("worktree: force discard reports an unverifiable orphan index as ok:false instead of a successful cleanup", async () => {
+	const dir = freshRepo("wt-discard-git-unavailable");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = stewardPaths(dir);
+	const indexDir = join(paths.root, "worktree-index");
+	mkdirSync(indexDir, { recursive: true });
+	const orphanIndex = join(indexDir, "t-orphan-probe.json");
+	writeFileSync(orphanIndex, "not valid json\n");
+	const previousPath = process.env.PATH;
+	process.env.PATH = join(dir, ".empty-path");
+	mkdirSync(process.env.PATH, { recursive: true });
+	try {
+		const dropped = runtime.discardAllWorktrees({ force: true });
+		expect(dropped.ok, "force cleanup must not claim success when the Git probe failed").toBe(false);
+		expect(dropped.failed.join("\n")).toContain("cannot verify the Git state");
+		expect((dropped.failedZh ?? []).join("\n")).toContain("已保守保留全部工作树产物");
+		expect(existsSync(orphanIndex), "the unverifiable index must be kept").toBeTruthy();
+	} finally {
+		process.env.PATH = previousPath;
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: a failed repo probe reports 'cannot verify', not a misleading branch mismatch", async () => {
+	const dir = freshRepo("wt-probe-wording");
+	const record = wt.createWorktree({ root: dir, taskId: "t-probe-wording", owner: "w1" });
+	const previousPath = process.env.PATH;
+	process.env.PATH = join(dir, ".empty-path");
+	mkdirSync(process.env.PATH, { recursive: true });
+	try {
+		const validity = wt.inspectWorktreeValidity(record);
+		expect(validity.reason, `a repo probe failure must be reported as unverifiable: ${JSON.stringify(validity)}`).toContain("cannot verify");
+		expect(validity.reason, "a repo probe failure must not be blamed on a branch mismatch").not.toContain("does not match");
+		expect(validity.reasonZh).toContain("无法确认");
+		const removal = wt.removeWorktree(record);
+		expect(removal.reason, `removeWorktree must also report the probe failure: ${JSON.stringify(removal)}`).toContain("cannot verify");
+		expect(removal.reason, "removeWorktree must not blame a branch mismatch").not.toContain("does not match");
+	} finally {
+		process.env.PATH = previousPath;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -57,7 +57,7 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
 }
 import type { StewardRuntime } from "../workflow/runtime.js";
 import { readTasks } from "../workflow/task-journal.js";
-import { loadWorktrees, pruneStaleWorktreeArtifacts, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
+import { loadWorktrees, pruneStaleWorktreeArtifactsDetailed, pruneStaleWorktreeLocks, pruneTeamOrphanBranches, removeWorktree, resolveMergeTarget } from "../workflow/worktree.js";
 import type { StewardCommandDeps } from "./steward.js";
 
 /** Command-layer copy: one variant per current UI language; the zh side keeps its existing Chinese verbatim and en is the default. */
@@ -1062,7 +1062,19 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 					return;
 				}
 			}
-			pruneStaleWorktreeArtifacts(ctx.cwd, teamName);
+			const artifacts = pruneStaleWorktreeArtifactsDetailed(ctx.cwd, teamName);
+			if (artifacts.probeFailures.length > 0) {
+				const details = artifacts.probeFailures.map((failure) => tr(lang, failure.detail, failure.detailZh ?? failure.detail)).join("\n");
+				notify(ctx,
+					tr(
+						lang,
+						`Cleanup failed: could not verify ${artifacts.probeFailures.length} worktree artifact item(s); the team state was not cleared:\n${details}`,
+						`清理失败：有 ${artifacts.probeFailures.length} 项工作树产物无法确认，团队状态未清空：\n${details}`,
+					),
+					"error",
+				);
+				return;
+			}
 			pruneStaleWorktreeLocks(ctx.cwd, { teamName });
 			if (records.length > 0) {
 				droppedNote = tr(lang, ` (including ${records.length} isolated worktree(s))`, `（含 ${records.length} 项隔离目录）`);
@@ -1352,7 +1364,19 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 						return;
 					}
 				}
-				pruneStaleWorktreeArtifacts(ctx.cwd, target);
+				const pruned = pruneStaleWorktreeArtifactsDetailed(ctx.cwd, target);
+				if (pruned.probeFailures.length > 0) {
+					const details = pruned.probeFailures.map((failure) => tr(lang, failure.detail, failure.detailZh ?? failure.detail)).join("\n");
+					notify(ctx,
+						tr(
+							lang,
+							`Failed to delete the team: could not verify ${pruned.probeFailures.length} worktree artifact item(s); the team state was not deleted:\n${details}`,
+							`删除团队失败：有 ${pruned.probeFailures.length} 项工作树产物无法确认，团队状态未删除：\n${details}`,
+						),
+						"error",
+					);
+					return;
+				}
 				pruneStaleWorktreeLocks(ctx.cwd, { teamName: target });
 			}
 			deleteTeamState(ctx.cwd, target);
