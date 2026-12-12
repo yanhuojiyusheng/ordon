@@ -831,5 +831,5 @@ it("session files: an out-of-root recorded path falls back to canonical with a v
 	persisted.members.w1!.sessionFile = "sessions/w1.jsonl";
 	writeFileSync(paths.team, JSON.stringify(persisted));
 	const legacy = loadTeam(paths);
-	expect(legacy.members.w1!.sessionFile, "a legacy in-root path must still load").toBe("sessions/w1.jsonl");
+	expect(legacy.members.w1!.sessionFile, "a legacy in-root relative path must still load, now anchored at the team root").toBe(join(paths.sessions, "w1.jsonl"));
 });

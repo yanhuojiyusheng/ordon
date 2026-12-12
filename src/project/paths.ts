@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { replaceFileAtomic } from "./atomic-file.js";
@@ -581,13 +581,80 @@ export function legacySessionOwned(owners: SessionOwners, name: string, generati
 	return !stemTaken(owners, name, legacySessionStem(name, generation), strict);
 }
 
-/** Whether a recorded session path resolves inside the team's `sessions` root (absolute or root-relative values are accepted). */
+/** Whether a resolved session path is strictly inside a directory (equal to the directory itself is not inside). */
+function strictlyWithin(root: string, candidate: string): boolean {
+	if (candidate === root) return false;
+	const rel = relative(root, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Resolve the nearest existing ancestor; undefined when the chain cannot be inspected or an existing component is unresolvable (e.g. a dangling symlink). */
+function realPathOfExistingAncestor(candidate: string): string | undefined {
+	let probe = candidate;
+	while (true) {
+		try {
+			return realpathSync(probe);
+		} catch (error) {
+			if ((error as { code?: string }).code !== "ENOENT") return undefined;
+			// An existing component whose target is missing is a dangling symlink: do not climb past it, because the
+			// eventual target may appear outside the sessions root.
+			try {
+				lstatSync(probe);
+				return undefined;
+			} catch (lstatError) {
+				if ((lstatError as { code?: string }).code !== "ENOENT") return undefined;
+			}
+			const parent = dirname(probe);
+			if (parent === probe) return undefined;
+			probe = parent;
+		}
+	}
+}
+
+/**
+ * Whether a recorded session path resolves inside the team's `sessions` root (absolute or root-relative values are accepted).
+ *
+ * The check is lexical first: `resolve()` anchors a relative value at the team root but does not follow symlinks, so
+ * `..` escapes are rejected even when the target does not exist. When the path exists, `realpath()` compares the
+ * resolved target against the real sessions root, so a symlink (or a symlinked parent) cannot point outside the
+ * sessions storage. A missing path is accepted only after the nearest existing ancestor passes the same realpath
+ * check, and every existing component on the way is inspected: a dangling symlink (or any component that cannot be
+ * resolved) rejects the path instead of climbing past it and accepting a target that may appear later. A missing
+ * sessions root is accepted only when its own ancestor chain contains no dangling/unresolvable component.
+ *
+ * `memberSessionFile()` returns the normalized absolute spelling for relative input; the recorded relative string is
+ * never passed through as-is (relative to the process cwd it would point at the wrong directory).
+ */
 function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boolean {
 	const sessionsRoot = resolve(paths.sessions);
 	const candidate = resolve(paths.root, recorded);
-	if (candidate === sessionsRoot) return false;
-	const rel = relative(sessionsRoot, candidate);
-	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+	if (!strictlyWithin(sessionsRoot, candidate)) return false;
+	let sessionsReal: string;
+	try {
+		sessionsReal = realpathSync(sessionsRoot);
+	} catch (error) {
+		// A missing sessions root cannot contain an existing file; accept it only when the root's own ancestor
+		// chain contains no dangling symlink (the eventual target could otherwise appear outside the root).
+		if ((error as { code?: string }).code !== "ENOENT") return false;
+		return realPathOfExistingAncestor(sessionsRoot) !== undefined;
+	}
+	let leafExists = false;
+	try {
+		lstatSync(candidate);
+		leafExists = true;
+	} catch (error) {
+		if ((error as { code?: string }).code !== "ENOENT") return false;
+	}
+	if (!leafExists) {
+		const ancestor = realPathOfExistingAncestor(candidate);
+		return ancestor !== undefined && (ancestor === sessionsReal || strictlyWithin(sessionsReal, ancestor));
+	}
+	try {
+		const candidateReal = realpathSync(candidate);
+		return candidateReal !== sessionsReal && strictlyWithin(sessionsReal, candidateReal);
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -633,7 +700,7 @@ export function memberSessionFile(
 		return canonical;
 	}
 	// Already in the per-directory layout: use it as-is, never roll back.
-	if (recorded && recorded !== legacy) return recorded;
+	if (recorded && recorded !== legacy) return resolve(paths.root, recorded);
 	if (!legacySessionOwned(owners, name, generation, recorded === undefined)) return canonical;
 	// On-disk evidence 1: this member itself registered this legacy path in the roster.
 	if (recorded === legacy) return legacy;
