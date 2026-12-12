@@ -952,11 +952,15 @@ export function isWorktreeOutOfBoundsWritePath(
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
-	const mainRoot = (repoRoot ? canonicalExistingPath(repoRoot) : resolveWorktreeMainRoot(cwd))
-		?.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
+	// `repoRoot` can be narrower than the git repository (a monorepo sub-package root), so the containment root is the union of
+	// the root inferred from the `.git` pointer and the project root: a path inside either of them leaves the worktree.
+	const rawRoots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined];
+	const roots = rawRoots
+		.filter((root): root is string => Boolean(root && root.trim()))
+		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""))
+		.filter((root, index, all) => all.indexOf(root) === index);
+	const mainRoot = roots.find((root) => abs === root || abs.startsWith(`${root}/`));
 	if (!mainRoot) return false;
-	if (abs !== mainRoot && !abs.startsWith(`${mainRoot}/`)) return false;
 	const rel = abs.slice(mainRoot.length + 1);
 	// Allow only the team-shared frozen patch archive and the project temp directory (including subpackage startup `<subpkg>/.pi/steward[/teams/<team>]/(patches|tmp)/**`); main-repo sources, sibling packages, state ledgers and other worktrees are all hard-blocked.
 	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
