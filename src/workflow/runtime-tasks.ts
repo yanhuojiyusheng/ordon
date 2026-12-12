@@ -279,6 +279,12 @@ class RowVanished extends Error {
 /** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
 export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
 /**
+ * Verdict of the pre-start ledger credential: `delivered` means the row already carries `report(done)` (the member's own live turn reported
+ * before this round dequeued). The dispatch must not re-run it — the delivered body settles through the delivery path — while a `stale` row
+ * means another front-end settled or reassigned the ticket and this round must not start at all.
+ */
+export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" } | undefined;
+/**
  * Sole prefix of a `getTaskText` receipt when an explicit taskId does not match.
  *
  * The tool entry (`src/tools/boss/get-task.ts`) marks the receipt as failed (`isError`) based on it:
@@ -1597,6 +1603,49 @@ export class TaskController {
 	}
 
 	/**
+	 * The credential a real delivery must hold before the body is handed to the member: a rework keeps its strict ownership gate, a first
+	 * dispatch or crash retry uses `startCredential`, and a recovery re-run (`resume`/`recoverQuiesced`) keeps the old compatibility — its row
+	 * may legitimately be `pending_review` with `reportedDone` (exactly why the rerun is allowed to backfill the report).
+	 */
+	private startRefusal(
+		taskId: string,
+		pending: QueuedTask,
+		states: readonly TaskLifecycleState[],
+		options: { allowReportedDone?: boolean } = {},
+	): StartGate {
+		if (pending.reworkPrompt !== undefined) {
+			const refusal = this.ledgerOwnership(taskId, pending, states);
+			return refusal === undefined ? undefined : { kind: "stale", reason: refusal };
+		}
+		if (pending.resuming === true) return undefined;
+		return this.startCredential(taskId, pending, options.allowReportedDone !== false);
+	}
+
+	/**
+	 * The credential a **first** dispatch (and a crash retry) must hold on the on-disk ledger: the row still exists, still belongs to this member,
+	 * is still dispatchable, and — when the member already delivered `report(done)` — settles that delivery instead of running or dropping it.
+	 * Only those four checks are made on purpose: a full `ownershipOfRow` would refuse a legitimate first run
+	 * (user-direct rows store `assigner: "user"` while `pending.assigner` is undefined) and old ledgers lack `generation`/`run` snapshots.
+	 * Read failures fail closed, exactly like `ledgerOwnership`.
+	 */
+	private startCredential(taskId: string, pending: QueuedTask, allowReportedDone: boolean): StartGate {
+		let row: AssignedTaskRecord | undefined;
+		try {
+			row = readTaskLedger(this.host.paths).get(taskId);
+		} catch (error) {
+			return { kind: "stale", reason: `ledger read failed (${(error as Error).message}); cannot confirm ownership` };
+		}
+		if (!row) return { kind: "stale", reason: "the task is no longer on the ledger (possibly settled by another front-end); this dispatch is stale" };
+		if (row.target !== pending.target) return { kind: "stale", reason: `ownership changed (reassigned to ${row.target})` };
+		// A report on the row is the member's own delivery (`report(done)` from its live turn, possibly before this round dequeued), not a foreign
+		// settlement: the ticket is delivered, so a first dispatch keeps the old compatibility and lets the delivery settle it (the same result the
+		// in-memory `deliveredBeforeStart` path reaches), while a crash retry must not run the turn again at all.
+		if (row.reportedDone === true) return allowReportedDone ? undefined : { kind: "delivered" };
+		if (!(START_STATES as readonly TaskLifecycleState[]).includes(row.state)) return { kind: "stale", reason: `ledger state is ${row.state}; this dispatch is stale` };
+		return undefined;
+	}
+
+	/**
 	 * Authoritative ledger read + ownership decision (**only as the credential for "is it worth acting", never as a write credential**: the real write decision is made
 	 * inside each mutate callback by re-checking `ownershipOfRow` against the row inside the lock; the outside pre-read may expire at any time). Read failures always fail closed.
 	 */
@@ -2237,12 +2286,45 @@ export class TaskController {
 		);
 		const memberState = this.host.tracker.get(target)?.state;
 		const hasNextQueued = Boolean(pendingJob && [...this.host.pending.values()].some((p) => p !== pendingJob && p.target === target));
+		// `outcome === "done"` on a turn that is still executing this ticket and has not reported yet: the close is legitimate (an "early close" backfills the
+		// done metric), but the turn must be stopped in the same settlement — otherwise stage 2 deletes the row and `pending` while the member keeps running
+		// into a vanished ticket. Only a **lone** turn is aborted: a turn shared with concurrent siblings keeps running for them and its later usage keeps
+		// going to them (the existing "settle the main task early" behavior), which is why an unreported concurrent ticket is refused above instead.
+		const liveRunState = memberState === "running" || memberState === "stuck";
+		// The "shared turn" test is **per member**: a concurrent ticket held by another member's turn must never suppress this member's abort —
+		// otherwise the settlement of a lone unreported turn passes the guard untouched (row deleted, turn still running).
+		const sharedTurnByTarget = [...this.host.pending.entries()].some(
+			([id, p]) => id !== cleanId && p.target === target && this.host.concurrentTasks.has(id),
+		);
+		const loneRunningTurn = runningThisTask && liveRunState && !sharedTurnByTarget;
+		const unreportedLiveRun = Boolean(
+			record?.reportedDone !== true &&
+				pendingJob &&
+				!pendingJob.cancellation.signal.aborted &&
+				!pendingJob.settledByFinish &&
+				loneRunningTurn,
+		);
+		// A concurrent ticket riding in a shared turn has delivered nothing yet: closing it would delete its credential while the turn keeps running
+		// for its siblings (that turn cannot be aborted without killing them), so it is refused instead — cancel it once the member reports.
+		const unreportedConcurrent = Boolean(
+			record?.reportedDone !== true &&
+				pendingJob &&
+				!pendingJob.cancellation.signal.aborted &&
+				!pendingJob.settledByFinish &&
+				isConcurrent,
+		);
+		if (outcome === "done" && unreportedConcurrent) {
+			return {
+				ok: false,
+				message: `Cannot mark task ${cleanId} done: ${codename} is still running it in the shared turn and has not reported done yet. Wait for the report (then settle it), or stop it with outcome: "cancelled".`,
+			};
+		}
 		const needsAbort = Boolean(
 			pendingJob &&
 				(outcome === "cancelled" ||
+					(outcome === "done" && unreportedLiveRun) ||
 					(runningThisTask && (memberState === "waiting" || (this.host.isSerialTask(target) && record?.reportedDone === true && hasNextQueued)))),
 		);
-
 		let abortedFinishedTurn = false;
 		// Two-phase termination · stage 1: if a running turn must be aborted (up to 5 seconds of await), it must finish **before** the tasks.json live row is deleted,
 		// so a crash during the await cannot make the ticket vanish from the live ledger and lose the report/history/metrics.
@@ -2265,6 +2347,9 @@ export class TaskController {
 					message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
 				};
 			}
+			// The abort is waited on (up to 5 seconds) even for an early `done` close: the aborted turn settles its own usage bucket after the abort lands,
+			// and settling the ticket before that write would book its metrics as an empty ("done", 0, 0) bucket while `settledByFinish` then blocks the
+			// turn's later backfill, permanently truncating the member's usage.
 			const taskPromise = this.host.taskPromises.get(cleanId);
 			pendingJob.settledByFinish = true;
 			pendingJob.cancellation.abort();
@@ -2272,6 +2357,9 @@ export class TaskController {
 				abortedFinishedTurn = true;
 				await this.host.pool.abort(target).catch(() => {});
 			}
+			// The abort is waited on (up to 5 seconds) even for an early `done` close: the aborted turn settles its own usage bucket after the abort lands,
+			// and settling the ticket before that write would book its metrics as an empty ("done", 0, 0) bucket while `settledByFinish` then blocks the
+			// turn's later backfill, permanently truncating the member's usage.
 			if (taskPromise) {
 				await Promise.race([
 					taskPromise.catch(() => {}),
@@ -4977,10 +5065,10 @@ export class TaskController {
 			// the real write of active moves to after the directory switch completes, so isolated rework does not turn active early while the worktree has not switched yet.
 			// Only the "rework" mode is blocked: `createTask`'s first run, `resume`/`recoverQuiesced` recovery and normal tasks keep the old compatibility
 			// (the rework marker is `reworkPrompt`: rework always carries a body, while first-run and recovery pendings do not).
-			const earlyRefusal = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
-			if (earlyRefusal !== undefined) {
+			const earlyGate = this.startRefusal(taskId, pending, SETTLE_STATES);
+			if (earlyGate?.kind === "stale") {
 				if (!active()) return;
-				this.abandonScheduledRun(taskId, pending, earlyRefusal);
+				this.abandonScheduledRun(taskId, pending, earlyGate.reason);
 				return;
 			}
 			if (isolation.isolation) await this.host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
@@ -5035,10 +5123,10 @@ export class TaskController {
 			// Third place (and the last) authoritative read: one per **real delivery** (here + the retry after the first-round exception).
 			// It is separated from the earlier "pre-read before side effects" by `setMemberDir`/`syncMemberContext`, exactly the execution window Shen Lan reproduced;
 			// only the rework mode is blocked (only a `reworkPrompt` counts as rework), while `createTask`'s first run / `resume` / `recoverQuiesced` keep the old compatibility.
-			const beforeRun = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
-			if (beforeRun) {
+			const beforeRun = this.startRefusal(taskId, pending, START_STATES);
+			if (beforeRun?.kind === "stale") {
 				if (!active()) return;
-				this.abandonScheduledRun(taskId, pending, beforeRun);
+				this.abandonScheduledRun(taskId, pending, beforeRun.reason);
 				return;
 			}
 			if (consumedTimeout && this.lastTimeoutByMember.get(target) === consumedTimeout) {
@@ -5068,15 +5156,19 @@ export class TaskController {
 				retries += 1;
 				this.host.tracker.markDead(target);
 				// A retry is the second real delivery: during the first round's crash another foreground may well have finished/reassigned this ticket, so read once more.
-				const beforeRetry = pending.reworkPrompt !== undefined ? this.ledgerOwnership(taskId, pending, START_STATES) : undefined;
-				if (beforeRetry) {
-					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${beforeRetry}`);
+				const beforeRetry = this.startRefusal(taskId, pending, START_STATES, { allowReportedDone: false });
+				if (beforeRetry !== undefined) {
+					const retryRefusal =
+						beforeRetry.kind === "delivered"
+							? "the task was reported done while the first round was crashing; the report is on the ledger"
+							: beforeRetry.reason;
+					this.host.onWarning(`Task ${taskId} was not re-run in this round: ${retryRefusal}`);
 					// The crashed first round already activated its bucket; the abandoned retry must not leave it behind.
 					this.dropActivatedUsage(taskId, pending);
 					this.releaseQueueSlot(taskId, pending);
 					this.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
 						kind: "cancelled",
-						reason: beforeRetry,
+						reason: retryRefusal,
 					});
 					this.host.onChange();
 					return;
