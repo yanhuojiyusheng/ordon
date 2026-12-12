@@ -921,14 +921,34 @@ export class RackProcess {
 			this.dropping.delete(name);
 			const next = dropping.catch(() => undefined).then(() => {
 				// Detach itself from `spawning` before the recursive call, or it would receive the very promise it is waiting on.
-				this.spawning.delete(name);
+				this.detachSpawn(name, next);
+				// A crash during the drop clears `spawning` synchronously and the crash replay may have already registered a fresh spawn:
+				// attach to that registration instead of launching a second spawn round (the frame would be sent twice and could bind
+				// another `sessionFile`). `next` was just detached, so this can never be a self-wait.
+				const current = this.spawning.get(name);
+				if (current) return current;
 				return this.#spawnNow(name);
 			});
 			this.spawning.set(name, next);
-			void next.finally(() => this.spawning.delete(name));
+			// Bookkeeping only: give the cleanup a rejection handler instead of `void next.finally(...)`, whose derived promise would
+			// otherwise reject as unhandled whenever the spawn fails.
+			void next.then(
+				() => this.detachSpawn(name, next),
+				() => this.detachSpawn(name, next),
+			);
 			return next;
 		}
 		return this.#spawnNow(name);
+	}
+
+	/**
+	 * Unregister a spawn task, but only while it is still the one registered under that name.
+	 *
+	 * An old generation's task settles late (crash replay / `failAll()`); an unconditional delete would then wipe the **new**
+	 * registration, so the next `spawnMember()` finds nothing, sends a duplicate spawn frame and can bind another `sessionFile`.
+	 */
+	private detachSpawn(name: string, task: Promise<void>): void {
+		if (this.spawning.get(name) === task) this.spawning.delete(name);
 	}
 
 	private spawnFrame(
@@ -979,7 +999,7 @@ export class RackProcess {
 				for (const listener of this.recoverListeners) listener(name);
 			})
 			.finally(() => {
-				this.spawning.delete(name);
+				this.detachSpawn(name, task);
 			});
 		this.spawning.set(name, task);
 		return task;
