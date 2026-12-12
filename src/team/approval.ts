@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readFileSync, renameSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, openSync, readFileSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
@@ -117,58 +118,204 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	};
 }
 
-/** Read the approval request (missing or corrupt → undefined). A corrupt file is quarantined beside the original and reported; when no warning sink is supplied the notice still reaches stderr. */
+/**
+ * Read the approval request (missing or corrupt → undefined).
+ *
+ * Every unreadable file is backed up beside the original and reported, and "unreadable" covers both `JSON.parse` failures and a top-level value that
+ * cannot be an approval request at all (an array, a string, a `requests` wrapper whose value is not an object): a structurally invalid file is silently
+ * ignored exactly like a corrupt one, so it is treated the same way instead of sitting there forever as an invisible pending approval.
+ * The original path is never renamed, moved or deleted: a rename would be a non-atomic check-then-act (another process can install a fresh request in
+ * the gap) and could move *that* request into a quarantine file, so only the bytes we actually read are copied out and the original stays in place.
+ */
 export function loadApproval(paths: StewardPaths, warnings?: string[]): HireRequest | undefined {
-	if (!existsSync(paths.approval)) return undefined;
-	let text: string;
-	try {
-		text = readFileSync(paths.approval, "utf8");
-	} catch (error) {
-		//  A file removed between the existence check and the read is simply absent, not corruption.
-		if ((error as { code?: string }).code === "ENOENT") return undefined;
-		reportUnreadableApproval(paths, error, warnings);
+	const snapshot = readApprovalSnapshot(paths);
+	if (snapshot.kind === "missing") return undefined;
+	if (snapshot.kind === "unreadable") {
+		//  No usable bytes were read (open/stat failure, a directory in this place): nothing to back up, so only report.
+		notifyApprovalWarning(warnings, `approval request unreadable (${snapshot.reason}); ${paths.approval} is left untouched`);
 		return undefined;
 	}
+	const parsed = parseApprovalText(snapshot.text);
+	if (parsed.ok) return parsed.request;
+	backupUnreadableApproval(paths, snapshot.text, parsed.reason, warnings);
+	return undefined;
+}
+
+/** One descriptor-backed read of the exact bytes; the descriptor keeps "what we read" identical even if the path is replaced mid-read. */
+function readApprovalSnapshot(paths: StewardPaths):
+	| { kind: "missing" }
+	| { kind: "unreadable"; reason: string }
+	| { kind: "text"; text: string } {
+	let fd: number;
+	try {
+		fd = openSync(paths.approval, "r");
+	} catch (error) {
+		//  A file removed between the existence check and the open is simply absent, not corruption.
+		if ((error as { code?: string }).code === "ENOENT") return { kind: "missing" };
+		return { kind: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+	}
+	try {
+		let stats: Stats;
+		try {
+			stats = fstatSync(fd);
+		} catch (error) {
+			return { kind: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+		}
+		if (!stats.isFile()) return { kind: "unreadable", reason: "not a regular file" };
+		try {
+			return { kind: "text", text: readFileSync(fd, "utf8") };
+		} catch (error) {
+			return { kind: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Parse the bytes: a JSON error and a structurally impossible request both count as "unreadable", and both name the reason the user will see. */
+function parseApprovalText(text: string): { ok: true; request: HireRequest } | { ok: false; reason: string } {
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
 	} catch (error) {
-		reportUnreadableApproval(paths, error, warnings);
-		return undefined;
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
 	}
-	return parseApproval(raw);
+	const request = parseApproval(raw);
+	if (request) return { ok: true, request };
+	return { ok: false, reason: `invalid approval structure (${describeApprovalShape(raw)})` };
 }
 
-/** Move a corrupt approval file aside so its evidence survives, then report the event (never swallow it silently). */
-function reportUnreadableApproval(paths: StewardPaths, error: unknown, warnings?: string[]): void {
-	const reason = error instanceof Error ? error.message : String(error);
-	let quarantined: string | undefined;
-	let renameError: string | undefined;
-	try {
-		//  Only a regular file is renamed: a directory or special file in this place is an unrelated occupant and must stay put.
-		if (!lstatSync(paths.approval).isFile()) {
-			renameError = "not a regular file";
-		} else {
-			const stamp = Date.now();
-			let target = `${paths.approval}.corrupt-${stamp}`;
-			for (let suffix = 1; existsSync(target); suffix += 1) target = `${paths.approval}.corrupt-${stamp}-${suffix}`;
-			renameSync(paths.approval, target);
-			quarantined = target;
+/** Why `parseApproval` rejected a parseable JSON value, phrased for a human; the branches mirror the shapes an older/foreign writer could leave behind. */
+function describeApprovalShape(raw: unknown): string {
+	if (Array.isArray(raw)) return "top-level value is an array";
+	if (!isRecord(raw)) return `top-level value is ${raw === null ? "null" : typeof raw}`;
+	if ("requests" in raw && !isRecord(raw.requests)) return "`requests` is not an object";
+	if (typeof raw.kind !== "string") return "missing `kind`";
+	if (!APPROVAL_KINDS.has(raw.kind)) return `unknown \`kind\` ${JSON.stringify(raw.kind)}`;
+	if (raw.status !== "pending" && raw.status !== "approved" && raw.status !== "rejected") return "missing or unknown `status`";
+	if (!Array.isArray(raw.members) || raw.members.length === 0) return "`members` is not a non-empty array";
+	return "unrecognised request fields";
+}
+
+/** Content hash already reported per approval path: a corrupt file is re-read on every panel/status poll, and that must not spam warnings. */
+const reportedApprovalBackups = new Map<string, string>();
+
+/**
+ * Back up the bytes that could not be parsed, without touching the original path.
+ *
+ * The backup name is derived from the content hash (`approval.json.corrupt-<sha256:8>`), so the same bad bytes are never backed up twice and a newer
+ * corrupt write gets its own file. Nothing here renames away `approval.json`: in a check-then-act rename another process can atomically install a fresh
+ * request between our check and our rename, and the rename would carry that request off to the quarantine path. Copying only the bytes we already read
+ * makes the worst case "a stale copy exists" instead of "a new request vanished"; the original stays readable, so a later `saveApproval` replaces it
+ * with the ordinary atomic write.
+ */
+export function backupUnreadableApproval(paths: StewardPaths, text: string, reason: string, warnings?: string[]): string | undefined {
+	const hash = createHash("sha256").update(text).digest("hex").slice(0, 8);
+	const backup = `${paths.approval}.corrupt-${hash}`;
+	let backupReady = existsSync(backup);
+	if (!backupReady) {
+		try {
+			writeFileSync(backup, text, { flag: "wx" });
+			backupReady = true;
+		} catch (error) {
+			if ((error as { code?: string }).code === "EEXIST") {
+				backupReady = true;
+			} else {
+				notifyApprovalWarning(warnings, `approval request unreadable (${reason}); ${paths.approval} is left untouched: cannot back up the bytes (${(error as Error).message})`);
+				return undefined;
+			}
 		}
-	} catch (moveError) {
-		renameError = moveError instanceof Error ? moveError.message : String(moveError);
 	}
-	const message = quarantined
-		? `approval request unreadable; original kept at ${quarantined} (${reason})`
-		: `approval request unreadable (${reason}); original left at ${paths.approval}: cannot quarantine (${renameError})`;
+	//  One report per distinct bad content per path: repeated polls re-read the same corrupt file and would otherwise warn on every refresh.
+	if (reportedApprovalBackups.get(paths.approval) !== hash) {
+		reportedApprovalBackups.set(paths.approval, hash);
+		notifyApprovalWarning(
+			warnings,
+			`approval request unreadable; bad bytes backed up at ${backup} (${reason}); original left untouched at ${paths.approval} so a concurrent writer's request is never moved`,
+		);
+	}
+	return backup;
+}
+
+/** Push one approval warning to the sink, or to stderr when no sink was supplied (a swallowed warning is worse than a noisy one). */
+function notifyApprovalWarning(warnings: string[] | undefined, message: string): void {
 	if (warnings) warnings.push(message);
 	else console.warn(`[pi-steward] ${message}`);
 }
 
-/** Write the approval request (atomic write: readers never see half a JSON). */
-export function saveApproval(paths: StewardPaths, request: HireRequest): string {
+/**
+ * Write the approval request (atomic write: readers never see half a JSON).
+ *
+ * The atomic write inherits the mode of the file it replaces (`writeTempFileKeepingMode` in `src/team/team.ts`), which is right for a normal 0644/0600
+ * approval file but turns a preserved chmod-000 original into a new unreadable approval: the request would be stored and then silently unreadable forever.
+ * An unreadable original cannot be read, so its content is left in place and the mode is repaired instead: the owner-only bits are added before writing
+ * (so the temporary file inherits a readable mode) and the result is checked afterwards, because a concurrent writer may have replaced the file in between.
+ * A readable file keeps exactly its permissions; only owner bits are ever added, never group/other bits.
+ */
+export function saveApproval(paths: StewardPaths, request: HireRequest, warnings?: string[]): string {
+	const unreadableOriginal = !hasReadBits(paths.approval);
+	if (unreadableOriginal) chmodSyncIfPossible(paths.approval, { addOwnerReadWrite: true });
 	writeJsonAtomic(paths.approval, request);
+	//  The write is only useful if it can be read back: a foreign owner / read-only mount leaves the stored bytes in place but unreadable, and every later
+	//  load treats an unreadable file as absent, so the request would silently never show up. Reading it back is the strongest check (mode bits alone cannot
+	//  tell whether this process is the owner); a refused chmod means it stays unreadable and must be reported with the path and the reason.
+	let readFailure = approvalReadFailure(paths.approval);
+	if (readFailure !== undefined) {
+		const repairFailure = chmodSyncIfPossible(paths.approval, { addOwnerReadWrite: true, force: true });
+		readFailure = approvalReadFailure(paths.approval);
+		if (readFailure !== undefined) {
+			notifyApprovalWarning(
+				warnings,
+				`approval request was stored at ${paths.approval} but cannot be read back (${repairFailure ? `chmod refused: ${repairFailure}` : readFailure}); every later read treats it as missing until the file becomes readable`,
+			);
+		}
+	}
 	return paths.approval;
+}
+
+/**
+ * Whether the file exists and its owner can read it (the mode is the only thing checked: whether this process is that owner is the OS's call).
+ *
+ * A `statSync` failure (an unsearchable/`EACCES` parent directory) must never abort the caller before it writes: the read bit is only a pre-flight hint,
+ * and the write itself reports the real error. "Cannot tell" is treated as "possibly unreadable", so the write still attempts the mode repair.
+ */
+function hasReadBits(path: string): boolean {
+	try {
+		const stats = statSync(path, { throwIfNoEntry: false });
+		return Boolean(stats?.isFile() && (stats.mode & 0o400) !== 0);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Best-effort `chmod`: the mode is a recovery nicety, so a filesystem that refuses the change must not fail the caller.
+ * Returns the failure reason (or `undefined` when the mode was repaired or needed no change) so the caller can report a permanently unreadable request.
+ */
+function chmodSyncIfPossible(path: string, options: { addOwnerReadWrite: boolean; force?: boolean }): string | undefined {
+	try {
+		const stats = statSync(path, { throwIfNoEntry: false });
+		if (!stats?.isFile()) return undefined;
+		const mode = stats.mode & 0o777;
+		const wanted = options.addOwnerReadWrite ? mode | 0o600 : mode;
+		//  Keep the atomic write's mode inheritance exact: the temp file is created under the process umask, so chmod only when the bits really differ.
+		//  `force` is for the read-back repair: a foreign owner can leave the bits already "readable" in the mode while this process still cannot read the file.
+		if (options.force === true || wanted !== mode) chmodSync(path, wanted);
+		return undefined;
+	} catch (error) {
+		// A read-only or foreign-owned file simply keeps its mode; the write itself still happens and reports its own error.
+		return (error as Error).message;
+	}
+}
+
+/** The error text of one read-back of the stored approval (undefined = readable); mode bits alone cannot tell whether this process is the owner. */
+function approvalReadFailure(path: string): string | undefined {
+	try {
+		readFileSync(path, "utf8");
+		return undefined;
+	} catch (error) {
+		return (error as Error).message;
+	}
 }
 
 /** Repair the state where the roster was already committed but the approval is still pending. */

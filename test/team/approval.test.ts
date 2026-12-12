@@ -69,7 +69,7 @@ it("Gate: while an empty team is pending approval or unfinished subordinate task
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("Approval: a corrupt file is reported, quarantined with its contents, and a later hire creates a fresh request", async () => {
+it("Approval: a corrupt file is reported, its bytes are backed up, and a later hire replaces it with a fresh request", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-corrupt-"));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
@@ -80,12 +80,13 @@ it("Approval: a corrupt file is reported, quarantined with its contents, and a l
 	try {
 		expect(reconcileApproval(paths, DEFAULT_CONFIG, warnings), "a corrupt request must be treated as no request").toBe(undefined);
 		expect(warnings.length, `the corruption must be reported: ${warnings.join(" | ")}`).toBe(1);
-		expect(warnings[0], "the warning must name the quarantined copy").toMatch(/approval request unreadable; original kept at .*approval\.json\.corrupt-/);
+		expect(warnings[0], "the warning must name the backup copy").toMatch(/approval request unreadable; bad bytes backed up at .*approval\.json\.corrupt-/);
 		const quarantined = readdirSync(dirname(paths.approval)).filter((name) => name.startsWith("approval.json.corrupt-"));
-		expect(quarantined.length, "exactly one quarantined copy should be kept").toBe(1);
-		expect(quarantined[0], "the copy keeps the timestamp suffix").toMatch(/approval\.json\.corrupt-\d+$/);
+		expect(quarantined.length, "exactly one backup copy should be kept").toBe(1);
+		expect(quarantined[0], "the copy is named after the content hash").toMatch(/approval\.json\.corrupt-[0-9a-f]{8}$/);
 		expect(readFileSync(join(dirname(paths.approval), quarantined[0]!), "utf8"), "the corrupt bytes must survive for diagnosis").toBe(corrupt);
-		expect(existsSync(paths.approval), "the original path must be clear for a fresh request").toBe(false);
+		expect(existsSync(paths.approval), "the original is never moved, so a concurrent writer's request cannot be stolen").toBe(true);
+		expect(readFileSync(paths.approval, "utf8"), "the unreadable bytes stay at the original path until a writer replaces them").toBe(corrupt);
 
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 		try {
