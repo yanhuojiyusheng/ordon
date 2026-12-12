@@ -982,7 +982,7 @@ export class StewardRuntime {
 		}
 		for (const owner of Object.keys(this.team.members)) {
 			if (owner === "boss") continue;
-			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner)) {
+			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner) || this.steerBatcher.has(owner)) {
 				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
 			}
 		}
