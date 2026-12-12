@@ -48,7 +48,8 @@ export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
-	| { ok: false; message: string };
+	/** `messageZh` is the Chinese original of a refusal the human-facing card may show; the model side only ever reads `message`. */
+	| { ok: false; message: string; messageZh?: string };
 
 export interface BatchFinishTaskItem {
 	taskId: string;
@@ -57,6 +58,7 @@ export interface BatchFinishTaskItem {
 	codename?: string;
 	reportPath?: string;
 	message: string;
+	messageZh?: string;
 }
 
 export interface BatchFinishTaskResult {
@@ -66,6 +68,7 @@ export interface BatchFinishTaskResult {
 	succeeded: number;
 	failed: number;
 	message: string;
+	messageZh?: string;
 }
 
 export type UpdateTaskResult =

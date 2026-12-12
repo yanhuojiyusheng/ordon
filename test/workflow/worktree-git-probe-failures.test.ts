@@ -371,3 +371,31 @@ it("coordinator: a real detached department worktree keeps the original 'no isol
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("worktree: a failed `git worktree list` probe is reported as a failed batch item, never as \"nothing to clean up\"", async () => {
+	const dir = freshRepo("wt-list-probe-dirty");
+	setupTeam(dir);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const record = wt.createWorktree({ root: dir, taskId: "t-list-probe", owner: "w1", department: "core" });
+	// Only the batch-listing probe breaks; creation and every single-worktree probe keep working, so the checkout really exists on disk.
+	const restorePath = installGitCommandFailure(dir, '[ "$1" = "worktree" ] && [ "$2" = "list" ]');
+	try {
+		const dropped = internals(runtime).worktrees.discardAllWorktrees({ force: true });
+		expect(dropped.ok, "an unverifiable list must not be reported as a successful cleanup").toBe(false);
+		expect(dropped.failed.join("\n")).toContain("worktree-list");
+		expect((dropped.failedZh ?? []).join("\n")).toContain("工作树列表");
+		expect(dropped.message).not.toContain("no isolation directories to clean up");
+		expect(dropped.messageZh ?? "").not.toContain("没有待清理的隔离目录");
+		expect(record.taskId, "the listed record still goes through the normal drop path").toBeTruthy();
+
+		const settled = await internals(runtime).worktrees.settleAllWorktrees(async () => ({ ok: true, message: "dropped" }), { force: true });
+		expect(settled.ok, "the settle batch must inherit the same probe failure").toBe(false);
+		expect(settled.failed.join("\n")).toContain("worktree-list");
+		expect((settled.failedZh ?? []).join("\n")).toContain("工作树列表");
+		expect(settled.message).not.toContain("no isolation directories to clean up");
+	} finally {
+		restorePath();
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

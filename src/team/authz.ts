@@ -57,22 +57,40 @@ export interface Verdict {
 	ok: boolean;
 	/** Rejection reason (returned straight to the initiator, so it must speak plainly). */
 	reason?: string;
+	/** The Chinese original of `reason` (human-facing cards on a zh UI read it; the model side only reads `reason`). */
+	reasonZh?: string;
 }
 
 /**
  * Session-generation check for a caller that writes the ledger: a foreground passes the generation it spawned the member session with, and the check must
  * run against the **team read inside this turn's lock** (`host.reload()` returns a fresh object), because a same-name rehire between the out-of-lock
  * entry check and the lock replaces the member with a new generation while the old session keeps issuing orders.
- * `generation` is optional: internal call sites that never carry a session (stop/reset/cleanup, and the boss foreground itself) keep their old behavior.
+ *
+ * **Convention, asserted at the type level**: the `generation` parameter is *required* (no `?`), so a call site can no longer drop it silently — every caller
+ * must spell out what it means. Passing `undefined` is the explicit "this caller wears no session" marker and is reserved for:
+ * 1. internal paths that act on the host's own behalf (stop/reset/cleanup), and
+ * 2. the boss foreground itself (`from === "boss"`; it has no roster row, see `team.ts`'s boss-name rule).
+ * A session-bearing call site (member tool / member RPC / a write issued for a member session) must pass its real generation: `undefined` there would buy
+ * the stale session of a same-name rehire a free pass, so it is a bug, not a default.
  */
-export function verifyActorGeneration(team: Team, from: string, generation?: number): Verdict {
+export function verifyActorGeneration(team: Team, from: string, generation: number | undefined): Verdict {
 	if (generation === undefined) return { ok: true };
 	// `boss` is the foreground principal itself (there is no roster row for it), so it is never generation-checked.
 	if (from === "boss") return { ok: true };
 	const live = team.members[from];
-	if (!live) return { ok: false, reason: `Refused: ${from} is no longer on the roster` };
+	if (!live) {
+		return {
+			ok: false,
+			reason: `Refused: ${from} is no longer on the roster`,
+			reasonZh: `拒收：成员 ${from} 已不在名册上`,
+		};
+	}
 	if ((live.generation ?? 1) !== generation) {
-		return { ok: false, reason: `Refused: the session of ${from} belongs to a previous generation; refresh the roster and retry` };
+		return {
+			ok: false,
+			reason: `Refused: the session of ${from} belongs to a previous generation; refresh the roster and retry`,
+			reasonZh: `拒收：成员 ${from} 的会话属于上一代（同名重雇后已失效）；请刷新名册后重试`,
+		};
 	}
 	return { ok: true };
 }

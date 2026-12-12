@@ -2052,6 +2052,7 @@ export class TaskController {
 					taskId: id,
 					ok: false,
 					message: res.message,
+					...(res.messageZh ? { messageZh: res.messageZh } : {}),
 				});
 			}
 		}
@@ -2068,6 +2069,18 @@ export class TaskController {
 			const who = item.codename ? ` (${item.codename})` : "";
 			return `${mark} ${item.taskId}${who}: ${item.message}`;
 		});
+		// Chinese counterpart of the whole receipt, built only when a failed item actually carries a refusal copy (the human card picks it on a zh UI).
+		const linesZh = results.map((item) => {
+			const mark = failed === 0 ? "-" : item.ok ? "✓" : "✗";
+			const who = item.codename ? ` (${item.codename})` : "";
+			return `${mark} ${item.taskId}${who}: ${item.messageZh ?? item.message}`;
+		});
+		const headerZh =
+			failed === 0
+				? `本批 ${outcome === "cancelled" ? "已取消" : "已结单"} ${succeeded} 项：`
+				: succeeded > 0
+					? `本批部分${outcome === "cancelled" ? "取消" : "结单"}（成功 ${succeeded} / 失败 ${failed}）：`
+					: `本批${outcome === "cancelled" ? "取消" : "结单"}失败（共 ${failed} 项）：`;
 		return {
 			ok: failed === 0,
 			outcome,
@@ -2075,6 +2088,7 @@ export class TaskController {
 			succeeded,
 			failed,
 			message: `${header}\n${lines.join("\n")}`,
+			...(results.some((item) => item.messageZh !== undefined) ? { messageZh: `${headerZh}\n${linesZh.join("\n")}` } : {}),
 		};
 	}
 
@@ -2399,18 +2413,28 @@ export class TaskController {
 		// Before aborting, quickly check inside the state lock that the ledger is writable and the row still exists, so a busy/corrupted ledger or an already finished ticket does not kill a running turn by mistake.
 		if (needsAbort && pendingJob) {
 			let stillPresent = false;
+			// A generation refusal is not a busy/corrupted ledger: "retry later" would tell a stale session to retry a check it can never pass,
+			// so the refusal text is echoed back verbatim instead (both languages: the boss card shows the zh copy on a zh UI).
+			let generationRefusal: { message: string; messageZh?: string } | undefined;
 			try {
 				const probe = this.mutateAssignedTasks(
 					(tasks) => {
 						// Stage 1 sits inside the ledger lock, so the generation is re-read here as well (the probe is the first write after the abort wait).
 						const probeGeneration = verifyActorGeneration(this.host.reload(), actor, options.actorGeneration);
-						if (!probeGeneration.ok) throw new Error(probeGeneration.reason ?? "finish_task refused");
+						if (!probeGeneration.ok) {
+							generationRefusal = {
+								message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
+								...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
+							};
+							throw new Error(generationRefusal.message);
+						}
 						return tasks.has(cleanId);
 					},
 					{ strict: true },
 				);
 				stillPresent = probe.applied && probe.value === true;
 			} catch (error) {
+				if (generationRefusal) return { ok: false, ...generationRefusal };
 				return {
 					ok: false,
 					message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,

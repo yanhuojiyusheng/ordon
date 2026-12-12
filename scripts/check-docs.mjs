@@ -59,6 +59,11 @@ const migratedDomains = [
 			"H2: workers have no management permission, and a fired member's request is always denied",
 			"H2: a manager cannot fire themselves or another manager",
 			"Authorization: only the sitting manager's ordinary-member hires are accepted, and the requester is rechecked before approval",
+			// Added with the generation-guard contract cases: same-name rehire refusals carry a Chinese original for the zh card, hence this file is a bilingual fixture.
+			"passes only for the two documented undefined callers: internal host paths and the boss foreground",
+			"accepts the live generation and rejects every other one for a session-bearing caller",
+			"treats a generation bump as a same-name rehire: the old session is refused",
+			"refuses a member that left the roster even when the generation looks plausible",
 		],
 	},
 ];
@@ -1668,6 +1673,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/rack/rack-routing.test.ts",
 		"test/rack/role-label-bilingual.test.ts",
 		"test/rack/trace-extract-pending-fold.test.ts",
+		"test/team/authz.test.ts",
 		"test/team/department-label-lang.test.ts",
 		"test/team/department-name-normalization.test.ts",
 		"test/team/department-roster.test.ts",
@@ -1694,6 +1700,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/plan-draft.test.ts",
 		"test/workflow/plan-gate.test.ts",
 		"test/workflow/receipt-keys-bilingual.test.ts",
+		"test/workflow/rework-generation-guard.test.ts",
 		"test/workflow/rework-marker.test.ts",
 		"test/workflow/task-model-tree.test.ts",
 		"test/workflow/task-store-legacy-migration.test.ts",

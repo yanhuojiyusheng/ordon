@@ -27,6 +27,7 @@ import {
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
+	type WorktreeProbeFailure,
 	removeWorktree,
 	resolveMergeTarget,
 	reviewBaseOf,
@@ -61,6 +62,22 @@ type WorktreeReply = { ok: boolean; message: string; messageZh?: string };
 
 function msg(message: string, messageZh: string): { message: string; messageZh: string } {
 	return { message, messageZh };
+}
+
+/** Record failed Git probes as failed items: a batch whose worktree list could not be verified must never report itself as clean. */
+function appendListProbeFailures(
+	failed: string[],
+	failedZh: string[],
+	failures: readonly WorktreeProbeFailure[],
+	subject: string,
+	subjectZh: string,
+): void {
+	for (const failure of failures) {
+		const head = failure.subject ? `${failure.subject}: ` : `${subject}: `;
+		const headZh = failure.subject ? `${failure.subject}：` : `${subjectZh}：`;
+		failed.push(`${head}${failure.detail}`);
+		failedZh.push(`${headZh}${failure.detailZh ?? failure.detail}`);
+	}
 }
 
 /** The merge/drop verb, one per text set. */
@@ -1375,10 +1392,13 @@ export class WorktreeCoordinator {
 		messageZh?: string;
 	} {
 		// Deepest first: drop subordinates before the parent worktree so it is not blocked by "still has subordinate dependencies".
-		const records = deepestFirst(this.worktreeList());
+		// The detailed list keeps the array fast path while surfacing probe failures: without this, a failed `git worktree list` reads as "no isolation directories".
+		const list = this.worktreeListDetailed();
+		const records = deepestFirst(list.records);
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		const failedZh: string[] = [];
+		appendListProbeFailures(failed, failedZh, list.probeFailures, "worktree-list", "工作树列表");
 		for (const record of records) {
 			// A directory with members still resident (holding the shared lock): the batch cleanup skips it and names who occupies it, instead of reporting a generic "in use" busy error.
 			const holders = this.holdersOf(record.path);
@@ -1452,10 +1472,13 @@ export class WorktreeCoordinator {
 		message: string;
 		messageZh?: string;
 	}> {
-		const records = deepestFirst(this.worktreeList());
+		// The detailed list keeps the array fast path while surfacing probe failures: without this, a failed `git worktree list` reads as "no isolation directories".
+		const list = this.worktreeListDetailed();
+		const records = deepestFirst(list.records);
 		const droppedIds: string[] = [];
 		const failed: string[] = [];
 		const failedZh: string[] = [];
+		appendListProbeFailures(failed, failedZh, list.probeFailures, "worktree-list", "工作树列表");
 		for (const record of records) {
 			const res = await dropOne(record.taskId);
 			if (res.ok) droppedIds.push(record.taskId);
