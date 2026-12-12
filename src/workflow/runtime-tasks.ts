@@ -715,7 +715,12 @@ export class TaskController {
 			}
 			if (!sameGeneration) continue;
 			try {
-				void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId)).catch(() => {});
+				// `requireExistingRow` is mandatory here, exactly like `startRework`/`resumeOne`: the quiesce+abort window spans an `await`, so another
+				// front-end may already have settled this ticket; rebuilding it from this stale snapshot would resurrect a settled row, run one more
+				// round and overwrite the report that front-end just published. A missing row instead throws `RowVanished`, which drops the slot above.
+				void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId), {
+					requireExistingRow: true,
+				}).catch(() => {});
 				resumed += 1;
 			} catch (error) {
 				this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
@@ -4810,7 +4815,14 @@ export class TaskController {
 				continue;
 			}
 			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId);
-			void this.queueTask(otherId, otherPending, otherReportPath).catch(() => {});
+			try {
+				// Same rule as `recoverQuiesced`: this survivor was only read from memory, and the ticket may have been settled by another front-end while
+				// the aborted shared turn was winding down, so a re-enqueue must never rebuild its row (this call is synchronous, so a `RowVanished`
+				// throw cannot be absorbed by `.catch()`).
+				void this.queueTask(otherId, otherPending, otherReportPath, { requireExistingRow: true }).catch(() => {});
+			} catch (error) {
+				this.host.onWarning(`Re-queue concurrent task ${otherId} failed: ${(error as Error).message}`);
+			}
 		}
 	}
 
