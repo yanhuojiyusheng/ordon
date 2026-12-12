@@ -7,7 +7,9 @@
  */
 
 import { expect, it } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pauseStateFile } from "../../src/project/paths.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { buildTeam, freshGitProject, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
@@ -201,6 +203,101 @@ it("firing a member keeps the other legacy talk-only pause entries instead of de
 	};
 	const names = (shared.talkMembers ?? []).map((n) => (typeof n === "string" ? n : (n.name ?? "")));
 	expect(names, `the surviving legacy entry must stay: ${JSON.stringify(shared.talkMembers)}`).toEqual(["w2"]);
+});
+
+/** Hold the project's main state lock from another connection (what a second process holding `state.sqlite` looks like). */
+function holdStateLock(locks: string): () => void {
+	const db = new DatabaseSync(join(locks, "state.sqlite"));
+	db.exec("BEGIN EXCLUSIVE");
+	return () => {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			// // Nothing to roll back.
+		}
+		db.close();
+	};
+}
+
+it("/steward stop all clears the tasks on disk too instead of leaving them for the next foreground to resume", async () => {
+	const fixture = freshGitProject("pause-stop-all-persist");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-stop-all", "work cancelled by stop all");
+	expect((await a.runtime.pauseWork("pause before stop all")).ok).toBe(true);
+	const before = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { tasks?: unknown[] };
+	expect((before.tasks ?? []).length, "precondition: the pause snapshot holds the in-flight task").toBe(1);
+
+	const stopped = await a.runtime.stopWork("all");
+	expect(stopped.ok, `stop all succeeds: ${JSON.stringify(stopped)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the pause itself is kept: the team is still paused").toBe(true);
+	const after = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { paused?: boolean; tasks?: unknown[] };
+	expect((after.tasks ?? []).length, `the cancelled task must be gone from disk too: ${JSON.stringify(after)}`).toBe(0);
+	expect(after.paused, "the team-wide pause flag stays on").toBe(true);
+	a.release();
+});
+
+it("a pause that cannot be written (state lock held by another process) is reported instead of silently lost", async () => {
+	const fixture = freshGitProject("pause-lock-held");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-lock-held", "work paused while the lock is held");
+	const releaseLock = holdStateLock(fixture.paths.locks);
+	try {
+		const paused = await a.runtime.pauseWork("pause under lock contention");
+		expect(paused.ok, `the pause itself still succeeds in memory: ${JSON.stringify(paused)}`).toBe(true);
+		expect(paused.message, "the failure must be reported to the user").toMatch(/could not be written to disk/);
+		expect(paused.message, "the readable cause must be included").toMatch(/state\.sqlite|busy/i);
+		expect(existsSync(pauseStateFile(fixture.paths)), "no file was written while the lock was held").toBe(false);
+	} finally {
+		releaseLock();
+	}
+	// With the lock free again the next entry check retries the write, so the pause stops being memory-only.
+	expect((await a.runtime.pauseWork("retry the paused write")).message, "the retried write must not warn again").not.toMatch(
+		/could not be written to disk/,
+	);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the pause is on disk after the retry").toBe(true);
+	a.release();
+});
+
+it("a pause that cannot be written (read-only team directory) is reported and retried once the directory is writable", async () => {
+	const fixture = freshGitProject("pause-dir-readonly");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-readonly-dir", "work paused while the team dir is read-only");
+	const teamDir = dirname(pauseStateFile(fixture.paths));
+	chmodSync(teamDir, 0o500);
+	try {
+		const paused = await a.runtime.pauseWork("pause with a read-only team dir");
+		expect(paused.ok, `the in-memory pause still succeeds: ${JSON.stringify(paused)}`).toBe(true);
+		expect(paused.message, "the write failure must be reported").toMatch(/could not be written to disk/);
+		expect(paused.message, "the filesystem cause must be readable").not.toMatch(/unknown error/);
+		expect(existsSync(pauseStateFile(fixture.paths)), "nothing was written into the read-only directory").toBe(false);
+	} finally {
+		chmodSync(teamDir, 0o700);
+	}
+	expect((await a.runtime.pauseWork("retry after restore")).message).not.toMatch(/could not be written to disk/);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the pause is on disk after the retry").toBe(true);
+	a.release();
+});
+
+it("a resume whose pause file cannot be removed fails and keeps the team paused instead of claiming success", async () => {
+	const fixture = freshGitProject("pause-resume-lock-held");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-resume-locked", "work paused before the locked resume");
+	expect((await a.runtime.pauseWork("pause before the locked resume")).ok).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is on disk").toBe(true);
+
+	const releaseLock = holdStateLock(fixture.paths.locks);
+	try {
+		const resumed = await a.runtime.resumeWork();
+		expect(resumed.ok, `the resume must fail, not claim success: ${JSON.stringify(resumed)}`).toBe(false);
+		expect(resumed.message, "the failure must be readable").toMatch(/Could not resume/);
+		expect(a.runtime.isPaused, "the team stays paused when the file cannot be cleared").toBe(true);
+		expect(existsSync(pauseStateFile(fixture.paths)), "the shared pause file is still there").toBe(true);
+	} finally {
+		releaseLock();
+	}
+	expect((await a.runtime.resumeWork()).ok, "the resume works once the lock is free").toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the file is gone after the real resume").toBe(false);
+	a.release();
 });
 
 it("single instance: pause refuses talk and resume restores it", async () => {

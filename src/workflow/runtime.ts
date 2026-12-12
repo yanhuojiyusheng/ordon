@@ -112,6 +112,12 @@ export type { PendingTask } from "./task-journal.js";
 export { isRuntimeInstanceActive, messageFrom, replyRoute };
 
 /** /** Lightweight metadata signature of a file (inode + mtime + size); writeJsonAtomic swaps in a new inode each time, so cross-process changes are seen instantly. */
+/** Readable one-liner for a failed pause-file write (the lock's `ProjectBusyError` and filesystem errors already carry their own message). */
+function pausePersistMessage(error: unknown): string {
+	const text = error instanceof Error ? error.message.trim() : String(error).trim();
+	return text.length > 0 ? text : "unknown error";
+}
+
 function fileStatKey(path: string): string {
 	try {
 		const stat = statSync(path);
@@ -295,6 +301,8 @@ export class StewardRuntime {
 	private approvalStatKey: string | undefined;
 	/** Stat key of the shared `pause.json` last read, so `reload()` can notice another foreground's pause/resume without re-parsing on every call. */
 	private pauseStatKey: string | undefined;
+	/** Last failed attempt to write the shared pause file: the pause is then only in memory, so the next entry check retries the write instead of trusting a stale/missing file, and pause/resume report it. */
+	private pausePersistFailure: string | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
@@ -1061,8 +1069,10 @@ export class StewardRuntime {
 			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
 			this.usageTracker.syncMember(name, gen, this.usageOf(name));
 		}
+		let persistFailure: string | undefined;
 		if (this.paused && !this.stopped && !this.closing) {
-			this.persistPauseState();
+			const persisted = this.persistPauseState();
+			if (!persisted.ok) persistFailure = persisted.error;
 		}
 		await Promise.allSettled(
 			[...workingMembers]
@@ -1097,7 +1107,11 @@ export class StewardRuntime {
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
 					: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
-		const finalSummary = `${summary}${foreignNote}`;
+		// * A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
+		const persistNote = persistFailure
+			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
+			: "";
+		const finalSummary = `${summary}${foreignNote}${persistNote}`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
@@ -1170,12 +1184,22 @@ export class StewardRuntime {
 			};
 		}
 
+		// * A resume clears the team-wide switch for every foreground: the whole file goes, not only our own entries. It must succeed **before**
+		// * anything is resumed: returning ok while the file is still on disk would leave the next foreground paused over work this session already
+		// * woke up. Nothing is cleared in memory until the deletion is confirmed.
+		const cleared = this.persistPauseState(true);
+		if (!cleared.ok) {
+			return {
+				ok: false,
+				resumedTasks: 0,
+				resumedMembers: [],
+				message: `Could not resume: the shared pause file could not be removed (${cleared.error}); the team stays paused and nothing was resumed.`,
+			};
+		}
 		this.paused = false;
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
-		// * A resume clears the team-wide switch for every foreground: the whole file goes, not only our own entries.
-		this.persistPauseState(true);
 
 		const beforePending = new Set(this.pending.keys());
 		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
@@ -1711,7 +1735,15 @@ export class StewardRuntime {
 	private reloadPauseState(): void {
 		const file = pauseStateFile(this.paths);
 		const key = fileStatKey(file);
-		if (key === this.pauseStatKey) return;
+		// * The last write failed, so the file is stale or missing while this session really holds a pause: retrying the write is the only way to
+		// * make memory and file agree. Loading that stale/missing file here would silently drop a pause the user just asked for, and the stat key
+		// * deliberately did not move, so this retry must not be gated on "the key changed".
+		const needsRetry = Boolean(this.pausePersistFailure) && (this.paused || this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0);
+		if (key === this.pauseStatKey && !needsRetry) return;
+		if (needsRetry) {
+			this.persistPauseState();
+			return;
+		}
 		this.pauseStatKey = key;
 		this.loadPauseState();
 	}
@@ -1869,6 +1901,15 @@ export class StewardRuntime {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
 				this.retryMembers.clear();
+				// * Clearing the snapshot in memory alone leaves the shared file listing tasks that no longer exist: the next foreground reads it as
+				// * "paused with N task(s) to resume" and wakes work that was just cancelled. The pause flag itself is kept - the team is still paused.
+				const persisted = this.persistPauseState();
+				if (!persisted.ok) {
+					return {
+						ok: result.ok,
+						message: `${result.message} Warning: the pause state could not be updated on disk (${persisted.error}); a new foreground may still try to resume the cancelled work.`,
+					};
+				}
 			} else {
 				// // Drop the pause snapshot only for "the one really reset to idle": entries that still have in-flight work (and may still need resume),
 				// // or that were re-hired/reassigned meanwhile, are left untouched — the snapshot is the only wake-up list for the next resume.
@@ -1978,7 +2019,7 @@ export class StewardRuntime {
 	}
 
 	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
-	private persistPauseState(clearWholeFile = false): void {
+	private persistPauseState(clearWholeFile = false): { ok: true } | { ok: false; error: string } {
 		const file = pauseStateFile(this.paths);
 		try {
 			withStateLock(this.paths, () => {
@@ -2016,9 +2057,15 @@ export class StewardRuntime {
 					this.pausedTalkMembers = merged.talkMembers;
 				}
 			});
+			// * The key may only move on a real write: advancing it after a failed attempt would make `reloadPauseState` treat the stale (or
+			// * missing) file as "already read" and leave the in-memory pause with nothing on disk behind it.
 			this.pauseStatKey = fileStatKey(file);
-		} catch {
-			// // Failure to persist the pause state does not block the in-memory pause/resume flow.
+			this.pausePersistFailure = undefined;
+			return { ok: true };
+		} catch (error) {
+			// // The in-memory pause/resume flow still works without the file, but the caller must tell the user: this state dies with the session.
+			this.pausePersistFailure = pausePersistMessage(error);
+			return { ok: false, error: this.pausePersistFailure };
 		}
 	}
 
