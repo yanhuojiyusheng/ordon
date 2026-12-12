@@ -184,6 +184,11 @@ export interface MemberStatus {
 	lastEventAt: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
+	/**
+	 * Identity of the process/tracker that owns the open run (persisted with the status file).
+	 * Legacy statuses written before this field existed have no owner and are recovered as abandoned.
+	 */
+	runOwner?: { pid: number; startTicks?: number; instanceId?: string };
 	/** Active time already accumulated for the current open task before a pause/restart (ms; counting resumes on continuation and resets once the task is closed). */
 	priorRunMs?: number;
 	/** Member's historical accumulated active runtime (ms, persisted across restarts/reloads/pauses). */

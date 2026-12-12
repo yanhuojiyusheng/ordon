@@ -205,6 +205,55 @@ it("firing a member keeps the other legacy talk-only pause entries instead of de
 	expect(names, `the surviving legacy entry must stay: ${JSON.stringify(shared.talkMembers)}`).toEqual(["w2"]);
 });
 
+it("an unrelated persist keeps a legacy talk entry's owner tag", async () => {
+	const fixture = freshGitProject("pause-legacy-talk-by");
+	buildTeam(fixture);
+	writeFileSync(
+		pauseStateFile(fixture.paths),
+		JSON.stringify({
+			version: 1,
+			paused: false,
+			talkMembers: [
+				{ name: "w1", by: "legacy-owner" },
+				{ name: "w2", by: "legacy-owner" },
+			],
+			updatedAt: Date.now(),
+		}),
+		"utf8",
+	);
+	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-new-owner", deliverToBoss: () => {} }));
+	stubPool(rt);
+	rt.start();
+	await rt.fire(["w1"]);
+	const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as {
+		talkMembers?: Array<string | { name?: string; by?: string }>;
+	};
+	const w2 = (shared.talkMembers ?? []).find((n) => (typeof n === "string" ? n : n.name) === "w2");
+	expect(w2 && typeof w2 !== "string" ? w2.by : undefined, "a legacy entry keeps its original owner instead of the persisting session").toBe(
+		"legacy-owner",
+	);
+});
+
+it("a task aborted by this foreground's own pause is not reported as another foreground's work", async () => {
+	const fixture = freshGitProject("pause-local-aborted");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-local-abort-a", "work this foreground pauses itself");
+	expect((await a.runtime.pauseWork("own pause aborts the local turn")).ok).toBe(true);
+
+	// Another foreground resumes (removing the shared file), so the next pause reloads an empty snapshot and can no longer
+	// use `pausedTasks` as ownership evidence.
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-local-abort-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	b.start();
+	expect((await b.resumeWork()).ok).toBe(true);
+
+	const again = await a.runtime.pauseWork("pause again after the local abort");
+	expect(again.message, "the locally aborted task must not be reported as another foreground's work").not.toMatch(
+		/another foreground/,
+	);
+	a.release();
+});
+
 /** Hold the project's main state lock from another connection (what a second process holding `state.sqlite` looks like). */
 function holdStateLock(locks: string): () => void {
 	const db = new DatabaseSync(join(locks, "state.sqlite"));

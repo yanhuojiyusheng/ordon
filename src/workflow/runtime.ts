@@ -320,6 +320,8 @@ export class StewardRuntime {
 	private pausedReason: string | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
+	// * Owner tag of each talk-only pause entry as loaded from or written to `pause.json`; a name absent here is the legacy untagged form.
+	private pausedTalkOwners = new Map<string, string>();
 	/**
 	 *  * talk members whose wake-up failed and are waiting for the next `resume` to retry (name → member generation at the moment of failure).
 	 *  * A failure must not collapse into "stopped" semantics: the state stays interrupted with the paused wording, and only "this person has not been woken yet" is recorded.
@@ -850,6 +852,7 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
+		this.pausedTalkOwners.clear();
 		this.retryMembers.clear();
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
@@ -937,8 +940,9 @@ export class StewardRuntime {
 			this.pending.size > 0 ||
 			this.retryMembers.size > 0 ||
 			Object.keys(this.team.members).some((name) => {
-				const state = this.tracker.get(name)?.state;
-				return state === "running" || state === "waiting" || state === "stuck";
+				const status = this.tracker.get(name);
+				const state = status?.state;
+				return (state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name);
 			});
 		if (this.paused && !localWork) {
 			const members = this.pausedMemberNames();
@@ -970,7 +974,7 @@ export class StewardRuntime {
 			const member = this.team.members[name];
 			if (!member) continue;
 			const state = this.tracker.get(name)?.state;
-			if (state === "running" || state === "waiting" || state === "stuck") {
+			if ((state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name)) {
 				workingMembers.add(name);
 				if (!workingGenerations.has(name)) workingGenerations.set(name, member.generation ?? 1);
 			}
@@ -1018,6 +1022,8 @@ export class StewardRuntime {
 		const savedCount = merged.size;
 		this.pausedTasks = [...merged.values()];
 		this.pausedTalkMembers = talkOnlyMembers;
+		this.pausedTalkOwners.clear();
+		if (this.options.sessionId) for (const name of talkOnlyMembers) this.pausedTalkOwners.set(name, this.options.sessionId);
 
 		// // Release active waitBarriers so barriers neither linger during the pause nor swallow buffered receipts:
 		// // - Boss-side barrier receipts are persisted synchronously to `boss-buffer.json` (kept in the in-memory replay queue and only cleared from disk after successful delivery), so a crash during the pause cannot lose them;
@@ -1140,14 +1146,23 @@ export class StewardRuntime {
 	 * nothing and counts as idle.
 	 */
 	private foreignRunningMembers(locallyWorking: ReadonlySet<string>): string[] {
-		if (this.taskStore.readFault !== undefined) return [];
 		const names: string[] = [];
+		for (const name of Object.keys(this.team.members)) {
+			if (locallyWorking.has(name) || !this.tracker.isForeignRun(name)) continue;
+			const state = this.tracker.get(name)?.state;
+			if (state === "running" || state === "waiting" || state === "stuck") names.push(name);
+		}
+		if (this.taskStore.readFault !== undefined) return names;
+		const locallyPaused = new Set(this.pausedTasks.map((task) => task.taskId));
 		for (const rec of this.assignedTasks.values()) {
 			if (rec.state !== "active" && rec.state !== "queued") continue;
+			// * A task this foreground already paused/aborted, or a run whose session id is ours, is local even when the tracker row has
+			// * already gone idle: it must not be reported back as another foreground's in-flight work.
+			if (locallyPaused.has(rec.taskId) || (this.options.sessionId !== undefined && rec.run?.sessionId === this.options.sessionId)) continue;
 			const member = this.team.members[rec.target];
-			if (!member || locallyWorking.has(rec.target)) continue;
+			if (!member || locallyWorking.has(rec.target) || names.includes(rec.target)) continue;
 			if (rec.generation !== undefined && rec.generation !== (member.generation ?? 1)) continue;
-			if (!names.includes(rec.target)) names.push(rec.target);
+			names.push(rec.target);
 		}
 		return names;
 	}
@@ -1204,6 +1219,7 @@ export class StewardRuntime {
 		this.pausedReason = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
+		this.pausedTalkOwners.clear();
 
 		const beforePending = new Set(this.pending.keys());
 		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
@@ -1396,6 +1412,7 @@ export class StewardRuntime {
 		};
 		this.pausedTasks = this.pausedTasks.filter((task) => !hit(task.target, task.generation));
 		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !exact.has(name));
+		for (const name of [...this.pausedTalkOwners.keys()]) if (!this.pausedTalkMembers.includes(name)) this.pausedTalkOwners.delete(name);
 		for (const name of exact.keys()) {
 			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
 		}
@@ -1932,6 +1949,7 @@ export class StewardRuntime {
 			if (all) {
 				this.pausedTasks = [];
 				this.pausedTalkMembers = [];
+				this.pausedTalkOwners.clear();
 				this.retryMembers.clear();
 				// * Clearing the snapshot in memory alone leaves the shared file listing tasks that no longer exist: the next foreground reads it as
 				// * "paused with N task(s) to resume" and wakes work that was just cancelled. The pause flag itself is kept - the team is still paused.
@@ -2078,7 +2096,8 @@ export class StewardRuntime {
 					paused: this.paused,
 					...(this.pausedReason ? { reason: this.pausedReason } : {}),
 					tasks: merged.tasks,
-					talkMembers: merged.talkMembers.map((name) => (this.options.sessionId ? { name, by: this.options.sessionId } : { name })),
+					// * Preserve the owner tag each entry already carries: a legacy untagged talk member must stay untagged, and an entry written by another foreground keeps its own `by` instead of being re-labelled as ours.
+					talkMembers: merged.talkMembers,
 					...(usageSnapshot.members.length > 0 ? { usageSnapshot } : {}),
 					updatedAt: Date.now(),
 				});
@@ -2086,7 +2105,9 @@ export class StewardRuntime {
 				// * shared file disagree about who is paused.
 				if (merged.added) {
 					this.pausedTasks = merged.tasks;
-					this.pausedTalkMembers = merged.talkMembers;
+					this.pausedTalkMembers = merged.talkMembers.map((entry) => entry.name);
+					this.pausedTalkOwners.clear();
+					for (const entry of merged.talkMembers) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
 				}
 			});
 			// * The key may only move on a real write: advancing it after a failed attempt would make `reloadPauseState` treat the stale (or
@@ -2114,10 +2135,13 @@ export class StewardRuntime {
 	 * Ownership is "same task / same member name + generation": our snapshot wins for entries we own, the other foregrounds' entries are kept as-is.
 	 * A corrupted or unreadable file is treated as empty - failing to persist the union must not turn a pause into an error.
 	 */
-	private mergeForeignPauseEntries(): { tasks: ReloadTask[]; talkMembers: string[]; added: boolean } {
+	private mergeForeignPauseEntries(): { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[]; added: boolean } {
 		const ours = this.pausedTasks.map((task) => this.pauseEntryBy(task as ReloadTask & { by?: string })) as ReloadTask[];
-		const talk = [...this.pausedTalkMembers];
-		let foreign: { tasks: ReloadTask[]; talkMembers: string[] } = { tasks: [], talkMembers: [] };
+		const talk: { name: string; by?: string }[] = this.pausedTalkMembers.map((name) => {
+			const by = this.pausedTalkOwners.get(name);
+			return by !== undefined ? { name, by } : { name };
+		});
+		let foreign: { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[] } = { tasks: [], talkMembers: [] };
 		try {
 			const raw = JSON.parse(readFileSync(pauseStateFile(this.paths), "utf8")) as { version?: unknown; tasks?: unknown; talkMembers?: unknown };
 			if (raw?.version === 1) {
@@ -2137,7 +2161,6 @@ export class StewardRuntime {
 						? (raw.talkMembers as unknown[])
 								.map(talkName)
 								.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name] && e.by !== this.options.sessionId))
-								.map((e) => e.name)
 						: [],
 				};
 			}
@@ -2146,20 +2169,21 @@ export class StewardRuntime {
 		}
 		const taskById = new Map<string, ReloadTask>();
 		for (const task of ours) taskById.set(task.taskId, task);
+		const talkByName = new Map<string, { name: string; by?: string }>();
+		for (const entry of talk) talkByName.set(entry.name, entry);
 		let added = false;
 		for (const task of foreign.tasks) {
 			if (taskById.has(task.taskId)) continue;
 			taskById.set(task.taskId, task);
 			added = true;
 		}
-		const nameSet = new Set(talk);
-		for (const name of foreign.talkMembers) {
-			if (!nameSet.has(name)) {
-				nameSet.add(name);
+		for (const entry of foreign.talkMembers) {
+			if (!talkByName.has(entry.name)) {
+				talkByName.set(entry.name, entry);
 				added = true;
 			}
 		}
-		return { tasks: [...taskById.values()], talkMembers: [...nameSet], added };
+		return { tasks: [...taskById.values()], talkMembers: [...talkByName.values()], added };
 	}
 
 	/** /** Restore this team's unresolved pause state at startup or reload. */
@@ -2172,6 +2196,7 @@ export class StewardRuntime {
 			this.pausedReason = undefined;
 			this.pausedTasks = [];
 			this.pausedTalkMembers = [];
+			this.pausedTalkOwners.clear();
 			return;
 		}
 		try {
@@ -2194,17 +2219,18 @@ export class StewardRuntime {
 					)
 				: [];
 			// * Talk-only pause entries carry the foreground that wrote them (`{ name, by }`); plain strings are the legacy single-instance form.
-			const talkMembers = Array.isArray(raw.talkMembers)
+			const talkEntries = Array.isArray(raw.talkMembers)
 				? (raw.talkMembers as unknown[])
-						.map((n): string | undefined =>
+						.map((n): { name: string; by?: string } | undefined =>
 							typeof n === "string"
-								? n
+								? { name: n }
 								: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
-									? (n as { name: string }).name
+									? { name: (n as { name: string }).name, ...(typeof (n as { by?: unknown }).by === "string" ? { by: (n as { by: string }).by } : {}) }
 									: undefined,
 						)
-						.filter((n): n is string => typeof n === "string" && Boolean(this.team.members[n]))
+						.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name]))
 				: [];
+			const talkMembers = talkEntries.map((entry) => entry.name);
 			if (raw.usageSnapshot !== undefined) {
 				this.usageTracker.importSnapshot(raw.usageSnapshot, (taskId) => {
 					if (this.taskStore.readFault !== undefined) return true;
@@ -2220,6 +2246,8 @@ export class StewardRuntime {
 				this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
 				this.pausedTasks = tasks;
 				this.pausedTalkMembers = talkMembers;
+				this.pausedTalkOwners.clear();
+				for (const entry of talkEntries) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
 			}
 		} catch {
 			// // A corrupted pause-state file does not affect normal startup.

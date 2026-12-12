@@ -1,4 +1,5 @@
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
@@ -572,6 +573,61 @@ function finishFocusLine(status: MemberStatus): void {
  */
 type StatusFileSignature = { present: boolean; key: string };
 
+/**
+ * Tracker identities alive in this process. A status owner carrying one of these is still held by a running
+ * `StatusTracker`; an id that disappeared (its runtime stopped) means the run is abandoned even though the
+ * process pid is still alive.
+ */
+const liveStatusOwners = new Set<string>();
+
+function procStartTicks(pid: number): number | null {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+		return Number.isFinite(ticks) ? ticks : null;
+	} catch {
+		return null;
+	}
+}
+
+/** A Linux zombie (Z/X) has finished running although `kill(pid, 0)` still succeeds. */
+function isLinuxZombie(pid: number): boolean {
+	if (process.platform !== "linux") return false;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+		return state === "Z" || state === "X";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether the owner recorded with a run is still active.
+ *
+ * Same-process owners use the tracker identity (so a stopped same-process runtime is distinguishable from a live one).
+ * Cross-process owners use pid liveness plus the `/proc` start-time fingerprint: an equal pid with different start
+ * ticks is a reused pid, i.e. the original owner is gone. A readable status without any owner is a legacy run and is
+ * treated as abandoned, preserving the pre-existing crash recovery.
+ */
+function ownerIsActive(owner: MemberStatus["runOwner"]): boolean {
+	if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0) return false;
+	if (owner.pid === process.pid) {
+		return !owner.instanceId || liveStatusOwners.has(owner.instanceId);
+	}
+	try {
+		process.kill(owner.pid, 0);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+	if (isLinuxZombie(owner.pid)) return false;
+	if (owner.startTicks !== undefined) {
+		const now = procStartTicks(owner.pid);
+		if (now !== null && now !== owner.startTicks) return false;
+	}
+	return true;
+}
+
 const MAX_REMOTE_STATUS_CACHE = 128;
 /** Bound on the "already warned" memory: roster notices are few, but a pathological root churns a message per member. */
 const MAX_WARNED = 32;
@@ -617,6 +673,11 @@ export class StatusTracker {
   * (very cheap with the metadata cache) and re-reads only when the file really changed.
 	 */
 	private remote = new Map<string, { sig: StatusFileSignature; status: MemberStatus | undefined }>();
+	/** Runs loaded from disk whose owner is still active in another tracker/process; display only, never ticked or overwritten. */
+	private foreignRuns = new Set<string>();
+	/** Last known external owner of a mirrored status, kept even while its file is idle so a later run in the same tracker is still followed. */
+	private foreignOwners = new Map<string, NonNullable<MemberStatus["runOwner"]>>();
+	private readonly ownerInstanceId = randomUUID();
 	private activeTools = new Map<string, number>();
 	private activeSessions = new Set<string>();
 	private stuckWarned = new Set<string>();
@@ -652,6 +713,7 @@ export class StatusTracker {
 		this.onStuck = onStuck;
 		this.onActiveMs = onActiveMs;
 		this.onWarning = onWarning;
+		liveStatusOwners.add(this.ownerInstanceId);
 	}
 
 	/** Forward one roster notice to the host channel, once per message (the poll re-checks the same broken root every round). */
@@ -668,6 +730,7 @@ export class StatusTracker {
 
 	start(): void {
 		if (this.timer) return;
+		liveStatusOwners.add(this.ownerInstanceId);
 		this.timer = setInterval(() => this.tick(), 5000);
 		this.timer.unref?.();
 	}
@@ -675,6 +738,7 @@ export class StatusTracker {
 	stop(): void {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = undefined;
+		liveStatusOwners.delete(this.ownerInstanceId);
 	}
 
  /* Status version: incremented on every event. */
@@ -688,6 +752,11 @@ export class StatusTracker {
 		const remote = this.remoteStatus(name);
   // The display snapshot is a shared cache: callers get a copy, so they cannot accidentally mutate the cached one (and nothing they change would take effect anyway).
 		return remote ? { ...remote } : undefined;
+	}
+
+	/** Whether this row is a mirror of another live foreground's run (runtime pause must not treat it as local work). */
+	isForeignRun(name: string): boolean {
+		return this.foreignRuns.has(name);
 	}
 
 	/**
@@ -770,7 +839,11 @@ export class StatusTracker {
 		for (const warning of warnings) this.warnOnce(warning);
 		const now = Date.now();
 		for (const [name, member] of Object.entries(team.members)) {
-			if (this.states.has(name)) continue;
+			if (this.states.has(name)) {
+				if (this.foreignRuns.has(name)) this.refreshForeignRun(name, now);
+				else this.adoptForeignRun(name);
+				continue;
+			}
 			const existing = getStatus(this.paths, name);
 			const teamActiveMs = member.totalActiveMs ?? 0;
 			let status: MemberStatus;
@@ -787,22 +860,15 @@ export class StatusTracker {
     // dead counts too: the × left by the previous process generation has nothing to reconnect to, so it must not linger after the restart
     // (otherwise canTakeUserInput would keep refusing assignments and the panel would stay red).
 				if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
-					const endAt = existing.lastEventAt && existing.lastEventAt >= (existing.runStartedAt ?? 0)
-						? existing.lastEventAt
-						: now;
-					if (existing.runStartedAt !== undefined) {
-						const seg = Math.max(0, endAt - existing.runStartedAt);
-						if (seg > 0) {
-							existing.priorRunMs = (existing.priorRunMs ?? 0) + seg;
-							existing.totalActiveMs = (existing.totalActiveMs ?? 0) + seg;
-						}
+					const foreignLive = existing.state !== "dead" && existing.runStartedAt !== undefined && ownerIsActive(existing.runOwner);
+					if (foreignLive) {
+						// Another tracker/process still owns this run: mirror it for display and never rewrite its file.
+						this.foreignRuns.add(name);
+						if (existing.runOwner) this.foreignOwners.set(name, existing.runOwner);
+					} else {
+						this.recoverAbandonedRun(existing, now);
+						dirty = true;
 					}
-					existing.state = "interrupted";
-					existing.note = NOTE_INTERRUPTED;
-					existing.lastEventAt = now;
-					delete existing.runStartedAt;
-					delete existing.currentTool;
-					dirty = true;
 				}
 				if (teamActiveMs > (existing.totalActiveMs ?? 0)) {
 					existing.totalActiveMs = teamActiveMs;
@@ -838,6 +904,8 @@ export class StatusTracker {
  /* Settles a still-running execution segment into priorRunMs and totalActiveMs before a graceful exit / reload, so timing continues seamlessly after the restart. */
 	flushActiveDurations(now = Date.now()): void {
 		for (const status of this.states.values()) {
+			// A mirrored run belongs to another foreground: its segment must not enter this instance's active time or team.json.
+			if (this.foreignRuns.has(status.name)) continue;
 			if (status.runStartedAt === undefined) continue;
 			const seg = Math.max(0, now - status.runStartedAt);
 			if (seg > 0) {
@@ -845,12 +913,133 @@ export class StatusTracker {
 				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
 			}
 			delete status.runStartedAt;
+			delete status.runOwner;
 			status.lastEventAt = now;
 			this.persist(redactStatus(status));
 			if (status.totalActiveMs && status.totalActiveMs > 0) {
 				this.onActiveMs?.(status.name, status.totalActiveMs);
 			}
 		}
+	}
+
+	/** Settle the run segment of an abandoned status and mark it interrupted (crash/restart recovery). */
+	private refreshForeignRun(name: string, now: number): void {
+		const previous = this.states.get(name);
+		// Re-read the owner's file every tick; the signature cache only skips unchanged files, never freezes a mirrored state.
+		const saved = this.remoteStatus(name);
+		if (!saved) {
+			this.releaseForeign(name);
+			return;
+		}
+		const owner = saved.runOwner ?? this.foreignOwners.get(name);
+		const ownerLive = ownerIsActive(owner);
+		const active = saved.state === "running" || saved.state === "stuck" || saved.state === "waiting" || saved.state === "dead";
+		if (active && (saved.state === "dead" || saved.runStartedAt === undefined || !ownerLive)) {
+			const recovered = { ...saved };
+			this.recoverAbandonedRun(recovered, now);
+			this.releaseForeign(name);
+			this.states.set(name, recovered);
+			this.persist(redactStatus(recovered));
+			this.remote.delete(name);
+			this.revision += 1;
+			this.onChange();
+			return;
+		}
+		const next: MemberStatus = { ...saved };
+		if (!next.recent && previous?.recent) next.recent = previous.recent;
+		if (!next.preview && previous?.preview) next.preview = previous.preview;
+		this.states.set(name, next);
+		if (ownerLive) {
+			this.foreignRuns.add(name);
+			if (owner) this.foreignOwners.set(name, owner);
+		} else {
+			this.releaseForeign(name);
+		}
+		if (
+			!previous ||
+			previous.state !== next.state ||
+			previous.lastEventAt !== next.lastEventAt ||
+			previous.note !== next.note ||
+			previous.taskId !== next.taskId ||
+			previous.currentTool !== next.currentTool ||
+			previous.currentToolName !== next.currentToolName ||
+			previous.totalActiveMs !== next.totalActiveMs ||
+			previous.recent !== next.recent ||
+			previous.preview !== next.preview
+		) {
+			this.revision += 1;
+			this.onChange();
+		}
+	}
+
+	/** Forget an external run mirror without touching the owner's file. */
+	private releaseForeign(name: string): void {
+		const mirrored = this.foreignRuns.has(name);
+		this.foreignRuns.delete(name);
+		this.foreignOwners.delete(name);
+		if (!mirrored || this.activeSessions.has(name)) return;
+		// The owner's file disappeared while it mirrored a live segment. That segment belongs to the vanished
+		// owner, so drop it here: settling it would bill another foreground's time to this instance,
+		// and persisting would write a status file this instance does not own.
+		const status = this.states.get(name);
+		if (!status || status.runStartedAt === undefined) return;
+		delete status.runStartedAt;
+		delete status.runOwner;
+		delete status.currentTool;
+		delete status.currentToolName;
+		status.state = "idle";
+		status.lastEventAt = Date.now();
+	}
+
+	/** Whether this instance owns the status row (active session or a persisted run stamped with this tracker identity). */
+	private tracksLocalRun(status: MemberStatus): boolean {
+		// persist stamps a redacted copy, so the in-memory row often has runStartedAt without runOwner yet: a non-foreign
+		// row with an open segment is therefore this tracker's own run, not a stale mirror.
+		return this.activeSessions.has(status.name) || (status.runStartedAt !== undefined &&
+			(!status.runOwner || status.runOwner.instanceId === this.ownerInstanceId));
+	}
+
+	/**
+	 * Take over a live external run found on disk when this instance holds a stale local state (idle/interrupted/recovered).
+	 * Without this, a run started in another foreground after our restart would be overwritten by our next persist.
+	 * Returns whether the row is now mirrored.
+	 */
+	private adoptForeignRun(name: string): boolean {
+		const local = this.states.get(name);
+		if (local && this.tracksLocalRun(local)) return false;
+		const saved = this.remoteStatus(name);
+		const active = saved?.state === "running" || saved?.state === "stuck" || saved?.state === "waiting";
+		if (!saved || !active || saved.runStartedAt === undefined || !ownerIsActive(saved.runOwner)) return false;
+		const next: MemberStatus = { ...saved };
+		if (!next.recent && local?.recent) next.recent = local.recent;
+		if (!next.preview && local?.preview) next.preview = local.preview;
+		this.foreignRuns.add(name);
+		if (saved.runOwner) this.foreignOwners.set(name, saved.runOwner);
+		this.states.set(name, next);
+		if (!local || local.state !== next.state || local.lastEventAt !== next.lastEventAt || local.taskId !== next.taskId) {
+			this.revision += 1;
+			this.onChange();
+		}
+		return true;
+	}
+
+	private recoverAbandonedRun(status: MemberStatus, now: number): void {
+		const endAt = status.lastEventAt && status.lastEventAt >= (status.runStartedAt ?? 0)
+			? status.lastEventAt
+			: now;
+		if (status.runStartedAt !== undefined) {
+			const seg = Math.max(0, endAt - status.runStartedAt);
+			if (seg > 0) {
+				status.priorRunMs = (status.priorRunMs ?? 0) + seg;
+				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
+			}
+		}
+		status.state = "interrupted";
+		status.note = NOTE_INTERRUPTED;
+		status.lastEventAt = now;
+		delete status.runStartedAt;
+		delete status.runOwner;
+		delete status.currentTool;
 	}
 
 	private settleRunSegment(status: MemberStatus, now: number, keepPrior: boolean): void {
@@ -861,6 +1050,7 @@ export class StatusTracker {
 				if (keepPrior) status.priorRunMs = (status.priorRunMs ?? 0) + seg;
 			}
 			delete status.runStartedAt;
+			delete status.runOwner;
 		}
 		if (!keepPrior) delete status.priorRunMs;
 		if (status.totalActiveMs && status.totalActiveMs > 0) {
@@ -932,7 +1122,26 @@ export class StatusTracker {
   * The object passed in must already be `redactStatus`-processed: it is not processed again here, avoiding repeated redaction
   * of the same state across multiple call layers.
 	 */
+	private stampRunOwner(status: MemberStatus): void {
+		if (status.runStartedAt === undefined) {
+			delete status.runOwner;
+			return;
+		}
+		if (!status.runOwner) {
+			const ticks = procStartTicks(process.pid);
+			status.runOwner = {
+				pid: process.pid,
+				...(ticks !== null ? { startTicks: ticks } : {}),
+				instanceId: this.ownerInstanceId,
+			};
+		}
+	}
+
 	private persist(status: MemberStatus): void {
+		// Another live tracker owns this run: this tracker only mirrors it for display and must never rewrite its file.
+		if (this.foreignRuns.has(status.name)) return;
+		this.releaseForeign(status.name);
+		this.stampRunOwner(status);
 		try {
 			setStatus(this.paths, status);
 		} catch (error) {
@@ -951,10 +1160,12 @@ export class StatusTracker {
 	begin(name: string, taskId?: string, options?: { resuming?: boolean; startedAt?: number }): MemberStatus {
 		const now = Date.now();
 		const current = this.states.get(name);
+		this.foreignRuns.delete(name);
 		const carryPrior = Boolean(
 			options?.resuming || (taskId && current?.taskId === taskId && current.state === "interrupted"),
 		);
 		if (current && this.activeSessions.has(name)) {
+			delete current.runOwner;
 			if (current.runStartedAt !== undefined) {
 				const seg = Math.max(0, now - current.runStartedAt);
 				if (seg > 0) current.totalActiveMs = (current.totalActiveMs ?? 0) + seg;
@@ -1031,6 +1242,8 @@ export class StatusTracker {
 	drop(name: string): void {
 		this.states.delete(name);
 		this.remote.delete(name);
+		this.foreignRuns.delete(name);
+		this.foreignOwners.delete(name);
 		this.activeTools.delete(name);
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
@@ -1046,6 +1259,8 @@ export class StatusTracker {
 		}
 		status.runStartedAt ??= now;
 		status.lastEventAt = now;
+		delete status.runOwner;
+		this.releaseForeign(status.name);
 		this.stuckWarned.delete(status.name);
 	}
 
@@ -1267,6 +1482,11 @@ export class StatusTracker {
 	tick(now = Date.now()): MemberStatus[] {
 		const freshlyStuck: MemberStatus[] = [];
 		for (const status of this.states.values()) {
+			if (!this.foreignRuns.has(status.name)) this.adoptForeignRun(status.name);
+			if (this.foreignRuns.has(status.name)) {
+				this.refreshForeignRun(status.name, now);
+				continue;
+			}
 			if (status.state !== "running") continue;
 			if ((this.activeTools.get(status.name) ?? 0) > 0) continue; // A tool is still running, do not judge it stuck.
 			if (this.streaming.has(status.name)) continue; // A model request is still open: a slow stream is not being stuck.
