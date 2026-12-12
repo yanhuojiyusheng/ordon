@@ -1,10 +1,12 @@
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -837,6 +839,180 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 			sentToBoss.some((text) => text.includes("[from user]\nplease review the README")),
 			`the line must reach the boss instead of failing with an unknown member: ${JSON.stringify(sentToBoss)}`,
 		).toBe(true);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// A roster that cannot be parsed must not crash the input hook: availability is unknown, so the answer is "no".
+it("P1 regression: a corrupted roster fails canTakeUserInput closed instead of throwing", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-corrupt-roster-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		// A cold start only creates a runtime when some on-disk state exists; an empty pause record is enough and keeps the team unpaused.
+		writeFileSync(
+			pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: false, reason: "", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-corrupt-roster",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		} as HookCtx & { cwd: string };
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w1");
+		expect(rt.canTakeUserInput(), "setup: a live focused member takes input").toBe(true);
+
+		// Synchronously corrupt the roster: the next judgment must re-read it, fail closed and never throw into the input line.
+		writeFileSync(paths.team, "{ this is not a roster");
+		let available: boolean | undefined;
+		expect(
+			() => {
+				available = rt.canTakeUserInput();
+			},
+			"a corrupted roster must not throw into the input hook",
+		).not.toThrow();
+		expect(available, "an unreadable roster must fail closed (no focused member takes input)").toBe(false);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// The judgment runs inside the input hook, so cross-process contention must cheaply fail closed instead of stalling the line.
+it("P1 regression: a state lock held by another writer fails the pause-state check closed within a short timeout instead of stalling the input line", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-lock-stall-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		// A cold start only creates a runtime when some on-disk state exists; an empty pause record is enough and keeps the team unpaused.
+		writeFileSync(
+			pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: false, reason: "", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-lock-stall",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		} as HookCtx & { cwd: string };
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w1");
+
+		// A real SQLite exclusive lock from another connection: the input hook must observe genuine cross-process contention.
+		mkdirSync(paths.locks, { recursive: true });
+		const stateHolder = new DatabaseSync(join(paths.locks, "state.sqlite"), { timeout: 0 });
+		stateHolder.exec("BEGIN EXCLUSIVE");
+		try {
+			const started = Date.now();
+			let available: boolean | undefined;
+			expect(
+				() => {
+					available = rt.canTakeUserInput();
+				},
+				"lock contention must be handled, not thrown into the input hook",
+			).not.toThrow();
+			const elapsed = Date.now() - started;
+			expect(available, "an unreachable pause-state read must fail closed").toBe(false);
+			expect(
+				elapsed,
+				`the input judgment must give up quickly under contention (actual ${elapsed}ms would stall the line)`,
+			).toBeLessThan(250);
+		} finally {
+			stateHolder.exec("ROLLBACK");
+			stateHolder.close();
+		}
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
 		StewardRuntime.prototype.start = origStart;

@@ -127,6 +127,9 @@ const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
 /** /** Cap of the completed member RPC reply cache: only enough to cover the redelivery window; overflow evicts in insertion order, never persisted. */
 const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
 
+/** /** Busy timeout for the input-availability judgment: it runs inside the synchronous input hook, so waiting the full 500ms cross-process lock timeout would visibly stall the user's line. */
+const INPUT_LOCK_TIMEOUT_MS = 100;
+
 /**
  *  * "Same-shape request" key for member RPC: member + the full payload minus `requestId` (key order normalized).
  *
@@ -1846,11 +1849,16 @@ export class StewardRuntime {
 		}
 		let available = false;
 		try {
-			withStateLock(this.paths, () => {
-				// Pause-state written by another foreground (including a single member's own pause) is only visible after re-reading the file.
-				this.loadPauseState();
-				available = this.targetTakesUserInput();
-			});
+			withStateLock(
+				this.paths,
+				() => {
+					// Pause-state written by another foreground (including a single member's own pause) is only visible after re-reading the file.
+					this.loadPauseState();
+					available = this.targetTakesUserInput();
+				},
+				// Fail closed fast when another process holds the state lock: the user is waiting on this keystroke, not on a retry loop.
+				{ timeoutMs: INPUT_LOCK_TIMEOUT_MS },
+			);
 		} catch {
 			return false;
 		}
