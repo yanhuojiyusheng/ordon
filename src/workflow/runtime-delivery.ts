@@ -33,7 +33,7 @@ import {
 import { planCounts } from "./task-plan.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { inspectWorktreeValidity, isDepartmentWorktree } from "./worktree.js";
+import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
@@ -1267,16 +1267,11 @@ export class DeliveryController {
 						if (this.host.stopped || this.host.closing) return;
 						// Fire-and-forget keeps the RPC reply off the child's idle wait, but the outcome must not disappear: a timed-out cwd switch is exactly the
 						// case where the member keeps a ghost shared lock on the new department worktree, so surface it instead of silently dropping the promise.
-						void this.host
-							.bindMemberWorktree(actor.name, ensured.record)
-							.then((warn) => {
-								if (warn) this.host.onWarning(`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${warn}`);
-							})
-							.catch((error: Error) => {
-								this.host.onWarning(
-									`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${error.message}. Run worktree({ action: "init" }) again to retry the switch and release any stale hold.`,
-								);
-							});
+						void this.bindDeferredHome(actor, ensured.record, dept).catch((error: Error) => {
+							this.host.onWarning(
+								`${actor.name} could not switch into the department worktree (${ensured.record.path}): ${error.message}. Run worktree({ action: "init" }) again to retry the switch and release any stale hold.`,
+							);
+						});
 					});
 				}
 				const note = alreadyBound
@@ -1417,6 +1412,43 @@ export class DeliveryController {
 		}
 		const dropped = await this.host.settleWorktree(taskId, "drop");
 		return { ok: dropped.ok, text: modelText(dropped) };
+	}
+
+	/**
+	 * Apply a deferred `worktree init` residency only if the reply window did not restructure the member away.
+	 *
+	 * The `setImmediate` gap can span an org change (`appointManager` demoting the starter while the new manager takes the department). A stale
+	 * record must not outlive that: bind only when the same generation is still the incumbent manager of that very department main branch, otherwise
+	 * the latest roster's own rebind/residency owns the binding (the old checkout is released by `reconcileHomeBinding`).
+	 */
+	private async bindDeferredHome(actor: MemberIdentity, record: WorktreeRecord, dept: string): Promise<void> {
+		if (!this.deferredHomeCurrent(actor, record, dept)) return;
+		// The coordinator resets an older binding before switching in; an org change landing inside that await is exactly the stale window,
+		// so carry the same check across the boundary and let it re-verify before taking the new lock.
+		const guarded = { ...record, stillCurrent: (): boolean => this.deferredHomeCurrent(actor, record, dept) };
+		const warn = await this.host.bindMemberWorktree(actor.name, guarded);
+		if (warn) this.host.onWarning(`${actor.name} could not switch into the department worktree (${record.path}): ${warn}`);
+	}
+
+	/** Whether the deferred reply is still the incumbent manager of that very department main branch (fresh disk snapshot, never a stale snapshot). */
+	private deferredHomeCurrent(actor: MemberIdentity, record: WorktreeRecord, dept: string): boolean {
+		// A disk read failure keeps only an in-memory snapshot that may already be outdated: skip rather than bind on an unverified position.
+		try {
+			this.host.reload();
+		} catch {
+			return false;
+		}
+		const latest = this.host.team.members[actor.name];
+		const home = this.host.homeWorktreeOf(actor.name);
+		return Boolean(
+			latest &&
+				latest.name !== "boss" &&
+				(latest.generation ?? 1) === actor.generation &&
+				latest.department?.trim() === dept &&
+				home &&
+				home.taskId === record.taskId &&
+				home.path === record.path,
+		);
 	}
 
 	async handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {

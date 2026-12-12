@@ -291,17 +291,28 @@ export class WorktreeCoordinator {
 	}
 
 	/** Bind a member session (e.g. a department manager) to a given worktree directory and hold the shared lock; once switched in it can read and write freely inside the department main branch. */
-	async bindMemberWorktree(member: string, record: WorktreeRecord): Promise<string | undefined> {
+	async bindMemberWorktree(member: string, record: WorktreeRecord & { stillCurrent?: () => boolean }): Promise<string | undefined> {
 		const current = this.boundWorktrees.get(member);
 		if (current?.dir === record.path) return undefined;
 		if (current) {
 			const warn = await this.releaseWorktree(member);
 			if (warn) return warn;
+			// A newer binding installed while the old one was being reset belongs to someone else: never release or replace it.
+			if (this.boundWorktrees.has(member)) return undefined;
+			// That reset is an async boundary: the caller's authorization can expire while it runs, so re-check before taking the new lock.
+			if (record.stillCurrent && !record.stillCurrent()) return undefined;
 		}
 		const lockFile = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		try {
-			release = acquireWorktreeLock(lockFile, "shared");
+			const acquired = acquireWorktreeLock(lockFile, "shared");
+			// Resets of the same checkout can overlap (a stale binder racing the owner's rebind); a lock is closed exactly once even when both observed it.
+			let closed = false;
+			release = () => {
+				if (closed) return;
+				closed = true;
+				acquired();
+			};
 			this.boundWorktrees.set(member, { release, dir: record.path });
 			await this.pool.setMemberDir(member, record.path, lockFile);
 			return undefined;
