@@ -36,6 +36,7 @@ import {
 import { evaluateHire } from "../team/hire.js";
 import {
 	addRecall,
+	cloneTeam,
 	dissolveDepartment,
 	expireRecalls,
 	fireMembers,
@@ -1477,7 +1478,9 @@ export class RosterController {
 	}
 
 	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
-		const team = structuredClone(this.host.team);
+		// Not a bare `structuredClone`: staging the batch on a deep copy must keep every name-keyed table null-prototype, or a prototype-key
+		// member name reads as an inherited function and the validator rejects a whole batch as "member already exists".
+		const team = cloneTeam(this.host.team);
 		const beforeBindings = this.teamBindingMap(team);
 		const warnings: string[] = [];
 		let added: Member[];

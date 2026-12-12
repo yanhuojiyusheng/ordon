@@ -832,7 +832,9 @@ export class ViewFeed {
 	}
 
 	activeBubbles(now = Date.now()): Record<string, CardBubble> {
-		const out: Record<string, CardBubble> = {};
+		// Null-prototype container: the table is keyed by member name, and a member legally named `constructor`/`toString` would otherwise
+		// make an *absent* bubble read as an inherited function from `Object.prototype`.
+		const out = Object.create(null) as Record<string, CardBubble>;
 		for (const [key, bubble] of this.bubbles) {
 			if (bubble.expiresAt > now) out[key] = bubble;
 			else this.bubbles.delete(key);
@@ -841,7 +843,8 @@ export class ViewFeed {
 	}
 
 	activeTransitions(now = Date.now()): Record<string, CardTransition> {
-		const out: Record<string, CardTransition> = {};
+		// Same name-keyed dictionary rule as `activeBubbles` above.
+		const out = Object.create(null) as Record<string, CardTransition>;
 		for (const [key, tr] of this.transitions) {
 			if (now - tr.startedAt < TRANSITION_TTL_MS) out[key] = tr;
 			else this.transitions.delete(key);
