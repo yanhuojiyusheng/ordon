@@ -130,7 +130,7 @@ export const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp
 export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
 
 /** Whitelist of tools from which only safe collaboration metadata may be extracted (M13 redaction). */
-const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "report", "finish_task"]);
+const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "deliver", "report", "finish_task"]);
 
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
@@ -235,7 +235,7 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 							entry.target = target;
 						}
 						const taskId = shortMetaString(argsObj.taskId);
-						if (taskId && (name === "report" || name === "finish_task" || name === "rework_task" || name === "talk")) {
+						if (taskId && (name === "deliver" || name === "report" || name === "finish_task" || name === "rework_task" || name === "talk")) {
 							entry.taskId = taskId;
 						} else if (name === "finish_task" && Array.isArray(argsObj.taskIds)) {
 							const ids = argsObj.taskIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());

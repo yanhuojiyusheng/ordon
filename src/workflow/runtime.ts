@@ -615,6 +615,7 @@ export class StewardRuntime {
 			const generation = "generation" in event ? event.generation : undefined;
 			if (
 				event.kind === "report" ||
+				event.kind === "deliver" ||
 				event.kind === "delegate" ||
 				event.kind === "note" ||
 				event.kind === "talk" ||
@@ -633,6 +634,8 @@ export class StewardRuntime {
 				const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
 				if (event.kind === "report") {
 					this.delivery.deliverReport(sender, event);
+				} else if (event.kind === "deliver") {
+					this.delivery.deliverDeliverable(sender, event);
 				} else if (event.kind === "talk") {
 					void this.delivery.handleMemberTalk(actor, event);
 				} else if (event.kind === "rework_task") {

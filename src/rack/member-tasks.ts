@@ -30,6 +30,9 @@ export interface DiskTaskRecord {
 	taskFile?: string;
 	worktreeBranch?: string;
 	reportPath?: string;
+	reworkCount?: number;
+	deliverableVersion?: number;
+	deliverablePath?: string;
 	plan?: unknown;
 }
 
@@ -446,6 +449,10 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
 			const wt = found.worktreeBranch ? `\nworktree: ${found.worktreeBranch}` : "";
+			const deliverableLine =
+				typeof found.deliverablePath === "string" && found.deliverablePath.trim()
+					? `\nDeliverable: v${typeof found.deliverableVersion === "number" && found.deliverableVersion >= 1 ? Math.floor(found.deliverableVersion) : 1} (${found.deliverablePath.trim()})`
+					: "";
 			const targetLine = found.target !== memberName ? `\nOwner: ${found.target}` : "";
 			const titleLine = found.title ? `\nTitle: ${found.title}` : "";
 			let parentLine = "";
@@ -478,7 +485,7 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 

@@ -1,8 +1,9 @@
 import { expect, it } from "vitest";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
+import { createDeliverTool } from "../../src/tools/member/deliver.js";
 import { createReportTool } from "../../src/tools/member/report.js";
-import type { ReportEvent } from "../../src/workflow/runtime-types.js";
-import { DONE_REPORT_MAX_CHARS, EXPLORER_DONE_REPORT_MAX_CHARS, doneReportMaxChars } from "../../src/workflow/report.js";
+import { DELIVERABLE_MAX_CHARS } from "../../src/workflow/deliverable.js";
+import type { DeliverEvent, ReportEvent } from "../../src/workflow/runtime-types.js";
 
 type Receipt = { isError?: boolean; content: Array<{ type: string; text?: string }> };
 
@@ -26,63 +27,46 @@ async function call(tool: unknown, id: string, params: Record<string, unknown>):
 	return execute(id, params, undefined, undefined, {});
 }
 
-function collector(emitted: ReportEvent[]): (event: RackEvent) => boolean {
-	return (event: RackEvent) => {
-		emitted.push(event as ReportEvent);
+it("deliver: all roles share the unified 8000-character body cap (refused at 8001, accepted at 8000)", async () => {
+	expect(DELIVERABLE_MAX_CHARS).toBe(8000);
+	const prefixLen = "## Summary\n\n".length;
+	for (const role of ["worker", "reviewer", "manager", "explorer"] as const) {
+		const emitted: DeliverEvent[] = [];
+		const tool = createDeliverTool(1, role, (ev: RackEvent) => {
+			emitted.push(ev as DeliverEvent);
+			return true;
+		});
+		const refused = await call(tool, `${role}-8001`, {
+			taskId: `t-${role}`,
+			summary: "x".repeat(DELIVERABLE_MAX_CHARS - prefixLen + 1),
+		});
+		expect(refused.isError, `${role}: an 8001-char deliverable body must be refused`).toBe(true);
+		expect(textOf(refused)).toContain("8000");
+		expect(emitted.length, `${role}: refused deliverable must not emit`).toBe(0);
+
+		const accepted = await call(tool, `${role}-8000`, {
+			taskId: `t-${role}`,
+			summary: "x".repeat(DELIVERABLE_MAX_CHARS - prefixLen),
+		});
+		expect(accepted.isError, `${role}: an 8000-char deliverable body must be accepted`).toBeFalsy();
+		expect(emitted.length === 1 && emitted[0]!.kind === "deliver").toBe(true);
+	}
+});
+
+it("report: rejects kind='done' with guidance to use deliver, while progress and blocker remain uncapped", async () => {
+	const emitted: ReportEvent[] = [];
+	const worker = createReportTool(1, "worker", "fix", (ev: RackEvent) => {
+		emitted.push(ev as ReportEvent);
 		return true;
-	};
-}
-
-it("report(done): the unified 600-character budget and explorer 6000-character investigation budget are the single runtime source", () => {
-	expect(DONE_REPORT_MAX_CHARS).toBe(600);
-	expect(EXPLORER_DONE_REPORT_MAX_CHARS).toBe(6000);
-	expect(doneReportMaxChars("worker")).toBe(600);
-	expect(doneReportMaxChars("reviewer")).toBe(600);
-	expect(doneReportMaxChars("manager")).toBe(600);
-	expect(doneReportMaxChars("explorer")).toBe(6000);
-});
-
-it("report(done): a reviewer shares the unified 600-character budget (refused at 601, accepted at 600)", async () => {
-	const emitted: ReportEvent[] = [];
-	const reviewer = createReportTool(1, "reviewer", collector(emitted));
-	const refused = await call(reviewer, "r-601", { kind: "done", taskId: "t-review", text: "x".repeat(601) });
-	expect(refused.isError, "a 601-character reviewer done body must be refused at runtime").toBe(true);
-	expect(textOf(refused)).toContain("600");
-	expect(emitted.length, "a refused over-budget report must not be delivered").toBe(0);
-
-	const accepted = await call(reviewer, "r-600", { kind: "done", taskId: "t-review", text: "x".repeat(600) });
-	expect(accepted.isError).toBeFalsy();
-	expect(emitted.length === 1 && emitted[0]!.reportKind === "done", "an exactly-600 reviewer done body must be delivered").toBe(true);
-});
-
-it("report(done): a worker keeps 600 and is refused above it, while progress/blocker are uncapped", async () => {
-	const emitted: ReportEvent[] = [];
-	const worker = createReportTool(1, "worker", "fix", collector(emitted));
-	const refused = await call(worker, "w-601", { kind: "done", taskId: "t-work", text: "x".repeat(601) });
-	expect(refused.isError, "a 601-character worker done body must be refused at runtime").toBe(true);
-	expect(textOf(refused)).toContain("600");
+	});
+	const refusedDone = await call(worker, "w-done", { kind: "done", taskId: "t-work", text: "finished" });
+	expect(refusedDone.isError, "report(kind='done') must be refused").toBe(true);
+	expect(textOf(refusedDone)).toContain("deliver");
 	expect(emitted.length).toBe(0);
-
-	const accepted = await call(worker, "w-600", { kind: "done", taskId: "t-work", text: "x".repeat(600) });
-	expect(accepted.isError).toBeFalsy();
-	expect(emitted.length === 1 && emitted[0]!.reportKind === "done").toBe(true);
 
 	const progress = await call(worker, "w-p", { kind: "progress", text: "x".repeat(1200) });
-	expect(progress.isError, "progress milestones must not inherit the done budget").toBeFalsy();
+	expect(progress.isError, "progress milestones must remain uncapped").toBeFalsy();
 	const blocker = await call(worker, "w-b", { kind: "blocker", text: "x".repeat(1200) });
-	expect(blocker.isError, "blocker alerts must not inherit the done budget").toBeFalsy();
-	expect(emitted.length).toBe(3);
-});
-
-it("report(done): explorer gets a 6000-character investigation report budget (refused at 6001, accepted at 6000)", async () => {
-	const emitted: ReportEvent[] = [];
-	const explorer = createReportTool(1, "explorer", collector(emitted));
-	const refused = await call(explorer, "e-6001", { kind: "done", taskId: "t-exp", text: "x".repeat(6001) });
-	expect(refused.isError, "a 6001-character explorer done body must be refused at runtime").toBe(true);
-	expect(textOf(refused)).toContain("6000");
-	expect(emitted.length).toBe(0);
-
-	const accepted = await call(explorer, "e-6000", { kind: "done", taskId: "t-exp", text: "x".repeat(6000) });
-	expect(accepted.isError).toBeFalsy();
-	expect(emitted.length === 1 && emitted[0]!.reportKind === "done", "an exactly-6000 explorer done body must be delivered").toBe(true);
+	expect(blocker.isError, "blocker alerts must remain uncapped").toBeFalsy();
+	expect(emitted.length).toBe(2);
 });

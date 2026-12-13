@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, relative } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { NotPromise } from "../project/lock.js";
 import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
@@ -1027,7 +1027,11 @@ export class TaskController {
 
 		const fromLabel = from === "boss" ? "boss" : this.host.codenameOf(from);
 		const taskHeader = mentionsIdentifier(cleanText, taskId) ? "" : ` (task ${taskId})`;
-		const reworkMessage = `[rework from ${fromLabel}]${taskHeader}\n${cleanText}`;
+		const prevDeliverableNote = initialRec.deliverablePath
+			? `\nPrevious deliverable: v${initialRec.deliverableVersion ?? 1} (${relative(this.host.paths.projectRoot, initialRec.deliverablePath)})`
+			: "";
+		const storedReworkText = `${cleanText}${prevDeliverableNote}`;
+		const reworkMessage = `[rework from ${fromLabel}]${taskHeader}\n${storedReworkText}`;
 		const sessionId = this.host.options.sessionId;
 		const memberDirNow = this.host.pool.memberDir(target.name);
 
@@ -1153,7 +1157,7 @@ export class TaskController {
 						plan.appendOnly = true;
 						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
-						rec.lastReworkText = cleanText;
+						rec.lastReworkText = storedReworkText;
 						persistedReworkText = true;
 						this.backfillPriorReportKey(rec);
 						markDirty();
@@ -1167,7 +1171,7 @@ export class TaskController {
 							// A rework reopens accounting: the previous round's "done" marker must not suppress this round's metric,
 							// or an aborted/cancelled rework round would lose its whole increment (the metric gate reads this marker).
 							rec.metricStatus = undefined;
-							rec.lastReworkText = cleanText;
+							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
 							markDirty();
 							return { id: taskId, kind: "R3", plan, delivery };
@@ -1180,7 +1184,7 @@ export class TaskController {
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = cleanText;
+							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
 							this.backfillPriorReportKey(rec);
@@ -1193,7 +1197,7 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = cleanText;
+							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
 							rec.run.reworkPrompt = plan.prompt;
 							if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
@@ -1207,7 +1211,7 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = cleanText;
+							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
@@ -1215,7 +1219,7 @@ export class TaskController {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
-						rec.lastReworkText = cleanText;
+						rec.lastReworkText = storedReworkText;
 						rec.reworkCount = nextReworkCount;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
@@ -1226,7 +1230,7 @@ export class TaskController {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
-						rec.lastReworkText = cleanText;
+						rec.lastReworkText = storedReworkText;
 						rec.reworkCount = (rec.reworkCount ?? 0) + 1;
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
@@ -1246,7 +1250,7 @@ export class TaskController {
 						}
 						// Whether or not that round has already started, the latest rework requirement must be written in the same ledger transaction as this activation;
 						// once it has started, only the body is appended and generation/run are untouched (a live turn's credential belongs to itself).
-						rec.lastReworkText = cleanText;
+						rec.lastReworkText = storedReworkText;
 						markDirty();
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
@@ -1264,7 +1268,7 @@ export class TaskController {
 								rec.run.reworkPrompt = plan.prompt;
 								this.backfillPriorReportKey(rec);
 							}
-							rec.lastReworkText = cleanText;
+							rec.lastReworkText = storedReworkText;
 							persistedReworkText = true;
 							markDirty();
 						}
@@ -1817,6 +1821,9 @@ export class TaskController {
 			const rec = this.host.assignedTasks.get(cleanId);
 			if (rec) {
 				const wt = rec.worktreeBranch ? `\nworktree: ${rec.worktreeBranch}` : "";
+				const deliverableLine = rec.deliverablePath
+					? `\nDeliverable: v${rec.deliverableVersion ?? 1} (${relative(this.host.paths.projectRoot, rec.deliverablePath)})`
+					: "";
 				const titleLine = rec.title ? `\nTitle: ${rec.title}` : "";
 				const parentLine = rec.parentTaskId ? `\nParent task: ${rec.parentTaskId}` : "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
@@ -1832,7 +1839,7 @@ export class TaskController {
 					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${wt}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -2551,7 +2558,7 @@ export class TaskController {
 						.filter(Boolean)
 						.join("\n\n");
 					finalReply = replyStr;
-					if (replyStr || !existsSync(reportPath)) {
+					if ((replyStr || !existsSync(reportPath)) && !(snap.deliverablePath && existsSync(snap.deliverablePath))) {
 						try {
 							mkdirSync(dirname(reportPath), { recursive: true });
 							const body = renderReport({
@@ -2766,6 +2773,8 @@ export class TaskController {
 					closedByLabel: actorLabel,
 					...(worktreeBranch ? { worktreeBranch } : {}),
 					...(reportPath ? { reportPath } : {}),
+					...(finalRec.deliverableVersion !== undefined ? { deliverableVersion: finalRec.deliverableVersion } : {}),
+					...(finalRec.deliverablePath ? { deliverablePath: finalRec.deliverablePath } : {}),
 					...(summaryText ? { summary: summaryText } : {}),
 				}, {
 					// Warnings must be forwarded to the UI through the host: console.warn inside the process only reaches the rack's stderr tail and is invisible to the user.
@@ -4576,19 +4585,22 @@ export class TaskController {
 					cleanupWarning,
 				});
 				// Atomically publish the report inside the lock first, then advance `pending_review` and clear `run`:
-				// if publishing the report fails, the ledger stays as it is (`run` still there) for recovery to settle again;
-				// never again a lost-report window of "ledger already cleared run, report not yet renamed".
-				try {
-					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
-					mkdirSync(dirname(reportPath), { recursive: true });
-					writeFileSync(tmp, body, "utf8");
-					renameSync(tmp, reportPath);
+				// if an immutable versioned deliverable was already persisted by `deliver`, keep it untouched.
+				if (rec.deliverablePath && existsSync(rec.deliverablePath)) {
 					published = true;
-				} catch {
+				} else {
 					try {
-						unlinkSync(tmp);
-					} catch {}
-					return undefined;
+						if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
+						mkdirSync(dirname(reportPath), { recursive: true });
+						writeFileSync(tmp, body, "utf8");
+						renameSync(tmp, reportPath);
+						published = true;
+					} catch {
+						try {
+							unlinkSync(tmp);
+						} catch {}
+						return undefined;
+					}
 				}
 				if (explorerAutoClose) {
 					if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
@@ -4693,8 +4705,10 @@ export class TaskController {
 								durationMs: Math.max(0, finishedAt - closed.createdAt),
 								closedBy: target,
 								closedByLabel: this.host.codenameOf(target),
-								reportPath,
-								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(reportPath)),
+								reportPath: closed.deliverablePath ?? reportPath,
+								...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
+								...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
+								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closed.deliverablePath ?? reportPath)),
 							});
 						} catch {
 							// Best-effort history append.
@@ -4867,15 +4881,17 @@ export class TaskController {
 						: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
 					cleanupWarning,
 				});
-				try {
-					mkdirSync(dirname(reportPath), { recursive: true });
-					const tmp = `${reportPath}.${process.pid}.tmp`;
-					writeFileSync(tmp, body, "utf8");
-					renameSync(tmp, reportPath);
-				} catch (err) {
-					reportError = (err as Error).message;
-					// A failed publish (report path taken by a directory / rename failure) likewise must not leave *.tmp debris behind.
-					cleanupReportTmp(reportPath);
+				if (!(res.record.deliverablePath && existsSync(res.record.deliverablePath))) {
+					try {
+						mkdirSync(dirname(reportPath), { recursive: true });
+						const tmp = `${reportPath}.${process.pid}.tmp`;
+						writeFileSync(tmp, body, "utf8");
+						renameSync(tmp, reportPath);
+					} catch (err) {
+						reportError = (err as Error).message;
+						// A failed publish (report path taken by a directory / rename failure) likewise must not leave *.tmp debris behind.
+						cleanupReportTmp(reportPath);
+					}
 				}
 				try {
 					const afterUsage = this.host.usageOf(target);
@@ -4927,8 +4943,10 @@ export class TaskController {
 							durationMs: Math.max(0, finishedAt - res.record.createdAt),
 							closedBy: target,
 							closedByLabel: this.host.codenameOf(target),
-							reportPath,
-							summary: summarizeReceipt(res.text, undefined, taskId, basename(reportPath)),
+							reportPath: res.record.deliverablePath ?? reportPath,
+							...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
+							...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
+							summary: summarizeReceipt(res.text, undefined, taskId, basename(res.record.deliverablePath ?? reportPath)),
 						});
 					} catch {
 						// Best-effort history append.

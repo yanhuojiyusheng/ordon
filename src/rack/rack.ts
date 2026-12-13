@@ -1488,7 +1488,16 @@ async function openMemberSession(
 		}
 		return disk.tasks.flatMap((r) =>
 			r.target === name && typeof r.taskId === "string" && r.taskId
-				? [{ taskId: r.taskId, ...(r.state ? { state: r.state } : {}) }]
+				? [
+						{
+							taskId: r.taskId,
+							...(r.state ? { state: r.state } : {}),
+							...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
+							...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
+								? { deliverableVersion: r.deliverableVersion }
+								: {}),
+						},
+					]
 				: [],
 		);
 	};
@@ -1506,6 +1515,26 @@ async function openMemberSession(
 					(event.kind === "delegate" && "task" in event && Boolean(event.task))
 				) {
 					entry.awaitingReply = true;
+				} else if (event.kind === "deliver") {
+					entry.awaitingReply = false;
+					let openTasks: Array<{ taskId: string; state?: string }> = [];
+					try {
+						openTasks = listOwnOpenTasks();
+					} catch {
+						openTasks = [];
+					}
+					if (
+						shouldDeferAndSealDoneReport({
+							busy: entry.busy,
+							escalate: false,
+							taskId: event.taskId,
+							openTasks,
+						})
+					) {
+						entry.doneSealedTaskId = event.taskId;
+						entry.deferredDoneReports.push(event);
+						return true;
+					}
 				} else if (event.kind === "report") {
 					if (event.reportKind === "blocker") entry.awaitingReply = true;
 					else if (event.reportKind === "done") {

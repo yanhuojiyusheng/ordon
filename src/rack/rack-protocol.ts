@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
+import type { DeliverableFields } from "../workflow/deliverable.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
@@ -301,6 +302,15 @@ export type RackEvent =
 			severity?: "normal" | "critical";
 			reason?: string;
 	  }
+	/** Formal versioned task deliverable (`deliver` tool): validated on member side, persisted atomically as `<taskId>.v<N>.md` by the foreground. */
+	| {
+			kind: "deliver";
+			generation: number;
+			taskId: string;
+			fields: DeliverableFields;
+			body: string;
+			expectedVersion?: number;
+	  }
 	/** Pure conversation message (creates no task, does not reactivate task state, attaches no worktree; available to everyone within their authorization). */
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
@@ -463,10 +473,10 @@ export type RackFrame =
  * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
-	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"],
+	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "deliver", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
+	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
 };
 
 /** Backwards-compatible name: worker's tool set is the default tool set. */
@@ -589,7 +599,7 @@ export function checkPostDoneToolCall(
 	const toolName = record.toolName?.trim() || "more tools";
 	return {
 		block: true,
-		reason: `Task ${sealedTaskId} was already submitted via report(kind="done"); do not call ${toolName} — end this turn now with a brief closing line so your superior can review and merge.`,
+		reason: `Task ${sealedTaskId} was already submitted via deliver; do not call ${toolName} — end this turn now with a brief closing line so your superior can review and merge.`,
 	};
 }
 

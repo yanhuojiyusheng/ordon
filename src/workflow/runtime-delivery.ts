@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
-import { reportFile, sessionFile } from "../project/paths.js";
+import { basename, dirname, relative } from "node:path";
+import { memberDeliverableFile, memberDeliverablesDir, reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import { RackNotSentError } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
@@ -13,12 +13,20 @@ import { departmentOfVacated, loadHandover, push as pushHandover } from "./hando
 import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
+import {
+	formatDeliverableReceiptBody,
+	nextDeliverableVersion,
+	renderDeliverableDocument,
+	writeDeliverableAtomic,
+	type DeliverableFields,
+} from "./deliverable.js";
 import { clipText, renderReport, summarizeReceipt } from "./report.js";
 import { appendTaskHistory } from "./task-history.js";
 import {
 	messageFrom,
 	type BoardEvent,
 	type DelegateEvent,
+	type DeliverEvent,
 	type DeptEvent,
 	type FinishTaskEvent,
 	type MemberIdentity,
@@ -649,7 +657,29 @@ export class DeliveryController {
 		return department ? "handover" : "unroutable";
 	}
 
-	deliverReport(sender: Member, event: ReportEvent): void {
+	deliverDeliverable(sender: Member, event: DeliverEvent): void {
+		this.deliverReport(
+			sender,
+			{
+				kind: "report",
+				generation: event.generation,
+				text: event.body,
+				escalate: false,
+				reportKind: "done",
+				taskId: event.taskId,
+			},
+			{
+				fields: event.fields,
+				body: event.body,
+			},
+		);
+	}
+
+	deliverReport(
+		sender: Member,
+		event: ReportEvent,
+		deliverable?: { fields: DeliverableFields; body: string },
+	): void {
 		const isProgress = event.reportKind === "progress";
 		const isDone = event.reportKind === "done";
 		const from = sender.codename;
@@ -687,10 +717,16 @@ export class DeliveryController {
 		const routeTask = linkedTask ?? staleOwnedTask;
 		// The routing snapshot obtained when the in-lock registration succeeded: routing/settlement after registration only trusts it,
 		// never the pre-reload snapshot nor a re-read of shared memory. Non-empty means "registered / settled".
-		let registeredRecord: { assigner: string; assignerDepartment?: string } | undefined;
+		let registeredRecord: {
+			assigner: string;
+			assignerDepartment?: string;
+			deliverableVersion?: number;
+			deliverablePath?: string;
+		} | undefined;
 		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
 		const isExplorerDone = isDone && sender.role === "explorer";
+		const senderGen = sender.generation ?? 1;
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
 		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
@@ -705,7 +741,18 @@ export class DeliveryController {
 				rootTaskId?: string;
 				text: string;
 				reportPath?: string;
+				deliverableVersion?: number;
+				deliverablePath?: string;
 				createdAt: number;
+			} | undefined;
+			let pendingDeliverableWrite: {
+				version: number;
+				path: string;
+				previousVersion?: number;
+				previousPath?: string;
+				title?: string;
+				worktreeBranch?: string;
+				worktreePath?: string;
 			} | undefined;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
@@ -713,6 +760,31 @@ export class DeliveryController {
 				if (!rec || rec.target !== sender.name) return { registered: false };
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
+				let delVersion: number | undefined;
+				let delPath: string | undefined;
+				if (deliverable) {
+					const delDir = memberDeliverablesDir(this.host.paths, sender.name, senderGen);
+					const prevVersion = rec.deliverableVersion ?? (rec.reworkCount && rec.reworkCount > 0 ? rec.reworkCount : 0);
+					delVersion = nextDeliverableVersion(delDir, doneTaskId, prevVersion);
+					delPath = memberDeliverableFile(this.host.paths, sender.name, doneTaskId, delVersion, senderGen);
+					const previousVersion = delVersion > 1 ? delVersion - 1 : undefined;
+					const previousPath = previousVersion
+						? (rec.deliverablePath ?? memberDeliverableFile(this.host.paths, sender.name, doneTaskId, previousVersion, senderGen))
+						: undefined;
+					const wt = this.host.worktreeOf(doneTaskId);
+					rec.deliverableVersion = delVersion;
+					rec.deliverablePath = delPath;
+					rec.reportPath = delPath;
+					pendingDeliverableWrite = {
+						version: delVersion,
+						path: delPath,
+						...(previousVersion ? { previousVersion } : {}),
+						...(previousPath ? { previousPath } : {}),
+						...(rec.title ? { title: rec.title } : {}),
+						...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
+						...(wt?.path ? { worktreePath: wt.path } : {}),
+					};
+				}
 				if (standaloneExplorerAutoClose) {
 					closedExplorerSnapshot = {
 						assigner: rec.assigner,
@@ -723,6 +795,8 @@ export class DeliveryController {
 						rootTaskId: rec.rootTaskId,
 						text: rec.text,
 						reportPath: rec.reportPath,
+						deliverableVersion: rec.deliverableVersion,
+						deliverablePath: rec.deliverablePath,
 						createdAt: rec.createdAt,
 					};
 					tasks.delete(doneTaskId);
@@ -731,31 +805,66 @@ export class DeliveryController {
 				}
 				markDirty();
 				// Pass the in-lock snapshot: another front end may have changed assigner/reassigned the task inside the lock, so the pre-reload `routeTask` cannot be reused.
-				return { registered: true, record: { assigner: rec.assigner, assignerDepartment: rec.assignerDepartment } };
+				return {
+					registered: true,
+					record: {
+						assigner: rec.assigner,
+						assignerDepartment: rec.assignerDepartment,
+						...(delVersion !== undefined ? { deliverableVersion: delVersion } : {}),
+						...(delPath !== undefined ? { deliverablePath: delPath } : {}),
+					},
+				};
 			}, {
 				afterWrite: (res) => {
-					if (!standaloneExplorerAutoClose || !res.registered || !closedExplorerSnapshot || this.host.closing) return;
+					if (!res.registered || this.host.closing) return;
+					if (deliverable && pendingDeliverableWrite) {
+						try {
+							const doc = renderDeliverableDocument(deliverable.fields, {
+								taskId: doneTaskId,
+								title: pendingDeliverableWrite.title,
+								version: pendingDeliverableWrite.version,
+								previousVersion: pendingDeliverableWrite.previousVersion,
+								previousPath: pendingDeliverableWrite.previousPath
+									? relative(this.host.paths.projectRoot, pendingDeliverableWrite.previousPath)
+									: undefined,
+								authorName: sender.name,
+								authorCodename: sender.codename,
+								authorRole: sender.role,
+								worktreeBranch: pendingDeliverableWrite.worktreeBranch,
+								worktreePath: pendingDeliverableWrite.worktreePath,
+							});
+							writeDeliverableAtomic(pendingDeliverableWrite.path, doc);
+						} catch {
+							// Deliverable write failure must not block ledger update or superior notification.
+						}
+					}
+					if (!standaloneExplorerAutoClose || !closedExplorerSnapshot) return;
 					const now = Date.now();
-					const reportPath = closedExplorerSnapshot.reportPath ?? reportFile(this.host.paths, doneTaskId, sender.name, sender.generation ?? 1);
-					const reportBody = renderReport({
-						taskId: doneTaskId,
-						member: sender.name,
-						task: closedExplorerSnapshot.text,
-						reply: event.text,
-						delivery: event.text,
-						startedAt: closedExplorerSnapshot.createdAt,
-						finishedAt: now,
-						sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name, sender.generation ?? 1),
-						selfEdits: this.host.planState.selfEditCount,
-						outcome: { status: "done", text: event.text },
-					});
-					try {
-						mkdirSync(dirname(reportPath), { recursive: true });
-						const tmp = `${reportPath}.${process.pid}.tmp`;
-						writeFileSync(tmp, reportBody, "utf8");
-						renameSync(tmp, reportPath);
-					} catch {
-						// Report file write failure must not block archiving or delivery.
+					const reportPath =
+						closedExplorerSnapshot.deliverablePath ??
+						closedExplorerSnapshot.reportPath ??
+						reportFile(this.host.paths, doneTaskId, sender.name, senderGen);
+					if (!deliverable) {
+						const reportBody = renderReport({
+							taskId: doneTaskId,
+							member: sender.name,
+							task: closedExplorerSnapshot.text,
+							reply: event.text,
+							delivery: event.text,
+							startedAt: closedExplorerSnapshot.createdAt,
+							finishedAt: now,
+							sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name, senderGen),
+							selfEdits: this.host.planState.selfEditCount,
+							outcome: { status: "done", text: event.text },
+						});
+						try {
+							mkdirSync(dirname(reportPath), { recursive: true });
+							const tmp = `${reportPath}.${process.pid}.tmp`;
+							writeFileSync(tmp, reportBody, "utf8");
+							renameSync(tmp, reportPath);
+						} catch {
+							// Report file write failure must not block archiving or delivery.
+						}
 					}
 					try {
 						appendTaskHistory(this.host.paths, {
@@ -777,6 +886,12 @@ export class DeliveryController {
 							closedBy: sender.name,
 							closedByLabel: from,
 							reportPath,
+							...(closedExplorerSnapshot.deliverableVersion !== undefined
+								? { deliverableVersion: closedExplorerSnapshot.deliverableVersion }
+								: {}),
+							...(closedExplorerSnapshot.deliverablePath
+								? { deliverablePath: closedExplorerSnapshot.deliverablePath }
+								: {}),
 							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
 						});
 					} catch {
@@ -880,10 +995,24 @@ export class DeliveryController {
 		}
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
-		const explorerReportFile = isExplorerDone && event.taskId ? `${event.taskId}.md` : "";
-		const deliveredBody = explorerReportFile
-			? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
-			: event.text;
+		const deliverableVersion = registeredRecord?.deliverableVersion;
+		const deliverablePath = registeredRecord?.deliverablePath;
+		const explorerReportFile = !deliverable && isExplorerDone && event.taskId ? `${event.taskId}.md` : "";
+		const deliverableReceipt =
+			deliverable && deliverableVersion && deliverablePath
+				? formatDeliverableReceiptBody({
+						fields: deliverable.fields,
+						body: deliverable.body,
+						version: deliverableVersion,
+						displayPath: relative(this.host.paths.projectRoot, deliverablePath),
+					})
+				: undefined;
+		const deliveredBody = deliverableReceipt
+			? deliverableReceipt.text
+			: explorerReportFile
+				? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
+				: event.text;
+		const donePrefix = deliverable && deliverableVersion ? `[deliver v${deliverableVersion} from ${from}]` : `[report/done from ${from}]`;
 		const doneHint = settled && !isExplorerDone
 			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
@@ -903,10 +1032,10 @@ export class DeliveryController {
 			const criticalNote = criticalEscalate ? ` · critical escalation reason: ${event.reason!.trim()}` : "";
 			const header = isDone
 				? unregistered
-					? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled${criticalNote})`
+					? `${donePrefix}${taskTag} (delivery unregistered · not settled${criticalNote})`
 					: isExplorerDone
-						? `[report/done from ${from}]${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
-						: `[report/done from ${from}]${taskTag} (submitted for acceptance to boss${criticalNote})`
+						? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
+						: `${donePrefix}${taskTag} (submitted for acceptance to boss${criticalNote})`
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "escalated stage progress" : "stage progress"} · still running${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "critical escalation" : "reported to boss"}${criticalNote})`;
@@ -954,10 +1083,10 @@ export class DeliveryController {
 		const recipientLabel = recipient?.codename ?? (targetDept ? `the department head of "${targetDept}"` : "boss");
 		const header = isDone
 			? unregistered
-				? `[report/done from ${from}]${taskTag} (delivery unregistered · not settled)`
+				? `${donePrefix}${taskTag} (delivery unregistered · not settled)`
 				: isExplorerDone
-					? `[report/done from ${from}]${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
-					: `[report/done from ${from}]${taskTag} (submitted for acceptance to ${recipientLabel})`
+					? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
+					: `${donePrefix}${taskTag} (submitted for acceptance to ${recipientLabel})`
 			: isProgress
 				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;

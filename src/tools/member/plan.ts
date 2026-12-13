@@ -71,6 +71,8 @@ type MemberPlanDetails =
 export interface MemberActiveTaskRef {
 	taskId: string;
 	state?: string;
+	reworkCount?: number;
+	deliverableVersion?: number;
 }
 
 export function createMemberPlanTool(
@@ -112,7 +114,7 @@ export function createMemberPlanTool(
 						wasRecentlyReportedDone?.(targetTaskId) === true;
 					if (isClosingPlan && isOwnReportedDone) {
 						return {
-							content: [{ type: "text", text: "Plan already archived on report(done)" }],
+							content: [{ type: "text", text: "Plan already archived on deliver" }],
 							details: { status: "archived", taskId: targetTaskId, steps: checked.steps },
 						};
 					}
@@ -127,7 +129,7 @@ export function createMemberPlanTool(
 						wasRecentlyReportedDone?.() === true;
 					if (isClosingPlan && hasOwnReportedDone) {
 						return {
-							content: [{ type: "text", text: "Plan already archived on report(done)" }],
+							content: [{ type: "text", text: "Plan already archived on deliver" }],
 							details: { status: "archived", steps: checked.steps },
 						};
 					}

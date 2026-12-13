@@ -206,7 +206,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	const expectedMemberModelOnly = new Set([
 		"wait", "hire", "fire", "dept", "worktree",
 		"create_task", "board", "note",
-		"update_task", "rework_task", "finish_task", "plan", "talk", "report",
+		"update_task", "rework_task", "finish_task", "plan", "talk", "deliver", "report",
 	]);
 	const expectedMemberOpen = new Set(["get_task"]);
 	for (const [name, tool] of memberTools) {

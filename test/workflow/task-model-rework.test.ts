@@ -8,6 +8,7 @@ import { createTalkTool as createBossTalkTool } from "../../src/tools/boss/talk.
 import * as __load5 from "../../src/tools/boss/update-task.ts";
 import * as __load0 from "../../src/tools/member/index.ts";
 import * as __load7 from "../../src/tools/member/report.ts";
+import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import * as __load3 from "../../src/tools/member/rework-task.ts";
 import { createTalkTool as createMemberTalkTool } from "../../src/tools/member/talk.ts";
 import * as __load6 from "../../src/tools/member/update-task.ts";
@@ -20,39 +21,43 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-it("report(kind=done) auto-binds a single active taskId: one active task is completed into pending_review, while zero or multiple parallel unsettled tasks are explicitly rejected", async () => {
+it("deliver auto-binds a single active taskId: one active task is completed into pending_review, while zero or multiple parallel unsettled tasks are explicitly rejected", async () => {
 	const { createMemberTools } = __load0;
-	const emitted: ReportEvent[] = [];
+	const emitted: RackEvent[] = [];
 	let openTasks: Array<{ taskId: string; state: string }> = [];
-	const [reportTool] = createMemberTools(
-		["report"],
+	const tools = createMemberTools(
+		["deliver", "report"],
 		1,
 		"worker",
 		"fix",
 		(ev: RackEvent) => {
-			emitted.push(ev as ReportEvent);
+			emitted.push(ev);
 			return true;
 		},
 		() => {},
 		undefined,
 		() => openTasks,
 	);
+	const deliverTool = tools.find((t) => t.name === "deliver")!;
+	const reportTool = tools.find((t) => t.name === "report")!;
 
-	// 1) With zero open tasks, submitting done while omitting taskId must be rejected and must not emit an ownerless done event; progress/blocker may still be sent without taskId
-	const zeroDone = await callTool(reportTool, "r-zero", { kind: "done", text: "submitting with no ticket" });
-	expect(zeroDone.isError === true && emitted.length === 0, `done without a taskId and no unsettled tasks should be rejected: ${JSON.stringify(zeroDone)}`).toBeTruthy();
+	// 1) With zero open tasks, submitting deliver while omitting taskId must be rejected and must not emit an ownerless deliver event; progress/blocker may still be sent without taskId
+	const zeroDone = await callTool(deliverTool, "r-zero", { summary: "submitting with no ticket" });
+	expect(zeroDone.isError === true && emitted.length === 0, `deliver without a taskId and no unsettled tasks should be rejected: ${JSON.stringify(zeroDone)}`).toBeTruthy();
 	const zeroProgress = await callTool(reportTool, "r-prog", { kind: "progress", text: "progress note for a plain question" });
-	expect(!zeroProgress.isError && emitted.length === 1 && emitted[0]!.taskId === undefined, "progress without a taskId is unaffected").toBeTruthy();
+	expect(!zeroProgress.isError && emitted.length === 1 && (emitted[0] as ReportEvent).taskId === undefined, "progress without a taskId is unaffected").toBeTruthy();
 
 	// 2) With exactly one active task (even if one more is queued), omitting taskId auto-fills that active taskId
 	openTasks = [
 		{ taskId: "t-sole-active", state: "active" },
 		{ taskId: "t-queued-next", state: "queued" },
 	];
-	const autoBound = await callTool(reportTool, "r-auto", { kind: "done", text: "Conclusion: fix complete and verified" });
+	const autoBound = await callTool(deliverTool, "r-auto", { summary: "Fix complete and verified" });
+	const lastEvent = emitted.at(-1) as { kind?: string; taskId?: string } | undefined;
 	expect(!autoBound.isError &&
 			autoBound.details?.taskId === "t-sole-active" &&
-			emitted.at(-1)?.taskId === "t-sole-active", `a single active ticket must auto-bind even without taskId: ${JSON.stringify({ autoBound, last: emitted.at(-1) })}`).toBeTruthy();
+			lastEvent?.kind === "deliver" &&
+			lastEvent?.taskId === "t-sole-active", `a single active ticket must auto-bind even without taskId: ${JSON.stringify({ autoBound, last: lastEvent })}`).toBeTruthy();
 
 	// 3) With >=2 parallel active tasks, omitting taskId must be rejected and the candidate ids listed
 	openTasks = [
@@ -60,7 +65,7 @@ it("report(kind=done) auto-binds a single active taskId: one active task is comp
 		{ taskId: "t-par-2", state: "active" },
 	];
 	const prevCount = emitted.length;
-	const multiDone = await callTool(reportTool, "r-multi", { kind: "done", text: "parallel submission missing taskId" });
+	const multiDone = await callTool(deliverTool, "r-multi", { summary: "parallel submission missing taskId" });
 	const multiText = multiDone.content?.[0]?.text ?? "";
 	expect(multiDone.isError === true &&
 			emitted.length === prevCount &&
@@ -530,30 +535,31 @@ it("task-model/notes-unreadable: an unreadable handover note must not block disp
 	}
 });
 
-it("task-model/report-task-id: an explicitly invalid or someone else\'s ticket id must not be accepted", async () => {
+it("task-model/report-task-id: an explicitly invalid or someone else's ticket id must not be accepted", async () => {
 	const { createReportTool } = __load7;
-	const emitted: ReportEvent[] = [];
+	const emitted: RackEvent[] = [];
 	const own = () => [{ taskId: "t-own-1", state: "active" }];
-	const tool = createReportTool(1, "worker", "fix", (ev: RackEvent) => { emitted.push(ev as ReportEvent); return true; }, undefined, own);
+	const reportTool = createReportTool(1, "worker", "fix", (ev: RackEvent) => { emitted.push(ev); return true; }, undefined, own);
+	const deliverTool = createDeliverTool(1, "worker", (ev: RackEvent) => { emitted.push(ev); return true; }, own);
 	const replyOf = (result: { content?: Array<{ type: string; text?: string }> }): string =>
 		result.content?.map((c) => c.text ?? "").join("") ?? "";
 
-	// Red proof for the old normal-entry code: an explicit task id belonging to someone else was once taken as this task's submission (receipt "submitted task review report t-other-9").
-	const foreign = await callTool(tool, "r1", { text: "submitting", kind: "done", taskId: "t-other-9" });
-	expect(foreign.isError && emitted.length === 0, `another member\'s ticket id must be rejected without delivery: ${JSON.stringify(foreign)}`).toBeTruthy();
-	expect(replyOf(foreign).includes("t-other-9") && replyOf(foreign).includes("t-own-1"), `the rejection must name the wrong id and the reportable tickets: ${replyOf(foreign)}`).toBeTruthy();
+	// An explicit task id belonging to someone else must be rejected without delivery.
+	const foreign = await callTool(deliverTool, "r1", { summary: "submitting", taskId: "t-other-9" });
+	expect(foreign.isError && emitted.length === 0, `another member's ticket id must be rejected without delivery: ${JSON.stringify(foreign)}`).toBeTruthy();
+	expect(replyOf(foreign).includes("t-other-9") && replyOf(foreign).includes("t-own-1"), `the rejection must name the wrong id and the deliverable tickets: ${replyOf(foreign)}`).toBeTruthy();
 
-	const missing = await callTool(tool, "r2", { text: "submitting", kind: "done", taskId: "t-missing" });
+	const missing = await callTool(deliverTool, "r2", { summary: "submitting", taskId: "t-missing" });
 	expect(missing.isError && emitted.length === 0, `a nonexistent id must be rejected: ${JSON.stringify(missing)}`).toBeTruthy();
 
-	const badProgress = await callTool(tool, "r3", { text: "progress", kind: "progress", taskId: "t-other-9" });
-	expect(badProgress.isError && emitted.length === 0, `progress must not borrow another member\'s id either: ${JSON.stringify(badProgress)}`).toBeTruthy();
+	const badProgress = await callTool(reportTool, "r3", { text: "progress", kind: "progress", taskId: "t-other-9" });
+	expect(badProgress.isError && emitted.length === 0, `progress must not borrow another member's id either: ${JSON.stringify(badProgress)}`).toBeTruthy();
 
-	const good = await callTool(tool, "r4", { text: "submitting", kind: "done", taskId: "t-own-1" });
-	expect(!good.isError && emitted.length === 1 && emitted[0]!.taskId === "t-own-1", `one\'s own unsettled id must be accepted normally: ${JSON.stringify(good)}`).toBeTruthy();
+	const good = await callTool(deliverTool, "r4", { summary: "submitting", taskId: "t-own-1" });
+	expect(!good.isError && emitted.length === 1 && (emitted[0] as { taskId?: string }).taskId === "t-own-1", `one's own unsettled id must be accepted normally: ${JSON.stringify(good)}`).toBeTruthy();
 
-	const auto = await callTool(tool, "r5", { text: "submitting", kind: "done" });
-	expect(!auto.isError && emitted.length === 2 && emitted[1]!.taskId === "t-own-1", `with no id and one active ticket it still auto-binds: ${JSON.stringify(auto)}`).toBeTruthy();
+	const auto = await callTool(deliverTool, "r5", { summary: "submitting" });
+	expect(!auto.isError && emitted.length === 2 && (emitted[1] as { taskId?: string }).taskId === "t-own-1", `with no id and one active ticket it still auto-binds: ${JSON.stringify(auto)}`).toBeTruthy();
 });
 
 it("talk taskId validation: allow the sender\'s own task and tasks assigned by the recipient, still block unrelated third-party tickets and suggest omitting taskId", async () => {

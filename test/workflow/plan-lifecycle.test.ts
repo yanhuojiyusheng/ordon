@@ -613,7 +613,7 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 	let openTasks: Array<{ taskId: string; state: string }> = [{ taskId: "t-rev-1", state: "active" }];
 	const emitted: unknown[] = [];
 	const tools = createMemberTools(
-		["report", "plan"],
+		["deliver", "report", "plan"],
 		1,
 		"reviewer",
 		"",
@@ -625,12 +625,12 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 		() => "",
 		() => openTasks,
 	);
-	const reportTool = asTool(tools.find((t) => t.name === "report"));
+	const deliverTool = asTool(tools.find((t) => t.name === "deliver"));
 	const planTool = asTool(tools.find((t) => t.name === "plan"));
-	expect(reportTool && planTool, "a reviewer must hold both the report and plan tools").toBeTruthy();
+	expect(deliverTool && planTool, "a reviewer must hold both the deliver and plan tools").toBeTruthy();
 
-	const rptRes = await reportTool.execute("r-1", { kind: "done", taskId: "t-rev-1", text: "Conclusion: ready for acceptance" });
-	expect(!rptRes.isError && rptRes.content[0]?.text?.includes("no need to call plan again"), `the report(done) receipt must say no need to call plan again: ${rptRes.content[0]?.text}`).toBeTruthy();
+	const delRes = await deliverTool.execute("r-1", { taskId: "t-rev-1", summary: "Accepted: ready for acceptance" });
+	expect(!delRes.isError && delRes.content[0]?.text?.includes("plan is archived automatically"), `the deliver receipt must say plan is archived automatically: ${delRes.content[0]?.text}`).toBeTruthy();
 
 	// Scene A: just delivered into pending_review, the model calls an all-done plan => gentle and error-free
 	openTasks = [{ taskId: "t-rev-1", state: "pending_review" }];
@@ -638,20 +638,20 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 		taskId: "t-rev-1",
 		steps: [
 			{ title: "audit the source", status: "done" },
-			{ title: "submit the report", status: "done" },
+			{ title: "submit the deliverable", status: "done" },
 		],
 	});
-	expect(!planPending.isError && planPending.content[0]?.text === "Plan already archived on report(done)", `an all-done late tick under pending_review must stay gentle and error-free: ${JSON.stringify(planPending)}`).toBeTruthy();
+	expect(!planPending.isError && planPending.content[0]?.text === "Plan already archived on deliver", `an all-done late tick under pending_review must stay gentle and error-free: ${JSON.stringify(planPending)}`).toBeTruthy();
 
 	// Scene B: the manager already settled it with finish_task(done), removing it from the ledger, and the model omits taskId when calling an all-done plan => gentle and error-free
 	openTasks = [];
 	const planClosed = await planTool.execute("p-2", {
 		steps: [
 			{ title: "audit the source", status: "done" },
-			{ title: "submit the report", status: "done" },
+			{ title: "submit the deliverable", status: "done" },
 		],
 	});
-	expect(!planClosed.isError && planClosed.content[0]?.text === "Plan already archived on report(done)", `an all-done late tick without taskId after close must stay gentle and error-free: ${JSON.stringify(planClosed)}`).toBeTruthy();
+	expect(!planClosed.isError && planClosed.content[0]?.text === "Plan already archived on deliver", `an all-done late tick without taskId after close must stay gentle and error-free: ${JSON.stringify(planClosed)}`).toBeTruthy();
 
 	// Scene C: an unknown/foreign taskId is still rejected strictly (the cross-ownership safety boundary stays intact)
 	const planForeign = await planTool.execute("p-3", {

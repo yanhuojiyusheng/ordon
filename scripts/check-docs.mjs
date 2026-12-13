@@ -827,23 +827,16 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "the boss and member talk tools must be marked model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the length guard");
 	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task must default to assigned");
-	// The single source of truth for the done-report length rule is src/prompts/*.md (all roles ≤600);
-	// tool descriptions must agree and must not keep the retired 300 or a narrower reviewer 200 cap.
-	const memberReport = read("src/tools/member/report.ts");
+	// Formal task delivery moved to the dedicated `deliver` tool (`DELIVERABLE_MAX_CHARS = 8_000`, `DELIVERABLE_INLINE_MAX_CHARS = 1_000`);
+	// `report` stays strictly for mid-task progress/blocker updates and refuses `kind="done"`.
+	const memberDeliver = read("src/tools/member/deliver.ts");
+	const workflowDeliverable = read("src/workflow/deliverable.ts");
 	assert(
-		memberReport.includes("≤600 characters") && !memberReport.includes("≤200 for reviewer") && !/within 300 characters/.test(memberReport),
-		"the member report done-length rule must match the prompt templates (unified ≤600)",
-	);
-	// The rule must also hold at runtime: the workflow source owns DONE_REPORT_MAX_CHARS = 600,
-	// the report tool refuses over-budget done bodies, and the reviewer template states the unified hard limit.
-	const workflowReport = read("src/workflow/report.ts");
-	assert(
-		workflowReport.includes("DONE_REPORT_MAX_CHARS = 600") &&
-			workflowReport.includes("EXPLORER_DONE_REPORT_MAX_CHARS = 6000") &&
-			memberReport.includes("doneReportMaxChars") &&
-			/text.length > maxChars/.test(memberReport) &&
-			read("src/prompts/reviewer.md").includes("≤600 characters hard limit"),
-		"the done budget must be enforced at runtime (workflow constants + report-tool refusal + reviewer hard-limit prompt)",
+		workflowDeliverable.includes("DELIVERABLE_MAX_CHARS = 8_000") &&
+			workflowDeliverable.includes("DELIVERABLE_INLINE_MAX_CHARS = 1_000") &&
+			memberDeliver.includes("validateDeliverable") &&
+			memberDeliver.includes('exposure: "model-only"'),
+		"the deliverable budget (8000 cap / 1000 inline) must be enforced at runtime by deliverable.ts and deliver.ts",
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget.
 	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
@@ -1045,8 +1038,10 @@ check("Tool contracts: standalone rework_task, required report.kind, note prepen
 		"the rework_task row in TASK-MODEL must state the queued contract",
 	);
 	const reportSrc = read("src/tools/member/report.ts");
-	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker",\s*"done"\]/.test(reportSrc), "report.ts kind must be a required Type.Enum (never Type.Optional)");
+	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker"\]/.test(reportSrc), "report.ts kind must be a required Type.Enum([\"progress\", \"blocker\"]) (never Type.Optional)");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts must not default back to blocker");
+	const deliverSrc = read("src/tools/member/deliver.ts");
+	assert(deliverSrc.includes('name: "deliver"') && /summary:\s*Type\.String/.test(deliverSrc), "deliver.ts must register the deliver tool with a required summary field");
 	const bossNote = read("src/tools/boss/note.ts");
 	const memberNote = read("src/tools/member/note.ts");
 	assert(

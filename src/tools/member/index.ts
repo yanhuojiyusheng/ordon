@@ -2,6 +2,7 @@ import type { StewardLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
 import { createMemberBoardTool } from "./board.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
+import { createDeliverTool } from "./deliver.ts";
 import { createMemberDeptTool } from "./dept.ts";
 import { createMemberFinishTaskTool } from "./finish-task.ts";
 import { createFireTool } from "./fire.ts";
@@ -59,8 +60,11 @@ export function createMemberTools(
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
+		...(tools.includes("deliver")
+			? [createDeliverTool(generation, role, emit, listOwnOpenTasks, recordReportedDone)]
+			: []),
 		...(tools.includes("report")
-			? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks, recordReportedDone)]
+			? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks)]
 			: []),
 	];
 }

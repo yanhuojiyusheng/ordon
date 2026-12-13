@@ -12,7 +12,7 @@ import {
 const KNOWN_ROLES = ["manager", "worker", "reviewer", "explorer"] as const;
 
 it("role tool table: reviewer stays read-only with bash and never registers write/edit", () => {
-	expect(ROLE_TOOLS.reviewer, "the reviewer allow list is the read-only review set with bash").toStrictEqual(["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"]);
+	expect(ROLE_TOOLS.reviewer, "the reviewer allow list is the read-only review set with bash").toStrictEqual(["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"]);
 	expect(toolsForRole("reviewer"), "toolsForRole must hand rack exactly the same list the table declares").toStrictEqual([...ROLE_TOOLS.reviewer]);
 	for (const tool of ["write", "edit"]) {
 		expect(ROLE_TOOLS.reviewer.includes(tool), `reviewer must not register ${tool}`).toBe(false);
@@ -33,7 +33,7 @@ it("role tool table: no role registers a tool its own runtime guard would block 
 
 it("role tool table: reviewer and explorer write/edit/mcp guards stay as defense in depth while sandboxed bash stays allowed", () => {
 	for (const role of ["reviewer", "explorer"] as const) {
-		expect(ROLE_TOOLS[role], `${role} allow list is the read-only set with bash`).toStrictEqual(["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"]);
+		expect(ROLE_TOOLS[role], `${role} allow list is the read-only set with bash`).toStrictEqual(["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"]);
 		expect(toolsForRole(role), `toolsForRole(${role}) must match ROLE_TOOLS.${role}`).toStrictEqual([...ROLE_TOOLS[role]]);
 		for (const tool of ["write", "edit", "mcp__demo__mutate"]) {
 			expect(checkReadOnlyRoleToolCall(role, { toolName: tool })?.block, `${role} must be blocked from ${tool} if it ever reaches the tool_call boundary`).toBe(true);

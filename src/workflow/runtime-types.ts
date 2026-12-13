@@ -30,6 +30,7 @@ import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type ReportEvent = Extract<RackEvent, { kind: "report" }>;
+export type DeliverEvent = Extract<RackEvent, { kind: "deliver" }>;
 export type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;

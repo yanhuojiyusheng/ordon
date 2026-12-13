@@ -1112,6 +1112,9 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 				let edgeKind = tc.name;
 				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
 					edgeTarget = tc.target;
+				} else if (tc.name === "deliver") {
+					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
+					edgeKind = "deliver";
 				} else if (tc.name === "report") {
 					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
 					edgeKind = tc.reportKind ? `report:${tc.reportKind}` : "report";
