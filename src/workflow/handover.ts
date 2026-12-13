@@ -47,7 +47,7 @@ interface HandoverBook {
 	departments: Record<string, DepartmentInbox>;
 }
 
-/** Handover file path (`.pi/steward/handover.json`). */
+/** Handover file path in the active team root (`.pi/steward/teams/<name>/handover.json`). */
 export function handoverFile(paths: StewardPaths): string {
 	return join(paths.root, "handover.json");
 }

@@ -7,7 +7,7 @@ import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cos
 import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 
-/** Observability metrics of one settled task, appended line by line to `.pi/steward/logs/metrics.jsonl`. */
+/** Observability metrics of one settled task, appended line by line to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
 	version: 1;
 	taskId: string;
@@ -327,7 +327,7 @@ function countMetricNewlines(filePath: string): number {
 }
 
 /**
- * Append one task metric to `.pi/steward/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
+ * Append one task metric to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
  * prefix into the rollup once the detail file passes its line threshold.
  *
  * The append and the fold share the metrics lock, so a compaction's read-trim-rename can never swallow a concurrent append

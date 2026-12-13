@@ -257,7 +257,7 @@ function describeError(error: unknown): string {
 }
 
 /**
- * Appends one closed/stopped task record to `.pi/steward/logs/task-history.jsonl`.
+ * Appends one closed/stopped task record to the active team's `.pi/steward/teams/<name>/logs/task-history.jsonl`.
  *
  * "Append one line + threshold compaction" both happen inside the same lock (`paths.locks/task-history.sqlite`, guarding task history only
  * and never contending with the main `state.sqlite`, so history writes add no synchronous delay to the roster/ledger main chain): another process's
@@ -503,7 +503,7 @@ function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">, s
 	return legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
 }
 
-/* Reads `.pi/steward/logs/task-history.jsonl` (merging the legacy location `.pi/steward/task-history.jsonl`, old -> new order, at most the 200 most recent entries by default). */
+/* Reads the active team's `.pi/steward/teams/<name>/logs/task-history.jsonl` (merging the legacy flat location `<team-root>/task-history.jsonl`, old -> new order, at most the 200 most recent entries by default). */
 export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
 	if (limit <= 0) return [];
 	const out = readAllHistoryRows(paths);

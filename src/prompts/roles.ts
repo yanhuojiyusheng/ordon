@@ -8,7 +8,7 @@ import { readPromptTemplate } from "./template.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
-/** Reserved file names under `.pi/steward/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
+/** Reserved file names under the active team's `.pi/steward/teams/<name>/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
 const RESERVED_ROLE_PROMPT_NAMES = new Set<string>(ROLES);
 
 /** Built-in prompts for each role (responsibility boundary, collaboration conventions and working style in one). */
@@ -35,7 +35,7 @@ export function upOf(team: Team, member: Member): string {
 	return "boss";
 }
 
-/** Read `.pi/steward/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
+/** Read the active team's `.pi/steward/teams/<name>/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
 export function readAgentPersona(paths: StewardPaths | undefined, name: string): string | undefined {
 	if (!paths) return undefined;
 	try {
@@ -47,7 +47,7 @@ export function readAgentPersona(paths: StewardPaths | undefined, name: string):
 	}
 }
 
-/** Persist the member-specific addendum to `.pi/steward/agents/<name>.md` (refuses to overwrite boss or built-in role reserved files). */
+/** Persist the member-specific addendum to the active team's `.pi/steward/teams/<name>/agents/<name>.md` (refuses to overwrite boss or built-in role reserved files). */
 export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
 	if (RESERVED_ROLE_PROMPT_NAMES.has(name.trim().toLowerCase())) {
 		throw new Error(`Refused to write a reserved role prompt file: ${name}`);
@@ -63,7 +63,7 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 /**
  * Compose the member system prompt (appended after the host system prompt, never overriding):
  * 1. built-in role prompt: shared member discipline + the full prompt of the matching role (cannot be overridden by files);
- * 2. optional project addendum: when `.pi/steward/agents/<role>.md` or `.pi/steward/agents/<name>.md` exists, append on demand (a same-name file loads once).
+ * 2. optional project addendum: when the active team's `.pi/steward/teams/<name>/agents/<role>.md` or `.pi/steward/teams/<name>/agents/<name>.md` exists, append on demand (a same-name file loads once).
  */
 export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
 	const dept = departmentOf(member);

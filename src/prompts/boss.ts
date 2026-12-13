@@ -14,7 +14,7 @@ export const STAFFING_EMPTY_PROMPT = readPromptTemplate("./staffing-empty.md");
 /** Staffing-assessment guidance template injected on demand when an existing team receives `/steward <task>`. */
 export const STAFFING_EXISTING_TEMPLATE = readPromptTemplate("./staffing-existing.md");
 
-/** Project-specific addendum template written to `.pi/steward/agents/boss.md` by `/steward init`. */
+/** Addendum template written by `/steward init` to the active team's `.pi/steward/teams/<name>/agents/boss.md` (the project-level `.pi/steward/agents/boss.md` is the boss-only fallback). */
 export const BOSS_CUSTOM_TEMPLATE = [
 	"# Boss Project Addendum (optional)",
 	"",
@@ -43,7 +43,7 @@ function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
 }
 
 /**
- * Compose the boss's final system prompt: the built-in control prompt is always kept; when `.pi/steward/agents/boss.md` exists, its addendum is appended.
+ * Compose the boss's final system prompt: the built-in control prompt is always kept; when the active team's `.pi/steward/teams/<name>/agents/boss.md` exists (falling back to the project-level `.pi/steward/agents/boss.md`), its addendum is appended.
  */
 export function buildBossPrompt(paths?: StewardPaths): string {
 	const custom = readBossCustomPrompt(paths);
@@ -97,5 +97,5 @@ export function buildTaskStaffingPrompt(
 	).replace("{{rosterSummary}}", () => summary);
 }
 
-/** Default full boss prompt (the baseline when `.pi/steward/agents/boss.md` is not configured). */
+/** Default full boss prompt (the baseline when neither the team nor the project-level addendum is configured). */
 export const DEFAULT_BOSS_PROMPT = buildBossPrompt();

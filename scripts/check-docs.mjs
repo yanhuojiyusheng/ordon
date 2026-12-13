@@ -15,11 +15,19 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
-import { MEMBER_ROLES, countItRegistrations, docToolsOfRow, parseRoleTools, roleRowOf, toolSetDiff } from "./check-docs-lib.mjs";
+import {
+	MEMBER_ROLES,
+	countItRegistrations,
+	docToolsOfRow,
+	parseRoleTools,
+	roleRowOf,
+	teamStatePathHits,
+	toolSetDiff,
+} from "./check-docs-lib.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
@@ -1138,6 +1146,48 @@ check("Repo map: docs must point at the state root `<paths.root>/map.md` and mus
 	}
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		assert(read(file).includes("<paths.root>/map.md"), `${file} must state that the repo map lives at the state root: <paths.root>/map.md`);
+	}
+});
+
+// Team-scoped state lives under `.pi/steward/teams/<name>/` (default `teams/default/`), so docs and prompts that
+// spell `.pi/steward/agents|members|logs|board.md|tasks.json|...` without the team prefix send readers of a named
+// team to the wrong file. Project-wide exceptions stay legal: the shared config, `active-team`, `tmp/`, the global
+// crash log and the project-level `agents/boss.md` fallback. Member deliverables additionally need `members/<dir>/`.
+check("Team state: docs, module docs, root AGENTS and prompts must not hardcode team-scoped paths at the project root", () => {
+	// Walk every repository AGENTS.md (root, scripts, src and nested module dirs) but never the user's `.pi/` runtime tree.
+	const ignoredAgentsDirs = new Set([".git", ".pi", "node_modules", "dist", "coverage"]);
+	const walkAgentsDocs = (dir) =>
+		readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+			const rel = dir ? `${dir}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) return ignoredAgentsDirs.has(entry.name) ? [] : walkAgentsDocs(rel);
+			return entry.name === "AGENTS.md" ? [rel] : [];
+		});
+	const agentsDocs = new Set(walkAgentsDocs(""));
+	// A temporary copy seam lets the regression test inject a stale root AGENTS.md without mutating the checkout.
+	const extraAgentsFile = process.env.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+	if (extraAgentsFile) agentsDocs.add(extraAgentsFile);
+	const files = [
+		"README.md",
+		"README.zh-CN.md",
+		...readdirSync(join(root, "docs"), { withFileTypes: true })
+			.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+			.map((entry) => `docs/${entry.name}`),
+		...readdirSync(join(root, "src/prompts"), { withFileTypes: true })
+			.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+			.map((entry) => `src/prompts/${entry.name}`),
+		...agentsDocs,
+	];
+	for (const file of files) {
+		const text = isAbsolute(file) ? readFileSync(file, "utf8") : read(file);
+		for (const hit of teamStatePathHits(text)) {
+			assert(false, `${file}:${hit} hardcodes team-scoped state at the project root; use .pi/steward/teams/<name>/...`);
+		}
+	}
+	for (const file of ["README.md", "README.zh-CN.md", "src/prompts/member.md"]) {
+		assert(
+			read(file).includes("members/<dir>/deliverables/"),
+			`${file} must spell member deliverables as members/<dir>/deliverables/<taskId>.v<N>.md`,
+		);
 	}
 });
 

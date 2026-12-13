@@ -242,3 +242,86 @@ export function toolSetDiff(codeTools, docTools) {
 		extra: [...docTools].filter((tool) => !codeTools.has(tool)),
 	};
 }
+
+/** Team-scoped state names that must never be hardcoded at the project-level `.pi/steward/` root. */
+const TEAM_SCOPED_STATE =
+	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|board\.md|tasks\.json|team\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json)(?![\w-])/g;
+/** Concrete task directories: `.pi/steward/tasks/<id>/` (and the no-id `.pi/steward/tasks/` form). */
+const TEAM_SCOPED_TASKS = /(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/tasks\/[\w.<>/-]*/g;
+/** Fragments that are legitimately project-level: the global crash log. */
+const EXEMPT_FRAGMENTS = [/~\/\.pi\/steward\/logs\/crash\.log/g];
+/** The project-level boss addendum stays legal only when the line describes a fallback/read, never an active write. */
+const PROJECT_BOSS_FALLBACK = /\.pi\/steward\/agents\/boss\.md/g;
+const FALLBACK_CONTEXT = /\b(?:fallback|falls back|falling back|legacy|read-only|reads?)\b|回退|兼容|只读|读取/u;
+/**
+ * An inline-code span is a worked example only when one of these markers immediately introduces it. A marker
+ * elsewhere on the line (or a substring such as "sampled") never exempts a real path field.
+ */
+const EXAMPLE_MARKER = /(?:for example|e\.g\.|such as|for instance)\s*[:,]?\s*$/i;
+
+/** Backtick-delimited inline code spans, honouring the opening run length (``double`` spans are one span). */
+function inlineCodeSpans(line) {
+	const spans = [];
+	let index = 0;
+	while (index < line.length) {
+		if (line[index] !== "`" || (index > 0 && line[index - 1] === "\\")) {
+			index += 1;
+			continue;
+		}
+		let run = 0;
+		while (line[index + run] === "`") run += 1;
+		let cursor = index + run;
+		let closed = false;
+		while (cursor < line.length) {
+			if (line[cursor] === "`" && line[cursor - 1] !== "\\") {
+				let close = 0;
+				while (line[cursor + close] === "`") close += 1;
+				if (close === run) {
+					spans.push({ open: index, start: index + run, end: cursor });
+					index = cursor + close;
+					closed = true;
+					break;
+				}
+				cursor += close;
+				continue;
+			}
+			cursor += 1;
+		}
+		if (!closed) index += run;
+	}
+	return spans;
+}
+
+const spanAt = (spans, index) => spans.find((span) => span.start <= index && index < span.end);
+const exampleIntroduces = (line, span) => EXAMPLE_MARKER.test(line.slice(0, span.open).trimEnd());
+
+/**
+ * Report `${line}: ${path}` hits where a doc or comment writes team-scoped state under `.pi/steward/` at the project
+ * root instead of the active team root `.pi/steward/teams/<name>/`. Project-wide paths stay legal: the shared config,
+ * `active-team`, `tmp/`, the global crash log and the project-level `agents/boss.md` fallback. Inline-code example
+ * paths that are themselves inline code and immediately introduced by an example marker ("for example", "such as",
+ * "e.g.", "for instance") are ignored, while bare paths, unmarked inline code and every other inline-code path are
+ * checked. A marker elsewhere on the line never exempts a later real path. The project-level `agents/boss.md` is
+ * exempt only on fallback/read wording; an active write to it is still reported.
+ */
+export function teamStatePathHits(text) {
+	const hits = [];
+	text.split("\n").forEach((line, index) => {
+		// Mask legitimate fragments in place so a crash-log mention never hides a sibling boards hit on the same line.
+		let masked = EXEMPT_FRAGMENTS.reduce((value, pattern) => value.replace(pattern, (fragment) => " ".repeat(fragment.length)), line);
+		// The project-level boss addendum is only a legacy read fallback; an init/write sentence must still be reported.
+		if (FALLBACK_CONTEXT.test(line)) {
+			masked = masked.replace(PROJECT_BOSS_FALLBACK, (fragment) => " ".repeat(fragment.length));
+		}
+		const spans = inlineCodeSpans(masked);
+		const matches = [...masked.matchAll(TEAM_SCOPED_STATE), ...masked.matchAll(TEAM_SCOPED_TASKS)].sort(
+			(a, b) => a.index - b.index,
+		);
+		for (const match of matches) {
+			const span = spanAt(spans, match.index);
+			if (span && exampleIntroduces(line, span)) continue;
+			hits.push(`${index + 1}: ${match[0]}`);
+		}
+	});
+	return hits;
+}

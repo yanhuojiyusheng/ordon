@@ -19,7 +19,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```bash
 /steward 修复 README 里的错字   # 首词未命中子命令时，整串作为新任务
 /steward start                  # 只进模式，不给任务
-/steward init                   # 生成 .pi/steward/agents/boss.md（可改）
+/steward init                   # 生成 .pi/steward/teams/<name>/agents/boss.md（可改）
 /steward attach                 # 挂上面板，不动当前任务（空的 /steward 也是这个）
                                  # （attach 不会再清掉上沿的任务标题；要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
@@ -96,7 +96,7 @@ boss 和所有成员在有在途任务或待回复消息时可单独调用 `wait
 boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
 - **boss**：统一采用 `[TEAM]` → `[BOARD]` → `[GOAL]`/`[TASKS]` → `[PLAN]` → `[NOW]` 排布：稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[BOARD]`（根看板 800 字内）、`[GOAL]`（未建根单时）或 `[TASKS]`（自身根任务精简游标）、`[PLAN]`（未完结步骤，零重锚），以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_task()` 拉取。
-- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/steward/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）及 `[PLAN]`。
+- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/steward/teams/<name>/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）及 `[PLAN]`。
 - **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带在 `[TASKS]` 下方附出未完结的 `[PLAN]` 段。成员吐字时聚焦日志随之刷新（16ms 节流）。
 
 ## 协作原语与回执怎么回来
@@ -136,7 +136,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 /steward worktree prune [--all-teams] [--include-squashed] [--dry-run] # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支（含已注销团队）；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史默认保留，加 --include-squashed 可清理经 git cherry 证实净改动已合入的孤儿分支，--dry-run 仅预览）
 ```
 
-- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
+- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/teams/<name>/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
 
 - **主目录已有写任务时排队，支持显式 `isolate: true` 并行**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_task` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活传入 `files` 且与其他成员在途写任务存在文件或父子目录重叠时，系统会在 `create_task` 返回中附带非阻断的边界重叠预警。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
 - **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。
@@ -253,7 +253,7 @@ fire({ names: ["w1", "w2"] })
 - **按部门建制、分治阈值与跨角色记忆蒸馏**：`hire` 支持 `departments` 参数按常驻职能部门一次完成建部、任命部长与配齐组员（也支持嵌套子部门与向已有部门补员，并兼容 `members` 直属招人）；直属人数达 `directSpanRemindThreshold`（默认 7 人，可在 `/steward settings` 中调整或设为 `0` 关闭）时 `hire` 会给出建部/划分子部门提醒（纯软提醒，不硬拦）。调用 `dept` 建部、调人或换帅后，系统自动 `rebind` 受影响成员的角色与工具、刷新 `[STEWARD ACTIVE]` 编制块，并静默写入组织变更通知（不额外唤醒模型、不打断在途任务）。凡发生真实角色切换（如普通成员升任部长、原部长卸任回落为普通成员），系统自动按克隆同款逻辑对原会话执行记忆蒸馏：以只追加新根分支（`parentId: null`）清空全部旧角色对话、思考、系统注入块与执行类工具历史，仅保留去重后的只读调研与近期结论（超过可配阈值 `cloneInlineTokenLimit`，默认 `50000` tokens 时由 Pi 自动压缩），同时 100% 保留旧分支历史计费与用量账本。
 - **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
 - **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和探索者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
-- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
+- 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/teams/<name>/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
 - 员工提示词首行写明归属（`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`）。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
@@ -269,7 +269,7 @@ fire({ names: ["w1", "w2"] })
 /steward recall --dept 研发部   # 整个部门召回
 ```
 
-- 归档写在 `.pi/steward/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、
+- 归档写在 `.pi/steward/teams/<name>/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、
   会话文件与召回截止时间。解散部门时多一份整部门清单。
 - 运行中与排队中的任务在暂离那一刻就停（`stopMemberWork()`），不再有新回执。
 - **30 分钟按实际时间算**，截止点随项目保存（`team.json` 的 `recalls`）；逾期自动离职，归档与历史报告仍可查。
@@ -283,7 +283,7 @@ fire({ names: ["w1", "w2"] })
 | --- | --- |
 | `plan({ note?, taskId?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，持有多条活跃任务时可显式传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
 | `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
-| `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
+| `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/teams/<name>/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门（模型侧；CLI 的 `/steward dept suspend` 是整部门暂离，对无成员部门则直接永久解散且不可召回）；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
 | `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | 正式立项或向直属梯队派活（`target: "boss"` 自建根任务，或派给直属人员挂入目标 `[TASKS]`；部门有在任部长时默认硬拦越级直派，仅紧急止损显式传 `overrideManager: true`）；支持 ≤20 字简短 `title` 与任务树血缘；`goal` 只写核心目标，其余字段按需选填 |
 | `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
@@ -293,7 +293,7 @@ fire({ names: ["w1", "w2"] })
 | `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
 | `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`，可传 `message`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
 | `note({ target, text, taskId? })` | 往 `members/<dir>/notes.md` 头插带署名编号的交接笔记（上限 4000 字；传 `taskId` 绑定任务级笔记并在 `finish_task` 自动清理） |
-| `board({ content?, department? })` | 读写根看板 `.pi/steward/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
+| `board({ content?, department? })` | 读写根看板 `.pi/steward/teams/<name>/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
@@ -324,8 +324,8 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 - **模型与思考强度分层（含多级部长继承）**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 配置合并（项目优先，`roleModels` / `roleThinking` / `managerModels` / `managerThinking` 均按键合并，项目里写成 `""` 或 `null` 可清除全局覆盖），`hire` 也可传 `model` / `thinkingLevel` 覆盖单人配置。其中 `managerModels` / `managerThinking` 支持按部门嵌套深度（`"1"` = 一级部长、`"2"` = 二级部长…）单独配置，未配置的子部门部长默认逐级继承直属上级模型与思考强度（兼容旧 `roleModels.manager` 作为 L1 兜底）。生效优先级：`单人覆盖 > 部长对应层级配置（或角色配置）> 上级部长/上级层级配置 > boss 当前模型与思考强度 > Pi 默认`。未单独配置模型的成员默认跟随 boss 当前模型（boss 切模型后下次派活自动同步）；模型名无法解析或缺少 provider 凭证时自动回退 Pi 默认模型并弹出 warning，不阻塞派活。
 - **员工上下文压缩策略与会话内热配置（`/steward settings`）**：可在 `config.json` 中或直接在会话窗口运行 `/steward settings`（别名 `/steward setting`，默认英文界面并内置 `language` 项切换 `en`/`zh`；支持搜索、`←`/`→` 方向键调整数值、Enter 纯数字输入、多级部长模型/思考子菜单与即时热生效；非交互模式或加 `--plain` 输出纯文本，也支持 `/steward settings set <key> <value> [--global|--project|--team]`）调整全部可配置项（含 `hireApprovalMinSize` 扩编审批起始人数，默认 10；`directSpanRemindThreshold` 划分部门直属提醒人数，默认 7，0 关闭）。其中 `memberCompaction` 独立控制员工侧上下文压缩（不影响前台 boss）：`memberCompaction.bili` 默认 `true`（用户已安装 `billion-context` 时自动引入，未安装则不引入；设为 `false` 可禁止员工加载 `billion-context` 及其工具，仅保留给 boss）；`memberCompaction.triggerRatio` 默认 `0.7`（Pi 原生自动压缩默认在上下文达到模型窗口 70% 时触发，设为 `0` 关闭比例上限、沿用 Pi 默认配置），可选 `memberCompaction.maxTokens` 叠加绝对 token 硬顶（取更紧上限）。修改 `codemode`、`bossDelivery`、超时、审批阈值与视图动效后立刻热生效；修改员工压缩/沙箱/角色或部长模型后不打断在途回合，受影响成员下次派活自动按新配置平滑重建。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
-- **回合级 Token 追踪与成本窗口**：默认开启全链路脱敏埋点，记录 boss 前台、`rack` 成员、工具/旁路用量与 Bili 压缩税到 `.pi/steward/logs/token-trace.jsonl`（可用 `PI_STEWARD_TOKEN_TRACE=0/false/off/none` 关闭或传自定义路径，`PI_STEWARD_TOKEN_TRACE_MAX_BYTES` 控制轮转体积，默认 10 MiB）。`/steward cost` 在交互终端打开 6 页签全屏成本分析窗口（总览、成员、工具与沟通、缓存与压缩、明细流水、目标树；列表仅展示成员中文代号，详情弹窗保留英文 ID 与任务编号）；`--plain` 或非交互环境自动回退纯文本报表，`/steward cost goals --plain` 单独输出目标树归因纯文本。
-- **招人审批**：首批组队必须审批。已有团队招完少于 10 人时免审批，达到 10 人后单批人数达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册。需审批的申请先保存到 `.pi/steward/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。
+- **回合级 Token 追踪与成本窗口**：默认开启全链路脱敏埋点，记录 boss 前台、`rack` 成员、工具/旁路用量与 Bili 压缩税到 `.pi/steward/teams/<name>/logs/token-trace.jsonl`（可用 `PI_STEWARD_TOKEN_TRACE=0/false/off/none` 关闭或传自定义路径，`PI_STEWARD_TOKEN_TRACE_MAX_BYTES` 控制轮转体积，默认 10 MiB）。`/steward cost` 在交互终端打开 6 页签全屏成本分析窗口（总览、成员、工具与沟通、缓存与压缩、明细流水、目标树；列表仅展示成员中文代号，详情弹窗保留英文 ID 与任务编号）；`--plain` 或非交互环境自动回退纯文本报表，`/steward cost goals --plain` 单独输出目标树归因纯文本。
+- **招人审批**：首批组队必须审批。已有团队招完少于 10 人时免审批，达到 10 人后单批人数达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册。需审批的申请先保存到 `.pi/steward/teams/<name>/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。
 - **成员任务串行**。同一成员上一个写任务结算、退出隔离目录后，才开始下一单（非写角色支持多任务并行激活防跨部门死锁）。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
 - **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只做只读调研（命令进只读沙箱）、维护根任务与 `plan`、等待审批；修改文件与向成员派活都被拦着。批准入册后默认委派团队开工，极简改动与全局验证也支持 boss 亲自执行。
 - **卡住告警与活跃续期超时**：有工具在跑或模型请求还开着时不判 `stuck`；请求结束后的无事件静默超过阈值（`stallTimeoutMs`，默认 120 秒）才标为 `stuck` 并唤醒派活人。任务执行超时（`taskTimeoutMs`，默认 900 秒，设为 `0` 可关闭）采用**活跃续期**：只要成员持续有吐字、工具起止或新回合事件就会自动刷新计时，长任务不会在工作途中被误杀；真正无活动超时或达到可选的总活跃时长上限（`maxTaskDurationMs`，默认 `0` 不限）时，会先主动 `abort` 后台成员会话再结算失败报告。
@@ -383,7 +383,7 @@ pnpm typecheck      # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
 pnpm lint           # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
 pnpm unit           # 整套 Vitest 单测（= vitest run；可传测试文件或 -t 关键字筛选，明细看 PI_UNIT_VERBOSE=1）
 pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细）
-pnpm analyze:tokens # 分析 .pi/steward/logs/token-trace.jsonl（可传 --sessions / --file / --json）
+pnpm analyze:tokens # 分析 .pi/steward/teams/<name>/logs/token-trace.jsonl（可传 --sessions / --file / --json）
 pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、manager 能派活
 pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
 pnpm probe:insert   # 真起 rack 子进程，验证成员跑活时再插一条 followUp 不被拒、两条都跑完

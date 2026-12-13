@@ -64,7 +64,7 @@ export interface TokenTraceAgent {
 	generation?: number;
 }
 
-/** Single-line trace record persisted to `.pi/steward/logs/token-trace.jsonl`. */
+/** Single-line trace record persisted to the active team's `.pi/steward/teams/<name>/logs/token-trace.jsonl`. */
 export interface TokenTraceRecord extends TurnTracePayload {
 	version: 1;
 	agent: TokenTraceAgent;
@@ -268,7 +268,7 @@ function emptyCauseBucket(): CacheCauseBucket {
 /**
  * Parse the token-trace output path.
  *
- * - `PI_STEWARD_TOKEN_TRACE` unset: enabled by default, returns `paths.tokenTrace` (`.pi/steward/logs/token-trace.jsonl`)
+ * - `PI_STEWARD_TOKEN_TRACE` unset: enabled by default, returns `paths.tokenTrace` (the active team's `.pi/steward/teams/<name>/logs/token-trace.jsonl`)
  * - set to `0` / `false` / `off` / `none` / `no` / empty: tracing off (returns `undefined`)
  * - set to `1` / `true` / `on` / `yes`: use the default path
  * - set to any other non-empty string: treated as a custom output path

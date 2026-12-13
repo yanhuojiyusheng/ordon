@@ -96,11 +96,11 @@ export interface StewardPaths {
 	planDraft: string;
 	/** Root shared board: boss writes global goals/constraints/baselines */
 	board: string;
-	/** Department-level shared board directory (`.pi/steward/boards/<dept>.md`) */
+	/** Department-level shared board directory in the active team root (`.pi/steward/teams/<name>/boards/<dept>.md`) */
 	boards: string;
 	/** Compact facts auto-shared by finished tasks (read-only across members within the same task) */
 	facts: string;
-	/** Runtime log directory (`.pi/steward/logs/`) */
+	/** Runtime log directory in the active team root (`.pi/steward/teams/<name>/logs/`) */
 	logs: string;
 	/** Task-level collaboration metrics (JSONL, one line appended per settled task) */
 	metrics: string;
@@ -351,7 +351,7 @@ export function teamStateDirs(root: string, teamName?: string): string[] {
 	return [join(root, STEWARD_DIR, TEAMS_DIR, resolved), join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, resolved)];
 }
 
-/** Legacy flat log file location (`.pi/steward/<filename>`), used for backward-compatible reads of historical records. */
+/** Legacy flat log file in the active team root (`<paths.root>/<filename>`), used for backward-compatible reads of historical records. */
 export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: string): string {
 	return join(paths.root, filename);
 }
@@ -912,7 +912,7 @@ export function agentFile(paths: StewardPaths, name: string): string {
 }
 
 /**
- * Department-level board file path (`.pi/steward/boards/<dept>.md`).
+ * Department-level board file path in the active team root (`.pi/steward/teams/<name>/boards/<dept>.md`).
  * Readable characters such as Chinese are kept; only `%` and cross-platform illegal path characters get reversible
  * percent-encoding, ruling out path traversal and collisions.
  */

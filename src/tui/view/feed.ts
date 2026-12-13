@@ -233,7 +233,7 @@ export class ViewFeed {
 	private isOpen = false;
 	private unreadCount = 0;
 	private unreadMessages: ViewMessage[] = [];
-	/** Path of the persisted message pipeline file (`.pi/steward/logs/timeline.jsonl`). */
+	/** Path of the persisted message pipeline file in the active team root (`.pi/steward/teams/<name>/logs/timeline.jsonl`). */
 	private timelineFile: string | undefined;
 
 	/**
@@ -310,7 +310,7 @@ export class ViewFeed {
 	}
 
 	/**
-	 * Bind the project-level pipeline persistence file (`.pi/steward/logs/timeline.jsonl`, also reading the legacy location `.pi/steward/timeline.jsonl`),
+	 * Bind the active team's pipeline persistence file (`.pi/steward/teams/<name>/logs/timeline.jsonl`, also reading the legacy flat location in the same team root `<paths.root>/timeline.jsonl`),
 	 * restoring history messages automatically on startup or project switch without triggering bubbles or unread badges.
 	 */
 	attachTimeline(filePath: string, legacyFilePath?: string): void {

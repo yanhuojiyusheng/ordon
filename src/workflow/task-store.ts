@@ -24,7 +24,7 @@ export interface TaskRunSnapshot {
 	priorReportKey?: string;
 }
 
-/* Unified single source of truth task record (version=2, persisted to `.pi/steward/tasks.json`). */
+/* Unified single source of truth task record (version=2, persisted to the active team's `.pi/steward/teams/<name>/tasks.json`). */
 export interface UnifiedTaskRecord {
 	taskId: string;
 	target: string;
@@ -1034,7 +1034,7 @@ export interface TaskStoreDeps {
 
 /**
  * Unified task ledger manager:
- * - single source of truth `.pi/steward/tasks.json` (version=2)
+ * - single source of truth `.pi/steward/teams/<name>/tasks.json` (version=2)
  * - cross-foreground synchronous read-modify-write via `withStateLock`, syncing this process's in-memory Map
  *
  * The only legal write order is: **take the lock -> read disk -> run the callback once -> write disk -> sync memory only after success**.

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -10,6 +11,7 @@ import {
 	docToolsOfRow,
 	parseRoleTools,
 	roleRowOf,
+	teamStatePathHits,
 	toolSetDiff,
 } from "../../scripts/check-docs-lib.mjs";
 
@@ -122,6 +124,83 @@ describe("check:docs guards are fail-closed", () => {
 			const trimmedDiff = toolSetDiff(roles.get("worker") ?? new Set(), docToolsOfRow(trimmed));
 			expect(trimmedDiff.missing.length, "removing tools from the doc cell must be reported as missing").toBeGreaterThan(0);
 			expect(roleRowOf(doc, "auditor"), "a role with no row must be detectable as empty").toBe("");
+		}
+	});
+
+	it("the team-state path guard accepts team-scoped paths and flags project-root state, including module docs", () => {
+		for (const line of [
+			"persists them to `.pi/steward/teams/<name>/logs/timeline.jsonl`",
+			"the default team keeps `.pi/steward/teams/default/approval.json`",
+			"the global crash log `~/.pi/steward/logs/crash.log` and the `.pi/steward/agents/boss.md` fallback stay legal",
+		]) {
+			expect(teamStatePathHits(line), `a team-scoped or exempt path must pass: ${line}`).toEqual([]);
+		}
+		for (const [line, expected] of [
+			["writes `.pi/steward/members/<dir>/status.json`", "1: .pi/steward/members"],
+			["persists `.pi/steward/logs/timeline.jsonl`", "1: .pi/steward/logs"],
+			["manages `.pi/steward/approval.json`", "1: .pi/steward/approval.json"],
+			["stores `.pi/steward/tasks.json`", "1: .pi/steward/tasks.json"],
+			["reads `.pi/steward/team.json`", "1: .pi/steward/team.json"],
+			["archives under `.pi/steward/tasks/t-20261213-abc/`", "1: .pi/steward/tasks/t-20261213-abc/"],
+			["archive root `.pi/steward/tasks/`", "1: .pi/steward/tasks/"],
+			["invalid id `.pi/steward/tasks/../escape`", "1: .pi/steward/tasks/../escape"],
+			["draft `.pi/steward/plan.draft.md`", "1: .pi/steward/plan.draft.md"],
+			["handoff `.pi/steward/assigned-tasks.json`", "1: .pi/steward/assigned-tasks.json"],
+			["crash ~/.pi/steward/logs/crash.log and board `.pi/steward/boards/dept.md`", "1: .pi/steward/boards"],
+			["a sampled path `.pi/steward/members/<dir>/status.json`", "1: .pi/steward/members"],
+			[
+				"see such as `.pi/steward/members/<dir>/` and invalid `.pi/steward/boards/dept.md`",
+				"1: .pi/steward/boards",
+			],
+			["inline code `.pi/steward/members/<dir>/`", "1: .pi/steward/members"],
+			["double backticks without a marker ``.pi/steward/agents/<name>.md``", "1: .pi/steward/agents"],
+			[
+				"/steward init writes `.pi/steward/agents/boss.md` (editable)",
+				"1: .pi/steward/agents",
+			],
+		] as Array<[string, string]>) {
+			expect(teamStatePathHits(line), `project-root team state must fail: ${line}`).toEqual([expected]);
+		}
+		// Only inline code immediately introduced by an example marker is illustrative; unmarked and bare paths above still fail.
+		for (const line of [
+			"For example, ``.pi/steward/members/<dir>/...``",
+			"paths such as `.pi/steward/agents/<name>.md` stay illustrative",
+			"for instance: `.pi/steward/boards/dept.md`",
+			"put temp files under `.pi/steward/tmp/` (never repo or `.pi/steward/` root)",
+		]) {
+			expect(teamStatePathHits(line), `inline-code example paths must pass: ${line}`).toEqual([]);
+		}
+		// Line numbers are reported so a failing module-doc gate points at the stale sentence.
+		expect(teamStatePathHits("ok\n`.pi/steward/members/<dir>`\nok"), "line numbering must survive blank lines").toEqual([
+			"2: .pi/steward/members",
+		]);
+	});
+
+	it("the real check:docs team-state gate scans the root AGENTS.md and reports an injected stale copy", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], { cwd: root, encoding: "utf8", stdio: "pipe", env });
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return { ok: false, output: `${failed.stdout ?? ""}${failed.stderr ?? ""}` };
+			}
+		};
+		// Baseline first: a failing probe below must be this guard's finding, not pre-existing drift in the checkout.
+		expect(run().ok, "check:docs must be green before the root-AGENTS probe").toBe(true);
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-agents-root-"));
+		try {
+			// A temporary copy of the real root AGENTS.md plus one stale sentence: no fixed probe path enters the checkout.
+			const probe = join(sandbox, "AGENTS.md");
+			writeFileSync(probe, `${read("AGENTS.md")}\n- stale addendum lives at \`.pi/steward/agents/<name>.md\`\n`);
+			const failed = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_AGENTS_FILE: probe });
+			expect(failed.ok, "the root-AGENTS module-doc scope must reject a stale project-root addendum").toBe(false);
+			expect(failed.output, "the failure must name the Team state gate").toContain("Team state");
+			expect(failed.output, "the failure must point at the injected temporary copy").toContain(probe);
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
 		}
 	});
 
