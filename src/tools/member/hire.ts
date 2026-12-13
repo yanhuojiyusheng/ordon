@@ -32,7 +32,7 @@ const staffSchema = Type.Object({
 	role: Type.Optional(
 		Type.Enum(["worker", "reviewer", "explorer"], {
 			description:
-				"Defaults to worker. Use worker to write code and change tests; all read-only review, audit, defect hunting, reproduction and acceptance re-checks (including module-sharded broad audits) must use reviewer (avoids tripping write gates and empty isolation dirs); explorer only for open-ended unknown-root-cause research—usually at most 1 per department: it resets context per task and keeps distilled project memory, so queue further questions to the same explorer instead of hiring more",
+				"Defaults to worker. Use worker to write code and change tests; patch-level code review on frozen worktrees, multi-round rework re-checks, and parallel module audit shards must use reviewer (avoids tripping write gates and empty isolation dirs); use explorer for fresh-eyes milestone/final acceptance, unknown-root-cause investigation, and cold-start recon—usually at most 1 per department: it resets context per task keeping only a structural project map (zero prior conclusions), so queue tasks to it serially instead of hiring more",
 		}),
 	),
 });

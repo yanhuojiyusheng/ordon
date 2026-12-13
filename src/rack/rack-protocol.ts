@@ -497,13 +497,14 @@ export const EXPLORER_SEED_MAX_CHARS = 5000;
 
 /**
  * In-cache distillation prompt sent to an `explorer` right after a task completes (while the prompt cache is still hot)
- * so reusable project architecture / call chains survive the root-branch context reset while task-specific clutter is dropped.
+ * so reusable project structure survives the root-branch context reset while every task-specific conclusion/verdict is dropped.
  */
 export const EXPLORER_DISTILL_PROMPT = [
 	"[steward explorer context distillation]",
-	`Before clearing this session for the next task, output ONLY a concise reusable project-understanding summary (hard limit: ${EXPLORER_SEED_MAX_CHARS} characters; plain markdown, do NOT call any tools).`,
-	"Merge any prior project-understanding seed with newly verified reusable facts from this investigation: repo architecture, key file/symbol entry points (`path:line`), module boundaries, invariants, and gotchas.",
-	"Drop task-specific hypotheses, dead ends, command logs, and transient details. Output only the updated project summary.",
+	`Before clearing this session for the next task, output ONLY a concise reusable **project-structure map** (hard limit: ${EXPLORER_SEED_MAX_CHARS} characters; plain markdown, do NOT call any tools).`,
+	"Merge any prior project-structure map with newly verified structural facts: directory/module layout, key file paths and symbol entry points (`path:line`), architecture/module boundaries, build/test commands, and static contracts.",
+	"HARD EXCLUSION — preserve ZERO conclusions or verdicts: do NOT keep any task verdict, acceptance outcome, root-cause finding, bug list, claim that anything is fixed/working/clean, hypothesis, dead end, or command output. The next task must start with zero-bias newcomer eyes.",
+	"Output only the updated structural map.",
 ].join("\n");
 
 /**

@@ -1013,7 +1013,8 @@ export function finalizeCloneSeedSessionFile(
 	atomicWriteLines(sessionFile, [JSON.stringify(header), JSON.stringify(seedEntry)]);
 }
 
-export const EXPLORER_SEED_HEADER = "[Project understanding carried across clean explorer sessions — verify against actual files]";
+export const EXPLORER_SEED_HEADER =
+	"[Project structure map carried across clean explorer sessions — structure only, zero prior verdicts; verify all behavior fresh against live files]";
 
 export function extractExplorerMessageText(content: unknown): string {
 	if (typeof content === "string") return content.trim();

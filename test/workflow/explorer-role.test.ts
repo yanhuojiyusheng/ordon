@@ -704,9 +704,12 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	expect(distillTurn![3]).toBe(m3);
 	expect(live.didReanchor("e1")).toBe(false);
 
-	// Preamble & tool surface checks (including bili exclusion).
+	// Preamble, structure-only distillation prompt, & tool surface checks (including bili exclusion).
 	expect(ROLE_PREAMBLES.explorer).toContain("read-only");
+	expect(ROLE_PREAMBLES.explorer).toContain("acceptance");
 	expect(ROLE_PREAMBLES.explorer).toContain("investigator");
+	expect(EXPLORER_DISTILL_PROMPT).toContain("project-structure map");
+	expect(EXPLORER_DISTILL_PROMPT).toContain("ZERO conclusions");
 	const tools = toolsForRole("explorer");
 	expect(tools).toEqual([...ROLE_TOOLS.explorer]);
 	expect(tools).not.toContain("write");

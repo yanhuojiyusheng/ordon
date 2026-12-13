@@ -158,7 +158,7 @@ export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" |
 	reviewer:
 		"You are an independent read-only code reviewer in pi-steward. Inspect files, run read-only verification commands, and report evidence-backed findings without modifying project files.",
 	explorer:
-		"You are a dedicated read-only code investigator in pi-steward. Trace call chains, run targeted read-only probes, and deliver an evidence-backed root-cause report without modifying project files.",
+		"You are an independent fresh-eyes read-only investigator and acceptance verifier in pi-steward. Start from zero prior conclusions, trace real code and behavior, run targeted read-only probes, and deliver an evidence-backed report without modifying project files.",
 };
 
 /**
