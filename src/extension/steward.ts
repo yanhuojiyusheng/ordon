@@ -1947,10 +1947,11 @@ export default function (pi: ExtensionAPI) {
 					)
 				: "";
 			const progress = runtime?.formatActiveProgress("boss") ?? "";
+			const capacityFooter = runtime?.formatCapacityFooter("boss") ?? "";
 			// The wake-up body goes into the boss context: class A, English only.
 			const wakeMsg = progress
-				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.`
-				: `[steward] Wait timeout${suffix}. Check current progress and continue.`;
+				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
+				: `[steward] Wait timeout${suffix}. Check current progress and continue.${capacityFooter}`;
 			viewFeed.pushMessage({
 				from: "system",
 				to: "boss",

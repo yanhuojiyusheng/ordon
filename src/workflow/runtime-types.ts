@@ -322,7 +322,7 @@ export interface RuntimeHost {
  * * Two different questions from `hasPausedTask`: that one reads journal / tasks.json to decide whether a task is still paused, and flips to false as soon as a ticket is
  * * closed by `finish_task` during the pause; this one only answers "was this member suspended by this pause".
  */
-	pausedTarget(name: string): boolean;
+	pausedTarget(name: string, tasks?: readonly StoredTask[]): boolean;
 	lockPausedSessions(tasks: readonly StoredTask[]): () => void;
 	pendingHireBlock(): string | undefined;
 	memberTarget(input: string, command: string): { member: Member } | { message: string; messageZh?: string };

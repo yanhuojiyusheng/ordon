@@ -9,6 +9,14 @@ import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
+import {
+	planCapacityFooter,
+	stripCapacityFooter,
+	TailAlertTracker,
+	type CapacityInput,
+	type CapacityTaskView,
+	type PendingJobView,
+} from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
@@ -41,7 +49,7 @@ import {
 	type WorktreeEvent,
 } from "./runtime-types.js";
 import { planCounts, renderPlanMarkdownSection, type TaskPlanSnapshot } from "./task-plan.js";
-import { updateTasks } from "./task-journal.js";
+import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
 
@@ -75,6 +83,7 @@ type DoneRegistration = { registered: false } | { registered: true; record: { as
 export class DeliveryController {
 	private readonly host: RuntimeHost;
 	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
+	private readonly tailAlerts = new TailAlertTracker();
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
@@ -155,15 +164,103 @@ export class DeliveryController {
 		}
 	}
 
+	private buildCapacityInput(owner: string): CapacityInput | undefined {
+		let storedTasks: readonly StoredTask[];
+		try {
+			storedTasks = readTasks(this.host.paths);
+		} catch {
+			// Fail closed on capacity claims when `tasks.json` is corrupt/unreadable: never claim "0/N busy (idle)" or block receipt delivery.
+			return undefined;
+		}
+		const pending = new Map<string, PendingJobView>();
+		for (const [taskId, job] of this.host.pending) {
+			pending.set(taskId, {
+				target: job.target,
+				...(job.assigner ? { assigner: job.assigner } : {}),
+				acceptedAt: job.acceptedAt,
+				...(job.started?.at !== undefined ? { startedAt: job.started.at } : {}),
+			});
+		}
+		const tasks: CapacityTaskView[] = [];
+		for (const rec of this.host.assignedTasks.values()) {
+			tasks.push({
+				taskId: rec.taskId,
+				target: rec.target,
+				assigner: rec.assigner,
+				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
+				state: rec.state,
+				...(rec.reportedDone ? { reportedDone: true } : {}),
+				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
+				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+				createdAt: rec.createdAt,
+				...(rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
+			});
+		}
+		return {
+			owner,
+			team: this.host.team,
+			tasks,
+			pending,
+			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
+			alertTracker: this.tailAlerts,
+		};
+	}
+
+	formatCapacityFooter(owner: string): string {
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return "";
+		try {
+			const input = this.buildCapacityInput(owner);
+			if (!input) return "";
+			const planned = planCapacityFooter(input);
+			planned.commit();
+			return planned.footer;
+		} catch {
+			return "";
+		}
+	}
+
+	private decorateOutboundPayload(owner: string, payload: string): { text: string; commit: () => void } {
+		const clean = stripCapacityFooter(payload);
+		if (this.host.closing || this.host.stopped || this.host.isPaused) {
+			return { text: clean, commit: () => {} };
+		}
+		try {
+			const input = this.buildCapacityInput(owner);
+			if (!input) return { text: clean, commit: () => {} };
+			const planned = planCapacityFooter(input);
+			return {
+				text: planned.footer ? `${clean}${planned.footer}` : clean,
+				commit: planned.commit,
+			};
+		} catch {
+			return { text: clean, commit: () => {} };
+		}
+	}
+
+	private deliverToBossWithCapacity(payload: string, mode: BossDelivery): boolean {
+		const decorated = this.decorateOutboundPayload("boss", payload);
+		if (this.host.options.deliverToBoss(decorated.text, mode) === false) {
+			return false;
+		}
+		decorated.commit();
+		return true;
+	}
+
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
-		void this.host.pool.insert(owner, mergeFollowUpTexts(items), undefined, mode).catch((error: unknown) => {
-			if (error instanceof RackNotSentError) {
-				this.handoverFollowUps(owner, items, department);
-				return;
-			}
-			const ids = items.flatMap((entry) => entry.taskId ? [entry.taskId] : []);
-			this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
-		});
+		const decorated = this.decorateOutboundPayload(owner, mergeFollowUpTexts(items));
+		void this.host.pool.insert(owner, decorated.text, undefined, mode).then(
+			() => {
+				decorated.commit();
+			},
+			(error: unknown) => {
+				if (error instanceof RackNotSentError) {
+					this.handoverFollowUps(owner, items, department);
+					return;
+				}
+				const ids = items.flatMap((entry) => (entry.taskId ? [entry.taskId] : []));
+				this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
+			},
+		);
 	}
 
 	/**
@@ -207,7 +304,7 @@ export class DeliveryController {
 			const existing = this.host.steerBatcher.flush("boss");
 			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
-			if (this.host.options.deliverToBoss(payload, "steer") === false) this.requeueBossPayload(payload);
+			if (!this.deliverToBossWithCapacity(payload, "steer")) this.requeueBossPayload(stripCapacityFooter(payload));
 			return;
 		}
 		if (this.host.bossState === "running") {
@@ -244,7 +341,7 @@ export class DeliveryController {
 		// What is refilled is the merged block, not `existing.items`: the boss side only consumes the body; splitting it would shuffle order and
 		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
 		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
-		if (this.host.options.deliverToBoss(payload, "queue") === false) this.requeueBossPayload(payload);
+		if (!this.deliverToBossWithCapacity(payload, "queue")) this.requeueBossPayload(stripCapacityFooter(payload));
 	}
 
 
@@ -284,9 +381,9 @@ export class DeliveryController {
 		this.cancelIdleCoalesce("boss");
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
-		if (this.host.options.deliverToBoss(flushed.text, "steer") === false) {
+		if (!this.deliverToBossWithCapacity(flushed.text, "steer")) {
 			// Delivery failure falls back to refilling followUpBatcher (one synthetic payload), guaranteeing nothing is lost and steer flapping never recurs.
-			this.requeueBossPayload(flushed.text);
+			this.requeueBossPayload(stripCapacityFooter(flushed.text));
 			return false;
 		}
 		this.host.acknowledgePersistedBossBuffer(flushed.items);
@@ -308,7 +405,7 @@ export class DeliveryController {
 			const delivery: BossDelivery = steers ? "steer" : "queue";
 			// Only an explicit `false` from `deliverToBoss` means the front end is unreachable: all sources must then be refilled in order,
 			// otherwise dequeued items are lost for good (the old implementation always returning true was exactly this pitfall).
-			if (this.host.options.deliverToBoss(payload, delivery) === false) {
+			if (!this.deliverToBossWithCapacity(payload, delivery)) {
 				this.host.restoreReplayedBoss(replayed);
 				if (steers) for (const entry of steers.items) this.host.steerBatcher.enqueue("boss", entry);
 				// On refill the auto-steer threshold must be disabled, otherwise with bossDelivery="queue" the 5th refill after >=5 items would drop the first 5 for good.
@@ -1194,8 +1291,13 @@ export class DeliveryController {
 			}
 			// An urgent blocker / critical report to a running manager must steer-interrupt immediately, never be queued into the regular followUp buffer.
 			const deliveryMode = urgent ? "steer" : undefined;
-			void this.host.pool.insert(recipient.name, payload, undefined, deliveryMode).catch(() =>
-				this.host.queueHandover(targetDept, { ...item, text: payload }),
+			const decorated = recipient.role === "manager" ? this.decorateOutboundPayload(recipient.name, payload) : undefined;
+			const outboundPayload = decorated ? decorated.text : payload;
+			void this.host.pool.insert(recipient.name, outboundPayload, undefined, deliveryMode).then(
+				() => {
+					decorated?.commit();
+				},
+				() => this.host.queueHandover(targetDept, { ...item, text: payload }),
 			);
 			return;
 		}

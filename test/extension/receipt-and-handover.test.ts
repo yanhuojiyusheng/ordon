@@ -7,6 +7,7 @@ import { reportFile, stewardPaths } from "../../src/project/paths.js";
 import { alignDepartments } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import * as __load0 from "../../src/tools/member/report.js";
+import { stripCapacityFooter } from "../../src/workflow/capacity.js";
 import * as __load2 from "../../src/workflow/followup-batch.js";
 import * as handoverModule from "../../src/workflow/handover.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
@@ -519,7 +520,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const rt3 = lastStarted(started);
 			expect(sent3.length, `after a reload it must deliver exactly once even with no follow-up event, actual ${sent3.length} : ${JSON.stringify(sent3)}`).toBe(1);
 			// Replayed entries go through the same merged delivery as regular ones (`followup-batch.ts` keeps that merge contract).
-			expect(idx(sent3, 0), `the replay must deliver the originals per the merge contract: ${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "pending receipt: w1 done" }, { text: "pending receipt: w2 done" }]));
+			expect(stripCapacityFooter(idx(sent3, 0)), `the replay must deliver the originals per the merge contract: ${JSON.stringify(idx(sent3, 0))}`).toBe(mergeFollowUpTexts([{ text: "pending receipt: w1 done" }, { text: "pending receipt: w2 done" }]));
+			expect(idx(sent3, 0)).toContain("\n\n[Capacity] ");
 			expect(!/\[Handover|previous manager departed/.test(idx(sent3, 0)), "the boss replay must not reuse the handover header").toBeTruthy();
 			expect(rt3.followUpBatcher.count("boss"), "the regular buffer should be empty after delivery").toBe(0);
 			expect(rt3.takeReplayedBoss().length, "the replay queue should be empty after delivery").toBe(0);
@@ -615,7 +617,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			await H(hA2, "session_start")({ reason: "reload" }, ctxFor("sess-owner"));
 			await microtaskBoundary();
 			expect(sentOwner.length, `the original session returning must deliver exactly once, actual ${sentOwner.length} : ${JSON.stringify(sentOwner)}`).toBe(1);
-			expect(idx(sentOwner, 0), `the replay must stay ordered per the merge contract: ${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "ordered A" }, { text: "ordered B" }]));
+			expect(stripCapacityFooter(idx(sentOwner, 0)), `the replay must stay ordered per the merge contract: ${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "ordered A" }, { text: "ordered B" }]));
+			expect(idx(sentOwner, 0)).toContain("\n\n[Capacity] ");
 			expect(reloadHandoff.__piStewardReload, "once matched and delivered the handoff must be consumed").toBe(undefined);
 
 			// Start once more (same session): no double delivery.
@@ -662,7 +665,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			expect(rt7.flushFollowUps("boss"), "with both replay and regular items it should deliver and return true").toBe(true);
 			await wait();
 			expect(sent6.length, `replay and regular must merge into one delivery, actual ${sent6.length} : ${JSON.stringify(sent6)}`).toBe(1);
-			expect(idx(sent6, 0), `must merge in original order: ${JSON.stringify(idx(sent6, 0))}`).toBe(mergeFollowUpTexts([{ text: "replay one" }, { text: "replay two" }, { text: "regular three" }]));
+			expect(stripCapacityFooter(idx(sent6, 0)), `must merge in original order: ${JSON.stringify(idx(sent6, 0))}`).toBe(mergeFollowUpTexts([{ text: "replay one" }, { text: "replay two" }, { text: "regular three" }]));
+			expect(idx(sent6, 0)).toContain("\n\n[Capacity] ");
 			expect(rt7.followUpBatcher.count("boss") === 0 && rt7.takeReplayedBoss().length === 0, "both queues should be empty after delivery").toBeTruthy();
 
 			// 6b) When the foreground is unreachable both queues must be refilled in their original order, and recovery still yields one merged delivery.
@@ -682,7 +686,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			expect(rt8.flushFollowUps("boss"), "once reachable again it should deliver").toBe(true);
 			await wait();
 			expect(sent6.length, `once reachable again it should redeliver once, actual +${sent6.length - sent6Before}`).toBe(sent6Before + 1);
-			expect(last(sent6), `after refilling it must merge in order: ${JSON.stringify(last(sent6))}`).toBe(mergeFollowUpTexts([{ text: "replay A" }, { text: "replay B" }, { text: "regular C" }]));
+			expect(stripCapacityFooter(last(sent6)), `after refilling it must merge in order: ${JSON.stringify(last(sent6))}`).toBe(mergeFollowUpTexts([{ text: "replay A" }, { text: "replay B" }, { text: "regular C" }]));
+			expect(last(sent6)).toContain("\n\n[Capacity] ");
 			// ---- 7) Merged delivery: 3 regular + 2 replayed entries are delivered once; a failed refill does not cross-contaminate ----
 			// Count real calls with a `deliverToBoss` stub, asserting "called once" rather than only inspecting the body.
 			const delivered7: string[] = [];
@@ -711,7 +716,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const payload7 = mergeFollowUpTexts([...replayed7, ...regular7]);
 			expect(rt9.flushFollowUps("boss"), "it must return false when the front-end is unreachable").toBe(false);
 			expect(readCalls(), `both sources must call deliverToBoss once, actual ${readCalls()}`).toBe(1);
-			expect(idx(delivered7, 0), `the payload must put replays first, regulars after, joined by ---: ${JSON.stringify(idx(delivered7, 0))}`).toBe(payload7);
+			expect(stripCapacityFooter(idx(delivered7, 0)), `the payload must put replays first, regulars after, joined by ---: ${JSON.stringify(idx(delivered7, 0))}`).toBe(payload7);
+			expect(idx(delivered7, 0)).toContain("\n\n[Capacity] ");
 			expect(idx(delivered7, 0).split("\n\n---\n\n").length, "the payload should hold 5 bodies").toBe(5);
 			// Failed refill: replayed entries return to the replay queue and regular ones to the regular queue, each keeping its order.
 			// (`takeReplayedBoss` empties it, so store the value once and assert on that.)

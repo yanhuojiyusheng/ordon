@@ -489,7 +489,7 @@ export class StewardRuntime {
 			isSerialTask: (target) => rt.isSerialTask(target),
 			isCurrentTask: (task) => rt.isCurrentTask(task),
 			hasPausedTask: (target, tasks) => rt.hasPausedTask(target, tasks),
-			pausedTarget: (name) => rt.pausedTarget(name),
+			pausedTarget: (name, tasks) => rt.pausedTarget(name, tasks),
 			lockPausedSessions: (tasks) => rt.lockPausedSessions(tasks),
 			pendingHireBlock: () => rt.pendingHireBlock(),
 			memberTarget: (want, cmd) => rt.memberTarget(want, cmd as "switch" | "stop" | "compact"),
@@ -662,9 +662,10 @@ export class StewardRuntime {
 					if (!released.delivered) {
 						const suffix = released.remaining.length ? ` (still in flight: ${released.remaining.join(", ")})` : "";
 						const progress = this.formatActiveProgress(sender.name);
+						const capacityFooter = this.formatCapacityFooter(sender.name);
 						const wakeText = progress
-							? `Wait timed out${suffix}; current in-flight progress:\n${progress}\nFollow up as needed or keep going.`
-							: `Wait timed out${suffix}; check the current progress and keep going.`;
+							? `Wait timed out${suffix}; current in-flight progress:\n${progress}\nFollow up as needed or keep going.${capacityFooter}`
+							: `Wait timed out${suffix}; check the current progress and keep going.${capacityFooter}`;
 						this.emitViz({
 							kind: "message",
 							from: "system",
@@ -2592,6 +2593,10 @@ export class StewardRuntime {
 		return this.delivery.formatActiveProgress(owner);
 	}
 
+	formatCapacityFooter(owner = "boss"): string {
+		return this.delivery.formatCapacityFooter(owner);
+	}
+
 	deliverReceipt(
 		route: string,
 		text: string,
@@ -3222,8 +3227,8 @@ export class StewardRuntime {
 	 *  * Judging by `interrupted` alone would also block old-generation remnants after a re-hire (the old-generation accounting of C10 / F1), so all three sources compare generations;
 	 *  * when the member is no longer on the roster treat it as "no block" (`?.generation ?? 1` would take a missing person as generation 1, which is the unsafe direction).
 	 */
-	pausedTarget(name: string): boolean {
-		if (this.hasPausedTask(name)) return true;
+	pausedTarget(name: string, tasks?: readonly StoredTask[]): boolean {
+		if (this.hasPausedTask(name, tasks)) return true;
 		const member = this.team.members[name];
 		if (!member || this.tracker.get(name)?.state !== "interrupted") return false;
 		const generation = member.generation ?? 1;

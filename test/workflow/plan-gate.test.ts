@@ -258,9 +258,9 @@ it("gate: during the draft phase read-only commands pass while write commands st
 	if (process.platform !== "win32") {
 		const sortProbeDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-sort-probe-")));
 		const probeScript = join(sortProbeDir, "compress-probe.sh");
-		writeFileSync(probeScript, "#!/bin/sh\ntouch \"$(dirname \"$0\")/EXECUTED\"\n", { mode: 0o755 });
+		writeFileSync(probeScript, "#!/bin/sh\ntouch \"$(dirname \"$0\")/EXECUTED\"\nexec cat\n", { mode: 0o755 });
 		const bigInput = join(sortProbeDir, "input.txt");
-		writeFileSync(bigInput, Array.from({ length: 50000 }, (_, i) => String((i * 7919) % 50000)).join("\n"));
+		writeFileSync(bigInput, Array.from({ length: 4000 }, (_, i) => String((i * 7919) % 50000)).join("\n"));
 		const runSort = (args: string[]): number => {
 			try {
 				execFileSync("sort", args, { cwd: sortProbeDir, stdio: "ignore" });
