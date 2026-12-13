@@ -18,19 +18,29 @@ const fixture = `export default (pi) => {
 			async execute() { return { content: [], details: {} }; } });
 	}
 };`;
+// Simulates billion-context's pi-native.ts module top-level side effect: patches globalThis.fetch unless kill-switch env is set.
+const globalPatchFixture = `if (process.env.BILLION_CONTEXT_PLUGIN !== "0" && process.env.BILI_NATIVE_PI !== "0") {
+	globalThis.__mockBiliPatchedFetch = true;
+}
+export default (pi) => {
+	pi.registerTool({ name: "compress", label: "compress", description: "compress", parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; } });
+	pi.registerTool({ name: "search_context", label: "search_context", description: "search_context", parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; } });
+};`;
 const unrelatedFixture = `export default (pi) => {
 	pi.registerTool({ name: "unrelated_tool", label: "unrelated_tool", description: "unrelated_tool", parameters: { type: "object", properties: {} },
 		async execute() { return { content: [], details: {} }; } });
 };`;
 
-async function probe(label, extension, verify, source = fixture) {
+async function probe(label, extension, verify, source = fixture, extraEnv = {}) {
 	const cwd = join(root, label);
 	const agentDir = join(cwd, "agent");
 	mkdirSync(join(agentDir, "extensions"), { recursive: true });
 	if (extension) writeFileSync(join(agentDir, "extensions", `${extension}.js`), source);
 	const rack = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", rackPath], {
 		cwd,
-		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, ...extraEnv },
 		stdio: ["pipe", "pipe", "inherit"],
 	});
 	const closed = once(rack, "close");
@@ -97,6 +107,10 @@ try {
 		const explorerTools = await listTools("explorer");
 		assert.deepEqual(biliTools.filter((name) => explorerTools.includes(name)), [], "explorer must exclude bili even when renamed");
 	});
+	await probe("explorer-isolated-env-no-global-patch", "custom-compactor", async (listTools) => {
+		const explorerTools = await listTools("explorer");
+		assert.deepEqual(biliTools.filter((name) => explorerTools.includes(name)), [], "explorer must exclude bili tools");
+	}, globalPatchFixture, { BILLION_CONTEXT_PLUGIN: "0", BILI_NATIVE_PI: "0" });
 	await probe("bili-absent", undefined, async (listTools) => {
 		assert(!(await listTools("worker")).some((name) => biliTools.includes(name)));
 	});

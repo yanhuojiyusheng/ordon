@@ -6,7 +6,7 @@ import { reportFile, statusFile, stewardPaths } from "../../src/project/paths.ts
 import { locate } from "../../src/team/authz.ts";
 import { updateTasks } from "../../src/workflow/task-journal.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { mustOwn, WaitSignal } from "./_receipt-fixture.ts";
 import { fireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -610,8 +610,9 @@ it("E: after /steward stop in the paused state, reset relies on the pause snapsh
 		try {
 			// Build the leftover state of "the previous process was killed": write interrupted to disk and hydrate it back into memory through the restart path.
 			const legacy = { name: "w1", state: "interrupted", note: "previous run interrupted (process restart, cannot reconcile)", lastEventAt: Date.now() };
-			mkdirSync(join(s.paths.members, "w1"), { recursive: true });
-			writeFileSync(statusFile(s.paths, "w1"), JSON.stringify(legacy));
+			const w1StatusPath = statusFile(s.paths, "w1");
+			mkdirSync(dirname(w1StatusPath), { recursive: true });
+			writeFileSync(w1StatusPath, JSON.stringify(legacy));
 			s.runtime.tracker.drop("w1");
 			s.runtime.tracker.hydrate();
 			expect(s.runtime.tracker.get("w1")?.state, `⑥ setup: w1 should inherit the historical interrupted state from disk: ${JSON.stringify(s.runtime.tracker.get("w1"))}`).toBe("interrupted");

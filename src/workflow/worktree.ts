@@ -6,7 +6,6 @@ import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
 	memberDir,
-	memberDirName,
 	normalizeTeamName,
 	STEWARD_DIR,
 	STEWARD_LOCK_DIR,
@@ -888,7 +887,15 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 					kind === "department" || looksLikeDepartmentId(taskId)
 						? join(state, "departments", slug(taskId), "worktree")
 						: typeof owner === "string" && owner
-							? join(state, "members", memberDirName(owner, typeof ownerGeneration === "number" ? ownerGeneration : 1), "worktrees", slug(taskId))
+							? join(
+									memberDir(
+										{ root: state, members: join(state, "members") },
+										owner,
+										typeof ownerGeneration === "number" ? ownerGeneration : 1,
+									),
+									"worktrees",
+									slug(taskId),
+								)
 							: join(state, "worktrees", slug(taskId)),
 				);
 				const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;

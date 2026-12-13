@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam, fireMembers, recallable, saveTeamNow } from "../../src/team/team.ts";
 import * as handoverModule from "../../src/workflow/handover.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
@@ -659,7 +659,7 @@ it("stop: after a failed recheck the same-generation task really runs again inst
 		hold.resolve();
 		await runtime.settlePending(5000);
 		expect(prompts.length, `the same-generation task must really run again after a failed recheck, only ${prompts.length} round(s) ran`).toBe(2);
-		const report = readFileSync(join(paths.members, "r1", "deliverables", `${taskId}.md`), "utf8");
+		const report = readFileSync(reportFile(paths, taskId, "r1"), "utf8");
 		expect(report.includes("text after requeueing"), `the report should come from the requeued round: ${report}`).toBeTruthy();
 		expect(!report.includes("text of the round that was called off"), `a late reply from the round that was called off must not settle: ${report}`).toBeTruthy();
 		const finished = await runtime.finishTask("boss", taskId);
@@ -945,7 +945,7 @@ it("stop: a late settlement writes no report, sends no receipt and touches no le
 	const { dir, paths, team } = freshProject("roster-late-settle");
 	hireMembers(team, paths, [{ name: "o1", codename: "Otis", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const reportPath = (id: string) => join(paths.members, "o1", "deliverables", `${id}.md`);
+	const reportPath = (id: string) => reportFile(paths, id, "o1");
 
 // Session A: really runs one order (runTask sticks), and the stop aborts it so that this order's conclusion resolves **late**.
 	const receipts: string[] = [];

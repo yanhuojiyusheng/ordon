@@ -261,7 +261,7 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 		expect(v2Receipt).toContain("Summary: Handled trailing backslash escape");
 		expect(v2Receipt).toContain("Verification: pnpm check (all passed)");
 		expect(v2Receipt).toContain("Rework response: Added backslash escape guard");
-		expect(v2Receipt).toContain(`Deliverable v2: .pi/steward/teams/default/members/w1/deliverables/${created.taskId}.v2.md (read for full details)`);
+		expect(v2Receipt).toContain(`Deliverable v2: .pi/steward/teams/default/members/Lin-w1/deliverables/${created.taskId}.v2.md (read for full details)`);
 
 		// finish_task preserves .v2.md untouched and archives deliverable metadata to task-history.jsonl
 		const finished = await rt.finishTask("boss", created.taskId, { outcome: "done", summary: "Accepted" });
@@ -449,14 +449,14 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const hist = readTaskHistory(paths).find((h) => h.taskId === t1.taskId);
 		expect(hist?.plan?.steps).toHaveLength(2);
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
-		expect(fact?.report).toBe(`.pi/steward/teams/default/members/w1/deliverables/${t1.taskId}.v2.md`);
+		expect(fact?.report).toBe(`.pi/steward/teams/default/members/Lin-w1/deliverables/${t1.taskId}.v2.md`);
 
 		// Write-failure resilience: if deliverables directory is blocked by a plain file, ledger does not record a dangling deliverablePath
 		const t2 = await rt.createTask("w2", "Test write failure fallback");
 		await rt.settlePending(3000);
 		const w2DelDir = memberDeliverablesDir(paths, "w2", 1);
 		rmSync(w2DelDir, { recursive: true, force: true });
-		mkdirSync(join(paths.members, "w2"), { recursive: true });
+		mkdirSync(join(w2DelDir, ".."), { recursive: true });
 		writeFileSync(w2DelDir, "blocker-file", "utf8");
 
 		const w2 = loadTeam(paths).members.w2!;

@@ -4,6 +4,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { LiveContext } from "../../src/extension/retention.ts";
 import { reportFile, sessionFile, stewardPaths } from "../../src/project/paths.ts";
+import { RackPool, type RackProcess, rackSpawnEnv } from "../../src/rack/host.ts";
 import { ROLE_PREAMBLES } from "../../src/rack/member-cwd.ts";
 import { summarizeSessionUsage } from "../../src/rack/model-cost.ts";
 import {
@@ -721,4 +722,86 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	const rackSrc = readFileSync(join(process.cwd(), "src/rack/rack.ts"), "utf8");
 	expect(rackSrc).toContain('memberCompaction.bili && role !== "explorer"');
 	expect(rackSrc).toContain('role === "explorer"');
+});
+
+it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBili=false OS process with bili kill-switch env and migrates across role switches", async () => {
+	// 1) rackSpawnEnv strips inherited bili proxy/rewrite vars and arms bili kill switches when allowBili=false
+	const bossEnv: NodeJS.ProcessEnv = {
+		PATH: process.env.PATH,
+		BILLION_CONTEXT_PROXY: "http://billion-context.inline",
+		BILLION_CONTEXT_ATTACH: "http://127.0.0.1:18080",
+		BILI_PROVIDER_REWRITES: '{"magpie":"http://127.0.0.1:18080/bili/http://127.0.0.1:3425/v1"}',
+	};
+	const cleanEnv = rackSpawnEnv(6, bossEnv, undefined, { allowBili: false });
+	expect(cleanEnv.BILLION_CONTEXT_PLUGIN).toBe("0");
+	expect(cleanEnv.BILI_NATIVE_PI).toBe("0");
+	expect(cleanEnv.BILLION_CONTEXT_PROXY).toBeUndefined();
+	expect(cleanEnv.BILLION_CONTEXT_ATTACH).toBeUndefined();
+	expect(cleanEnv.BILI_PROVIDER_REWRITES).toBeUndefined();
+
+	const normalEnv = rackSpawnEnv(6, bossEnv, undefined, { allowBili: true });
+	expect(normalEnv.BILLION_CONTEXT_PLUGIN).toBeUndefined();
+	expect(normalEnv.BILI_NATIVE_PI).toBeUndefined();
+	expect(normalEnv.BILLION_CONTEXT_PROXY).toBe("http://billion-context.inline");
+
+	// 2) RackPool places explorer into a separate allowBili=false rack even when the allowBili=true rack has plenty of spare slots
+	const { dir, paths } = freshProject("explorer-rack-isolation");
+	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, stewardRoot: paths.root });
+	const internal = pool as unknown as {
+		racks: Map<string, RackProcess>;
+		rackFor(name: string): RackProcess;
+		ensureBoundMember(name: string): Promise<RackProcess>;
+	};
+	try {
+		pool.bindRole("w1", "worker", "worker prompt");
+		pool.bindRole("r1", "reviewer", "reviewer prompt");
+		pool.bindRole("e1", "explorer", "explorer prompt");
+		pool.bindRole("e2", "explorer", "explorer prompt");
+
+		const w1Rack = internal.rackFor("w1");
+		const r1Rack = internal.rackFor("r1");
+		const e1Rack = internal.rackFor("e1");
+		const e2Rack = internal.rackFor("e2");
+
+		expect(w1Rack.allowBili).toBe(true);
+		expect(r1Rack.name).toBe(w1Rack.name);
+		expect(e1Rack.allowBili).toBe(false);
+		expect(e1Rack.name).not.toBe(w1Rack.name);
+		expect(e2Rack.name).toBe(e1Rack.name);
+
+		// 3) bindSession called before bindRole("explorer") must release the allowBili=true slot immediately when role becomes explorer
+		pool.bindSession("e3", join(paths.members, "e3", "session.jsonl"));
+		expect(pool.rackOf("e3")).toBe(w1Rack.name);
+		pool.bindRole("e3", "explorer", "explorer prompt");
+		expect(pool.rackOf("e3")).toBeUndefined();
+		const e3Rack = internal.rackFor("e3");
+		expect(e3Rack.allowBili).toBe(false);
+		expect(e3Rack.name).toBe(e1Rack.name);
+
+		// 4) Live worker switching role to explorer migrates off the bili-enabled rack onto a clean allowBili=false rack
+		let droppedFromOldRack = false;
+		const liveWorkerRack = internal.rackFor("w1");
+		const liveRackInternals = liveWorkerRack as unknown as {
+			spawned: Set<string>;
+			dropSession: (name: string) => Promise<void>;
+			spawnMember: (name: string) => Promise<void>;
+		};
+		liveRackInternals.spawned.add("w1");
+		Object.defineProperty(liveWorkerRack, "isUp", { configurable: true, get: () => true });
+		liveRackInternals.dropSession = async (name: string) => {
+			if (name === "w1") droppedFromOldRack = true;
+			liveRackInternals.spawned.delete(name);
+		};
+		const targetExplorerRack = internal.rackFor("e1");
+		(targetExplorerRack as unknown as { spawnMember: (name: string) => Promise<void> }).spawnMember = async () => {};
+
+		pool.bindRole("w1", "explorer", "now explorer");
+		const migratedRack = await internal.ensureBoundMember("w1");
+		expect(droppedFromOldRack).toBe(true);
+		expect(migratedRack.allowBili).toBe(false);
+		expect(migratedRack.name).toBe(targetExplorerRack.name);
+		expect(pool.rackOf("w1")).toBe(targetExplorerRack.name);
+	} finally {
+		pool.shutdown();
+	}
 });

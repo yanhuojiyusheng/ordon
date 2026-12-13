@@ -541,6 +541,7 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 				member.generation ?? 1,
 				member.sessionFile || undefined,
 				warnings,
+				member.codename,
 			);
 			// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
 			if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
@@ -735,17 +736,17 @@ export function hireMember(
 	if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
+	const codename = assertCodename(input.codename, name);
 	const member: Member = {
 		name,
-		codename: assertCodename(input.codename, name),
+		codename,
 		role: input.role,
 		department: (input.department ?? "").trim(),
 		hiredAt: new Date().toISOString(),
 		// Generation: how many times the same name has been used (report H3). A newcomer gets a new generation → a new session file.
 		generation,
-		// Paths must be unique: `a`'s generation 2 and member `a.2`'s generation 1 were the same file name in the old flat layout,
-		// so ambiguous ownership yields to the split-directory layout (`sessions/<name>/<generation>.jsonl`).
-		sessionFile: memberSessionFile(paths, team, name, generation),
+		// Paths must be unique and readable: `<codename>-<name>` (generation 2+ appends `-g<N>`, collisions disambiguate to `--g<N>`).
+		sessionFile: memberSessionFile(paths, team, name, generation, undefined, undefined, codename),
 		...(model ? { model } : {}),
 		...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
 	};

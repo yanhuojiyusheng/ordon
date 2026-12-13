@@ -47,7 +47,7 @@ it("suspend: firing stops live work, archives the scene, and returns the archive
 	expect(text.includes("Abe"), "the archive should say who it was").toBeTruthy();
 	expect(text.includes("Recall deadline"), "the archive should record the recall deadline").toBeTruthy();
 	expect(text.includes("finish the README"), `the archive should record the work in hand at the time: ${text.slice(0, 400)}`).toBeTruthy();
-	expect(readFileSync(archivePath!, "utf8").includes("members/w1/session.jsonl"), "the archive should record the session file").toBeTruthy();
+	expect(readFileSync(archivePath!, "utf8").includes("members/Abe-w1/session.jsonl"), "the archive should record the session file").toBeTruthy();
 	// The temporary-leave record is kept, so recall is possible.
 	expect(runtime.recalls().some((r) => r.name === "w1"), "the suspension record should be queryable").toBeTruthy();
 	const recall = await runtime.recall("w1");

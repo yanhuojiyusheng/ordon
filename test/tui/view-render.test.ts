@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { runStewardCommand } from "../../src/index.js";
 import { loadConfig } from "../../src/project/config.js";
+import { statusFile } from "../../src/project/paths.js";
 import { getStatus, hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as dialogMod from "../../src/tui/dialog.js";
@@ -12,7 +13,7 @@ import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { dev, first, fakeTheme, last, makeSnapshotSource, makeTeamFixture, nth, useMockTimers, UUID_RE, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
 /**
@@ -902,7 +903,7 @@ it("view/hydrate-member: restart restores recent output and preview from member 
 
 	// Write a real-format member session jsonl (multi-line body plus a toolCall carrying sensitive arguments).
 	const sessPath = dev<{ sessionFile: string }>(team.members.w1).sessionFile;
-	mkdirSync(join(paths.members, "w1"), { recursive: true });
+	mkdirSync(dirname(sessPath), { recursive: true });
 	writeFileSync(
 		sessPath,
 		[
@@ -943,8 +944,8 @@ it("view/hydrate-member: restart restores recent output and preview from member 
 	expect(!restored.recent.join("\n").includes("sk-secret-999"), "restored history must not leak tool-arg secrets (M13)").toBeTruthy();
 	expect(restored.preview?.text?.includes("Conclusion: palette cache fixed"), `restart restores a single-line preview for panels and cards：${JSON.stringify(restored.preview)}`).toBeTruthy();
 
-	// The on-disk members/w1/status.json stays strictly redacted (no recent / preview / lastText / currentTool).
-	const diskStatus = JSON.parse(readFileSync(join(paths.members, "w1", "status.json"), "utf8"));
+	// The on-disk members/<dir>/status.json stays strictly redacted (no recent / preview / lastText / currentTool).
+	const diskStatus = JSON.parse(readFileSync(statusFile(paths, "w1"), "utf8"));
 	expect(diskStatus.recent === undefined && diskStatus.preview === undefined && diskStatus.lastText === undefined && diskStatus.currentTool === undefined, `status json must stay M13-redacted：${JSON.stringify(diskStatus)}`).toBeTruthy();
 });
 

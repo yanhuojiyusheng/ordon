@@ -432,7 +432,7 @@ it("task-model/resume-ledger-fails: when the write truly fails, resume must not 
 			const diskIds = () => diskTasks().map((task) => task.taskId);
 			const ledgerIds = () => diskTasks().map((task) => task.taskId);
 			const reports = () => {
-				const dirPath = join(paths.members, "w1", "deliverables");
+				const dirPath = __load2.memberDeliverablesDir(paths, "w1");
 				return existsSync(dirPath) ? readdirSync(dirPath) : [];
 			};
 
@@ -602,7 +602,7 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 			const diskIds = () =>
 				existsSync(paths.tasks) ? ((JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) as LedgerTask[]).map((task) => task.taskId) : [];
 			const reports = () => {
-				const dirPath = join(paths.members, "w1", "deliverables");
+				const dirPath = __load2.memberDeliverablesDir(paths, "w1");
 				return existsSync(dirPath) ? readdirSync(dirPath) : [];
 			};
 

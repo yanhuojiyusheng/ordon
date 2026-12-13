@@ -52,14 +52,19 @@ function freshGitDir(tag: string): string {
 	return dir;
 }
 
-it("member-dir layout: generation 1 uses members/<name>/ and generation 2+ uses members/<name>-g<N>/ for all per-member assets", () => {
+it("member-dir layout: uses <codename>-<name> (deduplicated when matching name) and appends -g<N> for generation 2+", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-layout-paths-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
+	const cjkCodename = "\u5c0f\u9ea6";
 
 	expect(memberDirName("lin", 1)).toBe("lin");
+	expect(memberDirName("lin", 1, "Lin")).toBe("lin");
 	expect(memberDirName("lin", 2)).toBe("lin-g2");
 	expect(memberDirName("lin", 3)).toBe("lin-g3");
+	expect(memberDirName("fresh-review", 1, cjkCodename)).toBe(`${cjkCodename}-fresh-review`);
+	expect(memberDirName("fresh-review", 2, cjkCodename)).toBe(`${cjkCodename}-fresh-review-g2`);
+	expect(memberDirName("w1", 1, "A/B:C *?")).toBe("A-B-C-w1");
 
 	expect(memberDir(paths, "lin", 1)).toBe(join(paths.members, "lin"));
 	expect(memberDir(paths, "lin", 2)).toBe(join(paths.members, "lin-g2"));
@@ -78,7 +83,7 @@ it("member-dir layout: generation 1 uses members/<name>/ and generation 2+ uses 
 	expect(departmentWorktreePath(paths, "dept-eng")).toBe(join(paths.departments, "dept-eng", "worktree"));
 });
 
-it("member-dir layout: fire keeps historical session/deliverables untouched, and rehire isolates generation 2 into members/<name>-g2/", () => {
+it("member-dir layout: fire keeps historical session/deliverables untouched, and rehire isolates generation 2 into members/<codename>-<name>-g2/", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-layout-rehire-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
@@ -101,8 +106,41 @@ it("member-dir layout: fire keeps historical session/deliverables untouched, and
 	const gen2 = hireMembers(team, paths, [{ name: "lin", codename: "Lin2", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
 	expect(gen2.generation).toBe(2);
-	expect(gen2.sessionFile).toBe(join(paths.members, "lin-g2", "session.jsonl"));
-	expect(memberDirOf(paths, gen2)).toBe(join(paths.members, "lin-g2"));
+	expect(gen2.sessionFile).toBe(join(paths.members, "Lin2-lin-g2", "session.jsonl"));
+	expect(memberDirOf(paths, gen2)).toBe(join(paths.members, "Lin2-lin-g2"));
+	expect(statusFile(paths, "lin", 2)).toBe(join(paths.members, "Lin2-lin-g2", "status.json"));
+});
+
+it("member-dir layout: CJK codename-id folder works end-to-end across session, notes, deliverable, and git worktree", () => {
+	const dir = freshGitDir("cjk-dir");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	const cjkCodename = "\u5c0f\u9ea6";
+	const expectedFolder = `${cjkCodename}-fresh-review`;
+	const hired = hireMembers(team, paths, [
+		{ name: "fresh-review", codename: cjkCodename, role: "explorer", department: "" },
+	])[0]!;
+	saveTeam(paths, team);
+
+	expect(hired.sessionFile).toBe(join(paths.members, expectedFolder, "session.jsonl"));
+	expect(memberDirOf(paths, hired)).toBe(join(paths.members, expectedFolder));
+	expect(notesFile(paths, "fresh-review", 1)).toBe(join(paths.members, expectedFolder, "notes.md"));
+	expect(memberDeliverableFile(paths, "fresh-review", "t-cjk", 1, 1)).toBe(
+		join(paths.members, expectedFolder, "deliverables", "t-cjk.v1.md"),
+	);
+
+	const wt = createWorktree({
+		root: dir,
+		taskId: "t-cjk-wt",
+		owner: "fresh-review",
+		ownerGeneration: 1,
+		ownerSessionFile: hired.sessionFile,
+	});
+	expect(wt.path).toBe(join(paths.members, expectedFolder, "worktrees", "t-cjk-wt"));
+	expect(existsSync(wt.path)).toBe(true);
+	expect(inferWorktreeProjectRoot(wt.path)).toBe(dir);
+	expect(removeWorktree(wt).ok).toBe(true);
 });
 
 it("worktree layout: task worktrees land under members/<dir>/worktrees/<taskId>, department worktrees land under departments/<deptId>/worktree, and artifacts/drop/wipe track both", () => {
@@ -171,15 +209,15 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		expect(opts.contextFiles[0]?.path).toBe("AGENTS.md");
 	}
 
-	// 2) Collision disambiguation: `w1-g2` (gen 1) occupies `members/w1-g2/`, then `w1` rehired at gen 2 gets `members/w1--g2/`
+	// 2) Collision disambiguation: `w1-g2` (gen 1, matching codename) occupies `members/w1-g2/`, then `w1` rehired at gen 2 (matching codename) gets `members/w1--g2/`
 	const team = loadTeam(paths);
 	const first = hireMembers(team, paths, [
-		{ name: "w1-g2", codename: "Alpha", role: "worker", department: "" },
-		{ name: "w1", codename: "Beta", role: "worker", department: "" },
+		{ name: "w1-g2", codename: "w1-g2", role: "worker", department: "" },
+		{ name: "w1", codename: "w1", role: "worker", department: "" },
 	]);
 	expect(first[0]?.sessionFile).toBe(join(paths.members, "w1-g2", "session.jsonl"));
 	fireMembers(team, paths, ["w1"]);
-	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "Beta2", role: "worker", department: "" }])[0]!;
+	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "w1", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
 
 	expect(rehired.generation).toBe(2);
@@ -310,13 +348,13 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 	expect(analyzed.summary.byAgent).toHaveLength(2);
 	expect(analyzed.summary.byAgent.find((a) => a.name === "w1-g2")).toMatchObject({
 		name: "w1-g2",
-		codename: "Alpha",
+		codename: "w1-g2",
 		turns: 1,
 		usage: { total: 200 },
 	});
 	expect(analyzed.summary.byAgent.find((a) => a.name === "w1")).toMatchObject({
 		name: "w1",
-		codename: "Beta2",
+		codename: "w1",
 		turns: 1,
 		usage: { total: 150 },
 	});

@@ -491,30 +491,95 @@ export function trackedDirs(paths: StewardPaths): string[] {
 	return [paths.agents, paths.members];
 }
 
-/**
- * Per-member folder name inside `members/`: generation 1 uses `<name>`, generation 2+ uses `<name>-g<generation>`
- * so same-name rehires get a fresh isolated directory without clobbering the previous person's session or deliverables.
- */
-export function memberDirName(name: string, generation = 1): string {
-	const safe = assertSafeName(name, "member name");
-	return generation > 1 ? `${safe}-g${generation}` : safe;
+/** Maximum length of the sanitized codename prefix in a member directory name. */
+const MAX_CODENAME_DIR_CHARS = 48;
+/** Characters illegal or hostile in cross-platform directory segments (path separators, Windows reserved, ASCII control, whitespace). */
+const UNSAFE_DIR_CHARS_REPLACE_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]+/g;
+const UNSAFE_DIR_CHARS_TEST_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]/;
+
+/** Sanitize a human-facing codename into a safe directory-name prefix (preserving UTF-8 / CJK characters). */
+function sanitizeMemberCodenameSegment(codename: string | undefined): string {
+	if (typeof codename !== "string") return "";
+	const cleaned = codename
+		.trim()
+		.replace(UNSAFE_DIR_CHARS_REPLACE_RE, "-")
+		.replace(/-{2,}/g, "-")
+		.replace(/^[.-]+|[.-]+$/g, "");
+	if (!cleaned || cleaned === "." || cleaned === "..") return "";
+	return cleaned.length > MAX_CODENAME_DIR_CHARS ? cleaned.slice(0, MAX_CODENAME_DIR_CHARS).replace(/[.-]+$/g, "") : cleaned;
 }
 
-/** Per-member directory path (`members/<dir>`), honoring a collision-disambiguated `sessionFile` when supplied. */
+/** Validate a single directory segment under `members/` (allows safe UTF-8 `<codename>-<name>` while rejecting traversal, hidden dotfiles, whitespace and illegal chars). */
+export function isSafeMemberDirName(dirName: string): boolean {
+	if (!dirName || dirName.length > 128) return false;
+	if (dirName === "." || dirName === ".." || dirName.startsWith(".")) return false;
+	return !UNSAFE_DIR_CHARS_TEST_RE.test(dirName);
+}
+
+/**
+ * Per-member folder name inside `members/`: uses `<codename>-<name>` (matching the View display name + member ID,
+ * e.g. `Ada-fresh-review` or CJK `<codename>-<name>`, deduplicating to `<name>` when codename is omitted or matches `<name>` case-insensitively);
+ * generation 2+ appends `-g<generation>` so same-name rehires get a fresh isolated directory without clobbering the previous person's session or deliverables.
+ */
+export function memberDirName(name: string, generation = 1, codename?: string): string {
+	const safe = assertSafeName(name, "member name");
+	const safeCodename = sanitizeMemberCodenameSegment(codename);
+	const base = safeCodename && safeCodename.toLowerCase() !== safe.toLowerCase() ? `${safeCodename}-${safe}` : safe;
+	return generation > 1 ? `${base}-g${generation}` : base;
+}
+
+/** Look up a member's recorded `sessionFile` from `team.json` when a caller omits `recordedSessionFile`. */
+function lookupRecordedMemberSessionFile(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation: number,
+): string | undefined {
+	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
+	try {
+		const raw = JSON.parse(readFileSync(join(baseRoot, "team.json"), "utf8")) as {
+			members?: Record<string, { generation?: unknown; sessionFile?: unknown }>;
+			recalls?: ReadonlyArray<{ name?: unknown; member?: { generation?: unknown; sessionFile?: unknown } }>;
+		};
+		const active = raw?.members?.[name];
+		if (active && typeof active.sessionFile === "string" && active.sessionFile.trim()) {
+			const gen = typeof active.generation === "number" && Number.isFinite(active.generation) ? active.generation : 1;
+			if (gen === generation) return active.sessionFile;
+		}
+		if (Array.isArray(raw?.recalls)) {
+			for (const entry of raw.recalls) {
+				if (entry?.name !== name) continue;
+				const rec = entry.member;
+				if (rec && typeof rec.sessionFile === "string" && rec.sessionFile.trim()) {
+					const gen = typeof rec.generation === "number" && Number.isFinite(rec.generation) ? rec.generation : 1;
+					if (gen === generation) return rec.sessionFile;
+				}
+			}
+		}
+	} catch {
+		// Roster absent or unreadable: fall back to deterministic `memberDirName(name, generation)`.
+	}
+	return undefined;
+}
+
+/** Per-member directory path (`members/<dir>`), honoring a recorded `sessionFile` directory (including `<codename>-<name>` and collision-disambiguated dirs) when supplied or persisted in `team.json`. */
 export function memberDir(
 	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
 ): string {
-	if (recordedSessionFile) {
-		const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
-		const parent = dirname(resolve(baseRoot, recordedSessionFile));
-		if (dirname(parent) === resolve(paths.members) && NAME_RE.test(basename(parent))) {
-			return parent;
-		}
-	}
-	return join(paths.members, memberDirName(name, generation));
+	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
+	const membersRoot = resolve(paths.members);
+	const resolveInside = (candidate: string | undefined): string | undefined => {
+		if (!candidate) return undefined;
+		const parent = dirname(resolve(baseRoot, candidate));
+		return dirname(parent) === membersRoot && isSafeMemberDirName(basename(parent)) ? parent : undefined;
+	};
+	return (
+		resolveInside(recordedSessionFile) ??
+		resolveInside(lookupRecordedMemberSessionFile(paths, name, generation)) ??
+		join(paths.members, memberDirName(name, generation))
+	);
 }
 
 /**
@@ -617,21 +682,23 @@ export function departmentWorktreePath(paths: Pick<StewardPaths, "departments">,
 
 /** Minimal roster view needed to decide per-member directory collisions (structural type, avoiding a project ↔ team circular dependency). */
 export interface SessionOwners {
-	members: Record<string, { name: string; generation?: number; sessionFile?: string }>;
+	members: Record<string, { name: string; codename?: string; generation?: number; sessionFile?: string }>;
 	retired?: Record<string, number>;
-	recalls?: ReadonlyArray<{ name: string; member: { name: string; generation?: number; sessionFile?: string } }>;
+	recalls?: ReadonlyArray<{ name: string; member: { name: string; codename?: string; generation?: number; sessionFile?: string } }>;
 }
 
 /** Whether `dirName` is already claimed by another active, recalled, or retired member identity. */
 function memberDirTakenByOther(owners: SessionOwners, ownName: string, dirName: string): boolean {
 	for (const [key, member] of Object.entries(owners.members)) {
 		if (key === ownName) continue;
-		if (memberDirName(key, member.generation ?? 1) === dirName) return true;
+		const gen = member.generation ?? 1;
+		if (memberDirName(key, gen, member.codename) === dirName || memberDirName(key, gen) === dirName) return true;
 		if (member.sessionFile && basename(dirname(member.sessionFile)) === dirName) return true;
 	}
 	for (const entry of owners.recalls ?? []) {
 		if (entry.name === ownName) continue;
-		if (memberDirName(entry.name, entry.member.generation ?? 1) === dirName) return true;
+		const gen = entry.member.generation ?? 1;
+		if (memberDirName(entry.name, gen, entry.member.codename) === dirName || memberDirName(entry.name, gen) === dirName) return true;
 		if (entry.member.sessionFile && basename(dirname(entry.member.sessionFile)) === dirName) return true;
 	}
 	for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
@@ -645,11 +712,11 @@ function memberDirTakenByOther(owners: SessionOwners, ownName: string, dirName: 
 }
 
 /** Pick a collision-free per-member directory name inside `members/`. */
-function resolveUniqueMemberDirName(owners: SessionOwners, name: string, generation: number): string {
-	const primary = memberDirName(name, generation);
+function resolveUniqueMemberDirName(owners: SessionOwners, name: string, generation: number, codename?: string): string {
+	const primary = memberDirName(name, generation, codename);
 	if (!memberDirTakenByOther(owners, name, primary)) return primary;
-	const safe = assertSafeName(name, "member name");
-	const fallback = `${safe}--g${generation}`;
+	const base = memberDirName(name, 1, codename);
+	const fallback = `${base}--g${generation}`;
 	if (!memberDirTakenByOther(owners, name, fallback)) return fallback;
 	for (let suffix = 2; ; suffix += 1) {
 		const candidate = `${fallback}-${suffix}`;
@@ -760,8 +827,10 @@ export function memberSessionFile(
 	generation = 1,
 	recorded?: string,
 	warnings?: string[],
+	codename?: string,
 ): string {
-	const dirName = resolveUniqueMemberDirName(owners, name, generation);
+	const effectiveCodename = codename ?? owners.members[name]?.codename;
+	const dirName = resolveUniqueMemberDirName(owners, name, generation, effectiveCodename);
 	const canonical = join(paths.members, dirName, "session.jsonl");
 	let chosen = canonical;
 	if (recorded && !sessionFileWithinMembers(paths, recorded)) {

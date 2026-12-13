@@ -197,7 +197,7 @@ We **deliberately** keep `bash`: review needs to run tests, read git history and
 - Recommendation: run untrusted work (external repos, unfamiliar prompts) inside a container or a one-off clone; commit important branches before dispatching so a mishap can be inspected with `git diff` and rolled back.
 - To tighten it, edit `ROLE_TOOLS` in `src/rack/rack-protocol.ts` (drop `bash` from `reviewer`) — at the cost of read-only review that cannot run tests.
 - `reviewer` may report upward past their manager with `report({ to: "boss" })`.
-- Conversation and panels always address members by codename; `name` only appears in filesystem paths (each member owns `members/<name>/` for generation 1 and `members/<name>-g<generation>/` from generation 2 onward — or `members/<name>--g<generation>/` on a literal name collision — holding `session.jsonl`, `status.json`, `notes.md`, `worktrees/<taskId>/`, and `deliverables/<taskId>.v<N>.md`).
+- Conversation and panels always address members by codename; each member owns `members/<codename>-<name>/` for generation 1 (deduplicated to `<name>` when codename matches `<name>`) and appends `-g<generation>` from generation 2 onward — or `--g<generation>` on a collision — holding `session.jsonl`, `status.json`, `notes.md`, `worktrees/<taskId>/`, and `deliverables/<taskId>.v<N>.md`.
 - Review is **selective**: the boss decides at dispatch time whether a reviewer is needed; without one, the report says in one line "not reviewed, because …".
 - Departments are **standing headcount**, not a grouping for one task: membership persists across tasks, department members are managed by their manager, and with the manager seat vacant the department enters a "awaiting appointment" state (receipts and reports during the vacancy are persisted per department and delivered in arrival order after an appointment or recall).
 
@@ -345,7 +345,7 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
     map.md                        # auto-generated repository directory and key-symbol skeleton (<paths.root>/map.md)
     team.json                     # roster, department index and cumulative usage; revision and tombstones record state transitions
     approval.json                 # pending hire requests and their terminal outcomes
-    members/<dir>/                # per-member directory (<name> for gen 1, <name>-g<N> for re-hire gen ≥ 2; collision falls back to <name>--g<N>)
+    members/<dir>/                # per-member directory (<codename>-<name> for gen 1, -g<N> for re-hire gen ≥ 2; collision falls back to --g<N>)
       session.jsonl               # member session transcript (not in git)
       status.json                 # member redacted state (tool names only)
       notes.md                    # handover notes (numbered newest-first, 4000-char cap)

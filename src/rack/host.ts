@@ -385,6 +385,7 @@ export function rackSpawnEnv(
 	rackSize: number,
 	baseEnv: NodeJS.ProcessEnv = process.env,
 	entryScript: string | undefined = process.argv[1],
+	options: { allowBili?: boolean } = {},
 ): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
 	const parsed = existing !== undefined ? Number(existing) : Number.NaN;
@@ -410,7 +411,7 @@ export function rackSpawnEnv(
 				return parts.join(",");
 			})()
 		: undefined;
-	return {
+	const env: NodeJS.ProcessEnv = {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
 		// Prevent the rack child from recursively loading pi-steward itself when it loads user global extensions.
@@ -422,6 +423,17 @@ export function rackSpawnEnv(
 		// Undici's EnvHttpProxyAgent does not expand Clash-style `127.*` wildcards; ensure explicit loopback entries bypass the proxy.
 		...(normalizedNoProxy !== undefined ? { NO_PROXY: normalizedNoProxy, no_proxy: normalizedNoProxy } : {}),
 	};
+	if (options.allowBili === false) {
+		// Isolate non-bili racks (e.g. explorer or memberCompaction.bili=false) at the OS-process boundary:
+		// strip inherited bili proxy/rewrite env vars from the Boss process and arm bili's native kill switches
+		// so globalThis.fetch / globalThis.WebSocket can never be intercepted into wire-mode compression.
+		delete env.BILLION_CONTEXT_PROXY;
+		delete env.BILLION_CONTEXT_ATTACH;
+		delete env.BILI_PROVIDER_REWRITES;
+		env.BILLION_CONTEXT_PLUGIN = "0";
+		env.BILI_NATIVE_PI = "0";
+	}
+	return env;
 }
 
 /** The request failed before dispatch. Only this failure is safe to replay without a delivery id. */
@@ -580,6 +592,8 @@ export class RackProcess {
 
 	/** Concurrent member capacity this rack is designed for, used to pass `PI_CODEMODE_MAX_WORKERS` proportionally. */
 	private readonly rackSize: number;
+	/** Process-level bili isolation lane: `false` keeps billion-context completely out of this OS process (preventing global fetch/WebSocket wire-mode hijacking). */
+	readonly allowBili: boolean;
 	/** Context compaction config for member sessions. */
 	private memberCompaction: MemberCompactionSpec | undefined;
 
@@ -591,7 +605,9 @@ export class RackProcess {
 	}): void {
 		if (typeof next.codemode === "boolean") this.codemode = next.codemode;
 		if (typeof next.readonlySandbox === "boolean") this.readonlySandbox = next.readonlySandbox;
-		if (next.memberCompaction !== undefined) this.memberCompaction = { ...next.memberCompaction };
+		if (next.memberCompaction !== undefined) {
+			this.memberCompaction = this.allowBili ? { ...next.memberCompaction } : { ...next.memberCompaction, bili: false };
+		}
 	}
 
 	/**
@@ -605,7 +621,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -616,7 +632,10 @@ export class RackProcess {
 		this.entryOverride = options.entry;
 		this.rackSize = options.rackSize ?? 6;
 		this.sessionsDir = options.sessionsDir;
-		this.memberCompaction = options.memberCompaction;
+		this.allowBili = options.allowBili ?? (options.memberCompaction?.bili !== false);
+		this.memberCompaction = this.allowBili
+			? options.memberCompaction
+			: { ...options.memberCompaction, bili: false };
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -726,7 +745,7 @@ export class RackProcess {
 		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: rackSpawnEnv(this.rackSize),
+			env: rackSpawnEnv(this.rackSize, process.env, process.argv[1], { allowBili: this.allowBili }),
 			// On POSIX make each rack its own process-group leader, so a stuck rack can be reaped as a whole tree by negative PID,
 			// preventing a wedged grandchild bash inside a worktree from becoming an orphan that keeps occupying the directory or a lock.
 			...(process.platform !== "win32" ? { detached: true } : {}),
@@ -988,7 +1007,9 @@ export class RackProcess {
 			generation: this.generations.get(name) ?? 1,
 			codemode: this.codemode,
 			readonlySandbox: this.readonlySandbox,
-			...(this.memberCompaction ? { memberCompaction: this.memberCompaction } : {}),
+			...(this.allowBili
+				? (this.memberCompaction ? { memberCompaction: this.memberCompaction } : {})
+				: { memberCompaction: { ...this.memberCompaction, bili: false } }),
 			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
 			// The pool owns the sessions root (`options.sessionsDir` may be custom); the rack validates the session file against the real one instead of
 			// deriving `join(stewardRoot, "sessions")` and wrongly refusing a legal custom layout.
@@ -1716,6 +1737,12 @@ export class RackPool implements Host {
 	private crashHandlers: Array<(members: string[], reason: string) => void> = [];
 	private recoverHandlers: Array<(member: string) => void> = [];
 
+	/** Whether this member is allowed to run in a bili-enabled rack process (`explorer` and `memberCompaction.bili === false` always isolate into clean non-bili processes). */
+	private memberAllowsBili(member: string): boolean {
+		if (this.options.memberCompaction?.bili === false) return false;
+		return this.memberRole.get(member)?.role !== "explorer";
+	}
+
 	private rackFor(member: string): RackProcess {
 		const name = this.memberRack.get(member);
 		const rack = name ? this.racks.get(name) : undefined;
@@ -1723,10 +1750,11 @@ export class RackPool implements Host {
 		return this.place(member);
 	}
 
-	/** Assign the member to a rack: fill existing processes first, otherwise create a new one by rotating on rackSize. */
+	/** Assign the member to a rack: fill existing processes in the same `allowBili` lane first, otherwise create a new one by rotating on rackSize. */
 	private place(member: string): RackProcess {
+		const allowBili = this.memberAllowsBili(member);
 		for (const rack of this.racks.values()) {
-			if (rack.memberCount < this.options.rackSize) {
+			if (rack.allowBili === allowBili && rack.memberCount < this.options.rackSize) {
 				rack.assign(member);
 				this.memberRack.set(member, rack.name);
 				return rack;
@@ -1739,7 +1767,14 @@ export class RackPool implements Host {
 			this.options.codemode ?? true,
 			this.options.stewardRoot,
 			this.options.readonlySandbox ?? true,
-			{ rackSize: this.options.rackSize, memberCompaction: this.options.memberCompaction, sessionsDir: this.options.sessionsDir },
+			{
+				rackSize: this.options.rackSize,
+				memberCompaction: allowBili
+					? this.options.memberCompaction
+					: { ...this.options.memberCompaction, bili: false },
+				sessionsDir: this.options.sessionsDir,
+				allowBili,
+			},
 		);
 		rack.onMemberRpc((session, request) => {
 			for (const waiter of this.promptWaiters.values()) {
@@ -1813,7 +1848,20 @@ export class RackPool implements Host {
 	}
 
 	private async ensureBoundMember(member: string): Promise<RackProcess> {
-		const rack = this.rackFor(member);
+		let rack = this.rackFor(member);
+		const wantBili = this.memberAllowsBili(member);
+		if ((rack.allowBili ?? true) !== wantBili) {
+			// Bili patches process-global fetch/WebSocket on module load, so crossing the allowBili boundary (role change to/from explorer
+			// or toggling memberCompaction.bili) must migrate the member to a matching OS process rather than rebinding inside the old rack.
+			if (rack.isUp && rack.hasMember(member)) {
+				await rack.dropSession(member);
+			}
+			rack.forgetDir?.(member);
+			rack.unassign(member);
+			this.memberRack.delete(member);
+			this.rolesToRefresh.delete(member);
+			rack = this.place(member);
+		}
 		// Every ensure replays the "latest" registration: `forget()`/`unassign()` wipe the rack side's
 		// old registration, yet the pool is the truth (both session file and generation change after a rehire).
 		const sessionFile = this.memberSession.get(member);
@@ -2033,6 +2081,20 @@ export class RackPool implements Host {
 			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
 		};
 		this.memberRole.set(member, next);
+		// If the member was assigned to a mismatched allowBili rack before its role was known (or after a role switch to/from explorer)
+		// and has not spawned there yet, release that slot immediately so it places into the right OS process lane on spawn.
+		const assignedRackName = this.memberRack.get(member);
+		const assignedRack = assignedRackName ? this.racks.get(assignedRackName) : undefined;
+		const wantBili = this.memberAllowsBili(member);
+		if (assignedRack && (assignedRack.allowBili ?? true) !== wantBili) {
+			if (!assignedRack.hasMember(member)) {
+				assignedRack.forgetDir?.(member);
+				assignedRack.unassign(member);
+				this.memberRack.delete(member);
+			} else {
+				this.rolesToRefresh.add(member);
+			}
+		}
 		// Mark a rebind as pending when the model or thinking effort changes: switch smoothly while idle before the next assignment, without interrupting running work.
 		if (previous && (previous.model !== next.model || previous.thinkingLevel !== next.thinkingLevel)) {
 			this.rolesToRefresh.add(member);

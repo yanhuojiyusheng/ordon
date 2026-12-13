@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { expect, it } from "vitest";
+import { statusFile } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG, type MemberStatus } from "../../src/team/types.js";
 import { StatusTracker } from "../../src/workflow/status.js";
@@ -16,7 +17,7 @@ function projectWithWorker(tag: string) {
 }
 
 function readStatus(membersDir: string, name: string): MemberStatus {
-	return JSON.parse(readFileSync(join(membersDir, name, "status.json"), "utf8")) as MemberStatus;
+	return JSON.parse(readFileSync(statusFile({ members: membersDir }, name), "utf8")) as MemberStatus;
 }
 
 it("status: hydrate keeps a run owned by another live tracker and recovers it after that tracker stops", () => {
@@ -108,7 +109,7 @@ it("status: a vanished owner file drops the mirrored segment instead of billing 
 		tracker2.hydrate();
 		expect(tracker2.get("w1")?.state, "the live owner is mirrored").toBe("running");
 
-		unlinkSync(join(paths.members, "w1", "status.json"));
+		unlinkSync(statusFile(paths, "w1"));
 		tracker2.tick(now + DEFAULT_CONFIG.stallTimeoutMs * 3);
 		expect(tracker2.get("w1")?.state, "a vanished owner file leaves no live mirrored segment").toBe("idle");
 
@@ -165,7 +166,7 @@ it("runtime: another runtime mirrors the owner finishing as idle", () => {
 
 it("status: hydrate still recovers a run whose real process crashed", async () => {
 	const { paths } = projectWithWorker("status-owner-crash");
-	const statusPath = join(paths.members, "w1", "status.json");
+	const statusPath = statusFile(paths, "w1");
 	mkdirSync(dirname(statusPath), { recursive: true });
 	const now = Date.now() - 5000;
 	const script = `
