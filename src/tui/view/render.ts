@@ -2,6 +2,7 @@ import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import { taskDisplayTitle } from "../../workflow/brief.js";
 import { formatCacheRate } from "../../workflow/metrics.js";
+import { redactCommandSecrets } from "../../workflow/report.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ActiveArrowState } from "./animator.js";
 import { type BorderStyle, Canvas, type CellStyle } from "./canvas.js";
@@ -24,13 +25,17 @@ import {
 	buildHistoryTaskTreeRows,
 	buildInflightTaskTreeRows,
 	buildWaitingTreeRows,
+	roleTasksOf,
 	type TaskTreeRow,
 	type WaitingTreeRow,
 } from "./task-tree.js";
 import type {
 	CardBubble,
+	DetailMode,
 	MemberView,
 	Rect,
+	RoleTaskEntry,
+	TaskDeliverableView,
 	TasksTab,
 	TimelineMode,
 	TranscriptEntry,
@@ -46,10 +51,18 @@ export interface RenderState {
 	selectedId: string | undefined;
 	detailId: string | undefined;
 	detailScroll: number;
+	/** Sub-mode inside the Boss/member detail pane (`"log"` by default; `"tasks"` lists this role's tasks; `"task_detail"` inspects one task). */
+	detailMode?: DetailMode;
+	/** Selected task index inside `detailMode === "tasks"`. */
+	detailTaskCursor?: number;
+	/** Vertical scroll offset inside `detailMode === "task_detail"`. */
+	detailTaskScroll?: number;
 	/** Full structured transcript entries for the open role detail pane (falls back to `recent` when absent). */
 	detailTranscript?: readonly TranscriptEntry[];
 	/** Whether long tool call arguments & tool results are expanded in the detail pane (`e` toggle). */
 	detailExpanded?: boolean;
+	/** Loaded deliverable / fallback report content for the currently opened task detail (either in `k` task pane or role task detail). */
+	taskDeliverable?: TaskDeliverableView;
 	showHelp: boolean;
 	tasksOpen?: boolean;
 	tasksTab?: TasksTab;
@@ -64,9 +77,9 @@ export interface RenderState {
 	lang?: StewardLanguage;
 	/**
 	 * Upper bound of "how much further can still be scrolled" written back during rendering: the detail view sets it when done drawing and
-	 * callers clamp detailScroll / tasksDetailScroll back into range so that overscrolling does not take a dozen key presses to recover.
+	 * callers clamp detailScroll / tasksDetailScroll / detailTask back into range so that overscrolling does not take a dozen key presses to recover.
 	 */
-	scrollLimits?: { detail: number; tasksDetail: number };
+	scrollLimits?: { detail: number; tasksDetail: number; detailTask?: number };
 }
 
 /** Render the view snapshot, layout and active arrows onto a 2D character canvas and return fixed-row ANSI text. */
@@ -82,6 +95,7 @@ export function renderViewToCanvas(
 	if (state.scrollLimits) {
 		state.scrollLimits.detail = 0;
 		state.scrollLimits.tasksDetail = 0;
+		state.scrollLimits.detailTask = 0;
 	}
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
 
@@ -175,6 +189,8 @@ function labelLineStyle(palette: ViewPalette, labelKey: ViewLabelKey | undefined
 		case "title":
 		case "taskSource":
 			return palette.style("accent", { bold: true });
+		case "deliverable":
+			return palette.style("success", { bold: true });
 		case "flow":
 			return palette.style("text", { bold: true });
 		case "node":
@@ -997,12 +1013,31 @@ function drawDetailPane(
 		? snapshot.departments.find((d) => d.name === member.department)
 		: undefined;
 	const memberDeptLabel = memberDeptView?.pathLabel || member?.department || pickLang(lang, TXT.dept.directBoss);
-
-	const title = isBoss
-		? fill(lang, TXT.detail.bossTitle, { icon: palette.icons.boss })
+	const whoLabel = isBoss
+		? `${palette.icons.boss} BOSS`
 		: member
-			? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)} · ${memberDeptLabel} `
-			: fill(lang, TXT.detail.fallbackTitle, { id: state.detailId ?? "" });
+			? `${member.codename} (${member.name})`
+			: (state.detailId ?? "");
+	const detailMode: DetailMode = state.detailMode ?? "log";
+	const roleTasks = state.detailId ? roleTasksOf(snapshot, state.detailId) : [];
+	const roleTaskIdx = roleTasks.length > 0 ? Math.max(0, Math.min(state.detailTaskCursor ?? 0, roleTasks.length - 1)) : 0;
+
+	const title =
+		detailMode === "task_detail" && roleTasks.length > 0
+			? fill(lang, TXT.detail.roleTaskDetailTitle, { who: whoLabel })
+			: detailMode === "tasks"
+				? fill(lang, TXT.detail.roleTasksTitle, { who: whoLabel, n: roleTasks.length })
+				: isBoss
+					? fill(lang, TXT.detail.bossTitle, { icon: palette.icons.boss })
+					: member
+						? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)} · ${memberDeptLabel} `
+						: fill(lang, TXT.detail.fallbackTitle, { id: state.detailId ?? "" });
+	const rightTitle =
+		detailMode === "task_detail" && roleTasks.length > 0
+			? pickLang(lang, TXT.detail.backToRoleTasks)
+			: detailMode === "tasks"
+				? pickLang(lang, TXT.detail.backToLog)
+				: pickLang(lang, TXT.detail.back);
 	const borderStyle = isBoss
 		? palette.style("warning", { bold: true })
 		: palette.deptStyle(member?.department ?? "", allDeptNames, { bold: true });
@@ -1010,7 +1045,7 @@ function drawDetailPane(
 	canvas.drawBox(area.x, area.y, area.w, area.h, borderStyle, {
 		kind: "rounded",
 		title,
-		rightTitle: pickLang(lang, TXT.detail.back),
+		rightTitle,
 		rightTitleStyle: palette.style("muted"),
 		fill: true,
 		ascii: palette.ascii,
@@ -1020,6 +1055,43 @@ function drawDetailPane(
 	const innerW = Math.max(1, area.w - 4);
 	let curY = area.y + 1;
 	const maxY = area.y + area.h - 2;
+	if (curY > maxY) return;
+
+	if (detailMode === "task_detail" && roleTasks.length > 0) {
+		const entry = roleTasks[roleTaskIdx]!;
+		const maxOffset = drawTaskDetailContent({
+			canvas,
+			innerX,
+			startY: curY,
+			maxY,
+			innerW,
+			palette,
+			lang,
+			now: state.now,
+			liveItem: entry.inflight,
+			histItem: entry.history,
+			deliverable: state.taskDeliverable,
+			scroll: state.detailTaskScroll ?? 0,
+		});
+		if (state.scrollLimits) state.scrollLimits.detailTask = maxOffset;
+		return;
+	}
+
+	if (detailMode === "tasks") {
+		drawRoleTaskListPane({
+			canvas,
+			innerX,
+			startY: curY,
+			maxY,
+			innerW,
+			palette,
+			lang,
+			now: state.now,
+			tasks: roleTasks,
+			cursor: roleTaskIdx,
+		});
+		return;
+	}
 
 	const formatUsageDetail = (usage: import("../../team/types.js").MemberUsage | undefined, fallbackTotal = 0): string => {
 		const total = usage?.total ?? fallbackTotal;
@@ -1096,7 +1168,7 @@ function drawDetailPane(
 			);
 		}
 		if (member.taskText) {
-			metaLines.push(`${labelPrefix(lang, "taskContent")}${member.taskText.replace(/\s+/g, " ")}`);
+			metaLines.push(`${labelPrefix(lang, "taskContent")}${redactCommandSecrets(member.taskText).replace(/\s+/g, " ")}`);
 		}
 		if (member.currentTool) {
 			metaLines.push(fill(lang, TXT.detail.currentTool, { tool: member.currentTool }));
@@ -1264,7 +1336,9 @@ function buildDetailVisualRows(input: {
 		const entries: TranscriptEntry[] = [...transcript];
 
 		// Supplement live in-flight streaming output or running tool not yet flushed into session.jsonl.
-		const liveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
+		const isRunning = isBoss ? snapshot.boss.state === "running" : member?.state === "running";
+		const rawLiveText = isRunning ? (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim() : undefined;
+		const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
 		if (liveText) {
 			const lastReply = [...entries].reverse().find((e) => e.kind === "reply");
 			const lastLine = lastReply?.lines.at(-1)?.trim();
@@ -1352,7 +1426,7 @@ function buildDetailVisualRows(input: {
 		? [...snapshot.boss.recent, ...(snapshot.boss.liveTail ? [snapshot.boss.liveTail] : [])]
 		: [...(member?.recent ?? []), ...(member?.lastText ? [member.lastText] : [])];
 	for (let i = 0; i < rawLogs.length; i++) {
-		const raw = rawLogs[i]!;
+		const raw = redactCommandSecrets(rawLogs[i]!);
 		const isTool = raw.startsWith("▸ ") || raw.startsWith("$ ");
 		const isLatest = i === rawLogs.length - 1;
 		const style = isTool ? palette.style("accent") : isLatest ? palette.style("text") : palette.style("dim");
@@ -1362,6 +1436,333 @@ function buildDetailVisualRows(input: {
 		}
 	}
 	return rows;
+}
+
+/**
+ * Render one role's complete task list inside the detail pane, one task card at a time (2 lines + 1 spacer),
+ * keeping the highlighted task visible while navigating with `↑`/`↓` and opening full details on `Enter`.
+ */
+function drawRoleTaskListPane(input: {
+	canvas: Canvas;
+	innerX: number;
+	startY: number;
+	maxY: number;
+	innerW: number;
+	palette: ViewPalette;
+	lang: StewardLanguage;
+	now: number;
+	tasks: readonly RoleTaskEntry[];
+	cursor: number;
+}): void {
+	const { canvas, innerX, startY, maxY, innerW, palette, lang, now, tasks, cursor } = input;
+	const ascii = palette.ascii;
+	const hLineChar = ascii ? "-" : "─";
+	let curY = startY;
+
+	if (curY <= maxY) {
+		canvas.drawText(innerX, curY++, pickLang(lang, TXT.detail.roleTaskHint), palette.style("dim"), innerW, true, ascii);
+	}
+	if (curY <= maxY) {
+		canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
+	}
+	if (curY > maxY) return;
+
+	if (tasks.length === 0) {
+		canvas.drawText(innerX, curY, pickLang(lang, TXT.detail.roleTasksEmpty), palette.style("dim"), innerW, true, ascii);
+		return;
+	}
+
+	const availRows = maxY - curY + 1;
+	const blockHeight = availRows >= 6 ? 3 : 2;
+	const visibleCards = Math.max(1, Math.floor((availRows + (blockHeight === 3 ? 1 : 0)) / blockHeight));
+	const clampedCursor = Math.max(0, Math.min(cursor, tasks.length - 1));
+	const scrollStart = Math.max(0, Math.min(clampedCursor - Math.floor(visibleCards / 2), Math.max(0, tasks.length - visibleCards)));
+	const endIdx = Math.min(tasks.length, scrollStart + visibleCards);
+
+	for (let i = scrollStart; i < endIdx && curY <= maxY; i++) {
+		const entry = tasks[i]!;
+		const selected = i === clampedCursor;
+		const live = entry.inflight;
+		const hist = entry.history;
+		const item = live ?? hist;
+		if (!item) continue;
+
+		const vis = live ? inFlightStateVisual(live, palette, lang) : historyOutcomeVisual(hist!, palette, lang);
+		const title = taskDisplayTitle(item.title, item.text);
+		const pointer = selected ? (ascii ? "> " : "▸ ") : "  ";
+		const primary = `${pointer}${vis.icon} [${vis.label}] ${title} (${item.taskId})`;
+
+		const metaParts: string[] = [];
+		const delVer = item.deliverableVersion;
+		if (delVer !== undefined) {
+			metaParts.push(`v${delVer}`);
+		} else if (live?.reportedDone) {
+			metaParts.push(ascii ? "ok" : "✓");
+		}
+		if (item.plan?.steps.length) {
+			const counts = planCounts(item.plan);
+			metaParts.push(`${counts.done}/${counts.total}`);
+		}
+		if (live) {
+			metaParts.push(formatDuration(Math.max(0, now - (live.startedAt ?? live.createdAt))));
+		} else if (hist) {
+			metaParts.push(`${formatDuration(hist.durationMs)} · ${formatClock(hist.finishedAt)}`);
+		}
+		const meta = metaParts.join(" · ");
+
+		const row1Style = selected
+			? palette.style("accent", { bold: true, inverse: true })
+			: { ...vis.style, bold: Boolean(live) };
+		const metaStyle = selected ? palette.style("accent", { inverse: true }) : palette.style("muted");
+		if (selected) {
+			// Fill the selected card's title bar cleanly for crisp contrast.
+			canvas.drawText(innerX, curY, " ".repeat(innerW), row1Style, innerW, false, ascii);
+		}
+		drawPrimaryWithMeta(canvas, innerX, curY, innerX + innerW, primary, row1Style, meta, metaStyle, ascii);
+		curY += 1;
+
+		if (curY <= maxY) {
+			const fromPart = fill(lang, TXT.detail.fromAssigner, { who: item.assignerLabel });
+			const preview = redactCommandSecrets(item.text).replace(/\s+/g, " ").trim() || pickLang(lang, TXT.tasks.noBody);
+			const sub = `  ${fromPart} · ${preview}`;
+			canvas.drawText(
+				innerX,
+				curY,
+				sub,
+				selected ? palette.style("text") : palette.style("dim"),
+				innerW,
+				true,
+				ascii,
+			);
+			curY += 1;
+		}
+
+		if (blockHeight === 3 && curY <= maxY) {
+			curY += 1;
+		}
+	}
+}
+
+/**
+ * Shared task detail renderer used by both the global `k` Task Tree panel and the per-role Task List (`t` inside Role Detail).
+ * Renders full metadata, live/archived plan steps, full wrapped task contract, and full on-disk deliverable Markdown content.
+ * Returns the maximum scroll offset so the caller can clamp its scroll cursor.
+ */
+function drawTaskDetailContent(input: {
+	canvas: Canvas;
+	innerX: number;
+	startY: number;
+	maxY: number;
+	innerW: number;
+	palette: ViewPalette;
+	lang: StewardLanguage;
+	now: number;
+	treeRow?: TaskTreeRow;
+	liveItem?: ViewTaskItem;
+	histItem?: ViewTaskHistoryItem;
+	deliverable?: TaskDeliverableView;
+	scroll: number;
+}): number {
+	const { canvas, innerX, startY, maxY, innerW, palette, lang, now, treeRow, liveItem, histItem, deliverable, scroll } = input;
+	const selected = liveItem ?? histItem;
+	if (!selected) return 0;
+
+	const ascii = palette.ascii;
+	const arrow = ascii ? "->" : "→";
+	const hLineChar = ascii ? "-" : "─";
+	let curY = startY;
+
+	const deptText = selected.department || pickLang(lang, TXT.dept.directBoss);
+	const taskTitle = treeRow?.displayTitle ?? taskDisplayTitle(selected.title, selected.text);
+	const metaLines: LabeledLine[] = [];
+	if (taskTitle) {
+		metaLines.push({ labelKey: "title", text: `${labelPrefix(lang, "title")}${taskTitle} (${selected.taskId})` });
+	}
+	metaLines.push({
+		labelKey: "flow",
+		text: fill(lang, TXT.tasks.flow, {
+			fromLabel: selected.assignerLabel,
+			from: selected.assigner,
+			arrow,
+			toLabel: selected.targetLabel,
+			to: selected.target,
+			dept: deptText,
+		}),
+	});
+	if (treeRow && treeRow.ancestors.length > 0) {
+		const crumb = [
+			...treeRow.ancestors.map((a) => `${a.title}(${a.taskId})`),
+			fill(lang, TXT.tasks.crumbCurrent, { title: treeRow.title }),
+		].join(` ${arrow} `);
+		metaLines.push({ labelKey: "taskSource", text: `${labelPrefix(lang, "taskSource")}${crumb}` });
+	}
+	if (liveItem) {
+		const vis = inFlightStateVisual(liveItem, palette, lang);
+		const elapsed = formatDuration(Math.max(0, now - (liveItem.startedAt ?? liveItem.createdAt)));
+		metaLines.push({
+			text: fill(lang, TXT.tasks.status, {
+				vis: `${vis.icon} ${vis.label}`,
+				elapsed,
+				created: formatClock(liveItem.createdAt),
+				reported: liveItem.reportedDone ? pickLang(lang, TXT.tasks.reportedDone) : "",
+			}),
+		});
+	} else if (histItem) {
+		const vis = historyOutcomeVisual(histItem, palette, lang);
+		metaLines.push({
+			text: fill(lang, TXT.tasks.outcome, {
+				vis: `${vis.icon} ${vis.label}`,
+				by: histItem.closedByLabel,
+				elapsed: formatDuration(histItem.durationMs),
+				finished: formatClock(histItem.finishedAt),
+			}),
+		});
+	}
+	const isShowingDeliverable = deliverable
+		? deliverable.isDeliverable
+		: Boolean(selected.deliverablePath && (!selected.reportPath || selected.reportPath === selected.deliverablePath));
+	const delVer = isShowingDeliverable ? (deliverable?.version ?? selected.deliverableVersion) : undefined;
+	const delDisplayPath =
+		deliverable?.displayPath ??
+		(isShowingDeliverable ? selected.deliverablePath : undefined) ??
+		selected.reportPath ??
+		selected.deliverablePath;
+	if (selected.worktreeBranch || delDisplayPath) {
+		const parts: string[] = [];
+		if (selected.worktreeBranch) parts.push(fill(lang, TXT.tasks.branch, { branch: selected.worktreeBranch }));
+		if (delVer !== undefined && delDisplayPath) {
+			if (deliverable?.versions && deliverable.versions.length > 1) {
+				parts.push(
+					fill(lang, TXT.tasks.deliverableVersions, {
+						ver: delVer,
+						all: deliverable.versions.join(",v"),
+						path: delDisplayPath,
+					}),
+				);
+			} else {
+				parts.push(fill(lang, TXT.tasks.deliverableMeta, { ver: delVer, path: delDisplayPath }));
+			}
+		} else if (delDisplayPath) {
+			parts.push(fill(lang, TXT.tasks.report, { report: delDisplayPath }));
+		}
+		metaLines.push({ text: parts.join(" · ") });
+	}
+	if (treeRow && treeRow.children.length > 0) {
+		const kidsSummary = treeRow.children.map((c) => `${c.title}(${c.targetLabel}/${c.stateLabel})`).join(pickLang(lang, LIST_SEP));
+		metaLines.push({ text: fill(lang, TXT.tasks.children, { n: treeRow.children.length, list: kidsSummary }) });
+	}
+
+	for (const line of metaLines) {
+		if (curY > maxY) break;
+		canvas.drawText(innerX, curY++, line.text, labelLineStyle(palette, line.labelKey, "muted"), innerW, true, ascii);
+	}
+	const itemPlan = liveItem?.plan ?? histItem?.plan;
+	if (itemPlan?.steps.length && curY <= maxY) {
+		const counts = planCounts(itemPlan);
+		canvas.drawText(
+			innerX,
+			curY++,
+			fill(lang, TXT.detail.planHead, {
+				done: counts.done,
+				total: counts.total,
+				note: itemPlan.note ? ` · ${itemPlan.note}` : "",
+			}),
+			palette.style("accent", { bold: true }),
+			innerW,
+			true,
+			ascii,
+		);
+		for (let i = 0; i < itemPlan.steps.length && curY <= maxY; i++) {
+			drawPlanStepRow(canvas, innerX + 1, curY++, Math.max(1, innerW - 1), itemPlan.steps[i]!, i === 0, palette);
+		}
+	}
+	if (curY <= maxY) {
+		canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
+	}
+
+	const bodyRows = Math.max(0, maxY - curY + 1);
+	if (bodyRows <= 0) return 0;
+
+	const visualRows: DetailVisualRow[] = [];
+	const pushLabeledBlock = (labelKey: ViewLabelKey, text: string, bodyStyle: CellStyle): void => {
+		if (visualRows.length > 0) visualRows.push({ text: "", style: palette.style("dim") });
+		const prefix = labelPrefix(lang, labelKey);
+		const rawLines = text.split(/\r?\n/);
+		const headStyle = labelLineStyle(palette, labelKey, "text");
+		const firstLine = `${prefix}${rawLines[0] ?? ""}`;
+		const firstWrapped = wrapLogLine(firstLine, innerW);
+		for (let idx = 0; idx < firstWrapped.length; idx++) {
+			visualRows.push({ text: firstWrapped[idx]!, style: idx === 0 ? headStyle : bodyStyle });
+		}
+		for (let i = 1; i < rawLines.length; i++) {
+			const raw = rawLines[i]!;
+			if (!raw.trim()) {
+				visualRows.push({ text: "", style: bodyStyle });
+				continue;
+			}
+			for (const part of wrapLogLine(raw, innerW)) {
+				visualRows.push({ text: part, style: bodyStyle });
+			}
+		}
+	};
+
+	// 1) Task contract body
+	const taskText = redactCommandSecrets(selected.text.trim()) || pickLang(lang, TXT.tasks.noBody);
+	pushLabeledBlock("taskContent", taskText, palette.style("text"));
+
+	// 2) Persisted deliverable or fallback report content
+	if (deliverable && deliverable.lines.length > 0) {
+		const icon = ascii ? "+" : "✓";
+		const sectionTitle =
+			deliverable.isDeliverable && deliverable.version !== undefined
+				? `${icon} ${fill(lang, TXT.tasks.deliverableSection, { ver: deliverable.version, path: deliverable.displayPath })}`
+				: `${icon} ${fill(lang, TXT.tasks.reportSection, { path: deliverable.displayPath })}`;
+		visualRows.push({ text: "", style: palette.style("dim") });
+		for (const part of wrapLogLine(sectionTitle, innerW)) {
+			visualRows.push({ text: part, style: palette.style("success", { bold: true }) });
+		}
+		for (const raw of deliverable.lines) {
+			if (!raw.trim()) {
+				visualRows.push({ text: "", style: palette.style("dim") });
+				continue;
+			}
+			const isHeading = /^#{1,3}\s+/.test(raw);
+			const isMeta = /^- (?:Task|Version|Author|Worktree|Created|status|member|session):/i.test(raw);
+			const lineStyle = isHeading
+				? palette.style("accent", { bold: true })
+				: isMeta
+					? palette.style("muted")
+					: palette.style("text");
+			for (const part of wrapLogLine(raw, innerW)) {
+				visualRows.push({ text: part, style: lineStyle });
+			}
+		}
+	} else {
+		if (liveItem?.lastReportText?.trim()) {
+			pushLabeledBlock("lastReport", redactCommandSecrets(liveItem.lastReportText.trim()), palette.style("text"));
+		}
+		if (histItem?.summary?.trim()) {
+			pushLabeledBlock("closeSummary", redactCommandSecrets(histItem.summary.trim()), palette.style("text"));
+		}
+	}
+
+	// If a deliverable file was shown AND history also carries an explicit custom close summary not already in the deliverable, show it too.
+	if (deliverable && histItem?.summary?.trim()) {
+		const summaryTrim = redactCommandSecrets(histItem.summary.trim());
+		const alreadyInDeliverable = deliverable.lines.join("\n").includes(summaryTrim.slice(0, Math.min(40, summaryTrim.length)));
+		if (!alreadyInDeliverable) {
+			pushLabeledBlock("closeSummary", summaryTrim, palette.style("muted"));
+		}
+	}
+
+	const maxOffset = Math.max(0, visualRows.length - bodyRows);
+	const clampedScroll = Math.max(0, Math.min(scroll, maxOffset));
+	const visible = visualRows.slice(clampedScroll, clampedScroll + bodyRows);
+	for (let i = 0; i < visible.length; i++) {
+		const row = visible[i]!;
+		canvas.drawText(innerX, curY + i, row.text, row.style, innerW, false, ascii);
+	}
+	return maxOffset;
 }
 
 function inFlightStateVisual(
@@ -1625,14 +2026,14 @@ function drawTasksPane(
 				bodyLines.push(
 					...wrapLabeledLines(
 						"taskContent",
-						task.text.trim() || pickLang(lang, TXT.tasks.noBody),
+						redactCommandSecrets(task.text.trim()) || pickLang(lang, TXT.tasks.noBody),
 						innerW,
 						lang,
 						palette.ascii,
 					),
 				);
 				if (task.lastReportText?.trim()) {
-					bodyLines.push(...wrapLabeledLines("lastReport", task.lastReportText, innerW, lang, palette.ascii));
+					bodyLines.push(...wrapLabeledLines("lastReport", redactCommandSecrets(task.lastReportText), innerW, lang, palette.ascii));
 				}
 			} else {
 				bodyLines.push(...wrapLabeledLines(undefined, pickLang(lang, TXT.tasks.noLinkedTask), innerW, lang, palette.ascii));
@@ -1653,108 +2054,22 @@ function drawTasksPane(
 		const selected = liveItem ?? histItem;
 		if (!selected) return;
 
-		const deptText = selected.department || pickLang(lang, TXT.dept.directBoss);
-		const taskTitle = treeRow?.displayTitle ?? taskDisplayTitle(selected.title, selected.text);
-		const metaLines: LabeledLine[] = [];
-		if (taskTitle) {
-			metaLines.push({ labelKey: "title", text: `${labelPrefix(lang, "title")}${taskTitle} (${selected.taskId})` });
-		}
-		metaLines.push({
-			labelKey: "flow",
-			text: fill(lang, TXT.tasks.flow, {
-				fromLabel: selected.assignerLabel,
-				from: selected.assigner,
-				arrow,
-				toLabel: selected.targetLabel,
-				to: selected.target,
-				dept: deptText,
-			}),
+		const maxOffset = drawTaskDetailContent({
+			canvas,
+			innerX,
+			startY: curY,
+			maxY,
+			innerW,
+			palette,
+			lang,
+			now: state.now,
+			treeRow,
+			liveItem,
+			histItem,
+			deliverable: state.taskDeliverable,
+			scroll: state.tasksDetailScroll ?? 0,
 		});
-		if (treeRow && treeRow.ancestors.length > 0) {
-			const crumb = [
-				...treeRow.ancestors.map((a) => `${a.title}(${a.taskId})`),
-				fill(lang, TXT.tasks.crumbCurrent, { title: treeRow.title }),
-			].join(` ${arrow} `);
-			metaLines.push({ labelKey: "taskSource", text: `${labelPrefix(lang, "taskSource")}${crumb}` });
-		}
-		if (liveItem) {
-			const vis = inFlightStateVisual(liveItem, palette, lang);
-			const elapsed = formatDuration(Math.max(0, state.now - (liveItem.startedAt ?? liveItem.createdAt)));
-			metaLines.push({
-				text: fill(lang, TXT.tasks.status, {
-					vis: `${vis.icon} ${vis.label}`,
-					elapsed,
-					created: formatClock(liveItem.createdAt),
-					reported: liveItem.reportedDone ? pickLang(lang, TXT.tasks.reportedDone) : "",
-				}),
-			});
-		} else if (histItem) {
-			const vis = historyOutcomeVisual(histItem, palette, lang);
-			metaLines.push({
-				text: fill(lang, TXT.tasks.outcome, {
-					vis: `${vis.icon} ${vis.label}`,
-					by: histItem.closedByLabel,
-					elapsed: formatDuration(histItem.durationMs),
-					finished: formatClock(histItem.finishedAt),
-				}),
-			});
-		}
-		if (selected.worktreeBranch || selected.reportPath) {
-			const parts: string[] = [];
-			if (selected.worktreeBranch) parts.push(fill(lang, TXT.tasks.branch, { branch: selected.worktreeBranch }));
-			if (selected.reportPath) parts.push(fill(lang, TXT.tasks.report, { report: selected.reportPath }));
-			metaLines.push({ text: parts.join(" · ") });
-		}
-		if (treeRow && treeRow.children.length > 0) {
-			const kidsSummary = treeRow.children.map((c) => `${c.title}(${c.targetLabel}/${c.stateLabel})`).join(pickLang(lang, LIST_SEP));
-			metaLines.push({ text: fill(lang, TXT.tasks.children, { n: treeRow.children.length, list: kidsSummary }) });
-		}
-
-		for (const line of metaLines) {
-			if (curY > maxY) break;
-			canvas.drawText(innerX, curY++, line.text, labelLineStyle(palette, line.labelKey, "muted"), innerW, true, palette.ascii);
-		}
-		if (liveItem?.plan?.steps.length && curY <= maxY) {
-			const itemPlan = liveItem.plan;
-			const counts = planCounts(itemPlan);
-			canvas.drawText(
-				innerX,
-				curY++,
-				fill(lang, TXT.detail.planHead, {
-					done: counts.done,
-					total: counts.total,
-					note: itemPlan.note ? ` · ${itemPlan.note}` : "",
-				}),
-				palette.style("accent", { bold: true }),
-				innerW,
-				true,
-				palette.ascii,
-			);
-			for (let i = 0; i < itemPlan.steps.length && curY <= maxY; i++) {
-				drawPlanStepRow(canvas, innerX + 1, curY++, Math.max(1, innerW - 1), itemPlan.steps[i]!, i === 0, palette);
-			}
-		}
-		if (curY <= maxY) {
-			canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
-		}
-
-		const bodyRows = Math.max(0, maxY - curY + 1);
-		if (bodyRows <= 0) return;
-
-		const bodyLines: LabeledLine[] = [];
-		const taskText = selected.text.trim() || pickLang(lang, TXT.tasks.noBody);
-		bodyLines.push(...wrapLabeledLines("taskContent", taskText, innerW, lang, palette.ascii));
-		if (liveItem?.lastReportText?.trim()) {
-			bodyLines.push(...wrapLabeledLines("lastReport", liveItem.lastReportText, innerW, lang, palette.ascii));
-		}
-		if (histItem?.summary?.trim()) {
-			bodyLines.push(...wrapLabeledLines("closeSummary", histItem.summary, innerW, lang, palette.ascii));
-		}
-
-		const maxOffset = Math.max(0, bodyLines.length - bodyRows);
 		if (state.scrollLimits) state.scrollLimits.tasksDetail = maxOffset;
-		const scroll = Math.max(0, Math.min(state.tasksDetailScroll ?? 0, maxOffset));
-		drawLabeledLines(bodyLines, curY, "text", scroll, bodyRows);
 		return;
 	}
 
@@ -2043,11 +2358,27 @@ function drawBottomBar(
 			? [["Esc/q", K("backToList"), 0], ["↑↓", K("scroll"), 4]]
 			: [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
 	} else if (state.detailId) {
-		hints = [
-			["Esc/q", K("back"), 0],
-			["↑↓", K("scrollLog"), 4],
-			["e", state.detailExpanded ? K("foldTools") : K("expandTools"), 5],
-		];
+		const mode: DetailMode = state.detailMode ?? "log";
+		if (mode === "task_detail") {
+			hints = [
+				["Esc/q", K("backToTasks"), 0],
+				["↑↓", K("scroll"), 4],
+			];
+		} else if (mode === "tasks") {
+			hints = [
+				["Esc/q", K("backToLog"), 0],
+				["↑↓", K("select"), 4],
+				["Enter", K("details"), 4],
+			];
+		} else {
+			const roleCount = roleTasksOf(snapshot, state.detailId).length;
+			hints = [
+				["Esc/q", K("back"), 0],
+				["↑↓", K("scrollLog"), 4],
+				["t", fill(lang, TXT.keys.roleTasks, { n: roleCount }), 5],
+				["e", state.detailExpanded ? K("foldTools") : K("expandTools"), 6],
+			];
+		}
 	} else {
 		// Array order is render order (in wide mode it matches the legacy hint order); priority only decides who yields first.
 		hints = [

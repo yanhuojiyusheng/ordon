@@ -9,11 +9,13 @@
  * escape stripping before reaching the canvas; nothing is persisted back to disk.
  */
 
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { dirname, relative } from "node:path";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { scrubInjectedText } from "../../workflow/clone-seed.js";
+import { listDeliverableVersions } from "../../workflow/deliverable.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
-import type { TranscriptEntry } from "./types.js";
+import type { TaskDeliverableView, TranscriptEntry } from "./types.js";
 
 /** Tail bytes read from an on-disk `session.jsonl` for detail inspection (keeps huge histories snappy). */
 export const TRANSCRIPT_TAIL_MAX_BYTES = 512 * 1024;
@@ -189,20 +191,61 @@ function resolveTranscriptBranch(entries: readonly unknown[]): Record<string, un
 	}
 	if (!leaf || byId.size === 0) return records;
 
-	const reversed: Record<string, unknown>[] = [];
-	const visited = new Set<string>();
-	let current: Record<string, unknown> | undefined = leaf;
-	while (current) {
-		const id = typeof current.id === "string" ? current.id : "";
-		if (id) {
-			if (visited.has(id)) break;
-			visited.add(id);
+	const walkBranchFrom = (start: Record<string, unknown>): Record<string, unknown>[] => {
+		const reversed: Record<string, unknown>[] = [];
+		const visited = new Set<string>();
+		let current: Record<string, unknown> | undefined = start;
+		while (current) {
+			const id = typeof current.id === "string" ? current.id : "";
+			if (id) {
+				if (visited.has(id)) break;
+				visited.add(id);
+			}
+			reversed.push(current);
+			const parentId: string = typeof current.parentId === "string" ? current.parentId : "";
+			current = parentId ? byId.get(parentId) : undefined;
 		}
-		reversed.push(current);
-		const parentId: string = typeof current.parentId === "string" ? current.parentId : "";
-		current = parentId ? byId.get(parentId) : undefined;
+		return reversed.reverse();
+	};
+
+	const activeBranch = walkBranchFrom(leaf);
+	if (activeBranch.some((rec) => rec.type === "message")) {
+		return activeBranch;
 	}
-	return reversed.reverse();
+
+	// Fresh root-branch reset (e.g. an `explorer` calling `resetLeaf()` after finishing a task, or an in-place role switch
+	// before its next turn starts): keep the most recent completed conversation branch visible above the new reset/seed block
+	// so inspecting a just-finished explorer in `/steward view` never wipes its task inputs, tool calls, and replies.
+	const rootEntry = activeBranch[0];
+	const rootIdx = rootEntry ? records.indexOf(rootEntry) : -1;
+	if (rootIdx > 0) {
+		for (let i = rootIdx - 1; i >= 0; i--) {
+			const candidate = records[i]!;
+			if (candidate.type !== "message") continue;
+			const priorBranch =
+				typeof candidate.id === "string" && candidate.id
+					? walkBranchFrom(candidate)
+					: records.slice(0, i + 1);
+			if (priorBranch.some((rec) => rec.type === "message")) {
+				const hasVisibleResetNotice = activeBranch.some(
+					(rec) => (rec.type === "custom_message" && rec.display !== false) || rec.type === "compaction",
+				);
+				const resetSeparator: Record<string, unknown>[] = hasVisibleResetNotice
+					? []
+					: [
+							{
+								type: "custom_message",
+								customType: "context-reset",
+								display: true,
+								...(rootEntry?.timestamp !== undefined ? { timestamp: rootEntry.timestamp } : {}),
+								content: "(context reset for next task)",
+							},
+						];
+				return [...priorBranch, ...resetSeparator, ...activeBranch];
+			}
+		}
+	}
+	return activeBranch;
 }
 
 /** Convert Pi session entries (Boss in-memory entries or parsed `session.jsonl` lines) into displayable transcript blocks. */
@@ -320,22 +363,30 @@ export function buildTranscriptFromEntries(
 	return out.length > maxEntries ? out.slice(-maxEntries) : out;
 }
 
+/** Hard upper bound when expanding the tail window to recover an oversized trailing JSONL line (e.g. a large toolResult). */
+const TRANSCRIPT_TAIL_HARD_CAP_BYTES = 8 * 1024 * 1024;
+
 function readTailUtf8(path: string, maxBytes: number): string {
 	let fd: number | undefined;
 	try {
 		const size = statSync(path).size;
 		if (size <= 0) return "";
-		const start = Math.max(0, size - maxBytes);
-		const len = size - start;
-		const buf = Buffer.allocUnsafe(len);
 		fd = openSync(path, "r");
-		const bytesRead = readSync(fd, buf, 0, len, start);
-		const text = buf.subarray(0, bytesRead).toString("utf8");
-		if (start > 0) {
+		const hardCap = Math.min(size, Math.max(maxBytes, TRANSCRIPT_TAIL_HARD_CAP_BYTES));
+		let windowBytes = Math.min(size, Math.max(1, maxBytes));
+		for (;;) {
+			const start = Math.max(0, size - windowBytes);
+			const len = size - start;
+			const buf = Buffer.allocUnsafe(len);
+			const bytesRead = readSync(fd, buf, 0, len, start);
+			const text = buf.subarray(0, bytesRead).toString("utf8");
+			if (start === 0) return text;
 			const nl = text.indexOf("\n");
-			return nl >= 0 ? text.slice(nl + 1) : "";
+			const sliced = nl >= 0 ? text.slice(nl + 1) : "";
+			if (sliced.trim().length > 0) return sliced;
+			if (windowBytes >= hardCap) return "";
+			windowBytes = Math.min(hardCap, windowBytes * 2);
 		}
-		return text;
 	} finally {
 		if (fd !== undefined) {
 			try {
@@ -418,5 +469,151 @@ export class DetailTranscriptCache {
 	clear(): void {
 		this.fileCache.clear();
 		this.bossCache = undefined;
+	}
+}
+
+/** Maximum bytes read from a single deliverable or report file for TUI display. */
+const DELIVERABLE_READ_MAX_BYTES = 64 * 1024;
+
+function parseVersionFromPath(filePath: string): number | undefined {
+	const match = /\.v(\d+)\.md$/i.exec(filePath);
+	if (!match?.[1]) return undefined;
+	const parsed = Number.parseInt(match[1], 10);
+	return Number.isFinite(parsed) && parsed >= 1 ? parsed : undefined;
+}
+
+function isRegularFile(filePath: string | undefined): filePath is string {
+	if (!filePath) return false;
+	try {
+		return statSync(filePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Pick the authoritative on-disk artifact path for a task:
+ * - When only one of `deliverablePath` / `reportPath` exists as a regular file, return it.
+ * - When both exist and point to different files (e.g. round 1 wrote `.v1.md`, then round 2 rework failed or fell back to `<taskId>.md`),
+ *   prefer `reportPath` whenever its mtime is at least as recent as `deliverablePath` so stale prior-round deliverables never mask a newer fallback report.
+ */
+export function resolveTaskArtifactPath(task: {
+	deliverablePath?: string;
+	reportPath?: string;
+}): string | undefined {
+	const hasDel = isRegularFile(task.deliverablePath);
+	const hasRep = isRegularFile(task.reportPath);
+	if (hasDel && hasRep) {
+		if (task.reportPath === task.deliverablePath) return task.deliverablePath;
+		try {
+			const delMtime = statSync(task.deliverablePath!).mtimeMs;
+			const repMtime = statSync(task.reportPath!).mtimeMs;
+			return repMtime >= delMtime ? task.reportPath : task.deliverablePath;
+		} catch {
+			return task.reportPath;
+		}
+	}
+	if (hasDel) return task.deliverablePath;
+	if (hasRep) return task.reportPath;
+	return undefined;
+}
+
+/**
+ * Read a task's persisted deliverable (`.v<N>.md`) or fallback report (`.md`) from disk,
+ * redacting secrets (M13) and stripping terminal escape sequences for safe TUI rendering.
+ */
+export function readTaskDeliverableFile(
+	task: { taskId: string; deliverablePath?: string; deliverableVersion?: number; reportPath?: string },
+	projectRoot?: string,
+): TaskDeliverableView | undefined {
+	const preferredPath = resolveTaskArtifactPath(task);
+	if (!preferredPath) return undefined;
+
+	let raw: string;
+	try {
+		const st = statSync(preferredPath);
+		if (!st.isFile()) return undefined;
+		raw =
+			st.size > DELIVERABLE_READ_MAX_BYTES
+				? `${readFileSync(preferredPath, "utf8").slice(0, DELIVERABLE_READ_MAX_BYTES)}\n… [truncated for display]`
+				: readFileSync(preferredPath, "utf8");
+	} catch {
+		return undefined;
+	}
+
+	const lines = sanitizeMultiline(raw, DELIVERABLE_READ_MAX_BYTES);
+	if (lines.length === 0) return undefined;
+
+	const isDeliverable =
+		Boolean(task.deliverablePath && preferredPath === task.deliverablePath) ||
+		parseVersionFromPath(preferredPath) !== undefined ||
+		/^# Deliverable:\s+/.test(lines[0] ?? "");
+	const version = isDeliverable
+		? (preferredPath === task.deliverablePath
+				? (task.deliverableVersion ?? parseVersionFromPath(preferredPath))
+				: (parseVersionFromPath(preferredPath) ?? task.deliverableVersion))
+		: undefined;
+	let versions: number[] | undefined;
+	if (isDeliverable) {
+		try {
+			const listed = listDeliverableVersions(dirname(preferredPath), task.taskId).map((v) => v.version);
+			if (listed.length > 0) versions = listed;
+		} catch {
+			// Ignore directory scan failures; keep single version metadata.
+		}
+	}
+	const displayPath = projectRoot
+		? relative(projectRoot, preferredPath).replace(/\\/g, "/") || preferredPath
+		: preferredPath;
+	return {
+		path: preferredPath,
+		displayPath,
+		...(version !== undefined ? { version } : {}),
+		...(versions ? { versions } : {}),
+		isDeliverable,
+		lines,
+	};
+}
+
+/**
+ * Signature-keyed cache for task deliverables displayed in `/steward view` task detail panes,
+ * avoiding repeated disk reads across 20fps frames while refreshing immediately on rework/update.
+ */
+export class DeliverableContentCache {
+	private cache = new Map<string, { sig: FileSig; view: TaskDeliverableView }>();
+
+	read(
+		task: { taskId: string; deliverablePath?: string; deliverableVersion?: number; reportPath?: string } | undefined,
+		projectRoot?: string,
+	): TaskDeliverableView | undefined {
+		if (!task) return undefined;
+		const candidate = resolveTaskArtifactPath(task);
+		if (!candidate) return undefined;
+		const cacheKey = `${task.taskId}\0${candidate}`;
+		let st: ReturnType<typeof statSync>;
+		try {
+			st = statSync(candidate);
+		} catch {
+			this.cache.delete(cacheKey);
+			return undefined;
+		}
+		if (!st.isFile()) {
+			this.cache.delete(cacheKey);
+			return undefined;
+		}
+		const sig: FileSig = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+		const cached = this.cache.get(cacheKey);
+		if (cached && cached.sig.ino === sig.ino && cached.sig.size === sig.size && cached.sig.mtimeMs === sig.mtimeMs) {
+			return cached.view;
+		}
+		const view = readTaskDeliverableFile(task, projectRoot);
+		if (!view) return undefined;
+		if (this.cache.size >= 32) this.cache.clear();
+		this.cache.set(cacheKey, { sig, view });
+		return view;
+	}
+
+	clear(): void {
+		this.cache.clear();
 	}
 }

@@ -100,3 +100,49 @@ it("view/click-mask: without a mask, double-clicking a member card still opens t
 		comp.dispose();
 	}
 });
+
+it("view/click-mask: while a role detail page is open, double-clicking inside deptArea never pierces through to another member card, and wheel scrolls task details consistently", () => {
+	const { comp, feed, inner } = mountView();
+	try {
+		// Open Boss detail (`detailId = "boss"`), then double-click at an underlying member card's coordinates inside `deptArea`
+		feed.prefs.selectedId = "boss";
+		comp.handleInput("\r");
+		comp.render(110);
+		expect(inner.detailId).toBe("boss");
+
+		const underlyingMember = pickCard(inner);
+		expect(underlyingMember.id).not.toBe("boss");
+		comp.handleMouse(clickAt(underlyingMember.x, underlyingMember.y, 2));
+		expect(inner.detailId, "double-clicking inside an open detail pane must not hijack detailId to a hidden card").toBe("boss");
+		expect(feed.prefs.selectedId).toBe("boss");
+
+		// Clicking outside `deptArea` (top bar) steps back / closes the detail pane without piercing through
+		comp.handleMouse(clickAt(1, 0, 1));
+		expect(inner.detailId).toBeUndefined();
+
+		// Both `tasksDetailScroll` and `detailTaskScroll` scroll down (`> 0`) on positive wheelDelta
+		const scrollPeek = peek<{
+			tasksOpen: boolean;
+			tasksDetailOpen: boolean;
+			tasksDetailScroll: number;
+			detailId: string | undefined;
+			detailMode: string;
+			detailTaskScroll: number;
+		}>(comp);
+		scrollPeek.tasksOpen = true;
+		scrollPeek.tasksDetailOpen = true;
+		scrollPeek.tasksDetailScroll = 0;
+		comp.handleMouse(dev<MouseEvent>({ type: "wheel", wheelDelta: 2 }));
+		expect(scrollPeek.tasksDetailScroll).toBe(2);
+
+		scrollPeek.tasksOpen = false;
+		scrollPeek.tasksDetailOpen = false;
+		scrollPeek.detailId = "boss";
+		scrollPeek.detailMode = "task_detail";
+		scrollPeek.detailTaskScroll = 0;
+		comp.handleMouse(dev<MouseEvent>({ type: "wheel", wheelDelta: 2 }));
+		expect(scrollPeek.detailTaskScroll).toBe(2);
+	} finally {
+		comp.dispose();
+	}
+});

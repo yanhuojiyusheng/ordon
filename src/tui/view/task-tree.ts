@@ -8,7 +8,7 @@
 
 import { deriveTaskTitle, taskDisplayTitle } from "../../workflow/brief.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
-import type { MemberView, ViewSnapshot, ViewTaskHistoryItem, ViewTaskItem } from "./types.js";
+import type { MemberView, RoleTaskEntry, ViewSnapshot, ViewTaskHistoryItem, ViewTaskItem } from "./types.js";
 
 export interface TaskAncestorRef {
 	taskId: string;
@@ -454,4 +454,41 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 		expand(rootId, undefined, 0, [], idx === roots.length - 1, []);
 	});
 	return rows;
+}
+
+const INFLIGHT_STATE_ORDER: Record<string, number> = {
+	active: 0,
+	pending_review: 1,
+	queued: 2,
+};
+
+/**
+ * Collect all tasks belonging to a specific role (`detailId`: `"boss"` or a member's internal `name`):
+ * in-flight tasks first (`active` → `pending_review` → `queued`, newest first), followed by closed/stopped
+ * history tasks (newest first), deduplicated by `taskId`.
+ */
+export function roleTasksOf(snapshot: ViewSnapshot, roleId: string): RoleTaskEntry[] {
+	const seen = new Set<string>();
+	const live = snapshot.tasks
+		.filter((t) => t.target === roleId)
+		.sort((a, b) => {
+			const orderDiff = (INFLIGHT_STATE_ORDER[a.state] ?? 9) - (INFLIGHT_STATE_ORDER[b.state] ?? 9);
+			if (orderDiff !== 0) return orderDiff;
+			return b.createdAt - a.createdAt;
+		});
+	const out: RoleTaskEntry[] = [];
+	for (const task of live) {
+		if (seen.has(task.taskId)) continue;
+		seen.add(task.taskId);
+		out.push({ kind: "inflight", taskId: task.taskId, inflight: task });
+	}
+	const hist = snapshot.taskHistory
+		.filter((h) => h.target === roleId)
+		.sort((a, b) => b.finishedAt - a.finishedAt);
+	for (const item of hist) {
+		if (seen.has(item.taskId)) continue;
+		seen.add(item.taskId);
+		out.push({ kind: "history", taskId: item.taskId, history: item });
+	}
+	return out;
 }

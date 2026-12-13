@@ -4367,6 +4367,8 @@ export class StewardRuntime {
 				...(startedAt !== undefined ? { startedAt } : {}),
 				...(worktreeBranch ? { worktreeBranch } : {}),
 				...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
+				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+				...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.lastReportText ? { lastReportText: rec.lastReportText } : {}),
 				...(rec.plan ? { plan: rec.plan } : {}),

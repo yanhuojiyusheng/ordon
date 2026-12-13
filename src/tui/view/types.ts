@@ -84,8 +84,33 @@ export type ViewFilter = "all" | "no-system" | "work" | "selected";
 export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
 export type TasksTab = "inflight" | "waiting" | "plans" | "history";
+export type DetailMode = "log" | "tasks" | "task_detail";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
+
+/** One task belonging to a specific role (either currently in-flight or archived in history). */
+export interface RoleTaskEntry {
+	kind: "inflight" | "history";
+	taskId: string;
+	inflight?: ViewTaskItem;
+	history?: ViewTaskHistoryItem;
+}
+
+/** Loaded deliverable or fallback report content displayed inside a task's detail page. */
+export interface TaskDeliverableView {
+	/** Resolved on-disk path (deliverable `.v<N>.md` or fallback `.md`). */
+	path: string;
+	/** Display path (relative to project root when available). */
+	displayPath: string;
+	/** Deliverable version number when backed by a versioned `.v<N>.md` deliverable. */
+	version?: number;
+	/** All available version numbers found in the deliverable directory for this task. */
+	versions?: number[];
+	/** True when the file is a versioned `# Deliverable:` artifact rather than a legacy/fallback report. */
+	isDeliverable: boolean;
+	/** Clean, M13-redacted logical lines ready for wrapping onto the canvas. */
+	lines: string[];
+}
 
 export type TranscriptKind = "input" | "reply" | "tool_call" | "tool_result" | "system";
 
