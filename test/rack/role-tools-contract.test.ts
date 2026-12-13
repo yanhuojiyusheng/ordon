@@ -1,6 +1,13 @@
 /** Regression pin for #25: no role may register a tool that `checkReadOnlyRoleToolCall` unconditionally blocks for that same role. */
 import { expect, it } from "vitest";
-import { ROLE_TOOLS, checkReadOnlyRoleToolCall, toolsForRole } from "../../src/rack/rack-protocol.js";
+import {
+	BILI_TOOL_NAMES,
+	ROLE_TOOLS,
+	checkReadOnlyRoleToolCall,
+	isBiliExtension,
+	isBiliPackageSource,
+	toolsForRole,
+} from "../../src/rack/rack-protocol.js";
 
 const KNOWN_ROLES = ["manager", "worker", "reviewer", "explorer"] as const;
 
@@ -33,4 +40,24 @@ it("role tool table: reviewer and explorer write/edit/mcp guards stay as defense
 		}
 		expect(checkReadOnlyRoleToolCall(role, { toolName: "bash" }), `${role}'s read-only sandboxed bash must stay allowed`).toBeUndefined();
 	}
+});
+
+it("role tool table: explorer blocks all bili tools and bili detectors cover renamed packages and minimal tool sets", () => {
+	for (const tool of BILI_TOOL_NAMES) {
+		expect(checkReadOnlyRoleToolCall("explorer", { toolName: tool })?.block, `explorer must block bili tool ${tool}`).toBe(true);
+		expect(checkReadOnlyRoleToolCall("reviewer", { toolName: tool }), `reviewer keeps bili tool ${tool}`).toBeUndefined();
+	}
+	for (const src of [
+		"/home/u/billion-context",
+		"npm:pi-billion-context@1.0.0",
+		"~/.pi/agent/extensions/bili.ts",
+		{ source: "/opt/pi-bili/index.ts" },
+	]) {
+		expect(isBiliPackageSource(src), `isBiliPackageSource must match ${JSON.stringify(src)}`).toBe(true);
+	}
+	expect(isBiliPackageSource("pi-steward")).toBe(false);
+	expect(isBiliExtension({ path: "/x/custom.js", tools: new Map([["compress", {}], ["decompress", {}]]) })).toBe(true);
+	expect(isBiliExtension({ path: "/x/custom.js", tools: new Map([["acp_rule", {}]]) })).toBe(true);
+	expect(isBiliExtension({ path: "/x/pi-bili/index.ts" })).toBe(true);
+	expect(isBiliExtension({ path: "/x/other.js", tools: new Map([["read", {}]]) })).toBe(false);
 });

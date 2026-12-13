@@ -530,6 +530,12 @@ export function checkReadOnlyRoleToolCall(
 			reason: `Role ${role} may not call ${name} to modify files directly; delegate code changes to a worker.`,
 		};
 	}
+	if (role === "explorer" && isBiliToolName(name)) {
+		return {
+			block: true,
+			reason: `Role explorer does not use bili compaction tool ${name}; context resets cleanly via post-task distillation.`,
+		};
+	}
 	return undefined;
 }
 
@@ -831,15 +837,53 @@ export function validateReworkText(raw: unknown): { ok: true; text: string } | {
 	return { ok: true, text: clean };
 }
 
-const BILI_EXTENSION_RE = /(?:^|[\\/])billion-context(?:[\\/]|\.[cm]?[jt]s$|$)/i;
+/** Tool names registered by the `billion-context` (bili) extension; never exposed or registered for `explorer` (or when `memberCompaction.bili` is false). */
+export const BILI_TOOL_NAMES = [
+	"compress",
+	"decompress",
+	"search_context",
+	"acp_status",
+	"acp_cache",
+	"acp_read_original_image",
+	"acp_rule",
+] as const;
 
-/** Recognize the user's installed `billion-context` (bili) extension (path match or signature tool-set match, tolerating renamed/symlinked installs). */
+const BILI_TOOL_SET = new Set<string>(BILI_TOOL_NAMES);
+
+export function isBiliToolName(name: string): boolean {
+	return BILI_TOOL_SET.has(name);
+}
+
+const BILI_EXTENSION_RE = /(?:^|[\\/:])(?:pi-)?(?:billion-context|bili)(?:[\\/@]|\.[cm]?[jt]s$|$)/i;
+
+/** Recognize a `billion-context` / `bili` package or extension entry in Pi's `settings.json` (`string` or `{ source }`). */
+export function isBiliPackageSource(entry: unknown): boolean {
+	const raw =
+		typeof entry === "string"
+			? entry
+			: entry && typeof entry === "object" && typeof (entry as { source?: unknown }).source === "string"
+				? (entry as { source: string }).source
+				: undefined;
+	if (!raw) return false;
+	return BILI_EXTENSION_RE.test(raw.trim());
+}
+
+/** Recognize the user's installed `billion-context` (bili) extension (path match or signature tool-set match, tolerating renamed/symlinked installs and minimal tool configs). */
 export function isBiliExtension(ext: { path?: string; resolvedPath?: string; tools?: ReadonlyMap<string, unknown> }): boolean {
 	if (typeof ext.resolvedPath === "string" && BILI_EXTENSION_RE.test(ext.resolvedPath)) return true;
 	if (typeof ext.path === "string" && BILI_EXTENSION_RE.test(ext.path)) return true;
 	if (ext.tools) {
-		if (ext.tools.has("acp_status") || ext.tools.has("acp_cache")) return true;
-		if (ext.tools.has("compress") && ext.tools.has("search_context")) return true;
+		if (
+			ext.tools.has("acp_status") ||
+			ext.tools.has("acp_cache") ||
+			ext.tools.has("acp_rule") ||
+			ext.tools.has("acp_read_original_image")
+		) {
+			return true;
+		}
+		if (ext.tools.has("compress") && (ext.tools.has("search_context") || ext.tools.has("decompress"))) {
+			return true;
+		}
 	}
 	return false;
 }

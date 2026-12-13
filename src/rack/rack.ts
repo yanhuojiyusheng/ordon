@@ -169,6 +169,7 @@ import {
 	readMemberTasksFromDisk,
 } from "./member-tasks.ts";
 import {
+	BILI_TOOL_NAMES,
 	checkMemberWait,
 	checkPostDoneToolCall,
 	checkReadOnlyRoleToolCall,
@@ -183,6 +184,8 @@ import {
 	type MemberContextBlock,
 	computeCompactionReserveTokens,
 	isBiliExtension,
+	isBiliPackageSource,
+	isBiliToolName,
 	type MemberCompactionSpec,
 	type MemberRpcPayload,
 	resolveConfiguredModelForMember,
@@ -203,11 +206,7 @@ import {
 	rewriteWorktreeBashEnv,
 } from "./worktree-guard.ts";
 
-const BILI_TOOLS = [
-	"compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule",
-];
-
-/** An explicit tool set wins; other sessions allow tools by the codemode switch and the Bili extension. */
+/** An explicit tool set wins (minus bili tools when bili is disabled); other sessions allow tools by the codemode switch and the Bili extension. */
 function toolsForRole(
 	role: string | undefined,
 	explicit: unknown,
@@ -215,16 +214,32 @@ function toolsForRole(
 	enableCodemode: boolean,
 	enableBili: boolean,
 ): string[] {
-	if (Array.isArray(explicit)) return explicit.map(String);
+	if (Array.isArray(explicit)) {
+		const list = explicit.map(String);
+		return enableBili ? list : list.filter((tool) => !isBiliToolName(tool));
+	}
 	const base = defaultToolsForRole(role);
 	const tools = enableCodemode ? base : base.filter((tool) => tool !== "codemode");
 	const hasBili = enableBili && loader.getExtensions().extensions.some((ext) => isBiliExtension(ext));
-	return hasBili ? [...tools, ...BILI_TOOLS] : tools;
+	return hasBili ? [...tools, ...BILI_TOOL_NAMES] : tools;
+}
+
+function stripBiliFromSettingsObject<T extends { packages?: unknown; extensions?: unknown }>(settings: T): T {
+	const hasBiliPkg = Array.isArray(settings.packages) && settings.packages.some((item) => isBiliPackageSource(item));
+	const hasBiliExt = Array.isArray(settings.extensions) && settings.extensions.some((item) => isBiliPackageSource(item));
+	if (!hasBiliPkg && !hasBiliExt) return settings;
+	return {
+		...settings,
+		...(hasBiliPkg ? { packages: (settings.packages as unknown[]).filter((item) => !isBiliPackageSource(item)) } : {}),
+		...(hasBiliExt ? { extensions: (settings.extensions as unknown[]).filter((item) => !isBiliPackageSource(item)) } : {}),
+	};
 }
 
 /**
- * Build a `SettingsManager` proxy with a context-compaction ceiling for member sessions:
+ * Build a `SettingsManager` proxy with a context-compaction ceiling (and optional `bili` package/extension suppression) for member sessions:
  * - never modifies the user's on-disk `~/.pi/agent/settings.json`;
+ * - when `allowBili === false` (e.g. `explorer` or `memberCompaction.bili: false`), strips `billion-context` / `bili` from
+ *   `packages` and `extensions` before `DefaultResourceLoader` resolves them, preventing `bili` from even initializing or injecting skills/prompts;
  * - derives `reserveTokens` dynamically from the active model's `contextWindow`, following the new window when the model switches;
  * - delegates every other method verbatim to the original `SettingsManager`.
  */
@@ -232,22 +247,37 @@ function createMemberSettingsManager(
 	cwd: string,
 	agentDir: string,
 	compaction: MemberCompactionSpec,
+	allowBili = true,
 ): SettingsManagerType {
 	const base = SettingsManager.create(cwd, agentDir);
 	const hasRatio = typeof compaction.triggerRatio === "number" && compaction.triggerRatio > 0 && compaction.triggerRatio < 1;
 	const hasCap = typeof compaction.maxTokens === "number" && compaction.maxTokens > 0;
-	if (!hasRatio && !hasCap) return base;
+	if (!hasRatio && !hasCap && allowBili) return base;
 	type CompactionModelArg = Parameters<SettingsManagerType["getCompactionSettings"]>[0] & { contextWindow?: number };
 	return new Proxy(base, {
 		get(target, prop) {
-			if (prop === "getCompactionReserveTokens") {
+			if (!allowBili) {
+				if (prop === "getGlobalSettings") {
+					return () => stripBiliFromSettingsObject(target.getGlobalSettings());
+				}
+				if (prop === "getProjectSettings") {
+					return () => stripBiliFromSettingsObject(target.getProjectSettings());
+				}
+				if (prop === "getPackages") {
+					return () => target.getPackages().filter((entry) => !isBiliPackageSource(entry));
+				}
+				if (prop === "getExtensionPaths") {
+					return () => target.getExtensionPaths().filter((entry) => !isBiliPackageSource(entry));
+				}
+			}
+			if ((hasRatio || hasCap) && prop === "getCompactionReserveTokens") {
 				return (model?: CompactionModelArg) => {
 					const baseReserve = target.getCompactionReserveTokens(model);
 					const keepRecent = target.getCompactionKeepRecentTokens(model);
 					return computeCompactionReserveTokens(model?.contextWindow, baseReserve, keepRecent, compaction);
 				};
 			}
-			if (prop === "getCompactionSettings") {
+			if ((hasRatio || hasCap) && prop === "getCompactionSettings") {
 				return (model?: CompactionModelArg) => {
 					const current = target.getCompactionSettings(model);
 					return {
@@ -1283,7 +1313,7 @@ async function openMemberSession(
 	cmd: Record<string, unknown>, name: string, cwd: string, generation: number, previousSession?: SessionEntry["session"],
 ): Promise<{ session: SessionEntry["session"]; modelRuntime: ModelRuntimeType }> {
 	const sessionFile = typeof cmd.sessionFile === "string" ? cmd.sessionFile : undefined;
-	const role = typeof cmd.role === "string" ? cmd.role : "worker";
+	const role = typeof cmd.role === "string" && cmd.role.trim() ? cmd.role.trim() : "worker";
 	const codename = typeof cmd.codename === "string" ? cmd.codename : name;
 	const sessionsRoot =
 		typeof cmd.sessionsRoot === "string" && cmd.sessionsRoot.trim()
@@ -1377,7 +1407,7 @@ async function openMemberSession(
 	const allowBili = memberCompaction.bili && role !== "explorer";
 	const effectiveCompaction = allowBili === memberCompaction.bili ? memberCompaction : { ...memberCompaction, bili: false };
 	const agentDir = getAgentDir();
-	const settingsManager = createMemberSettingsManager(cwd, agentDir, effectiveCompaction);
+	const settingsManager = createMemberSettingsManager(cwd, agentDir, effectiveCompaction, allowBili);
 	if ("initialContext" in cmd) {
 		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
 	}
@@ -1570,6 +1600,7 @@ async function openMemberSession(
 		...(resolvedModel ? { model: resolvedModel } : {}),
 		...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
 		tools,
+		...(!allowBili ? { excludeTools: [...BILI_TOOL_NAMES] } : {}),
 		customTools,
 	});
 	// Extensions must be bound before `session_start` fires.

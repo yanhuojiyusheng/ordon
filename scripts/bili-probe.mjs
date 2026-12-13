@@ -18,12 +18,16 @@ const fixture = `export default (pi) => {
 			async execute() { return { content: [], details: {} }; } });
 	}
 };`;
+const unrelatedFixture = `export default (pi) => {
+	pi.registerTool({ name: "unrelated_tool", label: "unrelated_tool", description: "unrelated_tool", parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; } });
+};`;
 
-async function probe(label, extension, verify) {
+async function probe(label, extension, verify, source = fixture) {
 	const cwd = join(root, label);
 	const agentDir = join(cwd, "agent");
 	mkdirSync(join(agentDir, "extensions"), { recursive: true });
-	if (extension) writeFileSync(join(agentDir, "extensions", `${extension}.js`), fixture);
+	if (extension) writeFileSync(join(agentDir, "extensions", `${extension}.js`), source);
 	const rack = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", rackPath], {
 		cwd,
 		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
@@ -72,7 +76,11 @@ try {
 	await probe("bili-loaded", "billion-context", async (listTools) => {
 		for (const role of ["worker", "reviewer", "explorer", "manager"]) {
 			const tools = await listTools(role);
-			assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
+			if (role === "explorer") {
+				assert.deepEqual(biliTools.filter((name) => tools.includes(name)), [], "explorer must never expose bili tools");
+			} else {
+				assert.deepEqual(biliTools.filter((name) => !tools.includes(name)), [], role);
+			}
 			assert(tools.includes("wait"), role);
 			assert(tools.includes("talk"), `${role} must keep the scope-limited talk`);
 			assert(!tools.includes("unrelated_tool"), role);
@@ -82,13 +90,19 @@ try {
 			if (role === "reviewer" || role === "explorer") assert(!tools.includes("write") && !tools.includes("edit"), role);
 		}
 		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);
+		// Even with an explicit tools override mentioning bili tools, explorer must still exclude them.
+		assert.deepEqual(await listTools("explorer", ["read", "compress", "search_context"]), ["read"]);
+	});
+	await probe("bili-renamed-excluded-for-explorer", "custom-compactor", async (listTools) => {
+		const explorerTools = await listTools("explorer");
+		assert.deepEqual(biliTools.filter((name) => explorerTools.includes(name)), [], "explorer must exclude bili even when renamed");
 	});
 	await probe("bili-absent", undefined, async (listTools) => {
 		assert(!(await listTools("worker")).some((name) => biliTools.includes(name)));
 	});
 	await probe("unrelated-extension", "other-extension", async (listTools) => {
 		assert(!(await listTools("worker")).some((name) => [...biliTools, "unrelated_tool"].includes(name)));
-	});
+	}, unrelatedFixture);
 } finally {
 	rmSync(root, { recursive: true, force: true });
 }
