@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, relative } from "node:path";
 import { withStateLock } from "../project/lock.js";
-import { assertSafeName, memberDirName, memberSessionFile, reportFile } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
 import { upOf, writeMemberPersona } from "../prompts/roles.js";
 import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import {
@@ -85,7 +85,7 @@ import {
 } from "./suspend.js";
 import { appendTaskMetric } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
-import { readTasks, type PendingTask } from "./task-journal.js";
+import { readTasks } from "./task-journal.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
 import { inspectWorktreeValidity, type WorktreeRecord } from "./worktree.js";
 
@@ -1720,25 +1720,38 @@ export class RosterController {
 		const tasks: ArchiveTask[] = [];
 		const reports: string[] = [];
 		const status = this.host.tracker.get(member.name);
-		const assigned = new Map<string, PendingTask>();
+		const assigned = new Map<string, { target: string; text: string }>();
 		for (const task of readTasks(this.host.paths)) {
 			if (this.host.isCurrentTask(task)) assigned.set(task.taskId, task);
 		}
 		for (const [id, task] of this.host.pending) assigned.set(id, task);
+		for (const [id, rec] of this.host.assignedTasks) {
+			if (rec.target === member.name && !assigned.has(id)) {
+				assigned.set(id, { target: rec.target, text: rec.text });
+			}
+		}
 		for (const [taskId, pending] of assigned) {
 			if (pending.target !== member.name) continue;
-			const reportPath = this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, member.name, member.generation ?? 1);
-			const digest = existsSync(reportPath) ? readReportDigest(reportPath) : {};
+			const ledgerRec = this.host.assignedTasks.get(taskId);
+			const reportPath =
+				ledgerRec?.reportPath ??
+				ledgerRec?.deliverablePath ??
+				reportFile(this.host.paths, taskId, member.name, member.generation ?? 1, member.sessionFile);
+			const hasReport = existsSync(reportPath);
+			const digest = hasReport ? readReportDigest(reportPath) : {};
 			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck" || status.state === "waiting");
+			const relReport = hasReport
+				? (relative(this.host.paths.root, reportPath).replace(/\\/g, "/") || basename(reportPath))
+				: undefined;
 			tasks.push({
 				taskId,
 				target: pending.target,
 				text: pending.text,
-				status: running ? "running" : digest.status === "done" ? "done" : digest.status === "failed" ? "failed" : "queued",
-				...(existsSync(reportPath) ? { report: `members/${memberDirName(member.name, member.generation ?? 1)}/deliverables/${basename(reportPath)}` } : {}),
+				status: running ? "running" : digest.status === "done" || ledgerRec?.reportedDone === true ? "done" : digest.status === "failed" ? "failed" : "queued",
+				...(relReport ? { report: relReport } : {}),
 				...(digest.result ? { note: digest.result.slice(0, 300) } : {}),
 			});
-			if (existsSync(reportPath)) reports.push(basename(reportPath));
+			if (hasReport) reports.push(basename(reportPath));
 		}
 		const file: ArchiveFile = {
 			version: 1,

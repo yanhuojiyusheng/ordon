@@ -145,7 +145,14 @@ export function readReportDigest(path: string): { status?: string; result?: stri
 		const text = readFileSync(path, "utf8");
 		const status = /^- status: (.+)$/m.exec(text)?.[1]?.trim();
 		const result = /## Result\n([\s\S]{0,400})/.exec(text)?.[1]?.trim();
-		return { ...(status ? { status } : {}), ...(result ? { result } : {}) };
+		if (status || result) {
+			return { ...(status ? { status } : {}), ...(result ? { result } : {}) };
+		}
+		if (/^# Deliverable:\s+/m.test(text)) {
+			const summary = /## Summary\r?\n+([\s\S]{0,400})/.exec(text)?.[1]?.split(/\r?\n## /)[0]?.trim();
+			return { status: "done", ...(summary ? { result: summary } : {}) };
+		}
+		return {};
 	} catch {
 		return {};
 	}

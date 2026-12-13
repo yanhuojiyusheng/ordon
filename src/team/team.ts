@@ -808,7 +808,7 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	}
 
 	// Status files are runtime traces and are cleared with the roster; session files and deliverables are kept.
-	const status = statusFile(paths, name, member.generation ?? 1);
+	const status = statusFile(paths, name, member.generation ?? 1, member.sessionFile);
 	if (existsSync(status)) {
 		try {
 			writeFileSync(status, "", "utf8");
@@ -1062,14 +1062,14 @@ export function reviveDepartment(team: Team, name: string): void {
 }
 
 /** Write a member state file (`members/<dir>/status.json`). */
-export function setStatus(paths: StewardPaths, status: MemberStatus, generation = 1): void {
+export function setStatus(paths: StewardPaths, status: MemberStatus, generation = 1, recordedSessionFile?: string): void {
 	assertSafeName(status.name, "member name");
-	writeJsonAtomic(statusFile(paths, status.name, generation), status);
+	writeJsonAtomic(statusFile(paths, status.name, generation, recordedSessionFile), status);
 }
 
 /** Read a member state; undefined when it does not exist. */
-export function getStatus(paths: StewardPaths, name: string, generation = 1): MemberStatus | undefined {
-	const path = statusFile(paths, assertSafeName(name, "member name"), generation);
+export function getStatus(paths: StewardPaths, name: string, generation = 1, recordedSessionFile?: string): MemberStatus | undefined {
+	const path = statusFile(paths, assertSafeName(name, "member name"), generation, recordedSessionFile);
 	try {
 		return JSON.parse(readFileSync(path, "utf8")) as MemberStatus;
 	} catch {
@@ -1081,7 +1081,7 @@ export function getStatus(paths: StewardPaths, name: string, generation = 1): Me
 export function listStatus(paths: StewardPaths): MemberStatus[] {
 	const team = loadTeam(paths);
 	return Object.values(team.members)
-		.map((member) => getStatus(paths, member.name, member.generation ?? 1))
+		.map((member) => getStatus(paths, member.name, member.generation ?? 1, member.sessionFile))
 		.filter((s): s is MemberStatus => s !== undefined);
 }
 

@@ -233,3 +233,95 @@ it("deliverable: writes immutable v1/v2 versions atomically and round-trips meta
 	expect(hist?.deliverableVersion).toBe(2);
 	expect(hist?.deliverablePath).toBe(v2Path);
 });
+
+it("deliverable M13 redaction: masks secrets across validation, document rendering, receipts, and task history", () => {
+	const secretKey = "sk-liveSecretToken123456";
+	const checked = validateDeliverable(
+		{
+			summary: `Verified endpoint with Bearer superSecretBearer999`,
+			verification: `API_KEY=${secretKey} pnpm unit --token mySecretFlagVal`,
+		},
+		{ version: 1 },
+	);
+	expect(checked.ok).toBe(true);
+	if (!checked.ok) return;
+	expect(checked.body).not.toContain(secretKey);
+	expect(checked.body).not.toContain("superSecretBearer999");
+	expect(checked.body).not.toContain("mySecretFlagVal");
+	expect(checked.body).toContain("[REDACTED]");
+
+	const doc = renderDeliverableDocument(
+		{
+			summary: "Completed verification",
+			verification: `OPENAI_API_KEY=${secretKey} pnpm test`,
+		},
+		{
+			taskId: "t-redact",
+			title: `Deploy with TOKEN=${secretKey}`,
+			version: 1,
+			authorName: "w1",
+			authorCodename: "Lin",
+			authorRole: "worker",
+			planMarkdown: `> Note with Bearer planNoteSecret123\n\nProgress: 1/2\n\n- [x] Run --api-key planStepSecret456\n- [ ] Verify`,
+		},
+	);
+	expect(doc).not.toContain(secretKey);
+	expect(doc).not.toContain("planNoteSecret123");
+	expect(doc).not.toContain("planStepSecret456");
+	expect(doc).toContain("TOKEN=[REDACTED]");
+	expect(doc).toContain("OPENAI_API_KEY=[REDACTED]");
+	expect(doc).toContain("Bearer [REDACTED]");
+	expect(doc).toContain("--api-key=[REDACTED]");
+
+	const receipt = formatDeliverableReceiptBody({
+		fields: {
+			summary: "Long deliverable",
+			verification: `GITHUB_TOKEN=ghp_1234567890abcdef pnpm check`,
+			changes: "x".repeat(1_200),
+		},
+		body: `## Summary\n\nLong deliverable\n\n## Verification\n\nGITHUB_TOKEN=ghp_1234567890abcdef pnpm check\n\n## Changes\n\n${"x".repeat(1_200)}`,
+		version: 1,
+		displayPath: "members/w1/deliverables/t-redact.v1.md",
+	});
+	expect(receipt.text).not.toContain("ghp_1234567890abcdef");
+	expect(receipt.text).toContain("GITHUB_TOKEN=[REDACTED]");
+
+	// task-history.jsonl redacts title, plan.note, and plan.steps[].title as well
+	const dir = mkdtempSync(join(tmpdir(), "steward-history-redact-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId: "t-hist-redact",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Lin",
+		department: "",
+		title: `KEY=${secretKey}`,
+		text: "Task body",
+		outcome: "done",
+		createdAt: 1000,
+		finishedAt: 2000,
+		durationMs: 1000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		plan: {
+			note: "Auth header Bearer histPlanNoteSecret789",
+			steps: [
+				{ title: "Export SECRET_KEY=histStepSecret111", status: "done" },
+				{ title: "Run regression suite", status: "done" },
+			],
+			updatedAt: 1500,
+			revision: 1,
+		},
+	});
+	const rawHistory = readFileSync(paths.taskHistory, "utf8");
+	expect(rawHistory).not.toContain(secretKey);
+	expect(rawHistory).not.toContain("histPlanNoteSecret789");
+	expect(rawHistory).not.toContain("histStepSecret111");
+	const parsedHistory = readTaskHistory(paths);
+	expect(parsedHistory[0]?.title).toBe("KEY=[REDACTED]");
+	expect(parsedHistory[0]?.plan?.note).toContain("Bearer [REDACTED]");
+	expect(parsedHistory[0]?.plan?.steps[0]?.title).toContain("SECRET_KEY=[REDACTED]");
+});

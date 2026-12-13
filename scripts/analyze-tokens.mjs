@@ -12,7 +12,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 const TRACE_CACHE_TTL_MS = 300_000;
 const DISABLE_VALUES = new Set(["", "0", "false", "off", "none", "no"]);
@@ -255,7 +255,7 @@ function classifyInboundText(text) {
 	}
 	const talkMatch = /^\[talk from ([^\]\n]+)\]/.exec(trimmed);
 	if (talkMatch?.[1]) return { kind: "talk", from: talkMatch[1].trim() };
-	const reportMatch = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
+	const reportMatch = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
 	if (reportMatch?.[1]) return { kind: "report", from: reportMatch[1].trim() };
 	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
 	if (fromMatch?.[1]) {
@@ -273,8 +273,8 @@ function classifyInboundText(text) {
 			const nested = /^\[talk from ([^\]\n]+)\]/.exec(body);
 			return { kind: "talk", from: nested?.[1]?.trim() || sender };
 		}
-		if (/^\[(?:report\/done|progress|reply) from /.test(body)) {
-			const nested = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
+		if (/^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from /.test(body)) {
+			const nested = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
 			return { kind: "report", from: nested?.[1]?.trim() || sender };
 		}
 		if (sender === "steward" || sender === "system") return { kind: "receipt", from: sender };
@@ -441,21 +441,45 @@ function readTraceRecords(filePath) {
 }
 
 function loadTeamLookup(cwd, teamOpt) {
-	const map = new Map();
+	const byName = new Map();
+	const bySessionPath = new Map();
+	const byDirName = new Map();
 	const teamRoot = resolveTeamRoot(cwd, teamOpt);
 	for (const candidate of [join(teamRoot, "team.json"), join(cwd, ".pi", "steward", "team.json"), join(cwd, ".steward", "team.json")]) {
 		if (!existsSync(candidate)) continue;
 		try {
 			const parsed = JSON.parse(readFileSync(candidate, "utf8"));
 			const members = parsed?.members ?? {};
+			const baseDir = dirname(candidate);
 			for (const [name, m] of Object.entries(members)) {
 				if (m && typeof m === "object") {
-					map.set(name, {
+					const generation = typeof m.generation === "number" && Number.isFinite(m.generation) ? m.generation : 1;
+					const info = {
 						name,
 						codename: typeof m.codename === "string" && m.codename ? m.codename : name,
 						role: typeof m.role === "string" && m.role ? m.role : "worker",
 						department: typeof m.department === "string" ? m.department : "",
-					});
+						generation,
+					};
+					byName.set(name, info);
+					const defaultDir = generation > 1 ? `${name}-g${generation}` : name;
+					if (typeof m.sessionFile === "string" && m.sessionFile.trim()) {
+						const absSession = resolve(baseDir, m.sessionFile.trim());
+						bySessionPath.set(absSession, info);
+						const recordedDir = basename(dirname(absSession));
+						if (
+							basename(absSession) === "session.jsonl" &&
+							recordedDir &&
+							recordedDir !== "sessions" &&
+							recordedDir !== "members"
+						) {
+							byDirName.set(recordedDir, info);
+						} else if (!byDirName.has(defaultDir)) {
+							byDirName.set(defaultDir, info);
+						}
+					} else if (!byDirName.has(defaultDir)) {
+						byDirName.set(defaultDir, info);
+					}
 				}
 			}
 			break;
@@ -463,7 +487,7 @@ function loadTeamLookup(cwd, teamOpt) {
 			// ignore broken team.json
 		}
 	}
-	return map;
+	return { byName, bySessionPath, byDirName };
 }
 
 function collectJsonlFiles(target) {
@@ -472,18 +496,53 @@ function collectJsonlFiles(target) {
 	if (st.isFile()) return [target];
 	if (!st.isDirectory()) return [];
 	const out = [];
+	const skipDirs = new Set(["worktrees", "deliverables", "node_modules", ".git"]);
 	const walk = (dir) => {
 		for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
 			const full = join(dir, entry.name);
-			if (entry.isDirectory()) walk(full);
-			else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full);
+			if (entry.isDirectory()) {
+				if (skipDirs.has(entry.name)) continue;
+				walk(full);
+			} else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+				out.push(full);
+			}
 		}
 	};
 	walk(target);
 	return out;
 }
 
-function inferSessionAgent(filePath, rootDir, teamMap) {
+function inferSessionAgent(filePath, rootDir, teamLookup) {
+	const absFile = resolve(filePath);
+	const byPath = teamLookup.bySessionPath.get(absFile);
+	if (byPath) return { ...byPath };
+
+	const baseFile = basename(absFile);
+	const parentDir = dirname(absFile);
+	const parentName = basename(parentDir);
+	const grandParentName = basename(dirname(parentDir));
+
+	// Per-member layout: `members/<dir>/session.jsonl` (whether scanned from `members/` or passed directly as a file)
+	if (baseFile === "session.jsonl" && (grandParentName === "members" || (rootDir && resolve(rootDir) === dirname(parentDir)))) {
+		const byDir = teamLookup.byDirName.get(parentName);
+		if (byDir) return { ...byDir };
+		const disambig = /^(.+)--g(\d+)(?:-\d+)?$/.exec(parentName);
+		const genSuffix = !disambig && !teamLookup.byName.has(parentName) ? /^(.+)-g(\d+)$/.exec(parentName) : null;
+		const parsedName = disambig ? disambig[1] : genSuffix ? genSuffix[1] : parentName;
+		const parsedGen = disambig ? Number.parseInt(disambig[2], 10) : genSuffix ? Number.parseInt(genSuffix[2], 10) : undefined;
+		const knownByParsed = teamLookup.byName.get(parsedName);
+		if (knownByParsed) {
+			return { ...knownByParsed, ...(parsedGen ? { generation: parsedGen } : {}) };
+		}
+		return {
+			name: parsedName,
+			codename: parsedName,
+			role: "worker",
+			department: "",
+			...(parsedGen ? { generation: parsedGen } : {}),
+		};
+	}
+
 	const rel = rootDir ? relative(rootDir, filePath).replace(/\\/g, "/") : basename(filePath);
 	let name = basename(filePath, ".jsonl");
 	let generation;
@@ -496,7 +555,7 @@ function inferSessionAgent(filePath, rootDir, teamMap) {
 		name = dotMatch[1];
 		generation = Number.parseInt(dotMatch[2], 10);
 	}
-	const known = teamMap.get(name);
+	const known = teamLookup.byName.get(name);
 	if (known) {
 		return { ...known, ...(generation ? { generation } : {}) };
 	}
@@ -866,6 +925,9 @@ function summarize(records, topN = 10) {
 				let edgeKind = tc.name;
 				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
 					edgeTarget = tc.target;
+				} else if (tc.name === "deliver") {
+					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
+					edgeKind = "deliver";
 				} else if (tc.name === "report") {
 					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
 					edgeKind = tc.reportKind ? `report:${tc.reportKind}` : "report";
@@ -1076,7 +1138,9 @@ function main() {
 	let records = [];
 	let sourceLabel = "";
 	if (opts.sessions || opts.sessionsDefault) {
-		const target = opts.sessions ?? join(resolveTeamRoot(opts.cwd, opts.team), "sessions");
+		const teamRoot = resolveTeamRoot(opts.cwd, opts.team);
+		const membersDir = join(teamRoot, "members");
+		const target = opts.sessions ?? (existsSync(membersDir) ? membersDir : join(teamRoot, "sessions"));
 		const res = readOfflineSessions(target, opts.cwd, opts.team);
 		records = res.records;
 		sourceLabel = `sessions:${target} (${res.files.length} files)`;

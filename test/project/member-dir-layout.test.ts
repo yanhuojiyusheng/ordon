@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -18,13 +18,21 @@ import {
 	wipeStewardState,
 	worktreeArtifacts,
 } from "../../src/project/paths.ts";
-import { ensureDirs, fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import {
+	inferWorktreeProjectRoot,
+	stabilizeMemberSystemPromptOptions,
+} from "../../src/rack/member-cwd.ts";
+import { ensureDirs, fireMembers, getStatus, hireMembers, loadTeam, saveTeam, setStatus } from "../../src/team/team.ts";
+import { DEFAULT_CONFIG } from "../../src/team/types.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { StatusTracker } from "../../src/workflow/status.ts";
 import {
 	createWorktree,
 	departmentWorktreeId,
 	removeWorktree,
 	loadWorktrees,
 	pruneStaleWorktreeArtifactsDetailed,
+	worktreePath,
 } from "../../src/workflow/worktree.ts";
 
 const tmpDirs: string[] = [];
@@ -139,4 +147,177 @@ it("worktree layout: task worktrees land under members/<dir>/worktrees/<taskId>,
 	expect(pruneStaleWorktreeArtifactsDetailed(dir).probeFailures).toEqual([]);
 	expect(worktreeArtifacts(dir)).toEqual([]);
 	expect(() => wipeStewardState(dir)).not.toThrow();
+});
+
+it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-member/department worktrees, and disambiguated members--gN isolates all assets + analyze-tokens", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-collision-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	// 1) inferWorktreeProjectRoot + stabilizeMemberSystemPromptOptions across all worktree shapes
+	const memberWt = join(paths.members, "w1-g2", "worktrees", "t-1");
+	const deptWt = join(paths.departments, "dept-eng", "worktree");
+	expect(inferWorktreeProjectRoot(memberWt)).toBe(dir);
+	expect(inferWorktreeProjectRoot(deptWt)).toBe(dir);
+
+	for (const wtDir of [memberWt, deptWt]) {
+		const opts = {
+			cwd: wtDir,
+			contextFiles: [{ path: join(dir, "AGENTS.md"), content: "# rules" }],
+		};
+		stabilizeMemberSystemPromptOptions(opts, wtDir, dir);
+		expect(opts.cwd).toBe("");
+		expect(opts.contextFiles[0]?.path).toBe("AGENTS.md");
+	}
+
+	// 2) Collision disambiguation: `w1-g2` (gen 1) occupies `members/w1-g2/`, then `w1` rehired at gen 2 gets `members/w1--g2/`
+	const team = loadTeam(paths);
+	const first = hireMembers(team, paths, [
+		{ name: "w1-g2", codename: "Alpha", role: "worker", department: "" },
+		{ name: "w1", codename: "Beta", role: "worker", department: "" },
+	]);
+	expect(first[0]?.sessionFile).toBe(join(paths.members, "w1-g2", "session.jsonl"));
+	fireMembers(team, paths, ["w1"]);
+	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "Beta2", role: "worker", department: "" }])[0]!;
+	saveTeam(paths, team);
+
+	expect(rehired.generation).toBe(2);
+	expect(rehired.sessionFile).toBe(join(paths.members, "w1--g2", "session.jsonl"));
+	expect(memberDirOf(paths, rehired)).toBe(join(paths.members, "w1--g2"));
+	expect(statusFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "w1--g2", "status.json"));
+	expect(notesFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "w1--g2", "notes.md"));
+	expect(memberDeliverableFile(paths, "w1", "t-9", 1, 2, rehired.sessionFile)).toBe(
+		join(paths.members, "w1--g2", "deliverables", "t-9.v1.md"),
+	);
+	expect(reportFile(paths, "t-9", "w1", 2, rehired.sessionFile)).toBe(
+		join(paths.members, "w1--g2", "deliverables", "t-9.md"),
+	);
+	expect(
+		worktreePath(dir, "t-9", "default", {
+			owner: "w1",
+			ownerGeneration: 2,
+			ownerSessionFile: rehired.sessionFile,
+		}),
+	).toBe(join(paths.members, "w1--g2", "worktrees", "t-9"));
+
+	// StatusTracker & StewardRuntime notes do not clobber `w1-g2`'s files
+	setStatus(paths, { name: "w1-g2", state: "idle", lastEventAt: 100 }, 1, first[0]!.sessionFile);
+	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.hydrate();
+	tracker.setPlan("w1", { done: 1, total: 2 });
+	expect(getStatus(paths, "w1", 2, rehired.sessionFile)?.planTotal).toBe(2);
+	expect(getStatus(paths, "w1-g2", 1, first[0]!.sessionFile)?.planTotal).toBeUndefined();
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-collision",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => {},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = async () => ({ status: "done", text: "disambiguated task output" });
+	try {
+		rt.start();
+		rt.prependNotes("w1", "only for disambiguated w1");
+		expect(rt.readNotes("w1")).toContain("only for disambiguated w1");
+		expect(rt.readNotes("w1-g2")).toBeUndefined();
+
+		// createTask + finishTask for disambiguated `w1` (gen 2) must land in `members/w1--g2/deliverables/`, never `members/w1-g2/deliverables/`
+		const created = await rt.createTask("w1", "Run task in disambiguated directory");
+		expect(created.reportPath).toBe(join(paths.members, "w1--g2", "deliverables", `${created.taskId}.md`));
+		await rt.settlePending(3000);
+		const fin = await rt.finishTask("boss", created.taskId, { outcome: "done" });
+		expect(fin.ok).toBe(true);
+		expect(existsSync(created.reportPath)).toBe(true);
+		expect(readFileSync(created.reportPath, "utf8")).toContain(join("members", "w1--g2", "session.jsonl"));
+		expect(existsSync(join(paths.members, "w1-g2", "deliverables"))).toBe(false);
+	} finally {
+		await rt.stopAndWait();
+	}
+
+	// 3) Offline token analyzer resolves `members/<dir>/session.jsonl` to the real member (never misattributing `session.jsonl` to `boss`), skips `worktrees/`, and keeps `w1-g2` vs `w1--g2` distinct even when copied elsewhere (`byDirName` fallback)
+	mkdirSync(join(paths.members, "w1-g2"), { recursive: true });
+	writeFileSync(
+		first[0]!.sessionFile,
+		[
+			JSON.stringify({ type: "session", id: "s-w1-g2", cwd: dir }),
+			JSON.stringify({ type: "message", timestamp: 1000, message: { role: "user", content: "[from boss]\nTask for Alpha" } }),
+			JSON.stringify({
+				type: "message",
+				timestamp: 1500,
+				message: {
+					role: "assistant",
+					model: "gpt-test",
+					provider: "openai",
+					content: [{ type: "text", text: "alpha ok" }],
+					usage: { input: 160, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 200, cost: { total: 0.02 } },
+				},
+			}),
+		].join("\n") + "\n",
+		"utf8",
+	);
+	mkdirSync(join(paths.members, "w1--g2", "worktrees", "t-noise"), { recursive: true });
+	writeFileSync(
+		rehired.sessionFile,
+		[
+			JSON.stringify({ type: "session", id: "s-w1", cwd: dir }),
+			JSON.stringify({ type: "message", timestamp: 1000, message: { role: "user", content: "[from boss]\nNew task t-1" } }),
+			JSON.stringify({
+				type: "message",
+				timestamp: 2000,
+				message: {
+					role: "assistant",
+					model: "gpt-test",
+					provider: "openai",
+					content: [{ type: "text", text: "ok" }],
+					usage: { input: 120, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { total: 0.01 } },
+				},
+			}),
+		].join("\n") + "\n",
+		"utf8",
+	);
+	// Noise jsonl inside a member worktree must be ignored
+	writeFileSync(
+		join(paths.members, "w1--g2", "worktrees", "t-noise", "fixture.jsonl"),
+		`${JSON.stringify({
+			type: "message",
+			timestamp: 3000,
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "noise" }],
+				usage: { input: 9999, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 10000, cost: { total: 9.99 } },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const copiedSessionsDir = mkdtempSync(join(tmpdir(), "steward-copied-members-"));
+	tmpDirs.push(copiedSessionsDir);
+	cpSync(paths.members, copiedSessionsDir, { recursive: true });
+	const analyzedRaw = execFileSync(
+		process.execPath,
+		[join(process.cwd(), "scripts", "analyze-tokens.mjs"), "--cwd", dir, "--sessions", copiedSessionsDir, "--json"],
+		{ encoding: "utf8" },
+	);
+	const analyzed = JSON.parse(analyzedRaw) as {
+		source: string;
+		summary: {
+			byAgent: Array<{ name: string; codename: string; turns: number; usage: { total: number } }>;
+		};
+	};
+	expect(analyzed.source).toContain("2 files");
+	expect(analyzed.summary.byAgent).toHaveLength(2);
+	expect(analyzed.summary.byAgent.find((a) => a.name === "w1-g2")).toMatchObject({
+		name: "w1-g2",
+		codename: "Alpha",
+		turns: 1,
+		usage: { total: 200 },
+	});
+	expect(analyzed.summary.byAgent.find((a) => a.name === "w1")).toMatchObject({
+		name: "w1",
+		codename: "Beta2",
+		turns: 1,
+		usage: { total: 150 },
+	});
 });

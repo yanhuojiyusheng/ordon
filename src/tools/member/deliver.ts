@@ -130,8 +130,8 @@ export function createDeliverTool(
 				}
 			}
 
-			const expectedVersion =
-				Math.max(matchedTask?.deliverableVersion ?? 0, matchedTask?.reworkCount ?? 0) + 1;
+			const expectedVersion = (matchedTask?.deliverableVersion ?? 0) + 1;
+			const requireReworkResponse = expectedVersion >= 2 || (matchedTask?.reworkCount ?? 0) > 0;
 
 			const rawFields: Partial<DeliverableFields> = {
 				summary: params.summary,
@@ -142,7 +142,10 @@ export function createDeliverTool(
 				verification: params.verification,
 				risks: params.risks,
 			};
-			const checked = validateDeliverable(rawFields, { version: expectedVersion });
+			const checked = validateDeliverable(rawFields, {
+				version: expectedVersion,
+				requireReworkResponse,
+			});
 			if (!checked.ok) {
 				return refused(checked.error);
 			}

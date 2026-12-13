@@ -233,6 +233,7 @@ export class WorktreeCoordinator {
 					allowDirty: true,
 					owner: target,
 					ownerGeneration: team.members[target]?.generation ?? 1,
+					ownerSessionFile: team.members[target]?.sessionFile,
 					department: ownerDept,
 					...(assigner ? { assigner } : {}),
 					...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
@@ -1107,11 +1108,19 @@ export class WorktreeCoordinator {
 			const dept = lookupMemberDept(record.owner);
 			if (dept !== undefined) return dept;
 		}
-		const rpt = taskRec?.reportPath ?? reportFile(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1);
+		const ownerSession = record.owner
+			? (team.members[record.owner]?.sessionFile ??
+				team.recalls?.find((entry) => entry.name === record.owner)?.member.sessionFile)
+			: undefined;
+		const rpt =
+			taskRec?.reportPath ??
+			reportFile(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1, ownerSession);
 		if (existsSync(rpt)) {
 			try {
 				const raw = readFileSync(rpt, "utf8");
-				const match = /^- member:\s*(\S+)/m.exec(raw);
+				const match =
+					/^- member:\s*(\S+)/m.exec(raw) ??
+					/^- Author:\s*(?:.+?\()?\b([a-zA-Z0-9_-]+)(?:,\s*[a-z]+|\s*\([a-z]+\))\)?$/m.exec(raw);
 				const dept = lookupMemberDept(match?.[1]);
 				if (dept !== undefined) return dept;
 			} catch {

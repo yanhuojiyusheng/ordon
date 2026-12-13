@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative } from "node:path";
 import { memberDeliverableFile, memberDeliverablesDir, reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
@@ -15,7 +15,9 @@ import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
 import {
 	formatDeliverableReceiptBody,
-	nextDeliverableVersion,
+	listDeliverableVersions,
+	normalizeDeliverableFields,
+	renderDeliverableBody,
 	renderDeliverableDocument,
 	writeDeliverableAtomic,
 	type DeliverableFields,
@@ -38,7 +40,7 @@ import {
 	type UpdateTaskEvent,
 	type WorktreeEvent,
 } from "./runtime-types.js";
-import { planCounts } from "./task-plan.js";
+import { planCounts, renderPlanMarkdownSection, type TaskPlanSnapshot } from "./task-plan.js";
 import { updateTasks } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
@@ -658,19 +660,21 @@ export class DeliveryController {
 	}
 
 	deliverDeliverable(sender: Member, event: DeliverEvent): void {
+		const safeFields = normalizeDeliverableFields(event.fields);
+		const safeBody = renderDeliverableBody(safeFields);
 		this.deliverReport(
 			sender,
 			{
 				kind: "report",
 				generation: event.generation,
-				text: event.body,
+				text: safeBody,
 				escalate: false,
 				reportKind: "done",
 				taskId: event.taskId,
 			},
 			{
-				fields: event.fields,
-				body: event.body,
+				fields: safeFields,
+				body: safeBody,
 			},
 		);
 	}
@@ -727,6 +731,9 @@ export class DeliveryController {
 		let unregisteredReason: string | undefined;
 		const isExplorerDone = isDone && sender.role === "explorer";
 		const senderGen = sender.generation ?? 1;
+		let deliverableWriteError: string | undefined;
+		let writtenDeliverablePath: string | undefined;
+		let attemptedDeliverableVersion: number | undefined;
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
 		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
@@ -743,47 +750,81 @@ export class DeliveryController {
 				reportPath?: string;
 				deliverableVersion?: number;
 				deliverablePath?: string;
+				plan?: TaskPlanSnapshot;
 				createdAt: number;
-			} | undefined;
-			let pendingDeliverableWrite: {
-				version: number;
-				path: string;
-				previousVersion?: number;
-				previousPath?: string;
-				title?: string;
-				worktreeBranch?: string;
-				worktreePath?: string;
 			} | undefined;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
 				// no-op (row gone from disk / target mismatch): nothing was written, so it must never count as "registered".
 				if (!rec || rec.target !== sender.name) return { registered: false };
+				deliverableWriteError = undefined;
+				writtenDeliverablePath = undefined;
+				attemptedDeliverableVersion = undefined;
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
+				const fallbackReportPath = reportFile(
+					this.host.paths,
+					doneTaskId,
+					sender.name,
+					senderGen,
+					sender.sessionFile,
+				);
 				let delVersion: number | undefined;
 				let delPath: string | undefined;
-				if (deliverable) {
-					const delDir = memberDeliverablesDir(this.host.paths, sender.name, senderGen);
-					const prevVersion = rec.deliverableVersion ?? (rec.reworkCount && rec.reworkCount > 0 ? rec.reworkCount : 0);
-					delVersion = nextDeliverableVersion(delDir, doneTaskId, prevVersion);
-					delPath = memberDeliverableFile(this.host.paths, sender.name, doneTaskId, delVersion, senderGen);
-					const previousVersion = delVersion > 1 ? delVersion - 1 : undefined;
-					const previousPath = previousVersion
-						? (rec.deliverablePath ?? memberDeliverableFile(this.host.paths, sender.name, doneTaskId, previousVersion, senderGen))
-						: undefined;
+				if (deliverable && !this.host.closing) {
+					const delDir = memberDeliverablesDir(this.host.paths, sender.name, senderGen, sender.sessionFile);
+					const existingVersions = listDeliverableVersions(delDir, doneTaskId);
+					const lastOnDisk = existingVersions.at(-1);
+					const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastOnDisk?.version ?? 0);
+					delVersion = prevVersion + 1;
+					attemptedDeliverableVersion = delVersion;
+					delPath = memberDeliverableFile(
+						this.host.paths,
+						sender.name,
+						doneTaskId,
+						delVersion,
+						senderGen,
+						sender.sessionFile,
+					);
+					const hasLedgerPrev =
+						rec.deliverableVersion !== undefined &&
+						rec.deliverableVersion >= 1 &&
+						Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
+					const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastOnDisk?.version;
+					const previousPath = hasLedgerPrev ? rec.deliverablePath : lastOnDisk?.file;
 					const wt = this.host.worktreeOf(doneTaskId);
-					rec.deliverableVersion = delVersion;
-					rec.deliverablePath = delPath;
-					rec.reportPath = delPath;
-					pendingDeliverableWrite = {
-						version: delVersion,
-						path: delPath,
-						...(previousVersion ? { previousVersion } : {}),
-						...(previousPath ? { previousPath } : {}),
-						...(rec.title ? { title: rec.title } : {}),
-						...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
-						...(wt?.path ? { worktreePath: wt.path } : {}),
-					};
+					const planMd = renderPlanMarkdownSection(rec.plan);
+					try {
+						const doc = renderDeliverableDocument(deliverable.fields, {
+							taskId: doneTaskId,
+							title: rec.title,
+							version: delVersion,
+							...(previousVersion !== undefined ? { previousVersion } : {}),
+							...(previousPath ? { previousPath: relative(this.host.paths.projectRoot, previousPath) } : {}),
+							authorName: sender.name,
+							authorCodename: sender.codename,
+							authorRole: sender.role,
+							...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
+							...(wt?.path ? { worktreePath: wt.path } : {}),
+							...(planMd ? { planMarkdown: planMd } : {}),
+						});
+						writeDeliverableAtomic(delPath, doc);
+						writtenDeliverablePath = delPath;
+						rec.deliverableVersion = delVersion;
+						rec.deliverablePath = delPath;
+						rec.reportPath = delPath;
+					} catch (err) {
+						deliverableWriteError = (err as Error).message;
+						delVersion = undefined;
+						delPath = undefined;
+						if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
+							rec.reportPath = fallbackReportPath;
+						}
+					}
+				} else if (!deliverable) {
+					if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
+						rec.reportPath = fallbackReportPath;
+					}
 				}
 				if (standaloneExplorerAutoClose) {
 					closedExplorerSnapshot = {
@@ -797,6 +838,7 @@ export class DeliveryController {
 						reportPath: rec.reportPath,
 						deliverableVersion: rec.deliverableVersion,
 						deliverablePath: rec.deliverablePath,
+						...(rec.plan ? { plan: rec.plan } : {}),
 						createdAt: rec.createdAt,
 					};
 					tasks.delete(doneTaskId);
@@ -817,34 +859,18 @@ export class DeliveryController {
 			}, {
 				afterWrite: (res) => {
 					if (!res.registered || this.host.closing) return;
-					if (deliverable && pendingDeliverableWrite) {
-						try {
-							const doc = renderDeliverableDocument(deliverable.fields, {
-								taskId: doneTaskId,
-								title: pendingDeliverableWrite.title,
-								version: pendingDeliverableWrite.version,
-								previousVersion: pendingDeliverableWrite.previousVersion,
-								previousPath: pendingDeliverableWrite.previousPath
-									? relative(this.host.paths.projectRoot, pendingDeliverableWrite.previousPath)
-									: undefined,
-								authorName: sender.name,
-								authorCodename: sender.codename,
-								authorRole: sender.role,
-								worktreeBranch: pendingDeliverableWrite.worktreeBranch,
-								worktreePath: pendingDeliverableWrite.worktreePath,
-							});
-							writeDeliverableAtomic(pendingDeliverableWrite.path, doc);
-						} catch {
-							// Deliverable write failure must not block ledger update or superior notification.
-						}
-					}
 					if (!standaloneExplorerAutoClose || !closedExplorerSnapshot) return;
 					const now = Date.now();
-					const reportPath =
-						closedExplorerSnapshot.deliverablePath ??
-						closedExplorerSnapshot.reportPath ??
-						reportFile(this.host.paths, doneTaskId, sender.name, senderGen);
-					if (!deliverable) {
+					const hasExplorerDeliverable = Boolean(
+						closedExplorerSnapshot.deliverablePath &&
+						closedExplorerSnapshot.reportPath === closedExplorerSnapshot.deliverablePath &&
+						existsSync(closedExplorerSnapshot.deliverablePath),
+					);
+					const reportPath = hasExplorerDeliverable
+						? closedExplorerSnapshot.deliverablePath!
+						: (closedExplorerSnapshot.reportPath ??
+							reportFile(this.host.paths, doneTaskId, sender.name, senderGen, sender.sessionFile));
+					if (!hasExplorerDeliverable) {
 						const reportBody = renderReport({
 							taskId: doneTaskId,
 							member: sender.name,
@@ -853,8 +879,11 @@ export class DeliveryController {
 							delivery: event.text,
 							startedAt: closedExplorerSnapshot.createdAt,
 							finishedAt: now,
-							sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name, senderGen),
+							sessionFile:
+								this.host.pool.sessionOf(sender.name) ??
+								sessionFile(this.host.paths, sender.name, senderGen, sender.sessionFile),
 							selfEdits: this.host.planState.selfEditCount,
+							planMarkdown: renderPlanMarkdownSection(closedExplorerSnapshot.plan),
 							outcome: { status: "done", text: event.text },
 						});
 						try {
@@ -892,6 +921,7 @@ export class DeliveryController {
 							...(closedExplorerSnapshot.deliverablePath
 								? { deliverablePath: closedExplorerSnapshot.deliverablePath }
 								: {}),
+							...(closedExplorerSnapshot.plan ? { plan: closedExplorerSnapshot.plan } : {}),
 							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
 						});
 					} catch {
@@ -899,6 +929,18 @@ export class DeliveryController {
 					}
 				},
 			});
+			if (!mutation.applied && writtenDeliverablePath) {
+				try {
+					rmSync(writtenDeliverablePath, { force: true });
+				} catch {
+					// Best-effort rollback of unreferenced deliverable file when ledger commit failed.
+				}
+			}
+			if (deliverableWriteError) {
+				this.host.onWarning(
+					`deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}); kept ledger pointers clean and delivered content inline in receipt.`,
+				);
+			}
 			if (!mutation.applied) {
 				// Ledger not persisted: the body is still delivered (delivery must not be swallowed), but "pending review" must not be claimed —
 				// do not clear concurrent/pending, do not clean tasks.json, do not release the wait barrier, do not prompt finish_task.
@@ -995,11 +1037,12 @@ export class DeliveryController {
 		}
 
 		const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
-		const deliverableVersion = registeredRecord?.deliverableVersion;
-		const deliverablePath = registeredRecord?.deliverablePath;
+		const persistedThisTurn = Boolean(!deliverableWriteError && writtenDeliverablePath);
+		const deliverableVersion = persistedThisTurn ? registeredRecord?.deliverableVersion : undefined;
+		const deliverablePath = persistedThisTurn ? registeredRecord?.deliverablePath : undefined;
 		const explorerReportFile = !deliverable && isExplorerDone && event.taskId ? `${event.taskId}.md` : "";
 		const deliverableReceipt =
-			deliverable && deliverableVersion && deliverablePath
+			deliverable && persistedThisTurn && deliverableVersion && deliverablePath
 				? formatDeliverableReceiptBody({
 						fields: deliverable.fields,
 						body: deliverable.body,
@@ -1007,12 +1050,17 @@ export class DeliveryController {
 						displayPath: relative(this.host.paths.projectRoot, deliverablePath),
 					})
 				: undefined;
+		const writeFailNote = deliverableWriteError
+			? `\n[steward] Deliverable file could not be persisted (${deliverableWriteError}); full deliverable text is included inline above.`
+			: "";
 		const deliveredBody = deliverableReceipt
 			? deliverableReceipt.text
 			: explorerReportFile
 				? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
-				: event.text;
-		const donePrefix = deliverable && deliverableVersion ? `[deliver v${deliverableVersion} from ${from}]` : `[report/done from ${from}]`;
+				: `${event.text}${writeFailNote}`;
+		const donePrefix = deliverable
+			? `[deliver v${deliverableVersion ?? attemptedDeliverableVersion ?? 1} from ${from}]`
+			: `[report/done from ${from}]`;
 		const doneHint = settled && !isExplorerDone
 			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
@@ -1517,7 +1565,7 @@ export class DeliveryController {
 			if (isDepartmentWorktree(record) && record.department === dept) {
 				return {
 					ok: false,
-					text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call report(kind="done") for the superior to accept and merge.`,
+					text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call deliver for the superior to accept and merge.`,
 				};
 			}
 			const deptWt = this.host.departmentWorktreeOf(dept);
@@ -1743,7 +1791,7 @@ export class DeliveryController {
 		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask
-			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call report({ taskId: "${reverseTask.taskId}", kind: "done", text }) directly next time.`
+			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
 		return {
 			ok: true,

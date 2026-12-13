@@ -500,8 +500,20 @@ export function memberDirName(name: string, generation = 1): string {
 	return generation > 1 ? `${safe}-g${generation}` : safe;
 }
 
-/** Per-member directory path (`members/<dir>`). */
-export function memberDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+/** Per-member directory path (`members/<dir>`), honoring a collision-disambiguated `sessionFile` when supplied. */
+export function memberDir(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	if (recordedSessionFile) {
+		const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
+		const parent = dirname(resolve(baseRoot, recordedSessionFile));
+		if (dirname(parent) === resolve(paths.members) && NAME_RE.test(basename(parent))) {
+			return parent;
+		}
+	}
 	return join(paths.members, memberDirName(name, generation));
 }
 
@@ -510,61 +522,87 @@ export function memberDir(paths: Pick<StewardPaths, "members">, name: string, ge
  * honor that directory (preserving collision-disambiguated directories); otherwise derive from `(name, generation)`.
  */
 export function memberDirOf(
-	paths: Pick<StewardPaths, "members">,
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
 	member: { name: string; generation?: number; sessionFile?: string },
 ): string {
-	if (member.sessionFile) {
-		const parent = dirname(resolve(member.sessionFile));
-		if (dirname(parent) === resolve(paths.members)) return parent;
-	}
-	return memberDir(paths, member.name, member.generation ?? 1);
+	return memberDir(paths, member.name, member.generation ?? 1, member.sessionFile);
 }
 
 /** Member status file path (`members/<dir>/status.json`). */
-export function statusFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return join(memberDir(paths, name, generation), "status.json");
+export function statusFile(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return join(memberDir(paths, name, generation, recordedSessionFile), "status.json");
 }
 
 /** Member session file path in the per-member directory layout (`members/<dir>/session.jsonl`). */
-export function canonicalSessionFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return join(memberDir(paths, name, generation), "session.jsonl");
+export function canonicalSessionFile(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return join(memberDir(paths, name, generation, recordedSessionFile), "session.jsonl");
 }
 
 /** Member session file path (`members/<dir>/session.jsonl`). */
-export function sessionFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return canonicalSessionFile(paths, name, generation);
+export function sessionFile(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return canonicalSessionFile(paths, name, generation, recordedSessionFile);
 }
 
 /** Member isolated worktrees root (`members/<dir>/worktrees`). */
-export function memberWorktreesDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return join(memberDir(paths, name, generation), "worktrees");
+export function memberWorktreesDir(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return join(memberDir(paths, name, generation, recordedSessionFile), "worktrees");
 }
 
 /** Member isolated task worktree directory (`members/<dir>/worktrees/<taskId>`). */
 export function memberWorktreePath(
-	paths: Pick<StewardPaths, "members">,
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
 	name: string,
 	taskId: string,
 	generation = 1,
+	recordedSessionFile?: string,
 ): string {
-	return join(memberWorktreesDir(paths, name, generation), assertSafeName(taskId, "task id"));
+	return join(memberWorktreesDir(paths, name, generation, recordedSessionFile), assertSafeName(taskId, "task id"));
 }
 
 /** Member deliverables directory (`members/<dir>/deliverables`). */
-export function memberDeliverablesDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return join(memberDir(paths, name, generation), "deliverables");
+export function memberDeliverablesDir(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return join(memberDir(paths, name, generation, recordedSessionFile), "deliverables");
 }
 
 /** Versioned deliverable file path (`members/<dir>/deliverables/<taskId>.v<version>.md`). */
 export function memberDeliverableFile(
-	paths: Pick<StewardPaths, "members">,
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
 	name: string,
 	taskId: string,
 	version: number,
 	generation = 1,
+	recordedSessionFile?: string,
 ): string {
 	const safeVersion = Math.max(1, Math.floor(version));
-	return join(memberDeliverablesDir(paths, name, generation), `${assertSafeName(taskId, "task id")}.v${safeVersion}.md`);
+	return join(
+		memberDeliverablesDir(paths, name, generation, recordedSessionFile),
+		`${assertSafeName(taskId, "task id")}.v${safeVersion}.md`,
+	);
 }
 
 /** Department directory (`departments/<deptId>`). */
@@ -747,16 +785,22 @@ export function reportFile(
 	taskId: string,
 	owner?: string,
 	generation = 1,
+	recordedSessionFile?: string,
 ): string {
 	if (owner && owner !== "boss") {
-		return join(memberDeliverablesDir(paths, owner, generation), `${taskId}.md`);
+		return join(memberDeliverablesDir(paths, owner, generation, recordedSessionFile), `${taskId}.md`);
 	}
 	return join(paths.root, "deliverables", `${taskId}.md`);
 }
 
 /** Member handover note path (`members/<dir>/notes.md`). */
-export function notesFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
-	return join(memberDir(paths, name, generation), "notes.md");
+export function notesFile(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	name: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string {
+	return join(memberDir(paths, name, generation, recordedSessionFile), "notes.md");
 }
 
 /** Fallback on-disk path for over-long task bodies (derived from the current team state directory; the default team and named teams are independent). */

@@ -292,7 +292,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 		return { kind: "talk", from: talkMatch[1].trim() };
 	}
 
-	const reportMatch = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
+	const reportMatch = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
 	if (reportMatch?.[1]) {
 		return { kind: "report", from: reportMatch[1].trim() };
 	}
@@ -308,8 +308,8 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 			const nested = /^\[talk from ([^\]\n]+)\]/.exec(body);
 			return { kind: "talk", from: nested?.[1]?.trim() || sender };
 		}
-		if (/^\[(?:report\/done|progress|reply) from /.test(body)) {
-			const nested = /^\[(?:report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
+		if (/^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from /.test(body)) {
+			const nested = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
 			return { kind: "report", from: nested?.[1]?.trim() || sender };
 		}
 		if (sender === "steward" || sender === "system") {

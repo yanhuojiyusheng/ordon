@@ -604,8 +604,8 @@ function boardHintPath(paths: StatePaths | undefined): string {
 	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
 }
 
-function notesHintPath(paths: StatePaths | undefined, memberName: string, generation = 1): string {
-	return paths ? notesFile(paths, memberName, generation) : `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
+function notesHintPath(paths: StatePaths | undefined, memberName: string, generation = 1, recordedSessionFile?: string): string {
+	return paths ? notesFile(paths, memberName, generation, recordedSessionFile) : `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
 }
 
 function taskBodyHintPath(
@@ -955,13 +955,13 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		let hint = "";
 		if (cut.truncated) {
 			if (taskNoteSections.length > 0 && projectNotes) {
-				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name, member.generation ?? 1)}]`;
+				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile)}]`;
 			} else if (taskNoteSections.length === 1) {
 				hint = `\n… [truncated; full task notes: get_task({ taskId: "${actionableForNotes[0]!.taskId}" })]`;
 			} else if (taskNoteSections.length > 1) {
 				hint = "\n… [truncated; full task notes: get_task({ taskId })]";
 			} else {
-				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name, member.generation ?? 1)}]`;
+				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile)}]`;
 			}
 		}
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);

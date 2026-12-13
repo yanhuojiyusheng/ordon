@@ -733,7 +733,14 @@ export class TaskController {
 				void this.queueTask(
 					taskId,
 					{ ...task, cancellation: new AbortController(), resuming: true },
-					this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, task.target, task.generation),
+					this.host.assignedTasks.get(taskId)?.reportPath ??
+						reportFile(
+							this.host.paths,
+							taskId,
+							task.target,
+							task.generation,
+							this.host.team.members[task.target]?.sessionFile,
+						),
 					{ requireExistingRow: true },
 				).catch(() => {});
 				resumed += 1;
@@ -890,7 +897,16 @@ export class TaskController {
 	 * so a failed write or retry cannot pollute this round's credential early.
 	 */
 	private backfillPriorReportKey(rec: AssignedTaskRecord): void {
-		const key = reportStatKey(rec.reportPath ?? reportFile(this.host.paths, rec.taskId, rec.target, rec.generation));
+		const key = reportStatKey(
+			rec.reportPath ??
+				reportFile(
+					this.host.paths,
+					rec.taskId,
+					rec.target,
+					rec.generation,
+					this.host.team.members[rec.target]?.sessionFile,
+				),
+		);
 		if (rec.run && !rec.run.priorReportKey) rec.run.priorReportKey = key;
 	}
 
@@ -2270,7 +2286,9 @@ export class TaskController {
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 		const targetGen = target === "boss" ? 1 : (record?.generation ?? pendingJob?.generation ?? this.host.team.members[target]?.generation ?? 1);
-		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId, target, targetGen);
+		const targetSessionFile = target === "boss" ? undefined : this.host.team.members[target]?.sessionFile;
+		const fallbackCloseReportPath = reportFile(this.host.paths, cleanId, target, targetGen, targetSessionFile);
+		const reportPath = record?.reportPath ?? fallbackCloseReportPath;
 
 		// Cross-foreground cancellation protection: if the ticket is running in another foreground session that is still online, this foreground cannot abort its turn, so refuse directly instead of faking a successful cancellation.
 		if (outcome === "cancelled" && !pendingJob) {
@@ -2558,9 +2576,17 @@ export class TaskController {
 						.filter(Boolean)
 						.join("\n\n");
 					finalReply = replyStr;
-					if ((replyStr || !existsSync(reportPath)) && !(snap.deliverablePath && existsSync(snap.deliverablePath))) {
+					const hasCurrentDeliverable = Boolean(
+						outcome === "done" &&
+							snap.reportedDone === true &&
+							snap.deliverablePath &&
+							snap.reportPath === snap.deliverablePath &&
+							existsSync(snap.deliverablePath),
+					);
+					const closeWritePath = hasCurrentDeliverable ? snap.deliverablePath! : fallbackCloseReportPath;
+					if ((replyStr || !existsSync(closeWritePath)) && !hasCurrentDeliverable) {
 						try {
-							mkdirSync(dirname(reportPath), { recursive: true });
+							mkdirSync(dirname(closeWritePath), { recursive: true });
 							const body = renderReport({
 								taskId: cleanId,
 								member: target,
@@ -2570,7 +2596,7 @@ export class TaskController {
 								error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 								startedAt: snap.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
 								finishedAt,
-								sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, targetGen)),
+								sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, targetGen, targetSessionFile)),
 								selfEdits: this.host.planState.selfEditCount,
 								planMarkdown: renderPlanMarkdownSection(snap.plan),
 								outcome: {
@@ -2579,13 +2605,13 @@ export class TaskController {
 									...(outcome === "cancelled" ? { error: "cancelled" } : {}),
 								},
 							});
-							const tmp = `${reportPath}.${process.pid}.tmp`;
+							const tmp = `${closeWritePath}.${process.pid}.tmp`;
 							writeFileSync(tmp, body, "utf8");
-							renameSync(tmp, reportPath);
+							renameSync(tmp, closeWritePath);
 						} catch {
 							// A failed report persist does not block finish; the failure path (report path occupied by a directory / rename failure) must clean up the half-written tmp,
-							// otherwise an ownerless *.tmp stays in reports/ until a retry succeeds.
-							cleanupReportTmp(reportPath);
+							// otherwise an ownerless *.tmp stays in deliverables/ until a retry succeeds.
+							cleanupReportTmp(closeWritePath);
 						}
 					}
 					if (target !== "boss" && outcome === "done" && (snap.metricStatus !== "done" || hasUnsettledBucket)) {
@@ -2753,6 +2779,14 @@ export class TaskController {
 								: finalRec.assignerLabel || assigner;
 				const worktreeBranch = finalRec.worktreeBranch ?? wt?.branch;
 				const summaryText = options.summary?.trim() || finalRec.lastReportText?.trim() || undefined;
+				const settledReportPath =
+					outcome === "done" &&
+					finalRec.reportedDone === true &&
+					finalRec.deliverablePath &&
+					finalRec.reportPath === finalRec.deliverablePath &&
+					existsSync(finalRec.deliverablePath)
+						? finalRec.deliverablePath
+						: fallbackCloseReportPath;
 				appendTaskHistory(this.host.paths, {
 					version: 1,
 					taskId: cleanId,
@@ -2772,9 +2806,10 @@ export class TaskController {
 					closedBy: actor,
 					closedByLabel: actorLabel,
 					...(worktreeBranch ? { worktreeBranch } : {}),
-					...(reportPath ? { reportPath } : {}),
+					...(settledReportPath ? { reportPath: settledReportPath } : {}),
 					...(finalRec.deliverableVersion !== undefined ? { deliverableVersion: finalRec.deliverableVersion } : {}),
 					...(finalRec.deliverablePath ? { deliverablePath: finalRec.deliverablePath } : {}),
+					...(finalRec.plan ? { plan: finalRec.plan } : {}),
 					...(summaryText ? { summary: summaryText } : {}),
 				}, {
 					// Warnings must be forwarded to the UI through the host: console.warn inside the process only reaches the rack's stderr tail and is invisible to the user.
@@ -2787,6 +2822,15 @@ export class TaskController {
 
 		if (!this.host.closing && outcome === "done" && finalReply.trim()) {
 			try {
+				const factReportTarget =
+					finalRec.reportedDone === true &&
+					finalRec.deliverablePath &&
+					finalRec.reportPath === finalRec.deliverablePath &&
+					existsSync(finalRec.deliverablePath)
+						? finalRec.deliverablePath
+						: fallbackCloseReportPath;
+				const relFactReport =
+					relative(this.host.paths.projectRoot, factReportTarget) || basename(factReportTarget);
 				recordFact(
 					this.host.paths,
 					buildSharedFact({
@@ -2795,7 +2839,7 @@ export class TaskController {
 						codename,
 						taskText: finalRec.text ?? pendingJob?.text ?? "",
 						reply: finalReply,
-						reportFileName: basename(reportPath),
+						reportFileName: relFactReport,
 						worktreeBranch: finalRec.worktreeBranch,
 					}),
 				);
@@ -3507,7 +3551,13 @@ export class TaskController {
 		}
 		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 		const targetMember = this.host.team.members[target];
-		const reportPath = reportFile(this.host.paths, taskId, target, targetMember?.generation ?? 1);
+		const reportPath = reportFile(
+			this.host.paths,
+			taskId,
+			target,
+			targetMember?.generation ?? 1,
+			targetMember?.sessionFile,
+		);
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
 			throw new Error(`Task ${taskId} already exists`);
 		}
@@ -3853,7 +3903,15 @@ export class TaskController {
 			// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
 			// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
 			// A disk failure here must not fake success, nor merge n errors into one count.
-			const resumeReportPath = this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, task.target, task.generation);
+			const resumeReportPath =
+				this.host.assignedTasks.get(taskId)?.reportPath ??
+				reportFile(
+					this.host.paths,
+					taskId,
+					task.target,
+					task.generation,
+					this.host.team.members[task.target]?.sessionFile,
+				);
 			if (this.resumeOne(taskId, resumingPending, resumeReportPath)) resumed += 1;
 		}
 		for (const { target, generation } of backfillTargets.values()) {
@@ -3944,7 +4002,16 @@ export class TaskController {
 			if (this.host.options.sessionId && run.sessionId && run.sessionId !== this.host.options.sessionId) return false;
 			const startedAt = run.started?.at;
 			if (startedAt === undefined) return false;
-			const snap = reportSnapshot(rec.reportPath ?? reportFile(this.host.paths, rec.taskId, rec.target, rec.generation));
+			const snap = reportSnapshot(
+				rec.reportPath ??
+					reportFile(
+						this.host.paths,
+						rec.taskId,
+						rec.target,
+						rec.generation,
+						this.host.team.members[rec.target]?.sessionFile,
+					),
+			);
 			return snap !== undefined && snap.mtimeMs > startedAt;
 		};
 		// Scan the candidate reports first in the same way: with no matching row, no lock is taken and no ledger is written.
@@ -3963,8 +4030,20 @@ export class TaskController {
 					if (!isReconcilable(rec)) continue;
 					const run = rec.run!;
 					if (run.reworkPrompt || run.reworkWorktree || run.priorReportKey) {
+						const recReportPath =
+							rec.reportPath ??
+							reportFile(
+								this.host.paths,
+								rec.taskId,
+								rec.target,
+								rec.generation,
+								this.host.team.members[rec.target]?.sessionFile,
+							);
 						if (!isTaskReportSettled(this.host.paths, {
 							taskId: rec.taskId,
+							target: rec.target,
+							generation: rec.generation,
+							reportPath: recReportPath,
 							...(run.reworkPrompt ? { reworkPrompt: run.reworkPrompt } : {}),
 							...(run.reworkWorktree ? { reworkWorktree: run.reworkWorktree } : {}),
 							...(run.priorReportKey ? { priorReportKey: run.priorReportKey } : {}),
@@ -4056,7 +4135,16 @@ export class TaskController {
 							reworkWorktree: rec.run.reworkWorktree,
 							priorReportKey: rec.run.priorReportKey,
 						};
-						if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
+						const stReportPath =
+							rec.reportPath ??
+							reportFile(
+								this.host.paths,
+								rec.taskId,
+								rec.target,
+								rec.generation,
+								this.host.team.members[rec.target]?.sessionFile,
+							);
+						if (!isTaskReportSettled(this.host.paths, { ...st, reportPath: stReportPath })) activeRuns.push(st);
 					}
 					verify(activeRuns);
 					const assigner = pending.assigner ?? "boss";
@@ -4080,7 +4168,13 @@ export class TaskController {
 							...(assignerMember?.generation !== undefined ? { assignerGeneration: assignerMember.generation } : {}),
 							text: pending.text,
 							state: "active",
-							reportPath: reportFile(this.host.paths, taskId, pending.target, pending.generation),
+							reportPath: reportFile(
+								this.host.paths,
+								taskId,
+								pending.target,
+								pending.generation,
+								this.host.team.members[pending.target]?.sessionFile,
+							),
 							createdAt: Date.now(),
 							generation: pending.generation,
 							run: toRunSnapshot(pending, sessionId),
@@ -4539,7 +4633,9 @@ export class TaskController {
 		if (!assigned || assigned.reportedDone !== true) return;
 		if (this.host.closing) return;
 		const ownStarted = pending.started?.at;
-		const tmp = `${reportPath}.${process.pid}.tmp`;
+		const memberSessionFile = this.host.team.members[target]?.sessionFile;
+		const fallbackReportPath = reportFile(this.host.paths, taskId, target, pending.generation, memberSessionFile);
+		let activeTmp = `${fallbackReportPath}.${process.pid}.tmp`;
 		const metricGen = pending.generation ?? this.host.team.members[target]?.generation ?? 1;
 		const hasTrackedBucket = this.host.usageTracker.hasUnsettledBucket(target, metricGen, taskId);
 		const peekedMetric = hasTrackedBucket
@@ -4578,26 +4674,41 @@ export class TaskController {
 					delivery: deliveryText || undefined,
 					startedAt,
 					finishedAt: Date.now(),
-					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation),
+					sessionFile:
+						this.host.pool.sessionOf(target) ??
+						sessionFile(this.host.paths, target, pending.generation, memberSessionFile),
 					selfEdits: this.host.planState.selfEditCount,
 					// Never reuse this round's failure text: an abort's `outcome` is `cancelled`, which is a run state, not delivery content.
 					outcome: { status: "done", text: "" },
 					cleanupWarning,
 				});
 				// Atomically publish the report inside the lock first, then advance `pending_review` and clear `run`:
-				// if an immutable versioned deliverable was already persisted by `deliver`, keep it untouched.
-				if (rec.deliverablePath && existsSync(rec.deliverablePath)) {
+				// if an immutable versioned deliverable was already persisted for THIS round (`reportPath === deliverablePath`), keep it untouched.
+				const hasCurrentDeliverable = Boolean(
+					rec.deliverablePath &&
+						rec.reportPath === rec.deliverablePath &&
+						existsSync(rec.deliverablePath),
+				);
+				const targetReportPath = hasCurrentDeliverable
+					? rec.deliverablePath!
+					: rec.reportPath && rec.reportPath !== rec.deliverablePath
+						? rec.reportPath
+						: reportPath !== rec.deliverablePath
+							? reportPath
+							: fallbackReportPath;
+				activeTmp = `${targetReportPath}.${process.pid}.tmp`;
+				if (hasCurrentDeliverable) {
 					published = true;
 				} else {
 					try {
-						if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
-						mkdirSync(dirname(reportPath), { recursive: true });
-						writeFileSync(tmp, body, "utf8");
-						renameSync(tmp, reportPath);
+						if (existsSync(targetReportPath) && statSync(targetReportPath).isDirectory()) return undefined;
+						mkdirSync(dirname(targetReportPath), { recursive: true });
+						writeFileSync(activeTmp, body, "utf8");
+						renameSync(activeTmp, targetReportPath);
 						published = true;
 					} catch {
 						try {
-							unlinkSync(tmp);
+							unlinkSync(activeTmp);
 						} catch {}
 						return undefined;
 					}
@@ -4686,6 +4797,18 @@ export class TaskController {
 					const closed = autoClosedSnapshot;
 					if (closed) {
 						const finishedAt = Date.now();
+						const closedHasDeliverable = Boolean(
+							closed.deliverablePath &&
+								closed.reportPath === closed.deliverablePath &&
+								existsSync(closed.deliverablePath),
+						);
+						const closedReportPath = closedHasDeliverable
+							? closed.deliverablePath!
+							: closed.reportPath && closed.reportPath !== closed.deliverablePath
+								? closed.reportPath
+								: reportPath !== closed.deliverablePath
+									? reportPath
+									: fallbackReportPath;
 						try {
 							appendTaskHistory(this.host.paths, {
 								version: 1,
@@ -4705,10 +4828,11 @@ export class TaskController {
 								durationMs: Math.max(0, finishedAt - closed.createdAt),
 								closedBy: target,
 								closedByLabel: this.host.codenameOf(target),
-								reportPath: closed.deliverablePath ?? reportPath,
+								reportPath: closedReportPath,
 								...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
 								...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
-								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closed.deliverablePath ?? reportPath)),
+								...(closed.plan ? { plan: closed.plan } : {}),
+								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closedReportPath)),
 							});
 						} catch {
 							// Best-effort history append.
@@ -4719,7 +4843,7 @@ export class TaskController {
 		);
 		if (!mutation.applied) {
 			try {
-				unlinkSync(tmp);
+				unlinkSync(activeTmp);
 			} catch {
 				// A failed cleanup of unpublished staged files does not affect recovery semantics.
 			}
@@ -4806,6 +4930,14 @@ export class TaskController {
 		// which is the other half of "task recovery snapshot lost".
 		if (this.host.pending.get(taskId) === pending) this.host.pending.delete(taskId);
 		const finishedAt = Date.now();
+		const memberSessionFile = this.host.team.members[target]?.sessionFile;
+		const fallbackRoundReportPath = reportFile(
+			this.host.paths,
+			taskId,
+			target,
+			pending.generation,
+			memberSessionFile,
+		);
 		// Pure function: it only computes "what this ticket should become" and touches no external state; the result is usable only after the callback really applied it to the trusted on-disk state.
 		// metricStatus is written in that same tasks.json write, no longer re-locking after the fact to write it back (eliminating the crash double-count window).
 		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
@@ -4822,7 +4954,10 @@ export class TaskController {
 			// Explorer tickets close themselves on delivery: a clean round, or a round whose `report(done)` was already registered
 			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
 			if (rec && input.memberRole === "explorer" && (!error || reported)) {
-				if (!reported && reply.trim()) rec.lastReportText = reply;
+				if (!reported) {
+					if (reply.trim()) rec.lastReportText = reply;
+					rec.reportPath = fallbackRoundReportPath;
+				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				const closedSnapshot = { ...rec };
@@ -4831,7 +4966,10 @@ export class TaskController {
 				return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, refused: undefined };
 			}
 			if (rec && !error) {
-				if (!reported && reply.trim()) rec.lastReportText = reply;
+				if (!reported) {
+					if (reply.trim()) rec.lastReportText = reply;
+					rec.reportPath = fallbackRoundReportPath;
+				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				rec.state = "pending_review";
@@ -4843,10 +4981,12 @@ export class TaskController {
 				// would exclude exactly the ticket whose placeholder is this failed one, and it could never advance to pending_review.
 				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
 				// The failure body is also written into the ledger (tasks.json) permanently: the upstream reason may carry an unredacted headline, so redact it again idempotently.
-				if (!reported)
+				if (!reported) {
 					rec.lastReportText = timeoutDetail
 						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
 						: `Failed: ${redactCommandSecrets(error)}`;
+					rec.reportPath = fallbackRoundReportPath;
+				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				markDirty();
@@ -4864,6 +5004,23 @@ export class TaskController {
 				if (this.host.closing || res.refused !== undefined || !res.record) return;
 				// An auto-closed explorer ticket whose `report(done)` was registered is archived as delivered even when the closing turn failed afterwards.
 				const archivedAsDelivered = res.autoClosed && res.reported;
+				const hasCurrentDeliverable = Boolean(
+					res.reported &&
+						res.record.deliverablePath &&
+						res.record.reportPath === res.record.deliverablePath &&
+						existsSync(res.record.deliverablePath),
+				);
+				const nonDeliverableRoundPath =
+					res.record.reportPath && res.record.reportPath !== res.record.deliverablePath
+						? res.record.reportPath
+						: reportPath !== res.record.deliverablePath
+							? reportPath
+							: fallbackRoundReportPath;
+				const writeReportPath = hasCurrentDeliverable
+					? res.record.deliverablePath!
+					: res.reported
+						? nonDeliverableRoundPath
+						: fallbackRoundReportPath;
 				const body = renderReport({
 					taskId,
 					member: target,
@@ -4874,23 +5031,26 @@ export class TaskController {
 					error: archivedAsDelivered ? undefined : error,
 					startedAt,
 					finishedAt,
-					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation),
+					sessionFile:
+						this.host.pool.sessionOf(target) ??
+						sessionFile(this.host.paths, target, pending.generation, memberSessionFile),
 					selfEdits: this.host.planState.selfEditCount,
+					planMarkdown: res.autoClosed ? renderPlanMarkdownSection(res.record.plan) : undefined,
 					outcome: archivedAsDelivered
 						? { status: "done", text: res.text }
 						: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
 					cleanupWarning,
 				});
-				if (!(res.record.deliverablePath && existsSync(res.record.deliverablePath))) {
+				if (!hasCurrentDeliverable) {
 					try {
-						mkdirSync(dirname(reportPath), { recursive: true });
-						const tmp = `${reportPath}.${process.pid}.tmp`;
+						mkdirSync(dirname(writeReportPath), { recursive: true });
+						const tmp = `${writeReportPath}.${process.pid}.tmp`;
 						writeFileSync(tmp, body, "utf8");
-						renameSync(tmp, reportPath);
+						renameSync(tmp, writeReportPath);
 					} catch (err) {
 						reportError = (err as Error).message;
 						// A failed publish (report path taken by a directory / rename failure) likewise must not leave *.tmp debris behind.
-						cleanupReportTmp(reportPath);
+						cleanupReportTmp(writeReportPath);
 					}
 				}
 				try {
@@ -4943,10 +5103,23 @@ export class TaskController {
 							durationMs: Math.max(0, finishedAt - res.record.createdAt),
 							closedBy: target,
 							closedByLabel: this.host.codenameOf(target),
-							reportPath: res.record.deliverablePath ?? reportPath,
+							reportPath:
+								hasCurrentDeliverable
+									? res.record.deliverablePath!
+									: fallbackRoundReportPath,
 							...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
 							...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
-							summary: summarizeReceipt(res.text, undefined, taskId, basename(res.record.deliverablePath ?? reportPath)),
+							...(res.record.plan ? { plan: res.record.plan } : {}),
+							summary: summarizeReceipt(
+								res.text,
+								undefined,
+								taskId,
+								basename(
+									hasCurrentDeliverable
+										? res.record.deliverablePath!
+										: fallbackRoundReportPath,
+								),
+							),
 						});
 					} catch {
 						// Best-effort history append.
@@ -4960,7 +5133,7 @@ export class TaskController {
 			// only one explicit warning is left, awaiting the dispatcher's retry. Never fall back to the row in this process's memory: that would conjure up a fake
 			// "report received / awaiting review" while nothing at all changed on disk (data from a stale process never counts).
 			this.host.onWarning(
-				`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation)}).`,
+				`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation, memberSessionFile)}).`,
 			);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
@@ -4995,7 +5168,22 @@ export class TaskController {
 		}
 		this.host.onChange();
 
-		const summary = summarizeReceipt(reply, error, taskId, basename(reportPath), undefined, timeoutDetail);
+		const hasSettledDeliverable = Boolean(
+			alreadyReportedDone &&
+				assigned?.deliverablePath &&
+				assigned.reportPath === assigned.deliverablePath &&
+				existsSync(assigned.deliverablePath),
+		);
+		const effectiveReportPath = hasSettledDeliverable
+			? assigned!.deliverablePath!
+			: alreadyReportedDone
+				? assigned?.reportPath && assigned.reportPath !== assigned.deliverablePath
+					? assigned.reportPath
+					: reportPath !== assigned?.deliverablePath
+						? reportPath
+						: fallbackRoundReportPath
+				: fallbackRoundReportPath;
+		const summary = summarizeReceipt(reply, error, taskId, basename(effectiveReportPath), undefined, timeoutDetail);
 		const who = this.host.codenameOf(target);
 		if (!this.host.closing && !error && reply.trim()) {
 			try {
@@ -5004,6 +5192,8 @@ export class TaskController {
 					: input.beforeMainTree
 						? diffWorkingTreeSnapshot(this.host.cwd, input.beforeMainTree)
 						: undefined;
+				const relFactReport =
+					relative(this.host.paths.projectRoot, effectiveReportPath) || basename(effectiveReportPath);
 				recordFact(
 					this.host.paths,
 					buildSharedFact({
@@ -5012,7 +5202,7 @@ export class TaskController {
 						codename: who,
 						taskText: text,
 						reply,
-						reportFileName: basename(reportPath),
+						reportFileName: relFactReport,
 						worktreeBranch: record?.branch,
 						touchedFiles,
 					}),
@@ -5022,7 +5212,7 @@ export class TaskController {
 				// A failed shared-fact write does not block receipt delivery.
 			}
 		}
-		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(reportPath)}` : "";
+		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(effectiveReportPath)}` : "";
 		const routeNote = route === "boss" ? "" : `, receipt goes to you ${this.host.codenameOf(route)}: summarize and report to boss`;
 		const autoClosedTag = autoClosed ? " · investigation complete · auto-closed" : "";
 		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote}${autoClosedTag})`;
@@ -5075,7 +5265,15 @@ export class TaskController {
 				if (this.host.pending.get(otherId) === otherPending) this.host.pending.delete(otherId);
 				continue;
 			}
-			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId, otherPending.target, otherPending.generation);
+			const otherReportPath =
+				otherAssigned?.reportPath ??
+				reportFile(
+					this.host.paths,
+					otherId,
+					otherPending.target,
+					otherPending.generation,
+					this.host.team.members[otherPending.target]?.sessionFile,
+				);
 			try {
 				// Same rule as `recoverQuiesced`: this survivor was only read from memory, and the ticket may have been settled by another front-end while
 				// the aborted shared turn was winding down, so a re-enqueue must never rebuild its row (this call is synchronous, so a `RowVanished`

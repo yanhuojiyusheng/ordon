@@ -1,14 +1,17 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDeliverablesDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { ROLE_TOOLS, type RackEvent } from "../../src/rack/rack-protocol.ts";
+import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import { createMemberTools } from "../../src/tools/member/index.ts";
 import { createReportTool } from "../../src/tools/member/report.ts";
+import { readFacts } from "../../src/workflow/facts.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readReportDigest } from "../../src/workflow/suspend.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 
@@ -297,6 +300,238 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 		expect(expHist?.deliverableVersion).toBe(1);
 		expect(expHist?.deliverablePath).toBe(expV1Path);
 		expect(expTask.taskId).toBeTruthy();
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("deliver edge invariants: archives plan, records project-relative fact path, handles pre-deliver rework without ghost supersedes, isolates rework failure reports, and attributes trace triggers", async () => {
+	// 1) trace-extract recognizes `[deliver v<N> from <codename>]` as a report trigger
+	expect(
+		classifyTriggerFromMessages([
+			{
+				role: "user",
+				content: "[deliver v2 from Lin] (task t-1) (submitted for acceptance to boss)\n## Summary\n\nDone.",
+			},
+		]),
+	).toEqual({ kind: "report", from: "Lin" });
+
+	// 2) Pre-deliver rework (`reworkCount: 1`, `deliverableVersion: undefined`) requires reworkResponse yet emits v1 (no skipped v1)
+	const emitted: RackEvent[] = [];
+	const preReworkTool = createDeliverTool(
+		1,
+		"worker",
+		(ev) => {
+			emitted.push(ev);
+			return true;
+		},
+		() => [{ taskId: "t-pre", state: "active", reworkCount: 1 }],
+	);
+	const rejectedNoRework = await preReworkTool.execute("p1", { summary: "First real delivery" }, undefined, undefined, TOOL_CTX);
+	expect(rejectedNoRework.details).toEqual({ status: "error", ok: false });
+	expect(toolText(rejectedNoRework)).toContain("reworkResponse");
+
+	const acceptedPreV1 = await preReworkTool.execute(
+		"p2",
+		{ summary: "First real delivery", reworkResponse: "Fixed the timeout cause from round 1." },
+		undefined,
+		undefined,
+		TOOL_CTX,
+	);
+	expect(acceptedPreV1.details).toMatchObject({ status: "delivered", taskId: "t-pre", version: 1 });
+
+	// 3) Full runtime checks: plan archival, project-relative fact path, suspension digest, rework fallback isolation, and write failure resilience
+	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-edges-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Lin", role: "worker", department: "" },
+		{ name: "w2", codename: "Mei", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossReceipts: string[] = [];
+	const warnings: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-edges",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossReceipts.push(text);
+		},
+		onWarning: (msg) => {
+			warnings.push(msg);
+		},
+	});
+	let nextRunOutcome: { status: "done" | "failed"; text: string; error?: string } = { status: "done", text: "ok" };
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = async () => nextRunOutcome;
+
+	try {
+		rt.start();
+		const t1 = await rt.createTask("w1", "Build feature A");
+		await rt.settlePending(3000);
+
+		// Attach a plan to t1 before delivering
+		const planRes = rt.updatePlan("w1", {
+			taskId: t1.taskId,
+			steps: [
+				{ title: "Inspect module", status: "done" },
+				{ title: "Verify edge cases", status: "done" },
+			],
+		});
+		expect(planRes.ok).toBe(true);
+
+		const w1 = loadTeam(paths).members.w1!;
+		const delivery = (rt as unknown as { delivery: { deliverDeliverable: (m: typeof w1, e: RackEvent) => void } }).delivery;
+		delivery.deliverDeliverable(w1, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t1.taskId,
+			fields: {
+				summary: "Feature A implemented.",
+				verification: "SECRET_TOKEN=topSecret999 pnpm unit",
+			},
+			body: "## Summary\n\nFeature A implemented.\n\n## Verification\n\nSECRET_TOKEN=topSecret999 pnpm unit",
+			expectedVersion: 1,
+		});
+
+		const v1Path = memberDeliverableFile(paths, "w1", t1.taskId, 1, 1);
+		const v1Content = readFileSync(v1Path, "utf8");
+		// Plan archived inside .v1.md AND secret redacted on disk & in ledger
+		expect(v1Content).toContain("## Plan");
+		expect(v1Content).toContain("Inspect module");
+		expect(v1Content).not.toContain("topSecret999");
+		expect(v1Content).toContain("SECRET_TOKEN=[REDACTED]");
+		expect(readTaskLedger(paths).get(t1.taskId)?.lastReportText).not.toContain("topSecret999");
+
+		// Suspension digest understands `# Deliverable:` markdown
+		expect(readReportDigest(v1Path)).toEqual({
+			status: "done",
+			result: "Feature A implemented.",
+		});
+
+		// Round-2 rework that FAILS without calling deliver: must NOT touch v1.md, and must write failure report to `<taskId>.md`
+		bossReceipts.length = 0;
+		nextRunOutcome = { status: "failed", text: "", error: "compiler crashed in round 2" };
+		const rw = await rt.reworkTask("boss", t1.taskId, "Handle malformed input");
+		expect(rw.ok).toBe(true);
+		await rt.settlePending(3000);
+
+		const fallbackMd = reportFile(paths, t1.taskId, "w1", 1);
+		expect(readFileSync(v1Path, "utf8")).toBe(v1Content);
+		expect(existsSync(fallbackMd)).toBe(true);
+		expect(readFileSync(fallbackMd, "utf8")).toContain("compiler crashed in round 2");
+		const failReceipt = bossReceipts.at(-1) ?? "";
+		expect(failReceipt).toContain(`report ${t1.taskId}.md`);
+		expect(failReceipt).not.toContain(`${t1.taskId}.v1.md`);
+
+		// Deliver v2 cleanly, then finish_task: archives plan to task-history.jsonl and stores project-relative path in facts.json
+		delivery.deliverDeliverable(w1, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t1.taskId,
+			fields: {
+				summary: "Feature A rework complete.",
+				reworkResponse: "Handled malformed input and added guard.",
+			},
+			body: "## Summary\n\nFeature A rework complete.\n\n## Rework Response\n\nHandled malformed input and added guard.",
+			expectedVersion: 2,
+		});
+		const v2Path = memberDeliverableFile(paths, "w1", t1.taskId, 2, 1);
+		expect(readFileSync(v2Path, "utf8")).toContain("supersedes v1:");
+
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done" });
+		expect(fin.ok).toBe(true);
+		const hist = readTaskHistory(paths).find((h) => h.taskId === t1.taskId);
+		expect(hist?.plan?.steps).toHaveLength(2);
+		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
+		expect(fact?.report).toBe(`.pi/steward/teams/default/members/w1/deliverables/${t1.taskId}.v2.md`);
+
+		// Write-failure resilience: if deliverables directory is blocked by a plain file, ledger does not record a dangling deliverablePath
+		const t2 = await rt.createTask("w2", "Test write failure fallback");
+		await rt.settlePending(3000);
+		const w2DelDir = memberDeliverablesDir(paths, "w2", 1);
+		rmSync(w2DelDir, { recursive: true, force: true });
+		mkdirSync(join(paths.members, "w2"), { recursive: true });
+		writeFileSync(w2DelDir, "blocker-file", "utf8");
+
+		const w2 = loadTeam(paths).members.w2!;
+		delivery.deliverDeliverable(w2, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t2.taskId,
+			fields: { summary: "Fallback inline payload." },
+			body: "## Summary\n\nFallback inline payload.",
+			expectedVersion: 1,
+		});
+		const t2Ledger = readTaskLedger(paths).get(t2.taskId);
+		expect(t2Ledger?.deliverablePath).toBeUndefined();
+		expect(warnings.some((w) => w.includes("could not be persisted"))).toBe(true);
+		expect(bossReceipts.at(-1)).toContain("Fallback inline payload.");
+
+		// Rework v2 (>1000 chars) write-failure after v1 succeeded: must NOT reuse v1 receipt/file, must inline full v2 + note, and finish_task must persist v2 to `<taskId>.md`
+		nextRunOutcome = { status: "done", text: "ok" };
+		const t3 = await rt.createTask("w1", "Test rework v2 write-failure fallback");
+		await rt.settlePending(3000);
+		delivery.deliverDeliverable(w1, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t3.taskId,
+			fields: { summary: "Initial v1 payload." },
+			body: "## Summary\n\nInitial v1 payload.",
+			expectedVersion: 1,
+		});
+		const t3V1Path = memberDeliverableFile(paths, "w1", t3.taskId, 1, 1);
+		const t3V1Bytes = readFileSync(t3V1Path, "utf8");
+		expect(t3V1Bytes).toContain("Initial v1 payload.");
+
+		const rw3 = await rt.reworkTask("boss", t3.taskId, "Expand changes section beyond 1000 chars");
+		expect(rw3.ok).toBe(true);
+		await rt.settlePending(3000);
+
+		// Occupy `<taskId>.v2.md` with a directory so atomic rename of v2 fails while `deliverables/` itself stays writable for `<taskId>.md`
+		const t3V2BlockedPath = memberDeliverableFile(paths, "w1", t3.taskId, 2, 1);
+		mkdirSync(t3V2BlockedPath, { recursive: true });
+		const longV2Changes = "z".repeat(1_300);
+		const longV2Body = `## Summary\n\nUpdated v2 payload.\n\n## Rework Response\n\nExpanded changes section.\n\n## Changes\n\n${longV2Changes}`;
+		bossReceipts.length = 0;
+		delivery.deliverDeliverable(w1, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t3.taskId,
+			fields: {
+				summary: "Updated v2 payload.",
+				reworkResponse: "Expanded changes section.",
+				changes: longV2Changes,
+			},
+			body: longV2Body,
+			expectedVersion: 2,
+		});
+
+		const v2FailReceipt = bossReceipts.at(-1) ?? "";
+		expect(v2FailReceipt).toContain("[deliver v2 from Lin]");
+		expect(v2FailReceipt).not.toContain("[deliver v1 from Lin]");
+		expect(v2FailReceipt).not.toContain(`${t3.taskId}.v1.md`);
+		expect(v2FailReceipt).toContain(longV2Changes);
+		expect(v2FailReceipt).toContain("Deliverable file could not be persisted");
+
+		const t3FallbackMd = reportFile(paths, t3.taskId, "w1", 1);
+		const t3AfterV2Fail = readTaskLedger(paths).get(t3.taskId);
+		expect(t3AfterV2Fail?.deliverableVersion).toBe(1);
+		expect(t3AfterV2Fail?.deliverablePath).toBe(t3V1Path);
+		expect(t3AfterV2Fail?.reportPath).toBe(t3FallbackMd);
+
+		const fin3 = await rt.finishTask("boss", t3.taskId, { outcome: "done" });
+		expect(fin3.ok).toBe(true);
+		expect(readFileSync(t3V1Path, "utf8")).toBe(t3V1Bytes);
+		expect(existsSync(t3FallbackMd)).toBe(true);
+		expect(readFileSync(t3FallbackMd, "utf8")).toContain(longV2Changes);
+		const hist3 = readTaskHistory(paths).find((h) => h.taskId === t3.taskId);
+		expect(hist3?.reportPath).toBe(t3FallbackMd);
 	} finally {
 		await rt.stopAndWait();
 	}

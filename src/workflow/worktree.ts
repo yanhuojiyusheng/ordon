@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
+	memberDir,
 	memberDirName,
 	normalizeTeamName,
 	STEWARD_DIR,
@@ -465,7 +466,7 @@ export function worktreePath(
 	root: string,
 	taskId: string,
 	teamName: string = DEFAULT_TEAM,
-	options: { kind?: "task" | "department"; owner?: string; ownerGeneration?: number } = {},
+	options: { kind?: "task" | "department"; owner?: string; ownerGeneration?: number; ownerSessionFile?: string } = {},
 ): string {
 	const state = stewardRoot(root, teamName);
 	const taskSlug = slug(taskId);
@@ -473,7 +474,13 @@ export function worktreePath(
 		return join(state, "departments", taskSlug, "worktree");
 	}
 	if (options.owner) {
-		return join(state, "members", memberDirName(options.owner, options.ownerGeneration ?? 1), "worktrees", taskSlug);
+		const dir = memberDir(
+			{ root: state, members: join(state, "members") },
+			options.owner,
+			options.ownerGeneration ?? 1,
+			options.ownerSessionFile,
+		);
+		return join(dir, "worktrees", taskSlug);
 	}
 	return join(state, "worktrees", taskSlug);
 }
@@ -1682,6 +1689,7 @@ export function createWorktree(input: {
 	allowDirty?: boolean;
 	owner?: string;
 	ownerGeneration?: number;
+	ownerSessionFile?: string;
 	department?: string;
 	assigner?: string;
 	/** Worktree type (`"department"` for a department main-branch worktree, `"task"` by default). */
@@ -1705,6 +1713,7 @@ export function createWorktree(input: {
 		kind: input.kind,
 		owner: input.owner,
 		ownerGeneration: input.ownerGeneration,
+		ownerSessionFile: input.ownerSessionFile,
 	});
 	const branch = worktreeBranch(input.taskId, teamName);
 	// `git worktree add` checks out the whole repository and can take arbitrarily long: these git sub-processes (including directory creation) all run outside the lock.

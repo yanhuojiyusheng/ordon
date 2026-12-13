@@ -4,10 +4,10 @@ import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.j
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { normalizeTaskTitle } from "./brief.js";
-import { clipText } from "./report.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 import { readTaskLedger } from "./task-store.js";
 import type { TaskLifecycleState } from "./inject.js";
-import type { TaskPlanSnapshot } from "./task-plan.js";
+import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 
 const MAX_TASK_HISTORY = 500;
 const COMPACT_THRESHOLD_LINES = 600;
@@ -46,6 +46,7 @@ export interface TaskHistoryRecord {
 	reportPath?: string;
 	deliverableVersion?: number;
 	deliverablePath?: string;
+	plan?: TaskPlanSnapshot;
 	summary?: string;
 }
 
@@ -212,6 +213,7 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				? { deliverableVersion: Math.floor(raw.deliverableVersion) }
 				: {}),
 			...(typeof raw.deliverablePath === "string" && raw.deliverablePath ? { deliverablePath: raw.deliverablePath } : {}),
+			...(normalizeStoredPlan(raw.plan) ? { plan: normalizeStoredPlan(raw.plan) } : {}),
 			...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
 		};
 	} catch {
@@ -271,10 +273,22 @@ export function appendTaskHistory(
 	record: TaskHistoryRecord,
 	options: AppendTaskHistoryOptions = {},
 ): void {
-	const summary = record.summary ? clipHistory(record.summary, MAX_SUMMARY_TEXT) : undefined;
-	const normTitle = normalizeTaskTitle(record.title);
+	const summary = record.summary ? clipHistory(redactCommandSecrets(record.summary), MAX_SUMMARY_TEXT) : undefined;
+	const normTitle = normalizeTaskTitle(record.title ? redactCommandSecrets(record.title) : undefined);
 	const parentTaskId = record.parentTaskId?.trim() || undefined;
 	const rootTaskId = record.rootTaskId?.trim() || undefined;
+	const rawNormPlan = normalizeStoredPlan(record.plan);
+	const normPlan: TaskPlanSnapshot | undefined = rawNormPlan
+		? {
+				...(rawNormPlan.note ? { note: redactCommandSecrets(rawNormPlan.note) } : {}),
+				steps: rawNormPlan.steps.map((step) => ({
+					title: redactCommandSecrets(step.title),
+					status: step.status,
+				})),
+				updatedAt: rawNormPlan.updatedAt,
+				revision: rawNormPlan.revision,
+			}
+		: undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
 		taskId: record.taskId,
@@ -286,7 +300,7 @@ export function appendTaskHistory(
 		...(normTitle ? { title: normTitle } : {}),
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),
-		text: clipHistory(record.text, MAX_TASK_TEXT),
+		text: clipHistory(redactCommandSecrets(record.text), MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
 		finishedAt: record.finishedAt,
@@ -299,6 +313,7 @@ export function appendTaskHistory(
 			? { deliverableVersion: Math.floor(record.deliverableVersion) }
 			: {}),
 		...(record.deliverablePath ? { deliverablePath: record.deliverablePath } : {}),
+		...(normPlan ? { plan: normPlan } : {}),
 		...(summary ? { summary } : {}),
 	};
 

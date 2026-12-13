@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
-import { clipText } from "./report.ts";
+import { clipText, redactCommandSecrets } from "./report.ts";
 
 /** Hard character cap on the rendered Markdown body of a deliverable (excluding framework metadata header). */
 export const DELIVERABLE_MAX_CHARS = 8_000;
@@ -24,7 +24,7 @@ function hasVisibleContent(text: string | undefined): boolean {
 
 function cleanOptionalField(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
+	const trimmed = redactCommandSecrets(value.trim());
 	return hasVisibleContent(trimmed) ? trimmed : undefined;
 }
 
@@ -51,6 +51,7 @@ export interface DeliverableMeta {
 	authorRole: string;
 	worktreeBranch?: string;
 	worktreePath?: string;
+	planMarkdown?: string;
 	createdAt?: string;
 }
 
@@ -58,9 +59,9 @@ export type DeliverableValidationResult =
 	| { ok: true; fields: DeliverableFields; body: string; bodyChars: number; inline: boolean }
 	| { ok: false; error: string };
 
-/** Trim and drop blank/invisible optional fields from raw deliverable input. */
+/** Trim, redact M13 secrets, and drop blank/invisible optional fields from raw deliverable input. */
 export function normalizeDeliverableFields(raw: Partial<DeliverableFields>): DeliverableFields {
-	const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
+	const summary = typeof raw.summary === "string" ? redactCommandSecrets(raw.summary.trim()) : "";
 	const problem = cleanOptionalField(raw.problem);
 	const reworkResponse = cleanOptionalField(raw.reworkResponse);
 	const approach = cleanOptionalField(raw.approach);
@@ -82,7 +83,8 @@ export function normalizeDeliverableFields(raw: Partial<DeliverableFields>): Del
  * Render the structured deliverable body in canonical section order.
  * Omitted or blank optional fields are skipped so deliverables stay compact and never contain empty placeholder headings.
  */
-export function renderDeliverableBody(fields: DeliverableFields): string {
+export function renderDeliverableBody(rawFields: DeliverableFields): string {
+	const fields = normalizeDeliverableFields(rawFields);
 	const sections: Array<[string, string | undefined]> = [
 		["Summary", fields.summary],
 		["Rework Response", fields.reworkResponse],
@@ -111,9 +113,10 @@ export function renderDeliverableBody(fields: DeliverableFields): string {
  */
 export function validateDeliverable(
 	raw: Partial<DeliverableFields>,
-	options: { version?: number; maxChars?: number; inlineMaxChars?: number } = {},
+	options: { version?: number; requireReworkResponse?: boolean; maxChars?: number; inlineMaxChars?: number } = {},
 ): DeliverableValidationResult {
 	const version = Math.max(1, Math.floor(options.version ?? 1));
+	const needsReworkResponse = options.requireReworkResponse ?? version >= 2;
 	const maxChars = options.maxChars ?? DELIVERABLE_MAX_CHARS;
 	const inlineMaxChars = options.inlineMaxChars ?? DELIVERABLE_INLINE_MAX_CHARS;
 	const fields = normalizeDeliverableFields(raw);
@@ -124,10 +127,11 @@ export function validateDeliverable(
 			error: "deliver requires a non-empty `summary` (1–3 concise sentences stating the outcome or verdict).",
 		};
 	}
-	if (version >= 2 && !hasVisibleContent(fields.reworkResponse)) {
+	if (needsReworkResponse && !hasVisibleContent(fields.reworkResponse)) {
+		const label = version >= 2 ? `Rework deliverable v${version}` : "Rework deliverable";
 		return {
 			ok: false,
-			error: `Rework deliverable v${version} requires \`reworkResponse\` addressing each item from the previous rework feedback.`,
+			error: `${label} requires \`reworkResponse\` addressing each item from the previous rework feedback.`,
 		};
 	}
 
@@ -151,7 +155,8 @@ export function validateDeliverable(
 /** Render the full on-disk Markdown document (framework metadata header + structured body). */
 export function renderDeliverableDocument(fields: DeliverableFields, meta: DeliverableMeta): string {
 	const version = Math.max(1, Math.floor(meta.version));
-	const taskLine = meta.title ? `${meta.taskId} (${meta.title})` : meta.taskId;
+	const safeTitle = meta.title ? redactCommandSecrets(meta.title) : undefined;
+	const taskLine = safeTitle ? `${meta.taskId} (${safeTitle})` : meta.taskId;
 	const versionLine =
 		meta.previousVersion && meta.previousPath
 			? `v${version} (supersedes v${meta.previousVersion}: ${meta.previousPath})`
@@ -177,8 +182,10 @@ export function renderDeliverableDocument(fields: DeliverableFields, meta: Deliv
 		headerLines.push(`- Worktree / Branch: ${wt}`);
 	}
 	headerLines.push(`- Created: ${meta.createdAt ?? new Date().toISOString()}`);
+	const safePlan = meta.planMarkdown?.trim() ? redactCommandSecrets(meta.planMarkdown.trim()) : "";
+	const planBlock = safePlan ? `\n\n## Plan\n\n${safePlan}` : "";
 	const body = renderDeliverableBody(fields);
-	return `${headerLines.join("\n")}\n\n${body}\n`;
+	return `${headerLines.join("\n")}${planBlock}\n\n${body}\n`;
 }
 
 /** Escape regex metacharacters in a taskId when matching `<taskId>.v<N>.md`. */
@@ -195,12 +202,13 @@ export function listDeliverableVersions(
 	const pattern = new RegExp(`^${escapeRegExp(taskId)}\\.v([1-9]\\d*)\\.md$`);
 	const found: Array<{ version: number; file: string }> = [];
 	try {
-		for (const entry of readdirSync(deliverablesDir)) {
-			const match = pattern.exec(entry);
+		for (const entry of readdirSync(deliverablesDir, { withFileTypes: true })) {
+			if (!entry.isFile()) continue;
+			const match = pattern.exec(entry.name);
 			if (!match?.[1]) continue;
 			const version = Number(match[1]);
 			if (!Number.isSafeInteger(version) || version < 1) continue;
-			found.push({ version, file: join(deliverablesDir, entry) });
+			found.push({ version, file: join(deliverablesDir, entry.name) });
 		}
 	} catch {
 		return [];
@@ -244,15 +252,17 @@ export function formatDeliverableReceiptBody(input: {
 	inlineMaxChars?: number;
 }): { text: string; inline: boolean } {
 	const inlineMaxChars = input.inlineMaxChars ?? DELIVERABLE_INLINE_MAX_CHARS;
-	if (input.body.length <= inlineMaxChars) {
-		return { inline: true, text: input.body };
+	const safeFields = normalizeDeliverableFields(input.fields);
+	const safeBody = redactCommandSecrets(input.body);
+	if (safeBody.length <= inlineMaxChars) {
+		return { inline: true, text: safeBody };
 	}
-	const lines: string[] = [`Summary: ${oneLine(input.fields.summary, RECEIPT_SUMMARY_MAX_CHARS)}`];
-	if (input.fields.verification) {
-		lines.push(`Verification: ${oneLine(input.fields.verification, RECEIPT_LINE_MAX_CHARS)}`);
+	const lines: string[] = [`Summary: ${oneLine(safeFields.summary, RECEIPT_SUMMARY_MAX_CHARS)}`];
+	if (safeFields.verification) {
+		lines.push(`Verification: ${oneLine(safeFields.verification, RECEIPT_LINE_MAX_CHARS)}`);
 	}
-	if (input.version >= 2 && input.fields.reworkResponse) {
-		lines.push(`Rework response: ${oneLine(input.fields.reworkResponse, RECEIPT_LINE_MAX_CHARS)}`);
+	if ((input.version >= 2 || Boolean(safeFields.reworkResponse)) && safeFields.reworkResponse) {
+		lines.push(`Rework response: ${oneLine(safeFields.reworkResponse, RECEIPT_LINE_MAX_CHARS)}`);
 	}
 	lines.push(`Deliverable v${input.version}: ${input.displayPath} (read for full details)`);
 	return { inline: false, text: lines.join("\n") };

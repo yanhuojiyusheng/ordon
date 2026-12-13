@@ -177,7 +177,7 @@ it("nested-worktree coordination and manager tools: init/lazy creation of a depa
 			expect(!existsSync(join(l1Wt.path, "ui.txt")) && !existsSync(join(dir, "ui.txt")), "before the level-by-level merge the parent and the root repo stay untouched").toBeTruthy();
 
 			await internals(rt).delivery.handleMemberWorktree({ name: "m2", generation: 1 }, { kind: "worktree", requestId: "r-m2-self", generation: 1, action: "merge", taskId: l2Wt.taskId });
-			expect(replies.at(-1)?.text.includes("Refused:") && replies.at(-1)?.text.includes("report"), `a manager is strictly forbidden to merge into this department's own main branch: ${replies.at(-1)?.text}`).toBeTruthy();
+			expect(replies.at(-1)?.text.includes("Refused:") && replies.at(-1)?.text.includes("deliver"), `a manager is strictly forbidden to merge into this department's own main branch: ${replies.at(-1)?.text}`).toBeTruthy();
 
 			// 5) Research manager m1 merges the front-end group main branch into the research main branch and catches up with the root repo
 			await internals(rt).delivery.handleMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", requestId: "r-m1-merge-l2", generation: 1, action: "merge", taskId: l2Wt.taskId });

@@ -51,12 +51,15 @@ export function projectRootFromStewardRoot(stewardRoot: string | undefined): str
 	return match[1] || "/";
 }
 
-/** Derive the main project root from a worktree working directory (`<root>/.pi/steward/.../worktrees/<id>`). */
+/** Derive the main project root from a worktree working directory (`<root>/.pi/steward/.../{worktrees/<id>,members/<dir>/worktrees/<id>,departments/<deptId>/worktree}`). */
 export function inferWorktreeProjectRoot(cwd: string | undefined): string | undefined {
 	const raw = cwd?.trim();
 	if (!raw) return undefined;
 	const normalized = resolve(raw).replace(/\\/g, "/");
-	const match = /^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/teams\/[^/]+)?\/worktrees\/[^/]+(?:\/|$)/.exec(normalized);
+	const match =
+		/^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/|$)/.exec(
+			normalized,
+		);
 	if (!match) return undefined;
 	return match[1] || "/";
 }

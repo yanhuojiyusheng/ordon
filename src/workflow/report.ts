@@ -465,7 +465,7 @@ export function renderReport(input: {
 		"",
 		input.task,
 		"",
-		...(input.planMarkdown?.trim() ? ["## Plan", "", input.planMarkdown.trim(), ""] : []),
+		...(input.planMarkdown?.trim() ? ["## Plan", "", redactCommandSecrets(input.planMarkdown.trim()), ""] : []),
 		"## Result",
 		"",
 		result,
