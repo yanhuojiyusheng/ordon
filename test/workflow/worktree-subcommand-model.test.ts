@@ -292,7 +292,7 @@ it("worktree: lazily exiting the isolated directory goes through a release-dir f
 			expect(frames.length === 3 && rack.spawnedNames.includes("w1"), "when already in the main directory releaseDir should not release a warm session").toBeTruthy();
 
 		// RackPool.setMemberDir(member, undefined) delegates to rack.releaseDir.
-		const pool = new RackPool({ cwd: dir, rackSize: 4, sessionsDir: stewardPaths(dir).sessions });
+		const pool = new RackPool({ cwd: dir, rackSize: 4, sessionsDir: stewardPaths(dir).members });
 		const r = poolInternals(pool).rackFor("w1");
 		let released = 0;
 		r.releaseDir = async () => { released += 1; };

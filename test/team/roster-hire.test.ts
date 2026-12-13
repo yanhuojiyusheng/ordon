@@ -3,7 +3,6 @@ import type { RackProcess } from "../../src/rack/host.ts";
 import type { StewardPaths } from "../../src/project/paths.ts";
 import type { Department, Member, Team } from "../../src/team/types.ts";
 import * as __load1 from "../../src/project/config.ts";
-import * as __load3 from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import * as __load2 from "../../src/rack/model-spec.ts";
 import * as __load4 from "../../src/rack/rack-protocol.ts";
@@ -418,136 +417,82 @@ it("config merge: an invalid project role value falls back to the upper valid va
 	expect(cleared.roleModels?.reviewer === "provider/reviewer" && cleared.roleThinking?.reviewer === "high", "clearing one role should not affect the others").toBeTruthy();
 });
 
-// ---- session filename uniqueness (ticket t-20261201120839-7f3c8c297501) ----
-// The old flat layout `<name>.<generation>.jsonl` shares one namespace with member names: generation 2 of `a` and generation 1 of member `a.2`
-// are the same string. Read the old file only when ownership is provable; otherwise yield to `sessions/<name>/<generation>.jsonl`,
-// and always keep old files where they are (no migration, no rename, no delete).
-it("session files: with a member `a.2` present, generation 2 of `a` must not read the shared legacy file", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
+// ---- per-member directory & session filename uniqueness ----
+// Generation 1 lives at `members/<name>/session.jsonl`, generation 2+ lives at `members/<name>-g<generation>/session.jsonl`.
+// If a literal member named `<name>-g2` collides with generation 2 of `<name>`, disambiguate to `members/<name>--g2/session.jsonl`
+// so two identities can never share a directory or overwrite each other's history.
+it("session files: with a member `a-g2` present, generation 2 of `a` disambiguates instead of colliding with `members/a-g2/`", async () => {
+	const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns");
-	const legacy = join(paths.sessions, "a.2.jsonl");
+	const gen2Path = join(paths.members, "a-g2", "session.jsonl");
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
-	expect(second!.sessionFile, `with only a and no legacy file on disk generation 2 keeps the flat path, got ${second!.sessionFile}`).toBe(legacy);
-// After generation 2 of `a` has run, that old file is its session (the roster records this path too).
-	writeFileSync(legacy, '{"type":"session","note":"a-gen2"}\n');
-// Now add a legitimate member `a.2`: its natural generation-1 path is exactly that same file.
-	const dotted = hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }])[0];
-	expect(dotted!.sessionFile, `a.2 must not take over a's old-generation file, got ${dotted!.sessionFile}`).not.toBe(legacy);
+	expect(second!.sessionFile, `generation 2 of a uses members/a-g2/session.jsonl, got ${second!.sessionFile}`).toBe(gen2Path);
+	mkdirSync(dirname(gen2Path), { recursive: true });
+	writeFileSync(gen2Path, '{"type":"session","note":"a-gen2"}\n');
+	// Now hire a literal member `a-g2`: it must disambiguate instead of sharing `members/a-g2/session.jsonl`.
+	const literal = hireMembers(team, paths, [{ name: "a-g2", codename: "点甲", role: "worker", department: "" }])[0];
+	expect(literal!.sessionFile, `a-g2 must not take over a's generation-2 file, got ${literal!.sessionFile}`).not.toBe(gen2Path);
 	saveTeam(paths, team);
 	const disk = loadTeam(paths);
-	expect(disk.members["a.2"]!.sessionFile, `after persisting, a.2 must not take over the legacy file either, got ${disk.members["a.2"]!.sessionFile}`).not.toBe(legacy);
-	expect(disk.members.a!.sessionFile, `with the same-name member a.2 present, a must yield, got ${disk.members.a!.sessionFile}`).not.toBe(legacy);
-	expect(disk.members.a!.sessionFile, "two members must not share one session file").not.toBe(disk.members["a.2"]!.sessionFile);
-	expect(disk.members.a!.sessionFile.endsWith(join("a", "2.jsonl")), `generation 2 of a should use the split-directory layout, got ${disk.members.a!.sessionFile}`).toBeTruthy();
-	expect(disk.members["a.2"]!.sessionFile.endsWith(join("a.2", "1.jsonl")), `a.2 should use the split-directory layout, got ${disk.members["a.2"]!.sessionFile}`).toBeTruthy();
-	expect(existsSync(legacy) && readFileSync(legacy, "utf8").includes("a-gen2"), "the legacy file must stay in place: no migration, no deletion").toBeTruthy();
+	expect(disk.members["a-g2"]!.sessionFile, `after persisting, a-g2 must stay isolated, got ${disk.members["a-g2"]!.sessionFile}`).not.toBe(gen2Path);
+	expect(disk.members.a!.sessionFile, "two members must not share one session file").not.toBe(disk.members["a-g2"]!.sessionFile);
+	expect(existsSync(gen2Path) && readFileSync(gen2Path, "utf8").includes("a-gen2"), "existing generation-2 history must stay untouched").toBeTruthy();
 });
 
-it("session files: hiring `a.2` first, generation 2 of `a` still must not take its file", async () => {
+it("session files: hiring `a-g2` first, generation 2 of `a` disambiguates instead of taking its folder", async () => {
 	const { existsSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns2");
-	const dottedHired = hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }])[0];
-	expect(dottedHired!.sessionFile, `with only a.2, generation 1 keeps the flat path, got ${dottedHired!.sessionFile}`).toBe(join(paths.sessions, "a.2.jsonl"));
+	const literalHired = hireMembers(team, paths, [{ name: "a-g2", codename: "点甲", role: "worker", department: "" }])[0];
+	expect(literalHired!.sessionFile, `a-g2 gets members/a-g2/session.jsonl, got ${literalHired!.sessionFile}`).toBe(join(paths.members, "a-g2", "session.jsonl"));
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
-	expect(second!.sessionFile, `generation 2 of a must not take a.2's file, got ${second!.sessionFile}`).not.toBe(dottedHired!.sessionFile);
-	expect(second!.sessionFile, "two members must not share one session file").not.toBe(team.members["a.2"]!.sessionFile);
-	expect(second!.sessionFile.endsWith(join("a", "2.jsonl")), `generation 2 of a should use the split-directory layout, got ${second!.sessionFile}`).toBeTruthy();
+	expect(second!.sessionFile, `generation 2 of a must not take a-g2's file, got ${second!.sessionFile}`).not.toBe(literalHired!.sessionFile);
+	expect(second!.sessionFile.endsWith(join("a--g2", "session.jsonl")), `generation 2 of a should disambiguate to a--g2, got ${second!.sessionFile}`).toBeTruthy();
 	expect(!existsSync(second!.sessionFile), "the new path must not be mistaken for an existing file").toBeTruthy();
 });
 
-it("session files: an orphaned legacy file nobody on the roster claims is never read back", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-	const { memberSessionFile } = __load3;
-	const { paths, team } = freshProject("session-ns4");
-// An old flat file sits on disk but no roster entry ever recorded it (e.g. leftovers copied in by hand).
-	const legacy = join(paths.sessions, "a.2.jsonl");
-	const sentinel = '{"type":"session","note":"orphan-disk-file"}\n';
-	writeFileSync(legacy, sentinel);
-	hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }]);
-	saveTeam(paths, team);
-	const dotted = loadTeam(paths).members["a.2"];
-	expect(dotted!.sessionFile, `with an orphaned legacy file present a.2 should use the split-directory layout, got ${dotted!.sessionFile}`).toBe(join(paths.sessions, "a.2", "1.jsonl"));
-	const fresh = memberSessionFile(paths, loadTeam(paths), "a.2", 1);
-	expect(fresh, `recomputing should match the persisted value, got ${fresh}`).toBe(dotted!.sessionFile);
-	expect(fresh, `the orphaned legacy file must never be claimed, got ${fresh}`).not.toBe(legacy);
-	expect(!existsSync(fresh), `the new path should not exist yet, got ${fresh}`).toBeTruthy();
-	expect(readFileSync(legacy, "utf8"), "an orphaned legacy file must stay in place with untouched content").toBe(sentinel);
-});
-
-it("session files: when the roster itself recorded the legacy path it is kept and read on (existing teams keep their history)", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-	const { memberSessionFile } = __load3;
-	const { paths, team } = freshProject("session-ns5");
-	const legacy = join(paths.sessions, "a.2.jsonl");
-// Only `a` exists, and this old path is what it registered when it rehired itself into generation 2 (retired.a = 1).
-	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
-	fireMembers(team, paths, ["a"]);
-	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
-	expect(second!.generation === 2 && team.retired?.a === 1, `generation and retired should be 2/1, got ${second!.generation}/${team.retired?.a}`).toBeTruthy();
-	writeFileSync(legacy, '{"type":"session","note":"a-gen2"}\n');
-	saveTeam(paths, team);
-	const disk = loadTeam(paths);
-	expect(disk.members.a!.sessionFile, `a recorded legacy path should be kept, got ${disk.members.a!.sessionFile}`).toBe(legacy);
-	const reread = memberSessionFile(paths, disk, "a", 2, disk.members.a!.sessionFile);
-	expect(reread, `a legacy path the roster recorded must still be read, got ${reread}`).toBe(legacy);
-	expect(existsSync(legacy) && readFileSync(legacy, "utf8").includes("a-gen2"), "the legacy session file must still be readable").toBeTruthy();
-	expect(!existsSync(join(paths.sessions, "a", "2.jsonl")), "an already bound legacy path must not get a split-directory file as well").toBeTruthy();
-});
-
-it("session files: with only a, generation 2 keeps reading the flat legacy file (existing teams keep their history)", async () => {
-	const { existsSync } = await import("node:fs");
+it("session files: generation 2 of a standalone member gets its own suffixed folder members/<name>-g2/session.jsonl", async () => {
 	const { join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns3");
-	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
+	const first = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
+	expect(first!.sessionFile).toBe(join(paths.members, "a", "session.jsonl"));
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	saveTeam(paths, team);
 	const disk = loadTeam(paths);
 	expect(disk.members.a!.sessionFile, "the path must not drift after persisting and reading back").toBe(second!.sessionFile);
-	expect(disk.members.a!.sessionFile, `the flat legacy path should be kept, got ${disk.members.a!.sessionFile}`).toBe(join(paths.sessions, "a.2.jsonl"));
-	expect(!existsSync(join(paths.sessions, "a", "2.jsonl")), "when ownership is provable no split-directory file should be created").toBeTruthy();
+	expect(disk.members.a!.sessionFile, `generation 2 should use members/a-g2/session.jsonl, got ${disk.members.a!.sessionFile}`).toBe(join(paths.members, "a-g2", "session.jsonl"));
 });
 
-// ---- ledger lookup under the per-member directory layout (ticket t-20261201141501-1fd853a31322) ----
-// The member side's `get_task` reads `.pi/steward/assigned-tasks.json` via the `stewardRoot` in the spawn frame.
-// The foreground must deliver it explicitly; if it is missing, the fallback may only derive it from the shape of the sessionFile layout (no reading contents, no guessing levels):
-// flat `sessions/<name>.jsonl` / `sessions/<name>.<generation>.jsonl` needs two levels up to reach `.pi/steward`,
-// the per-member `sessions/<name>/<generation>.jsonl` needs three, or it resolves to `.pi/steward/sessions`.
-it("session files: under the split-directory layout members can still locate the real ledger (stewardRoot sent down + layout-derived fallback)", async () => {
+// ---- ledger lookup under the per-member directory layout ----
+it("session files: under the per-member directory layout members can still locate the real ledger (stewardRoot sent down + layout-derived fallback)", async () => {
 	const { existsSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { resolveStewardRoot } = __load4;
 	const { RackPool } = hostModule;
 	const { dir, paths, team } = freshProject("session-ns6");
-// Build the per-member layout: member `a.2` exists first, so rehiring `a` into generation 2 must yield to sessions/a/2.jsonl.
-	hireMembers(team, paths, [{ name: "a.2", codename: "点甲", role: "worker", department: "" }]);
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	saveTeam(paths, team);
 	const memberFile = loadTeam(paths).members.a!.sessionFile;
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
-	expect(memberFile.endsWith(join("a", "2.jsonl")), `generation 2 of a should use the split-directory layout, got ${memberFile}`).toBeTruthy();
-// 1) Without stewardRoot from the foreground, the fallback must derive the real .pi/steward from the layout shape.
+	expect(memberFile, `generation 2 of a should live at members/a-g2/session.jsonl, got ${memberFile}`).toBe(join(paths.members, "a-g2", "session.jsonl"));
+	// 1) Without stewardRoot from the foreground, the fallback must derive the real .pi/steward/teams/<team> from the layout shape.
 	const derived = resolveStewardRoot({ sessionFile: memberFile, cwd: dir });
-	expect(derived, `the split-directory fallback should derive ${paths.root}, got ${derived}`).toBe(paths.root);
+	expect(derived, `the per-member fallback should derive ${paths.root}, got ${derived}`).toBe(paths.root);
 	expect(join(derived, "assigned-tasks.json"), `the derived ledger path should point at the real ledger, got ${join(derived, "assigned-tasks.json")}`).toBe(paths.assignedTasks);
-// 2) Flat layouts (generation 1, and generation 2 keeping the old naming) still resolve to the same directory — no regression.
-	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.jsonl"), cwd: dir }), "the flat generation-1 fallback derivation is wrong").toBe(paths.root);
-	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "a.2.jsonl"), cwd: dir }), "the flat generation-2 fallback derivation is wrong").toBe(paths.root);
-// 3) An explicitly delivered stewardRoot wins, and is really sent to the member side in the spawn frame.
+	expect(resolveStewardRoot({ sessionFile: join(paths.members, "a", "session.jsonl"), cwd: dir }), "gen-1 per-member fallback derivation is wrong").toBe(paths.root);
+	// 2) An explicitly delivered stewardRoot wins, and is really sent to the member side in the spawn frame.
 	expect(resolveStewardRoot({ stewardRoot: paths.root, sessionFile: memberFile, cwd: dir }), "an explicit stewardRoot should win").toBe(paths.root);
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions, stewardRoot: paths.root });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members, stewardRoot: paths.root });
 	try {
 		pool.bindRole("a", "worker", "You are a worker", {
 			codename: "甲",
@@ -555,36 +500,29 @@ it("session files: under the split-directory layout members can still locate the
 			generation: 2,
 		} as unknown as Parameters<typeof pool.bindRole>[3]);
 		pool.bindSession("a", memberFile);
-// `rackFor` / `spawned` are private fields of RackPool/RackProcess: assert structurally rather than widening production visibility.
 		const rack = (pool as unknown as { rackFor(name: string): RackProcess }).rackFor("a");
 		const frames: Array<Record<string, unknown>> = [];
 		rack.send = (cmd) => {
 			frames.push(cmd);
 			return Promise.resolve({ ok: true });
 		};
-// Fake "already spawned" to avoid starting a real child process; only the frame contents matter here.
 		(rack as unknown as { spawned: Set<string> }).spawned.add("a");
 		rack.rememberSession("a", memberFile);
 		await rack.setDir("a", undefined);
 		const frame = frames.at(-1)!;
 		expect(frame.type === "cwd" && frame.name === "a", `a frame for member a should be emitted: ${JSON.stringify(frames)}`).toBeTruthy();
-		expect(frame.sessionFile, `the frame should carry the split-directory sessionFile, got ${frame.sessionFile}`).toBe(memberFile);
+		expect(frame.sessionFile, `the frame should carry the per-member sessionFile, got ${frame.sessionFile}`).toBe(memberFile);
 		expect(frame.stewardRoot, `the frame must send stewardRoot=${paths.root}, got ${frame.stewardRoot}`).toBe(paths.root);
 		expect(existsSync(paths.root), "the ledger directory should really exist").toBeTruthy();
-// 4) The real ledger lives in the derived directory: after writing one record, both paths must hit the same file.
-	writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [{ taskId: "t-probe", target: "a", state: "active", text: "split-directory ledger probe" }] })}\n`);
-	expect(existsSync(join(derived, "assigned-tasks.json")), `the derived ledger must exist, got ${join(derived, "assigned-tasks.json")}`).toBeTruthy();
-	expect(join(derived, "assigned-tasks.json"), "the derived ledger path must match the real ledger").toBe(paths.assignedTasks);
+		writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [{ taskId: "t-probe", target: "a", state: "active", text: "per-member ledger probe" }] })}\n`);
+		expect(existsSync(join(derived, "assigned-tasks.json")), `the derived ledger must exist, got ${join(derived, "assigned-tasks.json")}`).toBeTruthy();
+		expect(join(derived, "assigned-tasks.json"), "the derived ledger path must match the real ledger").toBe(paths.assignedTasks);
 	} finally {
 		pool.shutdown();
 	}
 });
 
-// ---- session-path ownership after a recall (ticket t-20261201173852-7db024992f94) ----
-// `restoreMember()` inherits the sessionFile from the fire moment (old flat layout) verbatim, while a restart goes through
-// `loadTeam()` → `normalizeSessionFiles()`, which recomputes ownership from the current roster. The recall round must recompute once with that same rule,
-// otherwise history written in the restore round lands in the old flat file while the restart points at the per-member directory (the two rounds read and write different places).
-// This only verifies "current-round binding == binding after restart"; it does not move old files and does not guess ownership from content.
+// ---- session-path ownership after a recall ----
 const recallMember = (
 	name: string,
 	codename: string,
@@ -611,20 +549,19 @@ const seedRecallTeam = async (
 	writeFileSync(paths.team, JSON.stringify({ version: 1, root: dir, revision: 1, members, departments, recalls }, null, 2));
 };
 
-it("session files: on a legacy flat-ownership clash the binding of the recall round matches the one after restart and never lands on the clashing file", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
+it("session files: on a recall directory clash the binding of the recall round matches the one after restart and never lands on the clashing file", async () => {
+	const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
 	const { StewardRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall");
-	const clash = join(paths.sessions, "a.2.jsonl");
+	const clash = join(paths.members, "a-g2", "session.jsonl");
 	const sentinel = '{"type":"session","note":"ONLY-A-GEN2-HISTORY"}\n';
+	mkdirSync(dirname(clash), { recursive: true });
 	writeFileSync(clash, sentinel);
 	const now = Date.now();
-// Legacy data: the recall entry records generation 2 of a at the old flat sessions/a.2.jsonl, while the roster already has member
-// a.2 (whose natural generation-1 path is that very same file) → ownership is no longer provable, so the recall round must yield to the per-member layout.
 	await seedRecallTeam(paths, dir, [
 		{ name: "a", member: recallMember("a", "甲", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
-	], { "a.2": recallMember("a.2", "点甲", 1, clash) });
+	], { "a-g2": recallMember("a-g2", "点甲", 1, clash) });
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const recalled = await runtime.recall("a");
@@ -632,25 +569,25 @@ it("session files: on a legacy flat-ownership clash the binding of the recall ro
 		const bind = runtime.pool.sessionOf("a")!;
 		const restart = loadTeam(paths).members.a?.sessionFile;
 		expect(bind, `the recall-round binding must match the one after restart: ${bind} vs ${restart}`).toBe(restart);
-		expect(bind, `when ownership is unprovable it must not bind to the clashing file, got ${bind}`).not.toBe(clash);
-		expect(bind.endsWith(join("a", "2.jsonl")), `generation 2 of a should use the split-directory layout, got ${bind}`).toBeTruthy();
-		expect(loadTeam(paths).members["a.2"]!.sessionFile, `a.2 should get the split-directory path exclusively, got ${loadTeam(paths).members["a.2"]!.sessionFile}`).toBe(join(paths.sessions, "a.2", "1.jsonl"));
-		expect(readFileSync(clash, "utf8"), "a recall must not rewrite the legacy flat file").toBe(sentinel);
-		expect(existsSync(clash), "the legacy file must stay in place: no migration, no deletion").toBeTruthy();
+		expect(bind, `on a clash it must not bind to the clashing file, got ${bind}`).not.toBe(clash);
+		expect(bind.endsWith(join("a--g2", "session.jsonl")), `generation 2 of a should disambiguate to a--g2, got ${bind}`).toBeTruthy();
+		expect(readFileSync(clash, "utf8"), "a recall must not rewrite the clashing file").toBe(sentinel);
+		expect(existsSync(clash), "the clashing file must stay untouched").toBeTruthy();
 	} finally {
 		runtime.stop();
 	}
 });
 
-it("session files: without a clash the recall keeps the legacy flat path and can read the history written before it", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
+it("session files: without a clash the recall returns to the original per-member folder and preserves history", async () => {
+	const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
 	const { StewardRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall-keep");
-	const legacy = join(paths.sessions, "a.jsonl");
+	const orig = join(paths.members, "a", "session.jsonl");
 	const sentinel = '{"type":"session","note":"BEFORE-FIRE"}\n';
-	writeFileSync(legacy, sentinel);
-	await seedRecallTeam(paths, dir, [], { a: recallMember("a", "甲", 1, legacy) });
+	mkdirSync(dirname(orig), { recursive: true });
+	writeFileSync(orig, sentinel);
+	await seedRecallTeam(paths, dir, [], { a: recallMember("a", "甲", 1, orig) });
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		runtime.start();
@@ -659,85 +596,50 @@ it("session files: without a clash the recall keeps the legacy flat path and can
 		const recalled = await runtime.recall("a");
 		expect(recalled.ok, `the recall should succeed: ${recalled.message}`).toBeTruthy();
 		const bind = runtime.pool.sessionOf("a")!;
-		expect(bind, `without a clash the recall keeps the legacy flat path, got ${bind}`).toBe(legacy);
+		expect(bind, `without a clash the recall returns to the original path, got ${bind}`).toBe(orig);
 		expect(bind, `the persisted path should match the binding, got ${loadTeam(paths).members.a!.sessionFile}`).toBe(loadTeam(paths).members.a!.sessionFile);
-		expect(readFileSync(legacy, "utf8"), "the legacy session file must be preserved byte for byte").toBe(sentinel);
-		expect(!existsSync(join(paths.sessions, "a", "1.jsonl")), "when ownership is provable no split-directory file should be created").toBeTruthy();
-	} finally {
-		runtime.stop();
-	}
-});
-
-it("session files: a recall neither moves files nor guesses ownership from file contents (the clashing file stays in place)", async () => {
-	const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
-	const { dir, paths } = freshProject("session-recall-nomove");
-	const clash = join(paths.sessions, "a.2.jsonl");
-	const sentinel = '{"type":"session","note":"A2-OWN-BYTES"}\n';
-	writeFileSync(clash, sentinel);
-	const now = Date.now();
-	await seedRecallTeam(paths, dir, [
-		{ name: "a", member: recallMember("a", "甲", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
-	], { "a.2": recallMember("a.2", "点甲", 1, clash) });
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	try {
-		const recalled = await runtime.recall("a");
-		expect(recalled.ok, `the recall should succeed: ${recalled.message}`).toBeTruthy();
-		expect(existsSync(clash) && readFileSync(clash, "utf8") === sentinel, "the legacy flat file must stay in place with untouched content").toBeTruthy();
-		const bind = runtime.pool.sessionOf("a")!;
-		expect(bind, `the clashing file must not be claimed by any member, got ${bind}`).not.toBe(clash);
-		expect(!existsSync(bind) || readFileSync(bind, "utf8") === "", `a new split-directory file must not carry someone else's history, got ${bind}`).toBeTruthy();
+		expect(readFileSync(orig, "utf8"), "the session file must be preserved byte for byte").toBe(sentinel);
 	} finally {
 		runtime.stop();
 	}
 });
 
 it("session files: after a whole-department recall batch restore, every member's binding matches the one after restart", async () => {
-	const { writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const { dirname, join } = await import("node:path");
 	const { StewardRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall-dept");
-	const clash = join(paths.sessions, "b.2.jsonl");
+	const clash = join(paths.members, "b-g2", "session.jsonl");
+	mkdirSync(dirname(clash), { recursive: true });
 	writeFileSync(clash, '{"type":"session","note":"ONLY-B-GEN2-HISTORY"}\n');
 	const now = Date.now();
 	await seedRecallTeam(paths, dir, [
 		{ name: "b", member: recallMember("b", "乙", 2, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
-		{ name: "b.2", member: recallMember("b.2", "点乙", 1, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
+		{ name: "b-g2", member: recallMember("b-g2", "点乙", 1, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
 	], {}, [{ name: "ops", manager: "", members: [] }]);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const recalled = await runtime.recall("ops", { department: true });
 		expect(recalled.ok, `the department recall should succeed: ${recalled.message}`).toBeTruthy();
 		const disk = loadTeam(paths);
-		for (const name of ["b", "b.2"]) {
+		for (const name of ["b", "b-g2"]) {
 			const bind = runtime.pool.sessionOf(name)!;
 			expect(bind, `${name}'s binding for this round must match the one after restart: ${bind} vs ${disk.members[name]!.sessionFile}`).toBe(disk.members[name]!.sessionFile);
-			expect(bind, `${name} must not bind to the clashing file, got ${bind}`).not.toBe(clash);
 		}
-		expect(runtime.pool.sessionOf("b"), "two members of the same batch must not share one session file").not.toBe(runtime.pool.sessionOf("b.2"));
+		expect(runtime.pool.sessionOf("b"), "two members of the same batch must not share one session file").not.toBe(runtime.pool.sessionOf("b-g2"));
 	} finally {
 		runtime.stop();
 	}
 });
 
-it("session files: the split-directory path sessions/a/2.jsonl is not mistaken for a flat path owned by the numeric member 2, and a member literally named sessions derives correctly", async () => {
-	const { writeFileSync } = await import("node:fs");
+it("session files: a member literally named `members` derives stewardRoot correctly", async () => {
 	const { join } = await import("node:path");
 	const { resolveStewardRoot } = __load4;
-	const { dir, paths } = freshProject("session-numeric-name");
-	const numFlat = join(paths.sessions, "2.jsonl");
-	const aCanonical = join(paths.sessions, "a", "2.jsonl");
-	writeFileSync(numFlat, '{"type":"session","note":"MEMBER-2-HISTORY"}\n');
-	await seedRecallTeam(paths, dir, [], {
-		2: recallMember("2", "二号", 1, numFlat),
-		a: recallMember("a", "甲", 2, aCanonical),
-		"a.2": recallMember("a.2", "点甲", 1, join(paths.sessions, "a.2", "1.jsonl")),
-	});
-	const loaded = loadTeam(paths);
-	expect(loaded.members["2"]!.sessionFile, `member 2 must not be hit by sessions/a/2.jsonl, got ${loaded.members["2"]!.sessionFile}`).toBe(numFlat);
-	expect(loaded.members.a!.sessionFile, `member a keeps the split-directory path, got ${loaded.members.a!.sessionFile}`).toBe(aCanonical);
-	expect(resolveStewardRoot({ sessionFile: join(paths.sessions, "sessions", "1.jsonl"), cwd: dir }), "with a member named exactly sessions the split-directory fallback should still point back to stewardRoot").toBe(paths.root);
+	const { dir, paths } = freshProject("session-members-name");
+	expect(
+		resolveStewardRoot({ sessionFile: join(paths.members, "members", "session.jsonl"), cwd: dir }),
+		"with a member named exactly `members` the fallback should still point back to stewardRoot",
+	).toBe(paths.root);
 });
 
 it("hire reason: English and the zh original come out together, the approval dialog picks by language; no Chinese comma inside the English sentence", async () => {
@@ -811,25 +713,24 @@ it("hire reason: every branch's zh original is real Chinese, never the English s
 	}
 });
 
-it("session files: an out-of-root recorded path falls back to canonical with a visible warning, while a legacy path still loads", async () => {
+it("session files: an out-of-root recorded path falls back to canonical with a visible warning, while a valid in-root relative path still loads", async () => {
 	const { readFileSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { paths, team } = freshProject("session-containment");
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const persisted = JSON.parse(readFileSync(paths.team, "utf8")) as Team;
-	const canonical = join(paths.sessions, "w1", "1.jsonl");
-	for (const escaped of ["/tmp/evil-session.jsonl", "sessions/../../evil-session.jsonl"]) {
+	const canonical = join(paths.members, "w1", "session.jsonl");
+	for (const escaped of ["/tmp/evil-session.jsonl", "members/../../evil-session.jsonl"]) {
 		persisted.members.w1!.sessionFile = escaped;
 		writeFileSync(paths.team, JSON.stringify(persisted));
 		const warnings: string[] = [];
 		const loaded = loadTeam(paths, warnings);
 		expect(loaded.members.w1!.sessionFile, `${escaped} must not be trusted`).toBe(canonical);
-		expect(warnings.join("\n"), "the containment fallback must be observable").toContain("escapes the sessions root");
+		expect(warnings.join("\n"), "the containment fallback must be observable").toContain("escapes the members root");
 	}
-	// Migration compatibility: a legacy path the roster recorded inside sessions/ is still accepted as-is.
-	persisted.members.w1!.sessionFile = "sessions/w1.jsonl";
+	persisted.members.w1!.sessionFile = "members/w1/session.jsonl";
 	writeFileSync(paths.team, JSON.stringify(persisted));
-	const legacy = loadTeam(paths);
-	expect(legacy.members.w1!.sessionFile, "a legacy in-root relative path must still load, now anchored at the team root").toBe(join(paths.sessions, "w1.jsonl"));
+	const loadedRel = loadTeam(paths);
+	expect(loadedRel.members.w1!.sessionFile, "an in-root relative path must still load, now anchored at the team root").toBe(canonical);
 });

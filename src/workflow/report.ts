@@ -201,7 +201,8 @@ function clipNoteEntry(entry: string, budget: number): string {
 
 /** Path lock name for handover notes: `writeNotes` and `prependBoundedNote` share one lock so read-modify-write cannot overwrite each other. */
 export function notesLockName(filePath: string): string {
-	return `notes-${basename(filePath)}.sqlite`;
+	const stem = basename(filePath) === "notes.md" ? basename(dirname(filePath)) : basename(filePath);
+	return `notes-${stem}.sqlite`;
 }
 
 /** Atomically write one note (tmp + rename): a mid-way failure never truncates existing content. */

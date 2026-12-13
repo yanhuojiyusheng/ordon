@@ -75,6 +75,7 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 	if (typeof input.sessionFile === "string" && input.sessionFile.trim()) {
 		const parent = dirname(input.sessionFile);
 		const grandParent = dirname(parent);
+		if (basename(grandParent) === "members") return dirname(grandParent);
 		if (basename(grandParent) === "sessions") return dirname(grandParent);
 		if (basename(parent) === "sessions") return grandParent;
 		return dirname(grandParent);

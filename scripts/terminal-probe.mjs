@@ -44,7 +44,7 @@ const timeout = setTimeout(() => {
 }, 240_000);
 timeout.unref();
 
-let pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
+let pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
 	const wire = (p) => {
 		p.bindSession("w1", sessionFile(paths, "w1", 1));
@@ -63,7 +63,7 @@ try {
 	//    and the frontend must judge failed and carry the reason -- this path used to collapse into done (report H4).
 	pool.shutdown();
 	process.env.PI_STEWARD_DEBUG_BROKEN = "1";
-	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
+	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	wire(pool);
 	await pool.ensureMember("w1");
 	const bad = await pool.runTask("w1", "This round must fail.", 60_000);
@@ -81,7 +81,7 @@ try {
 		error: bad.error,
 		startedAt: Date.now() - 1000,
 		finishedAt: Date.now(),
-		sessionFile: paths.sessions,
+		sessionFile: sessionFile(paths, "w1", 1),
 		selfEdits: 0,
 		outcome: bad,
 	});
@@ -95,7 +95,7 @@ try {
 		reply: "",
 		startedAt: Date.now() - 1000,
 		finishedAt: Date.now(),
-		sessionFile: paths.sessions,
+		sessionFile: sessionFile(paths, "w1", 1),
 		selfEdits: 0,
 		outcome: { status: "unknown", text: "" },
 	});

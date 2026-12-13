@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import * as wt from "../../src/workflow/worktree.ts";
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	deptEnsured,
@@ -204,6 +204,7 @@ it("fallback-scan: stray regular files inside worktrees/ are ignored and never b
 	try {
 		const deptWt = deptEnsured(rt).record;
 		const strayFile = join(paths.root, "worktrees", "tmp-mutation-table.json");
+		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
 		writeFileSync(strayFile, JSON.stringify({ hello: "stray" }), "utf8");
 
 		const listed = wt.loadWorktrees(dir);

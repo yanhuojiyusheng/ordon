@@ -1,11 +1,10 @@
 import { expect, it } from "vitest";
 import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
-import { stewardPaths, } from "../../src/project/paths.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 it("task-model/cancel-keeps-delivery: finishTask(cancelled) must not erase a confirmed formal delivery body", async () => {
 	const writableTmpRoot = () => {
@@ -135,7 +134,7 @@ it("task-model/cancel-keeps-delivery: finishTask(cancelled) must not erase a con
 			await deliverDone(rt, task, DELIVERY);
 			expect(rt.assignedTasks.get(task.taskId)?.reportedDone, "③ precondition: the formal delivery should already be submitted in the turn").toBe(true);
 			// Simulate "the report is already on disk with the right body": put the body there first.
-			mkdirSync(join(stewardPaths(dir).reports), { recursive: true });
+			mkdirSync(dirname(task.reportPath), { recursive: true });
 			const seeded = ["# Seeded report", "", "## Result", "", DELIVERY, ""].join("\n");
 			writeFileSync(task.reportPath, seeded, "utf8");
 			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "departure cancel" });

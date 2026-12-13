@@ -369,7 +369,7 @@ it("H3: rehiring the same name after a fire creates a newcomer — generation+1 
 	);
 	expect(second.generation, `the rehire should be generation 2, got ${second.generation}`).toBe(2);
 	expect(second.sessionFile, "a rehire must not reuse the old session file (the newcomer would inherit the old context)").not.toBe(firstSession);
-	expect(second.sessionFile.endsWith("lin.2.jsonl"), `generation 2 should use lin.2.jsonl, got ${second.sessionFile}`).toBeTruthy();
+	expect(second.sessionFile.endsWith(join("lin-g2", "session.jsonl")), `generation 2 should use members/lin-g2/session.jsonl, got ${second.sessionFile}`).toBeTruthy();
 });
 
 it("roster: after same-name rehire and repeated suspension only one live identity remains", async () => {
@@ -1220,7 +1220,7 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 					assignerGeneration: 1,
 					text: "fix the cache write lock",
 					state: "active",
-					reportPath: join(paths.reports, "t-sub-w1.md"),
+					reportPath: join(paths.root, "deliverables", "t-sub-w1.md"),
 					createdAt: Date.now() - 1000,
 				});
 				tasks.set("t-sub-self", {
@@ -1232,7 +1232,7 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 					assignerGeneration: 1,
 					text: "add the baseline benchmarks",
 					state: "active",
-					reportPath: join(paths.reports, "t-sub-self.md"),
+					reportPath: join(paths.root, "deliverables", "t-sub-self.md"),
 					createdAt: Date.now() - 900,
 				});
 				markDirty(undefined);
@@ -1282,7 +1282,7 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 					assignerGeneration: 1,
 					text: "a task dispatched before the vacancy",
 					state: "active",
-					reportPath: join(paths.reports, "t-vacant-move.md"),
+					reportPath: join(paths.root, "deliverables", "t-vacant-move.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);

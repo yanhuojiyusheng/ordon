@@ -5,7 +5,8 @@
  * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -127,6 +128,7 @@ it("task-ledger-persist/E30-After submit report round aborted, and this task alr
 			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
 		const placeHolder = "Report body written by settlement on another machine";
+		mkdirSync(dirname(reportPath), { recursive: true });
 		writeFileSync(reportPath, placeHolder, "utf8");
 		const bytesBefore = readFileSync(reportPath);
 		// The other foreground reassigns under the lock (target/assigner/run all swapped), and only then does this process enter `settleDeliveredReport` because of the abort.
@@ -282,6 +284,7 @@ it("task-ledger-persist/E31-Lock busy at settlement (another frontend truly hold
 			!existsSync(reportPath),
 			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
+		mkdirSync(dirname(reportPath), { recursive: true });
 		writeFileSync(
 			reportPath,
 			"Report body written by settlement on another machine",
@@ -437,6 +440,7 @@ it("task-ledger-persist/E32-Reassigned by another before settlement lock acquisi
 			!existsSync(reportPath),
 			"Precondition: the report file should not exist yet before settle",
 		).toBeTruthy();
+		mkdirSync(dirname(reportPath), { recursive: true });
 		writeFileSync(
 			reportPath,
 			"Report body written by settlement on another machine",
@@ -500,7 +504,7 @@ it("task-ledger-persist/E24-Execution-time reassignment: before start discovers 
 		);
 		const taskId = created.taskId;
 		await rt.settlePending(5000);
-		const reportBytes = readFileSync(reportFile(fixture.paths, taskId));
+		const reportBytes = readFileSync(reportFile(fixture.paths, taskId, "w1"));
 		observations.prompts.length = 0;
 		warnings.length = 0;
 		const fence = fenceSyncMemberContext(rt);
@@ -570,7 +574,7 @@ it("task-ledger-persist/E24-Execution-time reassignment: before start discovers 
 			"This failed round must not re-attach taskPromises",
 		).toBeTruthy();
 		expect(
-			sameBytes(reportBytes, readFileSync(reportFile(fixture.paths, taskId))),
+			sameBytes(reportBytes, readFileSync(reportFile(fixture.paths, taskId, "w1"))),
 			"Must not write the old report after revocation",
 		).toBeTruthy();
 	} finally {

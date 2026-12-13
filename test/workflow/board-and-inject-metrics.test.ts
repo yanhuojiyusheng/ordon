@@ -580,7 +580,7 @@ it("metrics: summarizeTaskMetrics aggregates rework rounds per taskId, and tasks
 	};
 	try {
 		runtime.start();
-		await runtime.executeTask("t-mgr-done", "m1", "aggregate progress", `${paths.reports}/t-mgr-done.md`);
+		await runtime.executeTask("t-mgr-done", "m1", "aggregate progress", `${paths.members}/m1/deliverables/t-mgr-done.md`);
 		const rec = runtime.taskMetrics().find((m) => m.taskId === "t-mgr-done");
 		expect(rec?.status, `a task submitted with report(done) must be counted as done in metrics.jsonl: ${JSON.stringify(rec)}`).toBe("done");
 	} finally {

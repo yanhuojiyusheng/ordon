@@ -129,7 +129,7 @@ it("task-usage/scheduled-abandon: an abandoned scheduled round (ownership refusa
 			await realSetContext(member, context);
 		};
 		armHook = true;
-		await rt.tasks.queueTask(taskId, pending, `${paths.reports}/${taskId}.md`);
+		await rt.tasks.queueTask(taskId, pending, `${paths.members}/w1/deliverables/${taskId}.md`);
 
 		expect(
 			warnings.some((line) => line.includes("did not run in this round")),
@@ -202,7 +202,7 @@ it("task-usage/rework-metric: a rework reopens accounting (metricStatus cleared)
 		rt.tasks.settleDeliveredReport({
 			taskId,
 			pending: rt.pending.get(taskId) ?? pending!,
-			reportPath: reopened?.reportPath ?? `${paths.reports}/${taskId}.md`,
+			reportPath: reopened?.reportPath ?? `${paths.members}/w1/deliverables/${taskId}.md`,
 			startedAt: reopened?.run?.started?.at ?? Date.now(),
 			cleanupWarning: undefined,
 		});

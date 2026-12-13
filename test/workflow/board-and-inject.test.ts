@@ -1289,7 +1289,7 @@ it("metrics: metrics.jsonl persists task deltas, retries and parallel active int
 		});
 		return { status: "done", text: "finished after a retry" };
 	};
-	await runtime.executeTask("t-live-metric", "w3", "measure metrics", `${paths.reports}/t-live-metric.md`);
+	await runtime.executeTask("t-live-metric", "w3", "measure metrics", `${paths.members}/w3/deliverables/t-live-metric.md`);
 	const allMetrics = runtime.taskMetrics();
 	const liveRec = allMetrics.find((m) => m.taskId === "t-live-metric");
 	expect(liveRec && liveRec.status === "done" && liveRec.retries === 1, `the status and retry count must be recorded: ${JSON.stringify(liveRec)}`).toBeTruthy();

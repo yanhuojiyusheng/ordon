@@ -693,7 +693,7 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 				assignerLabel: "boss",
 				text: "review task 1",
 				state: "active",
-				reportPath: `${paths.reports}/t-done-1.md`,
+				reportPath: `${paths.root}/deliverables/t-done-1.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -704,7 +704,7 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 				assignerLabel: "boss",
 				text: "task to cancel",
 				state: "active",
-				reportPath: `${paths.reports}/t-cancel-1.md`,
+				reportPath: `${paths.root}/deliverables/t-cancel-1.md`,
 				createdAt: now,
 				generation: 1,
 			});

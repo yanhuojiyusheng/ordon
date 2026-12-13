@@ -546,7 +546,7 @@ it("task-model/empty-body: empty or whitespace-only bodies must not create tasks
 			noteRejected = (error as Error).message;
 		}
 		expect(noteRejected.includes("note content cannot be empty"), `a blank note should be rejected , actual ${JSON.stringify(noteRejected)}`).toBeTruthy();
-		const notePath = join(paths.notes, "w1.md");
+		const notePath = join(paths.members, "w1", "notes.md");
 		expect(!existsSync(notePath), `a blank note must not create a file：${notePath}`).toBeTruthy();
 		rt.writeNotes("w1", "handover note: start with src/index.ts");
 		expect(readFileSync(notePath, "utf8"), "a normal note should persist verbatim").toBe("handover note: start with src/index.ts");

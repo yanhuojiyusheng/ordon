@@ -78,7 +78,7 @@ it("resumeWork and resumeTasks: interrupted members left by a crash with no in-f
 					reportedDone: true,
 					generation: 1,
 					createdAt: now - 120_000,
-					reportPath: `${paths.reports}/t-lu-pr.md`,
+					reportPath: `${paths.root}/deliverables/t-lu-pr.md`,
 				},
 			],
 			[
@@ -92,7 +92,7 @@ it("resumeWork and resumeTasks: interrupted members left by a crash with no in-f
 					state: "active",
 					generation: 1,
 					createdAt: now - 120_000,
-					reportPath: `${paths.reports}/t-yan-run.md`,
+					reportPath: `${paths.root}/deliverables/t-yan-run.md`,
 				},
 			],
 		]),

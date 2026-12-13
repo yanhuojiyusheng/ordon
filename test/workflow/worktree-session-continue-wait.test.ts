@@ -280,7 +280,7 @@ it("wait: a real rack refuses an empty wait, and after a blocking report it resu
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedWaitSeconds = process.env.PI_STEWARD_WAIT_SECONDS;
 	process.env.PI_STEWARD_WAIT_SECONDS = "1.5";
-	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
+	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	let waiting = withResolvers();
 	const settlements: string[] = [];
 	pool.onMemberEvent((_name, event) => {

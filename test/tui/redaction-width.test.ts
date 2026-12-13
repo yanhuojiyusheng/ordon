@@ -28,7 +28,7 @@ it("M13: status json keeps only the tool name, never the raw command", () => {
 		tool: "bash",
 		args: { command: "export API_TOKEN=sk-secret-123 && curl -H 'x: y' https://example.com" },
 	});
-	const stored = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	const stored = JSON.parse(readFileSync(join(paths.members, "w1", "status.json"), "utf8"));
 	const text = JSON.stringify(stored);
 	expect(!text.includes("sk-secret-123"), `persisted status must not contain the secret: ${text}`).toBeTruthy();
 	expect(!text.includes("curl"), `persisted status must not contain the raw command: ${text}`).toBeTruthy();
@@ -39,7 +39,7 @@ it("M13: status json keeps only the tool name, never the raw command", () => {
 
 	// Plan progress is redacted on disk: keep only the numeric planDone / planTotal counters, stripping the current step title and note.
 	tracker.setPlan("w1", { done: 1, total: 3, current: "注入敏感口令 sk-plan-secret" });
-	const storedPlan = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	const storedPlan = JSON.parse(readFileSync(join(paths.members, "w1", "status.json"), "utf8"));
 	const planRaw = JSON.stringify(storedPlan);
 	expect(storedPlan.planDone === 1 && storedPlan.planTotal === 3, `persisted state should keep planDone/planTotal counts: ${planRaw}`).toBeTruthy();
 	expect(storedPlan.planCurrent === undefined && !planRaw.includes("sk-plan-secret"), `persisted state must never keep the raw step title: ${planRaw}`).toBeTruthy();

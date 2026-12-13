@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
+	memberDirName,
 	normalizeTeamName,
 	STEWARD_DIR,
 	STEWARD_LOCK_DIR,
@@ -87,6 +88,8 @@ export interface WorktreeRecord {
 	createdAt: number;
 	/** Member name executing this isolated task (for ownership and permission checks). */
 	owner?: string;
+	/** Generation of the owning member when the worktree was created (used for per-member folder addressing). */
+	ownerGeneration?: number;
 	/** Department name (empty string means directly under boss; undefined when old records lack it). */
 	department?: string;
 	/** Assigner (`boss` or a member name). */
@@ -452,9 +455,27 @@ export function isDepartmentWorktree(record: Pick<WorktreeRecord, "kind">): bool
 	return record.kind === "department";
 }
 
-/** Task worktrees live in the corresponding team's Steward state directory. */
-export function worktreePath(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
-	return join(stewardRoot(root, teamName), "worktrees", slug(taskId));
+/**
+ * Isolated worktree directory path:
+ * - Department main branch (`kind: "department"` or `dept-*` id): `<state>/departments/<deptId>/worktree`
+ * - Member task (`owner` specified): `<state>/members/<memberDir>/worktrees/<taskId>`
+ * - Unassigned fallback (standalone/low-level callers): `<state>/worktrees/<taskId>`
+ */
+export function worktreePath(
+	root: string,
+	taskId: string,
+	teamName: string = DEFAULT_TEAM,
+	options: { kind?: "task" | "department"; owner?: string; ownerGeneration?: number } = {},
+): string {
+	const state = stewardRoot(root, teamName);
+	const taskSlug = slug(taskId);
+	if (options.kind === "department" || looksLikeDepartmentId(taskId)) {
+		return join(state, "departments", taskSlug, "worktree");
+	}
+	if (options.owner) {
+		return join(state, "members", memberDirName(options.owner, options.ownerGeneration ?? 1), "worktrees", taskSlug);
+	}
+	return join(state, "worktrees", taskSlug);
 }
 
 /** Team prefix of isolated temporary branches (default team `steward/`, named teams `steward-team/<team>/`). */
@@ -562,9 +583,26 @@ export function removeHeldLockFile(lockPath: string, release: () => void): boole
 	}
 }
 
+function hasCheckoutInState(state: string, slugName: string): boolean {
+	if (existsSync(join(state, "worktrees", slugName))) return true;
+	if (existsSync(join(state, "departments", slugName, "worktree"))) return true;
+	const membersDir = join(state, "members");
+	if (existsSync(membersDir)) {
+		try {
+			for (const entry of readdirSync(membersDir, { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue;
+				if (existsSync(join(membersDir, entry.name, "worktrees", slugName))) return true;
+			}
+		} catch {
+			// Ignore unreadable member container; conservative checks fall back to index/git probes.
+		}
+	}
+	return false;
+}
+
 function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: string = DEFAULT_TEAM): boolean {
 	for (const state of teamStateDirs(root, teamName)) {
-		if (existsSync(join(state, "worktrees", slugName))) return true;
+		if (hasCheckoutInState(state, slugName)) return true;
 		if (existsSync(join(state, "worktree-index", `${slugName}.json`))) return true;
 	}
 	return false;
@@ -678,6 +716,24 @@ export function pruneStaleWorktreeLocks(
 				if (stem) liveSlugs.add(stem);
 			}
 		}
+		const membersDir = join(state, "members");
+		if (existsSync(membersDir)) {
+			for (const memberEntry of readdirSync(membersDir, { withFileTypes: true })) {
+				if (!memberEntry.isDirectory()) continue;
+				const wtDir = join(membersDir, memberEntry.name, "worktrees");
+				if (!existsSync(wtDir)) continue;
+				for (const entry of readdirSync(wtDir)) {
+					if (entry) liveSlugs.add(entry);
+				}
+			}
+		}
+		const deptsDir = join(state, "departments");
+		if (existsSync(deptsDir)) {
+			for (const deptEntry of readdirSync(deptsDir, { withFileTypes: true })) {
+				if (!deptEntry.isDirectory()) continue;
+				if (existsSync(join(deptsDir, deptEntry.name, "worktree"))) liveSlugs.add(deptEntry.name);
+			}
+		}
 	}
 
 	const removed: string[] = [];
@@ -724,8 +780,49 @@ function looksLikeDepartmentId(taskId: string): boolean {
 	return taskId.startsWith("dept-");
 }
 
-function recordFile(path: string): string {
-	return join(dirname(dirname(path)), "worktree-index", `${basename(path)}.json`);
+function parseWorktreePathShape(path: string): { stateDir: string; stem: string; kind?: "department" | "task" } {
+	const base = basename(path);
+	const parent = dirname(path);
+	const grandParent = dirname(parent);
+	if (base === "worktree" && basename(grandParent) === "departments") {
+		return { stateDir: dirname(grandParent), stem: basename(parent), kind: "department" };
+	}
+	if (basename(parent) === "worktrees" && basename(dirname(grandParent)) === "members") {
+		return { stateDir: dirname(dirname(grandParent)), stem: base, kind: "task" };
+	}
+	return { stateDir: grandParent, stem: base };
+}
+
+function matchOwnedWorktreePath(
+	states: readonly string[],
+	checkoutPath: string,
+): { state: string; taskId: string; isDepartment: boolean } | undefined {
+	const parsed = parseWorktreePathShape(checkoutPath);
+	const matchedState = states.find((state) => {
+		if (parsed.kind === "department") {
+			return dirname(dirname(dirname(checkoutPath))) === state && basename(dirname(dirname(checkoutPath))) === "departments" && basename(checkoutPath) === "worktree";
+		}
+		if (parsed.kind === "task") {
+			return dirname(dirname(dirname(dirname(checkoutPath)))) === state && basename(dirname(dirname(dirname(checkoutPath)))) === "members" && basename(dirname(checkoutPath)) === "worktrees";
+		}
+		return dirname(checkoutPath) === join(state, "worktrees");
+	});
+	if (!matchedState) return undefined;
+	return {
+		state: matchedState,
+		taskId: parsed.stem,
+		isDepartment: parsed.kind === "department" || looksLikeDepartmentId(parsed.stem),
+	};
+}
+
+function recordFile(path: string, taskId?: string): string {
+	const parsed = parseWorktreePathShape(path);
+	return join(parsed.stateDir, "worktree-index", `${taskId ? slug(taskId) : parsed.stem}.json`);
+}
+
+function pathWithinState(stateDir: string, candidate: string): boolean {
+	const rel = relative(canonicalDir(stateDir), canonicalDir(candidate));
+	return rel !== "" && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
 }
 
 export interface WorktreeListResult {
@@ -776,10 +873,18 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
-				const { taskId, base, baseCommit, createdAt, owner, department, assigner, branch, kind, parentPath, parentTaskId } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, parentPath, parentTaskId } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
-				const path = canonicalDir(join(state, "worktrees", slug(taskId)));
+				const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
+				const derivedPath = canonicalDir(
+					kind === "department" || looksLikeDepartmentId(taskId)
+						? join(state, "departments", slug(taskId), "worktree")
+						: typeof owner === "string" && owner
+							? join(state, "members", memberDirName(owner, typeof ownerGeneration === "number" ? ownerGeneration : 1), "worktrees", slug(taskId))
+							: join(state, "worktrees", slug(taskId)),
+				);
+				const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;
 				records.set(path, {
 					taskId,
 					root,
@@ -790,6 +895,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 					baseCommit,
 					createdAt,
 					...(typeof owner === "string" ? { owner } : {}),
+					...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
 					...(typeof department === "string" ? { department } : {}),
 					...(typeof assigner === "string" ? { assigner } : {}),
 					...(kind === "task" || kind === "department" ? { kind } : {}),
@@ -815,9 +921,9 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 		const location = parts[0];
 		if (!location?.startsWith("worktree ")) continue;
 		const path = location.slice("worktree ".length);
-		const matchedState = states.find((state) => dirname(path) === join(state, "worktrees"));
-		if (records.has(path) || !matchedState) continue;
-		const taskId = basename(path);
+		const matched = matchOwnedWorktreePath(states, path);
+		if (records.has(path) || !matched) continue;
+		const { taskId, state: matchedState, isDepartment } = matched;
 		const branchLine = parts.find((line) => line.startsWith("branch refs/heads/"));
 		const actualBranch = branchLine ? branchLine.slice("branch refs/heads/".length) : "";
 		records.set(path, {
@@ -828,34 +934,55 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 			branch: actualBranch,
 			base: "",
 			createdAt: 0,
-			...(looksLikeDepartmentId(taskId) ? { kind: "department" as const } : {}),
+			...(isDepartment ? { kind: "department" as const } : {}),
 		});
 	}
 	// Fallback scan: catch orphan directories not registered in git worktree or left behind by a corrupt index, so /steward clear never hangs forever unhandleable.
+	const recordOrphanDir = (stateRoot: string, path: string, taskId: string, isDepartment: boolean) => {
+		if (records.has(path)) return;
+		const detected = currentBranch(path);
+		const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
+		records.set(path, {
+			taskId,
+			root,
+			stateRoot,
+			path,
+			branch,
+			base: "",
+			createdAt: 0,
+			...(isDepartment ? { kind: "department" as const } : {}),
+		});
+	};
 	for (const state of states) {
-		const worktreesDir = join(state, "worktrees");
-		if (!existsSync(worktreesDir)) continue;
 		const stateRoot = stateRootOf(state);
-		for (const dirent of readdirSync(worktreesDir, { withFileTypes: true })) {
-			const entry = dirent.name;
-			// Only real directories can be orphan worktrees: skip `.claim` artifacts and stray regular files / symlinks
-			// (e.g. accidental temp files written directly into `worktrees/`), otherwise they become ghost `base: ""` records
-			// that block department branch cleanup via `unknownBaselineRefusal`.
-			if (isClaimArtifactName(entry) || !dirent.isDirectory()) continue;
-			const path = join(worktreesDir, entry);
-			if (records.has(path)) continue;
-			const detected = currentBranch(path);
-			const branch = detected && isWorktreeBranch(detected, teamName) ? detected : "";
-			records.set(path, {
-				taskId: entry,
-				root,
-				stateRoot,
-				path,
-				branch,
-				base: "",
-				createdAt: 0,
-				...(looksLikeDepartmentId(entry) ? { kind: "department" as const } : {}),
-			});
+		const scanTaskWorktreesDir = (worktreesDir: string) => {
+			if (!existsSync(worktreesDir)) return;
+			for (const dirent of readdirSync(worktreesDir, { withFileTypes: true })) {
+				const entry = dirent.name;
+				// Only real directories can be orphan worktrees: skip `.claim` artifacts and stray regular files / symlinks
+				// (e.g. accidental temp files written directly into `worktrees/`), otherwise they become ghost `base: ""` records
+				// that block department branch cleanup via `unknownBaselineRefusal`.
+				if (isClaimArtifactName(entry) || !dirent.isDirectory()) continue;
+				recordOrphanDir(stateRoot, join(worktreesDir, entry), entry, looksLikeDepartmentId(entry));
+			}
+		};
+		scanTaskWorktreesDir(join(state, "worktrees"));
+		const membersDir = join(state, "members");
+		if (existsSync(membersDir)) {
+			for (const memberEntry of readdirSync(membersDir, { withFileTypes: true })) {
+				if (!memberEntry.isDirectory()) continue;
+				scanTaskWorktreesDir(join(membersDir, memberEntry.name, "worktrees"));
+			}
+		}
+		const deptsDir = join(state, "departments");
+		if (existsSync(deptsDir)) {
+			for (const deptEntry of readdirSync(deptsDir, { withFileTypes: true })) {
+				if (!deptEntry.isDirectory()) continue;
+				const deptWt = join(deptsDir, deptEntry.name, "worktree");
+				const wtStat = lstatSync(deptWt, { throwIfNoEntry: false });
+				if (!wtStat?.isDirectory()) continue;
+				recordOrphanDir(stateRoot, deptWt, deptEntry.name, true);
+			}
 		}
 	}
 	return { records: [...records.values()], probeFailures };
@@ -1554,6 +1681,7 @@ export function createWorktree(input: {
 	/** Parallel assignment allows the baseline directory to keep existing changes; the isolated checkout is created from the baseline HEAD. */
 	allowDirty?: boolean;
 	owner?: string;
+	ownerGeneration?: number;
 	department?: string;
 	assigner?: string;
 	/** Worktree type (`"department"` for a department main-branch worktree, `"task"` by default). */
@@ -1573,7 +1701,11 @@ export function createWorktree(input: {
 		throw new WorktreeError(`baseline worktree directory does not exist: ${baseTarget}`, `基线工作树目录不存在：${baseTarget}`);
 	}
 	const isNestedBase = canonicalDir(baseTarget) !== canonicalDir(repo);
-	const path = worktreePath(anchor, input.taskId, teamName);
+	const path = worktreePath(anchor, input.taskId, teamName, {
+		kind: input.kind,
+		owner: input.owner,
+		ownerGeneration: input.ownerGeneration,
+	});
 	const branch = worktreeBranch(input.taskId, teamName);
 	// `git worktree add` checks out the whole repository and can take arbitrarily long: these git sub-processes (including directory creation) all run outside the lock.
 	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
@@ -1660,6 +1792,7 @@ export function createWorktree(input: {
 		baseCommit: start,
 		createdAt: Date.now(),
 		...(input.owner !== undefined ? { owner: input.owner } : {}),
+		...(input.ownerGeneration !== undefined ? { ownerGeneration: input.ownerGeneration } : {}),
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
 		...(input.kind !== undefined ? { kind: input.kind } : {}),
@@ -2561,7 +2694,7 @@ export function removeWorktree(
 		// `recordFile` is derived from the record path's directory depth (`<state>/worktrees/<slug>` → `<state>/worktree-index/<slug>.json`):
 		// a symlink component in the record derives a different place, so run realpath as well to guarantee the registration is cleared.
 		for (const candidate of new Set([record.path, canonicalPath])) {
-			rmSync(recordFile(candidate), { force: true });
+			rmSync(recordFile(candidate, record.taskId), { force: true });
 		}
 		return { ok: true };
 	} catch (error) {
@@ -2615,8 +2748,16 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 		if (existsSync(indexDir)) {
 			for (const entry of readdirSync(indexDir)) {
 				const stem = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
-				const checkoutPath = join(state, "worktrees", stem);
-				if (existsSync(checkoutPath)) continue;
+				let recordedCheckout: string | undefined;
+				try {
+					const parsed = JSON.parse(readFileSync(join(indexDir, entry), "utf8")) as { path?: unknown };
+					if (typeof parsed.path === "string" && parsed.path.trim() && pathWithinState(state, parsed.path)) {
+						recordedCheckout = parsed.path;
+					}
+				} catch {
+					// Corrupt index falls back to filesystem scan by stem.
+				}
+				if ((recordedCheckout && existsSync(recordedCheckout)) || hasCheckoutInState(state, stem)) continue;
 				// The checkout is gone but the temporary branch remains: the index is the only clue between taskId/baseline and the leftover branch, and deleting it turns
 				// unmerged commits into orphan branches invisible to list/show/drop (and rebuilding the same name hits the branch again). Only once the branch is really deleted
 				// (drop/merge wrap-up) does the next cleanup reclaim the index.
@@ -2647,11 +2788,12 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 				}
 			}
 		}
-		const worktreesDir = join(state, "worktrees");
-		if (existsSync(worktreesDir)) {
-			for (const entry of readdirSync(worktreesDir)) {
+		const pruneWorktreeContainer = (containerDir: string, filterEntry?: (entry: string) => boolean) => {
+			if (!existsSync(containerDir)) return;
+			for (const entry of readdirSync(containerDir)) {
+				if (filterEntry && !filterEntry(entry)) continue;
 				const claim = isClaimArtifactName(entry);
-				const target = join(worktreesDir, entry);
+				const target = join(containerDir, entry);
 				// In a git repo, checkout directories are handled by the worktree registration logic;
 				// reclaim placeholder leftovers and stray non-directory files (which loadWorktrees skips)
 				// so they cannot deadlock worktreeArtifacts() during --force cleanup.
@@ -2734,12 +2876,29 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 					});
 				}
 			}
+		};
+		pruneWorktreeContainer(join(state, "worktrees"));
+		const membersDir = join(state, "members");
+		if (existsSync(membersDir)) {
+			for (const memberEntry of readdirSync(membersDir, { withFileTypes: true })) {
+				if (!memberEntry.isDirectory()) continue;
+				pruneWorktreeContainer(join(membersDir, memberEntry.name, "worktrees"));
+			}
+		}
+		const deptsDir = join(state, "departments");
+		if (existsSync(deptsDir)) {
+			for (const deptEntry of readdirSync(deptsDir, { withFileTypes: true })) {
+				if (!deptEntry.isDirectory()) continue;
+				pruneWorktreeContainer(
+					join(deptsDir, deptEntry.name),
+					(entry) => entry === "worktree" || isClaimArtifactName(entry),
+				);
+			}
 		}
 	}
 	if (isGit) {
-		// Clean only Steward's own `worktrees/<stem>` registrations whose directory is missing. A repository-wide `git worktree prune` would also
+		// Clean only Steward's own worktree registrations whose directory is missing. A repository-wide `git worktree prune` would also
 		// clear registrations of ordinary worktrees the user moved away, and a public prune/clear must never cause that side effect.
-		const ownedDirs = states.map((state) => join(state, "worktrees"));
 		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
 		if (!listed.ok) {
 			probeFailures.push({
@@ -2753,7 +2912,7 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 				const line = entry.split("\0")[0] ?? "";
 				if (!line.startsWith("worktree ")) continue;
 				const checkout = line.slice("worktree ".length);
-				if (existsSync(checkout) || !ownedDirs.some((owned) => dirname(checkout) === owned)) continue;
+				if (existsSync(checkout) || !matchOwnedWorktreePath(states, checkout)) continue;
 				git(root, ["worktree", "remove", "--force", checkout]);
 			}
 		}

@@ -312,7 +312,7 @@ const seedLedger = (paths: StewardPaths, tasks: SeedTask[], assigned: SeedAssign
 				assignerLabel: t.sender ?? "boss",
 				text: t.text,
 				state: "active",
-				reportPath: join(paths.reports, `${t.taskId}.md`),
+				reportPath: join(paths.root, "deliverables", `${t.taskId}.md`),
 				createdAt: t.acceptedAt ?? Date.now(),
 				generation: t.generation ?? 1,
 				run,
@@ -355,7 +355,7 @@ it("stop: when the roster is already persisted but ledger cleanup fails, memory 
 	seedLedger(
 		paths,
 		[],
-		[{ taskId: "t-k1", target: "k1", assigner: "boss", assignerLabel: "boss", text: "work in flight", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-k1.md") }],
+		[{ taskId: "t-k1", target: "k1", assigner: "boss", assignerLabel: "boss", text: "work in flight", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-k1.md") }],
 	);
 	const receipts: string[] = [];
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
@@ -407,7 +407,7 @@ it("stop: a same-name member is rehired as a new generation and the recheck fail
 	seedLedger(
 		paths,
 		[{ taskId: "t-old", target: "v5", text: "work of the old generation", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-old", target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-old.md"), generation: 1 }],
+		[{ taskId: "t-old", target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-old.md"), generation: 1 }],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 // The capture point sits right after the concurrent injection: the disk state at that moment is the real state "just written by another foreground",
@@ -423,7 +423,7 @@ it("stop: a same-name member is rehired as a new generation and the recheck fail
 			seedLedger(
 				paths,
 				[{ taskId: "t-new", target: "v5", text: "work of the new generation", sender: "boss", generation: 2, acceptedAt: 2 }],
-				[{ taskId: "t-new", target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.reports, "t-new.md"), generation: 2 }],
+				[{ taskId: "t-new", target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.root, "deliverables", "t-new.md"), generation: 2 }],
 			);
 			concurrent = ledgerBytes(paths);
 		});
@@ -455,7 +455,7 @@ it("stop: the department only changed (same generation) and the recheck fails, s
 	seedLedger(
 		paths,
 		[{ taskId: "t-w", target: "dw", text: "work of unit-e", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-w", target: "dw", assigner: "boss", assignerLabel: "boss", text: "work of unit-e", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-w.md"), generation: 1 }],
+		[{ taskId: "t-w", target: "dw", assigner: "boss", assignerLabel: "boss", text: "work of unit-e", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-w.md"), generation: 1 }],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const before = ledgerBytes(paths);
@@ -490,7 +490,7 @@ it("stop: a whole department is suspended and the recheck fails, so members stay
 	seedLedger(
 		paths,
 		[{ taskId: "t-s", target: "sw", text: "work of unit-c", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-s", target: "sw", assigner: "boss", assignerLabel: "boss", text: "work of unit-c", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-s.md"), generation: 1 }],
+		[{ taskId: "t-s", target: "sw", assigner: "boss", assignerLabel: "boss", text: "work of unit-c", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-s.md"), generation: 1 }],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const before = ledgerBytes(paths);
@@ -552,8 +552,8 @@ it("stop: /steward stop semantics do not regress, and after a real stop that mem
 			{ taskId: "t-b", target: "w2", text: "w2's work", sender: "boss", generation: 1, acceptedAt: 2 },
 		],
 		[
-			{ taskId: "t-a", target: "w1", assigner: "boss", assignerLabel: "boss", text: "w1's work", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-a.md"), generation: 1 },
-			{ taskId: "t-b", target: "w2", assigner: "boss", assignerLabel: "boss", text: "w2's work", state: "active", createdAt: 2, reportPath: join(paths.reports, "t-b.md"), generation: 1 },
+			{ taskId: "t-a", target: "w1", assigner: "boss", assignerLabel: "boss", text: "w1's work", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-a.md"), generation: 1 },
+			{ taskId: "t-b", target: "w2", assigner: "boss", assignerLabel: "boss", text: "w2's work", state: "active", createdAt: 2, reportPath: join(paths.root, "deliverables", "t-b.md"), generation: 1 },
 		],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -659,7 +659,7 @@ it("stop: after a failed recheck the same-generation task really runs again inst
 		hold.resolve();
 		await runtime.settlePending(5000);
 		expect(prompts.length, `the same-generation task must really run again after a failed recheck, only ${prompts.length} round(s) ran`).toBe(2);
-		const report = readFileSync(join(paths.reports, `${taskId}.md`), "utf8");
+		const report = readFileSync(join(paths.members, "r1", "deliverables", `${taskId}.md`), "utf8");
 		expect(report.includes("text after requeueing"), `the report should come from the requeued round: ${report}`).toBeTruthy();
 		expect(!report.includes("text of the round that was called off"), `a late reply from the round that was called off must not settle: ${report}`).toBeTruthy();
 		const finished = await runtime.finishTask("boss", taskId);
@@ -702,8 +702,8 @@ it("stop: a failed recheck never adopts a same-name new generation's tasks (only
 			paths,
 			[{ taskId: newTaskId, target: "v5", text: "work of the new generation", sender: "boss", generation: 2, acceptedAt: 2 }],
 			[
-				{ taskId: created.taskId, target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.reports, `${created.taskId}.md`), generation: 1 },
-				{ taskId: newTaskId, target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.reports, `${newTaskId}.md`), generation: 2 },
+				{ taskId: created.taskId, target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", `${created.taskId}.md`), generation: 1 },
+				{ taskId: newTaskId, target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.root, "deliverables", `${newTaskId}.md`), generation: 2 },
 			],
 		);
 		runtime.pool.abort = async () => {
@@ -733,7 +733,7 @@ it("stop: when a same-name new generation already sits in pending within the win
 	seedLedger(
 		paths,
 		[{ taskId: "t-old", target: "w1", text: "work of the old generation", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-old", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-old.md") }],
+		[{ taskId: "t-old", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-old.md") }],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 // Irreversible cleanup must happen only after the in-lock commit: a failed stop must not call mutateAssignedTasks even once.
@@ -774,8 +774,8 @@ it("stop: when a same-name new generation already sits in pending within the win
 				paths,
 				[{ taskId: "t-newgen", target: "w1", text: "work of the new generation", sender: "boss", generation: 2, acceptedAt: 2 }],
 				[
-					{ taskId: "t-old", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-old.md") },
-					{ taskId: "t-newgen", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.reports, "t-newgen.md") },
+					{ taskId: "t-old", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-old.md") },
+					{ taskId: "t-newgen", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the new generation", state: "active", createdAt: 2, reportPath: join(paths.root, "deliverables", "t-newgen.md") },
 				],
 			);
 			concurrent = ledgerBytes(paths);
@@ -815,7 +815,7 @@ it("stop: the roster changes in the window after the recheck passed but before t
 	seedLedger(
 		paths,
 		[{ taskId: "t-nine", target: "w9", text: "Ix's work", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-nine", target: "w9", assigner: "boss", assignerLabel: "boss", text: "Ix's work", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-nine.md") }],
+		[{ taskId: "t-nine", target: "w9", assigner: "boss", assignerLabel: "boss", text: "Ix's work", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-nine.md") }],
 	);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const realMutate = tasksOf(runtime).mutateAssignedTasks.bind(tasksOf(runtime));
@@ -872,7 +872,7 @@ it("stop success: legacy data that only has assigned records and no journal must
 			text: "edit A",
 			state: "active",
 			createdAt: 1,
-			reportPath: join(paths.reports, "t-old.md"),
+			reportPath: join(paths.root, "deliverables", "t-old.md"),
 		}],
 	}));
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -909,7 +909,7 @@ it("stop success: an assigned record rewritten during the stop window (identity 
 			text: "edit A",
 			state: "active",
 			createdAt: 1,
-			reportPath: join(paths.reports, "t-old.md"),
+			reportPath: join(paths.root, "deliverables", "t-old.md"),
 		}],
 	}));
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
@@ -945,7 +945,7 @@ it("stop: a late settlement writes no report, sends no receipt and touches no le
 	const { dir, paths, team } = freshProject("roster-late-settle");
 	hireMembers(team, paths, [{ name: "o1", codename: "Otis", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const reportPath = (id: string) => join(paths.reports, `${id}.md`);
+	const reportPath = (id: string) => join(paths.members, "o1", "deliverables", `${id}.md`);
 
 // Session A: really runs one order (runTask sticks), and the stop aborts it so that this order's conclusion resolves **late**.
 	const receipts: string[] = [];
@@ -1036,7 +1036,7 @@ it("stop: when the roster write fails nothing is deleted from the ledger and the
 	seedLedger(
 		paths,
 		[{ taskId: "t-k1", target: "k1", text: "work in flight", sender: "boss", generation: 1, acceptedAt: 1 }],
-		[{ taskId: "t-k1", target: "k1", assigner: "boss", assignerLabel: "boss", text: "work in flight", state: "active", createdAt: 1, reportPath: join(paths.reports, "t-k1.md"), generation: 1 }],
+		[{ taskId: "t-k1", target: "k1", assigner: "boss", assignerLabel: "boss", text: "work in flight", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-k1.md"), generation: 1 }],
 	);
 	const before = ledgerBytes(paths);
 	const generationBefore = loadTeam(paths).members.k1?.generation;

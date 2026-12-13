@@ -564,7 +564,7 @@ it("task-ledger-persist/E15(crash recovery)-In-window body must land in run.rewo
 			},
 			reworkPrompt: "[talk from boss]\nold instruction",
 			// Must be the current report's stat: otherwise `isTaskReportSettled` judges this round settled and `readTasks` filters it out right after restart.
-			priorReportKey: journal.reportStatKey(reportFile(fixture.paths, taskId)),
+			priorReportKey: journal.reportStatKey(reportFile(fixture.paths, taskId, "w1")),
 		};
 		expectDefined(row, "Precondition: row must exist").state = "active";
 		expectDefined(row, "Precondition: row must exist").reportedDone = false;
@@ -643,7 +643,7 @@ it("task-ledger-persist/E15(crash recovery)-In-window body must land in run.rewo
 			await rt2.tasks.queueTask(
 				taskId,
 				looseQueuedTask<QueuedTask>(restoredPending),
-				reportFile(fixture.paths, taskId),
+				reportFile(fixture.paths, taskId, "w1"),
 			);
 			await rt2.settlePending(8000);
 			const carriers = observed2.prompts;

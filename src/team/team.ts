@@ -65,10 +65,8 @@ export function ensureDirs(paths: StewardPaths): string[] {
 	mkdirSync(paths.root, { recursive: true });
 	const subdirs: Array<[string, string]> = [
 		[paths.agents, "role prompts"],
-		[paths.status, "member status"],
-		[paths.reports, "task reports"],
-		[paths.notes, "handover notes"],
-		[paths.sessions, "member sessions"],
+		[paths.members, "member directories"],
+		[paths.departments, "department directories"],
 		[paths.archive, "suspension archive"],
 		[paths.logs, "runtime logs"],
 		[paths.tmp, "temp files"],
@@ -809,8 +807,8 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 		if (dept.manager === name) dept.manager = "";
 	}
 
-	// Status files are runtime traces and are cleared with the roster; session files are kept.
-	const status = statusFile(paths, name);
+	// Status files are runtime traces and are cleared with the roster; session files and deliverables are kept.
+	const status = statusFile(paths, name, member.generation ?? 1);
 	if (existsSync(status)) {
 		try {
 			writeFileSync(status, "", "utf8");
@@ -1063,15 +1061,15 @@ export function reviveDepartment(team: Team, name: string): void {
 	if (Object.keys(team.dissolvedDep).length === 0) team.dissolvedDep = undefined;
 }
 
-/** Write a member state file. */
-export function setStatus(paths: StewardPaths, status: MemberStatus): void {
+/** Write a member state file (`members/<dir>/status.json`). */
+export function setStatus(paths: StewardPaths, status: MemberStatus, generation = 1): void {
 	assertSafeName(status.name, "member name");
-	writeJsonAtomic(statusFile(paths, status.name), status);
+	writeJsonAtomic(statusFile(paths, status.name, generation), status);
 }
 
 /** Read a member state; undefined when it does not exist. */
-export function getStatus(paths: StewardPaths, name: string): MemberStatus | undefined {
-	const path = statusFile(paths, assertSafeName(name, "member name"));
+export function getStatus(paths: StewardPaths, name: string, generation = 1): MemberStatus | undefined {
+	const path = statusFile(paths, assertSafeName(name, "member name"), generation);
 	try {
 		return JSON.parse(readFileSync(path, "utf8")) as MemberStatus;
 	} catch {
@@ -1082,8 +1080,8 @@ export function getStatus(paths: StewardPaths, name: string): MemberStatus | und
 /** Read all existing state files. */
 export function listStatus(paths: StewardPaths): MemberStatus[] {
 	const team = loadTeam(paths);
-	return Object.keys(team.members)
-		.map((name) => getStatus(paths, name))
+	return Object.values(team.members)
+		.map((member) => getStatus(paths, member.name, member.generation ?? 1))
 		.filter((s): s is MemberStatus => s !== undefined);
 }
 

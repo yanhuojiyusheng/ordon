@@ -67,7 +67,9 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		const board = longText(BOARD_MAX_CHARS, "named-team board line.");
 		const notes = longText(MEMBER_NOTES_MAX_CHARS, "named-team handover note.");
 		writeBoard(namedPaths, board);
-		writeFileSync(notesFile(namedPaths, "w1"), notes, "utf8");
+		const notePath = notesFile(namedPaths, "w1");
+		mkdirSync(join(namedPaths.members, "w1"), { recursive: true });
+		writeFileSync(notePath, notes, "utf8");
 		const longGoal = "named-team oversized task body.".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 11));
 		const bodyPath = taskBodyFile(namedPaths, "t-named-long");
 		mkdirSync(join(namedPaths.root, "tasks"), { recursive: true });
@@ -103,6 +105,7 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		// 2) Default team: paths all land under `.pi/steward/teams/default/` (correct absolute prefix, readable content).
 		ensureDirs(paths);
 		writeBoard(paths, board);
+		mkdirSync(join(paths.members, "w1"), { recursive: true });
 		writeFileSync(notesFile(paths, "w1"), notes, "utf8");
 		const defBody = taskBodyFile(paths, "t-def-long");
 		mkdirSync(join(paths.root, "tasks"), { recursive: true });

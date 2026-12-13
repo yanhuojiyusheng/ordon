@@ -375,7 +375,7 @@ export class StewardRuntime {
 		this.pool = new RackPool({
 			cwd: options.cwd,
 			rackSize: this.config.rackSize,
-			sessionsDir: this.paths.sessions,
+			sessionsDir: this.paths.members,
 			stewardRoot: this.paths.root,
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
@@ -2626,7 +2626,7 @@ export class StewardRuntime {
 				destPath = `task:${cleanTaskId}`;
 			} else {
 				// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
-				destPath = notesFile(this.paths, target.name);
+				destPath = notesFile(this.paths, target.name, target.generation ?? 1);
 				prependBoundedNote(
 					destPath,
 					`[${sender.codename}] ${event.text}`,
@@ -3650,7 +3650,7 @@ export class StewardRuntime {
 			this.saveTaskNote(resolved, cleanTaskId, content, "replace");
 			dest = `task:${cleanTaskId}`;
 		} else {
-			dest = notesFile(this.paths, resolved);
+			dest = notesFile(this.paths, resolved, this.team.members[resolved]?.generation ?? 1);
 			// // Atomic write + path lock: shares the same lock as prependBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
 			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, content));
 		}
@@ -3679,7 +3679,7 @@ export class StewardRuntime {
 			this.saveTaskNote(resolved, cleanTaskId, text, "prepend", authorLabel);
 			dest = `task:${cleanTaskId}`;
 		} else {
-			dest = notesFile(this.paths, resolved);
+			dest = notesFile(this.paths, resolved, this.team.members[resolved]?.generation ?? 1);
 			prependBoundedNote(
 				dest,
 				`[${authorLabel}] ${text}`,
@@ -3705,7 +3705,7 @@ export class StewardRuntime {
 	 *  * notes are only optional hints and must never bring down status-block generation or dispatch because of one failed read; the next refresh reads again, so recovery is automatic once the file is repaired.
 	 */
 	readNotes(name: string): string | undefined {
-		const path = notesFile(this.paths, name);
+		const path = notesFile(this.paths, name, this.team.members[name]?.generation ?? 1);
 		if (!existsSync(path)) return undefined;
 		try {
 			return readFileSync(path, "utf8");
@@ -4061,7 +4061,8 @@ export class StewardRuntime {
 				summary: text,
 			});
 			await this.pool.insert(target, messageFrom("user", text), undefined, "steer");
-			return { taskId, target, reply: "", reportPath: reportFile(this.paths, taskId) };
+			const targetGen = this.team.members[target]?.generation ?? 1;
+			return { taskId, target, reply: "", reportPath: this.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.paths, taskId, target, targetGen) };
 		}
 		return this.talk(target, text, false, undefined, "user");
 	}

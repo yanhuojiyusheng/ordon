@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import { reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import { RackNotSentError } from "../rack/host.js";
@@ -704,6 +704,7 @@ export class DeliveryController {
 				parentTaskId?: string;
 				rootTaskId?: string;
 				text: string;
+				reportPath?: string;
 				createdAt: number;
 			} | undefined;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
@@ -721,6 +722,7 @@ export class DeliveryController {
 						parentTaskId: rec.parentTaskId,
 						rootTaskId: rec.rootTaskId,
 						text: rec.text,
+						reportPath: rec.reportPath,
 						createdAt: rec.createdAt,
 					};
 					tasks.delete(doneTaskId);
@@ -734,7 +736,7 @@ export class DeliveryController {
 				afterWrite: (res) => {
 					if (!standaloneExplorerAutoClose || !res.registered || !closedExplorerSnapshot || this.host.closing) return;
 					const now = Date.now();
-					const reportPath = reportFile(this.host.paths, doneTaskId);
+					const reportPath = closedExplorerSnapshot.reportPath ?? reportFile(this.host.paths, doneTaskId, sender.name, sender.generation ?? 1);
 					const reportBody = renderReport({
 						taskId: doneTaskId,
 						member: sender.name,
@@ -743,12 +745,12 @@ export class DeliveryController {
 						delivery: event.text,
 						startedAt: closedExplorerSnapshot.createdAt,
 						finishedAt: now,
-						sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name),
+						sessionFile: this.host.pool.sessionOf(sender.name) ?? sessionFile(this.host.paths, sender.name, sender.generation ?? 1),
 						selfEdits: this.host.planState.selfEditCount,
 						outcome: { status: "done", text: event.text },
 					});
 					try {
-						mkdirSync(this.host.paths.reports, { recursive: true });
+						mkdirSync(dirname(reportPath), { recursive: true });
 						const tmp = `${reportPath}.${process.pid}.tmp`;
 						writeFileSync(tmp, reportBody, "utf8");
 						renameSync(tmp, reportPath);

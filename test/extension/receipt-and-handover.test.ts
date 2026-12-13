@@ -3,7 +3,7 @@ import type { Team } from "../../src/team/types.js";
 import * as __load1 from "../../src/extension/steward.js";
 import * as __load3 from "../../src/project/crash-log.js";
 import * as __load4 from "../../src/project/paths.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { reportFile, stewardPaths } from "../../src/project/paths.js";
 import { alignDepartments } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import * as __load0 from "../../src/tools/member/report.js";
@@ -213,7 +213,7 @@ it("receipt routing: boss-dispatched work goes to the boss conversation; a vanis
 		toMember.push({ name, text });
 		return "";
 	};
-	await runtime.executeTask("t-boss-1", "w1", "look into README", join(paths.reports, "t-boss-1.md"));
+	await runtime.executeTask("t-boss-1", "w1", "look into README", reportFile(paths, "t-boss-1", "w1"));
 	expect(toBoss.some((t) => /^\[reply from Alex\] \(task t-boss-1, report /.test(t)), `boss-dispatched work should land in the boss conversation: ${JSON.stringify(toBoss)}`).toBeTruthy();
 	expect(toMember.length, "boss-dispatched work must not push receipts into member sessions").toBe(0);
 	toBoss.length = 0;

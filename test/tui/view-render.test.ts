@@ -901,8 +901,8 @@ it("view/hydrate-member: restart restores recent output and preview from member 
 	saveTeam(paths, team);
 
 	// Write a real-format member session jsonl (multi-line body plus a toolCall carrying sensitive arguments).
-	mkdirSync(paths.sessions, { recursive: true });
 	const sessPath = dev<{ sessionFile: string }>(team.members.w1).sessionFile;
+	mkdirSync(join(paths.members, "w1"), { recursive: true });
 	writeFileSync(
 		sessPath,
 		[
@@ -943,8 +943,8 @@ it("view/hydrate-member: restart restores recent output and preview from member 
 	expect(!restored.recent.join("\n").includes("sk-secret-999"), "restored history must not leak tool-arg secrets (M13)").toBeTruthy();
 	expect(restored.preview?.text?.includes("Conclusion: palette cache fixed"), `restart restores a single-line preview for panels and cards：${JSON.stringify(restored.preview)}`).toBeTruthy();
 
-	// The on-disk status/w1.json stays strictly redacted (no recent / preview / lastText / currentTool).
-	const diskStatus = JSON.parse(readFileSync(join(paths.status, "w1.json"), "utf8"));
+	// The on-disk members/w1/status.json stays strictly redacted (no recent / preview / lastText / currentTool).
+	const diskStatus = JSON.parse(readFileSync(join(paths.members, "w1", "status.json"), "utf8"));
 	expect(diskStatus.recent === undefined && diskStatus.preview === undefined && diskStatus.lastText === undefined && diskStatus.currentTool === undefined, `status json must stay M13-redacted：${JSON.stringify(diskStatus)}`).toBeTruthy();
 });
 

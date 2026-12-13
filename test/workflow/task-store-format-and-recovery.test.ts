@@ -238,7 +238,7 @@ it("task-ledger-persist/D15-Queued rework round submits before start: residual r
 			aRow?.state === "pending_review" && wtA && existsSync(wtA.path),
 			`Precondition: A's first round must be pending review and keep worktree: ${JSON.stringify({ state: aRow?.state, wtA })}`,
 		).toBeTruthy();
-		const report1 = readFileSync(reportFile(fixture.paths, aId));
+		const report1 = readFileSync(reportFile(fixture.paths, aId, "w1"));
 		await rt.createTask("w1", "Task B: occupy member", undefined, undefined, {
 			isolate: true,
 		});
@@ -295,11 +295,11 @@ it("task-ledger-persist/D15-Queued rework round submits before start: residual r
 			`residual run after submit report must be cleared: ${JSON.stringify(healed?.run)}`,
 		).toBe(undefined);
 		expect(
-			!report1.equals(readFileSync(reportFile(fixture.paths, aId))),
+			!report1.equals(readFileSync(reportFile(fixture.paths, aId, "w1"))),
 			"The rework round's delivery must be persisted as a new report (the old code left the report in the round before rework)",
 		).toBeTruthy();
 		expect(
-			readFileSync(reportFile(fixture.paths, aId), "utf8").includes(
+			readFileSync(reportFile(fixture.paths, aId, "w1"), "utf8").includes(
 				"delivery body of the rework round",
 			),
 			"The new report body must be exactly the delivered content of this report(done)",
@@ -394,7 +394,7 @@ it("task-ledger-persist/D16-Legacy pending-review residual rows from old code: d
 			isolate: true,
 			reworkWorktree: wtA,
 			reworkPrompt: `Bounce back: ${aId} please continue revising`,
-			priorReportKey: journal.reportStatKey(reportFile(fixture.paths, aId)),
+			priorReportKey: journal.reportStatKey(reportFile(fixture.paths, aId, "w1")),
 		};
 		writeTaskLedger(fixture.paths, ledger);
 		rt.tasks.reloadAssignedTasks();
@@ -403,7 +403,7 @@ it("task-ledger-persist/D16-Legacy pending-review residual rows from old code: d
 			"Precondition: residue must exist",
 		);
 		expect(
-			journal.reportStatKey(reportFile(fixture.paths, aId)),
+			journal.reportStatKey(reportFile(fixture.paths, aId, "w1")),
 			`Synthetic precondition: priorReportKey must match current report stat: ${JSON.stringify(residue?.run?.priorReportKey)}`,
 		).toBe(residue?.run?.priorReportKey);
 		expect(

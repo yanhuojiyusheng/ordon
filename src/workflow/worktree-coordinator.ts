@@ -232,6 +232,7 @@ export class WorktreeCoordinator {
 					teamName: this.paths.teamName,
 					allowDirty: true,
 					owner: target,
+					ownerGeneration: team.members[target]?.generation ?? 1,
 					department: ownerDept,
 					...(assigner ? { assigner } : {}),
 					...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
@@ -1106,7 +1107,7 @@ export class WorktreeCoordinator {
 			const dept = lookupMemberDept(record.owner);
 			if (dept !== undefined) return dept;
 		}
-		const rpt = reportFile(this.paths, record.taskId);
+		const rpt = taskRec?.reportPath ?? reportFile(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1);
 		if (existsSync(rpt)) {
 			try {
 				const raw = readFileSync(rpt, "utf8");

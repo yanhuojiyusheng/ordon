@@ -730,9 +730,12 @@ export class TaskController {
 				// `requireExistingRow` is mandatory here, exactly like `startRework`/`resumeOne`: the quiesce+abort window spans an `await`, so another
 				// front-end may already have settled this ticket; rebuilding it from this stale snapshot would resurrect a settled row, run one more
 				// round and overwrite the report that front-end just published. A missing row instead throws `RowVanished`, which drops the slot above.
-				void this.queueTask(taskId, { ...task, cancellation: new AbortController(), resuming: true }, reportFile(this.host.paths, taskId), {
-					requireExistingRow: true,
-				}).catch(() => {});
+				void this.queueTask(
+					taskId,
+					{ ...task, cancellation: new AbortController(), resuming: true },
+					this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, task.target, task.generation),
+					{ requireExistingRow: true },
+				).catch(() => {});
 				resumed += 1;
 			} catch (error) {
 				this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
@@ -887,7 +890,7 @@ export class TaskController {
 	 * so a failed write or retry cannot pollute this round's credential early.
 	 */
 	private backfillPriorReportKey(rec: AssignedTaskRecord): void {
-		const key = reportStatKey(rec.reportPath ?? reportFile(this.host.paths, rec.taskId));
+		const key = reportStatKey(rec.reportPath ?? reportFile(this.host.paths, rec.taskId, rec.target, rec.generation));
 		if (rec.run && !rec.run.priorReportKey) rec.run.priorReportKey = key;
 	}
 
@@ -2259,7 +2262,8 @@ export class TaskController {
 
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
-		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId);
+		const targetGen = target === "boss" ? 1 : (record?.generation ?? pendingJob?.generation ?? this.host.team.members[target]?.generation ?? 1);
+		const reportPath = record?.reportPath ?? reportFile(this.host.paths, cleanId, target, targetGen);
 
 		// Cross-foreground cancellation protection: if the ticket is running in another foreground session that is still online, this foreground cannot abort its turn, so refuse directly instead of faking a successful cancellation.
 		if (outcome === "cancelled" && !pendingJob) {
@@ -2549,7 +2553,7 @@ export class TaskController {
 					finalReply = replyStr;
 					if (replyStr || !existsSync(reportPath)) {
 						try {
-							mkdirSync(this.host.paths.reports, { recursive: true });
+							mkdirSync(dirname(reportPath), { recursive: true });
 							const body = renderReport({
 								taskId: cleanId,
 								member: target,
@@ -2559,7 +2563,7 @@ export class TaskController {
 								error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 								startedAt: snap.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
 								finishedAt,
-								sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)),
+								sessionFile: target === "boss" ? "boss" : (this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, targetGen)),
 								selfEdits: this.host.planState.selfEditCount,
 								planMarkdown: renderPlanMarkdownSection(snap.plan),
 								outcome: {
@@ -3493,7 +3497,8 @@ export class TaskController {
 			throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
 		}
 		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
-		const reportPath = reportFile(this.host.paths, taskId);
+		const targetMember = this.host.team.members[target];
+		const reportPath = reportFile(this.host.paths, taskId, target, targetMember?.generation ?? 1);
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
 			throw new Error(`Task ${taskId} already exists`);
 		}
@@ -3839,7 +3844,8 @@ export class TaskController {
 			// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
 			// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
 			// A disk failure here must not fake success, nor merge n errors into one count.
-			if (this.resumeOne(taskId, resumingPending, reportFile(this.host.paths, taskId))) resumed += 1;
+			const resumeReportPath = this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, task.target, task.generation);
+			if (this.resumeOne(taskId, resumingPending, resumeReportPath)) resumed += 1;
 		}
 		for (const { target, generation } of backfillTargets.values()) {
 			this.ensureActiveUsageBuckets(target, generation, this.host.usageOf(target));
@@ -3929,7 +3935,7 @@ export class TaskController {
 			if (this.host.options.sessionId && run.sessionId && run.sessionId !== this.host.options.sessionId) return false;
 			const startedAt = run.started?.at;
 			if (startedAt === undefined) return false;
-			const snap = reportSnapshot(reportFile(this.host.paths, rec.taskId));
+			const snap = reportSnapshot(rec.reportPath ?? reportFile(this.host.paths, rec.taskId, rec.target, rec.generation));
 			return snap !== undefined && snap.mtimeMs > startedAt;
 		};
 		// Scan the candidate reports first in the same way: with no matching row, no lock is taken and no ledger is written.
@@ -4065,7 +4071,7 @@ export class TaskController {
 							...(assignerMember?.generation !== undefined ? { assignerGeneration: assignerMember.generation } : {}),
 							text: pending.text,
 							state: "active",
-							reportPath: reportFile(this.host.paths, taskId),
+							reportPath: reportFile(this.host.paths, taskId, pending.target, pending.generation),
 							createdAt: Date.now(),
 							generation: pending.generation,
 							run: toRunSnapshot(pending, sessionId),
@@ -4563,7 +4569,7 @@ export class TaskController {
 					delivery: deliveryText || undefined,
 					startedAt,
 					finishedAt: Date.now(),
-					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
+					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation),
 					selfEdits: this.host.planState.selfEditCount,
 					// Never reuse this round's failure text: an abort's `outcome` is `cancelled`, which is a run state, not delivery content.
 					outcome: { status: "done", text: "" },
@@ -4574,7 +4580,7 @@ export class TaskController {
 				// never again a lost-report window of "ledger already cleared run, report not yet renamed".
 				try {
 					if (existsSync(reportPath) && statSync(reportPath).isDirectory()) return undefined;
-					mkdirSync(this.host.paths.reports, { recursive: true });
+					mkdirSync(dirname(reportPath), { recursive: true });
 					writeFileSync(tmp, body, "utf8");
 					renameSync(tmp, reportPath);
 					published = true;
@@ -4854,7 +4860,7 @@ export class TaskController {
 					error: archivedAsDelivered ? undefined : error,
 					startedAt,
 					finishedAt,
-					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target),
+					sessionFile: this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation),
 					selfEdits: this.host.planState.selfEditCount,
 					outcome: archivedAsDelivered
 						? { status: "done", text: res.text }
@@ -4862,7 +4868,7 @@ export class TaskController {
 					cleanupWarning,
 				});
 				try {
-					mkdirSync(this.host.paths.reports, { recursive: true });
+					mkdirSync(dirname(reportPath), { recursive: true });
 					const tmp = `${reportPath}.${process.pid}.tmp`;
 					writeFileSync(tmp, body, "utf8");
 					renameSync(tmp, reportPath);
@@ -4936,7 +4942,7 @@ export class TaskController {
 			// only one explicit warning is left, awaiting the dispatcher's retry. Never fall back to the row in this process's memory: that would conjure up a fake
 			// "report received / awaiting review" while nothing at all changed on disk (data from a stale process never counts).
 			this.host.onWarning(
-				`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target)}).`,
+				`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${this.host.pool.sessionOf(target) ?? sessionFile(this.host.paths, target, pending.generation)}).`,
 			);
 			this.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
 				kind: "cancelled",
@@ -5051,7 +5057,7 @@ export class TaskController {
 				if (this.host.pending.get(otherId) === otherPending) this.host.pending.delete(otherId);
 				continue;
 			}
-			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId);
+			const otherReportPath = otherAssigned?.reportPath ?? reportFile(this.host.paths, otherId, otherPending.target, otherPending.generation);
 			try {
 				// Same rule as `recoverQuiesced`: this survivor was only read from memory, and the ticket may have been settled by another front-end while
 				// the aborted shared turn was winding down, so a re-enqueue must never rebuild its row (this call is synchronous, so a `RowVanished`

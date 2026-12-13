@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { readFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG, type MemberStatus } from "../../src/team/types.js";
@@ -15,13 +15,13 @@ function projectWithWorker(tag: string) {
 	return fixture;
 }
 
-function readStatus(statusDir: string, name: string): MemberStatus {
-	return JSON.parse(readFileSync(join(statusDir, `${name}.json`), "utf8")) as MemberStatus;
+function readStatus(membersDir: string, name: string): MemberStatus {
+	return JSON.parse(readFileSync(join(membersDir, name, "status.json"), "utf8")) as MemberStatus;
 }
 
 it("status: hydrate keeps a run owned by another live tracker and recovers it after that tracker stops", () => {
 	const { paths } = projectWithWorker("status-owner-live");
-	const statusDir = paths.status;
+	const statusDir = paths.members;
 	const tracker1 = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	const tracker2 = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	try {
@@ -51,7 +51,7 @@ it("status: hydrate keeps a run owned by another live tracker and recovers it af
 
 it("status: tick adopts a live owner that starts after local recovery", () => {
 	const { paths } = projectWithWorker("status-owner-adopt");
-	const statusDir = paths.status;
+	const statusDir = paths.members;
 	const tracker1 = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	const tracker2 = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	try {
@@ -81,12 +81,12 @@ it("status: flushActiveDurations skips a foreign run segment", () => {
 	});
 	try {
 		tracker1.begin("w1", "t-shared");
-		const owned = readStatus(paths.status, "w1");
+		const owned = readStatus(paths.members, "w1");
 		tracker2.hydrate();
 		tracker2.flushActiveDurations(Date.now() + DEFAULT_CONFIG.stallTimeoutMs * 3);
 		expect(tracker2.get("w1")?.totalActiveMs, "a mirrored segment must not enter local active time").toBe(owned.totalActiveMs);
 		expect(activeMs, "a mirrored segment must not be reported to team.json").toBeUndefined();
-		expect(readStatus(paths.status, "w1")
+		expect(readStatus(paths.members, "w1")
 			.totalActiveMs, "flush must not rewrite the owner's file").toBe(owned.totalActiveMs);
 	} finally {
 		tracker1.stop();
@@ -104,11 +104,11 @@ it("status: a vanished owner file drops the mirrored segment instead of billing 
 	const now = Date.now();
 	try {
 		tracker1.begin("w1", "t-shared");
-		const owned = readStatus(paths.status, "w1");
+		const owned = readStatus(paths.members, "w1");
 		tracker2.hydrate();
 		expect(tracker2.get("w1")?.state, "the live owner is mirrored").toBe("running");
 
-		unlinkSync(join(paths.status, "w1.json"));
+		unlinkSync(join(paths.members, "w1", "status.json"));
 		tracker2.tick(now + DEFAULT_CONFIG.stallTimeoutMs * 3);
 		expect(tracker2.get("w1")?.state, "a vanished owner file leaves no live mirrored segment").toBe("idle");
 
@@ -132,7 +132,7 @@ it("runtime: a second runtime start preserves the first runtime's live member", 
 		runtime1.tracker.begin("w1", "t-shared");
 		runtime2.start();
 		expect(runtime2.tracker.get("w1")?.state, "the second runtime must not interrupt the first runtime's live member").toBe("running");
-		expect(readStatus(paths.status, "w1").state, "the second runtime must not rewrite the first runtime's status").toBe("running");
+		expect(readStatus(paths.members, "w1").state, "the second runtime must not rewrite the first runtime's status").toBe("running");
 
 		runtime1.stop();
 		runtime2.tracker.tick(Date.now() + DEFAULT_CONFIG.stallTimeoutMs * 3);
@@ -157,7 +157,7 @@ it("runtime: another runtime mirrors the owner finishing as idle", () => {
 		runtime1.tracker.finish("w1");
 		runtime2.tracker.tick(Date.now() + DEFAULT_CONFIG.stallTimeoutMs * 3);
 		expect(runtime2.tracker.get("w1")?.state, "the mirror converges to the owner's idle status").toBe("idle");
-		expect(readStatus(paths.status, "w1").state, "the second runtime never writes its mirror").toBe("idle");
+		expect(readStatus(paths.members, "w1").state, "the second runtime never writes its mirror").toBe("idle");
 	} finally {
 		runtime2.stop();
 	}
@@ -165,7 +165,8 @@ it("runtime: another runtime mirrors the owner finishing as idle", () => {
 
 it("status: hydrate still recovers a run whose real process crashed", async () => {
 	const { paths } = projectWithWorker("status-owner-crash");
-	const statusPath = join(paths.status, "w1.json");
+	const statusPath = join(paths.members, "w1", "status.json");
+	mkdirSync(dirname(statusPath), { recursive: true });
 	const now = Date.now() - 5000;
 	const script = `
 const fs = require("node:fs");
@@ -191,8 +192,8 @@ fs.writeFileSync(${JSON.stringify(statusPath)}, JSON.stringify({
 	try {
 		tracker.hydrate();
 		expect(tracker.get("w1")?.state, "an owner whose process is gone is still recovered").toBe("interrupted");
-		expect(readStatus(paths.status, "w1").state, "crash recovery rewrites the abandoned status").toBe("interrupted");
-		expect(readStatus(paths.status, "w1").runOwner, "crash recovery clears the dead owner").toBeUndefined();
+		expect(readStatus(paths.members, "w1").state, "crash recovery rewrites the abandoned status").toBe("interrupted");
+		expect(readStatus(paths.members, "w1").runOwner, "crash recovery clears the dead owner").toBeUndefined();
 	} finally {
 		tracker.stop();
 	}
@@ -244,7 +245,7 @@ it("status: idle foreign member leaves foreignRuns so local persist writes succe
 
 		// Local persist must now land on disk instead of silently returning early.
 		runtime2.tracker.setPlan("w1", { done: 1, total: 2, current: "step 2" });
-		const persisted = readStatus(paths.status, "w1");
+		const persisted = readStatus(paths.members, "w1");
 		expect(persisted.planDone).toBe(1);
 		expect(persisted.planTotal).toBe(2);
 	} finally {

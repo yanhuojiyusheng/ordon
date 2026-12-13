@@ -56,7 +56,7 @@ const entries = () =>
 const assistants = () => entries().filter((e) => e.type === "message" && e.message?.role === "assistant").length;
 const receipts = () => entries().filter((e) => e.type === "custom_message" && e.customType === "steward-receipt").length;
 
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
+const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
 	pool.bindSession("w1", file);
 	pool.bindGeneration("w1", 1);

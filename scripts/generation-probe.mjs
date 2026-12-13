@@ -38,7 +38,7 @@ const timeout = setTimeout(() => {
 }, 240_000);
 timeout.unref();
 
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.sessions });
+const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
 	// Generation 1: hire normally, say one sentence, and leave a trace in the session file.
 	pool.bindSession("lin", sessionFile(paths, "lin", 1));
@@ -62,8 +62,8 @@ try {
 		!/apple/.test(reply),
 		reply.trim().replace(/\s+/g, " ").slice(0, 60),
 	);
-	const firstPath = join(paths.sessions, "lin.jsonl");
-	const secondPath = join(paths.sessions, "lin.2.jsonl");
+	const firstPath = join(paths.members, "lin", "session.jsonl");
+	const secondPath = join(paths.members, "lin-g2", "session.jsonl");
 	check("each generation writes its own session file", firstPath !== secondPath && readFileSync(secondPath, "utf8").length > 0);
 
 	// The extension must be bound: otherwise `session_start` never fires and any extension hanging off it

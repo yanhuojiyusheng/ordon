@@ -90,7 +90,7 @@ it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manag
 					assignerGeneration: 1,
 					text: "Sub-department task left over before the vacancy",
 					state: "active",
-					reportPath: join(paths.reports, "t-orphan-cache.md"),
+					reportPath: join(paths.root, "deliverables", "t-orphan-cache.md"),
 					createdAt: Date.now() - 1000,
 				});
 				markDirty(undefined);
@@ -198,7 +198,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-root-a",
 					text: "Goal A: doc update",
 					state: "active",
-					reportPath: join(paths.reports, "t-root-a.md"),
+					reportPath: join(paths.root, "deliverables", "t-root-a.md"),
 					createdAt: now - 5000,
 				});
 // Root task B -> level-1 manager order -> level-2 manager order -> level-3 grandchild order (invisible to boss by default across two levels)
@@ -210,7 +210,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-root-b",
 					text: "Goal B: cache refactor",
 					state: "active",
-					reportPath: join(paths.reports, "t-root-b.md"),
+					reportPath: join(paths.root, "deliverables", "t-root-b.md"),
 					createdAt: now - 4000,
 				});
 				tasks.set("t-l1", {
@@ -222,7 +222,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-root-b",
 					text: "Top-level coordination",
 					state: "pending_review",
-					reportPath: join(paths.reports, "t-l1.md"),
+					reportPath: join(paths.root, "deliverables", "t-l1.md"),
 					createdAt: now - 3000,
 				});
 				tasks.set("t-l2", {
@@ -235,7 +235,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-root-b",
 					text: "Second-level cache split",
 					state: "pending_review",
-					reportPath: join(paths.reports, "t-l2.md"),
+					reportPath: join(paths.root, "deliverables", "t-l2.md"),
 					createdAt: now - 2000,
 				});
 				tasks.set("t-leaf", {
@@ -248,7 +248,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-root-b",
 					text: "Third-level write-lock implementation",
 					state: "active",
-					reportPath: join(paths.reports, "t-leaf.md"),
+					reportPath: join(paths.root, "deliverables", "t-leaf.md"),
 					createdAt: now - 1000,
 				});
 // A user-direct independent order (standalone rootTaskId === itself)
@@ -260,7 +260,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-user-indep",
 					text: "User ad-hoc direct task",
 					state: "active",
-					reportPath: join(paths.reports, "t-user-indep.md"),
+					reportPath: join(paths.root, "deliverables", "t-user-indep.md"),
 					createdAt: now - 500,
 				});
 				markDirty(undefined);
@@ -302,7 +302,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-cancel-parent",
 					text: "Parent task to cancel",
 					state: "active",
-					reportPath: join(paths.reports, "t-cancel-parent.md"),
+					reportPath: join(paths.root, "deliverables", "t-cancel-parent.md"),
 					createdAt: Date.now(),
 				});
 				tasks.set("t-cancel-child", {
@@ -315,7 +315,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 					rootTaskId: "t-cancel-parent",
 					text: "Open child task",
 					state: "active",
-					reportPath: join(paths.reports, "t-cancel-child.md"),
+					reportPath: join(paths.root, "deliverables", "t-cancel-child.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);
@@ -391,7 +391,7 @@ it("P1 regression: a cross-department transferred manager's receipts are redirec
 					assignerDepartment: "dept_a",
 					text: "Old department task",
 					state: "pending_review",
-					reportPath: join(paths.reports, "t-cross-mgr.md"),
+					reportPath: join(paths.root, "deliverables", "t-cross-mgr.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);
@@ -464,7 +464,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					rootTaskId: "t-gp",
 					text: "Grandparent task",
 					state: "pending_review",
-					reportPath: join(paths.reports, "t-gp.md"),
+					reportPath: join(paths.root, "deliverables", "t-gp.md"),
 					createdAt: Date.now(),
 				});
 				tasks.set("t-mid", {
@@ -477,7 +477,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					rootTaskId: "t-gp",
 					text: "Intermediate task",
 					state: "active",
-					reportPath: join(paths.reports, "t-mid.md"),
+					reportPath: join(paths.root, "deliverables", "t-mid.md"),
 					createdAt: Date.now(),
 				});
 				tasks.set("t-grand", {
@@ -490,7 +490,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					rootTaskId: "t-gp",
 					text: "Grandchild task",
 					state: "active",
-					reportPath: join(paths.reports, "t-grand.md"),
+					reportPath: join(paths.root, "deliverables", "t-grand.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);
@@ -538,7 +538,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					rootTaskId: "t-boss-root",
 					text: "Sole boss root task",
 					state: "active",
-					reportPath: join(paths.reports, "t-boss-root.md"),
+					reportPath: join(paths.root, "deliverables", "t-boss-root.md"),
 					createdAt: Date.now(),
 				});
 				tasks.set("t-user-focus", {
@@ -548,7 +548,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					assignerLabel: "user",
 					text: "User focus direct task",
 					state: "active",
-					reportPath: join(paths.reports, "t-user-focus.md"),
+					reportPath: join(paths.root, "deliverables", "t-user-focus.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);
@@ -571,7 +571,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 					assignerDepartment: "d2",
 					text: "Dual-vacancy leftover task",
 					state: "pending_review",
-					reportPath: join(paths.reports, "t-l2-orphan.md"),
+					reportPath: join(paths.root, "deliverables", "t-l2-orphan.md"),
 					createdAt: Date.now(),
 				});
 				markDirty(undefined);
@@ -1080,7 +1080,7 @@ it("Usage attribution: if a member is moved out of the department while running 
 			}
 			return { status: "done", text: "completed" };
 		};
-		await runtime.executeTask("t-usage-move", "w1", "test attribution", `${paths.reports}/t-usage-move.md`);
+		await runtime.executeTask("t-usage-move", "w1", "test attribution", `${paths.root}/deliverables/t-usage-move.md`);
 		const rec = runtime.taskMetrics().find((m) => m.taskId === "t-usage-move");
 		expect(rec, `metrics should be written: ${JSON.stringify(runtime.taskMetrics())}`).toBeTruthy();
 		expect(
@@ -1178,7 +1178,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				assignerLabel: "boss",
 				text: "m1's own task",
 				state: "active",
-				reportPath: `${paths.reports}/t-m1-own.md`,
+				reportPath: `${paths.root}/deliverables/t-m1-own.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1189,7 +1189,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				assignerLabel: "boss",
 				text: "w1's in-progress task",
 				state: "active",
-				reportPath: `${paths.reports}/t-w1-act.md`,
+				reportPath: `${paths.root}/deliverables/t-w1-act.md`,
 				createdAt: now,
 				generation: 1,
 				run: { sender: "boss", generation: 1, acceptedAt: now },
@@ -1202,7 +1202,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				text: "w2's task pending review",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-w2-rev.md`,
+				reportPath: `${paths.root}/deliverables/t-w2-rev.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1213,7 +1213,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				assignerLabel: "user",
 				text: "User direct task",
 				state: "active",
-				reportPath: `${paths.reports}/t-w1-usr.md`,
+				reportPath: `${paths.root}/deliverables/t-w1-usr.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1225,7 +1225,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				text: "w4's task pending two-step handover",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-w4-move.md`,
+				reportPath: `${paths.root}/deliverables/t-w4-move.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1235,7 +1235,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 			taskId: "t-w1-act",
 			target: "w1",
 			text: "w1's in-progress task",
-			reportPath: `${paths.reports}/t-w1-act.md`,
+			reportPath: `${paths.root}/deliverables/t-w1-act.md`,
 			assigner: "boss",
 			sender: "boss",
 			generation: 1,
@@ -1302,7 +1302,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				assignerGeneration: 1,
 				text: "m2's own first-level department task",
 				state: "active",
-				reportPath: `${paths.reports}/t-m2-own.md`,
+				reportPath: `${paths.root}/deliverables/t-m2-own.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1316,7 +1316,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				text: "w3's first-level department task",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-w3-sub.md`,
+				reportPath: `${paths.root}/deliverables/t-w3-sub.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -1359,7 +1359,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 				assignerGeneration: 1,
 				text: "Task moved into the new department together with q1",
 				state: "active",
-				reportPath: `${paths.reports}/t-q1-follow.md`,
+				reportPath: `${paths.root}/deliverables/t-q1-follow.md`,
 				createdAt: now,
 				generation: 1,
 			});

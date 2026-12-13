@@ -1319,7 +1319,7 @@ async function openMemberSession(
 		typeof cmd.sessionsRoot === "string" && cmd.sessionsRoot.trim()
 			? resolve(cmd.sessionsRoot.trim())
 			: typeof cmd.stewardRoot === "string" && cmd.stewardRoot.trim()
-				? join(cmd.stewardRoot.trim(), "sessions")
+				? join(cmd.stewardRoot.trim(), "members")
 				: undefined;
 	const unavailable = typeof cmd.sessionFileUnavailable === "string" ? cmd.sessionFileUnavailable.trim() : "";
 	if (unavailable) {

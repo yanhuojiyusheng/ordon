@@ -114,17 +114,17 @@ it("task-ledger-persist/E33-Window rework adds priorReportKey to first-run run: 
 			taskId,
 			text: "conclusion: delivery complete per the appended instruction",
 		});
+		const reportPath = reportFile(fixture.paths, taskId, "w1");
 		tasksInternals(rt.tasks).settleDeliveredReport({
 			taskId,
 			pending: { ...livePending, started: undefined },
-			reportPath: reportFile(fixture.paths, taskId),
+			reportPath,
 			startedAt: expectDefined(
 				livePending.acceptedAt,
 				"Precondition: pending must have acceptedAt",
 			),
 			cleanupWarning: undefined,
 		});
-		const reportPath = reportFile(fixture.paths, taskId);
 		expect(
 			existsSync(reportPath),
 			"Precondition: settle must publish the report to disk",
@@ -140,6 +140,9 @@ it("task-ledger-persist/E33-Window rework adds priorReportKey to first-run run: 
 		).not.toBe(undefined);
 		const settled = journal.isTaskReportSettled(fixture.paths, {
 			taskId,
+			target: "w1",
+			generation: 1,
+			reportPath,
 			reworkPrompt: expectDefined(
 				settledRow?.run?.reworkPrompt,
 				"Precondition: run must retain the body of this rework",
@@ -676,7 +679,7 @@ it("task-ledger-persist/H2-Submit report publishes report before clearing run: o
 			markDirty();
 			return true;
 		});
-		const reportPath = reportFile(fixture.paths, task.taskId);
+		const reportPath = task.reportPath;
 		rmSync(reportPath, { force: true });
 		const restore = breakLedgerWrite(fixture.paths);
 		try {
@@ -750,16 +753,15 @@ it("task-ledger-persist/H-new-Report persist failure (report path occupied by di
 		if (gated) await gate;
 		return doneOutcome("conclusion: delivery complete");
 	};
-	const reportsDir = dirname(reportFile(fixture.paths, "probe"));
-	const leftovers = () =>
-		readdirSync(reportsDir).filter((name) => name.endsWith(".tmp"));
+	const leftoversOf = (dirPath: string) =>
+		existsSync(dirPath) ? readdirSync(dirPath).filter((name) => name.endsWith(".tmp")) : [];
 	try {
 		// Scenario A: when the member delivers and publishes (settleTaskOutcome) the report path is occupied by a directory => rename fails
 		const a = await rt.createTask(
 			"w1",
 			"Submit report publish failure scenario",
 		);
-		const reportA = reportFile(fixture.paths, a.taskId);
+		const reportA = a.reportPath;
 		rmSync(reportA, { force: true });
 		mkdirSync(reportA, { recursive: true });
 		gated = false;
@@ -770,13 +772,13 @@ it("task-ledger-persist/H-new-Report persist failure (report path occupied by di
 			"Precondition: the report path should still be the placeholder directory",
 		).toBeTruthy();
 		expect(
-			leftovers().length,
-			`no *.tmp may remain after submit report publish failure: ${leftovers().join(", ")}`,
+			leftoversOf(dirname(reportA)).length,
+			`no *.tmp may remain after submit report publish failure: ${leftoversOf(dirname(reportA)).join(", ")}`,
 		).toBe(0);
 		// Scenario B: the settle acceptance report (finishTask's afterWrite) likewise cleans up the tmp file
 		const b = await rt.createTask("w2", "close report failure scenario");
 		await rt.settlePending(3000);
-		const reportB = reportFile(fixture.paths, b.taskId);
+		const reportB = b.reportPath;
 		rmSync(reportB, { force: true });
 		mkdirSync(reportB, { recursive: true });
 		await rt.finishTask("boss", b.taskId, {
@@ -788,13 +790,13 @@ it("task-ledger-persist/H-new-Report persist failure (report path occupied by di
 			"Precondition: the finish report path should still be a placeholder directory",
 		).toBeTruthy();
 		expect(
-			leftovers().length,
-			`No *.tmp must remain after the finish report fails to persist: ${leftovers().join(", ")}`,
+			leftoversOf(dirname(reportB)).length,
+			`No *.tmp must remain after the finish report fails to persist: ${leftoversOf(dirname(reportB)).join(", ")}`,
 		).toBe(0);
 		// Scenario C: the success path behaves unchanged — the formal report is written normally with no tmp leftovers
 		const c = await rt.createTask("w2", "Success path control");
 		await rt.settlePending(3000);
-		const reportC = reportFile(fixture.paths, c.taskId);
+		const reportC = c.reportPath;
 		const fin = await rt.finishTask("boss", c.taskId, {
 			outcome: "done",
 			summary: "Success path acceptance",
@@ -808,7 +810,7 @@ it("task-ledger-persist/H-new-Report persist failure (report path occupied by di
 			"Success path must write a formal report including the acceptance conclusion",
 		).toBeTruthy();
 		expect(
-			leftovers().length,
+			leftoversOf(dirname(reportC)).length,
 			"Success path must likewise leave no *.tmp residue",
 		).toBe(0);
 	} finally {

@@ -16,7 +16,7 @@ import { BossDeliveryRecord, MemberMessage, SentEntry, TOOL_CTX, eventOfKind, fi
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { bossBufferFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferFile, memberDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
@@ -236,11 +236,11 @@ it("tiered delivery: auto mode sends normal completions via queue while failures
 		let nextOutcome: TaskOutcome = { status: "done", text: "completed normally" };
 		runtime.pool.runTask = async () => nextOutcome;
 
-		await runtime.executeTask("t-ok", "w1", "do the task", join(paths.reports, "t-ok.md"));
+		await runtime.executeTask("t-ok", "w1", "do the task", reportFile(paths, "t-ok", "w1"));
 		expect(delivered.at(-1)?.delivery, `a normal completion should go through queue: ${JSON.stringify(delivered.at(-1))}`).toBe("queue");
 
 		nextOutcome = { status: "failed", text: "", error: "boom" };
-		await runtime.executeTask("t-err", "w1", "do the task", join(paths.reports, "t-err.md"));
+		await runtime.executeTask("t-err", "w1", "do the task", reportFile(paths, "t-err", "w1"));
 		expect(delivered.at(-1)?.delivery, `a failed receipt should steer: ${JSON.stringify(delivered.at(-1))}`).toBe("steer");
 
 		runtime.start();
@@ -334,12 +334,12 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 			return { status: "done", text: "got it and used verifyToken" };
 		};
 
-		await runtime.executeTask("t-fact-1", "w1", "extract the auth module\n[Task brief]\n- entry path: src/auth.ts", join(paths.reports, "t-fact-1.md"));
+		await runtime.executeTask("t-fact-1", "w1", "extract the auth module\n[Task brief]\n- entry path: src/auth.ts", reportFile(paths, "t-fact-1", "w1"));
 		const stored = readFacts(paths);
 		expect(stored.length === 1 && stored[0]?.taskId === "t-fact-1" && stored[0]?.codename === "Alex", `should write shared facts: ${JSON.stringify(stored)}`).toBeTruthy();
 		expect(stored[0]?.summary.includes("verifyToken") && stored[0]?.goal === "extract the auth module", `fact goal and summary should stay compact: ${JSON.stringify(stored[0])}`).toBeTruthy();
 
-		await runtime.executeTask("t-fact-2", "w2", "wire up the auth middleware", join(paths.reports, "t-fact-2.md"));
+		await runtime.executeTask("t-fact-2", "w2", "wire up the auth middleware", reportFile(paths, "t-fact-2", "w2"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
 		expect(w2State.includes("[FACTS]") && w2State.includes("[Alex · t-fact-1]") && w2State.includes("verifyToken"), `a later member state block should carry shared facts automatically: ${w2State}`).toBeTruthy();
 
@@ -360,7 +360,7 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 		// Starting a brand-new task clears the previous task's shared facts
 		runtime.setTask("start the second task");
 		expect(readFacts(paths).length, "starting a new task via setTask should clear the old task's shared facts").toBe(0);
-		await runtime.executeTask("t-fact-3", "w2", "new task step", join(paths.reports, "t-fact-3.md"));
+		await runtime.executeTask("t-fact-3", "w2", "new task step", reportFile(paths, "t-fact-3", "w2"));
 		const freshPrompt = sent.at(-1)?.prompt ?? "";
 		expect(!freshPrompt.includes("t-fact-1"), `a new-task delegation should not leak old task facts: ${freshPrompt}`).toBeTruthy();
 		runtime.stop();
@@ -378,7 +378,7 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
-		mkdirSync(paths.notes, { recursive: true });
+		mkdirSync(memberDir(paths, "w1"), { recursive: true });
 		writeFileSync(paths.board, "board v1: keep compatibility", "utf8");
 		writeFileSync(notesFile(paths, "w1"), "notes v1: do not touch export names", "utf8");
 
@@ -401,24 +401,24 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 		};
 
 		// 1st dispatch: message slimming is triggered, board/notes are carried by the dynamic state block [STEWARD ACTIVE].
-		await runtime.executeTask("t-d1", "w1", "step 1", join(paths.reports, "t-d1.md"));
+		await runtime.executeTask("t-d1", "w1", "step 1", reportFile(paths, "t-d1", "w1"));
 		expect((sent[0] ?? "").includes("New task t-d1") && !(sent[0] ?? "").includes("board v1"), `the delegation trigger message should stay compact: ${sent[0]}`).toBeTruthy();
 		const state1 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state1.includes("board v1: keep compatibility") && state1.includes("notes v1: do not touch export names"), `the state block should inject the full board and notes: ${state1}`).toBeTruthy();
 
 		// 2nd dispatch: the new fact written by t-d1 enters the state block [FACTS] automatically.
-		await runtime.executeTask("t-d2", "w1", "step 2", join(paths.reports, "t-d2.md"));
+		await runtime.executeTask("t-d2", "w1", "step 2", reportFile(paths, "t-d2", "w1"));
 		const state2 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state2.includes("[FACTS]") && state2.includes("t-d1"), `new facts should enter the state block [FACTS]: ${state2}`).toBeTruthy();
 
 		// 3rd dispatch: after a board change the dynamic state block reads the latest board, so it need not be repeated inside the task body.
 		writeFileSync(paths.board, "board v2: new constraints", "utf8");
 		failNext = true;
-		await runtime.executeTask("t-d3", "w1", "step 3", join(paths.reports, "t-d3.md"));
+		await runtime.executeTask("t-d3", "w1", "step 3", reportFile(paths, "t-d3", "w1"));
 		expect(pushedContexts.some((c) => c.state.includes("board v2: new constraints")), "after a board change the state block should sync the latest board").toBeTruthy();
 
 		// 4th dispatch: still carries the latest board.
-		await runtime.executeTask("t-d4", "w1", "step 4", join(paths.reports, "t-d4.md"));
+		await runtime.executeTask("t-d4", "w1", "step 4", reportFile(paths, "t-d4", "w1"));
 		expect(runtime.memberContextOf("w1")?.state ?? "".includes("board v2: new constraints"), "later state blocks keep reading the latest board").toBeTruthy();
 
 		// Direct pure-function test: composeMemberContext's dedupe placeholder and generation re-injection logic still work.
@@ -468,12 +468,12 @@ it("shared facts: collect real changed files from git in both the worktree and t
 		};
 
 		// Single-writer task in the main dir: the git-measured changed file src/feature.ts is collected automatically.
-		await runtime.executeTask("t-git-main", "w1", "add a feature file", join(paths.reports, "t-git-main.md"));
+		await runtime.executeTask("t-git-main", "w1", "add a feature file", reportFile(paths, "t-git-main", "w1"));
 		const mainFact = readFacts(paths).find((f) => f.taskId === "t-git-main");
 		expect(mainFact?.touchedFiles?.includes("src/feature.ts"), `a main-dir task should record the real changed files: ${JSON.stringify(mainFact)}`).toBeTruthy();
 
 		// When the next task goes to w2, the member state block [FACTS] should carry the changed-file list directly.
-		await runtime.executeTask("t-git-next", "w2", "write tests", join(paths.reports, "t-git-next.md"));
+		await runtime.executeTask("t-git-next", "w2", "write tests", reportFile(paths, "t-git-next", "w2"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
 		expect(w2State.includes("Changed files: src/feature.ts"), `shared facts should inject the changed-files list into later member state blocks: ${w2State}`).toBeTruthy();
 		runtime.stop();

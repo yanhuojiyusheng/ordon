@@ -388,7 +388,7 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 				assignerLabel: "boss",
 				text: "running task",
 				state: "active",
-				reportPath: join(paths.reports, "t-inflight.md"),
+				reportPath: __load1.reportFile(paths, "t-inflight", "w1"),
 				createdAt: Date.now(),
 				generation: 1,
 				run: { sessionId: "s-live", sender: "boss", generation: 1, acceptedAt: Date.now() },
@@ -473,7 +473,7 @@ it("worktree: rework-directory registration and prune truly exclude each other (
 		text: "re-registered rework",
 		state,
 		...(claim ? { worktreeClaim: { path: claim.path, createdAt: claim.createdAt } } : {}),
-		reportPath: join(paths.reports, `${taskId}.md`),
+		reportPath: __load1.reportFile(paths, taskId, "w1"),
 		createdAt: Date.now(),
 	});
 	let child: ChildProcess | undefined;
@@ -572,7 +572,7 @@ it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/
 			assignerLabel: "boss",
 			text: "execution-claim probe",
 			state: "active",
-			reportPath: join(paths.reports, `${taskId}.md`),
+			reportPath: __load1.reportFile(paths, taskId, "w1"),
 			createdAt: Date.now(),
 			...extra,
 		});
@@ -634,8 +634,10 @@ it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/
 		// 1b) Real entry: a rework_task without sessionId must write the dir claim (not merely flip active with no credential).
 		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
 		seedCommit(wtReal);
-		writeRows(row("t-claim-real", { state: "pending_review", reportPath: join(paths.reports, "t-claim-real.md") }));
-		writeFileSync(join(paths.reports, "t-claim-real.md"), "- status: done\n- member: w1\n");
+		const rptReal = __load1.reportFile(paths, "t-claim-real", "w1");
+		writeRows(row("t-claim-real", { state: "pending_review", reportPath: rptReal }));
+		mkdirSync(dirname(rptReal), { recursive: true });
+		writeFileSync(rptReal, "- status: done\n- member: w1\n");
 		const reworked = await runtime.reworkTask("boss", "t-claim-real", "continue fixing: add the evidence");
 		expect(reworked.ok, `a rework without sessionId should register for real: ${JSON.stringify(reworked)}`).toBeTruthy();
 		const realRec = readRow("t-claim-real");
@@ -682,13 +684,17 @@ it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/
 		// 3) An old active zombie (report failed, no run / no claim): it can be accepted directly and is no longer blocked forever by state===active.
 		const wtZombieMerge = wt.createWorktree({ root: dir, taskId: "t-claim-zombie-merge" });
 		seedCommit(wtZombieMerge);
-		writeRows(row("t-claim-zombie-merge"));
-		writeFileSync(join(paths.reports, "t-claim-zombie-merge.md"), "- status: failed\n- member: w1\n");
+		const rptZombieMerge = __load1.reportFile(paths, "t-claim-zombie-merge", "w1");
+		writeRows(row("t-claim-zombie-merge", { reportPath: rptZombieMerge }));
+		mkdirSync(dirname(rptZombieMerge), { recursive: true });
+		writeFileSync(rptZombieMerge, "- status: failed\n- member: w1\n");
 		const mergedZombie = runtime.mergeWorktree("t-claim-zombie-merge");
 		expect(mergedZombie.ok, `an old active task without a claim must still be mergeable for acceptance: ${mergedZombie.message}`).toBeTruthy();
 		const wtZombie = wt.createWorktree({ root: dir, taskId: "t-claim-zombie" });
-		writeRows(row("t-claim-zombie"));
-		writeFileSync(join(paths.reports, "t-claim-zombie.md"), "- status: failed\n- member: w1\n");
+		const rptZombie = __load1.reportFile(paths, "t-claim-zombie", "w1");
+		writeRows(row("t-claim-zombie", { reportPath: rptZombie }));
+		mkdirSync(dirname(rptZombie), { recursive: true });
+		writeFileSync(rptZombie, "- status: failed\n- member: w1\n");
 		const prunedZombie = runtime.pruneWorktrees();
 		expect(prunedZombie.prunedIds.includes("t-claim-zombie") && !existsSync(wtZombie.path), `the zombie directory of an old active task without a claim should be cleaned up: ${JSON.stringify(prunedZombie)}`).toBeTruthy();
 
@@ -771,7 +777,7 @@ it("worktree: when the submission is registered but the report has not finished 
 			assignerLabel: "boss",
 			text: "window task",
 			state: "active",
-			reportPath: join(paths.reports, `${taskId}.md`),
+			reportPath: __load1.reportFile(paths, taskId, "w1"),
 			createdAt: startedAt,
 			generation: 1,
 			run: { sessionId: "sess-old-front", sender: "boss", generation: 1, acceptedAt: startedAt, started: { at: startedAt } },
@@ -798,7 +804,7 @@ it("worktree: when the submission is registered but the report has not finished 
 		const windowRow = store.readTaskLedger(paths).get(taskId);
 		expect(windowRow?.state === "pending_review" && windowRow.reportedDone === true, `precondition: the ledger must already carry the submission: ${JSON.stringify(windowRow)}`).toBeTruthy();
 		expect(windowRow?.run, "precondition: submission registration does not drop run, only the publication clean-up does (so run must still be there inside the window)").not.toBe(undefined);
-		expect(!existsSync(join(paths.reports, `${taskId}.md`)), "precondition: the report is not published to disk yet").toBeTruthy();
+		expect(!existsSync(__load1.reportFile(paths, taskId, "w1")), "precondition: the report is not published to disk yet").toBeTruthy();
 
 		// Credential gate: this is a retryable transient window, so never answer "the task is not finished yet ... resume the original session to continue" and make people think they must re-run.
 		const droppedWindow = runtime.discardWorktree(taskId);
@@ -915,7 +921,7 @@ it("worktree: closing or cancelling a task through finish_task points out how to
 				text: "empty task",
 				state: "pending_review",
 				worktreeBranch: emptyWt.branch,
-				reportPath: join(paths.reports, "t-fin-empty.md"),
+				reportPath: __load1.reportFile(paths, "t-fin-empty", "w1"),
 				createdAt: Date.now(),
 			});
 			markDirty();
@@ -936,7 +942,7 @@ it("worktree: closing or cancelling a task through finish_task points out how to
 				text: "valid isolated task",
 				state: "pending_review",
 				worktreeBranch: validWt.branch,
-				reportPath: join(paths.reports, "t-fin-valid.md"),
+				reportPath: __load1.reportFile(paths, "t-fin-valid", "w1"),
 				createdAt: Date.now(),
 			});
 			markDirty();
@@ -956,7 +962,7 @@ it("worktree: closing or cancelling a task through finish_task points out how to
 				text: "cancelled task",
 				state: "pending_review",
 				worktreeBranch: cancelWt.branch,
-				reportPath: join(paths.reports, "t-fin-cancel.md"),
+				reportPath: __load1.reportFile(paths, "t-fin-cancel", "w1"),
 				createdAt: Date.now(),
 			});
 			markDirty();

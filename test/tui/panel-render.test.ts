@@ -491,8 +491,8 @@ it("M14: assertion failures inside async cases count as failures instead of bein
 
 it("ghost: hydrate from session on restart/reload sets settledEnd (the view card stops at the final frame)", () => {
 	const { paths } = freshProject("preview-settled-reload");
-	mkdirSync(paths.sessions, { recursive: true });
-	const sessPath = join(paths.sessions, "w1.jsonl");
+	const sessPath = join(paths.members, "w1", "session.jsonl");
+	mkdirSync(join(paths.members, "w1"), { recursive: true });
 	const oldHistory = "Old task verified: all 484 unit tests and 23 doc checks passed, pending further verification.";
 	writeFileSync(
 		sessPath,

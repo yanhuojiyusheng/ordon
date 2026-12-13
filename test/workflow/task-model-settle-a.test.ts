@@ -67,7 +67,7 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 		// 1 | Valid journal: another front desk registered an open rework with the same id (priorReportKey equals the current failed report's stat) => no redispatch.
 		{
 			const taskId = unique();
-			const path = reportFile(paths, taskId);
+			const path = reportFile(paths, taskId, "w1");
 			writeFailedReport(path, "rack rack-1 exited (code=null, signal=SIGKILL)");
 			seedOrphan(rt, taskId, path);
 			const priorKey = reportStatKey(path);
@@ -92,7 +92,7 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 		// 2 | Invalid journal: priorReportKey differs from the current stat (the rework already wrote a newer report) => readTasks cannot see it => treat it as an orphan without a journal and allow a redispatch.
 		{
 			const taskId = unique();
-			const path = reportFile(paths, taskId);
+			const path = reportFile(paths, taskId, "w1");
 			writeFailedReport(path, "rack rack-1 exited");
 			seedOrphan(rt, taskId, path);
 			updateTasks(paths, (tasks) => [
@@ -144,7 +144,7 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `a truly active task must carry a real isolated worktree (otherwise scopeWts is empty and the ambiguity guard is unreachable): ${JSON.stringify(liveWorktree)}`).toBeTruthy();
 			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `the truly active task must still be in the ledger and active (ambiguity cannot rest on orphans), actual ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`).toBe("active");
 			const orphanId = unique();
-			const orphanPath = reportFile(paths, orphanId);
+			const orphanPath = reportFile(paths, orphanId, "w1");
 			writeFailedReport(orphanPath, "rack rack-1 exited");
 			seedOrphan(rt, orphanId, orphanPath);
 			const doomed = rt.assignedTasksOf("w1").find((rec) => rec.taskId === orphanId);
@@ -546,7 +546,7 @@ it("task-model/p1-abort-settle: after report(done) → round aborted → recover
 			task = await rt.createTask("w1", "change the config default");
 			await run.waitEnter(1);
 			// Put a directory with the same name on the report path first: renaming onto an existing directory always fails with EISDIR. It must be in place before abort; one step late and the write succeeds.
-			mkdirSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true });
+			mkdirSync(task.reportPath, { recursive: true });
 			await rt.pauseWork("P1 pause - write failure");
 			await run.exited(1);
 			const failed = rt.assignedTasks.get(task.taskId);
@@ -556,8 +556,8 @@ it("task-model/p1-abort-settle: after report(done) → round aborted → recover
 			expect(rawRows().filter((row) => row.taskId === task.taskId).length, `the journal row must not be deleted after a write failure: ${JSON.stringify(rawRows().map((r) => r.taskId))}`).toBe(1);
 			expect(rt.pausedTasks.some((item) => item.taskId === task.taskId), "the pause snapshot must not be dropped after a write failure (otherwise the summary falsely reports recovery and nothing can run)").toBeTruthy();
 			// Once disk writes are fixed, the resume path must be able to run once more and backfill the report (a failure is not silently swallowed work).
-			rmSync(join(pathsNow().reports, `${task.taskId}.md`), { recursive: true, force: true });
-			console.log(`[2 after fault cleared] path_exists=${existsSync(join(pathsNow().reports, `${task.taskId}.md`))}`);
+			rmSync(task.reportPath, { recursive: true, force: true });
+			console.log(`[2 after fault cleared] path_exists=${existsSync(task.reportPath)}`);
 			const retry = makeRuns(async () => {
 				await deliverDone(rt, "Conclusion: default backfilled by the rerun");
 				return false; // The fault is cleared: this rerun completes normally and settles (it must be able to write the report out)
@@ -655,7 +655,7 @@ it("task-model/p1-abort-settle: after report(done) → round aborted → recover
 			rt.pool.runTask = run.runTask;
 			task = await rt.createTask("w1", "change the lint rule");
 			await run.waitEnter(1);
-			rmSync(join(pathsNow().reports, `${task.taskId}.md`), { force: true });
+			rmSync(task.reportPath, { force: true });
 			const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "assigner cancelled (already delivered)" });
 			expect(cancelled.ok, `cancel should succeed: ${JSON.stringify(cancelled)}`).toBeTruthy();
 			await run.exited(1);
@@ -1056,10 +1056,10 @@ it("task-model/journal-keep-settled-active: updateTasks keeps an active row whos
 		const before = readTaskLedger(paths).get(taskId);
 		expect(before?.state, `precondition: the row must be active, actual ${before?.state}`).toBe("active");
 		expect(before?.run?.sessionId, "precondition: the row must still hold its run credential").toBe("sess-keep");
-		const path = reportFile(paths, taskId);
+		const path = reportFile(paths, taskId, "w1");
 		mkdirSync(join(path, ".."), { recursive: true });
 		writeFileSync(path, "# Report\n\n- status: done\n\n## Result\n\nfinished, awaiting acceptance\n");
-		expect(isTaskReportSettled(paths, { taskId, acceptedAt: Date.now() }), "the report fixture must count as landed").toBeTruthy();
+		expect(isTaskReportSettled(paths, { taskId, target: "w1", generation: 1, acceptedAt: Date.now() }), "the report fixture must count as landed").toBeTruthy();
 		// Exactly the production trigger: a concurrent ticket's completion removes that id only, yet every row whose report is on disk has
 		// already fallen out of `current` and is re-handed here.
 		updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== "t-unrelated"));

@@ -96,9 +96,9 @@ export function isTaskReportSettled(
 	task: Pick<
 		StoredTask,
 		"taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey" | "acceptedAt" | "started"
-	>,
+	> & Partial<Pick<StoredTask, "target" | "generation">> & { reportPath?: string },
 ): boolean {
-	const file = reportFile(paths, assertSafeName(task.taskId, "task id"));
+	const file = task.reportPath ?? reportFile(paths, assertSafeName(task.taskId, "task id"), task.target, task.generation);
  // Only one lstat snapshot: it proves "a readable regular file exists" and yields key/mtime at once, so the file cannot vanish between two stats and
  // turn "missing" into "settled" against a stale priorReportKey.
 	const snap = reportSnapshot(file);
@@ -124,10 +124,10 @@ export function isTaskReportSettled(
  */
 export function isDeliveredAwaitingReview(
 	paths: StewardPaths,
-	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId" | "reportPath">,
+	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId" | "reportPath"> & Partial<Pick<UnifiedTaskRecord, "target" | "generation">>,
 ): boolean {
 	if (rec.state !== "pending_review" || rec.reportedDone !== true) return false;
-	return reportSnapshot(rec.reportPath ?? reportFile(paths, rec.taskId)) !== undefined;
+	return reportSnapshot(rec.reportPath ?? reportFile(paths, rec.taskId, rec.target, rec.generation)) !== undefined;
 }
 
 function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
@@ -159,7 +159,7 @@ export function readTasks(paths: StewardPaths): StoredTask[] {
 	const out: StoredTask[] = [];
 	for (const rec of ledger.values()) {
 		const stored = toStoredTask(rec);
-		if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) out.push(stored);
+		if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, { ...stored, reportPath: rec.reportPath })) out.push(stored);
 	}
 	return out;
 }
@@ -197,7 +197,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 		const current: StoredTask[] = [];
 		for (const rec of ledger.values()) {
 			const stored = toStoredTask(rec);
-			if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, stored)) current.push(stored);
+			if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, { ...stored, reportPath: rec.reportPath })) current.push(stored);
 		}
 		const next = update(current);
 		const nextMap = new Map(next.map((task) => [task.taskId, task]));
@@ -213,7 +213,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 				// `finish_task` to accept - so keep it visible as pending_review and drop only the credential. `readTasks` filters the same way
 				// (`isTaskReportSettled`), so recovery never re-runs the round and never delivers a second receipt.
 				const stored = toStoredTask(rec);
-				if (stored && isTaskReportSettled(paths, stored)) {
+				if (stored && isTaskReportSettled(paths, { ...stored, reportPath: rec.reportPath })) {
 					rec.state = "pending_review";
 					clearTaskRun(rec);
 				} else {
@@ -254,7 +254,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 					...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 					text: task.text,
 					state: "active",
-					reportPath: reportFile(paths, task.taskId),
+					reportPath: reportFile(paths, task.taskId, task.target, task.generation),
 					createdAt: task.acceptedAt,
 					generation: task.generation,
 					run,

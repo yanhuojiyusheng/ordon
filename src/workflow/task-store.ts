@@ -152,7 +152,7 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
 		...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 		text: task.text,
 		state: "active",
-		reportPath: reportFile(paths, task.taskId),
+		reportPath: reportFile(paths, task.taskId, task.target, task.generation),
 		createdAt: task.acceptedAt,
 		generation: task.generation,
 		run: {

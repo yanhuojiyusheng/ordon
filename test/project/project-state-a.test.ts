@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as __load0 from "../../src/project/config.js";
 import * as __load9 from "../../src/project/lock.js";
 import * as __load5 from "../../src/project/paths.js";
-import { stewardPaths, wipeStewardState } from "../../src/project/paths.js";
+import { reportFile, stewardPaths, wipeStewardState } from "../../src/project/paths.js";
 import * as __load8 from "../../src/project/tmp-cleanup.js";
 import * as __load4 from "../../src/rack/host.js";
 import { ROLE_TOOLS, toolsForRole } from "../../src/rack/rack-protocol.js";
@@ -131,7 +131,7 @@ it("insert mode: new work is injected into the current turn when a member is bus
 		return { status: "done", text: "done" };
 	};
 	runtime.start();
-	await runtime.executeTask("t-test-1", "w1", "read package.json", join(paths2.reports, "t-test-1.md"));
+	await runtime.executeTask("t-test-1", "w1", "read package.json", reportFile(paths2, "t-test-1", "w1"));
 	expect(calls.length, `executeTask should call runTask once, actual ${calls.length}`).toBe(1);
 	expect(calls[0]!.name, `task dispatched to the wrong member: ${calls[0]!.name}`).toBe("w1");
 	expect(calls[0]!.text.includes("New task t-test-1"), `the trigger message should identify the task id: ${calls[0]!.text}`).toBeTruthy();

@@ -16,7 +16,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { vi } from "vitest";
 import { freshProject } from "../helpers/fixture.ts";
 
@@ -1014,6 +1014,7 @@ it("cross-role distillation on org changes: department creation promotes and man
 				message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: readBody }], isError: false, timestamp: 3 },
 			},
 		];
+		mkdirSync(dirname(sessionFile), { recursive: true });
 		writeFileSync(sessionFile, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
 	};
 

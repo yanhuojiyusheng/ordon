@@ -796,7 +796,7 @@ it("P1 regression: cross-session rework from another process triggers the owners
 					assignerLabel: "boss",
 					text: "x",
 					state: "active",
-					reportPath: join(paths.reports, "t-x.md"),
+					reportPath: join(paths.members, "w1", "deliverables", "t-x.md"),
 					createdAt: 1,
 					run: { sessionId: "sess-new", taskId: "t-x", target: "w1", text: "x", generation: 1, acceptedAt: 1, sender: "boss", started: { at: 200 } },
 				},
@@ -1785,7 +1785,7 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	const pool = new hostModule.RackPool({
 		rackSize: 2,
 		cwd: dir,
-		sessionsDir: paths.sessions,
+		sessionsDir: paths.members,
 		stewardRoot: paths.root,
 	});
 	const allocated = (pool as unknown as { rackFor(member: string): InstanceType<typeof hostModule.RackProcess> }).rackFor("w1");

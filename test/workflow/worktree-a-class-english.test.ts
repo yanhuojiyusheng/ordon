@@ -37,7 +37,7 @@ it("worktree family receipts: message is English-only while messageZh keeps the 
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	// Do not start a real rack: releasing the member dir only "confirms exit", so drop/prune can finish inside a unit test.
 	pool.releaseMemberDir = async () => ({ confirmed: true });
 	const coord = new WorktreeCoordinator(dir, paths, pool);

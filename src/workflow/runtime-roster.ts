@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { withStateLock } from "../project/lock.js";
-import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
+import { assertSafeName, memberDirName, memberSessionFile, reportFile } from "../project/paths.js";
 import { upOf, writeMemberPersona } from "../prompts/roles.js";
 import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import {
@@ -1727,7 +1727,7 @@ export class RosterController {
 		for (const [id, task] of this.host.pending) assigned.set(id, task);
 		for (const [taskId, pending] of assigned) {
 			if (pending.target !== member.name) continue;
-			const reportPath = reportFile(this.host.paths, taskId);
+			const reportPath = this.host.assignedTasks.get(taskId)?.reportPath ?? reportFile(this.host.paths, taskId, member.name, member.generation ?? 1);
 			const digest = existsSync(reportPath) ? readReportDigest(reportPath) : {};
 			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck" || status.state === "waiting");
 			tasks.push({
@@ -1735,7 +1735,7 @@ export class RosterController {
 				target: pending.target,
 				text: pending.text,
 				status: running ? "running" : digest.status === "done" ? "done" : digest.status === "failed" ? "failed" : "queued",
-				...(existsSync(reportPath) ? { report: `reports/${basename(reportPath)}` } : {}),
+				...(existsSync(reportPath) ? { report: `members/${memberDirName(member.name, member.generation ?? 1)}/deliverables/${basename(reportPath)}` } : {}),
 				...(digest.result ? { note: digest.result.slice(0, 300) } : {}),
 			});
 			if (existsSync(reportPath)) reports.push(basename(reportPath));

@@ -44,7 +44,7 @@ it("TaskStore: the unified tasks.json (v2) merges and migrates legacy assigned-t
 						assignerLabel: "boss",
 						text: "the running job",
 						state: "active",
-						reportPath: join(paths.reports, "t-run.md"),
+						reportPath: join(paths.root, "deliverables", "t-run.md"),
 						createdAt: 1000,
 					},
 					{
@@ -57,7 +57,7 @@ it("TaskStore: the unified tasks.json (v2) merges and migrates legacy assigned-t
 						state: "pending_review",
 						reportedDone: true,
 						lastReportText: "delivery complete",
-						reportPath: join(paths.reports, "t-review.md"),
+						reportPath: join(paths.root, "deliverables", "t-review.md"),
 						createdAt: 900,
 					},
 				],

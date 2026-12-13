@@ -486,7 +486,7 @@ it("task-ledger-persist/M7b-journal same-lock read/write: orphan rows without mi
 		"A restart read must not clean up a legacy package with credential-less orphans",
 	).toBeTruthy();
 	// Once terminal evidence arrives (the settle history recognizes it and the main table has dropped the row per the settle), it naturally becomes migrated: only then may the package be cleaned.
-	mkdirSync(paths.reports, { recursive: true });
+	mkdirSync(paths.members, { recursive: true });
 	appendTaskHistory(paths, {
 		version: 1,
 		taskId: "t-orphan",

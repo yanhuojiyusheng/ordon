@@ -11,7 +11,7 @@ import * as __load0 from "../../src/workflow/report.ts";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 
 
@@ -156,7 +156,7 @@ it("session compaction: /steward compact refuses running members and resets the 
 		};
 
 		// Run one round so the status block gets written.
-		await runtime.executeTask("t-c1", "w1", "first round", join(paths.reports, "t-c1.md"));
+		await runtime.executeTask("t-c1", "w1", "first round", reportFile(paths, "t-c1", "w1"));
 		expect((runtime.memberContextOf("w1")?.state ?? "").includes("shared board content"), "the first-round status block must inject the board").toBeTruthy();
 
 		// compact is refused while running.
@@ -179,7 +179,7 @@ it("session compaction: /steward compact refuses running members and resets the 
 		expect(notices.at(-1)?.level === "info" && notices.at(-1)?.text.includes("12345"), `the command must report the compaction result: ${JSON.stringify(notices)}`).toBeTruthy();
 
 		// After compaction the next dispatch status block still carries the full up-to-date board.
-		await runtime.executeTask("t-c2", "w1", "post-compaction task", join(paths.reports, "t-c2.md"));
+		await runtime.executeTask("t-c2", "w1", "post-compaction task", reportFile(paths, "t-c2", "w1"));
 		expect((sent[1] ?? "").includes("New task t-c2"), "a dispatch after compaction must use the slim trigger message").toBeTruthy();
 		expect((runtime.memberContextOf("w1")?.state ?? "").includes("shared board content"), "the status block after compaction must still carry the full board").toBeTruthy();
 		runtime.stop();
@@ -355,16 +355,16 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 				}
 				expect(rejected.includes("note content cannot be empty"), `zero-width notes must be rejected (content ${JSON.stringify(invisible)}), actual ${JSON.stringify(rejected)}`).toBeTruthy();
 			}
-			expect(!existsSync(join(paths.notes, "w1.md")), "a zero-width note must not create a file").toBeTruthy();
+			expect(!existsSync(notesFile(paths, "w1")), "a zero-width note must not create a file").toBeTruthy();
 			const legalNote = "handoff note: check src/index.ts first";
 			rt.writeNotes("w1", legalNote);
-			expect(readFileSync(join(paths.notes, "w1.md"), "utf8"), "a legal note must be persisted as is").toBe(legalNote);
+			expect(readFileSync(notesFile(paths, "w1"), "utf8"), "a legal note must be persisted as is").toBe(legalNote);
 			try {
 				rt.writeNotes("w1", "\u200b");
 			} catch {
 				// Verified, not overwritten
 			}
-			expect(readFileSync(join(paths.notes, "w1.md"), "utf8"), `a zero-width note must not overwrite existing content, actual ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`).toBe(legalNote);
+			expect(readFileSync(notesFile(paths, "w1"), "utf8"), `a zero-width note must not overwrite existing content, actual ${JSON.stringify(readFileSync(notesFile(paths, "w1"), "utf8"))}`).toBe(legalNote);
 
 			// c) The delegate note path (members go through note events): same rule, same copy, and nothing is persisted.
 			for (const invisible of ["\u200b", " \u200b "]) {
@@ -403,7 +403,7 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 
 			const mixedNote = "look at \u200bsrc/index.ts";
 			rt.writeNotes("w1", mixedNote);
-			expect(readFileSync(join(paths.notes, "w1.md"), "utf8"), `a note with interspersed zero-width characters must persist byte for byte, actual ${JSON.stringify(readFileSync(join(paths.notes, "w1.md"), "utf8"))}`).toBe(mixedNote);
+			expect(readFileSync(notesFile(paths, "w1"), "utf8"), `a note with interspersed zero-width characters must persist byte for byte, actual ${JSON.stringify(readFileSync(notesFile(paths, "w1"), "utf8"))}`).toBe(mixedNote);
 			const sentMixed = await note(mixedNote);
 			expect(sentMixed.viz.length === 1 && sentMixed.viz[0]?.kind === "message" && sentMixed.viz[0].to === "w2", "a note with interspersed zero-width characters must emit one note event").toBeTruthy();
 			expect(readFileSync(notePath, "utf8"), `the delegate note body must also keep the zero-width bytes, actual ${JSON.stringify(readFileSync(notePath, "utf8"))}`).toBe(`1. [Mia] ${mixedNote}\n`);

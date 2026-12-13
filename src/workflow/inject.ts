@@ -8,7 +8,7 @@
  * 4. **Inject nothing when there is nothing to say**: not in the mode, no members and nothing to remind -> return undefined.
  */
 
-import { notesFile, STEWARD_DIR, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { memberDirName, notesFile, STEWARD_DIR, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import {
 	ancestorManagersOf,
 	childDepartments,
@@ -33,7 +33,7 @@ import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-p
  * hardcoding the default team's `.pi/steward/...` would make `read` open another team's board/notes, or a path that does not exist at all.
  * So every pointer uses the current team's derived path; only call sites without `paths` fall back to the old default-team wording.
  */
-export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "notes"> & Partial<Pick<StewardPaths, "boards">>;
+export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "members"> & Partial<Pick<StewardPaths, "boards">>;
 
 /* Team snapshot shown in the block. */
 export interface InjectInput {
@@ -604,8 +604,8 @@ function boardHintPath(paths: StatePaths | undefined): string {
 	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
 }
 
-function notesHintPath(paths: StatePaths | undefined, memberName: string): string {
-	return paths ? notesFile(paths, memberName) : `${STEWARD_DIR}/notes/${memberName}.md`;
+function notesHintPath(paths: StatePaths | undefined, memberName: string, generation = 1): string {
+	return paths ? notesFile(paths, memberName, generation) : `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
 }
 
 function taskBodyHintPath(
@@ -955,13 +955,13 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		let hint = "";
 		if (cut.truncated) {
 			if (taskNoteSections.length > 0 && projectNotes) {
-				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name)}]`;
+				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name, member.generation ?? 1)}]`;
 			} else if (taskNoteSections.length === 1) {
 				hint = `\n… [truncated; full task notes: get_task({ taskId: "${actionableForNotes[0]!.taskId}" })]`;
 			} else if (taskNoteSections.length > 1) {
 				hint = "\n… [truncated; full task notes: get_task({ taskId })]";
 			} else {
-				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name)}]`;
+				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name, member.generation ?? 1)}]`;
 			}
 		}
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);

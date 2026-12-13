@@ -200,7 +200,7 @@ it("explorer/runtime: serial queue, never creates worktrees, auto-closes on done
 		// Task 1 must be gone from live tasks.json (auto-closed, no pending_review) and archived in task-history.jsonl + reports/<id>.md.
 		const ledgerAfter1 = readTaskLedger(paths);
 		expect(ledgerAfter1.get(taskId1)).toBeUndefined();
-		const report1Path = reportFile(paths, taskId1);
+		const report1Path = reportFile(paths, taskId1, "e1");
 		expect(existsSync(report1Path)).toBe(true);
 		expect(readFileSync(report1Path, "utf8")).toContain("a".repeat(2500));
 
@@ -350,7 +350,7 @@ it("explorer/runtime: a queued ticket already delivered via report(done) before 
 		expect(ran, "the already-delivered queued ticket is never re-run").toEqual([d1.taskId]);
 		expect(readTaskLedger(paths).get(secondId), "the delivered queued ticket must auto-close").toBeUndefined();
 		expect(readTaskHistory(paths).find((h) => h.taskId === secondId)?.outcome).toBe("done");
-		expect(readFileSync(reportFile(paths, secondId), "utf8")).toContain("second question answered");
+		expect(readFileSync(reportFile(paths, secondId, "e1"), "utf8")).toContain("second question answered");
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -394,7 +394,7 @@ it("explorer/runtime: a registered report(done) followed by a failed closing tur
 
 		expect(readTaskLedger(paths).get(d.taskId!), "a registered done must not be stranded in pending_review").toBeUndefined();
 		expect(readTaskHistory(paths).find((h) => h.taskId === d.taskId)?.outcome).toBe("done");
-		const report = readFileSync(reportFile(paths, d.taskId!), "utf8");
+		const report = readFileSync(reportFile(paths, d.taskId!, "e1"), "utf8");
 		expect(report).toContain("race in src/q.ts:7");
 		expect(resetCount, "an auto-closed explorer ticket resets context even after a failed closing turn").toBe(1);
 		expect(bossReceipts.some((t) => t.includes("auto-closed"))).toBe(true);
@@ -490,8 +490,9 @@ it("explorer/distill: runs in-cache distillation, caps seed at 5000 chars, reset
 	const { dir } = freshProject("steward-explorer-distill-");
 	const paths = stewardPaths(dir);
 	const file = sessionFile(paths, "e1");
-	mkdirSync(paths.sessions, { recursive: true });
-	const manager = SessionManager.open(file, paths.sessions, dir);
+	const sessionDir = join(paths.members, "e1");
+	mkdirSync(sessionDir, { recursive: true });
+	const manager = SessionManager.open(file, sessionDir, dir);
 
 	// Task 1 exploration history with billing usage on the assistant turn.
 	manager.appendMessage({
@@ -587,7 +588,7 @@ it("explorer/distill: runs in-cache distillation, caps seed at 5000 chars, reset
 	expect(summary!.cost).toBeCloseTo(0.0102, 6);
 
 	// Re-opening from disk (simulated restart) recovers the clean root branch with only the seed.
-	const reopened = SessionManager.open(file, paths.sessions, dir);
+	const reopened = SessionManager.open(file, sessionDir, dir);
 	const reopenedMsgs = reopened.buildSessionContext().messages as Array<Record<string, unknown>>;
 	expect(reopenedMsgs.length).toBe(1);
 	expect(reopenedMsgs[0]?.customType).toBe(EXPLORER_SEED_TYPE);

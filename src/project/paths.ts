@@ -80,18 +80,14 @@ export interface StewardPaths {
 	agents: string;
 	/** Roster: departments + members tables */
 	team: string;
-	/** One state file per member */
-	status: string;
-	/** One report per task */
-	reports: string;
+	/** Per-member isolated state directories (`members/<dir>/{session.jsonl,status.json,notes.md,worktrees/,deliverables/}`). */
+	members: string;
+	/** Per-department isolated workspace directories (`departments/<dept-id>/worktree/`). */
+	departments: string;
 	/** Unfinished tasks stored per front-end session. */
 	tasks: string;
 	/** Ledger of all unclosed tasks (including pending_review, kept across restarts until finish_task closes them) */
 	assignedTasks: string;
-	/** One handover note per member (written by boss) */
-	notes: string;
-	/** Role session transcripts, not tracked by git */
-	sessions: string;
 	/** Optional config override */
 	config: string;
 	/** Confirmed staffing plan (human-readable markdown) */
@@ -329,12 +325,10 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 		tmp: join(projectBase, "tmp"),
 		agents: join(base, "agents"),
 		team: join(base, "team.json"),
-		status: join(base, "status"),
-		reports: join(base, "reports"),
+		members: join(base, "members"),
+		departments: join(base, "departments"),
 		tasks: join(base, "tasks.json"),
 		assignedTasks: join(base, "assigned-tasks.json"),
-		notes: join(base, "notes"),
-		sessions: join(base, "sessions"),
 		config: join(base, "config.json"),
 		plan: join(base, "plan.md"),
 		planDraft: join(base, "plan.draft.md"),
@@ -390,6 +384,31 @@ export function worktreeArtifacts(root: string, teamName?: string): string[] {
 				if (!stat) continue;
 				if (!stat.isDirectory()) artifacts.push(path);
 				else artifacts.push(...readdirSync(path).map((entry) => join(path, entry)));
+			}
+			const membersDir = join(state, "members");
+			const membersStat = lstatSync(membersDir, { throwIfNoEntry: false });
+			if (membersStat?.isDirectory()) {
+				for (const memberEntry of readdirSync(membersDir, { withFileTypes: true })) {
+					if (!memberEntry.isDirectory()) continue;
+					const wtDir = join(membersDir, memberEntry.name, "worktrees");
+					const wtStat = lstatSync(wtDir, { throwIfNoEntry: false });
+					if (!wtStat) continue;
+					if (!wtStat.isDirectory()) artifacts.push(wtDir);
+					else artifacts.push(...readdirSync(wtDir).map((entry) => join(wtDir, entry)));
+				}
+			}
+			const deptsDir = join(state, "departments");
+			const deptsStat = lstatSync(deptsDir, { throwIfNoEntry: false });
+			if (deptsStat?.isDirectory()) {
+				for (const deptEntry of readdirSync(deptsDir, { withFileTypes: true })) {
+					if (!deptEntry.isDirectory()) continue;
+					const deptDirPath = join(deptsDir, deptEntry.name);
+					for (const child of readdirSync(deptDirPath)) {
+						if (child === "worktree" || child.startsWith("worktree.claim")) {
+							artifacts.push(join(deptDirPath, child));
+						}
+					}
+				}
 			}
 		}
 	}
@@ -467,118 +486,137 @@ export function boardFile(paths: StewardPaths): string {
 	return paths.board;
 }
 
-/** Directories handed to git (sessions is not one of them). */
+/** Directories handed to git (sessions/worktrees are ignored separately). */
 export function trackedDirs(paths: StewardPaths): string[] {
-	return [paths.agents, paths.reports, paths.notes];
-}
-
-/** Member status file path. Names allow only `[A-Za-z0-9._-]`, validated by the caller. */
-export function statusFile(paths: StewardPaths, name: string): string {
-	return join(paths.status, `${name}.json`);
+	return [paths.agents, paths.members];
 }
 
 /**
- * Legacy flat-layout file name: generation 1 is `<name>.jsonl`, generation 2+ is `<name>.<generation>.jsonl`.
- *
- * That suffix has the same shape as the generation suffix (`<name>.<number>.jsonl`), so generation 2 of `a` and
- * generation 1 of member `a.2` land on the same string. Ownership must be checked via [`memberSessionFile`]
- * before using it.
+ * Per-member folder name inside `members/`: generation 1 uses `<name>`, generation 2+ uses `<name>-g<generation>`
+ * so same-name rehires get a fresh isolated directory without clobbering the previous person's session or deliverables.
  */
-export function legacySessionStem(name: string, generation = 1): string {
-	return generation > 1 ? `${name}.${generation}.jsonl` : `${name}.jsonl`;
+export function memberDirName(name: string, generation = 1): string {
+	const safe = assertSafeName(name, "member name");
+	return generation > 1 ? `${safe}-g${generation}` : safe;
 }
 
-/** Member session file path in the legacy flat layout (see [`legacySessionStem`]). */
-export function legacySessionFile(paths: StewardPaths, name: string, generation = 1): string {
-	return join(paths.sessions, legacySessionStem(name, generation));
+/** Per-member directory path (`members/<dir>`). */
+export function memberDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(paths.members, memberDirName(name, generation));
 }
 
 /**
- * Member session file path in the per-directory layout: `sessions/<name>/<generation>.jsonl`.
- *
- * The name sits in the directory level, so no flat `<name>.<number>.jsonl` can collide with it: conflicts are
- * eliminated by shape.
+ * Resolve a member's directory from a roster record: when `sessionFile` already lives directly under `members/<dir>/`,
+ * honor that directory (preserving collision-disambiguated directories); otherwise derive from `(name, generation)`.
  */
-export function canonicalSessionFile(paths: StewardPaths, name: string, generation = 1): string {
-	return join(paths.sessions, name, `${generation}.jsonl`);
+export function memberDirOf(
+	paths: Pick<StewardPaths, "members">,
+	member: { name: string; generation?: number; sessionFile?: string },
+): string {
+	if (member.sessionFile) {
+		const parent = dirname(resolve(member.sessionFile));
+		if (dirname(parent) === resolve(paths.members)) return parent;
+	}
+	return memberDir(paths, member.name, member.generation ?? 1);
 }
 
-/**
- * Member session file path (legacy flat shape).
- *
- * With generation (report H3): names can be re-hired, sessions cannot be inherited. Generation 1 keeps the legacy
- * path `sessions/<name>.jsonl` (so existing teams keep working), generation 2+ is `sessions/<name>.2.jsonl`.
- * This only computes the **shape**; whether that legacy path may be used is decided by [`memberSessionFile`].
- */
-export function sessionFile(paths: StewardPaths, name: string, generation = 1): string {
-	return legacySessionFile(paths, name, generation);
+/** Member status file path (`members/<dir>/status.json`). */
+export function statusFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(memberDir(paths, name, generation), "status.json");
 }
 
-/** Minimal roster view needed to decide legacy-path ownership (structural type, avoiding a project ↔ team circular dependency). */
+/** Member session file path in the per-member directory layout (`members/<dir>/session.jsonl`). */
+export function canonicalSessionFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(memberDir(paths, name, generation), "session.jsonl");
+}
+
+/** Member session file path (`members/<dir>/session.jsonl`). */
+export function sessionFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return canonicalSessionFile(paths, name, generation);
+}
+
+/** Member isolated worktrees root (`members/<dir>/worktrees`). */
+export function memberWorktreesDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(memberDir(paths, name, generation), "worktrees");
+}
+
+/** Member isolated task worktree directory (`members/<dir>/worktrees/<taskId>`). */
+export function memberWorktreePath(
+	paths: Pick<StewardPaths, "members">,
+	name: string,
+	taskId: string,
+	generation = 1,
+): string {
+	return join(memberWorktreesDir(paths, name, generation), assertSafeName(taskId, "task id"));
+}
+
+/** Member deliverables directory (`members/<dir>/deliverables`). */
+export function memberDeliverablesDir(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(memberDir(paths, name, generation), "deliverables");
+}
+
+/** Versioned deliverable file path (`members/<dir>/deliverables/<taskId>.v<version>.md`). */
+export function memberDeliverableFile(
+	paths: Pick<StewardPaths, "members">,
+	name: string,
+	taskId: string,
+	version: number,
+	generation = 1,
+): string {
+	const safeVersion = Math.max(1, Math.floor(version));
+	return join(memberDeliverablesDir(paths, name, generation), `${assertSafeName(taskId, "task id")}.v${safeVersion}.md`);
+}
+
+/** Department directory (`departments/<deptId>`). */
+export function departmentDir(paths: Pick<StewardPaths, "departments">, deptId: string): string {
+	return join(paths.departments, assertSafeName(deptId, "department id"));
+}
+
+/** Department main-branch worktree directory (`departments/<deptId>/worktree`). */
+export function departmentWorktreePath(paths: Pick<StewardPaths, "departments">, deptId: string): string {
+	return join(departmentDir(paths, deptId), "worktree");
+}
+
+/** Minimal roster view needed to decide per-member directory collisions (structural type, avoiding a project ↔ team circular dependency). */
 export interface SessionOwners {
 	members: Record<string, { name: string; generation?: number; sessionFile?: string }>;
 	retired?: Record<string, number>;
 	recalls?: ReadonlyArray<{ name: string; member: { name: string; generation?: number; sessionFile?: string } }>;
 }
 
-/**
- * Whether the same-name identity `<name>.<generation>` exists (active / retired with a recorded generation / recalled).
- *
- * Only meaningful from generation 2: generation 1's legacy path is `<name>.jsonl`, and an extra name suffix can
- * never land on it.
- */
-function shadowIdentity(owners: SessionOwners, name: string, generation: number): boolean {
-	if (generation <= 1) return false;
-	const shadow = `${name}.${generation}`;
-	if (owners.members[shadow]) return true;
-	if (owners.retired?.[shadow] !== undefined) return true;
-	return (owners.recalls ?? []).some((entry) => entry.name === shadow);
-}
-
-/**
- * Whether the flat file name `stem` may belong to a **different** identity: a natural flat collision, or someone
- * else already bound to that path.
- *
- * With `strict`, generations that retired entries might use next also count: new hires use the strict rule (yield
- * when unsure), while old members with a recorded legacy path use the loose rule (do not move without hard proof,
- * to avoid losing history).
- */
-function isFlatSessionStem(filePath: string | undefined, stem: string): boolean {
-	if (!filePath || basename(filePath) !== stem) return false;
-	const parent = dirname(filePath);
-	return basename(parent) === "sessions" && basename(dirname(parent)) !== "sessions";
-}
-
-function stemTaken(owners: SessionOwners, ownName: string, stem: string, strict: boolean): boolean {
-	const others: Array<{ who: string; member: { generation?: number; sessionFile?: string } }> = [];
+/** Whether `dirName` is already claimed by another active, recalled, or retired member identity. */
+function memberDirTakenByOther(owners: SessionOwners, ownName: string, dirName: string): boolean {
 	for (const [key, member] of Object.entries(owners.members)) {
-		if (key !== ownName) others.push({ who: key, member });
+		if (key === ownName) continue;
+		if (memberDirName(key, member.generation ?? 1) === dirName) return true;
+		if (member.sessionFile && basename(dirname(member.sessionFile)) === dirName) return true;
 	}
 	for (const entry of owners.recalls ?? []) {
-		if (entry.name !== ownName) others.push({ who: entry.name, member: entry.member });
+		if (entry.name === ownName) continue;
+		if (memberDirName(entry.name, entry.member.generation ?? 1) === dirName) return true;
+		if (entry.member.sessionFile && basename(dirname(entry.member.sessionFile)) === dirName) return true;
 	}
-	for (const { who, member } of others) {
-		if (isFlatSessionStem(member.sessionFile, stem)) return true;
-		if (legacySessionStem(who, member.generation ?? 1) === stem) return true;
-		// Another active identity still has a next generation: it will land in this namespace later, so claiming it
-		// now plants a landmine.
-		if (strict && legacySessionStem(who, (member.generation ?? 1) + 1) === stem) return true;
-	}
-	for (const [who, generation] of Object.entries(owners.retired ?? {})) {
+	for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
 		if (who === ownName) continue;
-		if (legacySessionStem(who, generation) === stem) return true;
-		if (strict && legacySessionStem(who, generation + 1) === stem) return true;
+		const limit = Math.max(1, Math.floor(maxGen));
+		for (let g = 1; g <= limit; g += 1) {
+			if (memberDirName(who, g) === dirName) return true;
+		}
 	}
 	return false;
 }
 
-/**
- * Whether ownership of the legacy flat path is provable: no same-name identity `<name>.<generation>`, and no other
- * identity lands on this one either.
- */
-export function legacySessionOwned(owners: SessionOwners, name: string, generation = 1, strict = false): boolean {
-	if (shadowIdentity(owners, name, generation)) return false;
-	return !stemTaken(owners, name, legacySessionStem(name, generation), strict);
+/** Pick a collision-free per-member directory name inside `members/`. */
+function resolveUniqueMemberDirName(owners: SessionOwners, name: string, generation: number): string {
+	const primary = memberDirName(name, generation);
+	if (!memberDirTakenByOther(owners, name, primary)) return primary;
+	const safe = assertSafeName(name, "member name");
+	const fallback = `${safe}--g${generation}`;
+	if (!memberDirTakenByOther(owners, name, fallback)) return fallback;
+	for (let suffix = 2; ; suffix += 1) {
+		const candidate = `${fallback}-${suffix}`;
+		if (!memberDirTakenByOther(owners, name, candidate)) return candidate;
+	}
 }
 
 /** Whether a resolved session path is strictly inside a directory (equal to the directory itself is not inside). */
@@ -597,7 +635,7 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
 		} catch (error) {
 			if ((error as { code?: string }).code !== "ENOENT") return undefined;
 			// An existing component whose target is missing is a dangling symlink: do not climb past it, because the
-			// eventual target may appear outside the sessions root.
+			// eventual target may appear outside the members root.
 			try {
 				lstatSync(probe);
 				return undefined;
@@ -612,41 +650,29 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
 }
 
 /**
- * Whether a recorded session path resolves inside the team's `sessions` root (absolute or root-relative values are accepted).
+ * Whether a recorded session path resolves strictly inside the team's `members` root (absolute or root-relative values are accepted).
  *
- * The check is lexical first: `resolve()` anchors a relative value at the team root but does not follow symlinks, so
- * `..` escapes are rejected even when the target does not exist. When the path exists, `realpath()` compares the
- * resolved target against the real sessions root, so a symlink (or a symlinked parent) cannot point outside the
- * sessions storage. A missing path is accepted only after the nearest existing ancestor passes the same realpath
- * check, and every existing component on the way is inspected: a dangling symlink (or any component that cannot be
- * resolved) rejects the path instead of climbing past it and accepting a target that may appear later. A missing
- * sessions root is accepted only when its own ancestor chain contains no dangling/unresolvable component.
- *
- * `memberSessionFile()` returns the normalized absolute spelling for relative input; the recorded relative string is
- * never passed through as-is (relative to the process cwd it would point at the wrong directory).
+ * The check is lexical first (`..` escapes rejected even when missing), then realpath-verified against both the team root
+ * and the `members` root, rejecting any outside symlink or dangling intermediate symlink.
  */
-function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boolean {
-	const sessionsRoot = resolve(paths.sessions);
+function sessionFileWithinMembers(paths: Pick<StewardPaths, "root" | "members">, recorded: string): boolean {
+	const membersRoot = resolve(paths.members);
 	const candidate = resolve(paths.root, recorded);
-	if (!strictlyWithin(sessionsRoot, candidate)) return false;
-	let sessionsReal: string;
+	if (!strictlyWithin(membersRoot, candidate)) return false;
+	let membersReal: string;
 	try {
-		sessionsReal = realpathSync(sessionsRoot);
+		membersReal = realpathSync(membersRoot);
 	} catch (error) {
-		// A missing sessions root cannot contain an existing file; accept it only when the root's own ancestor
-		// chain contains no dangling symlink (the eventual target could otherwise appear outside the root).
 		if ((error as { code?: string }).code !== "ENOENT") return false;
-		return realPathOfExistingAncestor(sessionsRoot) !== undefined;
+		return realPathOfExistingAncestor(membersRoot) !== undefined;
 	}
-	//  The sessions root itself must live inside the team's state directory: a `sessions` symlink pointing at another
-	//  location would make every accepted path (legacy and canonical alike) resolve outside the team's storage.
 	let teamReal: string;
 	try {
 		teamReal = realpathSync(resolve(paths.root));
 	} catch {
 		return false;
 	}
-	if (!strictlyWithin(teamReal, sessionsReal)) return false;
+	if (!strictlyWithin(teamReal, membersReal)) return false;
 	let leafExists = false;
 	try {
 		lstatSync(candidate);
@@ -656,24 +682,24 @@ function sessionFileWithinSessions(paths: StewardPaths, recorded: string): boole
 	}
 	if (!leafExists) {
 		const ancestor = realPathOfExistingAncestor(candidate);
-		return ancestor !== undefined && (ancestor === sessionsReal || strictlyWithin(sessionsReal, ancestor));
+		return ancestor !== undefined && (ancestor === membersReal || strictlyWithin(membersReal, ancestor));
 	}
 	try {
 		const candidateReal = realpathSync(candidate);
-		return candidateReal !== sessionsReal && strictlyWithin(sessionsReal, candidateReal);
+		return candidateReal !== membersReal && strictlyWithin(membersReal, candidateReal);
 	} catch {
 		return false;
 	}
 }
 
-/** One recorded or default session path resolves outside the team's `sessions` root, so it must never be opened. */
+/** One recorded or default session path resolves outside the team's `members` root, so it must never be opened. */
 export class SessionFileEscapeError extends Error {
 	readonly member: string;
 	readonly file: string;
 	readonly sessionsRoot: string;
 	constructor(member: string, file: string, sessionsRoot: string) {
 		super(
-			`session file ${JSON.stringify(file)} for member "${member}" resolves outside the team's sessions root ${JSON.stringify(sessionsRoot)}; refusing to read or write it (fix the roster record or the sessions directory)`,
+			`session file ${JSON.stringify(file)} for member "${member}" resolves outside the team's members root ${JSON.stringify(sessionsRoot)}; refusing to read or write it (fix the roster record or the members directory)`,
 		);
 		this.name = "SessionFileEscapeError";
 		this.member = member;
@@ -683,73 +709,54 @@ export class SessionFileEscapeError extends Error {
 }
 
 /**
- * Member session file path (uniqueness first): the legacy flat path is read only when both "roster ownership is
- * provable" and "on-disk evidence" hold.
+ * Resolve a member's session file inside `members/<dir>/session.jsonl` with full containment and collision checks.
  *
- * Rules (corrected baseline from review task t-20261201120839-7f3c8c297501):
- * 1. Provable roster ownership = no same-name identity `<name>.<generation>` (active/retired/recalled) and no other
- *    identity's natural flat path or bound path lands on this one;
- * 2. ownership unprovable → never read the legacy file, use `sessions/<name>/<generation>.jsonl` instead;
- * 3. once ownership is provable, **on-disk evidence** (either one) is still required before keeping the legacy flat
- *    path:
- *    - this member itself registered this path in the roster (`recorded === legacy`, identity and generation recorded
- *      by that member), or
- *    - the legacy file does not exist at all (a fresh file may keep the legacy shape, consistent with existing docs
- *      and older versions);
- * 4. the legacy file exists but no member in the roster registered it (orphan legacy file) → use the per-directory
- *    layout and **do not read it**: we never guess on disk who a file belongs to.
- * 5. the legacy file always stays where it is: no migration, no rename, no deletion.
- * 6. the path that is actually returned (including the canonical fallback) must itself resolve inside `sessions/`; a
- *    fallback that also escapes (for example `sessions/<name>` being an outside symlink) raises `SessionFileEscapeError`
- *    instead of handing back an unsafe path nobody could open safely.
- *
- * `recorded` is the path already recorded in the roster:
- * - already in the per-directory layout → use it as-is, never recompute;
- * - still the legacy flat path → recorded by that member itself; after a loose-rule conflict re-check, use it as-is
- *   (existing teams must not lose session history);
- * - not passed (new hire) → strict rule, yield rather than claim a legacy file with no on-disk record.
+ * - A recorded path strictly inside `members/` is preserved (normalized to an absolute path).
+ * - A recorded path escaping `members/` (or traversing a symlink outside it) emits a warning and falls back to the canonical per-member path.
+ * - If even the canonical fallback resolves outside `members/` (e.g. `members/` or `members/<dir>` is an outside symlink), throws `SessionFileEscapeError`.
  */
 export function memberSessionFile(
-	paths: StewardPaths,
+	paths: Pick<StewardPaths, "root" | "members">,
 	owners: SessionOwners,
 	name: string,
 	generation = 1,
 	recorded?: string,
 	warnings?: string[],
 ): string {
-	const legacy = legacySessionFile(paths, name, generation);
-	const canonical = canonicalSessionFile(paths, name, generation);
+	const dirName = resolveUniqueMemberDirName(owners, name, generation);
+	const canonical = join(paths.members, dirName, "session.jsonl");
 	let chosen = canonical;
-	// A recorded path outside `sessions/` is not trusted: history may only point at this team's session storage, and an
-	// escaped or absolute path would let a copied roster write somewhere else on this machine. Fall back to canonical.
-	if (recorded && !sessionFileWithinSessions(paths, recorded)) {
+	if (recorded && !sessionFileWithinMembers(paths, recorded)) {
 		warnings?.push(
-			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the sessions root; using the canonical path ${canonical}`,
+			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the members root; using the canonical path ${canonical}`,
 		);
-	} else if (recorded && recorded !== legacy) {
-		// Already in the per-directory layout: use it as-is, never roll back.
-		chosen = resolve(paths.root, recorded);
-	} else if (legacySessionOwned(owners, name, generation, recorded === undefined)) {
-		// On-disk evidence 1: this member itself registered this legacy path in the roster.
-		// On-disk evidence 2: the legacy file does not exist, so a fresh file keeps the legacy shape (existing teams keep
-		// their path shape). Otherwise it is an orphan legacy file: do not read it, do not guess ownership.
-		if (recorded === legacy || !existsSync(legacy)) chosen = legacy;
+	} else if (recorded) {
+		const resolvedRecorded = resolve(paths.root, recorded);
+		const recordedDir = basename(dirname(resolvedRecorded));
+		if (!memberDirTakenByOther(owners, name, recordedDir)) {
+			chosen = resolvedRecorded;
+		}
 	}
-	// The canonical fallback goes through the target, too: when `sessions/<name>` (or the whole sessions root) is itself a
-	// symlink pointing outside, the fallback is exactly as unsafe as the recorded path. There is nothing safe to hand back
-	// then, so fail loudly instead of opening a file outside the team's storage.
-	if (!sessionFileWithinSessions(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.sessions));
+	if (!sessionFileWithinMembers(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.members));
 	return chosen;
 }
 
-/** Task report path. */
-export function reportFile(paths: StewardPaths, taskId: string): string {
-	return join(paths.reports, `${taskId}.md`);
+/** Task report / deliverable file path (`members/<dir>/deliverables/<taskId>.md`, or `<teamRoot>/deliverables/<taskId>.md` for boss/unassigned). */
+export function reportFile(
+	paths: Pick<StewardPaths, "root" | "members">,
+	taskId: string,
+	owner?: string,
+	generation = 1,
+): string {
+	if (owner && owner !== "boss") {
+		return join(memberDeliverablesDir(paths, owner, generation), `${taskId}.md`);
+	}
+	return join(paths.root, "deliverables", `${taskId}.md`);
 }
 
-/** Member handover note path. */
-export function notesFile(paths: Pick<StewardPaths, "notes">, name: string): string {
-	return join(paths.notes, `${name}.md`);
+/** Member handover note path (`members/<dir>/notes.md`). */
+export function notesFile(paths: Pick<StewardPaths, "members">, name: string, generation = 1): string {
+	return join(memberDir(paths, name, generation), "notes.md");
 }
 
 /** Fallback on-disk path for over-long task bodies (derived from the current team state directory; the default team and named teams are independent). */

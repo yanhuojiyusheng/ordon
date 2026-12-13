@@ -35,7 +35,7 @@ it("ghost lock: a timed-out cwd switch stays registered and is releasable, so th
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	const ghost: GhostRack = {
 		name: "rack-1",
 		isUp: true,

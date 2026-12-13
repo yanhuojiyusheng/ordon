@@ -660,6 +660,8 @@ function sameSignature(a: StatusFileSignature, b: StatusFileSignature): boolean 
 
 export class StatusTracker {
 	private states = new Map<string, MemberStatus>();
+	/** Member generation cache (populated on hydrate/hydrateMember, used to address `members/<dir>/status.json`). */
+	private generations = new Map<string, number>();
 	/**
   * Remote display cache: a **read-only snapshot** obtained by reading `status/<name>.json` for a member another foreground is driving.
 	 *
@@ -786,13 +788,46 @@ export class StatusTracker {
 		this.remote.set(name, entry);
 	}
 
+	private generationOf(name: string): number {
+		const cached = this.generations.get(name);
+		if (cached !== undefined) return cached;
+		if (existsSync(this.paths.team)) {
+			try {
+				const member = loadTeam(this.paths).members[name];
+				if (member) {
+					const gen = member.generation ?? 1;
+					this.generations.set(name, gen);
+					return gen;
+				}
+			} catch {
+				// Ignore transient roster read errors; fall back to generation 1.
+			}
+		}
+		return 1;
+	}
+
 	private remoteStatus(name: string): MemberStatus | undefined {
 		const safeName = assertSafeName(name, "member name");
-		const file = statusFile(this.paths, safeName);
+		let generation = this.generations.get(safeName);
+		if (generation === undefined) {
+			if (existsSync(this.paths.team)) {
+				try {
+					const member = loadTeam(this.paths).members[safeName];
+					if (!member) return undefined;
+					generation = member.generation ?? 1;
+					this.generations.set(safeName, generation);
+				} catch {
+					generation = 1;
+				}
+			} else {
+				generation = 1;
+			}
+		}
+		const file = statusFile(this.paths, safeName, generation);
 		const before = statusSignature(file);
 		const cached = this.remote.get(safeName);
 		if (cached && sameSignature(cached.sig, before)) return cached.status;
-		const saved = getStatus(this.paths, safeName);
+		const saved = getStatus(this.paths, safeName, generation);
 		const status = saved ? redactStatus(saved) : undefined;
   // Take the signature again after the read: the file may be atomically replaced or deleted by another foreground between stat and read.
 		const after = statusSignature(file);
@@ -839,12 +874,14 @@ export class StatusTracker {
 		for (const warning of warnings) this.warnOnce(warning);
 		const now = Date.now();
 		for (const [name, member] of Object.entries(team.members)) {
+			const gen = member.generation ?? 1;
+			this.generations.set(name, gen);
 			if (this.states.has(name)) {
 				if (this.foreignRuns.has(name)) this.refreshForeignRun(name, now);
 				else this.adoptForeignRun(name);
 				continue;
 			}
-			const existing = getStatus(this.paths, name);
+			const existing = getStatus(this.paths, name, gen);
 			const teamActiveMs = member.totalActiveMs ?? 0;
 			let status: MemberStatus;
 			if (!existing) {
@@ -1067,6 +1104,7 @@ export class StatusTracker {
 
  /* Reloads the historic output of a single member into memory (recall or refill; fills only when recent/preview is still empty and never writes status json). */
 	hydrateMember(member: { name: string; sessionFile?: string; generation?: number }): void {
+		if (member.generation !== undefined) this.generations.set(member.name, member.generation);
 		const status = this.states.get(member.name);
 		if (!status || status.recent?.length || status.preview) return;
 		const recovered = hydrateMemberOutputFromSession(
@@ -1150,7 +1188,7 @@ export class StatusTracker {
 		this.releaseForeign(status.name);
 		this.stampRunOwner(status);
 		try {
-			setStatus(this.paths, status);
+			setStatus(this.paths, status, this.generationOf(status.name));
 		} catch (error) {
 			appendCrashLog({
 				source: "status-persist",
@@ -1248,6 +1286,7 @@ export class StatusTracker {
  /* Removes a member (clears the in-memory trace on fire). */
 	drop(name: string): void {
 		this.states.delete(name);
+		this.generations.delete(name);
 		this.remote.delete(name);
 		this.foreignRuns.delete(name);
 		this.foreignOwners.delete(name);

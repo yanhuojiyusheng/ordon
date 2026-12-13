@@ -105,7 +105,7 @@ it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibi
 it("task-model/reanchor: the state block re-anchors as a single block, freezes within a run to preserve the cache, and board writes sync the whole team", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-tm-reanchor-"));
 	try {
-		const { paths } = buildSampleTeam(dir);
+		buildSampleTeam(dir);
 		const pushed: Array<{ member: string; state: string; reanchor: boolean }> = [];
 		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const origSetContext = runtime.pool.setContext.bind(runtime.pool);
@@ -157,7 +157,7 @@ it("task-model/reanchor: the state block re-anchors as a single block, freezes w
 		const afterFinish = runtime.memberContextOf("w1")!.state;
 		const tasksSection = afterFinish.split("[TASKS]")[1] ?? "";
 		expect(afterFinish.includes("tasks=0") && !tasksSection.includes(t.taskId) && tasksSection.includes("No tasks for now; you may stay idle."), `after closing, the task must be removed from [TASKS] and the idle hint restored: ${afterFinish}`).toBeTruthy();
-		expect(existsSync(join(paths.reports, `${t.taskId}.md`)), "finish_task should ensure the report has landed").toBeTruthy();
+		expect(existsSync(t.reportPath), "finish_task should ensure the report has landed").toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

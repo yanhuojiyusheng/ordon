@@ -886,6 +886,7 @@ it("task-ledger-persist/L2-reconcilePublishedRuns must not prematurely push unfi
 			},
 		},
 	]);
+	mkdirSync(dirname(r1), { recursive: true });
 	writeFileSync(r1, "# stale/manual report\n", "utf8");
 	writeFileSync(r2, "# other session report\n", "utf8");
 	const rt = runtimeInternals(

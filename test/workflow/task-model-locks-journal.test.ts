@@ -182,7 +182,7 @@ it("report: a failing atomic note rename cleans only this run's tmp while keepin
 		}
 		expect(failed, "writing a note must fail when the target is held by a directory (the old code threw on rename but left tmp behind)").toBeTruthy();
 		expect(statSync(file).isDirectory(), "a failed write must not touch the old target").toBeTruthy();
-		expect(!readdirSync(join(stewardPaths(dir).notes)).some((name) => name.endsWith(".tmp")), `a failing rename must not leave tmp behind: ${JSON.stringify(readdirSync(join(stewardPaths(dir).notes)))}`).toBeTruthy();
+		expect(!readdirSync(join(stewardPaths(dir).members, "w1")).some((name) => name.endsWith(".tmp")), `a failing rename must not leave tmp behind: ${JSON.stringify(readdirSync(join(stewardPaths(dir).members, "w1")))}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -584,7 +584,7 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 						assignerLabel: "boss",
 						text: `pre-existing active review ${id}`,
 						state: "active",
-						reportPath: join(paths.reports, `${id}.md`),
+						reportPath: join(paths.root, "deliverables", `${id}.md`),
 						createdAt: Date.now() - 600_000,
 						generation: 1,
 					});
@@ -651,7 +651,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				assignerLabel: "boss",
 				text: "overall goal root task",
 				state: "active",
-				reportPath: `${paths.reports}/t-root.md`,
+				reportPath: `${paths.root}/deliverables/t-root.md`,
 				createdAt: now,
 			});
 			setLoose(tasks, "t-sub1", {
@@ -664,7 +664,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "child task 1",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-sub1.md`,
+				reportPath: `${paths.root}/deliverables/t-sub1.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -678,7 +678,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "child task 2",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-sub2.md`,
+				reportPath: `${paths.root}/deliverables/t-sub2.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -703,7 +703,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "closable",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-ok.md`,
+				reportPath: `${paths.root}/deliverables/t-ok.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -715,7 +715,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "parent task with unclosed children",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-parent-blocked.md`,
+				reportPath: `${paths.root}/deliverables/t-parent-blocked.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -728,7 +728,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				parentTaskId: "t-parent-blocked",
 				text: "in-flight child not in this batch",
 				state: "active",
-				reportPath: `${paths.reports}/t-open-child.md`,
+				reportPath: `${paths.root}/deliverables/t-open-child.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -751,7 +751,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "eng task A",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-m1.md`,
+				reportPath: `${paths.root}/deliverables/t-m1.md`,
 				createdAt: now,
 				generation: 1,
 			});
@@ -765,7 +765,7 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 				text: "eng task B",
 				state: "pending_review",
 				reportedDone: true,
-				reportPath: `${paths.reports}/t-m2.md`,
+				reportPath: `${paths.root}/deliverables/t-m2.md`,
 				createdAt: now,
 				generation: 1,
 			});

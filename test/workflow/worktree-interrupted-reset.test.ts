@@ -157,7 +157,7 @@ it("worktree: during a parallel write the member is really placed in the isolate
 	};
 	// Someone else is in flight: this writing task must be isolated (the verdict keys off "another member is writing too" or "one of my own tasks is still running").
 	runtime.writers.set("t-busy", "w2");
-		await runtime.executeTask("t-wire", "w1", "edit README", join(paths.reports, "t-wire.md"));
+		await runtime.executeTask("t-wire", "w1", "edit README", join(paths.members, "w1", "deliverables", "t-wire.md"));
 		expect(seen.length, "it should run exactly one round").toBe(1);
 		expect(seen[0]?.dir && seen[0].dir !== dir && seen[0].dir.includes("t-wire"), `a parallel write should point at t-wire's worktree: ${JSON.stringify(seen)}`).toBeTruthy();
 		expect(runtime.pool.memberDir("w1"), "afterwards it should return to the main directory").toBe(undefined);
@@ -214,7 +214,7 @@ it("worktree: releaseMemberDir only treats \"the process has exited\" as confirm
 	const freshDir = join(dir, "..", `wt-release-member-dir-new-${process.pid}`);
 	mkdirSync(checkout, { recursive: true });
 	mkdirSync(freshDir, { recursive: true });
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: stewardPaths(dir).sessions });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: stewardPaths(dir).members });
 	// The signature of RackPool.releaseMemberDir is `{confirmed, reason?} | void` (void means the registration verdict was never reached),
 	// and the case asserts on the return value itself, so void blows up here as an implementation error instead of letting the assertion look green without running.
 	const releaseMemberDir = async (member: string, expectedDir?: string) => {
@@ -321,7 +321,7 @@ it("worktree: interleaved reset failures and new bindings only release their own
 		new Promise((resolve) => {
 			settleRelease = resolve;
 		});
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	pool.releaseMemberDir = () => pendingRelease();
 	const coord = new WorktreeCoordinator(dir, paths, pool);
 	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
@@ -355,7 +355,7 @@ it("worktree: interleaved reset failures and new bindings only release their own
 	}
 
 	// Another interleaving: on a confirmed exit (the process is dead) the old failure releases only its own lock and the new binding stays as it is.
-	const deadPool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.sessions });
+	const deadPool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	deadPool.releaseMemberDir = () => pendingRelease();
 	const dead = new WorktreeCoordinator(dir, paths, deadPool);
 		expect(dead.isolateFor("t-third", "w1", team, verdict).isolation, "the third task should be isolated").toBeTruthy();

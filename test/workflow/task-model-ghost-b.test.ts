@@ -431,7 +431,10 @@ it("task-model/resume-ledger-fails: when the write truly fails, resume must not 
 			const diskTasks = (): LedgerTask[] => (existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) : []);
 			const diskIds = () => diskTasks().map((task) => task.taskId);
 			const ledgerIds = () => diskTasks().map((task) => task.taskId);
-			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
+			const reports = () => {
+				const dirPath = join(paths.members, "w1", "deliverables");
+				return existsSync(dirPath) ? readdirSync(dirPath) : [];
+			};
 
 			let runs = 0;
 			const first: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-resume-ledger", deliverToBoss: () => {} }));
@@ -598,7 +601,10 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 				existsSync(paths.tasks) ? ((JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) as LedgerTask[]).map((task) => task.taskId) : [];
 			const diskIds = () =>
 				existsSync(paths.tasks) ? ((JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) as LedgerTask[]).map((task) => task.taskId) : [];
-			const reports = () => (existsSync(paths.reports) ? readdirSync(paths.reports) : []);
+			const reports = () => {
+				const dirPath = join(paths.members, "w1", "deliverables");
+				return existsSync(dirPath) ? readdirSync(dirPath) : [];
+			};
 
 			const ran: string[] = [];
 			const receipts: string[] = [];
@@ -621,7 +627,7 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 			const restoreFault = injectLedgerWriteFailure(paths);
 			try {
 				await assertRejects(
-					() => rt.executeTask(taskId, "w1", "edit E", reportFile(paths, taskId)),
+					() => rt.executeTask(taskId, "w1", "edit E", reportFile(paths, taskId, "w1")),
 					/EEXIST|EISDIR/,
 					"when the ledger cannot be persisted executeTask must reject with the real cause",
 				);
@@ -638,7 +644,7 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 			expect(ran.length, `nothing may execute after the failure: ${JSON.stringify(ran)}`).toBe(0);
 			expect(receipts.length, `no receipt may be emitted after the failure: ${JSON.stringify(receipts)}`).toBe(0);
 			// The withdrawal must be clean, so the same taskId never trips "task already exists".
-			await rt.executeTask(taskId, "w1", "edit E", reportFile(paths, taskId));
+			await rt.executeTask(taskId, "w1", "edit E", reportFile(paths, taskId, "w1"));
 			await rt.settlePending(5000);
 			expect(ran.length, `after the retry it should execute exactly once: ${JSON.stringify(ran)}`).toBe(1);
 			expect(ledgerIds().join(","), `after the retry the ledger should honestly hold one row: ${JSON.stringify(ledgerIds())}`).toBe(taskId);
@@ -669,7 +675,7 @@ it("task-model/settle-keeps-foreign-pending: settling withdraws only its own reg
 			rt.tasks.settleTaskOutcome({
 				taskId,
 				pending: settled,
-				reportPath: reportFile(paths, taskId),
+				reportPath: reportFile(paths, taskId, "w1"),
 				startedAt: Date.now() - 1000,
 				memberRole: member!.role,
 				memberDepartment: member!.department,
@@ -687,7 +693,7 @@ it("task-model/settle-keeps-foreign-pending: settling withdraws only its own reg
 			rt.tasks.settleTaskOutcome({
 				taskId,
 				pending: settled,
-				reportPath: reportFile(paths, taskId),
+				reportPath: reportFile(paths, taskId, "w1"),
 				startedAt: Date.now() - 1000,
 				memberRole: member!.role,
 				memberDepartment: member!.department,

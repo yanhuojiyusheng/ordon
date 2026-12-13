@@ -25,9 +25,6 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import {
-	join,
-} from "node:path";
 
 /**
  * The old `lifecycle-status.mjs` patched in place via `(await import("node:fs")).default` + `syncBuiltinESMExports()`
@@ -241,9 +238,9 @@ it("M2: clear cancels running and queued tasks and waits for the rack to exit be
 		runtime.start();
 		const rack = await runtime.pool.ensureMember("w1");
 		const { pid } = await rack.send({ type: "hello" });
-		tasks.push(runtime.executeTask("t-running", "w1", "slow job", join(paths.reports, "t-running.md")));
+		tasks.push(runtime.executeTask("t-running", "w1", "slow job", __load1.reportFile(paths, "t-running", "w1")));
 		const signal = requireOne(await launch.promise, "abort signal");
-		tasks.push(runtime.executeTask("t-queued", "w1", "queued job", join(paths.reports, "t-queued.md")));
+		tasks.push(runtime.executeTask("t-queued", "w1", "queued job", __load1.reportFile(paths, "t-queued", "w1")));
 		clear = runStewardCommand("team clear", {
 			runtime,
 			ctx: { cwd: dir, ui: { notify() {}, confirm: async () => true } },
@@ -294,7 +291,7 @@ it("state: after a failed round the member returns to idle (not dead) and the fa
 	runtime.pool.runTask = async () => ({ status: "failed", text: "", error: "no settle within 900s" });
 // On the production path begin() is called by talk()/insert(); calling executeTask directly here means opening the round first.
 	runtime.tracker.begin("w1", "t-fail");
-	await runtime.executeTask("t-fail", "w1", "slow job", join(paths.reports, "t-fail.md"));
+	await runtime.executeTask("t-fail", "w1", "slow job", __load1.reportFile(paths, "t-fail", "w1"));
 	const state = runtime.tracker.get("w1");
 	expect(state?.state, `after a failure the member should return to idle, got ${state?.state}`).toBe("idle");
 	expect(/last task failed: no settle within 900s/.test(state?.note ?? ""), `the failure reason should land in the note, got ${state?.note}`).toBeTruthy();
@@ -304,10 +301,10 @@ it("state: after a failed round the member returns to idle (not dead) and the fa
 
 	const diagnostic = "raw diagnostic from the rack";
 	runtime.pool.runTask = async () => ({ status: "failed", text: "", error: diagnostic });
-	await runtime.executeTask("t-other-fail", "w1", "another task", join(paths.reports, "t-other-fail.md"));
+	await runtime.executeTask("t-other-fail", "w1", "another task", __load1.reportFile(paths, "t-other-fail", "w1"));
 	expect(!getStatus(paths, "w1")?.note?.includes(diagnostic), "the raw error text must not be written into the state file").toBeTruthy();
 	expect(!runtime.tracker.get("w1")?.note?.includes(diagnostic), "the panel state should keep only a safe failure summary").toBeTruthy();
-	expect(readFileSync(join(paths.reports, "t-other-fail.md"), "utf8").includes(diagnostic), "the report still keeps the diagnostic detail").toBeTruthy();
+	expect(readFileSync(__load1.reportFile(paths, "t-other-fail", "w1"), "utf8").includes(diagnostic), "the report still keeps the diagnostic detail").toBeTruthy();
 	const legacyStatus = { ...runtime.tracker.get("w1"), note: diagnostic };
 	expect(!buildStewardState({ team: team0, statuses: [legacyStatus as unknown as MemberStatus] })?.state.includes(diagnostic), "the raw text of a legacy state must not enter the boss state block either").toBeTruthy();
 	runtime.stop();
@@ -525,7 +522,7 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 		const receipt1 = delivered.find((msg) => msg.includes(t1.taskId)) ?? "";
 		expect(receipt1.includes(`[task ${t1.taskId} failed] no settle (idle 900s)`) &&
 				receipt1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the failure receipt must carry the timeout scene: ${receipt1}`).toBeTruthy();
-		const report1 = readFileSync(join(runtime.paths.reports, `${t1.taskId}.md`), "utf8");
+		const report1 = readFileSync(t1.reportPath, "utf8");
 		expect(report1.includes("error: no settle (idle 900s)") &&
 				report1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the task report must record the timeout scene: ${report1}`).toBeTruthy();
 		const diskStatus = getStatus(runtime.paths, "w1");
@@ -625,7 +622,7 @@ it("state: an idle member hired inside this session does not enter the local tab
 		expect(rehiredRow?.state, `a rehired member should enter the table immediately and show idle, got ${JSON.stringify(rehiredRow)}`).toBe("idle");
 
 // ---- Another foreground is running him: the on-disk running state must not be rewritten as idle by us ----
-		setStatus(runtime.paths, { name: "fresh", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" });
+		setStatus(runtime.paths, { name: "fresh", state: "running", lastEventAt: Date.now(), runStartedAt: Date.now(), currentTool: "bash" }, 2);
 		runtime.tracker.drop("fresh");
 		runtime.tracker.markAlive("fresh");
 		const adopted = runtime.lines().find((r) => r.name === "fresh");
@@ -859,7 +856,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 		};
 		const reports = () => {
 			try {
-				return readdirSync(paths.reports).sort();
+				return readdirSync(__load1.memberDeliverablesDir(paths, "w1")).sort();
 			} catch {
 				return [];
 			}
@@ -905,8 +902,8 @@ it("startup-dirs: when status/reports are occupied by regular files construction
 	} finally {
 		clean.stop();
 	}
-// Synthesize a broken environment: replace the status / reports directories with plain files to simulate a single component failing to initialize.
-	for (const subdir of [paths.status, paths.reports]) {
+// Synthesize a broken environment: replace the members / departments directories with plain files to simulate a single component failing to initialize.
+	for (const subdir of [paths.members, paths.departments]) {
 		rmSync(subdir, { recursive: true, force: true });
 		writeFileSync(subdir, "occupied", "utf8");
 	}
@@ -914,8 +911,8 @@ it("startup-dirs: when status/reports are occupied by regular files construction
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
 	try {
 		expect(degraded.length, `both directory degradations must be reported: ${JSON.stringify(degraded)}`).toBeGreaterThanOrEqual(2);
-		expect(degraded.some((message) => message.includes("member status directory unusable") && message.includes(paths.status)), `the status directory warning must carry the path: ${JSON.stringify(degraded)}`).toBeTruthy();
-		expect(degraded.some((message) => message.includes("task reports directory unusable") && message.includes(paths.reports)), `the report directory warning must carry the path: ${JSON.stringify(degraded)}`).toBeTruthy();
+		expect(degraded.some((message) => message.includes("member directories directory unusable") && message.includes(paths.members)), `the members directory warning must carry the path: ${JSON.stringify(degraded)}`).toBeTruthy();
+		expect(degraded.some((message) => message.includes("department directories directory unusable") && message.includes(paths.departments)), `the departments directory warning must carry the path: ${JSON.stringify(degraded)}`).toBeTruthy();
 	} finally {
 		rt.stop();
 	}

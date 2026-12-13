@@ -36,7 +36,7 @@ const member = (name: string, role: "manager" | "worker", department: string) =>
 	role,
 	department,
 	hiredAt: "2026-01-01T00:00:00.000Z",
-	sessionFile: `sessions/${name}.jsonl`,
+	sessionFile: `members/${name}/session.jsonl`,
 	generation: 1,
 });
 
@@ -56,7 +56,7 @@ it("a member pointing at a dropped department falls back to boss direct with a w
 	expect(warnings.some((text) => text.includes('"w1"') && text.includes("ghost")), `a dangling department must warn: ${warnings.join(" | ")}`).toBe(true);
 	// Only the department is cleared; identity fields stay untouched.
 	const w1 = team.members.w1 as Member;
-	expect([w1.role, w1.codename, w1.generation, w1.sessionFile]).toEqual(["worker", "w1", 1, join(paths.sessions, "w1.jsonl")]);
+	expect([w1.role, w1.codename, w1.generation, w1.sessionFile]).toEqual(["worker", "w1", 1, join(paths.members, "w1", "session.jsonl")]);
 	// Reachability: boss now lists it as a direct report and its superior is boss again.
 	expect(directReportsOf(team, "boss").map((item) => item.name)).toContain("w1");
 	expect(upOf(team, w1)).toBe("boss");

@@ -5,7 +5,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import * as __load1 from "../../src/workflow/task-history.ts";
 import * as __load0 from "../../src/workflow/task-store.ts";
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -173,6 +173,7 @@ it("task-model/finish-race-claim: when another front desk already removed the le
 		expect(!existsSync(reportPath), "A must not write a report for B: a missing report in the window must not be filled with a loser report").toBeTruthy();
 
 		// Another slice of the window: the report was already written by B and the ledger row is gone. A must fail here too — and must not judge credit theft by "is the report there".
+		mkdirSync(join(paths.root, "deliverables"), { recursive: true });
 		writeFileSync(reportPath, "# report written by B\n\nB winner\n", "utf8");
 		const a2 = await rtA.finishTask("boss", taskId, { outcome: "done", summary: "A loser 2" });
 		expect(a2.ok === false && /already settled or cancelled by another front-end/.test(a2.message), `even with the report on disk A must fail explicitly: ${JSON.stringify(a2)}`).toBeTruthy();
@@ -495,7 +496,7 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 
 		// 5) Lookup by name (codename): passing a Chinese name straight to writeNotes and fire works
 		const notePath = rt.writeNotes("Ash", "handover note content");
-		expect(notePath.endsWith("w1.md") && rt.readNotes("w1")?.includes("handover note content"), `writeNotes should accept the codename: ${notePath}`).toBeTruthy();
+		expect(notePath.endsWith(join("w1", "notes.md")) && rt.readNotes("w1")?.includes("handover note content"), `writeNotes should accept the codename: ${notePath}`).toBeTruthy();
 		const fired = await rt.fire(["Quinn"]);
 		expect(fired.ok && !rt.members().includes("w2"), `fire should accept the codename: ${JSON.stringify(fired)}`).toBeTruthy();
 

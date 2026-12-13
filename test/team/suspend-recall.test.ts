@@ -47,7 +47,7 @@ it("suspend: firing stops live work, archives the scene, and returns the archive
 	expect(text.includes("Abe"), "the archive should say who it was").toBeTruthy();
 	expect(text.includes("Recall deadline"), "the archive should record the recall deadline").toBeTruthy();
 	expect(text.includes("finish the README"), `the archive should record the work in hand at the time: ${text.slice(0, 400)}`).toBeTruthy();
-	expect(readFileSync(archivePath!, "utf8").includes(paths.sessions.split("/").pop()!), "the archive should record the session file").toBeTruthy();
+	expect(readFileSync(archivePath!, "utf8").includes("members/w1/session.jsonl"), "the archive should record the session file").toBeTruthy();
 	// The temporary-leave record is kept, so recall is possible.
 	expect(runtime.recalls().some((r) => r.name === "w1"), "the suspension record should be queryable").toBeTruthy();
 	const recall = await runtime.recall("w1");
@@ -107,7 +107,7 @@ it("suspend: recall is refused while an active member holds the same codename, a
 	fireMembers(team, paths, ["w1"]);
 	teamModule.addRecall(team, snapshot, "fire");
 	// Disk state left behind by an older version that bypassed the new-hire check: someone with the same codename is already on duty (the new-hire side already blocks it, so the state is built directly here).
-	team.members.w2 = { ...snapshot, name: "w2", generation: 1, sessionFile: join(paths.sessions, "w2.jsonl") };
+	team.members.w2 = { ...snapshot, name: "w2", generation: 1, sessionFile: join(paths.members, "w2", "session.jsonl") };
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
