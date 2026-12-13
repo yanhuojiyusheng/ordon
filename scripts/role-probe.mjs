@@ -65,12 +65,12 @@ const check = (name, ok, detail) => {
 try {
 	await send({ type: "hello" });
 
-	// talk is a scope-restricted tool every role has; management tools (hire/fire/create_task/update_task/finish_task/worktree/note) go to manager only.
+	// talk is a scope-restricted tool every role has; management tools (board/hire/fire/dept/create_task/update_task/rework_task/finish_task/worktree/note) go to manager only.
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
-		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
-		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "deliver", "wait"], ["write", "edit"]],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
+		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
+		["manager", ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "deliver", "wait"], []],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "Scout", up: "boss" });
@@ -100,7 +100,7 @@ try {
 	await send({
 		type: "prompt",
 		name: "rev-esc",
-		text: 'Use the report tool to report one sentence upward: to = "boss", text = "reviewer escalation probe".',
+		text: 'Use the report tool to report one sentence upward: kind = "progress", to = "boss", text = "reviewer escalation probe".',
 	});
 	const escalated = events.find((e) => e.event?.kind === "report" && e.event.escalate === true);
 	check(

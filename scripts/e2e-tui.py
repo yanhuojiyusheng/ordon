@@ -909,8 +909,9 @@ def message_texts(entry: dict, *roles: str) -> list[str]:
 # dispatch tool whitelist: now `create_task`, the historical path was talk (talk is conversation/rework only).
 # filter by tool name only, not by roster target — the first recipient may be fired or regenerated later and is still the first.
 ASSIGN_TOOLS = {"talk", "create_task"}
-# codename at the `from` position of a receipt header: `[report/done from <codename>] …` / `[reply from <codename>] (task …)`.
-RECEIPT_LABEL = re.compile(r"^\[(?:report/done|reply) from ([^\n]+?)\]")
+# codename at the `from` position of a receipt header: `[deliver v1 from <codename>] …` / `[report/done from <codename>] …` / `[reply from <codename>] (task …)`.
+RECEIPT_LABEL = re.compile(r"^\[(?:deliver(?:\s+v\d+)?|report/done|reply) from ([^\n]+?)\]")
+RECEIPT_HEAD_PREFIXES = ("[deliver ", "[report/done from", "[reply from")
 
 
 def tool_calls(entry: dict) -> list[dict]:
@@ -962,36 +963,67 @@ def first_assignment(entries: list[dict]) -> dict | None:
 def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """(boss receipt, legacy receipt), both bound to the exact taskId.
 
-    Only a `submitted for acceptance to boss` header counts as a boss receipt; `(submitted for acceptance to <member>)` only proves
-    delivery to that member, not a boss receipt. Legacy `[reply from …] (task <id>, report <id>.md)` requires the report file name to be
-    exactly `<id>.md`.
+    Only a `submitted for acceptance to boss` (or explorer `auto-closed`) header counts as a boss receipt;
+    `(submitted for acceptance to <member>)` only proves delivery to that member, not a boss receipt.
+    Legacy `[reply from …] (task <id>, report <id>.md)` requires the report file name to be `<id>.md` (or `<id>.v<N>.md`).
     """
     tid = re.escape(task_id)
-    boss = re.compile(rf"^\[report/done from [^\n]+?\] \(task {tid}\) \(提交验收给 boss\b[^\n)]*\)")
-    legacy = re.compile(rf"^\[reply from [^\n]+?\] \(task {tid}, report {tid}\.md\)")
+    boss = re.compile(
+        rf"^\[(?:deliver(?:\s+v\d+)?|report/done) from [^\n]+?\] \(task {tid}\) \((?:submitted for acceptance to boss|investigation complete · auto-closed|提交验收给 boss)\b[^\n)]*\)"
+    )
+    legacy = re.compile(rf"^\[reply from [^\n]+?\] \(task {tid}, report {tid}(?:\.v\d+)?\.md\)")
     return boss, legacy
 
 
+def find_task_artifacts(cwd: str, task_id: str) -> list[Path]:
+    """Locate versioned deliverables (`members/<dir>/deliverables/<id>.v<N>.md`) or fallback reports for `task_id`."""
+    team_root = Path(cwd) / ".pi/steward/teams/default"
+    candidates: list[Path] = []
+    members_root = team_root / "members"
+    if members_root.is_dir():
+        candidates.extend(sorted(members_root.glob(f"*/deliverables/{task_id}.v*.md")))
+        candidates.extend(sorted(members_root.glob(f"*/deliverables/{task_id}.md")))
+    for folder in ("deliverables", "reports"):
+        direct = team_root / folder / f"{task_id}.md"
+        if direct.is_file():
+            candidates.append(direct)
+    return candidates
+
+
+def task_artifact_status(cwd: str, task_id: str) -> tuple[bool, str]:
+    """Inspect on-disk deliverable/report artifacts for `task_id` and return `(is_done, detail_line)`."""
+    if not task_id:
+        return False, ""
+    last_detail = ""
+    for artifact in find_task_artifacts(cwd, task_id):
+        try:
+            body = artifact.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if re.search(r"^# Deliverable:\s+", body, re.MULTILINE):
+            return True, f"deliverable {artifact.name}"
+        status_line = next((line.strip() for line in body.splitlines() if line.startswith("- status:")), "")
+        if status_line:
+            last_detail = status_line
+        if re.search(r"^- status: done$", body, re.MULTILINE) is not None:
+            return True, status_line or "- status: done"
+    return False, last_detail
+
+
 def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
-    """Return the member's first task ID, the report's completion status and the boss receipt it got."""
+    """Return the member's first task ID, the deliverable/report completion status and the boss receipt it got."""
     assignment = first_assignment(entries)
     if not assignment:
         return "", False, []
     task_id = assignment["taskId"]
 
-    status_done = False
-    report = os.path.join(cwd, ".pi/steward/teams/default/reports", f"{task_id}.md")
-    try:
-        with open(report, encoding="utf-8") as fh:
-            status_done = re.search(r"^- status: done$", fh.read(), re.MULTILINE) is not None
-    except FileNotFoundError:
-        pass
+    status_done, _ = task_artifact_status(cwd, task_id)
     boss, legacy = receipt_patterns(task_id)
     texts = [
         text
         for entry in entries
         for text in message_texts(entry, "user")
-        if text.startswith(("[report/done from", "[reply from"))
+        if text.startswith(RECEIPT_HEAD_PREFIXES)
     ]
     delivered = [text for text in texts if boss.match(text) or legacy.match(text)]
     return task_id, status_done, delivered
@@ -1295,12 +1327,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     entries, session_path = read_session(session_dir, cwd)
     task_id, done, delivered = first_task_result(cwd, entries)
-    status_line = ""
-    try:
-        with open(os.path.join(cwd, ".pi/steward/teams/default/reports", f"{task_id}.md"), encoding="utf-8") as fh:
-            status_line = next((line.strip() for line in fh if line.startswith("- status:")), "")
-    except (FileNotFoundError, OSError):
-        status_line = ""
+    _, status_line = task_artifact_status(cwd, task_id)
     report_wait = snapshots.get("report_wait", "")
     waited = f"; settle wait {report_wait}" if report_wait else ""
     add(
@@ -1312,13 +1339,16 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
 
     # Inspect only the receipt's actual first line, allowing a codename identical to the internal name.
     everyone = {n: m.get("codename") for n, m in members.items()}
-    # Both header prefixes are accepted (`[report/done …]` in the create_task era, `[reply from …]` in the legacy talk era),
-    # but the codename/internal-name criterion is not relaxed: the `from` position may only hold a member's codename.
-    prefixes = ("[report/done from", "[reply from")
+    # Deliver/report/legacy reply header prefixes are accepted,
+    # while the codename/internal-name criterion is not relaxed: the `from` position may only hold a member's codename.
     bad = [
         n
         for n, code in everyone.items()
-        if code != n and any(text.startswith(f"{prefix} {n}]") for prefix in prefixes for text in delivered)
+        if code != n
+        and any(
+            re.match(rf"^\[(?:deliver(?:\s+v\d+)?|report/done|reply) from {re.escape(n)}\]", text)
+            for text in delivered
+        )
     ]
     # Recipient binding: the receipt's `from` must be the codename of **that** member the first task went to,
     # not any roster member's codename (especially after a member was fired or replaced).
@@ -1382,9 +1412,19 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     routed = bool(notice and notice in said)
     if not routed and member:
         # The notification may vanish between two captures: reconcile by the dispatch text and the reporting member.
-        for report in (Path(cwd) / ".pi/steward/teams/default/reports").glob("*.md"):
-            body, _, _ = report.read_text(encoding="utf-8").partition("\n## Result\n")
+        team_root = Path(cwd) / ".pi/steward/teams/default"
+        report_candidates = [
+            *team_root.glob("members/*/deliverables/*.md"),
+            *team_root.glob("deliverables/*.md"),
+            *team_root.glob("reports/*.md"),
+        ]
+        for report in report_candidates:
+            raw = report.read_text(encoding="utf-8")
+            body, _, _ = raw.partition("\n## Result\n")
             if f"\n- member: {member}\n" in body and f"\n## Task\n\n{SWITCH_TASK}\n" in body:
+                routed = True
+                break
+            if f"({member}," in raw and SWITCH_TASK in raw:
                 routed = True
                 break
     add(
@@ -1594,6 +1634,26 @@ def selfcheck() -> int:
             "the receipt codename binds to the first-assignment member",
             recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {}) == "Quinn",
             repr(recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {})),
+        )
+        deliv_dir = os.path.join(proj, ".pi/steward/teams/default/members/audit-member/deliverables")
+        os.makedirs(deliv_dir, exist_ok=True)
+        with open(os.path.join(deliv_dir, "t-member.v1.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Deliverable: t-member (v1)\n\n## Summary\n\nFixed typo.\n")
+        deliver_flow = [
+            *real_flow[:-1],
+            {
+                "message": {
+                    "role": "user",
+                    "content": "[deliver v1 from Quinn] (task t-member) (submitted for acceptance to boss)\n## Summary\n\nFixed typo.",
+                }
+            },
+        ]
+        d_tid, d_done, d_delivered = first_task_result(proj, deliver_flow)
+        d_heads = {m.group(1) for text in d_delivered if (m := RECEIPT_LABEL.match(text))}
+        expect(
+            "versioned deliver receipt and per-member deliverable file are recognized end to end",
+            d_tid == "t-member" and d_done and bool(d_delivered) and d_heads == {"Quinn"},
+            repr((d_tid, d_done, d_delivered, d_heads)),
         )
 
         # 4) Status-bar criteria: full/truncated counts as visible, a rewrite fails, a narrow screen has no task segment.

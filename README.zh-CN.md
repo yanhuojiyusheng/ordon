@@ -110,7 +110,7 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 - **`deliver`（正式版本化成果交付，`v1` / `v2+`）**：全员非 boss 角色统一使用（`manager` / `worker` / `reviewer` / `explorer`）。`summary` 必填，返工后的 `v2+` 必填 `reworkResponse`，其余结构化字段（`problem` / `approach` / `changes` / `verification` / `risks`）按需选填或留空。渲染正文硬上限 **8000 字**，原子落盘为不可变文件 `members/<dir>/deliverables/<taskId>.v<N>.md`（名下仅 1 条活跃工单时自动绑定 `taskId`；在隔离 `worktree` 内改完验通后无需手动 `git commit`，保留干净改动直接调 `deliver` 即可）。≤1000 字时回执**全文内联**展示给派活人；1001~8000 字时回执发送紧凑摘要并附 `.v<N>.md` 路径供按需 `read`。`explorer` 提交 `deliver` 后自动结单；未调 `deliver` 直接结束回合时自动兜底转发并提醒上级结单或 `rework_task` 打回。
 - **`report`（在途进展与阻塞上报，`kind` 必填）**：仅限 `kind: "progress" | "blocker"`（拒绝 `"done"` 并引导改调 `deliver`），带 `taskId` 时精准路由给派活人。
 
-成员干完活会以 `[reply from 小满] (task …, report …)` 或 `[report/done from 小满] (task …)` 回到**派它干活的那个人**：boss 派的就是 boss 对话，
+成员干完活会以 `[deliver v1 from 小满] (task …)`（或未调 `deliver` 直接收尾时的兜底 `[reply from 小满] (task …, report …)`）回到**派它干活的那个人**：boss 派的就是 boss 对话，
 manager 派的就回到这个 manager 的会话（头行写「汇总后上报 boss」，以 followUp 投进去 —— 主管空闲时会当场醒来汇总，不会只躺着不醒），再由主管汇总后上报。越级直报 boss 留给
 `reviewer`（`report({ to: "boss" })`），部门内普通 `worker` 仅在极端严重情况且同时提供 `severity: "critical"` 与 `reason` 时允许越级上报并抄送部长；派活人中途被开除时回执退回 boss，不悬空。上级对下级发送的消息一律走 `steer`（立刻插进下级当前回合）；下级对上级默认走 `auto`：**正常完工/进展/对话走 `followUp`（上级正在跑回合时多条 `followUp` 自动保留原格式合并，待本轮结束后一次送达；若累积达到 5 条及以上则直接合并并以 `steer` 立即注入当前回合），失败、卡死告警与阻塞 `report` / `deliver` 交卷走 `steer`（立刻插进当前回合）**。超过 1000 字的成果会自动附带紧凑摘要与 `members/<dir>/deliverables/<taskId>.v<N>.md` 路径。想强制全部立即插入或全部排队时可切换：
 

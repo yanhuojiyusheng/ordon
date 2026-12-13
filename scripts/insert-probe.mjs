@@ -21,8 +21,10 @@ execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDi
 });
 
 const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
 
 const workdir = mkdtempSync(join(tmpdir(), "steward-insert-probe-"));
+const paths = stewardPaths(workdir);
 let failed = 0;
 const check = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
@@ -35,7 +37,7 @@ const timeout = setTimeout(() => {
 }, 240_000);
 timeout.unref();
 
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: join(workdir, ".pi/steward/sessions") });
+const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
 	// First job: slow work (count to 60); second: quick work. The second must be sent while the first is still running.
 	const first = pool.insertAndWait("w1", "Count from 1 to 60, one number per line, nothing omitted.", 240_000);
