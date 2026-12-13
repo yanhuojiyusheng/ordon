@@ -7,3 +7,4 @@ export declare function parseRoleTools(protocolText: string): Map<string, Set<st
 export declare function roleRowOf(docText: string, role: string): string;
 export declare function docToolsOfRow(row: string): Set<string>;
 export declare function toolSetDiff(codeTools: Set<string>, docTools: Set<string>): { missing: string[]; extra: string[] };
+export declare function teamStatePathHits(text: string): string[];
