@@ -312,8 +312,10 @@ interface SessionEntry {
 	pendingSteers: ReturnType<typeof createSteerQueue>;
 	/** The `agent_settled` hook already queued the fallback steer continuation, so this `forwardEvent` must not close the task early or emit settled. */
 	drainingSteer?: boolean;
-	/** Set when the member submits `report(kind="done")` on its sole active task: blocks further tool calls during the closing turn until `agent_settled` or a new steer/prompt. */
+	/** Set when the member submits `deliver` / `report(kind="done")` on its sole active task: blocks further tool calls during the closing turn until `agent_settled` or a new steer/prompt. */
 	doneSealedTaskId?: string;
+	/** True once the single permitted post-`deliver` Bili `compress` call has already run during the current `doneSealedTaskId` seal. */
+	doneSealCompressed?: boolean;
 	/** True during an internal explorer post-task context distillation turn (suppresses tool calls, re-anchor, and normal task events while preserving usage). */
 	distilling?: boolean;
 	/** Resolves once an in-flight explorer distillation has reset the session and replayed every parked delivery. */
@@ -516,7 +518,13 @@ function createMemberContextExtension(
 					reason: "Context distillation turn: reply in plain text only, do not call any tools.",
 				};
 			}
-			return checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
+			const verdict = checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string }, {
+				allowOneCompress: !entry.doneSealCompressed,
+			});
+			if (!verdict && entry.doneSealedTaskId && (event as { toolName?: string }).toolName?.trim() === "compress") {
+				entry.doneSealCompressed = true;
+			}
+			return verdict;
 		});
 		pi.on("tool_result", (event, ctx) => {
 			const payload = trace.onToolResult(event);
@@ -883,6 +891,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			// agent_end may still have queued messages; only the final settled decides whether to park or deliver.
 			if (kind === "agent_settled") {
 				entry.doneSealedTaskId = undefined;
+				entry.doneSealCompressed = false;
 				flushDeferredDoneReports(entry);
 				if (entry.drainingSteer) {
 					// The `agent_settled` extension hook already queued the fallback steer into Pi's `_deferredSettledActions`,
@@ -1532,6 +1541,7 @@ async function openMemberSession(
 						})
 					) {
 						entry.doneSealedTaskId = event.taskId;
+						entry.doneSealCompressed = false;
 						entry.deferredDoneReports.push(event);
 						return true;
 					}
@@ -1554,6 +1564,7 @@ async function openMemberSession(
 							})
 						) {
 							entry.doneSealedTaskId = event.taskId;
+							entry.doneSealCompressed = false;
 							entry.deferredDoneReports.push(event);
 							return true;
 						}
@@ -1818,6 +1829,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 	const merged = entry.pendingSteers.drain();
 	if (merged === undefined) return false;
 	entry.doneSealedTaskId = undefined;
+	entry.doneSealCompressed = false;
 	flushDeferredDoneReports(entry);
 	const message = { customType: "steward-receipt", content: merged, display: true };
 	const options = { triggerTurn: true, deliverAs: "steer" as const };
@@ -1902,6 +1914,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 		entry.busy = false;
 		entry.stopping = false;
 		entry.doneSealedTaskId = undefined;
+		entry.doneSealCompressed = false;
 		try {
 			const stats = reconciledUsageOf(entry);
 			send({ type: "event", name: entry.name, event: { kind: "usage", generation: entry.generation, usage: stats.tokens, cost: stats.cost } });
@@ -2083,6 +2096,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				entry.doneSealedTaskId = undefined;
+				entry.doneSealCompressed = false;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {
@@ -2176,6 +2190,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						// The tracked assignment has already been acked, so only the failure can be reported here.
 						// The error must be carried: without it, it reads as "finished but said nothing" and the foreground records unknown/success (H4).
 						entry.doneSealedTaskId = undefined;
+						entry.doneSealCompressed = false;
 						flushDeferredDoneReports(entry);
 						if (promptId) {
 							if (!entry.inflight.delete(promptId)) return;

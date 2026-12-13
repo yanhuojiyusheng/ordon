@@ -304,6 +304,18 @@ it("rack post-done seal: non-escalated sole-task report(done) defers emission an
 	expect(blocked?.block).toBe(true);
 	expect(blocked?.reason).toContain("t-1");
 	expect(blocked?.reason).toContain("bash");
+
+	// Allow at most ONE post-deliver Bili `compress` call so Bili's HTTP-proxy compression nudge resolves in 1 step instead of 4 error-retry loops,
+	// while still hard-blocking a 2nd `compress` and every other tool (including other Bili tools and all filesystem/shell/task tools).
+	expect(checkPostDoneToolCall("t-1", { toolName: "compress" }, { allowOneCompress: true })).toBeUndefined();
+	expect(checkPostDoneToolCall("t-1", { toolName: "compress" }, { allowOneCompress: false })?.block).toBe(true);
+	expect(checkPostDoneToolCall("t-1", { toolName: "compress" })?.block).toBe(true);
+	for (const forbidden of ["bash", "edit", "write", "read", "plan", "deliver", "report", "talk", "wait", "decompress", "search_context"]) {
+		expect(
+			checkPostDoneToolCall("t-1", { toolName: forbidden }, { allowOneCompress: true })?.block,
+			`${forbidden} must stay hard-blocked after deliver even when allowOneCompress=true`,
+		).toBe(true);
+	}
 });
 
 it("finish_task(done) refuses to close a task whose isolated worktree still holds unmerged changes, succeeds after merge, and still allows cancel", async () => {

@@ -388,35 +388,40 @@ export type RackEvent =
 			verify?: string;
 	  };
 
-const RACK_EVENT_KINDS: ReadonlySet<string> = new Set([
-	"text_delta",
-	"request_start",
-	"request_end",
-	"tool_start",
-	"tool_update",
-	"tool_end",
-	"agent_start",
-	"agent_end",
-	"waiting",
-	"wait_barrier",
-	"wait_timeout",
-	"settled",
-	"usage",
-	"turn_trace",
-	"model_info",
-	"log",
-	"report",
-	"talk",
-	"rework_task",
-	"finish_task",
-	"delegate",
-	"note",
-	"board",
-	"worktree",
-	"dept",
-	"plan",
-	"update_task",
-]);
+const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
+	text_delta: true,
+	request_start: true,
+	request_end: true,
+	tool_start: true,
+	tool_update: true,
+	tool_end: true,
+	agent_start: true,
+	agent_end: true,
+	waiting: true,
+	wait_barrier: true,
+	wait_timeout: true,
+	settled: true,
+	usage: true,
+	turn_trace: true,
+	model_info: true,
+	log: true,
+	report: true,
+	deliver: true,
+	talk: true,
+	rework_task: true,
+	finish_task: true,
+	delegate: true,
+	note: true,
+	board: true,
+	worktree: true,
+	dept: true,
+	plan: true,
+	update_task: true,
+};
+
+export const ALL_RACK_EVENT_KINDS = Object.keys(RACK_EVENT_KIND_MAP) as ReadonlyArray<RackEvent["kind"]>;
+
+const RACK_EVENT_KINDS: ReadonlySet<string> = new Set(ALL_RACK_EVENT_KINDS);
 
 /** Validate at the IPC boundary whether an inbound JSON object is a known RackEvent. */
 export function isRackEvent(value: unknown): value is RackEvent {
@@ -587,16 +592,24 @@ export function shouldDeferAndSealDoneReport(input: {
 }
 
 /**
- * `tool_call` guard active after a member has submitted `report(kind="done")` on its sole active task:
+ * `tool_call` guard active after a member has submitted `deliver` / `report(kind="done")` on its sole active task:
  * blocks any further tool calls in the closing turn so the worktree stays frozen and the turn finishes
  * immediately for superior review and merge.
+ *
+ * When `options.allowOneCompress` is true, permits at most one `compress` call so a Bili HTTP-proxy compression
+ * nudge injected right after `deliver` resolves in 1 step instead of bouncing 4 times against a blocked tool error.
  */
 export function checkPostDoneToolCall(
 	sealedTaskId: string | undefined,
 	record: { toolName?: string },
+	options?: { allowOneCompress?: boolean },
 ): { block: true; reason: string } | undefined {
 	if (!sealedTaskId) return undefined;
-	const toolName = record.toolName?.trim() || "more tools";
+	const rawName = record.toolName?.trim();
+	if (rawName === "compress" && options?.allowOneCompress) {
+		return undefined;
+	}
+	const toolName = rawName || "more tools";
 	return {
 		block: true,
 		reason: `Task ${sealedTaskId} was already submitted via deliver; do not call ${toolName} — end this turn now with a brief closing line so your superior can review and merge.`,

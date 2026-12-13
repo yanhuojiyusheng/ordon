@@ -10,7 +10,13 @@ import registerSteward from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { ENV_HINT_BUILD } from "../../src/rack/host.ts";
-import { isRackEvent, memberLanguageOf, memberRpcTimeoutReply, resolveConfiguredModelForMember } from "../../src/rack/rack-protocol.ts";
+import {
+	ALL_RACK_EVENT_KINDS,
+	isRackEvent,
+	memberLanguageOf,
+	memberRpcTimeoutReply,
+	resolveConfiguredModelForMember,
+} from "../../src/rack/rack-protocol.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -1918,6 +1924,124 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 		expect(tracker.get("ning")?.modelFallback).toBeUndefined();
 		rmSync(projDir, { recursive: true, force: true });
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("rack-routing: real RackProcess IPC forwards `deliver` frames end-to-end into `<taskId>.v1.md` without falling back to `## Result` `<taskId>.md`", async () => {
+	// Every compile-time RackEvent kind (including `deliver`) must pass `isRackEvent` at the IPC boundary.
+	expect(ALL_RACK_EVENT_KINDS).toContain("deliver");
+	for (const kind of ALL_RACK_EVENT_KINDS) {
+		expect(isRackEvent({ kind }), `RackEvent kind "${kind}" must be accepted by isRackEvent`).toBe(true);
+	}
+
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-deliver-ipc-")));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const bossReceipts: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deliver-ipc",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossReceipts.push(text);
+			return true;
+		},
+	});
+	await rt.start();
+
+	const probeEntry = join(dir, "probe-deliver-rack.mjs");
+	writeFileSync(
+		probeEntry,
+		[
+			'import { createInterface } from "node:readline";',
+			"const rl = createInterface({ input: process.stdin });",
+			'const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+			'rl.on("line", (line) => {',
+			"\tconst cmd = JSON.parse(line);",
+			'\tif (cmd.type === "hello") { emit({ id: cmd.id, type: "reply", ok: true, data: {} }); return; }',
+			'\tif (cmd.type === "deliver-probe") {',
+			'\t\temit({ id: cmd.id, type: "reply", ok: true, data: {} });',
+			"\t\temit({",
+			'\t\t\ttype: "event",',
+			'\t\t\tname: "w1",',
+			"\t\t\tevent: {",
+			'\t\t\t\tkind: "deliver",',
+			"\t\t\t\tgeneration: 1,",
+			"\t\t\t\ttaskId: cmd.taskId,",
+			"\t\t\t\tfields: {",
+			'\t\t\t\t\tsummary: "Path escape containment fixed and verified.",',
+			'\t\t\t\t\tapproach: "Added realpath boundary check at memberDir exit.",',
+			'\t\t\t\t\tchanges: "- src/project/paths.ts:593-604 realpath containment",',
+			'\t\t\t\t\tverification: "- npx vitest run 4/4 green",',
+			'\t\t\t\t\trisks: "- None in scope",',
+			"\t\t\t\t},",
+			'\t\t\t\tbody: "## Summary\\n\\nPath escape containment fixed and verified.\\n\\n## Approach\\n\\nAdded realpath boundary check at memberDir exit.\\n\\n## Changes\\n\\n- src/project/paths.ts:593-604 realpath containment\\n\\n## Verification\\n\\n- npx vitest run 4/4 green\\n\\n## Risks\\n\\n- None in scope",',
+			"\t\t\t\texpectedVersion: 1,",
+			"\t\t\t},",
+			"\t\t});",
+			"\t\treturn;",
+			"\t}",
+			'\temit({ id: cmd.id, type: "reply", ok: true, data: {} });',
+			"});",
+		].join("\n"),
+		"utf8",
+	);
+
+	const rack = new RackProcess("rack-deliver-probe", dir, true, undefined, false, { entry: probeEntry });
+	try {
+		// Wire real RackProcess stdout events straight into StewardRuntime's pool event listeners (exercising `RackProcess.handleLine` -> `isRackEvent` -> `StewardRuntime`).
+		const listeners = poolState(rt.pool).eventHandlers;
+		rack.onEvent((member, event) => {
+			for (const fn of listeners) fn(member, event);
+		});
+
+		let finishRunTask!: (res: { status: "done"; text: string }) => void;
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.runTask = () =>
+			new Promise((resolve) => {
+				finishRunTask = resolve;
+			});
+
+		const created = await rt.createTask("w1", "Fix path containment");
+		expect(created.taskId).toBeTruthy();
+		const taskId = created.taskId;
+
+		await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
+		await rack.send({ type: "deliver-probe", taskId }, RACK_HANDSHAKE_MS);
+
+		const delivDir = join(paths.members, "Aria-w1", "deliverables");
+		const v1Path = join(delivDir, `${taskId}.v1.md`);
+		const fallbackPath = join(delivDir, `${taskId}.md`);
+		expect(await until(() => existsSync(v1Path), 5_000), "real IPC deliver frame must write <taskId>.v1.md").toBe(true);
+
+		// Settle the member's closing turn text ("Closing line after deliver.") and verify `settleTaskOutcome` does NOT overwrite or write fallback `<taskId>.md` (`## Result`).
+		finishRunTask({ status: "done", text: "Closing line after deliver." });
+		await rt.settlePending(3000);
+		const v1Doc = readFileSync(v1Path, "utf8");
+		expect(v1Doc).toContain(`# Deliverable: ${taskId} (v1)`);
+		expect(v1Doc).toContain("## Summary\n\nPath escape containment fixed and verified.");
+		expect(v1Doc).toContain("## Approach\n\nAdded realpath boundary check at memberDir exit.");
+		expect(v1Doc).toContain("## Changes\n\n- src/project/paths.ts:593-604 realpath containment");
+		expect(v1Doc).toContain("## Verification\n\n- npx vitest run 4/4 green");
+		expect(v1Doc).toContain("## Risks\n\n- None in scope");
+		expect(v1Doc).not.toContain("## Result");
+		expect(existsSync(fallbackPath)).toBe(false);
+		expect(bossReceipts.some((r) => r.includes("[deliver v1 from Aria]"))).toBe(true);
+
+		const closed = await rt.finishTask("boss", taskId, { outcome: "done" });
+		expect(closed.ok).toBe(true);
+		expect(existsSync(v1Path)).toBe(true);
+		expect(existsSync(fallbackPath)).toBe(false);
+	} finally {
+		await rack.shutdown().catch(() => undefined);
+		await rt.stopAndWait().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
