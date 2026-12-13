@@ -33,6 +33,7 @@ import type {
 	Rect,
 	TasksTab,
 	TimelineMode,
+	TranscriptEntry,
 	ViewFilter,
 	ViewMessage,
 	ViewSnapshot,
@@ -45,6 +46,10 @@ export interface RenderState {
 	selectedId: string | undefined;
 	detailId: string | undefined;
 	detailScroll: number;
+	/** Full structured transcript entries for the open role detail pane (falls back to `recent` when absent). */
+	detailTranscript?: readonly TranscriptEntry[];
+	/** Whether long tool call arguments & tool results are expanded in the detail pane (`e` toggle). */
+	detailExpanded?: boolean;
 	showHelp: boolean;
 	tasksOpen?: boolean;
 	tasksTab?: TasksTab;
@@ -1122,36 +1127,241 @@ function drawDetailPane(
 		canvas.drawHLine(innerX, curY++, innerW, palette.ascii ? "-" : "─", palette.style("borderMuted"));
 	}
 
-	const rawLogs = isBoss
-		? [...snapshot.boss.recent, ...(snapshot.boss.liveTail ? [snapshot.boss.liveTail] : [])]
-		: [...(member?.recent ?? []), ...(member?.lastText ? [member.lastText] : [])];
-
 	const logRows = Math.max(0, maxY - curY + 1);
 	if (logRows <= 0) return;
-	if (rawLogs.length === 0) {
+
+	const visualRows = buildDetailVisualRows({
+		isBoss,
+		snapshot,
+		member,
+		transcript: state.detailTranscript,
+		expanded: Boolean(state.detailExpanded),
+		innerW,
+		palette,
+		lang,
+	});
+	if (visualRows.length === 0) {
 		canvas.drawText(innerX, curY, pickLang(lang, TXT.detail.noRecentOutput), palette.style("dim"), innerW, true, palette.ascii);
 		return;
 	}
 
-	const maxOffset = Math.max(0, rawLogs.length - logRows);
+	const maxOffset = Math.max(0, visualRows.length - logRows);
 	if (state.scrollLimits) state.scrollLimits.detail = maxOffset;
 	const clampedScroll = Math.max(0, Math.min(state.detailScroll, maxOffset));
-	const start = Math.max(0, rawLogs.length - logRows - clampedScroll);
-	const slice = rawLogs.slice(start, start + logRows);
+	const start = Math.max(0, visualRows.length - logRows - clampedScroll);
+	const slice = visualRows.slice(start, start + logRows);
 	for (let i = 0; i < slice.length; i++) {
-		const text = slice[i]!;
-		const isTool = text.startsWith("▸ ") || text.startsWith("$ ");
-		const isLatest = clampedScroll === 0 && i === slice.length - 1;
+		const row = slice[i]!;
 		canvas.drawText(
 			innerX,
 			curY + i,
-			text,
-			isTool ? palette.style("accent") : isLatest ? palette.style("text") : palette.style("dim"),
+			row.text,
+			row.style,
 			innerW,
-			true,
+			false,
 			palette.ascii,
 		);
 	}
+}
+
+const DETAIL_FOLD_TOOL_ARG_LINES = 12;
+const DETAIL_FOLD_TOOL_RESULT_LINES = 14;
+const DETAIL_EXPANDED_BLOCK_MAX_LINES = 500;
+
+interface DetailVisualRow {
+	text: string;
+	style: CellStyle;
+}
+
+/** Wrap a single logical line across as many rows as needed without right-clipping, preferring ASCII word boundaries when breaking. */
+function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPANDED_BLOCK_MAX_LINES): string[] {
+	if (width <= 0 || maxRows <= 0) return [];
+	if (!text) return [""];
+	if (visibleWidth(text) <= width) return [text];
+	const out: string[] = [];
+	let rest = text;
+	while (rest && out.length < maxRows) {
+		if (visibleWidth(rest) <= width) {
+			out.push(rest);
+			break;
+		}
+		let chunk = sliceByColumn(rest, 0, width, true);
+		if (!chunk) {
+			// Guard against a 2-column glyph when width === 1: advance by one code point to avoid an infinite loop.
+			const cp = rest.codePointAt(0);
+			const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+			out.push(rest.slice(0, step));
+			rest = rest.slice(step);
+			continue;
+		}
+		const nextChar = rest[chunk.length];
+		if (nextChar && !/\s/.test(nextChar)) {
+			const lastSpace = chunk.lastIndexOf(" ");
+			// Break at an ASCII space if it avoids splitting a word and keeps at least a third of the line filled.
+			if (lastSpace > 0 && visibleWidth(chunk.slice(0, lastSpace)) >= Math.floor(width / 3)) {
+				chunk = chunk.slice(0, lastSpace);
+				out.push(chunk);
+				rest = rest.slice(lastSpace + 1);
+				continue;
+			}
+		}
+		out.push(chunk);
+		rest = rest.slice(chunk.length);
+	}
+	return out;
+}
+
+function buildDetailVisualRows(input: {
+	isBoss: boolean;
+	snapshot: ViewSnapshot;
+	member: MemberView | undefined;
+	transcript: readonly TranscriptEntry[] | undefined;
+	expanded: boolean;
+	innerW: number;
+	palette: ViewPalette;
+	lang: StewardLanguage;
+}): DetailVisualRow[] {
+	const { isBoss, snapshot, member, transcript, expanded, innerW, palette, lang } = input;
+	const ascii = palette.ascii;
+	const bodyW = Math.max(1, innerW - 2);
+	const rows: DetailVisualRow[] = [];
+
+	const pushWrappedBlock = (
+		lines: readonly string[],
+		style: CellStyle,
+		indent: string,
+		foldLimit: number | undefined,
+	): void => {
+		const contentW = Math.max(1, innerW - visibleWidth(indent));
+		const wrapped: string[] = [];
+		const hardCap = foldLimit !== undefined && !expanded ? Math.max(foldLimit + 1, 200) : DETAIL_EXPANDED_BLOCK_MAX_LINES;
+		for (const line of lines) {
+			const parts = wrapLogLine(line, contentW, Math.max(1, hardCap - wrapped.length));
+			for (const part of parts) {
+				wrapped.push(part);
+				if (wrapped.length >= hardCap) break;
+			}
+			if (wrapped.length >= hardCap) break;
+		}
+		if (foldLimit !== undefined && !expanded && wrapped.length > foldLimit) {
+			for (let i = 0; i < foldLimit; i++) {
+				rows.push({ text: `${indent}${wrapped[i]!}`, style });
+			}
+			const hidden = wrapped.length - foldLimit;
+			rows.push({
+				text: `${indent}${fill(lang, TXT.detail.foldHint, { n: hidden })}`,
+				style: palette.style("muted"),
+			});
+			return;
+		}
+		for (const line of wrapped) {
+			rows.push({ text: `${indent}${line}`, style });
+		}
+	};
+
+	if (transcript && transcript.length > 0) {
+		const formatTime = (ts: number | undefined): string => (ts ? ` · ${formatClock(ts)}` : "");
+		const entries: TranscriptEntry[] = [...transcript];
+
+		// Supplement live in-flight streaming output or running tool not yet flushed into session.jsonl.
+		const liveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
+		if (liveText) {
+			const lastReply = [...entries].reverse().find((e) => e.kind === "reply");
+			const lastLine = lastReply?.lines.at(-1)?.trim();
+			if (!lastLine || !lastLine.endsWith(liveText)) {
+				entries.push({
+					kind: "reply",
+					label: pickLang(lang, TXT.detail.liveTag),
+					lines: liveText.split(/\r?\n/),
+				});
+			}
+		}
+		const runningTool = isBoss ? snapshot.boss.currentTool : member?.currentTool;
+		if (runningTool) {
+			const lastEntry = entries.at(-1);
+			const runningName = runningTool.split(/\s+/)[0] ?? runningTool;
+			const alreadyShowing = lastEntry?.kind === "tool_call" && lastEntry.label === runningName;
+			if (!alreadyShowing) {
+				entries.push({
+					kind: "tool_call",
+					label: `${runningName} · ${pickLang(lang, TXT.detail.liveTag)}`,
+					lines: runningTool.length > runningName.length ? [runningTool.slice(runningName.length).trim()] : [],
+				});
+			}
+		}
+
+		for (let idx = 0; idx < entries.length; idx++) {
+			const entry = entries[idx]!;
+			if (idx > 0) rows.push({ text: "", style: palette.style("dim") });
+			const timePart = formatTime(entry.ts);
+			if (entry.kind === "input") {
+				const icon = ascii ? ">" : "▶";
+				rows.push({
+					text: `${icon} ${pickLang(lang, TXT.detail.roleInput)}${timePart}`,
+					style: palette.style("accent", { bold: true }),
+				});
+				pushWrappedBlock(entry.lines, palette.style("text"), "  ", undefined);
+			} else if (entry.kind === "reply") {
+				const icon = ascii ? "*" : "◆";
+				const tag = entry.label ? ` · ${entry.label}` : "";
+				rows.push({
+					text: `${icon} ${pickLang(lang, TXT.detail.roleReply)}${tag}${timePart}`,
+					style: palette.style("success", { bold: true }),
+				});
+				pushWrappedBlock(entry.lines, palette.style("text"), "  ", undefined);
+			} else if (entry.kind === "tool_call") {
+				const icon = ascii ? ">" : "▸";
+				const name = entry.label ? ` ${entry.label}` : "";
+				rows.push({
+					text: `${icon} ${pickLang(lang, TXT.detail.roleTool)}${name}${timePart}`,
+					style: palette.style("warning", { bold: true }),
+				});
+				if (entry.lines.length > 0) {
+					pushWrappedBlock(entry.lines, palette.style("accent"), "  ", DETAIL_FOLD_TOOL_ARG_LINES);
+				}
+			} else if (entry.kind === "tool_result") {
+				const icon = entry.isError ? (ascii ? "x" : "✗") : ascii ? "+" : "✓";
+				const roleLbl = pickLang(lang, entry.isError ? TXT.detail.roleError : TXT.detail.roleResult);
+				const name = entry.label ? ` ${entry.label}` : "";
+				rows.push({
+					text: `${icon} ${roleLbl}${name}${timePart}`,
+					style: palette.style(entry.isError ? "error" : "muted", { bold: true }),
+				});
+				pushWrappedBlock(
+					entry.lines,
+					palette.style(entry.isError ? "error" : "dim"),
+					"  ",
+					DETAIL_FOLD_TOOL_RESULT_LINES,
+				);
+			} else {
+				const icon = ascii ? "*" : "⚙";
+				const name = entry.label || pickLang(lang, TXT.detail.roleSystem);
+				rows.push({
+					text: `${icon} ${name}${timePart}`,
+					style: palette.style("dim"),
+				});
+				pushWrappedBlock(entry.lines, palette.style("dim"), "  ", DETAIL_FOLD_TOOL_RESULT_LINES);
+			}
+		}
+		return rows;
+	}
+
+	// Fallback when no session transcript is available (e.g. brand-new member before first persisted turn, or unit-test snapshot stubs):
+	// wrap every line cleanly to `innerW` instead of right-clipping at the border.
+	const rawLogs = isBoss
+		? [...snapshot.boss.recent, ...(snapshot.boss.liveTail ? [snapshot.boss.liveTail] : [])]
+		: [...(member?.recent ?? []), ...(member?.lastText ? [member.lastText] : [])];
+	for (let i = 0; i < rawLogs.length; i++) {
+		const raw = rawLogs[i]!;
+		const isTool = raw.startsWith("▸ ") || raw.startsWith("$ ");
+		const isLatest = i === rawLogs.length - 1;
+		const style = isTool ? palette.style("accent") : isLatest ? palette.style("text") : palette.style("dim");
+		const wrapped = wrapLogLine(raw, Math.max(1, bodyW + 2));
+		for (const part of wrapped) {
+			rows.push({ text: part, style });
+		}
+	}
+	return rows;
 }
 
 function inFlightStateVisual(
@@ -1833,7 +2043,11 @@ function drawBottomBar(
 			? [["Esc/q", K("backToList"), 0], ["↑↓", K("scroll"), 4]]
 			: [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
 	} else if (state.detailId) {
-		hints = [["Esc/q", K("back"), 0], ["↑↓", K("scrollLog"), 4]];
+		hints = [
+			["Esc/q", K("back"), 0],
+			["↑↓", K("scrollLog"), 4],
+			["e", state.detailExpanded ? K("foldTools") : K("expandTools"), 5],
+		];
 	} else {
 		// Array order is render order (in wide mode it matches the legacy hint order); priority only decides who yields first.
 		hints = [
@@ -1931,6 +2145,7 @@ function helpRows(lang: StewardLanguage = "en"): Array<[string, string]> {
 		["t", pickLang(lang, T.timeline)],
 		["f", pickLang(lang, T.filter)],
 		["r", pickLang(lang, T.replay)],
+		["e", pickLang(lang, T.expandTools)],
 		["h", pickLang(lang, T.helpToggle)],
 	];
 }

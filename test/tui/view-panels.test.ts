@@ -36,7 +36,7 @@ it("view/bottom-bar: narrow bottom bars drop whole items, always keep the exit k
 		main: ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "←→ 翻页", "↑↓ 滚动", "h 帮助"],
 		tasks: ["Esc/k 返回主图", "Tab/←→ 切页签", "↑↓ 选择", "Enter 详情", "q 关闭", "h 帮助"],
 		tasksDetail: ["Esc/q 返回列表", "↑↓ 滚动", "h 帮助"],
-		memberDetail: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
+		memberDetail: ["Esc/q 返回", "↑↓ 滚动日志", "e 展开全文", "h 帮助"],
 	};
 	const exitKey: Record<string, string> = { main: "Esc 关闭", tasks: "Esc/k 返回主图", tasksDetail: "Esc/q 返回列表", memberDetail: "Esc/q 返回" };
 	// Column-bound measurement (coupled with overlay reachability at height 22): below 28 columns not even the help overlay can be drawn,
@@ -80,7 +80,7 @@ it("view/bottom-bar: narrow bottom bars drop whole items, always keep the exit k
 			27: ["Esc/q 返回"],
 			28: ["Esc/q 返回", "h 帮助"],
 			40: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
-			130: ["Esc/q 返回", "↑↓ 滚动日志", "h 帮助"],
+			130: ["Esc/q 返回", "↑↓ 滚动日志", "e 展开全文", "h 帮助"],
 		},
 	};
 	const base: Record<string, unknown> = {

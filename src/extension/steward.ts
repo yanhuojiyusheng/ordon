@@ -6,6 +6,7 @@ import {
 	bossBufferOwnerFile,
 	DEFAULT_TEAM,
 	legacyLogFile,
+	memberSessionFile,
 	normalizeTeamName,
 	pauseStateFile,
 	resolveTeamName,
@@ -987,6 +988,17 @@ export default function (pi: ExtensionAPI) {
 		taskHistory: () => rt.taskHistory(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
+		memberSessionPath: (name) => {
+			const live = rt.pool.sessionOf(name);
+			if (live) return live;
+			const member = rt.team.members[name];
+			if (!member) return undefined;
+			try {
+				return memberSessionFile(rt.paths, rt.team, member.name, member.generation ?? 1, member.sessionFile);
+			} catch {
+				return undefined;
+			}
+		},
 		reload: () => {
 			rt.reload();
 		},

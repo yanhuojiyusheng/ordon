@@ -195,21 +195,31 @@ export function describeTool(tool: string, args: unknown): string {
 			detail = [action, content].filter(Boolean).join(" ") || undefined;
 			break;
 		}
+		case "note":
 		case "notes": {
 			const target = pick("target", "name");
+			const taskId = pick("taskId");
 			const content = pick("content", "text");
-			detail = [target ? `→ ${target}` : undefined, content].filter(Boolean).join(": ") || undefined;
+			const head = [target ? `→ ${target}` : undefined, taskId ? `(${taskId})` : undefined].filter(Boolean).join(" ");
+			detail = [head || undefined, content].filter(Boolean).join(": ") || undefined;
 			break;
 		}
 		case "get_task": {
 			detail = pick("taskId", "section");
 			break;
 		}
+		case "dept":
 		case "department": {
 			const action = pick("action");
 			const name = pick("name", "department");
 			const manager = pick("manager");
 			detail = [action, name, manager ? `(${manager})` : undefined].filter(Boolean).join(" ") || undefined;
+			break;
+		}
+		case "deliver": {
+			const taskId = pick("taskId");
+			const summary = pick("summary");
+			detail = [taskId, summary].filter(Boolean).join(": ") || undefined;
 			break;
 		}
 		case "report": {

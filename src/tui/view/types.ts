@@ -87,6 +87,21 @@ export type TasksTab = "inflight" | "waiting" | "plans" | "history";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
 
+export type TranscriptKind = "input" | "reply" | "tool_call" | "tool_result" | "system";
+
+/** One structured conversation block shown in the `/steward view` Boss/member detail pane. */
+export interface TranscriptEntry {
+	kind: TranscriptKind;
+	/** Optional timestamp (epoch ms). */
+	ts?: number;
+	/** Tool name for `tool_call` / `tool_result`, or label for `system`. */
+	label?: string;
+	/** True when a `tool_result` failed. */
+	isError?: boolean;
+	/** Clean, M13-redacted display lines (logical lines before terminal-width wrapping). */
+	lines: string[];
+}
+
 export interface ViewLink {
 	from: string;
 	to: string;

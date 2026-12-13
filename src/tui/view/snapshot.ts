@@ -31,6 +31,7 @@ export interface SnapshotSource {
 	taskHistory?(): ViewTaskHistoryItem[];
 	waitingTargets?(): Map<string, string[]>;
 	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
+	memberSessionPath?(name: string): string | undefined;
 	reload(): void;
 }
 

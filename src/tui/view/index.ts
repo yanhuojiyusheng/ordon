@@ -54,6 +54,14 @@ export {
 	type RouteResult,
 } from "./route.js";
 export { buildViewSnapshot, type SnapshotContext, type SnapshotSource } from "./snapshot.js";
+export {
+	buildTranscriptFromEntries,
+	DetailTranscriptCache,
+	formatToolCallArgs,
+	readSessionTranscriptFile,
+	TRANSCRIPT_MAX_ENTRIES,
+	TRANSCRIPT_TAIL_MAX_BYTES,
+} from "./transcript.js";
 export type {
 	BossView,
 	CardBubble,
@@ -65,6 +73,8 @@ export type {
 	SizeMode,
 	TasksTab,
 	TimelineMode,
+	TranscriptEntry,
+	TranscriptKind,
 	ViewConfig,
 	ViewFilter,
 	ViewLink,

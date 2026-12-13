@@ -122,6 +122,7 @@
 | `t` | Timeline level: 2 lines → half screen → hidden |
 | `f` | Filter: all → without system → assign/receipt (including talk/close/report) → selected only |
 | `r` | Replay the latest message and its arrival bubble (when the timeline is expanded, replay the selected one) |
+| `e` | In the Boss/member detail page: toggle full expansion vs. folding of long tool call arguments & tool results (`g`/`G` or `Home`/`End` jump to top/bottom) |
 | `h` | Open or close the help overlay (any key closes it) |
 | Mouse wheel / left button | Wheel scrolls the current view/list/detail; a click selects a card, a double click opens the member detail page |
 

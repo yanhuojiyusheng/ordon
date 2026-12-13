@@ -21,7 +21,8 @@ import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows } from "./task-tree.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
-import type { TasksTab, TimelineMode, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
+import { DetailTranscriptCache } from "./transcript.js";
+import type { TasksTab, TimelineMode, TranscriptEntry, ViewConfig, ViewMessage, ViewSnapshot } from "./types.js";
 
 const ANIM_FRAME_MS = 50; // const ANIM_FRAME_MS = 50; // ~20fps (while animating or streaming)
 const IDLE_THROTTLE_MS = 100; // const IDLE_THROTTLE_MS = 100; // ~10fps (refresh cap for event-driven redraws while idle)
@@ -186,6 +187,8 @@ export class StewardViewComponent implements Component {
 
 	private detailId: string | undefined;
 	private detailScroll = 0;
+	private detailExpanded = false;
+	private readonly transcriptCache = new DetailTranscriptCache();
 	private showHelp = false;
 	private tasksOpen = false;
 	private tasksTab: TasksTab = "inflight";
@@ -251,6 +254,7 @@ export class StewardViewComponent implements Component {
 		this.timer = undefined;
 		this.unsubMsg();
 		this.unsubUpdate();
+		this.transcriptCache.clear();
 	}
 
 	openTasksTab(tab: TasksTab): void {
@@ -261,6 +265,7 @@ export class StewardViewComponent implements Component {
 		this.tasksDetailScroll = 0;
 		this.detailId = undefined;
 		this.detailScroll = 0;
+		this.detailExpanded = false;
 		this.tui.requestRender();
 	}
 
@@ -358,11 +363,23 @@ export class StewardViewComponent implements Component {
 
 		const arrows = this.animator.tick(now);
 		const palette = createPalette(this.theme, ascii, lang);
+		let detailTranscript: TranscriptEntry[] | undefined;
+		if (this.detailId) {
+			if (this.detailId === "boss") {
+				const sm = this.bridge.getCtx?.()?.sessionManager;
+				const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
+				detailTranscript = this.transcriptCache.readBoss(rawEntries);
+			} else {
+				detailTranscript = this.transcriptCache.readMember(source.memberSessionPath?.(this.detailId));
+			}
+		}
 		const lines = renderViewLines(snapshot, layout, palette, {
 			now,
 			selectedId: this.feed.prefs.selectedId,
 			detailId: this.detailId,
 			detailScroll: this.detailScroll,
+			...(detailTranscript?.length ? { detailTranscript } : {}),
+			detailExpanded: this.detailExpanded,
 			showHelp: this.showHelp,
 			tasksOpen: this.tasksOpen,
 			tasksTab: this.tasksTab,
@@ -427,6 +444,7 @@ export class StewardViewComponent implements Component {
 			if (this.tasksOpen) {
 				this.detailId = undefined;
 				this.detailScroll = 0;
+				this.detailExpanded = false;
 			}
 			this.tui.requestRender();
 			return;
@@ -443,6 +461,7 @@ export class StewardViewComponent implements Component {
 				this.tasksDetailScroll = 0;
 				this.detailId = undefined;
 				this.detailScroll = 0;
+				this.detailExpanded = false;
 			}
 			this.tui.requestRender();
 			return;
@@ -467,6 +486,7 @@ export class StewardViewComponent implements Component {
 			if (this.detailId) {
 				this.detailId = undefined;
 				this.detailScroll = 0;
+				this.detailExpanded = false;
 				this.tui.requestRender();
 				return;
 			}
@@ -573,6 +593,7 @@ export class StewardViewComponent implements Component {
 		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
 			this.detailId = prefs.selectedId ?? "boss";
 			this.detailScroll = 0;
+			this.detailExpanded = false;
 			this.tui.requestRender();
 			return;
 		}
@@ -655,6 +676,7 @@ export class StewardViewComponent implements Component {
 				if ((event.clickCount ?? 1) >= 2) {
 					this.detailId = hit;
 					this.detailScroll = 0;
+					this.detailExpanded = false;
 				}
 				this.tui.requestRender();
 				return { handled: true };
@@ -664,6 +686,7 @@ export class StewardViewComponent implements Component {
 	}
 
 	private handleDetailInput(data: string): void {
+		const pageStep = Math.max(8, Math.floor((this.lastLayout?.deptArea.h ?? 20) / 2));
 		if (matchesKey(data, "up")) {
 			this.detailScroll += 1;
 			this.tui.requestRender();
@@ -671,10 +694,19 @@ export class StewardViewComponent implements Component {
 			this.detailScroll = Math.max(0, this.detailScroll - 1);
 			this.tui.requestRender();
 		} else if (matchesKey(data, "pageUp")) {
-			this.detailScroll += 8;
+			this.detailScroll += pageStep;
 			this.tui.requestRender();
 		} else if (matchesKey(data, "pageDown")) {
-			this.detailScroll = Math.max(0, this.detailScroll - 8);
+			this.detailScroll = Math.max(0, this.detailScroll - pageStep);
+			this.tui.requestRender();
+		} else if (matchesKey(data, "home") || data === "g") {
+			this.detailScroll = this.scrollLimits.detail;
+			this.tui.requestRender();
+		} else if (matchesKey(data, "end") || data === "G") {
+			this.detailScroll = 0;
+			this.tui.requestRender();
+		} else if (data === "e" || data === "E") {
+			this.detailExpanded = !this.detailExpanded;
 			this.tui.requestRender();
 		}
 	}
