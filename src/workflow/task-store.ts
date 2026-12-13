@@ -50,6 +50,10 @@ export interface UnifiedTaskRecord {
  /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/steward/tmp/` is writable). */
 	readOnly?: boolean;
 	reportPath: string;
+	/** Latest immutable deliverable version persisted via `deliver` (`1`, `2`, ...). */
+	deliverableVersion?: number;
+	/** Absolute path of the latest persisted deliverable (`members/<dir>/deliverables/<taskId>.v<N>.md`). */
+	deliverablePath?: string;
 	lastReportText?: string;
  /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
@@ -522,6 +526,16 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.reworkCount = Math.floor(entry.reworkCount);
 				} else {
 					delete rec.reworkCount;
+				}
+				if (typeof entry.deliverableVersion === "number" && Number.isFinite(entry.deliverableVersion) && entry.deliverableVersion >= 1) {
+					rec.deliverableVersion = Math.floor(entry.deliverableVersion);
+				} else {
+					delete rec.deliverableVersion;
+				}
+				if (typeof entry.deliverablePath === "string" && entry.deliverablePath.trim()) {
+					rec.deliverablePath = entry.deliverablePath.trim();
+				} else {
+					delete rec.deliverablePath;
 				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

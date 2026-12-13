@@ -44,6 +44,8 @@ export interface TaskHistoryRecord {
 	closedByLabel: string;
 	worktreeBranch?: string;
 	reportPath?: string;
+	deliverableVersion?: number;
+	deliverablePath?: string;
 	summary?: string;
 }
 
@@ -64,6 +66,8 @@ export interface InFlightTaskRecord {
 	startedAt?: number;
 	worktreeBranch?: string;
 	reportPath?: string;
+	deliverableVersion?: number;
+	deliverablePath?: string;
 	reportedDone?: boolean;
 	lastReportText?: string;
 	plan?: TaskPlanSnapshot;
@@ -204,6 +208,10 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 						: raw.assigner,
 			...(typeof raw.worktreeBranch === "string" && raw.worktreeBranch ? { worktreeBranch: raw.worktreeBranch } : {}),
 			...(typeof raw.reportPath === "string" && raw.reportPath ? { reportPath: raw.reportPath } : {}),
+			...(typeof raw.deliverableVersion === "number" && Number.isFinite(raw.deliverableVersion) && raw.deliverableVersion >= 1
+				? { deliverableVersion: Math.floor(raw.deliverableVersion) }
+				: {}),
+			...(typeof raw.deliverablePath === "string" && raw.deliverablePath ? { deliverablePath: raw.deliverablePath } : {}),
 			...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
 		};
 	} catch {
@@ -287,6 +295,10 @@ export function appendTaskHistory(
 		closedByLabel: record.closedByLabel || record.closedBy,
 		...(record.worktreeBranch ? { worktreeBranch: record.worktreeBranch } : {}),
 		...(record.reportPath ? { reportPath: record.reportPath } : {}),
+		...(typeof record.deliverableVersion === "number" && Number.isFinite(record.deliverableVersion) && record.deliverableVersion >= 1
+			? { deliverableVersion: Math.floor(record.deliverableVersion) }
+			: {}),
+		...(record.deliverablePath ? { deliverablePath: record.deliverablePath } : {}),
 		...(summary ? { summary } : {}),
 	};
 
