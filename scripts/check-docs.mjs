@@ -443,7 +443,7 @@ check("M13: README explains on-disk redaction (status keeps only the tool name)"
 	for (const [label, pattern] of [
 		["currentToolName", /currentToolName/],
 		["redaction on disk", /Redaction on disk/i],
-		["status/<name>.json", /status\/<name>\.json/],
+		["members/<dir>/status.json", /members\/<dir>\/status\.json/],
 	]) {
 		assert(pattern.test(readme), `README must mention ${label}`);
 	}
@@ -838,7 +838,8 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 			memberDeliver.includes('exposure: "model-only"'),
 		"the deliverable budget (8000 cap / 1000 inline) must be enforced at runtime by deliverable.ts and deliver.ts",
 	);
-	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget.
+	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget,
+	// and README / docs/TASK-MODEL.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
 	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
 		.trim()
 		.split("\n")
@@ -846,13 +847,16 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	const docScopeText = docScope.map(read).join("\n");
 	assert(
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
-		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget (it is 600 characters)",
+		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget",
 	);
-	const doneBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
+	const deliverableBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
 	assert(
-		doneBudgetDocs.filter((doc) => doc.includes("600 字内") || /600 characters/i.test(doc)).length ===
-			doneBudgetDocs.length,
-		"README, docs/TASK-MODEL.md and src/tools/member/AGENTS.md must all state the 600-character budget",
+		deliverableBudgetDocs.filter(
+			(doc) =>
+				/8[_,]?000[- ]character|8[_,]?000\s*chars/i.test(doc) &&
+				/1[_,]?000[- ]character|1[_,]?000\s*chars/i.test(doc),
+		).length === deliverableBudgetDocs.length,
+		"README.md, docs/TASK-MODEL.md, and src/tools/member/AGENTS.md must all state the 8,000-char deliver cap and 1,000-char inline threshold",
 	);
 	// Rework cap: the code is REWORK_MAX_CHARS=2400 (rack-protocol.ts); docs must not keep the retired 1200.
 	const reworkDocs = [

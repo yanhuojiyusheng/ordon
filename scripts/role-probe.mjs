@@ -67,10 +67,10 @@ try {
 
 	// talk is a scope-restricted tool every role has; management tools (hire/fire/create_task/update_task/finish_task/worktree/note) go to manager only.
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
-		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
-		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "wait"], ["write", "edit"]],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
+		["manager", ["read", "grep", "find", "ls", "bash", "codemode", "hire", "fire", "create_task", "update_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "deliver", "wait"], ["write", "edit"]],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["hire", "fire", "create_task", "update_task", "finish_task", "worktree", "note"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "Scout", up: "boss" });

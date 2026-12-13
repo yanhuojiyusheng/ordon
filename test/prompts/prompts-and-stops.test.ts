@@ -177,25 +177,25 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} prompt should contain no unexpanded placeholders`).toBeTruthy();
 			expect(prompt.includes("[STEWARD ACTIVE]"), `${name} prompt should explain the dynamic [STEWARD ACTIVE] state block`).toBeTruthy();
 			expect(prompt.includes('kind: "progress"'), `${name} prompt should stress proactive progress reporting on milestones`).toBeTruthy();
-			expect(prompt.includes('kind: "done"'), `${name} prompt should explain the submission/acceptance flow`).toBeTruthy();
-			expect(prompt.includes("Fixed Delivery Template") || prompt.includes("Fixed Upward Summary Template"), `${name} prompt should give an explicit delivery template`).toBeTruthy();
-			// Verifies the key headers declared in the template can be extracted exactly by summarizeReceipt.
-			const headers = [...prompt.matchAll(/`([A-Z][A-Za-z ]+):`/g)].map((m) => m[1]);
-			expect(headers.length, `${name} template should contain at least 3 structured key headers, got: ${headers.join(", ")}`).toBeGreaterThanOrEqual(3);
-			for (const h of headers) {
-				expect(KEY_EN_RE.test(`${h}:`), `${name} template header "${h}:" is not in the report.ts KEY_EN_RE whitelist`).toBeTruthy();
+			expect(prompt.includes("deliver"), `${name} prompt should explain the deliver submission/acceptance flow`).toBeTruthy();
+			expect(!prompt.includes('kind: "done"') && !prompt.includes('kind="done"'), `${name} prompt must not instruct calling retired report(kind="done")`).toBeTruthy();
+			expect(prompt.includes("Deliverable Fields"), `${name} prompt should give explicit deliverable field guidance`).toBeTruthy();
+			for (const field of ["`summary`", "`changes`", "`verification`", "`risks`"]) {
+				expect(prompt.includes(field), `${name} prompt should explain deliverable field ${field}`).toBeTruthy();
 			}
 			// Narrowing evidence: the four keys with no template basis must not return to the whitelist (otherwise any noisy `Evidence:` line could grab the summary budget).
 			for (const h of ["Findings", "Evidence", "Approach", "Open questions"]) {
 				expect(KEY_EN_RE.test(`${h}:`), `key "${h}:" with no template basis should not match KEY_EN_RE`).toBe(false);
 			}
 			const sample = [
-				...headers.map((h) => `${h}: sample content-${h}`),
+				"Summary: sample content-Summary",
+				"Changes: sample content-Changes",
+				"Verification: sample content-Verification",
 				...Array.from({ length: 30 }, (_, i) => `detail line ${i}: ${"a".repeat(25)}`),
 			].join("\n");
 			const summary = summarizeReceipt(sample, undefined, `t-${name}`, `t-${name}.md`, 300);
-			for (const h of headers.slice(0, 3)) {
-				expect(summary.includes(`sample content-${h}`), `${name} template header "${h}:" should be extracted precisely by summarizeReceipt: ${summary}`).toBeTruthy();
+			for (const h of ["Summary", "Changes", "Verification"]) {
+				expect(summary.includes(`sample content-${h}`), `${name} key "${h}:" should be extracted precisely by summarizeReceipt: ${summary}`).toBeTruthy();
 			}
 		}
 	} finally {

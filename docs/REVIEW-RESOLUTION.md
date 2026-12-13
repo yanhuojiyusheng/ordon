@@ -4,7 +4,7 @@
 
 The review report is `pi-steward-review.md`, baseline `d54f599`, follow-up range `d54f599..028c517`.
 Every row points to a **re-runnable** assertion; "went red" means a "deliberately break → assertion fails → revert" round was actually verified.
-Review verdicts use the same vocabulary as `src/prompts/reviewer.md`: **`Accepted`** when there is no material defect, **`Changes Required`** for blocking findings. A `Changes Required` verdict is sent back with `rework_task`; after a clean review the reviewer submits `report({ taskId, kind: "done", text })` whose verdict line reads `Verdict: Accepted`, and the assigner closes the task with `finish_task`.
+Review verdicts use the same vocabulary as `src/prompts/reviewer.md`: **`Accepted`** when there is no material defect, **`Changes Required`** for blocking findings. A `Changes Required` verdict is sent back with `rework_task`; after a clean review the reviewer submits `deliver` whose `summary` leads with `Accepted`, and the assigner closes the task with `finish_task`.
 
 | ID | Conclusion | Evidence location (script + assertion name) | Went red |
 | --- | --- | --- | --- |
