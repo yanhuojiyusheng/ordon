@@ -100,8 +100,8 @@ Cross-checked item by item against `pi-steward-review-df68bb6.md`. Unit tests in
 | Command or scenario | Result |
 | --- | --- |
 | `pnpm typecheck` | passed |
-| `pnpm unit` | ≥ 1364 tests all passing (normal environment; baseline = the latest measured floor: added cases may sit above it, but the row should be bumped in the same change (convention, not enforced); any deletion that drops the count below this row fails `pnpm check:docs`, and a forgotten bump stays green until the count falls below the row) |
-| `pnpm check:docs` | ≥ 41 checks all passing (live counts per `pnpm check:docs` output) |
+| `pnpm unit` | ≥ 1671 tests all passing (normal environment; baseline = the latest measured floor: added cases may sit above it, but the row should be bumped in the same change (convention, not enforced); any deletion that drops the count below this row fails `pnpm check:docs`, and a forgotten bump stays green until the count falls below the row) |
+| `pnpm check:docs` | ≥ 44 checks all passing (baseline = the latest measured floor, same convention as the unit row: the row is bumped in the same change that adds a check, additions may temporarily sit above it, and any deletion that drops the measured count below this row fails `pnpm check:docs`; the count itself is the comment/string-aware `check(...)` registration total, proven executed exactly once by the tail self-check) |
 | `pnpm e2e --budget 340` | ≥ 29 PASS / 0 FAIL |
 | `pnpm probe:roles` | 7 checks passed |
 | `git diff --check` | passed |

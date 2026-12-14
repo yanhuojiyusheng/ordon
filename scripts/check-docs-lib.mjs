@@ -5,6 +5,8 @@
  * declared in `check-docs-lib.d.mts` for the Vitest cases under `test/scripts/`.
  */
 
+import ts from "typescript";
+
 /** The member roles the docs must keep a tool-table row for; the authoritative set still comes from `ROLE_TOOLS`. */
 export const MEMBER_ROLES = ["manager", "worker", "reviewer", "explorer"];
 
@@ -192,14 +194,115 @@ export function blankCommentsAndStrings(text) {
 	return scan(text, true);
 }
 
+/** Modifier names that keep an `it` registration active: they change how the case runs, not whether it runs. */
+export const ACTIVE_IT_MODIFIERS = ["concurrent", "each", "runIf", "sequential"];
+
+/** Modifier names that make a registration non-active: exclusive, expected-failure, skipped or pending. */
+export const INACTIVE_IT_MODIFIERS = ["fails", "only", "skip", "skipIf", "todo", "todoIf"];
+
 /**
- * Count real `it(...)` registrations in a test file.
- * `it.skip` / `it.skipIf` / `it.todo` never run as written cases so they must not inflate a baseline;
- * `it.each(...)` still counts once; anything inside comments, strings or template literals is ignored.
+ * `it` recognition runs on the TypeScript syntax tree instead of a hand-written scanner: the project already ships
+ * `typescript` (the same parser that type-checks these files), so text that merely *looks* like a registration cannot be
+ * counted. A regex body (`/a it (/`), an unrelated object's property (`foo.it(...)`) and a parameter named `it` produce
+ * no `it` chain; an argument that is a regex (`it.each(/[)]/).only(...)`) no longer truncates the chain, so the `only`
+ * stays visible to the exclusive/skip gate instead of being lost to a paren-matching scan.
+ */
+
+/** Unwrap grouping nodes so `(it).only(...)` reads like `it.only(...)`. */
+function unwrapGrouping(node) {
+	let current = node;
+	while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current)) current = current.expression;
+	return current;
+}
+
+/** Peel a call chain back to its root: `{ modifiers, calls }` for a bare `it`, `undefined` for any other root. */
+function peelItChain(node) {
+	const modifiers = [];
+	let calls = 0;
+	let current = unwrapGrouping(node);
+	for (;;) {
+		if (ts.isCallExpression(current)) {
+			calls += 1;
+			current = unwrapGrouping(current.expression);
+			continue;
+		}
+		if (ts.isPropertyAccessExpression(current)) {
+			modifiers.push(current.name.text);
+			current = unwrapGrouping(current.expression);
+			continue;
+		}
+		if (ts.isIdentifier(current) && current.text === "it") return { modifiers: modifiers.reverse(), calls };
+		return undefined;
+	}
+}
+
+const registrationCache = new Map();
+
+/**
+ * Every `it` chain that registers a case (or would, when a modifier suppresses it), with its modifiers in chain order.
+ *
+ * Not anchored to statement start: a registration inside a branch (`if (cond) it.only(...)`) still counts as a
+ * registration, and modifiers may sit on either side of `.each` (`it.each(cases).only(...)`, `it.only.each(cases)(...)`).
+ * Only the outermost call of a chain is reported, so `it.each(cases)(...)` is one registration; a bare `it` that is
+ * never called (a parameter, a property of another object) is not a registration at all.
+ */
+export function itRegistrations(text) {
+	const cached = registrationCache.get(text);
+	if (cached !== undefined) return cached;
+	const source = ts.createSourceFile("check-docs-fixture.ts", text, ts.ScriptTarget.Latest, /*setParentNodes*/ true, ts.ScriptKind.TS);
+	const found = [];
+	const visit = (node) => {
+		if (ts.isCallExpression(node)) {
+			const parent = node.parent;
+			// The inner `it.each(cases)` of `it.each(cases)(...)` belongs to the outer registration.
+			const isInnerCall =
+				parent !== undefined &&
+				((ts.isPropertyAccessExpression(parent) && parent.expression === node) ||
+					(ts.isCallExpression(parent) && parent.expression === node));
+			if (!isInnerCall) {
+				const chain = peelItChain(node);
+				if (chain !== undefined && chain.calls > 0) found.push(chain);
+			}
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(source);
+	if (registrationCache.size >= 512) registrationCache.clear();
+	registrationCache.set(text, found);
+	return found;
+}
+
+/**
+ * Every `it.<modifier>` seen on a registration chain in a test file, so a gate can reject exclusive (`only`),
+ * expected-failure (`fails`) and skipped/pending variants instead of silently counting them. Includes chain-only
+ * modifiers (`it.each(cases).only(...)`) and registrations inside a branch (`if (cond) it.only(...)`), and reports unknown
+ * modifiers too so a `it.<somethingElse>` typo cannot slip through as active.
+ */
+export function itRegistrationModifiers(text) {
+	const modifiers = new Set(itRegistrations(text).flatMap((registration) => registration.modifiers));
+	return [...modifiers].sort();
+}
+
+/**
+ * Count real, active `it(...)` registrations in a test file — the only ones a `pnpm unit` run can execute.
+ * `it.each(...)` counts once, and `it.concurrent(...)` / `it.sequential(...)` / `it.runIf(cond)(...)` stay active (they
+ * change how or under which condition the case runs at runtime, and a permanently-false `runIf` is a test-quality
+ * question, not a counting one). Exclusive (`it.only`), expected-failure (`it.fails`), skipped (`it.skip` / `it.skipIf`)
+ * and pending (`it.todo`) variants — at statement start, inside an `if`, or chained after `.each(...)` — never inflate a
+ * baseline, and an unknown modifier is treated as non-active so a typo cannot pass as a live case. Anything inside
+ * comments, strings or template literals is ignored. `itRegistrationModifiers` is the companion gate that rejects those
+ * variants outright.
  */
 export function countItRegistrations(text) {
+	return itRegistrations(text).filter(
+		(registration) => registration.modifiers.every((modifier) => ACTIVE_IT_MODIFIERS.includes(modifier)),
+	).length;
+}
+
+/** Count statement-level `check(...)` registrations in the doc-assertion script, ignoring comments, strings and templates. */
+export function countCheckRegistrations(text) {
 	const stripped = blankCommentsAndStrings(text);
-	return (stripped.match(/^\s*it(?:\.(?!skip|todo)[\w$]+[^(\n]*)?\s*\(/gm) ?? []).length;
+	return (stripped.match(/^\s*check\s*\(/gm) ?? []).length;
 }
 
 /** Parse `ROLE_TOOLS` in `src/rack/rack-protocol.ts` into role → tool set (the code-side truth for the doc rows). */

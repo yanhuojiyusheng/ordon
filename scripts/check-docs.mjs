@@ -20,9 +20,13 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+	ACTIVE_IT_MODIFIERS,
+	INACTIVE_IT_MODIFIERS,
 	MEMBER_ROLES,
+	countCheckRegistrations,
 	countItRegistrations,
 	docToolsOfRow,
+	itRegistrationModifiers,
 	parseRoleTools,
 	roleRowOf,
 	teamStatePathHits,
@@ -46,8 +50,9 @@ const listTestFiles = (dir, prefix = "test") =>
 		return entry.isFile() && entry.name.endsWith(".test.ts") ? [rel] : [];
 	});
 const testScripts = listTestFiles("test");
-// Counting lives in `check-docs-lib.mjs` so it can be self-tested (`test/scripts/check-docs-guards.test.ts`): comments are
-// stripped first and skipped/todo variants (`it.skip`, `it.skipIf`, `it.todo`) never inflate the gate-table baseline.
+// Counting lives in `check-docs-lib.mjs` so it can be self-tested (`test/scripts/check-docs-guards.test.ts`): comments,
+// strings and templates are blanked first, and only active registrations count — exclusive (`it.only`), expected-failure
+// (`it.fails`), skipped (`it.skip` / `it.skipIf`) and pending (`it.todo`) variants never inflate the gate-table baseline.
 /**
  * Legacy-domain exit list: a domain migrated into `test/` must drop its old `.mjs` and keep every original
  * case name, so a migration cannot quietly drop or rename cases.
@@ -316,20 +321,33 @@ check("Gate counter: it.skip / it.skipIf / it.todo and commented-out or quoted i
 	const fixture = [
 		'it("a", fn);',
 		'it.each([1])("b", fn);',
+		'it.concurrent("c1", fn);',
+		'it.runIf(true)("c2", fn);',
 		'it.skip("c", fn);',
 		'it.skipIf(true)("d", fn);',
 		'it.todo("e");',
+		'if (enabled) it.only("f1", fn);',
+		'it.each([1]).only("f2", fn);',
+		'it.only.each([1])("f3", fn);',
+		'it.each([1]).skip("f4", fn);',
+		'it.fails("f5", fn);',
 		'/* it("f", fn); */',
 		"/*\n\tit(\"g\", fn);\n*/",
 		'// it("h", fn);',
 		'const note = "it(\\"i\\") // not code";',
 		"const tpl = `head",
 		'it("j", fn)',
-		'${ "it( \"k\" )" }',
+		'${ "it( \\"k\\" )" }',
 		'it("l", fn)',
 		"tail`;",
 	].join("\n");
-	assert(countItRegistrations(fixture) === 2, `counter must count only the two runnable registrations, got ${countItRegistrations(fixture)}`);
+	assert(countItRegistrations(fixture) === 4, `counter must count only the four runnable registrations, got ${countItRegistrations(fixture)}`);
+	// The chain scan must see a modifier wherever it sits: after `.each(...)` and inside a branch are exactly the two
+	// places a line-start regex missed, and a silent miss there would also hide an `only` from the single-track gate.
+	assert(
+		itRegistrationModifiers(fixture).join(",") === "concurrent,each,fails,only,runIf,skip,skipIf,todo",
+		`chain scan must collect every modifier in chain order-insensitive form, got ${itRegistrationModifiers(fixture).join(",")}`,
+	);
 });
 
 // M6/M7: roster concurrency semantics must be documented, otherwise nobody knows why revision/tombstones still exist.
@@ -538,16 +556,22 @@ check("M14: the README approval notes match the real behaviour of approval.ts / 
 
 // The resolution table itself must be verified, otherwise it is an essay nobody can check.
 // 1) none of the 21 items may be missing; 2) every assertion named in the table must really exist in the scripts.
-check("Resolution table: all 21 items present and every named assertion really exists", () => {
+check("Resolution table: every review item (H/M/L plus the df68bb6 P1/P2/E2E rows) is present and every named assertion really exists", () => {
 	const table = read("docs/REVIEW-RESOLUTION.md");
 	const ids = [
 		...["H1", "H2", "H3", "H4", "H5"],
 		...Array.from({ length: 14 }, (_, i) => `M${i + 1}`),
 		"L1",
 		"L2",
+		// The df68bb6 review items: deleting one of these rows would silently drop an accepted commitment.
+		...Array.from({ length: 10 }, (_, i) => `P1-${i + 1}`),
+		...Array.from({ length: 10 }, (_, i) => `P2-${i + 1}`),
+		"E2E-1",
+		"E2E-2",
 	];
+	const found = new Set(table.match(/^\| (\S+) \|/gm)?.map((line) => line.slice(2, -2).trim()));
 	for (const id of ids) {
-		assert(new RegExp(`^\\| ${id} \\|`, "m").test(table), `the resolution table is missing the ${id} row`);
+		assert(found.has(id), `the resolution table is missing the ${id} row`);
 	}
 	const scripts = [...testScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
 		.map((f) => {
@@ -955,6 +979,32 @@ check("Migration: migrated domains left the legacy runner and every case name is
 	}
 });
 
+// Only active cases may exist: an exclusive (`it.only`) suppresses every sibling case, an expected-failure (`it.fails`)
+// pins a known-broken case, and skipped/pending variants hide work. They never count toward the baseline (see
+// `countItRegistrations`), and they are rejected here so a green run cannot hide them either.
+// `it.concurrent` / `it.sequential` / `it.runIf` are legal active forms (they change how or under which condition a case
+// runs), so only the inactive set and unknown modifiers are offenders; this covers `if (cond) it.only(...)` and
+// `it.each(cases).only(...)` as well, because the shared scan reads the whole chain instead of the line start.
+check("Single track: test files register only active cases (no it.only / it.fails / it.skip / it.todo)", () => {
+	const offenders = testScripts.flatMap((file) =>
+		itRegistrationModifiers(read(file))
+			.filter((modifier) => !ACTIVE_IT_MODIFIERS.includes(modifier))
+			.map((modifier) => `${file}: it.${modifier}`),
+	);
+	assert(
+		offenders.length === 0,
+		`inactive registrations must not exist in test/: ${offenders.join(", ")} (offenders are any modifier outside the active set ${ACTIVE_IT_MODIFIERS.join("/")}, so ${INACTIVE_IT_MODIFIERS.join("/")} and unknown modifiers all fail: it.only hides sibling cases, it.fails pins a known-broken case, and skip/todo variants hide work — whether they sit at statement start, inside an if, or after .each(...))`,
+	);
+	for (const file of testScripts) {
+		const text = read(file);
+		const registered = countItRegistrations(text);
+		assert(
+			registered > 0 || !text.includes("describe("),
+			`${file} has a describe(...) block but no active it(...) case; a skipped-only file must be deleted instead`,
+		);
+	}
+});
+
 // The closing gate table verifies "measured count >= documented baseline", and the unit row is the *latest measured
 // count* ("baseline = the latest measured floor"). Be precise about what `>=` does and does not enforce:
 // - additions may exceed the row and still pass; bumping the row in the same change (`pnpm unit` prints the live count)
@@ -968,7 +1018,10 @@ check("Resolution table: gate-table baselines do not exceed measured counts", ()
 	const table = read("docs/REVIEW-RESOLUTION.md");
 	// Single track: the measured count only counts `it(...)` registrations in `test/**/*.test.ts`.
 	const unitCount = testScripts.reduce((sum, file) => sum + countItRegistrations(read(file)), 0);
-	const docsCount = (read("scripts/check-docs.mjs").match(/^check\(/gm) ?? []).length;
+	// The check:docs row counts statement-level `check(...)` registrations through the shared, comment/string-aware
+	// counter: a commented-out or quoted `check(` can never inflate it, and the tail self-consistency gate below proves
+	// every counted registration actually executed.
+	const docsCount = countCheckRegistrations(read("scripts/check-docs.mjs"));
 	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
 	const latestIdx = table.lastIndexOf("## This Round's Closing Gates");
 	assert(latestIdx >= 0, "the resolution table is missing the “This Round's Closing Gates” section");
@@ -1905,6 +1958,17 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 	assert(
 		absent.length === 0,
 		`check:strip-types misses files in rack.ts's value-import graph (a new direct dependency would slip past the gate): ${absent.join(", ")}`,
+	);
+});
+
+// Self-verification: the gate table counted `check(...)` registrations, so every one of them must have executed. A
+// registration inside an uncalled branch, or a counter drift, would otherwise leave the measured number self-certified.
+check("Self-check: every counted check:docs registration executed exactly once", () => {
+	const registered = countCheckRegistrations(read("scripts/check-docs.mjs"));
+	// This very check is the last registration, and its own PASS/FAIL has not been counted yet.
+	assert(
+		passed + failed + 1 === registered,
+		`${registered} check(...) registrations were counted but only ${passed + failed} ran (plus this self-check); every registration must execute`,
 	);
 });
 
