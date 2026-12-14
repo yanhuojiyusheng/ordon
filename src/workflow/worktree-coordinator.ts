@@ -92,6 +92,8 @@ export class WorktreeCoordinator {
 	private readonly boundWorktrees = new Map<string, { release: () => void; dir: string }>();
 	/** An old lock replaced by a new binding before reset was confirmed: released as a stop-time fallback so it does not sit on disk forever. */
 	private readonly orphanedLocks = new Set<() => void>();
+	/** Bindings replaced by a newer one before their reset was confirmed: still registered checkout locks, releasable once that reset confirms. */
+	private readonly displacedBindings = new Map<string, { release: () => void; dir: string }>();
 	/** Serializes concurrent `settleWorktree` calls (merge/drop) and lets `prepareTaskWorkspace` wait for in-flight merges to finish. */
 	private settleChain: Promise<void> = Promise.resolve();
 	private activeSettles = 0;
@@ -124,11 +126,23 @@ export class WorktreeCoordinator {
 		await this.settleChain;
 	}
 
+	/** A lock closure can sit in several buckets at once (displaced + orphaned), so it must be closed exactly once. */
+	private readonly releasedLocks = new Set<() => void>();
+
+	private releaseOnce(binding: { release: () => void }): void {
+		if (this.releasedLocks.has(binding.release)) return;
+		this.releasedLocks.add(binding.release);
+		binding.release();
+	}
+
 	releaseAllLocks(): void {
-		for (const bound of this.boundWorktrees.values()) bound.release();
+		for (const bound of this.boundWorktrees.values()) this.releaseOnce(bound);
 		this.boundWorktrees.clear();
-		for (const release of this.orphanedLocks) release();
+		for (const displaced of this.displacedBindings.values()) this.releaseOnce(displaced);
+		this.displacedBindings.clear();
+		for (const release of this.orphanedLocks) this.releaseOnce({ release });
 		this.orphanedLocks.clear();
+		this.releasedLocks.clear();
 	}
 
 	/** Decide whether the current target needs a temporary worktree. */
@@ -167,6 +181,10 @@ export class WorktreeCoordinator {
 		existing?: WorktreeRecord,
 		assigner?: string,
 	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; reasonZh: string; warning?: string } {
+		// The binding may have to be replaced while the previous checkout's reset is still unconfirmed (a member must keep working, so a
+		// new task cannot wait for a confirmation that this host may never grant). Its lock closure must not be dropped: it moves to
+		// `displacedBindings`, where a later reset of that same registered directory can still release it (and `releaseAllLocks` covers stop).
+		const previous = this.boundWorktrees.get(target);
 		const isolate = shouldIsolateTask({ role: team.members[target]?.role, onlyWriteTask: true, hasWriter: verdict.isolation });
 		const repo = existing?.root ?? verdict.repo;
 		if (!repo || (!existing && !isolate)) return { isolation: false, reason: verdict.reason };
@@ -239,6 +257,13 @@ export class WorktreeCoordinator {
 					...(assigner ? { assigner } : {}),
 					...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
 				});
+			if (previous && previous.dir !== record.path) {
+				// A second displacement would overwrite the first one's entry and lose that checkout's lock closure: hand the older closure
+				// to the stop path instead, so every displaced lock keeps exactly one release exit.
+				const olderDisplaced = this.displacedBindings.get(target);
+				if (olderDisplaced && olderDisplaced.release !== previous.release) this.orphanedLocks.add(olderDisplaced.release);
+				this.displacedBindings.set(target, previous);
+			}
 			this.boundWorktrees.set(target, { release, dir: record.path });
 			return {
 				isolation: true,
@@ -270,6 +295,25 @@ export class WorktreeCoordinator {
 		// child process may still hold the checkout's shared lock. That ghost registration must be releasable, otherwise merge/drop can never win the exclusive lock.
 		const ghostDir = current ? undefined : this.ghostDirOf(member);
 		if (!current && !ghostDir) return undefined;
+		// A binding published by `isolateFor` is only trustworthy once the pool registration points at that directory. When the cwd
+		// switch never landed (the isolate was rolled back), `releaseMemberDir` would scan and "confirm" a checkout the member never
+		// used while the old registration stayed; the displaced (still registered) checkout is the one that can be released instead.
+		const registered = this.pool.memberDir(member);
+		const displaced = this.displacedBindings.get(member);
+		// An absent registration is not a displaced checkout: a member bound in memory only (no session switch yet, or a pool without a
+		// live child) must keep the conservative path below, where its own lock stays until the reset RPC confirms the exit.
+		if (current && registered !== undefined && registered !== current.dir) {
+			this.boundWorktrees.delete(member);
+			this.releaseOnce(current);
+			if (!displaced || displaced.dir !== registered) return undefined;
+			const releasedOld = await this.pool.releaseMemberDir(member, displaced.dir).catch(() => undefined);
+			if (releasedOld?.confirmed !== true) {
+				return `the member directory could not be reset: ${releasedOld?.reason ?? "the previous checkout is still registered"}. Its earlier checkout stays protected; review it after the member leaves.`;
+			}
+			this.displacedBindings.delete(member);
+			this.releaseOnce(displaced);
+			return undefined;
+		}
 		const dir = current?.dir ?? (ghostDir as string);
 		let confirmed = false;
 		let reason = "reset of the member directory is not confirmed";
@@ -294,13 +338,20 @@ export class WorktreeCoordinator {
 			if (options.requireConfirmed) throw new WorktreeError(reason, reasonZh);
 			return `the member directory could not be reset: ${reason}. The isolation directory stays protected; review it after the member leaves.`;
 		}
+		if (confirmed && displaced) {
+			// The directory the pool registered was the displaced one and it just confirmed: its closure is safe to release now.
+			if (displaced.dir === dir) {
+				this.displacedBindings.delete(member);
+				this.releaseOnce(displaced);
+			}
+		}
 		if (!replaced && confirmed) {
 			this.boundWorktrees.delete(member);
-			current.release();
+			this.releaseOnce(current);
 			return undefined;
 		}
 		if (replaced && confirmed) {
-			current.release();
+			this.releaseOnce(current);
 			return undefined;
 		}
 		if (replaced) this.orphanedLocks.add(current.release);

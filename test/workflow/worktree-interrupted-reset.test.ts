@@ -373,3 +373,126 @@ it("worktree: interleaved reset failures and new bindings only release their own
 	}
 	rmSync(dir, { recursive: true, force: true });
 });
+
+it("worktree: an in-memory binding with no pool registration is reset through its own RPC, never mistaken for a displaced checkout", async () => {
+	const { WorktreeCoordinator } = __load1;
+	const { acquireProjectLock, ProjectBusyError } = __load2;
+	const dir = freshRepo("wt-release-unregistered");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
+	const releasedDirs: string[] = [];
+	pool.releaseMemberDir = async (_member, expectedDir) => {
+		releasedDirs.push(expectedDir ?? "<unregistered>");
+		return { confirmed: false, reason: "release-dir timed out" };
+	};
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
+	const isolated = coord.isolateFor("t-unregistered", "w1", team, verdict);
+	expect(isolated.isolation, `the task should be isolated: ${JSON.stringify(isolated)}`).toBeTruthy();
+	if (!isolated.isolation) throw new Error(isolated.reason);
+	// The cwd switch was never registered, so there is no displaced checkout: this must be the conservative path, not the displaced one.
+	expect(pool.memberDir("w1")).toBeUndefined();
+	const message = await coord.releaseWorktree("w1");
+	expect(message?.includes("release-dir timed out"), `an unconfirmed reset must still report why: ${message}`).toBeTruthy();
+	expect(releasedDirs, "the reset RPC must target the member's own checkout instead of being skipped").toEqual([isolated.record.path]);
+	expect(coord.isBound("w1"), "an unconfirmed reset keeps the binding").toBeTruthy();
+	const lockBusy = (taskId: string) => {
+		try {
+			acquireProjectLock(wt.worktreeLockFile(dir, taskId), "exclusive")();
+			return false;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			return true;
+		}
+	};
+	expect(lockBusy("t-unregistered"), "an unconfirmed reset must keep the member's own lock").toBeTruthy();
+	coord.releaseAllLocks();
+	expect(!lockBusy("t-unregistered"), "stop still releases it as the safety net").toBeTruthy();
+	const record = coord.worktreeOf("t-unregistered");
+	if (record) wt.removeWorktree(record, { force: true });
+	rmSync(dir, { recursive: true, force: true });
+});
+
+it("worktree: a lock that sits in both the displaced and the orphaned bucket is closed exactly once at stop", async () => {
+	const { WorktreeCoordinator } = __load1;
+	const { acquireProjectLock, ProjectBusyError } = __load2;
+	const dir = freshRepo("wt-release-double-close");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	let settleRelease: (result: { confirmed: boolean; reason?: string }) => void = () => {};
+	const pendingRelease = (): Promise<{ confirmed: boolean; reason?: string }> =>
+		new Promise((resolve) => {
+			settleRelease = resolve;
+		});
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
+	pool.releaseMemberDir = () => pendingRelease();
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
+	expect(coord.isolateFor("t-disp-a", "w1", team, verdict).isolation, "the first task should be isolated").toBeTruthy();
+	const releasing = coord.releaseWorktree("w1");
+	const second = coord.isolateFor("t-disp-b", "w1", team, verdict);
+	expect(second.isolation, "the new binding should take the new lock").toBeTruthy();
+	settleRelease({ confirmed: false, reason: "release-dir timed out" });
+	await releasing;
+	// The old lock closure now lives in both buckets; closing it twice threw "database is not open" before the dedupe.
+	expect(() => coord.releaseAllLocks(), "closing a shared lock twice must not throw").not.toThrow();
+	expect(() => coord.releaseAllLocks(), "a second stop is a no-op").not.toThrow();
+	const lockBusy = (taskId: string) => {
+		try {
+			acquireProjectLock(wt.worktreeLockFile(dir, taskId), "exclusive")();
+			return false;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			return true;
+		}
+	};
+	expect(!lockBusy("t-disp-a") && !lockBusy("t-disp-b"), "both locks must be free after stop").toBeTruthy();
+	for (const taskId of ["t-disp-a", "t-disp-b"]) {
+		const record = coord.worktreeOf(taskId);
+		if (record) wt.removeWorktree(record, { force: true });
+	}
+	rmSync(dir, { recursive: true, force: true });
+});
+
+it("worktree: a second rebind does not drop the first displaced lock from the stop path", async () => {
+	const { WorktreeCoordinator } = __load1;
+	const { acquireProjectLock, ProjectBusyError } = __load2;
+	const dir = freshRepo("wt-release-displaced-overwrite");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
+	pool.releaseMemberDir = async () => ({ confirmed: false, reason: "release-dir timed out" });
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+	const verdict = { isolation: true, reason: "", repo: dir, branch: "main" };
+	// Three rebinds without a reset in between: a displaces nothing, b displaces a, c displaces b. The oldest lock must still be
+	// reachable at stop, otherwise it stays on disk forever.
+	expect(coord.isolateFor("t-leak-a", "w1", team, verdict).isolation, "the first task should be isolated").toBeTruthy();
+	expect(coord.isolateFor("t-leak-b", "w1", team, verdict).isolation, "the second task should be isolated").toBeTruthy();
+	expect(coord.isolateFor("t-leak-c", "w1", team, verdict).isolation, "the third task should be isolated").toBeTruthy();
+	const lockBusy = (taskId: string) => {
+		try {
+			acquireProjectLock(wt.worktreeLockFile(dir, taskId), "exclusive")();
+			return false;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) throw error;
+			return true;
+		}
+	};
+	expect(() => coord.releaseAllLocks(), "stop must close every displaced lock exactly once").not.toThrow();
+	expect(
+		!lockBusy("t-leak-a") && !lockBusy("t-leak-b") && !lockBusy("t-leak-c"),
+		"every superseded lock must be released at stop, including the one displaced twice",
+	).toBeTruthy();
+	for (const taskId of ["t-leak-a", "t-leak-b", "t-leak-c"]) {
+		const record = coord.worktreeOf(taskId);
+		if (record) wt.removeWorktree(record, { force: true });
+	}
+	rmSync(dir, { recursive: true, force: true });
+});
