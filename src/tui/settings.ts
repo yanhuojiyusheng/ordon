@@ -297,6 +297,23 @@ function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): 
 	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
+interface DurationSettingMeta {
+	/** Unit in milliseconds when the user enters a bare integer in the editor (1_000 for seconds, 60_000 for minutes). */
+	unitMs: number;
+	/** Minimum positive duration in milliseconds. */
+	minMs: number;
+	/** Maximum duration in milliseconds. */
+	maxMs: number;
+	/** Coarse step size in milliseconds for `←`/`→` stepping at/above one full step. */
+	stepMs: number;
+	/** Whether `0` is allowed (Off / Unlimited). */
+	allowZeroOff?: boolean;
+	/** Read the exact stored millisecond value from config. */
+	getMs: (cfg: StewardConfig) => number;
+	/** Build a ConfigPatch from an exact millisecond value. */
+	toPatchMs: (ms: number) => ConfigPatch;
+}
+
 interface NumericSettingSpec {
 	id: string;
 	title: BilingualText;
@@ -310,6 +327,8 @@ interface NumericSettingSpec {
 	getDisplayInt: (cfg: StewardConfig) => number;
 	formatDisplay: (cfg: StewardConfig, lang: StewardLanguage) => string;
 	toPatch: (intVal: number) => ConfigPatch;
+	/** Exact millisecond metadata for duration settings so sub-unit values (e.g. `30s` / `500ms`) are never silently rounded or zeroed. */
+	duration?: DurationSettingMeta;
 }
 
 const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
@@ -468,6 +487,15 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		getDisplayInt: (cfg) => Math.max(1, Math.round(cfg.stallTimeoutMs / 1_000)),
 		formatDisplay: (cfg) => formatDurationMs(cfg.stallTimeoutMs, "120s"),
 		toPatch: (n) => ({ stallTimeoutMs: n * 1_000 }),
+		duration: {
+			unitMs: 1_000,
+			minMs: 1,
+			maxMs: 3_600 * 1_000,
+			stepMs: 30 * 1_000,
+			allowZeroOff: false,
+			getMs: (cfg) => cfg.stallTimeoutMs,
+			toPatchMs: (ms) => ({ stallTimeoutMs: ms }),
+		},
 	},
 	{
 		id: "taskTimeoutMs",
@@ -483,6 +511,15 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		getDisplayInt: (cfg) => (cfg.taskTimeoutMs <= 0 ? 0 : Math.max(1, Math.round(cfg.taskTimeoutMs / 60_000))),
 		formatDisplay: (cfg, lang) => formatDurationMs(cfg.taskTimeoutMs, offLabel(lang)),
 		toPatch: (n) => ({ taskTimeoutMs: n * 60_000 }),
+		duration: {
+			unitMs: 60_000,
+			minMs: 1,
+			maxMs: 480 * 60_000,
+			stepMs: 5 * 60_000,
+			allowZeroOff: true,
+			getMs: (cfg) => cfg.taskTimeoutMs,
+			toPatchMs: (ms) => ({ taskTimeoutMs: ms }),
+		},
 	},
 	{
 		id: "maxTaskDurationMs",
@@ -498,10 +535,83 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		getDisplayInt: (cfg) => (cfg.maxTaskDurationMs <= 0 ? 0 : Math.max(1, Math.round(cfg.maxTaskDurationMs / 60_000))),
 		formatDisplay: (cfg, lang) => formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang)),
 		toPatch: (n) => ({ maxTaskDurationMs: n * 60_000 }),
+		duration: {
+			unitMs: 60_000,
+			minMs: 1,
+			maxMs: 1_440 * 60_000,
+			stepMs: 15 * 60_000,
+			allowZeroOff: true,
+			getMs: (cfg) => cfg.maxTaskDurationMs,
+			toPatchMs: (ms) => ({ maxTaskDurationMs: ms }),
+		},
 	},
 ];
 
 const NUMERIC_SPEC_BY_ID = new Map<string, NumericSettingSpec>(NUMERIC_SPECS.map((s) => [s.id, s] as const));
+
+const SUB_MINUTE_STOPS_MS = [1_000, 5_000, 15_000, 30_000] as const;
+
+/**
+ * Step a millisecond duration without losing sub-unit precision or jumping straight from a valid sub-minute timeout
+ * (e.g. `30s`) to `0` (Off) on a single `←` press.
+ */
+function stepDurationMs(currentMs: number, meta: DurationSettingMeta, delta: -1 | 1): number {
+	const cur = Math.max(0, Math.floor(currentMs));
+	if (delta > 0) {
+		if (cur <= 0) return Math.min(meta.maxMs, meta.stepMs);
+		if (meta.unitMs >= 60_000 && cur < 60_000) {
+			const nextStop = SUB_MINUTE_STOPS_MS.find((s) => s > cur);
+			return Math.min(meta.maxMs, nextStop ?? 60_000);
+		}
+		if (meta.unitMs === 1_000 && cur < 1_000) {
+			return Math.min(meta.maxMs, 1_000);
+		}
+		if (cur < meta.stepMs) {
+			return Math.min(meta.maxMs, meta.stepMs);
+		}
+		return Math.min(meta.maxMs, cur + meta.stepMs);
+	}
+	if (cur <= 0) return 0;
+	if (cur > meta.stepMs) {
+		return Math.max(meta.stepMs, cur - meta.stepMs);
+	}
+	if (cur > meta.unitMs) {
+		return meta.unitMs;
+	}
+	if (cur === meta.unitMs) {
+		return meta.allowZeroOff ? 0 : meta.unitMs;
+	}
+	if (meta.unitMs >= 60_000) {
+		for (let i = SUB_MINUTE_STOPS_MS.length - 1; i >= 0; i -= 1) {
+			const stop = SUB_MINUTE_STOPS_MS[i]!;
+			if (stop < cur) return stop;
+		}
+		return meta.allowZeroOff ? 0 : Math.max(meta.minMs, cur);
+	}
+	// Sub-second value on a seconds-based non-zero setting (e.g. `stallTimeoutMs = 500ms`): do not bump upward on `←`.
+	return cur;
+}
+
+function initialNumericEditorText(spec: NumericSettingSpec, cfg: StewardConfig): string {
+	if (spec.duration) {
+		const ms = spec.duration.getMs(cfg);
+		if (ms <= 0) return "0";
+		if (ms % spec.duration.unitMs === 0) return String(ms / spec.duration.unitMs);
+		return formatDurationMs(ms, "0");
+	}
+	return String(Math.max(0, Math.floor(spec.getDisplayInt(cfg))));
+}
+
+function parseDurationEditorMs(raw: string, meta: DurationSettingMeta): number {
+	if (/^\d+$/.test(raw)) {
+		const num = Number.parseInt(raw, 10);
+		return num * meta.unitMs;
+	}
+	if (/^\d+(?:\.\d+)?(?:ms|s|m)$/i.test(raw)) {
+		return parseDurationLabel(raw);
+	}
+	return Number.NaN;
+}
 
 function stepNumericValue(spec: NumericSettingSpec, current: number, delta: -1 | 1): number {
 	if (spec.allowZeroOff) {
@@ -539,28 +649,31 @@ function isNumericControlKey(data: string): boolean {
 	);
 }
 
-/** Digits-only input submenu: accepts 0-9 only (backspace and cursor movement supported); Enter validates the range and writes it to disk. */
+/** Numeric input submenu: accepts 0-9 (or duration labels like `30s`/`0.5m`/`500ms` for duration settings); unchanged Enter is a no-op so sub-unit configs are never overwritten. */
 class NumericInputSubmenu extends Container {
 	private readonly input: Input;
 	private readonly errorText: Text;
 	private readonly spec: NumericSettingSpec;
 	private readonly lang: StewardLanguage;
 	private readonly theme: SettingsThemeLike | undefined;
-	private readonly onCommit: (value: number) => void;
+	private readonly initialRaw: string;
+	private readonly onCommit: (patch: ConfigPatch) => void;
 	private readonly onCancel: () => void;
+	private dirty = false;
 
 	constructor(
 		spec: NumericSettingSpec,
-		currentInt: number,
+		cfg: StewardConfig,
 		lang: StewardLanguage,
 		theme: SettingsThemeLike | undefined,
-		onCommit: (value: number) => void,
+		onCommit: (patch: ConfigPatch) => void,
 		onCancel: () => void,
 	) {
 		super();
 		this.spec = spec;
 		this.lang = lang;
 		this.theme = theme;
+		this.initialRaw = initialNumericEditorText(spec, cfg);
 		this.onCommit = onCommit;
 		this.onCancel = onCancel;
 
@@ -580,7 +693,7 @@ class NumericInputSubmenu extends Container {
 		this.addChild(new Spacer(1));
 
 		this.input = new Input();
-		for (const ch of String(Math.max(0, Math.floor(currentInt)))) {
+		for (const ch of this.initialRaw) {
 			this.input.handleInput(ch);
 		}
 		this.input.onSubmit = () => this.tryCommit();
@@ -593,10 +706,15 @@ class NumericInputSubmenu extends Container {
 				paint(
 					theme,
 					"dim",
-					pickLang(lang, {
-						en: "  Digits 0–9 only · ←/→ cursor · Enter confirm · Esc back",
-						zh: "  仅限输入数字 0–9 · ←/→ 移动光标 · Enter 确认 · Esc 返回",
-					}),
+					spec.duration
+						? pickLang(lang, {
+							en: `  Enter ${spec.unitName.en} (e.g. 15) or duration (30s / 0.5m / 500ms) · ←/→ cursor · Enter confirm · Esc back`,
+							zh: `  输入${spec.unitName.zh}（如 15）或带单位时长（30s / 0.5m / 500ms）· ←/→ 移动光标 · Enter 确认 · Esc 返回`,
+						})
+						: pickLang(lang, {
+							en: "  Digits 0–9 only · ←/→ cursor · Enter confirm · Esc back",
+							zh: "  仅限输入数字 0–9 · ←/→ 移动光标 · Enter 确认 · Esc 返回",
+						}),
 				),
 				0,
 				0,
@@ -606,6 +724,47 @@ class NumericInputSubmenu extends Container {
 
 	private tryCommit(): void {
 		const raw = this.input.getValue().trim();
+		// Opening the editor and pressing Enter without modifying the prefilled value must never silently overwrite a finer-grained config.
+		if (!this.dirty && raw === this.initialRaw) {
+			this.errorText.setText("");
+			this.onCancel();
+			return;
+		}
+		if (this.spec.duration) {
+			const meta = this.spec.duration;
+			const ms = parseDurationEditorMs(raw, meta);
+			if (!raw || !Number.isFinite(ms)) {
+				this.errorText.setText(
+					paint(
+						this.theme,
+						"error",
+						pickLang(this.lang, {
+							en: `  Please enter a whole number of ${this.spec.unitName.en} or a duration like 30s / 0.5m / 500ms`,
+							zh: `  请输入整数${this.spec.unitName.zh}或带单位时长（如 30s / 0.5m / 500ms）`,
+						}),
+					),
+				);
+				return;
+			}
+			const valid = (meta.allowZeroOff && ms === 0) || (ms >= meta.minMs && ms <= meta.maxMs);
+			if (!valid) {
+				const maxLabel = formatDurationMs(meta.maxMs, `${this.spec.max}`);
+				const msg = meta.allowZeroOff
+					? pickLang(this.lang, {
+						en: `  Out of range: must be 0 or 1ms–${maxLabel}`,
+						zh: `  数值超出范围：须为 0 或 1ms～${maxLabel}`,
+					})
+					: pickLang(this.lang, {
+						en: `  Out of range: must be between 1ms and ${maxLabel}`,
+						zh: `  数值超出范围：须在 1ms～${maxLabel} 之间`,
+					});
+				this.errorText.setText(paint(this.theme, "error", msg));
+				return;
+			}
+			this.errorText.setText("");
+			this.onCommit(meta.toPatchMs(ms));
+			return;
+		}
 		if (!raw || !/^\d+$/.test(raw)) {
 			this.errorText.setText(
 				paint(this.theme, "error", pickLang(this.lang, { en: "  Please enter a valid number", zh: "  请输入有效数字" })),
@@ -628,7 +787,7 @@ class NumericInputSubmenu extends Container {
 			return;
 		}
 		this.errorText.setText("");
-		this.onCommit(num);
+		this.onCommit(this.spec.toPatch(num));
 	}
 
 	handleInput(data: string): void {
@@ -642,18 +801,27 @@ class NumericInputSubmenu extends Container {
 			return;
 		}
 		if (isNumericControlKey(data)) {
+			const before = this.input.getValue();
 			this.input.handleInput(data);
+			if (this.input.getValue() !== before) {
+				this.dirty = true;
+				this.errorText.setText("");
+			}
 			return;
 		}
-		// Handle bracketed paste: strip non-digit characters, keep 0-9 only.
+		// Handle bracketed paste: filter to allowed characters (`0-9` for plain integers; `0-9`, `.`, `m`, `s` for durations).
 		let payload = data;
 		if (payload.startsWith(BRACKETED_PASTE_START)) payload = payload.slice(BRACKETED_PASTE_START.length);
 		if (payload.endsWith(BRACKETED_PASTE_END)) payload = payload.slice(0, -BRACKETED_PASTE_END.length);
-		const digitsOnly = payload.replace(/\D+/g, "");
-		if (!digitsOnly) return;
+		const allowed = this.spec.duration ? payload.replace(/[^0-9.msMS]+/g, "") : payload.replace(/\D+/g, "");
+		if (!allowed) return;
 		this.errorText.setText("");
-		for (const ch of digitsOnly) {
+		const before = this.input.getValue();
+		for (const ch of allowed) {
 			this.input.handleInput(ch);
+		}
+		if (this.input.getValue() !== before) {
+			this.dirty = true;
 		}
 	}
 }
@@ -1416,6 +1584,13 @@ export class StewardSettingsComponent extends Container {
 		const spec = NUMERIC_SPEC_BY_ID.get(id);
 		if (!spec) return false;
 		const cfg = this.bridge.getConfig();
+		if (spec.duration) {
+			const currentMs = spec.duration.getMs(cfg);
+			const nextMs = stepDurationMs(currentMs, spec.duration, delta);
+			if (nextMs === currentMs) return true;
+			this.applyAndSync(spec.duration.toPatchMs(nextMs), id);
+			return true;
+		}
 		const current = spec.getDisplayInt(cfg);
 		const next = stepNumericValue(spec, current, delta);
 		if (next === current) return true;
@@ -1432,11 +1607,11 @@ export class StewardSettingsComponent extends Container {
 			submenu: (_cur, done) =>
 				new NumericInputSubmenu(
 					spec,
-					spec.getDisplayInt(this.bridge.getConfig()),
+					this.bridge.getConfig(),
 					this.lang,
 					this.theme,
-					(num) => {
-						this.applyAndSync(spec.toPatch(num), spec.id);
+					(patch) => {
+						this.applyAndSync(patch, spec.id);
 						done(spec.formatDisplay(this.bridge.getConfig(), this.lang));
 					},
 					() => done(),
