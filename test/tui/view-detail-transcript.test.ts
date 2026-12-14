@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it } from "vitest";
 import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -19,7 +19,9 @@ import {
 	StewardViewComponent,
 	ViewFeed,
 	type RenderState,
+	type TranscriptEntry,
 } from "../../src/tui/view/index.js";
+import { wrapLogLineDetailed } from "../../src/tui/view/render.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { describeTool } from "../../src/workflow/status.js";
 import type { TaskHistoryRecord, InFlightTaskRecord } from "../../src/workflow/task-history.js";
@@ -799,5 +801,256 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 		expect(renderPlain()).toContain("t tasks(1)");
 	} finally {
 		comp.dispose();
+	}
+});
+
+it("view/detail: dedupes multi-line live streaming text once and reports the exact hidden row count for long folded blocks", () => {
+	const team = makeTeamFixture(1, 1);
+	const feed = new ViewFeed();
+	const palette = createPalette(fakeTheme("dark"), false, "en");
+	const renderDetailWith = (liveText: string, transcript: TranscriptEntry[]): string => {
+		const source = makeSnapshotSource(team, {
+			statuses: new Map([["m1", { name: "m1", state: "running", lastEventAt: 2_000, lastText: liveText }]]),
+		});
+		const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+		const layout = computeLayout(snap, 84, 90, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+		return renderViewLines(snap, layout, palette, {
+			now: 10_000,
+			selectedId: "m1",
+			detailId: "m1",
+			detailScroll: 0,
+			detailTranscript: transcript,
+			showHelp: false,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			arrows: [],
+			lang: "en",
+		} satisfies RenderState)
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+	};
+	const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+	// 1) The live tail is a single line by construction (feed.ts onBossTextDelta keeps only the last partial line), so
+	// the reachable echo cases are an exact final line and a streamed suffix of it.
+	const exactEcho = renderDetailWith("STREAM_ECHO_LINE_GAMMA", [
+		{ kind: "reply", label: "live", lines: ["STREAM_ECHO_LINE_GAMMA"] },
+	]);
+	expect(occurrences(exactEcho, "STREAM_ECHO_LINE_GAMMA")).toBe(1);
+
+	// A partially streamed single line that is a suffix of the persisted reply line is still deduped.
+	const partial = renderDetailWith("STREAM_TAIL_ONLY", [
+		{ kind: "reply", label: "live", lines: ["persisted prefix STREAM_TAIL_ONLY"] },
+	]);
+	expect(occurrences(partial, "STREAM_TAIL_ONLY")).toBe(1);
+
+	// A previous reply that happens to equal the live text must NOT be deduped: only the newest reply is an echo candidate.
+	const staleReply = renderDetailWith("EARLIER_REPLY_BODY", [
+		{ kind: "reply", label: "live", lines: ["EARLIER_REPLY_BODY"] },
+		{ kind: "reply", label: "live", lines: ["LATER_UNRELATED_BODY"] },
+	]);
+	expect(occurrences(staleReply, "EARLIER_REPLY_BODY")).toBe(2);
+	expect(occurrences(staleReply, "LATER_UNRELATED_BODY")).toBe(1);
+
+	// Live text that only matches a non-final line of the last reply is not an echo either.
+	const midLineMatch = renderDetailWith("LIVE_IN_MIDDLE", [
+		{ kind: "reply", label: "live", lines: ["alpha LIVE_IN_MIDDLE", "omega"] },
+	]);
+	expect(occurrences(midLineMatch, "LIVE_IN_MIDDLE")).toBe(2);
+
+	// A newest reply that exactly equals the live text IS the echo source: the streaming line is intentionally not counted
+	// twice (one occurrence), while the older reply above stays intact and a differing live text is still appended.
+	const staleLast = renderDetailWith("LAST_REPLY_ECHO_BODY", [
+		{ kind: "reply", label: "live", lines: ["OLDER_REPLY_BODY"] },
+		{ kind: "reply", label: "live", lines: ["LAST_REPLY_ECHO_BODY"] },
+	]);
+	expect(occurrences(staleLast, "OLDER_REPLY_BODY")).toBe(1);
+	expect(staleLast.split("LAST_REPLY_ECHO_BODY").length - 1, "echo of the newest reply renders once").toBe(1);
+
+	// 2) A folded tool result longer than the old 200-row store cap reports the true remaining line count.
+	const longResultLines = Array.from({ length: 400 }, (_, i) => `fold_line_${i + 1}`);
+	const longResult = renderDetailWith("", [{ kind: "tool_result", label: "bash", isError: false, lines: longResultLines }]);
+	expect(longResult).toContain("(+386 lines");
+	expect(longResult).not.toContain("(+186 lines");
+
+	// 3) Wrapped rows count toward the hidden total: one 24k-char token wraps to many rows and must not be capped at 200.
+	const source = makeSnapshotSource(team, { statuses: new Map() });
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+	const layout = computeLayout(snap, 84, 90, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	const contentW = layout.deptArea.w - 4 - 2;
+	const tokenChars = 24_000;
+	const wrappedResult = renderViewLines(snap, layout, palette, {
+		now: 10_000,
+		selectedId: "m1",
+		detailId: "m1",
+		detailScroll: 0,
+		detailTranscript: [{ kind: "tool_result", label: "bash", isError: false, lines: ["x".repeat(tokenChars)] }],
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		arrows: [],
+		lang: "en",
+	} satisfies RenderState)
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	expect(wrappedResult).toContain(`(+${Math.ceil(tokenChars / contentW) - 14} lines`);
+
+	// 4) Performance boundary: 20 max-size folded blocks (~480k chars) and a single 160-block selection must render within a
+	// frame budget now that counting rows is single-pass (previously each loop rescanned the remainder with visibleWidth).
+	const measure = (blocks: number, line: string): { elapsedMs: number; out: string } => {
+		const transcript: TranscriptEntry[] = Array.from({ length: blocks }, (_, i) => ({
+			kind: "tool_result",
+			label: `bash-${i}`,
+			isError: false,
+			lines: [line],
+		}));
+		const startedAt = performance.now();
+		const out = renderViewLines(snap, layout, palette, {
+			now: 10_000,
+			selectedId: "m1",
+			detailId: "m1",
+			detailScroll: 0,
+			detailTranscript: transcript,
+			showHelp: false,
+			filter: "all",
+			timelineMode: "compact",
+			timelineCursor: 0,
+			arrows: [],
+			lang: "en",
+		} satisfies RenderState)
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+		return { elapsedMs: performance.now() - startedAt, out };
+	};
+	const perf20 = measure(20, "y".repeat(tokenChars));
+	expect(perf20.out).toContain("press e to expand");
+	// Measured 3ms on the dev host after the single-pass ASCII walk; 50ms is one frame budget headroom and still catches an O(n²) relapse.
+	expect(perf20.elapsedMs, `20×24k ASCII folded render took ${Math.round(perf20.elapsedMs)}ms`).toBeLessThan(50);
+
+	const perf160 = measure(160, "y".repeat(tokenChars));
+	// 160 blocks is the reviewer's frame-budget scenario: measured 14ms locally after the fix, so 50ms is the hard ceiling.
+	expect(perf160.elapsedMs, `160×24k ASCII folded render took ${Math.round(perf160.elapsedMs)}ms`).toBeLessThan(50);
+
+	// Non-ASCII (CJK) rows: the bounded slice candidate keeps the exact-count walk O(n) instead of rescanning the
+	// remainder; measured 44ms (20 blocks) and 127ms (80 blocks) locally after the ANSI-boundary alignment, so the
+	// budgets leave headroom on slower CI while still failing the old O(n²) walk (606ms / 2.4s).
+	const cjkLine = "\u5b57".repeat(tokenChars);
+	const cjk20 = measure(20, cjkLine);
+	expect(cjk20.out).toContain("press e to expand");
+	expect(cjk20.elapsedMs, `20×24k CJK folded render took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(80);
+	const cjk80 = measure(80, cjkLine);
+	expect(cjk80.elapsedMs, `80×24k CJK folded render took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(300);
+
+	// A trailing ANSI reset + U+200B at an exact row boundary must stay on the same row (no phantom extra row).
+	const nearBoundary = "\u5b57".repeat(Math.floor(contentW / 2));
+	const plainTail = renderDetailWith("", [{ kind: "tool_result", label: "bash", isError: false, lines: [nearBoundary] }]);
+	const zeroTail = renderDetailWith("", [
+		{ kind: "tool_result", label: "bash", isError: false, lines: [`${nearBoundary}\u001b[0m\u200b`] },
+	]);
+	expect(zeroTail.replace(/\u200b/g, "")).toBe(plainTail);
+});
+
+it("view/detail: never cuts an ANSI sequence at the bounded candidate boundary and matches the full-remainder wrapper", () => {
+	// Reference: the pre-optimization full-remainder walk (sliceByColumn over the whole shrinking rest).
+	const referenceWrap = (
+		text: string,
+		width: number,
+		maxStored: number,
+		countTotal: boolean,
+	): { lines: string[]; total: number } => {
+		if (width <= 0 || (maxStored <= 0 && !countTotal)) return { lines: [], total: 0 };
+		const out: string[] = [];
+		let total = 0;
+		const push = (line: string): void => {
+			total += 1;
+			if (out.length < maxStored) out.push(line);
+		};
+		if (!text) {
+			push("");
+			return { lines: out, total };
+		}
+		if (visibleWidth(text) <= width) {
+			push(text);
+			return { lines: out, total };
+		}
+		let rest = text;
+		while (rest) {
+			if (!countTotal && total >= maxStored) break;
+			if (visibleWidth(rest) <= width) {
+				push(rest);
+				break;
+			}
+			let chunk = sliceByColumn(rest, 0, width, true);
+			if (!chunk) {
+				const cp = rest.codePointAt(0);
+				const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+				push(rest.slice(0, step));
+				rest = rest.slice(step);
+				continue;
+			}
+			const nextChar = rest[chunk.length];
+			if (nextChar && !/\s/.test(nextChar)) {
+				const lastSpace = chunk.lastIndexOf(" ");
+				if (lastSpace > 0 && visibleWidth(chunk.slice(0, lastSpace)) >= Math.floor(width / 3)) {
+					chunk = chunk.slice(0, lastSpace);
+					push(chunk);
+					rest = rest.slice(lastSpace + 1);
+					continue;
+				}
+			}
+			push(chunk);
+			rest = rest.slice(chunk.length);
+		}
+		return { lines: out, total };
+	};
+
+	// Reviewer repro width=82: 81 visible x + 245 zero-width U+200B put a CSI right at the candidate boundary (328).
+	const repro82 = `${"x".repeat(81)}${"\u200b".repeat(245)}\u001b[31mrest789`;
+	const got82 = wrapLogLineDetailed(repro82, 82, 500, true);
+	expect(got82, "width=82 must match the full-remainder wrapper").toEqual(referenceWrap(repro82, 82, 500, true));
+	expect(got82.lines[0]).toContain("\u001b[31mr");
+	expect(got82.lines.some((line) => line.startsWith("31m")), "no row continues a truncated CSI").toBe(false);
+
+	// Reviewer repro width=10: 9 visible x + 245 U+200B make the 256-char candidate stop between ESC and "[31m".
+	const repro10 = `${"x".repeat(9)}${"\u200b".repeat(245)}\u001b[31mrest789`;
+	const got10 = wrapLogLineDetailed(repro10, 10, 500, true);
+	expect(got10, "width=10 must match the full-remainder wrapper").toEqual(referenceWrap(repro10, 10, 500, true));
+	expect(got10.lines[0]).toContain("\u001b[31mr");
+	expect(got10.lines.some((line) => line.startsWith("31m")), "no row continues a truncated CSI").toBe(false);
+
+	// ANSI + zero-width mixed corpus: 61 lines × 6 widths × 2 store caps × 2 count modes, rows and totals must equal the old walk.
+	const corpusLine = (i: number): string => {
+		const base = `word${i} `;
+		switch (i % 6) {
+			case 0:
+				return base.repeat((i % 13) + 1);
+			case 1:
+				return `${"\u5b57".repeat((i % 31) + 3)}${base}`;
+			case 2:
+				return `${base}\u001b[31mred_${i}\u001b[0m ${"x".repeat((i % 9) + 1)}`;
+			case 3:
+				return `${"y".repeat(70)}${"\u200b".repeat(245)}\u001b[31mrest_${i}`;
+			case 4:
+				return `${"x".repeat(9)}${"\u200b".repeat(245)}\u001b[31mrest_${i}`;
+			default:
+				return `${"\u5b57".repeat(5)}\u001b[0m\u200b${base}`;
+		}
+	};
+	const widths = [10, 20, 42, 82, 120, 200];
+	const storedCaps = [14, 500];
+	for (let i = 0; i < 61; i++) {
+		const line = corpusLine(i);
+		for (const width of widths) {
+			for (const stored of storedCaps) {
+				for (const countTotal of [false, true]) {
+					expect(
+						wrapLogLineDetailed(line, width, stored, countTotal),
+						`line#${i} width=${width} stored=${stored} count=${countTotal}`,
+					).toEqual(referenceWrap(line, width, stored, countTotal));
+				}
+			}
+		}
 	}
 });

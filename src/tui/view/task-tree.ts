@@ -164,14 +164,21 @@ function buildRowsFromSubset(
 		}
 	}
 
-	const maxActivityOf = (id: string, seen = new Set<string>()): number => {
-		if (seen.has(id)) return 0;
-		seen.add(id);
-		const node = allNodes.get(id);
-		let best = node?.activityAt ?? 0;
-		for (const child of childrenMap.get(id) ?? []) {
-			best = Math.max(best, maxActivityOf(child.taskId, seen));
+	const activityCache = new Map<string, number>();
+	const maxActivityOf = (rootId: string): number => {
+		const cached = activityCache.get(rootId);
+		if (cached !== undefined) return cached;
+		let best = 0;
+		const seen = new Set<string>();
+		const stack = [rootId];
+		while (stack.length > 0) {
+			const id = stack.pop()!;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			best = Math.max(best, allNodes.get(id)?.activityAt ?? 0);
+			for (const child of childrenMap.get(id) ?? []) stack.push(child.taskId);
 		}
+		activityCache.set(rootId, best);
 		return best;
 	};
 
@@ -187,60 +194,76 @@ function buildRowsFromSubset(
 	const rows: TaskTreeRow[] = [];
 	const visited = new Set<string>();
 
-	const visit = (
+	type VisitFrame = {
+		node: UnifiedTreeNode;
+		depth: number;
+		ancestorsHasNext: boolean[];
+		isLast: boolean;
+		ancestors: TaskAncestorRef[];
+	};
+
+	const frameOf = (
 		node: UnifiedTreeNode,
 		depth: number,
 		ancestorsHasNext: boolean[],
 		isLast: boolean,
 		ancestors: TaskAncestorRef[],
-	): void => {
-		if (visited.has(node.taskId)) return;
-		visited.add(node.taskId);
-		const kids = childrenMap.get(node.taskId) ?? [];
-		const prefix = makeBranchPrefixes(ancestorsHasNext, isLast);
-		const highlight: TaskTreeRow["highlight"] =
-			mode === "inflight" && node.kind === "history"
-				? "ghost-closed"
-				: mode === "history" && node.kind === "inflight"
-					? "live-in-history"
-					: undefined;
-		rows.push({
-			kind: node.kind,
-			...(highlight ? { highlight } : {}),
-			taskId: node.taskId,
-			title: node.title,
-			displayTitle: node.displayTitle,
-			depth,
-			branchPrefix: prefix.unicode,
-			branchPrefixAscii: prefix.ascii,
-			...(node.inflight ? { inflight: node.inflight } : {}),
-			...(node.history ? { history: node.history } : {}),
-			ancestors: [...ancestors],
-			children: kids.map((c) => ({
-				taskId: c.taskId,
-				title: c.title,
-				targetLabel: c.targetLabel,
-				stateLabel: stateLabelOf(c, lang),
-			})),
-		});
-		const nextAncestors: TaskAncestorRef[] = [
-			...ancestors,
-			{ taskId: node.taskId, title: node.title, targetLabel: node.targetLabel, live: node.kind === "inflight" },
-		];
-		kids.forEach((child, idx) => {
-			const childIsLast = idx === kids.length - 1;
-			visit(child, depth + 1, [...ancestorsHasNext, !childIsLast], childIsLast, nextAncestors);
-		});
+	): VisitFrame => ({ node, depth, ancestorsHasNext, isLast, ancestors });
+
+	// Explicit stack instead of recursion: a very deep legacy parentTaskId chain must never overflow the call stack.
+	const walk = (initial: VisitFrame[]): void => {
+		const stack = [...initial].reverse();
+		while (stack.length > 0) {
+			const frame = stack.pop()!;
+			const node = frame.node;
+			if (visited.has(node.taskId)) continue;
+			visited.add(node.taskId);
+			const kids = childrenMap.get(node.taskId) ?? [];
+			const prefix = makeBranchPrefixes(frame.ancestorsHasNext, frame.isLast);
+			const highlight: TaskTreeRow["highlight"] =
+				mode === "inflight" && node.kind === "history"
+					? "ghost-closed"
+					: mode === "history" && node.kind === "inflight"
+						? "live-in-history"
+						: undefined;
+			rows.push({
+				kind: node.kind,
+				...(highlight ? { highlight } : {}),
+				taskId: node.taskId,
+				title: node.title,
+				displayTitle: node.displayTitle,
+				depth: frame.depth,
+				branchPrefix: prefix.unicode,
+				branchPrefixAscii: prefix.ascii,
+				...(node.inflight ? { inflight: node.inflight } : {}),
+				...(node.history ? { history: node.history } : {}),
+				ancestors: [...frame.ancestors],
+				children: kids.map((c) => ({
+					taskId: c.taskId,
+					title: c.title,
+					targetLabel: c.targetLabel,
+					stateLabel: stateLabelOf(c, lang),
+				})),
+			});
+			const nextAncestors: TaskAncestorRef[] = [
+				...frame.ancestors,
+				{ taskId: node.taskId, title: node.title, targetLabel: node.targetLabel, live: node.kind === "inflight" },
+			];
+			for (let idx = kids.length - 1; idx >= 0; idx -= 1) {
+				const child = kids[idx]!;
+				stack.push(
+					frameOf(child, frame.depth + 1, [...frame.ancestorsHasNext, idx !== kids.length - 1], idx === kids.length - 1, nextAncestors),
+				);
+			}
+		}
 	};
 
-	roots.forEach((root, idx) => {
-		visit(root, 0, [], idx === roots.length - 1, []);
-	});
+	walk(roots.map((root, idx) => frameOf(root, 0, [], idx === roots.length - 1, [])));
 	// Fallback: if a cycle leaves nodes unvisited, backfill them from the roots — never silently drop rows.
 	for (const id of includedIds) {
 		if (visited.has(id)) continue;
 		const node = allNodes.get(id);
-		if (node) visit(node, 0, [], true, []);
+		if (node) walk([frameOf(node, 0, [], true, [])]);
 	}
 	return rows;
 }
@@ -376,12 +399,12 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 		roots.sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b));
 	}
 
+	// Only tasks this owner actually dispatched may label an edge: a plain (non-dispatch) wait on a peer must not borrow
+	// someone else's task that merely targets the same member, which would mislabel that node's state.
 	const findTaskForEdge = (owner: string, target: string): ViewTaskItem | undefined =>
 		snapshot.tasks.find((t) => t.assigner === owner && t.target === target && t.state === "active")
 		?? snapshot.tasks.find((t) => t.assigner === owner && t.target === target && t.state === "pending_review")
-		?? snapshot.tasks.find((t) => t.assigner === owner && t.target === target)
-		?? snapshot.tasks.find((t) => t.target === target && t.state === "active")
-		?? snapshot.tasks.find((t) => t.target === target);
+		?? snapshot.tasks.find((t) => t.assigner === owner && t.target === target);
 
 	const rows: WaitingTreeRow[] = [];
 

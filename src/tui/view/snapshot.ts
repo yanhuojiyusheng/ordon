@@ -60,10 +60,15 @@ export function buildViewSnapshot(
 	const worktrees = source.worktreeBranches();
 	const pendingTasks = source.pendingTasks();
 	const rawInFlight = source.inFlightTasks?.(worktrees);
+	// Key plans by taskId first: one member can have a queued T2 while running T1, and the target alone must not let the
+	// queued task's plan overwrite the running one. `planByTarget` stays as a deterministic fallback only.
+	const planById = new Map<string, TaskPlanSnapshot>();
 	const planByTarget = new Map<string, TaskPlanSnapshot>();
 	if (rawInFlight) {
 		for (const item of rawInFlight) {
-			if (item.plan?.steps.length && !planByTarget.has(item.target)) {
+			if (!item.plan?.steps.length) continue;
+			planById.set(item.taskId, item.plan);
+			if (!planByTarget.has(item.target)) {
 				planByTarget.set(item.target, item.plan);
 			}
 		}
@@ -75,12 +80,35 @@ export function buildViewSnapshot(
 
 	// Cross-reference each member's in-flight task assigner and body, each manager's pending subordinate receipts, and the assign/waiting links.
 	const taskByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
+	// Resolve by taskId first: with two open tasks for one target (running T1, queued T2), target-only lookup would show T2's
+	// text for the T1 run. `taskByTarget` remains a fallback for targets with no status-reported taskId.
+	const taskById = new Map<string, { taskId: string; text: string; assigner?: string }>();
+	// A target can legitimately hold several open tasks. Active always wins over pending_review, regardless of ledger order;
+	// pending_review is only a fallback when no active task exists.
+	const activeByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
+	const reviewByTarget = new Map<string, { taskId: string; text: string; assigner?: string }>();
+	for (const item of rawInFlight ?? []) {
+		const ref = { taskId: item.taskId, text: item.text, assigner: item.assigner };
+		taskById.set(item.taskId, ref);
+		if (item.state === "active") {
+			activeByTarget.set(item.target, ref);
+		} else if (item.state === "pending_review") {
+			reviewByTarget.set(item.target, ref);
+		}
+	}
+	for (const [target, ref] of activeByTarget) taskByTarget.set(target, ref);
+	for (const [target, ref] of reviewByTarget) {
+		if (!taskByTarget.has(target)) taskByTarget.set(target, ref);
+	}
 	const waitingOn = new Map<string, string[]>();
 	const pendingTargetsByOwner = new Map<string, Set<string>>();
 	const assignLinks: ViewLink[] = [];
 	const seenAssign = new Set<string>();
 	for (const [taskId, job] of pendingTasks) {
-		taskByTarget.set(job.target, { taskId, text: job.text, assigner: job.assigner });
+		taskById.set(taskId, { taskId, text: job.text, assigner: job.assigner });
+		if (!taskByTarget.has(job.target)) {
+			taskByTarget.set(job.target, { taskId, text: job.text, assigner: job.assigner });
+		}
 		const owner = job.assigner || "boss";
 		const list = waitingOn.get(owner) ?? [];
 		list.push(`${taskId}:${team.members[job.target]?.codename ?? job.target}`);
@@ -134,7 +162,7 @@ export function buildViewSnapshot(
 
 	const memberViewOf = (member: Member): MemberView => {
 		const st = statuses.get(member.name);
-		const activeTask = taskByTarget.get(member.name);
+		const activeTask = st?.taskId ? taskById.get(st.taskId) : taskByTarget.get(member.name);
 		const taskId = st?.taskId ?? activeTask?.taskId;
 		const wt = taskId ? worktrees.get(taskId) : undefined;
 		const replies = waitingOn.get(member.name);
@@ -148,7 +176,7 @@ export function buildViewSnapshot(
 		const effectiveModel = st?.actualModel ?? resolved?.model ?? member.model;
 		const effectiveThinking = st?.actualThinkingLevel ?? resolved?.thinkingLevel ?? member.thinkingLevel;
 		const totalActiveMs = Math.max(st?.totalActiveMs ?? 0, member.totalActiveMs ?? 0);
-		const memberPlan = planByTarget.get(member.name);
+		const memberPlan = taskId ? planById.get(taskId) : undefined;
 		const counts = memberPlan ? planCounts(memberPlan) : undefined;
 		const planTotal = st?.planTotal ?? counts?.total;
 		const planDone = st?.planDone ?? counts?.done;

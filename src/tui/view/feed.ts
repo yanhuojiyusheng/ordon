@@ -496,17 +496,26 @@ export class ViewFeed {
 		this.notify();
 	}
 
+	/**
+	 * Close the current boss run segment into the accumulated totals. Waiting pauses the active timer, so onBossWait
+	 * settles here and the next event (`bossRunStartedAt ??= now`) opens a fresh segment; repeated wait/resume cycles
+	 * therefore accumulate only the real working spans.
+	 */
+	private settleBossRunSegment(now: number): void {
+		if (this.bossRunStartedAt === undefined) return;
+		const seg = Math.max(0, now - this.bossRunStartedAt);
+		if (seg > 0) {
+			this.bossTotalActiveMs += seg;
+			this.bossPriorRunMs += seg;
+		}
+		this.bossRunStartedAt = undefined;
+	}
+
 	/** Settle boss's current run segment before reload or close and return the timing snapshot to persist/hand over. */
 	flushBossTiming(now = Date.now()): { totalActiveMs: number; lastEventAt: number; priorRunMs: number } {
-		if (this.bossRunStartedAt !== undefined) {
-			const seg = Math.max(0, now - this.bossRunStartedAt);
-			if (seg > 0) {
-				this.bossTotalActiveMs += seg;
-				this.bossPriorRunMs += seg;
-			}
-			this.bossRunStartedAt = undefined;
-			this.bossLastEventAt = now;
-		}
+		const hadRun = this.bossRunStartedAt !== undefined;
+		this.settleBossRunSegment(now);
+		if (hadRun) this.bossLastEventAt = now;
 		return {
 			totalActiveMs: this.bossTotalActiveMs,
 			lastEventAt: this.bossLastEventAt,
@@ -567,6 +576,9 @@ export class ViewFeed {
 	}
 
 	onBossWait(deadlineEpochMs: number, now = Date.now()): void {
+		// Waiting time is not boss activity: settle the segment now so a long wait (even the 1h `wait` fallback) is never credited;
+		// the resumed turn re-opens the timer via `bossRunStartedAt ??= now` in the event handlers.
+		this.settleBossRunSegment(now);
 		this.bossState = "waiting";
 		this.bossWaitUntil = deadlineEpochMs;
 		this.bossTool = undefined;
@@ -584,10 +596,7 @@ export class ViewFeed {
 		if (this.bossWaitUntil && this.bossWaitUntil > now) {
 			this.bossState = "waiting";
 		} else {
-			if (this.bossRunStartedAt !== undefined) {
-				const seg = Math.max(0, now - this.bossRunStartedAt);
-				if (seg > 0) this.bossTotalActiveMs += seg;
-			}
+			this.settleBossRunSegment(now);
 			this.bossState = "idle";
 			this.bossRunStartedAt = undefined;
 			this.bossPriorRunMs = 0;

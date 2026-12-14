@@ -1245,24 +1245,89 @@ interface DetailVisualRow {
 	style: CellStyle;
 }
 
-/** Wrap a single logical line across as many rows as needed without right-clipping, preferring ASCII word boundaries when breaking. */
-function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPANDED_BLOCK_MAX_LINES): string[] {
-	if (width <= 0 || maxRows <= 0) return [];
-	if (!text) return [""];
-	if (visibleWidth(text) <= width) return [text];
+/**
+ * True when the transcript's last reply already ends with the live streaming tail, comparing line by line so multi-line
+ * tails are deduped too; the first live line may be a suffix of its persisted line while streaming mid-line.
+ */
+function replyEndsWithLiveText(replyLines: readonly string[], liveLines: readonly string[]): boolean {
+	if (liveLines.length === 0 || replyLines.length < liveLines.length) return false;
+	const offset = replyLines.length - liveLines.length;
+	for (let i = 0; i < liveLines.length; i++) {
+		const inTranscript = (replyLines[offset + i] ?? "").trim();
+		const live = (liveLines[i] ?? "").trim();
+		if (i === 0 ? !inTranscript.endsWith(live) : inTranscript !== live) return false;
+	}
+	return true;
+}
+
+/**
+ * Wrap a single logical line across rows without right-clipping, preferring ASCII word boundaries when breaking.
+ * `stored` is capped at `maxStored`; when `countTotal` is set the walk continues over the rest of the text and `total`
+ * reports the true row count, so folded blocks can print an exact hidden-row count without materializing every row.
+ */
+export function wrapLogLineDetailed(
+	text: string,
+	width: number,
+	maxStored: number,
+	countTotal: boolean,
+): { lines: string[]; total: number } {
+	if (width <= 0 || (maxStored <= 0 && !countTotal)) return { lines: [], total: 0 };
 	const out: string[] = [];
+	let total = 0;
+	const push = (line: string): void => {
+		total += 1;
+		if (out.length < maxStored) out.push(line);
+	};
+	if (!text) {
+		push("");
+		return { lines: out, total };
+	}
+	// Printable-ASCII lines are one column per char, so row slices are plain length slices; this keeps the exact-count
+	// walk linear. Other text (ANSI/CJK) falls back to sliceByColumn for width-accurate chunks.
+	const plainAscii = isPrintableAsciiLine(text);
 	let rest = text;
-	while (rest && out.length < maxRows) {
-		if (visibleWidth(rest) <= width) {
-			out.push(rest);
-			break;
+	while (rest) {
+		if (!countTotal && total >= maxStored) break;
+		let chunk: string;
+		let chunkWidth = width;
+		if (plainAscii) {
+			chunk = rest.slice(0, width);
+			if (chunk.length >= rest.length) {
+				push(chunk);
+				break;
+			}
+		} else {
+			// Bound the candidate handed to sliceByColumn: it scans a text run looking for ANSI codes, so passing the whole
+			// shrinking remainder made non-ASCII counting quadratic. Grow the window only when a wide/zero-width prefix
+			// cannot fill one row.
+			const alignCandidate = (candidate: number): number => {
+				// Never let the candidate end inside an ESC/CSI/OSC sequence: a truncated escape makes sliceByColumn treat the
+				// fragment as text, so row content and styles would drift from a full-remainder slice.
+				const lastEsc = rest.lastIndexOf("\u001b", candidate - 1);
+				if (lastEsc < 0) return candidate;
+				const seqEnd = escapeSequenceEnd(rest, lastEsc);
+				return seqEnd > candidate ? Math.min(rest.length, seqEnd) : candidate;
+			};
+			let take = alignCandidate(Math.min(rest.length, Math.max(width * 4, 256)));
+			chunk = sliceByColumn(rest.slice(0, take), 0, width, true);
+			chunkWidth = visibleWidth(chunk);
+			while (chunkWidth < width && take < rest.length) {
+				take = alignCandidate(Math.min(rest.length, take * 2));
+				chunk = sliceByColumn(rest.slice(0, take), 0, width, true);
+				chunkWidth = visibleWidth(chunk);
+			}
+			if (take >= rest.length && visibleWidth(rest) <= width) {
+				// The candidate covered the whole remainder and the real width fits, so keep trailing zero-width codes/U+200B on
+				// the same row instead of slicing out a phantom extra row.
+				push(rest);
+				break;
+			}
 		}
-		let chunk = sliceByColumn(rest, 0, width, true);
 		if (!chunk) {
 			// Guard against a 2-column glyph when width === 1: advance by one code point to avoid an infinite loop.
 			const cp = rest.codePointAt(0);
 			const step = cp !== undefined && cp > 0xffff ? 2 : 1;
-			out.push(rest.slice(0, step));
+			push(rest.slice(0, step));
 			rest = rest.slice(step);
 			continue;
 		}
@@ -1272,15 +1337,50 @@ function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPANDED_BLOC
 			// Break at an ASCII space if it avoids splitting a word and keeps at least a third of the line filled.
 			if (lastSpace > 0 && visibleWidth(chunk.slice(0, lastSpace)) >= Math.floor(width / 3)) {
 				chunk = chunk.slice(0, lastSpace);
-				out.push(chunk);
+				push(chunk);
 				rest = rest.slice(lastSpace + 1);
 				continue;
 			}
 		}
-		out.push(chunk);
+		push(chunk);
 		rest = rest.slice(chunk.length);
 	}
-	return out;
+	return { lines: out, total };
+}
+
+/** Index just past an ANSI sequence starting at `pos` (same recognition as the TUI library), or `pos` when not a code. */
+function escapeSequenceEnd(text: string, pos: number): number {
+	if (text.charCodeAt(pos) !== 0x1b) return pos;
+	const next = text[pos + 1];
+	if (next === "[") {
+		for (let j = pos + 2; j < text.length; j++) {
+			const code = text.charCodeAt(j);
+			if (code === 0x6d || code === 0x47 || code === 0x4b || code === 0x48 || code === 0x4a) return j + 1;
+		}
+		return pos;
+	}
+	if (next === "]" || next === "_") {
+		for (let j = pos + 2; j < text.length; j++) {
+			const code = text.charCodeAt(j);
+			if (code === 0x07) return j + 1;
+			if (code === 0x1b && text[j + 1] === "\\") return j + 2;
+		}
+		return pos;
+	}
+	return pos;
+}
+
+/** All chars are printable ASCII, so `visibleWidth(chunk) === chunk.length` and no ANSI/CJK handling is needed. */
+function isPrintableAsciiLine(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
+function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPANDED_BLOCK_MAX_LINES): string[] {
+	return wrapLogLineDetailed(text, width, maxRows, false).lines;
 }
 
 function buildDetailVisualRows(input: {
@@ -1305,29 +1405,39 @@ function buildDetailVisualRows(input: {
 		foldLimit: number | undefined,
 	): void => {
 		const contentW = Math.max(1, innerW - visibleWidth(indent));
+		const collapsedFold = foldLimit !== undefined && !expanded;
+		const storeLimit = collapsedFold ? foldLimit : DETAIL_EXPANDED_BLOCK_MAX_LINES;
 		const wrapped: string[] = [];
-		const hardCap = foldLimit !== undefined && !expanded ? Math.max(foldLimit + 1, 200) : DETAIL_EXPANDED_BLOCK_MAX_LINES;
+		let total = 0;
 		for (const line of lines) {
-			const parts = wrapLogLine(line, contentW, Math.max(1, hardCap - wrapped.length));
-			for (const part of parts) {
-				wrapped.push(part);
-				if (wrapped.length >= hardCap) break;
-			}
-			if (wrapped.length >= hardCap) break;
+			// Walk the whole entry (countTotal) so hidden/truncated counts are exact while only `storeLimit` rows are stored.
+			const part = wrapLogLineDetailed(line, contentW, Math.max(0, storeLimit - wrapped.length), true);
+			if (part.lines.length > 0) wrapped.push(...part.lines);
+			total += part.total;
 		}
-		if (foldLimit !== undefined && !expanded && wrapped.length > foldLimit) {
+		if (collapsedFold && total > foldLimit) {
 			for (let i = 0; i < foldLimit; i++) {
 				rows.push({ text: `${indent}${wrapped[i]!}`, style });
 			}
-			const hidden = wrapped.length - foldLimit;
 			rows.push({
-				text: `${indent}${fill(lang, TXT.detail.foldHint, { n: hidden })}`,
+				text: `${indent}${fill(lang, TXT.detail.foldHint, { n: total - foldLimit })}`,
 				style: palette.style("muted"),
 			});
 			return;
 		}
 		for (const line of wrapped) {
 			rows.push({ text: `${indent}${line}`, style });
+		}
+		if (total > storeLimit) {
+			// Expanded/plain blocks keep the hard row cap; say so explicitly instead of silently dropping the rest.
+			const extra = total - storeLimit;
+			rows.push({
+				text: `${indent}${pickLang(lang, {
+					en: `… (+${extra} ${extra === 1 ? "line" : "lines"} truncated · ${storeLimit}-row cap)`,
+					zh: `…（另有 ${extra} 行已截断 · 上限 ${storeLimit} 行）`,
+				})}`,
+				style: palette.style("muted"),
+			});
 		}
 	};
 
@@ -1341,12 +1451,12 @@ function buildDetailVisualRows(input: {
 		const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
 		if (liveText) {
 			const lastReply = [...entries].reverse().find((e) => e.kind === "reply");
-			const lastLine = lastReply?.lines.at(-1)?.trim();
-			if (!lastLine || !lastLine.endsWith(liveText)) {
+			const liveLines = liveText.split(/\r?\n/);
+			if (!lastReply || !replyEndsWithLiveText(lastReply.lines, liveLines)) {
 				entries.push({
 					kind: "reply",
 					label: pickLang(lang, TXT.detail.liveTag),
-					lines: liveText.split(/\r?\n/),
+					lines: liveLines,
 				});
 			}
 		}
