@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam, hireMembers } from "../../src/team/team.ts";
 import { handoverFile, loadHandover } from "../../src/workflow/handover.ts";
@@ -765,13 +765,17 @@ it("orderly stop: a member receipt whose handover write failed is parked durably
 	const f = harness("stop-write-fail");
 	try {
 		const a = seedTask(f.paths, { taskId: "t-swf-a", target: "w1", assigner: "m1" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-swf-b", target: "w2", assigner: "m1" }).taskId;
 		const rt = f.make("sess-swf-1");
 		const deferredFile = join(f.paths.root, "deferred-followups.json");
 		try {
 			markPending(rt, a, 1);
 			markRunning(rt, "m1");
+			// The notice is collected by an armed barrier that still waits for `b`: at stop `preserveWaitBarriers` releases it, fails to write the broken
+			// book and re-enters it into the batcher — the re-entry exists only after that point, so parking must run afterwards to keep the original body.
+			barriers(rt).arm("m1", [a, b]);
 			(rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt("m1", "A is done", { taskId: a, receiptVersion: 1 });
-			expect(followUpCount(rt, "m1"), "the notice waits in the buffer").toBe(1);
+			expect(pendingMarker(f.paths, a), "a barrier-buffered copy settles nothing").toBe(true);
 			// Break the handover book: a directory where the file must be makes every write fail.
 			mkdirSync(handoverFile(f.paths), { recursive: true });
 			rt.stop();
@@ -783,7 +787,82 @@ it("orderly stop: a member receipt whose handover write failed is parked durably
 				await new Promise((resolve) => setTimeout(resolve, 0));
 				expect(f.inserts.length, `the parked notice routes once: ${JSON.stringify(f.inserts)}`).toBe(1);
 				expect(f.inserts[0]!.name).toBe("m1");
+				expect((f.inserts[0] as unknown as { text: string }).text, "the parked copy keeps the original body, not a generic recovery note").toContain("A is done");
 				expect(pendingMarker(f.paths, a), "the routed copy settles the marker").toBeUndefined();
+				expect(existsSync(deferredFile), "the deferred file is consumed").toBe(false);
+			} finally {
+				rt2.stop();
+			}
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑬ a boss-side same-version replay must not enqueue a second copy
+it("boss receipt: a same-version replay while the first copy still sits in the boss buffer is folded into it", async () => {
+	// Red/green: `routeReceipt` sends the boss route straight to `deliverBossDirect`, whose running/queue branches only enqueued: a replay of the same
+	// task+version put a second identical notice into the very same batch, so one flushed message carried the real text twice and still cleared the marker.
+	const f = harness("boss-replay-dedupe");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-brd-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-brd-1");
+		const delivery = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery;
+		try {
+			markPending(rt, a, 1);
+			rt.setBossState("running");
+			delivery.deliverReceipt("boss", "[deliver v1 from Alex] A is done", { taskId: a, receiptVersion: 1, from: "Alex" });
+			expect(followUpCount(rt, "boss"), "the first copy waits in the boss buffer").toBe(1);
+			delivery.deliverReceipt("boss", "[deliver v1 from Alex] A is done", { taskId: a, receiptVersion: 1, from: "Alex" });
+			expect(followUpCount(rt, "boss"), "the replay is folded into the parked copy").toBe(1);
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.bossMsgs.length, `exactly one boss message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.match(/A is done/g)?.length, "the real text appears once").toBe(1);
+			expect(pendingMarker(f.paths, a), "the flushed copy settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑭ a boss copy whose buffer write failed still survives the quit branch
+it("orderly stop: a boss copy whose buffer write failed is parked and re-announced once after restart", async () => {
+	// Red/green: on write failure `persistBossBuffer` restores the entries into the replay queue, which the quit branch drops; nothing else kept a copy,
+	// so the acceptance notice (and its marker) vanished with the process.
+	const f = harness("boss-buffer-fail");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-bbf-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-bbf-1");
+		const deferredFile = join(f.paths.root, "deferred-followups.json");
+		try {
+			markPending(rt, a, 1);
+			rt.setBossState("running");
+			(rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt(
+				"boss",
+				"[deliver v1 from Alex] A is done",
+				{ taskId: a, receiptVersion: 1, from: "Alex" },
+			);
+			expect(followUpCount(rt, "boss"), "the notice waits in the boss buffer").toBe(1);
+			// Break the session-owned boss buffer: a directory where the file must be makes the write fail and the entries stay in the replay queue.
+			mkdirSync(bossBufferOwnerFile(f.paths, "sess-bbf-1"), { recursive: true });
+			rt.stop();
+			expect(existsSync(deferredFile), "the replay-queue copy is parked instead of dropped by the quit branch").toBe(true);
+			expect(pendingMarker(f.paths, a), "parking is not routing").toBe(true);
+			const rt2 = f.make("sess-bbf-2");
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				rt2.setBossState("idle");
+				rt2.flushFollowUps("boss");
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(f.bossMsgs.length, `exactly one boss message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+				expect(f.bossMsgs[0]!.match(/A is done/g)?.length, "the original body survives").toBe(1);
+				expect(pendingMarker(f.paths, a), "the re-announced copy settles the marker").toBeUndefined();
 				expect(existsSync(deferredFile), "the deferred file is consumed").toBe(false);
 			} finally {
 				rt2.stop();

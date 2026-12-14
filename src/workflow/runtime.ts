@@ -566,6 +566,7 @@ export class StewardRuntime {
 			deliverBossDirect: (text, urgent) => rt.delivery.deliverBossDirect(text, urgent),
 			takeReplayedBoss: () => rt.takeReplayedBoss(),
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
+			peekReplayedBoss: () => rt.peekReplayedBoss(),
 			acknowledgePersistedBossBuffer: (items) => rt.acknowledgePersistedBossBuffer(items),
 			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
 			/** Deliver a released barrier aggregate and settle the markers of the receipts it carried (only once it really left or landed durably). */
@@ -859,6 +860,10 @@ export class StewardRuntime {
 		unregisterRuntimeInstance(this.instanceId);
 		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
+		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
+		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps. It must run BEFORE the parking below: a failed book write
+		// re-enters the item into the batchers, and parking afterwards is the only chance to keep its original text instead of a generic recovery notice.
+		this.delivery.preserveWaitBarriers();
 		// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
 		// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
 		// at the next startup.
@@ -867,10 +872,9 @@ export class StewardRuntime {
 		} catch {
 			this.delivery.persistLeftoverMemberBuffers();
 		}
+		// A failed buffer write restores the entries into the replay queue, which the quit branch drops: park identical copies for the next startup.
+		if (this.replayedBoss.length > 0) this.delivery.persistBossCopies(this.replayedBoss);
 		this.delivery.persistLeftoverMemberBuffers();
-		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
-		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps.
-		this.delivery.preserveWaitBarriers();
 		this.tracker.flushActiveDurations();
 		this.stopped = true;
 		this.closing = true;
@@ -2591,6 +2595,11 @@ export class StewardRuntime {
 
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void {
 		this.restoreBossBuffer(items);
+	}
+
+	/** Read-only view of the replay queue (replay dedupe must see copies that already sit there). */
+	peekReplayedBoss(): readonly QueuedFollowUp[] {
+		return this.replayedBoss;
 	}
 
 	/** /** One replay delivery after the session is rebuilt: the same semantics as a regular flush (merge, backfill on failure, clear on success). */

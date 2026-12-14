@@ -444,6 +444,8 @@ export interface RuntimeHost {
 	deliverBossDirect(text: string, urgent: boolean): boolean;
 	/** /** Take the replay queue (so `flushFollowUps` can merge deliveries); on failure, put the entries back in original order with `restoreReplayedBoss`. */
 	takeReplayedBoss(): QueuedFollowUp[];
+	/** Read-only view of the replay queue: replay dedupe must also see a copy that already sits there. */
+	peekReplayedBoss(): readonly QueuedFollowUp[];
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
 	/** /** Acknowledge buffer entries already delivered to Boss, and atomically remove the matching records from the persisted `boss-buffer.json`. */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void;

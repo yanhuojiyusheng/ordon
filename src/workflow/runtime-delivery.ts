@@ -336,6 +336,7 @@ export class DeliveryController {
 		const holds = (item: QueuedFollowUp): boolean =>
 			(item.taskId === taskId && item.receiptVersion === version) ||
 			Boolean(item.receiptsDone?.some((done) => done.taskId === taskId && done.version === version));
+		if (owner === "boss" && this.host.peekReplayedBoss().some(holds)) return true;
 		return this.host.followUpBatcher.items(owner).some(holds) || this.host.steerBatcher.items(owner).some(holds);
 	}
 
@@ -405,6 +406,20 @@ export class DeliveryController {
 			for (const item of this.host.steerBatcher.take(owner)) deferred.push({ owner, item });
 			for (const item of this.host.followUpBatcher.take(owner)) deferred.push({ owner, item });
 		}
+		this.parkDeferred(deferred, "leftover member messages");
+	}
+
+	/**
+	 * Boss copies whose durable buffer write failed keep no restart channel of their own on the quit branch (the replay queue is dropped there), so an
+	 * identical copy is parked here and routed once through `deliverSuperiorFollowUp("boss", …)` at the next startup. Only called when the buffer file
+	 * write really failed, otherwise the file itself already owns them and parking would announce the same notice twice.
+	 */
+	persistBossCopies(items: readonly QueuedFollowUp[]): void {
+		if (items.length === 0) return;
+		this.parkDeferred(items.map((item) => ({ owner: "boss", item })), "boss copies whose buffer write failed");
+	}
+
+	private parkDeferred(deferred: readonly { owner: string; item: QueuedFollowUp }[], what: string): void {
 		if (deferred.length === 0) return;
 		try {
 			const parsed = existsSync(this.deferredFollowUpsFile())
@@ -417,7 +432,7 @@ export class DeliveryController {
 			);
 			writeJsonAtomic(this.deferredFollowUpsFile(), { version: 1, entries: [...previous, ...deferred], updatedAt: Date.now() });
 		} catch (error) {
-			this.host.onWarning(`failed to park leftover member messages while stopping: ${(error as Error).message}`);
+			this.host.onWarning(`failed to park ${what} while stopping: ${(error as Error).message}`);
 		}
 	}
 
@@ -516,6 +531,12 @@ export class DeliveryController {
 	}
 
 	deliverBossDirect(text: string, urgent: boolean, meta: ReceiptMeta = {}): boolean {
+		// Boss-side replay dedupe: the member path checks `hasBufferedReceipt` before parking, the boss branches used to skip it, so a same task+version
+		// replay enqueued a second identical copy (the real text appeared twice in one flushed message). The first copy still owns the marker, so the
+		// replay is folded into it and only that flush settles it.
+		if (meta.taskId && meta.receiptVersion !== undefined && this.hasBufferedReceipt("boss", meta.taskId, meta.receiptVersion)) {
+			return true;
+		}
 		// The versioned markers travel with the item: parking it in an in-memory batcher settles nothing, the `flushFollowUps` that really delivers it does.
 		const item: QueuedFollowUp = {
 			text,
@@ -603,7 +624,12 @@ export class DeliveryController {
 
 	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void {
 		if (owner === "boss") {
-			this.deliverBossDirect(item.text, false);
+			// The boss copy carries the same versioned markers: dropping them here would announce the notice and leave the marker pending forever.
+			this.deliverBossDirect(item.text, false, {
+				...(item.taskId ? { taskId: item.taskId } : {}),
+				...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+				...(item.receiptsDone?.length ? { receiptsDone: item.receiptsDone } : {}),
+			});
 			return;
 		}
 		const recipient = this.host.reload().members[owner];
