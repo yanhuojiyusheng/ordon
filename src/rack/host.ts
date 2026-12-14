@@ -416,6 +416,11 @@ export function rackSpawnEnv(
 		PI_CODEMODE_MAX_WORKERS: String(workers),
 		// Prevent the rack child from recursively loading pi-steward itself when it loads user global extensions.
 		PI_STEWARD_IN_RACK: "1",
+		// Headless rack children have no TTY: disable interactive git editors and credential prompts so commands like
+		// `git rebase --continue` never launch vim/nano and hang until the idle timeout (command-local env prefixes still override).
+		GIT_EDITOR: "true",
+		GIT_SEQUENCE_EDITOR: "true",
+		GIT_TERMINAL_PROMPT: "0",
 		// Forward the host `pi` process's SDK entry so member racks stay version-aligned with Boss.
 		...(hostSdk ? { PI_STEWARD_HOST_SDK: hostSdk } : {}),
 		// Fallback for Node 24+ native fetch when HTTP(S)_PROXY is set (complementing Pi's configureHttpDispatcher in rack.ts).

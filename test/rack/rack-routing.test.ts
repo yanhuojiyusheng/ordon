@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { type SpawnSyncOptionsWithStringEncoding, spawnSync } from "node:child_process";
+import { execFileSync, type SpawnSyncOptionsWithStringEncoding, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1901,6 +1901,35 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 		expect(proxiedEnv.NO_PROXY?.split(",")).toContain("127.0.0.1");
 		expect(proxiedEnv.no_proxy?.split(",")).toContain("127.0.0.1");
 		expect(rackSpawnEnv(4, { https_proxy: "http://127.0.0.1:10810", NODE_USE_ENV_PROXY: "0" }, symlinkBin).NODE_USE_ENV_PROXY).toBe("0");
+
+		// Headless rack children always get non-interactive git defaults even when the host shell exported an interactive editor.
+		const gitEnv = rackSpawnEnv(4, { GIT_EDITOR: "vim", GIT_SEQUENCE_EDITOR: "vim", GIT_TERMINAL_PROMPT: "1" }, symlinkBin);
+		expect(gitEnv.GIT_EDITOR).toBe("true");
+		expect(gitEnv.GIT_SEQUENCE_EDITOR).toBe("true");
+		expect(gitEnv.GIT_TERMINAL_PROMPT).toBe("0");
+		const rebaseRepo = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-git-editor-")));
+		execFileSync("git", ["init", "-q"], { cwd: rebaseRepo });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: rebaseRepo });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: rebaseRepo });
+		// Configure a deliberately blocking core.editor to prove rackSpawnEnv prevents git rebase --continue from invoking it.
+		execFileSync("git", ["config", "core.editor", "exit 42"], { cwd: rebaseRepo });
+		writeFileSync(join(rebaseRepo, "f.txt"), "base\n", "utf8");
+		execFileSync("git", ["add", "f.txt"], { cwd: rebaseRepo });
+		execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: rebaseRepo });
+		const baseBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: rebaseRepo, encoding: "utf8" }).trim();
+		execFileSync("git", ["checkout", "-q", "-b", "feat"], { cwd: rebaseRepo });
+		writeFileSync(join(rebaseRepo, "f.txt"), "feat\n", "utf8");
+		execFileSync("git", ["commit", "-q", "-am", "feat change"], { cwd: rebaseRepo });
+		execFileSync("git", ["checkout", "-q", baseBranch], { cwd: rebaseRepo });
+		writeFileSync(join(rebaseRepo, "f.txt"), "main\n", "utf8");
+		execFileSync("git", ["commit", "-q", "-am", "main change"], { cwd: rebaseRepo });
+		execFileSync("git", ["checkout", "-q", "feat"], { cwd: rebaseRepo });
+		const conflict = spawnSync("git", ["rebase", baseBranch], { cwd: rebaseRepo, env: { ...process.env, ...gitEnv }, encoding: "utf8" });
+		expect(conflict.status).not.toBe(0);
+		writeFileSync(join(rebaseRepo, "f.txt"), "resolved\n", "utf8");
+		execFileSync("git", ["add", "f.txt"], { cwd: rebaseRepo });
+		const continued = spawnSync("git", ["rebase", "--continue"], { cwd: rebaseRepo, env: { ...process.env, ...gitEnv }, encoding: "utf8" });
+		expect(continued.status, `git rebase --continue should succeed without invoking core.editor: ${continued.stderr}`).toBe(0);
 
 		const unrelatedScript = join(dir, "other.js");
 		writeFileSync(unrelatedScript, "// unrelated\n", "utf8");

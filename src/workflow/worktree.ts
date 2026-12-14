@@ -185,7 +185,7 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			// Merge/commit may write the index: do not let the editor or env vars like GIT_DIR drag it off course.
-			env: { ...process.env, GIT_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
+			env: { ...process.env, GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {
