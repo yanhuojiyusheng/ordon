@@ -535,7 +535,10 @@ export class DeliveryController {
 		// replay enqueued a second identical copy (the real text appeared twice in one flushed message). The first copy still owns the marker, so the
 		// replay is folded into it and only that flush settles it.
 		if (meta.taskId && meta.receiptVersion !== undefined && this.hasBufferedReceipt("boss", meta.taskId, meta.receiptVersion)) {
-			return true;
+			// Folded into a copy that has not left this process yet (an in-memory batcher, the replay queue, or a sink still in flight): returning `true` here
+			// let the caller clear the marker early, so a crash before that copy's flush lost the notice for good. Nothing was delivered now → `false`; the copy
+			// that finally goes out settles the marker at its own sink.
+			return false;
 		}
 		// The versioned markers travel with the item: parking it in an in-memory batcher settles nothing, the `flushFollowUps` that really delivers it does.
 		const item: QueuedFollowUp = {
@@ -722,9 +725,15 @@ export class DeliveryController {
 		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number } = {},
 	): boolean {
 		const barriers = this.host.waitBarriers;
+		// The marker must travel on every route: handing the text to a bare `deliverBossDirect` dropped taskId/receiptVersion, so a same-version replay after this
+		// notice had been parked looked unknown and enqueued a second identical copy (exactly the real-RPC path the barrier-batched tests missed).
+		const meta: ReceiptMeta = {
+			...(opts.taskId ? { taskId: opts.taskId } : {}),
+			...(opts.receiptVersion !== undefined ? { receiptVersion: opts.receiptVersion } : {}),
+		};
 		// No barrier, or neither urgent nor settling (e.g. rejected items that cannot be classed into this batch keep the old path) → keep existing delivery semantics.
 		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
-			return this.deliverBossDirect(text, urgent);
+			return this.deliverBossDirect(text, urgent, meta);
 		}
 		const receipt: BufferedReceipt & { urgent?: boolean } = { from: "steward", text, urgent };
 		if (opts.taskId) receipt.taskId = opts.taskId;
@@ -733,13 +742,17 @@ export class DeliveryController {
 		if (opts.receiptVersion !== undefined) receipt.receiptVersion = opts.receiptVersion;
 		const outcome = barriers.intercept("boss", receipt);
 		if (outcome.action === "flush") {
-			const delivered = this.deliverBossDirect(outcome.text, outcome.urgent);
+			const done = this.barrierReceiptsDone(outcome.collected);
+			const delivered = this.deliverBossDirect(outcome.text, outcome.urgent, {
+				...meta,
+				...(done.length ? { receiptsDone: done } : {}),
+			});
 			// One real routing settles every receipt merged into this batch; a refused/parked delivery keeps them for recovery.
-			if (delivered) this.markReceiptsDoneFor([{ text: outcome.text, receiptsDone: this.barrierReceiptsDone(outcome.collected) }]);
+			if (delivered) this.markReceiptsDoneFor([{ text: outcome.text, receiptsDone: done }]);
 			return delivered;
 		}
 		if (outcome.action === "buffered") return false;
-		return this.deliverBossDirect(text, urgent);
+		return this.deliverBossDirect(text, urgent, meta);
 	}
 
 	/**
@@ -1051,11 +1064,15 @@ export class DeliveryController {
 		if (intercepted.action === "buffered") return "delivered";
 		const payload = intercepted.action === "flush" ? intercepted.text : text;
 		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
+		// A flushed batch carries every collected receipt's marker: delivering it without `receiptsDone` left the other tasks' markers pending, so the next boot
+		// re-announced submissions that had already gone out in this very batch.
+		const flushedDone = intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
+		const routedMeta: ReceiptMeta = { ...meta, ...(flushedDone.length ? { receiptsDone: flushedDone } : {}) };
 		if (route === "boss") {
-			this.deliverBossDirect(payload, isUrgent, meta);
+			this.deliverBossDirect(payload, isUrgent, routedMeta);
 			return "delivered";
 		}
-		return this.deliverMemberDirect(route, payload, { ...meta, urgent: isUrgent });
+		return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent });
 	}
 
 	deliverMemberDirect(

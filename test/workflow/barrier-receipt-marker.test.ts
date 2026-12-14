@@ -874,3 +874,34 @@ it("orderly stop: a boss copy whose buffer write failed is parked and re-announc
 		f.dispose();
 	}
 });
+
+it("a flushed barrier batch settles every marker it carried, not just the receipt that triggered the flush", () => {
+	// `routeReceipt`'s flush branch passed only its own `meta`: the collected receipts of the other tasks in the same batch kept their "not routed" marker, so the
+	// next boot recovered and re-announced submissions that had already gone out inside that batch.
+	const f = harness("flush-markers");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-fm-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-fm-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-fm-1");
+		const rpc = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery;
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			barriers(rt).arm("boss", [a, b]);
+			rt.setBossState("running");
+			rpc.deliverReceipt("boss", "[deliver v1 from Alex] A is done", { taskId: a, receiptVersion: 1, from: "Alex" });
+			expect(pendingMarker(f.paths, a), "the collected copy is not routed yet").toBe(true);
+			// The second receipt completes the batch: both texts leave in one message, so both markers settle here.
+			rt.setBossState("idle");
+			rpc.deliverReceipt("boss", "[deliver v1 from Blake] B is done", { taskId: b, receiptVersion: 1, from: "Blake" });
+			expect(f.bossMsgs.length, `one flushed message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.includes("A is done") && f.bossMsgs[0]!.includes("B is done"), "the batch carries both bodies").toBe(true);
+			expect(pendingMarker(f.paths, a), "the collected receipt's marker settles with the flush").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the triggering receipt's marker settles too").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
