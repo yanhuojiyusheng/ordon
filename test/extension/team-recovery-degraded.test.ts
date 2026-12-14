@@ -234,4 +234,68 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("cold session_start and bare 'continue' degrade cleanly on a corrupt tasks.json instead of throwing out of hooks", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-corrupt-ledger-"));
+		const paths = validTeam(dir, "default");
+		writeFileSync(paths.tasks, "{ corrupt ledger json", "utf8");
+
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const pi = {
+			on: (event: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => {
+				handlers.set(event, fn);
+			},
+			registerCommand: () => {},
+			registerTool: () => {},
+			registerShortcut: () => {},
+			registerFlag: () => {},
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+			sendMessage: () => {},
+			sendUserMessage: () => {},
+		};
+		stewardExtension(pi as never);
+
+		const notifications: Array<{ text: string; level?: string }> = [];
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			mode: "tui",
+			isIdle: () => true,
+			sessionManager: { getSessionFile: () => join(dir, "boss.jsonl"), getSessionId: () => "sess-corrupt-ledger", getBranch: () => [] },
+			ui: {
+				theme: { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+				notify: (text: string, level?: string) => notifications.push({ text, level }),
+				getEditorComponent: () => undefined,
+				setEditorComponent: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setStatus: () => {},
+				setHeader: () => {},
+				setWorkingMessage: () => {},
+				custom: async () => undefined,
+			},
+		};
+
+		try {
+			// 1) Cold session_start without a runtime must not throw when tasks.json is corrupt; it warns and degrades cleanly.
+			await expect(handlers.get("session_start")!({ reason: "startup" }, ctx)).resolves.toBeUndefined();
+			expect(
+				notifications.some((n) => n.level === "warning" && /Task ledger unreadable|任务账本不可读/.test(n.text)),
+				`session_start must emit a degraded ledger warning: ${JSON.stringify(notifications)}`,
+			).toBe(true);
+
+			// 2) Bare "continue" input without a runtime must also degrade cleanly without throwing.
+			notifications.length = 0;
+			await expect(handlers.get("input")!({ source: "interactive", text: "continue" }, ctx)).resolves.toBeUndefined();
+			expect(
+				notifications.some((n) => n.level === "warning" && /Task ledger unreadable|任务账本不可读/.test(n.text)),
+				`continue input must emit a degraded ledger warning: ${JSON.stringify(notifications)}`,
+			).toBe(true);
+		} finally {
+			await handlers.get("session_shutdown")?.({}, ctx).catch(() => {});
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

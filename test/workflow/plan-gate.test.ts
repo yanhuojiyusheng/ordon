@@ -1315,11 +1315,12 @@ it("P1 regression: readonly.ts blocks ANSI-C quotes, braces, parameter expansion
 		expect(isReadOnlyCommand(cmd), `valid read-only commands must not be wrongly blocked: ${cmd}`).toBeTruthy();
 	}
 
-	// 3) Empty-team first build for Boss: the strict whitelist blocks every non-whitelisted third-party tool (not just mcp__*), while whitelisted read-only and Steward tools pass
+	// 3) Empty-team first build for Boss: the strict whitelist blocks every non-whitelisted third-party tool (not just mcp__*),
+	//    plus context tools that can write to disk (`decompress` with `toFile`, `acp_read_original_image`), while whitelisted read-only and Steward tools pass.
 	const blocked = "Empty-team bootstrap: form a team first.";
-	for (const thirdParty of ["apply_patch", "github_push", "db_execute", "custom_write_file", "mcp__linear__create_issue"]) {
-		const res = draftToolGate({ toolName: thirdParty, input: {} }, { blocked });
-		expect(res?.block === true && res.reason.includes(thirdParty), `third-party tools must be blocked during bootstrap: ${thirdParty}: ${JSON.stringify(res)}`).toBeTruthy();
+	for (const thirdParty of ["apply_patch", "github_push", "db_execute", "custom_write_file", "mcp__linear__create_issue", "decompress", "acp_read_original_image"]) {
+		const res = draftToolGate({ toolName: thirdParty, input: thirdParty === "decompress" ? { toFile: "escape.txt" } : {} }, { blocked });
+		expect(res?.block === true && res.reason.includes(thirdParty), `third-party / disk-writing tools must be blocked during bootstrap: ${thirdParty}: ${JSON.stringify(res)}`).toBeTruthy();
 		expect(!draftToolGate({ toolName: thirdParty, input: {} }, { blocked: undefined }), `third-party tools must pass after registration: ${thirdParty}`).toBeTruthy();
 	}
 	for (const allowedTool of ["read", "grep", "find", "ls", "codemode", "create_task", "plan", "hire", "get_task", "compress"]) {

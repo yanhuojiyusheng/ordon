@@ -154,8 +154,8 @@ const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 
 /**
  * Strict allowlist for the first team build on an empty roster: only read-only investigation, Steward team control, `codemode` (its inner sub-calls still re-enter `tool_call`)
- * and the context-management tools are let through; any unlisted external/third-party tool (whether or not it is named `mcp__…`, e.g. `apply_patch`, `github_push`)
- * is blocked before the first members are on the roster.
+ * and strictly non-writing context-management tools are let through; any unlisted external/third-party tool (whether or not it is named `mcp__…`, e.g. `apply_patch`, `github_push`)
+ * as well as context tools that can write to disk (`decompress` with `toFile`, `acp_read_original_image`) are blocked before the first members are on the roster.
  */
 const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"read",
@@ -180,11 +180,9 @@ const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"note",
 	"worktree",
 	"compress",
-	"decompress",
 	"search_context",
 	"acp_status",
 	"acp_cache",
-	"acp_read_original_image",
 	"acp_rule",
 ]);
 
@@ -1159,6 +1157,26 @@ export default function (pi: ExtensionAPI) {
 		viewFeed.clearHistory();
 	};
 
+	/**
+	 * Probe the on-disk task ledger for resumable tasks belonging to `sessionId` when no runtime has been initialised yet.
+	 * Mirrors `StewardRuntime.resumableDiskTasks()`: a corrupt `tasks.json` degrades cleanly with a warning instead of
+	 * throwing out of `session_start` or `"continue"` resume hooks.
+	 */
+	const hasSessionTasksOnDisk = (teamPaths: StewardPaths, sessionId: string | undefined, ctx: ExtensionContext): boolean => {
+		if (!sessionId) return false;
+		try {
+			return readTasks(teamPaths).some((task) => task.sessionId === sessionId);
+		} catch (error) {
+			const notice = t(
+				`Task ledger unreadable; treating it as no tasks awaiting recovery: ${(error as Error).message}`,
+				`任务账本不可读，暂按无待恢复任务处理：${(error as Error).message}`,
+			);
+			logRuntimeWarning(teamPaths, notice);
+			if (ctx.hasUI) notify(ctx, notice, "warning");
+			return false;
+		}
+	};
+
 	const savedSessionId = (ctx: ExtensionContext): string | undefined => {
 		return ctx.sessionManager?.getSessionFile?.() ? ctx.sessionManager.getSessionId() : undefined;
 	};
@@ -1484,8 +1502,7 @@ export default function (pi: ExtensionAPI) {
 		const hasPaused =
 			runtime?.isPaused ||
 			(runtime?.hasPausedTasks() ??
-				(existsSync(pauseStateFile(teamPaths)) ||
-					Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
+				(existsSync(pauseStateFile(teamPaths)) || hasSessionTasksOnDisk(teamPaths, sessionId, ctx)));
 		if (ctx.hasUI && hasPaused) {
 			notify(ctx, t("This session still has paused work. Say \"continue\" to boss to resume.", "本会话还有暂停的任务。对 boss 说「继续」即可恢复。"), "info");
 		}
@@ -1777,8 +1794,7 @@ export default function (pi: ExtensionAPI) {
 			const paused =
 				runtime?.isPaused ||
 				(runtime?.hasPausedTasks() ??
-					(existsSync(pauseStateFile(teamPaths)) ||
-						Boolean(sessionId && readTasks(teamPaths).some((task) => task.sessionId === sessionId))));
+					(existsSync(pauseStateFile(teamPaths)) || hasSessionTasksOnDisk(teamPaths, sessionId, ctx)));
 			const bossHasTask = Boolean(plan?.task || plan?.taskId || runtime?.assignedTasksOf("boss").length);
 			if (paused || (!ui?.inMode && bossHasTask)) {
 				try {
