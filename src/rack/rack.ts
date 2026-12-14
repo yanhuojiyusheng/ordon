@@ -33,6 +33,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
+import { createBoundedClose } from "./bounded-close.ts";
 
 // Take over `process.stdout.write` before any user-level global extension loads:
 // the private `writeProtocolLine` owns the JSONL protocol channel exclusively, and every other third-party extension's `console.log` / `stdout.write`
@@ -2410,15 +2411,89 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 	}
 }
 
+/**
+ * Hard cap on one stdin frame. A truncation escape hatch is no substitute: a peer that never sends the newline used to grow this buffer without bound
+ * (an 8 MiB no-newline frame held >1 MiB and raised no warning), so the reader refuses the direction instead of waiting forever. Every real frame is a
+ * JSON command (the largest carrying an 8,000-char deliverable body), so 1 MiB is already far above legitimate traffic.
+ */
+const STDIN_FRAME_MAX_CHARS = 1_000_000;
+/** Set once a frame exceeded the cap: the input direction is dead, so no further chunk may grow the buffer or be parsed. */
+let inputRejected = false;
+/**
+ * Resolve once everything queued on stdout so far reached the OS pipe: `process.exit` would otherwise drop the fatal frame still
+ * buffered. An empty write does not queue behind pending bytes, so this waits for `drain` instead; a pipe nobody reads never drains,
+ * and the shutdown deadline — not this function — is what bounds that case.
+ */
+function flushStdout(): Promise<void> {
+	return new Promise((resolve) => {
+		const out = process.stdout;
+		if (!out.writableLength) {
+			resolve();
+			return;
+		}
+		const done = (): void => {
+			out.off("drain", done);
+			resolve();
+		};
+		out.on("drain", done);
+	});
+}
+
+/**
+ * Refuse the input direction with an explicit, bounded error: tell the host why, flush that frame, then close this direction and end
+ * the process non-zero. Shutdown goes through the same deadline as SIGTERM, so a session stuck in a provider call or a long tool
+ * cannot keep this process (and its checkout shared lock) alive: the fatal frame is already off the queue by then.
+ */
+function rejectInput(reason: string, refusedAfterChars: number): void {
+	if (inputRejected) return;
+	inputRejected = true;
+	buffer = "";
+	// The host must hear the real cause, not a later `disconnected`: send it before any teardown starts.
+	// Report how much of the frame had arrived: the count proves the buffer never passed the cap, and it tells an operator how big the peer's frame was.
+	send({ type: "fatal", error: `${reason} (refused after ${refusedAfterChars} chars)` });
+	cancelPendingHostRpcs(undefined, reason);
+	appendCrashLog({
+		source: "rack-protocol-overflow",
+		cwd: process.cwd(),
+		members: [...sessions.keys()],
+		summary: reason,
+	});
+	// `inputClosed` makes every later `send()` refuse instead of claiming a reply that no longer leaves; the output pipe stays open for the fatal frame above.
+	inputClosed = true;
+	process.stdin.pause();
+	process.stdin.destroy();
+	// The bounded shutdown owns the sequence, so the deadline also covers the flush: a host that stopped reading this output pipe
+	// must not pin the process while `flushStdout` waits for a callback that will never come.
+	shutdown(1);
+}
+
 /** Split stdin by line; only complete lines are handled and the trailing fragment waits for the next chunk. */
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
+	if (inputRejected) return;
+	// The cap bounds ONE frame, never the bytes of a chunk: a chunk may legally carry a near-cap frame followed by more frames, and
+	// summing them used to refuse perfectly valid traffic. A chunk with no newline extends only the frame in progress, so that is the
+	// single case where the aggregate *is* one frame, and it is rejected before being appended.
+	if (!chunk.includes("\n") && buffer.length + chunk.length > STDIN_FRAME_MAX_CHARS) {
+		rejectInput(
+			`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars without a newline; refusing further input`,
+			buffer.length + chunk.length,
+		);
+		return;
+	}
 	buffer += chunk;
 	let index = buffer.indexOf("\n");
 	while (index >= 0) {
-		const line = buffer.slice(0, index).trim();
+		const raw = buffer.slice(0, index);
 		buffer = buffer.slice(index + 1);
+		// Judge the RAW frame before trimming: whitespace is bytes too, so padding a short command with spaces must not buy an
+		// over-cap frame a free pass. The chunk it happened to arrive in never decides this, only the frame itself.
+		if (raw.length > STDIN_FRAME_MAX_CHARS) {
+			rejectInput(`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars; refusing further input`, raw.length);
+			return;
+		}
+		const line = raw.trim();
 		if (line) {
 			let cmd: Record<string, unknown>;
 			try {
@@ -2431,6 +2506,13 @@ process.stdin.on("data", (chunk) => {
 			void handle(cmd);
 		}
 		index = buffer.indexOf("\n");
+	}
+	// The leftover is the frame in progress: bound it here too, so a huge tail behind a legal line cannot accumulate either.
+	if (buffer.length > STDIN_FRAME_MAX_CHARS) {
+		rejectInput(
+			`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars without a newline; refusing further input`,
+			buffer.length,
+		);
 	}
 });
 
@@ -2459,29 +2541,26 @@ process.on("unhandledRejection", (reason) => {
 });
 
 /**
- * SIGTERM entry: reuse `closeSessions` so every session and the worktree checkout shared lock are released, then exit.
+ * Shutdown entry shared by SIGTERM, a closed input pipe, and protocol overflow: release every session and the worktree checkout
+ * shared lock, then exit, all within the bounded deadline so a stuck close cannot keep the process (and its lock) alive.
  *
- * Idempotent: a repeated SIGTERM, or a SIGTERM racing the foreground `shutdown` frame, only joins the same memoized close
- * and never exits twice. The deadline is a fallback only, so a session stuck inside a provider call cannot keep the process
- * (and its checkout shared lock) alive forever; the normal path exits 0 with a clean code before the timeout fires.
+ * Idempotent: a repeated SIGTERM, or a SIGTERM racing the foreground `shutdown` frame, only joins the same memoized close and
+ * never exits twice.
  */
-const SIGTERM_CLOSE_DEADLINE_MS = 5_000;
-let terminating = false;
-function terminateOnSigterm(): void {
-	if (terminating) return;
-	terminating = true;
-	const deadline = setTimeout(() => process.exit(1), SIGTERM_CLOSE_DEADLINE_MS);
-	deadline.unref();
-	closeSessions().then(
-		() => process.exit(0),
-		() => process.exit(1),
-	);
-}
+const shutdown = createBoundedClose({
+	// Flush queued output first (a fatal frame must reach the pipe before exit), then release sessions; the deadline covers both
+	// steps, so a stdout pipe nobody reads cannot hold the process.
+	close: async () => {
+		await flushStdout();
+		await closeSessions();
+	},
+	exit: (code) => process.exit(code),
+});
 
-process.on("SIGTERM", terminateOnSigterm);
+process.on("SIGTERM", () => shutdown(0));
 
 process.stdin.on("end", () => {
 	inputClosed = true;
 	cancelPendingHostRpcs(undefined, "The foreground input pipe is closed.");
-	void closeSessions().then(() => process.exit(0), () => process.exit(1));
+	shutdown(0);
 });
