@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 
@@ -38,6 +39,12 @@ const parameters = Type.Object({
 			description: "[optional] Updated acceptance command or criterion (empty string clears, omit to keep)",
 		}),
 	),
+	overrideManager: Type.Optional(
+		Type.Boolean({
+			description:
+				"[optional] Emergency bypass switch: by default you may not amend a task owned by a department with a sitting manager; set true explicitly only when the manager is unreachable or for urgent damage control",
+		}),
+	),
 });
 
 type UpdateTaskDetails =
@@ -53,12 +60,28 @@ export function createUpdateTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Locally amend the task contract of an unclosed task per new user requirements or progress (supports boss's own root task, or active / queued / pending_review tasks assigned to subordinates). The contract is written to the task ledger first; syncing the latest [TASKS] state block is best-effort, and get_task can still read it on the next turn/reconnect while delivery is unconfirmed. For pending_review rework only observe briefly: until delivery is confirmed, treat the ledger as authoritative and do not re-trigger rework. Pass only the fields to change; unpassed fields stay as they are.",
+			"Locally amend the task contract of an unclosed task per new user requirements or progress (supports boss's own root task, or active / queued / pending_review tasks assigned to subordinates). The contract is written to the task ledger first; syncing the latest [TASKS] state block is best-effort, and get_task can still read it on the next turn/reconnect while delivery is unconfirmed. For pending_review rework only observe briefly: until delivery is confirmed, treat the ledger as authoritative and do not re-trigger rework. Pass only the fields to change; unpassed fields stay as they are. When the task belongs to a branch with a sitting manager, the direct-command gate blocks by default; pass overrideManager: true only for an emergency.",
 		promptSnippet: "Locally amend the contract fields of your own root task or a direct unclosed task.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
+			const team = typeof runtime.reload === "function" ? runtime.reload() : runtime.team;
+			if (team) {
+				// The task owner lives in the ledger, not in the tool parameters: resolve it before mutating so the same direct-command gate as
+				// create_task/talk also covers a skipped-level contract edit (the runtime's own authorize() only checks the assigner).
+				const target = runtime.assignedTasks.get(params.taskId.trim())?.target;
+				const crossLevelBlocked = target
+					? checkBossDirectCommandGate(team, target, "update_task", params.overrideManager)
+					: undefined;
+				if (crossLevelBlocked) {
+					return {
+						content: [{ type: "text", text: crossLevelBlocked }],
+						details: { ok: false, status: "blocked" },
+						isError: true,
+					};
+				}
+			}
 			const result = await runtime.updateTask("boss", params.taskId, {
 				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),

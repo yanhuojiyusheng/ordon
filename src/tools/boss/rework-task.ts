@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.js";
+import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { TaskLifecycleState } from "../../workflow/inject.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
@@ -13,6 +14,12 @@ const parameters = Type.Object({
 		minLength: 1,
 		description: `[required] Incremental change requirements for this round, or the specific gaps that failed acceptance (≤ ${REWORK_MAX_CHARS} chars; state the problem points, file:line, and regression criteria; no full raw logs)`,
 	}),
+	overrideManager: Type.Optional(
+		Type.Boolean({
+			description:
+				"[optional] Emergency bypass switch: by default you may not send back a task owned by a department with a sitting manager; set true explicitly only when the manager is unreachable or for urgent damage control",
+		}),
+	),
 });
 
 type ReworkTaskDetails =
@@ -28,7 +35,7 @@ export function createReworkTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			`Explicitly send a specific task back for rework: reactivate the pending-review task, persist the latest rework requirements into the recipient's [TASKS], re-attach the original isolated worktree, and queue it for execution (≤ ${REWORK_MAX_CHARS} chars). If the member is idle it is reactivated to active immediately; if that member already has a running turn, it is first left queued and only executes after its turn comes and it switches back to the original worktree. Use only for acceptance-driven rework; to merely ask for a fact or send a one-line reminder (without rerunning the task), use talk; if the requirement contract itself changes, use update_task.`,
+			`Explicitly send a specific task back for rework: reactivate the pending-review task, persist the latest rework requirements into the recipient's [TASKS], re-attach the original isolated worktree, and queue it for execution (≤ ${REWORK_MAX_CHARS} chars). If the member is idle it is reactivated to active immediately; if that member already has a running turn, it is first left queued and only executes after its turn comes and it switches back to the original worktree. Use only for acceptance-driven rework; to merely ask for a fact or send a one-line reminder (without rerunning the task), use talk; if the requirement contract itself changes, use update_task. When the task belongs to a branch with a sitting manager, the direct-command gate blocks by default; pass overrideManager: true only for an emergency.`,
 		promptSnippet: `Send the given taskId back for rework and re-attach its original worktree (≤ ${REWORK_MAX_CHARS} chars, persisted into the recipient's [TASKS]).`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
@@ -56,6 +63,21 @@ export function createReworkTaskTool(
 					details: { ok: false, status: "blocked" },
 					isError: true,
 				};
+			}
+			const team = typeof runtime.reload === "function" ? runtime.reload() : runtime.team;
+			if (team) {
+				// Same gate as create_task/talk: the task owner, not the caller, decides whether this is a skipped-level intervention.
+				const target = runtime.assignedTasks.get(params.taskId.trim())?.target;
+				const crossLevelBlocked = target
+					? checkBossDirectCommandGate(team, target, "rework_task", params.overrideManager)
+					: undefined;
+				if (crossLevelBlocked) {
+					return {
+						content: [{ type: "text", text: crossLevelBlocked }],
+						details: { ok: false, status: "blocked" },
+						isError: true,
+					};
+				}
 			}
 			try {
 				const result = await runtime.reworkTask("boss", params.taskId, checked.text, signal);

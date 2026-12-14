@@ -404,7 +404,7 @@ export function authorize(team: Team, request: Request): Verdict {
 }
 
 /**
- * Direct-command gate for the Boss model tool layer (`boss/create-task.ts`, `boss/talk.ts`):
+ * Direct-command gate for the Boss model tool layer (`boss/create-task.ts`, `boss/talk.ts`, `boss/update-task.ts`, `boss/rework-task.ts`):
  * - `note` (`boss/note.ts`) is deliberately NOT wired to this gate: a silent non-waking handover hint assigns no work and
  *   wakes no member, so it is exempt from this gate and from `authorize()` (boss-only tool; the member-side
  *   `member/note.ts` keeps its own `authorize()` scope);
@@ -415,7 +415,7 @@ export function authorize(team: Team, request: Request): Verdict {
 export function checkBossDirectCommandGate(
 	team: Team,
 	targetRaw: string,
-	action: "create_task" | "talk",
+	action: "create_task" | "talk" | "update_task" | "rework_task",
 	overrideManager?: boolean,
 ): string | undefined {
 	if (overrideManager === true) return undefined;
@@ -438,11 +438,21 @@ export function checkBossDirectCommandGate(
 	const responsible = ancestors.find((item) => Boolean(item.manager));
 	if (!responsible?.manager) return undefined;
 	const lead = responsible.manager;
+	const actionLabel =
+		action === "create_task"
+			? "assign work"
+			: action === "talk"
+				? "talk"
+				: action === "update_task"
+					? "amend the contract of a task owned by"
+					: "send back for rework a task owned by";
 	const actionHint =
 		action === "create_task"
 			? `assign the task to the manager ${lead.codename}(${lead.name}) of "${responsible.department}" and let them coordinate the breakdown`
-			: `contact the manager ${lead.codename}(${lead.name}) of "${responsible.department}" directly (check progress with get_task(); no need to wake subordinates)`;
-	return `Refused to skip levels (${action === "create_task" ? "assign work" : "talk"}): ${target.codename}(${target.name}) belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
+			: action === "talk"
+				? `contact the manager ${lead.codename}(${lead.name}) of "${responsible.department}" directly (check progress with get_task(); no need to wake subordinates)`
+				: `coordinate with the manager ${lead.codename}(${lead.name}) of "${responsible.department}" (check the task with get_task(); its contract and review belong to that branch)`;
+	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
 }
 
 /** Fix the department of a hire request (default = the initiator's department). */
