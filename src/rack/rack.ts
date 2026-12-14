@@ -152,7 +152,6 @@ import {
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
-import { rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import { isThinkingLevel } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
@@ -204,6 +203,7 @@ import {
 import { SessionTraceTracker } from "./trace-extract.ts";
 import {
 	checkWorktreeToolCall,
+	guardReadOnlyRoleBashCall,
 	guardReadOnlyTaskBashCall,
 	isIsolatedWorktreeDir,
 	managerNeedsReadOnlyBash,
@@ -595,28 +595,13 @@ function createRoleToolGateExtension(role: string) {
 }
 
 /**
- * Attach a kernel-level read-only bash sandbox for read-only member roles (reviewer) and for managers in a git repo who have not yet settled in the department worktree
- * (degrading when bwrap is unavailable or the setting disables it). Once the manager settles in the department worktree the session is rebuilt on the new directory and the sandbox lifts itself.
+ * Whether this member role requires read-only bash enforcement (`reviewer`, `explorer`, and `manager` in a git repo before
+ * entering the department worktree): prefers the kernel `bwrap` sandbox when enabled and available, and falls back to the
+ * static `isReadOnlyCommand` allowlist inside `createWorktreeGuardExtension` when `bwrap` is unavailable or disabled.
  */
 function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean, projectRoot?: string): boolean {
 	if (role === "reviewer" || role === "explorer") return true;
 	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock, projectRoot);
-}
-
-function createReadOnlySandboxExtension(name: string, cwd: string, enabled: boolean, projectRoot?: string) {
-	return (pi: ExtensionAPI): void => {
-		if (!enabled) return;
-		pi.on("tool_call", (event) => {
-			// Skip when `createWorktreeGuardExtension` already wrapped this command under a `readOnly: true` task, avoiding nested double-bwrap.
-			if (memberReadOnlyTasks.get(name) === true) return undefined;
-			rewriteReadOnlyBashToolCall(
-				event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
-				cwd,
-				{ enabled, projectRoot: projectRoot ?? cwd },
-			);
-			return undefined;
-		});
-	};
 }
 
 /**
@@ -662,6 +647,7 @@ function createWorktreeGuardExtension(
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
 		const taskWorktreeId = isolated ? worktreeTaskIdFromCwd(cwd) : undefined;
+		const readOnlyRole = needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot);
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
 			const readOnlyTask = memberReadOnlyTasks.get(name) === true;
@@ -678,6 +664,11 @@ function createWorktreeGuardExtension(
 				// Sandbox rewriting / whitelist checks work on the original command, and the isolation worktree's pnpm env vars must still be injected afterwards;
 				// the order must not be reversed: injecting the prefix first makes the degraded path treat the export itself as a non-whitelisted command and block it.
 				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox, repoRoot: projectRoot });
+			}
+			if (readOnlyRole && (record.toolName === "bash" || record.toolName === "powershell")) {
+				// Role-level read-only bash guard (reviewer, explorer, pre-worktree manager): runs BEFORE worktree env prefixing
+				// and falls back to `isReadOnlyCommand` whenever bwrap is unavailable or `readonlySandbox` is disabled.
+				return guardReadOnlyRoleBashCall(record, cwd, { role, isolated, enableReadonlySandbox, repoRoot: projectRoot });
 			}
 			rewriteWorktreeBashEnv(record, cwd, { isolated, ...(projectRoot ? { repoRoot: projectRoot } : {}) });
 			return undefined;
@@ -1503,9 +1494,6 @@ async function openMemberSession(
 		createMemberContextExtension(name, generation, cwd, projectRoot, role),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks),
-		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)
-			? [createReadOnlySandboxExtension(name, cwd, true, projectRoot)]
-			: []),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const loader = new DefaultResourceLoader({

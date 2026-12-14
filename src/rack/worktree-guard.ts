@@ -47,6 +47,14 @@ export const READONLY_TASK_BASH_BLOCK_REASON =
 	"This task is a read-only analysis ticket (readOnly: true); shell commands that write or modify repository files are blocked." +
 	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `.pi/steward/tmp/`; if repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
+export const READONLY_ROLE_BASH_BLOCK_REASON =
+	"Read-only member roles (`reviewer` / `explorer`) cannot run mutating shell commands when the kernel read-only sandbox is unavailable or disabled. " +
+	"Use read-only inspection commands (e.g. `git log`/`git diff`/`git status`/`rg`/`cat`/`ls`, `pnpm typecheck`/`lint`/`unit`) and report or deliver your findings.";
+
+export const MANAGER_ROOT_BASH_BLOCK_REASON =
+	"The department manager has not entered this department's main-branch isolated worktree yet, and the kernel read-only sandbox is unavailable or disabled, so mutating shell commands on the repository root are blocked. " +
+	"First call `worktree({ action: \"init\" })` to enter the department worktree, delegate edits to a `worker`, or use read-only inspection commands.";
+
 export const WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON =
 	"Inside an isolated worktree, mutating shell/git commands must not target the main repository root or another worktree (including department worktrees under `.pi/steward/.../departments/*/worktree`). " +
 	"Only read-only inspection (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) is allowed across worktrees; make all changes inside your own current worktree and let your superior merge via the `worktree` tool.";
@@ -2563,12 +2571,49 @@ export function guardReadOnlyTaskBashCall(
 		repoRoot?: string;
 	} = {},
 ): { block: true; reason: string } | undefined {
+	return guardReadOnlyBashWithFallback(record, cwd, READONLY_TASK_BASH_BLOCK_REASON, options);
+}
+
+/**
+ * Role-level read-only `bash`/`powershell` guard for `reviewer`, `explorer`, and pre-worktree `manager` sessions.
+ *
+ * Uses the same order as `guardReadOnlyTaskBashCall`:
+ * 1) try wrapping `bash` in the kernel `bwrap` read-only sandbox when enabled and available;
+ * 2) when `bwrap` is unavailable, `enableReadonlySandbox` is false, or the tool is `powershell`, fall back to the
+ *    static `isReadOnlyCommand` allowlist on the original command (blocking mutating commands instead of failing open);
+ * 3) inject worktree `pnpm` / `PATH` env prefixes afterwards so `export ...` never breaks `isReadOnlyCommand`.
+ */
+export function guardReadOnlyRoleBashCall(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	options: {
+		role: string;
+		isolated?: boolean;
+		enableReadonlySandbox?: boolean;
+		sandboxAvailable?: (dir: string) => boolean;
+		repoRoot?: string;
+	},
+): { block: true; reason: string } | undefined {
+	const blockReason = options.role === "manager" ? MANAGER_ROOT_BASH_BLOCK_REASON : READONLY_ROLE_BASH_BLOCK_REASON;
+	return guardReadOnlyBashWithFallback(record, cwd, blockReason, options);
+}
+
+function guardReadOnlyBashWithFallback(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	blockReason: string,
+	options: {
+		isolated?: boolean;
+		enableReadonlySandbox?: boolean;
+		sandboxAvailable?: (dir: string) => boolean;
+		repoRoot?: string;
+	} = {},
+): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const command = typeof args?.command === "string" ? args.command : "";
 	const projectRoot = options.repoRoot ?? resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? cwd;
-	// Shell commands in read-only tasks: prefer the Linux bwrap kernel-level read-only sandbox (allowing read-only python/node analysis
-	// and writable `.pi/steward/tmp/` scratch artifacts), falling back when bwrap is absent or the sandbox is disabled to a static read-only whitelist
-	// that blocks write commands and states clearly that this is a read-only task.
+	// Prefer the Linux bwrap kernel-level read-only sandbox when enabled and available; when bwrap is absent,
+	// disabled by config, or running under powershell, fall back to the static read-only command allowlist.
 	const sandboxed =
 		record.toolName === "bash" &&
 		rewriteReadOnlyBashToolCall(record, cwd, {
@@ -2577,7 +2622,7 @@ export function guardReadOnlyTaskBashCall(
 			projectRoot,
 		});
 	if (!sandboxed && command.trim() && !isReadOnlyCommand(command)) {
-		return { block: true, reason: READONLY_TASK_BASH_BLOCK_REASON };
+		return { block: true, reason: blockReason };
 	}
 	rewriteWorktreeBashEnv(record, cwd, {
 		...(options.isolated === undefined ? {} : { isolated: options.isolated }),

@@ -4,8 +4,11 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
+	guardReadOnlyRoleBashCall,
 	guardReadOnlyTaskBashCall,
 	isReadOnlyTaskAllowedWritePath,
+	MANAGER_ROOT_BASH_BLOCK_REASON,
+	READONLY_ROLE_BASH_BLOCK_REASON,
 	READONLY_TASK_BASH_BLOCK_REASON,
 	READONLY_TASK_WRITE_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.js";
@@ -368,6 +371,64 @@ it("with bwrap the read-only task command runs in the kernel read-only sandbox a
 		expect(rewritten.startsWith("export pnpm_config_verify_deps_before_run=false\n")).toBe(true);
 		expect(rewritten).toContain("--ro-bind");
 		expect(rewritten).toContain("python3 -c");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("role-level read-only bash guard falls back to static allowlist when bwrap is unavailable or disabled (never fails open)", () => {
+	const prefix = "export pnpm_config_verify_deps_before_run=false\n";
+	for (const role of ["reviewer", "explorer", "manager"] as const) {
+		const expectedReason = role === "manager" ? MANAGER_ROOT_BASH_BLOCK_REASON : READONLY_ROLE_BASH_BLOCK_REASON;
+		for (const mode of [
+			{ label: "no-bwrap", opts: { sandboxAvailable: () => false, enableReadonlySandbox: true } },
+			{ label: "sandbox-disabled", opts: { sandboxAvailable: () => true, enableReadonlySandbox: false } },
+		]) {
+			// Mutating shell commands must be hard-blocked and left un-rewritten.
+			for (const cmd of [
+				"echo bad > src/app.ts",
+				"rm -rf src/app.ts",
+				"sed -i 's/a/b/' src/app.ts",
+				"git commit -m 'sneaky'",
+				"tsc --noEmit false --outDir dist",
+				"pnpm lint --suppress",
+			]) {
+				const rec = { toolName: "bash", input: { command: cmd } };
+				const res = guardReadOnlyRoleBashCall(rec, "/repo", { role, ...mode.opts });
+				expect(res?.block, `${role} (${mode.label}) must block: ${cmd}`).toBe(true);
+				expect(res?.reason, `${role} (${mode.label}) reason for: ${cmd}`).toBe(expectedReason);
+				expect(rec.input.command, "blocked command must not be rewritten").toBe(cmd);
+			}
+
+			// Mutating powershell commands are blocked too (no bwrap on Windows).
+			const pwshMutate = { toolName: "powershell", input: { command: "rm -rf src" } };
+			expect(guardReadOnlyRoleBashCall(pwshMutate, "/repo", { role, ...mode.opts })?.reason).toBe(expectedReason);
+
+			// Read-only commands pass, and targeting a steward worktree injects pnpm env AFTER allowlist check.
+			const worktreeInspect = {
+				toolName: "bash",
+				input: { command: "git -C /repo/.pi/steward/teams/default/worktrees/t-1 diff" },
+			};
+			expect(
+				guardReadOnlyRoleBashCall(worktreeInspect, "/repo", { role, ...mode.opts }),
+				`${role} (${mode.label}) must allow read-only worktree inspection`,
+			).toBeUndefined();
+			expect(worktreeInspect.input.command).toBe(`${prefix}git -C /repo/.pi/steward/teams/default/worktrees/t-1 diff`);
+
+			const plainRead = { toolName: "bash", input: { command: "pnpm typecheck" } };
+			expect(guardReadOnlyRoleBashCall(plainRead, "/repo", { role, ...mode.opts })).toBeUndefined();
+			expect(plainRead.input.command).toBe("pnpm typecheck");
+		}
+	}
+
+	// When bwrap IS available and enabled, reviewer/explorer commands still take the kernel sandbox path.
+	const dir = mkdtempSync(join(tmpdir(), "steward-role-sandbox-"));
+	try {
+		if (!sandboxAvailable(dir)) return;
+		const rec = { toolName: "bash", input: { command: "python3 -c 'print(42)'" } };
+		expect(guardReadOnlyRoleBashCall(rec, dir, { role: "reviewer", enableReadonlySandbox: true })).toBeUndefined();
+		expect(String(rec.input.command)).toContain("--ro-bind");
+		expect(String(rec.input.command)).toContain("python3 -c");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
