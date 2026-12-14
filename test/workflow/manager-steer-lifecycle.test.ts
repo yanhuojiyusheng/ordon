@@ -216,3 +216,77 @@ it("deliver: a deliverable receipt parked in the idle steer batch clears its pen
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ---------------------------------------------------------------- Deliver: the marker comes from the real commit path and is recovered once
+it("deliver: a receipt that never reached the superior keeps the durable marker, and the replay recovers it exactly once", async () => {
+	// Red/green: the marker written inside the in-lock registration is the only thing that lets an interrupted submission's notice be recovered.
+	// Deleting that line leaves the ledger "pending_review" with no trace that the superior was never told, so every replay silently loses the notice.
+	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-receipt-marker-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+		const taskId = "t-receipt-marker";
+		const seeded: UnifiedTaskRecord = {
+			taskId,
+			target: "w1",
+			assigner: "m1",
+			assignerLabel: "Ada",
+			assignerDepartment: "docs",
+			text: "seed goal",
+			state: "active",
+			createdAt: Date.now(),
+			generation: 1,
+			reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		};
+		writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([[taskId, seeded]]));
+		const inserts: string[] = [];
+		let failNextInsert = true;
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			if (name === "m1" && failNextInsert) {
+				failNextInsert = false;
+				throw new Error("rack connection lost");
+			}
+			inserts.push(text);
+			return "";
+		};
+		runtime.start();
+		const payload = { kind: "deliver" as const, generation: 1, taskId, fields: { summary: "marker receipt" }, body: "marker receipt", expectedVersion: 1 };
+		const first = await runtime.handleMemberRpc("w1", { ...payload, requestId: "r-marker-1" });
+		expect(first.ok, `the first deliver must commit: ${first.text}`).toBe(true);
+		expect(
+			readTaskLedger(paths).get(taskId)?.deliverableReceiptPending,
+			"the commit itself must record that the superior's receipt is still owed",
+		).toBe(true);
+		// The idle manager's steer batch flushes and that insert throws: the receipt never reached the superior.
+		await tick(200);
+		expect(inserts.length, "the failed insert must not count as delivered").toBe(0);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "an unconfirmed send leaves the marker set").toBe(true);
+
+		const replay = await runtime.handleMemberRpc("w1", { ...payload, requestId: "r-marker-2" });
+		expect(replay.ok, replay.text).toBe(true);
+		expect(replay.details?.replayed, "an identical retry must be recognised as a replay").toBe(true);
+		// The recovered notice goes out through the manager's real routing point, so the marker may only settle once that insert succeeded.
+		await tick(200);
+		expect(inserts.length, `the recovered receipt must land once: ${JSON.stringify(inserts)}`).toBe(1);
+		expect(inserts[0], "the recovered receipt must say why it is arriving late").toContain("receipt recovered after an interrupted session");
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "routing the recovered receipt settles the marker").toBeUndefined();
+
+		const again = await runtime.handleMemberRpc("w1", { ...payload, requestId: "r-marker-3" });
+		expect(again.ok, again.text).toBe(true);
+		await tick(200);
+		expect(inserts.length, `a third replay must not notify again: ${JSON.stringify(inserts)}`).toBe(1);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

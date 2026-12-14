@@ -322,7 +322,7 @@ export class DeliveryController {
 		);
 	}
 
-	/** Clear pending receipt markers for batched items whose text just went out (the exact version is unknown here, so any pending marker of that task is settled). */
+	/** Clear pending receipt markers for batched items whose text just went out (version-scoped when the item recorded one). */
 	private markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void {
 		// The durable routing ledger records every pair that really reached a sink, so a restart recovers only markers whose notice never made it out.
 		this.recordReceiptRoutes(this.receiptsDoneOf(items));
@@ -1247,6 +1247,7 @@ export class DeliveryController {
 			// The buffered copy carries its own version: only that lets a released batch settle the right marker and makes a duplicate collection idempotent.
 			...(meta.receiptVersion === undefined ? {} : { receiptVersion: meta.receiptVersion }),
 		});
+		// A barrier-buffered text only lives in memory here: it is not a routing yet, so a versioned marker stays set until a real routing point settles it.
 		if (intercepted.action === "buffered") return "delivered";
 		const payload = intercepted.action === "flush" ? intercepted.text : text;
 		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
@@ -1524,7 +1525,12 @@ export class DeliveryController {
 				deliverableWriteError = undefined;
 				writtenDeliverablePath = undefined;
 				attemptedDeliverableVersion = undefined;
-				const fallbackReportPath = this.safeReportPath(doneTaskId, sender.name, senderGen, sender.sessionFile);
+				const fallbackReportPath = this.safeReportPath(
+					doneTaskId,
+					sender.name,
+					senderGen,
+					sender.sessionFile,
+				);
 				// Order is authoritative version -> persist the file -> move the ledger pointer. A refusal in the first two steps records nothing at all
 				// (no ledger change, no receipt to the superior), and only then is the member told "Delivered vN".
 				let committed: { version: number; path: string; digest: string; fileHash: string } | undefined;
@@ -1535,6 +1541,8 @@ export class DeliveryController {
 						};
 						return { registered: false };
 					}
+					// The whole version allocation -> persist -> pointer move runs under one guard: a blocked/rootless deliverables directory is a
+					// persistence failure exactly like EACCES on the file itself (fallback receipt, no version claimed), not a lost delivery.
 					try {
 						const delDir = this.safeMemberDeliverablesDir(sender.name, doneTaskId, senderGen, sender.sessionFile);
 						if (!delDir) {
@@ -1596,7 +1604,7 @@ export class DeliveryController {
 							// The superior may never have been notified: the process can exit between the ledger commit and the receipt. The replay is the
 							// only remaining delivery chance; the marker is only cleared *after* the recovered receipt really went out.
 							replayedReceiptPending = rec.deliverableReceiptPending === true;
-				replayedReceiptPendingVersion = committedVersion;
+							replayedReceiptPendingVersion = committedVersion;
 							attemptedDeliverableVersion = undefined;
 							return {
 								registered: true,
@@ -2154,6 +2162,8 @@ export class DeliveryController {
 			to: recipient?.name ?? (routeTarget || "vacant"),
 			...(event.taskId ? { taskId: event.taskId } : {}),
 			text: fullText,
+			// Version-scoped settlement: a batched receipt must not clear a marker that a newer submission set in the meantime.
+			...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 		};
 		if (!isProgress && !isDone) {
 			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
@@ -2169,6 +2179,7 @@ export class DeliveryController {
 					from,
 					taskId: event.taskId,
 					department: targetDept,
+					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 				});
 				markReceiptDone();
 				return;
