@@ -191,6 +191,19 @@ export function renderDeliverableDocument(fields: DeliverableFields, meta: Deliv
 	return `${headerLines.join("\n")}${planBlock}\n\n${body}\n`;
 }
 
+/** Re-read the persisted document of a committed version so a receipt recovered after a crash can carry its real body (redacted, bounded) instead of
+ * a bare path pointer: the boss must not have to open a file to learn what was submitted. Secrets are re-redacted on read, and an unreadable file
+ * yields `undefined` so the caller can say so honestly rather than pretend the body survived. */
+export function readDeliverableDocumentBody(filePath: string, maxChars = 4_000): string | undefined {
+	try {
+		const safe = redactCommandSecrets(readFileSync(filePath, "utf8")).trim();
+		if (!safe) return undefined;
+		return safe.length <= maxChars ? safe : `${clipText(safe, maxChars)}\n(full text: the committed deliverable file)`;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Escape regex metacharacters in a taskId when matching `<taskId>.v<N>.md`. */
 function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

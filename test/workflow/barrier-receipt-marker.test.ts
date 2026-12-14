@@ -1,5 +1,7 @@
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnProbe } from "../helpers/child-probe.ts";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
@@ -7,6 +9,7 @@ import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam, hireMembers } from "../../src/team/team.ts";
 import { handoverFile, loadHandover } from "../../src/workflow/handover.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
+import { deliverableFileHash } from "../../src/workflow/deliverable.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WaitBarrierManager } from "../../src/workflow/wait-barrier.ts";
 
@@ -93,6 +96,22 @@ const harness = (tag: string): Harness => {
 	return { dir, paths, make, inserts, bossMsgs, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 };
 
+const seedPendingReceipt = (
+	paths: ReturnType<typeof stewardPaths>,
+	taskId: string,
+	deliverablePath: string,
+	extra: Partial<UnifiedTaskRecord> = {},
+): string =>
+	seedTask(paths, {
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		deliverablePath,
+		deliverableVersion: 1,
+		deliverableReceiptPending: true,
+		...extra,
+	}).taskId;
+
 const deliverPayload = (taskId: string, body: string, expectedVersion = 1) =>
 	({ kind: "deliver" as const, generation: 1, taskId, fields: { summary: body }, body, expectedVersion });
 
@@ -100,7 +119,7 @@ const pendingMarker = (paths: ReturnType<typeof stewardPaths>, taskId: string) =
 	readTaskLedger(paths).get(taskId)?.deliverableReceiptPending;
 
 /** Mark a committed-but-unrouted receipt exactly like the deliver path does at commit time (mid-run state, so no startup sweep is involved). */
-const markPending = (runtime: StewardRuntime, taskId: string, version: number): void => {
+const markPending = (runtime: StewardRuntime, taskId: string, version: number, deliverablePath?: string): void => {
 	(
 		runtime as unknown as {
 			tasks: {
@@ -112,6 +131,10 @@ const markPending = (runtime: StewardRuntime, taskId: string, version: number): 
 		if (!rec) return;
 		rec.deliverableVersion = version;
 		rec.deliverableReceiptPending = true;
+		if (deliverablePath) {
+			rec.deliverablePath = deliverablePath;
+			rec.deliverableFileHash = deliverableFileHash(deliverablePath);
+		}
 		markDirty();
 	});
 };
@@ -625,6 +648,320 @@ it("barrier receipt: a handover copy settles its marker only after the ack, so n
 	}
 });
 
+// ---------------------------------------------------------------- ⑥ a crash that lost the in-memory copy is recovered once
+it("barrier receipt: a crash that lost the in-memory boss copy recovers the notice exactly once on restart", async () => {
+	// Red/green: a SIGKILL dropped the boss barrier's collected receipt while the ledger marker stayed set, and nothing ever announced the submission
+	// again (0 notices, marker permanently true). Startup now recovers each such pending marker once; a settled marker must never add a second copy.
+	const f = harness("crash-recover");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-cr-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-cr-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-cr-1");
+		let rt2: StewardRuntime | undefined;
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-cr-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(barriers(rt).get("boss")?.collected.length, "only the in-memory barrier holds it").toBe(1);
+			expect(f.bossMsgs.length, "nothing reached the boss yet").toBe(0);
+			expect(pendingMarker(f.paths, a), "the marker stays set").toBe(true);
+			// Simulate the kill: an orderly stop drops the boss barrier without persisting it, so nothing durable holds the notice.
+			rt.stop();
+			expect(f.bossMsgs.length).toBe(0);
+			expect(pendingMarker(f.paths, a)).toBe(true);
+			rt2 = f.make("sess-cr-2");
+			expect(f.bossMsgs.length, `one recovered notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the recovery is labelled honestly").toContain("receipt recovered after an interrupted session");
+			expect(f.bossMsgs[0]).toContain(`(task ${a})`);
+			expect(pendingMarker(f.paths, a), "the delivered recovery settles the marker").toBeUndefined();
+			const rt3 = f.make("sess-cr-3");
+			try {
+				expect(f.bossMsgs.length, "a settled marker adds no second recovery").toBe(1);
+			} finally {
+				rt3.stop();
+			}
+		} finally {
+			if (rt2) rt2.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑥b the real kill: a SIGKILL'd process restarts into a notice that carries the body
+it("barrier receipt: a real SIGKILL in the parked window restarts into a notice carrying the submitted body", async () => {
+	// The ⑥ case above stops the runtime orderly, which is *not* the window the reviewer measured: a real SIGKILL leaves the ledger marker set with the
+	// notice only in dead memory, and recovery used to announce a path pointer — the boss had to open the file to learn what had been submitted (0 real
+	// bodies). The probe below delivers into a boss barrier, then kills itself, so the restarted runtime can only recover from the committed file.
+	const dir = mkdtempSync(join(tmpdir(), "steward-crash-body-"));
+	const probe = spawnProbe(fileURLToPath(new URL("./_ledger-probes/receipt-crash.probe.ts", import.meta.url)), {
+		env: { STEWARD_PROBE_DIR: dir },
+	});
+	const bossMsgs: string[] = [];
+	let rt: StewardRuntime | undefined;
+	try {
+		const result = await probe.done;
+		expect(result.signal, `the probe must die by SIGKILL, not exit politely: ${probe.stderr()}`).toBe("SIGKILL");
+		expect(probe.stdout(), `the probe parked its receipt: ${probe.stdout()}`).toContain("marker=true");
+		const paths = stewardPaths(dir);
+		const taskId = "t-crash-kill";
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "a real kill leaves the marker set").toBe(true);
+		rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-after-crash",
+			deliverToBoss: (text: string) => {
+				bossMsgs.push(text);
+			},
+			idleCoalesceMs: 0,
+		});
+		rt.tracker.hydrate();
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+		rt.start();
+		expect(bossMsgs.length, `exactly one recovered notice: ${JSON.stringify(bossMsgs)}`).toBe(1);
+		expect(bossMsgs[0], "the recovery is labelled honestly").toContain("receipt recovered after an interrupted session");
+		expect(
+			bossMsgs[0]!.includes("Recovered body: the real submission text"),
+			`the recovered notice must carry the submitted body: ${bossMsgs[0]}`,
+		).toBe(true);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "the routed recovery settles the marker").toBeUndefined();
+	} finally {
+		rt?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- ⑦ startup recovery must verify the committed file before reading it
+it("receipt recovery: a path outside the members root is refused without leaking its body and keeps the marker", () => {
+	// Red/green: recovery read the ledger path directly, so a row pointing outside `members/` injected arbitrary file bytes into the boss message.
+	const f = harness("recovery-outside");
+	try {
+		const outside = join(f.dir, "outside-secret.md");
+		writeFileSync(outside, "TOPSECRET-OUTSIDE-MEMBERS-ROOT", "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-oob", outside);
+		const rt = f.make("sess-rec-oob");
+		try {
+			expect(f.bossMsgs.length, `a refused recovery names the refusal: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the refusal is explicit without naming the outside path").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("TOPSECRET-OUTSIDE-MEMBERS-ROOT")), "no outside bytes may reach the boss").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "a refused recovery keeps its marker for a later valid file").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a missing committed file fails closed and keeps the marker", () => {
+	const f = harness("recovery-missing");
+	try {
+		const missing = join(f.paths.members, "w1", "deliverables", "t-rec-missing.v1.md");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-missing", missing);
+		const rt = f.make("sess-rec-missing");
+		try {
+			expect(f.bossMsgs.length, `a missing file yields an unavailable notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the notice withholds the body instead of pointing at it").toContain("withheld");
+			expect(pendingMarker(f.paths, taskId), "the marker survives until the committed file is back").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a symbolic link is refused even when its target is a regular readable file", () => {
+	const f = harness("recovery-symlink");
+	try {
+		const target = join(f.dir, "outside-via-link.md");
+		writeFileSync(target, "TOPSECRET-VIA-SYMLINK", "utf8");
+		const link = join(f.paths.members, "w1", "deliverables", "t-rec-link.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		symlinkSync(target, link);
+		const taskId = seedPendingReceipt(f.paths, "t-rec-link", link);
+		const rt = f.make("sess-rec-link");
+		try {
+			expect(f.bossMsgs.length, `a link is not a stored deliverable: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the link target is not shown").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("TOPSECRET-VIA-SYMLINK")), "a symlink target must never be read").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "the marker survives a symlink substitution").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a missing ledger file hash fails closed even when the rewritten file keeps its Digest header", () => {
+	// Red/green: the whole-file check only ran when a ledger hash existed; without one, the file's own Digest line was trusted, so a body rewrite
+	// that kept that line passed and settled the marker.
+	const f = harness("recovery-no-hash");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-no-hash.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		const digest = "a".repeat(64);
+		writeFileSync(path, `# Deliverable: t-rec-no-hash (v1)\n\n- Digest: ${digest}\n\nORIGINAL-BODY\n`, "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-no-hash", path, { deliverableDigest: digest });
+		writeFileSync(path, `# Deliverable: t-rec-no-hash (v1)\n\n- Digest: ${digest}\n\nTAMPERED-F2-BODY\n`, "utf8");
+		const rt = f.make("sess-rec-no-hash");
+		try {
+			expect(f.bossMsgs.length, `a missing ledger hash yields a withheld notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the notice withholds the body").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("TAMPERED-F2-BODY")), "a self-asserted Digest header must not verify a rewrite").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "the marker survives an unverifiable file").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a legacy row with neither file hash nor content digest fails closed", () => {
+	// Explicit legacy policy: no recorded trust anchor means the body is withheld, never announced from a file that merely exists.
+	const f = harness("recovery-legacy-none");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-legacy-none.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		writeFileSync(path, "LEGACY-NO-ANCHOR-BODY", "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-legacy-none", path);
+		const rt = f.make("sess-rec-legacy-none");
+		try {
+			expect(f.bossMsgs.length, `a legacy row yields a withheld notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the notice withholds the body").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("LEGACY-NO-ANCHOR-BODY")), "a legacy row cannot verify any body").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "the marker survives a legacy row").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: an unreadable committed file is withheld and keeps the marker", () => {
+	if (typeof process.getuid === "function" && process.getuid() === 0) return;
+	const f = harness("recovery-unreadable");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-unreadable.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		writeFileSync(path, "UNREADABLE-COMMITTED-BODY", "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-unreadable", path, { deliverableFileHash: deliverableFileHash(path) });
+		chmodSync(path, 0o000);
+		const rt = f.make("sess-rec-unreadable");
+		try {
+			expect(f.bossMsgs.length, `an unreadable file yields a withheld notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the notice withholds the body").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("UNREADABLE-COMMITTED-BODY")), "unreadable bytes are never announced").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "the marker survives an unreadable file").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: the recovered body carries the same AKIA redaction as a normal delivery", () => {
+	const f = harness("recovery-redaction");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-redact.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		writeFileSync(path, "BODY WITH AKIAABCDEFGHIJKLMNOP MUST BE REDACTED", "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-redact", path, { deliverableFileHash: deliverableFileHash(path) });
+		const rt = f.make("sess-rec-redact");
+		try {
+			expect(f.bossMsgs.length, `one recovered notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the recovered body is redacted").not.toContain("AKIAABCDEFGHIJKLMNOP");
+			expect(f.bossMsgs[0], "the rest of the recovered body survives").toContain("BODY WITH");
+			expect(pendingMarker(f.paths, taskId), "a routed redacted recovery settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a rewritten file whose ledger hash no longer matches is refused", () => {
+	const f = harness("recovery-rewrite");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-rewrite.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		writeFileSync(path, "ORIGINAL-COMMITTED-BODY", "utf8");
+		const committedHash = deliverableFileHash(path);
+		const taskId = seedPendingReceipt(f.paths, "t-rec-rewrite", path, { deliverableFileHash: committedHash });
+		writeFileSync(path, "TAMPERED-REWRITE-BODY", "utf8");
+		const rt = f.make("sess-rec-rewrite");
+		try {
+			expect(f.bossMsgs.length, `a hash mismatch yields a withheld notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the rewritten body is withheld").toContain("withheld");
+			expect(f.bossMsgs.some((text) => text.includes("TAMPERED-REWRITE-BODY")), "rewritten bytes must never be announced").toBe(false);
+			expect(pendingMarker(f.paths, taskId), "the marker survives a tampered file").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("receipt recovery: a verified committed file still recovers its body once and settles the marker", () => {
+	const f = harness("recovery-verified");
+	try {
+		const path = join(f.paths.members, "w1", "deliverables", "t-rec-ok.v1.md");
+		mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+		writeFileSync(path, "VERIFIED-RECOVERY-BODY", "utf8");
+		const taskId = seedPendingReceipt(f.paths, "t-rec-ok", path, { deliverableFileHash: deliverableFileHash(path) });
+		const rt = f.make("sess-rec-ok");
+		try {
+			expect(f.bossMsgs.length, `one recovered notice: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0], "the verified body is carried").toContain("VERIFIED-RECOVERY-BODY");
+			expect(pendingMarker(f.paths, taskId), "a routed recovery settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("wait timeout release: a parked batch is owned by a live sink, so the release reports parked and the fallback wake stays away", async () => {
+	// The reviewer's real chain: the released batch parks in the boss buffer, the caller read `delivered: false` as failure and sent its own timeout wake,
+	// and the parked copy flushed later — one closeout woke the boss twice. `parked` names the third state so a caller can stop while nothing settles early.
+	const f = harness("release-parked");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rp-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rp-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rp-1");
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-rp-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(pendingMarker(f.paths, a), "the buffered receipt owes its marker").toBe(true);
+			// The boss is mid-turn, so the released aggregate parks in its own buffer instead of reaching the sink.
+			rt.setBossState("running");
+			const released = rt.releaseWaitBarrier("boss", "timeout", true);
+			expect(released.delivered, "a parked copy was not delivered").toBe(false);
+			expect(released.parked, `the release names the parked state: ${JSON.stringify(released)}`).toBe(true);
+			expect(pendingMarker(f.paths, a), "nothing settled early").toBe(true);
+			expect(followUpCount(rt, "boss"), "the owned copy waits in the buffer").toBe(1);
+			// The single flush that follows is the only wake: the old caller's fallback wake would have added a second message on top of it.
+			rt.setBossState("idle");
+			expect(rt.flushFollowUps("boss"), "the parked copy flushes on the next idle").toBe(true);
+			expect(f.bossMsgs.length, `one wake for one closeout: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.includes(a), "the flush still carries the receipt").toBe(true);
+			expect(pendingMarker(f.paths, a), "the real flush settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 // ---------------------------------------------------------------- ⑦ re-arm over an all-collected target set must release, not park until the timeout
 it("barrier re-arm: a target set whose receipts were all collected releases the batch immediately", () => {
 	const f = harness("rearm-all-held");
@@ -801,6 +1138,31 @@ it("orderly stop: a member receipt whose handover write failed is parked durably
 	}
 });
 
+// ---------------------------------------------------------------- ⑫ the routing ledger stops a recovery copy when only the marker clear was lost
+it("crash window: a notice confirmed by a sink is never announced again when only its marker clear was lost", () => {
+	const f = harness("routed-ledger");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rl-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rl-1");
+		markPending(rt, a, 1);
+		(rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt("boss", "A is done", { taskId: a, receiptVersion: 1 });
+		expect(f.bossMsgs.length, "the notice really left").toBe(1);
+		expect(pendingMarker(f.paths, a)).toBeUndefined();
+		// Simulate the crash strictly between the sink's commit and the marker clear: the ledger already recorded the routing.
+		markPending(rt, a, 1);
+		rt.stop();
+		const rt2 = f.make("sess-rl-2");
+		try {
+			expect(f.bossMsgs.length, `a lost marker clear must not re-announce: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the ledger lets recovery clear silently").toBeUndefined();
+		} finally {
+			rt2.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 // ---------------------------------------------------------------- ⑬ a boss-side same-version replay must not enqueue a second copy
 it("boss receipt: a same-version replay while the first copy still sits in the boss buffer is folded into it", async () => {
 	// Red/green: `routeReceipt` sends the boss route straight to `deliverBossDirect`, whose running/queue branches only enqueued: a replay of the same
@@ -869,6 +1231,107 @@ it("orderly stop: a boss copy whose buffer write failed is parked and re-announc
 			}
 		} finally {
 			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("pass-through inside an armed barrier: the meta travels, so a second recovery pass folds instead of queueing a second notice", () => {
+	// `announceToBoss` used to hand the pass-through (and no-barrier) cases to a bare `deliverBossDirect`, dropping taskId/receiptVersion: the parked notice lost
+	// its attribution, so the next recovery pass could not see it in the batch and queued the same submission a second time.
+	const f = harness("meta-pass");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-mp-a", target: "w1", assigner: "boss" }).taskId;
+		const other = seedTask(f.paths, { taskId: "t-mp-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-mp-1");
+		const recovery = (rt as unknown as { delivery: { recoverPendingReceipts(): void } }).delivery;
+		try {
+			const committed = join(f.paths.members, "w1", "deliverables", `${a}.v1.md`);
+			mkdirSync(join(f.paths.members, "w1", "deliverables"), { recursive: true });
+			writeFileSync(committed, "PASS-THROUGH-RECOVERY-BODY", "utf8");
+			markPending(rt, a, 1, committed);
+			// An armed barrier for another task makes the recovered notice take the `pass` branch: it still has to carry its marker.
+			barriers(rt).arm("boss", [other]);
+			rt.setBossState("running");
+			recovery.recoverPendingReceipts();
+			expect(followUpCount(rt, "boss"), "the recovered notice waits in the boss buffer").toBe(1);
+			// A second recovery pass (another lifecycle event) must find the parked copy by task+version and fold into it.
+			recovery.recoverPendingReceipts();
+			expect(followUpCount(rt, "boss"), `the second pass is folded: ${followUpCount(rt, "boss")}`).toBe(1);
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			expect(f.bossMsgs.length, `one boss message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.includes("t-mp-a"), "the notice names its task").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("memory parking never reports routed: the marker stays set while the only copy is still in memory", () => {
+	// A same-version replay folds into the parked copy. Reporting `routed` for that fold let `recoverPendingReceipts` clear the marker with nothing delivered,
+	// so a crash before the batcher flush lost the notice for good.
+	const f = harness("park-not-routed");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-pnr-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-pnr-1");
+		const rpc = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown; recoverPendingReceipts(): void } }).delivery;
+		try {
+			markPending(rt, a, 1);
+			rt.setBossState("running");
+			rpc.deliverReceipt("boss", "[deliver v1 from Alex] A is done", { taskId: a, receiptVersion: 1, from: "Alex" });
+			expect(pendingMarker(f.paths, a), "a batcher copy is not a routing").toBe(true);
+			// The recovery pass finds this very task+version parked, folds into it, and must not claim it was routed.
+			rpc.recoverPendingReceipts();
+			expect(pendingMarker(f.paths, a), `the fold is not a routing either: ${JSON.stringify(f.bossMsgs)}`).toBe(true);
+			expect(followUpCount(rt, "boss"), "the fold must not queue a second copy").toBe(1);
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			expect(f.bossMsgs.length, `one boss message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the real routing settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("same-session restart: a recovered versioned copy wins over the generic notice, so the submission is announced once", async () => {
+	// `recoverPendingReceipts` ran before `flushReplayedBoss`: it sent a generic notice, cleared the marker, and the original copy then went out too — two
+	// conflicting messages about the same submission. A copy already sitting in the durable boss buffer means the notice is not lost, so recovery must skip it.
+	const f = harness("recover-dedupe");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rd-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rd-1");
+		try {
+			markPending(rt, a, 1);
+			rt.restoreBossBuffer([
+				{ text: "[deliver v1 from Alex] A is done", kind: "receipt", from: "Alex", taskId: a, receiptVersion: 1 },
+			]);
+			expect(rt.persistBossBuffer(), "the copy reaches the durable buffer").toBe(1);
+		} finally {
+			rt.stop();
+		}
+		expect(pendingMarker(f.paths, a), "the copy is parked, not routed").toBe(true);
+		// Same session id: the durable copy lives in this session's own buffer file, which only the original session may replay.
+		const rt2 = f.make("sess-rd-1");
+		try {
+			await Promise.resolve();
+			expect(f.bossMsgs.some((text) => text.includes("only the notification had been lost")), "no generic notice before the original copy replays").toBe(false);
+			await Promise.resolve();
+			rt2.setBossState("idle");
+			rt2.flushFollowUps("boss");
+			await Promise.resolve();
+			expect(f.bossMsgs.length, `one message per submission: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.match(/A is done/g)?.length, "the original body appears once").toBe(1);
+			expect(f.bossMsgs.some((text) => text.includes("only the notification had been lost")), "no generic recovery notice next to the original").toBe(false);
+			expect(pendingMarker(f.paths, a), "the original copy settles the marker").toBeUndefined();
+		} finally {
+			rt2.stop();
 		}
 	} finally {
 		f.dispose();

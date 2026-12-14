@@ -27,6 +27,7 @@ import {
 	deliverableDigest,
 	deliverableFileHash,
 	formatDeliverableReceiptBody,
+	readDeliverableDocumentBody,
 	listDeliverableVersions,
 	normalizeDeliverableFields,
 	renderDeliverableBody,
@@ -41,6 +42,7 @@ import { clipText, renderReport, summarizeReceipt } from "./report.js";
 import { appendTaskHistory } from "./task-history.js";
 import {
 	messageFrom,
+	type AssignedTaskRecord,
 	type BoardEvent,
 	type DelegateEvent,
 	type DeliverEvent,
@@ -465,6 +467,105 @@ export class DeliveryController {
 		// Remove the file first: a crash while routing must never make the same entry route twice on the next start.
 		rmSync(this.deferredFollowUpsFile(), { force: true });
 		for (const entry of entries) this.deliverSuperiorFollowUp(entry.owner, entry.item);
+	}
+
+	/**
+	 * A hard crash can leave the ledger's "receipt not routed" marker set with no durable copy anywhere (the boss queue and the in-memory batchers are
+	 * process-local), so nothing would ever announce that submission again. After start every such marker gets one recovered notice routed through the
+	 * normal path, whose real sink settles it by task+version: the same receipt never goes out twice, but it can never stay silent either. A task whose
+	 * receipt already waits in the durable handover book is skipped — that delivery settles the marker itself.
+	 */
+	recoverPendingReceipts(): void {
+		if (this.host.closing || this.host.stopped) return;
+		let pending: AssignedTaskRecord[];
+		try {
+			pending = [...this.host.assignedTasks.values()].filter(
+				(rec) => rec.deliverableReceiptPending === true && typeof rec.deliverableVersion === "number",
+			);
+		} catch {
+			return;
+		}
+		if (pending.length === 0) return;
+		let booked: ReadonlySet<string> = new Set();
+		try {
+			booked = this.host.handoverTaskIds();
+		} catch {
+			this.host.onWarning("handover book unreadable; pending receipt recovery skipped for booked tasks only");
+		}
+		const routed = this.routedReceipts();
+		for (const rec of pending) {
+			if (booked.has(rec.taskId)) continue;
+			const version = rec.deliverableVersion as number;
+			// The routing ledger already saw this pair leave through a real sink: only the marker clearing was lost, so clearing it here must not re-announce.
+			if (routed.has(`${rec.taskId}@${version}`)) {
+				this.markDeliverableReceiptDone(rec.taskId, version);
+				continue;
+			}
+			const route = rec.assigner === "boss" || !rec.assignerDepartment ? "boss" : rec.assigner;
+			const acceptance = `[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${rec.taskId}" }) to settle it, or rework_task({ taskId: "${rec.taskId}", text }) to send it back for rework.`;
+			const announceRecovery = (text: string, settleVersion?: number): void => {
+				if (route === "boss") {
+					const delivered = this.announceToBoss(text, false, {
+						taskId: rec.taskId,
+						settlesTask: true,
+						deferrable: true,
+						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
+					});
+					if (delivered && settleVersion !== undefined) this.markDeliverableReceiptDone(rec.taskId, settleVersion);
+				} else {
+					// A verified notice settles at the manager sink; a withheld notice keeps its marker for a later verified pass.
+					this.deliverReceipt(route, text, {
+						from: "steward",
+						taskId: rec.taskId,
+						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
+						department: rec.assignerDepartment,
+					});
+				}
+			};
+			const refuseRecovery = (reason: string): void => {
+				this.host.onWarning(`pending receipt for task ${rec.taskId} not recovered (${reason}); marker kept`);
+				// The notice names why the body is withheld but never carries untrusted bytes or the ledger path itself; the marker stays set, so a later
+				// lifecycle event can recover the real body once the file verifies.
+				const text = `[deliver v${version} from ${rec.target}] (task ${rec.taskId}) (receipt recovered after an interrupted session; the committed deliverable could not be verified: ${reason})\n\n[steward] The submitted body is withheld until the committed deliverable verifies; the notification marker stays set.\n\n${acceptance}`;
+				announceRecovery(text);
+			};
+			if (!rec.deliverablePath) {
+				// No committed path to name: a notice would be a pointer to nothing, so only the warning and marker survive.
+				this.host.onWarning(`pending receipt for task ${rec.taskId} not recovered (the ledger has no committed deliverable path); marker kept`);
+				continue;
+			}
+			const pointer = verifyDeliverableFile(rec.deliverablePath, {
+				membersRoot: this.host.paths.members,
+				taskId: rec.taskId,
+				version,
+			});
+			if (!pointer.ok) {
+				refuseRecovery(`committed deliverable ${pointer.reason}`);
+				continue;
+			}
+			const digestMismatch = rec.deliverableDigest !== undefined && pointer.digest !== rec.deliverableDigest;
+			// The ledger's whole-file hash is the only trust anchor here: a missing hash is a legacy/incomplete row whose file can be rewritten while keeping
+			// its self-asserted Digest line, so it fails closed instead of trusting that line.
+			const recordedHash = rec.deliverableFileHash;
+			if (recordedHash === undefined) {
+				refuseRecovery("the ledger has no recorded file hash, so the committed content cannot be verified");
+				continue;
+			}
+			const hashMismatch = pointer.fileHash !== recordedHash;
+			if (digestMismatch || hashMismatch) {
+				refuseRecovery("committed deliverable no longer matches the recorded digest/file hash");
+				continue;
+			}
+			const recoveryBody = readDeliverableDocumentBody(rec.deliverablePath);
+			if (!recoveryBody) {
+				refuseRecovery("committed deliverable could not be re-read");
+				continue;
+			}
+			const displayPath = relative(this.host.paths.projectRoot, rec.deliverablePath);
+			// The file was verified as this task/version's regular file inside `members/`, so the recovered notice carries its real (redacted, bounded) body.
+			const text = `[deliver v${version} from ${rec.target}] (task ${rec.taskId}) (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed at ${displayPath}, only the notification had been lost)\n\n${recoveryBody}\n\n${acceptance}`;
+			announceRecovery(text, version);
+		}
 	}
 
 	/** Settle the versioned markers of receipts that landed in a durable sink outside this controller (an orderly stop writing the handover book). */
@@ -1463,9 +1564,9 @@ export class DeliveryController {
 						const pointerCheck: DeliverableFileCheck = rec.deliverablePath
 							? verifyDeliverableFile(rec.deliverablePath, { membersRoot: this.host.paths.members, taskId: doneTaskId, version: committedVersion })
 							: { ok: false, reason: "has no recorded path" };
-						// A legacy row written before content digests carries none; the file's own digest recovers it, so an identical retry still replays
-						// instead of allocating a duplicate version, and a stale row with no recoverable digest is refused as unverifiable.
-						const committedDigest = rec.deliverableDigest ?? (pointerCheck.ok ? pointerCheck.digest : undefined);
+						// A legacy row with no recorded content digest is never replayed from the file's own Digest line: that line is self-asserted and survives a body
+						// rewrite, so only a ledger-recorded digest can prove the retry is the committed submission.
+						const committedDigest = rec.deliverableDigest;
 						// The retry of an already-committed submission is recognized by content, not by `expectedVersion`: at-or-behind the committed
 						// version *and* the same digest, or (for a client that sends no `expectedVersion` at all) simply the same digest.
 						const retryShaped = expected === undefined || expected <= committedVersion;
@@ -1514,7 +1615,7 @@ export class DeliveryController {
 						if (committedVersion >= 1 && retryShaped) {
 							const why = pointerCheck.ok
 								? rec.deliverableDigest === undefined
-									? "that ledger row and its file carry no content digest, so this retry cannot be verified as the same submission"
+									? "that ledger row carries no content digest, so this retry cannot be verified as the same submission"
 									: "this body differs from the committed version and your expectedVersion is not past it, so the submission looks like a stale retry of another version"
 								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
 							deliverableRefusal = {
@@ -1569,7 +1670,9 @@ export class DeliveryController {
 						writeDeliverableAtomic(delPath, doc, { exclusive: true });
 						writtenDeliverablePath = delPath;
 						const writtenHash = deliverableFileHash(delPath);
-						committed = { version: delVersion, path: delPath, digest, fileHash: writtenHash ?? "" };
+						// The ledger's whole-file hash is the trust anchor for crash recovery; a write that cannot produce it must not claim a committed version.
+						if (!writtenHash) throw new Error(`deliverable v${delVersion} was written but could not be hashed for the ledger`);
+						committed = { version: delVersion, path: delPath, digest, fileHash: writtenHash };
 					} catch (err) {
 						// EEXIST only means "another writer owns this version" when an actual regular file sits at the version path; a blocked parent
 						// directory (a plain file where the deliverables folder should be) or a directory occupying the version path is a plain persistence

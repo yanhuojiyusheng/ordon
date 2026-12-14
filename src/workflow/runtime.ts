@@ -805,6 +805,9 @@ export class StewardRuntime {
 		this.roster.replayHandovers();
 		// Member messages parked by an orderly stop (their handover write failed) are routed once through the normal path before any marker recovery.
 		this.delivery.recoverDeferredFollowUps();
+		// A crash can leave the "receipt not routed" marker set with nothing durable holding the notice (boss queue and batchers are in-memory): recover it
+		// once per pending task, routed through the normal path so the real sink settles the marker by task+version.
+		this.delivery.recoverPendingReceipts();
 		this.scheduleTempCleanup();
 	}
 
@@ -1374,6 +1377,7 @@ export class StewardRuntime {
 		// // The test must be `resumedTasks === 0`: a non-empty `resumedMemberSet` does not prove the ledger was delivered (a woken member is not a manager).
 		if (resumedTasks === 0) {
 			this.roster.replayHandovers();
+			this.delivery.recoverPendingReceipts();
 		}
 
 		const resumedMembers = [...resumedMemberSet];
@@ -2621,9 +2625,9 @@ export class StewardRuntime {
 
 	releaseWaitBarrier(
 		owner: string,
-			reason: "timeout" | "interrupted" = "interrupted",
-			deliver = true,
-		): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
+		reason: "timeout" | "interrupted" = "interrupted",
+		deliver = true,
+	): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
 		return this.delivery.releaseWaitBarrier(owner, reason, deliver);
 	}
 
@@ -3000,6 +3004,7 @@ export class StewardRuntime {
 		const resumed = this.tasks.resumeTasks(interrupted);
 		if (resumed > 0) {
 			this.roster.replayHandovers();
+			this.delivery.recoverPendingReceipts();
 		}
 		return resumed;
 	}
