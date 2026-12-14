@@ -11,6 +11,7 @@ import {
 	type BilingualMessage,
 	acquireWorktreeLock,
 	createWorktree,
+	currentBranch,
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
@@ -1148,13 +1149,22 @@ export class WorktreeCoordinator {
 			};
 		}
 		const stat = mergeStat(record.path, reviewBaseOf(record));
+		const liveBranch = currentBranch(record.path);
+		const branchLabel =
+			liveBranch && record.branch && liveBranch !== record.branch
+				? `${liveBranch} (recorded ${record.branch}, baseline ${record.base || "unknown"})`
+				: `${liveBranch || record.branch} (baseline ${record.base || "unknown"})`;
+		const branchLabelZh =
+			liveBranch && record.branch && liveBranch !== record.branch
+				? `${liveBranch}（记录为 ${record.branch}，基线 ${record.base || "未知"}）`
+				: `${liveBranch || record.branch}（基线 ${record.base || "未知"}）`;
 		const tag = isDepartmentWorktree(record) && record.department ? ` [department main branch: ${record.department}]` : "";
 		const tagZh = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
 		return {
 			ok: true,
 			...msg(
-				`worktree: ${record.path}${tag}\nbranch: ${record.branch} (baseline ${record.base || "unknown"})\n${stat.summary}`,
-				`worktree: ${record.path}${tagZh}\n分支: ${record.branch}（基线 ${record.base || "未知"}）\n${stat.summaryZh}`,
+				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${stat.summary}`,
+				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${stat.summaryZh}`,
 			),
 			diff: stat.diff,
 		};

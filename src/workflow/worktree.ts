@@ -623,41 +623,74 @@ function canonicalDir(dir: string): string {
 	}
 }
 
+function isAnyStewardManagedBranch(branch: string): boolean {
+	return branch.startsWith("steward/") || branch.startsWith("steward-team/");
+}
+
+function isProtectedTrunkBranch(branch: string): boolean {
+	return branch === "main" || branch === "master";
+}
+
 /**
- * Explain why a worktree's repository/branch identity cannot be confirmed.
+ * Verify a worktree's repository/branch identity and return the effective branch checked out at HEAD.
  *
  * A failed `repoRoot`/`symbolic-ref` probe must not be reported as "the branch does not match": that wording hides a probe failure
- * and pushes the user toward manual branch surgery. Only a successfully read branch that truly differs keeps the mismatch wording.
+ * and pushes the user toward manual branch surgery. For isolated task worktrees (`kind !== "department"`), member-created local
+ * replay/candidate branches (e.g. `ret/...`, `replay-...`, `candidate/...`, `b-chain`) are accepted safely while still hard-blocking
+ * detached HEADs, department-worktree branch drift, protected trunk/baseline branches (`record.base`, `main`, `master`, root HEAD),
+ * and any other Steward-managed temporary or department branch (`steward/*`, `steward-team/*`).
  */
-function worktreeIdentityIssue(path: string, expectedBranch?: string): { reason: string; reasonZh: string } | undefined {
-	const actualRepo = repoRoot(path);
-	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(path)) {
+function resolveWorktreeBranchIdentity(
+	record: Pick<WorktreeRecord, "path" | "root" | "branch" | "base" | "kind">,
+): { ok: true; branch: string; replayed: boolean } | { ok: false; reason: string; reasonZh: string } {
+	const actualRepo = repoRoot(record.path);
+	if (!actualRepo || canonicalDir(actualRepo) !== canonicalDir(record.path)) {
 		return {
-			reason: `cannot verify the worktree's Git repository (the probe failed, or it is not a repository/same repository): ${path}`,
-			reasonZh: `无法确认工作树的 Git 仓库（探测失败，或不是仓库/同一仓库）：${path}`,
+			ok: false,
+			reason: `cannot verify the worktree's Git repository (the probe failed, or it is not a repository/same repository): ${record.path}`,
+			reasonZh: `无法确认工作树的 Git 仓库（探测失败，或不是仓库/同一仓库）：${record.path}`,
 		};
 	}
-	const branchProbe = probeWorktreeBranch(path);
+	const branchProbe = probeWorktreeBranch(record.path);
 	if (branchProbe.state === "detached") {
 		return {
-			reason: `the worktree is on a detached HEAD and is not on any branch: ${path}${expectedBranch ? ` (recorded ${expectedBranch})` : ""}`,
-			reasonZh: `工作树已脱离分支（detached HEAD），当前不在任何分支上：${path}${expectedBranch ? `（记录为 ${expectedBranch}）` : ""}`,
+			ok: false,
+			reason: `the worktree is on a detached HEAD and is not on any branch: ${record.path}${record.branch ? ` (recorded ${record.branch})` : ""}`,
+			reasonZh: `工作树已脱离分支（detached HEAD），当前不在任何分支上：${record.path}${record.branch ? `（记录为 ${record.branch}）` : ""}`,
 		};
 	}
 	if (branchProbe.state === "unknown" || branchProbe.state === "unborn") {
 		return {
-			reason: `cannot verify the actual branch of the worktree (the Git probe failed): ${path}${expectedBranch ? ` (expected ${expectedBranch})` : ""} (${branchProbe.detail})`,
-			reasonZh: `无法确认工作树实际分支（Git 探测失败）：${path}${expectedBranch ? `（预期 ${expectedBranch}）` : ""}（${branchProbe.detailZh}）`,
+			ok: false,
+			reason: `cannot verify the actual branch of the worktree (the Git probe failed): ${record.path}${record.branch ? ` (expected ${record.branch})` : ""} (${branchProbe.detail})`,
+			reasonZh: `无法确认工作树实际分支（Git 探测失败）：${record.path}${record.branch ? `（预期 ${record.branch}）` : ""}（${branchProbe.detailZh}）`,
 		};
 	}
 	const actualBranch = branchProbe.branch;
-	if (expectedBranch && actualBranch !== expectedBranch) {
+	if (!record.branch || actualBranch === record.branch) {
+		return { ok: true, branch: actualBranch, replayed: false };
+	}
+	if (record.kind === "department") {
 		return {
-			reason: `the actual branch of the worktree does not match the record: ${path} (expected ${expectedBranch})`,
-			reasonZh: `worktree 的实际分支与记录不符：${path}（预期 ${expectedBranch}）`,
+			ok: false,
+			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch}, actual ${actualBranch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}，实际 ${actualBranch}）`,
 		};
 	}
-	return undefined;
+	const rootBranch = currentBranch(record.root);
+	if (
+		actualBranch === record.base ||
+		actualBranch === rootBranch ||
+		isProtectedTrunkBranch(actualBranch) ||
+		isAnyStewardManagedBranch(actualBranch)
+	) {
+		return {
+			ok: false,
+			reason: `the actual branch of the worktree does not match the record: ${record.path} (expected ${record.branch}, actual ${actualBranch})`,
+			reasonZh: `worktree 的实际分支与记录不符：${record.path}（预期 ${record.branch}，实际 ${actualBranch}）`,
+		};
+	}
+	return { ok: true, branch: actualBranch, replayed: true };
 }
 
 type RootSnapshot = {
@@ -2132,8 +2165,9 @@ export function mergeWorktree(
 		});
 		return { ok: false, reason: reason.en, reasonZh: reason.zh };
 	}
-	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
-	if (identityIssue) return { ok: false, ...identityIssue };
+	const identity = resolveWorktreeBranchIdentity(record);
+	if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
+	const effectiveBranch = identity.branch;
 	// --no-ff drags in the branch history even if the state file was deleted later.
 	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
 	if (!history.ok) {
@@ -2198,7 +2232,7 @@ export function mergeWorktree(
 	const unmergedCommits = (): number | undefined => countAheadCommits(record.path, record, "HEAD");
 
 	if (effectiveStrategy === "squash") {
-		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${record.branch}`]);
+		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${effectiveBranch}`]);
 		if (squashed.ok) {
 			// Look only at project paths: `.pi/steward/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
 			// and judging "anything staged" over the whole index would drag state files the user never meant to commit into the squash commit.
@@ -2250,7 +2284,7 @@ export function mergeWorktree(
 		return { ok: false, reason: (squashed.stderr || squashed.stdout || "merge failed").trim(), conflicting: [] };
 	}
 
-	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${record.branch}`]);
+	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${effectiveBranch}`]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 		// Only conclude when a complete OID was read both before and after; any unreadable state (e.g. a corrupt repo) means "unknown".
@@ -2322,8 +2356,8 @@ export function syncWorktree(
 			conflicting: innerPending.conflicting,
 		};
 	}
-	const identityIssue = worktreeIdentityIssue(record.path, record.branch);
-	if (identityIssue) return { ok: false, fromBranch, ...identityIssue };
+	const identity = resolveWorktreeBranchIdentity(record);
+	if (!identity.ok) return { ok: false, fromBranch, reason: identity.reason, reasonZh: identity.reasonZh };
 	const fromProbe = probeRef(record.root, `refs/heads/${fromBranch}`);
 	if (fromProbe !== "present") {
 		return {
@@ -2664,8 +2698,8 @@ export function removeWorktree(
 	// Take realpath first (resolvable only while the directory still exists); it is still needed afterwards to derive the task index file.
 	const canonicalPath = canonicalDir(record.path);
 	if (!force && record.branch && existsSync(record.path)) {
-		const identityIssue = worktreeIdentityIssue(record.path, record.branch);
-		if (identityIssue) return { ok: false, ...identityIssue };
+		const identity = resolveWorktreeBranchIdentity(record);
+		if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
 	}
 	if (existsSync(record.path)) {
 		const removed = git(record.root, ["worktree", "remove", "--force", record.path]);
@@ -3019,12 +3053,12 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 
 	// As above: repoRoot(record.path) and record.path must be compared after normalization, otherwise symlink/case/separator differences are misjudged as a mismatch,
 	// and an isolated directory still holding deliverables is treated as a "never cleanable" leftover (inspect yields valid: true).
-	const identityIssue = worktreeIdentityIssue(record.path, record.branch || undefined);
-	if (identityIssue) {
+	const identity = resolveWorktreeBranchIdentity(record);
+	if (!identity.ok) {
 		return {
 			valid: true,
-			reason: identityIssue.reason,
-			reasonZh: identityIssue.reasonZh,
+			reason: identity.reason,
+			reasonZh: identity.reasonZh,
 			exists: true,
 			dirty: false,
 			aheadCommits: 0,
