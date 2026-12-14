@@ -269,6 +269,9 @@ export class WaitBarrierManager {
 				entry.collected.push({
 					taskId: id,
 					from: "steward",
+					// A closeout notice is a routine, closeout-style receipt: recording the urgency here keeps every collected item's urgency defined, so a
+					// sibling urgent alert releasing this batch can never upgrade this notice into a steer.
+					urgent: false,
 					text:
 						kind === "done"
 							? `[steward] task ${id} settled and accepted.`

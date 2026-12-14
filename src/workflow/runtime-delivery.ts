@@ -61,7 +61,11 @@ import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-
 import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
-export type ReceiptDelivery = "delivered" | "handover" | "unroutable";
+/**
+ * `delivered`=handed to the durable sink in this call, `parked`=still owed by an in-memory copy (boss queue while running, merge refill, batcher),
+ * `handover`=recipient unreachable and written to the department handover book, `unroutable`=nothing could take it.
+ */
+export type ReceiptDelivery = "delivered" | "parked" | "handover" | "unroutable";
 
 /**
  * Model-facing receipt text: return values from runtime org changes / worktree closures may carry `messageZh` (the human-side Chinese original).
@@ -508,33 +512,39 @@ export class DeliveryController {
 		// One snapshot before any delivery: `deliverBossDirect` flushes the parked copies it merges into its own payload, so re-checking inside the loop
 		// let an item that had already left inside a sibling payload look "fresh" again and be sent a second time.
 		const parkedAtRelease = collected.map((item) => parked(item));
-		// Whether the trigger's own copy is parked: its body and marker then belong to that parked copy's sink acknowledgement.
-		const triggerParked = parked({ taskId: triggerMeta.taskId, receiptVersion: triggerMeta.receiptVersion });
 		// Per receipt when any pair is parked, and also when an urgent receipt released a batch that still holds routine copies: merging them into one
 		// aggregate would upgrade those routine receipts to a steer and interrupt the boss's current turn for an unrelated closeout.
 		const split = parkedAtRelease.some(Boolean) || (urgent && collected.some((item) => item.urgent !== true));
 		if (split) {
 			// The batch header (early wake / timeout / interrupted note plus the still-in-flight list) belongs to no single receipt, so it rides on the first
-			// copy that really leaves: a split flush without it lost the in-flight list the boss needs to re-plan with.
+			// copy handed to the sink. It is burned on the first attempt, not on the first success: a parked/refused copy keeps that text and a second copy
+			// carrying the header again made the boss read the same early-wake preamble twice.
 			const bodies = collected.map((item) => item.text).join("\n\n---\n\n");
 			const header = text === bodies ? "" : text.slice(0, Math.max(0, text.length - bodies.length));
+			const triggerPairKnown = triggerMeta.taskId !== undefined && triggerMeta.receiptVersion !== undefined;
+			const isTrigger = (item: BufferedReceipt): boolean =>
+				item.taskId === triggerMeta.taskId && item.receiptVersion === triggerMeta.receiptVersion;
 			let sent = 0;
+			let triggerSent = false;
+			let headerUsed = false;
 			for (const [index, item] of collected.entries()) {
 				// Its own parked copy delivers this body and settles its marker; a second copy here would duplicate the text.
 				if (parkedAtRelease[index]) continue;
 				const pair = pairOf(item);
 				// Per-item urgency: an unrelated urgent receipt releasing this batch must not upgrade a routine one to a steer.
-				const outgoing = sent === 0 && header ? `${header}${item.text}` : item.text;
+				const outgoing = !headerUsed && header ? (headerUsed = true, `${header}${item.text}`) : item.text;
 				const delivered = this.deliverBossDirect(outgoing, item.urgent === true, pair);
 				// A failed or parked delivery keeps its own marker: the merge refill or the parked copy still owns that text.
 				if (!delivered) continue;
 				sent += 1;
+				if (isTrigger(item)) triggerSent = true;
 				if (settleNow) this.markReceiptsDoneFor([{ text: item.text, ...pair }]);
 			}
-			// `true` means "this receipt really left": an all-parked batch delivered nothing, and a parked trigger may only be settled by its parked copy,
-			// so claiming a routing here let the caller clear the marker before that copy ever flushed (a crash in between lost both body and notice).
-			if (sent === 0) return false;
-			return !triggerParked;
+			// `true` means "the receipt that triggered this flush really left": an all-parked batch delivered nothing, a parked trigger may only be settled by
+			// its parked copy, and a trigger refused while its siblings went out still owes its own body — claiming a routing in any of those cases let the
+			// caller clear the trigger's marker, so a crash before the refill flushed lost both the body and the notice.
+			if (triggerPairKnown) return triggerSent;
+			return sent > 0;
 		}
 		const done = this.barrierReceiptsDone(collected);
 		const delivered = this.deliverBossDirect(text, urgent, { ...triggerMeta, ...(done.length ? { receiptsDone: done } : {}) });
@@ -912,11 +922,13 @@ export class DeliveryController {
 			}
 			// Route the released aggregate exactly like a barrier release does: the collected receipts keep their versioned markers until each real sink
 			// settles them, so a manager parking the batch in memory still owes the notice after a crash.
-			this.deliverBarrierRelease(
+			const routed = this.deliverBarrierRelease(
 				{ owner, text: payload, collected: released.collected },
 				released.collected[0]?.taskId ?? "",
 			);
-			return { hadBarrier: true, delivered: true, remaining: released.remaining };
+			// `delivered` must mirror the real route: a refused or unroutable release still owes its markers, so reporting `true` here let the caller
+			// stop treating the batch as outstanding while the notice had never left.
+			return { hadBarrier: true, delivered: routed === "delivered", remaining: released.remaining };
 		}
 		return { hadBarrier: true, delivered: false, remaining: released.remaining };
 	}
@@ -1039,12 +1051,12 @@ export class DeliveryController {
 	deliverBarrierRelease(
 		entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] },
 		taskId: string,
-	): void {
-		if (!entry.text) return;
+	): ReceiptDelivery {
+		if (!entry.text) return "unroutable";
 		const receipts = this.barrierReceiptsDone(entry.collected);
 		// The merged text stands for every receipt in the batch: route it through the normal receipt path carrying their versioned markers, so each
 		// real sink (boss queue/file, manager insert, durable handover book) settles them and an in-memory park keeps them for the next recovery.
-		this.routeReceipt(entry.owner, entry.text, {
+		return this.routeReceipt(entry.owner, entry.text, {
 			from: "steward",
 			taskId,
 			department: this.host.team.members[entry.owner]?.department,
@@ -1136,10 +1148,11 @@ export class DeliveryController {
 			if (intercepted.action === "flush") {
 				// A released batch whose trigger copy stayed parked did not really route that marker: reporting a plain `delivered` there would let the caller
 				// treat the notice as out before the parked copy ever flushed, so the trigger's own sink acknowledgement decides.
-				return this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false) ? "delivered" : "unroutable";
+				return this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false) ? "delivered" : "parked";
 			}
-			this.deliverBossDirect(payload, isUrgent, meta);
-			return "delivered";
+			// `deliverBossDirect` reports whether the payload really left this process; a copy parked in a batcher or refilled after a capacity refusal is
+			// still owed (its marker stays set), so it must not be reported as delivered either — `parked` says "in memory, not routed yet".
+			return this.deliverBossDirect(payload, isUrgent, meta) ? "delivered" : "parked";
 		}
 		const flushedDone = intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
 		const routedMeta: ReceiptMeta = { ...meta, ...(flushedDone.length ? { receiptsDone: flushedDone } : {}) };

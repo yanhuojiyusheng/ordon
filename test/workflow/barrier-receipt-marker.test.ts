@@ -978,6 +978,148 @@ it("real delivery chain: two members' done reports batched by a boss barrier eac
 	}
 });
 
+it("real delivery chain: a capacity refusal on the triggering receipt keeps its marker, and the refill settles it once", () => {
+	// The trigger's own copy is the one refused while a sibling's copy already left. Claiming a routing here cleared the marker, so a crash between the
+	// refusal and the refill flush lost the body and the notice; the marker must survive until the refill really leaves.
+	const f = harness("real-refused-trigger");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rrt-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rrt-b", target: "w2", assigner: "boss" }).taskId;
+		const c = seedTask(f.paths, { taskId: "t-rrt-c", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rrt-1");
+		const api = (rt as unknown as { delivery: { deliverReport(...args: unknown[]): void } }).delivery;
+		const members = rt.team.members;
+		const report = (who: "w1" | "w2", taskId: string, body: string): void =>
+			api.deliverReport(members[who], { kind: "report", reportKind: "done", escalate: false, taskId, text: body }, { fields: { summary: body }, body, expectedVersion: 1 });
+		try {
+			const options = rt as unknown as { options: { deliverToBoss?: (text: string, mode?: string) => boolean } };
+			const realSink = options.options.deliverToBoss;
+			// A's copy (a completion receipt) parks while the boss is running; the trigger C is refused once and then refilled.
+			rt.setBossState("running");
+			report("w1", a, "A body");
+			expect(steerCount(rt, "boss"), "A's copy parks before the batch").toBe(1);
+			options.options.deliverToBoss = (text: string, mode?: string) =>
+				text.includes("C body") ? false : (realSink?.(text, mode) ?? true);
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			markPending(rt, c, 1);
+			barriers(rt).arm("boss", [a, b, c]);
+			rt.setBossState("idle");
+			// The parked copy of A is re-collected: it stays parked while B and C are fresh, so the release has to split per receipt.
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1))).toBe(false);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] C body", false, announcedDone(c, 1))).toBe(false);
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("B body").length - 1, `the sibling's copy really left: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, b), "the delivered sibling settles its marker").toBeUndefined();
+			expect(all.split("C body").length - 1, `the refused trigger has not left yet: ${JSON.stringify(f.bossMsgs)}`).toBe(0);
+			expect(pendingMarker(f.paths, c), "the refused trigger's marker must survive its refill").toBeDefined();
+			// Crash point: the process could die here. The refill flush is the only thing that still owes C, and it settles it exactly once.
+			options.options.deliverToBoss = realSink;
+			rt.flushFollowUps("boss");
+			rt.flushSteers("boss");
+			const after = f.bossMsgs.join("\n");
+			expect(after.split("C body").length - 1, `the refill delivers C exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, c), "the refill settles the trigger's marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("split flush: the batch header rides one copy only, even when the first copy parks while the boss is running", () => {
+	// The header used to be attached again whenever the previous copy had not reached the sink yet, so a parked routine copy plus the urgent steer both
+	// carried the same early-wake preamble and the boss read it twice.
+	const f = harness("header-once");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-ho-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-ho-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-ho-1");
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			barriers(rt).arm("boss", [a, b]);
+			rt.setBossState("running");
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1))).toBe(false);
+			// The urgent blocker releases the batch: A parks (queue, boss running) with the header, the blocker parks its own steer copy without it.
+			expect(
+				announceOf(rt).announceToBoss("[alert from Alex] B blocked", true, { taskId: b, receiptVersion: 1, settlesTask: true }),
+			).toBe(false);
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("early wake").length - 1, `the early-wake header must appear once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("A body").length - 1, `A body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B blocked").length - 1, `the blocker exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("releaseWaitBarrier reports the real route: a refused release keeps its markers", () => {
+	const f = harness("release-route");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rr-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rr-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rr-1");
+		try {
+			const options = rt as unknown as { options: { deliverToBoss?: (text: string, mode?: string) => boolean } };
+			const realSink = options.options.deliverToBoss;
+			markPending(rt, a, 1);
+			// A parks first (boss running), then is re-collected into the batch: B is still unsettled, so the barrier stays armed for the release.
+			rt.setBossState("running");
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			expect(followUpCount(rt, "boss"), "A is parked before the batch").toBe(1);
+			barriers(rt).arm("boss", [a, b]);
+			rt.setBossState("idle");
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			expect(barriers(rt).has("boss"), "B keeps the barrier armed").toBe(true);
+			options.options.deliverToBoss = () => false;
+			const refused = rt.releaseWaitBarrier("boss", "timeout");
+			expect(refused.hadBarrier, "the barrier really existed").toBe(true);
+			expect(refused.delivered, "a refused release must not claim delivery").toBe(false);
+			expect(pendingMarker(f.paths, a), "the notice is still owed after a refused release").toBeDefined();
+			options.options.deliverToBoss = realSink;
+			barriers(rt).arm("boss", [a, b]);
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			const routed = rt.releaseWaitBarrier("boss", "timeout");
+			expect(routed.delivered, "a real release reports delivery").toBe(true);
+			expect(pendingMarker(f.paths, a), "the real release settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("settle()'s synthetic closeout notice records its own routine urgency", () => {
+	const f = harness("settle-urgent");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-su-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-su-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-su-1");
+		try {
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			barriers(rt).arm("boss", [a, b]);
+			announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1));
+			const released = barriers(rt).settle(new Set([b]), "done");
+			expect(released.length, "the acceptance closeout releases the batch").toBe(1);
+			const synthetic = released[0]!.collected.find((item) => item.taskId === b);
+			expect(synthetic?.urgent, "the synthetic closeout notice must record routine urgency").toBe(false);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 type AnnounceInternals = {
 	announceToBoss(text: string, urgent: boolean, opts?: Record<string, unknown>): boolean;
 };
