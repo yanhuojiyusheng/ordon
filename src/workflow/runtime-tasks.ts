@@ -2130,16 +2130,9 @@ export class TaskController {
 		entry: { owner: string; text: string; collected: BufferedReceipt[] },
 		taskId: string,
 	): void {
-		const owner = entry.owner;
-		if (owner === "boss") {
-			this.host.deliverBossDirect(entry.text, false);
-			return;
-		}
-		this.host.deliverMemberDirect(owner, entry.text, {
-			from: "steward",
-			taskId,
-			department: this.host.team.members[owner]?.department,
-		});
+		// The delivery controller owns the routing (including the paused/stopped/handover cases) and, crucially, settles the versioned receipt markers of
+		// everything this batch carried only once it really left or landed in a durable queue; a barrier buffered merely in memory never clears a marker.
+		this.host.deliverBarrierRelease(entry, taskId);
 	}
 
 	async finishTask(

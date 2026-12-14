@@ -80,6 +80,8 @@ it('task-ledger-persist/I5-Success path regression: when registration persisted,
 	stubPool(rt);
 	rt.delivery.announceToBoss = (text, urgent, opts) => {
 		announced.push({ text, urgent, opts });
+		// The stub records instead of routing; report "routed" so marker-settling callers behave like the durable queue path.
+		return true;
 	};
 	const member = expectDefined(
 		rt.team.members.w1,

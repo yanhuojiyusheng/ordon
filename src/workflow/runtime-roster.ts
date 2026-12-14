@@ -1157,12 +1157,16 @@ export class RosterController {
 		);
 	}
 
+	/**
+	 * Persist one handover item. The return value reports whether it really landed in the durable handover book (`false` = no department, or the write fell back
+	 * to boss after closing/failure): callers settle a durable receipt marker only on `true`.
+	 */
 	queueHandover(
 		department: string | undefined,
 		item: Omit<HandoverItem, "id" | "at">,
 		options?: { silent?: boolean },
-	): void {
-		if (this.host.closing || this.host.stopped) return;
+	): boolean {
+		if (this.host.closing || this.host.stopped) return false;
 		const silent = options?.silent === true;
 		let saved: ReturnType<typeof pushHandover>;
 		try {
@@ -1172,10 +1176,10 @@ export class RosterController {
 				this.host.restoreReplayedBoss([
 					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
 				]);
-				return;
+				return false;
 			}
 			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${department}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
-			return;
+			return false;
 		}
 		if (silent) {
 			// Silent storage while paused or switching teams: never wake boss (prevents cross-team leakage), and never `deliverHandover` immediately to a manager being paused.
@@ -1184,7 +1188,7 @@ export class RosterController {
 					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
 				]);
 			}
-			return;
+			return Boolean(saved);
 		}
 		this.host.emitViz({
 			kind: "message",
@@ -1214,6 +1218,7 @@ export class RosterController {
 			void this.host.pool.insert(actingSuperior, notice).catch(() => {});
 		}
 		if (department && saved) void this.deliverHandover(department);
+		return Boolean(saved);
 	}
 
 	async hire(

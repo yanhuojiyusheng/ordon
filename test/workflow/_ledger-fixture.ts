@@ -640,6 +640,8 @@ export function observeDelivery(
 	const inserts: ObservedInsert[] = [];
 	runtime.delivery.announceToBoss = (text, urgent, opts) => {
 		announced.push({ text, urgent, opts });
+		// The stub records instead of routing; report "routed" so marker-settling callers behave like the durable queue path.
+		return true;
 	};
 	runtime.pool.insert = async (name, text, deliveryId) => {
 		inserts.push({ name, text, deliveryId });

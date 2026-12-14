@@ -25,7 +25,7 @@ import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
-import type { WaitBarrierManager } from "./wait-barrier.js";
+import type { BufferedReceipt, WaitBarrierManager } from "./wait-barrier.js";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -441,13 +441,16 @@ export interface RuntimeHost {
 		existing?: WorktreeRecord,
 		assigner?: string,
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
-	deliverBossDirect(text: string, urgent: boolean): void;
+	deliverBossDirect(text: string, urgent: boolean): boolean;
 	/** /** Take the replay queue (so `flushFollowUps` can merge deliveries); on failure, put the entries back in original order with `restoreReplayedBoss`. */
 	takeReplayedBoss(): QueuedFollowUp[];
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
 	/** /** Acknowledge buffer entries already delivered to Boss, and atomically remove the matching records from the persisted `boss-buffer.json`. */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void;
-	announceToBoss(text: string, urgent?: boolean): void;
+	/** `false` = only parked in an in-memory batcher or refused by the front end, so a durable receipt marker must stay set. */
+	announceToBoss(text: string, urgent?: boolean): boolean;
+	/** Deliver a released barrier aggregate and settle the markers of the receipts it carried, but only when it really left or landed durably. */
+	deliverBarrierRelease(entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] }, taskId: string): void;
 	deliverReceipt(
 		route: string,
 		text: string,
@@ -466,7 +469,8 @@ export interface RuntimeHost {
 	flushSteers(owner: string): boolean;
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void;
 	deliverHandover(department: string): Promise<number>;
-	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): void;
+	/** `true` = the item really landed in the durable handover book; a durable marker may only be settled then. */
+	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): boolean;
 	/** /** Record that `from` sent `target` a conversation/blocking report that awaits a reply, and clear `target`'s expectation of waiting on `from`. */
 	noteAwaitingReply(from: string, target: string): void;
 	/** /** Mark that a `talk` delivery to `target` is in flight, so the IPC window is not misjudged as an isolated idle wait. */

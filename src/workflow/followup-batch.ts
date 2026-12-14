@@ -33,6 +33,13 @@ export interface QueuedFollowUp {
 	department?: string;
 	/** Dedup/confirm ID once persisted to `boss-buffer.json`; removed from disk only after a successful delivery. */
 	persistedId?: string;
+	/** Version whose durable "receipt not routed" marker this item settles once it actually goes out (unset = the task's marker is cleared regardless of version). */
+	receiptVersion?: number;
+	/**
+	 * Versioned markers of the receipts merged into this item (an aggregated barrier batch, for instance). They are settled only together with this item,
+	 * so buffering the aggregate never counts as a routing.
+	 */
+	receiptsDone?: readonly { taskId: string; version: number }[];
 }
 
 export function mergeFollowUpTexts(items: readonly Pick<QueuedFollowUp, "text">[]): string {

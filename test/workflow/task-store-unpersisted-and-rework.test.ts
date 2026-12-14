@@ -343,6 +343,8 @@ it("task-ledger-persist/I3-Receipt registration not persisted: body delivered as
 	// Input capture for the barrier/delivery entry points: `settlesTask` and doneHint are both read from here.
 	rt.delivery.announceToBoss = (text, urgent, opts) => {
 		announced.push({ text, urgent, opts });
+		// The stub records instead of routing; report "routed" so marker-settling callers behave like the durable queue path.
+		return true;
 	};
 	// Placeholder: none of these two in-memory sets may be dropped while unpersisted.
 	const pendingEntry = {

@@ -29,6 +29,11 @@ export interface BufferedReceipt {
 	department?: string;
 	text: string;
 	/**
+	 * Durable "receipt not routed" marker version carried by this buffered receipt. The buffer itself only lives in memory, so its marker stays set
+	 * until the batch really leaves (flush/release/handover); a restart in between must still recover the acceptance notice.
+	 */
+	receiptVersion?: number;
+	/**
   * Whether this receipt means "that task has ended" - only closeout-style receipts shrink `remaining`.
   * The caller passes `true` after verifying attribution (`taskMatchesSender`).
 	 */
@@ -107,6 +112,11 @@ export class WaitBarrierManager {
 		return this.barriers.has(owner);
 	}
 
+	/** Every owner currently holding a barrier (used to persist member-side buffers before shutdown). */
+	owners(): string[] {
+		return [...this.barriers.keys()];
+	}
+
 	get(owner: string): BarrierEntry | undefined {
 		return this.barriers.get(owner);
 	}
@@ -158,6 +168,7 @@ export class WaitBarrierManager {
 				department: receipt.department,
 				text: receipt.text,
 				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
+				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
 			});
 			this.barriers.delete(owner);
 			const remaining = [...entry.remaining];
@@ -174,12 +185,23 @@ export class WaitBarrierManager {
 		if (!inBatch || !settles) return { action: "pass" };
 
 		entry.remaining.delete(taskId!);
-		entry.collected.push({
-			taskId,
-			from: receipt.from,
-			department: receipt.department,
-			text: receipt.text,
-		});
+		// A retried/replayed delivery of the very same receipt must not be collected twice: one marker version is one notice, and a duplicate copy would
+		// reach the superior a second time when the batch flushes. A newer submission carries a newer version and is collected on its own.
+		const alreadyHeld =
+			receipt.receiptVersion !== undefined &&
+			entry.collected.some(
+				(item) =>
+					item.taskId === taskId && item.receiptVersion === receipt.receiptVersion && item.text === receipt.text,
+			);
+		if (!alreadyHeld) {
+			entry.collected.push({
+				taskId,
+				from: receipt.from,
+				department: receipt.department,
+				text: receipt.text,
+				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
+			});
+		}
 
 		if (entry.remaining.size === 0) {
 			this.barriers.delete(owner);

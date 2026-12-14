@@ -568,6 +568,8 @@ export class StewardRuntime {
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
 			acknowledgePersistedBossBuffer: (items) => rt.acknowledgePersistedBossBuffer(items),
 			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
+			/** Deliver a released barrier aggregate and settle the markers of the receipts it carried (only once it really left or landed durably). */
+			deliverBarrierRelease: (entry, taskId) => rt.delivery.deliverBarrierRelease(entry, taskId),
 			deliverReceipt: (route, text, meta) => rt.deliverReceipt(route, text, meta),
 			deliverMemberDirect: (route, text, meta) => rt.delivery.deliverMemberDirect(route, text, meta),
 			deliverSuperiorFollowUp: (owner, item) => rt.delivery.deliverSuperiorFollowUp(owner, item),
@@ -852,6 +854,9 @@ export class StewardRuntime {
 		unregisterRuntimeInstance(this.instanceId);
 		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
+		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
+		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps.
+		this.delivery.preserveWaitBarriers();
 		this.tracker.flushActiveDurations();
 		this.stopped = true;
 		this.closing = true;
@@ -2067,8 +2072,8 @@ export class StewardRuntime {
 		this.options.deliverToBoss(messageFrom("user", text), "steer");
 	}
 
-	announceToBoss(text: string, urgent = false): void {
-		this.delivery.announceToBoss(text, urgent);
+	announceToBoss(text: string, urgent = false): boolean {
+		return this.delivery.announceToBoss(text, urgent);
 	}
 
 	flushFollowUps(owner: string): boolean {

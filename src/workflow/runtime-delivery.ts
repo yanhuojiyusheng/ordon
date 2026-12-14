@@ -77,6 +77,10 @@ interface ReceiptMeta {
 	generation?: number;
 	urgent?: boolean;
 	settlesTask?: boolean;
+	/** The deliverable version whose durable "receipt not routed" marker is settled once this receipt really goes out (recovery path). */
+	receiptVersion?: number;
+	/** Versioned markers of receipts merged into this delivery (an aggregated barrier batch): settled only when this text really leaves. */
+	receiptsDone?: readonly { taskId: string; version: number }[];
 }
 
 /** In-lock result of the delivery registration: only `registered` means "in-lock, the sender really owned it and it is on disk". */
@@ -174,6 +178,7 @@ export class DeliveryController {
 	}
 
 	private handoverFollowUps(owner: string, items: readonly QueuedFollowUp[], department?: string): void {
+		const persisted: QueuedFollowUp[] = [];
 		for (const entry of items) {
 			const dept = entry.department ?? department;
 			const item = { kind: entry.kind ?? "receipt", from: entry.from ?? "?", to: owner, taskId: entry.taskId, text: entry.text };
@@ -182,15 +187,17 @@ export class DeliveryController {
 				if (!dept) continue;
 				try {
 					pushHandover(this.host.paths, dept, item);
+					persisted.push(entry);
 				} catch (error) {
 					this.host.onWarning(`failed to save unsent receipt for ${owner}: ${String(error)}`);
 				}
-			} else {
-				this.host.queueHandover(dept, item);
+			} else if (this.host.queueHandover(dept, item)) {
+				persisted.push(entry);
 			}
 		}
-		// The handover queue is durable, so the receipt counts as routed and its marker is settled.
-		this.markReceiptsDoneFor(items);
+		// Only a receipt that really landed in the durable handover book counts as routed; one without a department (or whose write fell back to boss)
+		// keeps its marker, so a restart still recovers the notice instead of silently dropping it.
+		this.markReceiptsDoneFor(persisted);
 	}
 
 	private buildCapacityInput(owner: string): CapacityInput | undefined {
@@ -297,9 +304,21 @@ export class DeliveryController {
 
 	/** Clear pending receipt markers for batched items whose text just went out (the exact version is unknown here, so any pending marker of that task is settled). */
 	private markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void {
-		for (const taskId of new Set(items.flatMap((entry) => entry.taskId ? [entry.taskId] : []))) {
-			this.markDeliverableReceiptDone(taskId);
+		for (const entry of items) {
+			if (entry.taskId) this.markDeliverableReceiptDone(entry.taskId, entry.receiptVersion);
+			for (const receipt of entry.receiptsDone ?? []) this.markDeliverableReceiptDone(receipt.taskId, receipt.version);
 		}
+	}
+
+	/** Versioned markers carried by a released barrier batch; they settle only when the aggregated text really leaves this process. */
+	private barrierReceiptsDone(
+		collected: readonly Pick<BufferedReceipt, "taskId" | "receiptVersion">[],
+	): { taskId: string; version: number }[] {
+		const done: { taskId: string; version: number }[] = [];
+		for (const item of collected) {
+			if (item.taskId && item.receiptVersion !== undefined) done.push({ taskId: item.taskId, version: item.receiptVersion });
+		}
+		return done;
 	}
 
 	/**
@@ -320,7 +339,7 @@ export class DeliveryController {
 		}
 	}
 
-	deliverBossDirect(text: string, urgent: boolean): void {
+	deliverBossDirect(text: string, urgent: boolean): boolean {
 		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
@@ -329,7 +348,7 @@ export class DeliveryController {
 				// While the boss is running the current turn, stash multi-way steers and inject them merged at the turn_end boundary,
 				// so several steers do not each break into their own turn, without adding latency.
 				this.host.steerBatcher.enqueue("boss", { text });
-				return;
+				return false;
 			}
 			if (this.coalesceConfig().delayMs > 0) {
 				// While boss is idle/waiting, coalesce back-to-back report/steer bursts inside a short micro-window so they wake boss in one merged message.
@@ -338,13 +357,16 @@ export class DeliveryController {
 					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
 					this.flushFollowUps("boss");
 				});
-				return;
+				return false;
 			}
 			const existing = this.host.steerBatcher.flush("boss");
 			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
-			if (!this.deliverToBossWithCapacity(payload, "steer")) this.requeueBossPayload(stripCapacityFooter(payload));
-			return;
+			if (!this.deliverToBossWithCapacity(payload, "steer")) {
+				this.requeueBossPayload(stripCapacityFooter(payload));
+				return false;
+			}
+			return true;
 		}
 		if (this.host.bossState === "running") {
 			// Only auto mode upgrades to steer once 5 are batched; an explicit `bossDelivery: "queue"` is held to queue and never force-interrupted.
@@ -359,7 +381,7 @@ export class DeliveryController {
 					this.host.steerBatcher.enqueue("boss", entry);
 				}
 			}
-			return;
+			return false;
 		}
 		if (this.coalesceConfig().delayMs > 0) {
 			this.host.followUpBatcher.enqueue("boss", { text }, { allowSteer: false });
@@ -367,7 +389,7 @@ export class DeliveryController {
 				if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
 				this.flushFollowUps("boss");
 			});
-			return;
+			return false;
 		}
 		const existingSteer = this.host.steerBatcher.flush("boss");
 		const existingFollowUp = this.host.followUpBatcher.flush("boss");
@@ -380,7 +402,11 @@ export class DeliveryController {
 		// What is refilled is the merged block, not `existing.items`: the boss side only consumes the body; splitting it would shuffle order and
 		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
 		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
-		if (!this.deliverToBossWithCapacity(payload, "queue")) this.requeueBossPayload(stripCapacityFooter(payload));
+		if (!this.deliverToBossWithCapacity(payload, "queue")) {
+			this.requeueBossPayload(stripCapacityFooter(payload));
+			return false;
+		}
+		return true;
 	}
 
 
@@ -452,6 +478,8 @@ export class DeliveryController {
 				return false;
 			}
 			this.host.acknowledgePersistedBossBuffer(deliveredItems);
+			// The whole batch really left: settle the markers it carried (a member receipt that had been merged into it, for instance).
+			this.markReceiptsDoneFor(deliveredItems);
 			return true;
 		}
 		const flushed = this.host.followUpBatcher.flush(owner);
@@ -466,28 +494,34 @@ export class DeliveryController {
 		return true;
 	}
 
+	/**
+	 * Route a message to the boss; returns whether it really left this process (false = only parked in an in-memory batcher, or the front end refused it).
+	 * Callers settle durable receipt markers on `true` only.
+	 */
 	announceToBoss(
 		text: string,
 		urgent = false,
-		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean } = {},
-	): void {
+		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number } = {},
+	): boolean {
 		const barriers = this.host.waitBarriers;
 		// No barrier, or neither urgent nor settling (e.g. rejected items that cannot be classed into this batch keep the old path) → keep existing delivery semantics.
 		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
-			this.deliverBossDirect(text, urgent);
-			return;
+			return this.deliverBossDirect(text, urgent);
 		}
 		const receipt: BufferedReceipt & { urgent?: boolean } = { from: "steward", text, urgent };
 		if (opts.taskId) receipt.taskId = opts.taskId;
 		if (opts.settlesTask !== undefined) receipt.settlesTask = opts.settlesTask;
 		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;
+		if (opts.receiptVersion !== undefined) receipt.receiptVersion = opts.receiptVersion;
 		const outcome = barriers.intercept("boss", receipt);
 		if (outcome.action === "flush") {
-			this.deliverBossDirect(outcome.text, outcome.urgent);
-			return;
+			const delivered = this.deliverBossDirect(outcome.text, outcome.urgent);
+			// One real routing settles every receipt merged into this batch; a refused/parked delivery keeps them for recovery.
+			if (delivered) this.markReceiptsDoneFor([{ text: outcome.text, receiptsDone: this.barrierReceiptsDone(outcome.collected) }]);
+			return delivered;
 		}
-		if (outcome.action === "buffered") return;
-		this.deliverBossDirect(text, urgent);
+		if (outcome.action === "buffered") return false;
+		return this.deliverBossDirect(text, urgent);
 	}
 
 	/**
@@ -612,9 +646,10 @@ export class DeliveryController {
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void {
 		this.cancelIdleCoalesce(owner);
 		const released = this.host.waitBarriers.release(owner, "interrupted");
+		const storedBarrierReceipts: QueuedFollowUp[] = [];
 		if (released?.collected.length) {
 			for (const item of released.collected) {
-				this.host.queueHandover(
+				const stored = this.host.queueHandover(
 					item.department ?? department,
 					{
 						kind: "receipt",
@@ -625,6 +660,13 @@ export class DeliveryController {
 					},
 					options,
 				);
+				if (stored) {
+					storedBarrierReceipts.push({
+						text: item.text,
+						...(item.taskId ? { taskId: item.taskId } : {}),
+						...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+					});
+				}
 			}
 		}
 		const parked = [...this.host.steerBatcher.take(owner), ...this.host.followUpBatcher.take(owner)];
@@ -643,6 +685,45 @@ export class DeliveryController {
 		}
 		// The handover book is durable, so those receipts count as routed: a marker left set would make the next replay recover a second copy.
 		this.markReceiptsDoneFor(parked);
+		// Barrier-buffered receipts are settled individually by version: only the ones whose item really landed in the handover book count as routed,
+		// so a barrier released without a durable destination keeps its markers for the next replay.
+		if (storedBarrierReceipts.length > 0) this.markReceiptsDoneFor(storedBarrierReceipts);
+	}
+
+	/**
+	 * Deliver the aggregated text of a released barrier (settle/timeout/stop settle) and settle the versioned markers of every receipt it carried,
+	 * but only once the text really left this process (boss: handed to the durable boss queue; member: inserted or written to the durable handover book).
+	 */
+	/** Delivery verdict for a released barrier entry; `unroutable` keeps the merged receipts' markers set for the next recovery. */
+	deliverBarrierRelease(
+		entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] },
+		taskId: string,
+	): void {
+		if (!entry.text) return;
+		const receipts = this.barrierReceiptsDone(entry.collected);
+		if (entry.owner === "boss") {
+			if (this.deliverBossDirect(entry.text, false)) {
+				if (receipts.length > 0) this.markReceiptsDoneFor([{ text: entry.text, receiptsDone: receipts }]);
+			}
+			return;
+		}
+		const verdict = this.deliverMemberDirect(entry.owner, entry.text, {
+			from: "steward",
+			taskId,
+			department: this.host.team.members[entry.owner]?.department,
+		});
+		// A manager's follow-up batcher and the handover book are the only durable-enough handoffs here; `unroutable` means nobody recorded it.
+		if (verdict !== "unroutable" && receipts.length > 0) {
+			this.markReceiptsDoneFor([{ text: entry.text, receiptsDone: receipts }]);
+		}
+	}
+
+	/** Persist every member-side barrier's buffered receipts into the durable handover book before the runtime gate closes (boss has its own replay channel). */
+	preserveWaitBarriers(): void {
+		for (const owner of this.host.waitBarriers.owners()) {
+			if (owner === "boss") continue;
+			this.handoverWaitBarrier(owner, this.host.team.members[owner]?.department, { silent: true });
+		}
 	}
 
 	/** After dispatch a lost acknowledgement can mean the session already accepted the message. Never replay blindly. */
@@ -1293,16 +1374,34 @@ export class DeliveryController {
 					const recoveredText = `[deliver v${version} from ${from}]${event.taskId ? ` (task ${event.taskId})` : ""} (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed and nothing was rewritten)\n${recoveredBody}${recoveredHint}`;
 					const recoveredRoute = replayedAssigner === "boss" || !dept ? "boss" : replayedAssigner || "boss";
 					if (recoveredRoute === "boss") {
-						this.announceToBoss(recoveredText, false, {
+						const routed = this.announceToBoss(recoveredText, false, {
 							...(event.taskId ? { taskId: event.taskId } : {}),
 							settlesTask: true,
 							deferrable: true,
+							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
 						});
+						// The boss queue is durable, so queueing already means routed; a barrier-buffered copy is not (it would be lost on a stop), so the marker stays.
+						if (routed && event.taskId && replayedReceiptPendingVersion !== undefined) {
+							this.markDeliverableReceiptDone(event.taskId, replayedReceiptPendingVersion);
+						}
+					} else if (
+						this.host.waitBarriers
+							.get(recoveredRoute)
+							?.collected.some(
+								(item) =>
+									item.taskId === event.taskId &&
+									(replayedReceiptPendingVersion === undefined || item.receiptVersion === replayedReceiptPendingVersion),
+							)
+					) {
+						// The barrier still holds this very receipt: it reaches the manager when the batch flushes, so a replay must not add a second copy.
+						// The marker stays set until that flush settles it by version.
 					} else {
-						this.deliverReceipt(recoveredRoute, recoveredText, { ...(event.taskId ? { taskId: event.taskId } : {}) });
-					}
-					if (event.taskId && replayedReceiptPendingVersion !== undefined) {
-						this.markDeliverableReceiptDone(event.taskId, replayedReceiptPendingVersion);
+						// A manager receipt can only sit in an in-memory batcher here: the marker stays set until the real routing point (insert success,
+						// durable handover, or the batcher flush) settles it by version, so a crash before that still recovers the notice.
+						this.deliverReceipt(recoveredRoute, recoveredText, {
+							...(event.taskId ? { taskId: event.taskId } : {}),
+							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
+						});
 					}
 				}
 				return;
@@ -1499,15 +1598,18 @@ export class DeliveryController {
 			if (!isProgress && !isDone) {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
-			this.announceToBoss(`${header}\n${deliveredBody}${doneHint}${unregisteredNote}`, urgent, {
+			const routed = this.announceToBoss(`${header}\n${deliveredBody}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 				settlesTask: settled,
 				// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
 				// but an escalated alert (escalate) must arrive immediately and never be demoted to queued by isDone.
 				deferrable: isDone && !escalate,
+				// The buffered copy carries its own marker version, so only a real routing settles it.
+				...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 			});
-			markReceiptDone();
+			// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
+			if (routed) markReceiptDone();
 
 			if (criticalEscalate && dept) {
 				const mgrName = upOf(this.host.team, sender);
@@ -1585,13 +1687,20 @@ export class DeliveryController {
 					settlesTask: settled,
 					// A completion receipt of an escalated alert must likewise arrive immediately.
 					deferrable: isDone && !escalate,
+					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 				})
 				: undefined;
 			if (intercepted?.action === "buffered") {
-				markReceiptDone();
+				// A buffered copy only lives in this process's memory (a stop clears the barrier): it is not a routing yet, so the durable marker stays set and
+				// a restart still recovers the acceptance notice. The batch's real release (flush/release/handover) settles it by version.
 				return;
 			}
 			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
+			// Every receipt merged into a flushed batch counts as routed exactly when that batch really leaves (or lands in a durable queue).
+			const flushedReceipts = intercepted && intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
+			const settleFlushed = (): void => {
+				if (flushedReceipts.length > 0) this.markReceiptsDoneFor([{ text: payload, receiptsDone: flushedReceipts }]);
+			};
 			if (urgent && recipient.role === "manager") {
 				const isRunning = this.host.tracker.get(recipient.name)?.state === "running";
 				if (!isRunning && this.coalesceConfig().delayMs > 0) {
@@ -1599,8 +1708,10 @@ export class DeliveryController {
 						text: payload,
 						kind: "report",
 						from,
-						taskId: event.taskId,
+						...(event.taskId ? { taskId: event.taskId } : {}),
 						department: targetDept,
+						...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+						...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
 					});
 					this.scheduleIdleCoalesce(recipient.name, () => this.flushManagerIdleSteers(recipient.name));
 					// The marker stays set here on purpose: the item only lives in the in-memory batcher, and clearing it before the batch really reaches the
@@ -1616,16 +1727,23 @@ export class DeliveryController {
 				() => {
 					decorated?.commit();
 					markReceiptDone();
+					settleFlushed();
 				},
 				() => {
-					this.host.queueHandover(targetDept, { ...item, text: payload });
+					this.host.queueHandover(targetDept, {
+						...item,
+						text: payload,
+						...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
+					});
 					markReceiptDone();
+					settleFlushed();
 				},
 			);
 			return;
 		}
-		this.host.queueHandover(targetDept, item);
-		markReceiptDone();
+		// No deliverable recipient: only a receipt that really landed in the durable handover book counts as routed. When the write falls back to boss
+		// (closing, or no department) the marker stays set, so a restart still recovers the notice.
+		if (this.host.queueHandover(targetDept, item)) markReceiptDone();
 	}
 
 	/** Clear the durable "receipt not routed" marker once the superior's receipt really left this process (best effort: a lost clear costs at most one extra notice on replay). */
