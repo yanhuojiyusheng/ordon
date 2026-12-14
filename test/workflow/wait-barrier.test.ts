@@ -431,14 +431,23 @@ it("barrier/F7-6: an urgent receipt breaks the barrier immediately and lists the
 		);
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(!f.barrier("boss"), "an urgent receipt must break the barrier immediately").toBeTruthy();
+		// Per-item urgency: the routine done keeps its queue delivery (it must not be upgraded into a steer) and only the blocker steers; the batch header
+		// with the still-in-flight list rides on the first copy that leaves.
 		expect(
-			f.bossMsgs.length === 1 && f.bossMsgs[0]!.delivery === "steer",
-			`the urgent path must use steer: ${JSON.stringify(f.bossMsgs)}`,
+			f.bossMsgs.length === 2 &&
+				f.bossMsgs[0]!.delivery === "queue" &&
+				f.bossMsgs[1]!.delivery === "steer",
+			`the routine done must stay queued and only the blocker may steer: ${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(
 			f.bossMsgs[0]!.text.includes("early wake") &&
-				f.bossMsgs[0]!.text.includes(b.taskId),
-			`the early wake-up must list the tasks still in flight: ${f.bossMsgs[0]!.text}`,
+				f.bossMsgs[0]!.text.includes(`still in flight: ${b.taskId}`) &&
+				f.bossMsgs[0]!.text.includes("A is fixed"),
+			`the early wake-up must name the tasks still in flight and carry the buffered done: ${f.bossMsgs[0]!.text}`,
+		).toBeTruthy();
+		expect(
+			f.bossMsgs[1]!.text.includes("hit a hard blocker"),
+			`the blocker itself must go out as the steer copy: ${f.bossMsgs[1]!.text}`,
 		).toBeTruthy();
 
 		// A failure from a foreign id is genuinely urgent too: it must break the screen and must not be downgraded to a direct delivery that leaves the latch hanging.
@@ -2002,16 +2011,22 @@ it("barrier/F7-16: a buffered done plus a stuck alert must not drop an in-flight
 		expect(!f.barrier("boss"), "a stuck alert must break the barrier and wake the boss at once").toBeTruthy();
 		expect(
 			f.bossMsgs.length,
-			`one aggregate receipt must be delivered, actual ${JSON.stringify(f.bossMsgs)}`,
-		).toBe(1);
-		const text = f.bossMsgs[0]!.text;
+			`two copies must be delivered, actual ${JSON.stringify(f.bossMsgs)}`,
+		).toBe(2);
+		// The buffered done stays queued with the batch header (in-flight list included), the stuck alert steers on its own.
+		const buffered = f.bossMsgs[0]!;
+		const alert = f.bossMsgs[1]!;
 		expect(
-			text.includes(`still in flight: ${b.taskId}`),
-			`the stuck alert must keep w2 in the in-flight list: ${text}`,
+			buffered.delivery === "queue" && alert.delivery === "steer",
+			`the buffered done must stay queued and the alert must steer: ${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 		expect(
-			text.includes("may be stuck") && text.includes("A is fixed"),
-			`the aggregate receipt must contain both the alert and the buffered done: ${text}`,
+			buffered.text.includes(`still in flight: ${b.taskId}`),
+			`the stuck alert must keep w2 in the in-flight list: ${buffered.text}`,
+		).toBeTruthy();
+		expect(
+			alert.text.includes("may be stuck") && buffered.text.includes("A is fixed"),
+			`the alert and the buffered done must both arrive, each on its own copy: ${JSON.stringify(f.bossMsgs)}`,
 		).toBeTruthy();
 	} finally {
 		await f.shutdown();

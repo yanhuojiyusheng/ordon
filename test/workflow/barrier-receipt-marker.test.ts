@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
@@ -970,6 +970,212 @@ it("real delivery chain: two members' done reports batched by a boss barrier eac
 			expect(all.split("B body").length - 1, `B body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 			expect(pendingMarker(f.paths, a), "the collected receipt's marker settles").toBeUndefined();
 			expect(pendingMarker(f.paths, b), "the triggering receipt's marker settles").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+type AnnounceInternals = {
+	announceToBoss(text: string, urgent: boolean, opts?: Record<string, unknown>): boolean;
+};
+
+const announceOf = (runtime: StewardRuntime): AnnounceInternals =>
+	(runtime as unknown as { delivery: AnnounceInternals }).delivery;
+
+const announcedDone = (taskId: string, version: number): Record<string, unknown> => ({
+	taskId,
+	receiptVersion: version,
+	settlesTask: true,
+	deferrable: true,
+});
+
+const batchOf = (runtime: StewardRuntime, owner: string, kind: "queue" | "steer") => {
+	const internals = runtime as unknown as {
+		followUpBatcher: { items(name: string): readonly Record<string, unknown>[] };
+		steerBatcher: { items(name: string): readonly Record<string, unknown>[] };
+	};
+	return kind === "queue" ? internals.followUpBatcher.items(owner) : internals.steerBatcher.items(owner);
+};
+
+it("all-parked batch: the announce path reports not routed and keeps every marker until the parked copies flush", () => {
+	// `deliverBarrierBatch` used to return `true` whenever the loop finished, even when every collected pair was parked and nothing left: the caller then
+	// cleared the trigger's marker (and wrote its route) before the parked copy flushed, so a crash in that window lost both the body and the notice.
+	const f = harness("all-parked");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-ap-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-ap-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-ap-1");
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			rt.setBossState("running");
+			// Both copies park in the in-memory boss batch before any barrier watches them.
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1))).toBe(false);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1))).toBe(false);
+			expect(followUpCount(rt, "boss"), "both copies are parked").toBe(2);
+			// A barrier covering both re-receives the same versions: nothing is fresh, so nothing may claim a routing.
+			barriers(rt).arm("boss", [a, b]);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1)), "A's copy is still parked").toBe(false);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1)), "an all-parked batch delivered nothing").toBe(false);
+			expect(f.bossMsgs.length, "no body left yet").toBe(0);
+			expect(pendingMarker(f.paths, a), "A's marker waits for its parked copy").toBe(true);
+			expect(pendingMarker(f.paths, b), "B's marker waits for its parked copy").toBe(true);
+			// The parked copies flush: each body leaves once and each marker settles then, and only then.
+			rt.setBossState("idle");
+			expect(rt.flushFollowUps("boss")).toBe(true);
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("A body").length - 1, `A body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B body").length - 1, `B body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the parked copy settles A").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the parked copy settles B").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("parked trigger with a fresh sibling: both bodies leave once and settle at the sink that really took them", () => {
+	// The trigger pair being parked used to fold or break the rest of the batch: the fresh sibling must still leave (here the queue merge takes the parked
+	// copy along), every body appears once, and every marker settles at the sink that really accepted the payload.
+	const f = harness("parked-trigger");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-pt-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-pt-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-pt-1");
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			// Only B's copy parks first; A still has no copy anywhere.
+			rt.setBossState("running");
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1))).toBe(false);
+			expect(followUpCount(rt, "boss")).toBe(1);
+			rt.setBossState("idle");
+			barriers(rt).arm("boss", [a, b]);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1)), "A waits for its batch").toBe(false);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1)), "the trigger copy is parked, nothing to report").toBe(false);
+			// A really left, and the queue merge took B's parked copy along: every body appears once and every marker settles at the sink that accepted it.
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("A body").length - 1, `A body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B body").length - 1, `B body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the fresh sibling settles its own marker").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the merged parked copy settles its marker too").toBeUndefined();
+			expect(followUpCount(rt, "boss"), "the merge took the parked copy, nothing is left behind").toBe(0);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("merge of a parked v1 into v2: both markers and both routes settle, so no already-delivered v1 replay follows", () => {
+	// `deliverBossDirect` merged the parked v1 copy into the v2 payload but settled only v2 (`markReceiptsDoneFor([item])`): the v1 pair never reached the
+	// routing ledger, so a restart replayed a body that had already gone out.
+	const f = harness("merge-versions");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-mv-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-mv-1");
+		try {
+			markPending(rt, a, 1);
+			rt.setBossState("running");
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A v1 body", false, announcedDone(a, 1))).toBe(false);
+			expect(followUpCount(rt, "boss"), "v1 parks").toBe(1);
+			markPending(rt, a, 2);
+			rt.setBossState("idle");
+			expect(announceOf(rt).announceToBoss("[deliver v2 from Alex] A v2 body", false, announcedDone(a, 2))).toBe(true);
+			const all = f.bossMsgs.join("\n");
+			expect(f.bossMsgs.length, `one merged payload: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("A v1 body").length - 1, "the merged v1 body went out exactly once").toBe(1);
+			expect(all.split("A v2 body").length - 1).toBe(1);
+			expect(pendingMarker(f.paths, a), "the current marker settles").toBeUndefined();
+			const routes = JSON.parse(readFileSync(join(f.paths.root, "receipt-routes.json"), "utf8")) as {
+				routes?: { taskId?: string; version?: number }[];
+			};
+			const versions = (routes.routes ?? []).filter((route) => route.taskId === a).map((route) => route.version).sort();
+			expect(versions, `both versions are recorded as routed: ${JSON.stringify(routes)}`).toEqual([1, 2]);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("capacity failure inside a released batch: the parked copies merged into the next payload settle with it and nothing duplicates", () => {
+	// A parked copy (A) plus two fresh copies: B is refused by capacity and refills, then C succeeds and its payload takes both A and B out. Settling only
+	// the new item left A and B pending, so the next boot replayed bodies that had already gone out inside C's payload.
+	const f = harness("capacity-merge");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-cm-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-cm-b", target: "w2", assigner: "boss" }).taskId;
+		const c = seedTask(f.paths, { taskId: "t-cm-c", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-cm-1");
+		const options = rt as unknown as { options: { deliverToBoss?: (text: string, mode?: string) => boolean } };
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			markPending(rt, c, 1);
+			// A parks while the boss is running and no barrier watches it yet.
+			rt.setBossState("running");
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1))).toBe(false);
+			expect(followUpCount(rt, "boss"), "A is parked").toBe(1);
+			rt.setBossState("idle");
+			const realSink = options.options.deliverToBoss;
+			let refusals = 1;
+			options.options.deliverToBoss = (text: string, mode?: string) =>
+				(refusals-- > 0 ? false : (realSink?.(text, mode) ?? true));
+			barriers(rt).arm("boss", [a, b, c]);
+			// The parked copy of A is re-collected into the batch: it stays parked (its own copy owns the body) while B and C are fresh.
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1))).toBe(false);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", false, announcedDone(b, 1))).toBe(false);
+			// B's first attempt is refused (it refills), then C really leaves and takes the refilled B (and the parked A) with it.
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Blake] C body", false, announcedDone(c, 1))).toBe(true);
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("A body").length - 1, `A body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B body").length - 1, `B body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("C body").length - 1, `C body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the merged parked copy settles A").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the merged refill settles B").toBeUndefined();
+			expect(pendingMarker(f.paths, c), "C settles too").toBeUndefined();
+			expect(followUpCount(rt, "boss"), "nothing was left behind in the buffer").toBe(0);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("per-item urgency: a routine receipt released by an urgent sibling is queued, never steered", () => {
+	// Every item inherited the batch's `urgent` flag: an unrelated urgent receipt releasing the batch turned a routine closeout into a steer that interrupted
+	// the boss's current turn.
+	const f = harness("per-item-urgency");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-pu-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-pu-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-pu-1");
+		try {
+			rt.setBossState("running");
+			barriers(rt).arm("boss", [a, b]);
+			expect(announceOf(rt).announceToBoss("[deliver v1 from Alex] A body", false, announcedDone(a, 1))).toBe(false);
+			expect(steerCount(rt, "boss"), "the routine copy waits in the batch").toBe(0);
+			// The urgent receipt breaks the batch: B steers, A must stay queued.
+			expect(
+				announceOf(rt).announceToBoss("[deliver v1 from Blake] B body", true, {
+					...announcedDone(b, 1),
+					deferrable: false,
+				}),
+			).toBe(false);
+			const queued = batchOf(rt, "boss", "queue");
+			const steered = batchOf(rt, "boss", "steer");
+			expect(steered.some((item) => String(item.text ?? "").includes("B body")), `B steers: ${JSON.stringify(steered)}`).toBe(true);
+			expect(queued.some((item) => String(item.text ?? "").includes("A body")), `A stays queued: ${JSON.stringify(queued)}`).toBe(true);
+			expect(steered.some((item) => String(item.text ?? "").includes("A body")), "a routine receipt must never be steered").toBe(false);
 		} finally {
 			rt.stop();
 		}

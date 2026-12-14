@@ -115,8 +115,16 @@ it("aggregate wait: failure alerts and timeouts flush buffered receipts immediat
 		expect(delivered.length, "the w1 completion should buffer first").toBe(0);
 		gates.get("w2").resolve();
 		await runtime.settlePending(2000);
-		expect(delivered.length === 1 && delivered[0]?.delivery === "steer", `a failure should break the barrier via steer immediately: ${JSON.stringify(delivered)}`).toBeTruthy();
-		expect(delivered[0]?.text.includes("w1 completed normally") && delivered[0]?.text.includes("test failed"), `the buffered receipt and failure details should come out together: ${delivered[0]?.text}`).toBeTruthy();
+		// Per-item urgency: the buffered normal completion keeps its queue delivery (no upgrade to steer) and only the failure steers; the early-wake header
+		// rides on the first copy, so both bodies come out together in the same turn.
+		expect(
+			delivered.length === 2 && delivered[0]?.delivery === "queue" && delivered[1]?.delivery === "steer",
+			`a failure must steer while the buffered receipt stays queued: ${JSON.stringify(delivered)}`,
+		).toBeTruthy();
+		expect(
+			delivered[0]?.text.includes("w1 completed normally") && delivered[1]?.text.includes("test failed"),
+			`the buffered receipt and the failure details must come out together: ${JSON.stringify(delivered.map((entry) => entry.text))}`,
+		).toBeTruthy();
 
 		// Scenario 2: a timeout release flushes the collected receipts and marks the tasks still in flight.
 		delivered.length = 0;

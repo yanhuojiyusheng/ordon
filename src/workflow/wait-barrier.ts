@@ -44,6 +44,11 @@ export interface BufferedReceipt {
   * failures / blockers / stalls and other urgent alerts pass nothing and always break the screen immediately.
 	 */
 	deferrable?: boolean;
+	/**
+  * Whether this single receipt must interrupt the caller's turn when it leaves on its own.
+  * Recorded per item at collection time: a routine receipt released together with an unrelated urgent one must not be upgraded to a steer.
+	 */
+	urgent?: boolean;
 }
 
 export interface BarrierEntry {
@@ -151,7 +156,7 @@ export class WaitBarrierManager {
   * - routine closeout receipt -> buffers and decrements `remaining`, returning `flush` once everything settled, otherwise `buffered`;
   * - other receipts (foreign task, progress that does not settle, system message without id) -> `pass`, delivered as-is with the latch kept.
 	 */
-	intercept(owner: string, receipt: BufferedReceipt & { urgent?: boolean }): BarrierOutcome {
+	intercept(owner: string, receipt: BufferedReceipt): BarrierOutcome {
 		const entry = this.barriers.get(owner);
 		if (!entry) return { action: "pass" };
 
@@ -172,6 +177,7 @@ export class WaitBarrierManager {
 				text: receipt.text,
 				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
 				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
+				urgent: true,
 			});
 			this.barriers.delete(owner);
 			const remaining = [...entry.remaining];
@@ -202,6 +208,7 @@ export class WaitBarrierManager {
 				from: receipt.from,
 				department: receipt.department,
 				text: receipt.text,
+				urgent: false,
 				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
 			});
 		}

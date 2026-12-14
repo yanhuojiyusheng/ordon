@@ -497,24 +497,44 @@ export class DeliveryController {
 		triggerMeta: ReceiptMeta,
 		settleNow: boolean,
 	): boolean {
-		const parked = (item: BufferedReceipt): boolean =>
-			item.taskId !== undefined && item.receiptVersion !== undefined && this.hasBufferedReceipt("boss", item.taskId, item.receiptVersion);
-		if (collected.some(parked)) {
-			let released = true;
-			for (const item of collected) {
+		const pairOf = (item: Pick<BufferedReceipt, "taskId" | "receiptVersion">): ReceiptMeta => ({
+			...(item.taskId ? { taskId: item.taskId } : {}),
+			...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+		});
+		const parked = (item: Pick<BufferedReceipt, "taskId" | "receiptVersion">): boolean =>
+			item.taskId !== undefined &&
+			item.receiptVersion !== undefined &&
+			this.hasBufferedReceipt("boss", item.taskId, item.receiptVersion);
+		// One snapshot before any delivery: `deliverBossDirect` flushes the parked copies it merges into its own payload, so re-checking inside the loop
+		// let an item that had already left inside a sibling payload look "fresh" again and be sent a second time.
+		const parkedAtRelease = collected.map((item) => parked(item));
+		// Whether the trigger's own copy is parked: its body and marker then belong to that parked copy's sink acknowledgement.
+		const triggerParked = parked({ taskId: triggerMeta.taskId, receiptVersion: triggerMeta.receiptVersion });
+		// Per receipt when any pair is parked, and also when an urgent receipt released a batch that still holds routine copies: merging them into one
+		// aggregate would upgrade those routine receipts to a steer and interrupt the boss's current turn for an unrelated closeout.
+		const split = parkedAtRelease.some(Boolean) || (urgent && collected.some((item) => item.urgent !== true));
+		if (split) {
+			// The batch header (early wake / timeout / interrupted note plus the still-in-flight list) belongs to no single receipt, so it rides on the first
+			// copy that really leaves: a split flush without it lost the in-flight list the boss needs to re-plan with.
+			const bodies = collected.map((item) => item.text).join("\n\n---\n\n");
+			const header = text === bodies ? "" : text.slice(0, Math.max(0, text.length - bodies.length));
+			let sent = 0;
+			for (const [index, item] of collected.entries()) {
 				// Its own parked copy delivers this body and settles its marker; a second copy here would duplicate the text.
-				if (parked(item)) continue;
-				const pair: ReceiptMeta = {
-					...(item.taskId ? { taskId: item.taskId } : {}),
-					...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
-				};
-				if (this.deliverBossDirect(item.text, urgent, pair)) {
-					if (settleNow) this.markReceiptsDoneFor([{ text: item.text, ...pair }]);
-				} else {
-					released = false;
-				}
+				if (parkedAtRelease[index]) continue;
+				const pair = pairOf(item);
+				// Per-item urgency: an unrelated urgent receipt releasing this batch must not upgrade a routine one to a steer.
+				const outgoing = sent === 0 && header ? `${header}${item.text}` : item.text;
+				const delivered = this.deliverBossDirect(outgoing, item.urgent === true, pair);
+				// A failed or parked delivery keeps its own marker: the merge refill or the parked copy still owns that text.
+				if (!delivered) continue;
+				sent += 1;
+				if (settleNow) this.markReceiptsDoneFor([{ text: item.text, ...pair }]);
 			}
-			return released;
+			// `true` means "this receipt really left": an all-parked batch delivered nothing, and a parked trigger may only be settled by its parked copy,
+			// so claiming a routing here let the caller clear the marker before that copy ever flushed (a crash in between lost both body and notice).
+			if (sent === 0) return false;
+			return !triggerParked;
 		}
 		const done = this.barrierReceiptsDone(collected);
 		const delivered = this.deliverBossDirect(text, urgent, { ...triggerMeta, ...(done.length ? { receiptsDone: done } : {}) });
@@ -625,7 +645,9 @@ export class DeliveryController {
 				this.requeueBossPayload(stripCapacityFooter(payload), [...(existing?.items ?? []), item]);
 				return false;
 			}
-			this.markReceiptsDoneFor([item]);
+			// The merged payload carried the swapped-out items' bodies too (their markers pointed at the copy inside this payload), so settling only `item`
+			// left them pending and the next restart replayed an already delivered v1 body as a generic notice.
+			this.markReceiptsDoneFor([...(existing?.items ?? []), item]);
 			return true;
 		}
 		if (this.host.bossState === "running") {
@@ -666,8 +688,9 @@ export class DeliveryController {
 			this.requeueBossPayload(stripCapacityFooter(payload), [...(existingSteer?.items ?? []), ...(existingFollowUp?.items ?? []), item]);
 			return false;
 		}
-		// The boss queue/file is durable: this text really left this process, so the markers it carried are settled here exactly once.
-		this.markReceiptsDoneFor([item]);
+		// The boss queue/file is durable: this text really left this process, so the markers it carried are settled here exactly once — including the
+		// already parked copies merged into this payload, whose markers still pointed at that copy.
+		this.markReceiptsDoneFor([...(existingSteer?.items ?? []), ...(existingFollowUp?.items ?? []), item]);
 		return true;
 	}
 
@@ -785,7 +808,7 @@ export class DeliveryController {
 		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
 			return this.deliverBossDirect(text, urgent, meta);
 		}
-		const receipt: BufferedReceipt & { urgent?: boolean } = { from: "steward", text, urgent };
+		const receipt: BufferedReceipt = { from: "steward", text, urgent };
 		if (opts.taskId) receipt.taskId = opts.taskId;
 		if (opts.settlesTask !== undefined) receipt.settlesTask = opts.settlesTask;
 		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;
@@ -1111,8 +1134,9 @@ export class DeliveryController {
 			// A flushed batch carries every collected receipt's marker and could contain a copy that is already parked elsewhere: the shared helper keeps both
 			// facts straight (a real routing settles the batch markers; parked duplicates stay with their own copy).
 			if (intercepted.action === "flush") {
-				this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false);
-				return "delivered";
+				// A released batch whose trigger copy stayed parked did not really route that marker: reporting a plain `delivered` there would let the caller
+				// treat the notice as out before the parked copy ever flushed, so the trigger's own sink acknowledgement decides.
+				return this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false) ? "delivered" : "unroutable";
 			}
 			this.deliverBossDirect(payload, isUrgent, meta);
 			return "delivered";
