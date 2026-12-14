@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -471,17 +471,14 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
 		expect(fact?.report).toBe(`.pi/steward/teams/default/members/Lin-w1/deliverables/${t1.taskId}.v2.md`);
 
-		// Write-failure resilience: if deliverables directory is blocked by a plain file, ledger does not record a dangling deliverablePath
+		// Write-failure resilience: when the deliverable write itself fails, the ledger records no dangling deliverablePath
 		const t2 = await rt.createTask("w2", "Test write failure fallback");
 		await rt.settlePending(3000);
 		const w2DelDir = memberDeliverablesDir(paths, "w2", 1);
 		mkdirSync(w2DelDir, { recursive: true });
-		// Block the deliverables directory itself with a plain file: every candidate version write then fails at the parent (ENOTDIR),
-		// while every path stays inside `members/`, so this exercises the write-failure fallback instead of the member-path scope guard.
-		rmSync(w2DelDir, { recursive: true, force: true });
-		mkdirSync(join(w2DelDir, ".."), { recursive: true });
-		writeFileSync(w2DelDir, "blocker-file", "utf8");
-
+		// Fail the v1 write with permissions (EACCES), not by occupying `v1`: an occupied version name is now *advanced past* (a
+		// pre-existing orphan, directory or symlink owns that name), so only a real persistence error reaches the fallback receipt.
+		chmodSync(w2DelDir, 0o555);
 		const w2 = loadTeam(paths).members.w2!;
 		delivery.deliverDeliverable(w2, {
 			kind: "deliver",
@@ -492,6 +489,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 			expectedVersion: 1,
 		});
 		const t2Ledger = readTaskLedger(paths).get(t2.taskId);
+		chmodSync(w2DelDir, 0o755);
 		expect(t2Ledger?.deliverablePath).toBeUndefined();
 		expect(warnings.some((w) => w.includes("could not be persisted"))).toBe(true);
 		expect(bossReceipts.at(-1)).toContain("Fallback inline payload.");
