@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { memberDeliverableFile, memberDeliverablesDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
-import { ROLE_TOOLS, type RackEvent } from "../../src/rack/rack-protocol.ts";
+import { ROLE_TOOLS, type MemberRpcReply, type RackEvent, memberRpcCancelReply, memberRpcNotSentReply } from "../../src/rack/rack-protocol.ts";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
@@ -558,4 +558,44 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 	} finally {
 		await rt.stopAndWait();
 	}
+});
+
+it("deliver tool: an aborted in-flight RPC reads as outcome-unknown (check state first), while a never-sent request stays explicitly retryable", async () => {
+	// Red/green for the rework P1: every pre-reply failure used to reach the member as a plain refusal ("retry once it is back"), even though a
+	// cancelled request had **already been sent** and may have been persisted. The rack now distinguishes cancellation (sent → unknown) from
+	// a pre-send / connection-interrupted refusal (not sent → retry is safe), and the tool must carry that distinction into the reply.
+	const replies: MemberRpcReply[] = [
+		memberRpcCancelReply("The member session was aborted."),
+		memberRpcNotSentReply("The foreground connection is closed or the rack is shutting down."),
+	];
+	const delivered: string[] = [];
+	const tool = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [{ taskId: "t-cancel", state: "active" }],
+		(id) => delivered.push(id),
+		async () => {
+			const next = replies.shift();
+			if (!next) throw new Error("Precondition: one canned reply per call");
+			return next;
+		},
+	);
+
+	const aborted = await tool.execute("c1", { summary: "verdict" }, undefined, undefined, TOOL_CTX);
+	const abortedText = toolText(aborted);
+	expect(aborted.isError, "an aborted in-flight deliver must never read as success").toBe(true);
+	expect(aborted.details).toMatchObject({ status: "unknown", ok: false });
+	expect(abortedText).toContain("outcome is unknown");
+	expect(abortedText).toContain("Check the task state first instead of retrying directly");
+	expect(abortedText).toContain("the host recognizes it and returns the original version");
+	expect(delivered, "the delivered callback must not fire when the outcome is unknown").toHaveLength(0);
+
+	const notSent = await tool.execute("c2", { summary: "verdict" }, undefined, undefined, TOOL_CTX);
+	const notSentText = toolText(notSent);
+	expect(notSent.isError).toBe(true);
+	expect(notSentText, "a never-sent request must say nothing was executed").toContain("never reached the foreground");
+	expect(notSentText).toContain("Retrying deliver for task t-cancel is safe (nothing was persisted).");
+	expect(notSentText, "a pre-send refusal must not read as an unknown outcome").not.toContain("outcome is unknown");
+	expect(delivered).toHaveLength(0);
 });

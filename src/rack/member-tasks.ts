@@ -33,6 +33,8 @@ export interface DiskTaskRecord {
 	reworkCount?: number;
 	deliverableVersion?: number;
 	deliverablePath?: string;
+	/** Generation that owned this row (absent on legacy rows): a rehired name must not see its predecessor's rows. */
+	generation?: number;
 	plan?: unknown;
 }
 
@@ -412,7 +414,7 @@ export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
  */
 export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 
-export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string): string {
+export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string, generation?: number): string {
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
 		// Same judgment and same reason text as the foreground `TaskLedgerCorruptError`: bad JSON / unknown version / non-array tasks /
@@ -429,7 +431,9 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
 	}
 	const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
-	const own = all.filter((r) => r.target === memberName);
+	// Generation isolation: the predecessor's unclosed rows must not be presented as "your tasks" to a rehired generation (they stay visible
+	// in the shared ledger and to the superior, who can still accept the earlier deliverable by task id).
+	const own = all.filter((r) => r.target === memberName && (generation === undefined || r.generation === undefined || r.generation === generation));
 	const delegated =
 		role === "manager"
 			? all.filter(

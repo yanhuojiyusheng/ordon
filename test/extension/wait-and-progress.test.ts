@@ -378,9 +378,9 @@ it("wait gating: with no dispatched in-flight task or pending reply, boss, manag
 		expect(!onlyReview.allowed && onlyReview.reason.includes(task.taskId), `with only tickets awaiting acceptance a wait should be rejected and the taskId named: ${JSON.stringify(onlyReview)}`).toBeTruthy();
 		runtime.stop();
 
-		// 4) Member side (worker/reviewer): no talk/blocker sent (or cleared by a fresh report(done)) -> refused; after talk/blocker -> allowed.
+		// 4) Member side (worker/reviewer): no talk/blocker sent (or cleared by a fresh deliver/submission) -> refused; after talk/blocker -> allowed.
 		const workerIdle = checkMemberWait({ role: "worker", awaitingReply: false, delegatedTasks: [] });
-		expect(!workerIdle.allowed && workerIdle.reason.includes("report(done)"), `a worker without a pending reply should have its wait rejected: ${JSON.stringify(workerIdle)}`).toBeTruthy();
+		expect(!workerIdle.allowed && workerIdle.reason.includes("deliver"), `a worker without a pending reply should have its wait rejected: ${JSON.stringify(workerIdle)}`).toBeTruthy();
 		expect(checkMemberWait({ role: "worker", awaitingReply: true, delegatedTasks: [] }).allowed, "a worker wait is allowed after it sent a talk/blocker").toBe(true);
 
 		// 5) Manager: no in-flight subordinate task and nothing awaiting a reply -> refused (naming the taskId when something awaits review); with an active/queued subordinate task -> allowed.

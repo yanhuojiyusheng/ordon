@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
@@ -226,12 +226,23 @@ export function nextDeliverableVersion(deliverablesDir: string, taskId: string, 
 }
 
 /** Atomically write a versioned deliverable file (`tmp + rename`), ensuring parent directories exist. */
-export function writeDeliverableAtomic(filePath: string, content: string): void {
+export function writeDeliverableAtomic(filePath: string, content: string, options?: { exclusive?: boolean }): void {
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	replaceFileAtomic(tmp, filePath, (tmpPath) => {
-		writeFileSync(tmpPath, content, "utf8");
-	});
+	if (!options?.exclusive) {
+		replaceFileAtomic(tmp, filePath, (tmpPath) => {
+			writeFileSync(tmpPath, content, "utf8");
+		});
+		return;
+	}
+	// Exclusive create: a pre-existing orphan or a concurrent writer's file at this version is **never overwritten**. `link` fails atomically
+	// with EEXIST when the target exists, so exactly one writer wins and the caller can tell "created by me" from "someone else's file".
+	writeFileSync(tmp, content, "utf8");
+	try {
+		linkSync(tmp, filePath);
+	} finally {
+		rmSync(tmp, { force: true });
+	}
 }
 
 function oneLine(text: string, maxChars: number): string {

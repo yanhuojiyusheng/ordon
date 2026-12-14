@@ -178,6 +178,8 @@ import {
 	EXPLORER_SEED_MAX_CHARS,
 	memberLanguageOf,
 	memberRpcTimeoutReply,
+	memberRpcCancelReply,
+	memberRpcNotSentReply,
 	shouldDeferAndSealDoneReport,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
@@ -390,6 +392,8 @@ let inputClosed = false;
 interface PendingHostRpc {
 	name: string;
 	generation: number;
+	/** The request id travels back into the cancel reply, so a model-visible `unknown` can be correlated with the request it belongs to. */
+	requestId?: string;
 	resolve: (reply: MemberRpcReply) => void;
 	timer: ReturnType<typeof setTimeout>;
 }
@@ -398,18 +402,20 @@ const MEMBER_RPC_TIMEOUT_MS = 30_000;
 const pendingHostRpcs = new Map<string, PendingHostRpc>();
 let hostRpcSeq = 0;
 
-function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reason = "the foreground connection closed or the session was aborted"): void {
+function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reason = "The foreground connection closed or the session was aborted."): void {
 	for (const [rpcId, item] of pendingHostRpcs) {
 		if (filter && !filter(item)) continue;
 		clearTimeout(item.timer);
 		pendingHostRpcs.delete(rpcId);
-		item.resolve({ ok: false, text: reason });
+		// An entry only lives in this map **after** `send()` accepted it (`send` failures resolve and delete immediately), so a cancellation here always means
+		// "already sent, outcome unknown": the host may still be running it or may already have persisted, and it must never read as an explicit refusal to retry.
+		item.resolve(memberRpcCancelReply(reason, item.requestId));
 	}
 }
 
 function callHostRpc(name: string, generation: number, request: MemberRpcPayload): Promise<MemberRpcReply> {
 	if (inputClosed || closingSessions) {
-		return Promise.resolve({ ok: false, text: "The foreground connection is closed; request not executed." });
+		return Promise.resolve(memberRpcNotSentReply("The foreground connection is closed or the rack is shutting down.", request.requestId));
 	}
 	const rpcId = `mrpc-${++hostRpcSeq}`;
 	return new Promise<MemberRpcReply>((resolve) => {
@@ -417,11 +423,11 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 			pendingHostRpcs.delete(rpcId);
 			resolve(memberRpcTimeoutReply(MEMBER_RPC_TIMEOUT_MS, request.requestId));
 		}, MEMBER_RPC_TIMEOUT_MS);
-		pendingHostRpcs.set(rpcId, { name, generation, resolve, timer });
+		pendingHostRpcs.set(rpcId, { name, generation, ...(request.requestId ? { requestId: request.requestId } : {}), resolve, timer });
 		if (!send({ type: "member_rpc", rpcId, name, request })) {
 			clearTimeout(timer);
 			pendingHostRpcs.delete(rpcId);
-			resolve({ ok: false, text: "The foreground did not pick up this request (connection lost); retry once it is back." });
+			resolve(memberRpcNotSentReply("The foreground did not pick up this request (connection lost before it was sent).", request.requestId));
 		}
 	}).then((reply) => {
 		const entry = sessions.get(name);
@@ -1496,7 +1502,9 @@ async function openMemberSession(
 			);
 		}
 		return disk.tasks.flatMap((r) =>
-			r.target === name && typeof r.taskId === "string" && r.taskId
+			// Generation isolation: a rehired name is a different person, so the predecessor's still-open rows (e.g. a `pending_review`
+			// deliverable) must not resurface in the newcomer's binding list. Rows without a generation stay visible to everyone.
+			r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation)
 				? [
 						{
 							taskId: r.taskId,
@@ -1623,7 +1631,7 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId),
+		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation),
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
@@ -1886,7 +1894,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.stopVersion = (entry.stopVersion ?? 0) + 1;
 	const wasWaiting = Boolean(entry.wait);
 	cancelWait(entry);
-	cancelPendingHostRpcs((item) => item.name === entry.name, "the session was aborted");
+	cancelPendingHostRpcs((item) => item.name === entry.name, "The member session was aborted.");
 	entry.pendingSteers.clear();
 	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
@@ -1976,7 +1984,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 
 function closeSessions(): Promise<void> {
 	closingSessions ??= Promise.resolve().then(async () => {
-		cancelPendingHostRpcs(undefined, "rack is shutting down");
+		cancelPendingHostRpcs(undefined, "The rack is shutting down.");
 		await Promise.allSettled([...sessions.values()].map((entry) => entry.stopping ? entry.session.abort() : abortMember(entry)));
 		await Promise.allSettled(sessionChanges.values());
 		for (const entry of sessions.values()) {
@@ -2460,6 +2468,6 @@ process.on("SIGTERM", terminateOnSigterm);
 
 process.stdin.on("end", () => {
 	inputClosed = true;
-	cancelPendingHostRpcs(undefined, "the foreground input pipe is closed");
+	cancelPendingHostRpcs(undefined, "The foreground input pipe is closed.");
 	void closeSessions().then(() => process.exit(0), () => process.exit(1));
 });

@@ -61,7 +61,7 @@ export function createMemberTools(
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
 		...(tools.includes("deliver")
-			? [createDeliverTool(generation, role, emit, listOwnOpenTasks, recordReportedDone)]
+			? [createDeliverTool(generation, role, emit, listOwnOpenTasks, recordReportedDone, callHost)]
 			: []),
 		...(tools.includes("report")
 			? [createReportTool(generation, role, department, emit, parentDepartment, listOwnOpenTasks)]

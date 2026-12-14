@@ -505,6 +505,13 @@ function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: stri
 	}
 }
 
+/** Render the cross-task deliveries recorded for one run, for the turn-end receipt note (pure, so the wording is testable without driving a whole turn). */
+export function describeForeignDeliveries(items: readonly { taskId: string; version?: number }[]): string {
+	return items
+		.map((item) => (typeof item.version === "number" ? `task ${item.taskId} (v${item.version})` : `task ${item.taskId}`))
+		.join(", ");
+}
+
 /**
  * Task lifecycle and execution-engine controller:
  * - persists the unified open-tasks ledger (`tasks.json` v2, read-modify-write per lock across foregrounds)
@@ -5088,6 +5095,9 @@ export class TaskController {
 			pending.generation,
 			memberSessionFile,
 		);
+		// A member may deliver a **different** task inside this run's turn (the receipt-binding report: an active task's deliverable was presented as the pending job's result).
+		// Such a body belongs to that delivery, so it must never be written down or receipted as this task's output.
+		const foreignDeliveries = (pending.foreignDeliveries ?? []).filter((item) => item.taskId !== taskId);
 		// Pure function: it only computes "what this ticket should become" and touches no external state; the result is usable only after the callback really applied it to the trusted on-disk state.
 		// metricStatus is written in that same tasks.json write, no longer re-locking after the fact to write it back (eliminating the crash double-count window).
 		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
@@ -5099,13 +5109,13 @@ export class TaskController {
 			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, autoClosed: false, refused };
 			const reported = rec?.reportedDone === true;
 			// When the member already submitted a real deliverable with report(done), the polite closing reply at the end of the original round must not overwrite the delivery body.
-			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : reply;
+			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
 			const metricStatus = reported ? "done" as const : outcome.status;
 			// Explorer tickets close themselves on delivery: a clean round, or a round whose `report(done)` was already registered
 			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
 			if (rec && input.memberRole === "explorer" && (!error || reported)) {
 				if (!reported) {
-					if (reply.trim()) rec.lastReportText = reply;
+					if (finalText.trim()) rec.lastReportText = finalText;
 					rec.reportPath = fallbackRoundReportPath;
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
@@ -5117,7 +5127,7 @@ export class TaskController {
 			}
 			if (rec && !error) {
 				if (!reported) {
-					if (reply.trim()) rec.lastReportText = reply;
+					if (finalText.trim()) rec.lastReportText = finalText;
 					rec.reportPath = fallbackRoundReportPath;
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
@@ -5333,7 +5343,14 @@ export class TaskController {
 						? reportPath
 						: fallbackRoundReportPath
 				: fallbackRoundReportPath;
-		const summary = summarizeReceipt(reply, error, taskId, basename(effectiveReportPath), undefined, timeoutDetail);
+		const summary = summarizeReceipt(
+			foreignDeliveries.length > 0 && !alreadyReportedDone ? "" : reply,
+			error,
+			taskId,
+			basename(effectiveReportPath),
+			undefined,
+			timeoutDetail,
+		);
 		const who = this.host.codenameOf(target);
 		if (!this.host.closing && !error && reply.trim()) {
 			try {
@@ -5376,6 +5393,9 @@ export class TaskController {
 		const finishReminder = !error && !alreadyReportedDone && assigned && !autoClosed
 			? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
 			: "";
+		const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
+			? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
+			: "";
 		if (!this.host.closing && !alreadyReportedDone) {
 			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 			this.host.emitViz({
@@ -5389,7 +5409,7 @@ export class TaskController {
 				taskId,
 				summary: error ? `Failed: ${error}` : summary,
 			});
-			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${finishReminder}`, {
+			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${finishReminder}`, {
 				from: this.host.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,

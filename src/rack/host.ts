@@ -482,7 +482,7 @@ export class RackProcess {
 	/** Members assigned to this process (including those not spawned yet), used for capacity planning. */
 	private assigned = new Set<string>();
 	/** Member → the old session being dropped (`spawnMember()` waits for it first). */
-	private dropping = new Map<string, Promise<void>>();
+	private dropping = new Map<string, Promise<unknown>>();
 	/** Member → cross-role history distillation request to run on the next cold spawn. */
 	private pendingDistill = new Map<string, RoleDistillSpec>();
 
@@ -911,7 +911,7 @@ export class RackProcess {
 	 * `spawnMember()` waits for it first: when dispose and spawn contend for the same name, the new session would not get its own
 	 * session file, or the old session's name would be written into the new file (observed by the probe).
 	 */
-	waitDropping(name: string, pending: Promise<void>): void {
+	waitDropping(name: string, pending: Promise<unknown>): void {
 		this.dropping.set(name, pending);
 	}
 
@@ -1048,21 +1048,35 @@ export class RackProcess {
 	 *
 	 * Send dispose only, not shutdown: other members in the same rack keep running.
 	 * Clear this process's spawn/session records as well, so the next ensureMember replays on the new session file.
+	 *
+	 * Returns whether the dispose really landed. A timed-out dispose is **not** a harmless detail: the old process may still hold that session
+	 * file and keep writing it while a new binding starts on the same file (verified P1: with `host.ts` swallowing the 10s timeout the pool still
+	 * places and spawns, so the old and new processes double-write one session file, the parent chain forks and post-migration answers are lost).
+	 * Callers therefore treat `false` as "fail closed" (`unverifiedDrops`) instead of proceeding.
 	 */
-	async dropSession(name: string): Promise<void> {
-		if (!this.isUp) return;
+	async dropSession(name: string): Promise<boolean> {
+		if (!this.isUp) return true;
 		// Remember "which session file this generation hung on when discarded": dispose is asynchronous, and meanwhile the pool may
 		// already have bound the next generation for the same name (`bindSession()`), so a blind delete would wipe the **new** registration too,
 		// leaving the next generation without a session file and writing into memory (probe-observed: lin.2.jsonl was never created).
 		const dropped = this.sessions.get(name);
+		let disposed = false;
 		try {
 			await this.send({ type: "dispose", name }, 10_000);
+			disposed = true;
 		} catch {
-			// A failed discard does not block: the rack side blocks once more by generation on spawn.
+			disposed = false;
 		} finally {
-			this.spawned.delete(name);
-			if (this.sessions.get(name) === dropped) this.sessions.delete(name);
+			// Only a confirmed dispose may drop the local records: on timeout the old process may still own this session file, and the next
+			// ensure must refuse to bind it elsewhere until a retry actually lands.
+			if (disposed) {
+				this.spawned.delete(name);
+				if (this.sessions.get(name) === dropped) this.sessions.delete(name);
+			}
 		}
+		if (disposed) this.spawned.delete(name);
+		// A failed dispose must be remembered by the pool (which retries it in `ensureBoundMember`) rather than silently cleared.
+		return disposed;
 	}
 
 	/** Re-spawn known sessions after a relaunch (otherwise the process is empty and members cannot pick up work). */
@@ -1559,6 +1573,8 @@ export class RackPool implements Host {
 	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
 	/** Member → generation (H3). Bumping a generation first makes the rack dispose the old session, so a new person does not inherit the old account. */
 	private generations = new Map<string, number>();
+	/** Member → rack that failed to dispose its old session (the old process may still write that session file: never start a second writer). */
+	private readonly unverifiedDrops = new Map<string, string>();
 
 	/** Member → task-level working directory (the worktree of a parallel write task). */
 	private memberDirs = new Map<string, MemberDirectory>();
@@ -1848,13 +1864,37 @@ export class RackPool implements Host {
 	}
 
 	private async ensureBoundMember(member: string): Promise<RackProcess> {
+		// Fail closed on a previously unverified dispose: a timed-out `dispose` leaves the old process possibly still owning this session file,
+		// and a second writer would double-write it (parent-chain fork). Retry the dispose here and only bind once it provably landed (or the
+		// old process is gone with its rack record).
+		const stuckRackName = this.unverifiedDrops.get(member);
+		if (stuckRackName) {
+			const stuck = this.racks.get(stuckRackName);
+			if (stuck?.isUp) {
+				if (!(await stuck.dropSession(member))) {
+					throw new Error(
+						`rack ${stuckRackName}: the old session for ${member} could not be disposed, so the same session file would be written by two processes; refusing to spawn a second writer`,
+					);
+				}
+				this.unverifiedDrops.delete(member);
+			} else {
+				this.unverifiedDrops.delete(member);
+			}
+		}
 		let rack = this.rackFor(member);
 		const wantBili = this.memberAllowsBili(member);
 		if ((rack.allowBili ?? true) !== wantBili) {
 			// Bili patches process-global fetch/WebSocket on module load, so crossing the allowBili boundary (role change to/from explorer
 			// or toggling memberCompaction.bili) must migrate the member to a matching OS process rather than rebinding inside the old rack.
 			if (rack.isUp && rack.hasMember(member)) {
-				await rack.dropSession(member);
+				// `dropSession` reports whether the dispose really landed; on timeout the old process may still hold this session file, and
+				// migrating now would spawn a second writer on the same file (verified double-write P1), so refuse instead of rebuilding.
+				if (!(await rack.dropSession(member))) {
+					this.unverifiedDrops.set(member, rack.name);
+					throw new Error(
+						`rack ${rack.name}: the session for ${member} could not be disposed before rebinding, so the old process may still write the same session file; refusing to migrate`,
+					);
+				}
 			}
 			rack.forgetDir?.(member);
 			rack.unassign(member);
@@ -2169,8 +2209,15 @@ export class RackPool implements Host {
 			const rack = rackName ? this.racks.get(rackName) : undefined;
 			rack?.rememberGeneration(member, generation);
 			if (rack) {
-				// Let the rack-side spawn wait for dispose to land (spawn of the same name happens inside the rack).
-				rack.waitDropping(member, rack.dropSession(member));
+				// Let the rack-side spawn wait for dispose to land (spawn of the same name happens inside the rack). A timed-out dispose is recorded so the
+				// next `ensureBoundMember` retries it and refuses to spawn until it lands (otherwise two processes may write the same session file).
+				rack.waitDropping(
+					member,
+					rack.dropSession(member).then((disposed) => {
+						if (disposed) this.unverifiedDrops.delete(member);
+						else this.unverifiedDrops.set(member, rack.name);
+					}),
+				);
 			}
 		}
 	}

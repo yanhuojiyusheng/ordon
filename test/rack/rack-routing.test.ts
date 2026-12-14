@@ -14,6 +14,8 @@ import {
 	ALL_RACK_EVENT_KINDS,
 	isRackEvent,
 	memberLanguageOf,
+	memberRpcCancelReply,
+	memberRpcNotSentReply,
 	memberRpcTimeoutReply,
 	resolveConfiguredModelForMember,
 } from "../../src/rack/rack-protocol.ts";
@@ -2044,4 +2046,24 @@ it("rack-routing: real RackProcess IPC forwards `deliver` frames end-to-end into
 		await rt.stopAndWait().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+it("rack-protocol: a cancelled in-flight request is 'unknown' and a pre-send refusal is 'not-sent' — never a bare rejection that invites a blind retry", () => {
+	// The mirror of the rack's three cancel sites: an entry only sits in `pendingHostRpcs` after `send()` accepted it, so a cancellation there
+	// always means "already sent, outcome unknown"; the early return and the send failure never left this process and stay retryable.
+	const cancelled = memberRpcCancelReply("The member session was aborted.", "mrpc-7");
+	expect(cancelled.ok).toBe(false);
+	expect(cancelled.details?.status, "a cancelled in-flight request must be flagged unknown").toBe("unknown");
+	expect(cancelled.text).toContain("already been sent");
+	expect(cancelled.text).toContain("outcome is unknown");
+	expect(cancelled.text).toContain("Check the task state first instead of retrying directly");
+	expect(cancelled.text).toContain("mrpc-7");
+
+	const notSent = memberRpcNotSentReply("The foreground connection is closed or the rack is shutting down.", "mrpc-8");
+	expect(notSent.ok).toBe(false);
+	expect(notSent.details?.status, "a never-sent request stays retryable").toBe("not-sent");
+	expect(notSent.text).toContain("never reached the foreground");
+	expect(notSent.text, "a pre-send refusal must not claim an unknown outcome").not.toContain("outcome is unknown");
+
+	const timedOut = memberRpcTimeoutReply(30_000, "mrpc-9");
+	expect(timedOut.details?.status, "a wait timeout keeps the unknown semantics").toBe("unknown");
 });

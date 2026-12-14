@@ -2687,17 +2687,57 @@ export class StewardRuntime {
 		if (flying) {
 			const reply = await flying;
 			this.rememberMemberRpcReply(replyKey, shape, reply);
-			return reply;
+			return this.noteCrossDelivery(actor, request, reply);
+		}
+		// A resubmission of an **already completed** deliverable with a fresh requestId (e.g. after an "unknown" cancellation) must not write a second version:
+		// the identical shape is answered with the committed reply.
+		// Lifecycle of the key (deliberately narrow, so a legitimate next submission is never swallowed):
+		// - the shape is the whole payload minus `requestId` (kind fields, body, `expectedVersion`, `reworkResponse`), member and generation included, so a
+		//   rework round or a deliberate resubmission from a fresh `[TASKS]` view differs by `expectedVersion`/`reworkResponse` and stays a new version;
+		// - only an ok reply that carries `details.version` counts as committed, so a refusal (stale expectedVersion, ledger failure) never becomes a replay;
+		// - the window is the completed-reply cache (bounded, same generation); once the entry is evicted a stale-view retry falls back to the authority check,
+		//   which refuses ("expectedVersion … was stale, nothing was recorded") instead of writing a duplicate — conservative, never a second version.
+		if (request.kind === "deliver") {
+			const completed = this.findCommittedDeliverReply(shape);
+			if (completed) {
+				this.rememberMemberRpcReply(replyKey, shape, completed);
+				return completed;
+			}
 		}
 		const pending = this.executeMemberRpc(actor, request);
 		this.memberRpcInFlight.set(shape, pending);
 		try {
 			const reply = await pending;
 			this.rememberMemberRpcReply(replyKey, shape, reply);
-			return reply;
+			return this.noteCrossDelivery(actor, request, reply);
 		} finally {
 			if (this.memberRpcInFlight.get(shape) === pending) this.memberRpcInFlight.delete(shape);
 		}
+	}
+
+	/** The committed reply of an identical earlier deliver (ok with an authoritative version). Replayed only inside one generation and inside the reply cache. */
+	private findCommittedDeliverReply(shape: string): MemberRpcReply | undefined {
+		for (const entry of this.memberRpcReplies.values()) {
+			if (entry.shape === shape && entry.reply.ok && typeof entry.reply.details?.version === "number") return entry.reply;
+		}
+		return undefined;
+	}
+
+	/** A `deliver` for a task other than this member's running job: the run records it, so its turn-end receipt never borrows that body for its own task. */
+	private noteCrossDelivery(actor: MemberIdentity, request: MemberRpcPayload, reply: MemberRpcReply): MemberRpcReply {
+		if (request.kind !== "deliver" || !reply.ok) return reply;
+		const deliveredTaskId = typeof request.taskId === "string" ? request.taskId.trim() : "";
+		if (!deliveredTaskId) return reply;
+		const version = typeof reply.details?.version === "number" ? reply.details.version : undefined;
+		for (const [pendingTaskId, pending] of this.pending) {
+			if (pending.target !== actor.name) continue;
+			if ((pending.generation ?? 1) !== actor.generation) continue;
+			if (pendingTaskId === deliveredTaskId) continue;
+			const recorded = (pending.foreignDeliveries ??= []);
+			if (recorded.some((item) => item.taskId === deliveredTaskId)) continue;
+			recorded.push({ taskId: deliveredTaskId, ...(version !== undefined ? { version } : {}) });
+		}
+		return reply;
 	}
 
 	private async executeMemberRpc(actor: MemberIdentity, request: MemberRpcPayload): Promise<MemberRpcReply> {
@@ -3096,7 +3136,11 @@ export class StewardRuntime {
 			const parentTitle = deriveTaskTitle(hist.title, hist.text);
 			return parentTitle ? { parentTitle } : {};
 		};
-		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name).map((rec) => {
+		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name)
+			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
+			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
+			.filter((rec) => rec.generation === undefined || rec.generation === member.generation)
+			.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
 			return {
 				taskId: rec.taskId,
@@ -3279,7 +3323,8 @@ export class StewardRuntime {
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {
-		return Array.from(this.pending, ([taskId, { cancellation: _cancellation, ...task }]) => ({ taskId, ...task }));
+		// // Memory-only bookkeeping: the pause/retry snapshot must not carry the foreign task ids of an unfinished run (they are used once, for the turn-end receipt).
+		return Array.from(this.pending, ([taskId, { cancellation: _cancellation, foreignDeliveries: _foreignDeliveries, ...task }]) => ({ taskId, ...task }));
 	}
 
 	private isolationVerdict(target: string, forceIsolate = false) {

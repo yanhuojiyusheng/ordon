@@ -868,7 +868,7 @@ it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBi
 		const liveWorkerRack = internal.rackFor("w1");
 		const liveRackInternals = liveWorkerRack as unknown as {
 			spawned: Set<string>;
-			dropSession: (name: string) => Promise<void>;
+			dropSession: (name: string) => Promise<boolean>;
 			spawnMember: (name: string) => Promise<void>;
 		};
 		liveRackInternals.spawned.add("w1");
@@ -876,6 +876,8 @@ it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBi
 		liveRackInternals.dropSession = async (name: string) => {
 			if (name === "w1") droppedFromOldRack = true;
 			liveRackInternals.spawned.delete(name);
+			// A migrated session must only rebind once the old process provably released the file.
+			return true;
 		};
 		const targetExplorerRack = internal.rackFor("e1");
 		(targetExplorerRack as unknown as { spawnMember: (name: string) => Promise<void> }).spawnMember = async () => {};
@@ -886,6 +888,52 @@ it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBi
 		expect(migratedRack.allowBili).toBe(false);
 		expect(migratedRack.name).toBe(targetExplorerRack.name);
 		expect(pool.rackOf("w1")).toBe(targetExplorerRack.name);
+	} finally {
+		pool.shutdown();
+	}
+});
+
+it("rack migration: a timed-out dropSession refuses the rebind, keeps the old binding, and migrates once the late acknowledgement lands", async () => {
+	const { dir, paths } = freshProject("rack-drop-timeout");
+	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, stewardRoot: paths.root });
+	const internal = pool as unknown as {
+		racks: Map<string, RackProcess>;
+		rackFor(name: string): RackProcess;
+		ensureBoundMember(name: string): Promise<RackProcess>;
+	};
+	try {
+		pool.bindRole("w1", "worker", "worker prompt");
+		pool.bindRole("e1", "explorer", "explorer prompt");
+		const oldRack = internal.rackFor("w1");
+		const otherRack = internal.rackFor("e1");
+		expect(otherRack.name).not.toBe(oldRack.name);
+		pool.bindSession("w1", join(paths.members, "w1", "session.jsonl"));
+		const oldInternals = oldRack as unknown as {
+			spawned: Set<string>;
+			dropSession: (name: string) => Promise<boolean>;
+		};
+		oldInternals.spawned.add("w1");
+		Object.defineProperty(oldRack, "isUp", { configurable: true, get: () => true });
+		// The old child holds the session file: its dispose only acknowledges on the third attempt, so the first two report a timeout.
+		let drops = 0;
+		oldInternals.dropSession = async () => {
+			drops += 1;
+			return drops >= 3;
+		};
+		Object.defineProperty(oldInternals, "hasMember", { configurable: true, value: (name: string) => name === "w1" });
+		(otherRack as unknown as { spawnMember: (name: string) => Promise<void> }).spawnMember = async () => {};
+		pool.bindRole("w1", "explorer", "now explorer");
+		// 1) The migration itself gets a timeout -> refuse instead of spawning a second writer onto the same session file.
+		await expect(internal.ensureBoundMember("w1")).rejects.toThrow(/refusing to migrate/i);
+		expect(pool.rackOf("w1")).toBe(oldRack.name);
+		expect(oldInternals.spawned.has("w1")).toBe(true);
+		// 2) The retry (on the next ensure) still times out -> still refused, the unverified dispose stays recorded.
+		await expect(internal.ensureBoundMember("w1")).rejects.toThrow(/refusing to spawn a second writer/i);
+		expect(pool.rackOf("w1")).toBe(oldRack.name);
+		// 3) The late acknowledgement lands -> the same retry path now migrates.
+		const migrated = await internal.ensureBoundMember("w1");
+		expect(migrated.name).toBe(otherRack.name);
+		expect(pool.rackOf("w1")).toBe(otherRack.name);
 	} finally {
 		pool.shutdown();
 	}

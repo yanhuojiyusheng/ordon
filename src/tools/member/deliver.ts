@@ -7,11 +7,12 @@ import {
 	type DeliverableFields,
 } from "../../workflow/deliverable.ts";
 import type { MemberActiveTaskRef } from "./plan.ts";
-import { refused, type EmitMemberEvent } from "./request.ts";
+import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
 
 type DeliverDetails =
-	| { status: "delivered"; taskId: string; version: number; bodyChars: number; inline: boolean }
-	| { status: "error"; ok: false };
+	| { status: "delivered"; taskId: string; version: number; bodyChars: number; inline: boolean; requestId?: string }
+	| { status: "error"; ok: false; requestId?: string }
+	| { status: "unknown"; ok: false; requestId: string };
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -84,6 +85,7 @@ export function createDeliverTool(
 	emit: EmitMemberEvent,
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	onDelivered?: (taskId: string) => void,
+	callHost?: CallHostRpc,
 ) {
 	const docs = deliverDocsFor(role);
 	return defineTool<typeof parameters, DeliverDetails>({
@@ -150,6 +152,67 @@ export function createDeliverTool(
 				return refused(checked.error);
 			}
 
+			const requestId = nextRequestId("deliver");
+			const closureNote =
+				role === "explorer"
+					? "Your explorer task will auto-close; end this turn now."
+					: "Awaiting superior acceptance, after which finish_task closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
+
+			// Real rack run: the host is the only authority on persistence and on the version sequence.
+			// The member is told "Delivered vN" only after the deliverable file **and** the ledger pointer are both committed, and `vN` is the host's authoritative number.
+			if (callHost) {
+				const reply = await callHost({
+					kind: "deliver",
+					requestId,
+					generation,
+					taskId,
+					fields: checked.fields,
+					body: checked.body,
+					expectedVersion,
+				});
+				if (!reply.ok) {
+					// A wait timeout or an aborted session only drops the rack-local wait entry: the host may still be persisting, so it must not read as an explicit refusal to retry blindly.
+					if (reply.details?.status === "unknown") {
+						return {
+							content: [
+								{
+									type: "text" as const,
+									text: `${reply.text}\n\nFor deliver specifically: this deliverable for task ${taskId} may already be persisted. Check its current version/state (get_task) before resubmitting; if you do resubmit the identical body, the host recognizes it and returns the original version instead of writing a second one.`,
+								},
+							],
+							details: { status: "unknown" as const, ok: false as const, requestId },
+							isError: true,
+						};
+					}
+					if (reply.details?.status === "not-sent") {
+						// The request never reached the foreground, so nothing was persisted: a retry is safe and explicitly allowed.
+						return refused(`${reply.text} Retrying deliver for task ${taskId} is safe (nothing was persisted).`, requestId);
+					}
+					return refused(reply.text, requestId);
+				}
+				onDelivered?.(taskId);
+				const version = typeof reply.details?.version === "number" ? reply.details.version : expectedVersion;
+				const bodyChars = typeof reply.details?.bodyChars === "number" ? reply.details.bodyChars : checked.bodyChars;
+				const inline = typeof reply.details?.inline === "boolean" ? reply.details.inline : checked.inline;
+				const renumberNote =
+					version !== expectedVersion
+						? ` Note: the host's authoritative version is v${version}, not v${expectedVersion} (your ledger view was stale); the stored file carries v${version}.`
+						: "";
+				const deliveryMode = inline
+					? "shown inline in the superior's receipt"
+					: "saved as a versioned deliverable file with a compact summary + path sent to your superior";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Delivered v${version} for task ${taskId} (${bodyChars} chars, ${deliveryMode}).${renumberNote} ${closureNote}`,
+						},
+					],
+					details: { status: "delivered", taskId, version, bodyChars, inline, requestId },
+				};
+			}
+
+			// Legacy unit stubs without a host RPC channel: a one-way event, where "submitted" is the only observable result.
 			if (
 				!emit({
 					kind: "deliver",
@@ -168,11 +231,6 @@ export function createDeliverTool(
 			const deliveryMode = checked.inline
 				? "shown inline in the superior's receipt"
 				: "saved as a versioned deliverable file with a compact summary + path sent to your superior";
-			const closureNote =
-				role === "explorer"
-					? "Your explorer task will auto-close; end this turn now."
-					: "Awaiting superior acceptance, after which finish_task closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
-
 			return {
 				content: [
 					{

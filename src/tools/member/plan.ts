@@ -90,8 +90,8 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"Track a 2-8 step checklist for your active task (pass taskId when multiple tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; mark remaining steps done before report(done) (no call needed after submitting); skip for 1-2 step trivial work.",
-		promptSnippet: "Track a 2-8 step checklist for ≥3-step tasks; update promptly at each phase transition in parallel with your next tool (finish before report(done)).",
+			"Track a 2-8 step checklist for your active task (pass taskId when multiple tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; mark remaining steps done before deliver (no call needed after submitting); skip for 1-2 step trivial work.",
+		promptSnippet: "Track a 2-8 step checklist for ≥3-step tasks; update promptly at each phase transition in parallel with your next tool (finish before deliver).",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			if (getLanguage) setCardLang(getLanguage());

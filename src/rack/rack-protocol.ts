@@ -93,7 +93,7 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
  *   `wait_barrier` as convergence targets (see `waitBarrierTasks`); other roles use neither;
  * - other roles (worker/reviewer/explorer): allowed only when they just issued `talk` or `report(blocker)` and await a reply;
  *   `requestedTasks` is always ignored — they have no subordinate tasks, so filtering by in-flight tasks would only cause false rejections;
- * - rejected whenever `report(done)` was just called or nothing is being awaited, avoiding dangling timers and holding the worktree lock for nothing.
+ * - rejected whenever `deliver` was just called or nothing is being awaited, avoiding dangling timers and holding the worktree lock for nothing.
  */
 export function checkMemberWait(input: {
 	role: string | undefined;
@@ -129,18 +129,18 @@ export function checkMemberWait(input: {
 	if (isManager && outgoingReview.length > 0) {
 		return {
 			allowed: false,
-			reason: `Nothing is in flight and no message awaits a reply, so no need to wait (${outgoingReview.length} task(s) still pending acceptance: ${outgoingReview.map((t) => t.taskId).join(", ")}). Just finish and close them, assign new work, or report(done) and end this turn.`,
+			reason: `Nothing is in flight and no message awaits a reply, so no need to wait (${outgoingReview.length} task(s) still pending acceptance: ${outgoingReview.map((t) => t.taskId).join(", ")}). Just finish and close them, assign new work, or deliver and end this turn.`,
 		};
 	}
 	if (isManager) {
 		return {
 			allowed: false,
-			reason: "Nothing is in flight and no message awaits a reply; no need to wait. Carry on with the current task, or report(done) and end this turn.",
+			reason: "Nothing is in flight and no message awaits a reply; no need to wait. Carry on with the current task, or deliver and end this turn.",
 		};
 	}
 	return {
 		allowed: false,
-		reason: "No collaboration message awaits a reply; no need to wait. If you already submitted report(done) for review, end this turn now (calling wait would keep the task and worktree locks held).",
+		reason: "No collaboration message awaits a reply; no need to wait. If you already delivered for acceptance, end this turn now (calling wait would keep the task and worktree locks held).",
 	};
 }
 
@@ -302,9 +302,14 @@ export type RackEvent =
 			severity?: "normal" | "critical";
 			reason?: string;
 	  }
-	/** Formal versioned task deliverable (`deliver` tool): validated on member side, persisted atomically as `<taskId>.v<N>.md` by the foreground. */
+	/** Formal versioned task deliverable (`deliver` tool): validated by the foreground against the **authoritative** version, then persisted atomically as `<taskId>.v<N>.md`.
+	 *
+	 * This is a synchronous RPC (`MemberRpcPayload`): the member is only told it succeeded once the file and the ledger pointer are both committed; a persistence or
+	 * ledger failure comes back as `ok:false` (plus the authoritative version in `details`, so a stale `expectedVersion` is renumbered visibly instead of silently).
+	 */
 	| {
 			kind: "deliver";
+			requestId?: string;
 			generation: number;
 			taskId: string;
 			fields: DeliverableFields;
@@ -433,18 +438,24 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" }
+	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" }
 >;
+
+/** Failure semantics of a member RPC that never produced a reply.
+ *
+ * `pending`: still awaiting approval (the host accepted it). `unknown`: the request **was already sent**, so the host may still be running or may already have
+ * persisted (never read this as an explicit rejection to retry). `not-sent`: the request never left this process (it can be retried safely).
+ */
+export type MemberRpcFailureStatus = "pending" | "unknown" | "not-sent";
 
 /** Payload returned after the foreground synchronously runs a member RPC.
  *
- * On `ok:false`, `details.status` distinguishes the failure semantics: `pending` means still awaiting approval (the host accepted it); `unknown` means a wait timeout,
- * where the host may still be running or may already have persisted (result unknown, so it must not be treated as an explicit rejection to retry); absent means an explicit rejection or a pre-send failure.
+ * On `ok:false`, `details.status` distinguishes the failure semantics (see `MemberRpcFailureStatus`); absent means an explicit rejection by the host.
  */
 export interface MemberRpcReply {
 	ok: boolean;
 	text: string;
-	details?: Record<string, unknown> & { status?: "pending" | "unknown" };
+	details?: Record<string, unknown> & { status?: MemberRpcFailureStatus };
 }
 
 /** Unified receipt for a member RPC wait timeout: only the local wait entry is dropped while the host may still be running or may already have persisted, so the semantics must be "result unknown".
@@ -457,6 +468,26 @@ export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): Me
 		ok: false,
 		text: `Timed out waiting for the foreground response (>${seconds}s${request}); the host may still be running or may already have persisted (result unknown). Check the state first instead of retrying directly.`,
 		details: { status: "unknown", timeoutMs },
+	};
+}
+
+/** The request never reached the foreground (a pre-send refusal or a failed write): retrying it is safe. */
+export function memberRpcNotSentReply(reason: string, requestId?: string): MemberRpcReply {
+	const request = requestId ? ` (request ${requestId})` : "";
+	return {
+		ok: false,
+		text: `${reason} This request never reached the foreground, so nothing was executed and retrying it is safe.${request}`,
+		details: { status: "not-sent" },
+	};
+}
+
+/** The request **was already sent** and then cancelled (aborted session, closing rack, dropped input pipe): its outcome is unknown, so retrying must not be read as an explicit rejection. */
+export function memberRpcCancelReply(reason: string, requestId?: string): MemberRpcReply {
+	const request = requestId ? ` (request ${requestId})` : "";
+	return {
+		ok: false,
+		text: `${reason} This request had already been sent to the foreground, so its outcome is unknown: it may have been executed or even persisted before the cancellation. Check the task state first instead of retrying directly.${request}`,
+		details: { status: "unknown" },
 	};
 }
 
