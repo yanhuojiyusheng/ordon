@@ -185,12 +185,13 @@ it("rack stdin cap: an oversized single frame that does carry its newline is ref
 
 it("rack stdin cap: an overflow with an output pipe nobody reads still exits at the deadline", { timeout: 60_000 }, async () => {
 	const { child, close } = spawnRack("unread-stdout", { readStdout: false });
-	const started = Date.now();
 	try {
 		// Fill the output pipe first: from here on every write, including the fatal frame, queues behind unread bytes, so a
-		// flush-before-close sequence that is not itself bounded would wait forever.
+		// flush-before-close sequence that is not itself bounded would wait forever. Give the freshly spawned Node process enough
+		// time to finish module startup and actually fill the 64 KiB stdout pipe before sending the overflow flood.
 		for (let i = 0; i < 2000; i += 1) child.write(`${JSON.stringify({ id: `f${i}`, type: "hello" })}\n`);
-		await new Promise((resolve) => setTimeout(resolve, 500));
+		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		const started = Date.now();
 		for (let sent = 0; sent < 8 * 1024 * 1024; sent += CHUNK) child.write("x".repeat(CHUNK));
 		const exited = await Promise.race([child.exit, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 20_000))]);
 		expect(exited, "the bounded shutdown must end the process even when the fatal frame can never flush").toBeDefined();

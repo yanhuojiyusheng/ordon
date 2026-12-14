@@ -145,6 +145,26 @@ const NO_TYPESCRIPT_ERROR = "ERR_NO_TYPESCRIPT";
 const NO_TYPESCRIPT_LINE = `Error [${NO_TYPESCRIPT_ERROR}]: Node.js is not compiled with TypeScript support`;
 
 /**
+ * Hard cap on a **single** newline-delimited protocol frame, applied on both sides (`src/rack/rack.ts` keeps the same number).
+ *
+ * Legitimate frames stay far below this (the largest realistic line is a few hundred KB, e.g. a 512KB tool result, and it must keep
+ * working). A peer past the cap is broken, and truncating the line is not a safe reaction: the rest of its bytes would be glued onto
+ * the next frame and every later message would be misparsed. So the frame is rejected as a protocol violation and the connection is
+ * closed instead (see `closeForProtocolViolation`).
+ */
+export const MAX_PROTOCOL_FRAME_CHARS = 8 * 1024 * 1024;
+/** Characters of an offending frame kept in diagnostics: enough to identify the peer, never the whole multi-megabyte line. */
+const PROTOCOL_FRAME_DETAIL_CHARS = 400;
+/**
+ * Frames allowed to wait behind a full stdin pipe, and the bytes they may hold at most.
+ *
+ * Unbounded, every `send` during a saturated pipe parked a closure holding its whole frame (a burst of 512KB prompts pinned O(N×frame)
+ * here); the queue is therefore capped, and the frame past the cap is refused with an explicit backpressure error instead of being kept.
+ */
+export const MAX_STDIN_BACKLOG_FRAMES = 32;
+export const MAX_STDIN_BACKLOG_CHARS = 2 * MAX_PROTOCOL_FRAME_CHARS;
+
+/**
  * Capabilities needed to start a source rack, exported so unit tests can build fixtures (`node_use_amaro` is a compile-time constant that cannot be changed on this machine).
  *
  * - `isSourceEntry`: a sibling `rack.ts` means a source run; only compiled output needs extra capabilities.
@@ -454,6 +474,28 @@ export class RackProcess {
 	private child: ChildProcess | undefined;
 	private buffer = "";
 	private seq = 0;
+	/**
+	 * Resolved when the child's stdin pipe drains; frames wait here while the pipe is full, so a burst of large frames
+	 * (a big prompt, a large `member_rpc` reply) is paced by the child's reading speed instead of queueing in this process.
+	 */
+	private stdinGate?: Promise<void>;
+	/**
+	 * Frames waiting for the gate to open, oldest first.
+	 *
+	 * `isLive` is re-checked right before the write: an entry whose RPC already timed out (or a reply whose generation is gone) must
+	 * never reach the child afterwards, or the member would run a prompt nobody waits for while the caller already saw a timeout.
+	 */
+	private stdinBacklog: {
+		line: string;
+		onError: (error: Error) => void;
+		isLive: () => boolean;
+	}[] = [];
+	private stdinBacklogChars = 0;
+	/**
+	 * Set when this generation was closed for a protocol violation: the exit handler then reports this reason (and the
+	 * violation's own crash log) instead of the bare `exited (signal=SIGKILL)` an intentional kill would produce.
+	 */
+	private protocolViolation?: string;
 	private pending = new Map<string, Pending>();
 	/** Member → session file (must survive a cross-process relaunch). */
 	private sessions = new Map<string, string>();
@@ -654,23 +696,62 @@ export class RackProcess {
 		this.rpcHandler = handler;
 	}
 
-	replyMemberRpc(rpcId: string, reply: MemberRpcReply): boolean {
-		const stdin = this.child?.stdin;
-		if (!this.isUp || !stdin) return false;
-		try {
-			stdin.write(
-				`${JSON.stringify({
-					type: "member_rpc_reply",
-					rpcId,
-					ok: reply.ok,
-					text: reply.text,
-					...(reply.details ? { details: reply.details } : {}),
-				})}\n`,
-			);
-			return true;
-		} catch {
+	/**
+	 * Which child each in-flight `member_rpc` request came from.
+	 *
+	 * A handler can resolve after its generation died: the reply then belongs to a process that no longer exists, and a bare `this.child`
+	 * would address its replacement, whose rack would read the frame as the result of one of its own requests (cross-generation result
+	 * mix-up). The owner is captured at ingest, i.e. when the request really came in.
+	 */
+	private readonly rpcOwners = new Map<string, ChildProcess>();
+	/** Whether the "stale reply dropped" warning was already logged for this generation (one entry, not one per dropped reply). */
+	private staleReplyWarned = false;
+
+	replyMemberRpc(
+		rpcId: string,
+		reply: MemberRpcReply,
+		owner: ChildProcess | undefined,
+	): boolean {
+		// The reply belongs to the generation that asked: writing it into a replacement would hand a request of the new process an answer
+		// that was never meant for it. Dropped loudly (one crash-log entry per generation) instead of failing silently.
+		if (!owner || this.child !== owner || !this.isUp || !owner.stdin) {
+			this.rpcOwners.delete(rpcId);
+			this.warnStaleMemberRpcReply(rpcId, owner);
 			return false;
 		}
+		this.rpcOwners.delete(rpcId);
+		const line = `${JSON.stringify({
+			type: "member_rpc_reply",
+			rpcId,
+			ok: reply.ok,
+			text: reply.text,
+			...(reply.details ? { details: reply.details } : {}),
+		})}\n`;
+		// Same backpressure as `dispatch`: a reply carries tool output and can be large, so it queues behind a full pipe too.
+		// A dead pipe is left to the refusal above and the child's stdin `error` handler; the boolean only means "handed over".
+		const refused = this.sendStdinLine(
+			line,
+			() => undefined,
+			() => this.child === owner && this.isUp,
+		);
+		// Only `false` means "the reply was not handed over": either the bounded backlog is full or the generation died meanwhile.
+		return refused === undefined;
+	}
+
+	/** Report that a reply was dropped because its generation is gone, so the loss is diagnosable instead of silent. */
+	private warnStaleMemberRpcReply(
+		rpcId: string,
+		owner: ChildProcess | undefined,
+	): void {
+		if (this.staleReplyWarned) return;
+		this.staleReplyWarned = true;
+		appendCrashLog({
+			source: "rack-stale-reply",
+			cwd: this.cwd,
+			rack: this.name,
+			members: [...this.assigned],
+			summary: `rack ${this.name} dropped member_rpc reply ${rpcId}: ${owner ? "its process generation is gone" : "no owning generation was recorded"}`,
+		});
 	}
 
 	/** Subscribe to "member back online" (replay the spawn success after a relaunch). */
@@ -758,6 +839,9 @@ export class RackProcess {
 		this.child = child;
 		this.dead = false;
 		this.spawnedAt = Date.now();
+		// A new generation brings a new stdin pipe: the previous one's gate and the frames waiting on it belong to a dead process.
+		this.resetStdinBacklog();
+		this.resetRpcOwners();
 		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
@@ -800,6 +884,11 @@ export class RackProcess {
 			// settle with one extra group kill (negative PID) to reap the orphans too; the call is a no-op when the group is already empty.
 			this.killChildTree(child);
 			this.child = undefined;
+			this.resetStdinBacklog();
+			this.resetRpcOwners();
+			// A protocol violation closed this generation on purpose and already logged it: report that reason once instead of a bare SIGKILL.
+			const violation = this.protocolViolation;
+			this.protocolViolation = undefined;
 			// The previous generation may have been cut off mid-JSON by SIGKILL: without clearing the buffer, it would be glued to
 			// `{...half line}{...first frame}` when the new process's first frame arrives, JSON.parse fails and it is silently dropped, making the new generation's first frame vanish.
 			this.buffer = "";
@@ -817,24 +906,20 @@ export class RackProcess {
 			const wasSpawned = [...this.spawned];
 			const affected = wasSpawned.length > 0 ? wasSpawned : [...this.assigned];
 			// When the environment is incompatible, users must see "how to fix it", not just the exit code and the first stack line.
-			const summary = unsupported
-				? hintCannotStart(this.name, this.environmentFailure ?? "", this.lang)
-				: headline
-					? `${baseReason}: ${headline}`
-					: baseReason;
+			const summary =
+				violation ??
+				(unsupported
+					? hintCannotStart(this.name, this.environmentFailure ?? "", this.lang)
+					: headline
+						? `${baseReason}: ${headline}`
+						: baseReason);
 			// The spawn-failure crash log's error handler already wrote one; reference the same file here instead of writing another.
+			// A protocol violation wrote its own bounded entry (`rack-protocol-overflow`) earlier, so the intentional kill must not log twice.
 			const logFile = spawnError
 				? spawnLogFile
-				: appendCrashLog({
-						source: "rack-exit",
-						cwd: this.cwd,
-						rack: this.name,
-						members: affected,
-						exitCode: code,
-						signal,
-						summary,
-						detail: stderrTail || undefined,
-					});
+			: violation
+				? undefined
+				: appendCrashLog({ source: "rack-exit", cwd: this.cwd, rack: this.name, members: affected, exitCode: code, signal, summary, detail: stderrTail || undefined });
 			const reason = logFile ? hintCrashLogNote(summary, logFile, this.lang) : summary;
 			this.failAll(reason);
 			// The new process knows nothing about the old sessions: void this generation's spawn record and replay by session file later.
@@ -1162,11 +1247,173 @@ export class RackProcess {
 		this.buffer += chunk;
 		let index = this.buffer.indexOf("\n");
 		while (index >= 0) {
+			// A complete but oversized line is rejected before a single byte of it is parsed.
+			if (index > MAX_PROTOCOL_FRAME_CHARS) {
+				this.closeForProtocolViolation(
+					index,
+					this.buffer.slice(0, PROTOCOL_FRAME_DETAIL_CHARS),
+				);
+				return;
+			}
 			const line = this.buffer.slice(0, index).trim();
 			this.buffer = this.buffer.slice(index + 1);
 			if (line) this.handleLine(line);
 			index = this.buffer.indexOf("\n");
 		}
+		// No newline yet: the frame is still growing, so the cap has to hold the pending fragment as well.
+		if (this.buffer.length > MAX_PROTOCOL_FRAME_CHARS) {
+			this.closeForProtocolViolation(
+				this.buffer.length,
+				this.buffer.slice(0, PROTOCOL_FRAME_DETAIL_CHARS),
+			);
+		}
+	}
+
+	/**
+	 * Close this generation after a protocol violation (an oversized frame, whose frame boundary can no longer be trusted).
+	 *
+	 * The over-long line is dropped instead of truncated: the rest of it would otherwise be glued onto the next frame and every
+	 * later message would be misparsed. In-flight RPCs are rejected with the cause, one crash log names the peer, the limit and the
+	 * observed size (with a bounded detail), and the process group is killed so the ordinary exit path reports exactly one crash with
+	 * this reason and respawns at the backoff.
+	 */
+	private closeForProtocolViolation(
+		observedChars: number,
+		detail: string,
+	): void {
+		this.buffer = "";
+		const reason = hintProtocolFrameCorrupt(
+			this.name,
+			`a single frame of ${observedChars} chars exceeds the ${MAX_PROTOCOL_FRAME_CHARS}-char limit, so it was rejected and this connection is closed`,
+			this.lang,
+		);
+		const logFile = appendCrashLog({
+			source: "rack-protocol-overflow",
+			cwd: this.cwd,
+			rack: this.name,
+			members: [...this.assigned],
+			summary: reason,
+			detail,
+		});
+		const summary = logFile
+			? hintCrashLogNote(reason, logFile, this.lang)
+			: reason;
+		this.protocolViolation = summary;
+		this.failAll(summary);
+		this.killChildTree(this.child);
+	}
+
+	/**
+	 * Arm the stdin backpressure gate after `write` reported a full pipe.
+	 *
+	 * `close`/`error` release it as well: a dead pipe must make the next frame fail at once (and reject its pending entry) instead of
+	 * parking it here until the RPC timeout. A fake child without event emitters simply never arms the gate.
+	 */
+	private armStdinGate(stdin: NonNullable<ChildProcess["stdin"]>): void {
+		if (typeof stdin.once !== "function" || this.stdinGate !== undefined)
+			return;
+		const gate = new Promise<void>((resolve) => {
+			const release = () => {
+				stdin.off("drain", release);
+				stdin.off("close", release);
+				stdin.off("error", release);
+				if (this.stdinGate === gate) this.stdinGate = undefined;
+				resolve();
+			};
+			stdin.once("drain", release);
+			stdin.once("close", release);
+			stdin.once("error", release);
+		});
+		this.stdinGate = gate;
+		// The queued frames continue in arrival order once the pipe has room again.
+		void gate.then(() => this.flushStdinBacklog());
+	}
+
+	/** Hand one frame to the child's stdin now, arming the gate when the pipe is full. */
+	private writeStdinLineNow(
+		line: string,
+		onError: (error: Error) => void,
+	): void {
+		const stdin = this.child?.stdin;
+		if (!stdin) {
+			onError(new RackNotSentError(`rack ${this.name} is not running`));
+			return;
+		}
+		try {
+			if (
+				stdin.write(line, (error?: Error | null) => {
+					if (error) onError(error);
+				}) === false
+			)
+				this.armStdinGate(stdin);
+		} catch (error) {
+			onError(error instanceof Error ? error : new Error(String(error)));
+		}
+	}
+
+	/**
+	 * Hand one newline-terminated frame over, through the drain gate.
+	 *
+	 * Returns an error when the frame could not even be queued: keeping it would grow this process without limit during a saturated
+	 * pipe, so the caller rejects its pending entry on the spot instead of letting the caller wait for a frame that will never go out.
+	 */
+	private sendStdinLine(
+		line: string,
+		onError: (error: Error) => void,
+		isLive: () => boolean,
+	): Error | undefined {
+		if (this.stdinGate === undefined && this.stdinBacklog.length === 0) {
+			this.writeStdinLineNow(line, onError);
+			return undefined;
+		}
+		if (
+			this.stdinBacklog.length >= MAX_STDIN_BACKLOG_FRAMES ||
+			this.stdinBacklogChars + line.length > MAX_STDIN_BACKLOG_CHARS
+		) {
+			return new Error(
+				`rack ${this.name}: stdin is still full after ${this.stdinBacklog.length} waiting frames (${this.stdinBacklogChars} chars, limits ${MAX_STDIN_BACKLOG_FRAMES} frames / ${MAX_STDIN_BACKLOG_CHARS} chars), so the frame was not sent`,
+			);
+		}
+		this.stdinBacklog.push({ line, onError, isLive });
+		this.stdinBacklogChars += line.length;
+		// Invariant: a non-empty backlog always has an armed gate. Keep it true even if a release and this push interleave.
+		if (this.stdinGate === undefined) this.flushStdinBacklog();
+		return undefined;
+	}
+
+	/** Write the waiting frames in arrival order, stopping as soon as the pipe is full again (the next drain continues). */
+	private flushStdinBacklog(): void {
+		while (this.stdinBacklog.length > 0) {
+			const item = this.stdinBacklog.shift();
+			if (!item) return;
+			this.stdinBacklogChars -= item.line.length;
+			// Dropped, not written: its caller already settled and no longer waits for this frame.
+			if (!item.isLive()) continue;
+			this.writeStdinLineNow(item.line, item.onError);
+			if (this.stdinGate !== undefined) return;
+		}
+	}
+
+	/** Drop waiting frames whose caller gave up (a timeout), so their bytes are not pinned until the pipe drains. */
+	private pruneStdinBacklog(): void {
+		this.stdinBacklog = this.stdinBacklog.filter((item) => {
+			if (item.isLive()) return true;
+			this.stdinBacklogChars -= item.line.length;
+			return false;
+		});
+	}
+
+	/** Forget the waiting frames (a new generation has its own pipe, and the old pipe's frames are not ours to write). */
+	private resetStdinBacklog(): void {
+		this.stdinBacklog = [];
+		this.stdinBacklogChars = 0;
+		this.stdinGate = undefined;
+	}
+
+	/** Drop per-generation request ownership: a new process owns none of the old requests, and its drop warning starts fresh. */
+	private resetRpcOwners(): void {
+		this.rpcOwners.clear();
+		this.staleReplyWarned = false;
 	}
 
 	private corruptFrameLogCount = 0;
@@ -1212,21 +1459,34 @@ export class RackProcess {
 			if (!rpcId || !session || !isRackEvent(frame.request)) return;
 			const request = frame.request as MemberRpcPayload;
 			const handler = this.rpcHandler;
+			const owner = this.child;
+			// A request without a live generation cannot be answered: leave it to the generation teardown instead of recording an owner that
+			// can never match again.
+			if (!owner) return;
+			this.rpcOwners.set(rpcId, owner);
 			if (!handler) {
-				this.replyMemberRpc(rpcId, { ok: false, text: "the foreground has not registered a member RPC handler" });
+				this.replyMemberRpc(rpcId, { ok: false, text: "the foreground has not registered a member RPC handler" }, owner);
 				return;
 			}
 			void handler(session, request)
 				.then((reply) => {
-					this.replyMemberRpc(rpcId, reply);
+					this.replyMemberRpc(rpcId, reply, owner);
 				})
 				.catch((error) => {
-					this.replyMemberRpc(rpcId, { ok: false, text: `request execution failed: ${(error as Error).message}` });
+					this.replyMemberRpc(rpcId, { ok: false, text: `request execution failed: ${(error as Error).message}` }, owner);
 				});
 			return;
 		}
 		if (frame.type === "fatal") {
+			// `close` marks a protocol violation the peer detected itself (an oversized inbound frame): it already logged the reason and the
+			// connection is over, so this generation is stopped here. Recording the reason first makes the ordinary exit path report it (and
+			// skip a second crash-log entry) instead of a bare `exited (signal=SIGKILL)`. A plain `fatal` (a bad JSON frame) only fails the
+			// in-flight RPCs: the peer stays usable, as it always has.
+			if (frame.close === true) {
+				this.protocolViolation = String(frame.error);
+			}
 			this.failAll(String(frame.error));
+			if (frame.close === true) this.killChildTree(this.child);
 		}
 	}
 
@@ -1267,6 +1527,8 @@ export class RackProcess {
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
+				// Synchronous cancel: the queued frame's `isLive` is now false, so it is dropped (and unpinned) before any later drain.
+				this.pruneStdinBacklog();
 				// The receipt names the entry and the current limit: "after 15s" alone cannot tell which entry is stuck.
 				reject(new Error(`rack ${this.name}: timeout on ${label} after ${Math.round(timeoutMs / 1000)}s (limit ${timeoutMs}ms)`));
 			}, timeoutMs);
@@ -1281,13 +1543,12 @@ export class RackProcess {
 				reject(error);
 			};
 			this.pending.set(id, { resolve, reject, timer });
-			try {
-				stdin.write(line, (error?: Error | null) => {
-					if (error) failWrite(error);
-				});
-			} catch (error) {
-				failWrite(error instanceof Error ? error : new Error(String(error)));
-			}
+			// Backpressure: while the pipe is full the frame waits at the gate instead of being queued here (and growing this process's memory);
+			// a synchronous write/throw still settles at once, exactly as before.
+			const refusal = this.sendStdinLine(line, failWrite, () =>
+				this.pending.has(id),
+			);
+			if (refusal) failWrite(refusal);
 		});
 	}
 
@@ -1363,6 +1624,8 @@ export class RackProcess {
 		this.clearRespawnTimer();
 		this.child = undefined;
 		this.buffer = "";
+		this.resetStdinBacklog();
+		this.resetRpcOwners();
 		this.failAll(`rack ${this.name} killed`);
 		this.killChildTree(child);
 	}
@@ -1450,6 +1713,8 @@ export class RackProcess {
 			});
 		}
 		this.child = undefined;
+		this.resetStdinBacklog();
+		this.resetRpcOwners();
 	}
 }
 

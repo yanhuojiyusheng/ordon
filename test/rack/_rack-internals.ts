@@ -36,6 +36,14 @@ export type RackInternals = {
 	environmentFailure?: string;
 	respawnTimer?: unknown;
 	handleLine(line: string): void;
+	/** Inbound framing: the buffer a peer's bytes accumulate in (bounded by the per-frame cap). */
+	buffer: string;
+	/** Outbound backpressure queue: frames waiting for the pipe to drain (bounded by depth and bytes). */
+	stdinBacklog: { line: string }[];
+	/** Fail every in-flight RPC (the generation-teardown entry point: it settles callers with one explicit reason). */
+	failAll(reason: string): void;
+	/** Feed raw stdout bytes into the frame splitter (the only way to exercise an over-limit line without a rogue child). */
+	ingest(chunk: string): void;
 };
 
 export const rackState = (rack: RackProcess | undefined): RackInternals => rack as unknown as RackInternals;

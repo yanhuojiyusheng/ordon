@@ -714,14 +714,17 @@ function getSharedModelRuntime(agentDir: string): Promise<ModelRuntimeType> {
 /**
  * Write one frame to stdout.
  *
- * Returning false means nothing was written (the connection is gone): management tools report isError based on this,
+ * Returning false means nothing can be delivered (the connection is gone): management tools report isError based on this,
  * instead of claiming "submitted" to a broken pipe (half of the M11 report is exactly this kind of fake success).
+ *
+ * `process.stdout.write()` returns false both for "the pipe is full and the frame waits for drain" and for "the stream is dead";
+ * only the second is a failed submit (the first frame still goes out), so the stream state decides instead of the bare boolean.
  */
 function send(message: unknown): boolean {
 	if (inputClosed) return false;
 	try {
-		rawStdoutWrite(`${JSON.stringify(message)}\n`);
-		return true;
+		const handedOver = rawStdoutWrite(`${JSON.stringify(message)}\n`);
+		return handedOver || !(process.stdout.destroyed || process.stdout.writableEnded);
 	} catch {
 		return false;
 	}
@@ -2494,16 +2497,19 @@ function rejectInput(reason: string, refusedAfterChars: number): void {
 	if (inputRejected) return;
 	inputRejected = true;
 	buffer = "";
-	// The host must hear the real cause, not a later `disconnected`: send it before any teardown starts.
-	// Report how much of the frame had arrived: the count proves the buffer never passed the cap, and it tells an operator how big the peer's frame was.
-	send({ type: "fatal", error: `${reason} (refused after ${refusedAfterChars} chars)` });
-	cancelPendingHostRpcs(undefined, reason);
+	// Write the crash-log entry BEFORE emitting the fatal frame: once the host receives `fatal` with `close: true`, it kills
+	// this child immediately, so logging afterwards would race with SIGKILL and drop the diagnostic record.
 	appendCrashLog({
 		source: "rack-protocol-overflow",
 		cwd: process.cwd(),
 		members: [...sessions.keys()],
 		summary: reason,
 	});
+	// The host must hear the real cause, not a later `disconnected`: send it before any teardown starts.
+	// Report how much of the frame had arrived: the count proves the buffer never passed the cap, and it tells an operator how big the peer's frame was.
+	// `close: true` tells the foreground that this frame ends the connection (unlike an ordinary bad-JSON fatal that keeps it alive).
+	send({ type: "fatal", error: `${reason} (refused after ${refusedAfterChars} chars)`, close: true });
+	cancelPendingHostRpcs(undefined, reason);
 	// `inputClosed` makes every later `send()` refuse instead of claiming a reply that no longer leaves; the output pipe stays open for the fatal frame above.
 	inputClosed = true;
 	process.stdin.pause();
