@@ -1091,6 +1091,79 @@ it("runtime tail-alert wake: settling a ticket re-arms a spent retry budget with
 	}
 });
 
+it("runtime tail-alert wake: a member run that ends on its own re-arms a spent retry budget while going idle", async () => {
+	// Failure-first: the budget was reset only by a boss-bound footer or a settled ticket, so a run that simply ended
+	// (member back to idle) left the wake silent for the rest of the session even though another straggler was still busy.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-idle-rearm-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-idle-rearm",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	(rt.pool as unknown as { say: () => Promise<void> }).say = async () => {};
+	(rt.pool as unknown as { insert: () => Promise<string> }).insert = async () => "";
+	// w1 ends its turn naturally 25 simulated minutes in (member goes idle, no submission); w2 stays busy with its own
+	// long task, so the boss still has a straggler to hear about.
+	rt.pool.runTask = async (member: string) => {
+		if (member === "w2") return new Promise<never>(() => {});
+		await new Promise<void>((resolve) => setTimeout(resolve, TAIL_LONG_TASK_MS + 10 * 60_000));
+		return { status: "failed" as const, text: "", error: "turn ended without a report" };
+	};
+
+	vi.useFakeTimers();
+	try {
+		const delivery = (rt as unknown as {
+			delivery: { fireTailAlertWake: () => void; tailWakeRetries: number };
+		}).delivery;
+		const fireTimes: number[] = [];
+		const fire = delivery.fireTailAlertWake.bind(delivery);
+		delivery.fireTailAlertWake = () => {
+			fireTimes.push(Date.now());
+			fire();
+		};
+
+		rt.start();
+		// Dispatched by the manager: the run-end reply goes to dev-lead, so the boss sees no outbound footer.
+		await rt.createTask("w1", "Very long tail task", "dev-lead");
+		await rt.createTask("w2", "Another very long tail task", "dev-lead");
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 5);
+		expect(fireTimes, "one fire plus the bounded retries while both members are busy").toHaveLength(
+			1 + TAIL_ALERT_WAKE_MAX_RETRIES,
+		);
+		expect(delivery.tailWakeRetries).toBe(TAIL_ALERT_WAKE_MAX_RETRIES);
+		// Exhausted and quiet: nothing is armed any more.
+		expect((delivery as unknown as { tailWake?: unknown }).tailWake).toBeUndefined();
+
+		// The w1 run ends naturally at 25 minutes: no settle, no benchmark footer — only the member turning idle.
+		// Stop right there, before the newly armed cooldown due point, so the arming can be observed.
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		const status = (rt as unknown as { tracker: { get: (name: string) => { state?: string } | undefined } }).tracker.get("w1");
+		expect(status?.state, "the member really went idle through the normal run-end path").toBe("idle");
+		expect(delivery.tailWakeRetries, "the run end reset the spent budget").toBe(0);
+		expect(bossPayloads, "no boss-bound outbound was produced along the way").toHaveLength(0);
+		// Re-armed without any boss-bound outbound: the next alert's own cooldown bounds the wait, never silence for the session.
+		const armedAt = (delivery as unknown as { tailWake?: { dueAt: number } }).tailWake?.dueAt;
+		expect(armedAt, "the idle transition re-armed the wake").toBeTypeOf("number");
+		expect(armedAt!).toBeLessThanOrEqual(Date.now() + TAIL_ALERT_COOLDOWN_MS + TAIL_ALERT_WAKE_RETRY_MS);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS * 2);
+		expect(fireTimes.length, "a fresh budget is spent again, still bounded").toBeGreaterThan(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		expect(fireTimes.length).toBeLessThanOrEqual(2 * (1 + TAIL_ALERT_WAKE_MAX_RETRIES));
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
 function tailWakeTestTeam(paths: ReturnType<typeof stewardPaths>, withOps: boolean): void {
 	ensureDirs(paths);
 	const team = loadTeam(paths);
