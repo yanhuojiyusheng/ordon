@@ -266,3 +266,10 @@ it("masks inline colon credential headers while keeping surrounding prose and or
 	const proseShortBare = "the cookie: keep this text";
 	expect(redactCommandSecrets(proseShortBare), "prose short bare value must stay green").toBe(proseShortBare);
 });
+
+it("masks bare AWS access key ids in prose", () => {
+	const key = "AKIAABCDEFGHIJKLMNOP";
+	const safe = redactCommandSecrets(`deploy used ${key} to upload`);
+	expect(safe.includes(key), `a bare AKIA key must not survive: ${safe}`).toBe(false);
+	expect(safe.includes("deploy used [REDACTED] to upload"), `the surrounding prose stays readable: ${safe}`).toBe(true);
+});
