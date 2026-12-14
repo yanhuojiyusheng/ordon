@@ -666,7 +666,8 @@ export class StewardRuntime {
 					}
 				} else if (event.kind === "wait_timeout") {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
-					if (!released.delivered) {
+					// A parked copy is already owned by the caller's own sink and will flush; a fallback wake on top of it double-wakes the reader.
+					if (!released.delivered && !released.parked) {
 						const suffix = released.remaining.length ? ` (still in flight: ${released.remaining.join(", ")})` : "";
 						const progress = this.formatActiveProgress(sender.name);
 						const capacityFooter = this.formatCapacityFooter(sender.name);
@@ -2618,7 +2619,11 @@ export class StewardRuntime {
 		return this.delivery.armWaitBarrier(owner, request);
 	}
 
-	releaseWaitBarrier(owner: string, reason: "timeout" | "interrupted" = "interrupted", deliver = true): { hadBarrier: boolean; delivered: boolean; remaining: string[] } {
+	releaseWaitBarrier(
+		owner: string,
+			reason: "timeout" | "interrupted" = "interrupted",
+			deliver = true,
+		): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
 		return this.delivery.releaseWaitBarrier(owner, reason, deliver);
 	}
 

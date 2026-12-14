@@ -911,9 +911,9 @@ export class DeliveryController {
 		owner: string,
 		reason: "timeout" | "interrupted" = "interrupted",
 		deliver = true,
-	): { hadBarrier: boolean; delivered: boolean; remaining: string[] } {
+	): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
 		const released = this.host.waitBarriers.release(owner, reason);
-		if (!released) return { hadBarrier: false, delivered: false, remaining: [] };
+		if (!released) return { hadBarrier: false, delivered: false, parked: false, remaining: [] };
 		if (deliver && released.text) {
 			let payload = released.text;
 			if (reason === "timeout" && released.remaining.length > 0) {
@@ -927,10 +927,17 @@ export class DeliveryController {
 				released.collected[0]?.taskId ?? "",
 			);
 			// `delivered` must mirror the real route: a refused or unroutable release still owes its markers, so reporting `true` here let the caller
-			// stop treating the batch as outstanding while the notice had never left.
-			return { hadBarrier: true, delivered: routed === "delivered", remaining: released.remaining };
+			// stop treating the batch as outstanding while the notice had never left. `parked` is the other half of that truth: the copy is owned by an
+			// in-memory sink (a batcher that flushes on the next idle, or a merge refill), so a caller must not follow a park with its own fallback wake —
+			// that wake and the later parked flush would wake the same reader twice for one closeout.
+			return {
+				hadBarrier: true,
+				delivered: routed === "delivered",
+				parked: routed === "parked",
+				remaining: released.remaining,
+			};
 		}
-		return { hadBarrier: true, delivered: false, remaining: released.remaining };
+		return { hadBarrier: true, delivered: false, parked: false, remaining: released.remaining };
 	}
 
 	formatActiveProgress(owner = "boss", onlyTaskIds?: ReadonlySet<string>): string {

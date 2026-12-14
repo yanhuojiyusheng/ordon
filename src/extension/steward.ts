@@ -1939,7 +1939,9 @@ export default function (pi: ExtensionAPI) {
 			cancelBossWait();
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
 			const flushed = runtime?.releaseWaitBarrier("boss", "timeout", true);
-			if (flushed?.delivered) return;
+			// `parked` means an in-memory batcher owns the released batch and flushes it on the next idle: sending the fallback timeout wake as well would
+			// wake the boss twice for one closeout (the reviewer's real chain: park → fallback wake → parked copy steered).
+			if (flushed?.delivered || flushed?.parked) return;
 			const suffix = flushed?.remaining.length
 				? t(
 						` (still in flight: ${flushed.remaining.join(", ")})`,
