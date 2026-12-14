@@ -124,7 +124,8 @@ it("rework_task is raised to 2400 chars (dropping the Schema maxLength for a fri
 			const mgrOk = await callTool(mgrRework, "m-rw", { taskId: t1.taskId, text: midText });
 			expect(!mgrOk.isError && emitted.length === 1, `a manager rework_task should accept a 1650+ char instruction: ${JSON.stringify(mgrOk)}`).toBeTruthy();
 
-			const rwRes = await callTool(bossRework, "b-rw", { taskId: t1.taskId, text: midText });
+			// The fixture dispatches programmatically (bypassing create_task's gate); keep the default gate and declare the emergency bypass explicitly so this test stays about rework text handling.
+			const rwRes = await callTool(bossRework, "b-rw", { taskId: t1.taskId, text: midText, overrideManager: true });
 			expect(!rwRes.isError && rwRes.details?.status === "reworked", `the boss rework_task should accept a 1650+ char instruction: ${JSON.stringify(rwRes)}`).toBeTruthy();
 
 			const stored = rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId);
@@ -193,7 +194,7 @@ it("update_task with an unconfirmed push / an insert that never completes: reply
 		// 2) The boss entry point is likewise not dragged by a suspended insert.
 		const bossTool = createUpdateTaskTool(() => rt as unknown as StewardRuntime);
 		const bossStarted = Date.now();
-		const bossRes = await callTool(bossTool, "u-boss-hang", { taskId: task.taskId, goal: "goal after an unconfirmed boss entry" });
+		const bossRes = await callTool(bossTool, "u-boss-hang", { taskId: task.taskId, goal: "goal after an unconfirmed boss entry", overrideManager: true });
 		expect(Date.now() - bossStarted, "the boss entry must not wait on an insert that never completes").toBeLessThan(2000);
 		const bossText = bossRes.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 		expect(!bossRes.isError && bossRes.details?.status === "updated" && bossRes.details?.state === "active" && bossText.includes("best effort") && bossText.includes("no need to call update_task again"), `the boss entry should return a best-effort receipt exposing the real state: ${bossText}`).toBeTruthy();

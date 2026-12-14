@@ -52,7 +52,7 @@ import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
 import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
-import { TaskController } from "./runtime-tasks.js";
+import { TaskController, stampPlanEpoch } from "./runtime-tasks.js";
 import {
 	hasVisibleText,
 	isRuntimeInstanceActive,
@@ -4176,6 +4176,9 @@ export class StewardRuntime {
 						}
 					} else {
 						rec.plan = structuredClone(entry.bossPlan);
+						// Every real plan write advances the per-row write identity, this restore included: otherwise a restored boss checklist
+						// identical to an older round could still pass the rework snapshot comparison.
+						stampPlanEpoch(rec);
 						markDirty();
 					}
 				});

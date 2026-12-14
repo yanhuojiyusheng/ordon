@@ -429,6 +429,21 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		expect(failReceipt).toContain(`report ${t1.taskId}.md`);
 		expect(failReceipt).not.toContain(`${t1.taskId}.v1.md`);
 
+		// The merged rework contract clears the previous round's checklist once the rework lands: nothing stale may survive into the archive.
+		const landedReworkRow = readTaskLedger(paths).get(t1.taskId);
+		expect(landedReworkRow?.plan, `a landed rework must drop the previous-round plan: ${JSON.stringify(landedReworkRow?.plan)}`).toBeUndefined();
+		expect(rt.tracker.all().find((status) => status.name === "w1")?.planTotal, "the persisted plan counters must clear with the plan").toBeUndefined();
+
+		// Round two writes its own checklist; only that one may reach the archive below.
+		const roundTwoPlan = rt.updatePlan("w1", {
+			taskId: t1.taskId,
+			steps: [
+				{ title: "Guard malformed input", status: "done" },
+				{ title: "Re-run the suite", status: "in_progress" },
+			],
+		});
+		expect(roundTwoPlan.ok, `the round-two checklist must be accepted: ${roundTwoPlan.message}`).toBe(true);
+
 		// Deliver v2 cleanly, then finish_task: archives plan to task-history.jsonl and stores project-relative path in facts.json
 		delivery.deliverDeliverable(w1, {
 			kind: "deliver",
@@ -447,7 +462,12 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done" });
 		expect(fin.ok).toBe(true);
 		const hist = readTaskHistory(paths).find((h) => h.taskId === t1.taskId);
-		expect(hist?.plan?.steps).toHaveLength(2);
+		// The archive must carry round two's checklist: the landed rework already dropped round one's.
+		expect(hist?.plan?.steps.map((step) => step.title), `the archived plan must be the round-two checklist: ${JSON.stringify(hist?.plan)}`).toEqual([
+			"Guard malformed input",
+			"Re-run the suite",
+		]);
+		expect(hist?.plan?.steps.map((step) => step.title), "a cleared round-one step must never be archived").not.toContain("Inspect module");
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
 		expect(fact?.report).toBe(`.pi/steward/teams/default/members/Lin-w1/deliverables/${t1.taskId}.v2.md`);
 

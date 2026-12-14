@@ -341,6 +341,72 @@ type AcceptedReworkPersist =
 	| { status: "rejected"; reason: string }
 	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
 
+/**
+ * Identity of the checklist a rework is replacing, captured **before** the body is handed over. Only a plan that is still this exact round may
+ * be dropped afterwards: a plan the member writes while the body is in flight belongs to the live round and must survive. `revision` restarts
+ * at 1 whenever the row has no plan (a previous rework dropped it) and a member may rewrite byte-identical steps, so revision + content can
+ * describe two different rounds; the monotonic `planEpoch` below is what makes the captured round provably non-reusable.
+ */
+type PlanRoundSnapshot = { epoch: number | undefined; revision: number; fingerprint: string };
+
+/**
+ * Monotonic per-work-order plan-write counter: moved forward by **every** real `plan` write and never reset, not even when the checklist is
+ * dropped. Comparing it proves "no plan write happened since the capture", which `revision` (restarts at 1) and content (repeats verbatim) cannot.
+ *
+ * It travels as one extra ledger row field because `UnifiedTaskRecord` is declared in `task-store.ts`, a file the delivery chain owns for this
+ * task: the store keeps unknown row fields verbatim on read and serialises the whole record on write, so the counter survives plan clears.
+ */
+type PlanEpochCarrier = { planEpoch?: number };
+
+function planEpochOf(rec: AssignedTaskRecord | undefined): number | undefined {
+	return rec ? (rec as AssignedTaskRecord & PlanEpochCarrier).planEpoch : undefined;
+}
+
+/** Moves the write identity inside the same `plan` transaction that writes the checklist (an unpersisted transaction leaves both untouched). */
+export function stampPlanEpoch(rec: AssignedTaskRecord): void {
+	const carrier = rec as AssignedTaskRecord & PlanEpochCarrier;
+	carrier.planEpoch = (carrier.planEpoch ?? 0) + 1;
+}
+
+function planFingerprintOf(plan: TaskPlanSnapshot): string {
+	return `${plan.note ?? ""}\u0000${plan.steps.map((step) => `${step.status}:${step.title}`).join("\u0000")}`;
+}
+
+function planRoundSnapshotOf(rec: AssignedTaskRecord | undefined): PlanRoundSnapshot | undefined {
+	if (!rec?.plan) return undefined;
+	return { epoch: planEpochOf(rec), revision: rec.plan.revision, fingerprint: planFingerprintOf(rec.plan) };
+}
+
+/**
+ * Whether the ledger still holds exactly the round captured before the handover (never a newer one, even with identical content and a restarted
+ * `revision`): the write identity must be unchanged and the row must still carry the captured round's revision and content.
+ */
+function isSnapshotPlanRound(plan: TaskPlanSnapshot, epoch: number | undefined, snapshot: PlanRoundSnapshot): boolean {
+	return epoch === snapshot.epoch && plan.revision === snapshot.revision && planFingerprintOf(plan) === snapshot.fingerprint;
+}
+
+/** What happened to the previous round's checklist; the receipt must never claim a clear that did not persist. */
+type PreviousPlanClear =
+	| { status: "cleared" }
+	/** The row carried no checklist when the body was handed over, so there was nothing to drop. */
+	| { status: "absent" }
+	/** A plan write happened during the handover (the write identity moved on): that checklist is the live round's own and is kept untouched. */
+	| { status: "kept-newer-round" }
+	/** This process could not persist the drop: the old plan is still on the ledger and the counters stay consistent with it. */
+	| { status: "unpersisted"; reason: TaskLedgerUnpersistedReason };
+
+function describePreviousPlanClear(clear: PreviousPlanClear): string {
+	switch (clear.status) {
+		case "cleared":
+		case "absent":
+			return "";
+		case "kept-newer-round":
+			return " The previous checklist was kept: a newer plan was written during the handover, so it survives as this round's own.";
+		case "unpersisted":
+			return ` The previous checklist could not be cleared: the ledger write was not persisted (${describeUnpersistedReason(clear.reason)}), so the old plan and its counters are still there.`;
+	}
+}
+
 /** Stable identity of this round's in-flight turn: reuse the run snapshot already in the ledger (without a run only an old-body CAS prevents stale overwrites). */
 type ReworkRoundIdentity = string;
 
@@ -911,6 +977,28 @@ export class TaskController {
 	}
 
 	/**
+	 * Drops the previous round's checklist once this rework actually landed (delivered or registered to run), in one dedicated transaction.
+	 *
+	 * The activation transaction commits before delivery, so clearing there would lose the plan whenever the handover is refused. Equally, the
+	 * body may take a while to reach the member: the drop is therefore **conditional** on the plan still being the exact round captured before
+	 * the handover, so a checklist the member wrote in the meantime is never deleted. The persistence outcome is returned instead of assumed.
+	 */
+	private clearPreviousRoundPlan(taskId: string, target: string, previous: PlanRoundSnapshot | undefined): PreviousPlanClear {
+		const mutation = this.mutateAssignedTasks(
+			(tasks, markDirty): PreviousPlanClear => {
+				const rec = tasks.get(taskId);
+				if (!rec || rec.target !== target || !rec.plan) return { status: "absent" };
+				if (!previous || !isSnapshotPlanRound(rec.plan, planEpochOf(rec), previous)) return { status: "kept-newer-round" };
+				delete rec.plan;
+				markDirty();
+				return { status: "cleared" };
+			},
+			{ retry: { attempts: 0, intervalMs: 0 } },
+		);
+		return mutation.applied ? mutation.value : { status: "unpersisted", reason: mutation.reason };
+	}
+
+	/**
 	 * After a successful R5 in-place delivery, persist the latest rework body (an independent single transaction, not part of the delivery gate).
 	 *
 	 * Delivery has already succeeded, so any kind of backfill failure must neither roll back nor resend; the return value must bring "which kind was not registered" back into the receipt.
@@ -927,7 +1015,9 @@ export class TaskController {
 		owner: string | undefined,
 		from: string,
 		actorGeneration?: number,
-	): AcceptedReworkPersist {
+		previousPlan?: PlanRoundSnapshot,
+	): { persist: AcceptedReworkPersist; planClear: PreviousPlanClear } {
+		let planClear: PreviousPlanClear = { status: "absent" };
 		const mutation = this.mutateAssignedTasks<AcceptedReworkPersist>(
 			(tasks, markDirty) => {
 				const rec = tasks.get(taskId);
@@ -944,15 +1034,34 @@ export class TaskController {
 					return { status: "rejected", reason: `the ownership of task ${taskId} changed` };
 				}
 				// Identical text must not short-circuit outside the transaction either: during the wait someone may have written different text, so the transaction must re-check with the CAS on the old value.
+				// The CAS must be decided *before* the checklist is touched: a dirty task map is committed as-is, so returning `unchanged`/`conflict`
+				// after a deletion would still persist the deletion in this failing write.
 				if (rec.lastReworkText === text) return { status: "unchanged" };
 				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
+				// Only the winning (registered) write drops the previous round's checklist, and only when it is still the exact round captured
+				// before the delivery: a plan the member wrote while the body was in flight belongs to the live round and survives.
+				if (rec.plan) {
+					if (previousPlan && isSnapshotPlanRound(rec.plan, planEpochOf(rec), previousPlan)) {
+						delete rec.plan;
+						markDirty();
+						planClear = { status: "cleared" };
+					} else {
+						planClear = { status: "kept-newer-round" };
+					}
+				}
 				rec.lastReworkText = text;
 				markDirty();
 				return { status: "registered" };
 			},
 			{ retry: { attempts: 0, intervalMs: 0 } },
 		);
-		return mutation.applied ? mutation.value : { status: "unpersisted", reason: mutation.reason };
+		if (mutation.applied) return { persist: mutation.value, planClear };
+		// The whole transaction (text and checklist together) was not persisted: neither claim is made. A callback that already decided
+		// "cleared" before the disk write failed is downgraded, so the receipt states the drop did not persist instead of claiming it.
+		return {
+			persist: { status: "unpersisted", reason: mutation.reason },
+			planClear: planClear.status === "absent" ? planClear : { status: "unpersisted", reason: mutation.reason },
+		};
 	}
 
 	/**
@@ -1383,6 +1492,9 @@ export class TaskController {
 		}
 
 		const misses: DeliveryMisses = { reasons: [], ids: new Set<string>(), ledger: authoritative };
+		// The checklist this handover replaces, captured while the row is still pre-delivery: only that exact round may be dropped later, so a plan
+		// the member writes while the body is in flight (its write identity moves on) stays as the live round's own checklist.
+		const previousPlanRound = planRoundSnapshotOf(authoritative.get(taskId));
 		// The baseline on the pending is inherited only after the ledger confirms persistence: on a failed write or retry the callback has already run once,
 		// but the in-memory live-turn credential must not carry a baseline that was never persisted (otherwise a retry or a later snapshot takes it as evidence that this round already settled).
 		if (mutation?.applied && outcome.plan.pending && !outcome.plan.pending.priorReportKey) {
@@ -1520,8 +1632,10 @@ export class TaskController {
 		// delivery a separate single transaction writes only `lastReworkText`; if this base transaction already persisted `lastReworkText`
 		// (`persistedReworkText`), the retry-free backfill is skipped to avoid a false "not persisted yet" report when the lock is busy.
 		let persistNote = "";
+		let planNote = "";
+		let persistRan = false;
 		if (outcome.kind === "R5" && !outcome.plan.appendOnly && !(persistedReworkText && mutation?.applied)) {
-			const persisted = this.persistAcceptedReworkText(
+			const backfill = this.persistAcceptedReworkText(
 				taskId,
 				target.name,
 				persistBase?.lastReworkText,
@@ -1530,10 +1644,25 @@ export class TaskController {
 				persistBase ? reworkOwnerOf(persistBase) : undefined,
 				from,
 				actorGeneration,
+				previousPlanRound,
 			);
-			persistNote = describeAcceptedReworkPersist(persisted, outcome.delivery === "defer");
+			persistRan = true;
+			persistNote = describeAcceptedReworkPersist(backfill.persist, outcome.delivery === "defer");
+			planNote = describePreviousPlanClear(backfill.planClear);
 		}
 
+		// Every rework round starts a fresh checklist, but the previous one may only be dropped once this rework actually landed: the
+		// activation transaction commits before delivery, so clearing inside it would lose the plan whenever the handover is refused
+		// (a failed in-place insert, a dropped join). Success-only here means "delivered or registered to run"; the persisted counters
+		// are then recomputed from the settled ledger right below (`refreshMemberPlanStatus`). The in-place append path below already
+		// attempts exactly one best-effort accepted-text transaction (its single write also carries the clearing), so this dedicated
+		// transaction only covers the branches that never took one — an unapplied best-effort write keeps the plan until the next round.
+		if (!misses.ids.has(outcome.id) && !persistRan) {
+			planNote = describePreviousPlanClear(this.clearPreviousRoundPlan(taskId, target.name, previousPlanRound));
+		}
+		// The two clearing points above (success-only dedicated transaction, accepted-text backfill) both ran before this refresh, so
+		// the persisted {planDone,planTotal} fallback can no longer be read back from the dropped plan.
+		this.host.refreshMemberPlanStatus(target.name);
 		this.host.emitViz({
 			kind: "message",
 			from,
@@ -1553,7 +1682,7 @@ export class TaskController {
 			target: target.name,
 			codename: target.codename,
 			...(finalState ? { state: finalState } : {}),
-			message: `Sent task ${taskId} back to ${target.codename}(${target.name}) for rework${stateNote}. ${persistNote}`,
+			message: `Sent task ${taskId} back to ${target.codename}(${target.name}) for rework${stateNote}. ${persistNote}${planNote}`,
 		};
 	}
 
@@ -2509,6 +2638,8 @@ export class TaskController {
 		let removedRecord: AssignedTaskRecord | undefined;
 		let rejectedReason: string | undefined;
 		let finalReply = "";
+		// Set when the close report cannot be persisted: the ticket still settles, but the receipt must never print a path to a file that was never written.
+		let closeReportWarning: string | undefined;
 		const rollbackPhase1Abort = (): void => {
 			if (!pendingJob) return;
 			pendingJob.settledByFinish = false;
@@ -2608,9 +2739,12 @@ export class TaskController {
 							const tmp = `${closeWritePath}.${process.pid}.tmp`;
 							writeFileSync(tmp, body, "utf8");
 							renameSync(tmp, closeWritePath);
-						} catch {
-							// A failed report persist does not block finish; the failure path (report path occupied by a directory / rename failure) must clean up the half-written tmp,
-							// otherwise an ownerless *.tmp stays in deliverables/ until a retry succeeds.
+						} catch (error) {
+							// A failed report persist does not block finish, but it must be observable: the ticket is settled while the report is missing,
+							// so the receipt drops the report path and the failure reaches the UI through onWarning (the half-written tmp is still cleaned up).
+							closeReportWarning = `Close report for ${cleanId} could not be written to ${closeWritePath} (${
+								error instanceof Error ? error.message : String(error)
+							}); the ticket is settled, but no report file exists.`;
 							cleanupReportTmp(closeWritePath);
 						}
 					}
@@ -2916,14 +3050,15 @@ export class TaskController {
 				summary: `Root task ${actionLabel}${summaryNote}`,
 			});
 			this.host.onChange();
+			if (closeReportWarning) this.host.onWarning(closeReportWarning);
 			return {
 				ok: true,
 				taskId: cleanId,
 				target: "boss",
 				codename: "boss",
 				outcome,
-				reportPath,
-				message: `Root task ${cleanId} ${actionLabel} (report: ${reportPath}). ${cleanupNote}`,
+				...(closeReportWarning ? {} : { reportPath }),
+				message: `Root task ${cleanId} ${actionLabel}${closeReportWarning ? "" : ` (report: ${reportPath})`}. ${cleanupNote}`,
 			};
 		}
 
@@ -2986,14 +3121,17 @@ export class TaskController {
 		}
 
 		this.host.onChange();
+		if (closeReportWarning) this.host.onWarning(closeReportWarning);
 		return {
 			ok: true,
 			taskId: cleanId,
 			target,
 			codename,
 			outcome,
-			reportPath,
-			message: `Task ${cleanId} of ${codename} ${actionLabel} (removed from their [TASKS] status block; report: ${reportPath}). ${worktreeHint}`,
+			...(closeReportWarning ? {} : { reportPath }),
+			message: `Task ${cleanId} of ${codename} ${actionLabel}${
+				closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
+			}. ${worktreeHint}`,
 		};
 	}
 
@@ -3351,6 +3489,7 @@ export class TaskController {
 				revision: (rec.plan?.revision ?? 0) + 1,
 			};
 			rec.plan = nextPlan;
+			stampPlanEpoch(rec);
 			markDirty();
 			return { ok: true, plan: nextPlan };
 		});

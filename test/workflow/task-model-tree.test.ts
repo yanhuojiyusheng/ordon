@@ -616,7 +616,8 @@ it("task-model/rework-task-decoupled: pure talk never wrongly reactivates a sing
 		const rootRefused = await callTool(bossTool, "rw-root", { taskId: bossRoot.taskId, text: "redo it" });
 		expect(rootRefused.isError && (textOf(rootRefused)).includes("is the boss root task"), `rework_task must not target the boss root task: ${JSON.stringify(rootRefused)}`).toBeTruthy();
 
-		const rwRes = await callTool(bossTool, "rw-1", { taskId: t1.taskId, text: "add empty-array boundary unit tests" });
+		// Programmatic createTask bypasses the create_task gate; this test exercises worktree re-attachment, so take the explicit emergency bypass and leave the default gate to the department gate tests.
+		const rwRes = await callTool(bossTool, "rw-1", { taskId: t1.taskId, text: "add empty-array boundary unit tests", overrideManager: true });
 		expect(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task should rework successfully: ${JSON.stringify(rwRes)}`).toBeTruthy();
 		await rt.settlePending(3000);
 		expect(runs === 2 && observedDirs[1]?.dir === wt!.path, `rework_task must run back in the original worktree: ${JSON.stringify(observedDirs)}`).toBeTruthy();
