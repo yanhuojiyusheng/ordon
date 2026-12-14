@@ -518,6 +518,21 @@ export function describeForeignDeliveries(items: readonly { taskId: string; vers
  * - ticket creation (including non-write parallelism that avoids deadlock), rework worktree rebinding, cancel/abort, finish
  * - the three-stage execution pipeline (workspace preparation → trigger assembly → settlement persistence and fallback receipt)
  */
+const UPSTREAM_API_OR_POLICY_ERROR_RE =
+	/\b(?:cyber_policy|content_filter|policy_violation|safety\s+filter|flagged\s+for\s+possible|refused\s+this\s+request|content\s+management\s+policy|server_error|rate_limit(?:_exceeded)?|overloaded_error|service_unavailable|bad_gateway|gateway_timeout|internal_server_error)\b|\bapi\s+error\s*\((?:400|408|429|5\d\d)\)|\bhttp\s+(?:400|408|429|500|502|503|504|529)\b/i;
+
+/**
+ * Whether a round failure came from an upstream provider API / safety-filter refusal (e.g. HTTP 400 `cyber_policy`, `server_error`, `429`/`529`)
+ * rather than a local timeout, cancellation, or tool failure.
+ */
+export function isUpstreamApiOrPolicyError(error: string | undefined): boolean {
+	if (!error) return false;
+	const text = error.trim();
+	if (!text) return false;
+	if (/^(?:cancelled|aborted|no settle\b)/i.test(text)) return false;
+	return UPSTREAM_API_OR_POLICY_ERROR_RE.test(text);
+}
+
 export class TaskController {
 	private readonly host: RuntimeHost;
 	/**
@@ -5212,6 +5227,9 @@ export class TaskController {
 		// A member may deliver a **different** task inside this run's turn (the receipt-binding report: an active task's deliverable was presented as the pending job's result).
 		// Such a body belongs to that delivery, so it must never be written down or receipted as this task's output.
 		const foreignDeliveries = (pending.foreignDeliveries ?? []).filter((item) => item.taskId !== taskId);
+		const preserveManagerActiveOnApiError = Boolean(
+			error && input.memberRole === "manager" && isUpstreamApiOrPolicyError(error),
+		);
 		// Pure function: it only computes "what this ticket should become" and touches no external state; the result is usable only after the callback really applied it to the trusted on-disk state.
 		// metricStatus is written in that same tasks.json write, no longer re-locking after the fact to write it back (eliminating the crash double-count window).
 		const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
@@ -5220,11 +5238,22 @@ export class TaskController {
 			// Zero writes — no `pending_review` push, no `lastReportText` write, no clearing someone else's `run`; only this entry's own pending is dropped,
 			// and the caller emits one warning. Both terminal outcomes, "success" and "failure", go through this single guard.
 			const refused = this.ownershipOfRow(rec, pending, SETTLE_STATES, startedAt);
-			if (refused !== undefined) return { record: undefined, reported: false, text: reply, metricStatus: outcome.status, autoClosed: false, refused };
+			if (refused !== undefined) {
+				return {
+					record: undefined,
+					reported: false,
+					text: reply,
+					metricStatus: outcome.status,
+					autoClosed: false,
+					keptActiveOnApiError: false,
+					refused,
+				};
+			}
 			const reported = rec?.reportedDone === true;
 			// When the member already submitted a real deliverable with report(done), the polite closing reply at the end of the original round must not overwrite the delivery body.
 			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
 			const metricStatus = reported ? "done" as const : outcome.status;
+			let keptActiveOnApiError = false;
 			// Explorer tickets close themselves on delivery: a clean round, or a round whose `report(done)` was already registered
 			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
 			if (rec && input.memberRole === "explorer" && (!error || reported)) {
@@ -5237,7 +5266,7 @@ export class TaskController {
 				const closedSnapshot = { ...rec };
 				tasks.delete(taskId);
 				markDirty();
-				return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, refused: undefined };
+				return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, keptActiveOnApiError: false, refused: undefined };
 			}
 			if (rec && !error) {
 				if (!reported) {
@@ -5249,23 +5278,36 @@ export class TaskController {
 				rec.state = "pending_review";
 				markDirty();
 			} else if (rec && error) {
-				// The failure outcome also enters `pending_review` (= awaiting the dispatcher's decision), so a `rework_task` send-back for the same taskId can really rework it,
-				// and `finish_task(cancelled)` can still cancel it; staying at active would pin the failed ticket as "in flight".
-				// The criterion must look at "still no placeholder after dropping our own": taking the snapshot before delete and then vetoing
-				// would exclude exactly the ticket whose placeholder is this failed one, and it could never advance to pending_review.
-				if (!this.host.pending.has(taskId)) rec.state = "pending_review";
-				// The failure body is also written into the ledger (tasks.json) permanently: the upstream reason may carry an unredacted headline, so redact it again idempotently.
-				if (!reported) {
-					rec.lastReportText = timeoutDetail
-						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
-						: `Failed: ${redactCommandSecrets(error)}`;
+				if (preserveManagerActiveOnApiError && !reported) {
+					// Upstream API / safety-filter refusals (e.g. HTTP 400 cyber_policy, server_error, 429/529) interrupt a manager's turn
+					// without finishing or invalidating the department's coordination ticket: keep `state = "active"` so subordinate receipts
+					// or a `talk` nudge resume coordination immediately instead of stranding the manager at `pending_review` (`active=0`).
+					// Keep `metricStatus` unset after recording this failed round's metric so subsequent resumed turns remain accountable.
+					rec.state = "active";
 					rec.reportPath = fallbackRoundReportPath;
+					rec.metricStatus = undefined;
+					clearTaskRun(rec);
+					keptActiveOnApiError = true;
+					markDirty();
+				} else {
+					// The failure outcome also enters `pending_review` (= awaiting the dispatcher's decision), so a `rework_task` send-back for the same taskId can really rework it,
+					// and `finish_task(cancelled)` can still cancel it; staying at active would pin the failed ticket as "in flight".
+					// The criterion must look at "still no placeholder after dropping our own": taking the snapshot before delete and then vetoing
+					// would exclude exactly the ticket whose placeholder is this failed one, and it could never advance to pending_review.
+					if (!this.host.pending.has(taskId)) rec.state = "pending_review";
+					// The failure body is also written into the ledger (tasks.json) permanently: the upstream reason may carry an unredacted headline, so redact it again idempotently.
+					if (!reported) {
+						rec.lastReportText = timeoutDetail
+							? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
+							: `Failed: ${redactCommandSecrets(error)}`;
+						rec.reportPath = fallbackRoundReportPath;
+					}
+					if (!this.host.closing) rec.metricStatus = metricStatus;
+					clearTaskRun(rec);
+					markDirty();
 				}
-				if (!this.host.closing) rec.metricStatus = metricStatus;
-				clearTaskRun(rec);
-				markDirty();
 			}
-			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, refused: undefined };
+			return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, refused: undefined };
 		};
 		let reportError: string | undefined;
 		// `TaskStore.mutate` already retried synchronously once internally (~500ms by default); this is a synchronous wrap-up function and adds no more waiting.
@@ -5416,7 +5458,7 @@ export class TaskController {
 			this.host.onChange();
 			return;
 		}
-		const { record: assigned, reported: alreadyReportedDone, autoClosed, refused } = mutation.value;
+		const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused } = mutation.value;
 		void this.host.syncMemberContext(target, true).catch(() => {});
 		if (refused !== undefined) {
 			// In-lock verdict: this row no longer belongs to this round (finished/reassigned by another foreground, or the member's generation changed). The wrap-up writes nothing,
@@ -5510,6 +5552,9 @@ export class TaskController {
 		const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
 			? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
 			: "";
+		const apiActiveNote = keptActiveOnApiError
+			? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly without rework_task; use finish_task({ taskId: "${taskId}", outcome: "cancelled" }) only to cancel it.`
+			: "";
 		if (!this.host.closing && !alreadyReportedDone) {
 			const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 			this.host.emitViz({
@@ -5523,7 +5568,7 @@ export class TaskController {
 				taskId,
 				summary: error ? `Failed: ${error}` : summary,
 			});
-			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${finishReminder}`, {
+			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
 				from: this.host.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,
