@@ -480,6 +480,49 @@ export class DeliveryController {
 	}
 
 	/**
+	 * Deliver one released barrier batch to the boss without losing any buffered copy.
+	 *
+	 * Every collected receipt owns its own text and task+version pair, so a batch has to be deduplicated per receipt and never per batch: when one of them is
+	 * already parked in memory (a batcher, the replay queue, or a sink still in flight) that parked copy owns its body and settles its own marker, while the
+	 * freshly collected items still have to leave. Folding the whole aggregate as soon as the *trigger* pair was parked swallowed the other tasks' bodies and
+	 * left their markers pending (the reviewer probe reproduced exactly this).
+	 *
+	 * `settleNow` is for `announceToBoss`, whose caller reads `true` as "really routed" and settles the markers here; `routeReceipt` settles at the sink's own
+	 * acknowledgement instead and only asks for the text to be handed over.
+	 */
+	private deliverBarrierBatch(
+		collected: readonly BufferedReceipt[],
+		text: string,
+		urgent: boolean,
+		triggerMeta: ReceiptMeta,
+		settleNow: boolean,
+	): boolean {
+		const parked = (item: BufferedReceipt): boolean =>
+			item.taskId !== undefined && item.receiptVersion !== undefined && this.hasBufferedReceipt("boss", item.taskId, item.receiptVersion);
+		if (collected.some(parked)) {
+			let released = true;
+			for (const item of collected) {
+				// Its own parked copy delivers this body and settles its marker; a second copy here would duplicate the text.
+				if (parked(item)) continue;
+				const pair: ReceiptMeta = {
+					...(item.taskId ? { taskId: item.taskId } : {}),
+					...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+				};
+				if (this.deliverBossDirect(item.text, urgent, pair)) {
+					if (settleNow) this.markReceiptsDoneFor([{ text: item.text, ...pair }]);
+				} else {
+					released = false;
+				}
+			}
+			return released;
+		}
+		const done = this.barrierReceiptsDone(collected);
+		const delivered = this.deliverBossDirect(text, urgent, { ...triggerMeta, ...(done.length ? { receiptsDone: done } : {}) });
+		if (delivered && settleNow) this.markReceiptsDoneFor([{ text, receiptsDone: done }]);
+		return delivered;
+	}
+
+	/**
 	 * On delivery failure, push the whole block of pending text back into the buffer in order: the boss side only consumes merged text (`mergeFollowUpTexts`
 	 * inside `flushFollowUps`), so refilling with one synthetic payload loses neither content nor order.
 	 *
@@ -534,7 +577,14 @@ export class DeliveryController {
 		// Boss-side replay dedupe: the member path checks `hasBufferedReceipt` before parking, the boss branches used to skip it, so a same task+version
 		// replay enqueued a second identical copy (the real text appeared twice in one flushed message). The first copy still owns the marker, so the
 		// replay is folded into it and only that flush settles it.
-		if (meta.taskId && meta.receiptVersion !== undefined && this.hasBufferedReceipt("boss", meta.taskId, meta.receiptVersion)) {
+		if (
+			meta.taskId &&
+			meta.receiptVersion !== undefined &&
+			// A merged batch is never folded onto one parked copy: the aggregate carries other tasks' bodies and markers, and dropping it for its trigger pair
+			// would lose exactly those (`deliverBarrierBatch` dedupes per receipt before it gets here; this is the last guard against a future caller).
+			(meta.receiptsDone?.length ?? 0) <= 1 &&
+			this.hasBufferedReceipt("boss", meta.taskId, meta.receiptVersion)
+		) {
 			// Folded into a copy that has not left this process yet (an in-memory batcher, the replay queue, or a sink still in flight): returning `true` here
 			// let the caller clear the marker early, so a crash before that copy's flush lost the notice for good. Nothing was delivered now → `false`; the copy
 			// that finally goes out settles the marker at its own sink.
@@ -742,14 +792,7 @@ export class DeliveryController {
 		if (opts.receiptVersion !== undefined) receipt.receiptVersion = opts.receiptVersion;
 		const outcome = barriers.intercept("boss", receipt);
 		if (outcome.action === "flush") {
-			const done = this.barrierReceiptsDone(outcome.collected);
-			const delivered = this.deliverBossDirect(outcome.text, outcome.urgent, {
-				...meta,
-				...(done.length ? { receiptsDone: done } : {}),
-			});
-			// One real routing settles every receipt merged into this batch; a refused/parked delivery keeps them for recovery.
-			if (delivered) this.markReceiptsDoneFor([{ text: outcome.text, receiptsDone: done }]);
-			return delivered;
+			return this.deliverBarrierBatch(outcome.collected, outcome.text, outcome.urgent, meta, true);
 		}
 		if (outcome.action === "buffered") return false;
 		return this.deliverBossDirect(text, urgent, meta);
@@ -1064,14 +1107,18 @@ export class DeliveryController {
 		if (intercepted.action === "buffered") return "delivered";
 		const payload = intercepted.action === "flush" ? intercepted.text : text;
 		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
-		// A flushed batch carries every collected receipt's marker: delivering it without `receiptsDone` left the other tasks' markers pending, so the next boot
-		// re-announced submissions that had already gone out in this very batch.
-		const flushedDone = intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
-		const routedMeta: ReceiptMeta = { ...meta, ...(flushedDone.length ? { receiptsDone: flushedDone } : {}) };
 		if (route === "boss") {
-			this.deliverBossDirect(payload, isUrgent, routedMeta);
+			// A flushed batch carries every collected receipt's marker and could contain a copy that is already parked elsewhere: the shared helper keeps both
+			// facts straight (a real routing settles the batch markers; parked duplicates stay with their own copy).
+			if (intercepted.action === "flush") {
+				this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false);
+				return "delivered";
+			}
+			this.deliverBossDirect(payload, isUrgent, meta);
 			return "delivered";
 		}
+		const flushedDone = intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
+		const routedMeta: ReceiptMeta = { ...meta, ...(flushedDone.length ? { receiptsDone: flushedDone } : {}) };
 		return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent });
 	}
 

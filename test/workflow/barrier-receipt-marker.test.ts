@@ -905,3 +905,75 @@ it("a flushed barrier batch settles every marker it carried, not just the receip
 		f.dispose();
 	}
 });
+
+it("flush aggregate with a parked trigger: the other tasks' bodies still leave, each original copy once", () => {
+	// Exact order of the reviewer probe: `a` is parked in the boss buffer with no barrier armed, then a barrier covering `a` and `b` opens, `b` is collected,
+	// and a same-version `a` completes the batch. The fold in `deliverBossDirect` used to drop the *whole* aggregate because the trigger pair `a` was parked,
+	// so `b`'s body never left and `b`'s marker stayed pending (a restart then announced only the generic notice). Dedupe has to work per receipt:
+	// the parked copy owns `a`, while every fresh item is delivered with its own text and task+version.
+	const f = harness("flush-parked");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-fp-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-fp-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-fp-1");
+		const rpc = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery;
+		try {
+			markPending(rt, a, 1);
+			markPending(rt, b, 1);
+			rt.setBossState("running");
+			// 1) `a` parks in the buffer while no barrier watches it (nothing is collected yet).
+			rpc.deliverReceipt("boss", "[deliver v1 from Alex] A body", { taskId: a, receiptVersion: 1, from: "Alex" });
+			expect(followUpCount(rt, "boss"), "the first copy of A is parked").toBe(1);
+			// 2) A batch covering both opens; `b` is collected and waits.
+			barriers(rt).arm("boss", [a, b]);
+			rpc.deliverReceipt("boss", "[deliver v1 from Blake] B body", { taskId: b, receiptVersion: 1, from: "Blake" });
+			expect(f.bossMsgs.length, "a partial batch delivers nothing yet").toBe(0);
+			// 3) The same version of `a` arrives again and completes the batch: its pair is already parked, so only `b` is new.
+			rpc.deliverReceipt("boss", "[deliver v1 from Alex] A body", { taskId: a, receiptVersion: 1, from: "Alex" });
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			const all = f.bossMsgs.join("\n");
+			expect(f.bossMsgs.length, `one boss message: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B body").length - 1, `B's body must reach the boss exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("A body").length - 1, `A's body must not be duplicated: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the parked copy settles A's marker when it leaves").toBeUndefined();
+			expect(pendingMarker(f.paths, b), `the fresh item settles B's marker: ${JSON.stringify(f.bossMsgs)}`).toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("real delivery chain: two members' done reports batched by a boss barrier each reach the boss once and settle their markers", () => {
+	// Same entry the runner uses at turn end (`deliverReport`), not the private `deliverReceipt` shortcut: two tasks deliver while one boss barrier covers both,
+	// so the batch flush carries two bodies and two markers. Each body has to appear exactly once and both markers must settle with the batch.
+	const f = harness("real-chain-batch");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rc-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rc-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rc-1");
+		const delivery = (rt as unknown as { delivery: { deliverReport(sender: unknown, event: Record<string, unknown>, deliverable: unknown): void } }).delivery;
+		try {
+			const members = rt.team.members;
+			const w1 = members.w1!;
+			const w2 = members.w2!;
+			barriers(rt).arm("boss", [a, b]);
+			delivery.deliverReport(w1, { kind: "report", reportKind: "done", escalate: false, taskId: a, text: "A body" }, { fields: { summary: "A body" }, body: "A body", expectedVersion: 1 });
+			expect(f.bossMsgs.length, "the collected receipt waits for its batch").toBe(0);
+			delivery.deliverReport(w2, { kind: "report", reportKind: "done", escalate: false, taskId: b, text: "B body" }, { fields: { summary: "B body" }, body: "B body", expectedVersion: 1 });
+			rt.setBossState("idle");
+			rt.flushFollowUps("boss");
+			const all = f.bossMsgs.join("\n");
+			expect(all.split("A body").length - 1, `A body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(all.split("B body").length - 1, `B body exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the collected receipt's marker settles").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the triggering receipt's marker settles").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
