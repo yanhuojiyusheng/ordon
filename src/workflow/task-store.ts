@@ -54,6 +54,21 @@ export interface UnifiedTaskRecord {
 	deliverableVersion?: number;
 	/** Absolute path of the latest persisted deliverable (`members/<dir>/deliverables/<taskId>.v<N>.md`). */
 	deliverablePath?: string;
+	/**
+	 * SHA-256 of the latest committed deliverable (`fields` + `body`): the **durable** idempotency key that survives host restarts, so an
+	 * identical resubmission from a stale `[TASKS]` view replays the committed version instead of allocating a new one.
+	 */
+	deliverableDigest?: string;
+	/**
+	 * SHA-256 of the whole committed deliverable document: a file rewritten in place keeps the embedded digest line, so only the file hash proves
+	 * that the bytes the superior is pointed at are still the committed ones. Absent on rows written before this field existed.
+	 */
+	deliverableFileHash?: string;
+	/**
+	 * The committed deliverable's receipt has not been routed to the superior yet (`true` only while the run can still recover it): a replay of
+	 * the identical submission re-sends the receipt once and clears it, so an interrupted process never leaves the superior unnotified.
+	 */
+	deliverableReceiptPending?: boolean;
 	lastReportText?: string;
  /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
@@ -536,6 +551,22 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.deliverablePath = entry.deliverablePath.trim();
 				} else {
 					delete rec.deliverablePath;
+				}
+				if (typeof entry.deliverableDigest === "string" && /^[0-9a-f]{64}$/.test(entry.deliverableDigest)) {
+					rec.deliverableDigest = entry.deliverableDigest;
+				} else {
+					delete rec.deliverableDigest;
+				}
+				// Accept the boolean encodings an external writer (a script or a hand-edited ledger) may leave behind; anything else is dropped.
+				if (typeof entry.deliverableFileHash === "string" && /^[0-9a-f]{64}$/.test(entry.deliverableFileHash)) {
+					rec.deliverableFileHash = entry.deliverableFileHash;
+				} else {
+					delete rec.deliverableFileHash;
+				}
+				if (entry.deliverableReceiptPending === true || entry.deliverableReceiptPending === 1 || entry.deliverableReceiptPending === "true") {
+					rec.deliverableReceiptPending = true;
+				} else {
+					delete rec.deliverableReceiptPending;
 				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

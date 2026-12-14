@@ -26,6 +26,7 @@ import {
 	readTaskLedger,
 	TaskStore,
 	writeTaskLedger,
+	type UnifiedTaskRecord,
 } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import type { ObservedInsert } from "./_ledger-fixture.ts";
@@ -1084,4 +1085,31 @@ it("task-ledger-persist/F5-Legal compatibility: v1 old snapshot and old assigned
 		await rt.stopAndWait();
 		rt.stop();
 	}
+});
+
+// ---------------------------------------------------------------- Normalization: boolean encodings written by external tools
+it("ledger read accepts the boolean encodings an external writer leaves for deliverableReceiptPending", async () => {
+	const { paths } = freshProject("ledger-receipt-pending-encodings");
+	const seededRow: UnifiedTaskRecord = {
+		taskId: "t-enc-true", target: "w1", assigner: "boss", assignerLabel: "boss", text: "goal",
+		state: "pending_review", createdAt: Date.now(), generation: 1,
+		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		deliverableVersion: 1, deliverablePath: join(paths.members, "w1", "deliverables", "t-enc-true.v1.md"),
+	};
+	writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([["t-enc-true", seededRow]]));
+	const ledgerPath = paths.tasks;
+	const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as { tasks?: Array<Record<string, unknown>> } & { v?: number };
+	const rows = (raw.tasks ?? []) as Array<Record<string, unknown>>;
+	const target = rows.find((row) => row.taskId === "t-enc-true");
+	expect(target, "the seeded row must be in the ledger").toBeTruthy();
+	// A hand-edited or script-written ledger may leave `1`/`"true"` instead of `true`; both mean "the receipt is still pending".
+	target!.deliverableReceiptPending = "true";
+	writeJsonAtomic(ledgerPath, raw);
+	expect(readTaskLedger(paths).get("t-enc-true")?.deliverableReceiptPending, `a string "true" must survive: ${JSON.stringify(target)}`).toBe(true);
+	target!.deliverableReceiptPending = 1;
+	writeJsonAtomic(ledgerPath, raw);
+	expect(readTaskLedger(paths).get("t-enc-true")?.deliverableReceiptPending, "a numeric 1 must survive").toBe(true);
+	target!.deliverableReceiptPending = "false";
+	writeJsonAtomic(ledgerPath, raw);
+	expect(readTaskLedger(paths).get("t-enc-true")?.deliverableReceiptPending, "anything else must be dropped").toBeUndefined();
 });

@@ -1,15 +1,42 @@
 import { expect, it } from "vitest";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { memberDeliverableFile, memberDeliverablesDir } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDeliverablesDir, sessionFile } from "../../src/project/paths.ts";
 import type { MemberRpcPayload } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
+import { poolState, rackState } from "./_rack-internals.ts";
 import { lastMessage, sseReply, startStubModel } from "../workflow/_worktree-fixture.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The member's own persisted tool-result records: the only structured proof of what the child tool really returned. */
+type SessionToolResult = { text: string; toolName?: string; status?: string };
+function readSessionToolResults(file: string): SessionToolResult[] {
+	if (!existsSync(file)) return [];
+	const results: SessionToolResult[] = [];
+	for (const line of readFileSync(file, "utf8").split("\n")) {
+		if (!line.trim()) continue;
+		let entry: { type?: string; message?: { role?: string; toolName?: string; content?: unknown; details?: unknown } };
+		try {
+			entry = JSON.parse(line) as typeof entry;
+		} catch {
+			continue; // A session tail may be half-written while the child is still flushing.
+		}
+		if (entry.type !== "message" || entry.message?.role !== "toolResult") continue;
+		const content = entry.message.content;
+		const text = typeof content === "string" ? content : JSON.stringify(content ?? "");
+		const details = entry.message.details as { status?: unknown } | undefined;
+		results.push({
+			text,
+			toolName: entry.message.toolName,
+			...(typeof details?.status === "string" ? { status: details.status } : {}),
+		});
+	}
+	return results;
+}
 
 async function until(predicate: () => boolean, timeoutMs: number, stepMs = 20): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
@@ -296,4 +323,253 @@ it(
 		}
 	},
 	90_000,
+);
+
+it(
+	"rack-ipc: a real session abort leaves the member an 'outcome unknown' deliver result, and a stale-view identical retry after a late persist is replayed instead of re-versioned",
+	async () => {
+		// P1 test gap called out by review: the member-visible wording after a real abort was only asserted at the tool layer, so deleting the
+		// `memberRpcCancelReply` mapping in `cancelPendingHostRpcs` (src/rack/rack.ts:403-411) left every real-IPC case green. Here the real rack
+		// child's own persisted session file must carry the unknown-outcome guidance (with its request id), and the stale-view retry that follows
+		// must not allocate a second version.
+		const { dir, paths, team } = freshProject("deliver-ipc-unknown");
+		hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		const agentDir = join(dir, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const toolResults: string[] = [];
+		const stub = await startStubModel(async (request, response) => {
+			const last = await lastMessage(request);
+			if (last.role === "tool") toolResults.push(last.text);
+			const submit = last.role !== "tool" && last.text.includes("SUBMIT-NOW");
+			if (submit)
+				sseReply(
+					response,
+					"deliver-ipc-unknown",
+					{
+						tool_calls: [
+							{
+								index: 0,
+								id: "deliver-ipc-unknown-call",
+								type: "function",
+								function: { name: "deliver", arguments: JSON.stringify({ summary: "ambiguous body", expectedVersion: 1 }) },
+							},
+						],
+					},
+					"tool_calls",
+				);
+			else sseReply(response, "deliver-ipc-unknown", { content: submit ? "" : "turn complete" }, "stop");
+		});
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const bossReceipts: string[] = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-deliver-ipc-unknown",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossReceipts.push(text);
+			},
+			onWarning: () => {},
+		});
+		trackRuntime(rt);
+		try {
+			writeFileSync(
+				join(agentDir, "models.json"),
+				JSON.stringify({
+					providers: { stub: { baseUrl: stub.baseUrl, api: "openai-completions", apiKey: "test", models: [{ id: "probe", reasoning: false }] } },
+				}),
+			);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "probe" }));
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			rt.start();
+			const originalHandle = rt.handleMemberRpc.bind(rt);
+			let rpcStarted = false;
+			let withheld: [string, MemberRpcPayload] | undefined;
+			rt.handleMemberRpc = (member, request) => {
+				rpcStarted = true;
+				withheld = [member, request];
+				return new Promise<never>(() => {});
+			};
+			const created = await rt.createTask("w1", "SUBMIT-NOW: hand in the deliverable");
+			const generation = team.members.w1?.generation ?? 1;
+			expect(await until(() => rpcStarted, 20_000), `the member must reach the host RPC before the abort: ${JSON.stringify(toolResults)}`).toBe(true);
+			await rt.pool.abort("w1");
+
+			// The rack persists the cancelled tool result into the member's own session file: that text is the only thing the member can act on.
+			const memberSession = sessionFile(paths, "w1", generation);
+			const sessionText = (): string => (existsSync(memberSession) ? readFileSync(memberSession, "utf8") : "");
+			expect(
+				await until(() => sessionText().includes("outcome is unknown"), 10_000),
+				`the aborted request must be recorded as outcome-unknown in ${memberSession}: ${sessionText().slice(-800)}`,
+			).toBe(true);
+			expect(sessionText(), "the cancellation must say the request already left this process").toContain("already been sent");
+			const cancelledRequestId = withheld?.[1].requestId;
+			expect(cancelledRequestId, "Precondition: the withheld deliver carries a request id").toBeTruthy();
+			expect(sessionText(), "the cancellation must carry the request id so the member can correlate it").toContain(cancelledRequestId as string);
+			expect(sessionText(), "a cancelled request must never be reported as delivered").not.toContain("Delivered v1");
+			// Structured proof, not wording: the child's own tool result record must carry `details.status = "unknown"`.
+			const cancelledToolResults = readSessionToolResults(memberSession).filter((entry) => entry.toolName === "deliver");
+			expect(cancelledToolResults.length, `the deliver tool result must be persisted in ${memberSession}`).toBeGreaterThan(0);
+			expect(
+				cancelledToolResults.at(-1)?.status,
+				`the real child deliver result must carry details.status=unknown: ${JSON.stringify(cancelledToolResults.at(-1))}`,
+			).toBe("unknown");
+			expect(toolResults.at(-1) ?? "", `the aborted turn discards its tool message, so nothing may claim success: ${toolResults.at(-1)}`).not.toContain(
+				"Delivered v1",
+			);
+			const deliverablePath = memberDeliverableFile(paths, "w1", created.taskId, 1, generation);
+			expect(existsSync(deliverablePath), "an aborted in-flight deliver persists nothing").toBe(false);
+			expect(readTaskLedger(paths).get(created.taskId)?.deliverableVersion ?? 0).toBe(0);
+			expect(bossReceipts.some((text) => text.includes("[deliver v1")), "no receipt may claim a cancelled delivery").toBe(false);
+
+			// The ambiguous half: the host persists the withheld request after the abort, exactly the race the member could not observe.
+			rt.handleMemberRpc = originalHandle;
+			if (!withheld) throw new Error("Precondition: the deliver request must have been withheld");
+			const [withheldMember, withheldRequest] = withheld;
+			const late = await originalHandle(withheldMember, withheldRequest);
+			expect(late.ok, `the late-persisted deliver must commit: ${late.text}`).toBe(true);
+			expect(readTaskLedger(paths).get(created.taskId)?.deliverableVersion).toBe(1);
+			expect(readTaskLedger(paths).get(created.taskId)?.deliverableDigest, "the committed digest is the durable idempotency key").toMatch(
+				/^[0-9a-f]{64}$/,
+			);
+
+			// A late retry from the *refreshed* view (the member re-syncs and sees v1 committed, so it targets v2) must stay fail-closed: a
+			// v2 without `reworkResponse` is refused, exactly like the "v3 from a stale old request" case the review reproduced — no version is
+			// written and no duplicate of the committed body is appended. A *stale-view* identical retry (same `expectedVersion`, digest match) is
+			// replayed instead; that half is covered by the restarted-host and withheld-reply cases, where the member's view really is stale.
+			const reworked = await rt.reworkTask("boss", created.taskId, "SUBMIT-NOW: hand in the deliverable again");
+			expect(reworked.ok, `the rework dispatch must reach the member: ${JSON.stringify(reworked)}`).toBe(true);
+			await rt.settlePending(60_000);
+			expect(
+				await until(() => toolResults.some((text) => text.includes("reworkResponse")), 20_000),
+				`a late retry must be refused, not silently re-versioned: ${JSON.stringify(toolResults.slice(-3))}`,
+			).toBe(true);
+			expect(toolResults.at(-1) ?? "", "the refusal must state the missing requirement").toContain("reworkResponse");
+			expect(readTaskLedger(paths).get(created.taskId)?.deliverableVersion, "no second version may be allocated").toBe(1);
+			const versioned = readdirSync(memberDeliverablesDir(paths, "w1", 1, undefined)).filter(
+				(name) => name.includes(created.taskId) && /\.v\d+\.md$/.test(name),
+			);
+			expect(versioned.sort(), `exactly one versioned file: ${versioned.join(", ")}`).toEqual([`${created.taskId}.v1.md`]);
+		} finally {
+			await stub.close();
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		}
+	},
+	120_000,
+);
+/** Shared harness for the two remaining real cancel call sites (rack shutdown, foreground pipe close). */
+async function inFlightDeliverProject(
+	label: string,
+	body: (ctx: {
+		rt: StewardRuntime;
+		paths: ReturnType<typeof freshProject>["paths"];
+		taskId: string;
+		generation: number;
+	}) => Promise<void>,
+): Promise<void> {
+	const { dir, paths, team } = freshProject(label);
+	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const stub = await startStubModel(async (request, response) => {
+		const last = await lastMessage(request);
+		const submit = last.role !== "tool" && last.text.includes("SUBMIT-NOW");
+		if (submit)
+			sseReply(
+				response,
+				label,
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: `${label}-call`,
+							type: "function",
+							function: { name: "deliver", arguments: JSON.stringify({ summary: "must stay unknown" }) },
+						},
+					],
+				},
+				"tool_calls",
+			);
+		else sseReply(response, label, { content: submit ? "" : "turn complete" }, "stop");
+	});
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const bossReceipts: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: `sess-${label}`,
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossReceipts.push(text);
+		},
+		onWarning: () => {},
+	});
+	trackRuntime(rt);
+	try {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: { stub: { baseUrl: stub.baseUrl, api: "openai-completions", apiKey: "test", models: [{ id: "probe", reasoning: false }] } },
+			}),
+		);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		rt.start();
+		let rpcStarted = false;
+		let withheld: [string, MemberRpcPayload] | undefined;
+		rt.handleMemberRpc = (member, request) => {
+			rpcStarted = true;
+			withheld = [member, request];
+			return new Promise<never>(() => {});
+		};
+		const created = await rt.createTask("w1", "SUBMIT-NOW: hand in the deliverable");
+		const generation = team.members.w1?.generation ?? 1;
+		expect(await until(() => rpcStarted, 20_000), "the member must reach the host RPC before the cancel").toBe(true);
+		await body({ rt, paths, taskId: created.taskId, generation });
+		// Host-side invariants hold for every cancel call site: nothing persisted, nothing notified.
+		expect(existsSync(memberDeliverableFile(paths, "w1", created.taskId, 1, generation)), "a cancelled deliver persists nothing").toBe(false);
+		expect(readTaskLedger(paths).get(created.taskId)?.deliverableVersion ?? 0).toBe(0);
+		expect(bossReceipts.some((text) => text.includes("[deliver v1")), `no receipt may claim a cancelled delivery: ${JSON.stringify(bossReceipts)}`).toBe(
+			false,
+		);
+		expect(withheld, "Precondition: the deliver request must have been withheld").toBeTruthy();
+	} finally {
+		await stub.close();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	}
+}
+
+it(
+	"rack-ipc: a closed foreground input pipe cancels an in-flight deliver with the pipe-close reason at the real call site",
+	async () => {
+		// The rack's own `process.stdin.on("end")` handler is the call site; ending the rack child's stdin from the host is the real trigger.
+		await inFlightDeliverProject("deliver-ipc-pipe-close", async ({ rt, paths, generation }) => {
+			const rackName = poolState(rt.pool).memberRack.get("w1");
+			const rack = rackName ? poolState(rt.pool).racks.get(rackName) : undefined;
+			const child = rackState(rack).child;
+			expect(child, "the rack child must be running").toBeTruthy();
+			(child!.stdin as unknown as { end(): void }).end();
+			const memberSession = sessionFile(paths, "w1", generation);
+			const cancelled = (): boolean =>
+				readSessionToolResults(memberSession).some((entry) => entry.status === "unknown" && entry.text.includes("input pipe is closed"));
+			expect(await until(cancelled, 15_000), `the child must record the pipe-close cancel: ${readSessionToolResults(memberSession).at(-1)?.text}`).toBe(true);
+		});
+	},
+	60_000,
+);
+
+it(
+	"rack-ipc: a rack shutdown cancels an in-flight deliver as an unknown outcome at the real call site",
+	async () => {
+		await inFlightDeliverProject("deliver-ipc-shutdown", async ({ rt, paths, generation }) => {
+			await rt.pool.shutdownAndWait();
+			const memberSession = sessionFile(paths, "w1", generation);
+			const cancelled = (): boolean =>
+				readSessionToolResults(memberSession).some((entry) => entry.status === "unknown" && entry.text.includes("rack is shutting down"));
+			expect(await until(cancelled, 15_000), `the child must record the shutdown cancel: ${readSessionToolResults(memberSession).at(-1)?.text}`).toBe(true);
+		});
+	},
+	60_000,
 );

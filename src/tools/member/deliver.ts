@@ -11,6 +11,7 @@ import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "
 
 type DeliverDetails =
 	| { status: "delivered"; taskId: string; version: number; bodyChars: number; inline: boolean; requestId?: string }
+	| { status: "submitted"; taskId: string; version: number; bodyChars: number; inline: boolean }
 	| { status: "error"; ok: false; requestId?: string }
 	| { status: "unknown"; ok: false; requestId: string };
 
@@ -198,6 +199,9 @@ export function createDeliverTool(
 					version !== expectedVersion
 						? ` Note: the host's authoritative version is v${version}, not v${expectedVersion} (your ledger view was stale); the stored file carries v${version}.`
 						: "";
+				const replayNote = reply.details?.replayed
+					? " Note: this exact body was already committed as the current deliverable, so it was recognized as a retry of an ambiguous earlier submission and nothing was rewritten; check get_task before sending a new version."
+					: "";
 				const deliveryMode = inline
 					? "shown inline in the superior's receipt"
 					: "saved as a versioned deliverable file with a compact summary + path sent to your superior";
@@ -205,10 +209,18 @@ export function createDeliverTool(
 					content: [
 						{
 							type: "text",
-							text: `Delivered v${version} for task ${taskId} (${bodyChars} chars, ${deliveryMode}).${renumberNote} ${closureNote}`,
+							text: `Delivered v${version} for task ${taskId} (${bodyChars} chars, ${deliveryMode}).${renumberNote}${replayNote} ${closureNote}`,
 						},
 					],
-					details: { status: "delivered", taskId, version, bodyChars, inline, requestId },
+					details: {
+						status: "delivered",
+						taskId,
+						version,
+						bodyChars,
+						inline,
+						requestId,
+						...(reply.details?.replayed ? { replayed: true } : {}),
+					},
 				};
 			}
 
@@ -235,11 +247,11 @@ export function createDeliverTool(
 				content: [
 					{
 						type: "text",
-						text: `Delivered v${expectedVersion} for task ${taskId} (${checked.bodyChars} chars, ${deliveryMode}). ${closureNote}`,
+						text: `Submitted for task ${taskId} (${checked.bodyChars} chars, ${deliveryMode}). No version can be recorded on this path (no host callback), so treat the result as unconfirmed and check the task state with get_task before resubmitting. ${closureNote}`,
 					},
 				],
 				details: {
-					status: "delivered",
+					status: "submitted",
 					taskId,
 					version: expectedVersion,
 					bodyChars: checked.bodyChars,

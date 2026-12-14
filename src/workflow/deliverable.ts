@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 
@@ -53,6 +53,8 @@ export interface DeliverableMeta {
 	worktreePath?: string;
 	planMarkdown?: string;
 	createdAt?: string;
+	/** Content digest of the persisted deliverable (`fields` + `body`), embedded in the document so the ledger pointer can be re-verified by reading the file back. */
+	digest?: string;
 }
 
 export type DeliverableValidationResult =
@@ -182,6 +184,7 @@ export function renderDeliverableDocument(fields: DeliverableFields, meta: Deliv
 		headerLines.push(`- Worktree / Branch: ${wt}`);
 	}
 	headerLines.push(`- Created: ${meta.createdAt ?? new Date().toISOString()}`);
+	if (meta.digest) headerLines.push(`- Digest: ${meta.digest}`);
 	const safePlan = meta.planMarkdown?.trim() ? redactCommandSecrets(meta.planMarkdown.trim()) : "";
 	const planBlock = safePlan ? `\n\n## Plan\n\n${safePlan}` : "";
 	const body = renderDeliverableBody(fields);
@@ -193,28 +196,96 @@ function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** List all existing immutable deliverable versions (`<taskId>.v<N>.md`) in a member's deliverables directory, sorted ascending. */
+/** List all existing immutable deliverable versions (`<taskId>.v<N>.md`) in a member's deliverables directory, sorted ascending.
+ * Any entry with that name occupies its version (a directory or a dangling symlink squatting on `v1` must still advance the allocation to
+ * `v2`, otherwise every retry would pick the same occupied path and fail with EEXIST forever); `isFile` tells which entries can serve as a
+ * real previous-deliverable baseline. */
 export function listDeliverableVersions(
 	deliverablesDir: string,
 	taskId: string,
-): Array<{ version: number; file: string }> {
+): Array<{ version: number; file: string; isFile: boolean }> {
 	if (!existsSync(deliverablesDir)) return [];
 	const pattern = new RegExp(`^${escapeRegExp(taskId)}\\.v([1-9]\\d*)\\.md$`);
-	const found: Array<{ version: number; file: string }> = [];
+	const found: Array<{ version: number; file: string; isFile: boolean }> = [];
 	try {
 		for (const entry of readdirSync(deliverablesDir, { withFileTypes: true })) {
-			if (!entry.isFile()) continue;
 			const match = pattern.exec(entry.name);
 			if (!match?.[1]) continue;
 			const version = Number(match[1]);
 			if (!Number.isSafeInteger(version) || version < 1) continue;
-			found.push({ version, file: join(deliverablesDir, entry.name) });
+			found.push({ version, file: join(deliverablesDir, entry.name), isFile: entry.isFile() });
 		}
 	} catch {
 		return [];
 	}
 	found.sort((a, b) => a.version - b.version);
 	return found;
+}
+
+/**
+ * * Content digest of a deliverable (`fields` + `body`, field order normalized), persisted next to the ledger pointer as the **durable**
+ * * idempotency key: it survives host restarts and eviction of the in-memory reply cache, and any changed visible field or body yields a new
+ * * digest — so a legitimate rework or a deliberate next submission can never be mistaken for an ambiguous retry.
+ */
+export function deliverableDigest(fields: DeliverableFields, body: string): string {
+	const ordered = normalizeDeliverableFields(fields);
+	return createHash("sha256").update(JSON.stringify({ fields: ordered, body }), "utf8").digest("hex");
+}
+
+/** SHA-256 of the whole persisted document: detects a file rewritten in place, which keeps the embedded digest line intact. */
+export function deliverableFileHash(filePath: string): string | undefined {
+	try {
+		return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+/** The content digest embedded in a deliverable document (`- Digest: <hex>`); files written by earlier steward versions carry none. */
+export function deliverableFileDigest(filePath: string): string | undefined {
+	try {
+		const match = /^- Digest: ([0-9a-f]{64})$/m.exec(readFileSync(filePath, "utf8"));
+		return match?.[1];
+	} catch {
+		return undefined;
+	}
+}
+
+export type DeliverableFileCheck = { ok: true; digest?: string; fileHash?: string } | { ok: false; reason: string };
+
+/**
+ * Verify that a versioned deliverable file really is the committed deliverable the ledger points at: a **regular file** (never a directory, never a
+ * symbolic link — `lstat`, not `stat`), whose resolved directory is the member's own deliverables directory (a link that escapes it is not a
+ * deliverable), named exactly `<taskId>.v<N>.md`. Both the embedded content digest and the SHA-256 of the whole file are returned, so the caller
+ * can compare them with the committed ones: a file replaced wholesale keeps the old digest line, and only the file hash exposes the rewrite.
+ */
+export function verifyDeliverableFile(
+	filePath: string,
+	options: { membersRoot: string; taskId: string; version: number },
+): DeliverableFileCheck {
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(filePath);
+	} catch {
+		return { ok: false, reason: "is missing" };
+	}
+	if (stat.isSymbolicLink()) return { ok: false, reason: "is a symbolic link, not a stored deliverable" };
+	if (!stat.isFile()) return { ok: false, reason: "is not a regular file" };
+	if (basename(filePath) !== `${options.taskId}.v${options.version}.md`) return { ok: false, reason: "does not carry the recorded version name" };
+	// Containment is checked against the members root, not against today's `<member>/deliverables`: the recorded path may sit in a directory whose
+	// name changed (a renamed codename, a migrated member dir) and still be the committed deliverable; anything resolving outside the members root is not.
+	let resolvedFile: string;
+	let resolvedRoot: string;
+	try {
+		resolvedFile = realpathSync(filePath);
+		resolvedRoot = realpathSync(options.membersRoot);
+	} catch {
+		return { ok: false, reason: "cannot be resolved on disk" };
+	}
+	if (!resolvedFile.startsWith(`${resolvedRoot}${sep}`)) return { ok: false, reason: "resolves outside the members root" };
+	const digest = deliverableFileDigest(filePath);
+	const fileHash = deliverableFileHash(filePath);
+	return { ok: true, ...(digest ? { digest } : {}), ...(fileHash ? { fileHash } : {}) };
 }
 
 /** Compute the next immutable deliverable version (`v1`, `v2`, ...) without ever overwriting an existing version file. */

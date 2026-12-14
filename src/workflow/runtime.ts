@@ -11,7 +11,7 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { type NotPromise, ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -50,6 +50,7 @@ import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
 import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController, stampPlanEpoch } from "./runtime-tasks.js";
@@ -88,7 +89,7 @@ import {
 	type TaskHistoryRecord,
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
-import { readTaskLedger, TaskStore } from "./task-store.js";
+import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -2698,7 +2699,8 @@ export class StewardRuntime {
 		// - the window is the completed-reply cache (bounded, same generation); once the entry is evicted a stale-view retry falls back to the authority check,
 		//   which refuses ("expectedVersion … was stale, nothing was recorded") instead of writing a duplicate — conservative, never a second version.
 		if (request.kind === "deliver") {
-			const completed = this.findCommittedDeliverReply(shape);
+			const completedTaskId = typeof request.taskId === "string" ? request.taskId.trim() : "";
+			const completed = this.findCommittedDeliverReply(shape, member, generation, completedTaskId);
 			if (completed) {
 				this.rememberMemberRpcReply(replyKey, shape, completed);
 				return completed;
@@ -2715,12 +2717,45 @@ export class StewardRuntime {
 		}
 	}
 
-	/** The committed reply of an identical earlier deliver (ok with an authoritative version). Replayed only inside one generation and inside the reply cache. */
-	private findCommittedDeliverReply(shape: string): MemberRpcReply | undefined {
+	/** The committed reply of an identical earlier deliver (ok with an authoritative version). Replayed only inside one generation and inside the reply cache,
+	 * and only while the authoritative pointer file still exists: a cached "Delivered vN" for a deleted/missing file would claim a deliverable nobody can read. */
+	private findCommittedDeliverReply(shape: string, member: string, generation: number, taskId: string): MemberRpcReply | undefined {
+		let row: UnifiedTaskRecord | undefined;
+		let loaded = false;
 		for (const entry of this.memberRpcReplies.values()) {
-			if (entry.shape === shape && entry.reply.ok && typeof entry.reply.details?.version === "number") return entry.reply;
+			if (entry.shape !== shape || !entry.reply.ok || typeof entry.reply.details?.version !== "number") continue;
+			if (!loaded) {
+				this.tasks.reloadAssignedTasks();
+				row = this.assignedTasks.get(taskId);
+				loaded = true;
+			}
+			// A committed version whose receipt was never routed must fall through to the authoritative delivery path, which re-verifies the pointer
+			// and recovers the superior's notification; replaying the cached reply here would answer "Delivered" and drop that notification forever.
+			if (row?.deliverableReceiptPending === true) return undefined;
+			if (this.committedDeliverablePointerVerifies(member, generation, taskId, entry.reply.details.version, row)) return entry.reply;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Whether the committed deliverable for this member/generation/task/version still verifies on disk. Existence alone is not enough: the cache must
+	 * not answer "Delivered vN" for a pointer that became a symlink or a file whose bytes no longer match the committed digest/file hash.
+	 */
+	private committedDeliverablePointerVerifies(
+		member: string,
+		generation: number,
+		taskId: string,
+		version: number,
+		row?: UnifiedTaskRecord,
+	): boolean {
+		if (!taskId || version < 1) return false;
+		const recorded = row && row.deliverableVersion === version ? row : undefined;
+		const path = recorded?.deliverablePath ?? memberDeliverableFile(this.paths, member, taskId, version, generation);
+		const check = verifyDeliverableFile(path, { membersRoot: this.paths.members, taskId, version });
+		if (!check.ok) return false;
+		if (recorded?.deliverableDigest !== undefined && check.digest !== recorded.deliverableDigest) return false;
+		if (recorded?.deliverableFileHash !== undefined && check.fileHash !== recorded.deliverableFileHash) return false;
+		return true;
 	}
 
 	/** A `deliver` for a task other than this member's running job: the run records it, so its turn-end receipt never borrows that body for its own task. */

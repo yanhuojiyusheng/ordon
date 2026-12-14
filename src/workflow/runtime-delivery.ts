@@ -23,14 +23,18 @@ import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
+	deliverableDigest,
+	deliverableFileHash,
 	formatDeliverableReceiptBody,
 	listDeliverableVersions,
 	normalizeDeliverableFields,
 	renderDeliverableBody,
 	renderDeliverableDocument,
 	validateDeliverable,
+	verifyDeliverableFile,
 	writeDeliverableAtomic,
 	type DeliverableFields,
+	type DeliverableFileCheck,
 } from "./deliverable.js";
 import { clipText, renderReport, summarizeReceipt } from "./report.js";
 import { appendTaskHistory } from "./task-history.js";
@@ -79,11 +83,25 @@ interface ReceiptMeta {
 	// The success value only carries routing fields: the in-lock record's routing info (assigner/department) is not copied wholesale.
 type DoneRegistration =
 	| { registered: false }
-	| { registered: true; record: { assigner: string; assignerDepartment?: string; deliverableVersion?: number; deliverablePath?: string } };
+	| {
+		registered: true;
+		/** An identical body was already committed: nothing was written and the committed version is replayed. */
+		replayed?: boolean;
+		record: { assigner: string; assignerDepartment?: string; deliverableVersion?: number; deliverablePath?: string };
+	};
 
 /** The observable outcome of `deliver`: `ok` only once the deliverable file **and** the ledger pointer are committed. */
 export type DeliverOutcome =
-	| { ok: true; version: number; bodyChars: number; inline: boolean; renumbered: boolean; expectedVersion?: number }
+	| {
+		ok: true;
+		version: number;
+		bodyChars: number;
+		inline: boolean;
+		renumbered: boolean;
+		/** The identical deliverable was already committed: the committed version is replayed and nothing was written. */
+		replayed?: boolean;
+		expectedVersion?: number;
+	}
 	| { ok: false; text: string; version?: number };
 
 /**
@@ -171,6 +189,8 @@ export class DeliveryController {
 				this.host.queueHandover(dept, item);
 			}
 		}
+		// The handover queue is durable, so the receipt counts as routed and its marker is settled.
+		this.markReceiptsDoneFor(items);
 	}
 
 	private buildCapacityInput(owner: string): CapacityInput | undefined {
@@ -258,8 +278,11 @@ export class DeliveryController {
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const decorated = this.decorateOutboundPayload(owner, mergeFollowUpTexts(items));
 		void this.host.pool.insert(owner, decorated.text, undefined, mode).then(
+			// The batch reached the manager, so any durable "receipt not routed" marker for those tasks is settled: leaving it set made the next
+			// identical retry recover a *second* copy of the same submission into the manager's queue.
 			() => {
 				decorated.commit();
+				this.markReceiptsDoneFor(items);
 			},
 			(error: unknown) => {
 				if (error instanceof RackNotSentError) {
@@ -270,6 +293,13 @@ export class DeliveryController {
 				this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
 			},
 		);
+	}
+
+	/** Clear pending receipt markers for batched items whose text just went out (the exact version is unknown here, so any pending marker of that task is settled). */
+	private markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void {
+		for (const taskId of new Set(items.flatMap((entry) => entry.taskId ? [entry.taskId] : []))) {
+			this.markDeliverableReceiptDone(taskId);
+		}
 	}
 
 	/**
@@ -597,7 +627,8 @@ export class DeliveryController {
 				);
 			}
 		}
-		for (const item of [...this.host.steerBatcher.take(owner), ...this.host.followUpBatcher.take(owner)]) {
+		const parked = [...this.host.steerBatcher.take(owner), ...this.host.followUpBatcher.take(owner)];
+		for (const item of parked) {
 			this.host.queueHandover(
 				item.department ?? department,
 				{
@@ -610,6 +641,8 @@ export class DeliveryController {
 				options,
 			);
 		}
+		// The handover book is durable, so those receipts count as routed: a marker left set would make the next replay recover a second copy.
+		this.markReceiptsDoneFor(parked);
 	}
 
 	/** After dispatch a lost acknowledgement can mean the session already accepted the message. Never replay blindly. */
@@ -879,6 +912,11 @@ export class DeliveryController {
 		let deliverableWriteError: string | undefined;
 		let writtenDeliverablePath: string | undefined;
 		let attemptedDeliverableVersion: number | undefined;
+		let replayedDeliverableVersion: number | undefined;
+		let replayedDeliverablePath: string | undefined;
+		let replayedAssigner: string | undefined;
+		let replayedReceiptPending = false;
+		let replayedReceiptPendingVersion: number | undefined;
 		// Fail-closed refusal: set when the deliverable must NOT be recorded at all (stale generation, orphan/stale version, persistence failure).
 		let deliverableRefusal: { text: string; version?: number } | undefined;
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
@@ -918,7 +956,7 @@ export class DeliveryController {
 				const fallbackReportPath = this.safeReportPath(doneTaskId, sender.name, senderGen, sender.sessionFile);
 				// Order is authoritative version -> persist the file -> move the ledger pointer. A refusal in the first two steps records nothing at all
 				// (no ledger change, no receipt to the superior), and only then is the member told "Delivered vN".
-				let committed: { version: number; path: string } | undefined;
+				let committed: { version: number; path: string; digest: string; fileHash: string } | undefined;
 				if (deliverable) {
 					if (this.host.closing) {
 						deliverableRefusal = {
@@ -926,76 +964,166 @@ export class DeliveryController {
 						};
 						return { registered: false };
 					}
-					const delDir = this.safeMemberDeliverablesDir(sender.name, doneTaskId, senderGen, sender.sessionFile);
-					if (!delDir) {
-						deliverableWriteError = `member "${sender.name}" directory resolves outside the members root`;
-					} else {
-						// The whole version allocation -> persist -> pointer move runs under one guard: a blocked/rootless deliverables directory is a
-						// persistence failure exactly like EACCES on the file itself (fallback receipt, no version claimed), not a lost delivery.
-						let delPath: string | undefined;
-						try {
-							const existingVersions = listDeliverableVersions(delDir, doneTaskId);
-							const lastOnDisk = existingVersions.at(-1);
-							const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastOnDisk?.version ?? 0);
-							const delVersion = prevVersion + 1;
-							attemptedDeliverableVersion = delVersion;
-							// The member's `expectedVersion` can be stale (a sibling front end bumped the version, a crash orphaned a file on disk, or `[TASKS]`
-							// was built from an older ledger): the rework/renumber rules are decided by the **authoritative** version, not by the member's copy.
-							const recheck = validateDeliverable(deliverable.fields, {
-								version: delVersion,
-								requireReworkResponse: delVersion >= 2 || (rec.reworkCount ?? 0) > 0,
-							});
-							if (!recheck.ok) {
-								deliverableRefusal = {
-									text: `Refused: ${recheck.error} Nothing was recorded (the ledger still points at v${rec.deliverableVersion ?? 0}${lastOnDisk ? `, the newest file on disk is v${lastOnDisk.version}` : ""}${deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== delVersion ? `; your expectedVersion v${deliverable.expectedVersion} was stale, the authoritative version is v${delVersion}` : ""}), so call deliver again with the corrected fields.`,
-									version: delVersion,
-								};
-								return { registered: false };
-							}
-							delPath = memberDeliverableFile(this.host.paths, sender.name, doneTaskId, delVersion, senderGen, sender.sessionFile);
-							const hasLedgerPrev =
-								rec.deliverableVersion !== undefined && rec.deliverableVersion >= 1 && Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
-							const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastOnDisk?.version;
-							const previousPath = hasLedgerPrev ? rec.deliverablePath : lastOnDisk?.file;
-							const wt = this.host.worktreeOf(doneTaskId);
-							const planMd = renderPlanMarkdownSection(rec.plan);
-							const doc = renderDeliverableDocument(deliverable.fields, {
-								taskId: doneTaskId,
-								title: rec.title,
-								version: delVersion,
-								...(previousVersion !== undefined ? { previousVersion } : {}),
-								...(previousPath ? { previousPath: relative(this.host.paths.projectRoot, previousPath) } : {}),
-								authorName: sender.name,
-								authorCodename: sender.codename,
-								authorRole: sender.role,
-								...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
-								...(wt?.path ? { worktreePath: wt.path } : {}),
-								...(planMd ? { planMarkdown: planMd } : {}),
-							});
-							// Exclusive create: an existing orphan at this version or a concurrent writer's file is never overwritten, and only a file this run
-							// really created is recorded as rollback-ownable (`writtenDeliverablePath`).
-							writeDeliverableAtomic(delPath, doc, { exclusive: true });
-							writtenDeliverablePath = delPath;
-							committed = { version: delVersion, path: delPath };
-						} catch (err) {
-							// EEXIST only means "another writer owns this version" when an actual regular file sits at the version path; a blocked parent
-							// directory (a plain file where the deliverables folder should be) or a directory occupying the version path is a plain persistence
-							// failure, not a foreign deliverable.
-							const foreignVersionFile = Boolean(delPath && existsSync(delPath) && statSync(delPath).isFile());
-							if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && foreignVersionFile) {
-								// Not our file: another writer (or a pre-existing orphan) owns this version. Never overwrite, never delete it —
-								// fail closed and let the member refresh the authoritative version.
-								deliverableWriteError = undefined;
-								deliverableRefusal = {
-									text: `Refused: v${attemptedDeliverableVersion ?? 0} for task ${doneTaskId} already exists on disk (a pre-existing orphan or another writer won this version) and an existing deliverable is never overwritten; nothing was recorded — call get_task again to refresh the authoritative version, then deliver.`,
-									...(attemptedDeliverableVersion !== undefined ? { version: attemptedDeliverableVersion } : {}),
-								};
-								return { registered: false };
-							}
-							// A persistence failure keeps the pre-existing fallback contract: the body still goes out as a plain receipt (nothing is lost), but the
-							// ledger keeps its clean pointers and the member is told **no version was recorded** (never a fake "Delivered vN").
-							deliverableWriteError = (err as Error).message;
+					try {
+						const delDir = this.safeMemberDeliverablesDir(sender.name, doneTaskId, senderGen, sender.sessionFile);
+						if (!delDir) {
+							// A member directory that resolves outside the members root is never a write target: fail exactly like a persistence failure
+							// (fallback receipt, no version claimed) so the body still reaches the superior.
+							throw new Error(`member "${sender.name}" directory resolves outside the members root`);
 						}
+						const existingVersions = listDeliverableVersions(delDir, doneTaskId);
+						// Every entry occupies its version (allocation), but only a real file can be the previous deliverable (baseline): a directory or
+						// a dangling symlink squatting on `v2` must not be cited as "supersedes v2" in the document.
+						const lastEntryOnDisk = existingVersions.at(-1);
+						const lastFileOnDisk = existingVersions.filter((entry) => entry.isFile).at(-1);
+						const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastEntryOnDisk?.version ?? 0);
+						const delVersion = prevVersion + 1;
+						attemptedDeliverableVersion = delVersion;
+						// Durable idempotency: the ledger already committed a deliverable with the same content digest and the member's `expectedVersion` sits
+						// at or behind that version — the signature of a retry made from a stale `[TASKS]` view after an "outcome unknown" cancellation. Replay the
+						// committed version: no file, no ledger write, no second receipt. A rework or a deliberate next submission changes the body or fields
+						// (or carries the next `expectedVersion`), so it never matches here.
+						const digest = deliverableDigest(deliverable.fields, deliverable.body);
+						const committedVersion = rec.deliverableVersion ?? 0;
+						const expected = deliverable.expectedVersion;
+						// A committed version is only replayable while its file still *is* the committed deliverable: `statSync` follow a link, so a symlink
+						// pointing at any regular file (inside or outside the member's directory) and a same-named file whose content was replaced both
+						// looked "intact" and answered "Delivered vN" for a deliverable nobody could read back. Verification therefore uses `lstat`
+						// (regular file, no link), resolves the directory (an escaping link is rejected) and reads the embedded content digest.
+						const pointerCheck: DeliverableFileCheck = rec.deliverablePath
+							? verifyDeliverableFile(rec.deliverablePath, { membersRoot: this.host.paths.members, taskId: doneTaskId, version: committedVersion })
+							: { ok: false, reason: "has no recorded path" };
+						// A legacy row written before content digests carries none; the file's own digest recovers it, so an identical retry still replays
+						// instead of allocating a duplicate version, and a stale row with no recoverable digest is refused as unverifiable.
+						const committedDigest = rec.deliverableDigest ?? (pointerCheck.ok ? pointerCheck.digest : undefined);
+						// The retry of an already-committed submission is recognized by content, not by `expectedVersion`: at-or-behind the committed
+						// version *and* the same digest, or (for a client that sends no `expectedVersion` at all) simply the same digest.
+						const retryShaped = expected === undefined || expected <= committedVersion;
+						// The pointer must also still *carry* the committed content: a file replaced in place (same name, different bytes) has to be
+						// refused, because "Delivered vN" would point the superior at content nobody submitted.
+						const pointerTampered =
+							rec.deliverableDigest !== undefined &&
+							pointerCheck.ok &&
+							(pointerCheck.fileHash !== rec.deliverableFileHash ||
+								(pointerCheck.digest !== undefined && pointerCheck.digest !== rec.deliverableDigest));
+						if (committedVersion >= 1 && committedDigest !== undefined && committedDigest === digest) {
+							if (pointerTampered) {
+								deliverableRefusal = {
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId}, but its file ${relative(this.host.paths.projectRoot, rec.deliverablePath ?? "")} no longer carries the committed content (the file's digest differs from the recorded one), so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+								};
+								return { registered: false };
+							}
+							if (!pointerCheck.ok) {
+								deliverableRefusal = {
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId} but its file ${rec.deliverablePath ? relative(this.host.paths.projectRoot, rec.deliverablePath) : "(no recorded path)"} ${pointerCheck.ok ? "" : pointerCheck.reason}, so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+								};
+								return { registered: false };
+							}
+							replayedDeliverableVersion = committedVersion;
+							replayedDeliverablePath = rec.deliverablePath;
+							replayedAssigner = rec.assigner;
+							// The superior may never have been notified: the process can exit between the ledger commit and the receipt. The replay is the
+							// only remaining delivery chance; the marker is only cleared *after* the recovered receipt really went out.
+							replayedReceiptPending = rec.deliverableReceiptPending === true;
+				replayedReceiptPendingVersion = committedVersion;
+							attemptedDeliverableVersion = undefined;
+							return {
+								registered: true,
+								replayed: true,
+								record: {
+									assigner: rec.assigner,
+									assignerDepartment: rec.assignerDepartment,
+									deliverableVersion: committedVersion,
+									...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
+								},
+							};
+						}
+						// A retry from a stale view is unverifiable whenever its body cannot be shown to be the committed one: the pointer file is gone
+						// or replaced, or the ledger row predates content digests and its file carries none. Such a retry is refused instead of silently
+						// allocating a duplicate version; a submission with `expectedVersion` at the *next* version stays a legitimate new round.
+						if (committedVersion >= 1 && retryShaped) {
+							const why = pointerCheck.ok
+								? rec.deliverableDigest === undefined
+									? "that ledger row and its file carry no content digest, so this retry cannot be verified as the same submission"
+									: "this body differs from the committed version and your expectedVersion is not past it, so the submission looks like a stale retry of another version"
+								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
+							deliverableRefusal = {
+								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_task to see the committed version, then deliver again deliberately (expectedVersion v${committedVersion + 1} requests the next version).`,
+							};
+							return { registered: false };
+						}
+						// The member's `expectedVersion` can be stale (a sibling front end bumped the version, a crash orphaned a file on disk, or `[TASKS]`
+						// was built from an older ledger): the rework/renumber rules are decided by the **authoritative** version, not by the member's copy.
+						// A rework submission is decided by the **commit history**, never by the allocated number: a leftover file from an interrupted attempt
+						// can push a first-ever submission to v2, which must not be mistaken for a second round that owes a `reworkResponse`.
+						const recheck = validateDeliverable(deliverable.fields, {
+							version: delVersion,
+							requireReworkResponse: committedVersion >= 1 || (rec.reworkCount ?? 0) > 0,
+						});
+						if (!recheck.ok) {
+							const staleExpected = deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== delVersion;
+							const versionNote = staleExpected
+								? committedVersion >= 1
+									? `; your expectedVersion v${deliverable.expectedVersion} was stale, the authoritative version is v${delVersion}`
+									: `; v${delVersion - 1} on disk is already occupied (a leftover file from an earlier attempt or another writer) while the ledger records no committed deliverable, so the next free version is v${delVersion} and this is still a first submission`
+								: "";
+							deliverableRefusal = {
+								text: `Refused: ${recheck.error} Nothing was recorded (the ledger still points at v${committedVersion}${lastEntryOnDisk ? `, the newest entry on disk is v${lastEntryOnDisk.version}` : ""}${versionNote}), so call deliver again with the corrected fields.`,
+								version: delVersion,
+							};
+							return { registered: false };
+						}
+						const delPath = memberDeliverableFile(this.host.paths, sender.name, doneTaskId, delVersion, senderGen, sender.sessionFile);
+						const hasLedgerPrev =
+							rec.deliverableVersion !== undefined && rec.deliverableVersion >= 1 && Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
+						const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastFileOnDisk?.version;
+						const previousPath = hasLedgerPrev ? rec.deliverablePath : lastFileOnDisk?.file;
+						const wt = this.host.worktreeOf(doneTaskId);
+						const planMd = renderPlanMarkdownSection(rec.plan);
+						const doc = renderDeliverableDocument(deliverable.fields, {
+							taskId: doneTaskId,
+							title: rec.title,
+							version: delVersion,
+							...(previousVersion !== undefined ? { previousVersion } : {}),
+							...(previousPath ? { previousPath: relative(this.host.paths.projectRoot, previousPath) } : {}),
+							authorName: sender.name,
+							authorCodename: sender.codename,
+							authorRole: sender.role,
+							...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
+							...(wt?.path ? { worktreePath: wt.path } : {}),
+							...(planMd ? { planMarkdown: planMd } : {}),
+							digest,
+						});
+						// Exclusive create: an existing orphan at this version or a concurrent writer's file is never overwritten, and only a file this run
+						// really created is recorded as rollback-ownable (`writtenDeliverablePath`).
+						writeDeliverableAtomic(delPath, doc, { exclusive: true });
+						writtenDeliverablePath = delPath;
+						const writtenHash = deliverableFileHash(delPath);
+						committed = { version: delVersion, path: delPath, digest, fileHash: writtenHash ?? "" };
+					} catch (err) {
+						// EEXIST only means "another writer owns this version" when an actual regular file sits at the version path; a blocked parent
+						// directory (a plain file where the deliverables folder should be) or a directory occupying the version path is a plain persistence
+						// failure, not a foreign deliverable.
+						let foreignVersionFile = false;
+						try {
+							const blockedVersionPath = memberDeliverableFile(this.host.paths, sender.name, doneTaskId, attemptedDeliverableVersion ?? 0, senderGen, sender.sessionFile);
+							foreignVersionFile = existsSync(blockedVersionPath) && statSync(blockedVersionPath).isFile();
+						} catch {
+							// An escaping member directory cannot own a foreign file either: fall through to the plain persistence failure.
+						}
+						if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && foreignVersionFile) {
+							// Not our file: another writer (or a pre-existing orphan) owns this version. Never overwrite, never delete it —
+							// fail closed and let the member refresh the authoritative version.
+							deliverableWriteError = undefined;
+							deliverableRefusal = {
+								text: `Refused: v${attemptedDeliverableVersion ?? 0} for task ${doneTaskId} already exists on disk (a pre-existing orphan or another writer won this version) and an existing deliverable is never overwritten; nothing was recorded — call get_task again to refresh the authoritative version, then deliver.`,
+								...(attemptedDeliverableVersion !== undefined ? { version: attemptedDeliverableVersion } : {}),
+							};
+							return { registered: false };
+						}
+						// A persistence failure keeps the pre-existing fallback contract: the body still goes out as a plain receipt (nothing is lost), but the
+						// ledger keeps its clean pointers and the member is told **no version was recorded** (never a fake "Delivered vN").
+						deliverableWriteError = (err as Error).message;
 					}
 				}
 				rec.lastReportText = event.text;
@@ -1005,6 +1133,11 @@ export class DeliveryController {
 						rec.deliverableVersion = committed.version;
 						rec.deliverablePath = committed.path;
 						rec.reportPath = committed.path;
+						rec.deliverableDigest = committed.digest;
+						rec.deliverableFileHash = committed.fileHash || undefined;
+						// Durable "not routed yet" marker: only cleared once the superior's receipt really went out, so an interrupted process can still
+						// recover the notification when the identical submission is replayed.
+						rec.deliverableReceiptPending = true;
 					} else if (!deliverableWriteError) {
 						deliverableRefusal = { text: `Refused: the deliverable for task ${doneTaskId} was not committed; nothing was recorded.` };
 						return { registered: false };
@@ -1129,6 +1262,50 @@ export class DeliveryController {
 				this.host.onWarning(
 					`deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}); kept ledger pointers clean and delivered content inline in receipt.`,
 				);
+			}
+			if (replayedDeliverableVersion !== undefined) {
+				// The committed deliverable already reached the superior: nothing was rewritten, so no second receipt may be sent.
+				if (outcome && !outcome.value) {
+					const replayBodyChars = deliverable?.body.length ?? 0;
+					outcome.value = {
+						ok: true,
+						version: replayedDeliverableVersion,
+						bodyChars: replayBodyChars,
+						inline: replayBodyChars <= DELIVERABLE_INLINE_MAX_CHARS,
+						renumbered: deliverable?.expectedVersion !== undefined && deliverable.expectedVersion !== replayedDeliverableVersion,
+						replayed: true,
+						...(deliverable?.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
+					};
+				}
+				if (replayedReceiptPending) {
+					// The ledger says the version is committed, but the superior's receipt was never routed (the process exited between the commit and
+					// the notification). This replay is the only remaining delivery chance: send the receipt once and only then clear the marker, so a
+					// crash during this send still leaves one recovery notice behind.
+					const version = replayedDeliverableVersion;
+					const displayPath = replayedDeliverablePath ? relative(this.host.paths.projectRoot, replayedDeliverablePath) : undefined;
+					const recoveredBody =
+						deliverable && displayPath
+							? formatDeliverableReceiptBody({ fields: deliverable.fields, body: deliverable.body, version, displayPath }).text
+							: event.text;
+					const recoveredHint = event.taskId
+						? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
+						: "";
+					const recoveredText = `[deliver v${version} from ${from}]${event.taskId ? ` (task ${event.taskId})` : ""} (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed and nothing was rewritten)\n${recoveredBody}${recoveredHint}`;
+					const recoveredRoute = replayedAssigner === "boss" || !dept ? "boss" : replayedAssigner || "boss";
+					if (recoveredRoute === "boss") {
+						this.announceToBoss(recoveredText, false, {
+							...(event.taskId ? { taskId: event.taskId } : {}),
+							settlesTask: true,
+							deferrable: true,
+						});
+					} else {
+						this.deliverReceipt(recoveredRoute, recoveredText, { ...(event.taskId ? { taskId: event.taskId } : {}) });
+					}
+					if (event.taskId && replayedReceiptPendingVersion !== undefined) {
+						this.markDeliverableReceiptDone(event.taskId, replayedReceiptPendingVersion);
+					}
+				}
+				return;
 			}
 			if (deliverableRefusal) {
 				// Fail-closed: nothing was recorded (no ledger change, no file pointer) and the member gets an explicit refusal instead of a fake success.
@@ -1290,6 +1467,12 @@ export class DeliveryController {
 		const doneHint = settled && !isExplorerDone
 			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
+		// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
+		// an interrupted run keeps it and the next identical replay recovers the notification.
+		const markReceiptDone = (): void => {
+			if (!settled || !event.taskId || deliverableVersion === undefined) return;
+			this.markDeliverableReceiptDone(event.taskId, deliverableVersion);
+		};
 
 		if (shouldGoBoss) {
 			this.host.emitViz({
@@ -1324,6 +1507,7 @@ export class DeliveryController {
 				// but an escalated alert (escalate) must arrive immediately and never be demoted to queued by isDone.
 				deferrable: isDone && !escalate,
 			});
+			markReceiptDone();
 
 			if (criticalEscalate && dept) {
 				const mgrName = upOf(this.host.team, sender);
@@ -1387,6 +1571,7 @@ export class DeliveryController {
 					taskId: event.taskId,
 					department: targetDept,
 				});
+				markReceiptDone();
 				return;
 			}
 			const intercepted = urgent || isDone
@@ -1402,7 +1587,10 @@ export class DeliveryController {
 					deferrable: isDone && !escalate,
 				})
 				: undefined;
-			if (intercepted?.action === "buffered") return;
+			if (intercepted?.action === "buffered") {
+				markReceiptDone();
+				return;
+			}
 			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
 			if (urgent && recipient.role === "manager") {
 				const isRunning = this.host.tracker.get(recipient.name)?.state === "running";
@@ -1415,6 +1603,8 @@ export class DeliveryController {
 						department: targetDept,
 					});
 					this.scheduleIdleCoalesce(recipient.name, () => this.flushManagerIdleSteers(recipient.name));
+					// The marker stays set here on purpose: the item only lives in the in-memory batcher, and clearing it before the batch really reaches the
+					// manager would lose the recovery notice if the process exits in between. `insertFollowUps` clears it once the batch went out.
 					return;
 				}
 			}
@@ -1425,12 +1615,35 @@ export class DeliveryController {
 			void this.host.pool.insert(recipient.name, outboundPayload, undefined, deliveryMode).then(
 				() => {
 					decorated?.commit();
+					markReceiptDone();
 				},
-				() => this.host.queueHandover(targetDept, { ...item, text: payload }),
+				() => {
+					this.host.queueHandover(targetDept, { ...item, text: payload });
+					markReceiptDone();
+				},
 			);
 			return;
 		}
 		this.host.queueHandover(targetDept, item);
+		markReceiptDone();
+	}
+
+	/** Clear the durable "receipt not routed" marker once the superior's receipt really left this process (best effort: a lost clear costs at most one extra notice on replay). */
+	private markDeliverableReceiptDone(taskId: string, version?: number): void {
+		// A receipt that already left this process must never stay pending, even while the host is closing: the next start would otherwise
+		// announce the same submission a second time. The mutation is skipped only when the ledger is already unwritable (the catch below).
+		try {
+			this.host.mutateAssignedTasks((tasks, markDirty): { cleared: boolean } => {
+				const rec = tasks.get(taskId);
+				if (!rec || rec.deliverableReceiptPending !== true) return { cleared: false };
+				if (version !== undefined && rec.deliverableVersion !== version) return { cleared: false };
+				delete rec.deliverableReceiptPending;
+				markDirty();
+				return { cleared: true };
+			});
+		} catch {
+			// A marker that cannot be cleared only weakens the recovery path; it must never block the delivery itself.
+		}
 	}
 
 	private async executeMemberTalk(
@@ -2053,12 +2266,13 @@ export class DeliveryController {
 					if (!outcome.ok) return { ok: false, text: outcome.text, details: { ...(outcome.version !== undefined ? { version: outcome.version } : {}) } };
 					return {
 						ok: true,
-						text: `Delivered v${outcome.version} (${outcome.bodyChars} chars, ${outcome.inline ? "inline" : "versioned file"}) for task ${request.taskId}`,
+						text: `Delivered v${outcome.version} (${outcome.bodyChars} chars, ${outcome.inline ? "inline" : "versioned file"}) for task ${request.taskId}${outcome.replayed ? " (the identical deliverable was already committed, so this was recognized as a retry and nothing was rewritten)" : ""}`,
 						details: {
 							version: outcome.version,
 							bodyChars: outcome.bodyChars,
 							inline: outcome.inline,
 							...(outcome.renumbered ? { renumbered: true, expectedVersion: outcome.expectedVersion } : {}),
+						...(outcome.replayed ? { replayed: true } : {}),
 						},
 					};
 				}

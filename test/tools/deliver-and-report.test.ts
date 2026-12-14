@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -105,7 +105,7 @@ it("deliver tool validation: auto-binds single task, allows omitting optional fi
 		undefined,
 		TOOL_CTX,
 	);
-	expect(okV1.details).toMatchObject({ status: "delivered", taskId: "t-1", version: 1, inline: true });
+	expect(okV1.details).toMatchObject({ status: "submitted", taskId: "t-1", version: 1, inline: true });
 	expect(deliveredTaskId).toBe("t-1");
 	expect(emitted[0]).toMatchObject({ kind: "deliver", taskId: "t-1", expectedVersion: 1 });
 
@@ -139,7 +139,7 @@ it("deliver tool validation: auto-binds single task, allows omitting optional fi
 		undefined,
 		TOOL_CTX,
 	);
-	expect(okV2.details).toMatchObject({ status: "delivered", taskId: "t-1", version: 2 });
+	expect(okV2.details).toMatchObject({ status: "submitted", taskId: "t-1", version: 2 });
 
 	// Multiple open tasks require explicit taskId
 	openTasks = [
@@ -338,7 +338,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		undefined,
 		TOOL_CTX,
 	);
-	expect(acceptedPreV1.details).toMatchObject({ status: "delivered", taskId: "t-pre", version: 1 });
+	expect(acceptedPreV1.details).toMatchObject({ status: "submitted", taskId: "t-pre", version: 1 });
 
 	// 3) Full runtime checks: plan archival, project-relative fact path, suspension digest, rework fallback isolation, and write failure resilience
 	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-edges-"));
@@ -476,11 +476,11 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		await rt.settlePending(3000);
 		const w2DelDir = memberDeliverablesDir(paths, "w2", 1);
 		mkdirSync(w2DelDir, { recursive: true });
-		// Block the exact write target with a directory: the deliverable write then fails (EISDIR) while every path stays inside `members/`,
-		// so this exercises the write-failure fallback instead of the member-path scope guard.
-		const blockedDeliverable = memberDeliverableFile(paths, "w2", t2.taskId, 1, 1);
-		rmSync(blockedDeliverable, { recursive: true, force: true });
-		mkdirSync(blockedDeliverable, { recursive: true });
+		// Block the deliverables directory itself with a plain file: every candidate version write then fails at the parent (ENOTDIR),
+		// while every path stays inside `members/`, so this exercises the write-failure fallback instead of the member-path scope guard.
+		rmSync(w2DelDir, { recursive: true, force: true });
+		mkdirSync(join(w2DelDir, ".."), { recursive: true });
+		writeFileSync(w2DelDir, "blocker-file", "utf8");
 
 		const w2 = loadTeam(paths).members.w2!;
 		delivery.deliverDeliverable(w2, {
@@ -516,9 +516,10 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		expect(rw3.ok).toBe(true);
 		await rt.settlePending(3000);
 
-		// Occupy `<taskId>.v2.md` with a directory so atomic rename of v2 fails while `deliverables/` itself stays writable for `<taskId>.md`
-		const t3V2BlockedPath = memberDeliverableFile(paths, "w1", t3.taskId, 2, 1);
-		mkdirSync(t3V2BlockedPath, { recursive: true });
+		// Fail the v2 write with permissions (EACCES), not by occupying `v2`: an occupied version is now *skipped* for the next free version
+		// instead of surfacing as a failed write, so only a real persistence error may reach the fallback receipt.
+		const t3DelDir = memberDeliverablesDir(paths, "w1", 1, undefined);
+		chmodSync(t3DelDir, 0o555);
 		const longV2Changes = "z".repeat(1_300);
 		const longV2Body = `## Summary\n\nUpdated v2 payload.\n\n## Rework Response\n\nExpanded changes section.\n\n## Changes\n\n${longV2Changes}`;
 		bossReceipts.length = 0;
@@ -542,6 +543,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		expect(v2FailReceipt).toContain(longV2Changes);
 		expect(v2FailReceipt).toContain("Deliverable file could not be persisted");
 
+		chmodSync(t3DelDir, 0o755);
 		const t3FallbackMd = reportFile(paths, t3.taskId, "w1", 1);
 		const t3AfterV2Fail = readTaskLedger(paths).get(t3.taskId);
 		expect(t3AfterV2Fail?.deliverableVersion).toBe(1);

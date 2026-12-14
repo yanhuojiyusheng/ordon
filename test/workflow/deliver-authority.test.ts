@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { expect, it } from "vitest";
 import { memberDeliverableFile, memberDeliverablesDir, type StewardPaths } from "../../src/project/paths.ts";
@@ -60,7 +60,7 @@ async function deliverProject(
 	}
 }
 
-it("authoritative version: an orphan vN on disk is never overwritten and forces the rework rules of the real next version", async () => {
+it("authoritative version: a leftover v1 on disk is never overwritten and a first-ever submission lands on v2 without pretending to be a rework", async () => {
 	const taskId = "t-auth-1";
 	await deliverProject(
 		"deliver-authority-orphan",
@@ -79,12 +79,29 @@ it("authoritative version: an orphan vN on disk is never overwritten and forces 
 				body: "second attempt",
 				expectedVersion: 0,
 			} satisfies DeliverRequest);
-			expect(reply.ok, "an orphan v1 must make the stored next version v2, and v2 requires a reworkResponse").toBe(false);
-			expect(reply.text).toContain("v2");
-			expect(reply.text).toMatch(/rework/i);
-			// Nothing was recorded: the orphan is untouched and no v2 file appeared.
+			// The ledger records no committed deliverable, so this is still a *first* submission: the allocated v2 must not be mistaken for a
+			// rework round that owes a `reworkResponse`, and the leftover file stays untouched.
+			expect(reply.ok, `a first submission over a leftover v1 must land on v2 without a reworkResponse: ${reply.text}`).toBe(true);
+			expect(reply.details?.version, "the stored version is the authoritative v2, not the member's stale v0/v1").toBe(2);
+			expect(reply.text, "no rework may be demanded for a first submission").not.toMatch(/reworkResponse/i);
+			const v2 = memberDeliverableFile(paths, "w1", taskId, 2, 1);
+			expect(readFileSync(v2, "utf8")).toContain("second attempt");
 			expect(readFileSync(orphanPath, "utf8")).toBe("ORPHAN-BODY");
-			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1))).toBe(false);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+			// A *second* submission is a real rework round now (v2 is committed): it must demand `reworkResponse`.
+			// `expectedVersion` names the version to write, so the next round asks for v3.
+			const rework = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-orphan-rework",
+				generation: 1,
+				taskId,
+				fields: { summary: "next round" },
+				body: "next round",
+				expectedVersion: 3,
+			} satisfies DeliverRequest);
+			expect(rework.ok, `a second submission must demand a reworkResponse: ${rework.text}`).toBe(false);
+			expect(rework.text).toMatch(/reworkResponse/i);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1))).toBe(false);
 		},
 	);
 });
@@ -360,6 +377,479 @@ it("conservative scope: a refused deliver is never replayed, so a retried refusa
 			expect(second.details?.delivered, "a refusal must never look like a recorded delivery").toBeUndefined();
 			expect(second.text, "the retried refusal must still name the blocker").toMatch(/reworkResponse/i);
 			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 1, 2)), "no version may be written by a refused deliver").toBe(false);
+		},
+	);
+});
+
+it("durable idempotency: a restarted host still recognizes the identical retry and never writes a second version", async () => {
+	// The ledger digest is the durable key: the in-memory reply cache (200 entries, empty after a restart) is only the fast path.
+	// Red/green: before the digest existed this identical stale-view retry allocated `prevVersion + 1` and wrote a duplicate v2.
+	const taskId = "t-dup-durable";
+	const payload = {
+		kind: "deliver",
+		generation: 1,
+		taskId,
+		fields: { summary: "durable body" },
+		body: "durable body",
+		expectedVersion: 1,
+	} as const;
+	await deliverProject(
+		"deliver-authority-durable",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0 }),
+		async ({ rt, paths }) => {
+			const first = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-durable-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(first.details?.version).toBe(1);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableDigest, "the ledger must carry the content digest").toMatch(/^[0-9a-f]{64}$/);
+
+			// A fresh host process: new cache, same ledger and same deliverable directory.
+			const restarted = new StewardRuntime({
+				cwd: paths.projectRoot,
+				sessionId: "sess-durable-restarted",
+				idleCoalesceMs: 0,
+				deliverToBoss: () => {},
+				onWarning: () => {},
+			});
+			trackRuntime(restarted);
+			restarted.start();
+			try {
+				const replay = await restarted.handleMemberRpc("w1", { ...payload, requestId: "r-durable-2" });
+				expect(replay.ok, `a restarted host must not refuse the retry: ${replay.text}`).toBe(true);
+				expect(replay.details?.replayed, "the retry must be recognized as a replay").toBe(true);
+				expect(replay.details?.version, "the replay hangs on the committed version").toBe(1);
+				expect(replay.text).toMatch(/already committed/i);
+				expect(readTaskLedger(paths).get(taskId)?.deliverableVersion, "no second version may be allocated").toBe(1);
+				const versioned = readdirSync(memberDeliverablesDir(paths, "w1", 1, undefined)).filter(
+					(name) => name.includes(taskId) && /\.v\d+\.md$/.test(name),
+				);
+				expect(versioned.sort(), `exactly one versioned file: ${versioned.join(", ")}`).toEqual([`${taskId}.v1.md`]);
+			} finally {
+				restarted.stop();
+			}
+		},
+	);
+});
+
+it("version allocation: a directory squatting on v1 never deadlocks the member on EEXIST", async () => {
+	// Red/green: the scan used to skip non-regular entries, so every retry re-selected the occupied v1 path and failed with EEXIST forever.
+	const taskId = "t-squat-dir";
+	await deliverProject(
+		"deliver-authority-squat",
+		(paths) => seedTask(paths, taskId, { state: "active" }),
+		async ({ rt, paths }) => {
+			const squat = memberDeliverableFile(paths, "w1", taskId, 1, 1);
+			mkdirSync(squat, { recursive: true });
+			const blocked = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-squat-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "squat body" },
+				body: "squat body",
+				expectedVersion: 1,
+			});
+			expect(blocked.text, `the allocation must advance past the occupied v1 instead of retrying it: ${blocked.text}`).not.toMatch(
+				/already exists on disk/i,
+			);
+			// First submission over the squat: v2 is allocated and written, and no reworkResponse is invented for a first round.
+			expect(blocked.ok, `a first submission over the squat must land on v2: ${blocked.text}`).toBe(true);
+			expect(blocked.details?.version).toBe(2);
+			expect(statSync(squat).isDirectory(), "the placeholder must never be removed or overwritten").toBe(true);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)).valueOf(), "v2 must exist").toBe(true);
+			// The *next* submission is a genuine rework round: without `reworkResponse` it is refused and nothing is written.
+			const blockedRework = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-squat-2",
+				generation: 1,
+				taskId,
+				fields: { summary: "squat body again" },
+				body: "squat body again",
+				expectedVersion: 3,
+			});
+			expect(blockedRework.ok, `the rework round must demand a reworkResponse: ${blockedRework.text}`).toBe(false);
+			expect(blockedRework.text).toMatch(/reworkResponse/i);
+			const next = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-squat-3",
+				generation: 1,
+				taskId,
+				fields: { summary: "squat body again", reworkResponse: "the occupied v1 is a directory, not a deliverable" },
+				body: "squat body again",
+				expectedVersion: 3,
+			});
+			expect(next.ok, `the rework after refreshing must land on v3: ${next.text}`).toBe(true);
+			expect(next.details?.version).toBe(3);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1)).valueOf(), "v3 must exist").toBe(true);
+		},
+	);
+});
+
+it("durable idempotency after v2: a restarted host replays the identical rework payload and never allocates v3", async () => {
+	// The review's exact reproduction: v1 -> v2 (with `reworkResponse`, expectedVersion 1) -> restart/eviction -> the same old request arrives
+	// again. Its digest equals the committed v2, so the committed version is replayed; before the durable key it became a duplicate v3.
+	const taskId = "t-dup-v2";
+	const v2Payload = {
+		kind: "deliver",
+		generation: 1,
+		taskId,
+		fields: { summary: "reworked body", reworkResponse: "addressed the single rework item" },
+		body: "reworked body",
+		expectedVersion: 2,
+	} as const;
+	await deliverProject(
+		"deliver-authority-durable-v2",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0, reworkCount: 1 }),
+		async ({ rt, paths }) => {
+			const first = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-v2-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "first body", reworkResponse: "initial rework answer" },
+				body: "first body",
+				expectedVersion: 1,
+			});
+			expect(first.ok, first.text).toBe(true);
+			const second = await rt.handleMemberRpc("w1", { ...v2Payload, requestId: "r-v2-2" });
+			expect(second.ok, `the rework must commit: ${second.text}`).toBe(true);
+			expect(second.details?.version).toBe(2);
+
+			const restarted = new StewardRuntime({
+				cwd: paths.projectRoot,
+				sessionId: "sess-durable-v2-restarted",
+				idleCoalesceMs: 0,
+				deliverToBoss: () => {},
+				onWarning: () => {},
+			});
+			trackRuntime(restarted);
+			restarted.start();
+			try {
+				const replay = await restarted.handleMemberRpc("w1", { ...v2Payload, requestId: "r-v2-3" });
+				expect(replay.ok, `the stale old request must be replayed: ${replay.text}`).toBe(true);
+				expect(replay.details?.replayed).toBe(true);
+				expect(replay.details?.version, "the replay hangs on v2, never v3").toBe(2);
+				expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+				const versioned = readdirSync(memberDeliverablesDir(paths, "w1", 1, undefined)).filter(
+					(name) => name.includes(taskId) && /\.v\d+\.md$/.test(name),
+				);
+				expect(versioned.sort(), `v1 and v2 only: ${versioned.join(", ")}`).toEqual([`${taskId}.v1.md`, `${taskId}.v2.md`]);
+			} finally {
+				restarted.stop();
+			}
+		},
+	);
+});
+
+it("digest replay: a committed digest whose pointer file disappeared is refused, never reported as Delivered", async () => {
+	// Red/green: the replay branch trusted the ledger digest alone, so a deleted `.v1.md` still answered `ok + replayed + v1`.
+	const taskId = "t-replay-missing";
+	const payload = { kind: "deliver", generation: 1, taskId, fields: { summary: "gone" }, body: "gone", expectedVersion: 0 } as const;
+	await deliverProject(
+		"deliver-authority-replay-missing",
+		(paths) => seedTask(paths, taskId, { state: "active" }),
+		async ({ rt, paths }) => {
+			const first = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-miss-1" });
+			expect(first.ok, first.text).toBe(true);
+			const v1 = memberDeliverableFile(paths, "w1", taskId, 1, 1);
+			expect(existsSync(v1)).toBe(true);
+			rmSync(v1, { force: true });
+			// Same process, identical payload, fresh requestId: the in-memory cache must not shortcut either.
+			const replay = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-miss-2" });
+			expect(replay.ok, `a missing pointer must not be replayed as Delivered: ${replay.text}`).toBe(false);
+			expect(replay.text).not.toContain("Delivered v1");
+			expect(replay.text).toMatch(/missing/i);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(1);
+			expect(existsSync(v1), "nothing may be recreated by the refusal").toBe(false);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)), "no duplicate version may be allocated").toBe(false);
+		},
+	);
+});
+
+it("digest replay after restart: the recovered ledger row is re-verified against the file and a missing pointer is refused", async () => {
+	const taskId = "t-replay-missing-restart";
+	const payload = { kind: "deliver", generation: 1, taskId, fields: { summary: "gone" }, body: "gone", expectedVersion: 0 } as const;
+	const { dir, paths, team } = freshProject("deliver-authority-replay-missing-restart");
+	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
+	seedTask(paths, taskId, { state: "active" });
+	saveTeam(paths, team);
+	const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-replay-1", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
+	trackRuntime(rt1);
+	rt1.start();
+	try {
+		const first = await rt1.handleMemberRpc("w1", { ...payload, requestId: "r-rs-1" });
+		expect(first.ok, first.text).toBe(true);
+	} finally {
+		rt1.stop();
+	}
+	const v1 = memberDeliverableFile(paths, "w1", taskId, 1, 1);
+	expect(existsSync(v1)).toBe(true);
+	rmSync(v1, { force: true });
+	const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-replay-2", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
+	trackRuntime(rt2);
+	rt2.start();
+	try {
+		// Fresh process and empty reply cache: only the durable ledger row can answer, and it must re-check the pointer.
+		const replay = await rt2.handleMemberRpc("w1", { ...payload, requestId: "r-rs-2" });
+		expect(replay.ok, `a restarted host must refuse a replay whose file is gone: ${replay.text}`).toBe(false);
+		expect(replay.text).not.toContain("Delivered v1");
+		expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1))).toBe(false);
+	} finally {
+		rt2.stop();
+	}
+});
+
+it("legacy row without digest: a stale retry is refused as unverifiable while the authoritative next submission still lands", async () => {
+	// Red/green: `rec.deliverableDigest === digest` was false for a legacy row (undefined), so a stale retry was treated as a new round.
+	const taskId = "t-legacy-nodigest";
+	await deliverProject(
+		"deliver-authority-legacy-nodigest",
+		(paths) => {
+			const v2 = memberDeliverableFile(paths, "w1", taskId, 2, 1);
+			mkdirSync(join(v2, ".."), { recursive: true });
+			writeFileSync(v2, "LEGACY-V2-BODY", "utf8");
+			seedTask(paths, taskId, {
+				state: "pending_review",
+				deliverableVersion: 2,
+				deliverablePath: v2,
+				reworkCount: 1,
+			});
+		},
+		async ({ rt, paths }) => {
+			const stale = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-legacy-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "stale retry", reworkResponse: "already answered" },
+				body: "stale retry",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(stale.ok, `a legacy row cannot verify a retry, so nothing may be written: ${stale.text}`).toBe(false);
+			expect(stale.text).toMatch(/no content digest/i);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1)), "no duplicate version may be allocated").toBe(false);
+			// The legitimate next submission from a refreshed view (expectedVersion === committedVersion) is unaffected.
+			const next = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-legacy-2",
+				generation: 1,
+				taskId,
+				fields: { summary: "next round", reworkResponse: "addresses the rework item" },
+				body: "next round",
+				expectedVersion: 3,
+			} satisfies DeliverRequest);
+			expect(next.ok, `the authoritative next submission must still land: ${next.text}`).toBe(true);
+			expect(next.details?.version).toBe(3);
+		},
+	);
+});
+
+it("receipt recovery: a committed deliverable whose receipt never left is re-notified exactly once by the replay", async () => {
+	const taskId = "t-receipt-recovery";
+	const payload = { kind: "deliver", generation: 1, taskId, fields: { summary: "recover me" }, body: "recover me", expectedVersion: 0 } as const;
+	const receipts: string[] = [];
+	const { dir, paths, team } = freshProject("deliver-authority-receipt-recovery");
+	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
+	seedTask(paths, taskId, { state: "active" });
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-receipt-recovery",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text: string) => {
+			receipts.push(text);
+		},
+		onWarning: () => {},
+	});
+	trackRuntime(rt);
+	rt.start();
+	try {
+		const first = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-rec-1" });
+		expect(first.ok, first.text).toBe(true);
+		expect(receipts.length, "the normal commit must route one receipt").toBe(1);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "a routed receipt clears the marker").toBeUndefined();
+		// Simulate the crash window: committed ledger row, receipt not routed (process died between commit and notification).
+		const row = readTaskLedger(paths).get(taskId)!;
+		row.deliverableReceiptPending = true;
+		writeTaskLedger(paths, new Map([[taskId, row]]));
+		receipts.length = 0;
+		const replay = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-rec-2" });
+		expect(replay.ok, replay.text).toBe(true);
+		expect(replay.details?.replayed, "the committed version is replayed, not rewritten").toBe(true);
+		expect(receipts.length, "the interrupted receipt must be recovered exactly once").toBe(1);
+		expect(receipts[0]).toContain("receipt recovered");
+		expect(receipts[0]).toContain("[deliver v1 from Lin]");
+		expect(receipts[0]).toContain("submitted for acceptance");
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "the recovered receipt clears the marker").toBeUndefined();
+		// A further identical replay must not notify again.
+		const again = await rt.handleMemberRpc("w1", { ...payload, requestId: "r-rec-3" });
+		expect(again.ok, again.text).toBe(true);
+		expect(again.details?.version).toBe(1);
+		expect(receipts.length, "no duplicate notification may be sent").toBe(1);
+		expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1))).toBe(false);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("stale-view retry of an older body: a differing digest with expectedVersion behind the committed version is refused, the fresh next version still lands", async () => {
+	// Same class as the legacy-row gap: v1 (body A) and v2 (body B) are committed, then a stale retry of body A arrives with `expectedVersion` 1.
+	// Its digest differs from v2's, so allocating "the next version" would persist a third copy of body A.
+	const taskId = "t-stale-body";
+	const bodyA = { summary: "body A", body: "body A" } as const;
+	await deliverProject(
+		"deliver-authority-stale-body",
+		(paths) => seedTask(paths, taskId, { state: "active" }),
+		async ({ rt, paths }) => {
+			const v1 = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-stale-1",
+				generation: 1,
+				taskId,
+				fields: { summary: bodyA.summary },
+				body: bodyA.body,
+				expectedVersion: 0,
+			} satisfies DeliverRequest);
+			expect(v1.ok, v1.text).toBe(true);
+			const v2 = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-stale-2",
+				generation: 1,
+				taskId,
+				fields: { summary: "body B", reworkResponse: "addresses the rework item" },
+				body: "body B",
+				expectedVersion: 2,
+			} satisfies DeliverRequest);
+			expect(v2.ok, v2.text).toBe(true);
+			expect(v2.details?.version).toBe(2);
+			const staleRetry = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-stale-3",
+				generation: 1,
+				taskId,
+				fields: { summary: bodyA.summary, reworkResponse: "already answered" },
+				body: bodyA.body,
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(staleRetry.ok, `a stale retry of an older body must not be persisted again: ${staleRetry.text}`).toBe(false);
+			expect(staleRetry.text).toMatch(/expectedVersion is not past/i);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1)), "no duplicate copy of an older body may land").toBe(false);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+			// The deliberate next submission from a refreshed view is untouched by this guard.
+			const next = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-stale-4",
+				generation: 1,
+				taskId,
+				fields: { summary: "body C", reworkResponse: "second round" },
+				body: "body C",
+				expectedVersion: 3,
+			} satisfies DeliverRequest);
+			expect(next.ok, next.text).toBe(true);
+			expect(next.details?.version).toBe(3);
+		},
+	);
+});
+
+it("pointer integrity: a committed path replaced by a symlink is refused instead of reported as Delivered", async () => {
+	// Red/green: `statSync` follows links, so pointing the recorded path at any regular file looked "intact" and answered "Delivered v1".
+	const taskId = "t-symlink-pointer";
+	const payload = { summary: "linked body" } as const;
+	await deliverProject(
+		"deliver-authority-symlink-pointer",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0 }),
+		async ({ rt, paths }) => {
+			const commit = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-link-1",
+				generation: 1,
+				taskId,
+				fields: payload,
+				body: "linked body",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(commit.ok, commit.text).toBe(true);
+			const committed = memberDeliverableFile(paths, "w1", taskId, 1, 1);
+			const decoy = join(paths.projectRoot, "decoy-deliverable.md");
+			writeFileSync(decoy, readFileSync(committed, "utf8"), "utf8");
+			rmSync(committed);
+			symlinkSync(decoy, committed);
+			const retry = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-link-2",
+				generation: 1,
+				taskId,
+				fields: payload,
+				body: "linked body",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(retry.ok, `a symlinked pointer must never answer Delivered: ${retry.text}`).toBe(false);
+			expect(retry.text, `the refusal must name the link: ${retry.text}`).toMatch(/symbolic link/i);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)), "no new version may be allocated").toBe(false);
+		},
+	);
+});
+
+it("pointer integrity: a committed file rewritten in place no longer verifies as the committed submission", async () => {
+	// Red/green: the recorded digest came from the ledger alone, so a same-named file with different bytes still replayed as "Delivered v1".
+	const taskId = "t-tampered-pointer";
+	const payload = { summary: "original body" } as const;
+	await deliverProject(
+		"deliver-authority-tampered-pointer",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0 }),
+		async ({ rt, paths }) => {
+			const commit = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-tamper-1",
+				generation: 1,
+				taskId,
+				fields: payload,
+				body: "original body",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(commit.ok, commit.text).toBe(true);
+			const committed = memberDeliverableFile(paths, "w1", taskId, 1, 1);
+			writeFileSync(committed, `${readFileSync(committed, "utf8")}\nTAMPERED-CONTENT\n`, "utf8");
+			const retry = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-tamper-2",
+				generation: 1,
+				taskId,
+				fields: payload,
+				body: "original body",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(retry.ok, `a rewritten pointer must never answer Delivered: ${retry.text}`).toBe(false);
+			expect(retry.text, `the refusal must name the content mismatch: ${retry.text}`).toMatch(/no longer carries the committed content/i);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)), "no new version may be allocated").toBe(false);
+		},
+	);
+});
+
+it("legacy row without digest: an identical retry at the committed version is still refused, so no duplicate version is written", async () => {
+	// Red/green: a legacy row cannot prove content equality, so even `expectedVersion === committedVersion` with the same body must fail closed.
+	const taskId = "t-legacy-same-version";
+	await deliverProject(
+		"deliver-authority-legacy-same-version",
+		(paths) => {
+			const v2 = memberDeliverableFile(paths, "w1", taskId, 2, 1);
+			mkdirSync(join(v2, ".."), { recursive: true });
+			writeFileSync(v2, "LEGACY-V2-BODY", "utf8");
+			seedTask(paths, taskId, { state: "pending_review", deliverableVersion: 2, deliverablePath: v2, reworkCount: 1 });
+		},
+		async ({ rt, paths }) => {
+			const retry = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-legacy-same-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "LEGACY-V2-BODY", reworkResponse: "already answered" },
+				body: "LEGACY-V2-BODY",
+				expectedVersion: 2,
+			} satisfies DeliverRequest);
+			expect(retry.ok, `an unverifiable legacy retry must be refused: ${retry.text}`).toBe(false);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1)), "no duplicate version may be allocated").toBe(false);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
 		},
 	);
 });

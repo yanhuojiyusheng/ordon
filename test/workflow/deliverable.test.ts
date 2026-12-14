@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -178,10 +178,20 @@ it("deliverable: writes immutable v1/v2 versions atomically and round-trips meta
 	);
 	writeDeliverableAtomic(v2Path, v2Doc);
 	expect(listDeliverableVersions(delDir, "t-1")).toEqual([
-		{ version: 1, file: v1Path },
-		{ version: 2, file: v2Path },
+		{ version: 1, file: v1Path, isFile: true },
+		{ version: 2, file: v2Path, isFile: true },
 	]);
 	expect(nextDeliverableVersion(delDir, "t-1", 1)).toBe(3);
+
+	// A directory squatting on the next version counts as occupied (`isFile: false`) so allocation advances instead of retrying EEXIST forever.
+	const squat = memberDeliverableFile(paths, "w1", "t-1", 3, 1);
+	mkdirSync(squat, { recursive: true });
+	expect(nextDeliverableVersion(delDir, "t-1")).toBe(4);
+	expect(listDeliverableVersions(delDir, "t-1").at(-1), "the placeholder occupies v3 but is no file baseline").toEqual({
+		version: 3,
+		file: squat,
+			isFile: false,
+	});
 	expect(readFileSync(v1Path, "utf8")).toContain("Initial pass");
 	expect(readFileSync(v2Path, "utf8")).toContain(`supersedes v1: ${v1Path}`);
 

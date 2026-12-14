@@ -6,6 +6,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { loadHandover } from "../../src/workflow/handover.ts";
+import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { hireStaff, internals } from "../extension/_receipt-fixture.ts";
 import type { InsertRecord } from "../extension/_receipt-fixture.ts";
@@ -155,6 +156,61 @@ it("pause: a manager holding only steers is handed over silently and the idle co
 		expect(toManager.length, `the preserved steer should be delivered once on resume, actual ${JSON.stringify(toManager)}`).toBe(1);
 		expect(toManager[0]?.text.includes("urgent blocker"), "the resumed delivery should carry the preserved steer").toBeTruthy();
 		expect(pendingInDocs(paths).length, "the acknowledged resume replay should empty the handover book").toBe(0);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- Deliver: the coalesced steer must settle its receipt marker
+it("deliver: a deliverable receipt parked in the idle steer batch clears its pending marker once and never recovers a second copy", async () => {
+	// Red/green: the idle-coalesce branch returned right after `steerBatcher.enqueue` without clearing the durable marker, so the next identical retry
+	// recovered the same submission a second time into the manager's queue (insert 1 -> 2).
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-deliver-receipt-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+		const taskId = "t-steer-receipt";
+		const seeded: UnifiedTaskRecord = {
+			taskId,
+			target: "w1",
+			assigner: "m1",
+			assignerLabel: "Ada",
+			assignerDepartment: "docs",
+			text: "seed goal",
+			state: "active",
+			createdAt: Date.now(),
+			generation: 1,
+			reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		};
+		writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([[taskId, seeded]]));
+		const inserts: InsertRecord[] = [];
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text } as InsertRecord);
+			return "";
+		};
+		runtime.start();
+		const payload = { kind: "deliver" as const, generation: 1, taskId, fields: { summary: "steer receipt" }, body: "steer receipt", expectedVersion: 1 };
+		const first = await runtime.handleMemberRpc("w1", { ...payload, requestId: "r-steer-1" });
+		expect(first.ok, `the first deliver must commit: ${first.text}`).toBe(true);
+		expect(internals(runtime).steerBatcher.count("m1"), "the idle manager's receipt should sit in the steer batch").toBe(1);
+		await tick(200);
+		expect(inserts.filter((item) => item.text.includes("steer receipt")).length, `the batch must land once: ${JSON.stringify(inserts)}`).toBe(1);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "the marker must be settled once the batch went out").toBeUndefined();
+		const replay = await runtime.handleMemberRpc("w1", { ...payload, requestId: "r-steer-2" });
+		expect(replay.ok, replay.text).toBe(true);
+		await tick(200);
+		expect(inserts.filter((item) => item.text.includes("steer receipt")).length, `a replay must not recover a second copy: ${JSON.stringify(inserts)}`).toBe(1);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
