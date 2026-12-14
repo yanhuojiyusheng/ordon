@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { memberDeliverableFile, memberDeliverablesDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
-import { ROLE_TOOLS, type MemberRpcReply, type RackEvent, memberRpcCancelReply, memberRpcNotSentReply } from "../../src/rack/rack-protocol.ts";
+import { ROLE_TOOLS, type ClosingTurnSeal, type MemberRpcReply, type RackEvent, memberRpcCancelReply, memberRpcNotSentReply, sealClosingTurn, sealDeliveredTurn } from "../../src/rack/rack-protocol.ts";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
@@ -600,4 +600,91 @@ it("deliver tool: an aborted in-flight RPC reads as outcome-unknown (check state
 	expect(notSentText).toContain("Retrying deliver for task t-cancel is safe (nothing was persisted).");
 	expect(notSentText, "a pre-send refusal must not read as an unknown outcome").not.toContain("outcome is unknown");
 	expect(delivered).toHaveLength(0);
+});
+
+it("deliver: the real member_rpc deliver seals the closing turn through the seal hook, and a refusal does not", async () => {
+	// Red/green: the rack used to seal only on `event.kind === "deliver"`, but real members deliver over `member_rpc`, so the closing turn was never
+	// sealed — a member could keep calling tools after submitting (and the single permitted post-deliver `compress` went untracked). The hook below
+	// is the same one `src/rack/rack.ts` installs as `doneSealedTaskId`, so this fails as soon as the deliver tool stops reporting the commit.
+	const seals: string[] = [];
+	let reply: MemberRpcReply = { ok: true, text: "Delivered v1 for task t-seal (4 chars, shown inline in the superior's receipt).", details: { version: 1, bodyChars: 4, inline: true } };
+	const tools = createMemberTools(
+		["deliver"],
+		1,
+		"worker",
+		"",
+		() => true,
+		() => undefined,
+		undefined,
+		() => [{ taskId: "t-seal", state: "active" }],
+		"",
+		async () => reply,
+		undefined,
+		(taskId) => seals.push(taskId),
+	);
+	// `tools` is a heterogeneous union of tool definitions; narrow to the one shape this case drives.
+	const deliver = tools.find((tool) => tool.name === "deliver") as unknown as
+		| { execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text?: string }>; details?: Record<string, unknown> }> }
+		| undefined;
+	if (!deliver) throw new Error("the worker must expose deliver");
+	const committed = await deliver.execute("d-seal", { taskId: "t-seal", summary: "sealed" }, undefined, undefined, TOOL_CTX);
+	expect(committed.details, toolText(committed)).toMatchObject({ status: "delivered", taskId: "t-seal", version: 1 });
+	expect(seals, "a committed deliver must seal the closing turn").toEqual(["t-seal"]);
+
+	// A refusal persisted nothing, so the turn stays open (the member may refresh the ledger and deliver again).
+	seals.length = 0;
+	reply = { ok: false, text: "Refused: the deliverable was not committed; nothing was recorded.", details: { status: "not-sent", ok: false, requestId: "deliver-1" } };
+	const refusedAttempt = await deliver.execute("d-seal-2", { taskId: "t-seal", summary: "sealed" }, undefined, undefined, TOOL_CTX);
+	expect(refusedAttempt.details, toolText(refusedAttempt)).toMatchObject({ status: "error", ok: false });
+	expect(seals, "a refusal must not seal the closing turn").toEqual([]);
+
+	// The rack installs this exact state transition as `doneSealedTaskId`; a foreign generation never seals another session's turn.
+	const seal: ClosingTurnSeal = { generation: 1 };
+	expect(sealClosingTurn(seal, 1, "t-seal")).toBe(true);
+	expect(seal, "the sealed turn keeps taskId and must still allow one compress").toMatchObject({ doneSealedTaskId: "t-seal", doneSealCompressed: false });
+	expect(sealClosingTurn(seal, 2, "t-other"), "another generation must not seal this session").toBe(false);
+	expect(seal.doneSealedTaskId, "a refused seal must not overwrite the recorded task").toBe("t-seal");
+});
+
+it("deliver: the rack's member_rpc seal obeys the sole-task condition, so a second active task keeps the turn open", async () => {
+	// Red/green: the RPC seal hook used to call `sealClosingTurn` unconditionally, so a member with two active tasks was sealed after delivering the
+	// first one and `checkPostDoneToolCall` blocked every tool call for the second task. `sealDeliveredTurn` is exactly what `src/rack/rack.ts` installs.
+	const soleOpen: ClosingTurnSeal = { generation: 1 };
+	expect(
+		sealDeliveredTurn(soleOpen, 1, "t-1", { busy: true, openTasks: [{ taskId: "t-1", state: "active" }] }),
+		"a busy member whose only actionable task is the delivered one seals the closing turn",
+	).toBe(true);
+	expect(soleOpen.doneSealedTaskId).toBe("t-1");
+
+	const otherOpen: ClosingTurnSeal = { generation: 1 };
+	expect(
+		sealDeliveredTurn(otherOpen, 1, "t-1", {
+			busy: true,
+			openTasks: [
+				{ taskId: "t-1", state: "active" },
+				{ taskId: "t-2", state: "active" },
+			],
+		}),
+		"another active task must keep the turn open for it",
+	).toBe(false);
+	expect(otherOpen.doneSealedTaskId, "a refused seal records nothing").toBeUndefined();
+
+	const pendingOnly: ClosingTurnSeal = { generation: 1 };
+	expect(
+		sealDeliveredTurn(pendingOnly, 1, "t-2", {
+			busy: true,
+			openTasks: [
+				{ taskId: "t-1", state: "pending_review" },
+				{ taskId: "t-2", state: "active" },
+			],
+		}),
+		"pending_review rows do not keep a turn open",
+	).toBe(true);
+	const idleSeal: ClosingTurnSeal = { generation: 1 };
+	expect(
+		sealDeliveredTurn(idleSeal, 1, "t-1", { busy: false, openTasks: [{ taskId: "t-1", state: "active" }] }),
+		"an idle RPC caller is not a closing turn",
+	).toBe(false);
+	expect(idleSeal.doneSealedTaskId).toBeUndefined();
+	expect(sealDeliveredTurn({ generation: 2 }, 1, "t-1", { busy: true, openTasks: [] }), "a foreign generation never seals").toBe(false);
 });

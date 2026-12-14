@@ -180,6 +180,7 @@ import {
 	memberRpcTimeoutReply,
 	memberRpcCancelReply,
 	memberRpcNotSentReply,
+	sealDeliveredTurn,
 	shouldDeferAndSealDoneReport,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
@@ -1636,6 +1637,19 @@ async function openMemberSession(
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
 		() => memberLanguageOf(stewardRoot),
+		(taskId) => {
+			// A real deliver goes over `member_rpc`, so the `event.kind === "deliver"` seal below never sees it. Seal the closing turn here exactly like
+			// that event does — with the same sole-task condition: sealing unconditionally would hard-block every tool call of a second queued task.
+			const entry = sessions.get(name);
+			if (!entry) return;
+			let openTasks: Array<{ taskId: string; state?: string }> = [];
+			try {
+				openTasks = listOwnOpenTasks();
+			} catch {
+				openTasks = [];
+			}
+			sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
+		},
 	);
 
 	const { session } = await createAgentSession({

@@ -73,6 +73,7 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import { messageFrom, type HireInput, type HireResult, type QueuedTask, type RuntimeHost } from "./runtime-types.js";
+import type { QueuedFollowUp } from "./followup-batch.js";
 import {
 	type ArchiveFile,
 	type ArchiveTask,
@@ -1076,19 +1077,49 @@ export class RosterController {
 			// and writing there only creates a black hole nobody ever replays.
 			if (!department || LEGACY_DIRECT_NAMES.has(department)) continue;
 			for (const item of items) {
+				const entry = {
+					kind: item.kind ?? "receipt",
+					from: item.from ?? "?",
+					to: owner,
+					...(item.taskId ? { taskId: item.taskId } : {}),
+					text: item.text,
+					...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+					...(item.receiptsDone?.length ? { receiptsDone: [...item.receiptsDone] } : {}),
+				};
 				try {
-					pushHandover(this.host.paths, department, {
-						kind: item.kind ?? "receipt",
-						from: item.from ?? "?",
-						to: owner,
-						...(item.taskId ? { taskId: item.taskId } : {}),
-						text: item.text,
-					});
+					pushHandover(this.host.paths, department, entry);
+					// The book is durable now, so the versioned markers this receipt carried are settled exactly here (once per item, never before the write).
+					this.host.settleReceiptMarkers?.([item]);
 				} catch (error) {
+					// A failed write keeps the marker set and hands the item back to its buffer, so nothing is silently dropped if the process survives.
+					this.host.steerBatcher.enqueue(owner, item);
 					this.host.onWarning(`failed to save pending handover messages of "${department}" while stopping: ${(error as Error).message}`);
 				}
 			}
 		}
+	}
+
+	/** Versioned receipt markers carried by a handover item (its own version plus the aggregated batch pairs); they settle after the ack, never before. */
+	private handoverReceiptMarkers(item: HandoverItem): QueuedFollowUp[] {
+		const markers: QueuedFollowUp[] = [];
+		if (item.taskId && item.receiptVersion !== undefined) {
+			markers.push({ text: item.text, taskId: item.taskId, receiptVersion: item.receiptVersion });
+		}
+		for (const done of item.receiptsDone ?? []) {
+			markers.push({ text: item.text, taskId: done.taskId, receiptVersion: done.version });
+		}
+		return markers;
+	}
+
+	/** Task ids waiting in the durable handover book: their delivery settles the versioned markers by itself, so a startup recovery must skip them. */
+	handoverTaskIds(): ReadonlySet<string> {
+		const ids = new Set<string>();
+		for (const inbox of Object.values(loadHandover(this.host.paths).departments)) {
+			for (const item of inbox.items) {
+				if (item.taskId) ids.add(item.taskId);
+			}
+		}
+		return ids;
 	}
 
 	replayHandovers(): void {
@@ -1127,6 +1158,10 @@ export class RosterController {
 					if (this.host.stopped || this.host.closing) break;
 					if (stillCurrent?.name !== manager.name || stillCurrent.generation !== manager.generation) continue;
 					if (!acknowledgeHandover(this.host.paths, department, item.id)) break;
+					// The book item is gone and the receipt really landed in the manager's session: only now do its versioned markers settle (a crash between
+					// `insert` and this ack leaves the item in the book, whose replay settles them instead — never silently lost).
+					const markers = this.handoverReceiptMarkers(item);
+					if (markers.length > 0) this.host.settleReceiptMarkers?.(markers);
 					this.host.emitViz({
 						kind: "message",
 						from: `dept:${department}`,

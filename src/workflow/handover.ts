@@ -30,6 +30,13 @@ export interface HandoverItem {
 	to: string;
 	/** Original task id (only for receipts). */
 	taskId?: string;
+	/**
+	 * Durable "receipt not routed" marker of the deliverable this receipt announces: an item stored here counts as routed, so its marker is settled
+	 * only after the write really succeeded (a lost marker is a lost notification after a crash; a prematurely cleared one loses it for good too).
+	 */
+	receiptVersion?: number;
+	/** Versioned markers merged into one aggregated receipt (barrier batches); settled together with `receiptVersion` above. */
+	receiptsDone?: readonly { taskId: string; version: number }[];
 	/** Body (the whole text with its header line already laid out). */
 	text: string;
 	/** Write time (milliseconds). */

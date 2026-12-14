@@ -90,6 +90,11 @@ export class FollowUpBatcher {
 		return { text: mergeFollowUpTexts(list), items: list };
 	}
 
+	/** Read-only view of the buffered items (duplicate detection: a replayed receipt already parked must not be queued a second time). */
+	items(owner: string): readonly QueuedFollowUp[] {
+		return this.queues.get(owner) ?? [];
+	}
+
 	/** Take only the raw item list and clear it (used when a manager leaves and hands over to the handover book). */
 	take(owner: string): QueuedFollowUp[] {
 		const list = this.queues.get(owner);
@@ -128,6 +133,11 @@ export class SteerBatcher {
 
 	count(owner: string): number {
 		return this.queues.get(owner)?.length ?? 0;
+	}
+
+	/** Read-only view of the buffered items (duplicate detection for a replayed receipt). */
+	items(owner: string): readonly QueuedFollowUp[] {
+		return this.queues.get(owner) ?? [];
 	}
 
 	enqueue(owner: string, item: QueuedFollowUp): number {

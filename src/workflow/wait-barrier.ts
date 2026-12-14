@@ -129,11 +129,14 @@ export class WaitBarrierManager {
 		const unique = [...new Set(activeTaskIds.filter(Boolean))];
 		if (unique.length === 0) return undefined;
 		const existing = this.barriers.get(owner);
+		// A re-arm starts a new wait call, but a receipt already collected for a target will never be collected again: listing that target as unsettled
+		// would leave the batch waiting for a copy the barrier itself holds, so it would never flush (silently, until the timeout/urgent break).
+		const held = new Set((existing?.collected ?? []).flatMap((item) => (item.taskId ? [item.taskId] : [])));
 		const entry: BarrierEntry = {
 			owner,
 			targets: unique,
-			remaining: new Set(unique),
-   // Keeps the previous unflushed buffer (extremely rare in theory) and never drops a receipt.
+			remaining: new Set(unique.filter((id) => !held.has(id))),
+			// Keeps the previous unflushed buffer (extremely rare in theory) and never drops a receipt.
 			collected: existing ? [...existing.collected] : [],
 		};
 		this.barriers.set(owner, entry);
@@ -210,6 +213,23 @@ export class WaitBarrierManager {
 		}
 
 		return { action: "buffered", remaining: entry.remaining.size };
+	}
+
+	/**
+	 * A receipt replayed for a target the barrier already collected settles that target without a second copy (a replay never goes through `intercept`):
+	 * when it was the last unsettled target the batch is released here, so a re-arm can never park the collected copy forever.
+	 */
+	retireTarget(owner: string, taskId: string): { owner: string; text: string; collected: BufferedReceipt[] } | undefined {
+		const entry = this.barriers.get(owner);
+		if (!entry || !entry.remaining.has(taskId)) return undefined;
+		entry.remaining.delete(taskId);
+		if (entry.remaining.size > 0) return undefined;
+		this.barriers.delete(owner);
+		return {
+			owner,
+			text: formatBarrierBatch(entry.collected, { reason: "completed", total: entry.targets.length }),
+			collected: entry.collected,
+		};
 	}
 
 	/**

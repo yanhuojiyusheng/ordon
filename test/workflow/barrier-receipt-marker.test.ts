@@ -1,18 +1,33 @@
 import { expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam, hireMembers } from "../../src/team/team.ts";
-import { loadHandover } from "../../src/workflow/handover.ts";
+import { handoverFile, loadHandover } from "../../src/workflow/handover.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WaitBarrierManager } from "../../src/workflow/wait-barrier.ts";
 
-/** The barrier manager is private on the runtime; the test only reads/arms it, never relaxing production visibility for testability. */
+/** The barrier manager / status tracker / delivery controller are private on the runtime; the test only drives them, never relaxing production visibility. */
 const barriers = (runtime: StewardRuntime): WaitBarrierManager =>
 	(runtime as unknown as { waitBarriers: WaitBarrierManager }).waitBarriers;
+
+/** Put the manager into `running` so its receipts land in the in-memory follow-up batch instead of an immediate insert. */
+const markRunning = (runtime: StewardRuntime, name: string): void => {
+	(runtime as unknown as { tracker: { begin(name: string): unknown } }).tracker.begin(name);
+};
+
+const handoverWaitBarrier = (runtime: StewardRuntime, owner: string, department: string): void => {
+	(runtime as unknown as { delivery: { handoverWaitBarrier(o: string, d?: string): void } }).delivery.handoverWaitBarrier(owner, department);
+};
+
+const followUpCount = (runtime: StewardRuntime, owner: string): number =>
+	(runtime as unknown as { followUpBatcher: { count(name: string): number } }).followUpBatcher.count(owner);
+
+const steerCount = (runtime: StewardRuntime, owner: string): number =>
+	(runtime as unknown as { steerBatcher: { count(name: string): number } }).steerBatcher.count(owner);
 
 const seedTask = (
 	paths: ReturnType<typeof stewardPaths>,
@@ -37,7 +52,7 @@ const seedTask = (
 type Harness = {
 	dir: string;
 	paths: ReturnType<typeof stewardPaths>;
-	make: (sessionId: string) => StewardRuntime;
+	make: (sessionId: string, options?: { idleCoalesceMs?: number }) => StewardRuntime;
 	inserts: { name: string; text: string }[];
 	bossMsgs: string[];
 	dispose: () => void;
@@ -57,14 +72,14 @@ const harness = (tag: string): Harness => {
 	saveTeam(paths, team);
 	const inserts: { name: string; text: string }[] = [];
 	const bossMsgs: string[] = [];
-	const make = (sessionId: string): StewardRuntime => {
+	const make = (sessionId: string, options?: { idleCoalesceMs?: number }): StewardRuntime => {
 		const rt = new StewardRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: (text: string) => {
 				bossMsgs.push(text);
 			},
-			idleCoalesceMs: 0,
+			idleCoalesceMs: options?.idleCoalesceMs ?? 0,
 		});
 		rt.tracker.hydrate();
 		rt.pool.setContext = async () => {};
@@ -83,6 +98,47 @@ const deliverPayload = (taskId: string, body: string, expectedVersion = 1) =>
 
 const pendingMarker = (paths: ReturnType<typeof stewardPaths>, taskId: string) =>
 	readTaskLedger(paths).get(taskId)?.deliverableReceiptPending;
+
+/** Mark a committed-but-unrouted receipt exactly like the deliver path does at commit time (mid-run state, so no startup sweep is involved). */
+const markPending = (runtime: StewardRuntime, taskId: string, version: number): void => {
+	(
+		runtime as unknown as {
+			tasks: {
+				mutateAssignedTasks(fn: (tasks: Map<string, UnifiedTaskRecord>, markDirty: () => void) => void): unknown;
+			};
+		}
+	).tasks.mutateAssignedTasks((tasks, markDirty) => {
+		const rec = tasks.get(taskId);
+		if (!rec) return;
+		rec.deliverableVersion = version;
+		rec.deliverableReceiptPending = true;
+		markDirty();
+	});
+};
+
+type DeliveryInternals = {
+	deliverBarrierRelease(
+		entry: { owner: string; text: string | undefined; collected: readonly { from: string; taskId?: string; text: string; receiptVersion?: number }[] },
+		taskId: string,
+	): void;
+};
+
+const deliveryOf = (runtime: StewardRuntime): DeliveryInternals =>
+	(runtime as unknown as { delivery: DeliveryInternals }).delivery;
+
+const steerBatchOf = (runtime: StewardRuntime) =>
+	(runtime as unknown as { steerBatcher: { enqueue(owner: string, item: Record<string, unknown>): unknown } }).steerBatcher;
+
+const queueHandoverFor = (
+	runtime: StewardRuntime,
+	department: string,
+	item: { kind: "receipt" | "report"; from: string; to: string; taskId?: string; receiptVersion?: number; text: string },
+): boolean =>
+	(
+		runtime as unknown as {
+			roster: { queueHandover(dept: string, item: Record<string, unknown>, options?: { silent?: boolean }): boolean };
+		}
+	).roster.queueHandover(department, item);
 
 // ---------------------------------------------------------------- Manager barrier: buffered receipts must keep their marker
 it("barrier receipt: a buffered manager receipt keeps its marker and a restart replays the acceptance notice exactly once", async () => {
@@ -241,6 +297,329 @@ it("barrier receipt: shutdown persists buffered member receipts into the departm
 		// Only once the notice really landed in the durable handover book may the marker be settled; a lost write would leave it set for the next replay.
 		expect(pendingMarker(f.paths, a), "persisting into the handover book is a real handoff, so the marker settles").toBeUndefined();
 		expect(f.inserts.length, "nothing was inserted").toBe(0);
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- boss replay: a receipt the boss barrier still holds must not be sent twice
+it("barrier receipt: an identical replay while the boss barrier holds the receipt neither duplicates nor clears the marker", async () => {
+	// Red/green: the boss branch of the replay path lacked the manager-side barrier guard, so the first collect (which deletes `remaining`) made the replay
+	// look like an out-of-batch receipt: it went straight out, cleared the marker, and the flush sent the merged copy afterwards.
+	const f = harness("boss-held");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-bh-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-bh-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-bh-1");
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-bh-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(barriers(rt).get("boss")?.collected.length, "the first collect buffers the receipt").toBe(1);
+			expect(f.bossMsgs.length, "nothing may reach the boss before the flush").toBe(0);
+			const replay = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-bh-2" });
+			expect(replay.ok, replay.text).toBe(true);
+			expect(replay.details?.replayed, "the retry is a replay").toBe(true);
+			expect(f.bossMsgs.length, `the replay must not bypass the barrier: ${JSON.stringify(f.bossMsgs)}`).toBe(0);
+			expect(barriers(rt).get("boss")?.collected.length, "no second copy may be collected").toBe(1);
+			expect(pendingMarker(f.paths, a), "the marker waits for the real flush").toBe(true);
+			const second = await rt.handleMemberRpc("w2", { ...deliverPayload(b, "B is done"), requestId: "r-bh-3" });
+			expect(second.ok, second.text).toBe(true);
+			expect(f.bossMsgs.length, `exactly one merged delivery: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.match(/A is done/g)?.length, "A appears exactly once").toBe(1);
+			expect(pendingMarker(f.paths, a), "the flush settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- release: a running manager's in-memory batch is not a delivery
+it("barrier receipt: a release into a running manager's in-memory batch keeps the marker until the batch really inserts", async () => {
+	// Red/green: `deliverBarrierRelease` treated `deliverMemberDirect`'s "delivered" verdict as durable, but a running manager only parks the receipt in
+	// `followUpBatcher`; a hard crash then lost the acceptance notice with its marker already cleared.
+	const f = harness("release-running");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rr-a", target: "w1", assigner: "m1" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rr-b", target: "w2", assigner: "m1" }).taskId;
+		const rt = f.make("sess-rr-1");
+		try {
+			markRunning(rt, "m1");
+			// Two watched tasks keep the barrier armed after the first receipt; with a single task the collection would auto-flush.
+			barriers(rt).arm("m1", [a, b]);
+			// Real path: the durable marker is set at commit time (`runtime-delivery.ts:1348`); the awaiting superior's barrier then collects the receipt.
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-rr-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(barriers(rt).get("m1")?.collected.length, "the barrier collects the receipt").toBe(1);
+			expect(pendingMarker(f.paths, a), "buffered keeps the marker").toBe(true);
+			expect(followUpCount(rt, "m1"), "the barrier, not the batcher, holds the receipt").toBe(0);
+			const released = rt.releaseWaitBarrier("m1", "timeout", true);
+			expect(released.hadBarrier && released.delivered, `the barrier must release and hand over: ${JSON.stringify(released)}`).toBe(true);
+			expect(f.inserts.length, "a running manager parks it in memory").toBe(0);
+			expect(pendingMarker(f.paths, a), "an in-memory batch is not a delivery, so the marker must survive a crash").toBe(true);
+			expect(followUpCount(rt, "m1"), "the released text must be parked for the manager").toBe(1);
+			rt.flushFollowUps("m1");
+			expect(f.inserts.length, `the real insert delivers once: ${JSON.stringify(f.inserts)}`).toBe(1);
+			// `insertFollowUps` settles the carried markers in the insert's success continuation, so let that microtask run before reading the ledger.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(pendingMarker(f.paths, a), "the insert is the settling point").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- shutdown: persisted handover settles by version, and a retry must not duplicate
+it("barrier receipt: an orderly stop persists the manager's batched receipt with its version, settles the marker, and the retry stays silent", async () => {
+	// Red/green: `preserveFollowUps` wrote the handover item without `receiptVersion` and never settled, so after restart the book delivered one copy
+	// and the identical deliver retry recovered a second one.
+	const f = harness("stop-versioned");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-sv-a", target: "w1", assigner: "m1" }).taskId;
+		// Idle manager + a coalescing window: the acceptance receipt parks in the in-memory steer batch, exactly like a running manager's follow-up batch.
+		const rt = f.make("sess-sv-1", { idleCoalesceMs: 30 });
+		const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-sv-1" });
+		expect(first.ok, first.text).toBe(true);
+		expect(steerCount(rt, "m1"), "the idle manager holds it in memory").toBe(1);
+		expect(followUpCount(rt, "m1")).toBe(0);
+		expect(pendingMarker(f.paths, a), "in memory still owes the notice").toBe(true);
+		rt.stop();
+		const items = loadHandover(f.paths)?.departments.docs?.items ?? [];
+		expect(items.length, `the notice must survive the stop: ${JSON.stringify(items)}`).toBe(1);
+		expect(items[0]!.taskId, "the persisted item keeps the task id").toBe(a);
+		expect(items[0]!.receiptVersion, "the persisted item keeps the receipt version").toBe(1);
+		expect(pendingMarker(f.paths, a), "a durable handover write settles the marker").toBeUndefined();
+		// Restart: the book owns the notice now, so the identical retry must not recover a second copy.
+		const rt2 = f.make("sess-sv-2");
+		try {
+			const replay = await rt2.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-sv-2" });
+			expect(replay.ok, replay.text).toBe(true);
+			expect(replay.details?.replayed, "recognised as a replay").toBe(true);
+			// The book's own copy is delivered once when the manager comes back; the settled marker must never add a "recovered" second copy on top.
+			expect(f.inserts.length, `exactly the book's copy may arrive: ${JSON.stringify(f.inserts)}`).toBe(1);
+			expect(
+				f.inserts.some((insert) => insert.text.includes("receipt recovered after an interrupted session")),
+				`the marker is settled, so no recovery copy: ${JSON.stringify(f.inserts)}`,
+			).toBe(false);
+			// The restart delivery consumes the book entry, so the book is empty again — that consumption is still exactly one notice.
+			expect((loadHandover(f.paths)?.departments.docs?.items ?? []).length, "the delivered book entry is consumed").toBe(0);
+		} finally {
+			rt2.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- handover write failure must never settle the marker
+it("barrier receipt: a parked receipt whose handover write fails keeps its marker and is re-buffered", async () => {
+	const f = harness("write-fail");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-wf-a", target: "w1", assigner: "m1" }).taskId;
+		const rt = f.make("sess-wf-1", { idleCoalesceMs: 30 });
+		try {
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-wf-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(steerCount(rt, "m1"), "the receipt waits in the manager's batch").toBe(1);
+			// Force the handover book to be unreadable (a directory at the file path makes the atomic write fail).
+			mkdirSync(handoverFile(f.paths), { recursive: true });
+			handoverWaitBarrier(rt, "m1", "docs");
+			expect(f.inserts.length, "a failed write delivers nothing").toBe(0);
+			expect(pendingMarker(f.paths, a), "a failed handover write must keep the durable marker").toBe(true);
+			expect(steerCount(rt, "m1"), "the receipt must not vanish from the batch").toBe(1);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ① re-arm must not park an already collected receipt
+it("barrier receipt: a re-armed barrier whose receipt was already collected still flushes instead of parking the batch forever", async () => {
+	// Red/green: `arm` reset `remaining` to the whole target list while keeping `collected`, and the replay path returned on `heldByBarrier` without
+	// retiring that target — the batch then waited for a copy it already held, so the superior never received the merged notice (bossMsgs stayed 0).
+	const f = harness("rearm");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-ra-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-ra-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-ra-1");
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-ra-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(barriers(rt).get("boss")?.collected.length, "the first receipt is collected").toBe(1);
+			// The superior waits again after a nudge: a second `arm` over the same targets must not re-list the collected one as unsettled.
+			barriers(rt).arm("boss", [a, b]);
+			const replay = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-ra-2" });
+			expect(replay.details?.replayed, "the retry is a replay").toBe(true);
+			expect(f.bossMsgs.length, "the replay must not deliver a copy itself").toBe(0);
+			const second = await rt.handleMemberRpc("w2", { ...deliverPayload(b, "B is done"), requestId: "r-ra-3" });
+			expect(second.ok, second.text).toBe(true);
+			expect(f.bossMsgs.length, `the batch must flush exactly once: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]!.match(/A is done/g)?.length, "A appears exactly once").toBe(1);
+			expect(pendingMarker(f.paths, a), "the flush settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ② flushSteers success must settle its markers
+it("barrier receipt: flushing the boss steer batch settles the markers of the items it really queued", async () => {
+	// Red/green: `flushSteers` acknowledged the persisted buffer but never settled the versioned markers, so the identical deliver replay afterwards
+	// counted as an unrecovered receipt and sent a second "recovered" copy (bossMsgs 1 -> 2).
+	const f = harness("steer-settle");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-ss-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-ss-1");
+		try {
+			markPending(rt, a, 1);
+			steerBatchOf(rt).enqueue("boss", {
+				text: `[deliver v1 from Alex] (task ${a}) (submitted for acceptance)\n## Summary\n\nA is done`,
+				taskId: a,
+				receiptVersion: 1,
+			});
+			expect(steerCount(rt, "boss"), "the steer batch holds the notice").toBe(1);
+			expect(pendingMarker(f.paths, a), "an in-memory steer batch owes the notice").toBe(true);
+			expect(rt.flushSteers("boss"), "the flush really queued it").toBe(true);
+			expect(f.bossMsgs.length, `exactly one delivery: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the durable queue settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ③ a released aggregate may only clear its own versions
+it("barrier receipt: a released aggregate never clears a newer pending marker by bare task id", async () => {
+	// Red/green: `deliverBarrierRelease` passed only `taskId` and `markReceiptsDoneFor` cleared by that bare id, so releasing an older (v1) batch also
+	// cleared the ledger's v2 "receipt not routed" marker and the v2 notice was lost for good.
+	const f = harness("version-scope");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-vs-a", target: "w1", assigner: "boss" }).taskId;
+		const rt = f.make("sess-vs-1");
+		try {
+			markPending(rt, a, 2);
+			deliveryOf(rt).deliverBarrierRelease(
+				{
+					owner: "boss",
+					text: `[deliver v1 from Alex] (task ${a}) (submitted for acceptance)\nA is done`,
+					collected: [{ from: "steward", taskId: a, text: "A is done", receiptVersion: 1 }],
+				},
+				a,
+			);
+			expect(f.bossMsgs.length, "the released text is still delivered").toBe(1);
+			expect(pendingMarker(f.paths, a), "v2's notice is still owed; a v1 batch may not clear it").toBe(true);
+			// The v2 receipt itself settles it once it really goes out.
+			deliveryOf(rt).deliverBarrierRelease(
+				{
+					owner: "boss",
+					text: `[deliver v2 from Alex] (task ${a}) (submitted for acceptance)\nA is done again`,
+					collected: [{ from: "steward", taskId: a, text: "A is done again", receiptVersion: 2 }],
+				},
+				a,
+			);
+			expect(f.bossMsgs.length).toBe(2);
+			expect(pendingMarker(f.paths, a), "the matching version settles it").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ④ a replay must not park a second identical copy
+it("barrier receipt: a replay for a receipt already parked in a manager's batch is neither queued twice nor clears the marker", async () => {
+	// Red/green: after a release parked the aggregate in the running manager's batch (`heldByBarrier` is false by then), the identical deliver replay
+	// was queued again, so one insert carried the text twice.
+	const f = harness("batcher-dedupe");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-bd-a", target: "w1", assigner: "m1" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-bd-b", target: "w2", assigner: "m1" }).taskId;
+		const rt = f.make("sess-bd-1");
+		try {
+			markRunning(rt, "m1");
+			barriers(rt).arm("m1", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-bd-1" });
+			expect(first.ok, first.text).toBe(true);
+			const released = rt.releaseWaitBarrier("m1", "timeout", true);
+			expect(released.delivered, JSON.stringify(released)).toBe(true);
+			expect(followUpCount(rt, "m1"), "the released text is parked in memory").toBe(1);
+			expect(pendingMarker(f.paths, a), "parked is not delivered").toBe(true);
+			const replay = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-bd-2" });
+			expect(replay.details?.replayed, "the retry is a replay").toBe(true);
+			expect(followUpCount(rt, "m1"), "the replay must not park a second copy").toBe(1);
+			expect(pendingMarker(f.paths, a), "the parked copy still owes the notice").toBe(true);
+			f.inserts.length = 0;
+			rt.flushFollowUps("m1");
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.inserts.length, `exactly one insert: ${JSON.stringify(f.inserts)}`).toBe(1);
+			expect(f.inserts[0]!.text.match(/A is done/g)?.length, "the text appears once").toBe(1);
+			expect(pendingMarker(f.paths, a), "the insert settles the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑤ a delivered handover copy settles the marker after the ack
+it("barrier receipt: a handover copy settles its marker only after the ack, so no recovery copy follows", async () => {
+	// Red/green: `deliverHandover` acknowledged (and deleted) the book item but never settled the versioned marker, so after a restart the booking copy
+	// and the recovered copy both belonged to the same task+version (2 notices for one submission).
+	const f = harness("ack-settle");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-as-a", target: "w1", assigner: "m1" }).taskId;
+		const rt = f.make("sess-as-1");
+		let rt2: StewardRuntime | undefined;
+		try {
+			markPending(rt, a, 1);
+			// A book entry whose settle was lost (crash right after the durable write) still carries its version.
+			expect(
+				queueHandoverFor(rt, "docs", {
+					kind: "receipt",
+					from: "Alex",
+					to: "m1",
+					taskId: a,
+					receiptVersion: 1,
+					text: `[deliver v1 from Alex] (task ${a}) (submitted for acceptance)\nA is done`,
+				}),
+				"the book holds the notice",
+			).toBe(true);
+			expect(pendingMarker(f.paths, a), "the book alone settles nothing").toBe(true);
+			// A real restart: only one process may replay the same book entry.
+			rt.stop();
+			rt2 = f.make("sess-as-2");
+			for (let i = 0; i < 100 && (loadHandover(f.paths)?.departments.docs?.items ?? []).length > 0; i += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			expect(f.inserts.length, `exactly one delivered copy: ${JSON.stringify(f.inserts)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the acked delivery settles the marker").toBeUndefined();
+			const rt3 = f.make("sess-as-3");
+			try {
+				expect(f.inserts.length, "a settled marker adds no recovery copy").toBe(1);
+				expect(
+				f.inserts.some((insert) => insert.text.includes("receipt recovered after an interrupted session")),
+				"no recovered copy at all",
+				).toBe(false);
+			} finally {
+				rt3.stop();
+			}
+		} finally {
+			if (rt2) rt2.stop();
+			rt.stop();
+		}
 	} finally {
 		f.dispose();
 	}

@@ -578,6 +578,9 @@ export class StewardRuntime {
 			handoverWaitBarrier: (owner, dept, options) => rt.delivery.handoverWaitBarrier(owner, dept, options),
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
 			queueHandover: (dept, item, options) => rt.roster.queueHandover(dept, item, options),
+			handoverTaskIds: () => rt.roster.handoverTaskIds(),
+			/** Orderly-stop handover writes settle the versioned receipt markers once the book really holds the item. */
+			settleReceiptMarkers: (items) => rt.delivery.settleReceiptsRouted(items),
 			noteAwaitingReply: (from, target) => rt.noteAwaitingReply(from, target),
 			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
@@ -1353,7 +1356,9 @@ export class StewardRuntime {
 		// // `resumeTasks` replays the handover ledger only when it really resumed tasks; a zero-task resume (tasks closed while paused, only talk)
 		// // does not, so a paused manager returning to idle leaves the backlogged handovers undelivered. Replay here once on a successful wrap-up.
 		// // The test must be `resumedTasks === 0`: a non-empty `resumedMemberSet` does not prove the ledger was delivered (a woken member is not a manager).
-		if (resumedTasks === 0) this.roster.replayHandovers();
+		if (resumedTasks === 0) {
+			this.roster.replayHandovers();
+		}
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
@@ -2606,7 +2611,14 @@ export class StewardRuntime {
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean } = {},
+		meta: {
+			from?: string;
+			taskId?: string;
+			department?: string;
+			generation?: number;
+			urgent?: boolean;
+			receiptVersion?: number;
+		} = {},
 	): void {
 		this.delivery.deliverReceipt(route, text, meta);
 	}
@@ -2959,7 +2971,9 @@ export class StewardRuntime {
 
 	private resumeTasksCore(interrupted?: readonly ReloadTask[]): number {
 		const resumed = this.tasks.resumeTasks(interrupted);
-		if (resumed > 0) this.roster.replayHandovers();
+		if (resumed > 0) {
+			this.roster.replayHandovers();
+		}
 		return resumed;
 	}
 

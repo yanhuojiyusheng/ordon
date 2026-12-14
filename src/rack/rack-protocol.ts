@@ -630,6 +630,40 @@ export function shouldDeferAndSealDoneReport(input: {
  * When `options.allowOneCompress` is true, permits at most one `compress` call so a Bili HTTP-proxy compression
  * nudge injected right after `deliver` resolves in 1 step instead of bouncing 4 times against a blocked tool error.
  */
+/** Post-deliver seal of a member session: after a committed deliver only the single permitted `compress` may run in the closing turn. */
+export interface ClosingTurnSeal {
+	generation?: number;
+	doneSealedTaskId?: string;
+	doneSealCompressed?: boolean;
+}
+
+/**
+ * Seal the closing turn after a committed deliver. A real member delivers over `member_rpc`, which never produces an `event.kind === "deliver"` frame
+ * for the event path below to seal on, so both paths must converge on this one state; otherwise the member may keep calling tools after submitting
+ * and the single permitted post-deliver `compress` goes untracked. Returns false when the seal belongs to another generation.
+ */
+export function sealClosingTurn(seal: ClosingTurnSeal, generation: number, taskId: string): boolean {
+	if (seal.generation !== undefined && seal.generation !== generation) return false;
+	seal.doneSealedTaskId = taskId;
+	seal.doneSealCompressed = false;
+	return true;
+}
+
+/**
+ * Seal the closing turn for an RPC `deliver` — the one path that never raises an `event.kind === "deliver"` frame.
+ * It must carry the same sole-task condition as the event path: a member holding a queued task delivers the first one, and an unconditional seal would
+ * hard-block every later tool call of the second task (its `read`/`deliver`/`report` all refused) until the turn ends.
+ */
+export function sealDeliveredTurn(
+	seal: ClosingTurnSeal,
+	generation: number,
+	taskId: string,
+	input: { busy: boolean; openTasks: ReadonlyArray<{ taskId?: string; state?: string }> },
+): boolean {
+	if (!shouldDeferAndSealDoneReport({ busy: input.busy, escalate: false, taskId, openTasks: input.openTasks })) return false;
+	return sealClosingTurn(seal, generation, taskId);
+}
+
 export function checkPostDoneToolCall(
 	sealedTaskId: string | undefined,
 	record: { toolName?: string },

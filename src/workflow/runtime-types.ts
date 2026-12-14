@@ -471,6 +471,10 @@ export interface RuntimeHost {
 	deliverHandover(department: string): Promise<number>;
 	/** `true` = the item really landed in the durable handover book; a durable marker may only be settled then. */
 	queueHandover(department: string | undefined, item: Omit<HandoverItem, "id" | "at">, options?: { silent?: boolean }): boolean;
+	/** Settle the versioned "receipt not routed" markers of items that really landed in a durable sink (the handover book written during an orderly stop). */
+	settleReceiptMarkers?(items: readonly QueuedFollowUp[]): void;
+	/** Task ids currently waiting in the durable handover book; their own delivery settles the markers, so startup recovery skips them. */
+	handoverTaskIds(): ReadonlySet<string>;
 	/** /** Record that `from` sent `target` a conversation/blocking report that awaits a reply, and clear `target`'s expectation of waiting on `from`. */
 	noteAwaitingReply(from: string, target: string): void;
 	/** /** Mark that a `talk` delivery to `target` is in flight, so the IPC window is not misjudged as an isolated idle wait. */
