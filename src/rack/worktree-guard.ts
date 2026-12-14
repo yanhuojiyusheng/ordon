@@ -47,11 +47,20 @@ export const READONLY_TASK_BASH_BLOCK_REASON =
 	"This task is a read-only analysis ticket (readOnly: true); shell commands that write or modify repository files are blocked." +
 	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `.pi/steward/tmp/`; if repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
+export const WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON =
+	"Inside an isolated worktree, mutating shell/git commands must not target the main repository root or another worktree (including department worktrees under `.pi/steward/.../departments/*/worktree`). " +
+	"Only read-only inspection (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) is allowed across worktrees; make all changes inside your own current worktree and let your superior merge via the `worktree` tool.";
+
+export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
+	"This isolated task worktree is frozen while your delivery is in `pending_review` awaiting acceptance: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked so reviewers see an immutable tree. " +
+	"Read-only inspection remains allowed; wait for `finish_task` or `rework_task` (which automatically unfreezes the worktree).";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
 const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
 const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;
+const STEWARD_TASK_WORKTREE_ID_RE = /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:members\/[^/]+\/)?worktrees\/([^/]+)$/;
 const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
 const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
 
@@ -106,6 +115,15 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
 	if (byPath?.[1]) return byPath[1];
 	return undefined;
+}
+
+/** Extract the owning taskId when `cwd` is an isolated task worktree (`members/<dir>/worktrees/<taskId>` or legacy `worktrees/<taskId>`); returns `undefined` for department worktrees and the main repo. */
+export function worktreeTaskIdFromCwd(cwd: string): string | undefined {
+	const trimmed = cwd.trim();
+	if (!trimmed) return undefined;
+	const norm = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+	const match = STEWARD_TASK_WORKTREE_ID_RE.exec(norm);
+	return match?.[1]?.trim() || undefined;
 }
 
 /** Whether a directory is an isolated git worktree (holding the worktree lock, sitting under the steward worktrees directory, or a `.git` file pointer that is not the project root's). */
@@ -896,98 +914,101 @@ function inspectShellCommand(
 		env: Map<string, string> | undefined,
 		cwd: string | undefined,
 		raw?: readonly ShellWord[],
+		segment?: string,
 	) => boolean,
 	baseCwd?: string,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
 	let cwd = baseCwd;
-	for (const rawWords of segments.flatMap(tokenizeSegment)) {
-		const words = splitRedirectGlue(rawWords);
-		const tokens = words.map((word) => word.text);
-		if (tokens.length === 0) continue;
-		// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
-		if (xargsStdinUnknown(tokens)) return true;
-		// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
-		// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
-		const headIdx = commandHeadIndex(tokens, true);
-		if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
-			const splitPayload = envSplitStringPayload(tokens, headIdx);
-			if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, cwd)) return true;
-		}
-		const unwrapped = unwrapCommandTokens(tokens);
-		if (!unwrapped) continue;
-		const { cmd, rest } = unwrapped;
-		// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
-		const raw = words.slice(words.length - rest.length);
+	for (const segment of segments) {
+		for (const rawWords of tokenizeSegment(segment)) {
+			const words = splitRedirectGlue(rawWords);
+			const tokens = words.map((word) => word.text);
+			if (tokens.length === 0) continue;
+			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
+			if (xargsStdinUnknown(tokens)) return true;
+			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
+			// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
+			const headIdx = commandHeadIndex(tokens, true);
+			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
+				const splitPayload = envSplitStringPayload(tokens, headIdx);
+				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, cwd)) return true;
+			}
+			const unwrapped = unwrapCommandTokens(tokens);
+			if (!unwrapped) continue;
+			const { cmd, rest } = unwrapped;
+			// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
+			const raw = words.slice(words.length - rest.length);
 
-		// A leading `cd <dir>` moves the rest of the command: alias lookup has to follow it (`cd B && git q`).
-		if (cmd === "cd" || cmd === "pushd") {
-			const target = rest.find((arg) => arg && !arg.startsWith("-"));
-			cwd =
-				target === undefined || /[$`*?]/.test(target) || target === "~" || target.startsWith("~")
-					? CWD_UNKNOWN
-					: resolve(cwd ?? process.cwd(), target);
-			continue;
+			// A leading `cd <dir>` moves the rest of the command: alias lookup has to follow it (`cd B && git q`).
+			if (cmd === "cd" || cmd === "pushd") {
+				const target = rest.find((arg) => arg && !arg.startsWith("-"));
+				cwd =
+					target === undefined || /[$`*?]/.test(target) || target === "~" || target.startsWith("~")
+						? CWD_UNKNOWN
+						: resolve(cwd ?? process.cwd(), target);
+				continue;
+			}
+			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
+			if (SHELL_BINARIES.has(cmd) && depth < 4) {
+				let sawCommandFlag = false;
+				for (let i = 0; i < rest.length - 1; i++) {
+					const flag = rest[i]!;
+					// `-c` and combined short options (`bash -cl 'git stash'`, `sh -lc '…'`): the payload follows the flag cluster.
+					if (SHELL_COMMAND_FLAG.test(flag) || flag.toLowerCase() === "-command") {
+						sawCommandFlag = true;
+						const payload = rest[i + 1]!;
+						// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
+						// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
+						const payloadWord = raw?.[i + 1];
+						if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
+						if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
+					}
+				}
+				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
+				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
+				// device (`bash /dev/stdin <<< …`, `sh /dev/fd/0`) is the same as no operand at all.
+				let scriptOperand = false;
+				let redirectTarget = false;
+				let stdinSource = false;
+				for (let i = 0; i < rest.length; i++) {
+					const word = rest[i]!;
+					if (!word) continue;
+					if (redirectTarget) {
+						redirectTarget = false;
+						continue;
+					}
+					if (STDIN_SCRIPT_PATHS.test(word)) {
+						stdinSource = true;
+						continue;
+					}
+					if (/^\d*[<>]/.test(word)) {
+						// `bash < f` / `bash < <(…)`: the redirect target is a stream, not a script operand.
+						stdinSource = true;
+						redirectTarget = /^\d*[<>]+$/.test(word);
+						continue;
+					}
+					// Value-taking shell options (`bash -O extglob < f`, `bash --rcfile r < f`): the value is not a script operand.
+					const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+					if (SHELL_OPTS_WITH_VALUE.has(optionName)) {
+						if (!word.includes("=")) i++;
+						continue;
+					}
+					if (/^[-]/.test(word) || /\s/.test(word)) continue;
+					scriptOperand = true;
+				}
+				// `bash -s` / `printf 'git stash' | sh` / `bash < f` / `bash /dev/stdin`: stdin carries the payload, which is exactly
+				// the text the guard cannot read. A bare `bash` (no pipe, no redirect, no `-s`, no stdin device) inherits the caller's
+				// terminal instead, so it stays readable as "no payload handed over".
+				const pipedIn = /[|<>]/.test(command);
+				if (!sawCommandFlag && !scriptOperand && (stdinSource || pipedIn || rest.includes("-s") || rest.includes("--stdin"))) {
+					return true;
+				}
+				continue;
+			}
+			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment)) return true;
 		}
-		// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
-		if (SHELL_BINARIES.has(cmd) && depth < 4) {
-			let sawCommandFlag = false;
-			for (let i = 0; i < rest.length - 1; i++) {
-				const flag = rest[i]!;
-				// `-c` and combined short options (`bash -cl 'git stash'`, `sh -lc '…'`): the payload follows the flag cluster.
-				if (SHELL_COMMAND_FLAG.test(flag) || flag.toLowerCase() === "-command") {
-					sawCommandFlag = true;
-					const payload = rest[i + 1]!;
-					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
-					// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
-					const payloadWord = raw?.[i + 1];
-					if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
-					if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
-				}
-			}
-			// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
-			// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
-			// device (`bash /dev/stdin <<< …`, `sh /dev/fd/0`) is the same as no operand at all.
-			let scriptOperand = false;
-			let redirectTarget = false;
-			let stdinSource = false;
-			for (let i = 0; i < rest.length; i++) {
-				const word = rest[i]!;
-				if (!word) continue;
-				if (redirectTarget) {
-					redirectTarget = false;
-					continue;
-				}
-				if (STDIN_SCRIPT_PATHS.test(word)) {
-					stdinSource = true;
-					continue;
-				}
-				if (/^\d*[<>]/.test(word)) {
-					// `bash < f` / `bash < <(…)`: the redirect target is a stream, not a script operand.
-					stdinSource = true;
-					redirectTarget = /^\d*[<>]+$/.test(word);
-					continue;
-				}
-				// Value-taking shell options (`bash -O extglob < f`, `bash --rcfile r < f`): the value is not a script operand.
-				const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-				if (SHELL_OPTS_WITH_VALUE.has(optionName)) {
-					if (!word.includes("=")) i++;
-					continue;
-				}
-				if (/^[-]/.test(word) || /\s/.test(word)) continue;
-				scriptOperand = true;
-			}
-			// `bash -s` / `printf 'git stash' | sh` / `bash < f` / `bash /dev/stdin`: stdin carries the payload, which is exactly
-			// the text the guard cannot read. A bare `bash` (no pipe, no redirect, no `-s`, no stdin device) inherits the caller's
-			// terminal instead, so it stays readable as "no payload handed over".
-			const pipedIn = /[|<>]/.test(command);
-			if (!sawCommandFlag && !scriptOperand && (stdinSource || pipedIn || rest.includes("-s") || rest.includes("--stdin"))) {
-				return true;
-			}
-			continue;
-		}
-		if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw)) return true;
 	}
 	for (const sub of substitutions) {
 		if (inspectShellCommand(sub, depth + 1, matcher, cwd)) return true;
@@ -1861,6 +1882,396 @@ export function containsWorktreeDepInstallCommand(command: string, depth = 0): b
 	});
 }
 
+const CROSS_WT_GIT_READONLY_SUBCOMMANDS = new Set([
+	"status", "log", "show", "diff", "diff-tree", "diff-files", "diff-index",
+	"rev-parse", "rev-list", "merge-base", "describe", "ls-files", "ls-tree",
+	"cat-file", "blame", "grep", "shortlog", "cherry", "for-each-ref",
+	"name-rev", "show-ref", "check-ignore", "count-objects", "var",
+	"version", "help", "range-diff", "whatchanged",
+]);
+const CROSS_WT_GIT_BRANCH_MUTATE_RE = /^-(?:[dDmMcCf]|-[a-z-]*?(?:delete|move|copy|force|set-upstream|unset-upstream|edit-description))/;
+const CROSS_WT_GIT_BRANCH_READ_RE = /^-(?:[larv]|vv|-list|-all|-remotes|-verbose|-show-current|-contains|-no-contains|-merged|-no-merged|-format|-sort)/;
+const CROSS_WT_GIT_TAG_MUTATE_RE = /^-(?:[dasfmF]|-delete|-annotate|-sign|-force|-message|-file)/;
+const CROSS_WT_GIT_TAG_READ_RE = /^-(?:l|-list|-contains|-no-contains|-merged|-no-merged|-points-at|-sort|-format|n)/;
+const CROSS_WT_GIT_CONFIG_READ_SET = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
+const CROSS_WT_GIT_CONFIG_MUTATE_RE = /^--(?:add|unset|unset-all|replace-all|rename-section|remove-section|edit|fixed-value)(?:=|$)/;
+
+const CROSS_WT_FOREIGN_CWD_SAFE_HEADS = new Set([
+	"cat", "head", "tail", "wc", "rg", "grep", "ag", "fd", "diff", "comm", "cmp",
+	"ls", "stat", "du", "df", "sort", "jq", "pwd", "file", "which", "type", "tree",
+	"cut", "tr", "rev", "xxd", "od", "nl", "basename", "dirname", "realpath",
+	"readlink", "column", "date", "echo", "printf", "test", "[", "true", "false",
+	"more", "less", "md5sum", "sha1sum", "sha256sum",
+]);
+
+const CROSS_WT_INPLACE_MUTATORS = new Set(["rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee"]);
+const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
+const CROSS_WT_TARGET_DIR_OPTS = new Set(["-t", "--target-directory"]);
+
+function isForeignRepoPath(rawPath: string | undefined, currentCwd: string, baseCwd: string, repoRoot?: string): boolean {
+	if (!rawPath || rawPath === CWD_UNKNOWN) return false;
+	const trimmed = rawPath.trim();
+	if (!trimmed || trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed)) return false;
+	const resolved = isAbsolute(trimmed) ? trimmed : resolve(currentCwd, trimmed);
+	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot);
+}
+
+function isReadOnlyGitAction(sub: string | undefined, args: string[]): boolean {
+	if (!sub) return true;
+	const lower = sub.toLowerCase();
+	if (CROSS_WT_GIT_READONLY_SUBCOMMANDS.has(lower)) return true;
+	if (lower === "worktree") {
+		const action = args.find((a) => a && !a.startsWith("-"));
+		return action === "list";
+	}
+	if (lower === "reflog") {
+		const action = args.find((a) => a && !a.startsWith("-"));
+		return !action || action === "show";
+	}
+	if (lower === "remote") {
+		const action = args.find((a) => a && !a.startsWith("-"));
+		return !action || action === "show" || action === "get-url";
+	}
+	if (lower === "symbolic-ref") {
+		let positionals = 0;
+		for (const arg of args) {
+			if (arg === "-d" || arg === "--delete") return false;
+			if (!arg.startsWith("-")) positionals += 1;
+		}
+		return positionals <= 1;
+	}
+	if (lower === "branch") {
+		let hasReadFlag = false;
+		let positionals = 0;
+		for (const arg of args) {
+			if (arg === "--") break;
+			if (arg.startsWith("-")) {
+				if (CROSS_WT_GIT_BRANCH_MUTATE_RE.test(arg)) return false;
+				if (CROSS_WT_GIT_BRANCH_READ_RE.test(arg)) hasReadFlag = true;
+			} else {
+				positionals += 1;
+			}
+		}
+		return positionals === 0 || hasReadFlag;
+	}
+	if (lower === "tag") {
+		let hasReadFlag = false;
+		let positionals = 0;
+		for (const arg of args) {
+			if (arg === "--") break;
+			if (arg.startsWith("-")) {
+				if (CROSS_WT_GIT_TAG_MUTATE_RE.test(arg)) return false;
+				if (CROSS_WT_GIT_TAG_READ_RE.test(arg)) hasReadFlag = true;
+			} else {
+				positionals += 1;
+			}
+		}
+		return positionals === 0 || hasReadFlag;
+	}
+	if (lower === "config") {
+		let hasReadAction = false;
+		for (const arg of args) {
+			if (arg === "--") break;
+			if (CROSS_WT_GIT_CONFIG_MUTATE_RE.test(arg)) return false;
+			if (CROSS_WT_GIT_CONFIG_READ_SET.has(arg)) hasReadAction = true;
+		}
+		return hasReadAction;
+	}
+	return false;
+}
+
+function tokensMutateForeignGit(
+	cmd: string,
+	rest: string[],
+	env: Map<string, string> | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot?: string,
+): boolean {
+	if (cmd !== "git" && cmd !== "git.exe") return false;
+	let gitCwd = currentCwd;
+	const targetDirs: string[] = [];
+	const envWorkTree = env?.get("GIT_WORK_TREE");
+	if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(currentCwd, envWorkTree));
+	const envGitDir = env?.get("GIT_DIR");
+	if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(currentCwd, envGitDir));
+
+	let subIdx = rest.length;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (arg === "--") {
+			subIdx = i + 1;
+			break;
+		}
+		if (!arg.startsWith("-")) {
+			subIdx = i;
+			break;
+		}
+		if (arg === "-C" && i + 1 < rest.length) {
+			const nextDir = rest[i + 1]!;
+			gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+			i += 1;
+			continue;
+		}
+		if (arg.startsWith("-C") && arg.length > 2) {
+			const nextDir = arg.slice(2);
+			gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+			continue;
+		}
+		if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
+			const nextDir = rest[i + 1]!;
+			targetDirs.push(isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+			i += 1;
+			continue;
+		}
+		if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
+			const nextDir = arg.slice(arg.indexOf("=") + 1);
+			targetDirs.push(isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+			continue;
+		}
+		if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) {
+			i += 1;
+		}
+	}
+	targetDirs.push(gitCwd);
+	const sub = rest[subIdx];
+	const subArgs = rest.slice(subIdx + 1);
+	// Inside an isolated worktree, `git worktree <add|remove|move|prune|lock|unlock|repair>` mutates repo-wide worktree state across siblings even without `-C`.
+	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs)) return true;
+	const targetsForeign = targetDirs.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot));
+	if (!targetsForeign) return false;
+	return !isReadOnlyGitAction(sub, subArgs);
+}
+
+/** Extract unquoted shell output-redirection targets (`>`, `>>`, `>|`) from a raw command segment without false-positiving on quoted `>` characters. */
+function extractUnquotedOutputRedirectTargets(segment: string): string[] {
+	const targets: string[] = [];
+	let quote = 0; // 0 = outside, 1 = single quote, 2 = double quote
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i]!;
+		const next = segment[i + 1];
+		if (quote === 1) {
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === "\\" && next !== undefined) {
+				i += 1;
+				continue;
+			}
+			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			continue;
+		}
+		if (ch !== ">") continue;
+		// Skip process substitution `>(...)`.
+		if (next === "(") continue;
+		// Advance past `>>` or `>|`.
+		if (next === ">" || next === "|") i += 1;
+		let j = i + 1;
+		while (j < segment.length && /\s/.test(segment[j]!)) j += 1;
+		// Ignore fd duplication (`2>&1`, `>&2`, `>&-`).
+		if (segment[j] === "&") {
+			i = j;
+			continue;
+		}
+		let word = "";
+		let wQuote = 0;
+		while (j < segment.length) {
+			const c = segment[j]!;
+			const cn = segment[j + 1];
+			if (wQuote === 1) {
+				if (c === "'") wQuote = 0;
+				else word += c;
+				j += 1;
+				continue;
+			}
+			if (wQuote === 2) {
+				if (c === "\\" && cn !== undefined) {
+					word += cn;
+					j += 2;
+					continue;
+				}
+				if (c === '"') wQuote = 0;
+				else word += c;
+				j += 1;
+				continue;
+			}
+			if (c === "\\" && cn !== undefined) {
+				word += cn;
+				j += 2;
+				continue;
+			}
+			if (c === "'") {
+				wQuote = 1;
+				j += 1;
+				continue;
+			}
+			if (c === '"') {
+				wQuote = 2;
+				j += 1;
+				continue;
+			}
+			if (/[\s;&|<>()]/.test(c)) break;
+			word += c;
+			j += 1;
+		}
+		if (word) targets.push(word);
+		i = j - 1;
+	}
+	return targets;
+}
+
+function tokensMutateForeignFiles(
+	cmd: string,
+	rest: string[],
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot?: string,
+	segment?: string,
+): boolean {
+	if (segment) {
+		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
+			if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot)) return true;
+		}
+	}
+	if (CROSS_WT_INPLACE_MUTATORS.has(cmd)) {
+		let endOpts = false;
+		for (const arg of rest) {
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-")) continue;
+			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot)) return true;
+		}
+		return false;
+	}
+	if (cmd === "mv") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				i += 1;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("--target-directory=")) {
+				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-")) continue;
+			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot)) return true;
+		}
+		return false;
+	}
+	if (CROSS_WT_COPY_MUTATORS.has(cmd)) {
+		let endOpts = false;
+		const operands: string[] = [];
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				i += 1;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("--target-directory=")) {
+				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-")) continue;
+			operands.push(arg);
+		}
+		const dest = operands.at(-1);
+		return Boolean(dest && isForeignRepoPath(dest, currentCwd, baseCwd, repoRoot));
+	}
+	if (cmd === "sed" || cmd === "perl") {
+		let inPlace = false;
+		const operands: string[] = [];
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (arg === "-i" || arg.startsWith("-i") || arg === "--in-place" || arg.startsWith("--in-place=")) {
+				inPlace = true;
+				continue;
+			}
+			if ((arg === "-e" || arg === "-f") && i + 1 < rest.length) {
+				i += 1;
+				continue;
+			}
+			if (arg.startsWith("-")) continue;
+			operands.push(arg);
+		}
+		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot));
+	}
+	if (cmd === "patch") {
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if ((arg === "-d" || arg === "--directory") && i + 1 < rest.length) {
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				i += 1;
+			} else if (arg.startsWith("--directory=")) {
+				if (isForeignRepoPath(arg.slice("--directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
+	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
+	if (cmd === "sed") return !rest.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place="));
+	if (cmd === "find") return !rest.some((a) => a === "-delete" || a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
+	return false;
+}
+
+/**
+ * Check whether a shell command executed from inside an isolated worktree attempts a mutating git or filesystem operation
+ * against the main repository root or another worktree (e.g. `departments/<dept>/worktree` or a sibling member worktree).
+ * Read-only inspection across worktrees (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) remains allowed.
+ */
+export function containsCrossWorktreeWriteCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+): boolean {
+	if (!command || depth > 4) return false;
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, env, cwd, _raw, segment) => {
+			const effectiveCwd = cwd ?? baseCwd;
+			if (tokensMutateForeignGit(cmd, rest, env, effectiveCwd, baseCwd, repoRoot)) return true;
+			if (tokensMutateForeignFiles(cmd, rest, effectiveCwd, baseCwd, repoRoot, segment)) return true;
+			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot)) {
+				if (cmd !== "git" && cmd !== "git.exe" && !isForeignCwdReadOnlyCmd(cmd, rest)) return true;
+			}
+			return false;
+		},
+		baseCwd,
+	);
+}
+
 /** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
 export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
 	if (!command || depth > 4) return false;
@@ -2000,7 +2411,7 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -2019,6 +2430,33 @@ export function checkWorktreeToolCall(
 			}
 			return undefined;
 		}
+		if (options.deliveredFrozen) {
+			const allowReadOnlyTmp = Boolean(rawPath) && isReadOnlyTaskAllowedWritePath(rawPath!, cwd, options.repoRoot);
+			let allowExternalScratch = false;
+			if (!allowReadOnlyTmp && rawPath && isSafeScratchDest(rawPath)) {
+				const normalizedRaw = rawPath.trim().replace(/\\/g, "/");
+				if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) {
+					allowExternalScratch = true;
+				} else {
+					const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+						.replace(/\\/g, "/")
+						.replace(/\/+$/, "");
+					const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+					const roots = [resolveWorktreeMainRoot(cwd), options.repoRoot ? canonicalExistingPath(options.repoRoot.trim()) : undefined]
+						.filter((root): root is string => Boolean(root && root.trim()))
+						.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
+					const insideRepoOrWorktree =
+						abs === normCwd ||
+						abs.startsWith(`${normCwd}/`) ||
+						roots.some((root) => abs === root || abs.startsWith(`${root}/`));
+					allowExternalScratch = !insideRepoOrWorktree;
+				}
+			}
+			if (!allowReadOnlyTmp && !allowExternalScratch) {
+				return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
+			}
+			return undefined;
+		}
 		if (rawPath && isWorktreeNodeModulesWritePath(rawPath, cwd, isolated)) {
 			return { block: true, reason: WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON };
 		}
@@ -2033,6 +2471,9 @@ export function checkWorktreeToolCall(
 	if (record.toolName !== "bash" && record.toolName !== "powershell") return undefined;
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
+	if (options.deliveredFrozen && !isReadOnlyCommand(command)) {
+		return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
+	}
 	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {
 		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
 	}
@@ -2040,6 +2481,9 @@ export function checkWorktreeToolCall(
 	if (!targetsWorktree) return undefined;
 	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
 	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
+	if (isolated && containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot)) {
+		return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
+	}
 	return undefined;
 }
 

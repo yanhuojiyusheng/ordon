@@ -1,0 +1,209 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	checkWorktreeToolCall,
+	containsCrossWorktreeWriteCommand,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
+	worktreeTaskIdFromCwd,
+} from "../../src/rack/worktree-guard.ts";
+
+const cleanupDirs: string[] = [];
+
+afterEach(() => {
+	while (cleanupDirs.length > 0) {
+		const dir = cleanupDirs.pop()!;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function createWorktreeFixture() {
+	const root = mkdtempSync(join(tmpdir(), "steward-wt-guard-"));
+	cleanupDirs.push(root);
+	const repo = join(root, "repo");
+	mkdirSync(repo, { recursive: true });
+	execFileSync("git", ["init", "-b", "master"], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "pipe" });
+	writeFileSync(join(repo, "README.md"), "base\n", "utf8");
+	execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
+
+	const stewardBase = join(repo, ".pi", "steward", "teams", "default");
+	const ownWt = join(stewardBase, "members", "w1", "worktrees", "t-own");
+	const siblingWt = join(stewardBase, "members", "w2", "worktrees", "t-sib");
+	const deptWt = join(stewardBase, "departments", "dept-u-abc123", "worktree");
+	mkdirSync(join(stewardBase, "members", "w1", "worktrees"), { recursive: true });
+	mkdirSync(join(stewardBase, "members", "w2", "worktrees"), { recursive: true });
+	mkdirSync(join(stewardBase, "departments", "dept-u-abc123"), { recursive: true });
+	execFileSync("git", ["worktree", "add", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["worktree", "add", "-b", "steward/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["worktree", "add", "-b", "steward/dept-u-abc123", deptWt], { cwd: repo, stdio: "pipe" });
+
+	return { root, repo, ownWt, siblingWt, deptWt };
+}
+
+describe("worktree-guard: cross-worktree bash mutation protection", () => {
+	it("blocks mutating git and file commands aimed at department worktrees, sibling worktrees, or main repo", () => {
+		const { repo, ownWt, siblingWt, deptWt } = createWorktreeFixture();
+		const blockedCommands = [
+			`git -C "${deptWt}" merge --no-ff HEAD`,
+			`git -C "${deptWt}" reset --hard HEAD~1`,
+			`cd "${deptWt}" && git reset --hard HEAD`,
+			`cd "${deptWt}" && git checkout -- README.md`,
+			`cd "${deptWt}" && rm -f README.md`,
+			`git --work-tree="${deptWt}" checkout -- README.md`,
+			`GIT_WORK_TREE="${deptWt}" git reset --hard`,
+			`git -C "${repo}" commit --allow-empty -m hijack`,
+			`git -C "${siblingWt}" reset --hard HEAD`,
+			`git worktree remove "${deptWt}"`,
+			`git worktree prune`,
+			`rm -f "${deptWt}/README.md"`,
+			`cp README.md "${repo}/README.md"`,
+			`mv README.md "${siblingWt}/README.md"`,
+			`sed -i 's/base/hack/' "${deptWt}/README.md"`,
+			`patch -d "${deptWt}" -p1`,
+			`echo hack > "${deptWt}/README.md"`,
+			`echo hack>"${repo}/README.md"`,
+			`cd "${deptWt}" && echo hack > stray.txt`,
+		];
+		for (const command of blockedCommands) {
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected cross-worktree command to be flagged: ${command}`,
+			).toBe(true);
+			const res = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			);
+			expect(res, `expected checkWorktreeToolCall to block: ${command}`).toEqual({
+				block: true,
+				reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+			});
+		}
+	});
+
+	it("allows read-only cross-worktree inspection, own-worktree edits, and scratch paths", () => {
+		const { root, repo, ownWt, deptWt } = createWorktreeFixture();
+		const outsideScratch = join(root, "scratch-out.txt");
+		const allowedCommands = [
+			`git -C "${deptWt}" status`,
+			`git -C "${deptWt}" log -n 5 --oneline`,
+			`git -C "${deptWt}" diff HEAD~1`,
+			`git -C "${deptWt}" show HEAD`,
+			`git -C "${deptWt}" branch --list`,
+			`git -C "${deptWt}" rev-parse HEAD`,
+			`git worktree list`,
+			`cd "${deptWt}" && git status`,
+			`cd "${deptWt}" && rg base README.md`,
+			`cat "${deptWt}/README.md"`,
+			`rg '>' "${repo}/README.md"`,
+			`git merge --no-ff steward/t-sib`,
+			`git reset --hard HEAD`,
+			`git commit --allow-empty -m local-ok`,
+			`echo ok > ./local.txt`,
+			`sed -i 's/base/local/' README.md`,
+			`echo note > "${repo}/.pi/steward/tmp/note.md"`,
+			`echo scratch > "${outsideScratch}"`,
+		];
+		for (const command of allowedCommands) {
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected command to be allowed: ${command}`,
+			).toBe(false);
+			const res = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			);
+			expect(res, `expected checkWorktreeToolCall to pass: ${command}`).toBeUndefined();
+		}
+	});
+});
+
+describe("worktree-guard: post-deliver task worktree freeze", () => {
+	it("extracts taskId only for isolated task worktrees (never department worktrees or main repo)", () => {
+		const { repo, ownWt, deptWt } = createWorktreeFixture();
+		expect(worktreeTaskIdFromCwd(ownWt)).toBe("t-own");
+		expect(worktreeTaskIdFromCwd(join(repo, ".pi", "steward", "worktrees", "t-legacy"))).toBe("t-legacy");
+		expect(worktreeTaskIdFromCwd(deptWt)).toBeUndefined();
+		expect(worktreeTaskIdFromCwd(repo)).toBeUndefined();
+	});
+
+	it("blocks writes and mutating shell commands while deliveredFrozen is true, and restores writes once unfrozen", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+
+		// Frozen: write/edit inside own worktree and mutating git/shell commands are blocked.
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "write", input: { path: "README.md" } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+			),
+		).toEqual({ block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON });
+
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "edit", input: { path: join(ownWt, "README.md") } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+			),
+		).toEqual({ block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON });
+
+		for (const command of [
+			"git merge d882bdd1",
+			"git reset --hard HEAD~1",
+			"git commit --allow-empty -m post-deliver",
+			"git checkout -b extra",
+			"echo stray > README.md",
+		]) {
+			expect(
+				checkWorktreeToolCall(
+					{ toolName: "bash", input: { command } },
+					ownWt,
+					{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+				),
+				`expected frozen bash command to be blocked: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON });
+		}
+
+		// Frozen: read-only inspection and `.pi/steward/tmp/` scratch notes stay allowed.
+		for (const command of ["git status", "git diff", "git log -n 3", "cat README.md", "rg base"]) {
+			expect(
+				checkWorktreeToolCall(
+					{ toolName: "bash", input: { command } },
+					ownWt,
+					{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+				),
+				`expected frozen read-only command to pass: ${command}`,
+			).toBeUndefined();
+		}
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "write", input: { path: join(repo, ".pi", "steward", "tmp", "review-note.md") } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+			),
+		).toBeUndefined();
+
+		// Unfrozen (after rework_task flips the task back to active): writes and git mutations work again.
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "write", input: { path: "README.md" } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: false },
+			),
+		).toBeUndefined();
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: "git commit --allow-empty -m rework" } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: false },
+			),
+		).toBeUndefined();
+	});
+});

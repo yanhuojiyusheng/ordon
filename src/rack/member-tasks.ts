@@ -30,6 +30,7 @@ export interface DiskTaskRecord {
 	taskFile?: string;
 	worktreeBranch?: string;
 	reportPath?: string;
+	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
 	deliverablePath?: string;

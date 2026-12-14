@@ -208,6 +208,7 @@ import {
 	isIsolatedWorktreeDir,
 	managerNeedsReadOnlyBash,
 	rewriteWorktreeBashEnv,
+	worktreeTaskIdFromCwd,
 } from "./worktree-guard.ts";
 
 /** An explicit tool set wins (minus bili tools when bili is disabled); other sessions allow tools by the codemode switch and the Bili extension. */
@@ -386,6 +387,8 @@ function clearTracesOf(name: string): void {
 const memberContexts = new Map<string, FreshBlock | null>();
 /** Whether the member's current task is a read-only analysis task (`create_task({ readOnly: true })`, toggled live without rebuilding the session). */
 const memberReadOnlyTasks = new Map<string, boolean>();
+/** Task id whose isolated task worktree has just been delivered and must stay frozen while awaiting review (auto-cleared once `tasks.json` flips back to `active`/`queued` on rework). */
+const memberDeliveredFrozenTasks = new Map<string, string>();
 // The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
 const memberLive = new LiveContext({ maxTrackedSessions: 128 });
 let closingSessions: Promise<void> | undefined;
@@ -624,6 +627,29 @@ function createReadOnlySandboxExtension(name: string, cwd: string, enabled: bool
  * - inject `pnpm_config_verify_deps_before_run=false` for isolation worktrees (or commands explicitly entering the worktree directory),
  *   so pnpm 12+ does not trigger an implicit install before scripts such as `pnpm check`/`pnpm unit`.
  */
+function isTaskWorktreeDeliveredFrozen(
+	name: string,
+	taskWorktreeId: string | undefined,
+	listOwnOpenTasks: () => Array<{ taskId: string; state?: string; reportedDone?: boolean }>,
+): boolean {
+	if (!taskWorktreeId) return false;
+	try {
+		const row = listOwnOpenTasks().find((item) => item.taskId === taskWorktreeId);
+		if (row) {
+			if (row.state === "pending_review" || (row.reportedDone === true && row.state !== "active" && row.state !== "queued")) {
+				return true;
+			}
+			if (memberDeliveredFrozenTasks.get(name) === taskWorktreeId) {
+				memberDeliveredFrozenTasks.delete(name);
+			}
+			return false;
+		}
+	} catch {
+		// Fall back to the in-memory delivered latch if the disk ledger is temporarily unreadable.
+	}
+	return memberDeliveredFrozenTasks.get(name) === taskWorktreeId;
+}
+
 function createWorktreeGuardExtension(
 	name: string,
 	cwd: string,
@@ -631,18 +657,21 @@ function createWorktreeGuardExtension(
 	role: string,
 	projectRoot: string | undefined,
 	enableReadonlySandbox: boolean,
+	listOwnOpenTasks: () => Array<{ taskId: string; state?: string; reportedDone?: boolean }>,
 ) {
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
+		const taskWorktreeId = isolated ? worktreeTaskIdFromCwd(cwd) : undefined;
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
 			const readOnlyTask = memberReadOnlyTasks.get(name) === true;
+			const deliveredFrozen = isTaskWorktreeDeliveredFrozen(name, taskWorktreeId, listOwnOpenTasks);
 			const blocked = checkWorktreeToolCall(
 				record,
 				cwd,
 				isolated
-					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask }
-					: { role, repoRoot: projectRoot, readOnlyTask },
+					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen }
+					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen },
 			);
 			if (blocked) return blocked;
 			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
@@ -1435,10 +1464,42 @@ async function openMemberSession(
 	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
+	const spawnedTaskWorktreeId = worktreeTaskIdFromCwd(cwd);
+	if (!spawnedTaskWorktreeId || memberDeliveredFrozenTasks.get(name) !== spawnedTaskWorktreeId) {
+		memberDeliveredFrozenTasks.delete(name);
+	}
+	const listOwnOpenTasks = () => {
+		// Both `plan` task binding, `deliver` auto-binding, and the post-delivery worktree freeze guard rely on this list:
+		// an unreadable ledger must not silently return an empty table, but throw a recognizable error instead, preventing
+		// "bound to the wrong task" or "thought there was nothing to do".
+		const disk = readDiskTaskLedger(stewardRoot);
+		if (!disk.ok) {
+			throw new Error(
+				`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
+			);
+		}
+		return disk.tasks.flatMap((r) =>
+			// Generation isolation: a rehired name is a different person, so the predecessor's still-open rows (e.g. a `pending_review`
+			// deliverable) must not resurface in the newcomer's binding list. Rows without a generation stay visible to everyone.
+			r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation)
+				? [
+						{
+							taskId: r.taskId,
+							...(r.state ? { state: r.state } : {}),
+							...(r.reportedDone === true ? { reportedDone: true } : {}),
+							...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
+							...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
+								? { deliverableVersion: r.deliverableVersion }
+								: {}),
+						},
+					]
+				: [],
+		);
+	};
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot, role),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox),
+		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks),
 		...(enableReadonlySandbox && needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot)
 			? [createReadOnlySandboxExtension(name, cwd, true, projectRoot)]
 			: []),
@@ -1494,32 +1555,6 @@ async function openMemberSession(
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";
 	const parentDepartment = typeof cmd.parentDepartment === "string" ? cmd.parentDepartment : "";
-	const listOwnOpenTasks = () => {
-		// Both `plan` task binding and `report(done)` auto-binding rely on this list: an unreadable ledger must not silently return an empty table,
-		// but throw a recognizable error instead, preventing "bound to the wrong task" or "thought there was nothing to do".
-		const disk = readDiskTaskLedger(stewardRoot);
-		if (!disk.ok) {
-			throw new Error(
-				`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
-			);
-		}
-		return disk.tasks.flatMap((r) =>
-			// Generation isolation: a rehired name is a different person, so the predecessor's still-open rows (e.g. a `pending_review`
-			// deliverable) must not resurface in the newcomer's binding list. Rows without a generation stay visible to everyone.
-			r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation)
-				? [
-						{
-							taskId: r.taskId,
-							...(r.state ? { state: r.state } : {}),
-							...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
-							...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
-								? { deliverableVersion: r.deliverableVersion }
-								: {}),
-						},
-					]
-				: [],
-		);
-	};
 	const customTools = createMemberTools(
 		tools,
 		generation,
@@ -1536,6 +1571,9 @@ async function openMemberSession(
 					entry.awaitingReply = true;
 				} else if (event.kind === "deliver") {
 					entry.awaitingReply = false;
+					if (event.taskId && worktreeTaskIdFromCwd(entry.cwd) === event.taskId) {
+						memberDeliveredFrozenTasks.set(name, event.taskId);
+					}
 					let openTasks: Array<{ taskId: string; state?: string }> = [];
 					try {
 						openTasks = listOwnOpenTasks();
@@ -1559,6 +1597,9 @@ async function openMemberSession(
 					if (event.reportKind === "blocker") entry.awaitingReply = true;
 					else if (event.reportKind === "done") {
 						entry.awaitingReply = false;
+						if (event.taskId && worktreeTaskIdFromCwd(entry.cwd) === event.taskId) {
+							memberDeliveredFrozenTasks.set(name, event.taskId);
+						}
 						let openTasks: Array<{ taskId: string; state?: string }> = [];
 						try {
 							openTasks = listOwnOpenTasks();
@@ -1643,6 +1684,9 @@ async function openMemberSession(
 			// that event does — with the same sole-task condition: sealing unconditionally would hard-block every tool call of a second queued task.
 			const entry = sessions.get(name);
 			if (!entry) return;
+			if (taskId && worktreeTaskIdFromCwd(entry.cwd) === taskId) {
+				memberDeliveredFrozenTasks.set(name, taskId);
+			}
 			let openTasks: Array<{ taskId: string; state?: string }> = [];
 			try {
 				openTasks = listOwnOpenTasks();
@@ -2259,6 +2303,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
+					memberDeliveredFrozenTasks.delete(name);
 					memberLive.markDetached(name);
 				});
 				if (busyReason) {
@@ -2391,6 +2436,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
+					memberDeliveredFrozenTasks.delete(name);
 					memberLive.clear(name);
 					clearTracesOf(name);
 				});

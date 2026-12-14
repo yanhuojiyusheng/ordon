@@ -71,6 +71,7 @@ type MemberPlanDetails =
 export interface MemberActiveTaskRef {
 	taskId: string;
 	state?: string;
+	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
 }
