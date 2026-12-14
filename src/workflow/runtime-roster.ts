@@ -1907,33 +1907,35 @@ export class RosterController {
 			if (seenCancelledIds.has(rec.taskId)) continue;
 			seenCancelledIds.add(rec.taskId);
 			const gen = rec.generation ?? this.host.team.members[rec.target]?.generation ?? 1;
-			// Settle reported-and-done buckets as done before deleting them: the ledger row disappears right after, so only now can this round's usage reach metrics.
-			this.settleReportedMetricOnStop(rec);
+			// Settle unsettled buckets before deleting them: the ledger row disappears right after, so only now can this round's usage reach metrics.
+			this.settleMetricOnStop(rec);
 			this.host.usageTracker.cancelTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target));
 		}
 		return removed;
 	}
 
 	/**
-	 * Before clearing the ledger on stop/fire, record as done the usage of the round where "report(done) was registered but not yet finished".
-	 *
-	 * Once this batch's ledger rows are deleted in `clearStoppedLedger`, neither `finish_task` nor `settleDeliveredReport` can settle them
-	 * (the former has no row to settle, the latter gates on a `reportedDone` row existing); deleting the bucket without recording the metrics
-	 * would lose this round's usage and its done semantics forever. Only `reported` buckets are settled; work still `active` is not booked as done.
+	 * Before clearing the ledger on stop/fire/suspend, persist unsettled round usage into `metrics.jsonl`:
+	 * - `reportedDone === true`: consume only the `reported` bucket and record it as `done` (preserving its submitted status);
+	 * - otherwise (in-flight `active` or crash-rehydrated `suspended` work): consume the bucket and record non-zero usage as
+	 *   `cancelled` so long-running rounds interrupted by `/steward stop`, `fire`, or department dissolve do not vanish from metrics.
 	 */
-	private settleReportedMetricOnStop(rec: UnifiedTaskRecord): void {
-		if (rec.reportedDone !== true || rec.target === "boss") return;
+	private settleMetricOnStop(rec: UnifiedTaskRecord): void {
+		if (rec.target === "boss" || this.host.closing) return;
 		const member = this.host.team.members[rec.target];
 		const gen = rec.generation ?? member?.generation ?? 1;
-		let settled: ReturnType<RuntimeHost["usageTracker"]["consumeReportedTask"]>;
+		const finishedAt = Date.now();
+		const isReported = rec.reportedDone === true;
+		let settled: ReturnType<RuntimeHost["usageTracker"]["consumeTask"]>;
 		try {
-			settled = this.host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId);
+			settled = isReported
+				? this.host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId, finishedAt)
+				: this.host.usageTracker.consumeTask(rec.target, gen, rec.taskId, this.host.usageOf(rec.target), finishedAt);
 		} catch {
 			// An internal meter exception must not block the stop/fire; the bucket stays in memory for later cleanup.
 			return;
 		}
 		if (!settled || (settled.usage.total <= 0 && settled.cost <= 0)) return;
-		const finishedAt = Date.now();
 		const startedAt = Math.min(settled.meta.startedAt, finishedAt);
 		const round = Math.max(1, (rec.reworkCount ?? 0) + 1);
 		try {
@@ -1944,7 +1946,7 @@ export class RosterController {
 				codename: this.host.codenameOf(rec.target),
 				role: settled.meta.role,
 				department: settled.meta.department,
-				status: "done",
+				status: isReported ? "done" : "cancelled",
 				startedAt,
 				finishedAt,
 				durationMs: settled.durationMs ?? Math.max(0, finishedAt - startedAt),

@@ -15,7 +15,7 @@ export interface TaskMetricRecord {
 	codename: string;
 	role: Role;
 	department: string;
-	status: "done" | "unknown" | "failed";
+	status: "done" | "unknown" | "failed" | "cancelled";
 	startedAt: number;
 	finishedAt: number;
 	durationMs: number;
@@ -52,6 +52,7 @@ export interface RoleMetricSummary {
 	tasks: number;
 	done: number;
 	failed: number;
+	cancelled: number;
 	durationMs: number;
 	usage: MemberUsage;
 	cost: number;
@@ -61,6 +62,7 @@ export interface MetricsSummary {
 	totalTasks: number;
 	doneTasks: number;
 	failedTasks: number;
+	cancelledTasks: number;
 	unknownTasks: number;
 	successRate: number | undefined;
 	totalWorkMs: number;
@@ -144,7 +146,7 @@ interface RollupTask {
 	codename: string;
 	role: Role;
 	department: string;
-	status: "done" | "unknown" | "failed";
+	status: "done" | "unknown" | "failed" | "cancelled";
 	startedAt: number;
 	finishedAt: number;
 	/** Sum of the folded rows' `durationMs`, matching `summarizeTaskMetrics`'s per-task accumulation. */
@@ -237,7 +239,7 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 				codename: typeof row.codename === "string" && row.codename ? row.codename : typeof row.member === "string" ? row.member : "",
 				role: isRole(row.role) ? row.role : "worker",
 				department: typeof row.department === "string" ? row.department : "",
-				status: row.status === "done" || row.status === "failed" ? row.status : "unknown",
+				status: row.status === "done" || row.status === "failed" || row.status === "cancelled" ? row.status : "unknown",
 				startedAt,
 				finishedAt,
 				durationMs: num(row.durationMs),
@@ -521,9 +523,10 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 		try {
 			const parsed = JSON.parse(trimmed) as Partial<TaskMetricRecord>;
 			if (parsed.version !== 1 || typeof parsed.taskId !== "string" || typeof parsed.member !== "string") continue;
-			const status = parsed.status === "done" || parsed.status === "failed" || parsed.status === "unknown"
-				? parsed.status
-				: "unknown";
+			const status =
+				parsed.status === "done" || parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "unknown"
+					? parsed.status
+					: "unknown";
 			// role only accepts a known role: malformed values such as objects/arrays, or a typo/foreign string, are normalized to "worker"
 			// (otherwise the string would become a role key and `summarizeTaskMetrics` would build a phantom byRole bucket for it).
 			const role: Role = isRole(parsed.role) ? parsed.role : "worker";
@@ -693,7 +696,7 @@ export function mergedActiveWallClockMs(
 export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): MetricsSummary {
 	interface AggregatedTask {
 		role: Role;
-		status: "done" | "unknown" | "failed";
+		status: "done" | "unknown" | "failed" | "cancelled";
 		durationMs: number;
 		retries: number;
 		usage: MemberUsage;
@@ -753,6 +756,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	const totalTasks = tasks.length;
 	let doneTasks = 0;
 	let failedTasks = 0;
+	let cancelledTasks = 0;
 	let unknownTasks = 0;
 	let totalWorkMs = 0;
 	let totalRetries = 0;
@@ -761,6 +765,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	for (const r of tasks) {
 		if (r.status === "done") doneTasks += 1;
 		else if (r.status === "failed") failedTasks += 1;
+		else if (r.status === "cancelled") cancelledTasks += 1;
 		else unknownTasks += 1;
 		totalWorkMs += r.durationMs;
 		totalRetries += r.retries;
@@ -772,6 +777,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 				tasks: 0,
 				done: 0,
 				failed: 0,
+				cancelled: 0,
 				durationMs: 0,
 				usage: { ...ZERO_USAGE },
 				cost: 0,
@@ -781,6 +787,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		bucket.tasks += 1;
 		if (r.status === "done") bucket.done += 1;
 		else if (r.status === "failed") bucket.failed += 1;
+		else if (r.status === "cancelled") bucket.cancelled += 1;
 		bucket.durationMs += r.durationMs;
 		bucket.usage.input += r.usage.input;
 		bucket.usage.output += r.usage.output;
@@ -796,6 +803,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		totalTasks,
 		doneTasks,
 		failedTasks,
+		cancelledTasks,
 		unknownTasks,
 		successRate: totalTasks > 0 ? doneTasks / totalTasks : undefined,
 		totalWorkMs,
@@ -893,11 +901,13 @@ export function renderCostReport(input: {
 		const avg = summary.avgDurationMs !== undefined ? formatDuration(summary.avgDurationMs) : "-";
 		const para = summary.parallelism !== undefined ? `${summary.parallelism.toFixed(2)}x` : "-";
 		const retries = summary.totalRetries > 0 ? t(`, retries ${summary.totalRetries}`, `，重试 ${summary.totalRetries} 次`) : "";
+		const cancelledEn = summary.cancelledTasks > 0 ? ` / cancelled ${summary.cancelledTasks}` : "";
+		const cancelledZh = summary.cancelledTasks > 0 ? ` / 取消 ${summary.cancelledTasks}` : "";
 		const hint = input.detail ? "" : t(" (/steward cost detail shows role breakdown and task details)", "（/steward cost detail 看角色分布与任务明细）");
 		lines.push(
 			t(
-				`Tasks: ${summary.totalTasks} total (done ${summary.doneTasks} / failed ${summary.failedTasks}, success rate ${rate}), avg ${avg}, parallelism ${para}${retries}${hint}`,
-				`任务统计：共 ${summary.totalTasks} 项（成功 ${summary.doneTasks} / 失败 ${summary.failedTasks}，成功率 ${rate}），均耗 ${avg}，活跃并行度 ${para}${retries}${hint}`,
+				`Tasks: ${summary.totalTasks} total (done ${summary.doneTasks} / failed ${summary.failedTasks}${cancelledEn}, success rate ${rate}), avg ${avg}, parallelism ${para}${retries}${hint}`,
+				`任务统计：共 ${summary.totalTasks} 项（成功 ${summary.doneTasks} / 失败 ${summary.failedTasks}${cancelledZh}，成功率 ${rate}），均耗 ${avg}，活跃并行度 ${para}${retries}${hint}`,
 			),
 		);
 	}
@@ -908,10 +918,12 @@ export function renderCostReport(input: {
 		lines.push("", t("By role:", "按角色汇总："));
 		for (const item of summary.byRole) {
 			const avg = item.tasks > 0 ? formatDuration(item.durationMs / item.tasks) : "-";
+			const roleCancelledEn = item.cancelled > 0 ? `/cancelled ${item.cancelled}` : "";
+			const roleCancelledZh = item.cancelled > 0 ? `/取消 ${item.cancelled}` : "";
 			lines.push(
 				t(
-					`  ${item.role.padEnd(10)} ${item.tasks} tasks (done ${item.done}/failed ${item.failed})  avg ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
-					`  ${item.role.padEnd(10)} ${item.tasks} 项（成功 ${item.done}/失败 ${item.failed}）  均耗 ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
+					`  ${item.role.padEnd(10)} ${item.tasks} tasks (done ${item.done}/failed ${item.failed}${roleCancelledEn})  avg ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
+					`  ${item.role.padEnd(10)} ${item.tasks} 项（成功 ${item.done}/失败 ${item.failed}${roleCancelledZh}）  均耗 ${avg}  ${item.usage.total} tok  $${item.cost.toFixed(4)}  ${formatCacheRate(item.usage)}`,
 				),
 			);
 		}

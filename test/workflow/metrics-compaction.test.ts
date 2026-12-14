@@ -11,6 +11,7 @@ function metricRow(round: number, taskIndex: number) {
 	const taskId = `t-${taskIndex}`;
 	const startedAt = round * 10_000;
 	const failed = taskIndex % 7 === 3;
+	const cancelled = !failed && taskIndex % 11 === 5;
 	return {
 		version: 1 as const,
 		taskId,
@@ -18,7 +19,7 @@ function metricRow(round: number, taskIndex: number) {
 		codename: taskIndex % 3 === 0 ? "reviewer-1" : "worker-1",
 		role: (taskIndex % 3 === 0 ? "reviewer" : "worker") as Role,
 		department: "fix-dept",
-		status: (failed ? "failed" : "done") as "done" | "failed",
+		status: (failed ? "failed" : cancelled ? "cancelled" : "done") as "done" | "failed" | "cancelled",
 		startedAt,
 		finishedAt: startedAt + 5_000,
 		durationMs: 5_000,
@@ -50,6 +51,7 @@ function expectSameSummary(actual: ReturnType<typeof metricsModule.summarizeTask
 	expect(actual.totalTasks).toBe(expected.totalTasks);
 	expect(actual.doneTasks).toBe(expected.doneTasks);
 	expect(actual.failedTasks).toBe(expected.failedTasks);
+	expect(actual.cancelledTasks).toBe(expected.cancelledTasks);
 	expect(actual.unknownTasks).toBe(expected.unknownTasks);
 	expect(actual.successRate).toBe(expected.successRate);
 	expect(actual.totalWorkMs).toBe(expected.totalWorkMs);
@@ -59,8 +61,8 @@ function expectSameSummary(actual: ReturnType<typeof metricsModule.summarizeTask
 	expect(actual.totalRetries).toBe(expected.totalRetries);
 	expect(actual.reworkRounds).toBe(expected.reworkRounds);
 	expect(actual.reworkedTasks).toBe(expected.reworkedTasks);
-	expect(actual.byRole.map((row) => [row.role, row.tasks, row.done, row.failed, row.durationMs, row.cost, row.usage.total])).toEqual(
-		expected.byRole.map((row) => [row.role, row.tasks, row.done, row.failed, row.durationMs, row.cost, row.usage.total]),
+	expect(actual.byRole.map((row) => [row.role, row.tasks, row.done, row.failed, row.cancelled, row.durationMs, row.cost, row.usage.total])).toEqual(
+		expected.byRole.map((row) => [row.role, row.tasks, row.done, row.failed, row.cancelled, row.durationMs, row.cost, row.usage.total]),
 	);
 }
 

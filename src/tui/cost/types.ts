@@ -32,6 +32,7 @@ export interface CostAgentRow {
 	topModel?: string;
 	runs?: number;
 	failed?: number;
+	cancelled?: number;
 }
 
 export interface CostGoalRow {

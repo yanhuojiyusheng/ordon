@@ -162,6 +162,16 @@ it("metrics: with an explicit lang=\"zh\" the cost report copy stays byte-identi
 		lang: "zh",
 	}).join("\n");
 	expect(zhBase.includes("（/steward cost detail 看角色分布与任务明细）"), `with lang=zh the non-detail hint must be preserved byte-for-byte: ${zhBase}`).toBeTruthy();
+	const zhWithCancelled = renderCostReport({
+		members: [],
+		metrics: [record, { ...record, taskId: "t-zh-cancelled", status: "cancelled" }],
+		detail: true,
+		lang: "zh",
+	}).join("\n");
+	expect(
+		zhWithCancelled.includes("取消 1") && zhWithCancelled.includes("/取消 1"),
+		`with lang=zh cancelled task counts must be rendered explicitly: ${zhWithCancelled}`,
+	).toBeTruthy();
 });
 
 it("metrics: the total includes historical task cost of members who left", async () => {

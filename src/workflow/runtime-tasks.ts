@@ -2634,9 +2634,6 @@ export class TaskController {
 		const metricGen = pendingJob?.generation ?? record?.generation ?? this.host.team.members[target]?.generation ?? 1;
 		const finishedAt = Date.now();
 		const wt = this.host.worktreeOf(cleanId);
-		const hasUnsettledBucket = target !== "boss" && outcome === "done"
-			? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId)
-			: false;
 
 		// Two-phase termination · stage 2: inside a single `state.sqlite` exclusive lock, recheck permissions and open child tickets, then atomically delete the live row + persist the final report (renameSync) + record metrics,
 		// eliminating the TOCTOU window between phase 1 (up to 5s of await) and phase 2, as well as crash-vanish/overwrite races.
@@ -2753,14 +2750,36 @@ export class TaskController {
 							cleanupReportTmp(closeWritePath);
 						}
 					}
-					if (target !== "boss" && outcome === "done" && (snap.metricStatus !== "done" || hasUnsettledBucket)) {
+					const hasUnsettledBucket =
+						target !== "boss" ? this.host.usageTracker.hasUnsettledBucket(target, metricGen, cleanId) : false;
+					const shouldSettleStaffMetric =
+						target !== "boss" &&
+						(outcome === "done"
+							? snap.metricStatus !== "done" || hasUnsettledBucket
+							: hasUnsettledBucket || (pendingJob?.metricBaseline !== undefined && snap.metricStatus === undefined));
+					if (shouldSettleStaffMetric) {
 						try {
 							const baseline = pendingJob?.metricBaseline;
 							const member = this.host.team.members[target];
 							const settled = this.host.usageTracker.consumeTask(target, metricGen, cleanId, this.host.usageOf(target), finishedAt);
-							const skipEmptyDuplicate = snap.metricStatus === "done" && settled && settled.usage.total === 0 && settled.cost === 0;
-							if (!skipEmptyDuplicate) {
-								const startedAt =
+							let usage = { ...ZERO_USAGE };
+							let cost = 0;
+							if (snap.metricStatus === undefined || hasUnsettledBucket) {
+								if (settled) {
+									usage = settled.usage;
+									cost = settled.cost;
+								} else if (baseline !== undefined && snap.metricStatus === undefined) {
+									const afterUsage = this.host.usageOf(target);
+									usage = usageDelta(baseline.beforeUsage.usage, afterUsage.usage);
+									cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
+								}
+							}
+							const skipMetricRow =
+								outcome === "done"
+									? snap.metricStatus === "done" && settled && settled.usage.total === 0 && settled.cost === 0
+									: usage.total <= 0 && cost <= 0;
+							if (!skipMetricRow) {
+								const rawStartedAt =
 									settled?.meta.startedAt ??
 									baseline?.startedAt ??
 									pendingJob?.started?.at ??
@@ -2768,24 +2787,13 @@ export class TaskController {
 									snap.createdAt ??
 									pendingJob?.acceptedAt ??
 									finishedAt;
+								const startedAt = Math.min(rawStartedAt, finishedAt);
 								const role: Role = settled?.meta.role ?? baseline?.memberRole ?? member?.role ?? "worker";
 								const department = settled?.meta.department ?? baseline?.memberDepartment ?? member?.department ?? snap.assignerDepartment ?? "";
 								const model =
 									settled?.meta.model ??
 									baseline?.memberModel ??
 									(member ? resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model : undefined);
-								let usage = { ...ZERO_USAGE };
-								let cost = 0;
-								if (snap.metricStatus === undefined || hasUnsettledBucket) {
-									if (settled) {
-										usage = settled.usage;
-										cost = settled.cost;
-									} else if (baseline !== undefined && snap.metricStatus === undefined) {
-										const afterUsage = this.host.usageOf(target);
-										usage = usageDelta(baseline.beforeUsage.usage, afterUsage.usage);
-										cost = Math.max(0, afterUsage.cost - baseline.beforeUsage.cost);
-									}
-								}
 								const round = Math.max(1, (snap.reworkCount ?? 0) + 1, pendingJob?.reworkPrompt !== undefined ? 2 : 1);
 								appendTaskMetric(this.host.paths, {
 									version: 1,
@@ -2794,7 +2802,7 @@ export class TaskController {
 									codename,
 									role,
 									department,
-									status: "done",
+									status: outcome === "cancelled" ? "cancelled" : "done",
 									startedAt,
 									finishedAt,
 									durationMs: settled?.durationMs ?? Math.max(0, finishedAt - startedAt),
@@ -2830,7 +2838,7 @@ export class TaskController {
 										codename: "boss",
 										role: "boss",
 										department: "",
-										status: outcome === "cancelled" ? "failed" : "done",
+										status: outcome === "cancelled" ? "cancelled" : "done",
 										startedAt,
 										finishedAt,
 										durationMs: Math.max(0, finishedAt - startedAt),

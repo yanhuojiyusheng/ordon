@@ -1364,10 +1364,15 @@ function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang
 		`  Total:             ${agent.usage.total}`,
 	];
 	if (agent.runs !== undefined) {
+		const cancelEn = agent.cancelled ? `, ${agent.cancelled} cancelled` : "";
+		const cancelZh = agent.cancelled ? `，取消 ${agent.cancelled} 项` : "";
 		lines.push(
 			pickLang(
 				lang,
-				bi(`Task stats: ${agent.runs} total (${agent.failed ?? 0} failed)`, `任务统计: 共 ${agent.runs} 项（失败 ${agent.failed ?? 0} 项）`),
+				bi(
+					`Task stats: ${agent.runs} total (${agent.failed ?? 0} failed${cancelEn})`,
+					`任务统计: 共 ${agent.runs} 项（失败 ${agent.failed ?? 0} 项${cancelZh}）`,
+				),
 			),
 		);
 	}

@@ -1,0 +1,479 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { loadTeam, saveTeam } from "../../src/team/team.ts";
+import { ZERO_USAGE, type Member, type MemberUsage } from "../../src/team/types.ts";
+import { buildCostGoalRows, buildCostSnapshot } from "../../src/tui/cost/model.ts";
+import { readTaskMetrics, renderCostReport, summarizeTaskMetrics } from "../../src/workflow/metrics.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { writeTaskLedger } from "../../src/workflow/task-store.ts";
+import { appendTokenTrace, type TokenTraceRecord } from "../../src/workflow/token-trace.ts";
+import { freshProject } from "../helpers/fixture.ts";
+import { hireApproved } from "../helpers/team-factory.ts";
+import { buildSampleTeam, deferred, initGitRepo, rtOf, type TestRuntime, waitFor } from "./_task-model-fixture.ts";
+
+function stubPoolBasics(rt: TestRuntime): void {
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.pool.abort = async () => {};
+}
+
+function makeTurnTrace(input: {
+	member: string;
+	taskId: string;
+	turnIndex: number;
+	ts: number;
+	durationMs: number;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cost: number;
+}): TokenTraceRecord {
+	const total = input.input + input.output + input.cacheRead;
+	return {
+		version: 1,
+		agent: {
+			name: input.member,
+			codename: input.member,
+			role: "manager",
+			department: "fix",
+			generation: 1,
+		},
+		taskId: input.taskId,
+		kind: "turn",
+		ts: input.ts,
+		sessionId: "sess-crash-cancel",
+		turnIndex: input.turnIndex,
+		durationMs: input.durationMs,
+		trigger: { kind: "user" },
+		action: { stopReason: "endTurn", textChars: 0, thinkingChars: 0, toolCalls: [] },
+		compression: { kind: "none" },
+		usage: {
+			input: input.input,
+			output: input.output,
+			cacheRead: input.cacheRead,
+			cacheWrite: 0,
+			total,
+			cost: input.cost,
+		},
+	};
+}
+
+it("cancelled-metrics/reworked-manager-round: cancelling an in-flight manager round after earlier failed rounds records its full usage as cancelled", async () => {
+	const dir = initGitRepo("steward-cancel-reworked-mgr-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-mgr", deliverToBoss: () => {} }));
+		let usage: MemberUsage = { ...ZERO_USAGE };
+		let cost = 0;
+		let runCount = 0;
+		const r3Entered = deferred<void>();
+		const r3Release = deferred<void>();
+		stubPoolBasics(rt);
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.abort = async () => {
+			// Mirror real rack abort: final cumulative usage is flushed before abort replies.
+			usage = { input: 4_000_000, output: 175_000, cacheRead: 99_000_000, cacheWrite: 0, total: 103_175_000 };
+			cost = 8.07;
+			r3Release.resolve();
+		};
+		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			runCount += 1;
+			if (runCount === 1) {
+				usage = { input: 500_000, output: 30_000, cacheRead: 12_200_000, cacheWrite: 0, total: 12_730_000 };
+				cost = 1.52;
+				return { status: "failed", text: "", error: "provider error" };
+			}
+			if (runCount === 2) {
+				usage = { input: 1_200_000, output: 70_000, cacheRead: 28_890_000, cacheWrite: 0, total: 30_160_000 };
+				cost = 2.91;
+				return { status: "failed", text: "", error: "safety filter" };
+			}
+			// Round 3: long-running coordination round that stays waiting until boss cancels it.
+			usage = { input: 3_500_000, output: 150_000, cacheRead: 90_000_000, cacheWrite: 0, total: 93_650_000 };
+			cost = 7.4;
+			rt.tracker.observe(name, { kind: "waiting" });
+			r3Entered.resolve();
+			await r3Release.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "unexpected" };
+		};
+		rt.start();
+
+		const rootTask = await rt.createTask("boss", "Coordinate full delivery", "boss", undefined, { title: "Root goal" });
+		const mgrTask = await rt.createTask("m_fix", "Coordinate fix department", "boss", undefined, {
+			title: "Fix coordination",
+			parentTaskId: rootTask.taskId,
+		});
+		await rt.settlePending(3000);
+
+		const rw1 = await rt.reworkTask("boss", mgrTask.taskId, "Resume after round 1 failure");
+		expect(rw1.ok, rw1.message).toBe(true);
+		await rt.settlePending(3000);
+
+		const rw2 = await rt.reworkTask("boss", mgrTask.taskId, "Resume after safety filter");
+		expect(rw2.ok, rw2.message).toBe(true);
+		await r3Entered.promise;
+
+		const cancelled = await rt.finishTask("boss", mgrTask.taskId, { outcome: "cancelled", summary: "stop remaining R3 work" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+
+		const rows = readTaskMetrics(paths).filter((row) => row.taskId === mgrTask.taskId);
+		expect(rows.length, `expected 3 rounds (failed, failed, cancelled): ${JSON.stringify(rows)}`).toBe(3);
+		expect(rows[0]?.status).toBe("failed");
+		expect(rows[0]?.round).toBe(1);
+		expect(rows[1]?.status).toBe("failed");
+		expect(rows[1]?.round).toBe(2);
+		expect(rows[2]?.status).toBe("cancelled");
+		expect(rows[2]?.round).toBe(3);
+		expect(rows[2]?.rework).toBe(true);
+		expect(rows[2]?.usage.total).toBe(103_175_000 - 30_160_000);
+		expect(rows[2]?.cost).toBeCloseTo(8.07 - 2.91, 6);
+		expect(rows[2]?.parentTaskId).toBe(rootTask.taskId);
+		expect(rows[2]?.rootTaskId).toBe(rootTask.taskId);
+
+		const summary = summarizeTaskMetrics(rows);
+		expect(summary.totalTasks).toBe(1);
+		expect(summary.doneTasks).toBe(0);
+		expect(summary.failedTasks).toBe(0);
+		expect(summary.cancelledTasks).toBe(1);
+		expect(summary.unknownTasks).toBe(0);
+		expect(summary.reworkRounds).toBe(2);
+		expect(summary.reworkedTasks).toBe(1);
+		expect(summary.byRole[0]?.cancelled).toBe(1);
+		expect(summary.byRole[0]?.usage.total).toBe(103_175_000);
+		expect(summary.byRole[0]?.cost).toBeCloseTo(8.07, 6);
+
+		// Goal tree and cost reports must include the cancelled round's spend and roll it up to the root goal.
+		const { rows: goalRows } = buildCostGoalRows({ metrics: rows });
+		const mgrGoal = goalRows.find((row) => row.taskId === mgrTask.taskId);
+		expect(mgrGoal?.ownTokens).toBe(103_175_000);
+		expect(mgrGoal?.ownCost).toBeCloseTo(8.07, 6);
+
+		const plainEn = renderCostReport({ members: [], metrics: rows, detail: true, lang: "en" }).join("\n");
+		expect(plainEn).toContain("cancelled 1");
+		expect(plainEn).toContain("/cancelled 1");
+
+		const snap = buildCostSnapshot({
+			members: [{ who: "Wade(m_fix)", name: "m_fix", role: "manager", tokens: 103_175_000, cost: 8.07, usage }],
+			metrics: rows,
+			traces: [],
+		});
+		expect(snap.agents.find((agent) => agent.name === "m_fix")?.cancelled).toBe(1);
+		expect(snap.agents.find((agent) => agent.name === "m_fix")?.failed).toBe(0);
+
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("cancelled-metrics/concurrent-manager-tasks: cancelling multiple concurrent manager tasks one by one conserves 100% of accumulated usage", async () => {
+	const dir = initGitRepo("steward-cancel-concurrent-mgr-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-conc", deliverToBoss: () => {} }));
+		let usage: MemberUsage = { ...ZERO_USAGE };
+		let cost = 0;
+		const entered = deferred<void>();
+		const release = deferred<void>();
+		stubPoolBasics(rt);
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.abort = async () => {
+			release.resolve();
+		};
+		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
+			usage = { input: 100_000, output: 10_000, cacheRead: 2_890_000, cacheWrite: 0, total: 3_000_000 };
+			cost = 0.3;
+			rt.tracker.observe(name, { kind: "waiting" });
+			entered.resolve();
+			await release.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "done" };
+		};
+		rt.start();
+
+		const t1 = await rt.createTask("m_rev", "Primary audit coordination");
+		await entered.promise;
+
+		// Mount two concurrent tasks onto the same non-writing manager.
+		const t2 = await rt.createTask("m_rev", "Concurrent audit stream A");
+		const t3 = await rt.createTask("m_rev", "Concurrent audit stream B");
+
+		// Simulate further coordination turns shared across all three tasks.
+		usage = { input: 400_000, output: 40_000, cacheRead: 11_560_000, cacheWrite: 0, total: 12_000_000 };
+		cost = 1.2;
+
+		const c1 = await rt.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "cancel primary" });
+		const c2 = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled", summary: "cancel stream A" });
+		const c3 = await rt.finishTask("boss", t3.taskId, { outcome: "cancelled", summary: "cancel stream B" });
+		expect(c1.ok && c2.ok && c3.ok, `all cancellations must succeed: ${JSON.stringify([c1, c2, c3])}`).toBe(true);
+
+		const rows = readTaskMetrics(paths).filter((row) => row.member === "m_rev");
+		expect(rows.length, `all 3 cancelled tasks must land in metrics.jsonl: ${JSON.stringify(rows)}`).toBe(3);
+		expect(rows.every((row) => row.status === "cancelled")).toBe(true);
+		const totalTok = rows.reduce((sum, row) => sum + row.usage.total, 0);
+		const totalCost = rows.reduce((sum, row) => sum + row.cost, 0);
+		expect(totalTok).toBe(12_000_000);
+		expect(totalCost).toBeCloseTo(1.2, 6);
+
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("cancelled-metrics/reported-and-zero-guards: cancelling a reported-but-unsettled task books its usage as cancelled, while zero-usage queued or already-settled tasks write no phantom row", async () => {
+	const dir = initGitRepo("steward-cancel-guards-");
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-guards", deliverToBoss: () => {} }));
+		let usage: MemberUsage = { ...ZERO_USAGE };
+		let cost = 0;
+		const entered = deferred<void>();
+		const release = deferred<void>();
+		let mode: "hold" | "immediate" = "hold";
+		stubPoolBasics(rt);
+		rt.usageOf = () => ({ usage: { ...usage }, cost });
+		rt.pool.abort = async () => {
+			release.resolve();
+		};
+		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
+			if (mode === "immediate") {
+				usage = { input: 20_000, output: 2_000, cacheRead: 78_000, cacheWrite: 0, total: 100_000 };
+				cost = 0.05;
+				return { status: "done", text: "round 1 finished" };
+			}
+			usage = { input: 50_000, output: 5_000, cacheRead: 445_000, cacheWrite: 0, total: 500_000 };
+			cost = 0.2;
+			entered.resolve();
+			await release.promise;
+			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
+			return { status: "done", text: "done" };
+		};
+		rt.start();
+
+		// 1) Task t1 reports done (bucket sits in `reported`), queued t2 never runs (0 tokens).
+		const t1 = await rt.createTask("w1", "task reported before cancel");
+		await entered.promise;
+		const t2 = await rt.createTask("w1", "queued task never executed");
+		rt.delivery.deliverReport(loadTeam(paths).members.w1 as Member, {
+			kind: "report",
+			generation: 1,
+			reportKind: "done",
+			taskId: t1.taskId,
+			text: "draft ready",
+		} as unknown as Parameters<typeof rt.delivery.deliverReport>[1]);
+
+		// Cancel never-started t2 first: must not write a phantom 0-token row.
+		const cancelQueued = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled" });
+		expect(cancelQueued.ok, cancelQueued.message).toBe(true);
+		expect(readTaskMetrics(paths).filter((row) => row.taskId === t2.taskId)).toHaveLength(0);
+
+		// Cancel reported-but-unsettled t1: must record its real 500k/$0.20 as status="cancelled".
+		const cancelReported = await rt.finishTask("boss", t1.taskId, { outcome: "cancelled", summary: "rejected" });
+		expect(cancelReported.ok, cancelReported.message).toBe(true);
+		const t1Rows = readTaskMetrics(paths).filter((row) => row.taskId === t1.taskId);
+		expect(t1Rows).toHaveLength(1);
+		expect(t1Rows[0]?.status).toBe("cancelled");
+		expect(t1Rows[0]?.usage.total).toBe(500_000);
+		expect(t1Rows[0]?.cost).toBeCloseTo(0.2, 6);
+
+		// 2) Task t3 settles normally first (metricStatus="done"), then boss cancels without rework: must not add a duplicate 0-token row or inflate reworkRounds.
+		mode = "immediate";
+		usage = { ...ZERO_USAGE };
+		cost = 0;
+		const t3 = await rt.createTask("w2", "settled round then cancelled");
+		await rt.settlePending(3000);
+		expect(readTaskMetrics(paths).filter((row) => row.taskId === t3.taskId)).toHaveLength(1);
+
+		const cancelSettled = await rt.finishTask("boss", t3.taskId, { outcome: "cancelled", summary: "discarded after review" });
+		expect(cancelSettled.ok, cancelSettled.message).toBe(true);
+		const t3Rows = readTaskMetrics(paths).filter((row) => row.taskId === t3.taskId);
+		expect(t3Rows, `cancelling an already-settled task with 0 new usage must not emit a duplicate row: ${JSON.stringify(t3Rows)}`).toHaveLength(1);
+		expect(summarizeTaskMetrics(t3Rows).reworkRounds).toBe(0);
+
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("cancelled-metrics/crash-rehydrated-suspended: cancelling a crash-recovered task without resuming records pre-crash usage and active duration as cancelled", async () => {
+	const { dir, paths } = freshProject("cancel-crash-rehydrated");
+	try {
+		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		await hireApproved(rt1, [{ name: "lead", codename: "Lead", role: "manager" }]);
+		rt1.stop();
+
+		const now = Date.now();
+		const startTs = now - 90 * 60_000;
+		const lastTurnTs = startTs + 15 * 60_000;
+		const taskId = "t-crash-then-cancel";
+
+		const team = loadTeam(paths);
+		const member = team.members.lead!;
+		member.usage = { input: 300_000, output: 40_000, cacheRead: 8_000_000, cacheWrite: 0, total: 8_340_000 };
+		member.cost = 0.72;
+		member.usageWatermark = { usage: { ...member.usage }, cost: 0.72 };
+		saveTeam(paths, team);
+
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					taskId,
+					{
+						taskId,
+						target: "lead",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "Long manager coordination before crash",
+						state: "active",
+						generation: 1,
+						createdAt: startTs,
+						reportPath: `${paths.root}/deliverables/${taskId}.md`,
+					},
+				],
+			]),
+		);
+
+		mkdirSync(paths.logs, { recursive: true });
+		appendTokenTrace(
+			paths,
+			makeTurnTrace({
+				member: "lead",
+				taskId,
+				turnIndex: 0,
+				ts: startTs + 10_000,
+				durationMs: 10_000,
+				input: 100_000,
+				output: 15_000,
+				cacheRead: 3_000_000,
+				cost: 0.25,
+			}),
+		);
+		appendTokenTrace(
+			paths,
+			makeTurnTrace({
+				member: "lead",
+				taskId,
+				turnIndex: 1,
+				ts: lastTurnTs,
+				durationMs: 12_000,
+				input: 200_000,
+				output: 25_000,
+				cacheRead: 5_000_000,
+				cost: 0.47,
+			}),
+		);
+
+		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			const cancelled = await rt2.finishTask("boss", taskId, { outcome: "cancelled", summary: "abort after crash" });
+			expect(cancelled.ok, cancelled.message).toBe(true);
+
+			const rows = readTaskMetrics(paths).filter((row) => row.taskId === taskId);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]?.status).toBe("cancelled");
+			expect(rows[0]?.usage.total).toBe(8_340_000);
+			expect(rows[0]?.cost).toBeCloseTo(0.72, 6);
+			// Active duration should be ~15m (excluding the 75m crash downtime).
+			expect(rows[0]?.durationMs).toBeGreaterThanOrEqual(15 * 60_000 - 1_000);
+			expect(rows[0]?.durationMs).toBeLessThan(20 * 60_000);
+		} finally {
+			rt2.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("cancelled-metrics/stop-and-fire-inflight: stopWork and fire record in-flight unreported task usage as cancelled", async () => {
+	const runCase = async (action: "stop" | "fire") => {
+		const dir = mkdtempSync(join(tmpdir(), `steward-${action}-inflight-metric-`));
+		try {
+			const { paths } = buildSampleTeam(dir);
+			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: `sess-${action}-inflight`, deliverToBoss: () => {}, onWarning: () => {} }));
+			let usage: MemberUsage = { ...ZERO_USAGE };
+			let cost = 0;
+			const entered = deferred<void>();
+			const release = deferred<void>();
+			stubPoolBasics(rt);
+			rt.usageOf = () => ({ usage: { ...usage }, cost });
+			rt.pool.abort = async () => {
+				usage = { input: 250_000, output: 25_000, cacheRead: 4_725_000, cacheWrite: 0, total: 5_000_000 };
+				cost = 0.65;
+				release.resolve();
+			};
+			rt.pool.runTask = async () => {
+				usage = { input: 100_000, output: 10_000, cacheRead: 1_890_000, cacheWrite: 0, total: 2_000_000 };
+				cost = 0.25;
+				entered.resolve();
+				await release.promise;
+				return { status: "failed", text: "", error: "stopped" };
+			};
+			rt.start();
+
+			const task = await rt.createTask("w1", `in-flight task interrupted by ${action}`);
+			await entered.promise;
+
+			const res = action === "stop" ? await rt.stopWork("w1") : await rt.fire(["w1"], "boss");
+			expect(res.ok, res.message).toBe(true);
+			await waitFor(() => !rt.assignedTasks.has(task.taskId), 2_000, "ledger cleared");
+
+			const rows = readTaskMetrics(paths).filter((row) => row.taskId === task.taskId);
+			expect(rows, `${action}: in-flight usage must be recorded as cancelled: ${JSON.stringify(rows)}`).toHaveLength(1);
+			expect(rows[0]?.status).toBe("cancelled");
+			expect(rows[0]?.usage.total).toBe(5_000_000);
+			expect(rows[0]?.cost).toBeCloseTo(0.65, 6);
+
+			rt.stop();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+
+	await runCase("stop");
+	await runCase("fire");
+});
+
+it("cancelled-metrics/boss-root-task: cancelling a boss root task records its incremental usage as cancelled", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-cancel-metric-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		let bossUsage: MemberUsage = { input: 10_000, output: 1_000, cacheRead: 90_000, cacheWrite: 0, total: 101_000 };
+		let bossCost = 0.04;
+		const rt: TestRuntime = rtOf(
+			new StewardRuntime({
+				cwd: dir,
+				sessionId: "sess-boss-cancel",
+				deliverToBoss: () => {},
+				getBossUsage: () => ({ usage: { ...bossUsage }, cost: bossCost, model: "openai/gpt-5" }),
+			}),
+		);
+		rt.start();
+
+		const root = await rt.createTask("boss", "Aborted initiative", "boss", undefined, { title: "Aborted goal" });
+		bossUsage = { input: 60_000, output: 8_000, cacheRead: 500_000, cacheWrite: 0, total: 568_000 };
+		bossCost = 0.22;
+
+		const cancelled = await rt.finishTask("boss", root.taskId, { outcome: "cancelled", summary: "stopped by user" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+
+		const rows = readTaskMetrics(paths).filter((row) => row.taskId === root.taskId);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.role).toBe("boss");
+		expect(rows[0]?.status).toBe("cancelled");
+		expect(rows[0]?.usage.total).toBe(568_000);
+		expect(rows[0]?.cost).toBeCloseTo(0.22, 6);
+
+		rt.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

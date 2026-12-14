@@ -149,7 +149,7 @@ function buildAgentRow(params: {
 	liveCost?: number;
 	liveModel?: string;
 	tr?: AgentTraceSummary;
-	taskStat?: { runs: number; failed: number };
+	taskStat?: { runs: number; failed: number; cancelled: number };
 }): CostAgentRow {
 	const { tr, taskStat } = params;
 	const usage = mergeUsageWithTrace(params.liveUsage, tr);
@@ -172,7 +172,7 @@ function buildAgentRow(params: {
 		errors: tr?.errors ?? 0,
 		biliTurns: tr?.biliTurns ?? 0,
 		...(topModel ? { topModel } : {}),
-		...(taskStat ? { runs: taskStat.runs, failed: taskStat.failed } : {}),
+		...(taskStat ? { runs: taskStat.runs, failed: taskStat.failed, ...(taskStat.cancelled > 0 ? { cancelled: taskStat.cancelled } : {}) } : {}),
 	};
 }
 
@@ -186,11 +186,12 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	for (const m of input.metrics) {
 		dedupTasks.set(m.taskId, { member: m.member, status: m.status });
 	}
-	const taskByMember = new Map<string, { runs: number; failed: number }>();
+	const taskByMember = new Map<string, { runs: number; failed: number; cancelled: number }>();
 	for (const task of dedupTasks.values()) {
-		const prev = taskByMember.get(task.member) ?? { runs: 0, failed: 0 };
+		const prev = taskByMember.get(task.member) ?? { runs: 0, failed: 0, cancelled: 0 };
 		prev.runs += 1;
 		if (task.status === "failed") prev.failed += 1;
+		else if (task.status === "cancelled") prev.cancelled += 1;
 		taskByMember.set(task.member, prev);
 	}
 
