@@ -104,10 +104,18 @@ export function createDeliverTool(
 			if (!taskId && listOwnOpenTasks) {
 				const active = openTasks.filter((t) => (t.state ?? "active") === "active");
 				const runnable = openTasks.filter((t) => t.state === undefined || t.state === "active" || t.state === "queued");
-				const candidates = active.length > 0 ? active : runnable.length > 0 ? runnable : openTasks;
+				const pendingReview = openTasks.filter((t) => t.state === "pending_review");
+				// Auto-binding must never fall back to `pending_review` tasks: a stale `[TASKS]` view or a new task not yet visible
+				// would otherwise silently hijack an already-submitted task awaiting superior acceptance.
+				const candidates = active.length > 0 ? active : runnable;
 				if (candidates.length === 1) {
 					taskId = candidates[0]!.taskId.trim();
 				} else if (candidates.length === 0) {
+					if (pendingReview.length > 0) {
+						return refused(
+							`Refused: you have no active or queued task to auto-bind for deliver (${pendingReview.map((t) => t.taskId.trim()).join(", ")} already in pending_review awaiting acceptance). Wait for finish_task or rework_task, or check get_task and pass an active taskId explicitly.`,
+						);
+					}
 					return refused(
 						'You have no unfinished task awaiting delivery; if you are only replying to a question or sharing an update, reply directly or use report({ kind: "progress" | "blocker" }).',
 					);
@@ -126,9 +134,11 @@ export function createDeliverTool(
 			if (listOwnOpenTasks) {
 				matchedTask = openTasks.find((t) => t.taskId.trim() === taskId);
 				if (!matchedTask) {
-					const ownIds = openTasks.map((t) => t.taskId.trim());
+					const deliverableIds = openTasks
+						.filter((t) => t.state !== "pending_review")
+						.map((t) => t.taskId.trim());
 					return refused(
-						`Refused: task ${taskId} is not among your unfinished tasks (unknown id, already closed, or belonging to someone else). Tasks you may deliver: ${ownIds.length > 0 ? ownIds.join(", ") : "none"}; check [TASKS] and pass the right taskId.`,
+						`Refused: task ${taskId} is not among your unfinished tasks (unknown id, already closed, or belonging to someone else). Active/queued tasks you may deliver: ${deliverableIds.length > 0 ? deliverableIds.join(", ") : "none"}; check [TASKS] and pass the right taskId.`,
 					);
 				}
 			}

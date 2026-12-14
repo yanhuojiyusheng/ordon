@@ -149,6 +149,23 @@ it("deliver tool validation: auto-binds single task, allows omitting optional fi
 	const ambiguous = await deliverTool.execute("d5", { summary: "Done" }, undefined, undefined, TOOL_CTX);
 	expect(ambiguous.details).toEqual({ status: "error", ok: false });
 	expect(toolText(ambiguous)).toContain("pass taskId explicitly");
+
+	// A sole pending_review task must never be auto-bound when taskId is omitted (prevents hijacking an already-submitted task).
+	const emittedBefore = emitted.length;
+	openTasks = [{ taskId: "t-prev", state: "pending_review", deliverableVersion: 1 }];
+	const pendingHijack = await deliverTool.execute("d6", { summary: "Changes Required for another review" }, undefined, undefined, TOOL_CTX);
+	expect(pendingHijack.details).toEqual({ status: "error", ok: false });
+	expect(toolText(pendingHijack)).toContain("pending_review");
+	expect(toolText(pendingHijack)).toContain("t-prev");
+	expect(emitted.length).toBe(emittedBefore);
+
+	// When one active task coexists with a pending_review task, auto-bind picks only the active task.
+	openTasks = [
+		{ taskId: "t-prev", state: "pending_review", deliverableVersion: 1 },
+		{ taskId: "t-active", state: "active" },
+	];
+	const okActive = await deliverTool.execute("d7", { summary: "Delivered active task." }, undefined, undefined, TOOL_CTX);
+	expect(okActive.details).toMatchObject({ status: "submitted", taskId: "t-active", version: 1 });
 });
 
 it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches v1 path, v2 pointer receipt (>1000 chars), finish preserves v2 and archives history", async () => {

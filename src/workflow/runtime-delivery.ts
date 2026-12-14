@@ -1742,11 +1742,15 @@ export class DeliveryController {
 						}
 						// The member's `expectedVersion` can be stale (a sibling front end bumped the version, a crash orphaned a file on disk, or `[TASKS]`
 						// was built from an older ledger): the rework/renumber rules are decided by the **authoritative** version, not by the member's copy.
-						// A rework submission is decided by the **commit history**, never by the allocated number: a leftover file from an interrupted attempt
-						// can push a first-ever submission to v2, which must not be mistaken for a second round that owes a `reworkResponse`.
+						// A rework submission is decided by the **commit history** (or an already-reported `pending_review` row), never by the allocated number:
+						// a leftover file from an interrupted attempt can push a first-ever submission to v2, which must not be mistaken for a second round that owes a `reworkResponse`,
+						// while a task already reported done into `pending_review` must not be overwritten without an explicit `reworkResponse`.
 						const recheck = validateDeliverable(deliverable.fields, {
 							version: delVersion,
-							requireReworkResponse: committedVersion >= 1 || (rec.reworkCount ?? 0) > 0,
+							requireReworkResponse:
+								committedVersion >= 1 ||
+								(rec.reworkCount ?? 0) > 0 ||
+								(rec.state === "pending_review" && rec.reportedDone === true),
 						});
 						if (!recheck.ok) {
 							const staleExpected = deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== delVersion;

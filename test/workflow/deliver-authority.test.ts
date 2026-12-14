@@ -853,3 +853,26 @@ it("legacy row without digest: an identical retry at the committed version is st
 		},
 	);
 });
+
+it("pending_review guard: an already reported-done pending_review task cannot be overwritten without reworkResponse even when deliverableVersion is 0", async () => {
+	const taskId = "t-reported-pending";
+	await deliverProject(
+		"deliver-authority-reported-pending",
+		(paths) => seedTask(paths, taskId, { state: "pending_review", reportedDone: true, lastReportText: "earlier done report" }),
+		async ({ rt, paths }) => {
+			const hijack = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-hijack-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "unrelated review verdict" },
+				body: "unrelated review verdict",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(hijack.ok, `must refuse overwriting a reported-done pending_review task without reworkResponse: ${hijack.text}`).toBe(false);
+			expect(hijack.text).toMatch(/reworkResponse/i);
+			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 1, 1))).toBe(false);
+			expect(readTaskLedger(paths).get(taskId)?.lastReportText).toBe("earlier done report");
+		},
+	);
+});
