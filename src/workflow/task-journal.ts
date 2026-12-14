@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, reportFile, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, memberPathInside, reportFile, reportFileIfInside, type StewardPaths } from "../project/paths.js";
 import {
 	readTaskLedger,
 	readTaskLedgerState,
@@ -91,6 +91,27 @@ export function reportStatKey(path: string): string {
  * time is compared against this round's start time - a report older than the start must be the stale report of the previous round (so rework is still
  * needed); anything newer means this round already reported and must not be restored as in flight by `resumeTasks`.
  */
+/** Verify that a persisted `reportPath` still resolves strictly inside the team's `members/`, `deliverables/`, or legacy `reports/` roots. */
+function isContainedReportPath(paths: StewardPaths, candidate: string): boolean {
+	if (memberPathInside(paths, candidate)) return true;
+	if (memberPathInside({ root: paths.root, members: join(paths.root, "deliverables") }, candidate)) return true;
+	if (memberPathInside({ root: paths.root, members: join(paths.root, "reports") }, candidate)) return true;
+	return false;
+}
+
+function resolveReadableReportPath(
+	paths: StewardPaths,
+	persistedPath: string | undefined,
+	taskId: string,
+	target?: string,
+	generation?: number,
+): string | undefined {
+	if (persistedPath) {
+		return isContainedReportPath(paths, persistedPath) ? persistedPath : undefined;
+	}
+	return reportFileIfInside(paths, taskId, target, generation);
+}
+
 export function isTaskReportSettled(
 	paths: StewardPaths,
 	task: Pick<
@@ -98,7 +119,17 @@ export function isTaskReportSettled(
 		"taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey" | "acceptedAt" | "started"
 	> & Partial<Pick<StoredTask, "target" | "generation">> & { reportPath?: string },
 ): boolean {
-	const file = task.reportPath ?? reportFile(paths, assertSafeName(task.taskId, "task id"), task.target, task.generation);
+	const file = resolveReadableReportPath(
+		paths,
+		task.reportPath,
+		assertSafeName(task.taskId, "task id"),
+		task.target,
+		task.generation,
+	);
+	// Read-side degradation: an escaped member directory (or persisted reportPath symlinked outside team roots) means the report
+	// path cannot even be trusted, so settlement cannot be proven - answer false instead of reading outside or aborting.
+	// The write side stays strict (see the `reportPath: reportFile(...)` in `startTask`).
+	if (!file) return false;
  // Only one lstat snapshot: it proves "a readable regular file exists" and yields key/mtime at once, so the file cannot vanish between two stats and
  // turn "missing" into "settled" against a stale priorReportKey.
 	const snap = reportSnapshot(file);
@@ -124,10 +155,13 @@ export function isTaskReportSettled(
  */
 export function isDeliveredAwaitingReview(
 	paths: StewardPaths,
-	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId" | "reportPath"> & Partial<Pick<UnifiedTaskRecord, "target" | "generation">>,
+	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId"> &
+		Partial<Pick<UnifiedTaskRecord, "reportPath" | "target" | "generation">>,
 ): boolean {
 	if (rec.state !== "pending_review" || rec.reportedDone !== true) return false;
-	return reportSnapshot(rec.reportPath ?? reportFile(paths, rec.taskId, rec.target, rec.generation)) !== undefined;
+	const file = resolveReadableReportPath(paths, rec.reportPath, rec.taskId, rec.target, rec.generation);
+	// An escaped member directory or out-of-bounds persisted reportPath cannot prove the report landed; never throw or follow it.
+	return file !== undefined && reportSnapshot(file) !== undefined;
 }
 
 function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
@@ -154,12 +188,22 @@ function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 	};
 }
 
-export function readTasks(paths: StewardPaths): StoredTask[] {
+export function readTasks(paths: StewardPaths, options: { onWarning?: (message: string) => void } = {}): StoredTask[] {
 	const ledger = readTaskLedger(paths);
 	const out: StoredTask[] = [];
 	for (const rec of ledger.values()) {
 		const stored = toStoredTask(rec);
-		if (stored && !isDeliveredAwaitingReview(paths, rec) && !isTaskReportSettled(paths, { ...stored, reportPath: rec.reportPath })) out.push(stored);
+		if (!stored) continue;
+		// Validate both persisted and lazily-derived report paths against team storage roots so a later symlink swap on
+		// `members/<dir>` cannot trick readTasks into lstat'ing an outside file or aborting startup.
+		const reportPath = resolveReadableReportPath(paths, rec.reportPath, rec.taskId, rec.target, rec.generation);
+		if (!reportPath) {
+			options.onWarning?.(
+				`task ${rec.taskId} has no usable report path: the member directory resolves outside the members root; dropping it from the in-flight list instead of aborting the ledger read`,
+			);
+			continue;
+		}
+		if (!isDeliveredAwaitingReview(paths, { ...rec, reportPath }) && !isTaskReportSettled(paths, { ...stored, reportPath })) out.push(stored);
 	}
 	return out;
 }
@@ -254,6 +298,9 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 					...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 					text: task.text,
 					state: "active",
+					// Write path: this stays strict on purpose. Registering a task row for an escaped member directory must refuse
+					// (unlike the read side, which degrades: `reportFileIfInside` in `isTaskReportSettled`/`isDeliveredAwaitingReview`
+					// and `readTasks`), because a silently degraded row would let later reads believe a report exists elsewhere.
 					reportPath: reportFile(paths, task.taskId, task.target, task.generation),
 					createdAt: task.acceptedAt,
 					generation: task.generation,

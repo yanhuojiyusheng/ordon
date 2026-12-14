@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
-import { legacyLogFile, reportFile, type StewardPaths } from "../project/paths.js";
+import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -161,7 +161,13 @@ function normalizeLedgerText(text: unknown): string {
 	return "";
 }
 
-function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRecord {
+/**
+ * Lift a v1 legacy snapshot row into the unified record shape **without** resolving its deliverable report path.
+ *
+ * `reportFile` is deliberately left to the per-row caller (`readTaskLedger`): computing it here made a single member directory that
+ * escapes `members/` throw while lifting, which aborted the whole snapshot read and made every other row look corrupt.
+ */
+function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPath"> {
 	return {
 		taskId: task.taskId,
 		target: task.target,
@@ -171,7 +177,6 @@ function liftLegacyJournal(paths: StewardPaths, task: StoredTask): UnifiedTaskRe
 		...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 		text: task.text,
 		state: "active",
-		reportPath: reportFile(paths, task.taskId, task.target, task.generation),
 		createdAt: task.acceptedAt,
 		generation: task.generation,
 		run: {
@@ -388,7 +393,7 @@ function legacyUnverifiedMessage(paths: StewardPaths, unproven: readonly string[
 }
 
 function snapshotUnmergedMessage(paths: StewardPaths, invalid: readonly string[]): string {
-	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${paths.tasks}`;
+	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an unusable legacy entry (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${paths.tasks}`;
 }
 
 function mergeLegacyAssigned(
@@ -610,7 +615,21 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					);
 					continue;
 				}
-				const lifted = liftLegacyJournal(paths, entry as unknown as StoredTask);
+				let lifted: Omit<UnifiedTaskRecord, "reportPath">;
+				let liftedReportPath: string;
+				try {
+					lifted = liftLegacyJournal(entry as unknown as StoredTask);
+					// The report path is resolved per row (and only here) so one escaped member directory cannot take the snapshot read down.
+					// Read/write distinction: this is the *read* side (v1 snapshot load), so an escape skips the row with one
+					// diagnostic; the v2 write path keeps calling `reportFile` strictly and still refuses an escaped member.
+					liftedReportPath = reportFile(paths, taskId, lifted.target, lifted.generation);
+				} catch (error) {
+					if (error instanceof MemberPathEscapeError || error instanceof SessionFileEscapeError) {
+						snapshotInvalid.push(`record #${index + 1} (taskId=${taskId}) ${error.message}`);
+						continue;
+					}
+					throw error;
+				}
 				const liftedTaskId = taskId;
 				if (map.has(liftedTaskId)) {
 					throw new TaskLedgerCorruptError(
@@ -618,7 +637,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 						`legacy snapshot record #${index + 1} (taskId=${liftedTaskId}) duplicates the taskId of an earlier record; loading both is impossible and one row would be silently dropped on the next write`,
 					);
 				}
-				map.set(liftedTaskId, { ...lifted, taskId: liftedTaskId, state: state as TaskLifecycleState });
+				map.set(liftedTaskId, { ...lifted, taskId: liftedTaskId, reportPath: liftedReportPath, state: state as TaskLifecycleState });
 			}
 			if (snapshotInvalid.length > 0) options.onSnapshotFault?.(snapshotUnmergedMessage(paths, snapshotInvalid));
 		}

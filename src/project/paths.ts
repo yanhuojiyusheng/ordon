@@ -593,11 +593,16 @@ export function memberDir(
 		// honoring it keeps status/notes/deliverables next to the session file already recorded in the roster.
 		return isGeneratedMemberDirName(dirName, name, generation) ? parent : undefined;
 	};
-	return (
+	const dir =
 		resolveInside(recordedSessionFile) ??
 		resolveInside(lookupRecordedMemberSessionFile(paths, name, generation)) ??
-		join(paths.members, memberDirName(name, generation))
-	);
+		join(paths.members, memberDirName(name, generation));
+	// Exit check: a `members/<dir>` (or `members/`) symlink pointing outside the members root must fail loudly here, because
+	// every per-member artifact (status, notes, deliverables, worktrees) is derived from this directory.
+	if (!pathWithinMembers({ root: baseRoot, members: membersRoot }, dir)) {
+		throw new MemberPathEscapeError(name, dir, membersRoot, "member directory");
+	}
+	return dir;
 }
 
 /**
@@ -936,14 +941,18 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
 		try {
 			return realpathSync(probe);
 		} catch (error) {
-			if ((error as { code?: string }).code !== "ENOENT") return undefined;
+			const code = (error as { code?: string }).code;
+			// `ENOTDIR` means an ancestor is a plain file (e.g. a deliverables directory blocked on purpose): climb past it
+			// exactly like a missing leaf so the containment check can still judge the nearest existing ancestor.
+			if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
 			// An existing component whose target is missing is a dangling symlink: do not climb past it, because the
 			// eventual target may appear outside the members root.
 			try {
 				lstatSync(probe);
 				return undefined;
 			} catch (lstatError) {
-				if ((lstatError as { code?: string }).code !== "ENOENT") return undefined;
+				const lstatCode = (lstatError as { code?: string }).code;
+				if (lstatCode !== "ENOENT" && lstatCode !== "ENOTDIR") return undefined;
 			}
 			const parent = dirname(probe);
 			if (parent === probe) return undefined;
@@ -981,7 +990,8 @@ function pathWithinMembers(paths: Pick<StewardPaths, "root" | "members">, record
 		lstatSync(candidate);
 		leafExists = true;
 	} catch (error) {
-		if ((error as { code?: string }).code !== "ENOENT") return false;
+		const code = (error as { code?: string }).code;
+		if (code !== "ENOENT" && code !== "ENOTDIR") return false;
 	}
 	if (!leafExists) {
 		const ancestor = realPathOfExistingAncestor(candidate);
@@ -993,6 +1003,11 @@ function pathWithinMembers(paths: Pick<StewardPaths, "root" | "members">, record
 	} catch {
 		return false;
 	}
+}
+
+/** Whether a path resolves strictly inside the team's `members` root (absolute or root-relative, lexical + realpath; see `pathWithinMembers`). */
+export function memberPathInside(paths: Pick<StewardPaths, "root" | "members">, candidate: string): boolean {
+	return pathWithinMembers(paths, candidate);
 }
 
 /** One recorded or default session path resolves outside the team's `members` root, so it must never be opened. */
@@ -1107,6 +1122,29 @@ export function reportFile(
 		);
 	}
 	return join(paths.root, "deliverables", `${taskId}.md`);
+}
+
+/**
+ * Report path for **read/derivation** call sites (settlement checks, department lookup, archives, delivery pointers).
+ *
+ * A member directory that escapes `members/` yields `undefined` instead of throwing: the read side degrades (skips the row,
+ * falls back to the team-level file, or answers "cannot prove settled") so one broken member cannot abort startup or a
+ * dispatch, exactly like status/notes/report reads. The **write** side must keep calling `reportFile` directly: registering a
+ * task row for an escaped member still refuses the ledger write.
+ */
+export function reportFileIfInside(
+	paths: Pick<StewardPaths, "root" | "members">,
+	taskId: string,
+	owner?: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string | undefined {
+	try {
+		return reportFile(paths, taskId, owner, generation, recordedSessionFile);
+	} catch (error) {
+		if (error instanceof MemberPathEscapeError || error instanceof SessionFileEscapeError) return undefined;
+		throw error;
+	}
 }
 
 /** Member handover note path (`members/<dir>/notes.md`). */

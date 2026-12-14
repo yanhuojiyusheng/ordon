@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { type NotPromise, ProjectBusyError } from "../project/lock.js";
-import { reportFile, type StewardPaths } from "../project/paths.js";
+import { reportFile, reportFileIfInside, type StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
@@ -1141,9 +1141,12 @@ export class WorktreeCoordinator {
 			? (team.members[record.owner]?.sessionFile ??
 				team.recalls?.find((entry) => entry.name === record.owner)?.member.sessionFile)
 			: undefined;
+		// Read-side degradation: the department lookup only enriches a verdict, so an escaped member directory falls back to
+		// the team-level file instead of aborting the resolver (the write side keeps `reportFile` strict).
 		const rpt =
 			taskRec?.reportPath ??
-			reportFile(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1, ownerSession);
+			reportFileIfInside(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1, ownerSession) ??
+			reportFile(this.paths, record.taskId);
 		if (existsSync(rpt)) {
 			try {
 				const raw = readFileSync(rpt, "utf8");

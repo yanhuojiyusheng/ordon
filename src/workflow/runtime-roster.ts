@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { withStateLock } from "../project/lock.js";
-import { assertSafeName, memberSessionFile, reportFile } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, reportFile, reportFileIfInside } from "../project/paths.js";
 import { upOf, writeMemberPersona } from "../prompts/roles.js";
 import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import {
@@ -1761,7 +1761,7 @@ export class RosterController {
 		const reports: string[] = [];
 		const status = this.host.tracker.get(member.name);
 		const assigned = new Map<string, { target: string; text: string }>();
-		for (const task of readTasks(this.host.paths)) {
+		for (const task of readTasks(this.host.paths, { onWarning: (message) => this.host.onWarning(message) })) {
 			if (this.host.isCurrentTask(task)) assigned.set(task.taskId, task);
 		}
 		for (const [id, task] of this.host.pending) assigned.set(id, task);
@@ -1773,10 +1773,13 @@ export class RosterController {
 		for (const [taskId, pending] of assigned) {
 			if (pending.target !== member.name) continue;
 			const ledgerRec = this.host.assignedTasks.get(taskId);
+			// Read-side degradation: an archive is a handover record, not a write, so an escaped member directory falls back to
+			// the team-level file (and the member still leaves the roster) instead of aborting the firing.
 			const reportPath =
 				ledgerRec?.reportPath ??
 				ledgerRec?.deliverablePath ??
-				reportFile(this.host.paths, taskId, member.name, member.generation ?? 1, member.sessionFile);
+				reportFileIfInside(this.host.paths, taskId, member.name, member.generation ?? 1, member.sessionFile) ??
+				reportFile(this.host.paths, taskId);
 			const hasReport = existsSync(reportPath);
 			const digest = hasReport ? readReportDigest(reportPath) : {};
 			const running = status?.taskId === taskId && (status.state === "running" || status.state === "stuck" || status.state === "waiting");

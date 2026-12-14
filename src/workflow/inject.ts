@@ -8,7 +8,15 @@
  * 4. **Inject nothing when there is nothing to say**: not in the mode, no members and nothing to remind -> return undefined.
  */
 
-import { memberDirName, notesFile, STEWARD_DIR, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import {
+	MemberPathEscapeError,
+	memberDirName,
+	notesFile,
+	SessionFileEscapeError,
+	STEWARD_DIR,
+	taskBodyHint,
+	type StewardPaths,
+} from "../project/paths.js";
 import {
 	ancestorManagersOf,
 	childDepartments,
@@ -604,8 +612,21 @@ function boardHintPath(paths: StatePaths | undefined): string {
 	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
 }
 
-function notesHintPath(paths: StatePaths | undefined, memberName: string, generation = 1, recordedSessionFile?: string): string {
-	return paths ? notesFile(paths, memberName, generation, recordedSessionFile) : `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
+function notesHintPath(
+	paths: StatePaths | undefined,
+	memberName: string,
+	generation = 1,
+	recordedSessionFile?: string,
+): string | undefined {
+	if (!paths) return `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
+	// Read-side degradation: the pointer only saves a `read` call, so an escaped member directory drops the pointer instead
+	// of failing the whole member context injection. The path layer still refuses every actual read/write of that file.
+	try {
+		return notesFile(paths, memberName, generation, recordedSessionFile);
+	} catch (error) {
+		if (error instanceof MemberPathEscapeError || error instanceof SessionFileEscapeError) return undefined;
+		throw error;
+	}
 }
 
 function taskBodyHintPath(
@@ -954,14 +975,17 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		const cut = notesCut;
 		let hint = "";
 		if (cut.truncated) {
+			const notesPointer = notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile);
 			if (taskNoteSections.length > 0 && projectNotes) {
-				hint = `\n… [truncated; full notes: get_task({ taskId }) / read ${notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile)}]`;
+				const pointer = notesPointer ? `get_task({ taskId }) / read ${notesPointer}` : "get_task({ taskId })";
+				hint = `\n… [truncated; full notes: ${pointer}]`;
 			} else if (taskNoteSections.length === 1) {
 				hint = `\n… [truncated; full task notes: get_task({ taskId: "${actionableForNotes[0]!.taskId}" })]`;
 			} else if (taskNoteSections.length > 1) {
 				hint = "\n… [truncated; full task notes: get_task({ taskId })]";
 			} else {
-				hint = `\n… [truncated; full notes: read ${notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile)}]`;
+				const pointer = notesPointer ? `read ${notesPointer}` : "get_task({ taskId })";
+				hint = `\n… [truncated; full notes: ${pointer}]`;
 			}
 		}
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);

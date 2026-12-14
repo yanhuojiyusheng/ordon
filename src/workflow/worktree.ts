@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
 	memberDir,
+	memberPathInside,
 	normalizeTeamName,
 	STEWARD_DIR,
 	STEWARD_LOCK_DIR,
@@ -623,6 +624,33 @@ function canonicalDir(dir: string): string {
 	}
 }
 
+/**
+ * Whether a member-owned worktree path is only *lexically* inside `members/` (department and unassigned scenes live under `<state>/worktrees` and are exempt).
+ *
+ * The lexical check must come first: a `members/<dir>` symlink still spells `members/...`, so only the realpath decides whether the write lands outside.
+ */
+function memberOwnedWorktreePath(state: string, path: string): boolean {
+	const members = resolve(state, "members");
+	const candidate = resolve(path);
+	const rel = relative(members, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Refuse a member-owned isolated path that escapes `members/` through an outside (or dangling) symlink.
+ *
+ * `git worktree add`, the directory `mkdir` and the removal fallback `rmSync(record.path, …)` all follow symlinks, so a
+ * tampered `members/<dir>` or `members/<dir>/worktrees` would create or delete scenes outside the team's storage.
+ */
+function assertMemberWorktreeInside(state: string, path: string, what: "create" | "remove"): void {
+	if (!memberOwnedWorktreePath(state, path)) return;
+	if (memberPathInside({ root: state, members: join(state, "members") }, resolve(path))) return;
+	throw new WorktreeError(
+		`refusing to ${what} ${path}: its member directory resolves outside ${join(state, "members")} (fix the members directory or the recorded session path)`,
+		`拒绝${what === "create" ? "创建" : "删除"} ${path}：其成员目录解析到 ${join(state, "members")} 之外（请修复成员目录或记录的会话路径）`,
+	);
+}
+
 function isAnyStewardManagedBranch(branch: string): boolean {
 	return branch.startsWith("steward/") || branch.startsWith("steward-team/");
 }
@@ -932,6 +960,14 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 							: join(state, "worktrees", slug(taskId)),
 				);
 				const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;
+				// Member-owned scenes must also stay inside `members/` once the symlinked member directory is resolved: a rebuild
+				// that adopts an outside target hands it to cleanup/prune as a deletable scene.
+				if (
+					typeof owner === "string" &&
+					owner &&
+					!(kind === "department" || looksLikeDepartmentId(taskId)) &&
+					!memberPathInside({ root: state, members: join(state, "members") }, path)
+				) continue;
 				records.set(path, {
 					taskId,
 					root,
@@ -1756,6 +1792,8 @@ export function createWorktree(input: {
 		ownerSessionFile: input.ownerSessionFile,
 	});
 	const branch = worktreeBranch(input.taskId, teamName);
+	// The checkout, its directory and its registration all write through the path: refuse before anything lands outside `members/`.
+	assertMemberWorktreeInside(stewardRoot(anchor, teamName), path, "create");
 	// `git worktree add` checks out the whole repository and can take arbitrarily long: these git sub-processes (including directory creation) all run outside the lock.
 	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
 	// which the user sees as "cannot write the task ledger… please retry later" with an unbounded window.
@@ -2792,6 +2830,14 @@ export function removeWorktree(
 	options: { force?: boolean; teamName?: string } = {},
 ): { ok: boolean; reason?: string; reasonZh?: string } {
 	const force = options.force === true;
+	// A removable member scene must still resolve inside `members/`: otherwise the `rmSync` fallback below follows the symlink and deletes an outside directory.
+	try {
+		assertMemberWorktreeInside(stewardRoot(record.stateRoot ?? record.root, options.teamName), record.path, "remove");
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		const messageZh = error instanceof WorktreeError ? error.messageZh : message;
+		return { ok: false, reason: message, reasonZh: messageZh };
+	}
 	// Compare after normalization: raw string equality does not imply different repositories under symlinked worktrees or macOS /var→/private/var,
 	// and a bare comparison would report a normal worktree as "actual branch differs from the record" and refuse deletion. Same criterion as mergeWorktree/dropWorktree.
 	// Take realpath first (resolvable only while the directory still exists); it is still needed afterwards to derive the task index file.
