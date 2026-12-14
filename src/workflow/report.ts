@@ -68,16 +68,24 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
 const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*(?:"[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
 const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+(?:"[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
-const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16})\b/g;
+const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
 const URL_CRED_RE = /(\b(?:https?|postgres(?:ql)?):\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 /**
- * Colon-separated credential headers (`Cookie: …`, `X-Api-Key: …`, `Authorization: Bearer …`).
+ * Colon-separated credential headers (`Cookie: …`, `X-Api-Key: …`, `Authorization: Digest …`).
  *
- * Only a line start or the opening quote of a `-H` argument may precede the header name: ordinary prose (`the cookie policy: …`)
- * and JSON notes keep their colon separators, while a real header line and a quoted curl header both lose their value.
+ * A line-start (or indented) header value runs to the end of the line: quoted parameters and loose `,`/`;`/space separators
+ * must all be masked (`Cookie: a="x" ; b=SECRET`, `Authorization: Digest username="u" response="SECRET"`). The header is
+ * line-scoped, so surrounding report text stays intact, and ordinary prose (`the cookie policy: …`) never matches this anchored form.
  */
 const HEADER_CRED_RE =
-	/(^[ \t]*|["'])((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)("[^"\n]*"|'[^'\n]*'|[^"'\r\n]+)/gim;
+	/(^[ \t]*)((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)([^\r\n]+)/gim;
+/**
+ * A header inside a quoted argument (`-H "Cookie: …"`, JSON header objects) must end at its own closing quote, otherwise the
+ * URL after a curl flag or the next JSON key would be swallowed. Quoted forms accept escaped quotes, and the bare form also
+ * keeps `\"` escapes together so a quoted curl argument stays parseable by `FLAG_HEADER_CRED_RE`.
+ */
+const QUOTED_HEADER_CRED_RE =
+	/(["'])((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:\\.|[^"'\\\r\n])+)/gim;
 /**
  * Credential headers embedded mid-sentence (`done PRIVATE-TOKEN: <secret> was used`).
  *
@@ -90,13 +98,13 @@ const INLINE_TOKEN_HEADER_CRED_RE =
 /**
  * Inline `Authorization`/`Proxy-Authorization` needs a real scheme: a bare `authorization: required` in prose stays green,
  * while `token`, `Bearer`, `Basic` and `Negotiate` values are masked. Digest/AWS4 params are handled separately below because
- * their value contains quoted, comma-separated fields and must not leave a later `response=`/`Signature=` field behind.
+ * their value contains quoted, comma- or space-separated fields and must not leave a later `response=`/`Signature=` field behind.
  */
 const INLINE_AUTH_CRED_RE =
 	/((?:^|[^\w-])(?:proxy-)?authorization\s*"?\s*:\s*(?:Bearer|Basic|Token|Negotiate)\b[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
-/** Digest/AWS4 `Authorization` parameters: mask the whole parameter list, stopping before the following prose. */
+/** Digest/AWS4 `Authorization` parameters (comma- or space-separated, with escaped-quote support): mask the whole parameter list, stopping before following prose. */
 const INLINE_DIGEST_AUTH_CRED_RE =
-	/((?:^|[^\w-])(?:proxy-)?authorization\s*"?\s*:\s*(?:Digest|AWS4-HMAC-SHA256)\b[ \t]+)(?:[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\s,]+))(?:,[ \t]*[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\s,]+))*/gi;
+	/((?:^|[^\w-])(?:proxy-)?authorization\s*"?\s*:\s*(?:Digest|AWS4-HMAC-SHA256)\b[ \t]+)(?:[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))(?:(?:[ \t]*,[ \t]*|[ \t]+)[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))*/gi;
 /**
  * Inline cookies must contain `name=value` pairs (or a credential-shaped bare token), and the header name is matched
  * case-insensitively because HTTP header names are case-insensitive (`cookie`, `cOoKiE`, `cOOKIE`). A `/`, `?` or `&`
@@ -116,9 +124,10 @@ const INLINE_COOKIE_BARE_RE =
 	/((?:^|[^\w-/&?])(?<!\b(?:the|a|this|your|our|their)\s)(?:cookie|set-cookie)\s*"?\s*:\s*)([^\s"';|&,]+)/gi;
 /**
  * `curl -H/--header` arguments are a single shell token, so their value must not swallow the following URL.
- * Redact only when the token itself is a credential header; the header name list mirrors `HEADER_CRED_RE` plus `PRIVATE-TOKEN`/`X-Gitlab-Token`.
+ * Redact only when the token itself is a credential header (the whole value is masked, keeping the wrapping quotes); escaped
+ * quotes inside a quoted argument are part of that token, so they must not end the match early.
  */
-const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s;|&]+)/gi;
+const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+))("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s;|&]+)/gi;
 /**
  * Credential options of the real HTTP clients (`curl -u user:pass`, `curl --user user:pass`, `curl --user=user:pass`).
  *
@@ -143,9 +152,21 @@ function redactInlineHeaderValue(prefix: string, value: string): string {
 	return core === "[REDACTED]" ? `${prefix}${value}` : `${prefix}[REDACTED]${trailing}`;
 }
 
+/** Mask a header value keeping its wrapping quote style, so masked text stays stable across repeated redaction. */
+function maskHeaderValue(prefix: string, header: string, value: string): string {
+	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
+	return `${prefix}${header}${quote}[REDACTED]${quote}`;
+}
+
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
 	return text
+		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
+			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
+			const inner = quote ? arg.slice(1, -1) : arg;
+			const parsed = /^((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*:\s*)(.*)$/i.exec(inner);
+			return parsed ? `${prefix}${quote}${parsed[1]}[REDACTED]${quote}` : _match;
+		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(SECRET_ASSIGN_RE, "$1[REDACTED]")
 		.replace(FLAG_SECRET_EQ_RE, "$1$2=[REDACTED]")
@@ -153,20 +174,12 @@ export function redactCommandSecrets(text: string): string {
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
 		.replace(URL_CRED_RE, "$1[REDACTED]@")
+		.replace(HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
+		.replace(QUOTED_HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
 		.replace(INLINE_COOKIE_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_COOKIE_BARE_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
-		.replace(HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => {
-			const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
-			return `${prefix}${header}${quote}[REDACTED]${quote}`;
-		})
 		.replace(INLINE_TOKEN_HEADER_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
-		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
-			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
-			const inner = quote ? arg.slice(1, -1) : arg;
-			const parsed = /^((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*:\s*)(.*)$/i.exec(inner);
-			return parsed ? `${prefix}${quote}${parsed[1]}[REDACTED]${quote}` : _match;
-		})
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]");
@@ -630,10 +643,10 @@ export function summarizeReceipt(
 ): string {
 	if (error) {
 		const base = `[task ${taskId} failed] ${redactCommandSecrets(error.trim())}`;
-		const raw = timeoutDetail ? `${base}\n${timeoutDetail}` : base;
+		const raw = timeoutDetail ? `${base}\n${redactCommandSecrets(timeoutDetail)}` : base;
 		return raw.length <= limit ? raw : withReceiptSuffix(raw, ` (see ${reportFileName})`, limit);
 	}
-	const trimmed = reply.trim();
+	const trimmed = redactCommandSecrets(reply.trim());
 	if (!trimmed) return `(no body output; see ${reportFileName})`;
 	if (trimmed.length <= limit) return trimmed;
 

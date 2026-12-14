@@ -6,8 +6,15 @@
  * flags are not damaged by the new rules.
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it } from "vitest";
-import { redactCommandSecrets, renderReport } from "../../src/workflow/report.ts";
+import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { redactCommandSecrets, renderReport, summarizeReceipt } from "../../src/workflow/report.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { writeTaskLedger } from "../../src/workflow/task-store.ts";
+import { freshProject, trackRuntime } from "../helpers/fixture.ts";
+import { runtimeInternals } from "./_ledger-fixture.ts";
 
 const SECRET_COOKIE = "sess-9f3a1c7d";
 const SECRET_KEY = "key-7c2e1d4b";
@@ -267,9 +274,143 @@ it("masks inline colon credential headers while keeping surrounding prose and or
 	expect(redactCommandSecrets(proseShortBare), "prose short bare value must stay green").toBe(proseShortBare);
 });
 
-it("masks bare AWS access key ids in prose", () => {
-	const key = "AKIAABCDEFGHIJKLMNOP";
-	const safe = redactCommandSecrets(`deploy used ${key} to upload`);
-	expect(safe.includes(key), `a bare AKIA key must not survive: ${safe}`).toBe(false);
-	expect(safe.includes("deploy used [REDACTED] to upload"), `the surrounding prose stays readable: ${safe}`).toBe(true);
+it("masks bare AWS IAM (AKIA) and STS temporary (ASIA) access key ids in prose", () => {
+	for (const key of ["AKIAABCDEFGHIJKLMNOP", "ASIAABCDEFGHIJKLMNOP"]) {
+		const safe = redactCommandSecrets(`deploy used ${key} to upload`);
+		expect(safe.includes(key), `a bare AWS key (${key}) must not survive: ${safe}`).toBe(false);
+		expect(safe.includes("deploy used [REDACTED] to upload"), `the surrounding prose stays readable: ${safe}`).toBe(true);
+	}
+});
+
+it("masks space-separated Digest/AWS4 parameters, line-start headers with loose separators, and escaped quotes inside curl -H", () => {
+	const values = [SECRET_COOKIE, SECRET_KEY, SECRET_TOKEN, SECRET_PW];
+	const lines = [
+		`Cookie: a="x" ; b=${SECRET_COOKIE}`,
+		`Cookie: a="x" , b=${SECRET_COOKIE}`,
+		`Set-Cookie: a=1,"${SECRET_COOKIE}"`,
+		`Authorization: Digest username="u", response="${SECRET_TOKEN}"`,
+		`Authorization: Digest username="u" response="${SECRET_TOKEN}"`,
+		`Authorization: AWS4-HMAC-SHA256 Credential=${SECRET_KEY} Signature=${SECRET_TOKEN} SignedHeaders=host;x-amz-date`,
+		`proxy-authorization: Digest username="u" , response="${SECRET_TOKEN}"`,
+		`done Authorization: Digest username="u" response="${SECRET_TOKEN}" was used`,
+	];
+	for (const line of lines) {
+		const redacted = redactCommandSecrets(line);
+		for (const value of values) expect(redacted.includes(value), `no value may survive (${line}): ${redacted}`).toBe(false);
+	}
+	const inlineSpaceDigest = redactCommandSecrets(`done Authorization: Digest username="u" response="${SECRET_TOKEN}" was used`);
+	expect(inlineSpaceDigest).toBe("done Authorization: Digest [REDACTED] was used");
+
+	const commands = [
+		`curl -H 'Cookie: a="x" ; b=${SECRET_COOKIE}' https://api.example.com/v1`,
+		`curl -H "Cookie: a=\\"x\\" ; b=${SECRET_COOKIE}" https://api.example.com/v1`,
+		`curl --header "proxy-authorization: Digest username=\\"u\\", response=\\"${SECRET_TOKEN}\\"" https://api.example.com/v1`,
+		`curl --header "Authorization: Digest username=\\"u\\" response=\\"${SECRET_TOKEN}\\"" https://api.example.com/v1`,
+	];
+	for (const command of commands) {
+		const redacted = redactCommandSecrets(command);
+		for (const value of values) expect(redacted.includes(value), `no value may survive (${command}): ${redacted}`).toBe(false);
+		expect(redacted.includes("https://api.example.com/v1"), `the URL after the header stays readable (${command}): ${redacted}`).toBe(true);
+	}
+	const once = redactCommandSecrets(commands.join("\n"));
+	expect(redactCommandSecrets(once), `double redaction must be stable: ${once}`).toBe(once);
+});
+
+it("redacts secrets in summarizeReceipt, persisted tasks.json lastReportText, and progress/blocker receipts", async () => {
+	const stsKey = "ASIAABCDEFGHIJKLMNOP";
+	const digestSecret = "digest-sec-81ab22";
+	const summaryReply = summarizeReceipt(
+		`Summary: checked Authorization: Digest username="u" response="${digestSecret}" with ${stsKey}`,
+		undefined,
+		"t-sum-1",
+		"t-sum-1.md",
+	);
+	expect(summaryReply).not.toContain(stsKey);
+	expect(summaryReply).not.toContain(digestSecret);
+
+	const { dir, paths, team } = freshProject("redaction-runtime-sinks");
+	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const taskId = "t-redact-sink-1";
+	writeTaskLedger(
+		paths,
+		new Map([
+			[
+				taskId,
+				{
+					taskId,
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "boss",
+					text: "verify redaction sinks",
+					state: "active",
+					reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+					createdAt: Date.now(),
+					generation: 1,
+				},
+			],
+		]),
+	);
+	const bossInbox: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-redact-sinks",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossInbox.push(text);
+		},
+		onWarning: () => {},
+	});
+	trackRuntime(rt);
+	try {
+		rt.start();
+		const sender = runtimeInternals(rt).team.members.w1!;
+		runtimeInternals(rt).delivery.deliverReport(sender, {
+			kind: "report",
+			generation: 1,
+			escalate: false,
+			text: `progress hit ${stsKey} and Authorization: Digest username="u" response="${digestSecret}"`,
+			reportKind: "progress",
+			taskId,
+		});
+		runtimeInternals(rt).delivery.deliverReport(sender, {
+			kind: "report",
+			generation: 1,
+			text: `blocked on ${stsKey}`,
+			reportKind: "blocker",
+			taskId,
+			escalate: true,
+			severity: "critical",
+			reason: `leaked ${stsKey} in reason`,
+		});
+		const reply = await rt.handleMemberRpc("w1", {
+			kind: "deliver",
+			requestId: "r-redact-1",
+			generation: 1,
+			taskId,
+			fields: {
+				summary: `fixed using ${stsKey} and Authorization: Digest username="u" response="${digestSecret}"`,
+			},
+			body: `fixed using ${stsKey} and Authorization: Digest username="u" response="${digestSecret}"`,
+		});
+		expect(reply.ok, `deliver must succeed: ${reply.text}`).toBe(true);
+
+		const rawTasks = readFileSync(paths.tasks, "utf8");
+		expect(rawTasks, "tasks.json lastReportText must never persist raw ASIA keys").not.toContain(stsKey);
+		expect(rawTasks, "tasks.json lastReportText must never persist raw space-separated Digest secrets").not.toContain(digestSecret);
+
+		const combinedInbox = bossInbox.join("\n---\n");
+		expect(combinedInbox).toContain("[progress from Lin]");
+		expect(combinedInbox).toContain("[reply from Lin]");
+		expect(combinedInbox).not.toContain(stsKey);
+		expect(combinedInbox).not.toContain(digestSecret);
+
+		if (existsSync(paths.timeline)) {
+			const rawTimeline = readFileSync(paths.timeline, "utf8");
+			expect(rawTimeline).not.toContain(stsKey);
+			expect(rawTimeline).not.toContain(digestSecret);
+		}
+	} finally {
+		rt.stop();
+	}
 });

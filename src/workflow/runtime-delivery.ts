@@ -41,7 +41,7 @@ import {
 	type DeliverableFields,
 	type DeliverableFileCheck,
 } from "./deliverable.js";
-import { clipText, renderReport, summarizeReceipt } from "./report.js";
+import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "./report.js";
 import { appendTaskHistory } from "./task-history.js";
 import {
 	messageFrom,
@@ -1820,7 +1820,7 @@ export class DeliveryController {
 						deliverableWriteError = (err as Error).message;
 					}
 				}
-				rec.lastReportText = event.text;
+				rec.lastReportText = redactCommandSecrets(event.text);
 				rec.reportedDone = true;
 				if (deliverable) {
 					if (committed) {
@@ -2174,10 +2174,10 @@ export class DeliveryController {
 			? `\n[steward] Deliverable file could not be persisted (${deliverableWriteError}); full deliverable text is included inline above.`
 			: "";
 		const deliveredBody = deliverableReceipt
-			? deliverableReceipt.text
+			? redactCommandSecrets(deliverableReceipt.text)
 			: explorerReportFile
 				? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
-				: `${event.text}${writeFailNote}`;
+				: redactCommandSecrets(`${event.text}${writeFailNote}`);
 		const donePrefix = deliverable
 			? `[deliver v${deliverableVersion ?? attemptedDeliverableVersion ?? 1} from ${from}]`
 			: `[report/done from ${from}]`;
@@ -2203,7 +2203,7 @@ export class DeliveryController {
 				department: dept || undefined,
 				summary: deliveredBody,
 			});
-			const criticalNote = criticalEscalate ? ` · critical escalation reason: ${event.reason!.trim()}` : "";
+			const criticalNote = criticalEscalate ? ` · critical escalation reason: ${redactCommandSecrets(event.reason!.trim())}` : "";
 			const header = isDone
 				? unregistered
 					? `${donePrefix}${taskTag} (delivery unregistered · not settled${criticalNote})`
@@ -2233,7 +2233,7 @@ export class DeliveryController {
 				const mgrName = upOf(this.host.team, sender);
 				const mgr = mgrName !== "boss" && !this.host.stoppingMembers.has(mgrName) ? this.host.team.members[mgrName] : undefined;
 				if (mgr && !this.host.pausedTarget(mgr.name)) {
-					const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${event.reason!.trim()})\n${deliveredBody}`;
+					const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${redactCommandSecrets(event.reason!.trim())})\n${deliveredBody}`;
 					void this.host.pool.insert(mgr.name, ccText).catch(() => {});
 				}
 			}

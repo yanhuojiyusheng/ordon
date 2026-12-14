@@ -5258,7 +5258,7 @@ export class TaskController {
 			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
 			if (rec && input.memberRole === "explorer" && (!error || reported)) {
 				if (!reported) {
-					if (finalText.trim()) rec.lastReportText = finalText;
+					if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
 					rec.reportPath = fallbackRoundReportPath;
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
@@ -5270,7 +5270,7 @@ export class TaskController {
 			}
 			if (rec && !error) {
 				if (!reported) {
-					if (finalText.trim()) rec.lastReportText = finalText;
+					if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
 					rec.reportPath = fallbackRoundReportPath;
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
