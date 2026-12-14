@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative } from "node:path";
-import { memberDeliverableFile, memberDeliverablesDir, reportFile, sessionFile } from "../project/paths.js";
+import { MemberPathEscapeError, memberDeliverableFile, memberDeliverablesDir, reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import { RackNotSentError } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
@@ -776,6 +776,35 @@ export class DeliveryController {
 		);
 	}
 
+	/**
+	 * A member directory that resolves outside `members/` must degrade, never abort a delivery: fall back to the
+	 * team-level file and record the reason as a warning.
+	 */
+	private safeReportPath(taskId: string, owner: string, generation: number, recordedSessionFile?: string): string {
+		try {
+			return reportFile(this.host.paths, taskId, owner, generation, recordedSessionFile);
+		} catch (error) {
+			if (!(error instanceof MemberPathEscapeError)) throw error;
+			this.host.onWarning(
+				`member "${owner}" directory resolves outside the members root; task ${taskId} report fell back to the team-level path`,
+			);
+			return reportFile(this.host.paths, taskId);
+		}
+	}
+
+	/** The deliverable directory, or `undefined` when the member directory escapes `members/` (caller warns). */
+	private safeMemberDeliverablesDir(owner: string, taskId: string, generation: number, recordedSessionFile?: string): string | undefined {
+		try {
+			return memberDeliverablesDir(this.host.paths, owner, generation, recordedSessionFile);
+		} catch (error) {
+			if (!(error instanceof MemberPathEscapeError)) throw error;
+			this.host.onWarning(
+				`member "${owner}" directory resolves outside the members root; task ${taskId} deliverable fell back to the team-level report`,
+			);
+			return undefined;
+		}
+	}
+
 	deliverReport(
 		sender: Member,
 		event: ReportEvent,
@@ -859,63 +888,64 @@ export class DeliveryController {
 				attemptedDeliverableVersion = undefined;
 				rec.lastReportText = event.text;
 				rec.reportedDone = true;
-				const fallbackReportPath = reportFile(
-					this.host.paths,
-					doneTaskId,
-					sender.name,
-					senderGen,
-					sender.sessionFile,
-				);
+				const fallbackReportPath = this.safeReportPath(doneTaskId, sender.name, senderGen, sender.sessionFile);
 				let delVersion: number | undefined;
 				let delPath: string | undefined;
 				if (deliverable && !this.host.closing) {
-					const delDir = memberDeliverablesDir(this.host.paths, sender.name, senderGen, sender.sessionFile);
-					const existingVersions = listDeliverableVersions(delDir, doneTaskId);
-					const lastOnDisk = existingVersions.at(-1);
-					const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastOnDisk?.version ?? 0);
-					delVersion = prevVersion + 1;
-					attemptedDeliverableVersion = delVersion;
-					delPath = memberDeliverableFile(
-						this.host.paths,
-						sender.name,
-						doneTaskId,
-						delVersion,
-						senderGen,
-						sender.sessionFile,
-					);
-					const hasLedgerPrev =
-						rec.deliverableVersion !== undefined &&
-						rec.deliverableVersion >= 1 &&
-						Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
-					const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastOnDisk?.version;
-					const previousPath = hasLedgerPrev ? rec.deliverablePath : lastOnDisk?.file;
-					const wt = this.host.worktreeOf(doneTaskId);
-					const planMd = renderPlanMarkdownSection(rec.plan);
-					try {
-						const doc = renderDeliverableDocument(deliverable.fields, {
-							taskId: doneTaskId,
-							title: rec.title,
-							version: delVersion,
-							...(previousVersion !== undefined ? { previousVersion } : {}),
-							...(previousPath ? { previousPath: relative(this.host.paths.projectRoot, previousPath) } : {}),
-							authorName: sender.name,
-							authorCodename: sender.codename,
-							authorRole: sender.role,
-							...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
-							...(wt?.path ? { worktreePath: wt.path } : {}),
-							...(planMd ? { planMarkdown: planMd } : {}),
-						});
-						writeDeliverableAtomic(delPath, doc);
-						writtenDeliverablePath = delPath;
-						rec.deliverableVersion = delVersion;
-						rec.deliverablePath = delPath;
-						rec.reportPath = delPath;
-					} catch (err) {
-						deliverableWriteError = (err as Error).message;
-						delVersion = undefined;
-						delPath = undefined;
+					const delDir = this.safeMemberDeliverablesDir(sender.name, doneTaskId, senderGen, sender.sessionFile);
+					if (!delDir) {
+						deliverableWriteError = `member "${sender.name}" directory resolves outside the members root`;
 						if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
 							rec.reportPath = fallbackReportPath;
+						}
+					} else {
+						const existingVersions = listDeliverableVersions(delDir, doneTaskId);
+						const lastOnDisk = existingVersions.at(-1);
+						const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastOnDisk?.version ?? 0);
+						delVersion = prevVersion + 1;
+						attemptedDeliverableVersion = delVersion;
+						delPath = memberDeliverableFile(
+							this.host.paths,
+							sender.name,
+							doneTaskId,
+							delVersion,
+							senderGen,
+							sender.sessionFile,
+						);
+						const hasLedgerPrev =
+							rec.deliverableVersion !== undefined &&
+							rec.deliverableVersion >= 1 &&
+							Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
+						const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastOnDisk?.version;
+						const previousPath = hasLedgerPrev ? rec.deliverablePath : lastOnDisk?.file;
+						const wt = this.host.worktreeOf(doneTaskId);
+						const planMd = renderPlanMarkdownSection(rec.plan);
+						try {
+							const doc = renderDeliverableDocument(deliverable.fields, {
+								taskId: doneTaskId,
+								title: rec.title,
+								version: delVersion,
+								...(previousVersion !== undefined ? { previousVersion } : {}),
+								...(previousPath ? { previousPath: relative(this.host.paths.projectRoot, previousPath) } : {}),
+								authorName: sender.name,
+								authorCodename: sender.codename,
+								authorRole: sender.role,
+								...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
+								...(wt?.path ? { worktreePath: wt.path } : {}),
+								...(planMd ? { planMarkdown: planMd } : {}),
+							});
+							writeDeliverableAtomic(delPath, doc);
+							writtenDeliverablePath = delPath;
+							rec.deliverableVersion = delVersion;
+							rec.deliverablePath = delPath;
+							rec.reportPath = delPath;
+						} catch (err) {
+							deliverableWriteError = (err as Error).message;
+							delVersion = undefined;
+							delPath = undefined;
+							if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
+								rec.reportPath = fallbackReportPath;
+							}
 						}
 					}
 				} else if (!deliverable) {
@@ -966,7 +996,7 @@ export class DeliveryController {
 					const reportPath = hasExplorerDeliverable
 						? closedExplorerSnapshot.deliverablePath!
 						: (closedExplorerSnapshot.reportPath ??
-							reportFile(this.host.paths, doneTaskId, sender.name, senderGen, sender.sessionFile));
+							this.safeReportPath(doneTaskId, sender.name, senderGen, sender.sessionFile));
 					if (!hasExplorerDeliverable) {
 						const reportBody = renderReport({
 							taskId: doneTaskId,

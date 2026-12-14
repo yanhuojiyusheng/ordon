@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { assertSafeName, memberSessionFile, statusFile, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
@@ -840,7 +840,15 @@ export class StatusTracker {
 				generation = 1;
 			}
 		}
-		const file = statusFile(this.paths, safeName, generation, recordedSession);
+		let file: string;
+		try {
+			file = statusFile(this.paths, safeName, generation, recordedSession);
+		} catch (error) {
+			// An escaped member directory is refused at the path layer; this member's remote status degrades to "unavailable"
+			// instead of aborting the caller.
+			if (error instanceof MemberPathEscapeError) return undefined;
+			throw error;
+		}
 		const before = statusSignature(file);
 		const cached = this.remote.get(safeName);
 		if (cached && sameSignature(cached.sig, before)) return cached.status;

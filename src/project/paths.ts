@@ -493,6 +493,8 @@ export function trackedDirs(paths: StewardPaths): string[] {
 
 /** Maximum length of the sanitized codename prefix in a member directory name. */
 const MAX_CODENAME_DIR_CHARS = 48;
+/** Maximum length of a generated member directory segment, shared with `isSafeMemberDirName` so generated names are always accepted. */
+const MAX_MEMBER_DIR_CHARS = 128;
 /** Characters illegal or hostile in cross-platform directory segments (path separators, Windows reserved, ASCII control, whitespace). */
 const UNSAFE_DIR_CHARS_REPLACE_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]+/g;
 const UNSAFE_DIR_CHARS_TEST_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]/;
@@ -511,9 +513,20 @@ function sanitizeMemberCodenameSegment(codename: string | undefined): string {
 
 /** Validate a single directory segment under `members/` (allows safe UTF-8 `<codename>-<name>` while rejecting traversal, hidden dotfiles, whitespace and illegal chars). */
 export function isSafeMemberDirName(dirName: string): boolean {
-	if (!dirName || dirName.length > 128) return false;
+	if (!dirName || dirName.length > MAX_MEMBER_DIR_CHARS) return false;
 	if (dirName === "." || dirName === ".." || dirName.startsWith(".")) return false;
 	return !UNSAFE_DIR_CHARS_TEST_RE.test(dirName);
+}
+
+/**
+ * Append `suffix` to a generated member-directory base, shortening the base so the segment stays within
+ * `MAX_MEMBER_DIR_CHARS`. A long `<codename>-<name>` combination must never produce a name that `isSafeMemberDirName`
+ * refuses, or `memberSessionFile` and `memberDir` (status/notes/deliverables) would resolve to different directories.
+ */
+function capMemberDirSegment(base: string, suffix: string): string {
+	const room = MAX_MEMBER_DIR_CHARS - suffix.length;
+	if (base.length <= room) return `${base}${suffix}`;
+	return `${base.slice(0, Math.max(0, room)).replace(/[.-]+$/g, "")}${suffix}`;
 }
 
 /**
@@ -525,7 +538,7 @@ export function memberDirName(name: string, generation = 1, codename?: string): 
 	const safe = assertSafeName(name, "member name");
 	const safeCodename = sanitizeMemberCodenameSegment(codename);
 	const base = safeCodename && safeCodename.toLowerCase() !== safe.toLowerCase() ? `${safeCodename}-${safe}` : safe;
-	return generation > 1 ? `${base}-g${generation}` : base;
+	return capMemberDirSegment(base, generation > 1 ? `-g${generation}` : "");
 }
 
 /** Look up a member's recorded `sessionFile` from `team.json` when a caller omits `recordedSessionFile`. */
@@ -573,7 +586,12 @@ export function memberDir(
 	const resolveInside = (candidate: string | undefined): string | undefined => {
 		if (!candidate) return undefined;
 		const parent = dirname(resolve(baseRoot, candidate));
-		return dirname(parent) === membersRoot && isSafeMemberDirName(basename(parent)) ? parent : undefined;
+		if (dirname(parent) !== membersRoot) return undefined;
+		const dirName = basename(parent);
+		if (isSafeMemberDirName(dirName)) return parent;
+		// A directory generated before the length cap (very long `<codename>-<name>`) is still this member's own identity;
+		// honoring it keeps status/notes/deliverables next to the session file already recorded in the roster.
+		return isGeneratedMemberDirName(dirName, name, generation) ? parent : undefined;
 	};
 	return (
 		resolveInside(recordedSessionFile) ??
@@ -600,7 +618,7 @@ export function statusFile(
 	generation = 1,
 	recordedSessionFile?: string,
 ): string {
-	return join(memberDir(paths, name, generation, recordedSessionFile), "status.json");
+	return memberScopedPath(paths, name, join(memberDir(paths, name, generation, recordedSessionFile), "status.json"), "status file");
 }
 
 /** Member session file path in the per-member directory layout (`members/<dir>/session.jsonl`). */
@@ -621,6 +639,121 @@ export function sessionFile(
 	recordedSessionFile?: string,
 ): string {
 	return canonicalSessionFile(paths, name, generation, recordedSessionFile);
+}
+
+/** Legacy flat session stem: `sessions/<name>.jsonl` (generation 1) or `sessions/<name>.<generation>.jsonl` (2+). */
+export function legacySessionStem(name: string, generation = 1): string {
+	const safe = assertSafeName(name, "member name");
+	return generation > 1 ? `${safe}.${generation}.jsonl` : `${safe}.jsonl`;
+}
+
+/** Legacy flat session file path (`sessions/<name>.jsonl` / `sessions/<name>.<generation>.jsonl`). */
+export function legacySessionFile(paths: Pick<StewardPaths, "root">, name: string, generation = 1): string {
+	return join(resolve(paths.root), "sessions", legacySessionStem(name, generation));
+}
+
+/** Pre-refactor per-directory session file path (`sessions/<name>/<generation>.jsonl`). */
+export function legacyDirectorySessionFile(paths: Pick<StewardPaths, "root">, name: string, generation = 1): string {
+	const safeGeneration = Math.max(1, Math.floor(generation));
+	return join(resolve(paths.root), "sessions", assertSafeName(name, "member name"), `${safeGeneration}.jsonl`);
+}
+
+/**
+ * Whether the flat stem belongs to a different identity.
+ *
+ * The flat stem is predictable from a name and generation, so a member literally named `<name>.<generation>` (generation 1)
+ * produces the same file name as `<name>`'s generation 2+. Without a roster-level check the old file would be handed to
+ * the wrong person.
+ */
+function sameNameIdentityExists(owners: SessionOwners, name: string, generation: number): boolean {
+	if (generation <= 1) return false;
+	const shadow = `${name}.${generation}`;
+	if (owners.members[shadow]) return true;
+	if (owners.retired?.[shadow] !== undefined) return true;
+	return (owners.recalls ?? []).some((entry) => entry.name === shadow);
+}
+
+/** Whether a recorded path is the legacy flat shape (`sessions/<stem>`) without depending on the team root. */
+function isLegacyFlatStem(filePath: string | undefined, stem: string): boolean {
+	if (!filePath || basename(filePath) !== stem) return false;
+	return basename(dirname(filePath)) === "sessions";
+}
+
+/** Whether any other active/recalled/retired identity naturally lands on (or already recorded) the legacy flat stem. */
+function legacyFlatStemTaken(owners: SessionOwners, ownName: string, stem: string): boolean {
+	const others: Array<{ who: string; member: { generation?: number; sessionFile?: string } }> = [];
+	for (const [key, member] of Object.entries(owners.members)) {
+		if (key !== ownName) others.push({ who: key, member });
+	}
+	for (const entry of owners.recalls ?? []) {
+		if (entry.name !== ownName) others.push({ who: entry.name, member: entry.member });
+	}
+	for (const { who, member } of others) {
+		if (isLegacyFlatStem(member.sessionFile, stem)) return true;
+		if (legacySessionStem(who, member.generation ?? 1) === stem) return true;
+	}
+	for (const [who, generation] of Object.entries(owners.retired ?? {})) {
+		if (who === ownName) continue;
+		if (legacySessionStem(who, generation) === stem) return true;
+	}
+	return false;
+}
+
+/** Whether the legacy flat session path provably belongs to this member (no same-name shadow identity, no other identity landing on the stem). */
+export function legacySessionOwned(owners: SessionOwners, name: string, generation = 1): boolean {
+	if (sameNameIdentityExists(owners, name, generation)) return false;
+	return !legacyFlatStemTaken(owners, name, legacySessionStem(name, generation));
+}
+
+/** Whether an existing legacy session file really lives inside the team's `sessions` directory (no outside symlink anywhere). */
+function legacySessionWithinTeam(paths: Pick<StewardPaths, "root">, candidate: string): boolean {
+	const teamRoot = resolve(paths.root);
+	const sessionsDir = join(teamRoot, "sessions");
+	if (!strictlyWithin(sessionsDir, candidate)) return false;
+	let teamReal: string;
+	let sessionsReal: string;
+	let fileReal: string;
+	try {
+		teamReal = realpathSync(teamRoot);
+		sessionsReal = realpathSync(sessionsDir);
+		fileReal = realpathSync(candidate);
+	} catch {
+		return false;
+	}
+	if (!strictlyWithin(teamReal, sessionsReal)) return false;
+	return strictlyWithin(sessionsReal, fileReal);
+}
+
+/** Classification of a roster-recorded legacy session path: adoptable / refused (ambiguous ownership) / refused (path escape) / not a legacy path. */
+export type LegacySessionRecord =
+	| { kind: "none" }
+	| { kind: "legacy"; path: string }
+	| { kind: "ambiguous"; path: string }
+	| { kind: "unsafe"; path: string };
+
+/**
+ * Decide whether a roster-recorded session path is a legacy file that may be safely adopted into `members/<dir>/session.jsonl`.
+ *
+ * Only the two legacy shapes are recognised, only an existing file is considered, and adoption requires provable ownership
+ * (ambiguous flat-stem collisions are refused). A path that resolves outside the team's `sessions` directory (through `..`
+ * or a symlink) is refused, so no read or copy can escape the team's storage.
+ */
+export function legacySessionRecord(
+	paths: Pick<StewardPaths, "root">,
+	owners: SessionOwners,
+	name: string,
+	generation: number,
+	recorded: string | undefined,
+): LegacySessionRecord {
+	if (!recorded) return { kind: "none" };
+	const candidate = resolve(paths.root, recorded);
+	const flat = resolve(legacySessionFile(paths, name, generation));
+	const directory = resolve(legacyDirectorySessionFile(paths, name, generation));
+	if (candidate !== flat && candidate !== directory) return { kind: "none" };
+	if (!existsSync(candidate)) return { kind: "none" };
+	if (!legacySessionWithinTeam(paths, candidate)) return { kind: "unsafe", path: candidate };
+	if (candidate === flat && !legacySessionOwned(owners, name, generation)) return { kind: "ambiguous", path: candidate };
+	return { kind: "legacy", path: candidate };
 }
 
 /** Member isolated worktrees root (`members/<dir>/worktrees`). */
@@ -651,7 +784,12 @@ export function memberDeliverablesDir(
 	generation = 1,
 	recordedSessionFile?: string,
 ): string {
-	return join(memberDir(paths, name, generation, recordedSessionFile), "deliverables");
+	return memberScopedPath(
+		paths,
+		name,
+		join(memberDir(paths, name, generation, recordedSessionFile), "deliverables"),
+		"deliverables directory",
+	);
 }
 
 /** Versioned deliverable file path (`members/<dir>/deliverables/<taskId>.v<version>.md`). */
@@ -664,9 +802,11 @@ export function memberDeliverableFile(
 	recordedSessionFile?: string,
 ): string {
 	const safeVersion = Math.max(1, Math.floor(version));
-	return join(
-		memberDeliverablesDir(paths, name, generation, recordedSessionFile),
-		`${assertSafeName(taskId, "task id")}.v${safeVersion}.md`,
+	return memberScopedPath(
+		paths,
+		name,
+		join(memberDeliverablesDir(paths, name, generation, recordedSessionFile), `${assertSafeName(taskId, "task id")}.v${safeVersion}.md`),
+		"deliverable file",
 	);
 }
 
@@ -682,9 +822,43 @@ export function departmentWorktreePath(paths: Pick<StewardPaths, "departments">,
 
 /** Minimal roster view needed to decide per-member directory collisions (structural type, avoiding a project ↔ team circular dependency). */
 export interface SessionOwners {
-	members: Record<string, { name: string; codename?: string; generation?: number; sessionFile?: string }>;
+	members: Record<string, { name: string; codename?: string; generation?: number; sessionFile?: string; hiredAt?: string }>;
 	retired?: Record<string, number>;
 	recalls?: ReadonlyArray<{ name: string; member: { name: string; codename?: string; generation?: number; sessionFile?: string } }>;
+	/** Fired name → firing time; with `hiredAt` it proves whether a replaying directory predates this member. */
+	tombstones?: Record<string, number>;
+}
+
+/** The retired identity whose name-only (gen 1) or `<name>-g<N>` stem `dirName` spells, ignoring the caller itself. */
+function retiredStemOwner(owners: SessionOwners, ownName: string, dirName: string): string | undefined {
+	for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
+		if (who === ownName) continue;
+		const limit = Math.max(1, Math.floor(maxGen));
+		for (let g = 1; g <= limit; g += 1) {
+			const stem = g > 1 ? `${who}-g${g}` : who;
+			if (dirName === stem || dirName.endsWith(`-${stem}`)) return who;
+		}
+	}
+	return undefined;
+}
+
+function retiredDirSuffixCollision(owners: SessionOwners, ownName: string, dirName: string): boolean {
+	return retiredStemOwner(owners, ownName, dirName) !== undefined;
+}
+
+/**
+ * Whether a recorded directory can only belong to a retired identity. A matching sweep of retired stems is not enough:
+ * a legitimate member whose own name merely ends with a retired name (e.g. `check-lin` after `lin` retired) keeps its
+ * directory. Only an explicit roster record — the identity was tombstoned *before* this member was hired — proves the
+ * directory predates the member, and only then is it left to the retired identity.
+ */
+function retiredDirOwnedBeforeHire(owners: SessionOwners, ownName: string, dirName: string): boolean {
+	const hiredAt = Date.parse(owners.members[ownName]?.hiredAt ?? "");
+	if (!Number.isFinite(hiredAt)) return false;
+	const retiredName = retiredStemOwner(owners, ownName, dirName);
+	if (!retiredName) return false;
+	const firedAt = owners.tombstones?.[retiredName];
+	return typeof firedAt === "number" && firedAt < hiredAt;
 }
 
 /** Whether `dirName` is already claimed by another active, recalled, or retired member identity. */
@@ -711,17 +885,41 @@ function memberDirTakenByOther(owners: SessionOwners, ownName: string, dirName: 
 	return false;
 }
 
+/** Whether any other identity (active, recalled, retired) already claims `dirName`. */
+function memberDirTaken(owners: SessionOwners, ownName: string, dirName: string): boolean {
+	return memberDirTakenByOther(owners, ownName, dirName) || retiredDirSuffixCollision(owners, ownName, dirName);
+}
+
 /** Pick a collision-free per-member directory name inside `members/`. */
 function resolveUniqueMemberDirName(owners: SessionOwners, name: string, generation: number, codename?: string): string {
 	const primary = memberDirName(name, generation, codename);
-	if (!memberDirTakenByOther(owners, name, primary)) return primary;
+	if (!memberDirTaken(owners, name, primary)) return primary;
 	const base = memberDirName(name, 1, codename);
-	const fallback = `${base}--g${generation}`;
-	if (!memberDirTakenByOther(owners, name, fallback)) return fallback;
+	const fallback = capMemberDirSegment(base, `--g${generation}`);
+	if (!memberDirTaken(owners, name, fallback)) return fallback;
 	for (let suffix = 2; ; suffix += 1) {
-		const candidate = `${fallback}-${suffix}`;
-		if (!memberDirTakenByOther(owners, name, candidate)) return candidate;
+		const candidate = capMemberDirSegment(base, `--g${generation}-${suffix}`);
+		if (!memberDirTaken(owners, name, candidate)) return candidate;
 	}
+}
+
+/**
+ * Whether an over-long directory name is still this member's own generated identity.
+ *
+ * Generated names are capped now, but directories created before the cap (for a very long `<codename>-<name>` combination)
+ * remain on disk and are still recorded in the roster. Honoring only structurally own names keeps `memberSessionFile` and
+ * `memberDir` (status/notes/deliverables) in the same directory without accepting arbitrary over-long recorded strings.
+ */
+function isGeneratedMemberDirName(dirName: string, name: string, generation: number): boolean {
+	const candidates = [name, `${name}-g${generation}`, `${name}--g${generation}`];
+	for (const own of candidates) {
+		if (dirName === own || dirName.endsWith(`-${own}`)) return true;
+	}
+	// `resolveUniqueMemberDirName` may append a numeric counter to the `--g<N>` fallback only; a name that itself ends in digits
+	// must never be read as a generation suffix (that would split an over-long gen-1 directory's session and status apart).
+	const marker = `${name}--g${generation}-`;
+	const at = dirName.lastIndexOf(marker);
+	return at >= 0 && /^\d+$/.test(dirName.slice(at + marker.length));
 }
 
 /** Whether a resolved session path is strictly inside a directory (equal to the directory itself is not inside). */
@@ -755,12 +953,12 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
 }
 
 /**
- * Whether a recorded session path resolves strictly inside the team's `members` root (absolute or root-relative values are accepted).
+ * Whether a path resolves strictly inside the team's `members` root (absolute or root-relative values are accepted).
  *
  * The check is lexical first (`..` escapes rejected even when missing), then realpath-verified against both the team root
  * and the `members` root, rejecting any outside symlink or dangling intermediate symlink.
  */
-function sessionFileWithinMembers(paths: Pick<StewardPaths, "root" | "members">, recorded: string): boolean {
+function pathWithinMembers(paths: Pick<StewardPaths, "root" | "members">, recorded: string): boolean {
 	const membersRoot = resolve(paths.members);
 	const candidate = resolve(paths.root, recorded);
 	if (!strictlyWithin(membersRoot, candidate)) return false;
@@ -813,6 +1011,43 @@ export class SessionFileEscapeError extends Error {
 	}
 }
 
+/** One member-scoped state file (status, notes, deliverables) resolves outside the team's `members` root, so it must never be opened. */
+export class MemberPathEscapeError extends Error {
+	readonly member: string;
+	readonly file: string;
+	readonly membersRoot: string;
+	constructor(member: string, file: string, membersRoot: string, what: string) {
+		super(
+			`${what} ${JSON.stringify(file)} for member "${member}" resolves outside the team's members root ${JSON.stringify(membersRoot)}; refusing to read or write it (fix the members directory)`,
+		);
+		this.name = "MemberPathEscapeError";
+		this.member = member;
+		this.file = file;
+		this.membersRoot = membersRoot;
+	}
+}
+
+/**
+ * Refuse a member-scoped state file (status, notes, deliverables) that resolves outside `members/` through `..` or an outside/dangling symlink.
+ *
+ * Session files already validate their full recorded path; the other per-member artifacts are always derived from
+ * `members/<dir>`, but `members/<dir>` (or `members/` itself, or a leaf file) being an outside symlink would still let a
+ * read or write land outside the team's storage.
+ */
+function memberScopedPath(
+	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	member: string,
+	candidate: string,
+	what: string,
+): string {
+	const root = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
+	const members = resolve(paths.members);
+	if (!pathWithinMembers({ root, members }, candidate)) {
+		throw new MemberPathEscapeError(member, candidate, members, what);
+	}
+	return candidate;
+}
+
 /**
  * Resolve a member's session file inside `members/<dir>/session.jsonl` with full containment and collision checks.
  *
@@ -833,18 +1068,25 @@ export function memberSessionFile(
 	const dirName = resolveUniqueMemberDirName(owners, name, generation, effectiveCodename);
 	const canonical = join(paths.members, dirName, "session.jsonl");
 	let chosen = canonical;
-	if (recorded && !sessionFileWithinMembers(paths, recorded)) {
+	if (recorded && !pathWithinMembers(paths, recorded)) {
 		warnings?.push(
 			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the members root; using the canonical path ${canonical}`,
 		);
 	} else if (recorded) {
 		const resolvedRecorded = resolve(paths.root, recorded);
 		const recordedDir = basename(dirname(resolvedRecorded));
-		if (!memberDirTakenByOther(owners, name, recordedDir)) {
+		if (retiredDirOwnedBeforeHire(owners, name, recordedDir)) {
+			// A roster written before the retirement check existed may already point a new member at a retired identity's
+			// directory (the same string only by coincidence): the tombstone proves the directory predates this member, so
+			// their old session and deliverables stay where they are instead of silently becoming this member's history.
+			warnings?.push(
+				`roster member "${name}": sessionFile ${JSON.stringify(recorded)} matches a retired identity's directory and is not provably owned; using the canonical path ${canonical}`,
+			);
+		} else if (!memberDirTakenByOther(owners, name, recordedDir)) {
 			chosen = resolvedRecorded;
 		}
 	}
-	if (!sessionFileWithinMembers(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.members));
+	if (!pathWithinMembers(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.members));
 	return chosen;
 }
 
@@ -857,7 +1099,12 @@ export function reportFile(
 	recordedSessionFile?: string,
 ): string {
 	if (owner && owner !== "boss") {
-		return join(memberDeliverablesDir(paths, owner, generation, recordedSessionFile), `${taskId}.md`);
+		return memberScopedPath(
+			paths,
+			owner,
+			join(memberDeliverablesDir(paths, owner, generation, recordedSessionFile), `${taskId}.md`),
+			"report file",
+		);
 	}
 	return join(paths.root, "deliverables", `${taskId}.md`);
 }
@@ -869,7 +1116,7 @@ export function notesFile(
 	generation = 1,
 	recordedSessionFile?: string,
 ): string {
-	return join(memberDir(paths, name, generation, recordedSessionFile), "notes.md");
+	return memberScopedPath(paths, name, join(memberDir(paths, name, generation, recordedSessionFile), "notes.md"), "notes file");
 }
 
 /** Fallback on-disk path for over-long task bodies (derived from the current team state directory; the default team and named teams are independent). */

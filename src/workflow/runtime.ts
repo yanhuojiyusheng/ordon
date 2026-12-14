@@ -3712,13 +3712,13 @@ export class StewardRuntime {
 
 	/**
 	 *  * Read handover notes (optional context). A missing file or a read failure (permissions, corruption, a directory in its place) all return `undefined`:
-	 *  * notes are only optional hints and must never bring down status-block generation or dispatch because of one failed read; the next refresh reads again, so recovery is automatic once the file is repaired.
+	 *  * notes are only optional hints and must never bring down status-block generation or dispatch because of one failed read; the next refresh reads again, so recovery is automatic once the file is repaired. An unsafe member path (escaping the members root) degrades the same way instead of aborting the turn.
 	 */
 	readNotes(name: string): string | undefined {
 		const memberRec = this.team.members[name];
-		const path = notesFile(this.paths, name, memberRec?.generation ?? 1, memberRec?.sessionFile);
-		if (!existsSync(path)) return undefined;
 		try {
+			const path = notesFile(this.paths, name, memberRec?.generation ?? 1, memberRec?.sessionFile);
+			if (!existsSync(path)) return undefined;
 			return readFileSync(path, "utf8");
 		} catch {
 			return undefined;

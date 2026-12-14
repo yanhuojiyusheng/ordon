@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -455,9 +455,12 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const t2 = await rt.createTask("w2", "Test write failure fallback");
 		await rt.settlePending(3000);
 		const w2DelDir = memberDeliverablesDir(paths, "w2", 1);
-		rmSync(w2DelDir, { recursive: true, force: true });
-		mkdirSync(join(w2DelDir, ".."), { recursive: true });
-		writeFileSync(w2DelDir, "blocker-file", "utf8");
+		mkdirSync(w2DelDir, { recursive: true });
+		// Block the exact write target with a directory: the deliverable write then fails (EISDIR) while every path stays inside `members/`,
+		// so this exercises the write-failure fallback instead of the member-path scope guard.
+		const blockedDeliverable = memberDeliverableFile(paths, "w2", t2.taskId, 1, 1);
+		rmSync(blockedDeliverable, { recursive: true, force: true });
+		mkdirSync(blockedDeliverable, { recursive: true });
 
 		const w2 = loadTeam(paths).members.w2!;
 		delivery.deliverDeliverable(w2, {

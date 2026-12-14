@@ -1,5 +1,6 @@
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, assertSafeName, rosterStampRevision, type StewardPaths } from "../project/paths.js";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
@@ -534,15 +535,28 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
 	for (const member of Object.values(team.members)) {
 		try {
-			member.sessionFile = memberSessionFile(
+			const generation = member.generation ?? 1;
+			const recorded = member.sessionFile || undefined;
+			// Legacy `sessions/...` records: adopt the file into the per-member directory before the roster path is rewritten,
+			// otherwise the upgrade silently points the member at a fresh empty `members/<dir>/session.jsonl` and the old
+			// history becomes an orphan. Adoption only copies a provably owned file, never overwrites and never deletes.
+			const legacy = legacySessionRecord(paths, team, member.name, generation, recorded);
+			if (legacy.kind === "ambiguous" || legacy.kind === "unsafe") {
+				warnings?.push(
+					`roster member "${member.name}": legacy session ${legacy.path} was not migrated (${legacy.kind === "ambiguous" ? "ownership is not provable: another member can claim the same flat file" : "the path resolves outside the team's sessions directory"}); the original file is left untouched`,
+				);
+			}
+			const canonical = memberSessionFile(
 				paths,
 				team,
 				member.name,
-				member.generation ?? 1,
-				member.sessionFile || undefined,
+				generation,
+				legacy.kind === "legacy" ? undefined : recorded,
 				warnings,
 				member.codename,
 			);
+			if (legacy.kind === "legacy") migrateLegacySession(member.name, legacy.path, canonical, warnings);
+			member.sessionFile = canonical;
 			// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
 			if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
 		} catch (error) {
@@ -551,13 +565,65 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 			//  The member stays in the roster on purpose: dropping it would silently remove a teammate from the team because of a filesystem problem.
 			member.sessionFile = "";
 			member.sessionFileUnavailable = (error as Error).message;
-			notifySessionUnavailable(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
+			notifyWarning(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
 		}
 	}
 }
 
-/** Report one per-member session-path failure: to the caller's warning sink, or to stderr when no sink was supplied (a swallowed warning hides a broken teammate). */
-function notifySessionUnavailable(warnings: string[] | undefined, message: string): void {
+/**
+ * Copy one adopted legacy session file into the member's new directory (never overwrite an existing file, never move/delete the original).
+ *
+ * Missing sources (already cleaned up) are silent no-ops; an existing destination (post-upgrade data) is reported and never overwritten.
+ */
+function migrateLegacySession(member: string, source: string, destination: string, warnings?: string[]): void {
+	const sourceStat = statSync(source, { throwIfNoEntry: false });
+	if (!sourceStat) return;
+	if (!sourceStat.isFile()) {
+		warnings?.push(`roster member "${member}": legacy session ${source} is not a regular file; it was left untouched`);
+		return;
+	}
+	if (existsSync(destination)) {
+		// An existing destination is normal post-upgrade state, but only identical bytes prove that this legacy file already landed.
+		// Keep a different or unprovable destination untouched and visible: silently assuming migration would drop old history.
+		const destinationStat = statSync(destination, { throwIfNoEntry: false });
+		if (!destinationStat) return;
+		if (!destinationStat.isFile()) {
+			warnings?.push(
+				`roster member "${member}": legacy session ${source} was not migrated because ${destination} exists and is not a regular file; the legacy file was left untouched`,
+			);
+			return;
+		}
+		let same = false;
+		if (sourceStat.size === destinationStat.size) {
+			try {
+				same = readFileSync(source).equals(readFileSync(destination));
+			} catch (error) {
+				warnings?.push(
+					`roster member "${member}": legacy session ${source} could not be compared with existing ${destination} (${(error as Error).message}); the legacy file was left untouched`,
+				);
+				return;
+			}
+		}
+		if (same) return;
+		warnings?.push(
+			`roster member "${member}": legacy session ${source} was not migrated because ${destination} already exists with different content; the legacy file was left untouched`,
+		);
+		return;
+	}
+	mkdirSync(dirname(destination), { recursive: true });
+	try {
+		copyFileSync(source, destination, constants.COPYFILE_EXCL);
+		warnings?.push(`roster member "${member}": migrated legacy session ${source} into ${destination} (the legacy file was left untouched)`);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+		warnings?.push(
+			`roster member "${member}": legacy session ${source} could not be migrated (${(error as Error).message}); the legacy file was left untouched`,
+		);
+	}
+}
+
+/** Report one per-member cleanup/path failure: to the caller's warning sink, or to stderr when no sink was supplied (a swallowed warning hides a broken teammate). */
+function notifyWarning(warnings: string[] | undefined, message: string): void {
 	if (warnings) warnings.push(message);
 	else console.warn(`[pi-steward] ${message}`);
 }
@@ -791,7 +857,7 @@ export function hireMember(
  * and the old session in the rack is still there (`spawnSession` sees the same name and returns `resumed: true`).
  * The generation is "how many times this name has been used now", and foreground/rack/session all partition by it.
  */
-export function fireMember(team: Team, paths: StewardPaths, name: string): Member {
+export function fireMember(team: Team, paths: StewardPaths, name: string, warnings?: string[]): Member {
 	assertSafeName(name, "member name");
 	const member = team.members[name];
 	if (!member) throw new TeamError(`unknown member: ${name}`, paths.team);
@@ -809,13 +875,12 @@ export function fireMember(team: Team, paths: StewardPaths, name: string): Membe
 	}
 
 	// Status files are runtime traces and are cleared with the roster; session files and deliverables are kept.
-	const status = statusFile(paths, name, member.generation ?? 1, member.sessionFile);
-	if (existsSync(status)) {
-		try {
-			writeFileSync(status, "", "utf8");
-		} catch {
-			// A failed cleanup does not affect the firing itself.
-		}
+	try {
+		const status = statusFile(paths, name, member.generation ?? 1, member.sessionFile);
+		if (existsSync(status)) writeFileSync(status, "", "utf8");
+	} catch (error) {
+		// A failed status cleanup (escaped directory, EISDIR, EACCES …) must not abort the firing itself, but it must stay visible.
+		notifyWarning(warnings, `roster member "${name}": failed to clear status (${(error as Error).message}); the member was fired and the status file was left untouched`);
 	}
 	return member;
 }
@@ -912,12 +977,12 @@ export function findCodename(team: Team, codename: string): string | undefined {
 }
 
 /** Fire a batch; if any name is missing the whole batch is skipped (avoiding a half-fired state). */
-export function fireMembers(team: Team, paths: StewardPaths, names: string[]): Member[] {
+export function fireMembers(team: Team, paths: StewardPaths, names: string[], warnings?: string[]): Member[] {
 	for (const name of names) {
 		assertSafeName(name, "member name");
 		if (!team.members[name]) throw new TeamError(`unknown member: ${name}`, paths.team);
 	}
-	return names.map((name) => fireMember(team, paths, name));
+	return names.map((name) => fireMember(team, paths, name, warnings));
 }
 
 /** Recall window: 30 minutes (product rule, measured in real time, saved with the project). */
@@ -1070,7 +1135,15 @@ export function setStatus(paths: StewardPaths, status: MemberStatus, generation 
 
 /** Read a member state; undefined when it does not exist. */
 export function getStatus(paths: StewardPaths, name: string, generation = 1, recordedSessionFile?: string): MemberStatus | undefined {
-	const path = statusFile(paths, assertSafeName(name, "member name"), generation, recordedSessionFile);
+	let path: string;
+	try {
+		path = statusFile(paths, assertSafeName(name, "member name"), generation, recordedSessionFile);
+	} catch (error) {
+		// A member directory that resolves outside `members/` is refused at the path layer; a status read degrades to
+		// "no status" (writes still fail loudly through `setStatus`) so one bad member never aborts a whole refresh.
+		if (error instanceof MemberPathEscapeError) return undefined;
+		throw error;
+	}
 	try {
 		return JSON.parse(readFileSync(path, "utf8")) as MemberStatus;
 	} catch {

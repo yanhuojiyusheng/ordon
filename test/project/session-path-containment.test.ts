@@ -1,9 +1,9 @@
 import { afterEach, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { memberSessionFile, SessionFileEscapeError, stewardPaths } from "../../src/project/paths.ts";
-import { ensureDirs, loadTeam, setStatus } from "../../src/team/team.ts";
+import { memberDeliverableFile, memberSessionFile, MemberPathEscapeError, notesFile, SessionFileEscapeError, statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, loadTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
@@ -200,6 +200,37 @@ it("runtime containment: a repaired members root lets the same running process d
 	}
 });
 
+it("runtime containment: an externally linked member directory degrades notes only and never aborts start or dispatch", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-runtime-notes-"));
+	dirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const outsideDir = join(dir, "outside");
+	mkdirSync(outsideDir);
+	symlinkSync(outsideDir, join(paths.members, "Woo-w1"));
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: { w1: { name: "w1", codename: "Woo", role: "worker", department: "", generation: 1, sessionFile: "members/Woo-w1/session.jsonl" } },
+		})}\n`,
+		"utf8",
+	);
+	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-notes-escape", deliverToBoss: () => {} });
+	const pool = runtime.pool as unknown as { setContext: () => Promise<void>; runTask: () => Promise<{ status: string; text: string }> };
+	pool.setContext = async () => {};
+	pool.runTask = async () => ({ status: "done", text: "done" });
+	try {
+		expect(() => runtime.start(), "start must not fail on an externally linked member directory").not.toThrow();
+		const context = runtime.memberContextOf("w1");
+		expect(context, "the notes block degrades to empty instead of aborting the turn").not.toBeNull();
+		const task = await runtime.createTask("w1", "probe dispatch after a linked member directory");
+		expect(task.taskId, "dispatch must still work").toBeTruthy();
+	} finally {
+		await runtime.stopAndWait().catch(() => undefined);
+	}
+});
+
 it("status containment: one member's unusable session path degrades that member only and never aborts the whole status refresh", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-status-hydrate-"));
 	dirs.push(dir);
@@ -225,14 +256,50 @@ it("status containment: one member's unusable session path degrades that member 
 		})}\n`,
 		"utf8",
 	);
+	// The whole `members` root is an outside symlink (the reported case): status writes are now refused by the containment guard,
+	// so seed the previous run's status files directly on disk (they predate the symlink) instead of going through `setStatus`.
+	const seededAt = Date.now() - 60_000;
 	for (const name of ["w1", "w2"]) {
-		setStatus(paths, { name, state: "running", lastEventAt: Date.now() - 60_000, runStartedAt: Date.now() - 60_000 });
+		writeFileSync(
+			join(outsideDir, name, "status.json"),
+			`${JSON.stringify({ name, state: "running", lastEventAt: seededAt, runStartedAt: seededAt })}\n`,
+		);
 	}
 	const notices: string[] = [];
 	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {}, undefined, (message) => notices.push(message));
 	expect(() => tracker.hydrate(), "one unusable session path must not abort the status refresh").not.toThrow();
 	tracker.hydrate();
 	expect(notices.filter((line) => line.includes('"w2"') && line.includes("unavailable")).length, "the roster notice reaches the host notification channel, and only once").toBe(1);
-	expect(tracker.get("w1")?.state, "the healthy member is still reconciled after the unusable one").toBe("interrupted");
-	expect(tracker.get("w2")?.state, "the unusable member is reconciled too, only its session replay is skipped").toBe("interrupted");
+	// Status files reached through the escaped `members` root are refused by the containment guard, so every member hydrates
+	// from the roster as idle instead of reading data outside the team - and the refresh still completes for all of them.
+	expect(tracker.get("w1"), "the refresh still reconciles every roster member").toMatchObject({ name: "w1", state: "idle" });
+	expect(tracker.get("w2"), "the unusable member is reconciled too, only its session replay is skipped").toMatchObject({ name: "w2", state: "idle" });
+});
+
+it("member path boundary: member-scoped status/notes/deliverables refuse an outside symlink on the members root or the member directory", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-member-boundary-"));
+	dirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const outsideDir = join(dir, "outside-members");
+	mkdirSync(outsideDir, { recursive: true });
+
+	// The whole `members` root is a symlink outside the team root: every member-scoped path escapes.
+	rmSync(paths.members, { recursive: true, force: true });
+	symlinkSync(outsideDir, paths.members);
+	expect(() => statusFile(paths, "w1", 1)).toThrow(MemberPathEscapeError);
+	expect(() => notesFile(paths, "w1", 1)).toThrow(MemberPathEscapeError);
+	expect(() => memberDeliverableFile(paths, "w1", "t-1", 1)).toThrow(MemberPathEscapeError);
+
+	// A single member directory symlinked outside is refused the same way, even when its leaf file does not exist yet.
+	unlinkSync(paths.members);
+	mkdirSync(paths.members, { recursive: true });
+	symlinkSync(outsideDir, join(paths.members, "w1"));
+	expect(() => statusFile(paths, "w1", 1)).toThrow(MemberPathEscapeError);
+	expect(() => notesFile(paths, "w1", 1)).toThrow(MemberPathEscapeError);
+	expect(() => memberDeliverableFile(paths, "w1", "t-1", 1)).toThrow(MemberPathEscapeError);
+
+	// Normal layout is untouched: the file still lands inside `members/<dir>`.
+	mkdirSync(join(paths.members, "w2"), { recursive: true });
+	expect(statusFile(paths, "w2", 1)).toBe(join(paths.members, "w2", "status.json"));
 });

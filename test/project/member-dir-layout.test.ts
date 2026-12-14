@@ -1,14 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import {
 	departmentWorktreePath,
+	isSafeMemberDirName,
 	memberDeliverableFile,
 	memberDir,
 	memberDirName,
 	memberDirOf,
+	memberSessionFile,
 	memberWorktreePath,
 	notesFile,
 	reportFile,
@@ -109,6 +111,168 @@ it("member-dir layout: fire keeps historical session/deliverables untouched, and
 	expect(gen2.sessionFile).toBe(join(paths.members, "Lin2-lin-g2", "session.jsonl"));
 	expect(memberDirOf(paths, gen2)).toBe(join(paths.members, "Lin2-lin-g2"));
 	expect(statusFile(paths, "lin", 2)).toBe(join(paths.members, "Lin2-lin-g2", "status.json"));
+});
+
+it("member-dir layout: a retired codename dir never hands its session/deliverables to a new member whose name spells the same string", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-collision-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	const old = hireMembers(team, paths, [{ name: "a", codename: "B-C", role: "worker", department: "" }])[0]!;
+	saveTeam(paths, team);
+	const oldDir = join(paths.members, "B-C-a");
+	const oldDeliverable = memberDeliverableFile(paths, "a", "t-old", 1, 1);
+	mkdirSync(join(oldDir, "deliverables"), { recursive: true });
+	writeFileSync(old.sessionFile, '{"type":"session","gen":1}\n', "utf8");
+	writeFileSync(oldDeliverable, "# Old deliverable\n", "utf8");
+
+	fireMembers(team, paths, ["a"]);
+	// Simulate a retirement long past the recall window: only `retired["a"]` survives, its old codename is gone from the roster.
+	team.recalls = undefined;
+	saveTeam(paths, team);
+
+	const fresh = hireMembers(team, paths, [{ name: "B-C-a", codename: "B-C-a", role: "worker", department: "" }])[0]!;
+	saveTeam(paths, team);
+	expect(fresh.generation).toBe(1);
+	expect(fresh.sessionFile).toBe(join(paths.members, "B-C-a--g1", "session.jsonl"));
+	expect(fresh.sessionFile).not.toBe(join(oldDir, "session.jsonl"));
+	expect(readFileSync(old.sessionFile, "utf8"))
+		.toContain('"gen":1');
+	expect(readFileSync(oldDeliverable, "utf8"))
+		.toContain("# Old deliverable");
+	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "B-C-a--g1", "status.json"));
+	expect(memberDeliverableFile(paths, "B-C-a", "t-new", 1, 1, fresh.sessionFile)).toBe(
+		join(paths.members, "B-C-a--g1", "deliverables", "t-new.v1.md"),
+	);
+});
+
+it("member-dir layout: a pre-fix roster that recorded a retired collision directory does not inherit its session or deliverables", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-prefix-roster-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const oldDir = join(paths.members, "B-C-a");
+	mkdirSync(join(oldDir, "deliverables"), { recursive: true });
+	writeFileSync(join(oldDir, "session.jsonl"), '{"type":"session","gen":1}\n', "utf8");
+	writeFileSync(join(oldDir, "deliverables", "t-old.v1.md"), "# Old deliverable\n", "utf8");
+	// A roster written before the retirement check existed: the new member was already pointed at the old identity's dir.
+	// The tombstones/hiredAt pair is the explicit record that the retired identity was fired before this member was hired.
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: { "B-C-a": { name: "B-C-a", codename: "B-C-a", role: "worker", department: "", generation: 1, hiredAt: "2025-02-01T00:00:00.000Z", sessionFile: "members/B-C-a/session.jsonl" } },
+			retired: { a: 1 },
+			tombstones: { a: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const fresh = team.members["B-C-a"]!;
+	expect(fresh.sessionFile, "an unowned retired-collision record must yield to the canonical fallback").toBe(
+		join(paths.members, "B-C-a--g1", "session.jsonl"),
+	);
+	expect(warnings.join("\n"), "the refusal must be observable").toContain("retired identity");
+	expect(readFileSync(join(oldDir, "session.jsonl"), "utf8"), "the old session stays untouched").toContain('"gen":1');
+	expect(readFileSync(join(oldDir, "deliverables", "t-old.v1.md"), "utf8"), "the old deliverable stays untouched").toContain("# Old deliverable");
+	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "B-C-a--g1", "status.json"));
+	expect(memberDeliverableFile(paths, "B-C-a", "t-new", 1, 1, fresh.sessionFile)).toBe(
+		join(paths.members, "B-C-a--g1", "deliverables", "t-new.v1.md"),
+	);
+});
+
+it("member-dir layout: a legitimate directory that merely ends in a retired name is kept, and so is one without a collision record", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-stem-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const keepDir = join(paths.members, "check-lin");
+	mkdirSync(join(keepDir, "deliverables"), { recursive: true });
+	writeFileSync(join(keepDir, "session.jsonl"), '{"type":"session","gen":1}\n', "utf8");
+	writeFileSync(join(keepDir, "notes.md"), "# my notes\n", "utf8");
+	writeFileSync(join(keepDir, "deliverables", "t-old.v1.md"), "# Old deliverable\n", "utf8");
+	// `lin` retired AFTER `check-lin` was hired, so the directory cannot be the retired identity's own: the suffix
+	// match alone must not discard it.
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: { "check-lin": { name: "check-lin", codename: "check-lin", role: "worker", department: "", generation: 1, hiredAt: "2025-01-01T00:00:00.000Z", sessionFile: "members/check-lin/session.jsonl" } },
+			retired: { lin: 1 },
+			tombstones: { lin: Date.parse("2025-03-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const fresh = team.members["check-lin"]!;
+	expect(fresh.sessionFile, "the legitimate pre-v2 directory is adopted").toBe(join(keepDir, "session.jsonl"));
+	expect(warnings.join("\n"), "no retired-identity refusal is recorded").not.toContain("retired identity");
+	expect(notesFile(paths, "check-lin", 1, fresh.sessionFile)).toBe(join(keepDir, "notes.md"));
+	expect(statusFile(paths, "check-lin", 1, fresh.sessionFile)).toBe(join(keepDir, "status.json"));
+	expect(memberDeliverableFile(paths, "check-lin", "t-new", 1, 1, fresh.sessionFile)).toBe(
+		join(keepDir, "deliverables", "t-new.v1.md"),
+	);
+});
+
+it("member-dir layout: an over-long `<codename>-<name>` directory is capped, and a recorded pre-cap directory still anchors status/notes/deliverables", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-long-name-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const longName = "L".repeat(100);
+	const longCodename = "C".repeat(48);
+
+	// A colliding pre-cap identity made the session land in the `--g2` fallback dir while status/notes fell back to the
+	// uncapped primary dir; both must now resolve to the same directory.
+	const preCapPrimary = `${longCodename}-${longName}-g2`;
+	const owners = { members: { [preCapPrimary]: { name: preCapPrimary, generation: 1 } } };
+	const session = memberSessionFile(paths, owners, longName, 2, undefined, undefined, longCodename);
+	const dirName = basename(dirname(session));
+	expect(isSafeMemberDirName(dirName)).toBe(true);
+	expect(statusFile(paths, longName, 2, session)).toBe(join(paths.members, dirName, "status.json"));
+	expect(notesFile(paths, longName, 2, session)).toBe(join(paths.members, dirName, "notes.md"));
+	expect(memberDeliverableFile(paths, longName, "t-long", 1, 2, session)).toBe(
+		join(paths.members, dirName, "deliverables", "t-long.v1.md"),
+	);
+});
+
+it("member-dir layout: a pre-cap over-long directory already recorded in the roster keeps its status/notes/deliverables next to the old session", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-long-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const longName = "L".repeat(128);
+	const legacyDir = join(paths.members, `B-${longName}`);
+	const recorded = join(legacyDir, "session.jsonl");
+	mkdirSync(join(legacyDir, "deliverables"), { recursive: true });
+	writeFileSync(recorded, '{"type":"session","gen":1}\n', "utf8");
+
+	expect(isSafeMemberDirName(basename(legacyDir))).toBe(false);
+	expect(statusFile(paths, longName, 1, recorded)).toBe(join(legacyDir, "status.json"));
+	expect(notesFile(paths, longName, 1, recorded)).toBe(join(legacyDir, "notes.md"));
+	expect(memberDeliverableFile(paths, longName, "t-old", 1, 1, recorded)).toBe(join(legacyDir, "deliverables", "t-old.v1.md"));
+});
+
+it("member-dir layout: a member name ending in digits keeps its over-long gen-1 directory for status/notes/deliverables", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-digit-name-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const longName = `${"L".repeat(127)}7`;
+	const legacyDir = join(paths.members, `B-${longName}`);
+	const recorded = join(legacyDir, "session.jsonl");
+	mkdirSync(join(legacyDir, "deliverables"), { recursive: true });
+	writeFileSync(recorded, '{"type":"session","gen":1}\n', "utf8");
+
+	expect(isSafeMemberDirName(basename(legacyDir)), "precondition: the pre-cap directory is over the safe length").toBe(false);
+	expect(statusFile(paths, longName, 1, recorded), "a trailing digit must not be mistaken for a generation suffix").toBe(
+		join(legacyDir, "status.json"),
+	);
+	expect(notesFile(paths, longName, 1, recorded)).toBe(join(legacyDir, "notes.md"));
+	expect(memberDeliverableFile(paths, longName, "t-old", 1, 1, recorded)).toBe(join(legacyDir, "deliverables", "t-old.v1.md"));
 });
 
 it("member-dir layout: CJK codename-id folder works end-to-end across session, notes, deliverable, and git worktree", () => {

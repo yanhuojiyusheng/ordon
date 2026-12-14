@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
@@ -482,6 +482,91 @@ it("explorer/delivery: standalone report(done) auto-closes and department explor
 		await new Promise((r) => setTimeout(r, 20));
 		expect(bossReceipts.some((t) => t.includes("Critical finding on disk lock"))).toBe(true);
 		expect(memberInserts.some((m) => m.name === "m1" && m.text.includes("Critical finding on disk lock"))).toBe(true);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("explorer/delivery: a member directory escaping members/ degrades to a warning and never aborts a standalone auto-close", async () => {
+	const { dir } = freshProject("steward-explorer-escape-delivery-");
+	const warnings: string[] = [];
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+		{ name: "e1", codename: "Echo", role: "explorer", department: "core" },
+	]);
+	saveTeam(paths, team);
+	// Replace the member directory with a symlink leaving members/: every member-scoped path must degrade, not throw.
+	const memberDirPath = join(paths.members, "Echo-e1");
+	const outside = join(dir, "outside-members");
+	mkdirSync(outside, { recursive: true });
+	rmSync(memberDirPath, { recursive: true, force: true });
+	symlinkSync(outside, memberDirPath, "dir");
+
+	const rt = rtOf(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-explorer-escape-delivery",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => {},
+			onWarning: (message) => warnings.push(message),
+		}),
+	);
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	rt.start();
+	try {
+		const seed = (taskId: string) =>
+			rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				tasks.set(taskId, {
+					taskId,
+					target: "e1",
+					assigner: "m1",
+					assignerLabel: "Mia",
+					assignerDepartment: "core",
+					text: "Investigate the escaped directory",
+					state: "active",
+					reportPath: reportFile(paths, taskId),
+					createdAt: Date.now() - 1000,
+				});
+				markDirty();
+			});
+		const sender = loadTeam(paths).members["e1"]!;
+		const delivery = rt.delivery as unknown as {
+			deliverReport: (m: typeof sender, e: unknown, d?: unknown) => void;
+		};
+
+		const reportTask = "t-exp-escape-report";
+		seed(reportTask);
+		delivery.deliverReport(sender, {
+			kind: "report",
+			generation: 1,
+			reportKind: "done",
+			taskId: reportTask,
+			text: "Conclusion: escaped directory is harmless",
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		expect(warnings.some((w) => w.includes("outside the members root")), "the degraded path must be observable").toBe(true);
+		expect(readTaskLedger(paths).get(reportTask), "reportFile refusal must not abort the auto-close").toBeUndefined();
+		expect(existsSync(reportFile(paths, reportTask)), "the team-level report is written instead").toBe(true);
+
+		const deliverTask = "t-exp-escape-deliverable";
+		seed(deliverTask);
+		delivery.deliverReport(
+			sender,
+			{
+				kind: "report",
+				generation: 1,
+				reportKind: "done",
+				taskId: deliverTask,
+				text: "Delivered the findings",
+			},
+			{ fields: { summary: "Escaped deliverable" }, body: "# Escaped deliverable\n" },
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(readTaskLedger(paths).get(deliverTask), "an escaped deliverable directory must not abort the delivery").toBeUndefined();
+		expect(existsSync(reportFile(paths, deliverTask)), "the delivery still lands on the team-level path").toBe(true);
 	} finally {
 		rt.stop();
 	}

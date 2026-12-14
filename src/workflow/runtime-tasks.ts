@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unli
 import { basename, dirname, relative } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { NotPromise } from "../project/lock.js";
-import { assertSafeName, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
+import { assertSafeName, MemberPathEscapeError, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
@@ -3448,6 +3448,23 @@ export class TaskController {
 		return { parentTaskId: parentId, rootTaskId: rootId };
 	}
 
+	/**
+	 * Resolve where a dispatched task's report file goes. An unsafe member directory (escaping `members/` through an outside
+	 * symlink) degrades the same way a read does: dispatch must not fail, and the report falls back to the team-level
+	 * deliverables path instead of ever writing outside the team's storage.
+	 */
+	private dispatchReportPath(target: string, taskId: string, member: Member | undefined): string {
+		try {
+			return reportFile(this.host.paths, taskId, target, member?.generation ?? 1, member?.sessionFile);
+		} catch (error) {
+			if (!(error instanceof MemberPathEscapeError)) throw error;
+			this.host.onWarning(
+				`member "${target}" directory resolves outside the members root; task ${taskId} falls back to the team-level deliverables path`,
+			);
+			return reportFile(this.host.paths, taskId);
+		}
+	}
+
 	async insert(
 		targetRaw: string,
 		text: string,
@@ -3551,13 +3568,7 @@ export class TaskController {
 		}
 		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 		const targetMember = this.host.team.members[target];
-		const reportPath = reportFile(
-			this.host.paths,
-			taskId,
-			target,
-			targetMember?.generation ?? 1,
-			targetMember?.sessionFile,
-		);
+		const reportPath = this.dispatchReportPath(target, taskId, targetMember);
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
 			throw new Error(`Task ${taskId} already exists`);
 		}
