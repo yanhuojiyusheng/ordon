@@ -462,6 +462,13 @@ function loadTeamLookup(cwd, teamOpt) {
 						generation,
 					};
 					byName.set(name, info);
+					// Register the current per-member layout (`members/<codename>-<name>[-g<gen>]`) even when `sessionFile`
+					// still points at the legacy `members/<name>/session.jsonl`; otherwise a roster whose recorded path
+					// predates the layout change leaves the new directory unattributed.
+					const layoutBase =
+						info.codename && info.codename.toLowerCase() !== name.toLowerCase() ? `${info.codename}-${name}` : name;
+					const layoutDir = generation > 1 ? `${layoutBase}-g${generation}` : layoutBase;
+					if (!byDirName.has(layoutDir)) byDirName.set(layoutDir, info);
 					const defaultDir = generation > 1 ? `${name}-g${generation}` : name;
 					if (typeof m.sessionFile === "string" && m.sessionFile.trim()) {
 						const absSession = resolve(baseDir, m.sessionFile.trim());
@@ -741,7 +748,7 @@ function cacheRate(u) {
 	return denom > 0 ? nonNeg(u.cacheRead) / denom : undefined;
 }
 
-function summarize(records, topN = 10) {
+function summarize(records, topN = 10, meta = {}) {
 	const totalUsage = emptyUsage();
 	let turns = 0;
 	let toolUsages = 0;
@@ -1020,6 +1027,9 @@ function summarize(records, topN = 10) {
 		byEdge,
 		byTrigger,
 		cacheHealth: { causes, topMisses: misses.slice(0, topN) },
+		// Offline session logs carry neither the retry flag nor the trace-only stewardReanchor marker, so those two
+		// columns are not derivable from them (print them as n/a instead of a misleading 0).
+		caliber: { retriesDerived: meta.offline !== true, reanchorDerived: meta.offline !== true },
 		topTurns,
 	};
 }
@@ -1044,6 +1054,7 @@ function fmtPct(part, total) {
 
 function printHumanReport(sourceLabel, summary, topN) {
 	const { totals, costSplit, bili, byAgent, byRole, byTool, byEdge, byTrigger, cacheHealth, topTurns } = summary;
+	const caliber = summary.caliber ?? { retriesDerived: true, reanchorDerived: true };
 	if (totals.records === 0) {
 		console.log(`No token usage records found (source: ${sourceLabel})`);
 		return;
@@ -1051,7 +1062,10 @@ function printHumanReport(sourceLabel, summary, topN) {
 
 	console.log(`=== pi-steward token usage analysis (${sourceLabel}) ===`);
 	console.log(
-		`records: ${totals.records} (turn=${totals.turns}, tool_usage=${totals.toolUsages}, compact=${totals.compactions}, side=${totals.sideUsages}) | retries ${totals.retries} | errors ${totals.errors}`,
+		`records: ${totals.records} (turn=${totals.turns}, tool_usage=${totals.toolUsages}, compact=${totals.compactions}, side=${totals.sideUsages}) | retries ${caliber.retriesDerived ? totals.retries : "n/a (offline session logs carry no retry flag)"} | errors ${totals.errors}`,
+	);
+	console.log(
+		`caliber: cost/tokens from usage records; ${caliber.retriesDerived ? "retry and re-anchor columns are trace-instrumented" : "retry and stale-context re-anchor columns are trace-only and unavailable offline"}`,
 	);
 	console.log(
 		`total cost: ${fmtUsd(totals.cost)} | total tokens: ${fmtTok(totals.usage.total)} (out=${fmtTok(totals.usage.output)} ${fmtPct(totals.usage.output, totals.usage.total)}, miss=${fmtTok(totals.usage.input)} ${fmtPct(totals.usage.input, totals.usage.total)}, cWrite=${fmtTok(totals.usage.cacheWrite)}, cRead=${fmtTok(totals.usage.cacheRead)}) | cache hit: ${totals.cacheHitRate !== undefined ? `${(totals.cacheHitRate * 100).toFixed(1)}%` : "-"}`,
@@ -1116,6 +1130,9 @@ function printHumanReport(sourceLabel, summary, topN) {
 		const b = cacheHealth.causes[k];
 		console.log(`  ${label.padEnd(20)} ${String(b.count).padStart(4)} calls  miss ${fmtTok(b.missedTokens).padStart(7)}  cw ${fmtTok(b.cacheWriteTokens).padStart(7)}  ${fmtUsd(b.cost)}`);
 	}
+	if (!caliber.reanchorDerived) {
+		console.log("  stewardReanchor shows 0 here: it is recorded only by instrumented analysis traces, never by offline session logs.");
+	}
 
 	if (topTurns.length > 0) {
 		console.log(`\n[8] Most expensive turns ${topN}`);
@@ -1150,7 +1167,7 @@ function main() {
 		sourceLabel = `trace:${target}`;
 	}
 
-	const summary = summarize(records, opts.top);
+	const summary = summarize(records, opts.top, { offline: Boolean(opts.sessions || opts.sessionsDefault) });
 	if (opts.json) {
 		console.log(JSON.stringify({ source: sourceLabel, summary }, null, 2));
 		return;

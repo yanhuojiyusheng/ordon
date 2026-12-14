@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
+const hostPath = fileURLToPath(new URL("../src/rack/host.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
 // Management tools belong to manager only; talk, by contrast, is given to every role, but the peers it can reach are constrained at runtime.
@@ -32,6 +33,85 @@ const unrelatedFixture = `export default (pi) => {
 	pi.registerTool({ name: "unrelated_tool", label: "unrelated_tool", description: "unrelated_tool", parameters: { type: "object", properties: {} },
 		async execute() { return { content: [], details: {} }; } });
 };`;
+
+const BILI_ENV_KEYS = ["BILLION_CONTEXT_PROXY", "BILLION_CONTEXT_ATTACH", "BILI_PROVIDER_REWRITES", "BILLION_CONTEXT_PLUGIN", "BILI_NATIVE_PI"];
+
+/**
+ * The host pool -- not the rack -- is what isolates non-bili members, so spawn-level tool filtering can never
+ * prove the OS-process boundary. Assert `rackSpawnEnv(..., { allowBili: false })` directly: inherited bili proxy/
+ * rewrite vars must be stripped and both native kill switches armed, while a bili lane must leave the env intact.
+ */
+function checkRackSpawnEnv() {
+	const dir = join(root, "spawn-env");
+	mkdirSync(dir, { recursive: true });
+	const script = join(dir, "probe-spawn-env.ts");
+	// host.ts uses NodeNext `.js` specifiers (the extension loader resolves them, bare `--experimental-strip-types` does not).
+	const loader = join(dir, "ts-js-loader.mjs");
+	writeFileSync(
+		loader,
+		`import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+export async function resolve(specifier, context, next) {
+	if (specifier.startsWith(".") && specifier.endsWith(".js") && context.parentURL) {
+		const candidate = new URL(specifier, context.parentURL);
+		if (!existsSync(fileURLToPath(candidate))) {
+			const ts = new URL(\`\${specifier.slice(0, -3)}.ts\`, context.parentURL);
+			if (existsSync(fileURLToPath(ts))) return { url: ts.href, shortCircuit: true };
+		}
+	}
+	return next(specifier, context);
+}
+`,
+		"utf8",
+	);
+	writeFileSync(
+		script,
+		`import { rackSpawnEnv } from ${JSON.stringify(hostPath)};
+const hostile: NodeJS.ProcessEnv = { ...process.env, BILLION_CONTEXT_PROXY: "1", BILLION_CONTEXT_ATTACH: "1", BILI_PROVIDER_REWRITES: "1" };
+delete hostile.BILLION_CONTEXT_PLUGIN;
+delete hostile.BILI_NATIVE_PI;
+const keys = ${JSON.stringify(BILI_ENV_KEYS)};
+const pick = (env: NodeJS.ProcessEnv) => Object.fromEntries(keys.map((k) => [k, env[k] ?? null]));
+process.stdout.write(JSON.stringify({ isolated: pick(rackSpawnEnv(6, hostile, undefined, { allowBili: false })), shared: pick(rackSpawnEnv(6, hostile, undefined, { allowBili: true })) }));
+`,
+		"utf8",
+	);
+	try {
+		const out = JSON.parse(
+			execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--experimental-loader", loader, script], {
+				cwd: dir,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}),
+		);
+		assert.deepEqual(
+			out.isolated,
+			{
+				BILLION_CONTEXT_PROXY: null,
+				BILLION_CONTEXT_ATTACH: null,
+				BILI_PROVIDER_REWRITES: null,
+				BILLION_CONTEXT_PLUGIN: "0",
+				BILI_NATIVE_PI: "0",
+			},
+			"non-bili rack spawn env must strip inherited bili proxy/rewrite vars and arm kill switches",
+		);
+		assert.deepEqual(
+			out.shared,
+			{
+				BILLION_CONTEXT_PROXY: "1",
+				BILLION_CONTEXT_ATTACH: "1",
+				BILI_PROVIDER_REWRITES: "1",
+				BILLION_CONTEXT_PLUGIN: null,
+				BILI_NATIVE_PI: null,
+			},
+			"bili lanes must keep their inherited bili env",
+		);
+		console.log("PASS  non-bili-rack-spawn-env-isolated");
+	} catch (error) {
+		console.log(`FAIL  non-bili-rack-spawn-env-isolated：${error instanceof Error ? error.message : String(error)}`);
+		process.exitCode = 1;
+	}
+}
 
 async function probe(label, extension, verify, source = fixture, extraEnv = {}) {
 	const cwd = join(root, label);
@@ -83,6 +163,7 @@ async function probe(label, extension, verify, source = fixture, extraEnv = {}) 
 }
 
 try {
+	checkRackSpawnEnv();
 	await probe("bili-loaded", "billion-context", async (listTools) => {
 		for (const role of ["worker", "reviewer", "explorer", "manager"]) {
 			const tools = await listTools(role);

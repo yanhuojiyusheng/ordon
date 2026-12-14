@@ -17,11 +17,13 @@ import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
 import { markManagedTempDir } from "../../src/project/tmp-cleanup.ts";
-import { killDescendantTree } from "./process-tree.ts";
+import { captureProcessIdentity, killDescendantTree, type ProcessIdentity } from "./process-tree.ts";
 
 const tempDirs = new Set<string>();
 const runtimes = new Set<{ stop(): void; stopAndWait(): Promise<void> }>();
 const children = new Set<ChildProcess>();
+/** OS identity captured at registration, while the pid is guaranteed to still belong to the child (`null` = could not capture). */
+const childIdentities = new WeakMap<ChildProcess, ProcessIdentity | null>();
 
 /**
  * Register a temp dir: stamp it with the ownership marker, and delete it recursively once the test
@@ -44,10 +46,46 @@ export function trackRuntime(runtime: { stop(): void; stopAndWait(): Promise<voi
 	runtimes.add(runtime);
 }
 
-/** Register a child process: kill its whole descendant tree on teardown, then finish off the child itself. */
-export function trackChild(child: ChildProcess): ChildProcess {
+/**
+ * Register a child process: kill its whole descendant tree on teardown, then finish off the child itself.
+ * The child's OS identity is snapshotted here (see `ProcessIdentity`), so teardown can recognise a recycled pid.
+ * `identity` / `null` are test seams for simulating a recycled pid and an identity that could not be captured.
+ */
+export function trackChild(child: ChildProcess, identity?: ProcessIdentity | null): ChildProcess {
 	children.add(child);
+	// Capture only while the child is unreaped: an already exited child's pid may already be recycled, so a late
+	// registration must record "unknown identity" rather than snapshot an unrelated process.
+	const alive = child.exitCode === null && child.signalCode === null;
+	const captured =
+		identity !== undefined ? identity : alive && child.pid !== undefined ? (captureProcessIdentity(child.pid) ?? null) : null;
+	childIdentities.set(child, captured);
 	return child;
+}
+
+/**
+ * Reap every registered child: kill its descendant tree, then the child itself (only while it is still unreaped).
+ * Extracted from `afterEach` so the reclamation path itself can be unit-tested.
+ *
+ * A child that already exited but whose identity could not be captured is skipped: its pid may have been recycled by
+ * an unrelated process, and enumerating that pid's tree would kill innocent descendants. Nothing is lost: once the
+ * child died its own descendants were reparented to init, so they are not reachable through that pid anyway.
+ */
+export function reapTrackedChildren(): void {
+	for (const child of children) {
+		if (child.pid === undefined) continue;
+		const exited = child.exitCode !== null || child.signalCode !== null;
+		const identity = childIdentities.get(child) ?? null;
+		// An unreaped child's pid cannot have been recycled yet, so the plain tree walk is still safe there.
+		if (!exited || identity !== null) killDescendantTree(child.pid, { identity: identity ?? undefined });
+		if (!exited) {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// kill reports ESRCH when the process already exited on its own; reclamation must not turn the whole run red for that.
+			}
+		}
+	}
+	children.clear();
 }
 
 /**
@@ -72,19 +110,7 @@ afterEach(async () => {
 		}
 	}
 	runtimes.clear();
-	for (const child of children) {
-		if (child.pid !== undefined) {
-			killDescendantTree(child.pid);
-			if (child.exitCode === null && child.signalCode === null) {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// kill reports ESRCH when the process already exited on its own; reclamation must not turn the whole run red for that.
-				}
-			}
-		}
-	}
-	children.clear();
+	reapTrackedChildren();
 	if (process.env.PI_UNIT_KEEP_TMP === "1") return;
 	for (const dir of tempDirs) {
 		try {

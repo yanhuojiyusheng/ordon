@@ -356,17 +356,21 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         probe_switch(cwd, screen, snapshots)
 
         # read real member usage after speaking in the focus view. boss may still be running a turn, so the command queues:
-        # keep polling for up to 20 seconds until the real usage line shows up.
+        # poll for the cost view's title *and* a real member token line for up to 60s. 20s proved too tight under rack
+        # load (a merely late frame looked like a broken cost view), so the wait is explicit instead of a silent pass.
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
         cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
         cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok")
-        deadline = time.time() + 20
+        cost_title = re.compile(r"Steward (Cost|成本)")
+        started = time.time()
+        deadline = started + 60
         while time.time() < deadline:
-            time.sleep(2)
+            time.sleep(1.5)
             capture(screen)
             snapshots["cost"] = open(screen, encoding="utf-8").read()
-            if cost_pattern.search(snapshots["cost"]):
+            if cost_title.search(snapshots["cost"]) and cost_pattern.search(snapshots["cost"]):
                 break
+        snapshots["cost_wait"] = f"{time.time() - started:.1f}s/60s"
         # return to the main input box after closing the full-screen cost window.
         tm("send-keys", "-t", TMUX_SESSION, "q")
         time.sleep(0.5)
@@ -1384,17 +1388,18 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     cost = snapshots.get("cost", "")
-    # The cost overview's member list shows only Chinese names or boss (front desk), without English IDs;
-    # when the screen simply missed the frame but the on-disk usage proves accounting really happened, do not fail it (say so in detail).
+    # The cost overview's member list shows only Chinese names or boss (front desk), without English IDs.
+    # The gate must be the rendered screen: on-disk usage rows must never stand in for a missing/broken cost view
+    # (a member with usage made this pass with no screen evidence at all -- a fake green).
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
     cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
     cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
     add(
         "/steward cost prints per-member tokens and cost",
-        bool(cost_hit) or bool(usage),
-        f"{cost_hit.group(1)} {cost_hit.group(2)} tok"
+        bool(cost_hit),
+        f"{cost_hit.group(1)} {cost_hit.group(2)} tok (after {snapshots.get('cost_wait', 'unknown wait')})"
         if cost_hit
-        else f"not captured on screen; on disk {len(usage)} members have token records" if usage else "no usage on screen or on disk",
+        else f"no member token line on screen after {snapshots.get('cost_wait', 'unknown wait')}; on disk {len(usage)} members have token records",
     )
 
     # switch: the title must follow, and this sentence must go to that member (no longer boss's).

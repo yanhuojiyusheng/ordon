@@ -45,7 +45,7 @@ const run = (args) =>
 	execFileSync("pi", args, { cwd: work, encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"] });
 
 try {
-	// One task: boss calls hire / talk / finish in a chain, and every tool call triggers a request.
+	// One task: boss calls hire / talk / finish_task in a chain, and every tool call triggers a request.
 	// pi's -e only accepts one flag, so the sniffer and steward are packed into the same temp extension: index.ts in that directory
 	// imports the real extension and registers an observation hook.
 	const wrapper = join(work, "ext");
@@ -66,7 +66,7 @@ export default function (pi: any) {
 `,
 		"utf8",
 	);
-	run(["-ne", "-e", wrapper, "-p", "/steward use bash to read the first two lines of README.md, then call finish to wrap up; do nothing else"]);
+	run(["-ne", "-e", wrapper, "-p", "/steward use bash to read the first two lines of README.md, then call finish_task to wrap up; do nothing else"]);
 	const lines = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
 	const stats = lines.map((line) => ({
 		blocks: Number(/blocks=(\d+)/.exec(line)?.[1] ?? 0),

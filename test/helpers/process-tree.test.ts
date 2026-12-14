@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
-import { childEnumMode, descendantPids, killDescendantTree } from "./process-tree.ts";
+import { expect, it, vi } from "vitest";
+import { captureProcessIdentity, childEnumMode, descendantPids, isSameProcessInstance, killDescendantTree } from "./process-tree.ts";
 
 /**
  * Unit test domain for the process tree helper.
@@ -91,6 +91,95 @@ it("process-tree helper: finds direct children and grandchildren from the parent
 			// Never written or already exited.
 		}
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("process-tree helper: a recycled pid is rejected by a stale identity, while the matching identity reaps the tree", async (ctx) => {
+	if (process.platform !== "linux") {
+		ctx.skip("starttime identity is Linux-only; ps mode has no starttime to compare");
+		return;
+	}
+	if (childEnumMode() === "none") {
+		// Degradation path: with enumeration forced off the identity snapshot must still be readable, but no tree is walked.
+		const identity = captureProcessIdentity(process.pid);
+		expect(
+			identity !== undefined && /^\d+$/.test(identity.startTime),
+			`identity capture must not depend on child-enumeration mode, got ${JSON.stringify(identity)}`,
+		).toBe(true);
+		expect(killDescendantTree(process.pid, { identity: identity ?? { pid: process.pid, startTime: "0" } }), "none mode must not walk a tree").toBe(0);
+		return;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "steward-pt-identity-"));
+	const pidFile = join(dir, "grandchild.pid");
+	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
+	const shellPid = shell.pid ?? 0;
+	let grandchildPid = 0;
+	try {
+		expect(await waitForFile(pidFile, 10_000), `grandchild pid file was not written: ${pidFile}`).toBeTruthy();
+		grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		expect(grandchildPid > 0, `pid file should contain a positive integer, got ${grandchildPid}`).toBe(true);
+		const identity = captureProcessIdentity(shellPid);
+		expect(
+			identity !== undefined && /^\d+$/.test(identity.startTime),
+			`captureProcessIdentity should expose the /proc starttime, got ${JSON.stringify(identity)}`,
+		).toBe(true);
+		// Non-destructive: stub the signals and only record which pids would have been hit.
+		const signalled: number[] = [];
+		const killSpy = vi.spyOn(process, "kill").mockImplementation((pid) => {
+			signalled.push(Number(pid));
+			return true;
+		});
+		try {
+			expect(
+				killDescendantTree(shellPid, { identity: { pid: shellPid, startTime: "0" } }),
+				"a starttime mismatch means the pid was recycled: the unrelated tree must not be enumerated",
+			).toBe(0);
+			expect(signalled, "a stale identity must not signal anything").toEqual([]);
+			expect(killDescendantTree(shellPid, { identity }), "the matching identity must still reap the grandchild").toBe(1);
+		} finally {
+			killSpy.mockRestore();
+		}
+		expect(signalled, "live freshness check: only the real grandchild is signalled").toEqual([grandchildPid]);
+	} finally {
+		killDescendantTree(shellPid);
+		try {
+			shell.kill("SIGKILL");
+		} catch {
+			// Already reaped.
+		}
+		if (grandchildPid > 0) {
+			try {
+				process.kill(grandchildPid, "SIGKILL");
+			} catch {
+				// Already reaped.
+			}
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("process-tree helper: the pre-signal instance check rejects stale/absent starttimes and accepts the live one", async (ctx) => {
+	if (process.platform !== "linux") {
+		ctx.skip("starttime identity is Linux-only");
+		return;
+	}
+	const child = spawn("sleep", ["30"], { stdio: "ignore" });
+	const childPid = child.pid ?? 0;
+	try {
+		const identity = captureProcessIdentity(childPid);
+		expect(identity !== undefined, `captureProcessIdentity should expose the /proc starttime for ${childPid}`).toBe(true);
+		expect(
+			isSameProcessInstance(childPid, identity?.startTime),
+			"a live child must still match the starttime snapshot taken for it",
+		).toBe(true);
+		expect(isSameProcessInstance(childPid, "0"), "a recycled pid must fail the stale starttime check").toBe(false);
+		expect(isSameProcessInstance(childPid, undefined), "a missing starttime source must never count as a match").toBe(false);
+	} finally {
+		try {
+			process.kill(childPid, "SIGKILL");
+		} catch {
+			// Already reaped.
+		}
 	}
 });
 

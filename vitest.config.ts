@@ -12,24 +12,40 @@ const verbose = process.env.PI_UNIT_VERBOSE === "1";
  * Compute an adaptive Vitest fork pool cap from host CPU cores and total RAM:
  * - explicit `PI_UNIT_WORKERS` always wins;
  * - standalone runs scale with machine CPU & RAM (~0.75 GB per fork worker) while leaving headroom;
- * - runs launched inside an isolated `.pi/steward/.../worktrees/` checkout divide the budget so multiple
+ * - runs launched inside an isolated checkout under the project's `.pi/steward/` state (a member task worktree
+ *   `members/<dir>/worktrees/<taskId>`, a department main-branch worktree `departments/<deptId>/worktree`, or the
+ *   legacy state-root `worktrees/<taskId>`, optionally under `teams/<team>/`) divide the budget so multiple
  *   parallel worktrees running `pnpm check` simultaneously do not saturate host CPU/IO.
  */
-function resolveAdaptiveMaxWorkers(): number {
-	const raw = process.env.PI_UNIT_WORKERS?.trim();
+export function resolveAdaptiveMaxWorkers(
+	options: { checkoutRoot?: string; envWorkers?: string; cpus?: number; memBytes?: number } = {},
+): number {
+	const raw = (options.envWorkers ?? process.env.PI_UNIT_WORKERS)?.trim();
 	if (raw && /^\d+$/.test(raw)) {
 		const parsed = Number.parseInt(raw, 10);
 		if (parsed >= 1) return parsed;
 	}
-	const cpus = Math.max(1, availableParallelism());
-	const memWorkers = Math.max(1, Math.floor(totalmem() / (768 * 1024 * 1024)));
+	const cpus = Math.max(1, options.cpus ?? availableParallelism());
+	const memBytes = options.memBytes ?? totalmem();
+	const memWorkers = Math.max(1, Math.floor(memBytes / (768 * 1024 * 1024)));
 	const standaloneBudget = Math.max(1, Math.min(12, Math.max(2, Math.floor(cpus * 0.75)), memWorkers));
-	const normalizedRoot = root.replace(/\\/g, "/");
-	const inIsolatedWorktree = /\/\.(?:pi\/)?steward\/(?:teams\/[^/]+\/)?worktrees\//.test(normalizedRoot);
+	const inIsolatedWorktree = isIsolatedWorktreeCheckout(options.checkoutRoot ?? root);
 	if (inIsolatedWorktree) {
 		return Math.max(1, Math.min(4, Math.floor(standaloneBudget / 4) || 2));
 	}
 	return standaloneBudget;
+}
+
+/**
+ * Whether `checkoutRoot` is an isolated checkout under the project's `.pi/steward/` state: a member task worktree
+ * (`members/<dir>/worktrees/<taskId>`), a department main-branch worktree (`departments/<deptId>/worktree`, which has
+ * no trailing separator), or the legacy state-root `worktrees/<taskId>`; each may sit under `teams/<team>/`.
+ */
+export function isIsolatedWorktreeCheckout(checkoutRoot: string): boolean {
+	const normalizedRoot = checkoutRoot.replace(/\\/g, "/");
+	return /\/\.(?:pi\/)?steward\/(?:teams\/[^/]+\/)?(?:(?:members\/[^/]+\/)?worktrees\/[^/]+|departments\/[^/]+\/worktree(?:\/|$))/.test(
+		normalizedRoot,
+	);
 }
 
 const maxWorkers = resolveAdaptiveMaxWorkers();
