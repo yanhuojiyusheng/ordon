@@ -2917,7 +2917,7 @@ export class StewardRuntime {
 	finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number; cascade?: boolean } = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
 	}
@@ -2925,7 +2925,7 @@ export class StewardRuntime {
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean } = {},
 	): Promise<BatchFinishTaskResult> {
 		return this.tasks.finishTasks(actor, taskIds, options);
 	}

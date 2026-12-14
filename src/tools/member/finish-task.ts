@@ -13,7 +13,12 @@ const parameters = Type.Object({
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "Finish state: done (default, accepted) or cancelled (voided; in a batch it applies to every task in this call)",
+			description: "Finish state: done (default, accepted) or cancelled (voided; automatically cascades to open descendant tasks unless cascade=false; in a batch it applies to every task in this call)",
+		}),
+	),
+	cascade: Type.Optional(
+		Type.Boolean({
+			description: "Optional: only for outcome=\"cancelled\" — cascade-cancel open descendant tasks bottom-up (default true); pass false to cancel only this task",
 		}),
 	),
 	summary: Type.Optional(
@@ -54,6 +59,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 					...(ids.length === 1 ? { taskId: ids[0]! } : { taskIds: ids }),
 					outcome,
 					...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
+					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 				},
 				emit,
 				callHost,

@@ -321,7 +321,7 @@ export type RackEvent =
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
 	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report). */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string }
+	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean }
 	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
 	| {
 			kind: "delegate";

@@ -2138,7 +2138,14 @@ export class TaskController {
 	async finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
+		options: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			wrapUpWaitMs?: number;
+			actorGeneration?: number;
+			cascade?: boolean;
+			cascadeFromParent?: string;
+		} = {},
 	): Promise<FinishTaskResult> {
 		this.host.reload();
 		const cleanId = taskId.trim();
@@ -2167,7 +2174,7 @@ export class TaskController {
 	async finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number } = {},
+		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean } = {},
 	): Promise<BatchFinishTaskResult> {
 		const outcome: "done" | "cancelled" = options.outcome === "cancelled" ? "cancelled" : "done";
 		const unique: string[] = [];
@@ -2192,12 +2199,24 @@ export class TaskController {
 		this.host.reload();
 		const ordered = this.orderBatchFinishIds(unique);
 		const results: BatchFinishTaskItem[] = [];
+		const alreadyCascadedBy = new Map<string, string>();
 		let succeeded = 0;
 		let failed = 0;
 		for (const id of ordered) {
+			const cascadedParent = alreadyCascadedBy.get(id);
+			if (cascadedParent && !this.host.assignedTasks.has(id) && !this.host.pending.has(id)) {
+				succeeded += 1;
+				results.push({
+					taskId: id,
+					ok: true,
+					message: `Already cascade-cancelled with parent task ${cascadedParent}.`,
+				});
+				continue;
+			}
 			const res = await this.finishTask(actor, id, options);
 			if (res.ok) {
 				succeeded += 1;
+				for (const cid of res.cascadedTaskIds ?? []) alreadyCascadedBy.set(cid, res.taskId);
 				results.push({
 					taskId: res.taskId,
 					ok: true,
@@ -2303,7 +2322,14 @@ export class TaskController {
 	private async finishTaskLocked(
 		actor: string,
 		cleanId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number } = {},
+		options: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			wrapUpWaitMs?: number;
+			actorGeneration?: number;
+			cascade?: boolean;
+			cascadeFromParent?: string;
+		} = {},
 	): Promise<FinishTaskResult> {
 		let record = this.host.assignedTasks.get(cleanId);
 		let pendingJob = this.host.pending.get(cleanId);
@@ -2313,8 +2339,10 @@ export class TaskController {
 		const target = record?.target ?? pendingJob!.target;
 		const assigner = record?.assigner ?? pendingJob?.assigner ?? "boss";
 		const assignerDepartment = record?.assignerDepartment ?? pendingJob?.assignerDepartment;
-		const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
-		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+		if (!options.cascadeFromParent) {
+			const verdict = authorize(this.host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
+			if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+		}
 		// Stage 0 generation check (lock-free snapshot, first line of defence): the authoritative recheck runs inside the stage-2 lock, right before the row
 		// is deleted, so a same-name rehire during the up-to-5s abort wait cannot let the old session settle the new member's ticket.
 		const actorVerdict = verifyActorGeneration(this.host.team, actor, options.actorGeneration);
@@ -2331,11 +2359,11 @@ export class TaskController {
 		}
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
-		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
-			if (outcome !== "done") return undefined;
-			if (liveTarget === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
-				return "The initial hiring request is still awaiting user approval; the root task cannot be settled yet.";
-			}
+		const shouldCascadeCancel = outcome === "cancelled" && options.cascade !== false && !options.cascadeFromParent;
+		const collectOpenDescendants = (
+			allOpen: ReadonlyMap<string, AssignedTaskRecord>,
+			liveTarget: string,
+		): { ok: true; descendants: AssignedTaskRecord[] } | { ok: false; error: string } => {
 			const openBossRoots = [...allOpen.values()].filter((r) => r.target === "boss");
 			const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
 			// If an intermediate ticket was already cancelled or finished early (moved out of tasks.json into task-history.jsonl),
@@ -2384,11 +2412,24 @@ export class TaskController {
 				}
 				return false;
 			};
-			const openDescendants = [...allOpen.values()].filter(isDescendant);
+			const descendants = [...allOpen.values()].filter(isDescendant);
 			if (historyReadError) {
 				const detail = historyReadError instanceof Error ? historyReadError.message : String(historyReadError);
-				return `Cannot read task history (${this.host.paths.taskHistory}: ${detail}); settlement is blocked to avoid losing in-flight child tasks — fix the file and retry.`;
+				return {
+					ok: false,
+					error: `Cannot read task history (${this.host.paths.taskHistory}: ${detail}); settlement is blocked to avoid losing in-flight child tasks — fix the file and retry.`,
+				};
 			}
+			return { ok: true, descendants };
+		};
+		const checkOpenDescendants = (allOpen: ReadonlyMap<string, AssignedTaskRecord>, liveTarget: string): string | undefined => {
+			if (outcome !== "done") return undefined;
+			if (liveTarget === "boss" && Object.keys(this.host.team.members).length === 0 && this.host.pendingApproval()) {
+				return "The initial hiring request is still awaiting user approval; the root task cannot be settled yet.";
+			}
+			const collected = collectOpenDescendants(allOpen, liveTarget);
+			if (!collected.ok) return collected.error;
+			const openDescendants = collected.descendants;
 			if (openDescendants.length === 0) return undefined;
 			const describe = (r: AssignedTaskRecord): string => {
 				const m = this.host.team.members[r.target];
@@ -2404,6 +2445,14 @@ export class TaskController {
 		};
 		const preCheckBlock = checkOpenDescendants(this.host.assignedTasks, target);
 		if (preCheckBlock) return { ok: false, message: preCheckBlock };
+		// For cascading cancellation, snapshot open descendants BEFORE deleting the parent so fail-closed history errors block early
+		// and sole-boss-root / multi-level descendants are preserved even if the parent's own history write fails.
+		let preCancelDescendantIds: string[] = [];
+		if (shouldCascadeCancel) {
+			const preCollected = collectOpenDescendants(this.host.assignedTasks, target);
+			if (!preCollected.ok) return { ok: false, message: preCollected.error };
+			preCancelDescendantIds = preCollected.descendants.map((d) => d.taskId);
+		}
 
 		const checkUnsettledWorktree = (liveTarget: string): string | undefined => {
 			if (outcome !== "done" || liveTarget === "boss") return undefined;
@@ -2677,15 +2726,17 @@ export class TaskController {
 					rejectedReason = liveGeneration.reason ?? "finish_task refused";
 					return undefined;
 				}
-				const liveVerdict = authorize(liveTeam, {
-					from: actor,
-					action: "finish_task",
-					assigner: live.assigner,
-					assignerDepartment: live.assignerDepartment,
-				});
-				if (!liveVerdict.ok) {
-					rejectedReason = liveVerdict.reason ?? "finish_task refused";
-					return undefined;
+				if (!options.cascadeFromParent) {
+					const liveVerdict = authorize(liveTeam, {
+						from: actor,
+						action: "finish_task",
+						assigner: live.assigner,
+						assignerDepartment: live.assignerDepartment,
+					});
+					if (!liveVerdict.ok) {
+						rejectedReason = liveVerdict.reason ?? "finish_task refused";
+						return undefined;
+					}
 				}
 				const liveDescendantBlock = checkOpenDescendants(tasks, live.target);
 				if (liveDescendantBlock) {
@@ -2995,6 +3046,58 @@ export class TaskController {
 			}
 		}
 
+		// Cascade-cancel open descendants after the parent is removed and recorded in task-history.jsonl so:
+		// 1. the cancelled parent cannot spawn new children while descendants are being torn down;
+		// 2. both pre-existing descendants and any child dispatched during the parent's abort window are swept bottom-up;
+		// 3. paused descendants are removed from tasks.json so a later `resumeWork()` cannot revive orphaned subtasks.
+		const cascadedTaskIds: string[] = [];
+		const cascadeFailures: string[] = [];
+		if (shouldCascadeCancel) {
+			this.host.reload();
+			const postCollected = collectOpenDescendants(this.host.assignedTasks, target);
+			const unionIds = new Set<string>(preCancelDescendantIds);
+			if (postCollected.ok) {
+				for (const d of postCollected.descendants) unionIds.add(d.taskId);
+			} else {
+				cascadeFailures.push(postCollected.error);
+			}
+			unionIds.delete(cleanId);
+			if (unionIds.size > 0) {
+				const orderedDesc = this.orderBatchFinishIds([...unionIds]);
+				const childSummary = options.summary
+					? `Parent task ${cleanId} cancelled: ${options.summary}`
+					: `Parent task ${cleanId} cancelled by ${actorLabel}`;
+				for (const descId of orderedDesc) {
+					if (!this.host.assignedTasks.has(descId) && !this.host.pending.has(descId)) continue;
+					const childRes = await this.finishTask(actor, descId, {
+						outcome: "cancelled",
+						summary: childSummary,
+						wrapUpWaitMs: options.wrapUpWaitMs,
+						actorGeneration: options.actorGeneration,
+						cascade: false,
+						cascadeFromParent: cleanId,
+					});
+					if (childRes.ok) {
+						cascadedTaskIds.push(descId);
+					} else {
+						cascadeFailures.push(`${descId}: ${childRes.message}`);
+					}
+				}
+			}
+		}
+		const cascadeNoteParts: string[] = [];
+		if (cascadedTaskIds.length > 0) {
+			cascadeNoteParts.push(`Cascade-cancelled ${cascadedTaskIds.length} descendant task(s): ${cascadedTaskIds.join(", ")}.`);
+		}
+		if (cascadeFailures.length > 0) {
+			const preview = cascadeFailures.slice(0, 3).join("; ");
+			cascadeNoteParts.push(
+				`WARNING: ${cascadeFailures.length} descendant task(s) could not be cascade-cancelled (${preview}${cascadeFailures.length > 3 ? "…" : ""}).`,
+			);
+			this.host.onWarning(`Cascade cancellation for ${cleanId} left ${cascadeFailures.length} descendant(s) open: ${preview}`);
+		}
+		const cascadeNote = cascadeNoteParts.length > 0 ? `\n${cascadeNoteParts.join(" ")}` : "";
+
 		const summaryNote = options.summary ? `: ${options.summary}` : "";
 		const actionLabel = outcome === "cancelled" ? "cancelled" : "settled";
 		if (target === "boss") {
@@ -3071,7 +3174,8 @@ export class TaskController {
 				codename: "boss",
 				outcome,
 				...(closeReportWarning ? {} : { reportPath }),
-				message: `Root task ${cleanId} ${actionLabel}${closeReportWarning ? "" : ` (report: ${reportPath})`}. ${cleanupNote}`,
+				...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
+				message: `Root task ${cleanId} ${actionLabel}${closeReportWarning ? "" : ` (report: ${reportPath})`}.${cascadeNote}${cleanupNote}`,
 			};
 		}
 
@@ -3142,9 +3246,10 @@ export class TaskController {
 			codename,
 			outcome,
 			...(closeReportWarning ? {} : { reportPath }),
+			...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
 			message: `Task ${cleanId} of ${codename} ${actionLabel}${
 				closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
-			}. ${worktreeHint}`,
+			}.${cascadeNote}${worktreeHint}`,
 		};
 	}
 

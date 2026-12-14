@@ -48,7 +48,7 @@ export type AssignedTaskRecord = UnifiedTaskRecord;
 export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; cascadedTaskIds?: string[]; message: string }
 	/** `messageZh` is the Chinese original of a refusal the human-facing card may show; the model side only ever reads `message`. */
 	| { ok: false; message: string; messageZh?: string };
 
@@ -375,12 +375,12 @@ export interface RuntimeHost {
 	finishTask(
 		actor: string,
 		taskId: string,
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number; cascade?: boolean },
 	): Promise<FinishTaskResult>;
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number },
+		opts?: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean },
 	): Promise<BatchFinishTaskResult>;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;

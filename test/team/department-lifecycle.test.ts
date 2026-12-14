@@ -498,7 +498,8 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 				markDirty(undefined);
 			});
 			rt.reload();
-			const cancelMid = await rt.finishTask("l1", "t-mid", { outcome: "cancelled" });
+			// Explicitly pass cascade: false here to test the history-chain invariant where an open grandchild still blocks the grandparent after an intermediate task is cancelled alone.
+			const cancelMid = await rt.finishTask("l1", "t-mid", { outcome: "cancelled", cascade: false });
 			expect(cancelMid.ok, `cancelling the intermediate task should succeed: ${msgOf(cancelMid)}`).toBeTruthy();
 			const gpBlocked = await rt.finishTask("boss", "t-gp", { outcome: "done" });
 			expect(!gpBlocked.ok && msgOf(gpBlocked).includes("t-grand"), `after the intermediate task is cancelled, the in-flight grandchild still blocks the grandparent from done: ${msgOf(gpBlocked)}`).toBeTruthy();

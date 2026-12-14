@@ -554,7 +554,8 @@ it("task-model/member-parent-visibility: the member block shows the task itself 
 			// 3) While the member still has open subtasks a parent task cannot close as done; if the parent is cancelled into task-history.jsonl, a still-running subtask's owner can still look up its direct parent
 			const blockedDone = await rt.finishTask("boss", l1.taskId, { outcome: "done", summary: "coordination phase closed" });
 			expect(!blockedDone.ok && blockedDone.message.includes(l2.taskId), `with unsettled children the parent must not close as done: ${blockedDone.message}`).toBeTruthy();
-			const cancelledParent = await rt.finishTask("boss", l1.taskId, { outcome: "cancelled", summary: "coordination phase closed" });
+			// Explicitly pass cascade: false here to test the non-cascading corner case where a surviving child reads its cancelled direct parent from task-history.jsonl.
+			const cancelledParent = await rt.finishTask("boss", l1.taskId, { outcome: "cancelled", summary: "coordination phase closed", cascade: false });
 			expect(cancelledParent.ok, `cancelling the parent should succeed: ${cancelledParent.message}`).toBeTruthy();
 			const closedParentDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", l1.taskId);
 			expect(closedParentDetail.includes(`[PARENT TASK ${l1.taskId}]`) && closedParentDetail.includes("finished cancelled") && closedParentDetail.includes("coordination phase closed"), `after the parent closes a member should still read the direct parent history:\n${closedParentDetail}`).toBeTruthy();

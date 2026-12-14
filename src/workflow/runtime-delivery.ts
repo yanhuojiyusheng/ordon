@@ -2455,6 +2455,7 @@ export class DeliveryController {
 				outcome: event.outcome,
 				summary: event.summary,
 				actorGeneration: actor.generation,
+				...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
 			});
 			return {
 				ok: result.ok,
@@ -2476,6 +2477,7 @@ export class DeliveryController {
 			outcome: event.outcome,
 			summary: event.summary,
 			actorGeneration: actor.generation,
+			...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
 		});
 		return {
 			ok: batch.ok,

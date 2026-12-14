@@ -17,7 +17,12 @@ const parameters = Type.Object({
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: "Close status: done (default, acceptance passed/root task complete) or cancelled (cancel and void the task; in a batch it applies to every task in this call)",
+			description: "Close status: done (default, acceptance passed/root task complete) or cancelled (cancel and void the task; automatically cascades to open descendant tasks unless cascade=false; in a batch it applies to every task in this call)",
+		}),
+	),
+	cascade: Type.Optional(
+		Type.Boolean({
+			description: "[optional] Only for outcome=\"cancelled\": cascade-cancel open descendant tasks bottom-up (default true); pass false to cancel only this task",
 		}),
 	),
 	summary: Type.Optional(
@@ -75,6 +80,7 @@ export function createFinishTaskTool(
 					const result = await runtime.finishTask("boss", ids[0]!, {
 						outcome,
 						summary: params.summary,
+						...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 					});
 					if (!result.ok) {
 						return {
@@ -106,6 +112,7 @@ export function createFinishTaskTool(
 				const batch = await runtime.finishTasks("boss", ids, {
 					outcome,
 					summary: params.summary,
+					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 				});
 				for (const item of batch.results) {
 					if (item.ok && item.target === "boss") {
