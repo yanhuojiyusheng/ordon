@@ -288,6 +288,8 @@ export interface RuntimeHost {
 	readonly sendingHandovers: Map<string, Promise<number>>;
 	readonly memberSnapshots: Map<string, SnapshotMemory>;
 	readonly draining: Set<Promise<void>>;
+	/** Re-arm the boss tail-alert wake after a real lifecycle transition (a settled ticket or a finished member run): such a transition produces no boss-bound outbound footer. */
+	armTailAlertWake: () => void;
 	readonly taskQueues: Map<string, Promise<void>>;
 
 	team: Team;

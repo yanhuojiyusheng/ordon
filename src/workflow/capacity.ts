@@ -16,6 +16,18 @@ export const TAIL_LONG_TASK_MS = 15 * 60_000;
 /** Minimum interval (10 minutes) between repeated `[Tail-alert]` reminders for the same active straggler task. */
 export const TAIL_ALERT_COOLDOWN_MS = 10 * 60_000;
 
+/**
+ * Lease (60 seconds) protecting a `[Tail-alert]` edge that was rendered into an outbound footer but whose insert has not
+ * settled yet: concurrent flushes of the same edge enqueue it once, while a refused/failed send releases the lease so the
+ * next retry still carries the alert. Without an explicit commit/release the lease expires and the edge may fire again.
+ */
+export const TAIL_ALERT_LEASE_MS = 60_000;
+
+/** Minimum delay between bounded `[Tail-alert]` wake retries (one lease window), so a still-due wake cannot spin at 0ms. */
+export const TAIL_ALERT_WAKE_RETRY_MS = 60_000;
+/** Bound on consecutive retries of a wake that rendered nothing or was refused; a real outbound footer resets it. */
+export const TAIL_ALERT_WAKE_MAX_RETRIES = 3;
+
 /** Minimum idle-worker ratio (60%) required to flag an active straggler bottleneck. */
 export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 
@@ -62,6 +74,8 @@ export interface CapacityInput {
 export class TailAlertTracker {
 	private readonly seenAcceptEdges = new Set<string>();
 	private readonly cooldownUntil = new Map<string, number>();
+	/** `key -> armedAt` leases held by planned-but-unsettled footers (see `TAIL_ALERT_LEASE_MS`). */
+	private readonly leases = new Map<string, number>();
 
 	canFireAcceptEdge(key: string): boolean {
 		return !this.seenAcceptEdges.has(key);
@@ -88,6 +102,7 @@ export class TailAlertTracker {
 	}
 
 	commitCooldown(key: string, now: number, cooldownMs = TAIL_ALERT_COOLDOWN_MS): void {
+		this.leases.delete(key);
 		if (this.cooldownUntil.size >= MAX_TRACKED_ALERTS && !this.cooldownUntil.has(key)) {
 			const oldest = this.cooldownUntil.keys().next();
 			if (!oldest.done) this.cooldownUntil.delete(oldest.value);
@@ -101,9 +116,89 @@ export class TailAlertTracker {
 		return true;
 	}
 
+	/** True while a planned footer for `key` is still in flight; an expired lease is dropped so a lost send cannot mute the alert forever. */
+	private leaseHeld(key: string, now: number): boolean {
+		const armedAt = this.leases.get(key);
+		if (armedAt === undefined) return false;
+		if (now - armedAt < TAIL_ALERT_LEASE_MS) return true;
+		this.leases.delete(key);
+		return false;
+	}
+
+	/**
+	 * Take the lease for an accept edge just rendered into an outbound footer. `undefined` means the edge was already
+	 * delivered (cross-turn dedupe) or another flush holds the lease, so this flush must not enqueue it again.
+	 */
+	reserveAcceptEdge(key: string, now: number): number | undefined {
+		if (this.seenAcceptEdges.has(key) || this.leaseHeld(key, now)) return undefined;
+		this.leases.set(key, now);
+		return now;
+	}
+
+	/** Confirm a sent footer: the accept edge becomes permanently seen and its lease is dropped. */
+	confirmAcceptEdge(key: string, token: number): void {
+		if (this.leases.get(key) !== token) return;
+		this.leases.delete(key);
+		this.commitAcceptEdge(key);
+	}
+
+	/** Take the lease for a cooldown-gated straggler alert; `undefined` while the cooldown or another lease still holds. */
+	reserveCooldown(key: string, now: number): number | undefined {
+		if (!this.canFireCooldown(key, now) || this.leaseHeld(key, now)) return undefined;
+		this.leases.set(key, now);
+		return now;
+	}
+
+	/** Confirm a sent cooldown alert: the cooldown starts only now, from the actual send time. */
+	confirmCooldown(key: string, token: number, now: number, cooldownMs = TAIL_ALERT_COOLDOWN_MS): void {
+		if (this.leases.get(key) !== token) return;
+		this.commitCooldown(key, now, cooldownMs);
+	}
+
+	/** Release a lease whose send was refused/failed, so the next flush (even a later macrotask retry) still carries the alert. */
+	releaseEdgeLease(key: string, token: number): void {
+		if (this.leases.get(key) === token) this.leases.delete(key);
+	}
+
+	/**
+	 * Earliest moment a suppressed alert may fire again: a cooldown ends or an in-flight lease expires.
+	 *
+	 * Pass `owner` to look at one recipient's keys only: the tracker is shared by the boss and every sitting manager, and
+	 * all keys are prefixed with the owner they belong to, so a manager's cooldown/lease must never delay the boss wake
+	 * (and vice versa). Omitting `owner` keeps the legacy whole-tracker minimum.
+	 */
+	earliestWakeAt(now: number, owner?: string): number | undefined {
+		let earliest: number | undefined;
+		const consider = (at: number) => {
+			if (at <= now) return;
+			if (earliest === undefined || at < earliest) earliest = at;
+		};
+		const inOwnerScope = (key: string) => owner === undefined || key.startsWith(`${owner}\0`);
+		for (const [key, until] of this.cooldownUntil) if (inOwnerScope(key)) consider(until);
+		for (const [key, armedAt] of this.leases) if (inOwnerScope(key)) consider(armedAt + TAIL_ALERT_LEASE_MS);
+		return earliest;
+	}
+
+	/**
+	 * Earliest moment this exact alert `key` may fire again (`undefined` = not suppressed): its own cooldown end and, when a
+	 * footer for it is still in flight, the lease expiry. Scheduling must ask per key — an owner-wide minimum would let one
+	 * alert's cooldown postpone an unsuppressed sibling alert of the same owner.
+	 */
+	suppressionEndAt(key: string, now: number): number | undefined {
+		const until = this.cooldownUntil.get(key);
+		let end = until !== undefined && until > now ? until : undefined;
+		if (this.leaseHeld(key, now)) {
+			const armedAt = this.leases.get(key);
+			const expiry = (armedAt ?? now) + TAIL_ALERT_LEASE_MS;
+			if (end === undefined || expiry > end) end = expiry;
+		}
+		return end;
+	}
+
 	clear(): void {
 		this.seenAcceptEdges.clear();
 		this.cooldownUntil.clear();
+		this.leases.clear();
 	}
 }
 
@@ -317,6 +412,21 @@ function isBottleneckTask(task: CapacityTaskView, now: number): boolean {
 	return taskAgeMs(task, now) >= TAIL_LONG_TASK_MS;
 }
 
+/**
+ * Worst bottleneck among the candidates that may actually be rendered *now*: a task whose own alert key is still cooling
+ * down (or leased by an in-flight footer) drops out of the contest instead of masking an eligible sibling, which would
+ * otherwise starve that sibling for the whole cooldown (the renderer only ever emits one alert line).
+ */
+function renderableBottleneck(
+	tasks: readonly CapacityTaskView[],
+	now: number,
+	keyOf: (task: CapacityTaskView) => string,
+	alertTracker: TailAlertTracker | undefined,
+): CapacityTaskView | undefined {
+	const eligible = alertTracker ? tasks.filter((task) => alertTracker.suppressionEndAt(keyOf(task), now) === undefined) : tasks;
+	return pickWorstBottleneck(eligible, now);
+}
+
 function pickWorstBottleneck(tasks: readonly CapacityTaskView[], now: number): CapacityTaskView | undefined {
 	let best: CapacityTaskView | undefined;
 	for (const t of tasks) {
@@ -347,20 +457,10 @@ export function stripCapacityFooter(text: string): string {
 }
 
 /**
- * Compute the trailing `\n\n[Capacity] ...` (plus optional `\n[Tail-alert] ...`) footer and a `commit()` callback
- * that records alert cooldown state only once the outbound delivery actually succeeds.
+ * Merge the ledger views with the in-flight pending jobs exactly like rendering does, so scheduling and rendering agree on
+ * which tasks are in scope and when a straggler crosses `TAIL_LONG_TASK_MS`.
  */
-export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void } {
-	const noop = () => {};
-	const { owner, team, isUnavailable, alertTracker } = input;
-	const now = input.now ?? Date.now();
-	const isBoss = owner === "boss";
-	const ownerMember: Member | undefined = isBoss ? undefined : team.members[owner];
-	if (!isBoss && ownerMember?.role !== "manager") return { footer: "", commit: noop };
-
-	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
-	if (!isBoss && !mgrDept) return { footer: "", commit: noop };
-
+function normalizeCapacityTasks(input: CapacityInput): CapacityTaskView[] {
 	const taskList: CapacityTaskView[] = [];
 	const taskById = new Map<string, CapacityTaskView>();
 	for (const raw of input.tasks) {
@@ -385,6 +485,26 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			taskById.set(taskId, synthetic);
 		}
 	}
+	return taskList;
+}
+
+/**
+ * Compute the trailing `\n\n[Capacity] ...` (plus optional `\n[Tail-alert] ...`) footer plus the `commit()` / `release()`
+ * pair that settles the lease of every edge rendered into it: commit only after the outbound delivery succeeded, release on
+ * refusal/failure so the next retry still carries the same `[Tail-alert]`.
+ */
+export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void; release: () => void } {
+	const noop = () => {};
+	const { owner, team, isUnavailable, alertTracker } = input;
+	const now = input.now ?? Date.now();
+	const isBoss = owner === "boss";
+	const ownerMember: Member | undefined = isBoss ? undefined : team.members[owner];
+	if (!isBoss && ownerMember?.role !== "manager") return { footer: "", commit: noop, release: noop };
+
+	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
+	if (!isBoss && !mgrDept) return { footer: "", commit: noop, release: noop };
+
+	const taskList = normalizeCapacityTasks(input);
 
 	const busyMembers = new Set<string>();
 	for (const t of taskList) {
@@ -424,7 +544,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		directBuckets.reviewer.idle.length +
 		directBuckets.explorer.busy.length +
 		directBuckets.explorer.idle.length;
-	if (directStaffTotal === 0 && childSummaries.length === 0) return { footer: "", commit: noop };
+	if (directStaffTotal === 0 && childSummaries.length === 0) return { footer: "", commit: noop, release: noop };
 
 	// 3) Tasks currently awaiting `owner`'s acceptance (`pending_review`)
 	const awaitingAcceptance = taskList.filter((t) => {
@@ -449,7 +569,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			)})`,
 		);
 	}
-	if (segments.length === 0) return { footer: "", commit: noop };
+	if (segments.length === 0) return { footer: "", commit: noop, release: noop };
 
 	const capacityLine = `[Capacity] ${segments.join(" | ")}`;
 
@@ -461,6 +581,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 
 	let alertLine = "";
 	let commit = noop;
+	let release = noop;
 
 	// Trigger A: Reworked or long-running `pending_review` task waiting on `owner` while idle workers are available
 	const reworkedPending = awaitingAcceptance.find(
@@ -468,9 +589,15 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	);
 	if (reworkedPending && totalIdleWorkersInScope >= 1) {
 		const edgeKey = `${owner}\0accept\0${reworkedPending.taskId}:r${reworkedPending.reworkCount ?? 0}:v${reworkedPending.deliverableVersion ?? 0}`;
-		if (!alertTracker || alertTracker.canFireAcceptEdge(edgeKey)) {
+		// A lease taken here (not a permanent commit) keeps back-to-back flushes of the same edge to one enqueue while the
+		// footer insert is still in flight; the send paths then commit (delivered) or release (refused/failed) it.
+		const acceptLease = alertTracker ? alertTracker.reserveAcceptEdge(edgeKey, now) : undefined;
+		if (!alertTracker || acceptLease !== undefined) {
 			alertLine = `[Tail-alert] ${reworkedPending.taskId} awaits your acceptance (${formatBottleneckReason(reworkedPending, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
-			commit = () => alertTracker?.commitAcceptEdge(edgeKey);
+			if (alertTracker && acceptLease !== undefined) {
+				commit = () => alertTracker.confirmAcceptEdge(edgeKey, acceptLease);
+				release = () => alertTracker.releaseEdgeLease(edgeKey, acceptLease);
+			}
 		}
 	}
 
@@ -490,12 +617,17 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			directActiveWorkerTasks.length >= 1 &&
 			directActiveWorkerTasks.length <= 2
 		) {
-			const bottleneck = pickWorstBottleneck(directActiveWorkerTasks, now);
+			const directKeyOf = (task: CapacityTaskView) => `${owner}\0direct-straggler\0${task.taskId}`;
+			const bottleneck = renderableBottleneck(directActiveWorkerTasks, now, directKeyOf, alertTracker);
 			if (bottleneck) {
-				const cdKey = `${owner}\0direct-straggler\0${bottleneck.taskId}`;
-				if (!alertTracker || alertTracker.canFireCooldown(cdKey, now)) {
+				const cdKey = directKeyOf(bottleneck);
+				const cdLease = alertTracker ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+				if (!alertTracker || cdLease !== undefined) {
 					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
-					commit = () => alertTracker?.commitCooldown(cdKey, now);
+					if (alertTracker && cdLease !== undefined) {
+						commit = () => alertTracker.confirmCooldown(cdKey, cdLease, now);
+						release = () => alertTracker.releaseEdgeLease(cdKey, cdLease);
+					}
 				}
 			}
 		}
@@ -522,20 +654,26 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			allDeptLeafActiveTasks.length >= 1 &&
 			allDeptLeafActiveTasks.length <= 2
 		) {
-			const bottleneckTask = pickWorstBottleneck(allDeptLeafActiveTasks, now);
+			const deptKeyOf = (task: CapacityTaskView) =>
+				`${owner}\0dept-straggler\0${(childSummaries.find((s) => s.leafActiveTasks.includes(task))?.dept.name ?? "").trim()}:${task.taskId}`;
+			const bottleneckTask = renderableBottleneck(allDeptLeafActiveTasks, now, deptKeyOf, alertTracker);
 			const bottleneckSummary = bottleneckTask
 				? childSummaries.find((s) => s.leafActiveTasks.includes(bottleneckTask))
 				: undefined;
 			if (bottleneckSummary && bottleneckTask) {
 				const cdKey = `${owner}\0dept-straggler\0${bottleneckSummary.dept.name}:${bottleneckTask.taskId}`;
-				if (!alertTracker || alertTracker.canFireCooldown(cdKey, now)) {
+				const cdLease = alertTracker ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+				if (!alertTracker || cdLease !== undefined) {
 					const idleNames = formatNameSample(
 						idleDepts.map((s) => s.dept.name),
 						3,
 					);
 					const leadRef = bottleneckSummary.managerName ?? bottleneckSummary.dept.name;
 					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
-					commit = () => alertTracker?.commitCooldown(cdKey, now);
+					if (alertTracker && cdLease !== undefined) {
+						commit = () => alertTracker.confirmCooldown(cdKey, cdLease, now);
+						release = () => alertTracker.releaseEdgeLease(cdKey, cdLease);
+					}
 				}
 			}
 		}
@@ -544,6 +682,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	return {
 		footer: alertLine ? `\n\n${capacityLine}\n${alertLine}` : `\n\n${capacityLine}`,
 		commit,
+		release,
 	};
 }
 
@@ -562,4 +701,121 @@ export function appendCapacityFooter(payload: string, input: CapacityInput): str
 	const base = stripCapacityFooter(payload);
 	const footer = buildCapacityFooter(input);
 	return footer ? `${base}${footer}` : base;
+}
+
+/**
+ * Earliest moment a fresh `[Tail-alert]` could fire for this owner, or `undefined` when nothing in scope is pending.
+ *
+ * Scope: the same members the triggers can name as a bottleneck — direct staff plus (Trigger C) leaf tasks inside the
+ * owner's child departments; `boss` covers every department, a sitting manager only its subtree. Departments outside that
+ * scope are excluded, so an unrelated straggler can never keep the scheduler awake.
+ *
+ * Three cases, all measured against a silent stretch: a task that is still short contributes its `TAIL_LONG_TASK_MS`
+ * crossing, a task that has already crossed (a straggler nobody looked at for >15 min) contributes `now` so the alert is
+ * due immediately instead of "never", and a cooldown/lease that currently suppresses the alert defers that moment to its
+ * end. Suppression is asked per alert key (the very key the trigger would render: accept edge, direct straggler, or
+ * department straggler) and per owner: the tracker is shared by every recipient and by every sibling alert of one owner,
+ * so neither another owner's nor another alert's cooldown may postpone this wake. The wake itself only re-renders the
+ * footer for the due key, which the lease/dedupe tracker keeps idempotent.
+ */
+export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
+	const { owner, team, alertTracker, isUnavailable } = input;
+	const now = input.now ?? Date.now();
+	const isBoss = owner === "boss";
+	const ownerMember: Member | undefined = isBoss ? undefined : team.members[owner];
+	if (!isBoss && ownerMember?.role !== "manager") return undefined;
+	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
+	if (!isBoss && !mgrDept) return undefined;
+
+	// Scope mirrors the three triggers, not just the direct tier: Trigger A/B look at the owner's direct staff, and
+	// Trigger C (cross-department bottleneck) looks at leaf tasks inside the owner's child departments — for `boss` that is
+	// every department, so a busy department next to an idle sibling must schedule a wake even when no direct report is
+	// busy. A task outside the owner's departments can never become a bottleneck, so it must not schedule a wake; a task
+	// inside them keeps the crossing/`now` semantics even before the numeric thresholds (>=60% idle, 1-2 stragglers) are
+	// met, because the wake only re-renders an idempotent footer.
+	const subtree = isBoss ? undefined : collectSubtreeDeptNames(team, mgrDept);
+	const inScope = (memberName: string): boolean => {
+		const member = team.members[memberName];
+		if (!member) return false;
+		return isBoss ? true : subtree!.has((member.department ?? "").trim());
+	};
+
+	// The alert a task would render is named by exactly one trigger, so scheduling asks the tracker for that key only: an
+	// accept edge (Trigger A) is deduplicated permanently, while a straggler task carries either the direct (Trigger B) or
+	// the department (Trigger C) cooldown key. A manager's own-department task can be rendered by both straggler triggers,
+	// so both keys are considered and the earlier one wins; `boss` renders only the department form.
+	const alertKeys = (task: CapacityTaskView): string[] => {
+		if (task.state === "pending_review") {
+			const acceptKey = `${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
+			// A delivered accept edge is permanently deduplicated: it can never render again, so it must never schedule a wake.
+			if (alertTracker && !alertTracker.canFireAcceptEdge(acceptKey)) return [];
+			return [acceptKey];
+		}
+		const dept = (team.members[task.target]?.department ?? "").trim();
+		const directKey = `${owner}\0direct-straggler\0${task.taskId}`;
+		if (!dept || isBoss) return dept ? [`${owner}\0dept-straggler\0${dept}:${task.taskId}`] : [directKey];
+		return dept === mgrDept ? [directKey] : [`${owner}\0dept-straggler\0${dept}:${task.taskId}`];
+	};
+
+	let earliestDue: number | undefined;
+	const consider = (at: number) => {
+		if (earliestDue === undefined || at < earliestDue) earliestDue = at;
+	};
+	for (const task of normalizeCapacityTasks(input)) {
+		if (task.target === owner || task.target === "boss") continue;
+		const targetMember = team.members[task.target];
+		if (targetMember?.role === "manager") continue;
+		if (!inScope(task.target)) continue;
+		if (isUnavailable?.(task.target)) continue;
+		const startedAt = task.startedAt ?? task.createdAt;
+		const tracked =
+			task.state === "pending_review" ? true : (task.state === "active" || task.state === "queued") && task.reportedDone !== true;
+		if (!tracked) continue;
+		// Clamped to `now` so an already-overdue straggler is due immediately, then deferred only by its own key.
+		const wanted = Math.max(startedAt + TAIL_LONG_TASK_MS, now);
+		const keys = alertKeys(task);
+		if (keys.length === 0) continue;
+		let due = wanted;
+		if (alertTracker) {
+			for (const key of keys) {
+				const suppressedUntil = alertTracker.suppressionEndAt(key, now);
+				if (suppressedUntil !== undefined && suppressedUntil > due) due = suppressedUntil;
+			}
+		}
+		consider(due);
+	}
+	// Nothing pending in scope: no wake at all. Otherwise the earliest achievable alert (each key already clamped to `now`
+	// and deferred by its own cooldown/lease) is the wake moment.
+	return earliestDue;
+}
+
+/** Milliseconds until the next `[Tail-alert]` could fire (`0` when it is already due); `undefined` when nothing is pending. */
+export function tailAlertWakeDelayMs(input: CapacityInput): number | undefined {
+	const dueAt = nextTailAlertDueAt(input);
+	if (dueAt === undefined) return undefined;
+	return Math.max(0, dueAt - (input.now ?? Date.now()));
+}
+
+/**
+ * Arm a single unref'd wake for the next `[Tail-alert]` due point. The caller owns the returned `cancel()` and must call it
+ * on stop/close so no timer leaks; the timer itself never keeps the process alive.
+ *
+ * Single consumption point: the runtime wake channel (delivery controller). Until `runtime.ts` arms it, the only caller is
+ * `test/workflow/capacity-and-tail-alert.test.ts` — a wake alone cannot send a payload, it can only re-render a footer for
+ * the next outbound message, which is why this stays a pure primitive instead of a self-delivering timer.
+ */
+export function createTailAlertWake(
+	input: CapacityInput,
+	onWake: () => void,
+	minDelayMs = 0,
+): { dueAt: number; cancel: () => void } | undefined {
+	const computed = tailAlertWakeDelayMs(input);
+	if (computed === undefined) return undefined;
+	// `minDelayMs` is the caller's backoff floor: a wake that fired but rendered nothing (or was refused) must not be
+	// re-armed at 0ms just because the same due point is still "now".
+	const delay = Math.max(computed, minDelayMs);
+	const dueAt = (input.now ?? Date.now()) + delay;
+	const timer = setTimeout(onWake, delay);
+	(timer as { unref?: () => void }).unref?.();
+	return { dueAt, cancel: () => clearTimeout(timer) };
 }

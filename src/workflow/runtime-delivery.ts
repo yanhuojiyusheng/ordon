@@ -11,7 +11,10 @@ import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import {
+	createTailAlertWake,
 	planCapacityFooter,
+	TAIL_ALERT_WAKE_MAX_RETRIES,
+	TAIL_ALERT_WAKE_RETRY_MS,
 	stripCapacityFooter,
 	TailAlertTracker,
 	type CapacityInput,
@@ -122,6 +125,10 @@ export class DeliveryController {
 	private readonly host: RuntimeHost;
 	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
 	private readonly tailAlerts = new TailAlertTracker();
+	/** Single armed wake for the next boss-facing `[Tail-alert]` (see `armTailAlertWake`); re-armed by every outbound footer. */
+	private tailWake: { dueAt: number; cancel: () => void } | undefined;
+	/** Consecutive retries of a wake that rendered nothing or was refused; reset only by a real outbound footer or a delivered wake. */
+	private tailWakeRetries = 0;
 	/** `owner|taskId|version` of receipts whose sink call is in flight (taken from the batch, not yet settled): a replay must not queue a second copy. */
 	private readonly receiptsInFlight = new Set<string>();
 
@@ -149,6 +156,75 @@ export class DeliveryController {
 			clearTimeout(entry.timer);
 		}
 		this.idleCoalesceTimers.clear();
+	}
+
+	/** Drop the armed tail-alert wake (shutdown/stop); a survivor here would fire into a closed runtime or leak a timer. */
+	cancelTailAlertWake(): void {
+		if (!this.tailWake) return;
+		this.tailWake.cancel();
+		this.tailWake = undefined;
+	}
+
+	/**
+	 * Arm exactly one wake for the next boss-facing `[Tail-alert]` due point, replacing any previous one.
+	 *
+	 * Until this existed, `nextTailAlertDueAt` / `createTailAlertWake` had no production caller, so a boss who stayed silent
+	 * past the 15-minute crossing only learned about a straggler on their next unrelated message. The wake itself sends
+	 * nothing but the re-rendered footer (and only when a `[Tail-alert]` is actually due), so ordinary capacity dedupe still
+	 * applies; every outbound boss footer re-arms it from the freshest task state, the runtime arms it at startup and after
+	 * each created task (a task can start without any boss-bound message when a manager dispatched it), and the timer is
+	 * `unref`'d. Retries floor the delay at `TAIL_ALERT_WAKE_RETRY_MS` so a still-due-but-nothing-to-say wake never spins.
+	 */
+	armTailAlertWake(owner: string, retry = false): void {
+		if (owner !== "boss") return;
+		if (!retry) this.tailWakeRetries = 0;
+		this.cancelTailAlertWake();
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		const input = this.buildCapacityInput(owner);
+		if (!input) return;
+		const wake = createTailAlertWake(
+			input,
+			() => {
+				this.tailWake = undefined;
+				this.fireTailAlertWake();
+			},
+			retry ? TAIL_ALERT_WAKE_RETRY_MS : 0,
+		);
+		if (wake) this.tailWake = { dueAt: wake.dueAt, cancel: wake.cancel };
+	}
+
+	private retryTailAlertWake(): void {
+		// Bounded: a wake that rendered nothing or was refused retries a few times, then stays quiet until the next real
+		// outbound footer (which resets the counter) re-arms it. This is what keeps the 0ms self-spin out.
+		if (this.tailWakeRetries >= TAIL_ALERT_WAKE_MAX_RETRIES) return;
+		this.tailWakeRetries += 1;
+		this.armTailAlertWake("boss", true);
+	}
+
+	private fireTailAlertWake(): void {
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		// `armWake: false`: this render is not a real footer, so it must not arm or reset the retry budget; this turn alone
+		// decides the next arm below.
+		const decorated = this.decorateOutboundPayload("boss", "", { armWake: false });
+		// Defensive: drop any slot still armed from an earlier turn so this fire owns the next due point.
+		this.cancelTailAlertWake();
+		// The due point is deliberately conservative (it ignores the numeric idle-ratio/straggler-count thresholds), so a wake
+		// that renders only `[Capacity]` has nothing to say: stay quiet and retry later instead of spinning.
+		if (!decorated.footer.includes("[Tail-alert]")) {
+			decorated.release();
+			this.retryTailAlertWake();
+			return;
+		}
+		if (this.host.options.deliverToBoss(decorated.text, "queue") === false) {
+			// Front end refused the wake: release the alert lease so the retried/next-rendered footer keeps it, and retry later.
+			decorated.release();
+			this.retryTailAlertWake();
+			return;
+		}
+		decorated.commit();
+		// A delivered wake is a real rendering: the retry budget is spent and starts over.
+		this.tailWakeRetries = 0;
+		this.armTailAlertWake("boss");
 	}
 
 	private scheduleIdleCoalesce(owner: string, onFlush: () => void): void {
@@ -186,16 +262,32 @@ export class DeliveryController {
 		this.insertFollowUps(owner, items, "steer", department);
 	}
 
-	private handoverFollowUps(owner: string, items: readonly QueuedFollowUp[], department?: string): void {
+	/**
+	 * Persist items the recipient can no longer take. When the caller already rendered a `[Capacity]` footer for one merged
+	 * block (`capacity`), the replay must keep it: a single item carries the decorated text verbatim, while a multi-item block
+	 * keeps its per-item text and appends the shared footer to the last entry, so the `[Tail-alert]` survives the handover without
+	 * duplicating the `[Capacity]` block.
+	 */
+	private handoverFollowUps(
+		owner: string,
+		items: readonly QueuedFollowUp[],
+		department?: string,
+		capacity?: { text: string; footer: string },
+	): void {
 		const persisted: QueuedFollowUp[] = [];
-		for (const entry of items) {
+		for (const [index, entry] of items.entries()) {
 			const dept = entry.department ?? department;
+			const text = capacity?.text && items.length === 1
+				? capacity.text
+				: capacity?.footer && index === items.length - 1
+					? `${stripCapacityFooter(entry.text)}${capacity.footer}`
+					: entry.text;
 			const item = {
 				kind: entry.kind ?? "receipt",
 				from: entry.from ?? "?",
 				to: owner,
 				taskId: entry.taskId,
-				text: entry.text,
+				text,
 				...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
 				...(entry.receiptsDone?.length ? { receiptsDone: [...entry.receiptsDone] } : {}),
 			};
@@ -266,33 +358,49 @@ export class DeliveryController {
 			if (!input) return "";
 			const planned = planCapacityFooter(input);
 			planned.commit();
+			this.armTailAlertWake(owner);
 			return planned.footer;
 		} catch {
 			return "";
 		}
 	}
 
-	private decorateOutboundPayload(owner: string, payload: string): { text: string; commit: () => void } {
+	/**
+	 * Decorate an outbound payload with the `[Capacity]` footer. `commit()` settles the alert lease after the send succeeded;
+	 * `release()` must run on every refusal/failure path so the next flush (or a later macrotask retry) still carries `[Tail-alert]`.
+	 */
+	private decorateOutboundPayload(
+		owner: string,
+		payload: string,
+		options: { armWake?: boolean } = {},
+	): { text: string; commit: () => void; release: () => void; footer: string } {
 		const clean = stripCapacityFooter(payload);
 		if (this.host.closing || this.host.stopped || this.host.isPaused) {
-			return { text: clean, commit: () => {} };
+			return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 		}
 		try {
 			const input = this.buildCapacityInput(owner);
-			if (!input) return { text: clean, commit: () => {} };
+			if (!input) return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 			const planned = planCapacityFooter(input);
+			// The wake fire path renders a payload without any addressee, so it must not count as a real outbound footer:
+			// that would reset the retry budget on every single attempt and turn `MAX_RETRIES` into a no-op.
+			if (options.armWake !== false) this.armTailAlertWake(owner);
 			return {
 				text: planned.footer ? `${clean}${planned.footer}` : clean,
 				commit: planned.commit,
+				release: planned.release,
+				footer: planned.footer,
 			};
 		} catch {
-			return { text: clean, commit: () => {} };
+			return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 		}
 	}
 
 	private deliverToBossWithCapacity(payload: string, mode: BossDelivery): boolean {
 		const decorated = this.decorateOutboundPayload("boss", payload);
 		if (this.host.options.deliverToBoss(decorated.text, mode) === false) {
+			// Front end refused the delivery: drop the alert lease so the retried payload keeps its `[Tail-alert]`.
+			decorated.release();
 			return false;
 		}
 		decorated.commit();
@@ -311,9 +419,10 @@ export class DeliveryController {
 				this.markReceiptsDoneFor(items);
 			},
 			(error: unknown) => {
+				decorated.release();
 				settleInFlight();
 				if (error instanceof RackNotSentError) {
-					this.handoverFollowUps(owner, items, department);
+					this.handoverFollowUps(owner, items, department, { text: decorated.text, footer: decorated.footer });
 					return;
 				}
 				const ids = items.flatMap((entry) => (entry.taskId ? [entry.taskId] : []));
@@ -2238,9 +2347,11 @@ export class DeliveryController {
 					settleFlushed();
 				},
 				() => {
+					decorated?.release();
+					// Replay the decorated payload: the capacity footer (and its `[Tail-alert]`) must survive the handover.
 					this.host.queueHandover(targetDept, {
 						...item,
-						text: payload,
+						text: outboundPayload,
 						...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
 					});
 					markReceiptDone();

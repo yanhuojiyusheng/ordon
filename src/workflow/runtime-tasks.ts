@@ -2148,7 +2148,12 @@ export class TaskController {
 		this.finishingTasks.add(cleanId);
 		try {
 			const result = await this.finishTaskLocked(actor, cleanId, options);
-			if (result.ok) this.unresumedTaskIds.delete(cleanId);
+			if (result.ok) {
+				this.unresumedTaskIds.delete(cleanId);
+				// A settled ticket is a real lifecycle transition: when the boss is not waiting, finish produces no boss-bound footer at all,
+				// so without this a spent retry budget would leave the remaining stragglers silent for the rest of the session.
+				this.host.armTailAlertWake();
+			}
 			return result;
 		} finally {
 			this.finishingTasks.delete(cleanId);
@@ -4524,6 +4529,9 @@ export class TaskController {
 		const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 			.then(() => this.executeTaskBody(taskId, pending, reportPath))
 			.finally(() => {
+				// A finished member run is a real state change too (the member goes idle): re-arm so an exhausted sleep budget does not
+				// outlive the round it was spent on.
+				this.host.armTailAlertWake();
 				this.releaseQueueSlot(taskId, pending);
 				if (this.host.taskPromises.get(taskId) === tracked) this.host.taskPromises.delete(taskId);
 				if (this.host.taskQueues.get(target) === tracked) this.host.taskQueues.delete(target);

@@ -455,6 +455,7 @@ export class StewardRuntime {
 			get sendingHandovers() { return rt.sendingHandovers; },
 			get memberSnapshots() { return rt.memberSnapshots; },
 			get draining() { return rt.draining; },
+			armTailAlertWake: () => { rt.delivery?.armTailAlertWake("boss"); },
 			get taskQueues() { return rt.taskQueues; },
 			get team() { return rt.team; },
 			set team(value) { rt.team = value; },
@@ -617,6 +618,8 @@ export class StewardRuntime {
 					this.options.onWarning?.(`${member.name}: restoring the department worktree residency failed: ${error.message}`);
 				});
 		}
+		// A runtime that stays silent (no boss-bound message at all) still has to wake at the next tail-alert crossing.
+		this.delivery.armTailAlertWake("boss");
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
@@ -894,6 +897,7 @@ export class StewardRuntime {
 		this.talkDeliveriesInFlight.clear();
 		this.wakingWaiters.clear();
 		this.delivery.cancelIdleCoalesce();
+		this.delivery.cancelTailAlertWake();
 		this.followUpBatcher.clear();
 		this.steerBatcher.clear();
 		// // The replay queue is **not** cleared: the regular queue has `preserveFollowUps()` to move entries into the handover ledger, this one has no equivalent,
@@ -2866,7 +2870,7 @@ export class StewardRuntime {
 		const resolved = locate(this.team, target)?.name ?? target;
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
-		return this.insert(resolved, payload, {
+		const created = await this.insert(resolved, payload, {
 			assigner,
 			sender,
 			// // The persisted contract contains the goal's original text: store it even without optional fields, otherwise a goal with its own line breaks/field-style lines could only be reverse-parsed from the body.
@@ -2878,6 +2882,10 @@ export class StewardRuntime {
 			...(brief?.files?.length ? { files: brief.files } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
+		// Re-arm from the fresh task list: a manager-dispatched task produces no boss-bound receipt, so without this a silent
+		// boss would only learn about its straggler on their next unrelated turn.
+		this.delivery.armTailAlertWake("boss");
+		return created;
 	}
 
 	/** /** Kept for old call sites: equivalent to `createTask`; for pure conversation please use `sendTalk`. */

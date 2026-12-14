@@ -1,20 +1,29 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
+import { RackNotSentError } from "../../src/rack/host.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
 	appendCapacityFooter,
 	buildCapacityFooter,
+	createTailAlertWake,
+	nextTailAlertDueAt,
+	planCapacityFooter,
 	TAIL_ALERT_COOLDOWN_MS,
+	TAIL_ALERT_LEASE_MS,
+	TAIL_ALERT_WAKE_MAX_RETRIES,
+	TAIL_ALERT_WAKE_RETRY_MS,
 	TAIL_LONG_TASK_MS,
 	TailAlertTracker,
+	tailAlertWakeDelayMs,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
+import { readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 const tmpDirs: string[] = [];
@@ -480,5 +489,922 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 		expect(promptText).toContain("[Capacity]");
 		expect(promptText).toContain("[Tail-alert]");
 		expect(promptText).toContain("Land-and-Split");
+	}
+});
+
+it("tail-alert lease: one enqueue per edge across concurrent flushes, released on refusal, permanent only once committed", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-lease-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "dev" },
+		{ name: "w4", codename: "Dion", role: "worker", department: "dev" },
+		{ name: "r1", codename: "Rae", role: "reviewer", department: "dev" },
+	]);
+
+	const tracker = new TailAlertTracker();
+	const t0 = 1_000_000;
+	const tasks: CapacityTaskView[] = [
+		{
+			taskId: "t-lease",
+			target: "w1",
+			assigner: "dev-lead",
+			assignerDepartment: "dev",
+			state: "pending_review",
+			reportedDone: true,
+			reworkCount: 1,
+			deliverableVersion: 1,
+			createdAt: t0 - 120_000,
+		},
+	];
+	const plan = (now: number) => planCapacityFooter({ owner: "dev-lead", team, tasks, now, alertTracker: tracker });
+
+	// First flush renders the alert and holds a lease; a second concurrent flush of the same edge must not enqueue it again.
+	const first = plan(t0);
+	expect(first.footer).toContain(`[Tail-alert] t-lease awaits your acceptance`);
+	const second = plan(t0);
+	expect(second.footer).not.toContain("[Tail-alert]");
+	// Releasing a footer that carried no alert is a no-op: the in-flight lease stays put.
+	second.release();
+	expect(plan(t0 + 1).footer).not.toContain("[Tail-alert]");
+
+	// Refused send: the lease is dropped, so the retried payload (later macrotask/turn) still carries the alert.
+	first.release();
+	const retry = plan(t0 + 2);
+	expect(retry.footer).toContain(`[Tail-alert] t-lease awaits your acceptance`);
+
+	// Delivered send: the edge becomes permanently seen across turns.
+	retry.commit();
+	expect(plan(t0 + 3).footer).not.toContain("[Tail-alert]");
+	expect(plan(t0 + TAIL_ALERT_COOLDOWN_MS).footer).not.toContain("[Tail-alert]");
+
+	// An unsettled lease expires after the 60s window instead of muting the edge forever.
+	const fresh = new TailAlertTracker();
+	const armedAt = fresh.reserveAcceptEdge("edge-expiring", t0);
+	expect(armedAt).toBe(t0);
+	expect(fresh.reserveAcceptEdge("edge-expiring", t0 + TAIL_ALERT_LEASE_MS - 1)).toBeUndefined();
+	expect(fresh.earliestWakeAt(t0)).toBe(t0 + TAIL_ALERT_LEASE_MS);
+	expect(fresh.reserveAcceptEdge("edge-expiring", t0 + TAIL_ALERT_LEASE_MS)).toBe(t0 + TAIL_ALERT_LEASE_MS);
+	// A stale release from the earlier attempt must not clear the newer lease.
+	fresh.releaseEdgeLease("edge-expiring", armedAt!);
+	expect(fresh.reserveAcceptEdge("edge-expiring", t0 + TAIL_ALERT_LEASE_MS + 1)).toBeUndefined();
+});
+
+it("tail-alert scheduling: next 15-minute threshold crossing and cooldown end drive a single unref'd wake", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-wake-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 1_000_000;
+	const tracker = new TailAlertTracker();
+	const activeTask = (startedAgoMs: number): CapacityTaskView => ({
+		taskId: "t-run",
+		target: "w1",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		createdAt: t0 - startedAgoMs,
+		startedAt: t0 - startedAgoMs,
+	});
+
+	// No in-scope straggler and no suppression: nothing to wake for.
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [], now: t0, alertTracker: tracker })).toBeUndefined();
+
+	// A task 10 minutes in wakes exactly when it crosses the 15-minute threshold.
+	const crossing = TAIL_LONG_TASK_MS - 10 * 60_000;
+	expect(
+		tailAlertWakeDelayMs({ owner: "dev-lead", team, tasks: [activeTask(10 * 60_000)], now: t0, alertTracker: tracker }),
+	).toBe(crossing);
+
+	// A straggler already past the threshold is due immediately (not "never"): without a suppression the wake fires now, and a
+	// task that crosses exactly at `now` keeps the same boundary.
+	const overdue = { owner: "dev-lead", team, tasks: [activeTask(20 * 60_000)], now: t0, alertTracker: tracker };
+	expect(nextTailAlertDueAt(overdue)).toBe(t0);
+	expect(tailAlertWakeDelayMs(overdue)).toBe(0);
+	const exact = { owner: "dev-lead", team, tasks: [activeTask(TAIL_LONG_TASK_MS)], now: t0, alertTracker: tracker };
+	expect(nextTailAlertDueAt(exact)).toBe(t0);
+	// A reported-done task is not a straggler: nothing pending means no wake at all.
+	expect(
+		nextTailAlertDueAt({
+			owner: "dev-lead",
+			team,
+			tasks: [{ ...activeTask(20 * 60_000), reportedDone: true }],
+			now: t0,
+			alertTracker: tracker,
+		}),
+	).toBeUndefined();
+
+	// An already-long task is due now, but an active cooldown defers the next fire to its end.
+	const cdKey = "dev-lead\0direct-straggler\0t-run";
+	tracker.commitCooldown(cdKey, t0);
+	expect(
+		tailAlertWakeDelayMs({ owner: "dev-lead", team, tasks: [activeTask(20 * 60_000)], now: t0, alertTracker: tracker }),
+	).toBe(TAIL_ALERT_COOLDOWN_MS);
+
+	// An in-flight lease defers the wake to its expiry instead of the cooldown end when that is earlier.
+	const leaseTracker = new TailAlertTracker();
+	leaseTracker.reserveAcceptEdge("edge", t0);
+	expect(leaseTracker.earliestWakeAt(t0)).toBe(t0 + TAIL_ALERT_LEASE_MS);
+
+	// The armed timer fires once and a cancelled wake never fires at all.
+	let fired = 0;
+	const wake = createTailAlertWake(
+		{ owner: "dev-lead", team, tasks: [activeTask(TAIL_LONG_TASK_MS - 40)], now: t0, alertTracker: new TailAlertTracker() },
+		() => {
+			fired += 1;
+		},
+	);
+	expect(wake).toBeDefined();
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	expect(fired).toBe(1);
+	wake?.cancel();
+
+	let cancelledFired = 0;
+	const cancelled = createTailAlertWake(
+		{ owner: "dev-lead", team, tasks: [activeTask(TAIL_LONG_TASK_MS - 60)], now: t0, alertTracker: new TailAlertTracker() },
+		() => {
+			cancelledFired += 1;
+		},
+	);
+	expect(cancelled).toBeDefined();
+	cancelled?.cancel();
+	await new Promise((resolve) => setTimeout(resolve, 160));
+	expect(cancelledFired).toBe(0);
+});
+
+it("tail-alert scheduling: cross-department Trigger C is in scope for boss while a manager stays out of other departments", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-crossdept-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "dev-lead", codename: "Leo", role: "manager", department: "" },
+		{ name: "ops-lead", codename: "Pia", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	createDepartment(team, paths, { name: "ops", manager: "ops-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "dev2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "ops1", codename: "Ona", role: "worker", department: "ops" },
+		{ name: "ops2", codename: "Ozzy", role: "worker", department: "ops" },
+	]);
+
+	const t0 = 2_000_000;
+	const task = (taskId: string, target: string, assigner: string, department: string, startedAgoMs: number): CapacityTaskView => ({
+		taskId,
+		target,
+		assigner,
+		assignerDepartment: department,
+		state: "active",
+		createdAt: t0 - startedAgoMs,
+		startedAt: t0 - startedAgoMs,
+	});
+	const busy = (startedAgoMs: number) => task("t-dev", "dev1", "dev-lead", "dev", startedAgoMs);
+	const bossInput = (startedAgoMs: number) => ({
+		owner: "boss",
+		team,
+		tasks: [busy(startedAgoMs)],
+		now: t0,
+		alertTracker: new TailAlertTracker(),
+	});
+
+	// The footer names the cross-department bottleneck, so the scheduler below is judged against the very trigger it mirrors.
+	expect(planCapacityFooter(bossInput(20 * 60_000)).footer).toContain('Cross-department bottleneck in "dev"');
+
+	// Threshold crossing, an already-overdue straggler and a live cooldown all schedule a wake even though the boss staffs no
+	// member of `dev` directly.
+	expect(tailAlertWakeDelayMs(bossInput(10 * 60_000))).toBe(TAIL_LONG_TASK_MS - 10 * 60_000);
+	expect(nextTailAlertDueAt(bossInput(20 * 60_000))).toBe(t0);
+	const cooled = bossInput(20 * 60_000);
+	cooled.alertTracker.commitCooldown("boss\0dept-straggler\0dev:t-dev", t0);
+	expect(tailAlertWakeDelayMs(cooled)).toBe(TAIL_ALERT_COOLDOWN_MS);
+
+	// A department the owner does not lead is not a bottleneck for that manager, but it is one for the boss.
+	const elsewhere = task("t-ops", "ops1", "ops-lead", "ops", 20 * 60_000);
+	expect(
+		nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [elsewhere], now: t0, alertTracker: new TailAlertTracker() }),
+	).toBeUndefined();
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [elsewhere], now: t0, alertTracker: new TailAlertTracker() })).toBe(
+		t0,
+	);
+});
+
+it("tail-alert scheduling: suppression is owner-scoped so a manager's cooldown or lease never delays the boss wake", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-owner-scope-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "dev2", codename: "Bram", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 3_000_000;
+	const straggler: CapacityTaskView = {
+		taskId: "t-dev",
+		target: "dev1",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		createdAt: t0 - 20 * 60_000,
+		startedAt: t0 - 20 * 60_000,
+	};
+	const input = (owner: string, alertTracker: TailAlertTracker) => ({ owner, team, tasks: [straggler], now: t0, alertTracker });
+
+	// One tracker is shared by every recipient: a manager cooldown defers only the manager, never the boss (a global
+	// `earliestWakeAt` used to push the boss wake from `now` to the manager's cooldown end).
+	const shared = new TailAlertTracker();
+	shared.commitCooldown("dev-lead\0direct-straggler\0t-dev", t0);
+	expect(nextTailAlertDueAt(input("boss", shared))).toBe(t0);
+	expect(nextTailAlertDueAt(input("dev-lead", shared))).toBe(t0 + TAIL_ALERT_COOLDOWN_MS);
+	expect(shared.earliestWakeAt(t0, "boss")).toBeUndefined();
+	expect(shared.earliestWakeAt(t0, "dev-lead")).toBe(t0 + TAIL_ALERT_COOLDOWN_MS);
+	// Without an owner argument the tracker keeps its whole-tracker minimum for the older call sites.
+	expect(shared.earliestWakeAt(t0)).toBe(t0 + TAIL_ALERT_COOLDOWN_MS);
+
+	// Same for an in-flight lease held on another owner's straggler key: per-key scheduling asks only that owner's key.
+	const leased = new TailAlertTracker();
+	leased.reserveCooldown("dev-lead\0direct-straggler\0t-dev", t0);
+	expect(nextTailAlertDueAt(input("boss", leased))).toBe(t0);
+	expect(nextTailAlertDueAt(input("dev-lead", leased))).toBe(t0 + TAIL_ALERT_LEASE_MS);
+
+	// The owner's own suppression still defers its wake, while the other owner keeps its `now`.
+	const bossOwn = new TailAlertTracker();
+	bossOwn.commitCooldown("boss\0dept-straggler\0dev:t-dev", t0);
+	expect(nextTailAlertDueAt(input("boss", bossOwn))).toBe(t0 + TAIL_ALERT_COOLDOWN_MS);
+	expect(tailAlertWakeDelayMs(input("boss", bossOwn))).toBe(TAIL_ALERT_COOLDOWN_MS);
+	expect(nextTailAlertDueAt(input("dev-lead", bossOwn))).toBe(t0);
+});
+
+it("tail-alert scheduling: one suppression defers only its own alert key, never a sibling alert of the same owner", () => {
+	// Failure-first: `earliestWakeAt(now, owner)` took the owner-wide minimum, so a cooldown armed for `t-a` pushed the wake of
+	// the unsuppressed sibling `t-b` from `now` to `t-a`'s cooldown end (the reviewer probe measured t0 -> t0+10m).
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-per-key-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "dev2", codename: "Bram", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 4_000_000;
+	const straggler = (taskId: string, target: string, startedAgoMs: number): CapacityTaskView => ({
+		taskId,
+		target,
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		createdAt: t0 - startedAgoMs,
+		startedAt: t0 - startedAgoMs,
+	});
+	// Both tasks are already past the 15-minute threshold and belong to the owner's own direct tier.
+	const tasks = [straggler("t-a", "dev1", 20 * 60_000), straggler("t-b", "dev2", 25 * 60_000)];
+	const input = (alertTracker: TailAlertTracker) => ({ owner: "dev-lead", team, tasks, now: t0, alertTracker });
+	const keyOf = (taskId: string) => `dev-lead\0direct-straggler\0${taskId}`;
+
+	// A cooldown on `t-a` only silences `t-a`: `t-b` is unsuppressed, so the wake stays due now.
+	const oneCooldown = new TailAlertTracker();
+	oneCooldown.commitCooldown(keyOf("t-a"), t0);
+	expect(nextTailAlertDueAt(input(oneCooldown)), "a sibling alert must not inherit another key's cooldown").toBe(t0);
+	expect(tailAlertWakeDelayMs(input(oneCooldown))).toBe(0);
+
+	// A cooldown on `t-a` and a lease on `t-b`: the earliest achievable alert is the lease expiry (60s), not the 10-minute
+	// cooldown of the other key.
+	const mixed = new TailAlertTracker();
+	mixed.commitCooldown(keyOf("t-a"), t0);
+	mixed.reserveCooldown(keyOf("t-b"), t0);
+	expect(nextTailAlertDueAt(input(mixed)), "each key contributes its own suppression end").toBe(t0 + TAIL_ALERT_LEASE_MS);
+
+	// Both keys cooled for different lengths: the shorter cooldown wins because either alert may fire then.
+	const twoCooldowns = new TailAlertTracker();
+	twoCooldowns.commitCooldown(keyOf("t-a"), t0, 5 * 60_000);
+	twoCooldowns.commitCooldown(keyOf("t-b"), t0);
+	expect(nextTailAlertDueAt(input(twoCooldowns))).toBe(t0 + 5 * 60_000);
+
+	// Per-key suppression is still per owner: a boss cooldown on the same task id must not defer this manager's sibling.
+	const bossCooled = new TailAlertTracker();
+	bossCooled.commitCooldown("boss\0dept-straggler\0dev:t-a", t0);
+	expect(nextTailAlertDueAt(input(bossCooled))).toBe(t0);
+});
+
+it("tail-alert rendering: a cooled worse straggler never masks an eligible sibling winner", () => {
+	// Failure-first: the renderer picked `pickWorstBottleneck` first and only then asked whether its key was renderable, so
+	// when the *worse* task (t-a) was cooling down, the eligible sibling (t-b) was starved for the whole 10-minute cooldown.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-render-starve-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "dev2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "dev3", codename: "Cora", role: "worker", department: "dev" },
+		{ name: "dev4", codename: "Dana", role: "worker", department: "dev" },
+		{ name: "dev5", codename: "Eli", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 5_000_000;
+	const straggler = (taskId: string, target: string, startedAgoMs: number): CapacityTaskView => ({
+		taskId,
+		target,
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		createdAt: t0 - startedAgoMs,
+		startedAt: t0 - startedAgoMs,
+	});
+	// t-a is the worse bottleneck (older), t-b is a second eligible straggler; 1/3 busy keeps the direct trigger's thresholds.
+	const tasks = [straggler("t-a", "dev1", 25 * 60_000), straggler("t-b", "dev2", 20 * 60_000)];
+	const input = (alertTracker: TailAlertTracker) => ({ owner: "dev-lead", team, tasks, now: t0, alertTracker });
+
+	const cooled = new TailAlertTracker();
+	cooled.commitCooldown("dev-lead\0direct-straggler\0t-a", t0);
+	const footer = planCapacityFooter(input(cooled)).footer;
+	expect(footer, "the eligible sibling must win once the worse one is cooling down").toContain("[Tail-alert] Long-tail bottleneck on t-b");
+	expect(footer).not.toContain("t-a");
+	// With both keys cooling there is nothing to render, and the scheduler agrees on the earliest end.
+	cooled.commitCooldown("dev-lead\0direct-straggler\0t-b", t0);
+	expect(planCapacityFooter(input(cooled)).footer).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt(input(cooled))).toBe(t0 + TAIL_ALERT_COOLDOWN_MS);
+});
+
+it("tail-alert scheduling: a delivered accept edge is excluded instead of rescheduling itself forever", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-accept-seen-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "dev2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "dev3", codename: "Cora", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 6_000_000;
+	const pending: CapacityTaskView = {
+		taskId: "t-rev",
+		target: "dev1",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "pending_review",
+		reworkCount: 1,
+		deliverableVersion: 2,
+		createdAt: t0 - 30 * 60_000,
+		startedAt: t0 - 30 * 60_000,
+	};
+	const acceptKey = "dev-lead\0accept\0t-rev:r1:v2";
+	const tracker = new TailAlertTracker();
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [pending], now: t0, alertTracker: tracker })).toBe(t0);
+	// Once the alert was delivered the edge is permanently deduplicated in the renderer, so scheduling it again would only
+	// wake the boss to render nothing (the old code did exactly that, at 0ms, forever).
+	tracker.commitAcceptEdge(acceptKey);
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [pending], now: t0, alertTracker: tracker })).toBeUndefined();
+	// An independent sibling straggler keeps its own due point.
+	const sibling = { ...pending, taskId: "t-run", state: "active" as const, startedAt: t0 - 20 * 60_000 };
+	expect(
+		nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [pending, sibling], now: t0, alertTracker: tracker }),
+	).toBe(t0);
+});
+
+it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss once, and cancelling stops the timer for good", async () => {
+	// Failure-first: before the delivery layer armed a wake, `nextTailAlertDueAt`/`createTailAlertWake` had no production
+	// caller, so a boss who never wrote a message learned about a straggler only on their next unrelated turn.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-runtime-wake-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "dev-lead", codename: "Leo", role: "manager", department: "" },
+		{ name: "ops-lead", codename: "Pia", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	createDepartment(team, paths, { name: "ops", manager: "ops-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "o1", codename: "Ona", role: "worker", department: "ops" },
+		{ name: "o2", codename: "Ozzy", role: "worker", department: "ops" },
+	]);
+	saveTeam(paths, team);
+
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-runtime-wake",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	// A member turn that never finishes: the task stays `active` with its `run.started` stamp, exactly like a long tail.
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		// One leaf straggler in `dev` while the whole `ops` department sits idle: Trigger C's numeric thresholds are met, and the
+		// boss (who leads every department) is the owner whose wake must fire without any further message.
+		await rt.createTask("w1", "Very long tail task");
+		// No `settlePending` here: the member turn never finishes, so its drain promise would only exit via a real 3s timer.
+		await vi.advanceTimersByTimeAsync(0);
+		bossPayloads.length = 0;
+
+		// Mountain-stuck notices are unrelated boss traffic; only a `[Tail-alert]` wake counts here.
+		const tailAlertWakes = () => bossPayloads.filter((payload) => payload.includes("[Tail-alert]"));
+
+		// No message is produced by hand: only the armed wake can fire.
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS - 1);
+		expect(tailAlertWakes(), "nothing is due before the 15-minute crossing").toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(tailAlertWakes(), "the crossing itself wakes the boss").toHaveLength(1);
+		expect(tailAlertWakes()[0]).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
+		expect((tailAlertWakes()[0]!.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+
+		// One wake per alert: the committed cooldown holds the next 10 minutes, then the same straggler alerts again.
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS - 1);
+		expect(tailAlertWakes()).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(tailAlertWakes(), "the cooldown end re-arms one more wake").toHaveLength(2);
+
+		// Cancelling drops the armed timer: a long silent stretch afterwards must stay silent (no leak, no late fire).
+		const timersBeforeCancel = vi.getTimerCount();
+		(
+			rt as unknown as { delivery: { cancelTailAlertWake: () => void } }
+		).delivery.cancelTailAlertWake();
+		expect(vi.getTimerCount(), "cancelling the wake drops exactly one armed timer").toBe(timersBeforeCancel - 1);
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS * 3);
+		expect(tailAlertWakes(), "a cancelled wake never fires").toHaveLength(2);
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: an exhausted retry budget stays quiet until a real outbound footer re-arms it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-exhaust-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-exhaust",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	(rt.pool as unknown as { say: () => Promise<void> }).say = async () => {};
+	(rt.pool as unknown as { insert: () => Promise<string> }).insert = async () => "";
+	(rt.pool as unknown as { runTask: () => Promise<never> }).runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		const delivery = (rt as unknown as {
+			delivery: { fireTailAlertWake: () => void; tailWakeRetries: number; cancelTailAlertWake: () => void };
+		}).delivery;
+		const fireTimes: number[] = [];
+		const fire = delivery.fireTailAlertWake.bind(delivery);
+		delivery.fireTailAlertWake = () => {
+			fireTimes.push(Date.now());
+			fire();
+		};
+
+		rt.start();
+		await rt.createTask("w1", "Very long tail task");
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 5);
+		expect(fireTimes, "one fire plus the bounded retries").toHaveLength(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		expect(delivery.tailWakeRetries).toBe(TAIL_ALERT_WAKE_MAX_RETRIES);
+
+		// Budget spent: hours of silence must not fire again (a reset-on-render bug would keep firing every 60s forever).
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS * 18);
+		expect(fireTimes, "no wake fires after the budget is spent").toHaveLength(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+
+		// A real boss footer resets the budget and re-arms the chain, so the wake is not dead for the rest of the session.
+		(
+			rt as unknown as { delivery: { deliverBossDirect: (text: string, urgent: boolean) => boolean } }
+		).delivery.deliverBossDirect("A real notice", false);
+		expect(delivery.tailWakeRetries).toBe(0);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 10);
+		expect(fireTimes.length, "a fresh budget, still bounded").toBeLessThanOrEqual(2 * (1 + TAIL_ALERT_WAKE_MAX_RETRIES));
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: settling a ticket re-arms a spent retry budget without any boss-bound chrome", async () => {
+	// Failure-first: the budget was only reset by a boss-bound outbound footer, so after 4 failed wakes a settled ticket
+	// left the remaining stragglers silent for the rest of the session.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-finish-rearm-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-finish-rearm",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	(rt.pool as unknown as { say: () => Promise<void> }).say = async () => {};
+	(rt.pool as unknown as { insert: () => Promise<string> }).insert = async () => "";
+	(rt.pool as unknown as { runTask: () => Promise<never> }).runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		const delivery = (rt as unknown as {
+			delivery: { fireTailAlertWake: () => void; tailWakeRetries: number };
+		}).delivery;
+		const fireTimes: number[] = [];
+		const fire = delivery.fireTailAlertWake.bind(delivery);
+		delivery.fireTailAlertWake = () => {
+			fireTimes.push(Date.now());
+			fire();
+		};
+
+		rt.start();
+		const first = await rt.createTask("w1", "Very long tail task");
+		const second = await rt.createTask("w1", "Another very long tail task");
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 5);
+		expect(fireTimes).toHaveLength(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		expect(delivery.tailWakeRetries).toBe(TAIL_ALERT_WAKE_MAX_RETRIES);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS * 18);
+		expect(fireTimes, "silent once the budget is spent").toHaveLength(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+
+		// A real lifecycle transition: the boss settles one ticket. No boss-bound footer is produced, yet the remaining
+		// straggler must be able to wake the boss again.
+		const before = fireTimes.length;
+		const finishPromise = rt.finishTask("boss", first.taskId, { outcome: "cancelled" });
+		// Settlement waits up to 5s for the aborted turn to settle its own usage bucket; the pool turn never resolves here.
+		await vi.advanceTimersByTimeAsync(6_000);
+		const finish = await finishPromise;
+		expect(finish.ok, finish.message).toBe(true);
+		expect(delivery.tailWakeRetries, "the settle path resets the spent budget").toBeLessThanOrEqual(1);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 5);
+		expect(fireTimes.length, "a fresh budget is spent again, still bounded").toBeGreaterThan(before);
+		expect(fireTimes.length).toBeLessThanOrEqual(before + 1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		expect(second).toBeTruthy();
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+function tailWakeTestTeam(paths: ReturnType<typeof stewardPaths>, withOps: boolean): void {
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths,
+		withOps
+			? [
+					{ name: "dev-lead", codename: "Leo", role: "manager" as const, department: "" },
+					{ name: "ops-lead", codename: "Pia", role: "manager" as const, department: "" },
+				]
+			: [{ name: "dev-lead", codename: "Leo", role: "manager" as const, department: "" }],
+	);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	if (withOps) createDepartment(team, paths, { name: "ops", manager: "ops-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker" as const, department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker" as const, department: "dev" },
+		...(withOps
+			? [
+					{ name: "o1", codename: "Ona", role: "worker" as const, department: "ops" },
+					{ name: "o2", codename: "Ozzy", role: "worker" as const, department: "ops" },
+				]
+			: []),
+	]);
+	saveTeam(paths, team);
+}
+
+it("runtime tail-alert wake: a due wake that renders no alert retries at a bounded floor instead of spinning at 0ms", async () => {
+	// Failure-first: `fireTailAlertWake` re-armed through `decorateOutboundPayload` and returned without cancelling that
+	// timer, so a conservative due point that renders only `[Capacity]` scheduled itself again at 0ms forever.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-norender-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-norender",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		await rt.createTask("w1", "Very long tail task");
+		await vi.advanceTimersByTimeAsync(0);
+		const delivery = (rt as unknown as { delivery: { fireTailAlertWake: () => void; tailWakeRetries: number } }).delivery;
+		const fireTimes: number[] = [];
+		const fire = delivery.fireTailAlertWake.bind(delivery);
+		delivery.fireTailAlertWake = () => {
+			fireTimes.push(Date.now());
+			fire();
+		};
+		const tailAlertWakes = () => bossPayloads.filter((payload) => payload.includes("[Tail-alert]"));
+
+		// Only one department exists, so the boss has nothing renderable while the scheduler still sees the straggler.
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		expect(tailAlertWakes()).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS * 2);
+		// Bounded: every retry keeps at least one lease window of spacing, so there is no 0ms loop; an unrelated outbound
+		// notice may re-arm from fresh state, which still respects the floor. 35 simulated minutes allow at most 35 fires
+		// at that spacing (a 0ms spin would produce thousands).
+		expect(fireTimes.length, "one fire + bounded retries, then quiet").toBe(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		expect(delivery.tailWakeRetries).toBe(TAIL_ALERT_WAKE_MAX_RETRIES);
+		for (let i = 1; i < fireTimes.length; i += 1) {
+			expect(fireTimes[i]! - fireTimes[i - 1]!).toBeGreaterThanOrEqual(TAIL_ALERT_WAKE_RETRY_MS);
+		}
+		expect(tailAlertWakes()).toHaveLength(0);
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: a manager-dispatched task with no boss-bound message still arms a wake", async () => {
+	// Failure-first: wake was only armed by an outbound boss footer, so a task dispatched by a manager (receipt goes to the
+	// manager) left the boss with no timer at all.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-manager-dispatch-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, true);
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-manager-dispatch",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		// The assigner is the manager: the dispatch receipt never reaches the boss.
+		await rt.createTask("w1", "Very long tail task", "dev-lead");
+		await vi.advanceTimersByTimeAsync(0);
+		const tailAlertWakes = () => bossPayloads.filter((payload) => payload.includes("[Tail-alert]"));
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		expect(tailAlertWakes(), "the boss still wakes on the 15-minute crossing").toHaveLength(1);
+		expect(tailAlertWakes()[0]).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: a refused wake retries with backoff and leaves the alert in place", async () => {
+	// Failure-first: refusal re-armed immediately, so a front end that keeps refusing spun at 0ms.
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-refuse-wake-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, true);
+	let bossAccepting = false;
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-refuse-wake",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			if (!bossAccepting) return false;
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		await rt.createTask("w1", "Very long tail task", "dev-lead");
+		await vi.advanceTimersByTimeAsync(0);
+		const delivery = (rt as unknown as { delivery: { fireTailAlertWake: () => void; tailWakeRetries: number } }).delivery;
+		const fireTimes: number[] = [];
+		const fire = delivery.fireTailAlertWake.bind(delivery);
+		delivery.fireTailAlertWake = () => {
+			fireTimes.push(Date.now());
+			fire();
+		};
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS);
+		await vi.advanceTimersByTimeAsync(TAIL_ALERT_WAKE_RETRY_MS * 5);
+		expect(bossPayloads, "a refused wake delivers nothing").toHaveLength(0);
+		expect(fireTimes.length, "one fire + bounded retries, never a 0ms loop").toBe(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
+		for (let i = 1; i < fireTimes.length; i += 1) {
+			expect(fireTimes[i]! - fireTimes[i - 1]!).toBeGreaterThanOrEqual(TAIL_ALERT_WAKE_RETRY_MS);
+		}
+		expect(delivery.tailWakeRetries).toBe(TAIL_ALERT_WAKE_MAX_RETRIES);
+
+		// The refusals released every lease, so the next accepted footer still carries the alert.
+		bossAccepting = true;
+		const footer = rt.formatCapacityFooter("boss");
+		expect(footer).toContain("[Tail-alert] Cross-department bottleneck");
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime delivery: a refused boss delivery releases the alert lease so a later macrotask retry still carries [Tail-alert]", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-cap-lease-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	let bossAccepting = false;
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-cap-lease",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			if (!bossAccepting) return false;
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = async () => ({ status: "done", text: "done" });
+
+	try {
+		rt.start();
+		const t1 = await rt.createTask("w1", "Fix lease edge");
+		await rt.settlePending(3000);
+		const rw = await rt.reworkTask("boss", t1.taskId, "Tighten lease");
+		expect(rw.ok).toBe(true);
+		await rt.settlePending(3000);
+		bossPayloads.length = 0;
+
+		const loaded = loadTeam(paths);
+		(
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (m: (typeof loaded.members)["w1"], e: RackEvent) => void;
+				};
+			}
+		).delivery.deliverDeliverable(loaded.members.w1!, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t1.taskId,
+			fields: { summary: "Lease tightened.", reworkResponse: "Lease released on refusal." },
+			body: "## Summary\n\nLease tightened.\n\n## Rework Response\n\nLease released on refusal.",
+			expectedVersion: 1,
+		});
+		expect(bossPayloads).toHaveLength(0);
+
+		// The retry runs after a macrotask boundary, i.e. still inside the 60s lease window: only an explicit release keeps the alert.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		bossAccepting = true;
+		expect(rt.flushFollowUps("boss")).toBe(true);
+		expect(bossPayloads).toHaveLength(1);
+		const merged = bossPayloads[0]!;
+		expect((merged.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+		expect(merged).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
+
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime delivery: a failed manager insert and follow-up flush replay the handover with one [Capacity] and its [Tail-alert]", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-cap-handover-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "dev" },
+		{ name: "r1", codename: "Rae", role: "reviewer", department: "dev" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-cap-handover", idleCoalesceMs: 0, deliverToBoss: () => true });
+	rt.pool.say = async () => {};
+	rt.pool.runTask = async () => ({ status: "done", text: "done" });
+	// The manager rack is offline: every delivery to `dev-lead` fails, so both the direct receipt and the batched flush fall back
+	// to the department handover book.
+	rt.pool.insert = async (owner: string) => {
+		if (owner === "dev-lead") throw new RackNotSentError("manager rack offline");
+		return "";
+	};
+
+	try {
+		rt.start();
+		const t1 = await rt.createTask("w1", "Fix handover alert", "dev-lead");
+		await rt.settlePending(3000);
+		const rw = await rt.reworkTask("dev-lead", t1.taskId, "Tighten handover alert");
+		expect(rw.ok).toBe(true);
+		await rt.settlePending(3000);
+
+		// 1) Direct receipt path: the completion receipt cannot reach the idle manager and is replayed as a handover, which must
+		// carry the same decorated block (`[Capacity]` + the acceptance `[Tail-alert]`) instead of the raw payload.
+		const loaded = loadTeam(paths);
+		(
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (m: (typeof loaded.members)["w1"], e: RackEvent) => void;
+				};
+			}
+		).delivery.deliverDeliverable(loaded.members.w1!, {
+			kind: "deliver",
+			generation: 1,
+			taskId: t1.taskId,
+			fields: { summary: "Handover alert kept.", reworkResponse: "Footer survives the replay." },
+			body: "## Summary\n\nHandover alert kept.\n\n## Rework Response\n\nFooter survives the replay.",
+			expectedVersion: 1,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const replayed = readHandover(paths, "dev");
+		const receipt = replayed.at(-1)!;
+		expect(receipt.text).toContain("submitted for acceptance");
+		expect((receipt.text.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+		expect(receipt.text).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
+		const afterReceipt = replayed.length;
+
+		// 2) Batched follow-up flush: a multi-item block keeps one `[Capacity]` block on its last entry, so the alert is neither
+		// lost nor duplicated per item.
+		const batcher = (rt as unknown as { followUpBatcher: { enqueue: (owner: string, item: object) => unknown } }).followUpBatcher;
+		batcher.enqueue("dev-lead", { text: "[progress from Aria] review half done", kind: "report", from: "w1", department: "dev" });
+		batcher.enqueue("dev-lead", { text: "[progress from Bram] suite green", kind: "report", from: "w2", department: "dev" });
+		expect(rt.flushFollowUps("dev-lead")).toBe(true);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const book = readHandover(paths, "dev");
+		expect(book).toHaveLength(afterReceipt + 2);
+		const [first, second] = book.slice(afterReceipt);
+		expect(first!.text).toBe("[progress from Aria] review half done");
+		expect(second!.text).toContain("[progress from Bram] suite green");
+		const joined = `${first!.text}\n${second!.text}`;
+		expect((joined.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+		expect(joined).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
+	} finally {
+		await rt.stopAndWait();
 	}
 });
