@@ -354,7 +354,7 @@ export type RackEvent =
 	/** Handover note a manager leaves for a member (omit taskId for a persistent project note; pass taskId for a task-scoped note auto-cleaned on finish_task). */
 	| { kind: "note"; requestId: string; generation: number; target: string; text: string; taskId?: string }
 	/** A manager managing its own department main branch and direct isolated worktrees (creating a department branch on demand, merging into the department main branch, syncing up to the superior baseline, listing and cleaning up). */
-	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string }
+	| { kind: "worktree"; requestId: string; generation: number; action: "list" | "show" | "init" | "merge" | "sync" | "drop" | "prune"; taskId?: string; keepWorktree?: boolean; commit?: string }
 	/** A manager reading and writing its own department board, or reading a direct sub-department board read-only. */
 	| {
 			kind: "board";

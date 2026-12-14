@@ -642,10 +642,28 @@ export class WorktreeCoordinator {
 			 * actor, and filling requester with it would let anyone impersonate the resident manager by focus; omitting it fails closed.
 			 */
 			requester?: string;
+			/** Non-destructive incremental merge of a department main branch (keeps worktree/branch/residents/child worktrees intact). */
+			keepWorktree?: boolean;
+			/** Verified ancestor commit SHA/ref on a department branch to promote incrementally (implies `keepWorktree: true`). */
+			commit?: string;
 		} = {},
 	): BilingualMessage | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
+		const requestedCommit = action === "merge" ? options.commit?.trim() || undefined : undefined;
+		const incremental = action === "merge" && (options.keepWorktree === true || requestedCommit !== undefined);
+		if (incremental && !isDepartmentWorktree(record)) {
+			return {
+				en: `refusing to merge ${taskId}: incremental merge (keepWorktree/commit) is only supported for department main-branch worktrees.`,
+				zh: `拒绝合并 ${taskId}：增量保留合并（keepWorktree/commit）仅支持部门主分支工作树。`,
+			};
+		}
+		if (requestedCommit?.startsWith("-")) {
+			return {
+				en: `refusing to merge ${taskId}: invalid commit ref "${requestedCommit}".`,
+				zh: `拒绝合并 ${taskId}：无效的提交引用 "${requestedCommit}"。`,
+			};
+		}
 		let resolved: ReturnType<typeof resolveMergeTarget> | undefined;
 		let targetRecord: WorktreeRecord | undefined;
 		if (action === "merge") {
@@ -662,14 +680,16 @@ export class WorktreeCoordinator {
 			// so residency protection must cover both the source record and the target record, not just block tree deletion without blocking rewrites.
 			targetRecord = this.targetWorktreeFor(record, resolved.plan, options.targetDir !== undefined);
 		}
-		if (action === "merge" || !options.force) {
+		if (!incremental && (action === "merge" || !options.force)) {
 			const claim = this.executionClaimRefusal(taskId);
 			if (claim) return claim;
 		}
 		if (options.isMemberActive) {
 			const activeHoldersOf = (dir: string): string[] =>
 				this.holdersOf(dir).filter((member) => options.isMemberActive!(member));
-			if (isDepartmentWorktree(record)) {
+			// Non-destructive incremental merge reads strictly from committed git refs and never mutates or removes `record.path`,
+			// so active resident managers inside the source department worktree are safe and do not block Land-and-Split promotion.
+			if (!incremental && isDepartmentWorktree(record)) {
 				const activeHolders = activeHoldersOf(record.path);
 				if (activeHolders.length > 0) {
 					const verb = action === "merge" ? MERGE_VERB : DROP_VERB;
@@ -694,8 +714,10 @@ export class WorktreeCoordinator {
 				}
 			}
 		}
-		const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
-		if (dependents) return dependents;
+		if (!incremental) {
+			const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
+			if (dependents) return dependents;
+		}
 		if (action === "drop" && !options.force) return this.discardValidityRefusal(record);
 		return undefined;
 	}
@@ -718,6 +740,8 @@ export class WorktreeCoordinator {
 			isMemberActive?: (member: string) => boolean;
 			/** Operation initiator (see `precheckSettle`): used only to exempt the target tree's own resident, never to relax other residents' protection. */
 			requester?: string;
+			keepWorktree?: boolean;
+			commit?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
@@ -747,13 +771,17 @@ export class WorktreeCoordinator {
 			strategy?: WorktreeMergeStrategy;
 			isMemberActive?: (member: string) => boolean;
 			requester?: string;
+			keepWorktree?: boolean;
+			commit?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const refusal = this.precheckSettle(taskId, action, options);
 		if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 		const record = this.worktreeOf(taskId);
-		const holders = record && isDepartmentWorktree(record) ? this.holdersOf(record.path) : [];
+		const incremental = action === "merge" && (options.keepWorktree === true || Boolean(options.commit?.trim()));
+		// Incremental merge keeps the department worktree intact and never evicts active resident managers.
+		const holders = !incremental && record && isDepartmentWorktree(record) ? this.holdersOf(record.path) : [];
 		const released: string[] = [];
 		for (const member of holders) {
 			const warn = await this.releaseWorktree(member);
@@ -1190,11 +1218,22 @@ export class WorktreeCoordinator {
 
 	mergeWorktree(
 		taskId: string,
-		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string } = {},
+		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string } = {},
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
 		// With no record, say plainly that there is no isolated checkout instead of falling back to the old "has targetDir/parentPath" classification to judge the target.
 		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
+		const requestedCommit = options.commit?.trim() || undefined;
+		const incremental = options.keepWorktree === true || requestedCommit !== undefined;
+		if (incremental && !isDepartmentWorktree(record)) {
+			return {
+				ok: false,
+				...msg(
+					`incremental merge (keepWorktree/commit) is only supported for department main-branch worktrees; ${taskId} is a task worktree.`,
+					`增量保留合并（keepWorktree/commit）仅支持部门主分支工作树；${taskId} 是普通任务工作树。`,
+				),
+			};
+		}
 		const resolved = resolveMergeTarget(record, {
 			...(options.targetDir ? { targetDir: options.targetDir } : {}),
 			...(options.strategy ? { strategy: options.strategy } : {}),
@@ -1266,6 +1305,8 @@ export class WorktreeCoordinator {
 					...(options.targetDir ? { targetDir: options.targetDir } : {}),
 					...(options.strategy ? { strategy: options.strategy } : {}),
 					...(options.message ? { message: options.message } : {}),
+					...(options.keepWorktree ? { keepWorktree: true } : {}),
+					...(requestedCommit ? { commit: requestedCommit } : {}),
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
@@ -1280,6 +1321,39 @@ export class WorktreeCoordinator {
 						...msg(
 							`merge failed; the worktree is kept at ${mergeDestination} (branch ${record.branch}, worktree ${record.path}):\n${merged.reason ?? "unknown reason"}${conflicts}`,
 							`合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reasonZh ?? merged.reason ?? "未知原因"}${conflictsZh}`,
+						),
+					};
+				}
+				if (incremental) {
+					const sourceDesc = requestedCommit
+						? `commit ${merged.resolvedCommit ?? requestedCommit} of ${record.branch}`
+						: record.branch;
+					const sourceDescZh = requestedCommit
+						? `${record.branch} 的提交 ${merged.resolvedCommit ?? requestedCommit}`
+						: record.branch;
+					if (merged.newCommit === true) {
+						return {
+							ok: true,
+							...msg(
+								`incrementally merged ${sourceDesc} into ${record.base} (${merged.commit ?? "?"}); kept department worktree ${record.path} and branch ${record.branch} intact.`,
+								`已增量合入 ${sourceDescZh} 到 ${record.base}（${merged.commit ?? "?"}）；部门工作树 ${record.path} 与分支 ${record.branch} 保持不变。`,
+							),
+						};
+					}
+					if (merged.newCommit === false) {
+						return {
+							ok: true,
+							...msg(
+								`no new commit was created when incrementally merging ${sourceDesc} into ${record.base} (target HEAD ${merged.commit ?? "?"}); department worktree ${record.path} kept intact.`,
+								`增量合入 ${sourceDescZh} 到 ${record.base} 未产生新提交（目标 HEAD ${merged.commit ?? "?"}）；部门工作树 ${record.path} 保持不变。`,
+							),
+						};
+					}
+					return {
+						ok: true,
+						...msg(
+							`incrementally merged ${sourceDesc} into ${record.base} (target HEAD ${merged.commit ?? "unknown"}); kept department worktree ${record.path} intact.`,
+							`已增量合入 ${sourceDescZh} 到 ${record.base}（目标 HEAD ${merged.commit ?? "未知"}）；部门工作树 ${record.path} 保持不变。`,
 						),
 					};
 				}
@@ -1367,7 +1441,7 @@ export class WorktreeCoordinator {
 				releaseTargetGit?.();
 				releaseTarget?.();
 			}
-		});
+		}, { incremental });
 	}
 
 	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string; messageZh?: string } {
@@ -1769,14 +1843,17 @@ export class WorktreeCoordinator {
 		taskId: string,
 		verb: BilingualMessage,
 		review: (record: WorktreeRecord) => WorktreeReply,
-		options: { force?: boolean } = {},
+		options: { force?: boolean; incremental?: boolean } = {},
 	): WorktreeReply {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
 		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
+		const incremental = options.incremental === true;
 		let release: (() => void) | undefined;
 		try {
-			release = acquireWorktreeLock(lockPath, "exclusive");
+			// Non-destructive incremental merge reads committed git refs without mutating or deleting `record.path`,
+			// so a shared lock coexists cleanly with resident managers while still excluding concurrent exclusive drop/prune.
+			release = acquireWorktreeLock(lockPath, incremental ? "shared" : "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path || current.createdAt !== record.createdAt) {
 				return {
@@ -1784,15 +1861,18 @@ export class WorktreeCoordinator {
 					...msg(`task ${taskId}'s isolation record has changed; refresh and retry.`, `任务 ${taskId} 的隔离记录已变化，请刷新后重试。`),
 				};
 			}
-			if (!options.force) {
+			if (!incremental && !options.force) {
 				const claim = this.executionClaimRefusal(taskId);
 				if (claim) return { ok: false, ...msg(claim.en, claim.zh) };
 			}
-			// Regardless of force, never leave orphan subordinates that lost their baseline and merge target.
-			const dependents = this.dependentsRefusal(taskId, verb);
-			if (dependents) return { ok: false, ...msg(dependents.en, dependents.zh) };
+			// Regardless of force, never leave orphan subordinates that lost their baseline and merge target (incremental merges keep the baseline intact).
+			if (!incremental) {
+				const dependents = this.dependentsRefusal(taskId, verb);
+				if (dependents) return { ok: false, ...msg(dependents.en, dependents.zh) };
+			}
 			const result = review(current);
 			if (
+				!incremental &&
 				result.ok &&
 				!this.worktreeOf(taskId) &&
 				!readTasks(this.paths).some((task) => task.taskId === taskId)

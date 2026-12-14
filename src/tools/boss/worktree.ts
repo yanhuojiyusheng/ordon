@@ -23,6 +23,16 @@ const parameters = Type.Object({
 			description: "Optional, merge only: custom merge commit message for the root main branch (e.g. \"fix(lock): ...\"; defaults to the task title when omitted)",
 		}),
 	),
+	keepWorktree: Type.Optional(
+		Type.Boolean({
+			description: "Optional, merge only (department main-branch worktrees): set true for a non-destructive incremental merge of committed department history into the base branch while keeping the department worktree, active resident manager, and open child worktrees intact (Land-and-Split)",
+		}),
+	),
+	commit: Type.Optional(
+		Type.String({
+			description: "Optional, merge only (department main-branch worktrees, implies keepWorktree: true): promote a specific verified ancestor commit SHA on the department branch into the base branch without merging newer WIP commits or disrupting active residents/child worktrees",
+		}),
+	),
 	force: Type.Optional(
 		Type.Boolean({
 			description: "Optional, drop only: set true to allow force-discarding a worktree that still holds uncommitted changes or unmerged commits (default false, safely blocking valid work)",
@@ -133,6 +143,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				force: params.force === true,
 				...(params.action === "merge" && params.strategy ? { strategy: params.strategy } : {}),
 				...(params.action === "merge" && params.message?.trim() ? { message: params.message.trim() } : {}),
+				...(params.action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
+				...(params.action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
 			});
 			return {
 				content: [{ type: "text", text: result.message }],

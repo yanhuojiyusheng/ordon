@@ -2037,10 +2037,23 @@ export function mergeWorktree(
 		strategy?: WorktreeMergeStrategy;
 		/** Optional commit message (generated from the worktree type and `taskId` when omitted). */
 		message?: string;
+		/**
+		 * Non-destructive incremental merge (department main-branch worktrees only): merge committed history from `refs/heads/<branch>`
+		 * (or the verified ancestor `commit`) into `targetDir` without staging/committing or removing `record.path`, so active resident managers
+		 * and open child worktrees remain untouched (Land-and-Split).
+		 */
+		keepWorktree?: boolean;
+		/**
+		 * Optional verified commit SHA/ref on a department branch (implies `keepWorktree: true`): promotes only up to that verified ancestor
+		 * commit of `refs/heads/<branch>` instead of merging newer WIP commits on the department branch.
+		 */
+		commit?: string;
 	} = {},
 ): {
 	ok: boolean;
 	commit?: string;
+	/** Short SHA of the verified source commit when `options.commit` was explicitly specified. */
+	resolvedCommit?: string;
 	/**
 	 * Whether this successful merge really produced a new commit:
 	 * - squash decides locally ("Is there a staged difference / did a commit really happen") without any extra HEAD read;
@@ -2071,6 +2084,22 @@ export function mergeWorktree(
 			ok: false,
 			reason: "the legacy worktree has no baseline record from creation; check the branch and merge manually first.",
 			reasonZh: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。",
+		};
+	}
+	const requestedCommit = options.commit?.trim() || undefined;
+	const incremental = options.keepWorktree === true || requestedCommit !== undefined;
+	if (incremental && !isDepartmentWorktree(record)) {
+		return {
+			ok: false,
+			reason: `incremental merge (keepWorktree/commit) is only supported for department main-branch worktrees; ${record.taskId} is a task worktree.`,
+			reasonZh: `增量保留合并（keepWorktree/commit）仅支持部门主分支工作树；${record.taskId} 是普通任务工作树。`,
+		};
+	}
+	if (requestedCommit?.startsWith("-")) {
+		return {
+			ok: false,
+			reason: `invalid commit ref: ${requestedCommit}`,
+			reasonZh: `无效的提交引用：${requestedCommit}`,
 		};
 	}
 	const resolved = resolveMergeTarget(record, {
@@ -2151,59 +2180,123 @@ export function mergeWorktree(
 			};
 		}
 	}
-	if (!existsSync(record.path)) {
-		return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
-	}
-	// The isolated directory itself may sit on an unfinished git operation (a member quit inside the worktree during merge/rebase).
-	// Then `git add -A` would stage conflict markers as "resolved", `commit --only` fails, and every retry gets stuck at the same place;
-	// recognize the scene and refuse first, touching neither the isolated nor the target directory. This step must run before branch validation: in a rebase scene HEAD is detached anyway.
-	const innerPending = pendingState(record.path);
-	if (innerPending) {
-		const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
-			en: "the isolation directory",
-			zh: "隔离目录",
-		});
-		return { ok: false, reason: reason.en, reasonZh: reason.zh };
-	}
-	const identity = resolveWorktreeBranchIdentity(record);
-	if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
-	const effectiveBranch = identity.branch;
-	// --no-ff drags in the branch history even if the state file was deleted later.
-	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
-	if (!history.ok) {
-		return { ok: false, reason: history.stderr || "cannot read the worktree commit history", reasonZh: history.stderr || "读不到 worktree 提交历史" };
-	}
-	if (history.stdout) {
-		return {
-			ok: false,
-			reason: "the branch contains commits that touch Steward state; the worktree was kept. Handle those commits before merging.",
-			reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
-		};
-	}
-	// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
-	const ignored = ignoredArtifacts(record.path);
-	// A failed merge must say plainly whether the isolated branch's commit happened, so leave a trace here.
+	let mergeRef: string;
+	let resolvedCommit: string | undefined;
+	let ignored: { files: string[]; more: number; ok: boolean } = { files: [], more: 0, ok: true };
 	let committedNow = false;
 	const customMsg = options.message?.trim();
 	const snapshotMsg = customMsg || `steward: ${record.taskId}`;
-	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
-	if (!status.ok) {
-		return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
-	}
-	if (status.stdout) {
-		const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
-		if (!added.ok) {
-			return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
-		}
-		const committed = git(record.path, ["commit", "--only", "-m", snapshotMsg, "--", ...PROJECT_PATHS]);
-		if (!committed.ok) {
+
+	if (incremental) {
+		// Non-destructive incremental merge reads strictly from the shared git object store (`record.root`) and never mutates `record.path`,
+		// so active resident managers and open child worktrees stay completely untouched.
+		if (!record.branch) {
 			return {
 				ok: false,
-				reason: `commit failed: ${committed.stderr || committed.stdout}`,
-				reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+				reason: `cannot incrementally merge ${record.taskId}: department branch record is missing.`,
+				reasonZh: `无法增量合并 ${record.taskId}：缺少部门分支记录。`,
 			};
 		}
-		committedNow = true;
+		const branchProbe = probeRef(record.root, `refs/heads/${record.branch}`);
+		if (branchProbe !== "present") {
+			return {
+				ok: false,
+				reason:
+					branchProbe === "absent"
+						? `department branch does not exist: ${record.branch}`
+						: `cannot verify department branch (the Git query failed): ${record.branch}`,
+				reasonZh:
+					branchProbe === "absent"
+						? `部门分支不存在：${record.branch}`
+						: `无法确认部门分支（Git 查询失败）：${record.branch}`,
+			};
+		}
+		if (requestedCommit) {
+			const parsed = git(record.root, ["rev-parse", "--verify", "--quiet", `${requestedCommit}^{commit}`]);
+			const fullOid = parsed.ok ? parsed.stdout.trim() : "";
+			if (!fullOid) {
+				return {
+					ok: false,
+					reason: `cannot resolve commit "${requestedCommit}" in repository ${record.root}.`,
+					reasonZh: `无法在仓库 ${record.root} 中解析提交 "${requestedCommit}"。`,
+				};
+			}
+			const isAncestor = git(record.root, ["merge-base", "--is-ancestor", fullOid, `refs/heads/${record.branch}`]);
+			if (!isAncestor.ok) {
+				return {
+					ok: false,
+					reason: `commit ${requestedCommit} (${fullOid.slice(0, 8)}) is not an ancestor of department branch ${record.branch}; refusing to merge a commit outside the department branch.`,
+					reasonZh: `提交 ${requestedCommit}（${fullOid.slice(0, 8)}）不是部门分支 ${record.branch} 的祖先提交，拒绝合并分支外提交。`,
+				};
+			}
+			mergeRef = fullOid;
+			resolvedCommit = fullOid.slice(0, 8);
+		} else {
+			mergeRef = `refs/heads/${record.branch}`;
+		}
+		const history = git(record.root, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..${mergeRef}`, "--", ...STATE_PATHSPECS]);
+		if (!history.ok) {
+			return { ok: false, reason: history.stderr || "cannot read the department commit history", reasonZh: history.stderr || "读不到部门提交历史" };
+		}
+		if (history.stdout) {
+			return {
+				ok: false,
+				reason: "the selected department commits touch Steward state; merge refused. Clean those commits before merging.",
+				reasonZh: "待合入的部门提交含有 Steward 状态文件，已拒绝合并。请先处理这些提交后再合并。",
+			};
+		}
+	} else {
+		if (!existsSync(record.path)) {
+			return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+		}
+		// The isolated directory itself may sit on an unfinished git operation (a member quit inside the worktree during merge/rebase).
+		// Then `git add -A` would stage conflict markers as "resolved", `commit --only` fails, and every retry gets stuck at the same place;
+		// recognize the scene and refuse first, touching neither the isolated nor the target directory. This step must run before branch validation: in a rebase scene HEAD is detached anyway.
+		const innerPending = pendingState(record.path);
+		if (innerPending) {
+			const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
+				en: "the isolation directory",
+				zh: "隔离目录",
+			});
+			return { ok: false, reason: reason.en, reasonZh: reason.zh };
+		}
+		const identity = resolveWorktreeBranchIdentity(record);
+		if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
+		const effectiveBranch = identity.branch;
+		// --no-ff drags in the branch history even if the state file was deleted later.
+		const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
+		if (!history.ok) {
+			return { ok: false, reason: history.stderr || "cannot read the worktree commit history", reasonZh: history.stderr || "读不到 worktree 提交历史" };
+		}
+		if (history.stdout) {
+			return {
+				ok: false,
+				reason: "the branch contains commits that touch Steward state; the worktree was kept. Handle those commits before merging.",
+				reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
+			};
+		}
+		// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
+		ignored = ignoredArtifacts(record.path);
+		const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+		if (!status.ok) {
+			return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
+		}
+		if (status.stdout) {
+			const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
+			if (!added.ok) {
+				return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
+			}
+			const committed = git(record.path, ["commit", "--only", "-m", snapshotMsg, "--", ...PROJECT_PATHS]);
+			if (!committed.ok) {
+				return {
+					ok: false,
+					reason: `commit failed: ${committed.stderr || committed.stdout}`,
+					reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+				};
+			}
+			committedNow = true;
+		}
+		mergeRef = `refs/heads/${effectiveBranch}`;
 	}
 	if (currentBranch(targetDir) !== record.base) {
 		return {
@@ -2229,10 +2322,13 @@ export function mergeWorktree(
 		: undefined;
 	// Commits the isolated branch still has uniquely after the merge: lets callers distinguish "the branch was empty/already merged" from "unique history remains, such as empty commits or net-zero changes".
 	// squash never makes branch commits ancestors of the baseline, so this must be queried again after the merge and cannot reuse the pre-merge value.
-	const unmergedCommits = (): number | undefined => countAheadCommits(record.path, record, "HEAD");
+	const unmergedCommits = (): number | undefined =>
+		incremental
+			? countAheadCommits(record.root, record, `refs/heads/${record.branch}`)
+			: countAheadCommits(record.path, record, "HEAD");
 
 	if (effectiveStrategy === "squash") {
-		const squashed = git(targetDir, ["merge", "--squash", `refs/heads/${effectiveBranch}`]);
+		const squashed = git(targetDir, ["merge", "--squash", mergeRef]);
 		if (squashed.ok) {
 			// Look only at project paths: `.pi/steward/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
 			// and judging "anything staged" over the whole index would drag state files the user never meant to commit into the squash commit.
@@ -2246,6 +2342,7 @@ export function mergeWorktree(
 				return {
 					ok: true,
 					commit: sha.stdout || undefined,
+					...(resolvedCommit ? { resolvedCommit } : {}),
 					newCommit: false,
 					unmergedCommits: unmergedCommits(),
 					ignored: ignored.files,
@@ -2259,6 +2356,7 @@ export function mergeWorktree(
 				return {
 					ok: true,
 					commit: sha.stdout || undefined,
+					...(resolvedCommit ? { resolvedCommit } : {}),
 					newCommit: true,
 					unmergedCommits: unmergedCommits(),
 					ignored: ignored.files,
@@ -2284,7 +2382,7 @@ export function mergeWorktree(
 		return { ok: false, reason: (squashed.stderr || squashed.stdout || "merge failed").trim(), conflicting: [] };
 	}
 
-	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, `refs/heads/${effectiveBranch}`]);
+	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, mergeRef]);
 	if (merged.ok) {
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 		// Only conclude when a complete OID was read both before and after; any unreadable state (e.g. a corrupt repo) means "unknown".
@@ -2294,6 +2392,7 @@ export function mergeWorktree(
 		return {
 			ok: true,
 			commit: sha.stdout || undefined,
+			...(resolvedCommit ? { resolvedCommit } : {}),
 			newCommit,
 			unmergedCommits: unmergedCommits(),
 			ignored: ignored.files,

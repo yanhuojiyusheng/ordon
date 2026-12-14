@@ -19,6 +19,16 @@ const parameters = Type.Object({
 		},
 	),
 	taskId: Type.Optional(Type.String({ description: "Target task or sub-department main branch taskId (required for show / merge / drop; leave empty for init / sync to act on this department's main branch)" })),
+	keepWorktree: Type.Optional(
+		Type.Boolean({
+			description: "Optional, merge only (sub-department main-branch worktrees): set true for a non-destructive incremental merge of committed sub-department history into your department main branch while keeping the sub-department worktree, its resident manager, and its open child worktrees intact",
+		}),
+	),
+	commit: Type.Optional(
+		Type.String({
+			description: "Optional, merge only (sub-department main-branch worktrees, implies keepWorktree: true): promote a specific verified ancestor commit SHA from the sub-department branch into your department main branch without disrupting active work",
+		}),
+	),
 });
 
 export function createMemberWorktreeTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -52,6 +62,8 @@ export function createMemberWorktreeTool(generation: number, emit: EmitMemberEve
 					generation,
 					action,
 					...(taskId ? { taskId } : {}),
+					...(action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
+					...(action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
 				},
 				emit,
 				callHost,

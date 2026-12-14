@@ -2769,7 +2769,13 @@ export class DeliveryController {
 				};
 			}
 			// Go through the safe entry: release the sub-department manager's residency only after prechecks (subordinate dependencies etc.) pass; rebind automatically on failure.
-			const merged = await this.host.settleWorktree(taskId, "merge", { targetDir: deptWt.path, requester: actor.name });
+			// Passing keepWorktree/commit on a sub-department branch promotes verified commits incrementally without evicting the sub-department manager or blocking open child worktrees.
+			const merged = await this.host.settleWorktree(taskId, "merge", {
+				targetDir: deptWt.path,
+				requester: actor.name,
+				...(event.keepWorktree ? { keepWorktree: true } : {}),
+				...(event.commit?.trim() ? { commit: event.commit.trim() } : {}),
+			});
 			return { ok: merged.ok, text: modelText(merged) };
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {

@@ -414,7 +414,7 @@ export interface RuntimeHost {
 	settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string },
+		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; requester?: string },
 	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;

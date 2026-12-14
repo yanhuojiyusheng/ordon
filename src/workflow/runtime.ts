@@ -3516,7 +3516,16 @@ export class StewardRuntime {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; requester?: string; wrapUpWaitMs?: number } = {},
+		options: {
+			force?: boolean;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+			keepWorktree?: boolean;
+			commit?: string;
+			requester?: string;
+			wrapUpWaitMs?: number;
+		} = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const inFlight = this.taskPromises.get(taskId);
 		if (inFlight) {
@@ -3545,6 +3554,8 @@ export class StewardRuntime {
 		const targetDir = action === "merge" ? options.targetDir : undefined;
 		const strategy = action === "merge" ? options.strategy : undefined;
 		const message = action === "merge" ? options.message : undefined;
+		const keepWorktree = action === "merge" && options.keepWorktree === true;
+		const commit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const force = action === "drop" && options.force === true;
 		const isMemberActive = (member: string): boolean => {
 			const st = this.tracker.get(member)?.state;
@@ -3563,12 +3574,16 @@ export class StewardRuntime {
 							...(targetDir ? { targetDir } : {}),
 							...(strategy ? { strategy } : {}),
 							...(message ? { message } : {}),
+							...(keepWorktree ? { keepWorktree: true } : {}),
+							...(commit ? { commit } : {}),
 						})
 					: this.discardWorktree(taskId, { force }),
 			{
 				...(force ? { force } : {}),
 				...(targetDir ? { targetDir } : {}),
 				...(strategy ? { strategy } : {}),
+				...(keepWorktree ? { keepWorktree: true } : {}),
+				...(commit ? { commit } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				...(options.requester ? { requester: options.requester } : {}),
 				isMemberActive,
@@ -3620,7 +3635,7 @@ export class StewardRuntime {
 
 	mergeWorktree(
 		taskId: string,
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string },
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout`, messageZh: `任务 ${taskId} 没有隔离 checkout` };
@@ -3640,6 +3655,8 @@ export class StewardRuntime {
 			...(options?.targetDir ? { targetDir: options.targetDir } : {}),
 			...(options?.strategy ? { strategy: options.strategy } : {}),
 			...(resolvedMessage ? { message: resolvedMessage } : {}),
+			...(options?.keepWorktree ? { keepWorktree: true } : {}),
+			...(options?.commit?.trim() ? { commit: options.commit.trim() } : {}),
 		});
 		if (result.ok) {
 			try {
