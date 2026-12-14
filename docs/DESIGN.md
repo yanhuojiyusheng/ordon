@@ -121,7 +121,7 @@ Current: t-abc1 [active] from=user
   (`checkDepartments()` guards it)
 - `fire({ names: [...] })`
 - `/steward dept`, `/steward dept new <department> <manager>`, `/steward dept lead <department> <member>`, `/steward dept suspend <department> [note]`
-- Approval is judged by the head count after this batch: growing an existing team to fewer than 10 is approved wholesale, and past 10 a single batch reaching 30% of the current size (rounded up, e.g. 3 or more hires at 10 people) needs approval.
+- Approval is judged by the head count after this batch: for an existing team, a batch that leaves the team below `hireApprovalMinSize` (default 10) is approved wholesale; once it brings the team to that size or more, approval is needed only when the batch reaches `growthApprovalThreshold` of the size before hiring (rounded up, default 30%, e.g. at 10 members a batch of 3 needs approval while a batch of 2 joins directly). An empty team's first batch always requires approval (see below).
 - **The initial team (the first batch on an empty team) is always approved**: building a team is the user's call. An early version treated an empty team as "open for business, no approval", and the result was that the model brought three members online without a single dialog (user-reported). The judgment lives in the `current === 0` branch of `src/team/hire.ts`.
 - **Approval persists before the dialog opens**: `hire()` writes the request into `.pi/steward/teams/<name>/approval.json` and then opens the approval box.
   `ctx.ui.select` distinguishes approval, explicit rejection and an `Esc` deferral. A pending request has no time limit, reopens automatically on a new session, and `/steward status` can reopen it too.

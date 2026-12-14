@@ -64,7 +64,7 @@ Review verdicts use the same vocabulary as `src/prompts/reviewer.md`: **`Accepte
 >
 > Nightly automation came later: `.github/workflows/nightly.yml` was introduced by `619bd94` (2026-11-30), running `pnpm e2e` daily at 18:23 UTC (02:23 Beijing time) (without `--budget`, using the script default of 180 seconds), with an additional manual `workflow_dispatch` trigger; it runs only on the default branch and is skipped when there is no `OPENAI_API_KEY` repository secret. It therefore cannot serve as a reproduction method for the 340-second row above.
 >
-> Probes introduced after that day are not merged into the table either: `pnpm probe:bili` (`scripts/bili-probe.mjs`) was introduced by `9b09b51` (2026-11-30) and currently reports 3 PASS (bili-loaded / bili-absent / unrelated-extension), which is not a 11-27 measurement.
+> Probes introduced after that day are not merged into the table either: `pnpm probe:bili` (`scripts/bili-probe.mjs`) was introduced by `9b09b51` (2026-11-30) and currently reports 6 PASS (non-bili-rack-spawn-env-isolated / bili-loaded / bili-renamed-excluded-for-explorer / explorer-isolated-env-no-global-patch / bili-absent / unrelated-extension), which is not a 11-27 measurement.
 
 ## Handling Results of the `df68bb6` Review
 

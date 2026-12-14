@@ -104,7 +104,7 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
 
 - **`create_task` / `update_task`（正式派活与契约修订）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新任务写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\n新增任务 <taskId>（详情见下方最新状态块 [TASKS]）`。需求演进调 `update_task` 就地修订。非写角色（部长 / 审查 / 规划）支持多任务并行激活，消除跨部门 AB-BA 死锁。
-- **`rework_task`（显式打回返工）**：验收未通过时由派活人或 boss 调用 `rework_task({ taskId, text })`（限 1200 字内），在同一账本事务内将工单重激活回 `active`、把 `[最新返工要求]` 持久化写入成员 `[TASKS]`（防压缩遗忘）、保留成员既有 `plan`、重挂原隔离 `worktree` 并入队续跑。
+- **`rework_task`（显式打回返工）**：验收未通过时由派活人或 boss 调用 `rework_task({ taskId, text })`（限 2400 字内），在同一账本事务内将工单重激活回 `active`、把 `[最新返工要求]` 持久化写入成员 `[TASKS]`（防压缩遗忘）；返工真正落地（正文已投递或续跑轮已登记）后才清空上一轮 `plan`（连同落盘的状态计数），投递被拒则两者原样保留；清理只针对投递前捕获的那一份旧轮次 checklist，投递期间成员新写的 plan 原样保留，落盘失败则如实报告而非宣称已清空；随后重挂原隔离 `worktree` 并入队续跑。
 - **`finish_task`（验收结单）**：无论单条还是多条任务统一由派活上级或 boss 调用 `finish_task` 结单（`done` / `cancelled`），落盘报告、从成员 `[TASKS]` 删除该任务并重锚最新状态块（结清全部下属子单后再结 boss 根单）。
 - **`talk`（纯沟通纠偏与阻断澄清，不动工单状态）**：全员可用但标为 `model-only`（`talk({ target, text, taskId?, overrideManager? })`，正文限 400 字内），仅限在途纠偏、验收前单点事实核实或阻断澄清——**绝不改动工单状态、不重激活 `pending_review` 也不重挂 `worktree`**（若目标持有 `pending_review` 工单，回执会自动提示打回返工应改调 `rework_task`；查进度用 `get_task`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。空团队首建期、团队暂停或越权调用统一拦截并返回 `blocked`；boss 侧同样受直属指挥门禁保护；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
 - **`deliver`（正式版本化成果交付，`v1` / `v2+`）**：全员非 boss 角色统一使用（`manager` / `worker` / `reviewer` / `explorer`）。`summary` 必填，返工后的 `v2+` 必填 `reworkResponse`，其余结构化字段（`problem` / `approach` / `changes` / `verification` / `risks`）按需选填或留空。渲染正文硬上限 **8000 字**，原子落盘为不可变文件 `members/<dir>/deliverables/<taskId>.v<N>.md`（名下仅 1 条活跃工单时自动绑定 `taskId`；在隔离 `worktree` 内改完验通后无需手动 `git commit`，保留干净改动直接调 `deliver` 即可）。≤1000 字时回执**全文内联**展示给派活人；1001~8000 字时回执发送紧凑摘要并附 `.v<N>.md` 路径供按需 `read`。`explorer` 提交 `deliver` 后自动结单；未调 `deliver` 直接结束回合时自动兜底转发并提醒上级结单或 `rework_task` 打回。
@@ -282,12 +282,12 @@ fire({ names: ["w1", "w2"] })
 | 工具 | 作用 |
 | --- | --- |
 | `plan({ note?, taskId?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，持有多条活跃任务时可显式传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
-| `hire({ members: [...] })` | 批量招人；空团队首批与满 10 人后达 30% 增幅走无时限审批，其余直接入册 |
+| `hire({ members: [...] })` | 批量招人；空团队首批，以及之后招完不低 10 人（`hireApprovalMinSize`）且单批达招前规模 30%（`growthApprovalThreshold`，向上取整，例如 10 人时 3 人及以上）的批次，走无时限审批；其余直接入册 |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/teams/<name>/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门（模型侧；CLI 的 `/steward dept suspend` 是整部门暂离，对无成员部门则直接永久解散且不可召回）；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
 | `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | 正式立项或向直属梯队派活（`target: "boss"` 自建根任务，或派给直属人员挂入目标 `[TASKS]`；部门有在任部长时默认硬拦越级直派，仅紧急止损显式传 `overrideManager: true`）；支持 ≤20 字简短 `title` 与任务树血缘；`goal` 只写核心目标，其余字段按需选填 |
-| `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree |
-| `rework_task({ taskId, text, overrideManager? })` | 显式打回未达标工单返工（限 1200 字内）：重激活回 `active`、持久化 `[最新返工要求]` 至对方 `[TASKS]`、保留既有 `plan` 并重挂原隔离 `worktree` |
+| `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree；boss 侧同样受 `checkBossDirectCommandGate` 越级门禁约束（`overrideManager` 仅在主管不可达时放行） |
+| `rework_task({ taskId, text, overrideManager? })` | 显式打回未达标工单返工（限 2400 字内）：重激活回 `active`、持久化 `[最新返工要求]` 至对方 `[TASKS]`、返工真正落地后才清空上一轮 `plan`（连同落盘的状态计数；投递被拒则保留，投递期间新写的 plan 不删（同内容、同 revision 的新轮次也不会被误认：每次真实写入都会推进一个不可复用的写入标识，清空不重置），CAS 冲突/已相同的写回不清空，写失败（含事务回调后才失败的落盘）如实报告，不谎报已清空）并重挂原隔离 `worktree`；boss 侧同样受该越级门禁约束（`overrideManager` 仅用于主管不可达或紧急止损） |
 | `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
