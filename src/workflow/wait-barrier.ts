@@ -281,10 +281,10 @@ export class WaitBarrierManager {
 		return released;
 	}
 
- /* Releases the barrier voluntarily and takes its buffered receipts (used for timeouts, user intervention and handover when a member is fired). */
+ /* Releases the barrier voluntarily and takes its buffered receipts (used for timeouts, user intervention, handover, and a re-arm that owes nothing). */
 	release(
 		owner: string,
-		reason: "timeout" | "interrupted" = "interrupted",
+		reason: "completed" | "timeout" | "interrupted" = "interrupted",
 	): { text?: string; collected: BufferedReceipt[]; remaining: string[]; total: number } | undefined {
 		const entry = this.barriers.get(owner);
 		if (!entry) return undefined;

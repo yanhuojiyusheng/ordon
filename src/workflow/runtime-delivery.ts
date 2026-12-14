@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, relative } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 import { MemberPathEscapeError, memberDeliverableFile, memberDeliverablesDir, reportFile, sessionFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import { RackNotSentError } from "../rack/host.js";
@@ -7,6 +7,7 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
+import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import {
@@ -115,6 +116,8 @@ export class DeliveryController {
 	private readonly host: RuntimeHost;
 	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
 	private readonly tailAlerts = new TailAlertTracker();
+	/** `owner|taskId|version` of receipts whose sink call is in flight (taken from the batch, not yet settled): a replay must not queue a second copy. */
+	private readonly receiptsInFlight = new Set<string>();
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
@@ -292,14 +295,17 @@ export class DeliveryController {
 
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const decorated = this.decorateOutboundPayload(owner, mergeFollowUpTexts(items));
+		// From `take` to `insert` resolving the batch is invisible to the buffers: a same-version replay in this window would queue a second copy into the
+		// very same insert, so the pair stays registered as in flight until the sink settles.
+		const settleInFlight = this.trackInFlight(owner, items);
 		void this.host.pool.insert(owner, decorated.text, undefined, mode).then(
-			// The batch reached the manager, so any durable "receipt not routed" marker for those tasks is settled: leaving it set made the next
-			// identical retry recover a *second* copy of the same submission into the manager's queue.
 			() => {
 				decorated.commit();
+				settleInFlight();
 				this.markReceiptsDoneFor(items);
 			},
 			(error: unknown) => {
+				settleInFlight();
 				if (error instanceof RackNotSentError) {
 					this.handoverFollowUps(owner, items, department);
 					return;
@@ -312,6 +318,8 @@ export class DeliveryController {
 
 	/** Clear pending receipt markers for batched items whose text just went out (the exact version is unknown here, so any pending marker of that task is settled). */
 	private markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void {
+		// The durable routing ledger records every pair that really reached a sink, so a restart recovers only markers whose notice never made it out.
+		this.recordReceiptRoutes(this.receiptsDoneOf(items));
 		for (const entry of items) {
 			// An aggregated item only names one representative task: clearing by that bare id would also clear a newer version's marker (a v1 batch releasing
 			// while v2 is still pending). Only a version-scoped id is safe here; precise id+version pairs travel in `receiptsDone`.
@@ -322,12 +330,122 @@ export class DeliveryController {
 		}
 	}
 
-	/** Whether an identical receipt (same task and version) is already parked in a manager's in-memory batch. */
+	/** Whether an identical receipt (same task and version) is already parked in a manager's in-memory batch or currently being inserted. */
 	private hasBufferedReceipt(owner: string, taskId: string, version: number): boolean {
+		if (this.receiptsInFlight.has(`${owner}|${taskId}|${version}`)) return true;
 		const holds = (item: QueuedFollowUp): boolean =>
 			(item.taskId === taskId && item.receiptVersion === version) ||
 			Boolean(item.receiptsDone?.some((done) => done.taskId === taskId && done.version === version));
 		return this.host.followUpBatcher.items(owner).some(holds) || this.host.steerBatcher.items(owner).some(holds);
+	}
+
+	/** Mark every versioned receipt of these items as in flight until the caller's sink settles (so a replay cannot queue a second copy meanwhile). */
+	private trackInFlight(owner: string, items: readonly QueuedFollowUp[]): () => void {
+		const keys = this.receiptsDoneOf(items).map((pair) => `${owner}|${pair.taskId}|${pair.version}`);
+		for (const key of keys) this.receiptsInFlight.add(key);
+		return () => {
+			for (const key of keys) this.receiptsInFlight.delete(key);
+		};
+	}
+
+	/**
+	 * Durable routing ledger (`receipt-routes.json`): every task+version pair that really reached a sink. Recovery reads it to tell "the notice went out and
+	 * only the marker clearing was lost" (clear silently) from "the notice never left" (recover once). It is appended in the same synchronous step that clears
+	 * the marker, so the only window left is a kill between the sink's own commit and this append — a live session insert has no idempotency key of its own.
+	 */
+	private routedReceipts(): Set<string> {
+		try {
+			const parsed = JSON.parse(readFileSync(this.receiptRoutesFile(), "utf8")) as {
+				routes?: { taskId?: string; version?: number }[];
+			};
+			return new Set(
+				(parsed?.routes ?? []).flatMap((route) =>
+					route.taskId && typeof route.version === "number" ? [`${route.taskId}@${route.version}`] : [],
+				),
+			);
+		} catch {
+			return new Set();
+		}
+	}
+
+	private receiptRoutesFile(): string {
+		return join(this.host.paths.root, "receipt-routes.json");
+	}
+
+	private recordReceiptRoutes(pairs: readonly { taskId: string; version: number }[]): void {
+		if (pairs.length === 0) return;
+		const known = this.routedReceipts();
+		const fresh = pairs.map((pair) => `${pair.taskId}@${pair.version}`).filter((key) => !known.has(key));
+		if (fresh.length === 0) return;
+		const merged = [...known, ...fresh].slice(-2000);
+		const routes = merged.flatMap((key) => {
+			const at = key.lastIndexOf("@");
+			const version = Number(key.slice(at + 1));
+			return at > 0 && Number.isFinite(version) ? [{ taskId: key.slice(0, at), version }] : [];
+		});
+		try {
+			writeJsonAtomic(this.receiptRoutesFile(), { version: 1, routes, updatedAt: Date.now() });
+		} catch (error) {
+			this.host.onWarning(`failed to record the receipt routing ledger: ${(error as Error).message}`);
+		}
+	}
+
+	private deferredFollowUpsFile(): string {
+		return join(this.host.paths.root, "deferred-followups.json");
+	}
+
+	/**
+	 * Orderly stop: boss buffers have their own durable channel (`persistBossBuffer`), member buffers do not. Any member item that could not be written into
+	 * the handover book (or whose department has no book) would be cleared by `stop` and lost, so it is parked here and routed again at the next startup.
+	 */
+	persistLeftoverMemberBuffers(): void {
+		const deferred: { owner: string; item: QueuedFollowUp }[] = [];
+		for (const owner of new Set([...this.host.followUpBatcher.owners(), ...this.host.steerBatcher.owners()])) {
+			if (owner === "boss") continue;
+			for (const item of this.host.steerBatcher.take(owner)) deferred.push({ owner, item });
+			for (const item of this.host.followUpBatcher.take(owner)) deferred.push({ owner, item });
+		}
+		if (deferred.length === 0) return;
+		try {
+			const parsed = existsSync(this.deferredFollowUpsFile())
+				? (JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as { entries?: { owner?: string; item?: QueuedFollowUp }[] })
+				: undefined;
+			const previous = (parsed?.entries ?? []).flatMap((entry) =>
+				typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
+					? [{ owner: entry.owner, item: entry.item }]
+					: [],
+			);
+			writeJsonAtomic(this.deferredFollowUpsFile(), { version: 1, entries: [...previous, ...deferred], updatedAt: Date.now() });
+		} catch (error) {
+			this.host.onWarning(`failed to park leftover member messages while stopping: ${(error as Error).message}`);
+		}
+	}
+
+	/** Route messages parked by an orderly stop that could not be written into the handover book, once, through the normal path. */
+	recoverDeferredFollowUps(): void {
+		if (this.host.closing || this.host.stopped) return;
+		if (!existsSync(this.deferredFollowUpsFile())) return;
+		let entries: { owner: string; item: QueuedFollowUp }[] = [];
+		try {
+			const parsed = JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as {
+				entries?: { owner?: string; item?: QueuedFollowUp }[];
+			};
+			entries = (parsed?.entries ?? []).flatMap((entry) =>
+				typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
+					? [{ owner: entry.owner, item: entry.item }]
+					: [],
+			);
+		} catch (error) {
+			this.host.onWarning(`deferred member messages unreadable; left untouched: ${(error as Error).message}`);
+			return;
+		}
+		if (entries.length === 0) {
+			rmSync(this.deferredFollowUpsFile(), { force: true });
+			return;
+		}
+		// Remove the file first: a crash while routing must never make the same entry route twice on the next start.
+		rmSync(this.deferredFollowUpsFile(), { force: true });
+		for (const entry of entries) this.deliverSuperiorFollowUp(entry.owner, entry.item);
 	}
 
 	/** Settle the versioned markers of receipts that landed in a durable sink outside this controller (an orderly stop writing the handover book). */
@@ -354,12 +472,45 @@ export class DeliveryController {
 	 * back to >= threshold immediately, so the next message triggers another steer — the "fail → refill → fail again" flapping. A single synthetic
 	 * item records `count` as 1 (the threshold count becomes inaccurate and steer firing is delayed), in exchange for losing nothing and not flapping.
 	 */
-	private requeueBossPayload(payload: string): void {
-		const outcome = this.host.followUpBatcher.enqueue("boss", { text: payload });
-		// Extreme edge: this refill pushes the existing buffer exactly to the threshold, so `enqueue` hands the whole queue out. The queue is empty then,
-		// and pushing the handed-out merged text back as one item is merely buffered (threshold >= 2): content and order still hold.
+	/** Union of the versioned receipt pairs carried by these items (item-level `taskId`+`receiptVersion` plus aggregated `receiptsDone`). */
+	private receiptsDoneOf(items: readonly QueuedFollowUp[]): { taskId: string; version: number }[] {
+		const done: { taskId: string; version: number }[] = [];
+		const seen = new Set<string>();
+		for (const entry of items) {
+			const pairs: { taskId: string; version: number }[] = [];
+			if (entry.taskId && entry.receiptVersion !== undefined) pairs.push({ taskId: entry.taskId, version: entry.receiptVersion });
+			pairs.push(...(entry.receiptsDone ?? []));
+			for (const pair of pairs) {
+				const key = `${pair.taskId}@${pair.version}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+			done.push(pair);
+			}
+		}
+		return done;
+	}
+
+	/** Refill a merged boss block as ONE synthetic item that still carries every versioned marker pair it was made from. */
+	private refillBossBuffer(payload: string, carried: readonly QueuedFollowUp[]): void {
+		const receipts = this.receiptsDoneOf(carried);
+		const item: QueuedFollowUp = { text: payload, ...(receipts.length > 0 ? { receiptsDone: receipts } : {}) };
+		const outcome = this.host.followUpBatcher.enqueue("boss", item, { allowSteer: false });
+		// Extreme edge: this refill pushes the existing buffer to the steer threshold; the handed-out merged text is merely buffered again (threshold >= 2),
+		// so content, order and marker attribution still hold.
 		if (outcome.action === "steer") {
-			const again = this.host.followUpBatcher.enqueue("boss", { text: outcome.text });
+			const again = this.host.followUpBatcher.enqueue("boss", { ...item, text: outcome.text }, { allowSteer: false });
+			if (again.action === "steer") this.host.options.onWarning?.(`failed to backfill the boss receipt buffer; the receipt is lost: ${clipText(outcome.text, 80, "")}`);
+		}
+	}
+
+	private requeueBossPayload(payload: string, carried: readonly QueuedFollowUp[] = []): void {
+		const receipts = this.receiptsDoneOf(carried);
+		const item: QueuedFollowUp = { text: payload, ...(receipts.length > 0 ? { receiptsDone: receipts } : {}) };
+		const outcome = this.host.followUpBatcher.enqueue("boss", item);
+		// Extreme edge: this refill pushes the existing buffer exactly to the threshold, so `enqueue` hands the whole queue out. The queue is empty then,
+		// and pushing the handed-out merged text back as one item is merely buffered (threshold >= 2): content, order and attribution still hold.
+		if (outcome.action === "steer") {
+			const again = this.host.followUpBatcher.enqueue("boss", { ...item, text: outcome.text });
 			if (again.action === "steer") this.host.options.onWarning?.(`failed to backfill the boss receipt buffer; the receipt is lost: ${clipText(outcome.text, 80, "")}`);
 		}
 	}
@@ -392,10 +543,12 @@ export class DeliveryController {
 				return false;
 			}
 			const existing = this.host.steerBatcher.flush("boss");
-			const payload = existing ? `${existing.text}\n\n---\n\n${text}` : text;
+			const parts = existing ? [existing.text, text] : [text];
+			const payload = parts.join("\n\n---\n\n");
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
 			if (!this.deliverToBossWithCapacity(payload, "steer")) {
-				this.requeueBossPayload(stripCapacityFooter(payload));
+				// The injected block keeps the swapped-out items' attribution: refilling with the text alone left their markers unreachable forever.
+				this.requeueBossPayload(stripCapacityFooter(payload), [...(existing?.items ?? []), item]);
 				return false;
 			}
 			this.markReceiptsDoneFor([item]);
@@ -436,7 +589,7 @@ export class DeliveryController {
 		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
 		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
 		if (!this.deliverToBossWithCapacity(payload, "queue")) {
-			this.requeueBossPayload(stripCapacityFooter(payload));
+			this.requeueBossPayload(stripCapacityFooter(payload), [...(existingSteer?.items ?? []), ...(existingFollowUp?.items ?? []), item]);
 			return false;
 		}
 		// The boss queue/file is durable: this text really left this process, so the markers it carried are settled here exactly once.
@@ -482,9 +635,10 @@ export class DeliveryController {
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
 		if (!this.deliverToBossWithCapacity(flushed.text, "steer")) {
-			// Delivery failure refills the buffer item by item (never as one synthetic payload): the items keep their `taskId`/`receiptVersion`, so the real
-			// flush still settles the right markers and nothing is lost.
-			for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
+			// The whole batch refills as ONE synthetic item — the historical contract the extension suite pins (five buffered messages come back as a single
+			// merged follow-up, never five items that immediately re-trigger a steer). Attribution is kept by folding every item's task/version pair into
+			// `receiptsDone`, so the next real flush settles exactly those markers and the aggregate never clears a bare task id.
+			this.refillBossBuffer(stripCapacityFooter(flushed.text), flushed.items);
 			return false;
 		}
 		this.host.acknowledgePersistedBossBuffer(flushed.items);
@@ -626,6 +780,15 @@ export class DeliveryController {
 			: [...this.host.pending.keys()].filter(ownedByOwner);
 		if (activeTaskIds.length === 0) return { armed: false, skipped: true, tracking: [] };
 		const entry = this.host.waitBarriers.arm(owner, activeTaskIds);
+		// A re-arm over targets whose receipts are all already collected owes nothing more: release it here through the shared path instead of parking the
+		// batch until the one-hour timeout (the replay path cannot retire a target that is no longer listed).
+		if (entry && entry.remaining.size === 0 && entry.collected.length > 0) {
+			const released = this.host.waitBarriers.release(owner, "completed");
+			if (released?.text) {
+				this.deliverBarrierRelease({ owner, text: released.text, collected: released.collected }, released.collected[0]?.taskId ?? "");
+			}
+			return { armed: false, tracking: [] };
+		}
 		return { armed: Boolean(entry), tracking: entry?.targets ?? [] };
 	}
 
@@ -692,6 +855,20 @@ export class DeliveryController {
 						...(item.taskId ? { taskId: item.taskId } : {}),
 						...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
 					});
+				} else {
+					// The release already dropped the barrier, so a failed book write would lose the notice outright: re-enter it into the regular buffer so the
+					// next drain owns it again (and the orderly-stop parking below can persist it if the book stays unwritable).
+					this.host.followUpBatcher.enqueue(
+						owner,
+						{
+							kind: "receipt",
+							from: item.from ?? "?",
+							text: item.text,
+							...(item.taskId ? { taskId: item.taskId } : {}),
+							...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+						},
+						{ allowSteer: false },
+					);
 				}
 			}
 		}
@@ -825,8 +1002,8 @@ export class DeliveryController {
 		route: string,
 		text: string,
 		meta: ReceiptMeta = {},
-	): void {
-		this.routeReceipt(route, text, meta);
+	): ReceiptDelivery {
+		return this.routeReceipt(route, text, meta);
 	}
 
 	/**
@@ -937,11 +1114,18 @@ export class DeliveryController {
 				this.deliverSuperiorFollowUp(effectiveRoute, item);
 				return "delivered";
 			}
+			const settleInFlight = this.trackInFlight(effectiveRoute, [item]);
 			void this.host.pool
 				.insert(effectiveRoute, text, undefined, meta.urgent === true ? "steer" : "followUp")
 				.then(
-					() => this.markReceiptsDoneFor([item]),
-					() => this.noteUndelivered("receipt", effectiveRoute, meta.taskId),
+					() => {
+						settleInFlight();
+						this.markReceiptsDoneFor([item]);
+					},
+					() => {
+						settleInFlight();
+						this.noteUndelivered("receipt", effectiveRoute, meta.taskId);
+					},
 				);
 			return "delivered";
 		}

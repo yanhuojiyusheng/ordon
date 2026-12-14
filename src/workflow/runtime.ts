@@ -801,6 +801,8 @@ export class StewardRuntime {
 			this.options.onChange?.();
 		});
 		this.roster.replayHandovers();
+		// Member messages parked by an orderly stop (their handover write failed) are routed once through the normal path before any marker recovery.
+		this.delivery.recoverDeferredFollowUps();
 		this.scheduleTempCleanup();
 	}
 
@@ -857,6 +859,15 @@ export class StewardRuntime {
 		unregisterRuntimeInstance(this.instanceId);
 		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
+		// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
+		// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
+		// at the next startup.
+		try {
+			this.persistBossBuffer();
+		} catch {
+			this.delivery.persistLeftoverMemberBuffers();
+		}
+		this.delivery.persistLeftoverMemberBuffers();
 		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
 		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps.
 		this.delivery.preserveWaitBarriers();
@@ -2537,13 +2548,15 @@ export class StewardRuntime {
 			text: item.text,
 			kind: "receipt",
 			from: item.from,
-			taskId: item.taskId,
-			department: item.department,
+			...(item.taskId ? { taskId: item.taskId } : {}),
+			// The versioned marker must survive a queue switch / orderly stop: a version-less projection made the flush clear nothing and a restart double it.
+			...(item.receiptVersion === undefined ? {} : { receiptVersion: item.receiptVersion }),
+			...(item.department === undefined ? {} : { department: item.department }),
 			persistedId: randomUUID(),
 		}));
 	}
 
-	/** /** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
+	/** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
 	takeBossBuffer(): QueuedFollowUp[] {
 		this.delivery.cancelIdleCoalesce("boss");
 		const replayed = this.replayedBoss;

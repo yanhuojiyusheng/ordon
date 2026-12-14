@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -618,6 +618,177 @@ it("barrier receipt: a handover copy settles its marker only after the ack, so n
 			}
 		} finally {
 			if (rt2) rt2.stop();
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑦ re-arm over an all-collected target set must release, not park until the timeout
+it("barrier re-arm: a target set whose receipts were all collected releases the batch immediately", () => {
+	const f = harness("rearm-all-held");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-rah-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-rah-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-rah-1");
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const delivered = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt("boss", "A is done", { taskId: a, receiptVersion: 1 });
+			expect(delivered, "the receipt is collected into the barrier").toBe("delivered");
+			expect(barriers(rt).get("boss")?.collected.length).toBe(1);
+			expect(f.bossMsgs.length, "a still-open target keeps the batch parked").toBe(0);
+			(
+				rt as unknown as { pending: Map<string, Record<string, unknown>> }
+			).pending.set(a, { taskId: a, target: "w1", assigner: "boss" });
+			const armed = (
+				rt as unknown as { delivery: { armWaitBarrier(owner: string, request: Record<string, unknown>): { armed: boolean } } }
+			).delivery.armWaitBarrier("boss", { tasks: [a], mode: "all" });
+			(
+				rt as unknown as { pending: Map<string, Record<string, unknown>> }
+			).pending.delete(a);
+			expect(armed.armed, "nothing is left to await, so no barrier stays armed").toBe(false);
+			expect(f.bossMsgs.length, `the all-held re-arm must flush immediately: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+			expect(f.bossMsgs[0]).toContain("A is done");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑧ an in-flight manager insert blocks a same-version replay
+it("member receipt: a same-version replay cannot queue a second copy while the first insert is in flight", async () => {
+	const f = harness("in-flight");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-if-a", target: "w1", assigner: "m1" }).taskId;
+		const rt = f.make("sess-if-1");
+		try {
+			let release: (() => void) | undefined;
+			rt.pool.insert = (name: string, text: string) => {
+				f.inserts.push({ name, text });
+				return new Promise<string>((resolve) => {
+					release = () => resolve("");
+				});
+			};
+			markPending(rt, a, 1);
+			const delivery = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery;
+			delivery.deliverReceipt("m1", "A is done", { taskId: a, receiptVersion: 1 });
+			expect(f.inserts.length, "the first copy is inserting").toBe(1);
+			delivery.deliverReceipt("m1", "A is done", { taskId: a, receiptVersion: 1 });
+			expect(f.inserts.length, `the in-flight copy must block the second insert: ${JSON.stringify(f.inserts)}`).toBe(1);
+			expect(pendingMarker(f.paths, a), "the in-flight copy still owes the marker").toBe(true);
+			release?.();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(pendingMarker(f.paths, a), "the settled insert clears the marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑨ a failed steer flush refills one aggregate that keeps every version pair
+it("steer flush: a failed delivery refills one aggregate item and still settles every marker it carried", () => {
+	const f = harness("steer-refill");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-sr-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-sr-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-sr-1");
+		try {
+			const options = rt as unknown as { options: { deliverToBoss?: (text: string, mode?: string) => boolean }; followUpBatcher: { items(owner: string): readonly Record<string, unknown>[] } };
+			const ledger = readTaskLedger(f.paths);
+			for (const [id, version] of [
+				[a, 1],
+				[b, 2],
+			] as const) {
+				const rec = ledger.get(id);
+				if (rec) {
+					rec.deliverableVersion = version;
+					rec.deliverableReceiptPending = true;
+				}
+			}
+			writeTaskLedger(f.paths, ledger);
+			(rt as unknown as { tasks: { reloadAssignedTasks(force?: boolean): void } }).tasks.reloadAssignedTasks(true);
+			rt.setBossState("running");
+			steerBatchOf(rt).enqueue("boss", { text: "A is done", taskId: a, receiptVersion: 1 });
+			steerBatchOf(rt).enqueue("boss", { text: "B is done", taskId: b, receiptVersion: 2 });
+			const realSink = options.options.deliverToBoss;
+			options.options.deliverToBoss = () => false;
+			expect(rt.flushSteers("boss"), "the steer cannot reach the boss").toBe(false);
+
+			expect(followUpCount(rt, "boss"), "the whole batch refills as one item").toBe(1);
+			const parked = options.followUpBatcher.items("boss")[0] as { receiptsDone?: { taskId: string; version: number }[] };
+			expect(parked.receiptsDone?.length, `both pairs travel with the aggregate: ${JSON.stringify(parked)}`).toBe(2);
+			expect(pendingMarker(f.paths, a), "nothing was routed").toBe(true);
+			options.options.deliverToBoss = realSink;
+			rt.setBossState("idle");
+			expect(rt.flushFollowUps("boss"), "the aggregate delivers once the boss is reachable").toBe(true);
+			expect(f.bossMsgs.length).toBe(1);
+			expect(pendingMarker(f.paths, a), "the aggregate settles A's marker").toBeUndefined();
+			expect(pendingMarker(f.paths, b), "the aggregate settles B's marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑩ a drained boss barrier keeps its receipt version
+it("boss barrier drain: the projection that leaves for the durable buffer keeps the receipt version", async () => {
+	const f = harness("drain-version");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-dv-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-dv-b", target: "w2", assigner: "boss" }).taskId;
+		const rt = f.make("sess-dv-1");
+		try {
+			barriers(rt).arm("boss", [a, b]);
+			const delivered = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt("boss", "A is done", { taskId: a, receiptVersion: 1 });
+			expect(delivered).toBe("delivered");
+			const taken = (rt as unknown as { takeBossBuffer(): { taskId?: string; receiptVersion?: number }[] }).takeBossBuffer();
+			expect(taken.length, "the barrier copy is drained").toBe(1);
+			expect(taken[0]?.taskId).toBe(a);
+			expect(taken[0]?.receiptVersion, "a version-less projection made the marker unclearable").toBe(1);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- ⑪ an orderly stop parks a receipt whose handover write failed
+it("orderly stop: a member receipt whose handover write failed is parked durably and routed once after restart", async () => {
+	const f = harness("stop-write-fail");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-swf-a", target: "w1", assigner: "m1" }).taskId;
+		const rt = f.make("sess-swf-1");
+		const deferredFile = join(f.paths.root, "deferred-followups.json");
+		try {
+			markPending(rt, a, 1);
+			markRunning(rt, "m1");
+			(rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta: Record<string, unknown>): unknown } }).delivery.deliverReceipt("m1", "A is done", { taskId: a, receiptVersion: 1 });
+			expect(followUpCount(rt, "m1"), "the notice waits in the buffer").toBe(1);
+			// Break the handover book: a directory where the file must be makes every write fail.
+			mkdirSync(handoverFile(f.paths), { recursive: true });
+			rt.stop();
+			expect(existsSync(deferredFile), "the failed write is parked instead of cleared by stop").toBe(true);
+			expect(pendingMarker(f.paths, a), "parking is not routing").toBe(true);
+			rmSync(handoverFile(f.paths), { recursive: true, force: true });
+			const rt2 = f.make("sess-swf-2");
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(f.inserts.length, `the parked notice routes once: ${JSON.stringify(f.inserts)}`).toBe(1);
+				expect(f.inserts[0]!.name).toBe("m1");
+				expect(pendingMarker(f.paths, a), "the routed copy settles the marker").toBeUndefined();
+				expect(existsSync(deferredFile), "the deferred file is consumed").toBe(false);
+			} finally {
+				rt2.stop();
+			}
+		} finally {
 			rt.stop();
 		}
 	} finally {
