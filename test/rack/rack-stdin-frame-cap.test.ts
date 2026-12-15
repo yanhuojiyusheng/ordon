@@ -16,6 +16,8 @@ type RackChild = {
 	pid?: number;
 	exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 	write(text: string): void;
+	writeAndDrain(text: string): Promise<void>;
+	stopReadingStdout(): void;
 	close(): void;
 };
 
@@ -63,6 +65,30 @@ function spawnRack(tag: string, options: { readStdout?: boolean } = {}): { child
 		write: (text) => {
 			if (child.stdinEnded) return;
 			proc.stdin.write(text);
+		},
+		writeAndDrain: (text) =>
+			new Promise<void>((resolve) => {
+				if (child.stdinEnded || proc.stdin.destroyed || proc.stdin.writableEnded) {
+					resolve();
+					return;
+				}
+				if (proc.stdin.write(text)) {
+					resolve();
+					return;
+				}
+				const done = (): void => {
+					proc.stdin.off("drain", done);
+					proc.stdin.off("error", done);
+					proc.stdin.off("close", done);
+					resolve();
+				};
+				proc.stdin.once("drain", done);
+				proc.stdin.once("error", done);
+				proc.stdin.once("close", done);
+			}),
+		stopReadingStdout: () => {
+			proc.stdout.removeAllListeners("data");
+			proc.stdout.pause();
 		},
 		close: () => {
 			if (!proc.killed && proc.exitCode === null) proc.kill("SIGKILL");
@@ -184,13 +210,28 @@ it("rack stdin cap: an oversized single frame that does carry its newline is ref
 });
 
 it("rack stdin cap: an overflow with an output pipe nobody reads still exits at the deadline", { timeout: 60_000 }, async () => {
-	const { child, close } = spawnRack("unread-stdout", { readStdout: false });
+	const { child, close } = spawnRack("unread-stdout");
 	try {
-		// Fill the output pipe first: from here on every write, including the fatal frame, queues behind unread bytes, so a
-		// flush-before-close sequence that is not itself bounded would wait forever. Give the freshly spawned Node process enough
-		// time to finish module startup and actually fill the 64 KiB stdout pipe before sending the overflow flood.
-		for (let i = 0; i < 2000; i += 1) child.write(`${JSON.stringify({ id: `f${i}`, type: "hello" })}\n`);
-		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		// Prove the child process finished booting before plugging stdout; a blind sleep races module startup under heavy CI/parallel load.
+		child.write(`${JSON.stringify({ id: "boot", type: "hello" })}\n`);
+		expect(
+			await untilFrame(child, (frames) => frames.some((f) => (f as { id?: string }).id === "boot")),
+			"child rack must finish startup before filling the unread stdout pipe",
+		).toBe(true);
+
+		// Stop draining stdout completely, then send >1 MiB of hello replies (far exceeding the 64 KiB Linux pipe + Node stream buffers)
+		// and wait for stdin backpressure to drain so the child has definitely processed enough hellos to wedge `process.stdout`.
+		child.stopReadingStdout();
+		const idPad = "0".repeat(200);
+		for (let batch = 0; batch < 40; batch += 1) {
+			let payload = "";
+			for (let i = 0; i < 100; i += 1) {
+				payload += `${JSON.stringify({ id: `f-${batch}-${i}-${idPad}`, type: "hello" })}\n`;
+			}
+			await child.writeAndDrain(payload);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 200));
+
 		const started = Date.now();
 		for (let sent = 0; sent < 8 * 1024 * 1024; sent += CHUNK) child.write("x".repeat(CHUNK));
 		const exited = await Promise.race([child.exit, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 20_000))]);

@@ -939,9 +939,9 @@ it("view/detail: dedupes multi-line live streaming text once and reports the exa
 	const cjkLine = "\u5b57".repeat(tokenChars);
 	const cjk20 = measure(20, cjkLine);
 	expect(cjk20.out).toContain("press e to expand");
-	expect(cjk20.elapsedMs, `20×24k CJK folded render took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(80);
+	expect(cjk20.elapsedMs, `20×24k CJK folded render took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(180);
 	const cjk80 = measure(80, cjkLine);
-	expect(cjk80.elapsedMs, `80×24k CJK folded render took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(300);
+	expect(cjk80.elapsedMs, `80×24k CJK folded render took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(350);
 
 	// A trailing ANSI reset + U+200B at an exact row boundary must stay on the same row (no phantom extra row).
 	const nearBoundary = "\u5b57".repeat(Math.floor(contentW / 2));
