@@ -658,7 +658,10 @@ export class TaskController {
 		for (const entry of this.host.waitBarriers.settle(ids, options.kind)) {
 			barrierOwners.add(entry.owner);
 			if (options.skipBarrierOwners?.has(entry.owner)) continue;
-			this.releaseBarrierEntry(entry, items[0]!.taskId);
+			// Use the task id this barrier itself just collected: a batch can carry ends from different assigners, so
+			// items[0] may belong to another barrier/owner and would mislabel the receipt metadata and handover entry.
+			const taskId = entry.collected.at(-1)?.taskId ?? items[0]!.taskId;
+			this.releaseBarrierEntry(entry, taskId);
 			wokenOwners.add(entry.owner);
 		}
 		if (this.host.isPaused) return;

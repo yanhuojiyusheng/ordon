@@ -1583,6 +1583,36 @@ it("settle()'s synthetic closeout notice records its own routine urgency", () =>
 	}
 });
 
+it("quiesce batch: each released barrier routes its own task id, not the first ended task's id", () => {
+	// Red/green: `notifyWaitersTaskEnded` passed `items[0]!.taskId` to every barrier released by one quiesce batch. When boss's task and a
+	// manager's task were stopped together, the manager's barrier receipt carried the boss task id into the follow-up/handover metadata.
+	const f = harness("quiesce-multi-assigner");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-qm-a", target: "w1", assigner: "boss" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-qm-b", target: "w2", assigner: "m1" }).taskId;
+		const rt = f.make("sess-qm-1");
+		try {
+			markRunning(rt, "m1");
+			barriers(rt).arm("m1", [b]);
+			const internals = rt as unknown as {
+				pending: Map<string, { taskId: string; target: string; assigner: string; cancellation: AbortController }>;
+				tasks: { quiesceTasks(taskIds: ReadonlySet<string>): number };
+			};
+			internals.pending.set(a, { taskId: a, target: "w1", assigner: "boss", cancellation: new AbortController() });
+			internals.pending.set(b, { taskId: b, target: "w2", assigner: "m1", cancellation: new AbortController() });
+			expect(internals.tasks.quiesceTasks(new Set([a, b])), "both pending tasks were quiesced").toBe(2);
+			const items = batchOf(rt, "m1", "queue");
+			expect(items.length, `the released barrier must deliver one aggregate: ${JSON.stringify(items)}`).toBe(1);
+			expect(items[0]!.taskId, "the barrier receipt must carry its own task id").toBe(b);
+			expect(items[0]!.taskId, "items[0]'s boss task id must not label the manager's barrier").not.toBe(a);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 type AnnounceInternals = {
 	announceToBoss(text: string, urgent: boolean, opts?: Record<string, unknown>): boolean;
 };
