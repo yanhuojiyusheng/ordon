@@ -34,6 +34,7 @@ import {
 	type QueuedFollowUp,
 } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
+import { profileStorageOf, recordMemberTaskCompletion } from "./member-profile.js";
 import { formatDuration } from "./metrics.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
@@ -2036,6 +2037,9 @@ export class DeliveryController {
 				reportPath?: string;
 				deliverableVersion?: number;
 				deliverablePath?: string;
+				reworkCount: number;
+				briefFiles?: string[];
+				touchedFiles?: string[];
 				plan?: TaskPlanSnapshot;
 				createdAt: number;
 			} | undefined;
@@ -2312,6 +2316,9 @@ export class DeliveryController {
 						reportPath: rec.reportPath,
 						deliverableVersion: rec.deliverableVersion,
 						deliverablePath: rec.deliverablePath,
+						reworkCount: rec.reworkCount ?? 0,
+						...(rec.brief?.files?.length ? { briefFiles: rec.brief.files } : {}),
+						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
 						...(rec.plan ? { plan: rec.plan } : {}),
 						createdAt: rec.createdAt,
 					};
@@ -2380,6 +2387,7 @@ export class DeliveryController {
 							assignerLabel: closedExplorerSnapshot.assignerLabel,
 							target: sender.name,
 							targetLabel: from,
+							targetGeneration: senderGen,
 							department: sender.department ?? closedExplorerSnapshot.assignerDepartment ?? "",
 							...(closedExplorerSnapshot.title ? { title: closedExplorerSnapshot.title } : {}),
 							...(closedExplorerSnapshot.parentTaskId ? { parentTaskId: closedExplorerSnapshot.parentTaskId } : {}),
@@ -2398,11 +2406,28 @@ export class DeliveryController {
 							...(closedExplorerSnapshot.deliverablePath
 								? { deliverablePath: closedExplorerSnapshot.deliverablePath }
 								: {}),
+							reworkCount: closedExplorerSnapshot.reworkCount,
+							...(closedExplorerSnapshot.touchedFiles?.length ? { touchedFiles: closedExplorerSnapshot.touchedFiles } : {}),
 							...(closedExplorerSnapshot.plan ? { plan: closedExplorerSnapshot.plan } : {}),
 							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
 						});
 					} catch {
 						// Best-effort history append.
+					}
+					try {
+						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
+							taskId: doneTaskId,
+							target: sender.name,
+							generation: senderGen,
+							title: closedExplorerSnapshot.title,
+							text: closedExplorerSnapshot.text,
+							finishedAt: now,
+							reworkCount: closedExplorerSnapshot.reworkCount,
+							touchedFiles: closedExplorerSnapshot.touchedFiles,
+							fallbackPaths: closedExplorerSnapshot.briefFiles,
+						});
+					} catch {
+						// Best-effort profile update.
 					}
 				},
 			});

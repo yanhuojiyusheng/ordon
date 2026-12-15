@@ -8,7 +8,7 @@ import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from ".
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
 import { writeTextAtomic } from "../team/team.js";
-import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
+import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, isDescendantDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
 	extractTaskGoal,
@@ -25,6 +25,17 @@ import {
 import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
+import {
+	aggregateDepartmentModules,
+	formatMemberProfilesView,
+	PROFILE_DIRECT_CHAIN_PREFIX,
+	PROFILE_NOT_FOUND_PREFIX,
+	profileStorageOf,
+	readMemberProfiles,
+	recordMemberTaskCompletion,
+	resetMemberProfiles,
+	type ProfileSubject,
+} from "./member-profile.js";
 import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
 import { appendTaskHistory, readTaskHistoryAll } from "./task-history.js";
 import { clipText, formatNumberedNotes, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
@@ -2093,8 +2104,155 @@ export class TaskController {
 		}
 	}
 
-	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" } = {}): string {
+	private liveAvailabilityOf(memberName: string): string {
+		const live = this.host.tracker.get(memberName);
+		if (!live) return "idle";
+		if (live.state === "running") return "busy";
+		if (live.state === "waiting") return "waiting";
+		if (live.state === "stuck") return "stuck";
+		if (live.state === "dead") return "dead";
+		return "idle";
+	}
+
+	/**
+	 * Render objective per-member profiles (familiar modules, completions, first-pass acceptance, rework counts, recent work).
+	 * - `includeAll: false` (default, Boss `get_task`): enforces direct-chain boundaries (direct reports + level-1 managers +
+	 *   vacant-dept staff) and attaches aggregated `dept modules` onto sitting managers without exposing subordinate names.
+	 * - `includeAll: true` (human CLI `/steward profile`): shows every on-duty member across all departments.
+	 */
+	getMemberProfilesText(
+		options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
+	): string {
 		this.host.reload();
+		const team = this.host.team;
+		const storage = profileStorageOf(this.host.paths);
+		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths);
+		const includeAll = options.includeAll === true;
+		const lang = options.lang ?? "en";
+
+		const visibleNames = new Set<string>();
+		if (includeAll) {
+			for (const m of Object.values(team.members)) {
+				if (m.role !== "boss") visibleNames.add(m.name);
+			}
+		} else {
+			for (const m of Object.values(team.members)) {
+				if (m.role === "boss") continue;
+				if (!checkBossDirectCommandGate(team, m.name, "create_task")) {
+					visibleNames.add(m.name);
+				}
+			}
+		}
+
+		const toSubject = (member: Member): ProfileSubject => {
+			let deptModules: ProfileSubject["deptModules"];
+			if (member.role === "manager" && member.department) {
+				const dept = member.department;
+				const subtreeMembers = Object.values(team.members)
+					.filter(
+						(m) =>
+							m.role !== "boss" &&
+							(m.department === dept || (Boolean(m.department) && isDescendantDepartment(team, m.department, dept))),
+					)
+					.map((m) => ({ name: m.name, generation: m.generation ?? 1 }));
+				const agg = aggregateDepartmentModules(store, subtreeMembers);
+				if (Object.keys(agg).length > 0) deptModules = agg;
+			}
+			return {
+				name: member.name,
+				codename: member.codename,
+				role: member.role,
+				...(member.department ? { department: member.department } : {}),
+				generation: member.generation ?? 1,
+				...(member.temporary ? { temporary: true } : {}),
+				liveStatus: this.liveAvailabilityOf(member.name),
+				...(deptModules ? { deptModules } : {}),
+			};
+		};
+
+		const memberQuery = options.member?.trim();
+		if (memberQuery) {
+			const target = locate(team, memberQuery);
+			if (!target || target.role === "boss") {
+				return `${PROFILE_NOT_FOUND_PREFIX}${memberQuery}`;
+			}
+			if (!includeAll && !visibleNames.has(target.name)) {
+				const dept = target.department ? departmentBy(team, target.department) : undefined;
+				const mgr = dept?.manager ? team.members[dept.manager] : undefined;
+				const mgrLabel = mgr ? `${mgr.codename}(${mgr.name})` : "their department manager";
+				return `${PROFILE_DIRECT_CHAIN_PREFIX}${target.codename}(${target.name}) sits inside department "${target.department}" under sitting manager ${mgrLabel}. Inspect the manager's profile (their dept modules summarizes department familiarity) or delegate through them.`;
+			}
+			return formatMemberProfilesView([toSubject(target)], store, {
+				moduleFilter: options.module,
+				detailed: true,
+				lang,
+			});
+		}
+
+		const subjects = Object.values(team.members)
+			.filter((m) => m.role !== "boss" && visibleNames.has(m.name))
+			.sort((a, b) => {
+				// Managers first, then by department and name for deterministic scanning.
+				const roleRank = (r: Role) => (r === "manager" ? 0 : r === "worker" ? 1 : r === "reviewer" ? 2 : 3);
+				return (
+					roleRank(a.role) - roleRank(b.role) ||
+					(a.department ?? "").localeCompare(b.department ?? "") ||
+					a.name.localeCompare(b.name)
+				);
+			})
+			.map(toSubject);
+
+		return formatMemberProfilesView(subjects, store, {
+			moduleFilter: options.module,
+			detailed: false,
+			lang,
+		});
+	}
+
+	/** Reset/clear stored objective profiles (human CLI only; never touches `task-history.jsonl` or cost metrics). */
+	resetMemberProfiles(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string } {
+		this.host.reload();
+		const clean = target.trim();
+		if (!clean) {
+			return { ok: false, target: "", clearedCount: 0, message: "Specify a member name/codename or \"all\"." };
+		}
+		const storage = profileStorageOf(this.host.paths);
+		if (clean.toLowerCase() === "all") {
+			const { clearedCount } = resetMemberProfiles(storage, "all");
+			return {
+				ok: true,
+				target: "all",
+				clearedCount,
+				message: `Cleared ${clearedCount} member profile(s) (task-history.jsonl and cost metrics preserved).`,
+			};
+		}
+		const matched = locate(this.host.team, clean);
+		const resolvedName = matched && matched.role !== "boss" ? matched.name : clean;
+		const { clearedCount } = resetMemberProfiles(storage, resolvedName);
+		return {
+			ok: true,
+			target: resolvedName,
+			clearedCount,
+			message:
+				clearedCount > 0
+					? `Cleared profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} (task-history.jsonl preserved).`
+					: `Profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} is now empty (0 prior entries cleared).`,
+		};
+	}
+
+	getTaskText(
+		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
+	): string {
+		this.host.reload();
+		const cleanId = options.taskId?.trim();
+		if (!cleanId && (options.section === "profiles" || options.member?.trim() || options.module?.trim())) {
+			return this.getMemberProfilesText({
+				member: options.member,
+				module: options.module,
+				lang: "en",
+				includeAll: false,
+			});
+		}
 		// Unreadable ≠ empty ledger: answer with a recognizable read error first, instead of "task not found" over an empty/stale in-memory snapshot.
 		const ledgerFault = this.host.taskStore.readFault;
 		if (ledgerFault) {
@@ -2110,7 +2268,6 @@ export class TaskController {
 			const cur = counts.current ? ` · ${counts.current}` : "";
 			return ` [plan ${counts.done}/${counts.total}${cur}]`;
 		};
-		const cleanId = options.taskId?.trim();
 		if (cleanId) {
 			if (cleanId.toLowerCase() === "goal") {
 				const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
@@ -3274,6 +3431,13 @@ export class TaskController {
 					existsSync(finalRec.deliverablePath)
 						? finalRec.deliverablePath
 						: fallbackCloseReportPath;
+				const targetGeneration = finalRec.generation ?? this.host.team.members[target]?.generation ?? 1;
+				const reworkCount = finalRec.reworkCount ?? 0;
+				const completedTouchedFiles = finalRec.deliverableTouchedFiles?.length ? finalRec.deliverableTouchedFiles : undefined;
+				const profileFallbackPaths = [
+					...(finalRec.brief?.writeScope ?? []),
+					...(finalRec.brief?.files ?? []),
+				];
 				appendTaskHistory(this.host.paths, {
 					version: 1,
 					taskId: cleanId,
@@ -3281,6 +3445,7 @@ export class TaskController {
 					assignerLabel,
 					target,
 					targetLabel: codename,
+					...(target !== "boss" ? { targetGeneration } : {}),
 					department: this.host.team.members[target]?.department ?? finalRec.assignerDepartment ?? "",
 					...(finalRec.title ? { title: finalRec.title } : {}),
 					...(finalRec.parentTaskId ? { parentTaskId: finalRec.parentTaskId } : {}),
@@ -3296,12 +3461,31 @@ export class TaskController {
 					...(settledReportPath ? { reportPath: settledReportPath } : {}),
 					...(finalRec.deliverableVersion !== undefined ? { deliverableVersion: finalRec.deliverableVersion } : {}),
 					...(finalRec.deliverablePath ? { deliverablePath: finalRec.deliverablePath } : {}),
+					reworkCount,
+					...(completedTouchedFiles ? { touchedFiles: completedTouchedFiles } : {}),
 					...(finalRec.plan ? { plan: finalRec.plan } : {}),
 					...(summaryText ? { summary: summaryText } : {}),
 				}, {
 					// Warnings must be forwarded to the UI through the host: console.warn inside the process only reaches the rack's stderr tail and is invisible to the user.
 					onUnpersisted: (message) => this.host.onWarning(message),
 				});
+				if (outcome === "done" && target !== "boss") {
+					try {
+						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
+							taskId: cleanId,
+							target,
+							generation: targetGeneration,
+							title: finalRec.title,
+							text: finalRec.text ?? pendingJob?.text ?? "",
+							finishedAt,
+							reworkCount,
+							touchedFiles: completedTouchedFiles,
+							fallbackPaths: profileFallbackPaths.length > 0 ? profileFallbackPaths : undefined,
+						});
+					} catch {
+						// Best-effort profile update must not block closeout.
+					}
+				}
 			} catch {
 				// A failed task-history persist does not block finish.
 			}
@@ -5550,6 +5734,9 @@ export class TaskController {
 								: reportPath !== closed.deliverablePath
 									? reportPath
 									: fallbackReportPath;
+						const closedGen = closed.generation ?? this.host.team.members[target]?.generation ?? 1;
+						const closedReworkCount = closed.reworkCount ?? 0;
+						const closedTouched = closed.deliverableTouchedFiles?.length ? closed.deliverableTouchedFiles : undefined;
 						try {
 							appendTaskHistory(this.host.paths, {
 								version: 1,
@@ -5558,6 +5745,7 @@ export class TaskController {
 								assignerLabel: closed.assignerLabel,
 								target,
 								targetLabel: this.host.codenameOf(target),
+								targetGeneration: closedGen,
 								department: this.host.team.members[target]?.department ?? closed.assignerDepartment ?? "",
 								...(closed.title ? { title: closed.title } : {}),
 								...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
@@ -5572,11 +5760,28 @@ export class TaskController {
 								reportPath: closedReportPath,
 								...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
 								...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
+								reworkCount: closedReworkCount,
+								...(closedTouched ? { touchedFiles: closedTouched } : {}),
 								...(closed.plan ? { plan: closed.plan } : {}),
 								summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closedReportPath)),
 							});
 						} catch {
 							// Best-effort history append.
+						}
+						try {
+							recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
+								taskId,
+								target,
+								generation: closedGen,
+								title: closed.title,
+								text: closed.text,
+								finishedAt,
+								reworkCount: closedReworkCount,
+								touchedFiles: closedTouched,
+								fallbackPaths: closed.brief?.files,
+							});
+						} catch {
+							// Best-effort profile update.
 						}
 					}
 				},
@@ -5866,6 +6071,9 @@ export class TaskController {
 					// A failed metrics write does not block receipt delivery.
 				}
 				if (res.autoClosed) {
+					const autoClosedGen = res.record.generation ?? this.host.team.members[target]?.generation ?? 1;
+					const autoClosedReworks = res.record.reworkCount ?? 0;
+					const autoClosedTouched = res.record.deliverableTouchedFiles?.length ? res.record.deliverableTouchedFiles : undefined;
 					try {
 						appendTaskHistory(this.host.paths, {
 							version: 1,
@@ -5874,6 +6082,7 @@ export class TaskController {
 							assignerLabel: res.record.assignerLabel,
 							target,
 							targetLabel: this.host.codenameOf(target),
+							targetGeneration: autoClosedGen,
 							department: this.host.team.members[target]?.department ?? res.record.assignerDepartment ?? "",
 							...(res.record.title ? { title: res.record.title } : {}),
 							...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
@@ -5891,6 +6100,8 @@ export class TaskController {
 									: fallbackRoundReportPath,
 							...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
 							...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
+							reworkCount: autoClosedReworks,
+							...(autoClosedTouched ? { touchedFiles: autoClosedTouched } : {}),
 							...(res.record.plan ? { plan: res.record.plan } : {}),
 							summary: summarizeReceipt(
 								res.text,
@@ -5905,6 +6116,21 @@ export class TaskController {
 						});
 					} catch {
 						// Best-effort history append.
+					}
+					try {
+						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
+							taskId,
+							target,
+							generation: autoClosedGen,
+							title: res.record.title,
+							text: res.record.text,
+							finishedAt,
+							reworkCount: autoClosedReworks,
+							touchedFiles: autoClosedTouched,
+							fallbackPaths: res.record.brief?.files,
+						});
+					} catch {
+						// Best-effort profile update.
 					}
 				}
 			},

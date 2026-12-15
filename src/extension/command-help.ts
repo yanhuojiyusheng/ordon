@@ -369,6 +369,33 @@ const HELP_ENTRIES = {
 			),
 		],
 	},
+	profile: {
+		group: "insights",
+		summary: h("View or reset objective per-member capability and completion profiles", "查看或重置成员客观履历（熟悉模块、完成与返工记录）"),
+		usage: [
+			h("/steward profile                        list all on-duty members' objective profiles", "/steward profile                        查看全队在岗成员客观履历"),
+			h("/steward profile <member>               show detailed profile of one member (name or codename)", "/steward profile <成员>                 查看单名成员详细履历（支持 name 或代号）"),
+			h("/steward profile --module <mod>         filter members/departments familiar with a module (alias -m)", "/steward profile --module <模块>        按熟悉模块筛选成员或部门（别名 -m）"),
+			h("/steward profile reset <member|all>     clear one member's or all members' profiles (alias clear)", "/steward profile reset <成员|all>       清除单人或全队履历（别名 clear，保留历史账本）"),
+		],
+		details: [
+			h(
+				"Records only verifiable facts: familiar modules derived from real touched/reviewed paths, completed task counts, first-pass acceptance counts, rework counts, and recent completed work (no subjective scoring).",
+				"仅记录可核验的客观事实：基于真实修改/审查路径归并的熟悉模块、已完成任务数、首次验收通过数、返工次数与最近完成工作（不做主观打分）。",
+			),
+			h(
+				"Models have read-only access via `get_task({ section: \"profiles\" })`; resetting or clearing profiles is restricted to this CLI command and preserves `task-history.jsonl` and cost metrics.",
+				"模型侧仅可通过 `get_task({ section: \"profiles\" })` 只读查看；清除/重置仅限用户在此 CLI 执行，且不会删除 `task-history.jsonl` 或成本账单。",
+			),
+		],
+		examples: [
+			h("/steward profile", "/steward profile"),
+			h("/steward profile bai", "/steward profile bai"),
+			h("/steward profile --module workflow", "/steward profile --module workflow"),
+			h("/steward profile reset bai", "/steward profile reset bai"),
+			h("/steward profile reset all", "/steward profile reset all"),
+		],
+	},
 	cost: {
 		group: "insights",
 		summary: h("Open the cost & team-efficiency window or print a plain-text report", "打开成本与效能分析窗口或输出纯文本报表"),

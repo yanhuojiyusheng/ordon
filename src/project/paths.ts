@@ -106,6 +106,8 @@ export interface StewardPaths {
 	metrics: string;
 	/** Ledger of closed/stopped task history (JSONL, kept across restarts) */
 	taskHistory: string;
+	/** Objective per-member capability & completion profiles (JSON, resettable independently of task-history.jsonl) */
+	memberProfiles: string;
 	/** `/steward view` collaboration message timeline (JSONL, kept across restarts) */
 	timeline: string;
 	/** Turn-level token trace log (JSONL, one line per model round trip) */
@@ -338,6 +340,7 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 		logs: join(base, "logs"),
 		metrics: join(base, "logs", "metrics.jsonl"),
 		taskHistory: join(base, "logs", "task-history.jsonl"),
+		memberProfiles: join(base, "member-profiles.json"),
 		timeline: join(base, "logs", "timeline.jsonl"),
 		tokenTrace: join(base, "logs", "token-trace.jsonl"),
 		approval: join(base, "approval.json"),

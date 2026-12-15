@@ -31,6 +31,7 @@ export interface TaskHistoryRecord {
 	assignerLabel: string;
 	target: string;
 	targetLabel: string;
+	targetGeneration?: number;
 	department: string;
 	title?: string;
 	parentTaskId?: string;
@@ -46,6 +47,8 @@ export interface TaskHistoryRecord {
 	reportPath?: string;
 	deliverableVersion?: number;
 	deliverablePath?: string;
+	reworkCount?: number;
+	touchedFiles?: string[];
 	plan?: TaskPlanSnapshot;
 	summary?: string;
 }
@@ -188,6 +191,9 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			assignerLabel: typeof raw.assignerLabel === "string" && raw.assignerLabel ? raw.assignerLabel : raw.assigner,
 			target: raw.target,
 			targetLabel: typeof raw.targetLabel === "string" && raw.targetLabel ? raw.targetLabel : raw.target,
+			...(typeof raw.targetGeneration === "number" && Number.isFinite(raw.targetGeneration) && raw.targetGeneration >= 1
+				? { targetGeneration: Math.floor(raw.targetGeneration) }
+				: {}),
 			department: typeof raw.department === "string" ? raw.department : "",
 			...(normalizeTaskTitle(raw.title) ? { title: normalizeTaskTitle(raw.title) } : {}),
 			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
@@ -213,6 +219,18 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				? { deliverableVersion: Math.floor(raw.deliverableVersion) }
 				: {}),
 			...(typeof raw.deliverablePath === "string" && raw.deliverablePath ? { deliverablePath: raw.deliverablePath } : {}),
+			...(typeof raw.reworkCount === "number" && Number.isFinite(raw.reworkCount) && raw.reworkCount >= 0
+				? { reworkCount: Math.floor(raw.reworkCount) }
+				: {}),
+			...(Array.isArray(raw.touchedFiles)
+				? (() => {
+						const cleaned = raw.touchedFiles
+							.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+							.map((item) => item.trim())
+							.slice(0, 32);
+						return cleaned.length > 0 ? { touchedFiles: cleaned } : {};
+					})()
+				: {}),
 			...(normalizeStoredPlan(raw.plan) ? { plan: normalizeStoredPlan(raw.plan) } : {}),
 			...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
 		};
@@ -289,6 +307,14 @@ export function appendTaskHistory(
 				revision: rawNormPlan.revision,
 			}
 		: undefined;
+	const touchedFiles = Array.isArray(record.touchedFiles)
+		? [...new Set(
+				record.touchedFiles
+					.filter((item): item is string => typeof item === "string")
+					.map((item) => redactCommandSecrets(item).trim().replace(/\\/g, "/"))
+					.filter(Boolean),
+			)].slice(0, 32)
+		: undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
 		taskId: record.taskId,
@@ -296,6 +322,9 @@ export function appendTaskHistory(
 		assignerLabel: record.assignerLabel || record.assigner,
 		target: record.target,
 		targetLabel: record.targetLabel || record.target,
+		...(typeof record.targetGeneration === "number" && Number.isFinite(record.targetGeneration) && record.targetGeneration >= 1
+			? { targetGeneration: Math.floor(record.targetGeneration) }
+			: {}),
 		department: record.department,
 		...(normTitle ? { title: normTitle } : {}),
 		...(parentTaskId ? { parentTaskId } : {}),
@@ -313,6 +342,10 @@ export function appendTaskHistory(
 			? { deliverableVersion: Math.floor(record.deliverableVersion) }
 			: {}),
 		...(record.deliverablePath ? { deliverablePath: record.deliverablePath } : {}),
+		...(typeof record.reworkCount === "number" && Number.isFinite(record.reworkCount) && record.reworkCount >= 0
+			? { reworkCount: Math.floor(record.reworkCount) }
+			: {}),
+		...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
 		...(normPlan ? { plan: normPlan } : {}),
 		...(summary ? { summary } : {}),
 	};

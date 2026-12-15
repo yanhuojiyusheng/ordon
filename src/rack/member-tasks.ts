@@ -11,6 +11,14 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
+import {
+	aggregateDepartmentModules,
+	formatMemberProfilesView,
+	PROFILE_DIRECT_CHAIN_PREFIX,
+	PROFILE_NOT_FOUND_PREFIX,
+	readMemberProfilesFromRoot,
+	type ProfileSubject,
+} from "../workflow/member-profile.ts";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "../workflow/report.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 
@@ -653,14 +661,197 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	return lines.join("\n");
 }
 
+function formatDiskMemberProfiles(
+	stewardRoot: string,
+	memberName: string,
+	role: string,
+	filter?: { member?: string; module?: string },
+): string {
+	const store = readMemberProfilesFromRoot(stewardRoot);
+	interface DiskTeamMember {
+		name?: string;
+		codename?: string;
+		role?: string;
+		department?: string;
+		generation?: number;
+		temporary?: boolean;
+		sessionFile?: string;
+	}
+	interface DiskTeamDept {
+		name?: string;
+		manager?: string;
+		parent?: string;
+	}
+	let depts: DiskTeamDept[] = [];
+	let members: Record<string, DiskTeamMember> = {};
+	try {
+		const teamPath = join(stewardRoot, "team.json");
+		if (existsSync(teamPath)) {
+			const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+				departments?: DiskTeamDept[];
+				members?: Record<string, DiskTeamMember>;
+			};
+			if (Array.isArray(rawTeam?.departments)) depts = rawTeam.departments;
+			if (rawTeam?.members && typeof rawTeam.members === "object") members = rawTeam.members;
+		}
+	} catch {
+		// Best-effort team.json read.
+	}
+
+	const liveStatusOf = (m: DiskTeamMember): string => {
+		const sessionRel = m.sessionFile;
+		if (typeof sessionRel === "string" && sessionRel.trim()) {
+			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
+			if (existsSync(file)) {
+				try {
+					const parsed = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown };
+					if (parsed.state === "running") return "busy";
+					if (parsed.state === "waiting" || parsed.state === "stuck" || parsed.state === "dead") return parsed.state;
+				} catch {
+					// ignore corrupt status file
+				}
+			}
+		}
+		return "idle";
+	};
+
+	const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+	const isDescendant = (candidate: string | undefined, ancestor: string): boolean => {
+		if (!candidate) return false;
+		const seen = new Set<string>([candidate]);
+		let cursor = deptMap.get(candidate)?.parent?.trim();
+		while (cursor && !seen.has(cursor)) {
+			if (cursor === ancestor) return true;
+			seen.add(cursor);
+			cursor = deptMap.get(cursor)?.parent?.trim();
+		}
+		return false;
+	};
+
+	const toSubject = (name: string, m: DiskTeamMember): ProfileSubject => {
+		const mRole = m.role || "worker";
+		const mDept = (m.department ?? "").trim();
+		let deptModules: ProfileSubject["deptModules"];
+		if (mRole === "manager" && mDept) {
+			const subtree = Object.entries(members)
+				.filter(([, other]) => {
+					if (other.role === "boss") return false;
+					const od = (other.department ?? "").trim();
+					return od === mDept || (Boolean(od) && isDescendant(od, mDept));
+				})
+				.map(([otherName, other]) => ({
+					name: otherName,
+					generation: typeof other.generation === "number" && other.generation >= 1 ? Math.floor(other.generation) : 1,
+				}));
+			const agg = aggregateDepartmentModules(store, subtree);
+			if (Object.keys(agg).length > 0) deptModules = agg;
+		}
+		return {
+			name,
+			codename: m.codename?.trim() || name,
+			role: mRole,
+			...(mDept ? { department: mDept } : {}),
+			generation: typeof m.generation === "number" && m.generation >= 1 ? Math.floor(m.generation) : 1,
+			...(m.temporary === true ? { temporary: true } : {}),
+			liveStatus: liveStatusOf(m),
+			...(deptModules ? { deptModules } : {}),
+		};
+	};
+
+	const memberQuery = filter?.member?.trim();
+	const findByNameOrCodename = (q: string): [string, DiskTeamMember] | undefined => {
+		if (members[q]) return [q, members[q]!];
+		const lower = q.toLowerCase();
+		for (const [k, m] of Object.entries(members)) {
+			if (k.toLowerCase() === lower || (m.codename && m.codename.trim().toLowerCase() === lower)) {
+				return [k, m];
+			}
+		}
+		return undefined;
+	};
+
+	if (role !== "manager") {
+		const selfRec = members[memberName] ?? { name: memberName, codename: memberName, role };
+		if (memberQuery) {
+			const matched = findByNameOrCodename(memberQuery);
+			if (!matched || matched[0] !== memberName) {
+				return `${PROFILE_DIRECT_CHAIN_PREFIX}only managers and boss can inspect other members' profiles.`;
+			}
+		}
+		return formatMemberProfilesView([toSubject(memberName, selfRec)], store, {
+			moduleFilter: filter?.module,
+			detailed: Boolean(memberQuery),
+			lang: "en",
+		});
+	}
+
+	const myDept = (members[memberName]?.department ?? "").trim();
+	const actingVacant = actingVacantDeptsOf(stewardRoot, memberName, role);
+	const directSubManagers = new Set<string>();
+	for (const d of depts) {
+		if (!d.name || (d.parent ?? "").trim() !== myDept || !d.manager) continue;
+		const lead = members[d.manager];
+		if (lead && lead.role === "manager" && (lead.department ?? "").trim() === d.name) {
+			directSubManagers.add(d.manager);
+		}
+	}
+
+	const visibleEntries: Array<[string, DiskTeamMember]> = [];
+	const visibleNames = new Set<string>();
+	for (const [otherName, m] of Object.entries(members)) {
+		if (otherName === memberName || m.role === "boss") continue;
+		const otherDept = (m.department ?? "").trim();
+		const isDirectReport = Boolean(myDept) && otherDept === myDept;
+		const isDirectSubMgr = directSubManagers.has(otherName);
+		const isActingDown = Boolean(otherDept) && actingVacant.has(otherDept);
+		if (isDirectReport || isDirectSubMgr || isActingDown) {
+			visibleNames.add(otherName);
+			visibleEntries.push([otherName, m]);
+		}
+	}
+
+	if (memberQuery) {
+		const matched = findByNameOrCodename(memberQuery);
+		if (!matched || matched[1].role === "boss") {
+			return `${PROFILE_NOT_FOUND_PREFIX}${memberQuery}`;
+		}
+		const [targetName, targetRec] = matched;
+		if (targetName !== memberName && !visibleNames.has(targetName)) {
+			return `${PROFILE_DIRECT_CHAIN_PREFIX}${targetRec.codename ?? targetName}(${targetName}) is outside your direct reporting scope.`;
+		}
+		return formatMemberProfilesView([toSubject(targetName, targetRec)], store, {
+			moduleFilter: filter?.module,
+			detailed: true,
+			lang: "en",
+		});
+	}
+
+	const roleRank = (r?: string) => (r === "manager" ? 0 : r === "worker" ? 1 : r === "reviewer" ? 2 : 3);
+	visibleEntries.sort(
+		([aName, a], [bName, b]) =>
+			roleRank(a.role) - roleRank(b.role) ||
+			(a.department ?? "").localeCompare(b.department ?? "") ||
+			aName.localeCompare(bName),
+	);
+	return formatMemberProfilesView(
+		visibleEntries.map(([name, m]) => toSubject(name, m)),
+		store,
+		{ moduleFilter: filter?.module, detailed: false, lang: "en" },
+	);
+}
+
 export function readMemberTasksFromDisk(
 	stewardRoot: string,
 	memberName: string,
 	role: string,
 	taskId?: string,
 	generation?: number,
-	section?: "all" | "ready",
+	section?: "all" | "ready" | "profiles",
+	filter?: { member?: string; module?: string },
 ): string {
+	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
+		return formatDiskMemberProfiles(stewardRoot, memberName, role, filter);
+	}
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
 		// Same judgment and same reason text as the foreground `TaskLedgerCorruptError`: bad JSON / unknown version / non-array tasks /

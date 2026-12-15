@@ -3309,8 +3309,20 @@ export class StewardRuntime {
 		return this.tasks.assignedTasksOf(name);
 	}
 
-	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" } = {}): string {
+	getTaskText(
+		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
+	): string {
 		return this.tasks.getTaskText(options);
+	}
+
+	getMemberProfilesText(
+		options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
+	): string {
+		return this.tasks.getMemberProfilesText(options);
+	}
+
+	resetMemberProfiles(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string } {
+		return this.tasks.resetMemberProfiles(target);
 	}
 
 	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----

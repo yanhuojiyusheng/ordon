@@ -150,6 +150,7 @@ const SUBCOMMANDS = new Set([
 	"dept",
 	"recall",
 	"plan",
+	"profile",
 	"worktree",
 	"view",
 	"logs",
@@ -402,7 +403,9 @@ export interface StewardCommandDeps {
 		};
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
-		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" }): string;
+		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string }): string;
+		getMemberProfilesText?(options?: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean }): string;
+		resetMemberProfiles?(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string };
 		setTask(task: string | undefined): void;
 		hire(
 			inputs: Array<{ name: string; codename?: string; role: Role; department?: string }>,
@@ -732,6 +735,72 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// Keep the original prompt boundary: on a view refusal add one warning only where notifications are available, while print still carries only the plan body.
 			if (opened === false) notify(ctx, pickLang(lang, VIEW_UNAVAILABLE_MESSAGE), "warning");
 			const text = runtime.getTaskText?.({ section: "plan" }) ?? t("No active execution plan.", "当前没有活跃的执行计划。");
+			notifyReport(ctx, text, "info");
+			return;
+		}
+		case "profile": {
+			const action = (rest[0] ?? "").toLowerCase();
+			if (action === "reset" || action === "clear") {
+				const target = rest.slice(1).join(" ").trim();
+				if (!target) {
+					notify(
+						ctx,
+						t(
+							"Usage: /steward profile reset <member|all>",
+							"用法：/steward profile reset <成员|all>",
+						),
+						"warning",
+					);
+					return;
+				}
+				const res = runtime.resetMemberProfiles?.(target);
+				if (!res) {
+					notify(ctx, t("Profile reset is unavailable in this runtime.", "当前运行时不支持重置成员履历。"), "error");
+					return;
+				}
+				if (!res.ok) {
+					notify(ctx, res.message, "warning");
+					return;
+				}
+				const zhMsg =
+					res.target === "all"
+						? `已清空全队 ${res.clearedCount} 份成员履历（已保留 task-history.jsonl 与成本账单）。`
+						: `已清除 ${res.target} 的成员履历（共清除 ${res.clearedCount} 条，已保留 task-history.jsonl）。`;
+				notify(ctx, t(res.message, zhMsg), "info");
+				return;
+			}
+			let moduleFilter: string | undefined;
+			const memberParts: string[] = [];
+			for (let i = 0; i < rest.length; i += 1) {
+				const token = rest[i]!;
+				if (token === "--module" || token === "-m") {
+					const val = rest[i + 1]?.trim();
+					if (!val) {
+						notify(
+							ctx,
+							t("Usage: /steward profile --module <module>", "用法：/steward profile --module <模块名>"),
+							"warning",
+						);
+						return;
+					}
+					moduleFilter = val;
+					i += 1;
+					continue;
+				}
+				if (token.startsWith("--module=")) {
+					moduleFilter = token.slice("--module=".length).trim() || undefined;
+					continue;
+				}
+				memberParts.push(token);
+			}
+			const memberFilter = memberParts.join(" ").trim() || undefined;
+			const text =
+				runtime.getMemberProfilesText?.({
+					member: memberFilter,
+					module: moduleFilter,
+					lang,
+					includeAll: true,
+				}) ?? t("Member profiles are unavailable in this runtime.", "当前运行时不支持查看成员履历。");
 			notifyReport(ctx, text, "info");
 			return;
 		}

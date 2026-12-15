@@ -1,6 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
+import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -9,29 +10,53 @@ const parameters = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "ready"], {
+		Type.Enum(["all", "ready", "profiles"], {
 			description:
-				"Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks)",
+				'Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks), profiles (read-only objective member profiles: for managers, direct reports and direct sub-department managers with familiar modules, completions, first-pass acceptance, rework counts, and recent work; for other roles, your own profile)',
+		}),
+	),
+	member: Type.Optional(
+		Type.String({
+			description: 'Optional: with section="profiles" (or alone without taskId), inspect one visible member\'s detailed objective profile (name or codename)',
+		}),
+	),
+	module: Type.Optional(
+		Type.String({
+			description: 'Optional: with section="profiles" (or alone without taskId), filter visible reports/sub-departments familiar with this module (e.g. "workflow", "team", "tui")',
 		}),
 	),
 });
 
 export function createMemberGetTaskTool(
-	readTasks: (taskId?: string, section?: "all" | "ready") => string,
+	readTasks: (
+		taskId?: string,
+		section?: "all" | "ready" | "profiles",
+		filter?: { member?: string; module?: string },
+	) => string,
 ): ToolDefinition<typeof parameters> {
 	return {
 		name: "get_task",
 		label: "Get Task",
 		description:
-			"View the complete list of unfinished tasks under your name (a department manager also sees the unfinished tasks they assigned to their reports), pass section=\"ready\" (managers) for the uncapped actionable [READY] triage queue (BLOCKED + ACCEPT), or fetch a full task body by taskId (supports viewing the direct superior task of one of your own unfinished tasks, read-only and up to 1 level; inside codemode scripts call the camelCase tools.getTask(...)). The [TASKS] status block only shows Current and Next — use this tool to see other tasks, superior tasks or the full text.",
-		promptSnippet: "List unfinished tasks, pass section=\"ready\" (managers) for the actionable BLOCKED/ACCEPT queue, or fetch a full task body by taskId.",
+			'View the complete list of unfinished tasks under your name (a department manager also sees the unfinished tasks they assigned to their reports), pass section="ready" (managers) for the uncapped actionable [READY] triage queue (BLOCKED + ACCEPT), pass section="profiles" (with optional member / module filters) for read-only objective member capability & completion records, or fetch a full task body by taskId (supports viewing the direct superior task of one of your own unfinished tasks, read-only and up to 1 level; inside codemode scripts call the camelCase tools.getTask(...)). The [TASKS] status block only shows Current and Next — use this tool to see other tasks, superior tasks, profiles or the full text.',
+		promptSnippet: 'List unfinished tasks, pass section="ready" (managers) for BLOCKED/ACCEPT, section="profiles" (optional member/module) for member familiarity & completion stats, or fetch a full task body by taskId.',
 		parameters,
 		async execute(_id, params) {
 			const taskId = params.taskId?.trim() || undefined;
-			const text = readTasks(taskId, params.section);
-			// An explicit taskId miss or a no-permission view replies only with "no unfinished task you may view: …":
-			// it must be flagged isError, otherwise the model treats a miss as success (aligned with finish_task/worktree/dept).
-			const missing = Boolean(taskId) && text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX);
+			const filter =
+				params.member?.trim() || params.module?.trim()
+					? {
+							...(params.member?.trim() ? { member: params.member.trim() } : {}),
+							...(params.module?.trim() ? { module: params.module.trim() } : {}),
+						}
+					: undefined;
+			const text = readTasks(taskId, params.section, filter);
+			// An explicit taskId miss or profile lookup miss/direct-chain refusal must be flagged isError,
+			// otherwise the model treats a miss as success (aligned with finish_task/worktree/dept).
+			const missing =
+				(Boolean(taskId) && text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX)) ||
+				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
+				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX);
 			// A corrupt ledger must likewise be a failure state: an unreadable ledger must not masquerade as a "no tasks / task not found" success.
 			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
 			return {
@@ -40,6 +65,8 @@ export function createMemberGetTaskTool(
 					ok: !missing && !unreadable,
 					...(taskId ? { taskId } : {}),
 					...(params.section ? { section: params.section } : {}),
+					...(filter?.member ? { member: filter.member } : {}),
+					...(filter?.module ? { module: filter.module } : {}),
 				},
 				...(missing || unreadable ? { isError: true } : {}),
 			};
