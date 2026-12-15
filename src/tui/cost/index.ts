@@ -6,6 +6,7 @@ export {
 	COST_TABS,
 	nextSortKey,
 	parseCostArgs,
+	renderActivityPlain,
 	renderGoalTreePlain,
 	sortCostAgents,
 	sortKeyLabel,

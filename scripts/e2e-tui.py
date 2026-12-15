@@ -360,7 +360,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # load (a merely late frame looked like a broken cost view), so the wait is explicit instead of a silent pass.
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
         cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
-        cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok")
+        cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+[\d.]+[kMB]?\s+tok")
         cost_title = re.compile(r"Steward (Cost|成本)")
         started = time.time()
         deadline = started + 60

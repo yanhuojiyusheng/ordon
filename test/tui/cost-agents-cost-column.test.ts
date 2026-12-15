@@ -14,7 +14,7 @@ const fakeTheme: ViewThemeLike = {
 	getFgAnsi: () => "\x1b[38;2;230;235;245m",
 };
 
-/** Three members plus boss, cost fixed at 0.42 -> `fmtUsd` prints `$0.4200` (7 columns, exactly the minimum width for full legibility). */
+/** Three members plus boss, cost fixed at 0.42 -> unified `fmtUsd` prints `$0.420`. */
 function snapshotInput(): CostSnapshotInput {
 	return {
 		now: 1_760_000_120_000,
@@ -69,13 +69,15 @@ function plainLines(width: number, height = 24): string[] {
 	);
 }
 
-const COST_HEADER = "Member details & model split (sort: Cost)";
+const COST_HEADER = "Members & activity (sort: Cost)";
 const NAMES = ["Alex", "Sam", "Bob"] as const;
 
 it("cost/agents cost column: the Cost header and dollar amounts render fully at widths 100/101/105/110/140", () => {
 	for (const width of [100, 101, 105, 110, 140]) {
 		const lines = plainLines(width);
-		const header = lines.find((line) => line.includes(COST_HEADER));
+		const titleLine = lines.find((line) => line.includes(COST_HEADER));
+		expect(titleLine, `width ${width} should draw the member table title`).toBeDefined();
+		const header = lines.find((line) => line.includes("Member") && line.includes("Cost"));
 		expect(header, `width ${width} should draw the member table header`).toBeDefined();
 		expect(header!.includes("Cost"), `width ${width} must not clip the Cost header: ${header}`).toBe(true);
 		expect(header!.includes("Co…"), `width ${width} must not truncate the Cost header with an ellipsis: ${header}`).toBe(false);
@@ -84,19 +86,18 @@ it("cost/agents cost column: the Cost header and dollar amounts render fully at 
 		const dataRows = lines.filter((line) => NAMES.some((name) => line.includes(name) && !line.includes(COST_HEADER)));
 		expect(dataRows.length, `width ${width} should draw all three member rows`).toBeGreaterThanOrEqual(3);
 		for (const row of dataRows) {
-			expect(row.includes("$0.4200"), `width ${width} amount should be fully legible, actual row: ${row}`).toBe(true);
+			expect(row.includes("$0.420"), `width ${width} amount should be fully legible, actual row: ${row}`).toBe(true);
 			expect(row.includes("$0…") || row.includes("$0.4…"), `width ${width} amount must not be truncated: ${row}`).toBe(false);
 		}
 	}
 });
 
 it("cost/agents cost column: amounts stay complete at the wide/mid switch thresholds (96/104/105/106)", () => {
-	// 96..104 now land in the mid tier (previously 96/97 lost the whole column and 98..104 kept only 1..7 columns); wide starts at 105.
 	for (const width of [96, 104, 105, 106]) {
 		const lines = plainLines(width);
-		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.4200/.test(line));
+		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.420/.test(line));
 		expect(amounts.length, `width ${width} should show complete amounts for all three member rows`).toBeGreaterThanOrEqual(3);
-		const header = lines.find((line) => line.includes(COST_HEADER));
+		const header = lines.find((line) => line.includes("Member") && line.includes("Cost"));
 		expect(header?.includes("Cost"), `width ${width} should keep the Cost header complete`).toBe(true);
 	}
 });
@@ -105,9 +106,9 @@ it("cost/agents cost column: full 72-160 width scan keeps amounts and header com
 	const failures: string[] = [];
 	for (let width = 72; width <= 160; width++) {
 		const lines = plainLines(width);
-		const header = lines.find((line) => line.includes(COST_HEADER));
+		const header = lines.find((line) => line.includes("Member") && line.includes("Cost"));
 		if (!header?.includes("Cost")) failures.push(`${width}:missing Cost header`);
-		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.4200/.test(line));
+		const amounts = lines.filter((line) => NAMES.some((name) => line.includes(name)) && /\$0\.420/.test(line));
 		if (amounts.length < 3) failures.push(`${width}:incomplete amounts (${amounts.length})`);
 	}
 	expect(failures, `the Cost column is still clipped at these widths: ${failures.join(" / ")}`).toEqual([]);

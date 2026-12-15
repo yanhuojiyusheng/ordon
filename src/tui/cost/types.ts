@@ -1,11 +1,12 @@
 import type { Role } from "../../team/types.js";
+import type { ActivityRosterEntry, TeamActivitySnapshot } from "../../workflow/activity.js";
 import type { CostReportRow, MetricsSummary, TaskMetricRecord } from "../../workflow/metrics.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TokenTraceRecord, TokenTraceSummary, TraceUsageTotals } from "../../workflow/token-trace.js";
 
-export type CostTab = "overview" | "agents" | "tools" | "cache" | "turns" | "goals";
+export type CostTab = "overview" | "team" | "agents" | "goals" | "diag" | "turns";
 
-export type CostSortKey = "cost" | "output" | "total" | "cache" | "turns";
+export type CostSortKey = "total" | "output" | "active" | "cost" | "cache" | "turns";
 
 export interface CostArgResult {
 	mode: "window" | "plain";
@@ -33,6 +34,16 @@ export interface CostAgentRow {
 	runs?: number;
 	failed?: number;
 	cancelled?: number;
+	/** Reconstructed per-agent activity breakdown (running = llm + tool). */
+	runningRate?: number;
+	waitingRate?: number;
+	idleRate?: number;
+	activeMs?: number;
+	llmMs?: number;
+	toolMs?: number;
+	waitMs?: number;
+	idleMs?: number;
+	presentMs?: number;
 }
 
 export interface CostGoalRow {
@@ -55,6 +66,10 @@ export interface CostGoalRow {
 	treeDone: number;
 	treeLive: number;
 	treeDurationMs: number;
+	/** Effective wall-clock span of this subtree (silent gaps >10m trimmed). */
+	treeWallMs?: number;
+	/** Cumulative subordinate work time (excludes a root boss container task's spanning duration). */
+	treeStaffWorkMs?: number;
 	treeTokens: number;
 	treeCost: number;
 	summary?: string;
@@ -68,6 +83,8 @@ export interface CostSnapshotInput {
 	traces: readonly TokenTraceRecord[];
 	tasks?: readonly InFlightTaskRecord[];
 	taskHistory?: readonly TaskHistoryRecord[];
+	roster?: readonly ActivityRosterEntry[];
+	silentGapMs?: number;
 	now?: number;
 }
 
@@ -82,6 +99,7 @@ export interface CostSnapshot {
 	agents: CostAgentRow[];
 	metricsSummary: MetricsSummary;
 	traceSummary: TokenTraceSummary;
+	activity: TeamActivitySnapshot;
 	recentTurns: TokenTraceRecord[];
 	allTraces: TokenTraceRecord[];
 	goalRows: CostGoalRow[];

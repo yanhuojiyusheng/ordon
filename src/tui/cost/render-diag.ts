@@ -1,0 +1,301 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import type { CacheMissCause } from "../../workflow/token-trace.js";
+import type { Canvas, CellStyle } from "../view/canvas.js";
+import { formatClock } from "../view/messages.js";
+import type { ViewPalette } from "../view/palette.js";
+import {
+	bi,
+	causeLabel,
+	clipByWidth,
+	displayMemberRef,
+	drawBoxSection,
+	fitAgentLabel,
+	fmtRate,
+	fmtTok,
+	fmtUsd,
+	formatTriggerKey,
+	padCols,
+} from "./render-format.js";
+import type { CostSnapshot, CostViewState } from "./types.js";
+
+interface DiagLine {
+	text: string;
+	style: CellStyle;
+}
+
+function sectionHeader(title: string, palette: ViewPalette): DiagLine {
+	const bar = palette.ascii ? "--" : "──";
+	return { text: `${bar} ${title} ${bar}`, style: palette.style("accent", { bold: true }) };
+}
+
+/**
+ * Diagnostics tab (Tab 5): combines Cache & Compaction, Top Cache Misses, Top Tools,
+ * Collaboration Edges, and Wake Sources into one cleanly formatted scrollable report,
+ * hiding zero-value noise rows.
+ */
+export function renderDiagTab(
+	canvas: Canvas,
+	snapshot: CostSnapshot,
+	state: CostViewState,
+	top: number,
+	bodyH: number,
+	palette: ViewPalette,
+	lookup: ReadonlyMap<string, string>,
+	lang: StewardLanguage,
+): void {
+	const w = canvas.width;
+	const { bili, cacheHealth, byTool, byEdge, byTrigger, costSplit } = snapshot.traceSummary;
+
+	if (!snapshot.hasTraces) {
+		state.scrollLimit = 0;
+		const inner = drawBoxSection(
+			canvas,
+			0,
+			top,
+			w,
+			bodyH,
+			pickLang(lang, bi("Diagnostics (cache, compaction, tools & comms)", "诊断（缓存、压缩、工具与沟通）")),
+			palette,
+		);
+		canvas.drawText(
+			inner.ix,
+			inner.iy,
+			pickLang(
+				lang,
+				bi(
+					"No turn-level traces yet (needs .pi/steward/logs/token-trace.jsonl); cache, tool and comm diagnostics are computed from traces.",
+					"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），缓存、工具与沟通诊断依赖 trace 数据。",
+				),
+			),
+			palette.style("muted"),
+			inner.iw,
+			true,
+			palette.ascii,
+		);
+		return;
+	}
+
+	const lines: DiagLine[] = [];
+
+	// Section 1: Cache health & compaction overhead (non-zero items only)
+	lines.push(sectionHeader(pickLang(lang, bi("Cache health & compaction", "缓存健康与压缩开销")), palette));
+	lines.push({
+		text: pickLang(
+			lang,
+			bi(
+				`  Overall cache hit ${fmtRate(snapshot.overallCacheHitRate)} · cache read ${fmtTok(snapshot.totalUsage.cacheRead)} · new input ${fmtTok(snapshot.totalUsage.input)}${snapshot.totalUsage.cacheWrite > 0 ? ` · cache write ${fmtTok(snapshot.totalUsage.cacheWrite)}` : ""}`,
+				`  全局缓存命中 ${fmtRate(snapshot.overallCacheHitRate)} · 缓存读 ${fmtTok(snapshot.totalUsage.cacheRead)} · 新输入 ${fmtTok(snapshot.totalUsage.input)}${snapshot.totalUsage.cacheWrite > 0 ? ` · 缓存写 ${fmtTok(snapshot.totalUsage.cacheWrite)}` : ""}`,
+			),
+		),
+		style: palette.style("text"),
+	});
+
+	const foldParts: string[] = [];
+	if (bili.toolOnlyTurns > 0) foldParts.push(pickLang(lang, bi(`tool folds ${bili.toolOnlyTurns}`, `工具压缩 ${bili.toolOnlyTurns}次`)));
+	if (bili.toolMixedTurns > 0) foldParts.push(pickLang(lang, bi(`mixed ${bili.toolMixedTurns}`, `混合 ${bili.toolMixedTurns}次`)));
+	if (bili.autoFoldTurns > 0) foldParts.push(pickLang(lang, bi(`auto fold ${bili.autoFoldTurns}`, `自动折叠 ${bili.autoFoldTurns}次`)));
+	if (bili.acpMarkerTurns > 0) foldParts.push(pickLang(lang, bi(`ACP ${bili.acpMarkerTurns}`, `ACP ${bili.acpMarkerTurns}次`)));
+	if (bili.blocksCreated > 0) foldParts.push(pickLang(lang, bi(`blocks ${bili.blocksCreated}`, `新建块 ${bili.blocksCreated}`)));
+	if (bili.avgPromptDrop !== undefined) {
+		foldParts.push(pickLang(lang, bi(`avg drop -${fmtTok(bili.avgPromptDrop)} tok`, `均降 ${fmtTok(bili.avgPromptDrop)} tok`)));
+	}
+	if (foldParts.length > 0) {
+		lines.push({
+			text: `  ${pickLang(lang, bi("Context folding", "上下文折叠"))}: ${foldParts.join(" · ")}`,
+			style: palette.style("muted"),
+		});
+	}
+	const taxParts: string[] = [];
+	if (bili.totalToolTaxCost > 0) {
+		taxParts.push(pickLang(lang, bi(`fold tool ${fmtUsd(bili.totalToolTaxCost)}`, `折叠工具 ${fmtUsd(bili.totalToolTaxCost)}`)));
+	}
+	if (bili.totalPostFoldCost > 0 || bili.totalPostFoldCacheWrite > 0) {
+		taxParts.push(
+			pickLang(
+				lang,
+				bi(
+					`post-fold rewrite ${fmtUsd(bili.totalPostFoldCost)}${bili.totalPostFoldCacheWrite > 0 ? ` (cw ${fmtTok(bili.totalPostFoldCacheWrite)})` : ""}`,
+					`折叠后重写 ${fmtUsd(bili.totalPostFoldCost)}${bili.totalPostFoldCacheWrite > 0 ? ` (写 ${fmtTok(bili.totalPostFoldCacheWrite)})` : ""}`,
+				),
+			),
+		);
+	}
+	if (costSplit.piCompact.count > 0) {
+		taxParts.push(
+			pickLang(
+				lang,
+				bi(
+					`Pi compaction ${fmtUsd(costSplit.piCompact.cost)} (${costSplit.piCompact.count}x)`,
+					`会话压缩 ${fmtUsd(costSplit.piCompact.cost)} (${costSplit.piCompact.count}次)`,
+				),
+			),
+		);
+	}
+	if (taxParts.length > 0) {
+		lines.push({
+			text: `  ${pickLang(lang, bi("Compaction spend", "压缩相关费用"))}: ${taxParts.join(" · ")}`,
+			style: palette.style("muted"),
+		});
+	}
+
+	const causeKeys: CacheMissCause[] = ["postCompression", "stewardReanchor", "coldStart", "ttlExpired", "other"];
+	const activeCauses = causeKeys.filter((k) => cacheHealth.causes[k].count > 0);
+	if (activeCauses.length > 0) {
+		const causeW = Math.max(14, ...activeCauses.map((k) => visibleWidth(causeLabel(k, lang))));
+		for (const key of activeCauses) {
+			const b = cacheHealth.causes[key];
+			const cwPart =
+				b.cacheWriteTokens > 0
+					? pickLang(lang, bi(`  cw ${fmtTok(b.cacheWriteTokens)}`, `  缓存写 ${fmtTok(b.cacheWriteTokens)}`))
+					: "";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  ${padCols(causeLabel(key, lang), causeW)}  ${String(b.count).padStart(3)}x  miss ${fmtTok(b.missedTokens).padStart(7)}${cwPart}  ${fmtUsd(b.cost)}`,
+						`  ${padCols(causeLabel(key, lang), causeW)}  ${String(b.count).padStart(3)}次  未命中 ${fmtTok(b.missedTokens).padStart(7)}${cwPart}  ${fmtUsd(b.cost)}`,
+					),
+				),
+				style: palette.style("warning"),
+			});
+		}
+	}
+
+	// Section 2: Top expensive cache miss / rewrite events
+	const misses = cacheHealth.topMisses;
+	if (misses.length > 0) {
+		lines.push({ text: "", style: palette.style("dim") });
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi(`Top cache misses / rewrites (${misses.length})`, `高代价缓存未命中 / 重写 (${misses.length})`)),
+				palette,
+			),
+		);
+		for (const ev of misses.slice(0, 15)) {
+			const time = formatClock(ev.ts, true);
+			const who = padCols(
+				fitAgentLabel({ name: ev.agentName, codename: ev.codename, isBoss: ev.agentName === "boss" }, 12, palette.ascii, lang),
+				12,
+			);
+			const cwPart =
+				ev.cacheWrite > 0
+					? pickLang(lang, bi(`  cw ${fmtTok(ev.cacheWrite)}`, `  缓存写 ${fmtTok(ev.cacheWrite)}`))
+					: "";
+			const missPart = pickLang(lang, bi(`miss ${fmtTok(ev.missedTokens)}`, `未命中 ${fmtTok(ev.missedTokens)}`));
+			const idlePart =
+				ev.idleMs !== undefined && ev.idleMs >= 1000
+					? pickLang(lang, bi(`  idle ${Math.round(ev.idleMs / 1000)}s`, `  间隔 ${Math.round(ev.idleMs / 1000)}s`))
+					: "";
+			const trig = formatTriggerKey(ev.triggerKey, lookup, lang);
+			lines.push({
+				text: `  ${time}  ${who}  ${causeLabel(ev.cause, lang)}  ${missPart}${cwPart}${idlePart}  ${fmtUsd(ev.cost)}  [${trig}]`,
+				style: palette.style("text"),
+			});
+		}
+	}
+
+	// Section 3: Top tools
+	if (byTool.length > 0) {
+		lines.push({ text: "", style: palette.style("dim") });
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi(`Top tools (${byTool.length})`, `高频工具消耗 (${byTool.length})`)),
+				palette,
+			),
+		);
+		const toolW = Math.min(20, Math.max(12, ...byTool.slice(0, 20).map((t) => visibleWidth(t.tool))));
+		for (let i = 0; i < Math.min(20, byTool.length); i++) {
+			const t = byTool[i]!;
+			const line = pickLang(
+				lang,
+				bi(
+					`  ${padCols(clipByWidth(t.tool, toolW, palette.ascii), toolW)}  ${String(t.calls).padStart(4)} calls  avg out ${fmtTok(t.avgOutputTokens).padStart(6)}  avg args ${fmtTok(t.avgArgsChars).padStart(6)}ch  ${fmtUsd(t.cost)}`,
+					`  ${padCols(clipByWidth(t.tool, toolW, palette.ascii), toolW)}  ${String(t.calls).padStart(4)}次  均输出 ${fmtTok(t.avgOutputTokens).padStart(6)}  均参数 ${fmtTok(t.avgArgsChars).padStart(6)}字  ${fmtUsd(t.cost)}`,
+				),
+			);
+			lines.push({ text: line, style: i === 0 ? palette.style("warning") : palette.style("text") });
+		}
+	}
+
+	// Section 4: Collaboration edges (From -> To)
+	if (byEdge.length > 0) {
+		lines.push({ text: "", style: palette.style("dim") });
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi(`Collaboration edges (${byEdge.length})`, `成员协作边 (${byEdge.length})`)),
+				palette,
+			),
+		);
+		const arrow = palette.ascii ? "->" : "→";
+		for (const e of byEdge.slice(0, 20)) {
+			const from = clipByWidth(e.fromLabel, 14, palette.ascii);
+			const to = clipByWidth(displayMemberRef(e.to, lookup), 14, palette.ascii);
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  ${from} ${arrow} ${to} [${e.kind}]  ${e.count}x  avg ${Math.round(e.avgChars)}ch  ${fmtUsd(e.cost)}`,
+						`  ${from} ${arrow} ${to} [${e.kind}]  ${e.count}次  均 ${Math.round(e.avgChars)}字  ${fmtUsd(e.cost)}`,
+					),
+				),
+				style: palette.style("text"),
+			});
+		}
+	}
+
+	// Section 5: Wake triggers (human-readable labels)
+	if (byTrigger.length > 0) {
+		lines.push({ text: "", style: palette.style("dim") });
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi(`Wake sources (${byTrigger.length})`, `唤醒来源归因 (${byTrigger.length})`)),
+				palette,
+			),
+		);
+		const topTrigs = byTrigger.slice(0, 15);
+		const trigW = Math.min(26, Math.max(16, ...topTrigs.map((g) => visibleWidth(formatTriggerKey(g.triggerKey, lookup, lang)))));
+		for (const g of topTrigs) {
+			const label = padCols(clipByWidth(formatTriggerKey(g.triggerKey, lookup, lang), trigW, palette.ascii), trigW);
+			const err = g.errors > 0 ? pickLang(lang, bi(` err ${g.errors}`, ` 错${g.errors}`)) : "";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  ${label}  ${String(g.turns).padStart(4)} turns${err}  in ${fmtTok(g.usage.input).padStart(6)}  out ${fmtTok(g.usage.output).padStart(6)}  ${fmtUsd(g.cost)}`,
+						`  ${label}  ${String(g.turns).padStart(4)}轮${err}  新输入 ${fmtTok(g.usage.input).padStart(6)}  输出 ${fmtTok(g.usage.output).padStart(6)}  ${fmtUsd(g.cost)}`,
+					),
+				),
+				style: g.errors > 0 ? palette.style("warning") : palette.style("text"),
+			});
+		}
+	}
+
+	const totalLines = lines.length;
+	const inner = drawBoxSection(
+		canvas,
+		0,
+		top,
+		w,
+		bodyH,
+		pickLang(lang, bi("Diagnostics (cache, compaction, tools & comms)", "诊断（缓存、压缩、工具与沟通）")),
+		palette,
+		totalLines > 0
+			? pickLang(
+					lang,
+					bi(
+						`${Math.min(state.scroll + 1, totalLines)}/${totalLines} · ↑↓ scroll`,
+						`${Math.min(state.scroll + 1, totalLines)}/${totalLines} · ↑↓ 滚动`,
+					),
+				)
+			: undefined,
+	);
+	const maxScroll = Math.max(0, totalLines - inner.ih);
+	const start = Math.max(0, Math.min(state.scroll, maxScroll));
+	state.scroll = start;
+	state.scrollLimit = maxScroll;
+	for (let i = 0; i < inner.ih && start + i < totalLines; i++) {
+		const item = lines[start + i]!;
+		canvas.drawText(inner.ix, inner.iy + i, item.text, item.style, inner.iw, true, palette.ascii);
+	}
+}

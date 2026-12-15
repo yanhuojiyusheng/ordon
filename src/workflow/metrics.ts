@@ -41,6 +41,9 @@ export interface CostReportRow {
 	who: string;
 	name?: string;
 	role?: Role;
+	department?: string;
+	/** Epoch ms when this member joined the roster (from `team.json`'s `hiredAt`). */
+	hiredAt?: number;
 	tokens: number;
 	cost: number;
 	usage?: MemberUsage;

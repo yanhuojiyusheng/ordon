@@ -190,7 +190,7 @@ export class CostOverlayComponent implements Component {
 		this.onClose = onClose;
 		this.state = {
 			tab: initialTab,
-			sortKey: "cost",
+			sortKey: "total",
 			cursor: 0,
 			scroll: 0,
 			detailScroll: 0,
@@ -507,7 +507,7 @@ export class CostOverlayComponent implements Component {
 			this.tui.requestRender();
 			return;
 		}
-		if (this.state.tab === "tools" || this.state.tab === "cache") {
+		if (this.state.tab === "team" || this.state.tab === "diag") {
 			this.scrollPanelBy(delta);
 		}
 	}

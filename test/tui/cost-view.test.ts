@@ -340,10 +340,17 @@ it("cost view: parseCostArgs parses --plain / detail / tab shortcut words", asyn
 		`--plain parse is wrong: ${JSON.stringify(plain)}`,
 	).toBeTruthy();
 
-	expect(parseCostArgs("tools").tab, "tools tab failed to parse").toBe("tools");
-	expect(parseCostArgs("bili").tab, "bili/cache tab failed to parse").toBe("cache");
+	expect(parseCostArgs("team").tab, "team tab failed to parse").toBe("team");
+	expect(parseCostArgs("2").tab, "numeric tab 2 failed to parse").toBe("team");
+	expect(parseCostArgs("agents").tab, "agents tab failed to parse").toBe("agents");
+	expect(parseCostArgs("3").tab, "numeric tab 3 failed to parse").toBe("agents");
+	expect(parseCostArgs("goals").tab, "goals tab failed to parse").toBe("goals");
+	expect(parseCostArgs("4").tab, "numeric tab 4 failed to parse").toBe("goals");
+	expect(parseCostArgs("tools").tab, "legacy tools alias should map to diag").toBe("diag");
+	expect(parseCostArgs("bili").tab, "legacy bili/cache alias should map to diag").toBe("diag");
+	expect(parseCostArgs("5").tab, "numeric tab 5 failed to parse").toBe("diag");
 	expect(parseCostArgs("turns").tab, "turns tab failed to parse").toBe("turns");
-	expect(parseCostArgs("5").tab, "numeric tab 5 failed to parse").toBe("turns");
+	expect(parseCostArgs("6").tab, "numeric tab 6 failed to parse").toBe("turns");
 });
 
 it("cost view: buildCostSnapshot merges boss/members/history traces and sorts by multiple dimensions", async () => {
@@ -522,7 +529,7 @@ it("cost view: renderCostView five tabs/popups/empty state with fixed sizes acro
 	expect(
 		helpLines.length === 24 &&
 			stripTerminalSequences(helpLines.join("\n")).includes(
-				"Cost 分析窗口快捷键",
+				"Cost 成本与效能窗口快捷键",
 			),
 		"should render the help popup",
 	).toBeTruthy();
@@ -535,12 +542,12 @@ it("cost view: renderCostView five tabs/popups/empty state with fixed sizes acro
 		missEvent && missEvent.missedTokens === 3000 && missEvent.input === 400,
 		`r1 cache event should report 3000 misses and input 400: ${JSON.stringify(missEvent)}`,
 	).toBeTruthy();
-	const cachePlain = stripTerminalSequences(
+	const diagPlain = stripTerminalSequences(
 		renderCostView(
 			snap,
 			{
-				tab: "cache",
-				sortKey: "cost",
+				tab: "diag",
+				sortKey: "total",
 				cursor: 0,
 				scroll: 0,
 				detailScroll: 0,
@@ -552,12 +559,12 @@ it("cost view: renderCostView five tabs/popups/empty state with fixed sizes acro
 		"zh").join("\n"),
 	);
 	expect(
-		/miss 3000\s+cw 500/.test(cachePlain),
-		`Cache page should show the real 3000 misses: ${cachePlain}`,
+		/未命中 3000\s+缓存写 500/.test(diagPlain),
+		`Diagnostics page should show the real 3000 misses and 500 cache write: ${diagPlain}`,
 	).toBeTruthy();
 	expect(
-		!/miss 400\s+cw 500/.test(cachePlain),
-		"Cache page should not show this turn's input 400 as misses",
+		!/未命中 400\s+缓存写 500/.test(diagPlain),
+		"Diagnostics page should not show this turn's input 400 as misses",
 	).toBeTruthy();
 
 	const emptySnap = buildCostSnapshot({ members: [], metrics: [], traces: [] });
@@ -603,10 +610,10 @@ it("cost view: CostOverlayComponent keyboard interaction and CostOverlayControll
 	);
 
 	expect(comp.currentTab, "should start on the overview tab").toBe("overview");
-	comp.handleInput("2");
+	comp.handleInput("3");
 	expect(
 		comp.currentTab === "agents" && renders === 1,
-		"key 2 should switch to agents",
+		"key 3 should switch to agents",
 	).toBeTruthy();
 	comp.handleInput("s");
 	comp.handleInput("\r");
@@ -624,15 +631,15 @@ it("cost view: CostOverlayComponent keyboard interaction and CostOverlayControll
 
 	comp.handleInput("?");
 	out = stripTerminalSequences(comp.render(100).join("\n"));
-	expect(out.includes("Cost 分析窗口快捷键"), "? should open help").toBeTruthy();
+	expect(out.includes("Cost 成本与效能窗口快捷键"), "? should open help").toBeTruthy();
 	comp.handleInput("\x1b");
 
 	comp.handleInput("\t");
-	expect(comp.currentTab, `Tab should advance to tools: ${comp.currentTab}`).toBe(
-		"tools",
+	expect(comp.currentTab, `Tab should advance to goals: ${comp.currentTab}`).toBe(
+		"goals",
 	);
-	comp.handleInput("5");
-	expect(comp.currentTab, "key 5 should switch to turns").toBe("turns");
+	comp.handleInput("6");
+	expect(comp.currentTab, "key 6 should switch to turns").toBe("turns");
 	comp.handleInput("\x1b");
 	expect(closed, "Esc on the main page should close the window").toBe(1);
 	comp.dispose();
@@ -898,7 +905,7 @@ it("cost view: runStewardCommand opens openCost by default and --plain falls bac
 		openedTabs.length === 3 &&
 			openedTabs[0] === "default" &&
 			openedTabs[1] === "agents" &&
-			openedTabs[2] === "cache",
+			openedTabs[2] === "diag",
 		`openCost received the wrong tab: ${JSON.stringify(openedTabs)}`,
 	).toBeTruthy();
 	expect(notices.length, "opening the window should not emit extra notify text").toBe(0);
@@ -1078,41 +1085,34 @@ it("cost view: long member names keep columns aligned, the right progress bar in
 		"zh").map((l) => stripTerminalSequences(l));
 		const joined = plainLines.join("\n");
 		expect(
-			/\{\{PERSON_tqx[^\s]*\s+11117580 tok/.test(joined) &&
+			/\{\{PERSON_tqx[^\s]*\s+11\.1M tok/.test(joined) &&
 				!joined.includes("(pei)"),
 			`@${width} long codename should truncate without (pei): ${joined}`,
 		).toBeTruthy();
 		expect(
-			/Glen\s+128105089 tok/.test(joined) && !joined.includes("Glen(gu)"),
+			/Glen\s+128\.1M tok/.test(joined) && !joined.includes("Glen(gu)"),
 			`@${width} must show only Glen's codename: ${joined}`,
 		).toBeTruthy();
 
 		const memberLines = plainLines.filter(
-			(l) => /\d+ tok/.test(l) && (l.includes("█") || l.includes("░")),
+			(l) => /[\d.]+[kMB]? tok/.test(l) && (l.includes("█") || l.includes("░")),
 		);
 		expect(
 			memberLines.length,
 			`@${width} should render all 4 member rows, actual ${memberLines.length}`,
 		).toBe(4);
 
-		// Check that each member row's right-hand progress-bar start column, the tok column end and the closing bracket all line up with no dropped row.
+		// Check that each member row's token-proportion bar start column and the tok unit column align across all rows.
 		const barStarts = new Set();
 		const tokEnds = new Set();
 		for (const ml of memberLines) {
-			const barMatch = /[█░]{6,8}\s*│$/.exec(ml);
-			if (!barMatch) throw new Error(`@${width} member row is missing its right progress bar: ${ml}`);
+			const barMatch = /[█░]{6,24}/.exec(ml);
+			if (!barMatch) throw new Error(`@${width} member row is missing its token bar: ${ml}`);
 			const barStartCol = visibleWidth(ml.slice(0, barMatch.index));
 			barStarts.add(barStartCol);
 			const tokIdx = ml.indexOf(" tok");
 			expect(tokIdx, `member row is missing tok: ${ml}`).not.toBe(-1);
 			tokEnds.add(visibleWidth(ml.slice(0, tokIdx)));
-			const openBracket = ml.indexOf("[");
-			if (openBracket !== -1) {
-				expect(
-					ml.indexOf("]", openBracket),
-					`model label bracket is unclosed: ${ml}`,
-				).toBeGreaterThan(openBracket);
-			}
 		}
 		expect(
 			barStarts.size,
@@ -1130,7 +1130,7 @@ it("cost view: goal-tree tab aggregates subtree duration/tokens/cost by top-leve
 	expect(parseCostArgs("goals").tab, "goals should select the goal tree tab").toBe(
 		"goals",
 	);
-	expect(parseCostArgs("6").tab, "number 6 should select the goal tree tab").toBe("goals");
+	expect(parseCostArgs("4").tab, "number 4 should select the goal tree tab").toBe("goals");
 
 	const snap = buildCostSnapshot({
 		members: [],
@@ -1407,15 +1407,15 @@ it("cost view: wide screens no longer hard-truncate long goal-tree titles, membe
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
-		agentsPlain.includes(longModel),
-		`agents@140 should show the full model name instead of hard-cutting at 18 columns: \n${agentsPlain}`,
+		agentsPlain.includes("claude-sonnet-4-5-20250929"),
+		`agents@140 should show the full short model name instead of hard-cutting at 18 columns: \n${agentsPlain}`,
 	).toBeTruthy();
 
 	const overviewPlain = renderCostView(
 		snap,
 		{
 			tab: "overview",
-			sortKey: "cost",
+			sortKey: "total",
 			cursor: 0,
 			scroll: 0,
 			detailScroll: 0,
@@ -1428,9 +1428,8 @@ it("cost view: wide screens no longer hard-truncate long goal-tree titles, membe
 		.map((l) => stripTerminalSequences(l))
 		.join("\n");
 	expect(
-		overviewPlain.includes(`[${longModel}]`) ||
-			overviewPlain.includes("claude-sonnet-4-5-20250929]"),
-		`overview@150 model labels should not be hard-cut at 20 columns: \n${overviewPlain}`,
+		/Alex\s+50\.0k tok/.test(overviewPlain),
+		`overview@150 should show unified compact token ranking: \n${overviewPlain}`,
 	).toBeTruthy();
 });
 
@@ -1511,44 +1510,44 @@ it("cost view: scrolling past the list/detail bottom then one reverse pageUp tak
 		() => {},
 	);
 	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
-	const firstTool = (text: string): string => {
-		const match = /(?:tool|bulk)_\d\d/.exec(text);
-		expect(match, `tool tab should show a tool name: \n${text.slice(0, 200)}`).toBeTruthy();
-		if (!match) throw new Error(`tool name did not appear: ${text.slice(0, 200)}`);
-		return match[0];
+	const firstDiagLine = (text: string): string => {
+		const lines = text.split("\n").filter((l) => l.startsWith("│ ") && l.trim().length > 4);
+		expect(lines.length, `diag tab should render scrollable lines: \n${text.slice(0, 200)}`).toBeGreaterThan(0);
+		return lines[0]!;
 	};
 	try {
-		comp.handleInput("3");
-		const topAtStart = firstTool(plainText());
+		comp.handleInput("5");
+		const topAtStart = firstDiagLine(plainText());
 		expect(
-			topAtStart,
-			`the tool list top should be the costliest tool_00: ${topAtStart}`,
-		).toBe("tool_00");
+			topAtStart.includes("缓存健康与压缩开销"),
+			`the diag tab top should start with the first section header: ${topAtStart}`,
+		).toBe(true);
 		// Scroll to the bottom the render confirmed first (that frame hands the bound to the input side).
-		for (let i = 0; i < 10; i++) comp.handleInput("\x1b[6~");
-		const topAtBottom = firstTool(plainText());
+		for (let i = 0; i < 20; i++) comp.handleInput("\x1b[6~");
+		const topAtBottom = firstDiagLine(plainText());
+		expect(topAtBottom, "scrolling down should move past the top section").not.toBe(topAtStart);
 		// Critical path: from the rendered bottom, press PageDown then PageUp without a render in between.
 		for (let i = 0; i < 3; i++) comp.handleInput("\x1b[6~");
 		comp.handleInput("\x1b[5~");
-		const topAfterUp = firstTool(plainText());
+		const topAfterUp = firstDiagLine(plainText());
 		expect(
 			topAfterUp,
-			`press PgDn then PgUp before a merged repaint; the last frame should move up: still at ${topAfterUp} (bottom ${topAtBottom}）`,
+			`press PgDn then PgUp before a merged repaint; the last frame should move up: still at ${topAfterUp} (bottom ${topAtBottom})`,
 		).not.toBe(topAtBottom);
 
 		// Mouse wheel and keys share the same clamping path.
-		for (let i = 0; i < 20; i++) comp.handleMouse(wheel(1));
-		const wheelBottom = firstTool(plainText());
+		for (let i = 0; i < 40; i++) comp.handleMouse(wheel(1));
+		const wheelBottom = firstDiagLine(plainText());
 		comp.handleMouse(wheel(1));
 		comp.handleMouse(wheel(-1));
-		const wheelAfterUp = firstTool(plainText());
+		const wheelAfterUp = firstDiagLine(plainText());
 		expect(
 			wheelAfterUp,
-			`after wheel-to-bottom, one more down then one up; the last frame should move up: still at ${wheelAfterUp} (bottom ${wheelBottom}）`,
+			`after wheel-to-bottom, one more down then one up; the last frame should move up: still at ${wheelAfterUp} (bottom ${wheelBottom})`,
 		).not.toBe(wheelBottom);
 
 		// The turn detail popup gets the same reverse-step check with no render in between.
-		comp.handleInput("5");
+		comp.handleInput("6");
 		plainText();
 		comp.handleInput("\r");
 		const opened = plainText();
@@ -1566,40 +1565,40 @@ it("cost view: scrolling past the list/detail bottom then one reverse pageUp tak
 			"after detail scroll-to-bottom, PgDn then PgUp should move the last frame up",
 		).not.toBe(detailAtBottom);
 
-		// An empty-state frame must zero the tool/cache page input bound instead of inheriting the previous page's leftover bound.
+		// An empty-state frame must zero the diag/team page input bound instead of inheriting the previous page's leftover bound.
 		const palette = createPalette(fakeTheme("dark"), false);
 		const emptySnap = buildCostSnapshot({
 			members: [],
 			metrics: [],
 			traces: [],
 		});
-		const emptyToolsState: CostViewState = {
-			tab: "tools",
-			sortKey: "cost",
+		const emptyDiagState: CostViewState = {
+			tab: "diag",
+			sortKey: "total",
 			cursor: 0,
 			scroll: 9,
 			detailScroll: 0,
 			scrollLimit: 999,
 			showHelp: false,
 		};
-		renderCostView(emptySnap, emptyToolsState, 100, 24, palette, undefined, "zh");
+		renderCostView(emptySnap, emptyDiagState, 100, 24, palette, undefined, "zh");
 		expect(
-			emptyToolsState.scrollLimit,
-			`the tools tab limit should reset to zero without traces: ${emptyToolsState.scrollLimit}`,
+			emptyDiagState.scrollLimit,
+			`the diag tab limit should reset to zero without traces: ${emptyDiagState.scrollLimit}`,
 		).toBe(0);
-		const emptyCacheState: CostViewState = {
-			tab: "cache",
-			sortKey: "cost",
+		const emptyTeamState: CostViewState = {
+			tab: "team",
+			sortKey: "total",
 			cursor: 0,
 			scroll: 9,
 			detailScroll: 0,
 			scrollLimit: 999,
 			showHelp: false,
 		};
-		renderCostView(emptySnap, emptyCacheState, 100, 24, palette, undefined, "zh");
+		renderCostView(emptySnap, emptyTeamState, 100, 24, palette, undefined, "zh");
 		expect(
-			emptyCacheState.scrollLimit,
-			`the cache tab limit should reset to zero without misses: ${emptyCacheState.scrollLimit}`,
+			emptyTeamState.scrollLimit,
+			`the team tab limit should reset to zero without timeline: ${emptyTeamState.scrollLimit}`,
 		).toBe(0);
 	} finally {
 		comp.dispose();
@@ -1707,7 +1706,7 @@ it("cost view: after a live list shrink, Enter opens the detail for the current 
 	const plainText = () => stripTerminalSequences(comp.render(100).join("\n"));
 	try {
 		// Member list: after shrinking to still 2 rows with the cursor on the old last row, the first Up must select the previous row and Enter must open it.
-		comp.handleInput("2");
+		comp.handleInput("3");
 		plainText();
 		comp.handleInput("\x1b[6~");
 		plainText();
@@ -1729,7 +1728,7 @@ it("cost view: after a live list shrink, Enter opens the detail for the current 
 		input.members = [];
 		notifyChange();
 		expect(
-			plainText().includes("成员明细与模型分布"),
+			plainText().includes("成员明细与效能"),
 			"the members page should redraw with the shortened list",
 		).toBeTruthy();
 		comp.handleInput("\r");
@@ -1741,7 +1740,7 @@ it("cost view: after a live list shrink, Enter opens the detail for the current 
 		comp.handleInput("\x1b");
 
 		// Turn list: cursor left on item 3 while the list shrinks to just the newest one.
-		comp.handleInput("5");
+		comp.handleInput("6");
 		plainText();
 		comp.handleInput("\x1b[6~");
 		plainText();
@@ -1756,7 +1755,7 @@ it("cost view: after a live list shrink, Enter opens the detail for the current 
 		comp.handleInput("\x1b");
 
 		// Goal tree: cursor left on row 3 while the tree shrinks to only the root goal.
-		comp.handleInput("6");
+		comp.handleInput("4");
 		plainText();
 		comp.handleInput("\x1b[6~");
 		plainText();
@@ -1818,10 +1817,10 @@ it("cost view: a live refresh removing the detail target closes the popup and re
 	// A live refresh removes the detail target: press keys without repainting first and the keyboard must already be restored.
 	input.members = input.members.filter((m) => m.name !== "w1");
 	onChange();
-	comp.handleInput("5");
+	comp.handleInput("6");
 	expect(
 		comp.currentTab,
-		`after the detail target disappears, key 5 should switch to turns; actual ${comp.currentTab}`,
+		`after the detail target disappears, key 6 should switch to turns; actual ${comp.currentTab}`,
 	).toBe("turns");
 	const turnsPlain = plainText();
 	expect(
@@ -1831,7 +1830,7 @@ it("cost view: a live refresh removing the detail target closes the popup and re
 	expect(closed, "switching tabs should not close the window").toBe(0);
 
 	// Refresh while the target still exists: the detail is kept and scroll / Esc behave as usual.
-	comp.handleInput("2");
+	comp.handleInput("3");
 	plainText();
 	comp.handleInput("\r");
 	const keeper = plainText();
@@ -1861,7 +1860,7 @@ it("cost view: a live refresh removing the detail target closes the popup and re
 	expect(closed, "detail interaction should not close the window").toBe(0);
 
 	// Turn detail matches on turnRecordKey; after the target is removed the number keys recover immediately too.
-	comp.handleInput("5");
+	comp.handleInput("6");
 	input.traces = [
 		{
 			version: 1,
@@ -1919,22 +1918,25 @@ it("cost view: six-tab UI copy is all English in the default en locale (zh liter
 	const palette = createPalette(fakeTheme("dark"), false);
 	const snap = buildCostSnapshot(makeRichSnapshotInput());
 	const zhUiTokens = [
-		"成员用量与费用",
+		"Token 排行",
+		"成员明细",
+		"团队状态泳道",
+		"效能要点",
 		"暂无",
 		"排序",
 		"切页",
 		"回合详情",
 		"目标任务详情",
 		"按大目标归因",
-		"热门工具",
-		"压缩税",
+		"高频工具",
+		"缓存健康",
 		"唤醒来源",
 		"关闭窗口",
 	];
 	const en = (tab: string, showHelp = false, w = 140, h = 32): string =>
 		renderCostView(
 			snap,
-			{ tab: tab as CostViewState["tab"], sortKey: "cost", cursor: 0, scroll: 0, detailScroll: 0, showHelp },
+			{ tab: tab as CostViewState["tab"], sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp },
 			w,
 			h,
 			palette,
@@ -1953,7 +1955,7 @@ it("cost view: six-tab UI copy is all English in the default en locale (zh liter
 		expect(plain.includes(pickCostTabLabelForTest(tabObj.key)), `en ${tabObj.key} should show the English tab label`).toBeTruthy();
 	}
 	const helpPlain = en("overview", true, 130, 40);
-	expect(helpPlain.includes("Cost analysis window shortcuts"), `en help popup title: \n${helpPlain.slice(0, 200)}`).toBeTruthy();
+	expect(helpPlain.includes("Cost & efficiency window shortcuts"), `en help popup title: \n${helpPlain.slice(0, 200)}`).toBeTruthy();
 	for (const token of zhUiTokens) {
 		expect(helpPlain.includes(token), `en help dialog must not retain zh UI copy \`${token}\``).toBe(false);
 	}
@@ -1963,11 +1965,11 @@ it("cost view: six-tab UI copy is all English in the default en locale (zh liter
 function pickCostTabLabelForTest(key: string): string {
 	const labels: Record<string, string> = {
 		overview: "Overview",
+		team: "Efficiency",
 		agents: "Members",
-		tools: "Tools & comms",
-		cache: "Cache & fold",
+		goals: "Goal tree",
+		diag: "Diagnostics",
 		turns: "Turns",
-		"goals": "Goal tree",
 	};
 	return labels[key] ?? "";
 }
@@ -2120,4 +2122,149 @@ it("cost view: triggerLabel is bilingual for all kinds (en has zero CJK, zh keep
 		expect(en, `en triggerLabel(${triggers[i]!.kind}) verbatim: ${en}`).toBe(expectedEn[i]!);
 		expect(zh, `zh triggerLabel(${triggers[i]!.kind}) verbatim: ${zh}`).toBe(expectedZh[i]!);
 	}
+});
+
+it("cost view: team efficiency tab, token-first ranking and plain activity report stay clean and bilingual across widths", () => {
+	const t0 = 1_760_000_000_000;
+	const gap = 20 * 60 * 1000;
+	const snap = buildCostSnapshot({
+		now: t0 + gap + 30_000,
+		boss: {
+			usage: { input: 200, output: 100, cacheRead: 1700, cacheWrite: 0, total: 2000 },
+			cost: 5.0,
+		},
+		members: [
+			{
+				who: "Lin(w1)",
+				name: "w1",
+				role: "worker",
+				hiredAt: t0,
+				tokens: 15_000,
+				cost: 0.05,
+				usage: { input: 1000, output: 500, cacheRead: 13_500, cacheWrite: 0, total: 15_000 },
+				model: "magpie/opendesign/deepseek-v4",
+			},
+			{
+				who: "Yu(w2)",
+				name: "w2",
+				role: "reviewer",
+				hiredAt: t0,
+				tokens: 0,
+				cost: 0,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				model: "magpie/opendesign/deepseek-v4",
+			},
+		],
+		metrics: [
+			{
+				version: 1,
+				taskId: "t-eff-1",
+				member: "w1",
+				codename: "Lin",
+				role: "worker",
+				department: "",
+				status: "done",
+				startedAt: t0 + 2_000,
+				finishedAt: t0 + 45_000,
+				durationMs: 43_000,
+				usage: { input: 1000, output: 500, cacheRead: 13_500, cacheWrite: 0, total: 15_000 },
+				cost: 0.05,
+				worktree: false,
+				retries: 0,
+				round: 1,
+			},
+		],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-eff-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Lin",
+				department: "",
+				text: "audit cost view",
+				outcome: "done",
+				createdAt: t0 + 2_000,
+				finishedAt: t0 + 45_000,
+				durationMs: 43_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		],
+		traces: [
+			{
+				version: 1,
+				kind: "turn",
+				ts: t0 + 5_000,
+				agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+				model: { provider: "magpie", id: "expensive-boss" },
+				trigger: { kind: "user" },
+				action: { stopReason: "toolUse", textChars: 30, thinkingChars: 0, toolCalls: [{ name: "wait", argsChars: 2 }] },
+				usage: { input: 100, cacheRead: 900, cacheWrite: 0, output: 50, total: 1050, cost: 2.5 },
+				compression: { kind: "none" },
+				durationMs: 5_000,
+			},
+			{
+				version: 1,
+				kind: "turn",
+				ts: t0 + 20_000,
+				taskId: "t-eff-1",
+				agent: { name: "w1", codename: "Lin", role: "worker", department: "" },
+				model: { provider: "magpie", id: "deepseek-v4" },
+				trigger: { kind: "task_assign", from: "boss" },
+				action: { stopReason: "toolUse", textChars: 100, thinkingChars: 0, toolCalls: [{ name: "deliver", argsChars: 80 }] },
+				usage: { input: 1000, cacheRead: 13_500, cacheWrite: 0, output: 500, total: 15_000, cost: 0.05 },
+				compression: { kind: "none" },
+				durationMs: 15_000,
+			},
+			{
+				version: 1,
+				kind: "turn",
+				ts: t0 + 45_000 + gap + 5_000,
+				agent: { name: "boss", codename: "boss", role: "boss", department: "" },
+				model: { provider: "magpie", id: "expensive-boss" },
+				trigger: { kind: "report", from: "w1" },
+				action: { stopReason: "stop", textChars: 40, thinkingChars: 0, toolCalls: [] },
+				usage: { input: 100, cacheRead: 800, cacheWrite: 0, output: 50, total: 950, cost: 2.5 },
+				compression: { kind: "none" },
+				durationMs: 5_000,
+			},
+		],
+	});
+
+	// Token-first ordering puts w1 (15k tok, $0.05) ahead of expensive boss (2k tok, $5.00).
+	expect(snap.agents[0]?.name).toBe("w1");
+	expect(snap.activity.trimmedGaps).toHaveLength(1);
+
+	const palette = createPalette(fakeTheme("dark"), false);
+	for (const lang of ["en", "zh"] as const) {
+		for (const [w, h] of [[60, 18], [100, 28], [140, 36]] as const) {
+			const lines = renderCostView(
+				snap,
+				{ tab: "team", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false },
+				w,
+				h,
+				palette,
+				undefined,
+				lang,
+			);
+			expect(lines.length).toBe(h);
+			for (const l of lines) expect(visibleWidth(l)).toBe(w);
+			const plain = stripTerminalSequences(lines.join("\n"));
+			if (lang === "en") {
+				expect(/[\u4e00-\u9fff]/.test(plain), `en team@${w}x${h} leaked CJK: ${plain}`).toBe(false);
+			}
+			expect(plain.includes("Lin") && !plain.includes("Lin(w1)"), `team@${w}x${h} should hide English ID`).toBe(true);
+		}
+	}
+
+	const plainEn = costMod.renderActivityPlain(snap.activity, "en").join("\n");
+	expect(plainEn).toContain("Team efficiency:");
+	expect(plainEn).toContain("Staff utilization (2):");
+	expect(/[\u4e00-\u9fff]/.test(plainEn)).toBe(false);
+
+	const plainZh = costMod.renderActivityPlain(snap.activity, "zh").join("\n");
+	expect(plainZh).toContain("团队效能：");
+	expect(plainZh).toContain("下属利用率（2 人）");
 });

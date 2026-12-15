@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -4161,19 +4162,44 @@ export class StewardRuntime {
 			.map((member) => {
 				const { usage, cost } = this.usageOf(member.name);
 				const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
+				const parsedHired = Date.parse(member.hiredAt);
 				return {
 					// The report row is rendered straight into `/steward cost` notify text, and a hand-edited team.json can put ESC/C1 in either field,
 					// so both halves are sanitized here, the same way every other dynamic value is.
 					who: `${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)})`,
 					name: member.name,
 					role: member.role,
+					...(member.department ? { department: member.department } : {}),
+					...(Number.isFinite(parsedHired) ? { hiredAt: parsedHired } : {}),
 					tokens: usage.total,
 					cost,
 					usage,
 					...(model ? { model } : {}),
 				};
 			})
-			.sort((a, b) => b.cost - a.cost);
+			.sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
+	}
+
+	costRoster(): ActivityRosterEntry[] {
+		this.reload();
+		const entries: ActivityRosterEntry[] = [];
+		const activeNames = new Set<string>();
+		for (const member of Object.values(this.team.members)) {
+			activeNames.add(member.name);
+			const parsedHired = Date.parse(member.hiredAt);
+			entries.push({
+				name: member.name,
+				codename: sanitizeCellText(member.codename),
+				role: member.role,
+				department: member.department,
+				...(Number.isFinite(parsedHired) ? { hiredAt: parsedHired } : {}),
+			});
+		}
+		for (const [name, retiredAt] of Object.entries(this.team.tombstones ?? {})) {
+			if (activeNames.has(name) || !Number.isFinite(retiredAt)) continue;
+			entries.push({ name, retiredAt });
+		}
+		return entries;
 	}
 
 	taskMetrics(): TaskMetricRecord[] {

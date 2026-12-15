@@ -31,7 +31,7 @@ import { describeRequest, loadApproval, type HireRequest } from "../team/approva
 import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
-import { buildCostGoalRows, CostOverlayController, parseCostArgs, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
+import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
@@ -368,6 +368,7 @@ export interface StewardCommandDeps {
 		members(): string[];
 		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string }>;
 		costReport(): CostReportRow[];
+		costRoster?(): import("../workflow/activity.js").ActivityRosterEntry[];
 		syncBossUsage?(
 			sessionId: string | undefined,
 			sessionStats: { usage: import("../team/types.js").MemberUsage; cost: number } | undefined,
@@ -751,6 +752,21 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail, lang });
+			const traces = runtime.tokenTraces?.() ?? [];
+			const roster = runtime.costRoster?.() ?? [];
+			if (traces.length > 0 || metrics.length > 0) {
+				const snap = buildCostSnapshot({
+					...(boss ? { boss } : {}),
+					members: rows,
+					metrics,
+					traces,
+					tasks,
+					taskHistory,
+					roster,
+				});
+				const actLines = renderActivityPlain(snap.activity, lang);
+				if (actLines.length > 0) lines.push("", ...actLines);
+			}
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
 				const goalLines = renderGoalTreePlain(goalRows, lang);
@@ -1109,6 +1125,7 @@ export default function (pi: ExtensionAPI) {
 						traces: runtime?.tokenTraces() ?? [],
 						tasks: runtime?.inFlightTasks() ?? [],
 						taskHistory: runtime?.taskHistory() ?? [],
+						roster: runtime?.costRoster?.() ?? [],
 					};
 				},
 				getViewConfig: () =>

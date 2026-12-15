@@ -371,15 +371,15 @@ const HELP_ENTRIES = {
 	},
 	cost: {
 		group: "insights",
-		summary: h("Open the Token / cost analysis window or print a plain-text report", "打开 Token / 费用分析窗口或输出纯文本报表"),
+		summary: h("Open the cost & team-efficiency window or print a plain-text report", "打开成本与效能分析窗口或输出纯文本报表"),
 		usage: [
-			h("/steward cost [tab] [--detail|-d]            open the full-screen analysis window", "/steward cost [页签] [--detail|-d]            打开全屏分析窗口"),
-			h("/steward cost --plain [-d]                   print a plain-text cost summary (aliases -p / plain)", "/steward cost --plain [-d]                    输出纯文本费用汇总（别名 -p / plain）"),
+			h("/steward cost [tab] [--detail|-d]            open the full-screen cost & efficiency window", "/steward cost [页签] [--detail|-d]            打开全屏成本与效能窗口"),
+			h("/steward cost --plain [-d]                   print a plain-text cost & efficiency summary (aliases -p / plain)", "/steward cost --plain [-d]                    输出纯文本费用与效能汇总（别名 -p / plain）"),
 		],
 		details: [
 			h(
-				"Optional initial tab: `overview`(1) summary, `agents`(2) members, `tools`(3) tools, `cache`(4) cache, `turns`(5) turn stream, `goals`(6) goal-tree attribution.",
-				"可选初始页签：`overview`(1) 总览、`agents`(2) 成员、`tools`(3) 工具、`cache`(4) 缓存、`turns`(5) 回合流水、`goals`(6) 目标树归因。",
+				"Optional initial tab: `overview`(1) summary, `team`(2) efficiency swimlane & bottlenecks, `agents`(3) members, `goals`(4) goal tree, `diag`(5) diagnostics (cache/tools/comms), `turns`(6) turn stream.",
+				"可选初始页签：`overview`(1) 总览、`team`(2) 团队效能与泳道、`agents`(3) 成员、`goals`(4) 目标树、`diag`(5) 诊断（缓存/工具/沟通）、`turns`(6) 回合流水。",
 			),
 			h(
 				"Offline logs can also be analyzed with the terminal script: `pnpm analyze:tokens -- --team <team>`.",
@@ -388,7 +388,7 @@ const HELP_ENTRIES = {
 		],
 		examples: [
 			h("/steward cost", "/steward cost"),
-			h("/steward cost goals", "/steward cost goals"),
+			h("/steward cost team", "/steward cost team"),
 			h("/steward cost goals --plain", "/steward cost goals --plain"),
 			h("/steward cost --plain --detail", "/steward cost --plain --detail"),
 		],

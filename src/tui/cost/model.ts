@@ -1,5 +1,11 @@
 import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { ZERO_USAGE, type Role } from "../../team/types.js";
+import {
+	buildTeamActivity,
+	computeEffectiveSpanMs,
+	type ActivityRosterEntry,
+	type TeamActivitySnapshot,
+} from "../../workflow/activity.js";
 import { taskDisplayTitle } from "../../workflow/brief.js";
 import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
 import {
@@ -8,19 +14,27 @@ import {
 	type TokenTraceRecord,
 	type TraceUsageTotals,
 } from "../../workflow/token-trace.js";
-import type { CostAgentRow, CostArgResult, CostGoalRow, CostSnapshot, CostSnapshotInput, CostSortKey, CostTab } from "./types.js";
 import { sanitizeCellText } from "../view/canvas.js";
+import type {
+	CostAgentRow,
+	CostArgResult,
+	CostGoalRow,
+	CostSnapshot,
+	CostSnapshotInput,
+	CostSortKey,
+	CostTab,
+} from "./types.js";
 
 export const COST_TABS: readonly { key: CostTab; num: string; label: BilingualText; shortLabel: BilingualText }[] = [
 	{ key: "overview", num: "1", label: { en: "Overview", zh: "总览" }, shortLabel: { en: "Sum", zh: "总览" } },
-	{ key: "agents", num: "2", label: { en: "Members", zh: "成员" }, shortLabel: { en: "Mbr", zh: "成员" } },
-	{ key: "tools", num: "3", label: { en: "Tools & comms", zh: "工具与沟通" }, shortLabel: { en: "Tool", zh: "工具" } },
-	{ key: "cache", num: "4", label: { en: "Cache & fold", zh: "缓存与压缩" }, shortLabel: { en: "Cache", zh: "缓存" } },
-	{ key: "turns", num: "5", label: { en: "Turns", zh: "明细流水" }, shortLabel: { en: "Turn", zh: "流水" } },
-	{ key: "goals", num: "6", label: { en: "Goal tree", zh: "目标树" }, shortLabel: { en: "Goal", zh: "目标" } },
+	{ key: "team", num: "2", label: { en: "Efficiency", zh: "效能" }, shortLabel: { en: "Eff", zh: "效能" } },
+	{ key: "agents", num: "3", label: { en: "Members", zh: "成员" }, shortLabel: { en: "Mbr", zh: "成员" } },
+	{ key: "goals", num: "4", label: { en: "Goal tree", zh: "目标树" }, shortLabel: { en: "Goal", zh: "目标" } },
+	{ key: "diag", num: "5", label: { en: "Diagnostics", zh: "诊断" }, shortLabel: { en: "Diag", zh: "诊断" } },
+	{ key: "turns", num: "6", label: { en: "Turns", zh: "流水" }, shortLabel: { en: "Turn", zh: "流水" } },
 ];
 
-export const COST_SORT_ORDER: readonly CostSortKey[] = ["cost", "output", "total", "cache", "turns"];
+export const COST_SORT_ORDER: readonly CostSortKey[] = ["total", "output", "active", "cost", "cache", "turns"];
 
 /** Digit hotkey (the `num` of a tab) → tab index, derived from the tab list so adding a tab needs no second edit. */
 export function tabIndexForDigit(data: string, tabs: readonly { num: string }[] = COST_TABS): number {
@@ -29,12 +43,14 @@ export function tabIndexForDigit(data: string, tabs: readonly { num: string }[] 
 
 export function sortKeyLabel(key: CostSortKey, lang: StewardLanguage = "en"): string {
 	switch (key) {
-		case "cost":
-			return pickLang(lang, { en: "Cost", zh: "费用" });
-		case "output":
-			return pickLang(lang, { en: "Output", zh: "输出" });
 		case "total":
 			return pickLang(lang, { en: "Total tok", zh: "总Token" });
+		case "output":
+			return pickLang(lang, { en: "Output", zh: "输出" });
+		case "active":
+			return pickLang(lang, { en: "Running%", zh: "运行率" });
+		case "cost":
+			return pickLang(lang, { en: "Cost", zh: "费用" });
 		case "cache":
 			return pickLang(lang, { en: "Cache hit", zh: "缓存命中" });
 		case "turns":
@@ -44,14 +60,14 @@ export function sortKeyLabel(key: CostSortKey, lang: StewardLanguage = "en"): st
 
 export function nextSortKey(current: CostSortKey): CostSortKey {
 	const idx = COST_SORT_ORDER.indexOf(current);
-	return COST_SORT_ORDER[(idx + 1) % COST_SORT_ORDER.length] ?? "cost";
+	return COST_SORT_ORDER[(idx + 1) % COST_SORT_ORDER.length] ?? "total";
 }
 
 /**
-  * Parse the sub-arguments of `/steward cost`:
-  * - `--plain` / `-p` / `plain` / `text` -> plain-text notify output (works without a window, and for E2E text checks)
-  * - `detail` / `--detail` / `-d` -> jump straight to the `agents` tab in the window, expand details in plain mode
-  * - `overview` / `agents` / `tools` / `cache` / `turns` (or `1`..`5`) -> initial tab
+ * Parse the sub-arguments of `/steward cost`:
+ * - `--plain` / `-p` / `plain` / `text` -> plain-text notify output (works without a window, and for E2E text checks)
+ * - `detail` / `--detail` / `-d` -> jump straight to the `agents` tab in the window, expand details in plain mode
+ * - `overview` / `team` / `agents` / `goals` / `diag` / `turns` (or `1`..`6`, plus legacy aliases `tools`/`cache`/`bili`) -> initial tab
  */
 export function parseCostArgs(restText: string): CostArgResult {
 	const tokens = restText
@@ -74,16 +90,34 @@ export function parseCostArgs(restText: string): CostArgResult {
 		}
 		if (tok === "overview" || tok === "summary" || tok === "1") {
 			tab = "overview";
-		} else if (tok === "agents" || tok === "agent" || tok === "members" || tok === "member" || tok === "2") {
+		} else if (
+			tok === "team" ||
+			tok === "efficiency" ||
+			tok === "eff" ||
+			tok === "parallel" ||
+			tok === "concurrency" ||
+			tok === "2"
+		) {
+			tab = "team";
+		} else if (tok === "agents" || tok === "agent" || tok === "members" || tok === "member" || tok === "3") {
 			tab = "agents";
-		} else if (tok === "tools" || tok === "tool" || tok === "edges" || tok === "edge" || tok === "3") {
-			tab = "tools";
-		} else if (tok === "cache" || tok === "bili" || tok === "compaction" || tok === "4") {
-			tab = "cache";
-		} else if (tok === "turns" || tok === "turn" || tok === "log" || tok === "logs" || tok === "trace" || tok === "5") {
-			tab = "turns";
-		} else if (tok === "goals" || tok === "goal" || tok === "tree" || tok === "tasks" || tok === "6") {
+		} else if (tok === "goals" || tok === "goal" || tok === "tree" || tok === "tasks" || tok === "4") {
 			tab = "goals";
+		} else if (
+			tok === "diag" ||
+			tok === "diagnostics" ||
+			tok === "tools" ||
+			tok === "tool" ||
+			tok === "edges" ||
+			tok === "edge" ||
+			tok === "cache" ||
+			tok === "bili" ||
+			tok === "compaction" ||
+			tok === "5"
+		) {
+			tab = "diag";
+		} else if (tok === "turns" || tok === "turn" || tok === "log" || tok === "logs" || tok === "trace" || tok === "6") {
+			tab = "turns";
 		}
 	}
 
@@ -172,7 +206,13 @@ function buildAgentRow(params: {
 		errors: tr?.errors ?? 0,
 		biliTurns: tr?.biliTurns ?? 0,
 		...(topModel ? { topModel } : {}),
-		...(taskStat ? { runs: taskStat.runs, failed: taskStat.failed, ...(taskStat.cancelled > 0 ? { cancelled: taskStat.cancelled } : {}) } : {}),
+		...(taskStat
+			? {
+					runs: taskStat.runs,
+					failed: taskStat.failed,
+					...(taskStat.cancelled > 0 ? { cancelled: taskStat.cancelled } : {}),
+				}
+			: {}),
 	};
 }
 
@@ -215,18 +255,27 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		);
 	}
 
+	const rosterMerged = new Map<string, ActivityRosterEntry>();
+	for (const entry of input.roster ?? []) {
+		if (!entry.name) continue;
+		rosterMerged.set(entry.name, { ...entry });
+	}
+
 	for (const row of input.members) {
 		const { name, codename } = extractWhoParts(row.who, row.name);
 		if (!name || name === "boss") continue;
 		const tr = traceByAgent.get(name);
 		const liveUsage = row.usage ?? { ...ZERO_USAGE, total: row.tokens };
+		const resolvedCodename = tr?.codename || codename;
+		const resolvedRole = row.role ?? tr?.role ?? "worker";
+		const resolvedDept = row.department || tr?.department || "";
 		agentMap.set(
 			name,
 			buildAgentRow({
 				name,
-				codename: tr?.codename || codename,
-				role: row.role ?? tr?.role ?? "worker",
-				department: tr?.department ?? "",
+				codename: resolvedCodename,
+				role: resolvedRole,
+				department: resolvedDept,
 				isBoss: false,
 				liveUsage,
 				liveCost: row.cost,
@@ -235,6 +284,15 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 				taskStat: taskByMember.get(name),
 			}),
 		);
+		if (!rosterMerged.has(name) && row.hiredAt !== undefined) {
+			rosterMerged.set(name, {
+				name,
+				codename: resolvedCodename,
+				role: resolvedRole,
+				department: resolvedDept,
+				hiredAt: row.hiredAt,
+			});
+		}
 	}
 
 	// Historical members that were fired but still left consumption in the trace are shown too.
@@ -254,7 +312,39 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		);
 	}
 
-	const agents = sortCostAgents([...agentMap.values()], "cost");
+	const unsortedAgents = [...agentMap.values()];
+	const activity = buildTeamActivity({
+		traces: input.traces,
+		metrics: input.metrics,
+		tasks: input.tasks,
+		taskHistory: input.taskHistory,
+		roster: [...rosterMerged.values()],
+		agentUsage: unsortedAgents.map((a) => ({
+			name: a.name,
+			role: a.role,
+			total: a.usage.total,
+			output: a.usage.output,
+		})),
+		silentGapMs: input.silentGapMs,
+		now,
+	});
+
+	for (const row of unsortedAgents) {
+		const act = activity.agentMap.get(row.name);
+		if (!act) continue;
+		row.runningRate = act.runningRate;
+		row.waitingRate = act.waitingRate;
+		row.idleRate = act.idleRate;
+		row.activeMs = act.runningMs;
+		row.llmMs = act.llmMs;
+		row.toolMs = act.toolMs;
+		row.waitMs = act.waitMs;
+		row.idleMs = act.idleMs;
+		row.presentMs = act.presentMs;
+	}
+
+	// Token-first ranking: order by total tokens descending so expensive boss models never dominate work ranking.
+	const agents = sortCostAgents(unsortedAgents, "total");
 	const totalUsage = emptyTotals();
 	let totalCost = 0;
 	for (const row of agents) {
@@ -268,9 +358,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		totalCost += row.cost;
 	}
 
-	const recentTurns = [...input.traces]
-		.sort((a, b) => b.ts - a.ts)
-		.slice(0, 200);
+	const recentTurns = [...input.traces].sort((a, b) => b.ts - a.ts).slice(0, 200);
 	const { rows: goalRows, rootCount: goalRootCount } = buildCostGoalRows(input);
 
 	return {
@@ -284,6 +372,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		agents,
 		metricsSummary,
 		traceSummary,
+		activity,
 		recentTurns,
 		allTraces: input.traces.slice(),
 		goalRows,
@@ -306,6 +395,7 @@ interface GoalDraftNode {
 	ownDurationMs: number;
 	ownTokens: number;
 	ownCost: number;
+	intervals: Array<[number, number]>;
 	summary?: string;
 	text?: string;
 }
@@ -325,14 +415,21 @@ function makeCostTreePrefixes(ancestorsHasNext: readonly boolean[], isLast: bool
 }
 
 /** Merge metrics / taskHistory / inFlightTasks into a cost task tree attributed by top-level goal. */
-export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "tasks" | "taskHistory">): {
+export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "tasks" | "taskHistory" | "now">): {
 	rows: CostGoalRow[];
 	rootCount: number;
 } {
+	const now = input.now ?? Date.now();
 	const nodes = new Map<string, GoalDraftNode>();
 
 	// 1) metrics accumulate each task's own duration, tokens and cost.
 	for (const m of input.metrics) {
+		const ivs: Array<[number, number]> =
+			m.foldedIntervals && m.foldedIntervals.length > 0
+				? m.foldedIntervals.map(([s, e]) => [s, e])
+				: m.finishedAt > m.startedAt
+					? [[m.startedAt, m.finishedAt]]
+					: [];
 		const prev = nodes.get(m.taskId);
 		if (prev) {
 			prev.ownDurationMs += m.durationMs;
@@ -340,6 +437,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			prev.ownCost += m.cost;
 			prev.status = m.status;
 			prev.activityAt = Math.max(prev.activityAt, m.finishedAt);
+			prev.intervals.push(...ivs);
 			if (!prev.parentTaskId && m.parentTaskId) prev.parentTaskId = m.parentTaskId;
 			if (!prev.rootTaskId && m.rootTaskId) prev.rootTaskId = m.rootTaskId;
 			if (m.title && prev.title === prev.taskId) prev.title = m.title;
@@ -359,6 +457,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 				ownDurationMs: m.durationMs,
 				ownTokens: m.usage.total,
 				ownCost: m.cost,
+				intervals: ivs,
 			});
 		}
 	}
@@ -378,6 +477,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			prev.createdAt = Math.min(prev.createdAt || h.createdAt, h.createdAt);
 			prev.activityAt = Math.max(prev.activityAt, h.finishedAt);
 			if (prev.ownDurationMs === 0) prev.ownDurationMs = h.durationMs;
+			if (prev.intervals.length === 0 && h.finishedAt > h.createdAt) {
+				prev.intervals.push([h.createdAt, h.finishedAt]);
+			}
 			prev.summary = h.summary;
 			prev.text = h.text;
 		} else {
@@ -396,6 +498,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 				ownDurationMs: h.durationMs,
 				ownTokens: 0,
 				ownCost: 0,
+				intervals: h.finishedAt > h.createdAt ? [[h.createdAt, h.finishedAt]] : [],
 				summary: h.summary,
 				text: h.text,
 			});
@@ -406,6 +509,8 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	for (const t of input.tasks ?? []) {
 		const prev = nodes.get(t.taskId);
 		const title = taskDisplayTitle(t.title, t.text) || t.taskId;
+		const start = t.startedAt ?? t.createdAt;
+		const end = Math.max(now, start);
 		if (prev) {
 			prev.title = title;
 			if (t.parentTaskId) prev.parentTaskId = t.parentTaskId;
@@ -415,7 +520,8 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			prev.department = t.department;
 			prev.status = t.state;
 			prev.isLive = true;
-			prev.activityAt = Math.max(prev.activityAt, t.startedAt ?? t.createdAt);
+			prev.activityAt = Math.max(prev.activityAt, start);
+			if (end > start) prev.intervals.push([start, end]);
 			prev.text = t.text;
 		} else {
 			nodes.set(t.taskId, {
@@ -429,10 +535,11 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 				status: t.state,
 				isLive: true,
 				createdAt: t.createdAt,
-				activityAt: t.startedAt ?? t.createdAt,
+				activityAt: start,
 				ownDurationMs: 0,
 				ownTokens: 0,
 				ownCost: 0,
+				intervals: end > start ? [[start, end]] : [],
 				text: t.text,
 			});
 		}
@@ -443,11 +550,12 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	const childrenMap = new Map<string, GoalDraftNode[]>();
 	const roots: GoalDraftNode[] = [];
 	for (const node of nodes.values()) {
-		const pid = node.parentTaskId && node.parentTaskId !== node.taskId && nodes.has(node.parentTaskId)
-			? node.parentTaskId
-			: node.rootTaskId && node.rootTaskId !== node.taskId && nodes.has(node.rootTaskId)
-				? node.rootTaskId
-				: undefined;
+		const pid =
+			node.parentTaskId && node.parentTaskId !== node.taskId && nodes.has(node.parentTaskId)
+				? node.parentTaskId
+				: node.rootTaskId && node.rootTaskId !== node.taskId && nodes.has(node.rootTaskId)
+					? node.rootTaskId
+					: undefined;
 		if (pid) {
 			const list = childrenMap.get(pid) ?? [];
 			list.push(node);
@@ -462,6 +570,8 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		done: number;
 		live: number;
 		durationMs: number;
+		staffWorkMs: number;
+		intervals: Array<[number, number]>;
 		tokens: number;
 		cost: number;
 		maxActivity: number;
@@ -472,24 +582,40 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		if (cached) return cached;
 		const node = nodes.get(id);
 		if (!node || stack.has(id)) {
-			return { tasks: 0, done: 0, live: 0, durationMs: 0, tokens: 0, cost: 0, maxActivity: 0 };
+			return {
+				tasks: 0,
+				done: 0,
+				live: 0,
+				durationMs: 0,
+				staffWorkMs: 0,
+				intervals: [],
+				tokens: 0,
+				cost: 0,
+				maxActivity: 0,
+			};
 		}
 		stack.add(id);
+		const kids = childrenMap.get(id) ?? [];
+		const isBossContainer = node.target === "boss" && kids.length > 0;
 		const res: Rollup = {
 			tasks: 1,
 			done: node.status === "done" ? 1 : 0,
 			live: node.isLive ? 1 : 0,
 			durationMs: node.ownDurationMs,
+			staffWorkMs: isBossContainer ? 0 : node.ownDurationMs,
+			intervals: [...node.intervals],
 			tokens: node.ownTokens,
 			cost: node.ownCost,
 			maxActivity: node.activityAt,
 		};
-		for (const child of childrenMap.get(id) ?? []) {
+		for (const child of kids) {
 			const sub = computeRollup(child.taskId, stack);
 			res.tasks += sub.tasks;
 			res.done += sub.done;
 			res.live += sub.live;
 			res.durationMs += sub.durationMs;
+			res.staffWorkMs += sub.staffWorkMs;
+			res.intervals.push(...sub.intervals);
 			res.tokens += sub.tokens;
 			res.cost += sub.cost;
 			res.maxActivity = Math.max(res.maxActivity, sub.maxActivity);
@@ -503,7 +629,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	roots.sort((a, b) => {
 		const ra = rollups.get(a.taskId)!;
 		const rb = rollups.get(b.taskId)!;
-		return rb.maxActivity - ra.maxActivity || rb.cost - ra.cost || a.taskId.localeCompare(b.taskId);
+		return rb.maxActivity - ra.maxActivity || rb.tokens - ra.tokens || rb.cost - ra.cost || a.taskId.localeCompare(b.taskId);
 	});
 	for (const kids of childrenMap.values()) {
 		kids.sort((a, b) => a.createdAt - b.createdAt || a.taskId.localeCompare(b.taskId));
@@ -516,6 +642,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		visited.add(node.taskId);
 		const r = rollups.get(node.taskId)!;
 		const prefix = makeCostTreePrefixes(ancestorsHasNext, isLast);
+		const treeWallMs = computeEffectiveSpanMs(r.intervals);
 		rows.push({
 			taskId: node.taskId,
 			rootTaskId: rootId,
@@ -536,6 +663,8 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			treeDone: r.done,
 			treeLive: r.live,
 			treeDurationMs: r.durationMs,
+			treeWallMs,
+			treeStaffWorkMs: r.staffWorkMs,
 			treeTokens: r.tokens,
 			treeCost: r.cost,
 			...(node.summary ? { summary: node.summary } : {}),
@@ -569,16 +698,90 @@ export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardL
 				: row.status === "failed"
 					? `[${failed}]`
 					: `[${row.status}]`;
-			const metricsText =
-				row.depth === 0 && row.treeTasks > 1
-					? pickLang(lang, {
-						en: `${row.treeTasks} tasks (${row.treeDone} done${row.treeLive > 0 ? ` / ${row.treeLive} ${live}` : ""})  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
-						zh: `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${formatDuration(row.treeDurationMs)}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
+		const wallMs = row.treeWallMs ?? 0;
+		const staffWorkMs = row.treeStaffWorkMs ?? 0;
+		const timePart =
+			row.depth === 0 && row.treeTasks > 1 && wallMs > 0
+				? pickLang(lang, {
+						en: `wall ${formatDuration(wallMs)} / work ${formatDuration(staffWorkMs || row.treeDurationMs)}`,
+						zh: `墙钟 ${formatDuration(wallMs)} / 工时 ${formatDuration(staffWorkMs || row.treeDurationMs)}`,
 					})
-					: `${formatDuration(row.ownDurationMs)}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
+				: formatDuration(row.depth === 0 && row.treeTasks > 1 ? row.treeDurationMs : row.ownDurationMs);
+		const metricsText =
+			row.depth === 0 && row.treeTasks > 1
+				? pickLang(lang, {
+						en: `${row.treeTasks} tasks (${row.treeDone} done${row.treeLive > 0 ? ` / ${row.treeLive} ${live}` : ""})  ${timePart}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
+						zh: `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${timePart}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
+					})
+				: `${timePart}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
 		// Task titles, targets and statuses are model-authored and this plain tree is spliced straight into `/steward cost --detail`
 		// notify text, so each dynamic value is sanitized before it is joined into the line.
-		lines.push(`  ${row.branchPrefix}${sanitizeCellText(statusMark)} ${sanitizeCellText(row.title)} (${sanitizeCellText(row.targetLabel)})  ${metricsText}`);
+		lines.push(
+			`  ${row.branchPrefix}${sanitizeCellText(statusMark)} ${sanitizeCellText(row.title)} (${sanitizeCellText(row.targetLabel)})  ${metricsText}`,
+		);
+	}
+	return lines;
+}
+
+/** Render a concise plain-text team-efficiency section appended to `/steward cost --plain`. */
+export function renderActivityPlain(activity: TeamActivitySnapshot, lang: StewardLanguage = "en"): string[] {
+	if (!activity.hasTimeline) return [];
+	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
+	const pct = (v: number | undefined): string => (v === undefined ? "-" : `${Math.round(v * 100)}%`);
+	const lines: string[] = [t("Team efficiency:", "团队效能：")];
+
+	const wall = formatDuration(activity.effectiveWallMs);
+	const gapNote =
+		activity.trimmedGaps.length > 0
+			? t(
+					` (trimmed ${activity.trimmedGaps.length} silent gap, ${formatDuration(activity.trimmedGapMs)})`,
+					`（已切 ${activity.trimmedGaps.length} 段静默，共 ${formatDuration(activity.trimmedGapMs)}）`,
+				)
+			: "";
+	lines.push(
+		t(
+			`  Wall clock: ${wall}${gapNote}  avg parallelism: ${activity.avgParallelism.toFixed(1)}x  peak: ${activity.peakParallelism}`,
+			`  有效墙钟：${wall}${gapNote}  平均并行：${activity.avgParallelism.toFixed(1)}×  峰值：${activity.peakParallelism} 人`,
+		),
+	);
+
+	if (activity.staffCount > 0) {
+		lines.push(
+			t(
+				`  Staff utilization (${activity.staffCount}): running ${pct(activity.staffRunningRate)} / waiting ${pct(activity.staffWaitingRate)} / idle ${pct(activity.staffIdleRate)}`,
+				`  下属利用率（${activity.staffCount} 人）：运行 ${pct(activity.staffRunningRate)} / 等待 ${pct(activity.staffWaitingRate)} / 空闲 ${pct(activity.staffIdleRate)}`,
+			),
+		);
+	}
+
+	const signals: string[] = [];
+	if (activity.tailShare !== undefined) {
+		signals.push(t(`long tail ${pct(activity.tailShare)}`, `长尾 ${pct(activity.tailShare)}`));
+	}
+	if (activity.management.tokenShare !== undefined) {
+		signals.push(
+			t(
+				`mgmt tokens ${pct(activity.management.tokenShare)} (out ${pct(activity.management.outputShare)})`,
+				`管理开销 Token ${pct(activity.management.tokenShare)}（输出 ${pct(activity.management.outputShare)}）`,
+			),
+		);
+	}
+	if (activity.avgDispatchLatencyMs !== undefined) {
+		signals.push(t(`dispatch ${formatDuration(activity.avgDispatchLatencyMs)}`, `派活均 ${formatDuration(activity.avgDispatchLatencyMs)}`));
+	}
+	if (activity.avgAcceptLatencyMs !== undefined) {
+		signals.push(t(`review ${formatDuration(activity.avgAcceptLatencyMs)}`, `验收均 ${formatDuration(activity.avgAcceptLatencyMs)}`));
+	}
+	if (activity.reworkRate !== undefined && activity.reworkTasks > 0) {
+		signals.push(
+			t(
+				`rework ${pct(activity.reworkRate)} (${activity.reworkTasks}/${activity.staffTasksTotal})`,
+				`返工 ${pct(activity.reworkRate)}（${activity.reworkTasks}/${activity.staffTasksTotal}）`,
+			),
+		);
+	}
+	if (signals.length > 0) {
+		lines.push(`  ${signals.join(" · ")}`);
 	}
 	return lines;
 }
@@ -587,16 +790,18 @@ export function sortCostAgents(agents: readonly CostAgentRow[], sortKey: CostSor
 	return [...agents].sort((a, b) => {
 		switch (sortKey) {
 			case "output":
-				return b.usage.output - a.usage.output || b.cost - a.cost;
-			case "total":
-				return b.usage.total - a.usage.total || b.cost - a.cost;
-			case "cache":
-				return (b.cacheHitRate ?? -1) - (a.cacheHitRate ?? -1) || b.cost - a.cost;
-			case "turns":
-				return b.turns - a.turns || b.cost - a.cost;
+				return b.usage.output - a.usage.output || b.usage.total - a.usage.total;
+			case "active":
+				return (b.runningRate ?? -1) - (a.runningRate ?? -1) || b.usage.total - a.usage.total;
 			case "cost":
-			default:
 				return b.cost - a.cost || b.usage.total - a.usage.total;
+			case "cache":
+				return (b.cacheHitRate ?? -1) - (a.cacheHitRate ?? -1) || b.usage.total - a.usage.total;
+			case "turns":
+				return b.turns - a.turns || b.usage.total - a.usage.total;
+			case "total":
+			default:
+				return b.usage.total - a.usage.total || b.cost - a.cost;
 		}
 	});
 }
