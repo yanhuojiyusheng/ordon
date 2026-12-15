@@ -24,7 +24,7 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 	if (role === "manager") {
 		return {
 			description:
-				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no ticket state and reattaches no worktree). You may contact your superiors (boss or the parent department manager), direct subordinates in this department (including direct sub-department managers) and peer members (same-parent direct colleagues and sibling managers). Send work back with rework_task, assign work with create_task, check progress with get_task, and report upward with report.`,
+				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no ticket state and reattaches no worktree). You may contact your direct superior (boss for a top-level department, or your parent department manager — or your acting superior up to boss while superior manager seats are vacant), direct subordinates in this department (including direct sub-department managers, plus members of vacant direct sub-departments while acting down), and peer members (same-parent direct colleagues and sibling managers). Send work back with rework_task, assign work with create_task, check progress with get_task, and report upward with report.`,
 			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates and peers (within ${TALK_MAX_CHARS} characters, changes no ticket state).`,
 		};
 	}
@@ -37,8 +37,8 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 	}
 	return {
 		description:
-			`Only for minimal clarification when a blocking single-point question appears in this department's collaboration (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). You are a member of the "${dept}" department and may only talk to the manager of this department, colleagues in this department, or the sitting manager of a direct sub-department; you must never talk to boss directly (nor talk across branches to anyone outside this department). Use report for progress, problems or submission.`,
-		promptSnippet: `When blocked, send a short message to the "${dept}" department manager, colleagues or the direct sub-department manager (must never talk to boss, within ${TALK_MAX_CHARS} characters).`,
+			`Only for minimal clarification when a blocking single-point question appears in this department's collaboration (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). You are a member of the "${dept}" department and may only talk to the manager of this department (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in this department, or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise (nor talk across branches to anyone outside this department). Use report for progress, problems or submission.`,
+		promptSnippet: `When blocked, send a short message to the "${dept}" department manager (or acting superior when vacant), colleagues, or a direct sub-department manager (never boss otherwise, within ${TALK_MAX_CHARS} characters).`,
 	};
 }
 

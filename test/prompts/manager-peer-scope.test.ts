@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
+import { createTalkTool } from "../../src/tools/member/talk.ts";
 import { authorize } from "../../src/team/authz.ts";
 import type { Member, Team } from "../../src/team/types.ts";
 import { fixtureTeam } from "../helpers/team-factory.ts";
@@ -94,4 +95,39 @@ it("prompts: manager.md and roles.ts document peer talk/create_task scope and di
 	const topManagerPrompt = rolePrompt(team, team.members["dm"]!);
 	expect(topManagerPrompt).toContain("Boss direct reports");
 	expect(topManagerPrompt).toContain("sitting manager of another top-level department");
+});
+
+it("prompts & talk tool: manager vacant sub-department acting-down and sub-manager vacant-parent acting-up match authorize()", () => {
+	const team = peerTeam();
+	// While direct sub-department "unit" has a sitting manager ("sm"), parent manager "dm" cannot skip past "sm" to "sw".
+	expect(authorize(team, { from: "dm", action: "talk", target: "sw" }).ok, "parent manager must not talk past a sitting sub-manager").toBe(false);
+	expect(authorize(team, { from: "dm", action: "create_task", target: "sw" }).ok, "parent manager must not create_task past a sitting sub-manager").toBe(false);
+	expect(authorize(team, { from: "dm", action: "note", target: "sw" }).ok, "parent manager must not note past a sitting sub-manager").toBe(false);
+
+	// Once "unit" becomes vacant, parent manager "dm" acts down directly over "sw" for talk, create_task, and note.
+	const unit = team.departments.find((d) => d.name === "unit")!;
+	unit.manager = "";
+	expect(authorize(team, { from: "dm", action: "talk", target: "sw" }).ok, "parent manager acting down may talk to vacant sub-department staff").toBe(true);
+	expect(authorize(team, { from: "dm", action: "create_task", target: "sw" }).ok, "parent manager acting down may create_task for vacant sub-department staff").toBe(true);
+	expect(authorize(team, { from: "dm", action: "note", target: "sw" }).ok, "parent manager acting down may note vacant sub-department staff").toBe(true);
+
+	// Separately, if parent department "docs" becomes vacant, sub-manager "sm" acts up to boss.
+	const actingUpTeam = peerTeam();
+	expect(authorize(actingUpTeam, { from: "sm", action: "talk", target: "boss" }).ok, "sub-manager cannot talk to boss while parent manager is seated").toBe(false);
+	actingUpTeam.departments.find((d) => d.name === "docs")!.manager = "";
+	expect(authorize(actingUpTeam, { from: "sm", action: "talk", target: "boss" }).ok, "sub-manager may talk to boss when parent manager post is vacant").toBe(true);
+
+	// `manager.md` and `member/talk.ts` must document both vacant acting-down and vacant acting-up permissions accurately.
+	const managerPrompt = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
+	expect(managerPrompt).toContain("vacant sub-department staff when acting down");
+	expect(managerPrompt).toContain("past a sitting sub-manager");
+	expect(managerPrompt).not.toContain("or to grandchildren");
+
+	const mgrTalk = createTalkTool(1, "manager", "docs", () => true);
+	expect(mgrTalk.description).toContain("acting superior up to boss while superior manager seats are vacant");
+	expect(mgrTalk.description).toContain("members of vacant direct sub-departments while acting down");
+
+	const memberTalk = createTalkTool(1, "worker", "unit", () => true);
+	expect(memberTalk.description).toContain("acting superior, possibly boss, while the manager chain above you is vacant");
+	expect(memberTalk.description).toContain("must never talk to boss directly otherwise");
 });
